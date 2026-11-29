@@ -59,6 +59,22 @@ function computeNextRunTimestamp({ cronExpr, intervalMin, timezone, afterMs, pre
   return anchor + intervalStepMs;
 }
 
+const EDGE_EARLY_CHECKIN_MAX_LEAD_MS = 10 * 60_000;
+
+// 外部自管 Cron 打卡计算下次预期时刻：
+// 外部调度器常在名义时点前几分钟提前派发，执行快的任务会在名义时点前完成打卡；
+// 若严格取 > now 的最近时点，会把刚跑完的本轮名义时点当成「下次预期」，宽限到期后必误报 missed。
+// 当最近时点距 now 不超过 min(10 分钟, 周期的 25%) 时，视为本次打卡归属该时点，顺延到再下一时点。
+export function computeEdgeNextCronRunMs(parsedCron, now, timezone, { maxLeadMs = EDGE_EARLY_CHECKIN_MAX_LEAD_MS } = {}) {
+  const firstNext = nextCronRunMs(parsedCron, now, timezone);
+  const leadMs = firstNext - Number(now);
+  if (leadMs <= 0 || leadMs > maxLeadMs) return firstNext;
+  const secondNext = nextCronRunMs(parsedCron, firstNext, timezone);
+  const cycleMs = Math.max(0, secondNext - firstNext);
+  const earlyThresholdMs = Math.min(maxLeadMs, Math.floor(cycleMs * 0.25));
+  return leadMs <= earlyThresholdMs ? secondNext : firstNext;
+}
+
 export class ScheduleService {
   constructor(store, taskService, { envResolver = null, logger = console } = {}) {
     this.store = store;
@@ -662,7 +678,7 @@ export class ScheduleService {
       let nextRunAt = null;
       if (sch.enabled) {
         if (parsedCron) {
-          nextRunAt = nextCronRunMs(parsedCron, now, sch.timezone || this._defaultTimezone());
+          nextRunAt = computeEdgeNextCronRunMs(parsedCron, now, sch.timezone || this._defaultTimezone());
         } else {
           // 按「本次开工时刻 (now - durationMs) + 周期」推算下次排期起点，消除因执行耗时波动导致的预期时间持续后漂
           const stepMs = Math.max(Number(sch.interval_min || 60), 1) * 60_000;
