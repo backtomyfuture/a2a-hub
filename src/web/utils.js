@@ -1,4 +1,5 @@
 import { api } from "./api.js";
+import { renderMarkdown } from "./markdown.js";
 
 export function escapeHtml(str) {
   return String(str ?? "")
@@ -266,11 +267,33 @@ export function renderAttachmentsBar(attachments) {
   return chips ? `<div class="attachment-bar">${chips}</div>` : "";
 }
 
+function isMarkdownPreviewFile(mime, name = "") {
+  const base = String(mime || "").split(";")[0].trim().toLowerCase();
+  if (base === "text/markdown" || base === "text/x-markdown") return true;
+  const ext = fileExtOf(name);
+  return ext === ".md" || ext === ".markdown";
+}
+
+export function bindMarkdownCopy(container) {
+  if (!container || typeof container.querySelectorAll !== "function") return;
+  container.querySelectorAll("[data-md-copy-code]").forEach((btn) => {
+    if (btn.dataset?.mdCopyBound) return;
+    if (btn.dataset) btn.dataset.mdCopyBound = "1";
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const code = btn.closest(".md-code-block")?.querySelector("pre code")?.textContent || "";
+      void copyText(code, "已复制代码");
+    });
+  });
+}
+
 function openAttachmentPreviewModal({ id, name, mime }) {
   const overlay = document.createElement("div");
   overlay.className = "modal-backdrop";
   const dlUrl = `/api/v1/files/${encodeURIComponent(id)}`;
   const inlineUrl = `${dlUrl}?inline=1`;
+  const isMd = isMarkdownPreviewFile(mime, name);
 
   overlay.innerHTML = `
     <div class="modal-card" style="max-width:780px">
@@ -280,6 +303,7 @@ function openAttachmentPreviewModal({ id, name, mime }) {
           ${mime ? `<div class="muted mono" style="font-size:11px">${escapeHtml(mime)}</div>` : ""}
         </div>
         <div class="row">
+          ${isMd ? `<button type="button" class="btn btn-ghost btn-sm hidden" data-preview-md-toggle>查看原文</button>` : ""}
           <a class="btn btn-secondary btn-sm" href="${dlUrl}" download="${escapeHtml(name)}">下载原文件</a>
           <button type="button" class="btn btn-ghost btn-sm" data-preview-close>关闭</button>
         </div>
@@ -329,10 +353,34 @@ function openAttachmentPreviewModal({ id, name, mime }) {
 
   api.fetchFileText(id).then((text) => {
     const LIMIT = 200_000;
-    if (text.length > LIMIT) {
-      pre.textContent = `${text.slice(0, LIMIT)}\n\n...（内容超过 200KB，已截断预览，请点击右上角「下载原文件」查看完整内容）`;
-    } else {
-      pre.textContent = text;
+    const displayText =
+      text.length > LIMIT
+        ? `${text.slice(0, LIMIT)}\n\n...（内容超过 200KB，已截断预览，请点击右上角「下载原文件」查看完整内容）`
+        : text;
+    if (!isMd) {
+      pre.textContent = displayText;
+      return;
+    }
+
+    // Markdown 附件默认渲染排版，并提供「查看原文 / 排版预览」切换
+    const mdBox = document.createElement("div");
+    mdBox.className = "preview-md md-content";
+    mdBox.innerHTML = renderMarkdown(displayText);
+    pre.textContent = displayText;
+    pre.classList.add("hidden");
+    bodyEl.insertBefore(mdBox, pre);
+    bindMarkdownCopy(mdBox);
+
+    const toggleBtn = overlay.querySelector("[data-preview-md-toggle]");
+    if (toggleBtn) {
+      toggleBtn.classList.remove("hidden");
+      let showRaw = false;
+      toggleBtn.addEventListener("click", () => {
+        showRaw = !showRaw;
+        mdBox.classList.toggle("hidden", showRaw);
+        pre.classList.toggle("hidden", !showRaw);
+        toggleBtn.textContent = showRaw ? "排版预览" : "查看原文";
+      });
     }
   }).catch((err) => {
     pre.textContent = `预览失败：${err?.message || err}`;

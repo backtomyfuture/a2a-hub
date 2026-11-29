@@ -1,8 +1,10 @@
 import { api } from "../api.js";
 import { agentAvatar, agentStatusOf, deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
+import { renderMarkdown, stripMarkdown } from "../markdown.js";
 import { setState, store } from "../state.js";
 import {
   bindAttachmentPreview,
+  bindMarkdownCopy,
   escapeHtml,
   formatRelativeTime,
   renderAttachmentsBar,
@@ -46,17 +48,6 @@ function scheduleStatusDotClass(sch) {
   return "is-idle";
 }
 
-function cleanExcerpt(raw) {
-  return String(raw || "")
-    .replace(/\r?\n+/g, " ")
-    .replace(/\*\*(.+?)\*\*/g, "$1")
-    .replace(/__(.+?)__/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/^#{1,6}\s+/, "")
-    .replace(/\s{2,}/g, " ")
-    .trim();
-}
-
 function renderActionCard(task, agentMap) {
   const isAuth = task.state === "auth-required";
   const ag = agentMap.get(task.to_agent_id);
@@ -64,6 +55,7 @@ function renderActionCard(task, agentMap) {
   const msgs = task.messages || [];
   const lastMsg = [...msgs].reverse().find((m) => m.kind === (isAuth ? "auth_request" : "question"));
   const promptText = lastMsg?.body || task.title;
+  const promptHtml = renderMarkdown(promptText) || escapeHtml(promptText);
 
   return `
     <div class="action-card ${isAuth ? "is-auth" : ""}">
@@ -78,7 +70,7 @@ function renderActionCard(task, agentMap) {
         </div>
         <button type="button" class="btn btn-ghost btn-sm" data-view-thread="${escapeHtml(task.context_id)}">查看线程 ${uiIcon("arrow-right", 12)}</button>
       </div>
-      <div class="action-prompt">${escapeHtml(promptText)}</div>
+      <div class="action-prompt md-content">${promptHtml}</div>
       ${renderAttachmentsBar(task.attachments || [])}
       ${
         isAuth
@@ -135,7 +127,7 @@ function renderTaskFeed(tasks, agentMap, emptyText) {
           const ag = agentMap.get(t.to_agent_id);
           const agentLabel = ag?.device_name ? `${ag.device_name} / ${ag.name}` : ag?.name || t.to_agent_id;
           const isErr = Boolean(t.error_message) || isFailedTaskState(t.state);
-          const excerpt = cleanExcerpt(t.error_message || t.receipt?.summary || "");
+          const excerpt = t.error_message ? String(t.error_message).replace(/\s+/g, " ").trim() : stripMarkdown(t.receipt?.summary || "");
           const canCancel = t.state === "working" || t.state === "submitted";
           const canHandleFail = isUnresolvedFailedTask(t);
           const fromSuffix = t.from_node && t.from_node !== "owner" ? ` ← ${t.from_node}` : "";
@@ -705,5 +697,6 @@ function bindHomeEvents(container, refreshFn) {
     });
   });
 
+  bindMarkdownCopy(container);
   bindAttachmentPreview(container);
 }

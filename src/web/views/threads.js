@@ -1,9 +1,12 @@
 import { api } from "../api.js";
 import { agentAvatar, uiIcon } from "../icons.js";
+import { renderMarkdown } from "../markdown.js";
 import { setState, store } from "../state.js";
 import {
   attachmentUniqueKey,
   bindAttachmentPreview,
+  bindMarkdownCopy,
+  copyText,
   escapeHtml,
   formatBytes,
   formatDateTime,
@@ -16,6 +19,9 @@ import {
 
 let loadingContextId = "";
 const replyPendingFiles = new Map();
+const rawMessageStore = new Map();
+const rawViewMessageKeys = new Set();
+const PLAIN_MSG_KINDS = new Set(["status", "error"]);
 
 function countTaskUniqueAttachments(t) {
   const keys = new Set();
@@ -264,6 +270,7 @@ function visibleTaskCount(contextId) {
 }
 
 function renderThreadDetail(detail, agentMap = new Map()) {
+  rawMessageStore.clear();
   const total = detail.tasks.length;
   const visible = Math.min(total, visibleTaskCount(detail.context_id));
   const hidden = total - visible;
@@ -352,7 +359,7 @@ function renderThreadDetail(detail, agentMap = new Map()) {
 
           <div class="msg-timeline">
             ${(t.messages || [])
-              .map((m) => {
+              .map((m, mIdx) => {
                 const cls =
                   m.kind === "receipt"
                     ? "is-receipt"
@@ -361,13 +368,35 @@ function renderThreadDetail(detail, agentMap = new Map()) {
                       : m.kind === "auth_request" || m.kind === "auth_decision" || m.kind === "question"
                         ? "is-auth"
                         : "";
+                const hasBodyText = typeof m.body === "string" && m.body.trim().length > 0;
+                const rawText = hasBodyText ? m.body : JSON.stringify(m.data || {});
+                const canRenderMd = hasBodyText && !PLAIN_MSG_KINDS.has(m.kind);
+                const msgKey = String(m.id || `${t.id}:${mIdx}`);
+                rawMessageStore.set(msgKey, rawText);
+                const showRaw = rawViewMessageKeys.has(msgKey);
+                const bodyHtml =
+                  canRenderMd && !showRaw
+                    ? `<div class="msg-body md-content" data-msg-body="${escapeHtml(msgKey)}">${renderMarkdown(rawText)}</div>`
+                    : `<div class="msg-body" data-msg-body="${escapeHtml(msgKey)}">${escapeHtml(rawText)}</div>`;
                 return `
                   <div class="msg-bubble ${cls}">
                     <div class="msg-head">
                       <span><strong>${escapeHtml(m.from_node)}</strong> · ${escapeHtml(m.kind)} ${m.signature ? "· 已签名验真 ✓" : ""}</span>
-                      <span>${formatDateTime(m.created_at)}</span>
+                      <span class="msg-head-right">
+                        ${
+                          canRenderMd
+                            ? `<button type="button" class="msg-head-btn" data-toggle-msg-raw="${escapeHtml(msgKey)}" title="切换 Markdown 排版与纯文本原文">${showRaw ? "排版" : "原文"}</button>`
+                            : ""
+                        }
+                        ${
+                          m.kind !== "status"
+                            ? `<button type="button" class="msg-head-btn" data-copy-msg="${escapeHtml(msgKey)}" title="复制消息原文">复制</button>`
+                            : ""
+                        }
+                        <span>${formatDateTime(m.created_at)}</span>
+                      </span>
                     </div>
-                    <div class="msg-body">${escapeHtml(m.body || JSON.stringify(m.data || {}))}</div>
+                    ${bodyHtml}
                     ${renderAttachmentsBar(m.attachments || [])}
                   </div>
                 `;
@@ -588,5 +617,36 @@ function bindThreadActions(container, refreshFn) {
     });
   });
 
+  container.querySelectorAll("[data-toggle-msg-raw]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-toggle-msg-raw") || "";
+      if (!key || !rawMessageStore.has(key)) return;
+      const bodyEl = container.querySelector(`[data-msg-body="${CSS.escape(key)}"]`);
+      if (!bodyEl) return;
+      const nextRaw = !rawViewMessageKeys.has(key);
+      if (nextRaw) {
+        rawViewMessageKeys.add(key);
+        bodyEl.classList.remove("md-content");
+        bodyEl.textContent = rawMessageStore.get(key) || "";
+        btn.textContent = "排版";
+      } else {
+        rawViewMessageKeys.delete(key);
+        bodyEl.classList.add("md-content");
+        bodyEl.innerHTML = renderMarkdown(rawMessageStore.get(key) || "");
+        bindMarkdownCopy(bodyEl);
+        btn.textContent = "原文";
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-copy-msg]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-copy-msg") || "";
+      if (!key || !rawMessageStore.has(key)) return;
+      void copyText(rawMessageStore.get(key) || "", "已复制消息原文");
+    });
+  });
+
+  bindMarkdownCopy(container);
   bindAttachmentPreview(container);
 }
