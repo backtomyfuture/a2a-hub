@@ -153,7 +153,9 @@ function helpText() {
   ah agents [list | pause <id> | resume <id>]
   ah workers <list | scan | add | remove> [...]
       管理本机 workers.json 可执行 Worker 列表（查看、增量扫描新 CLI、新增、移除）
-  ah task <create | list | show | reply | cancel | retry | resolve | delete> [...]
+  ah task <create | relay | list | show | reply | cancel | retry | resolve | delete> [...]
+  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
+      查看协作模板、发起横纵多步协作、确认卡点或打回修改（别名 ah flow）
   ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list>
   ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>
   ah present [list | approve <id> | deny <id> | reply <id> <text>]
@@ -529,6 +531,27 @@ async function main() {
         context_id: flags.context || "",
         model: flags.model || "",
         priority: flags.priority ? Number(flags.priority) : 5,
+        ...(flags["summarize-by"] ? { summarize_by: String(flags["summarize-by"]).trim() } : {}),
+        ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),
+        ...(attachments.length ? { attachments } : {}),
+      });
+      console.log(JSON.stringify(r, null, 2));
+      return 0;
+    }
+    if (sub === "relay") {
+      const taskId = flags._[2];
+      const toRaw = String(flags.to || "");
+      const targets = toRaw.split(",").map((s) => s.trim()).filter(Boolean);
+      if (!taskId || !targets.length) {
+        throw new Error("用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--summarize-by <agent>] [--attach <file>]");
+      }
+      const attachments = await uploadLocalAttachments(client, flags.attach, { taskId });
+      const r = await client.relayTask(taskId, {
+        to: targets,
+        title: flags.title || "",
+        instruction: flags.text || flags.prompt || flags.instruction || "",
+        ...(flags["summarize-by"] ? { summarize_by: String(flags["summarize-by"]).trim() } : {}),
+        ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),
         ...(attachments.length ? { attachments } : {}),
       });
       console.log(JSON.stringify(r, null, 2));
@@ -585,6 +608,107 @@ async function main() {
       return 0;
     }
     throw new Error(`未知 task 子命令: ${sub}`);
+  }
+
+  if (cmd === "workflow" || cmd === "flow") {
+    const sub = flags._[1] || "list";
+    const client = new GatewayClient(flags.hub || readLiveHubUrl(configDir), {
+      token: flags.token || loadOwnerToken(configDir),
+    });
+    if (sub === "playbooks" || sub === "templates") {
+      const r = await client.listPlaybooks();
+      if (flags.json) {
+        console.log(JSON.stringify(r.playbooks || [], null, 2));
+        return 0;
+      }
+      for (const p of r.playbooks || []) {
+        const stepsDesc = (p.steps || []).map((s) => `${s.name}${s.optional ? "(可选)" : ""}`).join(" → ");
+        console.log(`${p.id.padEnd(18)} ${p.icon || "•"} ${p.name} | ${stepsDesc}`);
+      }
+      return 0;
+    }
+    if (sub === "start") {
+      const playbookId = flags.playbook || flags._[2] || "";
+      const goalText = String(flags.goal || flags.text || flags.prompt || "");
+      if (!goalText) {
+        throw new Error("用法: ah workflow start --playbook <id> --goal <任务目标> [--step-agents '{\"gather\":[\"a\",\"b\"]}'] [--skip ui] [--attach <file>]");
+      }
+      let stepAgents = {};
+      if (flags["step-agents"]) {
+        stepAgents = JSON.parse(String(flags["step-agents"]));
+      }
+      const skipSteps = flags.skip ? String(flags.skip).split(",").map((s) => s.trim()).filter(Boolean) : [];
+      const attachments = await uploadLocalAttachments(client, flags.attach);
+      const r = await client.startWorkflow({
+        ...(playbookId ? { playbook_id: playbookId } : {}),
+        title: flags.title || "",
+        goal_text: goalText,
+        step_agents: stepAgents,
+        skip_steps: skipSteps,
+        context_id: flags.context || "",
+        ...(attachments.length ? { attachments } : {}),
+      });
+      console.log(JSON.stringify(r, null, 2));
+      return 0;
+    }
+    if (sub === "list") {
+      const r = await client.listWorkflows({ status: flags.state || flags.status || "" });
+      if (flags.json) {
+        console.log(JSON.stringify(r.runs || [], null, 2));
+        return 0;
+      }
+      for (const w of r.runs || []) {
+        const stepNo = `${Number(w.current_step_index || 0) + 1}/${(w.steps || []).length}`;
+        console.log(`${w.id}  [${w.status.padEnd(15)}]  步骤 ${stepNo}  ${w.context_id} | ${w.title}`);
+      }
+      return 0;
+    }
+    if (sub === "show") {
+      const id = flags._[2];
+      if (!id) throw new Error("用法: ah workflow show <run_id>");
+      const r = await client.getWorkflow(id);
+      console.log(JSON.stringify(r, null, 2));
+      return 0;
+    }
+    if (sub === "confirm") {
+      const id = flags._[2];
+      if (!id) throw new Error("用法: ah workflow confirm <run_id> [--note ...]");
+      const r = await client.confirmWorkflow(id, flags.note || "");
+      console.log(`✓ 已确认通过 ${id} -> 当前状态 ${r.workflow_run?.status}`);
+      return 0;
+    }
+    if (sub === "send-back") {
+      const id = flags._[2];
+      if (!id) throw new Error("用法: ah workflow send-back <run_id> --step <0-based序号> --feedback <修改意见>");
+      const r = await client.sendBackWorkflow(id, {
+        target_step_index: Number(flags.step ?? 0),
+        feedback: flags.feedback || flags.text || flags.note || "",
+      });
+      console.log(`✓ 已打回 ${id} 至第 ${Number(flags.step ?? 0) + 1} 步 -> 状态 ${r.workflow_run?.status}`);
+      return 0;
+    }
+    if (sub === "retry") {
+      const id = flags._[2];
+      if (!id) throw new Error("用法: ah workflow retry <run_id>");
+      const r = await client.retryWorkflow(id);
+      console.log(`✓ 已重试失败步骤 ${id} -> 状态 ${r.workflow_run?.status}`);
+      return 0;
+    }
+    if (sub === "skip") {
+      const id = flags._[2];
+      if (!id) throw new Error("用法: ah workflow skip <run_id> [--note ...]");
+      const r = await client.skipWorkflow(id, flags.note || "");
+      console.log(`✓ 已跳过失败并继续 ${id} -> 状态 ${r.workflow_run?.status}`);
+      return 0;
+    }
+    if (sub === "cancel") {
+      const id = flags._[2];
+      if (!id) throw new Error("用法: ah workflow cancel <run_id> [--reason ...]");
+      const r = await client.cancelWorkflow(id, flags.reason || "");
+      console.log(`✓ 已终止协作 ${id}`);
+      return 0;
+    }
+    throw new Error(`未知 workflow 子命令: ${sub}`);
   }
 
   if (cmd === "file") {

@@ -60,15 +60,15 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
   const compactInDevice = Boolean(options?.compactInDevice);
   const statusText = !agent.enabled ? "已暂停" : agent.online ? "在线" : "离线";
   const roleBadge = agent.role === "leader"
-    ? `<span class="pill pill-primary">Leader</span>`
-    : `<span class="pill">Worker</span>`;
+    ? `<span class="pill pill-primary">总管 Agent</span>`
+    : `<span class="pill">执行 Agent</span>`;
 
   const subId = compactInDevice ? (agent.worker_key || agent.id) : agent.id;
   const needsApproval = Boolean(agent.approval_policy && agent.approval_policy !== "never");
-  const footMeta = compactInDevice ? (needsApproval ? "需审批" : "") : agentSourceLabel(agent);
+  const footMeta = compactInDevice ? (needsApproval ? "执行前需确认" : "") : agentSourceLabel(agent);
   const footTitle = [statusText, footMeta, formatRelativeTime(agent.last_seen_at)].filter(Boolean).join(" · ");
 
-  const summary = agent.summary || "未填写定位描述 — 点击卡片补充该 Agent 擅长的任务边界";
+  const summary = agent.summary || "还没写擅长什么 — 点这里补充说明";
   const tags = [
     ...(Array.isArray(agent.skills) ? agent.skills : []),
     ...(Array.isArray(agent.tools) ? agent.tools.map((t) => `tool:${t}`) : []),

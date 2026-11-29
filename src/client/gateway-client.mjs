@@ -277,6 +277,67 @@ export class GatewayClient {
     return this.del(`/api/v1/threads/${encodeURIComponent(contextId)}`);
   }
 
+  // ---- Playbooks & Workflows ----
+
+  listPlaybooks() {
+    return this.get("/api/v1/playbooks");
+  }
+
+  listWorkflows(params = {}) {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    }
+    const q = qs.toString();
+    return this.get(`/api/v1/workflows/runs${q ? `?${q}` : ""}`);
+  }
+
+  getWorkflow(runId) {
+    return this.get(`/api/v1/workflows/runs/${encodeURIComponent(runId)}`);
+  }
+
+  startWorkflow(payload = {}) {
+    return this.post("/api/v1/workflows/runs", payload);
+  }
+
+  confirmWorkflow(runId, noteOrOpts = "") {
+    const note =
+      typeof noteOrOpts === "object" && noteOrOpts !== null
+        ? String(noteOrOpts.note ?? "")
+        : String(noteOrOpts ?? "");
+    return this.post(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/confirm`, { note });
+  }
+
+  sendBackWorkflow(runId, payload = {}) {
+    return this.post(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/send-back`, payload);
+  }
+
+  retryWorkflow(runId) {
+    return this.post(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/retry`, {});
+  }
+
+  skipWorkflow(runId, noteOrOpts = "") {
+    const isObj = typeof noteOrOpts === "object" && noteOrOpts !== null;
+    const note = isObj ? String(noteOrOpts.note ?? "") : String(noteOrOpts ?? "");
+    const force = isObj ? Boolean(noteOrOpts.force) : false;
+    return this.post(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/skip`, {
+      note,
+      ...(force ? { force: true } : {}),
+    });
+  }
+
+  cancelWorkflow(runId, reasonOrOpts = "") {
+    const reason =
+      typeof reasonOrOpts === "object" && reasonOrOpts !== null
+        ? String(reasonOrOpts.reason ?? "")
+        : String(reasonOrOpts ?? "");
+    return this.post(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/cancel`, { reason });
+  }
+
+  relayTask(taskId, payload = {}) {
+    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/relay`, payload);
+  }
+
   ackSchedule(agentId, scheduleId) {
     return this.post(`/api/v1/agents/${encodeURIComponent(agentId)}/schedules/${encodeURIComponent(scheduleId)}/ack`, {});
   }

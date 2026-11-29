@@ -143,13 +143,33 @@ export class FileStore {
     };
   }
 
-  getMeta(id) {
+  findBySha256AndTask({ sha256, name, taskId, now = Date.now() } = {}) {
+    const hash = String(sha256 || "").trim();
+    if (!hash) return null;
+    const rows = taskId
+      ? this.store.db.prepare(
+          "SELECT * FROM files WHERE sha256 = ? AND name = ? AND task_id = ? ORDER BY created_at DESC LIMIT 5"
+        ).all(hash, String(name || ""), String(taskId))
+      : this.store.db.prepare(
+          "SELECT * FROM files WHERE sha256 = ? AND name = ? ORDER BY created_at DESC LIMIT 5"
+        ).all(hash, String(name || ""));
+    for (const row of rows) {
+      if (Number(row.expires_at) <= now && !this.store.hasActiveWorkflowForFile?.(row.id)) continue;
+      const p = this._blobPath(row.id);
+      if (fs.existsSync(p)) return this.getMeta(row.id, now);
+    }
+    return null;
+  }
+
+  getMeta(id, now = Date.now()) {
     if (!FILE_ID_RE.test(String(id || ""))) return null;
     const row = this.store.db.prepare("SELECT * FROM files WHERE id = ?").get(String(id));
     if (!row) return null;
-    if (Number(row.expires_at) <= Date.now()) {
-      this.delete(id);
-      return null;
+    if (Number(row.expires_at) <= now) {
+      if (!this.store.hasActiveWorkflowForFile?.(row.id)) {
+        this.delete(id);
+        return null;
+      }
     }
     return {
       id: row.id,
@@ -186,6 +206,7 @@ export class FileStore {
     const rows = this.store.db.prepare("SELECT id FROM files WHERE expires_at <= ?").all(now);
     let removed = 0;
     for (const r of rows) {
+      if (this.store.hasActiveWorkflowForFile?.(r.id)) continue;
       if (this.delete(r.id)) removed++;
     }
     return removed;

@@ -46,17 +46,22 @@ function makeError(message, statusCode = 400, code = "bad_request") {
 }
 
 export class TaskService {
-  constructor(store, { approvalPrivateKey = null, defaultLeaseSec = 300 } = {}) {
+  constructor(store, { approvalPrivateKey = null, defaultLeaseSec = 300, workflowHook = null } = {}) {
     this.store = store;
     this.approvalPrivateKey = approvalPrivateKey;
     this.defaultLeaseSec = defaultLeaseSec;
+    this.workflowHook = workflowHook;
+  }
+
+  setWorkflowHook(hook) {
+    this.workflowHook = hook;
   }
 
   setApprovalPrivateKey(privateKey) {
     this.approvalPrivateKey = privateKey;
   }
 
-  _resolveAttachments(rawAttachments, { actor = null, fromNode = "owner" } = {}) {
+  _resolveAttachments(rawAttachments, { actor = null, fromNode = "owner", trustedFileIds = null } = {}) {
     const items = (Array.isArray(rawAttachments) ? rawAttachments : rawAttachments ? [rawAttachments] : []).filter(Boolean);
     if (!items.length) return { attachments: [], fileIds: [] };
 
@@ -72,7 +77,8 @@ export class TaskService {
         if (!meta) {
           throw makeError(`附件不存在或已过期: ${fileId}`, 404, "file_not_found");
         }
-        if (!actorCanAccessFile(effectiveActor, meta, this.store)) {
+        const isTrusted = trustedFileIds instanceof Set && trustedFileIds.has(meta.id);
+        if (!isTrusted && !actorCanAccessFile(effectiveActor, meta, this.store)) {
           throw makeError(`无权引用该附件: ${fileId}`, 403, "file_forbidden");
         }
         const customName = typeof item === "object" && item?.name ? String(item.name).trim().slice(0, 200) : "";
@@ -116,7 +122,7 @@ export class TaskService {
       if (!["completed", "failed", "input-required", "auth-required", "working"].includes(t.state)) continue;
       // 已标为「已处理 / 消红」的旧失败不再喂给后续 Agent，避免过期报错污染上下文
       if (FAILED_STATES.has(t.state) && t.resolved_at) continue;
-      const summary = t.receipt?.summary || t.receipt?.text || t.error_message || "";
+      const summary = t.receipt?.text || t.receipt?.summary || t.error_message || "";
       // 同轮并发扇出下仍在执行且尚无产出的兄弟任务，不注入其他节点的上下文前情，避免浪费 Token 与身份串联
       if (t.state === "working" && !String(summary).trim()) continue;
       history.push({
@@ -126,7 +132,7 @@ export class TaskService {
         title: t.title,
         input_text: t.input_text,
         state: t.state,
-        summary: String(summary).slice(0, 1200),
+        summary: String(summary).slice(0, 2400),
         created_at: t.created_at,
         completed_at: t.completed_at,
       });
@@ -155,12 +161,15 @@ export class TaskService {
     priority = 5,
     contextId = "",
     parentTaskId = null,
+    runId = null,
+    stepIndex = null,
     source = "direct",
     scheduleId = null,
     touchScheduleRunAt = true,
     idempotencyKey = "",
     timeoutSec,
     maxRetries = MAX_RETRIES,
+    trustedFileIds = null,
   } = {}) {
     const targetsRaw = Array.isArray(to) ? to : to ? [to] : [];
     const targets = [...new Set(targetsRaw.map((x) => String(x || "").trim()).filter(Boolean))];
@@ -186,7 +195,11 @@ export class TaskService {
     const now = Date.now();
 
     return this.store.transaction(() => {
-      const { attachments: normalizedAttachments, fileIds } = this._resolveAttachments(attachments, { actor, fromNode });
+      const { attachments: normalizedAttachments, fileIds } = this._resolveAttachments(attachments, {
+        actor,
+        fromNode,
+        trustedFileIds,
+      });
       const created = [];
       for (const targetId of targets) {
         const agent = this.store.getAgent(targetId);
@@ -212,16 +225,18 @@ export class TaskService {
 
         this.store.db.prepare(`
           INSERT INTO tasks (
-            id, context_id, parent_task_id, from_node, to_agent_id, title, input_text,
+            id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, input_text,
             params_json, attachments_json, model, state, priority, source, schedule_id,
             progress_json, receipt_json, error_message, retry_count, max_retries, timeout_sec,
             claimed_by, claimed_at, lease_until, leader_notified,
             created_at, updated_at, completed_at, changed_seq
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, NULL, 0, ?, ?, NULL, NULL, NULL, 0, ?, ?, NULL, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, NULL, 0, ?, ?, NULL, NULL, NULL, 0, ?, ?, NULL, ?)
         `).run(
           taskId,
           finalContextId,
           parentTaskId ? String(parentTaskId) : null,
+          runId ? String(runId) : null,
+          stepIndex !== null && stepIndex !== undefined ? Math.trunc(Number(stepIndex)) : null,
           String(fromNode),
           agent.id,
           taskTitle,
@@ -663,7 +678,13 @@ export class TaskService {
         messageId: msg.id,
       });
 
-      return this.getTaskDetail(task.id, { includeContextHistory: false });
+      const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
+      this.store.afterCommit(() => {
+        try {
+          this.workflowHook?.("task.completed", detail);
+        } catch {}
+      });
+      return detail;
     });
   }
 
@@ -888,7 +909,13 @@ export class TaskService {
         error: errText,
         messageId: msg.id,
       });
-      return this.getTaskDetail(task.id, { includeContextHistory: false });
+      const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
+      this.store.afterCommit(() => {
+        try {
+          this.workflowHook?.("task.failed", detail);
+        } catch {}
+      });
+      return detail;
     });
   }
 
@@ -1035,7 +1062,15 @@ export class TaskService {
         messageId: msg.id,
       });
 
-      return this.getTaskDetail(task.id, { includeContextHistory: false });
+      const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
+      if (normalized === "rejected") {
+        this.store.afterCommit(() => {
+          try {
+            this.workflowHook?.("task.rejected", detail);
+          } catch {}
+        });
+      }
+      return detail;
     });
   }
 
@@ -1079,7 +1114,13 @@ export class TaskService {
         title: task.title,
         messageId: msg.id,
       });
-      return this.getTaskDetail(task.id, { includeContextHistory: false });
+      const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
+      this.store.afterCommit(() => {
+        try {
+          this.workflowHook?.("task.canceled", detail);
+        } catch {}
+      });
+      return detail;
     });
   }
 
@@ -1169,6 +1210,31 @@ export class TaskService {
       if (!RETRYABLE_TERMINAL_STATES.has(task.state)) {
         throw makeError(`当前状态 ${task.state} 不可重试（仅失败、已拒绝或已取消任务可重试）`, 409, "invalid_state");
       }
+      let effectiveRunId = task.run_id || null;
+      let effectiveStepIndex = task.step_index ?? null;
+      if (task.run_id && typeof this.store.getWorkflowRun === "function") {
+        const run = this.store.getWorkflowRun(task.run_id);
+        if (run) {
+          const curIdx = Number(run.current_step_index ?? 0);
+          const curTaskIds = run.step_states?.[curIdx]?.task_ids || [];
+          const isCurrentStepTask =
+            run.status === "paused_error" &&
+            Number(task.step_index) === curIdx &&
+            Array.isArray(curTaskIds) &&
+            curTaskIds.includes(task.id);
+          if (!isCurrentStepTask) {
+            throw makeError(
+              "该任务属于多步协作的旧轮次或非当前暂停步骤，请在协作横幅中使用「退回修改」或「重试失败项」",
+              409,
+              "obsolete_workflow_task"
+            );
+          }
+        } else {
+          // 若原归属的协作流程已被删除，重派时剥离悬空 run_id/step_index，按独立任务重新执行
+          effectiveRunId = null;
+          effectiveStepIndex = null;
+        }
+      }
       // 原任务附带的临时中转文件若已过期则剔除并记录，调用方据此向机主明确提示，不静默丢失
       const validAttachments = [];
       const droppedAttachmentNames = [];
@@ -1200,6 +1266,8 @@ export class TaskService {
         priority: task.priority,
         contextId: task.context_id,
         parentTaskId: task.id,
+        runId: effectiveRunId,
+        stepIndex: effectiveStepIndex,
         source: task.source || "direct",
         scheduleId: task.schedule_id || null,
         touchScheduleRunAt: false,
@@ -1217,6 +1285,15 @@ export class TaskService {
             WHERE id = ? AND last_task_id = ? AND last_outcome = 'failed'
           `).run(now, task.schedule_id, task.id);
         }
+      }
+
+      if (dispatched.tasks[0]) {
+        const retriedNewTask = dispatched.tasks[0];
+        this.store.afterCommit(() => {
+          try {
+            this.workflowHook?.("task.retried", { oldTask: task, newTask: retriedNewTask });
+          } catch {}
+        });
       }
 
       return {
@@ -1268,7 +1345,13 @@ export class TaskService {
       if (!rows.length) throw makeError("Thread 不存在", 404, "thread_not_found");
       const active = rows.find((r) => !TERMINAL_STATES.has(r.state));
       if (active) {
-        throw makeError(`该线程仍有未结束的任务 (${active.state})，请先取消后再删除`, 409, "active_thread_forbidden");
+        throw makeError(`该记录仍有未结束的任务 (${active.state})，请先取消后再删除`, 409, "active_thread_forbidden");
+      }
+      const activeRun = this.store.listWorkflowRunsByContext(cid).find((r) =>
+        ["running", "waiting_confirm", "paused_error"].includes(r.status)
+      );
+      if (activeRun) {
+        throw makeError("该记录关联的协作流程尚未结束，请先终止或完成后再删除", 409, "active_workflow_forbidden");
       }
       const now = Date.now();
       this.store.db.prepare("UPDATE files SET task_id = NULL WHERE task_id IN (SELECT id FROM tasks WHERE context_id = ?)").run(cid);
@@ -1281,6 +1364,7 @@ export class TaskService {
       `).run(now, cid);
       this.store.db.prepare("UPDATE schedules SET pinned_context_id = NULL, updated_at = ? WHERE pinned_context_id = ?").run(now, cid);
       this.store.db.prepare("UPDATE agents SET active_task_id = NULL WHERE active_task_id IN (SELECT id FROM tasks WHERE context_id = ?)").run(cid);
+      this.store.deleteWorkflowRunsByContext(cid);
       this.store.db.prepare("DELETE FROM tasks WHERE context_id = ?").run(cid);
 
       const seq = this.store.nextSeq();
@@ -1520,12 +1604,31 @@ export class TaskService {
       }
     }
 
+    const wfByCtx = new Map();
+    if (groups.size > 0 && typeof this.store.listWorkflowRunsForContexts === "function") {
+      const wfRuns = this.store.listWorkflowRunsForContexts([...groups.keys()]);
+      for (const r of wfRuns) {
+        if (!wfByCtx.has(r.context_id)) {
+          wfByCtx.set(r.context_id, {
+            id: r.id,
+            status: r.status,
+            playbook_id: r.playbook_id ?? null,
+            playbook_name: r.playbook_name || "",
+            current_step_index: r.current_step_index,
+            total_steps: r.total_steps,
+            current_step_name: r.current_step_name,
+          });
+        }
+      }
+    }
+
     const list = [...groups.values()]
       .map((g) => {
         const attachment_count = g._attKeys.size > 0 ? g._attKeys.size : g._fallbackAttCount;
         delete g._attKeys;
         delete g._fallbackAttCount;
-        return { ...g, attachment_count };
+        const workflow = wfByCtx.get(g.context_id) || null;
+        return { ...g, attachment_count, ...(workflow ? { workflow } : {}) };
       })
       .sort((a, b) => b.updated_at - a.updated_at);
     return list.slice(0, Math.min(Math.max(Number(limit || 60), 1), 300));
@@ -1540,6 +1643,12 @@ export class TaskService {
     }));
     const agents = [...new Set(enriched.map((t) => t.to_agent_id))];
     const updatedAt = enriched.reduce((m, t) => Math.max(m, t.updated_at), 0);
+    const workflowRuns = typeof this.store.listWorkflowRunsByContext === "function"
+      ? this.store.listWorkflowRunsByContext(contextId)
+      : [];
+    const workflowRun = typeof this.store.getLatestWorkflowRunByContext === "function"
+      ? this.store.getLatestWorkflowRunByContext(contextId)
+      : (workflowRuns.length ? workflowRuns[workflowRuns.length - 1] : null);
     return {
       context_id: String(contextId),
       title: enriched[0].title || enriched[0].input_text.slice(0, 80),
@@ -1547,6 +1656,8 @@ export class TaskService {
       agents,
       updated_at: updatedAt,
       tasks: enriched,
+      workflow_run: workflowRun,
+      workflow_runs: workflowRuns,
     };
   }
 }

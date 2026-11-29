@@ -36,8 +36,8 @@ export function renderAddWorkerModal(root, refreshFn) {
           remoteCliCommand
             ? `
           <div class="stack-md">
-            <div class="pill pill-primary">远端电脑安全接入命令已生成</div>
-            <div class="muted" style="font-size:12px">请到「${escapeHtml(device?.name || deviceId)}」终端执行下面命令，该电脑的守护进程会自动检测并同步上线：</div>
+            <div class="pill pill-primary">远端电脑接入命令已生成</div>
+            <div class="muted" style="font-size:12px">请到「${escapeHtml(device?.name || deviceId)}」终端运行下面命令，电脑连接程序会自动检测并上线：</div>
             <div class="code-box">${escapeHtml(remoteCliCommand)}</div>
             <div class="row-between">
               <button type="button" class="btn btn-primary" id="btn-copy-worker-cli">复制命令</button>
@@ -48,9 +48,9 @@ export function renderAddWorkerModal(root, refreshFn) {
             : `
           <form id="form-add-worker" class="stack-md">
             <label class="field">
-              <span>预设模板（可选，选择后自动填充命令）</span>
+              <span>选择内置工具预设（选好后会自动填好命令）</span>
               <select id="select-worker-preset">
-                <option value="">自定义命令 / 脚本（自行填写执行指令）</option>
+                <option value="">自定义命令 / 脚本（自行填写启动指令）</option>
                 ${presets
                   .map(
                     (p) => `
@@ -65,60 +65,66 @@ export function renderAddWorkerModal(root, refreshFn) {
 
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
               <label class="field">
-                <span>Worker 显示名称 *</span>
+                <span>工具名称 *</span>
                 <input type="text" name="name" placeholder="例如：前端专用 Claude / 构建脚本" required />
               </label>
               <label class="field">
-                <span>Worker Key（英文标识）*</span>
-                <input type="text" name="key" placeholder="如 claude-web（同设备下唯一）" required />
+                <span>简短英文代号 *</span>
+                <input type="text" name="key" placeholder="如 claude-web（同电脑内不重名）" required />
               </label>
             </div>
 
             <label class="field">
-              <span>可执行命令模板 *（可用 {prompt} / {prompt_file} / {model_args} 占位符）</span>
-              <input type="text" name="command" placeholder="例如：claude -p --dangerously-skip-permissions {model_args} {prompt}" required />
-            </label>
-
-            <label class="field">
-              <span>能力定位（正面显示在卡片上）</span>
-              <textarea name="summary" rows="2" placeholder="说明该 Worker 负责的项目、目录或特长..."></textarea>
+              <span>擅长做什么（直接显示在卡片上）</span>
+              <textarea name="summary" rows="2" placeholder="用大白话说明它负责哪个目录、项目或特长..."></textarea>
             </label>
 
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
               <label class="field">
-                <span>工作目录 cwd</span>
-                <input type="text" name="cwd" value="~" placeholder="/Users/.../repo" />
+                <span>启动命令 *</span>
+                <input type="text" name="command" placeholder="例如：claude -p --dangerously-skip-permissions {model_args} {prompt}" required />
               </label>
               <label class="field">
-                <span>续接会话命令模板（可选）</span>
-                <input type="text" name="resume_command" placeholder="含 {session} 占位符" />
-              </label>
-            </div>
-
-            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
-              <label class="field">
-                <span>默认模型</span>
-                <input type="text" name="default_model" placeholder="可选" />
-              </label>
-              <label class="field">
-                <span>技能标签（逗号分隔）</span>
-                <input type="text" name="skills" placeholder="coding, git" />
-              </label>
-              <label class="field">
-                <span>审批策略</span>
+                <span>安全确认策略</span>
                 <select name="approval_policy">
-                  <option value="never">never (自动执行)</option>
-                  <option value="risk">risk (高危确认)</option>
-                  <option value="always">always (每次审批)</option>
+                  <option value="never">直接执行（不额外确认）</option>
+                  <option value="risk">敏感操作先问我</option>
+                  <option value="always">每次执行前都问我</option>
                 </select>
               </label>
             </div>
+
+            <details class="adv-details">
+              <summary>高级运行选项（工作目录 / 默认模型 / 技能标签）</summary>
+              <div class="stack-md">
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                  <label class="field">
+                    <span>工作目录</span>
+                    <input type="text" name="cwd" value="~" placeholder="/Users/.../repo" />
+                  </label>
+                  <label class="field">
+                    <span>继续对话命令（可选）</span>
+                    <input type="text" name="resume_command" placeholder="含 {session} 占位符" />
+                  </label>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                  <label class="field">
+                    <span>默认模型</span>
+                    <input type="text" name="default_model" placeholder="可选" />
+                  </label>
+                  <label class="field">
+                    <span>擅长领域标签（逗号分隔）</span>
+                    <input type="text" name="skills" placeholder="coding, git" />
+                  </label>
+                </div>
+              </div>
+            </details>
             <input type="hidden" name="model_flag" value="" />
             <input type="hidden" name="platform" value="cli" />
 
             <div class="row-between">
-              <span class="muted" style="font-size:12px">生成的卡片 ID 形如 <span class="mono">${escapeHtml(deviceId)}--&lt;key&gt;</span></span>
-              <button type="submit" class="btn btn-primary">${isLocal ? "保存并立即上线" : "生成挂载命令行"}</button>
+              <span class="muted" style="font-size:12px">生成后标识形如 <span class="mono">${escapeHtml(deviceId)}--&lt;代号&gt;</span></span>
+              <button type="submit" class="btn btn-primary">${isLocal ? "保存并立即上线" : "生成接入命令"}</button>
             </div>
           </form>
         `

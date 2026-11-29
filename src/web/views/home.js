@@ -1,8 +1,10 @@
 import { api } from "../api.js";
+import { bindWorkflowActionEvents, renderWorkflowActionControls } from "../components/workflow-actions.js";
 import { agentAvatar, agentStatusOf, deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
 import { renderMarkdown, stripMarkdown } from "../markdown.js";
 import { setState, store } from "../state.js";
 import {
+  actorDisplayName,
   bindAttachmentPreview,
   bindMarkdownCopy,
   escapeHtml,
@@ -13,6 +15,8 @@ import {
   sortDevicesForDisplay,
   stateLabel,
   stateTone,
+  workflowStatusLabel,
+  workflowStatusTone,
 } from "../utils.js";
 
 function isActiveTaskState(state) {
@@ -48,6 +52,54 @@ function scheduleStatusDotClass(sch) {
   return "is-idle";
 }
 
+function renderConfirmCard(run, agentMap) {
+  const isErr = run.status === "paused_error";
+  const stepIdx = Number(run.current_step_index ?? 0);
+  const steps = Array.isArray(run.steps) ? run.steps : [];
+  const step = steps[stepIdx] || {};
+  const stepState = run.step_states?.[stepIdx] || {};
+  const stepTasks = Array.isArray(run.step_tasks) ? run.step_tasks : [];
+
+  const previewParts = [];
+  const allAtts = [];
+  for (const stTask of stepTasks) {
+    const label = actorDisplayName(stTask.to_agent_id, agentMap);
+    if (stTask.state === "completed") {
+      const txt = stTask.receipt?.text || stTask.receipt?.summary || "";
+      if (txt) previewParts.push(stepTasks.length > 1 ? `**${label}**：\n${txt}` : txt);
+    } else if (stTask.error_message) {
+      previewParts.push(`**${label}** 出错：${stTask.error_message}`);
+    }
+    for (const att of stTask.receipt?.attachments || stTask.attachments || []) {
+      allAtts.push(att);
+    }
+  }
+  const bodyText = previewParts.join("\n\n") || run.error_message || stepState.summary || `第 ${stepIdx + 1} 步已完成`;
+  const bodyHtml = renderMarkdown(bodyText.slice(0, 2400)) || escapeHtml(bodyText);
+
+  return `
+    <div class="action-card ${isErr ? "is-auth" : ""}">
+      <div class="action-card-head">
+        <span class="avatar avatar-lg avatar-glyph">${uiIcon(isErr ? "shield" : "sparkles", 18)}</span>
+        <div class="action-card-title">
+          <div class="row" style="gap:8px;min-width:0;flex-wrap:wrap">
+            <span class="pill ${workflowStatusTone(run.status)}">${workflowStatusLabel(run.status)}</span>
+            <strong class="truncate">${escapeHtml(run.title || run.playbook_name || "多步协作")}</strong>
+          </div>
+          <div class="muted truncate action-card-sub">
+            第 ${stepIdx + 1}/${steps.length} 步「${escapeHtml(step.name || stepState.name || "")}」${isErr ? "执行受阻" : "已完成，等你确认"} · ${formatRelativeTime(run.updated_at)}
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-view-thread="${escapeHtml(run.context_id)}">查看详情 ${uiIcon("arrow-right", 12)}</button>
+      </div>
+
+      <div class="action-prompt md-content">${bodyHtml}</div>
+      ${renderAttachmentsBar(allAtts)}
+      ${renderWorkflowActionControls(run, { prefix: "wf" })}
+    </div>
+  `;
+}
+
 function renderActionCard(task, agentMap) {
   const isAuth = task.state === "auth-required";
   const ag = agentMap.get(task.to_agent_id);
@@ -66,18 +118,21 @@ function renderActionCard(task, agentMap) {
             <span class="pill ${stateTone(task.state)}">${stateLabel(task.state)}</span>
             <strong class="truncate">${escapeHtml(task.title)}</strong>
           </div>
-          <div class="muted truncate action-card-sub">指派给 ${escapeHtml(agentLabel)} · ${formatRelativeTime(task.updated_at)}</div>
+          <div class="muted truncate action-card-sub">交给 ${escapeHtml(agentLabel)} · ${formatRelativeTime(task.updated_at)}</div>
         </div>
-        <button type="button" class="btn btn-ghost btn-sm" data-view-thread="${escapeHtml(task.context_id)}">查看线程 ${uiIcon("arrow-right", 12)}</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-view-thread="${escapeHtml(task.context_id)}">查看详情 ${uiIcon("arrow-right", 12)}</button>
       </div>
       <div class="action-prompt md-content">${promptHtml}</div>
       ${renderAttachmentsBar(task.attachments || [])}
       ${
         isAuth
-          ? `<div class="action-reply-row">
-              <input type="text" placeholder="可选审批备注..." data-auth-note="${escapeHtml(task.id)}" />
-              <button type="button" class="btn btn-sm btn-danger" data-decide-deny="${escapeHtml(task.id)}">${uiIcon("x", 12)} 拒绝</button>
-              <button type="button" class="btn btn-sm btn-primary" data-decide-approve="${escapeHtml(task.id)}">${uiIcon("shield", 12)} 签名并放行</button>
+          ? `<div class="stack-sm">
+              <div class="action-reply-row">
+                <input type="text" placeholder="可选备注说明..." data-auth-note="${escapeHtml(task.id)}" />
+                <button type="button" class="btn btn-sm btn-danger" data-decide-deny="${escapeHtml(task.id)}">${uiIcon("x", 12)} 拒绝</button>
+                <button type="button" class="btn btn-sm btn-primary" data-decide-approve="${escapeHtml(task.id)}" title="将使用你的专属密钥签名确认放行">${uiIcon("shield", 12)} 批准执行</button>
+              </div>
+              <div class="muted" style="font-size:11px">安全提示：点击「批准执行」会使用你的专属密钥签名确认，仅你本人可操作。</div>
             </div>`
           : `<form class="action-reply-row" data-reply-form="${escapeHtml(task.id)}">
               <input type="text" name="reply" placeholder="输入补充说明并恢复执行..." required />
@@ -104,7 +159,6 @@ function taskRunMs(t) {
   return start && end >= start ? end - start : null;
 }
 
-// 看板关注「此刻」：进行中显示已运行时长，完成显示耗时，失败显示发生时间
 function taskTimeCell(t, now) {
   if (t.state === "working") return { text: `已运行 ${shortDuration(now - Number(t.claimed_at || t.created_at))}`, title: "开始执行至今" };
   if (t.state === "submitted") return { text: `排队 ${shortDuration(now - Number(t.created_at))}`, title: "进入队列至今" };
@@ -130,13 +184,12 @@ function renderTaskFeed(tasks, agentMap, emptyText) {
           const excerpt = t.error_message ? String(t.error_message).replace(/\s+/g, " ").trim() : stripMarkdown(t.receipt?.summary || "");
           const canCancel = t.state === "working" || t.state === "submitted";
           const canHandleFail = isUnresolvedFailedTask(t);
-          const fromSuffix = t.from_node && t.from_node !== "owner" ? ` ← ${t.from_node}` : "";
+          const fromSuffix = t.from_node && t.from_node !== "owner" ? ` ← ${actorDisplayName(t.from_node, agentMap)}` : "";
           const attCount = Number.isFinite(Number(t.attachment_count))
             ? Number(t.attachment_count)
             : (t.attachments?.length || 0) + (t.receipt?.attachments?.length || 0);
           const time = taskTimeCell(t, now);
 
-          // 固定列网格：状态 / 时间 / 操作三列定宽，避免有无按钮时时间列左右跳动
           return `
             <div class="task-feed-row ${isFailedTaskState(t.state) ? "is-err" : ""}" data-view-thread="${escapeHtml(t.context_id)}">
               ${agentAvatar(ag || { id: t.to_agent_id }, { size: "md" })}
@@ -156,7 +209,7 @@ function renderTaskFeed(tasks, agentMap, emptyText) {
                 canCancel
                   ? `<button type="button" class="btn btn-ghost btn-sm btn-icon" data-cancel-task="${escapeHtml(t.id)}" title="取消任务" aria-label="取消任务">${uiIcon("x", 13)}</button>`
                   : canHandleFail
-                    ? `<button type="button" class="btn btn-ghost btn-sm btn-icon" data-retry-task="${escapeHtml(t.id)}" title="重试任务" aria-label="重试任务">${uiIcon("retry", 13)}</button><button type="button" class="btn btn-ghost btn-sm btn-icon" data-resolve-task="${escapeHtml(t.id)}" title="标为已处理（消红）" aria-label="标为已处理">${uiIcon("check", 13)}</button>`
+                    ? `<button type="button" class="btn btn-ghost btn-sm btn-icon" data-retry-task="${escapeHtml(t.id)}" title="重新执行" aria-label="重新执行">${uiIcon("retry", 13)}</button><button type="button" class="btn btn-ghost btn-sm btn-icon" data-resolve-task="${escapeHtml(t.id)}" title="标为已知晓（忽略异常）" aria-label="标为已知晓">${uiIcon("check", 13)}</button>`
                     : ""
               }</span>
             </div>
@@ -212,9 +265,9 @@ function renderThroughputPanel(tasks, agentMap) {
         <h3 class="panel-title">${uiIcon("activity", 14)} 近 24 小时</h3>
         <div class="tp-metrics">
           <span><strong>${ok}</strong> 完成</span>
-          <span class="${fail ? "is-fail" : ""}" title="仅统计尚未标为已处理的失败"><strong>${fail}</strong> 未处理失败</span>
+          <span class="${fail ? "is-fail" : ""}" title="仅统计尚未处理的失败任务"><strong>${fail}</strong> 未处理失败</span>
           <span><strong>${total ? Math.round((ok / total) * 100) : "-"}${total ? "%" : ""}</strong> 成功率</span>
-          <span><strong>${median === null ? "-" : shortDuration(median)}</strong> 中位耗时</span>
+          <span><strong>${median === null ? "-" : shortDuration(median)}</strong> 平均耗时</span>
         </div>
       </div>
       ${
@@ -256,6 +309,7 @@ function renderThroughputPanel(tasks, agentMap) {
     </section>
   `;
 }
+
 function renderNodeCapacityPanel(devices, allAgents) {
   const agents = sortAgentsForDisplay(allAgents);
   const cloudAgents = agents.filter((a) => a.kind !== "device-worker");
@@ -265,12 +319,12 @@ function renderNodeCapacityPanel(devices, allAgents) {
   return `
     <section class="panel">
       <div class="panel-head">
-        <h3 class="panel-title">${uiIcon("cpu", 14)} 节点负载</h3>
+        <h3 class="panel-title">${uiIcon("cpu", 14)} 电脑与 Agent 状态</h3>
         <button type="button" class="btn btn-ghost btn-sm" id="home-goto-agents">管理全部 →</button>
       </div>
       ${
         !sortedDevices.length && !cloudAgents.length
-          ? `<div class="panel-empty">暂未接入电脑节点或独立 Agent，可点击顶栏「+ 接入 Agent / 电脑」。</div>`
+          ? `<div class="panel-empty">暂未接入电脑或 Agent，可点击右上角「+ 接入 Agent / 电脑」。</div>`
           : `<div>
               ${sortedDevices
                 .map((d) => {
@@ -295,7 +349,7 @@ function renderNodeCapacityPanel(devices, allAgents) {
                           <span>在线 ${devOnline}/${devWorkers.length} · ${formatRelativeTime(d.last_seen_at)}</span>
                         </div>
                       </div>
-                      <div class="host-load" title="并发槽位 ${used}/${cap}">
+                      <div class="host-load" title="同时运行槽位 ${used}/${cap}">
                         <span class="mono">${used}/${cap}</span>
                         <div class="mini-meter">
                           <div class="mini-meter-fill ${pct >= 80 ? "is-warn" : used > 0 ? "is-busy" : ""}" style="width:${pct}%"></div>
@@ -310,7 +364,7 @@ function renderNodeCapacityPanel(devices, allAgents) {
                   ? `<div class="host-row" id="home-goto-cloud">
                       <span class="avatar avatar-lg avatar-glyph">${uiIcon("sparkles", 18)}</span>
                       <div class="host-main">
-                        <strong class="truncate host-name">独立 / 云端 Agent</strong>
+                        <strong class="truncate host-name">云端 / 独立 Agent</strong>
                         <div class="host-sub">
                           <span class="host-workers">${cloudAgents
                             .slice(0, 5)
@@ -345,7 +399,7 @@ function renderScheduleSummaryPanel(schedules, agentMap) {
   return `
     <section class="panel">
       <div class="panel-head">
-        <h3 class="panel-title">${uiIcon("clock", 14)} 定时巡检</h3>
+        <h3 class="panel-title">${uiIcon("clock", 14)} 定时任务</h3>
         <button type="button" class="btn btn-ghost btn-sm" id="home-goto-schedules">查看全部 →</button>
       </div>
       ${
@@ -376,7 +430,7 @@ function renderScheduleSummaryPanel(schedules, agentMap) {
                 })
                 .join("")}
             </div>`
-          : `<div class="panel-empty">暂无已登记的定时任务</div>`
+          : `<div class="panel-empty">暂无已设置的定时任务</div>`
       }
     </section>
   `;
@@ -390,10 +444,13 @@ export function renderHomeView(container, refreshFn) {
   const devices = s.devices || [];
   const tasks = s.tasks || [];
   const actions = s.pending_actions || [];
+  const confirms = s.pending_confirms || [];
+  const playbooks = s.playbooks || [];
   const schedules = s.schedules || [];
   const agentMap = new Map(agents.map((a) => [a.id, a]));
 
   const cutoff24h = Date.now() - 86_400_000;
+  const totalPending = actions.length + confirms.length;
   const authCount = actions.filter((t) => t.state === "auth-required").length;
   const inputCount = actions.length - authCount;
   const activeTasks = tasks.filter((t) => isActiveTaskState(t.state));
@@ -411,7 +468,6 @@ export function renderHomeView(container, refreshFn) {
   const healthyCount = schedules.filter((sch) => sch.health === "healthy" || sch.health === "running").length;
   const runningSchCount = schedules.filter((sch) => sch.health === "running").length;
 
-  // 首页只回答「此刻要关注什么」；按线程翻历史交给「对话线程」页。待我处理的任务已在上方卡片展示，看板不再重复
   const runningTasks = tasks.filter((t) => t.state === "working" || t.state === "submitted");
   const recentFailed = failedTasks.filter((t) => Number(t.updated_at || 0) >= cutoff24h);
   const recentDone = tasks
@@ -419,44 +475,50 @@ export function renderHomeView(container, refreshFn) {
     .sort((a, b) => Number(b.completed_at || b.updated_at) - Number(a.completed_at || a.updated_at));
 
   const BOARD_FILTERS = [
-    { id: "running", label: `进行中 ${runningTasks.length}`, items: runningTasks, empty: "没有正在执行或排队的任务" },
+    { id: "running", label: `进行中 ${runningTasks.length}`, items: runningTasks, empty: "当前没有正在进行或排队的任务" },
     { id: "failed", label: `失败`, errCount: recentFailed.length, items: recentFailed, empty: "近 24 小时没有失败的任务" },
     { id: "done", label: `最近完成 ${recentDone.length}`, items: recentDone, empty: "近 24 小时还没有完成的任务" },
   ];
   const boardFilter = BOARD_FILTERS.find((f) => f.id === store.homeTaskFilter) || (runningTasks.length ? BOARD_FILTERS[0] : recentFailed.length ? BOARD_FILTERS[1] : BOARD_FILTERS[2]);
   const BOARD_LIMIT = 8;
+
+  const pendingMetaParts = [];
+  if (confirms.length) pendingMetaParts.push(`待确认 ${confirms.length}`);
+  if (authCount) pendingMetaParts.push(`批准 ${authCount}`);
+  if (inputCount) pendingMetaParts.push(`追问 ${inputCount}`);
+
   container.innerHTML = `
     <section class="kpi-strip">
       <div class="kpi-cell" id="kpi-actions">
         <div class="kpi-cell-head">
           <span class="kpi-label-text">${uiIcon("inbox", 13)} 待我处理</span>
-          <span class="status-dot ${actions.length ? "is-fail" : "is-ok"}"></span>
+          <span class="status-dot ${totalPending ? "is-fail" : "is-ok"}"></span>
         </div>
-        <div class="kpi-num ${actions.length ? "is-alert" : ""}">${actions.length}</div>
-        <div class="kpi-meta">${actions.length ? `审批 ${authCount} · 追问 ${inputCount}` : "队列无阻塞"}</div>
+        <div class="kpi-num ${totalPending ? "is-alert" : ""}">${totalPending}</div>
+        <div class="kpi-meta">${totalPending ? pendingMetaParts.join(" · ") : "目前都很顺畅"}</div>
       </div>
 
       <div class="kpi-cell" id="kpi-tasks">
         <div class="kpi-cell-head">
-          <span class="kpi-label-text">${uiIcon("activity", 13)} 任务队列</span>
+          <span class="kpi-label-text">${uiIcon("activity", 13)} 任务进度</span>
           <span class="status-dot ${activeTasks.length ? "is-run" : "is-idle"}"></span>
         </div>
-        <div class="kpi-num">${activeTasks.length} <span class="kpi-num-unit">执行中</span></div>
+        <div class="kpi-num">${activeTasks.length} <span class="kpi-num-unit">进行中</span></div>
         <div class="kpi-meta">24h 完成 ${done24h}${fail24h ? ` · 未处理失败 ${fail24h}` : ""}</div>
       </div>
 
       <div class="kpi-cell" id="kpi-nodes">
         <div class="kpi-cell-head">
-          <span class="kpi-label-text">${uiIcon("cpu", 13)} 节点与算力</span>
-          <span class="status-dot ${onlineDevices ? "is-ok" : "is-idle"}"></span>
+          <span class="kpi-label-text">${uiIcon("cpu", 13)} 设备与 Agent</span>
+          <span class="status-dot ${onlineDevices || onlineAgents ? "is-ok" : "is-idle"}"></span>
         </div>
-        <div class="kpi-num">${onlineDevices}/${devices.length} <span class="kpi-num-unit">台在线</span></div>
-        <div class="kpi-meta">Agent ${onlineAgents}/${agents.length} · 并发 ${activeSlots}/${totalSlots}</div>
+        <div class="kpi-num">${onlineDevices}/${devices.length} <span class="kpi-num-unit">台电脑在线</span></div>
+        <div class="kpi-meta">Agent ${onlineAgents}/${agents.length} · 同时执行 ${activeSlots}/${totalSlots}</div>
       </div>
 
       <div class="kpi-cell" id="kpi-schedules">
         <div class="kpi-cell-head">
-          <span class="kpi-label-text">${uiIcon("clock", 13)} 定时巡检</span>
+          <span class="kpi-label-text">${uiIcon("clock", 13)} 定时任务</span>
           <span class="status-dot ${abnormalCount ? "is-fail" : schedules.length ? "is-ok" : "is-idle"}"></span>
         </div>
         <div class="kpi-num ${abnormalCount ? "is-alert" : ""}">
@@ -469,20 +531,40 @@ export function renderHomeView(container, refreshFn) {
               : runningSchCount
                 ? `${runningSchCount} 运行中`
                 : schedules.length
-                  ? "巡检正常"
-                  : "暂未登记"
+                  ? "全部正常"
+                  : "暂未设置"
           }
         </div>
       </div>
     </section>
 
     ${
-      actions.length
+      totalPending
         ? `<section id="home-actions-section" style="margin-bottom:18px">
             <div class="section-header" style="margin-top:0">
-              <h2 class="section-title">待我处理 <span class="section-count">${actions.length}</span></h2>
+              <h2 class="section-title">待我处理 <span class="section-count">${totalPending}</span></h2>
             </div>
-            <div class="action-list">${actions.map((t) => renderActionCard(t, agentMap)).join("")}</div>
+            <div class="action-list">
+              ${confirms.map((run) => renderConfirmCard(run, agentMap)).join("")}
+              ${actions.map((t) => renderActionCard(t, agentMap)).join("")}
+            </div>
+          </section>`
+        : ""
+    }
+
+    ${
+      playbooks.length
+        ? `<section class="playbook-quick-bar">
+            <span class="playbook-quick-label">${uiIcon("sparkles", 13)} 场景模板一键协作：</span>
+            ${playbooks
+              .slice(0, 6)
+              .map(
+                (p) => `<button type="button" class="playbook-quick-btn" data-quick-playbook="${escapeHtml(p.id)}" title="${escapeHtml(p.description || p.name)}">
+                  <span>${escapeHtml(p.icon || "✨")}</span>
+                  <span>${escapeHtml(p.name)}</span>
+                </button>`
+              )
+              .join("")}
           </section>`
         : ""
     }
@@ -493,7 +575,7 @@ export function renderHomeView(container, refreshFn) {
         <section class="panel">
           <div class="panel-head">
             <div class="row" style="gap:10px;flex-wrap:nowrap;min-width:0">
-              <h2 class="panel-title">${uiIcon("cpu", 14)} 执行看板</h2>
+              <h2 class="panel-title">${uiIcon("cpu", 14)} 任务动态</h2>
               <div class="seg-control">
                 ${BOARD_FILTERS.map(
                   (item) => `
@@ -507,16 +589,16 @@ export function renderHomeView(container, refreshFn) {
             <div class="row" style="gap:6px;flex-shrink:0">
               ${
                 boardFilter.id === "failed" && recentFailed.length > 0
-                  ? `<button type="button" class="btn btn-ghost btn-sm" id="home-resolve-all-failed" data-resolve-since="${cutoff24h}" data-resolve-count="${recentFailed.length}" title="将近 24 小时内的未处理失败标为已处理">${uiIcon("check", 12)} 全部已处理</button>`
+                  ? `<button type="button" class="btn btn-ghost btn-sm" id="home-resolve-all-failed" data-resolve-since="${cutoff24h}" data-resolve-count="${recentFailed.length}" title="将近 24 小时内的未处理失败标为已知晓">${uiIcon("check", 12)} 全部已知晓</button>`
                   : ""
               }
-              <button type="button" class="btn btn-ghost btn-sm" id="home-goto-threads">历史线程 →</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="home-goto-threads">全部记录 →</button>
             </div>
           </div>
           ${renderTaskFeed(boardFilter.items.slice(0, BOARD_LIMIT), agentMap, boardFilter.empty)}
           ${
             boardFilter.items.length > BOARD_LIMIT
-              ? `<button type="button" class="board-more" id="home-board-more">还有 ${boardFilter.items.length - BOARD_LIMIT} 个，去对话线程查看 →</button>`
+              ? `<button type="button" class="board-more" id="home-board-more">还有 ${boardFilter.items.length - BOARD_LIMIT} 条，去任务记录查看 →</button>`
               : ""
           }
         </section>
@@ -550,6 +632,19 @@ export function renderHomeView(container, refreshFn) {
     setState({ activeTab: "agents", agentFilter: "cloud" });
   });
   container.querySelector("#home-goto-schedules")?.addEventListener("click", () => setState({ activeTab: "schedules" }));
+
+  container.querySelectorAll("[data-quick-playbook]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = btn.getAttribute("data-quick-playbook") || "";
+      setState({
+        showDispatchModal: true,
+        dispatchMode: "template",
+        dispatchPlaybookId: pid,
+        dispatchPreselect: [],
+        dispatchContextId: "",
+      });
+    });
+  });
 
   container.querySelectorAll("[data-goto-schedules]").forEach((el) => {
     el.addEventListener("click", () => setState({ activeTab: "schedules" }));
@@ -592,13 +687,15 @@ function bindHomeEvents(container, refreshFn) {
     });
   });
 
+  bindWorkflowActionEvents(container, { prefix: "wf", reloadFn: refreshFn, cancelSource: "在首页概览" });
+
   container.querySelectorAll("[data-cancel-task]").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
       const id = btn.getAttribute("data-cancel-task");
       if (btn.closest(".action-card") && !confirm("确认取消这个等待回复的任务吗？")) return;
       try {
-        await api.cancelTask(id, "机主在概览取消任务");
+        await api.cancelTask(id, "控制台概览取消任务");
         showToast("任务已取消");
         await refreshFn();
       } catch (err) {
@@ -616,8 +713,8 @@ function bindHomeEvents(container, refreshFn) {
         const dropped = Number(res?.dropped_attachments || 0);
         showToast(
           dropped > 0
-            ? `已重新派发任务（原任务有 ${dropped} 个临时附件已过期未携带）`
-            : "已重新派发任务，旧失败已自动消红"
+            ? `已重新发起任务（原任务有 ${dropped} 个临时附件已过期未携带）`
+            : "已重新发起任务"
         );
         await refreshFn();
       } catch (err) {
@@ -632,7 +729,7 @@ function bindHomeEvents(container, refreshFn) {
       const id = btn.getAttribute("data-resolve-task");
       try {
         await api.resolveTask(id);
-        showToast("已标为已处理");
+        showToast("已标为已知晓");
         await refreshFn();
       } catch (err) {
         showToast(err.message, true);
@@ -644,10 +741,10 @@ function bindHomeEvents(container, refreshFn) {
     const btn = e.currentTarget;
     const sinceMs = Number(btn?.getAttribute?.("data-resolve-since") || 0) || undefined;
     const cnt = Number(btn?.getAttribute?.("data-resolve-count") || 0);
-    if (!confirm(`确认将近 24 小时内的 ${cnt || "全部"} 条未处理失败标为已处理吗？`)) return;
+    if (!confirm(`确认将近 24 小时内的 ${cnt || "全部"} 条未处理失败标为已知晓吗？`)) return;
     try {
       const res = await api.resolveAllFailed(sinceMs ? { sinceMs } : {});
-      showToast(res.resolved_count ? `已将 ${res.resolved_count} 条失败标为已处理` : "当前没有未处理的失败任务");
+      showToast(res.resolved_count ? `已将 ${res.resolved_count} 条失败标为已知晓` : "当前没有未处理的失败任务");
       await refreshFn();
     } catch (err) {
       showToast(err.message, true);
@@ -660,7 +757,7 @@ function bindHomeEvents(container, refreshFn) {
       const note = container.querySelector(`[data-auth-note="${CSS.escape(id)}"]`)?.value || "";
       try {
         await api.decideApproval(id, "approve", note);
-        showToast("已使用 Hub 私钥签名放行");
+        showToast("已签名批准执行");
         await refreshFn();
       } catch (err) {
         showToast(err.message, true);
@@ -671,7 +768,7 @@ function bindHomeEvents(container, refreshFn) {
   container.querySelectorAll("[data-decide-deny]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.getAttribute("data-decide-deny");
-      const note = container.querySelector(`[data-auth-note="${CSS.escape(id)}"]`)?.value || "机主拒绝";
+      const note = container.querySelector(`[data-auth-note="${CSS.escape(id)}"]`)?.value || "拒绝执行";
       try {
         await api.decideApproval(id, "deny", note);
         showToast("已拒绝该任务");
@@ -689,7 +786,7 @@ function bindHomeEvents(container, refreshFn) {
       const text = new FormData(form).get("reply");
       try {
         await api.replyTask(id, String(text || "").trim());
-        showToast("回复已投递，任务恢复排队");
+        showToast("回复已发送，任务继续执行");
         await refreshFn();
       } catch (err) {
         showToast(err.message, true);

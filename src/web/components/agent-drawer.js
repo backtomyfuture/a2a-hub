@@ -71,27 +71,27 @@ export function renderAgentDrawer(root, refreshFn) {
             <input type="text" name="name" value="${escapeHtml(agent.name)}" required />
           </label>
           <label class="field">
-            <span>能力定位（清晰展示在卡片正面，让调度者 3 秒看懂它能做什么）</span>
+            <span>擅长做什么（展示在卡片正面，方便一眼选对它）</span>
             <textarea name="summary" rows="2">${escapeHtml(agent.summary || "")}</textarea>
           </label>
           <label class="field">
-            <span>机主内部备注（仅在详情抽屉可见）</span>
+            <span>私人备注（仅自己可见）</span>
             <input type="text" name="note" value="${escapeHtml(agent.note || "")}" placeholder="例如：高费用模型慎用 / 仅工作时间运行" />
           </label>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
             <label class="field">
-              <span>角色定位</span>
+              <span>角色分工</span>
               <select name="role">
-                <option value="worker" ${agent.role === "worker" ? "selected" : ""}>Worker (执行者)</option>
-                <option value="leader" ${agent.role === "leader" ? "selected" : ""}>Leader (协调调度者)</option>
+                <option value="worker" ${agent.role === "worker" ? "selected" : ""}>执行 Agent（专注干活）</option>
+                <option value="leader" ${agent.role === "leader" ? "selected" : ""}>总管 Agent（可给别人派活）</option>
               </select>
             </label>
             <label class="field">
-              <span>审批策略</span>
+              <span>安全确认策略</span>
               <select name="approval_policy">
-                <option value="never" ${agent.approval_policy === "never" ? "selected" : ""}>never (自动执行)</option>
-                <option value="risk" ${agent.approval_policy === "risk" ? "selected" : ""}>risk (高危命令需确认)</option>
-                <option value="always" ${agent.approval_policy === "always" ? "selected" : ""}>always (每次均需签名审批)</option>
+                <option value="never" ${agent.approval_policy === "never" ? "selected" : ""}>直接执行（不额外确认）</option>
+                <option value="risk" ${agent.approval_policy === "risk" ? "selected" : ""}>敏感操作先问我</option>
+                <option value="always" ${agent.approval_policy === "always" ? "selected" : ""}>每次执行前都问我</option>
               </select>
             </label>
           </div>
@@ -101,56 +101,61 @@ export function renderAgentDrawer(root, refreshFn) {
               <input type="text" name="default_model" value="${escapeHtml(agent.default_model || "")}" placeholder="如 claude-sonnet-4-5" />
             </label>
             <label class="field">
-              <span>技能标签（逗号分隔）</span>
+              <span>擅长标签（逗号分隔）</span>
               <input type="text" name="skills" value="${escapeHtml((agent.skills || []).join(", "))}" />
             </label>
           </div>
 
-          ${
-            !isDeviceWorker
-              ? `
-            <label class="field">
-              <span>Webhook 回调 URL（可选，新任务门铃通知）</span>
-              <input type="url" name="webhook_url" value="${escapeHtml(agent.webhook_url || "")}" placeholder="https://..." />
-            </label>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-              <label class="field">
-                <span>Webhook 签名密钥（留空保持不变）</span>
-                <input type="password" name="webhook_secret" placeholder="${agent.webhook_has_secret ? "已设置 (" + escapeHtml(agent.webhook_secret_masked) + ")" : "未设置"}" />
-              </label>
-              <label class="field">
-                <span>签名请求头</span>
-                <input type="text" name="webhook_header" value="${escapeHtml(agent.webhook_header || "X-A2A-Signature")}" />
-              </label>
+          <details class="adv-details">
+            <summary>高级连接与运行设置</summary>
+            <div class="stack-md">
+              ${
+                !isDeviceWorker
+                  ? `
+                <label class="field">
+                  <span>新任务通知网址（Webhook URL，可选）</span>
+                  <input type="url" name="webhook_url" value="${escapeHtml(agent.webhook_url || "")}" placeholder="https://..." />
+                </label>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                  <label class="field">
+                    <span>签名密钥（留空保持不变）</span>
+                    <input type="password" name="webhook_secret" placeholder="${agent.webhook_has_secret ? "已设置 (" + escapeHtml(agent.webhook_secret_masked) + ")" : "未设置"}" />
+                  </label>
+                  <label class="field">
+                    <span>安全校验请求头</span>
+                    <input type="text" name="webhook_header" value="${escapeHtml(agent.webhook_header || "X-A2A-Signature")}" />
+                  </label>
+                </div>
+              `
+                  : agent.is_local_worker
+                    ? `
+                <label class="field">
+                  <span>工作目录（保存到本机 workers.json）</span>
+                  <input type="text" name="cwd" value="${escapeHtml(agent.worker_config?.cwd || "~")}" />
+                </label>
+                <label class="field">
+                  <span>启动命令</span>
+                  <input type="text" name="command" value="${escapeHtml(agent.worker_config?.command || "")}" />
+                </label>
+                <label class="field">
+                  <span>继续对话命令（可选）</span>
+                  <input type="text" name="resume_command" value="${escapeHtml(agent.worker_config?.resume_command || "")}" placeholder="含 {session} 占位符" />
+                </label>
+              `
+                    : `
+                <div class="card" style="padding:12px;background:var(--bg)">
+                  <div style="font-weight:600;margin-bottom:4px">所在电脑：${escapeHtml(parentDev?.name || agent.device_id)}</div>
+                  <div class="muted" style="font-size:12px">这台电脑上的工具由该电脑的本地配置维护（系统 ${escapeHtml(parentDev?.os_info || "-")}，最多同时 ${parentDev?.max_concurrent || 4} 个）。</div>
+                </div>
+              `
+              }
             </div>
-          `
-              : agent.is_local_worker
-                ? `
-            <label class="field">
-              <span>工作目录 cwd（Hub 本机 Worker，保存后写入 workers.json）</span>
-              <input type="text" name="cwd" value="${escapeHtml(agent.worker_config?.cwd || "~")}" />
-            </label>
-            <label class="field">
-              <span>执行命令模板</span>
-              <input type="text" name="command" value="${escapeHtml(agent.worker_config?.command || "")}" />
-            </label>
-            <label class="field">
-              <span>续接会话命令模板（可选）</span>
-              <input type="text" name="resume_command" value="${escapeHtml(agent.worker_config?.resume_command || "")}" placeholder="含 {session} 占位符" />
-            </label>
-          `
-                : `
-            <div class="card" style="padding:12px;background:var(--bg)">
-              <div style="font-weight:600;margin-bottom:4px">所属设备：${escapeHtml(parentDev?.name || agent.device_id)}</div>
-              <div class="muted" style="font-size:12px">远端 CLI Worker 的执行命令与工作目录由该电脑上的 workers.json 本地管理（系统参数 ${escapeHtml(parentDev?.os_info || "-")}，并发 ${parentDev?.max_concurrent || 4}）。</div>
-            </div>
-          `
-          }
+          </details>
 
           <div class="row-between">
-            <button type="submit" class="btn btn-primary">保存配置</button>
+            <button type="submit" class="btn btn-primary">保存设置</button>
             <div class="row">
-              ${!isDeviceWorker && agent.webhook_url ? `<button type="button" class="btn btn-secondary btn-sm" id="drawer-test-webhook">测试 Webhook</button>` : ""}
+              ${!isDeviceWorker && agent.webhook_url ? `<button type="button" class="btn btn-secondary btn-sm" id="drawer-test-webhook">测试通知连接</button>` : ""}
               <button type="button" class="btn btn-danger btn-sm" id="drawer-delete-agent">删除</button>
             </div>
           </div>
@@ -160,13 +165,13 @@ export function renderAgentDrawer(root, refreshFn) {
           !isDeviceWorker
             ? `
           <div class="section-header" style="margin-top:20px">
-            <h3 style="margin:0;font-size:14px">连接凭据与接入提示词</h3>
+            <h3 style="margin:0;font-size:14px">连接密码与接入说明</h3>
             <div class="row">
-              <button class="btn btn-secondary btn-sm" id="drawer-view-onboarding">查看提示词</button>
-              <button class="btn btn-secondary btn-sm" id="drawer-rotate-token">重新生成 Token</button>
+              <button class="btn btn-secondary btn-sm" id="drawer-view-onboarding">查看说明</button>
+              <button class="btn btn-secondary btn-sm" id="drawer-rotate-token">重设密码</button>
             </div>
           </div>
-          <div class="muted mono">当前 Token 前缀：${escapeHtml(agent.token_prefix || "无")}</div>
+          <div class="muted mono">当前密码前缀：${escapeHtml(agent.token_prefix || "无")}</div>
           <div id="drawer-onboarding-box" class="stack-sm hidden" style="margin-top:10px"></div>
         `
             : ""
@@ -174,7 +179,7 @@ export function renderAgentDrawer(root, refreshFn) {
 
         <div class="section-header" style="margin-top:22px">
           <h3 style="margin:0;font-size:14px">最近任务</h3>
-          <button class="btn btn-sm btn-primary" id="drawer-dispatch-btn">向它派任务</button>
+          <button class="btn btn-sm btn-primary" id="drawer-dispatch-btn">给它发任务</button>
         </div>
         ${
           tasks.length

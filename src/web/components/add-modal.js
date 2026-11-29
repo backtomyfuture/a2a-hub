@@ -58,16 +58,16 @@ export function renderAddModal(root, refreshFn) {
     <div class="modal-backdrop" data-modal-backdrop>
       <div class="modal-card">
         <div class="row-between" style="margin-bottom:14px">
-          <h2 style="margin:0;font-size:18px">接入能力节点</h2>
+          <h2 style="margin:0;font-size:18px">添加新 Agent 或电脑</h2>
           <button class="btn btn-ghost btn-sm" id="add-modal-close">关闭</button>
         </div>
 
         <div class="filter-bar" style="margin-bottom:16px">
           <button class="filter-chip ${modalTab === "agent" ? "active" : ""}" data-add-tab="agent">
-            接入独立 Agent（云端 / Bot / 脚本）
+            接入独立 Agent（云端助手 / 机器人）
           </button>
           <button class="filter-chip ${modalTab === "device" ? "active" : ""}" data-add-tab="device">
-            挂载一台电脑（自动发现本机 26 种常见 CLI Agent）
+            连接一台电脑（自动发现本机 AI 工具）
           </button>
         </div>
 
@@ -174,10 +174,16 @@ export function renderAddModal(root, refreshFn) {
       if (!tpl) return "";
       if (tpl.hint) return tpl.hint;
       if (tpl.id === "generic") {
-        return "通用模式（HTTP 提示词优先）：可自由组合下方角色与接收方式（定时轮询 / 长连接 / Webhook 回调）。";
+        return "自由配置模式：可自定义它能不能给别人派活，以及如何接收新任务。";
       }
-      const connectHint = tpl.preferred_connect === "mcp" ? "MCP 优先，支持切换 HTTP" : "HTTP 提示词优先";
-      return `已套用「${tpl.name}」预设：角色 ${tpl.role}、接收模式 ${tpl.transport}、轮询/在线窗口 ${tpl.poll_interval_min} 分钟、${connectHint}（仍可下方微调）。`;
+      const roleTxt = tpl.role === "leader" ? "总管 Agent" : "执行 Agent";
+      const transTxt = tpl.transport === "webhook"
+        ? "有任务时自动通知"
+        : tpl.transport === "longpoll"
+          ? "实时在线等待"
+          : `每 ${tpl.poll_interval_min || 5} 分钟检查一次`;
+      const connectHint = tpl.preferred_connect === "mcp" ? "优先使用插件直连（也支持接入说明）" : "优先发送一段接入说明（也支持插件）";
+      return `已套用「${tpl.name}」推荐设置：${roleTxt} · ${transTxt} · ${connectHint}。`;
     };
 
     tplSelect?.addEventListener("change", () => {
@@ -279,16 +285,22 @@ export function renderAddModal(root, refreshFn) {
 }
 
 function renderAgentForm(templates, activeTpl) {
+  const roleTxt = activeTpl.role === "leader" ? "总管 Agent" : "执行 Agent";
+  const transTxt = activeTpl.transport === "webhook"
+    ? "有任务时自动通知"
+    : activeTpl.transport === "longpoll"
+      ? "实时在线等待"
+      : `每 ${activeTpl.poll_interval_min || 5} 分钟检查一次`;
   const hint =
     activeTpl.hint ||
     (activeTpl.id === "generic"
-      ? "通用模式（HTTP 提示词优先）：可自由组合下方角色与接收方式（定时轮询 / 长连接 / Webhook 回调）。"
-      : `已套用「${activeTpl.name}」预设：角色 ${activeTpl.role}、接收模式 ${activeTpl.transport}、轮询/在线窗口 ${activeTpl.poll_interval_min} 分钟、${activeTpl.preferred_connect === "mcp" ? "MCP 优先，支持切换 HTTP" : "HTTP 提示词优先"}（仍可下方微调）。`);
+      ? "自由配置模式：可自定义它能不能给别人派活，以及如何接收新任务。"
+      : `已套用「${activeTpl.name}」推荐设置：${roleTxt} · ${transTxt} · ${activeTpl.preferred_connect === "mcp" ? "优先使用插件直连" : "优先发送一段接入说明"}。`);
 
   return `
     <form id="form-create-agent" class="stack-md">
       <label class="field">
-        <span>1. 平台模板（通用为自由配置，选平台则自动填好参数）</span>
+        <span>1. 选择平台模板（选好后会自动填好推荐配置）</span>
         <select id="select-agent-template" name="platform">
           ${templates
             .map(
@@ -305,56 +317,59 @@ function renderAgentForm(templates, activeTpl) {
 
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <label class="field">
-          <span>2. 显示名称 *</span>
-          <input type="text" name="name" value="${escapeHtml(activeTpl.default_name || "")}" placeholder="例如：Muse / 科研助手 / Grok" required />
+          <span>2. 给它起个名字 *</span>
+          <input type="text" name="name" value="${escapeHtml(activeTpl.default_name || "")}" placeholder="例如：Muse / 科研助手 / 豆包" required />
         </label>
         <label class="field">
-          <span>英文 ID（可选，自动生成）</span>
-          <input type="text" name="id" value="${escapeHtml(activeTpl.default_id || "")}" placeholder="如 muse-leader" />
+          <span>3. 角色分工</span>
+          <select name="role">
+            <option value="leader" ${activeTpl.role === "leader" ? "selected" : ""}>总管 Agent（可调度其他人）</option>
+            <option value="worker" ${activeTpl.role !== "leader" ? "selected" : ""}>执行 Agent（专注完成任务）</option>
+          </select>
         </label>
       </div>
 
       <label class="field">
-        <span>能力定位（清晰说明它擅长什么、合适接什么任务）*</span>
-        <textarea name="summary" rows="2" placeholder="一句话描述该 Agent 的职责与专长..." required>${escapeHtml(activeTpl.summary_hint || "")}</textarea>
+        <span>4. 它擅长做什么（用大白话写清楚，方便分派或让总管调用）*</span>
+        <textarea name="summary" rows="2" placeholder="一句话说明这个 Agent 负责什么、最擅长哪类事..." required>${escapeHtml(activeTpl.summary_hint || "")}</textarea>
       </label>
-
-      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
-        <label class="field">
-          <span>角色</span>
-          <select name="role">
-            <option value="leader" ${activeTpl.role === "leader" ? "selected" : ""}>Leader (可调度)</option>
-            <option value="worker" ${activeTpl.role !== "leader" ? "selected" : ""}>Worker (执行者)</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>接收模式</span>
-          <select name="transport">
-            <option value="poll" ${activeTpl.transport === "poll" ? "selected" : ""}>定时轮询 (Poll)</option>
-            <option value="longpoll" ${activeTpl.transport === "longpoll" ? "selected" : ""}>长连接 (Longpoll)</option>
-            <option value="webhook" ${activeTpl.transport === "webhook" ? "selected" : ""}>Webhook 回调</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>轮询间隔 / 在线窗口 (分钟)</span>
-          <input type="number" name="poll_interval_min" min="1" max="120" value="${Number(activeTpl.poll_interval_min || 5)}" />
-        </label>
-      </div>
 
       <div id="agent-webhook-fields" class="${activeTpl.transport === "webhook" ? "" : "hidden"}" style="display:grid;grid-template-columns:2fr 1fr;gap:10px">
         <label class="field">
-          <span>Webhook URL *</span>
+          <span>通知接收网址（Webhook URL）*</span>
           <input type="url" name="webhook_url" placeholder="${escapeHtml(activeTpl.webhook_url_placeholder || "https://...")}" ${activeTpl.transport === "webhook" ? "required" : ""} />
         </label>
         <label class="field">
-          <span id="agent-webhook-secret-label">${activeTpl.webhook_header === "Authorization" ? "Webhook 密钥 / Bearer key（对方 routine key）" : "HMAC 签名密钥（可选）"}</span>
+          <span id="agent-webhook-secret-label">${activeTpl.webhook_header === "Authorization" ? "对方密钥 / Bearer key" : "安全签名密钥（可选）"}</span>
           <input type="text" name="webhook_secret" placeholder="${escapeHtml(activeTpl.webhook_key_placeholder || "secret")}" />
         </label>
       </div>
 
+      <details class="adv-details" ${activeTpl.id === "generic" ? "open" : ""}>
+        <summary>高级连接设置（英文代号 / 接收方式 / 检查频率）</summary>
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
+          <label class="field">
+            <span>英文代号（可留空自动生成）</span>
+            <input type="text" name="id" value="${escapeHtml(activeTpl.default_id || "")}" placeholder="如 muse-leader" />
+          </label>
+          <label class="field">
+            <span>新任务接收方式</span>
+            <select name="transport">
+              <option value="poll" ${activeTpl.transport === "poll" ? "selected" : ""}>定时来领任务</option>
+              <option value="longpoll" ${activeTpl.transport === "longpoll" ? "selected" : ""}>实时保持在线</option>
+              <option value="webhook" ${activeTpl.transport === "webhook" ? "selected" : ""}>有任务时主动通知它</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>检查频率 / 在线时长 (分钟)</span>
+            <input type="number" name="poll_interval_min" min="1" max="120" value="${Number(activeTpl.poll_interval_min || 5)}" />
+          </label>
+        </div>
+      </details>
+
       <div class="row-between" style="padding-top:6px">
-        <span class="muted" style="font-size:12px">创建后立即激活可用，无需再手动通过准入池。</span>
-        <button type="submit" class="btn btn-primary">创建并生成接入提示词</button>
+        <span class="muted" style="font-size:12px">创建后立即可以使用，不需要额外审核。</span>
+        <button type="submit" class="btn btn-primary">创建并生成接入说明</button>
       </div>
     </form>
   `;
@@ -364,36 +379,36 @@ function renderDeviceForm() {
   return `
     <form id="form-create-device" class="stack-md">
       <div class="card" style="background:var(--bg);padding:12px">
-        <div style="font-weight:600;margin-bottom:4px">零前置一行挂载说明</div>
+        <div style="font-weight:600;margin-bottom:4px">一行命令自动连接你的电脑</div>
         <div class="muted" style="font-size:12px">
-          生成的命令已融合「安装 <code>Node 24</code> + 安装 <code>ah</code> + 挂载上线 + 开机自启」。在目标 Mac / Linux / Windows 电脑直接粘贴运行即可自动探测本机 26 种常见 CLI Agent，纯出站连接，无需开放入站端口。
+          生成的命令会自动安装所需运行环境、把电脑连回中台，并自动发现本机安装的常见 AI 工具（支持 Mac / Linux / Windows），无需开放任何公网端口。
         </div>
       </div>
 
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <label class="field">
-          <span>设备名称 *</span>
+          <span>电脑名称 *</span>
           <input type="text" name="name" placeholder="例如：家里的 Mac mini" required />
         </label>
         <label class="field">
-          <span>设备英文 ID（可选）</span>
+          <span>英文代号（可选）</span>
           <input type="text" name="id" placeholder="如 mac-mini" />
         </label>
       </div>
 
       <div style="display:grid;grid-template-columns:1fr 2fr;gap:10px">
         <label class="field">
-          <span>最大并发执行数</span>
+          <span>同时最多处理几个任务</span>
           <input type="number" name="max_concurrent" min="1" max="16" value="4" />
         </label>
         <label class="field">
-          <span>设备用途说明（可选）</span>
-          <input type="text" name="summary" placeholder="例如：常驻内网开发机，运行 Claude 与 Codex" />
+          <span>这台电脑主要用来干嘛（可选）</span>
+          <input type="text" name="summary" placeholder="例如：家里写代码的电脑，装了 Claude 和 Codex" />
         </label>
       </div>
 
       <div style="display:flex;justify-content:flex-end">
-        <button type="submit" class="btn btn-primary">生成挂载凭据与命令</button>
+        <button type="submit" class="btn btn-primary">生成电脑接入命令</button>
       </div>
     </form>
   `;
@@ -418,14 +433,14 @@ function renderResultStep(res) {
       ? res.mcpOnboarding.mcp_prompt
       : res.copyText;
   const platLabels = [
-    { id: "unix", label: "macOS / Linux 一键安装挂载" },
+    { id: "unix", label: "Mac / Linux 一键安装接入" },
     { id: "windows", label: "Windows PowerShell" },
-    { id: "cli", label: "已装 ah 快捷接入" },
+    { id: "cli", label: "已有 ah 命令行快捷接入" },
   ];
   const mcpTabs = [
-    { id: "http_json", label: "Streamable HTTP 直连（推荐 · 免 Node）" },
-    { id: "npx_json", label: "npx 免安装 (Stdio)" },
-    { id: "stdio_json", label: "本机 ah mcp (Stdio)" },
+    { id: "http_json", label: "直接链接（推荐 · 免环境）" },
+    { id: "npx_json", label: "npx 免安装" },
+    { id: "stdio_json", label: "本机 ah mcp" },
     { id: "gemini_cli", label: "Gemini CLI" },
     { id: "claude_cli", label: "Claude Code" },
   ];
@@ -437,10 +452,10 @@ function renderResultStep(res) {
         res.token
           ? `<div class="row-between card" style="padding:10px 12px;background:var(--bg)">
               <div style="min-width:0">
-                <div class="muted" style="font-size:11px">专属访问 Token（明文仅本次可见）</div>
+                <div class="muted" style="font-size:11px">专属连接密码（仅本次显示，妥善发给对应 Agent）</div>
                 <div class="mono truncate">${escapeHtml(res.token)}</div>
               </div>
-              <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-token">复制 Token</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-token">复制密码</button>
             </div>`
           : ""
       }
@@ -448,10 +463,10 @@ function renderResultStep(res) {
         isAgentWithMcp
           ? `<div class="filter-bar">
               <button type="button" class="filter-chip ${selectedAgentConnectMode === "http" ? "active" : ""}" data-agent-connect-mode="http">
-                🌐 HTTP 提示词直连（云端通用 · 含轮询配置${res.mcpOnboarding.preferred_connect === "http" ? " · 推荐" : ""}）
+                🌐 方式 A：发一段接入说明（最通用${res.mcpOnboarding.preferred_connect === "http" ? " · 推荐" : ""}）
               </button>
               <button type="button" class="filter-chip ${selectedAgentConnectMode === "mcp" ? "active" : ""}" data-agent-connect-mode="mcp">
-                🔌 MCP 原生接入（本地客户端 · 免确认弹窗${res.mcpOnboarding.preferred_connect === "mcp" ? " · 推荐" : ""}）
+                🔌 方式 B：MCP 插件直连（桌面端免授权弹窗${res.mcpOnboarding.preferred_connect === "mcp" ? " · 推荐" : ""}）
               </button>
             </div>`
           : ""
@@ -460,8 +475,8 @@ function renderResultStep(res) {
         isMcpMode
           ? `<div class="card stack-sm" style="padding:12px;background:var(--bg)">
               <div class="row-between">
-                <span style="font-weight:600;font-size:12px">步骤 1：在客户端挂载 MCP 服务（Token 在传输层安全绑定，不进对话上下文）</span>
-                <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-mcp-cfg">复制 MCP 配置</button>
+                <span style="font-weight:600;font-size:12px">第 1 步：把配置添加到对方客户端的 MCP 设置里</span>
+                <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-mcp-cfg">复制配置</button>
               </div>
               <div class="filter-bar">
                 ${mcpTabs
@@ -496,20 +511,20 @@ function renderResultStep(res) {
       <div class="field">
         <span>${
           isMcpMode
-            ? "步骤 2：把下面脱敏激活提示词发给目标 Agent（全程只调 MCP 工具，零 curl 弹窗）："
+            ? "第 2 步：把下面激活说明发给这个 Agent，即可开始接活："
             : res.kind === "agent"
-              ? "请把下面整段提示词发给目标 Agent："
-              : "请在目标电脑终端运行以下命令（也可直接发给该电脑上的 AI 助手代为执行）："
+              ? "请把下面整段接入说明发给这个 Agent："
+              : "请在要接入的电脑终端运行下面命令（也可以让该电脑上的 AI 助手帮你执行）："
         }</span>
         <div class="code-box" id="created-command-box">${escapeHtml(activeCmd)}</div>
         ${
           isDevice && selectedJoinPlatform !== "cli"
-            ? `<span class="muted" style="font-size:11px">零前置：会自动检测并安装 Node 24 与 <code>ah</code>，同步本机 26 种 CLI 并注册系统后台自启。</span>`
+            ? `<span class="muted" style="font-size:11px">全自动接入：会自动配置运行环境、扫描电脑上安装的 AI 工具，并设置开机自启。</span>`
             : ""
         }
       </div>
       <div class="row-between">
-        <button type="button" class="btn btn-primary" id="btn-copy-created">${escapeHtml(isMcpMode ? "复制 MCP 激活提示词" : res.copyLabel)}</button>
+        <button type="button" class="btn btn-primary" id="btn-copy-created">${escapeHtml(isMcpMode ? "复制激活说明" : res.copyLabel)}</button>
         <button type="button" class="btn btn-secondary" id="btn-finish-add">完成</button>
       </div>
     </div>

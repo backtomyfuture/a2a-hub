@@ -24,6 +24,8 @@ export const store = {
   showAddModal: null, // null | 'agent' | 'device'
   showAddWorkerDeviceId: null,
   showDispatchModal: false,
+  dispatchMode: "quick", // 'quick' | 'template' | 'custom'
+  dispatchPlaybookId: "",
   dispatchPreselect: [],
   dispatchContextId: "",
   pollConnected: true,

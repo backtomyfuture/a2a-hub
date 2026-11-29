@@ -1,0 +1,325 @@
+// 内置协作场景模板目录（Playbooks）与步骤规范化工具。
+// 借鉴 LoopForge 的角色分离、交叉验收与人工拍板/打回机制，同时去掉复杂流程画布与沙箱负担，
+// 面向非技术个人用户提供开箱即用的「横向并行汇总 + 纵向多步接力」模板。
+
+import { controlKeysIn, sanitizeSlug } from "./config.mjs";
+
+export const BUILTIN_PLAYBOOKS = [
+  {
+    id: "research-synth",
+    name: "深度调研与汇总",
+    icon: "🔍",
+    category: "research",
+    description: "先让多位擅长检索或分析的 Agent 同时查资料，全部完成后自动交给总管 Agent 核对并汇成一份结论。",
+    builtin: true,
+    steps: [
+      {
+        key: "gather",
+        name: "多方并行调研",
+        mode: "parallel",
+        instruction: "请围绕总目标独立开展调研与资料搜集，列出关键事实、数据依据、主要观点与结论摘要。",
+        default_agents: [],
+        skill_hints: ["search", "research", "analysis", "web", "doc"],
+        prefer_leader: false,
+        confirm_after: false,
+        optional: false,
+      },
+      {
+        key: "synthesize",
+        name: "综合汇总报告",
+        mode: "single",
+        instruction: "请汇总上一步每位助手的调研结果，进行交叉核对、去重补漏与对比分析，输出一份结构清晰的最终报告。",
+        default_agents: [],
+        skill_hints: ["planning", "orchestration", "writing", "summary", "general"],
+        prefer_leader: true,
+        confirm_after: false,
+        optional: false,
+      },
+    ],
+  },
+  {
+    id: "feature-dev",
+    name: "软件功能开发",
+    icon: "🛠️",
+    category: "dev",
+    description: "先出方案等你拍板，再按需设计界面、动手写代码，最后由另一位 Agent 独立测试验收（不满意可打回修改）。",
+    builtin: true,
+    steps: [
+      {
+        key: "plan",
+        name: "需求调研与技术方案",
+        mode: "single",
+        instruction: "请先了解需求目标与相关代码结构，输出清晰的实施方案、改动范围与风险说明，等待确认后再开始编码。",
+        default_agents: [],
+        skill_hints: ["planning", "architecture", "research", "coding"],
+        prefer_leader: false,
+        confirm_after: true,
+        optional: false,
+      },
+      {
+        key: "ui",
+        name: "界面与交互设计",
+        mode: "single",
+        instruction: "请根据已确认的方案梳理页面布局、交互细节与界面文案（纯后台或脚本任务可跳过此步）。",
+        default_agents: [],
+        skill_hints: ["design", "ui", "frontend", "css"],
+        prefer_leader: false,
+        confirm_after: false,
+        optional: true,
+      },
+      {
+        key: "code",
+        name: "编码实现",
+        mode: "single",
+        instruction: "请严格按照前面确认的方案完成代码修改与自测，并清楚汇报改动的文件、运行验证情况与注意事项。",
+        default_agents: [],
+        skill_hints: ["coding", "git", "engineering", "cli"],
+        prefer_leader: false,
+        confirm_after: false,
+        optional: false,
+      },
+      {
+        key: "verify",
+        name: "独立测试与验收",
+        mode: "single",
+        instruction: "请站在独立测试与审查的角度检查前面已完成的实现：核对需求是否全部覆盖、运行验证或排查潜在缺陷，并给出明确验收结论。",
+        default_agents: [],
+        skill_hints: ["testing", "review", "coding", "qa"],
+        prefer_leader: false,
+        confirm_after: true,
+        optional: false,
+      },
+    ],
+  },
+  {
+    id: "multi-review",
+    name: "多视角方案评审",
+    icon: "⚖️",
+    category: "decision",
+    description: "让多位不同背景的 Agent 同时出主意或挑刺，最后由总管 Agent 对比优缺点并给出拍板建议。",
+    builtin: true,
+    steps: [
+      {
+        key: "perspectives",
+        name: "多方独立评审",
+        mode: "parallel",
+        instruction: "请从你最擅长的视角独立评估本次主题，提出亮点、潜在风险、遗漏点以及你的推荐思路。",
+        default_agents: [],
+        skill_hints: ["analysis", "review", "planning", "general"],
+        prefer_leader: false,
+        confirm_after: false,
+        optional: false,
+      },
+      {
+        key: "compare",
+        name: "优缺点对比与拍板建议",
+        mode: "single",
+        instruction: "请综合上一步所有评审意见，对比各方思路的优缺点与分歧点，给出明确可执行的最终推荐方案。",
+        default_agents: [],
+        skill_hints: ["planning", "orchestration", "summary", "general"],
+        prefer_leader: true,
+        confirm_after: false,
+        optional: false,
+      },
+    ],
+  },
+  {
+    id: "content-pipeline",
+    name: "内容创作与润色",
+    icon: "✍️",
+    category: "writing",
+    description: "先由一位 Agent 整理素材写出初稿，再交给另一位 Agent 做事实核查、结构梳理与文风润色。",
+    builtin: true,
+    steps: [
+      {
+        key: "draft",
+        name: "素材整理与初稿撰写",
+        mode: "single",
+        instruction: "请先梳理核心要点与结构提纲，并写出完整流畅的初稿内容。",
+        default_agents: [],
+        skill_hints: ["writing", "search", "research", "general"],
+        prefer_leader: false,
+        confirm_after: false,
+        optional: false,
+      },
+      {
+        key: "polish",
+        name: "事实核查与润色终稿",
+        mode: "single",
+        instruction: "请对上一步初稿做事实核对、逻辑与可读性优化及语言润色，直接输出可交付的最终版本。",
+        default_agents: [],
+        skill_hints: ["writing", "editing", "summary", "general"],
+        prefer_leader: false,
+        confirm_after: false,
+        optional: false,
+      },
+    ],
+  },
+];
+
+function cloneBuiltinStep(s) {
+  return {
+    key: String(s.key),
+    name: String(s.name),
+    mode: s.mode === "parallel" ? "parallel" : "single",
+    instruction: String(s.instruction || ""),
+    default_agents: Array.isArray(s.default_agents) ? [...s.default_agents] : [],
+    skill_hints: Array.isArray(s.skill_hints) ? [...s.skill_hints] : [],
+    prefer_leader: Boolean(s.prefer_leader),
+    confirm_after: Boolean(s.confirm_after),
+    optional: Boolean(s.optional),
+  };
+}
+
+export function normalizePlaybookSteps(rawSteps) {
+  if (!Array.isArray(rawSteps) || !rawSteps.length) {
+    const err = new Error("协作步骤不能为空，请至少保留 1 个步骤");
+    err.statusCode = 400;
+    err.code = "missing_steps";
+    throw err;
+  }
+  const seenKeys = new Set();
+  return rawSteps.map((raw, idx) => {
+    if (!raw || typeof raw !== "object") {
+      const err = new Error(`第 ${idx + 1} 步配置无效`);
+      err.statusCode = 400;
+      err.code = "invalid_step";
+      throw err;
+    }
+    const name = String(raw.name || "").trim();
+    if (!name) {
+      const err = new Error(`第 ${idx + 1} 步缺少步骤名称`);
+      err.statusCode = 400;
+      err.code = "missing_step_name";
+      throw err;
+    }
+    let key = sanitizeSlug(raw.key || name, `step-${idx + 1}`);
+    if (seenKeys.has(key)) key = `${key}-${idx + 1}`;
+    seenKeys.add(key);
+
+    const rawAgents = Array.isArray(raw.agents)
+      ? raw.agents
+      : Array.isArray(raw.default_agents)
+        ? raw.default_agents
+        : raw.to
+          ? (Array.isArray(raw.to) ? raw.to : [raw.to])
+          : [];
+    const defaultAgents = [...new Set(rawAgents.map((a) => String(a || "").trim()).filter(Boolean))];
+    const mode = raw.mode === "parallel" || defaultAgents.length > 1 ? "parallel" : "single";
+
+    const rawParams = raw.params && typeof raw.params === "object" && !Array.isArray(raw.params) ? raw.params : null;
+    if (rawParams) {
+      const forbidden = controlKeysIn(rawParams);
+      if (forbidden.length) {
+        const err = new Error(`第 ${idx + 1} 步参数严禁包含执行控制字段: ${forbidden.join(", ")}`);
+        err.statusCode = 400;
+        err.code = "exec_control_key_forbidden";
+        throw err;
+      }
+    }
+    const model = String(raw.model || "").trim();
+
+    return {
+      key,
+      name,
+      mode,
+      instruction: String(raw.instruction || "").trim(),
+      default_agents: defaultAgents,
+      skill_hints: Array.isArray(raw.skill_hints)
+        ? raw.skill_hints.map((h) => String(h || "").trim()).filter(Boolean)
+        : [],
+      prefer_leader: Boolean(raw.prefer_leader),
+      confirm_after: Boolean(raw.confirm_after),
+      optional: Boolean(raw.optional),
+      ...(model ? { model } : {}),
+      ...(rawParams && Object.keys(rawParams).length ? { params: rawParams } : {}),
+    };
+  });
+}
+
+// 启动时幂等补齐缺失的内置模板，绝不覆盖用户保存过的默认 Agent 或步骤定制。
+export function ensureBuiltinPlaybooks(store) {
+  const existing = new Set(store.listPlaybooks().map((p) => p.id));
+  for (const tpl of BUILTIN_PLAYBOOKS) {
+    if (!existing.has(tpl.id)) {
+      store.upsertPlaybook(
+        {
+          ...tpl,
+          steps: tpl.steps.map(cloneBuiltinStep),
+        },
+        { silent: true }
+      );
+    }
+  }
+}
+
+export function resetBuiltinPlaybook(store, id) {
+  const builtin = BUILTIN_PLAYBOOKS.find((p) => p.id === String(id));
+  if (!builtin) return null;
+  return store.upsertPlaybook({
+    ...builtin,
+    steps: builtin.steps.map(cloneBuiltinStep),
+  });
+}
+
+function scoreAgentForStep(agent, step, usedVerifyAvoid = new Set()) {
+  let score = 0;
+  if (agent.online) score += 100;
+  if (step.prefer_leader && agent.role === "leader") score += 60;
+  if (!step.prefer_leader && agent.role !== "leader") score += 15;
+
+  const hints = Array.isArray(step.skill_hints) ? step.skill_hints.map((x) => x.toLowerCase()) : [];
+  const skills = new Set((Array.isArray(agent.skills) ? agent.skills : []).map((x) => String(x).toLowerCase()));
+  const blob = `${agent.summary || ""} ${agent.name || ""} ${agent.worker_key || ""} ${agent.platform || ""}`.toLowerCase();
+  for (const h of hints) {
+    if (skills.has(h)) score += 25;
+    else if (blob.includes(h)) score += 10;
+  }
+
+  // 软件开发模板的独立验收步优先避开编码同一 Agent，鼓励交叉检查
+  if (step.key === "verify" && usedVerifyAvoid.has(agent.id)) {
+    score -= 40;
+  }
+  return score;
+}
+
+// 为模板每一步返回推荐的可用 Agent 列表（优先使用用户保存的 default_agents，否则按角色与技能推荐）。
+export function suggestAgentsForPlaybook(playbook, allAgents = []) {
+  const enabledAgents = (Array.isArray(allAgents) ? allAgents : []).filter((a) => a && a.enabled);
+  const enabledMap = new Map(enabledAgents.map((a) => [a.id, a]));
+  const result = {};
+  const steps = Array.isArray(playbook?.steps) ? playbook.steps : [];
+  const codeAgents = new Set();
+
+  for (const step of steps) {
+    const saved = (Array.isArray(step.default_agents) ? step.default_agents : []).filter((id) => enabledMap.has(id));
+    if (saved.length) {
+      result[step.key] = saved;
+      if (step.key === "code") {
+        for (const id of saved) codeAgents.add(id);
+      }
+      continue;
+    }
+
+    if (!enabledAgents.length) {
+      result[step.key] = [];
+      continue;
+    }
+
+    const ranked = [...enabledAgents].sort(
+      (a, b) => scoreAgentForStep(b, step, codeAgents) - scoreAgentForStep(a, step, codeAgents)
+    );
+
+    if (step.mode === "parallel") {
+      const nonLeaders = ranked.filter((a) => a.role !== "leader");
+      const pool = nonLeaders.length >= 2 ? nonLeaders : ranked;
+      const picked = pool.slice(0, Math.min(2, pool.length)).map((a) => a.id);
+      result[step.key] = picked;
+    } else {
+      const picked = ranked[0] ? [ranked[0].id] : [];
+      result[step.key] = picked;
+      if (step.key === "code" && picked[0]) codeAgents.add(picked[0]);
+    }
+  }
+  return result;
+}
