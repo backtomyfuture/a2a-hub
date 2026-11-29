@@ -452,3 +452,28 @@ test("HubStore migration: 老库升级新增 resolved_at 列并自动回填 24 �
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("TaskService: 同 Agent 并发认领多单时，先完成的任务不会过早清空 active_task_id", () => {
+  const ctx = makeCtx();
+  try {
+    ctx.store.createAgent({ id: "w_concurrent", name: "Concurrent Worker", role: "worker", transport: "longpoll" });
+    const d1 = ctx.taskService.dispatchTasks({ fromNode: "owner", to: "w_concurrent", title: "任务 1", inputText: "p1" });
+    const d2 = ctx.taskService.dispatchTasks({ fromNode: "owner", to: "w_concurrent", title: "任务 2", inputText: "p2" });
+    const t1 = d1.tasks[0].id;
+    const t2 = d2.tasks[0].id;
+
+    ctx.taskService.claimTaskById(t1, { claimant: "w_concurrent" });
+    ctx.taskService.claimTaskById(t2, { claimant: "w_concurrent" });
+    assert.equal(ctx.store.getAgent("w_concurrent").active_task_id, t2);
+
+    // 后认领的任务先完成，active_task_id 应自动回填为仍在执行中的 t1
+    ctx.taskService.complete(t2, { actorId: "w_concurrent", summary: "t2 done" });
+    assert.equal(ctx.store.getAgent("w_concurrent").active_task_id, t1);
+
+    // 全部完成后才清空
+    ctx.taskService.complete(t1, { actorId: "w_concurrent", summary: "t1 done" });
+    assert.equal(ctx.store.getAgent("w_concurrent").active_task_id, null);
+  } finally {
+    ctx.cleanup();
+  }
+});

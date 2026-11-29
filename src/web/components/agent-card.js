@@ -1,5 +1,60 @@
 import { agentAvatar, agentStatusOf, uiIcon } from "../icons.js";
-import { agentSourceLabel, escapeHtml, formatRelativeTime } from "../utils.js";
+import { agentSourceLabel, escapeHtml, formatRelativeTime, stateLabel } from "../utils.js";
+
+const LIVE_STATE_PRIORITY = {
+  working: 0,
+  "auth-required": 1,
+  "input-required": 2,
+  submitted: 3,
+};
+
+// 汇总单个 Agent 的实时活跃任务（含执行中、待处理、排队待认领），供卡片与「进行中」筛选共用。
+export function getAgentLiveTaskSummary(agent, tasks = []) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const live = list.filter((t) => t && t.to_agent_id === agent.id && t.state in LIVE_STATE_PRIORITY);
+  live.sort((a, b) => {
+    if (agent.active_task_id) {
+      if (a.id === agent.active_task_id && b.id !== agent.active_task_id) return -1;
+      if (b.id === agent.active_task_id && a.id !== agent.active_task_id) return 1;
+    }
+    const pd = LIVE_STATE_PRIORITY[a.state] - LIVE_STATE_PRIORITY[b.state];
+    if (pd !== 0) return pd;
+    return Number(b.updated_at || b.created_at || 0) - Number(a.updated_at || a.created_at || 0);
+  });
+
+  const primary = live[0] || null;
+  if (primary) {
+    return {
+      hasLive: true,
+      task: primary,
+      state: primary.state,
+      title: primary.title || primary.id,
+      totalCount: live.length,
+    };
+  }
+  if (agent.active_task_id) {
+    return {
+      hasLive: true,
+      task: null,
+      state: "working",
+      title: agent.active_task_id,
+      totalCount: 1,
+    };
+  }
+  return { hasLive: false, task: null, state: "", title: "", totalCount: 0 };
+}
+
+function renderLiveTaskBanner(live) {
+  if (!live.hasLive) return "";
+  const extra = live.totalCount > 1 ? `（+${live.totalCount - 1}）` : "";
+  if (live.state === "working") {
+    return `<div class="agent-running truncate"><span class="status-dot is-run"></span>执行中：${escapeHtml(live.title)}${extra}</div>`;
+  }
+  if (live.state === "auth-required" || live.state === "input-required") {
+    return `<div class="agent-running is-warn truncate"><span class="status-dot is-warn"></span>${escapeHtml(stateLabel(live.state))}：${escapeHtml(live.title)}${extra}</div>`;
+  }
+  return `<div class="agent-running is-queued truncate"><span class="status-dot is-idle"></span>排队中：${escapeHtml(live.title)}${extra}</div>`;
+}
 
 export function renderAgentCard(agent, tasks = [], options = {}) {
   const compactInDevice = Boolean(options?.compactInDevice);
@@ -21,9 +76,7 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
   const visibleTags = tags.slice(0, 4);
   const extraCount = Math.max(0, tags.length - visibleTags.length);
 
-  const activeTask = agent.active_task_id
-    ? tasks.find((t) => t.id === agent.active_task_id)
-    : null;
+  const live = getAgentLiveTaskSummary(agent, tasks);
 
   return `
     <article class="agent-card ${compactInDevice ? "is-in-device" : ""} ${agent.enabled ? "" : "is-paused"}" data-open-agent="${escapeHtml(agent.id)}">
@@ -46,11 +99,7 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
         ${extraCount > 0 ? `<span class="chip">+${extraCount}</span>` : ""}
       </div>
 
-      ${
-        activeTask
-          ? `<div class="agent-running truncate"><span class="status-dot is-run"></span>执行中：${escapeHtml(activeTask.title)}</div>`
-          : ""
-      }
+      ${renderLiveTaskBanner(live)}
 
       <div class="agent-card-foot">
         <span class="agent-foot-meta truncate" title="${escapeHtml(footTitle)}">

@@ -422,6 +422,18 @@ export class TaskService {
     return this.getTaskDetail(row.id, { includeContextHistory: true });
   }
 
+  // 释放当前 active_task_id；若同 Agent 仍有其他并发中的 working 任务，自动回填最新一条，避免并发场景下过早置空。
+  _releaseActiveTask(agentId, finishedTaskId) {
+    const next = this.store.db.prepare(`
+      SELECT id FROM tasks
+      WHERE to_agent_id = ? AND state = 'working' AND id != ?
+      ORDER BY claimed_at DESC, updated_at DESC
+      LIMIT 1
+    `).get(String(agentId), String(finishedTaskId));
+    this.store.db.prepare("UPDATE agents SET active_task_id = ? WHERE id = ? AND active_task_id = ?")
+      .run(next?.id ?? null, String(agentId), String(finishedTaskId));
+  }
+
   heartbeat(taskId, { actorId, progress = {}, leaseSec = this.defaultLeaseSec } = {}) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
@@ -458,8 +470,7 @@ export class TaskService {
       this.store.db.prepare(`
         UPDATE tasks SET state = 'input-required', lease_until = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(now, seq, task.id);
-      this.store.db.prepare("UPDATE agents SET active_task_id = NULL WHERE id = ? AND active_task_id = ?")
-        .run(task.to_agent_id, task.id);
+      this._releaseActiveTask(task.to_agent_id, task.id);
 
       const ag = this.store.getAgent(task.to_agent_id);
       const msg = this.store.appendMessage({
@@ -505,8 +516,7 @@ export class TaskService {
       this.store.db.prepare(`
         UPDATE tasks SET state = 'auth-required', lease_until = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(now, seq, task.id);
-      this.store.db.prepare("UPDATE agents SET active_task_id = NULL WHERE id = ? AND active_task_id = ?")
-        .run(task.to_agent_id, task.id);
+      this._releaseActiveTask(task.to_agent_id, task.id);
 
       const ag = this.store.getAgent(task.to_agent_id);
       const msg = this.store.appendMessage({
@@ -583,8 +593,7 @@ export class TaskService {
         WHERE id = ?
       `).run(JSON.stringify(receipt), now, now, seq, task.id);
 
-      this.store.db.prepare("UPDATE agents SET active_task_id = NULL WHERE id = ? AND active_task_id = ?")
-        .run(task.to_agent_id, task.id);
+      this._releaseActiveTask(task.to_agent_id, task.id);
 
       // 仅自动消红同线程「更早轮次」（created_at 严格小于当前任务）的未处理失败，
       // 同轮并发扇出（created_at 相同）的兄弟失败绝不误消。
@@ -802,8 +811,7 @@ export class TaskService {
       const canRetry = Boolean(retryable) && Number(task.retry_count) < Number(task.max_retries);
       const ag = this.store.getAgent(task.to_agent_id);
 
-      this.store.db.prepare("UPDATE agents SET active_task_id = NULL WHERE id = ? AND active_task_id = ?")
-        .run(task.to_agent_id, task.id);
+      this._releaseActiveTask(task.to_agent_id, task.id);
 
       if (canRetry) {
         const nextRetry = Number(task.retry_count) + 1;
@@ -993,8 +1001,7 @@ export class TaskService {
           SET state = 'rejected', error_message = ?, lease_until = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
           WHERE id = ?
         `).run(String(note || "机主拒绝审批"), now, now, seq, task.id);
-        this.store.db.prepare("UPDATE agents SET active_task_id = NULL WHERE id = ? AND active_task_id = ?")
-          .run(task.to_agent_id, task.id);
+        this._releaseActiveTask(task.to_agent_id, task.id);
       }
 
       const msg = this.store.appendMessage({
@@ -1049,8 +1056,7 @@ export class TaskService {
         WHERE id = ?
       `).run(String(reason || "canceled"), now, now, seq, task.id);
 
-      this.store.db.prepare("UPDATE agents SET active_task_id = NULL WHERE id = ? AND active_task_id = ?")
-        .run(task.to_agent_id, task.id);
+      this._releaseActiveTask(task.to_agent_id, task.id);
 
       const msg = this.store.appendMessage({
         task_id: task.id,

@@ -1,14 +1,14 @@
 import { api } from "../api.js";
-import { renderAgentCard } from "../components/agent-card.js";
+import { getAgentLiveTaskSummary, renderAgentCard } from "../components/agent-card.js";
 import { resetAddModalState } from "../components/add-modal.js";
 import { resetAddWorkerModalState } from "../components/add-worker-modal.js";
 import { deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
 import { setState, store } from "../state.js";
 import { copyText, escapeHtml, formatRelativeTime, showToast, sortAgentsForDisplay, sortDevicesForDisplay } from "../utils.js";
 
-function matchesStatus(agent, filterId) {
+function matchesStatus(agent, filterId, tasks = []) {
   if (filterId === "online") return Boolean(agent.online && agent.enabled);
-  if (filterId === "running") return Boolean(agent.active_task_id);
+  if (filterId === "running") return getAgentLiveTaskSummary(agent, tasks).hasLive;
   if (filterId === "device") return agent.kind === "device-worker";
   if (filterId === "cloud") return agent.kind !== "device-worker";
   if (filterId === "paused") return !agent.enabled;
@@ -124,20 +124,20 @@ export function renderAgentsView(container, refreshFn) {
   const FILTERS = [
     { id: "all", label: `全部 (${agents.length})` },
     { id: "online", label: `在线 (${agents.filter((a) => a.online && a.enabled).length})` },
-    { id: "running", label: `执行中 (${agents.filter((a) => Boolean(a.active_task_id)).length})` },
+    { id: "running", label: `进行中 (${agents.filter((a) => getAgentLiveTaskSummary(a, tasks).hasLive).length})` },
     { id: "device", label: `电脑节点 (${deviceWorkers.length})` },
     { id: "cloud", label: `独立 / 云端 (${cloudAgents.length})` },
     { id: "paused", label: `已暂停 (${agents.filter((a) => !a.enabled).length})` },
   ];
 
-  const cloudFiltered = cloudAgents.filter((a) => matchesStatus(a, f) && matchesQuery(a, q));
+  const cloudFiltered = cloudAgents.filter((a) => matchesStatus(a, f, tasks) && matchesQuery(a, q));
   const showCloudSection = f !== "device" && (cloudFiltered.length > 0 || f === "cloud");
 
   const deviceEntries = [];
   if (f !== "cloud") {
     for (const d of devices) {
       const allDevWorkers = deviceWorkers.filter((a) => a.device_id === d.id);
-      const matchedWorkers = allDevWorkers.filter((a) => matchesStatus(a, f) && matchesQuery(a, q));
+      const matchedWorkers = allDevWorkers.filter((a) => matchesStatus(a, f, tasks) && matchesQuery(a, q));
       const statusAllOrDevice = f === "all" || f === "device";
       const includeDevice = q
         ? matchedWorkers.length > 0 || (statusAllOrDevice && matchesDeviceQuery(d, q))
