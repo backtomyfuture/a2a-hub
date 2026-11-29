@@ -3,16 +3,18 @@
 
 import { validateWebhookUrl } from "./webhooks.mjs";
 import { BROWSER_USER_AGENT } from "./config.mjs";
+import { stripMarkdown } from "../web/markdown.js";
 
-// 推送外部通知前对摘要/报错文本做单行压平、凭据脱敏与长度截断，防止 stderr 中的 Token 或密钥直接外发到飞书/Telegram。
+// 推送外部通知前先做凭据脱敏，再复用共享 stripMarkdown 清理格式符号、压平单行并截断，
+// 防止 stderr 中的 Token 外发到飞书/Telegram，也避免手机推送露出裸 ** / ### / | 符号。
 export function sanitizeAlertDetail(raw, maxLen = 160) {
-  const flat = String(raw || "")
-    .replace(/\s+/g, " ")
-    .trim()
+  const redacted = String(raw || "")
+    .replace(/\r\n?/g, "\n")
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
     .replace(/\bah_[A-Za-z0-9_]+\b/g, "ah_[REDACTED]")
     .replace(/([?&](?:token|access_token|api_key|key|secret|password)=)[^&\s]+/gi, "$1[REDACTED]")
     .replace(/((?:token|api_key|secret|password)\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
+  const flat = stripMarkdown(redacted);
   if (flat.length <= maxLen) return flat;
   return `${flat.slice(0, maxLen)}…`;
 }

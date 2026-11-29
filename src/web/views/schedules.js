@@ -1,4 +1,5 @@
 import { api } from "../api.js";
+import { stripMarkdown } from "../markdown.js";
 import { setState, store } from "../state.js";
 import {
   agentSourceLabel,
@@ -132,7 +133,8 @@ function renderSparkline(sch) {
   }
   for (const r of runs.slice(-totalSlots)) {
     const cls = runBarClass(r.state);
-    const tip = `${formatDateTime(r.created_at)} · ${runStateLabel(r.state)}${r.duration_ms != null ? ` (${formatDuration(r.duration_ms)})` : ""}${r.summary ? ` — ${r.summary.slice(0, 60)}` : ""}`;
+    const cleanSummary = r.summary ? stripMarkdown(r.summary).slice(0, 60) : "";
+    const tip = `${formatDateTime(r.created_at)} · ${runStateLabel(r.state)}${r.duration_ms != null ? ` (${formatDuration(r.duration_ms)})` : ""}${cleanSummary ? ` — ${cleanSummary}` : ""}`;
     if (r.context_id) {
       bars.push(
         `<button type="button" class="run-bar ${cls}" data-jump-thread="${escapeHtml(r.context_id)}" title="${escapeHtml(tip)}"></button>`
@@ -164,7 +166,7 @@ function renderNextWindow(sch) {
 
 function renderScheduleRow(sch) {
   const lastRun = sch.last_run;
-  const snippet = lastRun?.error_message || lastRun?.summary || "";
+  const snippet = lastRun?.error_message || stripMarkdown(lastRun?.summary || "");
   const rateText = sch.success_rate !== null && sch.success_rate !== undefined ? `${sch.success_rate}% 成功率` : "暂无统计";
   const isEdge = sch.driver !== "hub";
   const canTrigger = sch.driver === "hub" || Boolean(sch.triggerable);

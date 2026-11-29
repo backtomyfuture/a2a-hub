@@ -25,6 +25,7 @@ test("Web Console: 静态资源托管完整性、登录鉴权与 /api/v1/state �
       "/api.js",
       "/state.js",
       "/utils.js",
+      "/markdown.js",
       "/components/agent-card.js",
       "/components/agent-drawer.js",
       "/components/add-modal.js",
@@ -871,4 +872,184 @@ test("Web Console: 多 Agent 扇出派单时卡片与「进行中」筛选同时
   assert.ok(container.innerHTML.includes('data-open-agent="doubao"'));
   assert.ok(container.innerHTML.includes('data-open-agent="instinct"'));
   assert.ok(!container.innerHTML.includes('data-open-agent="idle-bot"'));
+});
+
+test("Web Console Markdown: 零依赖渲染、防 XSS、保留标识符下划线与纯文本摘要清洗", async () => {
+  const { renderMarkdown, stripMarkdown, sanitizeUrl } = await import("../src/web/markdown.js");
+  const { setState } = await import("../src/web/state.js");
+  const { renderHomeView } = await import("../src/web/views/home.js");
+  const { renderThreadsView } = await import("../src/web/views/threads.js");
+  const { renderSchedulesView } = await import("../src/web/views/schedules.js");
+
+  // 1) 常见语法：标题、粗斜体、删除线、列表与复选框、引用、代码块、表格、安全链接
+  const md = [
+    "### 执行结论",
+    "",
+    "已完成 **构建** 与 *校验*，保留 `AH_API_TOKEN`、to_agent_id 与 __init__ / __dirname__ 不被破坏，__中文加粗__生效，~~旧方案~~已弃用。",
+    "",
+    "- [x] 第一项：查看 [报告](https://example.com/a_b?x=1)",
+    "  - 嵌套子项",
+    "- [ ] 待确认事项",
+    "",
+    "> 引用说明",
+    "",
+    "| 节点 | 状态 |",
+    "| --- | ---: |",
+    "| mac | **OK** |",
+    "",
+    "```js",
+    "const x = **not_bold**;",
+    "console.log('<script>alert(1)</script>');",
+    "```",
+  ].join("\n");
+
+  const html = renderMarkdown(md);
+  assert.ok(html.includes('<h3 class="md-h md-h3">执行结论</h3>'));
+  assert.ok(html.includes("<strong>构建</strong>"));
+  assert.ok(html.includes("<em>校验</em>"));
+  assert.ok(html.includes('<code class="md-code">AH_API_TOKEN</code>'));
+  assert.ok(html.includes("to_agent_id"), "snake_case 标识符中的下划线不得被误判为斜体");
+  assert.ok(!html.includes("<em>agent</em>"));
+  assert.ok(html.includes("__init__") && html.includes("__dirname__"), "反引号外的双下划线标识符不得被误判为加粗");
+  assert.ok(!html.includes("<strong>init</strong>") && !html.includes("<strong>dirname</strong>"));
+  assert.ok(html.includes("<strong>中文加粗</strong>"), "正常的 __中文__ 加粗应仍生效");
+  assert.ok(html.includes("<del>旧方案</del>"));
+  assert.ok(html.includes("md-check is-checked"));
+  assert.ok(html.includes('href="https://example.com/a_b?x=1"'));
+  assert.ok(html.includes("<blockquote class=\"md-quote\">"));
+  assert.ok(html.includes("<table class=\"md-table\">") && html.includes('style="text-align:right"'));
+  assert.ok(html.includes("const x = **not_bold**;"), "代码块内部不得继续解析 Markdown");
+  assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+  // 2) XSS 防御：原始 HTML 与危险协议必须拦截
+  assert.equal(sanitizeUrl("javascript:alert(1)"), "");
+  assert.equal(sanitizeUrl("data:text/html,<script>alert(1)</script>"), "");
+  assert.equal(sanitizeUrl("https://example.com/ok"), "https://example.com/ok");
+  const xssHtml = renderMarkdown('<img src=x onerror="alert(1)"> [点我](javascript:alert(1)) \u0000MD0\u0000');
+  assert.ok(!xssHtml.includes("<img"), "原始 HTML 标签必须转义");
+  assert.ok(!xssHtml.includes("href="), "危险链接协议不得渲染为可点击 href");
+  assert.ok(!xssHtml.includes("<a "), "危险链接不得生成 <a>");
+  assert.ok(xssHtml.includes("MD0"), "NUL 字节剥离后不应伪造占位符");
+
+  // 3) stripMarkdown：清理单行摘要中的各类符号并保留可读文案与标识符
+  const stripped = stripMarkdown("## 总结\n- **完成**了 [接口文档](https://a.test/x)\n- 保留 `to_agent_id`、foo_bar 与 __init__");
+  assert.equal(stripped, "总结 完成了 接口文档 保留 to_agent_id、foo_bar 与 __init__");
+
+  const css = fs.readFileSync(path.resolve("src", "web", "styles.css"), "utf8");
+  assert.ok(css.includes(".action-prompt.md-content"), "首页待办卡片应覆盖 .action-prompt 的 white-space: pre-wrap 并限制高度");
+
+  // 4) 视图集成：线程页渲染 receipt 为富文本、保留 error 为纯文本，首页与定时页清洗单行摘要
+  const now = Date.now();
+  setState({
+    state: {
+      hub_url: "http://127.0.0.1:8787",
+      agents: [{ id: "a1", name: "Bot A", enabled: true, online: true, role: "worker" }],
+      devices: [],
+      pending_actions: [
+        {
+          id: "tsk_q",
+          context_id: "ctx_md",
+          to_agent_id: "a1",
+          title: "追问",
+          state: "input-required",
+          updated_at: now,
+          attachments: [],
+          messages: [{ kind: "question", body: "请选择 **环境 A** 或 `env_b`" }],
+        },
+      ],
+      tasks: [
+        {
+          id: "tsk_done",
+          context_id: "ctx_md",
+          to_agent_id: "a1",
+          from_node: "owner",
+          title: "调研任务",
+          state: "completed",
+          receipt: { summary: "### 完成\n已生成 [总结](https://example.com) 并核对 **3 项**" },
+          created_at: now - 3000,
+          completed_at: now - 1000,
+          updated_at: now - 1000,
+        },
+      ],
+      threads: [
+        {
+          context_id: "ctx_md",
+          title: "调研任务",
+          from_node: "owner",
+          agents: ["a1"],
+          states: { completed: 1 },
+          task_count: 1,
+          pending_action_count: 0,
+          updated_at: now - 1000,
+        },
+      ],
+      schedules: [
+        {
+          id: "sch_md",
+          agent_id: "a1",
+          agent_name: "Bot A",
+          name: "每日巡检",
+          driver: "hub",
+          cron_expr: "0 9 * * *",
+          enabled: true,
+          health: "healthy",
+          last_run: { summary: "## 今日巡检\n- **全部正常**" },
+          recent_runs: [{ state: "completed", created_at: now, summary: "**全部正常**" }],
+        },
+      ],
+    },
+    homeTaskFilter: "done",
+    threadFilter: "all",
+    selectedThreadId: "ctx_md",
+    selectedThreadDetail: {
+      context_id: "ctx_md",
+      title: "调研任务",
+      from_node: "owner",
+      agents: ["a1"],
+      updated_at: now - 1000,
+      tasks: [
+        {
+          id: "tsk_done",
+          context_id: "ctx_md",
+          to_agent_id: "a1",
+          title: "调研任务",
+          state: "completed",
+          messages: [
+            { id: "m1", from_node: "a1", kind: "status", body: "claimed", created_at: now - 2000 },
+            { id: "m2", from_node: "a1", kind: "receipt", body: "### 结果\n已搞定 **核心改动**", created_at: now - 1000 },
+            { id: "m3", from_node: "a1", kind: "error", body: "**raw_err** at line 1", created_at: now - 500 },
+          ],
+        },
+      ],
+    },
+  });
+
+  const makeMock = () => ({ innerHTML: "", querySelector: () => null, querySelectorAll: () => [] });
+  const homeEl = makeMock();
+  renderHomeView(homeEl, async () => {});
+  assert.ok(homeEl.innerHTML.includes("action-prompt md-content") && homeEl.innerHTML.includes("<strong>环境 A</strong>"));
+  assert.ok(homeEl.innerHTML.includes("完成 已生成 总结 并核对 3 项"), "首页任务单行摘要应彻底去除 Markdown 符号");
+
+  const threadListEl = { innerHTML: "", querySelectorAll: () => [], scrollIntoView: () => {} };
+  const threadPagerEl = { innerHTML: "", querySelectorAll: () => [] };
+  const threadsEl = {
+    innerHTML: "",
+    querySelector(sel) {
+      if (sel === "#thread-list") return threadListEl;
+      if (sel === "#thread-pager") return threadPagerEl;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  renderThreadsView(threadsEl, async () => {});
+  assert.ok(threadsEl.innerHTML.includes('<h3 class="md-h md-h3">结果</h3>'));
+  assert.ok(threadsEl.innerHTML.includes("<strong>核心改动</strong>"));
+  assert.ok(threadsEl.innerHTML.includes('data-toggle-msg-raw="m2"'));
+  assert.ok(threadsEl.innerHTML.includes('data-copy-msg="m2"'));
+  assert.ok(threadsEl.innerHTML.includes("**raw_err** at line 1"), "error 消息应保持纯文本原貌");
+  assert.ok(!threadsEl.innerHTML.includes('data-toggle-msg-raw="m1"'), "status 消息不应带原文切换");
+
+  const schEl = makeMock();
+  renderSchedulesView(schEl, async () => {});
+  assert.ok(schEl.innerHTML.includes("今日巡检 全部正常") && !schEl.innerHTML.includes("**全部正常**"));
 });
