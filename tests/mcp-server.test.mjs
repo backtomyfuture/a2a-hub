@@ -522,6 +522,7 @@ test("Templates Preferred Connect: Gemini 桌面端与 Amazon Quick 默认推荐
     "workbuddy",
     "grok-bot",
     "doubao",
+    "xiaodou",
     "lingguang",
     "qwen",
     "today",

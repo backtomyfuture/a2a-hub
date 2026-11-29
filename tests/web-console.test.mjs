@@ -184,10 +184,10 @@ test("Web Console UI & Templates: 主题变量切换规则、控件可读文字�
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "amazon-quick" && t.preferred_connect === "mcp" && t.poll_interval_min === 15));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "grok-bot" && t.transport === "webhook"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "today" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 15 && t.preferred_connect === "http"));
-  for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "workbuddy", "doubao", "lingguang", "qwen", "today"]) {
+  for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "today"]) {
     assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === id), `DEFAULT_AGENT_TEMPLATES 缺少 ${id}`);
   }
-  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 11, "应包含 11 套保留模板");
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 12, "应包含 12 套保留模板");
   for (const removedId of [
     "coze",
     "dify",
@@ -357,6 +357,23 @@ test("Web Console UI & Templates: 主题变量切换规则、控件可读文字�
   assert.ok(doubaoPrompt.includes("/home/user/.a2a/token 缺失"));
   assert.ok(doubaoPrompt.includes("404/409/422"));
   assert.ok(!doubaoPrompt.includes('state = "submitted"'));
+
+  const xiaodouPrompt = buildAgentOnboardingPrompt({
+    hubUrl: "https://hub.example.test",
+    agent: { id: "xiaodou", name: "小豆", role: "worker", platform: "xiaodou", transport: "poll", poll_interval_min: 60 },
+    token: "ah_ag_xd_tok",
+  });
+  assert.ok(xiaodouPrompt.includes("install.sh"));
+  assert.ok(xiaodouPrompt.includes("0600"));
+  assert.ok(xiaodouPrompt.includes("--node xiaodou --config ~/.a2a-hub-xiaodou --token-file ~/.a2a-hub-xiaodou/agent.token --no-daemon"));
+  assert.ok(xiaodouPrompt.includes("ensure.sh"));
+  assert.ok(xiaodouPrompt.includes("command -v flock"));
+  assert.ok(xiaodouPrompt.includes("ah service --ensure"));
+  assert.ok(xiaodouPrompt.includes("每 60 分钟"));
+  assert.ok(xiaodouPrompt.includes("ah inbox --config ~/.a2a-hub-xiaodou --pop --json"));
+  assert.ok(xiaodouPrompt.includes("/home/user/Doubao/chats/*"));
+  assert.ok(xiaodouPrompt.includes('--out "$HOME/.a2a-hub-xiaodou/workspace/<task_id>/<文件名>"'));
+  assert.ok(!xiaodouPrompt.includes('state = "submitted"'));
 
   const qwenPrompt = buildAgentOnboardingPrompt({
     hubUrl: "https://hub.example.test",
@@ -594,6 +611,7 @@ test("Web Console Icons: 站点图标、平台品牌图标映射与文件完整�
   assert.equal(resolveAgentBrand({ kind: "device-worker", platform: "cli", worker_key: "gemini" }).brand, "geminicli");
   assert.equal(resolveAgentBrand({ kind: "agent", platform: "gemini" }).brand, "gemini");
   assert.equal(resolveAgentBrand({ kind: "agent", platform: "doubao" }).brand, "doubao");
+  assert.equal(resolveAgentBrand({ kind: "agent", platform: "xiaodou" }).brand, "doubao");
   assert.equal(resolveAgentBrand({ kind: "device-worker", platform: "aider" }).brand, "aider");
   assert.equal(resolveAgentBrand({ kind: "device-worker", platform: "droid" }).brand, "factory");
   assert.equal(resolveAgentBrand({ kind: "agent", platform: "amazon-quick" }).brand, "awsquick");
