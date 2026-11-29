@@ -1341,6 +1341,14 @@ form.action-reply-row { grid-template-columns: minmax(0, 1fr) auto auto; }
   border-radius: 7px;
   padding: 5px 9px;
 }
+.agent-running.is-queued {
+  color: var(--text-2, var(--muted));
+  background: var(--surface-2);
+}
+.agent-running.is-warn {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+}
 .agent-foot-meta { font-size: 12px; min-width: 0; }
 .agent-status-text { font-weight: 550; }
 .agent-status-text.is-online { color: var(--success); }

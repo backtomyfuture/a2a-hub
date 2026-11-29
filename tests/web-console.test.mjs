@@ -822,3 +822,53 @@ test("Web Console 失败闭环 UI: 已消红失败退出红标，未处理失败
   assert.ok(!schEl.innerHTML.includes('data-sch-ack="a1:::sch_ok"'));
   assert.ok(homeEl.innerHTML.includes("未处理失败"), "首页 24h 指标文案应明确标示为未处理失败");
 });
+
+test("Web Console: 多 Agent 扇出派单时卡片与「进行中」筛选同时覆盖执行中、排队中与待处理", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const { renderAgentsView } = await import("../src/web/views/agents.js");
+  const now = Date.now();
+
+  const agents = [
+    { id: "grok-bot", name: "Grok Bot", kind: "cloud", role: "worker", transport: "webhook", enabled: true, online: true, active_task_id: "tsk_run" },
+    { id: "doubao", name: "豆包", kind: "cloud", role: "worker", transport: "poll", enabled: true, online: true, active_task_id: null },
+    { id: "instinct", name: "Instinct", kind: "cloud", role: "worker", transport: "poll", enabled: true, online: true, active_task_id: null },
+    { id: "idle-bot", name: "空闲", kind: "cloud", role: "worker", transport: "poll", enabled: true, online: true, active_task_id: null },
+  ];
+  const tasks = [
+    { id: "tsk_run", context_id: "ctx_fanout", to_agent_id: "grok-bot", title: "多 Agent 调研", state: "working", created_at: now, updated_at: now },
+    { id: "tsk_q1", context_id: "ctx_fanout", to_agent_id: "doubao", title: "多 Agent 调研", state: "submitted", created_at: now, updated_at: now },
+    { id: "tsk_q2", context_id: "ctx_other", to_agent_id: "doubao", title: "补充任务", state: "submitted", created_at: now - 1000, updated_at: now - 1000 },
+    { id: "tsk_ask", context_id: "ctx_fanout", to_agent_id: "instinct", title: "多 Agent 调研", state: "input-required", created_at: now, updated_at: now },
+  ];
+
+  // 单卡渲染：working / submitted(+N) / input-required / idle
+  const grokHtml = renderAgentCard(agents[0], tasks);
+  const doubaoHtml = renderAgentCard(agents[1], tasks);
+  const instinctHtml = renderAgentCard(agents[2], tasks);
+  const idleHtml = renderAgentCard(agents[3], tasks);
+
+  assert.ok(grokHtml.includes("执行中：多 Agent 调研"));
+  assert.ok(doubaoHtml.includes("排队中：多 Agent 调研（+1）"));
+  assert.ok(instinctHtml.includes("等你回复：多 Agent 调研"));
+  assert.ok(!idleHtml.includes("agent-running"));
+
+  // 列表页「进行中」筛选计数与过滤结果应覆盖全部 3 个有活跃任务的 Agent
+  setState({
+    agentFilter: "running",
+    agentSearch: "",
+    collapsedDeviceIds: [],
+    focusDeviceId: "",
+    state: { devices: [], agents, tasks },
+  });
+  const container = {
+    innerHTML: "",
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  renderAgentsView(container, async () => {});
+  assert.ok(container.innerHTML.includes("进行中 (3)"));
+  assert.ok(container.innerHTML.includes('data-open-agent="grok-bot"'));
+  assert.ok(container.innerHTML.includes('data-open-agent="doubao"'));
+  assert.ok(container.innerHTML.includes('data-open-agent="instinct"'));
+  assert.ok(!container.innerHTML.includes('data-open-agent="idle-bot"'));
+});
