@@ -1227,3 +1227,66 @@ test("target validation, edge period shrink safety, per-schedule window query, i
     fs.rmSync(cliDir, { recursive: true, force: true });
   }
 });
+
+test("Issue #33: edge cron 早于名义时点打卡归属本轮并顺延下次预期，高频周期不误吞下轮", async () => {
+  const { computeEdgeNextCronRunMs } = await import("../src/core/schedules.mjs");
+  const { parseCronExpr } = await import("../src/core/cron.mjs");
+  const tz = "Asia/Shanghai";
+
+  // 1) 实测案例：health-daily (30 21 * * *) 在 21:28:26 打卡，应顺延至次日 21:30，而非当日 21:30
+  const dailyCron = parseCronExpr("30 21 * * *");
+  const earlyCheckin = Date.parse("2026-11-28T21:28:26+08:00");
+  const tomorrowSlot = Date.parse("2026-11-29T21:30:00+08:00");
+  assert.equal(computeEdgeNextCronRunMs(dailyCron, earlyCheckin, tz), tomorrowSlot);
+
+  // 2) 远早于名义时点（如下午 15:00 手动跑一次）不得跳过今晚 21:30
+  const afternoonRun = Date.parse("2026-11-28T15:00:00+08:00");
+  const tonightSlot = Date.parse("2026-11-28T21:30:00+08:00");
+  assert.equal(computeEdgeNextCronRunMs(dailyCron, afternoonRun, tz), tonightSlot);
+
+  // 3) 高频 cron (*/5 * * * *) 受周期 25% (=75s) 约束：10:01 打卡不吞 10:05；10:04:30 打卡归属 10:05 顺延至 10:10
+  const every5m = parseCronExpr("*/5 * * * *");
+  assert.equal(
+    computeEdgeNextCronRunMs(every5m, Date.parse("2026-11-28T10:01:00+08:00"), tz),
+    Date.parse("2026-11-28T10:05:00+08:00")
+  );
+  assert.equal(
+    computeEdgeNextCronRunMs(every5m, Date.parse("2026-11-28T10:04:30+08:00"), tz),
+    Date.parse("2026-11-28T10:10:00+08:00")
+  );
+
+  // 4) 端到端验证：recordEdgeRun 在 21:28:26 打卡后，23:30:01（名义时点 + 2h 宽限后）tick 仍为 healthy 且无 missed 告警
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-sch-early-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    withDeviceDaemon: false,
+  });
+  try {
+    rt.store.createAgent({ id: "muse", name: "Muse", role: "leader", transport: "longpoll" });
+    const res = rt.schedules.recordEdgeRun(
+      "muse",
+      "health-daily",
+      {
+        name: "健康日报",
+        cron_expr: "30 21 * * *",
+        timezone: tz,
+        outcome: "completed",
+        duration_ms: 80_000,
+        summary: "Notion 已写入",
+      },
+      { now: earlyCheckin }
+    );
+    assert.equal(res.schedule.next_run_at, tomorrowSlot, "早打卡后 next_run_at 应直接顺延至次日 21:30");
+
+    const afterGrace = Date.parse("2026-11-28T23:30:01+08:00");
+    const tickRes = rt.schedules.tick(afterGrace);
+    assert.equal(tickRes.missed_alerts.length, 0, "当日 23:30 不应再误报 missed");
+    const [status] = rt.schedules.listWithStatus("muse", afterGrace);
+    assert.equal(status.health, "healthy");
+    assert.equal(status.missed, false);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
