@@ -86,11 +86,59 @@ export function stateTone(state) {
 
 export function agentSourceLabel(agent) {
   if (agent.kind === "device-worker") {
-    return `${agent.device_name || agent.device_id || "设备"} · 本机 CLI`;
+    return `${agent.device_name || agent.device_id || "电脑"} · 本机工具`;
   }
-  if (agent.transport === "webhook") return "Webhook 推送 · 独立 Agent";
-  if (agent.transport === "longpoll") return "长连接 · 独立 Agent";
-  return `定时轮询 ${agent.poll_interval_min || 5}m · 云端/独立`;
+  if (agent.transport === "webhook") return "按门铃唤醒 · 独立 Agent";
+  if (agent.transport === "longpoll") return "实时在线 · 独立 Agent";
+  return `每 ${agent.poll_interval_min || 5} 分钟领任务 · 云端/独立`;
+}
+
+export function actorDisplayName(nodeId, agentMap = null) {
+  const raw = String(nodeId || "").trim();
+  if (!raw || raw === "owner") return "我";
+  if (raw === "hub") return "中台";
+  if (raw === "hub-stale-reaper") return "系统超时检测";
+  if (raw === "hub-approval-timeout") return "审批超时处理";
+  if (agentMap && typeof agentMap.get === "function") {
+    const ag = agentMap.get(raw);
+    if (ag?.name) return ag.name;
+  }
+  return raw;
+}
+
+export function messageKindLabel(kind) {
+  const map = {
+    dispatch: "下达任务",
+    status: "状态更新",
+    question: "向你提问",
+    answer: "补充回复",
+    auth_request: "请求批准",
+    auth_decision: "审批结果",
+    receipt: "提交结果",
+    error: "出错信息",
+    retry: "自动重试",
+    cancel: "已取消",
+  };
+  return map[kind] || kind || "消息";
+}
+
+export function workflowStatusLabel(status) {
+  const map = {
+    running: "进行中",
+    waiting_confirm: "等你确认",
+    paused_error: "出错暂停",
+    completed: "已完成",
+    canceled: "已终止",
+  };
+  return map[status] || status || "-";
+}
+
+export function workflowStatusTone(status) {
+  if (status === "completed") return "pill-success";
+  if (status === "running") return "pill-primary";
+  if (status === "waiting_confirm") return "pill-warning";
+  if (status === "paused_error") return "pill-danger";
+  return "";
 }
 
 export function showToast(msg, isError = false) {

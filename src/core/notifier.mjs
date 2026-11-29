@@ -171,6 +171,38 @@ export class ExternalNotifier {
       void this.sendAlert({ title, body, link: base ? `${base}/` : "", event }).catch(() => {});
       return;
     }
+    if (event.type === "workflow.confirm_required") {
+      const dedupeKey = `workflow.confirm_required:${event.runId || ""}:${event.stepIndex ?? 0}:${event.seq || 0}`;
+      if (!this._remember(dedupeKey)) return;
+      const title = "a2a-hub · 协作步骤等你确认";
+      const detail = sanitizeAlertDetail(event.summary || `第 ${(event.stepIndex ?? 0) + 1} 步已完成，等待确认进入下一步`, 160);
+      const body = `协作: ${event.title || event.runId || "-"}\n步骤: ${event.stepName || `第 ${(event.stepIndex ?? 0) + 1} 步`}\n详情: ${detail}`;
+      const link = this._deepLink(event);
+      void this.sendAlert({ title, body, link, event }).catch(() => {});
+      return;
+    }
+    if (event.type === "workflow.paused_error") {
+      const dedupeKey = `workflow.paused_error:${event.runId || ""}:${event.stepIndex ?? 0}:${event.seq || 0}`;
+      if (!this._remember(dedupeKey)) return;
+      const title = "a2a-hub · 协作步骤出错暂停";
+      const detail = sanitizeAlertDetail(event.error || "某一步执行失败", 160);
+      const body = `协作: ${event.title || event.runId || "-"}\n步骤: ${event.stepName || `第 ${(event.stepIndex ?? 0) + 1} 步`}\n原因: ${detail}`;
+      const link = this._deepLink(event);
+      void this.sendAlert({ title, body, link, event }).catch(() => {});
+      return;
+    }
+    if (event.type === "workflow.completed") {
+      const mode = String(this.env.AH_NOTIFY_ON || "action").toLowerCase();
+      if (mode !== "all") return;
+      const dedupeKey = `workflow.completed:${event.runId || ""}:${event.seq || 0}`;
+      if (!this._remember(dedupeKey)) return;
+      const title = "a2a-hub · 多步协作已完成";
+      const detail = sanitizeAlertDetail(event.summary || event.title || event.runId, 160);
+      const body = `协作: ${event.title || event.runId || "-"}\n结论: ${detail}`;
+      const link = this._deepLink(event);
+      void this.sendAlert({ title, body, link, event }).catch(() => {});
+      return;
+    }
     if (!event.taskId) return;
     const mode = String(this.env.AH_NOTIFY_ON || "action").toLowerCase();
     const actionable = ["task.auth_required", "task.input_required", "task.failed"].includes(event.type);

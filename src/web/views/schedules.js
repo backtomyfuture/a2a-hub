@@ -16,8 +16,8 @@ import {
 const SCHEDULE_FILTERS = [
   { id: "all", label: "全部" },
   { id: "abnormal", label: "异常 / 漏报" },
-  { id: "hub", label: "中台派发" },
-  { id: "edge", label: "外部自管" },
+  { id: "hub", label: "中台按时派发" },
+  { id: "edge", label: "助手跑完打卡" },
   { id: "paused", label: "已暂停" },
 ];
 
@@ -98,9 +98,9 @@ function healthBadge(sch) {
 
 function driverBadge(sch) {
   if (sch.driver === "hub") {
-    return `<span class="chip chip-hub" title="由中台按时向 Agent 派发任务">中台派发</span>`;
+    return `<span class="chip chip-hub" title="由中台按设定时间给 Agent 发任务">中台按时派发</span>`;
   }
-  return `<span class="chip chip-edge" title="Agent 自己管理定时并执行，跑完向中台报备一次状态">外部自管</span>`;
+  return `<span class="chip chip-edge" title="Agent 自己按时执行，跑完后向中台打卡汇报一次状态">助手跑完打卡</span>`;
 }
 
 function isAbnormal(sch) {
@@ -117,7 +117,7 @@ function runBarClass(state) {
 }
 
 function runStateLabel(state) {
-  if (state === "noop") return "静默打卡（无新动作）";
+  if (state === "noop") return "本次无新事（已打卡）";
   if (state === "skipped_overlap") return "上轮未完跳过";
   if (state === "skipped_paused") return "目标暂停跳过";
   return stateLabel(state);
@@ -186,8 +186,8 @@ function renderScheduleRow(sch) {
           ${driverBadge(sch)}
           <strong style="font-size:14px">${escapeHtml(sch.name)}</strong>
           <span class="chip ${sch.cron_expr ? "mono" : ""}">${escapeHtml(sch.cron_expr || formatInterval(sch.interval_min))}</span>
-          ${sch.driver === "hub" && sch.context_mode === "rolling" ? `<span class="chip" title="每次结果追加到同一个对话线程">同一线程追记</span>` : ""}
-          ${tplTargets.length ? `<span class="chip">并发 +${tplTargets.length}</span>` : ""}
+          ${sch.driver === "hub" && sch.context_mode === "rolling" ? `<span class="chip" title="每次结果追加到同一个任务记录">同一记录追记</span>` : ""}
+          ${tplTargets.length ? `<span class="chip">一起做 +${tplTargets.length}</span>` : ""}
           <span class="muted mono">${escapeHtml(sch.id)}</span>
         </div>
 
@@ -288,8 +288,8 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
             ${
               !editing
                 ? `<div class="seg-control">
-                    <button type="button" class="seg-btn active" data-driver-switch="hub">中台定时派发</button>
-                    <button type="button" class="seg-btn" data-driver-switch="edge">接入外部自管定时</button>
+                    <button type="button" class="seg-btn active" data-driver-switch="hub">中台按时派发</button>
+                    <button type="button" class="seg-btn" data-driver-switch="edge">接入助手自管定时</button>
                   </div>`
                 : driverBadge(editing)
             }
@@ -332,21 +332,21 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
           </label>
 
           <details class="adv-details" ${hasAdvOpen ? "open" : ""}>
-            <summary>更多选项（自定义名称 / 多节点一起做 / 连续追记在同一线程）</summary>
+            <summary>更多选项（自定义名称 / 让多个 Agent 一起做 / 连续记在同一条记录）</summary>
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px">
               <label class="field">
                 <span>显示名称（留空自动截取任务内容）</span>
                 <input type="text" name="name" value="${escapeHtml(editing?.name || "")}" placeholder="例如：每日代码巡检" />
               </label>
               <label class="field">
-                <span>同时派给其他节点（逗号分隔 ID）</span>
+                <span>同时派给其他 Agent（英文代号，逗号分隔）</span>
                 <input type="text" name="extra_to" value="${escapeHtml(fanoutIds.join(", "))}" placeholder="可选，如 doubao" />
               </label>
               <label class="field">
-                <span>对话线程归档</span>
+                <span>任务记录归档方式</span>
                 <select name="context_mode">
                   <option value="per_run" ${editing?.context_mode !== "rolling" ? "selected" : ""}>每次单独开一条新记录（默认）</option>
-                  <option value="rolling" ${editing?.context_mode === "rolling" ? "selected" : ""}>一直追记在同一个固定专栏里</option>
+                  <option value="rolling" ${editing?.context_mode === "rolling" ? "selected" : ""}>一直追记在同一条固定记录里</option>
                 </select>
               </label>
               <label class="field">
@@ -394,12 +394,12 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
     <section class="card" id="new-schedule-panel" style="margin-bottom:18px">
       <div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:10px">
         <div class="row" style="gap:10px;flex-wrap:wrap">
-          <h3 class="section-title" style="font-size:15px;margin:0">${editing ? `设置外部定时 · ${escapeHtml(editing.name)}` : "接入外部自管定时"}</h3>
+          <h3 class="section-title" style="font-size:15px;margin:0">${editing ? `设置外部定时 · ${escapeHtml(editing.name)}` : "接入助手自管定时"}</h3>
           ${
             !editing
               ? `<div class="seg-control">
-                  <button type="button" class="seg-btn" data-driver-switch="hub">中台定时派发</button>
-                  <button type="button" class="seg-btn active" data-driver-switch="edge">接入外部自管定时</button>
+                  <button type="button" class="seg-btn" data-driver-switch="hub">中台按时派发</button>
+                  <button type="button" class="seg-btn active" data-driver-switch="edge">接入助手自管定时</button>
                 </div>`
               : driverBadge(editing)
           }
@@ -408,14 +408,14 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
       </div>
 
       <div class="muted" style="font-size:12px;margin-bottom:12px">
-        适合 Grok Bot、Muse、Instinct 等自己管定时的个人机器人：<strong>无需提前建表</strong>，中台不介入执行、平时成功不刷屏对话线程；让它在跑完时顺手发一行状态，首次上报即自动出现在这里，失败或超时未报时自动发告警。
+        适合原本就能自己定时跑的助手（如 Grok Bot、Muse 等）：<strong>不用提前建表</strong>，让它在每次跑完时顺手报一次结果即可，出错或超时未报时中台会自动发提醒。
       </div>
 
       <form id="form-create-schedule" class="stack-md" data-editing-edge="${editing ? "1" : "0"}">
         <input type="hidden" name="driver" value="edge" />
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px">
           <label class="field">
-            <span>哪个 Bot 自己跑</span>
+            <span>哪个 Agent 自己按时跑</span>
             <select name="agent_id" ${editing ? "disabled" : "required"}>
               ${externalFirstAgents
                 .map(
@@ -437,11 +437,11 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
           ${
             editing
               ? `<div class="field">
-                  <span>当前排期周期（由 Bot 上报维护）</span>
+                  <span>当前周期（由该 Agent 上报维护）</span>
                   <div class="code-box" style="padding:7px 10px;font-size:12px" id="edge-readonly-period">${escapeHtml(readonlyPeriodLabel)}</div>
                 </div>`
               : `<label class="field">
-                  <span>预期多久跑一次（超期告警依据）</span>
+                  <span>预期多久跑一次（超期提醒依据）</span>
                   <select name="every" id="edge-every-select">
                     ${EDGE_EVERY_PRESETS.map(
                       (p) => `<option value="${escapeHtml(p.id)}" ${previewEvery === p.id ? "selected" : ""}>${escapeHtml(p.label)}</option>`
@@ -453,20 +453,20 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
 
         <div class="stack-sm" style="background:var(--surface-2);padding:12px;border-radius:8px">
           <div class="row-between">
-            <span style="font-size:12px;font-weight:600">方式 A：给云端机器人（如 Grok Bot Routine）末尾加一句提示词</span>
+            <span style="font-size:12px;font-weight:600">方式 A：在云端助手的定时指令末尾加上这句话</span>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-bot-snippet">复制这句话</button>
           </div>
           <div class="code-box" id="box-bot-snippet" style="max-height:90px">${escapeHtml(snippets.botPrompt)}</div>
 
           <div class="row-between" style="margin-top:6px">
-            <span style="font-size:12px;font-weight:600">方式 B：给 Muse / 本地脚本包裹执行（完全不走大模型，0 Token）</span>
+            <span style="font-size:12px;font-weight:600">方式 B：给 Muse / 本地脚本包裹执行（不消耗大模型额度）</span>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-cli-snippet">复制命令</button>
           </div>
           <div class="code-box" id="box-cli-snippet" style="max-height:70px">${escapeHtml(snippets.cliWrap)}</div>
         </div>
 
         <details class="adv-details" ${editing ? "open" : ""}>
-          <summary>${editing ? "可选设置（备注说明 / 反向触发开关）" : "可选设置（提前手动建档到看板）"}</summary>
+          <summary>${editing ? "可选设置（备注说明 / 反向运行开关）" : "可选设置（提前保存到列表）"}</summary>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px">
             <label class="field">
               <span>备注说明（选填）</span>
@@ -476,10 +476,10 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
           <div class="row-between" style="margin-top:10px;flex-wrap:wrap;gap:10px">
             <label class="row" style="font-size:12px;cursor:pointer">
               <input type="checkbox" name="triggerable" value="1" ${editing?.triggerable ? "checked" : ""} />
-              <span>显示「立即运行」按钮（仅当该 Bot 同时监听中台待办收件箱时勾选）</span>
+              <span>显示「立即运行」按钮（仅当该助手同时监听中台新任务时勾选）</span>
             </label>
             <button type="submit" class="btn btn-primary btn-sm" ${agents.length ? "" : "disabled"}>
-              ${editing ? "保存设置" : "提前保存到看板"}
+              ${editing ? "保存设置" : "提前保存到列表"}
             </button>
           </div>
         </details>
@@ -530,7 +530,7 @@ function renderScheduleGroupsHtml(groups, totalCount) {
     return `<div class="empty-box">
       <div style="font-weight:600;margin-bottom:6px">${totalCount ? "当前筛选下暂无条目" : "还没有定时任务"}</div>
       <div style="font-size:12px;margin-bottom:14px">
-        本机 CLI 可直接点下方创建定时派发；Grok Bot / Muse / Instinct 等外部自管定时任务点进去复制一句话即可自动上报状态。
+        本机工具可以直接点击下方创建按时派发；Grok Bot / Muse 等自带定时的助手按提示接入后，每次跑完会自动来这里打卡汇报。
       </div>
       ${!totalCount ? `<button type="button" class="btn btn-primary btn-sm" id="btn-empty-new-sch">+ 添加定时</button>` : ""}
     </div>`;
@@ -694,7 +694,7 @@ export function renderSchedulesView(container, refreshFn) {
     <section class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-label">全部定时</div>
-        <div class="kpi-val">${totalCount} <span class="muted" style="font-size:13px">· ${hubCount} 中台派发 / ${edgeCount} 外部自管</span></div>
+        <div class="kpi-val">${totalCount} <span class="muted" style="font-size:13px">· ${hubCount} 中台派发 / ${edgeCount} 助手打卡</span></div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">运行正常</div>
@@ -719,7 +719,7 @@ export function renderSchedulesView(container, refreshFn) {
         ).join("")}
       </div>
       <div class="row" style="flex-wrap:wrap">
-        <input type="text" id="sch-search-input" value="${escapeHtml(store.scheduleSearch || "")}" placeholder="搜索定时任务或 Bot..." style="width:200px" />
+        <input type="text" id="sch-search-input" value="${escapeHtml(store.scheduleSearch || "")}" placeholder="搜索定时任务或 Agent..." style="width:200px" />
         <button type="button" class="btn btn-primary btn-sm" id="btn-toggle-new-sch">+ 添加定时</button>
       </div>
     </div>

@@ -70,7 +70,7 @@ function renderAll() {
     btn.classList.toggle("active", btn.getAttribute("data-tab") === store.activeTab);
   });
 
-  const actionCount = store.state?.pending_actions?.length || 0;
+  const actionCount = (store.state?.pending_actions?.length || 0) + (store.state?.pending_confirms?.length || 0);
   actionBadge.textContent = String(actionCount);
   actionBadge.classList.toggle("hidden", actionCount === 0);
 
@@ -118,7 +118,7 @@ function renderAll() {
     : store.showAddWorkerDeviceId
       ? `worker:${store.showAddWorkerDeviceId}`
       : store.showDispatchModal
-        ? `dispatch:${store.dispatchContextId}:${(store.dispatchPreselect || []).join(",")}`
+        ? `dispatch:${store.dispatchMode}:${store.dispatchPlaybookId}:${store.dispatchContextId}:${(store.dispatchPreselect || []).join(",")}`
         : "";
   if (!nextModalKey) {
     lastRenderedModalKey = "";
@@ -203,7 +203,14 @@ document.getElementById("btn-open-add")?.addEventListener("click", () => {
 
 document.getElementById("btn-open-dispatch")?.addEventListener("click", () => {
   resetDispatchModalState();
-  setState({ showDispatchModal: true, showAddModal: null, dispatchPreselect: [], dispatchContextId: "" });
+  setState({
+    showDispatchModal: true,
+    showAddModal: null,
+    dispatchMode: "quick",
+    dispatchPlaybookId: "",
+    dispatchPreselect: [],
+    dispatchContextId: "",
+  });
 });
 
 loginForm?.addEventListener("submit", async (e) => {
@@ -236,6 +243,8 @@ window.addEventListener("keydown", (e) => {
         showAddModal: null,
         showAddWorkerDeviceId: null,
         showDispatchModal: false,
+        dispatchMode: "quick",
+        dispatchPlaybookId: "",
         dispatchPreselect: [],
         dispatchContextId: "",
       });

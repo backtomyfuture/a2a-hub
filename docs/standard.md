@@ -49,7 +49,10 @@
   - `POST /api/v1/agents/:id/schedules/:sid/trigger`（严格限 `owner`，且仅对 `driver='hub'` 或 `triggerable=true` 的条目开放）
   - `POST /api/v1/agents/:id/schedules/:sid/ack`（严格限 `owner`；`failing` 仅消红旧失败不动排期，`missed` 清除超时告警并顺延至下个周期窗口）
 - **任务、线程、审批与文件**：
-  - `POST /api/v1/tasks`（支持单目标或 `to: [...]` 数组并发扇出，`owner` 或 `leader`）
+  - `POST /api/v1/tasks`（支持单目标、`to: [...]` 并发扇出，或追加 `summarize_by` 启动并行+自动汇总协作，`owner` 或 `leader`）
+  - `POST /api/v1/tasks/:id/relay`（将已完成任务结果与经校验的附件直接接力交给下一位或多位 Agent，`owner` 或有权限的 `leader`）
+  - `GET /api/v1/playbooks`、`POST|PUT|DELETE /api/v1/playbooks/*`（内置/自定义场景协作模板，`GET` 限 `owner`/`leader`，写删重置限 `owner`）
+  - `GET|POST /api/v1/workflows/runs`、`GET /api/v1/workflows/runs/:id`、`POST /api/v1/workflows/runs/:id/{confirm,send-back,retry,skip,cancel}`（多步协作流；其中 `confirm`/`send-back`/`retry`/`skip` **严格限 `owner`**，`cancel` 限 `owner` 或发起方 `leader`）
   - `POST /api/v1/tasks/claim`（Device 跨启用 Worker 批量认领下一条）
   - `POST /api/v1/tasks/resolve-all`（严格限 `owner`，支持可选 `context_id` / `since_ms` 精确范围，批量将未处理的失败/已拒绝任务标为已处理以消红）
   - `POST /api/v1/tasks/:id/{claim,heartbeat,complete,fail,ask,auth,reply,cancel}`

@@ -42,7 +42,12 @@ Content-Type: application/json
 }
 ```
 - `to` 传多个 Agent ID 时，Hub 会在同一个 `context_id` 下原子创建多条子任务并各自追踪状态；多目标列表中若含任一已暂停（`enabled: false`）节点，整笔请求会被 `409` 拒绝。
-- **同事项续线程**：对同一执行方的追问、补充或复测，若属于同一事项，原任务处于 `input-required` 时走 `POST /api/v1/tasks/<task_id>/reply` 补答恢复；其余情况（原任务已终态或需追加新指示）必须携带原 `context_id` 续派（使同设备 CLI Worker 自动 `--resume` 续接会话并保持线程完整），只有真正的新事项才留空新建线程。
+- 若同时传入 `"summarize_by": "<汇总Agent_ID>"`（需 `to` 不少于 2 个目标），中台会在所有节点完成后自动把结果与附件交给指定 Agent 汇总成最终结论，并返回 `workflow_run`。
+- **场景模板与多步接力（Playbooks & Relay）**：
+  - 查看开箱即用的场景模板与推荐执行人：`GET /api/v1/playbooks`（MCP 工具 `a2a_list_playbooks`）
+  - 一键启动多步协作（并行+汇总 / 软件开发 / 方案评审 / 内容润色）：`POST /api/v1/workflows/runs`（MCP 工具 `a2a_start_workflow`），中台自动搬运每一步完整文本与附件；遇到 `waiting_confirm` 人工确认卡点或 `paused_error` 异常暂停时**仅机主本人有权限确认、退回或恢复**，请提醒机主在控制台「待我处理」或手机通知中处理；查看进度 `GET /api/v1/workflows/runs/<run_id>`（MCP 工具 `a2a_get_workflow`）。
+  - 把单条已完成任务交给下一棒继续：`POST /api/v1/tasks/<task_id>/relay`（MCP 工具 `a2a_relay_task`）。
+- **同事项续线程**：对同一执行方的追问、补充、复测，若属于同一事项，原任务处于 `input-required` 时走 `POST /api/v1/tasks/<task_id>/reply` 补答恢复；其余情况（原任务已终态或需追加新指示）必须携带原 `context_id` 续派（使同设备 CLI Worker 自动 `--resume` 续接会话并保持线程完整），只有真正的新事项才留空新建线程。
 - **主机级任务每机单派**：主机更新、安装、配置或巡检类任务每台设备仅派给一个在线 Worker，避免同机多 CLI 并发冲突。
 - 严禁在 `params` 中传递 `command`、`cwd`、`env` 等执行控制字段（会被 400 拒绝）。
 

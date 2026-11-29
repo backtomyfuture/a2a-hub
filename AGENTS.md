@@ -5,12 +5,13 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 
 ## 目录与职责
 
-- `bin/ah.mjs`：CLI 分发 `up | join | setup | daemon | expose | service | doctor | update | agents | workers | task | schedule | file | present | inbox | mcp`（自动检测代理并重拉起 `NODE_USE_ENV_PROXY=1`，维护 `daemon.lock`）。
-- `src/store/db.mjs`：`HubStore`（基于内置 `node:sqlite` `DatabaseSync` + WAL + `BEGIN IMMEDIATE` 单事务提交 + 后置变更钩子），统一持久化 `meta`、`devices`、`agents`、`tasks`、`messages`、`schedules`、`idempotency`、`watermarks`、`files`。
+- `bin/ah.mjs`：CLI 分发 `up | join | setup | daemon | expose | service | doctor | update | agents | workers | task | workflow | schedule | file | present | inbox | mcp`（自动检测代理并重拉起 `NODE_USE_ENV_PROXY=1`，维护 `daemon.lock`）。
+- `src/store/db.mjs`：`HubStore`（基于内置 `node:sqlite` `DatabaseSync` + WAL + `BEGIN IMMEDIATE` / 嵌套 `SAVEPOINT` 事务 + 提交后 `afterCommit` 钩子），统一持久化 `meta`、`devices`、`agents`、`tasks`、`messages`、`schedules`、`playbooks`、`workflow_runs`、`idempotency`、`watermarks`、`files`。
 - `src/store/files.mjs`：`FileStore` 与 `FileRetentionService`，共享 `hub.db` `files` 表并在 `<configDir>/files/blobs` 落地中转文件。
-- `src/core/config.mjs`：加载 `config.json`、`workers.json`、`app.env`；自动发现本机 `claude` / `codex` / `opencode` / `gemini` / `aider` / `goose` CLI 与默认模型；强制校验 `EXEC_CONTROL_KEYS`。
+- `src/core/config.mjs`：加载 `config.json`、`workers.json`、`app.env`；自动发现本机 `claude` / `codex` / `opencode` / `gemini` / `aider` / `goose` CLI 与默认模型；强制递归校验 `EXEC_CONTROL_KEYS`。
 - `src/core/broker.mjs`：`LongPollBroker`，维护单调序号事件流（Hold 上限 `MAX_LONGPOLL_SEC = 40` 防云网关断连）及活跃窗口在线判定。
 - `src/core/task-service.mjs`：唯一权威 A2A 八态状态机引擎（`submitted`, `working`, `input-required`, `auth-required`, `completed`, `failed`, `canceled`, `rejected`），支撑 `to: [...]` 多节点扇出、`context_id` 前情汇集、可重试故障重试、陈旧任务回收（`STALE_MIN=20`）与 Leader 水位增量消费。
+- `src/core/playbooks.mjs` / `src/core/workflow-service.mjs`：4 套开箱即用协作场景模板（`research-synth`、`feature-dev`、`multi-review`、`content-pipeline`）与横纵统一多步协作引擎（支持多节点并行加 `summarize_by` 自动汇总、超 6000 字自动 `.md` 交接附件、`waiting_confirm` 人工确认/退回门控、`paused_error` 恢复，以及事后 `relay` 转交）。
 - `src/core/approval-sign.mjs`：Ed25519 审批签名与验签（私钥存于 `<configDir>/approval_key.pem`），以及执行端统一验签入口 `verifyTaskApproval`。
 - `src/core/approval-links.mjs` / `src/server/approval-page.mjs`：一次性审批链接（HMAC 令牌、限时、单次使用）与 `/approve/<令牌>` 确认页；审批超时等设置解析。
 - `src/core/feishu-ws.mjs` / `src/core/feishu-approval.mjs`：零依赖飞书长连接（pbbp2 帧协议）与飞书应用审批卡片渠道（审批人白名单）。

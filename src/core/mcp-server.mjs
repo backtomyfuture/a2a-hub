@@ -5,6 +5,7 @@
 
 import readline from "node:readline";
 import { DAEMON_VERSION, loadConfigJson, loadOwnerToken, readLiveHubUrl } from "./config.mjs";
+import { suggestAgentsForPlaybook } from "./playbooks.mjs";
 import { TERMINAL_STATES } from "./task-service.mjs";
 import { GatewayClient } from "../client/gateway-client.mjs";
 import { parseSimpleFlags } from "../client/inbox.mjs";
@@ -177,12 +178,128 @@ const LEADER_TOOLS = [
         priority: { type: "number", description: "优先级 1-10，默认 5" },
         model: { type: "string", description: "可选指定目标节点使用的模型" },
         attachments: ATTACHMENT_SCHEMA_PROP,
+        summarize_by: {
+          type: "string",
+          description:
+            "可选（多选 >= 2 个 Agent 时生效）：全部执行完成后，自动将各位的结果和附件交给哪位 Agent 综合汇总结论（如填写你自己的 ID 实现自动收口）",
+        },
+        summarize_prompt: {
+          type: "string",
+          description: "可选：自定义汇总环节的补充指令（仅在指定 summarize_by 时生效）",
+        },
         wait_sec: {
           type: "number",
           description: "派单后原地挂起等待子任务回执的秒数（0-25 秒，默认 0 立即返回；设 15-25 可在快速任务完成时一次调用直接拿到结果）",
         },
       },
       required: ["to", "title", "input_text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "a2a_list_playbooks",
+    description:
+      "查看预设的协作场景模板（如深度调研与汇总、软件功能开发、多视角方案评审、内容创作与润色），返回各模板步骤说明与推荐分配的 Agent。",
+    annotations: {
+      title: "查看协作场景模板",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "a2a_start_workflow",
+    description:
+      "按场景模板（playbook_id）或自定义多步骤清单发起多 Agent 横纵协作流程：支持某一步多节点并行、下一步自动带全量产出与附件接力，以及中间卡点等待机主确认。",
+    annotations: {
+      title: "发起场景协作流程",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        playbook_id: { type: "string", description: "可选：场景模板 ID（如 research-synth / feature-dev / multi-review / content-pipeline）" },
+        title: { type: "string", description: "可选：协作主题标题" },
+        goal_text: { type: "string", description: "协作总目标与核心需求描述" },
+        step_agents: {
+          type: "object",
+          description: "可选：按步骤 key（如 gather、synthesize）或序号覆盖每步执行的 Agent ID 数组，如 {\"gather\":[\"grok-bot\",\"doubao\"],\"synthesize\":[\"muse\"]}",
+        },
+        skip_steps: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选：需要跳过的可选步骤 key 列表（如 [\"ui\"]）",
+        },
+        steps: {
+          type: "array",
+          description: "可选：不使用模板时，直接传入自定义步骤列表 [{name, mode, agents, instruction, confirm_after}]",
+          items: { type: "object" },
+        },
+        context_id: { type: "string", description: "可选：在已有记录线程中启动该流程" },
+        attachments: ATTACHMENT_SCHEMA_PROP,
+      },
+      required: ["goal_text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "a2a_get_workflow",
+    description:
+      "查询协作流程的当前步骤进度、状态（running / waiting_confirm / paused_error / completed）、各步产出摘要及最终结论。",
+    annotations: {
+      title: "查看协作流程进度",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        run_id: { type: "string", description: "协作流程 ID（wf_...），与 context_id 二选一" },
+        context_id: { type: "string", description: "记录 Context ID（ctx_...），与 run_id 二选一" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "a2a_relay_task",
+    description:
+      "将一条已完成任务的结果正文与全部产出附件无缝接力交给下一位（或多位）Agent 继续处理；若选多位还可指定 summarize_by 自动汇总。",
+    annotations: {
+      title: "接力转交任务结果",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        task_id: { type: "string", description: "源任务 ID（需已结束）" },
+        to: {
+          oneOf: [
+            { type: "string" },
+            { type: "array", items: { type: "string" }, minItems: 1 },
+          ],
+          description: "下一棒执行 Agent ID 或数组",
+        },
+        instruction: { type: "string", description: "给下一棒的具体接力要求" },
+        title: { type: "string", description: "可选：新任务标题" },
+        summarize_by: { type: "string", description: "可选：多选下一棒时指定汇总 Agent ID" },
+        summarize_prompt: { type: "string", description: "可选：汇总补充要求" },
+        attachments: ATTACHMENT_SCHEMA_PROP,
+      },
+      required: ["task_id", "to"],
       additionalProperties: false,
     },
   },
@@ -438,6 +555,21 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
   const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
   const { store, taskService, broker, formatAgentsPublicList, signal } = ctx;
 
+  const visibleTools = getMcpToolsForRole(ctx.role);
+  const visibleNames = new Set(visibleTools.map((t) => t.name));
+  const allKnownNames = new Set([
+    TOOL_REGISTER.name,
+    ...LEADER_TOOLS.map((t) => t.name),
+    ...WORKER_TOOLS.map((t) => t.name),
+    ...FILE_TOOLS.map((t) => t.name),
+  ]);
+  if (ctx.actorKind === "device" && toolName !== "a2a_register" && !WORKER_TOOLS.some((t) => t.name === toolName) && !FILE_TOOLS.some((t) => t.name === toolName)) {
+    throw makeToolError("电脑宿主凭据不可调用总管协作或派单工具", "forbidden", 403);
+  }
+  if (allKnownNames.has(toolName) && !visibleNames.has(toolName)) {
+    throw makeToolError("仅总管 Agent (Leader) 或机主可调用该 MCP 工具", "leader_required", 403);
+  }
+
   if (toolName === "a2a_register") {
     const requestedId = String(args.id || "").trim();
     if (ctx.actorKind === "agent" && requestedId && requestedId !== ctx.agentId) {
@@ -500,29 +632,58 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
         : "owner";
     if (fromNode !== "owner") store.touchAgentSeen(fromNode);
 
-    const dispatched = taskService.dispatchTasks({
-      fromNode,
-      to: args.to,
-      title: args.title || "",
-      inputText: args.input_text ?? args.prompt ?? "",
-      contextId: args.context_id || "",
-      priority: args.priority,
-      model: args.model || "",
-      params: args.params || {},
-      attachments: Array.isArray(args.attachments) ? args.attachments : [],
-      actor: ctx.rawActor,
-    });
+    const rawTo = Array.isArray(args.to) ? args.to : args.to ? [args.to] : [];
+    const uniqTo = [...new Set(rawTo.map((x) => String(x || "").trim()).filter(Boolean))];
+    const summarizeBy = String(args.summarize_by || "").trim();
+
+    if (summarizeBy && uniqTo.length < 2) {
+      throw makeToolError("使用 summarize_by 自动汇总至少需要 2 位执行 Agent", "summarize_requires_multiple_targets", 400);
+    }
+
+    const dispatched = ctx.workflowService && summarizeBy && uniqTo.length >= 2
+      ? ctx.workflowService.startParallelSummarize({
+          fromNode,
+          to: uniqTo,
+          summarizeBy,
+          summarizePrompt: args.summarize_prompt || "",
+          title: args.title || "",
+          inputText: args.input_text ?? args.prompt ?? "",
+          params: args.params || {},
+          attachments: Array.isArray(args.attachments) ? args.attachments : [],
+          actor: ctx.rawActor,
+          contextId: args.context_id || "",
+          priority: args.priority,
+          model: args.model || "",
+        })
+      : taskService.dispatchTasks({
+          fromNode,
+          to: args.to,
+          title: args.title || "",
+          inputText: args.input_text ?? args.prompt ?? "",
+          contextId: args.context_id || "",
+          priority: args.priority,
+          model: args.model || "",
+          params: args.params || {},
+          attachments: Array.isArray(args.attachments) ? args.attachments : [],
+          actor: ctx.rawActor,
+        });
 
     const waitSec = clampWaitSec(args.wait_sec);
     if (waitSec > 0 && broker) {
       const deadline = Date.now() + waitSec * 1000;
       const taskIds = dispatched.tasks.map((t) => t.id);
+      const wfId = dispatched.workflow_run?.id || "";
       while (Date.now() < deadline) {
-        const latest = taskIds.map((id) => store.getTask(id)).filter(Boolean);
-        const allSettledOrBlocked = latest.every(
-          (t) => TERMINAL_STATES.has(t.state) || t.state === "input-required" || t.state === "auth-required"
-        );
-        if (allSettledOrBlocked) break;
+        if (wfId) {
+          const wf = store.getWorkflowRun(wfId);
+          if (wf && ["completed", "waiting_confirm", "paused_error", "canceled"].includes(wf.status)) break;
+        } else {
+          const latest = taskIds.map((id) => store.getTask(id)).filter(Boolean);
+          const allSettledOrBlocked = latest.every(
+            (t) => TERMINAL_STATES.has(t.state) || t.state === "input-required" || t.state === "auth-required"
+          );
+          if (allSettledOrBlocked) break;
+        }
         const remainSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
         const waitRes = await broker.waitForChange({
           scope: "agent",
@@ -538,6 +699,7 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
         ok: true,
         context_id: dispatched.context_id,
         tasks: refreshedTasks,
+        ...(wfId ? { workflow_run: store.getWorkflowRun(wfId) } : {}),
       };
     }
 
@@ -545,6 +707,119 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
       ok: true,
       ...dispatched,
     };
+  }
+
+  if (toolName === "a2a_list_playbooks") {
+    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
+      throw makeToolError("仅 Leader Agent 或机主可查看场景协作模板", "leader_required", 403);
+    }
+    if (ctx.agentId && ctx.agentId !== "owner") {
+      store.touchAgentSeen(ctx.agentId);
+    }
+    const allAgents = typeof formatAgentsPublicList === "function"
+      ? formatAgentsPublicList(ctx.rawActor)
+      : store.listAgents();
+    const playbooks = store.listPlaybooks().map((p) => ({
+      ...p,
+      suggested_agents: suggestAgentsForPlaybook(p, allAgents),
+    }));
+    return {
+      ok: true,
+      count: playbooks.length,
+      playbooks,
+    };
+  }
+
+  if (toolName === "a2a_start_workflow") {
+    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
+      throw makeToolError("仅 Leader Agent 或机主可发起协作流程", "leader_required", 403);
+    }
+    if (!ctx.workflowService) throw makeToolError("WorkflowService 未就绪", "no_workflow_service", 500);
+    const fromNode = ctx.actorKind === "agent"
+      ? ctx.agentId
+      : ctx.agentId && ctx.agentId !== "owner"
+        ? ctx.agentId
+        : "owner";
+    if (fromNode !== "owner") store.touchAgentSeen(fromNode);
+
+    const resRun = ctx.workflowService.startRun({
+      fromNode,
+      playbookId: args.playbook_id || null,
+      title: args.title || "",
+      goalText: args.goal_text || "",
+      steps: Array.isArray(args.steps) ? args.steps : null,
+      stepAgents: args.step_agents && typeof args.step_agents === "object" ? args.step_agents : {},
+      skipSteps: Array.isArray(args.skip_steps) ? args.skip_steps : [],
+      attachments: Array.isArray(args.attachments) ? args.attachments : [],
+      actor: ctx.rawActor,
+      contextId: args.context_id || "",
+    });
+    const hasConfirmGate = Boolean(resRun.workflow_run?.steps?.some((s) => s.confirm_after));
+    return {
+      ok: true,
+      ...resRun,
+      ...(hasConfirmGate
+        ? { confirm_hint: "此流程包含人工确认卡点，到达卡点后将暂停等待机主在控制台或手机通知中确认通过或退回修改。" }
+        : {}),
+    };
+  }
+
+  if (toolName === "a2a_get_workflow") {
+    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
+      throw makeToolError("仅总管 Agent (Leader) 或机主可查看协作流程", "leader_required", 403);
+    }
+    if (ctx.agentId && ctx.agentId !== "owner") {
+      store.touchAgentSeen(ctx.agentId);
+    }
+    const runId = String(args.run_id || "").trim();
+    const ctxId = String(args.context_id || "").trim();
+    if (!runId && !ctxId) {
+      throw makeToolError("请提供 run_id 或 context_id", "missing_id", 400);
+    }
+    const run = runId ? store.getWorkflowRun(runId) : store.getLatestWorkflowRunByContext(ctxId);
+    if (!run) throw makeToolError("协作流程不存在", "not_found", 404);
+    if (ctx.actorKind === "agent" && run.from_node !== ctx.agentId) {
+      throw makeToolError("无权查看其他发起方的协作流程", "forbidden", 403);
+    }
+    const tasks = store
+      .listTasks({ run_id: run.id, order: "asc", limit: 200 })
+      .filter((t) => actorCanSeeTask(ctx.rawActor, t, store));
+    return {
+      ok: true,
+      run,
+      workflow_run: run,
+      tasks,
+      ...(run.status === "waiting_confirm"
+        ? { next_action_hint: "当前停在人工确认卡点，请提醒机主在控制台或手机通知中确认通过或退回修改" }
+        : {}),
+    };
+  }
+
+  if (toolName === "a2a_relay_task") {
+    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
+      throw makeToolError("仅 Leader Agent 或机主可发起接力派单", "leader_required", 403);
+    }
+    if (!ctx.workflowService) throw makeToolError("WorkflowService 未就绪", "no_workflow_service", 500);
+    const taskId = String(args.task_id || "").trim();
+    if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
+    const fromNode = ctx.actorKind === "agent"
+      ? ctx.agentId
+      : ctx.agentId && ctx.agentId !== "owner"
+        ? ctx.agentId
+        : "owner";
+    if (fromNode !== "owner") store.touchAgentSeen(fromNode);
+
+    const resRelay = ctx.workflowService.relayFromTask(taskId, {
+      fromNode,
+      to: args.to,
+      title: args.title || "",
+      instruction: args.instruction || "",
+      summarizeBy: args.summarize_by || "",
+      summarizePrompt: args.summarize_prompt || "",
+      attachments: Array.isArray(args.attachments) ? args.attachments : [],
+      actor: ctx.rawActor,
+    });
+    return { ok: true, ...resRelay };
   }
 
   if (toolName === "a2a_check_updates") {

@@ -113,6 +113,42 @@ export const api = {
   getThread: (contextId) => apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}`),
   deleteThread: (contextId) => apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}`, { method: "DELETE" }),
 
+  playbooks: () => apiFetch("/api/v1/playbooks"),
+  createPlaybook: (payload) => apiFetch("/api/v1/playbooks", { method: "POST", body: payload }),
+  updatePlaybook: (id, payload) => apiFetch(`/api/v1/playbooks/${encodeURIComponent(id)}`, { method: "PUT", body: payload }),
+  deletePlaybook: (id) => apiFetch(`/api/v1/playbooks/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  resetPlaybook: (id) => apiFetch(`/api/v1/playbooks/${encodeURIComponent(id)}/reset`, { method: "POST", body: {} }),
+
+  listWorkflows: (params = {}) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    }
+    const q = qs.toString();
+    return apiFetch(`/api/v1/workflows/runs${q ? `?${q}` : ""}`);
+  },
+  getWorkflow: (runId) => apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}`),
+  startWorkflow: (payload) => apiFetch("/api/v1/workflows/runs", { method: "POST", body: payload }),
+  confirmWorkflow: (runId, note = "") =>
+    apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/confirm`, { method: "POST", body: { note } }),
+  sendBackWorkflow: (runId, payload) =>
+    apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/send-back`, { method: "POST", body: payload }),
+  retryWorkflow: (runId) =>
+    apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/retry`, { method: "POST", body: {} }),
+  skipWorkflow: (runId, noteOrOpts = "") => {
+    const isObj = typeof noteOrOpts === "object" && noteOrOpts !== null;
+    const note = isObj ? String(noteOrOpts.note ?? "") : String(noteOrOpts ?? "");
+    const force = isObj ? Boolean(noteOrOpts.force) : false;
+    return apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/skip`, {
+      method: "POST",
+      body: { note, ...(force ? { force: true } : {}) },
+    });
+  },
+  cancelWorkflow: (runId, reason = "") =>
+    apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST", body: { reason } }),
+  relayTask: (taskId, payload) =>
+    apiFetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/relay`, { method: "POST", body: payload }),
+
   upsertSchedule: (agentId, scheduleId, payload) =>
     apiFetch(`/api/v1/agents/${encodeURIComponent(agentId)}/schedules/${encodeURIComponent(scheduleId)}`, {
       method: "PUT",

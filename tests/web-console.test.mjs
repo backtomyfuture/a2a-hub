@@ -137,7 +137,7 @@ test("Agent Card: 正面显著展示能力定位 Summary（不被机主备注掩
   assert.ok(compactHtml.includes("is-in-device"));
   assert.ok(compactHtml.includes(">claude<"), "设备内紧凑卡片副标题应展示短 worker_key");
   assert.ok(!compactHtml.includes("Mac mini · 本机 CLI"), "设备分组内卡片不应重复显示设备名");
-  assert.ok(compactHtml.includes("需审批"));
+  assert.ok(compactHtml.includes("执行前需确认"));
 });
 
 test("Web Console DOM Safety: 非 document 对象禁止调用 getElementById", () => {
@@ -241,7 +241,7 @@ test("Web Console UI & Templates: 主题变量切换规则、控件可读文字�
   assert.equal(homeSrc.includes("home-dispatch-btn"), false, "概览页不得再包含重复的派发按钮");
   assert.equal(homeSrc.includes("可用 Agent 能力总览"), false, "概览页不得再重复平铺 Agent 能力卡片");
   assert.equal(homeSrc.includes("all-clear-bar"), false, "零待办时不得渲染占位大绿条打断左右栏顶对齐");
-  assert.ok(homeSrc.includes("节点负载") && homeSrc.includes("定时巡检") && homeSrc.includes("执行看板") && homeSrc.includes("近 24 小时"));
+  assert.ok(homeSrc.includes("电脑与 Agent 状态") && homeSrc.includes("定时任务") && homeSrc.includes("任务动态") && homeSrc.includes("近 24 小时"));
   assert.ok(
     homeSrc.includes("kpi-strip") &&
       homeSrc.includes("seg-control") &&
@@ -1052,4 +1052,262 @@ test("Web Console Markdown: 零依赖渲染、防 XSS、保留标识符下划线
   const schEl = makeMock();
   renderSchedulesView(schEl, async () => {});
   assert.ok(schEl.innerHTML.includes("今日巡检 全部正常") && !schEl.innerHTML.includes("**全部正常**"));
+});
+
+test("Web Console Workflows & Friendly Copy: 人工拍板卡、横纵步骤条、接力区与 XSS 转义", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const { renderHomeView } = await import("../src/web/views/home.js");
+  const { renderThreadsView } = await import("../src/web/views/threads.js");
+  const { actorDisplayName, messageKindLabel, workflowStatusLabel } = await import("../src/web/utils.js");
+
+  const agents = [
+    { id: "a1", name: "调研助手", enabled: true, online: true, role: "worker" },
+    { id: "muse", name: "Muse 总管", enabled: true, online: true, role: "leader" },
+  ];
+  const agentMap = new Map(agents.map((a) => [a.id, a]));
+  assert.equal(actorDisplayName("owner", agentMap), "我");
+  assert.equal(actorDisplayName("muse", agentMap), "Muse 总管");
+  assert.ok(messageKindLabel("dispatch"));
+  assert.ok(messageKindLabel("receipt"));
+  assert.equal(workflowStatusLabel("waiting_confirm"), "等你确认");
+  assert.equal(workflowStatusLabel("paused_error"), "出错暂停");
+
+  const now = Date.now();
+  setState({
+    state: {
+      hub_url: "http://127.0.0.1:8787",
+      agents,
+      devices: [],
+      schedules: [],
+      pending_actions: [],
+      pending_confirms: [
+        {
+          id: "wf_confirm_1",
+          context_id: "ctx_wf_1",
+          title: "深色模式 <script>alert(1)</script>",
+          playbook_name: "软件功能开发",
+          status: "waiting_confirm",
+          current_step_index: 0,
+          updated_at: now,
+          steps: [
+            { key: "plan", name: "方案 <img src=x onerror=alert(1)>", agents: ["a1"] },
+            { key: "code", name: "编码实现", agents: ["a1"] },
+          ],
+          step_states: [
+            { index: 0, key: "plan", name: "方案 <img src=x onerror=alert(1)>", status: "waiting_confirm", summary: "## 草案\n- 支持主题切换" },
+            { index: 1, key: "code", name: "编码实现", status: "pending" },
+          ],
+        },
+      ],
+      playbooks: [
+        { id: "research-synth", name: "深度调研与汇总", icon: "🔍", category: "research", description: "并行调研后汇总" },
+        { id: "feature-dev", name: "软件功能开发", icon: "🛠️", category: "dev", description: "方案到验收" },
+      ],
+      workflow_runs: [
+        {
+          id: "wf_confirm_1",
+          context_id: "ctx_wf_1",
+          title: "深色模式 <script>alert(1)</script>",
+          playbook_name: "软件功能开发",
+          status: "waiting_confirm",
+          current_step_index: 0,
+          updated_at: now,
+        },
+      ],
+      tasks: [
+        {
+          id: "tsk_wf_1",
+          context_id: "ctx_wf_1",
+          to_agent_id: "a1",
+          from_node: "owner",
+          title: "需求方案",
+          state: "completed",
+          created_at: now - 2000,
+          updated_at: now - 1000,
+        },
+      ],
+      threads: [
+        {
+          context_id: "ctx_wf_1",
+          title: "深色模式",
+          from_node: "owner",
+          agents: ["a1"],
+          states: { completed: 1 },
+          task_count: 1,
+          pending_action_count: 0,
+          updated_at: now - 1000,
+          workflow: { id: "wf_confirm_1", status: "waiting_confirm", playbook_name: "软件功能开发", current_step_index: 0, total_steps: 2 },
+        },
+      ],
+    },
+    homeTaskFilter: "all",
+    threadFilter: "all",
+    selectedThreadId: "ctx_wf_1",
+    selectedThreadDetail: {
+      context_id: "ctx_wf_1",
+      title: "深色模式 <script>alert(1)</script>",
+      from_node: "owner",
+      agents: ["a1"],
+      updated_at: now - 1000,
+      workflow_run: {
+        id: "wf_confirm_1",
+        context_id: "ctx_wf_1",
+        title: "深色模式 <script>alert(1)</script>",
+        playbook_name: "软件功能开发",
+        status: "completed",
+        current_step_index: 1,
+        final_summary: "### 最终总结\n已完成验证 <script>xss</script>",
+        steps: [
+          { key: "plan", name: "技术方案", agents: ["a1"] },
+          { key: "verify", name: "验收测试", agents: ["muse"] },
+        ],
+        step_states: [
+          { index: 0, key: "plan", name: "技术方案", status: "completed", round: 1, task_ids: ["tsk_wf_1"] },
+          { index: 1, key: "verify", name: "验收测试", status: "completed", round: 1, task_ids: ["tsk_wf_2"] },
+        ],
+      },
+      tasks: [
+        {
+          id: "tsk_wf_1",
+          context_id: "ctx_wf_1",
+          to_agent_id: "a1",
+          from_node: "owner",
+          title: "技术方案",
+          state: "completed",
+          messages: [
+            { id: "m_rec", from_node: "a1", kind: "receipt", body: "方案已就绪", created_at: now - 1000 },
+          ],
+        },
+      ],
+    },
+  });
+
+  const makeMock = () => ({ innerHTML: "", querySelector: () => null, querySelectorAll: () => [] });
+  const homeEl = makeMock();
+  renderHomeView(homeEl, async () => {});
+  assert.ok(homeEl.innerHTML.includes("wf_confirm_1"), "首页待我处理应展示 waiting_confirm 流程卡");
+  assert.ok(homeEl.innerHTML.includes("确认通过，进入下一步"));
+  assert.ok(homeEl.innerHTML.includes('data-wf-confirm-note="wf_confirm_1"'));
+  assert.ok(homeEl.innerHTML.includes('data-wf-back-note="wf_confirm_1"'), "确认备注与退回意见必须拆分独立输入框");
+  assert.ok(homeEl.innerHTML.includes("playbook-quick-bar"), "首页应展示场景模板快捷入口");
+  assert.ok(!homeEl.innerHTML.includes("<script>alert(1)</script>"), "首页确认卡标题必须转义 XSS");
+  assert.ok(!homeEl.innerHTML.includes("<img src=x onerror=alert(1)>"), "步骤名必须转义 XSS");
+
+  const threadListEl = { innerHTML: "", querySelectorAll: () => [], scrollIntoView: () => {} };
+  const threadPagerEl = { innerHTML: "", querySelectorAll: () => [] };
+  const threadsEl = {
+    innerHTML: "",
+    querySelector(sel) {
+      if (sel === "#thread-list") return threadListEl;
+      if (sel === "#thread-pager") return threadPagerEl;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  renderThreadsView(threadsEl, async () => {});
+  assert.ok(threadsEl.innerHTML.includes("wf-banner") && threadsEl.innerHTML.includes("wf-stepper"), "记录详情页应渲染协作步骤进度条");
+  assert.ok(threadsEl.innerHTML.includes("wf-final-card") && threadsEl.innerHTML.includes("最终总结"), "完成态协作应突出显示最终总结卡");
+  assert.ok(threadsEl.innerHTML.includes('data-toggle-relay="tsk_wf_1"'), "已完成任务应提供接力给下一位入口");
+  assert.ok(!threadsEl.innerHTML.includes("<script>xss</script>"), "Markdown 与标题均不得输出未转义脚本");
+
+  // 最后一步等待确认时应显示「确认完成」，高危审批卡片应展示专属签名安全提示
+  setState({
+    state: {
+      hub_url: "http://127.0.0.1:8787",
+      agents,
+      devices: [],
+      schedules: [],
+      playbooks: [],
+      tasks: [],
+      threads: [],
+      workflow_runs: [],
+      pending_actions: [
+        {
+          id: "tsk_auth_cue",
+          context_id: "ctx_auth_cue",
+          to_agent_id: "a1",
+          title: "高危删除",
+          state: "auth-required",
+          updated_at: now,
+          attachments: [],
+          messages: [{ kind: "auth_request", body: "确认执行 rm?" }],
+        },
+      ],
+      pending_confirms: [
+        {
+          id: "wf_last_1",
+          context_id: "ctx_last_1",
+          title: "终验卡点",
+          status: "waiting_confirm",
+          current_step_index: 1,
+          updated_at: now,
+          steps: [
+            { key: "code", name: "编码", agents: ["a1"] },
+            { key: "verify", name: "验收", agents: ["muse"] },
+          ],
+          step_states: [
+            { index: 0, key: "code", status: "completed" },
+            { index: 1, key: "verify", status: "waiting_confirm", summary: "验收完成" },
+          ],
+        },
+      ],
+    },
+  });
+  const homeLastEl = makeMock();
+  renderHomeView(homeLastEl, async () => {});
+  assert.ok(homeLastEl.innerHTML.includes("确认完成"), "最后一步确认按钮应明确显示「确认完成」");
+  assert.ok(homeLastEl.innerHTML.includes("专属密钥签名确认"), "高危审批卡片应保留专属密钥签名提示");
+
+  // dispatch-modal 自定义步骤单调递增 key 防删后碰撞，workflow-actions 草稿不丢
+  const { nextCustomStepKey, resetDispatchModalState } = await import("../src/web/components/dispatch-modal.js");
+  resetDispatchModalState();
+  const k2 = nextCustomStepKey();
+  const k3 = nextCustomStepKey();
+  assert.notEqual(k2, k3);
+  assert.equal(k2, "step-2");
+  assert.equal(k3, "step-3");
+  resetDispatchModalState();
+
+  const { renderWorkflowActionControls, bindWorkflowActionEvents, getWorkflowDraftSnapshot, clearWorkflowActionDrafts } = await import("../src/web/components/workflow-actions.js");
+  const draftContainer = {
+    innerHTML: renderWorkflowActionControls(
+      {
+        id: "wf_draft_1",
+        status: "waiting_confirm",
+        current_step_index: 0,
+        steps: [{ key: "s1", name: "方案" }],
+      },
+      { prefix: "wf" }
+    ),
+    querySelector: () => null,
+    querySelectorAll(sel) {
+      if (sel === "[data-wf-confirm-note]") {
+        const node = {
+          value: "轮询前的补充备注",
+          getAttribute: () => "wf_draft_1",
+          addEventListener(type, fn) {
+            if (type === "input") fn();
+          },
+        };
+        return [node];
+      }
+      if (sel === "[data-wf-back-note]") {
+        const node = {
+          value: "请细化风险分析",
+          getAttribute: () => "wf_draft_1",
+          addEventListener(type, fn) {
+            if (type === "input") fn();
+          },
+        };
+        return [node];
+      }
+      return [];
+    },
+  };
+  bindWorkflowActionEvents(draftContainer, { prefix: "wf", reloadFn: async () => {} });
+  const snap = getWorkflowDraftSnapshot("wf_draft_1");
+  assert.equal(snap.confirmNote, "轮询前的补充备注");
+  assert.equal(snap.backNote, "请细化风险分析");
+  assert.ok(renderWorkflowActionControls({ id: "wf_draft_1", status: "waiting_confirm", current_step_index: 0, steps: [{ key: "s1", name: "方案" }] }).includes('value="轮询前的补充备注"'));
+  clearWorkflowActionDrafts("wf_draft_1");
 });

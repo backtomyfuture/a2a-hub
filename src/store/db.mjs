@@ -139,6 +139,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   id                TEXT PRIMARY KEY,
   context_id        TEXT NOT NULL,
   parent_task_id    TEXT,
+  run_id            TEXT,
+  step_index        INTEGER,
   from_node         TEXT NOT NULL,
   to_agent_id       TEXT NOT NULL,
   title             TEXT NOT NULL DEFAULT '',
@@ -165,6 +167,38 @@ CREATE TABLE IF NOT EXISTS tasks (
   completed_at      INTEGER,
   resolved_at       INTEGER,
   changed_seq       INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS playbooks (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  icon        TEXT NOT NULL DEFAULT '',
+  category    TEXT NOT NULL DEFAULT 'general',
+  description TEXT NOT NULL DEFAULT '',
+  builtin     INTEGER NOT NULL DEFAULT 0,
+  steps_json  TEXT NOT NULL DEFAULT '[]',
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+  id                 TEXT PRIMARY KEY,
+  context_id         TEXT NOT NULL,
+  playbook_id        TEXT,
+  playbook_name      TEXT NOT NULL DEFAULT '',
+  from_node          TEXT NOT NULL DEFAULT 'owner',
+  title              TEXT NOT NULL DEFAULT '',
+  goal_text          TEXT NOT NULL DEFAULT '',
+  attachments_json   TEXT NOT NULL DEFAULT '[]',
+  status             TEXT NOT NULL DEFAULT 'running',
+  current_step_index INTEGER NOT NULL DEFAULT 0,
+  steps_json         TEXT NOT NULL DEFAULT '[]',
+  step_states_json   TEXT NOT NULL DEFAULT '[]',
+  final_summary      TEXT NOT NULL DEFAULT '',
+  error_message      TEXT,
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL,
+  completed_at       INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -260,6 +294,8 @@ CREATE INDEX IF NOT EXISTS idx_file_links_file ON file_links(file_id);
 CREATE INDEX IF NOT EXISTS idx_file_links_task ON file_links(task_id);
 CREATE INDEX IF NOT EXISTS idx_file_links_context ON file_links(context_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_schedule ON tasks(to_agent_id, schedule_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_context ON workflow_runs(context_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status, updated_at DESC);
 `;
 
 export function serializeDevice(row, extra = {}) {
@@ -326,6 +362,8 @@ export function serializeTask(row) {
     id: row.id,
     context_id: row.context_id,
     parent_task_id: row.parent_task_id ?? null,
+    run_id: row.run_id ?? null,
+    step_index: row.step_index === null || row.step_index === undefined ? null : Number(row.step_index),
     from_node: row.from_node,
     to_agent_id: row.to_agent_id,
     title: row.title || "",
@@ -381,6 +419,8 @@ export function serializeTaskSummary(row) {
     id: row.id,
     context_id: row.context_id,
     parent_task_id: row.parent_task_id ?? null,
+    run_id: row.run_id ?? null,
+    step_index: row.step_index === null || row.step_index === undefined ? null : Number(row.step_index),
     from_node: row.from_node,
     to_agent_id: row.to_agent_id,
     title: row.title || "",
@@ -404,6 +444,44 @@ export function serializeTaskSummary(row) {
     completed_at: row.completed_at ?? null,
     resolved_at: row.resolved_at ?? null,
     changed_seq: Number(row.changed_seq ?? 0),
+  };
+}
+
+export function serializePlaybook(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    icon: row.icon || "",
+    category: row.category || "general",
+    description: row.description || "",
+    builtin: Boolean(row.builtin),
+    steps: parseJson(row.steps_json, []),
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+  };
+}
+
+export function serializeWorkflowRun(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    context_id: row.context_id,
+    playbook_id: row.playbook_id ?? null,
+    playbook_name: row.playbook_name || "",
+    from_node: row.from_node || "owner",
+    title: row.title || "",
+    goal_text: row.goal_text || "",
+    attachments: parseJson(row.attachments_json, []),
+    status: row.status || "running",
+    current_step_index: Number(row.current_step_index ?? 0),
+    steps: parseJson(row.steps_json, []),
+    step_states: parseJson(row.step_states_json, []),
+    final_summary: row.final_summary || "",
+    error_message: row.error_message ?? null,
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+    completed_at: row.completed_at ?? null,
   };
 }
 
@@ -480,8 +558,11 @@ export class HubStore {
   constructor(dbPath, { changeHook = null } = {}) {
     this.dbPath = dbPath;
     this.changeHook = changeHook;
+    this._txDepth = 0;
+    this._spSeq = 0;
     this._inTx = false;
     this._pendingNotifies = [];
+    this._pendingAfterCommit = [];
     if (dbPath !== ":memory:") {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
@@ -518,6 +599,13 @@ export class HubStore {
         WHERE state IN ('failed', 'rejected') AND resolved_at IS NULL AND updated_at < ?
       `).run(now, cutoff24h);
     }
+    if (!cols.has("run_id")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN run_id TEXT");
+    }
+    if (!cols.has("step_index")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN step_index INTEGER");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, step_index, created_at ASC)");
   }
 
   migrateSchedulesSchema() {
@@ -558,25 +646,86 @@ export class HubStore {
     this.changeHook = hook;
   }
 
-  // 所有核心写操作共用唯一串行事务封装，且变更事件仅在顶层 COMMIT 成功后才分发。
+  // 所有核心写操作共用唯一串行事务封装；嵌套调用使用 SQLite SAVEPOINT 实现局部回滚，变更事件与后置钩子仅在顶层 COMMIT 成功后触发。
   transaction(fn) {
-    if (this._inTx) return fn();
-    this._inTx = true;
+    if (this._txDepth > 0) {
+      const sp = `sp_${++this._spSeq}`;
+      const notifyMark = this._pendingNotifies.length;
+      const hookMark = this._pendingAfterCommit.length;
+      this.db.exec(`SAVEPOINT ${sp}`);
+      this._txDepth += 1;
+      this._inTx = true;
+      try {
+        const result = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        this._txDepth -= 1;
+        this._inTx = this._txDepth > 0;
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {}
+        this._pendingNotifies.length = notifyMark;
+        this._pendingAfterCommit.length = hookMark;
+        this._txDepth -= 1;
+        this._inTx = this._txDepth > 0;
+        throw err;
+      }
+    }
+
     this.db.exec("BEGIN IMMEDIATE");
+    this._txDepth = 1;
+    this._inTx = true;
+    let result;
+    let events = [];
+    let hooks = [];
     try {
-      const result = fn();
+      result = fn();
       this.db.exec("COMMIT");
+      // COMMIT 后立刻把事件与后置钩子队列同时快照移出，防止 notify 回调内开启并回滚新事务时误清 pending afterCommit
+      events = this._pendingNotifies.splice(0, this._pendingNotifies.length);
+      hooks = this._pendingAfterCommit.splice(0, this._pendingAfterCommit.length);
+      this._txDepth = 0;
       this._inTx = false;
-      this._flushNotifies();
-      return result;
     } catch (err) {
       try {
         this.db.exec("ROLLBACK");
       } catch {}
       this._pendingNotifies.length = 0;
+      this._pendingAfterCommit.length = 0;
+      this._txDepth = 0;
       this._inTx = false;
       throw err;
     }
+    this._runNotifies(events);
+    this._runAfterCommit(hooks);
+    return result;
+  }
+
+  afterCommit(fn) {
+    if (typeof fn !== "function") return;
+    if (this._txDepth > 0) {
+      this._pendingAfterCommit.push(fn);
+      return;
+    }
+    try {
+      fn();
+    } catch {}
+  }
+
+  _runAfterCommit(hooks) {
+    if (!hooks?.length) return;
+    for (const hook of hooks) {
+      try {
+        hook();
+      } catch {}
+    }
+  }
+
+  _flushAfterCommit() {
+    if (!this._pendingAfterCommit.length) return;
+    this._runAfterCommit(this._pendingAfterCommit.splice(0, this._pendingAfterCommit.length));
   }
 
   emitChange(event) {
@@ -592,15 +741,18 @@ export class HubStore {
     }
   }
 
-  _flushNotifies() {
-    if (!this._pendingNotifies.length) return;
-    const events = this._pendingNotifies.splice(0, this._pendingNotifies.length);
-    if (typeof this.changeHook !== "function") return;
+  _runNotifies(events) {
+    if (!events?.length || typeof this.changeHook !== "function") return;
     for (const ev of events) {
       try {
         this.changeHook(ev);
       } catch {}
     }
+  }
+
+  _flushNotifies() {
+    if (!this._pendingNotifies.length) return;
+    this._runNotifies(this._pendingNotifies.splice(0, this._pendingNotifies.length));
   }
 
   // ---- Meta & 单调序号 ----
@@ -1178,6 +1330,14 @@ export class HubStore {
       clauses.push("context_id = ?");
       args.push(String(filter.context_id));
     }
+    if (filter.run_id) {
+      clauses.push("run_id = ?");
+      args.push(String(filter.run_id));
+    }
+    if (filter.step_index !== undefined && filter.step_index !== null) {
+      clauses.push("step_index = ?");
+      args.push(sqlInt(filter.step_index));
+    }
     if (filter.state) {
       clauses.push("state = ?");
       args.push(String(filter.state));
@@ -1200,7 +1360,7 @@ export class HubStore {
       ? "ORDER BY created_at ASC"
       : "ORDER BY updated_at DESC, created_at DESC";
     const cols = filter.summaryOnly
-      ? `id, context_id, parent_task_id, from_node, to_agent_id, title, model, state, priority, source, schedule_id,
+      ? `id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, model, state, priority, source, schedule_id,
          CASE WHEN attachments_json IS NOT NULL AND json_valid(attachments_json) AND json_type(attachments_json) = 'array' THEN json_array_length(attachments_json) ELSE 0 END AS input_attachment_count,
          CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
          (receipt_json IS NOT NULL) AS has_receipt,
@@ -1250,7 +1410,7 @@ export class HubStore {
     if (!FILE_ID_RE.test(fid)) return null;
     const row = this.db.prepare("SELECT * FROM files WHERE id = ?").get(fid);
     if (!row) return null;
-    if (Number(row.expires_at) <= now) return null;
+    if (Number(row.expires_at) <= now && !this.hasActiveWorkflowForFile(row.id)) return null;
     return {
       id: row.id,
       uri: `hub://files/${row.id}`,
@@ -1291,6 +1451,23 @@ export class HubStore {
       ORDER BY fl.created_at ASC
     `).all(fid);
     return rows.map((r) => serializeTask(r));
+  }
+
+  // 检查附件是否仍被未终局（running / waiting_confirm / paused_error）的协作流程关联，用于在确认长期停留时豁免过期清理。
+  hasActiveWorkflowForFile(fileId) {
+    const fid = String(fileId || "").trim();
+    if (!FILE_ID_RE.test(fid)) return false;
+    const row = this.db.prepare(`
+      SELECT 1 FROM workflow_runs w
+      JOIN tasks t ON t.run_id = w.id
+      WHERE w.status IN ('running', 'waiting_confirm', 'paused_error')
+        AND (
+          EXISTS (SELECT 1 FROM file_links fl WHERE fl.file_id = ? AND fl.task_id = t.id)
+          OR EXISTS (SELECT 1 FROM files f WHERE f.id = ? AND f.task_id = t.id)
+        )
+      LIMIT 1
+    `).get(fid, fid);
+    return Boolean(row);
   }
 
   // 为升级前的历史任务/消息附件回填多对多绑定，确保老库中的扇出附件同样可授权下载。
@@ -1674,5 +1851,238 @@ export class HubStore {
       }
       return false;
     });
+  }
+
+  // ---- Playbooks（场景协作模板） ----
+
+  listPlaybooks() {
+    const rows = this.db.prepare("SELECT * FROM playbooks ORDER BY builtin DESC, created_at ASC, id ASC").all();
+    return rows.map((r) => serializePlaybook(r));
+  }
+
+  getPlaybook(id) {
+    const row = this.db.prepare("SELECT * FROM playbooks WHERE id = ?").get(String(id));
+    return serializePlaybook(row);
+  }
+
+  upsertPlaybook(input, { silent = false } = {}) {
+    return this.transaction(() => {
+      const id = String(input.id).trim();
+      const now = sqlInt(input.now, Date.now());
+      const existing = this.db.prepare("SELECT * FROM playbooks WHERE id = ?").get(id);
+      const nextName = sqlStr(input.name !== undefined ? input.name : (existing?.name || id)) || id;
+      const nextIcon = sqlStr(input.icon !== undefined ? input.icon : (existing?.icon || "")) || "";
+      const nextCategory = sqlStr(input.category !== undefined ? input.category : (existing?.category || "general")) || "general";
+      const nextDescription = sqlStr(input.description !== undefined ? input.description : (existing?.description || "")) || "";
+      const nextBuiltin = existing ? sqlBool(existing.builtin) : sqlBool(input.builtin);
+      const nextSteps = Array.isArray(input.steps) ? input.steps : parseJson(existing?.steps_json, []);
+      const createdAt = existing?.created_at ?? now;
+
+      this.db.prepare(`
+        INSERT INTO playbooks (id, name, icon, category, description, builtin, steps_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          icon = excluded.icon,
+          category = excluded.category,
+          description = excluded.description,
+          steps_json = excluded.steps_json,
+          updated_at = excluded.updated_at
+      `).run(
+        id,
+        nextName,
+        nextIcon,
+        nextCategory,
+        nextDescription,
+        nextBuiltin,
+        JSON.stringify(nextSteps),
+        createdAt,
+        now
+      );
+
+      if (!silent) {
+        const seq = this.nextSeq();
+        this.emitChange({ type: "playbook.updated", seq, playbookId: id });
+      }
+      return this.getPlaybook(id);
+    });
+  }
+
+  deletePlaybook(id) {
+    return this.transaction(() => {
+      const existing = this.db.prepare("SELECT builtin FROM playbooks WHERE id = ?").get(String(id));
+      if (!existing) return false;
+      if (existing.builtin) {
+        const err = new Error("内置场景模板不可删除，如需恢复默认请点击恢复默认");
+        err.statusCode = 400;
+        err.code = "builtin_protected";
+        throw err;
+      }
+      const res = this.db.prepare("DELETE FROM playbooks WHERE id = ?").run(String(id));
+      if (res.changes > 0) {
+        const seq = this.nextSeq();
+        this.emitChange({ type: "playbook.deleted", seq, playbookId: String(id) });
+        return true;
+      }
+      return false;
+    });
+  }
+
+  // ---- WorkflowRuns（步骤协作实例） ----
+
+  createWorkflowRun(input) {
+    return this.transaction(() => {
+      const now = sqlInt(input.now, Date.now());
+      const id = String(input.id || randomId("wf")).trim();
+      this.db.prepare(`
+        INSERT INTO workflow_runs (
+          id, context_id, playbook_id, playbook_name, from_node, title, goal_text,
+          attachments_json, status, current_step_index, steps_json, step_states_json,
+          final_summary, error_message, created_at, updated_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        String(input.context_id),
+        input.playbook_id ? String(input.playbook_id) : null,
+        sqlStr(input.playbook_name || ""),
+        sqlStr(input.from_node || "owner"),
+        sqlStr(input.title || ""),
+        sqlStr(input.goal_text || ""),
+        JSON.stringify(Array.isArray(input.attachments) ? input.attachments : []),
+        sqlStr(input.status || "running"),
+        sqlInt(input.current_step_index, 0),
+        JSON.stringify(Array.isArray(input.steps) ? input.steps : []),
+        JSON.stringify(Array.isArray(input.step_states) ? input.step_states : []),
+        sqlStr(input.final_summary || ""),
+        input.error_message !== undefined && input.error_message !== null ? String(input.error_message) : null,
+        now,
+        now,
+        input.completed_at !== undefined && input.completed_at !== null ? sqlInt(input.completed_at) : null
+      );
+      return this.getWorkflowRun(id);
+    });
+  }
+
+  getWorkflowRun(id) {
+    const row = this.db.prepare("SELECT * FROM workflow_runs WHERE id = ?").get(String(id));
+    return serializeWorkflowRun(row);
+  }
+
+  getLatestWorkflowRunByContext(contextId) {
+    const row = this.db.prepare(`
+      SELECT * FROM workflow_runs
+      WHERE context_id = ?
+      ORDER BY CASE WHEN status IN ('running', 'waiting_confirm', 'paused_error') THEN 0 ELSE 1 END ASC,
+               updated_at DESC,
+               created_at DESC
+      LIMIT 1
+    `).get(String(contextId));
+    return serializeWorkflowRun(row);
+  }
+
+  listWorkflowRunsForContexts(contextIds = []) {
+    const ids = [...new Set((Array.isArray(contextIds) ? contextIds : []).map((x) => String(x || "").trim()).filter(Boolean))];
+    if (!ids.length) return [];
+    const placeholders = ids.map(() => "?").join(",");
+    const rows = this.db.prepare(`
+      SELECT id, context_id, playbook_id, playbook_name, status, current_step_index, steps_json, created_at, updated_at
+      FROM workflow_runs
+      WHERE context_id IN (${placeholders})
+      ORDER BY CASE WHEN status IN ('running', 'waiting_confirm', 'paused_error') THEN 0 ELSE 1 END ASC,
+               updated_at DESC,
+               created_at DESC
+    `).all(...ids);
+    return rows.map((row) => {
+      const steps = parseJson(row.steps_json, []);
+      const curIdx = Number(row.current_step_index ?? 0);
+      return {
+        id: row.id,
+        context_id: row.context_id,
+        playbook_id: row.playbook_id ?? null,
+        playbook_name: row.playbook_name || "",
+        status: row.status,
+        current_step_index: curIdx,
+        total_steps: Array.isArray(steps) ? steps.length : 0,
+        current_step_name: Array.isArray(steps) ? steps[curIdx]?.name || "" : "",
+        created_at: Number(row.created_at),
+        updated_at: Number(row.updated_at),
+      };
+    });
+  }
+
+  listWorkflowRunsByContext(contextId) {
+    const rows = this.db.prepare(
+      "SELECT * FROM workflow_runs WHERE context_id = ? ORDER BY created_at ASC"
+    ).all(String(contextId));
+    return rows.map((r) => serializeWorkflowRun(r));
+  }
+
+  listWorkflowRuns(filter = {}) {
+    const clauses = [];
+    const args = [];
+    if (filter.status) {
+      clauses.push("status = ?");
+      args.push(String(filter.status));
+    }
+    if (Array.isArray(filter.states) && filter.states.length) {
+      clauses.push(`status IN (${filter.states.map(() => "?").join(",")})`);
+      args.push(...filter.states.map(String));
+    }
+    if (filter.from_node) {
+      clauses.push("from_node = ?");
+      args.push(String(filter.from_node));
+    }
+    if (filter.context_id) {
+      clauses.push("context_id = ?");
+      args.push(String(filter.context_id));
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.min(Math.max(Number(filter.limit || 100), 1), 500);
+    const rows = this.db.prepare(
+      `SELECT * FROM workflow_runs ${where} ORDER BY updated_at DESC, created_at DESC LIMIT ?`
+    ).all(...args, limit);
+    return rows.map((r) => serializeWorkflowRun(r));
+  }
+
+  updateWorkflowRun(id, patch) {
+    return this.transaction(() => {
+      const existing = this.db.prepare("SELECT * FROM workflow_runs WHERE id = ?").get(String(id));
+      if (!existing) return null;
+      const now = sqlInt(patch.now, Date.now());
+      const nextStatus = patch.status !== undefined ? String(patch.status) : existing.status;
+      const nextStepIdx = patch.current_step_index !== undefined ? sqlInt(patch.current_step_index, 0) : Number(existing.current_step_index ?? 0);
+      const nextSteps = patch.steps !== undefined ? patch.steps : parseJson(existing.steps_json, []);
+      const nextStepStates = patch.step_states !== undefined ? patch.step_states : parseJson(existing.step_states_json, []);
+      const nextFinalSummary = patch.final_summary !== undefined ? String(patch.final_summary || "") : (existing.final_summary || "");
+      const nextError = patch.error_message !== undefined
+        ? (patch.error_message === null ? null : String(patch.error_message))
+        : existing.error_message;
+      const nextCompletedAt = patch.completed_at !== undefined
+        ? (patch.completed_at === null ? null : sqlInt(patch.completed_at))
+        : existing.completed_at;
+
+      this.db.prepare(`
+        UPDATE workflow_runs SET
+          status = ?, current_step_index = ?, steps_json = ?, step_states_json = ?,
+          final_summary = ?, error_message = ?, updated_at = ?, completed_at = ?
+        WHERE id = ?
+      `).run(
+        nextStatus,
+        nextStepIdx,
+        JSON.stringify(nextSteps),
+        JSON.stringify(nextStepStates),
+        nextFinalSummary,
+        nextError,
+        now,
+        nextCompletedAt,
+        String(id)
+      );
+      return this.getWorkflowRun(id);
+    });
+  }
+
+  deleteWorkflowRunsByContext(contextId) {
+    const res = this.db.prepare("DELETE FROM workflow_runs WHERE context_id = ?").run(String(contextId));
+    return Number(res.changes || 0);
   }
 }

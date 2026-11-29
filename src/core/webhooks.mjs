@@ -131,8 +131,33 @@ export class WebhookDispatcher {
   }
 
   handleEvent(event) {
-    if (!event || !event.taskId) return;
+    if (!event) return;
     const hubUrl = this._hubBaseUrl();
+    if (
+      event.runId &&
+      event.fromNode &&
+      event.fromNode !== "owner" &&
+      ["workflow.completed", "workflow.confirm_required", "workflow.paused_error"].includes(event.type)
+    ) {
+      const dedupeKey = `${event.type}:${event.fromNode}:${event.runId}:${event.seq || 0}`;
+      if (this._remember(dedupeKey)) {
+        const payload = {
+          event: event.type,
+          seq: Number(event.seq || 0),
+          run_id: event.runId,
+          context_id: event.contextId || "",
+          from_node: event.fromNode || "",
+          step_index: event.stepIndex ?? null,
+          step_name: event.stepName || "",
+          title: event.title || "",
+          hub_url: hubUrl,
+          timestamp: Date.now(),
+        };
+        void this.sendToAgent(event.fromNode, payload).catch(() => {});
+      }
+      return;
+    }
+    if (!event.taskId) return;
     const targets = [];
 
     // 1) Worker 侧门铃：新任务入队或暂停后恢复

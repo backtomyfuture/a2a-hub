@@ -59,8 +59,8 @@ export function renderSettingsDrawer(root) {
       <aside class="drawer-panel">
         <div class="row-between" style="margin-bottom:14px">
           <div>
-            <h2 style="margin:0;font-size:18px">系统通知与安全设置</h2>
-            <div class="muted" style="font-size:12px">低频基础配置，保存至本机 app.env（0600 权限）</div>
+            <h2 style="margin:0;font-size:18px">通知与安全设置</h2>
+            <div class="muted" style="font-size:12px">常用基础配置，保存在本机安全配置文件中（仅本机可读）</div>
           </div>
           <button class="btn btn-ghost btn-sm" id="settings-drawer-close" type="button">关闭</button>
         </div>
@@ -72,12 +72,12 @@ export function renderSettingsDrawer(root) {
         </div>
 
         <section class="card" style="background:var(--bg);margin-bottom:16px">
-          <h3 class="section-title" style="font-size:14px;margin-bottom:6px">机主实时告警推送</h3>
-          <p class="muted" style="margin:0 0 12px;font-size:12px">当任务命中高危审批、Agent 追问或执行失败时，即时推送控制台深链到手机 / IM。</p>
+          <h3 class="section-title" style="font-size:14px;margin-bottom:6px">手机 / 飞书实时提醒</h3>
+          <p class="muted" style="margin:0 0 12px;font-size:12px">当有协作步骤等你确认、Agent 提问或出错时，实时把直达链接推送到手机或飞书。</p>
 
           <form id="settings-notifier-form" class="stack-md">
             <label class="field">
-              <span>Hub 对外访问基址（通知深链跳转用）</span>
+              <span>外部访问网址（通知里的直达链接用）</span>
               <input type="url" name="public_url" value="${escapeHtml(loadedSettings?.hub_url || s.hub_url || "")}" placeholder="https://hub.example.com" />
             </label>
             <label class="field">
@@ -117,29 +117,29 @@ export function renderSettingsDrawer(root) {
         </section>
 
         <section class="card" style="background:var(--bg);margin-bottom:16px">
-          <h3 class="section-title" style="font-size:14px;margin-bottom:6px">审批渠道</h3>
-          <p class="muted" style="margin:0 0 12px;font-size:12px">除控制台外，还可以在推送通知或飞书卡片里直接审批。放行签名始终由 Hub 私钥完成。</p>
+          <h3 class="section-title" style="font-size:14px;margin-bottom:6px">快捷确认方式</h3>
+          <p class="muted" style="margin:0 0 12px;font-size:12px">除了在本控制台点确认外，还可以直接在推送链接或飞书卡片里确认放行。</p>
           <div class="chip-row" style="margin-bottom:12px">
-            <span class="pill ${ap.links_enabled ? "pill-success" : ""}">一次性审批链接 · ${ap.links_enabled ? "已开启" : "未开启"}</span>
+            <span class="pill ${ap.links_enabled ? "pill-success" : ""}">一次性确认链接 · ${ap.links_enabled ? "已开启" : "未开启"}</span>
             <span class="pill ${feishuOn ? "pill-success" : ""}">飞书应用 · ${escapeHtml(feishuStateText)}</span>
           </div>
           <form id="settings-approval-form" class="stack-md">
             <label class="field" style="flex-direction:row;align-items:center;gap:8px">
               <input type="checkbox" name="approval_links" ${ap.links_enabled ? "checked" : ""} />
-              <span>在通知里附带一次性审批链接（打开后需再点一次确认）</span>
+              <span>在通知里附带一次性确认链接（打开后需再点一次确认）</span>
             </label>
-            <p class="muted" style="margin:0;font-size:12px">拿到链接的人都能审批。飞书群机器人这类多人可见的渠道请谨慎开启。</p>
+            <p class="muted" style="margin:0;font-size:12px">拿到链接的人都能确认。飞书群这类多人可见的地方请谨慎开启。</p>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
               <label class="field">
                 <span>链接有效期（分钟）</span>
                 <input type="number" min="1" max="1440" name="approval_link_ttl_min" value="${escapeHtml(String(ap.link_ttl_min ?? 30))}" />
               </label>
               <label class="field">
-                <span>审批超时自动拒绝（分钟，0 关闭）</span>
+                <span>超时未确认自动取消（分钟，0 关闭）</span>
                 <input type="number" min="0" max="43200" name="approval_timeout_min" value="${escapeHtml(String(ap.timeout_min ?? 1440))}" />
               </label>
             </div>
-            <h4 style="margin:6px 0 0;font-size:13px">飞书应用审批（长连接，无需公网回调）</h4>
+            <h4 style="margin:6px 0 0;font-size:13px">飞书卡片确认（无需公网回调地址）</h4>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
               <label class="field">
                 <span>App ID</span>
@@ -151,34 +151,34 @@ export function renderSettingsDrawer(root) {
               </label>
             </div>
             <label class="field">
-              <span>审批人（邮箱 / 手机号 / 本应用的 open_id，逗号分隔；只有他们的点击有效，并会收到私聊卡片）</span>
+              <span>允许谁确认（邮箱 / 手机号 / 应用 open_id，逗号分隔；只有他们点击有效，并会收到私聊卡片）</span>
               <input type="text" name="feishu_approvers" value="${escapeHtml(fa.approvers || "")}" placeholder="you@company.com, 13800000000" />
             </label>
             <label class="field">
-              <span>额外推送到群（chat_id，可选）</span>
+              <span>同时发一份到群（chat_id，可选）</span>
               <input type="text" name="feishu_chat_id" value="${escapeHtml(fa.chat_id || "")}" placeholder="oc_xxx" />
             </label>
-            ${fa.status?.last_send?.error ? `<div class="muted" style="font-size:12px;color:var(--danger)">最近一次推送卡片失败：${escapeHtml(fa.status.last_send.error)}</div>` : ""}
+            ${fa.status?.last_send?.error ? `<div class="muted" style="font-size:12px;color:var(--danger)">最近一次发卡片失败：${escapeHtml(fa.status.last_send.error)}</div>` : ""}
             ${fa.status?.last_error ? `<div class="muted" style="font-size:12px;color:var(--danger)">最近错误：${escapeHtml(fa.status.last_error)}</div>` : ""}
             <div class="row-between">
               <span></span>
-              <button type="submit" class="btn btn-primary btn-sm">保存审批设置</button>
+              <button type="submit" class="btn btn-primary btn-sm">保存确认设置</button>
             </div>
           </form>
         </section>
 
-        <section class="card" style="background:var(--bg)">
-          <h3 class="section-title" style="font-size:14px;margin-bottom:8px">网关安全与验签公钥</h3>
-          <div class="stack-sm">
-            <div class="muted" style="font-size:12px">Hub 地址：<span class="mono">${escapeHtml(s.hub_url || "-")}</span></div>
-            <div class="muted" style="font-size:12px">控制台口令鉴权：${s.auth_required ? "已启用 ✓" : "未设置（本地开放模式）"}</div>
+        <details class="adv-details card" style="background:var(--bg)">
+          <summary style="font-weight:600">高级安全信息（接入地址与防篡改公钥）</summary>
+          <div class="stack-sm" style="margin-top:10px">
+            <div class="muted" style="font-size:12px">中台地址：<span class="mono">${escapeHtml(s.hub_url || "-")}</span></div>
+            <div class="muted" style="font-size:12px">登录口令保护：${s.auth_required ? "已开启 ✓" : "未设置（仅本机开放模式）"}</div>
             <div class="field" style="margin-top:6px">
-              <span>Ed25519 审批验签公钥（只读分发给设备端）</span>
+              <span>防篡改验签公钥（只读，分发给电脑端校验）</span>
               <div class="code-box" style="max-height:110px">${escapeHtml(s.public_key || "")}</div>
             </div>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-pubkey" style="align-self:flex-start">复制公钥</button>
           </div>
-        </section>
+        </details>
       </aside>
     </div>
   `;

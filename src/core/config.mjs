@@ -32,12 +32,39 @@ export const EXEC_CONTROL_KEYS = new Set([
   "verify",
 ]);
 
+// 使用显式栈迭代扫描整棵参数树，避免深层嵌套或循环引用绕过控制字段校验。
 export function controlKeysIn(obj) {
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return [];
+  if (!obj || typeof obj !== "object") return [];
   const found = [];
-  for (const k of Object.keys(obj)) {
-    if (EXEC_CONTROL_KEYS.has(String(k).toLowerCase())) {
-      found.push(k);
+  const seen = new WeakSet();
+  const stack = [{ node: obj, prefix: "" }];
+  while (stack.length > 0) {
+    const { node, prefix } = stack.pop();
+    if (!node || typeof node !== "object" || seen.has(node)) continue;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) {
+        const item = node[i];
+        if (item && typeof item === "object") {
+          stack.push({ node: item, prefix: `${prefix}[${i}]` });
+        }
+      }
+      continue;
+    }
+    const keys = Object.keys(node);
+    const children = [];
+    for (const k of keys) {
+      const keyPath = prefix ? `${prefix}.${k}` : k;
+      if (EXEC_CONTROL_KEYS.has(String(k).toLowerCase())) {
+        found.push(keyPath);
+      }
+      const val = node[k];
+      if (val && typeof val === "object") {
+        children.push({ node: val, prefix: keyPath });
+      }
+    }
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push(children[i]);
     }
   }
   return found;

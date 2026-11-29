@@ -42,8 +42,8 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
   const { isCollapsed, isFocused, isFiltered, hasQuery } = options;
   const onlineCount = allDevWorkers.filter((w) => w.online && w.enabled).length;
   const capBadge = (d.active_count || 0) > 0
-    ? `<span class="pill pill-primary">执行中 ${d.active_count}/${d.max_concurrent}</span>`
-    : `<span class="pill">并发上限 ${d.max_concurrent}</span>`;
+    ? `<span class="pill pill-primary">处理中 ${d.active_count}/${d.max_concurrent}</span>`
+    : `<span class="pill">同时最多 ${d.max_concurrent} 个</span>`;
 
   return `
     <section class="device-node-card ${isFocused ? "is-focused" : ""}" data-device-card="${escapeHtml(d.id)}">
@@ -60,7 +60,7 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
           <div style="min-width:0;flex:1">
             <div class="row" style="flex-wrap:wrap;gap:8px">
               <strong class="device-name">${escapeHtml(d.name || d.id)}</strong>
-              ${d.is_local ? `<span class="pill pill-primary">本机</span>` : ""}
+              ${d.is_local ? `<span class="pill pill-primary">这台电脑</span>` : ""}
               <span class="muted mono">${escapeHtml(d.id)}</span>
               <span class="pill">在线 ${onlineCount}/${allDevWorkers.length}</span>
               ${capBadge}
@@ -71,20 +71,20 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
               }
             </div>
             <div class="muted device-sub">
-              ${escapeHtml(d.os_info || d.platform || "等待上线")} · 最后心跳 ${formatRelativeTime(d.last_seen_at)}
+              ${escapeHtml(d.os_info || d.platform || "等待上线")} · 最近活跃 ${formatRelativeTime(d.last_seen_at)}
               ${d.summary ? ` · ${escapeHtml(d.summary)}` : ""}
             </div>
           </div>
         </div>
 
         <div class="row device-node-actions">
-          <button type="button" class="btn btn-sm btn-primary" data-dev-add-worker="${escapeHtml(d.id)}">${uiIcon("plus", 12)} 添加 Worker</button>
-          <button type="button" class="btn btn-sm btn-secondary" data-dev-scan-workers="${escapeHtml(d.id)}">${uiIcon("scan", 12)} 扫描 CLI</button>
+          <button type="button" class="btn btn-sm btn-primary" data-dev-add-worker="${escapeHtml(d.id)}">${uiIcon("plus", 12)} 添加本地工具</button>
+          <button type="button" class="btn btn-sm btn-secondary" data-dev-scan-workers="${escapeHtml(d.id)}">${uiIcon("scan", 12)} 扫描本机工具</button>
           <button type="button" class="btn btn-sm btn-secondary" data-dev-toggle="${escapeHtml(d.id)}" data-dev-enabled="${d.enabled ? "1" : "0"}">
-            ${d.enabled ? `${uiIcon("pause", 12)} 暂停整机` : `${uiIcon("play", 12)} 恢复整机`}
+            ${d.enabled ? `${uiIcon("pause", 12)} 暂停电脑` : `${uiIcon("play", 12)} 恢复电脑`}
           </button>
-          <button type="button" class="btn btn-sm btn-secondary" data-dev-rotate="${escapeHtml(d.id)}" title="重置 Device Token 并复制新挂载命令">${uiIcon("link", 12)} 挂载命令</button>
-          <button type="button" class="btn btn-sm btn-ghost btn-icon btn-danger-ghost" data-dev-delete="${escapeHtml(d.id)}" title="移除设备" aria-label="移除设备">${uiIcon("trash", 13)}</button>
+          <button type="button" class="btn btn-sm btn-secondary" data-dev-rotate="${escapeHtml(d.id)}" title="重置连接密码并复制新的电脑接入命令">${uiIcon("link", 12)} 获取连接命令</button>
+          <button type="button" class="btn btn-sm btn-ghost btn-icon btn-danger-ghost" data-dev-delete="${escapeHtml(d.id)}" title="移除电脑" aria-label="移除电脑">${uiIcon("trash", 13)}</button>
         </div>
       </div>
 
@@ -97,7 +97,7 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
                   ? `<div class="device-worker-grid">${matchedWorkers
                       .map((a) => renderAgentCard(a, tasks, { compactInDevice: true }))
                       .join("")}</div>`
-                  : `<div class="device-empty-note muted">当前设备暂无 Worker，点击上方「扫描 CLI」或「+ 添加 Worker」</div>`
+                  : `<div class="device-empty-note muted">这台电脑还没有添加工具，点上方「扫描本机工具」或「+ 添加本地工具」</div>`
               }
             </div>`
       }
@@ -125,8 +125,8 @@ export function renderAgentsView(container, refreshFn) {
     { id: "all", label: `全部 (${agents.length})` },
     { id: "online", label: `在线 (${agents.filter((a) => a.online && a.enabled).length})` },
     { id: "running", label: `进行中 (${agents.filter((a) => getAgentLiveTaskSummary(a, tasks).hasLive).length})` },
-    { id: "device", label: `电脑节点 (${deviceWorkers.length})` },
-    { id: "cloud", label: `独立 / 云端 (${cloudAgents.length})` },
+    { id: "device", label: `电脑里的工具 (${deviceWorkers.length})` },
+    { id: "cloud", label: `独立 Agent (${cloudAgents.length})` },
     { id: "paused", label: `已暂停 (${agents.filter((a) => !a.enabled).length})` },
   ];
 
@@ -168,7 +168,7 @@ export function renderAgentsView(container, refreshFn) {
           id="agent-search-input"
           class="toolbar-search"
           value="${escapeHtml(qRaw)}"
-          placeholder="搜索 Agent、设备、模型、技能..."
+          placeholder="搜索 Agent、电脑、模型、能力..."
         />
         ${
           deviceEntries.length && !q
@@ -181,8 +181,8 @@ export function renderAgentsView(container, refreshFn) {
     ${
       showEmptyGlobal
         ? `<div class="empty-box">
-            <div style="margin-bottom:10px">还没有接入任何 Agent 或电脑节点。</div>
-            <button type="button" class="btn btn-primary btn-sm" id="agents-empty-onboard-btn">+ 接入第一个 Agent / 电脑</button>
+            <div style="margin-bottom:10px">还没有接入任何 Agent 或电脑。</div>
+            <button type="button" class="btn btn-primary btn-sm" id="agents-empty-onboard-btn">+ 接入第一个 Agent 或电脑</button>
           </div>`
         : ""
     }
@@ -196,7 +196,7 @@ export function renderAgentsView(container, refreshFn) {
             ${
               cloudFiltered.length
                 ? `<div class="agent-grid">${cloudFiltered.map((a) => renderAgentCard(a, tasks)).join("")}</div>`
-                : `<div class="empty-box">当前筛选条件下暂无独立 / 云端 Agent。</div>`
+                : `<div class="empty-box">当前筛选下暂无独立 Agent。</div>`
             }
           </section>`
         : ""
@@ -206,7 +206,7 @@ export function renderAgentsView(container, refreshFn) {
       deviceEntries.length
         ? `<section>
             <div class="section-header" style="margin-top:${showCloudSection ? "6px" : "8px"}">
-              <h2 class="section-title">电脑节点 (${deviceEntries.length})</h2>
+              <h2 class="section-title">我的电脑 (${deviceEntries.length})</h2>
             </div>
             <div class="stack-md">
               ${deviceEntries
@@ -226,7 +226,7 @@ export function renderAgentsView(container, refreshFn) {
 
     ${
       showNoMatches
-        ? `<div class="empty-box">当前筛选条件下暂无匹配的 Agent 或电脑节点。</div>`
+        ? `<div class="empty-box">当前筛选下暂无匹配的 Agent 或电脑。</div>`
         : ""
     }
   `;
@@ -303,12 +303,12 @@ export function renderAgentsView(container, refreshFn) {
           const added = Array.isArray(res.added) ? res.added : [];
           showToast(
             added.length
-              ? `扫描到 ${res.discovered_count} 个 CLI，已新增上线: ${added.join(", ")}`
-              : `共检测到 ${res.discovered_count || 0} 个本机 CLI，均已在列表中`
+              ? `扫描到 ${res.discovered_count} 个本机工具，已新增上线: ${added.join(", ")}`
+              : `共检测到 ${res.discovered_count || 0} 个本机工具，均已在列表中`
           );
           await refreshFn();
         } else {
-          await copyText(res.cli_command || "ah workers scan", "远端电脑请在终端执行扫描命令（已复制：ah workers scan）");
+          await copyText(res.cli_command || "ah workers scan", "远端电脑请在终端运行扫描命令（已复制：ah workers scan）");
         }
       } catch (err) {
         showToast(err.message, true);
@@ -341,7 +341,7 @@ export function renderAgentsView(container, refreshFn) {
       const cur = btn.getAttribute("data-dev-enabled") === "1";
       try {
         await api.updateDevice(id, { enabled: !cur });
-        showToast(cur ? "已暂停整机接单" : "已恢复整机接单");
+        showToast(cur ? "已暂停这台电脑接活" : "已恢复这台电脑接活");
         await refreshFn();
       } catch (err) {
         showToast(err.message, true);
@@ -355,7 +355,7 @@ export function renderAgentsView(container, refreshFn) {
       const id = btn.getAttribute("data-dev-rotate");
       try {
         const res = await api.rotateDeviceToken(id);
-        await copyText(res.join_command, "已重置设备 Token 并复制新挂载命令");
+        await copyText(res.join_command, "已生成新的电脑连接密码并复制命令");
         await refreshFn();
       } catch (err) {
         showToast(err.message, true);
@@ -367,10 +367,10 @@ export function renderAgentsView(container, refreshFn) {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
       const id = btn.getAttribute("data-dev-delete");
-      if (!confirm(`确定移除电脑设备「${id}」及其同步的本机 CLI Worker 吗？`)) return;
+      if (!confirm(`确定移除电脑「${id}」以及上面自动扫描的本地工具吗？`)) return;
       try {
         await api.deleteDevice(id);
-        showToast("已移除设备");
+        showToast("已移除电脑");
         await refreshFn();
       } catch (err) {
         showToast(err.message, true);

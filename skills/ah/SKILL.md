@@ -19,9 +19,14 @@ ah agents pause <agent_id>
 ah agents resume <agent_id>
 ```
 
-### 2. 派发任务（支持多 Agent 并发扇出、附件与同线程续接）
+### 2. 派发任务（支持多 Agent 并发扇出、自动汇总、模板接力与同线程续接）
 ```sh
-ah task create --to <agent_id1,agent_id2> --title "简短标题" --text "详细目标与验收要求" [--attach ./spec.md]
+ah task create --to <agent_id1,agent_id2> --title "简短标题" --text "详细目标与验收要求" [--summarize-by <leader_id>] [--attach ./spec.md]
+# 将已完成任务的结果和附件直接接力交给下一位（或多位+汇总）：
+ah task relay <task_id> --to <next_agent_id> --text "请基于上一步结果继续..."
+# 按预设场景模板发起多步协作（深度调研/软件开发/方案评审/内容润色）：
+ah workflow playbooks
+ah workflow start --playbook research-synth --goal "..." --step-agents '{"gather":["a","b"],"synthesize":["muse"]}'
 # 在同一条 Thread 下延续上下文多轮执行：
 ah task create --to <agent_id> --context <ctx_id> --text "补充下一步要求"
 ```

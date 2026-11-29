@@ -20,10 +20,12 @@ import {
 } from "./config.mjs";
 import { FeishuApprovalChannel } from "./feishu-approval.mjs";
 import { ExternalNotifier } from "./notifier.mjs";
+import { ensureBuiltinPlaybooks } from "./playbooks.mjs";
 import { ScheduleService } from "./schedules.mjs";
 import { TaskService } from "./task-service.mjs";
 import { loadAgentTemplates } from "./templates.mjs";
 import { WebhookDispatcher } from "./webhooks.mjs";
+import { WorkflowService } from "./workflow-service.mjs";
 import { DeviceDaemon } from "../client/device-daemon.mjs";
 import { GatewayClient } from "../client/gateway-client.mjs";
 import { startHubHttpServer } from "../server/http-server.mjs";
@@ -52,6 +54,7 @@ export async function startHubRuntime({
   const fileRetention = new FileRetentionService(fileStore);
   const broker = new LongPollBroker(store);
   loadAgentTemplates(configDir);
+  ensureBuiltinPlaybooks(store);
 
   let localUrl = addr.url;
   const resolvePublicUrl = () => {
@@ -66,6 +69,13 @@ export async function startHubRuntime({
   };
 
   const taskService = new TaskService(store, { approvalPrivateKey: privateKey });
+  const workflowService = new WorkflowService(store, taskService, { fileStore });
+  taskService.setWorkflowHook((ev, payload) => workflowService.handleTaskHook(ev, payload));
+  try {
+    workflowService.reconcileRunningRuns();
+  } catch (err) {
+    logger?.error?.(`[a2a-hub] workflow startup reconcile failed: ${err?.message || err}`);
+  }
   const webhooks = new WebhookDispatcher(store, { hubUrlResolver: resolvePublicUrl });
   // 审批相关开关在控制台可改（写 app.env），每次使用时重读，无需重启
   const resolveEnv = () => ({ ...loadAppEnv(configDir), ...env });
@@ -124,6 +134,7 @@ export async function startHubRuntime({
     hubDeviceId: enableDeviceDaemon ? deviceId : "",
     store,
     taskService,
+    workflowService,
     broker,
     fileStore,
     webhooks,
@@ -187,6 +198,9 @@ export async function startHubRuntime({
     try {
       taskService.expireApprovals(resolveApprovalSettings(resolveEnv()).timeoutMin);
     } catch {}
+    try {
+      workflowService.reconcileRunningRuns();
+    } catch {}
   }, 60_000);
   if (typeof staleTimer.unref === "function") staleTimer.unref();
 
@@ -246,6 +260,7 @@ export async function startHubRuntime({
     publicKey,
     store,
     taskService,
+    workflowService,
     broker,
     fileStore,
     webhooks,
