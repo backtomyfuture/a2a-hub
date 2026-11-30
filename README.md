@@ -2,14 +2,17 @@
 
 # a2a-hub
 
-**零外部依赖 · 自托管个人多 Agent 编排中台（v2.0）**
+**不用写编排代码，跑在自己电脑上的零依赖多助手中台**
 
-把分散在云端的对话 Bot / Leader Agent 与多台电脑上的本机编码 CLI（Claude Code、Codex、Amp、Droid、Antigravity、Grok、Cursor、OpenCode、Qwen、Kimi 等 **26 种主流 CLI**），统一收归到一个极简个人中台——单 SQLite WAL 数据库、40s 纯出站 HTTP 长轮询、Ed25519 审批签名，以及零构建深浅主题 Web 控制台。
+云端总管负责调度，本机 CLI 负责干活，你只在关键节点审批。它和 LangGraph、CrewAI、AutoGen 这类「先写编排代码或接入框架」的方案不同：装上 a2a-hub，打开控制台就能把 Muse、Claude Code 和多台电脑上的工具收在一起派任务。
+
+底层是 Node.js >= 24、零 npm 运行时依赖、单 SQLite WAL 数据库、40s 纯出站 HTTP 长轮询、Ed25519 审批签名，以及零构建深浅主题 Web 控制台。
 
 <p>
   <a href="README.md"><strong>简体中文</strong></a> ·
   <a href="README.en.md">English</a> ·
   <a href="docs/architecture.md">架构设计</a> ·
+  <a href="docs/ecosystem.md">兼容生态</a> ·
   <a href="docs/configuration.md">配置手册</a> ·
   <a href="docs/standard.md">A2A 规范</a> ·
   <a href="SECURITY.md">安全模型</a>
@@ -20,7 +23,7 @@
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933.svg" alt="Node.js >= 24" />
   <img src="https://img.shields.io/badge/Dependencies-0%20runtime-10b981.svg" alt="Zero Runtime Dependencies" />
   <img src="https://img.shields.io/badge/Local%20CLIs-26%2B%20Auto--Discovery-6366f1.svg" alt="26+ CLIs" />
-  <img src="https://img.shields.io/badge/Cloud%20Templates-11%20Presets-0ea5e9.svg" alt="11 Cloud Templates" />
+  <img src="https://img.shields.io/badge/Cloud%20Templates-12%20Presets-0ea5e9.svg" alt="12 Cloud Templates" />
   <img src="https://img.shields.io/badge/Protocol-A2A%208--State-f59e0b.svg" alt="A2A 8-State" />
 </p>
 
@@ -28,28 +31,11 @@
 
 ---
 
-![a2a-hub v2.0 多节点与多 Agent 拓扑图](docs/images/topology.svg)
-
----
-
-## 核心特性
-
-- **真正的一行启动，无需 `git clone`**：无需预先准备仓库或数据库。Mac / Linux / Windows 一行脚本自动安装官方 Node 24 LTS、`ah` 命令、生成机主凭据与 Ed25519 密钥对，并直接打开 Web 控制台。
-- **零前置跨电脑融合挂载**：目标电脑什么都没装？控制台生成**一条融合了「安装 Node 24 + 安装 `ah` + 绑定设备 + 自动扫描 CLI + 注册自启」的一行命令**，复制运行（或直接发给对方机器上的 AI 助手）即可上线，纯出站连接，**不需要任何入站端口**。
-- **26 种本机 CLI 自动发现 + 多路真并发池**：自动识别 `claude`、`codex`、`opencode`、`amp`、`droid`、`agy`、`grok`、`cursor-agent`、`codebuddy`、`copilot`、`qwen`、`kimi` 等 **26 种编程/终端 CLI**。单台设备默认 `maxConcurrent = 4` 并行调度，同一 `(context_id, worker_key)` 自动串行加锁并 `--resume` 续接上下文。
-- **12 套云端与桌面端 Agent 预设**：内置 **Muse、AutoClaw（Leader 主协调）**、Gemini 桌面端、Amazon Quick、Grok Bot、WorkBuddy、豆包、小豆（豆包工作沙箱）、灵光、千问、Today AI 与通用模板，创建即生成包含专属 Token 与巡检节奏的自包含接入提示词。
-- **原生 MCP 接入**：Hub 自带零依赖 MCP 服务（Streamable HTTP `/api/v1/mcp` 与本机 stdio `ah mcp`），Gemini 桌面端、Amazon Quick、Claude Desktop、Cursor 等 MCP 客户端可直接注册、派单、取单和回执，不必手写 REST 请求。
-- **任务附件全链路**：派单、回复、追问与回执都能挂文件（`hub://files/<id>`）。多节点扇出时每个目标节点自动获得下载授权；电脑节点执行前会把附件下载到本地运行目录，并把文件名和路径写进给 CLI 的提示词。
-- **严格安全边界与指令数据分离**：任务请求参数严禁夹带 `command` / `cwd` / `env` 等控制键；高危任务经 `auth-required` 由机主使用 Hub 私钥产出 **Ed25519 密码学签名**，远端执行器本地验签通过才允许执行。
-- **零构建极简 Web 控制台**：内置浅色 / 深色主题切换、高密度双栏概览、按设备节点折叠收敛的「Agent 与设备」视图、按设备分组的并发扇出派单、`Context_ID` 对话线程时间线，以及双模式定时任务（中台按时派发 + 外部自管零介入打卡与漏报告警）。
-
----
-
-## 1 分钟快速启动（无需 `git clone`）
+## 5 分钟上手
 
 > **零环境依赖前置**：如果目标机器尚未安装 Node.js >= 24，下方安装脚本会在用户目录 `~/.local/node` 自动下载并 SHA-256 校验官方 Node 24 LTS（无需 `root` 权限），不会污染系统环境。
 
-### 方式 1：在本机（Mac mini / Linux / Windows）一行启动独立 Hub
+### 1. 一行安装并打开控制台
 
 **macOS / Linux**（终端）：
 
@@ -63,17 +49,27 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install
 $env:AH_HUB="1"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
 ```
 
-执行完毕后终端会自动输出**带机主口令的一次性免登 Web 控制台地址**（例如 `http://127.0.0.1:8787/?token=<AH_API_TOKEN>`），并默认注册为用户级后台自启服务（macOS LaunchAgent / Linux systemd / Windows 计划任务）。若只想在前台调试，追加 `--no-service`（Windows 设 `$env:AH_NO_SERVICE="1"`）即可。
+执行完毕后终端会打印 Web 控制台地址。用浏览器打开即可。脚本默认注册用户级后台自启（macOS LaunchAgent / Linux systemd / Windows 计划任务）。若只想在前台调试，追加 `--no-service`（Windows 设 `$env:AH_NO_SERVICE="1"`）。
+
+### 2. 接入一个总管
+
+在控制台右上角点 **「接入 Agent / 电脑」**，为 Muse 或电脑端 Claude Code **单独建一个总管**，然后复制给出的推荐配置。
+
+> 桌面 Claude Code 必须使用它自己的 `ah_ag_` Token。不要用机主 Token，也不要无参数直接跑 `ah mcp`（默认会读机主 Token，从而和另一位总管共用水位）。
+
+### 3. 说一句话派任务
+
+在控制台发起任务，或让总管调用 `a2a_dispatch_task`。要加其他电脑：用控制台生成的一行挂载命令，或在已经安装了 `ah` 的机器上执行 `ah join <Hub 地址>`。
 
 ---
 
-### 方式 2：给本机 Hub 开启公网 HTTPS 入口（免买服务器）
+## 还想怎么部署？
 
-当你想在公司、手机或云端 Agent 上访问家里的 Mac mini / Linux Hub，一条命令即可打通 `443 HTTPS`：
+### 给家里的 Hub 开公网 HTTPS
 
-#### A. Tailscale Funnel（零域名 · 零备案 · 一键固定 HTTPS）
+当你想在公司、手机或云端 Agent 上访问家里的电脑，一条命令即可打通 `443 HTTPS`。
 
-只要本机已登录 Tailscale，即可直接把本地 Hub 暴露为 `https://<主机名>.<tailnet>.ts.net` 并自动写入 `AH_PUBLIC_URL`（开启强口令校验）：
+只要本机已登录 Tailscale：
 
 ```sh
 ah expose tailscale --auto-token   # 一键开启 Tailscale Funnel 443 并自动补齐机主 Token
@@ -81,9 +77,7 @@ ah expose status                   # 查看当前公网基址与端到端健康�
 ah expose off                      # 关闭公网暴露
 ```
 
-#### B. Cloudflare Tunnel + Bot Fight Mode 自动探针
-
-如果你绑定了自己的 Cloudflare Tunnel 域名，运行下述命令会在登记公网地址的同时，主动发送拟真请求探测是否被 Cloudflare WAF / Bot Fight Mode 拦截返回 `403` 质询页：
+若已绑定 Cloudflare Tunnel 域名：
 
 ```sh
 ah expose cf https://hub.你的域名 --auto-token
@@ -91,19 +85,9 @@ ah expose cf https://hub.你的域名 --auto-token
 
 > 若探针提示被 Cloudflare 拦截：请在 Cloudflare 控制台关闭 **Bot Fight Mode**，或在 **Security → WAF → Custom rules** 中对 `/api/v1/*` 与 `/.well-known/*` 放行 `Skip`。
 
----
+### Docker 与 Railway（官方维护）
 
-### 方式 3：云平台 60 秒一键部署 7×24 云端 Hub
-
-没有常驻电脑？仓库根目录已为各大 PaaS 备好零依赖 [`Dockerfile`](Dockerfile)（Node 24-slim，无外部 npm 包，自动读取 `$PORT`、`AH_API_TOKEN`、`AH_PUBLIC_URL` 及平台反向代理头）：
-
-| 平台 | 配置文件 | 一键部署 / 命令 | 持久化挂载 |
-| --- | --- | --- | --- |
-| **Railway** | [`.railway/railway.ts`](.railway/railway.ts) | [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/template?referralCode=&repo=https://github.com/backtomyfuture/a2a-hub) | 挂载 Volume 到 `/data`，配置 `AH_API_TOKEN` 与 `PORT=8787` |
-| **Render** | [`render.yaml`](render.yaml) | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/backtomyfuture/a2a-hub) | 自动创建 1GB 持久化盘 `/data` 与随机 `AH_API_TOKEN` |
-| **Fly.io** | [`fly.toml`](fly.toml) | `fly launch --copy-config` | 自动挂载卷 `a2a_hub_data -> /data` |
-| **Zeabur** | [`zeabur.json`](zeabur.json) | 导入 GitHub 仓库即识别模板 | 挂载 `/data` 目录并填写 `AH_API_TOKEN` |
-| **Docker** | [`Dockerfile`](Dockerfile) | 见下方 Docker 一行启动 | `-v a2a_hub_data:/data` |
+没有常驻电脑时，用根目录零依赖 [`Dockerfile`](Dockerfile)（Node 24-slim，自动读取 `$PORT`、`AH_API_TOKEN`、`AH_PUBLIC_URL`）或 [`.railway/railway.ts`](.railway/railway.ts) 部署 7×24 中台。Fly.io / Render / Zeabur 的参考配置在 [`docs/community-deploy/`](docs/community-deploy/README.md)，不随 CI 持续验证。
 
 ```sh
 docker build -t a2a-hub .
@@ -116,7 +100,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 
 容器镜像默认 `AH_NO_DEVICE=1`，即只运行中台、不在容器里挂载空的本机执行池。
 
-> **Railway 说明**：Railway 已停用 `railway.json`（Config as Code），本仓库改用 [`.railway/railway.ts`](.railway/railway.ts)（Infrastructure as Code）。文件里写的是作者项目的卷名 `lobe-a2a-hub-volume`、区域 `us-west2` 和容量，部署到自己的项目前请按实际情况修改，**务必保留 `/data` 的卷挂载声明**，否则执行 `railway config apply` 会把数据卷从服务上摘掉。另外请在服务变量里显式设置 `PORT=8787`，否则健康检查可能连不上服务。修改后可先用 `railway config plan` 预览变更。
+> **Railway 说明**：配置在 [`.railway/railway.ts`](.railway/railway.ts)（Infrastructure as Code）。默认数据卷名是中性的 `a2a-hub-data`；区域和容量请按自己的项目修改，**务必保留 `/data` 的卷挂载声明**，否则 `railway config apply` 会把数据卷从服务上摘掉。请在服务变量里显式设置 `PORT=8787` 与 `AH_API_TOKEN`。修改后可先用 `railway config plan` 预览变更。
 
 <details>
 <summary>开发者模式：从 GitHub 源码目录运行</summary>
@@ -132,39 +116,67 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 ---
 
+## 核心能力
+
+- **26 种本机 CLI 自动发现 + 多路真并发池**：自动识别 Claude Code、Codex、OpenCode、Amp、Droid、Grok、Cursor、Copilot、Qwen、Kimi 等 **26 种编程/终端 CLI**（完整名单见 [兼容生态](docs/ecosystem.md)）。单台设备默认 `maxConcurrent = 4` 并行调度，同一 `(context_id, worker_key)` 自动串行加锁并 `--resume` 续接上下文。
+- **12 套云端与桌面端 Agent 预设**：内置 Muse、AutoClaw（Leader 主协调）、Gemini 桌面端、Amazon Quick、Grok Bot、WorkBuddy、豆包、小豆、灵光、千问、Today AI 与通用模板，创建即生成包含专属 Token 的接入提示词。
+- **原生 MCP 接入**：Hub 自带零依赖 MCP 服务（Streamable HTTP `/api/v1/mcp` 与本机 stdio `ah mcp`），共 18 个工具。总管可派单、只读查看其他总管的线程，并对已结束的任务接力。
+- **任务附件全链路**：派单、回复、追问与回执都能挂文件（`hub://files/<id>`）。多节点扇出时每个目标节点自动获得下载授权。
+- **严格安全边界**：任务请求严禁夹带 `command` / `cwd` / `env` 等控制键；高危任务经 `auth-required` 由机主使用 Hub 私钥产出 **Ed25519 签名**，远端执行器本地验签通过才允许执行。完整模型见 [`SECURITY.md`](SECURITY.md)。
+- **零构建 Web 控制台**：浅色 / 深色主题，主导航为「首页概览」「Agent 与电脑」「任务记录」「定时任务」。
+
+---
+
 ## 挂载其他电脑 & 接入云端 Agent
 
 ### 1. 挂载另一台电脑（零前置融合命令）
 
-无需在另一台电脑提前装 Node 或 `ah`。在 Hub Web 控制台点击顶部 **「+ 接入 Agent / 电脑」 → 「挂载一台电脑」**，输入设备名后会自动生成一条**包含安装 + 凭据 + 自启的一行命令**，直接复制到目标电脑运行（或整段发给目标电脑上的 Claude / Codex 让它代为执行）：
+无需在另一台电脑提前装 Node 或 `ah`。在 Hub Web 控制台点击顶部 **「接入 Agent / 电脑」 → 「挂载一台电脑」**，输入设备名后会自动生成一条**包含安装 + 凭据 + 自启的一行命令**，直接复制到目标电脑运行（或整段发给目标电脑上的 Claude / Codex 让它代为执行）：
 
-- **macOS / Linux（全新电脑直接跑这行）**：
-  ```sh
-  curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --join "https://<DEVICE_TOKEN>@<HUB_HOST>" --device <设备ID>
-  ```
-- **Windows PowerShell（全新电脑直接跑这行）**：
-  ```powershell
-  $env:AH_DEVICE="<设备ID>"; $env:AH_JOIN="https://<DEVICE_TOKEN>@<HUB_HOST>"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
-  ```
-- **已安装过 `ah` 的电脑快捷接入**：
-  ```sh
-  ah join "https://<DEVICE_TOKEN>@<HUB_HOST>" --device <设备ID> --service
-  ```
-
-挂载后设备只会发起纯出站 40s 长轮询，自动扫描本机 **26 种常见 CLI Agent** 并按设备节点汇聚展示在控制台；后续新装了 CLI 工具时，只需在控制台点 **「扫描 CLI」** 或执行 `ah workers scan` 即可无损增量补齐。
+- 目标电脑只发起出站连接，**不需要任何入站端口**。
+- **已安装过 `ah` 的电脑快捷接入**：`ah join <Hub 地址> --device <电脑名>`。
 
 ### 2. 接入独立 / 云端 Agent（Muse、AutoClaw、WorkBuddy、豆包、小豆、千问、Webhook 等）
 
-在控制台点击 **「+ 接入 Agent / 电脑」 → 「接入独立 Agent」**，从 12 套预设模板中选择平台（或选「通用（自定义参数）」自由组合 Poll / Longpoll / Webhook），创建后控制台会签发独立的分 Agent Token 并生成一份**自包含接入提示词**，发给目标 Agent 即可完成在线注册并接单。
+在控制台点击 **「接入 Agent / 电脑」 → 「接入独立 Agent」**，从 12 套预设模板中选择平台（或选「通用（自定义参数）」），创建后控制台会签发独立的 `ah_ag_` Token 并生成一份**自包含接入提示词**，发给目标 Agent 即可完成在线注册并接单。完整模板表见 [兼容生态](docs/ecosystem.md)。
 
 ### 3. 通过 MCP 接入（Gemini 桌面端、Amazon Quick、Claude Desktop、Cursor 等）
 
-支持 MCP 的客户端有两种接法，工具清单相同（`a2a_register`、`a2a_list_agents`、`a2a_dispatch_task`、`a2a_check_updates`、`a2a_reply_task`、`a2a_poll_inbox`、`a2a_claim_task`、`a2a_submit_receipt`、`a2a_upload_file`、`a2a_read_file`）：
+支持 MCP 的客户端有两种接法，工具按角色过滤（见下表）：
 
-- **Streamable HTTP 直连**：服务地址填 `https://<HUB_HOST>/api/v1/mcp?token=<AGENT_TOKEN>`（也可用 `Authorization: Bearer` 请求头）。该地址只接受 JSON-RPC POST。`GET` 的 `Accept` 只要包含 `text/event-stream`（含 `application/json, text/event-stream`）就返回 `405`；只有 `application/json` 或空 `Accept` 才返回协议探测 JSON，客户端不会反复重连。Claude Code 请用 `--header "Authorization: Bearer <TOKEN>"`，并为电脑端单独建一个总管 Agent。
-- **本机 stdio**：在装有 `ah` 的电脑上配置命令 `ah mcp --hub <HUB_URL> --token <AGENT_TOKEN> --agent <节点ID> [--role leader|worker]`。
+- **Streamable HTTP 直连**：服务地址填 `https://<HUB_HOST>/api/v1/mcp`，并用 `Authorization: Bearer <AGENT_TOKEN>`（也兼容 `?token=`，供 Gemini / `http_json` 等旧客户端）。该地址只接受 JSON-RPC POST。`GET` 的 `Accept` 只要包含 `text/event-stream`（含 `application/json, text/event-stream`）就返回 `405`；只有 `application/json` 或空 `Accept` 才返回协议探测 JSON，客户端不会反复重连。Claude Code 请用 `--header "Authorization: Bearer <TOKEN>"`，并为电脑端单独建一个总管 Agent。
+- **本机 stdio**：在装有 `ah` 的电脑上配置命令 `ah mcp --hub <HUB_URL> --token <AGENT_TOKEN> --agent <节点ID> [--role leader|worker]`。不要无参数裸跑 `ah mcp`。
 
 Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
+
+---
+
+## MCP 工具（18 个）
+
+工具清单随角色变化：总管（`role=leader`）看到注册、12 个总管工具和 2 个文件工具；执行员（`role=worker`）看到注册、3 个执行工具和文件工具；机主可以看到全部 18 个。电脑凭据不能调用总管工具。
+
+| 工具 | 谁能调用 | 作用 |
+| --- | --- | --- |
+| `a2a_register` | 全部 | 签到上线并刷新名片（名称、能力说明、技能、默认模型） |
+| `a2a_list_agents` | 总管 / 机主 | 查看全网 Agent 的 ID、能力、在线状态与负载，派单前先调用 |
+| `a2a_dispatch_task` | 总管 / 机主 | 向一个或多个 Agent 派发任务，可共享 `context_id`，可选短等待 |
+| `a2a_list_playbooks` | 总管 / 机主 | 查看协作场景模板与推荐分工 |
+| `a2a_start_workflow` | 总管 / 机主 | 按模板或自定义步骤发起多 Agent 协作流 |
+| `a2a_get_workflow` | 总管 / 机主 | 查询自己发起的协作流进度；他人的流程会被拒绝 |
+| `a2a_relay_task` | 总管 / 机主 | 把**已终态**任务的结果接力给下一位；新任务记在当前调用者名下 |
+| `a2a_check_updates` | 总管 / 机主 | 增量拉取自己已派发任务的回执；先做读权限检查，失败不写水位 |
+| `a2a_hub_status` | 总管 / 机主 | 中台健康简报（在线数、待审批、异常定时等），待处理项带 `from_node` |
+| `a2a_list_threads` | 总管 / 机主 | 只读列出线程（`scope=all\|mine`），带 `from_node` / `mine`，不写水位 |
+| `a2a_get_thread` | 总管 / 机主 | 只读查看一条线程及任务；不存在时返回 404；不写水位 |
+| `a2a_get_task` | 总管 / 机主 | 只读查看单条任务、回执、附件和协作流摘要；不写水位 |
+| `a2a_reply_task` | 总管 / 机主 | 回复 `input-required` 或取消未结束任务；只能操作自己发起的任务 |
+| `a2a_poll_inbox` | 执行员 / 机主 | 检查待办收件箱，支持长轮询等待新任务 |
+| `a2a_claim_task` | 执行员 / 机主 | 认领任务并锁定，返回指令、追问与同线程前情 |
+| `a2a_submit_receipt` | 执行员 / 机主 | 提交完成、追问、审批申请、失败或心跳续租 |
+| `a2a_upload_file` | 已认证角色 | 上传中转文件，返回 `hub://files/<id>`，可挂到派单 / 回复 / 回执 |
+| `a2a_read_file` | 已认证角色 | 读取已授权给当前身份的附件（文本 utf8 / 二进制 base64） |
+
+这三个只读工具（`a2a_list_threads`、`a2a_get_thread`、`a2a_get_task`）以及带 `context_id` 的 `a2a_check_updates`，都不会让一个总管改另一个总管的水位。回复与取消仍只属于原发起方。
 
 ---
 
@@ -214,64 +226,13 @@ Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 
 ![A2A 八态任务生命周期](docs/images/lifecycle.svg)
 
+更完整的分层、12 张表与多 Leader 读/写边界见 [`docs/architecture.md`](docs/architecture.md)。
+
 ---
 
-## 内置兼容生态一览
+## 兼容生态
 
-<details>
-<summary><strong>点击展开：26 种自动发现本机 CLI Agent + 12 套云端 / 桌面端预设模板</strong></summary>
-
-### 自动发现的 26 种本机 CLI Agent（[`src/core/config.mjs`](src/core/config.mjs)）
-
-| CLI Key | 工具名称 | 可执行命令 / 别名 | 非交互免审批模式与能力特点 |
-| --- | --- | --- | --- |
-| `claude` | Claude Code | `claude` | `-p --output-format json --dangerously-skip-permissions`，支持 `--resume` |
-| `codex` | Codex CLI | `codex` | `exec --dangerously-bypass-approvals-and-sandbox --json`，支持 `exec resume` |
-| `opencode` | OpenCode | `opencode` | `run --format json`，支持 `-s {session}` 续接 |
-| `gemini` | Gemini CLI | `gemini` | `-p {prompt} --yolo` |
-| `aider` | Aider | `aider` | `--yes --no-auto-commits --message` |
-| `goose` | Goose | `goose` | `run --text` |
-| `amp` | Amp CLI | `amp` | `--dangerously-allow-all --stream-json -x`，支持 `threads continue` 续接 |
-| `droid` | Factory Droid | `droid` | `exec --output-format json --auto high`，支持 `-s {session}` 续接 |
-| `agy` | Antigravity CLI | `agy` | `--output-format json --dangerously-skip-permissions -p`，支持 `--conversation` |
-| `grok` | Grok CLI | `grok` | `--output-format json --always-approve -p`，支持 `-r {session}` 续接 |
-| `cursor` | Cursor Agent | `cursor-agent` | `-p --output-format json --force`，支持 `--resume` 续接 |
-| `codebuddy` | CodeBuddy Code | `codebuddy` / `cbc` | `-p --output-format json -y`，兼容数组事件流与 `-r` 续接 |
-| `copilot` | GitHub Copilot CLI | `copilot` | `-p {prompt} --allow-all --silent` |
-| `qwen` | Qwen Code | `qwen` | `-p {prompt} --yolo --output-format json`，支持 `--resume` |
-| `kimi` | Kimi Code CLI | `kimi` | `-p {prompt} --output-format stream-json`，支持 `-S {session}` 续接 |
-| `kiro` | AWS Kiro CLI | `kiro-cli` | `chat --no-interactive --trust-all-tools` |
-| `cline` | Cline CLI | `cline` | `-y --json` |
-| `kilo` | Kilo Code CLI | `kilo` / `kilocode` | `run --auto --format json` |
-| `auggie` | Augment Auggie | `auggie` | `--print`，支持 `--resume` |
-| `vibe` | Mistral Vibe | `vibe` | `-p {prompt} --auto-approve --output json`，支持 `--resume` |
-| `crush` | Charm Crush | `crush` | `crush run {prompt}` |
-| `pi` | Pi Coding Agent | `pi` | `-p --mode json` |
-| `devin` | Devin CLI | `devin` | `--permission-mode dangerous --respect-workspace-trust false -p` |
-| `openhands` | OpenHands CLI | `openhands` | `--headless --json -t` |
-| `iflow` | iFlow CLI | `iflow` | `-p {prompt} --yolo` |
-| `qoder` | Qoder CLI | `qodercli` / `qoder` | `-p {prompt} --output-format json --yolo` |
-
-### 12 套独立 / 云端 Agent 接入模板（[`src/core/templates.mjs`](src/core/templates.mjs)）
-
-| 模板 ID | 预设名称 | 角色 | 接入方式 | 默认节奏 | 典型定位 |
-| --- | --- | --- | --- | --- | --- |
-| `generic` | 通用（自定义参数） | `worker` | HTTP 定时检查 | 5 分钟 | 自由配置任何协议接入 Agent |
-| `muse` | Muse（临时云 VM） | `leader` | HTTP 长轮询 | 2 分钟 | 云端主调度，拆解目标并扇出编排，VM 自愈保活 |
-| `autoclaw` | AutoClaw（澳龙桌面端） | `leader` | HTTP 定时检查 | 5 分钟 | 智谱桌面端 Agent，7×24 巡检与多 Agent 协同调度 |
-| `gemini` | Gemini（桌面端） | `worker` | MCP 定时检查 | 60 分钟 | 多模态分析与超大上下文检索 |
-| `amazon-quick` | Amazon Quick（云端 MCP） | `worker` | MCP 定时检查 | 15 分钟 | Quick Flows 定时巡检与企业数据协作 |
-| `grok-bot` | Grok Bot（Webhook） | `worker` | Webhook 门铃 | 30 分钟兜底 | 实时联网搜索与 X/Web 舆情分析 |
-| `workbuddy` | WorkBuddy（云端定时版） | `worker` | HTTP 定时检查 | 30 分钟 | 办公日程、会议纪要与团队触达，每次运行都是新沙箱 |
-| `doubao` | 豆包（云端定时） | `worker` | HTTP 定时检查 | 60 分钟 | 中文长文写作、资料总结与创意策划 |
-| `xiaodou` | 小豆（豆包工作沙箱） | `worker` | HTTP 定时检查 | 60 分钟 | 豆包工作 Linux 沙箱，`ah` CLI + `ensure.sh` + 小时级定时接单 |
-| `lingguang` | 灵光（蚂蚁 Agent） | `worker` | HTTP 定时检查 | 5 分钟 | 中文资料整理与结构化总结 |
-| `qwen` | 千问 Go（小时级定时） | `worker` | HTTP 定时检查 | 60 分钟 | 结构化数据分析、文档翻译与代码辅助 |
-| `today` | Today AI（云端定时） | `worker` | HTTP 定时检查 | 15 分钟 | 纯 curl 直连精简巡检，异常按任务隔离 |
-
-> 老版本 Hub 的配置目录里若已有 `agent_templates.json`，升级时会保留你自定义的模板，并自动补上新增的内置模板。
-
-</details>
+自动发现 **26 种本机 CLI**，并内置 **12 套云端 / 桌面端模板**（Muse、AutoClaw、Gemini、Amazon Quick、Grok Bot、WorkBuddy、豆包、小豆、灵光、千问、Today AI 与通用模板）。完整对照表、默认节奏和命令行参数见 [`docs/ecosystem.md`](docs/ecosystem.md)。
 
 ---
 
@@ -316,7 +277,8 @@ Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 1. **指令与数据严格分离**：可执行命令、`cwd`、`resume_command`、`approval_policy` 仅读本地 `workers.json`；任何任务请求包含 `command` / `cmd` / `argv` / `cwd` / `env` 等控制字段即返回 `HTTP 400` 拒收。
 2. **节点零入站**：电脑节点与独立 Agent Daemon 均只向 Hub 发起纯出站 HTTP/HTTPS 请求，不开放任何入站监听端口。
 3. **Ed25519 签名审批**：`auth-required` 状态严格仅允许机主（`owner`）调用 `/api/v1/approvals/:taskId/decide`，由 Hub `0600` 私钥 `approval_key.pem` 签名；远端设备执行前强制验签 `hubPublicKey`。
-4. **最小凭据暴露**：`app.env`（`0600`）、`approval_key.pem`、`hub.db*`、`sessions/` 与真实 Token 绝不入库广播或提交版本库。
+4. **多 Leader 只读不等于可写**：总管可以看其他总管的线程，但不能改别人的水位，也不能代为回复或取消。
+5. **最小凭据暴露**：`app.env`（`0600`）、`approval_key.pem`、`hub.db*`、`sessions/` 与真实 Token 绝不入库广播或提交版本库。
 
 ---
 
@@ -324,11 +286,13 @@ Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 
 | 文档 | 内容 |
 | --- | --- |
-| [`docs/architecture.md`](docs/architecture.md) | 架构分层、SQLite WAL、40s 长轮询与并发锁设计 |
-| [`docs/configuration.md`](docs/configuration.md) | 配置目录、`workers.json`、`app.env` 通知推送、Docker / PaaS 变量 |
+| [`docs/architecture.md`](docs/architecture.md) | 架构分层、12 张 SQLite 表、40s 长轮询与多 Leader 边界 |
+| [`docs/ecosystem.md`](docs/ecosystem.md) | 26 种本机 CLI 与 12 套云端 / 桌面模板完整清单 |
+| [`docs/community-deploy/README.md`](docs/community-deploy/README.md) | Fly.io / Render / Zeabur 社区部署参考（不随 CI 验证） |
+| [`docs/configuration.md`](docs/configuration.md) | 配置目录、`workers.json`、`app.env` 通知推送、Docker / Railway 变量 |
 | [`docs/standard.md`](docs/standard.md) | **权威规范**：A2A 八态机、只追加消息日志与 REST API 总览 |
 | [`SECURITY.md`](SECURITY.md) | 信任模型与密码学审批边界 |
-| [`CHANGELOG.md`](CHANGELOG.md) | 版本演进历史 |
+| [`CHANGELOG.md`](CHANGELOG.md) | 现行版本演进；v1 历史见 [`HISTORY.md`](HISTORY.md) |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 贡献指南与开发约定 |
 
 ## 开发与测试
@@ -336,7 +300,7 @@ Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 零外部 npm 依赖，直接使用 Node.js >= 24 内置测试运行器（`node:test`）：
 
 ```sh
-for f in bin/*.mjs src/*/*.mjs src/web/*.js src/web/*/*.js tests/*.mjs; do node --check "$f" || exit 1; done
+node scripts/check-docs.mjs
 npm test
 ```
 

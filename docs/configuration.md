@@ -28,7 +28,9 @@
   - `curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --join "https://<token>@<hub-host>" --device <id>`
 - **增量发现本机 26 种 CLI**：新装 CLI 工具后执行 `ah workers scan`（加 `--force` 可刷新同名内置命令模板）或在控制台点击设备行的「扫描 CLI」。
 
-## 容器与 PaaS 云端部署（Docker / Railway / Render / Fly.io / Zeabur）
+## 容器与 PaaS 云端部署（Docker / Railway）
+
+官方维护的路径是根目录 [`Dockerfile`](../Dockerfile) 与 [`.railway/railway.ts`](../.railway/railway.ts)。Fly.io / Render / Zeabur 的参考配置已移到 [`docs/community-deploy/`](community-deploy/README.md)，不随 CI 持续验证。
 
 镜像内置 Node 24 与零依赖源码，启动命令为：
 ```sh
@@ -45,7 +47,7 @@ node bin/ah.mjs up --config /data --skip-skill
 
 Railway 读取 [`.railway/railway.ts`](../.railway/railway.ts)（Infrastructure as Code），不再读取 `railway.json`。
 
-- 文件里写的是作者项目的卷名、区域和容量，部署到自己的项目前请改成实际值。
+- 默认数据卷名是中性的 `a2a-hub-data`。区域和容量请按自己的项目修改。
 - 必须保留 `/data` 的卷挂载声明（`volumeMounts: { "/data": data }`），否则 `railway config apply` 会把数据卷从服务上摘掉。
 - 在服务变量里显式设置 `PORT=8787`，否则健康检查可能连不上服务。
 - 变量不由该文件管理（`variables: { managed: false }`），`AH_API_TOKEN` 等仍在 Railway 控制台或 `railway variables` 里设置。

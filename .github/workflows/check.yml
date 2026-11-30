@@ -8,10 +8,13 @@ jobs:
   check:
     name: check (${{ matrix.os }} / node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         node: ["24"]
     steps:
       - name: checkout
@@ -22,13 +25,7 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: install
         run: if [ -f package-lock.json ]; then npm ci --omit=dev; fi
-      - name: syntax
-        run: |
-          shopt -s nullglob
-          files=(bin/*.mjs src/*.mjs src/*/*.mjs tests/*.mjs)
-          test "${#files[@]}" -gt 0 || { echo "No .mjs files found"; exit 1; }
-          for f in "${files[@]}"; do
-            node --check "$f" || exit 1
-          done
+      - name: check-docs
+        run: node scripts/check-docs.mjs
       - name: test
         run: npm test

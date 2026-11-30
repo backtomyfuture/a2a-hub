@@ -2,14 +2,17 @@
 
 # a2a-hub
 
-**Zero-Dependency, Self-Hosted Personal Multi-Agent Orchestration Hub (v2.0)**
+**A zero-dependency, self-hosted multi-assistant hub — no orchestration code required**
 
-Unify cloud chatbots & Leader agents with local coding CLIs across your computers (Claude Code, Codex, Amp, Droid, Antigravity, Grok, Cursor, OpenCode, Qwen, Kimi — **26+ CLIs auto-discovered**) inside one minimal control plane backed by SQLite WAL, 40s outbound HTTP long-polling, Ed25519 approval signing, and a zero-build Web console.
+Cloud leaders plan and dispatch, local CLIs do the work, and you approve only at the critical steps. Unlike LangGraph, CrewAI, or AutoGen, you do not start by writing a graph or wiring a framework: install a2a-hub, open the console, and put Muse, Claude Code, and the tools on your computers on the same task list.
+
+Under the hood: Node.js >= 24, zero npm runtime dependencies, a single SQLite WAL database, 40s outbound HTTP long-polling, Ed25519 approval signatures, and a zero-build light/dark Web console.
 
 <p>
   <a href="README.md">简体中文</a> ·
   <a href="README.en.md"><strong>English</strong></a> ·
   <a href="docs/architecture.md">Architecture</a> ·
+  <a href="docs/ecosystem.md">Ecosystem</a> ·
   <a href="docs/configuration.md">Configuration</a> ·
   <a href="docs/standard.md">A2A Spec</a> ·
   <a href="SECURITY.md">Security</a>
@@ -28,35 +31,11 @@ Unify cloud chatbots & Leader agents with local coding CLIs across your computer
 
 ---
 
-```mermaid
-flowchart TB
-    HUB["a2a-hub v2.0 Control Plane\nSQLite WAL · REST + 40s Long-Poll · Ed25519 Signing · Web Console"]
-    HUB <-->|"ah up (Built-in DeviceDaemon)"| M1["Mac mini (Local Host)\nclaude · codex · amp · droid · agy · grok · cursor · codebuddy"]
-    HUB <-->|"install.sh --join (Outbound Only)"| M2["Linux / GPU Workstation\nqwen · kimi · cline · kilo · openhands · opencode"]
-    HUB <-->|"install.ps1 AH_JOIN (Outbound Only)"| M3["Windows / Work PC\ncopilot · gemini · devin · custom scripts"]
-    HUB <-->|"12 Onboarding Presets\n(Poll / Long-Poll / Webhook / MCP)"| C1["Cloud & Desktop Agents\nMuse · AutoClaw · Gemini · Amazon Quick · Grok Bot · WorkBuddy · Doubao · Xiaodou · Qwen · Today AI"]
-```
-
----
-
-## Why `a2a-hub`
-
-- **One-Line Start Without `git clone`**: Zero external npm dependencies (`dependencies: {}`). A single installer bootstraps Node.js 24 LTS (if missing, SHA-256 verified into `~/.local/node`), installs `ah`, initializes SQLite + Ed25519 keys, and prints a one-click login console URL.
-- **Zero-Prerequisite Machine Onboarding**: Adding a fresh Mac, Linux box, or Windows PC doesn't require pre-installing `ah` or Node. The Web UI generates a **single unified command** that installs Node 24 + `ah`, connects with embedded credentials, scans 26 local CLI tools, and registers a background service — purely outbound, zero open inbound ports.
-- **26+ Auto-Discovered CLI Workers & True Concurrency**: Automatically discovers local CLIs (Claude Code, Codex, OpenCode, Amp, Droid, Agy, Grok, Cursor Agent, CodeBuddy, Copilot, Qwen, Kimi, Kiro, Cline, Kilo, Auggie, Vibe, Crush, Pi, Devin, OpenHands, iFlow, Qoder, Gemini, Aider, Goose). Each host executes up to `maxConcurrent = 4` tasks in parallel while serializing per `(context_id, worker_key)` to protect native CLI `--resume` sessions.
-- **12 Cloud & Desktop Agent Presets**: Ready-to-use onboarding prompts with scoped per-agent tokens for **Muse / AutoClaw (Leaders)**, Gemini Desktop, Amazon Quick, Grok Bot, WorkBuddy, Doubao, Xiaodou (Doubao Work), Lingguang, Qwen, Today AI, and a generic template.
-- **Native MCP Gateway**: A built-in zero-dependency MCP server (Streamable HTTP at `/api/v1/mcp`, plus local stdio via `ah mcp`) lets MCP clients such as Gemini Desktop, Amazon Quick, Claude Desktop, and Cursor register, dispatch, claim, and submit receipts without hand-written REST calls.
-- **End-to-End Task Attachments**: Dispatches, replies, questions, and receipts can carry files (`hub://files/<id>`). Fan-out grants download access to every target node, and device hosts download attachments into the run directory and list their names and paths in the CLI prompt.
-- **Strict Execution Isolation & Ed25519 Signed Approvals**: Task payloads can never inject `command`, `cwd`, or `env` keys (`HTTP 400`). Risk-gated `auth-required` tasks can only be unlocked by the owner's Ed25519 signature, verified locally on the worker host via `hubPublicKey`.
-- **Minimalist Zero-Build Web Console**: Light/dark themes, two-column command dashboard, device-grouped collapsible worker view with instant search, grouped fan-out dispatcher, `Context_ID` threads, and scheduled job telemetry.
-
----
-
-## 1-Minute Quick Start (No `git clone` Needed)
+## 5-Minute Quick Start
 
 > **Zero prerequisites**: If Node.js >= 24 is not installed yet, the installer automatically downloads and SHA-256 verifies official Node 24 LTS into `~/.local/node` without root privileges.
 
-### Option 1: One-Line Local Hub (Mac mini / Linux / Windows)
+### 1. One-line install, then open the console
 
 **macOS / Linux** (Terminal):
 
@@ -70,110 +49,135 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install
 $env:AH_HUB="1"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
 ```
 
-The installer prints a direct Web console URL with your owner token (`http://127.0.0.1:8787/?token=...`) and registers a user-level background daemon (LaunchAgent / systemd / Windows Scheduled Task). Pass `--no-service` (`$env:AH_NO_SERVICE="1"` on Windows) to run in the foreground instead.
+The installer prints a Web console URL. Open it in a browser. A user-level background service is registered by default (LaunchAgent / systemd / Windows Scheduled Task). Pass `--no-service` (`$env:AH_NO_SERVICE="1"` on Windows) to run in the foreground instead.
+
+### 2. Connect one leader
+
+In the console, click **"接入 Agent / 电脑"** and create a **dedicated leader** for Muse or desktop Claude Code, then paste the recommended config it gives you.
+
+> Desktop Claude Code must use its own `ah_ag_` token. Do not use the owner token, and do not run bare `ah mcp` (it reads the owner token by default and would share a watermark with another leader).
+
+### 3. Dispatch a task in one sentence
+
+Create a task in the console, or let the leader call `a2a_dispatch_task`. To add another computer, copy the one-line join command from the console, or run `ah join <Hub URL>` on a machine that already has `ah`.
 
 ---
 
-### Option 2: Instant Public HTTPS for a Local Hub (Zero Domain Setup)
+## Other ways to deploy
 
-#### A. Tailscale Funnel (Fixed 443 HTTPS in One Command)
+### Public HTTPS for a home Hub
 
-If your Hub runs on a home Mac mini or Linux box signed in to Tailscale, expose it securely at `https://<host>.<tailnet>.ts.net` and populate `AH_PUBLIC_URL` automatically:
+If you already use Tailscale:
 
 ```sh
-ah expose tailscale --auto-token   # Enable Funnel 443 HTTPS + ensure strong AH_API_TOKEN
-ah expose status                   # Inspect public URL and run end-to-end health probe
+ah expose tailscale --auto-token   # Enable Funnel 443 HTTPS + ensure a strong AH_API_TOKEN
+ah expose status                   # Inspect the public URL and run a health probe
 ah expose off                      # Disable Tailscale Funnel
 ```
 
-#### B. Cloudflare Tunnel + Bot Fight Mode Probe
-
-Attach your own domain and verify that Cloudflare WAF / Bot Fight Mode is not blocking non-browser agents or long-poll streams:
+If you already have a Cloudflare Tunnel domain:
 
 ```sh
 ah expose cf https://hub.yourdomain.com --auto-token
 ```
 
-> If the probe detects a `403` Cloudflare challenge page, disable **Bot Fight Mode** or add a WAF Custom Rule to **Skip** `/api/v1/*` and `/.well-known/*`.
+> If the probe detects a Cloudflare challenge page, disable **Bot Fight Mode** or add a WAF Custom Rule to **Skip** `/api/v1/*` and `/.well-known/*`.
 
----
+### Docker and Railway (supported)
 
-### Option 3: 60-Second Cloud PaaS Templates (24/7 Hosted Hub)
-
-Built around [`Dockerfile`](Dockerfile) (Node 24-slim, zero third-party npm packages, automatic `$PORT`, `AH_API_TOKEN`, `AH_PUBLIC_URL`, and `X-Forwarded-Proto` support):
-
-| Platform | Config | One-Click Deploy / Command | Persistent Storage |
-| --- | --- | --- | --- |
-| **Railway** | [`.railway/railway.ts`](.railway/railway.ts) | [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/template?referralCode=&repo=https://github.com/backtomyfuture/a2a-hub) | Attach a volume at `/data`, set `AH_API_TOKEN` and `PORT=8787` |
-| **Render** | [`render.yaml`](render.yaml) | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/backtomyfuture/a2a-hub) | Auto-creates 1GB disk `/data` + `AH_API_TOKEN` |
-| **Fly.io** | [`fly.toml`](fly.toml) | `fly launch --copy-config` | Mounts `a2a_hub_data -> /data` |
-| **Zeabur** | [`zeabur.json`](zeabur.json) | Import repo to deploy template | Mount `/data` and set `AH_API_TOKEN` |
-| **Docker** | [`Dockerfile`](Dockerfile) | See Docker command below | `-v a2a_hub_data:/data` |
+Use the zero-dependency [`Dockerfile`](Dockerfile) (Node 24-slim, honors `$PORT`, `AH_API_TOKEN`, `AH_PUBLIC_URL`) or [`.railway/railway.ts`](.railway/railway.ts) for a 24/7 hosted Hub. Reference configs for Fly.io, Render, and Zeabur live in [`docs/community-deploy/`](docs/community-deploy/README.md) and are **not** continuously verified in CI.
 
 ```sh
 docker build -t a2a-hub .
 docker run -d --name a2a-hub -p 8787:8787 \
   -v a2a_hub_data:/data \
-  -e AH_API_TOKEN="your-strong-secret-token" \
-  -e AH_PUBLIC_URL="https://your-public-domain" \
+  -e AH_API_TOKEN="replace-with-a-strong-secret" \
+  -e AH_PUBLIC_URL="https://your.public.domain" \
   a2a-hub
 ```
 
-The container image defaults to `AH_NO_DEVICE=1`: it runs the Hub only, without an empty local execution pool inside the container.
+The image defaults to `AH_NO_DEVICE=1`: it runs the control plane only, and does not mount an empty local worker pool inside the container.
 
-> **Railway note**: Railway has deprecated `railway.json` (Config as Code), so this repo now uses [`.railway/railway.ts`](.railway/railway.ts) (Infrastructure as Code). The file contains the author's volume name `lobe-a2a-hub-volume`, region `us-west2`, and size; adjust them for your own project and **keep the `/data` volume mount**, otherwise `railway config apply` detaches the data volume from the service. Also set `PORT=8787` explicitly as a service variable, or the health check may fail to reach the app. Run `railway config plan` to preview changes first.
+> **Railway note**: The repo uses [`.railway/railway.ts`](.railway/railway.ts) (Infrastructure as Code). The default volume name is the neutral `a2a-hub-data`. Adjust region and size for your own project and **keep the `/data` volume mount**, otherwise `railway config apply` detaches the data volume. Set `PORT=8787` and `AH_API_TOKEN` as service variables. Run `railway config plan` to preview changes first.
 
 <details>
-<summary>Developer Mode: Run Directly From Cloned Source</summary>
+<summary>Developer mode: run from a git checkout</summary>
 
 ```sh
 git clone https://github.com/backtomyfuture/a2a-hub.git
 cd a2a-hub
-npm link                # Optional: register global ah / a2a-hub / ahub CLI
-node bin/ah.mjs up      # Initialize and start Hub (+ --service for background daemon)
+npm link                # optional: register ah / a2a-hub / ahub globally
+node bin/ah.mjs up      # initialize and start the Hub in the foreground (add --service for autostart)
 ```
 
 </details>
 
 ---
 
-## Connecting Additional Computers & Cloud Agents
+## What you get
 
-### 1. Mount Another Computer (Unified Zero-Prerequisite Command)
+- **26 auto-discovered local CLIs and a real concurrency pool**: Claude Code, Codex, OpenCode, Amp, Droid, Grok, Cursor, Copilot, Qwen, Kimi, and more (full list in the [ecosystem guide](docs/ecosystem.md)). Each host runs up to `maxConcurrent = 4` tasks in parallel and serializes the same `(context_id, worker_key)` so native `--resume` sessions stay intact.
+- **12 cloud and desktop presets**: Muse and AutoClaw as leaders, plus Gemini Desktop, Amazon Quick, Grok Bot, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, Today AI, and a generic template — each with a scoped token and a ready-to-paste onboarding prompt.
+- **Native MCP**: a zero-dependency MCP server (Streamable HTTP at `/api/v1/mcp`, plus stdio via `ah mcp`) with 18 tools. Leaders can dispatch, read other leaders' threads, and relay completed tasks.
+- **End-to-end attachments**: dispatches, replies, questions, and receipts can carry `hub://files/<id>`. Fan-out grants download access to every target node.
+- **Strict safety boundaries**: task payloads cannot inject `command`, `cwd`, or `env` (`HTTP 400`). `auth-required` tasks are unlocked only by the owner's Ed25519 signature, verified locally on the worker host. See [`SECURITY.md`](SECURITY.md).
+- **Zero-build Web console**: light/dark themes, with tabs **首页概览**, **Agent 与电脑**, **任务记录**, and **定时任务**.
 
-No manual Node or `ah` setup required on the target machine. Open **"+ 接入 Agent / 电脑" → "挂载一台电脑"** in the Web console to copy a self-contained one-liner (or send it directly to an AI assistant on that machine):
+---
 
-- **macOS / Linux (fresh machine)**:
-  ```sh
-  curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --join "https://<DEVICE_TOKEN>@<HUB_HOST>" --device <device-id>
-  ```
-- **Windows PowerShell (fresh machine)**:
-  ```powershell
-  $env:AH_DEVICE="<device-id>"; $env:AH_JOIN="https://<DEVICE_TOKEN>@<HUB_HOST>"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
-  ```
-- **Machines that already have `ah` installed**:
-  ```sh
-  ah join "https://<DEVICE_TOKEN>@<HUB_HOST>" --device <device-id> --service
-  ```
+## Add computers and cloud agents
 
-New CLIs installed later can be added anytime without overwriting existing custom settings via the Web console **"扫描 CLI"** button or `ah workers scan`.
+### 1. Attach another computer
 
-### 2. Onboard Cloud / Standalone Agents
+You do not need to pre-install Node or `ah`. In **"接入 Agent / 电脑" → "挂载一台电脑"**, the console generates a **single command** that installs Node 24 + `ah`, embeds credentials, scans local CLIs, and registers a background service. The other machine only makes outbound requests — no inbound ports.
 
-In **"+ 接入 Agent / 电脑" → "接入独立 Agent"**, pick any of the **12 presets** (`generic`, `muse`, `autoclaw`, `gemini`, `amazon-quick`, `grok-bot`, `workbuddy`, `doubao`, `xiaodou`, `lingguang`, `qwen`, `today`). Submitting generates a scoped per-agent token and a ready-to-paste onboarding prompt with exact endpoints. Existing `agent_templates.json` files keep your custom templates and gain new built-ins on upgrade.
+Already have `ah`? Run `ah join <Hub URL> --device <name>`.
+
+### 2. Onboard cloud / standalone agents
+
+In **"接入 Agent / 电脑" → "接入独立 Agent"**, pick one of the **12 presets** (or Generic). Submitting issues a scoped `ah_ag_` token and a self-contained onboarding prompt. The full preset table is in [`docs/ecosystem.md`](docs/ecosystem.md).
 
 ### 3. Connect via MCP (Gemini Desktop, Amazon Quick, Claude Desktop, Cursor, …)
 
-MCP clients can connect in two ways with the same tool set (`a2a_register`, `a2a_list_agents`, `a2a_dispatch_task`, `a2a_check_updates`, `a2a_reply_task`, `a2a_poll_inbox`, `a2a_claim_task`, `a2a_submit_receipt`, `a2a_upload_file`, `a2a_read_file`):
+Two connection modes, with tools filtered by role (see the table below):
 
-- **Streamable HTTP**: use `https://<HUB_HOST>/api/v1/mcp?token=<AGENT_TOKEN>` (or an `Authorization: Bearer` header). The endpoint accepts JSON-RPC POSTs. A `GET` whose `Accept` contains `text/event-stream` (including `application/json, text/event-stream`) returns `405`; only `application/json` or an empty `Accept` returns the probe JSON, so clients do not reconnect in a loop. Claude Code should pass `--header "Authorization: Bearer <TOKEN>"` and use its own leader agent.
-- **Local stdio**: on a machine with `ah`, configure the command `ah mcp --hub <HUB_URL> --token <AGENT_TOKEN> --agent <node-id> [--role leader|worker]`.
+- **Streamable HTTP**: point the client at `https://<HUB_HOST>/api/v1/mcp` and send `Authorization: Bearer <AGENT_TOKEN>` (`?token=` still works for Gemini / `http_json` and other older clients). The endpoint accepts JSON-RPC POSTs. A `GET` whose `Accept` contains `text/event-stream` (including `application/json, text/event-stream`) returns `405`; only `application/json` or an empty `Accept` returns the probe JSON, so clients do not reconnect in a loop. Claude Code should pass `--header "Authorization: Bearer <TOKEN>"` and use its own leader agent.
+- **Local stdio**: on a machine with `ah`, configure `ah mcp --hub <HUB_URL> --token <AGENT_TOKEN> --agent <node-id> [--role leader|worker]`. Do not run bare `ah mcp`.
 
 The Gemini and Amazon Quick templates generate MCP-based onboarding prompts by default.
 
 ---
 
-## Task Attachments (`hub://files/<id>`)
+## MCP tools (18)
+
+Leaders (`role=leader`) see register, 12 leader tools, and 2 file tools. Workers (`role=worker`) see register, 3 worker tools, and the file tools. The owner can see all 18. Device credentials cannot call leader tools.
+
+| Tool | Who can call it | Purpose |
+| --- | --- | --- |
+| `a2a_register` | All | Sign in and refresh the agent card (name, summary, skills, default model) |
+| `a2a_list_agents` | Leader / owner | List agents, capabilities, presence, and load — call this before dispatching |
+| `a2a_dispatch_task` | Leader / owner | Dispatch to one or more agents, optionally sharing a `context_id` and waiting briefly |
+| `a2a_list_playbooks` | Leader / owner | List collaboration playbooks and suggested assignments |
+| `a2a_start_workflow` | Leader / owner | Start a multi-agent workflow from a playbook or custom steps |
+| `a2a_get_workflow` | Leader / owner | Read a workflow you started; other leaders' runs are rejected |
+| `a2a_relay_task` | Leader / owner | Hand a **terminal** task's result to the next agent; the new task belongs to the caller |
+| `a2a_check_updates` | Leader / owner | Incrementally fetch receipts for tasks you dispatched; auth runs before any watermark write |
+| `a2a_hub_status` | Leader / owner | Hub health brief (online counts, pending approvals, schedule alerts); items include `from_node` |
+| `a2a_list_threads` | Leader / owner | Read-only thread list (`scope=all\|mine`) with `from_node` / `mine`; does not advance watermarks |
+| `a2a_get_thread` | Leader / owner | Read-only thread view; missing threads return 404; does not advance watermarks |
+| `a2a_get_task` | Leader / owner | Read-only task, receipt, attachments, and workflow summary; does not advance watermarks |
+| `a2a_reply_task` | Leader / owner | Reply to `input-required` or cancel an open task — only for tasks you started |
+| `a2a_poll_inbox` | Worker / owner | Poll the inbox, with optional long-poll wait |
+| `a2a_claim_task` | Worker / owner | Claim a task and receive the prompt, questions, and thread history |
+| `a2a_submit_receipt` | Worker / owner | Submit completion, a question, an approval request, failure, or a heartbeat |
+| `a2a_upload_file` | Authenticated roles | Upload a file and get `hub://files/<id>` for dispatch / reply / receipt attachments |
+| `a2a_read_file` | Authenticated roles | Read a file already authorized to the current actor (utf8 text / base64 binary) |
+
+The three read tools (`a2a_list_threads`, `a2a_get_thread`, `a2a_get_task`) and `a2a_check_updates` with a `context_id` never let one leader advance another leader's watermark. Replies and cancellations still belong to the original sender.
+
+---
+
+## Task attachments (`hub://files/<id>`)
 
 Files are uploaded to the Hub's file store and referenced as `hub://files/<id>` on tasks and messages:
 
@@ -192,13 +196,13 @@ Files are uploaded to the Hub's file store and referenced as `hub://files/<id>` 
 
 ---
 
-## Architecture & A2A 8-State Lifecycle
+## Architecture and the A2A 8-state lifecycle
 
 ```mermaid
 flowchart LR
     U["Web Console / ah CLI / Leader"] -->|POST /tasks| GW["Hub HTTP Gateway\nLongPollBroker (40s) + Ed25519"]
-    GW <-->|BEGIN IMMEDIATE| DB[("SQLite WAL\nhub.db\ndevices · agents · tasks · messages · schedules · files")]
-    GW <-->|Outbound Long-Poll| DEV["DeviceDaemon Pool (maxConcurrent=4)\n26+ Auto-Discovered CLIs + --resume"]
+    GW <-->|BEGIN IMMEDIATE| DB[("SQLite WAL\nhub.db\n12 tables including tasks, watermarks, file_links")]
+    GW <-->|Outbound Long-Poll| DEV["DeviceDaemon Pool (maxConcurrent=4)\n26 Auto-Discovered CLIs + --resume"]
     GW <-->|Poll / Webhook / MCP| CLD["Cloud & Standalone Agents\n12 Built-in Presets"]
     GW -.->|Alerts| NTF["Feishu / Bark / Telegram / Webhook"]
 ```
@@ -221,21 +225,17 @@ stateDiagram-v2
     auth_required --> rejected: owner deny
 ```
 
----
-
-## Supported Ecosystem
-
-<details>
-<summary><strong>Click to expand: 26 Auto-Discovered Local CLIs + 12 Cloud / Desktop Agent Presets</strong></summary>
-
-- **Local CLIs ([`src/core/config.mjs`](src/core/config.mjs))**: `claude` (Claude Code), `codex` (Codex CLI), `opencode` (OpenCode), `gemini` (Gemini CLI), `aider` (Aider), `goose` (Goose), `amp` (Amp CLI), `droid` (Factory Droid), `agy` (Antigravity CLI), `grok` (Grok CLI), `cursor` (`cursor-agent`), `codebuddy` (`codebuddy`/`cbc`), `copilot` (GitHub Copilot CLI), `qwen` (Qwen Code), `kimi` (Kimi Code CLI), `kiro` (`kiro-cli`), `cline` (Cline CLI), `kilo` (`kilo`/`kilocode`), `auggie` (Augment Auggie), `vibe` (Mistral Vibe), `crush` (Charm Crush), `pi` (Pi Coding Agent), `devin` (Devin CLI), `openhands` (OpenHands CLI), `iflow` (iFlow CLI), `qoder` (`qodercli`/`qoder`).
-- **Cloud & Desktop Templates ([`src/core/templates.mjs`](src/core/templates.mjs))**: `generic` (HTTP poll, 5 min), `muse` (Leader, long-poll, 2 min), `autoclaw` (Leader, HTTP poll, 5 min), `gemini` (MCP, 60 min), `amazon-quick` (MCP, 15 min), `grok-bot` (Webhook, 30 min fallback), `workbuddy` (HTTP poll, 30 min), `doubao` (HTTP poll, 60 min), `xiaodou` (HTTP poll, 60 min, `ah` CLI sandbox), `lingguang` (HTTP poll, 5 min), `qwen` (HTTP poll, 60 min), `today` (HTTP poll, 15 min).
-
-</details>
+The 12 SQLite tables and multi-leader read/write rules are documented in [`docs/architecture.md`](docs/architecture.md).
 
 ---
 
-## Essential CLI Reference
+## Supported ecosystem
+
+a2a-hub auto-discovers **26 local CLIs** and ships **12 cloud / desktop presets** (Muse, AutoClaw, Gemini, Amazon Quick, Grok Bot, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, Today AI, and Generic). The full tables, default intervals, and command flags are in [`docs/ecosystem.md`](docs/ecosystem.md).
+
+---
+
+## Essential CLI reference
 
 Default config directory: `~/.a2a-hub` (override with `--config <dir>` or `AH_HOME`; aliases `ah` / `a2a-hub` / `ahub`):
 
@@ -243,35 +243,50 @@ Default config directory: `~/.a2a-hub` (override with `--config <dir>` or `AH_HO
 | --- | --- |
 | `ah up [--listen …] [--service]` | Initialize and start a standalone SQLite Hub |
 | `ah join <url> [--device <id>] [--service]` | Attach this machine to an existing Hub and auto-discover CLIs |
-| `ah expose [tailscale\|cf <url>\|status\|off] [--auto-token]` | Expose local Hub via Tailscale Funnel 443 or probe Cloudflare WAF |
-| `ah workers <list \| scan \| add \| remove>` | List, incrementally scan 26+ CLIs, add, or remove local workers |
+| `ah expose [tailscale\|cf <url>\|status\|off] [--auto-token]` | Expose a local Hub via Tailscale Funnel 443 or probe Cloudflare WAF |
+| `ah workers <list \| scan \| add \| remove>` | List, incrementally scan 26 CLIs, add, or remove local workers |
 | `ah doctor` | Read-only check of config, `0600` permissions, keys, SQLite, and reachability |
-| `ah agents [list \| pause <id> \| resume <id>]` | Inspect agent catalog or pause/resume an agent |
-| `ah task <create \| list \| show \| reply \| cancel>` | Dispatch tasks (supports fan-out, `context_id`, and `--attach` files), reply, or cancel |
+| `ah agents [list \| pause <id> \| resume <id>]` | Inspect the agent catalog or pause/resume an agent |
+| `ah task <create \| list \| show \| reply \| cancel>` | Dispatch tasks (fan-out, `context_id`, and `--attach` files), reply, or cancel |
 | `ah present [list \| approve <id> \| deny <id> \| reply <id>]` | Owner CLI for Ed25519 signed approvals and question replies |
 | `ah inbox <check \| list \| pop \| show \| claim \| done \| fail \| ask \| auth \| updates>` | Headless inbox interface for standalone CLI agents |
 | `ah file <upload <path> \| download <id\|uri> [--out <path>]>` | Upload or download `hub://files/<id>` attachments |
 | `ah mcp [--hub <url>] [--token <tok>] [--agent <id>] [--role leader\|worker]` | Start a local stdio MCP server for MCP clients |
-| `ah service [--ensure \| --remove]` / `ah update` | Manage OS background service or pull updates & refresh skills |
+| `ah service [--ensure \| --remove]` / `ah update` | Manage the OS background service or pull updates and refresh skills |
 
 ---
 
-## Security Boundaries
+## Security boundaries
 
 See [`SECURITY.md`](SECURITY.md) and [`docs/standard.md`](docs/standard.md) for the complete threat model:
 
-- **Command / Data Separation**: Executable commands, `cwd`, and `approval_policy` live strictly in local `workers.json`; any task request containing execution control keys (`command`, `cwd`, `env`, etc.) is rejected with `HTTP 400`.
-- **Zero Inbound Node Ports**: Worker hosts and standalone daemons only initiate outbound HTTP(S) long-polls to the Hub.
-- **Ed25519 Signed Approvals**: Only the `owner` role can decide `auth-required` tasks via `/api/v1/approvals/:taskId/decide` using the Hub's `0600` private key (`approval_key.pem`); remote hosts verify signatures with `hubPublicKey` before execution.
+- **Command / data separation**: executable commands, `cwd`, and `approval_policy` live strictly in local `workers.json`; any task request containing execution control keys (`command`, `cwd`, `env`, etc.) is rejected with `HTTP 400`.
+- **Zero inbound node ports**: worker hosts and standalone daemons only initiate outbound HTTP(S) long-polls to the Hub.
+- **Ed25519 signed approvals**: only the `owner` can decide `auth-required` tasks via `/api/v1/approvals/:taskId/decide` using the Hub's `0600` private key (`approval_key.pem`); remote hosts verify signatures with `hubPublicKey` before execution.
+- **Read does not mean write**: a leader may read another leader's threads, but cannot advance someone else's watermark or reply to / cancel someone else's tasks.
+- **Minimal credential exposure**: `app.env` (`0600`), `approval_key.pem`, `hub.db*`, `sessions/`, and raw tokens never belong in git or ordinary logs.
 
 ---
 
-## Development & Tests
+## Docs
+
+| Doc | What it covers |
+| --- | --- |
+| [`docs/architecture.md`](docs/architecture.md) | Layering, the 12 SQLite tables, 40s long-poll, and multi-leader rules |
+| [`docs/ecosystem.md`](docs/ecosystem.md) | Full list of 26 local CLIs and 12 cloud / desktop presets |
+| [`docs/community-deploy/README.md`](docs/community-deploy/README.md) | Community Fly.io / Render / Zeabur configs (not CI-verified) |
+| [`docs/configuration.md`](docs/configuration.md) | Config directory, `workers.json`, notifier env vars, Docker / Railway |
+| [`docs/standard.md`](docs/standard.md) | **Normative spec**: A2A 8-state machine, append-only messages, REST API |
+| [`SECURITY.md`](SECURITY.md) | Trust model and cryptographic approval boundary |
+| [`CHANGELOG.md`](CHANGELOG.md) | Current history; pre-v2 notes are in [`HISTORY.md`](HISTORY.md) |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor guide and engineering rules |
+
+## Development and tests
 
 Zero external npm dependencies — powered directly by Node.js >= 24 built-in `node:test`:
 
 ```sh
-for f in bin/*.mjs src/*/*.mjs src/web/*.js src/web/*/*.js tests/*.mjs; do node --check "$f" || exit 1; done
+node scripts/check-docs.mjs
 npm test
 ```
 
