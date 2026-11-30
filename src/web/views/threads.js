@@ -21,6 +21,7 @@ import {
   stateTone,
   workflowStatusLabel,
   workflowStatusTone,
+  uploadFilesToAttachments,
 } from "../utils.js";
 
 let loadingContextId = "";
@@ -563,12 +564,10 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = []) {
 
           <div class="msg-timeline">
             ${(t.messages || [])
+              .filter((m) => m.kind !== "status")
               .map((m, mIdx) => {
                 const actorName = actorDisplayName(m.from_node, agentMap);
                 const kindLabel = messageKindLabel(m.kind);
-                if (m.kind === "status" && m.body === "claimed") {
-                  return `<div class="msg-status-line"><span>${escapeHtml(actorName)} 已接单开始执行</span><span>${formatDateTime(m.created_at)}</span></div>`;
-                }
                 const cls =
                   m.kind === "receipt"
                     ? "is-receipt"
@@ -597,11 +596,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = []) {
                             ? `<button type="button" class="msg-head-btn" data-toggle-msg-raw="${escapeHtml(msgKey)}" title="切换排版与纯文本">${showRaw ? "排版" : "原文"}</button>`
                             : ""
                         }
-                        ${
-                          m.kind !== "status"
-                            ? `<button type="button" class="msg-head-btn" data-copy-msg="${escapeHtml(msgKey)}" title="复制正文">复制</button>`
-                            : ""
-                        }
+                        <button type="button" class="msg-head-btn" data-copy-msg="${escapeHtml(msgKey)}" title="复制正文">复制</button>
                         <span>${formatDateTime(m.created_at)}</span>
                       </span>
                     </div>
@@ -866,18 +861,7 @@ function bindThreadActions(container, refreshFn) {
         return;
       }
       try {
-        const uploaded = [];
-        for (const f of files) {
-          const up = await api.uploadFile(f, { taskId: id });
-          uploaded.push({
-            id: up.file.id,
-            uri: up.file.uri,
-            name: up.file.name,
-            mime: up.file.mime,
-            size: up.file.size,
-            sha256: up.file.sha256,
-          });
-        }
+        const uploaded = await uploadFilesToAttachments(files, { taskId: id });
         await api.replyTask(id, text, uploaded);
         replyPendingFiles.delete(id);
         showToast("已发送回复");

@@ -2,7 +2,6 @@
 // 检查配置完整性、密钥文件权限、SQLite 数据库与 Hub 连通性，绝不修改任何状态。
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import {
   BROWSER_USER_AGENT,
@@ -13,6 +12,7 @@ import {
   readLiveHubUrl,
 } from "../core/config.mjs";
 import { isHubPublicKey, readHubPublicKey } from "../core/approval-sign.mjs";
+import { readDaemonLockState } from "../core/daemon-lock.mjs";
 
 function isMode0600(filePath) {
   try {
@@ -21,34 +21,6 @@ function isMode0600(filePath) {
     return (mode & 0o077) === 0;
   } catch {
     return true;
-  }
-}
-
-function inspectDaemonLock(configDir) {
-  const lockPath = path.join(configDir, "daemon.lock");
-  if (!fs.existsSync(lockPath)) {
-    return { status: "missing", pid: null, lockPath };
-  }
-  let mtimeMs = 0;
-  let pid = null;
-  try {
-    mtimeMs = fs.statSync(lockPath).mtimeMs;
-    const n = Number(fs.readFileSync(lockPath, "utf8").trim());
-    if (Number.isSafeInteger(n) && n > 0) pid = n;
-  } catch {
-    return { status: "stale", pid: null, lockPath };
-  }
-  if (!pid) return { status: "stale", pid: null, lockPath };
-  const bootTimeMs = Date.now() - os.uptime() * 1000;
-  if (mtimeMs > 0 && mtimeMs < bootTimeMs - 5000) {
-    return { status: "stale", pid, lockPath };
-  }
-  try {
-    process.kill(pid, 0);
-    return { status: "running", pid, lockPath };
-  } catch (err) {
-    if (err?.code === "EPERM") return { status: "running", pid, lockPath };
-    return { status: "stale", pid, lockPath };
   }
 }
 
@@ -105,7 +77,7 @@ export async function runDoctor({ configDir, fetchFn = globalThis.fetch, io = co
     push("OK", `workers.json 共配置 ${workers.length} 个本地 Agent（启用 ${enabledCount} 个）`);
   }
 
-  const lockState = inspectDaemonLock(configDir);
+  const lockState = readDaemonLockState(configDir);
   if (lockState.status === "running") {
     push("OK", `本地守护进程运行中 (pid=${lockState.pid})`);
   } else if (lockState.status === "stale") {

@@ -20,13 +20,26 @@ export function sanitizeAlertDetail(raw, maxLen = 160) {
 }
 
 export class ExternalNotifier {
-  constructor(env = {}, { fetchFn = globalThis.fetch, hubUrlResolver = null, approvalLinkResolver = null } = {}) {
+  constructor(env = {}, { fetchFn = globalThis.fetch, hubUrlResolver = null, approvalLinkResolver = null, logger = console } = {}) {
     this.env = env;
     this.fetchFn = fetchFn;
     this.hubUrlResolver = hubUrlResolver;
     // (event) => 一次性审批链接 URL 或空串；未开启审批链接时返回空串
     this.approvalLinkResolver = approvalLinkResolver;
+    this.logger = logger;
     this._dedupe = new Map();
+  }
+
+  _dispatchAlert(opts) {
+    void this.sendAlert(opts)
+      .then((res) => {
+        if (res && Number(res.total || 0) > 0 && !res.ok) {
+          this.logger?.warn?.(`[notifier] 告警推送全部通道失败 (${opts.title || opts.event?.type || "alert"})`);
+        }
+      })
+      .catch((err) => {
+        this.logger?.warn?.(`[notifier] 告警推送异常 (${opts.title || opts.event?.type || "alert"}): ${err?.message || err}`);
+      });
   }
 
   updateEnv(nextEnv = {}) {
@@ -80,6 +93,8 @@ export class ExternalNotifier {
           msg_type: "text",
           content: { text: `【${title}】\n${fullText}` },
         }));
+      } else {
+        this.logger?.warn?.(`[notifier] 已跳过非法 AH_FEISHU_WEBHOOK: ${v.error || "invalid_url"}`);
       }
     }
 
@@ -94,6 +109,8 @@ export class ExternalNotifier {
           body: fullText,
           ...(tapUrl ? { url: tapUrl } : {}),
         }));
+      } else {
+        this.logger?.warn?.(`[notifier] 已跳过非法 AH_BARK_URL: ${v.error || "invalid_url"}`);
       }
     }
 
@@ -117,6 +134,8 @@ export class ExternalNotifier {
           event,
           timestamp: Date.now(),
         }));
+      } else {
+        this.logger?.warn?.(`[notifier] 已跳过非法 AH_NOTIFY_WEBHOOK: ${v.error || "invalid_url"}`);
       }
     }
 
@@ -158,7 +177,7 @@ export class ExternalNotifier {
       const title = "a2a-hub · 定时任务超时未报";
       const detail = sanitizeAlertDetail(event.reason || "超过预期调度窗口仍未打卡或执行", 160);
       const body = `Agent: ${event.agentName || event.agentId || "-"}\n定时: ${event.scheduleName || event.scheduleId || "-"}\n详情: ${detail}`;
-      void this.sendAlert({ title, body, link: base ? `${base}/` : "", event }).catch(() => {});
+      this._dispatchAlert({ title, body, link: base ? `${base}/` : "", event });
       return;
     }
     if (event.type === "schedule.failed") {
@@ -168,7 +187,7 @@ export class ExternalNotifier {
       const title = "a2a-hub · 定时任务派发失败";
       const detail = sanitizeAlertDetail(event.reason || event.error || "定时派发异常", 160);
       const body = `Agent: ${event.agentName || event.agentId || "-"}\n定时: ${event.scheduleName || event.scheduleId || "-"}\n详情: ${detail}`;
-      void this.sendAlert({ title, body, link: base ? `${base}/` : "", event }).catch(() => {});
+      this._dispatchAlert({ title, body, link: base ? `${base}/` : "", event });
       return;
     }
     if (event.type === "workflow.confirm_required") {
@@ -178,7 +197,7 @@ export class ExternalNotifier {
       const detail = sanitizeAlertDetail(event.summary || `第 ${(event.stepIndex ?? 0) + 1} 步已完成，等待确认进入下一步`, 160);
       const body = `协作: ${event.title || event.runId || "-"}\n步骤: ${event.stepName || `第 ${(event.stepIndex ?? 0) + 1} 步`}\n详情: ${detail}`;
       const link = this._deepLink(event);
-      void this.sendAlert({ title, body, link, event }).catch(() => {});
+      this._dispatchAlert({ title, body, link, event });
       return;
     }
     if (event.type === "workflow.paused_error") {
@@ -188,7 +207,7 @@ export class ExternalNotifier {
       const detail = sanitizeAlertDetail(event.error || "某一步执行失败", 160);
       const body = `协作: ${event.title || event.runId || "-"}\n步骤: ${event.stepName || `第 ${(event.stepIndex ?? 0) + 1} 步`}\n原因: ${detail}`;
       const link = this._deepLink(event);
-      void this.sendAlert({ title, body, link, event }).catch(() => {});
+      this._dispatchAlert({ title, body, link, event });
       return;
     }
     if (event.type === "workflow.completed") {
@@ -200,7 +219,36 @@ export class ExternalNotifier {
       const detail = sanitizeAlertDetail(event.summary || event.title || event.runId, 160);
       const body = `协作: ${event.title || event.runId || "-"}\n结论: ${detail}`;
       const link = this._deepLink(event);
-      void this.sendAlert({ title, body, link, event }).catch(() => {});
+      this._dispatchAlert({ title, body, link, event });
+      return;
+    }
+    if (event.type === "device.offline") {
+      const dedupeKey = `device.offline:${event.deviceId || ""}`;
+      if (!this._remember(dedupeKey, 300_000)) return;
+      const base = typeof this.hubUrlResolver === "function" ? String(this.hubUrlResolver() || "").replace(/\/+$/, "") : "";
+      const title = "a2a-hub · 电脑设备失联";
+      const detail = sanitizeAlertDetail(event.reason || "设备已长时间未上报心跳", 160);
+      const body = `设备: ${event.deviceName || event.deviceId || "-"}\n详情: ${detail}`;
+      this._dispatchAlert({ title, body, link: base ? `${base}/` : "", event });
+      return;
+    }
+    if (event.type === "agent.offline") {
+      const dedupeKey = `agent.offline:${event.agentId || ""}`;
+      if (!this._remember(dedupeKey, 300_000)) return;
+      const base = typeof this.hubUrlResolver === "function" ? String(this.hubUrlResolver() || "").replace(/\/+$/, "") : "";
+      const title = "a2a-hub · 主控 Leader 失联";
+      const detail = sanitizeAlertDetail(event.reason || "Leader 长时间未巡检", 160);
+      const body = `Agent: ${event.agentName || event.agentId || "-"}\n详情: ${detail}`;
+      this._dispatchAlert({ title, body, link: base ? `${base}/` : "", event });
+      return;
+    }
+    if (event.type === "task.orphan_submitted") {
+      const dedupeKey = `task.orphan_submitted:${event.agentId || ""}:${event.taskId || ""}`;
+      if (!this._remember(dedupeKey, 300_000)) return;
+      const title = "a2a-hub · 任务排队超时未认领";
+      const detail = sanitizeAlertDetail(event.reason || "任务长时间未被目标节点认领", 160);
+      const body = `Agent: ${event.agentId || "-"}\n任务: ${event.title || event.taskId || "-"}\n详情: ${detail}`;
+      this._dispatchAlert({ title, body, link: this._deepLink(event), event });
       return;
     }
     if (!event.taskId) return;
@@ -229,6 +277,6 @@ export class ExternalNotifier {
         approvalUrl = String(this.approvalLinkResolver(event) || "");
       } catch {}
     }
-    void this.sendAlert({ title, body, link, approvalUrl, event }).catch(() => {});
+    this._dispatchAlert({ title, body, link, approvalUrl, event });
   }
 }

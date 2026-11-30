@@ -1,6 +1,7 @@
 import { api } from "../api.js";
 import { setState, store } from "../state.js";
 import { bindBackdropClose, copyText, escapeHtml, showToast } from "../utils.js";
+import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
 
 let modalTab = "agent";
 let selectedTemplateId = "generic";
@@ -105,21 +106,19 @@ export function renderAddModal(root, refreshFn) {
         renderAddModal(root, refreshFn);
       });
     });
-    root.querySelectorAll("[data-agent-connect-mode]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        selectedAgentConnectMode = btn.getAttribute("data-agent-connect-mode") || "http";
-        renderAddModal(root, refreshFn);
+    if (createdResult.kind === "agent") {
+      bindAgentOnboardingEvents(root, {
+        promptText: createdResult.copyText,
+        mcpOnboarding: createdResult.mcpOnboarding,
+        connectMode: selectedAgentConnectMode,
+        mcpTab: selectedMcpConfigTab,
+        onChange: ({ connectMode, mcpTab }) => {
+          selectedAgentConnectMode = connectMode;
+          selectedMcpConfigTab = mcpTab;
+          renderAddModal(root, refreshFn);
+        },
       });
-    });
-    root.querySelectorAll("[data-mcp-cfg-tab]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        selectedMcpConfigTab = btn.getAttribute("data-mcp-cfg-tab") || "http_json";
-        renderAddModal(root, refreshFn);
-      });
-    });
-    root.querySelector("#btn-copy-mcp-cfg")?.addEventListener("click", () => {
-      copyText(getMcpConfigSnippet(createdResult.mcpOnboarding, selectedMcpConfigTab), "已复制 MCP 挂载配置");
-    });
+    }
     root.querySelector("#btn-copy-created")?.addEventListener("click", () => {
       const textToCopy =
         createdResult.kind === "agent" && selectedAgentConnectMode === "mcp" && createdResult.mcpOnboarding
@@ -333,7 +332,6 @@ function renderAgentForm(templates, activeTpl) {
         <span>4. 它擅长做什么（用大白话写清楚，方便分派或让总管调用）*</span>
         <textarea name="summary" rows="2" placeholder="一句话说明这个 Agent 负责什么、最擅长哪类事..." required>${escapeHtml(activeTpl.summary_hint || "")}</textarea>
       </label>
-
       <div id="agent-webhook-fields" class="${activeTpl.transport === "webhook" ? "" : "hidden"}" style="display:grid;grid-template-columns:2fr 1fr;gap:10px">
         <label class="field">
           <span>通知接收网址（Webhook URL）*</span>
@@ -347,7 +345,7 @@ function renderAgentForm(templates, activeTpl) {
 
       <details class="adv-details" ${activeTpl.id === "generic" ? "open" : ""}>
         <summary>高级连接设置（英文代号 / 接收方式 / 检查频率）</summary>
-        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:8px">
           <label class="field">
             <span>英文代号（可留空自动生成）</span>
             <input type="text" name="id" value="${escapeHtml(activeTpl.default_id || "")}" placeholder="如 muse-leader" />
@@ -368,7 +366,7 @@ function renderAgentForm(templates, activeTpl) {
       </details>
 
       <div class="row-between" style="padding-top:6px">
-        <span class="muted" style="font-size:12px">创建后立即可以使用，不需要额外审核。</span>
+        <span class="muted" style="font-size:12px">创建后立即可用，把下一步生成的接入说明发给对方即可。</span>
         <button type="submit" class="btn btn-primary">创建并生成接入说明</button>
       </div>
     </form>
@@ -414,35 +412,15 @@ function renderDeviceForm() {
   `;
 }
 
-function getMcpConfigSnippet(mcp, tab) {
-  if (!mcp) return "";
-  if (tab === "npx_json") return mcp.npx_json || "";
-  if (tab === "stdio_json") return mcp.stdio_json || "";
-  if (tab === "gemini_cli") return mcp.cli_commands?.gemini || "";
-  if (tab === "claude_cli") return mcp.cli_commands?.claude || "";
-  return mcp.http_json || "";
-}
-
 function renderResultStep(res) {
   const isDevice = res.kind === "device" && res.joinCommands;
-  const isAgentWithMcp = res.kind === "agent" && res.mcpOnboarding;
-  const isMcpMode = isAgentWithMcp && selectedAgentConnectMode === "mcp";
-  const activeCmd = isDevice
-    ? (res.joinCommands[selectedJoinPlatform] || res.copyText)
-    : isMcpMode
-      ? res.mcpOnboarding.mcp_prompt
-      : res.copyText;
+  const isAgent = res.kind === "agent";
+  const isMcpMode = Boolean(isAgent && res.mcpOnboarding && selectedAgentConnectMode === "mcp");
+  const activeCmd = isDevice ? (res.joinCommands[selectedJoinPlatform] || res.copyText) : res.copyText;
   const platLabels = [
     { id: "unix", label: "Mac / Linux 一键安装接入" },
     { id: "windows", label: "Windows PowerShell" },
     { id: "cli", label: "已有 ah 命令行快捷接入" },
-  ];
-  const mcpTabs = [
-    { id: "http_json", label: "直接链接（推荐 · 免环境）" },
-    { id: "npx_json", label: "npx 免安装" },
-    { id: "stdio_json", label: "本机 ah mcp" },
-    { id: "gemini_cli", label: "Gemini CLI" },
-    { id: "claude_cli", label: "Claude Code" },
   ];
 
   return `
@@ -460,69 +438,36 @@ function renderResultStep(res) {
           : ""
       }
       ${
-        isAgentWithMcp
-          ? `<div class="filter-bar">
-              <button type="button" class="filter-chip ${selectedAgentConnectMode === "http" ? "active" : ""}" data-agent-connect-mode="http">
-                🌐 方式 A：发一段接入说明（最通用${res.mcpOnboarding.preferred_connect === "http" ? " · 推荐" : ""}）
-              </button>
-              <button type="button" class="filter-chip ${selectedAgentConnectMode === "mcp" ? "active" : ""}" data-agent-connect-mode="mcp">
-                🔌 方式 B：MCP 插件直连（桌面端免授权弹窗${res.mcpOnboarding.preferred_connect === "mcp" ? " · 推荐" : ""}）
-              </button>
-            </div>`
-          : ""
+        isAgent
+          ? renderAgentOnboardingSection({
+              promptText: res.copyText,
+              mcpOnboarding: res.mcpOnboarding,
+              connectMode: selectedAgentConnectMode,
+              mcpTab: selectedMcpConfigTab,
+            })
+          : `
+            ${
+              isDevice
+                ? `<div class="filter-bar">
+                    ${platLabels
+                      .map(
+                        (p) => `<button type="button" class="filter-chip ${selectedJoinPlatform === p.id ? "active" : ""}" data-join-plat="${p.id}">${p.label}</button>`
+                      )
+                      .join("")}
+                  </div>`
+                : ""
+            }
+            <div class="field">
+              <span>请在要接入的电脑终端运行下面命令（也可以让该电脑上的 AI 助手帮你执行）：</span>
+              <div class="code-box" data-created-command-box>${escapeHtml(activeCmd)}</div>
+              ${
+                isDevice && selectedJoinPlatform !== "cli"
+                  ? `<span class="muted" style="font-size:11px">全自动接入：会自动配置运行环境、扫描电脑上安装的 AI 工具，并设置开机自启。</span>`
+                  : ""
+              }
+            </div>
+          `
       }
-      ${
-        isMcpMode
-          ? `<div class="card stack-sm" style="padding:12px;background:var(--bg)">
-              <div class="row-between">
-                <span style="font-weight:600;font-size:12px">第 1 步：把配置添加到对方客户端的 MCP 设置里</span>
-                <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-mcp-cfg">复制配置</button>
-              </div>
-              <div class="filter-bar">
-                ${mcpTabs
-                  .map(
-                    (t) => `
-                  <button type="button" class="filter-chip ${selectedMcpConfigTab === t.id ? "active" : ""}" data-mcp-cfg-tab="${t.id}">
-                    ${escapeHtml(t.label)}
-                  </button>
-                `
-                  )
-                  .join("")}
-              </div>
-              <div class="code-box" style="max-height:150px">${escapeHtml(getMcpConfigSnippet(res.mcpOnboarding, selectedMcpConfigTab))}</div>
-            </div>`
-          : ""
-      }
-      ${
-        isDevice
-          ? `<div class="filter-bar">
-              ${platLabels
-                .map(
-                  (p) => `
-                <button type="button" class="filter-chip ${selectedJoinPlatform === p.id ? "active" : ""}" data-join-plat="${p.id}">
-                  ${p.label}
-                </button>
-              `
-                )
-                .join("")}
-            </div>`
-          : ""
-      }
-      <div class="field">
-        <span>${
-          isMcpMode
-            ? "第 2 步：把下面激活说明发给这个 Agent，即可开始接活："
-            : res.kind === "agent"
-              ? "请把下面整段接入说明发给这个 Agent："
-              : "请在要接入的电脑终端运行下面命令（也可以让该电脑上的 AI 助手帮你执行）："
-        }</span>
-        <div class="code-box" id="created-command-box">${escapeHtml(activeCmd)}</div>
-        ${
-          isDevice && selectedJoinPlatform !== "cli"
-            ? `<span class="muted" style="font-size:11px">全自动接入：会自动配置运行环境、扫描电脑上安装的 AI 工具，并设置开机自启。</span>`
-            : ""
-        }
-      </div>
       <div class="row-between">
         <button type="button" class="btn btn-primary" id="btn-copy-created">${escapeHtml(isMcpMode ? "复制激活说明" : res.copyLabel)}</button>
         <button type="button" class="btn btn-secondary" id="btn-finish-add">完成</button>

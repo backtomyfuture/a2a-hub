@@ -145,11 +145,15 @@ export class GatewayClient {
     return this.get(`/api/v1/agents/${encodeURIComponent(agentId)}/inbox`);
   }
 
-  getAgentUpdates(agentId, { since = null, advance = false } = {}) {
+  getAgentUpdates(agentId, { since = null, ack = null, advance = false, full = false, includeWorking = false } = {}) {
     const qs = new URLSearchParams();
     if (since !== null && since !== undefined && since !== "") qs.set("since", String(since));
+    if (ack !== null && ack !== undefined && ack !== "") qs.set("ack", String(ack));
     if (advance) qs.set("new", "1");
-    return this.get(`/api/v1/agents/${encodeURIComponent(agentId)}/updates?${qs}`);
+    if (full) qs.set("full", "1");
+    if (includeWorking) qs.set("include_working", "1");
+    const q = qs.toString();
+    return this.get(`/api/v1/agents/${encodeURIComponent(agentId)}/updates${q ? `?${q}` : ""}`);
   }
 
   upsertSchedule(agentId, scheduleId, payload = {}) {

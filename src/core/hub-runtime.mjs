@@ -19,6 +19,7 @@ import {
   writeJsonAtomic,
 } from "./config.mjs";
 import { FeishuApprovalChannel } from "./feishu-approval.mjs";
+import { HubHealthMonitor } from "./hub-health.mjs";
 import { ExternalNotifier } from "./notifier.mjs";
 import { ensureBuiltinPlaybooks } from "./playbooks.mjs";
 import { ScheduleService } from "./schedules.mjs";
@@ -88,6 +89,7 @@ export async function startHubRuntime({
   const notifier = new ExternalNotifier(appEnv, {
     hubUrlResolver: resolvePublicUrl,
     approvalLinkResolver: (event) => (approvalLinks.isEnabled() ? approvalLinks.issueForTask(event.taskId)?.url || "" : ""),
+    logger,
   });
   const feishuApproval = new FeishuApprovalChannel({
     store,
@@ -97,6 +99,7 @@ export async function startHubRuntime({
     logger,
   });
   const schedules = new ScheduleService(store, taskService, { envResolver: resolveEnv, logger });
+  const healthMonitor = new HubHealthMonitor({ store, broker, envResolver: resolveEnv });
 
   store.setChangeHook((event) => {
     broker.publish(event);
@@ -140,6 +143,7 @@ export async function startHubRuntime({
     webhooks,
     notifier,
     schedules,
+    healthMonitor,
     approvalLinks,
     feishuApproval,
     approvalPublicKey: publicKey,
@@ -194,13 +198,24 @@ export async function startHubRuntime({
   const staleTimer = setInterval(() => {
     try {
       taskService.reclaimStale();
-    } catch {}
+    } catch (err) {
+      logger?.error?.(`[a2a-hub] reclaimStale failed: ${err?.message || err}`);
+    }
     try {
       taskService.expireApprovals(resolveApprovalSettings(resolveEnv()).timeoutMin);
-    } catch {}
+    } catch (err) {
+      logger?.error?.(`[a2a-hub] expireApprovals failed: ${err?.message || err}`);
+    }
     try {
       workflowService.reconcileRunningRuns();
-    } catch {}
+    } catch (err) {
+      logger?.error?.(`[a2a-hub] workflow reconcile failed: ${err?.message || err}`);
+    }
+    try {
+      healthMonitor.tick();
+    } catch (err) {
+      logger?.error?.(`[a2a-hub] health monitor tick failed: ${err?.message || err}`);
+    }
   }, 60_000);
   if (typeof staleTimer.unref === "function") staleTimer.unref();
 
@@ -266,6 +281,7 @@ export async function startHubRuntime({
     webhooks,
     notifier,
     schedules,
+    healthMonitor,
     approvalLinks,
     feishuApproval,
     server,

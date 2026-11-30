@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import { isDaemonRunning, readDaemonLockState } from "../core/daemon-lock.mjs";
 import { resolveSkillsForHost } from "./setup.mjs";
 
 // git / npm 输出直接透传：npm ci 可能要几分钟，静默会像卡死。
@@ -123,14 +124,9 @@ export function refreshSkill(
 
 // 守护进程还在跑时只提示、不强杀：进程退出是用户的决定，杀掉可能打断在途任务。
 function daemonHint(configDir) {
-  try {
-    const pid = Number(fs.readFileSync(path.join(configDir, "daemon.lock"), "utf8").trim());
-    if (Number.isSafeInteger(pid) && pid > 0) {
-      process.kill(pid, 0);
-      console.log(`  · 守护进程仍在运行（pid ${pid}），新版本要等重启后才生效`);
-    }
-  } catch {
-    /* 没在跑或读不到锁，都不用提示 */
+  const state = readDaemonLockState(configDir);
+  if (state.status === "running" && state.pid) {
+    console.log(`  · 守护进程仍在运行（pid ${state.pid}），新版本要等重启后才生效`);
   }
 }
 
@@ -359,22 +355,6 @@ export async function update(
     hasInstalledServiceFn,
     runServiceFn,
   });
-}
-
-// 读 daemon.lock 判断守护进程是否存活（PID 存在且 process.kill(pid,0) 不抛错，且锁文件不早于开机时间）。
-function isDaemonRunning(configDir) {
-  try {
-    const lockPath = path.join(configDir, "daemon.lock");
-    const st = fs.statSync(lockPath);
-    const bootTimeMs = Date.now() - os.uptime() * 1000;
-    if (st.mtimeMs > 0 && st.mtimeMs < bootTimeMs - 5000) return false;
-    const pid = Number(fs.readFileSync(lockPath, "utf8").trim());
-    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 // 判断本配置目录是否已经安装过后台自启服务（只读探测，不修改任何系统状态）。

@@ -452,6 +452,24 @@ export function bindAttachmentPreview(container) {
   });
 }
 
+export async function uploadFilesToAttachments(files = [], { taskId = "", onProgress = null } = {}) {
+  const uploaded = [];
+  for (let i = 0; i < files.length; i++) {
+    onProgress?.(i + 1, files.length);
+    const up = await api.uploadFile(files[i], taskId ? { taskId } : {});
+    const f = up.file;
+    uploaded.push({
+      id: f.id,
+      uri: f.uri,
+      name: f.name,
+      mime: f.mime,
+      size: f.size,
+      sha256: f.sha256,
+    });
+  }
+  return uploaded;
+}
+
 // 展示排序：Leader 置顶；其余在线 → 连不上 → 已暂停，同组按名称，保证各视图顺序一致
 function presenceRank(item) {
   if (!item.enabled) return 2;

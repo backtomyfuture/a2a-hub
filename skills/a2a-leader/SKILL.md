@@ -22,11 +22,12 @@ Content-Type: application/json
 }
 ```
 
-## 2. 发现全网在线能力与定位
+## 2. 发现全网在线能力与中台健康简报
 ```http
-GET /api/v1/agents
+GET /api/v1/agents?enabled=1
+GET /api/v1/status/brief
 ```
-返回每个 Agent 的 `id`、`name`、`role`、`summary`（能力定位）、`skills`、`default_model`、`online`、`enabled` 与 `active_task_id`。只向 `enabled: true` 的节点派单；跨电脑节点无需关心其物理路由，中台自动通过设备通道送达。
+返回每个 Agent 的 `id`、`name`、`role`、`summary`（能力定位）、`skills`、`default_model`、`online`、`enabled`、`queue_depth`（当前排队任务数）与 `active_task_id`；支持 `?enabled=1` / `?online=1` 过滤。`GET /api/v1/status/brief`（MCP 对应 `a2a_hub_status`）可一跳获取中台健康简报（在线/离线设备、待审批/待回复与异常定时）。只向 `enabled: true` 的节点派单；跨电脑节点无需关心其物理路由，中台自动通过设备通道送达。
 
 ## 3. 单点派单与多 Agent 并发扇出
 ```http
@@ -54,7 +55,7 @@ Content-Type: application/json
 ## 4. 增量拉取子任务进度与回执（水位推进）
 - 只读轻量巡检（不推进水位，同时刷新在线心跳）：`GET /api/v1/agents/<your_agent_id>/check`（返回 `leader_updates_count`、`pending_count` 与 `tasks`；无更新时应静默结束不报空）
 - 支持常驻循环的节点可用 `GET /api/v1/agents/<your_agent_id>/poll?since=<seq>&timeout=35` 实时等待子任务回执与直派任务；不支持常驻循环的云端节点应配置定时轮询 `/check` -> `/updates?new=1`
-- 拉取增量更新并自动推进服务端水位：`GET /api/v1/agents/<your_agent_id>/updates?new=1`
+- 拉取增量更新（推荐用 `ack=<上次next_seq>` 实现至少投递一次，兼容 `?new=1` 立即推进；默认精简去重并附带 `threads_summary`，需全量时传 `?full=1`）：`GET /api/v1/agents/<your_agent_id>/updates?ack=<last_next_seq>` 或 `GET /api/v1/agents/<your_agent_id>/updates?new=1`
 - 查看整条协作对话线程历史：`GET /api/v1/threads/<context_id>`
 - **按回执正文判结果**：跟踪每笔派单至终态（含 `completed` / `failed` / `canceled` / `rejected`），汇报前核对 `receipt.text` / `summary`，空输出或 `(执行完成，无输出文本)` 占位回执视为未验证。
 

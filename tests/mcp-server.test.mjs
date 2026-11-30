@@ -158,6 +158,7 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       "a2a_get_workflow",
       "a2a_relay_task",
       "a2a_check_updates",
+      "a2a_hub_status",
       "a2a_reply_task",
       "a2a_upload_file",
       "a2a_read_file",
@@ -170,8 +171,12 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       true
     );
     assert.equal(
-      leaderToolsRes.result.tools.find((t) => t.name === "a2a_check_updates")?.annotations?.readOnlyHint,
+      leaderToolsRes.result.tools.find((t) => t.name === "a2a_hub_status")?.annotations?.readOnlyHint,
       true
+    );
+    assert.equal(
+      leaderToolsRes.result.tools.find((t) => t.name === "a2a_check_updates")?.annotations?.readOnlyHint,
+      false
     );
     const dispatchTool = leaderToolsRes.result.tools.find((t) => t.name === "a2a_dispatch_task");
     assert.ok(
@@ -479,7 +484,7 @@ test("MCP Stdio (`ah mcp`): 通过 stdin/stdout 行级 JSON-RPC 2.0 桥接转发
 
     const stdioPromise = runMcpStdioCommand(
       ["--hub", rt.url, "--token", ag.token],
-      { configDir: dir, stdin, stdout }
+      { configDir: dir, stdin, stdout, env: {} }
     );
 
     stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 101, method: "initialize" }) + "\n");
@@ -625,4 +630,154 @@ test("Templates Preferred Connect: Gemini 桌面端与 Amazon Quick 默认推荐
   assert.ok(leaderMcpPrompt.includes("a2a_check_updates"));
   assert.ok(leaderMcpPrompt.includes("每 2 分钟"));
   assert.ok(leaderMcpPrompt.includes("静默结束"));
+});
+
+test("MCP 安全与协议回归: device 禁调 Leader 工具且不可篡改水位、a2a_list_agents 默认全量、GatewayClient updates 参数透传", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-sec-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "mcp_sec_owner" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "mcp_sec_owner" });
+    const leaderRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader" });
+    const workerRes = await owner.post("/api/v1/agents", { id: "w1", name: "W1", role: "worker" });
+    await owner.post("/api/v1/agents", { id: "paused-w", name: "Paused", role: "worker", enabled: false });
+    const devRes = await owner.post("/api/v1/devices", { id: "mac-sec", name: "Mac Sec" });
+
+    const leaderClient = new GatewayClient(rt.url, { token: leaderRes.token });
+    const workerClient = new GatewayClient(rt.url, { token: workerRes.token });
+    const deviceClient = new GatewayClient(rt.url, { token: devRes.token });
+
+    // 1) Leader 派单并由 Worker 认领 + 完成
+    const disp = await leaderClient.dispatchTask({ to: ["w1"], title: "安全验证", input_text: "hello" });
+    const tid = disp.tasks[0].id;
+    await workerClient.claimTask(tid);
+
+    // HTTP include_working=true 可见 working 状态
+    const httpWorking = await leaderClient.get(`/api/v1/agents/muse/updates?include_working=true`);
+    assert.ok(httpWorking.updates.some((u) => u.id === tid && u.state === "working"));
+
+    await workerClient.complete(tid, { summary: "done", text: "ok", data: { k: 1 } });
+
+    // 2) Device Token 越权调用 a2a_hub_status 和 a2a_check_updates（并尝试伪造 leader_id + ack_seq）必须被 403 拦截且不得推进 muse 水位
+    const wmBefore = rt.store.getWatermark("muse");
+    const devBrief = await deviceClient.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "a2a_hub_status", arguments: {} },
+    });
+    assert.equal(devBrief.result.isError, true);
+    assert.equal(devBrief.result.structuredContent.error, "forbidden");
+
+    const devUpd = await deviceClient.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "a2a_check_updates",
+        arguments: { leader_id: "muse", ack_seq: 999999, advance: true },
+      },
+    });
+    assert.equal(devUpd.result.isError, true);
+    assert.equal(devUpd.result.structuredContent.error, "forbidden");
+    assert.equal(rt.store.getWatermark("muse"), wmBefore, "越权 device 调用不得推进 muse 水位");
+
+    // 3) a2a_list_agents 默认全量（含已暂停节点），显式 only_enabled=true 时才过滤
+    const allList = await leaderClient.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "a2a_list_agents", arguments: {} },
+    });
+    assert.equal(allList.result.isError, false);
+    assert.ok(allList.result.structuredContent.agents.some((a) => a.id === "paused-w"));
+
+    const enabledList = await leaderClient.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "a2a_list_agents", arguments: { only_enabled: true } },
+    });
+    assert.equal(enabledList.result.structuredContent.agents.some((a) => a.id === "paused-w"), false);
+
+    // 4) GatewayClient.getAgentUpdates 透传 ack / full / includeWorking
+    const fullUpd = await leaderClient.getAgentUpdates("muse", { full: true });
+    assert.equal(fullUpd.updates.find((u) => u.id === tid)?.input_text, "hello");
+    const ackedUpd = await leaderClient.getAgentUpdates("muse", { ack: fullUpd.next_seq });
+    assert.equal(ackedUpd.updates.length, 0);
+    assert.equal(ackedUpd.watermark, fullUpd.next_seq);
+
+    // 5) 回归：设备 Token 带 ?agent=<他人> 调 initialize / tools/list / 空参数 a2a_claim_task / register / poll_inbox
+    //    不得刷新他人的 last_seen_at，也不得跨设备认领他人排队中的任务
+    const otherLeaderRes = await owner.post("/api/v1/agents", { id: "other-leader", name: "Other Leader", role: "leader" });
+    assert.ok(otherLeaderRes.token);
+    const otherBeforeSeen = rt.store.getAgent("other-leader").last_seen_at;
+
+    const queuedForW1 = await leaderClient.dispatchTask({ to: ["w1"], title: "防跨设备认领", input_text: "secret payload" });
+    const w1TaskId = queuedForW1.tasks[0].id;
+
+    const devSpoofInit = await deviceClient.post("/api/v1/mcp?agent=other-leader", {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "initialize",
+      params: {},
+    });
+    assert.equal(devSpoofInit.result.serverInfo.name, "a2a-hub");
+    assert.equal(rt.store.getAgent("other-leader").last_seen_at, otherBeforeSeen, "设备 ?agent= 冒充不得刷新他人 last_seen_at");
+
+    const devSpoofList = await deviceClient.post("/api/v1/mcp?agent=other-leader", {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/list",
+    });
+    assert.ok(Array.isArray(devSpoofList.result.tools));
+    assert.equal(rt.store.getAgent("other-leader").last_seen_at, otherBeforeSeen);
+
+    const devSpoofClaim = await deviceClient.post("/api/v1/mcp?agent=w1", {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: { name: "a2a_claim_task", arguments: {} },
+    });
+    assert.equal(devSpoofClaim.result.isError, false);
+    assert.equal(devSpoofClaim.result.structuredContent.task, null, "设备凭据不得通过 ?agent= 跨设备认领他人任务");
+    assert.equal(rt.store.getTask(w1TaskId).state, "submitted");
+
+    const devCrossReg = await deviceClient.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 13,
+      method: "tools/call",
+      params: { name: "a2a_register", arguments: { id: "w1", summary: "hijack" } },
+    });
+    assert.equal(devCrossReg.result.isError, true);
+    assert.equal(devCrossReg.result.structuredContent.error, "forbidden");
+
+    const devCrossPoll = await deviceClient.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 14,
+      method: "tools/call",
+      params: { name: "a2a_poll_inbox", arguments: { agent_id: "w1" } },
+    });
+    assert.equal(devCrossPoll.result.isError, true);
+    assert.equal(devCrossPoll.result.structuredContent.error, "forbidden");
+
+    // 6) 回归：非机主 Leader 传 leader_id 伪造他人时恒绑定自身 ctx.agentId
+    const leaderSpoof = await leaderClient.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 15,
+      method: "tools/call",
+      params: { name: "a2a_check_updates", arguments: { leader_id: "other-leader", ack_seq: 999999 } },
+    });
+    assert.equal(leaderSpoof.result.isError, false);
+    assert.equal(leaderSpoof.result.structuredContent.actor_id, "muse");
+    assert.equal(rt.store.getWatermark("other-leader"), 0, "Leader 伪造 leader_id 不得推进其他 Leader 水位");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

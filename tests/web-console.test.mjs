@@ -266,7 +266,7 @@ test("Web Console UI & Templates: 主题变量切换规则、控件可读文字�
       dispatchSrc.includes("#dispatch-agent-search") &&
       dispatchSrc.includes("#dispatch-file-input") &&
       dispatchSrc.includes("#dispatch-dropzone") &&
-      dispatchSrc.includes("api.uploadFile")
+      dispatchSrc.includes("uploadFilesToAttachments")
   );
 
   const threadsSrc = fs.readFileSync(path.resolve("src", "web", "views", "threads.js"), "utf8");
@@ -286,16 +286,17 @@ test("Web Console UI & Templates: 主题变量切换规则、控件可读文字�
 
   const addModalSrc = fs.readFileSync(path.resolve("src", "web", "components", "add-modal.js"), "utf8");
   assert.ok(addModalSrc.includes("data-join-plat") && addModalSrc.includes("Windows PowerShell"));
-  const modalHttpIdx = addModalSrc.indexOf('data-agent-connect-mode="http"');
-  const modalMcpIdx = addModalSrc.indexOf('data-agent-connect-mode="mcp"');
-  assert.ok(modalHttpIdx > 0 && modalMcpIdx > modalHttpIdx, "add-modal 应将 HTTP 提示词选项卡排在 MCP 之前");
   assert.ok(addModalSrc.includes('let selectedAgentConnectMode = "http"'));
+  assert.ok(addModalSrc.includes("renderAgentOnboardingSection"));
 
   const agentDrawerSrc = fs.readFileSync(path.resolve("src", "web", "components", "agent-drawer.js"), "utf8");
-  const drawerHttpIdx = agentDrawerSrc.indexOf('data-drawer-connect="http"');
-  const drawerMcpIdx = agentDrawerSrc.indexOf('data-drawer-connect="mcp"');
-  assert.ok(drawerHttpIdx > 0 && drawerMcpIdx > drawerHttpIdx, "agent-drawer 应将 HTTP 提示词选项卡排在 MCP 之前");
   assert.ok(agentDrawerSrc.includes('let drawerConnectMode = "http"'));
+  assert.ok(agentDrawerSrc.includes("renderAgentOnboardingSection"));
+
+  const onboardingBoxSrc = fs.readFileSync(path.resolve("src", "web", "components", "onboarding-box.js"), "utf8");
+  const obHttpIdx = onboardingBoxSrc.indexOf('data-onboarding-connect="http"');
+  const obMcpIdx = onboardingBoxSrc.indexOf('data-onboarding-connect="mcp"');
+  assert.ok(obHttpIdx > 0 && obMcpIdx > obHttpIdx, "共享接入面板应将 HTTP 提示词选项卡排在 MCP 之前");
 
   // 验证 Muse (VM 保活)、WorkBuddy (新沙箱)、豆包、千问、灵光/Manus/Kimi、Grok Bot 与通用三模式的实测专属提示词
   const musePrompt = buildAgentOnboardingPrompt({
