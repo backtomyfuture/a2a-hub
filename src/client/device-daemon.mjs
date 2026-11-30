@@ -9,11 +9,13 @@ import os from "node:os";
 import path from "node:path";
 import {
   clampTimeoutSec,
-  HEARTBEAT_MIN_SEC,
   loadConfigJson,
   loadWorkersJson,
   sanitizeSlug,
+  taskHeartbeatIntervalMs,
+  taskLivenessLeaseSec,
 } from "../core/config.mjs";
+import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import {
   extractLastAuthRequest,
   extractSignedDecisions,
@@ -224,12 +226,19 @@ export class DeviceDaemon {
     const timeoutSec = clampTimeoutSec(worker.timeout_sec || task.timeout_sec);
     const cwd = worker.cwd && fs.existsSync(worker.cwd) ? worker.cwd : os.homedir();
 
-    // 执行期间定时发送心跳续约，避免长耗时任务被 Hub 判为陈旧回收
-    const hbIntervalMs = Math.min(Math.max(HEARTBEAT_MIN_SEC * 1000, 30_000), 120_000);
-    const hbTimer = setInterval(() => {
-      void this.client.heartbeat(task.id, { progress: { stage: "running" }, leaseSec: timeoutSec + 120 }).catch(() => {});
-    }, hbIntervalMs);
+    // 租约只表示守护进程还活着，和任务超时分开。超时仍由 runner 到点杀进程。
+    const leaseSec = taskLivenessLeaseSec();
+    const beat = () => {
+      try {
+        void Promise.resolve(this.client.heartbeat(task.id, { progress: { stage: "running" }, leaseSec })).catch(() => {});
+      } catch { /* 心跳失败不打断任务 */ }
+    };
+    beat();
+    const hbTimer = setInterval(beat, taskHeartbeatIntervalMs());
     if (typeof hbTimer.unref === "function") hbTimer.unref();
+    const rememberReceipt = () => {
+      markHubReceipt({ configDir: this.configDir, taskId: task.id, runDir });
+    };
 
     try {
       const res = await this.runner(
@@ -245,7 +254,12 @@ export class DeviceDaemon {
           AH_CONTEXT_ID: task.context_id,
           AH_RUN_DIR: runDir,
         },
-        { signal: this._taskAbort.signal }
+        {
+          signal: this._taskAbort.signal,
+          onSpawn: (child) => {
+            recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir, pid: child?.pid });
+          },
+        }
       );
       const parsed = parseCliOutput(res.stdout, res.stderr);
       if (parsed.sessionId) {
@@ -275,11 +289,15 @@ export class DeviceDaemon {
           data: { code: res.code, signal: res.signal },
         });
       }
+      rememberReceipt();
     } catch (err) {
-      await this.client.fail(task.id, {
-        error: err?.message || String(err),
-        retryable: false,
-      }).catch(() => {});
+      try {
+        await this.client.fail(task.id, {
+          error: err?.message || String(err),
+          retryable: false,
+        });
+        rememberReceipt();
+      } catch { /* 回执没交上，留给短租约回收 */ }
     } finally {
       clearInterval(hbTimer);
     }
@@ -326,7 +344,7 @@ export class DeviceDaemon {
       if (started >= capacity) break;
       if (!candidate?.id) continue;
       try {
-        const r = await this.client.claimTask(candidate.id, { leaseSec: 600 });
+        const r = await this.client.claimTask(candidate.id, { leaseSec: taskLivenessLeaseSec() });
         if (r?.task) {
           started += 1;
           this._enqueueExecution(r.task);
@@ -339,7 +357,7 @@ export class DeviceDaemon {
     // 仅当服务端单次 /poll 返回达到上限（50 条）且仍有空闲槽位时，再兜底 claimNext 补抓余量。
     if (started < capacity && list.length >= 50) {
       while (started < capacity) {
-        const r = await this.client.claimNext({ agentIds: enabledAgentIds, leaseSec: 600 });
+        const r = await this.client.claimNext({ agentIds: enabledAgentIds, leaseSec: taskLivenessLeaseSec() });
         if (!r?.task) break;
         started += 1;
         this._enqueueExecution(r.task);

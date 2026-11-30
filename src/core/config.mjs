@@ -11,6 +11,20 @@ export const MAX_RETRIES = 2;
 export const DEFAULT_TIMEOUT_SEC = 600;
 export const MAX_TIMEOUT_SEC = 3600;
 export const HEARTBEAT_MIN_SEC = 90;
+// 任务存活心跳跟节点在线心跳分开。30 秒续一次，租约只盖住 4 个间隔（120 秒）。
+// 守护进程被 ah update 拆掉后，Hub 大约 2 分钟内可以重派，不用干等整段任务超时。
+export const TASK_HEARTBEAT_SEC = 30;
+export const TASK_LEASE_HEARTBEATS = 4;
+
+export function taskHeartbeatIntervalMs(sec = TASK_HEARTBEAT_SEC) {
+  const n = Number(sec);
+  const safe = Number.isFinite(n) && n > 0 ? n : TASK_HEARTBEAT_SEC;
+  return Math.min(Math.max(Math.round(safe * 1000), 10_000), 120_000);
+}
+
+export function taskLivenessLeaseSec(sec = TASK_HEARTBEAT_SEC) {
+  return Math.round(taskHeartbeatIntervalMs(sec) / 1000) * TASK_LEASE_HEARTBEATS;
+}
 
 export const BROWSER_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
