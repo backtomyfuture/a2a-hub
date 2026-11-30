@@ -4,6 +4,10 @@
 
 ## 未发布
 
+- **概览页去掉折叠的「近 24 小时」图**：这张图默认收起，点开后又和右侧栏对不齐。24 小时的完成数和未处理失败仍留在顶部指标和执行看板里。
+- **暂停的 Agent 和电脑从「全部」里拿开**：手工暂停的工具、以及整台暂停的电脑，不再混在「全部」「电脑里的工具」「独立 Agent」里。单独的「暂停」页用来查看和恢复。整机虽已暂停，但上面还有在途任务时，「进行中」仍显示这台电脑。在其他分页里搜不到时，会提示去「暂停」看。扫描本机会把工具加回来，所以暂停仍然保留，只是不挡视线。
+- **`ah update` 不再把自己和守护进程一起杀掉**：任务里执行更新时，真正的 `ah service` 改到任务进程外面，等当前任务退出并留下回执时间后再重启。这样 macOS / Linux 不会因为重启来不及回执而记 `task_lease_expired`，Windows 也不会在 `taskkill /T` 时把正在跑的更新连根结束。Linux 上这次重启由 systemd 临时服务拉起，避免和守护进程待在同一个 cgroup 里被一起停掉。人在终端里手动执行 `ah update` 仍然马上重启。
+
 - **任务失败退出闭环与定时异常消红**：在不改变 A2A 八态协议、不新增数据表与后台定时器的前提下，仅于 `tasks` 表新增 `resolved_at` 列，老库升级时自动回填 24 小时以前的陈年历史失败以防升级后红标刷屏。机主可对失败/被拒任务一键「重试」（由机主接管同线程重派并自动消红旧失败，过期中转附件显式提示且定时任务重试不篡改跑批时钟）、单条/按范围「标为已处理」（`POST /api/v1/tasks/:id/resolve`、`POST /api/v1/tasks/resolve-all`）或物理删除已结束的终态废单/废线程（`DELETE /api/v1/tasks/:id`、`DELETE /api/v1/threads/:contextId`，将级联删除其 `messages` 历史消息与 `file_links` 关联，见规范 §2 例外说明）。同线程更早轮次的未处理失败会在后续轮次成功完成后自动消红（同轮并发扇出互不误消），且已消红旧失败不再注入后续 Agent 上下文；首页「等你回复」卡片补齐取消入口（带确认），定时巡检支持 `POST /api/v1/agents/:id/schedules/:sid/ack`（`failing` 仅消红不跳过本轮，`missed` 明确提示并顺延至下个周期）。
 - **双模式定时任务与零介入状态打卡**：新增零依赖 5 段 Cron + IANA 时区计算引擎（`src/core/cron.mjs`，默认固定 `Asia/Shanghai`，可通过 `AH_TIMEZONE` 覆盖）与双模式 `ScheduleService`。`driver=hub`（仅机主可管理）由中台到期主动派发单点或扇出任务，默认开启重叠跳过（`overlap_policy=skip`）与休眠合并补跑一次（`misfire_policy=fire_once`）；`driver=edge` 面向自管定时的外部 Bot 与本地脚本，跑完单步调用 `POST /api/v1/schedules/:sid/runs`（或 `ah schedule run|ok|fail|noop|list`）报备状态，首次上报自动建档（`triggerable` 默认为 `false`），成功与空转只记打卡账本不刷屏对话线程，仅失败或带附件时归档任务并告警。超时未报窗口按 `next_run_at + last_duration_ms + grace_sec`（宽限上限 2 小时）计算并单次推送 `schedule.missed` 告警，派发失败推送 `schedule.failed` 告警。
   - **破坏性变更说明**：旧版 `PUT /api/v1/agents/:id/schedules/:sid` 携带 `{"run": true}` 时，对外部自管（`driver=edge`）条目改为记一次无副作用成功打卡，**不再往该 Agent 收件箱派发待办任务**；已下发的历史 Worker 接入提示词不会自动更新，建议按需切换至 `POST /api/v1/schedules/:sid/runs`。

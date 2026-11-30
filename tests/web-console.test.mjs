@@ -242,6 +242,8 @@ test("Web Console UI & Templates: 主题变量切换规则、控件可读文字�
   assert.equal(homeSrc.includes("可用 Agent 能力总览"), false, "概览页不得再重复平铺 Agent 能力卡片");
   assert.equal(homeSrc.includes("all-clear-bar"), false, "零待办时不得渲染占位大绿条打断左右栏顶对齐");
   assert.ok(homeSrc.includes("电脑与 Agent 状态") && homeSrc.includes("定时任务") && homeSrc.includes("任务动态") && homeSrc.includes("近 24 小时"));
+  assert.equal(homeSrc.includes("home-throughput-details"), false, "近 24 小时折叠图已从概览页移除，数字留在 KPI 和执行看板");
+  assert.equal(homeSrc.includes("homeThroughputOpen"), false);
   assert.ok(
     homeSrc.includes("kpi-strip") &&
       homeSrc.includes("seg-control") &&
@@ -841,6 +843,7 @@ test("Web Console 失败闭环 UI: 已消红失败退出红标，未处理失败
   assert.ok(schEl.innerHTML.includes('data-sch-ack="a1:::sch_missed"') && schEl.innerHTML.includes("忽略并等到下次"));
   assert.ok(!schEl.innerHTML.includes('data-sch-ack="a1:::sch_ok"'));
   assert.ok(homeEl.innerHTML.includes("未处理失败"), "首页 24h 指标文案应明确标示为未处理失败");
+  assert.ok(!homeEl.innerHTML.includes("home-throughput-details"), "概览页不再渲染可折叠的近 24 小时图");
 });
 
 test("Web Console: 多 Agent 扇出派单时卡片与「进行中」筛选同时覆盖执行中、排队中与待处理", async () => {
@@ -1329,4 +1332,95 @@ test("Web Console Workflows & Friendly Copy: 人工拍板卡、横纵步骤条�
   assert.equal(snap.backNote, "请细化风险分析");
   assert.ok(renderWorkflowActionControls({ id: "wf_draft_1", status: "waiting_confirm", current_step_index: 0, steps: [{ key: "s1", name: "方案" }] }).includes('value="轮询前的补充备注"'));
   clearWorkflowActionDrafts("wf_draft_1");
+});
+
+test("Web Console: 已暂停的 Agent 和电脑只出现在「暂停」，全部里不显示", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const { renderAgentsView } = await import("../src/web/views/agents.js");
+  const agents = [
+    { id: "mac--grok", name: "Grok", kind: "device-worker", device_id: "mac", enabled: true, online: true },
+    { id: "mac--claude", name: "Claude", kind: "device-worker", device_id: "mac", enabled: false, online: true },
+    { id: "nuc--agy", name: "Antigravity", kind: "device-worker", device_id: "nuc", enabled: true, online: true },
+    { id: "idle-box--kimi", name: "Kimi", kind: "device-worker", device_id: "idle-box", enabled: false, online: false },
+    { id: "cloud-on", name: "云端在岗", kind: "cloud", enabled: true, online: true },
+    { id: "cloud-off", name: "云端暂停", kind: "cloud", enabled: false, online: true },
+  ];
+  const devices = [
+    { id: "mac", name: "Mac", enabled: true, online: true, max_concurrent: 4 },
+    { id: "nuc", name: "NUC", enabled: false, online: true, max_concurrent: 2 },
+    { id: "idle-box", name: "闲置电脑", enabled: true, online: false, max_concurrent: 2 },
+  ];
+  const mock = () => ({ innerHTML: "", querySelector: () => null, querySelectorAll: () => [] });
+
+  setState({
+    agentFilter: "all",
+    agentSearch: "",
+    collapsedDeviceIds: [],
+    focusDeviceId: "",
+    state: { devices, agents, tasks: [] },
+  });
+  const allEl = mock();
+  renderAgentsView(allEl, async () => {});
+  assert.ok(allEl.innerHTML.includes("暂停 (4)"));
+  assert.ok(allEl.innerHTML.includes("全部 (2)"));
+  assert.ok(allEl.innerHTML.includes('data-open-agent="mac--grok"'));
+  assert.ok(allEl.innerHTML.includes('data-open-agent="cloud-on"'));
+  assert.ok(!allEl.innerHTML.includes('data-open-agent="mac--claude"'), "手工暂停的工具不出现在全部");
+  assert.ok(!allEl.innerHTML.includes('data-open-agent="cloud-off"'));
+  assert.ok(!allEl.innerHTML.includes('data-device-card="nuc"'), "整机暂停的电脑不出现在全部");
+  assert.ok(!allEl.innerHTML.includes("Antigravity"));
+  assert.ok(allEl.innerHTML.includes('data-device-card="idle-box"'));
+  assert.ok(allEl.innerHTML.includes("这台电脑上的工具都已暂停，到「暂停」里可以恢复。"));
+
+  setState({ agentFilter: "paused" });
+  const pausedEl = mock();
+  renderAgentsView(pausedEl, async () => {});
+  assert.ok(pausedEl.innerHTML.includes('data-open-agent="mac--claude"'));
+  assert.ok(pausedEl.innerHTML.includes('data-open-agent="cloud-off"'));
+  assert.ok(pausedEl.innerHTML.includes('data-open-agent="nuc--agy"'), "暂停的电脑要能在暂停页恢复，上面的工具也要看得见");
+  assert.ok(pausedEl.innerHTML.includes('data-device-card="nuc"'));
+  assert.ok(pausedEl.innerHTML.includes("恢复电脑"));
+  assert.ok(!pausedEl.innerHTML.includes('data-open-agent="mac--grok"'));
+  assert.ok(!pausedEl.innerHTML.includes('data-open-agent="cloud-on"'));
+  assert.ok(pausedEl.innerHTML.includes('data-open-agent="idle-box--kimi"'));
+
+  setState({ agentFilter: "device" });
+  const deviceEl = mock();
+  renderAgentsView(deviceEl, async () => {});
+  assert.ok(deviceEl.innerHTML.includes("电脑里的工具 (1)"));
+  assert.ok(deviceEl.innerHTML.includes('data-open-agent="mac--grok"'));
+  assert.ok(!deviceEl.innerHTML.includes('data-open-agent="mac--claude"'));
+  assert.ok(!deviceEl.innerHTML.includes('data-device-card="nuc"'));
+
+  setState({
+    agentFilter: "running",
+    agentSearch: "",
+    state: {
+      devices,
+      agents,
+      tasks: [{ id: "tsk_live", to_agent_id: "nuc--agy", state: "working", title: "正在更新", updated_at: 1 }],
+    },
+  });
+  const runningEl = mock();
+  renderAgentsView(runningEl, async () => {});
+  assert.ok(runningEl.innerHTML.includes('data-device-card="nuc"'), "整机暂停但还有在途任务时，进行中要显示这台电脑");
+  assert.ok(runningEl.innerHTML.includes('data-open-agent="nuc--agy"'));
+  assert.ok(!runningEl.innerHTML.includes('data-open-agent="mac--claude"'));
+
+  setState({
+    agentFilter: "all",
+    agentSearch: "Antigravity",
+    state: { devices, agents, tasks: [] },
+  });
+  const searchEl = mock();
+  renderAgentsView(searchEl, async () => {});
+  assert.ok(!searchEl.innerHTML.includes('data-open-agent="nuc--agy"'));
+  assert.ok(searchEl.innerHTML.includes("另有 1 个已暂停的"));
+  assert.ok(searchEl.innerHTML.includes("打开「暂停」"));
+
+  setState({ agentSearch: "zzzz-not-here" });
+  const missEl = mock();
+  renderAgentsView(missEl, async () => {});
+  assert.ok(missEl.innerHTML.includes("当前筛选下暂无匹配的 Agent 或电脑。"));
+  assert.ok(!missEl.innerHTML.includes("已暂停的"));
 });

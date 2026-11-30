@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn as defaultSpawn } from "node:child_process";
 import { isPidAlive as defaultIsPidAlive } from "../core/daemon-lock.mjs";
+import { deferDaemonRestart, RESTART_DEFERRED_EXIT, scheduleDaemonRestartOutside } from "./self-restart.mjs";
 
 const defaultSleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
@@ -327,6 +328,30 @@ function defaultReadProcessCmdline(pid, { platform = process.platform, fsImpl = 
     }) ?? "").trim();
   } catch {
     return "";
+  }
+}
+
+function defaultParentPid(pid, { platform = process.platform, execFileSyncFn = execFileSync } = {}) {
+  const target = Number(pid);
+  if (!Number.isSafeInteger(target) || target <= 0) return 0;
+  try {
+    if (platform === "win32") {
+      const ps = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const out = execFileSyncFn(ps, [
+        "-NoProfile", "-NonInteractive", "-Command",
+        `(Get-CimInstance Win32_Process -Filter 'ProcessId=${target}').ParentProcessId`,
+      ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      const parent = Number(String(out ?? "").trim());
+      return Number.isSafeInteger(parent) ? parent : 0;
+    }
+    const out = execFileSyncFn("ps", ["-o", "ppid=", "-p", String(target)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const parent = Number(String(out ?? "").trim());
+    return Number.isSafeInteger(parent) ? parent : 0;
+  } catch {
+    return 0;
   }
 }
 
@@ -1154,6 +1179,9 @@ export async function service(
   const isPidAlive = _deps.isPidAlive ?? defaultIsPidAlive;
   const readProcessCmdline = _deps.readProcessCmdline ?? ((pid) => defaultReadProcessCmdline(pid, { platform, fsImpl, exec }));
   const killFn = _deps.kill ?? ((pid, sig) => process.kill(pid, sig));
+  const selfPid = Number(_deps.selfPid ?? process.pid);
+  const parentOf = _deps.parentOf ?? ((pid) => defaultParentPid(pid, { platform, execFileSyncFn: exec }));
+  const scheduleRestart = _deps.scheduleRestart ?? scheduleDaemonRestartOutside;
 
   const parsedOverrides = parseServiceCliOverrides({
     scope: explicitScope,
@@ -1193,6 +1221,52 @@ export async function service(
     if (!isAhDaemonCommandLine(cmdline)) return { alive: false, pid: null };
     return { alive: true, pid };
   };
+
+  // 任务进程树里直接重启会把正在执行的 ah update 和守护进程一起杀掉。
+  // 改到外部进程：等当前任务退出并完成回执后，再真正执行 ah service。
+  // 锁里的 pid 若能读到命令行且不是 ah daemon，不当成自己人，避免误推迟一次正常的 ah service。
+  if (env.AH_SERVICE_OUTSIDE !== "1") {
+    const daemonPid = readDaemonLockPid(configDir, fsImpl);
+    if (daemonPid && isPidAlive(daemonPid)) {
+      const cmdline = readProcessCmdline(daemonPid);
+      const looksLikeDaemon = !String(cmdline || "").trim() || isAhDaemonCommandLine(cmdline);
+      const deferred = looksLikeDaemon
+        ? deferDaemonRestart({ daemonPid, selfPid, env, parentOf })
+        : null;
+      if (deferred) {
+        const commandParts = [
+          appBin,
+          "service",
+          ...(configDir ? ["--config", configDir] : []),
+          ...(name ? ["--name", name] : []),
+          ...(scope && scope !== "auto" ? [scope === "system" ? "--system" : "--user"] : []),
+          ...(isEnsure ? ["--ensure"] : []),
+          ...(isRemove ? ["--remove"] : []),
+          ...(isUninstall ? ["--uninstall"] : []),
+        ];
+        const scheduled = scheduleRestart({
+          execPath,
+          commandParts,
+          workerPid: deferred.workerPid,
+          env,
+          platform,
+          serviceScope: scope,
+          spawnFn,
+          execFileSyncFn: exec,
+          fsImpl,
+        });
+        if (!scheduled?.ok) {
+          console.error(`无法把守护进程重启移出当前任务：${scheduled?.error || "未知错误"}。请在另一个终端执行 ah update。`);
+          return 1;
+        }
+        console.log("当前命令跑在守护进程里。已安排在这个任务回执之后再重启，避免 ah update 杀掉自己。");
+        if (platform === "linux" && scheduled.escaped === false) {
+          console.log("这次没能用 systemd-run 脱离服务组。若系统把同一组进程一起停掉，守护进程可能要再手动执行一次 ah service。");
+        }
+        return RESTART_DEFERRED_EXIT;
+      }
+    }
+  }
 
   if (platform === "darwin") {
     const agentsDir = path.join(homeDir, "Library", "LaunchAgents");

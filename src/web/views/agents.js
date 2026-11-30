@@ -6,12 +6,18 @@ import { deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
 import { setState, store } from "../state.js";
 import { copyText, escapeHtml, formatRelativeTime, showToast, sortAgentsForDisplay, sortDevicesForDisplay } from "../utils.js";
 
-function matchesStatus(agent, filterId, tasks = []) {
-  if (filterId === "online") return Boolean(agent.online && agent.enabled);
+function agentIsPaused(agent, pausedDeviceIds) {
+  return agent.enabled === false || pausedDeviceIds.has(agent.device_id);
+}
+
+function matchesStatus(agent, filterId, tasks = [], pausedDeviceIds = new Set()) {
+  const paused = agentIsPaused(agent, pausedDeviceIds);
+  if (filterId === "paused") return paused;
+  if (filterId === "online") return Boolean(agent.online && agent.enabled && !paused);
   if (filterId === "running") return getAgentLiveTaskSummary(agent, tasks).hasLive;
+  if (paused) return false;
   if (filterId === "device") return agent.kind === "device-worker";
   if (filterId === "cloud") return agent.kind !== "device-worker";
-  if (filterId === "paused") return !agent.enabled;
   return true;
 }
 
@@ -38,8 +44,22 @@ function matchesDeviceQuery(dev, qLower) {
   return parts.filter(Boolean).join(" ").toLowerCase().includes(qLower);
 }
 
+function filterShowsAgent(agent, filterId, tasks) {
+  if (filterId === "running") return getAgentLiveTaskSummary(agent, tasks).hasLive;
+  return false;
+}
+
+function deviceEmptyNote(allDevWorkers, filterId) {
+  const pausedCount = allDevWorkers.filter((worker) => worker.enabled === false).length;
+  if (filterId === "paused") return "这台电脑已暂停接活。需要时点右上角「恢复电脑」。";
+  if (allDevWorkers.length > 0 && pausedCount === allDevWorkers.length) {
+    return "这台电脑上的工具都已暂停，到「暂停」里可以恢复。";
+  }
+  return "这台电脑还没有添加工具，点上方「扫描本机工具」或「+ 添加本地工具」";
+}
+
 function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, options) {
-  const { isCollapsed, isFocused, isFiltered, hasQuery } = options;
+  const { isCollapsed, isFocused, isFiltered, hasQuery, filterId } = options;
   const onlineCount = allDevWorkers.filter((w) => w.online && w.enabled).length;
   const capBadge = (d.active_count || 0) > 0
     ? `<span class="pill pill-primary">处理中 ${d.active_count}/${d.max_concurrent}</span>`
@@ -97,7 +117,7 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
                   ? `<div class="device-worker-grid">${matchedWorkers
                       .map((a) => renderAgentCard(a, tasks, { compactInDevice: true }))
                       .join("")}</div>`
-                  : `<div class="device-empty-note muted">这台电脑还没有添加工具，点上方「扫描本机工具」或「+ 添加本地工具」</div>`
+                  : `<div class="device-empty-note muted">${escapeHtml(deviceEmptyNote(allDevWorkers, filterId))}</div>`
               }
             </div>`
       }
@@ -118,30 +138,44 @@ export function renderAgentsView(container, refreshFn) {
   const collapsedSet = new Set(Array.isArray(store.collapsedDeviceIds) ? store.collapsedDeviceIds : []);
   const focusId = store.focusDeviceId || "";
 
+  const pausedDeviceIds = new Set(devices.filter((d) => d.enabled === false).map((d) => d.id));
   const cloudAgents = agents.filter((a) => a.kind !== "device-worker");
   const deviceWorkers = agents.filter((a) => a.kind === "device-worker");
+  const pausedAgents = agents.filter((a) => agentIsPaused(a, pausedDeviceIds));
+  const activeAgents = agents.filter((a) => !agentIsPaused(a, pausedDeviceIds));
 
   const FILTERS = [
-    { id: "all", label: `全部 (${agents.length})` },
-    { id: "online", label: `在线 (${agents.filter((a) => a.online && a.enabled).length})` },
+    { id: "all", label: `全部 (${activeAgents.length})` },
+    { id: "online", label: `在线 (${agents.filter((a) => a.online && a.enabled && !agentIsPaused(a, pausedDeviceIds)).length})` },
     { id: "running", label: `进行中 (${agents.filter((a) => getAgentLiveTaskSummary(a, tasks).hasLive).length})` },
-    { id: "device", label: `电脑里的工具 (${deviceWorkers.length})` },
-    { id: "cloud", label: `独立 Agent (${cloudAgents.length})` },
-    { id: "paused", label: `已暂停 (${agents.filter((a) => !a.enabled).length})` },
+    { id: "device", label: `电脑里的工具 (${deviceWorkers.filter((a) => !agentIsPaused(a, pausedDeviceIds)).length})` },
+    { id: "cloud", label: `独立 Agent (${cloudAgents.filter((a) => !agentIsPaused(a, pausedDeviceIds)).length})` },
+    { id: "paused", label: `暂停 (${pausedAgents.length})` },
   ];
 
-  const cloudFiltered = cloudAgents.filter((a) => matchesStatus(a, f, tasks) && matchesQuery(a, q));
+  const cloudFiltered = cloudAgents.filter((a) => matchesStatus(a, f, tasks, pausedDeviceIds) && matchesQuery(a, q));
   const showCloudSection = f !== "device" && (cloudFiltered.length > 0 || f === "cloud");
 
   const deviceEntries = [];
   if (f !== "cloud") {
     for (const d of devices) {
       const allDevWorkers = deviceWorkers.filter((a) => a.device_id === d.id);
-      const matchedWorkers = allDevWorkers.filter((a) => matchesStatus(a, f, tasks) && matchesQuery(a, q));
+      const devicePaused = d.enabled === false;
+      const matchedWorkers = devicePaused && f === "paused"
+        ? allDevWorkers.filter((a) => matchesQuery(a, q))
+        : allDevWorkers.filter((a) => matchesStatus(a, f, tasks, pausedDeviceIds) && matchesQuery(a, q));
       const statusAllOrDevice = f === "all" || f === "device";
-      const includeDevice = q
-        ? matchedWorkers.length > 0 || (statusAllOrDevice && matchesDeviceQuery(d, q))
-        : statusAllOrDevice || matchedWorkers.length > 0;
+      let includeDevice = false;
+      if (devicePaused && f !== "paused") {
+        // 整机暂停平时不占「全部」。上面还有在途任务时，「进行中」仍要看得到。
+        includeDevice = f === "running" && matchedWorkers.length > 0;
+      } else if (f === "paused") {
+        includeDevice = devicePaused || matchedWorkers.length > 0;
+      } else if (q) {
+        includeDevice = matchedWorkers.length > 0 || (statusAllOrDevice && matchesDeviceQuery(d, q));
+      } else {
+        includeDevice = statusAllOrDevice || matchedWorkers.length > 0;
+      }
       if (!includeDevice) continue;
       const isFocused = Boolean(focusId && d.id === focusId);
       const isCollapsed = q || isFocused ? false : collapsedSet.has(d.id);
@@ -152,6 +186,18 @@ export function renderAgentsView(container, refreshFn) {
   const allShownCollapsed = deviceEntries.length > 0 && deviceEntries.every((item) => item.isCollapsed);
   const showEmptyGlobal = agents.length === 0 && devices.length === 0;
   const showNoMatches = !showEmptyGlobal && !showCloudSection && deviceEntries.length === 0;
+  const pausedHiddenCount = f === "paused"
+    ? 0
+    : agents.filter((agent) => {
+        if (!agentIsPaused(agent, pausedDeviceIds) || !matchesQuery(agent, q)) return false;
+        if (filterShowsAgent(agent, f, tasks)) return false;
+        if (f === "device") return agent.kind === "device-worker";
+        if (f === "cloud") return agent.kind !== "device-worker";
+        return true;
+      }).length;
+  const emptyMessage = pausedHiddenCount > 0
+    ? `当前筛选下没有可接活的匹配。另有 ${pausedHiddenCount} 个已暂停的，打开「暂停」可以查看或恢复。`
+    : "当前筛选下暂无匹配的 Agent 或电脑。";
 
   container.innerHTML = `
     <div class="section-header" style="margin-top:0">
@@ -216,6 +262,7 @@ export function renderAgentsView(container, refreshFn) {
                     isFocused,
                     isFiltered: f !== "all" && f !== "device",
                     hasQuery: Boolean(q),
+                    filterId: f,
                   })
                 )
                 .join("")}
@@ -226,7 +273,7 @@ export function renderAgentsView(container, refreshFn) {
 
     ${
       showNoMatches
-        ? `<div class="empty-box">当前筛选下暂无匹配的 Agent 或电脑。</div>`
+        ? `<div class="empty-box">${escapeHtml(emptyMessage)}</div>`
         : ""
     }
   `;

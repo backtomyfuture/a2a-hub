@@ -744,13 +744,6 @@ button.run-bar:hover { transform: scaleY(1.18); opacity: 0.9; }
   margin-bottom: 10px;
   color: var(--text);
 }
-details.panel > summary.panel-head::-webkit-details-marker {
-  display: none;
-}
-details.panel:not([open]) > summary.panel-head {
-  border-bottom: none;
-}
-
 /* Dashboard Minimalist Command Center */
 .kpi-strip {
   display: grid;
@@ -1607,24 +1600,7 @@ form.action-reply-row { grid-template-columns: minmax(0, 1fr) auto auto; }
   .thread-detail-head { flex-direction: column; }
 }
 
-/* 首页：近 24 小时吞吐 + 执行看板 */
-.tp-metrics { display: flex; align-items: baseline; gap: 14px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; }
-.tp-metrics strong { color: var(--text); font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; margin-right: 2px; }
-.tp-metrics .is-fail strong { color: var(--danger); }
-.tp-body { display: grid; grid-template-columns: minmax(0, 1fr) 200px; gap: 18px; padding: 14px 16px 12px; }
-.tp-chart { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
-.tp-bars { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 3px; height: 76px; align-items: end; }
-.tp-col { height: 100%; display: flex; align-items: flex-end; border-radius: 3px; background: color-mix(in srgb, var(--border) 45%, transparent); }
-.tp-stack { width: 100%; display: flex; flex-direction: column; border-radius: 3px; overflow: hidden; }
-.tp-ok { background: var(--success); min-height: 2px; }
-.tp-fail { background: var(--danger); min-height: 2px; }
-.tp-col:hover .tp-stack { filter: brightness(1.12); }
-.tp-axis { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.tp-top { display: flex; flex-direction: column; gap: 7px; min-width: 0; border-left: 1px solid var(--border); padding-left: 16px; }
-.tp-top-title { font-size: 11px; color: var(--muted); }
-.tp-top-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; font-size: 12px; }
-.tp-top-num { font-variant-numeric: tabular-nums; color: var(--muted); }
-.tp-top-num .is-fail { color: var(--danger); }
+/* 首页执行看板 */
 .task-feed-row { grid-template-columns: 30px minmax(0, 1fr) 76px 92px 62px; }
 .board-empty { display: flex; align-items: center; gap: 8px; padding: 26px 16px; }
 .board-empty .ui-icon { color: var(--success); }
@@ -1643,9 +1619,6 @@ form.action-reply-row { grid-template-columns: minmax(0, 1fr) auto auto; }
 .board-more:hover { background: var(--surface-2); }
 @media (max-width: 640px) {
   .task-feed-row { grid-template-columns: 30px minmax(0, 1fr) 76px 62px; }
-  .tp-body { grid-template-columns: 1fr; }
-  .tp-top { border-left: none; padding-left: 0; border-top: 1px solid var(--border); padding-top: 10px; }
-  .tp-metrics span:nth-child(n + 3) { display: none; }
 }
 
 /* 场景模板快捷条与协作流程进度条 */
