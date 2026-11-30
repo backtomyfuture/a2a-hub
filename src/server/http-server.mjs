@@ -23,6 +23,7 @@ import {
 import { resolveApprovalSettings } from "../core/approval-links.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { normalizePlaybookSteps, resetBuiltinPlaybook, suggestAgentsForPlaybook } from "../core/playbooks.mjs";
+import { buildDispatchWarnings, buildHubBrief, getAgentQueueDepthMap } from "../core/hub-health.mjs";
 import { shellQuote } from "../core/receipt.mjs";
 import { randomId } from "../store/db.mjs";
 import {
@@ -204,6 +205,7 @@ export function startHubHttpServer({
   hubUrlResolver = null,
 } = {}) {
   const getOwnerToken = () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
+  const loggedDeprecatedKit = new Set();
   const getHubUrl = () => {
     if (typeof hubUrlResolver === "function") return String(hubUrlResolver() || "");
     const addr = server.address();
@@ -407,11 +409,16 @@ export function startHubHttpServer({
     };
   }
 
-  function formatAgentsPublicList(actor, now = Date.now()) {
+  function formatAgentsPublicList(actor, optsOrNow = Date.now()) {
+    const opts = typeof optsOrNow === "object" && optsOrNow !== null ? optsOrNow : { now: optsOrNow };
+    const now = Number(opts.now || Date.now());
     const devicesRaw = store.listDevices();
     const devMap = new Map(devicesRaw.map((d) => [d.id, d]));
-    return store.listAgents().map((a) => {
+    const queueMap = getAgentQueueDepthMap(store);
+    const list = store.listAgents().map((a) => {
       const dev = a.device_id ? devMap.get(a.device_id) : null;
+      const online = broker.isAgentOnline(a, devMap, now);
+      const queue_depth = Number(queueMap.get(a.id) || 0);
       const base = {
         id: a.id,
         kind: a.kind,
@@ -428,7 +435,8 @@ export function startHubHttpServer({
         default_model: a.default_model,
         transport: a.transport,
         enabled: a.enabled,
-        online: broker.isAgentOnline(a, devMap, now),
+        online,
+        queue_depth,
         active_task_id: a.active_task_id,
         last_seen_at: a.last_seen_at,
       };
@@ -436,10 +444,16 @@ export function startHubHttpServer({
         return {
           ...a,
           device_name: dev?.name || "",
-          online: base.online,
+          online,
+          queue_depth,
         };
       }
       return base;
+    });
+    return list.filter((a) => {
+      if (opts.onlyEnabled && !a.enabled) return false;
+      if (opts.onlyOnline && !a.online) return false;
+      return true;
     });
   }
 
@@ -604,6 +618,7 @@ export function startHubHttpServer({
             workflowService,
             broker,
             fileStore,
+            schedules,
             hubUrlResolver: getHubUrl,
             formatAgentsPublicList,
             signal: ac.signal,
@@ -622,6 +637,14 @@ export function startHubHttpServer({
     }
 
     // ---- 3. Web 控制台状态与长轮询 ----
+    if (method === "GET" && pathname === "/api/v1/status/brief") {
+      if (actor.kind !== "owner" && (actor.kind !== "agent" || actor.role !== "leader")) {
+        return sendError(res, 403, "仅机主或 Leader Agent 可查看中台健康简报", "leader_required");
+      }
+      if (actor.kind === "agent") store.touchAgentSeen(actor.id);
+      return sendJson(res, 200, buildHubBrief({ store, broker, schedules, hubUrlResolver: getHubUrl }));
+    }
+
     if (method === "GET" && pathname === "/api/v1/state") {
       if (!requireOwner()) return;
       return sendJson(res, 200, { ok: true, ...enrichStateSnapshot() });
@@ -678,9 +701,16 @@ export function startHubHttpServer({
       if (!kitPath.startsWith(SKILLS_ROOT + path.sep) || !fs.existsSync(kitPath)) {
         return sendError(res, 404, "脚本不存在", "not_found");
       }
+      // 保留老节点兼容并记录弃用观测日志（按文件+调用方去重限频，避免旧轮询节点刷屏），确认存量无访问后再下线
+      const kitWarnKey = `${m[1]}:${actor.kind}:${actor.id || "-"}`;
+      if (!loggedDeprecatedKit.has(kitWarnKey)) {
+        loggedDeprecatedKit.add(kitWarnKey);
+        console.warn?.(`[a2a-hub] deprecated /api/v1/kit/${m[1]} accessed by ${actor.kind}:${actor.id || "-"}`);
+      }
       res.writeHead(200, {
         "Content-Type": "text/plain; charset=utf-8",
         "Cache-Control": "no-cache",
+        Deprecation: "true",
       });
       res.end(fs.readFileSync(kitPath, "utf8"));
       return;
@@ -1303,7 +1333,12 @@ export function startHubHttpServer({
 
     // ---- 7. Agent 管理与协议接口 ----
     if (method === "GET" && pathname === "/api/v1/agents") {
-      return sendJson(res, 200, { ok: true, agents: formatAgentsPublicList(actor) });
+      const onlyEnabled = url.searchParams.get("enabled") === "1" || url.searchParams.get("enabled") === "true";
+      const onlyOnline = url.searchParams.get("online") === "1" || url.searchParams.get("online") === "true";
+      return sendJson(res, 200, {
+        ok: true,
+        agents: formatAgentsPublicList(actor, { onlyEnabled, onlyOnline }),
+      });
     }
 
     if (method === "POST" && pathname === "/api/v1/agents") {
@@ -1600,9 +1635,18 @@ export function startHubHttpServer({
         }
       }
       const since = url.searchParams.get("since");
+      const ack = url.searchParams.get("ack");
       const advance = url.searchParams.get("new") === "1" || url.searchParams.get("advance") === "1";
+      const full = url.searchParams.get("full") === "1" || url.searchParams.get("full") === "true";
+      const includeWorking = url.searchParams.get("include_working") === "1" || url.searchParams.get("include_working") === "true";
       store.touchAgentSeen(agentId);
-      const resUpd = taskService.getLeaderUpdates(agentId, { sinceSeq: since, advance });
+      const resUpd = taskService.getLeaderUpdates(agentId, {
+        sinceSeq: since,
+        ackSeq: ack,
+        advance,
+        full,
+        includeWorking,
+      });
       return sendJson(res, 200, { ok: true, ...resUpd });
     }
 
@@ -1764,7 +1808,12 @@ export function startHubHttpServer({
         timeoutSec: body.timeout_sec,
         maxRetries: body.max_retries,
       });
-      return sendJson(res, 201, { ok: true, ...result });
+      const warnings = buildDispatchWarnings({ tasks: result.tasks, store, broker });
+      return sendJson(res, 201, {
+        ok: true,
+        ...result,
+        ...(warnings.length ? { warnings } : {}),
+      });
     }
 
     if (method === "POST" && pathname === "/api/v1/tasks/claim") {

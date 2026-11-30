@@ -1,0 +1,208 @@
+// 守护进程共享任务准备工具（供 DeviceDaemon 与 AgentDaemon 共用，消除 ~240 行重复代码）。
+// 负责附件去重下载落盘、运行目录 input.json / prompt.txt 生成与防串名 Prompt 拼装。
+
+import fs from "node:fs";
+import path from "node:path";
+import { sanitizeSlug } from "../core/config.mjs";
+import { extractHubFileId } from "../store/files.mjs";
+
+export function collectTaskAttachments(task) {
+  const all = [];
+  if (Array.isArray(task?.attachments)) {
+    for (const att of task.attachments) {
+      if (att) all.push(att);
+    }
+  }
+  if (Array.isArray(task?.messages)) {
+    for (const m of task.messages) {
+      if (!Array.isArray(m?.attachments)) continue;
+      for (const att of m.attachments) {
+        if (att) all.push(att);
+      }
+    }
+  }
+  const seen = new Set();
+  const deduped = [];
+  for (const att of all) {
+    const fid = extractHubFileId(att);
+    const key = fid
+      ? `hub:${fid}`
+      : typeof att === "string"
+        ? `str:${att.trim()}`
+        : String(att?.uri || att?.url || JSON.stringify(att));
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(att);
+  }
+  return deduped;
+}
+
+export function sleepAbortable(ms, signal) {
+  if (!ms || ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (typeof timer.unref === "function") timer.unref();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export function buildTaskPrompt(
+  task,
+  { agentId = "", deviceId = "", downloaded = [], failedDownloads = [], externalAttachments = [], inputPath = "" } = {}
+) {
+  const parts = [];
+  // 在指令开头固定写入当前执行节点的真实身份，防止同 Thread 多节点并发扇出时自报身份错位。
+  parts.push("### 当前执行节点身份");
+  parts.push(`- 你的 Agent ID：${task.to_agent_id || agentId}`);
+  if (deviceId) parts.push(`- 所属设备：${deviceId}`);
+  parts.push(`- 任务 ID：${task.id}`);
+  parts.push(`- 线程 ID：${task.context_id}`);
+  parts.push(`- 发起方：${task.from_node}`);
+  parts.push("");
+
+  if (Array.isArray(task.context_history) && task.context_history.length > 0) {
+    parts.push("### 同线程其他/前序任务记录（仅供参考，非你本节点身份）");
+    for (const h of task.context_history) {
+      parts.push(`- [${h.to_agent_id} | ${h.state}] ${h.title}: ${h.summary || h.input_text}`);
+    }
+    parts.push("");
+  }
+
+  const msgs = Array.isArray(task.messages) ? task.messages : [];
+  const extraNotes = msgs.filter((m) => m.kind === "answer" || m.kind === "auth_decision");
+  parts.push("### 当前任务目标");
+  if (task.title) parts.push(`标题：${task.title}`);
+  if (task.input_text) {
+    parts.push(task.input_text);
+  } else if (!task.title) {
+    parts.push("(未提供具体任务文本)");
+  }
+
+  if (extraNotes.length > 0) {
+    parts.push("");
+    parts.push("### 机主/发起方最新补充说明");
+    for (const n of extraNotes) {
+      parts.push(`- [${n.kind}] ${n.body}`);
+    }
+  }
+
+  if (downloaded.length > 0 || failedDownloads.length > 0 || externalAttachments.length > 0) {
+    parts.push("");
+    parts.push("### 任务附件");
+    for (const d of downloaded) {
+      const sizePart = Number.isFinite(Number(d.size)) ? `${d.size} bytes` : "未知大小";
+      const mimePart = d.mime ? `, ${d.mime}` : "";
+      parts.push(`- [已下载] ${d.name} (${sizePart}${mimePart}) | URI: ${d.uri} | 本机绝对路径: ${d.local_path}`);
+    }
+    for (const f of failedDownloads) {
+      parts.push(`- [下载失败] ${f.name} | URI: ${f.uri} | 原因: ${f.error}（如任务依赖该附件，请在回执中如实说明读取失败及原因）`);
+    }
+    for (const ex of externalAttachments) {
+      parts.push(`- [外部附件] ${ex.name} | URL: ${ex.uri}`);
+    }
+    if (downloaded.length > 0) {
+      parts.push("提示：以上 [已下载] 附件已自动落盘到本机上述绝对路径，请直接使用本地文件读取工具查看内容。");
+    }
+    if (inputPath) {
+      parts.push(`完整任务输入元数据 JSON：${inputPath}`);
+    }
+  }
+  return parts.join("\n");
+}
+
+export async function prepareTaskRunDir(
+  task,
+  { configDir, client, agentId = "", deviceId = "", logTag = "daemon", logger = console } = {}
+) {
+  const runDir = path.join(configDir, "runs", sanitizeSlug(task.id, "task"));
+  fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+
+  const downloaded = [];
+  const failedDownloads = [];
+  const externalAttachments = [];
+  const attachments = collectTaskAttachments(task);
+  if (attachments.length > 0) {
+    const filesDir = path.join(runDir, "files");
+    fs.mkdirSync(filesDir, { recursive: true });
+    const usedNames = new Set();
+    for (let idx = 0; idx < attachments.length; idx++) {
+      const att = attachments[idx];
+      const fileId = extractHubFileId(att);
+      if (fileId) {
+        const uri = (typeof att === "object" && att?.uri) || `hub://files/${fileId}`;
+        const displayName = path.basename(String((typeof att === "object" && att?.name) || `${fileId}.bin`)).slice(0, 200) || `${fileId}.bin`;
+        try {
+          const buf = await client.downloadFile(fileId);
+          const fname = usedNames.has(displayName) ? `${idx + 1}_${displayName}` : displayName;
+          usedNames.add(fname);
+          const dest = path.join(filesDir, fname);
+          fs.writeFileSync(dest, buf, { mode: 0o600 });
+          downloaded.push({
+            id: fileId,
+            uri,
+            name: displayName,
+            mime: (typeof att === "object" && att?.mime) || "",
+            size: buf.byteLength,
+            local_path: dest,
+          });
+        } catch (err) {
+          const errMsg = err?.message || String(err);
+          logger?.warn?.(`[${logTag}] 下载任务 ${task.id} 附件 ${fileId} 失败: ${errMsg}`);
+          failedDownloads.push({ id: fileId, uri, name: displayName, error: errMsg });
+        }
+      } else {
+        const extUri = typeof att === "string" ? att.trim() : String(att?.uri || att?.url || "").trim();
+        if (extUri) {
+          externalAttachments.push({
+            uri: extUri,
+            name: (typeof att === "object" && att?.name) || extUri.split("/").pop() || "attachment",
+            ...(typeof att === "object" && att?.mime ? { mime: att.mime } : {}),
+            ...(typeof att === "object" && Number.isFinite(Number(att?.size)) ? { size: Number(att.size) } : {}),
+          });
+        }
+      }
+    }
+  }
+
+  const inputObj = {
+    task_id: task.id,
+    context_id: task.context_id,
+    from_node: task.from_node,
+    to_agent_id: task.to_agent_id || agentId,
+    ...(deviceId ? { device_id: deviceId } : {}),
+    run_dir: runDir,
+    title: task.title,
+    input_text: task.input_text,
+    params: task.params || {},
+    attachments,
+    downloaded_files: downloaded,
+    failed_downloads: failedDownloads,
+    external_attachments: externalAttachments,
+    context_history: task.context_history || [],
+    messages: task.messages || [],
+  };
+  const inputPath = path.join(runDir, "input.json");
+  fs.writeFileSync(inputPath, JSON.stringify(inputObj, null, 2), { mode: 0o600 });
+  try { fs.chmodSync(inputPath, 0o600); } catch {}
+
+  const promptText = buildTaskPrompt(task, {
+    agentId,
+    deviceId,
+    downloaded,
+    failedDownloads,
+    externalAttachments,
+    inputPath,
+  });
+  const promptPath = path.join(runDir, "prompt.txt");
+  fs.writeFileSync(promptPath, promptText, { mode: 0o600 });
+  try { fs.chmodSync(promptPath, 0o600); } catch {}
+
+  return { runDir, inputPath, promptPath, promptText };
+}

@@ -6,6 +6,7 @@
 import readline from "node:readline";
 import { DAEMON_VERSION, loadConfigJson, loadOwnerToken, readLiveHubUrl } from "./config.mjs";
 import { suggestAgentsForPlaybook } from "./playbooks.mjs";
+import { buildDispatchWarnings, buildHubBrief } from "./hub-health.mjs";
 import { TERMINAL_STATES } from "./task-service.mjs";
 import { GatewayClient } from "../client/gateway-client.mjs";
 import { parseSimpleFlags } from "../client/inbox.mjs";
@@ -141,7 +142,7 @@ const LEADER_TOOLS = [
       properties: {
         only_enabled: {
           type: "boolean",
-          description: "是否仅返回已启用 (enabled=true) 的 Agent，默认 true",
+          description: "是否仅返回已启用 (enabled=true) 的 Agent，默认 false（返回全量，兼容既有调度逻辑）",
         },
       },
       additionalProperties: false,
@@ -306,10 +307,10 @@ const LEADER_TOOLS = [
   {
     name: "a2a_check_updates",
     description:
-      "增量拉取当前 Leader 已派发任务的最新进度、完成回执（completed）、失败原因（failed）或阻塞追问（input-required），并自动推进服务端消费水位。",
+      "增量拉取当前 Leader 已派发任务的最新进度、完成回执（completed）、失败原因（failed）或阻塞追问（input-required）。推荐通过 ack_seq 显式确认上一批回执（至少投递一次，防丢回执）。",
     annotations: {
       title: "拉取任务增量回执",
-      readOnlyHint: true,
+      readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
       openWorldHint: false,
@@ -321,15 +322,44 @@ const LEADER_TOOLS = [
           type: "number",
           description: "若当前无新回执，原地长轮询等待的秒数（0-25 秒，默认 0）",
         },
+        ack_seq: {
+          type: "number",
+          description: "推荐：显式确认已安全处理的上一批回执序号（填入上次返回的 next_seq）；传入 ack_seq 时默认不预推进本次新回执水位，避免传输中断丢回执",
+        },
         advance: {
           type: "boolean",
-          description: "是否自动推进服务端消费水位，默认 true",
+          description: "是否立刻将水位推进到本次返回末尾（未传 ack_seq 时默认 true；传入 ack_seq 时默认 false）",
+        },
+        full: {
+          type: "boolean",
+          description: "是否返回未精简的全量任务字段（默认 false，已去除重复副本并保留完整回执正文）",
+        },
+        include_working: {
+          type: "boolean",
+          description: "是否包含刚被认领但尚无产出的 working 状态变化（默认 false，减少噪音）",
         },
         context_id: {
           type: "string",
           description: "可选：附带读取指定 context_id 线程的完整任务列表",
         },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "a2a_hub_status",
+    description:
+      "一跳查询整个 a2a-hub 中台的实时健康简报（在线/离线设备与助手数、待审批与追问阻塞项、异常/漏报定时任务及 24 小时统计），适合向机主汇报「中台现在怎么样」。",
+    annotations: {
+      title: "查询中台全局健康简报",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {},
       additionalProperties: false,
     },
   },
@@ -529,9 +559,22 @@ export function resolveMcpActorContext(actor, store, { requestedAgentId = "", re
     };
   }
 
+  if (actor.kind === "device") {
+    // 设备凭据仅允许绑定归属本设备的 Agent；传入其他设备或独立 Agent ID 时一律忽略，防止冒充心跳或跨设备认领。
+    const ownAgent = reqId ? store.getAgent(reqId) : null;
+    const validOwnAgent = ownAgent && ownAgent.device_id === actor.id ? ownAgent : null;
+    return {
+      actorKind: "device",
+      agentId: validOwnAgent ? validOwnAgent.id : "",
+      role: "worker",
+      agent: validOwnAgent,
+      rawActor: actor,
+    };
+  }
+
   return {
     actorKind: actor.kind,
-    agentId: reqId || actor.id,
+    agentId: "",
     role: "worker",
     agent: null,
     rawActor: actor,
@@ -583,6 +626,9 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
     if (!existing) {
       throw makeToolError(`Agent (${targetId}) 尚未在 Hub 创建，请先在控制台添加`, "not_found", 404);
     }
+    if (ctx.actorKind === "device" && existing.device_id !== ctx.rawActor.id) {
+      throw makeToolError(`设备凭据无权操作非本机 Agent (${targetId})`, "forbidden", 403);
+    }
     const patch = {};
     if (args.name) patch.name = String(args.name).trim();
     if (args.summary !== undefined) patch.summary = String(args.summary).trim();
@@ -612,7 +658,7 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
     const allAgents = typeof formatAgentsPublicList === "function"
       ? formatAgentsPublicList(ctx.rawActor)
       : store.listAgents();
-    const onlyEnabled = args.only_enabled !== undefined ? Boolean(args.only_enabled) : true;
+    const onlyEnabled = Boolean(args.only_enabled);
     const agents = onlyEnabled ? allAgents.filter((a) => a.enabled) : allAgents;
     return {
       ok: true,
@@ -668,6 +714,8 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
           actor: ctx.rawActor,
         });
 
+    const warnings = buildDispatchWarnings({ tasks: dispatched.tasks, store, broker });
+
     const waitSec = clampWaitSec(args.wait_sec);
     if (waitSec > 0 && broker) {
       const deadline = Date.now() + waitSec * 1000;
@@ -700,12 +748,14 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
         context_id: dispatched.context_id,
         tasks: refreshedTasks,
         ...(wfId ? { workflow_run: store.getWorkflowRun(wfId) } : {}),
+        ...(warnings.length ? { warnings } : {}),
       };
     }
 
     return {
       ok: true,
       ...dispatched,
+      ...(warnings.length ? { warnings } : {}),
     };
   }
 
@@ -822,20 +872,41 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
     return { ok: true, ...resRelay };
   }
 
+  if (toolName === "a2a_hub_status") {
+    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
+      throw makeToolError("仅 Leader Agent 或机主可查看中台全局健康简报", "leader_required", 403);
+    }
+    if (ctx.agentId && ctx.agentId !== "owner") {
+      store.touchAgentSeen(ctx.agentId);
+    }
+    return buildHubBrief({
+      store,
+      broker,
+      schedules: ctx.schedules || null,
+      hubUrlResolver: ctx.hubUrlResolver,
+    });
+  }
+
   if (toolName === "a2a_check_updates") {
-    if (ctx.actorKind === "agent" && ctx.role !== "leader") {
+    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
       throw makeToolError("仅 Leader 角色可使用 updates 水位增量拉取", "leader_required", 403);
     }
-    const leaderId = ctx.actorKind === "agent"
-      ? ctx.agentId
-      : String(args.leader_id || (ctx.agentId !== "owner" ? ctx.agentId : "owner")).trim();
+    const leaderId = ctx.actorKind === "owner"
+      ? String(args.leader_id || (ctx.agentId !== "owner" ? ctx.agentId : "owner")).trim()
+      : ctx.agentId;
     if (leaderId !== "owner") store.touchAgentSeen(leaderId);
 
-    const advance = args.advance !== undefined ? Boolean(args.advance) : true;
-    let resUpd = taskService.getLeaderUpdates(leaderId, {
+    const hasAck = args.ack_seq !== undefined && args.ack_seq !== null && args.ack_seq !== "";
+    // 传入 ack_seq 时默认不预推进本次新回执水位（实现至少投递一次）；未传时保持旧默认 advance=true 兼容存量客户端
+    const advance = args.advance !== undefined ? Boolean(args.advance) : !hasAck;
+    const updOpts = {
       sinceSeq: args.since_seq,
       advance,
-    });
+      ackSeq: hasAck ? args.ack_seq : null,
+      full: Boolean(args.full),
+      includeWorking: Boolean(args.include_working),
+    };
+    let resUpd = taskService.getLeaderUpdates(leaderId, updOpts);
 
     const waitSec = clampWaitSec(args.wait_sec);
     if (resUpd.updates.length === 0 && waitSec > 0 && broker) {
@@ -847,10 +918,7 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
         signal,
       });
       if (leaderId !== "owner") store.touchAgentSeen(leaderId);
-      resUpd = taskService.getLeaderUpdates(leaderId, {
-        sinceSeq: args.since_seq,
-        advance,
-      });
+      resUpd = taskService.getLeaderUpdates(leaderId, { ...updOpts, ackSeq: null });
     }
 
     const out = { ok: true, ...resUpd };
@@ -898,6 +966,12 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
     if (!targetId) {
       throw makeToolError("请使用专属 Agent Token 连接，或在参数中指定 agent_id", "missing_agent_id", 400);
     }
+    if (ctx.actorKind === "device") {
+      const targetAg = store.getAgent(targetId);
+      if (targetAg && targetAg.device_id !== ctx.rawActor.id) {
+        throw makeToolError("设备凭据无权检查其他设备的 Agent 收件箱", "forbidden", 403);
+      }
+    }
 
     store.touchAgentSeen(targetId);
     let checked = taskService.checkAgentInbox(targetId);
@@ -937,10 +1011,13 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
     const taskId = String(args.task_id || "").trim();
     const targetId = ctx.actorKind === "agent"
       ? ctx.agentId
-      : ctx.agentId !== "owner"
+      : ctx.actorKind === "device"
         ? ctx.agentId
-        : "";
+        : ctx.agentId !== "owner"
+          ? ctx.agentId
+          : "";
     if (targetId) store.touchAgentSeen(targetId);
+    else if (ctx.actorKind === "device") store.touchDeviceSeen(ctx.rawActor.id);
 
     if (taskId) {
       const existing = store.getTask(taskId);
@@ -948,21 +1025,29 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
       if (!actorCanOperateTaskAsWorker(ctx.rawActor, existing, store)) {
         throw makeToolError("无权以执行方认领此任务", "forbidden", 403);
       }
-      const allowed = ctx.actorKind === "owner" ? null : ctx.actorKind === "agent" ? [ctx.agentId] : null;
+      const allowed = ctx.actorKind === "owner"
+        ? null
+        : ctx.actorKind === "agent"
+          ? [ctx.agentId]
+          : ctx.actorKind === "device"
+            ? store.listAgents({ device_id: ctx.rawActor.id }).map((a) => a.id)
+            : [];
       const task = taskService.claimTaskById(taskId, {
-        claimant: targetId || existing.to_agent_id,
+        claimant: targetId || (ctx.actorKind === "device" ? ctx.rawActor.id : existing.to_agent_id),
         allowedAgentIds: allowed,
         leaseSec: args.lease_sec,
       });
       return { ok: true, task };
     }
 
-    const candidateIds = targetId
-      ? [targetId]
-      : store.listAgents({ enabled: true }).map((a) => a.id);
+    const candidateIds = ctx.actorKind === "device"
+      ? (targetId ? [targetId] : store.listAgents({ device_id: ctx.rawActor.id, enabled: true }).map((a) => a.id))
+      : targetId
+        ? [targetId]
+        : store.listAgents({ enabled: true }).map((a) => a.id);
     const task = taskService.claimNext({
       agentIds: candidateIds,
-      claimant: targetId || "owner",
+      claimant: targetId || (ctx.actorKind === "device" ? ctx.rawActor.id : "owner"),
       leaseSec: args.lease_sec,
     });
     return { ok: true, task };
@@ -1064,9 +1149,11 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
     }
     const ownerNode = ctx.actorKind === "agent"
       ? ctx.agentId
-      : ctx.agentId && ctx.agentId !== "owner"
-        ? ctx.agentId
-        : "owner";
+      : ctx.actorKind === "device"
+        ? (ctx.agentId || ctx.rawActor.id)
+        : ctx.agentId && ctx.agentId !== "owner"
+          ? ctx.agentId
+          : "owner";
     const meta = ctx.fileStore.put({
       buffer: buf,
       name,
@@ -1169,6 +1256,8 @@ async function handleSingleRpc(msg, ctx) {
   if (method === "initialize") {
     if (ctx.agentId && ctx.agentId !== "owner") {
       ctx.store.touchAgentSeen(ctx.agentId);
+    } else if (ctx.actorKind === "device" && ctx.rawActor?.id) {
+      ctx.store.touchDeviceSeen(ctx.rawActor.id);
     }
     const clientProto = msg.params?.protocolVersion;
     const protocolVersion = typeof clientProto === "string" && clientProto.trim()
@@ -1205,6 +1294,8 @@ async function handleSingleRpc(msg, ctx) {
   if (method === "tools/list") {
     if (ctx.agentId && ctx.agentId !== "owner") {
       ctx.store.touchAgentSeen(ctx.agentId);
+    } else if (ctx.actorKind === "device" && ctx.rawActor?.id) {
+      ctx.store.touchDeviceSeen(ctx.rawActor.id);
     }
     return {
       jsonrpc: "2.0",
@@ -1296,15 +1387,15 @@ export async function handleMcpRpcMessage(payload, ctx) {
 // 本机 Stdio MCP 入口（`ah mcp`）：通过标准输入输出接收 JSON-RPC 2.0，携带本地或环境变量凭据转发给 Hub `/api/v1/mcp`。
 export async function runMcpStdioCommand(
   args = [],
-  { configDir, stdin = process.stdin, stdout = process.stdout } = {}
+  { configDir, stdin = process.stdin, stdout = process.stdout, env = process.env } = {}
 ) {
   const flags = parseSimpleFlags(args);
   const cfg = loadConfigJson(configDir);
 
   const hubUrl = String(
     flags.hub ||
-      process.env.AH_URL ||
-      process.env.AH_HUB_URL ||
+      env.AH_URL ||
+      env.AH_HUB_URL ||
       readLiveHubUrl(configDir) ||
       cfg.hubUrl ||
       "http://127.0.0.1:8787"
@@ -1312,16 +1403,16 @@ export async function runMcpStdioCommand(
 
   const token = String(
     flags.token ||
-      process.env.AH_TOKEN ||
-      process.env.AH_API_TOKEN ||
+      env.AH_TOKEN ||
+      env.AH_API_TOKEN ||
       loadOwnerToken(configDir) ||
       cfg.agentToken ||
       cfg.deviceToken ||
       ""
   ).trim();
 
-  const agentId = String(flags.agent || process.env.AH_AGENT || process.env.AH_AGENT_ID || cfg.agentId || "").trim();
-  const role = String(flags.role || process.env.AH_ROLE || "").trim();
+  const agentId = String(flags.agent || env.AH_AGENT || env.AH_AGENT_ID || cfg.agentId || "").trim();
+  const role = String(flags.role || env.AH_ROLE || "").trim();
 
   const client = new GatewayClient(hubUrl, {
     token,

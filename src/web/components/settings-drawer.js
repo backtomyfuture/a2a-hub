@@ -60,7 +60,7 @@ export function renderSettingsDrawer(root) {
         <div class="row-between" style="margin-bottom:14px">
           <div>
             <h2 style="margin:0;font-size:18px">通知与安全设置</h2>
-            <div class="muted" style="font-size:12px">常用基础配置，保存在本机安全配置文件中（仅本机可读）</div>
+            <div class="muted" style="font-size:12px">配置告警推送与审批偏好，保存在本机安全配置文件中</div>
           </div>
           <button class="btn btn-ghost btn-sm" id="settings-drawer-close" type="button">关闭</button>
         </div>
@@ -139,27 +139,31 @@ export function renderSettingsDrawer(root) {
                 <input type="number" min="0" max="43200" name="approval_timeout_min" value="${escapeHtml(String(ap.timeout_min ?? 1440))}" />
               </label>
             </div>
-            <h4 style="margin:6px 0 0;font-size:13px">飞书卡片确认（无需公网回调地址）</h4>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-              <label class="field">
-                <span>App ID</span>
-                <input type="text" name="feishu_app_id" value="${escapeHtml(fa.app_id || "")}" placeholder="cli_xxxxxxxxxxxxxxxx" />
-              </label>
-              <label class="field">
-                <span>App Secret</span>
-                <input type="password" name="feishu_app_secret" placeholder="${fa.app_secret_set ? "已配置（留空不改）" : ""}" />
-              </label>
-            </div>
-            <label class="field">
-              <span>允许谁确认（邮箱 / 手机号 / 应用 open_id，逗号分隔；只有他们点击有效，并会收到私聊卡片）</span>
-              <input type="text" name="feishu_approvers" value="${escapeHtml(fa.approvers || "")}" placeholder="you@company.com, 13800000000" />
-            </label>
-            <label class="field">
-              <span>同时发一份到群（chat_id，可选）</span>
-              <input type="text" name="feishu_chat_id" value="${escapeHtml(fa.chat_id || "")}" placeholder="oc_xxx" />
-            </label>
-            ${fa.status?.last_send?.error ? `<div class="muted" style="font-size:12px;color:var(--danger)">最近一次发卡片失败：${escapeHtml(fa.status.last_send.error)}</div>` : ""}
-            ${fa.status?.last_error ? `<div class="muted" style="font-size:12px;color:var(--danger)">最近错误：${escapeHtml(fa.status.last_error)}</div>` : ""}
+            <details class="adv-details" ${fa.status?.last_error || fa.status?.last_send?.error ? "open" : ""}>
+              <summary>高级企业集成：飞书自建应用审批（${escapeHtml(feishuStateText)}，无需公网回调）</summary>
+              <div class="stack-md" style="margin-top:10px">
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                  <label class="field">
+                    <span>App ID</span>
+                    <input type="text" name="feishu_app_id" value="${escapeHtml(fa.app_id || "")}" placeholder="cli_xxxxxxxxxxxxxxxx" />
+                  </label>
+                  <label class="field">
+                    <span>App Secret</span>
+                    <input type="password" name="feishu_app_secret" placeholder="${fa.app_secret_set ? "已配置（留空不改）" : ""}" />
+                  </label>
+                </div>
+                <label class="field">
+                  <span>允许谁确认（邮箱 / 手机号 / 应用 open_id，逗号分隔；只有他们点击有效，并会收到私聊卡片）</span>
+                  <input type="text" name="feishu_approvers" value="${escapeHtml(fa.approvers || "")}" placeholder="you@company.com, 13800000000" />
+                </label>
+                <label class="field">
+                  <span>同时发一份到群（chat_id，可选）</span>
+                  <input type="text" name="feishu_chat_id" value="${escapeHtml(fa.chat_id || "")}" placeholder="oc_xxx" />
+                </label>
+                ${fa.status?.last_send?.error ? `<div class="muted" style="font-size:12px;color:var(--danger)">最近一次发卡片失败：${escapeHtml(fa.status.last_send.error)}</div>` : ""}
+                ${fa.status?.last_error ? `<div class="muted" style="font-size:12px;color:var(--danger)">最近错误：${escapeHtml(fa.status.last_error)}</div>` : ""}
+              </div>
+            </details>
             <div class="row-between">
               <span></span>
               <button type="submit" class="btn btn-primary btn-sm">保存确认设置</button>

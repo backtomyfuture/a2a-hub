@@ -19,67 +19,23 @@ import {
   extractSignedDecisions,
   isHubPublicKey,
   pickSignedDecision,
+  verifyDecision,
 } from "../core/approval-sign.mjs";
 import { runDetachedCommand } from "../core/proc.mjs";
 import { formatCliFailure, parseCliOutput, renderWorkerCommand } from "../core/receipt.mjs";
 import { SessionStore } from "../core/session-store.mjs";
-import { extractHubFileId } from "../store/files.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
+import { buildTaskPrompt, prepareTaskRunDir, sleepAbortable } from "./task-runner.mjs";
 
 const DEFAULT_RISK_PATTERNS = [
-  /\brm\s+-rf\b/i,
+  /\brm\s+-[a-z]*r[a-z]*f\b/i,
+  /\brm\s+-[a-z]*f[a-z]*r\b/i,
   /\bsudo\b/i,
-  /\bgit\s+push\s+--force\b/i,
-  /\bdrop\s+table\b/i,
+  /\bgit\s+push\b[^\n]*(?:\s--force(?:-with-lease)?\b|\s-f\b)/i,
+  /\bdrop\s+(?:table|database)\b/i,
+  /\b(?:curl|wget)\b[\s\S]*?\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/i,
+  /\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=)\b/i,
 ];
-
-function collectTaskAttachments(task) {
-  const all = [];
-  if (Array.isArray(task?.attachments)) {
-    for (const att of task.attachments) {
-      if (att) all.push(att);
-    }
-  }
-  if (Array.isArray(task?.messages)) {
-    for (const m of task.messages) {
-      if (!Array.isArray(m?.attachments)) continue;
-      for (const att of m.attachments) {
-        if (att) all.push(att);
-      }
-    }
-  }
-  const seen = new Set();
-  const deduped = [];
-  for (const att of all) {
-    const fid = extractHubFileId(att);
-    const key = fid
-      ? `hub:${fid}`
-      : typeof att === "string"
-        ? `str:${att.trim()}`
-        : String(att?.uri || att?.url || JSON.stringify(att));
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    deduped.push(att);
-  }
-  return deduped;
-}
-
-
-function sleepAbortable(ms, signal) {
-  if (!ms || ms <= 0 || signal?.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    if (typeof timer.unref === "function") timer.unref();
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
 
 export class DeviceDaemon {
   constructor({
@@ -173,152 +129,18 @@ export class DeviceDaemon {
     return this.workers.find((w) => w.key === key) || null;
   }
 
-  _buildPrompt(task, { downloaded = [], failedDownloads = [], externalAttachments = [], inputPath = "" } = {}) {
-    const parts = [];
-    // 在指令开头固定写入当前执行节点的真实身份，防止同 Thread 多节点并发扇出时自报身份错位。
-    parts.push("### 当前执行节点身份");
-    parts.push(`- 你的 Agent ID：${task.to_agent_id}`);
-    parts.push(`- 所属设备：${this.deviceId}`);
-    parts.push(`- 任务 ID：${task.id}`);
-    parts.push(`- 线程 ID：${task.context_id}`);
-    parts.push(`- 发起方：${task.from_node}`);
-    parts.push("");
-
-    if (Array.isArray(task.context_history) && task.context_history.length > 0) {
-      parts.push("### 同线程其他/前序任务记录（仅供参考，非你本节点身份）");
-      for (const h of task.context_history) {
-        parts.push(`- [${h.to_agent_id} | ${h.state}] ${h.title}: ${h.summary || h.input_text}`);
-      }
-      parts.push("");
-    }
-    const msgs = Array.isArray(task.messages) ? task.messages : [];
-    const extraNotes = msgs.filter((m) => m.kind === "answer" || m.kind === "auth_decision");
-    parts.push("### 当前任务目标");
-    if (task.title) parts.push(`标题：${task.title}`);
-    if (task.input_text) {
-      parts.push(task.input_text);
-    } else if (!task.title) {
-      parts.push("(未提供具体任务文本)");
-    }
-    if (extraNotes.length > 0) {
-      parts.push("");
-      parts.push("### 机主/发起方最新补充说明");
-      for (const n of extraNotes) {
-        parts.push(`- [${n.kind}] ${n.body}`);
-      }
-    }
-    if (downloaded.length > 0 || failedDownloads.length > 0 || externalAttachments.length > 0) {
-      parts.push("");
-      parts.push("### 任务附件");
-      for (const d of downloaded) {
-        const sizePart = Number.isFinite(Number(d.size)) ? `${d.size} bytes` : "未知大小";
-        const mimePart = d.mime ? `, ${d.mime}` : "";
-        parts.push(`- [已下载] ${d.name} (${sizePart}${mimePart}) | URI: ${d.uri} | 本机绝对路径: ${d.local_path}`);
-      }
-      for (const f of failedDownloads) {
-        parts.push(`- [下载失败] ${f.name} | URI: ${f.uri} | 原因: ${f.error}（如任务依赖该附件，请在回执中如实说明读取失败及原因）`);
-      }
-      for (const ex of externalAttachments) {
-        parts.push(`- [外部附件] ${ex.name} | URL: ${ex.uri}`);
-      }
-      if (downloaded.length > 0) {
-        parts.push("提示：以上 [已下载] 附件已自动落盘到本机上述绝对路径，请直接使用本地文件读取工具查看内容。");
-      }
-      if (inputPath) {
-        parts.push(`完整任务输入元数据 JSON：${inputPath}`);
-      }
-    }
-    return parts.join("\n");
+  _buildPrompt(task, opts = {}) {
+    return buildTaskPrompt(task, { ...opts, deviceId: this.deviceId });
   }
 
   async _prepareRunDir(task) {
-    const runDir = path.join(this.configDir, "runs", sanitizeSlug(task.id, "task"));
-    fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
-
-    const downloaded = [];
-    const failedDownloads = [];
-    const externalAttachments = [];
-    const attachments = collectTaskAttachments(task);
-    if (attachments.length > 0) {
-      const filesDir = path.join(runDir, "files");
-      fs.mkdirSync(filesDir, { recursive: true });
-      const usedNames = new Set();
-      for (let idx = 0; idx < attachments.length; idx++) {
-        const att = attachments[idx];
-        const fileId = extractHubFileId(att);
-        if (fileId) {
-          const uri = (typeof att === "object" && att?.uri) || `hub://files/${fileId}`;
-          const displayName = path.basename(String((typeof att === "object" && att?.name) || `${fileId}.bin`)).slice(0, 200) || `${fileId}.bin`;
-          try {
-            const buf = await this.client.downloadFile(fileId);
-            const fname = usedNames.has(displayName) ? `${idx + 1}_${displayName}` : displayName;
-            usedNames.add(fname);
-            const dest = path.join(filesDir, fname);
-            fs.writeFileSync(dest, buf, { mode: 0o600 });
-            downloaded.push({
-              id: fileId,
-              uri,
-              name: displayName,
-              mime: (typeof att === "object" && att?.mime) || "",
-              size: buf.byteLength,
-              local_path: dest,
-            });
-          } catch (err) {
-            const errMsg = err?.message || String(err);
-            this.logger.warn?.(`[device-daemon] 下载任务 ${task.id} 附件 ${fileId} 失败: ${errMsg}`);
-            failedDownloads.push({
-              id: fileId,
-              uri,
-              name: displayName,
-              error: errMsg,
-            });
-          }
-        } else {
-          const extUri = typeof att === "string" ? att.trim() : String(att?.uri || att?.url || "").trim();
-          if (extUri) {
-            externalAttachments.push({
-              uri: extUri,
-              name: (typeof att === "object" && att?.name) || extUri.split("/").pop() || "attachment",
-              ...(typeof att === "object" && att?.mime ? { mime: att.mime } : {}),
-              ...(typeof att === "object" && Number.isFinite(Number(att?.size)) ? { size: Number(att.size) } : {}),
-            });
-          }
-        }
-      }
-    }
-
-    const inputObj = {
-      task_id: task.id,
-      context_id: task.context_id,
-      from_node: task.from_node,
-      to_agent_id: task.to_agent_id,
-      device_id: this.deviceId,
-      run_dir: runDir,
-      title: task.title,
-      input_text: task.input_text,
-      params: task.params || {},
-      attachments,
-      downloaded_files: downloaded,
-      failed_downloads: failedDownloads,
-      external_attachments: externalAttachments,
-      context_history: task.context_history || [],
-      messages: task.messages || [],
-    };
-    const inputPath = path.join(runDir, "input.json");
-    fs.writeFileSync(inputPath, JSON.stringify(inputObj, null, 2), { mode: 0o600 });
-    try { fs.chmodSync(inputPath, 0o600); } catch {}
-
-    const promptText = this._buildPrompt(task, {
-      downloaded,
-      failedDownloads,
-      externalAttachments,
-      inputPath,
+    return await prepareTaskRunDir(task, {
+      configDir: this.configDir,
+      client: this.client,
+      deviceId: this.deviceId,
+      logTag: "device-daemon",
+      logger: this.logger,
     });
-    const promptPath = path.join(runDir, "prompt.txt");
-    fs.writeFileSync(promptPath, promptText, { mode: 0o600 });
-    try { fs.chmodSync(promptPath, 0o600); } catch {}
-
-    return { runDir, inputPath, promptPath, promptText };
   }
 
   async executeTask(task) {
@@ -332,6 +154,7 @@ export class DeviceDaemon {
     const authReq = extractLastAuthRequest(task);
     const decisions = extractSignedDecisions(task);
     const needApproval = worker.approval_policy === "always" || Boolean(authReq);
+    let lastApprovedDecisionIdx = -1;
 
     if (needApproval) {
       if (!authReq) {
@@ -351,12 +174,35 @@ export class DeviceDaemon {
         await this.client.fail(task.id, { error: "审批签名无效或未批准", retryable: false });
         return;
       }
-    } else if (worker.approval_policy === "risk") {
-      const hitRisk = DEFAULT_RISK_PATTERNS.some((re) => re.test(task.input_text || ""));
-      if (hitRisk && decisions.length === 0) {
+      const msgsAll = Array.isArray(task.messages) ? task.messages : [];
+      for (let i = msgsAll.length - 1; i >= 0; i--) {
+        const m = msgsAll[i];
+        if (m?.kind !== "auth_decision") continue;
+        const mDecision = String(m.data?.decision || m.body || "");
+        const mSig = m.signature || m.data?.signature || "";
+        if (
+          mDecision === "approved" &&
+          verifyDecision(this.hubPublicKey, { taskId: task.id, requestId: reqId, decision: "approved" }, mSig)
+        ) {
+          lastApprovedDecisionIdx = i;
+          break;
+        }
+      }
+    }
+
+    if (worker.approval_policy === "risk") {
+      // 独立检查未覆盖在已批准签名之后的新增文本：
+      // 1) 首次未审批时扫描原始指令与全部追问补答；
+      // 2) 曾经审批过但后续（如机主或发起方补答）又追加了新的高危指令时，也必须重新发起审批。
+      const msgs = Array.isArray(task.messages) ? task.messages : [];
+      const unscannedMsgs = lastApprovedDecisionIdx >= 0 ? msgs.slice(lastApprovedDecisionIdx + 1) : msgs;
+      const answerTexts = unscannedMsgs.filter((m) => m.kind === "answer" && m.body).map((m) => String(m.body));
+      const riskTexts = lastApprovedDecisionIdx >= 0 ? answerTexts : [String(task.input_text || ""), ...answerTexts];
+      const hitText = riskTexts.find((txt) => DEFAULT_RISK_PATTERNS.some((re) => re.test(txt)));
+      if (hitText) {
         await this.client.requestAuth(task.id, {
-          reason: "任务文本命中高危命令关键词，等待机主确认放行",
-          commandPreview: String(task.input_text || "").slice(0, 200),
+          reason: "任务文本或补充回复命中高危命令关键词，等待机主确认放行",
+          commandPreview: hitText.slice(0, 200),
           riskLevel: "high",
         });
         return;

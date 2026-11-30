@@ -153,7 +153,10 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
     if (!targetAgent) throw new Error("请指定 --agent <leader_id>");
     const r = await client.getAgentUpdates(targetAgent, {
       since: flags.since,
+      ack: flags.ack,
       advance: Boolean(flags.new || flags.advance),
+      full: Boolean(flags.full),
+      includeWorking: Boolean(flags["include-working"] || flags.include_working),
     });
     io.log(JSON.stringify(r, null, 2));
     return 0;
@@ -382,6 +385,8 @@ const BOOLEAN_FLAGS = new Set([
   "check",
   "new",
   "advance",
+  "full",
+  "include-working",
   "retryable",
   "foreground",
 ]);

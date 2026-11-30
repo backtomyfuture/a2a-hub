@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn as defaultSpawn } from "node:child_process";
+import { isPidAlive as defaultIsPidAlive } from "../core/daemon-lock.mjs";
 
 const defaultSleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
@@ -295,16 +296,6 @@ function parseServiceEnvFile(configDir, fsImpl = fs) {
     return map;
   } catch {
     return null;
-  }
-}
-
-function defaultIsPidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e?.code === "EPERM";
   }
 }
 

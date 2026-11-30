@@ -259,9 +259,13 @@ function renderThroughputPanel(tasks, agentMap) {
   const topAgents = [...perAgent.entries()].sort((a, b) => b[1].ok + b[1].fail - (a[1].ok + a[1].fail)).slice(0, 3);
   const hourLabel = (i) => String(new Date(startMs + i * HOUR).getHours()).padStart(2, "0") + ":00";
 
+  const isOpen = store.homeThroughputOpen !== null && store.homeThroughputOpen !== undefined
+    ? Boolean(store.homeThroughputOpen)
+    : fail > 0;
+
   return `
-    <section class="panel">
-      <div class="panel-head">
+    <details class="panel" id="home-throughput-details" ${isOpen ? "open" : ""}>
+      <summary class="panel-head" style="cursor:pointer;list-style:none">
         <h3 class="panel-title">${uiIcon("activity", 14)} 近 24 小时</h3>
         <div class="tp-metrics">
           <span><strong>${ok}</strong> 完成</span>
@@ -269,7 +273,7 @@ function renderThroughputPanel(tasks, agentMap) {
           <span><strong>${total ? Math.round((ok / total) * 100) : "-"}${total ? "%" : ""}</strong> 成功率</span>
           <span><strong>${median === null ? "-" : shortDuration(median)}</strong> 平均耗时</span>
         </div>
-      </div>
+      </summary>
       ${
         total
           ? `<div class="tp-body">
@@ -306,7 +310,7 @@ function renderThroughputPanel(tasks, agentMap) {
             </div>`
           : `<div class="panel-empty">近 24 小时还没有结束的任务</div>`
       }
-    </section>
+    </details>
   `;
 }
 
@@ -460,11 +464,13 @@ export function renderHomeView(container, refreshFn) {
   const fail24h = failedTasks.filter((t) => Number(t.updated_at || t.created_at || 0) >= cutoff24h).length;
 
   const onlineDevices = devices.filter((d) => d.online).length;
+  const offlineEnabledDevices = devices.filter((d) => d.enabled !== false && !d.online);
   const onlineAgents = agents.filter((a) => a.online && a.enabled).length;
   const activeSlots = devices.reduce((sum, d) => sum + Number(d.active_count || 0), 0);
   const totalSlots = devices.filter((d) => d.enabled !== false).reduce((sum, d) => sum + Number(d.max_concurrent || 0), 0);
 
-  const abnormalCount = schedules.filter(isAbnormalSchedule).length;
+  const abnormalSchedules = schedules.filter(isAbnormalSchedule);
+  const abnormalCount = abnormalSchedules.length;
   const healthyCount = schedules.filter((sch) => sch.health === "healthy" || sch.health === "running").length;
   const runningSchCount = schedules.filter((sch) => sch.health === "running").length;
 
@@ -539,6 +545,38 @@ export function renderHomeView(container, refreshFn) {
     </section>
 
     ${
+      offlineEnabledDevices.length || abnormalCount
+        ? `<section class="home-anomaly-strip" id="home-anomaly-strip">
+            <span class="home-anomaly-label">${uiIcon("alert", 13)} 需关注异常：</span>
+            <div class="home-anomaly-items">
+              ${offlineEnabledDevices
+                .slice(0, 4)
+                .map(
+                  (d) => `<button type="button" class="pill pill-danger home-anomaly-chip" data-focus-device="${escapeHtml(d.id)}" title="点击查看设备状态">电脑离线 · ${escapeHtml(d.name || d.id)} (${formatRelativeTime(d.last_seen_at)})</button>`
+                )
+                .join("")}
+              ${
+                offlineEnabledDevices.length > 4
+                  ? `<button type="button" class="pill pill-danger home-anomaly-chip" data-anomaly-goto-agents="1">还有 ${offlineEnabledDevices.length - 4} 台设备离线 →</button>`
+                  : ""
+              }
+              ${abnormalSchedules
+                .slice(0, 4)
+                .map(
+                  (sch) => `<button type="button" class="pill pill-warning home-anomaly-chip" data-anomaly-goto-schedules="1" title="点击查看异常定时任务">定时异常 · ${escapeHtml(sch.name)}</button>`
+                )
+                .join("")}
+              ${
+                abnormalSchedules.length > 4
+                  ? `<button type="button" class="pill pill-warning home-anomaly-chip" data-anomaly-goto-schedules="1">还有 ${abnormalSchedules.length - 4} 项定时异常 →</button>`
+                  : ""
+              }
+            </div>
+          </section>`
+        : ""
+    }
+
+    ${
       totalPending
         ? `<section id="home-actions-section" style="margin-bottom:18px">
             <div class="section-header" style="margin-top:0">
@@ -571,7 +609,6 @@ export function renderHomeView(container, refreshFn) {
 
     <div class="dashboard-grid">
       <div class="dashboard-main">
-        ${renderThroughputPanel(tasks, agentMap)}
         <section class="panel">
           <div class="panel-head">
             <div class="row" style="gap:10px;flex-wrap:nowrap;min-width:0">
@@ -602,6 +639,7 @@ export function renderHomeView(container, refreshFn) {
               : ""
           }
         </section>
+        ${renderThroughputPanel(tasks, agentMap)}
       </div>
 
       <aside class="dashboard-side">
@@ -620,6 +658,16 @@ export function renderHomeView(container, refreshFn) {
   container.querySelector("#kpi-nodes")?.addEventListener("click", () => setState({ activeTab: "agents" }));
   container.querySelector("#kpi-schedules")?.addEventListener("click", () => {
     setState(abnormalCount > 0 ? { activeTab: "schedules", scheduleFilter: "abnormal" } : { activeTab: "schedules" });
+  });
+
+  container.querySelector("#home-throughput-details")?.addEventListener("toggle", (e) => {
+    store.homeThroughputOpen = Boolean(e.currentTarget.open);
+  });
+  container.querySelectorAll("[data-anomaly-goto-agents]").forEach((el) => {
+    el.addEventListener("click", () => setState({ activeTab: "agents" }));
+  });
+  container.querySelectorAll("[data-anomaly-goto-schedules]").forEach((el) => {
+    el.addEventListener("click", () => setState({ activeTab: "schedules", scheduleFilter: "abnormal" }));
   });
 
   container.querySelector("#home-goto-threads")?.addEventListener("click", () => setState({ activeTab: "threads" }));

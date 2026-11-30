@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `submitted` | 已提交排队，等待认领 | `working`, `auth-required`, `canceled`, `rejected` |
 | `working` | 已由执行者锁定（持有租约 `lease_until`）执行中 | `completed`, `failed`, `submitted` (可重试/租约超时重排), `input-required`, `auth-required`, `canceled` |
-| `input-required` | 执行阻塞，等待发起方或机主补充回答 | `submitted` (收到 `reply`), `canceled` |
+| `input-required` | 执行阻塞，等待发起方或机主补充回答 | `submitted` (收到 `reply`), `auth-required` (非机主补充高危/审批任务触发重审), `canceled` |
 | `auth-required` | 命中高危规则或预检策略，等待机主签名放行 | `submitted` (机主签名 `approve`), `rejected` (机主 `deny`), `canceled` |
 | `completed` | 成功完成（终态，不可重开） | — |
 | `failed` | 执行失败且耗尽重试预算（终态） | — |
@@ -31,6 +31,7 @@
 - **认证与控制台状态**：
   - `GET /api/v1/auth/session`, `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`
   - `GET /api/v1/state` (`owner`)
+  - `GET /api/v1/status/brief`（`owner` 或 `leader`：一句话全局健康简报、全量状态计数、阻塞/异常摘要）
   - `GET /api/v1/poll?since=<seq>&timeout=<sec<=40>` (`owner`)
 - **电脑宿主设备**：
   - `POST|GET /api/v1/devices`, `PATCH|DELETE /api/v1/devices/:id`, `POST /api/v1/devices/:id/rotate-token` (`owner`)
@@ -39,7 +40,7 @@
   - `GET /api/v1/agents`（全网已激活能力目录，不含敏感密钥）
   - `POST /api/v1/agents`, `PATCH|DELETE /api/v1/agents/:id`, `POST /api/v1/agents/:id/rotate-token`, `GET /api/v1/agents/:id/onboarding`, `POST /api/v1/agents/:id/webhook-test` (`owner`)
   - `POST /api/v1/agents/register`, `GET /api/v1/agents/:id/{check,poll,inbox}` (`agent` 仅限自身或 `owner`)
-  - `GET /api/v1/agents/:id/updates?since=<seq>&new=1` (`leader` 仅限自身或 `owner`)
+  - `GET /api/v1/agents/:id/updates?since=<seq>&ack=<seq>&new=1&full=1&include_working=1`（`leader` 仅限自身或 `owner`；默认过滤纯 `submitted`/`working` 噪音并精简 `input_text` 与重复回执正文，保留单份回执、可重试回退及 `threads_summary`；传 `ack=<seq>` 先确认再拉取且不预推进本次新水位，实现至少投递一次；未传 `ack` 时为兼容存量客户端保持 `new=1`/`advance` 推进约定；`full=1` 返回全量任务）
 - **定时调度与状态报备（`schedules`）**：
   - `GET /api/v1/schedules` (`owner`)
   - `POST /api/v1/schedules/:sid/runs`（`agent` 自动绑定自身身份，或 `owner` 指定 `agent_id`；默认返回精简 JSON，传 `full=1` 返回完整详情）
@@ -57,7 +58,7 @@
   - `POST /api/v1/tasks/resolve-all`（严格限 `owner`，支持可选 `context_id` / `since_ms` 精确范围，批量将未处理的失败/已拒绝任务标为已处理以消红）
   - `POST /api/v1/tasks/:id/{claim,heartbeat,complete,fail,ask,auth,reply,cancel}`
   - `POST /api/v1/tasks/:id/{resolve,retry}`、`DELETE /api/v1/tasks/:id`（严格限 `owner`；`resolve` 标为已处理、`retry` 由机主接管同线程重派并自动消红旧失败且报告过期剔除附件、`DELETE` 仅允许删除已结束的终态任务并级联清理其历史消息）
-  - `POST /api/v1/approvals/:taskId/decide`（**严格限 `owner`**，使用 Ed25519 私钥签名）
+  - `POST /api/v1/approvals/:taskId/decide`（**严格限 `owner`**，使用 Ed25519 私钥签名；注：曾触发过 `auth_request` 或策略为 `always` 的任务处于 `input-required` 时，非机主 `reply` 会作废旧审批并重开新 `request_id` 转回 `auth-required`，机主本人 `reply` 则直接恢复 `submitted`）
   - `GET /api/v1/threads`, `GET|DELETE /api/v1/threads/:contextId`（`DELETE` 严格限 `owner`，且仅允许删除不含活跃任务的线程）
   - `POST /api/v1/files`, `GET /api/v1/files/:id`, `GET /api/v1/files/:id/meta`
 

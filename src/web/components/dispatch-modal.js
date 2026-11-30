@@ -1,7 +1,7 @@
 import { api } from "../api.js";
 import { agentAvatar, agentStatusOf, deviceAvatar, uiIcon } from "../icons.js";
 import { setState, store } from "../state.js";
-import { agentSourceLabel, bindBackdropClose, escapeHtml, formatBytes, showToast, sortAgentsForDisplay, sortDevicesForDisplay } from "../utils.js";
+import { agentSourceLabel, bindBackdropClose, escapeHtml, formatBytes, showToast, sortAgentsForDisplay, sortDevicesForDisplay, uploadFilesToAttachments } from "../utils.js";
 
 let pendingFiles = [];
 let draftGoal = "";
@@ -801,23 +801,12 @@ export function renderDispatchModal(root, refreshFn) {
     const submitBtn = root.querySelector("#dispatch-submit-btn");
     const origBtnText = submitBtn?.textContent || "立即发送";
 
-    const uploadAllPending = async () => {
-      const uploadedAttachments = [];
-      for (let i = 0; i < pendingFiles.length; i++) {
-        if (submitBtn) submitBtn.textContent = `正在上传附件 (${i + 1}/${pendingFiles.length})...`;
-        const up = await api.uploadFile(pendingFiles[i]);
-        const f = up.file;
-        uploadedAttachments.push({
-          id: f.id,
-          uri: f.uri,
-          name: f.name,
-          mime: f.mime,
-          size: f.size,
-          sha256: f.sha256,
-        });
-      }
-      return uploadedAttachments;
-    };
+    const uploadAllPending = () =>
+      uploadFilesToAttachments(pendingFiles, {
+        onProgress: (cur, total) => {
+          if (submitBtn) submitBtn.textContent = `正在上传附件 (${cur}/${total})...`;
+        },
+      });
 
     try {
       if (mode === "quick") {
@@ -844,7 +833,8 @@ export function renderDispatchModal(root, refreshFn) {
           ...(uploadedAttachments.length ? { attachments: uploadedAttachments } : {}),
         });
         resetDispatchModalState();
-        showToast(res.workflow_run ? "已发起多人并行 + 自动汇总协作" : `已派发 ${res.tasks.length} 个任务`);
+        const warnSuffix = Array.isArray(res.warnings) && res.warnings.length ? `（提示：${res.warnings[0]}）` : "";
+        showToast(res.workflow_run ? `已发起多人并行 + 自动汇总协作${warnSuffix}` : `已派发 ${res.tasks.length} 个任务${warnSuffix}`);
         setState({
           showDispatchModal: false,
           dispatchMode: "quick",

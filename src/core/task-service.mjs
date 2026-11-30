@@ -3,7 +3,7 @@
 // Ed25519 审批签名放行与 Leader 增量水位消费；全部状态变更都在单事务中完成。
 
 import { actorCanAccessFile } from "../server/auth.mjs";
-import { randomId } from "../store/db.mjs";
+import { randomId, serializeMessage, serializeTask } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, MAX_RETRIES, STALE_MIN } from "./config.mjs";
 import { signDecision } from "./approval-sign.mjs";
@@ -26,7 +26,7 @@ export const RETRYABLE_TERMINAL_STATES = new Set(["failed", "rejected", "cancele
 const ALLOWED_TRANSITIONS = {
   submitted: new Set(["working", "auth-required", "canceled", "rejected"]),
   working: new Set(["completed", "failed", "submitted", "input-required", "auth-required", "canceled"]),
-  "input-required": new Set(["submitted", "canceled"]),
+  "input-required": new Set(["submitted", "auth-required", "canceled"]),
   "auth-required": new Set(["submitted", "rejected", "canceled"]),
   completed: new Set([]),
   failed: new Set([]),
@@ -932,13 +932,21 @@ export class TaskService {
       const now = Date.now();
       const seq = this.store.nextSeq();
       const { attachments: normalizedAttachments, fileIds } = this._resolveAttachments(attachments, { actor, fromNode });
+      const ag = this.store.getAgent(task.to_agent_id);
+      const isOwner = actor ? actor.kind === "owner" : String(fromNode) === "owner";
+      const prevMsgs = this.store.listMessages(task.id);
+      const hadAuthRequest = prevMsgs.some((m) => m.kind === "auth_request");
+      // 安全边界：任务若已走过机主审批或目标策略为 always，非机主（如 Leader）补答可能注入新指令，
+      // 必须作废旧审批并重新生成新 request_id 交由机主确认，防止复用旧 Ed25519 签名绕过审批。
+      const needsReauth = !isOwner && (ag?.approval_policy === "always" || hadAuthRequest);
+      const nextState = needsReauth ? "auth-required" : "submitted";
+
       this.store.db.prepare(`
         UPDATE tasks
-        SET state = 'submitted', claimed_by = NULL, claimed_at = NULL, lease_until = NULL, updated_at = ?, changed_seq = ?
+        SET state = ?, claimed_by = NULL, claimed_at = NULL, lease_until = NULL, updated_at = ?, changed_seq = ?
         WHERE id = ?
-      `).run(now, seq, task.id);
+      `).run(nextState, now, seq, task.id);
 
-      const ag = this.store.getAgent(task.to_agent_id);
       const msg = this.store.appendMessage({
         task_id: task.id,
         context_id: task.context_id,
@@ -958,6 +966,40 @@ export class TaskService {
           messageId: msg.id,
           createdAt: now,
         });
+      }
+
+      if (needsReauth) {
+        const reqId = randomId("req");
+        const reason = `发起方（${fromNode}）对需审批任务补充了新内容，需机主重新确认放行`;
+        const authMsg = this.store.appendMessage({
+          task_id: task.id,
+          context_id: task.context_id,
+          from_node: "hub",
+          kind: "auth_request",
+          body: reason,
+          data: {
+            request_id: reqId,
+            reason,
+            command_preview: String(body || "").slice(0, 300),
+            risk_level: "high",
+            reauth_after_reply: true,
+          },
+          created_at: now,
+        });
+        this.store.emitChange({
+          type: "task.auth_required",
+          seq,
+          taskId: task.id,
+          contextId: task.context_id,
+          fromNode: task.from_node,
+          agentId: task.to_agent_id,
+          deviceId: ag?.device_id ?? null,
+          state: "auth-required",
+          title: task.title,
+          reason,
+          messageId: authMsg.id,
+        });
+        return this.getTaskDetail(task.id, { includeContextHistory: false });
       }
 
       this.store.emitChange({
@@ -1426,41 +1468,187 @@ export class TaskService {
 
   // ---- Leader 增量拉取与 Agent 只读 Check ----
 
-  getLeaderUpdates(actorId, { sinceSeq = null, advance = false } = {}) {
-    const storedWatermark = this.store.getWatermark(actorId);
+  getLeaderUpdates(
+    actorId,
+    { sinceSeq = null, advance = false, ackSeq = null, full = false, includeWorking = false } = {}
+  ) {
+    const actorKey = String(actorId);
+    let storedWatermark = this.store.getWatermark(actorKey);
+    const hasAck = ackSeq !== null && ackSeq !== undefined && ackSeq !== "";
+    if (hasAck) {
+      const ackNum = Math.trunc(Number(ackSeq));
+      const curSeq = this.store.currentSeq();
+      const clampedAck = Number.isFinite(ackNum) ? Math.min(ackNum, curSeq) : 0;
+      if (clampedAck > storedWatermark) {
+        this.store.setWatermark(actorKey, clampedAck);
+        storedWatermark = clampedAck;
+      }
+    }
+
     const effectiveSince = sinceSeq !== null && sinceSeq !== undefined && sinceSeq !== ""
       ? Number(sinceSeq)
       : storedWatermark;
 
+    const filterNoise = !includeWorking && !full;
     const rows = this.store.db.prepare(`
       SELECT * FROM tasks
       WHERE from_node = ? AND changed_seq > ?
+      ${filterNoise ? "AND (state NOT IN ('submitted', 'working') OR (state = 'submitted' AND retry_count > 0))" : ""}
       ORDER BY changed_seq ASC
       LIMIT 200
-    `).all(String(actorId), effectiveSince);
+    `).all(actorKey, effectiveSince);
 
+    // 单次批量查询每条任务的最新一条消息，消除逐行 getTask + listMessages 的 N+1 查询
+    const latestMsgByTask = new Map();
+    if (rows.length > 0) {
+      const taskIds = rows.map((r) => r.id);
+      const placeholders = taskIds.map(() => "?").join(",");
+      const msgRows = this.store.db.prepare(`
+        SELECT m.* FROM messages m
+        INNER JOIN (
+          SELECT task_id, MAX(id) AS max_id FROM messages WHERE task_id IN (${placeholders}) GROUP BY task_id
+        ) lm ON lm.task_id = m.task_id AND lm.max_id = m.id
+      `).all(...taskIds);
+      for (const mr of msgRows) {
+        latestMsgByTask.set(mr.task_id, serializeMessage(mr));
+      }
+    }
+
+    const MAX_COMPACT_RECEIPT_CHARS = 4000;
     let maxSeq = effectiveSince;
     const updates = rows.map((r) => {
-      const task = this.store.getTask(r.id);
+      const task = serializeTask(r);
       if (task.changed_seq > maxSeq) maxSeq = task.changed_seq;
-      const msgs = this.store.listMessages(task.id);
-      const latestMsg = msgs[msgs.length - 1] || null;
+      const latestMsg = latestMsgByTask.get(task.id) || null;
+      if (full) {
+        return {
+          ...task,
+          latest_message: latestMsg,
+        };
+      }
+
+      // 默认精简回包：去除 Leader 自己写的 input_text 回显与 latest_message 里的双份回执正文拷贝，
+      // 保留单份完整回执（仅超 4000 字截断并提示 text_truncated），省 65%+ Token 且不增加二次取详情往返。
+      let compactReceipt = null;
+      if (task.receipt) {
+        const rawText = String(task.receipt.text || "");
+        const truncated = rawText.length > MAX_COMPACT_RECEIPT_CHARS;
+        const hasData = task.receipt.data && typeof task.receipt.data === "object" && Object.keys(task.receipt.data).length > 0;
+        compactReceipt = {
+          summary: task.receipt.summary || "",
+          text: truncated ? `${rawText.slice(0, MAX_COMPACT_RECEIPT_CHARS)}…` : rawText,
+          ...(truncated ? { text_truncated: true, full_text_length: rawText.length } : {}),
+          ...(Array.isArray(task.receipt.artifacts) && task.receipt.artifacts.length ? { artifacts: task.receipt.artifacts } : {}),
+          ...(Array.isArray(task.receipt.attachments) && task.receipt.attachments.length ? { attachments: task.receipt.attachments } : {}),
+          ...(hasData ? { data: task.receipt.data } : {}),
+          ...(task.receipt.usage ? { usage: task.receipt.usage } : {}),
+          ...(task.receipt.completed_by ? { completed_by: task.receipt.completed_by } : {}),
+        };
+      }
+
+      let compactLatest = null;
+      if (latestMsg) {
+        if (latestMsg.kind === "receipt" && compactReceipt) {
+          compactLatest = {
+            id: latestMsg.id,
+            kind: latestMsg.kind,
+            from_node: latestMsg.from_node,
+            created_at: latestMsg.created_at,
+          };
+        } else {
+          const rawBody = String(latestMsg.body || "");
+          const bodyTruncated = rawBody.length > 1200;
+          compactLatest = {
+            id: latestMsg.id,
+            kind: latestMsg.kind,
+            from_node: latestMsg.from_node,
+            body: bodyTruncated ? `${rawBody.slice(0, 1200)}…` : rawBody,
+            ...(bodyTruncated ? { body_truncated: true, full_body_length: rawBody.length } : {}),
+            ...(latestMsg.kind === "question" && latestMsg.data?.choices?.length
+              ? { choices: latestMsg.data.choices }
+              : {}),
+            ...(latestMsg.kind === "auth_request"
+              ? {
+                  request_id: latestMsg.data?.request_id || "",
+                  risk_level: latestMsg.data?.risk_level || "high",
+                  ...(latestMsg.data?.command_preview ? { command_preview: String(latestMsg.data.command_preview).slice(0, 300) } : {}),
+                }
+              : {}),
+            ...(latestMsg.attachments?.length ? { attachments: latestMsg.attachments } : {}),
+            created_at: latestMsg.created_at,
+          };
+        }
+      }
+
+      const hasProgress = task.progress && typeof task.progress === "object" && Object.keys(task.progress).length > 0;
       return {
-        ...task,
-        latest_message: latestMsg,
+        id: task.id,
+        context_id: task.context_id,
+        parent_task_id: task.parent_task_id,
+        ...(task.run_id ? { run_id: task.run_id, step_index: task.step_index } : {}),
+        from_node: task.from_node,
+        to_agent_id: task.to_agent_id,
+        title: task.title,
+        model: task.model,
+        state: task.state,
+        priority: task.priority,
+        source: task.source,
+        schedule_id: task.schedule_id,
+        ...(Array.isArray(task.attachments) && task.attachments.length ? { attachments: task.attachments } : {}),
+        ...(hasProgress ? { progress: task.progress } : {}),
+        receipt: compactReceipt,
+        error_message: task.error_message,
+        retry_count: task.retry_count,
+        created_at: task.created_at,
+        updated_at: task.updated_at,
+        completed_at: task.completed_at,
+        changed_seq: task.changed_seq,
+        latest_message: compactLatest,
       };
     });
 
+    // 线程级一行进度汇总：多节点并发扇出时让 Leader 一眼掌握每条线程整体进度
+    const threadsSummary = [];
+    const ctxIds = [...new Set(updates.map((u) => u.context_id).filter(Boolean))];
+    if (ctxIds.length > 0) {
+      const ctxPlaceholders = ctxIds.map(() => "?").join(",");
+      const statRows = this.store.db.prepare(
+        `SELECT context_id, state, COUNT(*) AS cnt FROM tasks WHERE context_id IN (${ctxPlaceholders}) GROUP BY context_id, state`
+      ).all(...ctxIds);
+      const byCtx = new Map();
+      for (const cid of ctxIds) byCtx.set(cid, { context_id: cid, total: 0, states: {} });
+      for (const sr of statRows) {
+        const entry = byCtx.get(sr.context_id);
+        if (!entry) continue;
+        const c = Number(sr.cnt || 0);
+        entry.total += c;
+        entry.states[sr.state] = c;
+      }
+      for (const entry of byCtx.values()) {
+        const st = entry.states;
+        const done = st.completed || 0;
+        const parts = [`${done}/${entry.total} 已完成`];
+        if (st["input-required"]) parts.push(`${st["input-required"]} 待回复`);
+        if (st["auth-required"]) parts.push(`${st["auth-required"]} 待审批`);
+        if (st.failed || st.rejected) parts.push(`${(st.failed || 0) + (st.rejected || 0)} 失败`);
+        if (st.canceled) parts.push(`${st.canceled} 已取消`);
+        if (st.working || st.submitted) parts.push(`${(st.working || 0) + (st.submitted || 0)} 进行中`);
+        threadsSummary.push({ ...entry, brief: parts.join("，") });
+      }
+    }
+
     if (advance && maxSeq > storedWatermark) {
-      this.store.setWatermark(actorId, maxSeq);
+      this.store.setWatermark(actorKey, maxSeq);
     }
 
     return {
-      actor_id: String(actorId),
+      actor_id: actorKey,
       since_seq: effectiveSince,
       watermark: advance ? Math.max(storedWatermark, maxSeq) : storedWatermark,
       next_seq: maxSeq,
+      ack_required: !advance && updates.length > 0,
       updates,
+      ...(threadsSummary.length ? { threads_summary: threadsSummary } : {}),
     };
   }
 
@@ -1470,7 +1658,7 @@ export class TaskService {
     const pendingTasks = this.store.listTasks({ to_agent_id: agent.id, state: "submitted", limit: 20 });
     const watermark = this.store.getWatermark(agent.id);
     const leaderUpdatesRow = this.store.db.prepare(
-      "SELECT COUNT(*) AS cnt FROM tasks WHERE from_node = ? AND changed_seq > ? AND state != 'submitted'"
+      "SELECT COUNT(*) AS cnt FROM tasks WHERE from_node = ? AND changed_seq > ? AND (state NOT IN ('submitted', 'working') OR (state = 'submitted' AND retry_count > 0))"
     ).get(agent.id, watermark);
     const leaderUpdatesCount = Number(leaderUpdatesRow?.cnt || 0);
 
