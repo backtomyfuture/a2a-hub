@@ -5,6 +5,7 @@ import { renderMarkdown, stripMarkdown } from "../markdown.js";
 import { setState, store } from "../state.js";
 import {
   actorDisplayName,
+  agentDisplayName,
   bindAttachmentPreview,
   bindMarkdownCopy,
   escapeHtml,
@@ -105,7 +106,7 @@ function renderConfirmCard(run, agentMap) {
 function renderActionCard(task, agentMap) {
   const isAuth = task.state === "auth-required";
   const ag = agentMap.get(task.to_agent_id);
-  const agentLabel = ag?.device_name ? `${ag.device_name} / ${ag.name}` : ag?.name || task.to_agent_id;
+  const agentLabel = ag ? agentDisplayName(ag, task.to_agent_id) : task.to_agent_id;
   const msgs = task.messages || [];
   const lastMsg = [...msgs].reverse().find((m) => m.kind === (isAuth ? "auth_request" : "question"));
   const promptText = lastMsg?.body || task.title;
@@ -181,7 +182,7 @@ function renderTaskFeed(tasks, agentMap, emptyText) {
       ${tasks
         .map((t) => {
           const ag = agentMap.get(t.to_agent_id);
-          const agentLabel = ag?.device_name ? `${ag.device_name} / ${ag.name}` : ag?.name || t.to_agent_id;
+          const agentLabel = ag ? agentDisplayName(ag, t.to_agent_id) : t.to_agent_id;
           const isErr = Boolean(t.error_message) || isFailedTaskState(t.state);
           const excerpt = t.error_message ? String(t.error_message).replace(/\s+/g, " ").trim() : stripMarkdown(t.receipt?.summary || "");
           const canCancel = t.state === "working" || t.state === "submitted";

@@ -1595,3 +1595,114 @@ test("首页定时任务：没有异常时显示项数，暂停和待运行不�
   assert.ok(badKpi.includes("共 3 项"));
   assert.ok(!badKpi.includes("1/3") && !badKpi.includes("2/3"));
 });
+
+test("任务记录: 本机工具带上电脑名，云端 Agent 只显示名字", async () => {
+  const { agentDisplayName, actorDisplayName } = await import("../src/web/utils.js");
+  assert.equal(
+    agentDisplayName({ name: "Grok CLI", kind: "device-worker", device_id: "mba", device_name: "MacBook Air" }),
+    "MacBook Air · Grok CLI",
+  );
+  assert.equal(agentDisplayName({ name: "Grok CLI", kind: "device-worker", device_id: "nuc" }), "nuc · Grok CLI");
+  assert.equal(agentDisplayName({ name: "Muse 总管", kind: "agent", role: "leader" }), "Muse 总管");
+
+  const agents = [
+    { id: "grok-mba", name: "Grok CLI", kind: "device-worker", device_id: "mba", device_name: "MacBook Air" },
+    { id: "muse", name: "Muse 总管", kind: "agent", role: "leader" },
+  ];
+  const agentMap = new Map(agents.map((a) => [a.id, a]));
+  assert.equal(actorDisplayName("grok-mba", agentMap), "MacBook Air · Grok CLI");
+  assert.equal(actorDisplayName("muse", agentMap), "Muse 总管");
+
+  const { setState, store } = await import("../src/web/state.js");
+  const { renderThreadsView } = await import("../src/web/views/threads.js");
+  const { renderHomeView } = await import("../src/web/views/home.js");
+  const now = Date.now();
+  store.threadFilter = "all";
+  store.threadSearch = "";
+  store.threadPage = 1;
+  store.homeTaskFilter = "done";
+  setState({
+    selectedThreadId: "ctx_upd",
+    selectedThreadDetail: {
+      context_id: "ctx_upd",
+      title: "ah update:同步最新版 7a5d992",
+      from_node: "owner",
+      agents: ["grok-mba", "muse"],
+      tasks: [
+        {
+          id: "tsk_upd",
+          context_id: "ctx_upd",
+          to_agent_id: "grok-mba",
+          title: "ah update:同步最新版 7a5d992",
+          state: "completed",
+          messages: [],
+          attachments: [],
+        },
+        {
+          id: "tsk_muse",
+          context_id: "ctx_upd",
+          to_agent_id: "muse",
+          title: "汇总",
+          state: "completed",
+          messages: [],
+          attachments: [],
+        },
+      ],
+    },
+    state: {
+      agents,
+      devices: [],
+      threads: [
+        {
+          context_id: "ctx_upd",
+          title: "ah update:同步最新版 7a5d992",
+          from_node: "owner",
+          agents: ["grok-mba", "muse"],
+          states: { completed: 2 },
+          task_count: 2,
+          pending_action_count: 0,
+          unresolved_failed_count: 0,
+          updated_at: now,
+        },
+      ],
+      tasks: [
+        {
+          id: "tsk_upd",
+          context_id: "ctx_upd",
+          to_agent_id: "grok-mba",
+          from_node: "owner",
+          title: "ah update:同步最新版 7a5d992",
+          state: "completed",
+          created_at: now - 1000,
+          updated_at: now,
+          completed_at: now,
+        },
+      ],
+      schedules: [],
+      pending_actions: [],
+      pending_confirms: [],
+      workflow_runs: [],
+    },
+  });
+
+  const threadListEl = { innerHTML: "", querySelectorAll: () => [] };
+  const threadPagerEl = { innerHTML: "", querySelectorAll: () => [] };
+  const threadsEl = {
+    innerHTML: "",
+    querySelector(sel) {
+      if (sel === "#thread-list") return threadListEl;
+      if (sel === "#thread-pager") return threadPagerEl;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  renderThreadsView(threadsEl, async () => {});
+  assert.ok(threadListEl.innerHTML.includes("MacBook Air · Grok CLI"));
+  assert.ok(threadsEl.innerHTML.includes("MacBook Air · Grok CLI"));
+  assert.ok(threadsEl.innerHTML.includes("Muse 总管"));
+  assert.ok(!threadsEl.innerHTML.includes("MacBook Air · Muse"));
+
+  const homeEl = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
+  renderHomeView(homeEl, async () => {});
+  assert.ok(homeEl.innerHTML.includes("MacBook Air · Grok CLI"));
+});
