@@ -1092,3 +1092,58 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("MCP Server: 未知角色（executor / assistant）tools/list 返回全部 19 个工具，且不误拒调用", async () => {
+  const { getMcpToolsForRole, MCP_TOOL_REGISTRY } = await import("../src/core/mcp/tools.mjs");
+  assert.equal(MCP_TOOL_REGISTRY.length, 19);
+  for (const role of ["executor", "assistant", "unknown", "ALL"]) {
+    const tools = getMcpToolsForRole(role);
+    assert.equal(tools.length, 19, `角色 ${role} 应回退到全部工具`);
+    assert.ok(tools.some((t) => t.name === "a2a_poll_inbox"));
+    assert.ok(tools.some((t) => t.name === "a2a_inspect"));
+    assert.ok(tools.some((t) => t.name === "a2a_dispatch_task"));
+  }
+  assert.equal(getMcpToolsForRole("leader").length < 19, true);
+  assert.equal(getMcpToolsForRole("worker").length < 19, true);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-role-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "mcp_role_tok" },
+    withDeviceDaemon: false,
+  });
+  try {
+    const owner = new GatewayClient(rt.url, { token: "mcp_role_tok" });
+    for (const role of ["executor", "assistant"]) {
+      const created = await owner.post("/api/v1/agents", {
+        id: role,
+        name: role,
+        role,
+      });
+      const client = new GatewayClient(rt.url, { token: created.token });
+      const listed = await client.post("/api/v1/mcp", {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+      });
+      const names = (listed.result?.tools || []).map((t) => t.name);
+      assert.equal(names.length, 19, `${role} 的 tools/list 应返回全部 19 个工具`);
+      assert.ok(names.includes("a2a_poll_inbox"));
+      assert.ok(names.includes("a2a_inspect"));
+      assert.ok(names.includes("a2a_dispatch_task"));
+
+      const poll = await client.post("/api/v1/mcp", {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "a2a_poll_inbox", arguments: { wait_sec: 0 } },
+      });
+      assert.equal(poll.result?.isError, false, `${role} 调用 a2a_poll_inbox 不得被误拒: ${JSON.stringify(poll).slice(0, 400)}`);
+      assert.equal(poll.result?.structuredContent?.ok, true);
+    }
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- **全面审计修复**：`parseCookies` 不再因第三方畸形百分号编码让鉴权整段 500；`GET /api/v1/tasks` 与线程列表、`actorCanReadTask` 对齐，Leader 默认可见全局任务并支持 `scope=mine`；超限请求体不再直接 `destroy` 套接字，改为返回完整的 `413 payload_too_large` JSON 并关闭连接。`afterCommit` 在事务失败与内层 SAVEPOINT 回滚时的语义补了回归单测。跨 Leader 附件仍保持参与方可见、未参与 Leader 不可下载的防窃取边界。
+- **全面审计修复**：`parseCookies` 不再因第三方畸形百分号编码让鉴权整段 500；`GET /api/v1/tasks` 与线程列表、`actorCanReadTask` 对齐，Leader 默认可见全局任务并支持 `scope=mine`；超限请求体在声明的 `Content-Length` 已超过上限时提前拒绝，流式超限时改为返回完整的 `413 payload_too_large` JSON 并关闭连接，不再直接 `destroy` 套接字。`afterCommit` 在事务失败与内层 SAVEPOINT 回滚时的语义补了回归单测。跨 Leader 附件仍保持参与方可见、未参与 Leader 不可下载的防窃取边界。未知 Agent 角色（如 `executor` / `assistant`）的 MCP 工具列表按 `all` 兜底，避免拆分后只剩 `any` 工具。本机一次性登录码在校验 TCP 回环的同时校验 `Host` 为本机回环主机名，拒绝经隧道转发的公网域名且不核销该码；兑换失败改为 302 到干净的 `/`。`a2a_inspect` 三个视图不再刷新 `last_seen`，`pending_approvals` 单独按 `auth-required` 查询，任务视图去掉与 `task.messages` 重复的顶层 `messages`。旧版 Railway 卷名 `lobe-a2a-hub-volume` 的迁移提醒写入部署说明。
 
 - **控制台测试治理、CLI 核心单测与 MCP 高频只读巡检**：把 Web 控制台里靠源码字符串匹配的脆弱断言改成 HTTP 契约、主题规则解析和渲染后的 DOM 钩子验证；为 `setup.mjs` / `expose.mjs` 补齐可离线运行的纯函数、初始化幂等与参数校验单测。新增向后兼容的只读聚合工具 `a2a_inspect`（`overview` / `task` / `context`），一次调用即可查看在线摘要、任务详情/审批/子任务或线程时间线，复用既有角色校验、多 Leader 隔离与协作流脱敏，且不写水位。原有 18 个 MCP 工具保持不变。
 

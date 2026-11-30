@@ -100,7 +100,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 
 容器镜像默认 `AH_NO_DEVICE=1`，即只运行中台、不在容器里挂载空的本机执行池。
 
-> **Railway 说明**：配置在 [`.railway/railway.ts`](.railway/railway.ts)（Infrastructure as Code）。默认数据卷名是中性的 `a2a-hub-data`；区域和容量请按自己的项目修改，**务必保留 `/data` 的卷挂载声明**，否则 `railway config apply` 会把数据卷从服务上摘掉。请在服务变量里显式设置 `PORT=8787` 与 `AH_API_TOKEN`。修改后可先用 `railway config plan` 预览变更。
+> **Railway 说明**：配置在 [`.railway/railway.ts`](.railway/railway.ts)（Infrastructure as Code）。默认数据卷名是中性的 `a2a-hub-data`；区域和容量请按自己的项目修改，**务必保留 `/data` 的卷挂载声明**，否则 `railway config apply` 会把数据卷从服务上摘掉。若现网实例仍在使用旧卷名 `lobe-a2a-hub-volume`，请在 `railway config apply` 前先于 Railway 控制台把卷改名为 `a2a-hub-data`，或把数据迁到新卷，避免切出空卷。请在服务变量里显式设置 `PORT=8787` 与 `AH_API_TOKEN`。修改后可先用 `railway config plan` 预览变更。
 
 <details>
 <summary>开发者模式：从 GitHub 源码目录运行</summary>

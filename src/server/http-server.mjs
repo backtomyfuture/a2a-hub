@@ -254,20 +254,28 @@ export function startHubHttpServer({
         const loginCode = url.searchParams.get(LOOPBACK_LOGIN_QUERY);
         const qToken = url.searchParams.get("token");
         const curOwnerToken = getOwnerToken();
-        if (loginCode && curOwnerToken) {
-          const consumed = loopbackLogin.consume(loginCode, req);
-          if (consumed.ok) {
-            const cookieVal = createSessionCookieValue(curOwnerToken, approvalPrivateKey);
-            res.writeHead(302, {
-              Location: "/",
-              "Set-Cookie": buildSetSessionCookieHeader(req, cookieVal),
-              "Cache-Control": "no-store",
-            });
-            res.end();
-            return;
+        if (loginCode) {
+          if (curOwnerToken) {
+            const consumed = loopbackLogin.consume(loginCode, req);
+            if (consumed.ok) {
+              const cookieVal = createSessionCookieValue(curOwnerToken, approvalPrivateKey);
+              res.writeHead(302, {
+                Location: "/",
+                "Set-Cookie": buildSetSessionCookieHeader(req, cookieVal),
+                "Cache-Control": "no-store",
+              });
+              res.end();
+              return;
+            }
           }
-          // 失败时不种 Cookie，落到登录页；不向远端泄露码的具体失败原因。
-          return serveStaticFile(res, WEB_ROOT, "index.html");
+          // 失败、过期、非法 Host 或尚无机主口令：302 到干净的 /，剥离 ?login=。
+          // 不种 Cookie，也不向远端泄露码的具体失败原因。
+          res.writeHead(302, {
+            Location: "/",
+            "Cache-Control": "no-store",
+          });
+          res.end();
+          return;
         }
         if (qToken && curOwnerToken && timingSafeEqualStr(qToken, curOwnerToken)) {
           const cookieVal = createSessionCookieValue(curOwnerToken, approvalPrivateKey);

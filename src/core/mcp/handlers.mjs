@@ -101,7 +101,6 @@ function buildContextTimeline(thread) {
 
 function inspectOverview(ctx) {
   assertLeaderReadTool(ctx, "只读巡检中台状态");
-  if (ctx.agentId && ctx.agentId !== "owner") ctx.store.touchAgentSeen(ctx.agentId);
   const brief = buildHubBrief({
     store: ctx.store,
     broker: ctx.broker,
@@ -111,7 +110,9 @@ function inspectOverview(ctx) {
   const actorId = readerActorId(ctx);
   const activeTasks = listReadableTasks(ctx, { states: INSPECT_ACTIVE_STATES, limit: 50 })
     .map((task) => compactInspectTask(task, actorId));
-  const pendingApprovals = activeTasks.filter((task) => task.state === "auth-required");
+  // 单独按 auth-required 查询，避免活跃任务超过 50 条时漏掉较早的待审批任务。
+  const pendingApprovals = listReadableTasks(ctx, { state: "auth-required", limit: 50 })
+    .map((task) => compactInspectTask(task, actorId));
   const updates = ctx.taskService.getLeaderUpdates(actorId, { advance: false });
   return {
     ok: true,
@@ -134,7 +135,6 @@ function inspectOverview(ctx) {
 
 function inspectTaskView(ctx, args) {
   assertLeaderReadTool(ctx, "只读查看任务");
-  if (ctx.agentId && ctx.agentId !== "owner") ctx.store.touchAgentSeen(ctx.agentId);
   const taskId = String(args.task_id || "").trim();
   if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
   const detail = ctx.taskService.getTaskDetail(taskId);
@@ -163,7 +163,6 @@ function inspectTaskView(ctx, args) {
     attachments: collectTaskAttachments(tagged),
     workflow_run: summarizeWorkflowRun(run),
     task: tagged,
-    messages,
     approvals,
     subtasks,
   };
@@ -171,7 +170,6 @@ function inspectTaskView(ctx, args) {
 
 function inspectContextView(ctx, args) {
   assertLeaderReadTool(ctx, "只读查看协作线程");
-  if (ctx.agentId && ctx.agentId !== "owner") ctx.store.touchAgentSeen(ctx.agentId);
   const thread = readThreadForActor(ctx, args.context_id);
   if (!thread) throw makeToolError("Thread 不存在", "not_found", 404);
   const annotated = annotateThreadView(thread, readerActorId(ctx), { includeMessages: true, actor: ctx.rawActor });

@@ -13,7 +13,6 @@ import {
   saveWorkersJson,
 } from "../../core/config.mjs";
 import { shellQuote } from "../../core/receipt.mjs";
-import { randomId } from "../../store/db.mjs";
 import { buildDeviceJoinCommands } from "../../core/templates.mjs";
 import { readJsonBody, requireOwner, sendError, sendJson } from "./helpers.mjs";
 
@@ -319,7 +318,7 @@ export async function handleDeviceRoutes(ctx) {
     } finally {
       req.off("close", onAbort);
     }
-    if (waitRes.aborted || ac.signal.aborted || res.destroyed || res.writableEnded) return;
+    if (waitRes.aborted || ac.signal.aborted || res.destroyed || res.writableEnded) return true;
     store.touchDeviceSeen(devId);
     const devAgentsAfter = store.listAgents({ device_id: devId });
     const enabledAfter = devAgentsAfter.filter((a) => a.enabled).map((a) => a.id);

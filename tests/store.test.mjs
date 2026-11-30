@@ -239,6 +239,7 @@ test("HubStore: afterCommit 仅在顶层事务成功提交后触发，失败与�
       try {
         store.transaction(() => {
           store.afterCommit(() => hooks.push("inner-should-drop"));
+          store.upsertDevice({ id: "dev-rolled-by-sp", name: "RolledBySp" });
           throw new Error("boom-savepoint");
         });
       } catch (err) {
@@ -248,7 +249,7 @@ test("HubStore: afterCommit 仅在顶层事务成功提交后触发，失败与�
     });
     assert.deepEqual(hooks, ["outer-ok", "outer-after-inner-rollback"]);
     assert.ok(store.getDevice("dev-ok"));
-    assert.equal(store.getDevice("dev-rolled-by-sp") || store.getDevice("dev-inner"), null);
+    assert.equal(store.getDevice("dev-rolled-by-sp"), null, "内层 SAVEPOINT 写入应被回滚");
 
     store.close();
   } finally {

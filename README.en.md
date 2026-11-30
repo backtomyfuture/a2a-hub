@@ -98,7 +98,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 
 The image defaults to `AH_NO_DEVICE=1`: it runs the control plane only, and does not mount an empty local worker pool inside the container.
 
-> **Railway note**: The repo uses [`.railway/railway.ts`](.railway/railway.ts) (Infrastructure as Code). The default volume name is the neutral `a2a-hub-data`. Adjust region and size for your own project and **keep the `/data` volume mount**, otherwise `railway config apply` detaches the data volume. Set `PORT=8787` and `AH_API_TOKEN` as service variables. Run `railway config plan` to preview changes first.
+> **Railway note**: The repo uses [`.railway/railway.ts`](.railway/railway.ts) (Infrastructure as Code). The default volume name is the neutral `a2a-hub-data`. Adjust region and size for your own project and **keep the `/data` volume mount**, otherwise `railway config apply` detaches the data volume. If an existing deployment still uses the old volume name `lobe-a2a-hub-volume`, rename that volume to `a2a-hub-data` in the Railway console (or migrate the data) before `railway config apply`, so the service does not mount a new empty volume. Set `PORT=8787` and `AH_API_TOKEN` as service variables. Run `railway config plan` to preview changes first.
 
 <details>
 <summary>Developer mode: run from a git checkout</summary>

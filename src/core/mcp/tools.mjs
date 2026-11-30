@@ -606,7 +606,9 @@ export const MCP_TOOL_REGISTRY = [
 ];
 
 export function getMcpToolsForRole(role = "all") {
-  const r = String(role || "all").toLowerCase();
+  const raw = String(role || "all").toLowerCase();
+  // 未知角色（如历史数据里的 executor / assistant）按 "all" 兜底，与拆分前行为一致。
+  const r = raw === "leader" || raw === "worker" || raw === "all" ? raw : "all";
   return MCP_TOOL_REGISTRY
     .filter((entry) => r === "all" || entry.access === "any" || entry.access === r)
     .map((entry) => entry.tool);

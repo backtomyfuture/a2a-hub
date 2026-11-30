@@ -7,7 +7,6 @@ import {
   actorCanControlTaskAsSender,
   actorCanOperateTaskAsWorker,
   actorCanReadTask,
-  actorCanSeeTask,
 } from "../auth.mjs";
 import {
   readJsonBody,

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -257,9 +258,50 @@ test("File Auth Matrix: 扇出多节点自动授权下载、回执与回复附�
   }
 });
 
+function httpRequest(baseUrl, pathAndQuery, { method = "GET", headers = {}, body } = {}) {
+  const u = new URL(pathAndQuery, baseUrl);
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: u.hostname,
+      port: u.port,
+      path: `${u.pathname}${u.search}`,
+      method,
+      headers,
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        let parsed = raw;
+        try { parsed = raw ? JSON.parse(raw) : raw; } catch {}
+        const setCookie = res.headers["set-cookie"]
+          ? [].concat(res.headers["set-cookie"]).join("\n")
+          : "";
+        resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          location: res.headers.location || "",
+          setCookie,
+          body: parsed,
+          raw,
+        });
+      });
+    });
+    req.on("error", reject);
+    if (body !== undefined) req.end(body);
+    else req.end();
+  });
+}
+
+function hasLiveSessionCookie(setCookie) {
+  return /ah_session=[^;]+/.test(setCookie) && !setCookie.includes("Max-Age=0");
+}
+
 test("Auth: 本机一次性登录码仅回环可兑换一次，过期与非回环拒绝", async () => {
   const {
     createLoopbackLoginIssuer,
+    isLoopbackAddress,
+    isLoopbackHost,
     isLoopbackRequest,
   } = await import("../src/server/loopback-login.mjs");
 
@@ -272,11 +314,30 @@ test("Auth: 本机一次性登录码仅回环可兑换一次，过期与非回�
     headers: { "x-forwarded-for": "127.0.0.1" },
   };
 
+  assert.equal(isLoopbackAddress("127.0.0.2"), true, "应接受 127.0.0.0/8");
+  assert.equal(isLoopbackHost(""), true);
+  assert.equal(isLoopbackHost("localhost"), true);
+  assert.equal(isLoopbackHost("localhost:8787"), true);
+  assert.equal(isLoopbackHost("127.0.0.1"), true);
+  assert.equal(isLoopbackHost("127.0.0.1:18766"), true);
+  assert.equal(isLoopbackHost("[::1]"), true);
+  assert.equal(isLoopbackHost("[::1]:8787"), true);
+  assert.equal(isLoopbackHost("my-hub.example.com"), false);
+  assert.equal(isLoopbackHost("my-hub.example.com:443"), false);
   assert.equal(isLoopbackRequest(loopbackReq), true);
   assert.equal(isLoopbackRequest(v6Req), true);
   assert.equal(isLoopbackRequest(mappedReq), true);
   assert.equal(isLoopbackRequest(remoteReq), false);
   assert.equal(isLoopbackRequest(spoofedReq), false, "不得因 X-Forwarded-For 把远端当成回环");
+  assert.equal(
+    isLoopbackRequest({ socket: { remoteAddress: "127.0.0.1" }, headers: { host: "my-hub.example.com" } }),
+    false,
+    "回环套接字配公网 Host 不得视为本机兑换"
+  );
+  assert.equal(
+    isLoopbackRequest({ socket: { remoteAddress: "127.0.0.1" }, headers: { host: "127.0.0.1:8787" } }),
+    true
+  );
 
   const issuer = createLoopbackLoginIssuer({ ttlMs: 60_000 });
   const issued = issuer.issue(1_000);
@@ -313,12 +374,34 @@ test("Auth: 本机一次性登录码仅回环可兑换一次，过期与非回�
     assert.equal(authed.status, 200);
 
     const reuse = await fetch(`${srv.baseUrl}/?login=${encodeURIComponent(issuedHttp.code)}`, { redirect: "manual" });
-    assert.equal(reuse.status, 200, "第二次使用应落到登录页而不是再种会话");
+    assert.equal(reuse.status, 302, "失败兑换应 302 到干净 /，剥离 ?login=");
+    assert.equal(reuse.headers.get("location"), "/");
     const reuseCookie = reuse.headers.get("set-cookie") || "";
-    assert.equal(/ah_session=[^;]+/.test(reuseCookie) && !reuseCookie.includes("Max-Age=0"), false);
+    assert.equal(hasLiveSessionCookie(reuseCookie), false);
+
+    const bad = await fetch(`${srv.baseUrl}/?login=ah_login_notreal`, { redirect: "manual" });
+    assert.equal(bad.status, 302);
+    assert.equal(bad.headers.get("location"), "/");
+    assert.equal(hasLiveSessionCookie(bad.headers.get("set-cookie") || ""), false);
 
     const unauth = await fetch(`${srv.baseUrl}/api/v1/state`);
     assert.equal(unauth.status, 401);
+
+    const tunnelCode = srv.issueLoopbackLoginCode();
+    const port = new URL(srv.baseUrl).port;
+    const publicHost = await httpRequest(srv.baseUrl, `/?login=${encodeURIComponent(tunnelCode.code)}`, {
+      headers: { Host: "my-hub.example.com" },
+    });
+    assert.equal(publicHost.status, 302, "公网 Host 应被拒绝");
+    assert.equal(publicHost.location, "/");
+    assert.equal(hasLiveSessionCookie(publicHost.setCookie), false, "公网 Host 拒绝时不得种 Cookie");
+
+    const loopbackHost = await httpRequest(srv.baseUrl, `/?login=${encodeURIComponent(tunnelCode.code)}`, {
+      headers: { Host: `127.0.0.1:${port}` },
+    });
+    assert.equal(loopbackHost.status, 302, "公网 Host 拒绝不得废码，本机 Host 仍可兑换");
+    assert.equal(loopbackHost.location, "/");
+    assert.ok(hasLiveSessionCookie(loopbackHost.setCookie), "本机 Host 兑换应种会话 Cookie");
 
     // 既有 ?token= 兑换路径保持兼容，远程鉴权强度不降级
     const legacy = await fetch(`${srv.baseUrl}/?token=owner_login_tok`, { redirect: "manual" });
@@ -456,6 +539,22 @@ test("HTTP: 超限请求体返回完整 413 JSON，且随后的正常请求不�
     assert.equal(health.status, 200);
     const ok = await health.json();
     assert.equal(ok.ok, true);
+
+    const early = await httpRequest(srv.baseUrl, "/api/v1/tasks", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer owner_tok",
+        "Content-Type": "application/json",
+        "Content-Length": String(3 * 1024 * 1024),
+      },
+    });
+    assert.equal(early.status, 413, "声明的 Content-Length 超限应提前 413，无需再发完整正文");
+    assert.equal(early.body?.error, "payload_too_large");
+    const conn = String(early.headers.connection || early.headers.Connection || "");
+    assert.match(conn, /close/i);
+
+    const health2 = await fetch(`${srv.baseUrl}/api/v1/health`);
+    assert.equal(health2.status, 200);
   } finally {
     await srv.close();
   }

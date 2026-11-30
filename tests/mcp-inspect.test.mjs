@@ -81,6 +81,7 @@ test("MCP a2a_inspect: overview/task/context 聚合、跨 Leader 脱敏、权限
 
     const wmMuseBefore = rt.store.getWatermark("muse");
     const wmClaudeBefore = rt.store.getWatermark("claude-code");
+    const museSeenBefore = rt.store.getAgent("muse")?.last_seen_at ?? null;
 
     const overview = await callTool(muse, 10, "a2a_inspect", {});
     assert.equal(overview.result.isError, false);
@@ -95,6 +96,7 @@ test("MCP a2a_inspect: overview/task/context 聚合、跨 Leader 脱敏、权限
     assert.ok(ov.unread && ov.unread.actor_id === "muse");
     assert.ok(ov.unread.count >= 1, "完成回执应计入当前调用方未读数");
     assert.equal(rt.store.getWatermark("muse"), wmMuseBefore, "overview 不得推进水位");
+    assert.equal(rt.store.getAgent("muse")?.last_seen_at ?? null, museSeenBefore, "inspect 不得刷新 last_seen");
 
     const defaultOverview = await callTool(muse, 11, "a2a_inspect", { view: "overview" });
     assert.equal(content(defaultOverview).view, "overview");
@@ -106,7 +108,8 @@ test("MCP a2a_inspect: overview/task/context 聚合、跨 Leader 脱敏、权限
     assert.equal(tv.state, "auth-required");
     assert.equal(tv.mine, true);
     assert.equal(tv.from_node, "muse");
-    assert.ok(Array.isArray(tv.messages) && tv.messages.some((m) => m.kind === "auth_request"));
+    assert.equal("messages" in tv, false, "task 视图不应重复返回顶层 messages");
+    assert.ok(Array.isArray(tv.task.messages) && tv.task.messages.some((m) => m.kind === "auth_request"));
     assert.ok(Array.isArray(tv.approvals) && tv.approvals.some((m) => m.kind === "auth_request"));
     assert.ok(tv.approvals.some((m) => String(m.body || m.data?.reason || "").includes("删除过期缓存")));
 
@@ -114,7 +117,8 @@ test("MCP a2a_inspect: overview/task/context 聚合、跨 Leader 脱敏、权限
     const pv = content(parentView);
     assert.equal(pv.state, "completed");
     assert.equal(pv.receipt_text, "结论已写好");
-    assert.ok(pv.messages.some((m) => m.kind === "receipt" || m.kind === "dispatch"));
+    assert.equal("messages" in pv, false);
+    assert.ok(pv.task.messages.some((m) => m.kind === "receipt" || m.kind === "dispatch"));
     assert.ok(pv.subtasks.some((t) => t.id === childTask.id && t.parent_task_id === museTask.id));
 
     const ctxView = await callTool(muse, 14, "a2a_inspect", { view: "context", context_id: museTask.context_id });
@@ -181,6 +185,96 @@ test("MCP a2a_inspect: overview/task/context 聚合、跨 Leader 脱敏、权限
 
     const notFoundCtx = await callTool(muse, 44, "a2a_inspect", { view: "context", context_id: "ctx_missing" });
     assert.equal(content(notFoundCtx).error, "not_found");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP a2a_inspect: pending_approvals 不受 50 条活跃上限截断，跨 Leader 无条件脱敏且附件 403", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-inspect-x-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "inspect_owner_tok2" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "inspect_owner_tok2" });
+    const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader" });
+    const claudeRes = await owner.post("/api/v1/agents", { id: "claude-code", name: "Claude Code", role: "leader" });
+    const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker" });
+    await owner.post("/api/v1/agents", { id: "worker-b", name: "Worker B", role: "worker" });
+    const muse = new GatewayClient(rt.url, { token: museRes.token });
+    const claude = new GatewayClient(rt.url, { token: claudeRes.token });
+    const worker = new GatewayClient(rt.url, { token: workerRes.token });
+
+    const authDisp = await muse.dispatchTask({
+      to: "worker-a",
+      title: "较早的待审批",
+      input_text: "SECRET_APPROVAL_GOAL",
+    });
+    const earlyAuth = authDisp.tasks[0];
+    await worker.claimTask(earlyAuth.id);
+    await worker.requestAuth(earlyAuth.id, { reason: "需要机主确认", commandPreview: "rm -rf /tmp/cache" });
+
+    for (let i = 0; i < 50; i++) {
+      await muse.dispatchTask({
+        to: "worker-a",
+        title: `填充活跃任务 ${i}`,
+        input_text: "占位",
+      });
+    }
+
+    const ov = content(await callTool(muse, 50, "a2a_inspect", { view: "overview" }));
+    assert.equal(ov.pending_approvals.some((t) => t.id === earlyAuth.id), true, "待审批不得因活跃任务上限被漏掉");
+
+    const up = await fetch(`${rt.url}/api/v1/files`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${museRes.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "secret-brief.txt",
+        mime: "text/plain",
+        content: "LEADER_A_PRIVATE_ATTACHMENT",
+      }),
+    });
+    assert.equal(up.status, 201);
+    const file = (await up.json()).file;
+    assert.ok(file?.id);
+
+    const summed = await muse.dispatchTask({
+      to: ["worker-a", "worker-b"],
+      title: "带附件的协作流",
+      input_text: "SECRET_WORKFLOW_GOAL",
+      attachments: [{ uri: file.uri || `hub://files/${file.id}` }],
+      summarize_by: "muse",
+    });
+    const wfTask = summed.tasks[0];
+    assert.ok(wfTask?.id);
+    assert.ok(wfTask.run_id || summed.workflow_run?.id, "应真实创建带 workflow_run 的任务");
+
+    const seenBefore = rt.store.getAgent("claude-code")?.last_seen_at ?? null;
+    const cross = await callTool(claude, 51, "a2a_inspect", { view: "task", task_id: wfTask.id });
+    assert.equal(cross.result.isError, false);
+    const xt = content(cross);
+    assert.ok(xt.workflow_run && xt.workflow_run.id, "跨 Leader 必须返回已脱敏的 workflow_run");
+    assert.equal(xt.workflow_run.from_node, "muse");
+    assert.equal("goal_text" in xt.workflow_run, false, "不得泄露协作流目标");
+    assert.equal("steps" in xt.workflow_run, false, "不得泄露协作流步骤");
+    assert.equal("step_states" in xt.workflow_run, false);
+    assert.equal("params" in xt.workflow_run, false);
+    assert.equal("confirm" in xt.workflow_run, false);
+    const runDump = JSON.stringify(xt.workflow_run);
+    assert.equal(runDump.includes("SECRET_WORKFLOW_GOAL"), false, "workflow_run 摘要不得带出协作流目标正文");
+    const dump = JSON.stringify(xt);
+    assert.equal(dump.includes("LEADER_A_PRIVATE_ATTACHMENT"), false, "inspect 不得带出附件正文");
+    assert.equal(rt.store.getAgent("claude-code")?.last_seen_at ?? null, seenBefore, "只读 inspect 不得刷新 last_seen");
+
+    const dl = await fetch(`${rt.url}/api/v1/files/${file.id}`, {
+      headers: { Authorization: `Bearer ${claudeRes.token}` },
+    });
+    assert.equal(dl.status, 403, "未参与任务的 Leader 下载附件仍应 403");
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
