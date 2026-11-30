@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +12,7 @@ import {
   deferDaemonRestart,
   findDaemonWorkerPid,
   renderWindowsRestartTaskXml,
+  linuxSystemdRunArgs,
   renderWindowsRestartVbs,
   scheduleDaemonRestartOutside,
 } from "../src/cli/self-restart.mjs";
@@ -57,6 +59,7 @@ test("self-restart: Windows 脚本等到任务退出再重启，并立刻删掉�
     graceMs: 15000,
     commandParts: ["C:\\Program Files\\nodejs\\node.exe", "C:\\ah\\bin\\ah.mjs", "service"],
     taskName: "ah-update-restart-100",
+    xmlPath: "C:\\Temp\\ah-update-restart-100.xml",
   });
   assert.match(vbs, /AH_SERVICE_OUTSIDE/);
   assert.match(vbs, /schtasks \/Delete \/F \/TN/);
@@ -64,6 +67,8 @@ test("self-restart: Windows 脚本等到任务退出再重启，并立刻删掉�
   assert.match(vbs, /ProcAlive/);
   assert.match(vbs, /WScript\.Sleep graceMs/);
   assert.match(vbs, /Program Files/);
+  assert.match(vbs, /WScript\.ScriptFullName/);
+  assert.match(vbs, /restart-100\.xml/);
 
   const xml = renderWindowsRestartTaskXml({
     vbsPath: "C:\\Temp\\ah-update-restart-100.vbs",
@@ -105,6 +110,29 @@ test("self-restart: 外部重启在 Windows 走计划任务，在 POSIX 脱离�
     assert.ok(calls[0][1].includes("/XML"));
     assert.ok(calls[1][1].includes("/Run"));
     assert.equal(calls.some((c) => c[1].includes("/TR")), false);
+    assert.match(writes[0].text, /ScriptFullName/);
+    assert.match(writes[0].text, /\.xml/);
+
+    const removed = [];
+    const failedCalls = [];
+    const failed = scheduleDaemonRestartOutside({
+      execPath: "C:\\node.exe",
+      commandParts: ["C:\\ah\\bin\\ah.mjs", "service"],
+      platform: "win32",
+      taskName: "ah-update-restart-100",
+      execFileSyncFn: (_cmd, args) => {
+        failedCalls.push(args);
+        if (args.includes("/Run")) throw new Error("user is not logged on");
+        return "";
+      },
+      fsImpl: {
+        writeFileSync() {},
+        unlinkSync(file) { removed.push(file); },
+      },
+    });
+    assert.equal(failed.ok, false);
+    assert.ok(failedCalls.some((args) => args.includes("/Delete")));
+    assert.equal(removed.length, 2, "创建或拉起失败时删掉临时 vbs 和 xml");
 
     let spawned = null;
     const posix = scheduleDaemonRestartOutside({
@@ -129,6 +157,75 @@ test("self-restart: 外部重启在 Windows 走计划任务，在 POSIX 脱离�
       commandParts: ["/opt/ah/bin/ah.mjs", "service"],
     });
     assert.match(source, /graceMs = 15000/);
+    assert.match(source, /const baseEnv = process\.env/);
+
+    const linuxCalls = [];
+    const linuxWrites = [];
+    const linux = scheduleDaemonRestartOutside({
+      execPath: "/usr/bin/node",
+      commandParts: ["/opt/ah/bin/ah.mjs", "service", "--config", "/opt/ah-cfg"],
+      workerPid: 50,
+      platform: "linux",
+      serviceScope: "user",
+      taskName: "ah-update-restart-100",
+      env: { PATH: "/usr/bin", AH_TASK_ID: "tsk_1", "BAD-KEY": "no", EMPTY: "" },
+      execFileSyncFn: (cmd, args) => {
+        linuxCalls.push({ cmd, args });
+        if (args[0] !== "--user") throw new Error("system bus denied");
+        return "";
+      },
+      fsImpl: {
+        writeFileSync(file, data) { linuxWrites.push({ file, text: String(data) }); },
+        chmodSync() {},
+      },
+    });
+    assert.equal(linux.ok, true);
+    assert.equal(linux.via, "systemd-run-user");
+    assert.equal(linux.escaped, true);
+    assert.equal(linuxCalls.length, 1);
+    assert.equal(linuxCalls[0].cmd, "systemd-run");
+    assert.ok(linuxCalls[0].args.includes("--collect"));
+    assert.equal(linuxCalls[0].args.includes("--scope"), false, "scope 会堵住更新进程，不能用");
+    const envWrite = linuxWrites.find((item) => item.file.endsWith(".env.json"));
+    const scriptWrite = linuxWrites.find((item) => item.file.endsWith(".mjs"));
+    assert.deepEqual(JSON.parse(envWrite.text), { PATH: "/usr/bin", AH_TASK_ID: "tsk_1" });
+    assert.match(scriptWrite.text, /unlinkSync/);
+    assert.match(scriptWrite.text, /AH_SERVICE_OUTSIDE/);
+    fs.writeFileSync(path.join(dir, "waiter.mjs"), scriptWrite.text);
+    execFileSync(process.execPath, ["--check", path.join(dir, "waiter.mjs")]);
+
+    const systemArgs = linuxSystemdRunArgs({
+      serviceScope: "system",
+      unitName: "ah-update-restart-7",
+      execPath: "/usr/bin/node",
+      scriptPath: "/tmp/ah-update-restart-7.mjs",
+    });
+    assert.equal(systemArgs[0].includes("--user"), false);
+    assert.equal(systemArgs[1][0], "--user");
+
+    let fellBack = null;
+    const removedLinux = [];
+    const fallback = scheduleDaemonRestartOutside({
+      execPath: "/usr/bin/node",
+      commandParts: ["/opt/ah/bin/ah.mjs", "service"],
+      platform: "linux",
+      taskName: "ah-update-restart-100",
+      execFileSyncFn: () => { throw new Error("no systemd"); },
+      fsImpl: {
+        writeFileSync() {},
+        unlinkSync(file) { removedLinux.push(file); },
+        chmodSync() {},
+      },
+      spawnFn: (cmd, args, opts) => {
+        fellBack = { cmd, args, opts };
+        return { pid: 88, unref() {}, on() {} };
+      },
+    });
+    assert.equal(fallback.ok, true);
+    assert.equal(fallback.via, "spawn");
+    assert.equal(fallback.escaped, false);
+    assert.equal(fellBack.opts.detached, true);
+    assert.equal(removedLinux.length, 2, "systemd-run 失败后不能把环境和脚本留在临时目录");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -167,6 +264,7 @@ test("ah service: 跑在守护进程任务里时推迟重启，不 taskkill / bo
     assert.equal(deferred, RESTART_DEFERRED_EXIT);
     assert.equal(scheduled.length, 1);
     assert.equal(scheduled[0].workerPid, 50);
+    assert.equal(scheduled[0].serviceScope, "auto");
     assert.deepEqual(scheduled[0].commandParts.slice(1, 3), ["service", "--config"]);
     assert.ok(scheduled[0].commandParts.includes("--remove"));
     assert.equal(execCalls.length, 0, "推迟时不能 bootout 或 taskkill");

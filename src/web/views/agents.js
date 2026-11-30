@@ -44,6 +44,11 @@ function matchesDeviceQuery(dev, qLower) {
   return parts.filter(Boolean).join(" ").toLowerCase().includes(qLower);
 }
 
+function filterShowsAgent(agent, filterId, tasks) {
+  if (filterId === "running") return getAgentLiveTaskSummary(agent, tasks).hasLive;
+  return false;
+}
+
 function deviceEmptyNote(allDevWorkers, filterId) {
   const pausedCount = allDevWorkers.filter((worker) => worker.enabled === false).length;
   if (filterId === "paused") return "这台电脑已暂停接活。需要时点右上角「恢复电脑」。";
@@ -162,7 +167,8 @@ export function renderAgentsView(container, refreshFn) {
       const statusAllOrDevice = f === "all" || f === "device";
       let includeDevice = false;
       if (devicePaused && f !== "paused") {
-        includeDevice = false;
+        // 整机暂停平时不占「全部」。上面还有在途任务时，「进行中」仍要看得到。
+        includeDevice = f === "running" && matchedWorkers.length > 0;
       } else if (f === "paused") {
         includeDevice = devicePaused || matchedWorkers.length > 0;
       } else if (q) {
@@ -180,6 +186,18 @@ export function renderAgentsView(container, refreshFn) {
   const allShownCollapsed = deviceEntries.length > 0 && deviceEntries.every((item) => item.isCollapsed);
   const showEmptyGlobal = agents.length === 0 && devices.length === 0;
   const showNoMatches = !showEmptyGlobal && !showCloudSection && deviceEntries.length === 0;
+  const pausedHiddenCount = f === "paused"
+    ? 0
+    : agents.filter((agent) => {
+        if (!agentIsPaused(agent, pausedDeviceIds) || !matchesQuery(agent, q)) return false;
+        if (filterShowsAgent(agent, f, tasks)) return false;
+        if (f === "device") return agent.kind === "device-worker";
+        if (f === "cloud") return agent.kind !== "device-worker";
+        return true;
+      }).length;
+  const emptyMessage = pausedHiddenCount > 0
+    ? `当前筛选下没有可接活的匹配。另有 ${pausedHiddenCount} 个已暂停的，打开「暂停」可以查看或恢复。`
+    : "当前筛选下暂无匹配的 Agent 或电脑。";
 
   container.innerHTML = `
     <div class="section-header" style="margin-top:0">
@@ -255,7 +273,7 @@ export function renderAgentsView(container, refreshFn) {
 
     ${
       showNoMatches
-        ? `<div class="empty-box">当前筛选下暂无匹配的 Agent 或电脑。</div>`
+        ? `<div class="empty-box">${escapeHtml(emptyMessage)}</div>`
         : ""
     }
   `;

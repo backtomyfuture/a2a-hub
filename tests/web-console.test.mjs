@@ -1391,4 +1391,36 @@ test("Web Console: 已暂停的 Agent 和电脑只出现在「暂停」，全部
   assert.ok(deviceEl.innerHTML.includes('data-open-agent="mac--grok"'));
   assert.ok(!deviceEl.innerHTML.includes('data-open-agent="mac--claude"'));
   assert.ok(!deviceEl.innerHTML.includes('data-device-card="nuc"'));
+
+  setState({
+    agentFilter: "running",
+    agentSearch: "",
+    state: {
+      devices,
+      agents,
+      tasks: [{ id: "tsk_live", to_agent_id: "nuc--agy", state: "working", title: "正在更新", updated_at: 1 }],
+    },
+  });
+  const runningEl = mock();
+  renderAgentsView(runningEl, async () => {});
+  assert.ok(runningEl.innerHTML.includes('data-device-card="nuc"'), "整机暂停但还有在途任务时，进行中要显示这台电脑");
+  assert.ok(runningEl.innerHTML.includes('data-open-agent="nuc--agy"'));
+  assert.ok(!runningEl.innerHTML.includes('data-open-agent="mac--claude"'));
+
+  setState({
+    agentFilter: "all",
+    agentSearch: "Antigravity",
+    state: { devices, agents, tasks: [] },
+  });
+  const searchEl = mock();
+  renderAgentsView(searchEl, async () => {});
+  assert.ok(!searchEl.innerHTML.includes('data-open-agent="nuc--agy"'));
+  assert.ok(searchEl.innerHTML.includes("另有 1 个已暂停的"));
+  assert.ok(searchEl.innerHTML.includes("打开「暂停」"));
+
+  setState({ agentSearch: "zzzz-not-here" });
+  const missEl = mock();
+  renderAgentsView(missEl, async () => {});
+  assert.ok(missEl.innerHTML.includes("当前筛选下暂无匹配的 Agent 或电脑。"));
+  assert.ok(!missEl.innerHTML.includes("已暂停的"));
 });

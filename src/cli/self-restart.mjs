@@ -71,6 +71,7 @@ export function renderWindowsRestartVbs({
   maxWaitMs = DEFAULT_MAX_WAIT_MS,
   commandParts = [],
   taskName = "",
+  xmlPath = "",
 } = {}) {
   const loops = Math.max(1, Math.ceil(Number(maxWaitMs) / 1000));
   const cmd = commandParts.map((part) => vbsQuote(part)).join(" ");
@@ -78,6 +79,7 @@ export function renderWindowsRestartVbs({
   const safeTask = safeRestartTaskName(taskName);
   // 一创建就删掉计划任务。/Run 已经把本脚本拉起来了，留下的定时触发会在一分钟后再重启一次。
   const deleteLine = `sh.Run "schtasks /Delete /F /TN " & Chr(34) & "${safeTask}" & Chr(34), 0, True`;
+  const xmlDelete = xmlPath ? `\r\nfso.DeleteFile ${vbsQuote(xmlPath)}, True` : "";
   return [
     "Set sh = CreateObject(\"Wscript.Shell\")",
     "Set env = sh.Environment(\"Process\")",
@@ -94,6 +96,9 @@ export function renderWindowsRestartVbs({
     "End If",
     "WScript.Sleep graceMs",
     `sh.Run "${embedded}", 0, True`,
+    "Set fso = CreateObject(\"Scripting.FileSystemObject\")",
+    "On Error Resume Next",
+    `fso.DeleteFile WScript.ScriptFullName, True${xmlDelete}`,
     "",
     "Function ProcAlive(target)",
     "  On Error Resume Next",
@@ -110,6 +115,9 @@ export function renderWindowsRestartVbs({
 
 // 用任务计划 XML 启动，避开 schtasks /TR 的 261 字符上限和引号转义。
 // 触发时间放在至少一分钟后，仅作 /Run 失败时的兜底；脚本起来后会立刻删掉这个任务。
+// 登录类型与守护进程自己的计划任务一致，用 InteractiveToken。能执行到这里时用户会话还在；
+// 改成 S4U 在没开“批处理登录”的电脑上会直接创建失败。完全注销后这个一次性任务拉不起来，
+// 守护进程仍靠原来的登录触发器在下次登录时起来。
 export function renderWindowsRestartTaskXml({ vbsPath, startBoundary, wscriptPath }) {
   const wscript = wscriptPath || path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "wscript.exe");
   const args = `//B //Nologo "${vbsPath}"`;
@@ -154,14 +162,41 @@ function windowsStartBoundary(delayMs, now = Date.now()) {
   return `${when.getFullYear()}-${pad(when.getMonth() + 1)}-${pad(when.getDate())}T${pad(when.getHours())}:${pad(when.getMinutes())}:${pad(when.getSeconds())}`;
 }
 
+function stringEnv(env) {
+  const out = {};
+  for (const [key, value] of Object.entries(env || {})) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    if (value == null || value === "") continue;
+    out[key] = String(value).replace(/[\r\n]+/g, "");
+  }
+  return out;
+}
+
+function removeQuiet(fsImpl, file) {
+  if (!file || typeof fsImpl?.unlinkSync !== "function") return;
+  try { fsImpl.unlinkSync(file); } catch {}
+}
+
+// envFile 只给 systemd 临时服务用：它拿不到调用方的环境，脚本读完就删。
+// 直接脱离进程组启动时不写文件，环境从 spawn 继承。
 export function buildPosixRestartSource({
   workerPid = 0,
   graceMs = DEFAULT_GRACE_MS,
   maxWaitMs = DEFAULT_MAX_WAIT_MS,
   execPath,
   commandParts = [],
+  envFile = "",
+  scriptPath = "",
 } = {}) {
+  const prelude = envFile
+    ? `import fs from "node:fs";
+let baseEnv = {};
+try { baseEnv = JSON.parse(fs.readFileSync(${JSON.stringify(envFile)}, "utf8")); } catch {}
+try { fs.unlinkSync(${JSON.stringify(envFile)}); } catch {}
+try { fs.unlinkSync(${JSON.stringify(scriptPath)}); } catch {}`
+    : "const baseEnv = process.env;";
   return `
+${prelude}
 const waitPid = ${Number(workerPid) || 0};
 const graceMs = ${Number(graceMs) || DEFAULT_GRACE_MS};
 const maxWaitMs = ${Number(maxWaitMs) || DEFAULT_MAX_WAIT_MS};
@@ -177,7 +212,7 @@ await new Promise((resolve) => setTimeout(resolve, graceMs));
 const { spawn } = await import("node:child_process");
 const child = spawn(${JSON.stringify(execPath)}, ${JSON.stringify(commandParts)}, {
   stdio: "inherit",
-  env: { ...process.env, AH_SERVICE_OUTSIDE: "1" },
+  env: { ...baseEnv, AH_SERVICE_OUTSIDE: "1" },
 });
 const code = await new Promise((resolve) => {
   child.once("error", () => resolve(1));
@@ -185,6 +220,23 @@ const code = await new Promise((resolve) => {
 });
 process.exit(code);
 `.trim();
+}
+
+// 临时 service 由 systemd 自己拉起，不在守护进程那个 cgroup 里。
+// 不用 --scope：scope 会让 systemd-run 一直等到脚本结束，更新进程就退不出去。
+// 也不改 unit 的 KillMode：改成 process 会在每次重启时留下任务子进程。
+export function linuxSystemdRunArgs({ serviceScope = "auto", unitName, execPath, scriptPath } = {}) {
+  const userFirst = serviceScope !== "system";
+  const prefixes = userFirst ? [["--user"], []] : [[], ["--user"]];
+  return prefixes.map((prefix) => [
+    ...prefix,
+    "--collect",
+    "--quiet",
+    "--unit",
+    unitName,
+    execPath,
+    scriptPath,
+  ]);
 }
 
 export function scheduleDaemonRestartOutside({
@@ -195,6 +247,7 @@ export function scheduleDaemonRestartOutside({
   maxWaitMs = DEFAULT_MAX_WAIT_MS,
   env = process.env,
   platform = process.platform,
+  serviceScope = "auto",
   spawnFn = defaultSpawn,
   execFileSyncFn,
   fsImpl = fs,
@@ -217,6 +270,7 @@ export function scheduleDaemonRestartOutside({
       maxWaitMs,
       commandParts: [execPath, ...commandParts],
       taskName: safeTask,
+      xmlPath,
     });
     const xml = renderWindowsRestartTaskXml({
       vbsPath,
@@ -234,9 +288,33 @@ export function scheduleDaemonRestartOutside({
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (err) {
+      try {
+        execFileSyncFn("schtasks", ["/Delete", "/F", "/TN", safeTask], {
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch {}
+      removeQuiet(fsImpl, vbsPath);
+      removeQuiet(fsImpl, xmlPath);
       return { ok: false, error: err?.message || String(err) };
     }
     return { ok: true, via: "schtasks", taskName: safeTask, vbsPath, xmlPath };
+  }
+
+  if (platform === "linux" && typeof execFileSyncFn === "function") {
+    const linux = startLinuxRestartService({
+      execPath,
+      commandParts,
+      workerPid,
+      graceMs,
+      maxWaitMs,
+      env,
+      serviceScope,
+      execFileSyncFn,
+      fsImpl,
+      taskName: safeRestartTaskName(taskName),
+    });
+    if (linux.ok) return linux;
   }
 
   const source = buildPosixRestartSource({
@@ -255,8 +333,59 @@ export function scheduleDaemonRestartOutside({
     });
     child.unref?.();
     child.on?.("error", () => {});
-    return { ok: true, via: "spawn", pid: child?.pid ?? null };
+    return { ok: true, via: "spawn", escaped: platform !== "linux", pid: child?.pid ?? null };
   } catch (err) {
     return { ok: false, error: err?.message || String(err) };
   }
+}
+
+function writePrivateFile(fsImpl, file, text) {
+  fsImpl.writeFileSync(file, text, { encoding: "utf8", mode: 0o600 });
+  try { fsImpl.chmodSync?.(file, 0o600); } catch {}
+}
+
+function startLinuxRestartService({
+  execPath,
+  commandParts,
+  workerPid,
+  graceMs,
+  maxWaitMs,
+  env,
+  serviceScope,
+  execFileSyncFn,
+  fsImpl,
+  taskName,
+}) {
+  const scriptPath = path.join(os.tmpdir(), `${taskName}.mjs`);
+  const envFile = path.join(os.tmpdir(), `${taskName}.env.json`);
+  const source = buildPosixRestartSource({
+    workerPid,
+    graceMs,
+    maxWaitMs,
+    execPath,
+    commandParts,
+    envFile,
+    scriptPath,
+  });
+  try {
+    writePrivateFile(fsImpl, envFile, JSON.stringify(stringEnv(env)));
+    writePrivateFile(fsImpl, scriptPath, source);
+  } catch (err) {
+    removeQuiet(fsImpl, envFile);
+    removeQuiet(fsImpl, scriptPath);
+    return { ok: false, error: err?.message || String(err) };
+  }
+  const argSets = linuxSystemdRunArgs({ serviceScope, unitName: taskName, execPath, scriptPath });
+  let lastError = "systemd-run 不可用";
+  for (const args of argSets) {
+    try {
+      execFileSyncFn("systemd-run", args, { stdio: ["ignore", "pipe", "pipe"] });
+      return { ok: true, via: args[0] === "--user" ? "systemd-run-user" : "systemd-run", escaped: true, scriptPath };
+    } catch (err) {
+      lastError = err?.message || String(err);
+    }
+  }
+  removeQuiet(fsImpl, envFile);
+  removeQuiet(fsImpl, scriptPath);
+  return { ok: false, error: lastError };
 }

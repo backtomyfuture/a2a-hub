@@ -1250,6 +1250,7 @@ export async function service(
           workerPid: deferred.workerPid,
           env,
           platform,
+          serviceScope: scope,
           spawnFn,
           execFileSyncFn: exec,
           fsImpl,
@@ -1259,6 +1260,9 @@ export async function service(
           return 1;
         }
         console.log("当前命令跑在守护进程里。已安排在这个任务回执之后再重启，避免 ah update 杀掉自己。");
+        if (platform === "linux" && scheduled.escaped === false) {
+          console.log("这次没能用 systemd-run 脱离服务组。若系统把同一组进程一起停掉，守护进程可能要再手动执行一次 ah service。");
+        }
         return RESTART_DEFERRED_EXIT;
       }
     }
