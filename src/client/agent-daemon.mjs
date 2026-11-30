@@ -3,7 +3,8 @@
 
 import os from "node:os";
 import { isHubPublicKey, verifyTaskApproval } from "../core/approval-sign.mjs";
-import { clampTimeoutSec, loadConfigJson, loadOwnerToken } from "../core/config.mjs";
+import { clampTimeoutSec, loadConfigJson, loadOwnerToken, taskHeartbeatIntervalMs, taskLivenessLeaseSec } from "../core/config.mjs";
+import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { runDetachedCommand } from "../core/proc.mjs";
 import { formatCliFailure, parseCliOutput, renderWorkerCommand } from "../core/receipt.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
@@ -100,7 +101,7 @@ export class AgentDaemon {
     const candidate = pollRes.tasks[0];
     let claimed;
     try {
-      const r = await this.client.claimTask(candidate.id, { leaseSec: 600 });
+      const r = await this.client.claimTask(candidate.id, { leaseSec: taskLivenessLeaseSec() });
       claimed = r?.task;
     } catch {
       return 0;
@@ -124,33 +125,52 @@ export class AgentDaemon {
       model: claimed.model || "",
     });
     const timeoutSec = clampTimeoutSec(claimed.timeout_sec);
+    const leaseSec = taskLivenessLeaseSec();
+    const beat = () => {
+      try {
+        void Promise.resolve(this.client.heartbeat(claimed.id, { progress: { stage: "running" }, leaseSec })).catch(() => {});
+      } catch { /* 心跳失败不打断任务 */ }
+    };
+    beat();
+    const hbTimer = setInterval(beat, taskHeartbeatIntervalMs());
+    if (typeof hbTimer.unref === "function") hbTimer.unref();
     const taskPromise = (async () => {
-      const res = await this.runner(
-        cmd,
-        usesPromptArg ? null : promptText,
-        timeoutSec,
-        this.cwd,
-        {
-          AH_AGENT_ID: claimed.to_agent_id || this.agentId,
-          AH_TASK_ID: claimed.id,
-          AH_CONTEXT_ID: claimed.context_id,
-          AH_RUN_DIR: runDir,
-        },
-        { signal: this._taskAbort.signal }
-      );
-      const parsed = parseCliOutput(res.stdout, res.stderr);
-      if (res.code === 0 && !parsed.isError) {
-        const text = parsed.text || "(完成)";
-        await this.client.complete(claimed.id, {
-          summary: text.slice(0, 240),
-          text,
-          usage: parsed.usage,
-        });
-      } else {
-        await this.client.fail(claimed.id, {
-          error: formatCliFailure(parsed, res.stderr, res.code),
-          retryable: false,
-        });
+      try {
+        const res = await this.runner(
+          cmd,
+          usesPromptArg ? null : promptText,
+          timeoutSec,
+          this.cwd,
+          {
+            AH_AGENT_ID: claimed.to_agent_id || this.agentId,
+            AH_TASK_ID: claimed.id,
+            AH_CONTEXT_ID: claimed.context_id,
+            AH_RUN_DIR: runDir,
+          },
+          {
+            signal: this._taskAbort.signal,
+            onSpawn: (child) => {
+              recordActiveWorker({ configDir: this.configDir, taskId: claimed.id, runDir, pid: child?.pid });
+            },
+          }
+        );
+        const parsed = parseCliOutput(res.stdout, res.stderr);
+        if (res.code === 0 && !parsed.isError) {
+          const text = parsed.text || "(完成)";
+          await this.client.complete(claimed.id, {
+            summary: text.slice(0, 240),
+            text,
+            usage: parsed.usage,
+          });
+        } else {
+          await this.client.fail(claimed.id, {
+            error: formatCliFailure(parsed, res.stderr, res.code),
+            retryable: false,
+          });
+        }
+        markHubReceipt({ configDir: this.configDir, taskId: claimed.id, runDir });
+      } finally {
+        clearInterval(hbTimer);
       }
     })();
     this._activeTaskPromise = taskPromise;

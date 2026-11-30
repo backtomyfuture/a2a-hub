@@ -11,6 +11,7 @@ import {
   buildPosixRestartSource,
   deferDaemonRestart,
   findDaemonWorkerPid,
+  readRecordedWorkerPid,
   renderWindowsRestartTaskXml,
   linuxSystemdRunArgs,
   renderWindowsRestartVbs,
@@ -31,7 +32,7 @@ test("self-restart: 只在守护进程的任务树里推迟重启", () => {
 
   assert.deepEqual(
     deferDaemonRestart({ daemonPid: 4242, selfPid: 100, env: {}, parentOf }),
-    { workerPid: 50 },
+    { workerPid: 50, receiptPath: "", holdWithoutPid: false },
   );
   assert.equal(
     deferDaemonRestart({ daemonPid: 4242, selfPid: 100, env: { AH_SERVICE_OUTSIDE: "1" }, parentOf }),
@@ -48,9 +49,52 @@ test("self-restart: 只在守护进程的任务树里推迟重启", () => {
   );
   assert.deepEqual(
     deferDaemonRestart({ daemonPid: 4242, selfPid: 100, env: { AH_TASK_ID: "tsk_1" }, parentOf: () => 0 }),
-    { workerPid: 0 },
-    "Windows 读不到父进程时，有任务号也要推迟，只留宽限",
+    { workerPid: 0, receiptPath: "", holdWithoutPid: true },
+    "读不到父进程、也没有记下的 pid 时，不能只等 15 秒宽限",
   );
+});
+
+test("self-restart: 父进程链对不上时改等守护进程记下的任务 pid", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-restart-pid-"));
+  try {
+    const record = path.join(dir, "active-tasks", "tsk_mac.json");
+    fs.mkdirSync(path.dirname(record), { recursive: true });
+    fs.writeFileSync(record, JSON.stringify({ pid: 4321, taskId: "tsk_mac" }));
+    const runDir = path.join(dir, "runs", "tsk_mac");
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, "worker.pid"), "4321\n");
+    const deferred = deferDaemonRestart({
+      daemonPid: 4242,
+      selfPid: 100,
+      env: { AH_TASK_ID: "tsk_mac", AH_RUN_DIR: runDir },
+      parentOf: () => 0,
+      configDir: dir,
+      aliveFn: (pid) => pid === 4321,
+    });
+    assert.equal(deferred.workerPid, 4321);
+    assert.equal(deferred.holdWithoutPid, false);
+    assert.equal(deferred.receiptPath, path.join(runDir, "hub-receipt.ok"));
+
+    fs.writeFileSync(path.join(runDir, "worker.pid"), "99\n");
+    const dead = deferDaemonRestart({
+      daemonPid: 4242,
+      selfPid: 100,
+      env: { AH_TASK_ID: "tsk_mac", AH_RUN_DIR: runDir },
+      parentOf: () => 0,
+      configDir: dir,
+      aliveFn: () => false,
+    });
+    assert.equal(dead.workerPid, 0);
+    assert.equal(dead.holdWithoutPid, true);
+    assert.equal(dead.receiptPath, path.join(runDir, "hub-receipt.ok"));
+    assert.equal(readRecordedWorkerPid({
+      env: { AH_TASK_ID: "tsk_mac" },
+      configDir: dir,
+      aliveFn: (pid) => pid === 4321,
+    }), 4321);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("self-restart: Windows 脚本等到任务退出再重启，并立刻删掉一次性计划任务", () => {
@@ -65,6 +109,8 @@ test("self-restart: Windows 脚本等到任务退出再重启，并立刻删掉�
   assert.match(vbs, /schtasks \/Delete \/F \/TN/);
   assert.match(vbs, /ah-update-restart-100/);
   assert.match(vbs, /ProcAlive/);
+  assert.match(vbs, /holdWithoutPid = False/);
+  assert.match(vbs, /ElseIf holdWithoutPid Then/);
   assert.match(vbs, /WScript\.Sleep graceMs/);
   assert.match(vbs, /Program Files/);
   assert.match(vbs, /WScript\.ScriptFullName/);
@@ -306,6 +352,24 @@ test("ah service: 跑在守护进程任务里时推迟重启，不 taskkill / bo
     });
     assert.equal(failed, 1);
     assert.equal(execCalls.length, 0, "安排失败时不能退回去杀掉自己");
+
+    scheduled.length = 0;
+    execCalls.length = 0;
+    const recordDir = path.join(cfg, "active-tasks");
+    fs.mkdirSync(recordDir, { recursive: true });
+    fs.writeFileSync(path.join(recordDir, "tsk_mac.json"), JSON.stringify({ pid: 4321 }));
+    const fromFile = await service(cfg, { remove: true }, dir, {
+      ...base,
+      selfPid: 999,
+      env: { AH_TASK_ID: "tsk_mac" },
+      parentOf: () => 0,
+      isPidAlive: (pid) => pid === 4242 || pid === 4321,
+    });
+    assert.equal(fromFile, RESTART_DEFERRED_EXIT);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].workerPid, 4321);
+    assert.equal(scheduled[0].holdWithoutPid, false);
+    assert.equal(execCalls.length, 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

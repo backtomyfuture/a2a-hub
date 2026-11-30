@@ -2,11 +2,14 @@
 // Windows 的 taskkill /T、launchd bootout、systemd restart 都会把正在跑的任务一起杀掉，
 // 任务来不及回执，Hub 只能等租约过期记 task_lease_expired。
 // 这里把真正的重启挪到进程树外面：先等当前任务进程退出并留出回执时间，再执行 ah service。
+// 父进程链对不上时，改等守护进程记下的任务 pid；pid 也没有，就等到回执标记出现。不要只等 15 秒宽限。
 
 import { spawn as defaultSpawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isPidAlive } from "../core/daemon-lock.mjs";
+import { activeTaskFiles, runDirTaskFiles } from "../core/active-task.mjs";
 
 // 75 = EX_TEMPFAIL。ah update 把它当成「已安排重启」而不是失败。
 export const RESTART_DEFERRED_EXIT = 75;
@@ -35,16 +38,76 @@ export function findDaemonWorkerPid(daemonPid, selfPid, parentOf) {
   return { under: false, workerPid: 0 };
 }
 
-// 返回 null 表示就地重启是安全的。否则返回要等它退出的任务进程 pid（0 表示只等宽限）。
-export function deferDaemonRestart({ daemonPid, selfPid, env = process.env, parentOf }) {
+function positivePid(value) {
+  const n = Number(String(value ?? "").trim());
+  return Number.isSafeInteger(n) && n > 0 ? n : 0;
+}
+
+function parsePidText(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return 0;
+  if (raw.startsWith("{")) {
+    try {
+      return positivePid(JSON.parse(raw)?.pid);
+    } catch {
+      return 0;
+    }
+  }
+  return positivePid(raw);
+}
+
+function readPidFile(fsImpl, file) {
+  if (!file || typeof fsImpl?.readFileSync !== "function") return 0;
+  try {
+    return parsePidText(fsImpl.readFileSync(file, "utf8"));
+  } catch {
+    return 0;
+  }
+}
+
+// 父进程链对不上时，用守护进程落下的 pid。已经退出的 pid 不能用，否则又会只等 15 秒宽限。
+export function readRecordedWorkerPid({ env = {}, configDir = "", fsImpl = fs, aliveFn = isPidAlive } = {}) {
+  const candidates = [
+    readPidFile(fsImpl, runDirTaskFiles(env.AH_RUN_DIR).pidPath),
+    readPidFile(fsImpl, activeTaskFiles(configDir, env.AH_TASK_ID).recordPath),
+  ];
+  for (const pid of candidates) {
+    if (pid > 0 && aliveFn(pid)) return pid;
+  }
+  return 0;
+}
+
+export function recordedReceiptPath({ env = {}, configDir = "" } = {}) {
+  return runDirTaskFiles(env.AH_RUN_DIR).receiptPath || activeTaskFiles(configDir, env.AH_TASK_ID).receiptPath || "";
+}
+
+// 返回 null 表示就地重启是安全的。
+// 在任务里但找不到活着的任务进程时，holdWithoutPid 为 true：外面的脚本等到回执文件出现，而不是 15 秒后就重启。
+export function deferDaemonRestart({
+  daemonPid,
+  selfPid,
+  env = process.env,
+  parentOf,
+  configDir = "",
+  fsImpl = fs,
+  aliveFn = isPidAlive,
+} = {}) {
   if (String(env.AH_SERVICE_OUTSIDE || "") === "1") return null;
   const daemon = Number(daemonPid);
   const self = Number(selfPid);
   if (!Number.isSafeInteger(daemon) || daemon <= 0) return null;
   if (daemon === self) return null;
   const found = findDaemonWorkerPid(daemon, self, parentOf || (() => 0));
-  if (!found.under && !env.AH_TASK_ID) return null;
-  return { workerPid: found.under ? found.workerPid : 0 };
+  if (found.under && found.workerPid > 0) {
+    return { workerPid: found.workerPid, receiptPath: "", holdWithoutPid: false };
+  }
+  if (!env.AH_TASK_ID) return null;
+  const workerPid = readRecordedWorkerPid({ env, configDir, fsImpl, aliveFn });
+  const receiptPath = recordedReceiptPath({ env, configDir });
+  if (workerPid > 0) {
+    return { workerPid, receiptPath, holdWithoutPid: false };
+  }
+  return { workerPid: 0, receiptPath, holdWithoutPid: true };
 }
 
 function vbsQuote(value) {
@@ -72,6 +135,8 @@ export function renderWindowsRestartVbs({
   commandParts = [],
   taskName = "",
   xmlPath = "",
+  receiptPath = "",
+  holdWithoutPid = false,
 } = {}) {
   const loops = Math.max(1, Math.ceil(Number(maxWaitMs) / 1000));
   const cmd = commandParts.map((part) => vbsQuote(part)).join(" ");
@@ -83,9 +148,12 @@ export function renderWindowsRestartVbs({
   return [
     "Set sh = CreateObject(\"Wscript.Shell\")",
     "Set env = sh.Environment(\"Process\")",
+    "Set fso = CreateObject(\"Scripting.FileSystemObject\")",
     "env(\"AH_SERVICE_OUTSIDE\") = \"1\"",
     deleteLine,
     `pid = ${Number(workerPid) || 0}`,
+    `receiptPath = ${vbsQuote(receiptPath || "")}`,
+    `holdWithoutPid = ${holdWithoutPid ? "True" : "False"}`,
     `graceMs = ${Number(graceMs) || DEFAULT_GRACE_MS}`,
     `maxLoops = ${loops}`,
     "If pid > 0 Then",
@@ -93,10 +161,16 @@ export function renderWindowsRestartVbs({
     "    If Not ProcAlive(pid) Then Exit For",
     "    WScript.Sleep 1000",
     "  Next",
+    "ElseIf holdWithoutPid Then",
+    "  For i = 1 To maxLoops",
+    "    If receiptPath <> \"\" Then",
+    "      If fso.FileExists(receiptPath) Then Exit For",
+    "    End If",
+    "    WScript.Sleep 1000",
+    "  Next",
     "End If",
     "WScript.Sleep graceMs",
     `sh.Run "${embedded}", 0, True`,
-    "Set fso = CreateObject(\"Scripting.FileSystemObject\")",
     "On Error Resume Next",
     `fso.DeleteFile WScript.ScriptFullName, True${xmlDelete}`,
     "",
@@ -187,26 +261,40 @@ export function buildPosixRestartSource({
   commandParts = [],
   envFile = "",
   scriptPath = "",
+  receiptPath = "",
+  holdWithoutPid = false,
 } = {}) {
   const prelude = envFile
-    ? `import fs from "node:fs";
-let baseEnv = {};
+    ? `let baseEnv = {};
 try { baseEnv = JSON.parse(fs.readFileSync(${JSON.stringify(envFile)}, "utf8")); } catch {}
 try { fs.unlinkSync(${JSON.stringify(envFile)}); } catch {}
 try { fs.unlinkSync(${JSON.stringify(scriptPath)}); } catch {}`
     : "const baseEnv = process.env;";
   return `
+import fs from "node:fs";
 ${prelude}
 const waitPid = ${Number(workerPid) || 0};
+const receiptPath = ${JSON.stringify(String(receiptPath || ""))};
+const holdWithoutPid = ${holdWithoutPid ? "true" : "false"};
 const graceMs = ${Number(graceMs) || DEFAULT_GRACE_MS};
 const maxWaitMs = ${Number(maxWaitMs) || DEFAULT_MAX_WAIT_MS};
 const alive = (pid) => {
   if (!pid) return false;
   try { process.kill(pid, 0); return true; } catch (err) { return err && err.code === "EPERM"; }
 };
+const receiptReady = () => {
+  if (!receiptPath) return false;
+  try { fs.accessSync(receiptPath); return true; } catch { return false; }
+};
 const deadline = Date.now() + maxWaitMs;
-while (waitPid && alive(waitPid) && Date.now() < deadline) {
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+if (waitPid) {
+  while (alive(waitPid) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+} else if (holdWithoutPid) {
+  while (!receiptReady() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
 }
 await new Promise((resolve) => setTimeout(resolve, graceMs));
 const { spawn } = await import("node:child_process");
@@ -245,6 +333,8 @@ export function scheduleDaemonRestartOutside({
   workerPid = 0,
   graceMs = DEFAULT_GRACE_MS,
   maxWaitMs = DEFAULT_MAX_WAIT_MS,
+  receiptPath = "",
+  holdWithoutPid = false,
   env = process.env,
   platform = process.platform,
   serviceScope = "auto",
@@ -271,6 +361,8 @@ export function scheduleDaemonRestartOutside({
       commandParts: [execPath, ...commandParts],
       taskName: safeTask,
       xmlPath,
+      receiptPath,
+      holdWithoutPid,
     });
     const xml = renderWindowsRestartTaskXml({
       vbsPath,
@@ -308,6 +400,8 @@ export function scheduleDaemonRestartOutside({
       workerPid,
       graceMs,
       maxWaitMs,
+      receiptPath,
+      holdWithoutPid,
       env,
       serviceScope,
       execFileSyncFn,
@@ -323,6 +417,8 @@ export function scheduleDaemonRestartOutside({
     maxWaitMs,
     execPath,
     commandParts,
+    receiptPath,
+    holdWithoutPid,
   });
   try {
     const child = spawnFn(execPath, ["--input-type=module", "-e", source], {
@@ -350,6 +446,8 @@ function startLinuxRestartService({
   workerPid,
   graceMs,
   maxWaitMs,
+  receiptPath,
+  holdWithoutPid,
   env,
   serviceScope,
   execFileSyncFn,
@@ -366,6 +464,8 @@ function startLinuxRestartService({
     commandParts,
     envFile,
     scriptPath,
+    receiptPath,
+    holdWithoutPid,
   });
   try {
     writePrivateFile(fsImpl, envFile, JSON.stringify(stringEnv(env)));

@@ -1231,7 +1231,7 @@ export async function service(
       const cmdline = readProcessCmdline(daemonPid);
       const looksLikeDaemon = !String(cmdline || "").trim() || isAhDaemonCommandLine(cmdline);
       const deferred = looksLikeDaemon
-        ? deferDaemonRestart({ daemonPid, selfPid, env, parentOf })
+        ? deferDaemonRestart({ daemonPid, selfPid, env, parentOf, configDir, fsImpl, aliveFn: isPidAlive })
         : null;
       if (deferred) {
         const commandParts = [
@@ -1248,6 +1248,8 @@ export async function service(
           execPath,
           commandParts,
           workerPid: deferred.workerPid,
+          receiptPath: deferred.receiptPath,
+          holdWithoutPid: deferred.holdWithoutPid,
           env,
           platform,
           serviceScope: scope,
