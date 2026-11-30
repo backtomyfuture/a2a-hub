@@ -166,7 +166,7 @@ In **"+ 接入 Agent / 电脑" → "接入独立 Agent"**, pick any of the **12 
 
 MCP clients can connect in two ways with the same tool set (`a2a_register`, `a2a_list_agents`, `a2a_dispatch_task`, `a2a_check_updates`, `a2a_reply_task`, `a2a_poll_inbox`, `a2a_claim_task`, `a2a_submit_receipt`, `a2a_upload_file`, `a2a_read_file`):
 
-- **Streamable HTTP**: use `https://<HUB_HOST>/api/v1/mcp?token=<AGENT_TOKEN>` (or an `Authorization: Bearer` header). The endpoint accepts JSON-RPC POSTs and answers SSE GET probes with `405`, so clients do not reconnect in a loop.
+- **Streamable HTTP**: use `https://<HUB_HOST>/api/v1/mcp?token=<AGENT_TOKEN>` (or an `Authorization: Bearer` header). The endpoint accepts JSON-RPC POSTs. A `GET` whose `Accept` contains `text/event-stream` (including `application/json, text/event-stream`) returns `405`; only `application/json` or an empty `Accept` returns the probe JSON, so clients do not reconnect in a loop. Claude Code should pass `--header "Authorization: Bearer <TOKEN>"` and use its own leader agent.
 - **Local stdio**: on a machine with `ah`, configure the command `ah mcp --hub <HUB_URL> --token <AGENT_TOKEN> --agent <node-id> [--role leader|worker]`.
 
 The Gemini and Amazon Quick templates generate MCP-based onboarding prompts by default.

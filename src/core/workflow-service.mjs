@@ -9,7 +9,7 @@
 import crypto from "node:crypto";
 import { randomId } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
-import { actorCanSeeTask, deviceOwnsAgent } from "../server/auth.mjs";
+import { actorCanReadTask, actorCanSeeTask, deviceOwnsAgent } from "../server/auth.mjs";
 import { controlKeysIn } from "./config.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
 import { TERMINAL_STATES } from "./task-service.mjs";
@@ -737,7 +737,9 @@ export class WorkflowService {
       return this.store.transaction(() => {
         const srcTask = this.store.getTask(taskId);
         if (!srcTask) throw makeError("源任务不存在", 404, "task_not_found");
-        if (!actorCanSeeTask(actor, srcTask, this.store)) {
+        // Leader 只读可见全局终态任务，因此可以替他人已结束的任务发起接力。
+        // 新任务的 from_node 是当前调用方，不改源任务，也不推进原发起方水位。
+        if (!actorCanReadTask(actor, srcTask, this.store)) {
           throw makeError("无权基于此任务发起接力", 403, "forbidden");
         }
         if (!TERMINAL_STATES.has(srcTask.state)) {

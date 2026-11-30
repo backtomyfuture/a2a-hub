@@ -29,6 +29,7 @@ import { randomId } from "../store/db.mjs";
 import {
   MCP_PROTOCOL_VERSION,
   handleMcpRpcMessage,
+  presentThreadForReader,
   resolveMcpActorContext,
 } from "../core/mcp-server.mjs";
 import {
@@ -43,6 +44,7 @@ import {
   actorCanAccessFile,
   actorCanControlTaskAsSender,
   actorCanOperateTaskAsWorker,
+  actorCanReadTask,
   actorCanSeeTask,
   buildSetSessionCookieHeader,
   checkSpoofedHeader,
@@ -557,9 +559,10 @@ export function startHubHttpServer({
 
       if (method === "GET") {
         const accept = String(req.headers.accept || "").toLowerCase();
-        // 按 MCP Streamable HTTP 规范：无状态网关不提供下行 SSE 事件流时，
-        // 对明确请求 text/event-stream 的 GET 必须返回 405，避免客户端（如 Gemini 桌面端 Swift SDK）每 3s 无限重连。
-        if (accept.includes("text/event-stream") && !accept.includes("application/json")) {
+        // 无状态网关不提供下行 SSE。Accept 只要含 text/event-stream（含
+        // `application/json, text/event-stream` 这种混合值）就返回 405，避免客户端按 SSE 重连。
+        // 仅纯 application/json 或空 Accept 返回协议探测 JSON。
+        if (accept.includes("text/event-stream")) {
           res.writeHead(405, {
             Allow: "POST, DELETE",
             "Cache-Control": "no-store",
@@ -1855,7 +1858,7 @@ export function startHubHttpServer({
       if (method === "GET") {
         const detail = taskService.getTaskDetail(m[1], { includeContextHistory: true });
         if (!detail) return sendError(res, 404, "任务不存在", "not_found");
-        if (!actorCanSeeTask(actor, detail, store)) {
+        if (!actorCanReadTask(actor, detail, store)) {
           return sendError(res, 403, "无权查看该任务", "forbidden");
         }
         return sendJson(res, 200, { ok: true, task: detail });
@@ -2015,10 +2018,11 @@ export function startHubHttpServer({
 
     if (method === "GET" && pathname === "/api/v1/threads") {
       if (actor.kind === "device") return sendError(res, 403, "forbidden", "forbidden");
+      const leaderReadsAll = actor.kind === "owner" || (actor.kind === "agent" && actor.role === "leader");
       const threads = taskService.listThreads({
         limit: Number(url.searchParams.get("limit") || 60),
         agentId: url.searchParams.get("agent") || null,
-        visibleTo: actor.kind === "agent" ? actor.id : null,
+        visibleTo: leaderReadsAll ? null : actor.kind === "agent" ? actor.id : null,
       });
       return sendJson(res, 200, { ok: true, threads });
     }
@@ -2028,11 +2032,11 @@ export function startHubHttpServer({
       if (method === "GET") {
         const thread = taskService.getThread(m[1]);
         if (!thread) return sendError(res, 404, "Thread 不存在", "not_found");
-        if (actor.kind === "agent") {
-          const visible = thread.tasks.some((t) => actorCanSeeTask(actor, t, store));
+        if (actor.kind !== "owner") {
+          const visible = thread.tasks.some((t) => actorCanReadTask(actor, t, store));
           if (!visible) return sendError(res, 403, "无权查看该 Thread", "forbidden");
         }
-        return sendJson(res, 200, { ok: true, thread });
+        return sendJson(res, 200, { ok: true, thread: presentThreadForReader(thread, actor) });
       }
       if (method === "DELETE") {
         if (!requireOwner()) return;

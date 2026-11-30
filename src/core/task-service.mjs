@@ -1690,10 +1690,12 @@ export class TaskService {
 
   // ---- Thread 视角聚合 ----
 
-  listThreads({ limit = 60, agentId = null, visibleTo = null, includeTasks = true } = {}) {
+  listThreads({ limit = 60, agentId = null, visibleTo = null, includeTasks = true, state = null } = {}) {
+    const stateFilter = String(state || "").trim();
     const tasks = this.store.listTasks({
       ...(agentId ? { to_agent_id: agentId } : {}),
       ...(visibleTo ? { visible_to: visibleTo } : {}),
+      ...(stateFilter ? { state: stateFilter } : {}),
       summaryOnly: !includeTasks,
       limit: 500,
     });
@@ -1789,6 +1791,27 @@ export class TaskService {
             if (k) g._attKeys.add(k);
           }
         } catch {}
+      }
+    }
+
+    // visibleTo / state 先滤掉了部分任务。线程级 from_node 仍取该 context 最早一条，
+    // 不能取过滤后子集的最早一条，否则接力进别人线程后 scope=mine 会把发起人算成自己。
+    if ((visibleTo || stateFilter) && groups.size > 0) {
+      const ids = [...groups.keys()];
+      const placeholders = ids.map(() => "?").join(",");
+      const originRows = this.store.db.prepare(`
+        SELECT context_id, from_node
+        FROM (
+          SELECT context_id, from_node,
+                 ROW_NUMBER() OVER (PARTITION BY context_id ORDER BY created_at ASC, id ASC) AS rn
+          FROM tasks
+          WHERE context_id IN (${placeholders})
+        )
+        WHERE rn = 1
+      `).all(...ids);
+      for (const row of originRows) {
+        const g = groups.get(row.context_id);
+        if (g) g.from_node = row.from_node || "";
       }
     }
 

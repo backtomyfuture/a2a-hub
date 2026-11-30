@@ -10,7 +10,7 @@ import { buildDispatchWarnings, buildHubBrief } from "./hub-health.mjs";
 import { TERMINAL_STATES } from "./task-service.mjs";
 import { GatewayClient } from "../client/gateway-client.mjs";
 import { parseSimpleFlags } from "../client/inbox.mjs";
-import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanOperateTaskAsWorker, actorCanSeeTask } from "../server/auth.mjs";
+import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "../server/auth.mjs";
 import { extractHubFileId, guessMimeByFilename } from "../store/files.mjs";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
@@ -364,6 +364,81 @@ const LEADER_TOOLS = [
     },
   },
   {
+    name: "a2a_list_threads",
+    description:
+      "只读列出协作线程。Leader 可看全局（scope=all，默认）或只看与自己有关的线程（scope=mine）。每条带 from_node 与 mine，标明是谁派出的。本调用不推进任何 Leader 的水位。",
+    annotations: {
+      title: "只读列出协作线程",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: {
+          type: "number",
+          description: "返回条数，默认 20，最大 100",
+        },
+        scope: {
+          type: "string",
+          enum: ["all", "mine"],
+          description: "all（默认）为 Leader 只读全局线程；mine 只返回当前身份参与的线程",
+        },
+        state: {
+          type: "string",
+          description: "可选：按任务状态过滤，如 completed、input-required、auth-required",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "a2a_get_thread",
+    description:
+      "只读查看一条协作线程及其任务。Leader 可查看其他总管派出的线程。每条任务带 from_node 与 mine。不推进任何水位，也不能据此回复或取消他人任务。",
+    annotations: {
+      title: "只读查看协作线程",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        context_id: { type: "string", description: "线程 Context ID（ctx_...）" },
+        include_messages: {
+          type: "boolean",
+          description: "是否附带每条任务的消息历史，默认 true",
+        },
+      },
+      required: ["context_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "a2a_get_task",
+    description:
+      "只读查看单条任务：发起方 from_node、是否为自己派出（mine）、当前状态、回执正文、附件列表，以及关联协作流程摘要。Leader 可查看其他总管的任务。不推进水位。",
+    annotations: {
+      title: "只读查看单条任务",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        task_id: { type: "string", description: "任务 ID" },
+      },
+      required: ["task_id"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "a2a_reply_task",
     description:
       "当派发的子任务处于 input-required（追问待复）时补充回答使其恢复执行，或取消（cancel）未终结的子任务。",
@@ -592,6 +667,117 @@ function makeToolError(message, code = "bad_request", statusCode = 400) {
   err.code = code;
   err.statusCode = statusCode;
   return err;
+}
+
+function assertLeaderReadTool(ctx, actionLabel) {
+  if (ctx.actorKind === "device") {
+    throw makeToolError("电脑宿主凭据不可调用总管协作或派单工具", "forbidden", 403);
+  }
+  if (ctx.actorKind === "agent" && ctx.role !== "leader") {
+    throw makeToolError(`仅总管 Agent (Leader) 或机主可${actionLabel}`, "leader_required", 403);
+  }
+}
+
+function readerActorId(ctx) {
+  if (ctx.actorKind === "agent") return String(ctx.agentId || "");
+  if (ctx.agentId && ctx.agentId !== "owner") return String(ctx.agentId);
+  return "owner";
+}
+
+function tagTaskMine(task, actorId) {
+  if (!task || typeof task !== "object") return task;
+  const fromNode = task.from_node || "";
+  return { ...task, from_node: fromNode, mine: fromNode === actorId };
+}
+
+function annotateThreadView(thread, actorId, { includeMessages = true, actor = null } = {}) {
+  const tasks = (thread.tasks || []).map((task) => {
+    const tagged = tagTaskMine(task, actorId);
+    if (includeMessages) return tagged;
+    const copy = { ...tagged };
+    delete copy.messages;
+    return copy;
+  });
+  const origin = thread.from_node || tasks.find((t) => t.from_node)?.from_node || "";
+  let recent = origin;
+  let recentAt = -1;
+  for (const task of tasks) {
+    const stamp = Number(task.updated_at || task.created_at || 0);
+    if (task.from_node && stamp >= recentAt) {
+      recentAt = stamp;
+      recent = task.from_node;
+    }
+  }
+  const fromNode = origin || recent || "";
+  return presentThreadForReader({
+    ...thread,
+    from_node: fromNode,
+    mine: fromNode === actorId,
+    ...(tasks.length || Array.isArray(thread.tasks) ? { tasks } : {}),
+  }, actor);
+}
+
+// 协作流全文只给机主和该 run 的发起方。其他总管走线程只读时只留进度摘要，
+// 与 a2a_get_task 的 workflow_run、以及 a2a_get_workflow 的 from_node 限制对齐。
+export function presentThreadForReader(thread, actor) {
+  if (!thread || typeof thread !== "object") return thread;
+  const canSeeFull = (run) => {
+    if (!run) return true;
+    if (actor?.kind === "owner") return true;
+    return actor?.kind === "agent" && run.from_node === actor.id;
+  };
+  const next = { ...thread };
+  if (Object.prototype.hasOwnProperty.call(thread, "workflow_run")) {
+    next.workflow_run = !thread.workflow_run || canSeeFull(thread.workflow_run)
+      ? thread.workflow_run
+      : summarizeWorkflowRun(thread.workflow_run);
+  }
+  if (Array.isArray(thread.workflow_runs)) {
+    next.workflow_runs = thread.workflow_runs.map((run) => (
+      canSeeFull(run) ? run : summarizeWorkflowRun(run)
+    ));
+  }
+  return next;
+}
+
+// 与 a2a_get_thread 同一套只读校验：不存在返回 null；存在但调用方一条都看不见则 403。
+// 不读写 watermarks。
+function readThreadForActor(ctx, contextId) {
+  const id = String(contextId || "").trim();
+  if (!id) throw makeToolError("缺少 context_id", "missing_context_id", 400);
+  const thread = ctx.taskService.getThread(id);
+  if (!thread) return null;
+  const tasks = (thread.tasks || []).filter((t) => actorCanReadTask(ctx.rawActor, t, ctx.store));
+  if (!tasks.length) {
+    throw makeToolError("无权查看该 Thread", "forbidden", 403);
+  }
+  return { ...thread, tasks };
+}
+
+function collectTaskAttachments(task) {
+  const input = Array.isArray(task?.attachments) ? task.attachments : [];
+  const receipt = Array.isArray(task?.receipt?.attachments) ? task.receipt.attachments : [];
+  return [...input, ...receipt];
+}
+
+function summarizeWorkflowRun(run) {
+  if (!run) return null;
+  const steps = Array.isArray(run.steps) ? run.steps : [];
+  const idx = Number(run.current_step_index ?? 0);
+  const current = steps[idx] || null;
+  return {
+    id: run.id,
+    context_id: run.context_id,
+    status: run.status,
+    playbook_id: run.playbook_id ?? null,
+    playbook_name: run.playbook_name || "",
+    from_node: run.from_node || "",
+    title: run.title || "",
+    current_step_index: idx,
+    total_steps: steps.length,
+    current_step_name: current?.name || "",
+    final_summary: run.final_summary ? String(run.final_summary).slice(0, 800) : "",
+  };
 }
 
 async function executeMcpTool(toolName, rawArgs, ctx) {
@@ -887,18 +1073,93 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
     });
   }
 
+  if (toolName === "a2a_list_threads") {
+    assertLeaderReadTool(ctx, "只读查看协作线程");
+    if (ctx.agentId && ctx.agentId !== "owner") store.touchAgentSeen(ctx.agentId);
+    const scope = String(args.scope || "all").trim().toLowerCase();
+    if (scope !== "all" && scope !== "mine") {
+      throw makeToolError("scope 只能是 all 或 mine", "invalid_scope", 400);
+    }
+    const rawLimit = args.limit === undefined || args.limit === null || args.limit === "" ? 20 : Number(args.limit);
+    if (!Number.isFinite(rawLimit)) throw makeToolError("limit 必须是数字", "invalid_limit", 400);
+    const limit = Math.min(Math.max(Math.trunc(rawLimit), 1), 100);
+    const state = String(args.state || "").trim();
+    const actorId = readerActorId(ctx);
+    // scope=mine 传 visibleTo；scope=all 对 Leader 只读全局。两条路径都不写 watermarks。
+    const threads = taskService.listThreads({
+      limit,
+      visibleTo: scope === "mine" ? actorId : null,
+      state: state || null,
+      includeTasks: true,
+    }).map((thread) => annotateThreadView(thread, actorId, { actor: ctx.rawActor }));
+    return { ok: true, scope, count: threads.length, threads };
+  }
+
+  if (toolName === "a2a_get_thread") {
+    assertLeaderReadTool(ctx, "只读查看协作线程");
+    if (ctx.agentId && ctx.agentId !== "owner") store.touchAgentSeen(ctx.agentId);
+    const includeMessages = args.include_messages !== false;
+    const thread = readThreadForActor(ctx, args.context_id);
+    if (!thread) throw makeToolError("Thread 不存在", "not_found", 404);
+    return {
+      ok: true,
+      thread: annotateThreadView(thread, readerActorId(ctx), { includeMessages, actor: ctx.rawActor }),
+    };
+  }
+
+  if (toolName === "a2a_get_task") {
+    assertLeaderReadTool(ctx, "只读查看任务");
+    if (ctx.agentId && ctx.agentId !== "owner") store.touchAgentSeen(ctx.agentId);
+    const taskId = String(args.task_id || "").trim();
+    if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
+    const detail = taskService.getTaskDetail(taskId);
+    if (!detail) throw makeToolError("任务不存在", "not_found", 404);
+    if (!actorCanReadTask(ctx.rawActor, detail, store)) {
+      throw makeToolError("无权查看该任务", "forbidden", 403);
+    }
+    const actorId = readerActorId(ctx);
+    const tagged = tagTaskMine(detail, actorId);
+    const run = detail.run_id
+      ? store.getWorkflowRun(detail.run_id)
+      : (typeof store.getLatestWorkflowRunByContext === "function"
+        ? store.getLatestWorkflowRunByContext(detail.context_id)
+        : null);
+    return {
+      ok: true,
+      from_node: tagged.from_node,
+      mine: tagged.mine,
+      state: tagged.state,
+      receipt_text: String(tagged.receipt?.text || tagged.receipt?.summary || ""),
+      attachments: collectTaskAttachments(tagged),
+      workflow_run: summarizeWorkflowRun(run),
+      task: tagged,
+    };
+  }
+
   if (toolName === "a2a_check_updates") {
     if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
       throw makeToolError("仅 Leader 角色可使用 updates 水位增量拉取", "leader_required", 403);
+    }
+    // context_id 与 a2a_get_thread 用同一套只读校验，禁止无条件 getThread()。
+    // 校验放在水位读写之前：无权时直接拒绝，不借这次调用推进任何 Leader 的水位。
+    // 线程不存在时返回 thread: null，并且不确认、不推进调用者自己的水位，
+    // 避免写错的 context_id 把尚未阅读的回执标成已消费。更新列表仍返回。
+    let sideThread;
+    let threadMissing = false;
+    if (args.context_id) {
+      sideThread = readThreadForActor(ctx, args.context_id);
+      threadMissing = !sideThread;
     }
     const leaderId = ctx.actorKind === "owner"
       ? String(args.leader_id || (ctx.agentId !== "owner" ? ctx.agentId : "owner")).trim()
       : ctx.agentId;
     if (leaderId !== "owner") store.touchAgentSeen(leaderId);
 
-    const hasAck = args.ack_seq !== undefined && args.ack_seq !== null && args.ack_seq !== "";
+    const hasAck = !threadMissing && args.ack_seq !== undefined && args.ack_seq !== null && args.ack_seq !== "";
     // 传入 ack_seq 时默认不预推进本次新回执水位（实现至少投递一次）；未传时保持旧默认 advance=true 兼容存量客户端
-    const advance = args.advance !== undefined ? Boolean(args.advance) : !hasAck;
+    const advance = threadMissing
+      ? false
+      : (args.advance !== undefined ? Boolean(args.advance) : !hasAck);
     const updOpts = {
       sinceSeq: args.since_seq,
       advance,
@@ -923,7 +1184,9 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
 
     const out = { ok: true, ...resUpd };
     if (args.context_id) {
-      out.thread = taskService.getThread(String(args.context_id));
+      out.thread = sideThread
+        ? annotateThreadView(sideThread, readerActorId(ctx), { actor: ctx.rawActor })
+        : null;
     }
     return out;
   }

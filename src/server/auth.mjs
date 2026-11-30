@@ -140,6 +140,16 @@ export function actorCanSeeTask(actor, task, store) {
   return false;
 }
 
+// 只读可见与发起方控制分开。Leader 可只读全局任务（看线程、看详情、对已终态任务接力）。
+// 回复、取消、水位确认不走这里，仍由 actorCanControlTaskAsSender 要求机主或 from_node === actor.id。
+// worker / device 不因本函数获得全局可见，继续只看自己参与的任务。
+export function actorCanReadTask(actor, task, store) {
+  if (!actor || !task) return false;
+  if (actor.kind === "owner") return true;
+  if (actor.kind === "agent" && actor.role === "leader") return true;
+  return actorCanSeeTask(actor, task, store);
+}
+
 export function actorCanOperateTaskAsWorker(actor, task, store) {
   if (!task) return false;
   if (actor.kind === "owner") return true;
