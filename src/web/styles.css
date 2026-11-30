@@ -744,6 +744,18 @@ button.run-bar:hover { transform: scaleY(1.18); opacity: 0.9; }
   margin-bottom: 10px;
   color: var(--text);
 }
+.adv-details .field:first-child {
+  margin-top: 0;
+}
+.adv-callout {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.55;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--warning-soft);
+  color: var(--warning);
+}
 /* Dashboard Minimalist Command Center */
 .kpi-strip {
   display: grid;

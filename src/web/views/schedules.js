@@ -103,6 +103,17 @@ function driverBadge(sch) {
   return `<span class="chip chip-edge" title="Agent 自己按时执行，跑完后向中台打卡汇报一次状态">助手跑完打卡</span>`;
 }
 
+
+function renderDriverSwitch(activeDriver) {
+  return `<div class="field">
+              <span>运行模式</span>
+              <div class="seg-control" style="margin-top:6px">
+                <button type="button" class="seg-btn ${activeDriver === "hub" ? "active" : ""}" data-driver-switch="hub">中台按时派发</button>
+                <button type="button" class="seg-btn ${activeDriver === "edge" ? "active" : ""}" data-driver-switch="edge">接入助手自管定时</button>
+              </div>
+            </div>`;
+}
+
 function isAbnormal(sch) {
   return sch.health === "missed" || sch.health === "failing" || sch.health === "attention";
 }
@@ -278,21 +289,22 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
     const fanoutIds = Array.isArray(editing?.task_template?.to)
       ? editing.task_template.to.filter((x) => x !== editing.agent_id)
       : [];
-    const hasAdvOpen = Boolean(editing && (fanoutIds.length || editing.context_mode === "rolling"));
+    const hasAdvOpen = Boolean(
+      editing &&
+        (fanoutIds.length ||
+          editing.context_mode === "rolling" ||
+          (editing.timezone && editing.timezone !== resolveHubTimezone()) ||
+          (editing.grace_sec !== null && editing.grace_sec !== undefined) ||
+          editing.overlap_policy === "allow" ||
+          editing.misfire_policy === "skip")
+    );
 
     return `
       <section class="card" id="new-schedule-panel" style="margin-bottom:18px">
         <div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:10px">
           <div class="row" style="gap:10px;flex-wrap:wrap">
             <h3 class="section-title" style="font-size:15px;margin:0">${editing ? `修改定时 · ${escapeHtml(editing.name)}` : "添加定时"}</h3>
-            ${
-              !editing
-                ? `<div class="seg-control">
-                    <button type="button" class="seg-btn active" data-driver-switch="hub">中台按时派发</button>
-                    <button type="button" class="seg-btn" data-driver-switch="edge">接入助手自管定时</button>
-                  </div>`
-                : driverBadge(editing)
-            }
+            ${editing ? driverBadge(editing) : `<span class="muted" style="font-size:12px">中台到点派人</span>`}
           </div>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-close-new-sch">收起</button>
         </div>
@@ -301,7 +313,11 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
           <input type="hidden" name="driver" value="hub" />
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px">
             <label class="field">
-              <span>1. 交给谁做 *</span>
+              <span>1. 叫什么名字（可留空，自动截取任务内容）</span>
+              <input type="text" name="name" value="${escapeHtml(editing?.name || "")}" placeholder="例如：每日代码巡检" />
+            </label>
+            <label class="field">
+              <span>2. 交给谁做 *</span>
               <select name="agent_id" ${editing ? "disabled" : "required"}>
                 ${agents
                   .map(
@@ -313,7 +329,7 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
               ${editing ? `<input type="hidden" name="agent_id" value="${escapeHtml(editing.agent_id)}" />` : ""}
             </label>
             <label class="field">
-              <span>2. 多久跑一次 *</span>
+              <span>3. 多久跑一次 *</span>
               <select name="cron_preset" id="sch-cron-preset">
                 ${HUB_CRON_PRESETS.map(
                   (p) => `<option value="${escapeHtml(p.id)}" ${matchedPreset === p.id ? "selected" : ""}>${escapeHtml(p.label)}</option>`
@@ -327,17 +343,14 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
           </div>
 
           <label class="field">
-            <span>3. 具体要做什么 *</span>
+            <span>4. 具体要做什么 *</span>
             <textarea name="prompt_text" rows="2" placeholder="直接写任务内容，例如：检查仓库未合并 PR 与单测状态并汇总..." required>${escapeHtml(promptText)}</textarea>
           </label>
 
           <details class="adv-details" ${hasAdvOpen ? "open" : ""}>
-            <summary>更多选项（自定义名称 / 让多个 Agent 一起做 / 连续记在同一条记录）</summary>
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px">
-              <label class="field">
-                <span>显示名称（留空自动截取任务内容）</span>
-                <input type="text" name="name" value="${escapeHtml(editing?.name || "")}" placeholder="例如：每日代码巡检" />
-              </label>
+            <summary>高级调度选项（含外部打卡模式）</summary>
+            ${editing ? "" : renderDriverSwitch("hub")}
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-top:8px">
               <label class="field">
                 <span>同时派给其他 Agent（英文代号，逗号分隔）</span>
                 <input type="text" name="extra_to" value="${escapeHtml(fanoutIds.join(", "))}" placeholder="可选，如 doubao" />
@@ -352,6 +365,24 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
               <label class="field">
                 <span>时区</span>
                 <input type="text" name="timezone" value="${escapeHtml(defaultTz)}" />
+              </label>
+              <label class="field">
+                <span>漏报宽限期（秒，留空则按周期自动计算）</span>
+                <input type="number" name="grace_sec" min="0" max="86400" value="${editing?.grace_sec ?? ""}" placeholder="自动" />
+              </label>
+              <label class="field">
+                <span>错过补偿</span>
+                <select name="misfire_policy">
+                  <option value="fire_once" ${editing?.misfire_policy !== "skip" ? "selected" : ""}>补跑一次（默认）</option>
+                  <option value="skip" ${editing?.misfire_policy === "skip" ? "selected" : ""}>跳过错过的周期</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>并发策略</span>
+                <select name="overlap_policy">
+                  <option value="skip" ${editing?.overlap_policy !== "allow" ? "selected" : ""}>上轮未完成则跳过（默认）</option>
+                  <option value="allow" ${editing?.overlap_policy === "allow" ? "selected" : ""}>允许重叠执行</option>
+                </select>
               </label>
             </div>
             ${editing ? `<input type="hidden" name="id" value="${escapeHtml(editing.id)}" />` : ""}
@@ -395,14 +426,7 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
       <div class="row-between" style="margin-bottom:12px;flex-wrap:wrap;gap:10px">
         <div class="row" style="gap:10px;flex-wrap:wrap">
           <h3 class="section-title" style="font-size:15px;margin:0">${editing ? `设置外部定时 · ${escapeHtml(editing.name)}` : "接入助手自管定时"}</h3>
-          ${
-            !editing
-              ? `<div class="seg-control">
-                  <button type="button" class="seg-btn" data-driver-switch="hub">中台按时派发</button>
-                  <button type="button" class="seg-btn active" data-driver-switch="edge">接入助手自管定时</button>
-                </div>`
-              : driverBadge(editing)
-          }
+          ${editing ? driverBadge(editing) : `<span class="muted" style="font-size:12px">助手自己打卡</span>`}
         </div>
         <button type="button" class="btn btn-ghost btn-sm" id="btn-close-new-sch">收起</button>
       </div>
@@ -465,12 +489,17 @@ function renderSchedulePanel(agents, schedules, hubUrl) {
           <div class="code-box" id="box-cli-snippet" style="max-height:70px">${escapeHtml(snippets.cliWrap)}</div>
         </div>
 
-        <details class="adv-details" ${editing ? "open" : ""}>
-          <summary>${editing ? "可选设置（备注说明 / 反向运行开关）" : "可选设置（提前保存到列表）"}</summary>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px">
+        <details class="adv-details" open>
+          <summary>高级调度选项（含外部打卡模式）</summary>
+          ${editing ? "" : renderDriverSwitch("edge")}
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-top:8px">
             <label class="field">
               <span>备注说明（选填）</span>
               <input type="text" name="summary" value="${escapeHtml(editing?.summary || "")}" placeholder="例如：每周续签 SideStore 与自用应用" />
+            </label>
+            <label class="field">
+              <span>漏报宽限期（秒，留空则按周期自动计算）</span>
+              <input type="number" name="grace_sec" min="0" max="86400" value="${editing?.grace_sec ?? ""}" placeholder="自动" />
             </label>
           </div>
           <div class="row-between" style="margin-top:10px;flex-wrap:wrap;gap:10px">
@@ -866,6 +895,16 @@ export function renderSchedulesView(container, refreshFn) {
         input_text: promptText,
       };
       payload.run = Boolean(fd.get("run"));
+      if (fd.get("grace_sec") !== null) {
+        const graceRaw = String(fd.get("grace_sec") || "").trim();
+        payload.grace_sec = graceRaw === "" ? null : Math.max(0, Math.trunc(Number(graceRaw)));
+      }
+      if (fd.get("misfire_policy") !== null) {
+        payload.misfire_policy = String(fd.get("misfire_policy") || "fire_once") === "skip" ? "skip" : "fire_once";
+      }
+      if (fd.get("overlap_policy") !== null) {
+        payload.overlap_policy = String(fd.get("overlap_policy") || "skip") === "allow" ? "allow" : "skip";
+      }
     } else {
       // 编辑既有外部自管条目时绝不提交 every，避免把 Bot 自报的排期覆盖回默认预设
       if (!isEditingEdge) {
@@ -875,6 +914,10 @@ export function renderSchedulesView(container, refreshFn) {
         payload.summary = String(fd.get("summary") || "").trim();
       }
       payload.triggerable = Boolean(fd.get("triggerable"));
+      if (fd.get("grace_sec") !== null) {
+        const graceRaw = String(fd.get("grace_sec") || "").trim();
+        payload.grace_sec = graceRaw === "" ? null : Math.max(0, Math.trunc(Number(graceRaw)));
+      }
     }
 
     try {
