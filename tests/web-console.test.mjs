@@ -248,7 +248,6 @@ test("Web Console UI & Templates: 主题变量切换规则、控件可读文字�
     homeSrc.includes("kpi-strip") &&
       homeSrc.includes("seg-control") &&
       homeSrc.includes("task-excerpt") &&
-      homeSrc.includes("mini-meter") &&
       homeSrc.includes("renderAttachmentsBar") &&
       homeSrc.includes("bindAttachmentPreview") &&
       homeSrc.includes("attachment-tag")
@@ -642,6 +641,32 @@ test("Web Console Icons: 站点图标、平台品牌图标映射与文件完整�
   const xss = agentAvatar({ kind: "agent", platform: "generic", name: "x" }, { title: `"><img src=x onerror=alert(1)>` });
   assert.ok(!xss.includes("<img src=x"), "头像 title 必须转义");
   assert.ok(deviceAvatar({ platform: "win32", enabled: true, online: true }, { status: "online" }).includes("/icons/brands/windows.svg"));
+});
+
+test("在线人数不计入暂停：整机暂停或单个暂停都不进分子分母", async () => {
+  const { agentsInOnlineCount, onlineFractionLabel } = await import("../src/web/utils.js");
+  const workers = [
+    { id: "a", enabled: true, online: true },
+    { id: "b", enabled: false, online: true },
+  ];
+  assert.deepEqual(
+    agentsInOnlineCount(workers).map((agent) => agent.id),
+    ["a"],
+  );
+  assert.equal(onlineFractionLabel(workers), "在线 1/1");
+  assert.equal(onlineFractionLabel(workers, { deviceEnabled: false }), "已暂停");
+  assert.equal(onlineFractionLabel([{ enabled: false, online: false }]), "已暂停");
+  assert.equal(onlineFractionLabel([{ enabled: true, online: false }]), "在线 0/1");
+  assert.equal(onlineFractionLabel([]), "");
+  assert.equal(onlineFractionLabel([], { deviceEnabled: false }), "已暂停");
+  const fleet = [
+    { id: "g", device_id: "mac", enabled: true, online: true },
+    { id: "agy", device_id: "nuc", enabled: true, online: true },
+  ];
+  assert.deepEqual(
+    agentsInOnlineCount(fleet, { pausedDeviceIds: new Set(["nuc"]) }).map((agent) => agent.id),
+    ["g"],
+  );
 });
 
 test("Web Console 排序: Leader 置顶，其余在线 → 连不上 → 已暂停", async () => {
@@ -1423,4 +1448,150 @@ test("Web Console: 已暂停的 Agent 和电脑只出现在「暂停」，全部
   renderAgentsView(missEl, async () => {});
   assert.ok(missEl.innerHTML.includes("当前筛选下暂无匹配的 Agent 或电脑。"));
   assert.ok(!missEl.innerHTML.includes("已暂停的"));
+
+  function sliceFrom(html, marker) {
+    const start = html.indexOf(marker);
+    assert.ok(start >= 0, marker);
+    return html.slice(start);
+  }
+  function sliceCard(html, id) {
+    const marker = `data-device-card="${id}"`;
+    const chunk = sliceFrom(html, marker);
+    const next = chunk.indexOf('data-device-card="', marker.length);
+    return next === -1 ? chunk : chunk.slice(0, next);
+  }
+
+  const macCard = sliceCard(allEl.innerHTML, "mac");
+  const idleCard = sliceCard(allEl.innerHTML, "idle-box");
+  assert.ok(macCard.includes("在线 1/1"), "仍在用的工具才进在线比例");
+  assert.ok(!macCard.includes("在线 1/2") && !macCard.includes("在线 2/2"));
+  assert.ok(idleCard.includes("已暂停"));
+  assert.ok(!idleCard.includes("在线 0/1"), "工具都暂停时不要写成在线 0/1");
+
+  const pausedMac = sliceCard(pausedEl.innerHTML, "mac");
+  const pausedNuc = sliceCard(pausedEl.innerHTML, "nuc");
+  assert.ok(pausedMac.includes("在线 1/1"), "电脑还在用时，暂停页头上的在线比例仍只算未暂停的工具");
+  assert.ok(pausedNuc.includes("已暂停"));
+  assert.ok(!pausedNuc.includes("在线 1/1"));
+
+  const runningNuc = sliceCard(runningEl.innerHTML, "nuc");
+  assert.ok(runningNuc.includes("已暂停"));
+  assert.ok(!runningNuc.includes("在线 1/1"), "整机暂停即使还有在途任务，也不计在线");
+
+  const { renderHomeView } = await import("../src/web/views/home.js");
+  setState({
+    agentFilter: "all",
+    agentSearch: "",
+    state: { devices, agents, tasks: [], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] },
+  });
+  const homeEl = mock();
+  renderHomeView(homeEl, async () => {});
+  function sliceHost(html, id) {
+    const marker = `class="host-row" data-focus-device="${id}"`;
+    const chunk = sliceFrom(html, marker);
+    const nextFocus = chunk.indexOf('class="host-row"', marker.length);
+    return nextFocus === -1 ? chunk : chunk.slice(0, nextFocus);
+  }
+  const homeMac = sliceHost(homeEl.innerHTML, "mac");
+  const homeIdle = sliceHost(homeEl.innerHTML, "idle-box");
+  const homeNuc = sliceHost(homeEl.innerHTML, "nuc");
+  const cloudChunk = sliceFrom(homeEl.innerHTML, 'id="home-goto-cloud"');
+  const cloudEnd = cloudChunk.indexOf("</section>");
+  const homeCloud = cloudEnd === -1 ? cloudChunk : cloudChunk.slice(0, cloudEnd);
+  assert.ok(homeMac.includes(">1/1<"), "电脑右侧和云端一样显示在线人数");
+  assert.ok(homeMac.includes("在线"));
+  assert.ok(homeMac.includes("1 个"));
+  assert.ok(homeMac.includes('title="Grok"'));
+  assert.ok(!homeMac.includes('title="Claude"'));
+  assert.ok(!homeMac.includes("1/2") && !homeMac.includes("2/2") && !homeMac.includes("0/4"));
+  assert.ok(!homeMac.includes("mini-meter"));
+  assert.ok(homeIdle.includes("已暂停"));
+  assert.ok(!homeIdle.includes("在线"));
+  assert.ok(!homeIdle.includes('title="Kimi"'));
+  assert.ok(homeNuc.includes("已暂停"));
+  assert.ok(!homeNuc.includes("在线"));
+  assert.ok(homeCloud.includes("1/1"));
+  assert.ok(homeCloud.includes("1 个"));
+  assert.ok(homeCloud.includes('title="云端在岗"'));
+  assert.ok(!homeCloud.includes("1/2") && !homeCloud.includes("2/2"));
+  assert.ok(!homeCloud.includes('title="云端暂停"'));
+  assert.ok(homeEl.innerHTML.includes("1/2 <span class=\"kpi-num-unit\">台电脑在线</span>"));
+  assert.ok(homeEl.innerHTML.includes("Agent 2/2"));
+  assert.ok(!homeEl.innerHTML.includes("2/3"));
+  assert.ok(!homeEl.innerHTML.includes("Agent 3/"));
+  assert.ok(!homeEl.innerHTML.includes("mini-meter"));
+});
+
+test("首页定时任务：没有异常时显示项数，暂停和待运行不写成报错比例", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const { renderHomeView } = await import("../src/web/views/home.js");
+  const mock = () => ({ innerHTML: "", querySelector: () => null, querySelectorAll: () => [] });
+  const sch = (id, health) => ({
+    id,
+    name: id,
+    agent_id: "a1",
+    driver: "edge",
+    enabled: health !== "paused",
+    health,
+    recent_runs: [],
+  });
+  function scheduleKpi(html) {
+    const start = html.indexOf('id="kpi-schedules"');
+    assert.ok(start >= 0);
+    const chunk = html.slice(start);
+    const end = chunk.indexOf("</section>");
+    return end === -1 ? chunk : chunk.slice(0, end);
+  }
+
+  setState({
+    state: {
+      agents: [],
+      devices: [],
+      tasks: [],
+      schedules: [
+        sch("h1", "healthy"),
+        sch("h2", "healthy"),
+        sch("run", "running"),
+        sch("paused", "paused"),
+        sch("idle", "idle"),
+      ],
+    },
+  });
+  const mixed = mock();
+  renderHomeView(mixed, async () => {});
+  const mixedKpi = scheduleKpi(mixed.innerHTML);
+  assert.ok(mixedKpi.includes('5 <span class="kpi-num-unit">项</span>'));
+  assert.ok(mixedKpi.includes("1 运行中 · 1 已暂停 · 1 待运行"));
+  assert.ok(!mixedKpi.includes("3/5") && !mixedKpi.includes("4/5") && !mixedKpi.includes("/5"));
+  assert.ok(!mixedKpi.includes("异常"));
+
+  setState({
+    state: {
+      agents: [],
+      devices: [],
+      tasks: [],
+      schedules: [sch("h1", "healthy"), sch("h2", "healthy")],
+    },
+  });
+  const ok = mock();
+  renderHomeView(ok, async () => {});
+  const okKpi = scheduleKpi(ok.innerHTML);
+  assert.ok(okKpi.includes('2 <span class="kpi-num-unit">项</span>'));
+  assert.ok(okKpi.includes("全部正常"));
+  assert.ok(!okKpi.includes("2/2"));
+
+  setState({
+    state: {
+      agents: [],
+      devices: [],
+      tasks: [],
+      schedules: [sch("f", "failing"), sch("m", "missed"), sch("h", "healthy")],
+    },
+  });
+  const bad = mock();
+  renderHomeView(bad, async () => {});
+  const badKpi = scheduleKpi(bad.innerHTML);
+  assert.ok(badKpi.includes('2 <span class="kpi-num-unit">异常</span>'));
+  assert.ok(badKpi.includes("共 3 项"));
+  assert.ok(!badKpi.includes("1/3") && !badKpi.includes("2/3"));
 });
