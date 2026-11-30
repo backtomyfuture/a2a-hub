@@ -29,6 +29,7 @@ import { randomId } from "../store/db.mjs";
 import {
   MCP_PROTOCOL_VERSION,
   handleMcpRpcMessage,
+  presentThreadForReader,
   resolveMcpActorContext,
 } from "../core/mcp-server.mjs";
 import {
@@ -2035,7 +2036,7 @@ export function startHubHttpServer({
           const visible = thread.tasks.some((t) => actorCanReadTask(actor, t, store));
           if (!visible) return sendError(res, 403, "无权查看该 Thread", "forbidden");
         }
-        return sendJson(res, 200, { ok: true, thread });
+        return sendJson(res, 200, { ok: true, thread: presentThreadForReader(thread, actor) });
       }
       if (method === "DELETE") {
         if (!requireOwner()) return;

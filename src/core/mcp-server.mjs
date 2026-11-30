@@ -690,7 +690,7 @@ function tagTaskMine(task, actorId) {
   return { ...task, from_node: fromNode, mine: fromNode === actorId };
 }
 
-function annotateThreadView(thread, actorId, { includeMessages = true } = {}) {
+function annotateThreadView(thread, actorId, { includeMessages = true, actor = null } = {}) {
   const tasks = (thread.tasks || []).map((task) => {
     const tagged = tagTaskMine(task, actorId);
     if (includeMessages) return tagged;
@@ -709,12 +709,35 @@ function annotateThreadView(thread, actorId, { includeMessages = true } = {}) {
     }
   }
   const fromNode = origin || recent || "";
-  return {
+  return presentThreadForReader({
     ...thread,
     from_node: fromNode,
     mine: fromNode === actorId,
     ...(tasks.length || Array.isArray(thread.tasks) ? { tasks } : {}),
+  }, actor);
+}
+
+// 协作流全文只给机主和该 run 的发起方。其他总管走线程只读时只留进度摘要，
+// 与 a2a_get_task 的 workflow_run、以及 a2a_get_workflow 的 from_node 限制对齐。
+export function presentThreadForReader(thread, actor) {
+  if (!thread || typeof thread !== "object") return thread;
+  const canSeeFull = (run) => {
+    if (!run) return true;
+    if (actor?.kind === "owner") return true;
+    return actor?.kind === "agent" && run.from_node === actor.id;
   };
+  const next = { ...thread };
+  if (Object.prototype.hasOwnProperty.call(thread, "workflow_run")) {
+    next.workflow_run = !thread.workflow_run || canSeeFull(thread.workflow_run)
+      ? thread.workflow_run
+      : summarizeWorkflowRun(thread.workflow_run);
+  }
+  if (Array.isArray(thread.workflow_runs)) {
+    next.workflow_runs = thread.workflow_runs.map((run) => (
+      canSeeFull(run) ? run : summarizeWorkflowRun(run)
+    ));
+  }
+  return next;
 }
 
 // 与 a2a_get_thread 同一套只读校验：不存在返回 null；存在但调用方一条都看不见则 403。
@@ -1068,7 +1091,7 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
       visibleTo: scope === "mine" ? actorId : null,
       state: state || null,
       includeTasks: true,
-    }).map((thread) => annotateThreadView(thread, actorId));
+    }).map((thread) => annotateThreadView(thread, actorId, { actor: ctx.rawActor }));
     return { ok: true, scope, count: threads.length, threads };
   }
 
@@ -1080,7 +1103,7 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
     if (!thread) throw makeToolError("Thread 不存在", "not_found", 404);
     return {
       ok: true,
-      thread: annotateThreadView(thread, readerActorId(ctx), { includeMessages }),
+      thread: annotateThreadView(thread, readerActorId(ctx), { includeMessages, actor: ctx.rawActor }),
     };
   }
 
@@ -1119,18 +1142,24 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
     }
     // context_id 与 a2a_get_thread 用同一套只读校验，禁止无条件 getThread()。
     // 校验放在水位读写之前：无权时直接拒绝，不借这次调用推进任何 Leader 的水位。
+    // 线程不存在时返回 thread: null，并且不确认、不推进调用者自己的水位，
+    // 避免写错的 context_id 把尚未阅读的回执标成已消费。更新列表仍返回。
     let sideThread;
+    let threadMissing = false;
     if (args.context_id) {
       sideThread = readThreadForActor(ctx, args.context_id);
+      threadMissing = !sideThread;
     }
     const leaderId = ctx.actorKind === "owner"
       ? String(args.leader_id || (ctx.agentId !== "owner" ? ctx.agentId : "owner")).trim()
       : ctx.agentId;
     if (leaderId !== "owner") store.touchAgentSeen(leaderId);
 
-    const hasAck = args.ack_seq !== undefined && args.ack_seq !== null && args.ack_seq !== "";
+    const hasAck = !threadMissing && args.ack_seq !== undefined && args.ack_seq !== null && args.ack_seq !== "";
     // 传入 ack_seq 时默认不预推进本次新回执水位（实现至少投递一次）；未传时保持旧默认 advance=true 兼容存量客户端
-    const advance = args.advance !== undefined ? Boolean(args.advance) : !hasAck;
+    const advance = threadMissing
+      ? false
+      : (args.advance !== undefined ? Boolean(args.advance) : !hasAck);
     const updOpts = {
       sinceSeq: args.since_seq,
       advance,
@@ -1155,7 +1184,9 @@ async function executeMcpTool(toolName, rawArgs, ctx) {
 
     const out = { ok: true, ...resUpd };
     if (args.context_id) {
-      out.thread = sideThread ? annotateThreadView(sideThread, readerActorId(ctx)) : null;
+      out.thread = sideThread
+        ? annotateThreadView(sideThread, readerActorId(ctx), { actor: ctx.rawActor })
+        : null;
     }
     return out;
   }

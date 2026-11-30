@@ -944,6 +944,39 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
     assert.equal(gotSum.result.structuredContent.workflow_run.from_node, "muse");
     assert.equal(gotSum.result.structuredContent.workflow_run.status, "running");
     assert.ok(gotSum.result.structuredContent.workflow_run.id);
+    assert.equal("goal_text" in gotSum.result.structuredContent.workflow_run, false);
+    assert.equal("steps" in gotSum.result.structuredContent.workflow_run, false);
+
+    const summedCtx = summed.tasks[0].context_id;
+    const longSummary = "结".repeat(900);
+    rt.store.updateWorkflowRun(gotSum.result.structuredContent.workflow_run.id, { final_summary: longSummary });
+    const crossThread = await callTool(claude, 7, "a2a_get_thread", { context_id: summedCtx });
+    assert.equal(crossThread.result.isError, false);
+    const crossWf = crossThread.result.structuredContent.thread.workflow_run;
+    assert.equal(crossWf.from_node, "muse");
+    assert.equal(crossWf.final_summary.length, 800);
+    assert.equal("goal_text" in crossWf, false);
+    assert.equal("steps" in crossWf, false);
+    assert.equal("step_states" in crossWf, false);
+    assert.equal("attachments" in crossWf, false);
+    assert.ok(crossThread.result.structuredContent.thread.workflow_runs.every((run) => (
+      !("goal_text" in run) && !("steps" in run) && !("step_states" in run)
+    )));
+    const museOwnThread = await callTool(muse, 8, "a2a_get_thread", { context_id: summedCtx });
+    assert.equal(museOwnThread.result.isError, false);
+    const museWf = museOwnThread.result.structuredContent.thread.workflow_run;
+    assert.equal(museWf.final_summary, longSummary);
+    assert.ok(Array.isArray(museWf.steps));
+    assert.equal(museWf.goal_text, "两路一起做");
+    const httpCross = await claude.get(`/api/v1/threads/${encodeURIComponent(summedCtx)}`);
+    assert.equal(httpCross.thread.workflow_run.final_summary.length, 800);
+    assert.equal("steps" in httpCross.thread.workflow_run, false);
+    const httpOwner = await owner.get(`/api/v1/threads/${encodeURIComponent(summedCtx)}`);
+    assert.equal(httpOwner.thread.workflow_run.final_summary, longSummary);
+    assert.ok(Array.isArray(httpOwner.thread.workflow_run.step_states));
+    const wfDenied = await callTool(claude, 9, "a2a_get_workflow", { context_id: summedCtx });
+    assert.equal(wfDenied.result.isError, true);
+    assert.equal(wfDenied.result.structuredContent.error, "forbidden");
 
     assert.equal(rt.store.getWatermark("claude-code"), wmClaude, "只读工具不得推进 Leader A 水位");
     assert.equal(rt.store.getWatermark("muse"), wmMuse, "只读工具不得推进 Leader B 水位");
@@ -1017,6 +1050,38 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
     assert.equal(srcAfter.from_node, "muse");
     assert.equal(rt.store.getWatermark("muse"), wmMuse, "接力不得改动原发起方水位");
     assert.equal(rt.store.getWatermark("claude-code"), wmClaude, "接力本身不推进当前 Leader 水位");
+
+    const mineAfter = await callTool(claude, 18, "a2a_list_threads", { scope: "mine" });
+    const mined = mineAfter.result.structuredContent.threads.find((t) => t.context_id === museTask.context_id);
+    assert.ok(mined, "接力后的线程应出现在 scope=mine");
+    assert.equal(mined.from_node, "muse", "scope=mine 的线程级 from_node 仍是最早发起人");
+    assert.equal(mined.mine, false);
+    const minedTask = mined.tasks.find((t) => t.id === relayTask.id);
+    assert.equal(minedTask.from_node, "claude-code");
+    assert.equal(minedTask.mine, true);
+    const allAfter = await callTool(claude, 19, "a2a_list_threads", { scope: "all" });
+    const allRow = allAfter.result.structuredContent.threads.find((t) => t.context_id === museTask.context_id);
+    assert.equal(allRow.from_node, "muse");
+    assert.equal(allRow.mine, false);
+
+    const workerB = new GatewayClient(rt.url, { token: workerBRes.token });
+    await workerB.claimTask(ownTask.id);
+    await workerB.complete(ownTask.id, { summary: "Claude 的回执", text: "这一页写完了" });
+    const wmBeforeMissing = rt.store.getWatermark("claude-code");
+    const missing = await callTool(claude, 20, "a2a_check_updates", {
+      context_id: "ctx_does_not_exist",
+    });
+    assert.equal(missing.result.isError, false);
+    assert.equal(missing.result.structuredContent.thread, null);
+    assert.ok(missing.result.structuredContent.updates.some((u) => u.id === ownTask.id));
+    assert.equal(rt.store.getWatermark("claude-code"), wmBeforeMissing, "不存在的线程不得推进自己的水位");
+    const missingAck = await callTool(claude, 21, "a2a_check_updates", {
+      context_id: "ctx_does_not_exist",
+      ack_seq: 999999,
+    });
+    assert.equal(missingAck.result.structuredContent.thread, null);
+    assert.equal(rt.store.getWatermark("claude-code"), wmBeforeMissing, "不存在的线程不得借 ack_seq 确认水位");
+    assert.equal(rt.store.getWatermark("muse"), wmMuse);
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

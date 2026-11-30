@@ -1794,6 +1794,27 @@ export class TaskService {
       }
     }
 
+    // visibleTo / state 先滤掉了部分任务。线程级 from_node 仍取该 context 最早一条，
+    // 不能取过滤后子集的最早一条，否则接力进别人线程后 scope=mine 会把发起人算成自己。
+    if ((visibleTo || stateFilter) && groups.size > 0) {
+      const ids = [...groups.keys()];
+      const placeholders = ids.map(() => "?").join(",");
+      const originRows = this.store.db.prepare(`
+        SELECT context_id, from_node
+        FROM (
+          SELECT context_id, from_node,
+                 ROW_NUMBER() OVER (PARTITION BY context_id ORDER BY created_at ASC, id ASC) AS rn
+          FROM tasks
+          WHERE context_id IN (${placeholders})
+        )
+        WHERE rn = 1
+      `).all(...ids);
+      for (const row of originRows) {
+        const g = groups.get(row.context_id);
+        if (g) g.from_node = row.from_node || "";
+      }
+    }
+
     const wfByCtx = new Map();
     if (groups.size > 0 && typeof this.store.listWorkflowRunsForContexts === "function") {
       const wfRuns = this.store.listWorkflowRunsForContexts([...groups.keys()]);
