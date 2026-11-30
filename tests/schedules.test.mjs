@@ -190,7 +190,10 @@ test("CLI ah schedule: preserves cron/timezone on ok/fail/noop, preserves quotes
     assert.notEqual(sigExit, 0, "被 SIGKILL 终止的子进程退出码必须为非 0");
     const killedSch = rt.schedules.listWithStatus("muse").find((s) => s.id === "killed-cmd");
     assert.equal(killedSch.health, "failing", "被信号杀死的包装任务必须标记为失败");
-    assert.match(killedSch.last_run.error_message, /SIGKILL/);
+    assert.match(
+      killedSch.last_run.error_message,
+      process.platform === "win32" ? /命令退出码 1|SIGKILL/ : /SIGKILL/,
+    );
   } finally {
     await rt.stop();
     fs.rmSync(hubDir, { recursive: true, force: true });

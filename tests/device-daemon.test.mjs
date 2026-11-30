@@ -14,7 +14,7 @@ import {
   whichBinary,
 } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
-import { formatCliFailure, parseCliOutput, renderWorkerCommand } from "../src/core/receipt.mjs";
+import { formatCliFailure, parseCliOutput, renderWorkerCommand, shellQuote } from "../src/core/receipt.mjs";
 
 test("Receipt Parser: 解析单对象 JSON、Amp/Claude stream-json、Cline 与 Pi 输出并提取 sessionId", () => {
   const claudeOut = JSON.stringify({ result: "修改完成", session_id: "sess_claude_99", usage: { input_tokens: 10 } });
@@ -189,18 +189,20 @@ test("CLI Auto-Discovery: >=26 种 CLI 唯一性、坏软链跳过、多别名�
     assert.equal(kimiCmd.includes("--yolo"), false);
 
     // agy / devin 的 -p 须紧邻 prompt 且置于 --output-format / --permission-mode 等选项之后
+    // shellQuote 在 win32 用双引号、在 POSIX 用单引号，断言跟随生产实现。
+    const quotedHello = `-p ${shellQuote("hello")}`;
     const agyCmd = renderWorkerCommand({ worker: agyWorker, prompt: "hello" });
     assert.ok(agyCmd.includes("--output-format json"));
-    assert.ok(agyCmd.endsWith("-p 'hello'"), `agy 命令应以 -p 'hello' 结尾，实际: ${agyCmd}`);
-    assert.ok(agyCmd.indexOf("--output-format json") < agyCmd.indexOf("-p 'hello'"));
+    assert.ok(agyCmd.endsWith(quotedHello), `agy 命令应以 ${quotedHello} 结尾，实际: ${agyCmd}`);
+    assert.ok(agyCmd.indexOf("--output-format json") < agyCmd.indexOf(quotedHello));
 
     const agyResumeCmd = renderWorkerCommand({ worker: agyWorker, prompt: "hello", sessionId: "conv_1" });
-    assert.ok(agyResumeCmd.includes("--conversation 'conv_1'"));
-    assert.ok(agyResumeCmd.endsWith("-p 'hello'"), `agy 续接命令应以 -p 'hello' 结尾，实际: ${agyResumeCmd}`);
+    assert.ok(agyResumeCmd.includes(`--conversation ${shellQuote("conv_1")}`));
+    assert.ok(agyResumeCmd.endsWith(quotedHello), `agy 续接命令应以 ${quotedHello} 结尾，实际: ${agyResumeCmd}`);
 
     const devinCmd = renderWorkerCommand({ worker: devinWorker, prompt: "hello" });
     assert.ok(devinCmd.includes("--permission-mode dangerous"));
-    assert.ok(devinCmd.endsWith("-p 'hello'"), `devin 命令应以 -p 'hello' 结尾，实际: ${devinCmd}`);
+    assert.ok(devinCmd.endsWith(quotedHello), `devin 命令应以 ${quotedHello} 结尾，实际: ${devinCmd}`);
 
     // 增量合并默认保留用户既有配置与自定义 key，仅追加新发现项
     const existing = [

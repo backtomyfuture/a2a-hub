@@ -224,7 +224,10 @@ test("Device Workers Management: worker-presets、本机 Worker 热增改删落�
     });
     assert.equal(addRemote.local, false);
     assert.ok(addRemote.cli_command.startsWith("ah workers add "));
-    assert.ok(addRemote.cli_command.includes("--key 'remote-bash'"));
+    assert.ok(
+      addRemote.cli_command.includes("--key 'remote-bash'") || addRemote.cli_command.includes('--key "remote-bash"'),
+      `远端添加命令应带 --key 与 remote-bash（兼容 POSIX 单引号与 Windows 双引号），实际: ${addRemote.cli_command}`,
+    );
 
     const scanRemote = await owner.post("/api/v1/devices/remote-box/workers/scan", {});
     assert.equal(scanRemote.local, false);
