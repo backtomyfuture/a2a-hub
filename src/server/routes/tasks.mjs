@@ -1,0 +1,335 @@
+// 任务派单、认领、状态迁移、审批、线程只读与终态接力。
+
+import { controlKeysIn } from "../../core/config.mjs";
+import { buildDispatchWarnings } from "../../core/hub-health.mjs";
+import { presentThreadForReader } from "../../core/mcp/present.mjs";
+import {
+  actorCanControlTaskAsSender,
+  actorCanOperateTaskAsWorker,
+  actorCanReadTask,
+  actorCanSeeTask,
+} from "../auth.mjs";
+import {
+  readJsonBody,
+  requireLeaderAccess,
+  requireOwner,
+  sendError,
+  sendJson,
+} from "./helpers.mjs";
+
+export async function handleTaskRoutes(ctx) {
+  const {
+    req, res, url, method, pathname, actor,
+    store, taskService, workflowService, broker, fileStore, webhooks, notifier, schedules,
+    approvalPublicKey, approvalPrivateKey, feishuApproval,
+    configDir, hubDeviceId, getOwnerToken, getHubUrl, curOwnerToken,
+    enrichStateSnapshot, formatAgentsPublicList, loggedDeprecatedKit,
+  } = ctx;
+  let m;
+  if (method === "GET" && pathname === "/api/v1/tasks") {
+    const filter = {
+      state: url.searchParams.get("state") || undefined,
+      to_agent_id: url.searchParams.get("agent") || url.searchParams.get("to") || undefined,
+      context_id: url.searchParams.get("context_id") || undefined,
+      summaryOnly: url.searchParams.get("summary") === "1",
+      limit: Number(url.searchParams.get("limit") || 150),
+    };
+    if (actor.kind === "agent") {
+      filter.visible_to = actor.id;
+    } else if (actor.kind === "device") {
+      const devAgents = store.listAgents({ device_id: actor.id }).map((a) => a.id);
+      const tasks = store.listTasks(filter).filter((t) => devAgents.includes(t.to_agent_id) || devAgents.includes(t.from_node));
+      return sendJson(res, 200, { ok: true, tasks });
+    }
+    return sendJson(res, 200, { ok: true, tasks: store.listTasks(filter) });
+  }
+
+  if (method === "POST" && pathname === "/api/v1/tasks") {
+    if (!requireLeaderAccess(res, actor, {
+      deviceMessage: "电脑宿主凭据不可发起派单",
+      leaderMessage: "仅 Leader Agent 或机主可发起派单",
+    })) return true;
+    const body = await readJsonBody(req);
+    const requestedFrom = String(body.from_node || body.from || "").trim();
+    if (actor.kind === "agent" && requestedFrom && requestedFrom !== actor.id) {
+      return sendError(res, 403, `禁止伪造任务发起方 (${requestedFrom})`, "impersonation_forbidden");
+    }
+    const fromNode = actor.kind === "agent" ? actor.id : requestedFrom || "owner";
+    const rawTo = body.to || body.to_agent_id || body.agent_id;
+    const toList = [...new Set((Array.isArray(rawTo) ? rawTo : rawTo ? [rawTo] : []).map((x) => String(x || "").trim()).filter(Boolean))];
+    const summarizeBy = String(body.summarize_by || "").trim();
+    if (summarizeBy && toList.length < 2) {
+      return sendError(res, 400, "指定 summarize_by 自动汇总时，请至少选择 2 位执行 Agent", "summarize_requires_multiple_targets");
+    }
+    if (workflowService && summarizeBy && toList.length >= 2) {
+      const forbidden = controlKeysIn(body.params || {});
+      if (forbidden.length) {
+        return sendError(res, 400, `任务参数严禁包含执行控制字段: ${forbidden.join(", ")}`, "exec_control_key_forbidden");
+      }
+      const wfRes = workflowService.startParallelSummarize({
+        fromNode,
+        to: toList,
+        summarizeBy,
+        summarizePrompt: body.summarize_prompt || "",
+        title: body.title || "",
+        inputText: body.input_text ?? body.prompt ?? body.input ?? "",
+        params: body.params || {},
+        attachments: body.attachments || [],
+        actor,
+        contextId: body.context_id || "",
+        priority: body.priority,
+        model: body.model || "",
+      });
+      return sendJson(res, 201, { ok: true, ...wfRes });
+    }
+    const result = taskService.dispatchTasks({
+      fromNode,
+      to: rawTo,
+      title: body.title || "",
+      inputText: body.input_text ?? body.prompt ?? body.input ?? "",
+      params: body.params || {},
+      attachments: body.attachments || [],
+      actor,
+      model: body.model || "",
+      priority: body.priority,
+      contextId: body.context_id || "",
+      parentTaskId: body.parent_task_id || null,
+      source: body.source || "direct",
+      scheduleId: body.schedule_id || null,
+      idempotencyKey: body.client_token || body.idempotency_key || req.headers["idempotency-key"] || "",
+      timeoutSec: body.timeout_sec,
+      maxRetries: body.max_retries,
+    });
+    const warnings = buildDispatchWarnings({ tasks: result.tasks, store, broker });
+    return sendJson(res, 201, {
+      ok: true,
+      ...result,
+      ...(warnings.length ? { warnings } : {}),
+    });
+  }
+
+  if (method === "POST" && pathname === "/api/v1/tasks/claim") {
+    if (actor.kind === "anonymous") return sendError(res, 401, "未认证", "unauthorized");
+    const body = await readJsonBody(req);
+    let candidateIds = [];
+    if (actor.kind === "agent") {
+      candidateIds = [actor.id];
+    } else if (actor.kind === "device") {
+      const devIds = store.listAgents({ device_id: actor.id }).filter((a) => a.enabled).map((a) => a.id);
+      if (Array.isArray(body.agent_ids) && body.agent_ids.length) {
+        candidateIds = body.agent_ids.filter((id) => devIds.includes(id));
+      } else {
+        candidateIds = devIds;
+      }
+    } else if (actor.kind === "owner") {
+      candidateIds = Array.isArray(body.agent_ids) ? body.agent_ids : store.listAgents({ enabled: true }).map((a) => a.id);
+    }
+    const task = taskService.claimNext({
+      agentIds: candidateIds,
+      claimant: actor.id,
+      leaseSec: body.lease_sec,
+    });
+    return sendJson(res, 200, { ok: true, task });
+  }
+
+  if (method === "POST" && pathname === "/api/v1/tasks/resolve-all") {
+    if (!requireOwner(res, actor)) return true;
+    const body = await readJsonBody(req);
+    const result = taskService.resolveAllFailed({
+      contextId: body.context_id || null,
+      sinceMs: body.since_ms ?? null,
+    });
+    return sendJson(res, 200, { ok: true, ...result });
+  }
+
+  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)$/.exec(pathname);
+  if (m) {
+    if (method === "GET") {
+      const detail = taskService.getTaskDetail(m[1], { includeContextHistory: true });
+      if (!detail) return sendError(res, 404, "任务不存在", "not_found");
+      if (!actorCanReadTask(actor, detail, store)) {
+        return sendError(res, 403, "无权查看该任务", "forbidden");
+      }
+      return sendJson(res, 200, { ok: true, task: detail });
+    }
+    if (method === "DELETE") {
+      if (!requireOwner(res, actor)) return true;
+      const result = taskService.deleteTask(m[1]);
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+  }
+
+  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/relay$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (!requireLeaderAccess(res, actor, {
+      deviceMessage: "电脑宿主凭据不可发起接力派单",
+      leaderMessage: "仅总管 Agent (Leader) 或机主可发起接力派单",
+    })) return true;
+    if (!workflowService) return sendError(res, 500, "WorkflowService 未就绪", "no_workflow_service");
+    const body = await readJsonBody(req);
+    const fromNode = actor.kind === "agent" ? actor.id : "owner";
+    const resRelay = workflowService.relayFromTask(m[1], {
+      fromNode,
+      to: body.to || body.to_agent_id || body.agent_id,
+      title: body.title || "",
+      instruction: body.instruction ?? body.input_text ?? body.text ?? body.prompt ?? "",
+      summarizeBy: body.summarize_by || "",
+      summarizePrompt: body.summarize_prompt || "",
+      attachments: body.attachments || [],
+      actor,
+      priority: body.priority,
+      model: body.model || "",
+    });
+    return sendJson(res, 201, { ok: true, ...resRelay });
+  }
+
+  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/(resolve|retry)$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (!requireOwner(res, actor)) return true;
+    const [, taskId, action] = m;
+    if (action === "resolve") {
+      const result = taskService.resolveTask(taskId);
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+    const body = await readJsonBody(req);
+    const result = taskService.retryTask(taskId, {
+      fromNode: "owner",
+      actor,
+      inputText: body.input_text !== undefined ? body.input_text : undefined,
+      to: body.to !== undefined ? body.to : undefined,
+      model: body.model !== undefined ? body.model : undefined,
+    });
+    return sendJson(res, 201, { ok: true, ...result });
+  }
+
+  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/(claim|heartbeat|complete|fail|ask|auth|reply|cancel)$/.exec(pathname);
+  if (method === "POST" && m) {
+    const [, taskId, action] = m;
+    const existing = store.getTask(taskId);
+    if (!existing) return sendError(res, 404, "任务不存在", "not_found");
+    const body = await readJsonBody(req);
+
+    if (["claim", "heartbeat", "complete", "fail", "ask", "auth"].includes(action)) {
+      if (!actorCanOperateTaskAsWorker(actor, existing, store)) {
+        return sendError(res, 403, "无权以执行方操作此任务", "forbidden");
+      }
+      const actorId = actor.kind === "device" ? existing.to_agent_id : actor.id;
+      if (action === "claim") {
+        const allowed = actor.kind === "owner" ? null : actor.kind === "agent" ? [actor.id] : store.listAgents({ device_id: actor.id }).map((a) => a.id);
+        const task = taskService.claimTaskById(taskId, { claimant: actorId, allowedAgentIds: allowed, leaseSec: body.lease_sec });
+        return sendJson(res, 200, { ok: true, task });
+      }
+      if (action === "heartbeat") {
+        const task = taskService.heartbeat(taskId, { actorId, progress: body.progress || {}, leaseSec: body.lease_sec });
+        return sendJson(res, 200, { ok: true, task });
+      }
+      if (action === "complete") {
+        const task = taskService.complete(taskId, {
+          actorId,
+          summary: body.summary || "",
+          text: body.text || body.output || "",
+          artifacts: body.artifacts || [],
+          data: body.data || {},
+          usage: body.usage || null,
+          attachments: body.attachments || [],
+          actor,
+        });
+        return sendJson(res, 200, { ok: true, task });
+      }
+      if (action === "fail") {
+        const task = taskService.fail(taskId, {
+          actorId,
+          error: body.error || body.message || "execution_failed",
+          retryable: Boolean(body.retryable),
+          data: body.data || {},
+        });
+        return sendJson(res, 200, { ok: true, task });
+      }
+      if (action === "ask") {
+        const task = taskService.ask(taskId, {
+          actorId,
+          prompt: body.prompt || body.question || "",
+          choices: body.choices || [],
+          data: body.data || {},
+        });
+        return sendJson(res, 200, { ok: true, task });
+      }
+      if (action === "auth") {
+        const task = taskService.requestAuth(taskId, {
+          actorId,
+          reason: body.reason || "",
+          commandPreview: body.command_preview || "",
+          riskLevel: body.risk_level || "high",
+          data: body.data || {},
+        });
+        return sendJson(res, 200, { ok: true, task });
+      }
+    }
+
+    if (action === "reply") {
+      if (!actorCanControlTaskAsSender(actor, existing)) {
+        return sendError(res, 403, "仅机主或任务发起方可补充回复", "forbidden");
+      }
+      const task = taskService.reply(taskId, {
+        fromNode: actor.id,
+        body: body.body ?? body.text ?? body.answer ?? "",
+        data: body.data || {},
+        attachments: body.attachments || [],
+        actor,
+      });
+      return sendJson(res, 200, { ok: true, task });
+    }
+
+    if (action === "cancel") {
+      if (!actorCanControlTaskAsSender(actor, existing)) {
+        return sendError(res, 403, "仅机主或任务发起方可取消任务", "forbidden");
+      }
+      const task = taskService.cancel(taskId, { fromNode: actor.id, reason: body.reason || "" });
+      return sendJson(res, 200, { ok: true, task });
+    }
+  }
+
+  m = /^\/api\/v1\/approvals\/([A-Za-z0-9._-]+)\/decide$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (!requireOwner(res, actor)) return true;
+    const body = await readJsonBody(req);
+    const task = taskService.decideApproval(m[1], {
+      fromNode: "owner",
+      decision: body.decision,
+      note: body.note || "",
+      requestId: body.request_id || "",
+      channel: body.channel === "cli" ? "cli" : "console",
+    });
+    return sendJson(res, 200, { ok: true, task });
+  }
+
+  if (method === "GET" && pathname === "/api/v1/threads") {
+    if (actor.kind === "device") return sendError(res, 403, "forbidden", "forbidden");
+    const leaderReadsAll = actor.kind === "owner" || (actor.kind === "agent" && actor.role === "leader");
+    const threads = taskService.listThreads({
+      limit: Number(url.searchParams.get("limit") || 60),
+      agentId: url.searchParams.get("agent") || null,
+      visibleTo: leaderReadsAll ? null : actor.kind === "agent" ? actor.id : null,
+    });
+    return sendJson(res, 200, { ok: true, threads });
+  }
+
+  m = /^\/api\/v1\/threads\/([A-Za-z0-9._-]+)$/.exec(pathname);
+  if (m) {
+    if (method === "GET") {
+      const thread = taskService.getThread(m[1]);
+      if (!thread) return sendError(res, 404, "Thread 不存在", "not_found");
+      if (actor.kind !== "owner") {
+        const visible = thread.tasks.some((t) => actorCanReadTask(actor, t, store));
+        if (!visible) return sendError(res, 403, "无权查看该 Thread", "forbidden");
+      }
+      return sendJson(res, 200, { ok: true, thread: presentThreadForReader(thread, actor) });
+    }
+    if (method === "DELETE") {
+      if (!requireOwner(res, actor)) return true;
+      const result = taskService.deleteThread(m[1]);
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+  }
+  return false;
+}

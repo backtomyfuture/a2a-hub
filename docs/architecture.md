@@ -21,6 +21,7 @@
               \                           v                           /
                +----------------> [ Hub HTTP 网关 ] <----------------+
                                   src/server/http-server.mjs
+                                  + src/server/routes/
                                           |
                           +---------------+---------------+
                           |               |               |
@@ -33,6 +34,8 @@
 ```
 
 MCP 客户端走同一网关的 `/api/v1/mcp`（或本机 `ah mcp` stdio）。Leader 的 HTTP `GET /api/v1/threads`、单线程与单任务只读范围与 MCP 一致，不会因此放开文件上传或 workflow 启动。
+
+HTTP 网关在 `src/server/http-server.mjs` 负责鉴权注入、Accept 矩阵、MCP 挂载与静态资源，REST 按域拆到 `src/server/routes/`。MCP 实现在 `src/core/mcp/`：声明式工具注册表同时派生 `tools/list` 与调用准入；线程只读脱敏由 `src/core/mcp/present.mjs` 作为 MCP 与 HTTP 的单一出口。
 
 ## SQLite 表（12）
 
