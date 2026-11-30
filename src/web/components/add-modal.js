@@ -419,7 +419,7 @@ function renderDeviceForm() {
   `;
 }
 
-function renderResultStep(res) {
+export function renderResultStep(res) {
   const isDevice = res.kind === "device" && res.joinCommands;
   const isAgent = res.kind === "agent";
   const isMcpMode = Boolean(isAgent && res.mcpOnboarding && selectedAgentConnectMode === "mcp");

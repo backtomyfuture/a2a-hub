@@ -38,6 +38,153 @@ function readThreadForActor(ctx, contextId) {
   return { ...thread, tasks };
 }
 
+const INSPECT_ACTIVE_STATES = ["submitted", "working", "input-required", "auth-required"];
+const INSPECT_APPROVAL_KINDS = new Set(["auth_request", "auth_decision"]);
+
+function compactInspectTask(task, actorId) {
+  const tagged = tagTaskMine(task, actorId);
+  return {
+    id: tagged.id,
+    context_id: tagged.context_id,
+    parent_task_id: tagged.parent_task_id ?? null,
+    from_node: tagged.from_node,
+    mine: tagged.mine,
+    to_agent_id: tagged.to_agent_id,
+    title: tagged.title,
+    state: tagged.state,
+    created_at: tagged.created_at,
+    updated_at: tagged.updated_at,
+    completed_at: tagged.completed_at ?? null,
+  };
+}
+
+function listReadableTasks(ctx, filter) {
+  return ctx.store.listTasks(filter).filter((task) => actorCanReadTask(ctx.rawActor, task, ctx.store));
+}
+
+function buildContextTimeline(thread) {
+  const events = [];
+  for (const task of thread.tasks || []) {
+    if (task.created_at) {
+      events.push({
+        at: task.created_at,
+        type: "task_created",
+        task_id: task.id,
+        title: task.title || "",
+        state: task.state,
+        from_node: task.from_node || "",
+        to_agent_id: task.to_agent_id || "",
+      });
+    }
+    for (const msg of task.messages || []) {
+      events.push({
+        at: msg.created_at,
+        type: "message",
+        task_id: task.id,
+        kind: msg.kind,
+        from_node: msg.from_node || "",
+        body: String(msg.body || "").slice(0, 200),
+      });
+    }
+    if (task.completed_at) {
+      events.push({
+        at: task.completed_at,
+        type: "task_completed",
+        task_id: task.id,
+        state: task.state,
+      });
+    }
+  }
+  events.sort((a, b) => Number(a.at || 0) - Number(b.at || 0) || String(a.task_id || "").localeCompare(String(b.task_id || "")));
+  return events;
+}
+
+function inspectOverview(ctx) {
+  assertLeaderReadTool(ctx, "只读巡检中台状态");
+  if (ctx.agentId && ctx.agentId !== "owner") ctx.store.touchAgentSeen(ctx.agentId);
+  const brief = buildHubBrief({
+    store: ctx.store,
+    broker: ctx.broker,
+    schedules: ctx.schedules || null,
+    hubUrlResolver: ctx.hubUrlResolver,
+  });
+  const actorId = readerActorId(ctx);
+  const activeTasks = listReadableTasks(ctx, { states: INSPECT_ACTIVE_STATES, limit: 50 })
+    .map((task) => compactInspectTask(task, actorId));
+  const pendingApprovals = activeTasks.filter((task) => task.state === "auth-required");
+  const updates = ctx.taskService.getLeaderUpdates(actorId, { advance: false });
+  return {
+    ok: true,
+    view: "overview",
+    summary: brief.summary,
+    healthy: brief.healthy,
+    counts: brief.counts,
+    agents: { online: brief.counts.agents_online, total: brief.counts.agents_total },
+    devices: { online: brief.counts.devices_online, total: brief.counts.devices_total },
+    active_tasks: activeTasks,
+    pending_approvals: pendingApprovals,
+    unread: {
+      actor_id: updates.actor_id,
+      count: (updates.updates || []).length,
+      watermark: updates.watermark,
+      next_seq: updates.next_seq,
+    },
+  };
+}
+
+function inspectTaskView(ctx, args) {
+  assertLeaderReadTool(ctx, "只读查看任务");
+  if (ctx.agentId && ctx.agentId !== "owner") ctx.store.touchAgentSeen(ctx.agentId);
+  const taskId = String(args.task_id || "").trim();
+  if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
+  const detail = ctx.taskService.getTaskDetail(taskId);
+  if (!detail) throw makeToolError("任务不存在", "not_found", 404);
+  if (!actorCanReadTask(ctx.rawActor, detail, ctx.store)) {
+    throw makeToolError("无权查看该任务", "forbidden", 403);
+  }
+  const actorId = readerActorId(ctx);
+  const tagged = tagTaskMine(detail, actorId);
+  const run = detail.run_id
+    ? ctx.store.getWorkflowRun(detail.run_id)
+    : (typeof ctx.store.getLatestWorkflowRunByContext === "function"
+      ? ctx.store.getLatestWorkflowRunByContext(detail.context_id)
+      : null);
+  const messages = Array.isArray(tagged.messages) ? tagged.messages : [];
+  const approvals = messages.filter((msg) => INSPECT_APPROVAL_KINDS.has(msg.kind));
+  const subtasks = listReadableTasks(ctx, { parent_task_id: taskId, limit: 200 })
+    .map((task) => tagTaskMine(task, actorId));
+  return {
+    ok: true,
+    view: "task",
+    from_node: tagged.from_node,
+    mine: tagged.mine,
+    state: tagged.state,
+    receipt_text: String(tagged.receipt?.text || tagged.receipt?.summary || ""),
+    attachments: collectTaskAttachments(tagged),
+    workflow_run: summarizeWorkflowRun(run),
+    task: tagged,
+    messages,
+    approvals,
+    subtasks,
+  };
+}
+
+function inspectContextView(ctx, args) {
+  assertLeaderReadTool(ctx, "只读查看协作线程");
+  if (ctx.agentId && ctx.agentId !== "owner") ctx.store.touchAgentSeen(ctx.agentId);
+  const thread = readThreadForActor(ctx, args.context_id);
+  if (!thread) throw makeToolError("Thread 不存在", "not_found", 404);
+  const annotated = annotateThreadView(thread, readerActorId(ctx), { includeMessages: true, actor: ctx.rawActor });
+  return {
+    ok: true,
+    view: "context",
+    thread: annotated,
+    tasks: annotated.tasks || [],
+    timeline: buildContextTimeline(annotated),
+  };
+}
+
+
 export async function executeMcpTool(toolName, rawArgs, ctx) {
   const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
   const { store, taskService, broker, formatAgentsPublicList, signal } = ctx;
@@ -379,6 +526,15 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       workflow_run: summarizeWorkflowRun(run),
       task: tagged,
     };
+  }
+
+
+  if (toolName === "a2a_inspect") {
+    const view = String(args.view || "overview").trim().toLowerCase() || "overview";
+    if (view === "overview") return inspectOverview(ctx);
+    if (view === "task") return inspectTaskView(ctx, args);
+    if (view === "context") return inspectContextView(ctx, args);
+    throw makeToolError("view 只能是 overview、task 或 context", "invalid_view", 400);
   }
 
   if (toolName === "a2a_check_updates") {

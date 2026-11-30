@@ -33,7 +33,7 @@ function headerGet(headers, name) {
   return "";
 }
 
-function looksLikeCloudflareChallenge({ status, contentType, headers, bodyText }) {
+export function looksLikeCloudflareChallenge({ status, contentType, headers, bodyText }) {
   const server = headerGet(headers, "server").toLowerCase();
   const cfMitigated = headerGet(headers, "cf-mitigated").toLowerCase();
   const cfRay = headerGet(headers, "cf-ray").trim();
@@ -180,7 +180,7 @@ function ensureExposeAuth(configDir, file, raw, { autoToken = false, env = proce
   return { token: generated, generated: true };
 }
 
-function parseTailscaleDnsName(statusJsonText) {
+export function parseTailscaleDnsName(statusJsonText) {
   let parsed;
   try {
     parsed = JSON.parse(String(statusJsonText ?? ""));
@@ -198,7 +198,7 @@ function parseTailscaleDnsName(statusJsonText) {
   return dnsName;
 }
 
-function normalizeExposeUrl(rawUrl) {
+export function normalizeExposeUrl(rawUrl) {
   const text = String(rawUrl ?? "").trim();
   let u;
   try {
@@ -212,7 +212,7 @@ function normalizeExposeUrl(rawUrl) {
   return u.toString().replace(/\/+$/, "");
 }
 
-function parseExposeArgs(argv) {
+export function parseExposeArgs(argv) {
   const flags = {
     action: "",
     targetUrl: "",

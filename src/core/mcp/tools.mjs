@@ -427,6 +427,31 @@ const LEADER_TOOLS = [
     },
   },
   {
+    name: "a2a_inspect",
+    description:
+      "一次调用完成高频只读巡检，不推进水位。view=overview（默认）返回在线 Agent/设备摘要、当前活跃与待审批任务概览、以及当前调用方的未读回执计数；view=task 需 task_id，一次返回该任务详情、消息列表、审批记录与子任务；view=context 需 context_id，一次返回同一线程下的任务与关键时间线。权限、多 Leader 隔离与协作流脱敏与 a2a_get_task / a2a_get_thread 完全一致。",
+    annotations: {
+      title: "高频只读巡检",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        view: {
+          type: "string",
+          enum: ["overview", "task", "context"],
+          description: "巡检视图：overview（默认）、task、context",
+        },
+        task_id: { type: "string", description: "view=task 时必填的任务 ID" },
+        context_id: { type: "string", description: "view=context 时必填的线程 ID" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "a2a_reply_task",
     description:
       "当派发的子任务处于 input-required（追问待复）时补充回答使其恢复执行，或取消（cancel）未终结的子任务。",

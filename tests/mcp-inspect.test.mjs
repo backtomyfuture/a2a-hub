@@ -1,0 +1,188 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { GatewayClient } from "../src/client/gateway-client.mjs";
+import { startHubRuntime } from "../src/core/hub-runtime.mjs";
+
+function callTool(client, id, name, arguments_) {
+  return client.post("/api/v1/mcp", {
+    jsonrpc: "2.0",
+    id,
+    method: "tools/call",
+    params: { name, arguments: arguments_ },
+  });
+}
+
+function content(res) {
+  return res?.result?.structuredContent || {};
+}
+
+test("MCP a2a_inspect: overview/task/context 聚合、跨 Leader 脱敏、权限隔离与非法参数", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-inspect-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "inspect_owner_tok" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "inspect_owner_tok" });
+    const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader" });
+    const claudeRes = await owner.post("/api/v1/agents", { id: "claude-code", name: "Claude Code", role: "leader" });
+    const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker" });
+    const devRes = await owner.post("/api/v1/devices", { id: "mac-inspect", name: "Mac" });
+    const muse = new GatewayClient(rt.url, { token: museRes.token });
+    const claude = new GatewayClient(rt.url, { token: claudeRes.token });
+    const worker = new GatewayClient(rt.url, { token: workerRes.token });
+    const device = new GatewayClient(rt.url, { token: devRes.token });
+
+    const museTools = await muse.post("/api/v1/mcp", { jsonrpc: "2.0", id: 2, method: "tools/list" });
+    assert.ok(museTools.result.tools.some((t) => t.name === "a2a_inspect"));
+    const workerTools = await worker.post("/api/v1/mcp", { jsonrpc: "2.0", id: 3, method: "tools/list" });
+    assert.equal(workerTools.result.tools.some((t) => t.name === "a2a_inspect"), false, "执行员工具列表不得出现 a2a_inspect");
+
+    const ownDisp = await muse.dispatchTask({
+      to: "worker-a",
+      title: "Muse 的调研",
+      input_text: "先整理要点",
+    });
+    const museTask = ownDisp.tasks[0];
+    await worker.claimTask(museTask.id);
+    await worker.complete(museTask.id, { summary: "调研完成", text: "结论已写好" });
+
+    const authDisp = await muse.dispatchTask({
+      to: "worker-a",
+      title: "需要审批的操作",
+      input_text: "准备执行高危命令",
+    });
+    const authTask = authDisp.tasks[0];
+    await worker.claimTask(authTask.id);
+    await worker.requestAuth(authTask.id, { reason: "要删除过期缓存", commandPreview: "rm -rf /tmp/cache" });
+
+    const childDisp = await muse.dispatchTask({
+      to: "worker-a",
+      title: "子任务跟进",
+      input_text: "在原调研基础上补一节",
+      context_id: museTask.context_id,
+      parent_task_id: museTask.id,
+    });
+    const childTask = childDisp.tasks[0];
+
+    const summed = await muse.dispatchTask({
+      to: ["worker-a", "claude-code"],
+      title: "Muse 的协作流",
+      input_text: "两路一起做",
+      summarize_by: "muse",
+    });
+    const workflowTask = summed.tasks[0];
+
+    const wmMuseBefore = rt.store.getWatermark("muse");
+    const wmClaudeBefore = rt.store.getWatermark("claude-code");
+
+    const overview = await callTool(muse, 10, "a2a_inspect", {});
+    assert.equal(overview.result.isError, false);
+    const ov = content(overview);
+    assert.equal(ov.ok, true);
+    assert.equal(ov.view, "overview");
+    assert.ok(ov.agents && Number.isFinite(ov.agents.total));
+    assert.ok(ov.devices && Number.isFinite(ov.devices.total));
+    assert.ok(Array.isArray(ov.active_tasks));
+    assert.ok(ov.active_tasks.some((t) => t.id === authTask.id && t.state === "auth-required"));
+    assert.ok(ov.pending_approvals.some((t) => t.id === authTask.id && t.mine === true));
+    assert.ok(ov.unread && ov.unread.actor_id === "muse");
+    assert.ok(ov.unread.count >= 1, "完成回执应计入当前调用方未读数");
+    assert.equal(rt.store.getWatermark("muse"), wmMuseBefore, "overview 不得推进水位");
+
+    const defaultOverview = await callTool(muse, 11, "a2a_inspect", { view: "overview" });
+    assert.equal(content(defaultOverview).view, "overview");
+
+    const taskView = await callTool(muse, 12, "a2a_inspect", { view: "task", task_id: authTask.id });
+    assert.equal(taskView.result.isError, false);
+    const tv = content(taskView);
+    assert.equal(tv.view, "task");
+    assert.equal(tv.state, "auth-required");
+    assert.equal(tv.mine, true);
+    assert.equal(tv.from_node, "muse");
+    assert.ok(Array.isArray(tv.messages) && tv.messages.some((m) => m.kind === "auth_request"));
+    assert.ok(Array.isArray(tv.approvals) && tv.approvals.some((m) => m.kind === "auth_request"));
+    assert.ok(tv.approvals.some((m) => String(m.body || m.data?.reason || "").includes("删除过期缓存")));
+
+    const parentView = await callTool(muse, 13, "a2a_inspect", { view: "task", task_id: museTask.id });
+    const pv = content(parentView);
+    assert.equal(pv.state, "completed");
+    assert.equal(pv.receipt_text, "结论已写好");
+    assert.ok(pv.messages.some((m) => m.kind === "receipt" || m.kind === "dispatch"));
+    assert.ok(pv.subtasks.some((t) => t.id === childTask.id && t.parent_task_id === museTask.id));
+
+    const ctxView = await callTool(muse, 14, "a2a_inspect", { view: "context", context_id: museTask.context_id });
+    assert.equal(ctxView.result.isError, false);
+    const cv = content(ctxView);
+    assert.equal(cv.view, "context");
+    assert.equal(cv.thread.context_id, museTask.context_id);
+    assert.ok(cv.tasks.some((t) => t.id === museTask.id));
+    assert.ok(cv.tasks.some((t) => t.id === childTask.id));
+    assert.ok(Array.isArray(cv.timeline) && cv.timeline.some((ev) => ev.type === "task_created" && ev.task_id === museTask.id));
+    assert.ok(cv.timeline.some((ev) => ev.type === "message"));
+    assert.ok(cv.timeline.some((ev) => ev.type === "task_completed" && ev.task_id === museTask.id));
+
+    {
+      const crossTask = await callTool(claude, 20, "a2a_inspect", { view: "task", task_id: workflowTask.id });
+      assert.equal(crossTask.result.isError, false);
+      const xt = content(crossTask);
+      assert.equal(xt.mine, false);
+      assert.equal(xt.from_node, "muse");
+      if (xt.workflow_run) {
+        assert.equal(xt.workflow_run.from_node, "muse");
+        assert.equal("goal_text" in xt.workflow_run, false);
+        assert.equal("steps" in xt.workflow_run, false);
+      }
+      const crossCtx = await callTool(claude, 21, "a2a_inspect", { view: "context", context_id: workflowTask.context_id });
+      assert.equal(crossCtx.result.isError, false);
+      const xc = content(crossCtx);
+      assert.equal(xc.thread.mine, false);
+      if (xc.thread.workflow_run) {
+        assert.equal("steps" in xc.thread.workflow_run, false);
+        assert.equal("goal_text" in xc.thread.workflow_run, false);
+      }
+    }
+
+    const claudeOverview = await callTool(claude, 22, "a2a_inspect", { view: "overview" });
+    assert.equal(content(claudeOverview).ok, true);
+    assert.ok(content(claudeOverview).active_tasks.some((t) => t.id === authTask.id && t.mine === false));
+    assert.equal(rt.store.getWatermark("muse"), wmMuseBefore, "其他总管的 inspect 不得改写 Muse 水位");
+    assert.equal(rt.store.getWatermark("claude-code"), wmClaudeBefore, "inspect 不得推进 Claude 自己的水位");
+
+    const workerDenied = await callTool(worker, 30, "a2a_inspect", { view: "overview" });
+    assert.equal(workerDenied.result.isError, true);
+    assert.equal(content(workerDenied).error, "leader_required");
+
+    const workerTaskDenied = await callTool(worker, 31, "a2a_inspect", { view: "task", task_id: museTask.id });
+    assert.equal(content(workerTaskDenied).error, "leader_required");
+
+    const deviceDenied = await callTool(device, 32, "a2a_inspect", { view: "context", context_id: museTask.context_id });
+    assert.equal(deviceDenied.result.isError, true);
+    assert.equal(content(deviceDenied).error, "forbidden");
+
+    const badView = await callTool(muse, 40, "a2a_inspect", { view: "secret" });
+    assert.equal(badView.result.isError, true);
+    assert.equal(content(badView).error, "invalid_view");
+
+    const missingTask = await callTool(muse, 41, "a2a_inspect", { view: "task" });
+    assert.equal(content(missingTask).error, "missing_task_id");
+
+    const missingCtx = await callTool(muse, 42, "a2a_inspect", { view: "context" });
+    assert.equal(content(missingCtx).error, "missing_context_id");
+
+    const notFoundTask = await callTool(muse, 43, "a2a_inspect", { view: "task", task_id: "tsk_missing" });
+    assert.equal(content(notFoundTask).error, "not_found");
+
+    const notFoundCtx = await callTool(muse, 44, "a2a_inspect", { view: "context", context_id: "ctx_missing" });
+    assert.equal(content(notFoundCtx).error, "not_found");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

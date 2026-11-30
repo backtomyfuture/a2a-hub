@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **控制台测试治理、CLI 核心单测与 MCP 高频只读巡检**：把 Web 控制台里靠源码字符串匹配的脆弱断言改成 HTTP 契约、主题规则解析和渲染后的 DOM 钩子验证；为 `setup.mjs` / `expose.mjs` 补齐可离线运行的纯函数、初始化幂等与参数校验单测。新增向后兼容的只读聚合工具 `a2a_inspect`（`overview` / `task` / `context`），一次调用即可查看在线摘要、任务详情/审批/子任务或线程时间线，复用既有角色校验、多 Leader 隔离与协作流脱敏，且不写水位。原有 18 个 MCP 工具保持不变。
+
 - **存储层拆分、租约常量化，以及本机登录与新手引导**：`src/store/db.mjs` 拆成 `schema.mjs`（DDL 与迁移）、`serialize.mjs`（实体序列化）和 `hub-store.mjs`（唯一 `HubStore` 门面），入口文件保持全部既有导出；`BEGIN IMMEDIATE` / `SAVEPOINT` / `afterCommit` 语义不变。默认接口租约（300 秒）、守护进程存活租约（120 秒）与无租约 `STALE_MIN`（20 分钟）兜底在 `src/core/config.mjs` 收成一套有注释的常量，数值不变。Web 控制台在尚未出现第一条任务时展示「5 分钟看到第一条回执」三步引导，有任务后不再打扰看板。`ah up` 与初始化日志不再把长期机主 Token 拼进控制台 URL，改为打印干净地址和 5 分钟本机一次性登录链接（仅回环可兑换、用完即废，种 `HttpOnly` Cookie 后跳到 `/`）。既有 `/?token=`、登录页和 Bearer 路径保持兼容，远程鉴权强度不降级。
 
 - **文档对齐、部署收敛与 CI 守门**：重写 `SECURITY.md` / `CONTRIBUTING.md` 与 Issue / PR 模板，使之与 v2 真实信任边界和目录结构一致；补齐 `AGENTS.md`、`docs/architecture.md` 与双语 README 中的 12 张表、18 个 MCP 工具、控制台导航和模板路径。26 种本机 CLI 与 12 套云端模板的完整清单迁到 [`docs/ecosystem.md`](docs/ecosystem.md)。仓库根目录只保留 [`Dockerfile`](Dockerfile) 与 [`.railway/railway.ts`](.railway/railway.ts)（默认数据卷改名为中性的 `a2a-hub-data`）；`fly.toml`、`render.yaml`、`zeabur.json` 下沉到 [`docs/community-deploy/`](docs/community-deploy/README.md)，并注明不随 CI 持续验证。新增零依赖 [`scripts/check-docs.mjs`](scripts/check-docs.mjs)，在 Ubuntu / macOS / Windows 上检查 `dependencies: {}`、源码语法、`AGENTS.md` 路径和 README Presets 徽章。
