@@ -174,6 +174,7 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       "a2a_list_threads",
       "a2a_get_thread",
       "a2a_get_task",
+      "a2a_inspect",
       "a2a_reply_task",
       "a2a_upload_file",
       "a2a_read_file",
@@ -187,6 +188,10 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
     );
     assert.equal(
       leaderToolsRes.result.tools.find((t) => t.name === "a2a_hub_status")?.annotations?.readOnlyHint,
+      true
+    );
+    assert.equal(
+      leaderToolsRes.result.tools.find((t) => t.name === "a2a_inspect")?.annotations?.readOnlyHint,
       true
     );
     assert.equal(
@@ -981,7 +986,7 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
     assert.equal(rt.store.getWatermark("claude-code"), wmClaude, "只读工具不得推进 Leader A 水位");
     assert.equal(rt.store.getWatermark("muse"), wmMuse, "只读工具不得推进 Leader B 水位");
 
-    for (const name of ["a2a_list_threads", "a2a_get_thread", "a2a_get_task"]) {
+    for (const name of ["a2a_list_threads", "a2a_get_thread", "a2a_get_task", "a2a_inspect"]) {
       const devCall = await callTool(device, 10, name, name === "a2a_list_threads" ? {} : { context_id: museTask.context_id, task_id: museTask.id });
       assert.equal(devCall.result.isError, true, `device 不得调用 ${name}`);
       assert.equal(devCall.result.structuredContent.error, "forbidden");

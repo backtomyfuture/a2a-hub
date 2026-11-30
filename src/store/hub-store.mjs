@@ -792,6 +792,10 @@ export class HubStore {
       clauses.push("schedule_id = ?");
       args.push(String(filter.schedule_id));
     }
+    if (filter.parent_task_id) {
+      clauses.push("parent_task_id = ?");
+      args.push(String(filter.parent_task_id));
+    }
     if (filter.visible_to) {
       clauses.push("(to_agent_id = ? OR from_node = ?)");
       args.push(String(filter.visible_to), String(filter.visible_to));
