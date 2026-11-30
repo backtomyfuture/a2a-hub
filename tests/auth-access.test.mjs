@@ -327,3 +327,136 @@ test("Auth: 本机一次性登录码仅回环可兑换一次，过期与非回�
     await srv.close();
   }
 });
+
+test("Auth: 畸形 Cookie 百分号编码不得使鉴权崩溃为 500", async () => {
+  const srv = await startTestServer("owner_login_tok");
+  try {
+    const malformed = "foo=%ZZ; bar=ok; ah_session=%E0%A4%A";
+    const unauth = await fetch(`${srv.baseUrl}/api/v1/state`, { headers: { Cookie: malformed } });
+    assert.equal(unauth.status, 401, "畸形 Cookie 应视为未登录，而不是 500");
+
+    const session = await fetch(`${srv.baseUrl}/api/v1/auth/session`, { headers: { Cookie: malformed } });
+    assert.equal(session.status, 200);
+    const body = await session.json();
+    assert.equal(body.authenticated, false);
+
+    const issued = srv.issueLoopbackLoginCode();
+    const exchange = await fetch(`${srv.baseUrl}/?login=${encodeURIComponent(issued.code)}`, { redirect: "manual" });
+    assert.equal(exchange.status, 302);
+    const cookiePair = (exchange.headers.get("set-cookie") || "").split(";")[0];
+    const mixed = `${malformed}; ${cookiePair}`;
+    const authed = await fetch(`${srv.baseUrl}/api/v1/state`, { headers: { Cookie: mixed } });
+    assert.equal(authed.status, 200, "有效会话 Cookie 夹杂畸形第三方 Cookie 时仍应能登录");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("Auth: Leader 任务列表与跨 Leader 附件只读对齐 actorCanReadTask", async () => {
+  const srv = await startTestServer("owner_tok");
+  try {
+    const leaderA = srv.store.createAgent({ id: "leader-a", name: "Leader A", role: "leader" });
+    const leaderB = srv.store.createAgent({ id: "leader-b", name: "Leader B", role: "leader" });
+    const workerA = srv.store.createAgent({ id: "worker-a", name: "Worker A", role: "worker" });
+    const workerB = srv.store.createAgent({ id: "worker-b", name: "Worker B", role: "worker" });
+
+    const dispatched = await fetch(`${srv.baseUrl}/api/v1/tasks`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${leaderA.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ to: "worker-a", title: "A 的任务", input_text: "给 A 做" }),
+    });
+    assert.equal(dispatched.status, 201);
+    const task = (await dispatched.json()).tasks[0];
+
+    const upload = await fetch(`${srv.baseUrl}/api/v1/files`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${leaderA.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "brief.txt",
+        mime: "text/plain",
+        content: "leader-a-secret-brief",
+        task_id: task.id,
+      }),
+    });
+    assert.equal(upload.status, 201);
+    const file = (await upload.json()).file;
+
+    const listAll = await fetch(`${srv.baseUrl}/api/v1/tasks`, {
+      headers: { Authorization: `Bearer ${leaderB.token}` },
+    });
+    assert.equal(listAll.status, 200);
+    const allIds = ((await listAll.json()).tasks || []).map((t) => t.id);
+    assert.ok(allIds.includes(task.id), "Leader B 默认应能在任务列表中看到 Leader A 的任务");
+
+    const listMine = await fetch(`${srv.baseUrl}/api/v1/tasks?scope=mine`, {
+      headers: { Authorization: `Bearer ${leaderB.token}` },
+    });
+    assert.equal(listMine.status, 200);
+    const mineIds = ((await listMine.json()).tasks || []).map((t) => t.id);
+    assert.equal(mineIds.includes(task.id), false, "scope=mine 不得混入其他 Leader 的任务");
+
+    const workerList = await fetch(`${srv.baseUrl}/api/v1/tasks`, {
+      headers: { Authorization: `Bearer ${workerB.token}` },
+    });
+    assert.equal(workerList.status, 200);
+    const workerIds = ((await workerList.json()).tasks || []).map((t) => t.id);
+    assert.equal(workerIds.includes(task.id), false, "无关 Worker 不得出现在他人任务列表中");
+
+    // 附件防窃取：只读查看任务不等于可下载未参与任务的附件，也不得把该文件再派给自己的 Worker。
+    const leaderDl = await fetch(`${srv.baseUrl}/api/v1/files/${file.id}`, {
+      headers: { Authorization: `Bearer ${leaderB.token}` },
+    });
+    assert.equal(leaderDl.status, 403, "未参与任务的 Leader 不得下载该附件");
+
+    const steal = await fetch(`${srv.baseUrl}/api/v1/tasks`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${leaderB.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        to: "worker-b",
+        title: "越权引用附件",
+        input_text: "read",
+        attachments: [{ uri: file.uri || `hub://files/${file.id}` }],
+      }),
+    });
+    assert.equal(steal.status, 403, "未参与任务的 Leader 不得在派单中引用该附件");
+
+    const workerDl = await fetch(`${srv.baseUrl}/api/v1/files/${file.id}`, {
+      headers: { Authorization: `Bearer ${workerB.token}` },
+    });
+    assert.equal(workerDl.status, 403, "无关 Worker 仍不得下载该附件");
+
+    const detail = await fetch(`${srv.baseUrl}/api/v1/tasks/${task.id}`, {
+      headers: { Authorization: `Bearer ${leaderB.token}` },
+    });
+    assert.equal(detail.status, 200);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("HTTP: 超限请求体返回完整 413 JSON，且随后的正常请求不受影响", async () => {
+  const srv = await startTestServer("owner_tok");
+  try {
+    const oversized = `{"title":"${"x".repeat(2 * 1024 * 1024 + 64)}","to":"nobody"}`;
+    const res = await fetch(`${srv.baseUrl}/api/v1/tasks`, {
+      method: "POST",
+      headers: { Authorization: "Bearer owner_tok", "Content-Type": "application/json" },
+      body: oversized,
+    });
+    assert.equal(res.status, 413);
+    const body = await res.json();
+    assert.equal(body.ok, false);
+    assert.equal(body.error, "payload_too_large");
+    assert.match(String(body.message || ""), /过大/);
+
+    const health = await fetch(`${srv.baseUrl}/api/v1/health`);
+    assert.equal(health.status, 200);
+    const ok = await health.json();
+    assert.equal(ok.ok, true);
+  } finally {
+    await srv.close();
+  }
+});

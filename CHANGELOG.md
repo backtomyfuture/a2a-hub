@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **全面审计修复**：`parseCookies` 不再因第三方畸形百分号编码让鉴权整段 500；`GET /api/v1/tasks` 与线程列表、`actorCanReadTask` 对齐，Leader 默认可见全局任务并支持 `scope=mine`；超限请求体不再直接 `destroy` 套接字，改为返回完整的 `413 payload_too_large` JSON 并关闭连接。`afterCommit` 在事务失败与内层 SAVEPOINT 回滚时的语义补了回归单测。跨 Leader 附件仍保持参与方可见、未参与 Leader 不可下载的防窃取边界。
+
 - **控制台测试治理、CLI 核心单测与 MCP 高频只读巡检**：把 Web 控制台里靠源码字符串匹配的脆弱断言改成 HTTP 契约、主题规则解析和渲染后的 DOM 钩子验证；为 `setup.mjs` / `expose.mjs` 补齐可离线运行的纯函数、初始化幂等与参数校验单测。新增向后兼容的只读聚合工具 `a2a_inspect`（`overview` / `task` / `context`），一次调用即可查看在线摘要、任务详情/审批/子任务或线程时间线，复用既有角色校验、多 Leader 隔离与协作流脱敏，且不写水位。原有 18 个 MCP 工具保持不变。
 
 - **存储层拆分、租约常量化，以及本机登录与新手引导**：`src/store/db.mjs` 拆成 `schema.mjs`（DDL 与迁移）、`serialize.mjs`（实体序列化）和 `hub-store.mjs`（唯一 `HubStore` 门面），入口文件保持全部既有导出；`BEGIN IMMEDIATE` / `SAVEPOINT` / `afterCommit` 语义不变。默认接口租约（300 秒）、守护进程存活租约（120 秒）与无租约 `STALE_MIN`（20 分钟）兜底在 `src/core/config.mjs` 收成一套有注释的常量，数值不变。Web 控制台在尚未出现第一条任务时展示「5 分钟看到第一条回执」三步引导，有任务后不再打扰看板。`ah up` 与初始化日志不再把长期机主 Token 拼进控制台 URL，改为打印干净地址和 5 分钟本机一次性登录链接（仅回环可兑换、用完即废，种 `HttpOnly` Cookie 后跳到 `/`）。既有 `/?token=`、登录页和 Bearer 路径保持兼容，远程鉴权强度不降级。

@@ -55,7 +55,13 @@ export function parseCookies(req) {
     if (eq <= 0) continue;
     const k = part.slice(0, eq).trim();
     const v = part.slice(eq + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      // 其他站点写入的畸形百分号编码不得让本次鉴权整段崩溃。
+      out[k] = v;
+    }
   }
   return out;
 }
