@@ -162,7 +162,13 @@ async function runDaemon({ configDir, flags = {} }) {
       console.log(`✓ a2a-hub v${DAEMON_VERSION} 已启动`);
       console.log(`  本地地址: ${rt.url}`);
       const tok = loadOwnerToken(configDir);
-      console.log(`  Web 控制台: ${rt.publicUrl || rt.url}/${tok ? `?token=${encodeURIComponent(tok)}` : ""}`);
+      console.log(`  Web 控制台: ${String(rt.publicUrl || rt.url).replace(/\/+$/, "")}/`);
+      if (tok && typeof rt.issueLoopbackLoginCode === "function") {
+        const issued = rt.issueLoopbackLoginCode();
+        const loginUrl = `${String(rt.url).replace(/\/+$/, "")}/?login=${encodeURIComponent(issued.code)}`;
+        const minutes = Math.max(1, Math.round(issued.ttlMs / 60_000));
+        console.log(`  本机一次性登录（${minutes} 分钟内有效，用完即废，勿分享）: ${loginUrl}`);
+      }
       await new Promise(() => {}); // 阻塞保活直到收到退出信号
     } else if (mode === "device") {
       const daemon = new DeviceDaemon({

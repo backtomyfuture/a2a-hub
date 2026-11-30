@@ -39,7 +39,13 @@ HTTP 网关在 `src/server/http-server.mjs` 负责鉴权注入、Accept 矩阵�
 
 ## SQLite 表（12）
 
-全部定义在 `src/store/db.mjs`，共享同一个 `hub.db`：
+表结构、迁移与门面类按职责拆在 `src/store/`，共享同一个 `hub.db`：
+
+- `src/store/schema.mjs`：12 张表的 DDL、索引与版本迁移
+- `src/store/serialize.mjs`：实体行序列化 / 反序列化纯函数
+- `src/store/hub-store.mjs`：唯一 `HubStore` 门面（事务与 `afterCommit` 语义不变）
+- `src/store/db.mjs`：薄入口，保持全部既有导出兼容
+
 
 | 表 | 用途 |
 | --- | --- |

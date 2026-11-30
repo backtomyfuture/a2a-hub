@@ -1,0 +1,312 @@
+// 12 种实体行的序列化 / 反序列化，以及 Token 与 SQL 取值辅助。
+// 纯函数，不持有数据库连接。
+
+import crypto from "node:crypto";
+import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
+
+export function hashToken(raw) {
+  return crypto.createHash("sha256").update(String(raw ?? ""), "utf8").digest("hex");
+}
+
+export function tokenPrefix(raw) {
+  const s = String(raw ?? "");
+  if (!s) return "";
+  return s.length <= 12 ? s : `${s.slice(0, 12)}...`;
+}
+
+export function generateToken(prefix = "ah_tok_") {
+  return `${prefix}${crypto.randomBytes(24).toString("base64url")}`;
+}
+
+export function randomId(prefix = "") {
+  const hex = crypto.randomBytes(12).toString("hex");
+  return prefix ? `${prefix}_${hex}` : hex;
+}
+
+export function sqlBool(v) {
+  return v ? 1 : 0;
+}
+
+export function sqlStr(v) {
+  return v === undefined || v === null ? null : String(v);
+}
+
+export function sqlInt(v, fallback = 0) {
+  if (v === undefined || v === null || v === "") return fallback;
+  const num = Number(v);
+  return Number.isFinite(num) ? Math.trunc(num) : fallback;
+}
+
+export function parseJson(raw, fallback) {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+export function deepValuesEqual(a, b) {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (typeof a === "object") {
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (const k of keysA) {
+      if (!Object.prototype.hasOwnProperty.call(b, k) || !deepValuesEqual(a[k], b[k])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function maskSecret(raw) {
+  const s = String(raw ?? "");
+  if (!s) return "";
+  if (s.length <= 6) return "******";
+  return `${s.slice(0, 3)}***${s.slice(-3)}`;
+}
+
+export function serializeDevice(row, extra = {}) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    platform: row.platform,
+    os_info: row.os_info,
+    transport: row.transport,
+    poll_interval_min: Number(row.poll_interval_min ?? 5),
+    max_concurrent: Number(row.max_concurrent ?? 4),
+    summary: row.summary,
+    note: row.note,
+    has_token: Boolean(row.token_hash),
+    token_prefix: row.token_prefix || "",
+    enabled: Boolean(row.enabled),
+    last_seen_at: row.last_seen_at ?? null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    ...extra,
+  };
+}
+
+export function serializeAgent(row, extra = {}) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    kind: row.kind,
+    device_id: row.device_id ?? null,
+    worker_key: row.worker_key || "",
+    name: row.name,
+    role: row.role,
+    platform: row.platform,
+    summary: row.summary,
+    note: row.note,
+    skills: parseJson(row.skills_json, []),
+    tools: parseJson(row.tools_json, []),
+    models: parseJson(row.models_json, []),
+    default_model: row.default_model || "",
+    approval_policy: row.approval_policy || "never",
+    transport: row.transport || "poll",
+    poll_interval_min: Number(row.poll_interval_min ?? 5),
+    webhook_url: row.webhook_url || "",
+    webhook_header: row.webhook_header || "X-A2A-Signature",
+    webhook_has_secret: Boolean(row.webhook_secret),
+    webhook_secret_masked: row.webhook_secret ? maskSecret(row.webhook_secret) : "",
+    has_token: Boolean(row.token_hash),
+    token_prefix: row.token_prefix || "",
+    scopes: parseJson(row.scopes_json, []),
+    metadata: parseJson(row.metadata_json, {}),
+    enabled: Boolean(row.enabled),
+    last_seen_at: row.last_seen_at ?? null,
+    active_task_id: row.active_task_id ?? null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    ...extra,
+  };
+}
+
+export function serializeTask(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    context_id: row.context_id,
+    parent_task_id: row.parent_task_id ?? null,
+    run_id: row.run_id ?? null,
+    step_index: row.step_index === null || row.step_index === undefined ? null : Number(row.step_index),
+    from_node: row.from_node,
+    to_agent_id: row.to_agent_id,
+    title: row.title || "",
+    input_text: row.input_text || "",
+    params: parseJson(row.params_json, {}),
+    attachments: parseJson(row.attachments_json, []),
+    model: row.model || "",
+    state: row.state,
+    priority: Number(row.priority ?? 5),
+    source: row.source || "direct",
+    schedule_id: row.schedule_id ?? null,
+    progress: parseJson(row.progress_json, {}),
+    receipt: row.receipt_json ? parseJson(row.receipt_json, null) : null,
+    error_message: row.error_message ?? null,
+    retry_count: Number(row.retry_count ?? 0),
+    max_retries: Number(row.max_retries ?? 2),
+    timeout_sec: Number(row.timeout_sec ?? 600),
+    claimed_by: row.claimed_by ?? null,
+    claimed_at: row.claimed_at ?? null,
+    lease_until: row.lease_until ?? null,
+    leader_notified: Boolean(row.leader_notified),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    completed_at: row.completed_at ?? null,
+    resolved_at: row.resolved_at ?? null,
+    changed_seq: Number(row.changed_seq ?? 0),
+  };
+}
+
+export function serializeTaskSummary(row) {
+  if (!row) return null;
+  const hasReceipt = Boolean(row.has_receipt ?? row.receipt_json);
+  let receipt = null;
+  if (hasReceipt) {
+    const summary = row.receipt_summary !== undefined
+      ? String(row.receipt_summary || "")
+      : String(parseJson(row.receipt_json, null)?.summary || "");
+    receipt = { summary };
+  }
+  const inputAttCount = row.input_attachment_count !== undefined
+    ? Number(row.input_attachment_count || 0)
+    : (() => {
+        const list = parseJson(row.attachments_json, null);
+        return Array.isArray(list) ? list.length : 0;
+      })();
+  const receiptAttCount = row.receipt_attachment_count !== undefined
+    ? Number(row.receipt_attachment_count || 0)
+    : (() => {
+        const rObj = parseJson(row.receipt_json, null);
+        return Array.isArray(rObj?.attachments) ? rObj.attachments.length : 0;
+      })();
+  return {
+    id: row.id,
+    context_id: row.context_id,
+    parent_task_id: row.parent_task_id ?? null,
+    run_id: row.run_id ?? null,
+    step_index: row.step_index === null || row.step_index === undefined ? null : Number(row.step_index),
+    from_node: row.from_node,
+    to_agent_id: row.to_agent_id,
+    title: row.title || "",
+    model: row.model || "",
+    state: row.state,
+    priority: Number(row.priority ?? 5),
+    source: row.source || "direct",
+    schedule_id: row.schedule_id ?? null,
+    attachment_count: inputAttCount + receiptAttCount,
+    receipt,
+    error_message: row.error_message ?? null,
+    retry_count: Number(row.retry_count ?? 0),
+    max_retries: Number(row.max_retries ?? 2),
+    timeout_sec: Number(row.timeout_sec ?? 600),
+    claimed_by: row.claimed_by ?? null,
+    claimed_at: row.claimed_at ?? null,
+    lease_until: row.lease_until ?? null,
+    leader_notified: Boolean(row.leader_notified),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    completed_at: row.completed_at ?? null,
+    resolved_at: row.resolved_at ?? null,
+    changed_seq: Number(row.changed_seq ?? 0),
+  };
+}
+
+export function serializePlaybook(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    icon: row.icon || "",
+    category: row.category || "general",
+    description: row.description || "",
+    builtin: Boolean(row.builtin),
+    steps: parseJson(row.steps_json, []),
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+  };
+}
+
+export function serializeWorkflowRun(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    context_id: row.context_id,
+    playbook_id: row.playbook_id ?? null,
+    playbook_name: row.playbook_name || "",
+    from_node: row.from_node || "owner",
+    title: row.title || "",
+    goal_text: row.goal_text || "",
+    attachments: parseJson(row.attachments_json, []),
+    status: row.status || "running",
+    current_step_index: Number(row.current_step_index ?? 0),
+    steps: parseJson(row.steps_json, []),
+    step_states: parseJson(row.step_states_json, []),
+    final_summary: row.final_summary || "",
+    error_message: row.error_message ?? null,
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+    completed_at: row.completed_at ?? null,
+  };
+}
+
+export function serializeMessage(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    task_id: row.task_id,
+    context_id: row.context_id,
+    from_node: row.from_node,
+    kind: row.kind,
+    body: row.body || "",
+    data: parseJson(row.data_json, {}),
+    attachments: parseJson(row.attachments_json, []),
+    signature: row.signature ?? null,
+    created_at: row.created_at,
+  };
+}
+
+export function serializeSchedule(row) {
+  if (!row) return null;
+  const driver = row.driver === "hub" ? "hub" : "edge";
+  return {
+    id: row.id,
+    agent_id: row.agent_id,
+    name: row.name,
+    driver,
+    cron_expr: row.cron_expr || "",
+    interval_min: Number(row.interval_min ?? 60),
+    timezone: row.timezone || DEFAULT_TIMEZONE,
+    grace_sec: row.grace_sec !== null && row.grace_sec !== undefined ? Number(row.grace_sec) : null,
+    summary: row.summary || "",
+    task_template: parseJson(row.task_template_json, {}),
+    context_mode: row.context_mode === "rolling" ? "rolling" : "per_run",
+    pinned_context_id: row.pinned_context_id || null,
+    overlap_policy: row.overlap_policy === "allow" ? "allow" : "skip",
+    misfire_policy: row.misfire_policy === "skip" ? "skip" : "fire_once",
+    triggerable: row.triggerable === undefined || row.triggerable === null ? driver === "hub" : Boolean(row.triggerable),
+    next_run_at: row.next_run_at ?? null,
+    last_tick_at: row.last_tick_at ?? null,
+    last_run_at: row.last_run_at ?? null,
+    last_duration_ms: row.last_duration_ms !== null && row.last_duration_ms !== undefined ? Number(row.last_duration_ms) : null,
+    last_outcome: row.last_outcome || null,
+    last_task_id: row.last_task_id ?? null,
+    alerted_missed_at: row.alerted_missed_at ?? null,
+    recent_ticks: parseJson(row.recent_ticks_json, []),
+    enabled: Boolean(row.enabled),
+    created_at: row.created_at ?? null,
+    updated_at: row.updated_at ?? null,
+  };
+}

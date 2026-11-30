@@ -132,7 +132,7 @@ export async function startHubRuntime({
   }
 
   const getToken = () => loadOwnerToken(configDir, appEnv);
-  const { server } = startHubHttpServer({
+  const { server, issueLoopbackLoginCode } = startHubHttpServer({
     configDir,
     hubDeviceId: enableDeviceDaemon ? deviceId : "",
     store,
@@ -285,6 +285,7 @@ export async function startHubRuntime({
     approvalLinks,
     feishuApproval,
     server,
+    issueLoopbackLoginCode,
     deviceDaemon,
     deviceLoopPromise,
     stop,

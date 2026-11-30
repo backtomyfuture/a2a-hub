@@ -1,4 +1,6 @@
 import { api } from "../api.js";
+import { resetAddModalState } from "../components/add-modal.js";
+import { resetDispatchModalState } from "../components/dispatch-modal.js";
 import { bindWorkflowActionEvents, renderWorkflowActionControls } from "../components/workflow-actions.js";
 import { agentAvatar, agentStatusOf, deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
 import { renderMarkdown, stripMarkdown } from "../markdown.js";
@@ -21,6 +23,48 @@ import {
   workflowStatusLabel,
   workflowStatusTone,
 } from "../utils.js";
+
+function renderFirstReceiptGuide({ hasConnectedPeer }) {
+  const step1Class = hasConnectedPeer ? "is-done" : "is-current";
+  const step2Class = hasConnectedPeer ? "is-current" : "is-pending";
+  return `
+    <section class="home-onboarding" id="home-onboarding" data-onboarding="${hasConnectedPeer ? "ready" : "fresh"}">
+      <div class="home-onboarding-head">
+        <h2 class="home-onboarding-title">${uiIcon("sparkles", 16)} 5 分钟看到第一条回执</h2>
+        <p class="home-onboarding-lead">先接上一个总管或电脑，再用一句话派任务。回执、追问和一键审批都会出现在这个首页。</p>
+      </div>
+      <ol class="home-onboarding-steps">
+        <li class="home-onboarding-step ${step1Class}">
+          <button type="button" class="home-onboarding-action" id="home-onboarding-add" data-onboarding-step="1">
+            <span class="home-onboarding-index">${hasConnectedPeer ? "✓" : "1"}</span>
+            <span class="home-onboarding-copy">
+              <strong>接入第一个总管或电脑</strong>
+              <span>打开接入向导，按推荐方式连上 Muse、Claude Code 或一台执行电脑。</span>
+            </span>
+          </button>
+        </li>
+        <li class="home-onboarding-step ${step2Class}">
+          <button type="button" class="home-onboarding-action" id="home-onboarding-dispatch" data-onboarding-step="2">
+            <span class="home-onboarding-index">2</span>
+            <span class="home-onboarding-copy">
+              <strong>用自然语言发起第一条任务</strong>
+              <span>${hasConnectedPeer ? "现在就可以说一句要做的事，中台会帮你派给合适的助手。" : "接上之后，这里会亮起来，用一句话派出第一条任务。"}</span>
+            </span>
+          </button>
+        </li>
+        <li class="home-onboarding-step is-pending">
+          <div class="home-onboarding-action is-static" data-onboarding-step="3">
+            <span class="home-onboarding-index">3</span>
+            <span class="home-onboarding-copy">
+              <strong>在这里看回执、追问或一键审批</strong>
+              <span>任务开始后，进度、回复和需要你拍板的事项都会回到这个看板。</span>
+            </span>
+          </div>
+        </li>
+      </ol>
+    </section>
+  `;
+}
 
 function isActiveTaskState(state) {
   return state === "working" || state === "submitted" || state === "input-required" || state === "auth-required";
@@ -432,7 +476,12 @@ export function renderHomeView(container, refreshFn) {
   if (authCount) pendingMetaParts.push(`批准 ${authCount}`);
   if (inputCount) pendingMetaParts.push(`追问 ${inputCount}`);
 
+  // 尚未出现第一条任务时展示 3 步引导；本机 DeviceDaemon 自动登记电脑也不打断这条「先看回执」主线。
+  const hasConnectedPeer = devices.length > 0 || agents.length > 0;
+  const onboardingHtml = tasks.length === 0 ? renderFirstReceiptGuide({ hasConnectedPeer }) : "";
+
   container.innerHTML = `
+    ${onboardingHtml}
     <section class="kpi-strip">
       <div class="kpi-cell" id="kpi-actions">
         <div class="kpi-cell-head">
@@ -599,6 +648,21 @@ export function renderHomeView(container, refreshFn) {
     setState({ activeTab: "threads", threadFilter, threadPage: 1 });
   });
   container.querySelector("#home-goto-agents")?.addEventListener("click", () => setState({ activeTab: "agents" }));
+  container.querySelector("#home-onboarding-add")?.addEventListener("click", () => {
+    resetAddModalState("agent");
+    setState({ showAddModal: "agent", showDispatchModal: false, showSettingsDrawer: false });
+  });
+  container.querySelector("#home-onboarding-dispatch")?.addEventListener("click", () => {
+    resetDispatchModalState();
+    setState({
+      showDispatchModal: true,
+      showAddModal: null,
+      dispatchMode: "quick",
+      dispatchPlaybookId: "",
+      dispatchPreselect: [],
+      dispatchContextId: "",
+    });
+  });
   container.querySelector("#home-goto-cloud")?.addEventListener("click", () => {
     setState({ activeTab: "agents", agentFilter: "cloud" });
   });

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **存储层拆分、租约常量化，以及本机登录与新手引导**：`src/store/db.mjs` 拆成 `schema.mjs`（DDL 与迁移）、`serialize.mjs`（实体序列化）和 `hub-store.mjs`（唯一 `HubStore` 门面），入口文件保持全部既有导出；`BEGIN IMMEDIATE` / `SAVEPOINT` / `afterCommit` 语义不变。默认接口租约（300 秒）、守护进程存活租约（120 秒）与无租约 `STALE_MIN`（20 分钟）兜底在 `src/core/config.mjs` 收成一套有注释的常量，数值不变。Web 控制台在尚未出现第一条任务时展示「5 分钟看到第一条回执」三步引导，有任务后不再打扰看板。`ah up` 与初始化日志不再把长期机主 Token 拼进控制台 URL，改为打印干净地址和 5 分钟本机一次性登录链接（仅回环可兑换、用完即废，种 `HttpOnly` Cookie 后跳到 `/`）。既有 `/?token=`、登录页和 Bearer 路径保持兼容，远程鉴权强度不降级。
+
 - **文档对齐、部署收敛与 CI 守门**：重写 `SECURITY.md` / `CONTRIBUTING.md` 与 Issue / PR 模板，使之与 v2 真实信任边界和目录结构一致；补齐 `AGENTS.md`、`docs/architecture.md` 与双语 README 中的 12 张表、18 个 MCP 工具、控制台导航和模板路径。26 种本机 CLI 与 12 套云端模板的完整清单迁到 [`docs/ecosystem.md`](docs/ecosystem.md)。仓库根目录只保留 [`Dockerfile`](Dockerfile) 与 [`.railway/railway.ts`](.railway/railway.ts)（默认数据卷改名为中性的 `a2a-hub-data`）；`fly.toml`、`render.yaml`、`zeabur.json` 下沉到 [`docs/community-deploy/`](docs/community-deploy/README.md)，并注明不随 CI 持续验证。新增零依赖 [`scripts/check-docs.mjs`](scripts/check-docs.mjs)，在 Ubuntu / macOS / Windows 上检查 `dependencies: {}`、源码语法、`AGENTS.md` 路径和 README Presets 徽章。
 
 - **多端 Leader 只读与终态接力**：Claude Code 与 Muse 各自使用独立 `ah_ag_` Token。Leader 可用 `a2a_list_threads`、`a2a_get_thread`、`a2a_get_task` 只读查看其他总管的线程和任务（带 `from_node` 与 `mine`），这三个调用不推进水位。回复和取消仍只允许原发起方。他人已结束的任务可以接力，新任务记在当前 Leader 名下。`a2a_hub_status` 的待处理项带上 `from_node`。Claude Code 的接入命令改为 Header 鉴权；`?token=` 仍可用于旧客户端。`GET /api/v1/mcp` 在 Accept 含 `text/event-stream` 时返回 405。别人发起的协作流在线程里只给进度摘要，完整目标、步骤和步骤状态仍只有发起方和机主能看。`a2a_check_updates` 传入一个不存在的线程时返回 `thread: null`，并且不推进自己的水位。接力进别人的线程后，`scope=mine` 里这条线程的发起人仍是最早的那位。

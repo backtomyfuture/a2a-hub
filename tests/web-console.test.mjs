@@ -239,6 +239,8 @@ test("Web Console UI & Templates: 主题变量切换规则、控件可读文字�
   const homeSrc = fs.readFileSync(path.resolve("src", "web", "views", "home.js"), "utf8");
   assert.equal(homeSrc.includes("home-add-btn"), false, "概览页不得再包含重复的接入按钮");
   assert.equal(homeSrc.includes("home-dispatch-btn"), false, "概览页不得再包含重复的派发按钮");
+  assert.ok(homeSrc.includes("home-onboarding") && homeSrc.includes("5 分钟看到第一条回执"), "空白冷启动应提供 3 步回执引导");
+  assert.ok(homeSrc.includes("home-onboarding-add") && homeSrc.includes("home-onboarding-dispatch"));
   assert.equal(homeSrc.includes("可用 Agent 能力总览"), false, "概览页不得再重复平铺 Agent 能力卡片");
   assert.equal(homeSrc.includes("all-clear-bar"), false, "零待办时不得渲染占位大绿条打断左右栏顶对齐");
   assert.ok(homeSrc.includes("电脑与 Agent 状态") && homeSrc.includes("定时任务") && homeSrc.includes("任务动态") && homeSrc.includes("近 24 小时"));
@@ -1729,4 +1731,74 @@ test("任务记录: 本机工具带上电脑名，云端 Agent 只显示名字",
   const homeEl = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
   renderHomeView(homeEl, async () => {});
   assert.ok(homeEl.innerHTML.includes("MacBook Air · Grok CLI"));
+});
+
+test("Web Console: 无任务时展示 3 步回执引导，有任务后不再打扰看板", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const { renderHomeView } = await import("../src/web/views/home.js");
+  const el = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
+
+  setState({
+    state: {
+      agents: [],
+      devices: [],
+      tasks: [],
+      threads: [],
+      schedules: [],
+      pending_actions: [],
+      pending_confirms: [],
+      playbooks: [],
+    },
+  });
+  renderHomeView(el, async () => {});
+  assert.ok(el.innerHTML.includes('id="home-onboarding"'));
+  assert.ok(el.innerHTML.includes('data-onboarding="fresh"'));
+  assert.ok(el.innerHTML.includes("接入第一个总管或电脑"));
+  assert.ok(el.innerHTML.includes("用自然语言发起第一条任务"));
+  assert.ok(el.innerHTML.includes("在这里看回执、追问或一键审批"));
+  assert.ok(el.innerHTML.includes('id="home-onboarding-add"'));
+
+  setState({
+    state: {
+      agents: [{ id: "muse", name: "Muse", role: "leader", enabled: true, online: true }],
+      devices: [{ id: "mbp", name: "Mac", enabled: true, online: true }],
+      tasks: [],
+      threads: [],
+      schedules: [],
+      pending_actions: [],
+      pending_confirms: [],
+      playbooks: [],
+    },
+  });
+  renderHomeView(el, async () => {});
+  assert.ok(el.innerHTML.includes('data-onboarding="ready"'), "已接入但尚无任务时，引导应高亮派任务");
+  assert.ok(el.innerHTML.includes("home-onboarding-step is-current"));
+  assert.ok(el.innerHTML.includes("现在就可以说一句要做的事"));
+
+  setState({
+    state: {
+      agents: [{ id: "muse", name: "Muse", role: "leader", enabled: true, online: true }],
+      devices: [{ id: "mbp", name: "Mac", enabled: true, online: true }],
+      tasks: [
+        {
+          id: "tsk_first",
+          title: "第一条任务",
+          state: "completed",
+          to_agent_id: "muse",
+          from_node: "owner",
+          created_at: Date.now(),
+          updated_at: Date.now(),
+          completed_at: Date.now(),
+        },
+      ],
+      threads: [],
+      schedules: [],
+      pending_actions: [],
+      pending_confirms: [],
+      playbooks: [],
+    },
+  });
+  renderHomeView(el, async () => {});
+  assert.equal(el.innerHTML.includes("home-onboarding"), false, "已有任务后不得再展示新手引导");
+  assert.ok(el.innerHTML.includes("kpi-strip"));
 });
