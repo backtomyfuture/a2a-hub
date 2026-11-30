@@ -220,100 +220,6 @@ function renderTaskFeed(tasks, agentMap, emptyText) {
   `;
 }
 
-function renderThroughputPanel(tasks, agentMap) {
-  const now = Date.now();
-  const HOUR = 3_600_000;
-  const endHour = Math.floor(now / HOUR) * HOUR + HOUR;
-  const startMs = endHour - 24 * HOUR;
-  const buckets = Array.from({ length: 24 }, () => ({ ok: 0, fail: 0 }));
-  const perAgent = new Map();
-  const durations = [];
-  let ok = 0;
-  let fail = 0;
-
-  for (const t of tasks) {
-    const isOk = t.state === "completed";
-    const isFail = isUnresolvedFailedTask(t);
-    if (!isOk && !isFail) continue;
-    const at = Number(t.completed_at || t.updated_at || 0);
-    if (at < startMs) continue;
-    const idx = Math.min(23, Math.floor((at - startMs) / HOUR));
-    if (isOk) {
-      ok += 1;
-      buckets[idx].ok += 1;
-      const ms = taskRunMs(t);
-      if (ms !== null) durations.push(ms);
-    } else {
-      fail += 1;
-      buckets[idx].fail += 1;
-    }
-    const rec = perAgent.get(t.to_agent_id) || { ok: 0, fail: 0 };
-    rec[isOk ? "ok" : "fail"] += 1;
-    perAgent.set(t.to_agent_id, rec);
-  }
-
-  const total = ok + fail;
-  const max = Math.max(1, ...buckets.map((b) => b.ok + b.fail));
-  durations.sort((a, b) => a - b);
-  const median = durations.length ? durations[Math.floor(durations.length / 2)] : null;
-  const topAgents = [...perAgent.entries()].sort((a, b) => b[1].ok + b[1].fail - (a[1].ok + a[1].fail)).slice(0, 3);
-  const hourLabel = (i) => String(new Date(startMs + i * HOUR).getHours()).padStart(2, "0") + ":00";
-
-  const isOpen = store.homeThroughputOpen !== null && store.homeThroughputOpen !== undefined
-    ? Boolean(store.homeThroughputOpen)
-    : fail > 0;
-
-  return `
-    <details class="panel" id="home-throughput-details" ${isOpen ? "open" : ""}>
-      <summary class="panel-head" style="cursor:pointer;list-style:none">
-        <h3 class="panel-title">${uiIcon("activity", 14)} 近 24 小时</h3>
-        <div class="tp-metrics">
-          <span><strong>${ok}</strong> 完成</span>
-          <span class="${fail ? "is-fail" : ""}" title="仅统计尚未处理的失败任务"><strong>${fail}</strong> 未处理失败</span>
-          <span><strong>${total ? Math.round((ok / total) * 100) : "-"}${total ? "%" : ""}</strong> 成功率</span>
-          <span><strong>${median === null ? "-" : shortDuration(median)}</strong> 平均耗时</span>
-        </div>
-      </summary>
-      ${
-        total
-          ? `<div class="tp-body">
-              <div class="tp-chart">
-                <div class="tp-bars">
-                  ${buckets
-                    .map((b, i) => {
-                      const n = b.ok + b.fail;
-                      const h = n ? Math.max(8, Math.round((n / max) * 100)) : 0;
-                      return `<div class="tp-col" title="${hourLabel(i)} · 完成 ${b.ok} · 失败 ${b.fail}">
-                        <div class="tp-stack" style="height:${h}%">
-                          ${b.fail ? `<span class="tp-fail" style="flex:${b.fail}"></span>` : ""}
-                          ${b.ok ? `<span class="tp-ok" style="flex:${b.ok}"></span>` : ""}
-                        </div>
-                      </div>`;
-                    })
-                    .join("")}
-                </div>
-                <div class="tp-axis"><span>${hourLabel(0)}</span><span>${hourLabel(8)}</span><span>${hourLabel(16)}</span><span>现在</span></div>
-              </div>
-              <div class="tp-top">
-                <div class="tp-top-title">最活跃</div>
-                ${topAgents
-                  .map(([id, rec]) => {
-                    const ag = agentMap.get(id);
-                    return `<div class="tp-top-row" title="完成 ${rec.ok} · 失败 ${rec.fail}">
-                      ${agentAvatar(ag || { id }, { size: "sm" })}
-                      <span class="truncate">${escapeHtml(ag?.name || id)}</span>
-                      <span class="tp-top-num">${rec.ok + rec.fail}${rec.fail ? `<span class="is-fail"> · ${rec.fail}✕</span>` : ""}</span>
-                    </div>`;
-                  })
-                  .join("")}
-              </div>
-            </div>`
-          : `<div class="panel-empty">近 24 小时还没有结束的任务</div>`
-      }
-    </details>
-  `;
-}
-
 function renderNodeCapacityPanel(devices, allAgents) {
   const agents = sortAgentsForDisplay(allAgents);
   const cloudAgents = agents.filter((a) => a.kind !== "device-worker");
@@ -639,7 +545,6 @@ export function renderHomeView(container, refreshFn) {
               : ""
           }
         </section>
-        ${renderThroughputPanel(tasks, agentMap)}
       </div>
 
       <aside class="dashboard-side">
@@ -660,9 +565,6 @@ export function renderHomeView(container, refreshFn) {
     setState(abnormalCount > 0 ? { activeTab: "schedules", scheduleFilter: "abnormal" } : { activeTab: "schedules" });
   });
 
-  container.querySelector("#home-throughput-details")?.addEventListener("toggle", (e) => {
-    store.homeThroughputOpen = Boolean(e.currentTarget.open);
-  });
   container.querySelectorAll("[data-anomaly-goto-agents]").forEach((el) => {
     el.addEventListener("click", () => setState({ activeTab: "agents" }));
   });

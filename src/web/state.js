@@ -7,7 +7,6 @@ export const store = {
   workerPresets: [],
   activeTab: "home",
   homeTaskFilter: "all",
-  homeThroughputOpen: null,
   agentFilter: "all",
   agentSearch: "",
   collapsedDeviceIds: [],

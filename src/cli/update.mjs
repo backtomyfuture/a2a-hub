@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { isDaemonRunning, readDaemonLockState } from "../core/daemon-lock.mjs";
+import { RESTART_DEFERRED_EXIT } from "./self-restart.mjs";
 import { resolveSkillsForHost } from "./setup.mjs";
 
 // git / npm 输出直接透传：npm ci 可能要几分钟，静默会像卡死。
@@ -204,6 +205,10 @@ async function finishUpdate({
         : `更新完成：v${before} → v${after}。检测到已配置自启服务但当前未运行，正在刷新并拉起守护进程…`
     );
     const rc = await runServiceFn(appDir, configDir);
+    if (rc === RESTART_DEFERRED_EXIT) {
+      console.log("更新已写入磁盘。这次是守护进程自己在执行更新，重启改到任务回执之后，避免把正在跑的进程杀掉。");
+      return 0;
+    }
     if (rc === 0) {
       console.log("守护进程已重启，新版本生效。");
     } else {
@@ -296,6 +301,10 @@ export async function update(
     if (installed) {
       console.log(`已是最新（v${before}，分支 ${branch}）。检测到已配置自启服务但当前未运行，正在刷新并拉起守护进程…`);
       const rc = await runServiceFn(appDir, configDir);
+      if (rc === RESTART_DEFERRED_EXIT) {
+        console.log("已是最新。守护进程重启改到当前任务回执之后，避免把自己杀掉。");
+        return 0;
+      }
       if (rc === 0) {
         console.log("守护进程已拉起，当前版本生效。");
       } else {

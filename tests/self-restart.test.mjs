@@ -1,0 +1,251 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { service } from "../src/cli/service.mjs";
+import {
+  RESTART_DEFERRED_EXIT,
+  buildPosixRestartSource,
+  deferDaemonRestart,
+  findDaemonWorkerPid,
+  renderWindowsRestartTaskXml,
+  renderWindowsRestartVbs,
+  scheduleDaemonRestartOutside,
+} from "../src/cli/self-restart.mjs";
+import { update } from "../src/cli/update.mjs";
+
+test("self-restart: 只在守护进程的任务树里推迟重启", () => {
+  const parents = new Map([
+    [100, 50],
+    [50, 4242],
+    [4242, 1],
+  ]);
+  const parentOf = (pid) => parents.get(pid) || 0;
+  assert.deepEqual(findDaemonWorkerPid(4242, 100, parentOf), { under: true, workerPid: 50 });
+  assert.deepEqual(findDaemonWorkerPid(4242, 4242, parentOf), { under: true, workerPid: 0 });
+  assert.deepEqual(findDaemonWorkerPid(7, 100, parentOf), { under: false, workerPid: 0 });
+
+  assert.deepEqual(
+    deferDaemonRestart({ daemonPid: 4242, selfPid: 100, env: {}, parentOf }),
+    { workerPid: 50 },
+  );
+  assert.equal(
+    deferDaemonRestart({ daemonPid: 4242, selfPid: 100, env: { AH_SERVICE_OUTSIDE: "1" }, parentOf }),
+    null,
+  );
+  assert.equal(
+    deferDaemonRestart({ daemonPid: 100, selfPid: 100, env: { AH_TASK_ID: "tsk_1" }, parentOf }),
+    null,
+    "锁文件 pid 就是当前进程时仍走原来的安装路径",
+  );
+  assert.equal(
+    deferDaemonRestart({ daemonPid: 4242, selfPid: 100, env: {}, parentOf: () => 0 }),
+    null,
+  );
+  assert.deepEqual(
+    deferDaemonRestart({ daemonPid: 4242, selfPid: 100, env: { AH_TASK_ID: "tsk_1" }, parentOf: () => 0 }),
+    { workerPid: 0 },
+    "Windows 读不到父进程时，有任务号也要推迟，只留宽限",
+  );
+});
+
+test("self-restart: Windows 脚本等到任务退出再重启，并立刻删掉一次性计划任务", () => {
+  const vbs = renderWindowsRestartVbs({
+    workerPid: 50,
+    graceMs: 15000,
+    commandParts: ["C:\\Program Files\\nodejs\\node.exe", "C:\\ah\\bin\\ah.mjs", "service"],
+    taskName: "ah-update-restart-100",
+  });
+  assert.match(vbs, /AH_SERVICE_OUTSIDE/);
+  assert.match(vbs, /schtasks \/Delete \/F \/TN/);
+  assert.match(vbs, /ah-update-restart-100/);
+  assert.match(vbs, /ProcAlive/);
+  assert.match(vbs, /WScript\.Sleep graceMs/);
+  assert.match(vbs, /Program Files/);
+
+  const xml = renderWindowsRestartTaskXml({
+    vbsPath: "C:\\Temp\\ah-update-restart-100.vbs",
+    startBoundary: "2026-11-30T12:00:00",
+  });
+  assert.match(xml, /LeastPrivilege/);
+  assert.match(xml, /AllowStartOnDemand/);
+  assert.match(xml, /2026-11-30T12:00:00/);
+  assert.match(xml, /ah-update-restart-100\.vbs/);
+});
+
+test("self-restart: 外部重启在 Windows 走计划任务，在 POSIX 脱离当前进程组", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-restart-"));
+  const writes = [];
+  const calls = [];
+  try {
+    const win = scheduleDaemonRestartOutside({
+      execPath: "C:\\node.exe",
+      commandParts: ["C:\\ah\\bin\\ah.mjs", "service", "--config", "C:\\cfg"],
+      workerPid: 50,
+      platform: "win32",
+      taskName: "ah-update-restart-100",
+      now: Date.parse("2026-11-30T03:00:00Z"),
+      execFileSyncFn: (cmd, args) => {
+        calls.push([cmd, args]);
+        return "";
+      },
+      fsImpl: {
+        writeFileSync(file, data, encoding) {
+          writes.push({ file, encoding, text: String(data) });
+        },
+      },
+    });
+    assert.equal(win.ok, true);
+    assert.equal(win.via, "schtasks");
+    assert.equal(writes.length, 2);
+    assert.match(writes[0].text, /^\ufeff/);
+    assert.equal(writes[0].encoding, "utf16le");
+    assert.ok(calls[0][1].includes("/XML"));
+    assert.ok(calls[1][1].includes("/Run"));
+    assert.equal(calls.some((c) => c[1].includes("/TR")), false);
+
+    let spawned = null;
+    const posix = scheduleDaemonRestartOutside({
+      execPath: "/usr/bin/node",
+      commandParts: ["/opt/ah/bin/ah.mjs", "service"],
+      workerPid: 50,
+      platform: "darwin",
+      spawnFn: (cmd, args, opts) => {
+        spawned = { cmd, args, opts };
+        return { pid: 77, unref() {}, on() {} };
+      },
+    });
+    assert.equal(posix.ok, true);
+    assert.equal(posix.pid, 77);
+    assert.equal(spawned.opts.detached, true);
+    assert.equal(spawned.opts.stdio, "ignore");
+    assert.match(spawned.args[2], /AH_SERVICE_OUTSIDE/);
+    assert.match(spawned.args[2], /waitPid = 50/);
+    const source = buildPosixRestartSource({
+      workerPid: 50,
+      execPath: "/usr/bin/node",
+      commandParts: ["/opt/ah/bin/ah.mjs", "service"],
+    });
+    assert.match(source, /graceMs = 15000/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ah service: 跑在守护进程任务里时推迟重启，不 taskkill / bootout", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-svc-defer-"));
+  const home = path.join(dir, "home");
+  const cfg = path.join(home, ".a2a-hub");
+  fs.mkdirSync(cfg, { recursive: true });
+  fs.writeFileSync(path.join(cfg, "config.json"), JSON.stringify({ mode: "device", deviceId: "nuc" }));
+  fs.writeFileSync(path.join(cfg, "daemon.lock"), "4242", "utf8");
+  const parents = new Map([[100, 50], [50, 4242]]);
+  const scheduled = [];
+  const execCalls = [];
+  const base = {
+    platform: "darwin",
+    homedir: () => home,
+    getuid: () => 501,
+    selfPid: 100,
+    isPidAlive: (pid) => pid === 4242 || pid === 100,
+    readProcessCmdline: (pid) => (pid === 4242 ? "node /opt/ah/bin/ah.mjs daemon" : ""),
+    parentOf: (pid) => parents.get(pid) || 0,
+    execFileSync: (cmd, args) => {
+      execCalls.push([cmd, args]);
+      return "";
+    },
+    scheduleRestart: (spec) => {
+      scheduled.push(spec);
+      return { ok: true, via: "test" };
+    },
+  };
+
+  try {
+    const deferred = await service(cfg, { remove: true }, dir, { ...base, env: { AH_TASK_ID: "tsk_1" } });
+    assert.equal(deferred, RESTART_DEFERRED_EXIT);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].workerPid, 50);
+    assert.deepEqual(scheduled[0].commandParts.slice(1, 3), ["service", "--config"]);
+    assert.ok(scheduled[0].commandParts.includes("--remove"));
+    assert.equal(execCalls.length, 0, "推迟时不能 bootout 或 taskkill");
+
+    scheduled.length = 0;
+    const outside = await service(cfg, { remove: true }, dir, {
+      ...base,
+      env: { AH_TASK_ID: "tsk_1", AH_SERVICE_OUTSIDE: "1" },
+    });
+    assert.equal(outside, 0);
+    assert.equal(scheduled.length, 0);
+    assert.ok(execCalls.some((c) => c[0] === "launchctl" && c[1][0] === "bootout"));
+
+    execCalls.length = 0;
+    fs.writeFileSync(path.join(cfg, "daemon.lock"), "100", "utf8");
+    const selfLock = await service(cfg, { remove: true }, dir, {
+      ...base,
+      env: { AH_TASK_ID: "tsk_1" },
+      readProcessCmdline: () => "node /opt/ah/bin/ah.mjs daemon",
+    });
+    assert.equal(selfLock, 0, "锁 pid 等于自己时仍立即执行 ah service");
+    assert.equal(scheduled.length, 0);
+
+    execCalls.length = 0;
+    fs.writeFileSync(path.join(cfg, "daemon.lock"), "4242", "utf8");
+    const wrongCmd = await service(cfg, { remove: true }, dir, {
+      ...base,
+      env: { AH_TASK_ID: "tsk_1" },
+      readProcessCmdline: () => "node /usr/bin/unrelated",
+    });
+    assert.equal(wrongCmd, 0, "锁被无关进程占用时不推迟");
+    assert.equal(scheduled.length, 0);
+
+    execCalls.length = 0;
+    const failed = await service(cfg, { remove: true }, dir, {
+      ...base,
+      env: { AH_TASK_ID: "tsk_1" },
+      scheduleRestart: () => ({ ok: false, error: "schtasks 不可用" }),
+    });
+    assert.equal(failed, 1);
+    assert.equal(execCalls.length, 0, "安排失败时不能退回去杀掉自己");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ah update: 守护进程推迟重启时按成功返回，不宣称已经重启", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-update-defer-"));
+  const app = path.join(dir, "app");
+  fs.mkdirSync(path.join(app, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(app, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ name: "a2a-hub", version: "2.0.0", dependencies: {} }));
+  fs.writeFileSync(path.join(app, "bin", "ah.mjs"), "#!/usr/bin/env node\n", "utf8");
+  const logs = [];
+  const orig = console.log;
+  console.log = (...args) => logs.push(args.join(" "));
+  try {
+    const rc = await update(app, { skipSkill: true, configDir: path.join(dir, "cfg"), postPull: true, fromVersion: "2.0.0" }, {
+      isDaemonRunningFn: () => true,
+      hasInstalledServiceFn: () => true,
+      runServiceFn: async () => RESTART_DEFERRED_EXIT,
+    });
+    assert.equal(rc, 0);
+    assert.ok(logs.some((line) => line.includes("任务回执之后")));
+    assert.equal(logs.some((line) => line.includes("守护进程已重启")), false);
+
+    logs.length = 0;
+    const rcSame = await update(app, { skipSkill: true, configDir: path.join(dir, "cfg") }, {
+      captureFn: (_cmd, args) => (args[0] === "rev-parse" ? "main" : "0"),
+      runFn: () => {},
+      isDaemonRunningFn: () => false,
+      hasInstalledServiceFn: () => true,
+      runServiceFn: async () => RESTART_DEFERRED_EXIT,
+    });
+    assert.equal(rcSame, 0);
+    assert.ok(logs.some((line) => line.includes("当前任务回执之后")));
+    assert.equal(logs.some((line) => line.includes("守护进程已拉起")), false);
+  } finally {
+    console.log = orig;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
