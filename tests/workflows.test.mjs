@@ -564,8 +564,11 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
     });
     assert.equal(JSON.parse(mcpGet.json.result.content[0].text).workflow_run.id, mcpRunId);
 
-    // 越权接力他人（owner）任务应被拒绝
-    const mcpRelayDenied = await callMcp(rt.url, cLead.token, {
+    // Leader 可以接力他人（含机主）已终态任务；新任务归当前 Leader，源任务与双方水位不动。
+    // 回复他人任务仍然拒绝。
+    const ownerWmBefore = rt.store.getWatermark("owner");
+    const leadWmBefore = rt.store.getWatermark("muse-mcp");
+    const mcpRelayCross = await callMcp(rt.url, cLead.token, {
       jsonrpc: "2.0",
       id: 4,
       method: "tools/call",
@@ -574,12 +577,31 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
         arguments: {
           task_id: standalone.tasks[0].id,
           to: ["worker-2"],
-          instruction: "越权接力他人任务",
+          instruction: "接力机主已完成的任务",
         },
       },
     });
-    assert.equal(mcpRelayDenied.json?.result?.isError, true);
-    assert.equal(mcpRelayDenied.json?.result?.structuredContent?.error, "forbidden");
+    assert.equal(mcpRelayCross.json?.result?.isError, false);
+    const crossRelayBody = JSON.parse(mcpRelayCross.json.result.content[0].text);
+    assert.equal(crossRelayBody.tasks[0].from_node, "muse-mcp");
+    assert.equal(crossRelayBody.tasks[0].context_id, standalone.context_id);
+    const srcAfterCross = rt.store.getTask(standalone.tasks[0].id);
+    assert.equal(srcAfterCross.from_node, "owner");
+    assert.equal(srcAfterCross.state, "completed");
+    assert.equal(rt.store.getWatermark("owner"), ownerWmBefore);
+    assert.equal(rt.store.getWatermark("muse-mcp"), leadWmBefore);
+
+    const replyOthers = await callMcp(rt.url, cLead.token, {
+      jsonrpc: "2.0",
+      id: 44,
+      method: "tools/call",
+      params: {
+        name: "a2a_reply_task",
+        arguments: { task_id: standalone.tasks[0].id, action: "cancel", body: "试图取消机主的任务" },
+      },
+    });
+    assert.equal(replyOthers.json?.result?.isError, true);
+    assert.equal(replyOthers.json?.result?.structuredContent?.error, "forbidden");
 
     // Leader 先完成前面 MCP 流程第 1 步中的 worker-1 任务 -> 验证步 1 完成推进到步 2，同时 Leader 用 a2a_dispatch_task 派发并接力自己的任务
     await claimAndComplete(w1Client, "worker-1", { summary: "MCP 流程初稿", text: "初稿正文" });
@@ -615,6 +637,39 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
     assert.equal(mcpRelay.status, 200);
     assert.equal(mcpRelay.json?.result?.isError, false);
     assert.equal(JSON.parse(mcpRelay.json.result.content[0].text).tasks.length, 1);
+
+    // Leader A 接力 Leader B 已完成的任务：新任务 from_node 归 A，B 的任务和水位不变。
+    const cClaude = await owner.post("/api/v1/agents", {
+      id: "claude-code",
+      name: "Claude Code",
+      role: "leader",
+      summary: "电脑端总管",
+    });
+    const museWm = rt.store.getWatermark("muse-mcp");
+    const claudeWm = rt.store.getWatermark("claude-code");
+    const srcLead = rt.store.getTask(leadTaskId);
+    const crossLeader = await callMcp(rt.url, cClaude.token, {
+      jsonrpc: "2.0",
+      id: 45,
+      method: "tools/call",
+      params: {
+        name: "a2a_relay_task",
+        arguments: {
+          task_id: leadTaskId,
+          to: ["worker-2"],
+          instruction: "Claude Code 接力 Muse 的终态任务",
+        },
+      },
+    });
+    assert.equal(crossLeader.json?.result?.isError, false);
+    const crossLeaderTask = JSON.parse(crossLeader.json.result.content[0].text).tasks[0];
+    assert.equal(crossLeaderTask.from_node, "claude-code");
+    assert.notEqual(crossLeaderTask.id, leadTaskId);
+    const srcLeadAfter = rt.store.getTask(leadTaskId);
+    assert.equal(srcLeadAfter.from_node, srcLead.from_node);
+    assert.equal(srcLeadAfter.state, "completed");
+    assert.equal(rt.store.getWatermark("muse-mcp"), museWm);
+    assert.equal(rt.store.getWatermark("claude-code"), claudeWm);
 
     // 验证 a2a_dispatch_task 支持 summarize_by 参数
     const mcpParallelSum = await callMcp(rt.url, cLead.token, {

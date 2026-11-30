@@ -112,6 +112,18 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
     assert.equal(sseProbeResp.status, 405, "无状态 MCP 网关对 SSE GET 应返回 405 Method Not Allowed");
     assert.ok(String(sseProbeResp.headers.get("allow") || "").includes("POST"));
 
+    const mixedAcceptResp = await fetch(`${rt.url}/api/v1/mcp?token=${encodeURIComponent(workerCreated.token)}`, {
+      method: "GET",
+      headers: { Accept: "application/json, text/event-stream" },
+    });
+    assert.equal(mixedAcceptResp.status, 405, "混合 Accept 含 text/event-stream 时 GET 也应返回 405");
+
+    const emptyAcceptResp = await fetch(`${rt.url}/api/v1/mcp?token=${encodeURIComponent(workerCreated.token)}`, {
+      method: "GET",
+      headers: { Accept: "" },
+    });
+    assert.equal(emptyAcceptResp.status, 200, "空 Accept 的 GET 应返回协议探测 JSON");
+
     const infoGetResp = await fetch(`${rt.url}/api/v1/mcp?token=${encodeURIComponent(workerCreated.token)}`, {
       method: "GET",
       headers: { Accept: "application/json" },
@@ -159,6 +171,9 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       "a2a_relay_task",
       "a2a_check_updates",
       "a2a_hub_status",
+      "a2a_list_threads",
+      "a2a_get_thread",
+      "a2a_get_task",
       "a2a_reply_task",
       "a2a_upload_file",
       "a2a_read_file",
@@ -630,6 +645,23 @@ test("Templates Preferred Connect: Gemini 桌面端与 Amazon Quick 默认推荐
   assert.ok(leaderMcpPrompt.includes("a2a_check_updates"));
   assert.ok(leaderMcpPrompt.includes("每 2 分钟"));
   assert.ok(leaderMcpPrompt.includes("静默结束"));
+  assert.ok(leaderMcpPrompt.includes("ah_ag_"));
+  assert.ok(leaderMcpPrompt.includes("Owner Token"));
+  assert.ok(leaderMcpPrompt.includes("ah mcp"));
+  assert.ok(leaderMcpPrompt.includes("a2a_list_threads"));
+
+  const claudeBundle = buildAgentMcpOnboarding({
+    hubUrl: "http://127.0.0.1:8787",
+    agent: { id: "claude-code", name: "Claude Code", role: "leader", platform: "generic" },
+    token: "ah_ag_claude",
+  });
+  assert.equal(
+    claudeBundle.cli_commands.claude,
+    'claude mcp add --transport http a2a-hub "http://127.0.0.1:8787/api/v1/mcp" --header "Authorization: Bearer ah_ag_claude"'
+  );
+  assert.equal(claudeBundle.cli_commands.claude.includes("?token="), false);
+  assert.ok(claudeBundle.http_json.includes("?token=ah_ag_claude"), "旧客户端仍保留 ?token= 查询参数");
+  assert.ok(claudeBundle.mcp_prompt.includes("不要用机主 Owner Token"));
 });
 
 test("MCP 安全与协议回归: device 禁调 Leader 工具且不可篡改水位、a2a_list_agents 默认全量、GatewayClient updates 参数透传", async () => {
@@ -776,6 +808,215 @@ test("MCP 安全与协议回归: device 禁调 Leader 工具且不可篡改水�
     assert.equal(leaderSpoof.result.isError, false);
     assert.equal(leaderSpoof.result.structuredContent.actor_id, "muse");
     assert.equal(rt.store.getWatermark("other-leader"), 0, "Leader 伪造 leader_id 不得推进其他 Leader 水位");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、回复拒绝与健康简报发起方", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-leaders-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "mcp_multi_owner" },
+    withDeviceDaemon: false,
+  });
+
+  const callTool = (client, id, name, arguments_) => client.post("/api/v1/mcp", {
+    jsonrpc: "2.0",
+    id,
+    method: "tools/call",
+    params: { name, arguments: arguments_ },
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "mcp_multi_owner" });
+    const claudeRes = await owner.post("/api/v1/agents", { id: "claude-code", name: "Claude Code", role: "leader" });
+    const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader" });
+    const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker" });
+    const workerBRes = await owner.post("/api/v1/agents", { id: "worker-b", name: "Worker B", role: "worker" });
+    const devRes = await owner.post("/api/v1/devices", { id: "mac-leaders", name: "Mac" });
+
+    const claude = new GatewayClient(rt.url, { token: claudeRes.token });
+    const muse = new GatewayClient(rt.url, { token: museRes.token });
+    const worker = new GatewayClient(rt.url, { token: workerRes.token });
+    const device = new GatewayClient(rt.url, { token: devRes.token });
+
+    const ownDisp = await claude.dispatchTask({
+      to: "worker-b",
+      title: "Claude 自己的任务",
+      input_text: "只属于 Claude Code",
+    });
+    const ownTask = ownDisp.tasks[0];
+
+    const uploaded = await muse.post("/api/v1/files", { name: "muse-notes.txt", content: "Muse 的附件正文" });
+    const museDisp = await muse.dispatchTask({
+      to: "worker-a",
+      title: "Muse 的调研",
+      input_text: "整理要点",
+      attachments: [{ uri: uploaded.file.uri, name: "muse-notes.txt" }],
+    });
+    const museTask = museDisp.tasks[0];
+    await worker.claimTask(museTask.id);
+    await worker.complete(museTask.id, {
+      summary: "调研完成",
+      text: "结论已写好",
+      attachments: [{ uri: uploaded.file.uri, name: "muse-notes.txt" }],
+    });
+
+    const askedDisp = await muse.dispatchTask({
+      to: "worker-a",
+      title: "Muse 的追问",
+      input_text: "这里要问一句",
+    });
+    const askedTask = askedDisp.tasks[0];
+    await worker.claimTask(askedTask.id);
+    await worker.ask(askedTask.id, { prompt: "需要补充范围" });
+
+    const summed = await muse.dispatchTask({
+      to: ["worker-a", "worker-b"],
+      title: "Muse 的并行汇总",
+      input_text: "两路一起做",
+      summarize_by: "muse",
+    });
+    const summedTaskId = summed.tasks[0].id;
+
+    const wmClaude = rt.store.getWatermark("claude-code");
+    const wmMuse = rt.store.getWatermark("muse");
+
+    const listed = await callTool(claude, 1, "a2a_list_threads", { scope: "all", limit: 20 });
+    assert.equal(listed.result.isError, false);
+    const allThreads = listed.result.structuredContent.threads;
+    const museThread = allThreads.find((t) => t.context_id === museTask.context_id);
+    const ownThread = allThreads.find((t) => t.context_id === ownTask.context_id);
+    assert.ok(museThread, "Leader A 应能只读看到 Leader B 的线程");
+    assert.equal(museThread.from_node, "muse");
+    assert.equal(museThread.mine, false);
+    assert.equal(ownThread.from_node, "claude-code");
+    assert.equal(ownThread.mine, true);
+    assert.equal(museThread.tasks.find((t) => t.id === museTask.id).mine, false);
+    assert.equal(museThread.tasks.find((t) => t.id === museTask.id).from_node, "muse");
+
+    const mineList = await callTool(claude, 2, "a2a_list_threads", { scope: "mine" });
+    assert.equal(mineList.result.isError, false);
+    assert.ok(mineList.result.structuredContent.threads.some((t) => t.context_id === ownTask.context_id));
+    assert.equal(
+      mineList.result.structuredContent.threads.some((t) => t.context_id === museTask.context_id),
+      false,
+      "scope=mine 不应列出与自己无关的线程"
+    );
+
+    const completedOnly = await callTool(claude, 3, "a2a_list_threads", { state: "completed" });
+    assert.ok(completedOnly.result.structuredContent.threads.some((t) => t.context_id === museTask.context_id));
+    assert.equal(
+      completedOnly.result.structuredContent.threads.some((t) => t.context_id === ownTask.context_id),
+      false
+    );
+
+    const gotThread = await callTool(claude, 4, "a2a_get_thread", {
+      context_id: museTask.context_id,
+      include_messages: false,
+    });
+    assert.equal(gotThread.result.isError, false);
+    const threadBody = gotThread.result.structuredContent.thread;
+    assert.equal(threadBody.from_node, "muse");
+    assert.equal(threadBody.mine, false);
+    const threadTask = threadBody.tasks.find((t) => t.id === museTask.id);
+    assert.equal(threadTask.from_node, "muse");
+    assert.equal(threadTask.mine, false);
+    assert.equal(threadTask.messages, undefined);
+
+    const gotTask = await callTool(claude, 5, "a2a_get_task", { task_id: museTask.id });
+    assert.equal(gotTask.result.isError, false);
+    const taskBody = gotTask.result.structuredContent;
+    assert.equal(taskBody.from_node, "muse");
+    assert.equal(taskBody.mine, false);
+    assert.equal(taskBody.state, "completed");
+    assert.equal(taskBody.receipt_text, "结论已写好");
+    assert.ok(taskBody.attachments.some((a) => String(a.uri || a.name || "").includes("muse-notes") || a.name === "muse-notes.txt"));
+    assert.equal(taskBody.task.mine, false);
+    assert.equal(taskBody.workflow_run, null);
+
+    const gotSum = await callTool(claude, 6, "a2a_get_task", { task_id: summedTaskId });
+    assert.equal(gotSum.result.structuredContent.from_node, "muse");
+    assert.equal(gotSum.result.structuredContent.mine, false);
+    assert.equal(gotSum.result.structuredContent.workflow_run.from_node, "muse");
+    assert.equal(gotSum.result.structuredContent.workflow_run.status, "running");
+    assert.ok(gotSum.result.structuredContent.workflow_run.id);
+
+    assert.equal(rt.store.getWatermark("claude-code"), wmClaude, "只读工具不得推进 Leader A 水位");
+    assert.equal(rt.store.getWatermark("muse"), wmMuse, "只读工具不得推进 Leader B 水位");
+
+    for (const name of ["a2a_list_threads", "a2a_get_thread", "a2a_get_task"]) {
+      const devCall = await callTool(device, 10, name, name === "a2a_list_threads" ? {} : { context_id: museTask.context_id, task_id: museTask.id });
+      assert.equal(devCall.result.isError, true, `device 不得调用 ${name}`);
+      assert.equal(devCall.result.structuredContent.error, "forbidden");
+      const workerCall = await callTool(worker, 11, name, name === "a2a_list_threads" ? {} : { context_id: museTask.context_id, task_id: museTask.id });
+      assert.equal(workerCall.result.isError, true, `worker 不得调用 ${name}`);
+      assert.equal(workerCall.result.structuredContent.error, "leader_required");
+    }
+    assert.equal(rt.store.getWatermark("muse"), wmMuse);
+    assert.equal(rt.store.getWatermark("claude-code"), wmClaude);
+
+    const replyDenied = await callTool(claude, 12, "a2a_reply_task", {
+      task_id: askedTask.id,
+      action: "reply",
+      body: "Claude 试图替 Muse 回答",
+    });
+    assert.equal(replyDenied.result.isError, true);
+    assert.equal(replyDenied.result.structuredContent.error, "forbidden");
+    const cancelDenied = await callTool(claude, 13, "a2a_reply_task", {
+      task_id: askedTask.id,
+      action: "cancel",
+      body: "Claude 试图取消 Muse 的任务",
+    });
+    assert.equal(cancelDenied.result.isError, true);
+    assert.equal(cancelDenied.result.structuredContent.error, "forbidden");
+    assert.equal(rt.store.getTask(askedTask.id).state, "input-required");
+    assert.equal(rt.store.getTask(askedTask.id).from_node, "muse");
+
+    const peeked = await callTool(claude, 14, "a2a_check_updates", {
+      leader_id: "muse",
+      context_id: museTask.context_id,
+      advance: true,
+    });
+    assert.equal(peeked.result.isError, false);
+    assert.equal(peeked.result.structuredContent.actor_id, "claude-code");
+    assert.equal(peeked.result.structuredContent.thread.from_node, "muse");
+    assert.equal(peeked.result.structuredContent.thread.mine, false);
+    assert.equal(rt.store.getWatermark("muse"), wmMuse, "check_updates 不得推进其他 Leader 水位");
+
+    const uploadDenied = await callTool(claude, 15, "a2a_upload_file", {
+      name: "hijack.txt",
+      content: "nope",
+      task_id: museTask.id,
+    });
+    assert.equal(uploadDenied.result.isError, true);
+    assert.equal(uploadDenied.result.structuredContent.error, "forbidden");
+
+    const brief = await callTool(claude, 16, "a2a_hub_status", {});
+    assert.equal(brief.result.isError, false);
+    const attention = brief.result.structuredContent.attention_items.find((it) => it.task_id === askedTask.id);
+    assert.ok(attention, "待追问应出现在 attention_items");
+    assert.equal(attention.from_node, "muse");
+    assert.equal(attention.kind, "input-required");
+
+    const relayed = await callTool(claude, 17, "a2a_relay_task", {
+      task_id: museTask.id,
+      to: "worker-b",
+      instruction: "在 Muse 的结论上继续写一页",
+    });
+    assert.equal(relayed.result.isError, false);
+    const relayTask = relayed.result.structuredContent.tasks[0];
+    assert.equal(relayTask.from_node, "claude-code");
+    assert.equal(relayTask.context_id, museTask.context_id);
+    assert.notEqual(relayTask.id, museTask.id);
+    const srcAfter = rt.store.getTask(museTask.id);
+    assert.equal(srcAfter.state, "completed");
+    assert.equal(srcAfter.from_node, "muse");
+    assert.equal(rt.store.getWatermark("muse"), wmMuse, "接力不得改动原发起方水位");
+    assert.equal(rt.store.getWatermark("claude-code"), wmClaude, "接力本身不推进当前 Leader 水位");
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

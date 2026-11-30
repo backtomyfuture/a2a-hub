@@ -9,6 +9,7 @@ description: "云端/独立调度者（Leader Agent）接入 a2a-hub v2.0 编排
 - 所有接口（除 `/api/v1/health` 与 `/.well-known/agent.json`）须携带：
   `Authorization: Bearer <AGENT_TOKEN>`
   `Accept: application/json`
+- **多端总管不要共用水位**。电脑端 Claude Code 请单独建一个总管 Agent，使用它自己的 `ah_ag_` Token 接入。不要用机主 Owner Token，也不要无参数直接跑 `ah mcp`（会默认读取 Owner Token，从而和 Muse 或其他总管共用水位）。回复、取消和 `ack` 只作用于自己派出的任务。
 
 ## 1. 上线登记与刷新名片
 ```http
@@ -56,12 +57,14 @@ Content-Type: application/json
 - 只读轻量巡检（不推进水位，同时刷新在线心跳）：`GET /api/v1/agents/<your_agent_id>/check`（返回 `leader_updates_count`、`pending_count` 与 `tasks`；无更新时应静默结束不报空）
 - 支持常驻循环的节点可用 `GET /api/v1/agents/<your_agent_id>/poll?since=<seq>&timeout=35` 实时等待子任务回执与直派任务；不支持常驻循环的云端节点应配置定时轮询 `/check` -> `/updates?new=1`
 - 拉取增量更新（推荐用 `ack=<上次next_seq>` 实现至少投递一次，兼容 `?new=1` 立即推进；默认精简去重并附带 `threads_summary`，需全量时传 `?full=1`）：`GET /api/v1/agents/<your_agent_id>/updates?ack=<last_next_seq>` 或 `GET /api/v1/agents/<your_agent_id>/updates?new=1`
-- 查看整条协作对话线程历史：`GET /api/v1/threads/<context_id>`
+- 查看整条协作对话线程历史：`GET /api/v1/threads/<context_id>`。Leader 可只读看到其他总管的线程；MCP 对应 `a2a_list_threads`（`scope=all|mine`）、`a2a_get_thread`、`a2a_get_task`。返回里的 `from_node` 是发起方，`mine: false` 表示不是你派的。这三个只读调用不推进任何水位。
+- 他人已终态的任务可以 `a2a_relay_task` 接力，新任务的 `from_node` 是你自己，原任务和原水位不动。不要对 `mine: false` 的任务调用 `a2a_reply_task`。
 - **按回执正文判结果**：跟踪每笔派单至终态（含 `completed` / `failed` / `canceled` / `rejected`），汇报前核对 `receipt.text` / `summary`，空输出或 `(执行完成，无输出文本)` 占位回执视为未验证。
 
 ## 5. 处理阻塞态
-- 若子任务进入 `input-required`，可查看提问后代答恢复（可附带 `attachments`）：
+- 若**自己派出的**子任务进入 `input-required`，可查看提问后代答恢复（可附带 `attachments`）：
   `POST /api/v1/tasks/<task_id>/reply` `{"body": "补充信息..."}`
+- 其他总管派出的任务只能只读查看或在终态后接力，不能代为回复或取消。`a2a_hub_status` 的 `attention_items` 带 `from_node`，先对上发起方再动手。
 - 若子任务进入 `auth-required`：**仅机主本人有权限在控制台或 `ah present` 进行签名审批**，Leader 请勿尝试伪造或越权放行，请提示机主审批。
 
 ## 6. 附件上传、扇出授权与读取

@@ -1690,10 +1690,12 @@ export class TaskService {
 
   // ---- Thread 视角聚合 ----
 
-  listThreads({ limit = 60, agentId = null, visibleTo = null, includeTasks = true } = {}) {
+  listThreads({ limit = 60, agentId = null, visibleTo = null, includeTasks = true, state = null } = {}) {
+    const stateFilter = String(state || "").trim();
     const tasks = this.store.listTasks({
       ...(agentId ? { to_agent_id: agentId } : {}),
       ...(visibleTo ? { visible_to: visibleTo } : {}),
+      ...(stateFilter ? { state: stateFilter } : {}),
       summaryOnly: !includeTasks,
       limit: 500,
     });

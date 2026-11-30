@@ -106,12 +106,12 @@ export function buildHubBrief({ store, broker, schedules = null, hubUrlResolver 
 
   const pendingApprovals = pendingApprovalCount > 0
     ? store.db.prepare(
-        "SELECT id, context_id, to_agent_id, title FROM tasks WHERE state = 'auth-required' ORDER BY updated_at ASC LIMIT 5"
+        "SELECT id, context_id, from_node, to_agent_id, title FROM tasks WHERE state = 'auth-required' ORDER BY updated_at ASC LIMIT 5"
       ).all()
     : [];
   const pendingQuestions = pendingQuestionCount > 0
     ? store.db.prepare(
-        "SELECT id, context_id, to_agent_id, title FROM tasks WHERE state = 'input-required' ORDER BY updated_at ASC LIMIT 5"
+        "SELECT id, context_id, from_node, to_agent_id, title FROM tasks WHERE state = 'input-required' ORDER BY updated_at ASC LIMIT 5"
       ).all()
     : [];
 
@@ -126,6 +126,7 @@ export function buildHubBrief({ store, broker, schedules = null, hubUrlResolver 
       kind: "auth-required",
       task_id: t.id,
       context_id: t.context_id,
+      from_node: t.from_node,
       agent_id: t.to_agent_id,
       title: t.title,
       link: linkFor(t.context_id, t.id),
@@ -136,6 +137,7 @@ export function buildHubBrief({ store, broker, schedules = null, hubUrlResolver 
       kind: "input-required",
       task_id: t.id,
       context_id: t.context_id,
+      from_node: t.from_node,
       agent_id: t.to_agent_id,
       title: t.title,
       link: linkFor(t.context_id, t.id),

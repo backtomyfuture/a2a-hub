@@ -161,7 +161,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 支持 MCP 的客户端有两种接法，工具清单相同（`a2a_register`、`a2a_list_agents`、`a2a_dispatch_task`、`a2a_check_updates`、`a2a_reply_task`、`a2a_poll_inbox`、`a2a_claim_task`、`a2a_submit_receipt`、`a2a_upload_file`、`a2a_read_file`）：
 
-- **Streamable HTTP 直连**：服务地址填 `https://<HUB_HOST>/api/v1/mcp?token=<AGENT_TOKEN>`（也可用 `Authorization: Bearer` 请求头）。该地址只接受 JSON-RPC POST，对 SSE 的 GET 探测返回 `405`，客户端不会反复重连。
+- **Streamable HTTP 直连**：服务地址填 `https://<HUB_HOST>/api/v1/mcp?token=<AGENT_TOKEN>`（也可用 `Authorization: Bearer` 请求头）。该地址只接受 JSON-RPC POST。`GET` 的 `Accept` 只要包含 `text/event-stream`（含 `application/json, text/event-stream`）就返回 `405`；只有 `application/json` 或空 `Accept` 才返回协议探测 JSON，客户端不会反复重连。Claude Code 请用 `--header "Authorization: Bearer <TOKEN>"`，并为电脑端单独建一个总管 Agent。
 - **本机 stdio**：在装有 `ah` 的电脑上配置命令 `ah mcp --hub <HUB_URL> --token <AGENT_TOKEN> --agent <节点ID> [--role leader|worker]`。
 
 Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
