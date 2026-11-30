@@ -219,7 +219,7 @@ CREATE INDEX IF NOT EXISTS idx_workflow_runs_context ON workflow_runs(context_id
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status, updated_at DESC);
 `;
 
-export const SCHEDULE_MIGRATION_COLUMNS = [
+const SCHEDULE_MIGRATION_COLUMNS = [
   ["driver", "TEXT NOT NULL DEFAULT 'edge'"],
   ["timezone", "TEXT NOT NULL DEFAULT 'Asia/Shanghai'"],
   ["grace_sec", "INTEGER"],

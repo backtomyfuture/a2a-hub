@@ -48,6 +48,7 @@ node bin/ah.mjs up --config /data --skip-skill
 Railway 读取 [`.railway/railway.ts`](../.railway/railway.ts)（Infrastructure as Code），不再读取 `railway.json`。
 
 - 默认数据卷名是中性的 `a2a-hub-data`。区域和容量请按自己的项目修改。
+- 若现网实例仍在使用旧卷名 `lobe-a2a-hub-volume`，请在 `railway config apply` 前先于 Railway 控制台把卷改名为 `a2a-hub-data`，或把数据迁到新卷，避免切出空卷。
 - 必须保留 `/data` 的卷挂载声明（`volumeMounts: { "/data": data }`），否则 `railway config apply` 会把数据卷从服务上摘掉。
 - 在服务变量里显式设置 `PORT=8787`，否则健康检查可能连不上服务。
 - 变量不由该文件管理（`variables: { managed: false }`），`AH_API_TOKEN` 等仍在 Railway 控制台或 `railway variables` 里设置。

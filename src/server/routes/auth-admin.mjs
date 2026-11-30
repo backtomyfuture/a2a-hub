@@ -52,7 +52,7 @@ export async function handleAuthAdminRoutes(ctx) {
     } finally {
       req.off("close", onAbort);
     }
-    if (resWait.aborted || ac.signal.aborted || res.destroyed || res.writableEnded) return;
+    if (resWait.aborted || ac.signal.aborted || res.destroyed || res.writableEnded) return true;
     return sendJson(res, 200, { ok: true, ...resWait });
   }
 

@@ -7,7 +7,6 @@ import {
   actorCanControlTaskAsSender,
   actorCanOperateTaskAsWorker,
   actorCanReadTask,
-  actorCanSeeTask,
 } from "../auth.mjs";
 import {
   readJsonBody,
@@ -35,7 +34,11 @@ export async function handleTaskRoutes(ctx) {
       limit: Number(url.searchParams.get("limit") || 150),
     };
     if (actor.kind === "agent") {
-      filter.visible_to = actor.id;
+      // 与 GET /api/v1/threads、actorCanReadTask 对齐：Leader 默认可读全局任务列表，
+      // scope=mine 时仍只看自己参与的任务。普通 Worker 始终只看自己参与的任务。
+      const scope = String(url.searchParams.get("scope") || "all").trim().toLowerCase();
+      const leaderReadsAll = actor.role === "leader" && scope !== "mine";
+      if (!leaderReadsAll) filter.visible_to = actor.id;
     } else if (actor.kind === "device") {
       const devAgents = store.listAgents({ device_id: actor.id }).map((a) => a.id);
       const tasks = store.listTasks(filter).filter((t) => devAgents.includes(t.to_agent_id) || devAgents.includes(t.from_node));

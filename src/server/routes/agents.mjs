@@ -1,8 +1,6 @@
 // 平台模板、Agent 注册与名片、接入引导、收件箱与水位拉取。
 
 import { loadWorkersJson, sanitizeSlug, saveWorkersJson } from "../../core/config.mjs";
-import { buildDispatchWarnings } from "../../core/hub-health.mjs";
-import { randomId } from "../../store/db.mjs";
 import {
   buildAgentMcpOnboarding,
   buildAgentOnboardingPrompt,
@@ -10,7 +8,6 @@ import {
   loadAgentTemplates,
 } from "../../core/templates.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
-import { deviceOwnsAgent } from "../auth.mjs";
 import {
   readJsonBody,
   requireOwner,
@@ -292,7 +289,7 @@ export async function handleAgentRoutes(ctx) {
     } finally {
       req.off("close", onAbort);
     }
-    if (waitRes.aborted || ac.signal.aborted || res.destroyed || res.writableEnded) return;
+    if (waitRes.aborted || ac.signal.aborted || res.destroyed || res.writableEnded) return true;
     store.touchAgentSeen(agentId);
     const refreshed = store.getAgent(agentId);
     const tasksAfter = refreshed?.enabled

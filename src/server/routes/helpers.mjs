@@ -32,6 +32,26 @@ function acceptsGzip(res) {
   return /\bgzip\b/i.test(String(res?._acceptEncoding || ""));
 }
 
+function deferSocketCloseUntilRequestDrained(res) {
+  // Connection: close 会让 Node 在响应写完后 destroySoon。若此时套接字里还有
+  // 未读的超限正文，Linux 会以 TCP RST 收场，客户端 fetch 就会变成 "fetch failed"。
+  // 先保持套接字，丢弃残留字节后再关掉，这样 413 JSON 能完整送到对端。
+  const req = res.req;
+  const socket = res.socket;
+  if (!req || !socket || req.readableEnded) return;
+  res.shouldKeepAlive = true;
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    try { socket.end(); } catch {}
+  };
+  req.once("end", close);
+  req.once("aborted", close);
+  req.once("error", close);
+  try { req.resume(); } catch {}
+}
+
 export function sendJson(res, status, data, extraHeaders = {}) {
   if (res.writableEnded || res.destroyed) return true;
   const body = JSON.stringify(data);
@@ -41,17 +61,22 @@ export function sendJson(res, status, data, extraHeaders = {}) {
     "X-Content-Type-Options": "nosniff",
     ...extraHeaders,
   };
-  if (body.length >= GZIP_MIN_BYTES && acceptsGzip(res)) {
-    const gz = zlib.gzipSync(Buffer.from(body, "utf8"), { level: 6 });
-    headers["Content-Encoding"] = "gzip";
-    headers["Vary"] = "Accept-Encoding";
-    headers["Content-Length"] = gz.byteLength;
-    res.writeHead(status, headers);
-    res.end(gz);
-    return true;
+  // 请求体超限时关闭连接，避免暂停读取后的残留字节污染 keep-alive 下一请求。
+  if (status === 413 && !headers.Connection && !headers.connection) {
+    headers.Connection = "close";
   }
+  const payload = (body.length >= GZIP_MIN_BYTES && acceptsGzip(res))
+    ? (() => {
+      const gz = zlib.gzipSync(Buffer.from(body, "utf8"), { level: 6 });
+      headers["Content-Encoding"] = "gzip";
+      headers["Vary"] = "Accept-Encoding";
+      headers["Content-Length"] = gz.byteLength;
+      return gz;
+    })()
+    : body;
   res.writeHead(status, headers);
-  res.end(body);
+  if (status === 413) deferSocketCloseUntilRequestDrained(res);
+  res.end(payload);
   return true;
 }
 
@@ -62,21 +87,44 @@ export function sendError(res, status, message, code = "error") {
 
 export function readRawBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
   return new Promise((resolve, reject) => {
+    const declared = Number(req.headers?.["content-length"]);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      const err = new Error("请求体过大");
+      err.statusCode = 413;
+      err.code = "payload_too_large";
+      try { req.pause(); } catch {}
+      reject(err);
+      return;
+    }
     const chunks = [];
     let total = 0;
-    req.on("data", (chunk) => {
+    let settled = false;
+    const done = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      fn(value);
+    };
+    const onData = (chunk) => {
       total += chunk.length;
       if (total > maxBytes) {
         const err = new Error("请求体过大");
         err.statusCode = 413;
-        reject(err);
-        req.destroy();
+        err.code = "payload_too_large";
+        // 暂停读取但先不销毁套接字，好让调用方返回完整的 413 JSON。
+        try { req.pause(); } catch {}
+        done(reject, err);
         return;
       }
       chunks.push(chunk);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
+    };
+    const onEnd = () => done(resolve, Buffer.concat(chunks));
+    const onError = (err) => done(reject, err);
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
   });
 }
 
