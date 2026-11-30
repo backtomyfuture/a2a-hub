@@ -11,6 +11,8 @@ import {
   formatRelativeTime,
   renderAttachmentsBar,
   showToast,
+  agentsInOnlineCount,
+  onlineFractionLabel,
   sortAgentsForDisplay,
   sortDevicesForDisplay,
   stateLabel,
@@ -220,10 +222,17 @@ function renderTaskFeed(tasks, agentMap, emptyText) {
   `;
 }
 
+function renderPresenceLoad(onlineCount, activeCount) {
+  if (!activeCount) return "";
+  return `<span class="mono">${onlineCount}/${activeCount}</span>
+    <span class="muted" style="font-size:11px">在线</span>`;
+}
+
 function renderNodeCapacityPanel(devices, allAgents) {
   const agents = sortAgentsForDisplay(allAgents);
   const cloudAgents = agents.filter((a) => a.kind !== "device-worker");
-  const cloudOnline = cloudAgents.filter((a) => a.online && a.enabled).length;
+  const cloudActive = agentsInOnlineCount(cloudAgents);
+  const cloudOnline = cloudActive.filter((a) => a.online).length;
   const sortedDevices = sortDevicesForDisplay(devices);
 
   return `
@@ -239,10 +248,13 @@ function renderNodeCapacityPanel(devices, allAgents) {
               ${sortedDevices
                 .map((d) => {
                   const devWorkers = agents.filter((a) => a.kind === "device-worker" && a.device_id === d.id);
-                  const devOnline = devWorkers.filter((a) => a.online && a.enabled).length;
-                  const used = Number(d.active_count || 0);
-                  const cap = Math.max(Number(d.max_concurrent || 1), 1);
-                  const pct = Math.min(100, Math.round((used / cap) * 100));
+                  const devActive = agentsInOnlineCount(devWorkers, { deviceEnabled: d.enabled !== false });
+                  const devOnline = devActive.filter((a) => a.online).length;
+                  const devPaused = onlineFractionLabel(devWorkers, { deviceEnabled: d.enabled !== false }) === "已暂停";
+                  const devSub = [
+                    devActive.length ? `${devActive.length} 个` : devPaused ? "已暂停" : "",
+                    formatRelativeTime(d.last_seen_at),
+                  ].filter(Boolean).join(" · ");
                   return `
                     <div class="host-row" data-focus-device="${escapeHtml(d.id)}">
                       ${deviceAvatar(d, { size: "lg", status: deviceStatusOf(d) })}
@@ -252,18 +264,15 @@ function renderNodeCapacityPanel(devices, allAgents) {
                           ${d.is_local ? `<span class="tag-subtle">本机</span>` : ""}
                         </div>
                         <div class="host-sub">
-                          <span class="host-workers">${devWorkers
+                          <span class="host-workers">${devActive
                             .slice(0, 5)
                             .map((w) => agentAvatar(w, { size: "xs", title: w.name }))
                             .join("")}</span>
-                          <span>在线 ${devOnline}/${devWorkers.length} · ${formatRelativeTime(d.last_seen_at)}</span>
+                          <span>${devSub}</span>
                         </div>
                       </div>
-                      <div class="host-load" title="同时运行槽位 ${used}/${cap}">
-                        <span class="mono">${used}/${cap}</span>
-                        <div class="mini-meter">
-                          <div class="mini-meter-fill ${pct >= 80 ? "is-warn" : used > 0 ? "is-busy" : ""}" style="width:${pct}%"></div>
-                        </div>
+                      <div class="host-load">
+                        ${renderPresenceLoad(devOnline, devActive.length)}
                       </div>
                     </div>
                   `;
@@ -276,16 +285,15 @@ function renderNodeCapacityPanel(devices, allAgents) {
                       <div class="host-main">
                         <strong class="truncate host-name">云端 / 独立 Agent</strong>
                         <div class="host-sub">
-                          <span class="host-workers">${cloudAgents
+                          <span class="host-workers">${cloudActive
                             .slice(0, 5)
                             .map((a) => agentAvatar(a, { size: "xs", title: a.name }))
                             .join("")}</span>
-                          <span>${cloudAgents.length} 个</span>
+                          <span>${cloudActive.length ? `${cloudActive.length} 个` : "已暂停"}</span>
                         </div>
                       </div>
                       <div class="host-load">
-                        <span class="mono">${cloudOnline}/${cloudAgents.length}</span>
-                        <span class="muted" style="font-size:11px">在线</span>
+                        ${renderPresenceLoad(cloudOnline, cloudActive.length)}
                       </div>
                     </div>`
                   : ""
@@ -369,16 +377,40 @@ export function renderHomeView(container, refreshFn) {
   const done24h = tasks.filter((t) => t.state === "completed" && Number(t.updated_at || t.created_at || 0) >= cutoff24h).length;
   const fail24h = failedTasks.filter((t) => Number(t.updated_at || t.created_at || 0) >= cutoff24h).length;
 
-  const onlineDevices = devices.filter((d) => d.online).length;
-  const offlineEnabledDevices = devices.filter((d) => d.enabled !== false && !d.online);
-  const onlineAgents = agents.filter((a) => a.online && a.enabled).length;
+  const pausedDeviceIds = new Set(devices.filter((d) => d.enabled === false).map((d) => d.id));
+  const countableDevices = devices.filter((d) => d.enabled !== false);
+  const onlineDevices = countableDevices.filter((d) => d.online).length;
+  const offlineEnabledDevices = countableDevices.filter((d) => !d.online);
+  const countableAgents = agentsInOnlineCount(agents, { pausedDeviceIds });
+  const onlineAgents = countableAgents.filter((a) => a.online).length;
+  const deviceKpi =
+    devices.length > 0 && countableDevices.length === 0
+      ? "已暂停"
+      : `${onlineDevices}/${countableDevices.length} <span class="kpi-num-unit">台电脑在线</span>`;
+  const agentKpi = agents.length > 0 && countableAgents.length === 0 ? "已暂停" : `${onlineAgents}/${countableAgents.length}`;
   const activeSlots = devices.reduce((sum, d) => sum + Number(d.active_count || 0), 0);
   const totalSlots = devices.filter((d) => d.enabled !== false).reduce((sum, d) => sum + Number(d.max_concurrent || 0), 0);
 
   const abnormalSchedules = schedules.filter(isAbnormalSchedule);
   const abnormalCount = abnormalSchedules.length;
-  const healthyCount = schedules.filter((sch) => sch.health === "healthy" || sch.health === "running").length;
   const runningSchCount = schedules.filter((sch) => sch.health === "running").length;
+  const pausedSchCount = schedules.filter((sch) => sch.health === "paused").length;
+  const idleSchCount = schedules.filter((sch) => sch.health === "idle").length;
+  const scheduleQuietNotes = [
+    runningSchCount ? `${runningSchCount} 运行中` : "",
+    pausedSchCount ? `${pausedSchCount} 已暂停` : "",
+    idleSchCount ? `${idleSchCount} 待运行` : "",
+  ].filter(Boolean);
+  const scheduleKpiNum = abnormalCount
+    ? `${abnormalCount} <span class="kpi-num-unit">异常</span>`
+    : `${schedules.length} <span class="kpi-num-unit">项</span>`;
+  const scheduleKpiMeta = !schedules.length
+    ? "暂未设置"
+    : abnormalCount
+      ? `共 ${schedules.length} 项`
+      : scheduleQuietNotes.length
+        ? scheduleQuietNotes.join(" · ")
+        : "全部正常";
 
   const runningTasks = tasks.filter((t) => t.state === "working" || t.state === "submitted");
   const recentFailed = failedTasks.filter((t) => Number(t.updated_at || 0) >= cutoff24h);
@@ -424,8 +456,8 @@ export function renderHomeView(container, refreshFn) {
           <span class="kpi-label-text">${uiIcon("cpu", 13)} 设备与 Agent</span>
           <span class="status-dot ${onlineDevices || onlineAgents ? "is-ok" : "is-idle"}"></span>
         </div>
-        <div class="kpi-num">${onlineDevices}/${devices.length} <span class="kpi-num-unit">台电脑在线</span></div>
-        <div class="kpi-meta">Agent ${onlineAgents}/${agents.length} · 同时执行 ${activeSlots}/${totalSlots}</div>
+        <div class="kpi-num">${deviceKpi}</div>
+        <div class="kpi-meta">Agent ${agentKpi} · 同时执行 ${activeSlots}/${totalSlots}</div>
       </div>
 
       <div class="kpi-cell" id="kpi-schedules">
@@ -433,20 +465,8 @@ export function renderHomeView(container, refreshFn) {
           <span class="kpi-label-text">${uiIcon("clock", 13)} 定时任务</span>
           <span class="status-dot ${abnormalCount ? "is-fail" : schedules.length ? "is-ok" : "is-idle"}"></span>
         </div>
-        <div class="kpi-num ${abnormalCount ? "is-alert" : ""}">
-          ${abnormalCount ? `${abnormalCount} <span class="kpi-num-unit">异常</span>` : `${healthyCount}/${schedules.length}`}
-        </div>
-        <div class="kpi-meta">
-          ${
-            abnormalCount
-              ? `共 ${schedules.length} 项定时任务`
-              : runningSchCount
-                ? `${runningSchCount} 运行中`
-                : schedules.length
-                  ? "全部正常"
-                  : "暂未设置"
-          }
-        </div>
+        <div class="kpi-num ${abnormalCount ? "is-alert" : ""}">${scheduleKpiNum}</div>
+        <div class="kpi-meta">${scheduleKpiMeta}</div>
       </div>
     </section>
 

@@ -499,3 +499,23 @@ export function sortDevicesForDisplay(devices = []) {
     return byName(a, b);
   });
 }
+
+// 在线 X/Y 只统计还在用的。整机暂停，或这个 Agent 自己暂停，分子分母都不进。
+export function agentsInOnlineCount(agents, { deviceEnabled = true, pausedDeviceIds = null } = {}) {
+  if (deviceEnabled === false) return [];
+  return (agents || []).filter((agent) => {
+    if (!agent || agent.enabled === false) return false;
+    if (pausedDeviceIds && agent.device_id && pausedDeviceIds.has(agent.device_id)) return false;
+    return true;
+  });
+}
+
+// 没有可统计的在用 Agent 时：名单里本来有人，说明都暂停了；一张空名单不要写成已暂停。
+export function onlineFractionLabel(agents, options = {}) {
+  const list = agents || [];
+  const active = agentsInOnlineCount(list, options);
+  if (options.deviceEnabled === false || (list.length > 0 && active.length === 0)) return "已暂停";
+  if (!active.length) return "";
+  const online = active.filter((agent) => agent.online).length;
+  return `在线 ${online}/${active.length}`;
+}

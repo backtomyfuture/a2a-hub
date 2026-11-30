@@ -974,22 +974,6 @@ button.run-bar:hover { transform: scaleY(1.18); opacity: 0.9; }
 }
 .host-row:last-child { border-bottom: none; }
 .host-row:hover { background: var(--surface-2); }
-.mini-meter {
-  width: 56px;
-  height: 4px;
-  border-radius: 999px;
-  background: var(--surface-2);
-  overflow: hidden;
-  flex-shrink: 0;
-}
-.mini-meter-fill {
-  height: 100%;
-  border-radius: 999px;
-  background: var(--success);
-  transition: width 0.2s ease;
-}
-.mini-meter-fill.is-busy { background: var(--primary); }
-.mini-meter-fill.is-warn { background: var(--warning); }
 
 .schedule-mini-row {
   padding: 10px 16px;

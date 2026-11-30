@@ -4,7 +4,7 @@ import { resetAddModalState } from "../components/add-modal.js";
 import { resetAddWorkerModalState } from "../components/add-worker-modal.js";
 import { deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
 import { setState, store } from "../state.js";
-import { copyText, escapeHtml, formatRelativeTime, showToast, sortAgentsForDisplay, sortDevicesForDisplay } from "../utils.js";
+import { copyText, escapeHtml, formatRelativeTime, onlineFractionLabel, showToast, sortAgentsForDisplay, sortDevicesForDisplay } from "../utils.js";
 
 function agentIsPaused(agent, pausedDeviceIds) {
   return agent.enabled === false || pausedDeviceIds.has(agent.device_id);
@@ -60,7 +60,7 @@ function deviceEmptyNote(allDevWorkers, filterId) {
 
 function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, options) {
   const { isCollapsed, isFocused, isFiltered, hasQuery, filterId } = options;
-  const onlineCount = allDevWorkers.filter((w) => w.online && w.enabled).length;
+  const onlineLabel = onlineFractionLabel(allDevWorkers, { deviceEnabled: d.enabled !== false });
   const capBadge = (d.active_count || 0) > 0
     ? `<span class="pill pill-primary">处理中 ${d.active_count}/${d.max_concurrent}</span>`
     : `<span class="pill">同时最多 ${d.max_concurrent} 个</span>`;
@@ -82,7 +82,7 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
               <strong class="device-name">${escapeHtml(d.name || d.id)}</strong>
               ${d.is_local ? `<span class="pill pill-primary">这台电脑</span>` : ""}
               <span class="muted mono">${escapeHtml(d.id)}</span>
-              <span class="pill">在线 ${onlineCount}/${allDevWorkers.length}</span>
+              ${onlineLabel ? `<span class="pill">${escapeHtml(onlineLabel)}</span>` : ""}
               ${capBadge}
               ${
                 (hasQuery || isFiltered) && matchedWorkers.length !== allDevWorkers.length

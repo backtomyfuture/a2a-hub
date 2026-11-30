@@ -1218,7 +1218,9 @@ test("target validation, edge period shrink safety, per-schedule window query, i
 
     const homeContainer = makeRichMockContainer();
     renderHomeView(homeContainer, async () => {});
-    assert.ok(homeContainer.innerHTML.includes("2/2"), "home 定时健康数应包含 healthy 与 running（2/2）");
+    assert.ok(homeContainer.innerHTML.includes('2 <span class="kpi-num-unit">项</span>'), "没有异常时首页定时显示总项数，running 也算在里面");
+    assert.ok(homeContainer.innerHTML.includes("1 运行中"));
+    assert.equal(homeContainer.innerHTML.includes("1/2"), false, "running 不应让定时总数看起来少了一项");
     assert.equal(homeContainer.innerHTML.includes("待首报"), false, "仅 noop 打卡（有 last_tick_at）不应显示待首报");
     assert.ok(homeContainer.innerHTML.includes("30秒前") || homeContainer.innerHTML.includes("刚刚"));
   } finally {
