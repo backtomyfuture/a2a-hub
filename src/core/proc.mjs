@@ -350,6 +350,7 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
       reject(e);
       return;
     }
+    try { opts?.onSpawn?.(p); } catch { /* 记下 pid 失败不能挡住任务 */ }
     const outCap = createBoundedCapture();
     const errCap = createBoundedCapture();
     let settled = false;
