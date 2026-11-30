@@ -57,39 +57,63 @@ function maybeReexecWithProxy() {
 
 maybeReexecWithProxy();
 
-function helpText() {
-  return `a2a-hub v${DAEMON_VERSION} — 个人多 Agent 编排中台 CLI
-
-用法:
-  ah up [--listen 0.0.0.0:8787] [--no-device] [--service] [--skip-skill] [--config <dir>]
-      一键初始化并在本机启动独立中台 Hub（含 Web 控制台 + SQLite + 可选本机 CLI 并发执行池）
-  ah join <http://[token@]host:port> [--device <name>] [--service] [--config <dir>]
+const HELP_COMMANDS = {
+  up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--service] [--skip-skill] [--config <dir>]
+      一键初始化并在本机启动独立中台 Hub（含 Web 控制台 + SQLite + 可选本机 CLI 并发执行池）`,
+  join: `  ah join <http://[token@]host:port> [--device <name>] [--service] [--config <dir>]
       将当前电脑作为设备节点接入已有 Hub，自动发现本地 Claude/Codex/OpenCode 等 CLI
   ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
-      将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）
-  ah setup [--mode hub|device|agent] [--config <dir>]
-      运行配置向导
-  ah daemon [--config <dir>]
-      按 config.json 启动守护进程（Hub / Device / Agent）
-  ah expose [tailscale | cf <url> | status | off] [--auto-token] [--config <dir>]
-      公网 HTTPS 一键暴露与 Cloudflare Bot 拦截探针
-  ah service [--remove | --ensure | --system | --user] [--config <dir>]
-      安装、检查或卸载开机自启后台服务
-  ah doctor [--config <dir>]
-      只读自检配置、权限、本地 CLI 与 Hub 连通性
-  ah agents [list | pause <id> | resume <id>]
-  ah workers <list | scan | add | remove> [...]
-      管理本机 workers.json 可执行 Worker 列表（查看、增量扫描新 CLI、新增、移除）
-  ah task <create | relay | list | show | reply | cancel | retry | resolve | delete> [...]
-  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
-      查看协作模板、发起横纵多步协作、确认卡点或打回修改（别名 ah flow）
-  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list>
-  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>
-  ah present [list | approve <id> | deny <id> | reply <id> <text>]
-  ah inbox <check | list | pop | show | claim | complete | done | fail | ask | auth | updates> [...]
-  ah mcp [--hub <url>] [--token <tok>] [--agent <id>] [--role leader|worker]
-      启动本机 Stdio MCP 服务（供 Gemini CLI / Claude Desktop / Cursor 等客户端免弹窗挂载）
-  ah update [--check] [--skip-skill]
+      将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）`,
+  setup: `  ah setup [--mode hub|device|agent] [--config <dir>]
+      运行配置向导`,
+  daemon: `  ah daemon [--config <dir>]
+      按 config.json 启动守护进程（Hub / Device / Agent）`,
+  expose: `  ah expose [tailscale | cf <url> | status | off] [--auto-token] [--config <dir>]
+      公网 HTTPS 一键暴露与 Cloudflare Bot 拦截探针`,
+  service: `  ah service [--remove | --ensure | --system | --user] [--config <dir>]
+      安装、检查或卸载开机自启后台服务`,
+  doctor: `  ah doctor [--config <dir>]
+      只读自检配置、权限、本地 CLI 与 Hub 连通性`,
+  agents: `  ah agents [list | pause <id> | resume <id>]`,
+  workers: `  ah workers <list | scan | add | remove> [...]
+      管理本机 workers.json 可执行 Worker 列表（查看、增量扫描新 CLI、新增、移除）`,
+  task: `  ah task <create | relay | list | show | reply | cancel | retry | resolve | delete> [...]`,
+  workflow: `  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
+      查看协作模板、发起横纵多步协作、确认卡点或打回修改（别名 ah flow）`,
+  schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list>`,
+  file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
+  present: `  ah present [list | approve <id> | deny <id> | reply <id> <text>]`,
+  inbox: `  ah inbox <check | list | pop | show | claim | complete | done | fail | ask | auth | updates> [...]`,
+  mcp: `  ah mcp [--hub <url>] [--token <tok>] [--agent <id>] [--role leader|worker]
+      启动本机 Stdio MCP 服务（供 Gemini CLI / Claude Desktop / Cursor 等客户端免弹窗挂载）`,
+  update: `  ah update [--check] [--skip-skill]`,
+};
+
+const DAILY_HELP_KEYS = ["up", "join", "update", "doctor", "service"];
+
+const HELP_GROUPS = [
+  { title: "日常运维", keys: ["up", "join", "update", "doctor", "service", "setup", "daemon", "expose"] },
+  { title: "任务与协作", keys: ["task", "workflow", "present", "inbox", "agents", "workers"] },
+  { title: "定时与文件", keys: ["schedule", "file"] },
+  { title: "底层协议与接入", keys: ["mcp"] },
+];
+
+function helpText({ all = false } = {}) {
+  const header = `a2a-hub v${DAEMON_VERSION} — 个人多 Agent 编排中台 CLI
+
+用法:`;
+  if (!all) {
+    return `${header}
+${DAILY_HELP_KEYS.map((key) => HELP_COMMANDS[key]).join("\n")}
+
+查看全部 17 个命令（含任务、协作流、定时、文件与底层 MCP/协议命令），请运行 \`ah --help --all\`。
+`;
+  }
+  const groups = HELP_GROUPS.map(
+    (group) => `\n${group.title}:\n${group.keys.map((key) => HELP_COMMANDS[key]).join("\n")}`
+  ).join("\n");
+  return `${header}
+${groups}
 `;
 }
 
@@ -186,7 +210,7 @@ async function main() {
     return 0;
   }
   if (!cmd || flags.help || flags.h || cmd === "help") {
-    console.log(helpText());
+    console.log(helpText({ all: Boolean(flags.all) }));
     return 0;
   }
 

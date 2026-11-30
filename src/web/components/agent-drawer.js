@@ -11,7 +11,7 @@ import {
   stateLabel,
   stateTone,
 } from "../utils.js";
-import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
+import { bindAgentOnboardingEvents, getPreferredMcpTab, renderAgentOnboardingSection } from "./onboarding-box.js";
 
 // 长轮询刷新时只更新状态区文字，避免重建整个抽屉导致表单草稿、焦点与滚动位置丢失
 export function refreshAgentDrawerStatus(root) {
@@ -303,6 +303,7 @@ export function renderAgentDrawer(root, refreshFn) {
         mcpOnboarding,
         connectMode: drawerConnectMode,
         mcpTab: drawerMcpTab,
+        platform: agent.platform || "",
         showTokenBanner: true,
         compact: true,
       })}
@@ -313,6 +314,7 @@ export function renderAgentDrawer(root, refreshFn) {
       mcpOnboarding,
       connectMode: drawerConnectMode,
       mcpTab: drawerMcpTab,
+      platform: agent.platform || "",
       onChange: ({ connectMode, mcpTab }) => {
         drawerConnectMode = connectMode;
         drawerMcpTab = mcpTab;
@@ -326,6 +328,7 @@ export function renderAgentDrawer(root, refreshFn) {
     try {
       const r = await api.agentOnboarding(agent.id);
       drawerConnectMode = r.mcp_onboarding?.preferred_connect || "http";
+      drawerMcpTab = getPreferredMcpTab(r.mcp_onboarding, agent.platform);
       renderPromptBox(r.onboarding_prompt, "", r.mcp_onboarding || null);
     } catch (err) {
       showToast(err.message, true);
@@ -337,6 +340,7 @@ export function renderAgentDrawer(root, refreshFn) {
     try {
       const r = await api.rotateAgentToken(agent.id);
       drawerConnectMode = r.mcp_onboarding?.preferred_connect || "http";
+      drawerMcpTab = getPreferredMcpTab(r.mcp_onboarding, agent.platform);
       renderPromptBox(r.onboarding_prompt, r.token, r.mcp_onboarding || null);
       showToast("已生成新 Token 并更新接入提示词");
       await refreshFn();

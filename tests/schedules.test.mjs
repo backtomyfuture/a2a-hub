@@ -711,6 +711,12 @@ test("Web Console schedules view: no */6 preset, preset switch keeps draft, edit
   renderSchedulesView(hubContainer, async () => {});
   const htmlBeforePresetChange = hubContainer.innerHTML;
   assert.ok(htmlBeforePresetChange.includes('id="sch-cron-expr-input"'));
+  assert.ok(htmlBeforePresetChange.includes("高级调度选项（含外部打卡模式）"), "新建中台定时应包含高级调度折叠块");
+  assert.ok(htmlBeforePresetChange.includes('name="grace_sec"') && htmlBeforePresetChange.includes('name="misfire_policy"') && htmlBeforePresetChange.includes('name="overlap_policy"'));
+  assert.ok(htmlBeforePresetChange.includes('name="timezone"'));
+  assert.ok(htmlBeforePresetChange.includes('name="name"'), "名称应出现在默认表单中");
+  assert.equal(htmlBeforePresetChange.includes("<details class=\"adv-details\" open>"), false, "新建中台定时的高级选项默认应折叠");
+  assert.ok(htmlBeforePresetChange.includes('data-driver-switch="edge"'), "运行模式切换仍应可用来进入外部打卡");
 
   // 模拟用户先在 DOM 中改了草稿标记，切换预设后 innerHTML 引用未被重置，且 cron 输入框值同步更新
   hubContainer.innerHTML += "<!-- user-draft-alive -->";
@@ -730,6 +736,9 @@ test("Web Console schedules view: no */6 preset, preset switch keeps draft, edit
   renderSchedulesView(edgeContainer, async () => {});
   const edgeHtml = edgeContainer.innerHTML;
   assert.ok(edgeHtml.includes('id="edge-readonly-period"'), "编辑外部条目时应渲染只读周期展示");
+  assert.ok(edgeHtml.includes("<details class=\"adv-details\" open>"), "编辑已有外部打卡任务时应自动展开高级调度选项");
+  assert.ok(edgeHtml.includes("高级调度选项（含外部打卡模式）"));
+  assert.ok(edgeHtml.includes('name="triggerable"'));
   assert.equal(edgeHtml.includes('id="edge-every-select"'), false, "编辑外部条目时不得渲染周期下拉框");
   assert.equal(edgeHtml.includes("<script>alert(1)</script>"), false, "任务名必须转义防 XSS");
   assert.equal(edgeHtml.includes("<svg onload=alert(2)>"), false, "摘要必须转义防 XSS");

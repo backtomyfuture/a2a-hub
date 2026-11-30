@@ -298,6 +298,30 @@ test("Web Console UI & Templates: 主题变量切换规则、控件可读文字�
   const obHttpIdx = onboardingBoxSrc.indexOf('data-onboarding-connect="http"');
   const obMcpIdx = onboardingBoxSrc.indexOf('data-onboarding-connect="mcp"');
   assert.ok(obHttpIdx > 0 && obMcpIdx > obHttpIdx, "共享接入面板应将 HTTP 提示词选项卡排在 MCP 之前");
+  assert.ok(onboardingBoxSrc.includes("其他客户端接入方式"), "MCP 接入区应把非推荐客户端接法收入折叠块");
+  assert.ok(onboardingBoxSrc.includes("data-claude-mcp-warning"), "MCP 接入区必须保留桌面 Claude Code 独立 Leader / 禁用机主 Token 与裸跑 ah mcp 的提醒");
+  assert.ok(onboardingBoxSrc.includes("getPreferredMcpTab"), "应按平台给出唯一推荐 MCP 接法");
+  assert.ok(
+    addModalSrc.includes("高级连接设置（已按模板自动填好）") &&
+      addModalSrc.includes("details class=\"adv-details\""),
+    "添加 Agent 表单应将底层连接参数收入高级折叠块"
+  );
+  const roleIdx = addModalSrc.indexOf('select name="role"');
+  const detailsIdx = addModalSrc.indexOf("高级连接设置（已按模板自动填好）");
+  const transportIdx = addModalSrc.indexOf('select name="transport"');
+  const webhookIdx = addModalSrc.indexOf('id="agent-webhook-fields"');
+  const detailsEndIdx = addModalSrc.indexOf("</details>", detailsIdx);
+  assert.ok(detailsIdx > 0 && roleIdx > detailsIdx && roleIdx < detailsEndIdx, "角色选择应位于高级连接设置折叠块内");
+  assert.ok(transportIdx > detailsIdx && transportIdx < detailsEndIdx, "传输方式应位于高级连接设置折叠块内");
+  assert.ok(webhookIdx > detailsIdx && webhookIdx < detailsEndIdx, "Webhook 地址/密钥应位于高级连接设置折叠块内");
+  assert.ok(addModalSrc.includes('input type="text" name="name"'), "添加 Agent 默认视图仍应保留名称字段");
+  assert.ok(addModalSrc.includes('textarea name="summary"'), "添加 Agent 默认视图仍应保留用途描述");
+
+  const schedulesSrc = fs.readFileSync(path.resolve("src", "web", "views", "schedules.js"), "utf8");
+  assert.ok(schedulesSrc.includes("高级调度选项（含外部打卡模式）"), "定时表单高级选项应使用统一折叠标题");
+  assert.ok(schedulesSrc.includes('name="grace_sec"') && schedulesSrc.includes('name="misfire_policy"') && schedulesSrc.includes('name="overlap_policy"'), "高级调度选项应包含宽限期、错过补偿与并发策略");
+  assert.ok(schedulesSrc.includes('name="timezone"') && schedulesSrc.includes('name="triggerable"'), "时区与手动触发开关应保持可编辑");
+  assert.ok(schedulesSrc.includes("renderDriverSwitch"), "运行模式切换应收入高级调度选项，而不是默认首屏");
 
   // 验证 Muse (VM 保活)、WorkBuddy (新沙箱)、豆包、千问、灵光/Manus/Kimi、Grok Bot 与通用三模式的实测专属提示词
   const musePrompt = buildAgentOnboardingPrompt({
