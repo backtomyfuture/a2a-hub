@@ -1,0 +1,279 @@
+// SQLite 建表 DDL、索引与版本迁移。
+// 表结构（12 张）保持不变；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
+
+export const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+  id                TEXT PRIMARY KEY,
+  name              TEXT NOT NULL,
+  platform          TEXT NOT NULL DEFAULT '',
+  os_info           TEXT NOT NULL DEFAULT '',
+  transport         TEXT NOT NULL DEFAULT 'longpoll',
+  poll_interval_min INTEGER NOT NULL DEFAULT 5,
+  max_concurrent    INTEGER NOT NULL DEFAULT 4,
+  summary           TEXT NOT NULL DEFAULT '',
+  note              TEXT NOT NULL DEFAULT '',
+  token_hash        TEXT,
+  token_prefix      TEXT NOT NULL DEFAULT '',
+  enabled           INTEGER NOT NULL DEFAULT 1,
+  last_seen_at      INTEGER,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+  id                TEXT PRIMARY KEY,
+  kind              TEXT NOT NULL,
+  device_id         TEXT REFERENCES devices(id) ON DELETE CASCADE,
+  worker_key        TEXT NOT NULL DEFAULT '',
+  name              TEXT NOT NULL,
+  role              TEXT NOT NULL DEFAULT 'worker',
+  platform          TEXT NOT NULL DEFAULT 'generic',
+  summary           TEXT NOT NULL DEFAULT '',
+  note              TEXT NOT NULL DEFAULT '',
+  skills_json       TEXT NOT NULL DEFAULT '[]',
+  tools_json        TEXT NOT NULL DEFAULT '[]',
+  models_json       TEXT NOT NULL DEFAULT '[]',
+  default_model     TEXT NOT NULL DEFAULT '',
+  approval_policy   TEXT NOT NULL DEFAULT 'never',
+  transport         TEXT NOT NULL DEFAULT 'poll',
+  poll_interval_min INTEGER NOT NULL DEFAULT 5,
+  webhook_url       TEXT NOT NULL DEFAULT '',
+  webhook_secret    TEXT NOT NULL DEFAULT '',
+  webhook_header    TEXT NOT NULL DEFAULT 'X-A2A-Signature',
+  token_hash        TEXT,
+  token_prefix      TEXT NOT NULL DEFAULT '',
+  scopes_json       TEXT NOT NULL DEFAULT '[]',
+  metadata_json     TEXT NOT NULL DEFAULT '{}',
+  enabled           INTEGER NOT NULL DEFAULT 1,
+  last_seen_at      INTEGER,
+  active_task_id    TEXT,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id                TEXT PRIMARY KEY,
+  context_id        TEXT NOT NULL,
+  parent_task_id    TEXT,
+  run_id            TEXT,
+  step_index        INTEGER,
+  from_node         TEXT NOT NULL,
+  to_agent_id       TEXT NOT NULL,
+  title             TEXT NOT NULL DEFAULT '',
+  input_text        TEXT NOT NULL DEFAULT '',
+  params_json       TEXT NOT NULL DEFAULT '{}',
+  attachments_json  TEXT NOT NULL DEFAULT '[]',
+  model             TEXT NOT NULL DEFAULT '',
+  state             TEXT NOT NULL,
+  priority          INTEGER NOT NULL DEFAULT 5,
+  source            TEXT NOT NULL DEFAULT 'direct',
+  schedule_id       TEXT,
+  progress_json     TEXT NOT NULL DEFAULT '{}',
+  receipt_json      TEXT,
+  error_message     TEXT,
+  retry_count       INTEGER NOT NULL DEFAULT 0,
+  max_retries       INTEGER NOT NULL DEFAULT 2,
+  timeout_sec       INTEGER NOT NULL DEFAULT 600,
+  claimed_by        TEXT,
+  claimed_at        INTEGER,
+  lease_until       INTEGER,
+  leader_notified   INTEGER NOT NULL DEFAULT 0,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  completed_at      INTEGER,
+  resolved_at       INTEGER,
+  changed_seq       INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS playbooks (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  icon        TEXT NOT NULL DEFAULT '',
+  category    TEXT NOT NULL DEFAULT 'general',
+  description TEXT NOT NULL DEFAULT '',
+  builtin     INTEGER NOT NULL DEFAULT 0,
+  steps_json  TEXT NOT NULL DEFAULT '[]',
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+  id                 TEXT PRIMARY KEY,
+  context_id         TEXT NOT NULL,
+  playbook_id        TEXT,
+  playbook_name      TEXT NOT NULL DEFAULT '',
+  from_node          TEXT NOT NULL DEFAULT 'owner',
+  title              TEXT NOT NULL DEFAULT '',
+  goal_text          TEXT NOT NULL DEFAULT '',
+  attachments_json   TEXT NOT NULL DEFAULT '[]',
+  status             TEXT NOT NULL DEFAULT 'running',
+  current_step_index INTEGER NOT NULL DEFAULT 0,
+  steps_json         TEXT NOT NULL DEFAULT '[]',
+  step_states_json   TEXT NOT NULL DEFAULT '[]',
+  final_summary      TEXT NOT NULL DEFAULT '',
+  error_message      TEXT,
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL,
+  completed_at       INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  context_id        TEXT NOT NULL,
+  from_node         TEXT NOT NULL,
+  kind              TEXT NOT NULL,
+  body              TEXT NOT NULL DEFAULT '',
+  data_json         TEXT NOT NULL DEFAULT '{}',
+  attachments_json  TEXT NOT NULL DEFAULT '[]',
+  signature         TEXT,
+  created_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS schedules (
+  id                  TEXT NOT NULL,
+  agent_id            TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  name                TEXT NOT NULL,
+  driver              TEXT NOT NULL DEFAULT 'edge',
+  cron_expr           TEXT NOT NULL DEFAULT '',
+  interval_min        INTEGER NOT NULL DEFAULT 60,
+  timezone            TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+  grace_sec           INTEGER,
+  summary             TEXT NOT NULL DEFAULT '',
+  task_template_json  TEXT NOT NULL DEFAULT '{}',
+  context_mode        TEXT NOT NULL DEFAULT 'per_run',
+  pinned_context_id   TEXT,
+  overlap_policy      TEXT NOT NULL DEFAULT 'skip',
+  misfire_policy      TEXT NOT NULL DEFAULT 'fire_once',
+  triggerable         INTEGER NOT NULL DEFAULT 0,
+  next_run_at         INTEGER,
+  last_tick_at        INTEGER,
+  last_run_at         INTEGER,
+  last_duration_ms    INTEGER,
+  last_outcome        TEXT,
+  last_task_id        TEXT,
+  alerted_missed_at   INTEGER,
+  recent_ticks_json   TEXT NOT NULL DEFAULT '[]',
+  enabled             INTEGER NOT NULL DEFAULT 1,
+  created_at          INTEGER,
+  updated_at          INTEGER,
+  PRIMARY KEY (agent_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS idempotency (
+  scope             TEXT NOT NULL,
+  token_key         TEXT NOT NULL,
+  result_json       TEXT NOT NULL,
+  created_at        INTEGER NOT NULL,
+  PRIMARY KEY (scope, token_key)
+);
+
+CREATE TABLE IF NOT EXISTS watermarks (
+  actor_id          TEXT PRIMARY KEY,
+  last_seq          INTEGER NOT NULL DEFAULT 0,
+  updated_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS files (
+  id                TEXT PRIMARY KEY,
+  name              TEXT NOT NULL,
+  mime              TEXT NOT NULL,
+  size              INTEGER NOT NULL,
+  sha256            TEXT NOT NULL,
+  owner_node        TEXT NOT NULL DEFAULT '',
+  task_id           TEXT,
+  created_at        INTEGER NOT NULL,
+  expires_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS file_links (
+  file_id           TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  context_id        TEXT NOT NULL,
+  message_id        INTEGER,
+  created_at        INTEGER NOT NULL,
+  PRIMARY KEY (file_id, task_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_devices_token ON devices(token_hash);
+CREATE INDEX IF NOT EXISTS idx_agents_device ON agents(device_id);
+CREATE INDEX IF NOT EXISTS idx_agents_token ON agents(token_hash);
+CREATE INDEX IF NOT EXISTS idx_tasks_to_state ON tasks(to_agent_id, state, priority DESC, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_tasks_context ON tasks(context_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_tasks_from_seq ON tasks(from_node, changed_seq);
+CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, lease_until);
+CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, id ASC);
+CREATE INDEX IF NOT EXISTS idx_messages_ctx ON messages(context_id, id ASC);
+CREATE INDEX IF NOT EXISTS idx_files_expires ON files(expires_at);
+CREATE INDEX IF NOT EXISTS idx_files_task ON files(task_id);
+CREATE INDEX IF NOT EXISTS idx_file_links_file ON file_links(file_id);
+CREATE INDEX IF NOT EXISTS idx_file_links_task ON file_links(task_id);
+CREATE INDEX IF NOT EXISTS idx_file_links_context ON file_links(context_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_schedule ON tasks(to_agent_id, schedule_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_context ON workflow_runs(context_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status, updated_at DESC);
+`;
+
+export const SCHEDULE_MIGRATION_COLUMNS = [
+  ["driver", "TEXT NOT NULL DEFAULT 'edge'"],
+  ["timezone", "TEXT NOT NULL DEFAULT 'Asia/Shanghai'"],
+  ["grace_sec", "INTEGER"],
+  ["task_template_json", "TEXT NOT NULL DEFAULT '{}'"],
+  ["context_mode", "TEXT NOT NULL DEFAULT 'per_run'"],
+  ["pinned_context_id", "TEXT"],
+  ["overlap_policy", "TEXT NOT NULL DEFAULT 'skip'"],
+  ["misfire_policy", "TEXT NOT NULL DEFAULT 'fire_once'"],
+  ["triggerable", "INTEGER NOT NULL DEFAULT 0"],
+  ["next_run_at", "INTEGER"],
+  ["last_tick_at", "INTEGER"],
+  ["last_duration_ms", "INTEGER"],
+  ["last_outcome", "TEXT"],
+  ["alerted_missed_at", "INTEGER"],
+  ["recent_ticks_json", "TEXT NOT NULL DEFAULT '[]'"],
+  ["created_at", "INTEGER"],
+  ["updated_at", "INTEGER"],
+];
+
+export function applyTaskMigrations(db) {
+  const cols = new Set(
+    db.prepare("PRAGMA table_info(tasks)").all().map((c) => String(c.name))
+  );
+  if (!cols.has("resolved_at")) {
+    const now = Date.now();
+    const cutoff24h = now - 24 * 3600 * 1000;
+    db.exec("ALTER TABLE tasks ADD COLUMN resolved_at INTEGER");
+    // 老库首次升级平滑回填：24 小时以前的陈年历史失败自动标为已处理，
+    // 避免升级后线程页挂满旧红标，同时保留近 24 小时内的故障以便机主处置。
+    db.prepare(`
+      UPDATE tasks
+      SET resolved_at = ?
+      WHERE state IN ('failed', 'rejected') AND resolved_at IS NULL AND updated_at < ?
+    `).run(now, cutoff24h);
+  }
+  if (!cols.has("run_id")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN run_id TEXT");
+  }
+  if (!cols.has("step_index")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN step_index INTEGER");
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, step_index, created_at ASC)");
+}
+
+export function applyScheduleMigrations(db) {
+  const cols = new Set(
+    db.prepare("PRAGMA table_info(schedules)").all().map((c) => String(c.name))
+  );
+  for (const [colName, colDef] of SCHEDULE_MIGRATION_COLUMNS) {
+    if (!cols.has(colName)) {
+      db.exec(`ALTER TABLE schedules ADD COLUMN ${colName} ${colDef}`);
+    }
+  }
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_schedules_driver_next ON schedules(driver, enabled, next_run_at)"
+  );
+}

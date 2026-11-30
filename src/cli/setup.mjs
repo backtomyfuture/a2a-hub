@@ -136,14 +136,17 @@ export async function runHubSetup({
   const skills = installLocalSkills(resolveSkillsForHost({ mode: "hub" }), { skip: skipSkill });
 
   io.log(`✓ Hub 初始化完成（配置目录: ${configDir}）`);
-  io.log(`  监听地址: ${addr.listen}  （控制台: ${addr.url}/?token=${encodeURIComponent(finalToken || "")}）`);
+  io.log(`  监听地址: ${addr.listen}  （控制台: ${addr.url}/）`);
   if (effectiveNoDevice) {
     io.log("  本机设备执行池: 已禁用 (--no-device / AH_NO_DEVICE=1)");
   } else {
     const discoveredSummary = workers.length ? `: ${workers.map((w) => w.key).join(", ")}` : "";
     io.log(`  本机设备 ID: ${resolvedDeviceId}（已发现 ${workers.length} 个本地 CLI Agent${discoveredSummary}）`);
   }
-  if (finalToken) io.log(`  机主 Token（已写入 0600 app.env）: ${finalToken}`);
+  if (finalToken) {
+    io.log(`  机主 Token（已写入 0600 app.env，请勿把长期口令写进网址或书签）: ${finalToken}`);
+    io.log("  启动后会打印一次性本机登录链接；也可在控制台登录页输入机主 Token。");
+  }
   if (skills.length) io.log(`  已安装控制端 Skill: ${skills.join(", ")}`);
 
   return { configDir, config: nextCfg, token: finalToken, workers };

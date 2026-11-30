@@ -5,7 +5,7 @@
 import { actorCanAccessFile } from "../server/auth.mjs";
 import { randomId, serializeMessage, serializeTask } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
-import { controlKeysIn, clampTimeoutSec, MAX_RETRIES, STALE_MIN } from "./config.mjs";
+import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN } from "./config.mjs";
 import { signDecision } from "./approval-sign.mjs";
 
 export const A2A_STATES = new Set([
@@ -46,7 +46,7 @@ function makeError(message, statusCode = 400, code = "bad_request") {
 }
 
 export class TaskService {
-  constructor(store, { approvalPrivateKey = null, defaultLeaseSec = 300, workflowHook = null } = {}) {
+  constructor(store, { approvalPrivateKey = null, defaultLeaseSec = DEFAULT_TASK_LEASE_SEC, workflowHook = null } = {}) {
     this.store = store;
     this.approvalPrivateKey = approvalPrivateKey;
     this.defaultLeaseSec = defaultLeaseSec;
@@ -395,7 +395,7 @@ export class TaskService {
 
   _claimRow(row, { claimant, leaseSec }) {
     const now = Date.now();
-    const safeLease = Math.min(Math.max(Number(leaseSec || this.defaultLeaseSec), 30), 3600);
+    const safeLease = Math.min(Math.max(Number(leaseSec || this.defaultLeaseSec), MIN_TASK_LEASE_SEC), MAX_TASK_LEASE_SEC);
     const leaseUntil = now + safeLease * 1000;
     const seq = this.store.nextSeq();
 
@@ -457,7 +457,7 @@ export class TaskService {
         throw makeError(`任务状态为 ${task.state}，仅 working 支持心跳续约`, 409, "invalid_state");
       }
       const now = Date.now();
-      const safeLease = Math.min(Math.max(Number(leaseSec || this.defaultLeaseSec), 30), 3600);
+      const safeLease = Math.min(Math.max(Number(leaseSec || this.defaultLeaseSec), MIN_TASK_LEASE_SEC), MAX_TASK_LEASE_SEC);
       const leaseUntil = now + safeLease * 1000;
       const mergedProgress = { ...(task.progress || {}), ...(progress && typeof progress === "object" ? progress : {}), updated_at: now };
 

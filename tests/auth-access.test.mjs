@@ -19,7 +19,7 @@ async function startTestServer(ownerToken = "owner_secret_token") {
   const taskService = new TaskService(store, { approvalPrivateKey: privateKey });
   store.setChangeHook((ev) => broker.publish(ev));
 
-  const { server } = startHubHttpServer({
+  const { server, issueLoopbackLoginCode } = startHubHttpServer({
     configDir: dir,
     store,
     taskService,
@@ -38,6 +38,7 @@ async function startTestServer(ownerToken = "owner_secret_token") {
     baseUrl,
     store,
     taskService,
+    issueLoopbackLoginCode,
     async close() {
       await new Promise((resolve) => {
         server.close(resolve);
@@ -251,6 +252,77 @@ test("File Auth Matrix: 扇出多节点自动授权下载、回执与回复附�
       headers: { Authorization: `Bearer ${bystander.token}` },
     });
     assert.equal(bystanderDlOut.status, 403);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("Auth: 本机一次性登录码仅回环可兑换一次，过期与非回环拒绝", async () => {
+  const {
+    createLoopbackLoginIssuer,
+    isLoopbackRequest,
+  } = await import("../src/server/loopback-login.mjs");
+
+  const loopbackReq = { socket: { remoteAddress: "127.0.0.1" } };
+  const v6Req = { socket: { remoteAddress: "::1" } };
+  const mappedReq = { socket: { remoteAddress: "::ffff:127.0.0.1" } };
+  const remoteReq = { socket: { remoteAddress: "203.0.113.10" } };
+  const spoofedReq = {
+    socket: { remoteAddress: "203.0.113.10" },
+    headers: { "x-forwarded-for": "127.0.0.1" },
+  };
+
+  assert.equal(isLoopbackRequest(loopbackReq), true);
+  assert.equal(isLoopbackRequest(v6Req), true);
+  assert.equal(isLoopbackRequest(mappedReq), true);
+  assert.equal(isLoopbackRequest(remoteReq), false);
+  assert.equal(isLoopbackRequest(spoofedReq), false, "不得因 X-Forwarded-For 把远端当成回环");
+
+  const issuer = createLoopbackLoginIssuer({ ttlMs: 60_000 });
+  const issued = issuer.issue(1_000);
+  assert.ok(issued.code.startsWith("ah_login_"));
+  assert.equal(issuer.consume(issued.code, loopbackReq, 1_000).ok, true);
+  const reused = issuer.consume(issued.code, loopbackReq, 1_001);
+  assert.equal(reused.ok, false);
+  assert.equal(reused.reason, "invalid");
+
+  const expIssuer = createLoopbackLoginIssuer({ ttlMs: 5_000 });
+  const expired = expIssuer.issue(10_000);
+  const expiredRes = expIssuer.consume(expired.code, loopbackReq, 15_001);
+  assert.equal(expiredRes.ok, false);
+  assert.equal(expiredRes.reason, "expired");
+
+  const remoteIssuer = createLoopbackLoginIssuer({ ttlMs: 60_000 });
+  const remoteCode = remoteIssuer.issue(1_000);
+  const remoteRes = remoteIssuer.consume(remoteCode.code, remoteReq, 1_000);
+  assert.equal(remoteRes.ok, false);
+  assert.equal(remoteRes.reason, "not_loopback");
+  assert.equal(remoteIssuer.consume(remoteCode.code, loopbackReq, 1_000).ok, true, "远端误用不得核销该码");
+
+  const srv = await startTestServer("owner_login_tok");
+  try {
+    const issuedHttp = srv.issueLoopbackLoginCode();
+    const exchange = await fetch(`${srv.baseUrl}/?login=${encodeURIComponent(issuedHttp.code)}`, { redirect: "manual" });
+    assert.equal(exchange.status, 302);
+    assert.equal(exchange.headers.get("location"), "/");
+    const cookie = exchange.headers.get("set-cookie") || "";
+    assert.ok(cookie.includes("HttpOnly"));
+    assert.ok(cookie.includes("SameSite=Lax"));
+    const cookiePair = cookie.split(";")[0];
+    const authed = await fetch(`${srv.baseUrl}/api/v1/state`, { headers: { Cookie: cookiePair } });
+    assert.equal(authed.status, 200);
+
+    const reuse = await fetch(`${srv.baseUrl}/?login=${encodeURIComponent(issuedHttp.code)}`, { redirect: "manual" });
+    assert.equal(reuse.status, 200, "第二次使用应落到登录页而不是再种会话");
+    const reuseCookie = reuse.headers.get("set-cookie") || "";
+    assert.equal(/ah_session=[^;]+/.test(reuseCookie) && !reuseCookie.includes("Max-Age=0"), false);
+
+    const unauth = await fetch(`${srv.baseUrl}/api/v1/state`);
+    assert.equal(unauth.status, 401);
+
+    // 既有 ?token= 兑换路径保持兼容，远程鉴权强度不降级
+    const legacy = await fetch(`${srv.baseUrl}/?token=owner_login_tok`, { redirect: "manual" });
+    assert.equal(legacy.status, 302);
   } finally {
     await srv.close();
   }

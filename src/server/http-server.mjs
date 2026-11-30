@@ -39,6 +39,10 @@ import { handleDeviceRoutes } from "./routes/devices.mjs";
 import { handleAgentRoutes } from "./routes/agents.mjs";
 import { handleTaskRoutes } from "./routes/tasks.mjs";
 import { handleFileRoutes } from "./routes/files.mjs";
+import {
+  LOOPBACK_LOGIN_QUERY,
+  createLoopbackLoginIssuer,
+} from "./loopback-login.mjs";
 
 export function startHubHttpServer({
   configDir,
@@ -61,6 +65,7 @@ export function startHubHttpServer({
 } = {}) {
   const getOwnerToken = () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
   const loggedDeprecatedKit = new Set();
+  const loopbackLogin = createLoopbackLoginIssuer();
   const getHubUrl = () => {
     if (typeof hubUrlResolver === "function") return String(hubUrlResolver() || "");
     const addr = server.address();
@@ -244,10 +249,26 @@ export function startHubHttpServer({
       const url = new URL(req.url || "/", "http://127.0.0.1");
       const pathname = url.pathname;
 
-      // 根路径携带 ?token= 时核验机主 Token 并种入 HttpOnly 会话 Cookie，302 剥离 URL 敏感参数。
+      // 本机一次性登录码（?login=）或兼容旧的 ?token= 机主口令：核验后种入 HttpOnly 会话 Cookie，302 到干净的 /。
       if ((req.method || "GET") === "GET" && pathname === "/") {
+        const loginCode = url.searchParams.get(LOOPBACK_LOGIN_QUERY);
         const qToken = url.searchParams.get("token");
         const curOwnerToken = getOwnerToken();
+        if (loginCode && curOwnerToken) {
+          const consumed = loopbackLogin.consume(loginCode, req);
+          if (consumed.ok) {
+            const cookieVal = createSessionCookieValue(curOwnerToken, approvalPrivateKey);
+            res.writeHead(302, {
+              Location: "/",
+              "Set-Cookie": buildSetSessionCookieHeader(req, cookieVal),
+              "Cache-Control": "no-store",
+            });
+            res.end();
+            return;
+          }
+          // 失败时不种 Cookie，落到登录页；不向远端泄露码的具体失败原因。
+          return serveStaticFile(res, WEB_ROOT, "index.html");
+        }
         if (qToken && curOwnerToken && timingSafeEqualStr(qToken, curOwnerToken)) {
           const cookieVal = createSessionCookieValue(curOwnerToken, approvalPrivateKey);
           res.writeHead(302, {
@@ -291,5 +312,5 @@ export function startHubHttpServer({
   server.requestTimeout = 90_000;
   server.keepAliveTimeout = 65_000;
 
-  return { server, listen, enrichStateSnapshot };
+  return { server, listen, enrichStateSnapshot, issueLoopbackLoginCode: loopbackLogin.issue };
 }

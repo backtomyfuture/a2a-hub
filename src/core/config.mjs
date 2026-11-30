@@ -11,10 +11,25 @@ export const MAX_RETRIES = 2;
 export const DEFAULT_TIMEOUT_SEC = 600;
 export const MAX_TIMEOUT_SEC = 3600;
 export const HEARTBEAT_MIN_SEC = 90;
-// 任务存活心跳跟节点在线心跳分开。30 秒续一次，租约只盖住 4 个间隔（120 秒）。
-// 守护进程被 ah update 拆掉后，Hub 大约 2 分钟内可以重派，不用干等整段任务超时。
+// 任务租约有两套互补语义，数字刻意保持不变，以免破坏既有测试与客户端约定：
+//
+// 1) 守护进程存活租约：心跳 TASK_HEARTBEAT_SEC（30s）× TASK_LEASE_HEARTBEATS（4）= 120s。
+//    DeviceDaemon / AgentDaemon 认领与心跳使用 taskLivenessLeaseSec()。
+//    进程被 ah update 拆掉后，Hub 大约 2 分钟内可以重派，不用干等整段任务超时。
+//
+// 2) 接口默认租约：DEFAULT_TASK_LEASE_SEC = 300。
+//    调用方未传 lease_sec 时，TaskService 与 HTTP 客户端使用 5 分钟。
+//    这是给手动 / 脚本调用的宽松默认，与守护进程的短租约分开。
+//
+// 3) 无租约兜底：只有 lease_until 为空的 working 任务，才用 STALE_MIN（20 分钟）
+//    按 updated_at 判定过期回收。已签发租约的任务一律按 lease_until 到期回收。
+//
+// 单次租约被夹在 [MIN_TASK_LEASE_SEC, MAX_TASK_LEASE_SEC] 之间。
 export const TASK_HEARTBEAT_SEC = 30;
 export const TASK_LEASE_HEARTBEATS = 4;
+export const DEFAULT_TASK_LEASE_SEC = 300;
+export const MIN_TASK_LEASE_SEC = 30;
+export const MAX_TASK_LEASE_SEC = 3600;
 
 export function taskHeartbeatIntervalMs(sec = TASK_HEARTBEAT_SEC) {
   const n = Number(sec);
