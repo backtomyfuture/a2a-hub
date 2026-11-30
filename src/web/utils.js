@@ -84,6 +84,19 @@ export function stateTone(state) {
   return "";
 }
 
+// 同一套本机工具在每台电脑上名字相同（都叫 Grok CLI）。有电脑时带上电脑名；云端 Agent 没有电脑，只留名字。
+export function agentDisplayName(agent, fallback = "") {
+  if (!agent || typeof agent !== "object") return String(fallback || "");
+  const name = String(agent.name || fallback || agent.id || "").trim();
+  const deviceName = String(agent.device_name || "").trim();
+  const deviceId = String(agent.device_id || "").trim();
+  const onComputer = agent.kind === "device-worker" || Boolean(deviceName) || Boolean(deviceId);
+  if (!onComputer) return name;
+  const device = deviceName || deviceId;
+  if (!device) return name;
+  return `${device} · ${name}`;
+}
+
 export function agentSourceLabel(agent) {
   if (agent.kind === "device-worker") {
     return `${agent.device_name || agent.device_id || "电脑"} · 本机工具`;
@@ -101,7 +114,10 @@ export function actorDisplayName(nodeId, agentMap = null) {
   if (raw === "hub-approval-timeout") return "审批超时处理";
   if (agentMap && typeof agentMap.get === "function") {
     const ag = agentMap.get(raw);
-    if (ag?.name) return ag.name;
+    if (ag) {
+      const label = agentDisplayName(ag, raw);
+      if (label) return label;
+    }
   }
   return raw;
 }

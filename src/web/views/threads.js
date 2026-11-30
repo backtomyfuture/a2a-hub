@@ -5,6 +5,7 @@ import { renderMarkdown } from "../markdown.js";
 import { setState, store } from "../state.js";
 import {
   actorDisplayName,
+  agentDisplayName,
   attachmentUniqueKey,
   bindAttachmentPreview,
   bindMarkdownCopy,
@@ -110,6 +111,11 @@ const THREAD_FILTERS = [
   { id: "failed", label: "有失败", match: (th) => threadUnresolvedFailCount(th) > 0 || th.workflow?.status === "paused_error" },
 ];
 
+function agentNameFromMap(agentMap, id) {
+  const ag = agentMap.get(id);
+  return ag ? agentDisplayName(ag, id) : id;
+}
+
 function threadMatchesSearch(th, q, agentName) {
   if (!q) return true;
   const hay = [th.title, th.context_id, th.from_node, th.workflow?.playbook_name, ...(th.agents || []).map(agentName)].join(" ").toLowerCase();
@@ -172,7 +178,7 @@ export function renderThreadsView(container, refreshFn) {
 
   const agentMap = new Map((s.agents || []).map((a) => [a.id, a]));
   const enabledAgents = sortAgentsForDisplay((s.agents || []).filter((a) => a.enabled));
-  const agentName = (id) => agentMap.get(id)?.name || id;
+  const agentName = (id) => agentNameFromMap(agentMap, id);
   const filterId = THREAD_FILTERS.some((f) => f.id === store.threadFilter) ? store.threadFilter : "all";
   const byFilter = threads.filter(THREAD_FILTERS.find((f) => f.id === filterId).match);
 
@@ -432,7 +438,7 @@ function renderRelayInlineBox(t, enabledAgents) {
           <label class="step-agent-pill">
             <input type="checkbox" name="relay_to" value="${escapeHtml(ag.id)}" />
             ${agentAvatar(ag, { size: "xs" })}
-            <span>${escapeHtml(ag.name)}</span>
+            <span>${escapeHtml(agentDisplayName(ag, ag.id))}</span>
           </label>
         `
           )
@@ -446,7 +452,7 @@ function renderRelayInlineBox(t, enabledAgents) {
             ${enabledAgents
               .map(
                 (a) =>
-                  `<option value="${escapeHtml(a.id)}">自动交给「${escapeHtml(a.name)}」汇总${a.role === "leader" ? "（总管）" : ""}</option>`
+                  `<option value="${escapeHtml(a.id)}">自动交给「${escapeHtml(agentDisplayName(a, a.id))}」汇总${a.role === "leader" ? "（总管）" : ""}</option>`
               )
               .join("")}
           </select>
@@ -478,7 +484,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = []) {
         <div class="thread-detail-meta">
           <span class="avatar-stack">${detail.agents
             .slice(0, 6)
-            .map((id) => agentAvatar(agentMap.get(id) || { id }, { size: "xs", title: agentMap.get(id)?.name || id }))
+            .map((id) => agentAvatar(agentMap.get(id) || { id }, { size: "xs", title: agentNameFromMap(agentMap, id) }))
             .join("")}</span>
           <span>共 ${total} 项执行 · 完成 ${doneCount}</span>
           <span>发起人：${escapeHtml(actorDisplayName(detail.from_node, agentMap))}</span>
@@ -530,7 +536,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = []) {
               ${pillHtml}
               ${stepLabel}
               <strong>${escapeHtml(t.title)}</strong>
-              <span class="thread-task-target">${uiIcon("arrow-right", 12)}${agentAvatar(agentMap.get(t.to_agent_id) || { id: t.to_agent_id }, { size: "xs" })}<span>${escapeHtml(agentMap.get(t.to_agent_id)?.name || t.to_agent_id)}</span></span>
+              <span class="thread-task-target" title="${escapeHtml(agentNameFromMap(agentMap, t.to_agent_id))}">${uiIcon("arrow-right", 12)}${agentAvatar(agentMap.get(t.to_agent_id) || { id: t.to_agent_id }, { size: "xs" })}<span>${escapeHtml(agentNameFromMap(agentMap, t.to_agent_id))}</span></span>
               ${t.model ? `<span class="chip chip-model">${escapeHtml(t.model)}</span>` : ""}
               ${taskAttCount ? `<span class="attachment-tag">📎 ${taskAttCount}</span>` : ""}
             </div>
