@@ -33,22 +33,44 @@ function acceptsGzip(res) {
 }
 
 function deferSocketCloseUntilRequestDrained(res) {
-  // Connection: close 会让 Node 在响应写完后 destroySoon。若此时套接字里还有
-  // 未读的超限正文，Linux 会以 TCP RST 收场，客户端 fetch 就会变成 "fetch failed"。
-  // 先保持套接字，丢弃残留字节后再关掉，这样 413 JSON 能完整送到对端。
+  // Connection: close 会让 Node 在 writeHead 时把 res._last 置为 true，响应写完即
+  // destroySoon。若此时套接字里还有未读的超限正文，macOS/Linux 会以 TCP RST 收场，
+  // 客户端 fetch 就会变成 "fetch failed" / ECONNRESET。
+  // 先清除 _last 并保持套接字，丢弃残留字节后再关掉（带短超时兜底），确保 413 JSON 完整送达。
   const req = res.req;
   const socket = res.socket;
   if (!req || !socket || req.readableEnded) return;
   res.shouldKeepAlive = true;
+  res._last = false;
   let closed = false;
+  let timer = null;
+  const detach = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    req.off("end", close);
+    req.off("aborted", close);
+    req.off("error", close);
+    socket.off("close", cleanup);
+  };
   const close = () => {
     if (closed) return;
     closed = true;
+    detach();
     try { socket.end(); } catch {}
   };
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    detach();
+  };
+  timer = setTimeout(close, 2000);
+  if (typeof timer.unref === "function") timer.unref();
   req.once("end", close);
   req.once("aborted", close);
   req.once("error", close);
+  socket.once("close", cleanup);
   try { req.resume(); } catch {}
 }
 
