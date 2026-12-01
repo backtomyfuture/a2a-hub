@@ -3,6 +3,7 @@
 import { DAEMON_VERSION } from "../config.mjs";
 import { MCP_PROTOCOL_VERSION, getMcpToolsForRole } from "./tools.mjs";
 import { executeMcpTool } from "./handlers.mjs";
+import { presentMcpToolResult } from "./output-guard.mjs";
 
 async function handleSingleRpc(msg, ctx) {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
@@ -84,7 +85,8 @@ async function handleSingleRpc(msg, ctx) {
       };
     }
     try {
-      const result = await executeMcpTool(toolName, msg.params?.arguments || {}, ctx);
+      const result = await (ctx.executeMcpTool || executeMcpTool)(toolName, msg.params?.arguments || {}, ctx);
+      const presented = presentMcpToolResult(toolName, result, { logger: ctx.logger });
       return {
         jsonrpc: "2.0",
         id: msg.id ?? null,
@@ -92,11 +94,11 @@ async function handleSingleRpc(msg, ctx) {
           content: [
             {
               type: "text",
-              text: JSON.stringify(result, null, 2),
+              text: JSON.stringify(presented.structuredContent, null, 2),
             },
           ],
-          structuredContent: result,
-          isError: false,
+          structuredContent: presented.structuredContent,
+          isError: presented.isError,
         },
       };
     } catch (err) {

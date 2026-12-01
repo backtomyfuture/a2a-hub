@@ -1,6 +1,9 @@
 // 声明式 MCP 工具注册表：schema 与角色访问策略在同一份清单里，
 // tools/list 的可见顺序和 tools/call 的准入都从这里派生，避免新增工具漏鉴权。
 
+import { MCP_OUTPUT_SCHEMAS } from "./output-schemas.mjs";
+
+
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 export const MAX_MCP_WAIT_SEC = 25;
 
@@ -792,6 +795,14 @@ export const MCP_TOOL_REGISTRY = [
   ...WORKER_TOOLS.map((tool) => ({ access: "worker", tool })),
   ...FILE_TOOLS.map((tool) => ({ access: "any", tool })),
 ];
+
+for (const entry of MCP_TOOL_REGISTRY) {
+  const schema = MCP_OUTPUT_SCHEMAS[entry.tool.name];
+  if (!schema) {
+    throw new Error(`MCP 工具 ${entry.tool.name} 缺少 outputSchema，请在 src/core/mcp/output-schemas.mjs 补齐`);
+  }
+  entry.tool.outputSchema = schema;
+}
 
 export function getMcpToolsForRole(role = "all") {
   const raw = String(role || "all").toLowerCase();
