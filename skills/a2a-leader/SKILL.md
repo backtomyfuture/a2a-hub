@@ -9,7 +9,7 @@ description: "云端/独立调度者（Leader Agent）接入 a2a-hub v2.0 编排
 - 所有接口（除 `/api/v1/health` 与 `/.well-known/agent.json`）须携带：
   `Authorization: Bearer <AGENT_TOKEN>`
   `Accept: application/json`
-- **多端总管不要共用水位**。电脑端 Claude Code 请单独建一个总管 Agent，使用它自己的 `ah_ag_` Token 接入。不要用机主 Owner Token，也不要无参数直接跑 `ah mcp`（会默认读取 Owner Token，从而和 Muse 或其他总管共用水位）。回复、取消和 `ack` 只作用于自己派出的任务。
+- **多端不要共用水位**。若只是让 Claude Code 等编码助手指挥中台，请到控制台「设置 → 允许外部助手指挥中台」签发独立的 `ah_ctl_` 控制端凭证，不必先建一个总管。不要用机主 Owner Token，也不要无参数直接跑 `ah mcp`（会默认读取 Owner Token，从而共用水位）。只有需要 7×24 在线的常驻总管，才创建 Leader 并使用它自己的 `ah_ag_` Token。回复、取消和 `ack` 只作用于自己派出的任务。
 
 ## 1. 上线登记与刷新名片
 ```http

@@ -31,8 +31,9 @@
 - **认证与控制台状态**：
   - `GET /api/v1/auth/session`, `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`
   - `GET /api/v1/state` (`owner`)
-  - `GET /api/v1/status/brief`（`owner` 或 `leader`：一句话全局健康简报、全量状态计数、阻塞/异常摘要）
+  - `GET /api/v1/status/brief`（`owner`、`leader` 或控制端 `controller`：一句话全局健康简报、全量状态计数、阻塞/异常摘要；助手在线分母不含控制端凭证）
   - `GET /api/v1/poll?since=<seq>&timeout=<sec<=40>` (`owner`)
+  - 控制出口凭证（仅 `owner`）：`GET|POST /api/v1/admin/controllers`，`POST /api/v1/admin/controllers/:id/rotate`，`POST /api/v1/admin/controllers/:id/revoke`。签发 `ah_ctl_` 控制端 Token，不写入 `agents` 表；权限对齐 Leader 控制面，可管理并打卡自己的 `edge` 定时条目，不能审批、不能改 `driver=hub` 调度，也不能冒充其他发起方。签发接口不接受自选 id。MCP 入口 `/api/v1/mcp` 接受该 Token（Bearer 或过渡期 `?token=`）；`DELETE` 结束该控制端会话。HTTP 在场仅在合法 MCP 请求后续租（3 分钟），JSON-RPC 协议错误不续；stdio 随进程进出，收到 SIGINT/SIGTERM 时也会 DELETE 离场。轮换 Token 会清掉旧会话。推荐在控制台「设置 → 允许外部助手指挥中台」签发，不必先创建 Leader。机主 Token 过渡期仍可连 MCP，但不推荐（会共用水位 `actor_id=owner`）。
 - **电脑宿主设备**：
   - `POST|GET /api/v1/devices`, `PATCH|DELETE /api/v1/devices/:id`, `POST /api/v1/devices/:id/rotate-token` (`owner`)
   - `POST /api/v1/devices/:id/sync`, `GET /api/v1/devices/:id/poll` (`device` 仅限自身或 `owner`)
@@ -43,18 +44,19 @@
   - `GET /api/v1/agents/:id/updates?since=<seq>&ack=<seq>&new=1&full=1&include_working=1`（`leader` 仅限自身或 `owner`；默认过滤纯 `submitted`/`working` 噪音并精简 `input_text` 与重复回执正文，保留单份回执、可重试回退及 `threads_summary`；传 `ack=<seq>` 先确认再拉取且不预推进本次新水位，实现至少投递一次；未传 `ack` 时为兼容存量客户端保持 `new=1`/`advance` 推进约定；`full=1` 返回全量任务）
 - **定时调度与状态报备（`schedules`）**：
   - `GET /api/v1/schedules` (`owner`)
-  - `POST /api/v1/schedules/:sid/runs`（`agent` 自动绑定自身身份，或 `owner` 指定 `agent_id`；默认返回精简 JSON，传 `full=1` 返回完整详情）
-  - `GET /api/v1/agents/:id/schedules`（`agent` 仅限自身或 `owner`）
-  - `POST /api/v1/agents/:id/schedules/:sid/runs`（`agent` 仅限自身或 `owner`；默认返回精简 JSON，传 `full=1` 返回完整详情）
-  - `PUT|DELETE /api/v1/agents/:id/schedules/:sid`（`driver='hub'` 严格限 `owner`；`driver='edge'` 限 `owner` 或该 `agent` 本身）
+  - `POST /api/v1/schedules/:sid/runs`（`agent` / `controller` 自动绑定自身身份，或 `owner` 指定 `agent_id`；默认返回精简 JSON，传 `full=1` 返回完整详情）
+  - `GET /api/v1/agents/:id/schedules`（`agent` / `controller` 仅限自身或 `owner`）
+  - `POST /api/v1/agents/:id/schedules/:sid/runs`（`agent` / `controller` 仅限自身或 `owner`；默认返回精简 JSON，传 `full=1` 返回完整详情）
+  - `PUT|DELETE /api/v1/agents/:id/schedules/:sid`（`driver='hub'` 严格限 `owner`；`driver='edge'` 限 `owner` 或该 `agent` / `controller` 本身）
   - `POST /api/v1/agents/:id/schedules/:sid/trigger`（严格限 `owner`，且仅对 `driver='hub'` 或 `triggerable=true` 的条目开放）
   - `POST /api/v1/agents/:id/schedules/:sid/ack`（严格限 `owner`；`failing` 仅消红旧失败不动排期，`missed` 清除超时告警并顺延至下个周期窗口）
   - MCP 映射（仅 Leader / 机主可见，Worker 不可见，权限与上列 REST 一致）：`a2a_list_schedules`、`a2a_create_schedule`（upsert，暂停走 `enabled: false`）、`a2a_delete_schedule`、`a2a_run_schedule_now`（仅机主，对应 `.../trigger`）
 - **任务、线程、审批与文件**：
-  - `POST /api/v1/tasks`（支持单目标、`to: [...]` 并发扇出，或追加 `summarize_by` 启动并行+自动汇总协作，`owner` 或 `leader`）
-  - `POST /api/v1/tasks/:id/relay`（将已完成任务结果与经校验的附件直接接力交给下一位或多位 Agent，`owner` 或有权限的 `leader`）
+  - `POST /api/v1/tasks`（支持单目标、`to: [...]` 并发扇出，或追加 `summarize_by` 启动并行+自动汇总协作，`owner`、`leader` 或 `controller`；后两者 `from_node` 锁定为自身 id）
+  - `POST /api/v1/tasks/claim`（`controller` 不可认领工人任务）
+  - `POST /api/v1/tasks/:id/relay`（将已完成任务结果与经校验的附件直接接力交给下一位或多位 Agent，`owner`、有权限的 `leader` 或 `controller`）
   - `GET /api/v1/playbooks`、`POST|PUT|DELETE /api/v1/playbooks/*`（内置/自定义场景协作模板，`GET` 限 `owner`/`leader`，写删重置限 `owner`）
-  - `GET|POST /api/v1/workflows/runs`、`GET /api/v1/workflows/runs/:id`、`POST /api/v1/workflows/runs/:id/{confirm,send-back,retry,skip,cancel}`（多步协作流；其中 `confirm`/`send-back`/`retry`/`skip` **严格限 `owner`**，`cancel` 限 `owner` 或发起方 `leader`）
+  - `GET|POST /api/v1/workflows/runs`、`GET /api/v1/workflows/runs/:id`、`POST /api/v1/workflows/runs/:id/{confirm,send-back,retry,skip,cancel}`（多步协作流；其中 `confirm`/`send-back`/`retry`/`skip` **严格限 `owner`**，`cancel` 限 `owner` 或发起方 `leader` / `controller`；`leader` / `controller` 只能读、取消自己发起的流程，也不能把新流程挂到他人 `context_id`）
   - `POST /api/v1/tasks/claim`（Device 跨启用 Worker 批量认领下一条）
   - `POST /api/v1/tasks/resolve-all`（严格限 `owner`，支持可选 `context_id` / `since_ms` 精确范围，批量将未处理的失败/已拒绝任务标为已处理以消红）
   - `POST /api/v1/tasks/:id/{claim,heartbeat,complete,fail,ask,auth,reply,cancel}`

@@ -3,7 +3,7 @@ import { renderAddModal, resetAddModalState } from "./components/add-modal.js";
 import { renderAddWorkerModal } from "./components/add-worker-modal.js";
 import { refreshAgentDrawerStatus, renderAgentDrawer } from "./components/agent-drawer.js";
 import { renderDispatchModal, resetDispatchModalState } from "./components/dispatch-modal.js";
-import { renderSettingsDrawer } from "./components/settings-drawer.js";
+import { renderSettingsDrawer, resetSettingsCache } from "./components/settings-drawer.js";
 import { setState, store, subscribe } from "./state.js";
 import { uiIcon } from "./icons.js";
 import { showToast } from "./utils.js";
@@ -103,9 +103,11 @@ function renderAll() {
       ? `agent:${store.selectedAgentId}`
       : "";
   if (!nextDrawerKey) {
+    if (lastRenderedDrawerKey === "settings") resetSettingsCache();
     lastRenderedDrawerKey = "";
     drawerRoot.innerHTML = "";
   } else if (nextDrawerKey !== lastRenderedDrawerKey) {
+    if (lastRenderedDrawerKey === "settings") resetSettingsCache();
     lastRenderedDrawerKey = nextDrawerKey;
     if (store.showSettingsDrawer) renderSettingsDrawer(drawerRoot);
     else renderAgentDrawer(drawerRoot, refreshState);

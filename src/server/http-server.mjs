@@ -12,6 +12,11 @@ import {
   resolveMcpActorContext,
 } from "../core/mcp-server.mjs";
 import {
+  ControllerPresence,
+  readMcpSessionId,
+  readMcpTransportHint,
+} from "../core/controller-presence.mjs";
+import {
   buildSetSessionCookieHeader,
   checkSpoofedHeader,
   createSessionCookieValue,
@@ -33,6 +38,7 @@ import {
 } from "./routes/helpers.mjs";
 import { handlePublicAuthRoutes } from "./routes/public-auth.mjs";
 import { handleAuthAdminRoutes } from "./routes/auth-admin.mjs";
+import { handleControllerRoutes } from "./routes/controllers.mjs";
 import { handleWorkflowRoutes } from "./routes/workflows.mjs";
 import { handleScheduleRoutes } from "./routes/schedules.mjs";
 import { handleDeviceRoutes } from "./routes/devices.mjs";
@@ -43,6 +49,12 @@ import {
   LOOPBACK_LOGIN_QUERY,
   createLoopbackLoginIssuer,
 } from "./loopback-login.mjs";
+
+function isJsonRpcProtocolError(rpcRes) {
+  if (!rpcRes || typeof rpcRes !== "object" || Array.isArray(rpcRes)) return false;
+  const code = rpcRes.error?.code;
+  return code === -32700 || code === -32600 || code === -32601 || code === -32602;
+}
 
 export function startHubHttpServer({
   configDir,
@@ -62,8 +74,10 @@ export function startHubHttpServer({
   ownerToken = "",
   listen = "0.0.0.0:8787",
   hubUrlResolver = null,
+  controllerPresence = null,
 } = {}) {
   const getOwnerToken = () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
+  const presence = controllerPresence || new ControllerPresence();
   const loggedDeprecatedKit = new Set();
   const loopbackLogin = createLoopbackLoginIssuer();
   const getHubUrl = () => {
@@ -119,6 +133,7 @@ export function startHubHttpServer({
       enrichStateSnapshot,
       formatAgentsPublicList,
       loggedDeprecatedKit,
+      controllerPresence: presence,
     };
 
     if (await handlePublicAuthRoutes(ctxBase)) return;
@@ -148,6 +163,16 @@ export function startHubHttpServer({
         requestedAgentId,
         requestedRole,
       });
+      const touchControllerPresence = () => {
+        if (mcpCtx.actorKind !== "controller") return;
+        const controller = mcpCtx.controller || store.getController(mcpCtx.agentId);
+        presence.touch({
+          controllerId: mcpCtx.agentId,
+          name: controller?.name || "",
+          transport: readMcpTransportHint(req),
+          sessionId: readMcpSessionId(req),
+        });
+      };
 
       if (method === "GET") {
         const accept = String(req.headers.accept || "").toLowerCase();
@@ -163,6 +188,7 @@ export function startHubHttpServer({
           res.end();
           return;
         }
+        touchControllerPresence();
         return sendJson(res, 200, {
           ok: true,
           protocol: "mcp",
@@ -177,6 +203,13 @@ export function startHubHttpServer({
       }
 
       if (method === "DELETE") {
+        if (mcpCtx.actorKind === "controller") {
+          presence.end({
+            controllerId: mcpCtx.agentId,
+            sessionId: readMcpSessionId(req),
+            transport: readMcpTransportHint(req),
+          });
+        }
         return sendJson(res, 200, { ok: true });
       }
 
@@ -219,6 +252,10 @@ export function startHubHttpServer({
             formatAgentsPublicList,
             signal: ac.signal,
           });
+          // 只对合法 MCP 请求续租；顶层 JSON-RPC 协议错误与 401 / 解析失败一样不续。
+          if (!isJsonRpcProtocolError(rpcRes)) {
+            touchControllerPresence();
+          }
         } finally {
           req.off("close", onAbort);
         }
@@ -234,6 +271,7 @@ export function startHubHttpServer({
 
 
     if (await handleAuthAdminRoutes(ctx)) return;
+    if (await handleControllerRoutes(ctx)) return;
     if (await handleWorkflowRoutes(ctx)) return;
     if (await handleScheduleRoutes(ctx)) return;
     if (await handleDeviceRoutes(ctx)) return;
@@ -321,5 +359,5 @@ export function startHubHttpServer({
   server.requestTimeout = 90_000;
   server.keepAliveTimeout = 65_000;
 
-  return { server, listen, enrichStateSnapshot, issueLoopbackLoginCode: loopbackLogin.issue };
+  return { server, listen, enrichStateSnapshot, issueLoopbackLoginCode: loopbackLogin.issue, controllerPresence: presence };
 }

@@ -7,6 +7,7 @@ export {
   findTemplate,
   buildAgentMcpPrompt,
   buildAgentMcpOnboarding,
+  buildControllerMcpOnboarding,
   buildAgentOnboardingPrompt,
   buildDeviceJoinCommands,
   buildDeviceJoinCommand,

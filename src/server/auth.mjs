@@ -4,6 +4,7 @@
 // - open：Hub 未设置 AH_API_TOKEN 时的免密直连（同样视为 owner，若显式带错 Bearer 仍拒收 401）
 // - device：持电脑设备 Token（仅可同步自身 workers.json、长轮询并操作所属 worker 任务）
 // - agent：持独立 Agent Token（仅可读写自己身份与名下任务；仅 role=leader 允许派单与拉取 updates）
+// - controller：持控制出口 Token（ah_ctl_；权限对齐 Leader 控制面，不登记为 Agent，不能审批或改系统设置）
 
 import crypto from "node:crypto";
 import { hashToken } from "../store/db.mjs";
@@ -104,6 +105,15 @@ export function resolveRequestActor(req, { ownerToken = "", store, approvalPriva
         authenticated: true,
       };
     }
+    if (dbMatch?.actorType === "controller") {
+      return {
+        kind: "controller",
+        id: dbMatch.controller.id,
+        role: "controller",
+        controller: dbMatch.controller,
+        authenticated: true,
+      };
+    }
     return { kind: "anonymous", authenticated: false, invalidToken: true };
   }
 
@@ -134,11 +144,44 @@ export function deviceOwnsAgent(store, deviceId, agentId) {
   return Boolean(ag && ag.device_id === deviceId);
 }
 
+
+export function isLeaderLikeActor(actor) {
+  if (!actor) return false;
+  if (actor.kind === "owner") return true;
+  if (actor.kind === "controller") return true;
+  return actor.kind === "agent" && actor.role === "leader";
+}
+
+// Agent 与控制端必须以自身 id 行事，不能改写发起方。device 虽也是非机主，但没有派单身份。
+export function isSelfIdentifiedSender(actor) {
+  return actor?.kind === "agent" || actor?.kind === "controller";
+}
+
+// 解析派单 / 协作流的发起方。
+// agent / controller 锁定为 actor.id；若请求带了不同的 from_node 则抛 403。
+// owner 仍是 requestedFrom || "owner"。
+export function resolveSenderFromNode(actor, requestedFrom = "") {
+  const requested = String(requestedFrom || "").trim();
+  if (isSelfIdentifiedSender(actor)) {
+    if (requested && requested !== actor.id) {
+      const err = new Error(`禁止伪造任务发起方 (${requested})`);
+      err.statusCode = 403;
+      err.code = "impersonation_forbidden";
+      throw err;
+    }
+    return actor.id;
+  }
+  return requested || "owner";
+}
+
 export function actorCanSeeTask(actor, task, store) {
   if (!task) return false;
   if (actor.kind === "owner") return true;
   if (actor.kind === "agent") {
     return task.to_agent_id === actor.id || task.from_node === actor.id;
+  }
+  if (actor.kind === "controller") {
+    return task.from_node === actor.id;
   }
   if (actor.kind === "device") {
     return deviceOwnsAgent(store, actor.id, task.to_agent_id) || deviceOwnsAgent(store, actor.id, task.from_node);
@@ -153,6 +196,7 @@ export function actorCanReadTask(actor, task, store) {
   if (!actor || !task) return false;
   if (actor.kind === "owner") return true;
   if (actor.kind === "agent" && actor.role === "leader") return true;
+  if (actor.kind === "controller") return true;
   return actorCanSeeTask(actor, task, store);
 }
 
@@ -167,7 +211,7 @@ export function actorCanOperateTaskAsWorker(actor, task, store) {
 export function actorCanControlTaskAsSender(actor, task) {
   if (!task) return false;
   if (actor.kind === "owner") return true;
-  if (actor.kind === "agent") return task.from_node === actor.id;
+  if (actor.kind === "agent" || actor.kind === "controller") return task.from_node === actor.id;
   return false;
 }
 

@@ -51,11 +51,11 @@ $env:AH_HUB="1"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/ma
 
 执行完毕后终端会打印 Web 控制台地址。用浏览器打开即可。脚本默认注册用户级后台自启（macOS LaunchAgent / Linux systemd / Windows 计划任务）。若只想在前台调试，追加 `--no-service`（Windows 设 `$env:AH_NO_SERVICE="1"`）。
 
-### 2. 接入一个总管
+### 2. 让外部助手指挥中台，或接入一个常驻总管
 
-在控制台右上角点 **「接入 Agent / 电脑」**，为 Muse 或电脑端 Claude Code **单独建一个总管**，然后复制给出的推荐配置。
+若只是让 Claude Code、Cursor 等助手指挥中台：打开控制台 **「设置 → 允许外部助手指挥中台」**，签发一张控制端凭证（`ah_ctl_`），按页面上的 MCP 配置接入。不必先创建一个总管。请为每个地方签发独立凭证；不要用机主 Token，也不要无参数直接跑 `ah mcp`（默认会读机主 Token，从而共用水位）。
 
-> 桌面 Claude Code 必须使用它自己的 `ah_ag_` Token。不要用机主 Token，也不要无参数直接跑 `ah mcp`（默认会读机主 Token，从而和另一位总管共用水位）。
+若需要 7×24 在线、出现在助手名单里的常驻总管（例如 Muse），再到 **「接入 Agent / 电脑」** 创建 Leader，并使用它自己的 `ah_ag_` Token。
 
 ### 3. 说一句话派任务
 
@@ -144,8 +144,8 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 支持 MCP 的客户端有两种接法，工具按角色过滤（见下表）：
 
-- **Streamable HTTP 直连**：服务地址填 `https://<HUB_HOST>/api/v1/mcp`，并用 `Authorization: Bearer <AGENT_TOKEN>`（也兼容 `?token=`，供 Gemini / `http_json` 等旧客户端）。该地址只接受 JSON-RPC POST。`GET` 仅在 `Accept` 只要 `text/event-stream`（不含 `application/json`）时返回 `405`，避免 SSE 重连；`Accept` 含 `application/json`（含 `application/json, text/event-stream`）、纯 `application/json` 或空 `Accept` 时返回协议探测 JSON。Claude Code 请用 `--header "Authorization: Bearer <TOKEN>"`，并为电脑端单独建一个总管 Agent。
-- **本机 stdio**：在装有 `ah` 的电脑上配置命令 `ah mcp --hub <HUB_URL> --token <AGENT_TOKEN> --agent <节点ID> [--role leader|worker]`。不要无参数裸跑 `ah mcp`。
+- **推荐（指挥中台）**：在 **「设置 → 允许外部助手指挥中台」** 签发 `ah_ctl_` 控制端凭证。Streamable HTTP 地址填 `https://<HUB_HOST>/api/v1/mcp`，请求头用 `Authorization: Bearer <CONTROLLER_TOKEN>`（也兼容 `?token=`，但令牌更容易进入日志，仅供不支持自定义头的旧客户端）。Claude Code：`claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp" --header "Authorization: Bearer <CONTROLLER_TOKEN>"`。本机 stdio：`ah mcp --hub <HUB_URL> --token <CONTROLLER_TOKEN>`（不要加 `--agent`，也不会读取本机旧的 `agentId`）。该地址只接受 JSON-RPC POST。`GET` 仅在 `Accept` 只要 `text/event-stream`（不含 `application/json`）时返回 `405`，避免 SSE 重连；`Accept` 含 `application/json`（含 `application/json, text/event-stream`）、纯 `application/json` 或空 `Accept` 时返回协议探测 JSON。`DELETE /api/v1/mcp` 会结束该控制端会话，使其从「当前控制端」列表消失。
+- **工人或常驻总管**：仍可使用该 Agent 自己的 `ah_ag_` Token；stdio 可加 `--agent <节点ID> [--role leader|worker]`。不要无参数裸跑 `ah mcp`（默认会读机主 Token，多个客户端会共用水位）。过渡期仍允许用机主 Token 连接 MCP，但不推荐。
 
 Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 
@@ -153,7 +153,7 @@ Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 
 ## MCP 工具（24 个）
 
-工具清单随角色变化：总管（`role=leader`）看到注册、17 个总管工具和 3 个文件工具；执行员（`role=worker`）看到注册、3 个执行工具和 3 个文件工具；机主可以看到全部 24 个。电脑凭据不能调用总管工具。每个工具都带 `outputSchema`；服务端在 `tools/call` 出门前校验，不合规结果不会发给客户端。
+工具清单随角色变化：总管（`role=leader`）看到注册、17 个总管工具和 3 个文件工具；控制端（设置页签发的 `ah_ctl_` 凭证）看到 17 个总管工具和 3 个文件工具，不包含 `a2a_register`；执行员（`role=worker`）看到注册、3 个执行工具和 3 个文件工具；机主可以看到全部 24 个。电脑凭据不能调用总管工具。每个工具都带 `outputSchema`；服务端在 `tools/call` 出门前校验，不合规结果不会发给客户端。
 
 | 工具 | 谁能调用 | 作用 |
 | --- | --- | --- |
@@ -232,7 +232,7 @@ Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 
 ![A2A 八态任务生命周期](docs/images/lifecycle.svg)
 
-更完整的分层、12 张表与多 Leader 读/写边界见 [`docs/architecture.md`](docs/architecture.md)。
+更完整的分层、13 张表与多 Leader 读/写边界见 [`docs/architecture.md`](docs/architecture.md)。
 
 ---
 
@@ -292,7 +292,7 @@ Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 
 | 文档 | 内容 |
 | --- | --- |
-| [`docs/architecture.md`](docs/architecture.md) | 架构分层、12 张 SQLite 表、40s 长轮询与多 Leader 边界 |
+| [`docs/architecture.md`](docs/architecture.md) | 架构分层、13 张 SQLite 表、40s 长轮询与多 Leader 边界 |
 | [`docs/ecosystem.md`](docs/ecosystem.md) | 26 种本机 CLI 与 12 套云端 / 桌面模板完整清单 |
 | [`docs/community-deploy/README.md`](docs/community-deploy/README.md) | Fly.io / Render / Zeabur 社区部署参考（不随 CI 验证） |
 | [`docs/configuration.md`](docs/configuration.md) | 配置目录、`workers.json`、`app.env` 通知推送、Docker / Railway 变量 |

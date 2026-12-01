@@ -22,10 +22,10 @@ export async function handleScheduleRoutes(ctx) {
     const scheduleId = m[1];
     const body = await readJsonBody(req);
     let targetAgentId = "";
-    if (actor.kind === "agent") {
+    if (actor.kind === "agent" || actor.kind === "controller") {
       const requested = String(body.agent_id || "").trim();
       if (requested && requested !== actor.id) {
-        return sendError(res, 403, "无权上报其他 Agent 的定时运行状态", "forbidden");
+        return sendError(res, 403, "无权上报其他身份的定时运行状态", "forbidden");
       }
       targetAgentId = actor.id;
     } else if (actor.kind === "owner") {
@@ -34,7 +34,7 @@ export async function handleScheduleRoutes(ctx) {
         return sendError(res, 400, "使用机主 Token 调用短路径时请指定 agent_id", "missing_agent_id");
       }
     } else {
-      return sendError(res, 403, "仅独立 Agent 或机主可上报定时状态", "forbidden");
+      return sendError(res, 403, "仅独立 Agent、控制端或机主可上报定时状态", "forbidden");
     }
     const idempotencyKey =
       body.window_key ||

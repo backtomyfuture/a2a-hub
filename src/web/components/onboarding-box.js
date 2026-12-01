@@ -88,7 +88,7 @@ export function renderAgentOnboardingSection({
             }
             <div class="code-box" style="max-height:${compact ? "130px" : "150px"}">${escapeHtml(mcpCfgText)}</div>
             <div class="adv-callout" data-claude-mcp-warning>
-              桌面 Claude Code 必须单独新建一个总管（Leader），使用该总管自己的 ah_ag_ Token。不要用机主 Owner Token，也不要无参数直接跑 ah mcp（它默认会读取机主 Token）。
+              若只是让 Claude Code 指挥中台，请到「设置 → 允许外部助手指挥中台」签发控制端凭证（ah_ctl_），不必先建一个总管。不要用机主口令，也不要无参数直接跑 ah mcp（默认会读机主 Token，从而共用水位）。只有真正需要 7×24 在线的常驻总管，才在这里创建 Leader。
             </div>
             <details class="adv-details" ${currentIsPreferred ? "" : "open"}>
               <summary>其他客户端接入方式</summary>

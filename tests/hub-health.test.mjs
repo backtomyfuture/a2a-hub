@@ -98,8 +98,10 @@ test("HubHealthMonitor & ExternalNotifier: 孤儿 submitted 积压、设备离�
 
     store.upsertDevice({ id: "mac-mini", name: "Mac mini", poll_interval_min: 5, issueToken: false });
     store.touchDeviceSeen("mac-mini", baseNow, 0);
-    store.createAgent({ id: "muse", name: "Muse", role: "leader", transport: "longpoll", poll_interval_min: 2 });
+    store.createAgent({ id: "muse", name: "Muse", role: "leader", kind: "cloud", transport: "longpoll", poll_interval_min: 2 });
     store.touchAgentSeen("muse", baseNow, 0);
+    store.createAgent({ id: "site-lead", name: "现场总管", role: "leader", kind: "cloud", device_id: "mac-mini", transport: "longpoll", poll_interval_min: 2 });
+    store.touchAgentSeen("site-lead", baseNow, 0);
     store.createAgent({ id: "w1", name: "W1", role: "worker" });
 
     taskService.dispatchTasks({ fromNode: "muse", to: "w1", title: "积压任务", inputText: "等待认领" });
@@ -125,14 +127,16 @@ test("HubHealthMonitor & ExternalNotifier: 孤儿 submitted 积压、设备离�
     // 10 分钟后尚在宽限内，不应触发告警
     assert.equal(mon.tick(baseNow + 10 * 60_000).length, 0);
 
-    // 45 分钟后：孤儿任务 + 设备离线 + Leader 失联 应各触发 1 次
+    // 45 分钟后：孤儿任务 + 设备离线 + Muse 与现场总管失联。
     const evs1 = mon.tick(baseNow + 45 * 60_000);
     const types1 = evs1.map((e) => e.type).sort();
-    assert.deepEqual(types1, ["agent.offline", "device.offline", "task.orphan_submitted"]);
+    assert.deepEqual(types1, ["agent.offline", "agent.offline", "device.offline", "task.orphan_submitted"]);
+    const offlineLeaders = evs1.filter((e) => e.type === "agent.offline").map((e) => e.agentId).sort();
+    assert.deepEqual(offlineLeaders, ["muse", "site-lead"]);
 
     for (const ev of evs1) notifier.handleEvent(ev);
     await new Promise((r) => setTimeout(r, 30));
-    assert.equal(alerts.length, 3);
+    assert.equal(alerts.length, 4);
 
     // 再次 tick 不得重复刷屏
     assert.equal(mon.tick(baseNow + 46 * 60_000).length, 0);

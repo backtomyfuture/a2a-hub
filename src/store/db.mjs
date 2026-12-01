@@ -9,6 +9,7 @@ export {
   maskSecret,
   randomId,
   serializeAgent,
+  serializeController,
   serializeDevice,
   serializeMessage,
   serializePlaybook,

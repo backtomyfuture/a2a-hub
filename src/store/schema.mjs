@@ -1,5 +1,5 @@
 // SQLite 建表 DDL、索引与版本迁移。
-// 表结构（12 张）保持不变；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
+// 表结构（13 张）在此维护；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -137,7 +137,7 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE TABLE IF NOT EXISTS schedules (
   id                  TEXT NOT NULL,
-  agent_id            TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  agent_id            TEXT NOT NULL,
   name                TEXT NOT NULL,
   driver              TEXT NOT NULL DEFAULT 'edge',
   cron_expr           TEXT NOT NULL DEFAULT '',
@@ -179,6 +179,16 @@ CREATE TABLE IF NOT EXISTS watermarks (
   updated_at        INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS controllers (
+  id                TEXT PRIMARY KEY,
+  name              TEXT NOT NULL,
+  token_hash        TEXT,
+  token_prefix      TEXT NOT NULL DEFAULT '',
+  revoked_at        INTEGER,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS files (
   id                TEXT PRIMARY KEY,
   name              TEXT NOT NULL,
@@ -203,6 +213,7 @@ CREATE TABLE IF NOT EXISTS file_links (
 CREATE INDEX IF NOT EXISTS idx_devices_token ON devices(token_hash);
 CREATE INDEX IF NOT EXISTS idx_agents_device ON agents(device_id);
 CREATE INDEX IF NOT EXISTS idx_agents_token ON agents(token_hash);
+CREATE INDEX IF NOT EXISTS idx_controllers_token ON controllers(token_hash);
 CREATE INDEX IF NOT EXISTS idx_tasks_to_state ON tasks(to_agent_id, state, priority DESC, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_tasks_context ON tasks(context_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_tasks_from_seq ON tasks(from_node, changed_seq);
@@ -264,6 +275,36 @@ export function applyTaskMigrations(db) {
   db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, step_index, created_at ASC)");
 }
 
+const SCHEDULE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS schedules (
+  id                  TEXT NOT NULL,
+  agent_id            TEXT NOT NULL,
+  name                TEXT NOT NULL,
+  driver              TEXT NOT NULL DEFAULT 'edge',
+  cron_expr           TEXT NOT NULL DEFAULT '',
+  interval_min        INTEGER NOT NULL DEFAULT 60,
+  timezone            TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+  grace_sec           INTEGER,
+  summary             TEXT NOT NULL DEFAULT '',
+  task_template_json  TEXT NOT NULL DEFAULT '{}',
+  context_mode        TEXT NOT NULL DEFAULT 'per_run',
+  pinned_context_id   TEXT,
+  overlap_policy      TEXT NOT NULL DEFAULT 'skip',
+  misfire_policy      TEXT NOT NULL DEFAULT 'fire_once',
+  triggerable         INTEGER NOT NULL DEFAULT 0,
+  next_run_at         INTEGER,
+  last_tick_at        INTEGER,
+  last_run_at         INTEGER,
+  last_duration_ms    INTEGER,
+  last_outcome        TEXT,
+  last_task_id        TEXT,
+  alerted_missed_at   INTEGER,
+  recent_ticks_json   TEXT NOT NULL DEFAULT '[]',
+  enabled             INTEGER NOT NULL DEFAULT 1,
+  created_at          INTEGER,
+  updated_at          INTEGER,
+  PRIMARY KEY (agent_id, id)
+)`;
+
 export function applyScheduleMigrations(db) {
   const cols = new Set(
     db.prepare("PRAGMA table_info(schedules)").all().map((c) => String(c.name))
@@ -271,6 +312,33 @@ export function applyScheduleMigrations(db) {
   for (const [colName, colDef] of SCHEDULE_MIGRATION_COLUMNS) {
     if (!cols.has(colName)) {
       db.exec(`ALTER TABLE schedules ADD COLUMN ${colName} ${colDef}`);
+    }
+  }
+  const fks = db.prepare("PRAGMA foreign_key_list(schedules)").all();
+  if (fks.some((fk) => String(fk.table) === "agents")) {
+    // agent_id 是条目挂靠的执行者 id（助手或控制端），不再外键级联到 agents。
+    const srcCols = new Set(
+      db.prepare("PRAGMA table_info(schedules)").all().map((c) => String(c.name))
+    );
+    // SQLite 12-step：foreign_keys 必须在事务外关闭/恢复；重建失败则 ROLLBACK，避免丢掉 schedules。
+    db.exec("PRAGMA foreign_keys = OFF");
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        db.exec("DROP TABLE IF EXISTS schedules__rebuild");
+        db.exec(SCHEDULE_TABLE_SQL.replace("CREATE TABLE IF NOT EXISTS schedules", "CREATE TABLE schedules__rebuild"));
+        const destCols = db.prepare("PRAGMA table_info(schedules__rebuild)").all().map((c) => String(c.name));
+        const shared = destCols.filter((name) => srcCols.has(name));
+        db.exec(`INSERT INTO schedules__rebuild (${shared.join(", ")}) SELECT ${shared.join(", ")} FROM schedules`);
+        db.exec("DROP TABLE schedules");
+        db.exec("ALTER TABLE schedules__rebuild RENAME TO schedules");
+        db.exec("COMMIT");
+      } catch (err) {
+        try { db.exec("ROLLBACK"); } catch {}
+        throw err;
+      }
+    } finally {
+      db.exec("PRAGMA foreign_keys = ON");
     }
   }
   db.exec(

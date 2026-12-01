@@ -46,7 +46,8 @@ export function presentThreadForReader(thread, actor) {
   const canSeeFull = (run) => {
     if (!run) return true;
     if (actor?.kind === "owner") return true;
-    return actor?.kind === "agent" && run.from_node === actor.id;
+    if ((actor?.kind === "agent" || actor?.kind === "controller") && run.from_node === actor.id) return true;
+    return false;
   };
   const next = { ...thread };
   if (Object.prototype.hasOwnProperty.call(thread, "workflow_run")) {

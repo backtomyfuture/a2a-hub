@@ -20,6 +20,7 @@ import * as xiaodou from "./platforms/xiaodou.mjs";
 import {
   buildAgentMcpOnboarding as buildMcpOnboardingBase,
   buildAgentMcpPrompt as buildMcpPromptBase,
+  buildControllerMcpOnboarding,
   buildDeviceJoinCommands,
   buildGenericLongpollPrompt,
   buildGenericWebhookPrompt,
@@ -189,7 +190,7 @@ export function buildAgentOnboardingPrompt({ hubUrl, agent, token, template, mod
   });
 }
 
-export { buildDeviceJoinCommands };
+export { buildControllerMcpOnboarding, buildDeviceJoinCommands };
 export function buildDeviceJoinCommand(opts) {
   return buildDeviceJoinCommands(opts).unix;
 }

@@ -170,6 +170,10 @@ export const api = {
     }),
 
   getSettings: () => apiFetch("/api/v1/admin/settings"),
+  listControllers: () => apiFetch("/api/v1/admin/controllers"),
+  createController: (payload) => apiFetch("/api/v1/admin/controllers", { method: "POST", body: payload }),
+  rotateController: (id) => apiFetch(`/api/v1/admin/controllers/${encodeURIComponent(id)}/rotate`, { method: "POST", body: {} }),
+  revokeController: (id) => apiFetch(`/api/v1/admin/controllers/${encodeURIComponent(id)}/revoke`, { method: "POST", body: {} }),
   saveSettings: (payload) => apiFetch("/api/v1/admin/settings", { method: "POST", body: payload }),
   testNotifier: () => apiFetch("/api/v1/admin/notifier-test", { method: "POST", body: {} }),
 };

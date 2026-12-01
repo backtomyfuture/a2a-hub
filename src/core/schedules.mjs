@@ -159,6 +159,9 @@ export class ScheduleService {
 
     return schedules.map((sch) => {
       const ag = agents.get(sch.agent_id);
+      const controller = !ag && typeof this.store.getController === "function"
+        ? this.store.getController(sch.agent_id)
+        : null;
       const dev = ag?.device_id ? devices.get(ag.device_id) : null;
       const key = `${sch.agent_id}::${sch.id}`;
       const taskRunsNewestFirst = [...(runsByKey.get(key) || [])];
@@ -281,8 +284,8 @@ export class ScheduleService {
       return {
         ...restSch,
         effective_grace_sec: effectiveGraceSec,
-        agent_name: ag?.name || sch.agent_id,
-        agent_kind: ag?.kind || "",
+        agent_name: ag?.name || controller?.name || sch.agent_id,
+        agent_kind: ag?.kind || (controller ? "controller" : ""),
         agent_device_id: ag?.device_id || null,
         agent_device_name: dev?.name || "",
         agent_platform: ag?.platform || "",
@@ -334,7 +337,10 @@ export class ScheduleService {
 
   upsertForAgent(agentId, scheduleId, body = {}, { actor = null, now = Date.now() } = {}) {
     const agent = this.store.getAgent(agentId);
-    if (!agent) {
+    const controller = !agent && typeof this.store.getController === "function"
+      ? this.store.getController(agentId)
+      : null;
+    if (!agent && !(controller && !controller.revoked)) {
       throw makeScheduleError(`Agent 不存在: ${agentId}`, 404, "not_found");
     }
     const existing = this.store.getSchedule(agentId, scheduleId);
@@ -630,8 +636,13 @@ export class ScheduleService {
 
     return this.store.transaction(() => {
       const agent = this.store.getAgent(agentId);
-      if (!agent) throw makeScheduleError(`Agent 不存在: ${agentId}`, 404, "not_found");
-      this.store.touchAgentSeen(agentId, now);
+      const controller = !agent && typeof this.store.getController === "function"
+        ? this.store.getController(agentId)
+        : null;
+      if (!agent && !(controller && !controller.revoked)) {
+        throw makeScheduleError(`Agent 不存在: ${agentId}`, 404, "not_found");
+      }
+      if (agent) this.store.touchAgentSeen(agentId, now);
 
       let sch = this.store.getSchedule(agentId, scheduleId);
       if (sch && sch.driver === "hub") {
@@ -857,7 +868,7 @@ export class ScheduleService {
             ? {
                 eventExtra: {
                   agentId: sch.agent_id,
-                  agentName: ag?.name || sch.agent_id,
+                  agentName: this.store.resolveActorName?.(sch.agent_id) || ag?.name || sch.agent_id,
                   scheduleName: sch.name,
                   reason,
                   attempts,
@@ -1062,7 +1073,7 @@ export class ScheduleService {
             includeActorScope: false,
             eventExtra: {
               agentId: sch.agent_id,
-              agentName: ag?.name || sch.agent_id,
+              agentName: this.store.resolveActorName?.(sch.agent_id) || ag?.name || sch.agent_id,
               scheduleName: sch.name,
               overdueMs: now - expectedAt,
               reason,
