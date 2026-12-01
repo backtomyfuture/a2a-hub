@@ -150,7 +150,7 @@ The Gemini and Amazon Quick templates generate MCP-based onboarding prompts by d
 
 ## MCP tools (24)
 
-Leaders (`role=leader`) see register, 17 leader tools, and 3 file tools. Workers (`role=worker`) see register, 3 worker tools, and 3 file tools. The owner can see all 24. Device credentials cannot call leader tools.
+Leaders (`role=leader`) see register, 17 leader tools, and 3 file tools. Workers (`role=worker`) see register, 3 worker tools, and 3 file tools. The owner can see all 24. Device credentials cannot call leader tools. Every tool includes an `outputSchema`; the server validates `tools/call` results before they leave and never sends a partial payload on mismatch.
 
 | Tool | Who can call it | Purpose |
 | --- | --- | --- |

@@ -63,6 +63,7 @@
   - `GET /api/v1/threads`, `GET|DELETE /api/v1/threads/:contextId`（`DELETE` 严格限 `owner`，且仅允许删除不含活跃任务的线程）
   - `POST /api/v1/files`, `GET /api/v1/files/:id`, `GET /api/v1/files/:id/meta`
   - MCP 附件：`a2a_upload_file` 仅用于 **512KB（524288 字节）** 以内的内联上传；更大文件先调用 `a2a_prepare_upload`（返回占位 id 与 `upload_path`），再以同一凭据 `POST /api/v1/files`（请求头 `X-File-Id`，或 JSON/`?file_id=`）写入原始字节。上传完成后该 id 成为正式 `hub://files/<id>`，授权规则仍按上传者与任务参与方放行。
+  - MCP `tools/list` 中全部工具均带 `outputSchema`；`tools/call` 成功结果出门前按 schema 校验，失败返回 `schema_mismatch` 且不把残缺结果发给客户端。
 
 ## 4. 定时任务双模式规范（`hub` / `edge`）
 

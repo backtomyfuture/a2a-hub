@@ -1,0 +1,1806 @@
+{
+  "a2a_check_updates": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "actor_id": {
+        "type": "string"
+      },
+      "since_seq": {
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "watermark": {
+        "type": "number"
+      },
+      "next_seq": {
+        "type": "number"
+      },
+      "ack_required": {
+        "type": "boolean"
+      },
+      "updates": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "context_id": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "context_id",
+            "state"
+          ]
+        }
+      },
+      "threads_summary": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "context_id": {
+              "type": "string"
+            },
+            "total": {
+              "type": "number"
+            },
+            "states": {
+              "type": "object"
+            },
+            "brief": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "context_id",
+            "total",
+            "brief"
+          ]
+        }
+      },
+      "thread": {
+        "type": [
+          "object",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "ok",
+      "actor_id",
+      "watermark",
+      "next_seq",
+      "updates"
+    ]
+  },
+  "a2a_claim_task": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "task": {
+        "anyOf": [
+          {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "context_id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "context_id",
+              "state"
+            ]
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "ok",
+      "task"
+    ]
+  },
+  "a2a_create_schedule": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "schedule": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "next_expected_at": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "last_run": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "task": {
+        "anyOf": [
+          {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "context_id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "context_id",
+              "state"
+            ]
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "tasks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "context_id": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "context_id",
+            "state"
+          ]
+        }
+      }
+    },
+    "required": [
+      "ok",
+      "schedule"
+    ]
+  },
+  "a2a_delete_schedule": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "ok"
+    ]
+  },
+  "a2a_dispatch_task": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "context_id": {
+        "type": "string"
+      },
+      "tasks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "context_id": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "context_id",
+            "state"
+          ]
+        }
+      },
+      "workflow_run": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "warnings": {
+        "type": "array"
+      }
+    },
+    "required": [
+      "ok",
+      "context_id",
+      "tasks"
+    ]
+  },
+  "a2a_get_task": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "from_node": {
+        "type": "string"
+      },
+      "mine": {
+        "type": "boolean"
+      },
+      "state": {
+        "type": "string"
+      },
+      "receipt_text": {
+        "type": "string"
+      },
+      "attachments": {
+        "type": "array"
+      },
+      "workflow_run": {
+        "anyOf": [
+          {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {}
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "task": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "context_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "context_id",
+          "state"
+        ]
+      }
+    },
+    "required": [
+      "ok",
+      "from_node",
+      "mine",
+      "state",
+      "receipt_text",
+      "attachments",
+      "task"
+    ]
+  },
+  "a2a_get_thread": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "thread": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "context_id": {
+            "type": "string"
+          },
+          "from_node": {
+            "type": "string"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "context_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "context_id",
+                "state"
+              ]
+            }
+          },
+          "title": {
+            "type": "string"
+          },
+          "mine": {
+            "type": "boolean"
+          },
+          "agents": {
+            "type": "array"
+          },
+          "updated_at": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "context_id",
+          "from_node",
+          "tasks"
+        ]
+      }
+    },
+    "required": [
+      "ok",
+      "thread"
+    ]
+  },
+  "a2a_get_workflow": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "run": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "workflow_run": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "tasks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "context_id": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "context_id",
+            "state"
+          ]
+        }
+      },
+      "next_action_hint": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "ok",
+      "run",
+      "workflow_run",
+      "tasks"
+    ]
+  },
+  "a2a_hub_status": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "healthy": {
+        "type": "boolean"
+      },
+      "summary": {
+        "type": "string"
+      },
+      "counts": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "pending_approvals": {
+            "type": "number"
+          },
+          "pending_questions": {
+            "type": "number"
+          },
+          "working": {
+            "type": "number"
+          },
+          "submitted": {
+            "type": "number"
+          },
+          "completed_24h": {
+            "type": "number"
+          },
+          "failed_24h": {
+            "type": "number"
+          },
+          "devices_online": {
+            "type": "number"
+          },
+          "devices_total": {
+            "type": "number"
+          },
+          "agents_online": {
+            "type": "number"
+          },
+          "agents_total": {
+            "type": "number"
+          },
+          "schedules_abnormal": {
+            "type": "number"
+          },
+          "schedules_total": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "pending_approvals",
+          "pending_questions",
+          "working",
+          "submitted",
+          "completed_24h",
+          "failed_24h",
+          "devices_online",
+          "devices_total",
+          "agents_online",
+          "agents_total",
+          "schedules_abnormal",
+          "schedules_total"
+        ]
+      },
+      "attention_items": {
+        "type": "array"
+      },
+      "checked_at": {
+        "type": "number"
+      }
+    },
+    "required": [
+      "ok",
+      "healthy",
+      "summary",
+      "counts",
+      "attention_items",
+      "checked_at"
+    ]
+  },
+  "a2a_inspect": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "view": {
+        "type": "string",
+        "enum": [
+          "overview",
+          "task",
+          "context"
+        ]
+      }
+    },
+    "required": [
+      "ok",
+      "view"
+    ],
+    "oneOf": [
+      {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "view": {
+            "const": "overview"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "healthy": {
+            "type": "boolean"
+          },
+          "counts": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "pending_approvals": {
+                "type": "number"
+              },
+              "pending_questions": {
+                "type": "number"
+              },
+              "working": {
+                "type": "number"
+              },
+              "submitted": {
+                "type": "number"
+              },
+              "completed_24h": {
+                "type": "number"
+              },
+              "failed_24h": {
+                "type": "number"
+              },
+              "devices_online": {
+                "type": "number"
+              },
+              "devices_total": {
+                "type": "number"
+              },
+              "agents_online": {
+                "type": "number"
+              },
+              "agents_total": {
+                "type": "number"
+              },
+              "schedules_abnormal": {
+                "type": "number"
+              },
+              "schedules_total": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "pending_approvals",
+              "pending_questions",
+              "working",
+              "submitted",
+              "completed_24h",
+              "failed_24h",
+              "devices_online",
+              "devices_total",
+              "agents_online",
+              "agents_total",
+              "schedules_abnormal",
+              "schedules_total"
+            ]
+          },
+          "agents": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "online": {
+                "type": "number"
+              },
+              "total": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "online",
+              "total"
+            ]
+          },
+          "devices": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "online": {
+                "type": "number"
+              },
+              "total": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "online",
+              "total"
+            ]
+          },
+          "active_tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "context_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                },
+                "from_node": {
+                  "type": "string"
+                },
+                "mine": {
+                  "type": "boolean"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "context_id",
+                "state"
+              ]
+            }
+          },
+          "pending_approvals": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "context_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                },
+                "from_node": {
+                  "type": "string"
+                },
+                "mine": {
+                  "type": "boolean"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "context_id",
+                "state"
+              ]
+            }
+          },
+          "unread": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "actor_id": {
+                "type": "string"
+              },
+              "count": {
+                "type": "number"
+              },
+              "watermark": {
+                "type": "number"
+              },
+              "next_seq": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "actor_id",
+              "count",
+              "watermark",
+              "next_seq"
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "view",
+          "summary",
+          "healthy",
+          "counts",
+          "agents",
+          "devices",
+          "active_tasks",
+          "pending_approvals",
+          "unread"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "view": {
+            "const": "task"
+          },
+          "from_node": {
+            "type": "string"
+          },
+          "mine": {
+            "type": "boolean"
+          },
+          "state": {
+            "type": "string"
+          },
+          "receipt_text": {
+            "type": "string"
+          },
+          "attachments": {
+            "type": "array"
+          },
+          "workflow_run": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "task": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "context_id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "context_id",
+              "state"
+            ]
+          },
+          "approvals": {
+            "type": "array"
+          },
+          "subtasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "context_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "context_id",
+                "state"
+              ]
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "view",
+          "from_node",
+          "mine",
+          "state",
+          "receipt_text",
+          "attachments",
+          "task"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "view": {
+            "const": "context"
+          },
+          "thread": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "context_id": {
+                "type": "string"
+              },
+              "from_node": {
+                "type": "string"
+              },
+              "tasks": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "context_id": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "context_id",
+                    "state"
+                  ]
+                }
+              },
+              "title": {
+                "type": "string"
+              },
+              "mine": {
+                "type": "boolean"
+              },
+              "agents": {
+                "type": "array"
+              },
+              "updated_at": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "context_id",
+              "from_node",
+              "tasks"
+            ]
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "context_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "context_id",
+                "state"
+              ]
+            }
+          },
+          "timeline": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "ok",
+          "view",
+          "thread",
+          "tasks",
+          "timeline"
+        ]
+      }
+    ]
+  },
+  "a2a_list_agents": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "count": {
+        "type": "number"
+      },
+      "agents": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      }
+    },
+    "required": [
+      "ok",
+      "count",
+      "agents"
+    ]
+  },
+  "a2a_list_playbooks": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "count": {
+        "type": "number"
+      },
+      "playbooks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      }
+    },
+    "required": [
+      "ok",
+      "count",
+      "playbooks"
+    ]
+  },
+  "a2a_list_schedules": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "count": {
+        "type": "number"
+      },
+      "schedules": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "agent_id": {
+              "type": "string"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "next_expected_at": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "last_run": {
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      "muted_schedules": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "ok",
+      "count",
+      "schedules"
+    ]
+  },
+  "a2a_list_threads": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "scope": {
+        "type": "string"
+      },
+      "count": {
+        "type": "number"
+      },
+      "threads": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "context_id": {
+              "type": "string"
+            },
+            "from_node": {
+              "type": "string"
+            },
+            "task_count": {
+              "type": "number"
+            },
+            "title": {
+              "type": "string"
+            },
+            "mine": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "context_id",
+            "from_node",
+            "task_count"
+          ]
+        }
+      }
+    },
+    "required": [
+      "ok",
+      "scope",
+      "count",
+      "threads"
+    ]
+  },
+  "a2a_poll_inbox": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "agent_id": {
+        "type": "string"
+      },
+      "paused": {
+        "type": "boolean"
+      },
+      "work": {
+        "type": "boolean"
+      },
+      "pending_count": {
+        "type": "number"
+      },
+      "leader_updates_count": {
+        "type": "number"
+      },
+      "watermark": {
+        "type": "number"
+      },
+      "muted_schedules": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "tasks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "context_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "from_node": {
+              "type": "string"
+            },
+            "priority": {
+              "type": "number"
+            },
+            "attachments": {
+              "type": "array"
+            },
+            "attachment_count": {
+              "type": "number"
+            },
+            "created_at": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "id",
+            "context_id",
+            "from_node"
+          ]
+        }
+      },
+      "claimed_task": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "context_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "context_id",
+          "state"
+        ]
+      }
+    },
+    "required": [
+      "ok",
+      "agent_id",
+      "paused",
+      "work",
+      "pending_count",
+      "tasks"
+    ]
+  },
+  "a2a_prepare_upload": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "pending": {
+        "type": "boolean"
+      },
+      "inline_max_bytes": {
+        "type": "number"
+      },
+      "file": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "uri": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "mime": {
+            "type": "string"
+          },
+          "size": {
+            "type": "number"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "download_path": {
+            "type": "string"
+          },
+          "download_url": {
+            "type": "string"
+          },
+          "pending": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "uri",
+          "name",
+          "size"
+        ]
+      },
+      "upload_method": {
+        "type": "string"
+      },
+      "upload_path": {
+        "type": "string"
+      },
+      "upload_url": {
+        "type": "string"
+      },
+      "upload_headers": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {}
+      },
+      "message": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "ok",
+      "pending",
+      "inline_max_bytes",
+      "file",
+      "upload_method",
+      "upload_path",
+      "message"
+    ]
+  },
+  "a2a_read_file": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "file": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "uri": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "mime": {
+            "type": "string"
+          },
+          "size": {
+            "type": "number"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "download_path": {
+            "type": "string"
+          },
+          "download_url": {
+            "type": "string"
+          },
+          "pending": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "uri",
+          "name",
+          "size"
+        ]
+      },
+      "truncated": {
+        "type": "boolean"
+      },
+      "max_bytes": {
+        "type": "number"
+      },
+      "message": {
+        "type": "string"
+      },
+      "encoding": {
+        "type": "string"
+      },
+      "content": {
+        "type": "string"
+      },
+      "content_base64": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "ok",
+      "file",
+      "truncated"
+    ]
+  },
+  "a2a_register": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "agent_id": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      },
+      "role": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      },
+      "skills": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "online": {
+        "type": "boolean"
+      },
+      "muted_schedules": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "ok",
+      "agent_id",
+      "name",
+      "role",
+      "online",
+      "muted_schedules"
+    ]
+  },
+  "a2a_relay_task": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "context_id": {
+        "type": "string"
+      },
+      "tasks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "context_id": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "context_id",
+            "state"
+          ]
+        }
+      },
+      "workflow_run": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "relayed_from": {
+        "type": "string"
+      },
+      "dropped_attachments": {
+        "type": "number"
+      },
+      "dropped_attachment_names": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "ok",
+      "context_id",
+      "tasks",
+      "relayed_from",
+      "dropped_attachments",
+      "dropped_attachment_names"
+    ]
+  },
+  "a2a_reply_task": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "task": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "context_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "context_id",
+          "state"
+        ]
+      }
+    },
+    "required": [
+      "ok",
+      "task"
+    ]
+  },
+  "a2a_run_schedule_now": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "schedule": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "next_expected_at": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "last_run": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "context_id": {
+        "type": "string"
+      },
+      "tasks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "context_id": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "context_id",
+            "state"
+          ]
+        }
+      },
+      "task": {
+        "anyOf": [
+          {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "context_id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "context_id",
+              "state"
+            ]
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "ok",
+      "schedule"
+    ]
+  },
+  "a2a_start_workflow": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "workflow_run": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "context_id": {
+        "type": "string"
+      },
+      "tasks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "context_id": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "context_id",
+            "state"
+          ]
+        }
+      },
+      "confirm_hint": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "ok",
+      "workflow_run",
+      "context_id",
+      "tasks"
+    ]
+  },
+  "a2a_submit_receipt": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "task": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "context_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "context_id",
+          "state"
+        ]
+      }
+    },
+    "required": [
+      "ok",
+      "task"
+    ]
+  },
+  "a2a_upload_file": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "file": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "uri": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "mime": {
+            "type": "string"
+          },
+          "size": {
+            "type": "number"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "download_path": {
+            "type": "string"
+          },
+          "download_url": {
+            "type": "string"
+          },
+          "pending": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "uri",
+          "name",
+          "size"
+        ]
+      }
+    },
+    "required": [
+      "ok",
+      "file"
+    ]
+  }
+}
