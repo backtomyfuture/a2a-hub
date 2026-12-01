@@ -57,6 +57,25 @@ function maybeReexecWithProxy() {
 
 maybeReexecWithProxy();
 
+function parseDispatchOptions(flags) {
+  const out = {};
+  if (flags.timeout !== undefined) {
+    const n = flags.timeout === true || flags.timeout === "" ? NaN : Number(flags.timeout);
+    if (!Number.isFinite(n) || n <= 0) {
+      throw new Error("--timeout 必须是大于 0 的数字");
+    }
+    out.timeout_sec = n;
+  }
+  if (flags["max-retries"] !== undefined) {
+    const n = flags["max-retries"] === true || flags["max-retries"] === "" ? NaN : Number(flags["max-retries"]);
+    if (!Number.isFinite(n) || n < 0 || n > 5) {
+      throw new Error("--max-retries 必须是 0 到 5 之间的数字");
+    }
+    out.max_retries = Math.trunc(n);
+  }
+  return out;
+}
+
 const HELP_COMMANDS = {
   up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--service] [--skip-skill] [--config <dir>]
       一键初始化并在本机启动独立中台 Hub（含 Web 控制台 + SQLite + 可选本机 CLI 并发执行池）`,
@@ -77,13 +96,14 @@ const HELP_COMMANDS = {
   agents: `  ah agents [list | pause <id> | resume <id>]`,
   workers: `  ah workers <list | scan | add | remove> [...]
       管理本机 workers.json 可执行 Worker 列表（查看、增量扫描新 CLI、新增、移除）`,
-  task: `  ah task <create | relay | list | show | reply | cancel | retry | resolve | delete> [...]`,
+  task: `  ah task <create | relay | list | show | reply | cancel | retry | resolve | delete> [...]
+      创建任务支持 [--timeout <sec>] [--max-retries <0-5>]`,
   workflow: `  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
       查看协作模板、发起横纵多步协作、确认卡点或打回修改（别名 ah flow）`,
   schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
   present: `  ah present [list | approve <id> | deny <id> | reply <id> <text>]`,
-  inbox: `  ah inbox <check | list | pop | show | claim | complete | done | fail | ask | auth | updates> [...]`,
+  inbox: `  ah inbox <check | list | pop | show | claim | heartbeat | complete | done | fail | ask | auth | updates> [...]`,
   mcp: `  ah mcp [--hub <url>] [--token <tok>] [--agent <id>] [--role leader|worker]
       启动本机 Stdio MCP 服务（供 Gemini CLI / Claude Desktop / Cursor 等客户端免弹窗挂载）`,
   update: `  ah update [--check] [--skip-skill]`,
@@ -478,8 +498,9 @@ async function main() {
       const targets = toRaw.split(",").map((s) => s.trim()).filter(Boolean);
       const inputText = String(flags.text || flags.prompt || flags.input || flags._.slice(3).join(" ") || "");
       if (!targets.length || !inputText) {
-        throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--model <m>] [--attach <file>]");
+        throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--model <m>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]");
       }
+      const dispatchOpts = parseDispatchOptions(flags);
       const attachments = await uploadLocalAttachments(client, flags.attach);
       const r = await client.dispatchTask({
         to: targets,
@@ -488,6 +509,7 @@ async function main() {
         context_id: flags.context || "",
         model: flags.model || "",
         priority: flags.priority ? Number(flags.priority) : 5,
+        ...dispatchOpts,
         ...(flags["summarize-by"] ? { summarize_by: String(flags["summarize-by"]).trim() } : {}),
         ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),
         ...(attachments.length ? { attachments } : {}),
@@ -500,13 +522,15 @@ async function main() {
       const toRaw = String(flags.to || "");
       const targets = toRaw.split(",").map((s) => s.trim()).filter(Boolean);
       if (!taskId || !targets.length) {
-        throw new Error("用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--summarize-by <agent>] [--attach <file>]");
+        throw new Error("用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file>]");
       }
+      const dispatchOpts = parseDispatchOptions(flags);
       const attachments = await uploadLocalAttachments(client, flags.attach, { taskId });
       const r = await client.relayTask(taskId, {
         to: targets,
         title: flags.title || "",
         instruction: flags.text || flags.prompt || flags.instruction || "",
+        ...dispatchOpts,
         ...(flags["summarize-by"] ? { summarize_by: String(flags["summarize-by"]).trim() } : {}),
         ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),
         ...(attachments.length ? { attachments } : {}),
@@ -588,8 +612,9 @@ async function main() {
       const playbookId = flags.playbook || flags._[2] || "";
       const goalText = String(flags.goal || flags.text || flags.prompt || "");
       if (!goalText) {
-        throw new Error("用法: ah workflow start --playbook <id> --goal <任务目标> [--step-agents '{\"gather\":[\"a\",\"b\"]}'] [--skip ui] [--attach <file>]");
+        throw new Error("用法: ah workflow start --playbook <id> --goal <任务目标> [--step-agents '{\"gather\":[\"a\",\"b\"]}'] [--skip ui] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]");
       }
+      const dispatchOpts = parseDispatchOptions(flags);
       let stepAgents = {};
       if (flags["step-agents"]) {
         stepAgents = JSON.parse(String(flags["step-agents"]));
@@ -603,6 +628,7 @@ async function main() {
         step_agents: stepAgents,
         skip_steps: skipSteps,
         context_id: flags.context || "",
+        ...dispatchOpts,
         ...(attachments.length ? { attachments } : {}),
       });
       console.log(JSON.stringify(r, null, 2));

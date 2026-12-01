@@ -29,9 +29,10 @@ POST /api/v1/agents/register
 
 ## 3. 标准八态生命周期操作
 1. **认领任务**（`submitted -> working`）：
-   `POST /api/v1/tasks/<task_id>/claim`
-2. **心跳续租**（长耗时任务防 20 分钟陈旧回收）：
-   `POST /api/v1/tasks/<task_id>/heartbeat` `{"progress":{"percent":50},"lease_sec":300}`
+   `POST /api/v1/tasks/<task_id>/claim` `{}`
+   默认省略 `lease_sec` 时租约自动对齐 `max(300s, timeout_sec + 60s)`（即下限 `300s`、上限 `3660s`）。
+2. **心跳续租**（多阶段长耗时任务阶段切换时使用）：
+   `POST /api/v1/tasks/<task_id>/heartbeat` `{"progress":{"text":"阶段2"}}`
 3. **需要机主或 Leader 补充条件**（`working -> input-required`）：
    `POST /api/v1/tasks/<task_id>/ask` `{"prompt":"请提供 API 环境名"}`
 4. **遇到高危动作需机主签名批准**（`working -> auth-required`）：

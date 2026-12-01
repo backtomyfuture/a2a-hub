@@ -54,6 +54,15 @@ export function makeClientForConfig(configDir, { hubUrl, token } = {}) {
   };
 }
 
+function parseOptionalLeaseSec(flags) {
+  if (flags.lease === undefined) return undefined;
+  const n = flags.lease === true || flags.lease === "" ? NaN : Number(flags.lease);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error("--lease 必须是大于 0 的数字");
+  }
+  return Math.trunc(n);
+}
+
 export async function runInboxCommand(args, { configDir, io = console } = {}) {
   const flags = parseSimpleFlags(args);
   const sub = flags._[0] || (flags.pop ? "pop" : "list");
@@ -69,9 +78,10 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
   }
 
   if (sub === "pop") {
+    const leaseSec = parseOptionalLeaseSec(flags);
     const r = await client.claimNext({
       agentIds: targetAgent ? [targetAgent] : null,
-      ...(flags.lease ? { leaseSec: Number(flags.lease) } : {}),
+      ...(leaseSec !== undefined ? { leaseSec } : {}),
     });
     if (r?.task) {
       io.log(JSON.stringify(r.task, null, 2));
@@ -100,8 +110,24 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
 
   if (sub === "claim") {
     const taskId = pos[0];
-    if (!taskId) throw new Error("用法: ah inbox claim <task_id>");
-    const r = await client.claimTask(taskId, {});
+    if (!taskId) throw new Error("用法: ah inbox claim <task_id> [--lease <sec>]");
+    const leaseSec = parseOptionalLeaseSec(flags);
+    const r = await client.claimTask(taskId, {
+      ...(leaseSec !== undefined ? { leaseSec } : {}),
+    });
+    io.log(JSON.stringify(r.task, null, 2));
+    return 0;
+  }
+
+  if (sub === "heartbeat") {
+    const taskId = pos[0];
+    if (!taskId) throw new Error("用法: ah inbox heartbeat <task_id> [--text <进度>] [--lease <sec>]");
+    const leaseSec = parseOptionalLeaseSec(flags);
+    const progressText = typeof flags.text === "string" ? flags.text : (typeof flags.summary === "string" ? flags.summary : "");
+    const r = await client.heartbeat(taskId, {
+      progress: progressText ? { text: progressText } : {},
+      ...(leaseSec !== undefined ? { leaseSec } : {}),
+    });
     io.log(JSON.stringify(r.task, null, 2));
     return 0;
   }

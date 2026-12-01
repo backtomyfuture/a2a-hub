@@ -2,7 +2,7 @@
 // 借鉴 LoopForge 的角色分离、交叉验收与人工拍板/打回机制，同时去掉复杂流程画布与沙箱负担，
 // 面向非技术个人用户提供开箱即用的「横向并行汇总 + 纵向多步接力」模板。
 
-import { controlKeysIn, sanitizeSlug } from "./config.mjs";
+import { clampTimeoutSec, controlKeysIn, sanitizeSlug } from "./config.mjs";
 
 export const BUILTIN_PLAYBOOKS = [
   {
@@ -168,6 +168,8 @@ function cloneBuiltinStep(s) {
     prefer_leader: Boolean(s.prefer_leader),
     confirm_after: Boolean(s.confirm_after),
     optional: Boolean(s.optional),
+    ...(s.timeout_sec !== undefined ? { timeout_sec: s.timeout_sec } : {}),
+    ...(s.max_retries !== undefined ? { max_retries: s.max_retries } : {}),
   };
 }
 
@@ -218,6 +220,16 @@ export function normalizePlaybookSteps(rawSteps) {
       }
     }
     const model = String(raw.model || "").trim();
+    const hasTimeout = raw.timeout_sec !== undefined && raw.timeout_sec !== null && raw.timeout_sec !== "";
+    const hasRetries = raw.max_retries !== undefined && raw.max_retries !== null && raw.max_retries !== "";
+    const stepTimeoutSec =
+      hasTimeout && Number.isFinite(Number(raw.timeout_sec)) && Number(raw.timeout_sec) > 0
+        ? clampTimeoutSec(raw.timeout_sec)
+        : undefined;
+    const stepMaxRetries =
+      hasRetries && Number.isFinite(Number(raw.max_retries))
+        ? Math.min(Math.max(Math.trunc(Number(raw.max_retries)), 0), 5)
+        : undefined;
 
     return {
       key,
@@ -232,6 +244,8 @@ export function normalizePlaybookSteps(rawSteps) {
       confirm_after: Boolean(raw.confirm_after),
       optional: Boolean(raw.optional),
       ...(model ? { model } : {}),
+      ...(stepTimeoutSec !== undefined ? { timeout_sec: stepTimeoutSec } : {}),
+      ...(stepMaxRetries !== undefined ? { max_retries: stepMaxRetries } : {}),
       ...(rawParams && Object.keys(rawParams).length ? { params: rawParams } : {}),
     };
   });

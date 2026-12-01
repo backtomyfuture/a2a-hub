@@ -449,6 +449,8 @@ export class WorkflowService {
           trustedFileIds,
           model: step.model || "",
           priority: step.priority || 5,
+          ...(step.timeout_sec !== undefined ? { timeoutSec: step.timeout_sec } : {}),
+          ...(step.max_retries !== undefined ? { maxRetries: step.max_retries } : {}),
           contextId: run.context_id,
           runId: run.id,
           stepIndex,
@@ -509,6 +511,8 @@ export class WorkflowService {
     actor = null,
     contextId = "",
     priority = 5,
+    timeoutSec = undefined,
+    maxRetries = undefined,
   } = {}) {
     if (actor?.kind === "device") {
       throw makeError("电脑宿主凭据不可发起协作流程", 403, "forbidden");
@@ -551,12 +555,16 @@ export class WorkflowService {
           throw makeError(`步骤参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
         }
         const validTargets = this._validateTargets(rawAgents);
+        const effTimeoutSec = st.timeout_sec !== undefined ? st.timeout_sec : timeoutSec;
+        const effMaxRetries = st.max_retries !== undefined ? st.max_retries : maxRetries;
         activeSteps.push({
           ...st,
           agents: validTargets,
           mode: validTargets.length > 1 ? "parallel" : st.mode,
           model: String(st.model || "").trim(),
           priority: safePriority,
+          ...(effTimeoutSec !== undefined ? { timeout_sec: effTimeoutSec } : {}),
+          ...(effMaxRetries !== undefined ? { max_retries: effMaxRetries } : {}),
           params: rawParams,
         });
       }
@@ -660,6 +668,8 @@ export class WorkflowService {
     contextId = "",
     priority = 5,
     model = "",
+    timeoutSec = undefined,
+    maxRetries = undefined,
   } = {}) {
     const targets = [
       ...new Set((Array.isArray(to) ? to : to ? [to] : []).map((x) => String(x || "").trim()).filter(Boolean)),
@@ -711,6 +721,8 @@ export class WorkflowService {
       actor,
       contextId,
       priority,
+      timeoutSec,
+      maxRetries,
     });
   }
 
@@ -727,6 +739,8 @@ export class WorkflowService {
       actor = null,
       priority = 5,
       model = "",
+      timeoutSec = undefined,
+      maxRetries = undefined,
     } = {}
   ) {
     if (!actor) {
@@ -862,7 +876,12 @@ export class WorkflowService {
             attachments: mergedAtts,
             status: "running",
             current_step_index: 0,
-            steps: sumSteps.map((s) => ({ ...s, priority: safePriority })),
+            steps: sumSteps.map((s) => ({
+              ...s,
+              priority: safePriority,
+              ...(timeoutSec !== undefined ? { timeout_sec: timeoutSec } : {}),
+              ...(maxRetries !== undefined ? { max_retries: maxRetries } : {}),
+            })),
             step_states: stepStates,
             now,
           });
@@ -898,6 +917,8 @@ export class WorkflowService {
           trustedFileIds,
           model,
           priority,
+          ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+          ...(maxRetries !== undefined ? { maxRetries } : {}),
           contextId: srcTask.context_id,
           parentTaskId: srcTask.id,
           source: "relay",
