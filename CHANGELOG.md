@@ -6,9 +6,10 @@
 
 ## [Unreleased]
 
+- **MCP GET 按内容协商返回协议探测**：`GET /api/v1/mcp` 仅在 `Accept` 只要 `text/event-stream`、不含 `application/json` 时返回 405，避免纯 SSE 客户端重连。`Accept` 含 `application/json`（含 `application/json, text/event-stream`）、纯 JSON 或空 `Accept` 时返回 200 协议探测 JSON。
 - **文档对齐、部署收敛与 CI 守门**：重写 `SECURITY.md` / `CONTRIBUTING.md` 与 Issue / PR 模板，使之与 v2 真实信任边界和目录结构一致；补齐 `AGENTS.md`、`docs/architecture.md` 与双语 README 中的 12 张表、18 个 MCP 工具、控制台导航和模板路径。26 种本机 CLI 与 12 套云端模板的完整清单迁到 [`docs/ecosystem.md`](docs/ecosystem.md)。仓库根目录只保留 [`Dockerfile`](Dockerfile) 与 [`.railway/railway.ts`](.railway/railway.ts)（默认数据卷改名为中性的 `a2a-hub-data`）；`fly.toml`、`render.yaml`、`zeabur.json` 下沉到 [`docs/community-deploy/`](docs/community-deploy/README.md)，并注明不随 CI 持续验证。新增零依赖 [`scripts/check-docs.mjs`](scripts/check-docs.mjs)，在 Ubuntu / macOS / Windows 上检查 `dependencies: {}`、源码语法、`AGENTS.md` 路径和 README Presets 徽章。
 
-- **多端 Leader 只读与终态接力**：Claude Code 与 Muse 各自使用独立 `ah_ag_` Token。Leader 可用 `a2a_list_threads`、`a2a_get_thread`、`a2a_get_task` 只读查看其他总管的线程和任务（带 `from_node` 与 `mine`），这三个调用不推进水位。回复和取消仍只允许原发起方。他人已结束的任务可以接力，新任务记在当前 Leader 名下。`a2a_hub_status` 的待处理项带上 `from_node`。Claude Code 的接入命令改为 Header 鉴权；`?token=` 仍可用于旧客户端。`GET /api/v1/mcp` 在 Accept 含 `text/event-stream` 时返回 405。别人发起的协作流在线程里只给进度摘要，完整目标、步骤和步骤状态仍只有发起方和机主能看。`a2a_check_updates` 传入一个不存在的线程时返回 `thread: null`，并且不推进自己的水位。接力进别人的线程后，`scope=mine` 里这条线程的发起人仍是最早的那位。
+- **多端 Leader 只读与终态接力**：Claude Code 与 Muse 各自使用独立 `ah_ag_` Token。Leader 可用 `a2a_list_threads`、`a2a_get_thread`、`a2a_get_task` 只读查看其他总管的线程和任务（带 `from_node` 与 `mine`），这三个调用不推进水位。回复和取消仍只允许原发起方。他人已结束的任务可以接力，新任务记在当前 Leader 名下。`a2a_hub_status` 的待处理项带上 `from_node`。Claude Code 的接入命令改为 Header 鉴权；`?token=` 仍可用于旧客户端。`GET /api/v1/mcp` 仅在 Accept 只要 `text/event-stream` 时返回 405；同时含 `application/json` 时返回协议探测 JSON。别人发起的协作流在线程里只给进度摘要，完整目标、步骤和步骤状态仍只有发起方和机主能看。`a2a_check_updates` 传入一个不存在的线程时返回 `thread: null`，并且不推进自己的水位。接力进别人的线程后，`scope=mine` 里这条线程的发起人仍是最早的那位。
 - **任务记录标出是哪台电脑的工具**：本机工具在每台电脑上名字一样（都叫 Grok CLI）。任务列表、任务箭头和执行看板上，本机工具写成「电脑名 · Grok CLI」。云端 Agent 没有电脑，仍只显示名字。
 - **概览页去掉折叠的「近 24 小时」图**：这张图默认收起，点开后又和右侧栏对不齐。24 小时的完成数和未处理失败仍留在顶部指标和执行看板里。
 - **暂停的 Agent 和电脑从「全部」里拿开**：手工暂停的工具、以及整台暂停的电脑，不再混在「全部」「电脑里的工具」「独立 Agent」里。单独的「暂停」页用来查看和恢复。整机虽已暂停，但上面还有在途任务时，「进行中」仍显示这台电脑。在其他分页里搜不到时，会提示去「暂停」看。扫描本机会把工具加回来，所以暂停仍然保留，只是不挡视线。

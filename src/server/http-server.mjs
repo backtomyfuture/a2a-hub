@@ -559,10 +559,11 @@ export function startHubHttpServer({
 
       if (method === "GET") {
         const accept = String(req.headers.accept || "").toLowerCase();
-        // 无状态网关不提供下行 SSE。Accept 只要含 text/event-stream（含
-        // `application/json, text/event-stream` 这种混合值）就返回 405，避免客户端按 SSE 重连。
-        // 仅纯 application/json 或空 Accept 返回协议探测 JSON。
-        if (accept.includes("text/event-stream")) {
+        // 无状态网关不提供下行 SSE。仅当 Accept 只要 text/event-stream、不含
+        // application/json 时返回 405，避免纯 SSE 客户端重连。
+        // Accept 含 application/json（含 `application/json, text/event-stream`）、
+        // 纯 application/json 或空 Accept 时返回协议探测 JSON。
+        if (accept.includes("text/event-stream") && !accept.includes("application/json")) {
           res.writeHead(405, {
             Allow: "POST, DELETE",
             "Cache-Control": "no-store",
