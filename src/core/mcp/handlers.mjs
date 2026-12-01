@@ -16,6 +16,11 @@ import {
 import { clampWaitSec, makeToolError } from "./util.mjs";
 
 
+function touchActorSeen(store, ctx, id = ctx.agentId) {
+  if (!id || id === "owner" || ctx.actorKind === "controller") return;
+  store.touchAgentSeen(id);
+}
+
 function withFromNodeName(payload, store) {
   if (!payload || typeof payload !== "object" || typeof store?.resolveActorName !== "function") return payload;
   const nameOf = (id) => store.resolveActorName(id);
@@ -63,7 +68,7 @@ function assertSchedulesReady(ctx) {
 
 function assertScheduleSelfOrOwner(ctx, agentId, message) {
   if (ctx.actorKind === "owner") return;
-  if (ctx.actorKind === "agent" && ctx.agentId === agentId) return;
+  if ((ctx.actorKind === "agent" || ctx.actorKind === "controller") && ctx.agentId === agentId) return;
   throw makeToolError(message, "forbidden", 403);
 }
 
@@ -303,9 +308,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
   }
 
   if (toolName === "a2a_list_agents") {
-    if (ctx.agentId && ctx.agentId !== "owner") {
-      store.touchAgentSeen(ctx.agentId);
-    }
+    touchActorSeen(store, ctx);
     const allAgents = typeof formatAgentsPublicList === "function"
       ? formatAgentsPublicList(ctx.rawActor)
       : store.listAgents();
@@ -327,7 +330,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       : ctx.agentId && ctx.agentId !== "owner"
         ? ctx.agentId
         : "owner";
-    if (fromNode !== "owner") store.touchAgentSeen(fromNode);
+    touchActorSeen(store, ctx, fromNode);
 
     const rawTo = Array.isArray(args.to) ? args.to : args.to ? [args.to] : [];
     const uniqTo = [...new Set(rawTo.map((x) => String(x || "").trim()).filter(Boolean))];
@@ -420,9 +423,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
       throw makeToolError("仅 Leader Agent 或机主可查看场景协作模板", "leader_required", 403);
     }
-    if (ctx.agentId && ctx.agentId !== "owner") {
-      store.touchAgentSeen(ctx.agentId);
-    }
+    touchActorSeen(store, ctx);
     const allAgents = typeof formatAgentsPublicList === "function"
       ? formatAgentsPublicList(ctx.rawActor)
       : store.listAgents();
@@ -447,7 +448,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       : ctx.agentId && ctx.agentId !== "owner"
         ? ctx.agentId
         : "owner";
-    if (fromNode !== "owner") store.touchAgentSeen(fromNode);
+    touchActorSeen(store, ctx, fromNode);
 
     const resRun = ctx.workflowService.startRun({
       fromNode,
@@ -477,9 +478,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
       throw makeToolError("仅总管 Agent (Leader) 或机主可查看协作流程", "leader_required", 403);
     }
-    if (ctx.agentId && ctx.agentId !== "owner") {
-      store.touchAgentSeen(ctx.agentId);
-    }
+    touchActorSeen(store, ctx);
     const runId = String(args.run_id || "").trim();
     const ctxId = String(args.context_id || "").trim();
     if (!runId && !ctxId) {
@@ -516,7 +515,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       : ctx.agentId && ctx.agentId !== "owner"
         ? ctx.agentId
         : "owner";
-    if (fromNode !== "owner") store.touchAgentSeen(fromNode);
+    touchActorSeen(store, ctx, fromNode);
 
     const resRelay = ctx.workflowService.relayFromTask(taskId, {
       fromNode,
@@ -530,16 +529,14 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
       ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
     });
-    return { ok: true, ...resRelay };
+    return withFromNodeName({ ok: true, from_node: fromNode, ...resRelay }, store);
   }
 
   if (toolName === "a2a_hub_status") {
     if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
       throw makeToolError("仅 Leader Agent 或机主可查看中台全局健康简报", "leader_required", 403);
     }
-    if (ctx.agentId && ctx.agentId !== "owner") {
-      store.touchAgentSeen(ctx.agentId);
-    }
+    touchActorSeen(store, ctx);
     return buildHubBrief({
       store,
       broker,
@@ -550,7 +547,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
   if (toolName === "a2a_list_threads") {
     assertLeaderReadTool(ctx, "只读查看协作线程");
-    if (ctx.agentId && ctx.agentId !== "owner") store.touchAgentSeen(ctx.agentId);
+    touchActorSeen(store, ctx);
     const scope = String(args.scope || "all").trim().toLowerCase();
     if (scope !== "all" && scope !== "mine") {
       throw makeToolError("scope 只能是 all 或 mine", "invalid_scope", 400);
@@ -572,7 +569,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
   if (toolName === "a2a_get_thread") {
     assertLeaderReadTool(ctx, "只读查看协作线程");
-    if (ctx.agentId && ctx.agentId !== "owner") store.touchAgentSeen(ctx.agentId);
+    touchActorSeen(store, ctx);
     const includeMessages = args.include_messages !== false;
     const thread = readThreadForActor(ctx, args.context_id);
     if (!thread) throw makeToolError("Thread 不存在", "not_found", 404);
@@ -584,7 +581,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
   if (toolName === "a2a_get_task") {
     assertLeaderReadTool(ctx, "只读查看任务");
-    if (ctx.agentId && ctx.agentId !== "owner") store.touchAgentSeen(ctx.agentId);
+    touchActorSeen(store, ctx);
     const taskId = String(args.task_id || "").trim();
     if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
     const detail = taskService.getTaskDetail(taskId);
@@ -637,7 +634,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const leaderId = ctx.actorKind === "owner"
       ? String(args.leader_id || (ctx.agentId !== "owner" ? ctx.agentId : "owner")).trim()
       : ctx.agentId;
-    if (leaderId !== "owner") store.touchAgentSeen(leaderId);
+    touchActorSeen(store, ctx, leaderId);
 
     const hasAck = !threadMissing && args.ack_seq !== undefined && args.ack_seq !== null && args.ack_seq !== "";
     // 传入 ack_seq 时默认不预推进本次新回执水位（实现至少投递一次）；未传时保持旧默认 advance=true 兼容存量客户端
@@ -662,7 +659,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         agentId: leaderId,
         signal,
       });
-      if (leaderId !== "owner") store.touchAgentSeen(leaderId);
+      touchActorSeen(store, ctx, leaderId);
       resUpd = taskService.getLeaderUpdates(leaderId, { ...updOpts, ackSeq: null });
     }
 
@@ -897,9 +894,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const agentId = resolveScheduleAgentId(args);
     const scheduleId = resolveScheduleId(args);
     assertScheduleSelfOrOwner(ctx, agentId, "无权修改其他 Agent 的定时条目");
-    if (ctx.agentId && ctx.agentId !== "owner") {
-      store.touchAgentSeen(ctx.agentId);
-    }
+    touchActorSeen(store, ctx);
     const resSch = ctx.schedules.upsertForAgent(agentId, scheduleId, scheduleWriteBody(args), {
       actor: ctx.rawActor,
     });
@@ -916,9 +911,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const agentId = resolveScheduleAgentId(args);
     const scheduleId = resolveScheduleId(args);
     assertScheduleSelfOrOwner(ctx, agentId, "无权修改其他 Agent 的定时条目");
-    if (ctx.agentId && ctx.agentId !== "owner") {
-      store.touchAgentSeen(ctx.agentId);
-    }
+    touchActorSeen(store, ctx);
     const ok = ctx.schedules.deleteForAgent(agentId, scheduleId, { actor: ctx.rawActor });
     if (!ok) throw makeToolError("定时条目不存在", "not_found", 404);
     return { ok: true };

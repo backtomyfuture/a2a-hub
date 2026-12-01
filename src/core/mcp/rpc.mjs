@@ -23,7 +23,7 @@ async function handleSingleRpc(msg, ctx) {
   }
 
   if (method === "initialize") {
-    if (ctx.agentId && ctx.agentId !== "owner") {
+    if (ctx.actorKind !== "controller" && ctx.agentId && ctx.agentId !== "owner") {
       ctx.store.touchAgentSeen(ctx.agentId);
     } else if (ctx.actorKind === "device" && ctx.rawActor?.id) {
       ctx.store.touchDeviceSeen(ctx.rawActor.id);
@@ -32,7 +32,9 @@ async function handleSingleRpc(msg, ctx) {
     const protocolVersion = typeof clientProto === "string" && clientProto.trim()
       ? clientProto.trim()
       : MCP_PROTOCOL_VERSION;
-    const identityHint = ctx.agentId && ctx.agentId !== "owner"
+    const identityHint = ctx.actorKind === "controller"
+      ? `当前会话已通过控制端凭证安全绑定「${ctx.agentId}」，调用工具无需传入 Token 或 URL。`
+      : ctx.agentId && ctx.agentId !== "owner"
       ? `当前会话已通过凭据安全绑定 Agent「${ctx.agentId}」（角色: ${ctx.role}），调用工具无需传入 Token 或 URL。`
       : `当前会话以机主权限连接（角色视图: ${ctx.role}）。`;
     return {
@@ -61,7 +63,7 @@ async function handleSingleRpc(msg, ctx) {
   }
 
   if (method === "tools/list") {
-    if (ctx.agentId && ctx.agentId !== "owner") {
+    if (ctx.actorKind !== "controller" && ctx.agentId && ctx.agentId !== "owner") {
       ctx.store.touchAgentSeen(ctx.agentId);
     } else if (ctx.actorKind === "device" && ctx.rawActor?.id) {
       ctx.store.touchDeviceSeen(ctx.rawActor.id);

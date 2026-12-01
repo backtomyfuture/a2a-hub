@@ -278,10 +278,22 @@ export class HubStore {
     const trimmed = String(name || "").trim() || "控制端 · 刚刚创建";
     const safeName = trimmed.slice(0, 80);
     const controllerId = String(id || "").trim() || randomId("ctl");
+    if (controllerId === "owner" || !/^[A-Za-z0-9_-]{1,64}$/.test(controllerId)) {
+      const err = new Error("控制端凭证 id 不合法");
+      err.statusCode = 400;
+      err.code = "invalid_id";
+      throw err;
+    }
     if (this.getController(controllerId)) {
       const err = new Error("控制端凭证 id 已存在");
       err.statusCode = 409;
       err.code = "already_exists";
+      throw err;
+    }
+    if (this.getAgent(controllerId) || this.getDevice(controllerId)) {
+      const err = new Error("控制端凭证 id 与已有助手或电脑冲突");
+      err.statusCode = 409;
+      err.code = "id_conflict";
       throw err;
     }
     const now = Date.now();
@@ -318,16 +330,17 @@ export class HubStore {
     this.db.prepare(
       "UPDATE controllers SET token_hash = NULL, revoked_at = ?, updated_at = ? WHERE id = ?"
     ).run(sqlInt(now), sqlInt(now), existing.id);
+    this.db.prepare("DELETE FROM schedules WHERE agent_id = ?").run(existing.id);
     return this.getController(existing.id);
   }
 
   resolveActorName(actorId) {
     const id = String(actorId || "").trim();
     if (!id || id === "owner") return "机主";
-    const controller = this.getController(id);
-    if (controller) return controller.name;
     const agent = this.getAgent(id);
     if (agent) return agent.name;
+    const controller = this.getController(id);
+    if (controller) return controller.name;
     return id;
   }
 
@@ -673,6 +686,7 @@ export class HubStore {
     return this.transaction(() => {
       const existing = this.db.prepare("SELECT device_id FROM agents WHERE id = ?").get(String(id));
       if (!existing) return false;
+      this.db.prepare("DELETE FROM schedules WHERE agent_id = ?").run(String(id));
       this.db.prepare("DELETE FROM agents WHERE id = ?").run(String(id));
       const seq = this.nextSeq();
       this.emitChange({ type: "agent.deleted", seq, agentId: String(id), deviceId: existing.device_id });
@@ -807,6 +821,7 @@ export class HubStore {
       for (const prev of existingRows) {
         if (!keepIds.has(prev.id)) {
           workersChanged = true;
+          this.db.prepare("DELETE FROM schedules WHERE agent_id = ?").run(prev.id);
           this.db.prepare("DELETE FROM agents WHERE id = ?").run(prev.id);
         }
       }

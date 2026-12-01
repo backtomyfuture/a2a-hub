@@ -234,7 +234,6 @@ export function startHubHttpServer({
         req.once("close", onAbort);
         let rpcRes;
         try {
-          touchControllerPresence();
           rpcRes = await handleMcpRpcMessage(rpcPayload, {
             ...mcpCtx,
             store,
@@ -247,6 +246,7 @@ export function startHubHttpServer({
             formatAgentsPublicList,
             signal: ac.signal,
           });
+          touchControllerPresence();
         } finally {
           req.off("close", onAbort);
         }

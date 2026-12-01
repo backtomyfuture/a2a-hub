@@ -334,7 +334,10 @@ export class ScheduleService {
 
   upsertForAgent(agentId, scheduleId, body = {}, { actor = null, now = Date.now() } = {}) {
     const agent = this.store.getAgent(agentId);
-    if (!agent) {
+    const controller = !agent && typeof this.store.getController === "function"
+      ? this.store.getController(agentId)
+      : null;
+    if (!agent && !(controller && !controller.revoked)) {
       throw makeScheduleError(`Agent 不存在: ${agentId}`, 404, "not_found");
     }
     const existing = this.store.getSchedule(agentId, scheduleId);

@@ -15,6 +15,7 @@ import {
   renderAttachmentsBar,
   showToast,
   agentsInOnlineCount,
+  isControlPlaneLeader,
   onlineFractionLabel,
   sortAgentsForDisplay,
   sortDevicesForDisplay,
@@ -432,7 +433,9 @@ export function renderHomeView(container, refreshFn) {
     devices.length > 0 && countableDevices.length === 0
       ? "已暂停"
       : `${onlineDevices}/${countableDevices.length} <span class="kpi-num-unit">台电脑在线</span>`;
-  const agentKpi = agents.length > 0 && countableAgents.length === 0 ? "已暂停" : `${onlineAgents}/${countableAgents.length}`;
+  const agentKpi = agents.length > 0 && countableAgents.length === 0
+    ? (agents.some((agent) => !isControlPlaneLeader(agent)) ? "已暂停" : `${onlineAgents}/${countableAgents.length}`)
+    : `${onlineAgents}/${countableAgents.length}`;
   const activeSlots = devices.reduce((sum, d) => sum + Number(d.active_count || 0), 0);
   const totalSlots = devices.filter((d) => d.enabled !== false).reduce((sum, d) => sum + Number(d.max_concurrent || 0), 0);
 

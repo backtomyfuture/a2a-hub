@@ -44,13 +44,21 @@ export async function handleControllerRoutes(ctx) {
   if (method === "POST" && pathname === "/api/v1/admin/controllers") {
     if (!requireOwner(res, actor)) return true;
     const body = await readJsonBody(req);
-    const { controller, token } = store.createController({ name: body.name, id: body.id });
-    return sendJson(res, 201, {
-      ok: true,
-      controller,
-      token,
-      mcp_onboarding: mcpOnboardingFor(ctx, controller, token),
-    });
+    if (body && Object.prototype.hasOwnProperty.call(body, "id")) {
+      return sendError(res, 400, "控制端凭证 id 由中台签发，不能自行指定", "invalid_id");
+    }
+    try {
+      const { controller, token } = store.createController({ name: body.name });
+      return sendJson(res, 201, {
+        ok: true,
+        controller,
+        token,
+        mcp_onboarding: mcpOnboardingFor(ctx, controller, token),
+      });
+    } catch (err) {
+      const status = Number(err?.statusCode) || 400;
+      return sendError(res, status, err.message, err.code || "create_failed");
+    }
   }
 
   let m = /^\/api\/v1\/admin\/controllers\/([^/]+)\/rotate$/.exec(pathname);

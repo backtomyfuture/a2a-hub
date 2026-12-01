@@ -33,7 +33,7 @@
   - `GET /api/v1/state` (`owner`)
   - `GET /api/v1/status/brief`（`owner`、`leader` 或控制端 `controller`：一句话全局健康简报、全量状态计数、阻塞/异常摘要；助手在线分母不含仅作控制端用的无设备 Leader）
   - `GET /api/v1/poll?since=<seq>&timeout=<sec<=40>` (`owner`)
-  - 控制出口凭证（仅 `owner`）：`GET|POST /api/v1/admin/controllers`，`POST /api/v1/admin/controllers/:id/rotate`，`POST /api/v1/admin/controllers/:id/revoke`。签发 `ah_ctl_` 控制端 Token，不写入 `agents` 表；权限对齐 Leader 控制面，不能审批、不能改 `driver=hub` 调度。MCP 入口 `/api/v1/mcp` 接受该 Token（Bearer 或过渡期 `?token=`）；`DELETE` 结束该控制端会话。HTTP 在场为最近一次成功请求后 3 分钟；stdio 随进程进出。推荐在控制台「设置 → 允许外部助手指挥中台」签发，不必先创建 Leader。机主 Token 过渡期仍可连 MCP，但不推荐（会共用水位 `actor_id=owner`）。
+  - 控制出口凭证（仅 `owner`）：`GET|POST /api/v1/admin/controllers`，`POST /api/v1/admin/controllers/:id/rotate`，`POST /api/v1/admin/controllers/:id/revoke`。签发 `ah_ctl_` 控制端 Token，不写入 `agents` 表；权限对齐 Leader 控制面，可管理自己的 `edge` 定时条目，不能审批、不能改 `driver=hub` 调度。签发接口不接受自选 id。MCP 入口 `/api/v1/mcp` 接受该 Token（Bearer 或过渡期 `?token=`）；`DELETE` 结束该控制端会话。HTTP 在场为最近一次成功请求后 3 分钟；stdio 随进程进出。推荐在控制台「设置 → 允许外部助手指挥中台」签发，不必先创建 Leader。机主 Token 过渡期仍可连 MCP，但不推荐（会共用水位 `actor_id=owner`）。
 - **电脑宿主设备**：
   - `POST|GET /api/v1/devices`, `PATCH|DELETE /api/v1/devices/:id`, `POST /api/v1/devices/:id/rotate-token` (`owner`)
   - `POST /api/v1/devices/:id/sync`, `GET /api/v1/devices/:id/poll` (`device` 仅限自身或 `owner`)

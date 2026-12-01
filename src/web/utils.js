@@ -519,6 +519,7 @@ export function sortDevicesForDisplay(devices = []) {
 // 在线 X/Y 只统计还在用的。整机暂停，或这个 Agent 自己暂停，分子分母都不进。
 
 // 独立/云端、无设备的总管在阶段 A 视为「控制端用 Leader」，不计入助手在线分母。
+// 与 src/core/control-plane.mjs 的同名函数保持同一口径（零构建前端不能 import core）。
 export function isControlPlaneLeader(agent) {
   if (!agent || agent.role !== "leader") return false;
   if (agent.kind === "device-worker") return false;
@@ -540,8 +541,11 @@ export function agentsInOnlineCount(agents, { deviceEnabled = true, pausedDevice
 export function onlineFractionLabel(agents, options = {}) {
   const list = agents || [];
   const active = agentsInOnlineCount(list, options);
-  if (options.deviceEnabled === false || (list.length > 0 && active.length === 0)) return "已暂停";
-  if (!active.length) return "";
+  if (options.deviceEnabled === false) return "已暂停";
+  if (!active.length) {
+    const roster = list.filter((agent) => agent && !isControlPlaneLeader(agent));
+    return roster.length > 0 ? "已暂停" : "";
+  }
   const online = active.filter((agent) => agent.online).length;
   return `在线 ${online}/${active.length}`;
 }

@@ -8,7 +8,7 @@ import { HTTP_CONTROLLER_LEASE_MS } from "../src/core/controller-presence.mjs";
 import { isControlPlaneLeader } from "../src/core/control-plane.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { buildHubBrief, HubHealthMonitor } from "../src/core/hub-health.mjs";
-import { agentsInOnlineCount, isControlPlaneLeader as webIsControlPlaneLeader } from "../src/web/utils.js";
+import { agentsInOnlineCount, isControlPlaneLeader as webIsControlPlaneLeader, onlineFractionLabel } from "../src/web/utils.js";
 
 function callTool(client, id, name, arguments_) {
   return client.post("/api/v1/mcp", {
@@ -66,6 +66,25 @@ test("控制出口阶段 A：签发后派单、水位隔离、撤销、在场租
     assert.doesNotMatch(createdA.mcp_onboarding.http_json, /\?token=/);
 
     const createdB = await owner.post("/api/v1/admin/controllers", { name: "办公室 Cursor" });
+    assert.equal(createdB.ok, true);
+    assert.notEqual(createdB.controller.id, "owner");
+    assert.match(createdB.token, /^ah_ctl_/);
+
+    await assert.rejects(
+      () => owner.post("/api/v1/admin/controllers", { name: "恶意自选", id: "owner" }),
+      (err) => err.status === 400 && err.code === "invalid_id"
+    );
+    await assert.rejects(
+      () => owner.post("/api/v1/admin/controllers", { name: "冲突自选", id: "worker-1" }),
+      (err) => err.status === 400 && err.code === "invalid_id"
+    );
+    await assert.rejects(
+      () => owner.post("/api/v1/admin/controllers", { name: "非法自选", id: "../x" }),
+      (err) => err.status === 400 && err.code === "invalid_id"
+    );
+    assert.throws(() => rt.store.createController({ name: "直接指定机主", id: "owner" }));
+    assert.throws(() => rt.store.createController({ name: "直接指定助手", id: "worker-1" }));
+
     const ctlA = new GatewayClient(rt.url, { token: createdA.token });
     const ctlB = new GatewayClient(rt.url, { token: createdB.token });
 
@@ -140,13 +159,50 @@ test("控制出口阶段 A：签发后派单、水位隔离、撤销、在场租
       task_template: { title: "早报", input_text: "写早报" },
     }));
     assert.equal(hubSched.ok, false);
-    assert.ok(["owner_required", "forbidden"].includes(hubSched.error), hubSched.error);
+    assert.equal(hubSched.error, "forbidden");
 
     const trigger = content(await callTool(ctlB, 11, "a2a_run_schedule_now", {
       agent_id: "worker-1",
       schedule_id: "morning",
     }));
     assert.equal(trigger.ok, false);
+    assert.equal(trigger.error, "owner_required");
+
+    const selfEdge = content(await callTool(ctlB, 20, "a2a_create_schedule", {
+      agent_id: createdB.controller.id,
+      schedule_id: "evening-check",
+      name: "晚间检查",
+      driver: "edge",
+      every: "30m",
+    }));
+    assert.equal(selfEdge.ok, true, JSON.stringify(selfEdge));
+    assert.equal(selfEdge.schedule.driver, "edge");
+
+    const listedSelf = content(await callTool(ctlB, 21, "a2a_list_schedules", {}));
+    assert.equal(listedSelf.ok, true);
+    assert.ok((listedSelf.schedules || []).some((s) => s.id === "evening-check"));
+
+    const otherEdge = content(await callTool(ctlB, 22, "a2a_create_schedule", {
+      agent_id: "worker-1",
+      schedule_id: "worker-edge",
+      name: "他人条目",
+      driver: "edge",
+      every: "15m",
+    }));
+    assert.equal(otherEdge.ok, false);
+    assert.equal(otherEdge.error, "forbidden");
+
+    const deletedEdge = content(await callTool(ctlB, 23, "a2a_delete_schedule", {
+      agent_id: createdB.controller.id,
+      schedule_id: "evening-check",
+    }));
+    assert.equal(deletedEdge.ok, true);
+
+    await owner.post("/api/v1/agents", { id: "tmp-sched", name: "临时", role: "worker" });
+    rt.schedules.upsertForAgent("tmp-sched", "tmp", { name: "临", driver: "edge", every: "1h" });
+    assert.ok(rt.store.getSchedule("tmp-sched", "tmp"));
+    assert.equal(rt.store.deleteAgent("tmp-sched"), true);
+    assert.equal(rt.store.getSchedule("tmp-sched", "tmp"), null);
 
     await assert.rejects(
       () => ctlB.post("/api/v1/admin/settings", { notify_on: "all" }),
@@ -223,6 +279,8 @@ test("控制出口阶段 A：HTTP 3 分钟在场租约、DELETE 立即离场，�
     const countable = agentsInOnlineCount([museAgent, { ...worker, enabled: true }]);
     assert.equal(countable.some((a) => a.id === "muse"), false);
     assert.ok(countable.some((a) => a.id === worker.id));
+    assert.equal(onlineFractionLabel([museAgent]), "");
+    assert.equal(onlineFractionLabel([museAgent, { ...worker, enabled: false }]), "已暂停");
 
     const brief = buildHubBrief({ store: rt.store, broker: rt.broker, now: Date.now() });
     assert.equal(brief.counts.agents_total, 1);
