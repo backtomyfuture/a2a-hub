@@ -1,0 +1,271 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { GatewayClient } from "../src/client/gateway-client.mjs";
+import { startHubRuntime } from "../src/core/hub-runtime.mjs";
+
+const SCHEDULE_TOOLS = [
+  "a2a_list_schedules",
+  "a2a_create_schedule",
+  "a2a_delete_schedule",
+  "a2a_run_schedule_now",
+];
+
+function callTool(client, id, name, arguments_) {
+  return client.post("/api/v1/mcp", {
+    jsonrpc: "2.0",
+    id,
+    method: "tools/call",
+    params: { name, arguments: arguments_ },
+  });
+}
+
+function content(res) {
+  return res?.result?.structuredContent || {};
+}
+
+async function listToolNames(client, id) {
+  const res = await client.post("/api/v1/mcp", {
+    jsonrpc: "2.0",
+    id,
+    method: "tools/list",
+  });
+  return (res.result?.tools || []).map((t) => t.name);
+}
+
+test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射现有 REST 语义与权限", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-sched-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "sched_owner_tok", AH_TIMEZONE: "Asia/Shanghai" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "sched_owner_tok" });
+    const leaderCreated = await owner.post("/api/v1/agents", {
+      id: "muse",
+      platform: "muse",
+      name: "Muse",
+      role: "leader",
+    });
+    const workerCreated = await owner.post("/api/v1/agents", {
+      id: "gemini",
+      platform: "gemini",
+      name: "Gemini",
+      role: "worker",
+    });
+    const otherLeaderCreated = await owner.post("/api/v1/agents", {
+      id: "claude",
+      platform: "claude",
+      name: "Claude",
+      role: "leader",
+    });
+    const deviceCreated = await owner.post("/api/v1/devices", { id: "mac-mini", name: "Mac mini" });
+
+    const leader = new GatewayClient(rt.url, { token: leaderCreated.token });
+    const worker = new GatewayClient(rt.url, { token: workerCreated.token });
+    const otherLeader = new GatewayClient(rt.url, { token: otherLeaderCreated.token });
+    const device = new GatewayClient(rt.url, { token: deviceCreated.token });
+
+    const workerNames = await listToolNames(worker, 1);
+    const leaderNames = await listToolNames(leader, 2);
+    const ownerNames = await listToolNames(owner, 3);
+
+    for (const name of SCHEDULE_TOOLS) {
+      assert.equal(workerNames.includes(name), false, `Worker 的 tools/list 不得出现 ${name}`);
+      assert.ok(leaderNames.includes(name), `Leader 的 tools/list 应包含 ${name}`);
+      assert.ok(ownerNames.includes(name), `机主的 tools/list 应包含 ${name}`);
+    }
+    const leaderToolsRes = await leader.post("/api/v1/mcp", { jsonrpc: "2.0", id: 4, method: "tools/list" });
+    const listTool = (leaderToolsRes.result.tools || []).find((t) => t.name === "a2a_list_schedules");
+    assert.equal(listTool?.annotations?.readOnlyHint, true);
+
+    // Worker 直接调用被角色过滤拒绝
+    const workerDenied = await callTool(worker, 10, "a2a_list_schedules", {});
+    assert.equal(workerDenied.result.isError, true);
+    assert.equal(content(workerDenied).error, "leader_required");
+
+    const deviceDenied = await callTool(device, 11, "a2a_list_schedules", {});
+    assert.equal(deviceDenied.result.isError, true);
+    assert.equal(content(deviceDenied).error, "forbidden");
+
+    // 机主经 MCP 创建中台派发条目后，REST 与控制台同源接口能看到同一条
+    const created = await callTool(owner, 20, "a2a_create_schedule", {
+      agent_id: "gemini",
+      schedule_id: "morning-brief",
+      name: "每日早报",
+      driver: "hub",
+      cron_expr: "0 9 * * *",
+      timezone: "Asia/Shanghai",
+      summary: "每天早上整理简报",
+      task_template: {
+        to: "gemini",
+        title: "每日早报",
+        input_text: "请整理一份今日简报",
+        timeout_sec: 600,
+      },
+    });
+    assert.equal(created.result.isError, false, `创建失败: ${JSON.stringify(content(created))}`);
+    const createdSch = content(created).schedule;
+    assert.equal(createdSch.id, "morning-brief");
+    assert.equal(createdSch.agent_id, "gemini");
+    assert.equal(createdSch.driver, "hub");
+    assert.equal(createdSch.enabled, true);
+    assert.ok(createdSch.next_expected_at, "启用中的 hub 条目应带下一次触发时间");
+
+    const restList = await owner.get("/api/v1/schedules");
+    const restHit = (restList.schedules || []).find((s) => s.id === "morning-brief" && s.agent_id === "gemini");
+    assert.ok(restHit, "REST GET /api/v1/schedules 应能看到 MCP 刚建的同一条记录");
+    assert.equal(restHit.name, "每日早报");
+    assert.equal(restHit.cron_expr, "0 9 * * *");
+
+    const listed = await callTool(owner, 21, "a2a_list_schedules", { agent_id: "gemini" });
+    assert.equal(content(listed).ok, true);
+    assert.ok((content(listed).schedules || []).some((s) => s.id === "morning-brief"));
+    const listedItem = content(listed).schedules.find((s) => s.id === "morning-brief");
+    assert.ok("next_expected_at" in listedItem);
+    assert.ok("last_run" in listedItem);
+
+    // 立即运行产生真实任务，source 与 REST 手动触发一致
+    const triggered = await callTool(owner, 22, "a2a_run_schedule_now", {
+      agent_id: "gemini",
+      schedule_id: "morning-brief",
+    });
+    assert.equal(triggered.result.isError, false, `立即运行失败: ${JSON.stringify(content(triggered))}`);
+    const task = content(triggered).task;
+    assert.ok(task?.id, "a2a_run_schedule_now 应产生一条真实任务");
+    assert.equal(task.schedule_id, "morning-brief");
+    assert.equal(task.source, "manual");
+    assert.equal(task.to_agent_id, "gemini");
+    const stored = rt.store.getTask(task.id);
+    assert.ok(stored, "任务应写入存储，回执链路与定时触发共用 TaskService");
+    assert.equal(stored.source, "manual");
+
+    const afterRun = await callTool(owner, 23, "a2a_list_schedules", { agent_id: "gemini" });
+    const afterItem = content(afterRun).schedules.find((s) => s.id === "morning-brief");
+    assert.equal(afterItem.last_run?.id, task.id);
+    assert.ok(afterItem.last_run?.title);
+
+    // 暂停走 update 的 enabled:false，不靠删除
+    const paused = await callTool(owner, 24, "a2a_create_schedule", {
+      agent_id: "gemini",
+      schedule_id: "morning-brief",
+      enabled: false,
+    });
+    assert.equal(content(paused).schedule.enabled, false);
+    assert.equal(content(paused).schedule.health, "paused");
+    const restPaused = await owner.get("/api/v1/agents/gemini/schedules");
+    assert.equal(restPaused.schedules.find((s) => s.id === "morning-brief").enabled, false);
+    assert.ok(restPaused.muted_schedules.includes("morning-brief"));
+
+    // 模板执行控制字段与非法 timeout_sec 不得被 MCP 放行
+    const forbidden = await callTool(owner, 25, "a2a_create_schedule", {
+      agent_id: "gemini",
+      schedule_id: "evil-job",
+      driver: "hub",
+      cron_expr: "0 10 * * *",
+      task_template: {
+        to: "gemini",
+        title: "越权",
+        params: { command: "rm -rf /" },
+      },
+    });
+    assert.equal(forbidden.result.isError, true);
+    assert.equal(content(forbidden).error, "exec_control_key_forbidden");
+
+    const badTimeout = await callTool(owner, 26, "a2a_create_schedule", {
+      agent_id: "gemini",
+      schedule_id: "bad-timeout",
+      driver: "hub",
+      cron_expr: "0 11 * * *",
+      task_template: { to: "gemini", title: "坏超时", timeout_sec: -1 },
+    });
+    assert.equal(badTimeout.result.isError, true);
+    assert.equal(content(badTimeout).error, "invalid_timeout_sec");
+
+    // Leader 不得创建/修改/删除/触发 hub 条目，也不得查看其他 Agent 的条目
+    const leaderHubDenied = await callTool(leader, 30, "a2a_create_schedule", {
+      agent_id: "gemini",
+      schedule_id: "leader-hub",
+      driver: "hub",
+      cron_expr: "0 8 * * *",
+      task_template: { to: "gemini", title: "越权派发", input_text: "no" },
+    });
+    assert.equal(leaderHubDenied.result.isError, true);
+    assert.equal(content(leaderHubDenied).error, "forbidden");
+
+    const leaderListOther = await callTool(leader, 31, "a2a_list_schedules", { agent_id: "gemini" });
+    assert.equal(leaderListOther.result.isError, true);
+    assert.equal(content(leaderListOther).error, "forbidden");
+
+    const leaderSelfHub = await callTool(leader, 34, "a2a_create_schedule", {
+      agent_id: "muse",
+      schedule_id: "muse-hub",
+      driver: "hub",
+      cron_expr: "0 8 * * *",
+      task_template: { to: "gemini", title: "自己挂中台派发", input_text: "no" },
+    });
+    assert.equal(leaderSelfHub.result.isError, true);
+    assert.equal(content(leaderSelfHub).error, "owner_required");
+
+    const leaderRunDenied = await callTool(leader, 32, "a2a_run_schedule_now", {
+      agent_id: "gemini",
+      schedule_id: "morning-brief",
+    });
+    assert.equal(leaderRunDenied.result.isError, true);
+    assert.equal(content(leaderRunDenied).error, "owner_required");
+
+    const leaderDeleteHub = await callTool(leader, 33, "a2a_delete_schedule", {
+      agent_id: "gemini",
+      schedule_id: "morning-brief",
+    });
+    assert.equal(leaderDeleteHub.result.isError, true);
+    assert.equal(["forbidden", "owner_required"].includes(content(leaderDeleteHub).error), true);
+
+    // Leader 可以管理自己的 edge 条目
+    const edgeCreated = await callTool(leader, 40, "a2a_create_schedule", {
+      agent_id: "muse",
+      id: "muse-watch",
+      name: "自己的打卡",
+      driver: "edge",
+      every: "1h",
+    });
+    assert.equal(edgeCreated.result.isError, false, `Leader 创建自身 edge 失败: ${JSON.stringify(content(edgeCreated))}`);
+    assert.equal(content(edgeCreated).schedule.driver, "edge");
+    const selfList = await callTool(leader, 41, "a2a_list_schedules", {});
+    assert.equal(selfList.result.isError, false);
+    assert.ok(content(selfList).schedules.some((s) => s.id === "muse-watch"));
+
+    const otherSees = await callTool(otherLeader, 42, "a2a_list_schedules", { agent_id: "muse" });
+    assert.equal(otherSees.result.isError, true);
+    assert.equal(content(otherSees).error, "forbidden");
+
+    const deletedEdge = await callTool(leader, 43, "a2a_delete_schedule", {
+      agent_id: "muse",
+      schedule_id: "muse-watch",
+    });
+    assert.equal(content(deletedEdge).ok, true);
+
+    const deletedHub = await callTool(owner, 44, "a2a_delete_schedule", {
+      agent_id: "gemini",
+      schedule_id: "morning-brief",
+    });
+    assert.equal(content(deletedHub).ok, true);
+    const restAfter = await owner.get("/api/v1/schedules");
+    assert.equal((restAfter.schedules || []).some((s) => s.id === "morning-brief"), false);
+
+    const missing = await callTool(owner, 45, "a2a_delete_schedule", {
+      agent_id: "gemini",
+      schedule_id: "morning-brief",
+    });
+    assert.equal(missing.result.isError, true);
+    assert.equal(content(missing).error, "not_found");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

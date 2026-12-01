@@ -72,3 +72,10 @@ Content-Type: application/json
 - **上传文件**：`POST /api/v1/files`（支持 JSON `{"name":"probe.txt","content":"..."}` 或二进制流 + `X-File-Name` 请求头），返回 `file.uri`（`hub://files/<id>`）与 `file.download_path`。
 - **派单挂载附件**：在 `POST /api/v1/tasks` 请求体传入 `"attachments": [{"uri": "hub://files/<id>"}]`（或直接传 URI 字符串数组），Hub 会在同一事务内自动将该文件授权给**所有**受派节点（包括多节点扇出的全部子任务）。
 - **读取/下载附件**：`GET /api/v1/files/<file_id>`（或查看元数据 `GET /api/v1/files/<file_id>/meta`）。若通过 MCP 接入，可直接调用 `a2a_upload_file` 与 `a2a_read_file`。
+
+## 7. 定时任务（MCP 映射现有 REST，不另建模型）
+- 查看：`GET /api/v1/schedules`（仅机主）或 `GET /api/v1/agents/<agent_id>/schedules`（机主或该 Agent 自身）。MCP：`a2a_list_schedules`。返回带 `next_expected_at` 与最近一次运行摘要。总管 Agent 只能看自己的条目。
+- 新建或更新（含暂停）：`PUT /api/v1/agents/<agent_id>/schedules/<schedule_id>`。MCP：`a2a_create_schedule`（upsert）。暂停请传 `enabled: false`，不要删除。`driver=hub` 的中台派发仅机主可增改删；模板 `params` 与其余位置严禁 `command` / `cwd` / `env` 等执行控制字段，`timeout_sec` 只允许出现在模板顶层。
+- 删除：`DELETE /api/v1/agents/<agent_id>/schedules/<schedule_id>`。MCP：`a2a_delete_schedule`。`driver=hub` 仅机主可删。
+- 立即运行：`POST /api/v1/agents/<agent_id>/schedules/<schedule_id>/trigger`（严格限机主）。MCP：`a2a_run_schedule_now`。触发后产生真实任务，回执链路与定时触发一致。
+- 这组 MCP 工具只对 Leader / 机主可见，执行员的 `tools/list` 中不会出现。
