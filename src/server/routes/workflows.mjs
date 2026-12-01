@@ -128,6 +128,8 @@ export async function handleWorkflowRoutes(ctx) {
         actor,
         contextId: body.context_id || "",
         priority: body.priority,
+        timeoutSec: body.timeout_sec,
+        maxRetries: body.max_retries,
       });
       return sendJson(res, 201, { ok: true, ...resRun });
     }

@@ -82,6 +82,8 @@ export async function handleTaskRoutes(ctx) {
         contextId: body.context_id || "",
         priority: body.priority,
         model: body.model || "",
+        timeoutSec: body.timeout_sec,
+        maxRetries: body.max_retries,
       });
       return sendJson(res, 201, { ok: true, ...wfRes });
     }
@@ -182,6 +184,8 @@ export async function handleTaskRoutes(ctx) {
       actor,
       priority: body.priority,
       model: body.model || "",
+      timeoutSec: body.timeout_sec,
+      maxRetries: body.max_retries,
     });
     return sendJson(res, 201, { ok: true, ...resRelay });
   }

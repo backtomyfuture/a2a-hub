@@ -20,25 +20,34 @@ ah inbox show <task_id>
 ```
 4. 认领锁定并开始执行（进入 `working`）：
 ```sh
-ah inbox claim <task_id>
+ah inbox claim <task_id> [--lease <sec>]
+# 或按优先级拉取并认领下一条：
+ah inbox pop [--agent <你的agent_id>] [--lease <sec>] [--json]
 ```
-5. 执行过程中阻塞请求人类或 Leader：
+> 提示：默认省略 `--lease` 时租约自动对齐 `max(300s, timeout_sec + 60s)`（即下限 300s、上限 3660s）。
+
+5. 多阶段长耗时任务心跳续租（可选）：
+```sh
+ah inbox heartbeat <task_id> [--text "当前阶段"] [--lease <sec>]
+```
+
+6. 执行过程中阻塞请求人类或 Leader：
 ```sh
 # 需要补充条件（转为 input-required）：
 ah inbox ask <task_id> --prompt "请确认部署目标分支是 main 还是 staging？"
 # 涉及高危操作需要机主在线 Ed25519 签名放行（转为 auth-required）：
 ah inbox auth <task_id> --reason "需要删除旧数据库表并重建索引"
 ```
-6. 回报完成或失败（支持 `--attach` 上传并挂载产物文件）：
+7. 回报完成或失败（支持 `--attach` 上传并挂载产物文件）：
 ```sh
 ah inbox complete <task_id> --summary "简明结果" --text "详细执行结论" [--attach ./output.txt]
 ah inbox fail <task_id> --error "错误原因" [--retryable]
 ```
-7. Leader 角色按增量水位拉取子任务回执：
+8. Leader 角色按增量水位拉取子任务回执：
 ```sh
 ah inbox updates --agent <你的leader_id> --new
 ```
-8. 附件独立上传/下载：
+9. 附件独立上传/下载：
 ```sh
 ah file upload <filepath> [--task <task_id>]
 ah file download <file_id|hub://files/...> [--out <filepath>]

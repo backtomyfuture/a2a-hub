@@ -276,6 +276,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           contextId: args.context_id || "",
           priority: args.priority,
           model: args.model || "",
+          ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
+          ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
         })
       : taskService.dispatchTasks({
           fromNode,
@@ -288,6 +290,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           params: args.params || {},
           attachments: Array.isArray(args.attachments) ? args.attachments : [],
           actor: ctx.rawActor,
+          ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
+          ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
         });
 
     const warnings = buildDispatchWarnings({ tasks: dispatched.tasks, store, broker });
@@ -379,6 +383,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       attachments: Array.isArray(args.attachments) ? args.attachments : [],
       actor: ctx.rawActor,
       contextId: args.context_id || "",
+      ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
+      ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
     });
     const hasConfirmGate = Boolean(resRun.workflow_run?.steps?.some((s) => s.confirm_after));
     return {
@@ -444,6 +450,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       summarizePrompt: args.summarize_prompt || "",
       attachments: Array.isArray(args.attachments) ? args.attachments : [],
       actor: ctx.rawActor,
+      ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
+      ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
     });
     return { ok: true, ...resRelay };
   }

@@ -5,7 +5,7 @@
 import { actorCanAccessFile } from "../server/auth.mjs";
 import { randomId, serializeMessage, serializeTask } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
-import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN } from "./config.mjs";
+import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
 import { signDecision } from "./approval-sign.mjs";
 
 export const A2A_STATES = new Set([
@@ -191,7 +191,13 @@ export class TaskService {
     const finalContextId = String(contextId || "").trim() || randomId("ctx");
     const safePriority = Math.min(Math.max(Number(priority || 5), 1), 10);
     const safeTimeout = clampTimeoutSec(timeoutSec);
-    const safeMaxRetries = Math.min(Math.max(Number(maxRetries ?? MAX_RETRIES), 0), 5);
+    const rawMaxRetries =
+      maxRetries !== undefined && maxRetries !== null && maxRetries !== ""
+        ? Number(maxRetries)
+        : MAX_RETRIES;
+    const safeMaxRetries = Number.isFinite(rawMaxRetries)
+      ? Math.min(Math.max(Math.trunc(rawMaxRetries), 0), 5)
+      : MAX_RETRIES;
     const now = Date.now();
 
     return this.store.transaction(() => {
@@ -336,7 +342,22 @@ export class TaskService {
     });
   }
 
-  claimNext({ agentIds, claimant, leaseSec = this.defaultLeaseSec } = {}) {
+  _resolveLeaseSec(leaseSec, timeoutSec) {
+    if (leaseSec !== undefined && leaseSec !== null && leaseSec !== "") {
+      const n = Number(leaseSec);
+      if (!Number.isFinite(n) || n <= 0) {
+        throw makeError("lease_sec 必须是大于 0 的数字", 400, "invalid_lease_sec");
+      }
+      return Math.min(Math.max(Math.trunc(n), MIN_TASK_LEASE_SEC), MAX_TASK_LEASE_SEC);
+    }
+    const aligned = Math.max(
+      Number(this.defaultLeaseSec) || DEFAULT_TASK_LEASE_SEC,
+      clampTimeoutSec(timeoutSec) + TASK_LEASE_GRACE_SEC
+    );
+    return Math.min(Math.max(aligned, MIN_TASK_LEASE_SEC), MAX_TASK_LEASE_SEC);
+  }
+
+  claimNext({ agentIds, claimant, leaseSec } = {}) {
     const ids = [...new Set((Array.isArray(agentIds) ? agentIds : [agentIds]).map((x) => String(x || "").trim()).filter(Boolean))];
     if (!ids.length) return null;
 
@@ -375,7 +396,7 @@ export class TaskService {
     });
   }
 
-  claimTaskById(taskId, { claimant, allowedAgentIds = null, leaseSec = this.defaultLeaseSec } = {}) {
+  claimTaskById(taskId, { claimant, allowedAgentIds = null, leaseSec } = {}) {
     return this.store.transaction(() => {
       const row = this.store.db.prepare("SELECT * FROM tasks WHERE id = ?").get(String(taskId));
       if (!row) throw makeError("任务不存在", 404, "task_not_found");
@@ -395,7 +416,7 @@ export class TaskService {
 
   _claimRow(row, { claimant, leaseSec }) {
     const now = Date.now();
-    const safeLease = Math.min(Math.max(Number(leaseSec || this.defaultLeaseSec), MIN_TASK_LEASE_SEC), MAX_TASK_LEASE_SEC);
+    const safeLease = this._resolveLeaseSec(leaseSec, row.timeout_sec);
     const leaseUntil = now + safeLease * 1000;
     const seq = this.store.nextSeq();
 
@@ -449,7 +470,7 @@ export class TaskService {
       .run(next?.id ?? null, String(agentId), String(finishedTaskId));
   }
 
-  heartbeat(taskId, { actorId, progress = {}, leaseSec = this.defaultLeaseSec } = {}) {
+  heartbeat(taskId, { actorId, progress = {}, leaseSec } = {}) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeError("任务不存在", 404, "task_not_found");
@@ -457,7 +478,7 @@ export class TaskService {
         throw makeError(`任务状态为 ${task.state}，仅 working 支持心跳续约`, 409, "invalid_state");
       }
       const now = Date.now();
-      const safeLease = Math.min(Math.max(Number(leaseSec || this.defaultLeaseSec), MIN_TASK_LEASE_SEC), MAX_TASK_LEASE_SEC);
+      const safeLease = this._resolveLeaseSec(leaseSec, task.timeout_sec);
       const leaseUntil = now + safeLease * 1000;
       const mergedProgress = { ...(task.progress || {}), ...(progress && typeof progress === "object" ? progress : {}), updated_at: now };
 
@@ -1433,13 +1454,30 @@ export class TaskService {
 
     const reclaimed = [];
     for (const row of staleRows) {
-      const canRetry = Number(row.retry_count) < Number(row.max_retries);
-      const updated = this.fail(row.id, {
-        actorId: "hub-stale-reaper",
-        error: "task_lease_expired",
-        retryable: canRetry,
-      });
-      reclaimed.push(updated);
+      try {
+        const updated = this.store.transaction(() => {
+          // 事务内二次核对当前状态、租约是否仍过期及认领时间，防止扫描间隙刚续租或重认领被误杀
+          const cur = this.store.getTask(row.id);
+          if (!cur || cur.state !== "working") return null;
+          const isExpired =
+            cur.lease_until !== null && cur.lease_until !== undefined
+              ? Number(cur.lease_until) < now
+              : Number(cur.updated_at) < staleCutoff;
+          if (!isExpired) return null;
+          if ((cur.claimed_at ?? null) !== (row.claimed_at ?? null)) return null;
+
+          const canRetry = Number(cur.retry_count) < Number(cur.max_retries);
+          return this.fail(cur.id, {
+            actorId: "hub-stale-reaper",
+            error: "task_lease_expired",
+            retryable: canRetry,
+          });
+        });
+        if (updated) reclaimed.push(updated);
+      } catch (err) {
+        // 仅忽略并发状态变化（409），避免单条竞态中断本轮其余任务回收；磁盘或 SQLite 异常仍向外抛出
+        if (err?.statusCode !== 409) throw err;
+      }
     }
     return reclaimed;
   }

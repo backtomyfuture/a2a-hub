@@ -1,6 +1,6 @@
 // 统一 Hub HTTP 客户端（GatewayClient），供电脑设备守护进程、独立 Agent 进程与 ah CLI 共用。
 
-import { BROWSER_USER_AGENT, DEFAULT_TASK_LEASE_SEC } from "../core/config.mjs";
+import { BROWSER_USER_AGENT } from "../core/config.mjs";
 
 export class GatewayClient {
   constructor(baseUrl, { token = "", fetchFn = globalThis.fetch, defaultTimeoutMs = 20_000 } = {}) {
@@ -194,23 +194,23 @@ export class GatewayClient {
     });
   }
 
-  claimNext({ agentIds = null, leaseSec = DEFAULT_TASK_LEASE_SEC } = {}) {
+  claimNext({ agentIds = null, leaseSec } = {}) {
     return this.post("/api/v1/tasks/claim", {
       ...(Array.isArray(agentIds) ? { agent_ids: agentIds } : {}),
-      lease_sec: leaseSec,
+      ...(leaseSec !== undefined && leaseSec !== null && leaseSec !== "" ? { lease_sec: leaseSec } : {}),
     });
   }
 
-  claimTask(taskId, { leaseSec = DEFAULT_TASK_LEASE_SEC } = {}) {
+  claimTask(taskId, { leaseSec } = {}) {
     return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/claim`, {
-      lease_sec: leaseSec,
+      ...(leaseSec !== undefined && leaseSec !== null && leaseSec !== "" ? { lease_sec: leaseSec } : {}),
     });
   }
 
-  heartbeat(taskId, { progress = {}, leaseSec = DEFAULT_TASK_LEASE_SEC } = {}) {
+  heartbeat(taskId, { progress = {}, leaseSec } = {}) {
     return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/heartbeat`, {
       progress,
-      lease_sec: leaseSec,
+      ...(leaseSec !== undefined && leaseSec !== null && leaseSec !== "" ? { lease_sec: leaseSec } : {}),
     });
   }
 

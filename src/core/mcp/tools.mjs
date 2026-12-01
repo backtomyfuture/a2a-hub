@@ -57,6 +57,16 @@ const ATTACHMENT_SCHEMA_PROP = {
   },
 };
 
+const TIMEOUT_SEC_PROP = {
+  type: "number",
+  description: "可选：任务执行超时秒数（10-3600，默认 600）；单轮长推理可调大，未显式传 lease_sec 认领时默认租约自动对齐 max(300s, timeout_sec + 60s)",
+};
+
+const MAX_RETRIES_PROP = {
+  type: "number",
+  description: "可选：最大自动重试次数（0-5，默认 2）；带外部副作用不希望重跑的任务请设为 0",
+};
+
 const FILE_TOOLS = [
   {
     name: "a2a_upload_file",
@@ -166,6 +176,8 @@ const LEADER_TOOLS = [
         },
         priority: { type: "number", description: "优先级 1-10，默认 5" },
         model: { type: "string", description: "可选指定目标节点使用的模型" },
+        timeout_sec: TIMEOUT_SEC_PROP,
+        max_retries: MAX_RETRIES_PROP,
         attachments: ATTACHMENT_SCHEMA_PROP,
         summarize_by: {
           type: "string",
@@ -234,6 +246,8 @@ const LEADER_TOOLS = [
           items: { type: "object" },
         },
         context_id: { type: "string", description: "可选：在已有记录线程中启动该流程" },
+        timeout_sec: TIMEOUT_SEC_PROP,
+        max_retries: MAX_RETRIES_PROP,
         attachments: ATTACHMENT_SCHEMA_PROP,
       },
       required: ["goal_text"],
@@ -286,6 +300,8 @@ const LEADER_TOOLS = [
         title: { type: "string", description: "可选：新任务标题" },
         summarize_by: { type: "string", description: "可选：多选下一棒时指定汇总 Agent ID" },
         summarize_prompt: { type: "string", description: "可选：汇总补充要求" },
+        timeout_sec: TIMEOUT_SEC_PROP,
+        max_retries: MAX_RETRIES_PROP,
         attachments: ATTACHMENT_SCHEMA_PROP,
       },
       required: ["task_id", "to"],
@@ -531,7 +547,7 @@ const WORKER_TOOLS = [
         },
         lease_sec: {
           type: "number",
-          description: "执行租约秒数（30-3600，默认 300）",
+          description: "可选：执行租约秒数（30-3660）；默认省略并自动对齐 max(300s, timeout_sec + 60s)",
         },
       },
       additionalProperties: false,
@@ -584,6 +600,14 @@ const WORKER_TOOLS = [
         retryable: {
           type: "boolean",
           description: "status='failed' 时是否允许自动重试（默认 false）",
+        },
+        progress: {
+          type: "object",
+          description: "可选：当前进度对象（status='heartbeat' 时可用，如 {\"text\":\"当前阶段\"}）",
+        },
+        lease_sec: {
+          type: "number",
+          description: "可选：心跳续租秒数（30-3660，status='heartbeat' 时可用；默认省略并自动对齐 max(300s, timeout_sec + 60s)）",
         },
         attachments: ATTACHMENT_SCHEMA_PROP,
       },

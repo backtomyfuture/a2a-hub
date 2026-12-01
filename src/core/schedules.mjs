@@ -4,7 +4,7 @@
 // 2. driver = 'edge'（外部自管）：Bot 或脚本按自身定时器运行，跑完报一次状态（成功/空转仅记打卡账本不刷屏线程，失败或带附件才归档任务并告警）。
 
 import { randomId } from "../store/db.mjs";
-import { controlKeysIn } from "./config.mjs";
+import { clampTimeoutSec, controlKeysIn } from "./config.mjs";
 import {
   DEFAULT_TIMEZONE,
   defaultHubTimezone,
@@ -317,7 +317,15 @@ export class ScheduleService {
       if (forbidden.length) {
         throw makeScheduleError(`定时任务参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
       }
-      const forbiddenTop = controlKeysIn(body.task_template);
+      // 仅受控放行模板顶层标量 timeout_sec，其余位置（含 params）仍受 EXEC_CONTROL_KEYS 严格拦截
+      const { timeout_sec: topTimeoutSec, ...restTemplate } = body.task_template;
+      if (topTimeoutSec !== undefined && topTimeoutSec !== null && topTimeoutSec !== "") {
+        const n = typeof topTimeoutSec === "object" ? NaN : Number(topTimeoutSec);
+        if (!Number.isFinite(n) || n <= 0) {
+          throw makeScheduleError("定时任务模板的 timeout_sec 必须是大于 0 的数字", 400, "invalid_timeout_sec");
+        }
+      }
+      const forbiddenTop = controlKeysIn(restTemplate);
       if (forbiddenTop.length) {
         throw makeScheduleError(`定时任务模板严禁包含执行控制字段: ${forbiddenTop.join(", ")}`, 400, "exec_control_key_forbidden");
       }
@@ -456,6 +464,20 @@ export class ScheduleService {
         ? existing.triggerable
         : driver === "hub";
 
+    const normalizedTemplate =
+      body.task_template !== undefined
+        ? (body.task_template && typeof body.task_template === "object"
+            ? {
+                ...body.task_template,
+                ...(body.task_template.timeout_sec !== undefined &&
+                body.task_template.timeout_sec !== null &&
+                body.task_template.timeout_sec !== ""
+                  ? { timeout_sec: clampTimeoutSec(body.task_template.timeout_sec) }
+                  : {}),
+              }
+            : body.task_template)
+        : existing?.task_template;
+
     const sch = this.store.upsertSchedule({
       id: scheduleId,
       agent_id: agentId,
@@ -466,7 +488,7 @@ export class ScheduleService {
       timezone,
       grace_sec: graceSec,
       summary: body.summary !== undefined ? body.summary : existing?.summary,
-      task_template: body.task_template !== undefined ? body.task_template : existing?.task_template,
+      task_template: normalizedTemplate,
       context_mode: contextMode,
       pinned_context_id: pinnedContextId,
       overlap_policy: body.overlap_policy !== undefined ? body.overlap_policy : existing?.overlap_policy,
@@ -561,6 +583,7 @@ export class ScheduleService {
         model: tpl.model || "",
         priority: tpl.priority ?? 5,
         timeoutSec: tpl.timeout_sec,
+        maxRetries: tpl.max_retries,
         contextId: finalContextId,
         source,
         scheduleId: sch.id,
