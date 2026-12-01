@@ -141,7 +141,7 @@ In **"接入 Agent / 电脑" → "接入独立 Agent"**, pick one of the **12 pr
 
 Two connection modes, with tools filtered by role (see the table below):
 
-- **Streamable HTTP**: point the client at `https://<HUB_HOST>/api/v1/mcp` and send `Authorization: Bearer <AGENT_TOKEN>` (`?token=` still works for Gemini / `http_json` and other older clients). The endpoint accepts JSON-RPC POSTs. A `GET` whose `Accept` contains `text/event-stream` (including `application/json, text/event-stream`) returns `405`; only `application/json` or an empty `Accept` returns the probe JSON, so clients do not reconnect in a loop. Claude Code should pass `--header "Authorization: Bearer <TOKEN>"` and use its own leader agent.
+- **Streamable HTTP**: point the client at `https://<HUB_HOST>/api/v1/mcp` and send `Authorization: Bearer <AGENT_TOKEN>` (`?token=` still works for Gemini / `http_json` and other older clients). The endpoint accepts JSON-RPC POSTs. A `GET` returns `405` only when `Accept` is `text/event-stream` without `application/json`, so SSE-only clients do not reconnect in a loop; if `Accept` includes `application/json` (including `application/json, text/event-stream`), is `application/json` only, or is empty, it returns the protocol-probe JSON. Claude Code should pass `--header "Authorization: Bearer <TOKEN>"` and use its own leader agent.
 - **Local stdio**: on a machine with `ah`, configure `ah mcp --hub <HUB_URL> --token <AGENT_TOKEN> --agent <node-id> [--role leader|worker]`. Do not run bare `ah mcp`.
 
 The Gemini and Amazon Quick templates generate MCP-based onboarding prompts by default.

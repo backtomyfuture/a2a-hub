@@ -116,7 +116,10 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       method: "GET",
       headers: { Accept: "application/json, text/event-stream" },
     });
-    assert.equal(mixedAcceptResp.status, 405, "混合 Accept 含 text/event-stream 时 GET 也应返回 405");
+    assert.equal(mixedAcceptResp.status, 200, "混合 Accept 含 application/json 时 GET 应返回协议探测 JSON");
+    const mixedAcceptJson = await mixedAcceptResp.json();
+    assert.equal(mixedAcceptJson.ok, true);
+    assert.equal(mixedAcceptJson.protocol, "mcp");
 
     const emptyAcceptResp = await fetch(`${rt.url}/api/v1/mcp?token=${encodeURIComponent(workerCreated.token)}`, {
       method: "GET",
