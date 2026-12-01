@@ -1,0 +1,742 @@
+// MCP OAuth 2.1 + PKCE 发现端点与授权/令牌/撤销路由（零外部依赖、零 JS 同意页）。
+// 安全红线：
+// 1. open 免密模式下所有 /.well-known/oauth-* 与 /oauth/* 统一返回 404。
+// 2. /oauth/authorize 绝不开放 CORS，强制零 JS CSP、X-Frame-Options: DENY 与一次性 CSRF 校验。
+// 3. client_id 或 redirect_uri 非法时绝不 302 重定向，直接返回 400 HTML 错误页。
+// 4. 绝不允许将 OAuth 授权绑定到 owner 或 device-worker。
+
+import {
+  isLoopbackRemoteAddress,
+  isValidCodeChallenge,
+  isValidOAuthResource,
+  matchRegisteredRedirectUri,
+  normalizeOAuthScope,
+  resolveOAuthOrigin,
+  sanitizeDisplayText,
+} from "../../core/oauth.mjs";
+import {
+  buildSetSessionCookieHeader,
+  createSessionCookieValue,
+  parseCookies,
+  resolveRequestActor,
+  timingSafeEqualStr,
+} from "../auth.mjs";
+import { MAX_JSON_BODY_BYTES, readRawBody, sendError, sendJson } from "./helpers.mjs";
+
+const CSRF_COOKIE_NAME = "ah_oauth_csrf";
+const MAX_FORM_BYTES = 64 * 1024;
+
+const OAUTH_CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Protocol-Version",
+  "Access-Control-Max-Age": "600",
+};
+
+function escapeHtml(v) {
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sendHtmlPage(res, status, title, inner, extraHeaders = {}) {
+  if (res.writableEnded || res.destroyed) return true;
+  const html = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="robots" content="noindex" />
+<title>${escapeHtml(title)} · a2a-hub</title>
+<style>
+body{margin:0;font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;background:#f4f5f7;color:#1f2329}
+main{max-width:560px;margin:0 auto;padding:24px 16px}
+.card{background:#fff;border-radius:12px;padding:22px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+h1{font-size:19px;margin:0 0 12px}
+h2{font-size:14px;margin:16px 0 8px;color:#3c424d}
+.banner{background:#eef3fe;border:1px solid #c9dbff;color:#1b46a8;border-radius:8px;padding:10px 12px;margin:12px 0;font-size:13px;word-break:break-all}
+.banner-uri{font-size:12px;color:#4e5969;margin-top:4px;word-break:break-all}
+.err{background:#fbe9eb;border:1px solid #f5c2c7;color:#b42318;border-radius:8px;padding:10px 12px;margin:12px 0;font-size:13px}
+.opt{display:block;border:1px solid #dcdfe6;border-radius:10px;padding:10px 12px;margin:8px 0;cursor:pointer}
+.opt-head{display:flex;align-items:center;gap:8px;font-weight:600}
+.opt-meta{color:#646a73;font-size:13px;margin:4px 0 0 24px}
+.badge{display:inline-block;font-size:11px;padding:1px 6px;border-radius:999px;background:#f0f2f5;color:#4e5969;font-weight:500}
+input[type=text],input[type=password]{width:100%;box-sizing:border-box;border:1px solid #d0d3d6;border-radius:8px;padding:9px 10px;font:inherit;margin-top:6px}
+.row{display:flex;gap:10px;margin-top:18px}
+button{flex:1;border:0;border-radius:8px;padding:12px;font:inherit;font-weight:600;cursor:pointer}
+.ok{background:#1456f0;color:#fff}.no{background:#fbe9eb;color:#d83931}
+.muted{color:#8f959e;font-size:12px;margin-top:12px}
+</style></head>
+<body><main><div class="card">${inner}</div></main></body></html>`;
+  res.writeHead(status, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "X-Robots-Tag": "noindex",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    ...extraHeaders,
+  });
+  res.end(html);
+  return true;
+}
+
+function sendHtmlError(res, status, title, message, extraHeaders = {}) {
+  return sendHtmlPage(
+    res,
+    status,
+    title,
+    `<h1>${escapeHtml(title)}</h1><div class="err">${escapeHtml(message)}</div><p class="muted">请关闭此页面，或检查发起授权的客户端配置。</p>`,
+    extraHeaders
+  );
+}
+
+function isHttpsRequest(req) {
+  if (req.socket?.encrypted) return true;
+  if (!isLoopbackRemoteAddress(req.socket?.remoteAddress)) return false;
+  const proto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  return proto === "https";
+}
+
+function buildCsrfCookieHeader(req, tokenValue, { clear = false } = {}) {
+  const parts = [
+    `${CSRF_COOKIE_NAME}=${clear ? "" : encodeURIComponent(tokenValue)}`,
+    "Path=/oauth/authorize",
+    "HttpOnly",
+    "SameSite=Lax",
+    clear ? "Max-Age=0" : "Max-Age=900",
+  ];
+  if (isHttpsRequest(req)) parts.push("Secure");
+  return parts.join("; ");
+}
+
+function sendOAuthOptions(res, allowMethods) {
+  if (res.writableEnded || res.destroyed) return true;
+  res.writeHead(204, {
+    ...OAUTH_CORS_HEADERS,
+    "Access-Control-Allow-Methods": allowMethods,
+    "Cache-Control": "no-store",
+  });
+  res.end();
+  return true;
+}
+
+function sendOAuthError(res, status, error, description) {
+  return sendJson(
+    res,
+    status,
+    {
+      error,
+      error_description: description,
+    },
+    OAUTH_CORS_HEADERS
+  );
+}
+
+async function readOAuthParamsBody(req) {
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  const buf = await readRawBody(req, MAX_JSON_BODY_BYTES);
+  const raw = buf.toString("utf8").trim();
+  if (!raw) return {};
+  if (ct.includes("application/json")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      const err = new Error("JSON 解析失败");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      const err = new Error("请求体必须是 JSON 对象");
+      err.statusCode = 400;
+      throw err;
+    }
+    return parsed;
+  }
+  const sp = new URLSearchParams(raw);
+  const out = {};
+  for (const [k, v] of sp.entries()) {
+    out[k] = v;
+  }
+  return out;
+}
+
+async function readFormParams(req) {
+  const buf = await readRawBody(req, MAX_FORM_BYTES);
+  return new URLSearchParams(buf.toString("utf8"));
+}
+
+function redirectWithOAuthParams(res, redirectUri, params = {}, extraSetCookies = []) {
+  const target = new URL(redirectUri);
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && String(v) !== "") {
+      target.searchParams.set(k, String(v));
+    }
+  }
+  const headers = {
+    Location: target.toString(),
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+  };
+  if (extraSetCookies.length === 1) {
+    headers["Set-Cookie"] = extraSetCookies[0];
+  } else if (extraSetCookies.length > 1) {
+    headers["Set-Cookie"] = extraSetCookies;
+  }
+  res.writeHead(302, headers);
+  res.end();
+  return true;
+}
+
+function formatRedirectDestination(redirectUri) {
+  try {
+    const u = new URL(redirectUri);
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      return u.origin;
+    }
+    return u.host ? `${u.protocol}//${u.host}` : `${u.protocol}...`;
+  } catch {
+    return redirectUri;
+  }
+}
+
+function agentRoleExplain(agent) {
+  if (agent.role === "leader") {
+    return {
+      roleLabel: "总管 (Leader)",
+      permLabel: "可查看全部线程、向其他助手派发任务、查看结果与维护自身名片（不能审批放行或修改系统设置）",
+    };
+  }
+  return {
+    roleLabel: "执行助手 (Worker)",
+    permLabel: "可认领并处理分配给自己的任务、上传与读取任务附件（不能派单或查看他人任务）",
+  };
+}
+
+function buildHiddenOAuthInputs(csrfToken, oauthParams) {
+  return [
+    ["csrf_token", csrfToken],
+    ["client_id", oauthParams.client_id],
+    ["redirect_uri", oauthParams.redirect_uri],
+    ["response_type", oauthParams.response_type],
+    ["code_challenge", oauthParams.code_challenge],
+    ["code_challenge_method", oauthParams.code_challenge_method],
+    ["scope", oauthParams.scope],
+    ["resource", oauthParams.resource],
+    ["state", oauthParams.state],
+  ]
+    .filter(([, v]) => v !== undefined && v !== null && String(v) !== "")
+    .map(([k, v]) => `<input type="hidden" name="${escapeHtml(k)}" value="${escapeHtml(v)}" />`)
+    .join("\n");
+}
+
+function buildCallbackBannerHtml(redirectHost, redirectUri) {
+  return `<div class="banner">授权完成后将跳回目标：<strong>${escapeHtml(redirectHost)}</strong><div class="banner-uri">完整回调地址：${escapeHtml(redirectUri)}</div>请确认该回调地址与你正在使用的客户端一致。</div>`;
+}
+
+// 第 1 步登录页：未登录状态下绝不查询或输出任何 Agent 名单、ID 或角色信息。
+function renderLoginStepPage({
+  req,
+  res,
+  status = 200,
+  oauthService,
+  client,
+  oauthParams,
+  errorMessage = "",
+}) {
+  const csrfToken = oauthService.issueCsrfToken();
+  const clientLabel = sanitizeDisplayText(client.client_name, 120) || client.client_id;
+  const redirectHost = formatRedirectDestination(oauthParams.redirect_uri);
+  const hiddenInputs = buildHiddenOAuthInputs(csrfToken, oauthParams);
+
+  const inner = `
+<h1>授权外部工具连接 a2a-hub</h1>
+<p>应用 <strong>${escapeHtml(clientLabel)}</strong> 请求通过 MCP 访问你的中台。</p>
+${buildCallbackBannerHtml(redirectHost, oauthParams.redirect_uri)}
+${errorMessage ? `<div class="err">${escapeHtml(errorMessage)}</div>` : ""}
+<form method="post">
+${hiddenInputs}
+<h2>第 1 步：机主口令验证</h2>
+<label for="owner_token" class="muted">请输入机主口令（AH_API_TOKEN）后继续选择授权身份</label>
+<input id="owner_token" type="password" name="owner_token" autocomplete="current-password" required placeholder="输入机主口令" />
+<div class="row">
+  <button class="no" type="submit" name="decision" value="deny" formnovalidate>拒绝</button>
+  <button class="ok" type="submit" name="decision" value="login">验证口令并继续</button>
+</div>
+</form>
+<p class="muted">未验证机主身份前，本页面不会展示任何助手列表或控制端信息。</p>`;
+
+  return sendHtmlPage(res, status, "MCP 机主身份验证", inner, {
+    "Set-Cookie": buildCsrfCookieHeader(req, csrfToken),
+  });
+}
+
+function renderConsentPage({
+  req,
+  res,
+  status = 200,
+  oauthService,
+  client,
+  oauthParams,
+  agents,
+  selectedTarget = "",
+  controllerName = "",
+  errorMessage = "",
+  extraSetCookies = [],
+}) {
+  const csrfToken = oauthService.issueCsrfToken();
+  const clientLabel = sanitizeDisplayText(client.client_name, 120) || client.client_id;
+  const redirectHost = formatRedirectDestination(oauthParams.redirect_uri);
+  // 始终默认选中外部控制端，绑定已有 Agent 需机主显式点选，避免撞名误绑。
+  const defaultTarget = selectedTarget || "controller";
+  const ctlNameVal = sanitizeDisplayText(controllerName || client.client_name, 80);
+
+  const agentRadios = agents.map((ag) => {
+    const val = `agent:${ag.id}`;
+    const checked = defaultTarget === val ? " checked" : "";
+    const { roleLabel, permLabel } = agentRoleExplain(ag);
+    return `
+<label class="opt">
+  <div class="opt-head">
+    <input type="radio" name="target" value="${escapeHtml(val)}"${checked} />
+    <span>${escapeHtml(ag.name || ag.id)}</span>
+    <span class="badge">${escapeHtml(roleLabel)}</span>
+    <span class="badge">${escapeHtml(ag.id)}</span>
+  </div>
+  <div class="opt-meta">${escapeHtml(permLabel)}</div>
+</label>`;
+  }).join("");
+
+  const ctlChecked = defaultTarget === "controller" ? " checked" : "";
+  const hiddenInputs = buildHiddenOAuthInputs(csrfToken, oauthParams);
+
+  const inner = `
+<h1>授权外部工具连接 a2a-hub</h1>
+<p>应用 <strong>${escapeHtml(clientLabel)}</strong> 请求通过 MCP 访问你的中台。</p>
+${buildCallbackBannerHtml(redirectHost, oauthParams.redirect_uri)}
+${errorMessage ? `<div class="err">${escapeHtml(errorMessage)}</div>` : ""}
+<form method="post">
+${hiddenInputs}
+<h2>选择接入身份（禁止直接绑定机主或本机执行器）</h2>
+${agentRadios || `<p class="muted">暂无可绑定的独立或云端 Agent，可直接使用下方外部控制端接入。</p>`}
+<label class="opt">
+  <div class="opt-head">
+    <input type="radio" name="target" value="controller"${ctlChecked} />
+    <span>作为外部控制端指挥中台</span>
+    <span class="badge">controller</span>
+  </div>
+  <div class="opt-meta">适合 Cursor / Claude Code 等外部工具，不占助手名额；权限对齐总管控制面，不能审批或改系统设置。</div>
+  <div class="opt-meta">
+    <input type="text" name="controller_name" maxlength="80" value="${escapeHtml(ctlNameVal)}" placeholder="控制端显示名称（如 Cursor / Claude Code）" />
+  </div>
+</label>
+<p class="muted">已通过当前浏览器机主会话认证，无需重复输入口令。</p>
+<div class="row">
+  <button class="no" type="submit" name="decision" value="deny">拒绝</button>
+  <button class="ok" type="submit" name="decision" value="approve">同意授权</button>
+</div>
+</form>
+<p class="muted">本授权仅开放 MCP 工具与附件接口，不包含系统设置与机主高危审批签名权限。</p>`;
+
+  const cookies = [buildCsrfCookieHeader(req, csrfToken), ...extraSetCookies].filter(Boolean);
+  return sendHtmlPage(res, status, "MCP 授权确认", inner, {
+    "Set-Cookie": cookies.length === 1 ? cookies[0] : cookies,
+  });
+}
+
+function isOAuthPath(pathname) {
+  return (
+    pathname === "/.well-known/oauth-protected-resource" ||
+    pathname === "/.well-known/oauth-protected-resource/api/v1/mcp" ||
+    pathname === "/.well-known/oauth-authorization-server" ||
+    pathname === "/.well-known/oauth-authorization-server/api/v1/mcp" ||
+    pathname.startsWith("/.well-known/oauth-") ||
+    pathname.startsWith("/oauth/")
+  );
+}
+
+export async function handleOAuthRoutes(ctx) {
+  const {
+    req,
+    res,
+    url,
+    method,
+    pathname,
+    store,
+    oauthService,
+    getHubUrl,
+    curOwnerToken,
+    approvalPrivateKey,
+  } = ctx;
+
+  if (!isOAuthPath(pathname)) return false;
+
+  // open 免密模式下关闭全部 OAuth 发现与授权端点，客户端直接免鉴权连 /api/v1/mcp。
+  if (!curOwnerToken) {
+    return sendError(res, 404, "免密模式下未启用 OAuth", "oauth_disabled");
+  }
+
+  // ---- 1. RFC 9728 受保护资源元数据 ----
+  if (
+    pathname === "/.well-known/oauth-protected-resource" ||
+    pathname === "/.well-known/oauth-protected-resource/api/v1/mcp"
+  ) {
+    if (method === "OPTIONS") return sendOAuthOptions(res, "GET, OPTIONS");
+    if (method !== "GET") {
+      res.writeHead(405, { ...OAUTH_CORS_HEADERS, Allow: "GET, OPTIONS", "Cache-Control": "no-store" });
+      res.end();
+      return true;
+    }
+    const origin = resolveOAuthOrigin(req, getHubUrl);
+    return sendJson(res, 200, oauthService.getProtectedResourceMetadata(origin), OAUTH_CORS_HEADERS);
+  }
+
+  // ---- 2. RFC 8414 授权服务器元数据 ----
+  if (
+    pathname === "/.well-known/oauth-authorization-server" ||
+    pathname === "/.well-known/oauth-authorization-server/api/v1/mcp"
+  ) {
+    if (method === "OPTIONS") return sendOAuthOptions(res, "GET, OPTIONS");
+    if (method !== "GET") {
+      res.writeHead(405, { ...OAUTH_CORS_HEADERS, Allow: "GET, OPTIONS", "Cache-Control": "no-store" });
+      res.end();
+      return true;
+    }
+    const origin = resolveOAuthOrigin(req, getHubUrl);
+    return sendJson(res, 200, oauthService.getAuthorizationServerMetadata(origin), OAUTH_CORS_HEADERS);
+  }
+
+  // ---- 3. RFC 7591 动态客户端注册 ----
+  if (pathname === "/oauth/register") {
+    if (method === "OPTIONS") return sendOAuthOptions(res, "POST, OPTIONS");
+    if (method !== "POST") {
+      res.writeHead(405, { ...OAUTH_CORS_HEADERS, Allow: "POST, OPTIONS", "Cache-Control": "no-store" });
+      res.end();
+      return true;
+    }
+    let body = {};
+    try {
+      const buf = await readRawBody(req, MAX_JSON_BODY_BYTES);
+      const raw = buf.toString("utf8").trim();
+      body = raw ? JSON.parse(raw) : {};
+    } catch (err) {
+      if (err?.statusCode === 413) {
+        return sendOAuthError(res, 413, "invalid_request", "请求体过大");
+      }
+      return sendOAuthError(res, 400, "invalid_client_metadata", "JSON 解析失败");
+    }
+    const clientIp = String(req.socket?.remoteAddress || "");
+    const result = oauthService.registerClient(body, { ip: clientIp });
+    if (!result.ok) {
+      return sendOAuthError(res, result.status, result.error, result.error_description);
+    }
+    return sendJson(res, 201, result.payload, OAUTH_CORS_HEADERS);
+  }
+
+  // ---- 4. 授权同意页（绝不开放 CORS） ----
+  if (pathname === "/oauth/authorize") {
+    if (method !== "GET" && method !== "POST") {
+      res.writeHead(405, { Allow: "GET, POST", "Cache-Control": "no-store" });
+      res.end();
+      return true;
+    }
+
+    let form = null;
+    if (method === "POST") {
+      form = await readFormParams(req);
+      const cookies = parseCookies(req);
+      if (!oauthService.consumeCsrfToken(cookies[CSRF_COOKIE_NAME], form.get("csrf_token"))) {
+        return sendHtmlError(res, 403, "请求已失效", "CSRF 校验未通过或表单已过期，请返回客户端重新发起授权。");
+      }
+    }
+
+    const pickParam = (key) => {
+      if (form && form.has(key)) return String(form.get(key) || "");
+      return String(url.searchParams.get(key) || "");
+    };
+
+    const clientId = pickParam("client_id").trim();
+    const redirectUri = pickParam("redirect_uri");
+    const responseType = pickParam("response_type").trim();
+    const codeChallenge = pickParam("code_challenge").trim();
+    const codeChallengeMethod = pickParam("code_challenge_method").trim();
+    const scope = normalizeOAuthScope(pickParam("scope"));
+    const resource = pickParam("resource").trim();
+    const state = pickParam("state");
+
+    // client_id 与 redirect_uri 未通过白名单校验前，绝不允许任何 302 重定向。
+    const client = clientId ? store.getOAuthClient(clientId) : null;
+    if (!client) {
+      return sendHtmlError(res, 400, "无效的客户端", "未找到对应的 OAuth client_id，拒绝重定向。");
+    }
+    if (!redirectUri || !matchRegisteredRedirectUri(client.redirect_uris, redirectUri)) {
+      return sendHtmlError(res, 400, "无效的回调地址", "redirect_uri 未在客户端注册列表中，拒绝重定向。");
+    }
+
+    const origin = resolveOAuthOrigin(req, getHubUrl);
+    const oauthParams = {
+      client_id: client.client_id,
+      redirect_uri: redirectUri,
+      response_type: responseType,
+      code_challenge: codeChallenge,
+      code_challenge_method: codeChallengeMethod,
+      scope,
+      resource,
+      state,
+    };
+
+    if (responseType !== "code") {
+      return redirectWithOAuthParams(res, redirectUri, {
+        error: "unsupported_response_type",
+        error_description: "仅支持 response_type=code",
+        state,
+      });
+    }
+    if (!isValidCodeChallenge(codeChallenge) || codeChallengeMethod !== "S256") {
+      return redirectWithOAuthParams(res, redirectUri, {
+        error: "invalid_request",
+        error_description: "必须提供有效的 PKCE S256 code_challenge",
+        state,
+      });
+    }
+    if (!isValidOAuthResource(resource, origin)) {
+      return redirectWithOAuthParams(res, redirectUri, {
+        error: "invalid_target",
+        error_description: "resource 参数与当前 Hub MCP 资源不匹配",
+        state,
+      });
+    }
+
+    const sessionActor = resolveRequestActor(req, {
+      ownerToken: curOwnerToken,
+      store,
+      approvalPrivateKey,
+    });
+    const isOwnerLoggedIn = Boolean(sessionActor.authenticated && sessionActor.kind === "owner");
+
+    if (method === "GET") {
+      if (!isOwnerLoggedIn) {
+        return renderLoginStepPage({
+          req,
+          res,
+          status: 200,
+          oauthService,
+          client,
+          oauthParams,
+        });
+      }
+      const eligibleAgents = store.listAgents().filter((ag) => ag.kind !== "device-worker");
+      return renderConsentPage({
+        req,
+        res,
+        status: 200,
+        oauthService,
+        client,
+        oauthParams,
+        agents: eligibleAgents,
+      });
+    }
+
+    const decision = String(form.get("decision") || "").trim();
+    if (decision === "deny") {
+      return redirectWithOAuthParams(
+        res,
+        redirectUri,
+        {
+          error: "access_denied",
+          error_description: "机主拒绝了本次授权请求",
+          state,
+        },
+        [buildCsrfCookieHeader(req, "", { clear: true })]
+      );
+    }
+    if (decision !== "login" && decision !== "approve") {
+      return sendHtmlError(res, 400, "无效操作", "请通过授权页面按钮提交同意、验证或拒绝。");
+    }
+
+    let sessionSetCookie = "";
+    if (!isOwnerLoggedIn) {
+      const clientIp = String(req.socket?.remoteAddress || "");
+      const rateCheck = oauthService.checkOwnerAuthRateLimit(clientIp);
+      if (!rateCheck.allowed) {
+        return sendHtmlError(
+          res,
+          429,
+          "口令尝试次数过多",
+          `机主口令验证失败次数过多，请在 ${rateCheck.retryAfterSec} 秒后重试。`,
+          {
+            "Retry-After": String(rateCheck.retryAfterSec),
+            "Set-Cookie": buildCsrfCookieHeader(req, "", { clear: true }),
+          }
+        );
+      }
+
+      const ownerInput = String(form.get("owner_token") || "").trim();
+      if (!ownerInput || !timingSafeEqualStr(ownerInput, curOwnerToken)) {
+        const failState = oauthService.recordOwnerAuthFailure(clientIp);
+        if (failState.blocked) {
+          return sendHtmlError(
+            res,
+            429,
+            "口令尝试次数过多",
+            `机主口令验证失败次数过多，请在 ${failState.retryAfterSec} 秒后重试。`,
+            {
+              "Retry-After": String(failState.retryAfterSec),
+              "Set-Cookie": buildCsrfCookieHeader(req, "", { clear: true }),
+            }
+          );
+        }
+        return renderLoginStepPage({
+          req,
+          res,
+          status: 401,
+          oauthService,
+          client,
+          oauthParams,
+          errorMessage: "机主口令不正确，请重新输入。",
+        });
+      }
+
+      oauthService.clearOwnerAuthFailures(clientIp);
+      const cookieVal = createSessionCookieValue(curOwnerToken, approvalPrivateKey);
+      sessionSetCookie = buildSetSessionCookieHeader(req, cookieVal);
+    }
+
+    if (decision === "login") {
+      const eligibleAgents = store.listAgents().filter((ag) => ag.kind !== "device-worker");
+      return renderConsentPage({
+        req,
+        res,
+        status: 200,
+        oauthService,
+        client,
+        oauthParams,
+        agents: eligibleAgents,
+        extraSetCookies: sessionSetCookie ? [sessionSetCookie] : [],
+      });
+    }
+
+    const selectedTarget = String(form.get("target") || "").trim();
+    const controllerName = sanitizeDisplayText(form.get("controller_name"), 80);
+    const setCookies = [buildCsrfCookieHeader(req, "", { clear: true })];
+    if (sessionSetCookie) setCookies.push(sessionSetCookie);
+
+    // 严格阻断任何越权绑定 owner 或 device-worker 的尝试。
+    const explicitActorKind = String(form.get("actor_kind") || "").trim().toLowerCase();
+    if (explicitActorKind && explicitActorKind !== "agent" && explicitActorKind !== "controller") {
+      return sendHtmlError(res, 403, "禁止绑定的身份类型", "OAuth 授权仅允许绑定独立/云端 Agent 或外部控制端。");
+    }
+
+    let targetKind = "";
+    let targetId = "";
+    if (selectedTarget === "controller") {
+      targetKind = "controller";
+    } else if (selectedTarget.startsWith("agent:")) {
+      const aid = selectedTarget.slice("agent:".length).trim();
+      const ag = aid ? store.getAgent(aid) : null;
+      if (!ag) {
+        return sendHtmlError(res, 400, "Agent 不存在", "所选 Agent 未在 Hub 注册。");
+      }
+      if (ag.kind === "device-worker") {
+        return sendHtmlError(res, 403, "禁止绑定的身份类型", "本机 CLI 执行器（device-worker）不可直接作为 OAuth 客户端身份。");
+      }
+      targetKind = "agent";
+      targetId = ag.id;
+    } else {
+      return sendHtmlError(res, 403, "无效的授权身份", "请选择合法的独立/云端 Agent 或外部控制端。");
+    }
+
+    const issued = oauthService.issueAuthorizationCode({
+      clientId: client.client_id,
+      redirectUri,
+      codeChallenge,
+      codeChallengeMethod,
+      scope,
+      resource,
+      targetKind,
+      targetId,
+      controllerName: controllerName || sanitizeDisplayText(client.client_name, 80),
+    });
+
+    return redirectWithOAuthParams(
+      res,
+      redirectUri,
+      { code: issued.code, state },
+      setCookies
+    );
+  }
+
+  // ---- 5. 令牌交换与滚动刷新 ----
+  if (pathname === "/oauth/token") {
+    if (method === "OPTIONS") return sendOAuthOptions(res, "POST, OPTIONS");
+    if (method !== "POST") {
+      res.writeHead(405, { ...OAUTH_CORS_HEADERS, Allow: "POST, OPTIONS", "Cache-Control": "no-store" });
+      res.end();
+      return true;
+    }
+    let body;
+    try {
+      body = await readOAuthParamsBody(req);
+    } catch (err) {
+      return sendOAuthError(res, Number(err?.statusCode) || 400, "invalid_request", err?.message || "请求格式错误");
+    }
+    const origin = resolveOAuthOrigin(req, getHubUrl);
+    const grantType = String(body.grant_type || "").trim();
+    if (grantType === "authorization_code") {
+      const result = oauthService.exchangeCode({
+        code: body.code,
+        clientId: body.client_id,
+        redirectUri: body.redirect_uri,
+        codeVerifier: body.code_verifier,
+        resource: body.resource,
+        origin,
+      });
+      if (!result.ok) {
+        return sendOAuthError(res, result.status, result.error, result.error_description);
+      }
+      return sendJson(res, 200, result.payload, OAUTH_CORS_HEADERS);
+    }
+    if (grantType === "refresh_token") {
+      const result = oauthService.refreshAccessToken({
+        refreshToken: body.refresh_token,
+        clientId: body.client_id,
+        resource: body.resource,
+        origin,
+      });
+      if (!result.ok) {
+        return sendOAuthError(res, result.status, result.error, result.error_description);
+      }
+      return sendJson(res, 200, result.payload, OAUTH_CORS_HEADERS);
+    }
+    return sendOAuthError(res, 400, "unsupported_grant_type", "仅支持 authorization_code 与 refresh_token");
+  }
+
+  // ---- 6. RFC 7009 令牌撤销 ----
+  if (pathname === "/oauth/revoke") {
+    if (method === "OPTIONS") return sendOAuthOptions(res, "POST, OPTIONS");
+    if (method !== "POST") {
+      res.writeHead(405, { ...OAUTH_CORS_HEADERS, Allow: "POST, OPTIONS", "Cache-Control": "no-store" });
+      res.end();
+      return true;
+    }
+    let body;
+    try {
+      body = await readOAuthParamsBody(req);
+    } catch (err) {
+      return sendOAuthError(res, Number(err?.statusCode) || 400, "invalid_request", err?.message || "请求格式错误");
+    }
+    const result = oauthService.revokeToken({
+      token: body.token,
+      clientId: body.client_id,
+    });
+    if (!result.ok) {
+      return sendOAuthError(res, result.status, result.error, result.error_description);
+    }
+    return sendJson(res, 200, { ok: true }, OAUTH_CORS_HEADERS);
+  }
+
+  return sendError(res, 404, "未知 OAuth 接口", "not_found");
+}

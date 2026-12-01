@@ -106,7 +106,17 @@ export function agentSourceLabel(agent) {
   return `每 ${agent.poll_interval_min || 5} 分钟领任务 · 云端/独立`;
 }
 
-export function actorDisplayName(nodeId, agentMap = null) {
+export function buildControllerMap(stateOrList) {
+  const list = Array.isArray(stateOrList) ? stateOrList : stateOrList?.controllers;
+  if (!Array.isArray(list) || !list.length) return new Map();
+  const map = new Map();
+  for (const ctl of list) {
+    if (ctl && ctl.id) map.set(ctl.id, ctl);
+  }
+  return map;
+}
+
+export function actorDisplayName(nodeId, agentMap = null, controllerMap = null) {
   const raw = String(nodeId || "").trim();
   if (!raw || raw === "owner") return "我";
   if (raw === "hub") return "中台";
@@ -116,6 +126,13 @@ export function actorDisplayName(nodeId, agentMap = null) {
     const ag = agentMap.get(raw);
     if (ag) {
       const label = agentDisplayName(ag, raw);
+      if (label) return label;
+    }
+  }
+  if (controllerMap && typeof controllerMap.get === "function") {
+    const ctl = controllerMap.get(raw);
+    if (ctl) {
+      const label = String(ctl.name || "").trim();
       if (label) return label;
     }
   }

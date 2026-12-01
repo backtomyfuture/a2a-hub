@@ -6,7 +6,7 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 ## 目录与职责
 
 - `bin/ah.mjs`：CLI 分发 `up | join | setup | daemon | expose | service | doctor | update | agents | workers | task | workflow | schedule | file | present | inbox | mcp`（自动检测代理并重拉起 `NODE_USE_ENV_PROXY=1`，维护 `daemon.lock`）。
-- `src/store/db.mjs`：持久化入口，保持全部既有导出兼容。实现拆在 `src/store/schema.mjs`（13 张表 DDL、索引与版本迁移）、`src/store/serialize.mjs`（实体序列化与 Token / SQL 辅助）和 `src/store/hub-store.mjs`（`HubStore` 门面：内置 `node:sqlite` `DatabaseSync` + WAL + `BEGIN IMMEDIATE` / 嵌套 `SAVEPOINT` 与提交后 `afterCommit`）。13 张表仍是：`meta`、`devices`、`agents`、`tasks`、`playbooks`、`workflow_runs`、`messages`、`schedules`、`idempotency`、`watermarks`、`files`、`file_links`、`controllers`。
+- `src/store/db.mjs`：持久化入口，保持全部既有导出兼容。实现拆在 `src/store/schema.mjs`（15 张表 DDL、索引与版本迁移）、`src/store/serialize.mjs`（实体序列化与 Token / SQL 辅助）和 `src/store/hub-store.mjs`（`HubStore` 门面：内置 `node:sqlite` `DatabaseSync` + WAL + `BEGIN IMMEDIATE` / 嵌套 `SAVEPOINT` 与提交后 `afterCommit`）。15 张表为：`meta`、`devices`、`agents`、`tasks`、`playbooks`、`workflow_runs`、`messages`、`schedules`、`idempotency`、`watermarks`、`files`、`file_links`、`controllers`、`oauth_clients`、`oauth_grants`。
 - `src/store/files.mjs`：`FileStore` 与 `FileRetentionService`，共享 `hub.db` 的 `files` / `file_links` 表，并在 `<configDir>/files/blobs` 落地中转文件。
 - `src/core/config.mjs`：加载 `config.json`、`workers.json`、`app.env`；自动发现本机 CLI（目录见 `src/core/cli-catalog.mjs` 的 26 种 `KNOWN_CLIS`）与默认模型；强制递归校验 `EXEC_CONTROL_KEYS`。
 - `src/core/broker.mjs`：`LongPollBroker`，维护单调序号事件流（Hold 上限 `MAX_LONGPOLL_SEC = 40` 防云网关断连）及活跃窗口在线判定。
@@ -21,6 +21,7 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 - `src/core/hub-runtime.mjs`：单进程拉起 Hub（SQLite + HTTP 网关 + 本机 `DeviceDaemon`）。
 - `src/core/mcp-server.mjs` / `src/core/mcp/`：零依赖 MCP（JSON-RPC 2.0）。`src/core/mcp/tools.mjs` 是工具 schema 与角色访问策略的声明式注册表（`tools/list` 顺序和 `tools/call` 准入同一来源）；`src/core/mcp/present.mjs` 是线程/任务/协作流只读脱敏的唯一出口（MCP 与 HTTP `GET /api/v1/threads/:id` 共用）；handler 只做业务执行。入口文件保持既有导出不变。只读聚合工具 `a2a_inspect`（`overview` / `task` / `context`）复用同一套角色校验、多 Leader 隔离与协作流脱敏，且不写水位。Leader 侧另有定时任务工具组 `a2a_list_schedules` / `a2a_create_schedule` / `a2a_delete_schedule` / `a2a_run_schedule_now`，直接映射现有 schedules REST，权限与控制台一致，Worker 不可见。全部 MCP 工具均声明 `outputSchema`（见 `src/core/mcp/output-schemas.mjs`），`tools/call` 出门前校验，失败不把残缺结果发给客户端。
 - `src/server/auth.mjs` / `src/server/http-server.mjs` / `src/server/routes/`：机主口令 / `HttpOnly` Cookie 会话 / 设备 Token / Agent Token 分级鉴权与防冒充路由守卫。网关负责鉴权注入、MCP 挂载与托管 `src/web/` 控制台；REST 按域拆到 `src/server/routes/`。Leader 的 HTTP 只读范围与 MCP 一致，不会因此放开文件上传或 workflow 启动。
+- `src/core/oauth.mjs` / `src/server/routes/oauth.mjs`：零依赖 MCP OAuth 2.1 + PKCE（元数据发现、动态客户端注册、零 JS 同意页授权、滚动刷新令牌与撤销）；仅在开启机主口令时启用，绝不绑定 `owner` 或 `device-worker`。
 - `src/client/`：`GatewayClient`、`DeviceDaemon`（支持 `maxConcurrent` 真并发池 + 同 `(context_id, worker_key)` 串行锁）、`AgentDaemon` 与 `inbox`/`present`/`schedule` CLI 实现。
 - `src/cli/`：`setup.mjs`、`doctor.mjs`、`expose.mjs`（Tailscale Funnel 与 Cloudflare WAF Bot 探针）、`service.mjs`（macOS LaunchAgent / Linux systemd + `--ensure` / Windows schtasks）、`self-restart.mjs`、`update.mjs`。后四者属于自启/自更新冻结区，非必要不顺手改。
 - `src/web/`：零构建原生 HTML + CSS + Browser ESM Web 控制台。主导航是 `首页概览`、`Agent 与电脑`、`任务记录`、`定时任务`；右上角是 `设置` 与 `接入 Agent / 电脑`。

@@ -16,6 +16,7 @@ import {
   readMcpSessionId,
   readMcpTransportHint,
 } from "../core/controller-presence.mjs";
+import { OAuthService, resolveOAuthOrigin } from "../core/oauth.mjs";
 import {
   buildSetSessionCookieHeader,
   checkSpoofedHeader,
@@ -45,6 +46,7 @@ import { handleDeviceRoutes } from "./routes/devices.mjs";
 import { handleAgentRoutes } from "./routes/agents.mjs";
 import { handleTaskRoutes } from "./routes/tasks.mjs";
 import { handleFileRoutes } from "./routes/files.mjs";
+import { handleOAuthRoutes } from "./routes/oauth.mjs";
 import {
   LOOPBACK_LOGIN_QUERY,
   createLoopbackLoginIssuer,
@@ -75,9 +77,15 @@ export function startHubHttpServer({
   listen = "0.0.0.0:8787",
   hubUrlResolver = null,
   controllerPresence = null,
+  oauthService = null,
 } = {}) {
   const getOwnerToken = () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
   const presence = controllerPresence || new ControllerPresence();
+  const oaService = oauthService || new OAuthService({
+    store,
+    controllerPresence: presence,
+    approvalPrivateKey,
+  });
   const loggedDeprecatedKit = new Set();
   const loopbackLogin = createLoopbackLoginIssuer();
   const getHubUrl = () => {
@@ -134,7 +142,26 @@ export function startHubHttpServer({
       formatAgentsPublicList,
       loggedDeprecatedKit,
       controllerPresence: presence,
+      oauthService: oaService,
     };
+
+    // open 免密模式下关闭 /api/v1/mcp CORS，防止本机免密时任意网页跨域读取 MCP 响应。
+    if (pathname === "/api/v1/mcp" && Boolean(curOwnerToken)) {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id");
+      if (method === "OPTIONS") {
+        res.writeHead(204, {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, Mcp-Protocol-Version, X-A2A-Node, X-A2A-Role, X-A2A-Mcp-Transport, X-A2A-Mcp-Session",
+          "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
+          "Access-Control-Max-Age": "600",
+          "Cache-Control": "no-store",
+        });
+        res.end();
+        return;
+      }
+    }
 
     if (await handlePublicAuthRoutes(ctxBase)) return;
 
@@ -144,13 +171,42 @@ export function startHubHttpServer({
       store,
       approvalPrivateKey,
       allowQueryToken: pathname === "/api/v1/mcp",
+      now: oaService.now(),
     });
     if (!actor.authenticated) {
+      if (pathname === "/api/v1/mcp" && curOwnerToken) {
+        const origin = resolveOAuthOrigin(req, getHubUrl);
+        const resourceMetaUrl = `${origin}/.well-known/oauth-protected-resource/api/v1/mcp`;
+        const wwwAuth = actor.invalidToken
+          ? `Bearer realm="a2a-hub", resource_metadata="${resourceMetaUrl}", error="invalid_token"`
+          : `Bearer realm="a2a-hub", resource_metadata="${resourceMetaUrl}"`;
+        return sendJson(
+          res,
+          401,
+          {
+            ok: false,
+            error: "unauthorized",
+            message: actor.invalidToken ? "无效的访问令牌" : "未登录或缺少 Bearer Token",
+          },
+          { "WWW-Authenticate": wwwAuth }
+        );
+      }
       return sendError(res, 401, actor.invalidToken ? "无效的访问令牌" : "未登录或缺少 Bearer Token", "unauthorized");
     }
     const spoofErr = checkSpoofedHeader(req, actor);
     if (spoofErr) {
       return sendError(res, 403, spoofErr, "impersonation_forbidden");
+    }
+
+    // 纵深隔离：OAuth Access Token 仅放行 /api/v1/mcp 与 /api/v1/files*。
+    if (actor.viaOAuth) {
+      const oauthAllowed =
+        pathname === "/api/v1/mcp" ||
+        pathname === "/api/v1/files" ||
+        /^\/api\/v1\/files\/[a-f0-9]{16,64}(?:\/meta)?$/.test(pathname);
+      if (!oauthAllowed) {
+        return sendError(res, 403, "OAuth 令牌仅允许访问 MCP 与附件接口", "oauth_scope_forbidden");
+      }
     }
 
     const ctx = { ...ctxBase, actor };
@@ -336,6 +392,23 @@ export function startHubHttpServer({
         return;
       }
 
+      if (await handleOAuthRoutes({
+        req,
+        res,
+        url,
+        method: req.method || "GET",
+        pathname,
+        store,
+        oauthService: oaService,
+        controllerPresence: presence,
+        getHubUrl,
+        getOwnerToken,
+        curOwnerToken: getOwnerToken(),
+        approvalPrivateKey,
+      })) {
+        return;
+      }
+
       if (pathname.startsWith("/api/") || pathname === "/.well-known/agent.json") {
         await handleApi(req, res, url);
         return;
@@ -359,5 +432,5 @@ export function startHubHttpServer({
   server.requestTimeout = 90_000;
   server.keepAliveTimeout = 65_000;
 
-  return { server, listen, enrichStateSnapshot, issueLoopbackLoginCode: loopbackLogin.issue, controllerPresence: presence };
+  return { server, listen, enrichStateSnapshot, issueLoopbackLoginCode: loopbackLogin.issue, controllerPresence: presence, oauthService: oaService };
 }

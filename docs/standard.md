@@ -28,6 +28,17 @@
 - **健康与发现（免鉴权）**：
   - `GET /api/v1/health`
   - `GET /.well-known/agent.json`
+- **MCP OAuth 2.1 + PKCE 认证与发现**（`open` 免密模式下以下发现与 OAuth 端点统一返回 404，且 `/api/v1/mcp` 不开放 CORS）：
+  - `GET /.well-known/oauth-protected-resource` 与 `GET /.well-known/oauth-protected-resource/api/v1/mcp`（RFC 9728 受保护资源元数据，`resource` 为无末尾斜杠的 `<origin>/api/v1/mcp`；公网部署建议设置 `AH_PUBLIC_URL`，未配置时仅回环反代来源采信 `X-Forwarded-*`）
+  - `GET /.well-known/oauth-authorization-server` 与 `GET /.well-known/oauth-authorization-server/api/v1/mcp`（RFC 8414 授权服务器元数据）
+  - `POST /oauth/register`（RFC 7591 动态客户端注册，仅支持公开客户端 `token_endpoint_auth_method = "none"`，校验 `redirect_uris` 白名单、单 IP 速率限制与 200 条上限）
+  - `GET|POST /oauth/authorize`（零 JS 机主同意页，未登录先两步验证机主口令、不泄露 Agent 名单且口令校验按 IP 限流；强制 PKCE `S256`、无状态 HMAC 一次性 CSRF 令牌与严格 CSP/防嵌入头，仅允许绑定独立/云端 Agent 或外部控制端 `controller`，**严禁绑定 `owner` 或 `device-worker`**，且不开放 CORS）
+  - `POST /oauth/token`（支持 `authorization_code` 与 `refresh_token` 滚动刷新；Access Token `ah_oa_` TTL 2 小时，Refresh Token `ah_or_` 每次刷新滚动续期 90 天（滑动有效期）并带 30 秒并发刷新宽限，宽限外重放旧 Refresh Token 立即吊销整条授权）
+  - `POST /oauth/revoke`（RFC 7009 令牌撤销，按哈希吊销授权并在关联无手动令牌的 OAuth 控制端无剩余活跃授权时联动撤销控制端）
+  - 401 发现挑战：`WWW-Authenticate`（含 `resource_metadata`，失效/过期令牌追加 `error="invalid_token"`）仅在 `/api/v1/mcp` 返回，不影响其他 REST 接口。
+  - OAuth Access Token（`ah_oa_`）仅接受 `Authorization: Bearer` 请求头（绝不接受 `?token=`），且路由层纵深隔离仅放行 `/api/v1/mcp` 与 `/api/v1/files*`（其余 `/api/*` 返回 403 `oauth_scope_forbidden`）。
+  - 既有 Bearer（`ah_ag_` / `ah_ctl_` / 机主）与 `/api/v1/mcp?token=` 兼容路径原样保留。
+  - 边界隔离：OAuth 2.1 授权仅用于外部 MCP 客户端接入认证，与 A2A 八态任务 `auth-required`（Ed25519 机主私钥签名审批高危操作）完全分离。
 - **认证与控制台状态**：
   - `GET /api/v1/auth/session`, `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`
   - `GET /api/v1/state` (`owner`)

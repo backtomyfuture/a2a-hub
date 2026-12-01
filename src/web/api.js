@@ -41,6 +41,11 @@ export const api = {
   updateAgent: (id, patch) => apiFetch(`/api/v1/agents/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
   deleteAgent: (id) => apiFetch(`/api/v1/agents/${encodeURIComponent(id)}`, { method: "DELETE" }),
   rotateAgentToken: (id) => apiFetch(`/api/v1/agents/${encodeURIComponent(id)}/rotate-token`, { method: "POST", body: {} }),
+  revokeAgentOAuthGrant: (agentId, grantId) =>
+    apiFetch(`/api/v1/agents/${encodeURIComponent(agentId)}/oauth-grants/${encodeURIComponent(grantId)}/revoke`, {
+      method: "POST",
+      body: {},
+    }),
   agentOnboarding: (id) => apiFetch(`/api/v1/agents/${encodeURIComponent(id)}/onboarding`),
   testWebhook: (id) => apiFetch(`/api/v1/agents/${encodeURIComponent(id)}/webhook-test`, { method: "POST", body: {} }),
 

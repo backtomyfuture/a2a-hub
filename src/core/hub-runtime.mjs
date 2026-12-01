@@ -8,6 +8,7 @@ import { ApprovalLinkService, resolveApprovalSettings } from "./approval-links.m
 import { loadOrCreateHubKey } from "./approval-sign.mjs";
 import { LongPollBroker } from "./broker.mjs";
 import { ControllerPresence } from "./controller-presence.mjs";
+import { OAuthService } from "./oauth.mjs";
 import {
   DAEMON_VERSION,
   inferCloudPublicUrl,
@@ -56,6 +57,11 @@ export async function startHubRuntime({
   const fileRetention = new FileRetentionService(fileStore);
   const broker = new LongPollBroker(store);
   const controllerPresence = new ControllerPresence();
+  const oauthService = new OAuthService({
+    store,
+    controllerPresence,
+    approvalPrivateKey: privateKey,
+  });
   loadAgentTemplates(configDir);
   ensureBuiltinPlaybooks(store);
 
@@ -142,6 +148,7 @@ export async function startHubRuntime({
     workflowService,
     broker,
     controllerPresence,
+    oauthService,
     fileStore,
     webhooks,
     notifier,
@@ -154,7 +161,6 @@ export async function startHubRuntime({
     ownerToken: getToken,
     listen: addr.listen,
     hubUrlResolver: resolvePublicUrl,
-    controllerPresence,
   });
 
   await new Promise((resolve, reject) => {
@@ -226,6 +232,7 @@ export async function startHubRuntime({
   const maintenanceTimer = setInterval(() => {
     try {
       store.pruneIdempotency();
+      store.pruneUnusedOAuthClients();
       store.checkpointWal("TRUNCATE");
     } catch {}
   }, 3600 * 1000);
@@ -282,6 +289,7 @@ export async function startHubRuntime({
     workflowService,
     broker,
     controllerPresence,
+    oauthService,
     fileStore,
     webhooks,
     notifier,

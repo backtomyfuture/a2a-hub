@@ -325,3 +325,47 @@ export function serializeSchedule(row) {
     updated_at: row.updated_at ?? null,
   };
 }
+
+export function serializeOAuthClient(row) {
+  if (!row) return null;
+  return {
+    client_id: row.client_id,
+    client_name: row.client_name || "",
+    redirect_uris: parseJson(row.redirect_uris_json, []),
+    grant_types: parseJson(row.grant_types_json, ["authorization_code", "refresh_token"]),
+    token_endpoint_auth_method: row.token_endpoint_auth_method || "none",
+    created_at: Number(row.created_at),
+    last_used_at: row.last_used_at ?? null,
+  };
+}
+
+export function serializeOAuthGrant(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    client_id: row.client_id,
+    client_name: row.client_name || "",
+    actor_kind: row.actor_kind,
+    actor_id: row.actor_id,
+    scope: row.scope || "mcp",
+    access_token_expires_at: row.access_token_expires_at ?? null,
+    refresh_token_expires_at: row.refresh_token_expires_at ?? null,
+    revoked: Boolean(row.revoked_at),
+    revoked_at: row.revoked_at ?? null,
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+    last_used_at: row.last_used_at ?? null,
+  };
+}
+
+export function serializeOAuthGrantSummary(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    client_id: row.client_id,
+    client_name: row.client_name || "",
+    created_at: Number(row.created_at),
+    last_used_at: row.last_used_at ?? null,
+    access_token_expires_at: row.access_token_expires_at ?? null,
+  };
+}
