@@ -462,7 +462,12 @@ test("4. 授权同意页安全：零 JS CSP、不跳非法回调、CSRF 403、�
     assert.equal(page.headers["cache-control"], "no-store");
     assert.equal(
       page.headers["content-security-policy"],
-      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+      "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
+    );
+    assert.doesNotMatch(
+      String(page.headers["content-security-policy"] || ""),
+      /\bform-action\b/i,
+      "授权页不得设置 form-action 'self'，否则 Chromium/Safari 会静默拦截 302 跨源回调"
     );
     assert.doesNotMatch(page.raw, /<script/i);
     assert.ok(page.raw.includes("http://127.0.0.1:45555"));

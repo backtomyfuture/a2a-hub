@@ -76,7 +76,9 @@ button{flex:1;border:0;border-radius:8px;padding:12px;font:inherit;font-weight:6
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
     "X-Robots-Tag": "noindex",
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    // 不设置 form-action 'self'：Chromium/Safari 按 CSP3 会将 form-action 套用到表单提交后的 302 跳转目标，
+    // 导致 POST /oauth/authorize 返回 302 跳回第三方 redirect_uri（如 https://grok.com 或 cursor://）时被静默拦截。
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
     ...extraHeaders,
   });
   res.end(html);
@@ -110,6 +112,20 @@ function buildCsrfCookieHeader(req, tokenValue, { clear = false } = {}) {
   ];
   if (isHttpsRequest(req)) parts.push("Secure");
   return parts.join("; ");
+}
+
+function extractBasicClientId(req) {
+  const auth = String(req.headers.authorization || "").trim();
+  const m = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(auth);
+  if (!m) return "";
+  try {
+    const decoded = Buffer.from(m[1], "base64").toString("utf8");
+    const idx = decoded.indexOf(":");
+    const rawId = idx >= 0 ? decoded.slice(0, idx) : decoded;
+    return decodeURIComponent(rawId).trim();
+  } catch {
+    return "";
+  }
 }
 
 function sendOAuthOptions(res, allowMethods) {
@@ -684,11 +700,12 @@ export async function handleOAuthRoutes(ctx) {
       return sendOAuthError(res, Number(err?.statusCode) || 400, "invalid_request", err?.message || "请求格式错误");
     }
     const origin = resolveOAuthOrigin(req, getHubUrl);
+    const clientId = String(body.client_id || "").trim() || extractBasicClientId(req);
     const grantType = String(body.grant_type || "").trim();
     if (grantType === "authorization_code") {
       const result = oauthService.exchangeCode({
         code: body.code,
-        clientId: body.client_id,
+        clientId,
         redirectUri: body.redirect_uri,
         codeVerifier: body.code_verifier,
         resource: body.resource,
@@ -702,7 +719,7 @@ export async function handleOAuthRoutes(ctx) {
     if (grantType === "refresh_token") {
       const result = oauthService.refreshAccessToken({
         refreshToken: body.refresh_token,
-        clientId: body.client_id,
+        clientId,
         resource: body.resource,
         origin,
       });
@@ -728,9 +745,10 @@ export async function handleOAuthRoutes(ctx) {
     } catch (err) {
       return sendOAuthError(res, Number(err?.statusCode) || 400, "invalid_request", err?.message || "请求格式错误");
     }
+    const clientId = String(body.client_id || "").trim() || extractBasicClientId(req);
     const result = oauthService.revokeToken({
       token: body.token,
-      clientId: body.client_id,
+      clientId,
     });
     if (!result.ok) {
       return sendOAuthError(res, result.status, result.error, result.error_description);
