@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
-import { FILE_ID_RE, extractHubFileId } from "./files.mjs";
+import { FILE_ID_RE, PENDING_FILE_SHA256, extractHubFileId } from "./files.mjs";
 import { applyScheduleMigrations, applyTaskMigrations, SCHEMA_SQL } from "./schema.mjs";
 import {
   deepValuesEqual,
@@ -857,6 +857,7 @@ export class HubStore {
     const row = this.db.prepare("SELECT * FROM files WHERE id = ?").get(fid);
     if (!row) return null;
     if (Number(row.expires_at) <= now && !this.hasActiveWorkflowForFile(row.id)) return null;
+    const pending = String(row.sha256 || "") === PENDING_FILE_SHA256;
     return {
       id: row.id,
       uri: `hub://files/${row.id}`,
@@ -868,6 +869,7 @@ export class HubStore {
       task_id: row.task_id ?? null,
       created_at: Number(row.created_at),
       expires_at: Number(row.expires_at),
+      ...(pending ? { pending: true } : {}),
     };
   }
 

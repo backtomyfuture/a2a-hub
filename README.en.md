@@ -118,7 +118,7 @@ node bin/ah.mjs up      # initialize and start the Hub in the foreground (add --
 
 - **26 auto-discovered local CLIs and a real concurrency pool**: Claude Code, Codex, OpenCode, Amp, Droid, Grok, Cursor, Copilot, Qwen, Kimi, and more (full list in the [ecosystem guide](docs/ecosystem.md)). Each host runs up to `maxConcurrent = 4` tasks in parallel and serializes the same `(context_id, worker_key)` so native `--resume` sessions stay intact.
 - **12 cloud and desktop presets**: Muse and AutoClaw as leaders, plus Gemini Desktop, Amazon Quick, Grok Bot, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, Today AI, and a generic template — each with a scoped token and a ready-to-paste onboarding prompt.
-- **Native MCP**: a zero-dependency MCP server (Streamable HTTP at `/api/v1/mcp`, plus stdio via `ah mcp`) with 23 tools. Leaders can dispatch, read other leaders' threads, manage schedules in scope, and relay completed tasks.
+- **Native MCP**: a zero-dependency MCP server (Streamable HTTP at `/api/v1/mcp`, plus stdio via `ah mcp`) with 24 tools. Leaders can dispatch, read other leaders' threads, manage schedules in scope, and relay completed tasks.
 - **End-to-end attachments**: dispatches, replies, questions, and receipts can carry `hub://files/<id>`. Fan-out grants download access to every target node.
 - **Strict safety boundaries**: task payloads cannot inject `command`, `cwd`, or `env` (`HTTP 400`). `auth-required` tasks are unlocked only by the owner's Ed25519 signature, verified locally on the worker host. See [`SECURITY.md`](SECURITY.md).
 - **Zero-build Web console**: light/dark themes, with tabs **首页概览**, **Agent 与电脑**, **任务记录**, and **定时任务**.
@@ -148,9 +148,9 @@ The Gemini and Amazon Quick templates generate MCP-based onboarding prompts by d
 
 ---
 
-## MCP tools (23)
+## MCP tools (24)
 
-Leaders (`role=leader`) see register, 17 leader tools, and 2 file tools. Workers (`role=worker`) see register, 3 worker tools, and the file tools. The owner can see all 23. Device credentials cannot call leader tools.
+Leaders (`role=leader`) see register, 17 leader tools, and 3 file tools. Workers (`role=worker`) see register, 3 worker tools, and 3 file tools. The owner can see all 24. Device credentials cannot call leader tools.
 
 | Tool | Who can call it | Purpose |
 | --- | --- | --- |
@@ -175,7 +175,8 @@ Leaders (`role=leader`) see register, 17 leader tools, and 2 file tools. Workers
 | `a2a_poll_inbox` | Worker / owner | Poll the inbox, with optional long-poll wait |
 | `a2a_claim_task` | Worker / owner | Claim a task and receive the prompt, questions, and thread history |
 | `a2a_submit_receipt` | Worker / owner | Submit completion, a question, an approval request, failure, or a heartbeat |
-| `a2a_upload_file` | Authenticated roles | Upload a file and get `hub://files/<id>` for dispatch / reply / receipt attachments |
+| `a2a_upload_file` | Authenticated roles | Inline-upload files **up to 512KB** and get `hub://files/<id>`; larger files must use `a2a_prepare_upload` |
+| `a2a_prepare_upload` | Authenticated roles | Start a two-step upload for large files: returns a placeholder id and `upload_path`, then `POST` raw bytes to `/api/v1/files` |
 | `a2a_read_file` | Authenticated roles | Read a file already authorized to the current actor (utf8 text / base64 binary) |
 
 The read tools (`a2a_list_threads`, `a2a_get_thread`, `a2a_get_task`, `a2a_inspect`) and `a2a_check_updates` with a `context_id` never let one leader advance another leader's watermark. Replies and cancellations still belong to the original sender.
@@ -192,12 +193,12 @@ Files are uploaded to the Hub's file store and referenced as `hub://files/<id>` 
 | CLI dispatch / reply | `ah task create --to a,b --text "…" --attach ./report.md` (`--attach` is repeatable); `ah task reply <id> "…" --attach <file>` |
 | Standalone agent receipt | `ah inbox done <id> --summary "…" --attach <file>` |
 | Upload / download only | `ah file upload <filepath> [--task <task_id>]`; `ah file download <file_id\|hub://files/…> [--out <path>]` |
-| MCP clients | Upload with `a2a_upload_file`, put the uri in `attachments` of a dispatch, reply, or receipt; read authorized files with `a2a_read_file` |
+| MCP clients | Inline-upload files up to **512KB (524288 bytes)** with `a2a_upload_file`; larger files call `a2a_prepare_upload`, then `POST` raw bytes to `/api/v1/files` with `X-File-Id`. Put the uri in `attachments`; read authorized files with `a2a_read_file` |
 | HTTP API | `POST /api/v1/files` to upload, `GET /api/v1/files/<id>` to download, `GET /api/v1/files/<id>/meta` for metadata |
 
 - **Access follows the task**: only the uploader, the owner, and nodes that can see a task referencing the file may download it. Fan-out dispatch grants access to every target node.
 - **Automatic local delivery**: before execution, the device daemon downloads attachments into `runs/<task_id>/files/` and lists file names and local paths in the prompt; failed downloads are listed with the reason so the CLI can report them honestly.
-- **Limits & cleanup**: 50MB per file by default (`AH_FILE_MAX_BYTES`), kept for 7 days by default (`AH_FILE_TTL_MS`); the Hub sweeps expired files hourly.
+- **Limits & cleanup**: 50MB per file by default (`AH_FILE_MAX_BYTES`). MCP inline uploads via `a2a_upload_file` are capped at **512KB (524288 bytes)**; larger files must use `a2a_prepare_upload` plus `POST /api/v1/files`. Files are kept for 7 days by default (`AH_FILE_TTL_MS`); unfinished placeholder uploads expire after 1 hour. The Hub sweeps expired files hourly.
 
 ---
 

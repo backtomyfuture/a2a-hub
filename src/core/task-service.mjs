@@ -4,7 +4,7 @@
 
 import { actorCanAccessFile } from "../server/auth.mjs";
 import { randomId, serializeMessage, serializeTask } from "../store/db.mjs";
-import { extractHubFileId } from "../store/files.mjs";
+import { extractHubFileId, isPendingFileMeta } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
 import { signDecision } from "./approval-sign.mjs";
 
@@ -76,6 +76,9 @@ export class TaskService {
         const meta = this.store.getFileMeta(fileId);
         if (!meta) {
           throw makeError(`附件不存在或已过期: ${fileId}`, 404, "file_not_found");
+        }
+        if (isPendingFileMeta(meta) || meta.pending) {
+          throw makeError(`附件尚未完成上传，请先将原始字节 POST 到 /api/v1/files（请求头带 X-File-Id）: ${fileId}`, 409, "file_upload_pending");
         }
         const isTrusted = trustedFileIds instanceof Set && trustedFileIds.has(meta.id);
         if (!isTrusted && !actorCanAccessFile(effectiveActor, meta, this.store)) {

@@ -7,6 +7,22 @@ import path from "node:path";
 export const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_FILE_TTL_MS = 7 * 24 * 3600 * 1000;
 export const FILE_ID_RE = /^[a-f0-9]{16,64}$/;
+// MCP JSON-RPC 内联上传上限（512KB）。超过此值必须走 a2a_prepare_upload + POST /api/v1/files。
+export const MCP_INLINE_MAX_BYTES = 512 * 1024;
+export const PENDING_FILE_SHA256 = "pending";
+export const DEFAULT_PREPARE_TTL_MS = 60 * 60 * 1000;
+
+export function isPendingFileMeta(meta) {
+  return Boolean(meta) && String(meta.sha256 || "") === PENDING_FILE_SHA256;
+}
+
+export function inlineUploadTooLargeMessage(size, limit = MCP_INLINE_MAX_BYTES) {
+  const n = Number(size) || 0;
+  return (
+    `内联上传仅支持 ${Math.round(limit / 1024)}KB（${limit} 字节）以内的文件，当前为 ${n} 字节。` +
+    "请先调用 a2a_prepare_upload 获取占位 id 与 upload_path，再用同一凭据把原始字节 POST 到 /api/v1/files（请求头带 X-File-Id），不要把大文件内容放进 MCP JSON-RPC。"
+  );
+}
 
 const MIME_BY_EXT = {
   ".txt": "text/plain; charset=utf-8",
@@ -171,6 +187,7 @@ export class FileStore {
         return null;
       }
     }
+    const pending = String(row.sha256 || "") === PENDING_FILE_SHA256;
     return {
       id: row.id,
       uri: `hub://files/${row.id}`,
@@ -182,15 +199,140 @@ export class FileStore {
       task_id: row.task_id ?? null,
       created_at: Number(row.created_at),
       expires_at: Number(row.expires_at),
+      ...(pending ? { pending: true } : {}),
     };
   }
 
   readBuffer(id) {
     const meta = this.getMeta(id);
-    if (!meta) return null;
+    if (!meta || isPendingFileMeta(meta)) return null;
     const p = this._blobPath(id);
     if (!fs.existsSync(p)) return null;
     return { meta, buffer: fs.readFileSync(p) };
+  }
+
+  prepare({ name = "file.bin", mime = "application/octet-stream", size, ownerNode = "", taskId = null, ttlMs } = {}) {
+    const declared = Number(size);
+    if (!Number.isFinite(declared) || declared <= 0) {
+      const err = new Error("请提供有效的文件大小 size（字节，须大于 0）");
+      err.statusCode = 400;
+      err.code = "invalid_size";
+      throw err;
+    }
+    const declaredSize = Math.trunc(declared);
+    if (declaredSize > this.maxFileBytes) {
+      const err = new Error(`文件超出大小限制 (${this.maxFileBytes} bytes)`);
+      err.statusCode = 413;
+      err.code = "payload_too_large";
+      throw err;
+    }
+    const id = crypto.randomBytes(16).toString("hex");
+    const now = Date.now();
+    const effectiveTtl = Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : DEFAULT_PREPARE_TTL_MS;
+    const expiresAt = now + effectiveTtl;
+    const safeName = path.basename(String(name || "file.bin")).slice(0, 200) || "file.bin";
+    const safeMime = String(mime || "application/octet-stream").slice(0, 120);
+    this.store.db.prepare(`
+      INSERT INTO files (id, name, mime, size, sha256, owner_node, task_id, created_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, safeName, safeMime, declaredSize, PENDING_FILE_SHA256, String(ownerNode || ""), taskId ? String(taskId) : null, now, expiresAt);
+    return this.getMeta(id, now);
+  }
+
+  complete(id, { buffer, name, mime, ownerNode = "", taskId = null, actor = null } = {}) {
+    const fid = String(id || "").trim();
+    if (!FILE_ID_RE.test(fid)) {
+      const err = new Error("非法 file_id");
+      err.statusCode = 400;
+      err.code = "invalid_file_id";
+      throw err;
+    }
+    const now = Date.now();
+    const row = this.store.db.prepare("SELECT * FROM files WHERE id = ?").get(fid);
+    if (!row) {
+      const err = new Error("上传占位不存在或已过期，请重新调用 a2a_prepare_upload");
+      err.statusCode = 404;
+      err.code = "not_found";
+      throw err;
+    }
+    if (Number(row.expires_at) <= now) {
+      this.delete(fid);
+      const err = new Error("上传占位已过期，请重新调用 a2a_prepare_upload");
+      err.statusCode = 404;
+      err.code = "expired";
+      throw err;
+    }
+    if (String(row.sha256 || "") !== PENDING_FILE_SHA256) {
+      const err = new Error("该文件已上传完成，不能重复写入");
+      err.statusCode = 409;
+      err.code = "already_uploaded";
+      throw err;
+    }
+    const expectedOwner = String(row.owner_node || "");
+    const actorId = actor?.id ? String(actor.id) : String(ownerNode || "");
+    const deviceOwns =
+      actor?.kind === "device" &&
+      expectedOwner &&
+      typeof this.store.listAgents === "function" &&
+      this.store.listAgents({ device_id: actor.id }).some((a) => a.id === expectedOwner);
+    if (expectedOwner && actorId !== expectedOwner && actor?.kind !== "owner" && !deviceOwns) {
+      const err = new Error("无权完成该占位文件的上传");
+      err.statusCode = 403;
+      err.code = "forbidden";
+      throw err;
+    }
+
+    const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || "");
+    if (buf.byteLength > this.maxFileBytes) {
+      const err = new Error(`文件超出大小限制 (${this.maxFileBytes} bytes)`);
+      err.statusCode = 413;
+      err.code = "payload_too_large";
+      throw err;
+    }
+    const declaredSize = Number(row.size);
+    if (Number.isFinite(declaredSize) && declaredSize > 0 && buf.byteLength !== declaredSize) {
+      const err = new Error(`上传字节数 (${buf.byteLength}) 与 prepare 声明的 size (${declaredSize}) 不一致`);
+      err.statusCode = 400;
+      err.code = "size_mismatch";
+      throw err;
+    }
+
+    const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+    const safeName = name ? (path.basename(String(name)).slice(0, 200) || row.name) : row.name;
+    const safeMime = mime ? String(mime).slice(0, 120) : row.mime;
+    const finalTaskId = taskId ? String(taskId) : (row.task_id ? String(row.task_id) : null);
+    const dest = this._blobPath(fid);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    const tmp = `${dest}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, buf, { mode: 0o600 });
+    try {
+      fs.renameSync(tmp, dest);
+      try {
+        fs.chmodSync(dest, 0o600);
+      } catch {}
+      this.store.db.prepare(`
+        UPDATE files
+        SET name = ?, mime = ?, size = ?, sha256 = ?, task_id = ?, expires_at = ?
+        WHERE id = ? AND sha256 = ?
+      `).run(safeName, safeMime, buf.byteLength, sha256, finalTaskId, now + this.defaultTtlMs, fid, PENDING_FILE_SHA256);
+    } catch (err) {
+      try { fs.unlinkSync(tmp); } catch {}
+      try { fs.unlinkSync(dest); } catch {}
+      throw err;
+    }
+
+    if (finalTaskId && typeof this.store.getTask === "function" && typeof this.store.linkFileToTask === "function") {
+      const linkedTask = this.store.getTask(String(finalTaskId));
+      if (linkedTask) {
+        this.store.linkFileToTask({
+          fileId: fid,
+          taskId: linkedTask.id,
+          contextId: linkedTask.context_id,
+          createdAt: now,
+        });
+      }
+    }
+    return this.getMeta(fid, now);
   }
 
   delete(id) {

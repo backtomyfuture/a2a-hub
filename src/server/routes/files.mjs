@@ -25,6 +25,7 @@ export async function handleFileRoutes(ctx) {
     let name = String(req.headers["x-file-name"] || "file.bin");
     let mime = String(req.headers["x-file-mime"] || ct || "application/octet-stream");
     let taskId = req.headers["x-task-id"] ? String(req.headers["x-task-id"]) : null;
+    let fileId = String(req.headers["x-file-id"] || url.searchParams.get("file_id") || "").trim();
     if (ct.includes("application/json")) {
       const body = await readJsonBody(req);
       if (!body.content_base64 && body.content === undefined) {
@@ -36,6 +37,7 @@ export async function handleFileRoutes(ctx) {
       if (body.name) name = String(body.name);
       if (body.mime) mime = String(body.mime);
       if (body.task_id) taskId = String(body.task_id);
+      if (body.file_id) fileId = String(body.file_id).trim();
     } else {
       buf = await readRawBody(req, MAX_UPLOAD_BYTES);
       try {
@@ -49,13 +51,23 @@ export async function handleFileRoutes(ctx) {
         return sendError(res, 403, "无权向该任务上传附件", "forbidden");
       }
     }
-    const meta = fileStore.put({
-      buffer: buf,
-      name,
-      mime: mime.split(";")[0].trim() || "application/octet-stream",
-      ownerNode: actor.id,
-      taskId,
-    });
+    const safeMime = mime.split(";")[0].trim() || "application/octet-stream";
+    const meta = fileId
+      ? fileStore.complete(fileId, {
+          buffer: buf,
+          name,
+          mime: safeMime,
+          ownerNode: actor.id,
+          taskId,
+          actor,
+        })
+      : fileStore.put({
+          buffer: buf,
+          name,
+          mime: safeMime,
+          ownerNode: actor.id,
+          taskId,
+        });
     const downloadPath = `/api/v1/files/${meta.id}`;
     return sendJson(res, 201, {
       ok: true,

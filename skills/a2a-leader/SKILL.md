@@ -69,9 +69,9 @@ Content-Type: application/json
 - 若子任务进入 `auth-required`：**仅机主本人有权限在控制台或 `ah present` 进行签名审批**，Leader 请勿尝试伪造或越权放行，请提示机主审批。
 
 ## 6. 附件上传、扇出授权与读取
-- **上传文件**：`POST /api/v1/files`（支持 JSON `{"name":"probe.txt","content":"..."}` 或二进制流 + `X-File-Name` 请求头），返回 `file.uri`（`hub://files/<id>`）与 `file.download_path`。
+- **上传文件**：`POST /api/v1/files`（支持 JSON `{"name":"probe.txt","content":"..."}` 或二进制流 + `X-File-Name` 请求头），返回 `file.uri`（`hub://files/<id>`）与 `file.download_path`。若通过 MCP 接入：小文件（**512KB / 524288 字节以内**）用 `a2a_upload_file` 内联上传；更大的文件先调用 `a2a_prepare_upload`，再用同一凭据把原始字节 `POST` 到 `/api/v1/files`（请求头必须带 `X-File-Id`）。
 - **派单挂载附件**：在 `POST /api/v1/tasks` 请求体传入 `"attachments": [{"uri": "hub://files/<id>"}]`（或直接传 URI 字符串数组），Hub 会在同一事务内自动将该文件授权给**所有**受派节点（包括多节点扇出的全部子任务）。
-- **读取/下载附件**：`GET /api/v1/files/<file_id>`（或查看元数据 `GET /api/v1/files/<file_id>/meta`）。若通过 MCP 接入，可直接调用 `a2a_upload_file` 与 `a2a_read_file`。
+- **读取/下载附件**：`GET /api/v1/files/<file_id>`（或查看元数据 `GET /api/v1/files/<file_id>/meta`）。若通过 MCP 接入，可调用 `a2a_upload_file`（≤512KB）、`a2a_prepare_upload`（大文件）与 `a2a_read_file`。
 
 ## 7. 定时任务（MCP 映射现有 REST，不另建模型）
 - 查看：`GET /api/v1/schedules`（仅机主）或 `GET /api/v1/agents/<agent_id>/schedules`（机主或该 Agent 自身）。MCP：`a2a_list_schedules`。返回带 `next_expected_at` 与最近一次运行摘要。总管 Agent 只能看自己的条目。
