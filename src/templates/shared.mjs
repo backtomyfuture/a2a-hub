@@ -324,6 +324,7 @@ export function buildAgentMcpPrompt({ agent, template, defaultTemplate = null })
           "- **只读查看其他总管的线程**：调用 `a2a_list_threads`、`a2a_get_thread`、`a2a_get_task` 查看全局线程与任务（返回 `from_node` 与 `mine`）。这三个工具不推进任何水位。`mine: false` 的任务不要回复或取消。别人发起的协作流在线程里只有进度摘要，完整步骤用 `a2a_get_workflow` 且只能看自己发起的。`scope=mine` 里线程的 `from_node` 仍是最早发起人。",
           "- **处理阻塞追问或取消**：仅当你自己派出的子任务处于 `input-required` 时，调用 `a2a_reply_task` 补充信息（可带 `attachments`）使其恢复执行，或传 `action: \"cancel\"` 取消未终结任务。他人派出的任务即使你能只读看到，回复和取消也会被拒绝。遇到 `auth-required` 时仅机主本人可签名审批，须通知机主处理。",
           "- **终态接力**：他人已结束的任务可以调用 `a2a_relay_task` 交给下一棒。新任务记在你名下，不改原任务，也不动原发起方的水位。",
+          "- **定时任务**：调用 `a2a_list_schedules` 查看下次触发时间与最近运行摘要；用 `a2a_create_schedule` 新建或更新（暂停传 `enabled: false`，不要删除）。`driver=hub` 的中台派发与 `a2a_run_schedule_now` 立即触发仅机主可调用；你作为总管只能管理自己的 `driver=edge` 条目，也不能查看或改写其他 Agent 的定时任务。",
           "- **电脑端 Claude Code 接入**：请单独建一个总管 Agent，使用该 Agent 专属的 `ah_ag_` Token。不要用机主 Owner Token，也不要无参数直接跑 `ah mcp`（会默认读取 Owner Token，从而和另一位总管共用水位）。",
         ].join("\n")
       : [

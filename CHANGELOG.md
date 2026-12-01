@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **MCP 定时任务工具组**：为 Leader / 机主新增 `a2a_list_schedules`、`a2a_create_schedule`（upsert，含 `enabled: false` 暂停）、`a2a_delete_schedule`、`a2a_run_schedule_now`，直接映射现有 schedules REST 与控制台语义，不改触发引擎。Worker 的 `tools/list` 不可见这组工具。`driver=hub` 的增改删与立即触发仍仅限机主；模板继续拦截 `EXEC_CONTROL_KEYS`，`timeout_sec` 只允许出现在模板顶层。
+
 - **MCP GET 按内容协商返回协议探测**：`GET /api/v1/mcp` 仅在 `Accept` 只要 `text/event-stream`、不含 `application/json` 时返回 405，避免纯 SSE 客户端重连。`Accept` 含 `application/json`（含 `application/json, text/event-stream`）、纯 JSON 或空 `Accept` 时返回 200 协议探测 JSON。
 
 - **全面审计修复**：`parseCookies` 不再因第三方畸形百分号编码让鉴权整段 500；`GET /api/v1/tasks` 与线程列表、`actorCanReadTask` 对齐，Leader 默认可见全局任务并支持 `scope=mine`；超限请求体在声明的 `Content-Length` 已超过上限时提前拒绝，流式超限时改为返回完整的 `413 payload_too_large` JSON 并关闭连接，不再直接 `destroy` 套接字。`afterCommit` 在事务失败与内层 SAVEPOINT 回滚时的语义补了回归单测。跨 Leader 附件仍保持参与方可见、未参与 Leader 不可下载的防窃取边界。未知 Agent 角色（如 `executor` / `assistant`）的 MCP 工具列表按 `all` 兜底，避免拆分后只剩 `any` 工具。本机一次性登录码在校验 TCP 回环的同时校验 `Host` 为本机回环主机名，拒绝经隧道转发的公网域名且不核销该码；兑换失败改为 302 到干净的 `/`。`a2a_inspect` 三个视图不再刷新 `last_seen`，`pending_approvals` 单独按 `auth-required` 查询，任务视图去掉与 `task.messages` 重复的顶层 `messages`。旧版 Railway 卷名 `lobe-a2a-hub-volume` 的迁移提醒写入部署说明。

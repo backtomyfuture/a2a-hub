@@ -118,7 +118,7 @@ node bin/ah.mjs up      # initialize and start the Hub in the foreground (add --
 
 - **26 auto-discovered local CLIs and a real concurrency pool**: Claude Code, Codex, OpenCode, Amp, Droid, Grok, Cursor, Copilot, Qwen, Kimi, and more (full list in the [ecosystem guide](docs/ecosystem.md)). Each host runs up to `maxConcurrent = 4` tasks in parallel and serializes the same `(context_id, worker_key)` so native `--resume` sessions stay intact.
 - **12 cloud and desktop presets**: Muse and AutoClaw as leaders, plus Gemini Desktop, Amazon Quick, Grok Bot, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, Today AI, and a generic template — each with a scoped token and a ready-to-paste onboarding prompt.
-- **Native MCP**: a zero-dependency MCP server (Streamable HTTP at `/api/v1/mcp`, plus stdio via `ah mcp`) with 19 tools. Leaders can dispatch, read other leaders' threads, and relay completed tasks.
+- **Native MCP**: a zero-dependency MCP server (Streamable HTTP at `/api/v1/mcp`, plus stdio via `ah mcp`) with 23 tools. Leaders can dispatch, read other leaders' threads, manage schedules in scope, and relay completed tasks.
 - **End-to-end attachments**: dispatches, replies, questions, and receipts can carry `hub://files/<id>`. Fan-out grants download access to every target node.
 - **Strict safety boundaries**: task payloads cannot inject `command`, `cwd`, or `env` (`HTTP 400`). `auth-required` tasks are unlocked only by the owner's Ed25519 signature, verified locally on the worker host. See [`SECURITY.md`](SECURITY.md).
 - **Zero-build Web console**: light/dark themes, with tabs **首页概览**, **Agent 与电脑**, **任务记录**, and **定时任务**.
@@ -148,9 +148,9 @@ The Gemini and Amazon Quick templates generate MCP-based onboarding prompts by d
 
 ---
 
-## MCP tools (19)
+## MCP tools (23)
 
-Leaders (`role=leader`) see register, 13 leader tools, and 2 file tools. Workers (`role=worker`) see register, 3 worker tools, and the file tools. The owner can see all 19. Device credentials cannot call leader tools.
+Leaders (`role=leader`) see register, 17 leader tools, and 2 file tools. Workers (`role=worker`) see register, 3 worker tools, and the file tools. The owner can see all 23. Device credentials cannot call leader tools.
 
 | Tool | Who can call it | Purpose |
 | --- | --- | --- |
@@ -168,6 +168,10 @@ Leaders (`role=leader`) see register, 13 leader tools, and 2 file tools. Workers
 | `a2a_get_task` | Leader / owner | Read-only task, receipt, attachments, and workflow summary; does not advance watermarks |
 | `a2a_inspect` | Leader / owner | One-call read-only inspect (`overview` / `task` / `context`); does not advance watermarks |
 | `a2a_reply_task` | Leader / owner | Reply to `input-required` or cancel an open task — only for tasks you started |
+| `a2a_list_schedules` | Leader / owner | List schedules with next run time and last-run summary; leaders see only their own, the owner can see all |
+| `a2a_create_schedule` | Leader / owner | Create or update a schedule (use `enabled: false` to pause); `driver=hub` is owner-only |
+| `a2a_delete_schedule` | Leader / owner | Delete a schedule; `driver=hub` is owner-only — pause with an update, do not delete |
+| `a2a_run_schedule_now` | Owner | Trigger a schedule immediately; creates a real task with the same receipt path as a cron run |
 | `a2a_poll_inbox` | Worker / owner | Poll the inbox, with optional long-poll wait |
 | `a2a_claim_task` | Worker / owner | Claim a task and receive the prompt, questions, and thread history |
 | `a2a_submit_receipt` | Worker / owner | Submit completion, a question, an approval request, failure, or a heartbeat |

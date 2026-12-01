@@ -494,6 +494,147 @@ const LEADER_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "a2a_list_schedules",
+    description:
+      "查看定时任务列表，返回下一次触发时间（next_expected_at）与最近一次运行结果摘要。机主可查看全部或按 agent_id 过滤；总管 Agent 只能查看自己的条目。权限与 REST / 控制台一致。",
+    annotations: {
+      title: "查看定时任务",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        agent_id: {
+          type: "string",
+          description: "可选：只返回该 Agent 下的定时条目。机主省略则返回全部；总管 Agent 省略时默认查看自己的条目",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "a2a_create_schedule",
+    description:
+      "新建或更新一条定时任务（upsert）。暂停请传 enabled: false，不要删除。driver=hub 的中台派发条目仅机主可创建或修改；总管 Agent 只能管理自己的外部自管（driver=edge）条目。模板严禁包含 command/cwd/env 等执行控制字段，timeout_sec 仅允许出现在模板顶层。权限、校验与 REST / 控制台一致。",
+    annotations: {
+      title: "新建或更新定时任务",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        agent_id: { type: "string", description: "归属 Agent ID（中台派发条目也挂在该 Agent 名下）" },
+        schedule_id: { type: "string", description: "定时条目 ID（字母、数字、点、下划线、短横线；与 id 二选一，更新时必填同一 ID）" },
+        id: { type: "string", description: "schedule_id 的别名，与 REST 路径参数一致" },
+        name: { type: "string", description: "显示名称（可选，默认使用 schedule_id）" },
+        driver: {
+          type: "string",
+          enum: ["hub", "edge"],
+          description: "hub=中台按 Cron/周期主动派发（仅机主可写）；edge=外部自管打卡（机主或该 Agent 自身）",
+        },
+        cron_expr: { type: "string", description: "5 段 Cron 表达式，如 '0 9 * * *'" },
+        every: { type: "string", description: "周期简写，如 15m、1h、1d、6d；与 interval_min / cron_expr 一起用于排期" },
+        interval_min: { type: "number", description: "周期分钟数；中台派发新建时须提供 cron_expr、every 或 interval_min 之一" },
+        timezone: { type: "string", description: "IANA 时区，默认使用 Hub 的 AH_TIMEZONE（通常为 Asia/Shanghai）" },
+        grace_sec: { type: "number", description: "漏跑宽限秒数；不传则按周期 50% 计算（下限 30 秒，上限 7200 秒）" },
+        summary: { type: "string", description: "任务说明；中台派发时也可作为默认指令文本" },
+        task_template: {
+          type: "object",
+          description: "中台派发模板：to / title / input_text / params / model / priority / timeout_sec / max_retries。params 与模板其他位置严禁包含 command、cwd、env 等执行控制字段；timeout_sec 仅允许模板顶层标量",
+          properties: {
+            to: {
+              oneOf: [
+                { type: "string" },
+                { type: "array", items: { type: "string" }, minItems: 1 },
+              ],
+              description: "目标 Agent ID 或 ID 数组；省略则派给 agent_id 自身",
+            },
+            title: { type: "string", description: "派发任务标题" },
+            input_text: { type: "string", description: "派发任务指令" },
+            params: { type: "object", description: "附加参数（不得包含执行控制字段）" },
+            model: { type: "string", description: "可选模型名称" },
+            priority: { type: "number", description: "优先级，默认 5" },
+            timeout_sec: { type: "number", description: "任务执行超时秒数（10-3600）；仅允许出现在模板顶层" },
+            max_retries: { type: "number", description: "最大自动重试次数（0-5）；带外部副作用的任务请设为 0" },
+          },
+        },
+        context_mode: {
+          type: "string",
+          enum: ["per_run", "rolling"],
+          description: "per_run 每次新建线程（hub 默认）；rolling 复用固定线程",
+        },
+        pinned_context_id: { type: "string", description: "rolling 模式下复用的 context_id（可选）" },
+        overlap_policy: {
+          type: "string",
+          enum: ["skip", "allow"],
+          description: "上轮未结束时：skip（默认）跳过重入，allow 允许并行",
+        },
+        misfire_policy: {
+          type: "string",
+          enum: ["fire_once", "skip"],
+          description: "跨越多个周期后：fire_once（默认）合并补跑一次，skip 跳过错过的周期",
+        },
+        triggerable: { type: "boolean", description: "是否允许立即触发；hub 默认 true，edge 默认 false" },
+        enabled: { type: "boolean", description: "是否启用；传 false 即暂停，不靠删除。默认 true" },
+      },
+      required: ["agent_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "a2a_delete_schedule",
+    description:
+      "删除一条定时条目。暂停请改用 a2a_create_schedule 并传 enabled: false。driver=hub 仅机主可删；总管 Agent 只能删除自己的 edge 条目。权限与 REST / 控制台一致。",
+    annotations: {
+      title: "删除定时任务",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        agent_id: { type: "string", description: "归属 Agent ID" },
+        schedule_id: { type: "string", description: "定时条目 ID（与 id 二选一）" },
+        id: { type: "string", description: "schedule_id 的别名" },
+      },
+      required: ["agent_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "a2a_run_schedule_now",
+    description:
+      "立即触发一次定时任务，产生真实任务，回执链路与定时触发一致。与 REST POST .../trigger 相同，仅机主可调用；且仅对 driver=hub 或 triggerable=true 的条目开放。",
+    annotations: {
+      title: "立即运行定时任务",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        agent_id: { type: "string", description: "归属 Agent ID" },
+        schedule_id: { type: "string", description: "定时条目 ID（与 id 二选一）" },
+        id: { type: "string", description: "schedule_id 的别名" },
+        title: { type: "string", description: "可选：覆盖本次派发标题" },
+        input_text: { type: "string", description: "可选：覆盖本次派发指令" },
+        context_id: { type: "string", description: "可选：指定本次使用的线程 ID" },
+      },
+      required: ["agent_id"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 const WORKER_TOOLS = [

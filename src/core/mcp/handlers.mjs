@@ -24,6 +24,67 @@ function assertLeaderReadTool(ctx, actionLabel) {
   }
 }
 
+const SCHEDULE_ID_RE = /^[A-Za-z0-9._-]+$/;
+const SCHEDULE_WRITE_KEYS = [
+  "name",
+  "driver",
+  "cron_expr",
+  "every",
+  "interval_min",
+  "timezone",
+  "grace_sec",
+  "summary",
+  "task_template",
+  "context_mode",
+  "pinned_context_id",
+  "overlap_policy",
+  "misfire_policy",
+  "triggerable",
+  "enabled",
+];
+
+function assertSchedulesReady(ctx) {
+  if (!ctx.schedules) throw makeToolError("ScheduleService 未就绪", "no_schedule_service", 500);
+}
+
+function assertScheduleSelfOrOwner(ctx, agentId, message) {
+  if (ctx.actorKind === "owner") return;
+  if (ctx.actorKind === "agent" && ctx.agentId === agentId) return;
+  throw makeToolError(message, "forbidden", 403);
+}
+
+function assertScheduleOwner(ctx, message) {
+  if (ctx.actorKind !== "owner") {
+    throw makeToolError(message, "owner_required", 403);
+  }
+}
+
+function resolveScheduleId(args, { required = true } = {}) {
+  const id = String(args.schedule_id || args.id || "").trim();
+  if (!id) {
+    if (!required) return "";
+    throw makeToolError("缺少 schedule_id", "missing_schedule_id", 400);
+  }
+  if (!SCHEDULE_ID_RE.test(id)) {
+    throw makeToolError("schedule_id 仅允许字母、数字、点、下划线和短横线", "invalid_schedule_id", 400);
+  }
+  return id;
+}
+
+function resolveScheduleAgentId(args, { required = true } = {}) {
+  const agentId = String(args.agent_id || "").trim();
+  if (!agentId && required) throw makeToolError("缺少 agent_id", "missing_agent_id", 400);
+  return agentId;
+}
+
+function scheduleWriteBody(args) {
+  const body = {};
+  for (const key of SCHEDULE_WRITE_KEYS) {
+    if (args[key] !== undefined) body[key] = args[key];
+  }
+  return body;
+}
+
 // 与 a2a_get_thread 同一套只读校验：不存在返回 null；存在但调用方一条都看不见则 403。
 // 不读写 watermarks。
 function readThreadForActor(ctx, contextId) {
@@ -796,6 +857,71 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     }
 
     throw makeToolError(`不支持的 status 动作: ${status}`, "invalid_status", 400);
+  }
+
+  if (toolName === "a2a_list_schedules") {
+    assertSchedulesReady(ctx);
+    const requestedAgentId = resolveScheduleAgentId(args, { required: false });
+    let agentId = requestedAgentId;
+    if (ctx.actorKind !== "owner") {
+      agentId = requestedAgentId || ctx.agentId;
+      assertScheduleSelfOrOwner(ctx, agentId, "无权查看其他 Agent 的定时条目");
+    }
+    const list = ctx.schedules.listWithStatus(agentId || null);
+    return {
+      ok: true,
+      count: list.length,
+      schedules: list,
+      ...(agentId ? { muted_schedules: list.filter((s) => !s.enabled).map((s) => s.id) } : {}),
+    };
+  }
+
+  if (toolName === "a2a_create_schedule") {
+    assertSchedulesReady(ctx);
+    const agentId = resolveScheduleAgentId(args);
+    const scheduleId = resolveScheduleId(args);
+    assertScheduleSelfOrOwner(ctx, agentId, "无权修改其他 Agent 的定时条目");
+    if (ctx.agentId && ctx.agentId !== "owner") {
+      store.touchAgentSeen(ctx.agentId);
+    }
+    const resSch = ctx.schedules.upsertForAgent(agentId, scheduleId, scheduleWriteBody(args), {
+      actor: ctx.rawActor,
+    });
+    const enriched = (ctx.schedules.listWithStatus(agentId) || []).find((s) => s.id === scheduleId) || resSch.schedule;
+    return {
+      ok: true,
+      ...resSch,
+      schedule: enriched || resSch.schedule,
+    };
+  }
+
+  if (toolName === "a2a_delete_schedule") {
+    assertSchedulesReady(ctx);
+    const agentId = resolveScheduleAgentId(args);
+    const scheduleId = resolveScheduleId(args);
+    assertScheduleSelfOrOwner(ctx, agentId, "无权修改其他 Agent 的定时条目");
+    if (ctx.agentId && ctx.agentId !== "owner") {
+      store.touchAgentSeen(ctx.agentId);
+    }
+    const ok = ctx.schedules.deleteForAgent(agentId, scheduleId, { actor: ctx.rawActor });
+    if (!ok) throw makeToolError("定时条目不存在", "not_found", 404);
+    return { ok: true };
+  }
+
+  if (toolName === "a2a_run_schedule_now") {
+    assertSchedulesReady(ctx);
+    assertScheduleOwner(ctx, "仅机主可立即触发定时任务");
+    const agentId = resolveScheduleAgentId(args);
+    const scheduleId = resolveScheduleId(args);
+    const trigRes = ctx.schedules.triggerNow(agentId, scheduleId, {
+      fromNode: "owner",
+      source: "manual",
+      title: args.title || "",
+      inputText: args.input_text || "",
+      contextId: args.context_id || "",
+      actor: ctx.rawActor,
+    });
+    return { ok: true, ...trigRes };
   }
 
   if (toolName === "a2a_upload_file") {
