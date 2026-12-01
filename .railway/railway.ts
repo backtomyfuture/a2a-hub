@@ -4,7 +4,10 @@ import { defineRailway, project, service, volume } from "railway/iac";
 // See https://docs.railway.com/infrastructure-as-code#multi-repo-projects
 export const partial = "a2a-hub";
 export default defineRailway(() => {
-  // 卷名使用中性的 a2a-hub-data。区域与容量请按自己的项目修改，但必须保留下方 /data 挂载。
+  // 卷名使用中性的 a2a-hub-data。
+  // 警告：旧版曾使用 lobe-a2a-hub-volume。现网实例在 railway config apply 前，
+  // 须先在 Railway 控制台将旧卷改名为 a2a-hub-data，或把数据迁到新卷，否则会挂上空卷。
+  // 区域与容量请按自己的项目修改，但必须保留下方 /data 挂载。
   const data = volume("a2a-hub-data", { region: "us-west2", sizeMB: 5000 });
   const a2aHub = service("a2a-hub", {
     build: { buildEnvironment: "V3", builder: "DOCKERFILE", dockerfilePath: "Dockerfile" },

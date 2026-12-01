@@ -21,6 +21,7 @@
               \                           v                           /
                +----------------> [ Hub HTTP 网关 ] <----------------+
                                   src/server/http-server.mjs
+                                  + src/server/routes/
                                           |
                           +---------------+---------------+
                           |               |               |
@@ -34,9 +35,17 @@
 
 MCP 客户端走同一网关的 `/api/v1/mcp`（或本机 `ah mcp` stdio）。Leader 的 HTTP `GET /api/v1/threads`、单线程与单任务只读范围与 MCP 一致，不会因此放开文件上传或 workflow 启动。
 
+HTTP 网关在 `src/server/http-server.mjs` 负责鉴权注入、Accept 矩阵、MCP 挂载与静态资源，REST 按域拆到 `src/server/routes/`。MCP 实现在 `src/core/mcp/`：声明式工具注册表同时派生 `tools/list` 与调用准入；线程只读脱敏由 `src/core/mcp/present.mjs` 作为 MCP 与 HTTP 的单一出口。
+
 ## SQLite 表（12）
 
-全部定义在 `src/store/db.mjs`，共享同一个 `hub.db`：
+表结构、迁移与门面类按职责拆在 `src/store/`，共享同一个 `hub.db`：
+
+- `src/store/schema.mjs`：12 张表的 DDL、索引与版本迁移
+- `src/store/serialize.mjs`：实体行序列化 / 反序列化纯函数
+- `src/store/hub-store.mjs`：唯一 `HubStore` 门面（事务与 `afterCommit` 语义不变）
+- `src/store/db.mjs`：薄入口，保持全部既有导出兼容
+
 
 | 表 | 用途 |
 | --- | --- |
@@ -55,7 +64,7 @@ MCP 客户端走同一网关的 `/api/v1/mcp`（或本机 `ah mcp` stdio）。Le
 
 ## 多 Leader 读/写边界
 
-- 每个 Leader 的水位只由自己的 `actor_id` 推进。`a2a_list_threads`、`a2a_get_thread`、`a2a_get_task` 不得写水位。
+- 每个 Leader 的水位只由自己的 `actor_id` 推进。`a2a_list_threads`、`a2a_get_thread`、`a2a_get_task`、`a2a_inspect` 不得写水位。
 - 只读可见与发起方控制分开：Leader 可以看全局线程；回复、取消仍要求机主或 `from_node === actor.id`。
 - 终态接力生成的新任务 `from_node` 是当前调用者；源任务状态、源发起人、源水位保持不变。线程级 `from_node` 始终是该线程最早的发起人。
 - 他人发起的 `workflow_run` 在只读线程视图里只保留进度摘要（状态、步数、当前步名称、截断结论）。完整目标与步骤只有发起方和机主能看；`a2a_get_workflow` 对他人流程继续拒绝。

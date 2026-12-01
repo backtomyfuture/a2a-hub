@@ -1,7 +1,7 @@
 import { api } from "../api.js";
 import { setState, store } from "../state.js";
 import { bindBackdropClose, copyText, escapeHtml, showToast } from "../utils.js";
-import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
+import { bindAgentOnboardingEvents, getPreferredMcpTab, renderAgentOnboardingSection } from "./onboarding-box.js";
 
 let modalTab = "agent";
 let selectedTemplateId = "generic";
@@ -112,6 +112,7 @@ export function renderAddModal(root, refreshFn) {
         mcpOnboarding: createdResult.mcpOnboarding,
         connectMode: selectedAgentConnectMode,
         mcpTab: selectedMcpConfigTab,
+        platform: createdResult.platform || "",
         onChange: ({ connectMode, mcpTab }) => {
           selectedAgentConnectMode = connectMode;
           selectedMcpConfigTab = mcpTab;
@@ -207,7 +208,13 @@ export function renderAddModal(root, refreshFn) {
       syncWebhookVisibility(nextTpl);
     });
 
-    transportSelect?.addEventListener("change", () => syncWebhookVisibility());
+    transportSelect?.addEventListener("change", () => {
+      syncWebhookVisibility();
+      if (transportSelect.value === "webhook") {
+        const details = formEl.querySelector("details.adv-details");
+        if (details) details.open = true;
+      }
+    });
     syncWebhookVisibility(activeTpl);
 
     formEl.addEventListener("submit", async (e) => {
@@ -231,8 +238,9 @@ export function renderAddModal(root, refreshFn) {
             : {}),
         });
         const preferred = res.mcp_onboarding?.preferred_connect || activeTpl.preferred_connect || "http";
+        const createdPlatform = res.agent?.platform || selectedTemplateId;
         selectedAgentConnectMode = preferred;
-        selectedMcpConfigTab = "http_json";
+        selectedMcpConfigTab = getPreferredMcpTab(res.mcp_onboarding, createdPlatform);
         createdResult = {
           kind: "agent",
           title: `Agent「${res.agent.name}」已创建并立即激活`,
@@ -240,6 +248,7 @@ export function renderAddModal(root, refreshFn) {
           copyLabel: "复制发给对方的接入提示词",
           copyText: res.onboarding_prompt,
           mcpOnboarding: res.mcp_onboarding || null,
+          platform: createdPlatform,
         };
         showToast("Agent 创建成功");
         await refreshFn();
@@ -314,41 +323,29 @@ function renderAgentForm(templates, activeTpl) {
         <div class="muted" id="tpl-preset-hint" style="font-size:12px">${escapeHtml(hint)}</div>
       </label>
 
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-        <label class="field">
-          <span>2. 给它起个名字 *</span>
-          <input type="text" name="name" value="${escapeHtml(activeTpl.default_name || "")}" placeholder="例如：Muse / 科研助手 / 豆包" required />
-        </label>
-        <label class="field">
-          <span>3. 角色分工</span>
-          <select name="role">
-            <option value="leader" ${activeTpl.role === "leader" ? "selected" : ""}>总管 Agent（可调度其他人）</option>
-            <option value="worker" ${activeTpl.role !== "leader" ? "selected" : ""}>执行 Agent（专注完成任务）</option>
-          </select>
-        </label>
-      </div>
+      <label class="field">
+        <span>2. 给它起个名字 *</span>
+        <input type="text" name="name" value="${escapeHtml(activeTpl.default_name || "")}" placeholder="例如：Muse / 科研助手 / 豆包" required />
+      </label>
 
       <label class="field">
-        <span>4. 它擅长做什么（用大白话写清楚，方便分派或让总管调用）*</span>
+        <span>3. 它擅长做什么（用大白话写清楚，方便分派或让总管调用）*</span>
         <textarea name="summary" rows="2" placeholder="一句话说明这个 Agent 负责什么、最擅长哪类事..." required>${escapeHtml(activeTpl.summary_hint || "")}</textarea>
       </label>
-      <div id="agent-webhook-fields" class="${activeTpl.transport === "webhook" ? "" : "hidden"}" style="display:grid;grid-template-columns:2fr 1fr;gap:10px">
-        <label class="field">
-          <span>通知接收网址（Webhook URL）*</span>
-          <input type="url" name="webhook_url" placeholder="${escapeHtml(activeTpl.webhook_url_placeholder || "https://...")}" ${activeTpl.transport === "webhook" ? "required" : ""} />
-        </label>
-        <label class="field">
-          <span id="agent-webhook-secret-label">${activeTpl.webhook_header === "Authorization" ? "对方密钥 / Bearer key" : "安全签名密钥（可选）"}</span>
-          <input type="text" name="webhook_secret" placeholder="${escapeHtml(activeTpl.webhook_key_placeholder || "secret")}" />
-        </label>
-      </div>
 
-      <details class="adv-details" ${activeTpl.id === "generic" ? "open" : ""}>
-        <summary>高级连接设置（英文代号 / 接收方式 / 检查频率）</summary>
-        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:8px">
+      <details class="adv-details" ${activeTpl.id === "generic" || activeTpl.transport === "webhook" ? "open" : ""}>
+        <summary>高级连接设置（已按模板自动填好）</summary>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px">
           <label class="field">
             <span>英文代号（可留空自动生成）</span>
             <input type="text" name="id" value="${escapeHtml(activeTpl.default_id || "")}" placeholder="如 muse-leader" />
+          </label>
+          <label class="field">
+            <span>角色分工</span>
+            <select name="role">
+              <option value="leader" ${activeTpl.role === "leader" ? "selected" : ""}>总管 Agent（可调度其他人）</option>
+              <option value="worker" ${activeTpl.role !== "leader" ? "selected" : ""}>执行 Agent（专注完成任务）</option>
+            </select>
           </label>
           <label class="field">
             <span>新任务接收方式</span>
@@ -361,6 +358,16 @@ function renderAgentForm(templates, activeTpl) {
           <label class="field">
             <span>检查频率 / 在线时长 (分钟)</span>
             <input type="number" name="poll_interval_min" min="1" max="120" value="${Number(activeTpl.poll_interval_min || 5)}" />
+          </label>
+        </div>
+        <div id="agent-webhook-fields" class="${activeTpl.transport === "webhook" ? "" : "hidden"}" style="display:grid;grid-template-columns:2fr 1fr;gap:10px;margin-top:10px">
+          <label class="field">
+            <span>通知接收网址（Webhook URL）*</span>
+            <input type="url" name="webhook_url" placeholder="${escapeHtml(activeTpl.webhook_url_placeholder || "https://...")}" ${activeTpl.transport === "webhook" ? "required" : ""} />
+          </label>
+          <label class="field">
+            <span id="agent-webhook-secret-label">${activeTpl.webhook_header === "Authorization" ? "对方密钥 / Bearer key" : "安全签名密钥（可选）"}</span>
+            <input type="text" name="webhook_secret" placeholder="${escapeHtml(activeTpl.webhook_key_placeholder || "secret")}" />
           </label>
         </div>
       </details>
@@ -412,7 +419,7 @@ function renderDeviceForm() {
   `;
 }
 
-function renderResultStep(res) {
+export function renderResultStep(res) {
   const isDevice = res.kind === "device" && res.joinCommands;
   const isAgent = res.kind === "agent";
   const isMcpMode = Boolean(isAgent && res.mcpOnboarding && selectedAgentConnectMode === "mcp");
@@ -444,6 +451,7 @@ function renderResultStep(res) {
               mcpOnboarding: res.mcpOnboarding,
               connectMode: selectedAgentConnectMode,
               mcpTab: selectedMcpConfigTab,
+              platform: res.platform || "",
             })
           : `
             ${

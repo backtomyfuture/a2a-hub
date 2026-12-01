@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -19,7 +20,7 @@ async function startTestServer(ownerToken = "owner_secret_token") {
   const taskService = new TaskService(store, { approvalPrivateKey: privateKey });
   store.setChangeHook((ev) => broker.publish(ev));
 
-  const { server } = startHubHttpServer({
+  const { server, issueLoopbackLoginCode } = startHubHttpServer({
     configDir: dir,
     store,
     taskService,
@@ -38,6 +39,7 @@ async function startTestServer(ownerToken = "owner_secret_token") {
     baseUrl,
     store,
     taskService,
+    issueLoopbackLoginCode,
     async close() {
       await new Promise((resolve) => {
         server.close(resolve);
@@ -251,6 +253,308 @@ test("File Auth Matrix: 扇出多节点自动授权下载、回执与回复附�
       headers: { Authorization: `Bearer ${bystander.token}` },
     });
     assert.equal(bystanderDlOut.status, 403);
+  } finally {
+    await srv.close();
+  }
+});
+
+function httpRequest(baseUrl, pathAndQuery, { method = "GET", headers = {}, body } = {}) {
+  const u = new URL(pathAndQuery, baseUrl);
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: u.hostname,
+      port: u.port,
+      path: `${u.pathname}${u.search}`,
+      method,
+      headers,
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        let parsed = raw;
+        try { parsed = raw ? JSON.parse(raw) : raw; } catch {}
+        const setCookie = res.headers["set-cookie"]
+          ? [].concat(res.headers["set-cookie"]).join("\n")
+          : "";
+        resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          location: res.headers.location || "",
+          setCookie,
+          body: parsed,
+          raw,
+        });
+      });
+    });
+    req.on("error", reject);
+    if (body !== undefined) req.end(body);
+    else req.end();
+  });
+}
+
+function hasLiveSessionCookie(setCookie) {
+  return /ah_session=[^;]+/.test(setCookie) && !setCookie.includes("Max-Age=0");
+}
+
+test("Auth: 本机一次性登录码仅回环可兑换一次，过期与非回环拒绝", async () => {
+  const {
+    createLoopbackLoginIssuer,
+    isLoopbackAddress,
+    isLoopbackHost,
+    isLoopbackRequest,
+  } = await import("../src/server/loopback-login.mjs");
+
+  const loopbackReq = { socket: { remoteAddress: "127.0.0.1" } };
+  const v6Req = { socket: { remoteAddress: "::1" } };
+  const mappedReq = { socket: { remoteAddress: "::ffff:127.0.0.1" } };
+  const remoteReq = { socket: { remoteAddress: "203.0.113.10" } };
+  const spoofedReq = {
+    socket: { remoteAddress: "203.0.113.10" },
+    headers: { "x-forwarded-for": "127.0.0.1" },
+  };
+
+  assert.equal(isLoopbackAddress("127.0.0.2"), true, "应接受 127.0.0.0/8");
+  assert.equal(isLoopbackHost(""), true);
+  assert.equal(isLoopbackHost("localhost"), true);
+  assert.equal(isLoopbackHost("localhost:8787"), true);
+  assert.equal(isLoopbackHost("127.0.0.1"), true);
+  assert.equal(isLoopbackHost("127.0.0.1:18766"), true);
+  assert.equal(isLoopbackHost("[::1]"), true);
+  assert.equal(isLoopbackHost("[::1]:8787"), true);
+  assert.equal(isLoopbackHost("my-hub.example.com"), false);
+  assert.equal(isLoopbackHost("my-hub.example.com:443"), false);
+  assert.equal(isLoopbackRequest(loopbackReq), true);
+  assert.equal(isLoopbackRequest(v6Req), true);
+  assert.equal(isLoopbackRequest(mappedReq), true);
+  assert.equal(isLoopbackRequest(remoteReq), false);
+  assert.equal(isLoopbackRequest(spoofedReq), false, "不得因 X-Forwarded-For 把远端当成回环");
+  assert.equal(
+    isLoopbackRequest({ socket: { remoteAddress: "127.0.0.1" }, headers: { host: "my-hub.example.com" } }),
+    false,
+    "回环套接字配公网 Host 不得视为本机兑换"
+  );
+  assert.equal(
+    isLoopbackRequest({ socket: { remoteAddress: "127.0.0.1" }, headers: { host: "127.0.0.1:8787" } }),
+    true
+  );
+
+  const issuer = createLoopbackLoginIssuer({ ttlMs: 60_000 });
+  const issued = issuer.issue(1_000);
+  assert.ok(issued.code.startsWith("ah_login_"));
+  assert.equal(issuer.consume(issued.code, loopbackReq, 1_000).ok, true);
+  const reused = issuer.consume(issued.code, loopbackReq, 1_001);
+  assert.equal(reused.ok, false);
+  assert.equal(reused.reason, "invalid");
+
+  const expIssuer = createLoopbackLoginIssuer({ ttlMs: 5_000 });
+  const expired = expIssuer.issue(10_000);
+  const expiredRes = expIssuer.consume(expired.code, loopbackReq, 15_001);
+  assert.equal(expiredRes.ok, false);
+  assert.equal(expiredRes.reason, "expired");
+
+  const remoteIssuer = createLoopbackLoginIssuer({ ttlMs: 60_000 });
+  const remoteCode = remoteIssuer.issue(1_000);
+  const remoteRes = remoteIssuer.consume(remoteCode.code, remoteReq, 1_000);
+  assert.equal(remoteRes.ok, false);
+  assert.equal(remoteRes.reason, "not_loopback");
+  assert.equal(remoteIssuer.consume(remoteCode.code, loopbackReq, 1_000).ok, true, "远端误用不得核销该码");
+
+  const srv = await startTestServer("owner_login_tok");
+  try {
+    const issuedHttp = srv.issueLoopbackLoginCode();
+    const exchange = await fetch(`${srv.baseUrl}/?login=${encodeURIComponent(issuedHttp.code)}`, { redirect: "manual" });
+    assert.equal(exchange.status, 302);
+    assert.equal(exchange.headers.get("location"), "/");
+    const cookie = exchange.headers.get("set-cookie") || "";
+    assert.ok(cookie.includes("HttpOnly"));
+    assert.ok(cookie.includes("SameSite=Lax"));
+    const cookiePair = cookie.split(";")[0];
+    const authed = await fetch(`${srv.baseUrl}/api/v1/state`, { headers: { Cookie: cookiePair } });
+    assert.equal(authed.status, 200);
+
+    const reuse = await fetch(`${srv.baseUrl}/?login=${encodeURIComponent(issuedHttp.code)}`, { redirect: "manual" });
+    assert.equal(reuse.status, 302, "失败兑换应 302 到干净 /，剥离 ?login=");
+    assert.equal(reuse.headers.get("location"), "/");
+    const reuseCookie = reuse.headers.get("set-cookie") || "";
+    assert.equal(hasLiveSessionCookie(reuseCookie), false);
+
+    const bad = await fetch(`${srv.baseUrl}/?login=ah_login_notreal`, { redirect: "manual" });
+    assert.equal(bad.status, 302);
+    assert.equal(bad.headers.get("location"), "/");
+    assert.equal(hasLiveSessionCookie(bad.headers.get("set-cookie") || ""), false);
+
+    const unauth = await fetch(`${srv.baseUrl}/api/v1/state`);
+    assert.equal(unauth.status, 401);
+
+    const tunnelCode = srv.issueLoopbackLoginCode();
+    const port = new URL(srv.baseUrl).port;
+    const publicHost = await httpRequest(srv.baseUrl, `/?login=${encodeURIComponent(tunnelCode.code)}`, {
+      headers: { Host: "my-hub.example.com" },
+    });
+    assert.equal(publicHost.status, 302, "公网 Host 应被拒绝");
+    assert.equal(publicHost.location, "/");
+    assert.equal(hasLiveSessionCookie(publicHost.setCookie), false, "公网 Host 拒绝时不得种 Cookie");
+
+    const loopbackHost = await httpRequest(srv.baseUrl, `/?login=${encodeURIComponent(tunnelCode.code)}`, {
+      headers: { Host: `127.0.0.1:${port}` },
+    });
+    assert.equal(loopbackHost.status, 302, "公网 Host 拒绝不得废码，本机 Host 仍可兑换");
+    assert.equal(loopbackHost.location, "/");
+    assert.ok(hasLiveSessionCookie(loopbackHost.setCookie), "本机 Host 兑换应种会话 Cookie");
+
+    // 既有 ?token= 兑换路径保持兼容，远程鉴权强度不降级
+    const legacy = await fetch(`${srv.baseUrl}/?token=owner_login_tok`, { redirect: "manual" });
+    assert.equal(legacy.status, 302);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("Auth: 畸形 Cookie 百分号编码不得使鉴权崩溃为 500", async () => {
+  const srv = await startTestServer("owner_login_tok");
+  try {
+    const malformed = "foo=%ZZ; bar=ok; ah_session=%E0%A4%A";
+    const unauth = await fetch(`${srv.baseUrl}/api/v1/state`, { headers: { Cookie: malformed } });
+    assert.equal(unauth.status, 401, "畸形 Cookie 应视为未登录，而不是 500");
+
+    const session = await fetch(`${srv.baseUrl}/api/v1/auth/session`, { headers: { Cookie: malformed } });
+    assert.equal(session.status, 200);
+    const body = await session.json();
+    assert.equal(body.authenticated, false);
+
+    const issued = srv.issueLoopbackLoginCode();
+    const exchange = await fetch(`${srv.baseUrl}/?login=${encodeURIComponent(issued.code)}`, { redirect: "manual" });
+    assert.equal(exchange.status, 302);
+    const cookiePair = (exchange.headers.get("set-cookie") || "").split(";")[0];
+    const mixed = `${malformed}; ${cookiePair}`;
+    const authed = await fetch(`${srv.baseUrl}/api/v1/state`, { headers: { Cookie: mixed } });
+    assert.equal(authed.status, 200, "有效会话 Cookie 夹杂畸形第三方 Cookie 时仍应能登录");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("Auth: Leader 任务列表与跨 Leader 附件只读对齐 actorCanReadTask", async () => {
+  const srv = await startTestServer("owner_tok");
+  try {
+    const leaderA = srv.store.createAgent({ id: "leader-a", name: "Leader A", role: "leader" });
+    const leaderB = srv.store.createAgent({ id: "leader-b", name: "Leader B", role: "leader" });
+    const workerA = srv.store.createAgent({ id: "worker-a", name: "Worker A", role: "worker" });
+    const workerB = srv.store.createAgent({ id: "worker-b", name: "Worker B", role: "worker" });
+
+    const dispatched = await fetch(`${srv.baseUrl}/api/v1/tasks`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${leaderA.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ to: "worker-a", title: "A 的任务", input_text: "给 A 做" }),
+    });
+    assert.equal(dispatched.status, 201);
+    const task = (await dispatched.json()).tasks[0];
+
+    const upload = await fetch(`${srv.baseUrl}/api/v1/files`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${leaderA.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "brief.txt",
+        mime: "text/plain",
+        content: "leader-a-secret-brief",
+        task_id: task.id,
+      }),
+    });
+    assert.equal(upload.status, 201);
+    const file = (await upload.json()).file;
+
+    const listAll = await fetch(`${srv.baseUrl}/api/v1/tasks`, {
+      headers: { Authorization: `Bearer ${leaderB.token}` },
+    });
+    assert.equal(listAll.status, 200);
+    const allIds = ((await listAll.json()).tasks || []).map((t) => t.id);
+    assert.ok(allIds.includes(task.id), "Leader B 默认应能在任务列表中看到 Leader A 的任务");
+
+    const listMine = await fetch(`${srv.baseUrl}/api/v1/tasks?scope=mine`, {
+      headers: { Authorization: `Bearer ${leaderB.token}` },
+    });
+    assert.equal(listMine.status, 200);
+    const mineIds = ((await listMine.json()).tasks || []).map((t) => t.id);
+    assert.equal(mineIds.includes(task.id), false, "scope=mine 不得混入其他 Leader 的任务");
+
+    const workerList = await fetch(`${srv.baseUrl}/api/v1/tasks`, {
+      headers: { Authorization: `Bearer ${workerB.token}` },
+    });
+    assert.equal(workerList.status, 200);
+    const workerIds = ((await workerList.json()).tasks || []).map((t) => t.id);
+    assert.equal(workerIds.includes(task.id), false, "无关 Worker 不得出现在他人任务列表中");
+
+    // 附件防窃取：只读查看任务不等于可下载未参与任务的附件，也不得把该文件再派给自己的 Worker。
+    const leaderDl = await fetch(`${srv.baseUrl}/api/v1/files/${file.id}`, {
+      headers: { Authorization: `Bearer ${leaderB.token}` },
+    });
+    assert.equal(leaderDl.status, 403, "未参与任务的 Leader 不得下载该附件");
+
+    const steal = await fetch(`${srv.baseUrl}/api/v1/tasks`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${leaderB.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        to: "worker-b",
+        title: "越权引用附件",
+        input_text: "read",
+        attachments: [{ uri: file.uri || `hub://files/${file.id}` }],
+      }),
+    });
+    assert.equal(steal.status, 403, "未参与任务的 Leader 不得在派单中引用该附件");
+
+    const workerDl = await fetch(`${srv.baseUrl}/api/v1/files/${file.id}`, {
+      headers: { Authorization: `Bearer ${workerB.token}` },
+    });
+    assert.equal(workerDl.status, 403, "无关 Worker 仍不得下载该附件");
+
+    const detail = await fetch(`${srv.baseUrl}/api/v1/tasks/${task.id}`, {
+      headers: { Authorization: `Bearer ${leaderB.token}` },
+    });
+    assert.equal(detail.status, 200);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("HTTP: 超限请求体返回完整 413 JSON，且随后的正常请求不受影响", async () => {
+  const srv = await startTestServer("owner_tok");
+  try {
+    const oversized = `{"title":"${"x".repeat(2 * 1024 * 1024 + 64)}","to":"nobody"}`;
+    const res = await fetch(`${srv.baseUrl}/api/v1/tasks`, {
+      method: "POST",
+      headers: { Authorization: "Bearer owner_tok", "Content-Type": "application/json" },
+      body: oversized,
+    });
+    assert.equal(res.status, 413);
+    const body = await res.json();
+    assert.equal(body.ok, false);
+    assert.equal(body.error, "payload_too_large");
+    assert.match(String(body.message || ""), /过大/);
+
+    const health = await fetch(`${srv.baseUrl}/api/v1/health`);
+    assert.equal(health.status, 200);
+    const ok = await health.json();
+    assert.equal(ok.ok, true);
+
+    const early = await httpRequest(srv.baseUrl, "/api/v1/tasks", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer owner_tok",
+        "Content-Type": "application/json",
+        "Content-Length": String(3 * 1024 * 1024),
+      },
+    });
+    assert.equal(early.status, 413, "声明的 Content-Length 超限应提前 413，无需再发完整正文");
+    assert.equal(early.body?.error, "payload_too_large");
+    const conn = String(early.headers.connection || early.headers.Connection || "");
+    assert.match(conn, /close/i);
+
+    const health2 = await fetch(`${srv.baseUrl}/api/v1/health`);
+    assert.equal(health2.status, 200);
   } finally {
     await srv.close();
   }

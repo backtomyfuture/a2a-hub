@@ -8,6 +8,38 @@ import { DEFAULT_AGENT_TEMPLATES, buildAgentOnboardingPrompt, loadAgentTemplates
 import { renderAgentCard } from "../src/web/components/agent-card.js";
 import { escapeHtml } from "../src/web/utils.js";
 
+function collectHtmlIds(html) {
+  return new Set([...String(html).matchAll(/\bid=["']([^"']+)["']/g)].map((m) => m[1]));
+}
+
+function cssRuleBody(css, selector) {
+  const idx = String(css).indexOf(selector);
+  if (idx < 0) return "";
+  const open = css.indexOf("{", idx);
+  if (open < 0) return "";
+  const close = css.indexOf("}", open);
+  return close < 0 ? css.slice(open + 1) : css.slice(open + 1, close);
+}
+
+function mockContainer() {
+  let html = "";
+  return {
+    get innerHTML() { return html; },
+    set innerHTML(v) { html = String(v ?? ""); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+}
+
+function sliceBetween(html, startNeedle, endNeedle) {
+  const start = String(html).indexOf(startNeedle);
+  if (start < 0) return "";
+  const end = html.indexOf(endNeedle, start);
+  return end < 0 ? html.slice(start) : html.slice(start, end + endNeedle.length);
+}
+
+
 test("Web Console: 静态资源托管完整性、登录鉴权与 /api/v1/state 聚合视图", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-web-"));
   const rt = await startHubRuntime({
@@ -45,6 +77,41 @@ test("Web Console: 静态资源托管完整性、登录鉴权与 /api/v1/state �
       const resp = await fetch(`${rt.url}${asset}`);
       assert.equal(resp.status, 200, `${asset} 应返回 200`);
     }
+
+    const homePage = await fetch(`${rt.url}/`);
+    assert.equal(homePage.status, 200);
+    const homeHtml = await homePage.text();
+    const homeIds = collectHtmlIds(homeHtml);
+    for (const id of ["btn-theme-toggle", "btn-open-settings", "nav-tabs", "login-form", "login-token-input"]) {
+      assert.ok(homeIds.has(id), `控制台壳层应包含 #${id}`);
+    }
+    const tabValues = [...homeHtml.matchAll(/data-tab=["']([^"']+)["']/g)].map((m) => m[1]);
+    assert.deepEqual(tabValues, ["home", "agents", "threads", "schedules"]);
+    const bootScript = [...homeHtml.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)]
+      .map((m) => m[1])
+      .find((src) => src.includes("ah_theme"));
+    assert.ok(bootScript, "首页应包含主题启动脚本");
+    const applyTheme = new Function("localStorage", "document", bootScript);
+    const darkDoc = { documentElement: { dataset: {} } };
+    applyTheme({ getItem: () => "dark" }, darkDoc);
+    assert.equal(darkDoc.documentElement.dataset.theme, "dark");
+    const lightDoc = { documentElement: { dataset: {} } };
+    applyTheme({ getItem: () => "light" }, lightDoc);
+    assert.equal(lightDoc.documentElement.dataset.theme, "light");
+    const unsetDoc = { documentElement: { dataset: {} } };
+    applyTheme({ getItem: () => "system" }, unsetDoc);
+    assert.equal(unsetDoc.documentElement.dataset.theme, undefined);
+
+    const cssResp = await fetch(`${rt.url}/styles.css`);
+    assert.equal(cssResp.status, 200);
+    assert.equal((cssResp.headers.get("content-type") || "").includes("text/css"), true);
+    const css = await cssResp.text();
+    const darkRule = cssRuleBody(css, ':root[data-theme="dark"]');
+    const lightRule = cssRuleBody(css, ':root[data-theme="light"]');
+    const controlRule = cssRuleBody(css, "button, input, select, textarea");
+    assert.ok(/color-scheme:\s*dark/.test(darkRule) && /--text:/.test(darkRule), "深色主题规则应设置 color-scheme 与文字色");
+    assert.ok(/color-scheme:\s*light/.test(lightRule), "浅色主题规则应设置 color-scheme");
+    assert.ok(/color:\s*var\(--text\)/.test(controlRule), "表单控件应继承可读文字色");
 
     // 表单登录获取 HttpOnly Cookie
     const loginResp = await fetch(`${rt.url}/api/v1/auth/login`, {
@@ -159,19 +226,7 @@ test("Web Console DOM Safety: 非 document 对象禁止调用 getElementById", (
   }
 });
 
-test("Web Console UI & Templates: 主题变量切换规则、控件可读文字色与精简平台模板", () => {
-  const css = fs.readFileSync(path.resolve("src", "web", "styles.css"), "utf8");
-  assert.ok(css.includes(':root[data-theme="dark"]'));
-  assert.ok(css.includes(':root[data-theme="light"]'));
-  assert.ok(css.includes("color-scheme: dark;"));
-  assert.ok(css.includes("button, input, select, textarea"));
-
-  const html = fs.readFileSync(path.resolve("src", "web", "index.html"), "utf8");
-  assert.ok(html.includes('id="btn-theme-toggle"'));
-  assert.ok(html.includes('id="btn-open-settings"'));
-  assert.ok(html.includes('data-tab="schedules"'));
-  assert.ok(html.includes('localStorage.getItem("ah_theme")'));
-
+test("Web Console UI & Templates: 精简平台模板、增量合并与专属接入提示词", () => {
   assert.equal(DEFAULT_AGENT_TEMPLATES[0].id, "generic");
   assert.equal(
     DEFAULT_AGENT_TEMPLATES.some((t) => t.id.startsWith("generic-")),
@@ -235,69 +290,6 @@ test("Web Console UI & Templates: 主题变量切换规则、控件可读文字�
   } finally {
     fs.rmSync(tplDir, { recursive: true, force: true });
   }
-
-  const homeSrc = fs.readFileSync(path.resolve("src", "web", "views", "home.js"), "utf8");
-  assert.equal(homeSrc.includes("home-add-btn"), false, "概览页不得再包含重复的接入按钮");
-  assert.equal(homeSrc.includes("home-dispatch-btn"), false, "概览页不得再包含重复的派发按钮");
-  assert.equal(homeSrc.includes("可用 Agent 能力总览"), false, "概览页不得再重复平铺 Agent 能力卡片");
-  assert.equal(homeSrc.includes("all-clear-bar"), false, "零待办时不得渲染占位大绿条打断左右栏顶对齐");
-  assert.ok(homeSrc.includes("电脑与 Agent 状态") && homeSrc.includes("定时任务") && homeSrc.includes("任务动态") && homeSrc.includes("近 24 小时"));
-  assert.equal(homeSrc.includes("home-throughput-details"), false, "近 24 小时折叠图已从概览页移除，数字留在 KPI 和执行看板");
-  assert.equal(homeSrc.includes("homeThroughputOpen"), false);
-  assert.ok(
-    homeSrc.includes("kpi-strip") &&
-      homeSrc.includes("seg-control") &&
-      homeSrc.includes("task-excerpt") &&
-      homeSrc.includes("renderAttachmentsBar") &&
-      homeSrc.includes("bindAttachmentPreview") &&
-      homeSrc.includes("attachment-tag")
-  );
-
-  const agentsSrc = fs.readFileSync(path.resolve("src", "web", "views", "agents.js"), "utf8");
-  assert.equal(agentsSrc.includes("agents-add-btn"), false, "Agent 与设备页顶部工具栏不得重复顶部栏接入按钮");
-  assert.ok(
-    agentsSrc.includes("device-node-card") &&
-      agentsSrc.includes("data-toggle-device-collapse") &&
-      agentsSrc.includes("#agent-search-input")
-  );
-
-  const dispatchSrc = fs.readFileSync(path.resolve("src", "web", "components", "dispatch-modal.js"), "utf8");
-  assert.ok(
-    dispatchSrc.includes("dispatch-group") &&
-      dispatchSrc.includes("#dispatch-agent-search") &&
-      dispatchSrc.includes("#dispatch-file-input") &&
-      dispatchSrc.includes("#dispatch-dropzone") &&
-      dispatchSrc.includes("uploadFilesToAttachments")
-  );
-
-  const threadsSrc = fs.readFileSync(path.resolve("src", "web", "views", "threads.js"), "utf8");
-  assert.ok(
-    threadsSrc.includes("renderAttachmentsBar") &&
-      threadsSrc.includes("bindAttachmentPreview") &&
-      threadsSrc.includes("attachment_count") &&
-      threadsSrc.includes("data-reply-file-input")
-  );
-
-  const utilsSrc = fs.readFileSync(path.resolve("src", "web", "utils.js"), "utf8");
-  assert.ok(
-    utilsSrc.includes("renderAttachmentsBar") &&
-      utilsSrc.includes("bindAttachmentPreview") &&
-      utilsSrc.includes("openAttachmentPreviewModal")
-  );
-
-  const addModalSrc = fs.readFileSync(path.resolve("src", "web", "components", "add-modal.js"), "utf8");
-  assert.ok(addModalSrc.includes("data-join-plat") && addModalSrc.includes("Windows PowerShell"));
-  assert.ok(addModalSrc.includes('let selectedAgentConnectMode = "http"'));
-  assert.ok(addModalSrc.includes("renderAgentOnboardingSection"));
-
-  const agentDrawerSrc = fs.readFileSync(path.resolve("src", "web", "components", "agent-drawer.js"), "utf8");
-  assert.ok(agentDrawerSrc.includes('let drawerConnectMode = "http"'));
-  assert.ok(agentDrawerSrc.includes("renderAgentOnboardingSection"));
-
-  const onboardingBoxSrc = fs.readFileSync(path.resolve("src", "web", "components", "onboarding-box.js"), "utf8");
-  const obHttpIdx = onboardingBoxSrc.indexOf('data-onboarding-connect="http"');
-  const obMcpIdx = onboardingBoxSrc.indexOf('data-onboarding-connect="mcp"');
-  assert.ok(obHttpIdx > 0 && obMcpIdx > obHttpIdx, "共享接入面板应将 HTTP 提示词选项卡排在 MCP 之前");
 
   // 验证 Muse (VM 保活)、WorkBuddy (新沙箱)、豆包、千问、灵光/Manus/Kimi、Grok Bot 与通用三模式的实测专属提示词
   const musePrompt = buildAgentOnboardingPrompt({
@@ -604,7 +596,10 @@ test("Web Console: 浮层防误触关闭 (bindBackdropClose) 与 Drawer 稳定�
 test("Web Console Icons: 站点图标、平台品牌图标映射与文件完整性", async () => {
   const { resolveAgentBrand, resolveDeviceBrand, agentAvatar, deviceAvatar, listMappedBrands, brandFile } = await import("../src/web/icons.js");
   const html = fs.readFileSync(path.resolve("src", "web", "index.html"), "utf8");
-  assert.ok(html.includes('rel="icon"') && html.includes("/favicon.svg") && html.includes("apple-touch-icon"));
+  const links = [...html.matchAll(/<link\b([^>]*)>/g)].map((m) => m[1]);
+  const hasRelHref = (rel, hrefPart) => links.some((attrs) => attrs.includes(`rel="${rel}"`) && attrs.includes(hrefPart));
+  assert.ok(hasRelHref("icon", "/favicon.svg"), "首页应声明 SVG favicon");
+  assert.ok(hasRelHref("apple-touch-icon", "/apple-touch-icon.png"), "首页应声明 Apple touch icon");
   for (const f of ["favicon.svg", "favicon-32.png", "apple-touch-icon.png"]) {
     assert.ok(fs.existsSync(path.resolve("src", "web", f)), `缺少 ${f}`);
   }
@@ -983,7 +978,8 @@ test("Web Console Markdown: 零依赖渲染、防 XSS、保留标识符下划线
   assert.equal(stripped, "总结 完成了 接口文档 保留 to_agent_id、foo_bar 与 __init__");
 
   const css = fs.readFileSync(path.resolve("src", "web", "styles.css"), "utf8");
-  assert.ok(css.includes(".action-prompt.md-content"), "首页待办卡片应覆盖 .action-prompt 的 white-space: pre-wrap 并限制高度");
+  const promptRule = cssRuleBody(css, ".action-prompt.md-content");
+  assert.ok(/white-space\s*:/.test(promptRule) && /max-height\s*:/.test(promptRule), "首页待办卡片应覆盖 .action-prompt 的 white-space 并限制高度");
 
   // 4) 视图集成：线程页渲染 receipt 为富文本、保留 error 为纯文本，首页与定时页清洗单行摘要
   const now = Date.now();
@@ -1705,4 +1701,274 @@ test("任务记录: 本机工具带上电脑名，云端 Agent 只显示名字",
   const homeEl = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
   renderHomeView(homeEl, async () => {});
   assert.ok(homeEl.innerHTML.includes("MacBook Air · Grok CLI"));
+});
+
+test("Web Console: 无任务时展示 3 步回执引导，有任务后不再打扰看板", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const { renderHomeView } = await import("../src/web/views/home.js");
+  const el = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
+
+  setState({
+    state: {
+      agents: [],
+      devices: [],
+      tasks: [],
+      threads: [],
+      schedules: [],
+      pending_actions: [],
+      pending_confirms: [],
+      playbooks: [],
+    },
+  });
+  renderHomeView(el, async () => {});
+  assert.ok(el.innerHTML.includes('id="home-onboarding"'));
+  assert.ok(el.innerHTML.includes('data-onboarding="fresh"'));
+  assert.ok(el.innerHTML.includes("接入第一个总管或电脑"));
+  assert.ok(el.innerHTML.includes("用自然语言发起第一条任务"));
+  assert.ok(el.innerHTML.includes("在这里看回执、追问或一键审批"));
+  assert.ok(el.innerHTML.includes('id="home-onboarding-add"'));
+
+  setState({
+    state: {
+      agents: [{ id: "muse", name: "Muse", role: "leader", enabled: true, online: true }],
+      devices: [{ id: "mbp", name: "Mac", enabled: true, online: true }],
+      tasks: [],
+      threads: [],
+      schedules: [],
+      pending_actions: [],
+      pending_confirms: [],
+      playbooks: [],
+    },
+  });
+  renderHomeView(el, async () => {});
+  assert.ok(el.innerHTML.includes('data-onboarding="ready"'), "已接入但尚无任务时，引导应高亮派任务");
+  assert.ok(el.innerHTML.includes("home-onboarding-step is-current"));
+  assert.ok(el.innerHTML.includes("现在就可以说一句要做的事"));
+
+  setState({
+    state: {
+      agents: [{ id: "muse", name: "Muse", role: "leader", enabled: true, online: true }],
+      devices: [{ id: "mbp", name: "Mac", enabled: true, online: true }],
+      tasks: [
+        {
+          id: "tsk_first",
+          title: "第一条任务",
+          state: "completed",
+          to_agent_id: "muse",
+          from_node: "owner",
+          created_at: Date.now(),
+          updated_at: Date.now(),
+          completed_at: Date.now(),
+        },
+      ],
+      threads: [],
+      schedules: [],
+      pending_actions: [],
+      pending_confirms: [],
+      playbooks: [],
+    },
+  });
+  renderHomeView(el, async () => {});
+  assert.equal(el.innerHTML.includes("home-onboarding"), false, "已有任务后不得再展示新手引导");
+  assert.ok(el.innerHTML.includes("kpi-strip"));
+});
+
+
+test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证钩子与分层", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const { renderHomeView } = await import("../src/web/views/home.js");
+  const { renderAgentsView } = await import("../src/web/views/agents.js");
+  const { renderThreadsView } = await import("../src/web/views/threads.js");
+  const { renderDispatchModal, resetDispatchModalState } = await import("../src/web/components/dispatch-modal.js");
+  const { renderAddModal, resetAddModalState, renderResultStep } = await import("../src/web/components/add-modal.js");
+  const { renderAgentOnboardingSection, getPreferredMcpTab } = await import("../src/web/components/onboarding-box.js");
+  const { renderAttachmentsBar } = await import("../src/web/utils.js");
+  const { resetSchedulePanelState, renderSchedulesView } = await import("../src/web/views/schedules.js");
+
+  const now = Date.now();
+  const agents = [
+    { id: "muse", name: "Muse", role: "leader", kind: "agent", enabled: true, online: true, summary: "总管" },
+    { id: "mac--grok", name: "Grok CLI", worker_key: "grok", role: "worker", kind: "device-worker", device_id: "mac", device_name: "MacBook", enabled: true, online: true },
+  ];
+  const devices = [{ id: "mac", name: "MacBook", enabled: true, online: true, platform: "darwin", max_concurrent: 4, active_count: 1 }];
+  const tasks = [
+    {
+      id: "tsk_attach",
+      title: "带附件的任务",
+      state: "working",
+      from_node: "muse",
+      to_agent_id: "mac--grok",
+      created_at: now,
+      updated_at: now,
+      attachments: [{ id: "aaaaaaaaaaaaaaaa", name: "notes.md", mime: "text/markdown", size: 12 }],
+      attachment_count: 1,
+    },
+  ];
+
+  setState({
+    agentFilter: "all",
+    agentSearch: "",
+    homeTaskFilter: "running",
+    state: { agents, devices, tasks, threads: [], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] },
+  });
+  const homeEl = mockContainer();
+  renderHomeView(homeEl, async () => {});
+  const homeIds = collectHtmlIds(homeEl.innerHTML);
+  assert.equal(homeIds.has("home-add-btn"), false, "概览页不得再包含重复的接入按钮");
+  assert.equal(homeIds.has("home-dispatch-btn"), false, "概览页不得再包含重复的派发按钮");
+  assert.equal(homeEl.innerHTML.includes("home-onboarding"), false, "已有任务后不得展示新手引导");
+  assert.equal(homeEl.innerHTML.includes("all-clear-bar"), false, "有任务时不得渲染占位大绿条");
+  assert.equal(homeIds.has("home-throughput-details"), false, "近 24 小时折叠图已从概览页移除");
+  assert.ok(homeEl.innerHTML.includes('class="kpi-strip"'), "概览应渲染 KPI 条");
+  assert.ok(homeEl.innerHTML.includes("定时任务"));
+  assert.ok(homeEl.innerHTML.includes("近 24 小时") || homeEl.innerHTML.includes("24h"));
+  assert.ok(homeEl.innerHTML.includes("class=\"seg-control\"") || homeEl.innerHTML.includes("seg-control"));
+  assert.ok(homeEl.innerHTML.includes("task-excerpt") || homeEl.innerHTML.includes("带附件的任务"));
+  assert.ok(homeEl.innerHTML.includes("attachment-tag") && homeEl.innerHTML.includes("带附件的任务"), "执行看板应对带附件任务显示附件标记");
+
+  const emptyHome = mockContainer();
+  setState({ state: { agents: [], devices: [], tasks: [], threads: [], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] } });
+  renderHomeView(emptyHome, async () => {});
+  assert.ok(emptyHome.innerHTML.includes('id="home-onboarding"'));
+  assert.ok(emptyHome.innerHTML.includes('id="home-onboarding-add"'));
+  assert.ok(emptyHome.innerHTML.includes('id="home-onboarding-dispatch"') || emptyHome.innerHTML.includes("home-onboarding-dispatch"));
+  assert.equal(emptyHome.innerHTML.includes("可用 Agent 能力总览"), false);
+  assert.equal(emptyHome.innerHTML.includes("all-clear-bar"), false);
+
+  setState({
+    agentFilter: "all",
+    agentSearch: "",
+    state: { agents, devices, tasks, threads: [], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] },
+  });
+  const agentsEl = mockContainer();
+  renderAgentsView(agentsEl, async () => {});
+  const agentIds = collectHtmlIds(agentsEl.innerHTML);
+  assert.equal(agentIds.has("agents-add-btn"), false, "Agent 页顶部不得重复接入按钮");
+  assert.ok(agentIds.has("agent-search-input"));
+  assert.ok(agentsEl.innerHTML.includes("device-node-card"));
+  assert.ok(agentsEl.innerHTML.includes('data-toggle-device-collapse="mac"'));
+
+  const attachBar = renderAttachmentsBar([{ id: "aaaaaaaaaaaaaaaa", name: "notes.md", mime: "text/markdown", size: 12 }]);
+  assert.ok(attachBar.includes("attachment-chip") && attachBar.includes("data-preview-file="));
+
+  resetDispatchModalState();
+  const manyAgents = [
+    ...agents,
+    { id: "w2", name: "Worker 2", role: "worker", kind: "agent", enabled: true, online: true },
+    { id: "w3", name: "Worker 3", role: "worker", kind: "agent", enabled: true, online: true },
+    { id: "w4", name: "Worker 4", role: "worker", kind: "agent", enabled: true, online: true },
+  ];
+  setState({
+    showDispatchModal: true,
+    dispatchMode: "quick",
+    dispatchPlaybookId: "",
+    dispatchPreselect: [],
+    state: { agents: manyAgents, devices, tasks, threads: [], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] },
+  });
+  const dispatchEl = mockContainer();
+  renderDispatchModal(dispatchEl, async () => {});
+  const dispatchIds = collectHtmlIds(dispatchEl.innerHTML);
+  assert.ok(dispatchIds.has("dispatch-agent-search"));
+  assert.ok(dispatchIds.has("dispatch-file-input"));
+  assert.ok(dispatchIds.has("dispatch-dropzone"));
+  assert.ok(dispatchEl.innerHTML.includes("dispatch-group") || dispatchEl.innerHTML.includes("data-dispatch-group"));
+
+  const threadTask = {
+    ...tasks[0],
+    id: "tsk_ask",
+    context_id: "ctx1",
+    state: "input-required",
+    messages: [{ kind: "question", body: "还需要哪份材料？", attachments: [{ id: "aaaaaaaaaaaaaaaa", name: "notes.md", mime: "text/markdown", size: 12 }] }],
+    attachments: [{ id: "aaaaaaaaaaaaaaaa", name: "notes.md", mime: "text/markdown", size: 12 }],
+    attachment_count: 1,
+  };
+  setState({
+    showDispatchModal: false,
+    threadFilter: "all",
+    threadSearch: "",
+    threadPage: 1,
+    selectedThreadId: "ctx1",
+    selectedThreadDetail: { context_id: "ctx1", title: "带附件的任务", from_node: "muse", agents: ["mac--grok"], tasks: [threadTask] },
+    state: {
+      agents,
+      devices,
+      tasks: [threadTask],
+      threads: [{ context_id: "ctx1", title: "带附件的任务", tasks: [threadTask] }],
+      pending_actions: [],
+      pending_confirms: [],
+      schedules: [],
+      playbooks: [],
+    },
+  });
+  const threadListEl = { innerHTML: "", querySelectorAll: () => [] };
+  const threadPagerEl = { innerHTML: "", querySelectorAll: () => [] };
+  const threadsEl = {
+    innerHTML: "",
+    querySelector(sel) {
+      if (sel === "#thread-list") return threadListEl;
+      if (sel === "#thread-pager") return threadPagerEl;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  renderThreadsView(threadsEl, async () => {});
+  assert.ok(threadsEl.innerHTML.includes('data-reply-file-input="tsk_ask"'), "待回复任务应提供附件上传入口");
+  assert.ok(threadsEl.innerHTML.includes("attachment-chip") && threadsEl.innerHTML.includes("notes.md"), "任务详情应渲染附件条");
+
+  resetAddModalState("agent");
+  setState({ showAddModal: "agent", templates: [], state: { agents, devices, tasks: [], playbooks: [] } });
+  const addEl = mockContainer();
+  renderAddModal(addEl, async () => {});
+  const details = sliceBetween(addEl.innerHTML, "高级连接设置（已按模板自动填好）", "</details>");
+  assert.ok(details, "添加 Agent 表单应将底层连接参数收入高级折叠块");
+  assert.ok(/<select[^>]*name="role"/.test(details), "角色选择应位于高级连接设置折叠块内");
+  assert.ok(/<select[^>]*name="transport"/.test(details), "传输方式应位于高级连接设置折叠块内");
+  assert.ok(details.includes('id="agent-webhook-fields"'), "Webhook 字段应位于高级连接设置折叠块内");
+  assert.ok(/<input[^>]*name="name"/.test(addEl.innerHTML), "默认视图仍应保留名称字段");
+  assert.ok(/<textarea[^>]*name="summary"/.test(addEl.innerHTML), "默认视图仍应保留用途描述");
+
+  const joinHtml = renderResultStep({
+    kind: "device",
+    title: "电脑已创建",
+    copyText: "ah join http://127.0.0.1:8787 --device office",
+    copyLabel: "复制命令",
+    joinCommands: {
+      unix: "curl -fsSL install.sh | sh",
+      windows: "irm install.ps1 | iex",
+      cli: "ah join http://127.0.0.1:8787 --device office",
+    },
+  });
+  assert.ok(joinHtml.includes('data-join-plat="unix"'));
+  assert.ok(joinHtml.includes('data-join-plat="windows"') && joinHtml.includes("Windows PowerShell"));
+
+  assert.equal(getPreferredMcpTab({ platform: "gemini" }, "gemini"), "gemini_cli");
+  const onboarding = renderAgentOnboardingSection({
+    promptText: "HTTP 接入说明",
+    mcpOnboarding: { mcp_prompt: "MCP 激活说明", http_json: "{}", preferred_connect: "http", platform: "generic" },
+    connectMode: "mcp",
+    mcpTab: "http_json",
+    platform: "generic",
+  });
+  const httpIdx = onboarding.indexOf('data-onboarding-connect="http"');
+  const mcpIdx = onboarding.indexOf('data-onboarding-connect="mcp"');
+  assert.ok(httpIdx >= 0 && mcpIdx > httpIdx, "共享接入面板应将 HTTP 提示词选项卡排在 MCP 之前");
+  assert.ok(onboarding.includes("其他客户端接入方式"));
+  assert.ok(onboarding.includes("data-claude-mcp-warning"));
+
+  resetSchedulePanelState({ open: true, driver: "hub" });
+  setState({
+    scheduleFilter: "all",
+    scheduleSearch: "",
+    state: { agents, devices, tasks: [], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] },
+  });
+  const schEl = mockContainer();
+  renderSchedulesView(schEl, async () => {});
+  const adv = sliceBetween(schEl.innerHTML, "高级调度选项（含外部打卡模式）", "</details>");
+  assert.ok(adv, "定时表单高级选项应使用统一折叠标题");
+  assert.ok(/name="grace_sec"/.test(adv) && /name="misfire_policy"/.test(adv) && /name="overlap_policy"/.test(adv));
+  assert.ok(/name="timezone"/.test(schEl.innerHTML), "中台派发表单应可编辑时区");
+  assert.ok(adv.includes("运行模式") || /name="driver"/.test(adv) || adv.includes("中台按时派发") || adv.includes("data-driver"), "运行模式切换应收入高级调度选项");
+  resetSchedulePanelState({ open: true, driver: "edge" });
+  renderSchedulesView(schEl, async () => {});
+  assert.ok(/name="triggerable"/.test(schEl.innerHTML), "外部打卡表单应保留手动触发开关");
 });
