@@ -7,6 +7,7 @@ import path from "node:path";
 import { ApprovalLinkService, resolveApprovalSettings } from "./approval-links.mjs";
 import { loadOrCreateHubKey } from "./approval-sign.mjs";
 import { LongPollBroker } from "./broker.mjs";
+import { ControllerPresence } from "./controller-presence.mjs";
 import {
   DAEMON_VERSION,
   inferCloudPublicUrl,
@@ -54,6 +55,7 @@ export async function startHubRuntime({
   const fileStore = new FileStore(store, configDir);
   const fileRetention = new FileRetentionService(fileStore);
   const broker = new LongPollBroker(store);
+  const controllerPresence = new ControllerPresence();
   loadAgentTemplates(configDir);
   ensureBuiltinPlaybooks(store);
 
@@ -139,6 +141,7 @@ export async function startHubRuntime({
     taskService,
     workflowService,
     broker,
+    controllerPresence,
     fileStore,
     webhooks,
     notifier,
@@ -151,6 +154,7 @@ export async function startHubRuntime({
     ownerToken: getToken,
     listen: addr.listen,
     hubUrlResolver: resolvePublicUrl,
+    controllerPresence,
   });
 
   await new Promise((resolve, reject) => {
@@ -277,6 +281,7 @@ export async function startHubRuntime({
     taskService,
     workflowService,
     broker,
+    controllerPresence,
     fileStore,
     webhooks,
     notifier,

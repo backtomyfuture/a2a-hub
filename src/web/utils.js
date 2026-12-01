@@ -517,10 +517,20 @@ export function sortDevicesForDisplay(devices = []) {
 }
 
 // 在线 X/Y 只统计还在用的。整机暂停，或这个 Agent 自己暂停，分子分母都不进。
+
+// 独立/云端、无设备的总管在阶段 A 视为「控制端用 Leader」，不计入助手在线分母。
+export function isControlPlaneLeader(agent) {
+  if (!agent || agent.role !== "leader") return false;
+  if (agent.kind === "device-worker") return false;
+  if (agent.device_id) return false;
+  return true;
+}
+
 export function agentsInOnlineCount(agents, { deviceEnabled = true, pausedDeviceIds = null } = {}) {
   if (deviceEnabled === false) return [];
   return (agents || []).filter((agent) => {
     if (!agent || agent.enabled === false) return false;
+    if (isControlPlaneLeader(agent)) return false;
     if (pausedDeviceIds && agent.device_id && pausedDeviceIds.has(agent.device_id)) return false;
     return true;
   });

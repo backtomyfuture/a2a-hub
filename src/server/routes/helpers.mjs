@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
+import { isLeaderLikeActor } from "../auth.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
@@ -220,7 +221,7 @@ export function requireOwner(res, actor) {
 }
 
 export function requireOwnerOrLeader(res, actor, message, code = "leader_required") {
-  if (actor.kind !== "owner" && (actor.kind !== "agent" || actor.role !== "leader")) {
+  if (!isLeaderLikeActor(actor)) {
     sendError(res, 403, message, code);
     return false;
   }

@@ -1,5 +1,5 @@
 // SQLite 建表 DDL、索引与版本迁移。
-// 表结构（12 张）保持不变；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
+// 表结构（13 张）在此维护；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -179,6 +179,16 @@ CREATE TABLE IF NOT EXISTS watermarks (
   updated_at        INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS controllers (
+  id                TEXT PRIMARY KEY,
+  name              TEXT NOT NULL,
+  token_hash        TEXT,
+  token_prefix      TEXT NOT NULL DEFAULT '',
+  revoked_at        INTEGER,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS files (
   id                TEXT PRIMARY KEY,
   name              TEXT NOT NULL,
@@ -203,6 +213,7 @@ CREATE TABLE IF NOT EXISTS file_links (
 CREATE INDEX IF NOT EXISTS idx_devices_token ON devices(token_hash);
 CREATE INDEX IF NOT EXISTS idx_agents_device ON agents(device_id);
 CREATE INDEX IF NOT EXISTS idx_agents_token ON agents(token_hash);
+CREATE INDEX IF NOT EXISTS idx_controllers_token ON controllers(token_hash);
 CREATE INDEX IF NOT EXISTS idx_tasks_to_state ON tasks(to_agent_id, state, priority DESC, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_tasks_context ON tasks(context_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_tasks_from_seq ON tasks(from_node, changed_seq);

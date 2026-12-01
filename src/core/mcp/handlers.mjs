@@ -15,6 +15,20 @@ import {
 } from "./present.mjs";
 import { clampWaitSec, makeToolError } from "./util.mjs";
 
+
+function withFromNodeName(payload, store) {
+  if (!payload || typeof payload !== "object" || typeof store?.resolveActorName !== "function") return payload;
+  const nameOf = (id) => store.resolveActorName(id);
+  const next = { ...payload };
+  if (payload.from_node) next.from_node_name = nameOf(payload.from_node);
+  if (Array.isArray(payload.tasks)) {
+    next.tasks = payload.tasks.map((task) => (
+      task && task.from_node ? { ...task, from_node_name: nameOf(task.from_node) } : task
+    ));
+  }
+  return next;
+}
+
 function assertLeaderReadTool(ctx, actionLabel) {
   if (ctx.actorKind === "device") {
     throw makeToolError("电脑宿主凭据不可调用总管协作或派单工具", "forbidden", 403);
@@ -384,20 +398,22 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         if (waitRes.aborted || waitRes.timeout) break;
       }
       const refreshedTasks = dispatched.tasks.map((t) => taskService.getTaskDetail(t.id, { includeContextHistory: false }));
-      return {
+      return withFromNodeName({
         ok: true,
         context_id: dispatched.context_id,
+        from_node: fromNode,
         tasks: refreshedTasks,
         ...(wfId ? { workflow_run: store.getWorkflowRun(wfId) } : {}),
         ...(warnings.length ? { warnings } : {}),
-      };
+      }, store);
     }
 
-    return {
+    return withFromNodeName({
       ok: true,
+      from_node: fromNode,
       ...dispatched,
       ...(warnings.length ? { warnings } : {}),
-    };
+    }, store);
   }
 
   if (toolName === "a2a_list_playbooks") {
@@ -471,7 +487,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     }
     const run = runId ? store.getWorkflowRun(runId) : store.getLatestWorkflowRunByContext(ctxId);
     if (!run) throw makeToolError("协作流程不存在", "not_found", 404);
-    if (ctx.actorKind === "agent" && run.from_node !== ctx.agentId) {
+    if ((ctx.actorKind === "agent" || ctx.actorKind === "controller") && run.from_node !== ctx.agentId) {
       throw makeToolError("无权查看其他发起方的协作流程", "forbidden", 403);
     }
     const tasks = store
@@ -583,7 +599,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       : (typeof store.getLatestWorkflowRunByContext === "function"
         ? store.getLatestWorkflowRunByContext(detail.context_id)
         : null);
-    return {
+    return withFromNodeName({
       ok: true,
       from_node: tagged.from_node,
       mine: tagged.mine,
@@ -592,7 +608,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       attachments: collectTaskAttachments(tagged),
       workflow_run: summarizeWorkflowRun(run),
       task: tagged,
-    };
+    }, store);
   }
 
 
@@ -672,7 +688,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       throw makeToolError("仅机主或任务发起方可回复或取消该任务", "forbidden", 403);
     }
 
-    const fromNode = ctx.actorKind === "agent" ? ctx.agentId : existing.from_node || "owner";
+    const fromNode = (ctx.actorKind === "agent" || ctx.actorKind === "controller") ? ctx.agentId : existing.from_node || "owner";
     if (action === "cancel") {
       const task = taskService.cancel(taskId, { fromNode, reason: body || "canceled via mcp" });
       return { ok: true, task };

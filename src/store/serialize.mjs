@@ -133,6 +133,21 @@ export function serializeAgent(row, extra = {}) {
   };
 }
 
+export function serializeController(row, extra = {}) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    token_prefix: row.token_prefix || "",
+    has_token: Boolean(row.token_hash),
+    revoked: Boolean(row.revoked_at),
+    revoked_at: row.revoked_at ?? null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    ...extra,
+  };
+}
+
 export function serializeTask(row) {
   if (!row) return null;
   return {

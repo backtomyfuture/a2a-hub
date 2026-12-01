@@ -664,8 +664,9 @@ test("Templates Preferred Connect: Gemini 桌面端与 Amazon Quick 默认推荐
   assert.ok(leaderMcpPrompt.includes("a2a_check_updates"));
   assert.ok(leaderMcpPrompt.includes("每 2 分钟"));
   assert.ok(leaderMcpPrompt.includes("静默结束"));
-  assert.ok(leaderMcpPrompt.includes("ah_ag_"));
-  assert.ok(leaderMcpPrompt.includes("Owner Token"));
+  assert.ok(leaderMcpPrompt.includes("ah_ctl_"));
+  assert.ok(leaderMcpPrompt.includes("允许外部助手指挥中台"));
+  assert.ok(leaderMcpPrompt.includes("机主 Token"));
   assert.ok(leaderMcpPrompt.includes("ah mcp"));
   assert.ok(leaderMcpPrompt.includes("a2a_list_threads"));
 
@@ -680,7 +681,7 @@ test("Templates Preferred Connect: Gemini 桌面端与 Amazon Quick 默认推荐
   );
   assert.equal(claudeBundle.cli_commands.claude.includes("?token="), false);
   assert.ok(claudeBundle.http_json.includes("?token=ah_ag_claude"), "旧客户端仍保留 ?token= 查询参数");
-  assert.ok(claudeBundle.mcp_prompt.includes("不要用机主 Owner Token"));
+  assert.ok(claudeBundle.mcp_prompt.includes("不要用机主 Token"));
 });
 
 test("MCP 安全与协议回归: device 禁调 Leader 工具且不可篡改水位、a2a_list_agents 默认全量、GatewayClient updates 参数透传", async () => {

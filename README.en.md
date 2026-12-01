@@ -51,11 +51,11 @@ $env:AH_HUB="1"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/ma
 
 The installer prints a Web console URL. Open it in a browser. A user-level background service is registered by default (LaunchAgent / systemd / Windows Scheduled Task). Pass `--no-service` (`$env:AH_NO_SERVICE="1"` on Windows) to run in the foreground instead.
 
-### 2. Connect one leader
+### 2. Let an external assistant drive the hub, or connect a resident leader
 
-In the console, click **"接入 Agent / 电脑"** and create a **dedicated leader** for Muse or desktop Claude Code, then paste the recommended config it gives you.
+To let Claude Code, Cursor, or a similar assistant drive the hub: open **"Settings → Allow external assistants to drive the hub"**, issue a controller credential (`ah_ctl_`), and paste the MCP config from that page. You do not need to create a leader first. Issue a separate credential for each place; do not use the owner token, and do not run bare `ah mcp` (it reads the owner token by default and would share a watermark).
 
-> Desktop Claude Code must use its own `ah_ag_` token. Do not use the owner token, and do not run bare `ah mcp` (it reads the owner token by default and would share a watermark with another leader).
+If you need a resident leader that stays in the agent list and can be online 24/7 (for example Muse), create it under **"接入 Agent / 电脑"** and use that leader's own `ah_ag_` token.
 
 ### 3. Dispatch a task in one sentence
 
@@ -141,8 +141,8 @@ In **"接入 Agent / 电脑" → "接入独立 Agent"**, pick one of the **12 pr
 
 Two connection modes, with tools filtered by role (see the table below):
 
-- **Streamable HTTP**: point the client at `https://<HUB_HOST>/api/v1/mcp` and send `Authorization: Bearer <AGENT_TOKEN>` (`?token=` still works for Gemini / `http_json` and other older clients). The endpoint accepts JSON-RPC POSTs. A `GET` returns `405` only when `Accept` is `text/event-stream` without `application/json`, so SSE-only clients do not reconnect in a loop; if `Accept` includes `application/json` (including `application/json, text/event-stream`), is `application/json` only, or is empty, it returns the protocol-probe JSON. Claude Code should pass `--header "Authorization: Bearer <TOKEN>"` and use its own leader agent.
-- **Local stdio**: on a machine with `ah`, configure `ah mcp --hub <HUB_URL> --token <AGENT_TOKEN> --agent <node-id> [--role leader|worker]`. Do not run bare `ah mcp`.
+- **Recommended (driving the hub)**: issue an `ah_ctl_` controller credential under **"Settings → Allow external assistants to drive the hub"**. For Streamable HTTP, point the client at `https://<HUB_HOST>/api/v1/mcp` with `Authorization: Bearer <CONTROLLER_TOKEN>` (`?token=` still works for older clients that cannot set headers, but the token is more likely to appear in logs). Claude Code: `claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp" --header "Authorization: Bearer <CONTROLLER_TOKEN>"`. Local stdio: `ah mcp --hub <HUB_URL> --token <CONTROLLER_TOKEN>`. The endpoint accepts JSON-RPC POSTs. A `GET` returns `405` only when `Accept` is `text/event-stream` without `application/json`, so SSE-only clients do not reconnect in a loop; if `Accept` includes `application/json` (including `application/json, text/event-stream`), is `application/json` only, or is empty, it returns the protocol-probe JSON. `DELETE /api/v1/mcp` ends that controller session so it disappears from "Current controllers".
+- **Workers or resident leaders**: you may still use that agent's own `ah_ag_` token; stdio can add `--agent <node-id> [--role leader|worker]`. Do not run bare `ah mcp` (it reads the owner token by default, and multiple clients would share a watermark). The owner token can still reach MCP during the transition period, but it is not recommended.
 
 The Gemini and Amazon Quick templates generate MCP-based onboarding prompts by default.
 
@@ -150,7 +150,7 @@ The Gemini and Amazon Quick templates generate MCP-based onboarding prompts by d
 
 ## MCP tools (24)
 
-Leaders (`role=leader`) see register, 17 leader tools, and 3 file tools. Workers (`role=worker`) see register, 3 worker tools, and 3 file tools. The owner can see all 24. Device credentials cannot call leader tools. Every tool includes an `outputSchema`; the server validates `tools/call` results before they leave and never sends a partial payload on mismatch.
+Leaders (`role=leader`) see register, 17 leader tools, and 3 file tools. Controller credentials (`ah_ctl_`, issued in Settings) see the 17 leader tools and 3 file tools, but not `a2a_register`. Workers (`role=worker`) see register, 3 worker tools, and 3 file tools. The owner can see all 24. Device credentials cannot call leader tools. Every tool includes an `outputSchema`; the server validates `tools/call` results before they leave and never sends a partial payload on mismatch.
 
 | Tool | Who can call it | Purpose |
 | --- | --- | --- |
@@ -207,7 +207,7 @@ Files are uploaded to the Hub's file store and referenced as `hub://files/<id>` 
 ```mermaid
 flowchart LR
     U["Web Console / ah CLI / Leader"] -->|POST /tasks| GW["Hub HTTP Gateway\nLongPollBroker (40s) + Ed25519"]
-    GW <-->|BEGIN IMMEDIATE| DB[("SQLite WAL\nhub.db\n12 tables including tasks, watermarks, file_links")]
+    GW <-->|BEGIN IMMEDIATE| DB[("SQLite WAL\nhub.db\n13 tables including tasks, watermarks, file_links")]
     GW <-->|Outbound Long-Poll| DEV["DeviceDaemon Pool (maxConcurrent=4)\n26 Auto-Discovered CLIs + --resume"]
     GW <-->|Poll / Webhook / MCP| CLD["Cloud & Standalone Agents\n12 Built-in Presets"]
     GW -.->|Alerts| NTF["Feishu / Bark / Telegram / Webhook"]
@@ -231,7 +231,7 @@ stateDiagram-v2
     auth_required --> rejected: owner deny
 ```
 
-The 12 SQLite tables and multi-leader read/write rules are documented in [`docs/architecture.md`](docs/architecture.md).
+The 13 SQLite tables and multi-leader read/write rules are documented in [`docs/architecture.md`](docs/architecture.md).
 
 ---
 
@@ -278,7 +278,7 @@ See [`SECURITY.md`](SECURITY.md) and [`docs/standard.md`](docs/standard.md) for 
 
 | Doc | What it covers |
 | --- | --- |
-| [`docs/architecture.md`](docs/architecture.md) | Layering, the 12 SQLite tables, 40s long-poll, and multi-leader rules |
+| [`docs/architecture.md`](docs/architecture.md) | Layering, the 13 SQLite tables, 40s long-poll, and multi-leader rules |
 | [`docs/ecosystem.md`](docs/ecosystem.md) | Full list of 26 local CLIs and 12 cloud / desktop presets |
 | [`docs/community-deploy/README.md`](docs/community-deploy/README.md) | Community Fly.io / Render / Zeabur configs (not CI-verified) |
 | [`docs/configuration.md`](docs/configuration.md) | Config directory, `workers.json`, notifier env vars, Docker / Railway |

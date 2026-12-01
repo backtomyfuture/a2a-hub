@@ -806,6 +806,14 @@ for (const entry of MCP_TOOL_REGISTRY) {
 
 export function getMcpToolsForRole(role = "all") {
   const raw = String(role || "all").toLowerCase();
+  if (raw === "controller") {
+    return MCP_TOOL_REGISTRY
+      .filter((entry) => {
+        if (entry.tool.name === "a2a_register") return false;
+        return entry.access === "leader" || entry.access === "any";
+      })
+      .map((entry) => entry.tool);
+  }
   // 未知角色（如历史数据里的 executor / assistant）按 "all" 兜底，与拆分前行为一致。
   const r = raw === "leader" || raw === "worker" || raw === "all" ? raw : "all";
   return MCP_TOOL_REGISTRY

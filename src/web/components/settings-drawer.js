@@ -1,12 +1,105 @@
 import { api } from "../api.js";
 import { setState, store } from "../state.js";
-import { bindBackdropClose, copyText, escapeHtml, showToast } from "../utils.js";
+import { bindBackdropClose, copyText, escapeHtml, formatRelativeTime, showToast } from "../utils.js";
 
 let loadedSettings = null;
 let loadingSettings = false;
+let loadedControllers = null;
+let latestIssued = null;
 
 export function resetSettingsCache() {
   loadedSettings = null;
+  loadedControllers = null;
+  latestIssued = null;
+}
+
+
+function defaultMcpUrl(state) {
+  const base = String(loadedControllers?.mcp_url || loadedSettings?.hub_url || state?.hub_url || "").replace(/\/+$/, "");
+  if (!base) return "";
+  return base.endsWith("/api/v1/mcp") ? base : `${base}/api/v1/mcp`;
+}
+
+function renderMcpOutletSection(state) {
+  const mcpUrl = defaultMcpUrl(state);
+  const creds = loadedControllers?.credentials || [];
+  const sessions = loadedControllers?.sessions || [];
+  const legacyLeaders = loadedControllers?.control_plane_leaders || [];
+  const issued = latestIssued;
+  const issuedCfg = issued?.mcp_onboarding || {};
+  return `
+        <section class="card" style="background:var(--bg);margin-bottom:16px">
+          <h3 class="section-title" style="font-size:14px;margin-bottom:6px">允许外部助手指挥中台</h3>
+          <p class="muted" style="margin:0 0 12px;font-size:12px">把下面的地址交给 Claude Code、Cursor 等助手后，它们可以帮你向中台派任务。它们不是中台里的员工，连上会显示在「当前控制端」，关掉窗口就会消失，不会被当成离线助手。请为每个地方签发一张独立凭证，不要共用，也不要用机主口令接入（多个客户端共用机主口令会抢同一条已读水位）。</p>
+          <div class="field">
+            <span>接入地址</span>
+            <div class="code-box" style="max-height:70px">${escapeHtml(mcpUrl || "（打开设置后自动显示）")}</div>
+          </div>
+          <div class="row-between" style="margin:8px 0 12px">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-mcp-url">复制地址</button>
+            <span class="muted" style="font-size:12px">令牌不要写进网址；旧客户端如需 <span class="mono">?token=</span>，签发后再单独复制备用地址。</span>
+          </div>
+          <form id="controller-issue-form" class="stack-md" style="margin-bottom:12px">
+            <label class="field">
+              <span>给这个助手起个名字</span>
+              <input type="text" name="name" maxlength="80" placeholder="例如：书房的 Claude Code" />
+            </label>
+            <button type="submit" class="btn btn-primary btn-sm">为这个助手签发凭证</button>
+          </form>
+          ${
+            issued
+              ? `<div class="card stack-sm" style="padding:10px;background:var(--bg);margin-bottom:12px">
+                  <div class="pill pill-warning">新凭证（只显示这一次）：<span class="mono">${escapeHtml(issued.token || "")}</span></div>
+                  <p class="muted" style="margin:0;font-size:12px">一个地方一张凭证。下面三种接法可直接复制；本机 <span class="mono">ah mcp</span> 必须带上该控制端 Token，不要无参数裸跑（会读到机主口令并共用水位）。</p>
+                  <div class="row-between"><span style="font-weight:600;font-size:12px">Claude Code</span><button type="button" class="btn btn-sm btn-secondary" data-copy-issued="claude">复制命令</button></div>
+                  <div class="code-box" style="max-height:90px">${escapeHtml(issuedCfg.cli_commands?.claude || "")}</div>
+                  <div class="row-between"><span style="font-weight:600;font-size:12px">Streamable HTTP</span><button type="button" class="btn btn-sm btn-secondary" data-copy-issued="http">复制配置</button></div>
+                  <div class="code-box" style="max-height:120px">${escapeHtml(issuedCfg.http_json || "")}</div>
+                  <div class="row-between"><span style="font-weight:600;font-size:12px">本机 ah mcp</span><button type="button" class="btn btn-sm btn-secondary" data-copy-issued="stdio">复制命令</button></div>
+                  <div class="code-box" style="max-height:70px">${escapeHtml(issuedCfg.cli_commands?.ah_mcp || "")}</div>
+                  <p class="muted" style="margin:0;font-size:12px">不支持自定义请求头的旧客户端可用备用地址（令牌会出现在网址里，更容易进入日志）：</p>
+                  <div class="code-box" style="max-height:70px">${escapeHtml(issuedCfg.mcp_url_with_token || "")}</div>
+                </div>`
+              : ""
+          }
+          <h4 style="margin:0 0 6px;font-size:13px">当前控制端</h4>
+          ${
+            sessions.length
+              ? `<ul class="stack-sm" style="list-style:none;padding:0;margin:0 0 12px">${sessions.map((sess) => `
+                  <li class="row-between" style="gap:8px">
+                    <span>${escapeHtml(sess.name || sess.controller_id)} · ${escapeHtml(sess.status || "刚刚在用")} · ${sess.transport === "stdio" ? "本机 ah mcp" : "HTTP"}</span>
+                    <span class="muted" style="font-size:12px">${escapeHtml(formatRelativeTime(sess.last_active_at))}</span>
+                  </li>`).join("")}</ul>`
+              : `<p class="muted" style="margin:0 0 12px;font-size:12px">现在没有已连接的控制端。连上后会出现在这里，断开或超过 3 分钟没有请求就会消失，不会显示成「离线助手」。</p>`
+          }
+          <h4 style="margin:0 0 6px;font-size:13px">已签发凭证</h4>
+          ${
+            creds.length
+              ? `<ul class="stack-sm" style="list-style:none;padding:0;margin:0 0 12px">${creds.map((cred) => `
+                  <li class="stack-sm" style="padding:8px 0;border-bottom:1px solid var(--border)">
+                    <div class="row-between">
+                      <span>${escapeHtml(cred.name)} ${cred.revoked ? `<span class="pill">已撤销</span>` : ""}</span>
+                      <span class="muted mono" style="font-size:12px">${escapeHtml(cred.token_prefix || "")}</span>
+                    </div>
+                    <div class="muted" style="font-size:12px">签发于 ${escapeHtml(formatRelativeTime(cred.created_at))}</div>
+                    ${
+                      cred.revoked
+                        ? ""
+                        : `<div class="row-between" style="justify-content:flex-end;gap:8px">
+                            <button type="button" class="btn btn-secondary btn-sm" data-rotate-controller="${escapeHtml(cred.id)}">轮换 Token</button>
+                            <button type="button" class="btn btn-ghost btn-sm" data-revoke-controller="${escapeHtml(cred.id)}">撤销</button>
+                          </div>`
+                    }
+                  </li>`).join("")}</ul>`
+              : `<p class="muted" style="margin:0 0 12px;font-size:12px">还没有控制端凭证。签发后即可接入，不必先创建一个总管。</p>`
+          }
+          ${
+            legacyLeaders.length
+              ? `<p class="muted" style="margin:0;font-size:12px">这些总管看起来像是为指挥中台而建的（例如 Claude Code），现在仍可继续连接，但已不再计入助手在线，也不会被报成「主调度失联」。以后可以在这里转为控制出口凭证（下一阶段提供）。${legacyLeaders.map((a) => `「${escapeHtml(a.name || a.id)}」`).join("、")}</p>`
+              : ""
+          }
+        </section>
+  `;
 }
 
 export function renderSettingsDrawer(root) {
@@ -18,13 +111,13 @@ export function renderSettingsDrawer(root) {
 
   if (!loadedSettings && !loadingSettings) {
     loadingSettings = true;
-    void api
-      .getSettings()
-      .then((res) => {
-        loadedSettings = res;
-      })
-      .catch(() => {
-        loadedSettings = { hub_url: s.hub_url, public_key: s.public_key, notifier: {} };
+    void Promise.all([
+      api.getSettings().catch(() => ({ hub_url: s.hub_url, public_key: s.public_key, notifier: {} })),
+      api.listControllers().catch(() => ({ credentials: [], sessions: [], control_plane_leaders: [], mcp_url: "" })),
+    ])
+      .then(([settingsRes, controllersRes]) => {
+        loadedSettings = settingsRes;
+        loadedControllers = controllersRes;
       })
       .finally(() => {
         loadingSettings = false;
@@ -71,7 +164,10 @@ export function renderSettingsDrawer(root) {
             .join("")}
         </div>
 
-        <section class="card" style="background:var(--bg);margin-bottom:16px">
+
+        ${renderMcpOutletSection(s)}
+
+                <section class="card" style="background:var(--bg);margin-bottom:16px">
           <h3 class="section-title" style="font-size:14px;margin-bottom:6px">手机 / 飞书实时提醒</h3>
           <p class="muted" style="margin:0 0 12px;font-size:12px">当有协作步骤等你确认、Agent 提问或出错时，实时把直达链接推送到手机或飞书。</p>
 
@@ -248,5 +344,64 @@ export function renderSettingsDrawer(root) {
     } catch (err) {
       showToast(err.message, true);
     }
+  });
+
+  const refreshControllers = async () => {
+    loadedControllers = await api.listControllers();
+    renderSettingsDrawer(root);
+  };
+
+  root.querySelector("#btn-copy-mcp-url")?.addEventListener("click", () => {
+    copyText(defaultMcpUrl(s), "已复制接入地址");
+  });
+  root.querySelector("#controller-issue-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const res = await api.createController({ name: String(fd.get("name") || "").trim() });
+      latestIssued = res;
+      showToast("已签发控制端凭证，请立即复制，只显示这一次");
+      await refreshControllers();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+  root.querySelectorAll("[data-copy-issued]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const kind = btn.getAttribute("data-copy-issued");
+      const cfg = latestIssued?.mcp_onboarding || {};
+      const textMap = {
+        claude: cfg.cli_commands?.claude || "",
+        http: cfg.http_json || "",
+        stdio: cfg.cli_commands?.ah_mcp || "",
+      };
+      copyText(textMap[kind] || "", "已复制接入配置");
+    });
+  });
+  root.querySelectorAll("[data-rotate-controller]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-rotate-controller");
+      try {
+        const res = await api.rotateController(id);
+        latestIssued = res;
+        showToast("已轮换 Token，请立即复制新的凭证");
+        await refreshControllers();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+  root.querySelectorAll("[data-revoke-controller]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-revoke-controller");
+      try {
+        await api.revokeController(id);
+        if (latestIssued?.controller?.id === id) latestIssued = null;
+        showToast("已撤销该控制端凭证");
+        await refreshControllers();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
   });
 }

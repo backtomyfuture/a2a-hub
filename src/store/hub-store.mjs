@@ -14,6 +14,7 @@ import {
   parseJson,
   randomId,
   serializeAgent,
+  serializeController,
   serializeDevice,
   serializeMessage,
   serializePlaybook,
@@ -238,6 +239,12 @@ export class HubStore {
     if (ag) {
       return { actorType: "agent", agent: serializeAgent(ag) };
     }
+    const ctl = this.db.prepare(
+      "SELECT * FROM controllers WHERE token_hash = ? AND revoked_at IS NULL LIMIT 1"
+    ).get(digest);
+    if (ctl) {
+      return { actorType: "controller", controller: serializeController(ctl) };
+    }
     return null;
   }
 
@@ -254,6 +261,76 @@ export class HubStore {
     if (row.last_seen_at && ts - Number(row.last_seen_at) < minIntervalMs) return;
     this.db.prepare("UPDATE agents SET last_seen_at = ? WHERE id = ?").run(sqlInt(ts), String(agentId));
   }
+
+  // ---- Controllers（控制出口凭证，独立于 agents 表） ----
+
+  getController(id) {
+    if (!id) return null;
+    const row = this.db.prepare("SELECT * FROM controllers WHERE id = ?").get(String(id));
+    return serializeController(row);
+  }
+
+  listControllers() {
+    return this.db.prepare("SELECT * FROM controllers ORDER BY created_at DESC").all().map((row) => serializeController(row));
+  }
+
+  createController({ name, id } = {}) {
+    const trimmed = String(name || "").trim() || "控制端 · 刚刚创建";
+    const safeName = trimmed.slice(0, 80);
+    const controllerId = String(id || "").trim() || randomId("ctl");
+    if (this.getController(controllerId)) {
+      const err = new Error("控制端凭证 id 已存在");
+      err.statusCode = 409;
+      err.code = "already_exists";
+      throw err;
+    }
+    const now = Date.now();
+    const plainToken = generateToken("ah_ctl_");
+    this.db.prepare(`
+      INSERT INTO controllers (id, name, token_hash, token_prefix, revoked_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, NULL, ?, ?)
+    `).run(controllerId, safeName, hashToken(plainToken), tokenPrefix(plainToken), sqlInt(now), sqlInt(now));
+    return { controller: this.getController(controllerId), token: plainToken };
+  }
+
+  rotateControllerToken(id) {
+    const existing = this.getController(id);
+    if (!existing) return null;
+    if (existing.revoked) {
+      const err = new Error("已撤销的凭证不能轮换，请签发一张新的");
+      err.statusCode = 409;
+      err.code = "controller_revoked";
+      throw err;
+    }
+    const now = Date.now();
+    const plainToken = generateToken("ah_ctl_");
+    this.db.prepare(
+      "UPDATE controllers SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?"
+    ).run(hashToken(plainToken), tokenPrefix(plainToken), sqlInt(now), existing.id);
+    return { controller: this.getController(existing.id), token: plainToken };
+  }
+
+  revokeController(id) {
+    const existing = this.getController(id);
+    if (!existing) return null;
+    if (existing.revoked) return existing;
+    const now = Date.now();
+    this.db.prepare(
+      "UPDATE controllers SET token_hash = NULL, revoked_at = ?, updated_at = ? WHERE id = ?"
+    ).run(sqlInt(now), sqlInt(now), existing.id);
+    return this.getController(existing.id);
+  }
+
+  resolveActorName(actorId) {
+    const id = String(actorId || "").trim();
+    if (!id || id === "owner") return "机主";
+    const controller = this.getController(id);
+    if (controller) return controller.name;
+    const agent = this.getAgent(id);
+    if (agent) return agent.name;
+    return id;
+  }
+
 
   // ---- Devices ----
 

@@ -6,6 +6,7 @@
 // 实现已按职责拆到 src/core/mcp/：tools（声明式注册表）、present（只读脱敏视图）、
 // handlers（工具执行）、rpc（JSON-RPC 分发）。本文件保持既有导出不变。
 
+import crypto from "node:crypto";
 import readline from "node:readline";
 import { loadConfigJson, loadOwnerToken, readLiveHubUrl } from "./config.mjs";
 import { GatewayClient } from "../client/gateway-client.mjs";
@@ -31,6 +32,23 @@ export function resolveMcpActorContext(actor, store, { requestedAgentId = "", re
       agentId: actor.id,
       role: actor.role || "worker",
       agent: actor.agent,
+      rawActor: actor,
+    };
+  }
+
+  if (actor.kind === "controller") {
+    if (reqId && reqId !== actor.id) {
+      const err = new Error(`禁止冒充其他身份 (${reqId})`);
+      err.statusCode = 403;
+      err.code = "impersonation_forbidden";
+      throw err;
+    }
+    return {
+      actorKind: "controller",
+      agentId: actor.id,
+      role: "controller",
+      agent: null,
+      controller: actor.controller,
       rawActor: actor,
     };
   }
@@ -115,7 +133,10 @@ export async function runMcpStdioCommand(
     defaultTimeoutMs: 45_000,
   });
 
-  const extraHeaders = {};
+  const extraHeaders = {
+    "X-A2A-Mcp-Transport": "stdio",
+    "X-A2A-Mcp-Session": crypto.randomUUID(),
+  };
   if (agentId) extraHeaders["X-A2A-Node"] = agentId;
   if (role) extraHeaders["X-A2A-Role"] = role;
 
@@ -170,6 +191,10 @@ export async function runMcpStdioCommand(
       });
     }
   }
+
+  try {
+    await client.del("/api/v1/mcp", { headers: extraHeaders, timeoutMs: 5_000 });
+  } catch {}
 
   return 0;
 }
