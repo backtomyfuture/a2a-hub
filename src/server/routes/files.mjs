@@ -1,6 +1,7 @@
 // 中转附件上传、元数据与下载。
 
 import { actorCanAccessFile, actorCanSeeTask } from "../auth.mjs";
+import { isPendingFileMeta } from "../../store/files.mjs";
 import {
   MAX_UPLOAD_BYTES,
   readJsonBody,
@@ -21,9 +22,11 @@ export async function handleFileRoutes(ctx) {
   if (method === "POST" && pathname === "/api/v1/files") {
     if (!fileStore) return sendError(res, 500, "FileStore 未就绪", "no_file_store");
     const ct = String(req.headers["content-type"] || "").toLowerCase();
+    const headerName = req.headers["x-file-name"];
+    const headerMime = req.headers["x-file-mime"];
     let buf;
-    let name = String(req.headers["x-file-name"] || "file.bin");
-    let mime = String(req.headers["x-file-mime"] || ct || "application/octet-stream");
+    let name = headerName != null && String(headerName).trim() !== "" ? String(headerName) : undefined;
+    let mime = headerMime != null && String(headerMime).trim() !== "" ? String(headerMime) : undefined;
     let taskId = req.headers["x-task-id"] ? String(req.headers["x-task-id"]) : null;
     let fileId = String(req.headers["x-file-id"] || url.searchParams.get("file_id") || "").trim();
     if (ct.includes("application/json")) {
@@ -40,9 +43,11 @@ export async function handleFileRoutes(ctx) {
       if (body.file_id) fileId = String(body.file_id).trim();
     } else {
       buf = await readRawBody(req, MAX_UPLOAD_BYTES);
-      try {
-        name = decodeURIComponent(name);
-      } catch {}
+      if (name) {
+        try {
+          name = decodeURIComponent(name);
+        } catch {}
+      }
     }
     if (taskId) {
       const targetTask = store.getTask(taskId);
@@ -51,20 +56,20 @@ export async function handleFileRoutes(ctx) {
         return sendError(res, 403, "无权向该任务上传附件", "forbidden");
       }
     }
-    const safeMime = mime.split(";")[0].trim() || "application/octet-stream";
+    const explicitMime = mime ? (mime.split(";")[0].trim() || undefined) : undefined;
     const meta = fileId
       ? fileStore.complete(fileId, {
           buffer: buf,
           name,
-          mime: safeMime,
+          mime: explicitMime,
           ownerNode: actor.id,
           taskId,
           actor,
         })
       : fileStore.put({
           buffer: buf,
-          name,
-          mime: safeMime,
+          name: name || "file.bin",
+          mime: explicitMime || ct.split(";")[0].trim() || "application/octet-stream",
           ownerNode: actor.id,
           taskId,
         });
@@ -101,11 +106,16 @@ export async function handleFileRoutes(ctx) {
   m = /^\/api\/v1\/files\/([a-f0-9]{16,64})$/.exec(pathname);
   if (method === "GET" && m) {
     if (!fileStore) return sendError(res, 500, "FileStore 未就绪", "no_file_store");
-    const read = fileStore.readBuffer(m[1]);
-    if (!read) return sendError(res, 404, "文件不存在或已过期", "not_found");
-    if (!actorCanAccessFile(actor, read.meta, store)) {
+    const meta = fileStore.getMeta(m[1]);
+    if (!meta) return sendError(res, 404, "文件不存在或已过期", "not_found");
+    if (!actorCanAccessFile(actor, meta, store)) {
       return sendError(res, 403, "无权下载该文件", "forbidden");
     }
+    if (isPendingFileMeta(meta)) {
+      return sendError(res, 409, "附件尚未完成上传，请先将原始字节 POST 到 /api/v1/files（请求头带 X-File-Id）", "file_upload_pending");
+    }
+    const read = fileStore.readBuffer(m[1]);
+    if (!read) return sendError(res, 404, "文件不存在或已过期", "not_found");
     const SAFE_INLINE_MIMES = new Set([
       "text/plain",
       "text/markdown",

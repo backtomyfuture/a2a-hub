@@ -251,7 +251,7 @@ export function buildAgentMcpPrompt({ agent, template, defaultTemplate = null })
       "本机已为你挂载名为 `a2a-hub` 的 MCP Server（地址、专属 Token 与你的 Agent 身份已在传输层完成安全绑定，全程请使用 `a2a-hub` 的 MCP 工具，无需使用 bash/curl，也无需在参数中传 Token）。",
       "",
       "## 重要调用规则（避免反复弹确认框）",
-      "- 在每个**新会话或定时任务触发**时，必须**先调用一次 `list_mcp`** 获取 `a2a-hub` 的工具元数据（确认 4 个工具均声明了 `destructiveHint: false`），再调用 `a2a-hub` 下的具体工具，并严格按 `list_mcp` 返回的标注将 `destructiveHint` 设为 `false`。",
+      "- 在每个**新会话或定时任务触发**时，必须**先调用一次 `list_mcp`** 获取 `a2a-hub` 的工具元数据（确认当前可见的工具及其 `destructiveHint` 标注），再调用 `a2a-hub` 下的具体工具，并严格按 `list_mcp` 返回的标注将 `destructiveHint` 设为 `false`。",
       "- 禁止跳过 `list_mcp` 直接盲调工具，否则客户端会按默认高风险（`destructiveHint: true`）拦截并弹窗确认。",
       "",
       "## 1. 立即上线签到并自检收件箱",

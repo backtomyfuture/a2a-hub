@@ -213,13 +213,13 @@ export class FileStore {
 
   prepare({ name = "file.bin", mime = "application/octet-stream", size, ownerNode = "", taskId = null, ttlMs } = {}) {
     const declared = Number(size);
-    if (!Number.isFinite(declared) || declared <= 0) {
-      const err = new Error("请提供有效的文件大小 size（字节，须大于 0）");
+    if (!Number.isInteger(declared) || declared <= 0) {
+      const err = new Error("请提供有效的文件大小 size（字节，须为正整数）");
       err.statusCode = 400;
       err.code = "invalid_size";
       throw err;
     }
-    const declaredSize = Math.trunc(declared);
+    const declaredSize = declared;
     if (declaredSize > this.maxFileBytes) {
       const err = new Error(`文件超出大小限制 (${this.maxFileBytes} bytes)`);
       err.statusCode = 413;
@@ -290,7 +290,7 @@ export class FileStore {
       throw err;
     }
     const declaredSize = Number(row.size);
-    if (Number.isFinite(declaredSize) && declaredSize > 0 && buf.byteLength !== declaredSize) {
+    if (buf.byteLength !== declaredSize) {
       const err = new Error(`上传字节数 (${buf.byteLength}) 与 prepare 声明的 size (${declaredSize}) 不一致`);
       err.statusCode = 400;
       err.code = "size_mismatch";
@@ -303,21 +303,28 @@ export class FileStore {
     const finalTaskId = taskId ? String(taskId) : (row.task_id ? String(row.task_id) : null);
     const dest = this._blobPath(fid);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    const tmp = `${dest}.tmp.${process.pid}.${Date.now()}`;
+    const tmp = `${dest}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(8).toString("hex")}`;
     fs.writeFileSync(tmp, buf, { mode: 0o600 });
     try {
+      this.store.transaction(() => {
+        const res = this.store.db.prepare(`
+          UPDATE files
+          SET name = ?, mime = ?, size = ?, sha256 = ?, task_id = ?, expires_at = ?
+          WHERE id = ? AND sha256 = ?
+        `).run(safeName, safeMime, buf.byteLength, sha256, finalTaskId, now + this.defaultTtlMs, fid, PENDING_FILE_SHA256);
+        if (res.changes !== 1) {
+          const err = new Error("该文件已上传完成，不能重复写入");
+          err.statusCode = 409;
+          err.code = "already_uploaded";
+          throw err;
+        }
+      });
       fs.renameSync(tmp, dest);
       try {
         fs.chmodSync(dest, 0o600);
       } catch {}
-      this.store.db.prepare(`
-        UPDATE files
-        SET name = ?, mime = ?, size = ?, sha256 = ?, task_id = ?, expires_at = ?
-        WHERE id = ? AND sha256 = ?
-      `).run(safeName, safeMime, buf.byteLength, sha256, finalTaskId, now + this.defaultTtlMs, fid, PENDING_FILE_SHA256);
     } catch (err) {
       try { fs.unlinkSync(tmp); } catch {}
-      try { fs.unlinkSync(dest); } catch {}
       throw err;
     }
 

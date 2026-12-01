@@ -1033,14 +1033,15 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       throw makeToolError("请提供有效的 file_id 或 hub://files/<id> uri", "invalid_file_id", 400);
     }
     const pendingMeta = ctx.fileStore.getMeta(fileId);
+    if (!pendingMeta) throw makeToolError("文件不存在或已过期", "not_found", 404);
+    if (!actorCanAccessFile(ctx.rawActor, pendingMeta, store)) {
+      throw makeToolError("无权读取该文件", "forbidden", 403);
+    }
     if (isPendingFileMeta(pendingMeta)) {
       throw makeToolError("附件尚未完成上传，请先将原始字节 POST 到 /api/v1/files（请求头带 X-File-Id）", "file_upload_pending", 409);
     }
     const read = ctx.fileStore.readBuffer(fileId);
     if (!read) throw makeToolError("文件不存在或已过期", "not_found", 404);
-    if (!actorCanAccessFile(ctx.rawActor, read.meta, store)) {
-      throw makeToolError("无权读取该文件", "forbidden", 403);
-    }
 
     const rawMax = Number(args.max_bytes || 524288);
     const maxBytes = Math.min(Math.max(Number.isFinite(rawMax) ? Math.trunc(rawMax) : 524288, 1024), 2097152);
