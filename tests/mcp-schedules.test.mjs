@@ -83,6 +83,8 @@ test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射�
     const leaderToolsRes = await leader.post("/api/v1/mcp", { jsonrpc: "2.0", id: 4, method: "tools/list" });
     const listTool = (leaderToolsRes.result.tools || []).find((t) => t.name === "a2a_list_schedules");
     assert.equal(listTool?.annotations?.readOnlyHint, true);
+    const deleteTool = (leaderToolsRes.result.tools || []).find((t) => t.name === "a2a_delete_schedule");
+    assert.equal(deleteTool?.annotations?.destructiveHint, true);
 
     // Worker 直接调用被角色过滤拒绝
     const workerDenied = await callTool(worker, 10, "a2a_list_schedules", {});
@@ -187,6 +189,38 @@ test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射�
     assert.equal(badTimeout.result.isError, true);
     assert.equal(content(badTimeout).error, "invalid_timeout_sec");
 
+    const objectTimeout = await callTool(owner, 27, "a2a_create_schedule", {
+      agent_id: "gemini",
+      schedule_id: "obj-timeout",
+      driver: "hub",
+      cron_expr: "0 11 * * *",
+      task_template: { to: "gemini", title: "对象超时", timeout_sec: { value: 600 } },
+    });
+    assert.equal(objectTimeout.result.isError, true);
+    assert.equal(content(objectTimeout).error, "invalid_timeout_sec");
+
+    const paramsTimeout = await callTool(owner, 28, "a2a_create_schedule", {
+      agent_id: "gemini",
+      schedule_id: "params-timeout",
+      driver: "hub",
+      cron_expr: "0 11 * * *",
+      task_template: { to: "gemini", title: "参数超时", params: { timeout_sec: 600 } },
+    });
+    assert.equal(paramsTimeout.result.isError, true);
+    assert.equal(content(paramsTimeout).error, "exec_control_key_forbidden");
+
+    for (const key of ["command", "cwd", "env"]) {
+      const topControl = await callTool(owner, 29, "a2a_create_schedule", {
+        agent_id: "gemini",
+        schedule_id: `top-${key}`,
+        driver: "hub",
+        cron_expr: "0 11 * * *",
+        task_template: { to: "gemini", title: "顶层控制字段", [key]: key === "env" ? { PATH: "/" } : "/tmp" },
+      });
+      assert.equal(topControl.result.isError, true, `${key} 应被拒绝`);
+      assert.equal(content(topControl).error, "exec_control_key_forbidden", `${key} 错误码`);
+    }
+
     // Leader 不得创建/修改/删除/触发 hub 条目，也不得查看其他 Agent 的条目
     const leaderHubDenied = await callTool(leader, 30, "a2a_create_schedule", {
       agent_id: "gemini",
@@ -224,7 +258,25 @@ test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射�
       schedule_id: "morning-brief",
     });
     assert.equal(leaderDeleteHub.result.isError, true);
-    assert.equal(["forbidden", "owner_required"].includes(content(leaderDeleteHub).error), true);
+    assert.equal(content(leaderDeleteHub).error, "forbidden");
+
+    const ownedHub = await callTool(owner, 35, "a2a_create_schedule", {
+      agent_id: "muse",
+      schedule_id: "muse-owned-hub",
+      name: "挂在 Leader 名下的中台任务",
+      driver: "hub",
+      cron_expr: "0 7 * * *",
+      task_template: { to: "gemini", title: "机主创建", input_text: "ok" },
+    });
+    assert.equal(ownedHub.result.isError, false, `机主在 muse 名下建 hub 失败: ${JSON.stringify(content(ownedHub))}`);
+    const leaderDeleteOwnHub = await callTool(leader, 36, "a2a_delete_schedule", {
+      agent_id: "muse",
+      schedule_id: "muse-owned-hub",
+    });
+    assert.equal(leaderDeleteOwnHub.result.isError, true);
+    assert.equal(content(leaderDeleteOwnHub).error, "owner_required");
+    const stillThere = await owner.get("/api/v1/agents/muse/schedules");
+    assert.ok((stillThere.schedules || []).some((s) => s.id === "muse-owned-hub"));
 
     // Leader 可以管理自己的 edge 条目
     const edgeCreated = await callTool(leader, 40, "a2a_create_schedule", {
@@ -249,6 +301,12 @@ test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射�
       schedule_id: "muse-watch",
     });
     assert.equal(content(deletedEdge).ok, true);
+
+    const deletedOwnedHub = await callTool(owner, 46, "a2a_delete_schedule", {
+      agent_id: "muse",
+      schedule_id: "muse-owned-hub",
+    });
+    assert.equal(content(deletedOwnedHub).ok, true);
 
     const deletedHub = await callTool(owner, 44, "a2a_delete_schedule", {
       agent_id: "gemini",

@@ -187,7 +187,12 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       "a2a_read_file",
     ]);
     for (const tool of leaderToolsRes.result.tools) {
-      assert.equal(tool.annotations?.destructiveHint, false, `${tool.name} 应显式声明 destructiveHint=false`);
+      const expectedDestructive = tool.name === "a2a_delete_schedule";
+      assert.equal(
+        tool.annotations?.destructiveHint,
+        expectedDestructive,
+        `${tool.name} 的 destructiveHint 应为 ${expectedDestructive}`,
+      );
     }
     assert.equal(
       leaderToolsRes.result.tools.find((t) => t.name === "a2a_list_agents")?.annotations?.readOnlyHint,

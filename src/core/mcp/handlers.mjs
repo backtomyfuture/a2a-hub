@@ -861,9 +861,6 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
   if (toolName === "a2a_list_schedules") {
     assertSchedulesReady(ctx);
-    if (ctx.agentId && ctx.agentId !== "owner") {
-      store.touchAgentSeen(ctx.agentId);
-    }
     const requestedAgentId = resolveScheduleAgentId(args, { required: false });
     let agentId = requestedAgentId;
     if (ctx.actorKind !== "owner") {

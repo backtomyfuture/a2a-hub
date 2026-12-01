@@ -595,7 +595,7 @@ const LEADER_TOOLS = [
     annotations: {
       title: "删除定时任务",
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: false,
       openWorldHint: false,
     },
