@@ -9,6 +9,7 @@ import {
   attachmentUniqueKey,
   bindAttachmentPreview,
   bindMarkdownCopy,
+  buildControllerMap,
   copyText,
   escapeHtml,
   formatBytes,
@@ -116,9 +117,12 @@ function agentNameFromMap(agentMap, id) {
   return ag ? agentDisplayName(ag, id) : id;
 }
 
-function threadMatchesSearch(th, q, agentName) {
+function threadMatchesSearch(th, q, agentName, actorName = null) {
   if (!q) return true;
-  const hay = [th.title, th.context_id, th.from_node, th.workflow?.playbook_name, ...(th.agents || []).map(agentName)].join(" ").toLowerCase();
+  const fromLabel = typeof actorName === "function" && th.from_node ? actorName(th.from_node) : "";
+  const hay = [th.title, th.context_id, th.from_node, fromLabel, th.workflow?.playbook_name, ...(th.agents || []).map(agentName)]
+    .join(" ")
+    .toLowerCase();
   return hay.includes(q);
 }
 
@@ -177,8 +181,10 @@ export function renderThreadsView(container, refreshFn) {
   }
 
   const agentMap = new Map((s.agents || []).map((a) => [a.id, a]));
+  const controllerMap = buildControllerMap(s);
   const enabledAgents = sortAgentsForDisplay((s.agents || []).filter((a) => a.enabled));
   const agentName = (id) => agentNameFromMap(agentMap, id);
+  const actorName = (id) => actorDisplayName(id, agentMap, controllerMap);
   const filterId = THREAD_FILTERS.some((f) => f.id === store.threadFilter) ? store.threadFilter : "all";
   const byFilter = threads.filter(THREAD_FILTERS.find((f) => f.id === filterId).match);
 
@@ -218,7 +224,7 @@ export function renderThreadsView(container, refreshFn) {
       <div class="card thread-detail">
         ${
           detail
-            ? renderThreadDetail(detail, agentMap, enabledAgents)
+            ? renderThreadDetail(detail, agentMap, enabledAgents, controllerMap)
             : `<div class="muted" style="padding:30px;text-align:center">正在加载协作详情...</div>`
         }
       </div>
@@ -230,7 +236,7 @@ export function renderThreadsView(container, refreshFn) {
 
   const renderListRegion = () => {
     const q = String(store.threadSearch || "").trim().toLowerCase();
-    const matched = byFilter.filter((th) => threadMatchesSearch(th, q, agentName));
+    const matched = byFilter.filter((th) => threadMatchesSearch(th, q, agentName, actorName));
     const pageCount = Math.max(1, Math.ceil(matched.length / THREAD_PAGE_SIZE));
     const page = Math.min(Math.max(Number(store.threadPage) || 1, 1), pageCount);
     store.threadPage = page;
@@ -285,7 +291,7 @@ function visibleTaskCount(contextId) {
   return Number(store.threadTaskVisible?.[contextId]) || THREAD_TASK_STEP;
 }
 
-function renderWorkflowBanner(wf, tasks, agentMap, allRuns = []) {
+function renderWorkflowBanner(wf, tasks, agentMap, allRuns = [], controllerMap = null) {
   if (!wf) return "";
   const steps = Array.isArray(wf.steps) ? wf.steps : [];
   const stepStates = Array.isArray(wf.step_states) ? wf.step_states : [];
@@ -315,7 +321,7 @@ function renderWorkflowBanner(wf, tasks, agentMap, allRuns = []) {
       if (t?.state === "completed") {
         const txt = t.receipt?.text || t.receipt?.summary || "";
         if (txt) {
-          previewParts.push(curTaskIds.length > 1 ? `**${actorDisplayName(t.to_agent_id, agentMap)}**：\n${txt}` : txt);
+          previewParts.push(curTaskIds.length > 1 ? `**${actorDisplayName(t.to_agent_id, agentMap, controllerMap)}**：\n${txt}` : txt);
         }
       }
     }
@@ -389,7 +395,7 @@ function renderWorkflowBanner(wf, tasks, agentMap, allRuns = []) {
                 </div>
                 <div class="wf-step-agents">
                   <span class="avatar-stack">${stepAgents.slice(0, 3).map((id) => agentAvatar(agentMap.get(id) || { id }, { size: "xs" })).join("")}</span>
-                  <span class="truncate">${stepAgents.map((id) => escapeHtml(actorDisplayName(id, agentMap))).join("、")}</span>
+                  <span class="truncate">${stepAgents.map((id) => escapeHtml(actorDisplayName(id, agentMap, controllerMap))).join("、")}</span>
                 </div>
               </div>
             `;
@@ -466,7 +472,7 @@ function renderRelayInlineBox(t, enabledAgents) {
   `;
 }
 
-function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = []) {
+function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], controllerMap = null) {
   rawMessageStore.clear();
   const total = detail.tasks.length;
   const visible = Math.min(total, visibleTaskCount(detail.context_id));
@@ -487,7 +493,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = []) {
             .map((id) => agentAvatar(agentMap.get(id) || { id }, { size: "xs", title: agentNameFromMap(agentMap, id) }))
             .join("")}</span>
           <span>共 ${total} 项执行 · 完成 ${doneCount}</span>
-          <span>发起人：${escapeHtml(actorDisplayName(detail.from_node, agentMap))}</span>
+          <span>发起人：${escapeHtml(actorDisplayName(detail.from_node, agentMap, controllerMap))}</span>
           <button type="button" class="msg-head-btn mono" data-copy-ctx="${escapeHtml(detail.context_id)}" title="点击复制记录编号">${escapeHtml(detail.context_id)}</button>
         </div>
       </div>
@@ -503,7 +509,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = []) {
       </div>
     </div>
 
-    ${renderWorkflowBanner(wf, detail.tasks, agentMap, detail.workflow_runs || [])}
+    ${renderWorkflowBanner(wf, detail.tasks, agentMap, detail.workflow_runs || [], controllerMap)}
 
     ${
       hidden > 0
@@ -572,7 +578,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = []) {
             ${(t.messages || [])
               .filter((m) => m.kind !== "status")
               .map((m, mIdx) => {
-                const actorName = actorDisplayName(m.from_node, agentMap);
+                const actorName = actorDisplayName(m.from_node, agentMap, controllerMap);
                 const kindLabel = messageKindLabel(m.kind);
                 const cls =
                   m.kind === "receipt"

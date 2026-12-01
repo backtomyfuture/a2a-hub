@@ -1,5 +1,5 @@
 // SQLite 建表 DDL、索引与版本迁移。
-// 表结构（13 张）在此维护；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
+// 表结构（15 张）在此维护；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -210,10 +210,44 @@ CREATE TABLE IF NOT EXISTS file_links (
   PRIMARY KEY (file_id, task_id)
 );
 
+CREATE TABLE IF NOT EXISTS oauth_clients (
+  client_id                  TEXT PRIMARY KEY,
+  client_name                TEXT NOT NULL DEFAULT '',
+  redirect_uris_json         TEXT NOT NULL DEFAULT '[]',
+  grant_types_json           TEXT NOT NULL DEFAULT '["authorization_code","refresh_token"]',
+  token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+  created_at                 INTEGER NOT NULL,
+  last_used_at               INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS oauth_grants (
+  id                       TEXT PRIMARY KEY,
+  client_id                TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  client_name              TEXT NOT NULL DEFAULT '',
+  actor_kind               TEXT NOT NULL CHECK (actor_kind IN ('agent', 'controller')),
+  actor_id                 TEXT NOT NULL,
+  scope                    TEXT NOT NULL DEFAULT 'mcp',
+  access_token_hash        TEXT,
+  access_token_expires_at  INTEGER,
+  refresh_token_hash       TEXT,
+  refresh_token_expires_at INTEGER,
+  prev_refresh_token_hash  TEXT,
+  prev_grace_until         INTEGER,
+  revoked_at               INTEGER,
+  created_at               INTEGER NOT NULL,
+  updated_at               INTEGER NOT NULL,
+  last_used_at             INTEGER
+);
+
 CREATE INDEX IF NOT EXISTS idx_devices_token ON devices(token_hash);
 CREATE INDEX IF NOT EXISTS idx_agents_device ON agents(device_id);
 CREATE INDEX IF NOT EXISTS idx_agents_token ON agents(token_hash);
 CREATE INDEX IF NOT EXISTS idx_controllers_token ON controllers(token_hash);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_access ON oauth_grants(access_token_hash);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_refresh ON oauth_grants(refresh_token_hash);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_prev_refresh ON oauth_grants(prev_refresh_token_hash);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_actor ON oauth_grants(actor_kind, actor_id);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_client ON oauth_grants(client_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_to_state ON tasks(to_agent_id, state, priority DESC, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_tasks_context ON tasks(context_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_tasks_from_seq ON tasks(from_node, changed_seq);

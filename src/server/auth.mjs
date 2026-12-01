@@ -67,54 +67,112 @@ export function parseCookies(req) {
   return out;
 }
 
-export function extractBearerToken(req, { allowQueryToken = false } = {}) {
+function extractHeaderBearer(req) {
   const auth = String(req.headers.authorization || "");
   const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
-  if (m) return m[1].trim();
-  if (allowQueryToken && req.url) {
-    try {
-      const u = new URL(req.url, "http://127.0.0.1");
-      const q = String(u.searchParams.get("token") || "").trim();
-      if (q) return q;
-    } catch {}
+  return m ? m[1].trim() : "";
+}
+
+function extractQueryToken(req) {
+  if (!req.url) return "";
+  try {
+    const u = new URL(req.url, "http://127.0.0.1");
+    return String(u.searchParams.get("token") || "").trim();
+  } catch {
+    return "";
   }
+}
+
+export function extractBearerToken(req, { allowQueryToken = false } = {}) {
+  const header = extractHeaderBearer(req);
+  if (header) return header;
+  if (allowQueryToken) return extractQueryToken(req);
   return "";
 }
 
-export function resolveRequestActor(req, { ownerToken = "", store, approvalPrivateKey = null, allowQueryToken = false } = {}) {
-  const bearer = extractBearerToken(req, { allowQueryToken });
-  if (bearer) {
-    if (ownerToken && timingSafeEqualStr(bearer, ownerToken)) {
+function actorFromDbMatch(dbMatch) {
+  if (!dbMatch) return null;
+  if (dbMatch.actorType === "device") {
+    return {
+      kind: "device",
+      id: dbMatch.device.id,
+      device: dbMatch.device,
+      authenticated: true,
+    };
+  }
+  if (dbMatch.actorType === "agent") {
+    return {
+      kind: "agent",
+      id: dbMatch.agent.id,
+      role: dbMatch.agent.role,
+      agent: dbMatch.agent,
+      authenticated: true,
+      ...(dbMatch.viaOAuth
+        ? {
+            viaOAuth: true,
+            oauthGrantId: dbMatch.oauthGrantId,
+            oauthClientId: dbMatch.oauthClientId,
+          }
+        : {}),
+    };
+  }
+  if (dbMatch.actorType === "controller") {
+    return {
+      kind: "controller",
+      id: dbMatch.controller.id,
+      role: "controller",
+      controller: dbMatch.controller,
+      authenticated: true,
+      ...(dbMatch.viaOAuth
+        ? {
+            viaOAuth: true,
+            oauthGrantId: dbMatch.oauthGrantId,
+            oauthClientId: dbMatch.oauthClientId,
+          }
+        : {}),
+    };
+  }
+  return null;
+}
+
+export function resolveRequestActor(
+  req,
+  { ownerToken = "", store, approvalPrivateKey = null, allowQueryToken = false, now = Date.now() } = {}
+) {
+  const headerBearer = extractHeaderBearer(req);
+  if (headerBearer) {
+    if (ownerToken && timingSafeEqualStr(headerBearer, ownerToken)) {
       return { kind: "owner", id: "owner", authenticated: true };
     }
-    const dbMatch = store.authenticateToken(bearer);
-    if (dbMatch?.actorType === "device") {
-      return {
-        kind: "device",
-        id: dbMatch.device.id,
-        device: dbMatch.device,
-        authenticated: true,
-      };
+    if (headerBearer.startsWith("ah_oa_")) {
+      const oaMatch = typeof store?.authenticateOAuthAccessToken === "function"
+        ? store.authenticateOAuthAccessToken(headerBearer, now)
+        : null;
+      if (oaMatch?.ok) {
+        const actor = actorFromDbMatch(oaMatch);
+        if (actor) return actor;
+      }
+      return { kind: "anonymous", authenticated: false, invalidToken: true };
     }
-    if (dbMatch?.actorType === "agent") {
-      return {
-        kind: "agent",
-        id: dbMatch.agent.id,
-        role: dbMatch.agent.role,
-        agent: dbMatch.agent,
-        authenticated: true,
-      };
-    }
-    if (dbMatch?.actorType === "controller") {
-      return {
-        kind: "controller",
-        id: dbMatch.controller.id,
-        role: "controller",
-        controller: dbMatch.controller,
-        authenticated: true,
-      };
-    }
+    const actor = actorFromDbMatch(store.authenticateToken(headerBearer, now));
+    if (actor) return actor;
     return { kind: "anonymous", authenticated: false, invalidToken: true };
+  }
+
+  if (allowQueryToken) {
+    const queryToken = extractQueryToken(req);
+    if (queryToken) {
+      // OAuth 令牌绝不接受 URL 查询参数传递，防止落入反向代理或浏览器历史日志。
+      if (queryToken.startsWith("ah_oa_") || queryToken.startsWith("ah_or_")) {
+        return { kind: "anonymous", authenticated: false, invalidToken: true };
+      }
+      if (ownerToken && timingSafeEqualStr(queryToken, ownerToken)) {
+        return { kind: "owner", id: "owner", authenticated: true };
+      }
+      const actor = actorFromDbMatch(store.authenticateToken(queryToken, now));
+      if (actor) return actor;
+      return { kind: "anonymous", authenticated: false, invalidToken: true };
+    }
   }
 
   if (!ownerToken) {
@@ -122,7 +180,7 @@ export function resolveRequestActor(req, { ownerToken = "", store, approvalPriva
   }
 
   const cookies = parseCookies(req);
-  if (cookies[SESSION_COOKIE_NAME] && verifySessionCookieValue(cookies[SESSION_COOKIE_NAME], ownerToken, approvalPrivateKey)) {
+  if (cookies[SESSION_COOKIE_NAME] && verifySessionCookieValue(cookies[SESSION_COOKIE_NAME], ownerToken, approvalPrivateKey, now)) {
     return { kind: "owner", id: "owner", viaCookie: true, authenticated: true };
   }
 

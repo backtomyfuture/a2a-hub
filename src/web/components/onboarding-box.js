@@ -55,6 +55,7 @@ export function renderAgentOnboardingSection({
   const currentMeta = tabMeta(effectiveTab);
   const otherTabs = MCP_TABS.filter((t) => t.id !== preferredTab);
   const currentIsPreferred = effectiveTab === preferredTab;
+  const cleanMcpUrl = isMcp ? String(mcpOnboarding?.mcp_url || "").trim() : "";
 
   return `
     ${
@@ -77,6 +78,18 @@ export function renderAgentOnboardingSection({
     ${
       isMcp
         ? `<div class="card stack-sm" style="padding:${compact ? "10px" : "12px"};background:var(--bg)">
+            ${
+              cleanMcpUrl
+                ? `<div class="stack-sm" style="padding-bottom:8px;border-bottom:1px solid var(--border)">
+                    <div class="row-between" style="gap:8px">
+                      <span style="font-weight:600;font-size:12px">推荐：支持登录授权（OAuth）的客户端直接填此地址</span>
+                      <button type="button" class="btn btn-sm btn-secondary" data-onboarding-copy-mcp-url>复制干净地址</button>
+                    </div>
+                    <div class="code-box" style="max-height:70px">${escapeHtml(cleanMcpUrl)}</div>
+                    <div class="muted" style="font-size:12px">支持 Grok / Cursor / Claude 等，填完点连接即可网页点选绑定，不用把密码写进网址或配置。</div>
+                  </div>`
+                : ""
+            }
             <div class="row-between">
               <span style="font-weight:600;font-size:12px">步骤 1：在客户端添加 MCP 服务${currentIsPreferred ? ` · 推荐接法：${escapeHtml(preferredMeta.label)}` : ` · 当前：${escapeHtml(currentMeta.label)}`}</span>
               <button type="button" class="btn btn-sm btn-secondary" data-onboarding-copy-mcp>复制 MCP 配置</button>
@@ -120,6 +133,7 @@ export function bindAgentOnboardingEvents(container, {
   const effectiveTab = MCP_TABS.some((t) => t.id === mcpTab) ? mcpTab : preferredTab;
   const mcpCfgText = isMcp ? getMcpConfigSnippet(mcpOnboarding, effectiveTab) : "";
   const activePrompt = isMcp ? mcpOnboarding.mcp_prompt : promptText;
+  const cleanMcpUrl = isMcp ? String(mcpOnboarding?.mcp_url || "").trim() : "";
 
   container.querySelectorAll("[data-onboarding-connect]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -130,6 +144,9 @@ export function bindAgentOnboardingEvents(container, {
     btn.addEventListener("click", () => {
       onChange?.({ connectMode, mcpTab: btn.getAttribute("data-onboarding-mcp-tab") || preferredTab });
     });
+  });
+  container.querySelector("[data-onboarding-copy-mcp-url]")?.addEventListener("click", () => {
+    copyText(cleanMcpUrl, "已复制 MCP 地址");
   });
   container.querySelector("[data-onboarding-copy-mcp]")?.addEventListener("click", () => {
     copyText(mcpCfgText, "已复制 MCP 挂载配置");

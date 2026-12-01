@@ -38,6 +38,7 @@ export function renderAgentDrawer(root, refreshFn) {
 
   const tasks = (store.state?.tasks || []).filter((t) => t.to_agent_id === agent.id).slice(0, 8);
   const isDeviceWorker = agent.kind === "device-worker";
+  const oauthGrants = !isDeviceWorker && Array.isArray(agent.oauth_grants) ? agent.oauth_grants : [];
   const parentDev = isDeviceWorker
     ? (store.state?.devices || []).find((d) => d.id === agent.device_id)
     : null;
@@ -174,6 +175,26 @@ export function renderAgentDrawer(root, refreshFn) {
           </div>
           <div class="muted mono">当前密码前缀：${escapeHtml(agent.token_prefix || "无")}</div>
           <div id="drawer-onboarding-box" class="stack-sm hidden" style="margin-top:10px"></div>
+          <div class="section-header" style="margin-top:16px">
+            <h3 style="margin:0;font-size:14px">已授权的 MCP 连接</h3>
+          </div>
+          ${
+            oauthGrants.length
+              ? `<div class="stack-sm">${oauthGrants
+                  .map(
+                    (g) => `
+                  <div class="row-between card" style="padding:10px 12px;background:var(--bg)">
+                    <div style="min-width:0">
+                      <div class="truncate" style="font-weight:550">${escapeHtml(g.client_name || g.client_id)}</div>
+                      <div class="muted" style="font-size:11px">授权于 ${escapeHtml(formatRelativeTime(g.created_at))}${g.last_used_at ? ` · 最近活跃 ${escapeHtml(formatRelativeTime(g.last_used_at))}` : ""}</div>
+                    </div>
+                    <button type="button" class="btn btn-ghost btn-sm" data-revoke-agent-oauth="${escapeHtml(g.id)}">断开连接</button>
+                  </div>
+                `
+                  )
+                  .join("")}</div>`
+              : `<div class="muted" style="font-size:12px">暂无通过 OAuth 授权的连接。在支持登录授权的客户端填入中台 MCP 地址后，可直接在网页绑定此助手。</div>`
+          }
         `
             : ""
         }
@@ -336,7 +357,7 @@ export function renderAgentDrawer(root, refreshFn) {
   });
 
   root.querySelector("#drawer-rotate-token")?.addEventListener("click", async () => {
-    if (!confirm("重新生成 Token 会立即使旧 Token 失效，确定继续？")) return;
+    if (!confirm("重新生成 Token 会立即使旧 Token 及已授权的 OAuth 连接同时失效，确定继续？")) return;
     try {
       const r = await api.rotateAgentToken(agent.id);
       drawerConnectMode = r.mcp_onboarding?.preferred_connect || "http";
@@ -347,6 +368,21 @@ export function renderAgentDrawer(root, refreshFn) {
     } catch (err) {
       showToast(err.message, true);
     }
+  });
+
+  root.querySelectorAll("[data-revoke-agent-oauth]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const grantId = btn.getAttribute("data-revoke-agent-oauth") || "";
+      if (!grantId) return;
+      try {
+        await api.revokeAgentOAuthGrant(agent.id, grantId);
+        showToast("已断开该 MCP 连接");
+        await refreshFn();
+        renderAgentDrawer(root, refreshFn);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
   });
 
   root.querySelectorAll("[data-jump-thread]").forEach((el) => {

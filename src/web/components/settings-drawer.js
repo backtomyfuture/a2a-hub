@@ -26,6 +26,9 @@ function renderMcpOutletSection(state) {
   const sessions = loadedControllers?.sessions || [];
   const issued = latestIssued;
   const issuedCfg = issued?.mcp_onboarding || {};
+  const authHint = state?.auth_required
+    ? "支持登录授权的客户端（如 Grok、Cursor、Claude）直接粘贴上面这个地址并点「连接 / Authenticate」，在弹出的中台页面选好身份即可，无需手填密码。不支持自动登录的客户端再从下方手动签发凭证。"
+    : "当前未设置登录口令，外部客户端可直接粘贴上方地址连接；如需对外网开放并开启网页授权登录，请先设置机主口令。";
   return `
         <section class="card" style="background:var(--bg);margin-bottom:16px">
           <h3 class="section-title" style="font-size:14px;margin-bottom:6px">允许外部助手指挥中台</h3>
@@ -34,10 +37,11 @@ function renderMcpOutletSection(state) {
             <span>接入地址</span>
             <div class="code-box" style="max-height:70px">${escapeHtml(mcpUrl || "（打开设置后自动显示）")}</div>
           </div>
-          <div class="row-between" style="margin:8px 0 12px">
+          <div class="row-between" style="margin:8px 0 6px">
             <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-mcp-url">复制地址</button>
             <span class="muted" style="font-size:12px">令牌不要写进网址；旧客户端如需 <span class="mono">?token=</span>，签发后再单独复制备用地址。</span>
           </div>
+          <p class="muted" style="margin:0 0 12px;font-size:12px">${escapeHtml(authHint)}</p>
           <form id="controller-issue-form" class="stack-md" style="margin-bottom:12px">
             <label class="field">
               <span>给这个助手起个名字</span>
@@ -74,22 +78,26 @@ function renderMcpOutletSection(state) {
           <h4 style="margin:0 0 6px;font-size:13px">已签发凭证</h4>
           ${
             creds.length
-              ? `<ul class="stack-sm" style="list-style:none;padding:0;margin:0 0 12px">${creds.map((cred) => `
+              ? `<ul class="stack-sm" style="list-style:none;padding:0;margin:0 0 12px">${creds.map((cred) => {
+                  const canRotate = cred.has_token !== undefined ? Boolean(cred.has_token) : !cred.via_oauth;
+                  const prefixText = cred.token_prefix || (cred.via_oauth ? "网页授权连接" : "");
+                  return `
                   <li class="stack-sm" style="padding:8px 0;border-bottom:1px solid var(--border)">
                     <div class="row-between">
-                      <span>${escapeHtml(cred.name)} ${cred.revoked ? `<span class="pill">已撤销</span>` : ""}</span>
-                      <span class="muted mono" style="font-size:12px">${escapeHtml(cred.token_prefix || "")}</span>
+                      <span>${escapeHtml(cred.name)}${cred.via_oauth ? ` <span class="pill pill-primary">OAuth</span>` : ""}${cred.revoked ? ` <span class="pill">已撤销</span>` : ""}</span>
+                      <span class="muted ${cred.token_prefix ? "mono" : ""}" style="font-size:12px">${escapeHtml(prefixText)}</span>
                     </div>
                     <div class="muted" style="font-size:12px">签发于 ${escapeHtml(formatRelativeTime(cred.created_at))}</div>
                     ${
                       cred.revoked
                         ? ""
                         : `<div class="row-between" style="justify-content:flex-end;gap:8px">
-                            <button type="button" class="btn btn-secondary btn-sm" data-rotate-controller="${escapeHtml(cred.id)}">轮换 Token</button>
+                            ${canRotate ? `<button type="button" class="btn btn-secondary btn-sm" data-rotate-controller="${escapeHtml(cred.id)}">轮换 Token</button>` : ""}
                             <button type="button" class="btn btn-ghost btn-sm" data-revoke-controller="${escapeHtml(cred.id)}">撤销</button>
                           </div>`
                     }
-                  </li>`).join("")}</ul>`
+                  </li>`;
+                }).join("")}</ul>`
               : `<p class="muted" style="margin:0 0 12px;font-size:12px">还没有控制端凭证。签发后即可接入，不必先创建一个总管。</p>`
           }
         </section>

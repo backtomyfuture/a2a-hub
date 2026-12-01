@@ -17,6 +17,8 @@ import {
   serializeController,
   serializeDevice,
   serializeMessage,
+  serializeOAuthClient,
+  serializeOAuthGrant,
   serializePlaybook,
   serializeSchedule,
   serializeTask,
@@ -227,9 +229,63 @@ export class HubStore {
 
   // ---- Auth Lookup & Touch ----
 
-  authenticateToken(rawToken) {
+  authenticateOAuthAccessToken(rawToken, now = Date.now()) {
+    const token = String(rawToken || "").trim();
+    if (!token || !token.startsWith("ah_oa_")) {
+      return { ok: false, error: "invalid_token" };
+    }
+    const digest = hashToken(token);
+    const row = this.db.prepare("SELECT * FROM oauth_grants WHERE access_token_hash = ? LIMIT 1").get(digest);
+    if (!row || row.revoked_at !== null) {
+      return { ok: false, error: "invalid_token" };
+    }
+    if (row.access_token_expires_at === null || Number(row.access_token_expires_at) <= now) {
+      return { ok: false, error: "invalid_token" };
+    }
+    if (row.actor_kind === "agent") {
+      const agent = this.getAgent(row.actor_id);
+      if (!agent || agent.kind === "device-worker") {
+        return { ok: false, error: "invalid_token" };
+      }
+      this.touchOAuthGrantUsed(row.id, now, 60_000);
+      this.touchOAuthClientUsed(row.client_id, now, 60_000);
+      return {
+        ok: true,
+        actorType: "agent",
+        agent,
+        viaOAuth: true,
+        oauthGrantId: row.id,
+        oauthClientId: row.client_id,
+      };
+    }
+    if (row.actor_kind === "controller") {
+      const controller = this.getController(row.actor_id);
+      if (!controller || controller.revoked) {
+        return { ok: false, error: "invalid_token" };
+      }
+      this.touchOAuthGrantUsed(row.id, now, 60_000);
+      this.touchOAuthClientUsed(row.client_id, now, 60_000);
+      return {
+        ok: true,
+        actorType: "controller",
+        controller,
+        viaOAuth: true,
+        oauthGrantId: row.id,
+        oauthClientId: row.client_id,
+      };
+    }
+    return { ok: false, error: "invalid_token" };
+  }
+
+  authenticateToken(rawToken, now = Date.now()) {
     const token = String(rawToken || "").trim();
     if (!token) return null;
+    if (token.startsWith("ah_oa_")) {
+      const oa = this.authenticateOAuthAccessToken(token, now);
+      if (!oa.ok) return null;
+      const { ok: _ok, ...rest } = oa;
+      return rest;
+    }
     const digest = hashToken(token);
     const dev = this.db.prepare("SELECT * FROM devices WHERE token_hash = ? LIMIT 1").get(digest);
     if (dev) {
@@ -274,7 +330,7 @@ export class HubStore {
     return this.db.prepare("SELECT * FROM controllers ORDER BY created_at DESC").all().map((row) => serializeController(row));
   }
 
-  createController({ name, id } = {}) {
+  createController({ name, id, issueToken = true } = {}) {
     return this.transaction(() => {
       const trimmed = String(name || "").trim() || "控制端 · 刚刚创建";
       const safeName = trimmed.slice(0, 80);
@@ -298,6 +354,13 @@ export class HubStore {
         throw err;
       }
       const now = Date.now();
+      if (issueToken === false) {
+        this.db.prepare(`
+          INSERT INTO controllers (id, name, token_hash, token_prefix, revoked_at, created_at, updated_at)
+          VALUES (?, ?, NULL, '', NULL, ?, ?)
+        `).run(controllerId, safeName, sqlInt(now), sqlInt(now));
+        return { controller: this.getController(controllerId) };
+      }
       const plainToken = generateToken("ah_ctl_");
       this.db.prepare(`
         INSERT INTO controllers (id, name, token_hash, token_prefix, revoked_at, created_at, updated_at)
@@ -308,20 +371,29 @@ export class HubStore {
   }
 
   rotateControllerToken(id) {
-    const existing = this.getController(id);
-    if (!existing) return null;
-    if (existing.revoked) {
-      const err = new Error("已撤销的凭证不能轮换，请签发一张新的");
-      err.statusCode = 409;
-      err.code = "controller_revoked";
-      throw err;
-    }
-    const now = Date.now();
-    const plainToken = generateToken("ah_ctl_");
-    this.db.prepare(
-      "UPDATE controllers SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?"
-    ).run(hashToken(plainToken), tokenPrefix(plainToken), sqlInt(now), existing.id);
-    return { controller: this.getController(existing.id), token: plainToken };
+    return this.transaction(() => {
+      const existing = this.getController(id);
+      if (!existing) return null;
+      if (existing.revoked) {
+        const err = new Error("已撤销的凭证不能轮换，请签发一张新的");
+        err.statusCode = 409;
+        err.code = "controller_revoked";
+        throw err;
+      }
+      if (!existing.has_token) {
+        const err = new Error("OAuth 连接的控制端不支持轮换手动 Token，如需断开请直接撤销");
+        err.statusCode = 409;
+        err.code = "oauth_controller_no_rotate";
+        throw err;
+      }
+      const now = Date.now();
+      const plainToken = generateToken("ah_ctl_");
+      this.db.prepare(
+        "UPDATE controllers SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?"
+      ).run(hashToken(plainToken), tokenPrefix(plainToken), sqlInt(now), existing.id);
+      this.revokeOAuthGrantsByActor("controller", existing.id, now);
+      return { controller: this.getController(existing.id), token: plainToken };
+    });
   }
 
   revokeController(id) {
@@ -333,9 +405,42 @@ export class HubStore {
       this.db.prepare(
         "UPDATE controllers SET token_hash = NULL, revoked_at = ?, updated_at = ? WHERE id = ?"
       ).run(sqlInt(now), sqlInt(now), existing.id);
+      this.revokeOAuthGrantsByActor("controller", existing.id, now);
       this.db.prepare("DELETE FROM schedules WHERE agent_id = ?").run(existing.id);
       const seq = this.nextSeq();
       this.emitChange({ type: "schedule.deleted", seq, agentId: existing.id });
+      return this.getController(existing.id);
+    });
+  }
+
+  // 查找同一 OAuth client_id 下仍活跃的 OAuth-only 控制端，避免重复授权刷出多余控制端行。
+  findActiveOAuthControllerByClientId(clientId) {
+    const cid = String(clientId || "").trim();
+    if (!cid) return null;
+    const row = this.db.prepare(`
+      SELECT c.*
+      FROM controllers c
+      INNER JOIN oauth_grants g
+        ON g.actor_kind = 'controller' AND g.actor_id = c.id
+      WHERE g.client_id = ?
+        AND c.revoked_at IS NULL
+        AND c.token_hash IS NULL
+      ORDER BY c.updated_at DESC, c.created_at DESC
+      LIMIT 1
+    `).get(cid);
+    return serializeController(row);
+  }
+
+  renameController(id, name) {
+    return this.transaction(() => {
+      const existing = this.getController(id);
+      if (!existing || existing.revoked) return null;
+      const trimmed = String(name || "").trim().slice(0, 80);
+      if (!trimmed || trimmed === existing.name) return existing;
+      const now = Date.now();
+      this.db.prepare(
+        "UPDATE controllers SET name = ?, updated_at = ? WHERE id = ?"
+      ).run(trimmed, sqlInt(now), existing.id);
       return this.getController(existing.id);
     });
   }
@@ -700,6 +805,8 @@ export class HubStore {
       const now = Date.now();
       this.db.prepare("UPDATE agents SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?")
         .run(hashToken(plainToken), tokenPrefix(plainToken), now, String(id));
+      // 轮换 Agent 密钥时同步吊销该 Agent 下所有 OAuth 授权，避免旧客户端继续潜行调用。
+      this.revokeOAuthGrantsByActor("agent", String(id), now);
       return { agent: this.getAgent(id), token: plainToken };
     });
   }
@@ -708,6 +815,7 @@ export class HubStore {
     return this.transaction(() => {
       const existing = this.db.prepare("SELECT device_id FROM agents WHERE id = ?").get(String(id));
       if (!existing) return false;
+      this.revokeOAuthGrantsByActor("agent", String(id));
       this.db.prepare("DELETE FROM schedules WHERE agent_id = ?").run(String(id));
       this.db.prepare("DELETE FROM agents WHERE id = ?").run(String(id));
       const seq = this.nextSeq();
@@ -1649,6 +1757,309 @@ export class HubStore {
 
   deleteWorkflowRunsByContext(contextId) {
     const res = this.db.prepare("DELETE FROM workflow_runs WHERE context_id = ?").run(String(contextId));
+    return Number(res.changes || 0);
+  }
+
+  // ---- OAuth 2.1 客户端与授权连接 ----
+
+  createOAuthClient({
+    clientId = randomId("oac"),
+    clientName = "",
+    redirectUris = [],
+    grantTypes = ["authorization_code", "refresh_token"],
+    tokenEndpointAuthMethod = "none",
+    now = Date.now(),
+  } = {}) {
+    return this.transaction(() => {
+      const id = String(clientId || "").trim() || randomId("oac");
+      const ts = sqlInt(now, Date.now());
+      this.db.prepare(`
+        INSERT INTO oauth_clients (
+          client_id, client_name, redirect_uris_json, grant_types_json,
+          token_endpoint_auth_method, created_at, last_used_at
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL)
+      `).run(
+        id,
+        sqlStr(String(clientName || "").trim().slice(0, 120)),
+        JSON.stringify(Array.isArray(redirectUris) ? redirectUris : []),
+        JSON.stringify(Array.isArray(grantTypes) ? grantTypes : ["authorization_code", "refresh_token"]),
+        sqlStr(tokenEndpointAuthMethod || "none"),
+        ts
+      );
+      return this.getOAuthClient(id);
+    });
+  }
+
+  getOAuthClient(clientId) {
+    if (!clientId) return null;
+    const row = this.db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").get(String(clientId));
+    return serializeOAuthClient(row);
+  }
+
+  countOAuthClients() {
+    const row = this.db.prepare("SELECT COUNT(*) AS cnt FROM oauth_clients").get();
+    return Number(row?.cnt || 0);
+  }
+
+  touchOAuthClientUsed(clientId, ts = Date.now(), minIntervalMs = 60_000) {
+    const id = String(clientId || "").trim();
+    if (!id) return;
+    const row = this.db.prepare("SELECT last_used_at FROM oauth_clients WHERE client_id = ?").get(id);
+    if (!row) return;
+    if (row.last_used_at && ts - Number(row.last_used_at) < minIntervalMs) return;
+    this.db.prepare("UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?").run(sqlInt(ts), id);
+  }
+
+  pruneUnusedOAuthClients(maxAgeMs = 24 * 3600 * 1000, now = Date.now()) {
+    const ts = sqlInt(now, Date.now());
+    const cutoff = ts - Math.max(Number(maxAgeMs || 0), 1000);
+    // 仅当客户端不再关联任何未撤销且未过期的活跃授权时才回收，防止历史撤销记录永久占用 200 名额。
+    const res = this.db.prepare(`
+      DELETE FROM oauth_clients
+      WHERE COALESCE(last_used_at, created_at) < ?
+        AND NOT EXISTS (
+          SELECT 1 FROM oauth_grants g
+          WHERE g.client_id = oauth_clients.client_id
+            AND g.revoked_at IS NULL
+            AND (g.refresh_token_expires_at IS NULL OR g.refresh_token_expires_at > ?)
+        )
+    `).run(cutoff, ts);
+    return Number(res.changes || 0);
+  }
+
+  _formatOAuthGrantInternal(row) {
+    if (!row) return null;
+    return {
+      ...serializeOAuthGrant(row),
+      access_token_hash: row.access_token_hash ?? null,
+      refresh_token_hash: row.refresh_token_hash ?? null,
+      prev_refresh_token_hash: row.prev_refresh_token_hash ?? null,
+      prev_grace_until: row.prev_grace_until !== null && row.prev_grace_until !== undefined ? Number(row.prev_grace_until) : null,
+    };
+  }
+
+  createOAuthGrant({
+    id = randomId("oag"),
+    clientId,
+    clientName = "",
+    actorKind,
+    actorId,
+    scope = "mcp",
+    accessTokenHash,
+    accessTokenExpiresAt,
+    refreshTokenHash,
+    refreshTokenExpiresAt,
+    now = Date.now(),
+  } = {}) {
+    if (actorKind !== "agent" && actorKind !== "controller") {
+      const err = new Error(`禁止为 ${actorKind} 签发 OAuth 授权`);
+      err.statusCode = 403;
+      err.code = "forbidden_actor_kind";
+      throw err;
+    }
+    return this.transaction(() => {
+      const cid = String(clientId || "").trim();
+      const client = this.getOAuthClient(cid);
+      if (!client) {
+        const err = new Error("OAuth 客户端不存在");
+        err.statusCode = 400;
+        err.code = "invalid_client";
+        throw err;
+      }
+      const aid = String(actorId || "").trim();
+      if (actorKind === "agent") {
+        const ag = this.getAgent(aid);
+        if (!ag || ag.kind === "device-worker") {
+          const err = new Error("目标 Agent 不存在或不允许 OAuth 绑定");
+          err.statusCode = 403;
+          err.code = "forbidden_actor";
+          throw err;
+        }
+      } else {
+        const ctl = this.getController(aid);
+        if (!ctl || ctl.revoked) {
+          const err = new Error("目标控制端不存在或已撤销");
+          err.statusCode = 403;
+          err.code = "forbidden_actor";
+          throw err;
+        }
+      }
+      const ts = sqlInt(now, Date.now());
+      const grantId = String(id || "").trim() || randomId("oag");
+      this.db.prepare(`
+        INSERT INTO oauth_grants (
+          id, client_id, client_name, actor_kind, actor_id, scope,
+          access_token_hash, access_token_expires_at,
+          refresh_token_hash, refresh_token_expires_at,
+          prev_refresh_token_hash, prev_grace_until, revoked_at,
+          created_at, updated_at, last_used_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)
+      `).run(
+        grantId,
+        cid,
+        sqlStr(String(clientName || client.client_name || "").trim().slice(0, 120)),
+        actorKind,
+        aid,
+        sqlStr(String(scope || "mcp").trim() || "mcp"),
+        sqlStr(accessTokenHash),
+        sqlInt(accessTokenExpiresAt, ts),
+        sqlStr(refreshTokenHash),
+        sqlInt(refreshTokenExpiresAt, ts),
+        ts,
+        ts,
+        ts
+      );
+      this.db.prepare("UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?").run(ts, cid);
+      return this.getOAuthGrant(grantId);
+    });
+  }
+
+  getOAuthGrant(grantId) {
+    if (!grantId) return null;
+    const row = this.db.prepare("SELECT * FROM oauth_grants WHERE id = ?").get(String(grantId));
+    return serializeOAuthGrant(row);
+  }
+
+  listOAuthGrants({ actorKind = "", actorId = "", includeRevoked = false } = {}) {
+    const clauses = [];
+    const args = [];
+    if (actorKind) {
+      clauses.push("actor_kind = ?");
+      args.push(String(actorKind));
+    }
+    if (actorId) {
+      clauses.push("actor_id = ?");
+      args.push(String(actorId));
+    }
+    if (!includeRevoked) {
+      clauses.push("revoked_at IS NULL");
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db.prepare(`SELECT * FROM oauth_grants ${where} ORDER BY created_at DESC`).all(...args);
+    return rows.map((row) => serializeOAuthGrant(row));
+  }
+
+  findOAuthGrantByAccessTokenHash(digest) {
+    if (!digest) return null;
+    const row = this.db.prepare("SELECT * FROM oauth_grants WHERE access_token_hash = ? LIMIT 1").get(String(digest));
+    return this._formatOAuthGrantInternal(row);
+  }
+
+  findOAuthGrantByRefreshTokenHash(digest) {
+    if (!digest) return null;
+    const row = this.db.prepare("SELECT * FROM oauth_grants WHERE refresh_token_hash = ? LIMIT 1").get(String(digest));
+    return this._formatOAuthGrantInternal(row);
+  }
+
+  findOAuthGrantByPrevRefreshTokenHash(digest) {
+    if (!digest) return null;
+    const row = this.db.prepare("SELECT * FROM oauth_grants WHERE prev_refresh_token_hash = ? LIMIT 1").get(String(digest));
+    return this._formatOAuthGrantInternal(row);
+  }
+
+  rotateOAuthGrantTokens(
+    grantId,
+    {
+      accessTokenHash,
+      accessTokenExpiresAt,
+      refreshTokenHash,
+      refreshTokenExpiresAt,
+      prevRefreshTokenHash,
+      prevGraceUntil,
+      expectedRefreshTokenHash = undefined,
+      now = Date.now(),
+    } = {}
+  ) {
+    return this.transaction(() => {
+      const existing = this.db.prepare("SELECT * FROM oauth_grants WHERE id = ?").get(String(grantId));
+      if (!existing || existing.revoked_at !== null) return null;
+      const ts = sqlInt(now, Date.now());
+      const hasExpected = expectedRefreshTokenHash !== undefined && expectedRefreshTokenHash !== null;
+      // 传入 expectedRefreshTokenHash 时在事务内执行 CAS，防止并发刷新互相覆盖。
+      const sql = hasExpected
+        ? `
+          UPDATE oauth_grants SET
+            access_token_hash = ?,
+            access_token_expires_at = ?,
+            refresh_token_hash = ?,
+            refresh_token_expires_at = ?,
+            prev_refresh_token_hash = ?,
+            prev_grace_until = ?,
+            updated_at = ?,
+            last_used_at = ?
+          WHERE id = ? AND revoked_at IS NULL AND refresh_token_hash = ?
+        `
+        : `
+          UPDATE oauth_grants SET
+            access_token_hash = ?,
+            access_token_expires_at = ?,
+            refresh_token_hash = ?,
+            refresh_token_expires_at = ?,
+            prev_refresh_token_hash = ?,
+            prev_grace_until = ?,
+            updated_at = ?,
+            last_used_at = ?
+          WHERE id = ? AND revoked_at IS NULL
+        `;
+      const params = [
+        sqlStr(accessTokenHash),
+        sqlInt(accessTokenExpiresAt, ts),
+        sqlStr(refreshTokenHash),
+        sqlInt(refreshTokenExpiresAt, ts),
+        sqlStr(prevRefreshTokenHash),
+        prevGraceUntil === null || prevGraceUntil === undefined ? null : sqlInt(prevGraceUntil, ts),
+        ts,
+        ts,
+        existing.id,
+      ];
+      if (hasExpected) params.push(sqlStr(expectedRefreshTokenHash));
+      const res = this.db.prepare(sql).run(...params);
+      if (Number(res?.changes || 0) !== 1) return null;
+      this.db.prepare("UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?").run(ts, existing.client_id);
+      return this.getOAuthGrant(existing.id);
+    });
+  }
+
+  touchOAuthGrantUsed(grantId, ts = Date.now(), minIntervalMs = 60_000) {
+    const id = String(grantId || "").trim();
+    if (!id) return;
+    const row = this.db.prepare("SELECT last_used_at FROM oauth_grants WHERE id = ?").get(id);
+    if (!row) return;
+    if (row.last_used_at && ts - Number(row.last_used_at) < minIntervalMs) return;
+    this.db.prepare("UPDATE oauth_grants SET last_used_at = ? WHERE id = ?").run(sqlInt(ts), id);
+  }
+
+  revokeOAuthGrant(grantId, now = Date.now()) {
+    return this.transaction(() => {
+      const existing = this.db.prepare("SELECT * FROM oauth_grants WHERE id = ?").get(String(grantId));
+      if (!existing) return null;
+      const ts = sqlInt(now, Date.now());
+      this.db.prepare(`
+        UPDATE oauth_grants SET
+          revoked_at = COALESCE(revoked_at, ?),
+          updated_at = ?,
+          access_token_hash = NULL,
+          refresh_token_hash = NULL,
+          prev_refresh_token_hash = NULL,
+          prev_grace_until = NULL
+        WHERE id = ?
+      `).run(ts, ts, existing.id);
+      return this.getOAuthGrant(existing.id);
+    });
+  }
+
+  revokeOAuthGrantsByActor(actorKind, actorId, now = Date.now()) {
+    const ts = sqlInt(now, Date.now());
+    const res = this.db.prepare(`
+      UPDATE oauth_grants SET
+        revoked_at = COALESCE(revoked_at, ?),
+        updated_at = ?,
+        access_token_hash = NULL,
+        refresh_token_hash = NULL,
+        prev_refresh_token_hash = NULL,
+        prev_grace_until = NULL
+      WHERE actor_kind = ? AND actor_id = ? AND revoked_at IS NULL
+    `).run(ts, ts, String(actorKind), String(actorId));
     return Number(res.changes || 0);
   }
 }

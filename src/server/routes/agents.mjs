@@ -1,6 +1,7 @@
 // 平台模板、Agent 注册与名片、接入引导、收件箱与水位拉取。
 
 import { loadWorkersJson, sanitizeSlug, saveWorkersJson } from "../../core/config.mjs";
+import { serializeOAuthGrantSummary } from "../../store/db.mjs";
 import {
   buildAgentMcpOnboarding,
   buildAgentOnboardingPrompt,
@@ -146,7 +147,14 @@ export async function handleAgentRoutes(ctx) {
       if (!requireSelfOrOwner(res, actor, agentId, "无权查看该 Agent 详情")) return true;
       const ag = store.getAgent(agentId);
       if (!ag) return sendError(res, 404, "Agent 不存在", "not_found");
-      return sendJson(res, 200, { ok: true, agent: ag });
+      const oauthGrants =
+        actor.kind === "owner" && ag.kind !== "device-worker" && typeof store.listOAuthGrants === "function"
+          ? store.listOAuthGrants({ actorKind: "agent", actorId: ag.id }).map(serializeOAuthGrantSummary)
+          : undefined;
+      return sendJson(res, 200, {
+        ok: true,
+        agent: oauthGrants ? { ...ag, oauth_grants: oauthGrants } : ag,
+      });
     }
     if (method === "PATCH") {
       if (!requireOwner(res, actor)) return true;
@@ -185,6 +193,7 @@ export async function handleAgentRoutes(ctx) {
       const existing = store.getAgent(agentId);
       const ok = store.deleteAgent(agentId);
       if (!ok) return sendError(res, 404, "Agent 不存在", "not_found");
+      ctx.oauthService?.clearGraceCacheForActor?.("agent", agentId);
       if (hubDeviceId && existing?.kind === "device-worker" && existing.device_id === hubDeviceId) {
         const workers = loadWorkersJson(configDir).filter((w) => w && w.key !== existing.worker_key);
         saveWorkersJson(configDir, workers);
@@ -193,11 +202,28 @@ export async function handleAgentRoutes(ctx) {
     }
   }
 
+  m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/oauth-grants\/([A-Za-z0-9._-]+)(?:\/revoke)?$/.exec(pathname);
+  if (m && ((method === "POST" && pathname.endsWith("/revoke")) || (method === "DELETE" && !pathname.endsWith("/revoke")))) {
+    if (!requireOwner(res, actor)) return true;
+    const [, agentId, grantId] = m;
+    const ag = store.getAgent(agentId);
+    if (!ag) return sendError(res, 404, "Agent 不存在", "not_found");
+    const grant = store.getOAuthGrant(grantId);
+    if (!grant || grant.actor_kind !== "agent" || grant.actor_id !== agentId) {
+      return sendError(res, 404, "OAuth 授权连接不存在", "not_found");
+    }
+    const revoked = ctx.oauthService
+      ? ctx.oauthService.revokeGrantById(grantId)
+      : store.revokeOAuthGrant(grantId);
+    return sendJson(res, 200, { ok: true, grant: revoked });
+  }
+
   m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/rotate-token$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
     const rotated = store.rotateAgentToken(m[1]);
     if (!rotated) return sendError(res, 404, "Agent 不存在", "not_found");
+    ctx.oauthService?.clearGraceCacheForActor?.("agent", m[1]);
     const tpl = findTemplate(configDir, rotated.agent.platform);
     const onboarding_prompt = buildAgentOnboardingPrompt({
       hubUrl: getHubUrl(),

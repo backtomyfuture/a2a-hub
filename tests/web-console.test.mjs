@@ -1972,3 +1972,341 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   renderSchedulesView(schEl, async () => {});
   assert.ok(/name="triggerable"/.test(schEl.innerHTML), "外部打卡表单应保留手动触发开关");
 });
+
+test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授权管理、设置抽屉 OAuth 徽章与干净 MCP 地址", async () => {
+  const { api } = await import("../src/web/api.js");
+  const { setState, store } = await import("../src/web/state.js");
+  const { actorDisplayName, buildControllerMap } = await import("../src/web/utils.js");
+  const { renderHomeView } = await import("../src/web/views/home.js");
+  const { renderThreadsView } = await import("../src/web/views/threads.js");
+  const { renderAgentDrawer } = await import("../src/web/components/agent-drawer.js");
+  const { renderSettingsDrawer, resetSettingsCache } = await import("../src/web/components/settings-drawer.js");
+  const { renderAgentOnboardingSection, bindAgentOnboardingEvents } = await import("../src/web/components/onboarding-box.js");
+
+  const now = Date.now();
+
+  // 1) actorDisplayName + buildControllerMap 在 utils / home / threads（详情与搜索）显示控制端可读名称
+  const agents = [{ id: "w1", name: "编码助手", kind: "agent", role: "worker", enabled: true, online: true }];
+  const controllers = [
+    { id: "ctl_cursor_1", name: "我的 Cursor", revoked: false },
+    { id: "ctl_claude_2", name: "书房的 Claude Code", revoked: false },
+  ];
+  const agentMap = new Map(agents.map((a) => [a.id, a]));
+  const controllerMap = buildControllerMap({ controllers });
+  assert.equal(actorDisplayName("ctl_cursor_1", agentMap, controllerMap), "我的 Cursor");
+  assert.equal(actorDisplayName("ctl_unknown", agentMap, controllerMap), "ctl_unknown");
+  assert.equal(actorDisplayName("ctl_cursor_1", agentMap), "ctl_cursor_1", "兼容旧版 2 参数调用");
+
+  setState({
+    homeTaskFilter: "running",
+    threadFilter: "all",
+    threadSearch: "Cursor",
+    threadPage: 1,
+    selectedThreadId: "ctx_ctl_1",
+    selectedThreadDetail: {
+      context_id: "ctx_ctl_1",
+      title: "检查线上日志",
+      from_node: "ctl_cursor_1",
+      agents: ["w1"],
+      updated_at: now,
+      tasks: [
+        {
+          id: "tsk_ctl_1",
+          context_id: "ctx_ctl_1",
+          from_node: "ctl_cursor_1",
+          to_agent_id: "w1",
+          title: "检查线上日志",
+          state: "working",
+          messages: [
+            { id: "m_ctl_1", from_node: "ctl_cursor_1", kind: "dispatch", body: "请检查日志", created_at: now - 1000 },
+          ],
+          attachments: [],
+        },
+      ],
+    },
+    state: {
+      hub_url: "https://hub.example.test",
+      auth_required: true,
+      agents,
+      devices: [],
+      controllers,
+      pending_actions: [],
+      pending_confirms: [],
+      schedules: [],
+      playbooks: [],
+      tasks: [
+        {
+          id: "tsk_ctl_1",
+          context_id: "ctx_ctl_1",
+          from_node: "ctl_cursor_1",
+          to_agent_id: "w1",
+          title: "检查线上日志",
+          state: "working",
+          created_at: now - 2000,
+          updated_at: now,
+        },
+      ],
+      threads: [
+        {
+          context_id: "ctx_ctl_1",
+          title: "检查线上日志",
+          from_node: "ctl_cursor_1",
+          agents: ["w1"],
+          states: { working: 1 },
+          task_count: 1,
+          pending_action_count: 0,
+          updated_at: now,
+        },
+        {
+          context_id: "ctx_ctl_2",
+          title: "整理周报",
+          from_node: "ctl_claude_2",
+          agents: ["w1"],
+          states: { completed: 1 },
+          task_count: 1,
+          pending_action_count: 0,
+          updated_at: now - 5000,
+        },
+      ],
+    },
+  });
+
+  const homeEl = mockContainer();
+  renderHomeView(homeEl, async () => {});
+  assert.ok(homeEl.innerHTML.includes("我的 Cursor"), "首页任务动态应显示控制端可读名称");
+  assert.ok(!homeEl.innerHTML.includes("ctl_cursor_1"), "首页任务动态不应裸露 ctl_ ID");
+
+  const threadListEl = { innerHTML: "", querySelectorAll: () => [], scrollIntoView: () => {} };
+  const threadPagerEl = { innerHTML: "", querySelectorAll: () => [] };
+  const threadsEl = {
+    innerHTML: "",
+    querySelector(sel) {
+      if (sel === "#thread-list") return threadListEl;
+      if (sel === "#thread-pager") return threadPagerEl;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  renderThreadsView(threadsEl, async () => {});
+  assert.ok(threadsEl.innerHTML.includes("发起人：我的 Cursor"), "线程详情发起人应显示控制端可读名称");
+  assert.ok(threadsEl.innerHTML.includes("<strong>我的 Cursor</strong>"), "消息气泡应显示控制端可读名称");
+  assert.ok(!threadsEl.innerHTML.includes("ctl_cursor_1"), "线程详情不应裸露发起人 ctl_ ID");
+  assert.ok(threadListEl.innerHTML.includes("ctx_ctl_1"), "搜索 Cursor 应匹配到对应控制端发起的线程");
+  assert.ok(!threadListEl.innerHTML.includes("ctx_ctl_2"), "搜索 Cursor 不应命中其他控制端线程");
+
+  // 2) renderAgentDrawer：独立 Agent 展示 OAuth 授权连接并可一键断开，device-worker 不展示
+  const origDoc = globalThis.document;
+  const origConfirm = globalThis.confirm;
+  const origRevokeGrant = api.revokeAgentOAuthGrant;
+  const origGetSettings = api.getSettings;
+  const origListControllers = api.listControllers;
+
+  try {
+    globalThis.document = { getElementById: () => null };
+
+    const makeInteractiveRoot = () => {
+      let html = "";
+      const listeners = new Map();
+      const registerBtn = (key) => {
+        const el = {
+          getAttribute: (attr) => {
+            if (attr === "data-revoke-agent-oauth") return key;
+            return "";
+          },
+          addEventListener(type, fn) {
+            if (type === "click") listeners.set(key, fn);
+          },
+        };
+        return el;
+      };
+      return {
+        get innerHTML() { return html; },
+        set innerHTML(v) {
+          html = String(v ?? "");
+          listeners.clear();
+        },
+        querySelector: () => null,
+        querySelectorAll(sel) {
+          if (sel === "[data-revoke-agent-oauth]") {
+            return [...html.matchAll(/data-revoke-agent-oauth="([^"]+)"/g)].map((m) => registerBtn(m[1]));
+          }
+          return [];
+        },
+        async clickRevokeGrant(grantId) {
+          const fn = listeners.get(grantId);
+          assert.ok(fn, `应绑定 data-revoke-agent-oauth="${grantId}" 点击事件`);
+          await fn();
+        },
+      };
+    };
+
+    const standaloneAgent = {
+      id: "ag_cloud_1",
+      name: "云端写作助手",
+      kind: "cloud",
+      role: "worker",
+      transport: "poll",
+      enabled: true,
+      online: true,
+      token_prefix: "ah_ag_1234",
+      oauth_grants: [
+        { id: "gr_1", client_id: "cli_cursor", client_name: "Cursor MCP", created_at: now - 60_000, last_used_at: now - 5000 },
+      ],
+    };
+    const workerAgent = {
+      id: "mac--claude",
+      name: "Claude Code",
+      kind: "device-worker",
+      device_id: "mac",
+      role: "worker",
+      enabled: true,
+      online: true,
+      oauth_grants: [{ id: "gr_ignored", client_name: "ShouldNotShow", created_at: now }],
+    };
+
+    setState({
+      selectedAgentId: standaloneAgent.id,
+      state: { ...store.state, agents: [standaloneAgent, workerAgent] },
+    });
+
+    const revokeCalls = [];
+    let refreshCalls = 0;
+    api.revokeAgentOAuthGrant = async (agentId, grantId) => {
+      revokeCalls.push({ agentId, grantId });
+      return { ok: true };
+    };
+    const drawerRoot = makeInteractiveRoot();
+    renderAgentDrawer(drawerRoot, async () => {
+      refreshCalls += 1;
+    });
+    assert.ok(drawerRoot.innerHTML.includes("已授权的 MCP 连接"));
+    assert.ok(drawerRoot.innerHTML.includes("Cursor MCP"));
+    assert.ok(drawerRoot.innerHTML.includes('data-revoke-agent-oauth="gr_1"'));
+    assert.ok(drawerRoot.innerHTML.includes("断开连接"));
+
+    await drawerRoot.clickRevokeGrant("gr_1");
+    assert.deepEqual(revokeCalls, [{ agentId: "ag_cloud_1", grantId: "gr_1" }]);
+    assert.equal(refreshCalls, 1);
+
+    // 无活跃授权时展示轻提示
+    setState({
+      selectedAgentId: standaloneAgent.id,
+      state: { ...store.state, agents: [{ ...standaloneAgent, oauth_grants: [] }, workerAgent] },
+    });
+    renderAgentDrawer(drawerRoot, async () => {});
+    assert.ok(drawerRoot.innerHTML.includes("暂无通过 OAuth 授权的连接"));
+    assert.equal(drawerRoot.innerHTML.includes("data-revoke-agent-oauth"), false);
+
+    // device-worker 不展示 OAuth 区块
+    setState({ selectedAgentId: workerAgent.id });
+    renderAgentDrawer(drawerRoot, async () => {});
+    assert.equal(drawerRoot.innerHTML.includes("已授权的 MCP 连接"), false);
+    assert.equal(drawerRoot.innerHTML.includes("data-revoke-agent-oauth"), false);
+
+    // 3) renderSettingsDrawer：OAuth 控制端显示 OAuth 标识、隐藏轮换按钮、保留撤销；手动凭证保留轮换
+    resetSettingsCache();
+    api.getSettings = async () => ({
+      hub_url: "https://hub.example.test",
+      public_key: "ed25519_pub",
+      notifier: {},
+      approval: {},
+      feishu_app: {},
+    });
+    api.listControllers = async () => ({
+      mcp_url: "https://hub.example.test/api/v1/mcp",
+      sessions: [],
+      credentials: [
+        {
+          id: "ctl_oauth_1",
+          name: "我的 Grok",
+          via_oauth: true,
+          has_token: false,
+          token_prefix: "",
+          revoked: false,
+          created_at: now - 30_000,
+        },
+        {
+          id: "ctl_manual_1",
+          name: "书房的 Claude Code",
+          via_oauth: false,
+          has_token: true,
+          token_prefix: "ah_ctl_9999...",
+          revoked: false,
+          created_at: now - 60_000,
+        },
+      ],
+    });
+
+    setState({
+      showSettingsDrawer: true,
+      state: { ...store.state, auth_required: true, hub_url: "https://hub.example.test" },
+    });
+    const settingsRoot = mockContainer();
+    renderSettingsDrawer(settingsRoot);
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.ok(settingsRoot.innerHTML.includes("支持登录授权的客户端（如 Grok、Cursor、Claude）"));
+    const issuedSection = settingsRoot.innerHTML.slice(settingsRoot.innerHTML.indexOf("已签发凭证"));
+    const oauthItem = sliceBetween(issuedSection, "我的 Grok", "</li>");
+    const manualItem = sliceBetween(issuedSection, "书房的 Claude Code", "</li>");
+    assert.ok(oauthItem.includes('<span class="pill pill-primary">OAuth</span>'), "OAuth 控制端应展示 OAuth 标识");
+    assert.ok(oauthItem.includes("网页授权连接"), "无 token_prefix 的 OAuth 控制端应展示网页授权连接");
+    assert.ok(oauthItem.includes('data-revoke-controller="ctl_oauth_1"'), "OAuth 控制端应保留撤销按钮");
+    assert.equal(oauthItem.includes("data-rotate-controller"), false, "纯 OAuth 控制端不得展示轮换 Token 按钮");
+
+    assert.ok(manualItem.includes("ah_ctl_9999..."));
+    assert.ok(manualItem.includes('data-rotate-controller="ctl_manual_1"'), "手动签发控制端应保留轮换 Token 按钮");
+    assert.ok(manualItem.includes('data-revoke-controller="ctl_manual_1"'), "手动签发控制端应保留撤销按钮");
+    assert.equal(manualItem.includes("pill-primary"), false);
+
+    // 免密模式提示切换
+    setState({ state: { ...store.state, auth_required: false } });
+    renderSettingsDrawer(settingsRoot);
+    assert.ok(settingsRoot.innerHTML.includes("当前未设置登录口令"));
+  } finally {
+    setState({ showSettingsDrawer: false, selectedAgentId: null, threadSearch: "" });
+    resetSettingsCache();
+    globalThis.document = origDoc;
+    globalThis.confirm = origConfirm;
+    api.revokeAgentOAuthGrant = origRevokeGrant;
+    api.getSettings = origGetSettings;
+    api.listControllers = origListControllers;
+  }
+
+  // 4) renderAgentOnboardingSection：MCP 模式下展示无密钥干净 mcp_url 与复制按钮
+  const cleanMcpOnboarding = {
+    mcp_url: "https://hub.example.test/api/v1/mcp",
+    mcp_url_with_token: "https://hub.example.test/api/v1/mcp?token=secret_ag_tok",
+    mcp_prompt: "MCP 激活说明",
+    http_json: JSON.stringify({ mcpServers: { "a2a-hub": { url: "https://hub.example.test/api/v1/mcp?token=secret_ag_tok" } } }),
+    preferred_connect: "mcp",
+    platform: "generic",
+  };
+  const mcpHtml = renderAgentOnboardingSection({
+    promptText: "HTTP 接入说明",
+    mcpOnboarding: cleanMcpOnboarding,
+    connectMode: "mcp",
+    mcpTab: "http_json",
+    platform: "generic",
+  });
+  assert.ok(mcpHtml.includes('data-onboarding-copy-mcp-url'), "MCP 模式下应渲染复制干净地址按钮");
+  const oauthTipBlock = sliceBetween(mcpHtml, "推荐：支持登录授权（OAuth）的客户端直接填此地址", "步骤 1：在客户端添加 MCP 服务");
+  assert.ok(oauthTipBlock.includes("https://hub.example.test/api/v1/mcp"), "OAuth 引导区块应展示干净 MCP 地址");
+  assert.equal(oauthTipBlock.includes("secret_ag_tok"), false, "OAuth 引导区块不得携带 ?token= 密钥");
+
+  // 验证点击绑定也不报错
+  const bound = bindAgentOnboardingEvents(
+    {
+      querySelectorAll: () => [],
+      querySelector: () => null,
+    },
+    {
+      promptText: "HTTP 接入说明",
+      mcpOnboarding: cleanMcpOnboarding,
+      connectMode: "mcp",
+      mcpTab: "http_json",
+      platform: "generic",
+    }
+  );
+  assert.equal(bound.activePrompt, "MCP 激活说明");
+});

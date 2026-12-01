@@ -1,6 +1,7 @@
 // 控制出口凭证：签发、列表、轮换、撤销，仅机主可管理。
 
 import { buildControllerMcpOnboarding } from "../../core/templates.mjs";
+import { serializeOAuthGrantSummary } from "../../store/db.mjs";
 import { readJsonBody, requireOwner, sendError, sendJson } from "./helpers.mjs";
 
 function mcpOnboardingFor(ctx, controller, token) {
@@ -16,7 +17,23 @@ export async function handleControllerRoutes(ctx) {
 
   if (method === "GET" && pathname === "/api/v1/admin/controllers") {
     if (!requireOwner(res, actor)) return true;
-    const credentials = store.listControllers();
+    const allCtlGrants = typeof store.listOAuthGrants === "function"
+      ? store.listOAuthGrants({ actorKind: "controller", includeRevoked: true })
+      : [];
+    const grantsByCtl = new Map();
+    for (const g of allCtlGrants) {
+      if (!grantsByCtl.has(g.actor_id)) grantsByCtl.set(g.actor_id, []);
+      grantsByCtl.get(g.actor_id).push(g);
+    }
+    const credentials = store.listControllers().map((cred) => {
+      const allGrants = grantsByCtl.get(cred.id) || [];
+      const activeGrants = allGrants.filter((g) => !g.revoked).map(serializeOAuthGrantSummary);
+      return {
+        ...cred,
+        via_oauth: !cred.has_token && allGrants.length > 0,
+        oauth_grants: activeGrants,
+      };
+    });
     const sessions = typeof controllerPresence?.list === "function" ? controllerPresence.list() : [];
     const namedSessions = sessions.map((session) => ({
       ...session,
@@ -57,6 +74,7 @@ export async function handleControllerRoutes(ctx) {
       const id = decodeURIComponent(m[1]);
       const rotated = store.rotateControllerToken(id);
       if (!rotated) return sendError(res, 404, "控制端凭证不存在", "not_found");
+      ctx.oauthService?.clearGraceCacheForActor?.("controller", id);
       controllerPresence?.endAll?.(id);
       return sendJson(res, 200, {
         ok: true,
@@ -76,6 +94,7 @@ export async function handleControllerRoutes(ctx) {
     const id = decodeURIComponent(m[1]);
     const revoked = store.revokeController(id);
     if (!revoked) return sendError(res, 404, "控制端凭证不存在", "not_found");
+    ctx.oauthService?.clearGraceCacheForActor?.("controller", id);
     controllerPresence?.endAll?.(id);
     return sendJson(res, 200, { ok: true, controller: revoked });
   }

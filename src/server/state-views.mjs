@@ -4,6 +4,7 @@ import { DAEMON_VERSION, loadWorkersJson } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { suggestAgentsForPlaybook } from "../core/playbooks.mjs";
 import { getAgentQueueDepthMap } from "../core/hub-health.mjs";
+import { serializeOAuthGrantSummary } from "../store/db.mjs";
 
 export function enrichStateSnapshot(deps, now = Date.now()) {
   const {
@@ -29,6 +30,15 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     };
   });
 
+  const activeAgentGrants = typeof store.listOAuthGrants === "function"
+    ? store.listOAuthGrants({ actorKind: "agent" })
+    : [];
+  const grantsByAgentId = new Map();
+  for (const g of activeAgentGrants) {
+    if (!grantsByAgentId.has(g.actor_id)) grantsByAgentId.set(g.actor_id, []);
+    grantsByAgentId.get(g.actor_id).push(serializeOAuthGrantSummary(g));
+  }
+
   const agents = agentsRaw.map((a) => {
     const dev = a.device_id ? devMap.get(a.device_id) : null;
     const isLocalWorker = Boolean(hubDeviceId && a.kind === "device-worker" && a.device_id === hubDeviceId);
@@ -37,6 +47,9 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       ...a,
       device_name: dev?.name || "",
       is_local_worker: isLocalWorker,
+      ...(a.kind !== "device-worker"
+        ? { oauth_grants: grantsByAgentId.get(a.id) || [] }
+        : {}),
       ...(localCfg
         ? {
             worker_config: {
@@ -52,6 +65,14 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       connected: a.kind === "device-worker" && a.device_id ? broker.isDeviceConnected(a.device_id) : broker.isAgentConnected(a.id),
     };
   });
+
+  const controllers = typeof store.listControllers === "function"
+    ? store.listControllers().map((c) => ({
+        id: c.id,
+        name: c.name,
+        revoked: Boolean(c.revoked),
+      }))
+    : [];
 
   const tasks = store.listTasks({ limit: 300, summaryOnly: true });
   const threads = taskService.listThreads({ limit: 200, includeTasks: false });
@@ -195,6 +216,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     notifier: notifier ? notifier.configuredChannels() : {},
     devices,
     agents,
+    controllers,
     tasks,
     threads,
     pending_actions: pendingActions,

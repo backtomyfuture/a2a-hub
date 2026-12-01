@@ -10,6 +10,7 @@ import {
   agentDisplayName,
   bindAttachmentPreview,
   bindMarkdownCopy,
+  buildControllerMap,
   escapeHtml,
   formatRelativeTime,
   renderAttachmentsBar,
@@ -99,7 +100,7 @@ function scheduleStatusDotClass(sch) {
   return "is-idle";
 }
 
-function renderConfirmCard(run, agentMap) {
+function renderConfirmCard(run, agentMap, controllerMap = null) {
   const isErr = run.status === "paused_error";
   const stepIdx = Number(run.current_step_index ?? 0);
   const steps = Array.isArray(run.steps) ? run.steps : [];
@@ -110,7 +111,7 @@ function renderConfirmCard(run, agentMap) {
   const previewParts = [];
   const allAtts = [];
   for (const stTask of stepTasks) {
-    const label = actorDisplayName(stTask.to_agent_id, agentMap);
+    const label = actorDisplayName(stTask.to_agent_id, agentMap, controllerMap);
     if (stTask.state === "completed") {
       const txt = stTask.receipt?.text || stTask.receipt?.summary || "";
       if (txt) previewParts.push(stepTasks.length > 1 ? `**${label}**：\n${txt}` : txt);
@@ -216,7 +217,7 @@ function taskTimeCell(t, now) {
   return { text: formatRelativeTime(t.updated_at), title: formatRelativeTime(t.updated_at) };
 }
 
-function renderTaskFeed(tasks, agentMap, emptyText) {
+function renderTaskFeed(tasks, agentMap, emptyText, controllerMap = null) {
   if (!tasks.length) {
     return `<div class="panel-empty board-empty">${uiIcon("check", 16)}<span>${escapeHtml(emptyText)}</span></div>`;
   }
@@ -231,7 +232,7 @@ function renderTaskFeed(tasks, agentMap, emptyText) {
           const excerpt = t.error_message ? String(t.error_message).replace(/\s+/g, " ").trim() : stripMarkdown(t.receipt?.summary || "");
           const canCancel = t.state === "working" || t.state === "submitted";
           const canHandleFail = isUnresolvedFailedTask(t);
-          const fromSuffix = t.from_node && t.from_node !== "owner" ? ` ← ${actorDisplayName(t.from_node, agentMap)}` : "";
+          const fromSuffix = t.from_node && t.from_node !== "owner" ? ` ← ${actorDisplayName(t.from_node, agentMap, controllerMap)}` : "";
           const attCount = Number.isFinite(Number(t.attachment_count))
             ? Number(t.attachment_count)
             : (t.attachments?.length || 0) + (t.receipt?.attachments?.length || 0);
@@ -411,6 +412,7 @@ export function renderHomeView(container, refreshFn) {
   const playbooks = s.playbooks || [];
   const schedules = s.schedules || [];
   const agentMap = new Map(agents.map((a) => [a.id, a]));
+  const controllerMap = buildControllerMap(s);
 
   const cutoff24h = Date.now() - 86_400_000;
   const totalPending = actions.length + confirms.length;
@@ -559,7 +561,7 @@ export function renderHomeView(container, refreshFn) {
               <h2 class="section-title">待我处理 <span class="section-count">${totalPending}</span></h2>
             </div>
             <div class="action-list">
-              ${confirms.map((run) => renderConfirmCard(run, agentMap)).join("")}
+              ${confirms.map((run) => renderConfirmCard(run, agentMap, controllerMap)).join("")}
               ${actions.map((t) => renderActionCard(t, agentMap)).join("")}
             </div>
           </section>`
@@ -608,7 +610,7 @@ export function renderHomeView(container, refreshFn) {
               <button type="button" class="btn btn-ghost btn-sm" id="home-goto-threads">全部记录 →</button>
             </div>
           </div>
-          ${renderTaskFeed(boardFilter.items.slice(0, BOARD_LIMIT), agentMap, boardFilter.empty)}
+          ${renderTaskFeed(boardFilter.items.slice(0, BOARD_LIMIT), agentMap, boardFilter.empty, controllerMap)}
           ${
             boardFilter.items.length > BOARD_LIMIT
               ? `<button type="button" class="board-more" id="home-board-more">还有 ${boardFilter.items.length - BOARD_LIMIT} 条，去任务记录查看 →</button>`
