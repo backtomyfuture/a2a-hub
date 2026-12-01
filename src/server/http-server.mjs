@@ -50,6 +50,12 @@ import {
   createLoopbackLoginIssuer,
 } from "./loopback-login.mjs";
 
+function isJsonRpcProtocolError(rpcRes) {
+  if (!rpcRes || typeof rpcRes !== "object" || Array.isArray(rpcRes)) return false;
+  const code = rpcRes.error?.code;
+  return code === -32700 || code === -32600 || code === -32601 || code === -32602;
+}
+
 export function startHubHttpServer({
   configDir,
   hubDeviceId = "",
@@ -246,7 +252,10 @@ export function startHubHttpServer({
             formatAgentsPublicList,
             signal: ac.signal,
           });
-          touchControllerPresence();
+          // 只对合法 MCP 请求续租；顶层 JSON-RPC 协议错误与 401 / 解析失败一样不续。
+          if (!isJsonRpcProtocolError(rpcRes)) {
+            touchControllerPresence();
+          }
         } finally {
           req.off("close", onAbort);
         }

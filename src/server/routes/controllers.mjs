@@ -54,8 +54,10 @@ export async function handleControllerRoutes(ctx) {
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
     try {
-      const rotated = store.rotateControllerToken(decodeURIComponent(m[1]));
+      const id = decodeURIComponent(m[1]);
+      const rotated = store.rotateControllerToken(id);
       if (!rotated) return sendError(res, 404, "控制端凭证不存在", "not_found");
+      controllerPresence?.endAll?.(id);
       return sendJson(res, 200, {
         ok: true,
         controller: rotated.controller,

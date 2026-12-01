@@ -9,7 +9,7 @@
 import crypto from "node:crypto";
 import { randomId } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
-import { actorCanReadTask, actorCanSeeTask, deviceOwnsAgent } from "../server/auth.mjs";
+import { actorCanReadTask, actorCanSeeTask, deviceOwnsAgent, isSelfIdentifiedSender } from "../server/auth.mjs";
 import { controlKeysIn } from "./config.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
 import { TERMINAL_STATES } from "./task-service.mjs";
@@ -51,7 +51,10 @@ export class WorkflowService {
     if (!from || from === "owner") return { kind: "owner", id: "owner" };
     // 按 Store 中登记的真实角色还原发起身份，避免非 Leader 发起方被误抬权限
     const ag = this.store.getAgent(from);
-    return { kind: "agent", id: from, role: ag?.role || "worker" };
+    if (ag) return { kind: "agent", id: from, role: ag.role || "worker" };
+    const controller = typeof this.store.getController === "function" ? this.store.getController(from) : null;
+    if (controller) return { kind: "controller", id: from, role: "controller" };
+    return { kind: "agent", id: from, role: "worker" };
   }
 
   _hasActiveWorkflowInContext(contextId, { excludeRunId = null } = {}) {
@@ -576,14 +579,14 @@ export class WorkflowService {
       const reqContextId = String(contextId || "").trim();
       if (reqContextId) {
         const existingTasks = this.store.listTasks({ context_id: reqContextId, limit: 200 });
-        if (actor?.kind === "agent" && existingTasks.length > 0) {
+        if (isSelfIdentifiedSender(actor) && existingTasks.length > 0) {
           const canSee = existingTasks.some((t) => actorCanSeeTask(actor, t, this.store));
           if (!canSee) {
             throw makeError("无权将协作流程挂载到他人记录 (context_id)", 403, "forbidden");
           }
         }
         const existingRuns = this.store.listWorkflowRunsByContext(reqContextId);
-        if (actor?.kind === "agent" && existingTasks.length === 0 && existingRuns.some((r) => r.from_node !== actor.id)) {
+        if (isSelfIdentifiedSender(actor) && existingTasks.length === 0 && existingRuns.some((r) => r.from_node !== actor.id)) {
           throw makeError("无权将协作流程挂载到他人记录 (context_id)", 403, "forbidden");
         }
         if (existingRuns.some((r) => ACTIVE_WORKFLOW_STATUSES.has(r.status))) {

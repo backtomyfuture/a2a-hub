@@ -7,6 +7,8 @@ import {
   actorCanControlTaskAsSender,
   actorCanOperateTaskAsWorker,
   actorCanReadTask,
+  isSelfIdentifiedSender,
+  resolveSenderFromNode,
 } from "../auth.mjs";
 import {
   readJsonBody,
@@ -33,11 +35,11 @@ export async function handleTaskRoutes(ctx) {
       summaryOnly: url.searchParams.get("summary") === "1",
       limit: Number(url.searchParams.get("limit") || 150),
     };
-    if (actor.kind === "agent") {
-      // 与 GET /api/v1/threads、actorCanReadTask 对齐：Leader 默认可读全局任务列表，
+    if (isSelfIdentifiedSender(actor)) {
+      // 与 GET /api/v1/threads、actorCanReadTask 对齐：Leader / 控制端默认可读全局任务列表，
       // scope=mine 时仍只看自己参与的任务。普通 Worker 始终只看自己参与的任务。
       const scope = String(url.searchParams.get("scope") || "all").trim().toLowerCase();
-      const leaderReadsAll = actor.role === "leader" && scope !== "mine";
+      const leaderReadsAll = (actor.kind === "controller" || actor.role === "leader") && scope !== "mine";
       if (!leaderReadsAll) filter.visible_to = actor.id;
     } else if (actor.kind === "device") {
       const devAgents = store.listAgents({ device_id: actor.id }).map((a) => a.id);
@@ -54,10 +56,7 @@ export async function handleTaskRoutes(ctx) {
     })) return true;
     const body = await readJsonBody(req);
     const requestedFrom = String(body.from_node || body.from || "").trim();
-    if (actor.kind === "agent" && requestedFrom && requestedFrom !== actor.id) {
-      return sendError(res, 403, `禁止伪造任务发起方 (${requestedFrom})`, "impersonation_forbidden");
-    }
-    const fromNode = actor.kind === "agent" ? actor.id : requestedFrom || "owner";
+    const fromNode = resolveSenderFromNode(actor, requestedFrom);
     const rawTo = body.to || body.to_agent_id || body.agent_id;
     const toList = [...new Set((Array.isArray(rawTo) ? rawTo : rawTo ? [rawTo] : []).map((x) => String(x || "").trim()).filter(Boolean))];
     const summarizeBy = String(body.summarize_by || "").trim();
@@ -115,6 +114,7 @@ export async function handleTaskRoutes(ctx) {
 
   if (method === "POST" && pathname === "/api/v1/tasks/claim") {
     if (actor.kind === "anonymous") return sendError(res, 401, "未认证", "unauthorized");
+    if (actor.kind === "controller") return sendError(res, 403, "控制端凭证不可认领工人任务", "forbidden");
     const body = await readJsonBody(req);
     let candidateIds = [];
     if (actor.kind === "agent") {
@@ -172,7 +172,7 @@ export async function handleTaskRoutes(ctx) {
     })) return true;
     if (!workflowService) return sendError(res, 500, "WorkflowService 未就绪", "no_workflow_service");
     const body = await readJsonBody(req);
-    const fromNode = actor.kind === "agent" ? actor.id : "owner";
+    const fromNode = resolveSenderFromNode(actor);
     const resRelay = workflowService.relayFromTask(m[1], {
       fromNode,
       to: body.to || body.to_agent_id || body.agent_id,
@@ -312,11 +312,11 @@ export async function handleTaskRoutes(ctx) {
 
   if (method === "GET" && pathname === "/api/v1/threads") {
     if (actor.kind === "device") return sendError(res, 403, "forbidden", "forbidden");
-    const leaderReadsAll = actor.kind === "owner" || (actor.kind === "agent" && actor.role === "leader");
+    const leaderReadsAll = actor.kind === "owner" || actor.kind === "controller" || (actor.kind === "agent" && actor.role === "leader");
     const threads = taskService.listThreads({
       limit: Number(url.searchParams.get("limit") || 60),
       agentId: url.searchParams.get("agent") || null,
-      visibleTo: leaderReadsAll ? null : actor.kind === "agent" ? actor.id : null,
+      visibleTo: leaderReadsAll ? null : isSelfIdentifiedSender(actor) ? actor.id : null,
     });
     return sendJson(res, 200, { ok: true, threads });
   }

@@ -125,6 +125,55 @@ test("store migration: legacy 9-column schedules table upgrades cleanly without 
   }
 });
 
+
+test("store migration: 去掉 schedules 对 agents 的外键时包事务并保留数据，结束后恢复 foreign_keys", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-sch-fk-"));
+  const dbPath = path.join(dir, "hub.db");
+  try {
+    const bootstrap = new HubStore(dbPath);
+    bootstrap.createAgent({ id: "grok-bot", kind: "cloud", name: "Grok Bot" });
+    bootstrap.close();
+
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec("PRAGMA foreign_keys = ON;");
+    rawDb.exec(`
+      DROP TABLE schedules;
+      CREATE TABLE schedules (
+        id TEXT NOT NULL,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        driver TEXT NOT NULL DEFAULT 'edge',
+        cron_expr TEXT NOT NULL DEFAULT '',
+        interval_min INTEGER NOT NULL DEFAULT 60,
+        timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+        summary TEXT NOT NULL DEFAULT '',
+        task_template_json TEXT NOT NULL DEFAULT '{}',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER,
+        updated_at INTEGER,
+        PRIMARY KEY (agent_id, id)
+      );
+      INSERT INTO schedules (id, agent_id, name, interval_min, summary, created_at, updated_at)
+      VALUES ('fk-job', 'grok-bot', '带外键的旧条目', 60, '留着', 1700000000000, 1700000000000);
+    `);
+    const fksBefore = rawDb.prepare("PRAGMA foreign_key_list(schedules)").all();
+    assert.ok(fksBefore.some((fk) => String(fk.table) === "agents"));
+    rawDb.close();
+
+    const store = new HubStore(dbPath);
+    const migrated = store.getSchedule("grok-bot", "fk-job");
+    assert.ok(migrated);
+    assert.equal(migrated.name, "带外键的旧条目");
+    const fksAfter = store.db.prepare("PRAGMA foreign_key_list(schedules)").all();
+    assert.equal(fksAfter.some((fk) => String(fk.table) === "agents"), false);
+    const fkPragma = store.db.prepare("PRAGMA foreign_keys").get();
+    assert.equal(Number(fkPragma.foreign_keys ?? Object.values(fkPragma)[0]), 1);
+    store.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // 守护红线（回归 Bug #1 & #2）：
 // 1) `ah schedule ok/fail/noop` 未传 --cron / --timezone 时严禁清空既有 cron_expr 或重置 timezone；
 // 2) `ah schedule run` 直接传递参数数组（不经 shell 破坏引号），且子进程被信号杀死（如 SIGKILL）必须判失败并返回非 0 退出码。

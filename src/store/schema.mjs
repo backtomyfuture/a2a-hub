@@ -320,15 +320,26 @@ export function applyScheduleMigrations(db) {
     const srcCols = new Set(
       db.prepare("PRAGMA table_info(schedules)").all().map((c) => String(c.name))
     );
+    // SQLite 12-step：foreign_keys 必须在事务外关闭/恢复；重建失败则 ROLLBACK，避免丢掉 schedules。
     db.exec("PRAGMA foreign_keys = OFF");
-    db.exec("DROP TABLE IF EXISTS schedules__rebuild");
-    db.exec(SCHEDULE_TABLE_SQL.replace("CREATE TABLE IF NOT EXISTS schedules", "CREATE TABLE schedules__rebuild"));
-    const destCols = db.prepare("PRAGMA table_info(schedules__rebuild)").all().map((c) => String(c.name));
-    const shared = destCols.filter((name) => srcCols.has(name));
-    db.exec(`INSERT INTO schedules__rebuild (${shared.join(", ")}) SELECT ${shared.join(", ")} FROM schedules`);
-    db.exec("DROP TABLE schedules");
-    db.exec("ALTER TABLE schedules__rebuild RENAME TO schedules");
-    db.exec("PRAGMA foreign_keys = ON");
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        db.exec("DROP TABLE IF EXISTS schedules__rebuild");
+        db.exec(SCHEDULE_TABLE_SQL.replace("CREATE TABLE IF NOT EXISTS schedules", "CREATE TABLE schedules__rebuild"));
+        const destCols = db.prepare("PRAGMA table_info(schedules__rebuild)").all().map((c) => String(c.name));
+        const shared = destCols.filter((name) => srcCols.has(name));
+        db.exec(`INSERT INTO schedules__rebuild (${shared.join(", ")}) SELECT ${shared.join(", ")} FROM schedules`);
+        db.exec("DROP TABLE schedules");
+        db.exec("ALTER TABLE schedules__rebuild RENAME TO schedules");
+        db.exec("COMMIT");
+      } catch (err) {
+        try { db.exec("ROLLBACK"); } catch {}
+        throw err;
+      }
+    } finally {
+      db.exec("PRAGMA foreign_keys = ON");
+    }
   }
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_schedules_driver_next ON schedules(driver, enabled, next_run_at)"

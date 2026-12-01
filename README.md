@@ -144,7 +144,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 支持 MCP 的客户端有两种接法，工具按角色过滤（见下表）：
 
-- **推荐（指挥中台）**：在 **「设置 → 允许外部助手指挥中台」** 签发 `ah_ctl_` 控制端凭证。Streamable HTTP 地址填 `https://<HUB_HOST>/api/v1/mcp`，请求头用 `Authorization: Bearer <CONTROLLER_TOKEN>`（也兼容 `?token=`，但令牌更容易进入日志，仅供不支持自定义头的旧客户端）。Claude Code：`claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp" --header "Authorization: Bearer <CONTROLLER_TOKEN>"`。本机 stdio：`ah mcp --hub <HUB_URL> --token <CONTROLLER_TOKEN>`。该地址只接受 JSON-RPC POST。`GET` 仅在 `Accept` 只要 `text/event-stream`（不含 `application/json`）时返回 `405`，避免 SSE 重连；`Accept` 含 `application/json`（含 `application/json, text/event-stream`）、纯 `application/json` 或空 `Accept` 时返回协议探测 JSON。`DELETE /api/v1/mcp` 会结束该控制端会话，使其从「当前控制端」列表消失。
+- **推荐（指挥中台）**：在 **「设置 → 允许外部助手指挥中台」** 签发 `ah_ctl_` 控制端凭证。Streamable HTTP 地址填 `https://<HUB_HOST>/api/v1/mcp`，请求头用 `Authorization: Bearer <CONTROLLER_TOKEN>`（也兼容 `?token=`，但令牌更容易进入日志，仅供不支持自定义头的旧客户端）。Claude Code：`claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp" --header "Authorization: Bearer <CONTROLLER_TOKEN>"`。本机 stdio：`ah mcp --hub <HUB_URL> --token <CONTROLLER_TOKEN>`（不要加 `--agent`，也不会读取本机旧的 `agentId`）。该地址只接受 JSON-RPC POST。`GET` 仅在 `Accept` 只要 `text/event-stream`（不含 `application/json`）时返回 `405`，避免 SSE 重连；`Accept` 含 `application/json`（含 `application/json, text/event-stream`）、纯 `application/json` 或空 `Accept` 时返回协议探测 JSON。`DELETE /api/v1/mcp` 会结束该控制端会话，使其从「当前控制端」列表消失。
 - **工人或常驻总管**：仍可使用该 Agent 自己的 `ah_ag_` Token；stdio 可加 `--agent <节点ID> [--role leader|worker]`。不要无参数裸跑 `ah mcp`（默认会读机主 Token，多个客户端会共用水位）。过渡期仍允许用机主 Token 连接 MCP，但不推荐。
 
 Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。

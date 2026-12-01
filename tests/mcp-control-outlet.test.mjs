@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
-import { HTTP_CONTROLLER_LEASE_MS } from "../src/core/controller-presence.mjs";
+import {
+  ControllerPresence,
+  HTTP_CONTROLLER_LEASE_MS,
+  MAX_SESSIONS_PER_CONTROLLER,
+} from "../src/core/controller-presence.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { buildHubBrief, HubHealthMonitor } from "../src/core/hub-health.mjs";
+import { runMcpStdioCommand } from "../src/core/mcp-server.mjs";
 import { agentsInOnlineCount } from "../src/web/utils.js";
 
 function callTool(client, id, name, arguments_) {
@@ -288,5 +295,262 @@ test("控制出口阶段 A：HTTP 3 分钟在场租约、DELETE 立即离场，�
     });
     const evs = mon.tick(Date.now());
     assert.equal(evs.some((e) => e.type === "agent.offline" && e.agentId === "muse"), true);
+  });
+});
+
+test("控制端 REST 锁定 from_node，scope=mine / 协作流越权与认领均守住", async () => {
+  await withHub(async ({ rt, owner }) => {
+    await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader" });
+    const created = await owner.post("/api/v1/admin/controllers", { name: "REST 控制端" });
+    const ctl = new GatewayClient(rt.url, { token: created.token });
+    const ctlId = created.controller.id;
+
+    await assert.rejects(
+      () => ctl.post("/api/v1/tasks", { to: "worker-1", title: "冒充", input_text: "x", from_node: "muse" }),
+      (err) => err.status === 403 && err.code === "impersonation_forbidden"
+    );
+    const dispatched = await ctl.post("/api/v1/tasks", { to: "worker-1", title: "自己的单", input_text: "请处理" });
+    assert.equal(dispatched.ok, true);
+    assert.equal(dispatched.tasks[0].from_node, ctlId);
+
+    const ownerTask = await owner.post("/api/v1/tasks", { to: "worker-1", title: "机主的单", input_text: "机主" });
+    const ownerTaskId = ownerTask.tasks[0].id;
+    const mine = await ctl.get("/api/v1/tasks?scope=mine");
+    const mineIds = (mine.tasks || []).map((t) => t.id);
+    assert.ok(mineIds.includes(dispatched.tasks[0].id));
+    assert.equal(mineIds.includes(ownerTaskId), false, "scope=mine 不应看到他人任务");
+
+    await assert.rejects(
+      () => ctl.post("/api/v1/tasks/claim", {}),
+      (err) => err.status === 403 && err.code === "forbidden"
+    );
+
+    const ownerWf = await owner.post("/api/v1/workflows/runs", {
+      title: "机主协作",
+      goal_text: "他人流程",
+      steps: [{ name: "一步", agents: ["worker-1"] }],
+    });
+    const ownerRunId = ownerWf.workflow_run?.id || ownerWf.run?.id;
+    assert.ok(ownerRunId);
+    const listedWf = await ctl.get("/api/v1/workflows/runs");
+    assert.equal((listedWf.runs || []).some((r) => r.id === ownerRunId), false);
+    await assert.rejects(
+      () => ctl.get(`/api/v1/workflows/runs/${ownerRunId}`),
+      (err) => err.status === 403 && err.code === "forbidden"
+    );
+
+    await assert.rejects(
+      () => ctl.post("/api/v1/workflows/runs", {
+        title: "冒充协作",
+        goal_text: "伪造",
+        from_node: "muse",
+        steps: [{ name: "一步", agents: ["worker-1"] }],
+      }),
+      (err) => err.status === 403 && err.code === "impersonation_forbidden"
+    );
+
+    const ownWf = await ctl.post("/api/v1/workflows/runs", {
+      title: "自己的协作",
+      goal_text: "两步推进",
+      steps: [
+        { name: "第一步", agents: ["worker-1"] },
+        { name: "第二步", agents: ["worker-1"] },
+      ],
+    });
+    assert.equal(ownWf.ok, true);
+    const ownRun = ownWf.workflow_run || ownWf.run;
+    assert.equal(ownRun.from_node, ctlId);
+    const firstTask = (ownWf.tasks || []).find((t) => t.to_agent_id === "worker-1");
+    assert.ok(firstTask);
+    await owner.post(`/api/v1/tasks/${firstTask.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${firstTask.id}/complete`, { summary: "第一步完成", text: "ok" });
+    const afterStep = await ctl.get(`/api/v1/workflows/runs/${ownRun.id}`);
+    assert.equal(afterStep.run.from_node, ctlId);
+    assert.ok((afterStep.tasks || []).length >= 2, "第二步应继续以控制端身份推进");
+    assert.ok((afterStep.tasks || []).every((t) => t.from_node === ctlId));
+
+    const cancelled = await ctl.post(`/api/v1/workflows/runs/${ownRun.id}/cancel`, { reason: "测完了" });
+    assert.equal(cancelled.ok, true);
+
+    const hijack = content(await callTool(ctl, 30, "a2a_start_workflow", {
+      goal_text: "挂他人线程",
+      context_id: ownerWf.workflow_run?.context_id || ownerWf.run?.context_id || ownerTask.tasks[0].context_id,
+      steps: [{ name: "一步", agents: ["worker-1"] }],
+    }));
+    assert.equal(hijack.ok, false);
+    assert.equal(hijack.error, "forbidden");
+  });
+});
+
+test("控制端可给自己的 edge 条目打卡，且不会误触助手在线", async () => {
+  await withHub(async ({ rt, owner }) => {
+    const created = await owner.post("/api/v1/admin/controllers", { name: "打卡控制端" });
+    const ctl = new GatewayClient(rt.url, { token: created.token });
+    const ctlId = created.controller.id;
+    const beforeWorker = rt.store.getAgent("worker-1").last_seen_at;
+
+    const createdEdge = content(await callTool(ctl, 1, "a2a_create_schedule", {
+      agent_id: ctlId,
+      schedule_id: "evening-check",
+      name: "晚间检查",
+      driver: "edge",
+      every: "30m",
+    }));
+    assert.equal(createdEdge.ok, true, JSON.stringify(createdEdge));
+
+    const shortPath = await ctl.post("/api/v1/schedules/evening-check/runs", {
+      outcome: "completed",
+      summary: "已检查",
+    });
+    assert.equal(shortPath.ok, true);
+    assert.equal(shortPath.outcome, "completed");
+
+    const longPath = await ctl.post(`/api/v1/agents/${encodeURIComponent(ctlId)}/schedules/evening-check/runs?full=1`, {
+      outcome: "completed",
+      summary: "再打一次",
+    });
+    assert.equal(longPath.ok, true);
+    assert.equal(longPath.outcome, "completed");
+
+    assert.equal(rt.store.getAgent(ctlId), null);
+    assert.equal(rt.store.getAgent("worker-1").last_seen_at, beforeWorker);
+    const view = rt.schedules.listWithStatus(ctlId);
+    const row = view.find((s) => s.id === "evening-check");
+    assert.ok(row);
+    assert.equal(row.agent_name, "打卡控制端");
+    assert.equal(row.agent_kind, "controller");
+  });
+});
+
+test("轮换 Token 清旧会话；协议错误不续租；stdio 忽略旧 agentId 并在 SIGTERM 离场", async () => {
+  await withHub(async ({ rt, owner, dir }) => {
+    const created = await owner.post("/api/v1/admin/controllers", { name: "会话收口" });
+    const ctl = new GatewayClient(rt.url, { token: created.token });
+
+    await ctl.post("/api/v1/mcp", { id: 1, method: "initialize" });
+    let listed = await owner.get("/api/v1/admin/controllers");
+    assert.equal(listed.sessions.some((s) => s.controller_id === created.controller.id), false, "缺 jsonrpc 的协议错误不应登记在场");
+
+    await ctl.post("/api/v1/mcp", { jsonrpc: "2.0", id: 2, method: "no-such-method" });
+    listed = await owner.get("/api/v1/admin/controllers");
+    assert.equal(listed.sessions.some((s) => s.controller_id === created.controller.id), false, "未知方法不应登记在场");
+
+    await callTool(ctl, 3, "a2a_hub_status", {});
+    listed = await owner.get("/api/v1/admin/controllers");
+    assert.ok(listed.sessions.some((s) => s.controller_id === created.controller.id));
+
+    const rotated = await owner.post(`/api/v1/admin/controllers/${encodeURIComponent(created.controller.id)}/rotate`, {});
+    assert.equal(rotated.ok, true);
+    listed = await owner.get("/api/v1/admin/controllers");
+    assert.equal(listed.sessions.some((s) => s.controller_id === created.controller.id), false, "轮换后应清掉旧会话");
+
+    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ agentId: "worker-1", hubUrl: rt.url }));
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const outLines = [];
+    stdout.on("data", (chunk) => {
+      for (const line of chunk.toString("utf8").split("\n")) {
+        if (line.trim()) outLines.push(JSON.parse(line));
+      }
+    });
+    const signals = new EventEmitter();
+    const stdioDone = runMcpStdioCommand(
+      ["--hub", rt.url, "--token", rotated.token],
+      {
+        configDir: dir,
+        stdin,
+        stdout,
+        env: { AH_AGENT: "worker-1", AH_AGENT_ID: "worker-1" },
+        signals,
+      }
+    );
+    stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 10, method: "initialize" }) + "\n");
+    const waitUntil = Date.now() + 5_000;
+    while (outLines.length === 0 && Date.now() < waitUntil) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    listed = await owner.get("/api/v1/admin/controllers");
+    assert.ok(listed.sessions.some((s) => s.controller_id === created.controller.id && s.transport === "stdio"));
+    assert.equal(outLines[0]?.error, undefined, JSON.stringify(outLines[0]));
+    assert.equal(outLines[0]?.result?.serverInfo?.name, "a2a-hub");
+
+    signals.emit("SIGTERM");
+    const code = await stdioDone;
+    assert.equal(code, 0);
+    listed = await owner.get("/api/v1/admin/controllers");
+    assert.equal(listed.sessions.some((s) => s.controller_id === created.controller.id), false, "SIGTERM 后应立即离场");
+
+    await assert.rejects(
+      () => runMcpStdioCommand(
+        ["--hub", rt.url, "--token", rotated.token, "--agent", "worker-1"],
+        { configDir: dir, stdin: new PassThrough(), stdout: new PassThrough(), env: {}, signals: new EventEmitter() }
+      ),
+      (err) => /不需要 --agent/.test(err.message)
+    );
+  });
+});
+
+test("ControllerPresence.touch 先 prune 并限制会话数量", () => {
+  let now = 1_000;
+  const presence = new ControllerPresence({ now: () => now });
+  presence.touch({ controllerId: "c1", sessionId: "old", transport: "http" });
+  now += HTTP_CONTROLLER_LEASE_MS + 1;
+  presence.touch({ controllerId: "c1", sessionId: "fresh", transport: "http" });
+  const afterPrune = presence.list();
+  assert.equal(afterPrune.length, 1);
+  assert.equal(afterPrune[0].session_id, "fresh");
+
+  for (let i = 0; i < MAX_SESSIONS_PER_CONTROLLER + 8; i++) {
+    presence.touch({ controllerId: "c1", sessionId: `s${i}`, transport: "http" });
+  }
+  const mine = presence.list().filter((s) => s.controller_id === "c1");
+  assert.equal(mine.length, MAX_SESSIONS_PER_CONTROLLER);
+});
+
+test("删除设备会清掉所属助手的定时条目；助手/电脑 id 不可与控制端冲突；撤销控制端会发出变更", async () => {
+  await withHub(async ({ rt }) => {
+    const created = rt.store.createController({ name: "冲突探针", id: "ctl-conflict" });
+    assert.throws(
+      () => rt.store.createAgent({ id: "ctl-conflict", name: "撞车助手", role: "worker" }),
+      (err) => err.statusCode === 409 && err.code === "id_conflict"
+    );
+    assert.throws(
+      () => rt.store.upsertDevice({ id: "ctl-conflict", name: "撞车电脑" }),
+      (err) => err.statusCode === 409 && err.code === "id_conflict"
+    );
+
+    rt.store.upsertDevice({ id: "pc-1", name: "测试电脑", issueToken: true });
+    rt.store.createAgent({
+      id: "pc-1--w1",
+      kind: "device-worker",
+      device_id: "pc-1",
+      worker_key: "w1",
+      name: "本机工人",
+      issueToken: false,
+    });
+    rt.schedules.upsertForAgent("pc-1--w1", "job", { name: "设备条目", driver: "edge", every: "1h" });
+    assert.ok(rt.store.getSchedule("pc-1--w1", "job"));
+    assert.equal(rt.store.deleteDevice("pc-1"), true);
+    assert.equal(rt.store.getAgent("pc-1--w1"), null);
+    assert.equal(rt.store.getSchedule("pc-1--w1", "job"), null);
+
+    const { controller } = created;
+    rt.schedules.upsertForAgent(controller.id, "ctl-job", { name: "控制端条目", driver: "edge", every: "1h" });
+    const seqBefore = rt.store.currentSeq();
+    const events = [];
+    const prevHook = rt.store.changeHook;
+    rt.store.setChangeHook((ev) => {
+      events.push(ev);
+      if (typeof prevHook === "function") prevHook(ev);
+    });
+    try {
+      const revoked = rt.store.revokeController(controller.id);
+      assert.equal(revoked.revoked, true);
+      assert.equal(rt.store.getSchedule(controller.id, "ctl-job"), null);
+      assert.ok(rt.store.currentSeq() > seqBefore);
+      assert.ok(events.some((ev) => ev.type === "schedule.deleted" && ev.agentId === controller.id));
+    } finally {
+      rt.store.setChangeHook(prevHook);
+    }
   });
 });

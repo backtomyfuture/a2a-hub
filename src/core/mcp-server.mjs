@@ -101,7 +101,7 @@ export function resolveMcpActorContext(actor, store, { requestedAgentId = "", re
 // 本机 Stdio MCP 入口（`ah mcp`）：通过标准输入输出接收 JSON-RPC 2.0，携带本地或环境变量凭据转发给 Hub `/api/v1/mcp`。
 export async function runMcpStdioCommand(
   args = [],
-  { configDir, stdin = process.stdin, stdout = process.stdout, env = process.env } = {}
+  { configDir, stdin = process.stdin, stdout = process.stdout, env = process.env, signals = process } = {}
 ) {
   const flags = parseSimpleFlags(args);
   const cfg = loadConfigJson(configDir);
@@ -125,7 +125,14 @@ export async function runMcpStdioCommand(
       ""
   ).trim();
 
-  const agentId = String(flags.agent || env.AH_AGENT || env.AH_AGENT_ID || cfg.agentId || "").trim();
+  const isControllerToken = token.startsWith("ah_ctl_");
+  const explicitAgent = String(flags.agent || "").trim();
+  if (isControllerToken && explicitAgent) {
+    throw new Error("控制端凭证不需要 --agent；请去掉该参数后重试，以免把旧的助手身份带进请求头。");
+  }
+  const agentId = isControllerToken
+    ? ""
+    : String(flags.agent || env.AH_AGENT || env.AH_AGENT_ID || cfg.agentId || "").trim();
   const role = String(flags.role || env.AH_ROLE || "").trim();
 
   const client = new GatewayClient(hubUrl, {
@@ -150,51 +157,75 @@ export async function runMcpStdioCommand(
     stdout.write(JSON.stringify(obj) + "\n");
   };
 
-  for await (const rawLine of rl) {
-    const line = String(rawLine || "").trim();
-    if (!line) continue;
-
-    let parsed;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      writeLine({
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error" },
-      });
-      continue;
+  const sessionAc = new AbortController();
+  let departPromise = null;
+  const departOnce = (timeoutMs) => {
+    if (!departPromise) {
+      departPromise = client.del("/api/v1/mcp", { headers: extraHeaders, timeoutMs }).catch(() => {});
     }
+    return departPromise;
+  };
 
-    const isNotification =
-      !Array.isArray(parsed) &&
-      (parsed.id === undefined || parsed.id === null) &&
-      String(parsed.method || "").startsWith("notifications/");
-
-    try {
-      const resp = await client.post("/api/v1/mcp", parsed, {
-        headers: extraHeaders,
-        timeoutMs: 45_000,
-      });
-      if (!isNotification && resp && typeof resp === "object" && (resp.jsonrpc === "2.0" || Array.isArray(resp))) {
-        writeLine(resp);
-      }
-    } catch (err) {
-      if (isNotification) continue;
-      writeLine({
-        jsonrpc: "2.0",
-        id: parsed?.id ?? null,
-        error: {
-          code: err?.status === 401 || err?.status === 403 ? -32001 : -32603,
-          message: err?.message || "Hub MCP 请求失败",
-        },
-      });
-    }
-  }
+  const onSignal = () => {
+    if (sessionAc.signal.aborted) return;
+    sessionAc.abort();
+    void departOnce(1_500).finally(() => {
+      try { rl.close(); } catch {}
+    });
+  };
+  signals?.on?.("SIGINT", onSignal);
+  signals?.on?.("SIGTERM", onSignal);
 
   try {
-    await client.del("/api/v1/mcp", { headers: extraHeaders, timeoutMs: 5_000 });
-  } catch {}
+    for await (const rawLine of rl) {
+      if (sessionAc.signal.aborted) break;
+      const line = String(rawLine || "").trim();
+      if (!line) continue;
+
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        writeLine({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error" },
+        });
+        continue;
+      }
+
+      const isNotification =
+        !Array.isArray(parsed) &&
+        (parsed.id === undefined || parsed.id === null) &&
+        String(parsed.method || "").startsWith("notifications/");
+
+      try {
+        const resp = await client.post("/api/v1/mcp", parsed, {
+          headers: extraHeaders,
+          timeoutMs: 45_000,
+          signal: sessionAc.signal,
+        });
+        if (!isNotification && resp && typeof resp === "object" && (resp.jsonrpc === "2.0" || Array.isArray(resp))) {
+          writeLine(resp);
+        }
+      } catch (err) {
+        if (sessionAc.signal.aborted) break;
+        if (isNotification) continue;
+        writeLine({
+          jsonrpc: "2.0",
+          id: parsed?.id ?? null,
+          error: {
+            code: err?.status === 401 || err?.status === 403 ? -32001 : -32603,
+            message: err?.message || "Hub MCP 请求失败",
+          },
+        });
+      }
+    }
+  } finally {
+    signals?.off?.("SIGINT", onSignal);
+    signals?.off?.("SIGTERM", onSignal);
+    await departOnce(5_000);
+  }
 
   return 0;
 }

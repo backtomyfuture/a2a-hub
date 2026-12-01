@@ -152,6 +152,28 @@ export function isLeaderLikeActor(actor) {
   return actor.kind === "agent" && actor.role === "leader";
 }
 
+// Agent 与控制端必须以自身 id 行事，不能改写发起方。device 虽也是非机主，但没有派单身份。
+export function isSelfIdentifiedSender(actor) {
+  return actor?.kind === "agent" || actor?.kind === "controller";
+}
+
+// 解析派单 / 协作流的发起方。
+// agent / controller 锁定为 actor.id；若请求带了不同的 from_node 则抛 403。
+// owner 仍是 requestedFrom || "owner"。
+export function resolveSenderFromNode(actor, requestedFrom = "") {
+  const requested = String(requestedFrom || "").trim();
+  if (isSelfIdentifiedSender(actor)) {
+    if (requested && requested !== actor.id) {
+      const err = new Error(`禁止伪造任务发起方 (${requested})`);
+      err.statusCode = 403;
+      err.code = "impersonation_forbidden";
+      throw err;
+    }
+    return actor.id;
+  }
+  return requested || "owner";
+}
+
 export function actorCanSeeTask(actor, task, store) {
   if (!task) return false;
   if (actor.kind === "owner") return true;

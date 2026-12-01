@@ -275,34 +275,36 @@ export class HubStore {
   }
 
   createController({ name, id } = {}) {
-    const trimmed = String(name || "").trim() || "控制端 · 刚刚创建";
-    const safeName = trimmed.slice(0, 80);
-    const controllerId = String(id || "").trim() || randomId("ctl");
-    if (controllerId === "owner" || !/^[A-Za-z0-9_-]{1,64}$/.test(controllerId)) {
-      const err = new Error("控制端凭证 id 不合法");
-      err.statusCode = 400;
-      err.code = "invalid_id";
-      throw err;
-    }
-    if (this.getController(controllerId)) {
-      const err = new Error("控制端凭证 id 已存在");
-      err.statusCode = 409;
-      err.code = "already_exists";
-      throw err;
-    }
-    if (this.getAgent(controllerId) || this.getDevice(controllerId)) {
-      const err = new Error("控制端凭证 id 与已有助手或电脑冲突");
-      err.statusCode = 409;
-      err.code = "id_conflict";
-      throw err;
-    }
-    const now = Date.now();
-    const plainToken = generateToken("ah_ctl_");
-    this.db.prepare(`
-      INSERT INTO controllers (id, name, token_hash, token_prefix, revoked_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, NULL, ?, ?)
-    `).run(controllerId, safeName, hashToken(plainToken), tokenPrefix(plainToken), sqlInt(now), sqlInt(now));
-    return { controller: this.getController(controllerId), token: plainToken };
+    return this.transaction(() => {
+      const trimmed = String(name || "").trim() || "控制端 · 刚刚创建";
+      const safeName = trimmed.slice(0, 80);
+      const controllerId = String(id || "").trim() || randomId("ctl");
+      if (controllerId === "owner" || !/^[A-Za-z0-9_-]{1,64}$/.test(controllerId)) {
+        const err = new Error("控制端凭证 id 不合法");
+        err.statusCode = 400;
+        err.code = "invalid_id";
+        throw err;
+      }
+      if (this.getController(controllerId)) {
+        const err = new Error("控制端凭证 id 已存在");
+        err.statusCode = 409;
+        err.code = "already_exists";
+        throw err;
+      }
+      if (this.getAgent(controllerId) || this.getDevice(controllerId)) {
+        const err = new Error("控制端凭证 id 与已有助手或电脑冲突");
+        err.statusCode = 409;
+        err.code = "id_conflict";
+        throw err;
+      }
+      const now = Date.now();
+      const plainToken = generateToken("ah_ctl_");
+      this.db.prepare(`
+        INSERT INTO controllers (id, name, token_hash, token_prefix, revoked_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, NULL, ?, ?)
+      `).run(controllerId, safeName, hashToken(plainToken), tokenPrefix(plainToken), sqlInt(now), sqlInt(now));
+      return { controller: this.getController(controllerId), token: plainToken };
+    });
   }
 
   rotateControllerToken(id) {
@@ -323,15 +325,19 @@ export class HubStore {
   }
 
   revokeController(id) {
-    const existing = this.getController(id);
-    if (!existing) return null;
-    if (existing.revoked) return existing;
-    const now = Date.now();
-    this.db.prepare(
-      "UPDATE controllers SET token_hash = NULL, revoked_at = ?, updated_at = ? WHERE id = ?"
-    ).run(sqlInt(now), sqlInt(now), existing.id);
-    this.db.prepare("DELETE FROM schedules WHERE agent_id = ?").run(existing.id);
-    return this.getController(existing.id);
+    return this.transaction(() => {
+      const existing = this.getController(id);
+      if (!existing) return null;
+      if (existing.revoked) return existing;
+      const now = Date.now();
+      this.db.prepare(
+        "UPDATE controllers SET token_hash = NULL, revoked_at = ?, updated_at = ? WHERE id = ?"
+      ).run(sqlInt(now), sqlInt(now), existing.id);
+      this.db.prepare("DELETE FROM schedules WHERE agent_id = ?").run(existing.id);
+      const seq = this.nextSeq();
+      this.emitChange({ type: "schedule.deleted", seq, agentId: existing.id });
+      return this.getController(existing.id);
+    });
   }
 
   resolveActorName(actorId) {
@@ -352,6 +358,12 @@ export class HubStore {
       const now = Date.now();
       const id = String(input.id).trim();
       const existing = this.db.prepare("SELECT * FROM devices WHERE id = ?").get(id);
+      if (!existing && this.getController(id)) {
+        const err = new Error(`电脑 id 与已有控制端冲突: ${id}`);
+        err.statusCode = 409;
+        err.code = "id_conflict";
+        throw err;
+      }
       let plainToken = null;
       let tokenHash = existing?.token_hash ?? null;
       let tPrefix = existing?.token_prefix ?? "";
@@ -467,7 +479,11 @@ export class HubStore {
 
   deleteDevice(id) {
     return this.transaction(() => {
-      const res = this.db.prepare("DELETE FROM devices WHERE id = ?").run(String(id));
+      const deviceId = String(id);
+      this.db.prepare(
+        "DELETE FROM schedules WHERE agent_id IN (SELECT id FROM agents WHERE device_id = ?)"
+      ).run(deviceId);
+      const res = this.db.prepare("DELETE FROM devices WHERE id = ?").run(deviceId);
       if (res.changes > 0) {
         const seq = this.nextSeq();
         this.emitChange({ type: "device.deleted", seq, deviceId: String(id) });
@@ -487,6 +503,12 @@ export class HubStore {
       if (existing) {
         const err = new Error(`Agent 已存在: ${id}`);
         err.statusCode = 409;
+        throw err;
+      }
+      if (this.getController(id)) {
+        const err = new Error(`助手 id 与已有控制端冲突: ${id}`);
+        err.statusCode = 409;
+        err.code = "id_conflict";
         throw err;
       }
       let plainToken = null;

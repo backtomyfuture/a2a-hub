@@ -241,7 +241,8 @@ export function requireLeaderAccess(res, actor, { deviceMessage, leaderMessage }
 }
 
 export function requireSelfOrOwner(res, actor, agentId, message) {
-  if (actor.kind !== "owner" && (actor.kind !== "agent" || actor.id !== agentId)) {
+  const isSelf = (actor.kind === "agent" || actor.kind === "controller") && actor.id === agentId;
+  if (actor.kind !== "owner" && !isSelf) {
     sendError(res, 403, message, "forbidden");
     return false;
   }

@@ -4,6 +4,8 @@
 
 export const HTTP_CONTROLLER_LEASE_MS = 3 * 60_000;
 export const STDIO_CONTROLLER_STALE_MS = 15 * 60_000;
+export const MAX_CONTROLLER_SESSIONS = 256;
+export const MAX_SESSIONS_PER_CONTROLLER = 16;
 
 function defaultNow() {
   return Date.now();
@@ -43,6 +45,7 @@ export class ControllerPresence {
     const kind = String(transport || "http").trim().toLowerCase() === "stdio" ? "stdio" : "http";
     const key = this._sessionKey(id, sessionId, kind);
     const ts = this.now();
+    this.prune(ts);
     const prev = this._sessions.get(key);
     const record = {
       key,
@@ -54,6 +57,19 @@ export class ControllerPresence {
       started_at: prev?.started_at || ts,
       last_active_at: ts,
     };
+    if (!prev) {
+      const mine = [...this._sessions.values()]
+        .filter((row) => row.controller_id === id)
+        .sort((a, b) => Number(a.last_active_at || 0) - Number(b.last_active_at || 0));
+      if (mine.length >= MAX_SESSIONS_PER_CONTROLLER) {
+        this._sessions.delete(mine[0].key);
+      }
+      if (this._sessions.size >= MAX_CONTROLLER_SESSIONS) {
+        const oldest = [...this._sessions.values()]
+          .sort((a, b) => Number(a.last_active_at || 0) - Number(b.last_active_at || 0))[0];
+        if (oldest) this._sessions.delete(oldest.key);
+      }
+    }
     this._sessions.set(key, record);
     return record;
   }

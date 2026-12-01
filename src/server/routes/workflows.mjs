@@ -2,6 +2,7 @@
 
 import { sanitizeSlug } from "../../core/config.mjs";
 import { normalizePlaybookSteps, resetBuiltinPlaybook, suggestAgentsForPlaybook } from "../../core/playbooks.mjs";
+import { isSelfIdentifiedSender, resolveSenderFromNode } from "../auth.mjs";
 import { randomId } from "../../store/db.mjs";
 import {
   readJsonBody,
@@ -100,7 +101,7 @@ export async function handleWorkflowRoutes(ctx) {
       const runs = store.listWorkflowRuns({
         status: url.searchParams.get("status") || undefined,
         context_id: url.searchParams.get("context_id") || undefined,
-        from_node: actor.kind === "agent" ? actor.id : undefined,
+        from_node: isSelfIdentifiedSender(actor) ? actor.id : undefined,
         limit: Number(url.searchParams.get("limit") || 60),
       });
       return sendJson(res, 200, { ok: true, runs });
@@ -112,10 +113,7 @@ export async function handleWorkflowRoutes(ctx) {
       if (!workflowService) return sendError(res, 500, "WorkflowService 未就绪", "no_workflow_service");
       const body = await readJsonBody(req);
       const requestedFrom = String(body.from_node || body.from || "").trim();
-      if (actor.kind === "agent" && requestedFrom && requestedFrom !== actor.id) {
-        return sendError(res, 403, `禁止伪造任务发起方 (${requestedFrom})`, "impersonation_forbidden");
-      }
-      const fromNode = actor.kind === "agent" ? actor.id : requestedFrom || "owner";
+      const fromNode = resolveSenderFromNode(actor, requestedFrom);
       const resRun = workflowService.startRun({
         fromNode,
         playbookId: body.playbook_id || null,
@@ -140,7 +138,7 @@ export async function handleWorkflowRoutes(ctx) {
     if (actor.kind === "device") return sendError(res, 403, "电脑宿主凭据不可访问协作流", "forbidden");
     const run = store.getWorkflowRun(m[1]);
     if (!run) return sendError(res, 404, "协作流程不存在", "not_found");
-    if (actor.kind === "agent" && run.from_node !== actor.id) {
+    if (isSelfIdentifiedSender(actor) && run.from_node !== actor.id) {
       return sendError(res, 403, "无权查看其他发起方的协作流程", "forbidden");
     }
     const tasks = store.listTasks({ run_id: run.id, order: "asc", limit: 200 });
@@ -155,7 +153,7 @@ export async function handleWorkflowRoutes(ctx) {
     if (action === "cancel") {
       const existing = store.getWorkflowRun(runId);
       if (!existing) return sendError(res, 404, "协作流程不存在", "not_found");
-      if (actor.kind !== "owner" && (actor.kind !== "agent" || existing.from_node !== actor.id)) {
+      if (actor.kind !== "owner" && (!isSelfIdentifiedSender(actor) || existing.from_node !== actor.id)) {
         return sendError(res, 403, "仅机主或协作发起方可终止流程", "forbidden");
       }
       const resCancel = workflowService.cancelRun(runId, { fromNode: actor.id, reason: body.reason || "" });
