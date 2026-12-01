@@ -4,7 +4,7 @@ import { suggestAgentsForPlaybook } from "../playbooks.mjs";
 import { buildDispatchWarnings, buildHubBrief } from "../hub-health.mjs";
 import { TERMINAL_STATES } from "../task-service.mjs";
 import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "../../server/auth.mjs";
-import { extractHubFileId, guessMimeByFilename } from "../../store/files.mjs";
+import { extractHubFileId, guessMimeByFilename, MCP_INLINE_MAX_BYTES, inlineUploadTooLargeMessage, isPendingFileMeta } from "../../store/files.mjs";
 import { assertMcpToolAccess } from "./tools.mjs";
 import {
   annotateThreadView,
@@ -924,6 +924,60 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     return { ok: true, ...trigRes };
   }
 
+  if (toolName === "a2a_prepare_upload") {
+    if (!ctx.fileStore) throw makeToolError("FileStore 未就绪", "no_file_store", 500);
+    const name = String(args.name || "").trim();
+    if (!name) throw makeToolError("请提供文件名 name", "missing_name", 400);
+    const taskId = args.task_id ? String(args.task_id).trim() : null;
+    if (taskId) {
+      const targetTask = store.getTask(taskId);
+      if (!targetTask) throw makeToolError("关联任务不存在", "task_not_found", 404);
+      if (!actorCanSeeTask(ctx.rawActor, targetTask, store)) {
+        throw makeToolError("无权向该任务上传附件", "forbidden", 403);
+      }
+    }
+    const mime = String(args.mime || "").trim() || guessMimeByFilename(name);
+    const ownerNode = ctx.actorKind === "agent"
+      ? ctx.agentId
+      : ctx.actorKind === "device"
+        ? (ctx.agentId || ctx.rawActor.id)
+        : ctx.agentId && ctx.agentId !== "owner"
+          ? ctx.agentId
+          : "owner";
+    const meta = ctx.fileStore.prepare({
+      name,
+      mime,
+      size: args.size,
+      ownerNode,
+      taskId,
+    });
+    const hubUrl = typeof ctx.hubUrlResolver === "function" ? String(ctx.hubUrlResolver() || "") : "";
+    const uploadPath = "/api/v1/files";
+    const downloadPath = `/api/v1/files/${meta.id}`;
+    return {
+      ok: true,
+      pending: true,
+      inline_max_bytes: MCP_INLINE_MAX_BYTES,
+      file: {
+        ...meta,
+        download_path: downloadPath,
+        ...(hubUrl ? { download_url: `${hubUrl}${downloadPath}` } : {}),
+      },
+      upload_method: "POST",
+      upload_path: uploadPath,
+      ...(hubUrl ? { upload_url: `${hubUrl}${uploadPath}` } : {}),
+      upload_headers: {
+        "X-File-Id": meta.id,
+        "X-File-Name": encodeURIComponent(meta.name),
+        "X-File-Mime": meta.mime,
+        "Content-Type": "application/octet-stream",
+      },
+      message:
+        `请用同一凭据将 ${meta.size} 字节的原始文件 POST 到 ${uploadPath}，请求头必须带 X-File-Id: ${meta.id}。` +
+        `内联通道 a2a_upload_file 仅支持 ${MCP_INLINE_MAX_BYTES} 字节（512KB）以内的文件。上传完成后该 id 即成为正式 ${meta.uri}。`,
+    };
+  }
+
   if (toolName === "a2a_upload_file") {
     if (!ctx.fileStore) throw makeToolError("FileStore 未就绪", "no_file_store", 500);
     const name = String(args.name || "").trim();
@@ -934,6 +988,9 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const buf = args.content_base64 !== undefined
       ? Buffer.from(String(args.content_base64), "base64")
       : Buffer.from(String(args.content ?? ""), "utf8");
+    if (buf.byteLength > MCP_INLINE_MAX_BYTES) {
+      throw makeToolError(inlineUploadTooLargeMessage(buf.byteLength, MCP_INLINE_MAX_BYTES), "inline_file_too_large", 413);
+    }
     const mime = String(args.mime || "").trim() || guessMimeByFilename(name);
     const taskId = args.task_id ? String(args.task_id).trim() : null;
     if (taskId) {
@@ -975,11 +1032,16 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     if (!fileId) {
       throw makeToolError("请提供有效的 file_id 或 hub://files/<id> uri", "invalid_file_id", 400);
     }
-    const read = ctx.fileStore.readBuffer(fileId);
-    if (!read) throw makeToolError("文件不存在或已过期", "not_found", 404);
-    if (!actorCanAccessFile(ctx.rawActor, read.meta, store)) {
+    const pendingMeta = ctx.fileStore.getMeta(fileId);
+    if (!pendingMeta) throw makeToolError("文件不存在或已过期", "not_found", 404);
+    if (!actorCanAccessFile(ctx.rawActor, pendingMeta, store)) {
       throw makeToolError("无权读取该文件", "forbidden", 403);
     }
+    if (isPendingFileMeta(pendingMeta)) {
+      throw makeToolError("附件尚未完成上传，请先将原始字节 POST 到 /api/v1/files（请求头带 X-File-Id）", "file_upload_pending", 409);
+    }
+    const read = ctx.fileStore.readBuffer(fileId);
+    if (!read) throw makeToolError("文件不存在或已过期", "not_found", 404);
 
     const rawMax = Number(args.max_bytes || 524288);
     const maxBytes = Math.min(Math.max(Number.isFinite(rawMax) ? Math.trunc(rawMax) : 524288, 1024), 2097152);

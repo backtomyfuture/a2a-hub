@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
-import { FILE_ID_RE, extractHubFileId } from "./files.mjs";
+import { FILE_ID_RE, PENDING_FILE_SHA256, extractHubFileId } from "./files.mjs";
 import { applyScheduleMigrations, applyTaskMigrations, SCHEMA_SQL } from "./schema.mjs";
 import {
   deepValuesEqual,
@@ -857,6 +857,7 @@ export class HubStore {
     const row = this.db.prepare("SELECT * FROM files WHERE id = ?").get(fid);
     if (!row) return null;
     if (Number(row.expires_at) <= now && !this.hasActiveWorkflowForFile(row.id)) return null;
+    const pending = String(row.sha256 || "") === PENDING_FILE_SHA256;
     return {
       id: row.id,
       uri: `hub://files/${row.id}`,
@@ -868,6 +869,7 @@ export class HubStore {
       task_id: row.task_id ?? null,
       created_at: Number(row.created_at),
       expires_at: Number(row.expires_at),
+      ...(pending ? { pending: true } : {}),
     };
   }
 
@@ -908,8 +910,12 @@ export class HubStore {
       JOIN tasks t ON t.run_id = w.id
       WHERE w.status IN ('running', 'waiting_confirm', 'paused_error')
         AND (
-          EXISTS (SELECT 1 FROM file_links fl WHERE fl.file_id = ? AND fl.task_id = t.id)
-          OR EXISTS (SELECT 1 FROM files f WHERE f.id = ? AND f.task_id = t.id)
+          EXISTS (
+            SELECT 1 FROM file_links fl
+            JOIN files ff ON ff.id = fl.file_id
+            WHERE fl.file_id = ? AND fl.task_id = t.id AND ff.sha256 != 'pending'
+          )
+          OR EXISTS (SELECT 1 FROM files f WHERE f.id = ? AND f.task_id = t.id AND f.sha256 != 'pending')
         )
       LIMIT 1
     `).get(fid, fid);
@@ -926,7 +932,7 @@ export class HubStore {
       const insertStmt = this.db.prepare(`
         INSERT OR IGNORE INTO file_links (file_id, task_id, context_id, message_id, created_at)
         SELECT ?, ?, ?, ?, ?
-        WHERE EXISTS (SELECT 1 FROM files WHERE id = ?)
+        WHERE EXISTS (SELECT 1 FROM files WHERE id = ? AND sha256 != 'pending')
           AND EXISTS (SELECT 1 FROM tasks WHERE id = ?)
       `);
 
@@ -936,7 +942,7 @@ export class HubStore {
         inserted += Number(r.changes || 0);
       };
 
-      const fileRows = this.db.prepare("SELECT id, task_id, created_at FROM files WHERE task_id IS NOT NULL AND task_id != ''").all();
+      const fileRows = this.db.prepare("SELECT id, task_id, created_at FROM files WHERE task_id IS NOT NULL AND task_id != '' AND sha256 != 'pending'").all();
       for (const f of fileRows) {
         const t = this.db.prepare("SELECT context_id FROM tasks WHERE id = ?").get(f.task_id);
         if (t) linkIfPresent(f.id, f.task_id, t.context_id, null, f.created_at);

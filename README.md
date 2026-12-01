@@ -120,7 +120,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 - **26 种本机 CLI 自动发现 + 多路真并发池**：自动识别 Claude Code、Codex、OpenCode、Amp、Droid、Grok、Cursor、Copilot、Qwen、Kimi 等 **26 种编程/终端 CLI**（完整名单见 [兼容生态](docs/ecosystem.md)）。单台设备默认 `maxConcurrent = 4` 并行调度，同一 `(context_id, worker_key)` 自动串行加锁并 `--resume` 续接上下文。
 - **12 套云端与桌面端 Agent 预设**：内置 Muse、AutoClaw（Leader 主协调）、Gemini 桌面端、Amazon Quick、Grok Bot、WorkBuddy、豆包、小豆、灵光、千问、Today AI 与通用模板，创建即生成包含专属 Token 的接入提示词。
-- **原生 MCP 接入**：Hub 自带零依赖 MCP 服务（Streamable HTTP `/api/v1/mcp` 与本机 stdio `ah mcp`），共 23 个工具。总管可派单、只读查看其他总管的线程、管理可见范围内的定时任务，并对已结束的任务接力。
+- **原生 MCP 接入**：Hub 自带零依赖 MCP 服务（Streamable HTTP `/api/v1/mcp` 与本机 stdio `ah mcp`），共 24 个工具。总管可派单、只读查看其他总管的线程、管理可见范围内的定时任务，并对已结束的任务接力。
 - **任务附件全链路**：派单、回复、追问与回执都能挂文件（`hub://files/<id>`）。多节点扇出时每个目标节点自动获得下载授权。
 - **严格安全边界**：任务请求严禁夹带 `command` / `cwd` / `env` 等控制键；高危任务经 `auth-required` 由机主使用 Hub 私钥产出 **Ed25519 签名**，远端执行器本地验签通过才允许执行。完整模型见 [`SECURITY.md`](SECURITY.md)。
 - **零构建 Web 控制台**：浅色 / 深色主题，主导航为「首页概览」「Agent 与电脑」「任务记录」「定时任务」。
@@ -151,9 +151,9 @@ Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 
 ---
 
-## MCP 工具（23 个）
+## MCP 工具（24 个）
 
-工具清单随角色变化：总管（`role=leader`）看到注册、17 个总管工具和 2 个文件工具；执行员（`role=worker`）看到注册、3 个执行工具和文件工具；机主可以看到全部 23 个。电脑凭据不能调用总管工具。
+工具清单随角色变化：总管（`role=leader`）看到注册、17 个总管工具和 3 个文件工具；执行员（`role=worker`）看到注册、3 个执行工具和 3 个文件工具；机主可以看到全部 24 个。电脑凭据不能调用总管工具。
 
 | 工具 | 谁能调用 | 作用 |
 | --- | --- | --- |
@@ -178,7 +178,8 @@ Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 | `a2a_poll_inbox` | 执行员 / 机主 | 检查待办收件箱，支持长轮询等待新任务 |
 | `a2a_claim_task` | 执行员 / 机主 | 认领任务并锁定，返回指令、追问与同线程前情 |
 | `a2a_submit_receipt` | 执行员 / 机主 | 提交完成、追问、审批申请、失败或心跳续租 |
-| `a2a_upload_file` | 已认证角色 | 上传中转文件，返回 `hub://files/<id>`，可挂到派单 / 回复 / 回执 |
+| `a2a_upload_file` | 已认证角色 | 内联上传 **512KB 以内** 的中转文件，返回 `hub://files/<id>`；超限请改走 `a2a_prepare_upload` |
+| `a2a_prepare_upload` | 已认证角色 | 为大文件准备两段式上传：返回占位 id 与 `upload_path`，再 `POST /api/v1/files` 传原始字节 |
 | `a2a_read_file` | 已认证角色 | 读取已授权给当前身份的附件（文本 utf8 / 二进制 base64） |
 
 这些只读工具（`a2a_list_threads`、`a2a_get_thread`、`a2a_get_task`、`a2a_inspect`）以及带 `context_id` 的 `a2a_check_updates`，都不会让一个总管改另一个总管的水位。回复与取消仍只属于原发起方。
@@ -195,12 +196,12 @@ Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 | 命令行派单 / 回复 | `ah task create --to a,b --text "…" --attach ./report.md`（`--attach` 可重复）；`ah task reply <id> "…" --attach <file>` |
 | 独立 Agent 回执 | `ah inbox done <id> --summary "…" --attach <file>` |
 | 单独上传 / 下载 | `ah file upload <filepath> [--task <task_id>]`；`ah file download <file_id\|hub://files/…> [--out <path>]` |
-| MCP 客户端 | `a2a_upload_file` 上传后把 uri 放进派单、回复或回执的 `attachments`；`a2a_read_file` 读取已授权的附件 |
+| MCP 客户端 | 小文件用 `a2a_upload_file` 内联上传（上限 **512KB / 524288 字节**）；更大的文件先调用 `a2a_prepare_upload`，再用同一凭据把原始字节 `POST` 到 `/api/v1/files`（请求头带 `X-File-Id`）。上传后把 uri 放进派单、回复或回执的 `attachments`；`a2a_read_file` 读取已授权的附件 |
 | HTTP 接口 | `POST /api/v1/files` 上传，`GET /api/v1/files/<id>` 下载，`GET /api/v1/files/<id>/meta` 查元数据 |
 
 - **授权跟着任务走**：只有上传者、机主，以及引用该文件的任务的参与节点能下载。扇出派单时，每个目标节点都会自动获得授权。
 - **电脑节点自动落地**：执行前，设备守护进程把附件下载到 `runs/<task_id>/files/`，并在提示词里列出文件名与本地路径；下载失败也会写明原因，交给 CLI 如实回执。
-- **限制与清理**：单个文件默认上限 50MB（`AH_FILE_MAX_BYTES`），默认保存 7 天（`AH_FILE_TTL_MS`），Hub 每小时清理一次过期文件。
+- **限制与清理**：单个文件默认上限 50MB（`AH_FILE_MAX_BYTES`）。MCP 内联上传（`a2a_upload_file`）上限为 **512KB（524288 字节）**，超限会返回明确错误并要求改走 `a2a_prepare_upload` + `POST /api/v1/files`。默认保存 7 天（`AH_FILE_TTL_MS`），未完成的占位上传 1 小时后过期，Hub 每小时清理一次过期文件。
 
 ---
 

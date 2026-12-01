@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **MCP 附件两段式上传**：`a2a_upload_file` 内联上限明确为 512KB（524288 字节，按解码后实际大小计）；超限拒绝并提示改走 `a2a_prepare_upload`。新工具返回占位 `file` id 与 `upload_path`，客户端用同一凭据把原始字节 `POST` 到现有 `/api/v1/files`（请求头 `X-File-Id`），上传完成后该 id 即成为正式 `hub://files/<id>`。授权规则不变；未完成的占位 1 小时后过期，不能挂到派单或被读取。
+
 - **MCP 定时任务工具组**：为 Leader / 机主新增 `a2a_list_schedules`、`a2a_create_schedule`（upsert，含 `enabled: false` 暂停）、`a2a_delete_schedule`、`a2a_run_schedule_now`，直接映射现有 schedules REST 与控制台语义，不改触发引擎。Worker 的 `tools/list` 不可见这组工具。`driver=hub` 的增改删与立即触发仍仅限机主；模板继续拦截 `EXEC_CONTROL_KEYS`，`timeout_sec` 只允许出现在模板顶层。
 
 - **MCP GET 按内容协商返回协议探测**：`GET /api/v1/mcp` 仅在 `Accept` 只要 `text/event-stream`、不含 `application/json` 时返回 405，避免纯 SSE 客户端重连。`Accept` 含 `application/json`（含 `application/json, text/event-stream`）、纯 JSON 或空 `Accept` 时返回 200 协议探测 JSON。

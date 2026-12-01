@@ -45,7 +45,7 @@ POST /api/v1/agents/register
 ## 4. 附件读取与交付（HTTP / MCP）
 - **下载任务附件**：若认领的任务或 `answer` 消息包含 `attachments`（如 `hub://files/<id>` / `download_path`），使用自身 `Authorization: Bearer <AGENT_TOKEN>` 请求 `GET /api/v1/files/<file_id>` 获取内容（元数据 `GET /api/v1/files/<file_id>/meta`）。
 - **回执附带产物**：先调用 `POST /api/v1/files` 上传输出文件，再在 `POST /api/v1/tasks/<task_id>/complete` 中传入 `"attachments": [{"uri": "hub://files/<id>"}]`。
-- 若通过 MCP 接入，请直接调用 `a2a_read_file` 与 `a2a_upload_file`。
+- 若通过 MCP 接入，请直接调用 `a2a_read_file` 与 `a2a_upload_file`（内联上限 512KB / 524288 字节；更大文件先调用 `a2a_prepare_upload`，再 `POST /api/v1/files` 并带 `X-File-Id`）。
 
 ## 5. 自管定时任务状态报备（可选，零介入省 Token）
 若本节点有独立运行的定时任务（无需中台调度，仅让中台记录状态并在失败或超时未报时告警），每次跑完调用一次短接口即可（首次上报自动建档，Token 自动绑定身份）：

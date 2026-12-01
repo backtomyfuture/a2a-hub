@@ -148,6 +148,7 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       "a2a_claim_task",
       "a2a_submit_receipt",
       "a2a_upload_file",
+      "a2a_prepare_upload",
       "a2a_read_file",
     ]);
     for (const tool of workerToolsRes.result.tools) {
@@ -184,6 +185,7 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       "a2a_delete_schedule",
       "a2a_run_schedule_now",
       "a2a_upload_file",
+      "a2a_prepare_upload",
       "a2a_read_file",
     ]);
     for (const tool of leaderToolsRes.result.tools) {
@@ -1105,18 +1107,18 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
   }
 });
 
-test("MCP Server: 未知角色（executor / assistant）tools/list 返回全部 23 个工具，且不误拒调用", async () => {
+test("MCP Server: 未知角色（executor / assistant）tools/list 返回全部 24 个工具，且不误拒调用", async () => {
   const { getMcpToolsForRole, MCP_TOOL_REGISTRY } = await import("../src/core/mcp/tools.mjs");
-  assert.equal(MCP_TOOL_REGISTRY.length, 23);
+  assert.equal(MCP_TOOL_REGISTRY.length, 24);
   for (const role of ["executor", "assistant", "unknown", "ALL"]) {
     const tools = getMcpToolsForRole(role);
-    assert.equal(tools.length, 23, `角色 ${role} 应回退到全部工具`);
+    assert.equal(tools.length, 24, `角色 ${role} 应回退到全部工具`);
     assert.ok(tools.some((t) => t.name === "a2a_poll_inbox"));
     assert.ok(tools.some((t) => t.name === "a2a_inspect"));
     assert.ok(tools.some((t) => t.name === "a2a_dispatch_task"));
   }
-  assert.equal(getMcpToolsForRole("leader").length < 23, true);
-  assert.equal(getMcpToolsForRole("worker").length < 23, true);
+  assert.equal(getMcpToolsForRole("leader").length < 24, true);
+  assert.equal(getMcpToolsForRole("worker").length < 24, true);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-role-"));
   const rt = await startHubRuntime({
@@ -1140,7 +1142,7 @@ test("MCP Server: 未知角色（executor / assistant）tools/list 返回全部 
         method: "tools/list",
       });
       const names = (listed.result?.tools || []).map((t) => t.name);
-      assert.equal(names.length, 23, `${role} 的 tools/list 应返回全部 23 个工具`);
+      assert.equal(names.length, 24, `${role} 的 tools/list 应返回全部 24 个工具`);
       assert.ok(names.includes("a2a_poll_inbox"));
       assert.ok(names.includes("a2a_inspect"));
       assert.ok(names.includes("a2a_dispatch_task"));

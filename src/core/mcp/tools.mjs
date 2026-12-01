@@ -71,7 +71,7 @@ const FILE_TOOLS = [
   {
     name: "a2a_upload_file",
     description:
-      "上传文件到 a2a-hub 中转存储，返回 uri（hub://files/<id>）、download_path 与 download_url。上传后可将 uri 或文件对象挂入 a2a_dispatch_task、a2a_reply_task 或 a2a_submit_receipt 的 attachments 参数。",
+      "以 MCP 内联方式上传小文件到 a2a-hub 中转存储，返回 uri（hub://files/<id>）、download_path 与 download_url。内联上限为 512KB（524288 字节，按解码后的实际字节计）。超过此阈值会被拒绝，请改走 a2a_prepare_upload，再用同一凭据把原始字节 POST 到返回的 upload_path（请求头带 X-File-Id）。上传后可将 uri 挂入派单、回复或回执的 attachments。",
     annotations: {
       title: "上传附件到中台",
       readOnlyHint: false,
@@ -83,12 +83,35 @@ const FILE_TOOLS = [
       type: "object",
       properties: {
         name: { type: "string", description: "文件名（如 report.md）" },
-        content: { type: "string", description: "UTF-8 文本内容（与 content_base64 二选一）" },
-        content_base64: { type: "string", description: "二进制或任意文件的 Base64 编码内容（与 content 二选一）" },
+        content: { type: "string", description: "UTF-8 文本内容（与 content_base64 二选一）。解码后超过 512KB（524288 字节）将被拒绝，请改走 a2a_prepare_upload" },
+        content_base64: { type: "string", description: "二进制或任意文件的 Base64 编码内容（与 content 二选一）。解码后超过 512KB（524288 字节）将被拒绝，请改走 a2a_prepare_upload" },
         mime: { type: "string", description: "可选 MIME 类型；留空按扩展名自动推断" },
         task_id: { type: "string", description: "可选：立即关联到指定任务 ID" },
       },
       required: ["name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "a2a_prepare_upload",
+    description:
+      "为超过 512KB（524288 字节）的大文件准备两段式上传：传入文件名、大小与可选 mime，返回 file 占位 id、hub://files/<id> 与 upload_path。请用同一凭据将原始字节 POST 到 upload_path（请求头必须带 X-File-Id，以及 X-File-Name / X-File-Mime），不要把文件内容再放进 MCP JSON-RPC。上传完成后该 id 即成为正式附件，授权规则与 a2a_upload_file 相同（上传者与任务参与方可访问）。小文件请继续使用 a2a_upload_file 内联上传。",
+    annotations: {
+      title: "准备大文件两段式上传",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "文件名（如 signed.ipa）" },
+        size: { type: "number", description: "文件字节数，必须与随后 POST 的原始字节长度一致，上限为 AH_FILE_MAX_BYTES（默认 50MB）" },
+        mime: { type: "string", description: "可选 MIME 类型；留空按扩展名自动推断" },
+        task_id: { type: "string", description: "可选：预关联到指定任务 ID，授权规则与 a2a_upload_file 相同" },
+      },
+      required: ["name", "size"],
       additionalProperties: false,
     },
   },
