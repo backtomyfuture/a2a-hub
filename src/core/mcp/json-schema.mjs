@@ -45,20 +45,19 @@ export function validateJsonSchema(schema, value, path = "$") {
     if (matches.length !== 1) {
       errors.push(`${path} 未唯一匹配 oneOf（匹配 ${matches.length} 个）`);
     }
-    return errors;
+    // 命中后继续检查同层 required / properties / additionalProperties，不提前 return。
   }
 
   if (schema.anyOf) {
     const ok = schema.anyOf.some((sub) => validateJsonSchema(sub, value, path).length === 0);
     if (!ok) errors.push(`${path} 不匹配 anyOf 中的任一 schema`);
-    return errors;
   }
 
   const actual = typeOf(value);
   if (actual === "object") {
     const required = Array.isArray(schema.required) ? schema.required : [];
     for (const key of required) {
-      if (!Object.prototype.hasOwnProperty.call(value, key)) {
+      if (!Object.prototype.hasOwnProperty.call(value, key) || value[key] === undefined) {
         errors.push(`${path}.${key} 缺失`);
       }
     }
@@ -69,7 +68,8 @@ export function validateJsonSchema(schema, value, path = "$") {
       }
     }
     if (schema.additionalProperties === false) {
-      for (const key of Object.keys(value)) {
+      // 显式赋值为 undefined 的附加字段同样视为私货，与 required 口径一致。
+      for (const key of Object.getOwnPropertyNames(value)) {
         if (!Object.prototype.hasOwnProperty.call(props, key)) {
           errors.push(`${path}.${key} 不在 schema 中`);
         }

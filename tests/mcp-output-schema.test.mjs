@@ -49,6 +49,45 @@ test("MCP outputSchema：注册表、快照与出门前校验失败不泄露残�
   assert.equal(accepted.isError, false);
   assert.equal(accepted.structuredContent.count, 0);
 
+  const undefinedRequired = presentMcpToolResult("a2a_get_task", {
+    ok: true,
+    from_node: "muse",
+    mine: true,
+    state: "completed",
+    receipt_text: "",
+    attachments: [],
+    task: undefined,
+  }, { logger: { error() {} } });
+  assert.equal(undefinedRequired.isError, true);
+  assert.equal(undefinedRequired.structuredContent.error, "schema_mismatch");
+  assert.equal(Object.prototype.hasOwnProperty.call(undefinedRequired.structuredContent, "task"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(undefinedRequired.structuredContent, "from_node"), false);
+
+  const emptyInspect = presentMcpToolResult("a2a_inspect", { ok: true, view: "overview" }, { logger: { error() {} } });
+  assert.equal(emptyInspect.isError, true);
+  assert.equal(emptyInspect.structuredContent.error, "schema_mismatch");
+
+  const emptyWorkflow = presentMcpToolResult("a2a_start_workflow", { ok: true }, { logger: { error() {} } });
+  assert.equal(emptyWorkflow.isError, true);
+  assert.equal(emptyWorkflow.structuredContent.error, "schema_mismatch");
+
+  const emptyRelay = presentMcpToolResult("a2a_relay_task", { ok: true, context_id: "ctx" }, { logger: { error() {} } });
+  assert.equal(emptyRelay.isError, true);
+  assert.equal(emptyRelay.structuredContent.error, "schema_mismatch");
+
+  const oneOfSibling = {
+    type: "object",
+    additionalProperties: true,
+    properties: { kind: { type: "string" }, extra: { type: "number" } },
+    required: ["kind", "extra"],
+    oneOf: [
+      { type: "object", additionalProperties: true, properties: { kind: { const: "a" } }, required: ["kind"] },
+    ],
+  };
+  const siblingErrors = validateJsonSchema(oneOfSibling, { kind: "a" });
+  assert.ok(siblingErrors.some((e) => e.includes("extra")), "oneOf 命中后仍须累计同层 required 错误");
+  assert.equal(validateJsonSchema(oneOfSibling, { kind: "a", extra: 1 }).length, 0);
+
   const logs = [];
   const rpc = await handleMcpRpcMessage(
     { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "a2a_get_task", arguments: { task_id: "tsk_x" } } },
@@ -99,6 +138,39 @@ test("MCP outputSchema：tools/list 全量覆盖且真实调用通过出门校�
     assert.equal(status.result.isError, false, `真实调用被 schema 误伤: ${JSON.stringify(status.result?.structuredContent)}`);
     assert.equal(status.result.structuredContent.ok, true);
     assert.equal(typeof status.result.structuredContent.summary, "string");
+
+    const inspect = await owner.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "a2a_inspect", arguments: { view: "overview" } },
+    });
+    assert.equal(inspect.result.isError, false, `inspect overview 被 schema 误伤: ${JSON.stringify(inspect.result?.structuredContent)}`);
+    assert.equal(inspect.result.structuredContent.view, "overview");
+
+    const threads = await owner.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "a2a_list_threads", arguments: {} },
+    });
+    assert.equal(threads.result.isError, false, `list_threads 被 schema 误伤: ${JSON.stringify(threads.result?.structuredContent)}`);
+
+    const updates = await owner.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "a2a_check_updates", arguments: {} },
+    });
+    assert.equal(updates.result.isError, false, `check_updates 被 schema 误伤: ${JSON.stringify(updates.result?.structuredContent)}`);
+
+    const schedules = await owner.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "a2a_list_schedules", arguments: {} },
+    });
+    assert.equal(schedules.result.isError, false, `list_schedules 被 schema 误伤: ${JSON.stringify(schedules.result?.structuredContent)}`);
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

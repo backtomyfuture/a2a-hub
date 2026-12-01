@@ -41,12 +41,37 @@
             }
           },
           "required": [
-            "id"
+            "id",
+            "context_id",
+            "state"
           ]
         }
       },
       "threads_summary": {
-        "type": "array"
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "context_id": {
+              "type": "string"
+            },
+            "total": {
+              "type": "number"
+            },
+            "states": {
+              "type": "object"
+            },
+            "brief": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "context_id",
+            "total",
+            "brief"
+          ]
+        }
       },
       "thread": {
         "type": [
@@ -87,7 +112,9 @@
               }
             },
             "required": [
-              "id"
+              "id",
+              "context_id",
+              "state"
             ]
           },
           {
@@ -155,7 +182,9 @@
               }
             },
             "required": [
-              "id"
+              "id",
+              "context_id",
+              "state"
             ]
           },
           {
@@ -180,7 +209,9 @@
             }
           },
           "required": [
-            "id"
+            "id",
+            "context_id",
+            "state"
           ]
         }
       }
@@ -229,7 +260,9 @@
             }
           },
           "required": [
-            "id"
+            "id",
+            "context_id",
+            "state"
           ]
         }
       },
@@ -307,7 +340,9 @@
           }
         },
         "required": [
-          "id"
+          "id",
+          "context_id",
+          "state"
         ]
       }
     },
@@ -331,7 +366,54 @@
       "thread": {
         "type": "object",
         "additionalProperties": true,
-        "properties": {}
+        "properties": {
+          "context_id": {
+            "type": "string"
+          },
+          "from_node": {
+            "type": "string"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "context_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "context_id",
+                "state"
+              ]
+            }
+          },
+          "title": {
+            "type": "string"
+          },
+          "mine": {
+            "type": "boolean"
+          },
+          "agents": {
+            "type": "array"
+          },
+          "updated_at": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "context_id",
+          "from_node",
+          "tasks"
+        ]
       }
     },
     "required": [
@@ -393,7 +475,9 @@
             }
           },
           "required": [
-            "id"
+            "id",
+            "context_id",
+            "state"
           ]
         }
       },
@@ -507,132 +591,409 @@
           "task",
           "context"
         ]
-      },
-      "summary": {
-        "type": "string"
-      },
-      "healthy": {
-        "type": "boolean"
-      },
-      "counts": {
-        "type": "object",
-        "additionalProperties": true,
-        "properties": {
-          "pending_approvals": {
-            "type": "number"
-          },
-          "pending_questions": {
-            "type": "number"
-          },
-          "working": {
-            "type": "number"
-          },
-          "submitted": {
-            "type": "number"
-          },
-          "completed_24h": {
-            "type": "number"
-          },
-          "failed_24h": {
-            "type": "number"
-          },
-          "devices_online": {
-            "type": "number"
-          },
-          "devices_total": {
-            "type": "number"
-          },
-          "agents_online": {
-            "type": "number"
-          },
-          "agents_total": {
-            "type": "number"
-          },
-          "schedules_abnormal": {
-            "type": "number"
-          },
-          "schedules_total": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "pending_approvals",
-          "pending_questions",
-          "working",
-          "submitted",
-          "completed_24h",
-          "failed_24h",
-          "devices_online",
-          "devices_total",
-          "agents_online",
-          "agents_total",
-          "schedules_abnormal",
-          "schedules_total"
-        ]
-      },
-      "agents": {
-        "type": "object",
-        "additionalProperties": true,
-        "properties": {}
-      },
-      "devices": {
-        "type": "object",
-        "additionalProperties": true,
-        "properties": {}
-      },
-      "active_tasks": {
-        "type": "array"
-      },
-      "pending_approvals": {
-        "type": "array"
-      },
-      "unread": {
-        "type": "object",
-        "additionalProperties": true,
-        "properties": {}
-      },
-      "from_node": {
-        "type": "string"
-      },
-      "mine": {
-        "type": "boolean"
-      },
-      "state": {
-        "type": "string"
-      },
-      "task": {
-        "type": "object",
-        "additionalProperties": true,
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "context_id": {
-            "type": "string"
-          },
-          "state": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id"
-        ]
-      },
-      "thread": {
-        "type": "object",
-        "additionalProperties": true,
-        "properties": {}
-      },
-      "tasks": {
-        "type": "array"
-      },
-      "timeline": {
-        "type": "array"
       }
     },
     "required": [
       "ok",
       "view"
+    ],
+    "oneOf": [
+      {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "view": {
+            "const": "overview"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "healthy": {
+            "type": "boolean"
+          },
+          "counts": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "pending_approvals": {
+                "type": "number"
+              },
+              "pending_questions": {
+                "type": "number"
+              },
+              "working": {
+                "type": "number"
+              },
+              "submitted": {
+                "type": "number"
+              },
+              "completed_24h": {
+                "type": "number"
+              },
+              "failed_24h": {
+                "type": "number"
+              },
+              "devices_online": {
+                "type": "number"
+              },
+              "devices_total": {
+                "type": "number"
+              },
+              "agents_online": {
+                "type": "number"
+              },
+              "agents_total": {
+                "type": "number"
+              },
+              "schedules_abnormal": {
+                "type": "number"
+              },
+              "schedules_total": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "pending_approvals",
+              "pending_questions",
+              "working",
+              "submitted",
+              "completed_24h",
+              "failed_24h",
+              "devices_online",
+              "devices_total",
+              "agents_online",
+              "agents_total",
+              "schedules_abnormal",
+              "schedules_total"
+            ]
+          },
+          "agents": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "online": {
+                "type": "number"
+              },
+              "total": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "online",
+              "total"
+            ]
+          },
+          "devices": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "online": {
+                "type": "number"
+              },
+              "total": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "online",
+              "total"
+            ]
+          },
+          "active_tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "context_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                },
+                "from_node": {
+                  "type": "string"
+                },
+                "mine": {
+                  "type": "boolean"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "context_id",
+                "state"
+              ]
+            }
+          },
+          "pending_approvals": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "context_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                },
+                "from_node": {
+                  "type": "string"
+                },
+                "mine": {
+                  "type": "boolean"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "context_id",
+                "state"
+              ]
+            }
+          },
+          "unread": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "actor_id": {
+                "type": "string"
+              },
+              "count": {
+                "type": "number"
+              },
+              "watermark": {
+                "type": "number"
+              },
+              "next_seq": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "actor_id",
+              "count",
+              "watermark",
+              "next_seq"
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "view",
+          "summary",
+          "healthy",
+          "counts",
+          "agents",
+          "devices",
+          "active_tasks",
+          "pending_approvals",
+          "unread"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "view": {
+            "const": "task"
+          },
+          "from_node": {
+            "type": "string"
+          },
+          "mine": {
+            "type": "boolean"
+          },
+          "state": {
+            "type": "string"
+          },
+          "receipt_text": {
+            "type": "string"
+          },
+          "attachments": {
+            "type": "array"
+          },
+          "workflow_run": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "task": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "context_id": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "context_id",
+              "state"
+            ]
+          },
+          "approvals": {
+            "type": "array"
+          },
+          "subtasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "context_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "context_id",
+                "state"
+              ]
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "view",
+          "from_node",
+          "mine",
+          "state",
+          "receipt_text",
+          "attachments",
+          "task"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "view": {
+            "const": "context"
+          },
+          "thread": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "context_id": {
+                "type": "string"
+              },
+              "from_node": {
+                "type": "string"
+              },
+              "tasks": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "context_id": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "context_id",
+                    "state"
+                  ]
+                }
+              },
+              "title": {
+                "type": "string"
+              },
+              "mine": {
+                "type": "boolean"
+              },
+              "agents": {
+                "type": "array"
+              },
+              "updated_at": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "context_id",
+              "from_node",
+              "tasks"
+            ]
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "context_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "context_id",
+                "state"
+              ]
+            }
+          },
+          "timeline": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "ok",
+          "view",
+          "thread",
+          "tasks",
+          "timeline"
+        ]
+      }
     ]
   },
   "a2a_list_agents": {
@@ -773,7 +1134,28 @@
         "items": {
           "type": "object",
           "additionalProperties": true,
-          "properties": {}
+          "properties": {
+            "context_id": {
+              "type": "string"
+            },
+            "from_node": {
+              "type": "string"
+            },
+            "task_count": {
+              "type": "number"
+            },
+            "title": {
+              "type": "string"
+            },
+            "mine": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "context_id",
+            "from_node",
+            "task_count"
+          ]
         }
       }
     },
@@ -816,7 +1198,42 @@
         }
       },
       "tasks": {
-        "type": "array"
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "context_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "from_node": {
+              "type": "string"
+            },
+            "priority": {
+              "type": "number"
+            },
+            "attachments": {
+              "type": "array"
+            },
+            "attachment_count": {
+              "type": "number"
+            },
+            "created_at": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "id",
+            "context_id",
+            "from_node"
+          ]
+        }
       },
       "claimed_task": {
         "type": "object",
@@ -833,7 +1250,9 @@
           }
         },
         "required": [
-          "id"
+          "id",
+          "context_id",
+          "state"
         ]
       }
     },
@@ -1068,7 +1487,9 @@
             }
           },
           "required": [
-            "id"
+            "id",
+            "context_id",
+            "state"
           ]
         }
       },
@@ -1086,10 +1507,27 @@
         "required": [
           "id"
         ]
+      },
+      "relayed_from": {
+        "type": "string"
+      },
+      "dropped_attachments": {
+        "type": "number"
+      },
+      "dropped_attachment_names": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
       }
     },
     "required": [
-      "ok"
+      "ok",
+      "context_id",
+      "tasks",
+      "relayed_from",
+      "dropped_attachments",
+      "dropped_attachment_names"
     ]
   },
   "a2a_reply_task": {
@@ -1114,7 +1552,9 @@
           }
         },
         "required": [
-          "id"
+          "id",
+          "context_id",
+          "state"
         ]
       }
     },
@@ -1180,7 +1620,9 @@
             }
           },
           "required": [
-            "id"
+            "id",
+            "context_id",
+            "state"
           ]
         }
       },
@@ -1201,7 +1643,9 @@
               }
             },
             "required": [
-              "id"
+              "id",
+              "context_id",
+              "state"
             ]
           },
           {
@@ -1257,7 +1701,9 @@
             }
           },
           "required": [
-            "id"
+            "id",
+            "context_id",
+            "state"
           ]
         }
       },
@@ -1266,7 +1712,10 @@
       }
     },
     "required": [
-      "ok"
+      "ok",
+      "workflow_run",
+      "context_id",
+      "tasks"
     ]
   },
   "a2a_submit_receipt": {
@@ -1291,7 +1740,9 @@
           }
         },
         "required": [
-          "id"
+          "id",
+          "context_id",
+          "state"
         ]
       }
     },

@@ -18,9 +18,55 @@ const taskObject = objectOpen({
   id: { type: "string" },
   context_id: { type: "string" },
   state: { type: "string" },
-}, ["id"]);
+}, ["id", "context_id", "state"]);
 
 const taskOrNull = nullable(taskObject);
+
+// a2a_poll_inbox 的 tasks 是精简形态，没有 state，不能与完整 taskObject 共用。
+const inboxTaskObject = objectOpen({
+  id: { type: "string" },
+  context_id: { type: "string" },
+  title: { type: "string" },
+  from_node: { type: "string" },
+  priority: { type: "number" },
+  attachments: { type: "array" },
+  attachment_count: { type: "number" },
+  created_at: { type: "number" },
+}, ["id", "context_id", "from_node"]);
+
+const threadObject = objectOpen({
+  context_id: { type: "string" },
+  from_node: { type: "string" },
+  tasks: { type: "array", items: taskObject },
+  title: { type: "string" },
+  mine: { type: "boolean" },
+  agents: { type: "array" },
+  updated_at: { type: "number" },
+}, ["context_id", "from_node", "tasks"]);
+
+const threadListItem = objectOpen({
+  context_id: { type: "string" },
+  from_node: { type: "string" },
+  task_count: { type: "number" },
+  title: { type: "string" },
+  mine: { type: "boolean" },
+}, ["context_id", "from_node", "task_count"]);
+
+const threadsSummaryItem = objectOpen({
+  context_id: { type: "string" },
+  total: { type: "number" },
+  states: { type: "object" },
+  brief: { type: "string" },
+}, ["context_id", "total", "brief"]);
+
+const compactInspectTask = objectOpen({
+  id: { type: "string" },
+  context_id: { type: "string" },
+  state: { type: "string" },
+  from_node: { type: "string" },
+  mine: { type: "boolean" },
+  title: { type: "string" },
+}, ["id", "context_id", "state"]);
 
 const fileObject = objectOpen({
   id: { type: "string" },
@@ -115,7 +161,7 @@ export const MCP_OUTPUT_SCHEMAS = {
     context_id: { type: "string" },
     tasks: { type: "array", items: taskObject },
     confirm_hint: { type: "string" },
-  }, ["ok"]),
+  }, ["ok", "workflow_run", "context_id", "tasks"]),
 
   a2a_get_workflow: objectOpen({
     ok: { type: "boolean" },
@@ -130,7 +176,10 @@ export const MCP_OUTPUT_SCHEMAS = {
     context_id: { type: "string" },
     tasks: { type: "array", items: taskObject },
     workflow_run: workflowObject,
-  }, ["ok"]),
+    relayed_from: { type: "string" },
+    dropped_attachments: { type: "number" },
+    dropped_attachment_names: { type: "array", items: { type: "string" } },
+  }, ["ok", "context_id", "tasks", "relayed_from", "dropped_attachments", "dropped_attachment_names"]),
 
   a2a_check_updates: objectOpen({
     ok: { type: "boolean" },
@@ -140,7 +189,7 @@ export const MCP_OUTPUT_SCHEMAS = {
     next_seq: { type: "number" },
     ack_required: { type: "boolean" },
     updates: { type: "array", items: taskObject },
-    threads_summary: { type: "array" },
+    threads_summary: { type: "array", items: threadsSummaryItem },
     thread: { type: ["object", "null"] },
   }, ["ok", "actor_id", "watermark", "next_seq", "updates"]),
 
@@ -157,12 +206,12 @@ export const MCP_OUTPUT_SCHEMAS = {
     ok: { type: "boolean" },
     scope: { type: "string" },
     count: { type: "number" },
-    threads: { type: "array", items: objectOpen() },
+    threads: { type: "array", items: threadListItem },
   }, ["ok", "scope", "count", "threads"]),
 
   a2a_get_thread: objectOpen({
     ok: { type: "boolean" },
-    thread: objectOpen(),
+    thread: threadObject,
   }, ["ok", "thread"]),
 
   a2a_get_task: objectOpen({
@@ -176,25 +225,48 @@ export const MCP_OUTPUT_SCHEMAS = {
     task: taskObject,
   }, ["ok", "from_node", "mine", "state", "receipt_text", "attachments", "task"]),
 
-  a2a_inspect: objectOpen({
-    ok: { type: "boolean" },
-    view: { type: "string", enum: ["overview", "task", "context"] },
-    summary: { type: "string" },
-    healthy: { type: "boolean" },
-    counts: countsObject,
-    agents: objectOpen(),
-    devices: objectOpen(),
-    active_tasks: { type: "array" },
-    pending_approvals: { type: "array" },
-    unread: objectOpen(),
-    from_node: { type: "string" },
-    mine: { type: "boolean" },
-    state: { type: "string" },
-    task: taskObject,
-    thread: objectOpen(),
-    tasks: { type: "array" },
-    timeline: { type: "array" },
-  }, ["ok", "view"]),
+  a2a_inspect: {
+    ...objectOpen({
+      ok: { type: "boolean" },
+      view: { type: "string", enum: ["overview", "task", "context"] },
+    }, ["ok", "view"]),
+    oneOf: [
+      objectOpen({
+        view: { const: "overview" },
+        summary: { type: "string" },
+        healthy: { type: "boolean" },
+        counts: countsObject,
+        agents: objectOpen({ online: { type: "number" }, total: { type: "number" } }, ["online", "total"]),
+        devices: objectOpen({ online: { type: "number" }, total: { type: "number" } }, ["online", "total"]),
+        active_tasks: { type: "array", items: compactInspectTask },
+        pending_approvals: { type: "array", items: compactInspectTask },
+        unread: objectOpen({
+          actor_id: { type: "string" },
+          count: { type: "number" },
+          watermark: { type: "number" },
+          next_seq: { type: "number" },
+        }, ["actor_id", "count", "watermark", "next_seq"]),
+      }, ["ok", "view", "summary", "healthy", "counts", "agents", "devices", "active_tasks", "pending_approvals", "unread"]),
+      objectOpen({
+        view: { const: "task" },
+        from_node: { type: "string" },
+        mine: { type: "boolean" },
+        state: { type: "string" },
+        receipt_text: { type: "string" },
+        attachments: { type: "array" },
+        workflow_run: nullable(objectOpen({ id: { type: "string" } }, ["id"])),
+        task: taskObject,
+        approvals: { type: "array" },
+        subtasks: { type: "array", items: taskObject },
+      }, ["ok", "view", "from_node", "mine", "state", "receipt_text", "attachments", "task"]),
+      objectOpen({
+        view: { const: "context" },
+        thread: threadObject,
+        tasks: { type: "array", items: taskObject },
+        timeline: { type: "array" },
+      }, ["ok", "view", "thread", "tasks", "timeline"]),
+    ],
+  },
 
   a2a_reply_task: objectOpen({
     ok: { type: "boolean" },
@@ -236,7 +308,7 @@ export const MCP_OUTPUT_SCHEMAS = {
     leader_updates_count: { type: "number" },
     watermark: { type: "number" },
     muted_schedules: { type: "array", items: { type: "string" } },
-    tasks: { type: "array" },
+    tasks: { type: "array", items: inboxTaskObject },
     claimed_task: taskObject,
   }, ["ok", "agent_id", "paused", "work", "pending_count", "tasks"]),
 

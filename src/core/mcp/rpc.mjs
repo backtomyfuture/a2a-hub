@@ -85,6 +85,7 @@ async function handleSingleRpc(msg, ctx) {
       };
     }
     try {
+      // ctx.executeMcpTool 是测试注入点，生产路径走默认的 executeMcpTool。
       const result = await (ctx.executeMcpTool || executeMcpTool)(toolName, msg.params?.arguments || {}, ctx);
       const presented = presentMcpToolResult(toolName, result, { logger: ctx.logger });
       return {
