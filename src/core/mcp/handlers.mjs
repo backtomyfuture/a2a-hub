@@ -1,0 +1,899 @@
+// MCP 工具执行 handler：入口鉴权已由声明式注册表覆盖，这里只做业务逻辑与资源级校验。
+
+import { suggestAgentsForPlaybook } from "../playbooks.mjs";
+import { buildDispatchWarnings, buildHubBrief } from "../hub-health.mjs";
+import { TERMINAL_STATES } from "../task-service.mjs";
+import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "../../server/auth.mjs";
+import { extractHubFileId, guessMimeByFilename } from "../../store/files.mjs";
+import { assertMcpToolAccess } from "./tools.mjs";
+import {
+  annotateThreadView,
+  collectTaskAttachments,
+  readerActorId,
+  summarizeWorkflowRun,
+  tagTaskMine,
+} from "./present.mjs";
+import { clampWaitSec, makeToolError } from "./util.mjs";
+
+function assertLeaderReadTool(ctx, actionLabel) {
+  if (ctx.actorKind === "device") {
+    throw makeToolError("电脑宿主凭据不可调用总管协作或派单工具", "forbidden", 403);
+  }
+  if (ctx.actorKind === "agent" && ctx.role !== "leader") {
+    throw makeToolError(`仅总管 Agent (Leader) 或机主可${actionLabel}`, "leader_required", 403);
+  }
+}
+
+// 与 a2a_get_thread 同一套只读校验：不存在返回 null；存在但调用方一条都看不见则 403。
+// 不读写 watermarks。
+function readThreadForActor(ctx, contextId) {
+  const id = String(contextId || "").trim();
+  if (!id) throw makeToolError("缺少 context_id", "missing_context_id", 400);
+  const thread = ctx.taskService.getThread(id);
+  if (!thread) return null;
+  const tasks = (thread.tasks || []).filter((t) => actorCanReadTask(ctx.rawActor, t, ctx.store));
+  if (!tasks.length) {
+    throw makeToolError("无权查看该 Thread", "forbidden", 403);
+  }
+  return { ...thread, tasks };
+}
+
+const INSPECT_ACTIVE_STATES = ["submitted", "working", "input-required", "auth-required"];
+const INSPECT_APPROVAL_KINDS = new Set(["auth_request", "auth_decision"]);
+
+function compactInspectTask(task, actorId) {
+  const tagged = tagTaskMine(task, actorId);
+  return {
+    id: tagged.id,
+    context_id: tagged.context_id,
+    parent_task_id: tagged.parent_task_id ?? null,
+    from_node: tagged.from_node,
+    mine: tagged.mine,
+    to_agent_id: tagged.to_agent_id,
+    title: tagged.title,
+    state: tagged.state,
+    created_at: tagged.created_at,
+    updated_at: tagged.updated_at,
+    completed_at: tagged.completed_at ?? null,
+  };
+}
+
+function listReadableTasks(ctx, filter) {
+  return ctx.store.listTasks(filter).filter((task) => actorCanReadTask(ctx.rawActor, task, ctx.store));
+}
+
+function buildContextTimeline(thread) {
+  const events = [];
+  for (const task of thread.tasks || []) {
+    if (task.created_at) {
+      events.push({
+        at: task.created_at,
+        type: "task_created",
+        task_id: task.id,
+        title: task.title || "",
+        state: task.state,
+        from_node: task.from_node || "",
+        to_agent_id: task.to_agent_id || "",
+      });
+    }
+    for (const msg of task.messages || []) {
+      events.push({
+        at: msg.created_at,
+        type: "message",
+        task_id: task.id,
+        kind: msg.kind,
+        from_node: msg.from_node || "",
+        body: String(msg.body || "").slice(0, 200),
+      });
+    }
+    if (task.completed_at) {
+      events.push({
+        at: task.completed_at,
+        type: "task_completed",
+        task_id: task.id,
+        state: task.state,
+      });
+    }
+  }
+  events.sort((a, b) => Number(a.at || 0) - Number(b.at || 0) || String(a.task_id || "").localeCompare(String(b.task_id || "")));
+  return events;
+}
+
+function inspectOverview(ctx) {
+  assertLeaderReadTool(ctx, "只读巡检中台状态");
+  const brief = buildHubBrief({
+    store: ctx.store,
+    broker: ctx.broker,
+    schedules: ctx.schedules || null,
+    hubUrlResolver: ctx.hubUrlResolver,
+  });
+  const actorId = readerActorId(ctx);
+  const activeTasks = listReadableTasks(ctx, { states: INSPECT_ACTIVE_STATES, limit: 50 })
+    .map((task) => compactInspectTask(task, actorId));
+  // 单独按 auth-required 查询，避免活跃任务超过 50 条时漏掉较早的待审批任务。
+  const pendingApprovals = listReadableTasks(ctx, { state: "auth-required", limit: 50 })
+    .map((task) => compactInspectTask(task, actorId));
+  const updates = ctx.taskService.getLeaderUpdates(actorId, { advance: false });
+  return {
+    ok: true,
+    view: "overview",
+    summary: brief.summary,
+    healthy: brief.healthy,
+    counts: brief.counts,
+    agents: { online: brief.counts.agents_online, total: brief.counts.agents_total },
+    devices: { online: brief.counts.devices_online, total: brief.counts.devices_total },
+    active_tasks: activeTasks,
+    pending_approvals: pendingApprovals,
+    unread: {
+      actor_id: updates.actor_id,
+      count: (updates.updates || []).length,
+      watermark: updates.watermark,
+      next_seq: updates.next_seq,
+    },
+  };
+}
+
+function inspectTaskView(ctx, args) {
+  assertLeaderReadTool(ctx, "只读查看任务");
+  const taskId = String(args.task_id || "").trim();
+  if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
+  const detail = ctx.taskService.getTaskDetail(taskId);
+  if (!detail) throw makeToolError("任务不存在", "not_found", 404);
+  if (!actorCanReadTask(ctx.rawActor, detail, ctx.store)) {
+    throw makeToolError("无权查看该任务", "forbidden", 403);
+  }
+  const actorId = readerActorId(ctx);
+  const tagged = tagTaskMine(detail, actorId);
+  const run = detail.run_id
+    ? ctx.store.getWorkflowRun(detail.run_id)
+    : (typeof ctx.store.getLatestWorkflowRunByContext === "function"
+      ? ctx.store.getLatestWorkflowRunByContext(detail.context_id)
+      : null);
+  const messages = Array.isArray(tagged.messages) ? tagged.messages : [];
+  const approvals = messages.filter((msg) => INSPECT_APPROVAL_KINDS.has(msg.kind));
+  const subtasks = listReadableTasks(ctx, { parent_task_id: taskId, limit: 200 })
+    .map((task) => tagTaskMine(task, actorId));
+  return {
+    ok: true,
+    view: "task",
+    from_node: tagged.from_node,
+    mine: tagged.mine,
+    state: tagged.state,
+    receipt_text: String(tagged.receipt?.text || tagged.receipt?.summary || ""),
+    attachments: collectTaskAttachments(tagged),
+    workflow_run: summarizeWorkflowRun(run),
+    task: tagged,
+    approvals,
+    subtasks,
+  };
+}
+
+function inspectContextView(ctx, args) {
+  assertLeaderReadTool(ctx, "只读查看协作线程");
+  const thread = readThreadForActor(ctx, args.context_id);
+  if (!thread) throw makeToolError("Thread 不存在", "not_found", 404);
+  const annotated = annotateThreadView(thread, readerActorId(ctx), { includeMessages: true, actor: ctx.rawActor });
+  return {
+    ok: true,
+    view: "context",
+    thread: annotated,
+    tasks: annotated.tasks || [],
+    timeline: buildContextTimeline(annotated),
+  };
+}
+
+
+export async function executeMcpTool(toolName, rawArgs, ctx) {
+  const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+  const { store, taskService, broker, formatAgentsPublicList, signal } = ctx;
+
+  assertMcpToolAccess(toolName, ctx, makeToolError);
+
+  if (toolName === "a2a_register") {
+    const requestedId = String(args.id || "").trim();
+    if (ctx.actorKind === "agent" && requestedId && requestedId !== ctx.agentId) {
+      throw makeToolError(`禁止冒充其他 Agent (${requestedId})`, "impersonation_forbidden", 403);
+    }
+    const targetId = ctx.actorKind === "agent" ? ctx.agentId : requestedId || (ctx.agentId !== "owner" ? ctx.agentId : "");
+    if (!targetId) {
+      throw makeToolError("请使用专属 Agent Token 连接，或在参数中提供 id", "missing_id", 400);
+    }
+    const existing = store.getAgent(targetId);
+    if (!existing) {
+      throw makeToolError(`Agent (${targetId}) 尚未在 Hub 创建，请先在控制台添加`, "not_found", 404);
+    }
+    if (ctx.actorKind === "device" && existing.device_id !== ctx.rawActor.id) {
+      throw makeToolError(`设备凭据无权操作非本机 Agent (${targetId})`, "forbidden", 403);
+    }
+    const patch = {};
+    if (args.name) patch.name = String(args.name).trim();
+    if (args.summary !== undefined) patch.summary = String(args.summary).trim();
+    if (Array.isArray(args.skills)) patch.skills = args.skills.map((s) => String(s).trim()).filter(Boolean);
+    if (Array.isArray(args.tools)) patch.tools = args.tools.map((s) => String(s).trim()).filter(Boolean);
+    if (args.default_model !== undefined) patch.default_model = String(args.default_model).trim();
+
+    store.updateAgent(targetId, patch);
+    store.touchAgentSeen(targetId, Date.now(), 0);
+    const updated = store.getAgent(targetId);
+    return {
+      ok: true,
+      agent_id: updated.id,
+      name: updated.name,
+      role: updated.role,
+      summary: updated.summary,
+      skills: updated.skills,
+      online: true,
+      muted_schedules: store.listMutedScheduleIds(targetId),
+    };
+  }
+
+  if (toolName === "a2a_list_agents") {
+    if (ctx.agentId && ctx.agentId !== "owner") {
+      store.touchAgentSeen(ctx.agentId);
+    }
+    const allAgents = typeof formatAgentsPublicList === "function"
+      ? formatAgentsPublicList(ctx.rawActor)
+      : store.listAgents();
+    const onlyEnabled = Boolean(args.only_enabled);
+    const agents = onlyEnabled ? allAgents.filter((a) => a.enabled) : allAgents;
+    return {
+      ok: true,
+      count: agents.length,
+      agents,
+    };
+  }
+
+  if (toolName === "a2a_dispatch_task") {
+    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
+      throw makeToolError("仅 Leader Agent 或机主可发起派单", "leader_required", 403);
+    }
+    const fromNode = ctx.actorKind === "agent"
+      ? ctx.agentId
+      : ctx.agentId && ctx.agentId !== "owner"
+        ? ctx.agentId
+        : "owner";
+    if (fromNode !== "owner") store.touchAgentSeen(fromNode);
+
+    const rawTo = Array.isArray(args.to) ? args.to : args.to ? [args.to] : [];
+    const uniqTo = [...new Set(rawTo.map((x) => String(x || "").trim()).filter(Boolean))];
+    const summarizeBy = String(args.summarize_by || "").trim();
+
+    if (summarizeBy && uniqTo.length < 2) {
+      throw makeToolError("使用 summarize_by 自动汇总至少需要 2 位执行 Agent", "summarize_requires_multiple_targets", 400);
+    }
+
+    const dispatched = ctx.workflowService && summarizeBy && uniqTo.length >= 2
+      ? ctx.workflowService.startParallelSummarize({
+          fromNode,
+          to: uniqTo,
+          summarizeBy,
+          summarizePrompt: args.summarize_prompt || "",
+          title: args.title || "",
+          inputText: args.input_text ?? args.prompt ?? "",
+          params: args.params || {},
+          attachments: Array.isArray(args.attachments) ? args.attachments : [],
+          actor: ctx.rawActor,
+          contextId: args.context_id || "",
+          priority: args.priority,
+          model: args.model || "",
+        })
+      : taskService.dispatchTasks({
+          fromNode,
+          to: args.to,
+          title: args.title || "",
+          inputText: args.input_text ?? args.prompt ?? "",
+          contextId: args.context_id || "",
+          priority: args.priority,
+          model: args.model || "",
+          params: args.params || {},
+          attachments: Array.isArray(args.attachments) ? args.attachments : [],
+          actor: ctx.rawActor,
+        });
+
+    const warnings = buildDispatchWarnings({ tasks: dispatched.tasks, store, broker });
+
+    const waitSec = clampWaitSec(args.wait_sec);
+    if (waitSec > 0 && broker) {
+      const deadline = Date.now() + waitSec * 1000;
+      const taskIds = dispatched.tasks.map((t) => t.id);
+      const wfId = dispatched.workflow_run?.id || "";
+      while (Date.now() < deadline) {
+        if (wfId) {
+          const wf = store.getWorkflowRun(wfId);
+          if (wf && ["completed", "waiting_confirm", "paused_error", "canceled"].includes(wf.status)) break;
+        } else {
+          const latest = taskIds.map((id) => store.getTask(id)).filter(Boolean);
+          const allSettledOrBlocked = latest.every(
+            (t) => TERMINAL_STATES.has(t.state) || t.state === "input-required" || t.state === "auth-required"
+          );
+          if (allSettledOrBlocked) break;
+        }
+        const remainSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
+        const waitRes = await broker.waitForChange({
+          scope: "agent",
+          sinceSeq: broker.currentSeq(),
+          timeoutSec: remainSec,
+          agentId: fromNode,
+          signal,
+        });
+        if (waitRes.aborted || waitRes.timeout) break;
+      }
+      const refreshedTasks = dispatched.tasks.map((t) => taskService.getTaskDetail(t.id, { includeContextHistory: false }));
+      return {
+        ok: true,
+        context_id: dispatched.context_id,
+        tasks: refreshedTasks,
+        ...(wfId ? { workflow_run: store.getWorkflowRun(wfId) } : {}),
+        ...(warnings.length ? { warnings } : {}),
+      };
+    }
+
+    return {
+      ok: true,
+      ...dispatched,
+      ...(warnings.length ? { warnings } : {}),
+    };
+  }
+
+  if (toolName === "a2a_list_playbooks") {
+    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
+      throw makeToolError("仅 Leader Agent 或机主可查看场景协作模板", "leader_required", 403);
+    }
+    if (ctx.agentId && ctx.agentId !== "owner") {
+      store.touchAgentSeen(ctx.agentId);
+    }
+    const allAgents = typeof formatAgentsPublicList === "function"
+      ? formatAgentsPublicList(ctx.rawActor)
+      : store.listAgents();
+    const playbooks = store.listPlaybooks().map((p) => ({
+      ...p,
+      suggested_agents: suggestAgentsForPlaybook(p, allAgents),
+    }));
+    return {
+      ok: true,
+      count: playbooks.length,
+      playbooks,
+    };
+  }
+
+  if (toolName === "a2a_start_workflow") {
+    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
+      throw makeToolError("仅 Leader Agent 或机主可发起协作流程", "leader_required", 403);
+    }
+    if (!ctx.workflowService) throw makeToolError("WorkflowService 未就绪", "no_workflow_service", 500);
+    const fromNode = ctx.actorKind === "agent"
+      ? ctx.agentId
+      : ctx.agentId && ctx.agentId !== "owner"
+        ? ctx.agentId
+        : "owner";
+    if (fromNode !== "owner") store.touchAgentSeen(fromNode);
+
+    const resRun = ctx.workflowService.startRun({
+      fromNode,
+      playbookId: args.playbook_id || null,
+      title: args.title || "",
+      goalText: args.goal_text || "",
+      steps: Array.isArray(args.steps) ? args.steps : null,
+      stepAgents: args.step_agents && typeof args.step_agents === "object" ? args.step_agents : {},
+      skipSteps: Array.isArray(args.skip_steps) ? args.skip_steps : [],
+      attachments: Array.isArray(args.attachments) ? args.attachments : [],
+      actor: ctx.rawActor,
+      contextId: args.context_id || "",
+    });
+    const hasConfirmGate = Boolean(resRun.workflow_run?.steps?.some((s) => s.confirm_after));
+    return {
+      ok: true,
+      ...resRun,
+      ...(hasConfirmGate
+        ? { confirm_hint: "此流程包含人工确认卡点，到达卡点后将暂停等待机主在控制台或手机通知中确认通过或退回修改。" }
+        : {}),
+    };
+  }
+
+  if (toolName === "a2a_get_workflow") {
+    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
+      throw makeToolError("仅总管 Agent (Leader) 或机主可查看协作流程", "leader_required", 403);
+    }
+    if (ctx.agentId && ctx.agentId !== "owner") {
+      store.touchAgentSeen(ctx.agentId);
+    }
+    const runId = String(args.run_id || "").trim();
+    const ctxId = String(args.context_id || "").trim();
+    if (!runId && !ctxId) {
+      throw makeToolError("请提供 run_id 或 context_id", "missing_id", 400);
+    }
+    const run = runId ? store.getWorkflowRun(runId) : store.getLatestWorkflowRunByContext(ctxId);
+    if (!run) throw makeToolError("协作流程不存在", "not_found", 404);
+    if (ctx.actorKind === "agent" && run.from_node !== ctx.agentId) {
+      throw makeToolError("无权查看其他发起方的协作流程", "forbidden", 403);
+    }
+    const tasks = store
+      .listTasks({ run_id: run.id, order: "asc", limit: 200 })
+      .filter((t) => actorCanSeeTask(ctx.rawActor, t, store));
+    return {
+      ok: true,
+      run,
+      workflow_run: run,
+      tasks,
+      ...(run.status === "waiting_confirm"
+        ? { next_action_hint: "当前停在人工确认卡点，请提醒机主在控制台或手机通知中确认通过或退回修改" }
+        : {}),
+    };
+  }
+
+  if (toolName === "a2a_relay_task") {
+    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
+      throw makeToolError("仅 Leader Agent 或机主可发起接力派单", "leader_required", 403);
+    }
+    if (!ctx.workflowService) throw makeToolError("WorkflowService 未就绪", "no_workflow_service", 500);
+    const taskId = String(args.task_id || "").trim();
+    if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
+    const fromNode = ctx.actorKind === "agent"
+      ? ctx.agentId
+      : ctx.agentId && ctx.agentId !== "owner"
+        ? ctx.agentId
+        : "owner";
+    if (fromNode !== "owner") store.touchAgentSeen(fromNode);
+
+    const resRelay = ctx.workflowService.relayFromTask(taskId, {
+      fromNode,
+      to: args.to,
+      title: args.title || "",
+      instruction: args.instruction || "",
+      summarizeBy: args.summarize_by || "",
+      summarizePrompt: args.summarize_prompt || "",
+      attachments: Array.isArray(args.attachments) ? args.attachments : [],
+      actor: ctx.rawActor,
+    });
+    return { ok: true, ...resRelay };
+  }
+
+  if (toolName === "a2a_hub_status") {
+    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
+      throw makeToolError("仅 Leader Agent 或机主可查看中台全局健康简报", "leader_required", 403);
+    }
+    if (ctx.agentId && ctx.agentId !== "owner") {
+      store.touchAgentSeen(ctx.agentId);
+    }
+    return buildHubBrief({
+      store,
+      broker,
+      schedules: ctx.schedules || null,
+      hubUrlResolver: ctx.hubUrlResolver,
+    });
+  }
+
+  if (toolName === "a2a_list_threads") {
+    assertLeaderReadTool(ctx, "只读查看协作线程");
+    if (ctx.agentId && ctx.agentId !== "owner") store.touchAgentSeen(ctx.agentId);
+    const scope = String(args.scope || "all").trim().toLowerCase();
+    if (scope !== "all" && scope !== "mine") {
+      throw makeToolError("scope 只能是 all 或 mine", "invalid_scope", 400);
+    }
+    const rawLimit = args.limit === undefined || args.limit === null || args.limit === "" ? 20 : Number(args.limit);
+    if (!Number.isFinite(rawLimit)) throw makeToolError("limit 必须是数字", "invalid_limit", 400);
+    const limit = Math.min(Math.max(Math.trunc(rawLimit), 1), 100);
+    const state = String(args.state || "").trim();
+    const actorId = readerActorId(ctx);
+    // scope=mine 传 visibleTo；scope=all 对 Leader 只读全局。两条路径都不写 watermarks。
+    const threads = taskService.listThreads({
+      limit,
+      visibleTo: scope === "mine" ? actorId : null,
+      state: state || null,
+      includeTasks: true,
+    }).map((thread) => annotateThreadView(thread, actorId, { actor: ctx.rawActor }));
+    return { ok: true, scope, count: threads.length, threads };
+  }
+
+  if (toolName === "a2a_get_thread") {
+    assertLeaderReadTool(ctx, "只读查看协作线程");
+    if (ctx.agentId && ctx.agentId !== "owner") store.touchAgentSeen(ctx.agentId);
+    const includeMessages = args.include_messages !== false;
+    const thread = readThreadForActor(ctx, args.context_id);
+    if (!thread) throw makeToolError("Thread 不存在", "not_found", 404);
+    return {
+      ok: true,
+      thread: annotateThreadView(thread, readerActorId(ctx), { includeMessages, actor: ctx.rawActor }),
+    };
+  }
+
+  if (toolName === "a2a_get_task") {
+    assertLeaderReadTool(ctx, "只读查看任务");
+    if (ctx.agentId && ctx.agentId !== "owner") store.touchAgentSeen(ctx.agentId);
+    const taskId = String(args.task_id || "").trim();
+    if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
+    const detail = taskService.getTaskDetail(taskId);
+    if (!detail) throw makeToolError("任务不存在", "not_found", 404);
+    if (!actorCanReadTask(ctx.rawActor, detail, store)) {
+      throw makeToolError("无权查看该任务", "forbidden", 403);
+    }
+    const actorId = readerActorId(ctx);
+    const tagged = tagTaskMine(detail, actorId);
+    const run = detail.run_id
+      ? store.getWorkflowRun(detail.run_id)
+      : (typeof store.getLatestWorkflowRunByContext === "function"
+        ? store.getLatestWorkflowRunByContext(detail.context_id)
+        : null);
+    return {
+      ok: true,
+      from_node: tagged.from_node,
+      mine: tagged.mine,
+      state: tagged.state,
+      receipt_text: String(tagged.receipt?.text || tagged.receipt?.summary || ""),
+      attachments: collectTaskAttachments(tagged),
+      workflow_run: summarizeWorkflowRun(run),
+      task: tagged,
+    };
+  }
+
+
+  if (toolName === "a2a_inspect") {
+    const view = String(args.view || "overview").trim().toLowerCase() || "overview";
+    if (view === "overview") return inspectOverview(ctx);
+    if (view === "task") return inspectTaskView(ctx, args);
+    if (view === "context") return inspectContextView(ctx, args);
+    throw makeToolError("view 只能是 overview、task 或 context", "invalid_view", 400);
+  }
+
+  if (toolName === "a2a_check_updates") {
+    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
+      throw makeToolError("仅 Leader 角色可使用 updates 水位增量拉取", "leader_required", 403);
+    }
+    // context_id 与 a2a_get_thread 用同一套只读校验，禁止无条件 getThread()。
+    // 校验放在水位读写之前：无权时直接拒绝，不借这次调用推进任何 Leader 的水位。
+    // 线程不存在时返回 thread: null，并且不确认、不推进调用者自己的水位，
+    // 避免写错的 context_id 把尚未阅读的回执标成已消费。更新列表仍返回。
+    let sideThread;
+    let threadMissing = false;
+    if (args.context_id) {
+      sideThread = readThreadForActor(ctx, args.context_id);
+      threadMissing = !sideThread;
+    }
+    const leaderId = ctx.actorKind === "owner"
+      ? String(args.leader_id || (ctx.agentId !== "owner" ? ctx.agentId : "owner")).trim()
+      : ctx.agentId;
+    if (leaderId !== "owner") store.touchAgentSeen(leaderId);
+
+    const hasAck = !threadMissing && args.ack_seq !== undefined && args.ack_seq !== null && args.ack_seq !== "";
+    // 传入 ack_seq 时默认不预推进本次新回执水位（实现至少投递一次）；未传时保持旧默认 advance=true 兼容存量客户端
+    const advance = threadMissing
+      ? false
+      : (args.advance !== undefined ? Boolean(args.advance) : !hasAck);
+    const updOpts = {
+      sinceSeq: args.since_seq,
+      advance,
+      ackSeq: hasAck ? args.ack_seq : null,
+      full: Boolean(args.full),
+      includeWorking: Boolean(args.include_working),
+    };
+    let resUpd = taskService.getLeaderUpdates(leaderId, updOpts);
+
+    const waitSec = clampWaitSec(args.wait_sec);
+    if (resUpd.updates.length === 0 && waitSec > 0 && broker) {
+      await broker.waitForChange({
+        scope: "agent",
+        sinceSeq: broker.currentSeq(),
+        timeoutSec: waitSec,
+        agentId: leaderId,
+        signal,
+      });
+      if (leaderId !== "owner") store.touchAgentSeen(leaderId);
+      resUpd = taskService.getLeaderUpdates(leaderId, { ...updOpts, ackSeq: null });
+    }
+
+    const out = { ok: true, ...resUpd };
+    if (args.context_id) {
+      out.thread = sideThread
+        ? annotateThreadView(sideThread, readerActorId(ctx), { actor: ctx.rawActor })
+        : null;
+    }
+    return out;
+  }
+
+  if (toolName === "a2a_reply_task") {
+    const taskId = String(args.task_id || "").trim();
+    const body = String(args.body || "").trim();
+    const action = String(args.action || "reply").toLowerCase();
+    if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
+    if (!body && action === "reply") throw makeToolError("回复内容 body 不能为空", "missing_body", 400);
+
+    const existing = store.getTask(taskId);
+    if (!existing) throw makeToolError("任务不存在", "not_found", 404);
+    if (!actorCanControlTaskAsSender(ctx.rawActor, existing)) {
+      throw makeToolError("仅机主或任务发起方可回复或取消该任务", "forbidden", 403);
+    }
+
+    const fromNode = ctx.actorKind === "agent" ? ctx.agentId : existing.from_node || "owner";
+    if (action === "cancel") {
+      const task = taskService.cancel(taskId, { fromNode, reason: body || "canceled via mcp" });
+      return { ok: true, task };
+    }
+    const task = taskService.reply(taskId, {
+      fromNode,
+      body,
+      attachments: Array.isArray(args.attachments) ? args.attachments : [],
+      actor: ctx.rawActor,
+    });
+    return { ok: true, task };
+  }
+
+  if (toolName === "a2a_poll_inbox") {
+    const requestedId = String(args.agent_id || "").trim();
+    if (ctx.actorKind === "agent" && requestedId && requestedId !== ctx.agentId) {
+      throw makeToolError("无权检查其他 Agent 的收件箱", "forbidden", 403);
+    }
+    const targetId = ctx.actorKind === "agent"
+      ? ctx.agentId
+      : requestedId || (ctx.agentId !== "owner" ? ctx.agentId : "");
+    if (!targetId) {
+      throw makeToolError("请使用专属 Agent Token 连接，或在参数中指定 agent_id", "missing_agent_id", 400);
+    }
+    if (ctx.actorKind === "device") {
+      const targetAg = store.getAgent(targetId);
+      if (targetAg && targetAg.device_id !== ctx.rawActor.id) {
+        throw makeToolError("设备凭据无权检查其他设备的 Agent 收件箱", "forbidden", 403);
+      }
+    }
+
+    store.touchAgentSeen(targetId);
+    let checked = taskService.checkAgentInbox(targetId);
+    if (!checked) throw makeToolError(`Agent (${targetId}) 不存在`, "not_found", 404);
+
+    const waitSec = clampWaitSec(args.wait_sec);
+    if (checked.pending_count === 0 && !checked.paused && waitSec > 0 && broker) {
+      await broker.waitForChange({
+        scope: "agent",
+        sinceSeq: broker.currentSeq(),
+        timeoutSec: waitSec,
+        agentId: targetId,
+        signal,
+      });
+      store.touchAgentSeen(targetId);
+      checked = taskService.checkAgentInbox(targetId);
+    }
+
+    if (args.auto_claim && checked.tasks?.length > 0) {
+      try {
+        const claimed = taskService.claimTaskById(checked.tasks[0].id, {
+          claimant: targetId,
+          allowedAgentIds: [targetId],
+        });
+        return {
+          ...checked,
+          claimed_task: claimed,
+        };
+      } catch {
+        // 若并发被抢先认领则退回普通列表结果
+      }
+    }
+    return checked;
+  }
+
+  if (toolName === "a2a_claim_task") {
+    const taskId = String(args.task_id || "").trim();
+    const targetId = ctx.actorKind === "agent"
+      ? ctx.agentId
+      : ctx.actorKind === "device"
+        ? ctx.agentId
+        : ctx.agentId !== "owner"
+          ? ctx.agentId
+          : "";
+    if (targetId) store.touchAgentSeen(targetId);
+    else if (ctx.actorKind === "device") store.touchDeviceSeen(ctx.rawActor.id);
+
+    if (taskId) {
+      const existing = store.getTask(taskId);
+      if (!existing) throw makeToolError("任务不存在", "not_found", 404);
+      if (!actorCanOperateTaskAsWorker(ctx.rawActor, existing, store)) {
+        throw makeToolError("无权以执行方认领此任务", "forbidden", 403);
+      }
+      const allowed = ctx.actorKind === "owner"
+        ? null
+        : ctx.actorKind === "agent"
+          ? [ctx.agentId]
+          : ctx.actorKind === "device"
+            ? store.listAgents({ device_id: ctx.rawActor.id }).map((a) => a.id)
+            : [];
+      const task = taskService.claimTaskById(taskId, {
+        claimant: targetId || (ctx.actorKind === "device" ? ctx.rawActor.id : existing.to_agent_id),
+        allowedAgentIds: allowed,
+        leaseSec: args.lease_sec,
+      });
+      return { ok: true, task };
+    }
+
+    const candidateIds = ctx.actorKind === "device"
+      ? (targetId ? [targetId] : store.listAgents({ device_id: ctx.rawActor.id, enabled: true }).map((a) => a.id))
+      : targetId
+        ? [targetId]
+        : store.listAgents({ enabled: true }).map((a) => a.id);
+    const task = taskService.claimNext({
+      agentIds: candidateIds,
+      claimant: targetId || (ctx.actorKind === "device" ? ctx.rawActor.id : "owner"),
+      leaseSec: args.lease_sec,
+    });
+    return { ok: true, task };
+  }
+
+  if (toolName === "a2a_submit_receipt") {
+    const taskId = String(args.task_id || "").trim();
+    const status = String(args.status || "").trim().toLowerCase();
+    if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
+    if (!status) throw makeToolError("缺少 status", "missing_status", 400);
+
+    const existing = store.getTask(taskId);
+    if (!existing) throw makeToolError("任务不存在", "not_found", 404);
+    if (!actorCanOperateTaskAsWorker(ctx.rawActor, existing, store)) {
+      throw makeToolError("无权以执行方操作此任务", "forbidden", 403);
+    }
+    const actorId = ctx.actorKind === "agent"
+      ? ctx.agentId
+      : ctx.agentId && ctx.agentId !== "owner"
+        ? ctx.agentId
+        : existing.to_agent_id;
+
+    if (status === "completed" || status === "complete") {
+      const summary = String(args.summary || args.text || "").trim();
+      const text = String(args.text || args.summary || "").trim();
+      if (!summary && !text) {
+        throw makeToolError("status=completed 时请提供 summary 或 text", "missing_summary", 400);
+      }
+      const task = taskService.complete(taskId, {
+        actorId,
+        summary: summary || text.slice(0, 200),
+        text: text || summary,
+        attachments: Array.isArray(args.attachments) ? args.attachments : [],
+        actor: ctx.rawActor,
+      });
+      return { ok: true, task };
+    }
+
+    if (status === "input-required" || status === "ask") {
+      const prompt = String(args.prompt || args.text || args.summary || "").trim();
+      const task = taskService.ask(taskId, {
+        actorId,
+        prompt,
+      });
+      return { ok: true, task };
+    }
+
+    if (status === "auth-required" || status === "auth") {
+      const reason = String(args.reason || args.prompt || args.summary || "").trim();
+      const task = taskService.requestAuth(taskId, {
+        actorId,
+        reason,
+        commandPreview: String(args.command_preview || ""),
+        riskLevel: "high",
+      });
+      return { ok: true, task };
+    }
+
+    if (status === "failed" || status === "fail") {
+      const errText = String(args.error || args.reason || args.summary || "execution_failed").trim();
+      const task = taskService.fail(taskId, {
+        actorId,
+        error: errText,
+        retryable: Boolean(args.retryable),
+      });
+      return { ok: true, task };
+    }
+
+    if (status === "heartbeat") {
+      const task = taskService.heartbeat(taskId, {
+        actorId,
+        progress: args.progress || {},
+        leaseSec: args.lease_sec,
+      });
+      return { ok: true, task };
+    }
+
+    throw makeToolError(`不支持的 status 动作: ${status}`, "invalid_status", 400);
+  }
+
+  if (toolName === "a2a_upload_file") {
+    if (!ctx.fileStore) throw makeToolError("FileStore 未就绪", "no_file_store", 500);
+    const name = String(args.name || "").trim();
+    if (!name) throw makeToolError("请提供文件名 name", "missing_name", 400);
+    if (args.content_base64 === undefined && args.content === undefined) {
+      throw makeToolError("请提供 content 或 content_base64", "missing_content", 400);
+    }
+    const buf = args.content_base64 !== undefined
+      ? Buffer.from(String(args.content_base64), "base64")
+      : Buffer.from(String(args.content ?? ""), "utf8");
+    const mime = String(args.mime || "").trim() || guessMimeByFilename(name);
+    const taskId = args.task_id ? String(args.task_id).trim() : null;
+    if (taskId) {
+      const targetTask = store.getTask(taskId);
+      if (!targetTask) throw makeToolError("关联任务不存在", "task_not_found", 404);
+      if (!actorCanSeeTask(ctx.rawActor, targetTask, store)) {
+        throw makeToolError("无权向该任务上传附件", "forbidden", 403);
+      }
+    }
+    const ownerNode = ctx.actorKind === "agent"
+      ? ctx.agentId
+      : ctx.actorKind === "device"
+        ? (ctx.agentId || ctx.rawActor.id)
+        : ctx.agentId && ctx.agentId !== "owner"
+          ? ctx.agentId
+          : "owner";
+    const meta = ctx.fileStore.put({
+      buffer: buf,
+      name,
+      mime,
+      ownerNode,
+      taskId,
+    });
+    const hubUrl = typeof ctx.hubUrlResolver === "function" ? String(ctx.hubUrlResolver() || "") : "";
+    const downloadPath = `/api/v1/files/${meta.id}`;
+    return {
+      ok: true,
+      file: {
+        ...meta,
+        download_path: downloadPath,
+        ...(hubUrl ? { download_url: `${hubUrl}${downloadPath}` } : {}),
+      },
+    };
+  }
+
+  if (toolName === "a2a_read_file") {
+    if (!ctx.fileStore) throw makeToolError("FileStore 未就绪", "no_file_store", 500);
+    const fileId = extractHubFileId(args.uri || "") || extractHubFileId({ file_id: args.file_id });
+    if (!fileId) {
+      throw makeToolError("请提供有效的 file_id 或 hub://files/<id> uri", "invalid_file_id", 400);
+    }
+    const read = ctx.fileStore.readBuffer(fileId);
+    if (!read) throw makeToolError("文件不存在或已过期", "not_found", 404);
+    if (!actorCanAccessFile(ctx.rawActor, read.meta, store)) {
+      throw makeToolError("无权读取该文件", "forbidden", 403);
+    }
+
+    const rawMax = Number(args.max_bytes || 524288);
+    const maxBytes = Math.min(Math.max(Number.isFinite(rawMax) ? Math.trunc(rawMax) : 524288, 1024), 2097152);
+    const hubUrl = typeof ctx.hubUrlResolver === "function" ? String(ctx.hubUrlResolver() || "") : "";
+    const downloadPath = `/api/v1/files/${read.meta.id}`;
+    const downloadUrl = hubUrl ? `${hubUrl}${downloadPath}` : downloadPath;
+
+    if (read.buffer.byteLength > maxBytes) {
+      return {
+        ok: true,
+        file: {
+          ...read.meta,
+          download_path: downloadPath,
+          download_url: downloadUrl,
+        },
+        truncated: true,
+        max_bytes: maxBytes,
+        message: `文件大小 (${read.buffer.byteLength} bytes) 超过直接读取上限 (${maxBytes} bytes)，请通过 download_url 下载查看`,
+      };
+    }
+
+    const reqEnc = String(args.encoding || "auto").toLowerCase();
+    let usedEnc = reqEnc;
+    if (reqEnc === "auto") {
+      const baseMime = String(read.meta.mime || "").split(";")[0].trim().toLowerCase();
+      const textLikeMime =
+        baseMime.startsWith("text/") ||
+        ["application/json", "application/xml", "application/yaml", "application/javascript", "application/typescript", "application/x-sh"].includes(baseMime);
+      const isValidUtf8 = !read.buffer.includes(0) && Buffer.from(read.buffer.toString("utf8"), "utf8").equals(read.buffer);
+      usedEnc = textLikeMime || isValidUtf8 ? "utf8" : "base64";
+    }
+
+    return {
+      ok: true,
+      file: {
+        ...read.meta,
+        download_path: downloadPath,
+        download_url: downloadUrl,
+      },
+      encoding: usedEnc,
+      ...(usedEnc === "utf8"
+        ? { content: read.buffer.toString("utf8") }
+        : { content_base64: read.buffer.toString("base64") }),
+      truncated: false,
+    };
+  }
+
+  const notFoundErr = new Error(`未知 MCP 工具: ${toolName}`);
+  notFoundErr.rpcCode = -32602;
+  throw notFoundErr;
+}

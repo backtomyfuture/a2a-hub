@@ -1,12 +1,19 @@
 import { copyText, escapeHtml } from "../utils.js";
 
-const MCP_TABS = [
-  { id: "http_json", label: "Streamable HTTP 直连（推荐）" },
+export const MCP_TABS = [
+  { id: "http_json", label: "Streamable HTTP 直连" },
   { id: "npx_json", label: "npx 免安装" },
   { id: "stdio_json", label: "本机 ah mcp" },
   { id: "gemini_cli", label: "Gemini CLI" },
   { id: "claude_cli", label: "Claude Code" },
 ];
+
+export function getPreferredMcpTab(mcpOnboarding, platform) {
+  const id = String(platform || mcpOnboarding?.platform || "").toLowerCase();
+  if (id === "gemini") return "gemini_cli";
+  if (id.includes("claude")) return "claude_cli";
+  return "http_json";
+}
 
 export function getMcpConfigSnippet(mcp, tab) {
   if (!mcp) return "";
@@ -17,6 +24,15 @@ export function getMcpConfigSnippet(mcp, tab) {
   return mcp.http_json || "";
 }
 
+function tabMeta(tabId) {
+  return MCP_TABS.find((t) => t.id === tabId) || MCP_TABS[0];
+}
+
+function renderTabChip(tab, { active, preferred }) {
+  const label = preferred ? `${tab.label}（推荐）` : tab.label;
+  return `<button type="button" class="filter-chip ${active ? "active" : ""}" data-onboarding-mcp-tab="${tab.id}">${escapeHtml(label)}</button>`;
+}
+
 // 共享的 Agent 接入提示词面板（供 add-modal 与 agent-drawer 复用，消除双份重复实现）。
 // HTTP 选项卡固定排在 MCP 之前，默认突出推荐方式，避免非技术用户被多协议选项卡淹没。
 export function renderAgentOnboardingSection({
@@ -25,13 +41,20 @@ export function renderAgentOnboardingSection({
   mcpOnboarding = null,
   connectMode = "http",
   mcpTab = "http_json",
+  platform = "",
   showTokenBanner = false,
   compact = false,
 } = {}) {
   const isMcp = Boolean(mcpOnboarding && connectMode === "mcp");
   const activePrompt = isMcp ? mcpOnboarding.mcp_prompt : promptText;
-  const mcpCfgText = isMcp ? getMcpConfigSnippet(mcpOnboarding, mcpTab) : "";
+  const preferredTab = getPreferredMcpTab(mcpOnboarding, platform);
+  const effectiveTab = MCP_TABS.some((t) => t.id === mcpTab) ? mcpTab : preferredTab;
+  const mcpCfgText = isMcp ? getMcpConfigSnippet(mcpOnboarding, effectiveTab) : "";
   const pref = mcpOnboarding?.preferred_connect || "http";
+  const preferredMeta = tabMeta(preferredTab);
+  const currentMeta = tabMeta(effectiveTab);
+  const otherTabs = MCP_TABS.filter((t) => t.id !== preferredTab);
+  const currentIsPreferred = effectiveTab === preferredTab;
 
   return `
     ${
@@ -55,15 +78,24 @@ export function renderAgentOnboardingSection({
       isMcp
         ? `<div class="card stack-sm" style="padding:${compact ? "10px" : "12px"};background:var(--bg)">
             <div class="row-between">
-              <span style="font-weight:600;font-size:12px">步骤 1：在客户端添加 MCP 服务</span>
+              <span style="font-weight:600;font-size:12px">步骤 1：在客户端添加 MCP 服务${currentIsPreferred ? ` · 推荐接法：${escapeHtml(preferredMeta.label)}` : ` · 当前：${escapeHtml(currentMeta.label)}`}</span>
               <button type="button" class="btn btn-sm btn-secondary" data-onboarding-copy-mcp>复制 MCP 配置</button>
             </div>
-            <div class="filter-bar">
-              ${MCP_TABS.map(
-                (t) => `<button type="button" class="filter-chip ${mcpTab === t.id ? "active" : ""}" data-onboarding-mcp-tab="${t.id}">${escapeHtml(t.label)}</button>`
-              ).join("")}
-            </div>
+            ${
+              currentIsPreferred
+                ? ""
+                : `<button type="button" class="btn btn-ghost btn-sm" data-onboarding-mcp-tab="${preferredTab}">改回推荐接法（${escapeHtml(preferredMeta.label)}）</button>`
+            }
             <div class="code-box" style="max-height:${compact ? "130px" : "150px"}">${escapeHtml(mcpCfgText)}</div>
+            <div class="adv-callout" data-claude-mcp-warning>
+              桌面 Claude Code 必须单独新建一个总管（Leader），使用该总管自己的 ah_ag_ Token。不要用机主 Owner Token，也不要无参数直接跑 ah mcp（它默认会读取机主 Token）。
+            </div>
+            <details class="adv-details" ${currentIsPreferred ? "" : "open"}>
+              <summary>其他客户端接入方式</summary>
+              <div class="filter-bar">
+                ${otherTabs.map((t) => renderTabChip(t, { active: effectiveTab === t.id, preferred: false })).join("")}
+              </div>
+            </details>
           </div>`
         : ""
     }
@@ -79,21 +111,24 @@ export function bindAgentOnboardingEvents(container, {
   mcpOnboarding = null,
   connectMode = "http",
   mcpTab = "http_json",
+  platform = "",
   onChange,
 } = {}) {
   if (!container) return;
   const isMcp = Boolean(mcpOnboarding && connectMode === "mcp");
-  const mcpCfgText = isMcp ? getMcpConfigSnippet(mcpOnboarding, mcpTab) : "";
+  const preferredTab = getPreferredMcpTab(mcpOnboarding, platform);
+  const effectiveTab = MCP_TABS.some((t) => t.id === mcpTab) ? mcpTab : preferredTab;
+  const mcpCfgText = isMcp ? getMcpConfigSnippet(mcpOnboarding, effectiveTab) : "";
   const activePrompt = isMcp ? mcpOnboarding.mcp_prompt : promptText;
 
   container.querySelectorAll("[data-onboarding-connect]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      onChange?.({ connectMode: btn.getAttribute("data-onboarding-connect") || "http", mcpTab });
+      onChange?.({ connectMode: btn.getAttribute("data-onboarding-connect") || "http", mcpTab: effectiveTab });
     });
   });
   container.querySelectorAll("[data-onboarding-mcp-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      onChange?.({ connectMode, mcpTab: btn.getAttribute("data-onboarding-mcp-tab") || "http_json" });
+      onChange?.({ connectMode, mcpTab: btn.getAttribute("data-onboarding-mcp-tab") || preferredTab });
     });
   });
   container.querySelector("[data-onboarding-copy-mcp]")?.addEventListener("click", () => {

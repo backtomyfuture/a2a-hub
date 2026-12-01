@@ -11,10 +11,11 @@ a2a-hub 会在你的机器上按任务拉起本机 CLI，并提供 HTTP API、MC
 ## 信任模型
 
 - **三类 Token，按身份隔离。**
-  - 机主 Token（`ah_owner_`，写入 `0600` 的 `app.env` / `AH_API_TOKEN`）：控制台、CLI 管理与审批签名的全权限。浏览器也可在首次用 `?token=` 校验后改走 `HttpOnly; SameSite=Lax` 的 `ah_session` Cookie，并把地址栏里的 Token 去掉。
+  - 机主 Token（`ah_owner_`，写入 `0600` 的 `app.env` / `AH_API_TOKEN`）：控制台、CLI 管理与审批签名的全权限。浏览器也可在首次用 `?token=` 校验后改走 `HttpOnly; SameSite=Lax` 的 `ah_session` Cookie，并把地址栏里的 Token 去掉。日常本机打开控制台应优先使用启动日志里的一次性登录链接（见下），避免把长期 Token 写进网址。
   - 设备 Token（`ah_dev_`）：只存 sha256。电脑节点用它同步自己的 `workers.json`、长轮询，并操作本机 Worker 的任务；不能调用总管派单 / 只读协作工具。
   - Agent Token（`ah_ag_`）：只存 sha256，绑定某一个 Agent。`role=worker` 只能取单、回执和访问已授权附件；`role=leader` 可以派单、跟单，并**只读**查看其他总管的线程和任务。Token 用常量时间比较，不能靠请求头冒充其他节点。
 - **本机配置是可信的，任务正文是不可信的。** 真正会在电脑上执行的命令、工作目录和审批策略只来自该电脑本地的 `workers.json` 白名单。任务参数里一旦出现 `EXEC_CONTROL_KEYS`（`command`、`cmd`、`argv`、`args`、`cwd`、`workdir`、`shell`、`env`、`timeout`、`timeout_sec`、`resume_command`、`approval_policy`、`verify`），请求会被直接拒收。
+- **本机一次性登录码（`?login=ah_login_...`）。** 只为避免把长期机主 Token 写进本机启动提示和浏览器历史。兑换时同时校验：真实 TCP 对端属于回环地址（`127.0.0.0/8`、`::1`，含 `::ffff:127.*`），以及 `Host` 为本机回环主机名（`localhost` / `127.0.0.1` / `[::1]`，可带端口；空 Host 也接受）。不信任 `X-Forwarded-For`。经 Tailscale Funnel / Cloudflare Tunnel 到达的公网域名会被拒绝，且不核销该码。码本身是 144-bit 一次性随机数，默认 5 分钟过期、用完即废。失败时 302 回干净的 `/`，不种 Cookie、不回显失败原因。
 - **A2A 八态是唯一状态机。** 任务只在 `submitted`、`working`、`input-required`、`auth-required`、`completed`、`failed`、`canceled`、`rejected` 之间迁移；消息日志只追加。
 - **多 Leader 只读不等于可写。** 总管用自己的 `ah_ag_` Token 可以看别人的线程和任务（带 `from_node` / `mine`），也可以对他人**已终态**的任务做接力（新任务记在自己名下，源任务与源水位不动）。回复、取消、文件上传到别人的任务、以及推进水位，仍只允许机主或 `from_node` 等于当前调用者。每个 Leader 的水位按 `actor_id` 隔离；`a2a_list_threads`、`a2a_get_thread`、`a2a_get_task` 只读，不写任何水位。他人的协作流在只读视图里只给进度摘要，完整目标与步骤只有发起方和机主能看。
 - **Agent 与守护进程是同一个系统用户。** 被拉起的 CLI 读得到守护进程读得到的一切，包括配置目录里的 `app.env` 与（在 Hub 主机上的）`approval_key.pem`。本项目不提供沙箱。
@@ -28,6 +29,7 @@ a2a-hub 会在你的机器上按任务拉起本机 CLI，并提供 HTTP API、MC
 | 任务正文里的提示注入改写执行方式 | 可执行命令不从任务参数读取；参数树里出现 `EXEC_CONTROL_KEYS` 直接拒收 |
 | 冒写审批决定 | 仅机主（`owner`）可通过控制台、`ah present`、一次性审批链接或已配置的飞书渠道调用 `decideApproval`。Hub 用本机 Ed25519 私钥（`approval_key.pem`，权限 `0600`）签名，远端设备执行前必须用预置的 `hubPublicKey` 验签。签名绑定任务、审批请求与决定值；过期、已使用或非最新 `request_id` 的决定会被拒绝 |
 | 未授权调用 API / 控制台 / MCP | 除 `GET /api/v1/health`、`/.well-known/agent.json`、静态控制台资源和一次性 `/approve/<令牌>` 确认页外，接口校验机主 Token、会话 Cookie、设备 Token 或 Agent Token，并按 `actor.kind` / `role` 限制可写范围。MCP 工具错误以 JSON-RPC `result.isError` + `structuredContent.error` 返回，而不是 HTTP 403 |
+| 经公网隧道兑原本机一次性登录码 | 兑换同时校验真实 TCP 回环与 `Host` 回环主机名，不信任 `X-Forwarded-For`；拒绝时不核销 144-bit 一次性码，失败只 302 到 `/` |
 | 一个总管改另一个总管的水位或代为回复 | 水位表以 `actor_id` 为主键；读工具不推进水位；回复与取消走「发起方控制」检查，全局可见不会变成全局可写 |
 | 告警渠道意外泄露凭据 | 飞书 / Bark / Telegram / 通用 Webhook 在发送失败详情前会脱敏 Bearer / `ah_*` Token 及 URL 敏感查询参数，并截断摘要 |
 | 从外部连入执行节点 | 电脑节点与独立 Agent Daemon 只发起出站 HTTP(S) 请求，不开放入站端口，不做反向隧道 |

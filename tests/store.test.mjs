@@ -196,3 +196,63 @@ test("FileLinks & Backfill: 多任务绑定、幂等关联与历史库自动回�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("HubStore: afterCommit 仅在顶层事务成功提交后触发，失败与内层 SAVEPOINT 回滚不得误触发", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new HubStore(path.join(dir, "hub.db"));
+    const hooks = [];
+
+    assert.throws(() => {
+      store.transaction(() => {
+        store.afterCommit(() => hooks.push("outer-fail"));
+        store.upsertDevice({ id: "dev-fail", name: "Fail" });
+        store.transaction(() => {
+          store.afterCommit(() => hooks.push("inner-ok"));
+          store.upsertDevice({ id: "dev-inner", name: "Inner" });
+        });
+        throw new Error("boom-outer");
+      });
+    }, /boom-outer/);
+    assert.deepEqual(hooks, [], "失败的顶层事务不得触发 afterCommit");
+    assert.equal(store.getDevice("dev-fail"), null);
+    assert.equal(store.getDevice("dev-inner"), null);
+
+    assert.throws(() => {
+      store.transaction(() => {
+        store.afterCommit(() => hooks.push("outer-kept"));
+        store.upsertDevice({ id: "dev-keep", name: "Keep" });
+        store.transaction(() => {
+          store.afterCommit(() => hooks.push("inner-rolled"));
+          store.upsertDevice({ id: "dev-rolled", name: "Rolled" });
+          throw new Error("boom-inner");
+        });
+      });
+    }, /boom-inner/);
+    assert.deepEqual(hooks, [], "内层 SAVEPOINT 失败导致顶层回滚时，已登记的 afterCommit 也不得触发");
+    assert.equal(store.getDevice("dev-keep"), null);
+    assert.equal(store.getDevice("dev-rolled"), null);
+
+    store.transaction(() => {
+      store.afterCommit(() => hooks.push("outer-ok"));
+      store.upsertDevice({ id: "dev-ok", name: "Ok" });
+      try {
+        store.transaction(() => {
+          store.afterCommit(() => hooks.push("inner-should-drop"));
+          store.upsertDevice({ id: "dev-rolled-by-sp", name: "RolledBySp" });
+          throw new Error("boom-savepoint");
+        });
+      } catch (err) {
+        if (!/boom-savepoint/.test(err.message)) throw err;
+      }
+      store.afterCommit(() => hooks.push("outer-after-inner-rollback"));
+    });
+    assert.deepEqual(hooks, ["outer-ok", "outer-after-inner-rollback"]);
+    assert.ok(store.getDevice("dev-ok"));
+    assert.equal(store.getDevice("dev-rolled-by-sp"), null, "内层 SAVEPOINT 写入应被回滚");
+
+    store.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

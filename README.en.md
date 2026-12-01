@@ -98,7 +98,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 
 The image defaults to `AH_NO_DEVICE=1`: it runs the control plane only, and does not mount an empty local worker pool inside the container.
 
-> **Railway note**: The repo uses [`.railway/railway.ts`](.railway/railway.ts) (Infrastructure as Code). The default volume name is the neutral `a2a-hub-data`. Adjust region and size for your own project and **keep the `/data` volume mount**, otherwise `railway config apply` detaches the data volume. Set `PORT=8787` and `AH_API_TOKEN` as service variables. Run `railway config plan` to preview changes first.
+> **Railway note**: The repo uses [`.railway/railway.ts`](.railway/railway.ts) (Infrastructure as Code). The default volume name is the neutral `a2a-hub-data`. Adjust region and size for your own project and **keep the `/data` volume mount**, otherwise `railway config apply` detaches the data volume. If an existing deployment still uses the old volume name `lobe-a2a-hub-volume`, rename that volume to `a2a-hub-data` in the Railway console (or migrate the data) before `railway config apply`, so the service does not mount a new empty volume. Set `PORT=8787` and `AH_API_TOKEN` as service variables. Run `railway config plan` to preview changes first.
 
 <details>
 <summary>Developer mode: run from a git checkout</summary>
@@ -118,7 +118,7 @@ node bin/ah.mjs up      # initialize and start the Hub in the foreground (add --
 
 - **26 auto-discovered local CLIs and a real concurrency pool**: Claude Code, Codex, OpenCode, Amp, Droid, Grok, Cursor, Copilot, Qwen, Kimi, and more (full list in the [ecosystem guide](docs/ecosystem.md)). Each host runs up to `maxConcurrent = 4` tasks in parallel and serializes the same `(context_id, worker_key)` so native `--resume` sessions stay intact.
 - **12 cloud and desktop presets**: Muse and AutoClaw as leaders, plus Gemini Desktop, Amazon Quick, Grok Bot, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, Today AI, and a generic template — each with a scoped token and a ready-to-paste onboarding prompt.
-- **Native MCP**: a zero-dependency MCP server (Streamable HTTP at `/api/v1/mcp`, plus stdio via `ah mcp`) with 18 tools. Leaders can dispatch, read other leaders' threads, and relay completed tasks.
+- **Native MCP**: a zero-dependency MCP server (Streamable HTTP at `/api/v1/mcp`, plus stdio via `ah mcp`) with 19 tools. Leaders can dispatch, read other leaders' threads, and relay completed tasks.
 - **End-to-end attachments**: dispatches, replies, questions, and receipts can carry `hub://files/<id>`. Fan-out grants download access to every target node.
 - **Strict safety boundaries**: task payloads cannot inject `command`, `cwd`, or `env` (`HTTP 400`). `auth-required` tasks are unlocked only by the owner's Ed25519 signature, verified locally on the worker host. See [`SECURITY.md`](SECURITY.md).
 - **Zero-build Web console**: light/dark themes, with tabs **首页概览**, **Agent 与电脑**, **任务记录**, and **定时任务**.
@@ -148,9 +148,9 @@ The Gemini and Amazon Quick templates generate MCP-based onboarding prompts by d
 
 ---
 
-## MCP tools (18)
+## MCP tools (19)
 
-Leaders (`role=leader`) see register, 12 leader tools, and 2 file tools. Workers (`role=worker`) see register, 3 worker tools, and the file tools. The owner can see all 18. Device credentials cannot call leader tools.
+Leaders (`role=leader`) see register, 13 leader tools, and 2 file tools. Workers (`role=worker`) see register, 3 worker tools, and the file tools. The owner can see all 19. Device credentials cannot call leader tools.
 
 | Tool | Who can call it | Purpose |
 | --- | --- | --- |
@@ -166,6 +166,7 @@ Leaders (`role=leader`) see register, 12 leader tools, and 2 file tools. Workers
 | `a2a_list_threads` | Leader / owner | Read-only thread list (`scope=all\|mine`) with `from_node` / `mine`; does not advance watermarks |
 | `a2a_get_thread` | Leader / owner | Read-only thread view; missing threads return 404; does not advance watermarks |
 | `a2a_get_task` | Leader / owner | Read-only task, receipt, attachments, and workflow summary; does not advance watermarks |
+| `a2a_inspect` | Leader / owner | One-call read-only inspect (`overview` / `task` / `context`); does not advance watermarks |
 | `a2a_reply_task` | Leader / owner | Reply to `input-required` or cancel an open task — only for tasks you started |
 | `a2a_poll_inbox` | Worker / owner | Poll the inbox, with optional long-poll wait |
 | `a2a_claim_task` | Worker / owner | Claim a task and receive the prompt, questions, and thread history |
@@ -173,7 +174,7 @@ Leaders (`role=leader`) see register, 12 leader tools, and 2 file tools. Workers
 | `a2a_upload_file` | Authenticated roles | Upload a file and get `hub://files/<id>` for dispatch / reply / receipt attachments |
 | `a2a_read_file` | Authenticated roles | Read a file already authorized to the current actor (utf8 text / base64 binary) |
 
-The three read tools (`a2a_list_threads`, `a2a_get_thread`, `a2a_get_task`) and `a2a_check_updates` with a `context_id` never let one leader advance another leader's watermark. Replies and cancellations still belong to the original sender.
+The read tools (`a2a_list_threads`, `a2a_get_thread`, `a2a_get_task`, `a2a_inspect`) and `a2a_check_updates` with a `context_id` never let one leader advance another leader's watermark. Replies and cancellations still belong to the original sender.
 
 ---
 

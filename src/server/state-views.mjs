@@ -1,0 +1,255 @@
+// 控制台状态快照与 Agent 公开列表视图（供 HTTP 与 MCP 共用）。
+
+import { DAEMON_VERSION, loadWorkersJson } from "../core/config.mjs";
+import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
+import { suggestAgentsForPlaybook } from "../core/playbooks.mjs";
+import { getAgentQueueDepthMap } from "../core/hub-health.mjs";
+
+export function enrichStateSnapshot(deps, now = Date.now()) {
+  const {
+    store, broker, configDir, hubDeviceId, taskService, schedules,
+    getHubUrl, getOwnerToken, approvalPublicKey, notifier,
+  } = deps;
+  const devicesRaw = store.listDevices();
+  const agentsRaw = store.listAgents();
+  const devMap = new Map(devicesRaw.map((d) => [d.id, d]));
+  const localWorkerMap = new Map(
+    (loadWorkersJson(configDir) || []).filter((w) => w && w.key).map((w) => [String(w.key), w])
+  );
+
+  const devices = devicesRaw.map((d) => {
+    const devAgents = agentsRaw.filter((a) => a.device_id === d.id);
+    return {
+      ...d,
+      is_local: Boolean(hubDeviceId && d.id === hubDeviceId),
+      online: broker.isDeviceOnline(d, now),
+      connected: broker.isDeviceConnected(d.id),
+      worker_count: devAgents.length,
+      active_count: devAgents.filter((a) => Boolean(a.active_task_id)).length,
+    };
+  });
+
+  const agents = agentsRaw.map((a) => {
+    const dev = a.device_id ? devMap.get(a.device_id) : null;
+    const isLocalWorker = Boolean(hubDeviceId && a.kind === "device-worker" && a.device_id === hubDeviceId);
+    const localCfg = isLocalWorker ? localWorkerMap.get(a.worker_key) : null;
+    return {
+      ...a,
+      device_name: dev?.name || "",
+      is_local_worker: isLocalWorker,
+      ...(localCfg
+        ? {
+            worker_config: {
+              command: localCfg.command || "",
+              resume_command: localCfg.resume_command || "",
+              cwd: localCfg.cwd || "",
+              model_flag: localCfg.model_flag || "",
+              timeout_sec: Number(localCfg.timeout_sec || 600),
+            },
+          }
+        : {}),
+      online: broker.isAgentOnline(a, devMap, now),
+      connected: a.kind === "device-worker" && a.device_id ? broker.isDeviceConnected(a.device_id) : broker.isAgentConnected(a.id),
+    };
+  });
+
+  const tasks = store.listTasks({ limit: 300, summaryOnly: true });
+  const threads = taskService.listThreads({ limit: 200, includeTasks: false });
+  const pendingActions = tasks.filter((t) => t.state === "auth-required" || t.state === "input-required").map((t) => {
+    const full = store.getTask(t.id);
+    return {
+      ...t,
+      attachments: full?.attachments || [],
+      messages: store.listMessages(t.id),
+    };
+  });
+  const scheduleList = schedules ? schedules.listWithStatus(null, now) : [];
+  const playbooks =
+    typeof store.listPlaybooks === "function"
+      ? store.listPlaybooks().map((p) => ({
+          ...p,
+          suggested_agents: suggestAgentsForPlaybook(p, agents),
+        }))
+      : [];
+  const rawWorkflowRuns = typeof store.listWorkflowRuns === "function" ? store.listWorkflowRuns({ limit: 60 }) : [];
+  const workflowRuns = rawWorkflowRuns.map((r) => {
+    const curIdx = Number(r.current_step_index ?? 0);
+    const steps = Array.isArray(r.steps) ? r.steps : [];
+    return {
+      id: r.id,
+      context_id: r.context_id,
+      playbook_id: r.playbook_id ?? null,
+      playbook_name: r.playbook_name || "",
+      title: r.title,
+      status: r.status,
+      current_step_index: curIdx,
+      total_steps: steps.length,
+      current_step_name: steps[curIdx]?.name || "",
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    };
+  });
+
+  // 独立按待确认/受阻状态查询，避免最近已完成的大量历史 run 把待处理卡片挤出前 60 条窗口
+  const confirmRuns =
+    typeof store.listWorkflowRuns === "function"
+      ? store.listWorkflowRuns({ states: ["waiting_confirm", "paused_error"], limit: 60 })
+      : [];
+  const confirmTaskIds = [
+    ...new Set(
+      confirmRuns.flatMap((r) => {
+        const curState = r.step_states?.[r.current_step_index];
+        return Array.isArray(curState?.task_ids) ? curState.task_ids : [];
+      })
+    ),
+  ];
+  const confirmTaskMap = new Map();
+  if (confirmTaskIds.length) {
+    const ph = confirmTaskIds.map(() => "?").join(",");
+    const rows = store.db.prepare(`SELECT * FROM tasks WHERE id IN (${ph})`).all(...confirmTaskIds);
+    for (const row of rows) {
+      const parsedReceipt = (() => {
+        try {
+          return row.receipt_json ? JSON.parse(row.receipt_json) : null;
+        } catch {
+          return null;
+        }
+      })();
+      const parsedAtts = (() => {
+        try {
+          return JSON.parse(row.attachments_json || "[]");
+        } catch {
+          return [];
+        }
+      })();
+      confirmTaskMap.set(row.id, {
+        id: row.id,
+        to_agent_id: row.to_agent_id,
+        state: row.state,
+        receipt: parsedReceipt,
+        error_message: row.error_message || null,
+        attachments: Array.isArray(parsedAtts) ? parsedAtts : [],
+      });
+    }
+  }
+
+  const pendingConfirms = confirmRuns.map((r) => {
+    const curIdx = Number(r.current_step_index ?? 0);
+    const curState = r.step_states?.[curIdx] || null;
+    const stepTasks = (curState?.task_ids || [])
+      .map((id) => confirmTaskMap.get(id))
+      .filter(Boolean)
+      .map((t) => {
+        const rawText = String(t.receipt?.text || "");
+        const truncatedText = rawText.length > 2400 ? rawText.slice(0, 2400) : rawText;
+        return {
+          id: t.id,
+          to_agent_id: t.to_agent_id,
+          state: t.state,
+          receipt: t.receipt
+            ? {
+                summary: String(t.receipt.summary || "").slice(0, 600),
+                text: truncatedText,
+                ...(rawText.length > 2400 ? { text_truncated: true } : {}),
+                attachments: t.receipt.attachments || [],
+              }
+            : null,
+          error_message: t.error_message || null,
+          attachments: t.attachments || [],
+        };
+      });
+    return {
+      id: r.id,
+      context_id: r.context_id,
+      playbook_id: r.playbook_id ?? null,
+      playbook_name: r.playbook_name || "",
+      title: r.title,
+      status: r.status,
+      current_step_index: curIdx,
+      error_message: r.error_message || null,
+      updated_at: r.updated_at,
+      created_at: r.created_at,
+      steps: (r.steps || []).map((s) => ({ key: s.key, name: s.name, mode: s.mode, agents: s.agents })),
+      step_states: (r.step_states || []).map((ss, idx) => ({
+        index: ss.index ?? idx,
+        key: ss.key,
+        name: ss.name,
+        status: ss.status,
+        round: ss.round || 0,
+        task_ids: ss.task_ids || [],
+        error: ss.error || "",
+        ...(idx === curIdx && ss.summary ? { summary: String(ss.summary).slice(0, 2400) } : {}),
+      })),
+      step_tasks: stepTasks,
+    };
+  });
+
+  return {
+    seq: broker.currentSeq(),
+    version: DAEMON_VERSION,
+    hub_url: getHubUrl(),
+    hub_device_id: hubDeviceId,
+    hub_timezone: schedules ? schedules.defaultTimezone() : DEFAULT_TIMEZONE,
+    public_key: approvalPublicKey,
+    auth_required: Boolean(getOwnerToken()),
+    notifier: notifier ? notifier.configuredChannels() : {},
+    devices,
+    agents,
+    tasks,
+    threads,
+    pending_actions: pendingActions,
+    playbooks,
+    workflow_runs: workflowRuns,
+    pending_confirms: pendingConfirms,
+    schedules: scheduleList,
+  };
+}
+
+export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
+  const { store, broker } = deps;
+  const opts = typeof optsOrNow === "object" && optsOrNow !== null ? optsOrNow : { now: optsOrNow };
+  const now = Number(opts.now || Date.now());
+  const devicesRaw = store.listDevices();
+  const devMap = new Map(devicesRaw.map((d) => [d.id, d]));
+  const queueMap = getAgentQueueDepthMap(store);
+  const list = store.listAgents().map((a) => {
+    const dev = a.device_id ? devMap.get(a.device_id) : null;
+    const online = broker.isAgentOnline(a, devMap, now);
+    const queue_depth = Number(queueMap.get(a.id) || 0);
+    const base = {
+      id: a.id,
+      kind: a.kind,
+      device_id: a.device_id,
+      device_name: dev?.name || "",
+      worker_key: a.worker_key,
+      name: a.name,
+      role: a.role,
+      platform: a.platform,
+      summary: a.summary,
+      skills: a.skills,
+      tools: a.tools,
+      models: a.models,
+      default_model: a.default_model,
+      transport: a.transport,
+      enabled: a.enabled,
+      online,
+      queue_depth,
+      active_task_id: a.active_task_id,
+      last_seen_at: a.last_seen_at,
+    };
+    if (actor.kind === "owner") {
+      return {
+        ...a,
+        device_name: dev?.name || "",
+        online,
+        queue_depth,
+      };
+    }
+    return base;
+  });
+  return list.filter((a) => {
+    if (opts.onlyEnabled && !a.enabled) return false;
+    if (opts.onlyOnline && !a.online) return false;
+    return true;
+  });
+}

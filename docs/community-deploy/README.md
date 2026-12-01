@@ -37,4 +37,4 @@
 
 ## Railway（官方路径，不在本目录）
 
-Railway 配置在仓库根目录 [`.railway/railway.ts`](../../.railway/railway.ts)。默认数据卷名为中性的 `a2a-hub-data`。部署到自己的项目前，请按实际情况修改区域和容量，**务必保留 `/data` 的卷挂载声明**，并在服务变量里显式设置 `PORT=8787` 与 `AH_API_TOKEN`。改动前先用 `railway config plan` 预览，避免把数据卷从服务上摘掉。
+Railway 配置在仓库根目录 [`.railway/railway.ts`](../../.railway/railway.ts)。默认数据卷名为中性的 `a2a-hub-data`。部署到自己的项目前，请按实际情况修改区域和容量，**务必保留 `/data` 的卷挂载声明**，并在服务变量里显式设置 `PORT=8787` 与 `AH_API_TOKEN`。若现网实例仍在使用旧卷名 `lobe-a2a-hub-volume`，请在 `railway config apply` 前先于 Railway 控制台把卷改名为 `a2a-hub-data`，或把数据迁到新卷，避免切出空卷。改动前先用 `railway config plan` 预览，避免把数据卷从服务上摘掉。

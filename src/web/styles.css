@@ -744,6 +744,18 @@ button.run-bar:hover { transform: scaleY(1.18); opacity: 0.9; }
   margin-bottom: 10px;
   color: var(--text);
 }
+.adv-details .field:first-child {
+  margin-top: 0;
+}
+.adv-callout {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.55;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--warning-soft);
+  color: var(--warning);
+}
 /* Dashboard Minimalist Command Center */
 .kpi-strip {
   display: grid;
@@ -1817,4 +1829,112 @@ form.action-reply-row { grid-template-columns: minmax(0, 1fr) auto auto; }
 }
 .home-anomaly-chip:hover {
   filter: brightness(0.95);
+}
+
+/* 首页冷启动：5 分钟第一条回执引导。有任务后不再渲染，不打扰正常看板。 */
+.home-onboarding {
+  margin-bottom: 16px;
+  padding: 18px 20px 16px;
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--primary) 22%, var(--border));
+  background: color-mix(in srgb, var(--primary-soft) 70%, var(--surface));
+  box-shadow: var(--shadow);
+}
+.home-onboarding-head {
+  margin-bottom: 14px;
+}
+.home-onboarding-title {
+  margin: 0 0 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+.home-onboarding-lead {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+  max-width: 46rem;
+}
+.home-onboarding-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.home-onboarding-step {
+  min-width: 0;
+}
+.home-onboarding-action {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0;
+  padding: 12px;
+  text-align: left;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+button.home-onboarding-action:hover {
+  border-color: var(--border-strong);
+}
+.home-onboarding-action.is-static {
+  cursor: default;
+}
+.home-onboarding-step.is-current .home-onboarding-action {
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 18%, transparent);
+}
+.home-onboarding-step.is-done .home-onboarding-action {
+  border-color: color-mix(in srgb, var(--success) 35%, var(--border));
+}
+.home-onboarding-index {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 650;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.home-onboarding-step.is-current .home-onboarding-index {
+  background: var(--primary);
+  color: #fff;
+}
+.home-onboarding-step.is-done .home-onboarding-index {
+  background: var(--success-soft);
+  color: var(--success);
+}
+.home-onboarding-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.home-onboarding-copy strong {
+  font-size: 13px;
+  font-weight: 650;
+}
+.home-onboarding-copy span {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+@media (max-width: 900px) {
+  .home-onboarding-steps { grid-template-columns: 1fr; }
 }

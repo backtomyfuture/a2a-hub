@@ -94,10 +94,15 @@ test("CLI Setup & Doctor: ah up / ah join 配置生成与只读健康巡检", as
     assert.deepEqual(resolveSkillsForHost({ mode: "agent", agentRole: "worker" }), ["ah-inbox"]);
     assert.deepEqual(resolveSkillsForHost({ mode: "agent", agentRole: "leader" }), ["ah-inbox", "ah"]);
 
-    const silentIo = { log() {}, error() {} };
+    const logs = [];
+    const silentIo = { log(...args) { logs.push(args.join(" ")); }, error() {} };
     const hubRes = await runHubSetup({ configDir: dir, skipSkill: true, io: silentIo });
     assert.equal(hubRes.config.mode, "hub");
     assert.ok(hubRes.token.startsWith("ah_owner_"));
+    const setupLog = logs.join("\n");
+    assert.ok(setupLog.includes(`（控制台: `) && setupLog.includes("/）"), "初始化应打印干净的控制台地址");
+    assert.equal(setupLog.includes("?token="), false, "初始化日志不得把长期机主 Token 拼进控制台 URL");
+    assert.ok(setupLog.includes("请勿把长期口令写进网址或书签"));
 
     const docCode = await runDoctor({ configDir: dir, io: silentIo });
     assert.equal(docCode, 0);
