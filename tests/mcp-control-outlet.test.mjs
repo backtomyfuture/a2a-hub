@@ -5,10 +5,9 @@ import path from "node:path";
 import test from "node:test";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { HTTP_CONTROLLER_LEASE_MS } from "../src/core/controller-presence.mjs";
-import { isControlPlaneLeader } from "../src/core/control-plane.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { buildHubBrief, HubHealthMonitor } from "../src/core/hub-health.mjs";
-import { agentsInOnlineCount, isControlPlaneLeader as webIsControlPlaneLeader, onlineFractionLabel } from "../src/web/utils.js";
+import { agentsInOnlineCount } from "../src/web/utils.js";
 
 function callTool(client, id, name, arguments_) {
   return client.post("/api/v1/mcp", {
@@ -273,18 +272,13 @@ test("控制出口阶段 A：HTTP 3 分钟在场租约、DELETE 立即离场，�
     const worker = listedAgents.find((a) => a.id === "worker-1");
     const museAgent = listedAgents.find((a) => a.id === "muse");
     assert.ok(worker && museAgent);
-    assert.equal(isControlPlaneLeader(museAgent), true);
-    assert.equal(webIsControlPlaneLeader(museAgent), true);
-    assert.equal(isControlPlaneLeader(worker), false);
     const countable = agentsInOnlineCount([museAgent, { ...worker, enabled: true }]);
-    assert.equal(countable.some((a) => a.id === "muse"), false);
+    assert.ok(countable.some((a) => a.id === "muse"));
     assert.ok(countable.some((a) => a.id === worker.id));
-    assert.equal(onlineFractionLabel([museAgent]), "");
-    assert.equal(onlineFractionLabel([museAgent, { ...worker, enabled: false }]), "已暂停");
 
     const brief = buildHubBrief({ store: rt.store, broker: rt.broker, now: Date.now() });
-    assert.equal(brief.counts.agents_total, 1);
-    assert.equal(brief.counts.agents_total === listedAgents.length, false);
+    assert.equal(brief.counts.agents_total, listedAgents.length);
+    assert.ok(listedAgents.some((a) => a.id === "muse"));
 
     rt.store.touchAgentSeen("muse", Date.now() - 2 * 60 * 60_000, 0);
     const mon = new HubHealthMonitor({
@@ -293,6 +287,6 @@ test("控制出口阶段 A：HTTP 3 分钟在场租约、DELETE 立即离场，�
       envResolver: () => ({ AH_ORPHAN_TASK_MIN: "0", AH_OFFLINE_ALERT_MIN: "15" }),
     });
     const evs = mon.tick(Date.now());
-    assert.equal(evs.some((e) => e.type === "agent.offline" && e.agentId === "muse"), false);
+    assert.equal(evs.some((e) => e.type === "agent.offline" && e.agentId === "muse"), true);
   });
 });

@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- **中台 MCP 控制出口（阶段 A）**：系统设置新增「允许外部助手指挥中台」。机主可签发、命名、轮换、撤销独立的 `ah_ctl_` 控制端凭证（不写入 `agents` 表），用该凭证经 Streamable HTTP、Claude Code 或 `ah mcp --token` 指挥中台。派单 `from_node` 对应该凭证，水位按凭证隔离；权限对齐 Leader 控制面，控制端可管理自己的 `edge` 定时条目，但不能审批或改 `driver=hub` 调度。在场按 MCP 会话（HTTP 3 分钟活动租约，stdio 随进程进出，`DELETE /api/v1/mcp` 立即结束），不计入助手在线，也不触发「主调度 Leader 已失联」。既有无设备的独立/云端 Leader 仍可连接，但同样不再计入上述在场统计。签发接口不接受自选 id。机主 Token 过渡期仍可连 MCP，但不推荐。指挥中台的官方路径改为设置页出口。
+- **中台 MCP 控制出口（阶段 A）**：系统设置新增「允许外部助手指挥中台」。机主可签发、命名、轮换、撤销独立的 `ah_ctl_` 控制端凭证（不写入 `agents` 表），用该凭证经 Streamable HTTP、Claude Code 或 `ah mcp --token` 指挥中台。派单 `from_node` 对应该凭证，水位按凭证隔离；权限对齐 Leader 控制面，控制端可管理自己的 `edge` 定时条目，但不能审批或改 `driver=hub` 调度。在场按 MCP 会话（HTTP 3 分钟活动租约，stdio 随进程进出，`DELETE /api/v1/mcp` 立即结束），不计入助手在线，也不触发「主调度 Leader 已失联」。Muse 等常驻总管仍是助手名单里的在线节点。签发接口不接受自选 id。机主 Token 过渡期仍可连 MCP，但不推荐。指挥中台的官方路径改为设置页出口。
 
 - **MCP 工具补齐 outputSchema**：全部 24 个工具（含 `a2a_inspect`、定时任务工具组和 `a2a_prepare_upload`）在 `tools/list` 中带上与实际返回对齐的 `outputSchema`。`tools/call` 成功结果在出门前按 schema 校验，失败记服务端错误日志并返回 `schema_mismatch`，不把残缺结果发给客户端。schema 变更须同步更新快照测试。
 

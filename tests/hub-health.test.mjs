@@ -127,17 +127,16 @@ test("HubHealthMonitor & ExternalNotifier: 孤儿 submitted 积压、设备离�
     // 10 分钟后尚在宽限内，不应触发告警
     assert.equal(mon.tick(baseNow + 10 * 60_000).length, 0);
 
-    // 45 分钟后：孤儿任务 + 设备离线 + 绑定了设备的 Leader 失联各 1 次。
-    // 无设备的独立/云端 Leader（muse）不再发「主调度失联」。
+    // 45 分钟后：孤儿任务 + 设备离线 + Muse 与现场总管失联。
     const evs1 = mon.tick(baseNow + 45 * 60_000);
     const types1 = evs1.map((e) => e.type).sort();
-    assert.deepEqual(types1, ["agent.offline", "device.offline", "task.orphan_submitted"]);
-    const offlineLeader = evs1.find((e) => e.type === "agent.offline");
-    assert.equal(offlineLeader.agentId, "site-lead");
+    assert.deepEqual(types1, ["agent.offline", "agent.offline", "device.offline", "task.orphan_submitted"]);
+    const offlineLeaders = evs1.filter((e) => e.type === "agent.offline").map((e) => e.agentId).sort();
+    assert.deepEqual(offlineLeaders, ["muse", "site-lead"]);
 
     for (const ev of evs1) notifier.handleEvent(ev);
     await new Promise((r) => setTimeout(r, 30));
-    assert.equal(alerts.length, 3);
+    assert.equal(alerts.length, 4);
 
     // 再次 tick 不得重复刷屏
     assert.equal(mon.tick(baseNow + 46 * 60_000).length, 0);

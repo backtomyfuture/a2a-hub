@@ -1,6 +1,5 @@
 // 控制出口凭证：签发、列表、轮换、撤销，仅机主可管理。
 
-import { isControlPlaneLeader } from "../../core/control-plane.mjs";
 import { buildControllerMcpOnboarding } from "../../core/templates.mjs";
 import { readJsonBody, requireOwner, sendError, sendJson } from "./helpers.mjs";
 
@@ -23,21 +22,11 @@ export async function handleControllerRoutes(ctx) {
       ...session,
       name: session.name || store.resolveActorName(session.controller_id),
     }));
-    const controlPlaneLeaders = store
-      .listAgents()
-      .filter((agent) => isControlPlaneLeader(agent))
-      .map((agent) => ({
-        id: agent.id,
-        name: agent.name,
-        platform: agent.platform,
-        kind: agent.kind,
-      }));
     return sendJson(res, 200, {
       ok: true,
       mcp_url: `${String(ctx.getHubUrl() || "").replace(/\/+$/, "")}/api/v1/mcp`,
       credentials,
       sessions: namedSessions,
-      control_plane_leaders: controlPlaneLeaders,
     });
   }
 

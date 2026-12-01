@@ -4,7 +4,6 @@
 // 2. buildDispatchWarnings：派单成功时即时提醒离线目标或高排队深度，不破坏原子契约；
 // 3. HubHealthMonitor：定期检测孤儿 submitted 积压（按目标节点聚合、避让离线设备与长周期轮询节点）、设备离线、Leader 失联，每轮异常只告警一次，恢复后自动重置。
 
-import { isControlPlaneLeader } from "./control-plane.mjs";
 import { sanitizeAlertDetail } from "./notifier.mjs";
 
 const DEFAULT_ORPHAN_MIN = 30;
@@ -80,7 +79,7 @@ export function buildHubBrief({ store, broker, schedules = null, hubUrlResolver 
   const onlineDevices = enabledDevices.filter((d) => broker.isDeviceOnline(d, now));
   const offlineDevices = enabledDevices.filter((d) => !broker.isDeviceOnline(d, now));
 
-  const enabledAgents = agents.filter((a) => a.enabled && !isControlPlaneLeader(a));
+  const enabledAgents = agents.filter((a) => a.enabled);
   const onlineAgents = enabledAgents.filter((a) => broker.isAgentOnline(a, devMap, now));
 
   // 全量按状态 SQL 聚合统计，不受 listTasks(limit) 窗口截断影响，确保待审批/待追问永远不会被定时任务挤出视野
@@ -331,7 +330,7 @@ export class HubHealthMonitor {
 
       // 3. 曾经在线过的 Leader Agent 失联告警（防止主协调者默默挂掉无人知晓）
       const leaders = this.store.listAgents({ enabled: true }).filter(
-        (a) => a.role === "leader" && a.kind !== "device-worker" && !isControlPlaneLeader(a)
+        (a) => a.role === "leader" && a.kind !== "device-worker"
       );
       for (const ag of leaders) {
         if (!ag.last_seen_at) {

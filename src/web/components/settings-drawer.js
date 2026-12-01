@@ -24,7 +24,6 @@ function renderMcpOutletSection(state) {
   const mcpUrl = defaultMcpUrl(state);
   const creds = loadedControllers?.credentials || [];
   const sessions = loadedControllers?.sessions || [];
-  const legacyLeaders = loadedControllers?.control_plane_leaders || [];
   const issued = latestIssued;
   const issuedCfg = issued?.mcp_onboarding || {};
   return `
@@ -93,11 +92,6 @@ function renderMcpOutletSection(state) {
                   </li>`).join("")}</ul>`
               : `<p class="muted" style="margin:0 0 12px;font-size:12px">还没有控制端凭证。签发后即可接入，不必先创建一个总管。</p>`
           }
-          ${
-            legacyLeaders.length
-              ? `<p class="muted" style="margin:0;font-size:12px">这些总管看起来像是为指挥中台而建的（例如 Claude Code），现在仍可继续连接，但已不再计入助手在线，也不会被报成「主调度失联」。以后可以在这里转为控制出口凭证（下一阶段提供）。${legacyLeaders.map((a) => `「${escapeHtml(a.name || a.id)}」`).join("、")}</p>`
-              : ""
-          }
         </section>
   `;
 }
@@ -113,7 +107,7 @@ export function renderSettingsDrawer(root) {
     loadingSettings = true;
     void Promise.all([
       api.getSettings().catch(() => ({ hub_url: s.hub_url, public_key: s.public_key, notifier: {} })),
-      api.listControllers().catch(() => ({ credentials: [], sessions: [], control_plane_leaders: [], mcp_url: "" })),
+      api.listControllers().catch(() => ({ credentials: [], sessions: [], mcp_url: "" })),
     ])
       .then(([settingsRes, controllersRes]) => {
         loadedSettings = settingsRes;
