@@ -99,10 +99,11 @@ function renderClientRow(item) {
     metaText = `授权于 ${formatRelativeTime(cred?.created_at)}`;
   }
 
+  // MCP HTTP 按需请求无后台心跳，列表中的有效授权统一亮绿灯表示随时可用，实时调用由「使用中」徽标区分。
   return `
     <li class="mcp-ctl-row">
       <div class="row" style="min-width:0;flex:1;gap:10px">
-        <span class="dot ${sess ? "dot-online" : "dot-offline"}"></span>
+        <span class="dot dot-online"></span>
         <div class="mcp-ctl-main">
           <div class="mcp-ctl-name"><span class="truncate">${escapeHtml(item.name)}</span>${badges}</div>
           <div class="mcp-ctl-meta">${escapeHtml(metaText)}</div>
