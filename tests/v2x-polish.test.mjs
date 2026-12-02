@@ -789,7 +789,7 @@ test("模块 4 (#73 阶段 B): 旧 Leader 转控制出口保留历史与水位�
     assert.ok(errBuf.includes("ah mcp --token ah_ctl_"), "裸跑回退机主口令时应在 stderr 提醒");
     assert.equal(JSON.parse(outBuf.trim()).id, 1, "stdout 必须保持纯净 JSON-RPC");
 
-    // 设置抽屉 UI 展示 client_label 与迁移提示卡
+    // 设置抽屉 UI 展示 client_label，且不再展示旧总管迁移卡与工程术语
     resetSettingsCache();
     const st = await owner.get("/api/v1/state");
     const origFetch = globalThis.fetch;
@@ -816,8 +816,8 @@ test("模块 4 (#73 阶段 B): 旧 Leader 转控制出口保留历史与水位�
       renderSettingsDrawer(drawerRoot);
       await new Promise((r) => setTimeout(r, 20));
       assert.ok(drawerRoot.innerHTML.includes("Claude Code CLI"));
-      assert.ok(drawerRoot.innerHTML.includes("发现可迁移的旧总管账号"));
-      assert.ok(drawerRoot.innerHTML.includes("转为控制出口凭证"));
+      assert.equal(drawerRoot.innerHTML.includes("发现可迁移的旧总管账号"), false);
+      assert.equal(drawerRoot.innerHTML.includes("转为控制出口凭证"), false);
     } finally {
       globalThis.fetch = origFetch;
       setState({ showSettingsDrawer: false, state: null });
