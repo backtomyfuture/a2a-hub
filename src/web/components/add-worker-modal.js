@@ -95,7 +95,7 @@ export function renderAddWorkerModal(root, refreshFn) {
             </div>
 
             <details class="adv-details">
-              <summary>高级运行选项（工作目录 / 默认模型 / 技能标签）</summary>
+              <summary>高级运行选项（工作目录 / 默认模型 / 思考等级 / 技能标签）</summary>
               <div class="stack-md">
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
                   <label class="field">
@@ -110,13 +110,25 @@ export function renderAddWorkerModal(root, refreshFn) {
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
                   <label class="field">
                     <span>默认模型</span>
-                    <input type="text" name="default_model" placeholder="可选" />
+                    <input type="text" name="default_model" list="add-worker-model-list" placeholder="留空跟随工具默认" />
+                    <datalist id="add-worker-model-list"></datalist>
                   </label>
                   <label class="field">
-                    <span>擅长领域标签（逗号分隔）</span>
-                    <input type="text" name="skills" placeholder="coding, git" />
+                    <span>默认思考等级</span>
+                    <select name="default_thinking">
+                      <option value="">跟随默认</option>
+                      <option value="off">off</option>
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                      <option value="max">max</option>
+                    </select>
                   </label>
                 </div>
+                <label class="field">
+                  <span>擅长领域标签（逗号分隔）</span>
+                  <input type="text" name="skills" placeholder="coding, git" />
+                </label>
               </div>
             </details>
             <input type="hidden" name="model_flag" value="" />
@@ -157,7 +169,28 @@ export function renderAddWorkerModal(root, refreshFn) {
     formEl.querySelector('input[name="command"]').value = p.command || "";
     formEl.querySelector('input[name="resume_command"]').value = p.resume_command || "";
     formEl.querySelector('textarea[name="summary"]').value = p.summary || "";
-    formEl.querySelector('input[name="default_model"]').value = p.default_model || "";
+    const modelInput = formEl.querySelector('input[name="default_model"]');
+    if (modelInput) {
+      modelInput.value = p.default_model || "";
+      modelInput.placeholder = p.detected_model
+        ? `留空跟随工具默认（当前：${p.detected_model}）`
+        : "留空跟随工具默认";
+    }
+    const modelList = formEl.querySelector("#add-worker-model-list");
+    if (modelList) {
+      const candidates = [
+        ...new Set(
+          [p.detected_model, ...(Array.isArray(p.models) ? p.models : [])]
+            .map((m) => String(m || "").trim())
+            .filter(Boolean)
+        ),
+      ];
+      modelList.innerHTML = candidates.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+    }
+    const thinkingSel = formEl.querySelector('select[name="default_thinking"]');
+    if (thinkingSel) {
+      thinkingSel.value = p.default_thinking || "";
+    }
     formEl.querySelector('input[name="skills"]').value = (p.skills || []).join(", ");
     formEl.querySelector('input[name="model_flag"]').value = p.model_flag || "";
     formEl.querySelector('input[name="platform"]').value = p.platform || "cli";
@@ -175,6 +208,7 @@ export function renderAddWorkerModal(root, refreshFn) {
         cwd: String(fd.get("cwd") || "").trim() || "~",
         summary: String(fd.get("summary") || "").trim(),
         default_model: String(fd.get("default_model") || "").trim(),
+        default_thinking: String(fd.get("default_thinking") || "").trim(),
         model_flag: String(fd.get("model_flag") || "").trim(),
         platform: String(fd.get("platform") || "cli").trim(),
         skills: String(fd.get("skills") || ""),

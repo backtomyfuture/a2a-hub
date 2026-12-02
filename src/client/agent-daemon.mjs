@@ -2,11 +2,13 @@
 // 适合云端/容器或单独运行某个可执行命令的 Agent，通过 40s HTTP 长轮询接单并回报结果。
 
 import os from "node:os";
+import path from "node:path";
 import { isHubPublicKey, verifyTaskApproval } from "../core/approval-sign.mjs";
-import { clampTimeoutSec, loadConfigJson, loadOwnerToken, taskHeartbeatIntervalMs, taskLivenessLeaseSec } from "../core/config.mjs";
+import { clampTimeoutSec, findCliSpec, loadConfigJson, loadOwnerToken, taskHeartbeatIntervalMs, taskLivenessLeaseSec } from "../core/config.mjs";
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { runDetachedCommand } from "../core/proc.mjs";
 import { formatCliFailure, parseCliOutput, renderWorkerCommand } from "../core/receipt.mjs";
+import { buildThinkingArgs, normalizeThinkingLevel } from "../core/thinking.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
 import { buildTaskPrompt, prepareTaskRunDir, sleepAbortable } from "./task-runner.mjs";
 
@@ -20,6 +22,8 @@ export class AgentDaemon {
     token = "",
     command = "",
     cwd = "",
+    platform = "",
+    modelFlag = "",
     hubPublicKey = "",
     client = null,
     runner = runDetachedCommand,
@@ -35,6 +39,8 @@ export class AgentDaemon {
     this.token = token || loadOwnerToken(configDir) || cfg.agentToken || cfg.apiToken || "";
     this.command = command || cfg.command || "";
     this.cwd = cwd || cfg.cwd || os.homedir();
+    this.platform = platform || cfg.platform || "";
+    this.modelFlag = modelFlag || cfg.modelFlag || cfg.model_flag || "";
     this._pinnedHubPublicKey = isHubPublicKey(hubPublicKey || cfg.hubPublicKey || "");
     this.hubPublicKey = hubPublicKey || cfg.hubPublicKey || "";
     this.client = client || new GatewayClient(this.hubUrl, { token: this.token });
@@ -63,6 +69,9 @@ export class AgentDaemon {
     // config.json 里固定的公钥优先；未固定时才采用注册响应下发的公钥。
     if (!this._pinnedHubPublicKey && res?.approval_public_key && isHubPublicKey(res.approval_public_key)) {
       this.hubPublicKey = res.approval_public_key;
+    }
+    if (!this.platform && res?.agent?.platform) {
+      this.platform = String(res.agent.platform);
     }
     return res;
   }
@@ -118,11 +127,24 @@ export class AgentDaemon {
     const { runDir, promptPath, promptText } = await this._prepareRunDir(claimed);
 
     const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(this.command || ""));
+    const cmdFirstTok = String(this.command || "").trim().replace(/^["']|["']$/g, "").split(/\s+/)[0] || "";
+    const cmdBinBase = cmdFirstTok ? path.basename(cmdFirstTok).replace(/\.(?:exe|cmd|bat)$/i, "") : "";
+    const spec = findCliSpec(this.platform) || findCliSpec(this.agentId) || findCliSpec(cmdBinBase);
+    const requestedModel = String(claimed.model || "").trim();
+    const requestedThinking = normalizeThinkingLevel(claimed.thinking_level || "");
+    const { effectiveLevel: effectiveThinking } = buildThinkingArgs(spec?.thinking || null, requestedThinking);
     const cmd = renderWorkerCommand({
-      worker: { key: this.agentId, command: this.command, cwd: this.cwd },
+      worker: {
+        key: this.agentId,
+        platform: (spec && spec.platform) || this.platform || "",
+        model_flag: this.modelFlag || spec?.modelFlag || "",
+        command: this.command,
+        cwd: this.cwd,
+      },
       prompt: promptText,
       promptFile: promptPath,
-      model: claimed.model || "",
+      model: requestedModel,
+      thinkingLevel: requestedThinking,
     });
     const timeoutSec = clampTimeoutSec(claimed.timeout_sec);
     const leaseSec = taskLivenessLeaseSec();
@@ -161,6 +183,12 @@ export class AgentDaemon {
             summary: text.slice(0, 240),
             text,
             usage: parsed.usage,
+            data: {
+              requested_model: requestedModel,
+              actual_model: parsed.actualModel || "",
+              thinking_level: requestedThinking,
+              effective_thinking: effectiveThinking,
+            },
           });
         } else {
           await this.client.fail(claimed.id, {

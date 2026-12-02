@@ -42,6 +42,34 @@ export function renderAgentDrawer(root, refreshFn) {
   const parentDev = isDeviceWorker
     ? (store.state?.devices || []).find((d) => d.id === agent.device_id)
     : null;
+  const modelOptions = [
+    ...new Set(
+      [agent.detected_model, ...(Array.isArray(agent.models) ? agent.models : [])]
+        .map((m) => String(m || "").trim())
+        .filter(Boolean)
+    ),
+  ];
+  const modelPlaceholder = agent.detected_model
+    ? `留空跟随工具默认（当前：${agent.detected_model}）`
+    : "留空跟随工具默认";
+  const canProbeModels = Boolean(agent.is_local_worker && agent.worker_config?.has_model_probe);
+  // 仅当服务端明确标记不支持（thinking_supported === false），或离线单测未提供该标志且为空列表时才禁用。
+  const thinkingUnsupported = Boolean(
+    agent.thinking_supported === false ||
+      (agent.thinking_supported === undefined &&
+        isDeviceWorker &&
+        Array.isArray(agent.thinking_levels) &&
+        agent.thinking_levels.length === 0)
+  );
+  const baseThinkingLevels =
+    isDeviceWorker && Array.isArray(agent.thinking_levels) && agent.thinking_levels.length > 0
+      ? agent.thinking_levels
+      : ["off", "low", "medium", "high", "max"];
+  const curThinking = String(agent.default_thinking || "").trim();
+  const thinkingOptions =
+    curThinking && !baseThinkingLevels.includes(curThinking)
+      ? [...baseThinkingLevels, curThinking]
+      : baseThinkingLevels;
 
   root.innerHTML = `
     <div class="drawer-backdrop" data-drawer-backdrop>
@@ -98,15 +126,47 @@ export function renderAgentDrawer(root, refreshFn) {
             </label>
           </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            <div class="field">
+              <div class="row-between" style="gap:6px">
+                <label for="drawer-default-model" style="font-weight:550;color:var(--muted);font-size:12px">默认模型</label>
+                ${
+                  canProbeModels
+                    ? `<button type="button" class="btn btn-ghost btn-sm" id="drawer-probe-models" style="padding:1px 6px;font-size:11px;height:auto">探测模型</button>`
+                    : ""
+                }
+              </div>
+              <input
+                id="drawer-default-model"
+                type="text"
+                name="default_model"
+                list="drawer-model-list"
+                value="${escapeHtml(agent.default_model || "")}"
+                placeholder="${escapeHtml(modelPlaceholder)}"
+              />
+              <datalist id="drawer-model-list">
+                ${modelOptions.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("")}
+              </datalist>
+            </div>
             <label class="field">
-              <span>默认模型</span>
-              <input type="text" name="default_model" value="${escapeHtml(agent.default_model || "")}" placeholder="如 claude-sonnet-4-5" />
-            </label>
-            <label class="field">
-              <span>擅长标签（逗号分隔）</span>
-              <input type="text" name="skills" value="${escapeHtml((agent.skills || []).join(", "))}" />
+              <span>默认思考等级</span>
+              ${
+                thinkingUnsupported
+                  ? `<select name="default_thinking" disabled>
+                      <option value="" selected>跟随默认（该工具不支持独立思考参数）</option>
+                    </select>`
+                  : `<select name="default_thinking">
+                      <option value="" ${!curThinking ? "selected" : ""}>跟随默认</option>
+                      ${thinkingOptions
+                        .map((lv) => `<option value="${escapeHtml(lv)}" ${curThinking === lv ? "selected" : ""}>${escapeHtml(lv)}</option>`)
+                        .join("")}
+                    </select>`
+              }
             </label>
           </div>
+          <label class="field">
+            <span>擅长标签（逗号分隔）</span>
+            <input type="text" name="skills" value="${escapeHtml((agent.skills || []).join(", "))}" />
+          </label>
 
           <details class="adv-details">
             <summary>高级连接与运行设置</summary>
@@ -252,6 +312,37 @@ export function renderAgentDrawer(root, refreshFn) {
     });
   });
 
+  root.querySelector("#drawer-probe-models")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api.probeWorkerModels(agent.device_id, agent.worker_key);
+      const cnt = Number(res?.probed_count ?? res?.models?.length ?? 0);
+      // 就地刷新候选 datalist 与 placeholder，保留用户在抽屉表单里尚未保存的草稿。
+      const nextModels = [
+        ...new Set(
+          [res?.detected_model, ...(Array.isArray(res?.models) ? res.models : [])]
+            .map((m) => String(m || "").trim())
+            .filter(Boolean)
+        ),
+      ];
+      const dl = root.querySelector("#drawer-model-list");
+      if (dl && nextModels.length) {
+        dl.innerHTML = nextModels.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+      }
+      const inp = root.querySelector("#drawer-default-model");
+      if (inp && res?.detected_model) {
+        inp.placeholder = `留空跟随工具默认（当前：${res.detected_model}）`;
+      }
+      showToast(cnt > 0 ? `已探测到 ${cnt} 个可用模型` : "未探测到新模型，已同步当前列表");
+      await refreshFn();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
   root.querySelector("#drawer-agent-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -262,6 +353,8 @@ export function renderAgentDrawer(root, refreshFn) {
       role: String(fd.get("role") || "worker"),
       approval_policy: String(fd.get("approval_policy") || "never"),
       default_model: String(fd.get("default_model") || "").trim(),
+      // 当思考等级选择器处于禁用状态时不覆写 default_thinking，避免误清空已有配置。
+      ...(!thinkingUnsupported ? { default_thinking: String(fd.get("default_thinking") ?? "").trim() } : {}),
       skills: String(fd.get("skills") || "")
         .split(",")
         .map((s) => s.trim())

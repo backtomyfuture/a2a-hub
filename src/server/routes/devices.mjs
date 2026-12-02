@@ -6,15 +6,33 @@ import {
   KNOWN_CLIS,
   detectDefaultModel,
   discoverLocalWorkers,
+  enrichWorkerSyncEntry,
+  findCliSpec,
   loadWorkersJson,
   mergeDiscoveredWorkers,
+  probeCliModels,
   resolveSpecBinary,
   sanitizeSlug,
   saveWorkersJson,
 } from "../../core/config.mjs";
 import { shellQuote } from "../../core/receipt.mjs";
 import { buildDeviceJoinCommands } from "../../core/templates.mjs";
+import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { readJsonBody, requireOwner, sendError, sendJson } from "./helpers.mjs";
+
+function extractBinFromCommand(command) {
+  const raw = String(command || "").trim();
+  if (!raw) return "";
+  if (raw.startsWith('"')) {
+    const end = raw.indexOf('"', 1);
+    return end > 1 ? raw.slice(1, end) : "";
+  }
+  if (raw.startsWith("'")) {
+    const end = raw.indexOf("'", 1);
+    return end > 1 ? raw.slice(1, end) : "";
+  }
+  return raw.split(/\s+/)[0] || "";
+}
 
 export async function handleDeviceRoutes(ctx) {
   const {
@@ -106,6 +124,13 @@ export async function handleDeviceRoutes(ctx) {
       const binPath = resolveSpecBinary(spec) || "";
       const detected = detectDefaultModel(spec.key);
       const binExpr = binPath || spec.bin;
+      const models = [
+        ...new Set(
+          [detected, ...(spec.defaultModels || [])]
+            .map((x) => String(x || "").trim())
+            .filter(Boolean)
+        ),
+      ];
       return {
         key: spec.key,
         name: spec.name,
@@ -113,8 +138,12 @@ export async function handleDeviceRoutes(ctx) {
         summary: spec.summary,
         skills: spec.skills,
         tools: spec.tools,
-        models: spec.defaultModels,
-        default_model: detected || spec.defaultModels?.[0] || "",
+        models,
+        default_model: "",
+        detected_model: detected,
+        default_thinking: "",
+        thinking_levels: Array.isArray(spec.thinking?.levels) ? [...spec.thinking.levels] : [],
+        has_model_probe: Boolean(spec.modelsCommand?.length),
         model_flag: spec.modelFlag,
         command: spec.command.replace(/\{bin\}/g, binExpr),
         resume_command: spec.resumeCommand ? spec.resumeCommand.replace(/\{bin\}/g, binExpr) : "",
@@ -141,7 +170,7 @@ export async function handleDeviceRoutes(ctx) {
       if (merged.added.length || merged.updated.length || !fs.existsSync(path.join(configDir, "workers.json"))) {
         saveWorkersJson(configDir, merged.workers);
       }
-      const synced = store.syncDeviceWorkers(devId, merged.workers, {});
+      const synced = store.syncDeviceWorkers(devId, merged.workers.map((w) => enrichWorkerSyncEntry(w)), {});
       return sendJson(res, 200, {
         ok: true,
         local: true,
@@ -160,6 +189,64 @@ export async function handleDeviceRoutes(ctx) {
     });
   }
 
+  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers\/([A-Za-z0-9._-]+)\/probe-models$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (!requireOwner(res, actor)) return true;
+    const [, devId, workerKey] = m;
+    const dev = store.getDevice(devId);
+    if (!dev) return sendError(res, 404, "设备不存在", "not_found");
+    if (!hubDeviceId || devId !== hubDeviceId) {
+      return sendError(
+        res,
+        400,
+        "仅支持本机设备按需探测可用模型，远端设备可运行 ah workers scan --probe-models",
+        "local_device_only"
+      );
+    }
+    const workers = loadWorkersJson(configDir);
+    const idx = workers.findIndex((w) => w && w.key === workerKey);
+    if (idx < 0) return sendError(res, 404, `Worker 不存在: ${workerKey}`, "worker_not_found");
+
+    const cur = workers[idx];
+    const spec = findCliSpec(cur.platform || cur.key);
+    const cmdBin = extractBinFromCommand(cur.command);
+    const binPath =
+      (cmdBin && fs.existsSync(cmdBin) ? cmdBin : "") ||
+      (spec ? resolveSpecBinary(spec) : "") ||
+      cmdBin ||
+      "";
+    const probed = spec ? await probeCliModels(spec, binPath) : [];
+    const refreshedDetected = spec ? detectDefaultModel(spec.key) : "";
+    const detectedModel = refreshedDetected || cur.detected_model || "";
+    const mergedModels = [
+      ...new Set(
+        [
+          detectedModel,
+          ...probed,
+          ...(Array.isArray(cur.models) ? cur.models : []),
+          ...(spec?.defaultModels || []),
+        ]
+          .map((x) => String(x || "").trim())
+          .filter(Boolean)
+      ),
+    ];
+
+    cur.models = mergedModels;
+    cur.detected_model = detectedModel;
+    if (!Array.isArray(cur.thinking_levels) && spec?.thinking?.levels) {
+      cur.thinking_levels = [...spec.thinking.levels];
+    }
+    saveWorkersJson(configDir, workers);
+    store.syncDeviceWorkers(devId, workers.map((w) => enrichWorkerSyncEntry(w)), {});
+    return sendJson(res, 200, {
+      ok: true,
+      worker_key: workerKey,
+      models: mergedModels,
+      detected_model: detectedModel,
+      probed_count: probed.length,
+    });
+  }
+
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
@@ -174,6 +261,25 @@ export async function handleDeviceRoutes(ctx) {
     if (!key) return sendError(res, 400, "请填写有效的 Worker Key（英文标识）", "missing_key");
     if (!name) return sendError(res, 400, "请填写 Worker 名称", "missing_name");
     if (!command) return sendError(res, 400, "请填写可执行命令 command", "missing_command");
+    if (body.default_model !== undefined && !isValidModelInput(body.default_model)) {
+      return sendError(res, 400, `非法模型参数: ${String(body.default_model).slice(0, 40)}`, "invalid_model");
+    }
+    if (body.detected_model !== undefined && !isValidModelInput(body.detected_model)) {
+      return sendError(res, 400, `非法模型参数: ${String(body.detected_model).slice(0, 40)}`, "invalid_model");
+    }
+
+    const defaultThinking = normalizeThinkingLevel(body.default_thinking ?? "", { strict: true });
+    const platform = String(body.platform || "cli").trim() || "cli";
+    const spec = findCliSpec(platform) || findCliSpec(key);
+    const thinkingLevels =
+      body.thinking_levels !== undefined
+        ? normalizeThinkingLevelsList(body.thinking_levels)
+        : (Array.isArray(spec?.thinking?.levels) ? [...spec.thinking.levels] : []);
+    const isLocalHub = Boolean(hubDeviceId && devId === hubDeviceId);
+    const detectedModel =
+      body.detected_model !== undefined
+        ? String(body.detected_model || "").trim()
+        : (isLocalHub && spec ? detectDefaultModel(spec.key) : "");
 
     const skills = Array.isArray(body.skills)
       ? body.skills.map((s) => String(s).trim()).filter(Boolean)
@@ -185,12 +291,15 @@ export async function handleDeviceRoutes(ctx) {
       key,
       name,
       role: body.role === "leader" ? "leader" : "worker",
-      platform: String(body.platform || "cli").trim() || "cli",
+      platform,
       summary: String(body.summary || "").trim(),
       skills,
       tools: Array.isArray(body.tools) ? body.tools.map((s) => String(s).trim()).filter(Boolean) : [],
       models: Array.isArray(body.models) ? body.models.map((s) => String(s).trim()).filter(Boolean) : [],
       default_model: String(body.default_model || "").trim(),
+      detected_model: detectedModel,
+      default_thinking: defaultThinking,
+      thinking_levels: thinkingLevels,
       model_flag: String(body.model_flag || "").trim(),
       command,
       resume_command: String(body.resume_command || "").trim(),
@@ -200,13 +309,13 @@ export async function handleDeviceRoutes(ctx) {
       enabled: true,
     };
 
-    if (hubDeviceId && devId === hubDeviceId) {
+    if (isLocalHub) {
       const workers = loadWorkersJson(configDir);
       const idx = workers.findIndex((w) => w && w.key === key);
       if (idx >= 0) workers[idx] = { ...workers[idx], ...workerObj };
       else workers.push(workerObj);
       saveWorkersJson(configDir, workers);
-      const synced = store.syncDeviceWorkers(devId, workers, {});
+      const synced = store.syncDeviceWorkers(devId, workers.map((w) => enrichWorkerSyncEntry(w)), {});
       return sendJson(res, 201, {
         ok: true,
         local: true,
@@ -225,6 +334,7 @@ export async function handleDeviceRoutes(ctx) {
     if (workerObj.cwd && workerObj.cwd !== "~") cliParts.push(`--cwd ${shellQuote(workerObj.cwd)}`);
     if (workerObj.summary) cliParts.push(`--summary ${shellQuote(workerObj.summary)}`);
     if (workerObj.default_model) cliParts.push(`--model ${shellQuote(workerObj.default_model)}`);
+    if (workerObj.default_thinking) cliParts.push(`--thinking ${shellQuote(workerObj.default_thinking)}`);
     if (workerObj.model_flag) cliParts.push(`--model-flag ${shellQuote(workerObj.model_flag)}`);
     if (workerObj.skills.length) cliParts.push(`--skills ${shellQuote(workerObj.skills.join(","))}`);
     if (workerObj.approval_policy !== "never") cliParts.push(`--approval ${shellQuote(workerObj.approval_policy)}`);
@@ -246,7 +356,7 @@ export async function handleDeviceRoutes(ctx) {
     const body = await readJsonBody(req);
     const isLocalHubDevice = Boolean(hubDeviceId && devId === hubDeviceId && fs.existsSync(path.join(configDir, "workers.json")));
     const workers = isLocalHubDevice
-      ? loadWorkersJson(configDir)
+      ? loadWorkersJson(configDir).map((w) => enrichWorkerSyncEntry(w))
       : Array.isArray(body.workers)
         ? body.workers
         : [];

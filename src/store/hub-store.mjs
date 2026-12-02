@@ -5,8 +5,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
+import { normalizeThinkingLevel, normalizeThinkingLevelsList } from "../core/thinking.mjs";
 import { FILE_ID_RE, PENDING_FILE_SHA256, extractHubFileId } from "./files.mjs";
 import {
+  applyAgentMigrations,
   applyScheduleMigrations,
   applyTaskMigrations,
   applyWorkflowRunMigrations,
@@ -54,6 +56,7 @@ export class HubStore {
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA journal_size_limit = 16777216;");
     this.db.exec(SCHEMA_SQL);
+    this.migrateAgentsSchema();
     this.migrateTasksSchema();
     this.migrateWorkflowRunsSchema();
     this.migrateSchedulesSchema();
@@ -63,6 +66,10 @@ export class HubStore {
         fs.chmodSync(dbPath, 0o600);
       } catch {}
     }
+  }
+
+  migrateAgentsSchema() {
+    applyAgentMigrations(this.db);
   }
 
   migrateTasksSchema() {
@@ -644,11 +651,12 @@ export class HubStore {
       this.db.prepare(`
         INSERT INTO agents (
           id, kind, device_id, worker_key, name, role, platform, summary, note,
-          skills_json, tools_json, models_json, default_model, approval_policy,
+          skills_json, tools_json, models_json, default_model, detected_model,
+          default_thinking, thinking_levels_json, approval_policy,
           transport, poll_interval_min, webhook_url, webhook_secret, webhook_header,
           token_hash, token_prefix, scopes_json, metadata_json, enabled,
           last_seen_at, active_task_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         sqlStr(input.kind || "cloud"),
@@ -663,6 +671,9 @@ export class HubStore {
         JSON.stringify(Array.isArray(input.tools) ? input.tools : []),
         JSON.stringify(Array.isArray(input.models) ? input.models : []),
         sqlStr(input.default_model || ""),
+        sqlStr(input.detected_model || ""),
+        normalizeThinkingLevel(input.default_thinking || ""),
+        JSON.stringify(normalizeThinkingLevelsList(input.thinking_levels)),
         sqlStr(input.approval_policy || "never"),
         sqlStr(input.transport || "poll"),
         sqlInt(input.poll_interval_min, 5),
@@ -738,6 +749,15 @@ export class HubStore {
       const nextToolsVal = patch.tools !== undefined ? patch.tools : parseJson(existing.tools_json, []);
       const nextModelsVal = patch.models !== undefined ? patch.models : parseJson(existing.models_json, []);
       const nextDefaultModel = sqlStr(patch.default_model !== undefined ? patch.default_model : existing.default_model);
+      const nextDetectedModel = sqlStr(patch.detected_model !== undefined ? patch.detected_model : (existing.detected_model || ""));
+      const nextDefaultThinking =
+        patch.default_thinking !== undefined
+          ? normalizeThinkingLevel(patch.default_thinking)
+          : (existing.default_thinking || "");
+      const nextThinkingLevelsVal =
+        patch.thinking_levels !== undefined
+          ? normalizeThinkingLevelsList(patch.thinking_levels)
+          : parseJson(existing.thinking_levels_json, []);
       const nextApprovalPolicy = sqlStr(patch.approval_policy !== undefined ? patch.approval_policy : existing.approval_policy);
       const nextTransport = sqlStr(patch.transport !== undefined ? patch.transport : existing.transport);
       const nextPollInterval = sqlInt(patch.poll_interval_min !== undefined ? patch.poll_interval_min : existing.poll_interval_min, 5);
@@ -760,6 +780,9 @@ export class HubStore {
         !deepValuesEqual(nextToolsVal, parseJson(existing.tools_json, [])) ||
         !deepValuesEqual(nextModelsVal, parseJson(existing.models_json, [])) ||
         nextDefaultModel !== existing.default_model ||
+        nextDetectedModel !== (existing.detected_model || "") ||
+        nextDefaultThinking !== (existing.default_thinking || "") ||
+        !deepValuesEqual(nextThinkingLevelsVal, parseJson(existing.thinking_levels_json, [])) ||
         nextApprovalPolicy !== existing.approval_policy ||
         nextTransport !== existing.transport ||
         nextPollInterval !== Number(existing.poll_interval_min ?? 5) ||
@@ -780,6 +803,7 @@ export class HubStore {
         UPDATE agents SET
           name = ?, role = ?, platform = ?, summary = ?, note = ?,
           skills_json = ?, tools_json = ?, models_json = ?, default_model = ?,
+          detected_model = ?, default_thinking = ?, thinking_levels_json = ?,
           approval_policy = ?, transport = ?, poll_interval_min = ?,
           webhook_url = ?, webhook_secret = ?, webhook_header = ?,
           scopes_json = ?, metadata_json = ?, enabled = ?,
@@ -795,6 +819,9 @@ export class HubStore {
         JSON.stringify(nextToolsVal),
         JSON.stringify(nextModelsVal),
         nextDefaultModel,
+        nextDetectedModel,
+        nextDefaultThinking,
+        JSON.stringify(nextThinkingLevelsVal),
         nextApprovalPolicy,
         nextTransport,
         nextPollInterval,
@@ -891,6 +918,19 @@ export class HubStore {
           const wPlatform = sqlStr(w.platform || prev.platform || "cli");
           const wSummary = sqlStr(w.summary !== undefined ? w.summary : prev.summary);
           const wDefaultModel = sqlStr(w.default_model ?? prev.default_model ?? "");
+          const wDetectedModel = sqlStr(w.detected_model ?? prev.detected_model ?? "");
+          const wDefaultThinking =
+            w.default_thinking !== undefined
+              ? normalizeThinkingLevel(w.default_thinking)
+              : (prev.default_thinking || "");
+          const rawThinkingLevels =
+            w.thinking_levels !== undefined
+              ? w.thinking_levels
+              : (w.thinking && Array.isArray(w.thinking.levels) ? w.thinking.levels : undefined);
+          const wThinkingLevels =
+            rawThinkingLevels !== undefined
+              ? normalizeThinkingLevelsList(rawThinkingLevels)
+              : parseJson(prev.thinking_levels_json, []);
           const wApproval = sqlStr(w.approval_policy || prev.approval_policy || "never");
           const rowChanged =
             wName !== prev.name ||
@@ -901,6 +941,9 @@ export class HubStore {
             !deepValuesEqual(tools, parseJson(prev.tools_json, [])) ||
             !deepValuesEqual(models, parseJson(prev.models_json, [])) ||
             wDefaultModel !== prev.default_model ||
+            wDetectedModel !== (prev.detected_model || "") ||
+            wDefaultThinking !== (prev.default_thinking || "") ||
+            !deepValuesEqual(wThinkingLevels, parseJson(prev.thinking_levels_json, [])) ||
             wApproval !== prev.approval_policy ||
             nextTransport !== prev.transport ||
             !deepValuesEqual(meta, parseJson(prev.metadata_json, {}));
@@ -911,6 +954,7 @@ export class HubStore {
               UPDATE agents SET
                 name = ?, role = ?, platform = ?, summary = ?,
                 skills_json = ?, tools_json = ?, models_json = ?, default_model = ?,
+                detected_model = ?, default_thinking = ?, thinking_levels_json = ?,
                 approval_policy = ?, transport = ?, metadata_json = ?, last_seen_at = ?, updated_at = ?
               WHERE id = ?
             `).run(
@@ -922,6 +966,9 @@ export class HubStore {
               JSON.stringify(tools),
               JSON.stringify(models),
               wDefaultModel,
+              wDetectedModel,
+              wDefaultThinking,
+              JSON.stringify(wThinkingLevels),
               wApproval,
               nextTransport,
               JSON.stringify(meta),
@@ -934,14 +981,20 @@ export class HubStore {
           }
         } else {
           workersChanged = true;
+          const insThinkingLevels = normalizeThinkingLevelsList(
+            w.thinking_levels !== undefined
+              ? w.thinking_levels
+              : (w.thinking && Array.isArray(w.thinking.levels) ? w.thinking.levels : [])
+          );
           this.db.prepare(`
             INSERT INTO agents (
               id, kind, device_id, worker_key, name, role, platform, summary, note,
-              skills_json, tools_json, models_json, default_model, approval_policy,
+              skills_json, tools_json, models_json, default_model, detected_model,
+              default_thinking, thinking_levels_json, approval_policy,
               transport, poll_interval_min, webhook_url, webhook_secret, webhook_header,
               token_hash, token_prefix, scopes_json, metadata_json, enabled,
               last_seen_at, active_task_id, created_at, updated_at
-            ) VALUES (?, 'device-worker', ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, '', '', 'X-A2A-Signature', NULL, '', '[]', ?, ?, ?, NULL, ?, ?)
+            ) VALUES (?, 'device-worker', ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 'X-A2A-Signature', NULL, '', '[]', ?, ?, ?, NULL, ?, ?)
           `).run(
             agentId,
             String(deviceId),
@@ -954,6 +1007,9 @@ export class HubStore {
             JSON.stringify(tools),
             JSON.stringify(models),
             sqlStr(w.default_model || ""),
+            sqlStr(w.detected_model || ""),
+            normalizeThinkingLevel(w.default_thinking || ""),
+            JSON.stringify(insThinkingLevels),
             sqlStr(w.approval_policy || "never"),
             nextTransport,
             sqlInt(dev.poll_interval_min, 5),
@@ -1050,7 +1106,7 @@ export class HubStore {
       ? "ORDER BY created_at ASC"
       : "ORDER BY updated_at DESC, created_at DESC";
     const cols = filter.summaryOnly
-      ? `id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, model, state, priority, source, schedule_id,
+      ? `id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, model, thinking_level, state, priority, source, schedule_id,
          CASE WHEN attachments_json IS NOT NULL AND json_valid(attachments_json) AND json_type(attachments_json) = 'array' THEN json_array_length(attachments_json) ELSE 0 END AS input_attachment_count,
          CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
          (receipt_json IS NOT NULL) AS has_receipt,

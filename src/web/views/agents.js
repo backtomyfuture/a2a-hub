@@ -32,6 +32,8 @@ function matchesQuery(agent, qLower) {
     agent.summary,
     agent.platform,
     agent.default_model,
+    agent.detected_model,
+    agent.default_thinking,
     ...(Array.isArray(agent.skills) ? agent.skills : []),
     ...(Array.isArray(agent.tools) ? agent.tools : []),
   ];

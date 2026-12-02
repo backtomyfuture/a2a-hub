@@ -307,6 +307,35 @@ select option {
   background: var(--primary-soft);
   color: var(--primary);
 }
+.chip-model-auto {
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px dashed var(--border-strong);
+}
+.chip-thinking {
+  font-family: var(--font-mono);
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+.dispatch-quick-opts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.dispatch-multi-model-hint {
+  font-size: 12px;
+  padding: 7px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  min-height: 35px;
+  display: flex;
+  align-items: center;
+}
+@media (max-width: 600px) {
+  .dispatch-quick-opts { grid-template-columns: 1fr; }
+}
 .agent-card-foot {
   display: flex;
   align-items: center;

@@ -94,7 +94,14 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
       <div class="agent-summary">${escapeHtml(summary)}</div>
 
       <div class="chip-row">
-        ${agent.default_model ? `<span class="chip chip-model">${escapeHtml(agent.default_model)}</span>` : ""}
+        ${
+          agent.default_model
+            ? `<span class="chip chip-model">${escapeHtml(agent.default_model)}</span>`
+            : agent.detected_model
+              ? `<span class="chip chip-model chip-model-auto" title="跟随工具默认模型">自动 · ${escapeHtml(agent.detected_model)}</span>`
+              : ""
+        }
+        ${agent.default_thinking ? `<span class="chip chip-thinking" title="默认思考等级">${escapeHtml(agent.default_thinking)}</span>` : ""}
         ${visibleTags.map((tag) => `<span class="chip">#${escapeHtml(tag)}</span>`).join("")}
         ${extraCount > 0 ? `<span class="chip">+${extraCount}</span>` : ""}
       </div>

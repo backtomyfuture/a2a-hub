@@ -11,16 +11,19 @@ import {
   DAEMON_VERSION,
   defaultConfigDir,
   discoverLocalWorkers,
+  findCliSpec,
   loadAppEnv,
   loadConfigJson,
   loadOwnerToken,
   loadWorkersJson,
   mergeDiscoveredWorkers,
+  probeCliModels,
   readLiveHubUrl,
   resolveNoDeviceSetting,
   sanitizeSlug,
   saveWorkersJson,
 } from "../src/core/config.mjs";
+import { isValidModelInput, normalizeThinkingLevel } from "../src/core/thinking.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { acquireDaemonLock } from "../src/core/daemon-lock.mjs";
 import { DeviceDaemon } from "../src/client/device-daemon.mjs";
@@ -73,6 +76,15 @@ function parseDispatchOptions(flags) {
     }
     out.max_retries = Math.trunc(n);
   }
+  if (flags.thinking !== undefined) {
+    if (flags.thinking === true) {
+      throw new Error("--thinking 需要指定思考等级 (off/low/medium/high/max 或留空)");
+    }
+    out.thinking_level = normalizeThinkingLevel(flags.thinking, { strict: true });
+  }
+  if (flags.model !== undefined && flags.model !== true && !isValidModelInput(flags.model)) {
+    throw new Error(`非法模型参数: ${String(flags.model).slice(0, 40)}`);
+  }
   return out;
 }
 
@@ -94,10 +106,10 @@ const HELP_COMMANDS = {
   doctor: `  ah doctor [--config <dir>]
       只读自检配置、权限、本地 CLI 与 Hub 连通性`,
   agents: `  ah agents [list | pause <id> | resume <id>]`,
-  workers: `  ah workers <list | scan | add | remove> [...]
+  workers: `  ah workers <list | scan [--probe-models] | add | remove> [...]
       管理本机 workers.json 可执行 Worker 列表（查看、增量扫描新 CLI、新增、移除）`,
   task: `  ah task <create | relay | list | show | reply | cancel | retry | resolve | delete> [...]
-      创建任务支持 [--timeout <sec>] [--max-retries <0-5>]`,
+      创建/接力任务支持 [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>]`,
   workflow: `  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
       查看协作模板、发起横纵多步协作、确认卡点或打回修改（别名 ah flow）`,
   schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list>`,
@@ -406,9 +418,37 @@ async function main() {
     }
     if (sub === "scan") {
       const discovered = discoverLocalWorkers();
+      const probeModels = Boolean(flags["probe-models"]);
+      const probedMap = new Map();
+      if (probeModels && discovered.length > 0) {
+        await Promise.all(
+          discovered.map(async (w) => {
+            const spec = findCliSpec(w.platform || w.key);
+            if (!spec?.modelsCommand?.length) return;
+            const probed = await probeCliModels(spec);
+            if (probed.length > 0) {
+              probedMap.set(w.key, probed);
+              w.models = [...new Set([w.detected_model, ...probed, ...(w.models || [])].filter(Boolean))];
+            }
+          })
+        );
+      }
       const force = Boolean(flags.force);
       const merged = mergeDiscoveredWorkers(workers, discovered, { force });
-      if (merged.added.length || merged.updated.length || !fs.existsSync(path.join(configDir, "workers.json"))) {
+      let modelsUpdated = false;
+      if (probeModels && probedMap.size > 0) {
+        for (const w of merged.workers) {
+          const probed = probedMap.get(w.key);
+          if (!probed) continue;
+          const nextModels = [...new Set([w.detected_model, ...probed, ...(w.models || [])].filter(Boolean))];
+          const prevModels = Array.isArray(w.models) ? w.models : [];
+          if (nextModels.length !== prevModels.length || nextModels.some((m, i) => m !== prevModels[i])) {
+            w.models = nextModels;
+            modelsUpdated = true;
+          }
+        }
+      }
+      if (merged.added.length || merged.updated.length || modelsUpdated || !fs.existsSync(path.join(configDir, "workers.json"))) {
         saveWorkersJson(configDir, merged.workers);
       }
       if (!discovered.length) {
@@ -420,7 +460,8 @@ async function main() {
       console.log(`✓ 本机共探测到 ${discovered.length} 个 CLI Agent: ${discovered.map((w) => w.key).join(", ")}`);
       if (merged.added.length) console.log(`  新增写入 (${merged.added.length}): ${addedKeys}`);
       if (merged.updated.length) console.log(`  强制覆盖 (${merged.updated.length}): ${updatedKeys}`);
-      if (!merged.added.length && !merged.updated.length) {
+      if (modelsUpdated) console.log(`  模型列表已探测更新: ${[...probedMap.keys()].join(", ")}`);
+      if (!merged.added.length && !merged.updated.length && !modelsUpdated) {
         console.log("  全部均已在 workers.json 中配置，未重复写入。");
       } else {
         console.log("  守护进程将在下次轮询自动同步到 Hub。");
@@ -432,18 +473,32 @@ async function main() {
       const command = String(flags.command || "").trim();
       const key = sanitizeSlug(flags.key || name, "");
       if (!key || !name || !command) {
-        throw new Error("用法: ah workers add --key <id> --name <名称> --command <执行命令> [--cwd <dir>] [--summary <定位>]");
+        throw new Error("用法: ah workers add --key <id> --name <名称> --command <执行命令> [--cwd <dir>] [--summary <定位>] [--model <m>] [--thinking <level>]");
       }
+      if (flags.thinking === true) {
+        throw new Error("--thinking 需要指定思考等级 (off/low/medium/high/max)");
+      }
+      const defaultThinking = flags.thinking !== undefined
+        ? normalizeThinkingLevel(flags.thinking, { strict: true })
+        : "";
+      const defaultModel = flags.model !== undefined && flags.model !== true ? String(flags.model).trim() : "";
+      if (!isValidModelInput(defaultModel)) {
+        throw new Error(`非法模型参数: ${defaultModel.slice(0, 40)}`);
+      }
+      const platform = String(flags.platform || "cli");
+      const spec = findCliSpec(platform) || findCliSpec(key);
       const next = {
         key,
         name,
         role: flags.role === "leader" ? "leader" : "worker",
-        platform: String(flags.platform || "cli"),
+        platform,
         summary: String(flags.summary || ""),
         skills: String(flags.skills || "").split(",").map((s) => s.trim()).filter(Boolean),
         tools: [],
-        models: flags.model ? [String(flags.model)] : [],
-        default_model: String(flags.model || ""),
+        models: defaultModel ? [defaultModel] : [],
+        default_model: defaultModel,
+        default_thinking: defaultThinking,
+        thinking_levels: Array.isArray(spec?.thinking?.levels) ? [...spec.thinking.levels] : [],
         model_flag: String(flags["model-flag"] || ""),
         command,
         resume_command: String(flags.resume || ""),
@@ -498,7 +553,7 @@ async function main() {
       const targets = toRaw.split(",").map((s) => s.trim()).filter(Boolean);
       const inputText = String(flags.text || flags.prompt || flags.input || flags._.slice(3).join(" ") || "");
       if (!targets.length || !inputText) {
-        throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--model <m>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]");
+        throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]");
       }
       const dispatchOpts = parseDispatchOptions(flags);
       const attachments = await uploadLocalAttachments(client, flags.attach);
@@ -507,7 +562,7 @@ async function main() {
         title: flags.title || "",
         input_text: inputText,
         context_id: flags.context || "",
-        model: flags.model || "",
+        model: flags.model && flags.model !== true ? String(flags.model).trim() : "",
         priority: flags.priority ? Number(flags.priority) : 5,
         ...dispatchOpts,
         ...(flags["summarize-by"] ? { summarize_by: String(flags["summarize-by"]).trim() } : {}),
@@ -522,7 +577,7 @@ async function main() {
       const toRaw = String(flags.to || "");
       const targets = toRaw.split(",").map((s) => s.trim()).filter(Boolean);
       if (!taskId || !targets.length) {
-        throw new Error("用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file>]");
+        throw new Error("用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file>]");
       }
       const dispatchOpts = parseDispatchOptions(flags);
       const attachments = await uploadLocalAttachments(client, flags.attach, { taskId });
@@ -530,6 +585,7 @@ async function main() {
         to: targets,
         title: flags.title || "",
         instruction: flags.text || flags.prompt || flags.instruction || "",
+        ...(flags.model && flags.model !== true ? { model: String(flags.model).trim() } : {}),
         ...dispatchOpts,
         ...(flags["summarize-by"] ? { summarize_by: String(flags["summarize-by"]).trim() } : {}),
         ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),

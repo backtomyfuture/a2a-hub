@@ -415,6 +415,7 @@ const BOOLEAN_FLAGS = new Set([
   "include-working",
   "retryable",
   "foreground",
+  "probe-models",
 ]);
 
 const REPEATABLE_FLAGS = new Set(["attach"]);

@@ -7,6 +7,7 @@ import { randomId, serializeMessage, serializeTask } from "../store/db.mjs";
 import { extractHubFileId, isPendingFileMeta } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
 import { signDecision } from "./approval-sign.mjs";
+import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 
 export const A2A_STATES = new Set([
   "submitted",
@@ -161,6 +162,8 @@ export class TaskService {
     attachments = [],
     actor = null,
     model = "",
+    thinkingLevel = "",
+    thinking_level = "",
     priority = 5,
     contextId = "",
     parentTaskId = null,
@@ -178,6 +181,12 @@ export class TaskService {
     const targets = [...new Set(targetsRaw.map((x) => String(x || "").trim()).filter(Boolean))];
     if (!targets.length) {
       throw makeError("必须至少指定一个目标 Agent (to)", 400, "missing_target");
+    }
+
+    const rawThinking = thinkingLevel !== "" ? thinkingLevel : thinking_level;
+    const normThinking = normalizeThinkingLevel(rawThinking, { strict: true });
+    if (!isValidModelInput(model)) {
+      throw makeError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
     }
 
     const forbidden = controlKeysIn(params);
@@ -231,15 +240,16 @@ export class TaskService {
         const seq = this.store.nextSeq();
         const taskTitle = String(title || "").trim() || String(inputText || "").trim().slice(0, 80) || `Task -> ${agent.name}`;
         const chosenModel = String(model || agent.default_model || "").trim();
+        const chosenThinking = normThinking || agent.default_thinking || "";
 
         this.store.db.prepare(`
           INSERT INTO tasks (
             id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, input_text,
-            params_json, attachments_json, model, state, priority, source, schedule_id,
+            params_json, attachments_json, model, thinking_level, state, priority, source, schedule_id,
             progress_json, receipt_json, error_message, retry_count, max_retries, timeout_sec,
             claimed_by, claimed_at, lease_until, leader_notified,
             created_at, updated_at, completed_at, changed_seq
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, NULL, 0, ?, ?, NULL, NULL, NULL, 0, ?, ?, NULL, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, NULL, 0, ?, ?, NULL, NULL, NULL, 0, ?, ?, NULL, ?)
         `).run(
           taskId,
           finalContextId,
@@ -253,6 +263,7 @@ export class TaskService {
           JSON.stringify(params && typeof params === "object" ? params : {}),
           JSON.stringify(normalizedAttachments),
           chosenModel,
+          chosenThinking,
           initialState,
           safePriority,
           String(source || "direct"),
@@ -273,6 +284,7 @@ export class TaskService {
           data: {
             title: taskTitle,
             model: chosenModel,
+            thinking_level: chosenThinking,
             params: params && typeof params === "object" ? params : {},
             to_agent_id: agent.id,
           },
@@ -778,11 +790,11 @@ export class TaskService {
       this.store.db.prepare(`
         INSERT INTO tasks (
           id, context_id, parent_task_id, from_node, to_agent_id, title, input_text,
-          params_json, attachments_json, model, state, priority, source, schedule_id,
+          params_json, attachments_json, model, thinking_level, state, priority, source, schedule_id,
           progress_json, receipt_json, error_message, retry_count, max_retries, timeout_sec,
           claimed_by, claimed_at, lease_until, leader_notified,
           created_at, updated_at, completed_at, changed_seq
-        ) VALUES (?, ?, NULL, ?, ?, ?, ?, '{}', ?, ?, ?, 5, 'edge_cron', ?, '{}', ?, ?, 0, 0, 600, ?, ?, NULL, 0, ?, ?, ?, ?)
+        ) VALUES (?, ?, NULL, ?, ?, ?, ?, '{}', ?, ?, ?, ?, 5, 'edge_cron', ?, '{}', ?, ?, 0, 0, 600, ?, ?, NULL, 0, ?, ?, ?, ?)
       `).run(
         taskId,
         finalContextId,
@@ -792,6 +804,7 @@ export class TaskService {
         String(inputText || taskTitle),
         JSON.stringify(normalizedAttachments),
         agent.default_model || "",
+        normalizeThinkingLevel(agent.default_thinking || ""),
         state,
         String(scheduleId),
         receipt ? JSON.stringify(receipt) : null,
@@ -1269,7 +1282,16 @@ export class TaskService {
     });
   }
 
-  retryTask(taskId, { fromNode = "owner", actor = null, inputText = undefined, to = undefined, model = undefined, now = Date.now() } = {}) {
+  retryTask(taskId, {
+    fromNode = "owner",
+    actor = null,
+    inputText = undefined,
+    to = undefined,
+    model = undefined,
+    thinkingLevel = undefined,
+    thinking_level = undefined,
+    now = Date.now(),
+  } = {}) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeError("任务不存在", 404, "task_not_found");
@@ -1320,6 +1342,10 @@ export class TaskService {
 
       // 机主手动重试视为机主接管重派（fromNode 默认 owner，不冒充原 Leader 发起）；
       // 若原任务归属定时条目，保留 schedule_id 关联但不修改跑批时钟（touchScheduleRunAt=false）。
+      const hasThinkingOverride = thinkingLevel !== undefined || thinking_level !== undefined;
+      const effectiveThinking = hasThinkingOverride
+        ? (thinkingLevel !== undefined ? thinkingLevel : thinking_level)
+        : (task.thinking_level || "");
       const dispatched = this.dispatchTasks({
         fromNode,
         to: to || task.to_agent_id,
@@ -1328,7 +1354,8 @@ export class TaskService {
         params: task.params && typeof task.params === "object" ? task.params : {},
         attachments: validAttachments,
         actor,
-        model: model !== undefined ? String(model) : task.model,
+        model: model !== undefined ? (model === null ? "" : model) : task.model,
+        thinkingLevel: effectiveThinking,
         priority: task.priority,
         contextId: task.context_id,
         parentTaskId: task.id,
@@ -1631,6 +1658,7 @@ export class TaskService {
         to_agent_id: task.to_agent_id,
         title: task.title,
         model: task.model,
+        thinking_level: task.thinking_level || "",
         state: task.state,
         priority: task.priority,
         source: task.source,

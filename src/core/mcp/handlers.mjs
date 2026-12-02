@@ -4,6 +4,7 @@ import { suggestAgentsForPlaybook } from "../playbooks.mjs";
 import { buildDispatchWarnings, buildHubBrief } from "../hub-health.mjs";
 import { HUB_SCHEDULE_OWNER } from "../schedules.mjs";
 import { TERMINAL_STATES } from "../task-service.mjs";
+import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../thinking.mjs";
 import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "../../server/auth.mjs";
 import { extractHubFileId, guessMimeByFilename, MCP_INLINE_MAX_BYTES, inlineUploadTooLargeMessage, isPendingFileMeta } from "../../store/files.mjs";
 import { assertMcpToolAccess } from "./tools.mjs";
@@ -291,7 +292,19 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     if (args.summary !== undefined) patch.summary = String(args.summary).trim();
     if (Array.isArray(args.skills)) patch.skills = args.skills.map((s) => String(s).trim()).filter(Boolean);
     if (Array.isArray(args.tools)) patch.tools = args.tools.map((s) => String(s).trim()).filter(Boolean);
-    if (args.default_model !== undefined) patch.default_model = String(args.default_model).trim();
+    if (Array.isArray(args.models)) patch.models = args.models.map((s) => String(s).trim()).filter(Boolean);
+    if (args.default_model !== undefined) {
+      if (!isValidModelInput(args.default_model)) {
+        throw makeToolError(`非法模型参数: ${String(args.default_model).slice(0, 40)}`, "invalid_model", 400);
+      }
+      patch.default_model = String(args.default_model).trim();
+    }
+    if (args.default_thinking !== undefined) {
+      patch.default_thinking = normalizeThinkingLevel(args.default_thinking, { strict: true });
+    }
+    if (Array.isArray(args.thinking_levels)) {
+      patch.thinking_levels = normalizeThinkingLevelsList(args.thinking_levels);
+    }
 
     store.updateAgent(targetId, patch);
     store.touchAgentSeen(targetId, Date.now(), 0);
@@ -303,6 +316,10 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       role: updated.role,
       summary: updated.summary,
       skills: updated.skills,
+      default_model: updated.default_model || "",
+      detected_model: updated.detected_model || "",
+      default_thinking: updated.default_thinking || "",
+      thinking_levels: Array.isArray(updated.thinking_levels) ? updated.thinking_levels : [],
       online: true,
       muted_schedules: store.listMutedScheduleIds(targetId),
     };
@@ -355,6 +372,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           contextId: args.context_id || "",
           priority: args.priority,
           model: args.model || "",
+          thinkingLevel: args.thinking_level ?? "",
           ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
           ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
         })
@@ -366,6 +384,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           contextId: args.context_id || "",
           priority: args.priority,
           model: args.model || "",
+          thinkingLevel: args.thinking_level ?? "",
           params: args.params || {},
           attachments: Array.isArray(args.attachments) ? args.attachments : [],
           actor: ctx.rawActor,
@@ -462,6 +481,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       attachments: Array.isArray(args.attachments) ? args.attachments : [],
       actor: ctx.rawActor,
       contextId: args.context_id || "",
+      thinkingLevel: args.thinking_level ?? "",
       ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
       ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
     });
@@ -527,6 +547,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       summarizePrompt: args.summarize_prompt || "",
       attachments: Array.isArray(args.attachments) ? args.attachments : [],
       actor: ctx.rawActor,
+      model: args.model || "",
+      thinkingLevel: args.thinking_level ?? "",
       ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
       ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
     });

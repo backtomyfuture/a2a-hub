@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS agents (
   tools_json        TEXT NOT NULL DEFAULT '[]',
   models_json       TEXT NOT NULL DEFAULT '[]',
   default_model     TEXT NOT NULL DEFAULT '',
+  detected_model    TEXT NOT NULL DEFAULT '',
+  default_thinking  TEXT NOT NULL DEFAULT '',
+  thinking_levels_json TEXT NOT NULL DEFAULT '[]',
   approval_policy   TEXT NOT NULL DEFAULT 'never',
   transport         TEXT NOT NULL DEFAULT 'poll',
   poll_interval_min INTEGER NOT NULL DEFAULT 5,
@@ -69,6 +72,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   params_json       TEXT NOT NULL DEFAULT '{}',
   attachments_json  TEXT NOT NULL DEFAULT '[]',
   model             TEXT NOT NULL DEFAULT '',
+  thinking_level    TEXT NOT NULL DEFAULT '',
   state             TEXT NOT NULL,
   priority          INTEGER NOT NULL DEFAULT 5,
   source            TEXT NOT NULL DEFAULT 'direct',
@@ -289,6 +293,21 @@ const SCHEDULE_MIGRATION_COLUMNS = [
   ["updated_at", "INTEGER"],
 ];
 
+export function applyAgentMigrations(db) {
+  const cols = new Set(
+    db.prepare("PRAGMA table_info(agents)").all().map((c) => String(c.name))
+  );
+  if (!cols.has("detected_model")) {
+    db.exec("ALTER TABLE agents ADD COLUMN detected_model TEXT NOT NULL DEFAULT ''");
+  }
+  if (!cols.has("default_thinking")) {
+    db.exec("ALTER TABLE agents ADD COLUMN default_thinking TEXT NOT NULL DEFAULT ''");
+  }
+  if (!cols.has("thinking_levels_json")) {
+    db.exec("ALTER TABLE agents ADD COLUMN thinking_levels_json TEXT NOT NULL DEFAULT '[]'");
+  }
+}
+
 export function applyTaskMigrations(db) {
   const cols = new Set(
     db.prepare("PRAGMA table_info(tasks)").all().map((c) => String(c.name))
@@ -310,6 +329,9 @@ export function applyTaskMigrations(db) {
   }
   if (!cols.has("step_index")) {
     db.exec("ALTER TABLE tasks ADD COLUMN step_index INTEGER");
+  }
+  if (!cols.has("thinking_level")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN thinking_level TEXT NOT NULL DEFAULT ''");
   }
   db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, step_index, created_at ASC)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_schedule_only ON tasks(schedule_id, created_at DESC)");

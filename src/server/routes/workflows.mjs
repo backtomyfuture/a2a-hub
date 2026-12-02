@@ -126,6 +126,7 @@ export async function handleWorkflowRoutes(ctx) {
         actor,
         contextId: body.context_id || "",
         priority: body.priority,
+        thinkingLevel: body.thinking_level !== undefined ? body.thinking_level : (body.thinkingLevel ?? ""),
         timeoutSec: body.timeout_sec,
         maxRetries: body.max_retries,
       });

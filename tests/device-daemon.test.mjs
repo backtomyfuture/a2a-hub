@@ -183,6 +183,13 @@ test("CLI Auto-Discovery: >=26 种 CLI 唯一性、坏软链跳过、多别名�
     const kimiWorker = discovered.find((w) => w.key === "kimi");
     const devinWorker = discovered.find((w) => w.key === "devin");
 
+    // default_model 留空以跟随本地 CLI 自身默认配置，同时透传 thinking 能力元信息
+    assert.equal(ampWorker.default_model, "");
+    assert.equal(ampWorker.default_thinking, "");
+    assert.deepEqual(ampWorker.thinking_levels, ["low", "medium", "high", "max"]);
+    assert.equal(agyWorker.default_model, "");
+    assert.deepEqual(kimiWorker.thinking_levels, []);
+
     const ampCmd = renderWorkerCommand({ worker: ampWorker, prompt: "fix tests" });
     assert.ok(ampCmd.includes("--dangerously-allow-all") && ampCmd.includes("--stream-json"));
     const kimiCmd = renderWorkerCommand({ worker: kimiWorker, prompt: "review" });

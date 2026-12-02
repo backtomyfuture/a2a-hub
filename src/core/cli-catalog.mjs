@@ -1,9 +1,11 @@
 // 本机 CLI Agent 清单（26 种主流编码/终端 CLI）与自动发现/模型探测。
 // 从 config.mjs 独立抽离，方便增改单个 CLI 参数而不污染核心配置读写逻辑。
 
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "./thinking.mjs";
 
 function readJsonIfExists(filePath, fallback = null) {
   try {
@@ -23,11 +25,18 @@ export const KNOWN_CLIS = [
     skills: ["coding", "refactor", "debug", "review", "git"],
     tools: ["bash", "files", "git", "web"],
     modelFlag: "--model",
-    command: "{bin} -p --output-format json --dangerously-skip-permissions {model_args} {prompt}",
-    resumeCommand: "{bin} --resume {session} -p --output-format json --dangerously-skip-permissions {model_args} {prompt}",
+    command: "{bin} -p --output-format json --dangerously-skip-permissions {model_args} {thinking_args} {prompt}",
+    resumeCommand: "{bin} --resume {session} -p --output-format json --dangerously-skip-permissions {model_args} {thinking_args} {prompt}",
     timeoutSec: 900,
     approvalPolicy: "never",
-    defaultModels: ["claude-sonnet-4-5", "claude-opus-4-5"],
+    // 有意对齐 Claude Code 官方稳定别名体系（自动指向最新代模型），避免硬编码旧版本号失效。
+    defaultModels: ["sonnet", "opus", "haiku"],
+    thinking: {
+      mode: "flag",
+      flag: "--effort",
+      levels: ["low", "medium", "high", "max"],
+      map: { off: "low", low: "low", medium: "medium", high: "high", max: "max" },
+    },
   },
   {
     key: "codex",
@@ -38,11 +47,17 @@ export const KNOWN_CLIS = [
     skills: ["coding", "test", "debug", "review"],
     tools: ["bash", "files", "git"],
     modelFlag: "-m",
-    command: "{bin} exec --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {model_args} {prompt}",
-    resumeCommand: "{bin} exec resume --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {model_args} {session} {prompt}",
+    command: "{bin} exec --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {model_args} {thinking_args} {prompt}",
+    resumeCommand: "{bin} exec resume --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {model_args} {thinking_args} {session} {prompt}",
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: ["gpt-5.3-codex", "o3"],
+    thinking: {
+      mode: "template",
+      template: "-c model_reasoning_effort={level}",
+      levels: ["low", "medium", "high", "max"],
+      map: { off: "low", low: "low", medium: "medium", high: "high", max: "xhigh" },
+    },
   },
   {
     key: "opencode",
@@ -53,11 +68,18 @@ export const KNOWN_CLIS = [
     skills: ["coding", "refactor", "analysis"],
     tools: ["bash", "files", "git"],
     modelFlag: "-m",
-    command: "{bin} run --format json {model_args} {prompt}",
-    resumeCommand: "{bin} run -s {session} --format json {model_args} {prompt}",
+    command: "{bin} run --format json {model_args} {thinking_args} {prompt}",
+    resumeCommand: "{bin} run -s {session} --format json {model_args} {thinking_args} {prompt}",
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    modelsCommand: ["models"],
+    thinking: {
+      mode: "flag",
+      flag: "--variant",
+      levels: ["low", "medium", "high", "max"],
+      map: { off: "low", low: "low", medium: "medium", high: "high", max: "max" },
+    },
   },
   {
     key: "gemini",
@@ -73,6 +95,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 600,
     approvalPolicy: "never",
     defaultModels: ["gemini-2.5-pro", "gemini-2.5-flash"],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "aider",
@@ -83,11 +106,17 @@ export const KNOWN_CLIS = [
     skills: ["coding", "git", "patch"],
     tools: ["files", "git"],
     modelFlag: "--model",
-    command: "{bin} --yes --no-auto-commits {model_args} --message {prompt}",
+    command: "{bin} --yes --no-auto-commits {model_args} {thinking_args} --message {prompt}",
     resumeCommand: "",
     timeoutSec: 600,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: {
+      mode: "flag",
+      flag: "--reasoning-effort",
+      levels: ["low", "medium", "high"],
+      map: { off: "low", low: "low", medium: "medium", high: "high", max: "high" },
+    },
   },
   {
     key: "goose",
@@ -103,6 +132,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 600,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "amp",
@@ -113,11 +143,17 @@ export const KNOWN_CLIS = [
     skills: ["coding", "refactor", "debug", "review", "git"],
     tools: ["bash", "files", "git", "web"],
     modelFlag: "--model",
-    command: "{bin} --dangerously-allow-all --stream-json {model_args} -x {prompt}",
-    resumeCommand: "{bin} threads continue {session} --dangerously-allow-all --stream-json -x {prompt}",
+    command: "{bin} --dangerously-allow-all --stream-json {model_args} {thinking_args} -x {prompt}",
+    resumeCommand: "{bin} threads continue {session} --dangerously-allow-all --stream-json {thinking_args} -x {prompt}",
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: {
+      mode: "flag",
+      flag: "--effort",
+      levels: ["low", "medium", "high", "max"],
+      map: { off: "low", low: "low", medium: "medium", high: "high", max: "max" },
+    },
   },
   {
     key: "droid",
@@ -128,11 +164,17 @@ export const KNOWN_CLIS = [
     skills: ["coding", "refactor", "test", "debug", "git"],
     tools: ["bash", "files", "git", "web"],
     modelFlag: "-m",
-    command: "{bin} exec --output-format json --auto high {model_args} {prompt}",
-    resumeCommand: "{bin} exec --output-format json --auto high -s {session} {model_args} {prompt}",
+    command: "{bin} exec --output-format json --auto high {model_args} {thinking_args} {prompt}",
+    resumeCommand: "{bin} exec --output-format json --auto high -s {session} {model_args} {thinking_args} {prompt}",
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: {
+      mode: "flag",
+      flag: "--reasoning-effort",
+      levels: ["off", "low", "medium", "high"],
+      map: { off: "off", low: "low", medium: "medium", high: "high", max: "high" },
+    },
   },
   {
     key: "agy",
@@ -144,11 +186,18 @@ export const KNOWN_CLIS = [
     tools: ["bash", "files", "git", "web"],
     modelFlag: "--model",
     // agy 的 -p/--prompt 为带值参数，须紧邻 {prompt} 放在其他 flag 之后
-    command: "{bin} --output-format json --dangerously-skip-permissions {model_args} -p {prompt}",
-    resumeCommand: "{bin} --conversation {session} --output-format json --dangerously-skip-permissions {model_args} -p {prompt}",
+    command: "{bin} --output-format json --dangerously-skip-permissions {model_args} {thinking_args} -p {prompt}",
+    resumeCommand: "{bin} --conversation {session} --output-format json --dangerously-skip-permissions {model_args} {thinking_args} -p {prompt}",
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    modelsCommand: ["models"],
+    thinking: {
+      mode: "flag",
+      flag: "--effort",
+      levels: ["low", "medium", "high", "max"],
+      map: { off: "low", low: "low", medium: "medium", high: "high", max: "max" },
+    },
   },
   {
     key: "grok",
@@ -159,11 +208,18 @@ export const KNOWN_CLIS = [
     skills: ["coding", "research", "debug", "web"],
     tools: ["bash", "files", "git", "web"],
     modelFlag: "-m",
-    command: "{bin} --output-format json --always-approve {model_args} -p {prompt}",
-    resumeCommand: "{bin} --output-format json --always-approve -r {session} {model_args} -p {prompt}",
+    command: "{bin} --output-format json --always-approve {model_args} {thinking_args} -p {prompt}",
+    resumeCommand: "{bin} --output-format json --always-approve -r {session} {model_args} {thinking_args} -p {prompt}",
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    modelsCommand: ["models"],
+    thinking: {
+      mode: "flag",
+      flag: "--reasoning-effort",
+      levels: ["low", "medium", "high", "max"],
+      map: { off: "low", low: "low", medium: "medium", high: "high", max: "max" },
+    },
   },
   {
     key: "cursor",
@@ -179,6 +235,8 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    modelsCommand: ["models"],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "codebuddy",
@@ -195,6 +253,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "copilot",
@@ -205,11 +264,17 @@ export const KNOWN_CLIS = [
     skills: ["coding", "review", "debug", "git"],
     tools: ["bash", "files", "git"],
     modelFlag: "--model",
-    command: "{bin} -p {prompt} --allow-all --silent {model_args}",
+    command: "{bin} -p {prompt} --allow-all --silent {model_args} {thinking_args}",
     resumeCommand: "",
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: {
+      mode: "flag",
+      flag: "--effort",
+      levels: ["low", "medium", "high", "max"],
+      map: { off: "low", low: "low", medium: "medium", high: "high", max: "max" },
+    },
   },
   {
     key: "qwen",
@@ -225,6 +290,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "kimi",
@@ -241,6 +307,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "kiro",
@@ -256,6 +323,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "cline",
@@ -271,6 +339,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "kilo",
@@ -287,6 +356,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "auggie",
@@ -302,6 +372,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "vibe",
@@ -317,6 +388,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "crush",
@@ -333,6 +405,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "pi",
@@ -343,11 +416,18 @@ export const KNOWN_CLIS = [
     skills: ["coding", "automation", "refactor"],
     tools: ["bash", "files", "git"],
     modelFlag: "--model",
-    command: "{bin} -p --mode json {model_args} {prompt}",
+    command: "{bin} -p --mode json {model_args} {thinking_args} {prompt}",
     resumeCommand: "",
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    modelsCommand: ["--list-models"],
+    thinking: {
+      mode: "flag",
+      flag: "--thinking",
+      levels: ["off", "low", "medium", "high", "max"],
+      map: { off: "off", low: "low", medium: "medium", high: "high", max: "max" },
+    },
   },
   {
     key: "devin",
@@ -364,6 +444,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "openhands",
@@ -379,6 +460,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "iflow",
@@ -394,6 +476,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
   {
     key: "qoder",
@@ -410,8 +493,24 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    thinking: { mode: "none", levels: [] },
   },
 ];
+
+export function findCliSpec(platformOrKey) {
+  const needle = String(platformOrKey || "").trim().toLowerCase();
+  if (!needle) return null;
+  return (
+    KNOWN_CLIS.find((s) => s.key.toLowerCase() === needle) ||
+    KNOWN_CLIS.find((s) => s.platform.toLowerCase() === needle) ||
+    KNOWN_CLIS.find(
+      (s) =>
+        s.bin.toLowerCase() === needle ||
+        (Array.isArray(s.bins) && s.bins.some((b) => b.toLowerCase() === needle))
+    ) ||
+    null
+  );
+}
 
 function isExecutableFile(filePath) {
   try {
@@ -501,6 +600,7 @@ const JSON_MODEL_PATHS = {
   codebuddy: [".codebuddy", "settings.json"],
   agy: [".agy", "settings.json"],
   iflow: [".iflow", "settings.json"],
+  copilot: [".copilot", "config.json"],
 };
 
 const TOML_MODEL_SPECS = {
@@ -509,34 +609,228 @@ const TOML_MODEL_SPECS = {
   kimi: { parts: [".kimi", "config.toml"], key: "default_model" },
 };
 
+function parseAiderConfModel(confPath) {
+  if (!fs.existsSync(confPath)) return "";
+  const raw = fs.readFileSync(confPath, "utf8");
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const m = /^model\s*:\s*(.+)$/.exec(trimmed);
+    if (!m) continue;
+    let val = m[1].trim();
+    if ((val.startsWith('"') && val.includes('"', 1)) || (val.startsWith("'") && val.includes("'", 1))) {
+      const q = val[0];
+      const end = val.indexOf(q, 1);
+      val = val.slice(1, end);
+    } else {
+      const hashIdx = val.indexOf(" #");
+      if (hashIdx >= 0) val = val.slice(0, hashIdx);
+      else if (val.startsWith("#")) val = "";
+    }
+    const clean = val.trim();
+    if (!clean || ["null", "~", "true", "false"].includes(clean.toLowerCase())) return "";
+    return clean;
+  }
+  return "";
+}
+
 export function detectDefaultModel(key, homeDir = os.homedir()) {
+  const safe = (raw) => {
+    const trimmed = String(raw ?? "").trim();
+    return trimmed && isValidModelInput(trimmed) ? trimmed : "";
+  };
   try {
     // 仅读取纯字符串模型字段，避免接触任何自定义 API 配置或密钥
     if (JSON_MODEL_PATHS[key]) {
       const s = readJsonIfExists(path.join(homeDir, ...JSON_MODEL_PATHS[key]), null);
-      if (typeof s?.model === "string" && s.model.trim()) return s.model.trim();
+      if (typeof s?.model === "string") return safe(s.model);
     } else if (TOML_MODEL_SPECS[key]) {
       const { parts, key: tomlKey } = TOML_MODEL_SPECS[key];
       const tomlPath = path.join(homeDir, ...parts);
       if (fs.existsSync(tomlPath)) {
         const re = new RegExp(`^\\s*${tomlKey}\\s*=\\s*["']([^"']+)["']`, "m");
         const m = re.exec(fs.readFileSync(tomlPath, "utf8"));
-        if (m) return m[1].trim();
+        if (m) return safe(m[1]);
       }
     } else if (key === "droid") {
       const f = readJsonIfExists(path.join(homeDir, ".factory", "settings.json"), null);
-      if (typeof f?.model === "string" && f.model.trim()) return f.model.trim();
-      if (typeof f?.defaultModel === "string" && f.defaultModel.trim()) return f.defaultModel.trim();
+      if (typeof f?.model === "string" && safe(f.model)) return safe(f.model);
+      if (typeof f?.defaultModel === "string") return safe(f.defaultModel);
+    } else if (key === "pi") {
+      const p = readJsonIfExists(path.join(homeDir, ".pi", "agent", "settings.json"), null);
+      if (typeof p?.defaultModel === "string" && safe(p.defaultModel)) return safe(p.defaultModel);
+      if (typeof p?.model === "string") return safe(p.model);
+    } else if (key === "aider") {
+      return safe(parseAiderConfModel(path.join(homeDir, ".aider.conf.yml")));
     } else if (key === "cursor") {
       const c = readJsonIfExists(path.join(homeDir, ".cursor", "cli-config.json"), null);
       const mid = typeof c?.model === "string" ? c.model : c?.model?.modelId;
       if (typeof mid === "string") {
-        const trimmed = mid.trim();
+        const trimmed = safe(mid);
         if (trimmed && trimmed !== "default" && trimmed !== "auto") return trimmed;
       }
     }
   } catch {}
   return "";
+}
+
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+const MODEL_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{1,120}$/;
+const MODEL_STOP_WORDS = new Set([
+  "id",
+  "model",
+  "models",
+  "name",
+  "provider",
+  "description",
+  "context",
+  "max-out",
+  "thinking",
+  "images",
+  "available",
+  "default",
+  "auto",
+  "none",
+  "no",
+  "total",
+  "status",
+  "type",
+  "cost",
+  "price",
+  "version",
+  "usage",
+  "error",
+  "warning",
+]);
+
+function extractModelCandidate(token) {
+  const clean = String(token || "").trim().replace(/^['"`(]+|['"`,)]+$/g, "");
+  if (!clean || clean.endsWith(":")) return "";
+  if (MODEL_STOP_WORDS.has(clean.toLowerCase())) return "";
+  if (!MODEL_TOKEN_RE.test(clean) || !isValidModelInput(clean)) return "";
+  return clean;
+}
+
+function parseCliModelsStdout(stdout) {
+  const cleanText = String(stdout || "").replace(ANSI_ESCAPE_RE, "").trim();
+  if (!cleanText) return [];
+
+  const out = [];
+  const seen = new Set();
+  const push = (cand) => {
+    const m = extractModelCandidate(cand);
+    if (m && !seen.has(m)) {
+      seen.add(m);
+      out.push(m);
+    }
+  };
+
+  if (cleanText.startsWith("[") || cleanText.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(cleanText);
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.models)
+          ? parsed.models
+          : Array.isArray(parsed?.data)
+            ? parsed.data
+            : [];
+      if (arr.length > 0) {
+        for (const item of arr) {
+          if (typeof item === "string") push(item);
+          else if (item && typeof item === "object") push(item.id || item.model || item.name || "");
+        }
+        return out.slice(0, 200);
+      }
+    } catch {}
+  }
+
+  let modelColIdx = -1;
+  for (const rawLine of cleanText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^[-=+─│┌┐└┘├┤┬┴┼*#\s]+$/.test(line) || line.startsWith("#")) continue;
+
+    // 表格输出（竖线分列或双空格/制表符分列）先探测模型列名，再取对应列。
+    if (line.includes("|") || line.includes("│")) {
+      const cells = line.split(/[|│]/).map((c) => c.trim()).filter(Boolean);
+      if (!cells.length) continue;
+      if (cells.every((c) => /^[-:]+$/.test(c))) continue;
+      const hdrIdx = cells.findIndex((c) => /^(model|id|model[_\s-]?id)$/i.test(c));
+      if (hdrIdx >= 0 && cells.some((c) => /^(provider|context|thinking|name|description)$/i.test(c))) {
+        modelColIdx = hdrIdx;
+        continue;
+      }
+      const targetCell = modelColIdx >= 0 && cells[modelColIdx] !== undefined ? cells[modelColIdx] : cells[0];
+      push(targetCell.split(/\s+/)[0]);
+      continue;
+    }
+
+    const stripped = line.replace(/^[-*•]\s+/, "");
+    const cols = stripped.split(/\s{2,}|\t+/).map((c) => c.trim()).filter(Boolean);
+    if (cols.length >= 2) {
+      const hdrIdx = cols.findIndex((c) => /^(model|id|model[_\s-]?id)$/i.test(c));
+      if (hdrIdx >= 0 && cols.some((c) => /^(provider|context|thinking|name|description)$/i.test(c))) {
+        modelColIdx = hdrIdx;
+        continue;
+      }
+      const targetCell = modelColIdx >= 0 && cols[modelColIdx] !== undefined ? cols[modelColIdx] : cols[0];
+      push(targetCell.split(/\s+/)[0]);
+      continue;
+    }
+
+    const parts = stripped.split(/\s+/);
+    if (parts.length === 1) {
+      push(parts[0]);
+      continue;
+    }
+    // 形如 "claude-4-sonnet - description" 或首 token 明显是模型标识符的行才采集，避免误采自然语言提示。
+    if (/^\s*[-–—]\s+/.test(stripped.slice(parts[0].length)) || /[-_./:@0-9]/.test(parts[0])) {
+      push(parts[0]);
+    }
+  }
+  return out.slice(0, 200);
+}
+
+// 按需异步探测本地 CLI 支持的模型列表；使用 execFile 避免 shell 注入，失败静默返回 []。
+export async function probeCliModels(specOrKey, binPath = "", { timeoutMs = 4000, execFileFn = null } = {}) {
+  try {
+    const spec = typeof specOrKey === "string" ? findCliSpec(specOrKey) : specOrKey;
+    if (!spec || !Array.isArray(spec.modelsCommand) || spec.modelsCommand.length === 0) {
+      return [];
+    }
+    let resolvedBin = String(binPath || "").trim();
+    if (resolvedBin.startsWith('"') && resolvedBin.endsWith('"') && resolvedBin.length >= 2) {
+      resolvedBin = resolvedBin.slice(1, -1);
+    }
+    if (!resolvedBin) {
+      resolvedBin = resolveSpecBinary(spec) || "";
+    }
+    if (!resolvedBin) return [];
+
+    const args = spec.modelsCommand.map((a) => String(a));
+    const timeout = Math.min(Math.max(Number(timeoutMs) || 4000, 500), 15000);
+    const useCustomRunner = typeof execFileFn === "function";
+    const runner = useCustomRunner ? execFileFn : execFile;
+    // Windows 下 Node >= 20 直接 execFile 执行 .cmd/.bat 会报 EINVAL，需经由 cmd.exe /d /c 启动。
+    const isWinBatch = !useCustomRunner && process.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolvedBin);
+    const execTarget = isWinBatch ? (process.env.ComSpec || "cmd.exe") : resolvedBin;
+    const execArgs = isWinBatch ? ["/d", "/c", resolvedBin, ...args] : args;
+
+    const stdout = await new Promise((resolve) => {
+      runner(
+        execTarget,
+        execArgs,
+        { timeout, maxBuffer: 1024 * 1024, windowsHide: true },
+        (err, out) => {
+          if (err) return resolve("");
+          resolve(String(out || ""));
+        }
+      );
+    });
+    return parseCliModelsStdout(stdout);
+  } catch {
+    return [];
+  }
 }
 
 export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homedir(), defaultCwd = os.homedir() } = {}) {
@@ -545,11 +839,21 @@ export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homed
     const binPath = resolveSpecBinary(spec, whichFn);
     if (!binPath) continue;
     const detectedModel = detectDefaultModel(spec.key, homeDir);
-    const models = [...spec.defaultModels];
-    if (detectedModel && !models.includes(detectedModel)) {
-      models.unshift(detectedModel);
-    }
+    const models = [
+      ...new Set(
+        [detectedModel, ...(spec.defaultModels || [])]
+          .map((m) => String(m || "").trim())
+          .filter(Boolean)
+      ),
+    ];
     const safeBin = binPath.includes(" ") ? `"${binPath}"` : binPath;
+    const thinking = spec.thinking
+      ? {
+          ...spec.thinking,
+          levels: Array.isArray(spec.thinking.levels) ? [...spec.thinking.levels] : [],
+          ...(spec.thinking.map ? { map: { ...spec.thinking.map } } : {}),
+        }
+      : { mode: "none", levels: [] };
     found.push({
       key: spec.key,
       name: spec.name,
@@ -559,7 +863,12 @@ export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homed
       skills: [...spec.skills],
       tools: [...spec.tools],
       models,
-      default_model: detectedModel || models[0] || "",
+      // 留空表示默认跟随本机 CLI 自身配置，避免 Hub 强行传 --model 覆盖用户本机设置
+      default_model: "",
+      detected_model: detectedModel,
+      default_thinking: "",
+      thinking_levels: [...thinking.levels],
+      thinking,
       model_flag: spec.modelFlag,
       command: spec.command.replace(/\{bin\}/g, safeBin),
       resume_command: spec.resumeCommand ? spec.resumeCommand.replace(/\{bin\}/g, safeBin) : "",
@@ -585,7 +894,27 @@ export function mergeDiscoveredWorkers(existingWorkers = [], discoveredWorkers =
   for (const w of existing) {
     seenKeys.add(w.key);
     if (force && discoveredByKey.has(w.key)) {
-      const next = { ...discoveredByKey.get(w.key) };
+      // force 仅用于刷新内置命令模板与能力定义，保留用户已显式设置的默认模型与默认思考等级偏好。
+      const fresh = discoveredByKey.get(w.key);
+      const keepModel = typeof w.default_model === "string" && w.default_model.trim() ? w.default_model.trim() : "";
+      const keepThinking = normalizeThinkingLevel(w.default_thinking || "");
+      const mergedModels = [
+        ...new Set(
+          [
+            fresh.detected_model,
+            keepModel,
+            ...(Array.isArray(fresh.models) ? fresh.models : []),
+          ]
+            .map((m) => String(m || "").trim())
+            .filter(Boolean)
+        ),
+      ];
+      const next = {
+        ...fresh,
+        default_model: keepModel || fresh.default_model || "",
+        default_thinking: keepThinking || fresh.default_thinking || "",
+        models: mergedModels,
+      };
       workers.push(next);
       updated.push(next);
     } else {
@@ -602,4 +931,37 @@ export function mergeDiscoveredWorkers(existingWorkers = [], discoveredWorkers =
   }
 
   return { workers, added, updated };
+}
+
+// 为旧版 workers.json 兜底补全 detected_model / default_thinking / thinking_levels，使老配置无需重扫即可上报完整能力。
+export function enrichWorkerSyncEntry(worker, { homeDir = os.homedir() } = {}) {
+  if (!worker || !worker.key) return worker;
+  const spec = findCliSpec(worker.platform || worker.key);
+  const detectedModel =
+    worker.detected_model !== undefined && String(worker.detected_model).trim() !== ""
+      ? String(worker.detected_model).trim()
+      : (spec ? detectDefaultModel(spec.key, homeDir) : "");
+  const defaultThinking = normalizeThinkingLevel(worker.default_thinking || "");
+  const rawLevels = Array.isArray(worker.thinking_levels)
+    ? worker.thinking_levels
+    : (Array.isArray(worker.thinking?.levels)
+        ? worker.thinking.levels
+        : (Array.isArray(spec?.thinking?.levels) ? spec.thinking.levels : []));
+  const thinkingLevels = normalizeThinkingLevelsList(rawLevels);
+  return {
+    key: worker.key,
+    name: worker.name || worker.key,
+    role: worker.role || "worker",
+    platform: worker.platform || "cli",
+    summary: worker.summary || "",
+    skills: Array.isArray(worker.skills) ? worker.skills : [],
+    tools: Array.isArray(worker.tools) ? worker.tools : [],
+    models: Array.isArray(worker.models) ? worker.models : [],
+    default_model: worker.default_model || "",
+    detected_model: detectedModel,
+    default_thinking: defaultThinking,
+    thinking_levels: thinkingLevels,
+    approval_policy: worker.approval_policy || "never",
+    enabled: worker.enabled !== false,
+  };
 }
