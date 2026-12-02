@@ -6,6 +6,25 @@ import { suggestAgentsForPlaybook } from "../core/playbooks.mjs";
 import { getAgentQueueDepthMap } from "../core/hub-health.mjs";
 import { serializeOAuthGrantSummary } from "../store/db.mjs";
 
+// 老库迁移或旧版远端 DeviceDaemon 未上报 thinking_levels 时，按已知 CLI 目录兜底补全，
+// 避免前端把已知支持的 CLI 误判为「不支持」。只有目录明确 mode="none" 才标为 thinking_supported=false。
+function resolveAgentThinkingView(agent, localSpec = null) {
+  const storedLevels = Array.isArray(agent?.thinking_levels) ? agent.thinking_levels : [];
+  if (agent?.kind !== "device-worker") {
+    return { thinking_levels: storedLevels, thinking_supported: true };
+  }
+  const spec = localSpec || findCliSpec(agent.platform || agent.worker_key);
+  if (storedLevels.length > 0) {
+    return { thinking_levels: storedLevels, thinking_supported: true };
+  }
+  if (spec) {
+    const specLevels = Array.isArray(spec.thinking?.levels) ? [...spec.thinking.levels] : [];
+    const supported = Boolean(spec.thinking && spec.thinking.mode !== "none" && specLevels.length > 0);
+    return { thinking_levels: specLevels, thinking_supported: supported };
+  }
+  return { thinking_levels: [], thinking_supported: null };
+}
+
 export function enrichStateSnapshot(deps, now = Date.now()) {
   const {
     store, broker, configDir, hubDeviceId, taskService, schedules,
@@ -44,8 +63,11 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     const isLocalWorker = Boolean(hubDeviceId && a.kind === "device-worker" && a.device_id === hubDeviceId);
     const localCfg = isLocalWorker ? localWorkerMap.get(a.worker_key) : null;
     const localSpec = localCfg ? findCliSpec(localCfg.platform || localCfg.key) : null;
+    const thinkingView = resolveAgentThinkingView(a, localSpec);
     return {
       ...a,
+      thinking_levels: thinkingView.thinking_levels,
+      thinking_supported: thinkingView.thinking_supported,
       device_name: dev?.name || "",
       is_local_worker: isLocalWorker,
       ...(a.kind !== "device-worker"
@@ -244,6 +266,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
     const dev = a.device_id ? devMap.get(a.device_id) : null;
     const online = broker.isAgentOnline(a, devMap, now);
     const queue_depth = Number(queueMap.get(a.id) || 0);
+    const thinkingView = resolveAgentThinkingView(a);
     const base = {
       id: a.id,
       kind: a.kind,
@@ -260,7 +283,8 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       default_model: a.default_model,
       detected_model: a.detected_model || "",
       default_thinking: a.default_thinking || "",
-      thinking_levels: Array.isArray(a.thinking_levels) ? a.thinking_levels : [],
+      thinking_levels: thinkingView.thinking_levels,
+      thinking_supported: thinkingView.thinking_supported,
       transport: a.transport,
       enabled: a.enabled,
       online,
@@ -271,6 +295,8 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
     if (actor.kind === "owner") {
       return {
         ...a,
+        thinking_levels: thinkingView.thinking_levels,
+        thinking_supported: thinkingView.thinking_supported,
         device_name: dev?.name || "",
         online,
         queue_depth,

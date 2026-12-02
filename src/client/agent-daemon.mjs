@@ -8,6 +8,7 @@ import { clampTimeoutSec, findCliSpec, loadConfigJson, loadOwnerToken, taskHeart
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { runDetachedCommand } from "../core/proc.mjs";
 import { formatCliFailure, parseCliOutput, renderWorkerCommand } from "../core/receipt.mjs";
+import { buildThinkingArgs, normalizeThinkingLevel } from "../core/thinking.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
 import { buildTaskPrompt, prepareTaskRunDir, sleepAbortable } from "./task-runner.mjs";
 
@@ -129,6 +130,9 @@ export class AgentDaemon {
     const cmdFirstTok = String(this.command || "").trim().replace(/^["']|["']$/g, "").split(/\s+/)[0] || "";
     const cmdBinBase = cmdFirstTok ? path.basename(cmdFirstTok).replace(/\.(?:exe|cmd|bat)$/i, "") : "";
     const spec = findCliSpec(this.platform) || findCliSpec(this.agentId) || findCliSpec(cmdBinBase);
+    const requestedModel = String(claimed.model || "").trim();
+    const requestedThinking = normalizeThinkingLevel(claimed.thinking_level || "");
+    const { effectiveLevel: effectiveThinking } = buildThinkingArgs(spec?.thinking || null, requestedThinking);
     const cmd = renderWorkerCommand({
       worker: {
         key: this.agentId,
@@ -139,8 +143,8 @@ export class AgentDaemon {
       },
       prompt: promptText,
       promptFile: promptPath,
-      model: claimed.model || "",
-      thinkingLevel: claimed.thinking_level || "",
+      model: requestedModel,
+      thinkingLevel: requestedThinking,
     });
     const timeoutSec = clampTimeoutSec(claimed.timeout_sec);
     const leaseSec = taskLivenessLeaseSec();
@@ -179,6 +183,12 @@ export class AgentDaemon {
             summary: text.slice(0, 240),
             text,
             usage: parsed.usage,
+            data: {
+              requested_model: requestedModel,
+              actual_model: parsed.actualModel || "",
+              thinking_level: requestedThinking,
+              effective_thinking: effectiveThinking,
+            },
           });
         } else {
           await this.client.fail(claimed.id, {

@@ -53,8 +53,13 @@ export function renderAgentDrawer(root, refreshFn) {
     ? `留空跟随工具默认（当前：${agent.detected_model}）`
     : "留空跟随工具默认";
   const canProbeModels = Boolean(agent.is_local_worker && agent.worker_config?.has_model_probe);
+  // 仅当服务端明确标记不支持（thinking_supported === false），或离线单测未提供该标志且为空列表时才禁用。
   const thinkingUnsupported = Boolean(
-    isDeviceWorker && Array.isArray(agent.thinking_levels) && agent.thinking_levels.length === 0
+    agent.thinking_supported === false ||
+      (agent.thinking_supported === undefined &&
+        isDeviceWorker &&
+        Array.isArray(agent.thinking_levels) &&
+        agent.thinking_levels.length === 0)
   );
   const baseThinkingLevels =
     isDeviceWorker && Array.isArray(agent.thinking_levels) && agent.thinking_levels.length > 0
@@ -313,12 +318,28 @@ export function renderAgentDrawer(root, refreshFn) {
     try {
       const res = await api.probeWorkerModels(agent.device_id, agent.worker_key);
       const cnt = Number(res?.probed_count ?? res?.models?.length ?? 0);
+      // 就地刷新候选 datalist 与 placeholder，保留用户在抽屉表单里尚未保存的草稿。
+      const nextModels = [
+        ...new Set(
+          [res?.detected_model, ...(Array.isArray(res?.models) ? res.models : [])]
+            .map((m) => String(m || "").trim())
+            .filter(Boolean)
+        ),
+      ];
+      const dl = root.querySelector("#drawer-model-list");
+      if (dl && nextModels.length) {
+        dl.innerHTML = nextModels.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+      }
+      const inp = root.querySelector("#drawer-default-model");
+      if (inp && res?.detected_model) {
+        inp.placeholder = `留空跟随工具默认（当前：${res.detected_model}）`;
+      }
       showToast(cnt > 0 ? `已探测到 ${cnt} 个可用模型` : "未探测到新模型，已同步当前列表");
       await refreshFn();
-      renderAgentDrawer(root, refreshFn);
     } catch (err) {
-      if (btn) btn.disabled = false;
       showToast(err.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   });
 
@@ -332,7 +353,8 @@ export function renderAgentDrawer(root, refreshFn) {
       role: String(fd.get("role") || "worker"),
       approval_policy: String(fd.get("approval_policy") || "never"),
       default_model: String(fd.get("default_model") || "").trim(),
-      default_thinking: thinkingUnsupported ? "" : String(fd.get("default_thinking") ?? "").trim(),
+      // 当思考等级选择器处于禁用状态时不覆写 default_thinking，避免误清空已有配置。
+      ...(!thinkingUnsupported ? { default_thinking: String(fd.get("default_thinking") ?? "").trim() } : {}),
       skills: String(fd.get("skills") || "")
         .split(",")
         .map((s) => s.trim())

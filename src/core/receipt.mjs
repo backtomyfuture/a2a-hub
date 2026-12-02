@@ -51,13 +51,24 @@ export function renderWorkerCommand({
     null;
   const { args: thinkingArgs } = buildThinkingArgs(thinkingSpec, effectiveThinking);
 
-  const rawTpl = String(tpl);
+  let rawTpl = String(tpl);
   const hasThinkingToken = rawTpl.includes("{thinking_args}");
-  // 老版本 workers.json 若未包含 {thinking_args}，且存在 {model_args}，将 thinkingArgs 紧跟在 modelArgs 后。
+  // 老版本 workers.json 若未包含 {thinking_args}：
+  // 1) 有 {model_args} 时紧跟在 modelArgs 后；
+  // 2) 两处都没有但有 {prompt}（如旧版 Amp resume 的 `-x {prompt}`），插在引导提示词的 flag 或 {prompt} 之前。
+  const hasModelArgsToken = rawTpl.includes("{model_args}");
   const modelSlotValue =
-    !hasThinkingToken && thinkingArgs && rawTpl.includes("{model_args}")
+    !hasThinkingToken && thinkingArgs && hasModelArgsToken
       ? [modelArgs, thinkingArgs].filter(Boolean).join(" ")
       : modelArgs;
+  if (!hasThinkingToken && thinkingArgs && !hasModelArgsToken && rawTpl.includes("{prompt}")) {
+    const promptFlagRe = /((?:^|\s)(?:-[A-Za-z]|--[A-Za-z0-9-]+)\s+\{prompt\})/;
+    if (promptFlagRe.test(rawTpl)) {
+      rawTpl = rawTpl.replace(promptFlagRe, " {thinking_args}$1");
+    } else {
+      rawTpl = rawTpl.replace("{prompt}", "{thinking_args} {prompt}");
+    }
+  }
 
   const replacements = new Map([
     ["{prompt}", shellQuote(prompt)],

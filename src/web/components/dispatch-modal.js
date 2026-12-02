@@ -203,9 +203,11 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
 
   const thinkingUnsupported = Boolean(
     singleAgent &&
-      singleAgent.kind === "device-worker" &&
-      Array.isArray(singleAgent.thinking_levels) &&
-      singleAgent.thinking_levels.length === 0
+      (singleAgent.thinking_supported === false ||
+        (singleAgent.thinking_supported === undefined &&
+          singleAgent.kind === "device-worker" &&
+          Array.isArray(singleAgent.thinking_levels) &&
+          singleAgent.thinking_levels.length === 0))
   );
   const thinkingLevels =
     singleAgent &&

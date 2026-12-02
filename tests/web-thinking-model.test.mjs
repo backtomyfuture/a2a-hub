@@ -240,13 +240,51 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
     assert.equal(calls[1].method, "PATCH");
     assert.equal(calls[1].body.default_thinking, "high");
 
-    // 切换为不支持 thinking_levels 的 device-worker
+    // 切换为不支持 thinking_levels 的 device-worker，保存时不得覆写清空 default_thinking（P1-3 回归）
+    const formEl2 = makeMockElement();
+    const root2 = {
+      innerHTML: "",
+      querySelector: (sel) => (sel === "#drawer-agent-form" ? formEl2 : null),
+      querySelectorAll: () => [],
+    };
     setState({ selectedAgentId: "mac--gemini" });
-    renderAgentDrawer(root, async () => {});
-    assert.ok(root.innerHTML.includes('<select name="default_thinking" disabled>'));
-    assert.ok(root.innerHTML.includes("跟随默认（该工具不支持独立思考参数）"));
-    assert.ok(root.innerHTML.includes('placeholder="留空跟随工具默认"'));
-    assert.equal(root.innerHTML.includes('id="drawer-probe-models"'), false);
+    renderAgentDrawer(root2, async () => {});
+    assert.ok(root2.innerHTML.includes('<select name="default_thinking" disabled>'));
+    assert.ok(root2.innerHTML.includes("跟随默认（该工具不支持独立思考参数）"));
+    assert.ok(root2.innerHTML.includes('placeholder="留空跟随工具默认"'));
+    assert.equal(root2.innerHTML.includes('id="drawer-probe-models"'), false);
+
+    await formEl2.dispatch("submit");
+    assert.equal(calls[2].url, "/api/v1/agents/mac--gemini");
+    assert.equal(Object.prototype.hasOwnProperty.call(calls[2].body, "default_thinking"), false);
+
+    // 未知自定义脚本（thinking_supported: null）不得误判为不支持而禁用选择器
+    setState({
+      selectedAgentId: "mac--custom",
+      state: {
+        devices: [{ id: "mac", name: "Mac", is_local: true }],
+        agents: [
+          {
+            id: "mac--custom",
+            kind: "device-worker",
+            device_id: "mac",
+            worker_key: "custom",
+            name: "Custom",
+            platform: "cli",
+            default_model: "",
+            detected_model: "",
+            default_thinking: "",
+            thinking_levels: [],
+            thinking_supported: null,
+            enabled: true,
+            online: true,
+          },
+        ],
+        tasks: [],
+      },
+    });
+    renderAgentDrawer(root2, async () => {});
+    assert.equal(root2.innerHTML.includes('<select name="default_thinking" disabled>'), false);
   } finally {
     globalThis.fetch = prevFetch;
     globalThis.document = prevDocument;

@@ -11,6 +11,7 @@ import {
   detectDefaultModel,
   discoverLocalWorkers,
   findCliSpec,
+  mergeDiscoveredWorkers,
   probeCliModels,
 } from "../src/core/config.mjs";
 import { parseCliOutput, renderWorkerCommand, shellQuote } from "../src/core/receipt.mjs";
@@ -136,7 +137,7 @@ test("cli-catalog.mjs & config.mjs: thinking 声明、default_model 留空、新
   assert.equal(findCliSpec("nonexistent-cli"), null);
 
   // EXEC_CONTROL_KEYS 增补防护
-  for (const k of ["model_flag", "thinking_flag", "thinking_template", "thinking_config"]) {
+  for (const k of ["model_flag", "thinking", "thinking_flag", "thinking_template", "thinking_config"]) {
     assert.ok(EXEC_CONTROL_KEYS.has(k), `EXEC_CONTROL_KEYS 缺少 ${k}`);
   }
   assert.deepEqual(
@@ -218,6 +219,26 @@ test("cli-catalog.mjs & config.mjs: thinking 声明、default_model 留空、新
     });
     assert.deepEqual(failedProbe, []);
     assert.deepEqual(await probeCliModels("claude", "/mock/claude"), []);
+
+    // P1-1 回归：force 重扫只刷新模板与能力定义，保留用户显式设置的 default_model 与 default_thinking
+    const existingWithPrefs = [
+      {
+        ...claudeW,
+        command: "/old/claude -p {prompt}",
+        default_model: "opus",
+        default_thinking: "high",
+      },
+    ];
+    const forceMerged = mergeDiscoveredWorkers(existingWithPrefs, workers, { force: true });
+    const updatedClaude = forceMerged.workers.find((w) => w.key === "claude");
+    assert.ok(updatedClaude.command.includes("{thinking_args}"));
+    assert.equal(updatedClaude.default_model, "opus");
+    assert.equal(updatedClaude.default_thinking, "high");
+    assert.ok(updatedClaude.models.includes("opus"));
+
+    // P2 回归：detectDefaultModel 过滤非法/注入型模型名
+    fs.writeFileSync(path.join(homeDir, ".claude", "settings.json"), JSON.stringify({ model: "--evil-flag" }));
+    assert.equal(detectDefaultModel("claude", homeDir), "");
   } finally {
     fs.rmSync(homeDir, { recursive: true, force: true });
   }
@@ -279,6 +300,45 @@ test("receipt.mjs: {thinking_args} 渲染、老模板无占位符兼容、模型
     thinkingLevel: "low",
   });
   assert.ok(literalCmd.includes(shellQuote("check {model_args} and {thinking_args}")));
+
+  // P1-4 回归：老版本 Amp resume 既无 {thinking_args} 也无 {model_args}，将 --effort 插在 -x {prompt} 之前
+  const legacyAmp = {
+    key: "amp",
+    platform: "amp",
+    model_flag: "--model",
+    command: "/usr/local/bin/amp --dangerously-allow-all --stream-json {model_args} -x {prompt}",
+    resume_command: "/usr/local/bin/amp threads continue {session} --dangerously-allow-all --stream-json -x {prompt}",
+  };
+  const legacyAmpResume = renderWorkerCommand({
+    worker: legacyAmp,
+    prompt: "continue work",
+    sessionId: "thr_123",
+    thinkingLevel: "high",
+  });
+  assert.equal(
+    legacyAmpResume,
+    `/usr/local/bin/amp threads continue ${shellQuote("thr_123")} --dangerously-allow-all --stream-json --effort ${shellQuote("high")} -x ${shellQuote("continue work")}`
+  );
+
+  // 老模板无 {thinking_args} 无 {model_args} 且含 -p {prompt} 时插在 -p 之前；独立 {prompt} 时插在 {prompt} 之前
+  const legacyPiFlag = renderWorkerCommand({
+    worker: { key: "pi", platform: "pi", command: "/usr/local/bin/pi -p {prompt}" },
+    prompt: "run",
+    thinkingLevel: "low",
+  });
+  assert.equal(
+    legacyPiFlag,
+    `/usr/local/bin/pi --thinking ${shellQuote("low")} -p ${shellQuote("run")}`
+  );
+  const legacyStandaloneCmd = renderWorkerCommand({
+    worker: { key: "codex", platform: "codex", command: "/usr/local/bin/codex exec {prompt}" },
+    prompt: "run",
+    thinkingLevel: "high",
+  });
+  assert.equal(
+    legacyStandaloneCmd,
+    `/usr/local/bin/codex exec -c model_reasoning_effort=${shellQuote("high")} ${shellQuote("run")}`
+  );
 
   // 3) 非法模型输入阻断 CLI flag / 换行注入
   assert.throws(

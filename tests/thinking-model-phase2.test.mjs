@@ -145,12 +145,13 @@ test("Phase 2 Core (TaskService / Playbooks / WorkflowService / ScheduleService)
     assert.equal(psRes.tasks.length, 2);
     assert.ok(psRes.tasks.every((t) => t.thinking_level === "max"));
 
-    // 完成后测试 relayFromTask（直接接力和 summarize_by）
+    // 完成后测试汇总步继承 thinking_level（P1-2 回归），以及 relayFromTask（直接接力和 summarize_by）
     for (const pt of psRes.tasks) {
       taskService.claimTaskById(pt.id, { claimant: pt.to_agent_id });
       taskService.complete(pt.id, { actorId: pt.to_agent_id, summary: "ok", text: "ok" });
     }
     const sumTask = store.listTasks({ run_id: psRes.workflow_run.id, step_index: 1 })[0];
+    assert.equal(sumTask.thinking_level, "max");
     taskService.claimTaskById(sumTask.id, { claimant: "ag-sum" });
     taskService.complete(sumTask.id, { actorId: "ag-sum", summary: "sum ok", text: "sum ok" });
 
@@ -170,6 +171,12 @@ test("Phase 2 Core (TaskService / Playbooks / WorkflowService / ScheduleService)
       actor: { kind: "owner", id: "owner" },
     });
     assert.ok(relayFanout.tasks.every((t) => t.thinking_level === "low"));
+    for (const rt of relayFanout.tasks) {
+      taskService.claimTaskById(rt.id, { claimant: rt.to_agent_id });
+      taskService.complete(rt.id, { actorId: rt.to_agent_id, summary: "ok", text: "ok" });
+    }
+    const relaySumTask = store.listTasks({ run_id: relayFanout.workflow_run.id, step_index: 1 })[0];
+    assert.equal(relaySumTask.thinking_level, "low");
 
     // 6) ScheduleService task_template 校验与触发透传
     assert.throws(
@@ -334,6 +341,23 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
       () => owner.post("/api/v1/devices/remote-p2/workers/codex/probe-models", {}),
       (err) => err.status === 400 && err.code === "local_device_only"
     );
+
+    // P1-3 回归：老库迁移或旧版远端 DeviceDaemon 未上报 thinking_levels 时，state/agents 按目录兜底补全而非误判不支持
+    rt.store.syncDeviceWorkers("remote-p2", [
+      { key: "claude", name: "Legacy Remote Claude", platform: "claude-code" },
+      { key: "gemini", name: "Legacy Remote Gemini", platform: "gemini-cli" },
+      { key: "custom-sh", name: "Custom Script", platform: "cli" },
+    ]);
+    const stAfterLegacySync = await owner.get("/api/v1/state");
+    const legacyRemoteClaude = stAfterLegacySync.agents.find((a) => a.id === "remote-p2--claude");
+    const legacyRemoteGemini = stAfterLegacySync.agents.find((a) => a.id === "remote-p2--gemini");
+    const legacyRemoteCustom = stAfterLegacySync.agents.find((a) => a.id === "remote-p2--custom-sh");
+    assert.deepEqual(legacyRemoteClaude.thinking_levels, ["low", "medium", "high", "max"]);
+    assert.equal(legacyRemoteClaude.thinking_supported, true);
+    assert.deepEqual(legacyRemoteGemini.thinking_levels, []);
+    assert.equal(legacyRemoteGemini.thinking_supported, false);
+    assert.deepEqual(legacyRemoteCustom.thinking_levels, []);
+    assert.equal(legacyRemoteCustom.thinking_supported, null);
 
     // 5) POST /tasks, /tasks/:id/retry, /tasks/:id/relay, /workflows/runs 透传 thinking_level
     const dTask = await owner.dispatchTask({
@@ -567,7 +591,7 @@ test("Phase 2 DeviceDaemon / AgentDaemon / task-runner: 老配置兜底同步、
       pollTimeoutSec: 1,
       runner: async (cmd) => {
         indCmds.push(cmd);
-        return { code: 0, stdout: "ok", stderr: "" };
+        return { code: 0, stdout: JSON.stringify({ result: "ok", model: "gpt-5.3-codex-actual" }), stderr: "" };
       },
     });
     await agDaemon.registerOnline();
@@ -583,7 +607,11 @@ test("Phase 2 DeviceDaemon / AgentDaemon / task-runner: 老配置兜底同步、
     assert.ok(indCmds[0].includes("gpt-5.3-codex"));
     assert.ok(indCmds[0].includes("model_reasoning_effort="));
     assert.ok(indCmds[0].includes("xhigh"));
-    assert.equal((await owner.getTask(dInd.tasks[0].id)).task.state, "completed");
+    const indDone = (await owner.getTask(dInd.tasks[0].id)).task;
+    assert.equal(indDone.state, "completed");
+    assert.equal(indDone.receipt?.data?.actual_model, "gpt-5.3-codex-actual");
+    assert.equal(indDone.receipt?.data?.thinking_level, "max");
+    assert.equal(indDone.receipt?.data?.effective_thinking, "xhigh");
   } finally {
     await rt.stop();
     fs.rmSync(hubDir, { recursive: true, force: true });

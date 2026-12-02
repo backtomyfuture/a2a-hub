@@ -29,6 +29,7 @@ export const KNOWN_CLIS = [
     resumeCommand: "{bin} --resume {session} -p --output-format json --dangerously-skip-permissions {model_args} {thinking_args} {prompt}",
     timeoutSec: 900,
     approvalPolicy: "never",
+    // 有意对齐 Claude Code 官方稳定别名体系（自动指向最新代模型），避免硬编码旧版本号失效。
     defaultModels: ["sonnet", "opus", "haiku"],
     thinking: {
       mode: "flag",
@@ -634,34 +635,38 @@ function parseAiderConfModel(confPath) {
 }
 
 export function detectDefaultModel(key, homeDir = os.homedir()) {
+  const safe = (raw) => {
+    const trimmed = String(raw ?? "").trim();
+    return trimmed && isValidModelInput(trimmed) ? trimmed : "";
+  };
   try {
     // 仅读取纯字符串模型字段，避免接触任何自定义 API 配置或密钥
     if (JSON_MODEL_PATHS[key]) {
       const s = readJsonIfExists(path.join(homeDir, ...JSON_MODEL_PATHS[key]), null);
-      if (typeof s?.model === "string" && s.model.trim()) return s.model.trim();
+      if (typeof s?.model === "string") return safe(s.model);
     } else if (TOML_MODEL_SPECS[key]) {
       const { parts, key: tomlKey } = TOML_MODEL_SPECS[key];
       const tomlPath = path.join(homeDir, ...parts);
       if (fs.existsSync(tomlPath)) {
         const re = new RegExp(`^\\s*${tomlKey}\\s*=\\s*["']([^"']+)["']`, "m");
         const m = re.exec(fs.readFileSync(tomlPath, "utf8"));
-        if (m) return m[1].trim();
+        if (m) return safe(m[1]);
       }
     } else if (key === "droid") {
       const f = readJsonIfExists(path.join(homeDir, ".factory", "settings.json"), null);
-      if (typeof f?.model === "string" && f.model.trim()) return f.model.trim();
-      if (typeof f?.defaultModel === "string" && f.defaultModel.trim()) return f.defaultModel.trim();
+      if (typeof f?.model === "string" && safe(f.model)) return safe(f.model);
+      if (typeof f?.defaultModel === "string") return safe(f.defaultModel);
     } else if (key === "pi") {
       const p = readJsonIfExists(path.join(homeDir, ".pi", "agent", "settings.json"), null);
-      if (typeof p?.defaultModel === "string" && p.defaultModel.trim()) return p.defaultModel.trim();
-      if (typeof p?.model === "string" && p.model.trim()) return p.model.trim();
+      if (typeof p?.defaultModel === "string" && safe(p.defaultModel)) return safe(p.defaultModel);
+      if (typeof p?.model === "string") return safe(p.model);
     } else if (key === "aider") {
-      return parseAiderConfModel(path.join(homeDir, ".aider.conf.yml"));
+      return safe(parseAiderConfModel(path.join(homeDir, ".aider.conf.yml")));
     } else if (key === "cursor") {
       const c = readJsonIfExists(path.join(homeDir, ".cursor", "cli-config.json"), null);
       const mid = typeof c?.model === "string" ? c.model : c?.model?.modelId;
       if (typeof mid === "string") {
-        const trimmed = mid.trim();
+        const trimmed = safe(mid);
         if (trimmed && trimmed !== "default" && trimmed !== "auto") return trimmed;
       }
     }
@@ -884,7 +889,27 @@ export function mergeDiscoveredWorkers(existingWorkers = [], discoveredWorkers =
   for (const w of existing) {
     seenKeys.add(w.key);
     if (force && discoveredByKey.has(w.key)) {
-      const next = { ...discoveredByKey.get(w.key) };
+      // force 仅用于刷新内置命令模板与能力定义，保留用户已显式设置的默认模型与默认思考等级偏好。
+      const fresh = discoveredByKey.get(w.key);
+      const keepModel = typeof w.default_model === "string" && w.default_model.trim() ? w.default_model.trim() : "";
+      const keepThinking = normalizeThinkingLevel(w.default_thinking || "");
+      const mergedModels = [
+        ...new Set(
+          [
+            fresh.detected_model,
+            keepModel,
+            ...(Array.isArray(fresh.models) ? fresh.models : []),
+          ]
+            .map((m) => String(m || "").trim())
+            .filter(Boolean)
+        ),
+      ];
+      const next = {
+        ...fresh,
+        default_model: keepModel || fresh.default_model || "",
+        default_thinking: keepThinking || fresh.default_thinking || "",
+        models: mergedModels,
+      };
       workers.push(next);
       updated.push(next);
     } else {

@@ -60,6 +60,7 @@ export const EXEC_CONTROL_KEYS = new Set([
   "approval_policy",
   "verify",
   "model_flag",
+  "thinking",
   "thinking_flag",
   "thinking_template",
   "thinking_config",

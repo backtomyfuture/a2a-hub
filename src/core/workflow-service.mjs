@@ -732,6 +732,7 @@ export class WorkflowService {
         agents: [sumId],
         confirm_after: false,
         optional: false,
+        thinking_level: normThinking,
       },
     ];
 
@@ -744,6 +745,7 @@ export class WorkflowService {
       actor,
       contextId,
       priority,
+      thinkingLevel: normThinking,
       timeoutSec,
       maxRetries,
     });
@@ -877,6 +879,7 @@ export class WorkflowService {
               agents: [sumId],
               confirm_after: false,
               optional: false,
+              thinking_level: normThinking,
             },
           ];
           const safePriority = Math.min(Math.max(Number(priority || 5), 1), 10);
