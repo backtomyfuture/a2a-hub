@@ -538,3 +538,72 @@ test("Task Exit & Schedule Ack HTTP: 仅机主可消红/重试/删除/定时忽�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("POST /api/v1/devices: 自动防重（避开电脑/Agent/超长截断）、显式重复 409 与 max_concurrent 区间校验", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-dev-slug-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "slug_owner_tok" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "slug_owner_tok" });
+
+    // 先创建一个名为 device-2 的独立 Agent，验证设备自动防重会同时避开已有 Agent ID
+    await owner.post("/api/v1/agents", { id: "device-2", name: "占位 Agent", summary: "测试命名空间冲突" });
+
+    // 连续创建纯中文名称且不传 id 的设备：不应互相等价覆盖，且跳过已被 Agent 占用的 device-2
+    const d1 = await owner.post("/api/v1/devices", { name: "家里的电脑", summary: "书房" });
+    const d2 = await owner.post("/api/v1/devices", { name: "公司电脑", summary: "办公室", max_concurrent: -5 });
+    const d3 = await owner.post("/api/v1/devices", { name: "备用电脑", id: "   ", max_concurrent: 1000 });
+
+    assert.equal(d1.device.id, "device");
+    assert.equal(d1.device.max_concurrent, 4);
+    assert.equal(d2.device.id, "device-3", "应跳过被独立 Agent 占用的 device-2");
+    assert.equal(d2.device.max_concurrent, 1, "过小 max_concurrent 应钳位到 1");
+    assert.equal(d3.device.id, "device-4");
+    assert.equal(d3.device.max_concurrent, 32, "过大 max_concurrent 应钳位到 32");
+
+    // 超长英文名自动截断到 <= 64 字符（基名 <= 56 再加后缀）
+    const longName = "a".repeat(100);
+    const dLong1 = await owner.post("/api/v1/devices", { name: longName });
+    const dLong2 = await owner.post("/api/v1/devices", { name: longName });
+    assert.equal(dLong1.device.id.length, 56);
+    assert.equal(dLong2.device.id, `${"a".repeat(56)}-2`);
+    assert.ok(dLong2.device.id.length <= 64);
+
+    // 显式传纯符号/纯中文 id 不得退化成 "device" 覆盖老设备，应明确返回 400
+    await assert.rejects(
+      () => owner.post("/api/v1/devices", { id: "!!!", name: "无效代号电脑" }),
+      (err) => err.status === 400 && err.code === "invalid_device_id"
+    );
+    await assert.rejects(
+      () => owner.post("/api/v1/devices", { id: "家里电脑", name: "中文代号电脑" }),
+      (err) => err.status === 400 && err.code === "invalid_device_id"
+    );
+
+    // 显式传已存在 id 默认返回 409，绝不静默覆盖并吊销原电脑令牌
+    await assert.rejects(
+      () => owner.post("/api/v1/devices", { id: "device", name: "冒名覆盖", max_concurrent: 8 }),
+      (err) => err.status === 409 && err.code === "already_exists"
+    );
+    const origDevClient = new GatewayClient(rt.url, { token: d1.token });
+    const syncStillOk = await origDevClient.post(`/api/v1/devices/${d1.device.id}/sync`, { workers: [], max_concurrent: 6 });
+    assert.equal(syncStillOk.ok, true, "409 拦截后原电脑令牌应保持有效");
+
+    // 显式带 rotate: true 时允许覆盖更新并轮换令牌
+    const rotated = await owner.post("/api/v1/devices", { id: "device", name: "家里新电脑", max_concurrent: 8, rotate: true });
+    assert.equal(rotated.device.id, "device");
+    assert.equal(rotated.device.name, "家里新电脑");
+    assert.equal(rotated.device.max_concurrent, 8);
+    assert.notEqual(rotated.token, d1.token);
+
+    const listAfter = await owner.get("/api/v1/devices");
+    assert.equal(listAfter.devices.length, 5);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

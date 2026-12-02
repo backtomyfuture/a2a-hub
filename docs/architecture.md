@@ -5,7 +5,7 @@
 1. **单一协议栈**：所有端（Web 控制台、云端 Leader Agent、本地/远端 DeviceDaemon、独立 Worker 脚本）全部统一走清晰的 REST + 40s HTTP 长轮询协议，彻底移除底表透传与冗余状态镜像。
 2. **真实关系型 SQLite 持久化**：使用 Node >= 24 内置 `node:sqlite` + WAL 模式，13 张表直接映射结构化列与索引，依托 `BEGIN IMMEDIATE` 事务保证状态迁移零竞态，且**仅在事务成功提交后**才唤醒长轮询与外部通知。
 3. **无准入摩擦**：机主主动颁发的设备 / Agent Token 即刻生效（`enabled = 1`），无需二次去「待准入列表」审批；日常提供轻量级「启用 / 暂停」开关。
-4. **DeviceDaemon 多路并发池**：本地 CLI（Claude Code / Codex / OpenCode / Gemini 等）默认支持 `maxConcurrent = 4` 并行调度不同工作区/任务，同时对相同 `(context_id, worker_key)` 施加串行顺序锁，保护 CLI `--resume` 会话文件不发生并发损坏。
+4. **DeviceDaemon 多路并发池**：本地 CLI（Claude Code / Codex / OpenCode / Gemini 等）默认支持 `maxConcurrent = 4` 并行调度不同工作区/任务（由本机 `config.json` 或 `--max-concurrent` 独立管控），同时对相同 `(context_id, worker_key)` 施加串行顺序锁，保护 CLI `--resume` 会话文件不发生并发损坏。
 5. **严格的执行隔离与密码学审批边界**：
    - 任务请求参数若包含 `EXEC_CONTROL_KEYS`（如 `command`、`cwd`、`env`）立刻拒绝。
    - 当任务进入 `auth-required` 时，**唯有持有 Hub 私钥的机主（`owner`）**可通过控制台或 `ah present approve` 产出 Ed25519 签名；远端设备在启动高危命令前必须通过本地预置的 `hubPublicKey` 验签放行。

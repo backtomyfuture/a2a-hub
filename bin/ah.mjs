@@ -32,7 +32,7 @@ import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { parseSimpleFlags, runInboxCommand, runPresentCommand, runScheduleCommand, uploadLocalAttachments } from "../src/client/inbox.mjs";
 import { FILE_ID_RE, extractHubFileId, guessMimeByFilename } from "../src/store/files.mjs";
 import { runMcpStdioCommand } from "../src/core/mcp-server.mjs";
-import { runAgentSetup, runDeviceJoin, runHubSetup, runInteractiveSetup } from "../src/cli/setup.mjs";
+import { parseMaxConcurrent, runAgentSetup, runDeviceJoin, runHubSetup, runInteractiveSetup } from "../src/cli/setup.mjs";
 import { runDoctor } from "../src/cli/doctor.mjs";
 import { runExpose } from "../src/cli/expose.mjs";
 import { service } from "../src/cli/service.mjs";
@@ -130,6 +130,17 @@ const HELP_GROUPS = [
   { title: "底层协议与接入", keys: ["mcp"] },
 ];
 
+const HELP_COMMANDS_ALL = {
+  up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--max-concurrent <1-32>] [--service] [--skip-skill] [--config <dir>]
+      一键初始化并在本机启动独立中台 Hub（含 Web 控制台 + SQLite + 可选本机 CLI 并发执行池）`,
+  join: `  ah join <http://[token@]host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
+      将当前电脑作为设备节点接入已有 Hub，自动发现本地 Claude/Codex/OpenCode 等 CLI
+  ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
+      将当前环境作为独立 Agent 接入已有 Hub（支持仅保存凭据文件、搭配 ah service --ensure 保活）`,
+  setup: `  ah setup [--mode hub|device|agent] [--max-concurrent <1-32>] [--config <dir>]
+      运行配置向导`,
+};
+
 function helpText({ all = false } = {}) {
   const header = `a2a-hub v${DAEMON_VERSION} — 个人多 Agent 编排中台 CLI
 
@@ -142,7 +153,7 @@ ${DAILY_HELP_KEYS.map((key) => HELP_COMMANDS[key]).join("\n")}
 `;
   }
   const groups = HELP_GROUPS.map(
-    (group) => `\n${group.title}:\n${group.keys.map((key) => HELP_COMMANDS[key]).join("\n")}`
+    (group) => `\n${group.title}:\n${group.keys.map((key) => HELP_COMMANDS_ALL[key] || HELP_COMMANDS[key]).join("\n")}`
   ).join("\n");
   return `${header}
 ${groups}
@@ -253,6 +264,7 @@ async function main() {
   }
 
   if (cmd === "up") {
+    const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"]);
     const explicitNoDevice = flags["no-device"] !== undefined
       ? resolveNoDeviceSetting({ flags })
       : (flags.device || flags.node)
@@ -267,6 +279,7 @@ async function main() {
       force: Boolean(flags.force),
       skipSkill: Boolean(flags["skip-skill"]),
       noDevice: explicitNoDevice,
+      maxConcurrent,
     });
     if (flags.service) {
       return await service(
@@ -284,6 +297,9 @@ async function main() {
     const joinUrl = flags._[1] || flags.hub || agentArgUrl;
     if (!joinUrl) throw new Error("用法: ah join http://[token@]<hub-host>:8787 [--device <name>] [--service]");
     if (Boolean(flags.agent) || flags.kind === "agent") {
+      if (flags["max-concurrent"] !== undefined) {
+        throw new Error("--max-concurrent 仅适用于电脑设备模式，独立 Agent 模式不支持");
+      }
       const explicitAgentId =
         typeof flags.agent === "string" && !/^https?:\/\//i.test(flags.agent) ? flags.agent : "";
       await runAgentSetup({
@@ -297,6 +313,7 @@ async function main() {
         skipSkill: Boolean(flags["skip-skill"]),
       });
     } else {
+      const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"]);
       await runDeviceJoin({
         configDir,
         joinUrl,
@@ -304,6 +321,7 @@ async function main() {
         token: flags.token || "",
         force: Boolean(flags.force),
         skipSkill: Boolean(flags["skip-skill"]),
+        maxConcurrent,
       });
     }
     if (flags.service) {

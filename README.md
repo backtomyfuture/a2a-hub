@@ -118,7 +118,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 ## 核心能力
 
-- **26 种本机 CLI 自动发现 + 多路真并发池**：自动识别 Claude Code、Codex、OpenCode、Amp、Droid、Grok、Cursor、Copilot、Qwen、Kimi 等 **26 种编程/终端 CLI**（完整名单见 [兼容生态](docs/ecosystem.md)）。单台设备默认 `maxConcurrent = 4` 并行调度，同一 `(context_id, worker_key)` 自动串行加锁并 `--resume` 续接上下文。
+- **26 种本机 CLI 自动发现 + 多路真并发池**：自动识别 Claude Code、Codex、OpenCode、Amp、Droid、Grok、Cursor、Copilot、Qwen、Kimi 等 **26 种编程/终端 CLI**（完整名单见 [兼容生态](docs/ecosystem.md)）。单台设备默认 `maxConcurrent = 4` 并行调度（如需调优可通过本机 `config.json` 或 `--max-concurrent` 调整，详见 [配置说明](docs/configuration.md)），同一 `(context_id, worker_key)` 自动串行加锁并 `--resume` 续接上下文。
 - **13 套云端与桌面端 Agent 预设（单轨制）**：内置 5 套纯 MCP 单轨预设（通用 MCP 助手推荐、AutoClaw 桌面端常驻总管、Gemini 桌面端、Amazon Quick、Grok Bot Webhook+MCP）与 8 套 HTTP / CLI 单轨预设（Muse、WorkBuddy、豆包、小豆、灵光、千问、Today AI 与通用 HTTP 兜底），创建即直出对应唯一接法的引导与提示词。
 - **原生 MCP 接入**：Hub 自带零依赖 MCP 服务（Streamable HTTP `/api/v1/mcp` 与本机 stdio `ah mcp`），共 **25 个工具**。总管可派单、检索线程、在 ≥ 30 分钟护栏内管理中台定时任务、只读查看其他总管的线程，并对已结束的任务接力；常驻总管还可直接使用收件箱工具接收机主直派与汇总单。
 - **任务附件全链路**：派单、回复、追问与回执都能挂文件（`hub://files/<id>`）。多节点扇出时每个目标节点自动获得下载授权。

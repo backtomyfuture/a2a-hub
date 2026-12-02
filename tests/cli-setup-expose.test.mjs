@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,6 +17,7 @@ import {
   APP_ROOT,
   installLocalSkills,
   parseJoinHubUrl,
+  parseMaxConcurrent,
   resolveSkillsForHost,
   runAgentSetup,
   runDeviceJoin,
@@ -279,4 +281,98 @@ test("expose.mjs: 参数校验、URL 解析、Tailscale 状态与离线探针分
   }), 1);
   assert.ok(tsFail.errors.some((line) => line.includes("调用 tailscale 失败")));
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("setup / CLI --max-concurrent: 显式写入、未传保留原配置、边界校验与报错", async () => {
+  assert.equal(parseMaxConcurrent(undefined), undefined);
+  assert.equal(parseMaxConcurrent("1"), 1);
+  assert.equal(parseMaxConcurrent("32"), 32);
+  assert.equal(parseMaxConcurrent(8), 8);
+  for (const bad of [true, false, null, "", "  ", "0", "-1", "-3", "33", "2.5", "4.0", "1e1", "0x10", "04", "abc"]) {
+    assert.throws(() => parseMaxConcurrent(bad), /1 到 32 之间的正整数/, `非法值 ${String(bad)} 必须拒绝`);
+  }
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-maxconc-"));
+  const ahBin = path.resolve(APP_ROOT, "bin/ah.mjs");
+  try {
+    // 1) ah up --max-concurrent=8 写入 config.json，重跑未传时保留原配置
+    const hubDir = path.join(root, "hub");
+    execFileSync(
+      process.execPath,
+      [ahBin, "up", "--init-only", "--no-device", "--skip-skill", "--config", hubDir, "--max-concurrent=8"],
+      { encoding: "utf8" }
+    );
+    assert.equal(loadConfigJson(hubDir).maxConcurrent, 8);
+
+    execFileSync(
+      process.execPath,
+      [ahBin, "up", "--init-only", "--no-device", "--skip-skill", "--config", hubDir],
+      { encoding: "utf8" }
+    );
+    assert.equal(loadConfigJson(hubDir).maxConcurrent, 8, "重跑 ah up 未传 --max-concurrent 应保留原配置");
+
+    // 2) ah join（设备模式）--max-concurrent 写入 config.json，重跑未传时保留原配置
+    const joinDir = path.join(root, "edge");
+    execFileSync(
+      process.execPath,
+      [ahBin, "join", "http://tok@127.0.0.1:65530", "--setup-only", "--skip-skill", "--config", joinDir, "--max-concurrent", "6"],
+      { encoding: "utf8" }
+    );
+    assert.equal(loadConfigJson(joinDir).maxConcurrent, 6);
+
+    execFileSync(
+      process.execPath,
+      [ahBin, "join", "http://tok@127.0.0.1:65530", "--setup-only", "--skip-skill", "--config", joinDir],
+      { encoding: "utf8" }
+    );
+    assert.equal(loadConfigJson(joinDir).maxConcurrent, 6, "重跑 ah join 未传 --max-concurrent 应保留原配置");
+
+    // 3) ah setup 透传 --max-concurrent
+    const setupDir = path.join(root, "setup-hub");
+    execFileSync(
+      process.execPath,
+      [ahBin, "setup", "--mode", "hub", "--yes", "--no-device", "--skip-skill", "--config", setupDir, "--max-concurrent", "12"],
+      { encoding: "utf8" }
+    );
+    assert.equal(loadConfigJson(setupDir).maxConcurrent, 12);
+
+    // 4) Agent 模式明确拒绝 --max-concurrent（不得静默吞掉）
+    for (const args of [
+      [ahBin, "join", "http://127.0.0.1:65530", "--agent", "ag-1", "--token", "tok", "--no-daemon", "--skip-skill", "--config", path.join(root, "ag1"), "--max-concurrent", "8"],
+      [ahBin, "join", "http://127.0.0.1:65530", "--agent", "ag-2", "--token", "tok", "--no-daemon", "--skip-skill", "--config", path.join(root, "ag2"), "--max-concurrent", "abc"],
+      [ahBin, "setup", "--mode", "agent", "--yes", "--hub", "http://127.0.0.1:65530", "--node", "ag-3", "--token", "tok", "--skip-skill", "--config", path.join(root, "ag3"), "--max-concurrent", "8"],
+    ]) {
+      const res = spawnSync(process.execPath, args, { encoding: "utf8" });
+      assert.notEqual(res.status, 0);
+      assert.match(res.stderr, /独立 Agent 模式不支持/);
+    }
+
+    // 5) 非法 --max-concurrent（含科学计数法/十六进制/前导零/负数/紧跟其他 flag）给出友好中文报错
+    for (const args of [
+      [ahBin, "up", "--init-only", "--no-device", "--skip-skill", "--config", path.join(root, "bad1"), "--max-concurrent", "0"],
+      [ahBin, "up", "--init-only", "--no-device", "--skip-skill", "--config", path.join(root, "bad2"), "--max-concurrent", "33"],
+      [ahBin, "up", "--init-only", "--no-device", "--skip-skill", "--config", path.join(root, "bad3"), "--max-concurrent", "1e1"],
+      [ahBin, "up", "--init-only", "--no-device", "--skip-skill", "--config", path.join(root, "bad4"), "--max-concurrent", "0x10"],
+      [ahBin, "up", "--init-only", "--no-device", "--skip-skill", "--config", path.join(root, "bad5"), "--max-concurrent", "04"],
+      [ahBin, "up", "--init-only", "--no-device", "--skip-skill", "--config", path.join(root, "bad6"), "--max-concurrent", "-1"],
+      [ahBin, "up", "--init-only", "--no-device", "--skip-skill", "--config", path.join(root, "bad7"), "--max-concurrent", "--service"],
+      [ahBin, "join", "http://tok@127.0.0.1:65530", "--setup-only", "--skip-skill", "--config", path.join(root, "bad8"), "--max-concurrent", "abc"],
+      [ahBin, "setup", "--mode", "hub", "--yes", "--no-device", "--skip-skill", "--config", path.join(root, "bad9"), "--max-concurrent"],
+    ]) {
+      const res = spawnSync(process.execPath, args, { encoding: "utf8" });
+      assert.notEqual(res.status, 0);
+      assert.match(res.stderr, /1 到 32 之间的正整数/);
+    }
+
+    // 6) runHubSetup / runDeviceJoin 直接调用未传 maxConcurrent 默认为 4，重跑保留既有配置
+    const fnDir = path.join(root, "fn-hub");
+    const r1 = await runHubSetup({ configDir: fnDir, noDevice: true, skipSkill: true, io: captureIo().io });
+    assert.equal(r1.config.maxConcurrent, 4);
+    const r2 = await runHubSetup({ configDir: fnDir, noDevice: true, skipSkill: true, maxConcurrent: 10, io: captureIo().io });
+    assert.equal(r2.config.maxConcurrent, 10);
+    const r3 = await runHubSetup({ configDir: fnDir, noDevice: true, skipSkill: true, io: captureIo().io });
+    assert.equal(r3.config.maxConcurrent, 10);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

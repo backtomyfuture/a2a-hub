@@ -49,7 +49,7 @@ export class DeviceDaemon {
     hubUrl,
     token = "",
     client = null,
-    maxConcurrent = 4,
+    maxConcurrent = undefined,
     hubPublicKey = "",
     runner = runDetachedCommand,
     pollTimeoutSec = 35,
@@ -61,7 +61,8 @@ export class DeviceDaemon {
     this.hubUrl = String(hubUrl || cfg.hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
     this.token = token || cfg.deviceToken || cfg.apiToken || "";
     this.client = client || new GatewayClient(this.hubUrl, { token: this.token });
-    this.maxConcurrent = Math.max(Number(maxConcurrent || cfg.maxConcurrent || 4) || 4, 1);
+    // 未显式传参时优先以本机 config.json 为唯一权威，缺失则回落默认 4
+    this.maxConcurrent = Math.max(Number(maxConcurrent ?? cfg.maxConcurrent ?? 4) || 4, 1);
     this.hubPublicKey = hubPublicKey || cfg.hubPublicKey || "";
     this.runner = runner;
     this.pollTimeoutSec = pollTimeoutSec;

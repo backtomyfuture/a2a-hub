@@ -42,6 +42,7 @@ test("ah --help 默认只突出 5 个日常命令，并提示 --all", () => {
     for (const cmd of ADVANCED) {
       assert.equal(hasCommandUsage(out, cmd), false, `默认帮助不应展开底层命令 ah ${cmd}`);
     }
+    assert.equal(out.includes("--max-concurrent"), false, "默认精简帮助不应暴露 --max-concurrent 极客参数噪音");
   }
 });
 
@@ -54,6 +55,7 @@ test("ah --help --all / -h --all / help --all 列出分组后的全部 17 个命
     for (const cmd of ALL_COMMANDS) {
       assert.equal(hasCommandUsage(out, cmd), true, `完整帮助应列出 ah ${cmd}`);
     }
+    assert.match(out, /--max-concurrent/, "详细帮助应包含 --max-concurrent 极客参数说明");
     assert.equal(ALL_COMMANDS.length, 17);
   }
 });

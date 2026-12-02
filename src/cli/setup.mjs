@@ -79,6 +79,23 @@ async function fetchHubPublicKey(baseUrl, fetchFn = globalThis.fetch) {
   }
 }
 
+export function parseMaxConcurrent(raw) {
+  if (raw === undefined) return undefined;
+  if (raw === true || raw === false || raw === null) {
+    throw new Error("--max-concurrent 需要指定 1 到 32 之间的正整数（不能缺值或为负数）");
+  }
+  const s = String(raw).trim();
+  // 严格只接受十进制正整数，拒绝 1e1 / 0x10 / 4.0 / 04 等怪异写法
+  if (!/^[1-9]\d*$/.test(s)) {
+    throw new Error(`--max-concurrent 必须是 1 到 32 之间的正整数（收到: ${s || "空值"}）`);
+  }
+  const n = Number(s);
+  if (n < 1 || n > 32) {
+    throw new Error(`--max-concurrent 必须是 1 到 32 之间的正整数（收到: ${s}）`);
+  }
+  return n;
+}
+
 export async function runHubSetup({
   configDir,
   listen = "0.0.0.0:8787",
@@ -89,11 +106,12 @@ export async function runHubSetup({
   skipSkill = false,
   noDevice = undefined,
   env = process.env,
-  maxConcurrent = 4,
+  maxConcurrent = undefined,
   io = console,
 } = {}) {
   fs.mkdirSync(configDir, { recursive: true });
   const prevCfg = loadConfigJson(configDir);
+  const explicitMaxConcurrent = parseMaxConcurrent(maxConcurrent);
   const effectiveNoDevice = noDevice !== undefined
     ? Boolean(noDevice)
     : resolveNoDeviceSetting({ env, cfg: prevCfg });
@@ -117,7 +135,8 @@ export async function runHubSetup({
     deviceId: resolvedDeviceId,
     deviceName: prevCfg.deviceName || os.hostname(),
     listen: addr.listen,
-    maxConcurrent: Number(maxConcurrent || prevCfg.maxConcurrent || 4) || 4,
+    // 仅在显式传入 --max-concurrent 时覆写；未传则延续既有配置或默认 4
+    maxConcurrent: explicitMaxConcurrent ?? (Number(prevCfg.maxConcurrent || 4) || 4),
     hubPublicKey: publicKey,
   };
   if (noDevice !== undefined) {
@@ -159,7 +178,7 @@ export async function runDeviceJoin({
   token = "",
   force = false,
   skipSkill = false,
-  maxConcurrent = 4,
+  maxConcurrent = undefined,
   fetchFn = globalThis.fetch,
   io = console,
 } = {}) {
@@ -167,6 +186,7 @@ export async function runDeviceJoin({
   const parsed = parseJoinHubUrl(joinUrl);
   const finalToken = String(token || parsed.token || "").trim();
   const prevCfg = loadConfigJson(configDir);
+  const explicitMaxConcurrent = parseMaxConcurrent(maxConcurrent);
   const resolvedDeviceId = sanitizeSlug(deviceId || prevCfg.deviceId || os.hostname(), "device");
 
   const hubPublicKey = await fetchHubPublicKey(parsed.baseUrl, fetchFn);
@@ -177,7 +197,8 @@ export async function runDeviceJoin({
     deviceId: resolvedDeviceId,
     deviceName: prevCfg.deviceName || os.hostname(),
     hubUrl: parsed.baseUrl,
-    maxConcurrent: Number(maxConcurrent || prevCfg.maxConcurrent || 4) || 4,
+    // 仅在显式传入 --max-concurrent 时覆写；未传则延续既有配置或默认 4
+    maxConcurrent: explicitMaxConcurrent ?? (Number(prevCfg.maxConcurrent || 4) || 4),
     hubPublicKey: hubPublicKey || prevCfg.hubPublicKey || "",
   };
   saveConfigJson(configDir, nextCfg);
@@ -283,6 +304,23 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
   const modeFlag = flags.mode || (flags.role === "hub" ? "hub" : flags.role === "node" ? "device" : "");
   if (flags.yes || modeFlag) {
     const mode = modeFlag || (flags.join ? "device" : "hub");
+    if (mode === "agent") {
+      if (flags["max-concurrent"] !== undefined) {
+        throw new Error("--max-concurrent 仅适用于电脑设备模式，独立 Agent 模式不支持");
+      }
+      return runAgentSetup({
+        configDir,
+        joinUrl: flags.join || flags.hub,
+        agentId: (typeof flags.agent === "string" ? flags.agent : "") || flags.node || "",
+        token: flags.token || "",
+        tokenFile: flags["token-file"] || "",
+        agentRole: flags["agent-role"] || "worker",
+        command: flags.command || "",
+        skipSkill: Boolean(flags["skip-skill"]),
+        io,
+      });
+    }
+    const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"]);
     if (mode === "hub") {
       return runHubSetup({
         configDir,
@@ -297,6 +335,7 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
           : (flags.device || flags.node)
             ? false
             : undefined,
+        maxConcurrent,
         io,
       });
     }
@@ -308,19 +347,7 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
         token: flags.token || "",
         force: Boolean(flags.force),
         skipSkill: Boolean(flags["skip-skill"]),
-        io,
-      });
-    }
-    if (mode === "agent") {
-      return runAgentSetup({
-        configDir,
-        joinUrl: flags.join || flags.hub,
-        agentId: (typeof flags.agent === "string" ? flags.agent : "") || flags.node || "",
-        token: flags.token || "",
-        tokenFile: flags["token-file"] || "",
-        agentRole: flags["agent-role"] || "worker",
-        command: flags.command || "",
-        skipSkill: Boolean(flags["skip-skill"]),
+        maxConcurrent,
         io,
       });
     }
@@ -333,20 +360,24 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
     io.log("  2) 把当前电脑作为执行节点挂载到已有 Hub");
     io.log("  3) 仅配置独立 Agent CLI / HTTP 接入");
     const choice = await askPrompt(rl, "请选择部署模式 (1/2/3)", "1");
-    if (choice === "2") {
-      const url = await askPrompt(rl, "请输入 Hub 挂载地址（可包含 token，如 http://<token>@<ip>:8787）", "");
-      const devId = await askPrompt(rl, "本机设备名称/ID", sanitizeSlug(os.hostname()));
-      return runDeviceJoin({ configDir, joinUrl: url, deviceId: devId, io });
-    }
     if (choice === "3") {
+      if (flags["max-concurrent"] !== undefined) {
+        throw new Error("--max-concurrent 仅适用于电脑设备模式，独立 Agent 模式不支持");
+      }
       const url = await askPrompt(rl, "请输入 Hub 地址", "http://127.0.0.1:8787");
       const agentId = await askPrompt(rl, "请输入 Agent ID", "");
       const token = await askPrompt(rl, "请输入 Agent Token", "");
       return runAgentSetup({ configDir, joinUrl: url, agentId, token, io });
     }
+    const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"]);
+    if (choice === "2") {
+      const url = await askPrompt(rl, "请输入 Hub 挂载地址（可包含 token，如 http://<token>@<ip>:8787）", "");
+      const devId = await askPrompt(rl, "本机设备名称/ID", sanitizeSlug(os.hostname()));
+      return runDeviceJoin({ configDir, joinUrl: url, deviceId: devId, maxConcurrent, io });
+    }
     const listen = await askPrompt(rl, "Hub HTTP 监听地址", "0.0.0.0:8787");
     const devId = await askPrompt(rl, "本机设备 ID", sanitizeSlug(os.hostname()));
-    return runHubSetup({ configDir, listen, deviceId: devId, autoToken: true, io });
+    return runHubSetup({ configDir, listen, deviceId: devId, autoToken: true, maxConcurrent, io });
   } finally {
     rl.close();
   }
