@@ -1,0 +1,17 @@
+export const meta = {
+  id: "instinct",
+  name: "Instinct（MCP 助手）",
+  default_name: "Instinct",
+  default_id: "instinct",
+  role: "worker",
+  transport: "poll",
+  poll_interval_min: 5,
+  connect_mode: "mcp",
+  preferred_connect: "mcp",
+  badge: "MCP · 5分定时",
+  mcp_auth_style: "oauth",
+  mcp_config_tab: "http_json",
+  summary_hint: "Instinct AI 助手，通过 MCP 协议接入中台并参与多 Agent 任务协作",
+  hint: "Instinct（5 分钟定时巡检）：支持 OAuth 免密连接或手动 MCP 配置接入，定时自动巡检接单",
+  intro: "你是连接在个人版 a2a-hub 编排中台上的 Instinct Agent。",
+};

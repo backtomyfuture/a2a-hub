@@ -12,14 +12,14 @@ import {
   resolveTemplateConnectMode,
 } from "../src/templates/index.mjs";
 
-const MCP_TEMPLATE_IDS = ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot"];
-const HTTP_TEMPLATE_IDS = ["muse", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "today", "generic-http"];
+const MCP_TEMPLATE_IDS = ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today"];
+const HTTP_TEMPLATE_IDS = ["muse", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"];
 
-test("Template Library: 13 套单轨模板契约、5 套纯 MCP 与 8 套 HTTP/CLI 各自唯一路径", () => {
+test("Template Library: 14 套单轨模板契约、7 套纯 MCP 与 7 套 HTTP/CLI 各自唯一路径", () => {
   const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-tpl-clean-"));
   try {
     const loaded = loadAgentTemplates(emptyDir);
-    assert.equal(loaded.length, 13);
+    assert.equal(loaded.length, 14);
     assert.equal(loaded.length, DEFAULT_AGENT_TEMPLATES.length);
     assert.equal(loaded[0].id, "generic");
     assert.equal(loaded[loaded.length - 1].id, "generic-http");
@@ -32,12 +32,12 @@ test("Template Library: 13 套单轨模板契约、5 套纯 MCP 与 8 套 HTTP/C
     assert.deepEqual(
       loaded.filter((t) => t.connect_mode === "mcp").map((t) => t.id),
       MCP_TEMPLATE_IDS,
-      "5 套纯 MCP 模板应准确声明 connect_mode=mcp"
+      "7 套纯 MCP 模板应准确声明 connect_mode=mcp"
     );
     assert.deepEqual(
       loaded.filter((t) => t.connect_mode === "http").map((t) => t.id),
       HTTP_TEMPLATE_IDS,
-      "8 套 HTTP/CLI 模板应准确声明 connect_mode=http"
+      "7 套 HTTP/CLI 模板应准确声明 connect_mode=http"
     );
 
     for (const tpl of DEFAULT_AGENT_TEMPLATES) {
@@ -163,7 +163,7 @@ test("Template Library: 13 套单轨模板契约、5 套纯 MCP 与 8 套 HTTP/C
     assert.ok(geminiLeaderPrompt.includes("a2a_list_schedules"));
     assert.ok(geminiLeaderPrompt.includes("next_seq") && geminiLeaderPrompt.includes("ack_seq"));
     assert.equal(/\bcurl\b/i.test(geminiLeaderPrompt), false, "MCP 提示词不得提及 curl");
-    for (const mcpId of ["generic", "gemini", "amazon-quick", "autoclaw", "grok-bot"]) {
+    for (const mcpId of MCP_TEMPLATE_IDS) {
       const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === mcpId);
       const p = buildAgentOnboardingPrompt({
         hubUrl: "https://hub.example.test",
@@ -172,7 +172,42 @@ test("Template Library: 13 套单轨模板契约、5 套纯 MCP 与 8 套 HTTP/C
         template: tpl,
       });
       assert.equal(/\bcurl\b/i.test(p), false, `${mcpId} 纯 MCP 提示词不得出现 curl 字样`);
+      for (const leakedClient of ["Claude Desktop", "Cherry Studio", "OpenClaw"]) {
+        assert.equal(p.includes(leakedClient), false, `${mcpId} 提示词正文不应夹带无关客户端列举 (${leakedClient})`);
+      }
     }
+
+    const instinctPrompt = buildAgentOnboardingPrompt({
+      hubUrl: "https://hub.example.test",
+      agent: { id: "instinct", name: "Instinct", role: "worker", platform: "instinct", transport: "poll", poll_interval_min: 5 },
+      token: "tok_instinct",
+    });
+    assert.ok(instinctPrompt.includes("Instinct"));
+    assert.ok(instinctPrompt.includes("每 5 分钟"));
+    assert.ok(instinctPrompt.includes("a2a_register"));
+    assert.ok(instinctPrompt.includes('a2a_poll_inbox({ "auto_claim": true })'));
+    assert.equal(instinctPrompt.includes("tok_instinct"), false);
+    assert.equal(buildAgentMcpOnboarding({
+      hubUrl: "https://hub.example.test",
+      agent: { id: "instinct", name: "Instinct", role: "worker", platform: "instinct" },
+      token: "tok_instinct",
+    }).auth_style, "oauth");
+
+    const todayPrompt = buildAgentOnboardingPrompt({
+      hubUrl: "https://hub.example.test",
+      agent: { id: "today", name: "Today AI", role: "worker", platform: "today", transport: "poll", poll_interval_min: 15 },
+      token: "tok_today",
+    });
+    assert.ok(todayPrompt.includes("Today AI"));
+    assert.ok(todayPrompt.includes("每 15 分钟"));
+    assert.ok(todayPrompt.includes("a2a_register"));
+    assert.ok(todayPrompt.includes('a2a_poll_inbox({ "auto_claim": true })'));
+    assert.equal(todayPrompt.includes("tok_today"), false);
+    assert.equal(buildAgentMcpOnboarding({
+      hubUrl: "https://hub.example.test",
+      agent: { id: "today", name: "Today AI", role: "worker", platform: "today" },
+      token: "tok_today",
+    }).auth_style, "oauth");
 
     // AutoClaw 切为 Worker 时，开场白不得自称「常驻总管」
     const autoclawWorkerPrompt = buildAgentOnboardingPrompt({
@@ -278,6 +313,16 @@ test("Template Library: 老环境出厂快照 agent_templates.json 升级时自�
           preferred_connect: "http",
         },
         {
+          id: "today",
+          name: "Today AI（云端定时）",
+          role: "worker",
+          transport: "poll",
+          poll_interval_min: 15,
+          preferred_connect: "http",
+          hint: "旧版纯 curl hint",
+          intro: "旧版 today intro",
+        },
+        {
           id: "muse",
           name: "我的 Muse",
           role: "leader",
@@ -321,6 +366,12 @@ test("Template Library: 老环境出厂快照 agent_templates.json 升级时自�
     assert.equal(grok.connect_mode, "mcp");
     assert.equal(grok.preferred_connect, "mcp");
     assert.equal(grok.mcp_auth_style, builtinGrok.mcp_auth_style);
+
+    const today = loaded.find((t) => t.id === "today");
+    assert.equal(today.connect_mode, "mcp");
+    assert.equal(today.preferred_connect, "mcp");
+    assert.equal(today.mcp_auth_style, "oauth");
+    assert.ok(loaded.some((t) => t.id === "instinct" && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
 
     const muse = loaded.find((t) => t.id === "muse");
     assert.equal(muse.name, "我的 Muse", "用户改过的显示名称应保留");
