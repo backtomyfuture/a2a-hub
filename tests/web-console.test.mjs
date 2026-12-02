@@ -2577,12 +2577,15 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
     assert.ok(localItem.includes("Claude Code CLI"));
     assert.equal(localItem.includes("data-revoke-controller"), false, "游离本机会话不渲染撤销按钮");
 
-    assert.ok(manualItem.includes("dot-offline"));
+    // 有效授权即便不在 3 分钟活跃租约内也常亮绿灯，实时活跃由「使用中」徽标区分
+    assert.ok(manualItem.includes("dot-online"));
+    assert.equal(manualItem.includes("使用中"), false);
     assert.ok(manualItem.includes('<span class="pill">旧 Token</span>'));
     assert.ok(manualItem.includes("ah_ctl_9999..."));
     assert.ok(manualItem.includes('data-revoke-controller="ctl_manual_1"'));
 
-    assert.ok(idleOAuthItem.includes("dot-offline"));
+    assert.ok(idleOAuthItem.includes("dot-online"));
+    assert.equal(idleOAuthItem.includes("使用中"), false);
     assert.ok(idleOAuthItem.includes("授权于"));
     assert.equal(idleOAuthItem.includes("旧 Token"), false);
     assert.ok(idleOAuthItem.includes('data-revoke-controller="ctl_oauth_2"'));
