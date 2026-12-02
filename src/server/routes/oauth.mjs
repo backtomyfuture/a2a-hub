@@ -337,7 +337,6 @@ ${errorMessage ? `<div class="err">${escapeHtml(errorMessage)}</div>` : ""}
 <form method="post">
 ${hiddenInputs}
 <h2>选择接入身份（禁止直接绑定机主或本机执行器）</h2>
-${agentRadios || `<p class="muted">暂无可绑定的独立或云端 Agent，可直接使用下方外部控制端接入。</p>`}
 <label class="opt">
   <div class="opt-head">
     <input type="radio" name="target" value="controller"${ctlChecked} />
@@ -349,6 +348,7 @@ ${agentRadios || `<p class="muted">暂无可绑定的独立或云端 Agent，可
     <input type="text" name="controller_name" maxlength="80" value="${escapeHtml(ctlNameVal)}" placeholder="控制端显示名称（如 Cursor / Claude Code）" />
   </div>
 </label>
+${agentRadios || `<p class="muted">暂无可绑定的独立或云端 Agent，可直接使用上方外部控制端接入。</p>`}
 <p class="muted">已通过当前浏览器机主会话认证，无需重复输入口令。</p>
 <div class="row">
   <button class="no" type="submit" name="decision" value="deny">拒绝</button>

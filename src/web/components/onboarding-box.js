@@ -90,7 +90,7 @@ export function renderAgentOnboardingSection({
 
   const leaderWarningHtml = isLeader
     ? `<div class="adv-callout" data-claude-mcp-warning>
-        小提示：若只是让 Claude Code / Cursor 等编码助手临时指挥中台，可到「设置 → 允许外部助手指挥中台」签发控制端凭证（ah_ctl_），不必新建常驻总管；请勿共用机主口令或无参数裸跑 ah mcp。
+        小提示：若只是让 Claude、Cursor、Antigravity 等客户端临时指挥中台，无需新建常驻总管——直接到「设置 → MCP 接入」复制地址并授权登录即可。
       </div>`
     : "";
 

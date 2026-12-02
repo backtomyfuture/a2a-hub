@@ -2309,6 +2309,7 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
   const origRevokeGrant = api.revokeAgentOAuthGrant;
   const origGetSettings = api.getSettings;
   const origListControllers = api.listControllers;
+  const origRevokeController = api.revokeController;
 
   try {
     globalThis.document = { getElementById: () => null };
@@ -2434,7 +2435,7 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
     assert.equal(drawerRoot.innerHTML.includes("已授权的 MCP 连接"), false);
     assert.equal(drawerRoot.innerHTML.includes("data-revoke-agent-oauth"), false);
 
-    // 3) renderSettingsDrawer：OAuth 控制端显示 OAuth 标识、隐藏轮换按钮、保留撤销；手动凭证保留轮换
+    // 3) renderSettingsDrawer：极简 MCP 接入卡片、会话与凭证合并排序、旧 Token/直连/已撤销过滤、撤销交互与免密提示
     resetSettingsCache();
     api.getSettings = async () => ({
       hub_url: "https://hub.example.test",
@@ -2445,7 +2446,23 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
     });
     api.listControllers = async () => ({
       mcp_url: "https://hub.example.test/api/v1/mcp",
-      sessions: [],
+      convertible_leaders: [{ id: "old_l", name: "旧总管", platform: "generic" }],
+      sessions: [
+        {
+          controller_id: "ctl_oauth_1",
+          name: "我的 Grok",
+          client_label: "Grok Desktop",
+          transport: "http",
+          last_active_at: now - 5_000,
+        },
+        {
+          controller_id: "local_stdio_1",
+          name: "本机 Claude Code",
+          client_label: "Claude Code CLI",
+          transport: "stdio",
+          last_active_at: now - 10_000,
+        },
+      ],
       credentials: [
         {
           id: "ctl_oauth_1",
@@ -2463,37 +2480,151 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
           has_token: true,
           token_prefix: "ah_ctl_9999...",
           revoked: false,
+          created_at: now - 40_000,
+        },
+        {
+          id: "ctl_oauth_2",
+          name: "闲置 Cursor",
+          via_oauth: true,
+          has_token: false,
+          token_prefix: "",
+          revoked: false,
           created_at: now - 60_000,
+        },
+        {
+          id: "ctl_revoked_1",
+          name: "已吊销工具",
+          via_oauth: true,
+          has_token: false,
+          token_prefix: "",
+          revoked: true,
+          created_at: now - 90_000,
         },
       ],
     });
+
+    const makeSettingsRoot = () => {
+      let html = "";
+      const revokeListeners = new Map();
+      return {
+        get innerHTML() { return html; },
+        set innerHTML(v) {
+          html = String(v ?? "");
+          revokeListeners.clear();
+        },
+        querySelector() { return null; },
+        querySelectorAll(sel) {
+          if (sel === "[data-revoke-controller]") {
+            return [...html.matchAll(/data-revoke-controller="([^"]+)"\s+data-revoke-name="([^"]*)"/g)].map((m) => ({
+              getAttribute: (attr) => (attr === "data-revoke-controller" ? m[1] : attr === "data-revoke-name" ? m[2] : ""),
+              addEventListener: (type, fn) => {
+                if (type === "click") revokeListeners.set(m[1], fn);
+              },
+            }));
+          }
+          return [];
+        },
+        async clickRevoke(id) {
+          const fn = revokeListeners.get(id);
+          assert.ok(fn, `应绑定 data-revoke-controller="${id}" 点击事件`);
+          await fn();
+        },
+      };
+    };
 
     setState({
       showSettingsDrawer: true,
       state: { ...store.state, auth_required: true, hub_url: "https://hub.example.test" },
     });
-    const settingsRoot = mockContainer();
+    const settingsRoot = makeSettingsRoot();
     renderSettingsDrawer(settingsRoot);
     await new Promise((r) => setTimeout(r, 15));
 
-    assert.ok(settingsRoot.innerHTML.includes("支持登录授权的客户端（如 Grok、Cursor、Claude）"));
-    const issuedSection = settingsRoot.innerHTML.slice(settingsRoot.innerHTML.indexOf("已签发凭证"));
-    const oauthItem = sliceBetween(issuedSection, "我的 Grok", "</li>");
-    const manualItem = sliceBetween(issuedSection, "书房的 Claude Code", "</li>");
-    assert.ok(oauthItem.includes('<span class="pill pill-primary">OAuth</span>'), "OAuth 控制端应展示 OAuth 标识");
-    assert.ok(oauthItem.includes("网页授权连接"), "无 token_prefix 的 OAuth 控制端应展示网页授权连接");
-    assert.ok(oauthItem.includes('data-revoke-controller="ctl_oauth_1"'), "OAuth 控制端应保留撤销按钮");
-    assert.equal(oauthItem.includes("data-rotate-controller"), false, "纯 OAuth 控制端不得展示轮换 Token 按钮");
+    const settingsHtml = settingsRoot.innerHTML;
+    assert.ok(settingsHtml.includes("MCP 接入"));
+    assert.ok(settingsHtml.includes('<span class="pill pill-primary">OAuth 授权</span>'));
+    assert.ok(settingsHtml.includes('id="btn-copy-mcp-url"'));
+    assert.ok(settingsHtml.includes("https://hub.example.test/api/v1/mcp"));
+    assert.equal(settingsHtml.includes("?token="), false, "MCP 地址不得拼接 ?token=");
+    // 彻底移除旧签发表单、轮换按钮、旧总管迁移卡与工程术语
+    assert.equal(settingsHtml.includes("controller-issue-form"), false);
+    assert.equal(settingsHtml.includes("data-rotate-controller"), false);
+    assert.equal(settingsHtml.includes("data-convert-leader"), false);
+    assert.equal(settingsHtml.includes("发现可迁移的旧总管账号"), false);
+    for (const banned of ["允许外部助手指挥中台", "控制端", "控制出口凭证", "已签发凭证", "已读水位"]) {
+      assert.equal(settingsHtml.includes(banned), false, `页面不应再出现工程术语「${banned}」`);
+    }
 
+    const clientSection = settingsHtml.slice(settingsHtml.indexOf("已授权的客户端"));
+    assert.ok(clientSection.includes('<span class="pill pill-success">2 活跃</span>'));
+    assert.equal(clientSection.includes("已吊销工具"), false, "已撤销凭证应被过滤隐藏");
+
+    const clientRows = [...clientSection.matchAll(/<li class="mcp-ctl-row">[\s\S]*?<\/li>/g)].map((m) => m[0]);
+    const findRow = (name) => clientRows.find((row) => row.includes(name)) || "";
+    const grokItem = findRow("我的 Grok");
+    const localItem = findRow("本机 Claude Code");
+    const manualItem = findRow("书房的 Claude Code");
+    const idleOAuthItem = findRow("闲置 Cursor");
+
+    assert.ok(grokItem.includes("dot-online"));
+    assert.ok(grokItem.includes('<span class="pill pill-success">使用中</span>'));
+    assert.ok(grokItem.includes("Grok Desktop"));
+    assert.ok(grokItem.includes('data-revoke-controller="ctl_oauth_1"'));
+
+    assert.ok(localItem.includes("dot-online"));
+    assert.ok(localItem.includes('<span class="pill pill-success">使用中</span>'));
+    assert.ok(localItem.includes('<span class="pill">本机直连</span>'));
+    assert.ok(localItem.includes("Claude Code CLI"));
+    assert.equal(localItem.includes("data-revoke-controller"), false, "游离本机会话不渲染撤销按钮");
+
+    assert.ok(manualItem.includes("dot-offline"));
+    assert.ok(manualItem.includes('<span class="pill">旧 Token</span>'));
     assert.ok(manualItem.includes("ah_ctl_9999..."));
-    assert.ok(manualItem.includes('data-rotate-controller="ctl_manual_1"'), "手动签发控制端应保留轮换 Token 按钮");
-    assert.ok(manualItem.includes('data-revoke-controller="ctl_manual_1"'), "手动签发控制端应保留撤销按钮");
-    assert.equal(manualItem.includes("pill-primary"), false);
+    assert.ok(manualItem.includes('data-revoke-controller="ctl_manual_1"'));
+
+    assert.ok(idleOAuthItem.includes("dot-offline"));
+    assert.ok(idleOAuthItem.includes("授权于"));
+    assert.equal(idleOAuthItem.includes("旧 Token"), false);
+    assert.ok(idleOAuthItem.includes('data-revoke-controller="ctl_oauth_2"'));
+
+    // 排序：活跃项在前（按 last_active_at 倒序），非活跃在后（按 created_at 倒序）
+    assert.ok(clientSection.indexOf("我的 Grok") < clientSection.indexOf("本机 Claude Code"));
+    assert.ok(clientSection.indexOf("本机 Claude Code") < clientSection.indexOf("书房的 Claude Code"));
+    assert.ok(clientSection.indexOf("书房的 Claude Code") < clientSection.indexOf("闲置 Cursor"));
+
+    // 撤销交互：cancel confirm 时不调用；确认后调用并刷新
+    const revokedCtlIds = [];
+    api.revokeController = async (id) => {
+      revokedCtlIds.push(id);
+      return { ok: true };
+    };
+    globalThis.confirm = () => false;
+    await settingsRoot.clickRevoke("ctl_manual_1");
+    assert.deepEqual(revokedCtlIds, []);
+
+    delete globalThis.confirm;
+    await settingsRoot.clickRevoke("ctl_manual_1");
+    assert.deepEqual(revokedCtlIds, ["ctl_manual_1"]);
+
+    // 空态验证
+    resetSettingsCache();
+    api.listControllers = async () => ({
+      mcp_url: "https://hub.example.test/api/v1/mcp",
+      sessions: [],
+      credentials: [],
+    });
+    renderSettingsDrawer(settingsRoot);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(settingsRoot.innerHTML.includes("mcp-empty-box"));
+    assert.ok(settingsRoot.innerHTML.includes("还没有已授权的客户端。复制上方地址到 Claude、Cursor 等客户端完成授权后会出现在这里。"));
 
     // 免密模式提示切换
     setState({ state: { ...store.state, auth_required: false } });
     renderSettingsDrawer(settingsRoot);
-    assert.ok(settingsRoot.innerHTML.includes("当前未设置登录口令"));
+    assert.ok(settingsRoot.innerHTML.includes('<span class="pill">本机免密</span>'));
+    assert.ok(settingsRoot.innerHTML.includes("把下方地址粘贴到 Claude、Cursor、Antigravity 等客户端的 MCP 设置中即可直接连接指挥中台。"));
+    assert.ok(settingsRoot.innerHTML.includes("当前为本机免密模式；若需公网远程访问或浏览器 OAuth 授权，请先设置访问口令。"));
+    assert.equal(settingsRoot.innerHTML.includes("mcp-client-badges"), false);
   } finally {
     setState({ showSettingsDrawer: false, selectedAgentId: null, threadSearch: "", templates: [] });
     resetSettingsCache();
@@ -2502,6 +2633,7 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
     api.revokeAgentOAuthGrant = origRevokeGrant;
     api.getSettings = origGetSettings;
     api.listControllers = origListControllers;
+    api.revokeController = origRevokeController;
   }
 
   // 4) renderAgentOnboardingSection：MCP 模式下主视图仅展示无密钥干净 mcp_url，手动配置折叠在 details 中

@@ -549,6 +549,10 @@ test("4. 授权同意页安全：零 JS CSP、不跳非法回调、CSRF 403、�
     assert.ok(step2Res.raw.includes("与维护自身名片"));
     assert.equal(step2Res.raw.includes('value="agent:grok-helper" checked'), false, "不得按 client_name 模糊预选 Agent");
     assert.ok(step2Res.raw.includes('value="controller" checked'), "第 2 步默认应选中 controller");
+    assert.ok(
+      step2Res.raw.indexOf('value="controller"') < step2Res.raw.indexOf('value="agent:grok-helper"'),
+      "第 2 步外部控制端默认选项应排在 Agent 列表之前"
+    );
     assert.ok(step2Res.raw.includes("http://127.0.0.1:45555/cb"));
     assert.equal(step2Res.raw.includes("mac-local--claude"), false, "同意页不得暴露 device-worker");
     assert.equal(step2Res.raw.includes('value="owner"'), false, "同意页不得提供 owner 选项");

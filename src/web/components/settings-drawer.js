@@ -5,14 +5,11 @@ import { bindBackdropClose, copyText, escapeHtml, formatRelativeTime, showToast 
 let loadedSettings = null;
 let loadingSettings = false;
 let loadedControllers = null;
-let latestIssued = null;
 
 export function resetSettingsCache() {
   loadedSettings = null;
   loadedControllers = null;
-  latestIssued = null;
 }
-
 
 function defaultMcpUrl(state) {
   const base = String(loadedControllers?.mcp_url || loadedSettings?.hub_url || state?.hub_url || "").replace(/\/+$/, "");
@@ -20,102 +17,142 @@ function defaultMcpUrl(state) {
   return base.endsWith("/api/v1/mcp") ? base : `${base}/api/v1/mcp`;
 }
 
+// 合并有效凭证与活跃会话为统一的「已授权的客户端」视图，避免工程术语与分栏割裂。
+function buildAuthorizedClients(creds = [], sessions = []) {
+  const revokedIds = new Set();
+  const validCreds = [];
+  for (const cred of creds) {
+    if (!cred || !cred.id) continue;
+    if (cred.revoked) {
+      revokedIds.add(cred.id);
+      continue;
+    }
+    validCreds.push(cred);
+  }
+
+  const sessionByCtl = new Map();
+  for (const sess of sessions) {
+    if (!sess || !sess.controller_id) continue;
+    const prev = sessionByCtl.get(sess.controller_id);
+    if (!prev || Number(sess.last_active_at || 0) > Number(prev.last_active_at || 0)) {
+      sessionByCtl.set(sess.controller_id, sess);
+    }
+  }
+
+  const validCredIds = new Set();
+  const items = [];
+  for (const cred of validCreds) {
+    validCredIds.add(cred.id);
+    const session = sessionByCtl.get(cred.id) || null;
+    items.push({
+      id: cred.id,
+      name: cred.name || session?.name || cred.id,
+      cred,
+      session,
+      isEphemeral: false,
+    });
+  }
+
+  for (const [ctlId, sess] of sessionByCtl.entries()) {
+    // 已撤销凭证不再以游离会话兜底展示，避免撤销后仍出现在列表中。
+    if (validCredIds.has(ctlId) || revokedIds.has(ctlId)) continue;
+    items.push({
+      id: ctlId,
+      name: sess.name || ctlId,
+      cred: null,
+      session: sess,
+      isEphemeral: true,
+    });
+  }
+
+  items.sort((a, b) => {
+    const aOnline = Boolean(a.session);
+    const bOnline = Boolean(b.session);
+    if (aOnline !== bOnline) return aOnline ? -1 : 1;
+    if (aOnline && bOnline) {
+      return Number(b.session.last_active_at || 0) - Number(a.session.last_active_at || 0);
+    }
+    return Number(b.cred?.created_at || 0) - Number(a.cred?.created_at || 0);
+  });
+
+  return items;
+}
+
+function renderClientRow(item) {
+  const { cred, session: sess, isEphemeral } = item;
+  const isLegacyToken = Boolean(!isEphemeral && cred && !cred.via_oauth && cred.has_token);
+  const badges = [
+    sess ? `<span class="pill pill-success">使用中</span>` : "",
+    isLegacyToken ? `<span class="pill">旧 Token</span>` : "",
+    isEphemeral ? `<span class="pill">本机直连</span>` : "",
+  ]
+    .filter(Boolean)
+    .join("");
+
+  let metaText = "";
+  if (sess) {
+    const via = sess.client_label || (sess.transport === "stdio" ? "本机 CLI" : "HTTP");
+    metaText = `${via} · ${formatRelativeTime(sess.last_active_at)}活跃`;
+  } else if (isLegacyToken) {
+    metaText = `${cred.token_prefix ? `${cred.token_prefix} · ` : ""}${formatRelativeTime(cred.created_at)}创建`;
+  } else {
+    metaText = `授权于 ${formatRelativeTime(cred?.created_at)}`;
+  }
+
+  return `
+    <li class="mcp-ctl-row">
+      <div class="row" style="min-width:0;flex:1;gap:10px">
+        <span class="dot ${sess ? "dot-online" : "dot-offline"}"></span>
+        <div class="mcp-ctl-main">
+          <div class="mcp-ctl-name"><span class="truncate">${escapeHtml(item.name)}</span>${badges}</div>
+          <div class="mcp-ctl-meta">${escapeHtml(metaText)}</div>
+        </div>
+      </div>
+      ${
+        isEphemeral
+          ? ""
+          : `<button type="button" class="btn btn-ghost btn-sm" data-revoke-controller="${escapeHtml(item.id)}" data-revoke-name="${escapeHtml(item.name)}" style="flex-shrink:0">撤销</button>`
+      }
+    </li>`;
+}
+
 function renderMcpOutletSection(state) {
   const mcpUrl = defaultMcpUrl(state);
-  const creds = loadedControllers?.credentials || [];
-  const sessions = loadedControllers?.sessions || [];
-  const issued = latestIssued;
-  const issuedCfg = issued?.mcp_onboarding || {};
-  const authHint = state?.auth_required
-    ? "支持登录授权的客户端（如 Grok、Cursor、Claude）直接粘贴上面这个地址并点「连接 / Authenticate」，在弹出的中台页面选好身份即可，无需手填密码。不支持自动登录的客户端再从下方手动签发凭证。"
-    : "当前未设置登录口令，外部客户端可直接粘贴上方地址连接；如需对外网开放并开启网页授权登录，请先设置机主口令。";
+  const authRequired = Boolean(state?.auth_required);
+  const items = buildAuthorizedClients(
+    loadedControllers?.credentials || [],
+    loadedControllers?.sessions || []
+  );
+  const activeCount = items.filter((item) => Boolean(item.session)).length;
+  const leadText = authRequired
+    ? "把下方地址粘贴到 Claude、Cursor、Antigravity 等客户端的 MCP 设置中，点击连接并在浏览器确认授权即可指挥中台。"
+    : "把下方地址粘贴到 Claude、Cursor、Antigravity 等客户端的 MCP 设置中即可直接连接指挥中台。";
+
   return `
         <section class="card" style="background:var(--bg);margin-bottom:16px">
-          <h3 class="section-title" style="font-size:14px;margin-bottom:6px">允许外部助手指挥中台</h3>
-          <p class="muted" style="margin:0 0 12px;font-size:12px">把下面的地址交给 Claude Code、Cursor 等助手后，它们可以帮你向中台派任务。它们不是中台里的员工，连上会显示在「当前控制端」，关掉窗口就会消失，不会被当成离线助手。请为每个地方签发一张独立凭证，不要共用，也不要用机主口令接入（多个客户端共用机主口令会抢同一条已读水位）。</p>
-          <div class="field">
-            <span>接入地址</span>
-            <div class="code-box" style="max-height:70px">${escapeHtml(mcpUrl || "（打开设置后自动显示）")}</div>
+          <div class="row-between" style="margin-bottom:6px">
+            <h3 class="section-title" style="font-size:14px;margin:0">MCP 接入</h3>
+            ${authRequired ? '<span class="pill pill-primary">OAuth 授权</span>' : '<span class="pill">本机免密</span>'}
           </div>
-          <div class="row-between" style="margin:8px 0 6px">
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-mcp-url">复制地址</button>
-            <span class="muted" style="font-size:12px">令牌不要写进网址；旧客户端如需 <span class="mono">?token=</span>，签发后再单独复制备用地址。</span>
+          <p class="muted" style="margin:0 0 10px;font-size:12px">${escapeHtml(leadText)}</p>
+          <div class="mcp-url-bar">
+            <span class="mcp-url-text" title="${escapeHtml(mcpUrl)}">${escapeHtml(mcpUrl || "（打开设置后自动显示）")}</span>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-copy-mcp-url">复制地址</button>
           </div>
-          <p class="muted" style="margin:0 0 12px;font-size:12px">${escapeHtml(authHint)}</p>
-          <form id="controller-issue-form" class="stack-md" style="margin-bottom:12px">
-            <label class="field">
-              <span>给这个助手起个名字</span>
-              <input type="text" name="name" maxlength="80" placeholder="例如：书房的 Claude Code" />
-            </label>
-            <button type="submit" class="btn btn-primary btn-sm">为这个助手签发凭证</button>
-          </form>
+          <div class="mcp-divider"></div>
+          <div class="mcp-list-head">
+            <span>已授权的客户端</span>
+            ${activeCount > 0 ? `<span class="pill pill-success">${activeCount} 活跃</span>` : ""}
+          </div>
           ${
-            issued
-              ? `<div class="card stack-sm" style="padding:10px;background:var(--bg);margin-bottom:12px">
-                  <div class="pill pill-warning">新凭证（只显示这一次）：<span class="mono">${escapeHtml(issued.token || "")}</span></div>
-                  <p class="muted" style="margin:0;font-size:12px">一个地方一张凭证。下面三种接法可直接复制；本机 <span class="mono">ah mcp</span> 必须带上该控制端 Token，不要无参数裸跑（会读到机主口令并共用水位）。</p>
-                  <div class="row-between"><span style="font-weight:600;font-size:12px">Claude Code</span><button type="button" class="btn btn-sm btn-secondary" data-copy-issued="claude">复制命令</button></div>
-                  <div class="code-box" style="max-height:90px">${escapeHtml(issuedCfg.cli_commands?.claude || "")}</div>
-                  <div class="row-between"><span style="font-weight:600;font-size:12px">Streamable HTTP</span><button type="button" class="btn btn-sm btn-secondary" data-copy-issued="http">复制配置</button></div>
-                  <div class="code-box" style="max-height:120px">${escapeHtml(issuedCfg.http_json || "")}</div>
-                  <div class="row-between"><span style="font-weight:600;font-size:12px">本机 ah mcp</span><button type="button" class="btn btn-sm btn-secondary" data-copy-issued="stdio">复制命令</button></div>
-                  <div class="code-box" style="max-height:70px">${escapeHtml(issuedCfg.cli_commands?.ah_mcp || "")}</div>
-                  <p class="muted" style="margin:0;font-size:12px">不支持自定义请求头的旧客户端可用备用地址（令牌会出现在网址里，更容易进入日志）：</p>
-                  <div class="code-box" style="max-height:70px">${escapeHtml(issuedCfg.mcp_url_with_token || "")}</div>
-                </div>`
-              : ""
-          }
-          <h4 style="margin:0 0 6px;font-size:13px">当前控制端</h4>
-          ${
-            sessions.length
-              ? `<ul class="stack-sm" style="list-style:none;padding:0;margin:0 0 12px">${sessions.map((sess) => {
-                  const clientInfoText = sess.client_label ? ` · ${sess.client_label}` : "";
-                  const transportText = sess.transport === "stdio" ? "本机 ah mcp" : "HTTP";
-                  return `
-                  <li class="row-between" style="gap:8px">
-                    <span>${escapeHtml(sess.name || sess.controller_id)}${escapeHtml(clientInfoText)} (${escapeHtml(transportText)}) · ${escapeHtml(sess.status || "刚刚在用")}</span>
-                    <span class="muted" style="font-size:12px">${escapeHtml(formatRelativeTime(sess.last_active_at))}</span>
-                  </li>`;
-                }).join("")}</ul>`
-              : `<p class="muted" style="margin:0 0 12px;font-size:12px">现在没有已连接的控制端。连上后会出现在这里，断开或超过 3 分钟没有请求就会消失，不会显示成「离线助手」。</p>`
+            items.length
+              ? `<ul class="mcp-ctl-list">${items.map(renderClientRow).join("")}</ul>`
+              : `<div class="mcp-empty-box">还没有已授权的客户端。复制上方地址到 Claude、Cursor 等客户端完成授权后会出现在这里。</div>`
           }
           ${
-            (loadedControllers?.convertible_leaders || []).length
-              ? `<div class="card stack-sm" style="padding:10px;background:var(--surface);margin-bottom:12px;border-style:dashed">
-                  <div style="font-weight:600;font-size:12px">发现可迁移的旧总管账号</div>
-                  <p class="muted" style="margin:0;font-size:12px">以下总管（Leader）原本建在助手列表里，关掉窗口后会显示成离线助手。转为控制出口凭证后，会保留原有任务历史与已读水位，并从离线助手告警中移除。</p>
-                  <ul class="stack-sm" style="list-style:none;padding:0;margin:0">${loadedControllers.convertible_leaders.map((ag) => `
-                    <li class="row-between" style="gap:8px;padding-top:4px">
-                      <span class="truncate">${escapeHtml(ag.name || ag.id)} <span class="muted mono" style="font-size:11px">(${escapeHtml(ag.id)})</span></span>
-                      <button type="button" class="btn btn-secondary btn-sm" data-convert-leader="${escapeHtml(ag.id)}" data-convert-leader-name="${escapeHtml(ag.name || ag.id)}">转为控制出口凭证</button>
-                    </li>`).join("")}</ul>
-                </div>`
-              : ""
-          }
-          <h4 style="margin:0 0 6px;font-size:13px">已签发凭证</h4>
-          ${
-            creds.length
-              ? `<ul class="stack-sm" style="list-style:none;padding:0;margin:0 0 12px">${creds.map((cred) => {
-                  const canRotate = cred.has_token !== undefined ? Boolean(cred.has_token) : !cred.via_oauth;
-                  const prefixText = cred.token_prefix || (cred.via_oauth ? "网页授权连接" : "");
-                  return `
-                  <li class="stack-sm" style="padding:8px 0;border-bottom:1px solid var(--border)">
-                    <div class="row-between">
-                      <span>${escapeHtml(cred.name)}${cred.via_oauth ? ` <span class="pill pill-primary">OAuth</span>` : ""}${cred.revoked ? ` <span class="pill">已撤销</span>` : ""}</span>
-                      <span class="muted ${cred.token_prefix ? "mono" : ""}" style="font-size:12px">${escapeHtml(prefixText)}</span>
-                    </div>
-                    <div class="muted" style="font-size:12px">签发于 ${escapeHtml(formatRelativeTime(cred.created_at))}</div>
-                    ${
-                      cred.revoked
-                        ? ""
-                        : `<div class="row-between" style="justify-content:flex-end;gap:8px">
-                            ${canRotate ? `<button type="button" class="btn btn-secondary btn-sm" data-rotate-controller="${escapeHtml(cred.id)}">轮换 Token</button>` : ""}
-                            <button type="button" class="btn btn-ghost btn-sm" data-revoke-controller="${escapeHtml(cred.id)}">撤销</button>
-                          </div>`
-                    }
-                  </li>`;
-                }).join("")}</ul>`
-              : `<p class="muted" style="margin:0 0 12px;font-size:12px">还没有控制端凭证。签发后即可接入，不必先创建一个总管。</p>`
+            authRequired
+              ? ""
+              : `<div class="mcp-note-bar">当前为本机免密模式；若需公网远程访问或浏览器 OAuth 授权，请先设置访问口令。</div>`
           }
         </section>
   `;
@@ -371,69 +408,21 @@ export function renderSettingsDrawer(root, refreshFn = null) {
   };
 
   root.querySelector("#btn-copy-mcp-url")?.addEventListener("click", () => {
-    copyText(defaultMcpUrl(s), "已复制接入地址");
-  });
-  root.querySelector("#controller-issue-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    try {
-      const res = await api.createController({ name: String(fd.get("name") || "").trim() });
-      latestIssued = res;
-      showToast("已签发控制端凭证，请立即复制，只显示这一次");
-      await refreshControllers();
-    } catch (err) {
-      showToast(err.message, true);
-    }
-  });
-  root.querySelectorAll("[data-copy-issued]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const kind = btn.getAttribute("data-copy-issued");
-      const cfg = latestIssued?.mcp_onboarding || {};
-      const textMap = {
-        claude: cfg.cli_commands?.claude || "",
-        http: cfg.http_json || "",
-        stdio: cfg.cli_commands?.ah_mcp || "",
-      };
-      copyText(textMap[kind] || "", "已复制接入配置");
-    });
-  });
-  root.querySelectorAll("[data-rotate-controller]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.getAttribute("data-rotate-controller");
-      try {
-        const res = await api.rotateController(id);
-        latestIssued = res;
-        showToast("已轮换 Token，请立即复制新的凭证");
-        await refreshControllers();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
+    copyText(defaultMcpUrl(s), "已复制 MCP 地址");
   });
   root.querySelectorAll("[data-revoke-controller]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.getAttribute("data-revoke-controller");
-      try {
-        await api.revokeController(id);
-        if (latestIssued?.controller?.id === id) latestIssued = null;
-        showToast("已撤销该控制端凭证");
-        await refreshControllers();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-  root.querySelectorAll("[data-convert-leader]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.getAttribute("data-convert-leader");
-      const name = btn.getAttribute("data-convert-leader-name") || id;
-      if (!confirm(`确认将总管「${name} (${id})」转为控制出口凭证吗？原旧助手 Token 将停止使用，历史任务与已读水位会完整保留。`)) {
+      const name = btn.getAttribute("data-revoke-name") || id;
+      if (
+        typeof globalThis.confirm === "function" &&
+        !globalThis.confirm(`确定撤销「${name}」的 MCP 授权吗？撤销后该客户端将无法继续连接中台。`)
+      ) {
         return;
       }
       try {
-        const res = await api.convertLeaderToController(id);
-        latestIssued = res;
-        showToast("已转为控制出口凭证，请立即复制新的 ah_ctl_ 凭证");
+        await api.revokeController(id);
+        showToast("已撤销该客户端授权");
         if (typeof refreshFn === "function") await refreshFn();
         await refreshControllers();
       } catch (err) {
