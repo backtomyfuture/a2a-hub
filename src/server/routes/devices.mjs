@@ -20,6 +20,13 @@ import { buildDeviceJoinCommands } from "../../core/templates.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { readJsonBody, requireOwner, sendError, sendJson } from "./helpers.mjs";
 
+function clampMaxConcurrent(raw, fallback = 4) {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const n = Math.trunc(Number(raw));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(32, Math.max(1, n));
+}
+
 function extractBinFromCommand(command) {
   const raw = String(command || "").trim();
   if (!raw) return "";
@@ -59,7 +66,32 @@ export async function handleDeviceRoutes(ctx) {
     const body = await readJsonBody(req);
     const name = String(body.name || body.id || "").trim();
     if (!name) return sendError(res, 400, "请填写设备名称 name", "missing_name");
-    const id = sanitizeSlug(body.id || name, "device");
+    const explicitId = String(body.id || "").trim();
+    let id;
+    if (explicitId) {
+      id = sanitizeSlug(explicitId, "");
+      if (!id || id.length > 64) {
+        return sendError(res, 400, "英文代号仅支持 1~64 位字母、数字、点、下划线或短横线", "invalid_device_id");
+      }
+      // 显式指定已存在的电脑代号时默认拒绝，防止意外覆盖并吊销线上电脑令牌（需重设连接命令请走 rotate-token 或显式 rotate: true）
+      if (store.getDevice(id) && body.rotate !== true) {
+        return sendError(
+          res,
+          409,
+          `电脑代号「${id}」已存在，请换一个代号；如需重新生成该电脑的连接命令，请在列表页点击「获取连接命令」`,
+          "already_exists"
+        );
+      }
+    } else {
+      // 未显式传 id 时截断基名并顺延后缀（如 device-2），避开已有电脑/控制端/Agent ID，防止纯中文名退化后冲突或静默覆盖
+      const baseId = sanitizeSlug(name, "device").slice(0, 56).replace(/-+$/, "") || "device";
+      id = baseId;
+      let seq = 2;
+      while (store.getDevice(id) || store.getController?.(id) || store.getAgent?.(id)) {
+        id = `${baseId}-${seq}`;
+        seq += 1;
+      }
+    }
     const { device, token } = store.upsertDevice({
       id,
       name,
@@ -67,7 +99,7 @@ export async function handleDeviceRoutes(ctx) {
       os_info: String(body.os_info || ""),
       transport: body.transport === "poll" ? "poll" : "longpoll",
       poll_interval_min: Number(body.poll_interval_min || 5),
-      max_concurrent: Number(body.max_concurrent || 4),
+      max_concurrent: clampMaxConcurrent(body.max_concurrent, 4),
       summary: String(body.summary || ""),
       note: String(body.note || ""),
       enabled: true,
@@ -364,7 +396,7 @@ export async function handleDeviceRoutes(ctx) {
       platform: body.platform,
       os_info: body.os_info,
       transport: body.transport || "longpoll",
-      max_concurrent: body.max_concurrent,
+      max_concurrent: clampMaxConcurrent(body.max_concurrent, undefined),
     });
     if (!synced) return sendError(res, 404, "设备不存在", "not_found");
     return sendJson(res, 200, {

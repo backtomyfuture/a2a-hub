@@ -64,8 +64,8 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
   const { isCollapsed, isFocused, isFiltered, hasQuery, filterId } = options;
   const onlineLabel = onlineFractionLabel(allDevWorkers, { deviceEnabled: d.enabled !== false });
   const capBadge = (d.active_count || 0) > 0
-    ? `<span class="pill pill-primary">处理中 ${d.active_count}/${d.max_concurrent}</span>`
-    : `<span class="pill">同时最多 ${d.max_concurrent} 个</span>`;
+    ? `<span class="pill pill-primary">处理中 ${d.active_count} 个</span>`
+    : "";
 
   return `
     <section class="device-node-card ${isFocused ? "is-focused" : ""}" data-device-card="${escapeHtml(d.id)}">

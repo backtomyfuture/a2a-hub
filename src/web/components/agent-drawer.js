@@ -230,7 +230,7 @@ export function renderAgentDrawer(root, refreshFn) {
                     : `
                 <div class="card" style="padding:12px;background:var(--bg)">
                   <div style="font-weight:600;margin-bottom:4px">所在电脑：${escapeHtml(parentDev?.name || agent.device_id)}</div>
-                  <div class="muted" style="font-size:12px">这台电脑上的工具由该电脑的本地配置维护（系统 ${escapeHtml(parentDev?.os_info || "-")}，最多同时 ${parentDev?.max_concurrent || 4} 个）。</div>
+                  <div class="muted" style="font-size:12px">这台电脑上的工具由该电脑的本地配置维护（系统 ${escapeHtml(parentDev?.os_info || "-")}）。</div>
                 </div>
               `
               }

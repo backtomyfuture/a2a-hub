@@ -2650,3 +2650,209 @@ test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Web Console: 连接电脑表单去并发配置降噪、卡片忙碌胶囊、首页 KPI 与远端抽屉去分母", async () => {
+  const { api } = await import("../src/web/api.js");
+  const { setState } = await import("../src/web/state.js");
+  const { renderAddModal, resetAddModalState } = await import("../src/web/components/add-modal.js");
+  const { renderAgentsView } = await import("../src/web/views/agents.js");
+  const { renderHomeView } = await import("../src/web/views/home.js");
+  const { renderAgentDrawer } = await import("../src/web/components/agent-drawer.js");
+
+  // 1) 「连接一台电脑」弹窗：不含 max_concurrent / 同时最多处理几个任务，英文代号收进折叠高级区，提交不传 max_concurrent
+  resetAddModalState("device");
+  setState({ showAddModal: "device", templates: [], state: { agents: [], devices: [], tasks: [], playbooks: [] } });
+  let deviceSubmitHandler = null;
+  const addRoot = {
+    innerHTML: "",
+    querySelector(sel) {
+      if (sel === "#form-create-device") {
+        return {
+          addEventListener(evt, fn) {
+            if (evt === "submit") deviceSubmitHandler = fn;
+          },
+        };
+      }
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  renderAddModal(addRoot, async () => {});
+  assert.equal(addRoot.innerHTML.includes('name="max_concurrent"'), false, "连接电脑表单不应含 max_concurrent 输入框");
+  assert.equal(addRoot.innerHTML.includes("同时最多处理几个任务"), false, "连接电脑表单不应出现并发数文案");
+  assert.ok(/<input[^>]*name="name"[^>]*required/.test(addRoot.innerHTML));
+  assert.ok(/<input[^>]*name="summary"/.test(addRoot.innerHTML));
+  assert.equal(addRoot.innerHTML.includes('<details class="adv-details" open>'), false, "电脑高级设置默认应折叠");
+  const devAdv = sliceBetween(addRoot.innerHTML, "高级设置（一般不用改）", "</details>");
+  assert.ok(devAdv.includes('name="id"'), "英文代号应位于高级设置折叠区内");
+  assert.ok(addRoot.innerHTML.includes("下一步会生成一行安装命令，复制到目标电脑运行即可。"));
+  assert.ok(typeof deviceSubmitHandler === "function");
+
+  const origCreateDevice = api.createDevice;
+  const origFormData = globalThis.FormData;
+  const origDoc = globalThis.document;
+  const sentPayloads = [];
+  api.createDevice = async (payload) => {
+    sentPayloads.push(payload);
+    return {
+      device: { id: payload.id || "device", name: payload.name },
+      token: "ah_dev_test",
+      join_command: "ah join http://127.0.0.1:8787",
+      join_commands: { unix: "sh", windows: "ps1", cli: "ah join" },
+    };
+  };
+  globalThis.document = { getElementById: () => null };
+  globalThis.FormData = class {
+    get(k) {
+      return { name: "家里电脑", id: "", summary: "平时写代码" }[k] ?? "";
+    }
+  };
+  try {
+    await deviceSubmitHandler({ preventDefault() {}, target: {} });
+  } finally {
+    api.createDevice = origCreateDevice;
+    globalThis.FormData = origFormData;
+    globalThis.document = origDoc;
+  }
+  assert.deepEqual(sentPayloads, [{ name: "家里电脑", id: undefined, summary: "平时写代码" }]);
+  assert.equal("max_concurrent" in sentPayloads[0], false);
+
+  // 2) 电脑卡片：空闲不显示「同时最多」，忙碌显示「处理中 N 个」不含分母
+  const busyDevices = [
+    { id: "dev-idle", name: "空闲电脑", enabled: true, online: true, max_concurrent: 4, active_count: 0 },
+    { id: "dev-busy", name: "忙碌电脑", enabled: true, online: true, max_concurrent: 4, active_count: 2 },
+  ];
+  const devWorkers = [
+    { id: "dev-idle--claude", name: "Claude", kind: "device-worker", device_id: "dev-idle", enabled: true, online: true },
+    { id: "dev-busy--codex", name: "Codex", kind: "device-worker", device_id: "dev-busy", enabled: true, online: true },
+  ];
+  setState({
+    agentFilter: "all",
+    agentSearch: "",
+    collapsedDeviceIds: [],
+    focusDeviceId: "",
+    state: { devices: busyDevices, agents: devWorkers, tasks: [] },
+  });
+  const agentsEl = mockContainer();
+  renderAgentsView(agentsEl, async () => {});
+  const idleChunk = sliceBetween(agentsEl.innerHTML, 'data-device-card="dev-idle"', 'data-device-card="dev-busy"');
+  const busyChunk = agentsEl.innerHTML.slice(agentsEl.innerHTML.indexOf('data-device-card="dev-busy"'));
+  assert.equal(idleChunk.includes("同时最多"), false, "空闲电脑卡片不得显示「同时最多」");
+  assert.equal(idleChunk.includes("处理中"), false, "空闲电脑卡片不得显示「处理中」");
+  assert.ok(busyChunk.includes("处理中 2 个"), "忙碌电脑卡片应显示「处理中 N 个」");
+  assert.equal(busyChunk.includes("处理中 2/4"), false, "忙碌电脑卡片不得带 /max_concurrent 分母");
+
+  // 3) 首页 KPI：移除「同时执行」，副文案按无 Agent / 全暂停 / 在线清晰展示
+  const kpiHomeEl = mockContainer();
+  setState({
+    homeTaskFilter: "running",
+    state: {
+      devices: busyDevices,
+      agents: [],
+      tasks: [],
+      pending_actions: [],
+      pending_confirms: [],
+      schedules: [],
+      playbooks: [],
+    },
+  });
+  renderHomeView(kpiHomeEl, async () => {});
+  const kpiNone = sliceBetween(kpiHomeEl.innerHTML, 'id="kpi-nodes"', 'id="kpi-schedules"');
+  assert.equal(kpiNone.includes("同时执行"), false);
+  assert.ok(kpiNone.includes("暂未接入 Agent"));
+
+  setState({
+    state: {
+      devices: busyDevices,
+      agents: [{ id: "dev-idle--claude", name: "Claude", kind: "device-worker", device_id: "dev-idle", enabled: false, online: false }],
+      tasks: [],
+      pending_actions: [],
+      pending_confirms: [],
+      schedules: [],
+      playbooks: [],
+    },
+  });
+  renderHomeView(kpiHomeEl, async () => {});
+  const kpiPaused = sliceBetween(kpiHomeEl.innerHTML, 'id="kpi-nodes"', 'id="kpi-schedules"');
+  assert.equal(kpiPaused.includes("同时执行"), false);
+  assert.ok(kpiPaused.includes("Agent 已暂停"));
+
+  setState({
+    state: {
+      devices: busyDevices,
+      agents: [
+        { id: "dev-idle--claude", name: "Claude", kind: "device-worker", device_id: "dev-idle", enabled: true, online: true },
+        { id: "dev-busy--codex", name: "Codex", kind: "device-worker", device_id: "dev-busy", enabled: true, online: false },
+      ],
+      tasks: [],
+      pending_actions: [],
+      pending_confirms: [],
+      schedules: [],
+      playbooks: [],
+    },
+  });
+  renderHomeView(kpiHomeEl, async () => {});
+  const kpiOnline = sliceBetween(kpiHomeEl.innerHTML, 'id="kpi-nodes"', 'id="kpi-schedules"');
+  assert.equal(kpiOnline.includes("同时执行"), false);
+  assert.ok(kpiOnline.includes("Agent 1/2 在线"));
+
+  // 3b) 0 台电脑 + 1 个独立云端 Agent / 全部离线组合状态
+  setState({
+    state: {
+      devices: [],
+      agents: [{ id: "muse", name: "Muse", kind: "cloud", enabled: true, online: true }],
+      tasks: [],
+      pending_actions: [],
+      pending_confirms: [],
+      schedules: [],
+      playbooks: [],
+    },
+  });
+  renderHomeView(kpiHomeEl, async () => {});
+  const kpiNoDev = sliceBetween(kpiHomeEl.innerHTML, 'id="kpi-nodes"', 'id="kpi-schedules"');
+  assert.equal(kpiNoDev.includes("同时执行"), false);
+  assert.ok(kpiNoDev.includes("0/0"));
+  assert.ok(kpiNoDev.includes("Agent 1/1 在线"));
+
+  setState({
+    state: {
+      devices: [{ id: "dev-off", name: "离线电脑", enabled: true, online: false, max_concurrent: 4, active_count: 0 }],
+      agents: [{ id: "dev-off--claude", name: "Claude", kind: "device-worker", device_id: "dev-off", enabled: true, online: false }],
+      tasks: [],
+      pending_actions: [],
+      pending_confirms: [],
+      schedules: [],
+      playbooks: [],
+    },
+  });
+  renderHomeView(kpiHomeEl, async () => {});
+  const kpiAllOffline = sliceBetween(kpiHomeEl.innerHTML, 'id="kpi-nodes"', 'id="kpi-schedules"');
+  assert.equal(kpiAllOffline.includes("同时执行"), false);
+  assert.ok(kpiAllOffline.includes("0/1"));
+  assert.ok(kpiAllOffline.includes("Agent 0/1 在线"));
+
+  // 4) 远端工具抽屉：只读提示不含「最多同时」
+  const remoteWorker = {
+    id: "remote-mac--claude",
+    name: "Claude",
+    kind: "device-worker",
+    device_id: "remote-mac",
+    is_local_worker: false,
+    role: "worker",
+    enabled: true,
+    online: true,
+  };
+  setState({
+    selectedAgentId: remoteWorker.id,
+    state: {
+      devices: [{ id: "remote-mac", name: "公司 Mac", os_info: "Darwin 24.3.0", max_concurrent: 8 }],
+      agents: [remoteWorker],
+      tasks: [],
+    },
+  });
+  const drawerEl = mockContainer();
+  renderAgentDrawer(drawerEl, async () => {});
+  assert.ok(drawerEl.innerHTML.includes("这台电脑上的工具由该电脑的本地配置维护（系统 Darwin 24.3.0）。"));
+  assert.equal(drawerEl.innerHTML.includes("最多同时"), false, "远端工具抽屉不得显示「最多同时」");
+  setState({ showAddModal: null, selectedAgentId: null, state: null });
+});

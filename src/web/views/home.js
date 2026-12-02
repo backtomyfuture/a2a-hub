@@ -444,8 +444,12 @@ export function renderHomeView(container, refreshFn) {
       ? "已暂停"
       : `${onlineDevices}/${countableDevices.length} <span class="kpi-num-unit">台电脑在线</span>`;
   const agentKpi = agents.length > 0 && countableAgents.length === 0 ? "已暂停" : `${onlineAgents}/${countableAgents.length}`;
-  const activeSlots = devices.reduce((sum, d) => sum + Number(d.active_count || 0), 0);
-  const totalSlots = devices.filter((d) => d.enabled !== false).reduce((sum, d) => sum + Number(d.max_concurrent || 0), 0);
+  const agentKpiMeta =
+    agentKpi === "已暂停"
+      ? "Agent 已暂停"
+      : agents.length === 0
+        ? "暂未接入 Agent"
+        : `Agent ${agentKpi} 在线`;
 
   const abnormalSchedules = schedules.filter(isAbnormalSchedule);
   const abnormalCount = abnormalSchedules.length;
@@ -518,7 +522,7 @@ export function renderHomeView(container, refreshFn) {
           <span class="status-dot ${onlineDevices || onlineAgents ? "is-ok" : "is-idle"}"></span>
         </div>
         <div class="kpi-num">${deviceKpi}</div>
-        <div class="kpi-meta">Agent ${agentKpi} · 同时执行 ${activeSlots}/${totalSlots}</div>
+        <div class="kpi-meta">${agentKpiMeta}</div>
       </div>
 
       <div class="kpi-cell" id="kpi-schedules">

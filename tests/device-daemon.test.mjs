@@ -683,3 +683,22 @@ test("DeviceDaemon: approval_policy=risk 扫描追问补答与二次审批后新
     fs.rmSync(devDir, { recursive: true, force: true });
   }
 });
+
+test("DeviceDaemon: 未显式传 maxConcurrent 时优先读取本机 config.json，缺失回落 4", () => {
+  const dir1 = fs.mkdtempSync(path.join(os.tmpdir(), "ah-dd-cfg-"));
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "ah-dd-def-"));
+  try {
+    fs.writeFileSync(path.join(dir1, "config.json"), JSON.stringify({ deviceId: "cfg-box", maxConcurrent: 7 }));
+    const d1 = new DeviceDaemon({ configDir: dir1, hubUrl: "http://127.0.0.1:8787" });
+    assert.equal(d1.maxConcurrent, 7, "不传构造函数参数时应以本机 config.json 为权威");
+
+    const dExplicit = new DeviceDaemon({ configDir: dir1, hubUrl: "http://127.0.0.1:8787", maxConcurrent: 2 });
+    assert.equal(dExplicit.maxConcurrent, 2, "显式传参时优先使用显式值");
+
+    const dDefault = new DeviceDaemon({ configDir: dir2, hubUrl: "http://127.0.0.1:8787" });
+    assert.equal(dDefault.maxConcurrent, 4, "config.json 缺失时默认回落 4");
+  } finally {
+    fs.rmSync(dir1, { recursive: true, force: true });
+    fs.rmSync(dir2, { recursive: true, force: true });
+  }
+});

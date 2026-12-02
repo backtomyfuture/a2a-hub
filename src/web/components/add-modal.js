@@ -287,7 +287,6 @@ export function renderAddModal(root, refreshFn) {
       const res = await api.createDevice({
         name: String(fd.get("name") || "").trim(),
         id: String(fd.get("id") || "").trim() || undefined,
-        max_concurrent: Number(fd.get("max_concurrent") || 4),
         summary: String(fd.get("summary") || "").trim(),
       });
       const joinCommands = res.join_commands || {
@@ -412,29 +411,28 @@ function renderDeviceForm() {
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-        <label class="field">
-          <span>电脑名称 *</span>
-          <input type="text" name="name" placeholder="例如：家里的 Mac mini" required />
-        </label>
-        <label class="field">
-          <span>英文代号（可选）</span>
-          <input type="text" name="id" placeholder="如 mac-mini" />
-        </label>
-      </div>
+      <label class="field">
+        <span>1. 给这台电脑起个名字 *</span>
+        <input type="text" name="name" placeholder="例如：家里的 Mac mini / 公司电脑" required />
+      </label>
 
-      <div style="display:grid;grid-template-columns:1fr 2fr;gap:10px">
-        <label class="field">
-          <span>同时最多处理几个任务</span>
-          <input type="number" name="max_concurrent" min="1" max="16" value="4" />
-        </label>
-        <label class="field">
-          <span>这台电脑主要用来干嘛（可选）</span>
-          <input type="text" name="summary" placeholder="例如：家里写代码的电脑，装了 Claude 和 Codex" />
-        </label>
-      </div>
+      <label class="field">
+        <span>2. 这台电脑主要用来干嘛（可选，方便你和总管区分）</span>
+        <input type="text" name="summary" placeholder="例如：平时写代码的电脑，装了 Claude 和 Codex" />
+      </label>
 
-      <div style="display:flex;justify-content:flex-end">
+      <details class="adv-details">
+        <summary>高级设置（一般不用改）</summary>
+        <div style="margin-top:8px">
+          <label class="field">
+            <span>英文代号（可留空自动生成）</span>
+            <input type="text" name="id" placeholder="如 mac-mini" />
+          </label>
+        </div>
+      </details>
+
+      <div class="row-between" style="padding-top:6px">
+        <span class="muted" style="font-size:12px">下一步会生成一行安装命令，复制到目标电脑运行即可。</span>
         <button type="submit" class="btn btn-primary">生成电脑接入命令</button>
       </div>
     </form>
