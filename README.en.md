@@ -23,7 +23,7 @@ Under the hood: Node.js >= 24, zero npm runtime dependencies, a single SQLite WA
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933.svg" alt="Node.js >= 24" />
   <img src="https://img.shields.io/badge/Dependencies-0%20runtime-10b981.svg" alt="Zero Runtime Dependencies" />
   <img src="https://img.shields.io/badge/Local%20CLIs-26%2B%20Auto--Discovery-6366f1.svg" alt="26+ CLIs" />
-  <img src="https://img.shields.io/badge/Cloud%20Templates-12%20Presets-0ea5e9.svg" alt="12 Cloud Templates" />
+  <img src="https://img.shields.io/badge/Cloud%20Templates-13%20Presets-0ea5e9.svg" alt="13 Cloud Templates" />
   <img src="https://img.shields.io/badge/Protocol-A2A%208--State-f59e0b.svg" alt="A2A 8-State" />
 </p>
 
@@ -117,8 +117,8 @@ node bin/ah.mjs up      # initialize and start the Hub in the foreground (add --
 ## What you get
 
 - **26 auto-discovered local CLIs and a real concurrency pool**: Claude Code, Codex, OpenCode, Amp, Droid, Grok, Cursor, Copilot, Qwen, Kimi, and more (full list in the [ecosystem guide](docs/ecosystem.md)). Each host runs up to `maxConcurrent = 4` tasks in parallel and serializes the same `(context_id, worker_key)` so native `--resume` sessions stay intact.
-- **12 cloud and desktop presets**: Muse and AutoClaw as leaders, plus Gemini Desktop, Amazon Quick, Grok Bot, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, Today AI, and a generic template — each with a scoped token and a ready-to-paste onboarding prompt.
-- **Native MCP**: a zero-dependency MCP server (Streamable HTTP at `/api/v1/mcp`, plus stdio via `ah mcp`) with 24 tools. Leaders can dispatch, manage hub schedules (≥ 30m), read other leaders' threads, and relay completed tasks.
+- **13 cloud and desktop presets (single-track)**: 5 pure-MCP presets (Generic MCP recommended, AutoClaw desktop resident leader, Gemini Desktop, Amazon Quick, Grok Bot Webhook+MCP) and 8 HTTP/CLI presets (Muse, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, Today AI, and Generic HTTP fallback) — each outputs its single matching setup flow and prompt directly.
+- **Native MCP**: a zero-dependency MCP server (Streamable HTTP at `/api/v1/mcp`, plus stdio via `ah mcp`) with **25 tools**. Leaders can dispatch, search threads, manage hub schedules (≥ 30m), read other leaders' threads, and relay completed tasks; resident leaders can also claim owner-directed and `summarize_by` tasks from their own inbox.
 - **End-to-end attachments**: dispatches, replies, questions, and receipts can carry `hub://files/<id>`. Fan-out grants download access to every target node.
 - **Strict safety boundaries**: task payloads cannot inject `command`, `cwd`, or `env` (`HTTP 400`). `auth-required` tasks are unlocked only by the owner's Ed25519 signature, verified locally on the worker host. See [`SECURITY.md`](SECURITY.md).
 - **Zero-build Web console**: light/dark themes, with tabs **首页概览**, **Agent 与电脑**, **任务记录**, and **定时任务**.
@@ -135,9 +135,9 @@ Already have `ah`? Run `ah join <Hub URL> --device <name>`.
 
 ### 2. Onboard cloud / standalone agents
 
-In **"接入 Agent / 电脑" → "接入独立 Agent"**, pick one of the **12 presets** (or Generic). Submitting issues a scoped `ah_ag_` token and a self-contained onboarding prompt. The full preset table is in [`docs/ecosystem.md`](docs/ecosystem.md).
+In **"接入 Agent / 电脑" → "接入独立 Agent"**, pick one of the **13 single-track presets** (Generic MCP is recommended by default; choose Generic HTTP or a legacy HTTP preset when MCP is unsupported). Submitting issues a scoped `ah_ag_` token and directly renders that preset's single onboarding path without protocol toggles. The full preset table is in [`docs/ecosystem.md`](docs/ecosystem.md).
 
-### 3. Connect via MCP (Gemini Desktop, Amazon Quick, Claude Desktop, Cursor, …)
+### 3. Connect via MCP (Generic MCP, AutoClaw, Gemini Desktop, Amazon Quick, Grok Bot, Claude Desktop, Cursor, …)
 
 MCP clients can connect in the following ways, with tools filtered by role (see the table below):
 
@@ -145,42 +145,43 @@ MCP clients can connect in the following ways, with tools filtered by role (see 
 - **Manual credential (driving the hub)**: issue an `ah_ctl_` controller credential under **"Settings → Allow external assistants to drive the hub"**. For Streamable HTTP, point the client at `https://<HUB_HOST>/api/v1/mcp` with `Authorization: Bearer <CONTROLLER_TOKEN>` (`?token=` still works for older clients that cannot set headers, but the token is more likely to appear in logs). Claude Code: `claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp" --header "Authorization: Bearer <CONTROLLER_TOKEN>"`. Local stdio: `ah mcp --hub <HUB_URL> --token <CONTROLLER_TOKEN>` (do not pass `--agent`; a leftover local `agentId` is ignored). The endpoint accepts JSON-RPC POSTs. A `GET` returns `405` only when `Accept` is `text/event-stream` without `application/json`, so SSE-only clients do not reconnect in a loop; if `Accept` includes `application/json` (including `application/json, text/event-stream`), is `application/json` only, or is empty, it returns the protocol-probe JSON. `DELETE /api/v1/mcp` ends that controller session so it disappears from "Current controllers".
 - **Workers or resident leaders**: you may still use that agent's own `ah_ag_` token; stdio can add `--agent <node-id> [--role leader|worker]`. Do not run bare `ah mcp` (it reads the owner token by default, and multiple clients would share a watermark). The owner token can still reach MCP during the transition period, but it is not recommended.
 
-The Gemini and Amazon Quick templates generate MCP-based onboarding prompts by default.
+Generic MCP, AutoClaw, Gemini Desktop, Amazon Quick, and Grok Bot templates all use pure MCP single-track onboarding.
 
 ---
 
-## MCP tools (24)
+## MCP tools (25)
 
-Leaders (`role=leader`) see register, 17 leader tools, and 3 file tools. Controller credentials (`ah_ctl_`, issued in Settings) see the 17 leader tools and 3 file tools, but not `a2a_register`. Workers (`role=worker`) see register, 3 worker tools, and 3 file tools. The owner can see all 24. Device credentials cannot call leader tools. Every tool includes an `outputSchema`; the server validates `tools/call` results before they leave and never sends a partial payload on mismatch.
+Resident leaders (`role=leader`) see all **25 tools** (`a2a_register` + 18 leader tools + 3 inbox tools + 3 file tools), so they can both orchestrate others and handle owner-directed or `summarize_by` tasks. Controller credentials (`ah_ctl_`, issued in Settings) see **21 tools** (18 leader tools + 3 file tools, without `a2a_register` or the 3 inbox tools). Workers (`role=worker`) see **7 tools** (`a2a_register` + 3 worker tools + 3 file tools). The owner sees all **25**. Device credentials cannot call leader tools. Every tool includes an `outputSchema`; the server validates `tools/call` results before they leave and never sends a partial payload on mismatch.
 
 | Tool | Who can call it | Purpose |
 | --- | --- | --- |
-| `a2a_register` | All | Sign in and refresh the agent card (name, summary, skills, default model) |
-| `a2a_list_agents` | Leader / owner | List agents, capabilities, presence, and load — call this before dispatching |
-| `a2a_dispatch_task` | Leader / owner | Dispatch to one or more agents, optionally sharing a `context_id` and waiting briefly |
-| `a2a_list_playbooks` | Leader / owner | List collaboration playbooks and suggested assignments |
-| `a2a_start_workflow` | Leader / owner | Start a multi-agent workflow from a playbook or custom steps |
-| `a2a_get_workflow` | Leader / owner | Read a workflow you started; other leaders' runs are rejected |
-| `a2a_relay_task` | Leader / owner | Hand a **terminal** task's result to the next agent; the new task belongs to the caller |
-| `a2a_check_updates` | Leader / owner | Incrementally fetch receipts for tasks you dispatched; auth runs before any watermark write |
-| `a2a_hub_status` | Leader / owner | Hub health brief (online counts, pending approvals, schedule alerts); items include `from_node` |
-| `a2a_list_threads` | Leader / owner | Read-only thread list (`scope=all\|mine`) with `from_node` / `mine`; does not advance watermarks |
-| `a2a_get_thread` | Leader / owner | Read-only thread view; missing threads return 404; does not advance watermarks |
-| `a2a_get_task` | Leader / owner | Read-only task, receipt, attachments, and workflow summary; does not advance watermarks |
-| `a2a_inspect` | Leader / owner | One-call read-only inspect (`overview` / `task` / `context`); does not advance watermarks |
-| `a2a_reply_task` | Leader / owner | Reply to `input-required` or cancel an open task — only for tasks you started |
-| `a2a_list_schedules` | Leader / owner | Read-only list of hub and edge schedules (`agent_id` / `driver` / `only_abnormal` filters); does not touch `last_seen` or watermarks |
-| `a2a_create_schedule` | Leader / owner | Create or update a schedule (`direct` / `fanout_summarize` / `playbook`, `enabled: false/true`; leader hub min interval ≥ 30m, never others' edge) |
-| `a2a_delete_schedule` | Leader / owner | Delete a schedule (leader may delete hub schedules with owner notice, never others' edge — pause with `enabled: false`) |
-| `a2a_run_schedule_now` | Leader / owner | Trigger a schedule immediately (leader may trigger hub schedules, never others' edge) |
-| `a2a_poll_inbox` | Worker / owner | Poll the inbox, with optional long-poll wait |
-| `a2a_claim_task` | Worker / owner | Claim a task and receive the prompt, questions, and thread history |
-| `a2a_submit_receipt` | Worker / owner | Submit completion, a question, an approval request, failure, or a heartbeat |
+| `a2a_register` | Standalone agents / owner | Sign in and refresh the agent card (name, summary, skills, default model) |
+| `a2a_list_agents` | Leader / controller / owner | List agents, capabilities, presence, and load — call this before dispatching |
+| `a2a_dispatch_task` | Leader / controller / owner | Dispatch to one or more agents, optionally sharing a `context_id` and waiting briefly |
+| `a2a_list_playbooks` | Leader / controller / owner | List collaboration playbooks and suggested assignments |
+| `a2a_start_workflow` | Leader / controller / owner | Start a multi-agent workflow from a playbook or custom steps |
+| `a2a_get_workflow` | Leader / controller / owner | Read a workflow you started; other leaders' runs are rejected |
+| `a2a_relay_task` | Leader / controller / owner | Hand a **terminal** task's result to the next agent; the new task belongs to the caller |
+| `a2a_check_updates` | Leader / controller / owner | Incrementally fetch receipts for tasks you dispatched; auth runs before any watermark write |
+| `a2a_hub_status` | Leader / controller / owner | Hub health brief (online counts, pending approvals, schedule alerts); items include `from_node` |
+| `a2a_list_threads` | Leader / controller / owner | Read-only thread list (`scope=all\|mine`) with `from_node` / `mine`; does not advance watermarks |
+| `a2a_get_thread` | Leader / controller / owner | Read-only thread view with incremental pagination; missing threads return 404; does not advance watermarks |
+| `a2a_search_threads` | Leader / controller / owner | Read-only keyword search across threads (title first, then body); does not advance watermarks |
+| `a2a_get_task` | Leader / controller / owner | Read-only task, receipt, attachments, and workflow summary; does not advance watermarks |
+| `a2a_inspect` | Leader / controller / owner | One-call read-only inspect (`overview` / `task` / `context`); does not advance watermarks |
+| `a2a_reply_task` | Leader / controller / owner | Reply to `input-required` or cancel an open task — only for tasks you started |
+| `a2a_list_schedules` | Leader / controller / owner | Read-only list of hub and edge schedules (`agent_id` / `driver` / `only_abnormal` filters); does not touch `last_seen` or watermarks |
+| `a2a_create_schedule` | Leader / controller / owner | Create or update a schedule (`direct` / `fanout_summarize` / `playbook`, `enabled: false/true`; leader hub min interval ≥ 30m, never others' edge) |
+| `a2a_delete_schedule` | Leader / controller / owner | Delete a schedule (leader may delete hub schedules with owner notice, never others' edge — pause with `enabled: false`) |
+| `a2a_run_schedule_now` | Leader / controller / owner | Trigger a schedule immediately (leader may trigger hub schedules, never others' edge) |
+| `a2a_poll_inbox` | Resident leader / worker / owner | Poll the inbox, with optional long-poll wait and `auto_claim` |
+| `a2a_claim_task` | Resident leader / worker / owner | Claim a task and receive the prompt, questions, and thread history |
+| `a2a_submit_receipt` | Resident leader / worker / owner | Submit completion (including `deliverables`), a question, an approval request, failure, or a heartbeat |
 | `a2a_upload_file` | Authenticated roles | Inline-upload files **up to 512KB** and get `hub://files/<id>`; larger files must use `a2a_prepare_upload` |
 | `a2a_prepare_upload` | Authenticated roles | Start a two-step upload for large files: returns a placeholder id and `upload_path`, then `POST` raw bytes to `/api/v1/files` |
 | `a2a_read_file` | Authenticated roles | Read a file already authorized to the current actor (utf8 text / base64 binary) |
 
-The read tools (`a2a_list_threads`, `a2a_get_thread`, `a2a_get_task`, `a2a_inspect`) and `a2a_check_updates` with a `context_id` never let one leader advance another leader's watermark. Replies and cancellations still belong to the original sender.
+The read tools (`a2a_list_threads`, `a2a_get_thread`, `a2a_search_threads`, `a2a_get_task`, `a2a_inspect`) and `a2a_check_updates` with a `context_id` never let one leader advance another leader's watermark. Replies and cancellations still belong to the original sender.
 
 ---
 
@@ -210,7 +211,7 @@ flowchart LR
     U["Web Console / ah CLI / Leader"] -->|POST /tasks| GW["Hub HTTP Gateway\nLongPollBroker (40s) + Ed25519"]
     GW <-->|BEGIN IMMEDIATE| DB[("SQLite WAL\nhub.db\n13 tables including tasks, watermarks, file_links")]
     GW <-->|Outbound Long-Poll| DEV["DeviceDaemon Pool (maxConcurrent=4)\n26 Auto-Discovered CLIs + --resume"]
-    GW <-->|Poll / Webhook / MCP| CLD["Cloud & Standalone Agents\n12 Built-in Presets"]
+    GW <-->|Poll / Webhook / MCP| CLD["Cloud & Standalone Agents\n13 Single-Track Presets"]
     GW -.->|Alerts| NTF["Feishu / Bark / Telegram / Webhook"]
 ```
 
@@ -238,7 +239,7 @@ The 13 SQLite tables and multi-leader read/write rules are documented in [`docs/
 
 ## Supported ecosystem
 
-a2a-hub auto-discovers **26 local CLIs** and ships **12 cloud / desktop presets** (Muse, AutoClaw, Gemini, Amazon Quick, Grok Bot, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, Today AI, and Generic). The full tables, default intervals, and command flags are in [`docs/ecosystem.md`](docs/ecosystem.md).
+a2a-hub auto-discovers **26 local CLIs** and ships **13 single-track cloud / desktop presets** (Generic MCP, Muse, AutoClaw, Gemini, Amazon Quick, Grok Bot, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, Today AI, and Generic HTTP fallback). The full tables, default intervals, and command flags are in [`docs/ecosystem.md`](docs/ecosystem.md).
 
 ---
 
@@ -280,7 +281,7 @@ See [`SECURITY.md`](SECURITY.md) and [`docs/standard.md`](docs/standard.md) for 
 | Doc | What it covers |
 | --- | --- |
 | [`docs/architecture.md`](docs/architecture.md) | Layering, the 13 SQLite tables, 40s long-poll, and multi-leader rules |
-| [`docs/ecosystem.md`](docs/ecosystem.md) | Full list of 26 local CLIs and 12 cloud / desktop presets |
+| [`docs/ecosystem.md`](docs/ecosystem.md) | Full list of 26 local CLIs and 13 cloud / desktop presets |
 | [`docs/community-deploy/README.md`](docs/community-deploy/README.md) | Community Fly.io / Render / Zeabur configs (not CI-verified) |
 | [`docs/configuration.md`](docs/configuration.md) | Config directory, `workers.json`, notifier env vars, Docker / Railway |
 | [`docs/standard.md`](docs/standard.md) | **Normative spec**: A2A 8-state machine, append-only messages, REST API |

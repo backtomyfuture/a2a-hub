@@ -3,6 +3,7 @@
 
 export {
   DEFAULT_AGENT_TEMPLATES,
+  resolveTemplateConnectMode,
   loadAgentTemplates,
   findTemplate,
   buildAgentMcpPrompt,

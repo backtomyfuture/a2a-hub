@@ -8,6 +8,7 @@ export const meta = {
   role: "leader",
   transport: "longpoll",
   poll_interval_min: 2,
+  connect_mode: "http",
   preferred_connect: "http",
   badge: "Leader · VM 自愈保活",
   summary_hint: "云端主调度 Agent，负责拆解目标并编排本机与云端 Worker 协同完成",

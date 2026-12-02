@@ -63,6 +63,7 @@ Content-Type: application/json
 - 他人已终态的任务可以 `a2a_relay_task` 接力，新任务的 `from_node` 是你自己，原任务和原水位不动。接力进别人的线程后，`scope=mine` 能看到这条线程，但线程级 `from_node` 仍是最早的发起方，`mine` 仍是 `false`。不要对 `mine: false` 的任务调用 `a2a_reply_task`。
 - `a2a_check_updates` 可以附带 `context_id` 同时看一条线程。这个线程不存在时返回 `thread: null`，并且不会确认或推进你自己的水位。
 - **按回执正文判结果**：跟踪每笔派单至终态（含 `completed` / `failed` / `canceled` / `rejected`），汇报前核对 `receipt.text` / `summary`，空输出或 `(执行完成，无输出文本)` 占位回执视为未验证。
+- **常驻总管自身收件箱（MCP）**：通过独立 `ah_ag_` Token 接入的常驻 `role=leader` Agent（如 AutoClaw、通用 MCP 总管）现拥有全部 25 个 MCP 工具，除跟单外还应周期调用 `a2a_poll_inbox({ auto_claim: true })` / `a2a_claim_task` / `a2a_submit_receipt` 接收并回执机主直派任务或并发扇出 `summarize_by` 指派给自己的汇总单（资源级隔离仅限自己名下任务）。通过「设置」签发的外部控制端 `ah_ctl_` 凭证仍只保留 21 个调度与文件工具，不含 `a2a_register` 与收件箱 3 工具。
 
 ## 5. 处理阻塞态
 - 若**自己派出的**子任务进入 `input-required`，可查看提问后代答恢复（可附带 `attachments`）：

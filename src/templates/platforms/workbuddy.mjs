@@ -8,6 +8,7 @@ export const meta = {
   role: "worker",
   transport: "poll",
   poll_interval_min: 30,
+  connect_mode: "http",
   preferred_connect: "http",
   badge: "Worker · 30分新沙箱",
   summary_hint: "负责办公日程、会议纪要整理与团队消息触达的助手",

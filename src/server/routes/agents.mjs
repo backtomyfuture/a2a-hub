@@ -7,6 +7,7 @@ import {
   buildAgentOnboardingPrompt,
   findTemplate,
   loadAgentTemplates,
+  resolveTemplateConnectMode,
 } from "../../core/templates.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
@@ -17,6 +18,27 @@ import {
   sendError,
   sendJson,
 } from "./helpers.mjs";
+
+function buildOnboardingResponseFields({ hubUrl, agent, token, template }) {
+  const connect_mode = resolveTemplateConnectMode(template);
+  const onboarding_prompt = buildAgentOnboardingPrompt({
+    hubUrl,
+    agent,
+    token,
+    template,
+    mode: connect_mode,
+  });
+  const mcp_onboarding =
+    connect_mode === "mcp"
+      ? buildAgentMcpOnboarding({
+          hubUrl,
+          agent,
+          token,
+          template,
+        })
+      : null;
+  return { connect_mode, onboarding_prompt, mcp_onboarding };
+}
 
 export async function handleAgentRoutes(ctx) {
   const {
@@ -47,7 +69,7 @@ export async function handleAgentRoutes(ctx) {
     const body = await readJsonBody(req);
     const name = String(body.name || body.id || "").trim();
     if (!name) return sendError(res, 400, "请填写 Agent 名称 name", "missing_name");
-    const platform = String(body.platform || "generic-poll").trim();
+    const platform = String(body.platform || "generic").trim();
     const tpl = findTemplate(configDir, platform);
     const id = sanitizeSlug(body.id || name, "agent");
     if (id === "__hub__") {
@@ -96,13 +118,7 @@ export async function handleAgentRoutes(ctx) {
       issueToken: true,
     });
 
-    const onboarding_prompt = buildAgentOnboardingPrompt({
-      hubUrl: getHubUrl(),
-      agent,
-      token,
-      template: tpl,
-    });
-    const mcp_onboarding = buildAgentMcpOnboarding({
+    const onboardingFields = buildOnboardingResponseFields({
       hubUrl: getHubUrl(),
       agent,
       token,
@@ -114,8 +130,7 @@ export async function handleAgentRoutes(ctx) {
       agent,
       token,
       hub_url: getHubUrl(),
-      onboarding_prompt,
-      mcp_onboarding,
+      ...onboardingFields,
     });
   }
 
@@ -286,19 +301,13 @@ export async function handleAgentRoutes(ctx) {
     if (!rotated) return sendError(res, 404, "Agent 不存在", "not_found");
     ctx.oauthService?.clearGraceCacheForActor?.("agent", m[1]);
     const tpl = findTemplate(configDir, rotated.agent.platform);
-    const onboarding_prompt = buildAgentOnboardingPrompt({
+    const onboardingFields = buildOnboardingResponseFields({
       hubUrl: getHubUrl(),
       agent: rotated.agent,
       token: rotated.token,
       template: tpl,
     });
-    const mcp_onboarding = buildAgentMcpOnboarding({
-      hubUrl: getHubUrl(),
-      agent: rotated.agent,
-      token: rotated.token,
-      template: tpl,
-    });
-    return sendJson(res, 200, { ok: true, ...rotated, onboarding_prompt, mcp_onboarding });
+    return sendJson(res, 200, { ok: true, ...rotated, ...onboardingFields });
   }
 
   m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/onboarding$/.exec(pathname);
@@ -308,19 +317,13 @@ export async function handleAgentRoutes(ctx) {
     if (!ag) return sendError(res, 404, "Agent 不存在", "not_found");
     const tpl = findTemplate(configDir, ag.platform);
     const placeholderTok = `<使用已有 Token(${ag.token_prefix})；若遗忘请点击「重新生成 Token」>`;
-    const onboarding_prompt = buildAgentOnboardingPrompt({
+    const onboardingFields = buildOnboardingResponseFields({
       hubUrl: getHubUrl(),
       agent: ag,
       token: placeholderTok,
       template: tpl,
     });
-    const mcp_onboarding = buildAgentMcpOnboarding({
-      hubUrl: getHubUrl(),
-      agent: ag,
-      token: placeholderTok,
-      template: tpl,
-    });
-    return sendJson(res, 200, { ok: true, agent: ag, onboarding_prompt, mcp_onboarding });
+    return sendJson(res, 200, { ok: true, agent: ag, ...onboardingFields });
   }
 
   m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/webhook-test$/.exec(pathname);

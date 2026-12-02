@@ -230,23 +230,26 @@ test("Web Console DOM Safety: 非 document 对象禁止调用 getElementById", (
   }
 });
 
-test("Web Console UI & Templates: 精简平台模板、增量合并与专属接入提示词", () => {
+test("Web Console UI & Templates: 13 套单轨平台模板、增量合并与专属接入提示词", () => {
   assert.equal(DEFAULT_AGENT_TEMPLATES[0].id, "generic");
+  assert.equal(DEFAULT_AGENT_TEMPLATES[DEFAULT_AGENT_TEMPLATES.length - 1].id, "generic-http");
   assert.equal(
-    DEFAULT_AGENT_TEMPLATES.some((t) => t.id.startsWith("generic-")),
+    DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic-poll" || t.id === "generic-longpoll" || t.id === "generic-webhook"),
     false,
     "不应再把 poll/longpoll/webhook 拆成冗余通用模板"
   );
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "muse" && t.role === "leader"));
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "autoclaw" && t.role === "leader" && t.preferred_connect === "http"));
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "gemini" && t.name.includes("桌面端") && t.preferred_connect === "mcp" && t.poll_interval_min === 60));
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "amazon-quick" && t.preferred_connect === "mcp" && t.poll_interval_min === 15));
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "grok-bot" && t.transport === "webhook"));
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "today" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 15 && t.preferred_connect === "http"));
-  for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "today"]) {
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic" && t.connect_mode === "mcp" && t.preferred_connect === "mcp"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "muse" && t.role === "leader" && t.connect_mode === "http"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "autoclaw" && t.role === "leader" && t.connect_mode === "mcp" && t.preferred_connect === "mcp"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "gemini" && t.name.includes("桌面端") && t.connect_mode === "mcp" && t.preferred_connect === "mcp" && t.poll_interval_min === 60));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "amazon-quick" && t.connect_mode === "mcp" && t.preferred_connect === "mcp" && t.poll_interval_min === 15));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "grok-bot" && t.transport === "webhook" && t.connect_mode === "mcp" && t.preferred_connect === "mcp"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "today" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 15 && t.connect_mode === "http"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic-http" && t.role === "worker" && t.connect_mode === "http" && t.preferred_connect === "http"));
+  for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "today", "generic-http"]) {
     assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === id), `DEFAULT_AGENT_TEMPLATES 缺少 ${id}`);
   }
-  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 12, "应包含 12 套保留模板");
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 13, "应包含 13 套单轨模板");
   for (const removedId of [
     "coze",
     "dify",
@@ -263,14 +266,14 @@ test("Web Console UI & Templates: 精简平台模板、增量合并与专属接�
     assert.equal(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === removedId), false, `DEFAULT_AGENT_TEMPLATES 不应包含已移除的 ${removedId}`);
   }
 
-  // 验证已有旧版 agent_templates.json 时会无损增量追加新增内置模板、过滤已移除模板，并把 generic/muse 修正为 http 优先
+  // 验证已有旧版 agent_templates.json 时会无损增量追加新增内置模板、过滤已移除模板，并刷新单轨 connect_mode / preferred_connect
   const tplDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-tpl-"));
   try {
     fs.writeFileSync(
       path.join(tplDir, "agent_templates.json"),
       JSON.stringify([
         { id: "custom-org", name: "Custom Org", role: "worker", transport: "poll", poll_interval_min: 5 },
-        { id: "generic", name: "自定义通用", role: "worker", transport: "poll", poll_interval_min: 5, preferred_connect: "mcp" },
+        { id: "generic", name: "自定义通用", role: "worker", transport: "poll", poll_interval_min: 5, preferred_connect: "http" },
         { id: "muse", name: "Muse Custom", role: "leader", transport: "longpoll", poll_interval_min: 2, preferred_connect: "mcp" },
         { id: "gemini", name: "Gemini（桌面端）", role: "worker", transport: "longpoll", poll_interval_min: 5, preferred_connect: "mcp" },
         { id: "openclaw", name: "OpenClaw", role: "leader", transport: "longpoll", poll_interval_min: 2 },
@@ -280,14 +283,18 @@ test("Web Console UI & Templates: 精简平台模板、增量合并与专属接�
     );
     const mergedTpls = loadAgentTemplates(tplDir);
     assert.equal(mergedTpls[0].id, "custom-org");
+    assert.equal(mergedTpls[0].connect_mode, "http");
     assert.equal(mergedTpls[0].preferred_connect, "http");
-    assert.equal(mergedTpls.find((t) => t.id === "generic")?.preferred_connect, "http");
+    assert.equal(mergedTpls.find((t) => t.id === "generic")?.connect_mode, "mcp");
+    assert.equal(mergedTpls.find((t) => t.id === "generic")?.preferred_connect, "mcp");
+    assert.equal(mergedTpls.find((t) => t.id === "muse")?.connect_mode, "http");
     assert.equal(mergedTpls.find((t) => t.id === "muse")?.preferred_connect, "http");
     assert.equal(mergedTpls.find((t) => t.id === "muse")?.name, "Muse Custom");
-    assert.ok(mergedTpls.some((t) => t.id === "autoclaw" && t.preferred_connect === "http"));
-    assert.ok(mergedTpls.some((t) => t.id === "gemini" && t.preferred_connect === "mcp" && t.transport === "poll" && t.poll_interval_min === 60));
-    assert.ok(mergedTpls.some((t) => t.id === "amazon-quick" && t.preferred_connect === "mcp" && t.poll_interval_min === 15));
-    assert.ok(mergedTpls.some((t) => t.id === "today" && t.preferred_connect === "http" && t.transport === "poll" && t.poll_interval_min === 15));
+    assert.ok(mergedTpls.some((t) => t.id === "autoclaw" && t.connect_mode === "mcp" && t.preferred_connect === "mcp"));
+    assert.ok(mergedTpls.some((t) => t.id === "gemini" && t.connect_mode === "mcp" && t.preferred_connect === "mcp" && t.transport === "poll" && t.poll_interval_min === 60));
+    assert.ok(mergedTpls.some((t) => t.id === "amazon-quick" && t.connect_mode === "mcp" && t.preferred_connect === "mcp" && t.poll_interval_min === 15));
+    assert.ok(mergedTpls.some((t) => t.id === "today" && t.connect_mode === "http" && t.transport === "poll" && t.poll_interval_min === 15));
+    assert.ok(mergedTpls.some((t) => t.id === "generic-http" && t.connect_mode === "http"));
     assert.equal(mergedTpls.some((t) => t.id === "openclaw"), false);
     assert.equal(mergedTpls.some((t) => t.id === "claude-client"), false);
     assert.equal(mergedTpls.some((t) => t.id === "coze"), false);
@@ -418,40 +425,45 @@ test("Web Console UI & Templates: 精简平台模板、增量合并与专属接�
 
   const grokTpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === "grok-bot");
   assert.equal(grokTpl.webhook_header, "Authorization");
+  assert.equal(grokTpl.connect_mode, "mcp");
   const grokPrompt = buildAgentOnboardingPrompt({
     hubUrl: "https://hub.example.test",
     agent: { id: "grok-bot", name: "Grok Bot", role: "worker", platform: "grok-bot", transport: "webhook", poll_interval_min: 30 },
     token: "ah_ag_grok_tok",
   });
-  assert.ok(grokPrompt.includes("A2A_HUB_TOKEN"));
+  assert.equal(grokPrompt.includes("ah_ag_grok_tok"), false);
+  assert.equal(grokPrompt.includes("curl "), false);
+  assert.ok(grokPrompt.includes("无需手动配置 `A2A_HUB_TOKEN`"));
   assert.ok(grokPrompt.includes("Details → Routines"));
-  assert.ok(grokPrompt.includes("不要验签"));
-  assert.ok(grokPrompt.includes("不要读 X-A2A-*"));
-  assert.ok(grokPrompt.includes("平台已回 200"));
-  assert.ok(grokPrompt.includes("timeout=0"));
-  assert.ok(grokPrompt.includes("每 30 分钟的 routine"));
+  assert.ok(grokPrompt.includes("平台已自动回 200"));
+  assert.ok(grokPrompt.includes("a2a_claim_task"));
+  assert.ok(grokPrompt.includes("返回 409"));
+  assert.ok(grokPrompt.includes("每 30 分钟触发的定时 routine"));
 
   const grokLeaderPrompt = buildAgentOnboardingPrompt({
     hubUrl: "https://hub.example.test",
     agent: { id: "grok-leader", name: "Grok Leader", role: "leader", platform: "grok-bot", transport: "webhook", poll_interval_min: 30 },
     token: "ah_ag_grok_leader_tok",
   });
-  assert.ok(grokLeaderPrompt.includes("【leader 加做】"));
-  assert.ok(grokLeaderPrompt.includes("另建一条 routine"));
+  assert.ok(grokLeaderPrompt.includes("a2a_check_updates"));
+  assert.ok(grokLeaderPrompt.includes("另建一条跟单 routine"));
+  assert.ok(grokLeaderPrompt.includes("edge_self_managed"));
 
   const autoClawPrompt = buildAgentOnboardingPrompt({
     hubUrl: "https://hub.example.test",
     agent: { id: "autoclaw", name: "AutoClaw", role: "leader", platform: "autoclaw", transport: "poll", poll_interval_min: 5 },
     token: "ah_ag_autoclaw_tok",
   });
+  assert.equal(autoClawPrompt.includes("ah_ag_autoclaw_tok"), false);
+  assert.equal(autoClawPrompt.includes("curl "), false);
+  assert.equal(autoClawPrompt.includes("ah_ctl_"), false);
   assert.ok(autoClawPrompt.includes("AutoClaw"));
   assert.ok(autoClawPrompt.includes("Cron"));
   assert.ok(autoClawPrompt.includes("每 5 分钟"));
-  assert.ok(autoClawPrompt.includes("~/.autoclaw/a2a_token"));
-  assert.ok(autoClawPrompt.includes("【首次接入】") && autoClawPrompt.includes("【每次运行】"));
-  assert.ok(autoClawPrompt.includes("【跟单与派单】"));
-  assert.ok(autoClawPrompt.includes("/updates?new=1"));
-  assert.ok(autoClawPrompt.includes("401/403") && autoClawPrompt.includes("404/409/422"));
+  assert.ok(autoClawPrompt.includes("a2a_poll_inbox"));
+  assert.ok(autoClawPrompt.includes("a2a_check_updates"));
+  assert.ok(autoClawPrompt.includes("a2a_list_schedules"));
+  assert.ok(autoClawPrompt.includes("edge_self_managed"));
 
   for (const pid of ["lingguang"]) {
     const p = buildAgentOnboardingPrompt({
@@ -467,10 +479,21 @@ test("Web Console UI & Templates: 精简平台模板、增量合并与专属接�
     assert.ok(!p.includes('state = "submitted"'));
   }
 
-  // generic 三模式与自定义 prompt 占位符替换
+  // generic 单轨走 MCP；generic-http 支撑 HTTP 三模式；自定义 prompt 占位符替换保持兼容
+  const genericMcp = buildAgentOnboardingPrompt({
+    hubUrl: "https://hub.example.test",
+    agent: { id: "gen-mcp", name: "O'Connor", role: "worker", platform: "generic", transport: "poll", poll_interval_min: 7 },
+    token: "ah_ag_gen_tok",
+  });
+  assert.equal(genericMcp.includes("ah_ag_gen_tok"), false);
+  assert.equal(genericMcp.includes("curl "), false);
+  assert.ok(genericMcp.includes("每 7 分钟"));
+  assert.ok(genericMcp.includes("a2a_register"));
+  assert.ok(genericMcp.includes("a2a_poll_inbox"));
+
   const genericPoll = buildAgentOnboardingPrompt({
     hubUrl: "https://hub.example.test",
-    agent: { id: "gen-poll", name: "O'Connor", role: "worker", platform: "generic", transport: "poll", poll_interval_min: 7 },
+    agent: { id: "gen-poll", name: "O'Connor", role: "worker", platform: "generic-http", transport: "poll", poll_interval_min: 7 },
     token: "ah_ag_gen_tok",
   });
   assert.ok(genericPoll.includes("每 7 分钟"));
@@ -480,7 +503,7 @@ test("Web Console UI & Templates: 精简平台模板、增量合并与专属接�
 
   const genericLp = buildAgentOnboardingPrompt({
     hubUrl: "https://hub.example.test",
-    agent: { id: "generic-lp", name: "generic", role: "leader", platform: "generic", transport: "longpoll", poll_interval_min: 2 },
+    agent: { id: "generic-lp", name: "generic", role: "leader", platform: "generic-http", transport: "longpoll", poll_interval_min: 2 },
     token: "ah_ag_lp_tok",
   });
   assert.ok(genericLp.includes("1 秒、3 秒、8 秒、30 秒"));
@@ -489,7 +512,7 @@ test("Web Console UI & Templates: 精简平台模板、增量合并与专属接�
 
   const genericWebhook = buildAgentOnboardingPrompt({
     hubUrl: "https://hub.example.test",
-    agent: { id: "gen-wh", name: "Custom WH", role: "worker", platform: "generic", transport: "webhook", poll_interval_min: 30 },
+    agent: { id: "gen-wh", name: "Custom WH", role: "worker", platform: "generic-http", transport: "webhook", poll_interval_min: 30 },
     token: "ah_ag_wh_tok",
   });
   assert.ok(genericWebhook.includes("HMAC-SHA256"));
@@ -1948,18 +1971,84 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   assert.ok(joinHtml.includes('data-join-plat="windows"') && joinHtml.includes("Windows PowerShell"));
 
   assert.equal(getPreferredMcpTab({ platform: "gemini" }, "gemini"), "gemini_cli");
-  const onboarding = renderAgentOnboardingSection({
-    promptText: "HTTP 接入说明",
-    mcpOnboarding: { mcp_prompt: "MCP 激活说明", http_json: "{}", preferred_connect: "http", platform: "generic" },
+  // 单轨引导 UI：彻底移除双轨切换条，OAuth 优先折叠手动配置，Config 优先直出推荐配置，Worker 不展示 data-claude-mcp-warning
+  const oauthWorkerOnboarding = renderAgentOnboardingSection({
+    promptText: "MCP 激活说明",
+    mcpOnboarding: {
+      mcp_url: "https://hub.example.test/api/v1/mcp",
+      mcp_prompt: "MCP 激活说明",
+      http_json: '{"mcpServers":{"a2a-hub":{"url":"https://hub.example.test/api/v1/mcp?token=secret"}}}',
+      connect_mode: "mcp",
+      preferred_connect: "mcp",
+      auth_style: "oauth",
+      preferred_tab: "http_json",
+      platform: "generic",
+    },
     connectMode: "mcp",
     mcpTab: "http_json",
     platform: "generic",
+    role: "worker",
   });
-  const httpIdx = onboarding.indexOf('data-onboarding-connect="http"');
-  const mcpIdx = onboarding.indexOf('data-onboarding-connect="mcp"');
-  assert.ok(httpIdx >= 0 && mcpIdx > httpIdx, "共享接入面板应将 HTTP 提示词选项卡排在 MCP 之前");
-  assert.ok(onboarding.includes("其他客户端接入方式"));
-  assert.ok(onboarding.includes("data-claude-mcp-warning"));
+  assert.equal(oauthWorkerOnboarding.includes("data-onboarding-connect="), false, "单轨 UI 不得再渲染协议切换按钮");
+  assert.ok(oauthWorkerOnboarding.includes("data-onboarding-copy-mcp-url"));
+  assert.ok(oauthWorkerOnboarding.includes("客户端不支持网页登录？展开手动配置"));
+  assert.equal(oauthWorkerOnboarding.includes("data-claude-mcp-warning"), false, "Worker 不得展示 Leader 控制端提示");
+
+  const configWorkerOnboarding = renderAgentOnboardingSection({
+    promptText: "Gemini 激活说明",
+    mcpOnboarding: {
+      mcp_url: "https://hub.example.test/api/v1/mcp",
+      mcp_prompt: "Gemini 激活说明",
+      http_json: '{"mcpServers":{"a2a-hub":{"serverUrl":"https://hub.example.test/api/v1/mcp?token=secret"}}}',
+      cli_commands: { gemini: 'gemini mcp add --transport http a2a-hub "https://hub.example.test/api/v1/mcp?token=secret"' },
+      connect_mode: "mcp",
+      preferred_connect: "mcp",
+      auth_style: "config",
+      preferred_tab: "gemini_cli",
+      platform: "gemini",
+    },
+    connectMode: "mcp",
+    mcpTab: "gemini_cli",
+    platform: "gemini",
+    role: "worker",
+  });
+  assert.equal(configWorkerOnboarding.includes("data-onboarding-connect="), false);
+  assert.ok(configWorkerOnboarding.includes("gemini mcp add --transport http"));
+  assert.ok(configWorkerOnboarding.includes("data-onboarding-copy-mcp"));
+  assert.ok(configWorkerOnboarding.includes("其他接入方式（网页登录 / npx / stdio 等）"));
+  assert.equal(configWorkerOnboarding.includes("data-claude-mcp-warning"), false);
+
+  const leaderOnboarding = renderAgentOnboardingSection({
+    promptText: "AutoClaw 激活说明",
+    mcpOnboarding: {
+      mcp_url: "https://hub.example.test/api/v1/mcp",
+      mcp_prompt: "AutoClaw 激活说明",
+      http_json: "{}",
+      connect_mode: "mcp",
+      preferred_connect: "mcp",
+      auth_style: "config",
+      preferred_tab: "http_json",
+      platform: "autoclaw",
+    },
+    connectMode: "mcp",
+    mcpTab: "http_json",
+    platform: "autoclaw",
+    role: "leader",
+  });
+  assert.ok(leaderOnboarding.includes("data-claude-mcp-warning"), "Leader 应展示控制端提醒");
+
+  const httpSingleOnboarding = renderAgentOnboardingSection({
+    promptText: "HTTP 接入说明",
+    mcpOnboarding: null,
+    connectMode: "http",
+    platform: "doubao",
+    role: "worker",
+  });
+  assert.equal(httpSingleOnboarding.includes("data-onboarding-connect="), false);
+  assert.equal(httpSingleOnboarding.includes("data-onboarding-copy-mcp"), false);
+  assert.equal(httpSingleOnboarding.includes("data-claude-mcp-warning"), false);
+  assert.ok(httpSingleOnboarding.includes("把下面整段提示词发给目标助手即可完成接入："));
+  assert.ok(httpSingleOnboarding.includes("HTTP 接入说明"));
 
   resetScheduleModalState("hub");
   setState({
@@ -2264,6 +2353,7 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
       id: "ag_cloud_1",
       name: "云端写作助手",
       kind: "cloud",
+      platform: "generic",
       role: "worker",
       transport: "poll",
       enabled: true,
@@ -2272,6 +2362,18 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
       oauth_grants: [
         { id: "gr_1", client_id: "cli_cursor", client_name: "Cursor MCP", created_at: now - 60_000, last_used_at: now - 5000 },
       ],
+    };
+    const httpAgent = {
+      id: "ag_doubao_1",
+      name: "豆包助手",
+      kind: "cloud",
+      platform: "doubao",
+      role: "worker",
+      transport: "poll",
+      enabled: true,
+      online: true,
+      token_prefix: "ah_ag_5678",
+      oauth_grants: [],
     };
     const workerAgent = {
       id: "mac--claude",
@@ -2286,7 +2388,11 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
 
     setState({
       selectedAgentId: standaloneAgent.id,
-      state: { ...store.state, agents: [standaloneAgent, workerAgent] },
+      templates: [
+        { id: "generic", connect_mode: "mcp" },
+        { id: "doubao", connect_mode: "http" },
+      ],
+      state: { ...store.state, agents: [standaloneAgent, httpAgent, workerAgent] },
     });
 
     const revokeCalls = [];
@@ -2308,14 +2414,19 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
     assert.deepEqual(revokeCalls, [{ agentId: "ag_cloud_1", grantId: "gr_1" }]);
     assert.equal(refreshCalls, 1);
 
-    // 无活跃授权时展示轻提示
+    // MCP 模板无活跃授权时展示轻提示；纯 HTTP 模板且无 OAuth 记录时隐藏整个空 OAuth 区块
     setState({
       selectedAgentId: standaloneAgent.id,
-      state: { ...store.state, agents: [{ ...standaloneAgent, oauth_grants: [] }, workerAgent] },
+      state: { ...store.state, agents: [{ ...standaloneAgent, oauth_grants: [] }, httpAgent, workerAgent] },
     });
     renderAgentDrawer(drawerRoot, async () => {});
     assert.ok(drawerRoot.innerHTML.includes("暂无通过 OAuth 授权的连接"));
     assert.equal(drawerRoot.innerHTML.includes("data-revoke-agent-oauth"), false);
+
+    setState({ selectedAgentId: httpAgent.id });
+    renderAgentDrawer(drawerRoot, async () => {});
+    assert.equal(drawerRoot.innerHTML.includes("已授权的 MCP 连接"), false, "纯 HTTP 模板无 OAuth 授权时应隐藏空 OAuth 区块");
+    assert.equal(drawerRoot.innerHTML.includes("暂无通过 OAuth 授权的连接"), false);
 
     // device-worker 不展示 OAuth 区块
     setState({ selectedAgentId: workerAgent.id });
@@ -2384,7 +2495,7 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
     renderSettingsDrawer(settingsRoot);
     assert.ok(settingsRoot.innerHTML.includes("当前未设置登录口令"));
   } finally {
-    setState({ showSettingsDrawer: false, selectedAgentId: null, threadSearch: "" });
+    setState({ showSettingsDrawer: false, selectedAgentId: null, threadSearch: "", templates: [] });
     resetSettingsCache();
     globalThis.document = origDoc;
     globalThis.confirm = origConfirm;
@@ -2393,13 +2504,15 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
     api.listControllers = origListControllers;
   }
 
-  // 4) renderAgentOnboardingSection：MCP 模式下展示无密钥干净 mcp_url 与复制按钮
+  // 4) renderAgentOnboardingSection：MCP 模式下主视图仅展示无密钥干净 mcp_url，手动配置折叠在 details 中
   const cleanMcpOnboarding = {
     mcp_url: "https://hub.example.test/api/v1/mcp",
     mcp_url_with_token: "https://hub.example.test/api/v1/mcp?token=secret_ag_tok",
     mcp_prompt: "MCP 激活说明",
     http_json: JSON.stringify({ mcpServers: { "a2a-hub": { url: "https://hub.example.test/api/v1/mcp?token=secret_ag_tok" } } }),
+    connect_mode: "mcp",
     preferred_connect: "mcp",
+    auth_style: "oauth",
     platform: "generic",
   };
   const mcpHtml = renderAgentOnboardingSection({
@@ -2408,9 +2521,10 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
     connectMode: "mcp",
     mcpTab: "http_json",
     platform: "generic",
+    role: "worker",
   });
   assert.ok(mcpHtml.includes('data-onboarding-copy-mcp-url'), "MCP 模式下应渲染复制干净地址按钮");
-  const oauthTipBlock = sliceBetween(mcpHtml, "推荐：支持登录授权（OAuth）的客户端直接填此地址", "步骤 1：在客户端添加 MCP 服务");
+  const oauthTipBlock = sliceBetween(mcpHtml, "步骤 1：连接 a2a-hub MCP 服务", "客户端不支持网页登录？展开手动配置");
   assert.ok(oauthTipBlock.includes("https://hub.example.test/api/v1/mcp"), "OAuth 引导区块应展示干净 MCP 地址");
   assert.equal(oauthTipBlock.includes("secret_ag_tok"), false, "OAuth 引导区块不得携带 ?token= 密钥");
 
@@ -2429,4 +2543,110 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
     }
   );
   assert.equal(bound.activePrompt, "MCP 激活说明");
+});
+
+test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模板 mcp_onboarding 固定为 null", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-agent-single-track-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "single_track_owner" },
+    withDeviceDaemon: false,
+  });
+  try {
+    const authHeaders = {
+      Authorization: "Bearer single_track_owner",
+      "Content-Type": "application/json",
+    };
+
+    // 1) MCP 模板 (grok-bot)：create / onboarding / rotate-token 全部返回 connect_mode=mcp 与脱敏激活提示词
+    const createMcpResp = await fetch(`${rt.url}/api/v1/agents`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ id: "grok-1", platform: "grok-bot", name: "Grok 1" }),
+    });
+    const createMcp = await createMcpResp.json();
+    assert.equal(createMcpResp.status, 201);
+    assert.equal(createMcp.connect_mode, "mcp");
+    assert.ok(createMcp.mcp_onboarding);
+    assert.equal(createMcp.onboarding_prompt, createMcp.mcp_onboarding.mcp_prompt);
+    assert.equal(createMcp.onboarding_prompt.includes(createMcp.token), false);
+
+    const getMcpResp = await fetch(`${rt.url}/api/v1/agents/grok-1/onboarding`, { headers: authHeaders });
+    const getMcp = await getMcpResp.json();
+    assert.equal(getMcp.connect_mode, "mcp");
+    assert.ok(getMcp.mcp_onboarding);
+    assert.equal(getMcp.onboarding_prompt, getMcp.mcp_onboarding.mcp_prompt);
+
+    const rotMcpResp = await fetch(`${rt.url}/api/v1/agents/grok-1/rotate-token`, {
+      method: "POST",
+      headers: authHeaders,
+      body: "{}",
+    });
+    const rotMcp = await rotMcpResp.json();
+    assert.equal(rotMcp.connect_mode, "mcp");
+    assert.ok(rotMcp.mcp_onboarding);
+    assert.equal(rotMcp.onboarding_prompt.includes(rotMcp.token), false);
+
+    // 2) HTTP 模板 (doubao)：create / onboarding / rotate-token 全部返回 connect_mode=http 且 mcp_onboarding=null
+    const createHttpResp = await fetch(`${rt.url}/api/v1/agents`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ id: "doubao-1", platform: "doubao", name: "豆包 1" }),
+    });
+    const createHttp = await createHttpResp.json();
+    assert.equal(createHttpResp.status, 201);
+    assert.equal(createHttp.connect_mode, "http");
+    assert.equal(createHttp.mcp_onboarding, null);
+    assert.ok(createHttp.onboarding_prompt.includes(createHttp.token));
+
+    const getHttpResp = await fetch(`${rt.url}/api/v1/agents/doubao-1/onboarding`, { headers: authHeaders });
+    const getHttp = await getHttpResp.json();
+    assert.equal(getHttp.connect_mode, "http");
+    assert.equal(getHttp.mcp_onboarding, null);
+
+    const rotHttpResp = await fetch(`${rt.url}/api/v1/agents/doubao-1/rotate-token`, {
+      method: "POST",
+      headers: authHeaders,
+      body: "{}",
+    });
+    const rotHttp = await rotHttpResp.json();
+    assert.equal(rotHttp.connect_mode, "http");
+    assert.equal(rotHttp.mcp_onboarding, null);
+    assert.ok(rotHttp.onboarding_prompt.includes(rotHttp.token));
+
+    // 3) 历史老平台 ID（如 generic-poll）的存量 Agent 查 onboarding 仍安全走 HTTP 单轨，不会静默翻成 MCP
+    rt.store.createAgent({
+      id: "legacy-poll-1",
+      name: "Legacy Poll Agent",
+      role: "worker",
+      platform: "generic-poll",
+      transport: "poll",
+      poll_interval_min: 5,
+      issueToken: true,
+    });
+    const legacyOnbResp = await fetch(`${rt.url}/api/v1/agents/legacy-poll-1/onboarding`, { headers: authHeaders });
+    const legacyOnb = await legacyOnbResp.json();
+    assert.equal(legacyOnbResp.status, 200);
+    assert.equal(legacyOnb.connect_mode, "http");
+    assert.equal(legacyOnb.mcp_onboarding, null);
+    assert.ok(legacyOnb.onboarding_prompt.includes("/api/v1/agents/legacy-poll-1/check"));
+
+    // 4) Grok Bot 表单不强制 webhook_url 必填，默认 generic 折叠高级设置
+    const { renderAddModal, resetAddModalState } = await import("../src/web/components/add-modal.js");
+    const { setState } = await import("../src/web/state.js");
+    resetAddModalState("agent");
+    setState({
+      showAddModal: "agent",
+      templates: DEFAULT_AGENT_TEMPLATES,
+    });
+    const formRoot = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
+    renderAddModal(formRoot, async () => {});
+    assert.equal(formRoot.innerHTML.includes('<details class="adv-details" open>'), false, "默认 generic MCP 模板不应强制展开高级设置");
+    assert.equal(/name="webhook_url"[^>]*\brequired\b/.test(formRoot.innerHTML), false, "Webhook URL 不应设为必填，避免 Grok Bot 先后顺序死锁");
+    setState({ showAddModal: null });
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

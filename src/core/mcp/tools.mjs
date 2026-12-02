@@ -840,7 +840,7 @@ const WORKER_TOOLS = [
   {
     name: "a2a_poll_inbox",
     description:
-      "检查当前 Worker Agent 的待办收件箱（同时自动刷新在线心跳；传 auto_claim=true 时会认领首条待办）。支持 wait_sec 长轮询挂起等待新任务，空闲等待不消耗 Token，有新任务时立即唤醒返回。",
+      "检查当前 Agent 自己的待办收件箱（不可查他人，同时自动刷新在线心跳；传 auto_claim=true 时会认领首条待办）。支持 wait_sec 长轮询挂起等待新任务，空闲等待不消耗 Token，有新任务时立即唤醒返回。",
     annotations: {
       title: "检查待办收件箱",
       readOnlyHint: false,
@@ -1032,8 +1032,13 @@ export function getMcpToolsForRole(role = "all") {
       })
       .map((entry) => entry.tool);
   }
+  if (raw === "leader") {
+    // 常驻总管（如 AutoClaw / 通用 MCP 总管）需要同时接收机主直派与 summarize_by 汇总单，
+    // 因此开放全部 25 个工具（含 a2a_register、3 个收件箱工具及全部 Leader 与文件工具）。
+    return MCP_TOOL_REGISTRY.map((entry) => entry.tool);
+  }
   // 未知角色（如历史数据里的 executor / assistant）按 "all" 兜底，与拆分前行为一致。
-  const r = raw === "leader" || raw === "worker" || raw === "all" ? raw : "all";
+  const r = raw === "worker" || raw === "all" ? raw : "all";
   return MCP_TOOL_REGISTRY
     .filter((entry) => r === "all" || entry.access === "any" || entry.access === r)
     .map((entry) => entry.tool);
@@ -1044,13 +1049,16 @@ export function findMcpToolEntry(toolName) {
 }
 
 // 与拆分前 executeMcpTool 入口判定完全等价：
-// device 调用总管工具或未知工具 -> forbidden；已知但当前角色不可见 -> leader_required。
+// device 调用总管工具 -> forbidden；controller 调用注册或收件箱工具 -> forbidden；已知但当前角色不可见 -> leader_required。
 export function assertMcpToolAccess(toolName, ctx, makeToolError) {
   const entry = findMcpToolEntry(toolName);
   const visibleNames = new Set(getMcpToolsForRole(ctx.role).map((t) => t.name));
   const deviceCanCall = Boolean(entry) && entry.access !== "leader";
   if (ctx.actorKind === "device" && !deviceCanCall) {
     throw makeToolError("电脑宿主凭据不可调用总管协作或派单工具", "forbidden", 403);
+  }
+  if (ctx.actorKind === "controller" && entry && !visibleNames.has(toolName)) {
+    throw makeToolError("控制端凭证不可调用注册或收件箱工具", "forbidden", 403);
   }
   if (entry && !visibleNames.has(toolName)) {
     throw makeToolError("仅总管 Agent (Leader) 或机主可调用该 MCP 工具", "leader_required", 403);

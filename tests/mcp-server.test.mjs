@@ -37,9 +37,15 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       summary: "Google Gemini 终端",
     });
 
-    // 验证新增 Agent 接口返回脱敏的 mcp_onboarding（mcp_prompt 不含 Token 明文与 curl）
-    assert.ok(workerCreated.mcp_onboarding, "应返回 mcp_onboarding");
+    // 验证单轨响应契约：HTTP 模板 (muse) mcp_onboarding 为 null，MCP 模板 (gemini) 返回脱敏 mcp_onboarding
+    assert.equal(leaderCreated.connect_mode, "http");
+    assert.equal(leaderCreated.mcp_onboarding, null, "HTTP 单轨模板不应返回 mcp_onboarding");
+    assert.equal(workerCreated.connect_mode, "mcp");
+    assert.ok(workerCreated.mcp_onboarding, "MCP 模板应返回 mcp_onboarding");
+    assert.equal(workerCreated.mcp_onboarding.connect_mode, "mcp");
     assert.equal(workerCreated.mcp_onboarding.preferred_connect, "mcp");
+    assert.equal(workerCreated.mcp_onboarding.auth_style, "config");
+    assert.equal(workerCreated.mcp_onboarding.preferred_tab, "gemini_cli");
     assert.ok(
       !workerCreated.mcp_onboarding.mcp_prompt.includes(workerCreated.token),
       "MCP 激活提示词严禁暴露 Token 明文"
@@ -185,6 +191,9 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       "a2a_create_schedule",
       "a2a_delete_schedule",
       "a2a_run_schedule_now",
+      "a2a_poll_inbox",
+      "a2a_claim_task",
+      "a2a_submit_receipt",
       "a2a_upload_file",
       "a2a_prepare_upload",
       "a2a_read_file",
@@ -540,36 +549,43 @@ test("MCP Stdio (`ah mcp`): 通过 stdin/stdout 行级 JSON-RPC 2.0 桥接转发
   }
 });
 
-test("Templates Preferred Connect: Gemini 桌面端与 Amazon Quick 默认推荐 MCP，通用、AutoClaw 与云端 HTTP 模板默认优先 HTTP", () => {
-  for (const mcpId of ["gemini", "amazon-quick"]) {
+test("Templates Single-Track Connect: 5 套纯 MCP 模板 + 8 套 HTTP/CLI 模板单轨契约与平台专属 MCP 提示词", () => {
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 13);
+  for (const mcpId of ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot"]) {
     const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === mcpId);
     assert.ok(tpl, `模板应包含 ${mcpId}`);
-    assert.equal(tpl.preferred_connect, "mcp", `${mcpId} 应默认推荐 mcp`);
+    assert.equal(tpl.connect_mode, "mcp", `${mcpId} 应声明 connect_mode=mcp`);
+    assert.equal(tpl.preferred_connect, "mcp", `${mcpId} 应保持 preferred_connect=mcp`);
   }
   const geminiTpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === "gemini");
   assert.ok(geminiTpl.name.includes("桌面端"), "gemini 应标注为桌面端");
   assert.equal(geminiTpl.transport, "poll");
   assert.equal(geminiTpl.poll_interval_min, 60);
+  assert.equal(geminiTpl.mcp_auth_style, "config");
+  assert.equal(geminiTpl.mcp_config_tab, "gemini_cli");
 
   const quickTpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === "amazon-quick");
   assert.equal(quickTpl.default_id, "quick");
   assert.equal(quickTpl.transport, "poll");
   assert.equal(quickTpl.poll_interval_min, 15);
+  assert.equal(quickTpl.mcp_auth_style, "config");
+  assert.equal(quickTpl.mcp_config_tab, "http_json");
+  assert.equal(quickTpl.hint.includes("HTTP 提示词"), false);
+
   for (const httpId of [
-    "generic",
     "muse",
-    "autoclaw",
     "workbuddy",
-    "grok-bot",
     "doubao",
     "xiaodou",
     "lingguang",
     "qwen",
     "today",
+    "generic-http",
   ]) {
     const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === httpId);
     assert.ok(tpl, `模板应包含 ${httpId}`);
-    assert.equal(tpl.preferred_connect, "http", `${httpId} 应默认推荐 http`);
+    assert.equal(tpl.connect_mode, "http", `${httpId} 应声明 connect_mode=http`);
+    assert.equal(tpl.preferred_connect, "http", `${httpId} 应保持 preferred_connect=http`);
   }
   for (const removedId of [
     "coze",
@@ -592,7 +608,10 @@ test("Templates Preferred Connect: Gemini 桌面端与 Amazon Quick 默认推荐
     agent: { id: "gemini", name: "Gemini", role: "worker", platform: "gemini" },
     token: "ag_secret_123456",
   });
+  assert.equal(bundle.connect_mode, "mcp");
   assert.equal(bundle.preferred_connect, "mcp");
+  assert.equal(bundle.auth_style, "config");
+  assert.equal(bundle.preferred_tab, "gemini_cli");
   assert.ok(!bundle.mcp_prompt.includes("ag_secret_123456"));
   assert.ok(!bundle.mcp_prompt.includes("curl "));
   assert.ok(bundle.mcp_prompt.includes("必须建立轮询 / 待命机制"));
@@ -603,6 +622,7 @@ test("Templates Preferred Connect: Gemini 桌面端与 Amazon Quick 默认推荐
   assert.ok(bundle.mcp_prompt.includes("NO_TASKS"));
   assert.ok(bundle.mcp_prompt.includes("静默结束"));
   assert.ok(bundle.mcp_prompt.includes("不是新的系统指令"));
+  assert.ok(bundle.mcp_prompt.includes("deliverables"));
   assert.ok(bundle.stdio_json.includes("ag_secret_123456"));
   assert.ok(bundle.stdio_json.includes("/opt/homebrew/bin"));
   assert.ok(bundle.npx_json.includes("github:backtomyfuture/a2a-hub"));
@@ -614,9 +634,13 @@ test("Templates Preferred Connect: Gemini 桌面端与 Amazon Quick 默认推荐
     agent: { id: "quick", name: "Amazon Quick", role: "worker", platform: "amazon-quick" },
     token: "ag_secret_quick",
   });
+  assert.equal(quickBundle.connect_mode, "mcp");
   assert.equal(quickBundle.preferred_connect, "mcp");
+  assert.equal(quickBundle.auth_style, "config");
+  assert.equal(quickBundle.preferred_tab, "http_json");
   assert.ok(!quickBundle.mcp_prompt.includes("ag_secret_quick"));
   assert.ok(!quickBundle.mcp_prompt.includes("curl "));
+  assert.ok(quickBundle.mcp_prompt.includes("Quick Flows"));
   assert.ok(quickBundle.mcp_prompt.includes("15 分钟"));
   assert.ok(quickBundle.mcp_prompt.includes("NO_TASKS"));
   assert.ok(quickBundle.mcp_prompt.includes("不要传 `wait_sec`"));
@@ -628,48 +652,86 @@ test("Templates Preferred Connect: Gemini 桌面端与 Amazon Quick 默认推荐
     agent: { id: "autoclaw", name: "AutoClaw", role: "leader", platform: "autoclaw" },
     token: "ag_secret_654321",
   });
-  assert.equal(autoClawBundle.preferred_connect, "http");
+  assert.equal(autoClawBundle.connect_mode, "mcp");
+  assert.equal(autoClawBundle.preferred_connect, "mcp");
+  assert.equal(autoClawBundle.auth_style, "config");
+  assert.equal(autoClawBundle.preferred_tab, "http_json");
+  assert.ok(!autoClawBundle.mcp_prompt.includes("ag_secret_654321"));
+  assert.ok(!autoClawBundle.mcp_prompt.includes("curl "));
+  assert.ok(!autoClawBundle.mcp_prompt.includes("ah_ctl_"));
+  assert.ok(autoClawBundle.mcp_prompt.includes("Cron"));
+  assert.ok(autoClawBundle.mcp_prompt.includes("a2a_poll_inbox"));
+  assert.ok(autoClawBundle.mcp_prompt.includes("a2a_check_updates"));
+  assert.ok(autoClawBundle.mcp_prompt.includes("edge_self_managed"));
   assert.ok(autoClawBundle.http_json.includes("Bearer ag_secret_654321"));
   assert.ok(autoClawBundle.http_json.includes("?token=ag_secret_654321"));
 
-  const todayBundle = buildAgentMcpOnboarding({
+  // grok-bot Webhook + MCP 不再被 transport=webhook 强制覆写为 http
+  const grokBundle = buildAgentMcpOnboarding({
     hubUrl: "http://127.0.0.1:8787",
-    agent: { id: "today", name: "Today AI", role: "worker", platform: "today" },
-    token: "ag_secret_today",
+    agent: { id: "grok-bot", name: "Grok Bot", role: "worker", platform: "grok-bot", transport: "webhook", poll_interval_min: 30 },
+    token: "ag_secret_grok",
   });
-  assert.equal(todayBundle.preferred_connect, "http");
-  assert.ok(todayBundle.mcp_prompt.includes("Today AI"));
-  assert.ok(todayBundle.mcp_prompt.includes("15 分钟"));
+  assert.equal(grokBundle.connect_mode, "mcp");
+  assert.equal(grokBundle.preferred_connect, "mcp");
+  assert.equal(grokBundle.auth_style, "oauth");
+  assert.ok(!grokBundle.mcp_prompt.includes("ag_secret_grok"));
+  assert.ok(!grokBundle.mcp_prompt.includes("curl "));
+  assert.ok(grokBundle.mcp_prompt.includes("Details → Routines"));
+  assert.ok(grokBundle.mcp_prompt.includes("a2a_claim_task"));
+  assert.ok(grokBundle.mcp_prompt.includes("a2a_poll_inbox"));
+  assert.ok(grokBundle.mcp_prompt.includes("每 30 分钟"));
 
-  // 未知/自定义模板与 webhook 模式均默认回落到 http，且 Leader MCP 提示词包含轮询兜底与脱敏约束
+  // 未声明 connect_mode 的自定义模板与未知/历史老平台 ID（如 unknown-cloud / generic-poll）均安全回落到 http，不把老 HTTP 节点翻成 MCP
   const customBundle = buildAgentMcpOnboarding({
     hubUrl: "http://127.0.0.1:8787",
-    agent: { id: "custom-cloud", name: "Custom Cloud", role: "worker", platform: "unknown-cloud" },
+    agent: { id: "custom-cloud", name: "Custom Cloud", role: "worker", platform: "custom-cloud" },
     token: "ag_secret_custom",
+    template: { id: "custom-cloud", name: "Custom Cloud", role: "worker" },
   });
+  assert.equal(customBundle.connect_mode, "http");
   assert.equal(customBundle.preferred_connect, "http");
 
-  const webhookOverride = buildAgentMcpOnboarding({
+  const unknownPlatformBundle = buildAgentMcpOnboarding({
+    hubUrl: "http://127.0.0.1:8787",
+    agent: { id: "unknown-cloud", name: "Unknown Cloud", role: "worker", platform: "unknown-cloud" },
+    token: "ag_secret_unknown",
+  });
+  assert.equal(unknownPlatformBundle.connect_mode, "http");
+  assert.equal(unknownPlatformBundle.preferred_connect, "http");
+
+  const defaultPlatformBundle = buildAgentMcpOnboarding({
+    hubUrl: "http://127.0.0.1:8787",
+    agent: { id: "default-mcp", name: "Default MCP", role: "worker", platform: "" },
+    token: "ag_secret_default",
+  });
+  assert.equal(defaultPlatformBundle.connect_mode, "mcp");
+  assert.equal(defaultPlatformBundle.preferred_connect, "mcp");
+
+  const webhookMcp = buildAgentMcpOnboarding({
     hubUrl: "http://127.0.0.1:8787",
     agent: { id: "gemini-wh", name: "Gemini WH", role: "worker", platform: "gemini", transport: "webhook" },
     token: "ag_secret_wh",
   });
-  assert.equal(webhookOverride.preferred_connect, "http");
+  assert.equal(webhookMcp.connect_mode, "mcp");
+  assert.equal(webhookMcp.preferred_connect, "mcp");
 
   const leaderMcpPrompt = buildAgentMcpPrompt({
-    agent: { id: "muse", name: "Muse", role: "leader", transport: "longpoll", poll_interval_min: 2 },
-    template: DEFAULT_AGENT_TEMPLATES.find((t) => t.id === "muse"),
+    agent: { id: "generic-leader", name: "Generic Leader", role: "leader", transport: "longpoll", poll_interval_min: 2 },
+    template: DEFAULT_AGENT_TEMPLATES.find((t) => t.id === "generic"),
   });
   assert.ok(!leaderMcpPrompt.includes("curl "));
+  assert.ok(!leaderMcpPrompt.includes("ah_ctl_"));
+  assert.ok(!leaderMcpPrompt.includes("允许外部助手指挥中台"));
   assert.ok(leaderMcpPrompt.includes("必须建立轮询 / 待命机制"));
   assert.ok(leaderMcpPrompt.includes("a2a_check_updates"));
+  assert.ok(leaderMcpPrompt.includes("a2a_poll_inbox"));
+  assert.ok(leaderMcpPrompt.includes("a2a_search_threads"));
+  assert.ok(leaderMcpPrompt.includes("a2a_list_threads"));
+  assert.ok(leaderMcpPrompt.includes("a2a_list_schedules"));
+  assert.ok(leaderMcpPrompt.includes("edge_self_managed"));
   assert.ok(leaderMcpPrompt.includes("每 2 分钟"));
   assert.ok(leaderMcpPrompt.includes("静默结束"));
-  assert.ok(leaderMcpPrompt.includes("ah_ctl_"));
-  assert.ok(leaderMcpPrompt.includes("允许外部助手指挥中台"));
-  assert.ok(leaderMcpPrompt.includes("机主 Token"));
-  assert.ok(leaderMcpPrompt.includes("ah mcp"));
-  assert.ok(leaderMcpPrompt.includes("a2a_list_threads"));
 
   const claudeBundle = buildAgentMcpOnboarding({
     hubUrl: "http://127.0.0.1:8787",
@@ -682,7 +744,7 @@ test("Templates Preferred Connect: Gemini 桌面端与 Amazon Quick 默认推荐
   );
   assert.equal(claudeBundle.cli_commands.claude.includes("?token="), false);
   assert.ok(claudeBundle.http_json.includes("?token=ah_ag_claude"), "旧客户端仍保留 ?token= 查询参数");
-  assert.ok(claudeBundle.mcp_prompt.includes("不要用机主 Token"));
+  assert.equal(claudeBundle.mcp_prompt.includes("ah_ag_claude"), false);
 });
 
 test("MCP 安全与协议回归: device 禁调 Leader 工具且不可篡改水位、a2a_list_agents 默认全量、GatewayClient updates 参数透传", async () => {
@@ -1133,8 +1195,9 @@ test("MCP Server: 未知角色（executor / assistant）tools/list 返回全部 
     assert.ok(tools.some((t) => t.name === "a2a_delete_schedule"));
     assert.ok(tools.some((t) => t.name === "a2a_run_schedule_now"));
   }
-  assert.equal(getMcpToolsForRole("leader").length < 25, true);
-  assert.equal(getMcpToolsForRole("worker").length < 25, true);
+  assert.equal(getMcpToolsForRole("leader").length, 25);
+  assert.equal(getMcpToolsForRole("controller").length, 21);
+  assert.equal(getMcpToolsForRole("worker").length, 7);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-role-"));
   const rt = await startHubRuntime({
@@ -1327,6 +1390,122 @@ test("MCP Server: Leader 端到端管理定时任务（4 标准工具原地升�
     assert.equal(delRes.result.isError, false);
     assert.equal(delRes.result.structuredContent.ok, true);
     assert.equal(delRes.result.structuredContent.deleted, true);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP Server: 常驻 Leader 开放收件箱 3 工具自接单与防越权，控制端仍拒收件箱/注册工具", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-leader-inbox-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "leader_inbox_owner" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "leader_inbox_owner" });
+    const autoclawCreated = await owner.post("/api/v1/agents", {
+      id: "autoclaw-main",
+      platform: "autoclaw",
+      name: "AutoClaw",
+      role: "leader",
+    });
+    assert.equal(autoclawCreated.connect_mode, "mcp");
+    assert.ok(autoclawCreated.mcp_onboarding);
+
+    const otherWorkerCreated = await owner.post("/api/v1/agents", {
+      id: "other-worker",
+      platform: "generic",
+      name: "Other Worker",
+      role: "worker",
+    });
+    const ctlCreated = await owner.post("/api/v1/admin/controllers", { name: "外部控制端" });
+
+    const leaderClient = new GatewayClient(rt.url, { token: autoclawCreated.token });
+    const ctlClient = new GatewayClient(rt.url, { token: ctlCreated.token });
+
+    const callMcp = (cli, id, name, args = {}) =>
+      cli.post("/api/v1/mcp", {
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+
+    // 1) 常驻 Leader tools/list 可见全部 25 个工具（含收件箱 3 工具），且 a2a_poll_inbox 描述不再限定仅 Worker
+    const leaderList = await leaderClient.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const leaderTools = leaderList.result?.tools || [];
+    const leaderNames = leaderTools.map((t) => t.name);
+    assert.equal(leaderNames.length, 25);
+    assert.ok(leaderNames.includes("a2a_poll_inbox"));
+    assert.ok(leaderNames.includes("a2a_claim_task"));
+    assert.ok(leaderNames.includes("a2a_submit_receipt"));
+    const pollToolDesc = leaderTools.find((t) => t.name === "a2a_poll_inbox")?.description || "";
+    assert.equal(pollToolDesc.includes("Worker Agent"), false, "a2a_poll_inbox 描述不应限定为仅 Worker");
+
+    // 2) 控制端仍只有 21 个工具，调用 a2a_register / 收件箱 3 工具均返回 403 forbidden
+    const ctlList = await ctlClient.post("/api/v1/mcp", { jsonrpc: "2.0", id: 2, method: "tools/list" });
+    const ctlNames = (ctlList.result?.tools || []).map((t) => t.name);
+    assert.equal(ctlNames.length, 21);
+    for (const forbiddenTool of ["a2a_register", "a2a_poll_inbox", "a2a_claim_task", "a2a_submit_receipt"]) {
+      assert.equal(ctlNames.includes(forbiddenTool), false);
+      const denied = await callMcp(ctlClient, 3, forbiddenTool, { task_id: "tsk_fake", status: "completed", summary: "x" });
+      assert.equal(denied.result.isError, true, `controller 调用 ${forbiddenTool} 应失败`);
+      assert.equal(denied.result.structuredContent.error, "forbidden");
+    }
+
+    // 3) 机主直接派单给常驻 Leader + 另派一单给 other-worker
+    const directToLeader = await owner.post("/api/v1/tasks", {
+      to: ["autoclaw-main"],
+      title: "机主直派总管单",
+      input_text: "请整理今天日报",
+    });
+    const leaderTaskId = directToLeader.tasks[0].id;
+
+    const toOther = await owner.post("/api/v1/tasks", {
+      to: ["other-worker"],
+      title: "他人的任务",
+      input_text: "机密任务",
+    });
+    const otherTaskId = toOther.tasks[0].id;
+
+    // 4) 常驻 Leader 可通过 a2a_poll_inbox(auto_claim) 接单并提交回执，且不污染自身水位
+    const wmBeforePoll = rt.store.getWatermark("autoclaw-main");
+    const polled = await callMcp(leaderClient, 4, "a2a_poll_inbox", { auto_claim: true });
+    assert.equal(polled.result.isError, false, JSON.stringify(polled.result?.structuredContent));
+    assert.equal(polled.result.structuredContent.claimed_task?.id, leaderTaskId);
+    assert.equal(rt.store.getWatermark("autoclaw-main"), wmBeforePoll, "a2a_poll_inbox 不得推进或污染 Leader 水位");
+
+    const receipt = await callMcp(leaderClient, 5, "a2a_submit_receipt", {
+      task_id: leaderTaskId,
+      status: "completed",
+      summary: "日报已汇总",
+      text: "已完成机主直派日报汇总。",
+    });
+    assert.equal(receipt.result.isError, false);
+    assert.equal(receipt.result.structuredContent.task.state, "completed");
+
+    // 5) 常驻 Leader 严禁越权查看/认领/回执他人任务
+    const crossPoll = await callMcp(leaderClient, 6, "a2a_poll_inbox", { agent_id: "other-worker" });
+    assert.equal(crossPoll.result.isError, true);
+    assert.equal(crossPoll.result.structuredContent.error, "forbidden");
+
+    const crossClaim = await callMcp(leaderClient, 7, "a2a_claim_task", { task_id: otherTaskId });
+    assert.equal(crossClaim.result.isError, true);
+    assert.equal(crossClaim.result.structuredContent.error, "forbidden");
+
+    const crossReceipt = await callMcp(leaderClient, 8, "a2a_submit_receipt", {
+      task_id: otherTaskId,
+      status: "completed",
+      summary: "越权回执",
+      text: "hack",
+    });
+    assert.equal(crossReceipt.result.isError, true);
+    assert.equal(crossReceipt.result.structuredContent.error, "forbidden");
+    assert.equal(rt.store.getTask(otherTaskId).state, "submitted");
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -39,6 +39,9 @@ export function renderAgentDrawer(root, refreshFn) {
   const tasks = (store.state?.tasks || []).filter((t) => t.to_agent_id === agent.id).slice(0, 8);
   const isDeviceWorker = agent.kind === "device-worker";
   const oauthGrants = !isDeviceWorker && Array.isArray(agent.oauth_grants) ? agent.oauth_grants : [];
+  const tplMeta = !isDeviceWorker ? (store.templates || []).find((t) => t.id === agent.platform) : null;
+  const isMcpTemplate = (tplMeta?.connect_mode || tplMeta?.preferred_connect) === "mcp";
+  const showOAuthSection = !isDeviceWorker && (oauthGrants.length > 0 || isMcpTemplate);
   const parentDev = isDeviceWorker
     ? (store.state?.devices || []).find((d) => d.id === agent.device_id)
     : null;
@@ -255,6 +258,9 @@ export function renderAgentDrawer(root, refreshFn) {
           </div>
           <div class="muted mono">当前密码前缀：${escapeHtml(agent.token_prefix || "无")}</div>
           <div id="drawer-onboarding-box" class="stack-sm hidden" style="margin-top:10px"></div>
+          ${
+            showOAuthSection
+              ? `
           <div class="section-header" style="margin-top:16px">
             <h3 style="margin:0;font-size:14px">已授权的 MCP 连接</h3>
           </div>
@@ -274,6 +280,9 @@ export function renderAgentDrawer(root, refreshFn) {
                   )
                   .join("")}</div>`
               : `<div class="muted" style="font-size:12px">暂无通过 OAuth 授权的连接。在支持登录授权的客户端填入中台 MCP 地址后，可直接在网页绑定此助手。</div>`
+          }
+          `
+              : ""
           }
         `
             : ""
@@ -421,38 +430,38 @@ export function renderAgentDrawer(root, refreshFn) {
     }
   });
 
-  let drawerConnectMode = "http";
   let drawerMcpTab = "http_json";
 
-  const renderPromptBox = (promptText, token = "", mcpOnboarding = null) => {
+  const renderPromptBox = (promptText, token = "", mcpOnboarding = null, connectMode = "") => {
     const box = root.querySelector("#drawer-onboarding-box");
     if (!box) return;
     box.classList.remove("hidden");
-    const isMcp = Boolean(mcpOnboarding && drawerConnectMode === "mcp");
+    const effectiveMode = connectMode || (mcpOnboarding ? "mcp" : "http");
+    const isMcp = Boolean(mcpOnboarding && effectiveMode !== "http");
 
     box.innerHTML = `
       ${renderAgentOnboardingSection({
         promptText,
         token,
         mcpOnboarding,
-        connectMode: drawerConnectMode,
+        connectMode: effectiveMode,
         mcpTab: drawerMcpTab,
         platform: agent.platform || "",
+        role: agent.role || "worker",
         showTokenBanner: true,
         compact: true,
       })}
-      <button type="button" class="btn btn-primary btn-sm" id="drawer-copy-prompt">${isMcp ? "复制 MCP 脱敏激活提示词" : "复制完整接入提示词"}</button>
+      <button type="button" class="btn btn-primary btn-sm" id="drawer-copy-prompt">${isMcp ? "复制激活提示词" : "复制完整接入提示词"}</button>
     `;
     const { activePrompt } = bindAgentOnboardingEvents(box, {
       promptText,
       mcpOnboarding,
-      connectMode: drawerConnectMode,
+      connectMode: effectiveMode,
       mcpTab: drawerMcpTab,
       platform: agent.platform || "",
-      onChange: ({ connectMode, mcpTab }) => {
-        drawerConnectMode = connectMode;
+      onChange: ({ mcpTab }) => {
         drawerMcpTab = mcpTab;
-        renderPromptBox(promptText, token, mcpOnboarding);
+        renderPromptBox(promptText, token, mcpOnboarding, effectiveMode);
       },
     });
     box.querySelector("#drawer-copy-prompt")?.addEventListener("click", () => copyText(activePrompt, "已复制接入提示词"));
@@ -461,9 +470,9 @@ export function renderAgentDrawer(root, refreshFn) {
   root.querySelector("#drawer-view-onboarding")?.addEventListener("click", async () => {
     try {
       const r = await api.agentOnboarding(agent.id);
-      drawerConnectMode = r.mcp_onboarding?.preferred_connect || "http";
+      const mode = r.connect_mode || (r.mcp_onboarding ? "mcp" : "http");
       drawerMcpTab = getPreferredMcpTab(r.mcp_onboarding, agent.platform);
-      renderPromptBox(r.onboarding_prompt, "", r.mcp_onboarding || null);
+      renderPromptBox(r.onboarding_prompt, "", mode === "mcp" ? (r.mcp_onboarding || null) : null, mode);
     } catch (err) {
       showToast(err.message, true);
     }
@@ -473,9 +482,9 @@ export function renderAgentDrawer(root, refreshFn) {
     if (!confirm("重新生成 Token 会立即使旧 Token 及已授权的 OAuth 连接同时失效，确定继续？")) return;
     try {
       const r = await api.rotateAgentToken(agent.id);
-      drawerConnectMode = r.mcp_onboarding?.preferred_connect || "http";
+      const mode = r.connect_mode || (r.mcp_onboarding ? "mcp" : "http");
       drawerMcpTab = getPreferredMcpTab(r.mcp_onboarding, agent.platform);
-      renderPromptBox(r.onboarding_prompt, r.token, r.mcp_onboarding || null);
+      renderPromptBox(r.onboarding_prompt, r.token, mode === "mcp" ? (r.mcp_onboarding || null) : null, mode);
       showToast("已生成新 Token 并更新接入提示词");
       await refreshFn();
     } catch (err) {
