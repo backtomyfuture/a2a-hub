@@ -1001,11 +1001,20 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
     assert.equal(rt.store.getWatermark("claude-code"), wmClaude, "只读工具不得推进 Leader A 水位");
     assert.equal(rt.store.getWatermark("muse"), wmMuse, "只读工具不得推进 Leader B 水位");
 
-    for (const name of ["a2a_list_threads", "a2a_get_thread", "a2a_get_task", "a2a_inspect"]) {
-      const devCall = await callTool(device, 10, name, name === "a2a_list_threads" ? {} : { context_id: museTask.context_id, task_id: museTask.id });
+    for (const name of [
+      "a2a_list_threads",
+      "a2a_get_thread",
+      "a2a_get_task",
+      "a2a_inspect",
+      "a2a_list_schedules",
+      "a2a_create_schedule",
+      "a2a_delete_schedule",
+      "a2a_run_schedule_now",
+    ]) {
+      const devCall = await callTool(device, 10, name, name === "a2a_list_threads" ? {} : { context_id: museTask.context_id, task_id: museTask.id, schedule_id: "x" });
       assert.equal(devCall.result.isError, true, `device 不得调用 ${name}`);
       assert.equal(devCall.result.structuredContent.error, "forbidden");
-      const workerCall = await callTool(worker, 11, name, name === "a2a_list_threads" ? {} : { context_id: museTask.context_id, task_id: museTask.id });
+      const workerCall = await callTool(worker, 11, name, name === "a2a_list_threads" ? {} : { context_id: museTask.context_id, task_id: museTask.id, schedule_id: "x" });
       assert.equal(workerCall.result.isError, true, `worker 不得调用 ${name}`);
       assert.equal(workerCall.result.structuredContent.error, "leader_required");
     }
@@ -1117,6 +1126,10 @@ test("MCP Server: 未知角色（executor / assistant）tools/list 返回全部 
     assert.ok(tools.some((t) => t.name === "a2a_poll_inbox"));
     assert.ok(tools.some((t) => t.name === "a2a_inspect"));
     assert.ok(tools.some((t) => t.name === "a2a_dispatch_task"));
+    assert.ok(tools.some((t) => t.name === "a2a_list_schedules"));
+    assert.ok(tools.some((t) => t.name === "a2a_create_schedule"));
+    assert.ok(tools.some((t) => t.name === "a2a_delete_schedule"));
+    assert.ok(tools.some((t) => t.name === "a2a_run_schedule_now"));
   }
   assert.equal(getMcpToolsForRole("leader").length < 24, true);
   assert.equal(getMcpToolsForRole("worker").length < 24, true);
@@ -1158,6 +1171,160 @@ test("MCP Server: 未知角色（executor / assistant）tools/list 返回全部 
       assert.equal(poll.result?.isError, false, `${role} 调用 a2a_poll_inbox 不得被误拒: ${JSON.stringify(poll).slice(0, 400)}`);
       assert.equal(poll.result?.structuredContent?.ok, true);
     }
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP Server: Leader 端到端管理定时任务（4 标准工具原地升级）与护栏铁律", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-sch-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "mcp_sch_owner" },
+    withDeviceDaemon: false,
+  });
+  try {
+    const owner = new GatewayClient(rt.url, { token: "mcp_sch_owner" });
+    const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
+    const alphaRes = await owner.post("/api/v1/agents", { id: "alpha", name: "Alpha", role: "worker", platform: "generic" });
+    const betaRes = await owner.post("/api/v1/agents", { id: "beta", name: "Beta", role: "worker", platform: "generic" });
+    const devRes = await owner.post("/api/v1/devices", { id: "mac-a", name: "Mac A" });
+
+    const muse = new GatewayClient(rt.url, { token: museRes.token });
+    const alpha = new GatewayClient(rt.url, { token: alphaRes.token });
+    const device = new GatewayClient(rt.url, { token: devRes.token });
+
+    const callMcp = (cli, id, name, args = {}) =>
+      cli.post("/api/v1/mcp", {
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+
+    // 1) Worker 与 Device tools/list 不含这 4 个工具，调用必 403
+    for (const [cli, expectedErr] of [[alpha, "leader_required"], [device, "forbidden"]]) {
+      const listRes = await cli.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
+      const names = listRes.result.tools.map((t) => t.name);
+      for (const toolName of ["a2a_list_schedules", "a2a_create_schedule", "a2a_delete_schedule", "a2a_run_schedule_now"]) {
+        assert.equal(names.includes(toolName), false);
+        const denied = await callMcp(cli, 2, toolName, { schedule_id: "x" });
+        assert.equal(denied.result.isError, true);
+        assert.equal(denied.result.structuredContent.error, expectedErr);
+      }
+    }
+
+    // 2) Leader 被 ≥30 分钟护栏拦截
+    const tooFast = await callMcp(muse, 10, "a2a_create_schedule", {
+      name: "过频调研",
+      cron_expr: "*/10 * * * *",
+      to: ["alpha"],
+      input_text: "ping",
+    });
+    assert.equal(tooFast.result.isError, true);
+    assert.equal(tooFast.result.structuredContent.error, "leader_interval_too_short");
+
+    // 3) Leader 创建跨 Agent 并行+汇总定时 (summarize_by)，省略 agent_id 默认归属 __hub__
+    const fanoutCreated = await callMcp(muse, 11, "a2a_create_schedule", {
+      schedule_id: "mcp-fanout-sum",
+      name: "MCP 并行汇总定时",
+      every: "1h",
+      to: ["alpha", "beta"],
+      summarize_by: "muse",
+      summarize_prompt: "综合两路输出",
+      goal_text: "检查线上指标",
+    });
+    assert.equal(fanoutCreated.result.isError, false, JSON.stringify(fanoutCreated.result?.structuredContent));
+    assert.equal(fanoutCreated.result.structuredContent.schedule.id, "mcp-fanout-sum");
+    assert.equal(fanoutCreated.result.structuredContent.schedule.agent_id, "__hub__");
+    assert.equal(fanoutCreated.result.structuredContent.schedule.created_by, "muse");
+
+    // 4) Leader 创建基于 playbook_id 的定时
+    const pbCreated = await callMcp(muse, 12, "a2a_create_schedule", {
+      schedule_id: "mcp-playbook-job",
+      name: "MCP 模板巡检",
+      cron_expr: "0 9 * * *",
+      mode: "playbook",
+      playbook_id: "research-synth",
+      step_agents: { gather: ["alpha", "beta"], synthesize: ["muse"] },
+      goal_text: "每日竞品研报",
+    });
+    assert.equal(pbCreated.result.isError, false, JSON.stringify(pbCreated.result?.structuredContent));
+    assert.equal(pbCreated.result.structuredContent.schedule.task_template.playbook_id, "research-synth");
+
+    // 5) 写入一条 Edge 自管定时，验证 a2a_list_schedules 不写水位、不更新 last_seen_at，且 Leader 不可通过 MCP 修改/触发/删除 Edge 定时
+    await alpha.post("/api/v1/schedules/alpha-edge-job/runs", {
+      name: "Alpha 自管定时",
+      every: "2h",
+      summary: "ok",
+    });
+    const wmBefore = rt.store.getWatermark("muse");
+    const seenBefore = rt.store.getAgent("muse").last_seen_at;
+    const listAll = await callMcp(muse, 13, "a2a_list_schedules", {});
+    assert.equal(listAll.result.isError, false);
+    assert.equal(listAll.result.structuredContent.count, 3);
+    assert.equal(rt.store.getWatermark("muse"), wmBefore, "a2a_list_schedules 不得写水位");
+    assert.equal(rt.store.getAgent("muse").last_seen_at, seenBefore, "a2a_list_schedules 严禁更新 last_seen_at");
+
+    const listHubOnly = await callMcp(muse, 14, "a2a_list_schedules", { driver: "hub" });
+    assert.equal(listHubOnly.result.structuredContent.count, 2);
+
+    const listForAlpha = await callMcp(muse, 15, "a2a_list_schedules", { agent_id: "alpha" });
+    assert.equal(listForAlpha.result.isError, false);
+    assert.ok(listForAlpha.result.structuredContent.schedules.some((s) => s.id === "alpha-edge-job"));
+    assert.ok(listForAlpha.result.structuredContent.schedules.some((s) => s.id === "mcp-fanout-sum"));
+
+    const edgeUpsertDenied = await callMcp(muse, 16, "a2a_create_schedule", {
+      schedule_id: "alpha-edge-job",
+      name: "试图改名",
+      every: "2h",
+    });
+    assert.equal(edgeUpsertDenied.result.isError, true);
+    assert.equal(edgeUpsertDenied.result.structuredContent.error, "edge_self_managed");
+
+    const edgeRunDenied = await callMcp(muse, 17, "a2a_run_schedule_now", {
+      schedule_id: "alpha-edge-job",
+    });
+    assert.equal(edgeRunDenied.result.isError, true);
+    assert.equal(edgeRunDenied.result.structuredContent.error, "edge_self_managed");
+
+    const edgeDelDenied = await callMcp(muse, 18, "a2a_delete_schedule", {
+      schedule_id: "alpha-edge-job",
+    });
+    assert.equal(edgeDelDenied.result.isError, true);
+    assert.equal(edgeDelDenied.result.structuredContent.error, "edge_self_managed");
+
+    // 6) Leader 通过 a2a_run_schedule_now / a2a_create_schedule(enabled:false/true) / a2a_delete_schedule 管理 Hub 定时
+    const trigRes = await callMcp(muse, 19, "a2a_run_schedule_now", {
+      schedule_id: "mcp-fanout-sum",
+    });
+    assert.equal(trigRes.result.isError, false, JSON.stringify(trigRes.result?.structuredContent));
+    assert.ok(trigRes.result.structuredContent.workflow_run?.id);
+    assert.equal(trigRes.result.structuredContent.tasks.length, 2);
+    assert.equal(trigRes.result.structuredContent.tasks[0].from_node, "muse");
+
+    const pauseRes = await callMcp(muse, 20, "a2a_create_schedule", {
+      schedule_id: "mcp-playbook-job",
+      enabled: false,
+    });
+    assert.equal(pauseRes.result.isError, false);
+    assert.equal(pauseRes.result.structuredContent.schedule.enabled, false);
+
+    const resumeRes = await callMcp(muse, 21, "a2a_create_schedule", {
+      schedule_id: "mcp-playbook-job",
+      enabled: true,
+    });
+    assert.equal(resumeRes.result.isError, false);
+    assert.equal(resumeRes.result.structuredContent.schedule.enabled, true);
+
+    const delRes = await callMcp(muse, 22, "a2a_delete_schedule", {
+      schedule_id: "mcp-playbook-job",
+    });
+    assert.equal(delRes.result.isError, false);
+    assert.equal(delRes.result.structuredContent.ok, true);
+    assert.equal(delRes.result.structuredContent.deleted, true);
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

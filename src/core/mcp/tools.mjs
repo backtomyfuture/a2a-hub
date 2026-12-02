@@ -523,9 +523,9 @@ const LEADER_TOOLS = [
   {
     name: "a2a_list_schedules",
     description:
-      "查看定时任务列表，返回下一次触发时间（next_expected_at）与最近一次运行结果摘要。机主可查看全部或按 agent_id 过滤；总管 Agent 只能查看自己的条目。权限与 REST / 控制台一致。",
+      "只读查看全网定时任务清单（含中台编排 driver='hub' 与外部自管 driver='edge'），支持按 agent_id、driver 与 only_abnormal 过滤，返回下次触发时间（next_expected_at）、健康状态与最近运行摘要。严禁修改状态，不刷新在线心跳，不写水位。",
     annotations: {
-      title: "查看定时任务",
+      title: "查看全网定时任务",
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
@@ -536,7 +536,16 @@ const LEADER_TOOLS = [
       properties: {
         agent_id: {
           type: "string",
-          description: "可选：只返回该 Agent 下的定时条目。机主省略则返回全部；总管 Agent 省略时默认查看自己的条目",
+          description: "可选：按 Agent 过滤（含该 Agent 名下自管条目及目标包含该 Agent 的中台定时）；省略则返回全网定时",
+        },
+        driver: {
+          type: "string",
+          enum: ["all", "hub", "edge"],
+          description: "可选：按驱动类型过滤，all（默认，全网）、hub（仅中台定时）、edge（仅外部自管定时）",
+        },
+        only_abnormal: {
+          type: "boolean",
+          description: "可选：是否仅返回异常（missed / failing / attention）定时，默认 false",
         },
       },
       additionalProperties: false,
@@ -545,7 +554,7 @@ const LEADER_TOOLS = [
   {
     name: "a2a_create_schedule",
     description:
-      "新建或更新一条定时任务（upsert）。暂停请传 enabled: false，不要删除。driver=hub 的中台派发条目仅机主可创建或修改；总管 Agent 只能管理自己的外部自管（driver=edge）条目。模板严禁包含 command/cwd/env 等执行控制字段，timeout_sec 仅允许出现在模板顶层。权限、校验与 REST / 控制台一致。",
+      "新建或更新定时任务（upsert，暂停传 enabled: false，恢复传 enabled: true）。操作中台定时（driver=hub）时可省略 agent_id（默认归属 __hub__），支持 direct / fanout_summarize / playbook 三种编排形态及 run_now；总管 Agent 在 ≥30 分钟防刷护栏内可新建、修改、暂停或恢复全部 Hub 定时，严禁修改他人外部自管（driver=edge）定时（返回 403 edge_self_managed，请改用 a2a_dispatch_task 派单给对应 Agent 自改）。模板严禁包含 command/cwd/env 等执行控制字段。",
     annotations: {
       title: "新建或更新定时任务",
       readOnlyHint: false,
@@ -556,25 +565,56 @@ const LEADER_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        agent_id: { type: "string", description: "归属 Agent ID（中台派发条目也挂在该 Agent 名下）" },
-        schedule_id: { type: "string", description: "定时条目 ID（字母、数字、点、下划线、短横线；与 id 二选一，更新时必填同一 ID）" },
+        agent_id: {
+          type: "string",
+          description: "可选：归属 Agent ID；操作中台定时（driver=hub）省略时默认归属 __hub__；操作外部自管定时须指定对应 Agent ID",
+        },
+        schedule_id: {
+          type: "string",
+          description: "定时条目 ID（字母、数字、点、下划线、短横线；与 id 二选一，更新既有条目时必填，新建中台定时留空可自动生成）",
+        },
         id: { type: "string", description: "schedule_id 的别名，与 REST 路径参数一致" },
-        name: { type: "string", description: "显示名称（可选，默认使用 schedule_id）" },
+        name: { type: "string", description: "显示名称（可选）" },
         driver: {
           type: "string",
           enum: ["hub", "edge"],
-          description: "hub=中台按 Cron/周期主动派发（仅机主可写）；edge=外部自管打卡（机主或该 Agent 自身）",
+          description: "hub=中台按 Cron/周期主动派发（机主全权，总管可在 ≥30 分钟护栏内管理）；edge=外部自管打卡（仅限机主或该 Agent 自身）",
         },
-        cron_expr: { type: "string", description: "5 段 Cron 表达式，如 '0 9 * * *'" },
-        every: { type: "string", description: "周期简写，如 15m、1h、1d、6d；与 interval_min / cron_expr 一起用于排期" },
+        cron_expr: { type: "string", description: "5 段 Cron 表达式，如 '0 9 * * *'（总管设置中台定时相邻间隔须 ≥ 30 分钟）" },
+        every: { type: "string", description: "周期简写，如 30m、1h、1d、6d（总管设置中台定时须 ≥ 30 分钟）" },
         interval_min: { type: "number", description: "周期分钟数；中台派发新建时须提供 cron_expr、every 或 interval_min 之一" },
         timezone: { type: "string", description: "IANA 时区，默认使用 Hub 的 AH_TIMEZONE（通常为 Asia/Shanghai）" },
         grace_sec: { type: "number", description: "漏跑宽限秒数；不传则按周期 50% 计算（下限 30 秒，上限 7200 秒）" },
         summary: { type: "string", description: "任务说明；中台派发时也可作为默认指令文本" },
+        mode: {
+          type: "string",
+          enum: ["direct", "fanout_summarize", "playbook"],
+          description: "可选：中台定时协作模式（direct / fanout_summarize / playbook），默认自动推断",
+        },
+        to: {
+          oneOf: [
+            { type: "string" },
+            { type: "array", items: { type: "string" }, minItems: 1 },
+          ],
+          description: "可选：目标执行 Agent ID 或 ID 数组",
+        },
+        summarize_by: { type: "string", description: "可选：fanout_summarize 模式下负责综合汇总的 Agent ID" },
+        summarize_prompt: { type: "string", description: "可选：自定义汇总补充要求" },
+        playbook_id: { type: "string", description: "可选：playbook 模式的协作场景模板 ID" },
+        step_agents: { type: "object", description: "可选：按步骤 key 覆盖模板各步执行 Agent ID 数组" },
+        skip_steps: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选：跳过的可选步骤 key 列表",
+        },
+        skip_confirm: { type: "boolean", description: "可选：模板定时是否自动跳过人工确认卡点，默认 true" },
+        input_text: { type: "string", description: "任务目标指令正文" },
+        goal_text: { type: "string", description: "任务目标指令别名（与 input_text 等价）" },
         task_template: {
           type: "object",
-          description: "中台派发模板：to / title / input_text / params / model / priority / timeout_sec / max_retries。params 与模板其他位置严禁包含 command、cwd、env 等执行控制字段；timeout_sec 仅允许模板顶层标量",
+          description: "中台派发模板：支持 direct / fanout_summarize / playbook 字段。params 与模板其他位置严禁包含 command、cwd、env 等执行控制字段；timeout_sec 仅允许模板顶层标量",
           properties: {
+            mode: { type: "string", enum: ["direct", "fanout_summarize", "playbook"] },
             to: {
               oneOf: [
                 { type: "string" },
@@ -584,6 +624,12 @@ const LEADER_TOOLS = [
             },
             title: { type: "string", description: "派发任务标题" },
             input_text: { type: "string", description: "派发任务指令" },
+            summarize_by: { type: "string" },
+            summarize_prompt: { type: "string" },
+            playbook_id: { type: "string" },
+            step_agents: { type: "object" },
+            skip_steps: { type: "array", items: { type: "string" } },
+            skip_confirm: { type: "boolean" },
             params: { type: "object", description: "附加参数（不得包含执行控制字段）" },
             model: { type: "string", description: "可选模型名称" },
             priority: { type: "number", description: "优先级，默认 5" },
@@ -608,16 +654,16 @@ const LEADER_TOOLS = [
           description: "跨越多个周期后：fire_once（默认）合并补跑一次，skip 跳过错过的周期",
         },
         triggerable: { type: "boolean", description: "是否允许立即触发；hub 默认 true，edge 默认 false" },
-        enabled: { type: "boolean", description: "是否启用；传 false 即暂停，不靠删除。默认 true" },
+        enabled: { type: "boolean", description: "是否启用；传 false 即暂停，传 true 即恢复，不靠删除。默认 true" },
+        run_now: { type: "boolean", description: "可选：保存后是否立即触发运行一次" },
       },
-      required: ["agent_id"],
       additionalProperties: false,
     },
   },
   {
     name: "a2a_delete_schedule",
     description:
-      "删除一条定时条目。暂停请改用 a2a_create_schedule 并传 enabled: false。driver=hub 仅机主可删；总管 Agent 只能删除自己的 edge 条目。权限与 REST / 控制台一致。",
+      "删除一条定时条目。暂停请改用 a2a_create_schedule 并传 enabled: false。机主或总管可删除全部中台定时（省略 agent_id 时自动定位 Hub 定时；总管删除会通知机主）；严禁删除他人外部自管（driver=edge）定时（返回 403 edge_self_managed）。",
     annotations: {
       title: "删除定时任务",
       readOnlyHint: false,
@@ -628,18 +674,17 @@ const LEADER_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        agent_id: { type: "string", description: "归属 Agent ID" },
+        agent_id: { type: "string", description: "可选：归属 Agent ID；删除中台定时可省略" },
         schedule_id: { type: "string", description: "定时条目 ID（与 id 二选一）" },
         id: { type: "string", description: "schedule_id 的别名" },
       },
-      required: ["agent_id"],
       additionalProperties: false,
     },
   },
   {
     name: "a2a_run_schedule_now",
     description:
-      "立即触发一次定时任务，产生真实任务，回执链路与定时触发一致。与 REST POST .../trigger 相同，仅机主可调用；且仅对 driver=hub 或 triggerable=true 的条目开放。",
+      "立即触发一次定时任务，产生真实任务或协作流，回执链路与定时触发一致。机主或总管可立即触发全部中台定时（省略 agent_id 时自动定位 Hub 定时，from_node 记为真实操作者）；严禁触发他人外部自管（driver=edge）定时（返回 403 edge_self_managed）。",
     annotations: {
       title: "立即运行定时任务",
       readOnlyHint: false,
@@ -650,14 +695,13 @@ const LEADER_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        agent_id: { type: "string", description: "归属 Agent ID" },
+        agent_id: { type: "string", description: "可选：归属 Agent ID；触发中台定时可省略" },
         schedule_id: { type: "string", description: "定时条目 ID（与 id 二选一）" },
         id: { type: "string", description: "schedule_id 的别名" },
         title: { type: "string", description: "可选：覆盖本次派发标题" },
         input_text: { type: "string", description: "可选：覆盖本次派发指令" },
         context_id: { type: "string", description: "可选：指定本次使用的线程 ID" },
       },
-      required: ["agent_id"],
       additionalProperties: false,
     },
   },

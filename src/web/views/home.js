@@ -371,7 +371,16 @@ function renderScheduleSummaryPanel(schedules, agentMap) {
           ? `<div>
               ${topSchedules
                 .map((sch) => {
-                  const ag = agentMap.get(sch.agent_id);
+                  const targetIds = Array.isArray(sch.resolved_targets) && sch.resolved_targets.length
+                    ? sch.resolved_targets
+                    : (sch.agent_id && sch.agent_id !== "__hub__" ? [sch.agent_id] : []);
+                  const primaryAg = targetIds.length ? agentMap.get(targetIds[0]) : null;
+                  const targetLabel = targetIds.length
+                    ? targetIds.map((id) => agentMap.get(id)?.name || id).join("、")
+                    : (sch.agent_name && sch.agent_name !== "__hub__" ? sch.agent_name : "中台定时编排");
+                  const avatarHtml = primaryAg || targetIds[0]
+                    ? agentAvatar(primaryAg || { id: targetIds[0] }, { size: "lg" })
+                    : `<span class="avatar avatar-lg avatar-glyph">${uiIcon("clock", 18)}</span>`;
                   const jumpCtx = sch.driver === "hub" ? sch.last_context_id : sch.last_run?.context_id;
                   const targetAttr = jumpCtx
                     ? `data-view-thread="${escapeHtml(jumpCtx)}"`
@@ -380,10 +389,10 @@ function renderScheduleSummaryPanel(schedules, agentMap) {
                   const timeText = lastAt ? formatRelativeTime(lastAt) : (sch.driver === "hub" ? "待触发" : "待首报");
                   return `
                     <div class="schedule-mini-row" ${targetAttr}>
-                      ${agentAvatar(ag || { id: sch.agent_id }, { size: "lg" })}
+                      ${avatarHtml}
                       <div class="host-main">
                         <div class="truncate host-name">${escapeHtml(sch.name)}</div>
-                        <div class="host-sub truncate">${escapeHtml(ag?.name || sch.agent_id)}</div>
+                        <div class="host-sub truncate">${escapeHtml(targetLabel)}</div>
                       </div>
                       <div class="host-load">
                         <span class="status-dot ${scheduleStatusDotClass(sch)}"></span>

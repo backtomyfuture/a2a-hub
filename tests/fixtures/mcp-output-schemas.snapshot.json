@@ -214,6 +214,21 @@
             "state"
           ]
         }
+      },
+      "workflow_run": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
       }
     },
     "required": [
@@ -227,6 +242,12 @@
     "properties": {
       "ok": {
         "type": "boolean"
+      },
+      "deleted": {
+        "type": "boolean"
+      },
+      "schedule_id": {
+        "type": "string"
       }
     },
     "required": [
@@ -1651,6 +1672,21 @@
           {
             "type": "null"
           }
+        ]
+      },
+      "workflow_run": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
         ]
       }
     },

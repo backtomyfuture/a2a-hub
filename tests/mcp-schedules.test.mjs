@@ -162,7 +162,7 @@ test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射�
     assert.equal(content(paused).schedule.health, "paused");
     const restPaused = await owner.get("/api/v1/agents/gemini/schedules");
     assert.equal(restPaused.schedules.find((s) => s.id === "morning-brief").enabled, false);
-    assert.ok(restPaused.muted_schedules.includes("morning-brief"));
+    assert.equal(restPaused.muted_schedules.includes("morning-brief"), false, "Hub 定时不得混入 muted_schedules");
 
     // 模板执行控制字段与非法 timeout_sec 不得被 MCP 放行
     const forbidden = await callTool(owner, 25, "a2a_create_schedule", {
@@ -221,64 +221,77 @@ test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射�
       assert.equal(content(topControl).error, "exec_control_key_forbidden", `${key} 错误码`);
     }
 
-    // Leader 不得创建/修改/删除/触发 hub 条目，也不得查看其他 Agent 的条目
-    const leaderHubDenied = await callTool(leader, 30, "a2a_create_schedule", {
-      agent_id: "gemini",
-      schedule_id: "leader-hub",
-      driver: "hub",
-      cron_expr: "0 8 * * *",
-      task_template: { to: "gemini", title: "越权派发", input_text: "no" },
-    });
-    assert.equal(leaderHubDenied.result.isError, true);
-    assert.equal(content(leaderHubDenied).error, "forbidden");
-
+    // Leader 可只读全网定时（不刷新 last_seen_at）、在 ≥30 分钟护栏内管理 Hub 定时，但严禁操作他人 Edge 定时
+    const museBeforeList = rt.store.getAgent("muse").last_seen_at;
     const leaderListOther = await callTool(leader, 31, "a2a_list_schedules", { agent_id: "gemini" });
-    assert.equal(leaderListOther.result.isError, true);
-    assert.equal(content(leaderListOther).error, "forbidden");
+    assert.equal(leaderListOther.result.isError, false);
+    assert.ok(content(leaderListOther).schedules.some((s) => s.id === "morning-brief"));
+    assert.equal(rt.store.getAgent("muse").last_seen_at, museBeforeList, "a2a_list_schedules 不得刷新 last_seen_at");
 
-    const leaderSelfHub = await callTool(leader, 34, "a2a_create_schedule", {
-      agent_id: "muse",
+    const leaderTooFast = await callTool(leader, 30, "a2a_create_schedule", {
+      schedule_id: "leader-hub-fast",
+      driver: "hub",
+      every: "15m",
+      to: "gemini",
+      input_text: "too fast",
+    });
+    assert.equal(leaderTooFast.result.isError, true);
+    assert.equal(content(leaderTooFast).error, "leader_interval_too_short");
+
+    const leaderHubCreated = await callTool(leader, 34, "a2a_create_schedule", {
       schedule_id: "muse-hub",
       driver: "hub",
       cron_expr: "0 8 * * *",
-      task_template: { to: "gemini", title: "自己挂中台派发", input_text: "no" },
+      to: ["gemini"],
+      input_text: "ok",
     });
-    assert.equal(leaderSelfHub.result.isError, true);
-    assert.equal(content(leaderSelfHub).error, "owner_required");
+    assert.equal(leaderHubCreated.result.isError, false, JSON.stringify(content(leaderHubCreated)));
+    assert.equal(content(leaderHubCreated).schedule.agent_id, "__hub__");
+    assert.equal(content(leaderHubCreated).schedule.created_by, "muse");
 
-    const leaderRunDenied = await callTool(leader, 32, "a2a_run_schedule_now", {
+    const leaderRunOk = await callTool(leader, 32, "a2a_run_schedule_now", {
       agent_id: "gemini",
       schedule_id: "morning-brief",
     });
-    assert.equal(leaderRunDenied.result.isError, true);
-    assert.equal(content(leaderRunDenied).error, "owner_required");
+    assert.equal(leaderRunOk.result.isError, false, JSON.stringify(content(leaderRunOk)));
+    assert.equal(content(leaderRunOk).task.from_node, "muse");
 
-    const leaderDeleteHub = await callTool(leader, 33, "a2a_delete_schedule", {
+    const leaderDelHubOk = await callTool(leader, 33, "a2a_delete_schedule", {
+      schedule_id: "muse-hub",
+    });
+    assert.equal(leaderDelHubOk.result.isError, false);
+    assert.equal(content(leaderDelHubOk).ok, true);
+
+    // 外部自管（edge）定时仍严禁 Leader 跨 Agent 增删改或触发
+    await worker.post("/api/v1/schedules/gemini-edge/runs", {
+      name: "Gemini 自管",
+      every: "1h",
+      summary: "ok",
+    });
+    const leaderEdgeUpsertDenied = await callTool(leader, 35, "a2a_create_schedule", {
       agent_id: "gemini",
-      schedule_id: "morning-brief",
+      schedule_id: "gemini-edge",
+      driver: "edge",
+      every: "1h",
     });
-    assert.equal(leaderDeleteHub.result.isError, true);
-    assert.equal(content(leaderDeleteHub).error, "forbidden");
+    assert.equal(leaderEdgeUpsertDenied.result.isError, true);
+    assert.equal(content(leaderEdgeUpsertDenied).error, "edge_self_managed");
 
-    const ownedHub = await callTool(owner, 35, "a2a_create_schedule", {
-      agent_id: "muse",
-      schedule_id: "muse-owned-hub",
-      name: "挂在 Leader 名下的中台任务",
-      driver: "hub",
-      cron_expr: "0 7 * * *",
-      task_template: { to: "gemini", title: "机主创建", input_text: "ok" },
+    const leaderEdgeRunDenied = await callTool(leader, 36, "a2a_run_schedule_now", {
+      agent_id: "gemini",
+      schedule_id: "gemini-edge",
     });
-    assert.equal(ownedHub.result.isError, false, `机主在 muse 名下建 hub 失败: ${JSON.stringify(content(ownedHub))}`);
-    const leaderDeleteOwnHub = await callTool(leader, 36, "a2a_delete_schedule", {
-      agent_id: "muse",
-      schedule_id: "muse-owned-hub",
-    });
-    assert.equal(leaderDeleteOwnHub.result.isError, true);
-    assert.equal(content(leaderDeleteOwnHub).error, "owner_required");
-    const stillThere = await owner.get("/api/v1/agents/muse/schedules");
-    assert.ok((stillThere.schedules || []).some((s) => s.id === "muse-owned-hub"));
+    assert.equal(leaderEdgeRunDenied.result.isError, true);
+    assert.equal(content(leaderEdgeRunDenied).error, "edge_self_managed");
 
-    // Leader 可以管理自己的 edge 条目
+    const leaderEdgeDelDenied = await callTool(leader, 37, "a2a_delete_schedule", {
+      agent_id: "gemini",
+      schedule_id: "gemini-edge",
+    });
+    assert.equal(leaderEdgeDelDenied.result.isError, true);
+    assert.equal(content(leaderEdgeDelDenied).error, "edge_self_managed");
+
+    // Leader 可以管理自己的 edge 条目，且 otherLeader 可只读查看全网但不可删改 muse 的 edge 条目
     const edgeCreated = await callTool(leader, 40, "a2a_create_schedule", {
       agent_id: "muse",
       id: "muse-watch",
@@ -293,20 +306,21 @@ test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射�
     assert.ok(content(selfList).schedules.some((s) => s.id === "muse-watch"));
 
     const otherSees = await callTool(otherLeader, 42, "a2a_list_schedules", { agent_id: "muse" });
-    assert.equal(otherSees.result.isError, true);
-    assert.equal(content(otherSees).error, "forbidden");
+    assert.equal(otherSees.result.isError, false);
+    assert.ok(content(otherSees).schedules.some((s) => s.id === "muse-watch"));
+
+    const otherDeleteDenied = await callTool(otherLeader, 420, "a2a_delete_schedule", {
+      agent_id: "muse",
+      schedule_id: "muse-watch",
+    });
+    assert.equal(otherDeleteDenied.result.isError, true);
+    assert.equal(content(otherDeleteDenied).error, "edge_self_managed");
 
     const deletedEdge = await callTool(leader, 43, "a2a_delete_schedule", {
       agent_id: "muse",
       schedule_id: "muse-watch",
     });
     assert.equal(content(deletedEdge).ok, true);
-
-    const deletedOwnedHub = await callTool(owner, 46, "a2a_delete_schedule", {
-      agent_id: "muse",
-      schedule_id: "muse-owned-hub",
-    });
-    assert.equal(content(deletedOwnedHub).ok, true);
 
     const deletedHub = await callTool(owner, 44, "a2a_delete_schedule", {
       agent_id: "gemini",

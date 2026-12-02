@@ -154,6 +154,17 @@ export const api = {
   relayTask: (taskId, payload) =>
     apiFetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/relay`, { method: "POST", body: payload }),
 
+  createHubSchedule: (payload) =>
+    apiFetch("/api/v1/schedules", { method: "POST", body: payload }),
+  upsertHubSchedule: (scheduleId, payload) =>
+    apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}`, { method: "PUT", body: payload }),
+  triggerHubSchedule: (scheduleId, payload = {}) =>
+    apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}/trigger`, { method: "POST", body: payload }),
+  ackHubSchedule: (scheduleId) =>
+    apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}/ack`, { method: "POST", body: {} }),
+  deleteHubSchedule: (scheduleId) =>
+    apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}`, { method: "DELETE" }),
+
   upsertSchedule: (agentId, scheduleId, payload) =>
     apiFetch(`/api/v1/agents/${encodeURIComponent(agentId)}/schedules/${encodeURIComponent(scheduleId)}`, {
       method: "PUT",
