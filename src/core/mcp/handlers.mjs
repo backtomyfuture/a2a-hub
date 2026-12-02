@@ -2,6 +2,7 @@
 
 import { suggestAgentsForPlaybook } from "../playbooks.mjs";
 import { buildDispatchWarnings, buildHubBrief } from "../hub-health.mjs";
+import { HUB_SCHEDULE_OWNER } from "../schedules.mjs";
 import { TERMINAL_STATES } from "../task-service.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../thinking.mjs";
 import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "../../server/auth.mjs";
@@ -896,63 +897,248 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
   if (toolName === "a2a_list_schedules") {
     assertSchedulesReady(ctx);
-    const requestedAgentId = resolveScheduleAgentId(args, { required: false });
-    let agentId = requestedAgentId;
-    if (ctx.actorKind !== "owner") {
-      agentId = requestedAgentId || ctx.agentId;
-      assertScheduleSelfOrOwner(ctx, agentId, "无权查看其他 Agent 的定时条目");
+    assertLeaderReadTool(ctx, "只读查看定时任务列表");
+    // 严格只读：不调用 touchActorSeen / touchAgentSeen，也不推进任何水位
+    const agentId = resolveScheduleAgentId(args, { required: false });
+    const driver = String(args.driver || "all").trim().toLowerCase();
+    if (!["all", "hub", "edge"].includes(driver)) {
+      throw makeToolError("driver 只能是 all、hub 或 edge", "invalid_driver", 400);
     }
-    const list = ctx.schedules.listWithStatus(agentId || null);
+    const onlyAbnormal = Boolean(args.only_abnormal);
+    const rawList = ctx.schedules.listWithStatus(agentId || null);
+    const list = rawList.filter((s) => {
+      if (driver !== "all" && s.driver !== driver) return false;
+      if (onlyAbnormal && !["missed", "failing", "attention"].includes(s.health)) return false;
+      return true;
+    });
     return {
       ok: true,
       count: list.length,
       schedules: list,
-      ...(agentId ? { muted_schedules: list.filter((s) => !s.enabled).map((s) => s.id) } : {}),
+      ...(agentId ? { muted_schedules: store.listMutedScheduleIds(agentId) } : {}),
     };
   }
 
   if (toolName === "a2a_create_schedule") {
     assertSchedulesReady(ctx);
-    const agentId = resolveScheduleAgentId(args);
-    const scheduleId = resolveScheduleId(args);
-    assertScheduleSelfOrOwner(ctx, agentId, "无权修改其他 Agent 的定时条目");
+    assertLeaderReadTool(ctx, "创建或修改定时任务");
     touchActorSeen(store, ctx);
-    const resSch = ctx.schedules.upsertForAgent(agentId, scheduleId, scheduleWriteBody(args), {
-      actor: ctx.rawActor,
-    });
-    const enriched = (ctx.schedules.listWithStatus(agentId) || []).find((s) => s.id === scheduleId) || resSch.schedule;
+
+    const rawAgentId = resolveScheduleAgentId(args, { required: false });
+    const rawScheduleId = resolveScheduleId(args, { required: false });
+    const requestedDriver =
+      args.driver !== undefined && args.driver !== null && String(args.driver).trim() !== ""
+        ? String(args.driver).trim().toLowerCase()
+        : "";
+    if (requestedDriver && !["hub", "edge"].includes(requestedDriver)) {
+      throw makeToolError("driver 只能是 hub 或 edge", "invalid_driver", 400);
+    }
+
+    const existingExact = rawAgentId && rawScheduleId ? store.getSchedule(rawAgentId, rawScheduleId) : null;
+    const existingHub = rawScheduleId ? ctx.schedules._findHubSchedule(rawScheduleId) : null;
+    const existingEdge = !existingExact && rawScheduleId ? ctx.schedules._findEdgeSchedule(rawScheduleId) : null;
+
+    const hasHubTopFields =
+      args.mode !== undefined ||
+      args.to !== undefined ||
+      args.summarize_by !== undefined ||
+      args.summarize_prompt !== undefined ||
+      args.playbook_id !== undefined ||
+      args.step_agents !== undefined ||
+      args.skip_steps !== undefined ||
+      args.skip_confirm !== undefined ||
+      args.goal_text !== undefined;
+
+    let isHubFlow = false;
+    let targetAgentId = rawAgentId;
+
+    if (requestedDriver === "edge") {
+      if (!rawAgentId) {
+        if (ctx.actorKind !== "owner") throw ctx.schedules._edgeSelfManagedError();
+        throw makeToolError("缺少 agent_id", "missing_agent_id", 400);
+      }
+      isHubFlow = false;
+      targetAgentId = rawAgentId;
+    } else if (requestedDriver === "hub") {
+      isHubFlow = true;
+      if (!rawAgentId || rawAgentId === HUB_SCHEDULE_OWNER) {
+        if (rawScheduleId && !existingHub && existingEdge) {
+          throw ctx.schedules._edgeSelfManagedError();
+        }
+        targetAgentId = existingHub ? existingHub.agent_id : HUB_SCHEDULE_OWNER;
+      } else {
+        targetAgentId = existingExact ? existingExact.agent_id : rawAgentId;
+      }
+    } else if (existingExact) {
+      isHubFlow = existingExact.driver === "hub";
+      targetAgentId = existingExact.agent_id;
+    } else if (!rawAgentId) {
+      if (rawScheduleId && !existingHub && existingEdge) {
+        throw ctx.schedules._edgeSelfManagedError();
+      }
+      isHubFlow = true;
+      targetAgentId = existingHub ? existingHub.agent_id : HUB_SCHEDULE_OWNER;
+    } else if (existingHub && rawAgentId === HUB_SCHEDULE_OWNER) {
+      isHubFlow = true;
+      targetAgentId = existingHub.agent_id;
+    } else if (hasHubTopFields || args.task_template) {
+      isHubFlow = true;
+      targetAgentId = rawAgentId;
+    } else {
+      isHubFlow = false;
+      targetAgentId = rawAgentId;
+    }
+
+    const existingRecord = existingExact || (isHubFlow ? existingHub : null);
+    const body = scheduleWriteBody(args);
+    if (isHubFlow) body.driver = "hub";
+    if (args.every !== undefined && args.cron_expr === undefined) {
+      // 显式使用 every 覆盖既有 cron_expr，避免旧 cron 继续主导下次触发时间
+      body.cron_expr = "";
+    }
+    if (args.run_now !== undefined) {
+      body.run = Boolean(args.run_now);
+    }
+
+    const hasInputText = args.input_text !== undefined || args.goal_text !== undefined;
+    const rawGoal = String(args.input_text ?? args.goal_text ?? "").trim();
+    const hasAnyTemplateField =
+      args.task_template !== undefined || hasHubTopFields || hasInputText;
+
+    if (hasAnyTemplateField) {
+      const normalizeTo = (val) =>
+        val === undefined
+          ? undefined
+          : (Array.isArray(val) ? val : [val]).map((x) => String(x || "").trim()).filter(Boolean);
+
+      if (args.task_template !== undefined && (typeof args.task_template !== "object" || args.task_template === null)) {
+        body.task_template = args.task_template;
+      } else {
+        const baseTpl =
+          args.task_template && typeof args.task_template === "object"
+            ? { ...args.task_template }
+            : existingRecord?.task_template && typeof existingRecord.task_template === "object"
+              ? { ...existingRecord.task_template }
+              : {};
+        if (args.mode !== undefined) baseTpl.mode = args.mode;
+        if (args.to !== undefined) baseTpl.to = normalizeTo(args.to);
+        if (args.summarize_by !== undefined) baseTpl.summarize_by = String(args.summarize_by || "").trim();
+        if (args.summarize_prompt !== undefined) baseTpl.summarize_prompt = String(args.summarize_prompt || "").trim();
+        if (args.playbook_id !== undefined) baseTpl.playbook_id = String(args.playbook_id || "").trim();
+        if (args.step_agents !== undefined) baseTpl.step_agents = args.step_agents;
+        if (args.skip_steps !== undefined) baseTpl.skip_steps = args.skip_steps;
+        if (args.skip_confirm !== undefined) baseTpl.skip_confirm = Boolean(args.skip_confirm);
+        if (hasInputText) baseTpl.input_text = rawGoal;
+
+        if (isHubFlow) {
+          if (args.mode === undefined) {
+            if (args.playbook_id) baseTpl.mode = "playbook";
+            else if (args.summarize_by) baseTpl.mode = "fanout_summarize";
+            else if (!existingRecord && baseTpl.mode === undefined) {
+              baseTpl.mode = baseTpl.playbook_id ? "playbook" : baseTpl.summarize_by ? "fanout_summarize" : "direct";
+            }
+          }
+          if (!existingRecord && baseTpl.skip_confirm === undefined) {
+            baseTpl.skip_confirm = true;
+          }
+        }
+        body.task_template = baseTpl;
+      }
+    }
+
+    if (!existingRecord && body.name === undefined && isHubFlow) {
+      body.name =
+        String(rawGoal || body.task_template?.input_text || body.task_template?.title || "").trim().slice(0, 30) ||
+        "中台定时任务";
+    }
+
+    let resSch;
+    if (isHubFlow && !rawScheduleId) {
+      resSch = ctx.schedules.upsertHubSchedule("", body, { actor: ctx.rawActor });
+    } else {
+      const scheduleId = rawScheduleId || resolveScheduleId(args);
+      resSch = ctx.schedules.upsertForAgent(targetAgentId, scheduleId, body, {
+        actor: ctx.rawActor,
+      });
+    }
+
+    const savedId = resSch.schedule.id;
+    const savedAgentId = resSch.schedule.agent_id;
+    const enriched =
+      (ctx.schedules.listWithStatus(savedAgentId) || []).find(
+        (s) => s.id === savedId && s.agent_id === savedAgentId
+      ) || resSch.schedule;
     return {
       ok: true,
       ...resSch,
-      schedule: enriched || resSch.schedule,
+      schedule: enriched,
     };
   }
 
   if (toolName === "a2a_delete_schedule") {
     assertSchedulesReady(ctx);
-    const agentId = resolveScheduleAgentId(args);
-    const scheduleId = resolveScheduleId(args);
-    assertScheduleSelfOrOwner(ctx, agentId, "无权修改其他 Agent 的定时条目");
+    assertLeaderReadTool(ctx, "删除定时任务");
     touchActorSeen(store, ctx);
-    const ok = ctx.schedules.deleteForAgent(agentId, scheduleId, { actor: ctx.rawActor });
+    const agentId = resolveScheduleAgentId(args, { required: false });
+    const scheduleId = resolveScheduleId(args);
+    let ok = false;
+    if (agentId) {
+      const existing =
+        store.getSchedule(agentId, scheduleId) ||
+        (agentId === HUB_SCHEDULE_OWNER ? ctx.schedules._findHubSchedule(scheduleId) : null);
+      if (!existing) throw makeToolError("定时条目不存在", "not_found", 404);
+      ok = ctx.schedules.deleteForAgent(existing.agent_id, scheduleId, { actor: ctx.rawActor });
+    } else {
+      ok = ctx.schedules.deleteHubSchedule(scheduleId, { actor: ctx.rawActor });
+    }
     if (!ok) throw makeToolError("定时条目不存在", "not_found", 404);
-    return { ok: true };
+    return { ok: true, deleted: true, schedule_id: scheduleId };
   }
 
   if (toolName === "a2a_run_schedule_now") {
     assertSchedulesReady(ctx);
-    assertScheduleOwner(ctx, "仅机主可立即触发定时任务");
-    const agentId = resolveScheduleAgentId(args);
+    assertLeaderReadTool(ctx, "立即触发定时任务");
+    touchActorSeen(store, ctx);
+    const agentId = resolveScheduleAgentId(args, { required: false });
     const scheduleId = resolveScheduleId(args);
-    const trigRes = ctx.schedules.triggerNow(agentId, scheduleId, {
-      fromNode: "owner",
+    const fromNode =
+      ctx.actorKind === "agent" || ctx.actorKind === "controller"
+        ? ctx.agentId
+        : "owner";
+    const trigOpts = {
+      fromNode,
       source: "manual",
       title: args.title || "",
       inputText: args.input_text || "",
       contextId: args.context_id || "",
       actor: ctx.rawActor,
-    });
-    return { ok: true, ...trigRes };
+    };
+    let trigRes;
+    if (agentId) {
+      const existing =
+        store.getSchedule(agentId, scheduleId) ||
+        (agentId === HUB_SCHEDULE_OWNER ? ctx.schedules._findHubSchedule(scheduleId) : null);
+      if (!existing) throw makeToolError(`定时条目不存在: ${scheduleId}`, "not_found", 404);
+      if (existing.driver === "hub") {
+        ctx.schedules._assertHubActor(ctx.rawActor);
+        trigRes = ctx.schedules.triggerNow(existing.agent_id, existing.id, trigOpts);
+      } else {
+        if (ctx.actorKind !== "owner") {
+          if (ctx.schedules._isLeader(ctx.rawActor)) {
+            throw ctx.schedules._edgeSelfManagedError();
+          }
+          throw makeToolError("仅机主可立即触发外部自管定时任务", "owner_required", 403);
+        }
+        trigRes = ctx.schedules.triggerNow(existing.agent_id, existing.id, trigOpts);
+      }
+    } else {
+      trigRes = ctx.schedules.triggerHubSchedule(scheduleId, trigOpts);
+    }
+    const enriched =
+      (ctx.schedules.listWithStatus(trigRes.schedule.agent_id) || []).find(
+        (s) => s.id === trigRes.schedule.id && s.agent_id === trigRes.schedule.agent_id
+      ) || trigRes.schedule;
+    return { ok: true, ...trigRes, schedule: enriched };
   }
 
   if (toolName === "a2a_prepare_upload") {

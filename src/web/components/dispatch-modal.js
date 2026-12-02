@@ -5,6 +5,7 @@ import { agentSourceLabel, bindBackdropClose, escapeHtml, formatBytes, showToast
 
 let pendingFiles = [];
 let draftGoal = "";
+let appliedPrefill = "";
 let draftTitle = "";
 let draftSummarizeBy = "";
 let draftSummarizePrompt = "";
@@ -29,6 +30,7 @@ export function nextCustomStepKey() {
 export function resetDispatchModalState() {
   pendingFiles = [];
   draftGoal = "";
+  appliedPrefill = "";
   draftTitle = "";
   draftSummarizeBy = "";
   draftSummarizePrompt = "";
@@ -621,6 +623,10 @@ export function renderDispatchModal(root, refreshFn) {
     return;
   }
 
+  if (store.dispatchGoalPrefill && store.dispatchGoalPrefill !== appliedPrefill) {
+    draftGoal = store.dispatchGoalPrefill;
+    appliedPrefill = store.dispatchGoalPrefill;
+  }
 
   const agents = sortAgentsForDisplay((store.state?.agents || []).filter((a) => a.enabled));
   const devices = store.state?.devices || [];
@@ -672,7 +678,7 @@ export function renderDispatchModal(root, refreshFn) {
 
   const closeModal = () => {
     resetDispatchModalState();
-    setState({ showDispatchModal: false, dispatchMode: "quick", dispatchPlaybookId: "", dispatchPreselect: [], dispatchContextId: "" });
+    setState({ showDispatchModal: false, dispatchMode: "quick", dispatchPlaybookId: "", dispatchPreselect: [], dispatchContextId: "", dispatchGoalPrefill: "" });
   };
 
   bindBackdropClose(root.querySelector("[data-dispatch-backdrop]"), closeModal);
@@ -986,6 +992,7 @@ export function renderDispatchModal(root, refreshFn) {
           dispatchPlaybookId: "",
           dispatchPreselect: [],
           dispatchContextId: "",
+          dispatchGoalPrefill: "",
           activeTab: "threads",
           selectedThreadId: res.context_id,
           selectedThreadDetail: null,
@@ -1056,6 +1063,7 @@ export function renderDispatchModal(root, refreshFn) {
           dispatchPlaybookId: "",
           dispatchPreselect: [],
           dispatchContextId: "",
+          dispatchGoalPrefill: "",
           activeTab: "threads",
           selectedThreadId: res.context_id,
           selectedThreadDetail: null,
@@ -1118,6 +1126,7 @@ export function renderDispatchModal(root, refreshFn) {
           dispatchPlaybookId: "",
           dispatchPreselect: [],
           dispatchContextId: "",
+          dispatchGoalPrefill: "",
           activeTab: "threads",
           selectedThreadId: res.context_id,
           selectedThreadDetail: null,

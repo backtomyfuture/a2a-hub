@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS playbooks (
 CREATE TABLE IF NOT EXISTS workflow_runs (
   id                 TEXT PRIMARY KEY,
   context_id         TEXT NOT NULL,
+  schedule_id        TEXT,
   playbook_id        TEXT,
   playbook_name      TEXT NOT NULL DEFAULT '',
   from_node          TEXT NOT NULL DEFAULT 'owner',
@@ -164,6 +165,8 @@ CREATE TABLE IF NOT EXISTS schedules (
   alerted_missed_at   INTEGER,
   recent_ticks_json   TEXT NOT NULL DEFAULT '[]',
   enabled             INTEGER NOT NULL DEFAULT 1,
+  created_by          TEXT NOT NULL DEFAULT 'owner',
+  updated_by          TEXT NOT NULL DEFAULT 'owner',
   created_at          INTEGER,
   updated_at          INTEGER,
   PRIMARY KEY (agent_id, id)
@@ -284,6 +287,8 @@ const SCHEDULE_MIGRATION_COLUMNS = [
   ["last_outcome", "TEXT"],
   ["alerted_missed_at", "INTEGER"],
   ["recent_ticks_json", "TEXT NOT NULL DEFAULT '[]'"],
+  ["created_by", "TEXT NOT NULL DEFAULT 'owner'"],
+  ["updated_by", "TEXT NOT NULL DEFAULT 'owner'"],
   ["created_at", "INTEGER"],
   ["updated_at", "INTEGER"],
 ];
@@ -329,6 +334,17 @@ export function applyTaskMigrations(db) {
     db.exec("ALTER TABLE tasks ADD COLUMN thinking_level TEXT NOT NULL DEFAULT ''");
   }
   db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, step_index, created_at ASC)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_schedule_only ON tasks(schedule_id, created_at DESC)");
+}
+
+export function applyWorkflowRunMigrations(db) {
+  const cols = new Set(
+    db.prepare("PRAGMA table_info(workflow_runs)").all().map((c) => String(c.name))
+  );
+  if (!cols.has("schedule_id")) {
+    db.exec("ALTER TABLE workflow_runs ADD COLUMN schedule_id TEXT");
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_runs_schedule ON workflow_runs(schedule_id, created_at DESC)");
 }
 
 const SCHEDULE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS schedules (
@@ -356,6 +372,8 @@ const SCHEDULE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS schedules (
   alerted_missed_at   INTEGER,
   recent_ticks_json   TEXT NOT NULL DEFAULT '[]',
   enabled             INTEGER NOT NULL DEFAULT 1,
+  created_by          TEXT NOT NULL DEFAULT 'owner',
+  updated_by          TEXT NOT NULL DEFAULT 'owner',
   created_at          INTEGER,
   updated_at          INTEGER,
   PRIMARY KEY (agent_id, id)
@@ -372,7 +390,7 @@ export function applyScheduleMigrations(db) {
   }
   const fks = db.prepare("PRAGMA foreign_key_list(schedules)").all();
   if (fks.some((fk) => String(fk.table) === "agents")) {
-    // agent_id 是条目挂靠的执行者 id（助手或控制端），不再外键级联到 agents。
+    // agent_id 是条目挂靠的执行者 id（助手、控制端或 __hub__），不再外键级联到 agents。
     const srcCols = new Set(
       db.prepare("PRAGMA table_info(schedules)").all().map((c) => String(c.name))
     );
@@ -381,6 +399,7 @@ export function applyScheduleMigrations(db) {
     try {
       db.exec("BEGIN IMMEDIATE");
       try {
+        db.exec("DROP TABLE IF EXISTS schedules__new");
         db.exec("DROP TABLE IF EXISTS schedules__rebuild");
         db.exec(SCHEDULE_TABLE_SQL.replace("CREATE TABLE IF NOT EXISTS schedules", "CREATE TABLE schedules__rebuild"));
         const destCols = db.prepare("PRAGMA table_info(schedules__rebuild)").all().map((c) => String(c.name));

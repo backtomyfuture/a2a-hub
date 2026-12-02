@@ -400,15 +400,15 @@ test("security, zero-thread-noise check-ins, 3-rule outcome, unified compact res
     // 安全红线 1：Worker 本人不可修改、暂停、删除、上报覆盖或手动触发已有的 driver='hub' 条目
     await assert.rejects(
       () => instinct.upsertSchedule("instinct", "daily-review", { cron_expr: "* * * * *" }),
-      (err) => err.status === 403 && err.code === "owner_required"
+      (err) => err.status === 403 && err.code === "owner_or_leader_required"
     );
     await assert.rejects(
       () => instinct.upsertSchedule("instinct", "daily-review", { enabled: false }),
-      (err) => err.status === 403 && err.code === "owner_required"
+      (err) => err.status === 403 && err.code === "owner_or_leader_required"
     );
     await assert.rejects(
       () => instinct.del("/api/v1/agents/instinct/schedules/daily-review"),
-      (err) => err.status === 403 && err.code === "owner_required"
+      (err) => err.status === 403 && err.code === "owner_or_leader_required"
     );
     await assert.rejects(
       () => instinct.post("/api/v1/schedules/daily-review/runs", { summary: "spoof" }),
@@ -419,10 +419,10 @@ test("security, zero-thread-noise check-ins, 3-rule outcome, unified compact res
       (err) => err.status === 403
     );
 
-    // 安全红线 2：Leader 也不可新建 Hub 定时，且不可跨节点修改或删除其他 Agent 的定时条目
+    // 安全红线 2：Leader 不可跨节点修改其他 Agent 的 edge 定时条目（且不能越过 30 分钟护栏新建 Hub 定时）
     await assert.rejects(
-      () => leader.upsertSchedule("muse-leader", "leader-hub", { driver: "hub", cron_expr: "0 9 * * *" }),
-      (err) => err.status === 403 && err.code === "owner_required"
+      () => leader.upsertSchedule("muse-leader", "leader-hub-too-fast", { driver: "hub", cron_expr: "*/5 * * * *" }),
+      (err) => err.status === 400 && err.code === "leader_interval_too_short"
     );
     await assert.rejects(
       () => leader.upsertSchedule("instinct", "edge-hijack", { driver: "edge", every: "15m" }),
@@ -646,29 +646,22 @@ test("hub-driven cron E2E: fire_once catch-up, fanout sibling overlap guard, and
   }
 });
 
-// 守护红线（回归 Bug #6 & #7）：
-// 1) HUB_CRON_PRESETS 严禁包含月底跨月只隔 1 天的错误预设 `0 10 */6 * *`；
-// 2) 新建 Hub 定时切换 Cron 预设时原地更新输入框，绝不重绘清空已选 Agent 与已写提示词；
-// 3) 编辑外部自管条目（如 120m 自定义周期）时周期只读展示，提交表单绝不附带 every 字段覆盖原排期；
-// 4) 列表渲染防 XSS，且一键复制命令对引号安全转义。
-test("Web Console schedules view: no */6 preset, preset switch keeps draft, editing Edge omits every, and XSS/quote safety", async () => {
+// 守护红线（回归 Bug #6 & #7 + 新版抽屉/弹窗重构）：
+// 1) 新建 Hub 定时弹窗切换人话频率（如从每天切到固定间隔）时，实时预览与表单结构正确；
+// 2) 编辑外部自管条目（如 120m 自定义周期）时在抽屉内只读展示排期（不含 <select name="every">），提交表单绝不附带 every/cron_expr/interval_min/timezone 覆盖原排期；
+// 3) 列表与抽屉渲染防 XSS，且一键复制命令对引号安全转义；
+// 4) 编辑 Hub 定时即使目标 Agent 已被禁用（enabled=false）依然可修改目标并保存。
+test("Web Console schedules view, drawer & modal: human picker, editing Edge omits period fields, disabled target editable, and XSS/quote safety", async () => {
   const {
-    HUB_CRON_PRESETS,
     buildEdgeQuickSnippets,
     renderSchedulesView,
-    resetSchedulePanelState,
   } = await import("../src/web/views/schedules.js");
+  const { renderScheduleDrawer, refreshScheduleDrawerStatus } = await import("../src/web/components/schedule-drawer.js");
+  const { renderScheduleModal, resetScheduleModalState } = await import("../src/web/components/schedule-modal.js");
   const { api } = await import("../src/web/api.js");
   const { setState } = await import("../src/web/state.js");
 
-  // 1) 确认已移除错误的 `0 10 */6 * *` 预设
-  assert.equal(
-    HUB_CRON_PRESETS.some((p) => p.id.includes("*/6")),
-    false,
-    "严禁提供月底间隔错误的 */6 日期预设"
-  );
-
-  // 2) 验证含引号任务名的命令片段安全转义
+  // 1) 验证含引号任务名的命令片段安全转义
   const snippets = buildEdgeQuickSnippets({
     hubUrl: "https://ahub.example.com/",
     schId: "ipad-sign",
@@ -678,39 +671,40 @@ test("Web Console schedules view: no */6 preset, preset switch keeps draft, edit
   assert.ok(snippets.botPrompt.includes("https://ahub.example.com/api/v1/schedules/ipad-sign/runs"));
   assert.ok(snippets.cliWrap.includes("--every 6d"));
 
-  // 构造轻量可交互桩容器验证事件行为（不依赖第三方 DOM 库）
   function makeMockContainer() {
     const listeners = new Map();
     const elements = new Map();
-    const registerEl = (sel, el) => {
-      elements.set(sel, el);
-      return el;
+    const getOrCreate = (sel) => {
+      if (!elements.has(sel)) {
+        const classes = new Set();
+        elements.set(sel, {
+          value: "",
+          textContent: "",
+          innerHTML: "",
+          checked: false,
+          classList: {
+            add: (c) => classes.add(c),
+            remove: (c) => classes.delete(c),
+            toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : force ? classes.add(c) : classes.delete(c)),
+            has: (c) => classes.has(c),
+          },
+          addEventListener(ev, fn) {
+            listeners.set(`${sel}:${ev}`, fn);
+          },
+          focus() {},
+          getAttribute: () => null,
+        });
+      }
+      return elements.get(sel);
     };
     return {
       innerHTML: "",
       elements,
-      registerEl,
-      querySelector(sel) {
-        if (!elements.has(sel)) {
-          const classes = new Set();
-          elements.set(sel, {
-            value: "",
-            textContent: "",
-            classList: {
-              add: (c) => classes.add(c),
-              remove: (c) => classes.delete(c),
-              has: (c) => classes.has(c),
-            },
-            addEventListener(ev, fn) {
-              listeners.set(`${sel}:${ev}`, fn);
-            },
-            focus() {},
-            getAttribute: () => null,
-          });
+      querySelector: getOrCreate,
+      querySelectorAll(sel) {
+        if (sel === "[data-sch-freq]" || sel === "[data-sch-collab-mode]") {
+          return [];
         }
-        return elements.get(sel);
-      },
-      querySelectorAll() {
         return [];
       },
       trigger(sel, ev, eventObj) {
@@ -724,12 +718,25 @@ test("Web Console schedules view: no */6 preset, preset switch keeps draft, edit
   const now = Date.now();
   setState({
     scheduleFilter: "all",
+    scheduleGroupMode: "source",
     scheduleSearch: "",
+    selectedScheduleKey: null,
+    scheduleDrawerTab: "edit",
+    showScheduleModal: null,
+    scheduleModalPrefill: null,
     state: {
       hub_url: "https://ahub.example.com",
+      devices: [
+        { id: "dev-mac", name: "MacBook Pro", platform: "darwin", enabled: true, online: true, is_local: true },
+        { id: "dev-win", name: "Win Desk", platform: "win32", enabled: true, online: true },
+      ],
       agents: [
-        { id: "mac--claude", name: "Claude Code", kind: "device-worker", device_name: "Mac", online: true, enabled: true },
+        { id: "dev-mac--claude", name: "Claude Code", kind: "device-worker", device_id: "dev-mac", device_name: "MacBook Pro", online: true, enabled: true },
+        { id: "dev-win--codex", name: "Codex", kind: "device-worker", device_id: "dev-win", device_name: "Win Desk", online: true, enabled: false },
         { id: "grok-bot", name: "Grok <img src=x onerror=alert(1)>", kind: "cloud", online: true, enabled: true },
+      ],
+      playbooks: [
+        { id: "research-synth", name: "深度调研与汇总", icon: "🔍", steps: [{ key: "gather", name: "调研", mode: "parallel" }, { key: "synthesize", name: "汇总", mode: "single" }] },
       ],
       schedules: [
         {
@@ -748,52 +755,89 @@ test("Web Console schedules view: no */6 preset, preset switch keeps draft, edit
           last_outcome: "noop",
           next_expected_at: now + 3600_000,
           summary: '测试 "><svg onload=alert(2)>',
+          resolved_targets: ["grok-bot"],
+          device_ids: [],
           recent_runs: [{ id: null, context_id: null, state: "noop", created_at: now - 30_000, duration_ms: 150, summary: "" }],
+        },
+        {
+          id: "hub-cross-job",
+          agent_id: "__hub__",
+          agent_name: "Claude Code、Codex",
+          name: "跨设备联合巡检",
+          driver: "hub",
+          mode: "fanout_summarize",
+          cron_expr: "30 8 * * 1-5",
+          interval_min: 1440,
+          timezone: "Asia/Shanghai",
+          enabled: true,
+          health: "healthy",
+          summarize_by: "grok-bot",
+          resolved_targets: ["dev-mac--claude", "dev-win--codex", "grok-bot"],
+          device_ids: ["dev-mac", "dev-win"],
+          task_template: {
+            mode: "fanout_summarize",
+            to: ["dev-mac--claude", "dev-win--codex"],
+            summarize_by: "grok-bot",
+            input_text: "联合巡检",
+          },
+          last_tick_at: now - 60_000,
+          recent_runs: [{ id: "t1", context_id: "ctx_h1", state: "completed", created_at: now - 60_000, duration_ms: 500, summary: "完成" }],
         },
       ],
     },
   });
 
-  // 3) 打开新建 Hub 面板：切换 #sch-cron-preset 时不得重绘清空容器，而应原地修改 #sch-cron-expr-input
-  resetSchedulePanelState({ open: true, driver: "hub", preset: "0 9 * * *" });
-  const hubContainer = makeMockContainer();
-  renderSchedulesView(hubContainer, async () => {});
-  const htmlBeforePresetChange = hubContainer.innerHTML;
-  assert.ok(htmlBeforePresetChange.includes('id="sch-cron-expr-input"'));
-  assert.ok(htmlBeforePresetChange.includes("高级调度选项（含外部打卡模式）"), "新建中台定时应包含高级调度折叠块");
-  assert.ok(htmlBeforePresetChange.includes('name="grace_sec"') && htmlBeforePresetChange.includes('name="misfire_policy"') && htmlBeforePresetChange.includes('name="overlap_policy"'));
-  assert.ok(htmlBeforePresetChange.includes('name="timezone"'));
-  assert.ok(htmlBeforePresetChange.includes('name="name"'), "名称应出现在默认表单中");
-  assert.equal(htmlBeforePresetChange.includes("<details class=\"adv-details\" open>"), false, "新建中台定时的高级选项默认应折叠");
-  assert.ok(htmlBeforePresetChange.includes('data-driver-switch="edge"'), "运行模式切换仍应可用来进入外部打卡");
+  // 2) 验证主列表按「触发源」与「设备与节点」分组视角渲染及 XSS 转义
+  const listSourceEl = makeMockContainer();
+  renderSchedulesView(listSourceEl, async () => {});
+  assert.ok(listSourceEl.innerHTML.includes("中台定时编排"));
+  assert.ok(listSourceEl.innerHTML.includes("各设备与助手自管定时"));
+  assert.ok(listSourceEl.innerHTML.includes("工作日 08:30"), "应以人话显示工作日 08:30");
+  assert.ok(listSourceEl.innerHTML.includes("并行+汇总"), "应渲染协作模式徽标");
+  assert.equal(listSourceEl.innerHTML.includes("<script>alert(1)</script>"), false, "任务名必须转义防 XSS");
+  assert.equal(listSourceEl.innerHTML.includes("<svg onload=alert(2)>"), false, "摘要必须转义防 XSS");
+  assert.equal(listSourceEl.innerHTML.includes("<img src=x"), false, "Agent 名必须转义防 XSS");
 
-  // 模拟用户先在 DOM 中改了草稿标记，切换预设后 innerHTML 引用未被重置，且 cron 输入框值同步更新
-  hubContainer.innerHTML += "<!-- user-draft-alive -->";
-  const cronInput = hubContainer.querySelector("#sch-cron-expr-input");
-  cronInput.value = "0 9 * * *";
-  hubContainer.trigger("#sch-cron-preset", "change", { target: { value: "*/15 * * * *" } });
-  assert.ok(hubContainer.innerHTML.endsWith("<!-- user-draft-alive -->"), "切换 Cron 预设严禁整块重绘清空用户草稿");
-  assert.equal(cronInput.value, "*/15 * * * *");
+  setState({ scheduleGroupMode: "device" });
+  const listDeviceEl = makeMockContainer();
+  renderSchedulesView(listDeviceEl, async () => {});
+  assert.ok(listDeviceEl.innerHTML.includes("跨设备联合编排"), "按设备视角时跨设备 Hub 定时应进入跨设备联合编排分组");
+  assert.ok(listDeviceEl.innerHTML.includes("自管打卡"));
+  assert.ok(listDeviceEl.innerHTML.includes("中台派发"));
+  setState({ scheduleGroupMode: "source" });
 
-  hubContainer.trigger("#sch-cron-preset", "change", { target: { value: "custom" } });
-  assert.equal(cronInput.value, "", "切到自定义 Cron 时应清空预设值供输入");
-  assert.equal(hubContainer.querySelector("#sch-custom-cron-wrap").classList.has("hidden"), false);
+  // 3) 打开新建 Hub 定时弹窗：验证 3 步向导、高级选项默认折叠、实时预览
+  resetScheduleModalState("hub", null);
+  setState({ showScheduleModal: "hub" });
+  const modalEl = makeMockContainer();
+  renderScheduleModal(modalEl, async () => {});
+  assert.ok(modalEl.innerHTML.includes('id="sch-modal-hub-form"'));
+  assert.ok(modalEl.innerHTML.includes("高级调度选项"));
+  assert.ok(modalEl.innerHTML.includes('name="grace_sec"') && modalEl.innerHTML.includes('name="misfire_policy"') && modalEl.innerHTML.includes('name="overlap_policy"'));
+  assert.ok(modalEl.innerHTML.includes('name="timezone"'));
+  assert.ok(modalEl.innerHTML.includes("data-sch-preview-text"));
+  assert.equal(modalEl.innerHTML.includes("<details class=\"adv-details\" open>"), false, "新建弹窗高级选项默认折叠");
 
-  // 4) 编辑已有 120m 外部自管条目：HTML 只读展示周期（不含 <select name="every">），且提交时绝不发送 every 字段
-  resetSchedulePanelState({ open: true, editingKey: "grok-bot:::custom-2h", driver: "edge" });
-  const edgeContainer = makeMockContainer();
-  renderSchedulesView(edgeContainer, async () => {});
-  const edgeHtml = edgeContainer.innerHTML;
-  assert.ok(edgeHtml.includes('id="edge-readonly-period"'), "编辑外部条目时应渲染只读周期展示");
-  assert.ok(edgeHtml.includes("<details class=\"adv-details\" open>"), "编辑已有外部打卡任务时应自动展开高级调度选项");
-  assert.ok(edgeHtml.includes("高级调度选项（含外部打卡模式）"));
-  assert.ok(edgeHtml.includes('name="triggerable"'));
-  assert.equal(edgeHtml.includes('id="edge-every-select"'), false, "编辑外部条目时不得渲染周期下拉框");
-  assert.equal(edgeHtml.includes("<script>alert(1)</script>"), false, "任务名必须转义防 XSS");
-  assert.equal(edgeHtml.includes("<svg onload=alert(2)>"), false, "摘要必须转义防 XSS");
-  assert.equal(edgeHtml.includes("<img src=x"), false, "Agent 名必须转义防 XSS");
+  // 4) 编辑 Hub 定时抽屉：包含已暂停参与 Agent（dev-win--codex）仍可编辑，且 refreshScheduleDrawerStatus 不破坏表单草稿
+  setState({ showScheduleModal: null, selectedScheduleKey: "__hub__:::hub-cross-job", scheduleDrawerTab: "edit" });
+  const hubDrawerEl = makeMockContainer();
+  renderScheduleDrawer(hubDrawerEl, async () => {});
+  assert.ok(hubDrawerEl.innerHTML.includes('id="sch-drawer-hub-form"'));
+  assert.ok(hubDrawerEl.innerHTML.includes('value="dev-win--codex"'), "被暂停的已选参与 Agent 在编辑抽屉中仍应保留可见");
+  assert.ok(hubDrawerEl.innerHTML.includes("已暂停"));
+  hubDrawerEl.innerHTML += "<!-- hub-form-draft-alive -->";
+  refreshScheduleDrawerStatus(hubDrawerEl);
+  assert.ok(hubDrawerEl.innerHTML.endsWith("<!-- hub-form-draft-alive -->"), "长轮询局部刷新不得破坏 Hub 抽屉表单草稿");
 
-  // 拦截 api.upsertSchedule 验证编辑外部条目提交的 payload 不含 every
+  // 5) 编辑已有 120m 外部自管条目抽屉：排期只读展示，提交仅发观测字段，严禁含 every / cron_expr / interval_min / timezone
+  setState({ selectedScheduleKey: "grok-bot:::custom-2h", scheduleDrawerTab: "edit" });
+  const edgeDrawerEl = makeMockContainer();
+  renderScheduleDrawer(edgeDrawerEl, async () => {});
+  assert.ok(edgeDrawerEl.innerHTML.includes('id="edge-readonly-period"'), "外部条目抽屉应渲染只读周期");
+  assert.ok(edgeDrawerEl.innerHTML.includes("每 2 小时"));
+  assert.equal(edgeDrawerEl.innerHTML.includes('name="every"'), false, "编辑外部条目不得渲染 every 控件");
+  assert.ok(edgeDrawerEl.innerHTML.includes('name="triggerable"'));
+
   const origUpsert = api.upsertSchedule;
   const origDoc = globalThis.document;
   let submittedArgs = null;
@@ -803,22 +847,16 @@ test("Web Console schedules view: no */6 preset, preset switch keeps draft, edit
   };
   globalThis.document = { getElementById: () => null };
   try {
-    const fakeForm = document.createElement ? null : (() => {
-      // 使用真实 FormData 构造器不可用时，通过自定义表单替身检验
-      return null;
-    })();
-    void fakeForm;
-    // 在 Node 环境下构造带 name 属性控件集合的真实 HTMLFormElement 不可用，验证 FormData 读取逻辑：
     const OriginalFormData = globalThis.FormData;
     globalThis.FormData = class MockFormData {
       constructor() {
         this._map = new Map([
-          ["driver", "edge"],
-          ["agent_id", "grok-bot"],
           ["name", "双小时巡检（改名）"],
-          ["id", "custom-2h"],
           ["summary", "仅修改备注"],
-          ["every", "15m"], // 就算浏览器意外塞入 every，data-editing-edge="1" 也必须拦截丢弃
+          ["grace_sec", "300"],
+          ["enabled", "1"],
+          ["every", "15m"],
+          ["cron_expr", "* * * * *"],
         ]);
       }
       get(k) {
@@ -826,22 +864,26 @@ test("Web Console schedules view: no */6 preset, preset switch keeps draft, edit
       }
     };
     try {
-      await edgeContainer.trigger("#form-create-schedule", "submit", {
+      await edgeDrawerEl.trigger("#sch-drawer-edge-form", "submit", {
         preventDefault() {},
-        currentTarget: { getAttribute: (k) => (k === "data-editing-edge" ? "1" : null) },
+        currentTarget: {},
       });
     } finally {
       globalThis.FormData = OriginalFormData;
     }
-    assert.ok(submittedArgs, "表单提交应调用 api.upsertSchedule");
+    assert.ok(submittedArgs, "外部抽屉提交应调用 api.upsertSchedule");
     assert.equal(submittedArgs.agentId, "grok-bot");
     assert.equal(submittedArgs.schId, "custom-2h");
-    assert.equal("every" in submittedArgs.payload, false, "编辑外部条目提交时严禁包含 every 字段");
+    assert.equal("every" in submittedArgs.payload, false, "严禁发送 every");
+    assert.equal("cron_expr" in submittedArgs.payload, false, "严禁发送 cron_expr");
+    assert.equal("interval_min" in submittedArgs.payload, false, "严禁发送 interval_min");
+    assert.equal("timezone" in submittedArgs.payload, false, "严禁发送 timezone");
     assert.equal(submittedArgs.payload.summary, "仅修改备注");
+    assert.equal(submittedArgs.payload.grace_sec, 300);
   } finally {
     api.upsertSchedule = origUpsert;
     globalThis.document = origDoc;
-    resetSchedulePanelState();
+    setState({ selectedScheduleKey: null, showScheduleModal: null });
   }
 });
 
@@ -1176,8 +1218,8 @@ test("target validation, edge period shrink safety, per-schedule window query, i
     const {
       isSchedulePanelOpen,
       renderSchedulesView,
-      resetSchedulePanelState,
     } = await import("../src/web/views/schedules.js");
+    const { renderScheduleModal, resetScheduleModalState } = await import("../src/web/components/schedule-modal.js");
     const { renderHomeView } = await import("../src/web/views/home.js");
     const { setState } = await import("../src/web/state.js");
 
@@ -1222,7 +1264,10 @@ test("target validation, edge period shrink safety, per-schedule window query, i
 
     setState({
       scheduleFilter: "all",
+      scheduleGroupMode: "source",
       scheduleSearch: "",
+      showScheduleModal: "hub",
+      selectedScheduleKey: null,
       state: {
         hub_url: rt.url,
         hub_timezone: "America/Los_Angeles",
@@ -1262,19 +1307,21 @@ test("target validation, edge period shrink safety, per-schedule window query, i
       },
     });
 
-    resetSchedulePanelState({ open: true, driver: "hub", preset: "0 9 * * *" });
+    resetScheduleModalState("hub", null);
     assert.equal(isSchedulePanelOpen(), true);
+    const modalContainer = makeRichMockContainer();
+    renderScheduleModal(modalContainer, async () => {});
+    assert.ok(modalContainer.innerHTML.includes('value="America/Los_Angeles"'), "表单默认时区应采用 hub_timezone");
+
     const schContainer = makeRichMockContainer();
     renderSchedulesView(schContainer, async () => {});
-    assert.ok(schContainer.innerHTML.includes('value="America/Los_Angeles"'), "表单默认时区应采用 hub_timezone");
-
     schContainer.innerHTML += "<!-- draft-kept -->";
     schContainer.trigger("#sch-search-input", "input", { target: { value: "空转" } });
-    assert.ok(schContainer.innerHTML.endsWith("<!-- draft-kept -->"), "搜索输入只应局部刷新列表，绝不能重绘破坏打开中的表单");
+    assert.ok(schContainer.innerHTML.endsWith("<!-- draft-kept -->"), "搜索输入只应局部刷新列表，绝不能重绘破坏页面结构");
     assert.ok(schContainer.querySelector("#schedules-list-region").innerHTML.includes("空转巡检"));
     assert.equal(schContainer.querySelector("#schedules-list-region").innerHTML.includes("执行中任务"), false);
 
-    resetSchedulePanelState({ open: false });
+    setState({ showScheduleModal: null, selectedScheduleKey: null });
     assert.equal(isSchedulePanelOpen(), false);
 
     const homeContainer = makeRichMockContainer();
@@ -1348,6 +1395,767 @@ test("Issue #33: edge cron 早于名义时点打卡归属本轮并顺延下次�
     const [status] = rt.schedules.listWithStatus("muse", afterGrace);
     assert.equal(status.health, "healthy");
     assert.equal(status.missed, false);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// 守护红线：
+// 1) 存量带 `REFERENCES agents(id) ON DELETE CASCADE` 外键的 schedules 表自动无损重建去外键；
+// 2) deleteAgent 仅删除该 Agent 的 driver='edge' 监控，绝不级联删除 driver='hub' 定时（含 __hub__ 与历史绑定条目）；
+// 3) workflow_runs.schedule_id 列平滑迁移。
+test("store migration strips schedules FK and deleteAgent preserves hub schedules while removing edge schedules", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-sch-fk-"));
+  const dbPath = path.join(dir, "hub.db");
+  try {
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL DEFAULT '', os_info TEXT NOT NULL DEFAULT '', transport TEXT NOT NULL DEFAULT 'longpoll', poll_interval_min INTEGER NOT NULL DEFAULT 5, max_concurrent INTEGER NOT NULL DEFAULT 4, summary TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', token_hash TEXT, token_prefix TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, last_seen_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE agents (id TEXT PRIMARY KEY, kind TEXT NOT NULL, device_id TEXT, worker_key TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'worker', platform TEXT NOT NULL DEFAULT 'generic', summary TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', skills_json TEXT NOT NULL DEFAULT '[]', tools_json TEXT NOT NULL DEFAULT '[]', models_json TEXT NOT NULL DEFAULT '[]', default_model TEXT NOT NULL DEFAULT '', approval_policy TEXT NOT NULL DEFAULT 'never', transport TEXT NOT NULL DEFAULT 'poll', poll_interval_min INTEGER NOT NULL DEFAULT 5, webhook_url TEXT NOT NULL DEFAULT '', webhook_secret TEXT NOT NULL DEFAULT '', webhook_header TEXT NOT NULL DEFAULT 'X-A2A-Signature', token_hash TEXT, token_prefix TEXT NOT NULL DEFAULT '', scopes_json TEXT NOT NULL DEFAULT '[]', metadata_json TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, last_seen_at INTEGER, active_task_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE tasks (id TEXT PRIMARY KEY, context_id TEXT NOT NULL, parent_task_id TEXT, run_id TEXT, step_index INTEGER, from_node TEXT NOT NULL, to_agent_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', input_text TEXT NOT NULL DEFAULT '', params_json TEXT NOT NULL DEFAULT '{}', attachments_json TEXT NOT NULL DEFAULT '[]', model TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 5, source TEXT NOT NULL DEFAULT 'direct', schedule_id TEXT, progress_json TEXT NOT NULL DEFAULT '{}', receipt_json TEXT, error_message TEXT, retry_count INTEGER NOT NULL DEFAULT 0, max_retries INTEGER NOT NULL DEFAULT 2, timeout_sec INTEGER NOT NULL DEFAULT 600, claimed_by TEXT, claimed_at INTEGER, lease_until INTEGER, leader_notified INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER, resolved_at INTEGER, changed_seq INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE workflow_runs (id TEXT PRIMARY KEY, context_id TEXT NOT NULL, playbook_id TEXT, playbook_name TEXT NOT NULL DEFAULT '', from_node TEXT NOT NULL DEFAULT 'owner', title TEXT NOT NULL DEFAULT '', goal_text TEXT NOT NULL DEFAULT '', attachments_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'running', current_step_index INTEGER NOT NULL DEFAULT 0, steps_json TEXT NOT NULL DEFAULT '[]', step_states_json TEXT NOT NULL DEFAULT '[]', final_summary TEXT NOT NULL DEFAULT '', error_message TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER);
+      CREATE TABLE schedules (
+        id TEXT NOT NULL,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        driver TEXT NOT NULL DEFAULT 'edge',
+        cron_expr TEXT NOT NULL DEFAULT '',
+        interval_min INTEGER NOT NULL DEFAULT 60,
+        timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+        summary TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (agent_id, id)
+      );
+      INSERT INTO agents (id, kind, name, created_at, updated_at) VALUES ('a1', 'cloud', 'Agent 1', 1000, 1000);
+      INSERT INTO schedules (id, agent_id, name, driver, cron_expr, interval_min, summary, enabled)
+      VALUES ('legacy-hub', 'a1', '历史Hub定时', 'hub', '0 9 * * *', 1440, '旧摘要', 1),
+             ('legacy-edge', 'a1', '历史Edge打卡', 'edge', '', 60, '打卡', 1);
+    `);
+    rawDb.close();
+
+    const store = new HubStore(dbPath);
+    const tableSql = store.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='schedules'").get()?.sql || "";
+    assert.equal(/REFERENCES\s+agents/i.test(tableSql), false, "迁移后 schedules 建表 SQL 严禁再含 REFERENCES agents 外键");
+    const wfCols = store.db.prepare("PRAGMA table_info(workflow_runs)").all().map((c) => c.name);
+    assert.ok(wfCols.includes("schedule_id"), "workflow_runs 应自动迁移增加 schedule_id 列");
+
+    // 虚拟归属 __hub__ 可直接写入
+    const hubSch = store.upsertSchedule({
+      id: "virtual-hub",
+      agent_id: "__hub__",
+      name: "全局中台定时",
+      driver: "hub",
+      cron_expr: "0 8 * * *",
+      task_template: { mode: "direct", to: ["a1"], input_text: "hi" },
+    });
+    assert.equal(hubSch.agent_id, "__hub__");
+
+    // 删除 a1：清理 legacy-edge，但保留 legacy-hub 与 virtual-hub
+    assert.equal(store.deleteAgent("a1"), true);
+    assert.equal(store.getSchedule("a1", "legacy-edge"), null, "删除 Agent 应清理其 edge 监控");
+    assert.ok(store.getSchedule("a1", "legacy-hub"), "删除 Agent 绝不能误删 driver=hub 定时");
+    assert.ok(store.getSchedule("__hub__", "virtual-hub"), "删除参与 Agent 绝不能影响 __hub__ 定时");
+    store.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// 守护红线：
+// 1) 中台级 REST API（POST/PUT/DELETE /api/v1/schedules、trigger、ack）严格仅机主可用（Worker/Leader 返回 403）；
+// 2) 修改 Hub 定时执行人/模式时保留历史执行记录；
+// 3) 端到端覆盖 fanout_summarize（2 步并行+汇总）与 playbook（默认跳过人工确认），验证 workflow_runs.schedule_id 同步、
+//    paused_error 与多目标任一失败精准反映到 listWithStatus、overlap 防重入与 target_paused 跳过。
+test("hub schedules REST API, fanout_summarize & playbook E2E, history retention on target change, and workflow sync", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-hub-wf-sch-"));
+  const ownerToken = "ah_hub_wf_owner";
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    withDeviceDaemon: false,
+    env: { AH_API_TOKEN: ownerToken },
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: ownerToken });
+    const aRes = await owner.post("/api/v1/agents", { id: "alpha", name: "Alpha", role: "worker", platform: "generic" });
+    const bRes = await owner.post("/api/v1/agents", { id: "beta", name: "Beta", role: "worker", platform: "generic" });
+    const mRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
+
+    const cliA = new GatewayClient(rt.url, { token: aRes.token });
+    const cliB = new GatewayClient(rt.url, { token: bRes.token });
+    const cliM = new GatewayClient(rt.url, { token: mRes.token });
+
+    // 1) 权限校验：Worker 无权调中台级定时写接口；Leader 对 ≥30 分钟中台定时拥有管理权（<30 分钟被拦截）
+    await assert.rejects(
+      () => cliM.post("/api/v1/schedules", { name: "过频", cron_expr: "*/10 * * * *", task_template: { to: ["alpha"], input_text: "x" } }),
+      (err) => err.status === 400 && err.code === "leader_interval_too_short"
+    );
+    await assert.rejects(
+      () => cliA.post("/api/v1/schedules", { name: "越权", cron_expr: "0 9 * * *", task_template: { to: ["alpha"], input_text: "x" } }),
+      (err) => err.status === 403
+    );
+
+    // 2) 创建 fanout_summarize 定时任务（并行 alpha+beta，汇总 muse）
+    const created = await owner.post("/api/v1/schedules", {
+      id: "daily-fanout-sum",
+      name: "每日双路并行汇总",
+      cron_expr: "0 9 * * *",
+      timezone: "UTC",
+      task_template: {
+        mode: "fanout_summarize",
+        to: ["alpha", "beta"],
+        summarize_by: "muse",
+        summarize_prompt: "请汇总两路结果",
+        input_text: "收集今日信息",
+      },
+    });
+    assert.equal(created.schedule.agent_id, "__hub__");
+    assert.equal(created.schedule.driver, "hub");
+
+    // 立即触发 -> 生成 workflow_run（带 schedule_id）与第 1 步 2 个并行任务
+    const trig1 = await owner.post("/api/v1/schedules/daily-fanout-sum/trigger", {});
+    assert.ok(trig1.workflow_run?.id);
+    assert.equal(trig1.workflow_run.schedule_id, "daily-fanout-sum");
+    assert.equal(trig1.tasks.length, 2);
+
+    // 运行中时，tick() 到期必须被 overlap_skipped 拦截
+    rt.store.upsertSchedule({ id: "daily-fanout-sum", agent_id: "__hub__", next_run_at: Date.now() - 1000 }, { eventType: null });
+    const overlapTick = rt.schedules.tick(Date.now());
+    assert.ok(overlapTick.skipped.some((s) => s.id === "daily-fanout-sum" && s.reason === "overlap_skipped"));
+
+    // 第 1 步两个 Agent 完成 -> 自动触发第 2 步 muse 汇总
+    const [tA, tB] = trig1.tasks;
+    await cliA.claimTask(tA.id);
+    await cliA.complete(tA.id, { summary: "Alpha 产出" });
+    await cliB.claimTask(tB.id);
+    await cliB.complete(tB.id, { summary: "Beta 产出" });
+
+    // 第 1 步刚完时 workflow 处于第 2 步 running，listWithStatus 应识别为 running
+    const midStatus = (await owner.get("/api/v1/schedules")).schedules.find((s) => s.id === "daily-fanout-sum");
+    assert.equal(midStatus.health, "running");
+    assert.equal(midStatus.mode, "fanout_summarize");
+    assert.equal(midStatus.summarize_by, "muse");
+    assert.deepEqual(midStatus.resolved_targets, ["alpha", "beta", "muse"]);
+
+    const step2Tasks = rt.store.listTasks({ run_id: trig1.workflow_run.id, step_index: 1 });
+    assert.equal(step2Tasks.length, 1);
+    assert.equal(step2Tasks[0].to_agent_id, "muse");
+    assert.equal(step2Tasks[0].schedule_id, "daily-fanout-sum");
+
+    await cliM.claimTask(step2Tasks[0].id);
+    await cliM.complete(step2Tasks[0].id, { summary: "Muse 汇总结论" });
+
+    const doneStatus = (await owner.get("/api/v1/schedules")).schedules.find((s) => s.id === "daily-fanout-sum");
+    assert.equal(doneStatus.health, "healthy");
+    assert.equal(doneStatus.last_outcome, "completed");
+    assert.equal(doneStatus.last_run.workflow_status, "completed");
+    assert.equal(doneStatus.last_run.targets_summary.length, 3);
+    assert.equal(doneStatus.recent_runs.filter((r) => r.source === "workflow").length, 1, "2 步协作应聚合为 1 轮次记录而非 3 条碎片");
+    assert.equal(doneStatus.recent_runs.filter((r) => r.state === "skipped_overlap").length, 1, "并发防重入跳过也应保留在时间线中");
+
+    // 3) 修改执行人（甚至某目标已禁用）及模式 -> 必须保存成功且历史 recent_runs 完整保留
+    rt.store.updateAgent("beta", { enabled: false });
+    await owner.put("/api/v1/schedules/daily-fanout-sum", {
+      name: "改版后直派",
+      cron_expr: "30 9 * * *",
+      task_template: { mode: "direct", to: ["alpha", "beta"], input_text: "改版任务" },
+    });
+    const afterEdit = (await owner.get("/api/v1/schedules")).schedules.find((s) => s.id === "daily-fanout-sum");
+    assert.equal(afterEdit.name, "改版后直派");
+    assert.equal(afterEdit.mode, "direct");
+    assert.equal(afterEdit.recent_runs.filter((r) => r.source === "workflow").length, 1, "修改执行人与模式不得丢失历史记录");
+    rt.store.updateAgent("beta", { enabled: true });
+
+    // 4) 模板定时（feature-dev 含 confirm_after:true）：默认 skip_confirm=true，无人值守顺畅跑通并感知失败与 ack
+    await owner.post("/api/v1/schedules", {
+      id: "nightly-dev",
+      name: "夜间功能巡检开发",
+      cron_expr: "0 2 * * *",
+      timezone: "UTC",
+      task_template: {
+        mode: "playbook",
+        playbook_id: "feature-dev",
+        step_agents: { plan: ["muse"], code: ["alpha"], verify: ["beta"] },
+        skip_steps: ["ui"],
+        skip_confirm: true,
+        input_text: "夜间自动修复并验证",
+      },
+    });
+    const pbTrig = await owner.post("/api/v1/schedules/nightly-dev/trigger", {});
+    const pbRunId = pbTrig.workflow_run.id;
+    assert.equal(pbTrig.workflow_run.steps.every((s) => s.confirm_after === false), true, "skip_confirm=true 应自动关闭确认卡点");
+
+    // 第 1 步完成直接进第 2 步（不卡在 waiting_confirm）
+    await cliM.claimTask(pbTrig.tasks[0].id);
+    await cliM.complete(pbTrig.tasks[0].id, { summary: "方案完成" });
+    const pbRunMid = rt.store.getWorkflowRun(pbRunId);
+    assert.equal(pbRunMid.status, "running");
+    assert.equal(pbRunMid.current_step_index, 1);
+
+    // 第 2 步失败 -> workflow 进入 paused_error，定时条目标红 failing，ack 后消红
+    const codeTask = rt.store.listTasks({ run_id: pbRunId, step_index: 1 })[0];
+    await cliA.claimTask(codeTask.id);
+    await cliA.fail(codeTask.id, { error: "编译报错" });
+    const pbFailView = (await owner.get("/api/v1/schedules")).schedules.find((s) => s.id === "nightly-dev");
+    assert.equal(pbFailView.health, "failing");
+    assert.match(pbFailView.last_run.error_message, /编译报错/);
+
+    await owner.post("/api/v1/schedules/nightly-dev/ack", {});
+    const pbAckedView = (await owner.get("/api/v1/schedules")).schedules.find((s) => s.id === "nightly-dev");
+    assert.notEqual(pbAckedView.health, "failing");
+
+    // 5) 删除中台定时条目
+    await owner.del("/api/v1/schedules/nightly-dev");
+    const afterDel = (await owner.get("/api/v1/schedules")).schedules.some((s) => s.id === "nightly-dev");
+    assert.equal(afterDel, false);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// 守护红线：cron-human.js 人话时间双向转换、极简标签格式化与浏览器端下次触发预览精确可靠
+test("cron-human.js: bidirectional conversion, human labels, and next-run preview", async () => {
+  const {
+    cronToHumanState,
+    formatHumanSchedule,
+    humanToCron,
+    previewNextRunText,
+  } = await import("../src/web/cron-human.js");
+
+  assert.deepEqual(humanToCron({ freq: "daily", hour: 8, minute: 30 }).cron_expr, "30 8 * * *");
+  assert.deepEqual(humanToCron({ freq: "weekdays", hour: 9, minute: 0 }).cron_expr, "0 9 * * 1-5");
+  assert.deepEqual(humanToCron({ freq: "weekly", hour: 8, minute: 30, weekdays: [5, 1, 3] }).cron_expr, "30 8 * * 1,3,5");
+  assert.deepEqual(humanToCron({ freq: "monthly", hour: 10, minute: 0, monthDay: 1 }).cron_expr, "0 10 1 * *");
+  assert.deepEqual(humanToCron({ freq: "interval", intervalVal: 15, intervalUnit: "m" }).cron_expr, "*/15 * * * *");
+  assert.deepEqual(humanToCron({ freq: "interval", intervalVal: 6, intervalUnit: "d" }), {
+    cron_expr: "",
+    every: "6d",
+    interval_min: 8640,
+  });
+
+  assert.equal(cronToHumanState("30 8 * * *").freq, "daily");
+  assert.equal(cronToHumanState("0 9 * * 1-5").freq, "weekdays");
+  assert.deepEqual(cronToHumanState("30 8 * * 1,3,5").weekdays, [1, 3, 5]);
+  assert.equal(cronToHumanState("0 10 1 * *").monthDay, 1);
+  assert.equal(cronToHumanState("*/15 * * * *").intervalVal, 15);
+  assert.equal(cronToHumanState("", 8640).intervalUnit, "d");
+  assert.equal(cronToHumanState("15 9 1,15 * *").freq, "custom");
+
+  assert.equal(formatHumanSchedule({ cron_expr: "30 8 * * *" }), "每天 08:30");
+  assert.equal(formatHumanSchedule({ cron_expr: "0 9 * * 1-5" }), "工作日 09:00");
+  assert.equal(formatHumanSchedule({ cron_expr: "30 8 * * 1,3,5" }), "每周一、三、五 08:30");
+  assert.equal(formatHumanSchedule({ cron_expr: "0 10 1 * *" }), "每月 1 日 10:00");
+  assert.equal(formatHumanSchedule({ cron_expr: "*/15 * * * *" }), "每 15 分钟");
+  assert.equal(formatHumanSchedule({ cron_expr: "", interval_min: 8640 }), "每 6 天");
+  assert.equal(formatHumanSchedule({ cron_expr: "15 9 1,15 * *" }), "15 9 1,15 * *");
+
+  const anchor = Date.parse("2026-11-26T10:00:00+08:00");
+  assert.equal(previewNextRunText({ cron_expr: "0 20 * * *" }, "Asia/Shanghai", anchor), "下次触发：今天 20:00");
+  assert.equal(previewNextRunText({ cron_expr: "30 8 * * *" }, "Asia/Shanghai", anchor), "下次触发：明天 08:30");
+  assert.equal(previewNextRunText({ cron_expr: "0 9 4 12 *" }, "Asia/Shanghai", anchor), "下次触发：12月4日 09:00");
+  assert.equal(previewNextRunText({ cron_expr: "invalid-cron" }, "Asia/Shanghai", anchor), "Cron 表达式格式有误");
+});
+
+// Phase 2 守护红线：
+// 1) Leader 管理全部 Hub 定时（含机主创建的）+ created_by/updated_by 来源审计列迁移与解析；
+// 2) ≥30 分钟防刷护栏（拦截 every/interval_min/复杂 Cron 如 */5 与 0,15,30,45），机主 5 分钟依然放行；
+// 3) Worker / Device 严禁写入 Hub 定时（403）；
+// 4) Edge 自管定时铁律：Leader 尝试修改/删除/触发/ack Edge 定时严格 403 edge_self_managed；
+// 5) ExternalNotifier 收到 schedule.leader_changed 立即推送机主（无论 AH_NOTIFY_ON）；
+// 6) Edge 抽屉「派任务让它调整」按钮写入 showDispatchModal + dispatchGoalPrefill，Hub 抽屉展示来源审计。
+test("Phase 2: Leader Hub schedule governance, 30m guardrail, Edge immutability, notifier audit, and drawer UX", async () => {
+  const { LEADER_MIN_INTERVAL_MIN } = await import("../src/core/schedules.mjs");
+  assert.equal(LEADER_MIN_INTERVAL_MIN, 30);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-sch-phase2-"));
+  const ownerToken = "ah_p2_owner_tok";
+  const sentAlerts = [];
+
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    withDeviceDaemon: false,
+    env: {
+      AH_API_TOKEN: ownerToken,
+      AH_NOTIFY_ON: "action",
+      AH_BARK_URL: "https://bark.example.test/push",
+    },
+  });
+  rt.notifier.fetchFn = async (_url, init) => {
+    sentAlerts.push(JSON.parse(init.body));
+    return { ok: true, status: 200 };
+  };
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: ownerToken });
+    const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
+    const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker", platform: "generic" });
+    const devRes = await owner.post("/api/v1/devices", { id: "mac-1", name: "Mac 1" });
+
+    const muse = new GatewayClient(rt.url, { token: museRes.token });
+    const worker = new GatewayClient(rt.url, { token: workerRes.token });
+    const device = new GatewayClient(rt.url, { token: devRes.token });
+
+    // 1) 机主可创建 5 分钟 / 15 分钟高频 Hub 定时；Leader 试图设 <30 分钟被精确拦截
+    const ownerFast = await owner.post("/api/v1/schedules", {
+      id: "owner-fast-job",
+      name: "机主高频巡检",
+      every: "5m",
+      task_template: { to: ["worker-a"], input_text: "快速检查" },
+    });
+    assert.equal(ownerFast.schedule.created_by, "owner");
+    assert.equal(ownerFast.schedule.updated_by, "owner");
+
+    const ownerFifteen = await owner.post("/api/v1/schedules", {
+      id: "owner-15m-job",
+      name: "机主15分定时",
+      interval_min: 15,
+      task_template: { to: ["worker-a"], input_text: "15m check" },
+    });
+    assert.equal(ownerFifteen.schedule.interval_min, 15);
+
+    for (const badTiming of [
+      { every: "15m" },
+      { interval_min: 10 },
+      { cron_expr: "*/5 * * * *" },
+      { cron_expr: "0,15,30,45 * * * *" },
+      { cron_expr: "0,10,20,30,40,50 * * * *" },
+      { cron_expr: "10,50 * * * *" },
+    ]) {
+      await assert.rejects(
+        () =>
+          muse.post("/api/v1/schedules", {
+            name: "高频探测",
+            ...badTiming,
+            task_template: { to: ["worker-a"], input_text: "ping" },
+          }),
+        (err) => err.status === 400 && err.code === "leader_interval_too_short"
+      );
+    }
+
+    // 2) Worker 与 Device 调用 /api/v1/schedules 读写接口严格 403
+    for (const badCli of [worker, device]) {
+      await assert.rejects(() => badCli.get("/api/v1/schedules"), (err) => err.status === 403);
+      await assert.rejects(
+        () =>
+          badCli.post("/api/v1/schedules", {
+            name: "非法创建",
+            every: "1h",
+            task_template: { to: ["worker-a"], input_text: "bad" },
+          }),
+        (err) => err.status === 403
+      );
+      await assert.rejects(
+        () => badCli.put("/api/v1/schedules/owner-fast-job", { enabled: false }),
+        (err) => err.status === 403
+      );
+      await assert.rejects(
+        () => badCli.post("/api/v1/schedules/owner-fast-job/trigger", {}),
+        (err) => err.status === 403
+      );
+      await assert.rejects(
+        () => badCli.post("/api/v1/schedules/owner-fast-job/ack", {}),
+        (err) => err.status === 403
+      );
+      await assert.rejects(() => badCli.del("/api/v1/schedules/owner-fast-job"), (err) => err.status === 403);
+    }
+
+    // 3) Leader 新建/修改/暂停/恢复/触发/删除 Hub 定时（含机主建的定时）+ 来源审计 + 通知推送
+    const leaderCreated = await muse.post("/api/v1/schedules", {
+      id: "leader-hourly",
+      name: "总管每小时日报",
+      every: "1h",
+      task_template: { to: ["worker-a"], input_text: "汇总状态" },
+    });
+    assert.equal(leaderCreated.schedule.created_by, "muse");
+    assert.equal(leaderCreated.schedule.updated_by, "muse");
+
+    // 边界 30 分钟正好放行
+    const leader30m = await muse.post("/api/v1/schedules", {
+      id: "leader-30m",
+      name: "总管半小时巡检",
+      cron_expr: "*/30 * * * *",
+      task_template: { to: ["worker-a"], input_text: "30m check" },
+    });
+    assert.equal(leader30m.schedule.interval_min, 30);
+
+    // Leader 修改机主建的定时（不改周期可改名/暂停，updated_by 记为 muse，created_by 保持 owner；但恢复 <30m 高频定时必被拦截）
+    await muse.put("/api/v1/schedules/owner-fast-job", { name: "机主高频巡检（总管调整名）" });
+    await muse.put("/api/v1/schedules/owner-fast-job", { enabled: false });
+    await assert.rejects(
+      () => muse.put("/api/v1/schedules/owner-fast-job", { enabled: true }),
+      (err) => err.status === 400 && err.code === "leader_interval_too_short"
+    );
+
+    const listFromLeader = (await muse.get("/api/v1/schedules")).schedules;
+    const editedOwnerSch = listFromLeader.find((s) => s.id === "owner-fast-job");
+    assert.equal(editedOwnerSch.created_by, "owner");
+    assert.equal(editedOwnerSch.created_by_name, "机主");
+    assert.equal(editedOwnerSch.updated_by, "muse");
+    assert.equal(editedOwnerSch.updated_by_name, "Muse");
+
+    await owner.put("/api/v1/schedules/owner-fast-job", { enabled: true });
+
+    // ≥30m 的定时可由 Leader 正常暂停与恢复
+    await muse.put("/api/v1/schedules/leader-hourly", { enabled: false });
+    await muse.put("/api/v1/schedules/leader-hourly", { enabled: true });
+
+    const ownerTrig = await muse.post("/api/v1/schedules/owner-fast-job/trigger", {});
+    assert.equal(ownerTrig.task.from_node, "muse", "Leader 触发定时任务的 from_node 须记录为 Leader 自身 ID");
+
+    const leaderSchView = listFromLeader.find((s) => s.id === "leader-hourly");
+    assert.equal(leaderSchView.created_by, "muse");
+    assert.equal(leaderSchView.created_by_name, "Muse");
+
+    await muse.del("/api/v1/schedules/owner-fast-job");
+    assert.equal(rt.store.getSchedule("__hub__", "owner-fast-job"), null);
+
+    // 验证 ExternalNotifier 推送了 created / updated / paused / resumed / deleted 审计通知
+    await new Promise((r) => setTimeout(r, 20));
+    const expectedTitles = [
+      "a2a-hub · 总管新建了定时任务",
+      "a2a-hub · 总管修改了定时任务",
+      "a2a-hub · 总管暂停了定时任务",
+      "a2a-hub · 总管恢复了定时任务",
+      "a2a-hub · 总管删除了定时任务",
+    ];
+    for (const t of expectedTitles) {
+      assert.ok(sentAlerts.some((a) => a.title === t), `缺少审计推送标题: ${t}`);
+    }
+    const createdAlert = sentAlerts.find((a) => a.title === "a2a-hub · 总管新建了定时任务" && a.body.includes("总管每小时日报"));
+    assert.ok(createdAlert, "审计推送正文应包含定时名称");
+    assert.ok(createdAlert.body.includes("总管: Muse"), `审计推送正文应包含总管显示名: ${createdAlert.body}`);
+
+    // 4) Edge 自管定时铁律：Leader 不可修改/删除/触发/ack Edge 定时
+    await worker.post("/api/v1/schedules/worker-edge-cron/runs", {
+      name: "外部脚本日报",
+      cron_expr: "0 8 * * *",
+      summary: "ok",
+    });
+
+    for (const fn of [
+      () => muse.put("/api/v1/schedules/worker-edge-cron", { name: "篡改" }),
+      () => muse.del("/api/v1/schedules/worker-edge-cron"),
+      () => muse.post("/api/v1/schedules/worker-edge-cron/trigger", {}),
+      () => muse.post("/api/v1/schedules/worker-edge-cron/ack", {}),
+      () => Promise.resolve().then(() => rt.schedules.upsertForAgent("worker-a", "worker-edge-cron", { name: "篡改" }, { actor: { kind: "agent", id: "muse", role: "leader" } })),
+      () => Promise.resolve().then(() => rt.schedules.deleteForAgent("worker-a", "worker-edge-cron", { actor: { kind: "agent", id: "muse", role: "leader" } })),
+    ]) {
+      await assert.rejects(fn, (err) => (err.status === 403 || err.statusCode === 403) && err.code === "edge_self_managed");
+    }
+
+    // 5) Web 前端：Edge 抽屉「派任务让它调整」按钮与 Hub 抽屉来源审计展示
+    const { renderScheduleDrawer } = await import("../src/web/components/schedule-drawer.js");
+    const { renderDispatchModal, resetDispatchModalState } = await import("../src/web/components/dispatch-modal.js");
+    const { setState, store } = await import("../src/web/state.js");
+
+    function makeDrawerMock() {
+      const listeners = new Map();
+      const elements = new Map();
+      return {
+        innerHTML: "",
+        querySelector(sel) {
+          if (!elements.has(sel)) {
+            elements.set(sel, {
+              addEventListener(ev, fn) {
+                listeners.set(`${sel}:${ev}`, fn);
+              },
+              getAttribute: () => null,
+            });
+          }
+          return elements.get(sel);
+        },
+        querySelectorAll() {
+          return [];
+        },
+        trigger(sel, ev, eventObj) {
+          const fn = listeners.get(`${sel}:${ev}`);
+          if (!fn) throw new Error(`未绑定事件 ${sel}:${ev}`);
+          return fn(eventObj);
+        },
+      };
+    }
+
+    const latestSchedules = (await owner.get("/api/v1/schedules")).schedules;
+    const latestAgents = rt.store.listAgents();
+    setState({
+      scheduleDrawerTab: "edit",
+      showDispatchModal: false,
+      dispatchGoalPrefill: "",
+      dispatchPreselect: [],
+      selectedScheduleKey: "worker-a:::worker-edge-cron",
+      state: {
+        hub_url: rt.url,
+        agents: latestAgents,
+        devices: [],
+        playbooks: rt.store.listPlaybooks(),
+        schedules: latestSchedules,
+      },
+    });
+
+    const drawerRoot = makeDrawerMock();
+    renderScheduleDrawer(drawerRoot, async () => {});
+    assert.ok(drawerRoot.innerHTML.includes("派任务让它调整"), "Edge 抽屉应包含「派任务让它调整」按钮");
+    assert.ok(drawerRoot.innerHTML.includes("sch-edge-dispatch-adjust"));
+
+    drawerRoot.trigger("#sch-edge-dispatch-adjust", "click", {});
+    assert.equal(store.showDispatchModal, true);
+    assert.equal(store.dispatchMode, "quick");
+    assert.deepEqual(store.dispatchPreselect, ["worker-a"]);
+    assert.ok(store.dispatchGoalPrefill.includes("外部脚本日报"));
+    assert.ok(store.dispatchGoalPrefill.includes("worker-edge-cron"));
+
+    resetDispatchModalState();
+    const modalRoot = makeDrawerMock();
+    renderDispatchModal(modalRoot, async () => {});
+    assert.ok(modalRoot.innerHTML.includes("外部脚本日报"), "dispatch-modal 应预填 dispatchGoalPrefill");
+
+    // Hub 抽屉显示来源审计
+    setState({ selectedScheduleKey: "__hub__:::leader-hourly", scheduleDrawerTab: "edit" });
+    const hubDrawerRoot = makeDrawerMock();
+    renderScheduleDrawer(hubDrawerRoot, async () => {});
+    assert.ok(hubDrawerRoot.innerHTML.includes("由 Muse 创建"), `Hub 抽屉应展示来源审计: ${hubDrawerRoot.innerHTML.slice(0, 800)}`);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1/P2 回归钉子：恢复高频拦截、非改排期放行、权限白名单、Playbook跳过、paused_error解锁、__hub__过滤与安全检查", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-sch-reg-"));
+  const ownerToken = "ah_reg_owner_tok";
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    withDeviceDaemon: false,
+    env: { AH_API_TOKEN: ownerToken, AH_TIMEZONE: "Asia/Shanghai" },
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: ownerToken });
+    const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
+    const a1Res = await owner.post("/api/v1/agents", { id: "agent-1", name: "Agent 1", role: "worker", platform: "generic" });
+    const a2Res = await owner.post("/api/v1/agents", { id: "agent-2", name: "Agent 2", role: "worker", platform: "generic" });
+    const ctlRes = await owner.post("/api/v1/admin/controllers", { name: "外部控制端" });
+    const devRes = await owner.post("/api/v1/devices", { id: "dev-x", name: "Dev X" });
+
+    const muse = new GatewayClient(rt.url, { token: museRes.token });
+    const a1 = new GatewayClient(rt.url, { token: a1Res.token });
+    const ctl = new GatewayClient(rt.url, { token: ctlRes.token });
+
+    // P2-1: 禁止创建保留 ID __hub__ 的 Agent
+    await assert.rejects(
+      () => owner.post("/api/v1/agents", { id: "__hub__", name: "冒充Hub", role: "worker" }),
+      (err) => err.status === 400 && err.code === "reserved_agent_id"
+    );
+    assert.throws(
+      () => rt.store.createAgent({ id: "__hub__", name: "直接创建" }),
+      (err) => err.statusCode === 400 && err.code === "reserved_agent_id"
+    );
+
+    // P2-3: core/schedules.mjs 不得反向依赖 web/cron-human.js
+    const schedulesSrc = fs.readFileSync(path.resolve("src/core/schedules.mjs"), "utf8");
+    assert.equal(schedulesSrc.includes("cron-human"), false, "core 层不得反向依赖 src/web/cron-human.js");
+
+    // P1-1 & P1-2: 机主暂停的高频 <30m 定时不可被 Leader 恢复；但未改排期（含重传相同排期）改名/暂停放行
+    await owner.post("/api/v1/schedules", {
+      id: "owner-paused-5m",
+      name: "机主已暂停高频",
+      every: "5m",
+      enabled: false,
+      task_template: { to: ["agent-1"], input_text: "fast" },
+    });
+    await assert.rejects(
+      () => muse.put("/api/v1/schedules/owner-paused-5m", { enabled: true }),
+      (err) => err.status === 400 && err.code === "leader_interval_too_short"
+    );
+    await owner.put("/api/v1/schedules/owner-paused-5m", { enabled: true });
+    const renamedSameTiming = await muse.put("/api/v1/schedules/owner-paused-5m", {
+      name: "重传相同排期改名",
+      every: "5m",
+      interval_min: 5,
+      timezone: "Asia/Shanghai",
+    });
+    assert.equal(renamedSameTiming.schedule.name, "重传相同排期改名");
+    const pausedSameTiming = await muse.put("/api/v1/schedules/owner-paused-5m", {
+      enabled: false,
+      interval_min: 5,
+    });
+    assert.equal(pausedSameTiming.schedule.enabled, false);
+
+    // P1-2 前端: 编辑已有定时未动时间控件时，buildHubSchedulePayload 不携带排期字段
+    const { createHubFormDraft, buildHubSchedulePayload } = await import("../src/web/components/schedule-form.js");
+    const ownerFastRow = rt.schedules.listWithStatus().find((s) => s.id === "owner-paused-5m");
+    const draftEdit = createHubFormDraft({
+      existing: ownerFastRow,
+      agents: rt.store.listAgents(),
+      playbooks: rt.store.listPlaybooks(),
+    });
+    draftEdit.name = "前端仅改名";
+    const editPayload = buildHubSchedulePayload(draftEdit, { isCreate: false });
+    assert.equal(editPayload.cron_expr, undefined);
+    assert.equal(editPayload.every, undefined);
+    assert.equal(editPayload.interval_min, undefined);
+    assert.equal(editPayload.timezone, undefined);
+
+    // 跨午夜（50,10 0,23 * * *）与每月 1 号短间隔 Cron（0,10 0 1 * *）被护栏拦截
+    for (const badCron of ["50,10 0,23 * * *", "0,10 0 1 * *"]) {
+      await assert.rejects(
+        () => muse.post("/api/v1/schedules", {
+          name: "跨界高频",
+          cron_expr: badCron,
+          task_template: { to: ["agent-1"], input_text: "ping" },
+        }),
+        (err) => err.status === 400 && err.code === "leader_interval_too_short"
+      );
+    }
+
+    // P2-2: instruction_overrides 数组元素中夹带执行控制字段被拦截
+    await assert.rejects(
+      () => owner.post("/api/v1/schedules", {
+        name: "恶意覆盖",
+        every: "1h",
+        task_template: {
+          mode: "playbook",
+          playbook_id: "research-synth",
+          step_agents: { gather: ["agent-1"], synthesize: ["agent-2"] },
+          instruction_overrides: { s1: [{ command: "id" }] },
+          input_text: "bad",
+        },
+      }),
+      (err) => err.status === 400 && err.code === "exec_control_key_forbidden"
+    );
+
+    // P1-3: 服务层白名单默认拒绝（controller / device 直调 upsertForAgent / deleteForAgent 操作他人 Edge 一律 403）
+    await a1.post("/api/v1/schedules/agent1-edge/runs", { name: "A1自管", every: "1h", summary: "ok" });
+    for (const badActor of [
+      { kind: "controller", id: "ctl_x" },
+      { kind: "device", id: "dev_x" },
+      { kind: "device", id: "agent-1" },
+    ]) {
+      assert.throws(
+        () => rt.schedules.upsertForAgent("agent-1", "agent1-edge", { name: "越权改" }, { actor: badActor }),
+        (err) => err.statusCode === 403
+      );
+      assert.throws(
+        () => rt.schedules.deleteForAgent("agent-1", "agent1-edge", { actor: badActor }),
+        (err) => err.statusCode === 403
+      );
+      assert.throws(
+        () => rt.schedules.recordEdgeRun("agent-1", "agent1-edge", { summary: "冒报" }, { actor: badActor }),
+        (err) => err.statusCode === 403
+      );
+    }
+    // controller 创建 Hub 定时审计记为 controller:<id>，不伪装成 owner
+    const ctlHub = await ctl.post("/api/v1/schedules", {
+      id: "ctl-hub-1h",
+      name: "控制端定时",
+      every: "1h",
+      task_template: { to: ["agent-1"], input_text: "hello" },
+    });
+    assert.equal(ctlHub.schedule.created_by, `controller:${ctlRes.controller.id}`);
+
+    // P1-6: GET /api/v1/agents/:agentId/schedules 包含打给该 Agent 的 __hub__ 定时，muted_schedules 仅含自身 edge 静默项
+    await owner.post("/api/v1/schedules", {
+      id: "hub-for-a1",
+      name: "中台派给A1",
+      every: "1h",
+      enabled: false,
+      task_template: { to: ["agent-1"], input_text: "check" },
+    });
+    await owner.put("/api/v1/agents/agent-1/schedules/agent1-edge", { enabled: false });
+    const a1RestSchedules = await a1.get("/api/v1/agents/agent-1/schedules");
+    assert.ok(a1RestSchedules.schedules.some((s) => s.id === "hub-for-a1" && s.agent_id === "__hub__"));
+    assert.deepEqual(a1RestSchedules.muted_schedules, ["agent1-edge"]);
+
+    // P1-4: Playbook 任一步骤目标全禁用时 tick() 记 skipped_paused 而非 failed
+    const baseNow = Date.parse("2026-12-01T00:00:00Z");
+    rt.schedules.upsertHubSchedule("pb-partial-paused", {
+      name: "模板部分禁用",
+      every: "1h",
+      task_template: {
+        mode: "playbook",
+        playbook_id: "research-synth",
+        step_agents: { gather: ["agent-1"], synthesize: ["agent-2"] },
+        input_text: "测试步骤禁用",
+      },
+    }, { now: baseNow });
+    rt.store.updateAgent("agent-2", { enabled: false });
+    const pbTick = rt.schedules.tick(baseNow + 61 * 60_000);
+    assert.equal(pbTick.failed.length, 0, "步骤目标禁用不得记 failed");
+    assert.ok(pbTick.skipped.some((s) => s.id === "pb-partial-paused" && s.reason === "target_paused"));
+    const pbRow = rt.store.getSchedule("__hub__", "pb-partial-paused");
+    assert.equal(pbRow.recent_ticks.at(-1)?.outcome, "skipped_paused");
+    assert.equal(pbRow.last_task_id, null);
+    rt.store.updateAgent("agent-2", { enabled: true });
+
+    // P1-5: fanout_summarize 进入 paused_error 后，下轮 tick 不被永久 overlap_skipped 锁死；acknowledge() 同步收口 paused_error
+    rt.schedules.upsertHubSchedule("fanout-paused-err", {
+      name: "汇总报错恢复测试",
+      every: "1h",
+      task_template: {
+        mode: "fanout_summarize",
+        to: ["agent-1", "agent-2"],
+        summarize_by: "muse",
+        input_text: "两路汇总",
+      },
+    }, { now: baseNow });
+    const tDue1 = baseNow + 61 * 60_000;
+    const tick1 = rt.schedules.tick(tDue1);
+    assert.ok(tick1.dispatched.some((d) => d.id === "fanout-paused-err"));
+    const run1 = rt.store.listRecentScheduleWorkflowRuns(["fanout-paused-err"], 5)[0];
+    assert.ok(run1);
+    const runTasks = rt.store.listTasks({ run_id: run1.id });
+    rt.taskService.claimTaskById(runTasks[0].id, { claimant: runTasks[0].to_agent_id });
+    rt.taskService.fail(runTasks[0].id, { actorId: runTasks[0].to_agent_id, error: "模拟步1失败", retryable: false });
+    rt.taskService.claimTaskById(runTasks[1].id, { claimant: runTasks[1].to_agent_id });
+    rt.taskService.complete(runTasks[1].id, { actorId: runTasks[1].to_agent_id, summary: "ok", text: "ok" });
+    const pausedWf = rt.store.getWorkflowRun(run1.id);
+    assert.equal(pausedWf.status, "paused_error");
+
+    // 下轮到点 tick 不被 overlap_skipped 锁死，能够正常派发新一轮
+    const tDue2 = tDue1 + 61 * 60_000;
+    const tick2 = rt.schedules.tick(tDue2);
+    assert.equal(tick2.skipped.some((s) => s.id === "fanout-paused-err" && s.reason === "overlap_skipped"), false);
+    assert.ok(tick2.dispatched.some((d) => d.id === "fanout-paused-err"));
+
+    // 取消新轮任务后对旧 paused_error 做 acknowledge()，应同步把旧 paused_error workflow_run 收口为 canceled 并清红
+    const run2 = rt.store.listRecentScheduleWorkflowRuns(["fanout-paused-err"], 5).find((w) => w.id !== run1.id);
+    rt.workflowService.cancelRun(run2.id, { reason: "清理测试" });
+    rt.schedules.ackHubSchedule("fanout-paused-err", { now: tDue2 + 5000 });
+    const closedOldWf = rt.store.getWorkflowRun(run1.id);
+    assert.equal(closedOldWf.status, "canceled");
+    assert.ok(closedOldWf.completed_at);
+
+    // P2-4: 存量按具体 agent_id 归属的 Hub 定时，workflow 完成时 _syncScheduleActivity("__hub__", ...) 能精准回写
+    rt.schedules.upsertForAgent("agent-1", "legacy-hub-wf", {
+      name: "存量归属Hub流程",
+      driver: "hub",
+      every: "1h",
+      task_template: {
+        mode: "fanout_summarize",
+        to: ["agent-1", "agent-2"],
+        summarize_by: "muse",
+        input_text: "legacy",
+      },
+    }, { now: baseNow });
+    const legTrig = rt.schedules.triggerNow("agent-1", "legacy-hub-wf", { now: baseNow + 1000 });
+    const legTasks = legTrig.tasks;
+    for (const lt of legTasks) {
+      rt.taskService.claimTaskById(lt.id, { claimant: lt.to_agent_id });
+      rt.taskService.complete(lt.id, { actorId: lt.to_agent_id, summary: "done", text: "done" });
+    }
+    const legWfTasks = rt.store.listTasks({ run_id: legTrig.workflow_run.id });
+    const sumTask = legWfTasks.find((t) => t.to_agent_id === "muse");
+    assert.ok(sumTask);
+    rt.taskService.claimTaskById(sumTask.id, { claimant: "muse" });
+    rt.taskService.complete(sumTask.id, { actorId: "muse", summary: "汇总完", text: "汇总完" });
+    const legAfter = rt.store.getSchedule("agent-1", "legacy-hub-wf");
+    assert.equal(legAfter.last_outcome, "completed");
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

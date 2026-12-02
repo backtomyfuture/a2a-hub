@@ -285,10 +285,13 @@ export const MCP_OUTPUT_SCHEMAS = {
     schedule: scheduleObject,
     task: taskOrNull,
     tasks: { type: "array", items: taskObject },
+    workflow_run: workflowObject,
   }, ["ok", "schedule"]),
 
   a2a_delete_schedule: objectOpen({
     ok: { type: "boolean" },
+    deleted: { type: "boolean" },
+    schedule_id: { type: "string" },
   }, ["ok"]),
 
   a2a_run_schedule_now: objectOpen({
@@ -297,6 +300,7 @@ export const MCP_OUTPUT_SCHEMAS = {
     context_id: { type: "string" },
     tasks: { type: "array", items: taskObject },
     task: taskOrNull,
+    workflow_run: workflowObject,
   }, ["ok", "schedule"]),
 
   a2a_poll_inbox: objectOpen({

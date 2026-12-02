@@ -261,6 +261,30 @@ export function estimateCronIntervalMin(exprOrParsed, refMs = Date.now(), timeZo
   return Math.max(1, Math.round((second - first) / 60_000));
 }
 
+// 采样连续多个触发点的最小相邻间隔（分钟），用于检测诸如 `0,10,20,30,40,50 * * * *` 或 `50,10 * * * *` 等隐藏高频表达式。
+export function minCronIntervalMin(exprOrParsed, refMs = Date.now(), timeZone = DEFAULT_TIMEZONE, maxSamples = 48) {
+  const parsed = typeof exprOrParsed === "string" ? parseCronExpr(exprOrParsed) : exprOrParsed;
+  const tz = normalizeTimezone(timeZone);
+  let prev = nextCronRunMs(parsed, refMs, tz);
+  let minMin = Infinity;
+  const limit = Math.max(2, Math.trunc(Number(maxSamples) || 48));
+  for (let i = 0; i < limit; i++) {
+    let next;
+    try {
+      next = nextCronRunMs(parsed, prev, tz);
+    } catch {
+      // 超出 5 年搜索窗口（如每年或闰年触发）直接结束采样
+      break;
+    }
+    const diffMin = Math.max(1, Math.round((next - prev) / 60_000));
+    if (diffMin < minMin) minMin = diffMin;
+    if (minMin <= 1) return 1;
+    prev = next;
+  }
+  if (Number.isFinite(minMin)) return minMin;
+  return 525600;
+}
+
 // 生成窗口确定性标识（精确到分钟，如 2026-11-26T08:00@Asia/Shanghai），供幂等防重使用。
 export function formatScheduleWindowKey(ms, timeZone = DEFAULT_TIMEZONE) {
   const tz = normalizeTimezone(timeZone);
@@ -292,4 +316,54 @@ export function parseEveryToMinutes(raw) {
   if (unit.startsWith("d") || unit === "天" || unit === "日") return Math.max(1, Math.round(val * 1440));
   if (unit.startsWith("w") || unit === "周") return Math.max(1, Math.round(val * 10080));
   return null;
+}
+
+const SUMMARY_DOW_CN = ["日", "一", "二", "三", "四", "五", "六"];
+
+// 极简核心层排期摘要，供审计通知文案使用，避免核心层反向依赖 src/web/cron-human.js。
+export function formatCronSummary(sch) {
+  if (!sch || typeof sch !== "object") return "未设排期";
+  const raw = String(sch.cron_expr || "").trim();
+  const pad2 = (n) => String(n).padStart(2, "0");
+
+  if (!raw) {
+    const mins = Math.max(1, Math.trunc(Number(sch.interval_min || 60)));
+    if (mins >= 1440 && mins % 1440 === 0) {
+      const days = mins / 1440;
+      return days === 1 ? "每天" : `每 ${days} 天`;
+    }
+    if (mins >= 60 && mins % 60 === 0) {
+      return `每 ${mins / 60} 小时`;
+    }
+    return `每 ${mins} 分钟`;
+  }
+
+  const expanded = MACRO_MAP[raw.toLowerCase()] || raw;
+  const fields = expanded.split(/\s+/);
+  if (fields.length !== 5) return raw;
+  const [minF, hrF, domF, monF, dowF] = fields;
+  if (monF !== "*") return raw;
+
+  if (minF === "*" && hrF === "*" && domF === "*" && dowF === "*") return "每 1 分钟";
+  const minStep = /^\*\/(\d+)$/.exec(minF);
+  if (minStep && hrF === "*" && domF === "*" && dowF === "*") {
+    return `每 ${minStep[1]} 分钟`;
+  }
+  if (minF === "0" && hrF === "*" && domF === "*" && dowF === "*") return "每 1 小时";
+  const hrStep = /^\*\/(\d+)$/.exec(hrF);
+  if (minF === "0" && hrStep && domF === "*" && dowF === "*") {
+    return `每 ${hrStep[1]} 小时`;
+  }
+
+  if (/^\d+$/.test(minF) && /^\d+$/.test(hrF)) {
+    const hhmm = `${pad2(Number(hrF))}:${pad2(Number(minF))}`;
+    if (domF === "*" && dowF === "*") return `每天 ${hhmm}`;
+    if (domF === "*" && (dowF === "1-5" || dowF === "1,2,3,4,5")) return `工作日 ${hhmm}`;
+    if (domF === "*" && /^[\d,]+$/.test(dowF)) {
+      const dows = dowF.split(",").map((d) => SUMMARY_DOW_CN[Number(d) === 7 ? 0 : Number(d)]).filter(Boolean);
+      if (dows.length) return `每周${dows.join("、")} ${hhmm}`;
+    }
+    if (dowF === "*" && /^\d+$/.test(domF)) return `每月 ${Number(domF)} 日 ${hhmm}`;
+  }
+  return raw;
 }

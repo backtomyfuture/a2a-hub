@@ -50,6 +50,9 @@ export async function handleAgentRoutes(ctx) {
     const platform = String(body.platform || "generic-poll").trim();
     const tpl = findTemplate(configDir, platform);
     const id = sanitizeSlug(body.id || name, "agent");
+    if (id === "__hub__") {
+      return sendError(res, 400, "Agent ID 不能使用系统保留标识 __hub__", "reserved_agent_id");
+    }
     const webhookUrl = String(body.webhook_url || "").trim();
     if (webhookUrl) {
       const chk = validateWebhookUrl(webhookUrl);

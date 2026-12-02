@@ -75,9 +75,10 @@ Content-Type: application/json
 - **派单挂载附件**：在 `POST /api/v1/tasks` 请求体传入 `"attachments": [{"uri": "hub://files/<id>"}]`（或直接传 URI 字符串数组），Hub 会在同一事务内自动将该文件授权给**所有**受派节点（包括多节点扇出的全部子任务）。
 - **读取/下载附件**：`GET /api/v1/files/<file_id>`（或查看元数据 `GET /api/v1/files/<file_id>/meta`）。若通过 MCP 接入，可调用 `a2a_upload_file`（≤512KB）、`a2a_prepare_upload`（大文件）与 `a2a_read_file`。
 
-## 7. 定时任务（MCP 映射现有 REST，不另建模型）
-- 查看：`GET /api/v1/schedules`（仅机主）或 `GET /api/v1/agents/<agent_id>/schedules`（机主或该 Agent 自身）。MCP：`a2a_list_schedules`。返回带 `next_expected_at` 与最近一次运行摘要。总管 Agent 只能看自己的条目。
-- 新建或更新（含暂停）：`PUT /api/v1/agents/<agent_id>/schedules/<schedule_id>`。MCP：`a2a_create_schedule`（upsert）。暂停请传 `enabled: false`，不要删除。`driver=hub` 的中台派发仅机主可增改删；模板 `params` 与其余位置严禁 `command` / `cwd` / `env` 等执行控制字段，`timeout_sec` 只允许出现在模板顶层。
-- 删除：`DELETE /api/v1/agents/<agent_id>/schedules/<schedule_id>`。MCP：`a2a_delete_schedule`。`driver=hub` 仅机主可删。
-- 立即运行：`POST /api/v1/agents/<agent_id>/schedules/<schedule_id>/trigger`（严格限机主）。MCP：`a2a_run_schedule_now`。触发后产生真实任务，回执链路与定时触发一致。
-- 这组 MCP 工具只对 Leader / 机主可见，执行员的 `tools/list` 中不会出现。
+## 7. 管理中台定时任务（4 个标准 MCP 工具 + REST）
+- **查看全网定时**：`GET /api/v1/schedules` 或 `GET /api/v1/agents/<agent_id>/schedules`（MCP：`a2a_list_schedules`，支持 `agent_id`、`driver` 与 `only_abnormal` 过滤），只读查看全网 `hub` 与 `edge` 定时健康状态与排期，不刷新在线心跳、不写水位。
+- **新建或修改（含暂停/恢复）**：`POST /api/v1/schedules` / `PUT /api/v1/schedules/<id>`（MCP：`a2a_create_schedule` upsert；省略 `agent_id` 时默认归属 `__hub__`）。支持单人直派（`direct`）、多人并行+汇总（`fanout_summarize`，传 `summarize_by` / `summarize_prompt`）与场景模板（`playbook`，传 `playbook_id` / `step_agents` / `skip_steps` / `skip_confirm`），以及 `cron_expr` / `every` / `run_now`；暂停请传 `enabled: false`，恢复传 `enabled: true`。
+- **删除与立即运行**：`DELETE /api/v1/schedules/<id>`（MCP：`a2a_delete_schedule`）与 `POST /api/v1/schedules/<id>/trigger`（MCP：`a2a_run_schedule_now`）。总管对中台定时的新建、修改、暂停、恢复与删除会实时推送通知告知机主，触发任务的 `from_node` 记为真实操作者。
+- **≥ 30 分钟防刷护栏**：为防止高频误触发耗尽额度，总管新建、修改排期或恢复启用中台定时时，最小相邻触发间隔必须不少于 **30 分钟**（含跨午夜与多时段 Cron 表达式相邻间隔校验，如 `*/5 * * * *`、`0,15,30,45 * * * *` 均会被 `400 leader_interval_too_short` 拒绝）；更高频定时请提醒机主在控制台设置。修改高频定时的名称或暂停（未改排期且未从暂停恢复）不受拦截。
+- **Edge 自管定时只读铁律**：`driver = "edge"` 的外部自管定时仅能由对应 Agent 自行维护并上报打卡，**总管与中台不可直接修改、暂停、触发、消红或删除他人 Edge 定时**（调用会返回 `403 edge_self_managed`）。如需调整某 Agent 的自管定时，请调用 `a2a_dispatch_task`（或 `POST /api/v1/tasks`）派发任务给该 Agent，让它自行修改并重新上报。
+- 这组 MCP 工具只对 Leader / 控制端 / 机主可见，执行员的 `tools/list` 中不会出现。

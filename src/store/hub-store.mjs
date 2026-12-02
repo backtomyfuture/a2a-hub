@@ -7,7 +7,13 @@ import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { normalizeThinkingLevel, normalizeThinkingLevelsList } from "../core/thinking.mjs";
 import { FILE_ID_RE, PENDING_FILE_SHA256, extractHubFileId } from "./files.mjs";
-import { applyAgentMigrations, applyScheduleMigrations, applyTaskMigrations, SCHEMA_SQL } from "./schema.mjs";
+import {
+  applyAgentMigrations,
+  applyScheduleMigrations,
+  applyTaskMigrations,
+  applyWorkflowRunMigrations,
+  SCHEMA_SQL,
+} from "./schema.mjs";
 import {
   deepValuesEqual,
   generateToken,
@@ -52,6 +58,7 @@ export class HubStore {
     this.db.exec(SCHEMA_SQL);
     this.migrateAgentsSchema();
     this.migrateTasksSchema();
+    this.migrateWorkflowRunsSchema();
     this.migrateSchedulesSchema();
     this.backfillFileLinks();
     if (dbPath !== ":memory:") {
@@ -67,6 +74,10 @@ export class HubStore {
 
   migrateTasksSchema() {
     applyTaskMigrations(this.db);
+  }
+
+  migrateWorkflowRunsSchema() {
+    applyWorkflowRunMigrations(this.db);
   }
 
   migrateSchedulesSchema() {
@@ -590,9 +601,10 @@ export class HubStore {
 
   deleteDevice(id) {
     return this.transaction(() => {
+      // 设备移除时只清理其下工具的外部自管打卡监控，绝不误删中台派发的 driver='hub' 定时
       const deviceId = String(id);
       this.db.prepare(
-        "DELETE FROM schedules WHERE agent_id IN (SELECT id FROM agents WHERE device_id = ?)"
+        "DELETE FROM schedules WHERE driver = 'edge' AND agent_id IN (SELECT id FROM agents WHERE device_id = ?)"
       ).run(deviceId);
       const res = this.db.prepare("DELETE FROM devices WHERE id = ?").run(deviceId);
       if (res.changes > 0) {
@@ -610,6 +622,12 @@ export class HubStore {
     return this.transaction(() => {
       const now = Date.now();
       const id = String(input.id).trim();
+      if (id === "__hub__") {
+        const err = new Error("Agent ID 不能使用系统保留标识 __hub__");
+        err.statusCode = 400;
+        err.code = "reserved_agent_id";
+        throw err;
+      }
       const existing = this.db.prepare("SELECT * FROM agents WHERE id = ?").get(id);
       if (existing) {
         const err = new Error(`Agent 已存在: ${id}`);
@@ -842,7 +860,8 @@ export class HubStore {
       const existing = this.db.prepare("SELECT device_id FROM agents WHERE id = ?").get(String(id));
       if (!existing) return false;
       this.revokeOAuthGrantsByActor("agent", String(id));
-      this.db.prepare("DELETE FROM schedules WHERE agent_id = ?").run(String(id));
+      // 显式清理外部自管定时监控，绝不级联删除 driver='hub' 的定时编排
+      this.db.prepare("DELETE FROM schedules WHERE agent_id = ? AND driver = 'edge'").run(String(id));
       this.db.prepare("DELETE FROM agents WHERE id = ?").run(String(id));
       const seq = this.nextSeq();
       this.emitChange({ type: "agent.deleted", seq, agentId: String(id), deviceId: existing.device_id });
@@ -1006,7 +1025,7 @@ export class HubStore {
       for (const prev of existingRows) {
         if (!keepIds.has(prev.id)) {
           workersChanged = true;
-          this.db.prepare("DELETE FROM schedules WHERE agent_id = ?").run(prev.id);
+          this.db.prepare("DELETE FROM schedules WHERE agent_id = ? AND driver = 'edge'").run(prev.id);
           this.db.prepare("DELETE FROM agents WHERE id = ?").run(prev.id);
         }
       }
@@ -1048,6 +1067,10 @@ export class HubStore {
     if (filter.context_id) {
       clauses.push("context_id = ?");
       args.push(String(filter.context_id));
+    }
+    if (filter.schedule_id) {
+      clauses.push("schedule_id = ?");
+      args.push(String(filter.schedule_id));
     }
     if (filter.run_id) {
       clauses.push("run_id = ?");
@@ -1335,6 +1358,15 @@ export class HubStore {
         ? (Array.isArray(input.recent_ticks) ? input.recent_ticks : [])
         : parseJson(existing?.recent_ticks_json, []);
       const nextEnabled = sqlBool(input.enabled !== undefined ? input.enabled : (existing ? existing.enabled : true));
+      // created_by 仅在首次建档时记录；后续内部打卡/心跳若未显式传入 updated_by，保留最近操作者审计信息。
+      const nextCreatedBy = existing
+        ? (sqlStr(existing.created_by) || "owner")
+        : (sqlStr(input.created_by !== undefined ? input.created_by : input.updated_by) || "owner");
+      const nextUpdatedBy = sqlStr(
+        input.updated_by !== undefined
+          ? input.updated_by
+          : (existing ? (existing.updated_by || "owner") : nextCreatedBy)
+      ) || "owner";
 
       if (existing && silentIfUnchanged) {
         const unchanged =
@@ -1364,8 +1396,8 @@ export class HubStore {
           summary, task_template_json, context_mode, pinned_context_id,
           overlap_policy, misfire_policy, triggerable,
           next_run_at, last_tick_at, last_run_at, last_duration_ms, last_outcome, last_task_id,
-          alerted_missed_at, recent_ticks_json, enabled, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          alerted_missed_at, recent_ticks_json, enabled, created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(agent_id, id) DO UPDATE SET
           name = excluded.name,
           driver = excluded.driver,
@@ -1389,6 +1421,7 @@ export class HubStore {
           alerted_missed_at = excluded.alerted_missed_at,
           recent_ticks_json = excluded.recent_ticks_json,
           enabled = excluded.enabled,
+          updated_by = excluded.updated_by,
           updated_at = excluded.updated_at
       `).run(
         id,
@@ -1415,6 +1448,8 @@ export class HubStore {
         nextAlertedMissedAt,
         JSON.stringify(nextRecentTicksVal),
         nextEnabled,
+        nextCreatedBy,
+        nextUpdatedBy,
         createdAt,
         now
       );
@@ -1446,8 +1481,9 @@ export class HubStore {
   }
 
   listMutedScheduleIds(agentId) {
+    // 仅返回该 Agent 自身的外部自管（driver='edge'）静默条目，避免混入 Hub 定时 ID 干扰外部 Bot 判断。
     const rows = this.db
-      .prepare("SELECT id FROM schedules WHERE agent_id = ? AND enabled = 0 ORDER BY id ASC")
+      .prepare("SELECT id FROM schedules WHERE agent_id = ? AND driver = 'edge' AND enabled = 0 ORDER BY id ASC")
       .all(String(agentId));
     return rows.map((r) => String(r.id));
   }
@@ -1478,14 +1514,56 @@ export class HubStore {
       : this.db.prepare(sql).all(safeLimit);
   }
 
+  // 按 schedule_id 聚合查回全部参与 Agent 的子任务（含 run_id 与 step_index），防止多目标 Hub 定时漏掉同伴状态
+  listRecentTasksByScheduleIds(scheduleIds = [], perScheduleLimit = 45) {
+    const ids = [...new Set((Array.isArray(scheduleIds) ? scheduleIds : []).map((x) => String(x || "").trim()).filter(Boolean))];
+    if (!ids.length) return [];
+    const safeLimit = Math.min(Math.max(sqlInt(perScheduleLimit, 45), 1), 200);
+    const placeholders = ids.map(() => "?").join(",");
+    const taskCols = `id, context_id, run_id, step_index, parent_task_id, from_node, to_agent_id, source, schedule_id, state, title,
+      CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
+      CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN substr(json_extract(receipt_json, '$.text'), 1, 300) ELSE NULL END AS receipt_text_head,
+      error_message, created_at, completed_at, resolved_at`;
+    const sql = `
+      SELECT id, context_id, run_id, step_index, parent_task_id, from_node, to_agent_id, source, schedule_id, state, title,
+             receipt_summary, receipt_text_head, error_message, created_at, completed_at, resolved_at
+      FROM (
+        SELECT ${taskCols},
+               ROW_NUMBER() OVER (PARTITION BY schedule_id ORDER BY created_at DESC, id DESC) AS rn
+        FROM tasks
+        WHERE schedule_id IN (${placeholders})
+      )
+      WHERE rn <= ?
+      ORDER BY created_at DESC, id DESC
+    `;
+    return this.db.prepare(sql).all(...ids, safeLimit);
+  }
+
   hasActiveScheduleSiblingTask(scheduleId, contextId) {
     const row = this.db.prepare(`
       SELECT id, state FROM tasks
-      WHERE schedule_id = ? AND context_id = ? AND source = 'hub_cron'
+      WHERE schedule_id = ? AND context_id = ? AND source IN ('hub_cron', 'workflow')
         AND state IN ('submitted', 'working', 'input-required', 'auth-required')
       LIMIT 1
     `).get(String(scheduleId), String(contextId));
     return row || null;
+  }
+
+  hasActiveScheduleWorkflowRun(scheduleId, contextId = null) {
+    const sid = String(scheduleId || "").trim();
+    if (!sid) return null;
+    if (contextId) {
+      return this.db.prepare(`
+        SELECT id, status, context_id FROM workflow_runs
+        WHERE schedule_id = ? AND context_id = ? AND status IN ('running', 'waiting_confirm')
+        LIMIT 1
+      `).get(sid, String(contextId)) || null;
+    }
+    return this.db.prepare(`
+      SELECT id, status, context_id FROM workflow_runs
+      WHERE schedule_id = ? AND status IN ('running', 'waiting_confirm')
+      LIMIT 1
+    `).get(sid) || null;
   }
 
   hasFailedScheduleSiblingTask(scheduleId, contextId) {
@@ -1508,12 +1586,43 @@ export class HubStore {
     const targetAid = String(agentId);
     let ownerAgentId = null;
 
-    const directRow = this.db
-      .prepare("SELECT agent_id FROM schedules WHERE agent_id = ? AND id = ?")
-      .get(targetAid, sid);
-    if (directRow) {
-      ownerAgentId = directRow.agent_id;
-    } else if (contextId) {
+    if (targetAid === "__hub__") {
+      // 优先命中 __hub__ 虚拟归属；若仅存在存量按具体 agent_id 归属的 Hub 定时行也能精准回写。
+      const hubRows = this.db
+        .prepare("SELECT agent_id FROM schedules WHERE id = ? AND driver = 'hub' ORDER BY CASE WHEN agent_id = '__hub__' THEN 0 ELSE 1 END, updated_at DESC")
+        .all(sid);
+      if (hubRows.length === 1 || hubRows[0]?.agent_id === "__hub__") {
+        ownerAgentId = hubRows[0].agent_id;
+      } else if (hubRows.length > 1 && contextId) {
+        const siblingRow = this.db.prepare(`
+          SELECT s.agent_id
+          FROM schedules s
+          JOIN tasks t ON t.id = s.last_task_id
+          WHERE s.id = ? AND s.driver = 'hub' AND t.context_id = ?
+          LIMIT 1
+        `).get(sid, String(contextId));
+        ownerAgentId = siblingRow ? siblingRow.agent_id : hubRows[0].agent_id;
+      } else if (hubRows.length > 1) {
+        ownerAgentId = hubRows[0].agent_id;
+      }
+    }
+
+    if (!ownerAgentId) {
+      const directRow = this.db
+        .prepare("SELECT agent_id FROM schedules WHERE agent_id = ? AND id = ?")
+        .get(targetAid, sid);
+      if (directRow) {
+        ownerAgentId = directRow.agent_id;
+      } else {
+        const virtualHubRow = this.db
+          .prepare("SELECT agent_id FROM schedules WHERE agent_id = '__hub__' AND id = ? AND driver = 'hub'")
+          .get(sid);
+        if (virtualHubRow) {
+          ownerAgentId = virtualHubRow.agent_id;
+        }
+      }
+    }
+    if (!ownerAgentId && contextId) {
       const siblingRow = this.db.prepare(`
         SELECT s.agent_id
         FROM schedules s
@@ -1532,10 +1641,19 @@ export class HubStore {
         const tpl = parseJson(r.task_template_json, {});
         const toRaw = tpl?.to;
         const list = (Array.isArray(toRaw) ? toRaw : toRaw ? [toRaw] : []).map((x) => String(x || "").trim());
+        if (tpl?.summarize_by) list.push(String(tpl.summarize_by).trim());
+        if (tpl?.step_agents && typeof tpl.step_agents === "object") {
+          for (const v of Object.values(tpl.step_agents)) {
+            if (Array.isArray(v)) v.forEach((x) => list.push(String(x || "").trim()));
+            else if (v) list.push(String(v).trim());
+          }
+        }
         return list.includes(targetAid);
       });
       if (matches.length === 1) {
         ownerAgentId = matches[0].agent_id;
+      } else if (hubRows.length === 1) {
+        ownerAgentId = hubRows[0].agent_id;
       }
     }
 
@@ -1665,13 +1783,14 @@ export class HubStore {
       const id = String(input.id || randomId("wf")).trim();
       this.db.prepare(`
         INSERT INTO workflow_runs (
-          id, context_id, playbook_id, playbook_name, from_node, title, goal_text,
+          id, context_id, schedule_id, playbook_id, playbook_name, from_node, title, goal_text,
           attachments_json, status, current_step_index, steps_json, step_states_json,
           final_summary, error_message, created_at, updated_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         String(input.context_id),
+        input.schedule_id ? String(input.schedule_id) : null,
         input.playbook_id ? String(input.playbook_id) : null,
         sqlStr(input.playbook_name || ""),
         sqlStr(input.from_node || "owner"),
@@ -1714,7 +1833,7 @@ export class HubStore {
     if (!ids.length) return [];
     const placeholders = ids.map(() => "?").join(",");
     const rows = this.db.prepare(`
-      SELECT id, context_id, playbook_id, playbook_name, status, current_step_index, steps_json, created_at, updated_at
+      SELECT id, context_id, schedule_id, playbook_id, playbook_name, status, current_step_index, steps_json, created_at, updated_at
       FROM workflow_runs
       WHERE context_id IN (${placeholders})
       ORDER BY CASE WHEN status IN ('running', 'waiting_confirm', 'paused_error') THEN 0 ELSE 1 END ASC,
@@ -1727,6 +1846,7 @@ export class HubStore {
       return {
         id: row.id,
         context_id: row.context_id,
+        schedule_id: row.schedule_id ?? null,
         playbook_id: row.playbook_id ?? null,
         playbook_name: row.playbook_name || "",
         status: row.status,
@@ -1737,6 +1857,33 @@ export class HubStore {
         updated_at: Number(row.updated_at),
       };
     });
+  }
+
+  listRecentScheduleWorkflowRuns(limitOrScheduleIds = 60, perScheduleLimit = 15) {
+    if (Array.isArray(limitOrScheduleIds)) {
+      const ids = [...new Set(limitOrScheduleIds.map((x) => String(x || "").trim()).filter(Boolean))];
+      if (!ids.length) return [];
+      const safePer = Math.min(Math.max(sqlInt(perScheduleLimit, 15), 1), 100);
+      const placeholders = ids.map(() => "?").join(",");
+      const rows = this.db.prepare(`
+        SELECT * FROM (
+          SELECT *, ROW_NUMBER() OVER (PARTITION BY schedule_id ORDER BY created_at DESC, id DESC) AS rn
+          FROM workflow_runs
+          WHERE schedule_id IN (${placeholders})
+        )
+        WHERE rn <= ?
+        ORDER BY created_at DESC, id DESC
+      `).all(...ids, safePer);
+      return rows.map((r) => serializeWorkflowRun(r));
+    }
+    const safeLimit = Math.min(Math.max(sqlInt(limitOrScheduleIds, 60), 1), 500);
+    const rows = this.db.prepare(`
+      SELECT * FROM workflow_runs
+      WHERE schedule_id IS NOT NULL
+      ORDER BY created_at DESC, id DESC
+      LIMIT ?
+    `).all(safeLimit);
+    return rows.map((r) => serializeWorkflowRun(r));
   }
 
   listWorkflowRunsByContext(contextId) {
@@ -1764,6 +1911,10 @@ export class HubStore {
     if (filter.context_id) {
       clauses.push("context_id = ?");
       args.push(String(filter.context_id));
+    }
+    if (filter.schedule_id) {
+      clauses.push("schedule_id = ?");
+      args.push(String(filter.schedule_id));
     }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.min(Math.max(Number(filter.limit || 100), 1), 500);

@@ -58,6 +58,32 @@ export class WorkflowService {
     return { kind: "agent", id: from, role: "worker" };
   }
 
+  _syncScheduleActivity(run, status, now = Date.now()) {
+    if (!run?.schedule_id || typeof this.store.recordScheduleTaskActivity !== "function") return;
+    const durationMs = run.created_at ? Math.max(0, Number(now) - Number(run.created_at)) : undefined;
+    if (status === "completed") {
+      this.store.recordScheduleTaskActivity("__hub__", run.schedule_id, {
+        outcome: "completed",
+        durationMs,
+        clearAlert: true,
+        contextId: run.context_id,
+        now,
+      });
+    } else if (status === "paused_error" || status === "canceled") {
+      this.store.recordScheduleTaskActivity("__hub__", run.schedule_id, {
+        outcome: "failed",
+        contextId: run.context_id,
+        now,
+      });
+    } else if (status === "waiting_confirm" || status === "running") {
+      this.store.recordScheduleTaskActivity("__hub__", run.schedule_id, {
+        outcome: null,
+        contextId: run.context_id,
+        now,
+      });
+    }
+  }
+
   _hasActiveWorkflowInContext(contextId, { excludeRunId = null } = {}) {
     const cid = String(contextId || "").trim();
     if (!cid) return null;
@@ -460,6 +486,8 @@ export class WorkflowService {
           runId: run.id,
           stepIndex,
           source: "workflow",
+          scheduleId: run.schedule_id || null,
+          touchScheduleRunAt: stepIndex === 0,
         });
 
         const newIds = dispatched.tasks.map((t) => t.id);
@@ -490,6 +518,7 @@ export class WorkflowService {
         if (!updatedRun) {
           throw makeError(`更新协作步骤状态失败: ${run.id}`, 500, "workflow_update_failed");
         }
+        this._syncScheduleActivity(updatedRun, "running", now);
 
         return { run: updatedRun, tasks: dispatched.tasks };
       });
@@ -512,6 +541,10 @@ export class WorkflowService {
     steps = null,
     stepAgents = {},
     skipSteps = [],
+    instructionOverrides = null,
+    confirmOverrides = null,
+    skipConfirm = false,
+    scheduleId = null,
     attachments = [],
     actor = null,
     contextId = "",
@@ -568,8 +601,22 @@ export class WorkflowService {
         const validTargets = this._validateTargets(rawAgents);
         const effTimeoutSec = st.timeout_sec !== undefined ? st.timeout_sec : timeoutSec;
         const effMaxRetries = st.max_retries !== undefined ? st.max_retries : maxRetries;
+        const overrideInstr = instructionOverrides?.[st.key] ?? instructionOverrides?.[String(i)];
+        const effInstruction =
+          overrideInstr !== undefined && overrideInstr !== null && String(overrideInstr).trim() !== ""
+            ? String(overrideInstr).trim()
+            : st.instruction;
+        const overrideConfirm = confirmOverrides?.[st.key] ?? confirmOverrides?.[String(i)];
+        const effConfirmAfter =
+          overrideConfirm !== undefined
+            ? Boolean(overrideConfirm)
+            : skipConfirm
+              ? false
+              : Boolean(st.confirm_after);
         activeSteps.push({
           ...st,
+          instruction: effInstruction,
+          confirm_after: effConfirmAfter,
           agents: validTargets,
           mode: validTargets.length > 1 ? "parallel" : st.mode,
           model: String(st.model || "").trim(),
@@ -633,6 +680,7 @@ export class WorkflowService {
       const created = this.store.createWorkflowRun({
         id: runId,
         context_id: finalContextId,
+        schedule_id: scheduleId ? String(scheduleId).trim() : null,
         playbook_id: playbook?.id || null,
         playbook_name: playbook?.name || "",
         from_node: String(fromNode || "owner"),
@@ -678,6 +726,8 @@ export class WorkflowService {
     attachments = [],
     actor = null,
     contextId = "",
+    scheduleId = null,
+    skipConfirm = false,
     priority = 5,
     model = "",
     thinkingLevel = "",
@@ -744,6 +794,8 @@ export class WorkflowService {
       attachments,
       actor,
       contextId,
+      scheduleId,
+      skipConfirm,
       priority,
       thinkingLevel: normThinking,
       timeoutSec,
@@ -1000,6 +1052,7 @@ export class WorkflowService {
         error_message: null,
         completed_at: now,
       });
+      this._syncScheduleActivity(finished, "completed", now);
       const seq = this.store.nextSeq();
       this.store.emitChange({
         type: "workflow.completed",
@@ -1032,6 +1085,7 @@ export class WorkflowService {
         step_states: stepStates,
         error_message: errMsg,
       });
+      this._syncScheduleActivity(paused, "paused_error");
       const seq = this.store.nextSeq();
       this.store.emitChange({
         type: "workflow.paused_error",
@@ -1074,6 +1128,7 @@ export class WorkflowService {
               error_message: errMsg,
             });
             if (paused) {
+              this._syncScheduleActivity(paused, "paused_error");
               const seq = this.store.nextSeq();
               this.store.emitChange({
                 type: "workflow.paused_error",
@@ -1120,6 +1175,7 @@ export class WorkflowService {
         error_message: errMsg,
       });
       if (paused) {
+        this._syncScheduleActivity(paused, "paused_error");
         const seq = this.store.nextSeq();
         this.store.emitChange({
           type: "workflow.paused_error",
@@ -1183,10 +1239,13 @@ export class WorkflowService {
         all_task_ids: nextAll,
         ...(isCurPaused ? { status: "running", error: "" } : {}),
       };
-      this.store.updateWorkflowRun(run.id, {
+      const updatedRun = this.store.updateWorkflowRun(run.id, {
         step_states: stepStates,
         ...(isCurPaused ? { status: "running", error_message: null } : {}),
       });
+      if (isCurPaused && updatedRun) {
+        this._syncScheduleActivity(updatedRun, "running");
+      }
     });
   }
 
@@ -1226,6 +1285,7 @@ export class WorkflowService {
           step_states: stepStates,
           error_message: errMsg,
         });
+        this._syncScheduleActivity(paused, "paused_error");
         const seq = this.store.nextSeq();
         this.store.emitChange({
           type: "workflow.paused_error",
@@ -1258,6 +1318,7 @@ export class WorkflowService {
           step_states: stepStates,
           error_message: null,
         });
+        this._syncScheduleActivity(waiting, "waiting_confirm", now);
         const seq = this.store.nextSeq();
         this.store.emitChange({
           type: "workflow.confirm_required",
@@ -1529,6 +1590,7 @@ export class WorkflowService {
         error_message: String(reason || "已终止"),
         completed_at: Date.now(),
       });
+      this._syncScheduleActivity(canceled, "canceled");
 
       for (const t of activeById.values()) {
         this.taskService.cancel(t.id, { fromNode, reason: reason || "协作流程已终止" });

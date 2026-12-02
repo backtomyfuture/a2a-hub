@@ -155,24 +155,39 @@ test("控制出口阶段 A：签发后派单、水位隔离、撤销、在场租
     const afterRevoke = await owner.get("/api/v1/admin/controllers");
     assert.equal(afterRevoke.sessions.some((s) => s.controller_id === createdA.controller.id), false);
 
-    // 控制端不能改 hub 调度、不能当机主改设置
-    const hubSched = content(await callTool(ctlB, 10, "a2a_create_schedule", {
-      agent_id: "worker-1",
+    // 控制端与 Leader 同权：可在 ≥30 分钟护栏内管理 Hub 定时（审计记 controller:<id>），不能改他人 Edge、不能当机主改设置
+    const hubTooFast = content(await callTool(ctlB, 10, "a2a_create_schedule", {
+      schedule_id: "morning-fast",
+      name: "过频派发",
+      driver: "hub",
+      every: "10m",
+      to: ["worker-1"],
+      input_text: "fast",
+    }));
+    assert.equal(hubTooFast.ok, false);
+    assert.equal(hubTooFast.error, "leader_interval_too_short");
+
+    const hubSched = content(await callTool(ctlB, 100, "a2a_create_schedule", {
       schedule_id: "morning",
       name: "中台派发",
       driver: "hub",
       cron_expr: "0 9 * * *",
-      task_template: { title: "早报", input_text: "写早报" },
+      to: ["worker-1"],
+      input_text: "写早报",
     }));
-    assert.equal(hubSched.ok, false);
-    assert.equal(hubSched.error, "forbidden");
+    assert.equal(hubSched.ok, true, JSON.stringify(hubSched));
+    assert.equal(hubSched.schedule.created_by, `controller:${createdB.controller.id}`);
 
     const trigger = content(await callTool(ctlB, 11, "a2a_run_schedule_now", {
-      agent_id: "worker-1",
       schedule_id: "morning",
     }));
-    assert.equal(trigger.ok, false);
-    assert.equal(trigger.error, "owner_required");
+    assert.equal(trigger.ok, true, JSON.stringify(trigger));
+    assert.equal(trigger.task.from_node, createdB.controller.id);
+
+    const delHub = content(await callTool(ctlB, 110, "a2a_delete_schedule", {
+      schedule_id: "morning",
+    }));
+    assert.equal(delHub.ok, true);
 
     const selfEdge = content(await callTool(ctlB, 20, "a2a_create_schedule", {
       agent_id: createdB.controller.id,

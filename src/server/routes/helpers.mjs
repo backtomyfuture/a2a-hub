@@ -220,7 +220,12 @@ export function requireOwner(res, actor) {
   return true;
 }
 
-export function requireOwnerOrLeader(res, actor, message, code = "leader_required") {
+export function requireOwnerOrLeader(
+  res,
+  actor,
+  message = "仅机主或总管 Agent (Leader) 可访问此接口",
+  code = "leader_required"
+) {
   if (!isLeaderLikeActor(actor)) {
     sendError(res, 403, message, code);
     return false;

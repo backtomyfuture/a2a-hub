@@ -170,6 +170,26 @@ export class ExternalNotifier {
 
   handleEvent(event) {
     if (!event) return;
+    if (event.type === "schedule.leader_changed") {
+      const dedupeKey = `schedule.leader_changed:${event.scheduleId || ""}:${event.action || ""}:${event.seq || 0}`;
+      if (!this._remember(dedupeKey)) return;
+      const actionVerbMap = {
+        created: "新建了",
+        updated: "修改了",
+        paused: "暂停了",
+        resumed: "恢复了",
+        deleted: "删除了",
+      };
+      const verb = actionVerbMap[event.action] || "变更了";
+      const base = typeof this.hubUrlResolver === "function" ? String(this.hubUrlResolver() || "").replace(/\/+$/, "") : "";
+      const title = `a2a-hub · 总管${verb}定时任务`;
+      const actorLabel = sanitizeAlertDetail(event.actorName || event.actorId || "-", 60);
+      const schLabel = sanitizeAlertDetail(event.scheduleName || event.scheduleId || "-", 80);
+      const descLabel = sanitizeAlertDetail(event.scheduleDesc || "-", 120);
+      const body = `总管: ${actorLabel}\n定时: ${schLabel}\n周期: ${descLabel}`;
+      this._dispatchAlert({ title, body, link: base ? `${base}/` : "", event });
+      return;
+    }
     if (event.type === "schedule.missed") {
       const dedupeKey = `schedule.missed:${event.agentId || ""}:${event.scheduleId || ""}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;

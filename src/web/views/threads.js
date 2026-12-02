@@ -1,4 +1,5 @@
 import { api } from "../api.js";
+import { resetScheduleModalState } from "../components/schedule-modal.js";
 import { bindWorkflowActionEvents, renderWorkflowActionControls } from "../components/workflow-actions.js";
 import { agentAvatar, uiIcon } from "../icons.js";
 import { renderMarkdown } from "../markdown.js";
@@ -482,6 +483,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
   const wf = detail.workflow_run || null;
   const wfActive = wf && ["running", "waiting_confirm", "paused_error"].includes(wf.status);
   const canDeleteThread = !wfActive && detail.tasks.every((t) => TERMINAL_STATES.has(t.state));
+  const canMakeSchedule = total > 0 || Boolean(wf);
 
   return `
     <div class="thread-detail-head">
@@ -498,6 +500,13 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
         </div>
       </div>
       <div class="thread-detail-actions">
+        ${
+          canMakeSchedule
+            ? `<button type="button" class="btn btn-secondary btn-sm" id="thread-make-schedule-btn" title="基于此任务的参数一键创建定时任务">
+                ${uiIcon("clock", 12)} 设为定时
+              </button>`
+            : ""
+        }
         <button class="btn btn-primary btn-sm" id="thread-continue-btn" data-ctx="${escapeHtml(detail.context_id)}" data-agents="${escapeHtml(detail.agents.join(","))}">
           ${uiIcon("plus", 12)} 在此记录继续派任务
         </button>
@@ -661,7 +670,72 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
   `;
 }
 
+export function extractSchedulePrefillFromThread(detail, playbooks = []) {
+  if (!detail) return null;
+  const wf = detail.workflow_run || (Array.isArray(detail.workflow_runs) ? detail.workflow_runs[0] : null) || null;
+  const baseName = String(detail.title || wf?.title || "").trim();
+
+  if (wf?.playbook_id) {
+    const stepAgents = {};
+    const presentKeys = new Set();
+    for (const st of wf.steps || []) {
+      if (st?.key) {
+        presentKeys.add(st.key);
+        stepAgents[st.key] = Array.isArray(st.agents) ? [...st.agents] : [];
+      }
+    }
+    const pb = (playbooks || []).find((p) => p.id === wf.playbook_id);
+    const skipSteps = pb
+      ? (pb.steps || []).filter((s) => !presentKeys.has(s.key)).map((s) => s.key)
+      : [];
+    return {
+      mode: "playbook",
+      name: baseName,
+      playbook_id: wf.playbook_id,
+      step_agents: stepAgents,
+      skip_steps: skipSteps,
+      skip_confirm: true,
+      input_text: String(wf.goal_text || "").trim(),
+    };
+  }
+
+  if (wf && Array.isArray(wf.steps) && wf.steps.length === 2 && (wf.steps[0]?.agents?.length || 0) >= 2 && wf.steps[1]?.agents?.length === 1) {
+    return {
+      mode: "fanout_summarize",
+      name: baseName,
+      to: [...wf.steps[0].agents],
+      summarize_by: wf.steps[1].agents[0],
+      summarize_prompt: String(wf.steps[1].instruction || "").trim(),
+      input_text: String(wf.goal_text || wf.steps[0].instruction || "").trim(),
+    };
+  }
+
+  const tasks = Array.isArray(detail.tasks) ? detail.tasks : [];
+  if (!tasks.length) {
+    return { mode: "direct", name: baseName, to: [...(detail.agents || [])], input_text: baseName };
+  }
+  const firstCreated = Number(tasks[0]?.created_at || 0);
+  const firstRound = tasks.filter(
+    (t) => !t.parent_task_id && Math.abs(Number(t.created_at || 0) - firstCreated) <= 2000
+  );
+  const pickTasks = firstRound.length ? firstRound : [tasks[0]];
+  const to = [...new Set(pickTasks.map((t) => t.to_agent_id).filter(Boolean))];
+  return {
+    mode: "direct",
+    name: baseName,
+    to,
+    input_text: String(pickTasks[0]?.input_text || baseName).trim(),
+  };
+}
+
 function bindThreadActions(container, refreshFn) {
+  container.querySelector("#thread-make-schedule-btn")?.addEventListener("click", () => {
+    const prefill = extractSchedulePrefillFromThread(store.selectedThreadDetail, store.state?.playbooks || []);
+    if (!prefill) return;
+    resetScheduleModalState("hub", prefill);
+    setState({ showScheduleModal: "hub", scheduleModalPrefill: prefill });
+  });
+
   const contBtn = container.querySelector("#thread-continue-btn");
   contBtn?.addEventListener("click", () => {
     const ctx = contBtn.getAttribute("data-ctx") || "";
