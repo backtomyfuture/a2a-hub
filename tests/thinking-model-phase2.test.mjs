@@ -220,23 +220,34 @@ test("Phase 2 Core (TaskService / Playbooks / WorkflowService / ScheduleService)
   }
 });
 
+function writeMockCli(dir, baseName, jsBody) {
+  if (process.platform === "win32") {
+    const jsPath = path.join(dir, `${baseName}.impl.mjs`);
+    const cmdPath = path.join(dir, `${baseName}.cmd`);
+    fs.writeFileSync(jsPath, jsBody);
+    fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`);
+    return cmdPath;
+  }
+  const binPath = path.join(dir, baseName);
+  fs.writeFileSync(binPath, `#!/usr/bin/env node\n${jsBody}`, { mode: 0o755 });
+  return binPath;
+}
+
 test("Phase 2 HTTP API: /tasks /workflows /agents /worker-presets /devices/:id/workers/:key/probe-models", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-p2-http-"));
   const mockBinDir = path.join(dir, "mock-bin");
   fs.mkdirSync(mockBinDir, { recursive: true });
-  const mockPi = path.join(mockBinDir, "mock-pi.mjs");
-  fs.writeFileSync(
-    mockPi,
-    `#!/usr/bin/env node
-if (process.argv.includes("--list-models")) {
+  const mockPi = writeMockCli(
+    mockBinDir,
+    "mock-pi",
+    `if (process.argv.includes("--list-models")) {
   console.log("provider   model               context  thinking");
   console.log("anthropic  claude-opus-4-6     200K     yes");
   console.log("openai     gpt-5.4-pro         400K     yes");
   process.exit(0);
 }
 console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
-`,
-    { mode: 0o755 }
+`
   );
 
   const rt = await startHubRuntime({
@@ -624,18 +635,16 @@ test("Phase 2 CLI: ah workers scan --probe-models / ah workers add --thinking / 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-p2-cli-"));
   const fakeBin = path.join(dir, "fake-bin");
   fs.mkdirSync(fakeBin, { recursive: true });
-  const fakePi = path.join(fakeBin, "pi");
-  fs.writeFileSync(
-    fakePi,
-    `#!/usr/bin/env node
-if (process.argv.includes("--list-models")) {
+  writeMockCli(
+    fakeBin,
+    "pi",
+    `if (process.argv.includes("--list-models")) {
   console.log("provider  model             context  thinking");
   console.log("openai    gpt-5.4-codex     400K     yes");
   process.exit(0);
 }
 console.log("ok");
-`,
-    { mode: 0o755 }
+`
   );
 
   const rt = await startHubRuntime({
@@ -649,8 +658,10 @@ console.log("ok");
     const ahBin = path.resolve("bin", "ah.mjs");
 
     // 1) ah workers scan --probe-models
+    const basePath = process.env.PATH || process.env.Path || "";
+    const nextPath = `${fakeBin}${path.delimiter}${basePath}`;
     await execFileAsync(process.execPath, [ahBin, "workers", "scan", "--probe-models", "--config", dir], {
-      env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH || ""}` },
+      env: { ...process.env, PATH: nextPath, ...(process.platform === "win32" ? { Path: nextPath } : {}) },
     });
     const scannedWorkers = loadWorkersJson(dir);
     const piW = scannedWorkers.find((w) => w.key === "pi");

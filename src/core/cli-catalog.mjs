@@ -809,12 +809,17 @@ export async function probeCliModels(specOrKey, binPath = "", { timeoutMs = 4000
 
     const args = spec.modelsCommand.map((a) => String(a));
     const timeout = Math.min(Math.max(Number(timeoutMs) || 4000, 500), 15000);
-    const runner = typeof execFileFn === "function" ? execFileFn : execFile;
+    const useCustomRunner = typeof execFileFn === "function";
+    const runner = useCustomRunner ? execFileFn : execFile;
+    // Windows 下 Node >= 20 直接 execFile 执行 .cmd/.bat 会报 EINVAL，需经由 cmd.exe /d /c 启动。
+    const isWinBatch = !useCustomRunner && process.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolvedBin);
+    const execTarget = isWinBatch ? (process.env.ComSpec || "cmd.exe") : resolvedBin;
+    const execArgs = isWinBatch ? ["/d", "/c", resolvedBin, ...args] : args;
 
     const stdout = await new Promise((resolve) => {
       runner(
-        resolvedBin,
-        args,
+        execTarget,
+        execArgs,
         { timeout, maxBuffer: 1024 * 1024, windowsHide: true },
         (err, out) => {
           if (err) return resolve("");
