@@ -63,7 +63,11 @@ test("Web Console: 静态资源托管完整性、登录鉴权与 /api/v1/state �
       "/components/add-modal.js",
       "/components/add-worker-modal.js",
       "/components/dispatch-modal.js",
+      "/components/schedule-form.js",
+      "/components/schedule-drawer.js",
+      "/components/schedule-modal.js",
       "/components/settings-drawer.js",
+      "/cron-human.js",
       "/views/home.js",
       "/views/agents.js",
       "/views/threads.js",
@@ -856,11 +860,11 @@ test("Web Console 失败闭环 UI: 已消红失败退出红标，未处理失败
   assert.ok(threadsEl.innerHTML.includes('data-delete-thread="ctx_done"'));
   assert.ok(threadsEl.innerHTML.includes('data-delete-task="tsk_fail_done"'));
 
-  // 3) 定时页：failing 显示「忽略异常」、missed 显示「忽略并等到下次」、正常条目不显示
+  // 3) 定时页：failing 显示「忽略异常」、missed 显示「忽略并顺延」、正常条目不显示
   const schEl = makeMockContainer();
   renderSchedulesView(schEl, async () => {});
   assert.ok(schEl.innerHTML.includes('data-sch-ack="a1:::sch_fail"') && schEl.innerHTML.includes("忽略异常"));
-  assert.ok(schEl.innerHTML.includes('data-sch-ack="a1:::sch_missed"') && schEl.innerHTML.includes("忽略并等到下次"));
+  assert.ok(schEl.innerHTML.includes('data-sch-ack="a1:::sch_missed"') && schEl.innerHTML.includes("忽略并顺延"));
   assert.ok(!schEl.innerHTML.includes('data-sch-ack="a1:::sch_ok"'));
   assert.ok(homeEl.innerHTML.includes("未处理失败"), "首页 24h 指标文案应明确标示为未处理失败");
   assert.ok(!homeEl.innerHTML.includes("home-throughput-details"), "概览页不再渲染可折叠的近 24 小时图");
@@ -1778,12 +1782,14 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   const { setState } = await import("../src/web/state.js");
   const { renderHomeView } = await import("../src/web/views/home.js");
   const { renderAgentsView } = await import("../src/web/views/agents.js");
-  const { renderThreadsView } = await import("../src/web/views/threads.js");
+  const { renderThreadsView, extractSchedulePrefillFromThread } = await import("../src/web/views/threads.js");
   const { renderDispatchModal, resetDispatchModalState } = await import("../src/web/components/dispatch-modal.js");
   const { renderAddModal, resetAddModalState, renderResultStep } = await import("../src/web/components/add-modal.js");
   const { renderAgentOnboardingSection, getPreferredMcpTab } = await import("../src/web/components/onboarding-box.js");
   const { renderAttachmentsBar } = await import("../src/web/utils.js");
-  const { resetSchedulePanelState, renderSchedulesView } = await import("../src/web/views/schedules.js");
+  const { renderSchedulesView } = await import("../src/web/views/schedules.js");
+  const { renderScheduleModal, resetScheduleModalState } = await import("../src/web/components/schedule-modal.js");
+  const { renderScheduleDrawer } = await import("../src/web/components/schedule-drawer.js");
 
   const now = Date.now();
   const agents = [
@@ -1955,22 +1961,136 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   assert.ok(onboarding.includes("其他客户端接入方式"));
   assert.ok(onboarding.includes("data-claude-mcp-warning"));
 
-  resetSchedulePanelState({ open: true, driver: "hub" });
+  resetScheduleModalState("hub");
   setState({
     scheduleFilter: "all",
     scheduleSearch: "",
-    state: { agents, devices, tasks: [], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] },
+    showScheduleModal: "hub",
+    scheduleModalPrefill: null,
+    selectedScheduleKey: null,
+    state: {
+      agents,
+      devices,
+      tasks: [],
+      pending_actions: [],
+      pending_confirms: [],
+      schedules: [
+        {
+          id: "edge-cron-1",
+          agent_id: "grok",
+          name: "外部巡检",
+          driver: "edge",
+          cron_expr: "0 8 * * *",
+          interval_min: 1440,
+          timezone: "Asia/Shanghai",
+          triggerable: false,
+          enabled: true,
+          health: "healthy",
+          recent_runs: [],
+        },
+      ],
+      playbooks: [],
+    },
   });
-  const schEl = mockContainer();
-  renderSchedulesView(schEl, async () => {});
-  const adv = sliceBetween(schEl.innerHTML, "高级调度选项（含外部打卡模式）", "</details>");
-  assert.ok(adv, "定时表单高级选项应使用统一折叠标题");
+  const schModalEl = mockContainer();
+  renderScheduleModal(schModalEl, async () => {});
+  const adv = sliceBetween(schModalEl.innerHTML, "高级调度选项", "</details>");
+  assert.ok(adv, "新建中台定时弹窗应包含高级调度折叠块");
   assert.ok(/name="grace_sec"/.test(adv) && /name="misfire_policy"/.test(adv) && /name="overlap_policy"/.test(adv));
-  assert.ok(/name="timezone"/.test(schEl.innerHTML), "中台派发表单应可编辑时区");
-  assert.ok(adv.includes("运行模式") || /name="driver"/.test(adv) || adv.includes("中台按时派发") || adv.includes("data-driver"), "运行模式切换应收入高级调度选项");
-  resetSchedulePanelState({ open: true, driver: "edge" });
-  renderSchedulesView(schEl, async () => {});
-  assert.ok(/name="triggerable"/.test(schEl.innerHTML), "外部打卡表单应保留手动触发开关");
+  assert.ok(/name="timezone"/.test(schModalEl.innerHTML), "中台定时表单应可编辑时区");
+  assert.ok(schModalEl.innerHTML.includes("data-sch-preview-text"), "应渲染实时下次触发预览");
+
+  setState({ showScheduleModal: null, selectedScheduleKey: "grok:::edge-cron-1", scheduleDrawerTab: "edit" });
+  const schDrawerEl = mockContainer();
+  renderScheduleDrawer(schDrawerEl, async () => {});
+  assert.ok(/name="triggerable"/.test(schDrawerEl.innerHTML), "外部打卡抽屉应保留手动触发开关");
+  assert.ok(schDrawerEl.innerHTML.includes('id="edge-readonly-period"'), "外部打卡抽屉排期应只读展示");
+
+  const schListEl = mockContainer();
+  renderSchedulesView(schListEl, async () => {});
+  assert.ok(schListEl.innerHTML.includes('id="btn-open-hub-modal"'));
+  assert.ok(schListEl.innerHTML.includes('id="btn-open-edge-modal"'));
+
+  // 验证首页定时小卡片对 __hub__ 渲染友好目标名而非 __hub__，且线程详情页展示「设为定时」并正确提取 prefill
+  const hubHomeEl = mockContainer();
+  setState({
+    state: {
+      agents,
+      devices,
+      tasks: [],
+      pending_actions: [],
+      pending_confirms: [],
+      playbooks: [],
+      schedules: [
+        {
+          id: "hub-daily-joint",
+          agent_id: "__hub__",
+          agent_name: "Muse、Grok CLI",
+          resolved_targets: ["muse", "mac--grok"],
+          name: "跨端联合日报",
+          driver: "hub",
+          cron_expr: "30 8 * * *",
+          enabled: true,
+          health: "healthy",
+          recent_runs: [],
+        },
+      ],
+    },
+  });
+  renderHomeView(hubHomeEl, async () => {});
+  assert.ok(hubHomeEl.innerHTML.includes("跨端联合日报"));
+  assert.ok(hubHomeEl.innerHTML.includes("Muse"), "首页小卡片应显示参与 Agent 名称");
+  assert.equal(hubHomeEl.innerHTML.includes("__hub__"), false, "首页小卡片严禁直接露出 __hub__");
+
+  const sampleThread = {
+    context_id: "ctx_tpl_test",
+    title: "每日调研汇报",
+    from_node: "owner",
+    agents: ["muse", "mac--grok"],
+    tasks: [
+      { id: "t1", context_id: "ctx_tpl_test", to_agent_id: "muse", title: "调研", input_text: "调研 AI 新闻", state: "completed", created_at: 1000, messages: [] },
+      { id: "t2", context_id: "ctx_tpl_test", to_agent_id: "mac--grok", title: "汇总", input_text: "汇总", state: "completed", created_at: 10000, messages: [] },
+    ],
+    workflow_run: {
+      id: "wf_1",
+      playbook_id: "research-synth",
+      title: "每日调研汇报",
+      goal_text: "整理今日行业动态",
+      steps: [
+        { key: "gather", agents: ["mac--grok"] },
+        { key: "synthesize", agents: ["muse"] },
+      ],
+    },
+  };
+  setState({
+    selectedThreadId: "ctx_tpl_test",
+    selectedThreadDetail: sampleThread,
+    state: {
+      agents,
+      devices,
+      tasks: sampleThread.tasks,
+      threads: [{ context_id: "ctx_tpl_test", title: "每日调研汇报", from_node: "owner", agents: ["muse", "mac--grok"], states: { completed: 2 }, task_count: 2, pending_action_count: 0, updated_at: 2000 }],
+      pending_actions: [],
+      pending_confirms: [],
+      schedules: [],
+      playbooks: [{ id: "research-synth", name: "深度调研与汇总", steps: [{ key: "gather" }, { key: "synthesize" }] }],
+    },
+  });
+  const thEl = {
+    innerHTML: "",
+    querySelector: (sel) => (sel === "#thread-list" || sel === "#thread-pager" ? { innerHTML: "", querySelectorAll: () => [], scrollIntoView: () => {} } : null),
+    querySelectorAll: () => [],
+  };
+  renderThreadsView(thEl, async () => {});
+  assert.ok(thEl.innerHTML.includes('id="thread-make-schedule-btn"'), "线程详情头部应展示「设为定时」按钮");
+  const prefillPb = extractSchedulePrefillFromThread(sampleThread, [{ id: "research-synth", steps: [{ key: "gather" }, { key: "synthesize" }] }]);
+  assert.equal(prefillPb.mode, "playbook");
+  assert.equal(prefillPb.playbook_id, "research-synth");
+  assert.deepEqual(prefillPb.step_agents.gather, ["mac--grok"]);
+  const prefillDirect = extractSchedulePrefillFromThread({ ...sampleThread, workflow_run: null });
+  assert.equal(prefillDirect.mode, "direct");
+  assert.deepEqual(prefillDirect.to, ["muse"]);
+  assert.equal(prefillDirect.input_text, "调研 AI 新闻");
 });
 
 test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授权管理、设置抽屉 OAuth 徽章与干净 MCP 地址", async () => {

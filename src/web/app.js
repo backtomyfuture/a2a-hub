@@ -3,6 +3,8 @@ import { renderAddModal, resetAddModalState } from "./components/add-modal.js";
 import { renderAddWorkerModal } from "./components/add-worker-modal.js";
 import { refreshAgentDrawerStatus, renderAgentDrawer } from "./components/agent-drawer.js";
 import { renderDispatchModal, resetDispatchModalState } from "./components/dispatch-modal.js";
+import { refreshScheduleDrawerStatus, renderScheduleDrawer } from "./components/schedule-drawer.js";
+import { renderScheduleModal, resetScheduleModalState } from "./components/schedule-modal.js";
 import { renderSettingsDrawer, resetSettingsCache } from "./components/settings-drawer.js";
 import { setState, store, subscribe } from "./state.js";
 import { uiIcon } from "./icons.js";
@@ -99,9 +101,11 @@ function renderAll() {
 
   const nextDrawerKey = store.showSettingsDrawer
     ? "settings"
-    : store.selectedAgentId
-      ? `agent:${store.selectedAgentId}`
-      : "";
+    : store.selectedScheduleKey
+      ? `schedule:${store.selectedScheduleKey}:${store.scheduleDrawerTab || "edit"}`
+      : store.selectedAgentId
+        ? `agent:${store.selectedAgentId}`
+        : "";
   if (!nextDrawerKey) {
     if (lastRenderedDrawerKey === "settings") resetSettingsCache();
     lastRenderedDrawerKey = "";
@@ -110,7 +114,10 @@ function renderAll() {
     if (lastRenderedDrawerKey === "settings") resetSettingsCache();
     lastRenderedDrawerKey = nextDrawerKey;
     if (store.showSettingsDrawer) renderSettingsDrawer(drawerRoot);
+    else if (store.selectedScheduleKey) renderScheduleDrawer(drawerRoot, refreshState);
     else renderAgentDrawer(drawerRoot, refreshState);
+  } else if (store.selectedScheduleKey && !store.showSettingsDrawer) {
+    refreshScheduleDrawerStatus(drawerRoot);
   } else if (store.selectedAgentId && !store.showSettingsDrawer) {
     refreshAgentDrawerStatus(drawerRoot);
   }
@@ -119,9 +126,11 @@ function renderAll() {
     ? `add:${store.showAddModal}`
     : store.showAddWorkerDeviceId
       ? `worker:${store.showAddWorkerDeviceId}`
-      : store.showDispatchModal
-        ? `dispatch:${store.dispatchMode}:${store.dispatchPlaybookId}:${store.dispatchContextId}:${(store.dispatchPreselect || []).join(",")}`
-        : "";
+      : store.showScheduleModal
+        ? `schedule-modal:${store.showScheduleModal}`
+        : store.showDispatchModal
+          ? `dispatch:${store.dispatchMode}:${store.dispatchPlaybookId}:${store.dispatchContextId}:${(store.dispatchPreselect || []).join(",")}:${store.dispatchGoalPrefill || ""}`
+          : "";
   if (!nextModalKey) {
     lastRenderedModalKey = "";
     modalRoot.innerHTML = "";
@@ -129,6 +138,7 @@ function renderAll() {
     lastRenderedModalKey = nextModalKey;
     if (store.showAddModal) renderAddModal(modalRoot, refreshState);
     else if (store.showAddWorkerDeviceId) renderAddWorkerModal(modalRoot, refreshState);
+    else if (store.showScheduleModal) renderScheduleModal(modalRoot, refreshState);
     else if (store.showDispatchModal) renderDispatchModal(modalRoot, refreshState);
   }
 }
@@ -212,6 +222,7 @@ document.getElementById("btn-open-dispatch")?.addEventListener("click", () => {
     dispatchPlaybookId: "",
     dispatchPreselect: [],
     dispatchContextId: "",
+    dispatchGoalPrefill: "",
   });
 });
 
@@ -239,19 +250,23 @@ logoutBtn?.addEventListener("click", async () => {
 window.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
   {
-    if (store.showAddModal || store.showAddWorkerDeviceId || store.showDispatchModal) {
+    if (store.showAddModal || store.showAddWorkerDeviceId || store.showDispatchModal || store.showScheduleModal) {
       resetDispatchModalState();
+      resetScheduleModalState("hub", null);
       setState({
         showAddModal: null,
         showAddWorkerDeviceId: null,
+        showScheduleModal: null,
+        scheduleModalPrefill: null,
         showDispatchModal: false,
         dispatchMode: "quick",
         dispatchPlaybookId: "",
         dispatchPreselect: [],
         dispatchContextId: "",
+        dispatchGoalPrefill: "",
       });
-    } else if (store.showSettingsDrawer || store.selectedAgentId) {
-      setState({ showSettingsDrawer: false, selectedAgentId: null });
+    } else if (store.showSettingsDrawer || store.selectedAgentId || store.selectedScheduleKey) {
+      setState({ showSettingsDrawer: false, selectedAgentId: null, selectedScheduleKey: null });
     }
   }
 });

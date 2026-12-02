@@ -259,6 +259,7 @@ export function serializeWorkflowRun(row) {
   return {
     id: row.id,
     context_id: row.context_id,
+    schedule_id: row.schedule_id ?? null,
     playbook_id: row.playbook_id ?? null,
     playbook_name: row.playbook_name || "",
     from_node: row.from_node || "owner",
@@ -321,6 +322,8 @@ export function serializeSchedule(row) {
     alerted_missed_at: row.alerted_missed_at ?? null,
     recent_ticks: parseJson(row.recent_ticks_json, []),
     enabled: Boolean(row.enabled),
+    created_by: row.created_by || "owner",
+    updated_by: row.updated_by || "owner",
     created_at: row.created_at ?? null,
     updated_at: row.updated_at ?? null,
   };

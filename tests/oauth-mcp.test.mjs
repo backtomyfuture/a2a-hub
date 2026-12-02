@@ -756,6 +756,43 @@ test("6. 绑定独立 Leader Agent 全链路：派单/看线程、单条断开�
     });
     assert.equal(threadRes.json.result?.structuredContent?.ok, true);
 
+    // 绑定 Leader 的 OAuth 凭证可管理 >=30m 中台定时，受 <30m 护栏拦截，且不可越权访问 /api/v1/schedules REST
+    const oaListSch = await mcpRpc(rt.url, flow1.tokens.access_token, {
+      jsonrpc: "2.0",
+      id: 21,
+      method: "tools/call",
+      params: { name: "a2a_list_schedules", arguments: {} },
+    });
+    assert.equal(oaListSch.json.result?.isError, false);
+    const oaTooFast = await mcpRpc(rt.url, flow1.tokens.access_token, {
+      jsonrpc: "2.0",
+      id: 22,
+      method: "tools/call",
+      params: { name: "a2a_create_schedule", arguments: { name: "过频", every: "10m", to: ["worker-a"], input_text: "no" } },
+    });
+    assert.equal(oaTooFast.json.result?.isError, true);
+    assert.equal(oaTooFast.json.result?.structuredContent?.error, "leader_interval_too_short");
+    const oaCreateSch = await mcpRpc(rt.url, flow1.tokens.access_token, {
+      jsonrpc: "2.0",
+      id: 23,
+      method: "tools/call",
+      params: { name: "a2a_create_schedule", arguments: { schedule_id: "oa-sch", name: "OAuth 定时", every: "1h", to: ["worker-a"], input_text: "ok" } },
+    });
+    assert.equal(oaCreateSch.json.result?.isError, false);
+    assert.equal(oaCreateSch.json.result?.structuredContent?.schedule?.created_by, "muse-leader");
+    const oaDelSch = await mcpRpc(rt.url, flow1.tokens.access_token, {
+      jsonrpc: "2.0",
+      id: 24,
+      method: "tools/call",
+      params: { name: "a2a_delete_schedule", arguments: { schedule_id: "oa-sch" } },
+    });
+    assert.equal(oaDelSch.json.result?.isError, false);
+    const oaRestSchDenied = await rawHttpRequest(rt.url, "/api/v1/schedules", {
+      headers: { Authorization: `Bearer ${flow1.tokens.access_token}` },
+    });
+    assert.equal(oaRestSchDenied.status, 403);
+    assert.equal(oaRestSchDenied.json.error, "oauth_scope_forbidden");
+
     // 机主查看 Agent 详情与 /api/v1/state 均带 oauth_grants 摘要且不含哈希
     const agDetail = await owner.get("/api/v1/agents/muse-leader");
     assert.equal(agDetail.agent.oauth_grants.length, 1);

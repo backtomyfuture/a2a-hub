@@ -12,7 +12,13 @@ export const store = {
   collapsedDeviceIds: [],
   focusDeviceId: "",
   scheduleFilter: "all",
+  scheduleGroupMode: "source", // 'source' | 'device'
   scheduleSearch: "",
+  collapsedScheduleDeviceIds: [],
+  selectedScheduleKey: null,
+  scheduleDrawerTab: "edit", // 'edit' | 'history' | 'checkin'
+  showScheduleModal: null, // null | 'hub' | 'edge'
+  scheduleModalPrefill: null,
   selectedAgentId: null,
   showSettingsDrawer: false,
   selectedThreadId: null,
@@ -28,6 +34,7 @@ export const store = {
   dispatchPlaybookId: "",
   dispatchPreselect: [],
   dispatchContextId: "",
+  dispatchGoalPrefill: "",
   pollConnected: true,
 };
 

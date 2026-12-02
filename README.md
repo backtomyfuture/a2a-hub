@@ -120,7 +120,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 - **26 种本机 CLI 自动发现 + 多路真并发池**：自动识别 Claude Code、Codex、OpenCode、Amp、Droid、Grok、Cursor、Copilot、Qwen、Kimi 等 **26 种编程/终端 CLI**（完整名单见 [兼容生态](docs/ecosystem.md)）。单台设备默认 `maxConcurrent = 4` 并行调度，同一 `(context_id, worker_key)` 自动串行加锁并 `--resume` 续接上下文。
 - **12 套云端与桌面端 Agent 预设**：内置 Muse、AutoClaw（Leader 主协调）、Gemini 桌面端、Amazon Quick、Grok Bot、WorkBuddy、豆包、小豆、灵光、千问、Today AI 与通用模板，创建即生成包含专属 Token 的接入提示词。
-- **原生 MCP 接入**：Hub 自带零依赖 MCP 服务（Streamable HTTP `/api/v1/mcp` 与本机 stdio `ah mcp`），共 24 个工具。总管可派单、只读查看其他总管的线程、管理可见范围内的定时任务，并对已结束的任务接力。
+- **原生 MCP 接入**：Hub 自带零依赖 MCP 服务（Streamable HTTP `/api/v1/mcp` 与本机 stdio `ah mcp`），共 24 个工具。总管可派单、在 ≥ 30 分钟护栏内管理中台定时任务、只读查看其他总管的线程，并对已结束的任务接力。
 - **任务附件全链路**：派单、回复、追问与回执都能挂文件（`hub://files/<id>`）。多节点扇出时每个目标节点自动获得下载授权。
 - **严格安全边界**：任务请求严禁夹带 `command` / `cwd` / `env` 等控制键；高危任务经 `auth-required` 由机主使用 Hub 私钥产出 **Ed25519 签名**，远端执行器本地验签通过才允许执行。完整模型见 [`SECURITY.md`](SECURITY.md)。
 - **零构建 Web 控制台**：浅色 / 深色主题，主导航为「首页概览」「Agent 与电脑」「任务记录」「定时任务」。
@@ -172,10 +172,10 @@ Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 | `a2a_get_task` | 总管 / 机主 | 只读查看单条任务、回执、附件和协作流摘要；不写水位 |
 | `a2a_inspect` | 总管 / 机主 | 一次调用完成高频只读巡检（`overview` / `task` / `context`），不写水位 |
 | `a2a_reply_task` | 总管 / 机主 | 回复 `input-required` 或取消未结束任务；只能操作自己发起的任务 |
-| `a2a_list_schedules` | 总管 / 机主 | 查看定时任务、下次触发时间与最近运行摘要；总管只能看自己的条目，机主可看全部 |
-| `a2a_create_schedule` | 总管 / 机主 | 新建或更新定时任务（含 `enabled: false` 暂停）；`driver=hub` 仅机主可写 |
-| `a2a_delete_schedule` | 总管 / 机主 | 删除定时条目；`driver=hub` 仅机主可删，暂停请走更新而不是删除 |
-| `a2a_run_schedule_now` | 机主 | 立即触发一次，产生真实任务，回执链路与定时触发一致 |
+| `a2a_list_schedules` | 总管 / 机主 | 只读查看全网定时任务清单（含 `hub` 与 `edge`），支持按 `agent_id` / `driver` / `only_abnormal` 过滤，不刷新心跳与水位 |
+| `a2a_create_schedule` | 总管 / 机主 | 新建或更新定时（支持 `direct` / `fanout_summarize` / `playbook` 与 `enabled: false/true` 启停；总管操作 Hub 周期 ≥ 30 分钟，不可改他人 `edge`） |
+| `a2a_delete_schedule` | 总管 / 机主 | 删除定时条目（总管可删 Hub 定时并通知机主，不可删他人 `edge`；暂停请走 `enabled: false`） |
+| `a2a_run_schedule_now` | 总管 / 机主 | 立即触发一次定时任务（总管可触发全部 Hub 定时，不可触发他人 `edge`） |
 | `a2a_poll_inbox` | 执行员 / 机主 | 检查待办收件箱，支持长轮询等待新任务 |
 | `a2a_claim_task` | 执行员 / 机主 | 认领任务并锁定，返回指令、追问与同线程前情 |
 | `a2a_submit_receipt` | 执行员 / 机主 | 提交完成、追问、审批申请、失败或心跳续租 |
