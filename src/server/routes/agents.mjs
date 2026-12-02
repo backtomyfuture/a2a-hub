@@ -77,7 +77,11 @@ export async function handleAgentRoutes(ctx) {
       note: String(body.note || ""),
       skills: Array.isArray(body.skills) ? body.skills : [],
       tools: Array.isArray(body.tools) ? body.tools : [],
-      models: Array.isArray(body.models) ? body.models.map((s) => String(s || "").trim()).filter(Boolean) : [],
+      ...(Array.isArray(body.models) ? { models: body.models } : {}),
+      ...(Array.isArray(body.model_catalog) ? { model_catalog: body.model_catalog } : {}),
+      ...(Array.isArray(body.runtime_modes) ? { runtime_modes: body.runtime_modes } : {}),
+      ...(Array.isArray(body.constraints) ? { constraints: body.constraints } : {}),
+      ...(body.capabilities_reported !== undefined ? { capabilities_reported: Boolean(body.capabilities_reported) } : {}),
       default_model: String(body.default_model || "").trim(),
       detected_model: String(body.detected_model || "").trim(),
       default_thinking: defaultThinking,
@@ -134,7 +138,11 @@ export async function handleAgentRoutes(ctx) {
     if (body.summary !== undefined) patch.summary = String(body.summary);
     if (Array.isArray(body.skills)) patch.skills = body.skills;
     if (Array.isArray(body.tools)) patch.tools = body.tools;
-    if (Array.isArray(body.models)) patch.models = body.models.map((s) => String(s || "").trim()).filter(Boolean);
+    if (Array.isArray(body.models)) patch.models = body.models;
+    if (Array.isArray(body.model_catalog)) patch.model_catalog = body.model_catalog;
+    if (Array.isArray(body.runtime_modes)) patch.runtime_modes = body.runtime_modes;
+    if (Array.isArray(body.constraints)) patch.constraints = body.constraints;
+    if (body.capabilities_reported !== undefined) patch.capabilities_reported = Boolean(body.capabilities_reported);
     if (body.default_model !== undefined) {
       if (!isValidModelInput(body.default_model)) {
         return sendError(res, 400, `非法模型参数: ${String(body.default_model).slice(0, 40)}`, "invalid_model");
@@ -210,8 +218,8 @@ export async function handleAgentRoutes(ctx) {
       if (patch.thinking_levels !== undefined) {
         patch.thinking_levels = normalizeThinkingLevelsList(patch.thinking_levels);
       }
-      if (Array.isArray(patch.models)) {
-        patch.models = patch.models.map((s) => String(s || "").trim()).filter(Boolean);
+      if (patch.capabilities_reported !== undefined) {
+        patch.capabilities_reported = Boolean(patch.capabilities_reported);
       }
       const existing = store.getAgent(agentId);
       if (!existing) return sendError(res, 404, "Agent 不存在", "not_found");

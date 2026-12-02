@@ -213,9 +213,35 @@ export async function handleTaskRoutes(ctx) {
     return sendJson(res, 201, { ok: true, ...result });
   }
 
-  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/(claim|heartbeat|complete|fail|ask|auth|reply|cancel)$/.exec(pathname);
+  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/deliverables$/.exec(pathname);
   if (method === "POST" && m) {
-    const [, taskId, action] = m;
+    const taskId = m[1];
+    const existing = store.getTask(taskId);
+    if (!existing) return sendError(res, 404, "任务不存在", "not_found");
+    const allowed =
+      actor.kind === "owner" ||
+      actorCanControlTaskAsSender(actor, existing) ||
+      actorCanOperateTaskAsWorker(actor, existing, store);
+    if (!allowed) {
+      return sendError(res, 403, "仅机主、发起方或执行方可追加交付物", "forbidden");
+    }
+    const body = await readJsonBody(req);
+    const list = Array.isArray(body.deliverables)
+      ? body.deliverables
+      : body.url || body.uri
+        ? [body]
+        : [];
+    const task = taskService.addDeliverables(taskId, {
+      deliverables: list,
+      actorId: actor.id,
+    });
+    return sendJson(res, 200, { ok: true, task, deliverables: task.deliverables || [] });
+  }
+
+  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/(claim|heartbeat|complete|fail|ask|auth|auth-request|reply|cancel)$/.exec(pathname);
+  if (method === "POST" && m) {
+    const [, taskId, rawAction] = m;
+    const action = rawAction === "auth-request" ? "auth" : rawAction;
     const existing = store.getTask(taskId);
     if (!existing) return sendError(res, 404, "任务不存在", "not_found");
     const body = await readJsonBody(req);
@@ -240,6 +266,7 @@ export async function handleTaskRoutes(ctx) {
           summary: body.summary || "",
           text: body.text || body.output || "",
           artifacts: body.artifacts || [],
+          deliverables: body.deliverables || [],
           data: body.data || {},
           usage: body.usage || null,
           attachments: body.attachments || [],
@@ -261,6 +288,9 @@ export async function handleTaskRoutes(ctx) {
           actorId,
           prompt: body.prompt || body.question || "",
           choices: body.choices || [],
+          actionSummary: body.action_summary || "",
+          diffPreview: body.diff_preview || "",
+          options: body.options || [],
           data: body.data || {},
         });
         return sendJson(res, 200, { ok: true, task });
@@ -271,6 +301,8 @@ export async function handleTaskRoutes(ctx) {
           reason: body.reason || "",
           commandPreview: body.command_preview || "",
           riskLevel: body.risk_level || "high",
+          actionSummary: body.action_summary || "",
+          diffPreview: body.diff_preview || "",
           data: body.data || {},
         });
         return sendJson(res, 200, { ok: true, task });
@@ -317,12 +349,35 @@ export async function handleTaskRoutes(ctx) {
   if (method === "GET" && pathname === "/api/v1/threads") {
     if (actor.kind === "device") return sendError(res, 403, "forbidden", "forbidden");
     const leaderReadsAll = actor.kind === "owner" || actor.kind === "controller" || (actor.kind === "agent" && actor.role === "leader");
-    const threads = taskService.listThreads({
+    const { threads, next_cursor } = taskService.listThreadsPage({
       limit: Number(url.searchParams.get("limit") || 60),
       agentId: url.searchParams.get("agent") || null,
       visibleTo: leaderReadsAll ? null : isSelfIdentifiedSender(actor) ? actor.id : null,
+      cursor: url.searchParams.get("cursor") || null,
+      titleContains: url.searchParams.get("title_contains") || "",
     });
-    return sendJson(res, 200, { ok: true, threads });
+    return sendJson(res, 200, { ok: true, threads, next_cursor });
+  }
+
+  if (method === "GET" && pathname === "/api/v1/threads/search") {
+    if (actor.kind === "device") return sendError(res, 403, "forbidden", "forbidden");
+    const q = String(url.searchParams.get("q") ?? url.searchParams.get("query") ?? "").trim();
+    const rawScope = String(url.searchParams.get("scope") || "all").trim().toLowerCase();
+    if (rawScope !== "all" && rawScope !== "mine") {
+      return sendError(res, 400, "scope 只能是 all 或 mine", "invalid_scope");
+    }
+    const leaderReadsAll = actor.kind === "owner" || actor.kind === "controller" || (actor.kind === "agent" && actor.role === "leader");
+    const effectiveScope = leaderReadsAll ? rawScope : "mine";
+    const actorId = actor.kind === "owner" ? "owner" : actor.id;
+    const rawLimit = Number(url.searchParams.get("limit") || 30);
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 50) : 30;
+    const results = taskService.searchThreads({
+      query: q,
+      visibleTo: effectiveScope === "mine" ? actorId : null,
+      actorId,
+      limit,
+    });
+    return sendJson(res, 200, { ok: true, query: q, scope: effectiveScope, count: results.length, results });
   }
 
   m = /^\/api\/v1\/threads\/([A-Za-z0-9._-]+)$/.exec(pathname);

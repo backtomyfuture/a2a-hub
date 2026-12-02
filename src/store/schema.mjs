@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS agents (
   skills_json       TEXT NOT NULL DEFAULT '[]',
   tools_json        TEXT NOT NULL DEFAULT '[]',
   models_json       TEXT NOT NULL DEFAULT '[]',
+  capabilities_reported INTEGER NOT NULL DEFAULT 0,
+  model_catalog_json TEXT NOT NULL DEFAULT '[]',
+  runtime_modes_json TEXT NOT NULL DEFAULT '[]',
+  constraints_json  TEXT NOT NULL DEFAULT '[]',
   default_model     TEXT NOT NULL DEFAULT '',
   detected_model    TEXT NOT NULL DEFAULT '',
   default_thinking  TEXT NOT NULL DEFAULT '',
@@ -305,6 +309,18 @@ export function applyAgentMigrations(db) {
   }
   if (!cols.has("thinking_levels_json")) {
     db.exec("ALTER TABLE agents ADD COLUMN thinking_levels_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!cols.has("capabilities_reported")) {
+    db.exec("ALTER TABLE agents ADD COLUMN capabilities_reported INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!cols.has("model_catalog_json")) {
+    db.exec("ALTER TABLE agents ADD COLUMN model_catalog_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!cols.has("runtime_modes_json")) {
+    db.exec("ALTER TABLE agents ADD COLUMN runtime_modes_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!cols.has("constraints_json")) {
+    db.exec("ALTER TABLE agents ADD COLUMN constraints_json TEXT NOT NULL DEFAULT '[]'");
   }
 }
 

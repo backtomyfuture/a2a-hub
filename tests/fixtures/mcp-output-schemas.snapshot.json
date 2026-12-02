@@ -38,6 +38,15 @@
             },
             "state": {
               "type": "string"
+            },
+            "receipt_quality": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "deliverables": {
+              "type": "array"
             }
           },
           "required": [
@@ -109,6 +118,15 @@
               },
               "state": {
                 "type": "string"
+              },
+              "receipt_quality": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "deliverables": {
+                "type": "array"
               }
             },
             "required": [
@@ -179,6 +197,15 @@
               },
               "state": {
                 "type": "string"
+              },
+              "receipt_quality": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "deliverables": {
+                "type": "array"
               }
             },
             "required": [
@@ -206,6 +233,15 @@
             },
             "state": {
               "type": "string"
+            },
+            "receipt_quality": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "deliverables": {
+              "type": "array"
             }
           },
           "required": [
@@ -278,6 +314,15 @@
             },
             "state": {
               "type": "string"
+            },
+            "receipt_quality": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "deliverables": {
+              "type": "array"
             }
           },
           "required": [
@@ -328,10 +373,19 @@
       "state": {
         "type": "string"
       },
+      "receipt_quality": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
       "receipt_text": {
         "type": "string"
       },
       "attachments": {
+        "type": "array"
+      },
+      "deliverables": {
         "type": "array"
       },
       "workflow_run": {
@@ -358,6 +412,15 @@
           },
           "state": {
             "type": "string"
+          },
+          "receipt_quality": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deliverables": {
+            "type": "array"
           }
         },
         "required": [
@@ -408,6 +471,15 @@
                 },
                 "state": {
                   "type": "string"
+                },
+                "receipt_quality": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "deliverables": {
+                  "type": "array"
                 }
               },
               "required": [
@@ -434,6 +506,76 @@
           "context_id",
           "from_node",
           "tasks"
+        ]
+      },
+      "page": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "total_tasks": {
+            "type": "number"
+          },
+          "returned_count": {
+            "type": "number"
+          },
+          "start_index": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "end_index": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "has_more_before": {
+            "type": "boolean"
+          },
+          "has_more_after": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "total_tasks",
+          "returned_count",
+          "has_more_before",
+          "has_more_after"
+        ]
+      },
+      "item_chunk": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "task_id": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "number"
+          },
+          "next_offset": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "total_chars": {
+            "type": "number"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "offset",
+          "total_chars",
+          "truncated",
+          "text"
         ]
       }
     },
@@ -493,6 +635,15 @@
             },
             "state": {
               "type": "string"
+            },
+            "receipt_quality": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "deliverables": {
+              "type": "array"
             }
           },
           "required": [
@@ -838,10 +989,19 @@
           "state": {
             "type": "string"
           },
+          "receipt_quality": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "receipt_text": {
             "type": "string"
           },
           "attachments": {
+            "type": "array"
+          },
+          "deliverables": {
             "type": "array"
           },
           "workflow_run": {
@@ -875,6 +1035,15 @@
               },
               "state": {
                 "type": "string"
+              },
+              "receipt_quality": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "deliverables": {
+                "type": "array"
               }
             },
             "required": [
@@ -900,6 +1069,15 @@
                 },
                 "state": {
                   "type": "string"
+                },
+                "receipt_quality": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "deliverables": {
+                  "type": "array"
                 }
               },
               "required": [
@@ -952,6 +1130,15 @@
                     },
                     "state": {
                       "type": "string"
+                    },
+                    "receipt_quality": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "deliverables": {
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -994,6 +1181,15 @@
                 },
                 "state": {
                   "type": "string"
+                },
+                "receipt_quality": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "deliverables": {
+                  "type": "array"
                 }
               },
               "required": [
@@ -1178,6 +1374,12 @@
             "task_count"
           ]
         }
+      },
+      "next_cursor": {
+        "type": [
+          "string",
+          "null"
+        ]
       }
     },
     "required": [
@@ -1268,6 +1470,15 @@
           },
           "state": {
             "type": "string"
+          },
+          "receipt_quality": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deliverables": {
+            "type": "array"
           }
         },
         "required": [
@@ -1505,6 +1716,15 @@
             },
             "state": {
               "type": "string"
+            },
+            "receipt_quality": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "deliverables": {
+              "type": "array"
             }
           },
           "required": [
@@ -1570,6 +1790,15 @@
           },
           "state": {
             "type": "string"
+          },
+          "receipt_quality": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deliverables": {
+            "type": "array"
           }
         },
         "required": [
@@ -1638,6 +1867,15 @@
             },
             "state": {
               "type": "string"
+            },
+            "receipt_quality": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "deliverables": {
+              "type": "array"
             }
           },
           "required": [
@@ -1661,6 +1899,15 @@
               },
               "state": {
                 "type": "string"
+              },
+              "receipt_quality": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "deliverables": {
+                "type": "array"
               }
             },
             "required": [
@@ -1693,6 +1940,90 @@
     "required": [
       "ok",
       "schedule"
+    ]
+  },
+  "a2a_search_threads": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "query": {
+        "type": "string"
+      },
+      "scope": {
+        "type": "string"
+      },
+      "count": {
+        "type": "number"
+      },
+      "results": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "context_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "from_node": {
+              "type": "string"
+            },
+            "mine": {
+              "type": "boolean"
+            },
+            "match_in": {
+              "type": "string",
+              "enum": [
+                "title",
+                "task",
+                "body"
+              ]
+            },
+            "matched_task_id": {
+              "type": "string"
+            },
+            "snippet": {
+              "type": "string"
+            },
+            "updated_at": {
+              "type": "number"
+            },
+            "task_count": {
+              "type": "number"
+            },
+            "agents": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "context_id",
+            "title",
+            "from_node",
+            "mine",
+            "match_in",
+            "matched_task_id",
+            "snippet",
+            "updated_at",
+            "task_count",
+            "agents"
+          ]
+        }
+      }
+    },
+    "required": [
+      "ok",
+      "query",
+      "scope",
+      "count",
+      "results"
     ]
   },
   "a2a_start_workflow": {
@@ -1734,6 +2065,15 @@
             },
             "state": {
               "type": "string"
+            },
+            "receipt_quality": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "deliverables": {
+              "type": "array"
             }
           },
           "required": [
@@ -1773,6 +2113,15 @@
           },
           "state": {
             "type": "string"
+          },
+          "receipt_quality": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deliverables": {
+            "type": "array"
           }
         },
         "required": [

@@ -28,11 +28,363 @@ import {
 } from "../utils.js";
 
 let loadingContextId = "";
+let searchTimer = null;
+let searchReqSeq = 0;
+let backendSearchState = { query: "", results: null };
 const replyPendingFiles = new Map();
 const rawMessageStore = new Map();
 const rawViewMessageKeys = new Set();
 const openRelayTaskIds = new Set();
+const openReconcileSumKeys = new Set();
 const PLAIN_MSG_KINDS = new Set(["status", "error"]);
+const SAFE_DELIVERABLE_URL_RE = /^(https?:\/\/[^\s<>"'`]+|hub:\/\/files\/[a-f0-9]{16,64}(?:\?[^#\s<>"'`]*)?)$/i;
+const RECEIPT_META_DATA_KEYS = new Set([
+  "worker_key",
+  "session_id",
+  "requested_model",
+  "actual_model",
+  "thinking_level",
+  "effective_thinking",
+]);
+
+function hasMeaningfulReceiptDataClient(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  for (const [k, v] of Object.entries(data)) {
+    if (RECEIPT_META_DATA_KEYS.has(k)) continue;
+    if (v === undefined || v === null) continue;
+    if (typeof v === "string" && !v.trim()) continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    if (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0) continue;
+    return true;
+  }
+  return false;
+}
+
+function collectDeliverablesClient(t) {
+  const fromReceipt = Array.isArray(t?.receipt?.deliverables) ? t.receipt.deliverables : [];
+  const fromTask = Array.isArray(t?.deliverables) ? t.deliverables : [];
+  const out = [];
+  const seen = new Set();
+  for (const d of [...fromReceipt, ...fromTask]) {
+    if (!d || typeof d !== "object") continue;
+    const url = String(d.url || d.uri || "").trim();
+    if (!url || !SAFE_DELIVERABLE_URL_RE.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    out.push({ ...d, url });
+  }
+  return out;
+}
+
+export function evaluateReceiptQualityClient(t) {
+  if (!t || t.state !== "completed") return null;
+  if (t.receipt_quality === "empty" || t.receipt_quality === "summary_only" || t.receipt_quality === "verified") {
+    return t.receipt_quality;
+  }
+  const summary = String(t.receipt?.summary || "").trim();
+  const text = String(t.receipt?.text || "").trim();
+  const hasAtts = Array.isArray(t.receipt?.attachments) && t.receipt.attachments.length > 0;
+  const hasDelivs = collectDeliverablesClient(t).length > 0;
+  const hasData = hasMeaningfulReceiptDataClient(t.receipt?.data);
+  if (!summary && !text && !hasAtts && !hasDelivs && !hasData) return "empty";
+  if (summary && !text && !hasAtts && !hasDelivs && !hasData) return "summary_only";
+  return "verified";
+}
+
+function renderDeliverablesBar(deliverables) {
+  if (!Array.isArray(deliverables) || !deliverables.length) return "";
+  const chips = deliverables
+    .map((d) => {
+      const url = String(d?.url || "").trim();
+      if (!url || !SAFE_DELIVERABLE_URL_RE.test(url)) return "";
+      const type = String(d.type || "link").toLowerCase();
+      const icon = type === "pr" ? "🔀" : type === "doc" ? "📄" : type === "commit" ? "🔖" : type === "artifact" ? "📦" : "🔗";
+      const label =
+        type === "pr" && d.number
+          ? `PR #${d.number}${d.title ? ` · ${d.title}` : ""}`
+          : d.title || (type === "pr" ? "PR" : type === "doc" ? "文档" : type === "commit" ? "Commit" : type === "artifact" ? "产物" : url);
+      const hubMatch = /^hub:\/\/files\/([a-f0-9]{16,64})/i.exec(url);
+      if (hubMatch) {
+        return `<a class="deliverable-chip" href="/api/v1/files/${encodeURIComponent(hubMatch[1])}" download="${escapeHtml(label)}"><span>${icon}</span><span class="truncate">${escapeHtml(label)}</span></a>`;
+      }
+      return `<a class="deliverable-chip" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer"><span>${icon}</span><span class="truncate">${escapeHtml(label)}</span>${d.state ? `<span class="deliverable-state">${escapeHtml(d.state)}</span>` : ""}</a>`;
+    })
+    .filter(Boolean)
+    .join("");
+  return chips ? `<div class="deliverable-bar">${chips}</div>` : "";
+}
+
+function findParallelBatches(tasks, wf) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  if (list.length < 2) return [];
+  const byId = new Map(list.map((t) => [t.id, t]));
+  // 构建重试链：子任务（parent_task_id 指向同 Agent 原任务）应折叠替换原任务，避免重试被误算为新增 Agent。
+  const latestRetryByOrigin = new Map();
+  const retryTaskIds = new Set();
+  for (const t of list) {
+    if (!t.parent_task_id) continue;
+    let root = byId.get(t.parent_task_id);
+    const guard = new Set([t.id]);
+    while (root?.parent_task_id && byId.has(root.parent_task_id) && !guard.has(root.id)) {
+      guard.add(root.id);
+      const parent = byId.get(root.parent_task_id);
+      if (parent && parent.to_agent_id === root.to_agent_id) root = parent;
+      else break;
+    }
+    if (root && root.to_agent_id === t.to_agent_id) {
+      retryTaskIds.add(t.id);
+      const prev = latestRetryByOrigin.get(root.id);
+      if (!prev || Number(t.created_at || 0) >= Number(prev.created_at || 0)) {
+        latestRetryByOrigin.set(root.id, t);
+      }
+    }
+  }
+  const resolveLatestAttempt = (t) => latestRetryByOrigin.get(t.id) || t;
+  const collapseByAgent = (grp) => {
+    const byAgent = new Map();
+    for (const raw of grp) {
+      const latest = resolveLatestAttempt(raw);
+      const prev = byAgent.get(latest.to_agent_id);
+      if (!prev || Number(latest.created_at || 0) >= Number(prev.created_at || 0)) {
+        byAgent.set(latest.to_agent_id, latest);
+      }
+    }
+    return [...byAgent.values()];
+  };
+
+  const batches = [];
+  const wfMap = new Map();
+  const adhocPool = [];
+
+  for (const t of list) {
+    if (t.run_id && t.step_index !== null && t.step_index !== undefined) {
+      const k = `wf:${t.run_id}:${t.step_index}`;
+      if (!wfMap.has(k)) wfMap.set(k, []);
+      wfMap.get(k).push(t);
+    } else if (!retryTaskIds.has(t.id)) {
+      adhocPool.push(t);
+    }
+  }
+  for (const [key, grp] of wfMap.entries()) {
+    const collapsed = collapseByAgent(grp);
+    if (collapsed.length >= 2) {
+      batches.push({ key, tasks: collapsed, stepIndex: Number(grp[0].step_index), runId: grp[0].run_id });
+    }
+  }
+
+  // 同发起方、同标题且创建时间差 <= 5 秒、面向不同 Agent 的非 workflow 非重试任务聚为一次并发扇出
+  const used = new Set();
+  for (let i = 0; i < adhocPool.length; i++) {
+    const anchor = adhocPool[i];
+    if (used.has(anchor.id)) continue;
+    const grp = [anchor];
+    for (let j = i + 1; j < adhocPool.length; j++) {
+      const cand = adhocPool[j];
+      if (used.has(cand.id)) continue;
+      if (
+        cand.from_node === anchor.from_node &&
+        cand.title === anchor.title &&
+        Math.abs(Number(cand.created_at || 0) - Number(anchor.created_at || 0)) <= 5000
+      ) {
+        grp.push(cand);
+      }
+    }
+    const collapsed = collapseByAgent(grp);
+    if (collapsed.length >= 2) {
+      grp.forEach((x) => used.add(x.id));
+      batches.push({ key: `fanout:${anchor.id}`, tasks: collapsed, stepIndex: null, runId: null });
+    }
+  }
+
+  return batches.map((b) => {
+    const batchIds = new Set(b.tasks.map((x) => x.id));
+    const minCreated = b.tasks.reduce((m, t) => Math.min(m, Number(t.created_at || Infinity)), Infinity);
+    const hasExplicitSummaryTask = list.some((t) => {
+      if (batchIds.has(t.id) || retryTaskIds.has(t.id)) return false;
+      if (Number(t.created_at || 0) < minCreated) return false;
+      const title = String(t.title || "").trim();
+      return title.startsWith("汇总：") || title.startsWith("汇总:") || t.source === "summarize";
+    });
+    const wfHasNextStep =
+      b.stepIndex !== null &&
+      wf &&
+      wf.id === b.runId &&
+      Array.isArray(wf.steps) &&
+      wf.steps.length > b.stepIndex + 1 &&
+      (wf.status === "completed" ||
+        (Array.isArray(wf.step_states?.[b.stepIndex + 1]?.task_ids) &&
+          wf.step_states[b.stepIndex + 1].task_ids.length > 0));
+    return {
+      ...b,
+      summarized: Boolean(hasExplicitSummaryTask || wfHasNextStep),
+    };
+  });
+}
+
+function renderParallelReconcileCards(detail, agentMap, enabledAgents, controllerMap) {
+  const batches = findParallelBatches(detail.tasks, detail.workflow_run);
+  if (!batches.length) return "";
+  const defaultLeader = enabledAgents.find((a) => a.role === "leader") || enabledAgents[0] || null;
+
+  return batches
+    .map((batch) => {
+      const grp = batch.tasks;
+      let validCount = 0;
+      let reviewCount = 0;
+      const rowsHtml = grp
+        .map((t) => {
+          const quality = evaluateReceiptQualityClient(t);
+          const isEmpty = t.state === "completed" && quality === "empty";
+          const isSummaryOnly = t.state === "completed" && quality === "summary_only";
+          const isFail = FAILED_STATES.has(t.state);
+          if (t.state === "completed" && !isEmpty) validCount += 1;
+          if (isEmpty || isFail || t.state === "auth-required" || t.state === "input-required") reviewCount += 1;
+
+          const badgeHtml = isEmpty
+            ? `<span class="pill pill-warning recon-empty-badge">⚠ 空回执 · 未验证</span>`
+            : isSummaryOnly
+              ? `<span class="pill pill-success">已完成</span><span class="pill">仅摘要</span>`
+              : `<span class="pill ${stateTone(t.state)}">${escapeHtml(stateLabel(t.state))}</span>`;
+          const modelLabel = t.model || t.receipt?.data?.actual_model || "";
+          const conclusion = isEmpty
+            ? "未提交有效正文或交付物，请复核或重试"
+            : String(t.receipt?.summary || t.receipt?.text || t.error_message || "等待执行中...").trim();
+          const delivs = collectDeliverablesClient(t);
+          const canRetry = isEmpty || isFail || t.state === "canceled";
+
+          return `
+            <div class="recon-row ${isEmpty ? "is-empty-receipt" : ""}">
+              <div class="recon-agent">
+                ${agentAvatar(agentMap.get(t.to_agent_id) || { id: t.to_agent_id }, { size: "sm" })}
+                <div style="min-width:0">
+                  <div class="truncate" style="font-weight:600;font-size:13px">${escapeHtml(agentNameFromMap(agentMap, t.to_agent_id))}</div>
+                  <div class="row" style="gap:4px;flex-wrap:wrap;margin-top:2px">
+                    ${badgeHtml}
+                    ${modelLabel ? `<span class="chip chip-model">${escapeHtml(modelLabel)}</span>` : ""}
+                    ${t.thinking_level ? `<span class="chip chip-thinking">${escapeHtml(t.thinking_level)}</span>` : ""}
+                  </div>
+                </div>
+              </div>
+              <div class="recon-content">
+                <div class="recon-summary">${escapeHtml(conclusion)}</div>
+                ${renderDeliverablesBar(delivs)}
+              </div>
+              <div class="recon-actions">
+                <button type="button" class="btn btn-ghost btn-sm" data-scroll-task="${escapeHtml(t.id)}">定位正文</button>
+                ${canRetry ? `<button type="button" class="btn btn-secondary btn-sm" data-retry-task="${escapeHtml(t.id)}">${uiIcon("retry", 12)} 重试</button>` : ""}
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+      const canSummarize =
+        !batch.summarized &&
+        enabledAgents.length > 0 &&
+        grp.some((t) => t.state === "completed" && evaluateReceiptQualityClient(t) !== "empty");
+      const showSumBox = canSummarize && openReconcileSumKeys.has(batch.key);
+
+      return `
+        <section class="parallel-reconcile-card" data-reconcile-card="${escapeHtml(batch.key)}">
+          <div class="row-between" style="flex-wrap:wrap;gap:8px;margin-bottom:10px">
+            <div class="row" style="gap:8px;flex-wrap:wrap">
+              <strong style="font-size:13px">并行结果对账（${grp.length} 位 Agent · ${validCount} 份有效 · ${reviewCount} 份空回执/需复核）</strong>
+            </div>
+            ${
+              canSummarize
+                ? `<button type="button" class="btn btn-sm btn-primary" data-toggle-reconcile-sum="${escapeHtml(batch.key)}">${showSumBox ? "收起汇总" : "交给总管汇总 →"}</button>`
+                : ""
+            }
+          </div>
+          ${
+            showSumBox
+              ? `<form class="relay-inline-box stack-sm" style="margin-top:0;margin-bottom:10px" data-reconcile-sum-form="${escapeHtml(batch.key)}">
+                  <div class="row" style="gap:8px;flex-wrap:wrap">
+                    <select name="summarize_by" style="width:auto;min-width:180px">
+                      ${enabledAgents
+                        .map(
+                          (ag) =>
+                            `<option value="${escapeHtml(ag.id)}" ${defaultLeader?.id === ag.id ? "selected" : ""}>${escapeHtml(agentDisplayName(ag, ag.id))}${ag.role === "leader" ? "（总管）" : ""}</option>`
+                        )
+                        .join("")}
+                    </select>
+                    <input type="text" name="instruction" placeholder="汇总要求（可选，默认对比去重后给出结论）" style="flex:1;min-width:180px" />
+                    <button type="submit" class="btn btn-sm btn-primary">立即派发汇总</button>
+                    <button type="button" class="btn btn-sm btn-secondary" data-reconcile-open-modal="${escapeHtml(batch.key)}">在派单弹窗编辑</button>
+                  </div>
+                </form>`
+              : ""
+          }
+          <div class="recon-list">${rowsHtml}</div>
+        </section>
+      `;
+    })
+    .join("");
+}
+
+function getLatestMessageData(task, kind) {
+  const msgs = Array.isArray(task?.messages) ? task.messages : [];
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]?.kind === kind && msgs[i]?.data && typeof msgs[i].data === "object") {
+      return msgs[i].data;
+    }
+  }
+  return null;
+}
+
+function renderStructuredConfirmBlock(t) {
+  if (t.state === "input-required") {
+    const data = getLatestMessageData(t, "question");
+    if (!data) return "";
+    const actionSummary = String(data.action_summary || "").trim();
+    const diffPreview = String(data.diff_preview || "").trim();
+    const rawOpts = Array.isArray(data.options) && data.options.length
+      ? data.options
+      : Array.isArray(data.choices)
+        ? data.choices
+        : [];
+    const options = rawOpts
+      .map((item) =>
+        typeof item === "string"
+          ? { label: item.trim(), value: item.trim(), description: "" }
+          : { label: String(item?.label || item?.value || "").trim(), value: String(item?.value ?? item?.label ?? "").trim(), description: String(item?.description || "").trim() }
+      )
+      .filter((o) => o.label);
+    if (!actionSummary && !diffPreview && !options.length) return "";
+    return `
+      <div class="structured-confirm-box">
+        ${actionSummary ? `<div class="structured-action-summary">${escapeHtml(actionSummary)}</div>` : ""}
+        ${diffPreview ? `<pre class="code-box structured-diff-preview">${escapeHtml(diffPreview)}</pre>` : ""}
+        ${
+          options.length
+            ? `<div class="muted" style="font-size:11px;margin-bottom:4px">以下快捷选项由该 Agent 提供，请核实后点击：</div>
+               <div class="structured-options-row">
+                ${options
+                  .map(
+                    (o) =>
+                      `<button type="button" class="btn btn-sm btn-secondary" data-quick-reply-task="${escapeHtml(t.id)}" data-quick-reply-value="${escapeHtml(o.value)}" title="${escapeHtml(o.description)}">${escapeHtml(o.label)}</button>`
+                  )
+                  .join("")}
+              </div>`
+            : ""
+        }
+      </div>
+    `;
+  }
+  if (t.state === "auth-required") {
+    const data = getLatestMessageData(t, "auth_request");
+    if (!data) return "";
+    const actionSummary = String(data.action_summary || "").trim();
+    const diffPreview = String(data.diff_preview || data.command_preview || "").trim();
+    if (!actionSummary && !diffPreview) return "";
+    return `
+      <div class="structured-confirm-box is-auth">
+        ${actionSummary ? `<div class="structured-action-summary">${escapeHtml(actionSummary)}</div>` : ""}
+        ${diffPreview ? `<pre class="code-box structured-diff-preview">${escapeHtml(diffPreview)}</pre>` : ""}
+      </div>
+    `;
+  }
+  return "";
+}
 
 function countTaskUniqueAttachments(t) {
   const keys = new Set();
@@ -140,12 +492,34 @@ function renderThreadStateSummary(th) {
     .join("");
 }
 
-function renderThreadItems(pageThreads, activeContextId, agentMap, agentName) {
+function highlightSnippetHtml(snippet, query) {
+  const src = String(snippet || "");
+  const needle = String(query || "").trim();
+  if (!src) return "";
+  if (!needle) return escapeHtml(src);
+  const lowerSrc = src.toLowerCase();
+  const lowerNeedle = needle.toLowerCase();
+  let out = "";
+  let pos = 0;
+  while (pos < src.length) {
+    const idx = lowerSrc.indexOf(lowerNeedle, pos);
+    if (idx < 0) {
+      out += escapeHtml(src.slice(pos));
+      break;
+    }
+    if (idx > pos) out += escapeHtml(src.slice(pos, idx));
+    out += `<mark>${escapeHtml(src.slice(idx, idx + needle.length))}</mark>`;
+    pos = idx + needle.length;
+  }
+  return out;
+}
+
+function renderThreadItems(pageThreads, activeContextId, agentMap, agentName, searchQuery = "") {
   if (!pageThreads.length) return `<div class="panel-empty">没有符合条件的任务记录</div>`;
   return pageThreads
     .map(
       (th) => `
-    <div class="thread-item ${th.context_id === activeContextId ? "active" : ""}" data-select-thread="${escapeHtml(th.context_id)}">
+    <div class="thread-item ${th.context_id === activeContextId ? "active" : ""}" data-select-thread="${escapeHtml(th.context_id)}" ${th._matchedTaskId ? `data-matched-task="${escapeHtml(th._matchedTaskId)}"` : ""}>
       <div class="thread-item-head">
         <strong class="truncate">${escapeHtml(th.title || th.context_id)}</strong>
         <span class="thread-item-time">${formatRelativeTime(th.updated_at)}</span>
@@ -166,6 +540,7 @@ function renderThreadItems(pageThreads, activeContextId, agentMap, agentName) {
           }
         </span>
       </div>
+      ${th._searchSnippet ? `<div class="thread-search-snippet">${highlightSnippetHtml(th._searchSnippet, searchQuery)}</div>` : ""}
     </div>
   `
     )
@@ -208,7 +583,7 @@ export function renderThreadsView(container, refreshFn) {
         <div class="thread-toolbar">
           <label class="thread-search">
             ${uiIcon("search", 14)}
-            <input type="search" id="thread-search" placeholder="搜索任务标题、Agent 或记录编号" value="${escapeHtml(store.threadSearch || "")}" />
+            <input type="search" id="thread-search" placeholder="搜索标题、正文结论、Agent 或编号" value="${escapeHtml(store.threadSearch || "")}" />
           </label>
           <div class="seg-control thread-filter">
             ${THREAD_FILTERS.map(
@@ -234,15 +609,52 @@ export function renderThreadsView(container, refreshFn) {
 
   const listEl = container.querySelector("#thread-list");
   const pagerEl = container.querySelector("#thread-pager");
+  const threadById = new Map(threads.map((th) => [th.context_id, th]));
+  const activeFilterObj = THREAD_FILTERS.find((f) => f.id === filterId) || THREAD_FILTERS[0];
 
   const renderListRegion = () => {
-    const q = String(store.threadSearch || "").trim().toLowerCase();
-    const matched = byFilter.filter((th) => threadMatchesSearch(th, q, agentName, actorName));
+    const rawQuery = String(store.threadSearch || "").trim();
+    const q = rawQuery.toLowerCase();
+    let matched;
+    if (q && backendSearchState.query.toLowerCase() === q && Array.isArray(backendSearchState.results)) {
+      const merged = [];
+      const seenCtx = new Set();
+      for (const r of backendSearchState.results) {
+        const known = threadById.get(r.context_id);
+        const item = known
+          ? { ...known, _searchSnippet: r.snippet, _matchedTaskId: r.matched_task_id }
+          : {
+              context_id: r.context_id,
+              title: r.title,
+              from_node: r.from_node,
+              agents: r.agents || [],
+              task_count: r.task_count || 1,
+              updated_at: r.updated_at,
+              states: r.states || {},
+              pending_action_count: Number(r.pending_action_count || 0),
+              unresolved_failed_count: Number(r.unresolved_failed_count || 0),
+              _searchSnippet: r.snippet,
+              _matchedTaskId: r.matched_task_id,
+            };
+        if (filterId !== "all" && !activeFilterObj.match(item)) continue;
+        seenCtx.add(item.context_id);
+        merged.push(item);
+      }
+      for (const th of byFilter) {
+        if (!seenCtx.has(th.context_id) && threadMatchesSearch(th, q, agentName, actorName)) {
+          merged.push(th);
+        }
+      }
+      matched = merged;
+    } else {
+      matched = byFilter.filter((th) => threadMatchesSearch(th, q, agentName, actorName));
+    }
+
     const pageCount = Math.max(1, Math.ceil(matched.length / THREAD_PAGE_SIZE));
     const page = Math.min(Math.max(Number(store.threadPage) || 1, 1), pageCount);
     store.threadPage = page;
     const start = (page - 1) * THREAD_PAGE_SIZE;
-    listEl.innerHTML = renderThreadItems(matched.slice(start, start + THREAD_PAGE_SIZE), activeContextId, agentMap, agentName);
+    listEl.innerHTML = renderThreadItems(matched.slice(start, start + THREAD_PAGE_SIZE), activeContextId, agentMap, agentName, rawQuery);
     pagerEl.innerHTML =
       matched.length > THREAD_PAGE_SIZE
         ? `<button type="button" class="btn btn-ghost btn-sm btn-icon" data-thread-page="${page - 1}" ${page <= 1 ? "disabled" : ""} aria-label="上一页">${uiIcon("chevron-right", 14, "is-flipped")}</button>
@@ -255,6 +667,8 @@ export function renderThreadsView(container, refreshFn) {
     listEl.querySelectorAll("[data-select-thread]").forEach((el) => {
       el.addEventListener("click", () => {
         const cid = el.getAttribute("data-select-thread");
+        const matchedTaskId = el.getAttribute("data-matched-task") || "";
+        store.pendingScrollTaskId = matchedTaskId;
         setState({ selectedThreadId: cid, selectedThreadDetail: null });
       });
     });
@@ -269,9 +683,31 @@ export function renderThreadsView(container, refreshFn) {
   renderListRegion();
 
   container.querySelector("#thread-search")?.addEventListener("input", (e) => {
-    store.threadSearch = e.target.value;
+    const val = String(e.target.value || "");
+    store.threadSearch = val;
     store.threadPage = 1;
+    const trimmed = val.trim();
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    if (!trimmed) {
+      searchReqSeq += 1;
+      backendSearchState = { query: "", results: null };
+      renderListRegion();
+      return;
+    }
     renderListRegion();
+    const seq = ++searchReqSeq;
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      if (typeof api.searchThreads !== "function") return;
+      void api.searchThreads(trimmed).then((res) => {
+        if (seq !== searchReqSeq || String(store.threadSearch || "").trim() !== trimmed) return;
+        backendSearchState = { query: trimmed, results: Array.isArray(res?.results) ? res.results : [] };
+        renderListRegion();
+      }).catch(() => {});
+    }, 250);
   });
   container.querySelectorAll("[data-thread-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -286,6 +722,21 @@ export function renderThreadsView(container, refreshFn) {
   });
 
   bindThreadActions(container, refreshFn);
+
+  if (store.pendingScrollTaskId && detail && detail.context_id === activeContextId) {
+    const targetTid = store.pendingScrollTaskId;
+    const hitCard = container.querySelector(`[data-task-card="${CSS.escape(targetTid)}"]`);
+    if (hitCard) {
+      store.pendingScrollTaskId = "";
+      hitCard.classList?.add("is-search-hit");
+      hitCard.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    } else if (Array.isArray(detail.tasks) && detail.tasks.some((t) => t.id === targetTid)) {
+      store.threadTaskVisible = { ...(store.threadTaskVisible || {}), [detail.context_id]: detail.tasks.length };
+      setState({});
+    } else {
+      store.pendingScrollTaskId = "";
+    }
+  }
 }
 
 function visibleTaskCount(contextId) {
@@ -520,6 +971,8 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
 
     ${renderWorkflowBanner(wf, detail.tasks, agentMap, detail.workflow_runs || [], controllerMap)}
 
+    ${renderParallelReconcileCards(detail, agentMap, enabledAgents, controllerMap)}
+
     ${
       hidden > 0
         ? `<button type="button" class="thread-more-btn" data-thread-more="${escapeHtml(detail.context_id)}">
@@ -533,19 +986,24 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
         .map((t) => {
           const taskAttCount = countTaskUniqueAttachments(t);
           const orphanAtts = getOrphanTaskAttachments(t);
+          const delivs = collectDeliverablesClient(t);
+          const receiptQuality = evaluateReceiptQualityClient(t);
+          const isEmptyReceipt = t.state === "completed" && receiptQuality === "empty";
           const isTerminal = TERMINAL_STATES.has(t.state);
           const isFailed = FAILED_STATES.has(t.state);
           const isResolvedFail = isFailed && Boolean(t.resolved_at);
-          const canRetry = isFailed || t.state === "canceled";
+          const canRetry = isFailed || t.state === "canceled" || isEmptyReceipt;
           const pillHtml = isResolvedFail
             ? `<span class="pill" title="该失败已处理，不再触发告警">${escapeHtml(stateLabel(t.state))} · 已处理</span>`
-            : `<span class="pill ${stateTone(t.state)}">${stateLabel(t.state)}</span>`;
+            : isEmptyReceipt
+              ? `<span class="pill pill-warning recon-empty-badge" title="任务虽已结束，但未提交有效正文、附件或交付物">⚠ 空回执 · 未验证</span>`
+              : `<span class="pill ${stateTone(t.state)}">${stateLabel(t.state)}</span>`;
           const stepLabel = t.step_index !== null && t.step_index !== undefined && wf?.steps?.[t.step_index]
             ? `<span class="tag-subtle">第 ${Number(t.step_index) + 1} 步 · ${escapeHtml(wf.steps[t.step_index].name)}</span>`
             : "";
 
           return `
-        <div class="card thread-task-card${isResolvedFail ? " is-resolved-fail" : ""}" style="background:var(--bg);padding:14px">
+        <div class="card thread-task-card${isResolvedFail ? " is-resolved-fail" : ""}" data-task-card="${escapeHtml(t.id)}" style="background:var(--bg);padding:14px">
           <div class="row-between">
             <div class="row" style="flex-wrap:wrap">
               ${pillHtml}
@@ -589,6 +1047,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
           </div>
 
           ${orphanAtts.length ? `<div style="margin-top:8px">${renderAttachmentsBar(orphanAtts)}</div>` : ""}
+          ${delivs.length ? `<div style="margin-top:8px">${renderDeliverablesBar(delivs)}</div>` : ""}
 
           <div class="msg-timeline">
             ${(t.messages || [])
@@ -641,6 +1100,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
           ${
             t.state === "auth-required"
               ? `<div class="stack-sm" style="margin-top:10px">
+                  ${renderStructuredConfirmBlock(t)}
                   <div class="row-between">
                     <input type="text" placeholder="备注说明..." data-thread-note="${escapeHtml(t.id)}" style="max-width:300px" />
                     <div class="row">
@@ -651,15 +1111,18 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
                   <div class="muted" style="font-size:11px">安全提示：点击「批准执行」会使用你的专属密钥签名确认，仅你本人可操作。</div>
                 </div>`
               : t.state === "input-required"
-                ? `<form class="stack-sm" style="margin-top:10px" data-thread-reply="${escapeHtml(t.id)}">
-                    <div class="row">
-                      <input type="text" name="body" placeholder="输入补充说明..." />
-                      <input type="file" multiple class="hidden" data-reply-file-input="${escapeHtml(t.id)}" />
-                      <button type="button" class="btn btn-sm btn-secondary" data-reply-file-btn="${escapeHtml(t.id)}" style="white-space:nowrap">📎 附件</button>
-                      <button type="submit" class="btn btn-sm btn-primary" style="white-space:nowrap">回复并继续</button>
-                    </div>
-                    <div class="attachment-pending-list" data-reply-pending-list="${escapeHtml(t.id)}">${renderReplyPendingFilesHtml(t.id)}</div>
-                  </form>`
+                ? `<div class="stack-sm" style="margin-top:10px">
+                    ${renderStructuredConfirmBlock(t)}
+                    <form class="stack-sm" data-thread-reply="${escapeHtml(t.id)}">
+                      <div class="row">
+                        <input type="text" name="body" placeholder="输入补充说明..." />
+                        <input type="file" multiple class="hidden" data-reply-file-input="${escapeHtml(t.id)}" />
+                        <button type="button" class="btn btn-sm btn-secondary" data-reply-file-btn="${escapeHtml(t.id)}" style="white-space:nowrap">📎 附件</button>
+                        <button type="submit" class="btn btn-sm btn-primary" style="white-space:nowrap">回复并继续</button>
+                      </div>
+                      <div class="attachment-pending-list" data-reply-pending-list="${escapeHtml(t.id)}">${renderReplyPendingFilesHtml(t.id)}</div>
+                    </form>
+                  </div>`
                 : ""
           }
         </div>
@@ -768,6 +1231,131 @@ function bindThreadActions(container, refreshFn) {
   };
 
   bindWorkflowActionEvents(container, { prefix: "thread-wf", reloadFn: reloadThreadAndState, cancelSource: "在协作详情页" });
+
+  const buildBatchSummarizeText = (batchTasks, customInstruction = "") => {
+    const header = customInstruction.trim() || "请对比以下各位 Agent 的并行产出，去重并整理出一份完整清晰的综合结论：";
+    const agentMap = new Map((store.state?.agents || []).map((a) => [a.id, a]));
+    const parts = batchTasks
+      .filter((t) => t.state === "completed" && evaluateReceiptQualityClient(t) !== "empty")
+      .map((t) => {
+        const body = String(t.receipt?.text || t.receipt?.summary || "").trim();
+        const label = agentNameFromMap(agentMap, t.to_agent_id);
+        return `### ${label}${label !== t.to_agent_id ? ` (${t.to_agent_id})` : ""}\n${body}`;
+      });
+    return parts.length ? `${header}\n\n${parts.join("\n\n")}` : "";
+  };
+
+  const collectUniqueBatchAttachments = (batchTasks) => {
+    const seen = new Set();
+    const out = [];
+    for (const t of batchTasks || []) {
+      for (const att of t.receipt?.attachments || []) {
+        if (!att) continue;
+        const k = attachmentUniqueKey(att);
+        if (k && seen.has(k)) continue;
+        if (k) seen.add(k);
+        out.push(att);
+      }
+    }
+    return out;
+  };
+
+  container.querySelectorAll("[data-scroll-task]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tid = btn.getAttribute("data-scroll-task");
+      if (!tid || !store.selectedThreadDetail) return;
+      let card = container.querySelector(`[data-task-card="${CSS.escape(tid)}"]`);
+      if (!card) {
+        const cid = store.selectedThreadDetail.context_id;
+        store.threadTaskVisible = { ...(store.threadTaskVisible || {}), [cid]: store.selectedThreadDetail.tasks.length };
+        store.pendingScrollTaskId = tid;
+        setState({});
+        return;
+      }
+      card.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  });
+
+  container.querySelectorAll("[data-toggle-reconcile-sum]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-toggle-reconcile-sum");
+      if (!key) return;
+      if (openReconcileSumKeys.has(key)) openReconcileSumKeys.delete(key);
+      else openReconcileSumKeys.add(key);
+      renderThreadsView(container, refreshFn);
+    });
+  });
+
+  container.querySelectorAll("[data-reconcile-sum-form]").forEach((form) => {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const key = form.getAttribute("data-reconcile-sum-form");
+      const detail = store.selectedThreadDetail;
+      if (!detail) return;
+      const batch = findParallelBatches(detail.tasks, detail.workflow_run).find((b) => b.key === key);
+      if (!batch) return;
+      const fd = new FormData(form);
+      const target = String(fd.get("summarize_by") || "").trim();
+      const instr = String(fd.get("instruction") || "").trim();
+      if (!target) {
+        showToast("请选择汇总 Agent", true);
+        return;
+      }
+      const sumText = buildBatchSummarizeText(batch.tasks, instr);
+      if (!sumText) {
+        showToast("当前尚无有效回执可供汇总", true);
+        return;
+      }
+      const atts = collectUniqueBatchAttachments(batch.tasks);
+      try {
+        await api.dispatchTask({
+          to: target,
+          context_id: detail.context_id,
+          title: `汇总：${detail.title || detail.context_id}`.slice(0, 80),
+          input_text: sumText,
+          ...(atts.length ? { attachments: atts } : {}),
+        });
+        openReconcileSumKeys.delete(key);
+        showToast("已交给总管汇总");
+        await reloadThreadAndState();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-reconcile-open-modal]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-reconcile-open-modal");
+      const detail = store.selectedThreadDetail;
+      if (!detail) return;
+      const batch = findParallelBatches(detail.tasks, detail.workflow_run).find((b) => b.key === key);
+      if (!batch) return;
+      const leader = (store.state?.agents || []).find((a) => a.enabled && a.role === "leader");
+      setState({
+        showDispatchModal: true,
+        dispatchMode: "quick",
+        dispatchContextId: detail.context_id,
+        dispatchPreselect: leader ? [leader.id] : [],
+        dispatchGoalPrefill: buildBatchSummarizeText(batch.tasks),
+      });
+    });
+  });
+
+  container.querySelectorAll("[data-quick-reply-task]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-quick-reply-task");
+      const val = btn.getAttribute("data-quick-reply-value") || "";
+      if (!id || !val) return;
+      try {
+        await api.replyTask(id, val);
+        showToast("已提交快捷回复");
+        await reloadThreadAndState();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
 
   container.querySelectorAll("[data-toggle-relay]").forEach((btn) => {
     btn.addEventListener("click", () => {

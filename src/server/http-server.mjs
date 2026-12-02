@@ -219,7 +219,7 @@ export function startHubHttpServer({
         requestedAgentId,
         requestedRole,
       });
-      const touchControllerPresence = () => {
+      const touchControllerPresence = (clientLabel = "") => {
         if (mcpCtx.actorKind !== "controller") return;
         const controller = mcpCtx.controller || store.getController(mcpCtx.agentId);
         presence.touch({
@@ -227,6 +227,7 @@ export function startHubHttpServer({
           name: controller?.name || "",
           transport: readMcpTransportHint(req),
           sessionId: readMcpSessionId(req),
+          clientLabel,
         });
       };
 
@@ -295,6 +296,7 @@ export function startHubHttpServer({
         const onAbort = () => ac.abort();
         req.once("close", onAbort);
         let rpcRes;
+        let clientLabel = "";
         try {
           rpcRes = await handleMcpRpcMessage(rpcPayload, {
             ...mcpCtx,
@@ -306,11 +308,14 @@ export function startHubHttpServer({
             schedules,
             hubUrlResolver: getHubUrl,
             formatAgentsPublicList,
+            onClientInfo: (label) => {
+              if (label) clientLabel = label;
+            },
             signal: ac.signal,
           });
           // 只对合法 MCP 请求续租；顶层 JSON-RPC 协议错误与 401 / 解析失败一样不续。
           if (!isJsonRpcProtocolError(rpcRes)) {
-            touchControllerPresence();
+            touchControllerPresence(clientLabel);
           }
         } finally {
           req.off("close", onAbort);
@@ -424,7 +429,7 @@ export function startHubHttpServer({
     } catch (err) {
       const status = Number(err?.statusCode) || 500;
       const code = err?.code || "internal_error";
-      sendError(res, status, err?.message || "服务器内部错误", code);
+      sendError(res, status, err?.message || "服务器内部错误", code, err);
     }
   });
 

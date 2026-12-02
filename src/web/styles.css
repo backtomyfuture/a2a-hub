@@ -2223,3 +2223,142 @@ button.home-onboarding-action:hover {
   .sch-row-right { justify-content: space-between; }
   .sch-row-timing { align-items: flex-start; min-width: 0; }
 }
+
+/* 并行结果对账卡、空回执警示、结构化确认与交付物徽章 */
+.parallel-reconcile-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+.recon-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.recon-row {
+  display: grid;
+  grid-template-columns: minmax(170px, 230px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.recon-row.is-empty-receipt {
+  border-color: color-mix(in srgb, var(--warning) 55%, var(--border));
+  background: color-mix(in srgb, var(--warning-soft) 35%, var(--surface));
+}
+.recon-agent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.recon-content {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.recon-summary {
+  font-size: 12px;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.45;
+}
+.recon-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.recon-empty-badge {
+  font-weight: 600;
+}
+@media (max-width: 780px) {
+  .recon-row { grid-template-columns: 1fr; align-items: stretch; }
+  .recon-actions { justify-content: flex-end; }
+}
+
+.structured-confirm-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
+  background: color-mix(in srgb, var(--warning-soft) 28%, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.structured-confirm-box.is-auth {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  background: color-mix(in srgb, var(--danger-soft) 24%, var(--surface));
+}
+.structured-action-summary {
+  font-size: 13px;
+  font-weight: 600;
+}
+.structured-diff-preview {
+  max-height: 180px;
+  margin: 0;
+  font-size: 12px;
+}
+.structured-options-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.deliverable-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.deliverable-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 280px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--primary) 30%, var(--border));
+  background: color-mix(in srgb, var(--primary-soft) 50%, var(--surface));
+  color: var(--primary);
+  font-size: 11px;
+  font-weight: 550;
+  text-decoration: none;
+}
+.deliverable-chip:hover {
+  border-color: var(--primary);
+  text-decoration: none;
+}
+.deliverable-state {
+  font-size: 10px;
+  opacity: 0.8;
+}
+
+.thread-search-snippet {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.45;
+  word-break: break-word;
+}
+.thread-search-snippet mark {
+  background: color-mix(in srgb, var(--warning) 35%, transparent);
+  color: var(--text);
+  padding: 0 2px;
+  border-radius: 3px;
+}
+.thread-task-card.is-search-hit {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}

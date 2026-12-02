@@ -11,6 +11,8 @@ import { assertMcpToolAccess } from "./tools.mjs";
 import {
   annotateThreadView,
   collectTaskAttachments,
+  collectTaskDeliverables,
+  evaluateReceiptQuality,
   readerActorId,
   summarizeWorkflowRun,
   tagTaskMine,
@@ -241,8 +243,10 @@ function inspectTaskView(ctx, args) {
     from_node: tagged.from_node,
     mine: tagged.mine,
     state: tagged.state,
+    receipt_quality: evaluateReceiptQuality(tagged),
     receipt_text: String(tagged.receipt?.text || tagged.receipt?.summary || ""),
     attachments: collectTaskAttachments(tagged),
+    deliverables: collectTaskDeliverables(tagged),
     workflow_run: summarizeWorkflowRun(run),
     task: tagged,
     approvals,
@@ -292,7 +296,11 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     if (args.summary !== undefined) patch.summary = String(args.summary).trim();
     if (Array.isArray(args.skills)) patch.skills = args.skills.map((s) => String(s).trim()).filter(Boolean);
     if (Array.isArray(args.tools)) patch.tools = args.tools.map((s) => String(s).trim()).filter(Boolean);
-    if (Array.isArray(args.models)) patch.models = args.models.map((s) => String(s).trim()).filter(Boolean);
+    if (Array.isArray(args.models)) patch.models = args.models;
+    if (Array.isArray(args.model_catalog)) patch.model_catalog = args.model_catalog;
+    if (args.capabilities_reported !== undefined) patch.capabilities_reported = Boolean(args.capabilities_reported);
+    if (Array.isArray(args.runtime_modes)) patch.runtime_modes = args.runtime_modes;
+    if (Array.isArray(args.constraints)) patch.constraints = args.constraints;
     if (args.default_model !== undefined) {
       if (!isValidModelInput(args.default_model)) {
         throw makeToolError(`非法模型参数: ${String(args.default_model).slice(0, 40)}`, "invalid_model", 400);
@@ -316,6 +324,11 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       role: updated.role,
       summary: updated.summary,
       skills: updated.skills,
+      models: updated.models || [],
+      capabilities_reported: Boolean(updated.capabilities_reported),
+      model_catalog: updated.model_catalog || [],
+      runtime_modes: updated.runtime_modes || [],
+      constraints: updated.constraints || [],
       default_model: updated.default_model || "",
       detected_model: updated.detected_model || "",
       default_thinking: updated.default_thinking || "",
@@ -579,15 +592,20 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     if (!Number.isFinite(rawLimit)) throw makeToolError("limit 必须是数字", "invalid_limit", 400);
     const limit = Math.min(Math.max(Math.trunc(rawLimit), 1), 100);
     const state = String(args.state || "").trim();
+    const cursor = args.cursor !== undefined && args.cursor !== null ? String(args.cursor).trim() : "";
+    const titleContains = args.title_contains !== undefined && args.title_contains !== null ? String(args.title_contains) : "";
     const actorId = readerActorId(ctx);
     // scope=mine 传 visibleTo；scope=all 对 Leader 只读全局。两条路径都不写 watermarks。
-    const threads = taskService.listThreads({
+    const paged = taskService.listThreadsPage({
       limit,
       visibleTo: scope === "mine" ? actorId : null,
       state: state || null,
       includeTasks: true,
-    }).map((thread) => annotateThreadView(thread, actorId, { actor: ctx.rawActor }));
-    return { ok: true, scope, count: threads.length, threads };
+      cursor: cursor || null,
+      titleContains,
+    });
+    const threads = paged.threads.map((thread) => annotateThreadView(thread, actorId, { actor: ctx.rawActor }));
+    return { ok: true, scope, count: threads.length, threads, next_cursor: paged.next_cursor };
   }
 
   if (toolName === "a2a_get_thread") {
@@ -596,9 +614,171 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const includeMessages = args.include_messages !== false;
     const thread = readThreadForActor(ctx, args.context_id);
     if (!thread) throw makeToolError("Thread 不存在", "not_found", 404);
+    const allTasks = thread.tasks || [];
+    const totalTasks = allTasks.length;
+
+    const parseOptionalNonNegInt = (val, fieldName) => {
+      if (val === undefined || val === null || val === "") return null;
+      const n = Number(val);
+      if (!Number.isFinite(n) || n < 0 || Math.trunc(n) !== n) {
+        throw makeToolError(`${fieldName} 必须是非负整数`, `invalid_${fieldName}`, 400);
+      }
+      return Math.trunc(n);
+    };
+
+    const afterIndex = parseOptionalNonNegInt(args.after_index, "after_index");
+    const beforeIndex = parseOptionalNonNegInt(args.before_index, "before_index");
+    let pageLimit = null;
+    if (args.limit !== undefined && args.limit !== null && args.limit !== "") {
+      const n = Number(args.limit);
+      if (!Number.isFinite(n) || n < 1) throw makeToolError("limit 必须是 1-200 的整数", "invalid_limit", 400);
+      pageLimit = Math.min(Math.max(Math.trunc(n), 1), 200);
+    }
+    let maxChars = null;
+    if (args.max_chars_per_item !== undefined && args.max_chars_per_item !== null && args.max_chars_per_item !== "") {
+      const n = Number(args.max_chars_per_item);
+      if (!Number.isFinite(n) || n < 1) throw makeToolError("max_chars_per_item 必须是正整数", "invalid_max_chars_per_item", 400);
+      maxChars = Math.trunc(n);
+    }
+
+    // 统一决定单条任务的主文本源，确保列表截断与 item_task_id 续读严格基于同一字段。
+    const resolvePrimaryTaskText = (task) => {
+      if (task?.receipt && typeof task.receipt.text === "string" && task.receipt.text.length > 0) {
+        return { field: "receipt.text", text: task.receipt.text };
+      }
+      if (task?.receipt && typeof task.receipt.summary === "string" && task.receipt.summary.length > 0) {
+        return { field: "receipt.summary", text: task.receipt.summary };
+      }
+      if (typeof task?.input_text === "string" && task.input_text.length > 0) {
+        return { field: "input_text", text: task.input_text };
+      }
+      return { field: "none", text: "" };
+    };
+
+    const itemTaskId = String(args.item_task_id || "").trim();
+    let itemChunk;
+    if (itemTaskId) {
+      const targetTask = allTasks.find((t) => t.id === itemTaskId);
+      if (!targetTask) throw makeToolError(`任务 ${itemTaskId} 不在此线程中`, "task_not_found", 404);
+      const offset = parseOptionalNonNegInt(args.text_offset, "text_offset") ?? 0;
+      const chunkSize = maxChars || 4000;
+      const { text: fullText } = resolvePrimaryTaskText(targetTask);
+      const slice = fullText.slice(offset, offset + chunkSize);
+      const nextOffset = offset + slice.length;
+      const truncated = nextOffset < fullText.length;
+      itemChunk = {
+        task_id: targetTask.id,
+        offset,
+        next_offset: truncated ? nextOffset : null,
+        total_chars: fullText.length,
+        truncated,
+        text: slice,
+      };
+    }
+
+    const minIdx = afterIndex !== null ? afterIndex + 1 : 0;
+    const maxExclusive = beforeIndex !== null ? Math.min(beforeIndex, totalTasks) : totalTasks;
+    let sliced = [];
+    let startIndex = null;
+    let endIndex = null;
+    if (minIdx < maxExclusive) {
+      let start = minIdx;
+      let end = maxExclusive;
+      if (pageLimit !== null) {
+        if (beforeIndex !== null && afterIndex === null) {
+          start = Math.max(minIdx, maxExclusive - pageLimit);
+          end = maxExclusive;
+        } else {
+          start = minIdx;
+          end = Math.min(maxExclusive, start + pageLimit);
+        }
+      }
+      sliced = allTasks.slice(start, end);
+      if (sliced.length > 0) {
+        startIndex = start;
+        endIndex = start + sliced.length - 1;
+      }
+    }
+
+    const truncateTaskItem = (task) => {
+      if (!maxChars) return task;
+      let next = { ...task };
+      const primary = resolvePrimaryTaskText(next);
+      if (primary.text.length > maxChars) {
+        const totalChars = primary.text.length;
+        if (primary.field === "receipt.text") {
+          next.receipt = { ...next.receipt, text: primary.text.slice(0, maxChars) };
+        } else if (primary.field === "receipt.summary") {
+          next.receipt = { ...next.receipt, summary: primary.text.slice(0, maxChars) };
+        } else if (primary.field === "input_text") {
+          next.input_text = primary.text.slice(0, maxChars);
+        }
+        next.text_truncated = true;
+        next.next_text_offset = maxChars;
+        next.total_text_chars = totalChars;
+      }
+      if (includeMessages && Array.isArray(next.messages)) {
+        next.messages = next.messages.map((m) => {
+          if (!m || typeof m !== "object") return m;
+          let copy = m;
+          if (typeof m.body === "string" && m.body.length > maxChars) {
+            copy = { ...copy, body: m.body.slice(0, maxChars), body_truncated: true, total_body_chars: m.body.length };
+          }
+          if (copy.data && typeof copy.data.text === "string" && copy.data.text.length > maxChars) {
+            copy = { ...copy, data: { ...copy.data, text: copy.data.text.slice(0, maxChars) } };
+          }
+          return copy;
+        });
+      }
+      return next;
+    };
+
+    const pagedTasks = sliced.map(truncateTaskItem);
+    const annotated = annotateThreadView(
+      { ...thread, tasks: pagedTasks },
+      readerActorId(ctx),
+      { includeMessages, actor: ctx.rawActor }
+    );
+    const page = {
+      total_tasks: totalTasks,
+      returned_count: pagedTasks.length,
+      start_index: startIndex,
+      end_index: endIndex,
+      has_more_before: startIndex !== null ? startIndex > 0 : minIdx > 0 && totalTasks > 0,
+      has_more_after: endIndex !== null ? endIndex < totalTasks - 1 : maxExclusive < totalTasks,
+    };
+
     return {
       ok: true,
-      thread: annotateThreadView(thread, readerActorId(ctx), { includeMessages, actor: ctx.rawActor }),
+      thread: annotated,
+      page,
+      ...(itemChunk ? { item_chunk: itemChunk } : {}),
+    };
+  }
+
+  if (toolName === "a2a_search_threads") {
+    assertLeaderReadTool(ctx, "只读检索协作线程");
+    // 严格只读：不推进任何水位（watermarks）
+    const scope = String(args.scope || "all").trim().toLowerCase();
+    if (scope !== "all" && scope !== "mine") {
+      throw makeToolError("scope 只能是 all 或 mine", "invalid_scope", 400);
+    }
+    const rawLimit = args.limit === undefined || args.limit === null || args.limit === "" ? 20 : Number(args.limit);
+    if (!Number.isFinite(rawLimit)) throw makeToolError("limit 必须是数字", "invalid_limit", 400);
+    const limit = Math.min(Math.max(Math.trunc(rawLimit), 1), 50);
+    const actorId = readerActorId(ctx);
+    const results = taskService.searchThreads({
+      query: args.query,
+      visibleTo: scope === "mine" ? actorId : null,
+      actorId,
+      limit,
+    });
+    return {
+      ok: true,
+      query: String(args.query || "").trim(),
+      scope,
+      count: results.length,
+      results,
     };
   }
 
@@ -624,8 +804,10 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       from_node: tagged.from_node,
       mine: tagged.mine,
       state: tagged.state,
+      receipt_quality: evaluateReceiptQuality(tagged),
       receipt_text: String(tagged.receipt?.text || tagged.receipt?.summary || ""),
       attachments: collectTaskAttachments(tagged),
+      deliverables: collectTaskDeliverables(tagged),
       workflow_run: summarizeWorkflowRun(run),
       task: tagged,
     }, store);
@@ -839,14 +1021,17 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
     if (status === "completed" || status === "complete") {
       const summary = String(args.summary || args.text || "").trim();
-      const text = String(args.text || args.summary || "").trim();
-      if (!summary && !text) {
+      const text = String(args.text || "").trim();
+      const hasAtts = Array.isArray(args.attachments) && args.attachments.length > 0;
+      const hasDelivs = Array.isArray(args.deliverables) && args.deliverables.length > 0;
+      if (!summary && !text && !hasAtts && !hasDelivs) {
         throw makeToolError("status=completed 时请提供 summary 或 text", "missing_summary", 400);
       }
       const task = taskService.complete(taskId, {
         actorId,
         summary: summary || text.slice(0, 200),
-        text: text || summary,
+        text,
+        deliverables: Array.isArray(args.deliverables) ? args.deliverables : [],
         attachments: Array.isArray(args.attachments) ? args.attachments : [],
         actor: ctx.rawActor,
       });
@@ -858,6 +1043,9 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       const task = taskService.ask(taskId, {
         actorId,
         prompt,
+        actionSummary: String(args.action_summary || ""),
+        diffPreview: String(args.diff_preview || ""),
+        options: Array.isArray(args.options) ? args.options : [],
       });
       return { ok: true, task };
     }
@@ -869,6 +1057,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         reason,
         commandPreview: String(args.command_preview || ""),
         riskLevel: "high",
+        actionSummary: String(args.action_summary || ""),
+        diffPreview: String(args.diff_preview || ""),
       });
       return { ok: true, task };
     }

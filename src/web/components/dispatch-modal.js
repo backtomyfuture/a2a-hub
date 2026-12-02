@@ -169,14 +169,26 @@ function renderDispatchOption(agent, preselect) {
     .toLowerCase();
 
   const sub = agent.summary || agent.worker_key || agentSourceLabel(agent);
+  const constraints = Array.isArray(agent.constraints) ? agent.constraints.filter((c) => c && c.message) : [];
+  const hasBlocking = constraints.some((c) => c.severity === "blocking");
+  const constraintHtml = constraints.length
+    ? `<div class="row" style="gap:4px;flex-wrap:wrap;margin-top:4px">${constraints
+        .slice(0, 2)
+        .map(
+          (c) =>
+            `<span class="pill ${c.severity === "blocking" ? "pill-danger" : "pill-warning"}" style="font-size:10px;padding:1px 6px">${c.severity === "blocking" ? "受限不可派单：" : "提醒："}${escapeHtml(c.message)}</span>`
+        )
+        .join("")}</div>`
+    : "";
 
   return `
     <label
       class="card dispatch-option"
       data-dispatch-item
       data-search-text="${escapeHtml(searchBlob)}"
+      ${hasBlocking ? 'style="opacity:0.65;cursor:not-allowed"' : ""}
     >
-      <input type="checkbox" name="targets" value="${escapeHtml(agent.id)}" ${preselect.has(agent.id) ? "checked" : ""} style="margin-top:3px" />
+      <input type="checkbox" name="targets" value="${escapeHtml(agent.id)}" ${!hasBlocking && preselect.has(agent.id) ? "checked" : ""} ${hasBlocking ? "disabled" : ""} style="margin-top:3px" />
       <div style="min-width:0;flex:1">
         <div class="row" style="gap:6px;flex-wrap:wrap">
           ${agentAvatar(agent, { size: "sm", status: agentStatusOf(agent) })}
@@ -191,6 +203,7 @@ function renderDispatchOption(agent, preselect) {
           ${agent.default_thinking ? `<span class="chip chip-thinking" title="默认思考等级">${escapeHtml(agent.default_thinking)}</span>` : ""}
         </div>
         <div class="muted truncate" style="font-size:11px;margin-top:2px">${escapeHtml(sub)}</div>
+        ${constraintHtml}
       </div>
     </label>
   `;
@@ -248,15 +261,41 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
     `;
   }
 
-  const candidateModels = singleAgent
+  const catalogEntries = [];
+  const seenModelIds = new Set();
+  const pushModelEntry = (id, label = "") => {
+    const clean = String(id || "").trim();
+    if (!clean || seenModelIds.has(clean)) return;
+    seenModelIds.add(clean);
+    catalogEntries.push({ id: clean, label: String(label || "").trim() });
+  };
+  if (singleAgent) {
+    pushModelEntry(singleAgent.detected_model);
+    if (Array.isArray(singleAgent.model_catalog)) {
+      for (const m of singleAgent.model_catalog) {
+        if (m && typeof m === "object") pushModelEntry(m.id, m.label);
+        else pushModelEntry(m);
+      }
+    }
+    if (Array.isArray(singleAgent.models)) {
+      for (const m of singleAgent.models) pushModelEntry(m);
+    }
+  }
+  const candidateModels = catalogEntries.map((m) => m.id);
+  const strictCatalogIds = singleAgent?.capabilities_reported
     ? [
-        ...new Set(
-          [singleAgent.detected_model, ...(Array.isArray(singleAgent.models) ? singleAgent.models : [])]
-            .map((m) => String(m || "").trim())
-            .filter(Boolean)
-        ),
+        ...new Set([
+          ...(Array.isArray(singleAgent.model_catalog) ? singleAgent.model_catalog.map((m) => String(m?.id || "").trim()).filter(Boolean) : []),
+          ...(Array.isArray(singleAgent.models) ? singleAgent.models.map((m) => String(m || "").trim()).filter(Boolean) : []),
+        ]),
       ]
     : [];
+  const modelMismatch = Boolean(
+    singleAgent?.capabilities_reported &&
+      strictCatalogIds.length > 0 &&
+      draftModel.trim() &&
+      !strictCatalogIds.includes(draftModel.trim())
+  );
   const hintModel = singleAgent ? singleAgent.default_model || singleAgent.detected_model || "" : "";
   const modelPlaceholder = hintModel ? `跟随 Agent 默认（${hintModel}）` : "跟随 Agent 默认";
 
@@ -273,8 +312,15 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
         placeholder="${escapeHtml(modelPlaceholder)}"
       />
       <datalist id="dispatch-model-list">
-        ${candidateModels.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("")}
+        ${catalogEntries
+          .map((m) => `<option value="${escapeHtml(m.id)}"${m.label && m.label !== m.id ? ` label="${escapeHtml(m.label)}"` : ""}></option>`)
+          .join("")}
       </datalist>
+      <div id="dispatch-model-hint" class="muted ${modelMismatch ? "" : "hidden"}" style="font-size:11px;color:var(--warning);margin-top:4px">${
+        modelMismatch
+          ? `提示：「${escapeHtml(draftModel.trim())}」不在该节点已上报的模型目录中（可用：${escapeHtml(strictCatalogIds.slice(0, 6).join("、"))}）`
+          : ""
+      }</div>
     </label>
   `;
 }
@@ -827,6 +873,26 @@ export function renderDispatchModal(root, refreshFn) {
   const bindQuickModelThinkingEvents = () => {
     root.querySelector("#dispatch-model-input")?.addEventListener("input", (e) => {
       draftModel = e.target.value;
+      const hintEl = root.querySelector("#dispatch-model-hint");
+      if (!hintEl) return;
+      const selectedIds = Array.from(root.querySelectorAll('input[name="targets"]:checked')).map((el) => el.value);
+      const single = selectedIds.length === 1 ? agents.find((a) => a.id === selectedIds[0]) || null : null;
+      const allowed = single?.capabilities_reported
+        ? [
+            ...new Set([
+              ...(Array.isArray(single.model_catalog) ? single.model_catalog.map((m) => String(m?.id || "").trim()).filter(Boolean) : []),
+              ...(Array.isArray(single.models) ? single.models.map((m) => String(m || "").trim()).filter(Boolean) : []),
+            ]),
+          ]
+        : [];
+      const val = draftModel.trim();
+      if (single?.capabilities_reported && allowed.length > 0 && val && !allowed.includes(val)) {
+        hintEl.textContent = `提示：「${val}」不在该节点已上报的模型目录中（可用：${allowed.slice(0, 6).join("、")}）`;
+        hintEl.classList.remove("hidden");
+      } else {
+        hintEl.textContent = "";
+        hintEl.classList.add("hidden");
+      }
     });
     root.querySelector("#dispatch-thinking-select")?.addEventListener("change", (e) => {
       draftThinkingLevel = e.target.value;

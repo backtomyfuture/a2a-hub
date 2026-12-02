@@ -156,7 +156,7 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
     }
     assert.equal(
       workerToolsRes.result.tools.find((t) => t.name === "a2a_poll_inbox")?.annotations?.readOnlyHint,
-      true
+      false
     );
 
     const leaderToolsRes = await leaderMcp.post("/api/v1/mcp", {
@@ -177,6 +177,7 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       "a2a_hub_status",
       "a2a_list_threads",
       "a2a_get_thread",
+      "a2a_search_threads",
       "a2a_get_task",
       "a2a_inspect",
       "a2a_reply_task",
@@ -189,7 +190,7 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       "a2a_read_file",
     ]);
     for (const tool of leaderToolsRes.result.tools) {
-      const expectedDestructive = tool.name === "a2a_delete_schedule";
+      const expectedDestructive = tool.name === "a2a_delete_schedule" || tool.name === "a2a_reply_task";
       assert.equal(
         tool.annotations?.destructiveHint,
         expectedDestructive,
@@ -1117,22 +1118,23 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
   }
 });
 
-test("MCP Server: 未知角色（executor / assistant）tools/list 返回全部 24 个工具，且不误拒调用", async () => {
+test("MCP Server: 未知角色（executor / assistant）tools/list 返回全部 25 个工具，且不误拒调用", async () => {
   const { getMcpToolsForRole, MCP_TOOL_REGISTRY } = await import("../src/core/mcp/tools.mjs");
-  assert.equal(MCP_TOOL_REGISTRY.length, 24);
+  assert.equal(MCP_TOOL_REGISTRY.length, 25);
   for (const role of ["executor", "assistant", "unknown", "ALL"]) {
     const tools = getMcpToolsForRole(role);
-    assert.equal(tools.length, 24, `角色 ${role} 应回退到全部工具`);
+    assert.equal(tools.length, 25, `角色 ${role} 应回退到全部工具`);
     assert.ok(tools.some((t) => t.name === "a2a_poll_inbox"));
     assert.ok(tools.some((t) => t.name === "a2a_inspect"));
+    assert.ok(tools.some((t) => t.name === "a2a_search_threads"));
     assert.ok(tools.some((t) => t.name === "a2a_dispatch_task"));
     assert.ok(tools.some((t) => t.name === "a2a_list_schedules"));
     assert.ok(tools.some((t) => t.name === "a2a_create_schedule"));
     assert.ok(tools.some((t) => t.name === "a2a_delete_schedule"));
     assert.ok(tools.some((t) => t.name === "a2a_run_schedule_now"));
   }
-  assert.equal(getMcpToolsForRole("leader").length < 24, true);
-  assert.equal(getMcpToolsForRole("worker").length < 24, true);
+  assert.equal(getMcpToolsForRole("leader").length < 25, true);
+  assert.equal(getMcpToolsForRole("worker").length < 25, true);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-role-"));
   const rt = await startHubRuntime({
@@ -1156,7 +1158,7 @@ test("MCP Server: 未知角色（executor / assistant）tools/list 返回全部 
         method: "tools/list",
       });
       const names = (listed.result?.tools || []).map((t) => t.name);
-      assert.equal(names.length, 24, `${role} 的 tools/list 应返回全部 24 个工具`);
+      assert.equal(names.length, 25, `${role} 的 tools/list 应返回全部 25 个工具`);
       assert.ok(names.includes("a2a_poll_inbox"));
       assert.ok(names.includes("a2a_inspect"));
       assert.ok(names.includes("a2a_dispatch_task"));

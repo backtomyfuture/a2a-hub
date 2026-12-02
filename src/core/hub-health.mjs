@@ -58,6 +58,11 @@ export function buildDispatchWarnings({ tasks = [], store, broker, now = Date.no
     if (qDepth >= 3) {
       warnings.push(`${agentId} 队列较忙（前面已有 ${qDepth} 个排队任务）`);
     }
+    const constraints = Array.isArray(ag.constraints) ? ag.constraints : [];
+    for (const c of constraints) {
+      if (!c || c.severity === "blocking" || !c.message) continue;
+      warnings.push(`${agentId} 限制提醒：${c.message}`);
+    }
   }
   return warnings;
 }

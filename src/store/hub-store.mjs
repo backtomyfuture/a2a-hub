@@ -5,6 +5,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
+import {
+  mergeAgentModelCapabilities,
+  normalizeAgentConstraints,
+  normalizeRuntimeModes,
+} from "../core/capabilities.mjs";
 import { normalizeThinkingLevel, normalizeThinkingLevelsList } from "../core/thinking.mjs";
 import { FILE_ID_RE, PENDING_FILE_SHA256, extractHubFileId } from "./files.mjs";
 import {
@@ -462,6 +467,76 @@ export class HubStore {
     });
   }
 
+  // 将历史独立 Leader Agent 无损升级为控制出口凭证：保留原 id 以延续 tasks.from_node 与 watermarks(actor_id)，并迁移活跃 OAuth 授权。
+  convertLeaderAgentToController(agentId) {
+    return this.transaction(() => {
+      const id = String(agentId || "").trim();
+      if (!id) {
+        const err = new Error("缺少 Agent ID");
+        err.statusCode = 400;
+        err.code = "missing_id";
+        throw err;
+      }
+      const existing = this.db.prepare("SELECT * FROM agents WHERE id = ?").get(id);
+      if (!existing) {
+        const err = new Error(`Agent (${id}) 不存在`);
+        err.statusCode = 404;
+        err.code = "not_found";
+        throw err;
+      }
+      if (existing.kind === "device-worker" || existing.role !== "leader") {
+        const err = new Error("仅支持将独立的总管（Leader）Agent 转为控制出口凭证");
+        err.statusCode = 400;
+        err.code = "invalid_agent_role";
+        throw err;
+      }
+      if (this.getController(id)) {
+        const err = new Error(`控制端凭证 id 已存在: ${id}`);
+        err.statusCode = 409;
+        err.code = "id_conflict";
+        throw err;
+      }
+      // 若该旧 Leader 当前仍有分配给它执行的未终结任务，转为控制端后将无人可认领，先拦截请机主处理。
+      const activeInboxRow = this.db.prepare(`
+        SELECT COUNT(*) AS cnt
+        FROM tasks
+        WHERE to_agent_id = ? AND state IN ('submitted', 'working', 'input-required', 'auth-required')
+      `).get(id);
+      const activeInboxCount = Number(activeInboxRow?.cnt || 0);
+      if (activeInboxCount > 0) {
+        const err = new Error(`该总管尚有 ${activeInboxCount} 条待执行的接收任务，转为控制端后将无法认领执行，请先完成或取消后再迁移`);
+        err.statusCode = 409;
+        err.code = "active_tasks_exist";
+        err.active_task_count = activeInboxCount;
+        throw err;
+      }
+      const now = Date.now();
+      const plainToken = generateToken("ah_ctl_");
+      const safeName = String(existing.name || id).trim().slice(0, 80) || id;
+      this.db.prepare(`
+        INSERT INTO controllers (id, name, token_hash, token_prefix, revoked_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, NULL, ?, ?)
+      `).run(id, safeName, hashToken(plainToken), tokenPrefix(plainToken), sqlInt(now), sqlInt(now));
+
+      // 将该 Leader 名下全部 OAuth 授权无缝迁移为 controller 类型，不留孤儿记录。
+      this.db.prepare(`
+        UPDATE oauth_grants
+        SET actor_kind = 'controller', updated_at = ?
+        WHERE actor_kind = 'agent' AND actor_id = ?
+      `).run(sqlInt(now), id);
+
+      // 仅移除 agents 行，保留该 id 下的定时任务与任务历史归属。
+      this.db.prepare("DELETE FROM agents WHERE id = ?").run(id);
+
+      const seq = this.nextSeq();
+      this.emitChange({ type: "agent.converted", seq, agentId: id, controllerId: id });
+      return {
+        controller: this.getController(id),
+        token: plainToken,
+      };
+    });
+  }
+
   resolveActorName(actorId) {
     const id = String(actorId || "").trim();
     if (!id || id === "owner") return "机主";
@@ -648,15 +723,19 @@ export class HubStore {
         tokenHash = hashToken(plainToken);
         tPrefix = tokenPrefix(plainToken);
       }
+      const capMerged = mergeAgentModelCapabilities(input);
+      const nextRuntimeModes = normalizeRuntimeModes(input.runtime_modes);
+      const nextConstraints = normalizeAgentConstraints(input.constraints);
       this.db.prepare(`
         INSERT INTO agents (
           id, kind, device_id, worker_key, name, role, platform, summary, note,
-          skills_json, tools_json, models_json, default_model, detected_model,
+          skills_json, tools_json, models_json, capabilities_reported, model_catalog_json,
+          runtime_modes_json, constraints_json, default_model, detected_model,
           default_thinking, thinking_levels_json, approval_policy,
           transport, poll_interval_min, webhook_url, webhook_secret, webhook_header,
           token_hash, token_prefix, scopes_json, metadata_json, enabled,
           last_seen_at, active_task_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         sqlStr(input.kind || "cloud"),
@@ -669,7 +748,11 @@ export class HubStore {
         sqlStr(input.note || ""),
         JSON.stringify(Array.isArray(input.skills) ? input.skills : []),
         JSON.stringify(Array.isArray(input.tools) ? input.tools : []),
-        JSON.stringify(Array.isArray(input.models) ? input.models : []),
+        JSON.stringify(capMerged.models),
+        sqlBool(capMerged.capabilities_reported),
+        JSON.stringify(capMerged.model_catalog),
+        JSON.stringify(nextRuntimeModes),
+        JSON.stringify(nextConstraints),
         sqlStr(input.default_model || ""),
         sqlStr(input.detected_model || ""),
         normalizeThinkingLevel(input.default_thinking || ""),
@@ -747,7 +830,23 @@ export class HubStore {
       const nextNote = sqlStr(patch.note !== undefined ? patch.note : existing.note);
       const nextSkillsVal = patch.skills !== undefined ? patch.skills : parseJson(existing.skills_json, []);
       const nextToolsVal = patch.tools !== undefined ? patch.tools : parseJson(existing.tools_json, []);
-      const nextModelsVal = patch.models !== undefined ? patch.models : parseJson(existing.models_json, []);
+      const existingCaps = {
+        capabilities_reported: Boolean(existing.capabilities_reported),
+        models: parseJson(existing.models_json, []),
+        model_catalog: parseJson(existing.model_catalog_json, []),
+      };
+      const mergedCaps = mergeAgentModelCapabilities(patch, existingCaps);
+      const nextModelsVal = mergedCaps.models;
+      const nextCapabilitiesReported = sqlBool(mergedCaps.capabilities_reported);
+      const nextModelCatalogVal = mergedCaps.model_catalog;
+      const nextRuntimeModesVal =
+        patch.runtime_modes !== undefined
+          ? normalizeRuntimeModes(patch.runtime_modes)
+          : parseJson(existing.runtime_modes_json, []);
+      const nextConstraintsVal =
+        patch.constraints !== undefined
+          ? normalizeAgentConstraints(patch.constraints)
+          : parseJson(existing.constraints_json, []);
       const nextDefaultModel = sqlStr(patch.default_model !== undefined ? patch.default_model : existing.default_model);
       const nextDetectedModel = sqlStr(patch.detected_model !== undefined ? patch.detected_model : (existing.detected_model || ""));
       const nextDefaultThinking =
@@ -779,6 +878,10 @@ export class HubStore {
         !deepValuesEqual(nextSkillsVal, parseJson(existing.skills_json, [])) ||
         !deepValuesEqual(nextToolsVal, parseJson(existing.tools_json, [])) ||
         !deepValuesEqual(nextModelsVal, parseJson(existing.models_json, [])) ||
+        nextCapabilitiesReported !== Number(existing.capabilities_reported ?? 0) ||
+        !deepValuesEqual(nextModelCatalogVal, parseJson(existing.model_catalog_json, [])) ||
+        !deepValuesEqual(nextRuntimeModesVal, parseJson(existing.runtime_modes_json, [])) ||
+        !deepValuesEqual(nextConstraintsVal, parseJson(existing.constraints_json, [])) ||
         nextDefaultModel !== existing.default_model ||
         nextDetectedModel !== (existing.detected_model || "") ||
         nextDefaultThinking !== (existing.default_thinking || "") ||
@@ -802,7 +905,8 @@ export class HubStore {
       this.db.prepare(`
         UPDATE agents SET
           name = ?, role = ?, platform = ?, summary = ?, note = ?,
-          skills_json = ?, tools_json = ?, models_json = ?, default_model = ?,
+          skills_json = ?, tools_json = ?, models_json = ?, capabilities_reported = ?,
+          model_catalog_json = ?, runtime_modes_json = ?, constraints_json = ?, default_model = ?,
           detected_model = ?, default_thinking = ?, thinking_levels_json = ?,
           approval_policy = ?, transport = ?, poll_interval_min = ?,
           webhook_url = ?, webhook_secret = ?, webhook_header = ?,
@@ -818,6 +922,10 @@ export class HubStore {
         JSON.stringify(nextSkillsVal),
         JSON.stringify(nextToolsVal),
         JSON.stringify(nextModelsVal),
+        nextCapabilitiesReported,
+        JSON.stringify(nextModelCatalogVal),
+        JSON.stringify(nextRuntimeModesVal),
+        JSON.stringify(nextConstraintsVal),
         nextDefaultModel,
         nextDetectedModel,
         nextDefaultThinking,
@@ -910,9 +1018,32 @@ export class HubStore {
         const prev = byWorkerKey.get(key) || this.db.prepare("SELECT * FROM agents WHERE id = ?").get(agentId);
         const skills = Array.isArray(w.skills) ? w.skills : [];
         const tools = Array.isArray(w.tools) ? w.tools : [];
-        const models = Array.isArray(w.models) ? w.models : [];
         const meta = w.metadata && typeof w.metadata === "object" ? w.metadata : {};
         if (prev) {
+          const prevCaps = {
+            capabilities_reported: Boolean(prev.capabilities_reported),
+            models: parseJson(prev.models_json, []),
+            model_catalog: parseJson(prev.model_catalog_json, []),
+          };
+          const mergedCaps = mergeAgentModelCapabilities(
+            {
+              ...(w.models !== undefined ? { models: w.models } : {}),
+              ...(w.model_catalog !== undefined ? { model_catalog: w.model_catalog } : {}),
+              ...(w.capabilities_reported !== undefined ? { capabilities_reported: w.capabilities_reported } : {}),
+            },
+            prevCaps
+          );
+          const models = mergedCaps.models;
+          const wCapabilitiesReported = sqlBool(mergedCaps.capabilities_reported);
+          const wModelCatalog = mergedCaps.model_catalog;
+          const wRuntimeModes =
+            w.runtime_modes !== undefined
+              ? normalizeRuntimeModes(w.runtime_modes)
+              : parseJson(prev.runtime_modes_json, []);
+          const wConstraints =
+            w.constraints !== undefined
+              ? normalizeAgentConstraints(w.constraints)
+              : parseJson(prev.constraints_json, []);
           const wName = sqlStr(w.name || prev.name || key);
           const wRole = sqlStr(w.role || prev.role || "worker");
           const wPlatform = sqlStr(w.platform || prev.platform || "cli");
@@ -940,6 +1071,10 @@ export class HubStore {
             !deepValuesEqual(skills, parseJson(prev.skills_json, [])) ||
             !deepValuesEqual(tools, parseJson(prev.tools_json, [])) ||
             !deepValuesEqual(models, parseJson(prev.models_json, [])) ||
+            wCapabilitiesReported !== Number(prev.capabilities_reported ?? 0) ||
+            !deepValuesEqual(wModelCatalog, parseJson(prev.model_catalog_json, [])) ||
+            !deepValuesEqual(wRuntimeModes, parseJson(prev.runtime_modes_json, [])) ||
+            !deepValuesEqual(wConstraints, parseJson(prev.constraints_json, [])) ||
             wDefaultModel !== prev.default_model ||
             wDetectedModel !== (prev.detected_model || "") ||
             wDefaultThinking !== (prev.default_thinking || "") ||
@@ -953,7 +1088,8 @@ export class HubStore {
             this.db.prepare(`
               UPDATE agents SET
                 name = ?, role = ?, platform = ?, summary = ?,
-                skills_json = ?, tools_json = ?, models_json = ?, default_model = ?,
+                skills_json = ?, tools_json = ?, models_json = ?, capabilities_reported = ?,
+                model_catalog_json = ?, runtime_modes_json = ?, constraints_json = ?, default_model = ?,
                 detected_model = ?, default_thinking = ?, thinking_levels_json = ?,
                 approval_policy = ?, transport = ?, metadata_json = ?, last_seen_at = ?, updated_at = ?
               WHERE id = ?
@@ -965,6 +1101,10 @@ export class HubStore {
               JSON.stringify(skills),
               JSON.stringify(tools),
               JSON.stringify(models),
+              wCapabilitiesReported,
+              JSON.stringify(wModelCatalog),
+              JSON.stringify(wRuntimeModes),
+              JSON.stringify(wConstraints),
               wDefaultModel,
               wDetectedModel,
               wDefaultThinking,
@@ -981,6 +1121,13 @@ export class HubStore {
           }
         } else {
           workersChanged = true;
+          const insCaps = mergeAgentModelCapabilities({
+            models: Array.isArray(w.models) ? w.models : [],
+            ...(w.model_catalog !== undefined ? { model_catalog: w.model_catalog } : {}),
+            ...(w.capabilities_reported !== undefined ? { capabilities_reported: w.capabilities_reported } : {}),
+          });
+          const insRuntimeModes = normalizeRuntimeModes(w.runtime_modes);
+          const insConstraints = normalizeAgentConstraints(w.constraints);
           const insThinkingLevels = normalizeThinkingLevelsList(
             w.thinking_levels !== undefined
               ? w.thinking_levels
@@ -989,12 +1136,13 @@ export class HubStore {
           this.db.prepare(`
             INSERT INTO agents (
               id, kind, device_id, worker_key, name, role, platform, summary, note,
-              skills_json, tools_json, models_json, default_model, detected_model,
+              skills_json, tools_json, models_json, capabilities_reported, model_catalog_json,
+              runtime_modes_json, constraints_json, default_model, detected_model,
               default_thinking, thinking_levels_json, approval_policy,
               transport, poll_interval_min, webhook_url, webhook_secret, webhook_header,
               token_hash, token_prefix, scopes_json, metadata_json, enabled,
               last_seen_at, active_task_id, created_at, updated_at
-            ) VALUES (?, 'device-worker', ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 'X-A2A-Signature', NULL, '', '[]', ?, ?, ?, NULL, ?, ?)
+            ) VALUES (?, 'device-worker', ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 'X-A2A-Signature', NULL, '', '[]', ?, ?, ?, NULL, ?, ?)
           `).run(
             agentId,
             String(deviceId),
@@ -1005,7 +1153,11 @@ export class HubStore {
             sqlStr(w.summary || ""),
             JSON.stringify(skills),
             JSON.stringify(tools),
-            JSON.stringify(models),
+            JSON.stringify(insCaps.models),
+            sqlBool(insCaps.capabilities_reported),
+            JSON.stringify(insCaps.model_catalog),
+            JSON.stringify(insRuntimeModes),
+            JSON.stringify(insConstraints),
             sqlStr(w.default_model || ""),
             sqlStr(w.detected_model || ""),
             normalizeThinkingLevel(w.default_thinking || ""),

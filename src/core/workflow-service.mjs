@@ -10,7 +10,9 @@ import crypto from "node:crypto";
 import { randomId } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { actorCanReadTask, actorCanSeeTask, deviceOwnsAgent, isSelfIdentifiedSender } from "../server/auth.mjs";
+import { assertAgentAcceptsDispatch } from "./capabilities.mjs";
 import { controlKeysIn } from "./config.mjs";
+import { evaluateReceiptQuality } from "./mcp/present.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
 import { TERMINAL_STATES } from "./task-service.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
@@ -94,7 +96,7 @@ export class WorkflowService {
     );
   }
 
-  _validateTargets(agentIds) {
+  _validateTargets(agentIds, { model = "" } = {}) {
     const ids = [
       ...new Set(
         (Array.isArray(agentIds) ? agentIds : [agentIds]).map((x) => String(x || "").trim()).filter(Boolean)
@@ -113,6 +115,7 @@ export class WorkflowService {
           throw makeError(`目标设备已暂停: ${dev.name || dev.id}`, 409, "device_paused");
         }
       }
+      assertAgentAcceptsDispatch(ag, { model });
     }
     return ids;
   }
@@ -598,7 +601,7 @@ export class WorkflowService {
         if (forbidden.length) {
           throw makeError(`步骤参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
         }
-        const validTargets = this._validateTargets(rawAgents);
+        const validTargets = this._validateTargets(rawAgents, { model: String(st.model || "").trim() });
         const effTimeoutSec = st.timeout_sec !== undefined ? st.timeout_sec : timeoutSec;
         const effMaxRetries = st.max_retries !== undefined ? st.max_retries : maxRetries;
         const overrideInstr = instructionOverrides?.[st.key] ?? instructionOverrides?.[String(i)];
@@ -1270,10 +1273,20 @@ export class WorkflowService {
       }
       if (!stepTasks.length) return;
 
-      const failedTasks = stepTasks.filter((t) => ["failed", "rejected", "canceled"].includes(t.state));
+      const failedTasks = stepTasks.filter(
+        (t) =>
+          ["failed", "rejected", "canceled"].includes(t.state) ||
+          (t.state === "completed" && evaluateReceiptQuality(t) === "empty")
+      );
       if (failedTasks.length > 0) {
         const errMsg = failedTasks
-          .map((t) => `${this._agentDisplayName(t.to_agent_id)}: ${t.error_message || t.state}`)
+          .map((t) => {
+            const reason =
+              t.state === "completed" && evaluateReceiptQuality(t) === "empty"
+                ? "空回执（未提交有效内容）"
+                : t.error_message || t.state;
+            return `${this._agentDisplayName(t.to_agent_id)}: ${reason}`;
+          })
           .join("；");
         stepStates[stepIdx] = {
           ...curState,

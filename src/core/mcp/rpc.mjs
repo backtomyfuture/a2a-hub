@@ -28,6 +28,13 @@ async function handleSingleRpc(msg, ctx) {
     } else if (ctx.actorKind === "device" && ctx.rawActor?.id) {
       ctx.store.touchDeviceSeen(ctx.rawActor.id);
     }
+    const rawClientName = msg.params?.clientInfo?.name;
+    const clientLabel = typeof rawClientName === "string"
+      ? rawClientName.replace(/[\r\n\t]+/g, " ").trim().slice(0, 48)
+      : "";
+    if (clientLabel && typeof ctx.onClientInfo === "function") {
+      ctx.onClientInfo(clientLabel);
+    }
     const clientProto = msg.params?.protocolVersion;
     const protocolVersion = typeof clientProto === "string" && clientProto.trim()
       ? clientProto.trim()
@@ -116,6 +123,9 @@ async function handleSingleRpc(msg, ctx) {
         ok: false,
         error: err?.code || "tool_error",
         message: err?.message || String(err),
+        ...(Array.isArray(err?.available_models) ? { available_models: err.available_models } : {}),
+        ...(err?.requested_model ? { requested_model: err.requested_model } : {}),
+        ...(Array.isArray(err?.constraints) ? { constraints: err.constraints } : {}),
       };
       return {
         jsonrpc: "2.0",
