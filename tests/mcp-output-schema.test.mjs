@@ -120,9 +120,10 @@ test("MCP outputSchema：tools/list 全量覆盖且真实调用通过出门校�
     const owner = new GatewayClient(rt.url, { token: "schema_owner_tok" });
     const listed = await owner.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
     const tools = listed.result?.tools || [];
-    assert.equal(tools.length, 24);
+    assert.equal(tools.length, 25);
     const names = tools.map((t) => t.name);
     assert.ok(names.includes("a2a_inspect"));
+    assert.ok(names.includes("a2a_search_threads"));
     assert.ok(names.includes("a2a_list_schedules"));
     assert.ok(names.includes("a2a_prepare_upload"));
     for (const tool of tools) {

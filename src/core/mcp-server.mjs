@@ -101,7 +101,7 @@ export function resolveMcpActorContext(actor, store, { requestedAgentId = "", re
 // 本机 Stdio MCP 入口（`ah mcp`）：通过标准输入输出接收 JSON-RPC 2.0，携带本地或环境变量凭据转发给 Hub `/api/v1/mcp`。
 export async function runMcpStdioCommand(
   args = [],
-  { configDir, stdin = process.stdin, stdout = process.stdout, env = process.env, signals = process } = {}
+  { configDir, stdin = process.stdin, stdout = process.stdout, stderr = process.stderr, env = process.env, signals = process } = {}
 ) {
   const flags = parseSimpleFlags(args);
   const cfg = loadConfigJson(configDir);
@@ -115,15 +115,16 @@ export async function runMcpStdioCommand(
       "http://127.0.0.1:8787"
   ).replace(/\/+$/, "");
 
-  const token = String(
-    flags.token ||
-      env.AH_TOKEN ||
-      env.AH_API_TOKEN ||
-      loadOwnerToken(configDir) ||
-      cfg.agentToken ||
-      cfg.deviceToken ||
-      ""
-  ).trim();
+  const explicitToken = String(flags.token || env.AH_TOKEN || "").trim();
+  const ownerFallback = explicitToken ? "" : String(loadOwnerToken(configDir, env) || "").trim();
+  const token = (explicitToken || ownerFallback || String(cfg.agentToken || cfg.deviceToken || "").trim()).trim();
+  const isScopedToken = /^(ah_ctl_|ah_ag_|ah_dev_|ah_oa_)/.test(token);
+  if (!explicitToken && ownerFallback && !isScopedToken) {
+    // 仅在真正回退为机主口令时向 stderr 输出提示，绝不污染 stdout JSON-RPC 帧
+    stderr?.write?.(
+      "[a2a-hub] 提示：当前 ah mcp 未指定控制端凭证，已回退使用机主口令（多窗口共用会抢同一条已读水位）。建议在控制台「设置」签发专属控制端 Token 并用 ah mcp --token ah_ctl_... 连接。\n"
+    );
+  }
 
   const isControllerToken = token.startsWith("ah_ctl_");
   const explicitAgent = String(flags.agent || "").trim();

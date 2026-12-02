@@ -42,13 +42,17 @@ export function renderAgentDrawer(root, refreshFn) {
   const parentDev = isDeviceWorker
     ? (store.state?.devices || []).find((d) => d.id === agent.device_id)
     : null;
+  const catalogIds = Array.isArray(agent.model_catalog)
+    ? agent.model_catalog.map((m) => String(m?.id || m || "").trim()).filter(Boolean)
+    : [];
   const modelOptions = [
     ...new Set(
-      [agent.detected_model, ...(Array.isArray(agent.models) ? agent.models : [])]
+      [agent.detected_model, ...catalogIds, ...(Array.isArray(agent.models) ? agent.models : [])]
         .map((m) => String(m || "").trim())
         .filter(Boolean)
     ),
   ];
+  const agentConstraints = Array.isArray(agent.constraints) ? agent.constraints.filter((c) => c && c.message) : [];
   const modelPlaceholder = agent.detected_model
     ? `留空跟随工具默认（当前：${agent.detected_model}）`
     : "留空跟随工具默认";
@@ -94,6 +98,22 @@ export function renderAgentDrawer(root, refreshFn) {
             ${agent.enabled ? "暂停 Agent" : "恢复启用"}
           </button>
         </div>
+
+        ${
+          agentConstraints.length
+            ? `<div class="stack-sm card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg)">
+                <div style="font-weight:600;font-size:12px">节点运行限制与提醒</div>
+                <div class="row" style="gap:6px;flex-wrap:wrap">
+                  ${agentConstraints
+                    .map(
+                      (c) =>
+                        `<span class="pill ${c.severity === "blocking" ? "pill-danger" : "pill-warning"}">${c.severity === "blocking" ? "阻断派单：" : "提醒："}${escapeHtml(c.message)}</span>`
+                    )
+                    .join("")}
+                </div>
+              </div>`
+            : ""
+        }
 
         <form id="drawer-agent-form" class="stack-md">
           <label class="field">

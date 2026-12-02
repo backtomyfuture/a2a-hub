@@ -7,6 +7,13 @@ import { randomId, serializeMessage, serializeTask } from "../store/db.mjs";
 import { extractHubFileId, isPendingFileMeta } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
 import { signDecision } from "./approval-sign.mjs";
+import { assertAgentAcceptsDispatch } from "./capabilities.mjs";
+import {
+  collectTaskDeliverables,
+  evaluateReceiptQuality,
+  normalizeDeliverables,
+  normalizeStructuredConfirmFields,
+} from "./mcp/present.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 
 export const A2A_STATES = new Set([
@@ -44,6 +51,37 @@ function makeError(message, statusCode = 400, code = "bad_request") {
   err.statusCode = statusCode;
   err.code = code;
   return err;
+}
+
+function encodeThreadCursor({ u, c }) {
+  return Buffer.from(JSON.stringify({ u: Number(u), c: String(c) }), "utf8").toString("base64url");
+}
+
+function decodeThreadCursor(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(String(raw), "base64url").toString("utf8"));
+    const u = Number(parsed?.u);
+    const c = String(parsed?.c || "").trim();
+    if (!Number.isFinite(u) || !c) throw new Error("bad_cursor");
+    return { u, c };
+  } catch {
+    throw makeError("无效的分页游标 cursor", 400, "invalid_cursor");
+  }
+}
+
+function escapeSqlLike(raw) {
+  return String(raw || "").replace(/([\\_%])/g, "\\$1");
+}
+
+function buildSearchSnippet(text, queryLower, maxLen = 120) {
+  const src = String(text || "").replace(/\s+/g, " ").trim();
+  if (!src) return "";
+  const idx = src.toLowerCase().indexOf(queryLower);
+  if (idx < 0) return src.slice(0, maxLen);
+  const start = Math.max(0, idx - 32);
+  const end = Math.min(src.length, idx + queryLower.length + 68);
+  return `${start > 0 ? "…" : ""}${src.slice(start, end)}${end < src.length ? "…" : ""}`;
 }
 
 export class TaskService {
@@ -149,7 +187,13 @@ export class TaskService {
     if (!task) return null;
     const messages = this.store.listMessages(taskId);
     const context_history = includeContextHistory ? this.buildContextHistory(task.context_id, task.id) : [];
-    return { ...task, messages, context_history };
+    return {
+      ...task,
+      receipt_quality: evaluateReceiptQuality(task),
+      deliverables: collectTaskDeliverables(task),
+      messages,
+      context_history,
+    };
   }
 
   // 派单（支持单目标 to: "id" 与多目标扇出 to: ["a", "b"]，共享同一个 context_id）
@@ -233,6 +277,7 @@ export class TaskService {
             throw makeError(`目标设备已暂停: ${dev.name || dev.id}`, 409, "device_paused");
           }
         }
+        assertAgentAcceptsDispatch(agent, { model });
 
         const taskId = randomId("tsk");
         const requirePreflight = agent.approval_policy === "always" || Boolean(params?.require_approval);
@@ -506,10 +551,25 @@ export class TaskService {
     });
   }
 
-  ask(taskId, { actorId, prompt, choices = [], data = {} } = {}) {
+  ask(taskId, { actorId, prompt, choices = [], actionSummary = "", diffPreview = "", options = [], data = {} } = {}) {
     if (!String(prompt || "").trim()) {
       throw makeError("追问内容 prompt 不能为空", 400, "missing_prompt");
     }
+    const rawData = data && typeof data === "object" && !Array.isArray(data) ? data : {};
+    // 剥离受保护字段并把调用方 data 放在展开最前，防止通过 data 覆盖可信控制字段或伪造审批状态。
+    const {
+      choices: _ignoredChoices,
+      decision: _ignoredDecision,
+      approved_by: _ignoredApprovedBy,
+      signature: _ignoredSignature,
+      request_id: _ignoredReqId,
+      ...safeExtraData
+    } = rawData;
+    const structured = normalizeStructuredConfirmFields({
+      action_summary: actionSummary || rawData.action_summary,
+      diff_preview: diffPreview || rawData.diff_preview,
+      options: Array.isArray(options) && options.length ? options : rawData.options,
+    });
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeError("任务不存在", 404, "task_not_found");
@@ -530,7 +590,11 @@ export class TaskService {
         from_node: String(actorId || task.to_agent_id),
         kind: "question",
         body: String(prompt),
-        data: { choices: Array.isArray(choices) ? choices : [], ...(data && typeof data === "object" ? data : {}) },
+        data: {
+          ...safeExtraData,
+          choices: Array.isArray(choices) ? choices : [],
+          ...structured,
+        },
         created_at: now,
       });
 
@@ -551,10 +615,26 @@ export class TaskService {
     });
   }
 
-  requestAuth(taskId, { actorId, reason, commandPreview = "", riskLevel = "high", data = {} } = {}) {
+  requestAuth(taskId, { actorId, reason, commandPreview = "", riskLevel = "high", actionSummary = "", diffPreview = "", data = {} } = {}) {
     if (!String(reason || "").trim()) {
       throw makeError("审批原因 reason 不能为空", 400, "missing_reason");
     }
+    const rawData = data && typeof data === "object" && !Array.isArray(data) ? data : {};
+    // 严禁 Worker 通过 data 覆盖审批可信字段或注入伪造的 decision / approved_by / signature。
+    const {
+      request_id: _ignoredReqId,
+      reason: _ignoredReason,
+      command_preview: _ignoredCmdPreview,
+      risk_level: _ignoredRiskLevel,
+      decision: _ignoredDecision,
+      approved_by: _ignoredApprovedBy,
+      signature: _ignoredSignature,
+      ...safeExtraData
+    } = rawData;
+    const structured = normalizeStructuredConfirmFields({
+      action_summary: actionSummary || rawData.action_summary,
+      diff_preview: diffPreview || rawData.diff_preview,
+    });
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeError("任务不存在", 404, "task_not_found");
@@ -577,11 +657,12 @@ export class TaskService {
         kind: "auth_request",
         body: String(reason),
         data: {
+          ...safeExtraData,
           request_id: requestId,
           reason: String(reason),
           command_preview: String(commandPreview || ""),
           risk_level: String(riskLevel || "high"),
-          ...(data && typeof data === "object" ? data : {}),
+          ...structured,
         },
         created_at: now,
       });
@@ -614,7 +695,8 @@ export class TaskService {
     return Boolean(row);
   }
 
-  complete(taskId, { actorId, summary = "", text = "", artifacts = [], data = {}, usage = null, attachments = [], actor = null } = {}) {
+  complete(taskId, { actorId, summary = "", text = "", artifacts = [], deliverables = [], data = {}, usage = null, attachments = [], actor = null } = {}) {
+    const normalizedDeliverables = normalizeDeliverables(deliverables, { strict: true });
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeError("任务不存在", 404, "task_not_found");
@@ -627,11 +709,17 @@ export class TaskService {
         actor,
         fromNode: actorId || task.to_agent_id,
       });
+      const existingDeliverables = collectTaskDeliverables(task);
+      const mergedDeliverables = existingDeliverables.length || normalizedDeliverables.length
+        ? normalizeDeliverables([...existingDeliverables, ...normalizedDeliverables], { strict: false })
+        : [];
       const receipt = {
         summary: String(summary || text || "").slice(0, 600),
-        text: String(text || summary || ""),
+        // 保留 summary 与 text 区分：仅传 summary 时 text 保持为空，便于回执质量识别 summary_only。
+        text: String(text || ""),
         artifacts: Array.isArray(artifacts) ? artifacts : [],
         attachments: normalizedAttachments,
+        ...(mergedDeliverables.length ? { deliverables: mergedDeliverables } : {}),
         data: data && typeof data === "object" ? data : {},
         usage: usage || null,
         completed_by: String(actorId || task.to_agent_id),
@@ -721,6 +809,54 @@ export class TaskService {
         } catch {}
       });
       return detail;
+    });
+  }
+
+  // 追加或幂等更新任务交付物（按 URL 去重），支持执行中或完成后补挂 PR/文档/链接。
+  addDeliverables(taskId, { deliverables = [], actorId = "owner" } = {}) {
+    const incoming = normalizeDeliverables(deliverables, { strict: true });
+    if (!incoming.length) {
+      throw makeError("请提供至少一项有效的交付物 deliverables", 400, "missing_deliverables");
+    }
+    return this.store.transaction(() => {
+      const task = this.store.getTask(taskId);
+      if (!task) throw makeError("任务不存在", 404, "task_not_found");
+      if (!["working", "input-required", "auth-required", "completed"].includes(task.state)) {
+        throw makeError(`当前状态 ${task.state} 不允许追加交付物（请先认领执行或等待完成后再挂接）`, 409, "invalid_state");
+      }
+      const existing = collectTaskDeliverables(task);
+      const merged = normalizeDeliverables([...existing, ...incoming], { strict: false });
+      const baseReceipt = task.receipt && typeof task.receipt === "object"
+        ? { ...task.receipt }
+        : {
+            summary: "",
+            text: "",
+            artifacts: [],
+            attachments: [],
+            data: {},
+            usage: null,
+            ...(task.state === "completed" ? { completed_by: String(actorId || task.to_agent_id || "owner") } : {}),
+          };
+      baseReceipt.deliverables = merged;
+      const now = Date.now();
+      const seq = this.store.nextSeq();
+      this.store.db.prepare(
+        "UPDATE tasks SET receipt_json = ?, updated_at = ?, changed_seq = ? WHERE id = ?"
+      ).run(JSON.stringify(baseReceipt), now, seq, task.id);
+
+      const ag = this.store.getAgent(task.to_agent_id);
+      this.store.emitChange({
+        type: "task.updated",
+        seq,
+        taskId: task.id,
+        contextId: task.context_id,
+        fromNode: task.from_node,
+        agentId: task.to_agent_id,
+        deviceId: ag?.device_id ?? null,
+        state: task.state,
+        title: task.title,
+      });
+      return this.getTaskDetail(task.id, { includeContextHistory: false });
     });
   }
 
@@ -1295,8 +1431,9 @@ export class TaskService {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeError("任务不存在", 404, "task_not_found");
-      if (!RETRYABLE_TERMINAL_STATES.has(task.state)) {
-        throw makeError(`当前状态 ${task.state} 不可重试（仅失败、已拒绝或已取消任务可重试）`, 409, "invalid_state");
+      const isEmptyCompleted = task.state === "completed" && evaluateReceiptQuality(task) === "empty";
+      if (!RETRYABLE_TERMINAL_STATES.has(task.state) && !isEmptyCompleted) {
+        throw makeError(`当前状态 ${task.state} 不可重试（仅失败、已拒绝、已取消或空回执任务可重试）`, 409, "invalid_state");
       }
       let effectiveRunId = task.run_id || null;
       let effectiveStepIndex = task.step_index ?? null;
@@ -1588,9 +1725,13 @@ export class TaskService {
       const task = serializeTask(r);
       if (task.changed_seq > maxSeq) maxSeq = task.changed_seq;
       const latestMsg = latestMsgByTask.get(task.id) || null;
+      const receiptQuality = evaluateReceiptQuality(task);
+      const deliverables = collectTaskDeliverables(task);
       if (full) {
         return {
           ...task,
+          receipt_quality: receiptQuality,
+          deliverables,
           latest_message: latestMsg,
         };
       }
@@ -1608,6 +1749,7 @@ export class TaskService {
           ...(truncated ? { text_truncated: true, full_text_length: rawText.length } : {}),
           ...(Array.isArray(task.receipt.artifacts) && task.receipt.artifacts.length ? { artifacts: task.receipt.artifacts } : {}),
           ...(Array.isArray(task.receipt.attachments) && task.receipt.attachments.length ? { attachments: task.receipt.attachments } : {}),
+          ...(deliverables.length ? { deliverables } : {}),
           ...(hasData ? { data: task.receipt.data } : {}),
           ...(task.receipt.usage ? { usage: task.receipt.usage } : {}),
           ...(task.receipt.completed_by ? { completed_by: task.receipt.completed_by } : {}),
@@ -1635,6 +1777,15 @@ export class TaskService {
             ...(latestMsg.kind === "question" && latestMsg.data?.choices?.length
               ? { choices: latestMsg.data.choices }
               : {}),
+            ...(latestMsg.kind === "question" && latestMsg.data?.options?.length
+              ? { options: latestMsg.data.options }
+              : {}),
+            ...((latestMsg.kind === "question" || latestMsg.kind === "auth_request") && latestMsg.data?.action_summary
+              ? { action_summary: latestMsg.data.action_summary }
+              : {}),
+            ...((latestMsg.kind === "question" || latestMsg.kind === "auth_request") && latestMsg.data?.diff_preview
+              ? { diff_preview: latestMsg.data.diff_preview }
+              : {}),
             ...(latestMsg.kind === "auth_request"
               ? {
                   request_id: latestMsg.data?.request_id || "",
@@ -1660,6 +1811,8 @@ export class TaskService {
         model: task.model,
         thinking_level: task.thinking_level || "",
         state: task.state,
+        receipt_quality: receiptQuality,
+        deliverables,
         priority: task.priority,
         source: task.source,
         schedule_id: task.schedule_id,
@@ -1759,14 +1912,129 @@ export class TaskService {
 
   // ---- Thread 视角聚合 ----
 
-  listThreads({ limit = 60, agentId = null, visibleTo = null, includeTasks = true, state = null } = {}) {
+  listThreadsPage({
+    limit = 60,
+    agentId = null,
+    visibleTo = null,
+    includeTasks = true,
+    state = null,
+    cursor = null,
+    titleContains = "",
+  } = {}) {
     const stateFilter = String(state || "").trim();
-    const tasks = this.store.listTasks({
-      ...(agentId ? { to_agent_id: agentId } : {}),
-      ...(visibleTo ? { visible_to: visibleTo } : {}),
-      ...(stateFilter ? { state: stateFilter } : {}),
-      summaryOnly: !includeTasks,
-      limit: 500,
+    const titleNeedle = String(titleContains || "").trim().toLowerCase();
+    const decodedCursor = cursor ? decodeThreadCursor(cursor) : null;
+    const safeLimit = Math.min(Math.max(Number(limit || 60), 1), 300);
+
+    // 将游标与标题预过滤下推到 SQL，避免大库深分页漏线程或一次反序列化上万任务行。
+    const ctxClauses = [];
+    const ctxArgs = [];
+    if (agentId) {
+      ctxClauses.push("to_agent_id = ?");
+      ctxArgs.push(String(agentId));
+    }
+    if (visibleTo) {
+      ctxClauses.push("(to_agent_id = ? OR from_node = ?)");
+      ctxArgs.push(String(visibleTo), String(visibleTo));
+    }
+    if (stateFilter) {
+      ctxClauses.push("state = ?");
+      ctxArgs.push(stateFilter);
+    }
+    if (titleNeedle) {
+      const titlePat = `%${escapeSqlLike(titleNeedle)}%`;
+      ctxClauses.push(
+        "EXISTS (SELECT 1 FROM tasks t0 WHERE t0.context_id = tasks.context_id AND (t0.title LIKE ? ESCAPE '\\' OR t0.context_id LIKE ? ESCAPE '\\'))"
+      );
+      ctxArgs.push(titlePat, titlePat);
+    }
+    const ctxWhere = ctxClauses.length ? `WHERE ${ctxClauses.join(" AND ")}` : "";
+    const havingClause = decodedCursor
+      ? "HAVING (MAX(updated_at) < ? OR (MAX(updated_at) = ? AND context_id < ?))"
+      : "";
+    const havingArgs = decodedCursor ? [decodedCursor.u, decodedCursor.u, decodedCursor.c] : [];
+    const ctxLimit = titleNeedle ? Math.min(Math.max(safeLimit * 4, 200), 600) : safeLimit + 1;
+    const ctxRows = this.store.db.prepare(`
+      SELECT context_id, MAX(updated_at) AS max_u
+      FROM tasks
+      ${ctxWhere}
+      GROUP BY context_id
+      ${havingClause}
+      ORDER BY max_u DESC, context_id DESC
+      LIMIT ?
+    `).all(...ctxArgs, ...havingArgs, ctxLimit);
+
+    if (!ctxRows.length) {
+      return { threads: [], next_cursor: null };
+    }
+
+    const candidateCtxIds = ctxRows.map((r) => String(r.context_id));
+    const ctxPlaceholders = candidateCtxIds.map(() => "?").join(",");
+    const taskClauses = [`context_id IN (${ctxPlaceholders})`];
+    const taskArgs = [...candidateCtxIds];
+    if (agentId) {
+      taskClauses.push("to_agent_id = ?");
+      taskArgs.push(String(agentId));
+    }
+    if (visibleTo) {
+      taskClauses.push("(to_agent_id = ? OR from_node = ?)");
+      taskArgs.push(String(visibleTo), String(visibleTo));
+    }
+    if (stateFilter) {
+      taskClauses.push("state = ?");
+      taskArgs.push(stateFilter);
+    }
+    const summaryCols = !includeTasks
+      ? `id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, model, thinking_level, state, priority, source, schedule_id,
+         CASE WHEN attachments_json IS NOT NULL AND json_valid(attachments_json) AND json_type(attachments_json) = 'array' THEN json_array_length(attachments_json) ELSE 0 END AS input_attachment_count,
+         CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
+         (receipt_json IS NOT NULL) AS has_receipt,
+         CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
+         error_message, retry_count, max_retries, timeout_sec, claimed_by, claimed_at, lease_until, leader_notified,
+         created_at, updated_at, completed_at, resolved_at, changed_seq`
+      : "*";
+    const taskRows = this.store.db.prepare(
+      `SELECT ${summaryCols} FROM tasks WHERE ${taskClauses.join(" AND ")} ORDER BY updated_at DESC, created_at DESC`
+    ).all(...taskArgs);
+
+    const tasks = taskRows.map((r) => {
+      if (!includeTasks) {
+        const hasReceipt = Boolean(r.has_receipt);
+        const inputAttCount = Number(r.input_attachment_count || 0);
+        const receiptAttCount = Number(r.receipt_attachment_count || 0);
+        return {
+          id: r.id,
+          context_id: r.context_id,
+          parent_task_id: r.parent_task_id ?? null,
+          run_id: r.run_id ?? null,
+          step_index: r.step_index === null || r.step_index === undefined ? null : Number(r.step_index),
+          from_node: r.from_node,
+          to_agent_id: r.to_agent_id,
+          title: r.title || "",
+          model: r.model || "",
+          thinking_level: r.thinking_level || "",
+          state: r.state,
+          priority: Number(r.priority ?? 5),
+          source: r.source || "direct",
+          schedule_id: r.schedule_id ?? null,
+          attachment_count: inputAttCount + receiptAttCount,
+          receipt: hasReceipt ? { summary: String(r.receipt_summary || "") } : null,
+          error_message: r.error_message ?? null,
+          retry_count: Number(r.retry_count ?? 0),
+          max_retries: Number(r.max_retries ?? 2),
+          timeout_sec: Number(r.timeout_sec ?? 600),
+          claimed_by: r.claimed_by ?? null,
+          claimed_at: r.claimed_at ?? null,
+          lease_until: r.lease_until ?? null,
+          leader_notified: Boolean(r.leader_notified),
+          created_at: r.created_at,
+          updated_at: r.updated_at,
+          completed_at: r.completed_at ?? null,
+          resolved_at: r.resolved_at ?? null,
+          changed_seq: Number(r.changed_seq ?? 0),
+        };
+      }
+      return serializeTask(r);
     });
 
     const groups = new Map();
@@ -1838,8 +2106,8 @@ export class TaskService {
           `SELECT fl.task_id, fl.context_id, fl.file_id
            FROM file_links fl
            JOIN files f ON f.id = fl.file_id
-           WHERE (f.expires_at IS NULL OR f.expires_at > ?)`
-        ).all(now);
+           WHERE fl.context_id IN (${ctxPlaceholders}) AND (f.expires_at IS NULL OR f.expires_at > ?)`
+        ).all(...candidateCtxIds, now);
         for (const row of linkRows) {
           if (!visibleTaskIds.has(row.task_id)) continue;
           const g = groups.get(row.context_id);
@@ -1847,8 +2115,8 @@ export class TaskService {
         }
       }
       const answerRows = this.store.db.prepare(
-        "SELECT task_id, context_id, attachments_json FROM messages WHERE kind = 'answer' AND attachments_json != '[]'"
-      ).all();
+        `SELECT task_id, context_id, attachments_json FROM messages WHERE context_id IN (${ctxPlaceholders}) AND kind = 'answer' AND attachments_json != '[]'`
+      ).all(...candidateCtxIds);
       for (const row of answerRows) {
         if (!visibleTaskIds.has(row.task_id)) continue;
         const g = groups.get(row.context_id);
@@ -1863,15 +2131,15 @@ export class TaskService {
       }
     }
 
-    // visibleTo / state 先滤掉了部分任务。线程级 from_node 仍取该 context 最早一条，
+    // visibleTo / state 先滤掉了部分任务。线程级 from_node 与 title 仍取该 context 最早一条，
     // 不能取过滤后子集的最早一条，否则接力进别人线程后 scope=mine 会把发起人算成自己。
     if ((visibleTo || stateFilter) && groups.size > 0) {
       const ids = [...groups.keys()];
       const placeholders = ids.map(() => "?").join(",");
       const originRows = this.store.db.prepare(`
-        SELECT context_id, from_node
+        SELECT context_id, from_node, title
         FROM (
-          SELECT context_id, from_node,
+          SELECT context_id, from_node, title,
                  ROW_NUMBER() OVER (PARTITION BY context_id ORDER BY created_at ASC, id ASC) AS rn
           FROM tasks
           WHERE context_id IN (${placeholders})
@@ -1880,7 +2148,10 @@ export class TaskService {
       `).all(...ids);
       for (const row of originRows) {
         const g = groups.get(row.context_id);
-        if (g) g.from_node = row.from_node || "";
+        if (g) {
+          g.from_node = row.from_node || "";
+          if (row.title) g.title = row.title;
+        }
       }
     }
 
@@ -1902,7 +2173,7 @@ export class TaskService {
       }
     }
 
-    const list = [...groups.values()]
+    let list = [...groups.values()]
       .map((g) => {
         const attachment_count = g._attKeys.size > 0 ? g._attKeys.size : g._fallbackAttCount;
         delete g._attKeys;
@@ -1910,15 +2181,206 @@ export class TaskService {
         const workflow = wfByCtx.get(g.context_id) || null;
         return { ...g, attachment_count, ...(workflow ? { workflow } : {}) };
       })
-      .sort((a, b) => b.updated_at - a.updated_at);
-    return list.slice(0, Math.min(Math.max(Number(limit || 60), 1), 300));
+      .sort((a, b) => {
+        const diff = Number(b.updated_at || 0) - Number(a.updated_at || 0);
+        if (diff !== 0) return diff;
+        return a.context_id < b.context_id ? 1 : a.context_id > b.context_id ? -1 : 0;
+      });
+
+    if (titleNeedle) {
+      list = list.filter((g) => String(g.title || g.context_id || "").toLowerCase().includes(titleNeedle));
+    }
+    if (decodedCursor) {
+      list = list.filter((g) => {
+        const u = Number(g.updated_at || 0);
+        if (u < decodedCursor.u) return true;
+        if (u === decodedCursor.u && g.context_id < decodedCursor.c) return true;
+        return false;
+      });
+    }
+
+    const pageItems = list.slice(0, safeLimit);
+    const hasMore = list.length > safeLimit;
+    const last = pageItems[pageItems.length - 1] || null;
+    const next_cursor = hasMore && last
+      ? encodeThreadCursor({ u: last.updated_at, c: last.context_id })
+      : null;
+
+    return { threads: pageItems, next_cursor };
+  }
+
+  listThreads(opts = {}) {
+    return this.listThreadsPage(opts).threads;
+  }
+
+  // 全库协作线程检索：只读且不推进水位；按线程标题 > 任务标题 > 指令/回执/消息正文排序。
+  searchThreads({ query = "", visibleTo = null, actorId = "owner", limit = 20 } = {}) {
+    const q = String(query || "").trim();
+    if (!q) {
+      throw makeError("缺少检索关键词 query", 400, "missing_query");
+    }
+    if (q.length > 200) {
+      throw makeError("检索关键词 query 长度不能超过 200 字符", 400, "query_too_long");
+    }
+    const qLower = q.toLowerCase();
+    const likePat = `%${escapeSqlLike(q)}%`;
+    const safeLimit = Math.min(Math.max(Number(limit || 20), 1), 50);
+
+    const taskVisClause = visibleTo ? "AND (to_agent_id = ? OR from_node = ?)" : "";
+    const visArgs = visibleTo ? [String(visibleTo), String(visibleTo)] : [];
+    const matchedTaskCtxRows = this.store.db.prepare(`
+      SELECT context_id, MAX(updated_at) AS max_u
+      FROM tasks
+      WHERE (
+        title LIKE ? ESCAPE '\\'
+        OR input_text LIKE ? ESCAPE '\\'
+        OR receipt_json LIKE ? ESCAPE '\\'
+        OR error_message LIKE ? ESCAPE '\\'
+        OR context_id LIKE ? ESCAPE '\\'
+      )
+      ${taskVisClause}
+      GROUP BY context_id
+      ORDER BY max_u DESC
+      LIMIT 150
+    `).all(likePat, likePat, likePat, likePat, likePat, ...visArgs);
+
+    const msgVisClause = visibleTo
+      ? "AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = messages.task_id AND (t.to_agent_id = ? OR t.from_node = ?))"
+      : "";
+    const matchedMsgCtxRows = this.store.db.prepare(`
+      SELECT context_id, MAX(created_at) AS max_u
+      FROM messages
+      WHERE body LIKE ? ESCAPE '\\'
+      ${msgVisClause}
+      GROUP BY context_id
+      ORDER BY max_u DESC
+      LIMIT 150
+    `).all(likePat, ...visArgs);
+
+    const ctxList = [
+      ...new Set([
+        ...matchedTaskCtxRows.map((r) => String(r.context_id)),
+        ...matchedMsgCtxRows.map((r) => String(r.context_id)),
+      ]),
+    ].slice(0, 200);
+    if (!ctxList.length) return [];
+
+    // 批量查命中消息正文，消除循环内逐任务 listMessages 的 N+1 查询。
+    const ctxPlaceholders = ctxList.map(() => "?").join(",");
+    const matchedMsgsByTask = new Map();
+    const hitMsgRows = this.store.db.prepare(`
+      SELECT task_id, body
+      FROM messages
+      WHERE context_id IN (${ctxPlaceholders}) AND body LIKE ? ESCAPE '\\'
+      ORDER BY created_at ASC
+    `).all(...ctxList, likePat);
+    for (const row of hitMsgRows) {
+      const tid = String(row.task_id || "");
+      if (tid && !matchedMsgsByTask.has(tid)) {
+        matchedMsgsByTask.set(tid, String(row.body || ""));
+      }
+    }
+
+    const results = [];
+    for (const ctxId of ctxList) {
+      const allTasks = this.store.listTasks({ context_id: ctxId, order: "asc", limit: 1000 });
+      if (!allTasks.length) continue;
+      const readableTasks = visibleTo
+        ? allTasks.filter((t) => t.to_agent_id === visibleTo || t.from_node === visibleTo)
+        : allTasks;
+      if (!readableTasks.length) continue;
+
+      // scope=mine 时仅从调用方可见任务取标题与发起人，避免泄露无权查看的首条任务标题。
+      const anchorTask = visibleTo ? readableTasks[0] : allTasks[0];
+      const threadTitle = anchorTask.title || anchorTask.input_text.slice(0, 80) || ctxId;
+      const threadFromNode = anchorTask.from_node || "";
+      const agents = [...new Set(readableTasks.map((t) => t.to_agent_id))];
+      const updatedAt = readableTasks.reduce((m, t) => Math.max(m, Number(t.updated_at || 0)), 0);
+      const mine = threadFromNode === actorId;
+      const states = {};
+      let pendingActionCount = 0;
+      let unresolvedFailedCount = 0;
+      for (const t of readableTasks) {
+        states[t.state] = (states[t.state] || 0) + 1;
+        if (t.state === "input-required" || t.state === "auth-required") pendingActionCount += 1;
+        if (FAILED_STATES.has(t.state) && !t.resolved_at) unresolvedFailedCount += 1;
+      }
+
+      let matchTier = 0;
+      let matchIn = "body";
+      let matchedTaskId = readableTasks[0].id;
+      let snippet = "";
+
+      if (threadTitle.toLowerCase().includes(qLower) || ctxId.toLowerCase().includes(qLower)) {
+        matchTier = 3;
+        matchIn = "title";
+        matchedTaskId = readableTasks[0].id;
+        snippet = buildSearchSnippet(threadTitle, qLower);
+      } else {
+        const taskTitleHit = readableTasks.find((t) => String(t.title || "").toLowerCase().includes(qLower));
+        if (taskTitleHit) {
+          matchTier = 2;
+          matchIn = "task";
+          matchedTaskId = taskTitleHit.id;
+          snippet = buildSearchSnippet(taskTitleHit.title, qLower);
+        } else {
+          for (const t of readableTasks) {
+            const candidates = [
+              t.receipt?.text,
+              t.receipt?.summary,
+              t.input_text,
+              t.error_message,
+              matchedMsgsByTask.get(t.id),
+            ];
+            const foundText = candidates.find((c) => c && String(c).toLowerCase().includes(qLower));
+            if (foundText) {
+              matchTier = 1;
+              matchIn = "body";
+              matchedTaskId = t.id;
+              snippet = buildSearchSnippet(foundText, qLower);
+              break;
+            }
+          }
+        }
+      }
+
+      if (matchTier > 0) {
+        results.push({
+          context_id: ctxId,
+          title: threadTitle,
+          from_node: threadFromNode,
+          mine,
+          match_in: matchIn,
+          matched_task_id: matchedTaskId,
+          snippet,
+          updated_at: updatedAt,
+          task_count: readableTasks.length,
+          agents,
+          states,
+          pending_action_count: pendingActionCount,
+          unresolved_failed_count: unresolvedFailedCount,
+          _tier: matchTier,
+        });
+      }
+    }
+
+    results.sort((a, b) => {
+      if (b._tier !== a._tier) return b._tier - a._tier;
+      const uDiff = Number(b.updated_at || 0) - Number(a.updated_at || 0);
+      if (uDiff !== 0) return uDiff;
+      return a.context_id < b.context_id ? 1 : a.context_id > b.context_id ? -1 : 0;
+    });
+
+    return results.slice(0, safeLimit).map(({ _tier, ...item }) => item);
   }
 
   getThread(contextId) {
-    const tasks = this.store.listTasks({ context_id: contextId, order: "asc", limit: 200 });
+    const tasks = this.store.listTasks({ context_id: contextId, order: "asc", limit: 1000 });
     if (!tasks.length) return null;
     const enriched = tasks.map((t) => ({
       ...t,
+      receipt_quality: evaluateReceiptQuality(t),
+      deliverables: collectTaskDeliverables(t),
       messages: this.store.listMessages(t.id),
     }));
     const agents = [...new Set(enriched.map((t) => t.to_agent_id))];

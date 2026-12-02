@@ -113,7 +113,7 @@ function renderAll() {
   } else if (nextDrawerKey !== lastRenderedDrawerKey) {
     if (lastRenderedDrawerKey === "settings") resetSettingsCache();
     lastRenderedDrawerKey = nextDrawerKey;
-    if (store.showSettingsDrawer) renderSettingsDrawer(drawerRoot);
+    if (store.showSettingsDrawer) renderSettingsDrawer(drawerRoot, refreshState);
     else if (store.selectedScheduleKey) renderScheduleDrawer(drawerRoot, refreshState);
     else renderAgentDrawer(drawerRoot, refreshState);
   } else if (store.selectedScheduleKey && !store.showSettingsDrawer) {

@@ -18,6 +18,8 @@ const taskObject = objectOpen({
   id: { type: "string" },
   context_id: { type: "string" },
   state: { type: "string" },
+  receipt_quality: stringOrNull,
+  deliverables: { type: "array" },
 }, ["id", "context_id", "state"]);
 
 const taskOrNull = nullable(taskObject);
@@ -207,20 +209,61 @@ export const MCP_OUTPUT_SCHEMAS = {
     scope: { type: "string" },
     count: { type: "number" },
     threads: { type: "array", items: threadListItem },
+    next_cursor: stringOrNull,
   }, ["ok", "scope", "count", "threads"]),
 
   a2a_get_thread: objectOpen({
     ok: { type: "boolean" },
     thread: threadObject,
+    page: objectOpen({
+      total_tasks: { type: "number" },
+      returned_count: { type: "number" },
+      start_index: numberOrNull,
+      end_index: numberOrNull,
+      has_more_before: { type: "boolean" },
+      has_more_after: { type: "boolean" },
+    }, ["total_tasks", "returned_count", "has_more_before", "has_more_after"]),
+    item_chunk: objectOpen({
+      task_id: { type: "string" },
+      offset: { type: "number" },
+      next_offset: numberOrNull,
+      total_chars: { type: "number" },
+      truncated: { type: "boolean" },
+      text: { type: "string" },
+    }, ["task_id", "offset", "total_chars", "truncated", "text"]),
   }, ["ok", "thread"]),
+
+  a2a_search_threads: objectOpen({
+    ok: { type: "boolean" },
+    query: { type: "string" },
+    scope: { type: "string" },
+    count: { type: "number" },
+    results: {
+      type: "array",
+      items: objectOpen({
+        context_id: { type: "string" },
+        title: { type: "string" },
+        from_node: { type: "string" },
+        mine: { type: "boolean" },
+        match_in: { type: "string", enum: ["title", "task", "body"] },
+        matched_task_id: { type: "string" },
+        snippet: { type: "string" },
+        updated_at: { type: "number" },
+        task_count: { type: "number" },
+        agents: { type: "array", items: { type: "string" } },
+      }, ["context_id", "title", "from_node", "mine", "match_in", "matched_task_id", "snippet", "updated_at", "task_count", "agents"]),
+    },
+  }, ["ok", "query", "scope", "count", "results"]),
 
   a2a_get_task: objectOpen({
     ok: { type: "boolean" },
     from_node: { type: "string" },
     mine: { type: "boolean" },
     state: { type: "string" },
+    receipt_quality: stringOrNull,
     receipt_text: { type: "string" },
     attachments: { type: "array" },
+    deliverables: { type: "array" },
     workflow_run: nullable(objectOpen()),
     task: taskObject,
   }, ["ok", "from_node", "mine", "state", "receipt_text", "attachments", "task"]),
@@ -252,8 +295,10 @@ export const MCP_OUTPUT_SCHEMAS = {
         from_node: { type: "string" },
         mine: { type: "boolean" },
         state: { type: "string" },
+        receipt_quality: stringOrNull,
         receipt_text: { type: "string" },
         attachments: { type: "array" },
+        deliverables: { type: "array" },
         workflow_run: nullable(objectOpen({ id: { type: "string" } }, ["id"])),
         task: taskObject,
         approvals: { type: "array" },

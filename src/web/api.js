@@ -121,6 +121,12 @@ export const api = {
   },
 
   getThread: (contextId) => apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}`),
+  searchThreads: (q, opts = {}) => {
+    const qs = new URLSearchParams({ q: String(q || "") });
+    if (opts.scope) qs.set("scope", String(opts.scope));
+    if (opts.limit) qs.set("limit", String(opts.limit));
+    return apiFetch(`/api/v1/threads/search?${qs.toString()}`);
+  },
   deleteThread: (contextId) => apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}`, { method: "DELETE" }),
 
   playbooks: () => apiFetch("/api/v1/playbooks"),
@@ -195,6 +201,8 @@ export const api = {
   createController: (payload) => apiFetch("/api/v1/admin/controllers", { method: "POST", body: payload }),
   rotateController: (id) => apiFetch(`/api/v1/admin/controllers/${encodeURIComponent(id)}/rotate`, { method: "POST", body: {} }),
   revokeController: (id) => apiFetch(`/api/v1/admin/controllers/${encodeURIComponent(id)}/revoke`, { method: "POST", body: {} }),
+  convertLeaderToController: (id) =>
+    apiFetch(`/api/v1/admin/agents/${encodeURIComponent(id)}/convert-to-controller`, { method: "POST", body: {} }),
   saveSettings: (payload) => apiFetch("/api/v1/admin/settings", { method: "POST", body: payload }),
   testNotifier: () => apiFetch("/api/v1/admin/notifier-test", { method: "POST", body: {} }),
 };

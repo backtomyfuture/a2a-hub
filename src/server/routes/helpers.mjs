@@ -103,8 +103,14 @@ export function sendJson(res, status, data, extraHeaders = {}) {
   return true;
 }
 
-export function sendError(res, status, message, code = "error") {
-  sendJson(res, status, { ok: false, error: code, message });
+export function sendError(res, status, message, code = "error", extra = null) {
+  const payload = { ok: false, error: code, message };
+  if (extra && typeof extra === "object") {
+    if (Array.isArray(extra.available_models)) payload.available_models = extra.available_models;
+    if (extra.requested_model) payload.requested_model = extra.requested_model;
+    if (Array.isArray(extra.constraints)) payload.constraints = extra.constraints;
+  }
+  sendJson(res, status, payload);
   return true;
 }
 

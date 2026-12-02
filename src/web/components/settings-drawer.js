@@ -68,12 +68,29 @@ function renderMcpOutletSection(state) {
           <h4 style="margin:0 0 6px;font-size:13px">当前控制端</h4>
           ${
             sessions.length
-              ? `<ul class="stack-sm" style="list-style:none;padding:0;margin:0 0 12px">${sessions.map((sess) => `
+              ? `<ul class="stack-sm" style="list-style:none;padding:0;margin:0 0 12px">${sessions.map((sess) => {
+                  const clientInfoText = sess.client_label ? ` · ${sess.client_label}` : "";
+                  const transportText = sess.transport === "stdio" ? "本机 ah mcp" : "HTTP";
+                  return `
                   <li class="row-between" style="gap:8px">
-                    <span>${escapeHtml(sess.name || sess.controller_id)} · ${escapeHtml(sess.status || "刚刚在用")} · ${sess.transport === "stdio" ? "本机 ah mcp" : "HTTP"}</span>
+                    <span>${escapeHtml(sess.name || sess.controller_id)}${escapeHtml(clientInfoText)} (${escapeHtml(transportText)}) · ${escapeHtml(sess.status || "刚刚在用")}</span>
                     <span class="muted" style="font-size:12px">${escapeHtml(formatRelativeTime(sess.last_active_at))}</span>
-                  </li>`).join("")}</ul>`
+                  </li>`;
+                }).join("")}</ul>`
               : `<p class="muted" style="margin:0 0 12px;font-size:12px">现在没有已连接的控制端。连上后会出现在这里，断开或超过 3 分钟没有请求就会消失，不会显示成「离线助手」。</p>`
+          }
+          ${
+            (loadedControllers?.convertible_leaders || []).length
+              ? `<div class="card stack-sm" style="padding:10px;background:var(--surface);margin-bottom:12px;border-style:dashed">
+                  <div style="font-weight:600;font-size:12px">发现可迁移的旧总管账号</div>
+                  <p class="muted" style="margin:0;font-size:12px">以下总管（Leader）原本建在助手列表里，关掉窗口后会显示成离线助手。转为控制出口凭证后，会保留原有任务历史与已读水位，并从离线助手告警中移除。</p>
+                  <ul class="stack-sm" style="list-style:none;padding:0;margin:0">${loadedControllers.convertible_leaders.map((ag) => `
+                    <li class="row-between" style="gap:8px;padding-top:4px">
+                      <span class="truncate">${escapeHtml(ag.name || ag.id)} <span class="muted mono" style="font-size:11px">(${escapeHtml(ag.id)})</span></span>
+                      <button type="button" class="btn btn-secondary btn-sm" data-convert-leader="${escapeHtml(ag.id)}" data-convert-leader-name="${escapeHtml(ag.name || ag.id)}">转为控制出口凭证</button>
+                    </li>`).join("")}</ul>
+                </div>`
+              : ""
           }
           <h4 style="margin:0 0 6px;font-size:13px">已签发凭证</h4>
           ${
@@ -104,7 +121,7 @@ function renderMcpOutletSection(state) {
   `;
 }
 
-export function renderSettingsDrawer(root) {
+export function renderSettingsDrawer(root, refreshFn = null) {
   if (!store.showSettingsDrawer) {
     return;
   }
@@ -115,7 +132,7 @@ export function renderSettingsDrawer(root) {
     loadingSettings = true;
     void Promise.all([
       api.getSettings().catch(() => ({ hub_url: s.hub_url, public_key: s.public_key, notifier: {} })),
-      api.listControllers().catch(() => ({ credentials: [], sessions: [], mcp_url: "" })),
+      api.listControllers().catch(() => ({ credentials: [], sessions: [], mcp_url: "", convertible_leaders: [] })),
     ])
       .then(([settingsRes, controllersRes]) => {
         loadedSettings = settingsRes;
@@ -123,7 +140,7 @@ export function renderSettingsDrawer(root) {
       })
       .finally(() => {
         loadingSettings = false;
-        if (store.showSettingsDrawer) renderSettingsDrawer(root);
+        if (store.showSettingsDrawer) renderSettingsDrawer(root, refreshFn);
       });
   }
 
@@ -350,7 +367,7 @@ export function renderSettingsDrawer(root) {
 
   const refreshControllers = async () => {
     loadedControllers = await api.listControllers();
-    renderSettingsDrawer(root);
+    renderSettingsDrawer(root, refreshFn);
   };
 
   root.querySelector("#btn-copy-mcp-url")?.addEventListener("click", () => {
@@ -400,6 +417,24 @@ export function renderSettingsDrawer(root) {
         await api.revokeController(id);
         if (latestIssued?.controller?.id === id) latestIssued = null;
         showToast("已撤销该控制端凭证");
+        await refreshControllers();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+  root.querySelectorAll("[data-convert-leader]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-convert-leader");
+      const name = btn.getAttribute("data-convert-leader-name") || id;
+      if (!confirm(`确认将总管「${name} (${id})」转为控制出口凭证吗？原旧助手 Token 将停止使用，历史任务与已读水位会完整保留。`)) {
+        return;
+      }
+      try {
+        const res = await api.convertLeaderToController(id);
+        latestIssued = res;
+        showToast("已转为控制出口凭证，请立即复制新的 ah_ctl_ 凭证");
+        if (typeof refreshFn === "function") await refreshFn();
         await refreshControllers();
       } catch (err) {
         showToast(err.message, true);

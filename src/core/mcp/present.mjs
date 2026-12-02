@@ -1,4 +1,152 @@
-// 线程 / 任务 / 协作流的只读视图与脱敏。MCP 与 HTTP GET /api/v1/threads/:id 共用此唯一出口。
+// 线程 / 任务 / 协作流的只读视图、回执质量判定与交付物归一化。
+// MCP 与 HTTP GET /api/v1/threads/:id 共用此唯一出口。
+
+const ALLOWED_DELIVERABLE_TYPES = new Set(["pr", "doc", "link", "commit", "artifact"]);
+const SAFE_DELIVERABLE_URL_RE = /^(https?:\/\/[^\s<>"'`]+|hub:\/\/files\/[a-f0-9]{16,64}(?:\?[^#\s<>"'`]*)?)$/i;
+const HUB_FILE_DELIVERABLE_RE = /^hub:\/\/files\/([a-f0-9]{16,64})(?:\?[^#\s<>"'`]*)?$/i;
+const GITHUB_PR_RE = /^https?:\/\/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)(?:[/?#]|$)/i;
+const GITLAB_MR_RE = /^https?:\/\/[^/\s]+\/(.+?)\/-\/merge_requests\/(\d+)(?:[/?#]|$)/i;
+// 执行器自动写入的运行元数据键，不代表业务回执产出，避免 CLI 空输出被误判为有效回执。
+const RECEIPT_META_DATA_KEYS = new Set([
+  "worker_key",
+  "session_id",
+  "requested_model",
+  "actual_model",
+  "thinking_level",
+  "effective_thinking",
+]);
+
+function hasMeaningfulReceiptData(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  for (const [k, v] of Object.entries(data)) {
+    if (RECEIPT_META_DATA_KEYS.has(k)) continue;
+    if (v === undefined || v === null) continue;
+    if (typeof v === "string" && !v.trim()) continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    if (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0) continue;
+    return true;
+  }
+  return false;
+}
+
+function makePresentError(message, statusCode = 400, code = "bad_request") {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  err.code = code;
+  return err;
+}
+
+export function normalizeDeliverables(rawList, { strict = false } = {}) {
+  const items = Array.isArray(rawList) ? rawList : [];
+  if (!items.length) return [];
+  const byUrl = new Map();
+
+  for (const raw of items) {
+    if (!raw) continue;
+    const obj = typeof raw === "string" ? { url: raw } : (typeof raw === "object" ? raw : null);
+    if (!obj) continue;
+    const url = String(obj.url || obj.uri || "").trim();
+    if (!url || !SAFE_DELIVERABLE_URL_RE.test(url)) {
+      if (strict) {
+        throw makePresentError(
+          `非法交付物链接（仅允许 http://、https:// 或 hub://files/）: ${url.slice(0, 80)}`,
+          400,
+          "invalid_deliverable_url"
+        );
+      }
+      continue;
+    }
+
+    let inferredRepo = "";
+    let inferredNumber;
+    const ghMatch = GITHUB_PR_RE.exec(url);
+    const glMatch = ghMatch ? null : GITLAB_MR_RE.exec(url);
+    if (ghMatch) {
+      inferredRepo = ghMatch[1];
+      inferredNumber = Number(ghMatch[2]);
+    } else if (glMatch) {
+      inferredRepo = glMatch[1];
+      inferredNumber = Number(glMatch[2]);
+    }
+
+    const isHubFile = HUB_FILE_DELIVERABLE_RE.test(url);
+    const rawType = String(obj.type || "").trim().toLowerCase();
+    const type = isHubFile
+      ? "artifact"
+      : ALLOWED_DELIVERABLE_TYPES.has(rawType)
+        ? rawType
+        : (inferredNumber !== undefined ? "pr" : "link");
+    const title = obj.title !== undefined && obj.title !== null ? String(obj.title).trim().slice(0, 200) : "";
+    const repo = obj.repo !== undefined && obj.repo !== null ? String(obj.repo).trim().slice(0, 160) : inferredRepo;
+    const rawNum = obj.number !== undefined && obj.number !== null && obj.number !== "" ? Number(obj.number) : inferredNumber;
+    const number = Number.isFinite(rawNum) && rawNum > 0 ? Math.trunc(rawNum) : undefined;
+    const state = obj.state !== undefined && obj.state !== null ? String(obj.state).trim().slice(0, 40) : "";
+
+    const entry = {
+      type,
+      url,
+      ...(title ? { title } : {}),
+      ...(repo ? { repo } : {}),
+      ...(number !== undefined ? { number } : {}),
+      ...(state ? { state } : {}),
+    };
+    byUrl.set(url, entry);
+    if (byUrl.size >= 20) break;
+  }
+
+  return [...byUrl.values()];
+}
+
+export function collectTaskDeliverables(task) {
+  const fromReceipt = Array.isArray(task?.receipt?.deliverables) ? task.receipt.deliverables : [];
+  const fromTask = Array.isArray(task?.deliverables) ? task.deliverables : [];
+  if (!fromReceipt.length && !fromTask.length) return [];
+  return normalizeDeliverables([...fromReceipt, ...fromTask], { strict: false });
+}
+
+// 统一评估已完成任务的回执质量，避免空壳回执混过并行对账与自动汇总。
+export function evaluateReceiptQuality(task) {
+  if (!task || task.state !== "completed") return null;
+  const receipt = task.receipt || {};
+  const summary = String(receipt.summary || "").trim();
+  const text = String(receipt.text || "").trim();
+  const hasAttachments = Array.isArray(receipt.attachments) && receipt.attachments.length > 0;
+  const hasDeliverables = collectTaskDeliverables(task).length > 0;
+  const hasData = hasMeaningfulReceiptData(receipt.data);
+  if (!summary && !text && !hasAttachments && !hasDeliverables && !hasData) return "empty";
+  if (summary && !text && !hasAttachments && !hasDeliverables && !hasData) return "summary_only";
+  return "verified";
+}
+
+export function normalizeStructuredConfirmFields(input = {}) {
+  const actionSummary = String(input.action_summary ?? input.actionSummary ?? "").trim().slice(0, 300);
+  const diffPreview = String(input.diff_preview ?? input.diffPreview ?? "").slice(0, 4000);
+  const rawOptions = Array.isArray(input.options) ? input.options : [];
+  const options = [];
+  for (const item of rawOptions) {
+    if (options.length >= 6) break;
+    if (typeof item === "string") {
+      const label = item.trim().slice(0, 120);
+      if (!label) continue;
+      options.push({ label, value: label });
+    } else if (item && typeof item === "object") {
+      const label = String(item.label || item.value || "").trim().slice(0, 120);
+      if (!label) continue;
+      const value = String(item.value ?? item.label ?? "").trim().slice(0, 300) || label;
+      const description = item.description ? String(item.description).trim().slice(0, 300) : "";
+      options.push({
+        label,
+        value,
+        ...(description ? { description } : {}),
+      });
+    }
+  }
+  return {
+    ...(actionSummary ? { action_summary: actionSummary } : {}),
+    ...(diffPreview.trim() ? { diff_preview: diffPreview } : {}),
+    ...(options.length ? { options } : {}),
+  };
+}
 
 export function readerActorId(ctx) {
   if (ctx.actorKind === "agent") return String(ctx.agentId || "");
@@ -9,7 +157,13 @@ export function readerActorId(ctx) {
 export function tagTaskMine(task, actorId) {
   if (!task || typeof task !== "object") return task;
   const fromNode = task.from_node || "";
-  return { ...task, from_node: fromNode, mine: fromNode === actorId };
+  return {
+    ...task,
+    from_node: fromNode,
+    mine: fromNode === actorId,
+    receipt_quality: evaluateReceiptQuality(task),
+    deliverables: collectTaskDeliverables(task),
+  };
 }
 
 export function annotateThreadView(thread, actorId, { includeMessages = true, actor = null } = {}) {

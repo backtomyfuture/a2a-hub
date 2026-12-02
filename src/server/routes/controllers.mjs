@@ -39,11 +39,22 @@ export async function handleControllerRoutes(ctx) {
       ...session,
       name: session.name || store.resolveActorName(session.controller_id),
     }));
+    const convertibleLeaders = store.listAgents()
+      .filter((a) => a.kind !== "device-worker" && a.role === "leader")
+      .map((a) => ({
+        id: a.id,
+        name: a.name,
+        platform: a.platform,
+        enabled: Boolean(a.enabled),
+        last_seen_at: a.last_seen_at ?? null,
+        has_token: Boolean(a.has_token),
+      }));
     return sendJson(res, 200, {
       ok: true,
       mcp_url: `${String(ctx.getHubUrl() || "").replace(/\/+$/, "")}/api/v1/mcp`,
       credentials,
       sessions: namedSessions,
+      convertible_leaders: convertibleLeaders,
     });
   }
 
@@ -97,6 +108,23 @@ export async function handleControllerRoutes(ctx) {
     ctx.oauthService?.clearGraceCacheForActor?.("controller", id);
     controllerPresence?.endAll?.(id);
     return sendJson(res, 200, { ok: true, controller: revoked });
+  }
+
+  m = /^\/api\/v1\/admin\/agents\/([^/]+)\/convert-to-controller$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (!requireOwner(res, actor)) return true;
+    const id = decodeURIComponent(m[1]);
+    const converted = store.convertLeaderAgentToController(id);
+    // 清理旧 agent 宽限缓存失败不得吞掉刚签发的一次性 ah_ctl_ 凭证。
+    try {
+      ctx.oauthService?.clearGraceCacheForActor?.("agent", id);
+    } catch {}
+    return sendJson(res, 200, {
+      ok: true,
+      controller: converted.controller,
+      token: converted.token,
+      mcp_onboarding: mcpOnboardingFor(ctx, converted.controller, converted.token),
+    });
   }
 
   return false;

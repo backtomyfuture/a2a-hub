@@ -35,8 +35,52 @@ const TOOL_REGISTER = {
       },
       models: {
         type: "array",
+        items: {
+          oneOf: [
+            { type: "string" },
+            {
+              type: "object",
+              properties: {
+                id: { type: "string" },
+                label: { type: "string" },
+                options: { type: "object" },
+                defaults: { type: "object" },
+              },
+            },
+          ],
+        },
+        description: "可选：当前 Agent 支持的模型名称列表或结构化模型目录 [{ id, label?, options?, defaults? }]",
+      },
+      model_catalog: {
+        type: "array",
+        items: { type: "object" },
+        description: "可选：结构化模型目录 [{ id, label?, options?, defaults? }]，上报后将开启派前模型校验",
+      },
+      capabilities_reported: {
+        type: "boolean",
+        description: "可选：是否已显式上报能力目录（传 true 且模型目录非空时开启派前防错）",
+      },
+      runtime_modes: {
+        type: "array",
         items: { type: "string" },
-        description: "可选：当前 Agent 支持的模型名称列表",
+        description: "可选：支持的运行模式列表",
+      },
+      constraints: {
+        type: "array",
+        items: {
+          oneOf: [
+            { type: "string" },
+            {
+              type: "object",
+              properties: {
+                code: { type: "string" },
+                message: { type: "string" },
+                severity: { type: "string", enum: ["warning", "blocking"] },
+              },
+            },
+          ],
+        },
+        description: "可选：节点当前限制或约束说明（warning 提醒或 blocking 阻断派单）",
       },
       default_model: { type: "string", description: "默认模型名称（可选，留空跟随工具自身默认）" },
       default_thinking: {
@@ -195,13 +239,13 @@ const LEADER_TOOLS = [
   {
     name: "a2a_dispatch_task",
     description:
-      "向单个或多个目标 Agent 派发协作任务（支持并发扇出 to: ['agent1', 'agent2']，自动共享同一 context_id 多轮对话上下文）。支持 wait_sec 原地等待快速任务结果。",
+      "向单个或多个目标 Agent 派发协作任务并触发真实执行（支持并发扇出 to: ['agent1', 'agent2']，自动共享同一 context_id 多轮对话上下文；不可在 params 夹带执行控制键）。支持 wait_sec 原地等待快速任务结果。",
     annotations: {
       title: "派发协作任务",
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
-      openWorldHint: false,
+      openWorldHint: true,
     },
     inputSchema: {
       type: "object",
@@ -264,13 +308,13 @@ const LEADER_TOOLS = [
   {
     name: "a2a_start_workflow",
     description:
-      "按场景模板（playbook_id）或自定义多步骤清单发起多 Agent 横纵协作流程：支持某一步多节点并行、下一步自动带全量产出与附件接力，以及中间卡点等待机主确认。",
+      "按场景模板（playbook_id）或自定义多步骤清单向目标节点触发真实多步协作执行：支持某一步多节点并行、下一步自动带全量产出与附件接力，以及中间卡点等待机主确认。",
     annotations: {
       title: "发起场景协作流程",
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
-      openWorldHint: false,
+      openWorldHint: true,
     },
     inputSchema: {
       type: "object",
@@ -325,13 +369,13 @@ const LEADER_TOOLS = [
   {
     name: "a2a_relay_task",
     description:
-      "将一条已完成任务的结果正文与全部产出附件无缝接力交给下一位（或多位）Agent 继续处理；若选多位还可指定 summarize_by 自动汇总。",
+      "将一条已完成任务的结果正文与全部产出附件无缝接力交给下一位（或多位）Agent 触发真实执行；若选多位还可指定 summarize_by 自动汇总。",
     annotations: {
       title: "接力转交任务结果",
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
-      openWorldHint: false,
+      openWorldHint: true,
     },
     inputSchema: {
       type: "object",
@@ -444,6 +488,14 @@ const LEADER_TOOLS = [
           type: "string",
           description: "可选：按任务状态过滤，如 completed、input-required、auth-required",
         },
+        cursor: {
+          type: "string",
+          description: "可选：翻页游标（传入上一页返回的 next_cursor，稳定不重不漏翻页）",
+        },
+        title_contains: {
+          type: "string",
+          description: "可选：按线程标题大小写不敏感子串过滤",
+        },
       },
       additionalProperties: false,
     },
@@ -451,7 +503,7 @@ const LEADER_TOOLS = [
   {
     name: "a2a_get_thread",
     description:
-      "只读查看一条协作线程及其任务。Leader 可查看其他总管派出的线程。每条任务带 from_node 与 mine。不推进任何水位，也不能据此回复或取消他人任务。",
+      "只读查看一条协作线程及其任务（支持长线程 0-based 分页与超长正文分段续读）。Leader 可查看其他总管派出的线程。每条任务带 from_node 与 mine。不推进任何水位，也不能据此回复或取消他人任务。",
     annotations: {
       title: "只读查看协作线程",
       readOnlyHint: true,
@@ -467,8 +519,61 @@ const LEADER_TOOLS = [
           type: "boolean",
           description: "是否附带每条任务的消息历史，默认 true",
         },
+        after_index: {
+          type: "number",
+          description: "可选：非负整数，返回线程内 0-based 升序位置严格大于此索引的任务（向后翻页传上一页 page.end_index）",
+        },
+        before_index: {
+          type: "number",
+          description: "可选：非负整数，返回线程内 0-based 升序位置严格小于此索引的任务（向前翻页传 page.start_index）",
+        },
+        limit: {
+          type: "number",
+          description: "可选：单次返回任务数上限（1-200）",
+        },
+        max_chars_per_item: {
+          type: "number",
+          description: "可选：单条任务正文/消息截断字符数上限（如 2000）；超出时附加 text_truncated/next_text_offset/total_text_chars",
+        },
+        item_task_id: {
+          type: "string",
+          description: "可选：定向续读指定任务被截断的正文剩余部分（配合 text_offset 使用）",
+        },
+        text_offset: {
+          type: "number",
+          description: "可选：配合 item_task_id 使用的正文起始字符偏移量（非负整数，默认 0）",
+        },
       },
       required: ["context_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "a2a_search_threads",
+    description:
+      "按关键词检索协作线程（按标题优先、正文其次检索，不承诺穷尽，不推进水位）。支持 scope=all（默认）与 scope=mine。",
+    annotations: {
+      title: "只读检索协作线程",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "检索关键词（必填）" },
+        scope: {
+          type: "string",
+          enum: ["all", "mine"],
+          description: "all（默认）为 Leader 全局只读检索；mine 只检索当前身份参与的线程",
+        },
+        limit: {
+          type: "number",
+          description: "返回条数上限（1-50，默认 20）",
+        },
+      },
+      required: ["query"],
       additionalProperties: false,
     },
   },
@@ -520,11 +625,11 @@ const LEADER_TOOLS = [
   {
     name: "a2a_reply_task",
     description:
-      "当派发的子任务处于 input-required（追问待复）时补充回答使其恢复执行，或取消（cancel）未终结的子任务。",
+      "当派发的子任务处于 input-required（追问待复）时补充回答使其恢复执行，或执行 action='cancel' 不可逆终止未终结的子任务（仅发起方或机主可操作）。",
     annotations: {
       title: "回复追问或取消任务",
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: false,
       openWorldHint: false,
     },
@@ -708,13 +813,13 @@ const LEADER_TOOLS = [
   {
     name: "a2a_run_schedule_now",
     description:
-      "立即触发一次定时任务，产生真实任务或协作流，回执链路与定时触发一致。机主或总管可立即触发全部中台定时（省略 agent_id 时自动定位 Hub 定时，from_node 记为真实操作者）；严禁触发他人外部自管（driver=edge）定时（返回 403 edge_self_managed）。",
+      "立即触发一次定时任务，向目标节点产生真实任务或协作流，回执链路与定时触发一致。机主或总管可立即触发全部中台定时（省略 agent_id 时自动定位 Hub 定时，from_node 记为真实操作者）；严禁触发他人外部自管（driver=edge）定时（返回 403 edge_self_managed）。",
     annotations: {
       title: "立即运行定时任务",
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
-      openWorldHint: false,
+      openWorldHint: true,
     },
     inputSchema: {
       type: "object",
@@ -735,12 +840,12 @@ const WORKER_TOOLS = [
   {
     name: "a2a_poll_inbox",
     description:
-      "检查当前 Worker Agent 的待办收件箱（同时自动刷新在线心跳）。支持 wait_sec 长轮询挂起等待新任务，空闲等待不消耗 Token，有新任务时立即唤醒返回。",
+      "检查当前 Worker Agent 的待办收件箱（同时自动刷新在线心跳；传 auto_claim=true 时会认领首条待办）。支持 wait_sec 长轮询挂起等待新任务，空闲等待不消耗 Token，有新任务时立即唤醒返回。",
     annotations: {
       title: "检查待办收件箱",
-      readOnlyHint: true,
+      readOnlyHint: false,
       destructiveHint: false,
-      idempotentHint: true,
+      idempotentHint: false,
       openWorldHint: false,
     },
     inputSchema: {
@@ -791,7 +896,7 @@ const WORKER_TOOLS = [
   {
     name: "a2a_submit_receipt",
     description:
-      "提交任务执行结果或状态变更：完成交付（completed）、追问补充信息（input-required）、申请机主高危签名审批（auth-required）、报错（failed）或心跳续租（heartbeat）。",
+      "提交任务执行结果或状态变更：完成交付（completed，可附带 deliverables）、追问补充信息（input-required）、挂起并触发机主 Ed25519 签名审批（auth-required，仅机主可批）、报错（failed）或心跳续租（heartbeat）。",
     annotations: {
       title: "提交任务执行回执",
       readOnlyHint: false,
@@ -843,6 +948,51 @@ const WORKER_TOOLS = [
         lease_sec: {
           type: "number",
           description: "可选：心跳续租秒数（30-3660，status='heartbeat' 时可用；默认省略并自动对齐 max(300s, timeout_sec + 60s)）",
+        },
+        action_summary: {
+          type: "string",
+          description: "可选（input-required / auth-required）：一句话说明待确认动作与影响（限长 300）",
+        },
+        diff_preview: {
+          type: "string",
+          description: "可选（input-required / auth-required）：拟变更 diff 或命令预览（限长 4000）",
+        },
+        options: {
+          type: "array",
+          description: "可选（input-required）：最多 6 项快捷回复选项（字符串或 { label, value?, description? }）",
+          items: {
+            oneOf: [
+              { type: "string" },
+              {
+                type: "object",
+                properties: {
+                  label: { type: "string" },
+                  value: { type: "string" },
+                  description: { type: "string" },
+                },
+              },
+            ],
+          },
+        },
+        deliverables: {
+          type: "array",
+          description: "可选（status='completed'）：结构化交付物链接列表 [{ type: 'pr'|'doc'|'link'|'commit'|'artifact', url, title?, repo?, number?, state? }]（最多 20 项）",
+          items: {
+            oneOf: [
+              { type: "string" },
+              {
+                type: "object",
+                properties: {
+                  type: { type: "string", enum: ["pr", "doc", "link", "commit", "artifact"] },
+                  url: { type: "string" },
+                  title: { type: "string" },
+                  repo: { type: "string" },
+                  number: { type: "number" },
+                  state: { type: "string" },
+                },
+              },
+            ],
+          },
         },
         attachments: ATTACHMENT_SCHEMA_PROP,
       },

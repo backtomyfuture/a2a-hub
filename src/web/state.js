@@ -27,6 +27,7 @@ export const store = {
   threadSearch: "",
   threadPage: 1,
   threadTaskVisible: {},
+  pendingScrollTaskId: "",
   showAddModal: null, // null | 'agent' | 'device'
   showAddWorkerDeviceId: null,
   showDispatchModal: false,
