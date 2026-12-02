@@ -179,8 +179,8 @@ export function renderAddModal(root, refreshFn) {
       if (webhookSecretLabel) {
         webhookSecretLabel.textContent =
           tpl?.webhook_header === "Authorization"
-            ? "Webhook 密钥 / Bearer key（对方 routine key）"
-            : "HMAC 签名密钥（可选）";
+            ? "访问密钥（Key）"
+            : "安全签名密钥（可选）";
       }
     };
 
@@ -380,13 +380,13 @@ function renderAgentForm(templates, activeTpl) {
           </label>
         </div>
         <div id="agent-webhook-fields" class="${activeTpl.transport === "webhook" ? "" : "hidden"}" style="margin-top:10px">
-          <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px">
+          <div style="display:grid;grid-template-columns:1fr 1fr;align-items:end;gap:10px">
             <label class="field">
               <span>通知接收网址（Webhook URL，可先留空）</span>
               <input type="url" name="webhook_url" placeholder="${escapeHtml(activeTpl.webhook_url_placeholder || "https://...（可先留空，稍后在详情补填）")}" />
             </label>
             <label class="field">
-              <span id="agent-webhook-secret-label">${activeTpl.webhook_header === "Authorization" ? "对方密钥 / Bearer key" : "安全签名密钥（可选）"}</span>
+              <span id="agent-webhook-secret-label">${activeTpl.webhook_header === "Authorization" ? "访问密钥（Key）" : "安全签名密钥（可选）"}</span>
               <input type="text" name="webhook_secret" placeholder="${escapeHtml(activeTpl.webhook_key_placeholder || "secret")}" />
             </label>
           </div>
