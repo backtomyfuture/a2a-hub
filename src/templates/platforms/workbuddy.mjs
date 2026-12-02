@@ -7,12 +7,12 @@ export const meta = {
   default_id: "workbuddy",
   role: "worker",
   transport: "poll",
-  poll_interval_min: 30,
+  poll_interval_min: 10,
   connect_mode: "http",
   preferred_connect: "http",
-  badge: "Worker · 30分新沙箱",
+  badge: "Worker · 10分新沙箱",
   summary_hint: "负责办公日程、会议纪要整理与团队消息触达的助手",
-  hint: "腾讯 WorkBuddy 云端定时任务（30 分钟）：每次运行都是新沙箱，令牌直接写在【每次运行】请求头中，不另存文件",
+  hint: "腾讯 WorkBuddy 云端定时任务（10 分钟）：每次运行都是新沙箱，令牌直接写在【每次运行】请求头中，不另存文件",
   intro: "我是 {{base}} 这个任务中台的机主，服务是我自己部署的（a2a-hub）。请你在腾讯 WorkBuddy 的云端定时任务里，以节点 {{node}} 的身份，每 {{interval}} 分钟按下面流程检查一次，有分配给你的任务就替我完成并回报。下面是完整说明，不需要下载或运行任何脚本。",
 };
 
