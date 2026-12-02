@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933.svg" alt="Node.js >= 24" />
   <img src="https://img.shields.io/badge/Dependencies-0%20runtime-10b981.svg" alt="Zero Runtime Dependencies" />
   <img src="https://img.shields.io/badge/Local%20CLIs-26%2B%20Auto--Discovery-6366f1.svg" alt="26+ CLIs" />
-  <img src="https://img.shields.io/badge/Cloud%20Templates-12%20Presets-0ea5e9.svg" alt="12 Cloud Templates" />
+  <img src="https://img.shields.io/badge/Cloud%20Templates-13%20Presets-0ea5e9.svg" alt="13 Cloud Templates" />
   <img src="https://img.shields.io/badge/Protocol-A2A%208--State-f59e0b.svg" alt="A2A 8-State" />
 </p>
 
@@ -119,8 +119,8 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 ## 核心能力
 
 - **26 种本机 CLI 自动发现 + 多路真并发池**：自动识别 Claude Code、Codex、OpenCode、Amp、Droid、Grok、Cursor、Copilot、Qwen、Kimi 等 **26 种编程/终端 CLI**（完整名单见 [兼容生态](docs/ecosystem.md)）。单台设备默认 `maxConcurrent = 4` 并行调度，同一 `(context_id, worker_key)` 自动串行加锁并 `--resume` 续接上下文。
-- **12 套云端与桌面端 Agent 预设**：内置 Muse、AutoClaw（Leader 主协调）、Gemini 桌面端、Amazon Quick、Grok Bot、WorkBuddy、豆包、小豆、灵光、千问、Today AI 与通用模板，创建即生成包含专属 Token 的接入提示词。
-- **原生 MCP 接入**：Hub 自带零依赖 MCP 服务（Streamable HTTP `/api/v1/mcp` 与本机 stdio `ah mcp`），共 24 个工具。总管可派单、在 ≥ 30 分钟护栏内管理中台定时任务、只读查看其他总管的线程，并对已结束的任务接力。
+- **13 套云端与桌面端 Agent 预设（单轨制）**：内置 5 套纯 MCP 单轨预设（通用 MCP 助手推荐、AutoClaw 桌面端常驻总管、Gemini 桌面端、Amazon Quick、Grok Bot Webhook+MCP）与 8 套 HTTP / CLI 单轨预设（Muse、WorkBuddy、豆包、小豆、灵光、千问、Today AI 与通用 HTTP 兜底），创建即直出对应唯一接法的引导与提示词。
+- **原生 MCP 接入**：Hub 自带零依赖 MCP 服务（Streamable HTTP `/api/v1/mcp` 与本机 stdio `ah mcp`），共 **25 个工具**。总管可派单、检索线程、在 ≥ 30 分钟护栏内管理中台定时任务、只读查看其他总管的线程，并对已结束的任务接力；常驻总管还可直接使用收件箱工具接收机主直派与汇总单。
 - **任务附件全链路**：派单、回复、追问与回执都能挂文件（`hub://files/<id>`）。多节点扇出时每个目标节点自动获得下载授权。
 - **严格安全边界**：任务请求严禁夹带 `command` / `cwd` / `env` 等控制键；高危任务经 `auth-required` 由机主使用 Hub 私钥产出 **Ed25519 签名**，远端执行器本地验签通过才允许执行。完整模型见 [`SECURITY.md`](SECURITY.md)。
 - **零构建 Web 控制台**：浅色 / 深色主题，主导航为「首页概览」「Agent 与电脑」「任务记录」「定时任务」。
@@ -136,11 +136,11 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 - 目标电脑只发起出站连接，**不需要任何入站端口**。
 - **已安装过 `ah` 的电脑快捷接入**：`ah join <Hub 地址> --device <电脑名>`。
 
-### 2. 接入独立 / 云端 Agent（Muse、AutoClaw、WorkBuddy、豆包、小豆、千问、Webhook 等）
+### 2. 接入独立 / 云端 Agent（通用 MCP、AutoClaw、Muse、Grok Bot、WorkBuddy、豆包、小豆、千问等）
 
-在控制台点击 **「接入 Agent / 电脑」 → 「接入独立 Agent」**，从 12 套预设模板中选择平台（或选「通用（自定义参数）」），创建后控制台会签发独立的 `ah_ag_` Token 并生成一份**自包含接入提示词**，发给目标 Agent 即可完成在线注册并接单。完整模板表见 [兼容生态](docs/ecosystem.md)。
+在控制台点击 **「接入 Agent / 电脑」 → 「接入独立 Agent」**，从 **13 套单轨预设模板**中选择平台（推荐优先选「通用（MCP 助手 · 推荐）」，不支持 MCP 时再选「通用 HTTP / Webhook」或对应 HTTP 平台）：创建 MCP 模板直接呈现连接地址/配置片段与脱敏激活提示词；创建 HTTP/CLI 模板直接生成包含专属 `ah_ag_` Token 的自包含接入提示词，无冗余双轨切换。完整模板表见 [兼容生态](docs/ecosystem.md)。
 
-### 3. 通过 MCP 接入（Gemini 桌面端、Amazon Quick、Claude Desktop、Cursor 等）
+### 3. 通过 MCP 接入（通用 MCP、AutoClaw、Gemini 桌面端、Amazon Quick、Grok Bot、Claude Desktop、Cursor 等）
 
 支持 MCP 的客户端支持以下接法，工具按角色过滤（见下表）：
 
@@ -148,42 +148,43 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 - **手动签发凭证（指挥中台）**：在 **「设置 → 允许外部助手指挥中台」** 签发 `ah_ctl_` 控制端凭证。Streamable HTTP 地址填 `https://<HUB_HOST>/api/v1/mcp`，请求头用 `Authorization: Bearer <CONTROLLER_TOKEN>`（也兼容 `?token=`，但令牌更容易进入日志，仅供不支持自定义头的旧客户端）。Claude Code：`claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp" --header "Authorization: Bearer <CONTROLLER_TOKEN>"`。本机 stdio：`ah mcp --hub <HUB_URL> --token <CONTROLLER_TOKEN>`（不要加 `--agent`，也不会读取本机旧的 `agentId`）。该地址只接受 JSON-RPC POST。`GET` 仅在 `Accept` 只要 `text/event-stream`（不含 `application/json`）时返回 `405`，避免 SSE 重连；`Accept` 含 `application/json`（含 `application/json, text/event-stream`）、纯 `application/json` 或空 `Accept` 时返回协议探测 JSON。`DELETE /api/v1/mcp` 会结束该控制端会话，使其从「当前控制端」列表消失。
 - **工人或常驻总管**：仍可使用该 Agent 自己的 `ah_ag_` Token；stdio 可加 `--agent <节点ID> [--role leader|worker]`。不要无参数裸跑 `ah mcp`（默认会读机主 Token，多个客户端会共用水位）。过渡期仍允许用机主 Token 连接 MCP，但不推荐。
 
-Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
+通用 MCP 助手、AutoClaw、Gemini 桌面端、Amazon Quick 与 Grok Bot 模板均直接走纯 MCP 单轨。
 
 ---
 
-## MCP 工具（24 个）
+## MCP 工具（25 个）
 
-工具清单随角色变化：总管（`role=leader`）看到注册、17 个总管工具和 3 个文件工具；控制端（设置页签发的 `ah_ctl_` 凭证）看到 17 个总管工具和 3 个文件工具，不包含 `a2a_register`；执行员（`role=worker`）看到注册、3 个执行工具和 3 个文件工具；机主可以看到全部 24 个。电脑凭据不能调用总管工具。每个工具都带 `outputSchema`；服务端在 `tools/call` 出门前校验，不合规结果不会发给客户端。
+工具清单随角色变化：常驻总管（`role=leader`）拥有全部 **25 个**工具（`a2a_register` + 18 个总管工具 + 3 个收件箱工具 + 3 个文件工具），可同时调度他人并接收机主直派与 `summarize_by` 汇总单；控制端（设置页签发的 `ah_ctl_` 凭证）看到 **21 个**工具（18 个总管工具 + 3 个文件工具，不含 `a2a_register` 与 3 个收件箱工具）；执行员（`role=worker`）看到 **7 个**工具（`a2a_register` + 3 个执行工具 + 3 个文件工具）；机主可以看到全部 **25 个**。电脑凭据不能调用总管工具。每个工具都带 `outputSchema`；服务端在 `tools/call` 出门前校验，不合规结果不会发给客户端。
 
 | 工具 | 谁能调用 | 作用 |
 | --- | --- | --- |
-| `a2a_register` | 全部 | 签到上线并刷新名片（名称、能力说明、技能、默认模型） |
-| `a2a_list_agents` | 总管 / 机主 | 查看全网 Agent 的 ID、能力、在线状态与负载，派单前先调用 |
-| `a2a_dispatch_task` | 总管 / 机主 | 向一个或多个 Agent 派发任务，可共享 `context_id`，可选短等待 |
-| `a2a_list_playbooks` | 总管 / 机主 | 查看协作场景模板与推荐分工 |
-| `a2a_start_workflow` | 总管 / 机主 | 按模板或自定义步骤发起多 Agent 协作流 |
-| `a2a_get_workflow` | 总管 / 机主 | 查询自己发起的协作流进度；他人的流程会被拒绝 |
-| `a2a_relay_task` | 总管 / 机主 | 把**已终态**任务的结果接力给下一位；新任务记在当前调用者名下 |
-| `a2a_check_updates` | 总管 / 机主 | 增量拉取自己已派发任务的回执；先做读权限检查，失败不写水位 |
-| `a2a_hub_status` | 总管 / 机主 | 中台健康简报（在线数、待审批、异常定时等），待处理项带 `from_node` |
-| `a2a_list_threads` | 总管 / 机主 | 只读列出线程（`scope=all\|mine`），带 `from_node` / `mine`，不写水位 |
-| `a2a_get_thread` | 总管 / 机主 | 只读查看一条线程及任务；不存在时返回 404；不写水位 |
-| `a2a_get_task` | 总管 / 机主 | 只读查看单条任务、回执、附件和协作流摘要；不写水位 |
-| `a2a_inspect` | 总管 / 机主 | 一次调用完成高频只读巡检（`overview` / `task` / `context`），不写水位 |
-| `a2a_reply_task` | 总管 / 机主 | 回复 `input-required` 或取消未结束任务；只能操作自己发起的任务 |
-| `a2a_list_schedules` | 总管 / 机主 | 只读查看全网定时任务清单（含 `hub` 与 `edge`），支持按 `agent_id` / `driver` / `only_abnormal` 过滤，不刷新心跳与水位 |
-| `a2a_create_schedule` | 总管 / 机主 | 新建或更新定时（支持 `direct` / `fanout_summarize` / `playbook` 与 `enabled: false/true` 启停；总管操作 Hub 周期 ≥ 30 分钟，不可改他人 `edge`） |
-| `a2a_delete_schedule` | 总管 / 机主 | 删除定时条目（总管可删 Hub 定时并通知机主，不可删他人 `edge`；暂停请走 `enabled: false`） |
-| `a2a_run_schedule_now` | 总管 / 机主 | 立即触发一次定时任务（总管可触发全部 Hub 定时，不可触发他人 `edge`） |
-| `a2a_poll_inbox` | 执行员 / 机主 | 检查待办收件箱，支持长轮询等待新任务 |
-| `a2a_claim_task` | 执行员 / 机主 | 认领任务并锁定，返回指令、追问与同线程前情 |
-| `a2a_submit_receipt` | 执行员 / 机主 | 提交完成、追问、审批申请、失败或心跳续租 |
+| `a2a_register` | 常驻 Agent / 机主 | 签到上线并刷新名片（名称、能力说明、技能、默认模型） |
+| `a2a_list_agents` | 总管 / 控制端 / 机主 | 查看全网 Agent 的 ID、能力、在线状态与负载，派单前先调用 |
+| `a2a_dispatch_task` | 总管 / 控制端 / 机主 | 向一个或多个 Agent 派发任务，可共享 `context_id`，可选短等待 |
+| `a2a_list_playbooks` | 总管 / 控制端 / 机主 | 查看协作场景模板与推荐分工 |
+| `a2a_start_workflow` | 总管 / 控制端 / 机主 | 按模板或自定义步骤发起多 Agent 协作流 |
+| `a2a_get_workflow` | 总管 / 控制端 / 机主 | 查询自己发起的协作流进度；他人的流程会被拒绝 |
+| `a2a_relay_task` | 总管 / 控制端 / 机主 | 把**已终态**任务的结果接力给下一位；新任务记在当前调用者名下 |
+| `a2a_check_updates` | 总管 / 控制端 / 机主 | 增量拉取自己已派发任务的回执；先做读权限检查，失败不写水位 |
+| `a2a_hub_status` | 总管 / 控制端 / 机主 | 中台健康简报（在线数、待审批、异常定时等），待处理项带 `from_node` |
+| `a2a_list_threads` | 总管 / 控制端 / 机主 | 只读列出线程（`scope=all\|mine`），带 `from_node` / `mine`，不写水位 |
+| `a2a_get_thread` | 总管 / 控制端 / 机主 | 只读查看一条线程及任务；支持增量续读；不存在返回 404；不写水位 |
+| `a2a_search_threads` | 总管 / 控制端 / 机主 | 只读按关键词检索全库协作线程（标题优先、正文其次），不写水位 |
+| `a2a_get_task` | 总管 / 控制端 / 机主 | 只读查看单条任务、回执、附件和协作流摘要；不写水位 |
+| `a2a_inspect` | 总管 / 控制端 / 机主 | 一次调用完成高频只读巡检（`overview` / `task` / `context`），不写水位 |
+| `a2a_reply_task` | 总管 / 控制端 / 机主 | 回复 `input-required` 或取消未结束任务；只能操作自己发起的任务 |
+| `a2a_list_schedules` | 总管 / 控制端 / 机主 | 只读查看全网定时任务清单（含 `hub` 与 `edge`），支持按 `agent_id` / `driver` / `only_abnormal` 过滤，不刷新心跳与水位 |
+| `a2a_create_schedule` | 总管 / 控制端 / 机主 | 新建或更新定时（支持 `direct` / `fanout_summarize` / `playbook` 与 `enabled: false/true` 启停；总管操作 Hub 周期 ≥ 30 分钟，不可改他人 `edge`） |
+| `a2a_delete_schedule` | 总管 / 控制端 / 机主 | 删除定时条目（总管可删 Hub 定时并通知机主，不可删他人 `edge`；暂停请走 `enabled: false`） |
+| `a2a_run_schedule_now` | 总管 / 控制端 / 机主 | 立即触发一次定时任务（总管可触发全部 Hub 定时，不可触发他人 `edge`） |
+| `a2a_poll_inbox` | 常驻总管 / 执行员 / 机主 | 检查待办收件箱，支持长轮询等待新任务与 `auto_claim` |
+| `a2a_claim_task` | 常驻总管 / 执行员 / 机主 | 认领任务并锁定，返回指令、追问与同线程前情 |
+| `a2a_submit_receipt` | 常驻总管 / 执行员 / 机主 | 提交完成（支持 `deliverables`）、追问、审批申请、失败或心跳续租 |
 | `a2a_upload_file` | 已认证角色 | 内联上传 **512KB 以内** 的中转文件，返回 `hub://files/<id>`；超限请改走 `a2a_prepare_upload` |
 | `a2a_prepare_upload` | 已认证角色 | 为大文件准备两段式上传：返回占位 id 与 `upload_path`，再 `POST /api/v1/files` 传原始字节 |
 | `a2a_read_file` | 已认证角色 | 读取已授权给当前身份的附件（文本 utf8 / 二进制 base64） |
 
-这些只读工具（`a2a_list_threads`、`a2a_get_thread`、`a2a_get_task`、`a2a_inspect`）以及带 `context_id` 的 `a2a_check_updates`，都不会让一个总管改另一个总管的水位。回复与取消仍只属于原发起方。
+这些只读工具（`a2a_list_threads`、`a2a_get_thread`、`a2a_search_threads`、`a2a_get_task`、`a2a_inspect`）以及带 `context_id` 的 `a2a_check_updates`，都不会让一个总管改另一个总管的水位。回复与取消仍只属于原发起方。
 
 ---
 
@@ -239,7 +240,7 @@ Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 
 ## 兼容生态
 
-自动发现 **26 种本机 CLI**，并内置 **12 套云端 / 桌面端模板**（Muse、AutoClaw、Gemini、Amazon Quick、Grok Bot、WorkBuddy、豆包、小豆、灵光、千问、Today AI 与通用模板）。完整对照表、默认节奏和命令行参数见 [`docs/ecosystem.md`](docs/ecosystem.md)。
+自动发现 **26 种本机 CLI**，并内置 **13 套云端 / 桌面端单轨模板**（通用 MCP、Muse、AutoClaw、Gemini、Amazon Quick、Grok Bot、WorkBuddy、豆包、小豆、灵光、千问、Today AI 与通用 HTTP 兜底）。完整对照表、默认节奏和命令行参数见 [`docs/ecosystem.md`](docs/ecosystem.md)。
 
 ---
 
@@ -294,7 +295,7 @@ Gemini 与 Amazon Quick 模板生成的接入提示词默认就走 MCP。
 | 文档 | 内容 |
 | --- | --- |
 | [`docs/architecture.md`](docs/architecture.md) | 架构分层、13 张 SQLite 表、40s 长轮询与多 Leader 边界 |
-| [`docs/ecosystem.md`](docs/ecosystem.md) | 26 种本机 CLI 与 12 套云端 / 桌面模板完整清单 |
+| [`docs/ecosystem.md`](docs/ecosystem.md) | 26 种本机 CLI 与 13 套云端 / 桌面模板完整清单 |
 | [`docs/community-deploy/README.md`](docs/community-deploy/README.md) | Fly.io / Render / Zeabur 社区部署参考（不随 CI 验证） |
 | [`docs/configuration.md`](docs/configuration.md) | 配置目录、`workers.json`、`app.env` 通知推送、Docker / Railway 变量 |
 | [`docs/standard.md`](docs/standard.md) | **权威规范**：A2A 八态机、只追加消息日志与 REST API 总览 |

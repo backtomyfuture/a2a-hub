@@ -8,6 +8,7 @@ export const meta = {
   role: "worker",
   transport: "poll",
   poll_interval_min: 60,
+  connect_mode: "http",
   preferred_connect: "http",
   badge: "Worker · 60分定时",
   summary_hint: "擅长中文长文写作、资料总结与创意策划的云端 Agent",

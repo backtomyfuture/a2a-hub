@@ -6,7 +6,6 @@ import { bindAgentOnboardingEvents, getPreferredMcpTab, renderAgentOnboardingSec
 let modalTab = "agent";
 let selectedTemplateId = "generic";
 let selectedJoinPlatform = "unix";
-let selectedAgentConnectMode = "http";
 let selectedMcpConfigTab = "http_json";
 let createdResult = null;
 
@@ -14,7 +13,6 @@ export function resetAddModalState(defaultTab = "agent") {
   modalTab = defaultTab;
   selectedTemplateId = "generic";
   selectedJoinPlatform = "unix";
-  selectedAgentConnectMode = "http";
   selectedMcpConfigTab = "http_json";
   createdResult = null;
 }
@@ -22,27 +20,43 @@ export function resetAddModalState(defaultTab = "agent") {
 const FALLBACK_TEMPLATES = [
   {
     id: "generic",
-    name: "通用（自定义参数）",
+    name: "通用（MCP 助手 · 推荐）",
     default_name: "",
     default_id: "",
     role: "worker",
     transport: "poll",
     poll_interval_min: 5,
-    preferred_connect: "http",
-    badge: "自由配置",
+    connect_mode: "mcp",
+    preferred_connect: "mcp",
+    mcp_auth_style: "oauth",
+    badge: "MCP · 推荐",
     summary_hint: "",
   },
   {
     id: "muse",
-    name: "Muse（云端主协调）",
+    name: "Muse（临时云 VM）",
     default_name: "Muse",
     default_id: "muse",
     role: "leader",
     transport: "longpoll",
     poll_interval_min: 2,
+    connect_mode: "http",
     preferred_connect: "http",
-    badge: "Leader · 长连接",
+    badge: "Leader · VM 自愈保活",
     summary_hint: "云端主调度 Agent，负责拆解目标并编排本机与云端 Worker 协同完成",
+  },
+  {
+    id: "generic-http",
+    name: "通用 HTTP / Webhook（不支持 MCP 时用）",
+    default_name: "",
+    default_id: "",
+    role: "worker",
+    transport: "poll",
+    poll_interval_min: 5,
+    connect_mode: "http",
+    preferred_connect: "http",
+    badge: "HTTP · 兜底",
+    summary_hint: "",
   },
 ];
 
@@ -110,11 +124,10 @@ export function renderAddModal(root, refreshFn) {
       bindAgentOnboardingEvents(root, {
         promptText: createdResult.copyText,
         mcpOnboarding: createdResult.mcpOnboarding,
-        connectMode: selectedAgentConnectMode,
+        connectMode: createdResult.connectMode || "http",
         mcpTab: selectedMcpConfigTab,
         platform: createdResult.platform || "",
-        onChange: ({ connectMode, mcpTab }) => {
-          selectedAgentConnectMode = connectMode;
+        onChange: ({ mcpTab }) => {
           selectedMcpConfigTab = mcpTab;
           renderAddModal(root, refreshFn);
         },
@@ -122,8 +135,8 @@ export function renderAddModal(root, refreshFn) {
     }
     root.querySelector("#btn-copy-created")?.addEventListener("click", () => {
       const textToCopy =
-        createdResult.kind === "agent" && selectedAgentConnectMode === "mcp" && createdResult.mcpOnboarding
-          ? createdResult.mcpOnboarding.mcp_prompt
+        createdResult.kind === "agent" && createdResult.connectMode === "mcp" && createdResult.mcpOnboarding
+          ? (createdResult.mcpOnboarding.mcp_prompt || createdResult.copyText)
           : createdResult.copyText;
       copyText(textToCopy, "已复制到剪贴板");
     });
@@ -156,8 +169,9 @@ export function renderAddModal(root, refreshFn) {
       const isWh = transportSelect?.value === "webhook";
       if (webhookBox) webhookBox.classList.toggle("hidden", !isWh);
       if (webhookUrlInput) {
-        webhookUrlInput.required = isWh;
-        webhookUrlInput.placeholder = tpl?.webhook_url_placeholder || "https://...";
+        // 允许先留空创建拿提示词（例如 Grok Bot 需先用提示词建 routine 再回填 POST to），服务端已支持空 URL。
+        webhookUrlInput.required = false;
+        webhookUrlInput.placeholder = tpl?.webhook_url_placeholder || "https://...（可先留空，稍后在详情补填）";
       }
       if (webhookSecretInput) {
         webhookSecretInput.placeholder = tpl?.webhook_key_placeholder || "secret";
@@ -173,16 +187,14 @@ export function renderAddModal(root, refreshFn) {
     const formatPresetHint = (tpl) => {
       if (!tpl) return "";
       if (tpl.hint) return tpl.hint;
-      if (tpl.id === "generic") {
-        return "自由配置模式：可自定义它能不能给别人派活，以及如何接收新任务。";
-      }
       const roleTxt = tpl.role === "leader" ? "总管 Agent" : "执行 Agent";
       const transTxt = tpl.transport === "webhook"
         ? "有任务时自动通知"
         : tpl.transport === "longpoll"
           ? "实时在线等待"
           : `每 ${tpl.poll_interval_min || 5} 分钟检查一次`;
-      const connectHint = tpl.preferred_connect === "mcp" ? "优先使用插件直连（也支持接入说明）" : "优先发送一段接入说明（也支持插件）";
+      const isMcpTpl = (tpl.connect_mode || tpl.preferred_connect) === "mcp";
+      const connectHint = isMcpTpl ? "MCP 原生直连" : "HTTP / CLI 提示词接入";
       return `已套用「${tpl.name}」推荐设置：${roleTxt} · ${transTxt} · ${connectHint}。`;
     };
 
@@ -206,6 +218,10 @@ export function renderAddModal(root, refreshFn) {
       }
       if (hintEl) hintEl.textContent = formatPresetHint(nextTpl);
       syncWebhookVisibility(nextTpl);
+      const details = formEl.querySelector("details.adv-details");
+      if (details) {
+        details.open = nextTpl.transport === "webhook" || nextTpl.id === "generic-http";
+      }
     });
 
     transportSelect?.addEventListener("change", () => {
@@ -237,18 +253,23 @@ export function renderAddModal(root, refreshFn) {
             ? { webhook_header: curTpl.webhook_header }
             : {}),
         });
-        const preferred = res.mcp_onboarding?.preferred_connect || activeTpl.preferred_connect || "http";
+        const createdMode = res.connect_mode || (res.mcp_onboarding ? "mcp" : "http");
         const createdPlatform = res.agent?.platform || selectedTemplateId;
-        selectedAgentConnectMode = preferred;
+        const createdRole = res.agent?.role || String(fd.get("role") || curTpl.role || "worker");
+        const createdWebhookUrl = String(fd.get("webhook_url") || "").trim();
         selectedMcpConfigTab = getPreferredMcpTab(res.mcp_onboarding, createdPlatform);
         createdResult = {
           kind: "agent",
           title: `Agent「${res.agent.name}」已创建并立即激活`,
           token: res.token,
-          copyLabel: "复制发给对方的接入提示词",
+          copyLabel: createdMode === "mcp" ? "复制激活提示词" : "复制发给对方的接入提示词",
           copyText: res.onboarding_prompt,
-          mcpOnboarding: res.mcp_onboarding || null,
+          mcpOnboarding: createdMode === "mcp" ? (res.mcp_onboarding || null) : null,
+          connectMode: createdMode,
+          authStyle: res.mcp_onboarding?.auth_style || curTpl.mcp_auth_style || "oauth",
+          role: createdRole,
           platform: createdPlatform,
+          webhookPending: chosenTransport === "webhook" && !createdWebhookUrl,
         };
         showToast("Agent 创建成功");
         await refreshFn();
@@ -301,9 +322,7 @@ function renderAgentForm(templates, activeTpl) {
       : `每 ${activeTpl.poll_interval_min || 5} 分钟检查一次`;
   const hint =
     activeTpl.hint ||
-    (activeTpl.id === "generic"
-      ? "自由配置模式：可自定义它能不能给别人派活，以及如何接收新任务。"
-      : `已套用「${activeTpl.name}」推荐设置：${roleTxt} · ${transTxt} · ${activeTpl.preferred_connect === "mcp" ? "优先使用插件直连" : "优先发送一段接入说明"}。`);
+    `已套用「${activeTpl.name}」推荐设置：${roleTxt} · ${transTxt} · ${(activeTpl.connect_mode || activeTpl.preferred_connect) === "mcp" ? "MCP 原生直连" : "HTTP / CLI 提示词接入"}。`;
 
   return `
     <form id="form-create-agent" class="stack-md">
@@ -333,7 +352,7 @@ function renderAgentForm(templates, activeTpl) {
         <textarea name="summary" rows="2" placeholder="一句话说明这个 Agent 负责什么、最擅长哪类事..." required>${escapeHtml(activeTpl.summary_hint || "")}</textarea>
       </label>
 
-      <details class="adv-details" ${activeTpl.id === "generic" || activeTpl.transport === "webhook" ? "open" : ""}>
+      <details class="adv-details" ${activeTpl.id === "generic-http" || activeTpl.transport === "webhook" ? "open" : ""}>
         <summary>高级连接设置（已按模板自动填好）</summary>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px">
           <label class="field">
@@ -360,15 +379,18 @@ function renderAgentForm(templates, activeTpl) {
             <input type="number" name="poll_interval_min" min="1" max="120" value="${Number(activeTpl.poll_interval_min || 5)}" />
           </label>
         </div>
-        <div id="agent-webhook-fields" class="${activeTpl.transport === "webhook" ? "" : "hidden"}" style="display:grid;grid-template-columns:2fr 1fr;gap:10px;margin-top:10px">
-          <label class="field">
-            <span>通知接收网址（Webhook URL）*</span>
-            <input type="url" name="webhook_url" placeholder="${escapeHtml(activeTpl.webhook_url_placeholder || "https://...")}" ${activeTpl.transport === "webhook" ? "required" : ""} />
-          </label>
-          <label class="field">
-            <span id="agent-webhook-secret-label">${activeTpl.webhook_header === "Authorization" ? "对方密钥 / Bearer key" : "安全签名密钥（可选）"}</span>
-            <input type="text" name="webhook_secret" placeholder="${escapeHtml(activeTpl.webhook_key_placeholder || "secret")}" />
-          </label>
+        <div id="agent-webhook-fields" class="${activeTpl.transport === "webhook" ? "" : "hidden"}" style="margin-top:10px">
+          <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px">
+            <label class="field">
+              <span>通知接收网址（Webhook URL，可先留空）</span>
+              <input type="url" name="webhook_url" placeholder="${escapeHtml(activeTpl.webhook_url_placeholder || "https://...（可先留空，稍后在详情补填）")}" />
+            </label>
+            <label class="field">
+              <span id="agent-webhook-secret-label">${activeTpl.webhook_header === "Authorization" ? "对方密钥 / Bearer key" : "安全签名密钥（可选）"}</span>
+              <input type="text" name="webhook_secret" placeholder="${escapeHtml(activeTpl.webhook_key_placeholder || "secret")}" />
+            </label>
+          </div>
+          <div class="muted" style="font-size:12px;margin-top:6px">可先留空创建，把激活提示词发给对方拿到 POST to / key 后，再到「助手详情 → 高级连接与运行设置」里补填。</div>
         </div>
       </details>
 
@@ -422,7 +444,12 @@ function renderDeviceForm() {
 export function renderResultStep(res) {
   const isDevice = res.kind === "device" && res.joinCommands;
   const isAgent = res.kind === "agent";
-  const isMcpMode = Boolean(isAgent && res.mcpOnboarding && selectedAgentConnectMode === "mcp");
+  const connectMode = res.connectMode || (res.mcpOnboarding ? "mcp" : "http");
+  const isMcpMode = Boolean(isAgent && res.mcpOnboarding && connectMode !== "http");
+  const tokenCaption =
+    isMcpMode && res.authStyle === "oauth"
+      ? "专属连接密码（仅本次显示；如客户端支持网页登录可忽略此密码，仅手动配置时使用）"
+      : "专属连接密码（仅本次显示，妥善发给对应 Agent）";
   const activeCmd = isDevice ? (res.joinCommands[selectedJoinPlatform] || res.copyText) : res.copyText;
   const platLabels = [
     { id: "unix", label: "Mac / Linux 一键安装接入" },
@@ -434,10 +461,15 @@ export function renderResultStep(res) {
     <div class="stack-md">
       <div class="pill pill-success">${escapeHtml(res.title)}</div>
       ${
+        res.webhookPending
+          ? `<div class="muted card" style="padding:8px 12px;font-size:12px;background:var(--bg)">提示：尚未填写 Webhook 门铃地址。先把下方说明发给对方拿到 POST to / key，再点开该助手详情的「高级连接与运行设置」补填即可启用即时唤醒（补填前可先靠定时兜底接单）。</div>`
+          : ""
+      }
+      ${
         res.token
           ? `<div class="row-between card" style="padding:10px 12px;background:var(--bg)">
               <div style="min-width:0">
-                <div class="muted" style="font-size:11px">专属连接密码（仅本次显示，妥善发给对应 Agent）</div>
+                <div class="muted" style="font-size:11px">${tokenCaption}</div>
                 <div class="mono truncate">${escapeHtml(res.token)}</div>
               </div>
               <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-token">复制密码</button>
@@ -449,9 +481,10 @@ export function renderResultStep(res) {
           ? renderAgentOnboardingSection({
               promptText: res.copyText,
               mcpOnboarding: res.mcpOnboarding,
-              connectMode: selectedAgentConnectMode,
+              connectMode,
               mcpTab: selectedMcpConfigTab,
               platform: res.platform || "",
+              role: res.role || "worker",
             })
           : `
             ${
@@ -477,7 +510,7 @@ export function renderResultStep(res) {
           `
       }
       <div class="row-between">
-        <button type="button" class="btn btn-primary" id="btn-copy-created">${escapeHtml(isMcpMode ? "复制激活说明" : res.copyLabel)}</button>
+        <button type="button" class="btn btn-primary" id="btn-copy-created">${escapeHtml(isMcpMode ? "复制激活提示词" : res.copyLabel)}</button>
         <button type="button" class="btn btn-secondary" id="btn-finish-add">完成</button>
       </div>
     </div>

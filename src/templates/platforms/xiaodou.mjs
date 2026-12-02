@@ -8,6 +8,7 @@ export const meta = {
   role: "worker",
   transport: "poll",
   poll_interval_min: 60,
+  connect_mode: "http",
   preferred_connect: "http",
   badge: "Worker · 60分沙箱",
   summary_hint: "豆包工作独立 Linux 沙箱 Agent，擅长本地工具执行、资料整理与小时级定时接单",

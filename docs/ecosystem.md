@@ -1,6 +1,6 @@
 # a2a-hub 兼容生态
 
-这份清单是 README 里「26 种本机 CLI + 12 套云端 / 桌面模板」的完整明细。自动发现逻辑在 [`src/core/cli-catalog.mjs`](../src/core/cli-catalog.mjs)（`KNOWN_CLIS`），模板在 [`src/templates/`](../src/templates/)（由 [`src/templates/index.mjs`](../src/templates/index.mjs) 聚合，`src/core/templates.mjs` 只做兼容重导出）。
+这份清单是 README 里「26 种本机 CLI + 13 套云端 / 桌面模板」的完整明细。自动发现逻辑在 [`src/core/cli-catalog.mjs`](../src/core/cli-catalog.mjs)（`KNOWN_CLIS`），模板在 [`src/templates/`](../src/templates/)（由 [`src/templates/index.mjs`](../src/templates/index.mjs) 聚合，`src/core/templates.mjs` 只做兼容重导出）。
 
 Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把它登记为可调度的 Worker，或在控制台为云端 / 桌面 Agent 生成接入提示词。
 
@@ -57,21 +57,24 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `pi` | `--thinking <level>` | `off` / `low` / `medium` / `high` / `max` | 原值透传 |
 | 其余 16 种 CLI | 无独立思考参数 | `[]`（不支持） | 透传时自动忽略并正常执行 |
 
-## 12 套云端 / 桌面端接入模板
+## 13 套云端 / 桌面端接入模板（单轨制）
 
-| 模板 ID | 预设名称 | 角色 | 接入方式 | 默认节奏 | 典型定位 |
+每套模板唯一绑定一种接入协议（`connect_mode: "mcp" | "http"`）：其中 5 套支持 MCP 原生挂载的平台仅走纯 MCP 单轨；其余 8 套不支持 MCP 的平台保留 HTTP / CLI 提示词单轨（`generic-http` 置于末尾作 HTTP 兜底）。
+
+| 模板 ID | 预设名称 | 角色 | 单轨协议 | 接入方式与默认节奏 | 典型定位 |
 | --- | --- | --- | --- | --- | --- |
-| `generic` | 通用（自定义参数） | `worker` | HTTP 定时检查 | 5 分钟 | 自由配置任何协议接入 Agent |
-| `muse` | Muse（临时云 VM） | `leader` | HTTP 长轮询 | 2 分钟 | 云端主调度，拆解目标并扇出编排，VM 自愈保活 |
-| `autoclaw` | AutoClaw（澳龙桌面端） | `leader` | HTTP 定时检查 | 5 分钟 | 智谱桌面端 Agent，7×24 巡检与多 Agent 协同调度 |
-| `gemini` | Gemini（桌面端） | `worker` | MCP 定时检查 | 60 分钟 | 多模态分析与超大上下文检索 |
-| `amazon-quick` | Amazon Quick（云端 MCP） | `worker` | MCP 定时检查 | 15 分钟 | Quick Flows 定时巡检与企业数据协作 |
-| `grok-bot` | Grok Bot（Webhook） | `worker` | Webhook 门铃 | 30 分钟兜底 | 实时联网搜索与 X/Web 舆情分析 |
-| `workbuddy` | WorkBuddy（云端定时版） | `worker` | HTTP 定时检查 | 30 分钟 | 办公日程、会议纪要与团队触达，每次运行都是新沙箱 |
-| `doubao` | 豆包（云端定时） | `worker` | HTTP 定时检查 | 60 分钟 | 中文长文写作、资料总结与创意策划 |
-| `xiaodou` | 小豆（豆包工作沙箱） | `worker` | HTTP 定时检查 | 60 分钟 | 豆包工作 Linux 沙箱，`ah` CLI + `ensure.sh` + 小时级定时接单 |
-| `lingguang` | 灵光（蚂蚁 Agent） | `worker` | HTTP 定时检查 | 5 分钟 | 中文资料整理与结构化总结 |
-| `qwen` | 千问 Go（小时级定时） | `worker` | HTTP 定时检查 | 60 分钟 | 结构化数据分析、文档翻译与代码辅助 |
-| `today` | Today AI（云端定时） | `worker` | HTTP 定时检查 | 15 分钟 | 纯 curl 直连精简巡检，异常按任务隔离 |
+| `generic` | 通用（MCP 助手 · 推荐） | `worker` | `mcp`（OAuth 优先） | MCP 定时 5 分钟 | Claude Desktop、Cursor、Cherry Studio、OpenClaw 等通用 MCP 客户端 |
+| `muse` | Muse（临时云 VM） | `leader` | `http` | `ah` CLI 长轮询 + 5 秒 hook 自愈（2 分钟） | 云端主调度，拆解目标并扇出编排，VM 自愈保活 |
+| `autoclaw` | AutoClaw（澳龙桌面端） | `leader` | `mcp`（配置片段优先） | MCP + 内置 Cron 5 分钟 | 智谱桌面端常驻总管，7×24 巡检、调度协同与收件箱接单 |
+| `gemini` | Gemini（桌面端） | `worker` | `mcp`（配置片段优先） | MCP Scheduled Action 60 分钟 | 多模态分析与超大上下文检索（含 `list_mcp` 防弹窗规约） |
+| `amazon-quick` | Amazon Quick（云端 MCP） | `worker` | `mcp`（配置片段优先） | MCP Quick Flows 15 分钟 | Quick Flows 定时巡检与企业数据协作 |
+| `grok-bot` | Grok Bot（Webhook 门铃 + MCP） | `worker` | `mcp`（OAuth 优先） | Webhook 门铃唤醒 + MCP + 30 分钟兜底 | 实时联网搜索与 X/Web 舆情分析 |
+| `workbuddy` | WorkBuddy（云端定时版） | `worker` | `http` | HTTP 定时 30 分钟（新沙箱请求头） | 办公日程、会议纪要与团队触达，每次运行都是新沙箱 |
+| `doubao` | 豆包（云端定时） | `worker` | `http` | HTTP 定时 60 分钟 | 中文长文写作、资料总结与创意策划 |
+| `xiaodou` | 小豆（豆包工作沙箱） | `worker` | `http` | `ah` CLI + `ensure.sh` + 60 分钟定时 | 豆包工作 Linux 沙箱小时级定时接单 |
+| `lingguang` | 灵光（蚂蚁 Agent） | `worker` | `http` | HTTP 定时 5 分钟 | 中文资料整理与结构化总结 |
+| `qwen` | 千问 Go（小时级定时） | `worker` | `http` | HTTP 定时 60 分钟 | 结构化数据分析、文档翻译与代码辅助 |
+| `today` | Today AI（云端定时） | `worker` | `http` | HTTP 纯 curl 15 分钟 | 纯 curl 直连精简巡检，异常按任务隔离 |
+| `generic-http` | 通用 HTTP / Webhook（不支持 MCP 时用） | `worker` | `http` | HTTP poll / longpoll / webhook（5 分钟） | 不支持 MCP 的旧版客户端或自定义 Webhook 服务兜底 |
 
 老版本 Hub 的配置目录里若已有 `agent_templates.json`，升级时会保留你自定义的模板，并自动刷新未锁定的内置元数据。

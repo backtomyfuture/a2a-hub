@@ -8,6 +8,7 @@ export const meta = {
   role: "worker",
   transport: "poll",
   poll_interval_min: 15,
+  connect_mode: "http",
   preferred_connect: "http",
   badge: "Worker · 15分定时",
   summary_hint: "Today AI 云端 Agent，每 15 分钟 HTTP 定时巡检，纯 curl 直连执行与异常隔离回报",
