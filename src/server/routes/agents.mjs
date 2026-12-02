@@ -8,6 +8,7 @@ import {
   findTemplate,
   loadAgentTemplates,
 } from "../../core/templates.mjs";
+import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
 import {
   readJsonBody,
@@ -54,6 +55,14 @@ export async function handleAgentRoutes(ctx) {
       const chk = validateWebhookUrl(webhookUrl);
       if (!chk.ok) return sendError(res, 400, chk.error, "invalid_webhook_url");
     }
+    if (body.default_model !== undefined && !isValidModelInput(body.default_model)) {
+      return sendError(res, 400, `非法模型参数: ${String(body.default_model).slice(0, 40)}`, "invalid_model");
+    }
+    if (body.detected_model !== undefined && !isValidModelInput(body.detected_model)) {
+      return sendError(res, 400, `非法模型参数: ${String(body.detected_model).slice(0, 40)}`, "invalid_model");
+    }
+    const defaultThinking = normalizeThinkingLevel(body.default_thinking ?? "", { strict: true });
+    const thinkingLevels = body.thinking_levels !== undefined ? normalizeThinkingLevelsList(body.thinking_levels) : [];
 
     const { agent, token } = store.createAgent({
       id,
@@ -65,8 +74,11 @@ export async function handleAgentRoutes(ctx) {
       note: String(body.note || ""),
       skills: Array.isArray(body.skills) ? body.skills : [],
       tools: Array.isArray(body.tools) ? body.tools : [],
-      models: Array.isArray(body.models) ? body.models : [],
-      default_model: String(body.default_model || ""),
+      models: Array.isArray(body.models) ? body.models.map((s) => String(s || "").trim()).filter(Boolean) : [],
+      default_model: String(body.default_model || "").trim(),
+      detected_model: String(body.detected_model || "").trim(),
+      default_thinking: defaultThinking,
+      thinking_levels: thinkingLevels,
       approval_policy: ["never", "always", "risk"].includes(body.approval_policy) ? body.approval_policy : "never",
       transport: body.transport || tpl.transport || "poll",
       poll_interval_min: Number(body.poll_interval_min || tpl.poll_interval_min || 5),
@@ -119,8 +131,25 @@ export async function handleAgentRoutes(ctx) {
     if (body.summary !== undefined) patch.summary = String(body.summary);
     if (Array.isArray(body.skills)) patch.skills = body.skills;
     if (Array.isArray(body.tools)) patch.tools = body.tools;
-    if (Array.isArray(body.models)) patch.models = body.models;
-    if (body.default_model !== undefined) patch.default_model = String(body.default_model);
+    if (Array.isArray(body.models)) patch.models = body.models.map((s) => String(s || "").trim()).filter(Boolean);
+    if (body.default_model !== undefined) {
+      if (!isValidModelInput(body.default_model)) {
+        return sendError(res, 400, `非法模型参数: ${String(body.default_model).slice(0, 40)}`, "invalid_model");
+      }
+      patch.default_model = String(body.default_model ?? "").trim();
+    }
+    if (body.detected_model !== undefined) {
+      if (!isValidModelInput(body.detected_model)) {
+        return sendError(res, 400, `非法模型参数: ${String(body.detected_model).slice(0, 40)}`, "invalid_model");
+      }
+      patch.detected_model = String(body.detected_model ?? "").trim();
+    }
+    if (body.default_thinking !== undefined) {
+      patch.default_thinking = normalizeThinkingLevel(body.default_thinking, { strict: true });
+    }
+    if (body.thinking_levels !== undefined) {
+      patch.thinking_levels = normalizeThinkingLevelsList(body.thinking_levels);
+    }
     if (body.metadata && typeof body.metadata === "object") {
       patch.metadata = { ...(existing.metadata || {}), ...body.metadata };
     }
@@ -163,26 +192,47 @@ export async function handleAgentRoutes(ctx) {
         const chk = validateWebhookUrl(body.webhook_url);
         if (!chk.ok) return sendError(res, 400, chk.error, "invalid_webhook_url");
       }
+      if (body.default_model !== undefined && !isValidModelInput(body.default_model)) {
+        return sendError(res, 400, `非法模型参数: ${String(body.default_model).slice(0, 40)}`, "invalid_model");
+      }
+      if (body.detected_model !== undefined && !isValidModelInput(body.detected_model)) {
+        return sendError(res, 400, `非法模型参数: ${String(body.detected_model).slice(0, 40)}`, "invalid_model");
+      }
+      const patch = { ...body };
+      if (patch.default_model !== undefined) patch.default_model = String(patch.default_model ?? "").trim();
+      if (patch.detected_model !== undefined) patch.detected_model = String(patch.detected_model ?? "").trim();
+      if (patch.default_thinking !== undefined) {
+        patch.default_thinking = normalizeThinkingLevel(patch.default_thinking, { strict: true });
+      }
+      if (patch.thinking_levels !== undefined) {
+        patch.thinking_levels = normalizeThinkingLevelsList(patch.thinking_levels);
+      }
+      if (Array.isArray(patch.models)) {
+        patch.models = patch.models.map((s) => String(s || "").trim()).filter(Boolean);
+      }
       const existing = store.getAgent(agentId);
       if (!existing) return sendError(res, 404, "Agent 不存在", "not_found");
-      const updated = store.updateAgent(agentId, body);
+      const updated = store.updateAgent(agentId, patch);
       if (hubDeviceId && existing.kind === "device-worker" && existing.device_id === hubDeviceId) {
         const workers = loadWorkersJson(configDir);
         const idx = workers.findIndex((w) => w && w.key === existing.worker_key);
         if (idx >= 0) {
           const cur = workers[idx];
-          if (body.name !== undefined) cur.name = String(body.name);
-          if (body.summary !== undefined) cur.summary = String(body.summary);
-          if (body.role !== undefined) cur.role = String(body.role);
-          if (Array.isArray(body.skills)) cur.skills = body.skills;
-          if (body.default_model !== undefined) cur.default_model = String(body.default_model);
-          if (body.approval_policy !== undefined) cur.approval_policy = String(body.approval_policy);
-          if (body.enabled !== undefined) cur.enabled = Boolean(body.enabled);
-          if (body.command !== undefined && String(body.command).trim()) cur.command = String(body.command).trim();
-          if (body.resume_command !== undefined) cur.resume_command = String(body.resume_command).trim();
-          if (body.cwd !== undefined && String(body.cwd).trim()) cur.cwd = String(body.cwd).trim();
-          if (body.model_flag !== undefined) cur.model_flag = String(body.model_flag).trim();
-          if (body.timeout_sec !== undefined && Number(body.timeout_sec) > 0) cur.timeout_sec = Number(body.timeout_sec);
+          if (patch.name !== undefined) cur.name = String(patch.name);
+          if (patch.summary !== undefined) cur.summary = String(patch.summary);
+          if (patch.role !== undefined) cur.role = String(patch.role);
+          if (Array.isArray(patch.skills)) cur.skills = patch.skills;
+          if (Array.isArray(patch.models)) cur.models = updated.models;
+          if (patch.default_model !== undefined) cur.default_model = updated.default_model;
+          if (patch.default_thinking !== undefined) cur.default_thinking = updated.default_thinking;
+          if (patch.thinking_levels !== undefined) cur.thinking_levels = updated.thinking_levels;
+          if (patch.approval_policy !== undefined) cur.approval_policy = String(patch.approval_policy);
+          if (patch.enabled !== undefined) cur.enabled = Boolean(patch.enabled);
+          if (patch.command !== undefined && String(patch.command).trim()) cur.command = String(patch.command).trim();
+          if (patch.resume_command !== undefined) cur.resume_command = String(patch.resume_command).trim();
+          if (patch.cwd !== undefined && String(patch.cwd).trim()) cur.cwd = String(patch.cwd).trim();
+          if (patch.model_flag !== undefined) cur.model_flag = String(patch.model_flag).trim();
+          if (patch.timeout_sec !== undefined && Number(patch.timeout_sec) > 0) cur.timeout_sec = Number(patch.timeout_sec);
           saveWorkersJson(configDir, workers);
         }
       }

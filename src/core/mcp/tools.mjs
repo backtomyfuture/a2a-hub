@@ -33,10 +33,30 @@ const TOOL_REGISTER = {
         items: { type: "string" },
         description: "技能标签列表，如 ['coding', 'search']（可选）",
       },
-      default_model: { type: "string", description: "默认模型名称（可选）" },
+      models: {
+        type: "array",
+        items: { type: "string" },
+        description: "可选：当前 Agent 支持的模型名称列表",
+      },
+      default_model: { type: "string", description: "默认模型名称（可选，留空跟随工具自身默认）" },
+      default_thinking: {
+        type: "string",
+        description: "可选默认思考等级（留空跟随默认，或 off/low/medium/high/max）",
+      },
+      thinking_levels: {
+        type: "array",
+        items: { type: "string" },
+        description: "可选：支持的思考等级列表（如 ['low', 'medium', 'high', 'max']）",
+      },
     },
     additionalProperties: false,
   },
+};
+
+const THINKING_LEVEL_PROP = {
+  type: "string",
+  enum: ["", "off", "low", "medium", "high", "max"],
+  description: "可选思考等级：留空跟随默认，或 off/low/medium/high/max",
 };
 
 const ATTACHMENT_SCHEMA_PROP = {
@@ -202,6 +222,7 @@ const LEADER_TOOLS = [
         },
         priority: { type: "number", description: "优先级 1-10，默认 5" },
         model: { type: "string", description: "可选指定目标节点使用的模型" },
+        thinking_level: THINKING_LEVEL_PROP,
         timeout_sec: TIMEOUT_SEC_PROP,
         max_retries: MAX_RETRIES_PROP,
         attachments: ATTACHMENT_SCHEMA_PROP,
@@ -268,10 +289,11 @@ const LEADER_TOOLS = [
         },
         steps: {
           type: "array",
-          description: "可选：不使用模板时，直接传入自定义步骤列表 [{name, mode, agents, instruction, confirm_after}]",
+          description: "可选：不使用模板时，直接传入自定义步骤列表 [{name, mode, agents, instruction, confirm_after, model, thinking_level}]",
           items: { type: "object" },
         },
         context_id: { type: "string", description: "可选：在已有记录线程中启动该流程" },
+        thinking_level: THINKING_LEVEL_PROP,
         timeout_sec: TIMEOUT_SEC_PROP,
         max_retries: MAX_RETRIES_PROP,
         attachments: ATTACHMENT_SCHEMA_PROP,
@@ -326,6 +348,8 @@ const LEADER_TOOLS = [
         title: { type: "string", description: "可选：新任务标题" },
         summarize_by: { type: "string", description: "可选：多选下一棒时指定汇总 Agent ID" },
         summarize_prompt: { type: "string", description: "可选：汇总补充要求" },
+        model: { type: "string", description: "可选指定下一棒使用的模型" },
+        thinking_level: THINKING_LEVEL_PROP,
         timeout_sec: TIMEOUT_SEC_PROP,
         max_retries: MAX_RETRIES_PROP,
         attachments: ATTACHMENT_SCHEMA_PROP,

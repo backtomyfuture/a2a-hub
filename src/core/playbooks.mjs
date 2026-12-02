@@ -3,6 +3,7 @@
 // 面向非技术个人用户提供开箱即用的「横向并行汇总 + 纵向多步接力」模板。
 
 import { clampTimeoutSec, controlKeysIn, sanitizeSlug } from "./config.mjs";
+import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 
 export const BUILTIN_PLAYBOOKS = [
   {
@@ -168,6 +169,8 @@ function cloneBuiltinStep(s) {
     prefer_leader: Boolean(s.prefer_leader),
     confirm_after: Boolean(s.confirm_after),
     optional: Boolean(s.optional),
+    ...(s.model ? { model: String(s.model) } : {}),
+    ...(s.thinking_level ? { thinking_level: normalizeThinkingLevel(s.thinking_level) } : {}),
     ...(s.timeout_sec !== undefined ? { timeout_sec: s.timeout_sec } : {}),
     ...(s.max_retries !== undefined ? { max_retries: s.max_retries } : {}),
   };
@@ -219,7 +222,15 @@ export function normalizePlaybookSteps(rawSteps) {
         throw err;
       }
     }
+    if (!isValidModelInput(raw.model)) {
+      const err = new Error(`第 ${idx + 1} 步模型参数无效`);
+      err.statusCode = 400;
+      err.code = "invalid_model";
+      throw err;
+    }
     const model = String(raw.model || "").trim();
+    const rawThinking = raw.thinking_level !== undefined ? raw.thinking_level : raw.thinkingLevel;
+    const thinkingLevel = normalizeThinkingLevel(rawThinking, { strict: true });
     const hasTimeout = raw.timeout_sec !== undefined && raw.timeout_sec !== null && raw.timeout_sec !== "";
     const hasRetries = raw.max_retries !== undefined && raw.max_retries !== null && raw.max_retries !== "";
     const stepTimeoutSec =
@@ -244,6 +255,7 @@ export function normalizePlaybookSteps(rawSteps) {
       confirm_after: Boolean(raw.confirm_after),
       optional: Boolean(raw.optional),
       ...(model ? { model } : {}),
+      ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}),
       ...(stepTimeoutSec !== undefined ? { timeout_sec: stepTimeoutSec } : {}),
       ...(stepMaxRetries !== undefined ? { max_retries: stepMaxRetries } : {}),
       ...(rawParams && Object.keys(rawParams).length ? { params: rawParams } : {}),

@@ -5,6 +5,7 @@
 
 import { randomId } from "../store/db.mjs";
 import { clampTimeoutSec, controlKeysIn } from "./config.mjs";
+import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 import {
   DEFAULT_TIMEZONE,
   defaultHubTimezone,
@@ -332,6 +333,12 @@ export class ScheduleService {
       if (forbiddenTop.length) {
         throw makeScheduleError(`定时任务模板严禁包含执行控制字段: ${forbiddenTop.join(", ")}`, 400, "exec_control_key_forbidden");
       }
+      if (body.task_template.model !== undefined && body.task_template.model !== null && !isValidModelInput(body.task_template.model)) {
+        throw makeScheduleError(`非法模型参数: ${String(body.task_template.model).slice(0, 40)}`, 400, "invalid_model");
+      }
+      if (body.task_template.thinking_level !== undefined) {
+        normalizeThinkingLevel(body.task_template.thinking_level, { strict: true });
+      }
     }
   }
 
@@ -475,6 +482,12 @@ export class ScheduleService {
         ? (body.task_template && typeof body.task_template === "object"
             ? {
                 ...body.task_template,
+                ...(body.task_template.model !== undefined
+                  ? { model: String(body.task_template.model || "").trim() }
+                  : {}),
+                ...(body.task_template.thinking_level !== undefined
+                  ? { thinking_level: normalizeThinkingLevel(body.task_template.thinking_level, { strict: true }) }
+                  : {}),
                 ...(body.task_template.timeout_sec !== undefined &&
                 body.task_template.timeout_sec !== null &&
                 body.task_template.timeout_sec !== ""
@@ -580,6 +593,7 @@ export class ScheduleService {
         String(inputText || tpl.input_text || sch.summary || "").trim() ||
         `定时任务「${sch.name}」开始执行`;
 
+      const tplThinking = normalizeThinkingLevel(tpl.thinking_level ?? "", { strict: true });
       const res = this.taskService.dispatchTasks({
         fromNode,
         to: targets,
@@ -587,6 +601,7 @@ export class ScheduleService {
         inputText: promptText,
         params: tpl.params && typeof tpl.params === "object" ? tpl.params : {},
         model: tpl.model || "",
+        thinkingLevel: tplThinking,
         priority: tpl.priority ?? 5,
         timeoutSec: tpl.timeout_sec,
         maxRetries: tpl.max_retries,

@@ -543,7 +543,14 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
               ${stepLabel}
               <strong>${escapeHtml(t.title)}</strong>
               <span class="thread-task-target" title="${escapeHtml(agentNameFromMap(agentMap, t.to_agent_id))}">${uiIcon("arrow-right", 12)}${agentAvatar(agentMap.get(t.to_agent_id) || { id: t.to_agent_id }, { size: "xs" })}<span>${escapeHtml(agentNameFromMap(agentMap, t.to_agent_id))}</span></span>
-              ${t.model ? `<span class="chip chip-model">${escapeHtml(t.model)}</span>` : ""}
+              ${
+                t.model
+                  ? `<span class="chip chip-model">${escapeHtml(t.model)}</span>`
+                  : t.receipt?.data?.actual_model
+                    ? `<span class="chip chip-model chip-model-auto" title="工具实际使用模型">${escapeHtml(t.receipt.data.actual_model)}</span>`
+                    : ""
+              }
+              ${t.thinking_level ? `<span class="chip chip-thinking" title="思考等级">${escapeHtml(t.thinking_level)}</span>` : ""}
               ${taskAttCount ? `<span class="attachment-tag">📎 ${taskAttCount}</span>` : ""}
             </div>
             <div class="row" style="gap:6px;flex-shrink:0">

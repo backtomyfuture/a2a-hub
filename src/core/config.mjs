@@ -59,6 +59,10 @@ export const EXEC_CONTROL_KEYS = new Set([
   "resume_command",
   "approval_policy",
   "verify",
+  "model_flag",
+  "thinking_flag",
+  "thinking_template",
+  "thinking_config",
 ]);
 
 // 使用显式栈迭代扫描整棵参数树，避免深层嵌套或循环引用绕过控制字段校验。
@@ -308,7 +312,10 @@ export {
   KNOWN_CLIS,
   detectDefaultModel,
   discoverLocalWorkers,
+  enrichWorkerSyncEntry,
+  findCliSpec,
   mergeDiscoveredWorkers,
+  probeCliModels,
   resolveSpecBinary,
   whichBinary,
 } from "./cli-catalog.mjs";

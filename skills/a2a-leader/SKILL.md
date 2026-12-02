@@ -28,7 +28,7 @@ Content-Type: application/json
 GET /api/v1/agents?enabled=1
 GET /api/v1/status/brief
 ```
-返回每个 Agent 的 `id`、`name`、`role`、`summary`（能力定位）、`skills`、`default_model`、`online`、`enabled`、`queue_depth`（当前排队任务数）与 `active_task_id`；支持 `?enabled=1` / `?online=1` 过滤。`GET /api/v1/status/brief`（MCP 对应 `a2a_hub_status`）可一跳获取中台健康简报（在线/离线设备、待审批/待回复与异常定时）。只向 `enabled: true` 的节点派单；跨电脑节点无需关心其物理路由，中台自动通过设备通道送达。
+返回每个 Agent 的 `id`、`name`、`role`、`summary`（能力定位）、`skills`、`default_model`、`detected_model`（本机工具探测到的当前默认模型）、`default_thinking`、`thinking_levels`（支持的思考等级列表）、`online`、`enabled`、`queue_depth`（当前排队任务数）与 `active_task_id`；支持 `?enabled=1` / `?online=1` 过滤。`GET /api/v1/status/brief`（MCP 对应 `a2a_hub_status`）可一跳获取中台健康简报（在线/离线设备、待审批/待回复与异常定时）。只向 `enabled: true` 的节点派单；跨电脑节点无需关心其物理路由，中台自动通过设备通道送达。
 
 ## 3. 单点派单与多 Agent 并发扇出
 ```http
@@ -40,9 +40,11 @@ Content-Type: application/json
   "title": "并行调研与代码修复",
   "input_text": "请各自检查并发回报...",
   "context_id": "<可选：沿用已有线程实现多轮上下文共享>",
+  "thinking_level": "<可选：留空跟随默认，或 off/low/medium/high/max>",
   "priority": 7
 }
 ```
+- `thinking_level` 为可选参数（`off` / `low` / `medium` / `high` / `max`，留空跟随目标 Agent 或本机工具自身默认）；多目标派单时各节点按自身支持的 `thinking_levels` 自动映射，不支持独立思考参数的工具会自动忽略而不报错。
 - `to` 传多个 Agent ID 时，Hub 会在同一个 `context_id` 下原子创建多条子任务并各自追踪状态；多目标列表中若含任一已暂停（`enabled: false`）节点，整笔请求会被 `409` 拒绝。
 - 若同时传入 `"summarize_by": "<汇总Agent_ID>"`（需 `to` 不少于 2 个目标），中台会在所有节点完成后自动把结果与附件交给指定 Agent 汇总成最终结论，并返回 `workflow_run`。
 - **场景模板与多步接力（Playbooks & Relay）**：

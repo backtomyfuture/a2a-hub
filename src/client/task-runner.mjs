@@ -180,6 +180,8 @@ export async function prepareTaskRunDir(
     run_dir: runDir,
     title: task.title,
     input_text: task.input_text,
+    model: task.model || "",
+    thinking_level: task.thinking_level || "",
     params: task.params || {},
     attachments,
     downloaded_files: downloaded,

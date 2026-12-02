@@ -1,6 +1,6 @@
 // 控制台状态快照与 Agent 公开列表视图（供 HTTP 与 MCP 共用）。
 
-import { DAEMON_VERSION, loadWorkersJson } from "../core/config.mjs";
+import { DAEMON_VERSION, findCliSpec, loadWorkersJson } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { suggestAgentsForPlaybook } from "../core/playbooks.mjs";
 import { getAgentQueueDepthMap } from "../core/hub-health.mjs";
@@ -43,6 +43,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     const dev = a.device_id ? devMap.get(a.device_id) : null;
     const isLocalWorker = Boolean(hubDeviceId && a.kind === "device-worker" && a.device_id === hubDeviceId);
     const localCfg = isLocalWorker ? localWorkerMap.get(a.worker_key) : null;
+    const localSpec = localCfg ? findCliSpec(localCfg.platform || localCfg.key) : null;
     return {
       ...a,
       device_name: dev?.name || "",
@@ -57,6 +58,11 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
               resume_command: localCfg.resume_command || "",
               cwd: localCfg.cwd || "",
               model_flag: localCfg.model_flag || "",
+              default_thinking: localCfg.default_thinking || "",
+              thinking_levels: Array.isArray(localCfg.thinking_levels)
+                ? localCfg.thinking_levels
+                : (Array.isArray(localSpec?.thinking?.levels) ? localSpec.thinking.levels : []),
+              has_model_probe: Boolean(localSpec?.modelsCommand?.length),
               timeout_sec: Number(localCfg.timeout_sec || 600),
             },
           }
@@ -252,6 +258,9 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       tools: a.tools,
       models: a.models,
       default_model: a.default_model,
+      detected_model: a.detected_model || "",
+      default_thinking: a.default_thinking || "",
+      thinking_levels: Array.isArray(a.thinking_levels) ? a.thinking_levels : [],
       transport: a.transport,
       enabled: a.enabled,
       online,

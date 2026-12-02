@@ -9,6 +9,8 @@ let draftTitle = "";
 let draftSummarizeBy = "";
 let draftSummarizePrompt = "";
 let draftQuickTargets = null;
+let draftThinkingLevel = "";
+let draftModel = "";
 let tplStepAgents = {};
 let tplSkippedSteps = new Set();
 let tplConfirmOverrides = {};
@@ -31,6 +33,8 @@ export function resetDispatchModalState() {
   draftSummarizeBy = "";
   draftSummarizePrompt = "";
   draftQuickTargets = null;
+  draftThinkingLevel = "";
+  draftModel = "";
   tplStepAgents = {};
   tplSkippedSteps = new Set();
   tplConfirmOverrides = {};
@@ -153,6 +157,8 @@ function renderDispatchOption(agent, preselect) {
     agent.device_id,
     agent.device_name,
     agent.default_model,
+    agent.detected_model,
+    agent.default_thinking,
     agent.summary,
     ...(Array.isArray(agent.skills) ? agent.skills : []),
   ]
@@ -170,13 +176,115 @@ function renderDispatchOption(agent, preselect) {
     >
       <input type="checkbox" name="targets" value="${escapeHtml(agent.id)}" ${preselect.has(agent.id) ? "checked" : ""} style="margin-top:3px" />
       <div style="min-width:0;flex:1">
-        <div class="row" style="gap:6px">
+        <div class="row" style="gap:6px;flex-wrap:wrap">
           ${agentAvatar(agent, { size: "sm", status: agentStatusOf(agent) })}
           <span style="font-weight:600;font-size:13px" class="truncate">${escapeHtml(agent.name)}</span>
-          ${agent.default_model ? `<span class="chip chip-model">${escapeHtml(agent.default_model)}</span>` : ""}
+          ${
+            agent.default_model
+              ? `<span class="chip chip-model">${escapeHtml(agent.default_model)}</span>`
+              : agent.detected_model
+                ? `<span class="chip chip-model chip-model-auto" title="跟随工具默认模型">自动 · ${escapeHtml(agent.detected_model)}</span>`
+                : ""
+          }
+          ${agent.default_thinking ? `<span class="chip chip-thinking" title="默认思考等级">${escapeHtml(agent.default_thinking)}</span>` : ""}
         </div>
         <div class="muted truncate" style="font-size:11px;margin-top:2px">${escapeHtml(sub)}</div>
       </div>
+    </label>
+  `;
+}
+
+const ALL_THINKING_LEVELS = ["off", "low", "medium", "high", "max"];
+
+function renderQuickModelThinkingRow(agents, selectedTargets) {
+  const selectedIds = [...selectedTargets];
+  const selectedCount = selectedIds.length;
+  const singleAgent = selectedCount === 1 ? agents.find((a) => a.id === selectedIds[0]) || null : null;
+
+  const thinkingUnsupported = Boolean(
+    singleAgent &&
+      singleAgent.kind === "device-worker" &&
+      Array.isArray(singleAgent.thinking_levels) &&
+      singleAgent.thinking_levels.length === 0
+  );
+  const thinkingLevels =
+    singleAgent &&
+    singleAgent.kind === "device-worker" &&
+    Array.isArray(singleAgent.thinking_levels) &&
+    singleAgent.thinking_levels.length > 0
+      ? singleAgent.thinking_levels
+      : ALL_THINKING_LEVELS;
+  const effectiveThinking = thinkingLevels.includes(draftThinkingLevel) ? draftThinkingLevel : "";
+
+  const thinkingHtml = `
+    <label class="field">
+      <span>思考等级</span>
+      ${
+        thinkingUnsupported
+          ? `<select name="thinking_level" id="dispatch-thinking-select" disabled>
+              <option value="" selected>该工具不支持</option>
+            </select>`
+          : `<select name="thinking_level" id="dispatch-thinking-select">
+              <option value="" ${!effectiveThinking ? "selected" : ""}>跟随默认</option>
+              ${thinkingLevels
+                .map((lv) => `<option value="${escapeHtml(lv)}" ${effectiveThinking === lv ? "selected" : ""}>${escapeHtml(lv)}</option>`)
+                .join("")}
+            </select>`
+      }
+    </label>
+  `;
+
+  if (selectedCount >= 2) {
+    return `
+      ${thinkingHtml}
+      <div class="field">
+        <span>模型</span>
+        <div class="muted dispatch-multi-model-hint">多选时各 Agent 使用各自默认模型</div>
+      </div>
+    `;
+  }
+
+  const candidateModels = singleAgent
+    ? [
+        ...new Set(
+          [singleAgent.detected_model, ...(Array.isArray(singleAgent.models) ? singleAgent.models : [])]
+            .map((m) => String(m || "").trim())
+            .filter(Boolean)
+        ),
+      ]
+    : [];
+  const hintModel = singleAgent ? singleAgent.default_model || singleAgent.detected_model || "" : "";
+  const modelPlaceholder = hintModel ? `跟随 Agent 默认（${hintModel}）` : "跟随 Agent 默认";
+
+  return `
+    ${thinkingHtml}
+    <label class="field">
+      <span>模型（可选）</span>
+      <input
+        type="text"
+        name="model"
+        id="dispatch-model-input"
+        list="dispatch-model-list"
+        value="${escapeHtml(draftModel)}"
+        placeholder="${escapeHtml(modelPlaceholder)}"
+      />
+      <datalist id="dispatch-model-list">
+        ${candidateModels.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("")}
+      </datalist>
+    </label>
+  `;
+}
+
+function renderWorkflowThinkingSelect() {
+  return `
+    <label class="row" style="font-size:12px;gap:6px">
+      <span class="muted">思考等级</span>
+      <select name="thinking_level" style="width:auto;padding:4px 8px;font-size:12px">
+        <option value="" ${!draftThinkingLevel ? "selected" : ""}>跟随默认</option>
+        ${ALL_THINKING_LEVELS.map(
+          (lv) => `<option value="${lv}" ${draftThinkingLevel === lv ? "selected" : ""}>${lv}</option>`
+        ).join("")}
+      </select>
     </label>
   `;
 }
@@ -267,23 +375,23 @@ function renderQuickModeBody(agents, groups, preselect, contextId) {
       <textarea name="input_text" rows="4" placeholder="描述你想让 Agent 完成的目标和要求..." required>${escapeHtml(draftGoal)}</textarea>
     </label>
 
+    <div id="dispatch-quick-opts" class="dispatch-quick-opts">
+      ${renderQuickModelThinkingRow(agents, selectedTargets)}
+    </div>
+
     ${renderAttachmentsDropzone()}
 
     <details class="adv-details" ${contextId ? "open" : ""}>
-      <summary>更多设置（任务标题 / 关联记录编号 / 指定模型 / 优先级）</summary>
+      <summary>更多设置（任务标题 / 关联记录编号 / 优先级）</summary>
       <div class="stack-sm">
         <label class="field">
           <span>任务标题（可选，留空会自动截取正文）</span>
           <input type="text" name="title" value="${escapeHtml(draftTitle)}" placeholder="例如：帮我调研下周分享主题" />
         </label>
-        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
           <label class="field">
             <span>关联记录编号（留空新建）</span>
             <input type="text" name="context_id" value="${escapeHtml(contextId)}" placeholder="自动生成" />
-          </label>
-          <label class="field">
-            <span>指定模型（可选）</span>
-            <input type="text" name="model" placeholder="默认随 Agent 设置" />
           </label>
           <label class="field">
             <span>优先级 (1-10)</span>
@@ -421,10 +529,13 @@ function renderTemplateModeBody(agents, playbooks) {
     </div>
 
     <div class="row-between" style="flex-wrap:wrap;gap:10px">
-      <label class="row" style="font-size:12px;cursor:pointer">
-        <input type="checkbox" name="save_step_defaults" value="1" />
-        <span>记住这次的 Agent 分配到该模板，下次直接一键用</span>
-      </label>
+      <div class="row" style="flex-wrap:wrap;gap:12px">
+        ${renderWorkflowThinkingSelect()}
+        <label class="row" style="font-size:12px;cursor:pointer">
+          <input type="checkbox" name="save_step_defaults" value="1" />
+          <span>记住这次的 Agent 分配到该模板，下次直接一键用</span>
+        </label>
+      </div>
       <button type="submit" id="dispatch-submit-btn" class="btn btn-primary" ${agents.length ? "" : "disabled"}>按模板开始协作</button>
     </div>
   `;
@@ -489,7 +600,8 @@ function renderCustomModeBody(agents) {
     </div>
 
     <div class="row-between" style="flex-wrap:wrap;gap:10px">
-      <div class="row" style="flex-wrap:wrap;gap:8px">
+      <div class="row" style="flex-wrap:wrap;gap:10px">
+        ${renderWorkflowThinkingSelect()}
         <label class="row" style="font-size:12px;cursor:pointer">
           <input type="checkbox" name="save_as_playbook" id="chk-save-as-playbook" value="1" />
           <span>存为常用模板</span>
@@ -506,6 +618,7 @@ export function renderDispatchModal(root, refreshFn) {
     root.innerHTML = "";
     return;
   }
+
 
   const agents = sortAgentsForDisplay((store.state?.agents || []).filter((a) => a.enabled));
   const devices = store.state?.devices || [];
@@ -598,6 +711,10 @@ export function renderDispatchModal(root, refreshFn) {
         Array.from(root.querySelectorAll('input[name="targets"]:checked')).map((el) => el.value)
       );
     }
+    const modelEl = root.querySelector("#dispatch-model-input");
+    if (modelEl) draftModel = modelEl.value;
+    const thinkingEl = root.querySelector('select[name="thinking_level"]');
+    if (thinkingEl && !thinkingEl.disabled) draftThinkingLevel = thinkingEl.value;
     if (root.querySelector("[data-custom-step-name]")) {
       syncCustomStepInputs();
     }
@@ -699,12 +816,35 @@ export function renderDispatchModal(root, refreshFn) {
     root.querySelector("#dispatch-search-empty")?.classList.toggle("hidden", visibleCount > 0);
   });
 
+  const bindQuickModelThinkingEvents = () => {
+    root.querySelector("#dispatch-model-input")?.addEventListener("input", (e) => {
+      draftModel = e.target.value;
+    });
+    root.querySelector("#dispatch-thinking-select")?.addEventListener("change", (e) => {
+      draftThinkingLevel = e.target.value;
+    });
+  };
+  bindQuickModelThinkingEvents();
+
   const syncQuickSummarizeBox = () => {
-    const checked = root.querySelectorAll('input[name="targets"]:checked').length;
+    const checkedIds = Array.from(root.querySelectorAll('input[name="targets"]:checked')).map((el) => el.value);
+    const checked = checkedIds.length;
+    draftQuickTargets = new Set(checkedIds);
     const box = root.querySelector("#dispatch-summarize-box");
     const cntEl = root.querySelector("#dispatch-selected-count");
     if (cntEl) cntEl.textContent = String(checked);
     if (box) box.classList.toggle("hidden", checked < 2);
+
+    const modelEl = root.querySelector("#dispatch-model-input");
+    if (modelEl) draftModel = modelEl.value;
+    const thinkingEl = root.querySelector("#dispatch-thinking-select");
+    if (thinkingEl && !thinkingEl.disabled) draftThinkingLevel = thinkingEl.value;
+
+    const optsBox = root.querySelector("#dispatch-quick-opts");
+    if (optsBox) {
+      optsBox.innerHTML = renderQuickModelThinkingRow(agents, draftQuickTargets);
+      bindQuickModelThinkingEvents();
+    }
   };
   root.querySelectorAll('input[name="targets"]').forEach((chk) => {
     chk.addEventListener("change", syncQuickSummarizeBox);
@@ -821,12 +961,15 @@ export function renderDispatchModal(root, refreshFn) {
 
         const summarizeBy = targets.length >= 2 ? String(fd.get("summarize_by") || "").trim() : "";
         const summarizePrompt = summarizeBy ? String(fd.get("summarize_prompt") || "").trim() : "";
+        const modelVal = targets.length === 1 ? String(fd.get("model") || "").trim() : "";
+        const thinkingVal = String(fd.get("thinking_level") || "").trim();
         const res = await api.dispatchTask({
           to: targets,
           title: String(fd.get("title") || "").trim(),
           input_text: String(fd.get("input_text") || "").trim(),
           context_id: String(fd.get("context_id") || "").trim() || undefined,
-          model: String(fd.get("model") || "").trim() || undefined,
+          ...(modelVal ? { model: modelVal } : {}),
+          ...(thinkingVal ? { thinking_level: thinkingVal } : {}),
           priority: Number(fd.get("priority") || 5),
           ...(summarizeBy ? { summarize_by: summarizeBy } : {}),
           ...(summarizePrompt ? { summarize_prompt: summarizePrompt } : {}),
@@ -883,10 +1026,12 @@ export function renderDispatchModal(root, refreshFn) {
         if (submitBtn) submitBtn.disabled = true;
         const uploadedAttachments = await uploadAllPending();
         if (submitBtn) submitBtn.textContent = "正在启动协作...";
+        const wfThinking = String(fd.get("thinking_level") || "").trim();
         const res = await api.startWorkflow({
           playbook_id: activePb.id,
           goal_text: goalText,
           steps: activeSteps,
+          ...(wfThinking ? { thinking_level: wfThinking } : {}),
           ...(uploadedAttachments.length ? { attachments: uploadedAttachments } : {}),
         });
         if (fd.get("save_step_defaults") === "1") {
@@ -943,9 +1088,11 @@ export function renderDispatchModal(root, refreshFn) {
 
         const uploadedAttachments = await uploadAllPending();
         if (submitBtn) submitBtn.textContent = "正在启动协作...";
+        const wfThinking = String(fd.get("thinking_level") || "").trim();
         const res = await api.startWorkflow({
           goal_text: goalText,
           steps: stepsPayload,
+          ...(wfThinking ? { thinking_level: wfThinking } : {}),
           ...(uploadedAttachments.length ? { attachments: uploadedAttachments } : {}),
         });
         if (fd.get("save_as_playbook") === "1") {

@@ -9,6 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import {
   clampTimeoutSec,
+  enrichWorkerSyncEntry,
+  findCliSpec,
   loadConfigJson,
   loadWorkersJson,
   sanitizeSlug,
@@ -26,6 +28,7 @@ import {
 import { runDetachedCommand } from "../core/proc.mjs";
 import { formatCliFailure, parseCliOutput, renderWorkerCommand } from "../core/receipt.mjs";
 import { SessionStore } from "../core/session-store.mjs";
+import { buildThinkingArgs, normalizeThinkingLevel } from "../core/thinking.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
 import { buildTaskPrompt, prepareTaskRunDir, sleepAbortable } from "./task-runner.mjs";
 
@@ -94,19 +97,7 @@ export class DeviceDaemon {
     this._loadWorkersIfChanged();
     const payload = this.workers
       .filter((w) => w && w.key)
-      .map((w) => ({
-        key: w.key,
-        name: w.name || w.key,
-        role: w.role || "worker",
-        platform: w.platform || "cli",
-        summary: w.summary || "",
-        skills: Array.isArray(w.skills) ? w.skills : [],
-        tools: Array.isArray(w.tools) ? w.tools : [],
-        models: Array.isArray(w.models) ? w.models : [],
-        default_model: w.default_model || "",
-        approval_policy: w.approval_policy || "never",
-        enabled: w.enabled !== false,
-      }));
+      .map((w) => enrichWorkerSyncEntry(w));
 
     const res = await this.client.syncDevice(
       this.deviceId,
@@ -216,12 +207,21 @@ export class DeviceDaemon {
     const activeTpl = prevSess?.session_id && worker.resume_command ? worker.resume_command : worker.command;
     // 命令模板已通过参数传入提示词时，不再向 stdin 重复注入 promptText
     const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(activeTpl || ""));
+    const requestedModel = String(task.model || worker.default_model || "").trim();
+    const requestedThinking = normalizeThinkingLevel(task.thinking_level || worker.default_thinking || "");
+    const thinkingSpec =
+      worker.thinking ||
+      findCliSpec(worker.platform)?.thinking ||
+      findCliSpec(worker.key)?.thinking ||
+      null;
+    const { effectiveLevel: effectiveThinking } = buildThinkingArgs(thinkingSpec, requestedThinking);
     const cmd = renderWorkerCommand({
       worker,
       prompt: promptText,
       promptFile: promptPath,
       sessionId: prevSess?.session_id || "",
-      model: task.model || worker.default_model || "",
+      model: requestedModel,
+      thinkingLevel: requestedThinking,
     });
     const timeoutSec = clampTimeoutSec(worker.timeout_sec || task.timeout_sec);
     const cwd = worker.cwd && fs.existsSync(worker.cwd) ? worker.cwd : os.homedir();
@@ -279,6 +279,10 @@ export class DeviceDaemon {
           data: {
             worker_key: worker.key,
             session_id: parsed.sessionId || prevSess?.session_id || "",
+            requested_model: requestedModel,
+            actual_model: parsed.actualModel || "",
+            thinking_level: requestedThinking,
+            effective_thinking: effectiveThinking,
           },
         });
       } else {

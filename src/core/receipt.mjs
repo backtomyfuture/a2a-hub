@@ -1,12 +1,9 @@
 // 本地 CLI 执行命令构造与输出回执解析（支持 Claude JSON、Codex JSONL、OpenCode JSON 与纯文本）。
 
-export function shellQuote(s) {
-  const str = String(s ?? "");
-  if (process.platform === "win32") {
-    return `"${str.replace(/"/g, '\\"')}"`;
-  }
-  return `'${str.replace(/'/g, "'\\''")}'`;
-}
+import { findCliSpec } from "./cli-catalog.mjs";
+import { buildThinkingArgs, isValidModelInput, shellQuote } from "./thinking.mjs";
+
+export { shellQuote };
 
 export function buildModelArgs(modelFlag, model) {
   const m = String(model || "").trim();
@@ -15,34 +12,67 @@ export function buildModelArgs(modelFlag, model) {
   return `${flag} ${shellQuote(m)}`;
 }
 
-// 用纯正则替换已知占位符，绝不使用任意代码求值。
+// 用单遍占位符替换已知模板变量，绝不使用任意代码求值，同时兼容无 {thinking_args} 的旧模板。
 export function renderWorkerCommand({
   worker,
   prompt,
   promptFile,
   sessionId = "",
   model = "",
+  thinkingLevel = "",
 }) {
   const useResume = Boolean(sessionId && worker.resume_command);
   const tpl = useResume ? worker.resume_command : worker.command;
   if (!tpl) {
     throw new Error(`Worker ${worker.key} 未配置可执行 command`);
   }
+  if (model !== undefined && model !== null && !isValidModelInput(model)) {
+    const err = new Error(`非法模型参数: ${String(model).slice(0, 40)}`);
+    err.status = 400;
+    err.statusCode = 400;
+    err.code = "invalid_model";
+    throw err;
+  }
   const effectiveModel = String(model || worker.default_model || "").trim();
+  if (!isValidModelInput(effectiveModel)) {
+    const err = new Error(`非法模型参数: ${effectiveModel.slice(0, 40)}`);
+    err.status = 400;
+    err.statusCode = 400;
+    err.code = "invalid_model";
+    throw err;
+  }
   const modelArgs = buildModelArgs(worker.model_flag, effectiveModel);
+
+  const effectiveThinking = thinkingLevel || worker.default_thinking || "";
+  const thinkingSpec =
+    worker.thinking ||
+    findCliSpec(worker.platform)?.thinking ||
+    findCliSpec(worker.key)?.thinking ||
+    null;
+  const { args: thinkingArgs } = buildThinkingArgs(thinkingSpec, effectiveThinking);
+
+  const rawTpl = String(tpl);
+  const hasThinkingToken = rawTpl.includes("{thinking_args}");
+  // 老版本 workers.json 若未包含 {thinking_args}，且存在 {model_args}，将 thinkingArgs 紧跟在 modelArgs 后。
+  const modelSlotValue =
+    !hasThinkingToken && thinkingArgs && rawTpl.includes("{model_args}")
+      ? [modelArgs, thinkingArgs].filter(Boolean).join(" ")
+      : modelArgs;
+
   const replacements = new Map([
     ["{prompt}", shellQuote(prompt)],
     ["{prompt_file}", shellQuote(promptFile)],
     ["{session}", shellQuote(sessionId)],
-    ["{model_args}", modelArgs],
+    ["{model_args}", modelSlotValue],
+    ["{thinking_args}", thinkingArgs],
     ["{model}", shellQuote(effectiveModel)],
     ["{cwd}", shellQuote(worker.cwd || process.cwd())],
   ]);
 
-  let out = String(tpl);
-  for (const [token, value] of replacements.entries()) {
-    out = out.split(token).join(value);
-  }
+  const out = rawTpl.replace(
+    /\{(?:prompt|prompt_file|session|model_args|thinking_args|model|cwd)\}/g,
+    (token) => replacements.get(token) ?? token
+  );
   return out.replace(/\s{2,}/g, " ").trim();
 }
 
@@ -92,8 +122,23 @@ function pickSessionId(obj) {
   );
 }
 
+function pickModel(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  const candidates = [
+    obj.model,
+    obj.message?.model,
+    obj.item?.model,
+    obj.response?.model,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim();
+  }
+  return "";
+}
+
 function parseEventList(events, raw) {
   let sessionId = "";
+  let actualModel = "";
   let finalResultText = "";
   const messageChunks = [];
   let lastUsage = null;
@@ -106,6 +151,10 @@ function parseEventList(events, raw) {
       sessionId = evSession;
     } else if (ev.type === "session" && ev.id) {
       sessionId = String(ev.id);
+    }
+    const evModel = pickModel(ev);
+    if (evModel) {
+      actualModel = evModel;
     }
 
     if (ev.is_error === true || ev.subtype === "failure" || ev.subtype === "error" || ev.type === "error") {
@@ -149,6 +198,7 @@ function parseEventList(events, raw) {
   return {
     text: finalResultText.trim() || messageChunks.join("\n").trim() || raw,
     sessionId,
+    actualModel,
     usage: lastUsage,
     structured: events,
     isError,
@@ -183,6 +233,7 @@ export function parseCliOutput(stdout, stderr = "") {
     return {
       text: String(stderr || "").trim(),
       sessionId: "",
+      actualModel: "",
       usage: null,
       structured: null,
       isError: false,
@@ -218,12 +269,14 @@ export function parseCliOutput(stdout, stderr = "") {
       extracted ||
       (typeof candidate === "string" ? candidate : candidate !== undefined ? JSON.stringify(candidate) : raw);
     const sessionId = pickSessionId(parsedJson);
+    const actualModel = pickModel(parsedJson);
     const usage =
       parsedJson.usage ||
       (parsedJson.total_cost_usd !== undefined ? { total_cost_usd: parsedJson.total_cost_usd } : null);
     return {
       text: typeof text === "string" ? text : JSON.stringify(text),
       sessionId,
+      actualModel,
       usage,
       structured: parsedJson,
       isError,
@@ -241,6 +294,7 @@ export function parseCliOutput(stdout, stderr = "") {
   return {
     text: raw,
     sessionId: "",
+    actualModel: "",
     usage: null,
     structured: null,
     isError: false,

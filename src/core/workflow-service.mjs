@@ -13,6 +13,7 @@ import { actorCanReadTask, actorCanSeeTask, deviceOwnsAgent, isSelfIdentifiedSen
 import { controlKeysIn } from "./config.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
 import { TERMINAL_STATES } from "./task-service.mjs";
+import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 
 const HANDOFF_INLINE_LIMIT = 6000;
 const HANDOFF_PREVIEW_LEN = 2500;
@@ -451,6 +452,7 @@ export class WorkflowService {
           actor: this._stepActorFromRun(run),
           trustedFileIds,
           model: step.model || "",
+          thinkingLevel: step.thinking_level || "",
           priority: step.priority || 5,
           ...(step.timeout_sec !== undefined ? { timeoutSec: step.timeout_sec } : {}),
           ...(step.max_retries !== undefined ? { maxRetries: step.max_retries } : {}),
@@ -514,12 +516,18 @@ export class WorkflowService {
     actor = null,
     contextId = "",
     priority = 5,
+    thinkingLevel = "",
+    thinking_level = "",
     timeoutSec = undefined,
     maxRetries = undefined,
   } = {}) {
     if (actor?.kind === "device") {
       throw makeError("电脑宿主凭据不可发起协作流程", 403, "forbidden");
     }
+    const defaultThinking = normalizeThinkingLevel(
+      thinkingLevel !== "" ? thinkingLevel : thinking_level,
+      { strict: true }
+    );
     const goal = String(goalText || "").trim();
     if (!goal) {
       throw makeError("请填写任务目标内容", 400, "missing_goal");
@@ -565,6 +573,7 @@ export class WorkflowService {
           agents: validTargets,
           mode: validTargets.length > 1 ? "parallel" : st.mode,
           model: String(st.model || "").trim(),
+          thinking_level: st.thinking_level || defaultThinking,
           priority: safePriority,
           ...(effTimeoutSec !== undefined ? { timeout_sec: effTimeoutSec } : {}),
           ...(effMaxRetries !== undefined ? { max_retries: effMaxRetries } : {}),
@@ -671,6 +680,8 @@ export class WorkflowService {
     contextId = "",
     priority = 5,
     model = "",
+    thinkingLevel = "",
+    thinking_level = "",
     timeoutSec = undefined,
     maxRetries = undefined,
   } = {}) {
@@ -680,6 +691,14 @@ export class WorkflowService {
     const sumId = String(summarizeBy || "").trim();
     if (!targets.length) throw makeError("请至少指定 1 位执行 Agent", 400, "missing_target");
     if (!sumId) throw makeError("请指定负责综合汇总的 Agent (summarize_by)", 400, "missing_summarizer");
+
+    const normThinking = normalizeThinkingLevel(
+      thinkingLevel !== "" ? thinkingLevel : thinking_level,
+      { strict: true }
+    );
+    if (!isValidModelInput(model)) {
+      throw makeError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
+    }
 
     const safeParams = params && typeof params === "object" && !Array.isArray(params) ? params : {};
     const forbidden = controlKeysIn(safeParams);
@@ -702,6 +721,7 @@ export class WorkflowService {
         confirm_after: false,
         optional: false,
         model: String(model || "").trim(),
+        thinking_level: normThinking,
         ...(Object.keys(safeParams).length ? { params: safeParams } : {}),
       },
       {
@@ -742,12 +762,21 @@ export class WorkflowService {
       actor = null,
       priority = 5,
       model = "",
+      thinkingLevel = "",
+      thinking_level = "",
       timeoutSec = undefined,
       maxRetries = undefined,
     } = {}
   ) {
     if (!actor) {
       throw makeError("缺少调用身份上下文，禁止越权接力", 403, "forbidden");
+    }
+    const normThinking = normalizeThinkingLevel(
+      thinkingLevel !== "" ? thinkingLevel : thinking_level,
+      { strict: true }
+    );
+    if (!isValidModelInput(model)) {
+      throw makeError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
     }
     let createdHandoffId = null;
     try {
@@ -836,6 +865,7 @@ export class WorkflowService {
               confirm_after: false,
               optional: false,
               model: String(model || "").trim(),
+              thinking_level: normThinking,
             },
             {
               key: "summarize",
@@ -919,6 +949,7 @@ export class WorkflowService {
           actor,
           trustedFileIds,
           model,
+          thinkingLevel: normThinking,
           priority,
           ...(timeoutSec !== undefined ? { timeoutSec } : {}),
           ...(maxRetries !== undefined ? { maxRetries } : {}),
