@@ -16,7 +16,7 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 - `src/core/approval-sign.mjs`：Ed25519 审批签名与验签（私钥存于 `<configDir>/approval_key.pem`），以及执行端统一验签入口 `verifyTaskApproval`。
 - `src/core/approval-links.mjs` / `src/server/approval-page.mjs`：一次性审批链接（HMAC 令牌、限时、单次使用）与 `/approve/<令牌>` 确认页；审批超时等设置解析。
 - `src/core/feishu-ws.mjs` / `src/core/feishu-approval.mjs`：零依赖飞书长连接（pbbp2 帧协议）与飞书应用审批卡片渠道（审批人白名单）。
-- `src/templates/`：13 套单轨内置平台模板（`DEFAULT_AGENT_TEMPLATES`，由 `src/templates/index.mjs` 聚合 `src/templates/platforms/`；含 5 套纯 MCP 模板与 8 套 HTTP/CLI 模板，每套唯一绑定 `connect_mode: "mcp" | "http"` 并同步 `preferred_connect`）。配置目录若有 `agent_templates.json`，自定义模板会保留，内置元数据默认随新版刷新。`src/core/templates.mjs` 只做兼容重导出，供既有 import 路径使用。
+- `src/templates/`：14 套单轨内置平台模板（`DEFAULT_AGENT_TEMPLATES`，由 `src/templates/index.mjs` 聚合 `src/templates/platforms/`；含 7 套纯 MCP 模板与 7 套 HTTP/CLI 模板，每套唯一绑定 `connect_mode: "mcp" | "http"` 并同步 `preferred_connect`）。配置目录若有 `agent_templates.json`，自定义模板会保留，内置元数据默认随新版刷新。`src/core/templates.mjs` 只做兼容重导出，供既有 import 路径使用。
 - `src/core/webhooks.mjs` / `src/core/notifier.mjs` / `src/core/cron.mjs` / `src/core/schedules.mjs`：HMAC-SHA256 签名 Webhook 门铃（`redirect: "manual"` 防 SSRF 重定向）、飞书/Bark/Telegram/通用 Webhook 机主实时推送（含敏感凭据脱敏截断与 `schedule.leader_changed` 总管改定时审计推送）、零依赖 5 段 IANA 时区 Cron 引擎（含连续触发最小间隔检测）与双模式定时调度（`hub` 中台触发，允许 Leader 在 ≥ 30 分钟护栏内管理 + `edge` 外部自管只读铁律与打卡告警）。
 - `src/core/receipt.mjs` / `src/core/session-store.mjs` / `src/core/proc.mjs` / `src/core/thinking.mjs`：CLI 命令安全渲染、`stdout` JSON/JSONL 解析、`(context_id, worker_key)` 会话续接，以及思考等级规范化/CLI 参数构造（`off | low | medium | high | max`）与模型参数防注入校验。
 - `src/core/hub-runtime.mjs`：单进程拉起 Hub（SQLite + HTTP 网关 + 本机 `DeviceDaemon`）。
@@ -26,7 +26,7 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 - `src/client/`：`GatewayClient`、`DeviceDaemon`（支持 `maxConcurrent` 真并发池 + 同 `(context_id, worker_key)` 串行锁）、`AgentDaemon` 与 `inbox`/`present`/`schedule` CLI 实现。
 - `src/cli/`：`setup.mjs`、`doctor.mjs`、`expose.mjs`（Tailscale Funnel 与 Cloudflare WAF Bot 探针）、`service.mjs`（macOS LaunchAgent / Linux systemd + `--ensure` / Windows schtasks）、`self-restart.mjs`、`update.mjs`。后四者属于自启/自更新冻结区，非必要不顺手改。
 - `src/web/`：零构建原生 HTML + CSS + Browser ESM Web 控制台。主导航是 `首页概览`、`Agent 与电脑`、`任务记录`、`定时任务`；右上角是 `设置` 与 `接入 Agent / 电脑`。
-- `docs/ecosystem.md`：26 种本机 CLI 与 13 套云端/桌面单轨模板的完整清单。`docs/community-deploy/` 是 Fly.io / Render / Zeabur 的社区部署参考（不随 CI 验证）。
+- `docs/ecosystem.md`：26 种本机 CLI 与 14 套云端/桌面单轨模板的完整清单。`docs/community-deploy/` 是 Fly.io / Render / Zeabur 的社区部署参考（不随 CI 验证）。
 - `skills/`：2×2 四类 Skill（`ah`、`ah-inbox`、`a2a-leader`、`a2a-worker`）与轻量检查脚本 `skills/a2a-check/`。
 - `tests/`：内置 `node:test` 测试集。`scripts/check-docs.mjs`：文档与语法守门。
 

@@ -549,9 +549,9 @@ test("MCP Stdio (`ah mcp`): 通过 stdin/stdout 行级 JSON-RPC 2.0 桥接转发
   }
 });
 
-test("Templates Single-Track Connect: 5 套纯 MCP 模板 + 8 套 HTTP/CLI 模板单轨契约与平台专属 MCP 提示词", () => {
-  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 13);
-  for (const mcpId of ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot"]) {
+test("Templates Single-Track Connect: 7 套纯 MCP 模板 + 7 套 HTTP/CLI 模板单轨契约与平台专属 MCP 提示词", () => {
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 14);
+  for (const mcpId of ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today"]) {
     const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === mcpId);
     assert.ok(tpl, `模板应包含 ${mcpId}`);
     assert.equal(tpl.connect_mode, "mcp", `${mcpId} 应声明 connect_mode=mcp`);
@@ -572,6 +572,12 @@ test("Templates Single-Track Connect: 5 套纯 MCP 模板 + 8 套 HTTP/CLI 模�
   assert.equal(quickTpl.mcp_config_tab, "http_json");
   assert.equal(quickTpl.hint.includes("HTTP 提示词"), false);
 
+  for (const oauthMcpId of ["instinct", "today"]) {
+    const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === oauthMcpId);
+    assert.equal(tpl.mcp_auth_style, "oauth", `${oauthMcpId} 应优先走 OAuth 认证`);
+    assert.equal(tpl.mcp_config_tab, "http_json");
+  }
+
   for (const httpId of [
     "muse",
     "workbuddy",
@@ -579,7 +585,6 @@ test("Templates Single-Track Connect: 5 套纯 MCP 模板 + 8 套 HTTP/CLI 模�
     "xiaodou",
     "lingguang",
     "qwen",
-    "today",
     "generic-http",
   ]) {
     const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === httpId);

@@ -12,5 +12,5 @@ export const meta = {
   mcp_auth_style: "oauth",
   summary_hint: "",
   hint: "适合 Claude Desktop、Cursor、Cherry Studio、OpenClaw 等任何支持 MCP 的客户端（默认每 5 分钟定时轮询，支持 OAuth 免密连接或手动 MCP 配置）",
-  intro: "你是接入个人版 a2a-hub 编排中台的通用 MCP 助手，支持 Claude Desktop、Cursor、Cherry Studio、OpenClaw 等客户端。",
+  intro: "你是连接在个人版 a2a-hub 编排中台上的通用 MCP Agent。",
 };
