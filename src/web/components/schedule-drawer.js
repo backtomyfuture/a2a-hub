@@ -102,6 +102,7 @@ function stepStatusInfo(status) {
   if (status === "running") return { dot: "is-run", text: "执行中" };
   if (status === "waiting_confirm") return { dot: "is-warn", text: "待你确认" };
   if (status === "paused_error") return { dot: "is-fail", text: "出错暂停" };
+  if (status === "skipped") return { dot: "is-muted", text: "已跳过" };
   if (status === "canceled") return { dot: "is-fail", text: "已终止" };
   return { dot: "is-idle", text: "待触发" };
 }
@@ -136,6 +137,7 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
               name: st.name || (arr.length === 1 ? "执行任务" : `第 ${idx + 1} 步`),
               agents: Array.isArray(st.agents) ? st.agents : [],
               instruction: String(st.instruction || "").trim(),
+              gate: Boolean(st.gate),
             }))
           : legacyTo.length
             ? [{ key: "step-1", name: legacyTo.length > 1 ? "多方并行执行" : "执行任务", agents: legacyTo, instruction: "" }]
@@ -206,7 +208,9 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
                   })
                   .join("")}
               </div>`
-            : `${renderAgentTags(st.agents, agentMap)}${!run && st.instruction ? `<div class="muted" style="font-size:12px;margin-top:6px">${escapeHtml(st.instruction)}</div>` : ""}`;
+            : ss.status === "skipped"
+              ? `${renderAgentTags(st.agents, agentMap)}<div class="muted" style="font-size:12px;margin-top:6px">${escapeHtml(ss.skip_reason || "前序检查关卡已判定无需继续，本步已跳过")}</div>`
+              : `${renderAgentTags(st.agents, agentMap)}${!run && st.instruction ? `<div class="muted" style="font-size:12px;margin-top:6px">${escapeHtml(st.instruction)}</div>` : ""}`;
 
           return `
             <div class="sch-run-step card" style="padding:10px 12px;background:var(--bg)">
@@ -214,6 +218,7 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
                 <div class="row" style="gap:6px">
                   <span class="status-dot ${stInfo.dot}"></span>
                   <strong style="font-size:12px">第 ${idx + 1} 步 · ${escapeHtml(st.name || `第 ${idx + 1} 步`)}</strong>
+                  ${st.gate && idx < steps.length - 1 ? `<span class="tag-subtle">检查关卡</span>` : ""}
                   ${st.key === "summarize" ? `<span class="tag-subtle">收尾</span>` : ""}
                 </div>
                 <div class="row" style="gap:6px">

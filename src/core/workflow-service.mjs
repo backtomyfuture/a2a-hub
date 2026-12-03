@@ -14,7 +14,7 @@ import { assertAgentAcceptsDispatch } from "./capabilities.mjs";
 import { controlKeysIn } from "./config.mjs";
 import { evaluateReceiptQuality } from "./mcp/present.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
-import { TERMINAL_STATES } from "./task-service.mjs";
+import { normalizeFlowAction, TERMINAL_STATES } from "./task-service.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 
 const HANDOFF_INLINE_LIMIT = 6000;
@@ -40,6 +40,33 @@ function attachmentDisplayName(att, fallback = "attachment") {
   if (!att) return fallback;
   if (typeof att === "string") return att.split("/").pop()?.slice(0, 200) || fallback;
   return String(att.name || att.uri || att.url || att.id || fallback).slice(0, 200);
+}
+
+// 仅在编排判定时读取有效 flow_action：结构化字段优先，缺省时兼容纯文本 CLI 末行哨兵。
+export function resolveEffectiveFlowAction(task) {
+  const direct = normalizeFlowAction(task?.receipt?.flow_action, { strict: false });
+  if (direct) return direct;
+  const lines = String(task?.receipt?.text || "").split(/\r?\n/);
+  let lastLine = "";
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i].trim();
+    if (trimmed) {
+      lastLine = trimmed;
+      break;
+    }
+  }
+  if (!lastLine) return "";
+  let cleaned = lastLine;
+  for (let i = 0; i < 4; i++) {
+    const next = cleaned
+      .replace(/^`+([\s\S]*?)`+$/, "$1")
+      .replace(/^\*\*([\s\S]*?)\*\*$/, "$1")
+      .trim();
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  const m = /^\[A2A_FLOW:\s*(CONTINUE|STOP)\]$/i.exec(cleaned);
+  return m ? m[1].toLowerCase() : "";
 }
 
 export class WorkflowService {
@@ -460,6 +487,17 @@ export class WorkflowService {
       sections.push(`> 注意：以下历史附件已过期无法附带：${[...new Set(expiredNames)].join("、")}`);
     }
 
+    if (step?.gate === true && stepIndex < totalSteps - 1) {
+      sections.push(
+        [
+          "【检查关卡 · 必须明确给出流向判定】",
+          "- 需要继续后续步骤：回执 `flow_action=\"continue\"`（纯文本 CLI 在回复最后单独一行写 `[A2A_FLOW: CONTINUE]`）",
+          "- 无需继续、直接结束本轮：回执 `flow_action=\"stop\"`（纯文本 CLI 在回复最后单独一行写 `[A2A_FLOW: STOP]`），并在 `summary` 写明原因",
+          "- 未明确表态时，中台将默认拦截后续步骤并告警。",
+        ].join("\n")
+      );
+    }
+
     const seen = new Set();
     const mergedAttachments = [];
     for (const att of [...baseAttachments, ...extraAttachments]) {
@@ -547,6 +585,9 @@ export class WorkflowService {
           ...(feedback ? { feedback } : {}),
           summary: "",
           skipped_failed: [],
+          gate_blocked: false,
+          flow_action: "",
+          skip_reason: "",
           error: "",
           started_at: now,
           completed_at: null,
@@ -1075,6 +1116,67 @@ export class WorkflowService {
     }
   }
 
+  _completeEarlyStop(run, stepIdx, stepStates, stopTasks, stepSummary, { skippedFailed = null, now = Date.now() } = {}) {
+    const totalSteps = Array.isArray(run.steps) ? run.steps.length : 0;
+    const stepDef = run.steps?.[stepIdx];
+    const curState = stepStates[stepIdx] || {};
+    const reason = stopTasks
+      .map((t) =>
+        String(t.receipt?.summary || t.receipt?.text || "")
+          .replace(/(?:^|\n)\s*\**`?\[A2A_FLOW:\s*(?:CONTINUE|STOP)\]`?\**\s*(?=\n|$)/gi, "")
+          .replace(/\s+/g, " ")
+          .trim()
+      )
+      .filter(Boolean)
+      .join("；")
+      .slice(0, 200);
+    const stepLabel = stepDef?.name || curState.name || `第 ${stepIdx + 1} 步`;
+    const skipReason = (reason
+      ? `第 ${stepIdx + 1} 步「${stepLabel}」判定无需继续：${reason}`
+      : `第 ${stepIdx + 1} 步「${stepLabel}」判定无需继续`
+    ).slice(0, 240);
+
+    stepStates[stepIdx] = {
+      ...curState,
+      status: "completed",
+      flow_action: "stop",
+      gate_blocked: false,
+      ...(Array.isArray(skippedFailed) ? { skipped_failed: skippedFailed } : {}),
+      summary: stepSummary,
+      error: "",
+      completed_at: now,
+    };
+    for (let i = stepIdx + 1; i < totalSteps; i++) {
+      stepStates[i] = {
+        ...stepStates[i],
+        status: "skipped",
+        skip_reason: skipReason,
+        error: "",
+        completed_at: now,
+      };
+    }
+    const finished = this.store.updateWorkflowRun(run.id, {
+      status: "completed",
+      step_states: stepStates,
+      final_summary: stepSummary,
+      error_message: null,
+      completed_at: now,
+    });
+    this._syncScheduleActivity(finished, "completed", now);
+    const seq = this.store.nextSeq();
+    this.store.emitChange({
+      type: "workflow.completed",
+      seq,
+      runId: finished.id,
+      contextId: finished.context_id,
+      fromNode: finished.from_node,
+      title: finished.title,
+      summary: stepSummary.slice(0, 240),
+      early_stopped: true,
+    });
+    return { run: finished, tasks: [] };
+  }
+
   _advanceOrComplete(run, { confirmNote = "" } = {}) {
     const nextIdx = Number(run.current_step_index ?? 0) + 1;
     const steps = run.steps || [];
@@ -1281,7 +1383,7 @@ export class WorkflowService {
         ...st,
         task_ids: nextIds,
         all_task_ids: nextAll,
-        ...(isCurPaused ? { status: "running", error: "" } : {}),
+        ...(isCurPaused ? { status: "running", gate_blocked: false, error: "" } : {}),
       };
       const updatedRun = this.store.updateWorkflowRun(run.id, {
         step_states: stepStates,
@@ -1353,12 +1455,71 @@ export class WorkflowService {
 
       const stepSummary = this._formatTasksOutput(stepTasks, { maxPerTask: 16000 });
       const stepDef = run.steps?.[stepIdx];
+      const totalSteps = Array.isArray(run.steps) ? run.steps.length : 0;
       const now = Date.now();
+      let stepFlowAction = "";
+
+      if (stepIdx < totalSteps - 1) {
+        const actions = stepTasks.map((t) => ({ task: t, action: resolveEffectiveFlowAction(t) }));
+        const stopItems = actions.filter((a) => a.action === "stop");
+        if (stopItems.length > 0) {
+          this._completeEarlyStop(
+            run,
+            stepIdx,
+            stepStates,
+            stopItems.map((a) => a.task),
+            stepSummary,
+            { now }
+          );
+          return;
+        }
+
+        if (stepDef?.gate === true && actions.some((a) => a.action !== "continue")) {
+          const missingNames = actions
+            .filter((a) => a.action !== "continue")
+            .map((a) => this._agentDisplayName(a.task.to_agent_id));
+          const stepLabel = stepDef.name || curState.name || `第 ${stepIdx + 1} 步`;
+          const errMsg = `第 ${stepIdx + 1} 步「${stepLabel}」检查关卡未收到明确放行/停止判定 flow_action（${missingNames.join("、")}），已拦截后续步骤以防误执行`;
+          stepStates[stepIdx] = {
+            ...curState,
+            status: "paused_error",
+            gate_blocked: true,
+            summary: stepSummary,
+            error: errMsg,
+            completed_at: now,
+          };
+          const paused = this.store.updateWorkflowRun(run.id, {
+            status: "paused_error",
+            step_states: stepStates,
+            error_message: errMsg,
+          });
+          this._syncScheduleActivity(paused, "paused_error");
+          const seq = this.store.nextSeq();
+          this.store.emitChange({
+            type: "workflow.paused_error",
+            seq,
+            runId: paused.id,
+            contextId: paused.context_id,
+            fromNode: paused.from_node,
+            stepIndex: stepIdx,
+            stepName: curState.name,
+            title: paused.title,
+            error: errMsg,
+          });
+          return;
+        }
+
+        if (actions.every((a) => a.action === "continue")) {
+          stepFlowAction = "continue";
+        }
+      }
 
       if (stepDef?.confirm_after) {
         stepStates[stepIdx] = {
           ...curState,
           status: "waiting_confirm",
+          gate_blocked: false,
+          ...(stepFlowAction ? { flow_action: stepFlowAction } : {}),
           summary: stepSummary,
           error: "",
           completed_at: now,
@@ -1387,6 +1548,8 @@ export class WorkflowService {
       stepStates[stepIdx] = {
         ...curState,
         status: "completed",
+        gate_blocked: false,
+        ...(stepFlowAction ? { flow_action: stepFlowAction } : {}),
         summary: stepSummary,
         error: "",
         completed_at: now,
@@ -1487,6 +1650,9 @@ export class WorkflowService {
           status: "pending",
           task_ids: [],
           skipped_failed: [],
+          gate_blocked: false,
+          flow_action: "",
+          skip_reason: "",
           error: "",
           summary: "",
           completed_at: null,
@@ -1531,7 +1697,7 @@ export class WorkflowService {
       const stepTasks = curState.task_ids.map((id) => this.store.getTask(id)).filter(Boolean);
       const failed = stepTasks.filter((t) => this._isFailedStepTask(t));
       if (!failed.length) {
-        if (stepTasks.length < curState.task_ids.length) {
+        if (stepTasks.length < curState.task_ids.length || curState.gate_blocked === true) {
           const res = this._dispatchStep(run, stepIdx);
           return { workflow_run: res.run, tasks: res.tasks };
         }
@@ -1595,9 +1761,27 @@ export class WorkflowService {
         ),
       }));
 
+      const totalSteps = Array.isArray(run.steps) ? run.steps.length : 0;
+      const stopTasks = stepIdx < totalSteps - 1
+        ? completedTasks.filter((t) => resolveEffectiveFlowAction(t) === "stop")
+        : [];
+      if (stopTasks.length > 0) {
+        // 并行步中若有已完成节点明确判定 stop，跳过失败节点时仍须尊重 stop 优先原则，绝不误派后续步骤
+        const res = this._completeEarlyStop(
+          run,
+          stepIdx,
+          stepStates,
+          stopTasks,
+          completedSummary || curState?.summary || "(已跳过失败步骤并按 stop 早退)",
+          { skippedFailed, now }
+        );
+        return { workflow_run: res.run, tasks: res.tasks };
+      }
+
       stepStates[stepIdx] = {
         ...curState,
         status: "completed",
+        gate_blocked: false,
         summary: completedSummary || curState?.summary || "(已跳过失败步骤继续)",
         skipped_failed: skippedFailed,
         error: "",

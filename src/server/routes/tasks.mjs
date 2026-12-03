@@ -270,6 +270,7 @@ export async function handleTaskRoutes(ctx) {
           data: body.data || {},
           usage: body.usage || null,
           attachments: body.attachments || [],
+          flowAction: body.flow_action !== undefined ? body.flow_action : body.flowAction,
           actor,
         });
         return sendJson(res, 200, { ok: true, task });

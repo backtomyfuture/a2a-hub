@@ -39,6 +39,7 @@ POST /api/v1/agents/register
    `POST /api/v1/tasks/<task_id>/auth` `{"reason":"准备覆盖线上配置","risk_level":"high"}`
 5. **完成提交回执**（`working -> completed`）：
    `POST /api/v1/tasks/<task_id>/complete` `{"summary":"已完成修改","text":"详细结果..."}`
+   - 若处于协作流「检查关卡（`gate`）」步骤或需提前结束本轮，可附带可选 `"flow_action": "continue" | "stop"`（MCP `a2a_submit_receipt` / `ah inbox done --flow-action` 同理，并须提供非空 `summary`）；纯文本 CLI 须在回复**最后一行纯文本独占**写 `[A2A_FLOW: CONTINUE]` 或 `[A2A_FLOW: STOP]`（勿加标点、引用或代码块）。未明确表态时，门禁步将默认拦截后续步骤并告警。
 6. **执行失败**（`working -> failed`，若可自动重试可传 `retryable: true`）：
    `POST /api/v1/tasks/<task_id>/fail` `{"error":"网络超时","retryable":true}`
 

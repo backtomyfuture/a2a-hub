@@ -929,6 +929,7 @@ button.run-bar:hover { transform: scaleY(1.18); opacity: 0.9; }
 .status-dot.is-fail { background: var(--danger); }
 .status-dot.is-warn { background: var(--warning); }
 .status-dot.is-idle { background: var(--muted); opacity: 0.55; }
+.status-dot.is-muted { background: var(--muted); opacity: 0.4; }
 .status-dot.is-run {
   background: var(--primary);
   box-shadow: 0 0 0 3px var(--primary-soft);
@@ -1719,6 +1720,7 @@ form.action-reply-row { grid-template-columns: minmax(0, 1fr) auto auto; }
 .wf-step-node.is-running { border-color: var(--primary); background: color-mix(in srgb, var(--primary-soft) 55%, var(--surface)); }
 .wf-step-node.is-waiting { border-color: var(--warning); background: color-mix(in srgb, var(--warning-soft) 55%, var(--surface)); }
 .wf-step-node.is-error { border-color: var(--danger); background: color-mix(in srgb, var(--danger-soft) 55%, var(--surface)); }
+.wf-step-node.is-skipped { opacity: 0.6; border-style: dashed; background: var(--bg); }
 .wf-step-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; font-weight: 600; }
 .wf-step-agents { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); min-width: 0; }
 

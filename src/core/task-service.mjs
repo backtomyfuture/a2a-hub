@@ -46,6 +46,24 @@ export function canTransition(from, to) {
   return Boolean(ALLOWED_TRANSITIONS[from]?.has(to));
 }
 
+// 统一归一化回执流向控制字段 flow_action，避免非法值被静默忽略。
+export function normalizeFlowAction(raw, { strict = true } = {}) {
+  if (raw === undefined || raw === null) return "";
+  if (typeof raw !== "string") {
+    if (strict) {
+      throw makeError("无效的 flow_action（仅允许 continue 或 stop）", 400, "invalid_flow_action");
+    }
+    return "";
+  }
+  const v = raw.trim().toLowerCase();
+  if (!v) return "";
+  if (v === "continue" || v === "stop") return v;
+  if (strict) {
+    throw makeError(`无效的 flow_action "${raw}"（仅允许 continue 或 stop）`, 400, "invalid_flow_action");
+  }
+  return "";
+}
+
 function makeError(message, statusCode = 400, code = "bad_request") {
   const err = new Error(message);
   err.statusCode = statusCode;
@@ -695,8 +713,10 @@ export class TaskService {
     return Boolean(row);
   }
 
-  complete(taskId, { actorId, summary = "", text = "", artifacts = [], deliverables = [], data = {}, usage = null, attachments = [], actor = null } = {}) {
+  complete(taskId, { actorId, summary = "", text = "", artifacts = [], deliverables = [], data = {}, usage = null, attachments = [], flowAction, flow_action, actor = null } = {}) {
     const normalizedDeliverables = normalizeDeliverables(deliverables, { strict: true });
+    const rawFlowAction = flowAction !== undefined ? flowAction : flow_action;
+    const normFlowAction = normalizeFlowAction(rawFlowAction, { strict: true });
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeError("任务不存在", 404, "task_not_found");
@@ -720,6 +740,7 @@ export class TaskService {
         artifacts: Array.isArray(artifacts) ? artifacts : [],
         attachments: normalizedAttachments,
         ...(mergedDeliverables.length ? { deliverables: mergedDeliverables } : {}),
+        ...(normFlowAction ? { flow_action: normFlowAction } : {}),
         data: data && typeof data === "object" ? data : {},
         usage: usage || null,
         completed_by: String(actorId || task.to_agent_id),
@@ -794,6 +815,7 @@ export class TaskService {
         seq,
         taskId: task.id,
         contextId: task.context_id,
+        runId: task.run_id ?? null,
         fromNode: task.from_node,
         agentId: task.to_agent_id,
         deviceId: ag?.device_id ?? null,

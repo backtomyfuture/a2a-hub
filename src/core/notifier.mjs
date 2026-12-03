@@ -231,6 +231,8 @@ export class ExternalNotifier {
       return;
     }
     if (event.type === "workflow.completed") {
+      // 检查关卡主动早退属正常静默结束，即使 AH_NOTIFY_ON=all 也不打扰机主
+      if (event.early_stopped === true) return;
       const mode = String(this.env.AH_NOTIFY_ON || "action").toLowerCase();
       if (mode !== "all") return;
       const dedupeKey = `workflow.completed:${event.runId || ""}:${event.seq || 0}`;
@@ -272,8 +274,8 @@ export class ExternalNotifier {
       return;
     }
     if (!event.taskId) return;
-    // 属于协作流的任务失败由 workflow.paused_error 统一推送更清晰的步骤级告警，避免同一失败重复推两条
-    if (event.type === "task.failed" && event.runId) return;
+    // 属于协作流的任务终态由 workflow.paused_error / workflow.completed 统一按流程粒度推送，避免步骤级重复打扰或早退漏推
+    if ((event.type === "task.failed" || event.type === "task.completed") && event.runId) return;
     const mode = String(this.env.AH_NOTIFY_ON || "action").toLowerCase();
     const actionable = ["task.auth_required", "task.input_required", "task.failed"].includes(event.type);
     const completed = event.type === "task.completed";

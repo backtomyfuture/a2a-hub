@@ -150,6 +150,7 @@ export class WebhookDispatcher {
           step_index: event.stepIndex ?? null,
           step_name: event.stepName || "",
           title: event.title || "",
+          ...(event.early_stopped === true ? { early_stopped: true } : {}),
           hub_url: hubUrl,
           timestamp: Date.now(),
         };

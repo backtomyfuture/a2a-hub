@@ -527,14 +527,24 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const tasks = store
       .listTasks({ run_id: run.id, order: "asc", limit: 200 })
       .filter((t) => actorCanReadTask(ctx.rawActor, t, store));
+    const curStepIdx = Number(run.current_step_index ?? 0);
+    const curStepState = run.step_states?.[curStepIdx];
+    let nextActionHint = "";
+    if (run.status === "waiting_confirm") {
+      nextActionHint = "当前停在人工确认卡点，请提醒机主在控制台或手机通知中确认通过或退回修改";
+    } else if (run.status === "paused_error") {
+      nextActionHint = curStepState?.gate_blocked
+        ? "当前检查关卡未收到明确 flow_action（continue/stop）放行判定，已暂停拦截后续步骤；请提醒机主在控制台重跑本步、跳过继续或终止流程"
+        : "当前步骤执行异常暂停，请提醒机主在控制台重试失败项、跳过继续或终止流程";
+    } else if (run.status === "completed" && Array.isArray(run.step_states) && run.step_states.some((s) => s?.status === "skipped")) {
+      nextActionHint = "检查关卡已判定无需继续，本轮已提前完成并跳过后续步骤";
+    }
     return {
       ok: true,
       run,
       workflow_run: run,
       tasks,
-      ...(run.status === "waiting_confirm"
-        ? { next_action_hint: "当前停在人工确认卡点，请提醒机主在控制台或手机通知中确认通过或退回修改" }
-        : {}),
+      ...(nextActionHint ? { next_action_hint: nextActionHint } : {}),
     };
   }
 
@@ -1034,6 +1044,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         text,
         deliverables: Array.isArray(args.deliverables) ? args.deliverables : [],
         attachments: Array.isArray(args.attachments) ? args.attachments : [],
+        flowAction: args.flow_action !== undefined ? args.flow_action : args.flowAction,
         actor: ctx.rawActor,
       });
       return { ok: true, task };

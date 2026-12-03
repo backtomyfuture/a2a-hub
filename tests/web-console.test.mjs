@@ -3264,3 +3264,230 @@ test("Web Console Hub 定时统一分步工作流编辑器、抽屉本轮过程�
     setState({ showScheduleModal: null, selectedScheduleKey: null, scheduleDrawerTab: "run", state: null });
   }
 });
+
+test("Web Console Issue #90: schedule-form 条件门禁开关、schedule-drawer 跳过态与 threads 灰态步进条", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const {
+    createHubFormDraft,
+    renderHubStepsEditor,
+    buildHubSchedulePayload,
+  } = await import("../src/web/components/schedule-form.js");
+  const {
+    renderScheduleDrawer,
+    clearScheduleDrawerCache,
+  } = await import("../src/web/components/schedule-drawer.js");
+  const { renderThreadsView } = await import("../src/web/views/threads.js");
+  const { api } = await import("../src/web/api.js");
+
+  const agents = [
+    { id: "muse", name: "Muse", kind: "cloud", role: "leader", enabled: true, online: true },
+    { id: "mac--codex", name: "Codex CLI", kind: "device-worker", device_id: "mac", role: "worker", enabled: true, online: true },
+    { id: "mac--claude", name: "Claude CLI", kind: "device-worker", device_id: "mac", role: "worker", enabled: true, online: true },
+  ];
+  const devices = [{ id: "mac", name: "我的 Mac", online: true }];
+
+  // 1) 单步且无 summarizeBy 时不渲染 gate 复选框；多步或有 summarizeBy 时仅非绝对最后一步展示
+  const singleDraft = createHubFormDraft({
+    prefill: { input_text: "单步任务", steps: [{ name: "唯一一步", agents: ["mac--codex"], gate: true }] },
+  });
+  const singleHtml = renderHubStepsEditor(singleDraft, agents, devices, []);
+  assert.equal(singleHtml.includes("data-sch-step-gate"), false, "单步且无收尾时不应显示门禁勾选框");
+  const singlePayload = buildHubSchedulePayload(singleDraft, { isCreate: true });
+  assert.equal("gate" in singlePayload.task_template.steps[0], false, "绝对最后一步保存时不得传 gate: true");
+
+  singleDraft.summarizeBy = "muse";
+  const singleWithSumHtml = renderHubStepsEditor(singleDraft, agents, devices, []);
+  assert.ok(singleWithSumHtml.includes('data-sch-step-gate="0"'), "有收尾 Agent 时第 1 步应显示门禁勾选框");
+  assert.ok(singleWithSumHtml.includes("检查关卡（需明确放行才继续）"));
+  const singleWithSumPayload = buildHubSchedulePayload(singleDraft, { isCreate: true });
+  assert.equal(singleWithSumPayload.task_template.steps[0].gate, true);
+
+  // 2) 回填已有 gate=true，并验证多步时最后一步（无收尾）不显示 gate
+  const multiDraft = createHubFormDraft({
+    existing: {
+      id: "resign-sch",
+      agent_id: "__hub__",
+      name: "重签检查",
+      cron_expr: "0 9 * * *",
+      timezone: "Asia/Shanghai",
+      task_template: {
+        input_text: "检查证书",
+        steps: [
+          { name: "检查", agents: ["mac--codex"], instruction: "查到期", gate: true },
+          { name: "重签", agents: ["mac--claude"], instruction: "重签", gate: false },
+        ],
+      },
+    },
+  });
+  assert.equal(multiDraft.steps[0].gate, true);
+  assert.equal(multiDraft.steps[1].gate, false);
+  const multiHtml = renderHubStepsEditor(multiDraft, agents, devices, []);
+  assert.ok(multiHtml.includes('data-sch-step-gate="0"'));
+  assert.equal(multiHtml.includes('data-sch-step-gate="1"'), false, "无收尾时最后一步不应显示门禁勾选框");
+
+  // 3) schedule-drawer 展示「检查关卡」徽标与 skipped 步骤原因（不误显示「待触发」）
+  const origGetWorkflow = api.getWorkflow;
+  clearScheduleDrawerCache();
+  api.getWorkflow = async () => ({
+    run: {
+      id: "wf_skip_1",
+      schedule_id: "resign-sch",
+      status: "completed",
+      current_step_index: 0,
+      title: "重签检查",
+      goal_text: "检查证书",
+      final_summary: "证书未过期，无需重签",
+      steps: [
+        { key: "step-1", name: "检查", agents: ["mac--codex"], gate: true },
+        { key: "step-2", name: "重签", agents: ["mac--claude"], gate: false },
+      ],
+      step_states: [
+        { index: 0, status: "completed", flow_action: "stop", summary: "证书未过期", started_at: 1000, completed_at: 2000 },
+        { index: 1, status: "skipped", skip_reason: "第 1 步「检查」判定无需继续：证书剩余 18 天", completed_at: 2000 },
+      ],
+    },
+    tasks: [
+      { id: "t_s1", step_index: 0, to_agent_id: "mac--codex", state: "completed", receipt: { summary: "证书未过期" }, created_at: 1000, completed_at: 2000 },
+    ],
+  });
+
+  try {
+    const schObj = {
+      id: "resign-sch",
+      agent_id: "__hub__",
+      name: "重签检查",
+      driver: "hub",
+      cron_expr: "0 9 * * *",
+      timezone: "Asia/Shanghai",
+      enabled: true,
+      health: "healthy",
+      recent_runs: [{ run_id: "wf_skip_1", state: "completed", created_at: 1000 }],
+      task_template: {
+        input_text: "检查证书",
+        steps: [
+          { name: "检查", agents: ["mac--codex"], gate: true },
+          { name: "重签", agents: ["mac--claude"] },
+        ],
+      },
+    };
+    setState({
+      showScheduleModal: null,
+      selectedScheduleKey: "__hub__:::resign-sch",
+      scheduleDrawerTab: "run",
+      state: { agents, devices, playbooks: [], schedules: [schObj], tasks: [], pending_actions: [], pending_confirms: [] },
+    });
+    const drawerEl = {
+      innerHTML: "",
+      querySelector(sel) {
+        if (sel === "[data-sch-run-panel]") return this._runPanel || (this._runPanel = mockContainer());
+        return null;
+      },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+    };
+    renderScheduleDrawer(drawerEl, async () => {});
+    await new Promise((r) => setTimeout(r, 10));
+    const panelHtml = drawerEl._runPanel.innerHTML;
+    assert.ok(panelHtml.includes("检查关卡"), "gate=true 步骤应展示「检查关卡」徽标");
+    assert.ok(panelHtml.includes("已跳过"), "skipped 步骤应展示「已跳过」");
+    assert.ok(panelHtml.includes("is-muted"), "skipped 步骤状态圆点应使用 is-muted");
+    assert.ok(panelHtml.includes("第 1 步「检查」判定无需继续：证书剩余 18 天"), "skipped 步骤应展示 skip_reason");
+    assert.equal(panelHtml.includes("待触发"), false, "skipped 步骤不得误显示待触发");
+
+    // 4) threads 视图 wf-stepper 渲染 skipped 灰态节点（is-skipped / – / title）
+    const threadListEl = { innerHTML: "", querySelectorAll: () => [], scrollIntoView: () => {} };
+    const threadPagerEl = { innerHTML: "", querySelectorAll: () => [] };
+    const threadEl = {
+      innerHTML: "",
+      querySelector(sel) {
+        if (sel === "#thread-list") return threadListEl;
+        if (sel === "#thread-pager") return threadPagerEl;
+        return null;
+      },
+      querySelectorAll: () => [],
+    };
+    setState({
+      selectedThreadId: "ctx_skip_1",
+      state: {
+        agents,
+        devices,
+        playbooks: [],
+        schedules: [schObj],
+        tasks: [],
+        threads: [{ context_id: "ctx_skip_1", title: "重签检查", from_node: "owner", task_count: 1, updated_at: 2000 }],
+        workflow_runs: [],
+        pending_actions: [],
+        pending_confirms: [],
+      },
+      selectedThreadDetail: {
+        context_id: "ctx_skip_1",
+        title: "重签检查",
+        from_node: "owner",
+        agents: ["mac--codex", "mac--claude"],
+        tasks: [
+          { id: "t_s1", context_id: "ctx_skip_1", to_agent_id: "mac--codex", from_node: "owner", state: "completed", title: "检查", receipt: { summary: "证书未过期" }, created_at: 1000, completed_at: 2000 },
+        ],
+        workflow_run: {
+          id: "wf_skip_1",
+          context_id: "ctx_skip_1",
+          status: "completed",
+          playbook_name: "重签检查",
+          current_step_index: 0,
+          final_summary: "证书未过期，无需重签",
+          steps: [
+            { key: "step-1", name: "检查", agents: ["mac--codex"], gate: true },
+            { key: "step-2", name: "重签", agents: ["mac--claude"] },
+          ],
+          step_states: [
+            { index: 0, status: "completed", summary: "证书未过期" },
+            { index: 1, status: "skipped", skip_reason: "第 1 步「检查」判定无需继续：证书剩余 18 天" },
+          ],
+        },
+      },
+    });
+    renderThreadsView(threadEl, async () => {});
+    assert.ok(threadEl.innerHTML.includes("wf-step-node is-skipped"), "threads wf-stepper 应为 skipped 步骤加 is-skipped");
+    assert.ok(threadEl.innerHTML.includes("<span>–</span>"), "threads wf-stepper 应对 skipped 步骤渲染 – 图标");
+    assert.ok(threadEl.innerHTML.includes('title="第 1 步「检查」判定无需继续：证书剩余 18 天"'), "threads wf-stepper 应在 title 展示 skip_reason");
+
+    // 5) workflow-actions 对 gate_blocked 展示语义准确的「重新执行本步 / 手动放行继续」文案
+    const { renderWorkflowActionControls } = await import("../src/web/components/workflow-actions.js");
+    const gateCtrlHtml = renderWorkflowActionControls({
+      id: "wf_gate_pause",
+      status: "paused_error",
+      current_step_index: 0,
+      error_message: "未收到 flow_action",
+      steps: [{ name: "检查", gate: true }, { name: "重签" }],
+      step_states: [{ index: 0, status: "paused_error", gate_blocked: true }],
+    });
+    assert.ok(gateCtrlHtml.includes("重新执行本步") && gateCtrlHtml.includes("手动放行继续"));
+
+    // 6) schedule-form 切空收尾人隐藏末步门禁时清掉残留 gate，避免重新增步后意外复活
+    const { bindHubFormEvents } = await import("../src/web/components/schedule-form.js");
+    const formDraft = createHubFormDraft({
+      prefill: { input_text: "检查任务", steps: [{ name: "检查", agents: ["mac--codex"], gate: true }], summarize_by: "muse" },
+    });
+    const listeners = new Map();
+    const stepsSlot = { innerHTML: "" };
+    const sumSelect = {
+      value: "muse",
+      addEventListener(ev, fn) { listeners.set(`sum:${ev}`, fn); },
+    };
+    const fakeRoot = {
+      querySelector(sel) {
+        if (sel === "[data-sch-steps-slot]") return stepsSlot;
+        if (sel === "[data-sch-summarize-by]") return sumSelect;
+        return null;
+      },
+      querySelectorAll() { return []; },
+    };
+    bindHubFormEvents(fakeRoot, formDraft, { agents, devices, playbooks: [] });
+    sumSelect.value = "";
+    listeners.get("sum:change")({ target: sumSelect });
+    assert.equal(formDraft.steps[0].gate, false, "隐藏末步门禁勾选框后应同步清零 gate，防止后续增步复活");
+  } finally {
+    api.getWorkflow = origGetWorkflow;
+    clearScheduleDrawerCache();
+    setState({ showScheduleModal: null, selectedScheduleKey: null, scheduleDrawerTab: "run", selectedThreadId: null, selectedThreadDetail: null, state: null });
+  }
+});

@@ -333,7 +333,7 @@ const LEADER_TOOLS = [
         },
         steps: {
           type: "array",
-          description: "可选：不使用模板时，直接传入自定义步骤列表 [{name, mode, agents, instruction, confirm_after, model, thinking_level}]",
+          description: "可选：不使用模板时，直接传入自定义步骤列表 [{name, mode, agents, instruction, confirm_after, gate, model, thinking_level}]",
           items: { type: "object" },
         },
         context_id: { type: "string", description: "可选：在已有记录线程中启动该流程" },
@@ -719,7 +719,7 @@ const LEADER_TOOLS = [
           type: "array",
           minItems: 1,
           maxItems: 6,
-          description: "可选：1~6 个自定义执行步骤；每步仅支持 name（可选）、agents（必填非空 Agent ID 数组，选多位自动并行）、instruction（可选）",
+          description: "可选：1~6 个自定义执行步骤；每步支持 name（可选）、agents（必填非空 Agent ID 数组，选多位自动并行）、instruction（可选）、gate（可选布尔门禁，开启后须回执 flow_action 才继续或早退）",
           items: {
             type: "object",
             properties: {
@@ -731,6 +731,7 @@ const LEADER_TOOLS = [
                 description: "该步负责执行的 Agent ID 数组（至少 1 位；选多位自动并行）",
               },
               instruction: { type: "string", description: "该步具体指令（可选）" },
+              gate: { type: "boolean", description: "可选：是否开启检查关卡门禁（仅在存在后续步骤时生效，默认 false）" },
             },
             required: ["agents"],
             additionalProperties: false,
@@ -761,6 +762,7 @@ const LEADER_TOOLS = [
                   name: { type: "string" },
                   agents: { type: "array", items: { type: "string" }, minItems: 1 },
                   instruction: { type: "string" },
+                  gate: { type: "boolean" },
                 },
                 required: ["agents"],
                 additionalProperties: false,
@@ -929,6 +931,11 @@ const WORKER_TOOLS = [
         text: {
           type: "string",
           description: "完整详细交付内容或 Markdown 报告（status='completed' 时推荐填写，原生 JSON 传输无需转义）",
+        },
+        flow_action: {
+          type: "string",
+          enum: ["continue", "stop"],
+          description: "可选（仅在 status='completed' 时生效）：协作流向控制；continue 表示明确放行后续步骤，stop 表示无需继续并提前结束本轮",
         },
         prompt: {
           type: "string",

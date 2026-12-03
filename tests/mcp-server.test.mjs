@@ -1513,6 +1513,35 @@ test("MCP Server: 常驻 Leader 开放收件箱 3 工具自接单与防越权，
     assert.equal(crossReceipt.result.isError, true);
     assert.equal(crossReceipt.result.structuredContent.error, "forbidden");
     assert.equal(rt.store.getTask(otherTaskId).state, "submitted");
+
+    // 6) a2a_submit_receipt 透传 flow_action，并在非法值时返回 invalid_flow_action
+    const gateTaskRes = await owner.post("/api/v1/tasks", {
+      to: ["autoclaw-main"],
+      title: "测试 MCP flow_action",
+      input_text: "测试",
+    });
+    const gateTaskId = gateTaskRes.tasks[0].id;
+    await callMcp(leaderClient, 9, "a2a_claim_task", { task_id: gateTaskId });
+    const badFlow = await callMcp(leaderClient, 10, "a2a_submit_receipt", {
+      task_id: gateTaskId,
+      status: "completed",
+      summary: "非法值",
+      text: "bad",
+      flow_action: "abort",
+    });
+    assert.equal(badFlow.result.isError, true);
+    assert.equal(badFlow.result.structuredContent.error, "invalid_flow_action");
+    assert.equal(rt.store.getTask(gateTaskId).state, "working", "非法 flow_action 不得变更任务状态");
+
+    const okFlow = await callMcp(leaderClient, 11, "a2a_submit_receipt", {
+      task_id: gateTaskId,
+      status: "completed",
+      summary: "无需继续",
+      text: "已核对完成",
+      flow_action: "stop",
+    });
+    assert.equal(okFlow.result.isError, false);
+    assert.equal(okFlow.result.structuredContent.task.receipt.flow_action, "stop");
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

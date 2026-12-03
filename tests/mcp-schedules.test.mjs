@@ -398,6 +398,59 @@ test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射�
     });
     assert.equal(missing.result.isError, true);
     assert.equal(content(missing).error, "not_found");
+
+    // 校验 MCP gate 创建、非布尔 gate 拒绝，以及 a2a_get_workflow 对 skipped / gate_blocked 状态返回
+    const badGate = await callTool(leader, 50, "a2a_create_schedule", {
+      schedule_id: "bad-gate-sch",
+      every: "1h",
+      input_text: "bad",
+      steps: [{ name: "检查", agents: ["gemini"], gate: "yes" }],
+    });
+    assert.equal(badGate.result.isError, true);
+    assert.equal(content(badGate).error, "invalid_step");
+
+    const gateSch = await callTool(leader, 51, "a2a_create_schedule", {
+      schedule_id: "mcp-gate-sch",
+      name: "MCP 门禁巡检",
+      every: "1h",
+      input_text: "检查后决定是否继续",
+      steps: [
+        { name: "检查关卡", agents: ["gemini"], instruction: "判断是否继续", gate: true },
+        { name: "后续处理", agents: ["claude"], instruction: "继续执行" },
+      ],
+      summarize_by: "muse",
+    });
+    assert.equal(gateSch.result.isError, false, JSON.stringify(content(gateSch)));
+    assert.equal(content(gateSch).schedule.task_template.steps[0].gate, true);
+    assert.equal("gate" in content(gateSch).schedule.task_template.steps[1], false);
+
+    // 触发一轮：漏传 flow_action -> gate_blocked=true -> a2a_get_workflow 提示门禁拦截
+    const trigFailClosed = await callTool(leader, 52, "a2a_run_schedule_now", { schedule_id: "mcp-gate-sch" });
+    const wfBlockedId = content(trigFailClosed).workflow_run.id;
+    const tBlocked = content(trigFailClosed).tasks[0];
+    await worker.post(`/api/v1/tasks/${tBlocked.id}/claim`, {});
+    await worker.post(`/api/v1/tasks/${tBlocked.id}/complete`, { summary: "忘记传 flow_action", text: "done" });
+    const getBlocked = await callTool(leader, 53, "a2a_get_workflow", { run_id: wfBlockedId });
+    assert.equal(getBlocked.result.isError, false);
+    assert.equal(content(getBlocked).workflow_run.status, "paused_error");
+    assert.equal(content(getBlocked).workflow_run.step_states[0].gate_blocked, true);
+    assert.ok(content(getBlocked).next_action_hint.includes("flow_action"));
+    await owner.post(`/api/v1/workflows/runs/${wfBlockedId}/cancel`, { reason: "清理" });
+
+    // 再触发一轮：stop 早退 -> a2a_get_workflow 原样返回 skipped 与 skip_reason
+    const trigStop = await callTool(leader, 54, "a2a_run_schedule_now", { schedule_id: "mcp-gate-sch" });
+    const wfStopId = content(trigStop).workflow_run.id;
+    const tStop = content(trigStop).tasks[0];
+    await worker.post(`/api/v1/tasks/${tStop.id}/claim`, {});
+    await worker.post(`/api/v1/tasks/${tStop.id}/complete`, { summary: "一切正常无需处理", text: "ok", flow_action: "stop" });
+    const getStopped = await callTool(leader, 55, "a2a_get_workflow", { run_id: wfStopId });
+    assert.equal(getStopped.result.isError, false);
+    assert.equal(content(getStopped).workflow_run.status, "completed");
+    assert.equal(content(getStopped).workflow_run.step_states[1].status, "skipped");
+    assert.equal(content(getStopped).workflow_run.step_states[2].status, "skipped");
+    assert.ok(content(getStopped).workflow_run.step_states[1].skip_reason.includes("一切正常无需处理"));
+    assert.ok(content(getStopped).next_action_hint.includes("跳过后续步骤"));
+    await callTool(leader, 56, "a2a_delete_schedule", { schedule_id: "mcp-gate-sch" });
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
