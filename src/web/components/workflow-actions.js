@@ -32,15 +32,20 @@ export function renderWorkflowActionControls(run, { prefix = "wf" } = {}) {
   const isLastStep = curIdx >= Math.max(steps.length - 1, 0);
 
   if (run.status === "paused_error") {
+    const isGateBlocked = Boolean(run.step_states?.[curIdx]?.gate_blocked);
     return `
       <div class="wf-action-group" data-wf-group="${escapeHtml(id)}">
         <div class="wf-action-bar">
           <span class="muted" style="font-size:12px;color:var(--danger);flex:1">${escapeHtml(run.error_message || "当前步骤执行受阻")}</span>
-          <button type="button" class="btn btn-sm btn-primary" data-${prefix}-retry="${escapeHtml(id)}">${uiIcon("retry", 12)} 重试失败项</button>
-          <button type="button" class="btn btn-sm btn-secondary" data-${prefix}-skip="${escapeHtml(id)}" title="将带着已完成的部分继续推进，失败部分不会重跑">跳过此步继续</button>
+          <button type="button" class="btn btn-sm btn-primary" data-${prefix}-retry="${escapeHtml(id)}">${uiIcon("retry", 12)} ${isGateBlocked ? "重新执行本步" : "重试失败项"}</button>
+          <button type="button" class="btn btn-sm btn-secondary" data-${prefix}-skip="${escapeHtml(id)}" title="${isGateBlocked ? "人工核对本步产出后手动放行并进入下一步" : "将带着已完成的部分继续推进，失败部分不会重跑"}">${isGateBlocked ? "手动放行继续" : "跳过此步继续"}</button>
           <button type="button" class="btn btn-sm btn-danger" data-${prefix}-cancel="${escapeHtml(id)}">终止协作</button>
         </div>
-        <div class="muted" style="font-size:11px;margin-top:4px">提示：「跳过此步继续」会带着已完成的结果推进到下一步，失败节点的内容不会自动重跑。</div>
+        <div class="muted" style="font-size:11px;margin-top:4px">${
+          isGateBlocked
+            ? "提示：该步为检查关卡，未收到明确放行判定；核对回执后可点「手动放行继续」推进，或「重新执行本步」重跑。"
+            : "提示：「跳过此步继续」会带着已完成的结果推进到下一步，失败节点的内容不会自动重跑。"
+        }</div>
       </div>
     `;
   }

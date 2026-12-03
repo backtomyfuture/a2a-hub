@@ -8,6 +8,7 @@ import path from "node:path";
 import { GatewayClient } from "./gateway-client.mjs";
 import { loadConfigJson, loadOwnerToken, readLiveHubUrl } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
+import { normalizeFlowAction } from "../core/task-service.mjs";
 import { guessMimeByFilename } from "../store/files.mjs";
 
 export async function uploadLocalAttachments(client, rawAttach, { taskId = null } = {}) {
@@ -134,12 +135,15 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
 
   if (sub === "complete" || sub === "done") {
     const taskId = pos[0];
-    if (!taskId) throw new Error("用法: ah inbox done <task_id> [--summary ...] [--text ...] [--attach <file>]");
+    if (!taskId) throw new Error("用法: ah inbox done <task_id> [--summary ...] [--text ...] [--attach <file>] [--flow-action <continue|stop>]");
+    const rawFlowAction = flags["flow-action"] !== undefined ? flags["flow-action"] : flags.flow_action;
+    const flowAction = rawFlowAction !== undefined ? normalizeFlowAction(rawFlowAction, { strict: true }) : "";
     const attachments = await uploadLocalAttachments(client, flags.attach, { taskId });
     const r = await client.complete(taskId, {
       summary: flags.summary || flags.text || "完成",
       text: flags.text || flags.summary || "完成",
       ...(attachments.length ? { attachments } : {}),
+      ...(flowAction ? { flow_action: flowAction } : {}),
     });
     io.log(JSON.stringify(r.task, null, 2));
     return 0;

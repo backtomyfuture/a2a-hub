@@ -78,7 +78,8 @@ Content-Type: application/json
 
 ## 7. 管理中台定时任务（4 个标准 MCP 工具 + REST）
 - **查看全网定时**：`GET /api/v1/schedules` 或 `GET /api/v1/agents/<agent_id>/schedules`（MCP：`a2a_list_schedules`，支持 `agent_id`、`driver` 与 `only_abnormal` 过滤），只读查看全网 `hub` 与 `edge` 定时健康状态与排期，不刷新在线心跳、不写水位。
-- **新建或修改（含暂停/恢复）**：`POST /api/v1/schedules` / `PUT /api/v1/schedules/<id>`（MCP：`a2a_create_schedule` upsert；省略 `agent_id` 时默认归属 `__hub__`）。中台定时统一为中台可见的**分步协作流**：通过 `steps`（1~6 个自定义执行步骤，每步仅含 `name` / `agents` / `instruction`；单步也支持简写 `to`，落库自动规范化为 1 步 `steps`）+ 可选收尾汇总（`summarize_by` / `summarize_prompt`）配置，以及 `cron_expr` / `every` / `run_now`；暂停请传 `enabled: false`，恢复传 `enabled: true`。
+- **新建或修改（含暂停/恢复）**：`POST /api/v1/schedules` / `PUT /api/v1/schedules/<id>`（MCP：`a2a_create_schedule` upsert；省略 `agent_id` 时默认归属 `__hub__`）。中台定时统一为中台可见的**分步协作流**：通过 `steps`（1~6 个自定义执行步骤，每步含 `name` / `agents` / `instruction` 与可选布尔门禁 `gate`；单步也支持简写 `to`，落库自动规范化为 1 步 `steps`）+ 可选收尾汇总（`summarize_by` / `summarize_prompt`）配置，以及 `cron_expr` / `every` / `run_now`；暂停请传 `enabled: false`，恢复传 `enabled: true`。
+- **检查关卡（`gate`）与早退**：在存在后续步骤的环节设 `gate: true` 时，执行方必须显式回执 `flow_action="continue"` 才继续下一步，回执 `flow_action="stop"` 则提前结束本轮并将后续步骤标为 `skipped`（静默完成不打扰机主），未明确表态则按 fail-closed 转入 `paused_error` 告警；普通步（`gate: false`）不传照常继续，主动传 `stop` 也可早退。
 - **编排准则（创建中台定时必读）**：
   1. 先拆步骤，每一步交给最合适的 Agent；需要汇总或通知时再指定收尾人（`summarize_by`，可以是自己、其他 Agent 或不设）。
   2. 不要把整件事直接派给自己当黑盒。

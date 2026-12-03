@@ -102,7 +102,7 @@ function suggestStepAgentsClient(playbook, agents) {
 }
 
 function makeEmptyStep() {
-  return { name: "", agents: [], instruction: "" };
+  return { name: "", agents: [], instruction: "", gate: false };
 }
 
 function normalizeDraftStep(raw) {
@@ -117,6 +117,7 @@ function normalizeDraftStep(raw) {
     name: String(raw?.name || "").trim(),
     agents,
     instruction: String(raw?.instruction || "").trim(),
+    gate: Boolean(raw?.gate),
   };
 }
 
@@ -281,6 +282,7 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
   void _devices;
   const steps = Array.isArray(draft.steps) && draft.steps.length ? draft.steps : [makeEmptyStep()];
   const atLimit = steps.length >= MAX_HUB_SCHEDULE_STEPS;
+  const hasSummarize = Boolean(String(draft.summarizeBy || "").trim());
   const sortedAgents = sortAgentsForDisplay(agents);
 
   return `
@@ -362,6 +364,14 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
                   value="${escapeHtml(st.instruction || "")}"
                   placeholder="本步做什么（选填，留空沿用任务目标或上一步结果）"
                 />
+                ${
+                  idx < steps.length - 1 || hasSummarize
+                    ? `<label class="row" style="font-size:12px;gap:6px;cursor:pointer;margin-top:2px">
+                        <input type="checkbox" data-sch-step-gate="${idx}" ${st.gate ? "checked" : ""} />
+                        <span class="muted">检查关卡（需明确放行才继续）</span>
+                      </label>`
+                    : ""
+                }
               </div>
             `;
           })
@@ -527,9 +537,17 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       const idx = Number(el.getAttribute("data-sch-step-instr"));
       if (draft.steps[idx]) draft.steps[idx].instruction = el.value;
     });
+    root.querySelectorAll("[data-sch-step-gate]").forEach((el) => {
+      const idx = Number(el.getAttribute("data-sch-step-gate"));
+      if (draft.steps[idx]) draft.steps[idx].gate = Boolean(el.checked);
+    });
   };
 
   const rerenderStepsEditor = () => {
+    // 末步且无收尾人时门禁开关已隐藏，清掉残留勾选避免后续增步时意外复活
+    if (!String(draft.summarizeBy || "").trim() && Array.isArray(draft.steps) && draft.steps.length) {
+      draft.steps[draft.steps.length - 1].gate = false;
+    }
     const slot = root.querySelector("[data-sch-steps-slot]");
     if (!slot) return;
     slot.innerHTML = renderHubStepsEditor(draft, agents, devices, playbooks);
@@ -549,6 +567,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
           name: st.name || "",
           agents: Array.isArray(suggested[st.key]) && suggested[st.key].length ? suggested[st.key] : (st.default_agents || []),
           instruction: st.instruction || "",
+          gate: Boolean(st.gate),
         })
       );
       rerenderStepsEditor();
@@ -587,6 +606,13 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       });
     });
 
+    root.querySelectorAll("[data-sch-step-gate]").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const idx = Number(chk.getAttribute("data-sch-step-gate"));
+        if (draft.steps[idx]) draft.steps[idx].gate = Boolean(chk.checked);
+      });
+    });
+
     root.querySelectorAll("[data-sch-step-agent]").forEach((chk) => {
       chk.addEventListener("change", () => {
         const idx = Number(chk.getAttribute("data-sch-step-agent"));
@@ -611,6 +637,9 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
   root.querySelector("[data-sch-summarize-by]")?.addEventListener("change", (e) => {
     draft.summarizeBy = e.target.value;
     root.querySelector("[data-sch-summarize-prompt-wrap]")?.classList?.toggle?.("hidden", !draft.summarizeBy);
+    // 切换收尾人会改变最后一步是否存在后续步骤，同步刷新步骤门禁勾选框显示
+    syncStepsFromDom();
+    rerenderStepsEditor();
   });
   root.querySelector("[data-sch-summarize-prompt]")?.addEventListener("input", (e) => {
     draft.summarizePrompt = e.target.value;
@@ -645,20 +674,22 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   if (!rawSteps.length) throw new Error("请至少保留 1 个执行步骤");
   if (rawSteps.length > MAX_HUB_SCHEDULE_STEPS) throw new Error(`最多支持 ${MAX_HUB_SCHEDULE_STEPS} 个执行步骤`);
 
+  const sumBy = String(draft.summarizeBy || "").trim();
   const cleanSteps = rawSteps.map((st, idx) => {
     const stepAgents = [...new Set((st?.agents || []).map((x) => String(x || "").trim()).filter(Boolean))];
     if (!stepAgents.length) throw new Error(`第 ${idx + 1} 步请至少选择 1 位执行 Agent`);
     const stepName = String(st?.name || "").trim();
     const stepInstr = String(st?.instruction || "").trim();
+    const hasNextStep = idx < rawSteps.length - 1 || Boolean(sumBy);
     return {
       ...(stepName ? { name: stepName } : {}),
       agents: stepAgents,
       ...(stepInstr ? { instruction: stepInstr } : {}),
+      ...(st?.gate === true && hasNextStep ? { gate: true } : {}),
     };
   });
 
   const name = String(draft.name || "").trim() || inputText.replace(/\s+/g, " ").slice(0, 22) || "定时任务";
-  const sumBy = String(draft.summarizeBy || "").trim();
   const sumPrompt = String(draft.summarizePrompt || "").trim();
   const taskTemplate = {
     ...(draft._preservedTemplateFields && typeof draft._preservedTemplateFields === "object" ? draft._preservedTemplateFields : {}),

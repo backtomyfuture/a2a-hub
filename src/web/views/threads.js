@@ -827,7 +827,9 @@ function renderWorkflowBanner(wf, tasks, agentMap, allRuns = [], controllerMap =
                     ? "is-waiting"
                     : stStatus === "paused_error"
                       ? "is-error"
-                      : "";
+                      : stStatus === "skipped"
+                        ? "is-skipped"
+                        : "";
             const mark =
               stStatus === "completed"
                 ? "✓"
@@ -837,10 +839,13 @@ function renderWorkflowBanner(wf, tasks, agentMap, allRuns = [], controllerMap =
                     ? "⏸"
                     : stStatus === "paused_error"
                       ? "!"
-                      : "○";
+                      : stStatus === "skipped"
+                        ? "–"
+                        : "○";
+            const nodeTitle = stStatus === "skipped" && ss.skip_reason ? ` title="${escapeHtml(ss.skip_reason)}"` : "";
             const stepAgents = Array.isArray(st.agents) ? st.agents : [];
             return `
-              <div class="wf-step-node ${nodeCls}">
+              <div class="wf-step-node ${nodeCls}"${nodeTitle}>
                 <div class="wf-step-head">
                   <span class="truncate">${idx + 1}. ${escapeHtml(st.name)}</span>
                   <span>${mark}${ss.round > 1 ? ` · 第${ss.round}轮` : ""}</span>

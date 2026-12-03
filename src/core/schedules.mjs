@@ -25,7 +25,7 @@ export const HUB_SCHEDULE_OWNER = "__hub__";
 export const LEADER_MIN_INTERVAL_MIN = 30;
 export const MAX_HUB_SCHEDULE_STEPS = 6;
 
-const HUB_STEP_ALLOWED_KEYS = new Set(["name", "agents", "instruction"]);
+const HUB_STEP_ALLOWED_KEYS = new Set(["name", "agents", "instruction", "gate"]);
 export const DEPRECATED_HUB_TEMPLATE_KEYS = new Set([
   "mode",
   "playbook_id",
@@ -153,6 +153,7 @@ export class ScheduleService {
           instruction: String(st?.instruction || "").trim(),
           confirm_after: false,
           optional: false,
+          gate: Boolean(st?.gate),
           model: tplModel,
           thinking_level: tplThinking,
           ...(Object.keys(safeParams).length ? { params: safeParams } : {}),
@@ -171,6 +172,7 @@ export class ScheduleService {
           instruction: summarizePrompt || "请汇总前面所有步骤的产出与附件，整理最终结论并写明完成结果（如需通知机主请顺带发送）。",
           confirm_after: false,
           optional: false,
+          gate: false,
           thinking_level: tplThinking,
         }
       : null;
@@ -835,7 +837,15 @@ export class ScheduleService {
         const defaultName = rawLen === 1 ? (dedupAgents.length > 1 ? "多方并行执行" : "执行任务") : `第 ${idx + 1} 步`;
         const stepName = assertOptionalString(raw.name, `第 ${idx + 1} 步名称`, "invalid_step") || defaultName;
         const stepInstr = assertOptionalString(raw.instruction, `第 ${idx + 1} 步指令`, "invalid_step");
-        return { name: stepName, agents: dedupAgents, instruction: stepInstr };
+        if (raw.gate !== undefined && typeof raw.gate !== "boolean") {
+          throw makeScheduleError(`第 ${idx + 1} 步的 gate 必须是布尔值`, 400, "invalid_step");
+        }
+        return {
+          name: stepName,
+          agents: dedupAgents,
+          instruction: stepInstr,
+          ...(raw.gate === true ? { gate: true } : {}),
+        };
       });
     } else {
       // 单步简写兼容：仅传 to（或归属具体 agentId）时立即规范化为 1 步 steps 落库
@@ -855,6 +865,7 @@ export class ScheduleService {
       name: ns.name,
       agents: [...ns.default_agents],
       instruction: ns.instruction,
+      ...(ns.gate ? { gate: true } : {}),
     }));
 
     const summarizeBy = assertOptionalString(tpl.summarize_by, "summarize_by");

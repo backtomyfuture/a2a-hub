@@ -18,8 +18,9 @@ import {
   parseEveryToMinutes,
 } from "../src/core/cron.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
+import { ExternalNotifier } from "../src/core/notifier.mjs";
 import { ScheduleService } from "../src/core/schedules.mjs";
-import { TaskService } from "../src/core/task-service.mjs";
+import { TaskService, normalizeFlowAction } from "../src/core/task-service.mjs";
 import { HubStore } from "../src/store/db.mjs";
 
 // 守护红线：5 段 Cron、宏、闰年 2/29 与 23 小时夏令时拨快日计算精确；
@@ -2553,6 +2554,449 @@ test("Issue #87 Hub 定时统一分步工作流：单步简写、1+1收尾、静
     ]);
     assert.equal(fmtOut, "详细结果A");
     assert.ok(!fmtOut.includes("(无正文)"));
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #90: 门禁 gate、flow_action 早退、Fail-closed、CLI 哨兵与 notifier 静默回归", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-gate-early-exit-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "gate_owner_tok", AH_TIMEZONE: "Asia/Shanghai" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "gate_owner_tok" });
+    await owner.post("/api/v1/agents", { id: "checker", platform: "custom", name: "Checker", role: "worker" });
+    await owner.post("/api/v1/agents", { id: "signer", platform: "custom", name: "Signer", role: "worker" });
+    await owner.post("/api/v1/agents", { id: "deployer", platform: "custom", name: "Deployer", role: "worker" });
+    await owner.post("/api/v1/agents", { id: "leader", platform: "muse", name: "Leader", role: "leader" });
+
+    // 捕获内部 emitChange 事件与 ExternalNotifier 行为
+    const emittedEvents = [];
+    const origEmitChange = rt.store.emitChange.bind(rt.store);
+    const notified = [];
+    const notifier = new ExternalNotifier(
+      {
+        AH_FEISHU_WEBHOOK: "https://open.feishu.cn/hook/gate-test",
+        AH_BARK_URL: "https://api.day.app/gatekey",
+        AH_NOTIFY_ON: "all",
+      },
+      {
+        fetchFn: async (url, opts) => {
+          notified.push({ url, body: JSON.parse(opts.body) });
+          return { ok: true, status: 200 };
+        },
+        hubUrlResolver: () => rt.url,
+      }
+    );
+    rt.store.emitChange = (evt) => {
+      emittedEvents.push(evt);
+      notifier.handleEvent(evt);
+      return origEmitChange(evt);
+    };
+
+    // 1) 非法 flow_action 与非法 gate 校验
+    assert.equal(normalizeFlowAction(undefined), "");
+    assert.equal(normalizeFlowAction(null), "");
+    assert.equal(normalizeFlowAction("  "), "");
+    assert.equal(normalizeFlowAction(" CONTINUE "), "continue");
+    assert.equal(normalizeFlowAction("Stop"), "stop");
+    assert.throws(() => normalizeFlowAction("abort"), (e) => e.statusCode === 400 && e.code === "invalid_flow_action");
+    assert.throws(() => normalizeFlowAction({}), (e) => e.statusCode === 400 && e.code === "invalid_flow_action");
+
+    await assert.rejects(
+      () =>
+        owner.post("/api/v1/schedules", {
+          id: "bad-gate",
+          driver: "hub",
+          every: "1h",
+          task_template: {
+            input_text: "bad",
+            steps: [{ name: "检查", agents: ["checker"], gate: "yes" }],
+          },
+        }),
+      (e) => e.status === 400 && e.code === "invalid_step"
+    );
+
+    // 2) ictrl-resign-check 全流程回归：3 步 + summarize_by，第 1 步 gate=true
+    const createdResign = await owner.post("/api/v1/schedules", {
+      id: "ictrl-resign-check",
+      name: "iPad 重签巡检",
+      driver: "hub",
+      every: "6h",
+      task_template: {
+        input_text: "检查证书是否临期，临期才重签部署并汇报",
+        steps: [
+          { name: "检查有效期", agents: ["checker"], instruction: "检查到期日", gate: true },
+          { name: "重签证书", agents: ["signer"], instruction: "执行重签", gate: false },
+          { name: "部署验证", agents: ["deployer"], instruction: "上传验证" },
+        ],
+        summarize_by: "leader",
+        summarize_prompt: "汇总重签结果并通知机主",
+      },
+    });
+    const resignMeta = rt.schedules.listWithStatus().find((s) => s.id === "ictrl-resign-check");
+    assert.equal(resignMeta.steps_count, 3);
+    assert.equal(resignMeta.total_steps, 4);
+    assert.equal(createdResign.schedule.task_template.steps[0].gate, true);
+    assert.equal("gate" in createdResign.schedule.task_template.steps[1], false, "gate=false 落库应省略以保持简洁");
+    assert.equal("gate" in createdResign.schedule.task_template.steps[2], false);
+
+    // 2a. 无需重签：step-1 回执 flow_action="stop" → 仅 1 个任务、后续 3 步 skipped、notifier 静默
+    const runA = await owner.post("/api/v1/schedules/ictrl-resign-check/trigger", {});
+    assert.equal(runA.tasks.length, 1);
+    const taskA1 = runA.tasks[0];
+    assert.ok(taskA1.input_text.includes("flow_action=\"continue\""));
+    assert.ok(taskA1.input_text.includes("[A2A_FLOW: STOP]"));
+
+    await owner.post(`/api/v1/tasks/${taskA1.id}/claim`, {});
+    // 验证非法 flow_action 走 HTTP 400
+    await assert.rejects(
+      () => owner.post(`/api/v1/tasks/${taskA1.id}/complete`, { summary: "bad", text: "bad", flow_action: "abort" }),
+      (e) => e.status === 400 && e.code === "invalid_flow_action"
+    );
+
+    const compA1 = await owner.post(`/api/v1/tasks/${taskA1.id}/complete`, {
+      summary: "证书剩余 18 天，无需重签",
+      text: "检查完毕，当前有效期充足。",
+      flow_action: "STOP",
+    });
+    assert.equal(compA1.task.receipt.flow_action, "stop");
+
+    const wfAfterStop = rt.store.getWorkflowRun(runA.workflow_run.id);
+    assert.equal(wfAfterStop.status, "completed");
+    assert.equal(wfAfterStop.error_message, null);
+    assert.ok(wfAfterStop.final_summary.includes("当前有效期充足"));
+    assert.equal(wfAfterStop.step_states[0].status, "completed");
+    assert.equal(wfAfterStop.step_states[0].flow_action, "stop");
+    for (let i = 1; i < 4; i++) {
+      assert.equal(wfAfterStop.step_states[i].status, "skipped");
+      assert.ok(wfAfterStop.step_states[i].skip_reason.includes("第 1 步「检查有效期」判定无需继续：证书剩余 18 天，无需重签"));
+      assert.equal(wfAfterStop.step_states[i].task_ids.length, 0);
+    }
+    const allTasksRunA = rt.store.listTasks({ run_id: wfAfterStop.id });
+    assert.equal(allTasksRunA.length, 1, "早退后绝不得创建后续步骤或收尾任务");
+    const stopEvt = emittedEvents.find((e) => e.type === "workflow.completed" && e.runId === wfAfterStop.id);
+    assert.equal(stopEvt?.early_stopped, true);
+
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(notified.length, 0, "early_stopped=true 即使 AH_NOTIFY_ON=all 也必须静默");
+    const schAfterStop = rt.schedules.listWithStatus().find((s) => s.id === "ictrl-resign-check");
+    assert.equal(schAfterStop.last_outcome, "completed");
+    assert.equal(schAfterStop.health, "healthy");
+
+    // 2b. 需要重签：step-1 回执 flow_action="continue" → 全 4 步正常执行并推完成通知
+    const runB = await owner.post("/api/v1/schedules/ictrl-resign-check/trigger", {});
+    const b1 = runB.tasks[0];
+    await owner.post(`/api/v1/tasks/${b1.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${b1.id}/complete`, { summary: "已临期，需要重签", text: "剩余 2 天", flow_action: "continue" });
+
+    let wfB = rt.store.getWorkflowRun(runB.workflow_run.id);
+    assert.equal(wfB.status, "running");
+    assert.equal(wfB.current_step_index, 1);
+    const b2 = rt.store.getTask(wfB.step_states[1].task_ids[0]);
+    assert.equal(b2.input_text.includes("[A2A_FLOW: CONTINUE]"), false, "普通步不注入门禁协议提示");
+    await owner.post(`/api/v1/tasks/${b2.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${b2.id}/complete`, { summary: "已重签", text: "重签包已产出" });
+
+    wfB = rt.store.getWorkflowRun(runB.workflow_run.id);
+    assert.equal(wfB.current_step_index, 2);
+    const b3 = rt.store.getTask(wfB.step_states[2].task_ids[0]);
+    await owner.post(`/api/v1/tasks/${b3.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${b3.id}/complete`, { summary: "已部署", text: "设备验证通过" });
+
+    wfB = rt.store.getWorkflowRun(runB.workflow_run.id);
+    assert.equal(wfB.current_step_index, 3);
+    const b4 = rt.store.getTask(wfB.step_states[3].task_ids[0]);
+    await owner.post(`/api/v1/tasks/${b4.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${b4.id}/complete`, { summary: "全流程已闭环", text: "重签并部署验证完成" });
+
+    wfB = rt.store.getWorkflowRun(runB.workflow_run.id);
+    assert.equal(wfB.status, "completed");
+    assert.equal(rt.store.listTasks({ run_id: wfB.id }).length, 4);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(notified.length > 0, "正常全流程完成在 AH_NOTIFY_ON=all 下应正常通知");
+
+    // 3) Fail-closed 注入测试 + retryStep 重派 + skipFailedAndContinue 人工放行
+    notified.length = 0;
+    const runC = await owner.post("/api/v1/schedules/ictrl-resign-check/trigger", {});
+    const c1 = runC.tasks[0];
+    await owner.post(`/api/v1/tasks/${c1.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${c1.id}/complete`, { summary: "已检查", text: "但我忘了传 flow_action" });
+
+    let wfC = rt.store.getWorkflowRun(runC.workflow_run.id);
+    assert.equal(wfC.status, "paused_error", "gate=true 漏传 flow_action 必须 Fail-closed 暂停");
+    assert.equal(wfC.current_step_index, 0);
+    assert.equal(wfC.step_states[0].status, "paused_error");
+    assert.equal(wfC.step_states[0].gate_blocked, true);
+    assert.ok(wfC.error_message.includes("检查关卡"));
+    assert.equal(rt.store.listTasks({ run_id: wfC.id }).length, 1, "绝不派发第 2 步");
+    assert.ok(emittedEvents.some((e) => e.type === "workflow.paused_error" && e.runId === wfC.id));
+
+    // retryStep 可直接重派门禁步并清除 gate_blocked
+    const retriedC = rt.workflowService.retryStep(wfC.id);
+    assert.equal(retriedC.tasks.length, 1);
+    wfC = rt.store.getWorkflowRun(wfC.id);
+    assert.equal(wfC.status, "running");
+    assert.equal(wfC.step_states[0].round, 2);
+    assert.equal(wfC.step_states[0].gate_blocked, false);
+
+    // 再次漏传，验证 skipFailedAndContinue 可清除 gate_blocked 并带着第 1 步产出放行至第 2 步
+    const c1r2 = retriedC.tasks[0];
+    await owner.post(`/api/v1/tasks/${c1r2.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${c1r2.id}/complete`, { summary: "复查完成", text: "仍然忘了传 flow_action" });
+    wfC = rt.store.getWorkflowRun(wfC.id);
+    assert.equal(wfC.status, "paused_error");
+    assert.equal(wfC.step_states[0].gate_blocked, true);
+
+    const skippedC = rt.workflowService.skipFailedAndContinue(wfC.id, { note: "机主人工放行" });
+    wfC = rt.store.getWorkflowRun(wfC.id);
+    assert.equal(wfC.status, "running");
+    assert.equal(wfC.current_step_index, 1);
+    assert.equal(wfC.step_states[0].status, "completed");
+    assert.equal(wfC.step_states[0].gate_blocked, false);
+    assert.ok(skippedC.tasks[0].input_text.includes("仍然忘了传 flow_action"));
+    await owner.post(`/api/v1/workflows/runs/${wfC.id}/cancel`, { reason: "测试清理" });
+
+    // 4) 并行 gate 步测试：1 continue + 1 漏传 → Fail-closed；1 continue + 1 stop → 早退
+    const parallelRun1 = rt.workflowService.startRun({
+      fromNode: "owner",
+      title: "并行门禁测试",
+      goalText: "并行检查是否需要继续",
+      steps: [
+        { name: "并行门禁", agents: ["checker", "signer"], gate: true, instruction: "各自检查" },
+        { name: "后续部署", agents: ["deployer"], instruction: "部署" },
+      ],
+    });
+    const [p1a, p1b] = parallelRun1.tasks;
+    await owner.post(`/api/v1/tasks/${p1a.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${p1a.id}/complete`, { summary: "A同意继续", text: "ok", flow_action: "continue" });
+    await owner.post(`/api/v1/tasks/${p1b.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${p1b.id}/complete`, { summary: "B未表态", text: "ok without action" });
+    const wfP1 = rt.store.getWorkflowRun(parallelRun1.workflow_run.id);
+    assert.equal(wfP1.status, "paused_error");
+    assert.equal(wfP1.step_states[0].gate_blocked, true);
+    assert.equal(rt.store.listTasks({ run_id: wfP1.id }).length, 2);
+    await owner.post(`/api/v1/workflows/runs/${wfP1.id}/cancel`, { reason: "清理" });
+
+    const parallelRun2 = rt.workflowService.startRun({
+      fromNode: "owner",
+      title: "并行早退测试",
+      goalText: "并行检查早退优先",
+      steps: [
+        { name: "并行门禁", agents: ["checker", "signer"], gate: true, instruction: "各自检查" },
+        { name: "后续部署", agents: ["deployer"], instruction: "部署" },
+      ],
+    });
+    const [p2a, p2b] = parallelRun2.tasks;
+    await owner.post(`/api/v1/tasks/${p2a.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${p2a.id}/complete`, { summary: "A要求继续", text: "go", flow_action: "continue" });
+    await owner.post(`/api/v1/tasks/${p2b.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${p2b.id}/complete`, { summary: "B判定已满足条件", text: "no need", flow_action: "stop" });
+    const wfP2 = rt.store.getWorkflowRun(parallelRun2.workflow_run.id);
+    assert.equal(wfP2.status, "completed");
+    assert.equal(wfP2.step_states[0].flow_action, "stop");
+    assert.equal(wfP2.step_states[1].status, "skipped");
+    assert.ok(wfP2.step_states[1].skip_reason.includes("B判定已满足条件"));
+    assert.equal(rt.store.listTasks({ run_id: wfP2.id }).length, 2);
+
+    // 5) 普通步（gate=false）不传照常继续；主动传 stop 也能早退
+    const normalRun = rt.workflowService.startRun({
+      fromNode: "owner",
+      title: "普通步早退测试",
+      goalText: "测试普通步",
+      steps: [
+        { name: "普通第一步", agents: ["checker"], gate: false, instruction: "执行" },
+        { name: "普通第二步", agents: ["deployer"], instruction: "收尾" },
+      ],
+    });
+    const n1 = normalRun.tasks[0];
+    await owner.post(`/api/v1/tasks/${n1.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${n1.id}/complete`, { summary: "无需第二步", text: "已经处理完", flow_action: "stop" });
+    const wfNormal = rt.store.getWorkflowRun(normalRun.workflow_run.id);
+    assert.equal(wfNormal.status, "completed");
+    assert.equal(wfNormal.step_states[1].status, "skipped");
+
+    // 6) CLI 末行哨兵兼容：[A2A_FLOW: STOP] / **[A2A_FLOW: CONTINUE]** / 正文中间不误触发
+    const cliRunMid = rt.workflowService.startRun({
+      fromNode: "owner",
+      title: "CLI哨兵中间行不误触发",
+      goalText: "测试",
+      steps: [
+        { name: "检查", agents: ["checker"], gate: true, instruction: "检查" },
+        { name: "部署", agents: ["deployer"], instruction: "部署" },
+      ],
+    });
+    await owner.post(`/api/v1/tasks/${cliRunMid.tasks[0].id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${cliRunMid.tasks[0].id}/complete`, {
+      summary: "正文中间带哨兵",
+      text: "[A2A_FLOW: STOP]\n后面还有普通说明文字，因此不应命中末行哨兵",
+    });
+    const wfCliMid = rt.store.getWorkflowRun(cliRunMid.workflow_run.id);
+    assert.equal(wfCliMid.status, "paused_error", "正文中间出现哨兵绝不可匹配，gate=true 应触发 fail-closed");
+    assert.equal(wfCliMid.step_states[0].gate_blocked, true);
+    await owner.post(`/api/v1/workflows/runs/${wfCliMid.id}/cancel`, { reason: "清理" });
+
+    const cliRunStop = rt.workflowService.startRun({
+      fromNode: "owner",
+      title: "CLI哨兵末行早退",
+      goalText: "测试",
+      steps: [
+        { name: "检查", agents: ["checker"], gate: true, instruction: "检查" },
+        { name: "部署", agents: ["deployer"], instruction: "部署" },
+      ],
+    });
+    await owner.post(`/api/v1/tasks/${cliRunStop.tasks[0].id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${cliRunStop.tasks[0].id}/complete`, {
+      summary: "CLI 判定无需继续",
+      text: "一切正常\n`[A2A_FLOW: STOP]`\n\n",
+    });
+    const wfCliStop = rt.store.getWorkflowRun(cliRunStop.workflow_run.id);
+    assert.equal(wfCliStop.status, "completed");
+    assert.equal(wfCliStop.step_states[0].flow_action, "stop");
+    assert.equal(wfCliStop.step_states[1].status, "skipped");
+
+    const cliRunCont = rt.workflowService.startRun({
+      fromNode: "owner",
+      title: "CLI哨兵末行放行",
+      goalText: "测试",
+      steps: [
+        { name: "检查", agents: ["checker"], gate: true, instruction: "检查" },
+        { name: "部署", agents: ["deployer"], instruction: "部署" },
+      ],
+    });
+    await owner.post(`/api/v1/tasks/${cliRunCont.tasks[0].id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${cliRunCont.tasks[0].id}/complete`, {
+      summary: "CLI 判定继续",
+      text: "需要更新\n**[A2A_FLOW: CONTINUE]**",
+    });
+    const wfCliCont = rt.store.getWorkflowRun(cliRunCont.workflow_run.id);
+    assert.equal(wfCliCont.status, "running");
+    assert.equal(wfCliCont.current_step_index, 1);
+    await owner.post(`/api/v1/workflows/runs/${wfCliCont.id}/cancel`, { reason: "清理" });
+
+    // 7) 末步 / 单步 gate=true 绝不误拦截
+    const singleGateRun = rt.workflowService.startRun({
+      fromNode: "owner",
+      title: "单步门禁不误拦",
+      goalText: "单步执行",
+      steps: [{ name: "唯一一步", agents: ["checker"], gate: true, instruction: "干活" }],
+    });
+    assert.equal(singleGateRun.tasks[0].input_text.includes("[A2A_FLOW:"), false, "末步不应注入门禁提示");
+    await owner.post(`/api/v1/tasks/${singleGateRun.tasks[0].id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${singleGateRun.tasks[0].id}/complete`, { summary: "干完了", text: "无 flow_action" });
+    const wfSingleGate = rt.store.getWorkflowRun(singleGateRun.workflow_run.id);
+    assert.equal(wfSingleGate.status, "completed", "末步/单步 gate=true 绝不可误拦截");
+
+    // 8) ah inbox done --flow-action 透传与非法值报错
+    const inboxRun = rt.workflowService.startRun({
+      fromNode: "owner",
+      title: "CLI inbox flow-action",
+      goalText: "测试 inbox",
+      steps: [
+        { name: "检查", agents: ["checker"], gate: true, instruction: "检查" },
+        { name: "部署", agents: ["deployer"], instruction: "部署" },
+      ],
+    });
+    const inboxTask = inboxRun.tasks[0];
+    await owner.post(`/api/v1/tasks/${inboxTask.id}/claim`, {});
+    await assert.rejects(
+      () => runInboxCommand(["done", inboxTask.id, "--hub", rt.url, "--token", "gate_owner_tok", "--flow-action", "abort"], { configDir: dir, io: { log() {} } }),
+      (e) => e.code === "invalid_flow_action"
+    );
+    const logs = [];
+    const code = await runInboxCommand(
+      ["done", inboxTask.id, "--hub", rt.url, "--token", "gate_owner_tok", "--summary", "inbox早退", "--text", "ok", "--flow-action", "stop"],
+      { configDir: dir, io: { log: (s) => logs.push(s) } }
+    );
+    assert.equal(code, 0);
+    assert.equal(JSON.parse(logs[0]).receipt.flow_action, "stop");
+    assert.equal(rt.store.getWorkflowRun(inboxRun.workflow_run.id).status, "completed");
+
+    // 9) P1-1 回归：并行步 [a, b] 中 a 判 stop、b 失败 → paused_error → 机主跳过失败项时仍须尊重 stop 优先，绝不误派第 2 步
+    const parallelStopFailRun = rt.workflowService.startRun({
+      fromNode: "owner",
+      title: "并行 stop+失败 跳过回归",
+      goalText: "双人检查后部署",
+      steps: [
+        { name: "并行检查", agents: ["checker", "signer"], gate: true, instruction: "检查是否允许部署" },
+        { name: "线上部署", agents: ["deployer"], instruction: "执行部署" },
+      ],
+    });
+    const [sfA, sfB] = parallelStopFailRun.tasks;
+    await owner.post(`/api/v1/tasks/${sfA.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${sfB.id}/claim`, {});
+    await owner.post(`/api/v1/tasks/${sfA.id}/complete`, { summary: "发现阻断项，禁止部署", text: "stop", flow_action: "stop" });
+    await owner.post(`/api/v1/tasks/${sfB.id}/fail`, { error: "网络超时" });
+    assert.equal(rt.store.getWorkflowRun(parallelStopFailRun.workflow_run.id).status, "paused_error");
+    await owner.post(`/api/v1/workflows/runs/${parallelStopFailRun.workflow_run.id}/skip`, {});
+    const wfSfDone = rt.store.getWorkflowRun(parallelStopFailRun.workflow_run.id);
+    assert.equal(wfSfDone.status, "completed", "跳过失败项时若有已完成节点判 stop，应直接早退完成");
+    assert.equal(wfSfDone.step_states[0].flow_action, "stop");
+    assert.equal(wfSfDone.step_states[1].status, "skipped", "绝不可派发下游部署步骤");
+    assert.ok(wfSfDone.step_states[1].skip_reason.includes("发现阻断项，禁止部署"));
+    assert.equal(rt.store.listTasks({ run_id: wfSfDone.id }).length, 2, "不应新建第 2 步任务");
+
+    // 10) P1-2 回归：normalizePlaybookSteps / startRun 对非布尔 gate（如字符串 "false"）严格 400 invalid_step
+    assert.throws(
+      () =>
+        rt.workflowService.startRun({
+          fromNode: "owner",
+          title: "非法 gate 字符串",
+          goalText: "测试",
+          steps: [
+            { name: "检查", agents: ["checker"], gate: "false", instruction: "检查" },
+            { name: "部署", agents: ["deployer"], instruction: "部署" },
+          ],
+        }),
+      (e) => e.statusCode === 400 && e.code === "invalid_step"
+    );
+
+    // 11) confirm_after + stop 优先早退 + 早退后 sendBackStep 重置后续 skipped 步骤 + Leader webhook 透传 early_stopped
+    const webhookPayloads = [];
+    const origSendToAgent = rt.webhooks?.sendToAgent?.bind(rt.webhooks);
+    if (rt.webhooks) {
+      rt.webhooks.sendToAgent = async (agentId, payload) => {
+        webhookPayloads.push({ agentId, payload });
+        return { ok: true };
+      };
+    }
+    try {
+      const confirmStopRun = rt.workflowService.startRun({
+        fromNode: "leader",
+        title: "confirm_after 与 stop 优先级回归",
+        goalText: "检查后确认",
+        steps: [
+          { name: "检查", agents: ["checker"], gate: true, confirm_after: true, instruction: "检查" },
+          { name: "部署", agents: ["deployer"], instruction: "部署" },
+        ],
+      });
+      await owner.post(`/api/v1/tasks/${confirmStopRun.tasks[0].id}/claim`, {});
+      await owner.post(`/api/v1/tasks/${confirmStopRun.tasks[0].id}/complete`, { summary: "无需操作", text: "ok", flow_action: "stop" });
+      const wfConfirmStop = rt.store.getWorkflowRun(confirmStopRun.workflow_run.id);
+      assert.equal(wfConfirmStop.status, "completed", "stop 应优先于 confirm_after 直接早退完成");
+      assert.equal(wfConfirmStop.step_states[1].status, "skipped");
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(
+        webhookPayloads.some((w) => w.agentId === "leader" && w.payload.event === "workflow.completed" && w.payload.early_stopped === true),
+        "Leader Webhook 收到早退 workflow.completed 应携带 early_stopped: true"
+      );
+
+      // 早退后 sendBackStep 回到第 0 步，后续步骤应重置为 pending 且清空 skip_reason
+      await owner.post(`/api/v1/workflows/runs/${wfConfirmStop.id}/send-back`, { target_step_index: 0, feedback: "请重新核对" });
+      const wfSentBack = rt.store.getWorkflowRun(wfConfirmStop.id);
+      assert.equal(wfSentBack.status, "running");
+      assert.equal(wfSentBack.step_states[1].status, "pending");
+      assert.equal(wfSentBack.step_states[1].skip_reason, "");
+      await owner.post(`/api/v1/workflows/runs/${wfConfirmStop.id}/cancel`, { reason: "清理" });
+    } finally {
+      if (rt.webhooks && origSendToAgent) rt.webhooks.sendToAgent = origSendToAgent;
+    }
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

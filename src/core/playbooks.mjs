@@ -169,6 +169,7 @@ function cloneBuiltinStep(s) {
     prefer_leader: Boolean(s.prefer_leader),
     confirm_after: Boolean(s.confirm_after),
     optional: Boolean(s.optional),
+    gate: Boolean(s.gate),
     ...(s.model ? { model: String(s.model) } : {}),
     ...(s.thinking_level ? { thinking_level: normalizeThinkingLevel(s.thinking_level) } : {}),
     ...(s.timeout_sec !== undefined ? { timeout_sec: s.timeout_sec } : {}),
@@ -242,6 +243,13 @@ export function normalizePlaybookSteps(rawSteps) {
         ? Math.min(Math.max(Math.trunc(Number(raw.max_retries)), 0), 5)
         : undefined;
 
+    if (raw.gate !== undefined && typeof raw.gate !== "boolean") {
+      const err = new Error(`第 ${idx + 1} 步的 gate 必须是布尔值`);
+      err.statusCode = 400;
+      err.code = "invalid_step";
+      throw err;
+    }
+
     return {
       key,
       name,
@@ -254,6 +262,7 @@ export function normalizePlaybookSteps(rawSteps) {
       prefer_leader: Boolean(raw.prefer_leader),
       confirm_after: Boolean(raw.confirm_after),
       optional: Boolean(raw.optional),
+      gate: raw.gate === true,
       ...(model ? { model } : {}),
       ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}),
       ...(stepTimeoutSec !== undefined ? { timeout_sec: stepTimeoutSec } : {}),
