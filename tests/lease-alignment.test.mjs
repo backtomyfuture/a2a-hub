@@ -506,7 +506,7 @@ test("5. max_retries: 0 与 timeout_sec 全链路透传（CLI / MCP / HTTP / Wor
     assert.equal(wfRun.tasks[0].max_retries, 0);
 
     // 5) ScheduleService 定时模板同时透传 timeout_sec 与 max_retries: 0，且继续拦截 params/command 等控制字段
-    const schSvc = new ScheduleService(rt.store, rt.taskService);
+    const schSvc = new ScheduleService(rt.store, rt.taskService, { workflowService: rt.workflowService });
     assert.throws(
       () =>
         schSvc.upsertForAgent("w1", "bad-param-timeout", {

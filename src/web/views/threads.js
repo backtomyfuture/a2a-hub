@@ -1133,49 +1133,45 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
   `;
 }
 
-export function extractSchedulePrefillFromThread(detail, playbooks = []) {
+export function extractSchedulePrefillFromThread(detail, _playbooks = []) {
+  void _playbooks;
   if (!detail) return null;
   const wf = detail.workflow_run || (Array.isArray(detail.workflow_runs) ? detail.workflow_runs[0] : null) || null;
   const baseName = String(detail.title || wf?.title || "").trim();
 
-  if (wf?.playbook_id) {
-    const stepAgents = {};
-    const presentKeys = new Set();
-    for (const st of wf.steps || []) {
-      if (st?.key) {
-        presentKeys.add(st.key);
-        stepAgents[st.key] = Array.isArray(st.agents) ? [...st.agents] : [];
-      }
-    }
-    const pb = (playbooks || []).find((p) => p.id === wf.playbook_id);
-    const skipSteps = pb
-      ? (pb.steps || []).filter((s) => !presentKeys.has(s.key)).map((s) => s.key)
-      : [];
+  if (wf && Array.isArray(wf.steps) && wf.steps.length > 0) {
+    const rawSteps = wf.steps;
+    const lastStep = rawSteps[rawSteps.length - 1];
+    const hasSummarizeTail =
+      rawSteps.length >= 2 &&
+      lastStep?.key === "summarize" &&
+      Array.isArray(lastStep?.agents) &&
+      lastStep.agents.length === 1;
+    const execSteps = (hasSummarizeTail ? rawSteps.slice(0, -1) : rawSteps).slice(0, 6);
+    const steps = execSteps.map((st) => ({
+      name: String(st?.name || "").trim(),
+      agents: Array.isArray(st?.agents) ? [...st.agents].map(String).filter(Boolean) : [],
+      instruction: String(st?.instruction || "").trim(),
+    }));
+    const summarizeBy = hasSummarizeTail ? String(lastStep.agents[0] || "").trim() : "";
+    const summarizePrompt = hasSummarizeTail ? String(lastStep.instruction || "").trim() : "";
     return {
-      mode: "playbook",
       name: baseName,
-      playbook_id: wf.playbook_id,
-      step_agents: stepAgents,
-      skip_steps: skipSteps,
-      skip_confirm: true,
-      input_text: String(wf.goal_text || "").trim(),
-    };
-  }
-
-  if (wf && Array.isArray(wf.steps) && wf.steps.length === 2 && (wf.steps[0]?.agents?.length || 0) >= 2 && wf.steps[1]?.agents?.length === 1) {
-    return {
-      mode: "fanout_summarize",
-      name: baseName,
-      to: [...wf.steps[0].agents],
-      summarize_by: wf.steps[1].agents[0],
-      summarize_prompt: String(wf.steps[1].instruction || "").trim(),
-      input_text: String(wf.goal_text || wf.steps[0].instruction || "").trim(),
+      steps,
+      ...(summarizeBy ? { summarize_by: summarizeBy } : {}),
+      ...(summarizeBy && summarizePrompt ? { summarize_prompt: summarizePrompt } : {}),
+      input_text: String(wf.goal_text || rawSteps[0]?.instruction || baseName).trim(),
     };
   }
 
   const tasks = Array.isArray(detail.tasks) ? detail.tasks : [];
   if (!tasks.length) {
-    return { mode: "direct", name: baseName, to: [...(detail.agents || [])], input_text: baseName };
+    const to = [...new Set((detail.agents || []).map(String).filter(Boolean))];
+    return {
+      name: baseName,
+      steps: [{ name: "", agents: to, instruction: "" }],
+      input_text: baseName,
+    };
   }
   const firstCreated = Number(tasks[0]?.created_at || 0);
   const firstRound = tasks.filter(
@@ -1184,9 +1180,8 @@ export function extractSchedulePrefillFromThread(detail, playbooks = []) {
   const pickTasks = firstRound.length ? firstRound : [tasks[0]];
   const to = [...new Set(pickTasks.map((t) => t.to_agent_id).filter(Boolean))];
   return {
-    mode: "direct",
     name: baseName,
-    to,
+    steps: [{ name: "", agents: to, instruction: "" }],
     input_text: String(pickTasks[0]?.input_text || baseName).trim(),
   };
 }

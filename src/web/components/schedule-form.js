@@ -1,19 +1,19 @@
-// 中台定时表单与外部打卡片段共用辅助（被 schedule-drawer.js 与 schedule-modal.js 复用，避免重复逻辑）。
+// 中台定时表单与外部打卡片段共用辅助（被 schedule-drawer.js 与 schedule-modal.js 复用）。
 
 import {
   cronToHumanState,
   humanToCron,
   previewNextRunText,
 } from "../cron-human.js";
-import { agentAvatar, agentStatusOf, deviceAvatar, uiIcon } from "../icons.js";
+import { agentAvatar, uiIcon } from "../icons.js";
 import { store } from "../state.js";
 import {
   agentDisplayName,
-  agentSourceLabel,
   escapeHtml,
   sortAgentsForDisplay,
-  sortDevicesForDisplay,
 } from "../utils.js";
+
+export const MAX_HUB_SCHEDULE_STEPS = 6;
 
 const FREQ_OPTIONS = [
   { id: "daily", label: "每天" },
@@ -76,79 +76,18 @@ export function resolveHubTimezone() {
   return store.state?.hub_timezone || "Asia/Shanghai";
 }
 
-export function groupAllAgentsForSelection(rawAgents = [], devices = [], selectedIds = []) {
-  const selectedSet = new Set(selectedIds);
-  // 编辑已有定时任务时，即使某个参与 Agent 已被暂停，也必须可见并可取消勾选，绝不因 disabled 导致无法修改
-  const agents = sortAgentsForDisplay(rawAgents).filter((a) => a.enabled || selectedSet.has(a.id));
-  const devOrder = sortDevicesForDisplay(devices);
-  const devMap = new Map(devices.map((d) => [d.id, d]));
-  const groups = [];
-  const handledDeviceIds = new Set();
-
-  for (const d of devOrder) {
-    const items = agents.filter((a) => a.kind === "device-worker" && a.device_id === d.id);
-    if (!items.length) continue;
-    handledDeviceIds.add(d.id);
-    groups.push({
-      id: `dev:${d.id}`,
-      title: d.name || d.id,
-      isLocal: Boolean(d.is_local),
-      device: d,
-      items,
-    });
-  }
-
-  for (const a of agents) {
-    if (a.kind !== "device-worker" || !a.device_id || handledDeviceIds.has(a.device_id)) continue;
-    handledDeviceIds.add(a.device_id);
-    const items = agents.filter((x) => x.kind === "device-worker" && x.device_id === a.device_id);
-    const d = devMap.get(a.device_id);
-    groups.push({
-      id: `dev:${a.device_id}`,
-      title: d?.name || a.device_name || a.device_id,
-      isLocal: Boolean(d?.is_local),
-      device: d || { id: a.device_id },
-      items,
-    });
-  }
-
-  const cloudItems = agents.filter((a) => a.kind !== "device-worker");
-  if (cloudItems.length) {
-    groups.push({
-      id: "cloud",
-      title: "云端 / 独立 Agent",
-      isLocal: false,
-      device: null,
-      items: cloudItems,
-    });
-  }
-  return groups;
-}
-
 function suggestStepAgentsClient(playbook, agents) {
   const enabledAgents = (agents || []).filter((a) => a.enabled);
   const enabledMap = new Map(enabledAgents.map((a) => [a.id, a]));
   const out = {};
-  const codeIds = new Set();
   for (const step of playbook?.steps || []) {
     const saved = (step.default_agents || []).filter((id) => enabledMap.has(id));
     if (saved.length) {
       out[step.key] = [...saved];
-      if (step.key === "code") saved.forEach((id) => codeIds.add(id));
-      continue;
-    }
-    if (!enabledAgents.length) {
-      out[step.key] = [];
       continue;
     }
     const ranked = [...enabledAgents].sort((a, b) => {
-      const score = (ag) => {
-        let sc = ag.online ? 100 : 0;
-        if (step.prefer_leader && ag.role === "leader") sc += 60;
-        if (!step.prefer_leader && ag.role !== "leader") sc += 15;
-        if (step.key === "verify" && codeIds.has(ag.id)) sc -= 40;
-        return sc;
-      };
+      const score = (ag) => (ag.online ? 100 : 0) + (step.prefer_leader && ag.role === "leader" ? 60 : !step.prefer_leader && ag.role !== "leader" ? 15 : 0);
       return score(b) - score(a);
     });
     if (step.mode === "parallel") {
@@ -156,51 +95,61 @@ function suggestStepAgentsClient(playbook, agents) {
       const pool = workers.length >= 2 ? workers : ranked;
       out[step.key] = pool.slice(0, Math.min(2, pool.length)).map((a) => a.id);
     } else {
-      const pick = ranked[0]?.id ? [ranked[0].id] : [];
-      out[step.key] = pick;
-      if (step.key === "code" && pick[0]) codeIds.add(pick[0]);
+      out[step.key] = ranked[0]?.id ? [ranked[0].id] : [];
     }
   }
   return out;
 }
 
-export function createHubFormDraft({ existing = null, prefill = null, agents = [], playbooks = [] } = {}) {
+function makeEmptyStep() {
+  return { name: "", agents: [], instruction: "" };
+}
+
+function normalizeDraftStep(raw) {
+  const agents = [
+    ...new Set(
+      (Array.isArray(raw?.agents) ? raw.agents : raw?.agents ? [raw.agents] : [])
+        .map((x) => String(x || "").trim())
+        .filter(Boolean)
+    ),
+  ];
+  return {
+    name: String(raw?.name || "").trim(),
+    agents,
+    instruction: String(raw?.instruction || "").trim(),
+  };
+}
+
+export function createHubFormDraft({ existing = null, prefill = null } = {}) {
   const tpl = existing?.task_template && typeof existing.task_template === "object" ? existing.task_template : {};
   const defaultTz = resolveHubTimezone();
-
   const human = existing
     ? cronToHumanState(existing.cron_expr || "", existing.interval_min || 60)
     : cronToHumanState("0 9 * * *", 1440);
 
-  const rawMode = existing
-    ? (tpl.mode || (tpl.playbook_id ? "playbook" : tpl.summarize_by ? "fanout_summarize" : "direct"))
-    : (prefill?.mode || "direct");
-
-  const collabMode = rawMode === "playbook" ? "playbook" : "agents";
-  let targets = [];
+  let steps = [];
   if (existing) {
-    targets = Array.isArray(tpl.to)
-      ? tpl.to.map(String).filter(Boolean)
-      : tpl.to
-        ? [String(tpl.to)]
-        : existing.agent_id && existing.agent_id !== "__hub__"
-          ? [existing.agent_id]
-          : [];
-  } else if (Array.isArray(prefill?.to)) {
-    targets = prefill.to.map(String).filter(Boolean);
+    if (Array.isArray(tpl.steps) && tpl.steps.length) {
+      steps = tpl.steps.slice(0, MAX_HUB_SCHEDULE_STEPS).map(normalizeDraftStep);
+    } else {
+      // 兼容编辑旧库无 steps 的定时记录：回填旧 tpl.to 或归属 agent_id，避免打开保存把原执行人抹空
+      const legacyTargets = Array.isArray(tpl.to)
+        ? tpl.to.map(String).filter(Boolean)
+        : tpl.to
+          ? [String(tpl.to)]
+          : existing.agent_id && existing.agent_id !== "__hub__"
+            ? [existing.agent_id]
+            : [];
+      if (legacyTargets.length) steps = [normalizeDraftStep({ agents: legacyTargets })];
+    }
+  } else if (prefill) {
+    if (Array.isArray(prefill.steps) && prefill.steps.length) {
+      steps = prefill.steps.slice(0, MAX_HUB_SCHEDULE_STEPS).map(normalizeDraftStep);
+    } else if (Array.isArray(prefill.to) && prefill.to.length) {
+      steps = [normalizeDraftStep({ agents: prefill.to })];
+    }
   }
-
-  const firstPbId = prefill?.playbook_id || tpl.playbook_id || playbooks[0]?.id || "";
-  const pbObj = playbooks.find((p) => p.id === firstPbId) || playbooks[0] || null;
-  const suggested = pbObj ? (pbObj.suggested_agents || suggestStepAgentsClient(pbObj, agents)) : {};
-  const rawStepAgents = existing
-    ? (tpl.step_agents && typeof tpl.step_agents === "object" ? tpl.step_agents : suggested)
-    : (prefill?.step_agents && typeof prefill.step_agents === "object" ? prefill.step_agents : suggested);
-
-  const stepAgents = {};
-  for (const [k, v] of Object.entries(rawStepAgents || {})) {
-    stepAgents[k] = Array.isArray(v) ? [...v] : v ? [v] : [];
-  }
+  if (!steps.length) steps = [makeEmptyStep()];
 
   const timezone = existing?.timezone || defaultTz;
   const initialCronCfg = existing ? humanToCron(human) : null;
@@ -213,35 +162,31 @@ export function createHubFormDraft({ existing = null, prefill = null, agents = [
       }
     : null;
 
+  // 保留表单未直接展示的模板高级字段（如 MCP 设置的 max_retries / model / priority / params），避免 Web 编辑改名时静默丢失
+  const preserved = {};
+  if (existing) {
+    if (tpl.model) preserved.model = String(tpl.model).trim();
+    if (tpl.priority !== undefined && tpl.priority !== null && tpl.priority !== "") preserved.priority = tpl.priority;
+    if (tpl.max_retries !== undefined && tpl.max_retries !== null && tpl.max_retries !== "") preserved.max_retries = tpl.max_retries;
+    if (tpl.params && typeof tpl.params === "object" && !Array.isArray(tpl.params) && Object.keys(tpl.params).length) {
+      preserved.params = { ...tpl.params };
+    }
+  }
+
   return {
     id: existing?.id || "",
     name: existing ? existing.name || "" : (prefill?.name || ""),
     timezone,
     human,
     _initialTiming: initialTiming,
-    collabMode,
-    targets,
+    _preservedTemplateFields: preserved,
+    steps,
     summarizeBy: existing ? String(tpl.summarize_by || "") : String(prefill?.summarize_by || ""),
     summarizePrompt: existing ? String(tpl.summarize_prompt || "") : String(prefill?.summarize_prompt || ""),
-    playbookId: pbObj?.id || firstPbId,
-    stepAgents,
-    skipSteps: new Set(
-      Array.isArray(existing ? tpl.skip_steps : prefill?.skip_steps)
-        ? (existing ? tpl.skip_steps : prefill.skip_steps).map(String)
-        : []
-    ),
-    instructionOverrides: { ...(tpl.instruction_overrides || {}) },
-    confirmOverrides: { ...(tpl.confirm_overrides || {}) },
-    skipConfirm: existing ? tpl.skip_confirm !== false : prefill?.skip_confirm !== false,
     inputText: existing ? String(tpl.input_text || existing.summary || "") : String(prefill?.input_text || ""),
-    contextMode: existing?.context_mode === "rolling" ? "rolling" : "per_run",
-    overlapPolicy: existing?.overlap_policy === "allow" ? "allow" : "skip",
-    misfirePolicy: existing?.misfire_policy === "skip" ? "skip" : "fire_once",
-    graceSec: existing?.grace_sec !== null && existing?.grace_sec !== undefined ? String(existing.grace_sec) : "",
     timeoutSec: tpl.timeout_sec !== undefined && tpl.timeout_sec !== null ? String(tpl.timeout_sec) : "",
     thinkingLevel: existing ? String(tpl.thinking_level || "") : String(prefill?.thinking_level || ""),
     runAfterSave: false,
-    agentSearch: "",
   };
 }
 
@@ -280,7 +225,6 @@ export function renderHumanTimePicker(draft, { prefix = "sch" } = {}) {
               </div>`
             : ""
         }
-
         ${
           h.freq === "weekly"
             ? `<div class="sch-weekday-row" data-sch-weekdays>
@@ -292,7 +236,6 @@ export function renderHumanTimePicker(draft, { prefix = "sch" } = {}) {
               </div>`
             : ""
         }
-
         ${
           h.freq === "monthly"
             ? `<label class="row" style="gap:6px;font-size:12px">
@@ -302,7 +245,6 @@ export function renderHumanTimePicker(draft, { prefix = "sch" } = {}) {
               </label>`
             : ""
         }
-
         ${
           h.freq === "interval"
             ? `<div class="row" style="gap:8px;flex-wrap:wrap">
@@ -316,7 +258,6 @@ export function renderHumanTimePicker(draft, { prefix = "sch" } = {}) {
               </div>`
             : ""
         }
-
         ${
           h.freq === "custom"
             ? `<label class="field" style="flex:1;min-width:210px">
@@ -336,202 +277,153 @@ export function renderHumanTimePicker(draft, { prefix = "sch" } = {}) {
   `;
 }
 
-export function renderHubCollabPicker(draft, agents, devices, playbooks) {
-  const selectedSet = new Set(draft.targets || []);
-  const groups = groupAllAgentsForSelection(agents, devices, draft.targets);
-  const selectableAgents = sortAgentsForDisplay(agents).filter((a) => a.enabled || selectedSet.has(a.id));
-  const showSummarize = draft.collabMode === "agents" && selectedSet.size >= 2;
-  const activePb = playbooks.find((p) => p.id === draft.playbookId) || playbooks[0] || null;
+export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
+  void _devices;
+  const steps = Array.isArray(draft.steps) && draft.steps.length ? draft.steps : [makeEmptyStep()];
+  const atLimit = steps.length >= MAX_HUB_SCHEDULE_STEPS;
+  const sortedAgents = sortAgentsForDisplay(agents);
 
   return `
-    <div class="stack-sm" data-collab-picker>
-      <div class="seg-control">
-        <button type="button" class="seg-btn ${draft.collabMode === "agents" ? "active" : ""}" data-sch-collab-mode="agents">派给 Agent（单人 / 多人并行汇总）</button>
-        <button type="button" class="seg-btn ${draft.collabMode === "playbook" ? "active" : ""}" data-sch-collab-mode="playbook">按协作模板定时跑（Playbook）</button>
+    <div class="stack-sm" data-sch-steps-editor>
+      <div class="row-between" style="flex-wrap:wrap;gap:8px">
+        <span class="muted" style="font-size:12px">1~${MAX_HUB_SCHEDULE_STEPS} 步顺序执行；同一步选多位即自动并行</span>
+        ${
+          Array.isArray(playbooks) && playbooks.length
+            ? `<select data-sch-import-playbook class="sch-import-select" title="从协作模板预填步骤">
+                <option value="">从协作模板导入步骤...</option>
+                ${playbooks
+                  .map(
+                    (pb) =>
+                      `<option value="${escapeHtml(pb.id)}">${escapeHtml(pb.icon || "✨")} ${escapeHtml(pb.name)} (${(pb.steps || []).length} 步)</option>`
+                  )
+                  .join("")}
+              </select>`
+            : ""
+        }
       </div>
 
-      ${
-        draft.collabMode === "agents"
-          ? `<div class="stack-sm">
-              <div class="row-between" style="flex-wrap:wrap;gap:8px">
-                <span class="muted" style="font-size:12px">勾选 1 位直接执行；勾选多位并行执行（已选 <strong data-sch-target-count>${selectedSet.size}</strong> 位）</span>
-                ${
-                  selectableAgents.length > 4
-                    ? `<input type="search" data-sch-agent-search class="toolbar-search" style="max-width:200px;height:30px" value="${escapeHtml(draft.agentSearch || "")}" placeholder="筛选 Agent..." />`
-                    : ""
-                }
-              </div>
-              ${
-                groups.length
-                  ? `<div class="stack-sm sch-agent-scroll">
-                      ${groups
-                        .map(
-                          (g) => `
-                        <div class="dispatch-group" data-sch-agent-group>
-                          <div class="dispatch-group-title">
-                            ${g.device ? deviceAvatar(g.device, { size: "xs" }) : `<span class="avatar avatar-xs avatar-glyph">${uiIcon("sparkles", 10)}</span>`}
-                            <span>${escapeHtml(g.title)}</span>
-                            ${g.isLocal ? `<span class="pill pill-primary">本机</span>` : ""}
-                          </div>
-                          <div class="sch-agent-grid">
-                            ${g.items
-                              .map((a) => {
-                                const searchBlob = `${a.name} ${a.id} ${a.worker_key || ""} ${a.device_name || ""} ${a.summary || ""}`.toLowerCase();
-                                const sub = a.summary || a.worker_key || agentSourceLabel(a);
-                                return `
-                                  <label class="card dispatch-option" data-sch-agent-item data-search-text="${escapeHtml(searchBlob)}">
-                                    <input type="checkbox" name="targets" value="${escapeHtml(a.id)}" ${selectedSet.has(a.id) ? "checked" : ""} />
-                                    <div style="min-width:0;flex:1">
-                                      <div class="row" style="gap:6px">
-                                        ${agentAvatar(a, { size: "sm", status: agentStatusOf(a) })}
-                                        <span class="truncate" style="font-weight:600;font-size:13px">${escapeHtml(a.name)}</span>
-                                        ${!a.enabled ? `<span class="pill">已暂停</span>` : ""}
-                                      </div>
-                                      <div class="muted truncate" style="font-size:11px;margin-top:2px">${escapeHtml(sub)}</div>
-                                    </div>
-                                  </label>
-                                `;
-                              })
-                              .join("")}
-                          </div>
-                        </div>
-                      `
-                        )
-                        .join("")}
-                    </div>`
-                  : `<div class="error-banner">暂无可用的 Agent，请先接入 Agent 或恢复暂停中的 Agent。</div>`
-              }
-
-              <div class="summarize-box ${showSummarize ? "" : "hidden"}" data-sch-summarize-box>
-                <div style="font-size:12px;font-weight:600">✨ 多人并行完成后，是否由总管自动汇总成一份结论？</div>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-                  <label class="field">
-                    <span>汇总负责人</span>
-                    <select name="summarize_by" data-sch-summarize-by>
-                      <option value="" ${!draft.summarizeBy ? "selected" : ""}>各自单独汇报，不额外汇总</option>
-                      ${selectableAgents
-                        .map(
-                          (a) =>
-                            `<option value="${escapeHtml(a.id)}" ${draft.summarizeBy === a.id ? "selected" : ""}>${escapeHtml(agentDisplayName(a, a.id))}${a.role === "leader" ? "（总管）" : ""}${!a.enabled ? "（已暂停）" : ""}</option>`
-                        )
-                        .join("")}
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>汇总补充要求（可选）</span>
-                    <input type="text" name="summarize_prompt" data-sch-summarize-prompt value="${escapeHtml(draft.summarizePrompt || "")}" placeholder="默认：对比去重并输出最终结论" />
-                  </label>
+      <div class="stack-sm">
+        ${steps
+          .map((st, idx) => {
+            const selectedSet = new Set(st.agents || []);
+            // 已暂停或已删除的已选 Agent 仍可见并可取消勾选，防止无法编辑保存
+            const stepAgents = sortedAgents.filter((a) => a.enabled || selectedSet.has(a.id));
+            const knownIds = new Set(sortedAgents.map((a) => a.id));
+            const deletedSelected = (st.agents || []).filter((id) => !knownIds.has(id));
+            return `
+              <div class="step-editor-card sch-step-card" data-sch-step-card="${idx}">
+                <div class="row-between" style="gap:8px;flex-wrap:wrap">
+                  <div class="row" style="gap:6px;flex:1;min-width:180px;flex-wrap:wrap">
+                    <span class="pill ${selectedSet.size > 1 ? "pill-primary" : ""}" data-sch-step-badge="${idx}">第 ${idx + 1} 步</span>
+                    <input
+                      type="text"
+                      data-sch-step-name="${idx}"
+                      value="${escapeHtml(st.name || "")}"
+                      placeholder="步骤名称（选填，如：搜集资料）"
+                      style="max-width:210px"
+                    />
+                    <span class="tag-subtle ${selectedSet.size > 1 ? "" : "hidden"}" data-sch-step-parallel-hint="${idx}">自动并行 ×${selectedSet.size}</span>
+                  </div>
+                  ${
+                    steps.length > 1
+                      ? `<button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" data-sch-step-remove="${idx}">删除</button>`
+                      : ""
+                  }
                 </div>
-              </div>
-            </div>`
-          : `<div class="stack-sm">
-              ${
-                playbooks.length
-                  ? `<label class="field">
-                      <span>选择协作模板</span>
-                      <select name="playbook_id" data-sch-playbook-select>
-                        ${playbooks
+
+                ${
+                  stepAgents.length || deletedSelected.length
+                    ? `<div class="step-agent-pills">
+                        ${stepAgents
                           .map(
-                            (p) =>
-                              `<option value="${escapeHtml(p.id)}" ${activePb?.id === p.id ? "selected" : ""}>${escapeHtml(p.icon || "✨")} ${escapeHtml(p.name)}</option>`
+                            (a) => `<label class="step-agent-pill">
+                              <input type="checkbox" name="step_${idx}_agents" data-sch-step-agent="${idx}" value="${escapeHtml(a.id)}" ${selectedSet.has(a.id) ? "checked" : ""} />
+                              ${agentAvatar(a, { size: "xs" })}
+                              <span>${escapeHtml(agentDisplayName(a, a.id))}${!a.enabled ? "（已暂停）" : ""}</span>
+                            </label>`
                           )
                           .join("")}
-                      </select>
-                    </label>
-                    ${
-                      activePb
-                        ? `<div class="muted" style="font-size:12px">${escapeHtml(activePb.description || "")}</div>
-                           <div class="stack-sm">
-                             ${(activePb.steps || [])
-                               .map((st, idx) => {
-                                 const skipped = draft.skipSteps.has(st.key) || draft.skipSteps.has(String(idx));
-                                 const stepPick = new Set(draft.stepAgents[st.key] || st.default_agents || []);
-                                 const stepAgents = sortAgentsForDisplay(agents).filter((a) => a.enabled || stepPick.has(a.id));
-                                 return `
-                                   <div class="card sch-pb-step ${skipped ? "is-skipped" : ""}" style="padding:10px 12px;background:var(--bg)">
-                                     <div class="row-between" style="gap:8px;flex-wrap:wrap">
-                                       <div class="row" style="gap:6px">
-                                         <strong style="font-size:12px">第 ${idx + 1} 步 · ${escapeHtml(st.name)}</strong>
-                                         <span class="tag-subtle">${st.mode === "parallel" ? "可多选并行" : "单人负责"}</span>
-                                       </div>
-                                       ${
-                                         st.optional
-                                           ? `<label class="row" style="font-size:11px;cursor:pointer">
-                                               <input type="checkbox" data-sch-skip-step="${escapeHtml(st.key)}" ${skipped ? "checked" : ""} />
-                                               <span>跳过此步</span>
-                                             </label>`
-                                           : ""
-                                       }
-                                     </div>
-                                     ${
-                                       skipped
-                                         ? ""
-                                         : `<div class="step-agent-pills" style="margin-top:8px">
-                                             ${stepAgents
-                                               .map(
-                                                 (a) => `<label class="step-agent-pill">
-                                                   <input type="${st.mode === "parallel" ? "checkbox" : "radio"}" name="pb_step_${escapeHtml(st.key)}" data-sch-step-agent="${escapeHtml(st.key)}" value="${escapeHtml(a.id)}" ${stepPick.has(a.id) ? "checked" : ""} />
-                                                   ${agentAvatar(a, { size: "xs" })}
-                                                   <span>${escapeHtml(agentDisplayName(a, a.id))}${!a.enabled ? "（暂停）" : ""}</span>
-                                                 </label>`
-                                               )
-                                               .join("")}
-                                           </div>`
-                                     }
-                                   </div>
-                                 `;
-                               })
-                               .join("")}
-                           </div>
-                           <label class="row" style="font-size:12px;cursor:pointer;margin-top:4px">
-                             <input type="checkbox" name="skip_confirm" data-sch-skip-confirm ${draft.skipConfirm ? "checked" : ""} />
-                             <span>自动跳过模板中的人工确认卡点（推荐，避免夜间无人值守时停在待确认）</span>
-                           </label>`
-                        : ""
-                    }`
-                  : `<div class="error-banner">暂无可用的协作模板</div>`
-              }
-            </div>`
-      }
+                        ${deletedSelected
+                          .map(
+                            (id) => `<label class="step-agent-pill">
+                              <input type="checkbox" name="step_${idx}_agents" data-sch-step-agent="${idx}" value="${escapeHtml(id)}" checked />
+                              ${agentAvatar({ id }, { size: "xs" })}
+                              <span>${escapeHtml(id)}（已删除）</span>
+                            </label>`
+                          )
+                          .join("")}
+                      </div>`
+                    : `<div class="error-banner">暂无可用的 Agent，请先接入或恢复 Agent。</div>`
+                }
+
+                <input
+                  type="text"
+                  data-sch-step-instr="${idx}"
+                  value="${escapeHtml(st.instruction || "")}"
+                  placeholder="本步做什么（选填，留空沿用任务目标或上一步结果）"
+                />
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+
+      <div class="row-between" style="flex-wrap:wrap;gap:8px;padding-top:2px">
+        <button type="button" class="btn btn-secondary btn-sm" data-sch-add-step ${atLimit ? "disabled" : ""}>+ 添加一步</button>
+        <span class="muted" style="font-size:11px" data-sch-steps-limit-hint>
+          ${atLimit ? `已达上限 ${MAX_HUB_SCHEDULE_STEPS} 步（如需收尾可在下方指定）` : `当前 ${steps.length}/${MAX_HUB_SCHEDULE_STEPS} 步`}
+        </span>
+      </div>
+    </div>
+  `;
+}
+
+export function renderHubSummarizeSection(draft, agents) {
+  const selectableAgents = sortAgentsForDisplay(agents).filter(
+    (a) => a.enabled || (draft.summarizeBy && a.id === draft.summarizeBy)
+  );
+  return `
+    <div class="summarize-box sch-summarize-box" data-sch-summarize-box>
+      <div style="font-size:12px;font-weight:600">收尾与通知（可选）</div>
+      <div class="muted" style="font-size:11px">全部步骤完成后可交给任意一位 Agent 汇总并通知你；默认静默完成，仅出错提醒。</div>
+      <div class="sch-summarize-grid">
+        <label class="field">
+          <span>收尾 Agent</span>
+          <select name="summarize_by" data-sch-summarize-by>
+            <option value="" ${!draft.summarizeBy ? "selected" : ""}>无需收尾（静默完成，仅出错提醒）</option>
+            ${selectableAgents
+              .map(
+                (a) =>
+                  `<option value="${escapeHtml(a.id)}" ${draft.summarizeBy === a.id ? "selected" : ""}>${escapeHtml(agentDisplayName(a, a.id))}${!a.enabled ? "（已暂停）" : ""}</option>`
+              )
+              .join("")}
+          </select>
+        </label>
+        <label class="field ${draft.summarizeBy ? "" : "hidden"}" data-sch-summarize-prompt-wrap>
+          <span>收尾要求（选填）</span>
+          <input
+            type="text"
+            name="summarize_prompt"
+            data-sch-summarize-prompt
+            value="${escapeHtml(draft.summarizePrompt || "")}"
+            placeholder="汇总前面结果并通知我"
+          />
+        </label>
+      </div>
     </div>
   `;
 }
 
 export function renderHubAdvancedDetails(draft, { isCreate = false } = {}) {
   const hasAdv =
-    draft.contextMode === "rolling" ||
-    draft.overlapPolicy === "allow" ||
-    draft.misfirePolicy === "skip" ||
-    Boolean(draft.graceSec) ||
     Boolean(draft.timeoutSec) ||
     Boolean(draft.thinkingLevel) ||
     (draft.timezone && draft.timezone !== resolveHubTimezone());
   const curThinking = String(draft.thinkingLevel || "");
   return `
     <details class="adv-details" ${hasAdv && !isCreate ? "open" : ""}>
-      <summary>高级调度选项</summary>
+      <summary>高级选项（时区 / 思考等级 / 超时）</summary>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-top:8px">
-        <label class="field">
-          <span>任务记录归档方式</span>
-          <select name="context_mode" data-sch-adv="contextMode">
-            <option value="per_run" ${draft.contextMode !== "rolling" ? "selected" : ""}>每次单独开一条新记录（默认）</option>
-            <option value="rolling" ${draft.contextMode === "rolling" ? "selected" : ""}>一直追记在同一条固定记录里</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>并发策略</span>
-          <select name="overlap_policy" data-sch-adv="overlapPolicy">
-            <option value="skip" ${draft.overlapPolicy !== "allow" ? "selected" : ""}>上轮未完成则跳过（默认）</option>
-            <option value="allow" ${draft.overlapPolicy === "allow" ? "selected" : ""}>允许重叠执行</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>错过补偿</span>
-          <select name="misfire_policy" data-sch-adv="misfirePolicy">
-            <option value="fire_once" ${draft.misfirePolicy !== "skip" ? "selected" : ""}>休眠恢复后补跑一次（默认）</option>
-            <option value="skip" ${draft.misfirePolicy === "skip" ? "selected" : ""}>跳过错过的周期</option>
-          </select>
-        </label>
         <label class="field">
           <span>思考等级</span>
           <select name="thinking_level" data-sch-adv="thinkingLevel">
@@ -549,10 +441,6 @@ export function renderHubAdvancedDetails(draft, { isCreate = false } = {}) {
           <span>超时时间（秒，留空用默认）</span>
           <input type="number" name="timeout_sec" data-sch-adv="timeoutSec" min="10" max="86400" value="${escapeHtml(draft.timeoutSec)}" placeholder="默认 600" />
         </label>
-        <label class="field">
-          <span>漏报宽限期（秒，留空自动）</span>
-          <input type="number" name="grace_sec" data-sch-adv="graceSec" min="0" max="86400" value="${escapeHtml(draft.graceSec)}" placeholder="自动" />
-        </label>
       </div>
     </details>
   `;
@@ -566,8 +454,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     if (!previewEl) return;
     const cronCfg = humanToCron(draft.human);
     const txt = previewNextRunText(cronCfg, draft.timezone || resolveHubTimezone());
-    const isErr = txt === "Cron 表达式格式有误";
-    previewEl.classList?.toggle?.("is-err", isErr);
+    previewEl.classList?.toggle?.("is-err", txt === "Cron 表达式格式有误");
     previewEl.innerHTML = `${uiIcon("clock", 13)}<span>${escapeHtml(txt)}</span>${
       cronCfg.cron_expr ? `<span class="mono muted" style="margin-left:auto;font-size:11px">${escapeHtml(cronCfg.cron_expr)}</span>` : ""
     }`;
@@ -631,97 +518,103 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     });
   };
 
-  const rerenderCollabPicker = () => {
-    const slot = root.querySelector("[data-sch-collab-slot]");
-    if (!slot) return;
-    slot.innerHTML = renderHubCollabPicker(draft, agents, devices, playbooks);
-    bindCollabEvents();
+  const syncStepsFromDom = () => {
+    root.querySelectorAll("[data-sch-step-name]").forEach((el) => {
+      const idx = Number(el.getAttribute("data-sch-step-name"));
+      if (draft.steps[idx]) draft.steps[idx].name = el.value;
+    });
+    root.querySelectorAll("[data-sch-step-instr]").forEach((el) => {
+      const idx = Number(el.getAttribute("data-sch-step-instr"));
+      if (draft.steps[idx]) draft.steps[idx].instruction = el.value;
+    });
   };
 
-  const bindCollabEvents = () => {
-    root.querySelectorAll("[data-sch-collab-mode]").forEach((btn) => {
+  const rerenderStepsEditor = () => {
+    const slot = root.querySelector("[data-sch-steps-slot]");
+    if (!slot) return;
+    slot.innerHTML = renderHubStepsEditor(draft, agents, devices, playbooks);
+    bindStepsEvents();
+  };
+
+  const bindStepsEvents = () => {
+    root.querySelector("[data-sch-import-playbook]")?.addEventListener("change", (e) => {
+      const pbId = String(e.target?.value || "").trim();
+      const pb = pbId ? playbooks.find((p) => p.id === pbId) : null;
+      if (!pb || !Array.isArray(pb.steps) || !pb.steps.length) return;
+      const suggested = pb.suggested_agents && typeof pb.suggested_agents === "object"
+        ? pb.suggested_agents
+        : suggestStepAgentsClient(pb, agents);
+      draft.steps = pb.steps.slice(0, MAX_HUB_SCHEDULE_STEPS).map((st) =>
+        normalizeDraftStep({
+          name: st.name || "",
+          agents: Array.isArray(suggested[st.key]) && suggested[st.key].length ? suggested[st.key] : (st.default_agents || []),
+          instruction: st.instruction || "",
+        })
+      );
+      rerenderStepsEditor();
+    });
+
+    root.querySelector("[data-sch-add-step]")?.addEventListener("click", () => {
+      syncStepsFromDom();
+      if (draft.steps.length >= MAX_HUB_SCHEDULE_STEPS) return;
+      draft.steps.push(makeEmptyStep());
+      rerenderStepsEditor();
+    });
+
+    root.querySelectorAll("[data-sch-step-remove]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        draft.collabMode = btn.getAttribute("data-sch-collab-mode");
-        rerenderCollabPicker();
+        syncStepsFromDom();
+        if (draft.steps.length <= 1) return;
+        const idx = Number(btn.getAttribute("data-sch-step-remove"));
+        if (Number.isInteger(idx) && idx >= 0 && idx < draft.steps.length) {
+          draft.steps.splice(idx, 1);
+          rerenderStepsEditor();
+        }
       });
     });
 
-    const applyAgentFilter = () => {
-      const q = String(draft.agentSearch || "").trim().toLowerCase();
-      root.querySelectorAll("[data-sch-agent-group]").forEach((grp) => {
-        let shown = 0;
-        grp.querySelectorAll("[data-sch-agent-item]").forEach((item) => {
-          const text = item.getAttribute("data-search-text") || "";
-          const match = !q || text.includes(q);
-          item.classList?.toggle?.("hidden", !match);
-          if (match) shown += 1;
-        });
-        grp.classList?.toggle?.("hidden", shown === 0);
+    root.querySelectorAll("[data-sch-step-name]").forEach((inp) => {
+      inp.addEventListener("input", (e) => {
+        const idx = Number(inp.getAttribute("data-sch-step-name"));
+        if (draft.steps[idx]) draft.steps[idx].name = e.target.value;
       });
-    };
-
-    root.querySelector("[data-sch-agent-search]")?.addEventListener("input", (e) => {
-      draft.agentSearch = e.target.value;
-      applyAgentFilter();
     });
 
-    root.querySelectorAll('[data-sch-agent-item] input[name="targets"]').forEach((chk) => {
+    root.querySelectorAll("[data-sch-step-instr]").forEach((inp) => {
+      inp.addEventListener("input", (e) => {
+        const idx = Number(inp.getAttribute("data-sch-step-instr"));
+        if (draft.steps[idx]) draft.steps[idx].instruction = e.target.value;
+      });
+    });
+
+    root.querySelectorAll("[data-sch-step-agent]").forEach((chk) => {
       chk.addEventListener("change", () => {
+        const idx = Number(chk.getAttribute("data-sch-step-agent"));
+        if (!draft.steps[idx]) return;
         const checked = [];
-        root.querySelectorAll('[data-sch-agent-item] input[name="targets"]:checked').forEach((el) => {
-          checked.push(el.value);
-        });
-        draft.targets = checked;
-        const cntEl = root.querySelector("[data-sch-target-count]");
-        if (cntEl) cntEl.textContent = String(checked.length);
-        const sumBox = root.querySelector("[data-sch-summarize-box]");
-        if (sumBox) sumBox.classList?.toggle?.("hidden", checked.length < 2);
+        root.querySelectorAll(`[data-sch-step-agent="${idx}"]:checked`).forEach((el) => checked.push(el.value));
+        draft.steps[idx].agents = [...new Set(checked)];
+        const badgeEl = root.querySelector(`[data-sch-step-badge="${idx}"]`);
+        if (badgeEl) badgeEl.classList?.toggle?.("pill-primary", draft.steps[idx].agents.length > 1);
+        const hintEl = root.querySelector(`[data-sch-step-parallel-hint="${idx}"]`);
+        if (hintEl) {
+          hintEl.textContent = `自动并行 ×${draft.steps[idx].agents.length}`;
+          hintEl.classList?.toggle?.("hidden", draft.steps[idx].agents.length <= 1);
+        }
       });
-    });
-
-    root.querySelector("[data-sch-summarize-by]")?.addEventListener("change", (e) => {
-      draft.summarizeBy = e.target.value;
-    });
-    root.querySelector("[data-sch-summarize-prompt]")?.addEventListener("input", (e) => {
-      draft.summarizePrompt = e.target.value;
-    });
-
-    root.querySelector("[data-sch-playbook-select]")?.addEventListener("change", (e) => {
-      draft.playbookId = e.target.value;
-      const pb = playbooks.find((p) => p.id === draft.playbookId);
-      draft.stepAgents = pb ? { ...(pb.suggested_agents || suggestStepAgentsClient(pb, agents)) } : {};
-      draft.skipSteps = new Set();
-      rerenderCollabPicker();
-    });
-
-    root.querySelectorAll("[data-sch-skip-step]").forEach((chk) => {
-      chk.addEventListener("change", () => {
-        const key = chk.getAttribute("data-sch-skip-step");
-        if (chk.checked) draft.skipSteps.add(key);
-        else draft.skipSteps.delete(key);
-        rerenderCollabPicker();
-      });
-    });
-
-    root.querySelectorAll("[data-sch-step-agent]").forEach((inp) => {
-      inp.addEventListener("change", () => {
-        const key = inp.getAttribute("data-sch-step-agent");
-        const checked = [];
-        root.querySelectorAll(`[data-sch-step-agent="${key}"]:checked`).forEach((el) => {
-          checked.push(el.value);
-        });
-        draft.stepAgents[key] = checked;
-      });
-    });
-
-    root.querySelector("[data-sch-skip-confirm]")?.addEventListener("change", (e) => {
-      draft.skipConfirm = Boolean(e.target.checked);
     });
   };
 
   bindTimeEvents();
-  bindCollabEvents();
+  bindStepsEvents();
 
+  root.querySelector("[data-sch-summarize-by]")?.addEventListener("change", (e) => {
+    draft.summarizeBy = e.target.value;
+    root.querySelector("[data-sch-summarize-prompt-wrap]")?.classList?.toggle?.("hidden", !draft.summarizeBy);
+  });
+  root.querySelector("[data-sch-summarize-prompt]")?.addEventListener("input", (e) => {
+    draft.summarizePrompt = e.target.value;
+  });
   root.querySelector("[data-sch-name-input]")?.addEventListener("input", (e) => {
     draft.name = e.target.value;
   });
@@ -742,54 +635,39 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
 
 export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   const inputText = String(draft.inputText || "").trim();
-  if (!inputText) {
-    throw new Error("请填写具体要执行的任务目标");
-  }
+  if (!inputText) throw new Error("请填写具体要执行的任务目标");
   const cronCfg = humanToCron(draft.human);
   if (!cronCfg.cron_expr && !cronCfg.every && !cronCfg.interval_min) {
     throw new Error("请填写有效的执行周期或 Cron 表达式");
   }
 
-  const name = String(draft.name || "").trim() || inputText.replace(/\s+/g, " ").slice(0, 22) || "定时任务";
-  let taskTemplate;
+  const rawSteps = Array.isArray(draft.steps) ? draft.steps : [];
+  if (!rawSteps.length) throw new Error("请至少保留 1 个执行步骤");
+  if (rawSteps.length > MAX_HUB_SCHEDULE_STEPS) throw new Error(`最多支持 ${MAX_HUB_SCHEDULE_STEPS} 个执行步骤`);
 
-  if (draft.collabMode === "playbook") {
-    if (!draft.playbookId) {
-      throw new Error("请选择协作模板");
-    }
-    taskTemplate = {
-      mode: "playbook",
-      playbook_id: draft.playbookId,
-      step_agents: draft.stepAgents || {},
-      skip_steps: [...(draft.skipSteps || [])],
-      skip_confirm: Boolean(draft.skipConfirm),
-      title: `[定时] ${name}`,
-      input_text: inputText,
+  const cleanSteps = rawSteps.map((st, idx) => {
+    const stepAgents = [...new Set((st?.agents || []).map((x) => String(x || "").trim()).filter(Boolean))];
+    if (!stepAgents.length) throw new Error(`第 ${idx + 1} 步请至少选择 1 位执行 Agent`);
+    const stepName = String(st?.name || "").trim();
+    const stepInstr = String(st?.instruction || "").trim();
+    return {
+      ...(stepName ? { name: stepName } : {}),
+      agents: stepAgents,
+      ...(stepInstr ? { instruction: stepInstr } : {}),
     };
-  } else {
-    const targets = [...new Set((draft.targets || []).map(String).filter(Boolean))];
-    if (!targets.length) {
-      throw new Error("请至少选择 1 位执行 Agent");
-    }
-    const sumBy = targets.length >= 2 ? String(draft.summarizeBy || "").trim() : "";
-    if (sumBy) {
-      taskTemplate = {
-        mode: "fanout_summarize",
-        to: targets,
-        summarize_by: sumBy,
-        ...(String(draft.summarizePrompt || "").trim() ? { summarize_prompt: String(draft.summarizePrompt).trim() } : {}),
-        title: `[定时] ${name}`,
-        input_text: inputText,
-      };
-    } else {
-      taskTemplate = {
-        mode: "direct",
-        to: targets,
-        title: `[定时] ${name}`,
-        input_text: inputText,
-      };
-    }
-  }
+  });
+
+  const name = String(draft.name || "").trim() || inputText.replace(/\s+/g, " ").slice(0, 22) || "定时任务";
+  const sumBy = String(draft.summarizeBy || "").trim();
+  const sumPrompt = String(draft.summarizePrompt || "").trim();
+  const taskTemplate = {
+    ...(draft._preservedTemplateFields && typeof draft._preservedTemplateFields === "object" ? draft._preservedTemplateFields : {}),
+    steps: cleanSteps,
+    ...(sumBy ? { summarize_by: sumBy } : {}),
+    ...(sumBy && sumPrompt ? { summarize_prompt: sumPrompt } : {}),
+    title: `[定时] ${name}`,
+    input_text: inputText,
+  };
 
   const timeoutRaw = String(draft.timeoutSec || "").trim();
   if (timeoutRaw !== "") {
@@ -797,41 +675,31 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     if (Number.isFinite(t) && t > 0) taskTemplate.timeout_sec = t;
   }
   const thinkingVal = String(draft.thinkingLevel || "").trim();
-  if (thinkingVal) {
-    taskTemplate.thinking_level = thinkingVal;
-  }
+  if (thinkingVal) taskTemplate.thinking_level = thinkingVal;
 
-  const graceRaw = String(draft.graceSec || "").trim();
   const tz = String(draft.timezone || resolveHubTimezone()).trim() || resolveHubTimezone();
   const init = !isCreate && draft._initialTiming ? draft._initialTiming : null;
   // 编辑既有 Hub 定时时，仅当用户实际修改了排期或时区控件才提交对应字段，防止改名/暂停机主高频定时被误拦。
   const timingModified =
     !init ||
+    tz !== init.timezone ||
     String(cronCfg.cron_expr || "") !== init.cron_expr ||
     String(cronCfg.every || "") !== init.every ||
-    (!cronCfg.cron_expr && Number(cronCfg.interval_min || 0) !== init.interval_min);
-  const tzModified = !init || tz !== init.timezone;
+    Number(cronCfg.interval_min || 0) !== init.interval_min;
 
-  const payload = {
+  return {
     name,
     driver: "hub",
     ...(timingModified
       ? {
+          timezone: tz,
           cron_expr: cronCfg.cron_expr || "",
           ...(cronCfg.every ? { every: cronCfg.every } : {}),
-          ...(cronCfg.interval_min && !cronCfg.cron_expr ? { interval_min: cronCfg.interval_min } : {}),
+          ...(cronCfg.interval_min ? { interval_min: cronCfg.interval_min } : {}),
         }
       : {}),
-    ...(tzModified ? { timezone: tz } : {}),
-    context_mode: draft.contextMode === "rolling" ? "rolling" : "per_run",
-    overlap_policy: draft.overlapPolicy === "allow" ? "allow" : "skip",
-    misfire_policy: draft.misfirePolicy === "skip" ? "skip" : "fire_once",
-    grace_sec: graceRaw === "" ? null : Math.max(0, Math.trunc(Number(graceRaw))),
-    summary: inputText.slice(0, 240),
+    summary: inputText.slice(0, 140),
     task_template: taskTemplate,
+    ...(isCreate && draft.runAfterSave ? { run: true } : {}),
   };
-  if (isCreate && draft.runAfterSave) {
-    payload.run = true;
-  }
-  return payload;
 }

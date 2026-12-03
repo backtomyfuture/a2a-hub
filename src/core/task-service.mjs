@@ -743,7 +743,8 @@ export class TaskService {
           AND state IN ('failed', 'rejected') AND resolved_at IS NULL
       `).run(now, task.context_id, task.id, Number(task.created_at || 0));
 
-      if (task.schedule_id) {
+      // 属于协作流的定时任务由 WorkflowService._syncScheduleActivity 统一收口写入状态，避免子任务完成中途抢写
+      if (task.schedule_id && !task.run_id) {
         const isRetry = Boolean(task.parent_task_id);
         if (!isRetry || this._scheduleMatchesRetryHead(task.schedule_id, task)) {
           const durationMs = task.created_at ? Math.max(0, now - Number(task.created_at)) : undefined;
@@ -1047,7 +1048,8 @@ export class TaskService {
         WHERE id = ?
       `).run(errText, now, now, seq, task.id);
 
-      if (task.schedule_id) {
+      // 属于协作流的定时任务由 WorkflowService._syncScheduleActivity 统一收口写入状态，避免子任务完成中途抢写
+      if (task.schedule_id && !task.run_id) {
         const isRetry = Boolean(task.parent_task_id);
         if (!isRetry || this._scheduleMatchesRetryHead(task.schedule_id, task)) {
           this.store.recordScheduleTaskActivity(task.to_agent_id, task.schedule_id, {
@@ -1074,6 +1076,7 @@ export class TaskService {
         seq,
         taskId: task.id,
         contextId: task.context_id,
+        runId: task.run_id ?? null,
         fromNode: task.from_node,
         agentId: task.to_agent_id,
         deviceId: ag?.device_id ?? null,
@@ -1353,7 +1356,8 @@ export class TaskService {
       }
       this.store.db.prepare("UPDATE tasks SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL")
         .run(now, task.id);
-      if (task.schedule_id) {
+      // 属于协作流的定时任务由 WorkflowService._syncScheduleActivity 统一收口写入状态，避免子任务完成中途抢写
+      if (task.schedule_id && !task.run_id) {
         this.store.db.prepare(`
           UPDATE schedules
           SET last_outcome = NULL, updated_at = ?
@@ -1508,7 +1512,8 @@ export class TaskService {
       if (FAILED_STATES.has(task.state) && !task.resolved_at) {
         this.store.db.prepare("UPDATE tasks SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL")
           .run(now, task.id);
-        if (task.schedule_id) {
+        // 属于协作流的定时任务由 WorkflowService._syncScheduleActivity 统一收口写入状态
+        if (task.schedule_id && !task.run_id) {
           this.store.db.prepare(`
             UPDATE schedules
             SET last_outcome = NULL, updated_at = ?

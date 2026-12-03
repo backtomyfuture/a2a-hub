@@ -2080,10 +2080,10 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   });
   const schModalEl = mockContainer();
   renderScheduleModal(schModalEl, async () => {});
-  const adv = sliceBetween(schModalEl.innerHTML, "高级调度选项", "</details>");
-  assert.ok(adv, "新建中台定时弹窗应包含高级调度折叠块");
-  assert.ok(/name="grace_sec"/.test(adv) && /name="misfire_policy"/.test(adv) && /name="overlap_policy"/.test(adv));
-  assert.ok(/name="timezone"/.test(schModalEl.innerHTML), "中台定时表单应可编辑时区");
+  const adv = sliceBetween(schModalEl.innerHTML, "高级选项", "</details>");
+  assert.ok(adv, "新建中台定时弹窗应包含高级选项折叠块");
+  assert.ok(/name="thinking_level"/.test(adv) && /name="timezone"/.test(adv) && /name="timeout_sec"/.test(adv));
+  assert.equal(/name="misfire_policy"|name="overlap_policy"|name="context_mode"/.test(adv), false, "精简版高级选项不得暴露工程开关");
   assert.ok(schModalEl.innerHTML.includes("data-sch-preview-text"), "应渲染实时下次触发预览");
 
   setState({ showScheduleModal: null, selectedScheduleKey: "grok:::edge-cron-1", scheduleDrawerTab: "edit" });
@@ -2169,13 +2169,30 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   };
   renderThreadsView(thEl, async () => {});
   assert.ok(thEl.innerHTML.includes('id="thread-make-schedule-btn"'), "线程详情头部应展示「设为定时」按钮");
-  const prefillPb = extractSchedulePrefillFromThread(sampleThread, [{ id: "research-synth", steps: [{ key: "gather" }, { key: "synthesize" }] }]);
-  assert.equal(prefillPb.mode, "playbook");
-  assert.equal(prefillPb.playbook_id, "research-synth");
-  assert.deepEqual(prefillPb.step_agents.gather, ["mac--grok"]);
+  const prefillPb = extractSchedulePrefillFromThread(sampleThread);
+  assert.equal(prefillPb.mode, undefined);
+  assert.equal(prefillPb.playbook_id, undefined);
+  assert.equal(prefillPb.steps.length, 2);
+  assert.deepEqual(prefillPb.steps[0].agents, ["mac--grok"]);
+  assert.deepEqual(prefillPb.steps[1].agents, ["muse"]);
+  assert.equal(prefillPb.input_text, "整理今日行业动态");
+  const prefillWithSummarize = extractSchedulePrefillFromThread({
+    ...sampleThread,
+    workflow_run: {
+      ...sampleThread.workflow_run,
+      steps: [
+        { key: "step_1", name: "抓取新闻", agents: ["mac--grok"], instruction: "抓取今日新闻" },
+        { key: "summarize", name: "收尾汇总", agents: ["muse"], instruction: "汇总发我" },
+      ],
+    },
+  });
+  assert.equal(prefillWithSummarize.steps.length, 1);
+  assert.equal(prefillWithSummarize.summarize_by, "muse");
+  assert.equal(prefillWithSummarize.summarize_prompt, "汇总发我");
   const prefillDirect = extractSchedulePrefillFromThread({ ...sampleThread, workflow_run: null });
-  assert.equal(prefillDirect.mode, "direct");
-  assert.deepEqual(prefillDirect.to, ["muse"]);
+  assert.equal(prefillDirect.mode, undefined);
+  assert.equal(prefillDirect.steps.length, 1);
+  assert.deepEqual(prefillDirect.steps[0].agents, ["muse"]);
   assert.equal(prefillDirect.input_text, "调研 AI 新闻");
 });
 
@@ -2987,4 +3004,262 @@ test("Web Console: 连接电脑表单去并发配置降噪、卡片忙碌胶囊�
   assert.ok(drawerEl.innerHTML.includes("这台电脑上的工具由该电脑的本地配置维护（系统 Darwin 24.3.0）。"));
   assert.equal(drawerEl.innerHTML.includes("最多同时"), false, "远端工具抽屉不得显示「最多同时」");
   setState({ showAddModal: null, selectedAgentId: null, state: null });
+});
+
+test("Web Console Hub 定时统一分步工作流编辑器、抽屉本轮过程、草稿缓存与列表渲染", async () => {
+  const { api } = await import("../src/web/api.js");
+  const { setState, store } = await import("../src/web/state.js");
+  const { renderScheduleModal, resetScheduleModalState } = await import("../src/web/components/schedule-modal.js");
+  const {
+    MAX_HUB_SCHEDULE_STEPS,
+    createHubFormDraft,
+    renderHubStepsEditor,
+    renderHubSummarizeSection,
+    buildHubSchedulePayload,
+  } = await import("../src/web/components/schedule-form.js");
+  const {
+    renderScheduleDrawer,
+    refreshScheduleDrawerStatus,
+    clearScheduleDrawerCache,
+    getScheduleEditDraftSnapshot,
+  } = await import("../src/web/components/schedule-drawer.js");
+  const { renderSchedulesView } = await import("../src/web/views/schedules.js");
+
+  const agents = [
+    { id: "muse", name: "Muse", kind: "cloud", role: "leader", enabled: true, online: true },
+    { id: "mac--codex", name: "Codex CLI", kind: "device-worker", device_id: "mac", role: "worker", enabled: true, online: true },
+    { id: "mac--claude", name: "Claude CLI", kind: "device-worker", device_id: "mac", role: "worker", enabled: true, online: true },
+  ];
+  const devices = [{ id: "mac", name: "我的 Mac", online: true }];
+  const playbooks = [
+    {
+      id: "research-synth",
+      name: "并发调研与综合",
+      description: "先并发调研再归纳",
+      steps: [
+        { key: "gather", name: "并发调研", mode: "fanout", agents: ["mac--codex", "mac--claude"], instruction: "分别调研", confirm_after: true },
+        { key: "synthesize", name: "综合汇总", mode: "single", agents: ["muse"], instruction: "归纳输出", confirm_after: true },
+      ],
+    },
+  ];
+
+  // 1) 线性弹窗无三模式切换，默认收尾为「无需收尾」
+  resetScheduleModalState("hub");
+  setState({
+    showScheduleModal: "hub",
+    scheduleModalPrefill: null,
+    selectedScheduleKey: null,
+    state: { agents, devices, playbooks, schedules: [], tasks: [], pending_actions: [], pending_confirms: [] },
+  });
+  const modalEl = mockContainer();
+  renderScheduleModal(modalEl, async () => {});
+  assert.equal(modalEl.innerHTML.includes("data-sch-mode"), false, "不再存在三模式切换按钮");
+  assert.equal(modalEl.innerHTML.includes("选择协作模板"), false, "不再存在 Playbook 绑定选择器");
+  assert.ok(modalEl.innerHTML.includes("data-sch-import-playbook"), "应提供「从协作模板导入步骤」下拉快捷预填");
+  assert.ok(modalEl.innerHTML.includes("无需收尾"), "默认收尾应为「无需收尾」");
+  assert.ok(modalEl.innerHTML.includes("什么时候运行") && modalEl.innerHTML.includes("任务目标") && modalEl.innerHTML.includes("执行步骤") && modalEl.innerHTML.includes("收尾与通知"));
+
+  // 2) 表单草稿、上限 6 步与 payload 输出
+  const draft = createHubFormDraft({ agents, playbooks });
+  assert.equal(draft.steps.length, 1);
+  assert.equal(draft.summarizeBy, "");
+  draft.name = "每日多步巡检";
+  draft.inputText = "整理每日变更";
+  draft.steps = Array.from({ length: MAX_HUB_SCHEDULE_STEPS }, (_, idx) => ({
+    name: `步骤${idx + 1}`,
+    agents: idx === 0 ? ["mac--codex", "mac--claude"] : ["mac--codex"],
+    instruction: `说明${idx + 1}`,
+    confirm_after: idx === 1,
+  }));
+  const maxStepsHtml = renderHubStepsEditor(draft, agents, devices, playbooks);
+  assert.ok(/data-sch-add-step[^>]*disabled/.test(maxStepsHtml), "达到 6 步上限后应禁用添加一步按钮");
+  assert.ok(maxStepsHtml.includes("自动并行 ×2"), "单步选 ≥ 2 个 Agent 应提示并行执行");
+  const sumHtml = renderHubSummarizeSection(draft, agents);
+  assert.ok(sumHtml.includes('value=""') && sumHtml.includes("无需收尾"));
+  draft.summarizeBy = "muse";
+  draft.summarizePrompt = "按条列总结";
+  const payload = buildHubSchedulePayload(draft, { isCreate: true });
+  assert.equal(payload.mode, undefined);
+  assert.equal(payload.playbook_id, undefined);
+  assert.equal(payload.task_template.steps.length, 6);
+  assert.equal(payload.task_template.summarize_by, "muse");
+  assert.equal(payload.task_template.summarize_prompt, "按条列总结");
+
+  // 3) 抽屉默认停在「本轮过程」，未运行过时展示步骤预览与「立即试跑」，切页保留编辑草稿，局部刷新不冲掉输入
+  clearScheduleDrawerCache();
+  const hubSch = {
+    id: "hub-multi-1",
+    agent_id: "__hub__",
+    agent_name: "Codex CLI、Muse",
+    name: "每日代码巡检",
+    driver: "hub",
+    cron_expr: "0 9 * * *",
+    timezone: "Asia/Shanghai",
+    enabled: true,
+    health: "idle",
+    steps_count: 2,
+    total_steps: 3,
+    summarize_by: "muse",
+    resolved_targets: ["mac--codex", "mac--claude", "muse"],
+    recent_runs: [],
+    task_template: {
+      input_text: "巡检昨日提交",
+      steps: [
+        { name: "并发分析", agents: ["mac--codex", "mac--claude"], instruction: "分析代码", confirm_after: true },
+        { name: "人工复核", agents: ["mac--codex"], instruction: "输出清单", confirm_after: false },
+      ],
+      summarize_by: "muse",
+      summarize_prompt: "汇总并通知",
+    },
+  };
+  setState({
+    showScheduleModal: null,
+    selectedScheduleKey: "__hub__:::hub-multi-1",
+    scheduleDrawerTab: "run",
+    state: { agents, devices, playbooks, schedules: [hubSch], tasks: [], pending_actions: [], pending_confirms: [] },
+  });
+  const drawerEl = mockContainer();
+  renderScheduleDrawer(drawerEl, async () => {});
+  assert.ok(drawerEl.innerHTML.includes("本轮过程"));
+  assert.ok(drawerEl.innerHTML.includes("编辑设置"));
+  assert.ok(drawerEl.innerHTML.includes("执行历史") && drawerEl.innerHTML.includes('data-sch-history-count>0</span>'));
+  assert.ok(drawerEl.innerHTML.includes("立即试跑"), "未运行过的定时在「本轮过程」应展示步骤预览与立即试跑");
+  assert.ok(drawerEl.innerHTML.includes("第 1 步 · 并发分析") && drawerEl.innerHTML.includes("收尾汇总"));
+
+  // 模拟切到「编辑设置」产生未保存草稿，再切回「本轮过程」仍保留草稿
+  setState({ scheduleDrawerTab: "edit" });
+  renderScheduleDrawer(drawerEl, async () => {});
+  const snap = getScheduleEditDraftSnapshot("hub-multi-1");
+  assert.ok(snap, "打开编辑页签后应初始化抽屉编辑草稿缓存");
+  snap.name = "未保存改名";
+  setState({ scheduleDrawerTab: "run" });
+  renderScheduleDrawer(drawerEl, async () => {});
+  assert.equal(getScheduleEditDraftSnapshot("hub-multi-1")?.name, "未保存改名", "切换页签不得丢失未保存草稿");
+
+  // 有 run_id 时「本轮过程」拉取 workflow 详情并展示步骤状态 + 内联人工确认动作；局部刷新在 edit 页签时不覆盖编辑区
+  const origGetWorkflow = api.getWorkflow;
+  const runDetail = {
+    run: {
+      id: "run_wf_1",
+      schedule_id: "hub-multi-1",
+      status: "waiting_confirm",
+      current_step_index: 0,
+      goal_text: "巡检昨日提交",
+      steps: [
+        { key: "step_1", name: "并发分析", agents: ["mac--codex"], instruction: "分析代码", confirm_after: true },
+        { key: "summarize", name: "收尾汇总", agents: ["muse"], instruction: "汇总", confirm_after: false },
+      ],
+    },
+    tasks: [
+      { id: "t_wf_1", step_key: "step_1", to_agent_id: "mac--codex", state: "completed", result_summary: "完成分析", completed_at: Date.now() },
+    ],
+  };
+  api.getWorkflow = async () => runDetail;
+  try {
+    const runningSch = {
+      ...hubSch,
+      health: "attention",
+      last_run: {
+        state: "input-required",
+        run_id: "run_wf_1",
+        summary: "待确认",
+        workflow_status: "waiting_confirm",
+        workflow_step: { index: 0, total: 2, name: "并发分析", status: "waiting_confirm" },
+      },
+      recent_runs: [
+        {
+          at: Date.now(),
+          outcome: "waiting_confirm",
+          run_id: "run_wf_1",
+          summary: "待确认",
+          workflow_step: { index: 0, total: 2, name: "并发分析", status: "waiting_confirm" },
+        },
+      ],
+    };
+    setState({
+      scheduleDrawerTab: "run",
+      state: { agents, devices, playbooks, schedules: [runningSch], tasks: [], pending_actions: [], pending_confirms: [] },
+    });
+    const runDrawerEl = {
+      innerHTML: "",
+      querySelector(sel) {
+        if (sel === "[data-sch-run-panel]") return this._runPanel || (this._runPanel = mockContainer());
+        return null;
+      },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+    };
+    renderScheduleDrawer(runDrawerEl, async () => {});
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(runDrawerEl._runPanel.innerHTML.includes("并发分析") && runDrawerEl._runPanel.innerHTML.includes("确认通过，进入下一步"));
+    assert.ok(runDrawerEl._runPanel.innerHTML.includes("退回修改"));
+
+    // 列表视图展示步骤徽章与收尾链
+    const listEl = mockContainer();
+    renderSchedulesView(listEl, async () => {});
+    assert.ok(listEl.innerHTML.includes("2 步 + 收尾"));
+    assert.ok(listEl.innerHTML.includes("第 1/2 步 · 并发分析"));
+    assert.ok(listEl.innerHTML.includes("Muse(收尾)"));
+
+    // 在编辑标签页调用 refreshScheduleDrawerStatus 不得替换 [data-sch-edit-form]
+    setState({ scheduleDrawerTab: "edit" });
+    let touchedBody = false;
+    const editRoot = {
+      querySelector(sel) {
+        if (sel === ".drawer-header .row") return mockContainer();
+        if (sel === "[data-sch-history-panel]") return mockContainer();
+        if (sel === ".drawer-body") { touchedBody = true; return mockContainer(); }
+        return null;
+      },
+    };
+    refreshScheduleDrawerStatus(editRoot, async () => {});
+    assert.equal(touchedBody, false, "在编辑标签页局部刷新不得重绘 .drawer-body 表单");
+
+    // 三方评审回归：Web 编辑保留隐藏高级字段(max_retries/model/priority/params)、兼容旧 to 回填、已删除 Agent 可见可移除、getWorkflow 失败展示重试
+    const draftPreserve = createHubFormDraft({
+      existing: {
+        ...hubSch,
+        task_template: {
+          steps: [{ name: "分析", agents: ["mac--codex", "ghost-agent"], instruction: "查日志" }],
+          input_text: "巡检",
+          max_retries: 0,
+          model: "gpt-5",
+          priority: 8,
+          params: { env: "prod" },
+        },
+      },
+    });
+    draftPreserve.name = "改名不丢隐藏字段";
+    const preservedPayload = buildHubSchedulePayload(draftPreserve, { isCreate: false });
+    assert.equal(preservedPayload.task_template.max_retries, 0);
+    assert.equal(preservedPayload.task_template.model, "gpt-5");
+    assert.equal(preservedPayload.task_template.priority, 8);
+    assert.deepEqual(preservedPayload.task_template.params, { env: "prod" });
+    const deletedAgentHtml = renderHubStepsEditor(draftPreserve, agents, devices, playbooks);
+    assert.ok(deletedAgentHtml.includes("ghost-agent（已删除）"), "步骤里已删除的 Agent 应可见并可取消勾选");
+
+    const legacyDraft = createHubFormDraft({
+      existing: { ...hubSch, task_template: { to: ["mac--claude"], input_text: "旧版任务" } },
+    });
+    assert.deepEqual(legacyDraft.steps[0].agents, ["mac--claude"], "打开旧库无 steps 记录应回填旧 to 执行人");
+
+    api.getWorkflow = async () => { throw new Error("模拟断网"); };
+    setState({ scheduleDrawerTab: "run" });
+    const errDrawerEl = {
+      innerHTML: "",
+      querySelector(sel) {
+        if (sel === "[data-sch-run-panel]") return this._runPanel || (this._runPanel = mockContainer());
+        return null;
+      },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+    };
+    renderScheduleDrawer(errDrawerEl, async () => {});
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(errDrawerEl._runPanel.innerHTML.includes("加载本轮过程失败") && errDrawerEl._runPanel.innerHTML.includes("重试加载"));
+  } finally {
+    api.getWorkflow = origGetWorkflow;
+    clearScheduleDrawerCache();
+    setState({ showScheduleModal: null, selectedScheduleKey: null, scheduleDrawerTab: "run", state: null });
+  }
 });

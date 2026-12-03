@@ -115,25 +115,59 @@ function renderAvatarChain(sch, agentMap) {
   }
 
   const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
-  const mode = sch.mode || (tpl.playbook_id ? "playbook" : tpl.summarize_by ? "fanout_summarize" : "direct");
+  const steps = Array.isArray(tpl.steps) ? tpl.steps : [];
+  const sumBy = sch.summarize_by || tpl.summarize_by || "";
 
-  if (mode === "fanout_summarize" && sch.summarize_by) {
-    const workers = (Array.isArray(tpl.to) ? tpl.to : []).map((id) => String(id)).filter(Boolean);
-    const sumAg = agentMap.get(sch.summarize_by);
-    const sumName = sumAg?.name || sch.summarize_by;
-    const workerAvatars = workers
-      .slice(0, 4)
-      .map((id) => agentAvatar(agentMap.get(id) || { id }, { size: "xs", title: agentMap.get(id)?.name || id }))
-      .join("");
-    const workerNames = workers.map((id) => agentMap.get(id)?.name || id).join("、");
+  if (steps.length > 0) {
+    const stepLabels = steps.map((st) => {
+      const ids = (Array.isArray(st?.agents) ? st.agents : []).map(String).filter(Boolean);
+      if (!ids.length) return "未分配";
+      const names = ids.slice(0, 2).map((id) => agentMap.get(id)?.name || id);
+      return ids.length > 2 ? `${names.join("+")}等${ids.length}人` : names.join("+");
+    });
+    if (sumBy) {
+      stepLabels.push(`${agentMap.get(sumBy)?.name || sumBy}(收尾)`);
+    }
+
+    const stepAvatars = [];
+    if (steps.length === 1 && sumBy) {
+      const firstIds = (Array.isArray(steps[0]?.agents) ? steps[0].agents : []).map(String).filter(Boolean);
+      const sumAg = agentMap.get(sumBy);
+      const firstStack = firstIds
+        .slice(0, 3)
+        .map((id) => agentAvatar(agentMap.get(id) || { id }, { size: "xs", title: agentMap.get(id)?.name || id }))
+        .join("");
+      stepAvatars.push(`<span class="avatar-stack">${firstStack}</span><span class="sch-chain-arrow">→</span>${agentAvatar(sumAg || { id: sumBy }, { size: "xs", title: sumAg?.name || sumBy })}`);
+    } else {
+      const uniqueIds = [
+        ...new Set([
+          ...steps.flatMap((st) => (Array.isArray(st?.agents) ? st.agents : []).map(String).filter(Boolean)),
+          ...(sumBy ? [sumBy] : []),
+        ]),
+      ];
+      const avatarsHtml = uniqueIds
+        .slice(0, 4)
+        .map((id) => agentAvatar(agentMap.get(id) || { id }, { size: "xs", title: agentMap.get(id)?.name || id }))
+        .join("");
+      stepAvatars.push(`<span class="avatar-stack">${avatarsHtml}</span>`);
+    }
+
+    const chainText = steps.length > 1
+      ? `${steps.length} 步 · ${stepLabels.join(" → ")}`
+      : stepLabels.join(" → ");
+
     return `
       <span class="sch-avatar-chain">
-        <span class="avatar-stack">${workerAvatars}</span>
-        <span class="sch-chain-arrow">→</span>
-        ${agentAvatar(sumAg || { id: sch.summarize_by }, { size: "xs", title: sumName })}
-        <span class="truncate">${escapeHtml(workerNames)} → ${escapeHtml(sumName)}</span>
+        ${stepAvatars.join("")}
+        <span class="truncate">${escapeHtml(chainText)}</span>
       </span>
     `;
+  }
+
+  if (sch.driver === "hub" && !Array.isArray(tpl.steps)) {
+    const legacyTo = tpl.to ? (Array.isArray(tpl.to) ? tpl.to : [tpl.to]).map(String).filter(Boolean) : [];
+    const label = legacyTo.length ? `${legacyTo.map((id) => agentMap.get(id)?.name || id).join("、")}（需重新保存）` : "旧版格式（需重新保存）";
+    return `<span class="sch-avatar-chain muted">${escapeHtml(label)}</span>`;
   }
 
   const targets = Array.isArray(sch.resolved_targets) && sch.resolved_targets.length
@@ -155,18 +189,26 @@ function renderAvatarChain(sch, agentMap) {
   `;
 }
 
-function renderModeChip(sch) {
+function renderStepChip(sch) {
   if (sch.driver !== "hub") return "";
-  if (sch.mode === "fanout_summarize") {
-    return `<span class="chip chip-hub">并行+汇总</span>`;
+  const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
+  const stepsCount = Number(
+    sch.steps_count ?? (Array.isArray(tpl.steps) && tpl.steps.length ? tpl.steps.length : 1)
+  );
+  const hasSum = Boolean(sch.summarize_by || tpl.summarize_by);
+  if (stepsCount > 1 && hasSum) {
+    return `<span class="chip chip-hub">${stepsCount} 步 + 收尾</span>`;
   }
-  if (sch.mode === "playbook") {
-    const stepCount = Array.isArray(sch.task_template?.skip_steps) ? "" : "";
-    void stepCount;
-    return `<span class="chip chip-hub">模板${sch.playbook_name ? ` · ${escapeHtml(sch.playbook_name)}` : ""}</span>`;
+  if (stepsCount > 1) {
+    return `<span class="chip chip-hub">${stepsCount} 步</span>`;
   }
-  const cnt = Array.isArray(sch.resolved_targets) ? sch.resolved_targets.length : 0;
-  if (cnt > 1) return `<span class="chip chip-hub">并行 ×${cnt}</span>`;
+  if (hasSum) {
+    return `<span class="chip chip-hub">1 步 + 收尾</span>`;
+  }
+  const firstAgents = Array.isArray(tpl.steps?.[0]?.agents)
+    ? tpl.steps[0].agents.length
+    : (Array.isArray(sch.resolved_targets) ? sch.resolved_targets.length : 0);
+  if (firstAgents > 1) return `<span class="chip chip-hub">并行 ×${firstAgents}</span>`;
   return "";
 }
 
@@ -183,15 +225,33 @@ function renderScheduleRow(sch, agentMap, { showDriverTag = false } = {}) {
   const subText = errSnippet || normalSummary;
   const lastAtText = sch.last_tick_at ? formatRelativeTime(sch.last_tick_at) : "尚未运行";
   const missingTargets = Array.isArray(sch.missing_targets) ? sch.missing_targets : [];
+  const wfStep = lastRun?.workflow_step;
+  const showStepProgress = Boolean(
+    wfStep &&
+      wfStep.total > 0 &&
+      (sch.health === "running" ||
+        sch.health === "attention" ||
+        sch.health === "failing" ||
+        (lastRun?.workflow_status && lastRun.workflow_status !== "completed") ||
+        wfStep.total > 1)
+  );
+  const stepProgressText = showStepProgress
+    ? `第 ${Number(wfStep.index) + 1}/${wfStep.total} 步${wfStep.name ? ` · ${wfStep.name}` : ""}`
+    : "";
 
   return `
-    <div class="sch-row ${isAbnormal(sch) ? "is-alert" : ""} ${!sch.enabled ? "is-paused" : ""}" data-sch-open="${escapeHtml(key)}">
+    <div class="sch-row ${isAbnormal(sch) ? "is-alert" : ""} ${!sch.enabled ? "is-paused" : ""}" data-sch-open="${escapeHtml(key)}" data-sch-driver="${escapeHtml(sch.driver || "edge")}">
       <div class="sch-row-main">
         <div class="sch-row-top">
           <span class="status-dot ${scheduleDotClass(sch)}"></span>
           <strong class="sch-row-title truncate">${escapeHtml(sch.name)}</strong>
           <span class="chip sch-period-chip" title="${escapeHtml(rawPeriodTip)}">${escapeHtml(humanLabel)}</span>
-          ${renderModeChip(sch)}
+          ${renderStepChip(sch)}
+          ${
+            stepProgressText
+              ? `<span class="chip sch-step-progress ${sch.health === "running" ? "is-run" : sch.health === "attention" ? "is-warn" : sch.health === "failing" ? "is-fail" : ""}">${escapeHtml(stepProgressText)}</span>`
+              : ""
+          }
           ${
             showDriverTag
               ? `<span class="chip ${isEdge ? "chip-edge" : "chip-hub"}">${isEdge ? "自管打卡" : "中台派发"}</span>`
@@ -251,7 +311,10 @@ function matchesScheduleFilter(sch, filter, rawQuery, agentMap) {
     const targetNames = (sch.resolved_targets || [])
       .map((id) => `${id} ${agentMap.get(id)?.name || ""}`)
       .join(" ");
-    const hay = `${sch.name} ${sch.id} ${sch.agent_name || ""} ${sch.agent_id} ${targetNames} ${sch.playbook_name || ""} ${sch.summary || ""}`.toLowerCase();
+    const stepNames = (Array.isArray(sch.task_template?.steps) ? sch.task_template.steps : [])
+      .map((st) => st?.name || "")
+      .join(" ");
+    const hay = `${sch.name} ${sch.id} ${sch.agent_name || ""} ${sch.agent_id} ${targetNames} ${stepNames} ${sch.summary || ""}`.toLowerCase();
     if (!hay.includes(query)) return false;
   }
   return true;
@@ -307,7 +370,7 @@ function renderSchedulesBySource(filtered, agents, devices, agentMap, collapsedS
           <div class="row" style="gap:8px">
             <span class="avatar avatar-sm avatar-glyph">${uiIcon("clock", 13)}</span>
             <strong style="font-size:14px">中台定时编排</strong>
-            <span class="muted" style="font-size:12px">由中台到点主动派发（支持单人、并行汇总与场景模板）</span>
+            <span class="muted" style="font-size:12px">由中台到点主动派发（支持 1~6 步协作流与可选收尾汇总）</span>
           </div>
           <div class="row" style="gap:8px">
             ${hubAbnormal ? `<span class="pill pill-danger">${hubAbnormal} 项异常</span>` : `<span class="pill pill-success">正常</span>`}
@@ -422,7 +485,7 @@ function renderSchedulesListBody(schedules, agents, devices, agentMap, filter, r
     return `<div class="empty-box">
       <div style="font-weight:600;margin-bottom:6px">${schedules.length ? "当前筛选下暂无定时任务" : "还没有定时任务"}</div>
       <div style="font-size:12px;margin-bottom:14px">
-        点击右上角「+ 新建定时任务」按天/周/月或模板编排定时；自带定时的 Bot 也可通过「接入外部打卡」顺手汇报状态。
+        点击右上角「+ 新建定时任务」按天/周/月编排分步协作定时；自带定时的 Bot 也可通过「接入外部打卡」顺手汇报状态。
       </div>
       ${!schedules.length ? `<button type="button" class="btn btn-primary btn-sm" id="btn-empty-new-sch">+ 新建定时任务</button>` : ""}
     </div>`;
@@ -457,7 +520,13 @@ function bindScheduleListEvents(listRoot, schedules, container, refreshFn, syncL
     row.addEventListener("click", (e) => {
       if (e.target?.closest?.("button, a, input, label.sch-switch")) return;
       const key = row.getAttribute("data-sch-open");
-      setState({ selectedScheduleKey: key, scheduleDrawerTab: "edit", selectedAgentId: null, showSettingsDrawer: false });
+      const driver = row.getAttribute("data-sch-driver") || "edge";
+      setState({
+        selectedScheduleKey: key,
+        scheduleDrawerTab: driver === "hub" ? "run" : "edit",
+        selectedAgentId: null,
+        showSettingsDrawer: false,
+      });
     });
   });
 
@@ -499,11 +568,13 @@ function bindScheduleListEvents(listRoot, schedules, container, refreshFn, syncL
   listRoot.querySelectorAll("[data-sch-run]").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
+      if (btn.disabled) return;
       const key = btn.getAttribute("data-sch-run");
       const [agentId, schId] = key.split(":::");
       const curSchedules = store.state?.schedules || schedules;
       const target = curSchedules.find((x) => x.agent_id === agentId && x.id === schId);
       if (!target) return;
+      btn.disabled = true;
       try {
         if (target.driver === "hub") await api.triggerHubSchedule(schId);
         else await api.triggerSchedule(agentId, schId);
@@ -511,6 +582,8 @@ function bindScheduleListEvents(listRoot, schedules, container, refreshFn, syncL
         await refreshFn();
       } catch (err) {
         showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
       }
     });
   });
@@ -614,7 +687,7 @@ export function renderSchedulesView(container, refreshFn) {
         </div>
       </div>
       <div class="row" style="flex-wrap:wrap;gap:8px">
-        <input type="search" id="sch-search-input" class="toolbar-search" value="${escapeHtml(store.scheduleSearch || "")}" placeholder="搜索定时、模板或 Agent..." style="width:200px" />
+        <input type="search" id="sch-search-input" class="toolbar-search" value="${escapeHtml(store.scheduleSearch || "")}" placeholder="搜索定时、步骤或 Agent..." style="width:200px" />
         <button type="button" class="btn btn-secondary btn-sm" id="btn-open-edge-modal">${uiIcon("link", 12)} 接入外部打卡</button>
         <button type="button" class="btn btn-primary btn-sm" id="btn-open-hub-modal">${uiIcon("plus", 12)} 新建定时任务</button>
       </div>

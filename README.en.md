@@ -171,7 +171,7 @@ Resident leaders (`role=leader`) see all **25 tools** (`a2a_register` + 18 leade
 | `a2a_inspect` | Leader / controller / owner | One-call read-only inspect (`overview` / `task` / `context`); does not advance watermarks |
 | `a2a_reply_task` | Leader / controller / owner | Reply to `input-required` or cancel an open task — only for tasks you started |
 | `a2a_list_schedules` | Leader / controller / owner | Read-only list of hub and edge schedules (`agent_id` / `driver` / `only_abnormal` filters); does not touch `last_seen` or watermarks |
-| `a2a_create_schedule` | Leader / controller / owner | Create or update a schedule (`direct` / `fanout_summarize` / `playbook`, `enabled: false/true`; leader hub min interval ≥ 30m, never others' edge) |
+| `a2a_create_schedule` | Leader / controller / owner | Create or update a schedule (unified 1–6 `steps` + optional `summarize_by`, `to` single-step shorthand, `enabled: false/true`; leader hub min interval ≥ 30m, never others' edge) |
 | `a2a_delete_schedule` | Leader / controller / owner | Delete a schedule (leader may delete hub schedules with owner notice, never others' edge — pause with `enabled: false`) |
 | `a2a_run_schedule_now` | Leader / controller / owner | Trigger a schedule immediately (leader may trigger hub schedules, never others' edge) |
 | `a2a_poll_inbox` | Resident leader / worker / owner | Poll the inbox, with optional long-poll wait and `auto_claim` |

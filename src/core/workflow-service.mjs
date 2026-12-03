@@ -52,6 +52,8 @@ export class WorkflowService {
   _stepActorFromRun(run) {
     const from = String(run?.from_node || "owner").trim();
     if (!from || from === "owner") return { kind: "owner", id: "owner" };
+    // 中台定时调度触发的协作流仅在内部续派/重试时具有系统级调度身份，严禁用于任何 HTTP/MCP 入口鉴权
+    if (from === "hub:cron") return { kind: "owner", id: "hub:cron" };
     // 按 Store 中登记的真实角色还原发起身份，避免非 Leader 发起方被误抬权限
     const ag = this.store.getAgent(from);
     if (ag) return { kind: "agent", id: from, role: ag.role || "worker" };
@@ -60,11 +62,38 @@ export class WorkflowService {
     return { kind: "agent", id: from, role: "worker" };
   }
 
-  _syncScheduleActivity(run, status, now = Date.now()) {
+  _isFailedStepTask(t) {
+    return (
+      Boolean(t) &&
+      (["failed", "rejected", "canceled"].includes(t.state) ||
+        (t.state === "completed" && evaluateReceiptQuality(t) === "empty"))
+    );
+  }
+
+  _isLatestScheduleWorkflowRun(run) {
+    const sid = String(run?.schedule_id || "").trim();
+    if (!sid) return false;
+    if (this.store?.db) {
+      const head = this.store.db
+        .prepare("SELECT id FROM workflow_runs WHERE schedule_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+        .get(sid);
+      return !head || head.id === run.id;
+    }
+    if (typeof this.store.listRecentScheduleWorkflowRuns === "function") {
+      const head = this.store.listRecentScheduleWorkflowRuns([sid], 1)[0];
+      return !head || head.id === run.id;
+    }
+    return true;
+  }
+
+  _syncScheduleActivity(run, status, now = Date.now(), { taskId = null } = {}) {
     if (!run?.schedule_id || typeof this.store.recordScheduleTaskActivity !== "function") return;
+    // 只允许最新一轮定时协作流更新 schedule 头部状态；重试或收口已被新轮次取代的旧轮次时，不得覆盖当前结果。
+    if (!this._isLatestScheduleWorkflowRun(run)) return;
     const durationMs = run.created_at ? Math.max(0, Number(now) - Number(run.created_at)) : undefined;
     if (status === "completed") {
       this.store.recordScheduleTaskActivity("__hub__", run.schedule_id, {
+        ...(taskId ? { taskId } : {}),
         outcome: "completed",
         durationMs,
         clearAlert: true,
@@ -73,12 +102,14 @@ export class WorkflowService {
       });
     } else if (status === "paused_error" || status === "canceled") {
       this.store.recordScheduleTaskActivity("__hub__", run.schedule_id, {
+        ...(taskId ? { taskId } : {}),
         outcome: "failed",
         contextId: run.context_id,
         now,
       });
     } else if (status === "waiting_confirm" || status === "running") {
       this.store.recordScheduleTaskActivity("__hub__", run.schedule_id, {
+        ...(taskId ? { taskId } : {}),
         outcome: null,
         contextId: run.context_id,
         now,
@@ -303,14 +334,24 @@ export class WorkflowService {
 
     const goal = String(run.goal_text || "").trim();
     const instr = String(step?.instruction || "").trim();
+    const isCleanSingleStep =
+      totalSteps === 1 &&
+      (!instr || instr === goal) &&
+      !confirmNote &&
+      !feedback &&
+      (!Array.isArray(reviewTasks) || reviewTasks.length === 0);
 
-    if (goal) {
-      sections.push(`【协作总目标】\n${goal}`);
-    }
-    if (instr && instr !== goal) {
-      sections.push(`【当前任务：第 ${stepIndex + 1}/${totalSteps} 步 · ${step.name}】\n${instr}`);
+    if (isCleanSingleStep) {
+      if (goal) sections.push(goal);
     } else {
-      sections.push(`【当前任务：第 ${stepIndex + 1}/${totalSteps} 步 · ${step.name}】`);
+      if (goal) {
+        sections.push(`【协作总目标】\n${goal}`);
+      }
+      if (instr && instr !== goal) {
+        sections.push(`【当前任务：第 ${stepIndex + 1}/${totalSteps} 步 · ${step.name}】\n${instr}`);
+      } else {
+        sections.push(`【当前任务：第 ${stepIndex + 1}/${totalSteps} 步 · ${step.name}】`);
+      }
     }
 
     if (confirmNote) {
@@ -1247,7 +1288,7 @@ export class WorkflowService {
         ...(isCurPaused ? { status: "running", error_message: null } : {}),
       });
       if (isCurPaused && updatedRun) {
-        this._syncScheduleActivity(updatedRun, "running");
+        this._syncScheduleActivity(updatedRun, "running", Date.now(), { taskId: newTask.id });
       }
     });
   }
@@ -1273,11 +1314,7 @@ export class WorkflowService {
       }
       if (!stepTasks.length) return;
 
-      const failedTasks = stepTasks.filter(
-        (t) =>
-          ["failed", "rejected", "canceled"].includes(t.state) ||
-          (t.state === "completed" && evaluateReceiptQuality(t) === "empty")
-      );
+      const failedTasks = stepTasks.filter((t) => this._isFailedStepTask(t));
       if (failedTasks.length > 0) {
         const errMsg = failedTasks
           .map((t) => {
@@ -1492,7 +1529,7 @@ export class WorkflowService {
       }
 
       const stepTasks = curState.task_ids.map((id) => this.store.getTask(id)).filter(Boolean);
-      const failed = stepTasks.filter((t) => ["failed", "rejected", "canceled"].includes(t.state));
+      const failed = stepTasks.filter((t) => this._isFailedStepTask(t));
       if (!failed.length) {
         if (stepTasks.length < curState.task_ids.length) {
           const res = this._dispatchStep(run, stepIdx);
@@ -1502,8 +1539,9 @@ export class WorkflowService {
       }
 
       const newTasks = [];
+      const actor = this._stepActorFromRun(run);
       for (const ft of failed) {
-        const r = this.taskService.retryTask(ft.id, { fromNode: run.from_node || "owner" });
+        const r = this.taskService.retryTask(ft.id, { fromNode: run.from_node || "owner", actor });
         if (r.task) newTasks.push(r.task);
       }
       return {
@@ -1524,8 +1562,8 @@ export class WorkflowService {
       const stepStates = [...(run.step_states || [])];
       const curState = stepStates[stepIdx];
       const stepTasks = (curState?.task_ids || []).map((id) => this.store.getTask(id)).filter(Boolean);
-      const completedTasks = stepTasks.filter((t) => t.state === "completed");
-      const failedOrCanceled = stepTasks.filter((t) => ["failed", "rejected", "canceled"].includes(t.state));
+      const completedTasks = stepTasks.filter((t) => t.state === "completed" && evaluateReceiptQuality(t) !== "empty");
+      const failedOrCanceled = stepTasks.filter((t) => this._isFailedStepTask(t));
 
       if (!force && completedTasks.length === 0) {
         throw makeError(
@@ -1535,7 +1573,7 @@ export class WorkflowService {
         );
       }
 
-      const completedSummary = this._formatTasksOutput(stepTasks, { maxPerTask: 16000 });
+      const completedSummary = this._formatTasksOutput(completedTasks, { maxPerTask: 16000 });
       const now = Date.now();
 
       for (const t of stepTasks) {
@@ -1549,8 +1587,12 @@ export class WorkflowService {
       const skippedFailed = failedOrCanceled.map((t) => ({
         agent_id: t.to_agent_id,
         name: this._agentDisplayName(t.to_agent_id),
-        state: t.state,
-        error: String(t.error_message || t.state),
+        state: t.state === "completed" ? "empty_receipt" : t.state,
+        error: String(
+          t.state === "completed" && evaluateReceiptQuality(t) === "empty"
+            ? "空回执（未提交有效内容）"
+            : (t.error_message || t.state)
+        ),
       }));
 
       stepStates[stepIdx] = {

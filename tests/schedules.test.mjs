@@ -765,18 +765,18 @@ test("Web Console schedules view, drawer & modal: human picker, editing Edge omi
           agent_name: "Claude Code、Codex",
           name: "跨设备联合巡检",
           driver: "hub",
-          mode: "fanout_summarize",
           cron_expr: "30 8 * * 1-5",
           interval_min: 1440,
           timezone: "Asia/Shanghai",
           enabled: true,
           health: "healthy",
+          steps_count: 1,
+          total_steps: 2,
           summarize_by: "grok-bot",
           resolved_targets: ["dev-mac--claude", "dev-win--codex", "grok-bot"],
           device_ids: ["dev-mac", "dev-win"],
           task_template: {
-            mode: "fanout_summarize",
-            to: ["dev-mac--claude", "dev-win--codex"],
+            steps: [{ name: "多方并行执行", agents: ["dev-mac--claude", "dev-win--codex"] }],
             summarize_by: "grok-bot",
             input_text: "联合巡检",
           },
@@ -793,7 +793,8 @@ test("Web Console schedules view, drawer & modal: human picker, editing Edge omi
   assert.ok(listSourceEl.innerHTML.includes("中台定时编排"));
   assert.ok(listSourceEl.innerHTML.includes("各设备与助手自管定时"));
   assert.ok(listSourceEl.innerHTML.includes("工作日 08:30"), "应以人话显示工作日 08:30");
-  assert.ok(listSourceEl.innerHTML.includes("并行+汇总"), "应渲染协作模式徽标");
+  assert.ok(listSourceEl.innerHTML.includes("1 步 + 收尾"), "应渲染步骤与收尾徽标");
+  assert.ok(listSourceEl.innerHTML.includes("(收尾)"), "应渲染流程链收尾标识");
   assert.equal(listSourceEl.innerHTML.includes("<script>alert(1)</script>"), false, "任务名必须转义防 XSS");
   assert.equal(listSourceEl.innerHTML.includes("<svg onload=alert(2)>"), false, "摘要必须转义防 XSS");
   assert.equal(listSourceEl.innerHTML.includes("<img src=x"), false, "Agent 名必须转义防 XSS");
@@ -812,9 +813,10 @@ test("Web Console schedules view, drawer & modal: human picker, editing Edge omi
   const modalEl = makeMockContainer();
   renderScheduleModal(modalEl, async () => {});
   assert.ok(modalEl.innerHTML.includes('id="sch-modal-hub-form"'));
-  assert.ok(modalEl.innerHTML.includes("高级调度选项"));
-  assert.ok(modalEl.innerHTML.includes('name="grace_sec"') && modalEl.innerHTML.includes('name="misfire_policy"') && modalEl.innerHTML.includes('name="overlap_policy"'));
-  assert.ok(modalEl.innerHTML.includes('name="timezone"'));
+  assert.ok(modalEl.innerHTML.includes("高级选项"));
+  assert.ok(modalEl.innerHTML.includes('name="thinking_level"') && modalEl.innerHTML.includes('name="timezone"') && modalEl.innerHTML.includes('name="timeout_sec"'));
+  assert.equal(modalEl.innerHTML.includes('name="misfire_policy"'), false, "精简版中台定时表单不再暴露 misfire_policy");
+  assert.equal(modalEl.innerHTML.includes('name="overlap_policy"'), false, "精简版中台定时表单不再暴露 overlap_policy");
   assert.ok(modalEl.innerHTML.includes("data-sch-preview-text"));
   assert.equal(modalEl.innerHTML.includes("<details class=\"adv-details\" open>"), false, "新建弹窗高级选项默认折叠");
 
@@ -1498,15 +1500,14 @@ test("hub schedules REST API, fanout_summarize & playbook E2E, history retention
       (err) => err.status === 403
     );
 
-    // 2) 创建 fanout_summarize 定时任务（并行 alpha+beta，汇总 muse）
+    // 2) 创建多目标并行 + 收尾汇总定时任务（steps + summarize_by）
     const created = await owner.post("/api/v1/schedules", {
       id: "daily-fanout-sum",
       name: "每日双路并行汇总",
       cron_expr: "0 9 * * *",
       timezone: "UTC",
       task_template: {
-        mode: "fanout_summarize",
-        to: ["alpha", "beta"],
+        steps: [{ name: "双路收集", agents: ["alpha", "beta"] }],
         summarize_by: "muse",
         summarize_prompt: "请汇总两路结果",
         input_text: "收集今日信息",
@@ -1526,17 +1527,19 @@ test("hub schedules REST API, fanout_summarize & playbook E2E, history retention
     const overlapTick = rt.schedules.tick(Date.now());
     assert.ok(overlapTick.skipped.some((s) => s.id === "daily-fanout-sum" && s.reason === "overlap_skipped"));
 
-    // 第 1 步两个 Agent 完成 -> 自动触发第 2 步 muse 汇总
+    // 第 1 步两个 Agent 完成 -> 自动触发第 2 步 muse 汇总（且第 1 步完成后不得提前抢写 last_outcome="completed"）
     const [tA, tB] = trig1.tasks;
     await cliA.claimTask(tA.id);
     await cliA.complete(tA.id, { summary: "Alpha 产出" });
     await cliB.claimTask(tB.id);
     await cliB.complete(tB.id, { summary: "Beta 产出" });
 
-    // 第 1 步刚完时 workflow 处于第 2 步 running，listWithStatus 应识别为 running
+    // 第 1 步刚完时 workflow 处于第 2 步 running，listWithStatus 应识别为 running，且 last_outcome 未被抢写为 completed
     const midStatus = (await owner.get("/api/v1/schedules")).schedules.find((s) => s.id === "daily-fanout-sum");
     assert.equal(midStatus.health, "running");
-    assert.equal(midStatus.mode, "fanout_summarize");
+    assert.equal(midStatus.last_outcome, null, "多步流进行中不得被 task-service 抢写 last_outcome");
+    assert.equal(midStatus.steps_count, 1);
+    assert.equal(midStatus.total_steps, 2);
     assert.equal(midStatus.summarize_by, "muse");
     assert.deepEqual(midStatus.resolved_targets, ["alpha", "beta", "muse"]);
 
@@ -1556,37 +1559,39 @@ test("hub schedules REST API, fanout_summarize & playbook E2E, history retention
     assert.equal(doneStatus.recent_runs.filter((r) => r.source === "workflow").length, 1, "2 步协作应聚合为 1 轮次记录而非 3 条碎片");
     assert.equal(doneStatus.recent_runs.filter((r) => r.state === "skipped_overlap").length, 1, "并发防重入跳过也应保留在时间线中");
 
-    // 3) 修改执行人（甚至某目标已禁用）及模式 -> 必须保存成功且历史 recent_runs 完整保留
+    // 3) 修改执行人（甚至某目标已禁用）并去掉收尾 -> 必须保存成功且历史 recent_runs 完整保留
     rt.store.updateAgent("beta", { enabled: false });
     await owner.put("/api/v1/schedules/daily-fanout-sum", {
       name: "改版后直派",
       cron_expr: "30 9 * * *",
-      task_template: { mode: "direct", to: ["alpha", "beta"], input_text: "改版任务" },
+      task_template: { to: ["alpha", "beta"], input_text: "改版任务" },
     });
     const afterEdit = (await owner.get("/api/v1/schedules")).schedules.find((s) => s.id === "daily-fanout-sum");
     assert.equal(afterEdit.name, "改版后直派");
-    assert.equal(afterEdit.mode, "direct");
-    assert.equal(afterEdit.recent_runs.filter((r) => r.source === "workflow").length, 1, "修改执行人与模式不得丢失历史记录");
+    assert.equal(afterEdit.steps_count, 1);
+    assert.equal(afterEdit.total_steps, 1);
+    assert.equal(afterEdit.summarize_by, null);
+    assert.equal(afterEdit.recent_runs.filter((r) => r.source === "workflow").length, 1, "修改执行人与步骤不得丢失历史记录");
     rt.store.updateAgent("beta", { enabled: true });
 
-    // 4) 模板定时（feature-dev 含 confirm_after:true）：默认 skip_confirm=true，无人值守顺畅跑通并感知失败与 ack
+    // 4) 多步定时（统一 steps 数组，默认 confirm_after: false）：无人值守顺畅推进并感知失败与 ack
     await owner.post("/api/v1/schedules", {
       id: "nightly-dev",
       name: "夜间功能巡检开发",
       cron_expr: "0 2 * * *",
       timezone: "UTC",
       task_template: {
-        mode: "playbook",
-        playbook_id: "feature-dev",
-        step_agents: { plan: ["muse"], code: ["alpha"], verify: ["beta"] },
-        skip_steps: ["ui"],
-        skip_confirm: true,
+        steps: [
+          { name: "技术方案", agents: ["muse"], instruction: "制定方案" },
+          { name: "编码修复", agents: ["alpha"], instruction: "修改代码" },
+          { name: "测试验收", agents: ["beta"], instruction: "运行测试" },
+        ],
         input_text: "夜间自动修复并验证",
       },
     });
     const pbTrig = await owner.post("/api/v1/schedules/nightly-dev/trigger", {});
     const pbRunId = pbTrig.workflow_run.id;
-    assert.equal(pbTrig.workflow_run.steps.every((s) => s.confirm_after === false), true, "skip_confirm=true 应自动关闭确认卡点");
+    assert.equal(pbTrig.workflow_run.steps.every((s) => s.confirm_after === false), true, "默认应关闭确认卡点");
 
     // 第 1 步完成直接进第 2 步（不卡在 waiting_confirm）
     await cliM.claimTask(pbTrig.tasks[0].id);
@@ -2014,20 +2019,29 @@ test("P1/P2 回归钉子：恢复高频拦截、非改排期放行、权限白�
       );
     }
 
-    // P2-2: instruction_overrides 数组元素中夹带执行控制字段被拦截
+    // P2-2: 步骤中或 params 中夹带执行控制字段被拦截，且步骤非白名单字段与已废除字段被拒绝
     await assert.rejects(
       () => owner.post("/api/v1/schedules", {
         name: "恶意覆盖",
         every: "1h",
         task_template: {
-          mode: "playbook",
-          playbook_id: "research-synth",
-          step_agents: { gather: ["agent-1"], synthesize: ["agent-2"] },
-          instruction_overrides: { s1: [{ command: "id" }] },
+          steps: [{ name: "坏步", agents: ["agent-1"], command: "id" }],
           input_text: "bad",
         },
       }),
       (err) => err.status === 400 && err.code === "exec_control_key_forbidden"
+    );
+    await assert.rejects(
+      () => owner.post("/api/v1/schedules", {
+        name: "废除字段",
+        every: "1h",
+        task_template: {
+          mode: "playbook",
+          playbook_id: "research-synth",
+          input_text: "bad",
+        },
+      }),
+      (err) => err.status === 400 && err.code === "invalid_mode"
     );
 
     // P1-3: 服务层白名单默认拒绝（controller / device 直调 upsertForAgent / deleteForAgent 操作他人 Edge 一律 403）
@@ -2072,15 +2086,16 @@ test("P1/P2 回归钉子：恢复高频拦截、非改排期放行、权限白�
     assert.ok(a1RestSchedules.schedules.some((s) => s.id === "hub-for-a1" && s.agent_id === "__hub__"));
     assert.deepEqual(a1RestSchedules.muted_schedules, ["agent1-edge"]);
 
-    // P1-4: Playbook 任一步骤目标全禁用时 tick() 记 skipped_paused 而非 failed
+    // P1-4: 多步定时任一步骤目标全禁用时 tick() 记 skipped_paused 而非 failed
     const baseNow = Date.parse("2026-12-01T00:00:00Z");
     rt.schedules.upsertHubSchedule("pb-partial-paused", {
-      name: "模板部分禁用",
+      name: "步骤目标禁用",
       every: "1h",
       task_template: {
-        mode: "playbook",
-        playbook_id: "research-synth",
-        step_agents: { gather: ["agent-1"], synthesize: ["agent-2"] },
+        steps: [
+          { name: "调研", agents: ["agent-1"] },
+          { name: "汇总", agents: ["agent-2"] },
+        ],
         input_text: "测试步骤禁用",
       },
     }, { now: baseNow });
@@ -2090,16 +2105,16 @@ test("P1/P2 回归钉子：恢复高频拦截、非改排期放行、权限白�
     assert.ok(pbTick.skipped.some((s) => s.id === "pb-partial-paused" && s.reason === "target_paused"));
     const pbRow = rt.store.getSchedule("__hub__", "pb-partial-paused");
     assert.equal(pbRow.recent_ticks.at(-1)?.outcome, "skipped_paused");
+    assert.match(pbRow.recent_ticks.at(-1)?.summary || "", /汇总/);
     assert.equal(pbRow.last_task_id, null);
     rt.store.updateAgent("agent-2", { enabled: true });
 
-    // P1-5: fanout_summarize 进入 paused_error 后，下轮 tick 不被永久 overlap_skipped 锁死；acknowledge() 同步收口 paused_error
+    // P1-5: per_run 模式下进入 paused_error 后，下轮 tick 不被永久 overlap_skipped 锁死；acknowledge() 同步收口 paused_error
     rt.schedules.upsertHubSchedule("fanout-paused-err", {
       name: "汇总报错恢复测试",
       every: "1h",
       task_template: {
-        mode: "fanout_summarize",
-        to: ["agent-1", "agent-2"],
+        steps: [{ name: "双路执行", agents: ["agent-1", "agent-2"] }],
         summarize_by: "muse",
         input_text: "两路汇总",
       },
@@ -2137,8 +2152,7 @@ test("P1/P2 回归钉子：恢复高频拦截、非改排期放行、权限白�
       driver: "hub",
       every: "1h",
       task_template: {
-        mode: "fanout_summarize",
-        to: ["agent-1", "agent-2"],
+        steps: [{ name: "双路执行", agents: ["agent-1", "agent-2"] }],
         summarize_by: "muse",
         input_text: "legacy",
       },
@@ -2156,6 +2170,334 @@ test("P1/P2 回归钉子：恢复高频拦截、非改排期放行、权限白�
     rt.taskService.complete(sumTask.id, { actorId: "muse", summary: "汇总完", text: "汇总完" });
     const legAfter = rt.store.getSchedule("agent-1", "legacy-hub-wf");
     assert.equal(legAfter.last_outcome, "completed");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #87 Hub 定时统一分步工作流：单步简写、1+1收尾、静默通知、6步上限与白名单校验、旧模板告警、空回执恢复与权限边界", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-sch-unify-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "owner_tok_87", AH_NOTIFY_ON: "action" },
+    withDeviceDaemon: false,
+  });
+
+  const alerts = [];
+  const origDispatchAlert = rt.notifier._dispatchAlert.bind(rt.notifier);
+  rt.notifier._dispatchAlert = (payload) => {
+    alerts.push(payload);
+    return origDispatchAlert(payload);
+  };
+
+  try {
+    const baseUrl = rt.url;
+    const baseNow = Date.now();
+    const ownerHeaders = { "content-type": "application/json", authorization: "Bearer owner_tok_87" };
+    const a1 = rt.store.createAgent({ id: "w1", name: "Worker 1", kind: "agent", role: "worker", enabled: true });
+    const a2 = rt.store.createAgent({ id: "w2", name: "Worker 2", kind: "agent", role: "worker", enabled: true });
+    const sum = rt.store.createAgent({ id: "sum-bot", name: "Summarizer", kind: "agent", role: "worker", enabled: true });
+    const leader = rt.store.createAgent({ id: "leader-1", name: "Leader 1", kind: "cloud", role: "leader", enabled: true });
+    const ctl = rt.store.createController({ name: "Controller 1" });
+
+    // 1) 单步简写 `to` + model/thinking_level/params 自动规范化为 1 步 steps（清理 to/mode）且触发走 workflow；
+    // 单步无独立 instruction 时传给 Agent 的 input_text 为干净原始目标（无【协作总目标】壳）；默认无 summarize_by 静默完成
+    const resTo = await fetch(`${baseUrl}/api/v1/schedules/short-to-1`, {
+      method: "PUT",
+      headers: ownerHeaders,
+      body: JSON.stringify({
+        name: "单步简写静默巡检",
+        every: "1h",
+        task_template: {
+          to: ["w1"],
+          input_text: "请检查服务状态并只回报异常",
+          model: "gpt-5",
+          thinking_level: "medium",
+          params: { scope: "prod" },
+        },
+      }),
+    });
+    assert.equal(resTo.status, 200);
+    const shortSch = (await resTo.json()).schedule;
+    assert.equal(shortSch.task_template.to, undefined);
+    assert.equal(shortSch.task_template.mode, undefined);
+    assert.equal(shortSch.task_template.steps.length, 1);
+    assert.deepEqual(shortSch.task_template.steps[0].agents, ["w1"]);
+    assert.equal(shortSch.task_template.model, "gpt-5");
+    assert.equal(shortSch.task_template.thinking_level, "medium");
+    assert.deepEqual(shortSch.task_template.params, { scope: "prod" });
+    assert.equal(shortSch.context_mode, "per_run", "中台定时固定每轮独立记录");
+    const shortView = rt.schedules.listWithStatus().find((s) => s.id === "short-to-1");
+    assert.equal(shortView.steps_count, 1);
+    assert.equal(shortView.total_steps, 1);
+
+    const shortTrig = rt.schedules.triggerNow("__hub__", "short-to-1", { now: baseNow });
+    assert.ok(shortTrig.workflow_run?.id);
+    assert.equal(shortTrig.tasks.length, 1);
+    assert.equal(shortTrig.tasks[0].input_text, "请检查服务状态并只回报异常", "单步无自定义指令时不得套【协作总目标】壳");
+    assert.equal(shortTrig.tasks[0].source, "workflow");
+
+    rt.taskService.claimTaskById(shortTrig.tasks[0].id, { claimant: "w1" });
+    rt.taskService.complete(shortTrig.tasks[0].id, { actorId: "w1", summary: "正常", text: "一切正常" });
+    const shortAfter = rt.store.getSchedule("__hub__", "short-to-1");
+    assert.equal(shortAfter.last_outcome, "completed");
+    assert.equal(alerts.length, 0, "AH_NOTIFY_ON=action 且无收尾步时，静默完成不应产生主动通知");
+
+    // 2) 「1 人执行 + 1 人收尾」合法且展开为 2 步 workflow，收尾人收到第 1 步产出
+    const resOnePlusOne = await fetch(`${baseUrl}/api/v1/schedules/one-plus-one`, {
+      method: "PUT",
+      headers: ownerHeaders,
+      body: JSON.stringify({
+        name: "1人执行加1人收尾",
+        every: "1h",
+        task_template: {
+          input_text: "每日数据采集并汇报",
+          steps: [{ name: "采集日志", agents: ["w1"], instruction: "收集今日错误数" }],
+          summarize_by: "sum-bot",
+          summarize_prompt: "请汇总第1步错误数",
+        },
+      }),
+    });
+    assert.equal(resOnePlusOne.status, 200);
+    const onePlusOneView = rt.schedules.listWithStatus().find((s) => s.id === "one-plus-one");
+    assert.equal(onePlusOneView.steps_count, 1);
+    assert.equal(onePlusOneView.total_steps, 2);
+    const trig11 = rt.schedules.triggerNow("__hub__", "one-plus-one", { now: baseNow + 2000 });
+    assert.equal(trig11.workflow_run.steps.length, 2);
+    rt.taskService.claimTaskById(trig11.tasks[0].id, { claimant: "w1" });
+    rt.taskService.complete(trig11.tasks[0].id, { actorId: "w1", summary: "错误数为3", text: "发现3条超时日志" });
+    const run11Tasks = rt.store.listTasks({ run_id: trig11.workflow_run.id });
+    const sumTask11 = run11Tasks.find((t) => t.to_agent_id === "sum-bot");
+    assert.ok(sumTask11, "第1步完成后应自动派发收尾步给 sum-bot");
+    assert.match(sumTask11.input_text, /发现3条超时日志/);
+    rt.taskService.claimTaskById(sumTask11.id, { claimant: "sum-bot" });
+    rt.taskService.complete(sumTask11.id, { actorId: "sum-bot", summary: "已汇总", text: "最终结论：3条超时" });
+    assert.equal(rt.store.getSchedule("__hub__", "one-plus-one").last_outcome, "completed");
+
+    // 3) 自定义 3 步串联端到端 + 6 执行步 + 1 收尾步（共 7 步）成功 + 校验拒绝（7 步/空 agents/非白名单/EXEC_CONTROL_KEYS/废除字段）
+    const sixSteps = Array.from({ length: 6 }, (_, i) => ({
+      name: `阶段${i + 1}`,
+      agents: i === 0 ? ["w1", "w2"] : ["w1"],
+      instruction: `执行第${i + 1}步`,
+    }));
+    const resSix = await fetch(`${baseUrl}/api/v1/schedules/six-plus-sum`, {
+      method: "PUT",
+      headers: ownerHeaders,
+      body: JSON.stringify({
+        name: "六步加收尾上限验证",
+        every: "1h",
+        task_template: { input_text: "六步全流程", steps: sixSteps, summarize_by: "sum-bot" },
+      }),
+    });
+    assert.equal(resSix.status, 200);
+    const sixView = rt.schedules.listWithStatus().find((s) => s.id === "six-plus-sum");
+    assert.equal(sixView.steps_count, 6);
+    assert.equal(sixView.total_steps, 7);
+    const trigSix = rt.schedules.triggerNow("__hub__", "six-plus-sum", { now: baseNow + 3000 });
+    assert.equal(trigSix.workflow_run.steps.length, 7);
+
+    // 3 步串联跑通
+    const resThree = await fetch(`${baseUrl}/api/v1/schedules/three-steps`, {
+      method: "PUT",
+      headers: ownerHeaders,
+      body: JSON.stringify({
+        name: "三步流",
+        every: "1h",
+        task_template: {
+          input_text: "三步总目标",
+          steps: [
+            { name: "步1", agents: ["w1"], instruction: "一" },
+            { name: "步2", agents: ["w2"], instruction: "二" },
+            { name: "步3", agents: ["w1"], instruction: "三" },
+          ],
+        },
+      }),
+    });
+    assert.equal(resThree.status, 200);
+    const trigThree = rt.schedules.triggerNow("__hub__", "three-steps", { now: baseNow + 4000 });
+    for (let stepIdx = 0; stepIdx < 3; stepIdx++) {
+      const curTasks = rt.store.listTasks({ run_id: trigThree.workflow_run.id }).filter((t) => t.step_index === stepIdx);
+      assert.equal(curTasks.length, 1);
+      rt.taskService.claimTaskById(curTasks[0].id, { claimant: curTasks[0].to_agent_id });
+      rt.taskService.complete(curTasks[0].id, { actorId: curTasks[0].to_agent_id, summary: `ok-${stepIdx}`, text: `产出-${stepIdx}` });
+    }
+    assert.equal(rt.store.getWorkflowRun(trigThree.workflow_run.id).status, "completed");
+
+    // 各种 400 校验拒绝
+    for (const [label, tpl, expectedCode] of [
+      ["7个执行步", { input_text: "x", steps: [...sixSteps, { name: "第7", agents: ["w1"] }] }, "too_many_steps"],
+      ["空agents", { input_text: "x", steps: [{ name: "空", agents: [] }] }, "missing_step_agents"],
+      ["非白名单字段", { input_text: "x", steps: [{ name: "坏字段", agents: ["w1"], extra_foo: 1 }] }, "invalid_step_field"],
+      ["步骤不允许confirm_after", { input_text: "x", steps: [{ name: "卡点", agents: ["w1"], confirm_after: true }] }, "invalid_step_field"],
+      ["步骤不允许model", { input_text: "x", steps: [{ name: "单步模型", agents: ["w1"], model: "gpt-5" }] }, "invalid_step_field"],
+      ["步骤name为非法对象不抛500", { input_text: "x", steps: [{ name: { toString: 1 }, agents: ["w1"] }] }, "invalid_step"],
+      ["步骤含EXEC_CONTROL_KEYS", { input_text: "x", steps: [{ name: "注入", agents: ["w1"], command: "rm -rf /" }] }, "exec_control_key_forbidden"],
+      ["废除mode字段", { input_text: "x", mode: "direct", steps: [{ agents: ["w1"] }] }, "invalid_mode"],
+      ["废除playbook_id字段", { input_text: "x", playbook_id: "research-synth", steps: [{ agents: ["w1"] }] }, "deprecated_template_field"],
+      ["废除step_agents字段", { input_text: "x", step_agents: { a: ["w1"] }, steps: [{ agents: ["w1"] }] }, "deprecated_template_field"],
+    ]) {
+      const badRes = await fetch(`${baseUrl}/api/v1/schedules/bad-check`, {
+        method: "PUT",
+        headers: ownerHeaders,
+        body: JSON.stringify({ name: label, every: "1h", task_template: tpl }),
+      });
+      assert.equal(badRes.status, 400, `${label} 应返回 400`);
+      const badBody = await badRes.json();
+      assert.equal(badBody.error, expectedCode, `${label} 错误码应为 ${expectedCode}`);
+    }
+
+    // 4) 中台定时固定 per_run / skip / fire_once（即使传入 rolling 也强制 per_run），且运行中防重入、paused_error 不阻塞下轮
+    rt.schedules.upsertHubSchedule("fixed-policy-hub", {
+      name: "固定极简运行策略",
+      every: "1h",
+      context_mode: "rolling",
+      overlap_policy: "allow",
+      misfire_policy: "skip",
+      task_template: {
+        input_text: "持续任务",
+        steps: [{ name: "主步骤", agents: ["w1"], instruction: "干活" }],
+      },
+    }, { now: baseNow });
+    const fixedSch = rt.store.getSchedule("__hub__", "fixed-policy-hub");
+    assert.equal(fixedSch.context_mode, "per_run");
+    assert.equal(fixedSch.pinned_context_id, null);
+    assert.equal(fixedSch.overlap_policy, "skip");
+    assert.equal(fixedSch.misfire_policy, "fire_once");
+
+    const rTick1 = rt.schedules.tick(baseNow + 61 * 60_000);
+    assert.ok(rTick1.dispatched.some((d) => d.id === "fixed-policy-hub"));
+    // 上轮仍在 running 时下轮 tick 自动防重入跳过
+    const rTickOverlap = rt.schedules.tick(baseNow + 122 * 60_000);
+    assert.ok(rTickOverlap.skipped.some((s) => s.id === "fixed-policy-hub" && s.reason === "overlap_skipped"));
+    // 上轮失败停在 paused_error 时：保留 P1-5 契约，新一轮正常触发且使用全新 context_id
+    const rollRun = rt.store.listRecentScheduleWorkflowRuns(["fixed-policy-hub"], 5)[0];
+    const rollTask = rt.store.listTasks({ run_id: rollRun.id })[0];
+    rt.taskService.claimTaskById(rollTask.id, { claimant: "w1" });
+    rt.taskService.fail(rollTask.id, { actorId: "w1", error: "模拟失败", retryable: false });
+    assert.equal(rt.store.getWorkflowRun(rollRun.id).status, "paused_error");
+    const rTick2 = rt.schedules.tick(baseNow + 183 * 60_000);
+    assert.ok(rTick2.dispatched.some((d) => d.id === "fixed-policy-hub" && d.context_id !== rollRun.context_id));
+
+    // 5) 活跃协作流期间 acknowledge() 不得推进 next_run_at
+    const beforeAckNextRun = rt.store.getSchedule("__hub__", "fixed-policy-hub").next_run_at;
+    rt.schedules.ackHubSchedule("fixed-policy-hub", { now: baseNow + 250 * 60_000 });
+    assert.equal(rt.store.getSchedule("__hub__", "fixed-policy-hub").next_run_at, beforeAckNextRun, "活跃运行期间 acknowledge 不得误判超时顺延 next_run_at");
+
+    // 6) 空回执导致 paused_error 可通过 retryStep 恢复并推进；无任何产出时 skipFailedAndContinue 无 force 抛 409 no_completed_output_to_skip
+    rt.schedules.upsertHubSchedule("empty-receipt-recover", {
+      name: "空回执恢复",
+      every: "1h",
+      task_template: {
+        input_text: "带收尾任务",
+        steps: [{ name: "采样", agents: ["w1"], instruction: "采样" }],
+        summarize_by: "sum-bot",
+      },
+    }, { now: baseNow });
+    const eTrig = rt.schedules.triggerNow("__hub__", "empty-receipt-recover", { now: baseNow + 6000 });
+    rt.taskService.claimTaskById(eTrig.tasks[0].id, { claimant: "w1" });
+    rt.taskService.complete(eTrig.tasks[0].id, { actorId: "w1", summary: "", text: "" });
+    assert.equal(rt.store.getWorkflowRun(eTrig.workflow_run.id).status, "paused_error");
+    assert.throws(
+      () => rt.workflowService.skipFailedAndContinue(eTrig.workflow_run.id, {}),
+      (err) => err?.code === "no_completed_output_to_skip",
+    );
+    const retried = rt.workflowService.retryStep(eTrig.workflow_run.id, { actor: { kind: "owner", id: "owner" } });
+    assert.equal(retried.tasks.length, 1);
+    rt.taskService.claimTaskById(retried.tasks[0].id, { claimant: "w1" });
+    rt.taskService.complete(retried.tasks[0].id, { actorId: "w1", summary: "有效采样", text: "数据=42" });
+    const eSumTask = rt.store.listTasks({ run_id: eTrig.workflow_run.id }).find((t) => t.to_agent_id === "sum-bot");
+    assert.ok(eSumTask, "重试拿到有效回执后应继续进入收尾步");
+    rt.taskService.claimTaskById(eSumTask.id, { claimant: "sum-bot" });
+    rt.taskService.complete(eSumTask.id, { actorId: "sum-bot", summary: "完成", text: "数据=42" });
+    assert.equal(rt.store.getWorkflowRun(eTrig.workflow_run.id).status, "completed");
+
+    // 7) Leader / Controller 权限边界：可读 schedule_id 关联 workflow 详情，不可写确认/退回/重试/跳过/取消
+    const leaderReadRes = await fetch(`${baseUrl}/api/v1/workflows/runs/${eTrig.workflow_run.id}`, {
+      headers: { authorization: `Bearer ${leader.token}` },
+    });
+    assert.equal(leaderReadRes.status, 200);
+    const leaderReadBody = await leaderReadRes.json();
+    assert.equal(leaderReadBody.run.id, eTrig.workflow_run.id);
+    assert.ok(leaderReadBody.tasks.length >= 2);
+
+    const ctlReadRes = await fetch(`${baseUrl}/api/v1/workflows/runs/${eTrig.workflow_run.id}`, {
+      headers: { authorization: `Bearer ${ctl.token}` },
+    });
+    assert.equal(ctlReadRes.status, 200);
+
+    for (const actionPath of ["confirm", "send-back", "retry", "skip", "cancel"]) {
+      const forbidRes = await fetch(`${baseUrl}/api/v1/workflows/runs/${rollRun.id}/${actionPath}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${leader.token}` },
+        body: JSON.stringify({ note: "attempt" }),
+      });
+      assert.equal(forbidRes.status, 403, `Leader 不得调用 workflow ${actionPath}`);
+    }
+
+    // Leader 通过 MCP a2a_get_workflow 读取 schedule_id 关联 run 且可看到任务列表
+    const mcpRes = await fetch(`${baseUrl}/api/v1/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${leader.token}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 87,
+        method: "tools/call",
+        params: { name: "a2a_get_workflow", arguments: { run_id: eTrig.workflow_run.id } },
+      }),
+    });
+    assert.equal(mcpRes.status, 200);
+    const mcpBody = await mcpRes.json();
+    assert.equal(mcpBody.result.isError, false);
+    assert.equal(mcpBody.result.structuredContent.run.id, eTrig.workflow_run.id);
+    assert.ok(mcpBody.result.structuredContent.tasks.length >= 2);
+
+    // 8) 三方评审回归：旧库遗留模板 tick 显式报错、普通 worker 403、失败单告警去重、旧轮重试不覆盖新轮头部
+    rt.store.upsertSchedule({
+      id: "legacy-direct-row",
+      agent_id: "__hub__",
+      name: "旧库直写定时",
+      driver: "hub",
+      interval_min: 60,
+      timezone: "Asia/Shanghai",
+      task_template: { mode: "direct", to: ["w1"], input_text: "旧定时" },
+      next_run_at: baseNow + 1000,
+      enabled: true,
+      now: baseNow,
+    });
+    const legacyTick = rt.schedules.tick(baseNow + 2000);
+    assert.ok(legacyTick.failed.some((f) => f.id === "legacy-direct-row"), "旧库无 steps 定时应显式记派发失败而非静默 skipped_paused");
+    assert.equal(legacyTick.skipped.some((s) => s.id === "legacy-direct-row"), false);
+    assert.match(rt.store.getSchedule("__hub__", "legacy-direct-row").recent_ticks.at(-1)?.summary || "", /旧版定时格式已下线/);
+
+    const workerReadRes = await fetch(`${baseUrl}/api/v1/workflows/runs/${eTrig.workflow_run.id}`, {
+      headers: { authorization: `Bearer ${sum.token}` },
+    });
+    assert.equal(workerReadRes.status, 403, "普通 worker 不得越权读取中台定时协作流");
+
+    // 失败告警去重：协作流任务失败只推 1 条 workflow.paused_error，不重复推 task.failed
+    alerts.length = 0;
+    rt.schedules.upsertHubSchedule("single-alert-dedupe", {
+      name: "单告警去重验证",
+      every: "1h",
+      task_template: { input_text: "测单告警", steps: [{ agents: ["w1"] }] },
+    }, { now: baseNow });
+    const dedupeTrig = rt.schedules.triggerNow("__hub__", "single-alert-dedupe", { now: baseNow + 9000 });
+    rt.taskService.claimTaskById(dedupeTrig.tasks[0].id, { claimant: "w1" });
+    rt.taskService.fail(dedupeTrig.tasks[0].id, { actorId: "w1", error: "执行报错", retryable: false });
+    assert.equal(alerts.filter((a) => a.event?.type === "workflow.paused_error").length, 1);
+    assert.equal(alerts.filter((a) => a.event?.type === "task.failed").length, 0, "协作流任务失败不得重复推送 task.failed");
+
+    // 旧轮重试完成后不得覆盖新轮头部结果
+    const newerTrig = rt.schedules.triggerNow("__hub__", "single-alert-dedupe", { now: baseNow + 10_000 });
+    rt.taskService.claimTaskById(newerTrig.tasks[0].id, { claimant: "w1" });
+    rt.taskService.complete(newerTrig.tasks[0].id, { actorId: "w1", summary: "新轮成功", text: "ok" });
+    assert.equal(rt.store.getSchedule("__hub__", "single-alert-dedupe").last_outcome, "completed");
+    const oldRetried = rt.workflowService.retryStep(dedupeTrig.workflow_run.id);
+    rt.taskService.claimTaskById(oldRetried.tasks[0].id, { claimant: "w1" });
+    rt.taskService.fail(oldRetried.tasks[0].id, { actorId: "w1", error: "旧轮再次失败", retryable: false });
+    assert.equal(rt.store.getSchedule("__hub__", "single-alert-dedupe").last_outcome, "completed", "旧轮重试失败不得覆盖新轮 completed");
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

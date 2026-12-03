@@ -272,6 +272,8 @@ export class ExternalNotifier {
       return;
     }
     if (!event.taskId) return;
+    // 属于协作流的任务失败由 workflow.paused_error 统一推送更清晰的步骤级告警，避免同一失败重复推两条
+    if (event.type === "task.failed" && event.runId) return;
     const mode = String(this.env.AH_NOTIFY_ON || "action").toLowerCase();
     const actionable = ["task.auth_required", "task.input_required", "task.failed"].includes(event.type);
     const completed = event.type === "task.completed";

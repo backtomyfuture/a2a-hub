@@ -2197,17 +2197,57 @@ button.home-onboarding-action:hover {
   background: var(--danger-soft);
   color: var(--danger);
 }
-.sch-agent-scroll {
-  max-height: 230px;
-  overflow-y: auto;
-  padding-right: 2px;
+.sch-import-select {
+  width: auto;
+  max-width: 240px;
+  height: 30px;
+  padding: 2px 8px;
+  font-size: 12px;
 }
-.sch-agent-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+.sch-step-card {
   gap: 8px;
 }
-.sch-pb-step.is-skipped { opacity: 0.55; }
+.sch-summarize-box {
+  gap: 6px;
+}
+.sch-summarize-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 8px;
+  margin-top: 2px;
+}
+.sch-step-progress {
+  font-size: 11px;
+  background: var(--surface-2);
+}
+.sch-step-progress.is-run {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+.sch-step-progress.is-warn {
+  background: var(--warning-soft, var(--surface-2));
+  color: var(--warning);
+}
+.sch-step-progress.is-fail {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.sch-run-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sch-run-step {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sch-run-task {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
 .sch-edge-notice {
   font-size: 12px;
   line-height: 1.5;
