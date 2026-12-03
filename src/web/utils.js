@@ -552,3 +552,138 @@ export function onlineFractionLabel(agents, options = {}) {
   const online = active.filter((agent) => agent.online).length;
   return `在线 ${online}/${active.length}`;
 }
+
+export const CUSTOM_MODEL_OPTION = "__custom__";
+export const ALL_THINKING_LEVELS = ["off", "low", "medium", "high", "max"];
+
+// 统一有效默认模型（兼容未重扫的老节点只带 detected_model 的情况），前端不再区分双轨概念。
+export function effectiveAgentModel(agent) {
+  return String(agent?.default_model || agent?.detected_model || "").trim();
+}
+
+// 思考等级必须搭配模型出现：未选定模型时不带出；选中模型后按工具/模型支持档位渲染。
+export function resolveThinkingControlState(agent, selectedModel = "") {
+  const model = String(selectedModel || "").trim();
+  if (!model) {
+    return { visible: false, supported: false, levels: [], reason: "请先选择模型" };
+  }
+  const unsupportedByAgent = Boolean(
+    agent &&
+      (agent.thinking_supported === false ||
+        (agent.thinking_supported === undefined &&
+          agent.kind === "device-worker" &&
+          Array.isArray(agent.thinking_levels) &&
+          agent.thinking_levels.length === 0))
+  );
+  const modelMap = agent?.metadata?.model_thinking;
+  const perModel = modelMap && typeof modelMap === "object" && Array.isArray(modelMap[model]) ? modelMap[model] : null;
+  if (unsupportedByAgent || (perModel && perModel.length === 0) || model.toLowerCase() === "auto") {
+    return { visible: true, supported: false, levels: [], reason: "该模型不支持思考等级" };
+  }
+  const levels = perModel?.length
+    ? perModel
+    : agent?.kind === "device-worker" && Array.isArray(agent.thinking_levels) && agent.thinking_levels.length > 0
+      ? agent.thinking_levels
+      : ALL_THINKING_LEVELS;
+  return { visible: true, supported: true, levels, reason: "" };
+}
+
+export function renderThinkingSelect({
+  selectId = "",
+  name = "thinking_level",
+  value = "",
+  state,
+  emptyLabel = "跟随默认",
+} = {}) {
+  const idAttr = selectId ? ` id="${escapeHtml(selectId)}"` : "";
+  if (!state?.visible) {
+    return `<select name="${escapeHtml(name)}"${idAttr} disabled><option value="" selected>${escapeHtml(state?.reason || "请先选择模型")}</option></select>`;
+  }
+  if (!state.supported) {
+    return `<select name="${escapeHtml(name)}"${idAttr} disabled><option value="" selected>${escapeHtml(state.reason || "该模型不支持思考等级")}</option></select>`;
+  }
+  const cur = String(value || "").trim();
+  const options = cur && !state.levels.includes(cur) ? [...state.levels, cur] : state.levels;
+  return `
+    <select name="${escapeHtml(name)}"${idAttr}>
+      <option value="" ${!cur ? "selected" : ""}>${escapeHtml(emptyLabel)}</option>
+      ${options.map((lv) => `<option value="${escapeHtml(lv)}" ${cur === lv ? "selected" : ""}>${escapeHtml(lv)}</option>`).join("")}
+    </select>
+  `;
+}
+
+export function normalizeModelPickerEntries(rawOptions = []) {
+  const out = [];
+  const seen = new Set();
+  for (const item of rawOptions) {
+    const id = typeof item === "object" && item !== null ? String(item.id || item.model || "").trim() : String(item || "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof item === "object" && item !== null ? String(item.label || "").trim() : "";
+    out.push({ id, label });
+  }
+  return out;
+}
+
+// 有候选模型时渲染真实 <select> 下拉（含跟随默认与自定义入口），无候选时退回单文本框。
+export function renderModelPicker({
+  selectId,
+  inputId,
+  inputName,
+  value = "",
+  options = [],
+  emptyLabel = "跟随工具默认",
+  customPlaceholder = "输入自定义模型 ID",
+} = {}) {
+  const entries = normalizeModelPickerEntries(options);
+  const cur = String(value || "").trim();
+  if (!entries.length) {
+    return `<input id="${escapeHtml(inputId)}" type="text" name="${escapeHtml(inputName)}" value="${escapeHtml(cur)}" placeholder="${escapeHtml(emptyLabel)}" />`;
+  }
+  const hasMatch = entries.some((m) => m.id === cur);
+  const isCustom = Boolean(cur && !hasMatch);
+  return `
+    <select id="${escapeHtml(selectId)}">
+      <option value="" ${!cur ? "selected" : ""}>${escapeHtml(emptyLabel)}</option>
+      ${entries
+        .map((m) => {
+          const text = m.label && m.label !== m.id ? `${m.id} (${m.label})` : m.id;
+          return `<option value="${escapeHtml(m.id)}" ${cur === m.id ? "selected" : ""}>${escapeHtml(text)}</option>`;
+        })
+        .join("")}
+      <option value="${CUSTOM_MODEL_OPTION}" ${isCustom ? "selected" : ""}>自定义模型 ID…</option>
+    </select>
+    <input
+      id="${escapeHtml(inputId)}"
+      type="text"
+      name="${escapeHtml(inputName)}"
+      value="${escapeHtml(cur)}"
+      placeholder="${escapeHtml(customPlaceholder)}"
+      class="${isCustom ? "" : "hidden"}"
+      style="margin-top:6px"
+    />
+  `;
+}
+
+export function bindModelPicker({ root, selectId, inputId, onChange } = {}) {
+  const selectEl = root?.querySelector?.(`#${selectId}`);
+  const inputEl = root?.querySelector?.(`#${inputId}`);
+  if (selectEl && inputEl) {
+    selectEl.addEventListener("change", (e) => {
+      const val = String(e.target?.value ?? "");
+      if (val === CUSTOM_MODEL_OPTION) {
+        inputEl.classList?.remove("hidden");
+        if (typeof inputEl.focus === "function") inputEl.focus();
+        return;
+      }
+      inputEl.value = val;
+      inputEl.classList?.add("hidden");
+      onChange?.(val);
+    });
+  }
+  if (inputEl) {
+    inputEl.addEventListener("input", (e) => {
+      onChange?.(String(e.target?.value ?? ""));
+    });
+  }
+}

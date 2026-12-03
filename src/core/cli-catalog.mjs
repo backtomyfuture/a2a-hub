@@ -634,11 +634,17 @@ function parseAiderConfModel(confPath) {
   return "";
 }
 
+function sanitizeDetectedModel(raw) {
+  const trimmed = String(raw ?? "").trim();
+  return trimmed && isValidModelInput(trimmed) ? trimmed : "";
+}
+
+function readDroidSettings(homeDir = os.homedir()) {
+  return readJsonIfExists(path.join(homeDir, ".factory", "settings.json"), null);
+}
+
 export function detectDefaultModel(key, homeDir = os.homedir()) {
-  const safe = (raw) => {
-    const trimmed = String(raw ?? "").trim();
-    return trimmed && isValidModelInput(trimmed) ? trimmed : "";
-  };
+  const safe = sanitizeDetectedModel;
   try {
     // 仅读取纯字符串模型字段，避免接触任何自定义 API 配置或密钥
     if (JSON_MODEL_PATHS[key]) {
@@ -653,9 +659,11 @@ export function detectDefaultModel(key, homeDir = os.homedir()) {
         if (m) return safe(m[1]);
       }
     } else if (key === "droid") {
-      const f = readJsonIfExists(path.join(homeDir, ".factory", "settings.json"), null);
-      if (typeof f?.model === "string" && safe(f.model)) return safe(f.model);
-      if (typeof f?.defaultModel === "string") return safe(f.defaultModel);
+      const f = readDroidSettings(homeDir);
+      // 新版 Droid 将默认模型写入 sessionDefaultSettings.model，旧版则位于顶层 model / defaultModel
+      for (const cand of [f?.model, f?.defaultModel, f?.sessionDefaultSettings?.model]) {
+        if (typeof cand === "string" && safe(cand)) return safe(cand);
+      }
     } else if (key === "pi") {
       const p = readJsonIfExists(path.join(homeDir, ".pi", "agent", "settings.json"), null);
       if (typeof p?.defaultModel === "string" && safe(p.defaultModel)) return safe(p.defaultModel);
@@ -672,6 +680,37 @@ export function detectDefaultModel(key, homeDir = os.homedir()) {
     }
   } catch {}
   return "";
+}
+
+// 从本地 CLI 配置文件收集用户收藏或自定义的非密钥模型候选 ID。
+export function detectConfiguredModels(key, homeDir = os.homedir()) {
+  if (key !== "droid") return [];
+  const f = readDroidSettings(homeDir);
+  if (!f || typeof f !== "object") return [];
+  const out = [];
+  const seen = new Set();
+  const push = (raw) => {
+    const clean = sanitizeDetectedModel(raw);
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  };
+  push(f?.sessionDefaultSettings?.model);
+  if (Array.isArray(f.modelFavorites)) {
+    for (const item of f.modelFavorites) {
+      if (typeof item === "string") push(item);
+    }
+  }
+  if (Array.isArray(f.customModels)) {
+    for (const item of f.customModels) {
+      // droid exec --model 接受 custom:<name> 形式的 id（而非底层供应商字段）
+      if (item && typeof item === "object" && typeof item.id === "string") {
+        push(item.id);
+      }
+    }
+  }
+  return out;
 }
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
@@ -791,8 +830,16 @@ function parseCliModelsStdout(stdout) {
   return out.slice(0, 200);
 }
 
+// 默认 15s（上限 30s）：部分 CLI（如 agy models）需联网拉取目录，耗时常达 8~10s，4s 容易误超时。
+const DEFAULT_PROBE_MODELS_TIMEOUT_MS = 15000;
+const MAX_PROBE_MODELS_TIMEOUT_MS = 30000;
+
 // 按需异步探测本地 CLI 支持的模型列表；使用 execFile 避免 shell 注入，失败静默返回 []。
-export async function probeCliModels(specOrKey, binPath = "", { timeoutMs = 4000, execFileFn = null } = {}) {
+export async function probeCliModels(
+  specOrKey,
+  binPath = "",
+  { timeoutMs = DEFAULT_PROBE_MODELS_TIMEOUT_MS, execFileFn = null } = {}
+) {
   try {
     const spec = typeof specOrKey === "string" ? findCliSpec(specOrKey) : specOrKey;
     if (!spec || !Array.isArray(spec.modelsCommand) || spec.modelsCommand.length === 0) {
@@ -808,7 +855,10 @@ export async function probeCliModels(specOrKey, binPath = "", { timeoutMs = 4000
     if (!resolvedBin) return [];
 
     const args = spec.modelsCommand.map((a) => String(a));
-    const timeout = Math.min(Math.max(Number(timeoutMs) || 4000, 500), 15000);
+    const timeout = Math.min(
+      Math.max(Number(timeoutMs) || DEFAULT_PROBE_MODELS_TIMEOUT_MS, 500),
+      MAX_PROBE_MODELS_TIMEOUT_MS
+    );
     const useCustomRunner = typeof execFileFn === "function";
     const runner = useCustomRunner ? execFileFn : execFile;
     // Windows 下 Node >= 20 直接 execFile 执行 .cmd/.bat 会报 EINVAL，需经由 cmd.exe /d /c 启动。
@@ -839,9 +889,10 @@ export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homed
     const binPath = resolveSpecBinary(spec, whichFn);
     if (!binPath) continue;
     const detectedModel = detectDefaultModel(spec.key, homeDir);
+    const configuredModels = detectConfiguredModels(spec.key, homeDir);
     const models = [
       ...new Set(
-        [detectedModel, ...(spec.defaultModels || [])]
+        [detectedModel, ...configuredModels, ...(spec.defaultModels || [])]
           .map((m) => String(m || "").trim())
           .filter(Boolean)
       ),
@@ -863,8 +914,8 @@ export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homed
       skills: [...spec.skills],
       tools: [...spec.tools],
       models,
-      // 留空表示默认跟随本机 CLI 自身配置，避免 Hub 强行传 --model 覆盖用户本机设置
-      default_model: "",
+      // 探测到本机默认模型时预填 default_model，方便中台直接选改或沿用；未探测到则留空跟随工具自身默认
+      default_model: detectedModel,
       detected_model: detectedModel,
       default_thinking: "",
       thinking_levels: [...thinking.levels],

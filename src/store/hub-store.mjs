@@ -1048,12 +1048,13 @@ export class HubStore {
           const wRole = sqlStr(w.role || prev.role || "worker");
           const wPlatform = sqlStr(w.platform || prev.platform || "cli");
           const wSummary = sqlStr(w.summary !== undefined ? w.summary : prev.summary);
-          const wDefaultModel = sqlStr(w.default_model ?? prev.default_model ?? "");
+          const incomingDefaultModel = sqlStr(w.default_model ?? "").trim();
+          // 远端设备同步传空串表示“本地未覆盖”，保留机主在中台控制台选好的默认模型与思考等级。
+          const wDefaultModel = incomingDefaultModel || prev.default_model || "";
           const wDetectedModel = sqlStr(w.detected_model ?? prev.detected_model ?? "");
-          const wDefaultThinking =
-            w.default_thinking !== undefined
-              ? normalizeThinkingLevel(w.default_thinking)
-              : (prev.default_thinking || "");
+          const incomingDefaultThinking =
+            w.default_thinking !== undefined ? normalizeThinkingLevel(w.default_thinking) : "";
+          const wDefaultThinking = incomingDefaultThinking || prev.default_thinking || "";
           const rawThinkingLevels =
             w.thinking_levels !== undefined
               ? w.thinking_levels

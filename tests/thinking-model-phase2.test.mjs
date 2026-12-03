@@ -262,11 +262,11 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
     const st0 = await owner.get("/api/v1/state");
     const localDev = st0.devices.find((d) => d.is_local);
 
-    // 1) GET /api/v1/worker-presets 对齐 default_model="" 与 thinking/probe 元数据
+    // 1) GET /api/v1/worker-presets 统一由 detected_model 预填 default_model 与 thinking/probe 元数据
     const presetsRes = await owner.get("/api/v1/worker-presets");
     const claudePreset = presetsRes.presets.find((p) => p.key === "claude");
     const agyPreset = presetsRes.presets.find((p) => p.key === "agy");
-    assert.equal(claudePreset.default_model, "");
+    assert.equal(claudePreset.default_model, claudePreset.detected_model);
     assert.equal(claudePreset.default_thinking, "");
     assert.deepEqual(claudePreset.thinking_levels, ["low", "medium", "high", "max"]);
     assert.equal(claudePreset.has_model_probe, false);

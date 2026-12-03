@@ -311,6 +311,7 @@ export function readLiveHubUrl(configDir) {
 // ---- 本地 CLI 自动发现与模型探测（已独立抽离至 ./cli-catalog.mjs） ----
 export {
   KNOWN_CLIS,
+  detectConfiguredModels,
   detectDefaultModel,
   discoverLocalWorkers,
   enrichWorkerSyncEntry,

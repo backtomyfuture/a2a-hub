@@ -8,6 +8,7 @@ import {
   EXEC_CONTROL_KEYS,
   KNOWN_CLIS,
   controlKeysIn,
+  detectConfiguredModels,
   detectDefaultModel,
   discoverLocalWorkers,
   findCliSpec,
@@ -162,22 +163,43 @@ test("cli-catalog.mjs & config.mjs: thinking 声明、default_model 留空、新
       "# comment\nmodel: 'anthropic/claude-sonnet-4-5' # inline\n"
     );
 
+    fs.mkdirSync(path.join(homeDir, ".factory"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".factory", "settings.json"),
+      JSON.stringify({
+        sessionDefaultSettings: { model: "gpt-6-luna", reasoningEffort: "max" },
+        modelFavorites: ["claude-opus-5-5", "gpt-6-luna", "--evil-flag"],
+        customModels: [{ id: "custom:openrouter-0", model: "stealth/ox-alpha" }],
+      })
+    );
+
     assert.equal(detectDefaultModel("claude", homeDir), "claude-sonnet-4-6");
     assert.equal(detectDefaultModel("copilot", homeDir), "gpt-5.2");
     assert.equal(detectDefaultModel("pi", homeDir), "pi-pro");
     assert.equal(detectDefaultModel("aider", homeDir), "anthropic/claude-sonnet-4-5");
+    assert.equal(detectDefaultModel("droid", homeDir), "gpt-6-luna");
+    assert.deepEqual(detectConfiguredModels("droid", homeDir), [
+      "gpt-6-luna",
+      "claude-opus-5-5",
+      "custom:openrouter-0",
+    ]);
 
     fs.writeFileSync(path.join(homeDir, ".pi", "agent", "settings.json"), JSON.stringify({ model: "pi-fallback" }));
     assert.equal(detectDefaultModel("pi", homeDir), "pi-fallback");
 
     const workers = discoverLocalWorkers({
-      whichFn: (bin) => (["claude", "copilot", "pi", "aider", "gemini"].includes(bin) ? `/mock/${bin}` : null),
+      whichFn: (bin) => (["claude", "copilot", "pi", "aider", "gemini", "droid"].includes(bin) ? `/mock/${bin}` : null),
       homeDir,
       defaultCwd: "/work",
     });
 
+    const droidW = workers.find((w) => w.key === "droid");
+    assert.equal(droidW.default_model, "gpt-6-luna");
+    assert.equal(droidW.detected_model, "gpt-6-luna");
+    assert.deepEqual(droidW.models, ["gpt-6-luna", "claude-opus-5-5", "custom:openrouter-0"]);
+
     const claudeW = workers.find((w) => w.key === "claude");
-    assert.equal(claudeW.default_model, "", "default_model 必须留空以跟随工具默认");
+    assert.equal(claudeW.default_model, "claude-sonnet-4-6", "探测到本机默认模型时应预填 default_model");
     assert.equal(claudeW.detected_model, "claude-sonnet-4-6");
     assert.equal(claudeW.default_thinking, "");
     assert.deepEqual(claudeW.thinking_levels, ["low", "medium", "high", "max"]);
@@ -207,12 +229,21 @@ test("cli-catalog.mjs & config.mjs: thinking 声明、default_model 留空、新
     assert.deepEqual(piModels, ["claude-sonnet-4-5", "gpt-5.3-codex"]);
 
     const agyModels = await probeCliModels("agy", "/mock/agy", {
-      execFileFn: (_bin, args, _opts, cb) => {
+      execFileFn: (_bin, args, opts, cb) => {
         assert.deepEqual(args, ["models"]);
+        assert.equal(opts.timeout, 15000);
         cb(null, "Available models:\n- gemini-2.5-pro (default)\n- claude-sonnet-4-5\nPlease run auth\n");
       },
     });
     assert.deepEqual(agyModels, ["gemini-2.5-pro", "claude-sonnet-4-5"]);
+
+    await probeCliModels("agy", "/mock/agy", {
+      timeoutMs: 999999,
+      execFileFn: (_bin, _args, opts, cb) => {
+        assert.equal(opts.timeout, 30000);
+        cb(null, "");
+      },
+    });
 
     const failedProbe = await probeCliModels("agy", "/mock/agy", {
       execFileFn: (_bin, _args, _opts, cb) => cb(new Error("ETIMEDOUT"), ""),
@@ -468,6 +499,22 @@ test("store schema & HubStore: 老库幂等迁移、Agent/Task 新字段读写�
     assert.equal(synced2.default_thinking, "medium");
     assert.deepEqual(synced2.thinking_levels, ["low", "medium", "high", "max"]);
     assert.equal(store.currentSeq(), seqBeforeIdem);
+
+    // 机主在中台选定了默认模型/思考等级后，远端设备重扫传回空串不得覆写清空
+    store.updateAgent("mbp--codex", { default_model: "o3", default_thinking: "high" });
+    store.syncDeviceWorkers("mbp", [
+      {
+        key: "codex",
+        name: "Codex",
+        default_model: "",
+        detected_model: "gpt-5.3-codex",
+        default_thinking: "",
+        thinking_levels: ["low", "medium", "high", "max"],
+      },
+    ]);
+    const syncedPreserved = store.getAgent("mbp--codex");
+    assert.equal(syncedPreserved.default_model, "o3");
+    assert.equal(syncedPreserved.default_thinking, "high");
 
     // 4) tasks.thinking_level 序列化与 summaryOnly 查询
     store.db.prepare(`
