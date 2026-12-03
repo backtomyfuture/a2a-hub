@@ -28,7 +28,7 @@ export async function handleScheduleRoutes(ctx) {
   if (method === "POST" && m) {
     if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可触发中台定时任务")) return true;
     const body = await readJsonBody(req);
-    const fromNode = actor.kind === "agent" ? actor.id : "owner";
+    const fromNode = actor.kind === "agent" || actor.kind === "controller" ? actor.id : "owner";
     const trigRes = schedules.triggerHubSchedule(m[1], {
       fromNode,
       source: "manual",

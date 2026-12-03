@@ -1,6 +1,6 @@
 // 双模式定时任务与看门狗服务（ScheduleService）。
 // 遵循第一性原理「简单、零介入、少概念」：
-// 1. driver = 'hub'（仅机主管理）：由中台按排期主动派发任务，默认防重入（skip）+ 休眠合并补跑一次（fire_once）；
+// 1. driver = 'hub'（机主全权，总管在 ≥30 分钟护栏内可管理）：由中台按排期主动派发分步协作流，固定 per_run + skip + fire_once；
 // 2. driver = 'edge'（外部自管）：Bot 或脚本按自身定时器运行，跑完报一次状态（成功/空转仅记打卡账本不刷屏线程，失败或带附件才归档任务并告警）。
 
 import { randomId } from "../store/db.mjs";
@@ -26,7 +26,7 @@ export const LEADER_MIN_INTERVAL_MIN = 30;
 export const MAX_HUB_SCHEDULE_STEPS = 6;
 
 const HUB_STEP_ALLOWED_KEYS = new Set(["name", "agents", "instruction"]);
-const DEPRECATED_HUB_TEMPLATE_KEYS = new Set([
+export const DEPRECATED_HUB_TEMPLATE_KEYS = new Set([
   "mode",
   "playbook_id",
   "step_agents",
@@ -506,7 +506,7 @@ export class ScheduleService {
 
       const mergedChronological = [...taskRunsNewestFirst, ...tickEntries]
         .filter((x) => x.created_at > 0)
-        .sort((a, b) => (a.completed_at || a.created_at) - (b.completed_at || b.created_at) || a.created_at - b.created_at);
+        .sort((a, b) => a.created_at - b.created_at || (a.completed_at || 0) - (b.completed_at || 0));
 
       const mergedTimeline = mergedChronological.slice(-10);
       const substantiveNewestFirst = [...mergedChronological]
@@ -1875,12 +1875,31 @@ export class ScheduleService {
           SET resolved_at = ?
           WHERE schedule_id = ? AND state IN ('failed', 'rejected', 'canceled') AND resolved_at IS NULL
         `).run(now, String(scheduleId));
-        // 同步收口关联的 paused_error 协作流程，避免消红后列表仍残留异常状态
-        this.store.db.prepare(`
+        // 同步收口关联的 paused_error 协作流程及步骤状态，避免消红后抽屉步骤卡片仍残留红点
+        const pausedRuns = this.store.db
+          .prepare("SELECT id, step_states_json FROM workflow_runs WHERE schedule_id = ? AND status = 'paused_error'")
+          .all(String(scheduleId));
+        const updatePausedRun = this.store.db.prepare(`
           UPDATE workflow_runs
-          SET status = 'canceled', completed_at = COALESCE(completed_at, ?), updated_at = ?
-          WHERE schedule_id = ? AND status = 'paused_error'
-        `).run(now, now, String(scheduleId));
+          SET status = 'canceled', step_states_json = ?, completed_at = COALESCE(completed_at, ?), updated_at = ?
+          WHERE id = ?
+        `);
+        for (const r of pausedRuns) {
+          let nextStepStates = r.step_states_json;
+          try {
+            const parsed = JSON.parse(r.step_states_json || "[]");
+            if (Array.isArray(parsed)) {
+              nextStepStates = JSON.stringify(
+                parsed.map((st) =>
+                  st && st.status === "paused_error"
+                    ? { ...st, status: "canceled", completed_at: st.completed_at || now }
+                    : st
+                )
+              );
+            }
+          } catch {}
+          updatePausedRun.run(nextStepStates, now, now, r.id);
+        }
       } else if (lastTask?.context_id) {
         this.store.db.prepare(`
           UPDATE tasks

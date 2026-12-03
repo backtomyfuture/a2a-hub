@@ -267,13 +267,13 @@ export class WorkflowService {
   }
 
   _formatTasksOutput(tasks, { maxPerTask = 16000 } = {}) {
+    const validTasks = tasks.filter((t) => t && t.state === "completed" && evaluateReceiptQuality(t) !== "empty");
     const parts = [];
-    for (const t of tasks) {
-      if (!t || t.state !== "completed") continue;
+    for (const t of validTasks) {
       const raw = String(t.receipt?.text || t.receipt?.summary || "").trim();
       const body = raw.length > maxPerTask ? `${raw.slice(0, maxPerTask)}\n...(内容较长已节选)` : raw;
       const label = this._agentDisplayName(t.to_agent_id);
-      if (tasks.length <= 1) {
+      if (validTasks.length <= 1) {
         if (body) parts.push(body);
       } else {
         parts.push(`### 来自「${label}」(${t.to_agent_id}) 的结果\n${body || "(无正文)"}`);

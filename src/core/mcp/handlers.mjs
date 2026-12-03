@@ -1,8 +1,9 @@
 // MCP 工具执行 handler：入口鉴权已由声明式注册表覆盖，这里只做业务逻辑与资源级校验。
 
+import { controlKeysIn } from "../config.mjs";
 import { suggestAgentsForPlaybook } from "../playbooks.mjs";
 import { buildDispatchWarnings, buildHubBrief } from "../hub-health.mjs";
-import { HUB_SCHEDULE_OWNER } from "../schedules.mjs";
+import { DEPRECATED_HUB_TEMPLATE_KEYS, HUB_SCHEDULE_OWNER } from "../schedules.mjs";
 import { TERMINAL_STATES } from "../task-service.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../thinking.mjs";
 import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "../../server/auth.mjs";
@@ -1173,6 +1174,27 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     } else {
       isHubFlow = false;
       targetAgentId = rawAgentId;
+    }
+
+    const { task_template: _skipTplForTopCheck, ...topArgs } = args && typeof args === "object" ? args : {};
+    const forbiddenTop = controlKeysIn(topArgs);
+    if (forbiddenTop.length) {
+      throw makeToolError(
+        `定时任务参数严禁包含执行控制字段: ${forbiddenTop.join(", ")}`,
+        "exec_control_key_forbidden",
+        400
+      );
+    }
+    if (requestedDriver !== "edge") {
+      for (const k of Object.keys(topArgs)) {
+        if (DEPRECATED_HUB_TEMPLATE_KEYS.has(k) && topArgs[k] !== undefined) {
+          throw makeToolError(
+            k === "mode" ? "中台定时已统一为分步协作流，不再支持 mode 字段" : `中台定时已废除字段 ${k}，请直接使用 steps 配置步骤`,
+            k === "mode" ? "invalid_mode" : "deprecated_template_field",
+            400
+          );
+        }
+      }
     }
 
     const existingRecord = existingExact || (isHubFlow ? existingHub : null);

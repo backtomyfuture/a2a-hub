@@ -3151,7 +3151,7 @@ test("Web Console Hub 定时统一分步工作流编辑器、抽屉本轮过程�
       ],
     },
     tasks: [
-      { id: "t_wf_1", step_key: "step_1", to_agent_id: "mac--codex", state: "completed", result_summary: "完成分析", completed_at: Date.now() },
+      { id: "t_wf_1", step_index: 0, step_key: "step_1", to_agent_id: "mac--codex", state: "completed", receipt: { summary: "完成分析" }, completed_at: Date.now() },
     ],
   };
   api.getWorkflow = async () => runDetail;
@@ -3192,6 +3192,7 @@ test("Web Console Hub 定时统一分步工作流编辑器、抽屉本轮过程�
     renderScheduleDrawer(runDrawerEl, async () => {});
     await new Promise((r) => setTimeout(r, 10));
     assert.ok(runDrawerEl._runPanel.innerHTML.includes("并发分析") && runDrawerEl._runPanel.innerHTML.includes("确认通过，进入下一步"));
+    assert.ok(runDrawerEl._runPanel.innerHTML.includes("完成分析"), "步骤内任务卡片应按 step_index 渲染回执摘要");
     assert.ok(runDrawerEl._runPanel.innerHTML.includes("退回修改"));
 
     // 列表视图展示步骤徽章与收尾链

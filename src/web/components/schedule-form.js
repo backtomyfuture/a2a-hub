@@ -439,7 +439,7 @@ export function renderHubAdvancedDetails(draft, { isCreate = false } = {}) {
         </label>
         <label class="field">
           <span>超时时间（秒，留空用默认）</span>
-          <input type="number" name="timeout_sec" data-sch-adv="timeoutSec" min="10" max="86400" value="${escapeHtml(draft.timeoutSec)}" placeholder="默认 600" />
+          <input type="number" name="timeout_sec" data-sch-adv="timeoutSec" min="10" max="3600" value="${escapeHtml(draft.timeoutSec)}" placeholder="默认 600" />
         </label>
       </div>
     </details>

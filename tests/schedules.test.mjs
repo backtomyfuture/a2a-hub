@@ -2489,7 +2489,7 @@ test("Issue #87 Hub 定时统一分步工作流：单步简写、1+1收尾、静
     assert.equal(alerts.filter((a) => a.event?.type === "workflow.paused_error").length, 1);
     assert.equal(alerts.filter((a) => a.event?.type === "task.failed").length, 0, "协作流任务失败不得重复推送 task.failed");
 
-    // 旧轮重试完成后不得覆盖新轮头部结果
+    // 旧轮重试完成后不得覆盖新轮头部结果，且 listWithStatus 排序不被较晚的 completed_at 劫持
     const newerTrig = rt.schedules.triggerNow("__hub__", "single-alert-dedupe", { now: baseNow + 10_000 });
     rt.taskService.claimTaskById(newerTrig.tasks[0].id, { claimant: "w1" });
     rt.taskService.complete(newerTrig.tasks[0].id, { actorId: "w1", summary: "新轮成功", text: "ok" });
@@ -2498,6 +2498,61 @@ test("Issue #87 Hub 定时统一分步工作流：单步简写、1+1收尾、静
     rt.taskService.claimTaskById(oldRetried.tasks[0].id, { claimant: "w1" });
     rt.taskService.fail(oldRetried.tasks[0].id, { actorId: "w1", error: "旧轮再次失败", retryable: false });
     assert.equal(rt.store.getSchedule("__hub__", "single-alert-dedupe").last_outcome, "completed", "旧轮重试失败不得覆盖新轮 completed");
+    const dedupeStatus = rt.schedules.listWithStatus().find((s) => s.id === "single-alert-dedupe");
+    assert.equal(dedupeStatus.last_run?.run_id, newerTrig.workflow_run.id, "旧轮延迟收口不得抢占 listWithStatus 最新轮次");
+    assert.equal(dedupeStatus.health, "healthy");
+
+    // 9) PR #89 复审加固回归：
+    // 9a. acknowledge() 同步清理 paused_error 的 step_states_json 为 canceled
+    rt.schedules.ackHubSchedule("single-alert-dedupe", { now: baseNow + 15_000 });
+    const ackedOldRun = rt.store.getWorkflowRun(dedupeTrig.workflow_run.id);
+    assert.equal(ackedOldRun.status, "canceled");
+    assert.equal(ackedOldRun.step_states[0]?.status, "canceled", "acknowledge 后 paused_error 步骤状态应同步改为 canceled");
+
+    // 9b. MCP a2a_create_schedule 顶层传旧字段/EXEC_CONTROL_KEYS 直接 400 拒绝
+    for (const [label, badArgs] of [
+      ["顶层 mode", { name: "非法旧字段", every: "1h", mode: "direct", to: ["w1"] }],
+      ["顶层 playbook_id", { name: "非法旧模板", every: "1h", playbook_id: "research-synth", to: ["w1"] }],
+      ["顶层 command", { name: "非法控制字段", every: "1h", command: "rm -rf /", to: ["w1"] }],
+    ]) {
+      const badMcpRes = await fetch(`${baseUrl}/api/v1/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${leader.token}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 88,
+          method: "tools/call",
+          params: { name: "a2a_create_schedule", arguments: badArgs },
+        }),
+      });
+      assert.equal(badMcpRes.status, 200);
+      const badMcpBody = await badMcpRes.json();
+      assert.equal(badMcpBody.result.isError, true, `MCP a2a_create_schedule ${label} 必须拒绝`);
+    }
+
+    // 9c. Controller 经 REST 手动触发保留自身 from_node 且可取消自己触发的 run
+    const ctlTrigRes = await fetch(`${baseUrl}/api/v1/schedules/single-alert-dedupe/trigger`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${ctl.token}` },
+      body: JSON.stringify({}),
+    });
+    assert.equal(ctlTrigRes.status, 200);
+    const ctlTrigBody = await ctlTrigRes.json();
+    assert.equal(ctlTrigBody.workflow_run.from_node, ctl.controller.id, "Controller 经 REST 手动触发不得被错记为 owner");
+    const ctlCancelRes = await fetch(`${baseUrl}/api/v1/workflows/runs/${ctlTrigBody.workflow_run.id}/cancel`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${ctl.token}` },
+      body: JSON.stringify({}),
+    });
+    assert.equal(ctlCancelRes.status, 200, "Controller 应能取消自己手动触发的定时协作流");
+
+    // 9d. 并行步跳过空回执时，_formatTasksOutput 过滤空回执不向下游注入 (无正文)
+    const fmtOut = rt.workflowService._formatTasksOutput([
+      { state: "completed", to_agent_id: "w1", receipt: { summary: "有效结论", text: "详细结果A" } },
+      { state: "completed", to_agent_id: "w2", receipt: { summary: "", text: "" } },
+    ]);
+    assert.equal(fmtOut, "详细结果A");
+    assert.ok(!fmtOut.includes("(无正文)"));
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
