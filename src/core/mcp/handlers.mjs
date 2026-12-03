@@ -1,8 +1,9 @@
 // MCP 工具执行 handler：入口鉴权已由声明式注册表覆盖，这里只做业务逻辑与资源级校验。
 
+import { controlKeysIn } from "../config.mjs";
 import { suggestAgentsForPlaybook } from "../playbooks.mjs";
 import { buildDispatchWarnings, buildHubBrief } from "../hub-health.mjs";
-import { HUB_SCHEDULE_OWNER } from "../schedules.mjs";
+import { DEPRECATED_HUB_TEMPLATE_KEYS, HUB_SCHEDULE_OWNER } from "../schedules.mjs";
 import { TERMINAL_STATES } from "../task-service.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../thinking.mjs";
 import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "../../server/auth.mjs";
@@ -59,9 +60,6 @@ const SCHEDULE_WRITE_KEYS = [
   "summary",
   "task_template",
   "context_mode",
-  "pinned_context_id",
-  "overlap_policy",
-  "misfire_policy",
   "triggerable",
   "enabled",
 ];
@@ -520,12 +518,15 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     }
     const run = runId ? store.getWorkflowRun(runId) : store.getLatestWorkflowRunByContext(ctxId);
     if (!run) throw makeToolError("协作流程不存在", "not_found", 404);
-    if ((ctx.actorKind === "agent" || ctx.actorKind === "controller") && run.from_node !== ctx.agentId) {
+    const isLeaderOrController =
+      ctx.actorKind === "controller" || (ctx.actorKind === "agent" && ctx.role === "leader");
+    const canReadScheduleRun = Boolean(run.schedule_id && isLeaderOrController);
+    if ((ctx.actorKind === "agent" || ctx.actorKind === "controller") && run.from_node !== ctx.agentId && !canReadScheduleRun) {
       throw makeToolError("无权查看其他发起方的协作流程", "forbidden", 403);
     }
     const tasks = store
       .listTasks({ run_id: run.id, order: "asc", limit: 200 })
-      .filter((t) => actorCanSeeTask(ctx.rawActor, t, store));
+      .filter((t) => actorCanReadTask(ctx.rawActor, t, store));
     return {
       ok: true,
       run,
@@ -1129,14 +1130,10 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const existingEdge = !existingExact && rawScheduleId ? ctx.schedules._findEdgeSchedule(rawScheduleId) : null;
 
     const hasHubTopFields =
-      args.mode !== undefined ||
+      args.steps !== undefined ||
       args.to !== undefined ||
       args.summarize_by !== undefined ||
       args.summarize_prompt !== undefined ||
-      args.playbook_id !== undefined ||
-      args.step_agents !== undefined ||
-      args.skip_steps !== undefined ||
-      args.skip_confirm !== undefined ||
       args.goal_text !== undefined;
 
     let isHubFlow = false;
@@ -1179,6 +1176,27 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       targetAgentId = rawAgentId;
     }
 
+    const { task_template: _skipTplForTopCheck, ...topArgs } = args && typeof args === "object" ? args : {};
+    const forbiddenTop = controlKeysIn(topArgs);
+    if (forbiddenTop.length) {
+      throw makeToolError(
+        `定时任务参数严禁包含执行控制字段: ${forbiddenTop.join(", ")}`,
+        "exec_control_key_forbidden",
+        400
+      );
+    }
+    if (requestedDriver !== "edge") {
+      for (const k of Object.keys(topArgs)) {
+        if (DEPRECATED_HUB_TEMPLATE_KEYS.has(k) && topArgs[k] !== undefined) {
+          throw makeToolError(
+            k === "mode" ? "中台定时已统一为分步协作流，不再支持 mode 字段" : `中台定时已废除字段 ${k}，请直接使用 steps 配置步骤`,
+            k === "mode" ? "invalid_mode" : "deprecated_template_field",
+            400
+          );
+        }
+      }
+    }
+
     const existingRecord = existingExact || (isHubFlow ? existingHub : null);
     const body = scheduleWriteBody(args);
     if (isHubFlow) body.driver = "hub";
@@ -1210,28 +1228,17 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
             : existingRecord?.task_template && typeof existingRecord.task_template === "object"
               ? { ...existingRecord.task_template }
               : {};
-        if (args.mode !== undefined) baseTpl.mode = args.mode;
-        if (args.to !== undefined) baseTpl.to = normalizeTo(args.to);
+        if (args.steps !== undefined) {
+          baseTpl.steps = args.steps;
+          delete baseTpl.to;
+        } else if (args.to !== undefined) {
+          baseTpl.to = normalizeTo(args.to);
+          delete baseTpl.steps;
+        }
         if (args.summarize_by !== undefined) baseTpl.summarize_by = String(args.summarize_by || "").trim();
         if (args.summarize_prompt !== undefined) baseTpl.summarize_prompt = String(args.summarize_prompt || "").trim();
-        if (args.playbook_id !== undefined) baseTpl.playbook_id = String(args.playbook_id || "").trim();
-        if (args.step_agents !== undefined) baseTpl.step_agents = args.step_agents;
-        if (args.skip_steps !== undefined) baseTpl.skip_steps = args.skip_steps;
-        if (args.skip_confirm !== undefined) baseTpl.skip_confirm = Boolean(args.skip_confirm);
         if (hasInputText) baseTpl.input_text = rawGoal;
 
-        if (isHubFlow) {
-          if (args.mode === undefined) {
-            if (args.playbook_id) baseTpl.mode = "playbook";
-            else if (args.summarize_by) baseTpl.mode = "fanout_summarize";
-            else if (!existingRecord && baseTpl.mode === undefined) {
-              baseTpl.mode = baseTpl.playbook_id ? "playbook" : baseTpl.summarize_by ? "fanout_summarize" : "direct";
-            }
-          }
-          if (!existingRecord && baseTpl.skip_confirm === undefined) {
-            baseTpl.skip_confirm = true;
-          }
-        }
         body.task_template = baseTpl;
       }
     }

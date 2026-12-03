@@ -78,7 +78,12 @@ Content-Type: application/json
 
 ## 7. 管理中台定时任务（4 个标准 MCP 工具 + REST）
 - **查看全网定时**：`GET /api/v1/schedules` 或 `GET /api/v1/agents/<agent_id>/schedules`（MCP：`a2a_list_schedules`，支持 `agent_id`、`driver` 与 `only_abnormal` 过滤），只读查看全网 `hub` 与 `edge` 定时健康状态与排期，不刷新在线心跳、不写水位。
-- **新建或修改（含暂停/恢复）**：`POST /api/v1/schedules` / `PUT /api/v1/schedules/<id>`（MCP：`a2a_create_schedule` upsert；省略 `agent_id` 时默认归属 `__hub__`）。支持单人直派（`direct`）、多人并行+汇总（`fanout_summarize`，传 `summarize_by` / `summarize_prompt`）与场景模板（`playbook`，传 `playbook_id` / `step_agents` / `skip_steps` / `skip_confirm`），以及 `cron_expr` / `every` / `run_now`；暂停请传 `enabled: false`，恢复传 `enabled: true`。
+- **新建或修改（含暂停/恢复）**：`POST /api/v1/schedules` / `PUT /api/v1/schedules/<id>`（MCP：`a2a_create_schedule` upsert；省略 `agent_id` 时默认归属 `__hub__`）。中台定时统一为中台可见的**分步协作流**：通过 `steps`（1~6 个自定义执行步骤，每步仅含 `name` / `agents` / `instruction`；单步也支持简写 `to`，落库自动规范化为 1 步 `steps`）+ 可选收尾汇总（`summarize_by` / `summarize_prompt`）配置，以及 `cron_expr` / `every` / `run_now`；暂停请传 `enabled: false`，恢复传 `enabled: true`。
+- **编排准则（创建中台定时必读）**：
+  1. 先拆步骤，每一步交给最合适的 Agent；需要汇总或通知时再指定收尾人（`summarize_by`，可以是自己、其他 Agent 或不设）。
+  2. 不要把整件事直接派给自己当黑盒。
+  3. 想让中台看得更细，就拆更多步（最多 6 步 + 可选收尾），而不是在自己那一步里偷偷派单。
+  4. 中台定时触发的任务不会出现在 Leader 的更新拉取（`a2a_check_updates`）里；想巡检静默定时的结果，调用 `a2a_list_schedules`、`a2a_get_workflow` 或 `a2a_hub_status`。
 - **删除与立即运行**：`DELETE /api/v1/schedules/<id>`（MCP：`a2a_delete_schedule`）与 `POST /api/v1/schedules/<id>/trigger`（MCP：`a2a_run_schedule_now`）。总管对中台定时的新建、修改、暂停、恢复与删除会实时推送通知告知机主，触发任务的 `from_node` 记为真实操作者。
 - **≥ 30 分钟防刷护栏**：为防止高频误触发耗尽额度，总管新建、修改排期或恢复启用中台定时时，最小相邻触发间隔必须不少于 **30 分钟**（含跨午夜与多时段 Cron 表达式相邻间隔校验，如 `*/5 * * * *`、`0,15,30,45 * * * *` 均会被 `400 leader_interval_too_short` 拒绝）；更高频定时请提醒机主在控制台设置。修改高频定时的名称或暂停（未改排期且未从暂停恢复）不受拦截。
 - **Edge 自管定时只读铁律**：`driver = "edge"` 的外部自管定时仅能由对应 Agent 自行维护并上报打卡，**总管与中台不可直接修改、暂停、触发、消红或删除他人 Edge 定时**（调用会返回 `403 edge_self_managed`）。如需调整某 Agent 的自管定时，请调用 `a2a_dispatch_task`（或 `POST /api/v1/tasks`）派发任务给该 Agent，让它自行修改并重新上报。

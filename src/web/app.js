@@ -3,7 +3,7 @@ import { renderAddModal, resetAddModalState } from "./components/add-modal.js";
 import { renderAddWorkerModal } from "./components/add-worker-modal.js";
 import { refreshAgentDrawerStatus, renderAgentDrawer } from "./components/agent-drawer.js";
 import { renderDispatchModal, resetDispatchModalState } from "./components/dispatch-modal.js";
-import { refreshScheduleDrawerStatus, renderScheduleDrawer } from "./components/schedule-drawer.js";
+import { clearScheduleDrawerCache, refreshScheduleDrawerStatus, renderScheduleDrawer } from "./components/schedule-drawer.js";
 import { renderScheduleModal, resetScheduleModalState } from "./components/schedule-modal.js";
 import { renderSettingsDrawer, resetSettingsCache } from "./components/settings-drawer.js";
 import { setState, store, subscribe } from "./state.js";
@@ -102,22 +102,32 @@ function renderAll() {
   const nextDrawerKey = store.showSettingsDrawer
     ? "settings"
     : store.selectedScheduleKey
-      ? `schedule:${store.selectedScheduleKey}:${store.scheduleDrawerTab || "edit"}`
+      ? `schedule:${store.selectedScheduleKey}:${store.scheduleDrawerTab || "run"}`
       : store.selectedAgentId
         ? `agent:${store.selectedAgentId}`
         : "";
   if (!nextDrawerKey) {
     if (lastRenderedDrawerKey === "settings") resetSettingsCache();
+    if (lastRenderedDrawerKey.startsWith("schedule:")) clearScheduleDrawerCache();
     lastRenderedDrawerKey = "";
     drawerRoot.innerHTML = "";
   } else if (nextDrawerKey !== lastRenderedDrawerKey) {
     if (lastRenderedDrawerKey === "settings") resetSettingsCache();
+    if (lastRenderedDrawerKey.startsWith("schedule:")) {
+      const prevSchKey = lastRenderedDrawerKey.split(":").slice(1, -1).join(":");
+      const nextSchKey = nextDrawerKey.startsWith("schedule:")
+        ? nextDrawerKey.split(":").slice(1, -1).join(":")
+        : "";
+      if (prevSchKey && prevSchKey !== nextSchKey) {
+        clearScheduleDrawerCache();
+      }
+    }
     lastRenderedDrawerKey = nextDrawerKey;
     if (store.showSettingsDrawer) renderSettingsDrawer(drawerRoot, refreshState);
     else if (store.selectedScheduleKey) renderScheduleDrawer(drawerRoot, refreshState);
     else renderAgentDrawer(drawerRoot, refreshState);
   } else if (store.selectedScheduleKey && !store.showSettingsDrawer) {
-    refreshScheduleDrawerStatus(drawerRoot);
+    refreshScheduleDrawerStatus(drawerRoot, refreshState);
   } else if (store.selectedAgentId && !store.showSettingsDrawer) {
     refreshAgentDrawerStatus(drawerRoot);
   }

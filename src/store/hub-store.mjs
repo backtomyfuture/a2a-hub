@@ -1791,15 +1791,22 @@ export class HubStore {
         .all(sid);
       const matches = hubRows.filter((r) => {
         const tpl = parseJson(r.task_template_json, {});
-        const toRaw = tpl?.to;
-        const list = (Array.isArray(toRaw) ? toRaw : toRaw ? [toRaw] : []).map((x) => String(x || "").trim());
-        if (tpl?.summarize_by) list.push(String(tpl.summarize_by).trim());
-        if (tpl?.step_agents && typeof tpl.step_agents === "object") {
-          for (const v of Object.values(tpl.step_agents)) {
-            if (Array.isArray(v)) v.forEach((x) => list.push(String(x || "").trim()));
-            else if (v) list.push(String(v).trim());
+        const list = [];
+        if (Array.isArray(tpl?.steps)) {
+          for (const st of tpl.steps) {
+            const arr = Array.isArray(st?.agents) ? st.agents : st?.agents ? [st.agents] : [];
+            for (const x of arr) {
+              const clean = String(x || "").trim();
+              if (clean) list.push(clean);
+            }
           }
         }
+        const toRaw = tpl?.to;
+        for (const x of Array.isArray(toRaw) ? toRaw : toRaw ? [toRaw] : []) {
+          const clean = String(x || "").trim();
+          if (clean) list.push(clean);
+        }
+        if (tpl?.summarize_by) list.push(String(tpl.summarize_by).trim());
         return list.includes(targetAid);
       });
       if (matches.length === 1) {
@@ -2019,12 +2026,12 @@ export class HubStore {
       const placeholders = ids.map(() => "?").join(",");
       const rows = this.db.prepare(`
         SELECT * FROM (
-          SELECT *, ROW_NUMBER() OVER (PARTITION BY schedule_id ORDER BY created_at DESC, id DESC) AS rn
+          SELECT *, ROW_NUMBER() OVER (PARTITION BY schedule_id ORDER BY created_at DESC, rowid DESC) AS rn
           FROM workflow_runs
           WHERE schedule_id IN (${placeholders})
         )
         WHERE rn <= ?
-        ORDER BY created_at DESC, id DESC
+        ORDER BY created_at DESC, rn ASC
       `).all(...ids, safePer);
       return rows.map((r) => serializeWorkflowRun(r));
     }

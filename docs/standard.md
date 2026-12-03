@@ -67,7 +67,7 @@
   - `POST /api/v1/tasks/claim`（`controller` 不可认领工人任务）
   - `POST /api/v1/tasks/:id/relay`（将已完成任务结果与经校验的附件直接接力交给下一位或多位 Agent，`owner`、有权限的 `leader` 或 `controller`）
   - `GET /api/v1/playbooks`、`POST|PUT|DELETE /api/v1/playbooks/*`（内置/自定义场景协作模板，`GET` 限 `owner`/`leader`，写删重置限 `owner`）
-  - `GET|POST /api/v1/workflows/runs`、`GET /api/v1/workflows/runs/:id`、`POST /api/v1/workflows/runs/:id/{confirm,send-back,retry,skip,cancel}`（多步协作流；其中 `confirm`/`send-back`/`retry`/`skip` **严格限 `owner`**，`cancel` 限 `owner` 或发起方 `leader` / `controller`；`leader` / `controller` 只能读、取消自己发起的流程，也不能把新流程挂到他人 `context_id`）
+  - `GET|POST /api/v1/workflows/runs`、`GET /api/v1/workflows/runs/:id`、`POST /api/v1/workflows/runs/:id/{confirm,send-back,retry,skip,cancel}`（多步协作流；其中 `confirm`/`send-back`/`retry`/`skip` **严格限 `owner`**，`cancel` 限 `owner` 或发起方 `leader` / `controller`；`leader` / `controller` 可只读自己发起的流程及中台定时触发的流程，不能越权写入，也不能把新流程挂到他人 `context_id`）
   - `POST /api/v1/tasks/claim`（Device 跨启用 Worker 批量认领下一条）
   - `POST /api/v1/tasks/resolve-all`（严格限 `owner`，支持可选 `context_id` / `since_ms` 精确范围，批量将未处理的失败/已拒绝任务标为已处理以消红）
   - `POST /api/v1/tasks/:id/{claim,heartbeat,complete,fail,ask,auth,reply,cancel}`
@@ -81,5 +81,5 @@
 ## 4. 定时任务双模式规范（`hub` / `edge`）
 
 - **默认时区**：未显式指定 `timezone` 时统一使用 Hub 配置的 `AH_TIMEZONE`（默认固定为 `Asia/Shanghai`），不读取运行宿主机系统时区，确保云端容器（UTC）与控制台展示一致。
-- **中台派发（`driver = 'hub'`）**：仅 `owner` 可增改删停。由 Hub 内置 5 段 Cron / 间隔引擎到期主动调用 `dispatchTasks` 派发标准任务；默认启用 `overlap_policy = 'skip'`（上轮单点或扇出子任务未终结时跳过重入）与 `misfire_policy = 'fire_once'`（休眠或重启跨越多个周期后合并补跑一次）。
+- **中台派发（`driver = 'hub'`）**：`owner` 全权，总管 Agent / 控制端可在 ≥ 30 分钟最小间隔护栏内管理（并向机主推送审计通知）。中台定时统一为分步白盒协作流：1~6 个自定义执行步骤 `steps`（每步含 `name` / `agents` / `instruction`；兼容单步简写 `to` 落库为 1 步）+ 可选 1 个收尾 Agent（`summarize_by` / `summarize_prompt`）。由 Hub 内置 5 段 Cron / 间隔引擎到期统一调用 `WorkflowService.startRun`，固定采用「每次新建独立记录（`per_run`）+ 上轮未完跳过重入（`skip`）+ 休眠合并补跑一次（`fire_once`）」。
 - **外部自管（`driver = 'edge'`）**：由外部 Agent 或脚本自身定时器驱动，跑完单步调用 `runs` 报备（首次上报自动建档且 `triggerable = false`）。结果判定遵循三条确定性规则：非空 `error`（或 `outcome='failed'`）计失败，`noop: true`（或 `outcome='noop'`）计空转，其余均计成功（`completed`）。预期完成窗口按 `next_run_at + last_duration_ms + grace_sec` 计算（未设 `grace_sec` 时取周期的 50%，下限 30 秒、上限 7200 秒），超时未报且本轮未告警时推送一次 `schedule.missed` 告警。

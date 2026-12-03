@@ -1311,18 +1311,20 @@ test("MCP Server: Leader 端到端管理定时任务（4 标准工具原地升�
     assert.equal(fanoutCreated.result.structuredContent.schedule.agent_id, "__hub__");
     assert.equal(fanoutCreated.result.structuredContent.schedule.created_by, "muse");
 
-    // 4) Leader 创建基于 playbook_id 的定时
+    // 4) Leader 创建基于 steps 的多步定时（替代旧 playbook 绑定模式）
     const pbCreated = await callMcp(muse, 12, "a2a_create_schedule", {
       schedule_id: "mcp-playbook-job",
-      name: "MCP 模板巡检",
+      name: "MCP 分步巡检",
       cron_expr: "0 9 * * *",
-      mode: "playbook",
-      playbook_id: "research-synth",
-      step_agents: { gather: ["alpha", "beta"], synthesize: ["muse"] },
+      steps: [
+        { name: "多方并行调研", agents: ["alpha", "beta"], instruction: "各自调研" },
+        { name: "综合汇总", agents: ["muse"], instruction: "汇总输出" },
+      ],
       goal_text: "每日竞品研报",
     });
     assert.equal(pbCreated.result.isError, false, JSON.stringify(pbCreated.result?.structuredContent));
-    assert.equal(pbCreated.result.structuredContent.schedule.task_template.playbook_id, "research-synth");
+    assert.equal(pbCreated.result.structuredContent.schedule.steps_count, 2);
+    assert.equal(pbCreated.result.structuredContent.schedule.task_template.steps.length, 2);
 
     // 5) 写入一条 Edge 自管定时，验证 a2a_list_schedules 不写水位、不更新 last_seen_at，且 Leader 不可通过 MCP 修改/触发/删除 Edge 定时
     await alpha.post("/api/v1/schedules/alpha-edge-job/runs", {

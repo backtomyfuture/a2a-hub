@@ -174,7 +174,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 | `a2a_inspect` | 总管 / 控制端 / 机主 | 一次调用完成高频只读巡检（`overview` / `task` / `context`），不写水位 |
 | `a2a_reply_task` | 总管 / 控制端 / 机主 | 回复 `input-required` 或取消未结束任务；只能操作自己发起的任务 |
 | `a2a_list_schedules` | 总管 / 控制端 / 机主 | 只读查看全网定时任务清单（含 `hub` 与 `edge`），支持按 `agent_id` / `driver` / `only_abnormal` 过滤，不刷新心跳与水位 |
-| `a2a_create_schedule` | 总管 / 控制端 / 机主 | 新建或更新定时（支持 `direct` / `fanout_summarize` / `playbook` 与 `enabled: false/true` 启停；总管操作 Hub 周期 ≥ 30 分钟，不可改他人 `edge`） |
+| `a2a_create_schedule` | 总管 / 控制端 / 机主 | 新建或更新定时（中台定时统一为 1~6 步 `steps` + 可选 `summarize_by` 收尾，兼容单步简写 `to` 与 `enabled: false/true` 启停；总管操作 Hub 周期 ≥ 30 分钟，不可改他人 `edge`） |
 | `a2a_delete_schedule` | 总管 / 控制端 / 机主 | 删除定时条目（总管可删 Hub 定时并通知机主，不可删他人 `edge`；暂停请走 `enabled: false`） |
 | `a2a_run_schedule_now` | 总管 / 控制端 / 机主 | 立即触发一次定时任务（总管可触发全部 Hub 定时，不可触发他人 `edge`） |
 | `a2a_poll_inbox` | 常驻总管 / 执行员 / 机主 | 检查待办收件箱，支持长轮询等待新任务与 `auto_claim` |

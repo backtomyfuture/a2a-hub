@@ -13,6 +13,8 @@ import {
   formatInterval,
   showToast,
   stateLabel,
+  workflowStatusLabel,
+  workflowStatusTone,
 } from "../utils.js";
 import { resetDispatchModalState } from "./dispatch-modal.js";
 import {
@@ -22,18 +24,51 @@ import {
   createHubFormDraft,
   EDGE_EVERY_PRESETS,
   renderHubAdvancedDetails,
-  renderHubCollabPicker,
+  renderHubStepsEditor,
+  renderHubSummarizeSection,
   renderHumanTimePicker,
 } from "./schedule-form.js";
+import { bindWorkflowActionEvents, renderWorkflowActionControls } from "./workflow-actions.js";
+
+// 按 schedule.id 缓存编辑草稿（切换标签不丢输入）；按 run_id 缓存本轮详情（防闪屏）
+const hubEditDraftCache = new Map();
+const wfDetailCache = new Map();
+let runFetchSeq = 0;
+
+export function clearScheduleEditDraft(scheduleId = null) {
+  if (scheduleId) hubEditDraftCache.delete(String(scheduleId));
+  else hubEditDraftCache.clear();
+}
+
+export function clearScheduleDrawerCache() {
+  hubEditDraftCache.clear();
+  wfDetailCache.clear();
+}
+
+export function getScheduleEditDraftSnapshot(scheduleId) {
+  return hubEditDraftCache.get(String(scheduleId || "")) || null;
+}
 
 function findSelectedSchedule() {
   const key = store.selectedScheduleKey;
   if (!key) return null;
   const idx = key.indexOf(":::");
   if (idx === -1) return null;
-  const aid = key.slice(0, idx);
-  const sid = key.slice(idx + 3);
-  return (store.state?.schedules || []).find((s) => s.agent_id === aid && s.id === sid) || null;
+  return (store.state?.schedules || []).find((s) => s.agent_id === key.slice(0, idx) && s.id === key.slice(idx + 3)) || null;
+}
+
+function resolveDrawerActiveTab(sch) {
+  const cur = store.scheduleDrawerTab;
+  if (sch?.driver === "hub") return ["run", "edit", "history"].includes(cur) ? cur : "run";
+  return ["edit", "history", "checkin"].includes(cur) ? cur : "edit";
+}
+
+function findLatestRunId(sch) {
+  const runs = Array.isArray(sch?.recent_runs) ? sch.recent_runs : [];
+  for (let i = runs.length - 1; i >= 0; i--) {
+    if (runs[i]?.run_id) return String(runs[i].run_id);
+  }
+  return sch?.last_run?.run_id ? String(sch.last_run.run_id) : null;
 }
 
 function healthInfo(sch) {
@@ -62,11 +97,150 @@ function runDotClass(state) {
   return "is-idle";
 }
 
+function stepStatusInfo(status) {
+  if (status === "completed") return { dot: "is-ok", text: "已完成" };
+  if (status === "running") return { dot: "is-run", text: "执行中" };
+  if (status === "waiting_confirm") return { dot: "is-warn", text: "待你确认" };
+  if (status === "paused_error") return { dot: "is-fail", text: "出错暂停" };
+  if (status === "canceled") return { dot: "is-fail", text: "已终止" };
+  return { dot: "is-idle", text: "待触发" };
+}
+
+function renderAgentTags(agentIds, agentMap) {
+  return `<div class="row" style="gap:6px;flex-wrap:wrap;margin-top:6px">${(agentIds || [])
+    .map((id) => {
+      const ag = agentMap.get(id);
+      return `<span class="tag-subtle row" style="gap:4px">${agentAvatar(ag || { id }, { size: "xs" })}<span>${escapeHtml(ag ? agentDisplayName(ag, id) : id)}</span></span>`;
+    })
+    .join("")}</div>`;
+}
+
+// 统一渲染「本轮过程」（未跑过时展示步骤预览+试跑按钮，有 run 时叠加各步实时状态、产出与就地操作栏）
+function renderRunTabHtml(sch, wfDetail, agentMap) {
+  const latestRunId = findLatestRunId(sch);
+  if (latestRunId && (!wfDetail || !wfDetail.run)) {
+    return `<div class="muted" style="padding:16px">正在加载本轮协作过程...</div>`;
+  }
+
+  const run = wfDetail?.run || null;
+  const tasks = Array.isArray(wfDetail?.tasks) ? wfDetail.tasks : [];
+  const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
+  const hasCanonicalSteps = Array.isArray(tpl.steps) && tpl.steps.length > 0;
+  const legacyTo = !hasCanonicalSteps && tpl.to ? (Array.isArray(tpl.to) ? tpl.to : [tpl.to]).map(String).filter(Boolean) : [];
+  const steps = run
+    ? (Array.isArray(run.steps) ? run.steps : [])
+    : [
+        ...(hasCanonicalSteps
+          ? tpl.steps.map((st, idx, arr) => ({
+              key: `step-${idx + 1}`,
+              name: st.name || (arr.length === 1 ? "执行任务" : `第 ${idx + 1} 步`),
+              agents: Array.isArray(st.agents) ? st.agents : [],
+              instruction: String(st.instruction || "").trim(),
+            }))
+          : legacyTo.length
+            ? [{ key: "step-1", name: legacyTo.length > 1 ? "多方并行执行" : "执行任务", agents: legacyTo, instruction: "" }]
+            : []),
+        ...(sch.summarize_by || tpl.summarize_by
+          ? [{ key: "summarize", name: "收尾汇总", agents: [sch.summarize_by || tpl.summarize_by], instruction: String(tpl.summarize_prompt || "").trim() }]
+          : []),
+      ];
+  const stepStates = Array.isArray(run?.step_states) ? run.step_states : [];
+
+  const headerHtml = run
+    ? `<div class="row-between" style="gap:8px;flex-wrap:wrap">
+        <div class="row" style="gap:8px;flex-wrap:wrap;min-width:0">
+          <span class="pill ${workflowStatusTone(run.status)}">${escapeHtml(workflowStatusLabel(run.status))}</span>
+          <strong style="font-size:13px" class="truncate">${escapeHtml(run.title || "本轮执行")}</strong>
+        </div>
+        <div class="row" style="gap:6px">
+          ${run.status === "running" ? `<button type="button" class="btn btn-danger btn-sm" data-sch-wf-running-cancel="${escapeHtml(run.id)}">终止本轮</button>` : ""}
+          ${run.context_id ? `<button type="button" class="btn btn-ghost btn-sm" data-sch-jump-thread="${escapeHtml(run.context_id)}">完整记录 ${uiIcon("arrow-right", 12)}</button>` : ""}
+        </div>
+      </div>`
+    : `<div class="card stack-sm" style="padding:12px;background:var(--bg)">
+        <div class="row-between" style="gap:8px;flex-wrap:wrap">
+          <strong style="font-size:13px">${hasCanonicalSteps ? "尚未运行过 · 当前编排预览" : "旧版格式 · 需重新保存后继续运行"}</strong>
+          ${hasCanonicalSteps ? `<button type="button" class="btn btn-primary btn-sm" id="sch-run-preview-trigger">${uiIcon("play", 12)} 立即试跑</button>` : ""}
+        </div>
+        ${tpl.input_text || sch.summary ? `<div class="muted" style="font-size:12px">${escapeHtml(tpl.input_text || sch.summary)}</div>` : ""}
+      </div>`;
+
+  const timelineHtml = `
+    <div class="sch-run-timeline">
+      ${steps
+        .map((st, idx) => {
+          const ss = stepStates[idx] || {};
+          const stInfo = stepStatusInfo(run ? (ss.status || "pending") : "pending");
+          const stepTasks = run ? tasks.filter((t) => Number(t.step_index) === idx) : [];
+          const durationMs = ss.completed_at && ss.started_at ? Math.max(0, Number(ss.completed_at) - Number(ss.started_at)) : null;
+
+          const bodyHtml = stepTasks.length
+            ? `<div class="stack-sm" style="margin-top:8px">
+                ${stepTasks
+                  .map((t) => {
+                    const ag = agentMap.get(t.to_agent_id);
+                    const emptyRec =
+                      t.state === "completed" &&
+                      (t.receipt_quality === "empty" ||
+                        (!t.receipt_quality && !String(t.receipt?.summary || t.receipt?.text || "").trim() && !(t.receipt?.attachments?.length || t.receipt?.deliverables?.length)));
+                    const tDur = t.completed_at && t.created_at ? Math.max(0, Number(t.completed_at) - Number(t.created_at)) : null;
+                    const preview = t.error_message
+                      ? t.error_message
+                      : emptyRec
+                        ? "空回执（未提交有效内容）"
+                        : stripMarkdown(t.receipt?.summary || t.receipt?.text || "").slice(0, 180);
+                    return `
+                      <div class="sch-run-task">
+                        <div class="row-between" style="gap:6px;flex-wrap:wrap">
+                          <div class="row" style="gap:6px">
+                            ${agentAvatar(ag || { id: t.to_agent_id }, { size: "xs" })}
+                            <span style="font-size:12px;font-weight:600">${escapeHtml(ag ? agentDisplayName(ag, t.to_agent_id) : t.to_agent_id)}</span>
+                            <span class="status-dot ${emptyRec ? "is-warn" : runDotClass(t.state)}"></span>
+                            <span class="muted" style="font-size:11px">${emptyRec ? "空回执" : escapeHtml(stateLabel(t.state))}</span>
+                          </div>
+                          ${tDur !== null ? `<span class="muted" style="font-size:11px">${escapeHtml(formatDuration(tDur))}</span>` : ""}
+                        </div>
+                        ${preview ? `<div class="${t.error_message || emptyRec ? "schedule-snippet is-err" : "muted"}" style="font-size:12px;margin-top:4px;white-space:normal">${escapeHtml(preview)}</div>` : ""}
+                      </div>
+                    `;
+                  })
+                  .join("")}
+              </div>`
+            : `${renderAgentTags(st.agents, agentMap)}${!run && st.instruction ? `<div class="muted" style="font-size:12px;margin-top:6px">${escapeHtml(st.instruction)}</div>` : ""}`;
+
+          return `
+            <div class="sch-run-step card" style="padding:10px 12px;background:var(--bg)">
+              <div class="row-between" style="gap:8px;flex-wrap:wrap">
+                <div class="row" style="gap:6px">
+                  <span class="status-dot ${stInfo.dot}"></span>
+                  <strong style="font-size:12px">第 ${idx + 1} 步 · ${escapeHtml(st.name || `第 ${idx + 1} 步`)}</strong>
+                  ${st.key === "summarize" ? `<span class="tag-subtle">收尾</span>` : ""}
+                </div>
+                <div class="row" style="gap:6px">
+                  ${durationMs !== null ? `<span class="muted" style="font-size:11px">${escapeHtml(formatDuration(durationMs))}</span>` : ""}
+                  <span class="muted" style="font-size:11px">${escapeHtml(stInfo.text)}</span>
+                </div>
+              </div>
+              ${bodyHtml}
+            </div>
+          `;
+        })
+        .join("")}
+    </div>
+  `;
+
+  return `
+    <div class="stack-md">
+      ${headerHtml}
+      ${timelineHtml}
+      ${run && (run.status === "paused_error" || run.status === "waiting_confirm") ? renderWorkflowActionControls(run, { prefix: "sch-wf" }) : ""}
+    </div>
+  `;
+}
+
 function renderHistoryHtml(sch) {
   const runs = [...(Array.isArray(sch.recent_runs) ? sch.recent_runs : [])].reverse();
-  if (!runs.length) {
-    return `<div class="empty-box" style="padding:20px">暂无执行或打卡历史记录</div>`;
-  }
+  if (!runs.length) return `<div class="empty-box" style="padding:20px">暂无执行或打卡历史记录</div>`;
   return `
     <div class="stack-sm">
       ${runs
@@ -79,42 +253,22 @@ function renderHistoryHtml(sch) {
                 <div class="row" style="gap:7px">
                   <span class="status-dot ${runDotClass(r.state)}"></span>
                   <strong style="font-size:12px">${escapeHtml(runStateText(r.state))}</strong>
-                  ${
-                    r.workflow_step?.name
-                      ? `<span class="tag-subtle">第 ${Number(r.workflow_step.index) + 1}/${r.workflow_step.total} 步 · ${escapeHtml(r.workflow_step.name)}</span>`
-                      : ""
-                  }
+                  ${r.workflow_step?.total ? `<span class="tag-subtle">第 ${Number(r.workflow_step.index) + 1}/${r.workflow_step.total} 步${r.workflow_step.name ? ` · ${escapeHtml(r.workflow_step.name)}` : ""}</span>` : ""}
                 </div>
                 <div class="row" style="gap:8px">
                   ${r.duration_ms != null ? `<span class="muted" style="font-size:11px">${escapeHtml(formatDuration(r.duration_ms))}</span>` : ""}
                   <span class="muted" style="font-size:11px">${escapeHtml(formatDateTime(r.created_at))}</span>
                 </div>
               </div>
-              ${
-                cleanSum
-                  ? `<div class="${r.error_message ? "schedule-snippet is-err" : "muted"}" style="font-size:12px;margin-top:6px;white-space:normal">${escapeHtml(cleanSum)}</div>`
-                  : ""
-              }
+              ${cleanSum ? `<div class="${r.error_message ? "schedule-snippet is-err" : "muted"}" style="font-size:12px;margin-top:6px;white-space:normal">${escapeHtml(cleanSum)}</div>` : ""}
               ${
                 targets.length > 1
                   ? `<div class="row" style="flex-wrap:wrap;gap:5px;margin-top:6px">
-                      ${targets
-                        .map(
-                          (ts) => `<span class="tag-subtle" title="${escapeHtml(ts.error_message || "")}">
-                            <span class="status-dot ${runDotClass(ts.state)}" style="width:6px;height:6px;margin-right:4px"></span>${escapeHtml(ts.agent_name || ts.agent_id)}
-                          </span>`
-                        )
-                        .join("")}
+                      ${targets.map((ts) => `<span class="tag-subtle" title="${escapeHtml(ts.error_message || "")}"><span class="status-dot ${runDotClass(ts.state)}" style="width:6px;height:6px;margin-right:4px"></span>${escapeHtml(ts.agent_name || ts.agent_id)}</span>`).join("")}
                     </div>`
                   : ""
               }
-              ${
-                r.context_id
-                  ? `<div style="margin-top:6px;text-align:right">
-                      <button type="button" class="btn btn-ghost btn-sm" data-sch-jump-thread="${escapeHtml(r.context_id)}">查看记录 ${uiIcon("arrow-right", 12)}</button>
-                    </div>`
-                  : ""
-              }
+              ${r.context_id ? `<div style="margin-top:6px;text-align:right"><button type="button" class="btn btn-ghost btn-sm" data-sch-jump-thread="${escapeHtml(r.context_id)}">查看记录 ${uiIcon("arrow-right", 12)}</button></div>` : ""}
             </div>
           `;
         })
@@ -123,8 +277,121 @@ function renderHistoryHtml(sch) {
   `;
 }
 
-// 长轮询刷新时只更新头部状态与执行历史，不重建 Tab 1 表单以免销毁编辑中的草稿
-export function refreshScheduleDrawerStatus(root) {
+function bindJumpThreadButtons(container) {
+  if (!container || typeof container.querySelectorAll !== "function") return;
+  container.querySelectorAll("[data-sch-jump-thread]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sch = findSelectedSchedule();
+      if (sch) clearScheduleEditDraft(sch.id);
+      setState({
+        selectedScheduleKey: null,
+        activeTab: "threads",
+        selectedThreadId: btn.getAttribute("data-sch-jump-thread"),
+        selectedThreadDetail: null,
+      });
+    });
+  });
+}
+
+function bindRunPanelEvents(panelEl, sch, root, refreshFn, syncRunFn) {
+  if (!panelEl || typeof panelEl.querySelector !== "function") return;
+  bindJumpThreadButtons(panelEl);
+
+  const previewTrigBtn = panelEl.querySelector("#sch-run-preview-trigger");
+  previewTrigBtn?.addEventListener("click", async () => {
+    if (previewTrigBtn.disabled) return;
+    previewTrigBtn.disabled = true;
+    try {
+      await api.triggerHubSchedule(sch.id);
+      showToast(`已开始试跑「${sch.name}」`);
+      await refreshFn();
+      await syncRunFn();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      previewTrigBtn.disabled = false;
+    }
+  });
+
+  panelEl.querySelectorAll?.("[data-sch-wf-running-cancel]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const runId = btn.getAttribute("data-sch-wf-running-cancel");
+      if (!confirm("确认终止这项定时协作的本轮执行吗？")) return;
+      try {
+        await api.cancelWorkflow(runId, "在定时任务抽屉终止本轮");
+        showToast("已终止本轮协作");
+        await refreshFn();
+        await syncRunFn();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+
+  bindWorkflowActionEvents(panelEl, {
+    prefix: "sch-wf",
+    reloadFn: async () => {
+      await refreshFn();
+      await syncRunFn();
+    },
+    cancelSource: "在定时任务抽屉",
+  });
+}
+
+function loadRunDetailAndUpdate(sch, root, refreshFn) {
+  const latestRunId = findLatestRunId(sch);
+  if (!latestRunId || typeof api.getWorkflow !== "function") return Promise.resolve();
+  const seq = ++runFetchSeq;
+  const targetSchKey = `${sch.agent_id}:::${sch.id}`;
+  return api
+    .getWorkflow(latestRunId)
+    .then((res) => {
+      if (seq !== runFetchSeq || store.selectedScheduleKey !== targetSchKey) return;
+      const run = res?.workflow_run || res?.run || null;
+      if (!run) return;
+      const detail = { run, tasks: Array.isArray(res?.tasks) ? res.tasks : [] };
+      wfDetailCache.set(latestRunId, detail);
+
+      const curSch = findSelectedSchedule();
+      if (!curSch || resolveDrawerActiveTab(curSch) !== "run") return;
+      const runPanel = root.querySelector("[data-sch-run-panel]");
+      if (!runPanel) return;
+
+      // 用户正在面板内填写意见且流程仍停在需处理态时跳过重绘，避免打断输入
+      const activeEl = typeof globalThis.document !== "undefined" ? globalThis.document.activeElement : null;
+      if (
+        activeEl &&
+        typeof runPanel.contains === "function" &&
+        runPanel.contains(activeEl) &&
+        ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl.tagName) &&
+        ["waiting_confirm", "paused_error"].includes(run.status)
+      ) {
+        return;
+      }
+
+      const agentMap = new Map((store.state?.agents || []).map((a) => [a.id, a]));
+      runPanel.innerHTML = renderRunTabHtml(curSch, detail, agentMap);
+      bindRunPanelEvents(runPanel, curSch, root, refreshFn, () => loadRunDetailAndUpdate(curSch, root, refreshFn));
+    })
+    .catch((err) => {
+      if (seq !== runFetchSeq || store.selectedScheduleKey !== targetSchKey) return;
+      const curSch = findSelectedSchedule();
+      if (!curSch || resolveDrawerActiveTab(curSch) !== "run") return;
+      const runPanel = root.querySelector("[data-sch-run-panel]");
+      if (!runPanel) return;
+      runPanel.innerHTML = `<div class="error-banner row-between" style="gap:8px;flex-wrap:wrap">
+        <span>加载本轮过程失败：${escapeHtml(err?.message || "网络异常")}</span>
+        <button type="button" class="btn btn-secondary btn-sm" id="sch-run-reload-btn">重试加载</button>
+      </div>`;
+      runPanel.querySelector("#sch-run-reload-btn")?.addEventListener("click", () => {
+        runPanel.innerHTML = `<div class="muted" style="padding:16px">正在加载本轮协作过程...</div>`;
+        void loadRunDetailAndUpdate(curSch, root, refreshFn);
+      });
+    });
+}
+
+// 长轮询刷新时只更新头部状态、「本轮过程」与「执行历史」，绝不重建「编辑设置」表单
+export function refreshScheduleDrawerStatus(root, refreshFn = () => {}) {
   const sch = findSelectedSchedule();
   if (!sch || !root) return;
   const hi = healthInfo(sch);
@@ -135,20 +402,25 @@ export function refreshScheduleDrawerStatus(root) {
     pill.className = hi.pill;
     pill.textContent = hi.text;
   }
-  const histBox = root.querySelector("[data-sch-history-list]");
-  if (histBox) {
-    histBox.innerHTML = renderHistoryHtml(sch);
-    if (typeof histBox.querySelectorAll === "function") {
-      histBox.querySelectorAll("[data-sch-jump-thread]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          setState({
-            selectedScheduleKey: null,
-            activeTab: "threads",
-            selectedThreadId: btn.getAttribute("data-sch-jump-thread"),
-            selectedThreadDetail: null,
-          });
-        });
-      });
+  const histCount = root.querySelector("[data-sch-history-count]");
+  if (histCount) histCount.textContent = String((sch.recent_runs || []).length);
+
+  const activeTab = resolveDrawerActiveTab(sch);
+  if (activeTab === "history") {
+    const histBox = root.querySelector("[data-sch-history-list]");
+    if (histBox) {
+      histBox.innerHTML = renderHistoryHtml(sch);
+      bindJumpThreadButtons(histBox);
+    }
+  } else if (activeTab === "run" && sch.driver === "hub") {
+    const runPanel = root.querySelector("[data-sch-run-panel]");
+    if (!runPanel) return;
+    if (!findLatestRunId(sch)) {
+      const agentMap = new Map((store.state?.agents || []).map((a) => [a.id, a]));
+      runPanel.innerHTML = renderRunTabHtml(sch, null, agentMap);
+      bindRunPanelEvents(runPanel, sch, root, refreshFn, () => loadRunDetailAndUpdate(sch, root, refreshFn));
+    } else {
+      void loadRunDetailAndUpdate(sch, root, refreshFn);
     }
   }
 }
@@ -166,42 +438,41 @@ export function renderScheduleDrawer(root, refreshFn) {
   const agentMap = new Map(agents.map((a) => [a.id, a]));
   const isHub = sch.driver === "hub";
   const canTrigger = isHub || Boolean(sch.triggerable);
-  const activeTab = !isHub || store.scheduleDrawerTab !== "checkin"
-    ? (store.scheduleDrawerTab || "edit")
-    : "edit";
+  const activeTab = resolveDrawerActiveTab(sch);
   const hi = healthInfo(sch);
-
-  const sourceLabel = isHub
-    ? "中台编排"
-    : `外部自管 · ${sch.agent_device_name || agentMap.get(sch.agent_id)?.name || sch.agent_id}`;
+  const sourceLabel = isHub ? "中台编排" : `外部自管 · ${sch.agent_device_name || agentMap.get(sch.agent_id)?.name || sch.agent_id}`;
 
   const createdBy = sch.created_by || "owner";
   const updatedBy = sch.updated_by || "owner";
-  const createdByName = sch.created_by_name || agentMap.get(createdBy)?.name || createdBy;
-  const updatedByName = sch.updated_by_name || agentMap.get(updatedBy)?.name || updatedBy;
   const auditParts = [];
-  if (isHub && createdBy !== "owner") auditParts.push(`由 ${createdByName} 创建`);
+  if (isHub && createdBy !== "owner") auditParts.push(`由 ${sch.created_by_name || agentMap.get(createdBy)?.name || createdBy} 创建`);
   if (isHub && updatedBy !== "owner" && (updatedBy !== createdBy || createdBy === "owner")) {
-    auditParts.push(`最近由 ${updatedByName} 修改`);
+    auditParts.push(`最近由 ${sch.updated_by_name || agentMap.get(updatedBy)?.name || updatedBy} 修改`);
   }
 
-  const draft = isHub
-    ? createHubFormDraft({ existing: sch, agents, playbooks })
-    : null;
+  let draft = null;
+  if (isHub && activeTab === "edit") {
+    draft = hubEditDraftCache.get(sch.id);
+    if (!draft) {
+      draft = createHubFormDraft({ existing: sch });
+      hubEditDraftCache.set(sch.id, draft);
+    }
+  }
+
+  const latestRunId = isHub ? findLatestRunId(sch) : null;
+  const cachedWfDetail = latestRunId ? wfDetailCache.get(latestRunId) || null : null;
 
   const edgeAgent = !isHub ? agentMap.get(sch.agent_id) : null;
-  const edgePeriodRaw = sch.cron_expr
-    ? `${sch.cron_expr} · ${sch.timezone || "Asia/Shanghai"}`
-    : `${formatInterval(sch.interval_min)} · ${sch.timezone || "Asia/Shanghai"}`;
+  const edgePeriodRaw = sch.cron_expr ? `${sch.cron_expr} · ${sch.timezone || "Asia/Shanghai"}` : `${formatInterval(sch.interval_min)} · ${sch.timezone || "Asia/Shanghai"}`;
   const edgePresetEvery = EDGE_EVERY_PRESETS.find((p) => p.min === sch.interval_min)?.id || `${sch.interval_min || 60}m`;
   const snippets = !isHub
-    ? buildEdgeQuickSnippets({
-        hubUrl: store.state?.hub_url,
-        schId: sch.id,
-        schName: sch.name,
-        every: edgePresetEvery,
-      })
+    ? buildEdgeQuickSnippets({ hubUrl: store.state?.hub_url, schId: sch.id, schName: sch.name, every: edgePresetEvery })
     : null;
+
+  const closeDrawer = () => {
+    clearScheduleEditDraft(sch.id);
+    setState({ selectedScheduleKey: null });
+  };
 
   root.innerHTML = `
     <div class="drawer-backdrop" data-drawer-backdrop>
@@ -217,157 +488,119 @@ export function renderScheduleDrawer(root, refreshFn) {
             ${auditParts.length ? `<div class="muted" style="font-size:11px;margin-top:3px">${escapeHtml(auditParts.join(" · "))}</div>` : ""}
           </div>
           <div class="row" style="gap:6px;flex-shrink:0">
-            ${
-              canTrigger
-                ? `<button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-run">${uiIcon("play", 12)} 立即运行</button>`
-                : ""
-            }
+            ${canTrigger ? `<button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-run">${uiIcon("play", 12)} 立即运行</button>` : ""}
             <button type="button" class="btn btn-ghost btn-sm btn-icon btn-danger-ghost" id="sch-drawer-delete" title="移除定时" aria-label="移除定时">${uiIcon("trash", 14)}</button>
             <button type="button" class="btn btn-ghost btn-sm" id="sch-drawer-close">关闭</button>
           </div>
         </div>
 
         <div class="seg-control" style="margin-bottom:14px">
-          <button type="button" class="seg-btn ${activeTab === "edit" ? "active" : ""}" data-sch-drawer-tab="edit">编辑设置</button>
-          <button type="button" class="seg-btn ${activeTab === "history" ? "active" : ""}" data-sch-drawer-tab="history">执行历史 (${(sch.recent_runs || []).length})</button>
           ${
-            !isHub
-              ? `<button type="button" class="seg-btn ${activeTab === "checkin" ? "active" : ""}" data-sch-drawer-tab="checkin">打卡接入代码</button>`
-              : ""
+            isHub
+              ? `<button type="button" class="seg-btn ${activeTab === "run" ? "active" : ""}" data-sch-drawer-tab="run">本轮过程</button>
+                 <button type="button" class="seg-btn ${activeTab === "edit" ? "active" : ""}" data-sch-drawer-tab="edit">编辑设置</button>
+                 <button type="button" class="seg-btn ${activeTab === "history" ? "active" : ""}" data-sch-drawer-tab="history">执行历史 (<span data-sch-history-count>${(sch.recent_runs || []).length}</span>)</button>`
+              : `<button type="button" class="seg-btn ${activeTab === "edit" ? "active" : ""}" data-sch-drawer-tab="edit">编辑设置</button>
+                 <button type="button" class="seg-btn ${activeTab === "history" ? "active" : ""}" data-sch-drawer-tab="history">执行历史 (<span data-sch-history-count>${(sch.recent_runs || []).length}</span>)</button>
+                 <button type="button" class="seg-btn ${activeTab === "checkin" ? "active" : ""}" data-sch-drawer-tab="checkin">打卡接入代码</button>`
           }
         </div>
 
         ${
-          activeTab === "edit"
-            ? isHub
-              ? `<form id="sch-drawer-hub-form" class="stack-md">
-                  <label class="field">
-                    <span>任务名称</span>
-                    <input type="text" name="name" data-sch-name-input value="${escapeHtml(draft.name)}" placeholder="例如：每日代码巡检" />
-                  </label>
-
-                  <div class="field">
-                    <span>运行周期</span>
-                    <div data-sch-time-slot>${renderHumanTimePicker(draft)}</div>
-                  </div>
-
-                  <div class="field">
-                    <span>执行人与协作方式</span>
-                    <div data-sch-collab-slot>${renderHubCollabPicker(draft, agents, devices, playbooks)}</div>
-                  </div>
-
-                  <label class="field">
-                    <span>具体要做什么 *</span>
-                    <textarea name="input_text" data-sch-goal-input rows="3" placeholder="写明执行目标与预期交付物..." required>${escapeHtml(draft.inputText)}</textarea>
-                  </label>
-
-                  ${renderHubAdvancedDetails(draft, { isCreate: false })}
-
-                  <div class="row-between" style="padding-top:4px">
-                    <span class="muted" style="font-size:11px">修改执行人或时间不会丢失历史记录</span>
-                    <button type="submit" class="btn btn-primary">保存修改</button>
-                  </div>
-                </form>`
-              : `<form id="sch-drawer-edge-form" class="stack-md">
-                  <div class="sch-edge-notice row-between" style="gap:10px;flex-wrap:wrap;align-items:center">
-                    <span style="flex:1;min-width:200px">此定时由外部助手/脚本自行管理，中台与总管不直接修改其排期；如需调整，请直接给它派发任务让它自己修改并重新上报。</span>
-                    <button type="button" class="btn btn-secondary btn-sm" id="sch-edge-dispatch-adjust">派任务让它调整</button>
-                  </div>
-
-                  <div class="card stack-sm" style="padding:12px;background:var(--bg)">
-                    <div class="row-between">
-                      <span class="muted" style="font-size:12px">所属节点</span>
-                      <div class="row" style="gap:6px">
-                        ${agentAvatar(edgeAgent || { id: sch.agent_id }, { size: "xs" })}
-                        <strong style="font-size:13px">${escapeHtml(edgeAgent ? agentDisplayName(edgeAgent, sch.agent_id) : sch.agent_id)}</strong>
+          activeTab === "run" && isHub
+            ? `<div data-sch-run-panel>${renderRunTabHtml(sch, cachedWfDetail, agentMap)}</div>`
+            : activeTab === "edit"
+              ? isHub
+                ? `<form id="sch-drawer-hub-form" class="stack-md" data-sch-edit-panel>
+                    <div class="field">
+                      <span>运行周期</span>
+                      <div data-sch-time-slot>${renderHumanTimePicker(draft)}</div>
+                    </div>
+                    <label class="field">
+                      <span>任务目标 *</span>
+                      <textarea name="input_text" data-sch-goal-input rows="3" placeholder="写明执行目标与预期交付物..." required>${escapeHtml(draft.inputText)}</textarea>
+                    </label>
+                    <label class="field">
+                      <span>任务名称</span>
+                      <input type="text" name="name" data-sch-name-input value="${escapeHtml(draft.name)}" placeholder="例如：每日代码巡检" />
+                    </label>
+                    <div class="field">
+                      <span>执行步骤</span>
+                      <div data-sch-steps-slot>${renderHubStepsEditor(draft, agents, devices, playbooks)}</div>
+                    </div>
+                    ${renderHubSummarizeSection(draft, agents)}
+                    ${renderHubAdvancedDetails(draft, { isCreate: false })}
+                    <div class="row-between" style="padding-top:4px">
+                      <span class="muted" style="font-size:11px">修改执行人或时间不会丢失历史记录</span>
+                      <button type="submit" class="btn btn-primary">保存修改</button>
+                    </div>
+                  </form>`
+                : `<form id="sch-drawer-edge-form" class="stack-md" data-sch-edit-panel>
+                    <div class="sch-edge-notice row-between" style="gap:10px;flex-wrap:wrap;align-items:center">
+                      <span style="flex:1;min-width:200px">此定时由外部助手/脚本自行管理，中台与总管不直接修改其排期；如需调整，请直接给它派发任务让它自己修改并重新上报。</span>
+                      <button type="button" class="btn btn-secondary btn-sm" id="sch-edge-dispatch-adjust">派任务让它调整</button>
+                    </div>
+                    <div class="card stack-sm" style="padding:12px;background:var(--bg)">
+                      <div class="row-between">
+                        <span class="muted" style="font-size:12px">所属节点</span>
+                        <div class="row" style="gap:6px">
+                          ${agentAvatar(edgeAgent || { id: sch.agent_id }, { size: "xs" })}
+                          <strong style="font-size:13px">${escapeHtml(edgeAgent ? agentDisplayName(edgeAgent, sch.agent_id) : sch.agent_id)}</strong>
+                        </div>
+                      </div>
+                      <div class="row-between" style="gap:10px">
+                        <span class="muted" style="font-size:12px">当前排期（只读）</span>
+                        <div style="text-align:right">
+                          <div style="font-weight:600;font-size:13px">${escapeHtml(formatHumanSchedule(sch))}</div>
+                          <div class="muted mono" style="font-size:11px" id="edge-readonly-period">${escapeHtml(edgePeriodRaw)}</div>
+                        </div>
                       </div>
                     </div>
-                    <div class="row-between" style="gap:10px">
-                      <span class="muted" style="font-size:12px">当前排期（只读）</span>
-                      <div style="text-align:right">
-                        <div style="font-weight:600;font-size:13px">${escapeHtml(formatHumanSchedule(sch))}</div>
-                        <div class="muted mono" style="font-size:11px" id="edge-readonly-period">${escapeHtml(edgePeriodRaw)}</div>
-                      </div>
+                    <label class="field"><span>显示名称</span><input type="text" name="name" value="${escapeHtml(sch.name)}" required /></label>
+                    <label class="field"><span>备注说明（选填）</span><input type="text" name="summary" value="${escapeHtml(sch.summary || "")}" placeholder="例如：每周自动续签开发证书" /></label>
+                    <label class="field"><span>超时宽限期（秒，留空则按周期自动计算）</span><input type="number" name="grace_sec" min="0" max="86400" value="${sch.grace_sec ?? ""}" placeholder="自动（当前 ${escapeHtml(sch.effective_grace_sec ?? "-")} 秒）" /></label>
+                    <label class="row" style="font-size:13px;cursor:pointer"><input type="checkbox" name="enabled" value="1" ${sch.enabled ? "checked" : ""} /><span>启用超时与异常告警（取消勾选可临时静默）</span></label>
+                    <label class="row" style="font-size:13px;cursor:pointer"><input type="checkbox" name="triggerable" value="1" ${sch.triggerable ? "checked" : ""} /><span>显示「立即运行」按钮（仅当该助手同时监听中台新任务时勾选）</span></label>
+                    <div style="text-align:right"><button type="submit" class="btn btn-primary">保存观测设置</button></div>
+                  </form>`
+              : activeTab === "history"
+                ? `<div data-sch-history-list>${renderHistoryHtml(sch)}</div>`
+                : `<div class="stack-md">
+                    <div class="muted" style="font-size:12px">让外部助手或本地脚本在每次执行完后调用一次中台打卡接口即可；成功/空转不刷屏对话线程，失败或超时未报时自动推送提醒。</div>
+                    <div class="stack-sm">
+                      <div class="row-between"><strong style="font-size:12px">方式 A：Bot 提示词片段</strong><button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-copy-bot">复制提示词</button></div>
+                      <div class="code-box" id="sch-drawer-bot-code">${escapeHtml(snippets.botPrompt)}</div>
                     </div>
-                  </div>
-
-                  <label class="field">
-                    <span>显示名称</span>
-                    <input type="text" name="name" value="${escapeHtml(sch.name)}" required />
-                  </label>
-
-                  <label class="field">
-                    <span>备注说明（选填）</span>
-                    <input type="text" name="summary" value="${escapeHtml(sch.summary || "")}" placeholder="例如：每周自动续签开发证书" />
-                  </label>
-
-                  <label class="field">
-                    <span>超时宽限期（秒，留空则按周期自动计算）</span>
-                    <input type="number" name="grace_sec" min="0" max="86400" value="${sch.grace_sec ?? ""}" placeholder="自动（当前 ${escapeHtml(sch.effective_grace_sec ?? "-")} 秒）" />
-                  </label>
-
-                  <label class="row" style="font-size:13px;cursor:pointer">
-                    <input type="checkbox" name="enabled" value="1" ${sch.enabled ? "checked" : ""} />
-                    <span>启用超时与异常告警（取消勾选可临时静默）</span>
-                  </label>
-
-                  <label class="row" style="font-size:13px;cursor:pointer">
-                    <input type="checkbox" name="triggerable" value="1" ${sch.triggerable ? "checked" : ""} />
-                    <span>显示「立即运行」按钮（仅当该助手同时监听中台新任务时勾选）</span>
-                  </label>
-
-                  <div style="text-align:right">
-                    <button type="submit" class="btn btn-primary">保存观测设置</button>
-                  </div>
-                </form>`
-            : activeTab === "history"
-              ? `<div data-sch-history-list>${renderHistoryHtml(sch)}</div>`
-              : `<div class="stack-md">
-                  <div class="muted" style="font-size:12px">
-                    让外部助手或本地脚本在每次执行完后调用一次中台打卡接口即可；成功/空转不刷屏对话线程，失败或超时未报时自动推送提醒。
-                  </div>
-                  <div class="stack-sm">
-                    <div class="row-between">
-                      <strong style="font-size:12px">方式 A：Bot 提示词片段</strong>
-                      <button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-copy-bot">复制提示词</button>
+                    <div class="stack-sm">
+                      <div class="row-between"><strong style="font-size:12px">方式 B：ah schedule run 包装命令（0 Token）</strong><button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-copy-cli">复制命令</button></div>
+                      <div class="code-box" id="sch-drawer-cli-code">${escapeHtml(snippets.cliWrap)}</div>
                     </div>
-                    <div class="code-box" id="sch-drawer-bot-code">${escapeHtml(snippets.botPrompt)}</div>
-                  </div>
-                  <div class="stack-sm">
-                    <div class="row-between">
-                      <strong style="font-size:12px">方式 B：ah schedule run 包装命令（0 Token）</strong>
-                      <button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-copy-cli">复制命令</button>
-                    </div>
-                    <div class="code-box" id="sch-drawer-cli-code">${escapeHtml(snippets.cliWrap)}</div>
-                  </div>
-                </div>`
+                  </div>`
         }
       </aside>
     </div>
   `;
 
-  bindBackdropClose(root.querySelector("[data-drawer-backdrop]"), () => {
-    setState({ selectedScheduleKey: null });
-  });
-  root.querySelector("#sch-drawer-close")?.addEventListener("click", () => {
-    setState({ selectedScheduleKey: null });
-  });
-
+  bindBackdropClose(root.querySelector("[data-drawer-backdrop]"), closeDrawer);
+  root.querySelector("#sch-drawer-close")?.addEventListener("click", closeDrawer);
   root.querySelectorAll("[data-sch-drawer-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      setState({ scheduleDrawerTab: btn.getAttribute("data-sch-drawer-tab") });
-    });
+    btn.addEventListener("click", () => setState({ scheduleDrawerTab: btn.getAttribute("data-sch-drawer-tab") }));
   });
 
-  root.querySelector("#sch-drawer-run")?.addEventListener("click", async () => {
+  const drawerRunBtn = root.querySelector("#sch-drawer-run");
+  drawerRunBtn?.addEventListener("click", async () => {
+    if (drawerRunBtn.disabled) return;
+    drawerRunBtn.disabled = true;
     try {
       if (isHub) await api.triggerHubSchedule(sch.id);
       else await api.triggerSchedule(sch.agent_id, sch.id);
       showToast(`已触发「${sch.name}」`);
       await refreshFn();
-      refreshScheduleDrawerStatus(root);
+      refreshScheduleDrawerStatus(root, refreshFn);
     } catch (err) {
       showToast(err.message, true);
+    } finally {
+      drawerRunBtn.disabled = false;
     }
   });
 
@@ -376,6 +609,7 @@ export function renderScheduleDrawer(root, refreshFn) {
     try {
       if (isHub) await api.deleteHubSchedule(sch.id);
       else await api.deleteSchedule(sch.agent_id, sch.id);
+      clearScheduleEditDraft(sch.id);
       setState({ selectedScheduleKey: null });
       showToast("已移除");
       await refreshFn();
@@ -384,33 +618,23 @@ export function renderScheduleDrawer(root, refreshFn) {
     }
   });
 
-  root.querySelectorAll("[data-sch-jump-thread]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      setState({
-        selectedScheduleKey: null,
-        activeTab: "threads",
-        selectedThreadId: btn.getAttribute("data-sch-jump-thread"),
-        selectedThreadDetail: null,
-      });
-    });
-  });
+  bindJumpThreadButtons(root);
+  root.querySelector("#sch-drawer-copy-bot")?.addEventListener("click", () => void copyText(root.querySelector("#sch-drawer-bot-code")?.textContent || "", "已复制提示词"));
+  root.querySelector("#sch-drawer-copy-cli")?.addEventListener("click", () => void copyText(root.querySelector("#sch-drawer-cli-code")?.textContent || "", "已复制包装命令"));
 
-  root.querySelector("#sch-drawer-copy-bot")?.addEventListener("click", () => {
-    const txt = root.querySelector("#sch-drawer-bot-code")?.textContent || "";
-    void copyText(txt, "已复制提示词");
-  });
-  root.querySelector("#sch-drawer-copy-cli")?.addEventListener("click", () => {
-    const txt = root.querySelector("#sch-drawer-cli-code")?.textContent || "";
-    void copyText(txt, "已复制包装命令");
-  });
+  if (activeTab === "run" && isHub) {
+    const runPanel = root.querySelector("[data-sch-run-panel]");
+    if (runPanel) bindRunPanelEvents(runPanel, sch, root, refreshFn, () => loadRunDetailAndUpdate(sch, root, refreshFn));
+    if (latestRunId) void loadRunDetailAndUpdate(sch, root, refreshFn);
+  }
 
   if (activeTab === "edit" && isHub && draft) {
     bindHubFormEvents(root, draft, { agents, devices, playbooks });
     root.querySelector("#sch-drawer-hub-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        const payload = buildHubSchedulePayload(draft, { isCreate: false });
-        await api.upsertHubSchedule(sch.id, payload);
+        await api.upsertHubSchedule(sch.id, buildHubSchedulePayload(draft, { isCreate: false }));
+        clearScheduleEditDraft(sch.id);
         showToast("定时设置已保存");
         await refreshFn();
         renderScheduleDrawer(root, refreshFn);
@@ -422,7 +646,6 @@ export function renderScheduleDrawer(root, refreshFn) {
 
   if (activeTab === "edit" && !isHub) {
     root.querySelector("#sch-edge-dispatch-adjust")?.addEventListener("click", () => {
-      const periodLabel = formatHumanSchedule(sch);
       resetDispatchModalState();
       setState({
         selectedScheduleKey: null,
@@ -431,7 +654,7 @@ export function renderScheduleDrawer(root, refreshFn) {
         dispatchPlaybookId: "",
         dispatchContextId: "",
         dispatchPreselect: sch.agent_id ? [sch.agent_id] : [],
-        dispatchGoalPrefill: `请帮我调整你自管的定时任务「${sch.name}」（代号 ${sch.id}，当前周期：${periodLabel}）的排期或执行内容：`,
+        dispatchGoalPrefill: `请帮我调整你自管的定时任务「${sch.name}」（代号 ${sch.id}，当前周期：${formatHumanSchedule(sch)}）的排期或执行内容：`,
       });
     });
 

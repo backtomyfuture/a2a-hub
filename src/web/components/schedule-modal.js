@@ -15,7 +15,8 @@ import {
   createHubFormDraft,
   EDGE_EVERY_PRESETS,
   renderHubAdvancedDetails,
-  renderHubCollabPicker,
+  renderHubStepsEditor,
+  renderHubSummarizeSection,
   renderHumanTimePicker,
   slugifyScheduleId,
 } from "./schedule-form.js";
@@ -93,22 +94,27 @@ export function renderScheduleModal(root, refreshFn) {
             </div>
 
             <div class="sch-wizard-step">
-              <div class="sch-wizard-title"><span class="sch-step-num">2</span> 交给谁、怎么协作？</div>
-              <div data-sch-collab-slot>${renderHubCollabPicker(draft, agents, devices, playbooks)}</div>
-            </div>
-
-            <div class="sch-wizard-step">
-              <div class="sch-wizard-title"><span class="sch-step-num">3</span> 具体要做什么？</div>
+              <div class="sch-wizard-title"><span class="sch-step-num">2</span> 任务目标与名称</div>
               <div class="stack-sm">
                 <label class="field">
                   <span>任务目标 *</span>
                   <textarea name="input_text" data-sch-goal-input rows="3" placeholder="直接写任务内容，例如：每天检查仓库未合并 PR 与单测状态并汇总..." required>${escapeHtml(draft.inputText)}</textarea>
                 </label>
                 <label class="field">
-                  <span>任务名称（留空自动截取目标前 22 字）</span>
+                  <span>任务名称（选填，留空自动截取目标前 22 字）</span>
                   <input type="text" name="name" data-sch-name-input value="${escapeHtml(draft.name)}" placeholder="例如：每日代码巡检" />
                 </label>
               </div>
+            </div>
+
+            <div class="sch-wizard-step">
+              <div class="sch-wizard-title"><span class="sch-step-num">3</span> 执行步骤</div>
+              <div data-sch-steps-slot>${renderHubStepsEditor(draft, agents, devices, playbooks)}</div>
+            </div>
+
+            <div class="sch-wizard-step" style="border-bottom:none;padding-bottom:2px">
+              <div class="sch-wizard-title"><span class="sch-step-num">4</span> 收尾与通知（可选）</div>
+              ${renderHubSummarizeSection(draft, agents)}
             </div>
 
             ${renderHubAdvancedDetails(draft, { isCreate: true })}

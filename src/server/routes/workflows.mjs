@@ -2,7 +2,7 @@
 
 import { sanitizeSlug } from "../../core/config.mjs";
 import { normalizePlaybookSteps, resetBuiltinPlaybook, suggestAgentsForPlaybook } from "../../core/playbooks.mjs";
-import { isSelfIdentifiedSender, resolveSenderFromNode } from "../auth.mjs";
+import { actorCanReadTask, isSelfIdentifiedSender, resolveSenderFromNode } from "../auth.mjs";
 import { randomId } from "../../store/db.mjs";
 import {
   readJsonBody,
@@ -139,10 +139,15 @@ export async function handleWorkflowRoutes(ctx) {
     if (actor.kind === "device") return sendError(res, 403, "电脑宿主凭据不可访问协作流", "forbidden");
     const run = store.getWorkflowRun(m[1]);
     if (!run) return sendError(res, 404, "协作流程不存在", "not_found");
-    if (isSelfIdentifiedSender(actor) && run.from_node !== actor.id) {
+    const isLeaderOrController =
+      actor.kind === "controller" || (actor.kind === "agent" && actor.role === "leader");
+    const canReadScheduleRun = Boolean(run.schedule_id && isLeaderOrController);
+    if (isSelfIdentifiedSender(actor) && run.from_node !== actor.id && !canReadScheduleRun) {
       return sendError(res, 403, "无权查看其他发起方的协作流程", "forbidden");
     }
-    const tasks = store.listTasks({ run_id: run.id, order: "asc", limit: 200 });
+    const tasks = store
+      .listTasks({ run_id: run.id, order: "asc", limit: 200 })
+      .filter((t) => actorCanReadTask(actor, t, store));
     return sendJson(res, 200, { ok: true, run, workflow_run: run, tasks });
   }
 

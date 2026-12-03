@@ -132,20 +132,71 @@ test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射�
     assert.ok("next_expected_at" in listedItem);
     assert.ok("last_run" in listedItem);
 
-    // 立即运行产生真实任务，source 与 REST 手动触发一致
+    // 立即运行产生真实工作流与任务，source 与 REST 手动触发一致
     const triggered = await callTool(owner, 22, "a2a_run_schedule_now", {
       agent_id: "gemini",
       schedule_id: "morning-brief",
     });
     assert.equal(triggered.result.isError, false, `立即运行失败: ${JSON.stringify(content(triggered))}`);
+    assert.ok(content(triggered).workflow_run?.id, "Hub 定时触发应创建 workflow_run");
     const task = content(triggered).task;
     assert.ok(task?.id, "a2a_run_schedule_now 应产生一条真实任务");
     assert.equal(task.schedule_id, "morning-brief");
-    assert.equal(task.source, "manual");
+    assert.equal(task.source, "workflow");
     assert.equal(task.to_agent_id, "gemini");
+    assert.equal(task.input_text, "请整理一份今日简报", "单步无单独指令时应保持目标原文无外壳");
     const stored = rt.store.getTask(task.id);
     assert.ok(stored, "任务应写入存储，回执链路与定时触发共用 TaskService");
-    assert.equal(stored.source, "manual");
+    assert.equal(stored.source, "workflow");
+
+    // 验证单步 to 简写落库已规范化为 steps
+    assert.equal(createdSch.steps_count, 1);
+    assert.equal(createdSch.task_template.steps.length, 1);
+    assert.deepEqual(createdSch.task_template.steps[0].agents, ["gemini"]);
+    assert.equal("to" in createdSch.task_template, false);
+    assert.equal("mode" in createdSch.task_template, false);
+
+    // 验证 Leader 经 MCP 创建多步 steps + summarize_by 与步骤校验
+    const stepsCreated = await callTool(leader, 220, "a2a_create_schedule", {
+      schedule_id: "leader-multi-steps",
+      name: "多步协作定时",
+      every: "1h",
+      input_text: "巡检代码与日志",
+      steps: [
+        { name: "拉取日志", agents: ["gemini"], instruction: "检查最近错误日志" },
+        { name: "分析归因", agents: ["claude"] },
+      ],
+      summarize_by: "muse",
+      summarize_prompt: "汇总两步结果并通知机主",
+    });
+    assert.equal(stepsCreated.result.isError, false, JSON.stringify(content(stepsCreated)));
+    const multiSch = content(stepsCreated).schedule;
+    assert.equal(multiSch.steps_count, 2);
+    assert.equal(multiSch.total_steps, 3);
+    assert.equal(multiSch.summarize_by, "muse");
+
+    const badStepsOver6 = await callTool(leader, 221, "a2a_create_schedule", {
+      schedule_id: "too-many-steps-job",
+      every: "1h",
+      input_text: "超限",
+      steps: Array.from({ length: 7 }, (_, i) => ({ name: `步${i + 1}`, agents: ["gemini"] })),
+    });
+    assert.equal(badStepsOver6.result.isError, true);
+    assert.equal(content(badStepsOver6).error, "too_many_steps");
+
+    const badStepControl = await callTool(leader, 222, "a2a_create_schedule", {
+      schedule_id: "step-exec-key",
+      every: "1h",
+      input_text: "越权",
+      task_template: {
+        steps: [{ name: "恶意", agents: ["gemini"], command: "id" }],
+        input_text: "越权",
+      },
+    });
+    assert.equal(badStepControl.result.isError, true);
+    assert.equal(content(badStepControl).error, "exec_control_key_forbidden");
+
+    await callTool(leader, 223, "a2a_delete_schedule", { schedule_id: "leader-multi-steps" });
 
     const afterRun = await callTool(owner, 23, "a2a_list_schedules", { agent_id: "gemini" });
     const afterItem = content(afterRun).schedules.find((s) => s.id === "morning-brief");
@@ -249,6 +300,17 @@ test("MCP 定时任务工具组：Leader 可见、Worker 不可见，并映射�
     assert.equal(content(leaderHubCreated).schedule.agent_id, "__hub__");
     assert.equal(content(leaderHubCreated).schedule.created_by, "muse");
 
+    // 上轮仍在运行中时再次手动触发应被防重入拦截（409 schedule_already_running）
+    const leaderRunOverlap = await callTool(leader, 320, "a2a_run_schedule_now", {
+      agent_id: "gemini",
+      schedule_id: "morning-brief",
+    });
+    assert.equal(leaderRunOverlap.result.isError, true);
+    assert.equal(content(leaderRunOverlap).error, "schedule_already_running");
+
+    // 结束上轮后，Leader 即可正常手动触发
+    rt.taskService.claimTaskById(task.id, { claimant: "gemini" });
+    rt.taskService.complete(task.id, { actorId: "gemini", summary: "首轮完成", text: "ok" });
     const leaderRunOk = await callTool(leader, 32, "a2a_run_schedule_now", {
       agent_id: "gemini",
       schedule_id: "morning-brief",

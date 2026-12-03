@@ -16,7 +16,7 @@ export const store = {
   scheduleSearch: "",
   collapsedScheduleDeviceIds: [],
   selectedScheduleKey: null,
-  scheduleDrawerTab: "edit", // 'edit' | 'history' | 'checkin'
+  scheduleDrawerTab: "run", // 'run' | 'edit' | 'history' | 'checkin'
   showScheduleModal: null, // null | 'hub' | 'edge'
   scheduleModalPrefill: null,
   selectedAgentId: null,
