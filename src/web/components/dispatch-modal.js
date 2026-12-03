@@ -1,7 +1,7 @@
 import { api } from "../api.js";
 import { agentAvatar, agentStatusOf, deviceAvatar, uiIcon } from "../icons.js";
 import { setState, store } from "../state.js";
-import { agentSourceLabel, bindBackdropClose, escapeHtml, formatBytes, showToast, sortAgentsForDisplay, sortDevicesForDisplay, uploadFilesToAttachments } from "../utils.js";
+import { ALL_THINKING_LEVELS, agentSourceLabel, bindBackdropClose, bindModelPicker, effectiveAgentModel, escapeHtml, formatBytes, normalizeModelPickerEntries, renderModelPicker, renderThinkingSelect, resolveThinkingControlState, showToast, sortAgentsForDisplay, sortDevicesForDisplay, uploadFilesToAttachments } from "../utils.js";
 
 let pendingFiles = [];
 let draftGoal = "";
@@ -181,6 +181,8 @@ function renderDispatchOption(agent, preselect) {
         .join("")}</div>`
     : "";
 
+  const cardModel = effectiveAgentModel(agent);
+
   return `
     <label
       class="card dispatch-option"
@@ -193,13 +195,7 @@ function renderDispatchOption(agent, preselect) {
         <div class="row" style="gap:6px;flex-wrap:wrap">
           ${agentAvatar(agent, { size: "sm", status: agentStatusOf(agent) })}
           <span style="font-weight:600;font-size:13px" class="truncate">${escapeHtml(agent.name)}</span>
-          ${
-            agent.default_model
-              ? `<span class="chip chip-model">${escapeHtml(agent.default_model)}</span>`
-              : agent.detected_model
-                ? `<span class="chip chip-model chip-model-auto" title="跟随工具默认模型">自动 · ${escapeHtml(agent.detected_model)}</span>`
-                : ""
-          }
+          ${cardModel ? `<span class="chip chip-model">${escapeHtml(cardModel)}</span>` : ""}
           ${agent.default_thinking ? `<span class="chip chip-thinking" title="默认思考等级">${escapeHtml(agent.default_thinking)}</span>` : ""}
         </div>
         <div class="muted truncate" style="font-size:11px;margin-top:2px">${escapeHtml(sub)}</div>
@@ -209,79 +205,46 @@ function renderDispatchOption(agent, preselect) {
   `;
 }
 
-const ALL_THINKING_LEVELS = ["off", "low", "medium", "high", "max"];
+function renderQuickThinkingField(singleAgent, activeModel) {
+  const thinkingState = resolveThinkingControlState(singleAgent, activeModel);
+  const effectiveThinking =
+    thinkingState.supported && thinkingState.levels.includes(draftThinkingLevel) ? draftThinkingLevel : "";
+  if (!thinkingState.visible) draftThinkingLevel = "";
+  return {
+    visible: thinkingState.visible,
+    html: `
+      <label for="dispatch-thinking-select" style="font-weight:550;color:var(--muted);font-size:12px">思考等级</label>
+      ${renderThinkingSelect({
+        selectId: "dispatch-thinking-select",
+        name: "thinking_level",
+        value: effectiveThinking,
+        state: thinkingState,
+      })}
+    `,
+  };
+}
 
 function renderQuickModelThinkingRow(agents, selectedTargets) {
   const selectedIds = [...selectedTargets];
   const selectedCount = selectedIds.length;
   const singleAgent = selectedCount === 1 ? agents.find((a) => a.id === selectedIds[0]) || null : null;
 
-  const thinkingUnsupported = Boolean(
-    singleAgent &&
-      (singleAgent.thinking_supported === false ||
-        (singleAgent.thinking_supported === undefined &&
-          singleAgent.kind === "device-worker" &&
-          Array.isArray(singleAgent.thinking_levels) &&
-          singleAgent.thinking_levels.length === 0))
-  );
-  const thinkingLevels =
-    singleAgent &&
-    singleAgent.kind === "device-worker" &&
-    Array.isArray(singleAgent.thinking_levels) &&
-    singleAgent.thinking_levels.length > 0
-      ? singleAgent.thinking_levels
-      : ALL_THINKING_LEVELS;
-  const effectiveThinking = thinkingLevels.includes(draftThinkingLevel) ? draftThinkingLevel : "";
-
-  const thinkingHtml = `
-    <label class="field">
-      <span>思考等级</span>
-      ${
-        thinkingUnsupported
-          ? `<select name="thinking_level" id="dispatch-thinking-select" disabled>
-              <option value="" selected>该工具不支持</option>
-            </select>`
-          : `<select name="thinking_level" id="dispatch-thinking-select">
-              <option value="" ${!effectiveThinking ? "selected" : ""}>跟随默认</option>
-              ${thinkingLevels
-                .map((lv) => `<option value="${escapeHtml(lv)}" ${effectiveThinking === lv ? "selected" : ""}>${escapeHtml(lv)}</option>`)
-                .join("")}
-            </select>`
-      }
-    </label>
-  `;
-
   if (selectedCount >= 2) {
     return `
-      ${thinkingHtml}
-      <div class="field">
-        <span>模型</span>
-        <div class="muted dispatch-multi-model-hint">多选时各 Agent 使用各自默认模型</div>
+      <div class="field" style="grid-column:1 / -1">
+        <div class="muted dispatch-multi-model-hint">多选时各 Agent 使用各自默认模型与思考等级</div>
       </div>
     `;
   }
 
-  const catalogEntries = [];
-  const seenModelIds = new Set();
-  const pushModelEntry = (id, label = "") => {
-    const clean = String(id || "").trim();
-    if (!clean || seenModelIds.has(clean)) return;
-    seenModelIds.add(clean);
-    catalogEntries.push({ id: clean, label: String(label || "").trim() });
-  };
-  if (singleAgent) {
-    pushModelEntry(singleAgent.detected_model);
-    if (Array.isArray(singleAgent.model_catalog)) {
-      for (const m of singleAgent.model_catalog) {
-        if (m && typeof m === "object") pushModelEntry(m.id, m.label);
-        else pushModelEntry(m);
-      }
-    }
-    if (Array.isArray(singleAgent.models)) {
-      for (const m of singleAgent.models) pushModelEntry(m);
-    }
-  }
-  const candidateModels = catalogEntries.map((m) => m.id);
+  const hintModel = singleAgent ? effectiveAgentModel(singleAgent) : "";
+  const catalogEntries = singleAgent
+    ? normalizeModelPickerEntries([
+        hintModel,
+        ...(Array.isArray(singleAgent.models) ? singleAgent.models : []),
+        ...(Array.isArray(singleAgent.model_catalog) ? singleAgent.model_catalog : []),
+      ])
+    : [];
   const strictCatalogIds = singleAgent?.capabilities_reported
     ? [
         ...new Set([
@@ -296,32 +259,32 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
       draftModel.trim() &&
       !strictCatalogIds.includes(draftModel.trim())
   );
-  const hintModel = singleAgent ? singleAgent.default_model || singleAgent.detected_model || "" : "";
-  const modelPlaceholder = hintModel ? `跟随 Agent 默认（${hintModel}）` : "跟随 Agent 默认";
+  const modelPlaceholder = hintModel ? `跟随默认（${hintModel}）` : "跟随默认";
+  const activeModel = draftModel.trim() || hintModel;
+  const thinkingField = renderQuickThinkingField(singleAgent, activeModel);
 
+  // 先选模型（左），再根据当前有效模型带出思考等级（右）。
   return `
-    ${thinkingHtml}
-    <label class="field">
-      <span>模型（可选）</span>
-      <input
-        type="text"
-        name="model"
-        id="dispatch-model-input"
-        list="dispatch-model-list"
-        value="${escapeHtml(draftModel)}"
-        placeholder="${escapeHtml(modelPlaceholder)}"
-      />
-      <datalist id="dispatch-model-list">
-        ${catalogEntries
-          .map((m) => `<option value="${escapeHtml(m.id)}"${m.label && m.label !== m.id ? ` label="${escapeHtml(m.label)}"` : ""}></option>`)
-          .join("")}
-      </datalist>
+    <div class="field">
+      <label for="${catalogEntries.length ? "dispatch-model-select" : "dispatch-model-input"}" style="font-weight:550;color:var(--muted);font-size:12px">模型（可选）</label>
+      ${renderModelPicker({
+        selectId: "dispatch-model-select",
+        inputId: "dispatch-model-input",
+        inputName: "model",
+        value: draftModel,
+        options: catalogEntries,
+        emptyLabel: modelPlaceholder,
+        customPlaceholder: "输入自定义模型 ID",
+      })}
       <div id="dispatch-model-hint" class="muted ${modelMismatch ? "" : "hidden"}" style="font-size:11px;color:var(--warning);margin-top:4px">${
         modelMismatch
           ? `提示：「${escapeHtml(draftModel.trim())}」不在该节点已上报的模型目录中（可用：${escapeHtml(strictCatalogIds.slice(0, 6).join("、"))}）`
           : ""
       }</div>
-    </label>
+    </div>
+    <div id="dispatch-thinking-box" class="field ${thinkingField.visible ? "" : "hidden"}">
+      ${thinkingField.html}
+    </div>
   `;
 }
 
@@ -870,33 +833,52 @@ export function renderDispatchModal(root, refreshFn) {
     root.querySelector("#dispatch-search-empty")?.classList.toggle("hidden", visibleCount > 0);
   });
 
-  const bindQuickModelThinkingEvents = () => {
-    root.querySelector("#dispatch-model-input")?.addEventListener("input", (e) => {
-      draftModel = e.target.value;
-      const hintEl = root.querySelector("#dispatch-model-hint");
-      if (!hintEl) return;
-      const selectedIds = Array.from(root.querySelectorAll('input[name="targets"]:checked')).map((el) => el.value);
-      const single = selectedIds.length === 1 ? agents.find((a) => a.id === selectedIds[0]) || null : null;
-      const allowed = single?.capabilities_reported
-        ? [
-            ...new Set([
-              ...(Array.isArray(single.model_catalog) ? single.model_catalog.map((m) => String(m?.id || "").trim()).filter(Boolean) : []),
-              ...(Array.isArray(single.models) ? single.models.map((m) => String(m || "").trim()).filter(Boolean) : []),
-            ]),
-          ]
-        : [];
-      const val = draftModel.trim();
-      if (single?.capabilities_reported && allowed.length > 0 && val && !allowed.includes(val)) {
-        hintEl.textContent = `提示：「${val}」不在该节点已上报的模型目录中（可用：${allowed.slice(0, 6).join("、")}）`;
-        hintEl.classList.remove("hidden");
-      } else {
-        hintEl.textContent = "";
-        hintEl.classList.add("hidden");
-      }
-    });
+  const bindQuickThinkingEvent = () => {
     root.querySelector("#dispatch-thinking-select")?.addEventListener("change", (e) => {
       draftThinkingLevel = e.target.value;
     });
+  };
+
+  const bindQuickModelThinkingEvents = () => {
+    const syncModelPairing = (rawVal) => {
+      draftModel = String(rawVal ?? "");
+      const selectedIds = Array.from(root.querySelectorAll('input[name="targets"]:checked')).map((el) => el.value);
+      const single = selectedIds.length === 1 ? agents.find((a) => a.id === selectedIds[0]) || null : null;
+      const hintEl = root.querySelector("#dispatch-model-hint");
+      if (hintEl) {
+        const allowed = single?.capabilities_reported
+          ? [
+              ...new Set([
+                ...(Array.isArray(single.model_catalog) ? single.model_catalog.map((m) => String(m?.id || "").trim()).filter(Boolean) : []),
+                ...(Array.isArray(single.models) ? single.models.map((m) => String(m || "").trim()).filter(Boolean) : []),
+              ]),
+            ]
+          : [];
+        const val = draftModel.trim();
+        if (single?.capabilities_reported && allowed.length > 0 && val && !allowed.includes(val)) {
+          hintEl.textContent = `提示：「${val}」不在该节点已上报的模型目录中（可用：${allowed.slice(0, 6).join("、")}）`;
+          hintEl.classList.remove("hidden");
+        } else {
+          hintEl.textContent = "";
+          hintEl.classList.add("hidden");
+        }
+      }
+      const thinkingBox = root.querySelector("#dispatch-thinking-box");
+      if (thinkingBox) {
+        const activeModel = draftModel.trim() || (single ? effectiveAgentModel(single) : "");
+        const nextField = renderQuickThinkingField(single, activeModel);
+        thinkingBox.classList?.toggle("hidden", !nextField.visible);
+        thinkingBox.innerHTML = nextField.html;
+        bindQuickThinkingEvent();
+      }
+    };
+    bindModelPicker({
+      root,
+      selectId: "dispatch-model-select",
+      inputId: "dispatch-model-input",
+      onChange: syncModelPairing,
+    });
+    bindQuickThinkingEvent();
   };
   bindQuickModelThinkingEvents();
 
@@ -1036,7 +1018,9 @@ export function renderDispatchModal(root, refreshFn) {
         const summarizeBy = targets.length >= 2 ? String(fd.get("summarize_by") || "").trim() : "";
         const summarizePrompt = summarizeBy ? String(fd.get("summarize_prompt") || "").trim() : "";
         const modelVal = targets.length === 1 ? String(fd.get("model") || "").trim() : "";
-        const thinkingVal = String(fd.get("thinking_level") || "").trim();
+        const singleTarget = targets.length === 1 ? agents.find((a) => a.id === targets[0]) || null : null;
+        const activeTargetModel = modelVal || (singleTarget ? effectiveAgentModel(singleTarget) : "");
+        const thinkingVal = targets.length === 1 && activeTargetModel ? String(fd.get("thinking_level") || "").trim() : "";
         const res = await api.dispatchTask({
           to: targets,
           title: String(fd.get("title") || "").trim(),

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   KNOWN_CLIS,
+  detectConfiguredModels,
   detectDefaultModel,
   discoverLocalWorkers,
   enrichWorkerSyncEntry,
@@ -171,7 +172,7 @@ export async function handleDeviceRoutes(ctx) {
         skills: spec.skills,
         tools: spec.tools,
         models,
-        default_model: "",
+        default_model: detected,
         detected_model: detected,
         default_thinking: "",
         thinking_levels: Array.isArray(spec.thinking?.levels) ? [...spec.thinking.levels] : [],
@@ -249,12 +250,14 @@ export async function handleDeviceRoutes(ctx) {
       "";
     const probed = spec ? await probeCliModels(spec, binPath) : [];
     const refreshedDetected = spec ? detectDefaultModel(spec.key) : "";
+    const configuredModels = spec ? detectConfiguredModels(spec.key) : [];
     const detectedModel = refreshedDetected || cur.detected_model || "";
     const mergedModels = [
       ...new Set(
         [
           detectedModel,
           ...probed,
+          ...configuredModels,
           ...(Array.isArray(cur.models) ? cur.models : []),
           ...(spec?.defaultModels || []),
         ]
@@ -265,6 +268,9 @@ export async function handleDeviceRoutes(ctx) {
 
     cur.models = mergedModels;
     cur.detected_model = detectedModel;
+    if (!cur.default_model && detectedModel) {
+      cur.default_model = detectedModel;
+    }
     if (!Array.isArray(cur.thinking_levels) && spec?.thinking?.levels) {
       cur.thinking_levels = [...spec.thinking.levels];
     }
@@ -274,6 +280,7 @@ export async function handleDeviceRoutes(ctx) {
       ok: true,
       worker_key: workerKey,
       models: mergedModels,
+      default_model: cur.default_model || "",
       detected_model: detectedModel,
       probed_count: probed.length,
     });

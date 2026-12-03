@@ -4,9 +4,15 @@ import { getAgentById, setState, store } from "../state.js";
 import {
   agentSourceLabel,
   bindBackdropClose,
+  bindModelPicker,
   copyText,
+  effectiveAgentModel,
   escapeHtml,
   formatRelativeTime,
+  normalizeModelPickerEntries,
+  renderModelPicker,
+  renderThinkingSelect,
+  resolveThinkingControlState,
   showToast,
   stateLabel,
   stateTone,
@@ -45,21 +51,16 @@ export function renderAgentDrawer(root, refreshFn) {
   const parentDev = isDeviceWorker
     ? (store.state?.devices || []).find((d) => d.id === agent.device_id)
     : null;
-  const catalogIds = Array.isArray(agent.model_catalog)
-    ? agent.model_catalog.map((m) => String(m?.id || m || "").trim()).filter(Boolean)
-    : [];
-  const modelOptions = [
-    ...new Set(
-      [agent.detected_model, ...catalogIds, ...(Array.isArray(agent.models) ? agent.models : [])]
-        .map((m) => String(m || "").trim())
-        .filter(Boolean)
-    ),
-  ];
+  const currentDefaultModel = effectiveAgentModel(agent);
+  const modelOptions = normalizeModelPickerEntries([
+    currentDefaultModel,
+    ...(Array.isArray(agent.models) ? agent.models : []),
+    ...(Array.isArray(agent.model_catalog) ? agent.model_catalog : []),
+  ]);
   const agentConstraints = Array.isArray(agent.constraints) ? agent.constraints.filter((c) => c && c.message) : [];
-  const modelPlaceholder = agent.detected_model
-    ? `留空跟随工具默认（当前：${agent.detected_model}）`
-    : "留空跟随工具默认";
+  const modelEmptyLabel = "跟随工具默认";
   const canProbeModels = Boolean(agent.is_local_worker && agent.worker_config?.has_model_probe);
+  const curThinking = String(agent.default_thinking || "").trim();
   // 仅当服务端明确标记不支持（thinking_supported === false），或离线单测未提供该标志且为空列表时才禁用。
   const thinkingUnsupported = Boolean(
     agent.thinking_supported === false ||
@@ -68,15 +69,7 @@ export function renderAgentDrawer(root, refreshFn) {
         Array.isArray(agent.thinking_levels) &&
         agent.thinking_levels.length === 0)
   );
-  const baseThinkingLevels =
-    isDeviceWorker && Array.isArray(agent.thinking_levels) && agent.thinking_levels.length > 0
-      ? agent.thinking_levels
-      : ["off", "low", "medium", "high", "max"];
-  const curThinking = String(agent.default_thinking || "").trim();
-  const thinkingOptions =
-    curThinking && !baseThinkingLevels.includes(curThinking)
-      ? [...baseThinkingLevels, curThinking]
-      : baseThinkingLevels;
+  const thinkingState = resolveThinkingControlState(agent, currentDefaultModel);
 
   root.innerHTML = `
     <div class="drawer-backdrop" data-drawer-backdrop>
@@ -158,33 +151,27 @@ export function renderAgentDrawer(root, refreshFn) {
                     : ""
                 }
               </div>
-              <input
-                id="drawer-default-model"
-                type="text"
-                name="default_model"
-                list="drawer-model-list"
-                value="${escapeHtml(agent.default_model || "")}"
-                placeholder="${escapeHtml(modelPlaceholder)}"
-              />
-              <datalist id="drawer-model-list">
-                ${modelOptions.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("")}
-              </datalist>
+              <div id="drawer-default-model-box">
+                ${renderModelPicker({
+                  selectId: "drawer-default-model-select",
+                  inputId: "drawer-default-model",
+                  inputName: "default_model",
+                  value: currentDefaultModel,
+                  options: modelOptions,
+                  emptyLabel: modelEmptyLabel,
+                  customPlaceholder: "输入自定义模型 ID",
+                })}
+              </div>
             </div>
-            <label class="field">
-              <span>默认思考等级</span>
-              ${
-                thinkingUnsupported
-                  ? `<select name="default_thinking" disabled>
-                      <option value="" selected>跟随默认（该工具不支持独立思考参数）</option>
-                    </select>`
-                  : `<select name="default_thinking">
-                      <option value="" ${!curThinking ? "selected" : ""}>跟随默认</option>
-                      ${thinkingOptions
-                        .map((lv) => `<option value="${escapeHtml(lv)}" ${curThinking === lv ? "selected" : ""}>${escapeHtml(lv)}</option>`)
-                        .join("")}
-                    </select>`
-              }
-            </label>
+            <div id="drawer-default-thinking-box" class="field ${thinkingState.visible ? "" : "hidden"}">
+              <label for="drawer-default-thinking" style="font-weight:550;color:var(--muted);font-size:12px">默认思考等级</label>
+              ${renderThinkingSelect({
+                selectId: "drawer-default-thinking",
+                name: "default_thinking",
+                value: curThinking,
+                state: thinkingState,
+              })}
+            </div>
           </div>
           <label class="field">
             <span>擅长标签（逗号分隔）</span>
@@ -341,27 +328,63 @@ export function renderAgentDrawer(root, refreshFn) {
     });
   });
 
+  let activeThinkingDraft = curThinking;
+  const syncDrawerThinkingBox = (modelVal) => {
+    const tBox = root.querySelector("#drawer-default-thinking-box");
+    const curSel = root.querySelector("#drawer-default-thinking");
+    if (curSel && !curSel.disabled) activeThinkingDraft = String(curSel.value ?? "");
+    const nextState = resolveThinkingControlState(agent, modelVal);
+    if (!nextState.visible || !nextState.supported) activeThinkingDraft = "";
+    else if (activeThinkingDraft && !nextState.levels.includes(activeThinkingDraft)) activeThinkingDraft = "";
+    if (!tBox) return;
+    tBox.classList?.toggle("hidden", !nextState.visible);
+    tBox.innerHTML = `
+      <label for="drawer-default-thinking" style="font-weight:550;color:var(--muted);font-size:12px">默认思考等级</label>
+      ${renderThinkingSelect({
+        selectId: "drawer-default-thinking",
+        name: "default_thinking",
+        value: activeThinkingDraft,
+        state: nextState,
+      })}
+    `;
+  };
+
+  const bindDrawerModelControl = () => {
+    bindModelPicker({
+      root,
+      selectId: "drawer-default-model-select",
+      inputId: "drawer-default-model",
+      onChange: syncDrawerThinkingBox,
+    });
+  };
+  bindDrawerModelControl();
+
   root.querySelector("#drawer-probe-models")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     if (btn) btn.disabled = true;
     try {
       const res = await api.probeWorkerModels(agent.device_id, agent.worker_key);
       const cnt = Number(res?.probed_count ?? res?.models?.length ?? 0);
-      // 就地刷新候选 datalist 与 placeholder，保留用户在抽屉表单里尚未保存的草稿。
-      const nextModels = [
-        ...new Set(
-          [res?.detected_model, ...(Array.isArray(res?.models) ? res.models : [])]
-            .map((m) => String(m || "").trim())
-            .filter(Boolean)
-        ),
-      ];
-      const dl = root.querySelector("#drawer-model-list");
-      if (dl && nextModels.length) {
-        dl.innerHTML = nextModels.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
-      }
-      const inp = root.querySelector("#drawer-default-model");
-      if (inp && res?.detected_model) {
-        inp.placeholder = `留空跟随工具默认（当前：${res.detected_model}）`;
+      // 就地刷新候选下拉框与默认提示，保留用户在抽屉表单里尚未保存的草稿。
+      const nextDefault = res?.default_model || res?.detected_model || "";
+      const nextModels = normalizeModelPickerEntries([
+        nextDefault,
+        ...(Array.isArray(res?.models) ? res.models : []),
+      ]);
+      const box = root.querySelector("#drawer-default-model-box");
+      const curInputVal = root.querySelector("#drawer-default-model")?.value || currentDefaultModel || nextDefault;
+      if (box && nextModels.length) {
+        box.innerHTML = renderModelPicker({
+          selectId: "drawer-default-model-select",
+          inputId: "drawer-default-model",
+          inputName: "default_model",
+          value: curInputVal,
+          options: nextModels,
+          emptyLabel: modelEmptyLabel,
+          customPlaceholder: "输入自定义模型 ID",
+        });
+        bindDrawerModelControl();
+        syncDrawerThinkingBox(curInputVal);
       }
       showToast(cnt > 0 ? `已探测到 ${cnt} 个可用模型` : "未探测到新模型，已同步当前列表");
       await refreshFn();
@@ -375,15 +398,24 @@ export function renderAgentDrawer(root, refreshFn) {
   root.querySelector("#drawer-agent-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const submittedModel = String(fd.get("default_model") || "").trim();
+    const submitThinkingState = resolveThinkingControlState(agent, submittedModel);
     const patch = {
       name: String(fd.get("name") || "").trim(),
       summary: String(fd.get("summary") || "").trim(),
       note: String(fd.get("note") || "").trim(),
       role: String(fd.get("role") || "worker"),
       approval_policy: String(fd.get("approval_policy") || "never"),
-      default_model: String(fd.get("default_model") || "").trim(),
-      // 当思考等级选择器处于禁用状态时不覆写 default_thinking，避免误清空已有配置。
-      ...(!thinkingUnsupported ? { default_thinking: String(fd.get("default_thinking") ?? "").trim() } : {}),
+      default_model: submittedModel,
+      // 当工具本身不支持思考等级时不得覆写清空；若工具支持但未选模型或模型不支持，则跟随清空。
+      ...(!thinkingUnsupported
+        ? {
+            default_thinking:
+              submitThinkingState.visible && submitThinkingState.supported
+                ? String(fd.get("default_thinking") ?? "").trim()
+                : "",
+          }
+        : {}),
       skills: String(fd.get("skills") || "")
         .split(",")
         .map((s) => s.trim())

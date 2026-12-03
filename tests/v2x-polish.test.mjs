@@ -258,7 +258,7 @@ test("模块 1 (#62): 模型目录/约束迁移、兼容 string[] 与派前防�
     });
     const modalRoot = mockContainer();
     renderDispatchModal(modalRoot, async () => {});
-    assert.ok(modalRoot.innerHTML.includes('list="dispatch-model-list"'));
+    assert.ok(modalRoot.innerHTML.includes('id="dispatch-model-select"'));
     assert.ok(modalRoot.innerHTML.includes('value="gpt-5.4"'));
     assert.ok(modalRoot.innerHTML.includes("受限不可派单：API 额度已耗尽"));
     assert.ok(modalRoot.innerHTML.includes("disabled"));

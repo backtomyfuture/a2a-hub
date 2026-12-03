@@ -113,7 +113,7 @@ export function renderAddWorkerModal(root, refreshFn) {
                     <input type="text" name="default_model" list="add-worker-model-list" placeholder="留空跟随工具默认" />
                     <datalist id="add-worker-model-list"></datalist>
                   </label>
-                  <label class="field">
+                  <label id="add-worker-thinking-box" class="field hidden">
                     <span>默认思考等级</span>
                     <select name="default_thinking">
                       <option value="">跟随默认</option>
@@ -160,6 +160,18 @@ export function renderAddWorkerModal(root, refreshFn) {
   const formEl = root.querySelector("#form-add-worker");
   if (!formEl) return;
 
+  const syncThinkingVisibility = (modelVal) => {
+    const box = formEl.querySelector("#add-worker-thinking-box");
+    const thinkingSel = formEl.querySelector('select[name="default_thinking"]');
+    const hasModel = Boolean(String(modelVal || "").trim());
+    box?.classList?.toggle("hidden", !hasModel);
+    if (!hasModel && thinkingSel) thinkingSel.value = "";
+  };
+
+  formEl.querySelector('input[name="default_model"]')?.addEventListener("input", (e) => {
+    syncThinkingVisibility(e.target?.value);
+  });
+
   const presetSel = formEl.querySelector("#select-worker-preset");
   presetSel?.addEventListener("change", () => {
     const p = presets.find((x) => x.key === presetSel.value);
@@ -170,12 +182,12 @@ export function renderAddWorkerModal(root, refreshFn) {
     formEl.querySelector('input[name="resume_command"]').value = p.resume_command || "";
     formEl.querySelector('textarea[name="summary"]').value = p.summary || "";
     const modelInput = formEl.querySelector('input[name="default_model"]');
+    const nextModelVal = p.default_model || p.detected_model || "";
     if (modelInput) {
-      modelInput.value = p.default_model || "";
-      modelInput.placeholder = p.detected_model
-        ? `留空跟随工具默认（当前：${p.detected_model}）`
-        : "留空跟随工具默认";
+      modelInput.value = nextModelVal;
+      modelInput.placeholder = "留空跟随工具默认";
     }
+    syncThinkingVisibility(nextModelVal);
     const modelList = formEl.querySelector("#add-worker-model-list");
     if (modelList) {
       const candidates = [
