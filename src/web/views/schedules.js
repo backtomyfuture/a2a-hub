@@ -550,9 +550,7 @@ function bindScheduleListEvents(listRoot, schedules, container, refreshFn, syncL
         return;
       }
       try {
-        const res = target.driver === "hub"
-          ? await api.ackHubSchedule(schId)
-          : await api.ackSchedule(agentId, schId);
+        const res = await api.ackSchedule(schId, target.driver === "hub" ? null : agentId);
         showToast(
           res?.skipped_window
             ? `已忽略「${target.name}」本次超时，已顺延至下个周期`
@@ -576,8 +574,7 @@ function bindScheduleListEvents(listRoot, schedules, container, refreshFn, syncL
       if (!target) return;
       btn.disabled = true;
       try {
-        if (target.driver === "hub") await api.triggerHubSchedule(schId);
-        else await api.triggerSchedule(agentId, schId);
+        await api.triggerSchedule(schId, {}, target.driver === "hub" ? null : agentId);
         showToast(`已触发「${target.name}」`);
         await refreshFn();
       } catch (err) {
@@ -599,8 +596,7 @@ function bindScheduleListEvents(listRoot, schedules, container, refreshFn, syncL
       if (!target) return;
       const isEdge = target.driver !== "hub";
       try {
-        if (isEdge) await api.upsertSchedule(agentId, schId, { enabled: nextEnabled });
-        else await api.upsertHubSchedule(schId, { enabled: nextEnabled });
+        await api.upsertSchedule(schId, { enabled: nextEnabled }, isEdge ? agentId : null);
         showToast(nextEnabled ? (isEdge ? "已恢复告警" : "已启用") : (isEdge ? "已静默告警" : "已暂停"));
         await refreshFn();
       } catch (err) {

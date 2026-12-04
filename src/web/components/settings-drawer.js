@@ -80,21 +80,16 @@ function buildAuthorizedClients(creds = [], sessions = []) {
 
 function renderClientRow(item) {
   const { cred, session: sess, isEphemeral } = item;
-  const isLegacyToken = Boolean(!isEphemeral && cred && !cred.via_oauth && cred.has_token);
   const badges = [
     sess ? `<span class="pill pill-success">使用中</span>` : "",
-    isLegacyToken ? `<span class="pill">旧 Token</span>` : "",
-    isEphemeral ? `<span class="pill">本机直连</span>` : "",
   ]
     .filter(Boolean)
     .join("");
 
   let metaText = "";
   if (sess) {
-    const via = sess.client_label || (sess.transport === "stdio" ? "本机 CLI" : "HTTP");
+    const via = sess.client_label || "HTTP";
     metaText = `${via} · ${formatRelativeTime(sess.last_active_at)}活跃`;
-  } else if (isLegacyToken) {
-    metaText = `${cred.token_prefix ? `${cred.token_prefix} · ` : ""}${formatRelativeTime(cred.created_at)}创建`;
   } else {
     metaText = `授权于 ${formatRelativeTime(cred?.created_at)}`;
   }
@@ -119,21 +114,19 @@ function renderClientRow(item) {
 
 function renderMcpOutletSection(state) {
   const mcpUrl = defaultMcpUrl(state);
-  const authRequired = Boolean(state?.auth_required);
   const items = buildAuthorizedClients(
     loadedControllers?.credentials || [],
     loadedControllers?.sessions || []
   );
   const activeCount = items.filter((item) => Boolean(item.session)).length;
-  const leadText = authRequired
-    ? "把下方地址粘贴到 Claude、Cursor、Antigravity 等客户端的 MCP 设置中，点击连接并在浏览器确认授权即可指挥中台。"
-    : "把下方地址粘贴到 Claude、Cursor、Antigravity 等客户端的 MCP 设置中即可直接连接指挥中台。";
+  const leadText =
+    "把下方地址粘贴到 Claude、Cursor、Antigravity 等客户端的 MCP 设置中，点击连接并在浏览器确认授权即可指挥中台。";
 
   return `
         <section class="card" style="background:var(--bg);margin-bottom:16px">
           <div class="row-between" style="margin-bottom:6px">
             <h3 class="section-title" style="font-size:14px;margin:0">MCP 接入</h3>
-            ${authRequired ? '<span class="pill pill-primary">OAuth 授权</span>' : '<span class="pill">本机免密</span>'}
+            <span class="pill pill-primary">OAuth 授权</span>
           </div>
           <p class="muted" style="margin:0 0 10px;font-size:12px">${escapeHtml(leadText)}</p>
           <div class="mcp-url-bar">
@@ -150,11 +143,6 @@ function renderMcpOutletSection(state) {
               ? `<ul class="mcp-ctl-list">${items.map(renderClientRow).join("")}</ul>`
               : `<div class="mcp-empty-box">还没有已授权的客户端。复制上方地址到 Claude、Cursor 等客户端完成授权后会出现在这里。</div>`
           }
-          ${
-            authRequired
-              ? ""
-              : `<div class="mcp-note-bar">当前为本机免密模式；若需公网远程访问或浏览器 OAuth 授权，请先设置访问口令。</div>`
-          }
         </section>
   `;
 }
@@ -169,8 +157,8 @@ export function renderSettingsDrawer(root, refreshFn = null) {
   if (!loadedSettings && !loadingSettings) {
     loadingSettings = true;
     void Promise.all([
-      api.getSettings().catch(() => ({ hub_url: s.hub_url, public_key: s.public_key, notifier: {} })),
-      api.listControllers().catch(() => ({ credentials: [], sessions: [], mcp_url: "", convertible_leaders: [] })),
+      api.getSettings().catch(() => ({ hub_url: s.hub_url, notifier: {} })),
+      api.listControllers().catch(() => ({ credentials: [], sessions: [], mcp_url: "" })),
     ])
       .then(([settingsRes, controllersRes]) => {
         loadedSettings = settingsRes;
@@ -224,11 +212,12 @@ export function renderSettingsDrawer(root, refreshFn = null) {
 
         ${renderMcpOutletSection(s)}
 
-                <section class="card" style="background:var(--bg);margin-bottom:16px">
+        <form id="settings-form">
+        <section class="card" style="background:var(--bg);margin-bottom:16px">
           <h3 class="section-title" style="font-size:14px;margin-bottom:6px">手机 / 飞书实时提醒</h3>
           <p class="muted" style="margin:0 0 12px;font-size:12px">当有协作步骤等你确认、Agent 提问或出错时，实时把直达链接推送到手机或飞书。</p>
 
-          <form id="settings-notifier-form" class="stack-md">
+          <div class="stack-md">
             <label class="field">
               <span>外部访问网址（通知里的直达链接用）</span>
               <input type="url" name="public_url" value="${escapeHtml(loadedSettings?.hub_url || s.hub_url || "")}" placeholder="https://hub.example.com" />
@@ -266,7 +255,7 @@ export function renderSettingsDrawer(root, refreshFn = null) {
               <button type="button" class="btn btn-secondary btn-sm" id="btn-test-notifier">发送测试告警</button>
               <button type="submit" class="btn btn-primary btn-sm">保存设置</button>
             </div>
-          </form>
+          </div>
         </section>
 
         <section class="card" style="background:var(--bg);margin-bottom:16px">
@@ -276,7 +265,7 @@ export function renderSettingsDrawer(root, refreshFn = null) {
             <span class="pill ${ap.links_enabled ? "pill-success" : ""}">一次性确认链接 · ${ap.links_enabled ? "已开启" : "未开启"}</span>
             <span class="pill ${feishuOn ? "pill-success" : ""}">飞书应用 · ${escapeHtml(feishuStateText)}</span>
           </div>
-          <form id="settings-approval-form" class="stack-md">
+          <div class="stack-md">
             <label class="field" style="flex-direction:row;align-items:center;gap:8px">
               <input type="checkbox" name="approval_links" ${ap.links_enabled ? "checked" : ""} />
               <span>在通知里附带一次性确认链接（打开后需再点一次确认）</span>
@@ -321,21 +310,9 @@ export function renderSettingsDrawer(root, refreshFn = null) {
               <span></span>
               <button type="submit" class="btn btn-primary btn-sm">保存确认设置</button>
             </div>
-          </form>
-        </section>
-
-        <details class="adv-details card" style="background:var(--bg)">
-          <summary style="font-weight:600">高级安全信息（接入地址与防篡改公钥）</summary>
-          <div class="stack-sm" style="margin-top:10px">
-            <div class="muted" style="font-size:12px">中台地址：<span class="mono">${escapeHtml(s.hub_url || "-")}</span></div>
-            <div class="muted" style="font-size:12px">登录口令保护：${s.auth_required ? "已开启 ✓" : "未设置（仅本机开放模式）"}</div>
-            <div class="field" style="margin-top:6px">
-              <span>防篡改验签公钥（只读，分发给电脑端校验）</span>
-              <div class="code-box" style="max-height:110px">${escapeHtml(s.public_key || "")}</div>
-            </div>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-pubkey" style="align-self:flex-start">复制公钥</button>
           </div>
-        </details>
+        </section>
+        </form>
       </aside>
     </div>
   `;
@@ -345,10 +322,6 @@ export function renderSettingsDrawer(root, refreshFn = null) {
   });
   root.querySelector("#settings-drawer-close")?.addEventListener("click", () => {
     setState({ showSettingsDrawer: false });
-  });
-
-  root.querySelector("#btn-copy-pubkey")?.addEventListener("click", () => {
-    copyText(s.public_key || "", "已复制 Hub 审批公钥");
   });
 
   root.querySelector("#btn-test-notifier")?.addEventListener("click", async () => {
@@ -361,28 +334,8 @@ export function renderSettingsDrawer(root, refreshFn = null) {
     }
   });
 
-  root.querySelector("#settings-approval-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    try {
-      await api.saveSettings({
-        approval_links: fd.get("approval_links") === "on",
-        approval_link_ttl_min: String(fd.get("approval_link_ttl_min") || "30"),
-        approval_timeout_min: String(fd.get("approval_timeout_min") ?? "1440"),
-        feishu_app_id: String(fd.get("feishu_app_id") || "").trim(),
-        feishu_app_secret: String(fd.get("feishu_app_secret") || "").trim(),
-        feishu_approvers: String(fd.get("feishu_approvers") || "").trim(),
-        feishu_chat_id: String(fd.get("feishu_chat_id") || "").trim(),
-      });
-      loadedSettings = await api.getSettings();
-      showToast("审批设置已保存到 app.env");
-      renderSettingsDrawer(root);
-    } catch (err) {
-      showToast(err.message, true);
-    }
-  });
-
-  root.querySelector("#settings-notifier-form")?.addEventListener("submit", async (e) => {
+  // 统一表单提交，防止仅保存某一组设置时丢弃另一组尚未保存的编辑并保持 refreshFn 传入。
+  root.querySelector("#settings-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     try {
@@ -394,10 +347,18 @@ export function renderSettingsDrawer(root, refreshFn = null) {
         telegram_bot_token: String(fd.get("telegram_bot_token") || "").trim(),
         telegram_chat_id: String(fd.get("telegram_chat_id") || "").trim(),
         notify_webhook: String(fd.get("notify_webhook") || "").trim(),
+        approval_links: fd.get("approval_links") === "on",
+        approval_link_ttl_min: String(fd.get("approval_link_ttl_min") || "30"),
+        approval_timeout_min: String(fd.get("approval_timeout_min") ?? "1440"),
+        feishu_app_id: String(fd.get("feishu_app_id") || "").trim(),
+        feishu_app_secret: String(fd.get("feishu_app_secret") || "").trim(),
+        feishu_approvers: String(fd.get("feishu_approvers") || "").trim(),
+        feishu_chat_id: String(fd.get("feishu_chat_id") || "").trim(),
       });
       loadedSettings = await api.getSettings();
-      showToast("通知配置已保存到 app.env");
-      renderSettingsDrawer(root);
+      if (typeof refreshFn === "function") await refreshFn();
+      showToast("设置已保存到 app.env");
+      renderSettingsDrawer(root, refreshFn);
     } catch (err) {
       showToast(err.message, true);
     }

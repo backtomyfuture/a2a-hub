@@ -1,19 +1,17 @@
 import { api } from "../api.js";
 import { setState, store } from "../state.js";
 import { bindBackdropClose, copyText, escapeHtml, showToast } from "../utils.js";
-import { bindAgentOnboardingEvents, getPreferredMcpTab, renderAgentOnboardingSection } from "./onboarding-box.js";
+import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
 
 let modalTab = "agent";
 let selectedTemplateId = "generic";
 let selectedJoinPlatform = "unix";
-let selectedMcpConfigTab = "http_json";
 let createdResult = null;
 
 export function resetAddModalState(defaultTab = "agent") {
   modalTab = defaultTab;
   selectedTemplateId = "generic";
   selectedJoinPlatform = "unix";
-  selectedMcpConfigTab = "http_json";
   createdResult = null;
 }
 
@@ -27,7 +25,6 @@ const FALLBACK_TEMPLATES = [
     transport: "poll",
     poll_interval_min: 5,
     connect_mode: "mcp",
-    preferred_connect: "mcp",
     mcp_auth_style: "oauth",
     badge: "MCP · 推荐",
     summary_hint: "",
@@ -41,7 +38,6 @@ const FALLBACK_TEMPLATES = [
     transport: "longpoll",
     poll_interval_min: 2,
     connect_mode: "http",
-    preferred_connect: "http",
     badge: "Leader · VM 自愈保活",
     summary_hint: "云端主调度 Agent，负责拆解目标并编排本机与云端 Worker 协同完成",
   },
@@ -54,7 +50,6 @@ const FALLBACK_TEMPLATES = [
     transport: "poll",
     poll_interval_min: 5,
     connect_mode: "http",
-    preferred_connect: "http",
     badge: "HTTP · 兜底",
     summary_hint: "",
   },
@@ -125,12 +120,6 @@ export function renderAddModal(root, refreshFn) {
         promptText: createdResult.copyText,
         mcpOnboarding: createdResult.mcpOnboarding,
         connectMode: createdResult.connectMode || "http",
-        mcpTab: selectedMcpConfigTab,
-        platform: createdResult.platform || "",
-        onChange: ({ mcpTab }) => {
-          selectedMcpConfigTab = mcpTab;
-          renderAddModal(root, refreshFn);
-        },
       });
     }
     root.querySelector("#btn-copy-created")?.addEventListener("click", () => {
@@ -193,7 +182,7 @@ export function renderAddModal(root, refreshFn) {
         : tpl.transport === "longpoll"
           ? "实时在线等待"
           : `每 ${tpl.poll_interval_min || 5} 分钟检查一次`;
-      const isMcpTpl = (tpl.connect_mode || tpl.preferred_connect) === "mcp";
+      const isMcpTpl = tpl.connect_mode === "mcp";
       const connectHint = isMcpTpl ? "MCP 原生直连" : "HTTP / CLI 提示词接入";
       return `已套用「${tpl.name}」推荐设置：${roleTxt} · ${transTxt} · ${connectHint}。`;
     };
@@ -257,7 +246,6 @@ export function renderAddModal(root, refreshFn) {
         const createdPlatform = res.agent?.platform || selectedTemplateId;
         const createdRole = res.agent?.role || String(fd.get("role") || curTpl.role || "worker");
         const createdWebhookUrl = String(fd.get("webhook_url") || "").trim();
-        selectedMcpConfigTab = getPreferredMcpTab(res.mcp_onboarding, createdPlatform);
         createdResult = {
           kind: "agent",
           title: `Agent「${res.agent.name}」已创建并立即激活`,
@@ -266,7 +254,6 @@ export function renderAddModal(root, refreshFn) {
           copyText: res.onboarding_prompt,
           mcpOnboarding: createdMode === "mcp" ? (res.mcp_onboarding || null) : null,
           connectMode: createdMode,
-          authStyle: res.mcp_onboarding?.auth_style || curTpl.mcp_auth_style || "oauth",
           role: createdRole,
           platform: createdPlatform,
           webhookPending: chosenTransport === "webhook" && !createdWebhookUrl,
@@ -321,7 +308,7 @@ function renderAgentForm(templates, activeTpl) {
       : `每 ${activeTpl.poll_interval_min || 5} 分钟检查一次`;
   const hint =
     activeTpl.hint ||
-    `已套用「${activeTpl.name}」推荐设置：${roleTxt} · ${transTxt} · ${(activeTpl.connect_mode || activeTpl.preferred_connect) === "mcp" ? "MCP 原生直连" : "HTTP / CLI 提示词接入"}。`;
+    `已套用「${activeTpl.name}」推荐设置：${roleTxt} · ${transTxt} · ${activeTpl.connect_mode === "mcp" ? "MCP 原生直连" : "HTTP / CLI 提示词接入"}。`;
 
   return `
     <form id="form-create-agent" class="stack-md">
@@ -480,7 +467,6 @@ export function renderResultStep(res) {
               promptText: res.copyText,
               mcpOnboarding: res.mcpOnboarding,
               connectMode,
-              mcpTab: selectedMcpConfigTab,
               platform: res.platform || "",
               role: res.role || "worker",
             })

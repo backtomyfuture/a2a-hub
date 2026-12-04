@@ -1,7 +1,9 @@
 import { api } from "../api.js";
 import { agentAvatar, agentStatusOf, deviceAvatar, uiIcon } from "../icons.js";
 import { setState, store } from "../state.js";
-import { ALL_THINKING_LEVELS, agentSourceLabel, bindBackdropClose, bindModelPicker, effectiveAgentModel, escapeHtml, formatBytes, normalizeModelPickerEntries, renderModelPicker, renderThinkingSelect, resolveThinkingControlState, showToast, sortAgentsForDisplay, sortDevicesForDisplay, uploadFilesToAttachments } from "../utils.js";
+import { ALL_THINKING_LEVELS, agentSourceLabel, bindBackdropClose, bindModelPicker, effectiveAgentModel, escapeHtml, normalizeModelPickerEntries, renderModelPicker, renderThinkingSelect, resolveThinkingControlState, showToast, sortAgentsForDisplay, uploadFilesToAttachments } from "../utils.js";
+import { groupAgentsByDevice, pickSuggestedStepAgents, renderAgentPills } from "./agent-picker.js";
+import { appendPendingFiles, bindPendingFileList } from "./file-upload-list.js";
 
 let pendingFiles = [];
 let draftGoal = "";
@@ -46,109 +48,6 @@ export function resetDispatchModalState() {
   customSteps = [
     { key: "step-1", name: "第 1 步", agents: [], instruction: "", confirm_after: false },
   ];
-}
-
-function appendPendingFiles(fileList) {
-  for (const f of Array.from(fileList || [])) {
-    if (!f) continue;
-    const dup = pendingFiles.some((x) => x.name === f.name && x.size === f.size && x.lastModified === f.lastModified);
-    if (!dup) pendingFiles.push(f);
-  }
-}
-
-function groupEnabledAgents(rawAgents, devices) {
-  const agents = sortAgentsForDisplay(rawAgents);
-  const devOrder = sortDevicesForDisplay(devices);
-  const devMap = new Map(devices.map((d) => [d.id, d]));
-  const groups = [];
-  const handledDeviceIds = new Set();
-
-  for (const d of devOrder) {
-    const items = agents.filter((a) => a.kind === "device-worker" && a.device_id === d.id);
-    if (!items.length) continue;
-    handledDeviceIds.add(d.id);
-    groups.push({
-      id: `dev:${d.id}`,
-      title: d.name || d.id,
-      subtitle: d.id,
-      isLocal: Boolean(d.is_local),
-      device: d,
-      items,
-    });
-  }
-
-  for (const a of agents) {
-    if (a.kind !== "device-worker" || !a.device_id || handledDeviceIds.has(a.device_id)) continue;
-    handledDeviceIds.add(a.device_id);
-    const items = agents.filter((x) => x.kind === "device-worker" && x.device_id === a.device_id);
-    const d = devMap.get(a.device_id);
-    groups.push({
-      id: `dev:${a.device_id}`,
-      title: d?.name || a.device_name || a.device_id,
-      subtitle: a.device_id,
-      isLocal: Boolean(d?.is_local),
-      device: d || { id: a.device_id },
-      items,
-    });
-  }
-
-  const cloudItems = agents.filter((a) => a.kind !== "device-worker");
-  if (cloudItems.length) {
-    groups.push({
-      id: "cloud",
-      title: "云端 / 独立 Agent",
-      subtitle: "",
-      isLocal: false,
-      items: cloudItems,
-    });
-  }
-
-  return groups;
-}
-
-function suggestStepAgentsClient(playbook, agents) {
-  const enabledMap = new Map(agents.map((a) => [a.id, a]));
-  const out = {};
-  const codeIds = new Set();
-  for (const step of playbook?.steps || []) {
-    const saved = (step.default_agents || []).filter((id) => enabledMap.has(id));
-    if (saved.length) {
-      out[step.key] = [...saved];
-      if (step.key === "code") saved.forEach((id) => codeIds.add(id));
-      continue;
-    }
-    if (!agents.length) {
-      out[step.key] = [];
-      continue;
-    }
-    const hints = (step.skill_hints || []).map((x) => String(x).toLowerCase());
-    const ranked = [...agents].sort((a, b) => {
-      const score = (ag) => {
-        let sc = ag.online ? 100 : 0;
-        if (step.prefer_leader && ag.role === "leader") sc += 60;
-        if (!step.prefer_leader && ag.role !== "leader") sc += 15;
-        const sk = new Set((ag.skills || []).map((x) => String(x).toLowerCase()));
-        const blob = `${ag.summary || ""} ${ag.name || ""} ${ag.worker_key || ""}`.toLowerCase();
-        for (const h of hints) {
-          if (sk.has(h)) sc += 25;
-          else if (blob.includes(h)) sc += 10;
-        }
-        if (step.key === "verify" && codeIds.has(ag.id)) sc -= 40;
-        return sc;
-      };
-      return score(b) - score(a);
-    });
-    if (step.mode === "parallel") {
-      const workers = ranked.filter((a) => a.role !== "leader");
-      const pool = workers.length >= 2 ? workers : ranked;
-      out[step.key] = pool.slice(0, Math.min(2, pool.length)).map((a) => a.id);
-    } else {
-      const pick = ranked[0]?.id ? [ranked[0].id] : [];
-      out[step.key] = pick;
-      if (step.key === "code" && pick[0]) codeIds.add(pick[0]);
-    }
-  }
-  return out;
 }
 
 function renderDispatchOption(agent, preselect) {
@@ -428,14 +327,7 @@ function renderTemplateModeBody(agents, playbooks) {
   const activePb = playbooks.find((p) => p.id === store.dispatchPlaybookId) || playbooks[0];
   if (tplLastPlaybookId !== activePb.id) {
     tplLastPlaybookId = activePb.id;
-    const rawSuggested =
-      activePb.suggested_agents && typeof activePb.suggested_agents === "object"
-        ? activePb.suggested_agents
-        : suggestStepAgentsClient(activePb, agents);
-    tplStepAgents = {};
-    for (const [k, list] of Object.entries(rawSuggested)) {
-      tplStepAgents[k] = Array.isArray(list) ? [...list] : [];
-    }
+    tplStepAgents = pickSuggestedStepAgents(activePb);
     tplSkippedSteps = new Set();
     tplConfirmOverrides = {};
     tplInstructionOverrides = {};
@@ -516,19 +408,12 @@ function renderTemplateModeBody(agents, playbooks) {
                 ${
                   isSkipped
                     ? `<div class="muted" style="font-size:12px">已跳过此步，将自动把上一步结果转给下一步。</div>`
-                    : `<div class="step-agent-pills">
-                        ${agents
-                          .map(
-                            (ag) => `
-                          <label class="step-agent-pill">
-                            <input type="checkbox" data-tpl-step-agent="${escapeHtml(st.key)}" value="${escapeHtml(ag.id)}" ${selectedSet.has(ag.id) ? "checked" : ""} />
-                            ${agentAvatar(ag, { size: "xs" })}
-                            <span>${escapeHtml(ag.name)}</span>
-                          </label>
-                        `
-                          )
-                          .join("")}
-                      </div>
+                    : `${renderAgentPills({
+                        agents,
+                        selectedIds: tplStepAgents[st.key] || [],
+                        dataAttr: "data-tpl-step-agent",
+                        dataValue: st.key,
+                      })}
                       <details class="adv-details">
                         <summary>微调这一步的具体要求</summary>
                         <textarea rows="2" data-tpl-instr="${escapeHtml(st.key)}">${escapeHtml(instrVal)}</textarea>
@@ -591,19 +476,12 @@ function renderCustomModeBody(agents) {
                     }
                   </div>
                 </div>
-                <div class="step-agent-pills">
-                  ${agents
-                    .map(
-                      (ag) => `
-                    <label class="step-agent-pill">
-                      <input type="checkbox" data-custom-step-agent="${idx}" value="${escapeHtml(ag.id)}" ${selectedSet.has(ag.id) ? "checked" : ""} />
-                      ${agentAvatar(ag, { size: "xs" })}
-                      <span>${escapeHtml(ag.name)}</span>
-                    </label>
-                  `
-                    )
-                    .join("")}
-                </div>
+                ${renderAgentPills({
+                  agents,
+                  selectedIds: st.agents || [],
+                  dataAttr: "data-custom-step-agent",
+                  dataValue: idx,
+                })}
                 <input type="text" data-custom-step-instr="${idx}" value="${escapeHtml(st.instruction || "")}" placeholder="这一步具体要做什么（可选，留空自动继承总目标或上一步结果）" />
               </div>
             `;
@@ -640,7 +518,7 @@ export function renderDispatchModal(root, refreshFn) {
   const agents = sortAgentsForDisplay((store.state?.agents || []).filter((a) => a.enabled));
   const devices = store.state?.devices || [];
   const playbooks = store.state?.playbooks || [];
-  const groups = groupEnabledAgents(agents, devices);
+  const groups = groupAgentsByDevice(agents, devices);
   const preselect = new Set(store.dispatchPreselect || []);
   const contextId = store.dispatchContextId || "";
   const mode = contextId ? "quick" : (store.dispatchMode || "quick");
@@ -755,33 +633,7 @@ export function renderDispatchModal(root, refreshFn) {
   const fileInputEl = root.querySelector("#dispatch-file-input");
   const dropzoneEl = root.querySelector("#dispatch-dropzone");
   const renderPendingFiles = () => {
-    if (!fileListEl) return;
-    if (!pendingFiles.length) {
-      fileListEl.innerHTML = "";
-      return;
-    }
-    fileListEl.innerHTML = pendingFiles
-      .map(
-        (f, idx) => `
-      <span class="attachment-chip">
-        <span>📎</span>
-        <span class="attachment-name truncate">${escapeHtml(f.name)}</span>
-        <span class="attachment-size">${escapeHtml(formatBytes(f.size))}</span>
-        <button type="button" class="btn btn-ghost btn-sm attachment-action-btn" data-remove-dispatch-file="${idx}" title="移除">×</button>
-      </span>
-    `
-      )
-      .join("");
-    fileListEl.querySelectorAll("[data-remove-dispatch-file]").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const idx = Number(btn.getAttribute("data-remove-dispatch-file"));
-        if (Number.isInteger(idx) && idx >= 0) {
-          pendingFiles.splice(idx, 1);
-          renderPendingFiles();
-        }
-      });
-    });
+    bindPendingFileList(fileListEl, () => pendingFiles, { attrName: "data-remove-dispatch-file" });
   };
   renderPendingFiles();
 
@@ -794,7 +646,7 @@ export function renderDispatchModal(root, refreshFn) {
     fileInputEl?.click();
   });
   fileInputEl?.addEventListener("change", () => {
-    appendPendingFiles(fileInputEl.files);
+    appendPendingFiles(pendingFiles, fileInputEl.files);
     fileInputEl.value = "";
     renderPendingFiles();
   });
@@ -808,7 +660,7 @@ export function renderDispatchModal(root, refreshFn) {
   dropzoneEl?.addEventListener("drop", (e) => {
     e.preventDefault();
     dropzoneEl.classList.remove("is-dragover");
-    appendPendingFiles(e.dataTransfer?.files);
+    appendPendingFiles(pendingFiles, e.dataTransfer?.files);
     renderPendingFiles();
   });
 

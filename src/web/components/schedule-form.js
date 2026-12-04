@@ -5,13 +5,14 @@ import {
   humanToCron,
   previewNextRunText,
 } from "../cron-human.js";
-import { agentAvatar, uiIcon } from "../icons.js";
+import { uiIcon } from "../icons.js";
 import { store } from "../state.js";
 import {
   agentDisplayName,
   escapeHtml,
   sortAgentsForDisplay,
 } from "../utils.js";
+import { pickSuggestedStepAgents, renderAgentPills } from "./agent-picker.js";
 
 export const MAX_HUB_SCHEDULE_STEPS = 6;
 
@@ -38,7 +39,7 @@ export const EDGE_EVERY_PRESETS = [
   { id: "15m", min: 15, label: "每 15 分钟" },
   { id: "1h", min: 60, label: "每小时" },
   { id: "1d", min: 1440, label: "每天一次" },
-  { id: "6d", min: 8640, label: "每 6 天一次（如 iPad 续签）" },
+  { id: "6d", min: 8640, label: "每 6 天一次" },
   { id: "7d", min: 10080, label: "每周一次" },
 ];
 
@@ -74,31 +75,6 @@ export function buildEdgeQuickSnippets({ hubUrl, schId, schName, every }) {
 
 export function resolveHubTimezone() {
   return store.state?.hub_timezone || "Asia/Shanghai";
-}
-
-function suggestStepAgentsClient(playbook, agents) {
-  const enabledAgents = (agents || []).filter((a) => a.enabled);
-  const enabledMap = new Map(enabledAgents.map((a) => [a.id, a]));
-  const out = {};
-  for (const step of playbook?.steps || []) {
-    const saved = (step.default_agents || []).filter((id) => enabledMap.has(id));
-    if (saved.length) {
-      out[step.key] = [...saved];
-      continue;
-    }
-    const ranked = [...enabledAgents].sort((a, b) => {
-      const score = (ag) => (ag.online ? 100 : 0) + (step.prefer_leader && ag.role === "leader" ? 60 : !step.prefer_leader && ag.role !== "leader" ? 15 : 0);
-      return score(b) - score(a);
-    });
-    if (step.mode === "parallel") {
-      const workers = ranked.filter((a) => a.role !== "leader");
-      const pool = workers.length >= 2 ? workers : ranked;
-      out[step.key] = pool.slice(0, Math.min(2, pool.length)).map((a) => a.id);
-    } else {
-      out[step.key] = ranked[0]?.id ? [ranked[0].id] : [];
-    }
-  }
-  return out;
 }
 
 function makeEmptyStep() {
@@ -308,10 +284,6 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
         ${steps
           .map((st, idx) => {
             const selectedSet = new Set(st.agents || []);
-            // 已暂停或已删除的已选 Agent 仍可见并可取消勾选，防止无法编辑保存
-            const stepAgents = sortedAgents.filter((a) => a.enabled || selectedSet.has(a.id));
-            const knownIds = new Set(sortedAgents.map((a) => a.id));
-            const deletedSelected = (st.agents || []).filter((id) => !knownIds.has(id));
             return `
               <div class="step-editor-card sch-step-card" data-sch-step-card="${idx}">
                 <div class="row-between" style="gap:8px;flex-wrap:wrap">
@@ -333,30 +305,16 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
                   }
                 </div>
 
-                ${
-                  stepAgents.length || deletedSelected.length
-                    ? `<div class="step-agent-pills">
-                        ${stepAgents
-                          .map(
-                            (a) => `<label class="step-agent-pill">
-                              <input type="checkbox" name="step_${idx}_agents" data-sch-step-agent="${idx}" value="${escapeHtml(a.id)}" ${selectedSet.has(a.id) ? "checked" : ""} />
-                              ${agentAvatar(a, { size: "xs" })}
-                              <span>${escapeHtml(agentDisplayName(a, a.id))}${!a.enabled ? "（已暂停）" : ""}</span>
-                            </label>`
-                          )
-                          .join("")}
-                        ${deletedSelected
-                          .map(
-                            (id) => `<label class="step-agent-pill">
-                              <input type="checkbox" name="step_${idx}_agents" data-sch-step-agent="${idx}" value="${escapeHtml(id)}" checked />
-                              ${agentAvatar({ id }, { size: "xs" })}
-                              <span>${escapeHtml(id)}（已删除）</span>
-                            </label>`
-                          )
-                          .join("")}
-                      </div>`
-                    : `<div class="error-banner">暂无可用的 Agent，请先接入或恢复 Agent。</div>`
-                }
+                ${renderAgentPills({
+                  agents: sortedAgents,
+                  selectedIds: st.agents || [],
+                  inputName: `step_${idx}_agents`,
+                  dataAttr: "data-sch-step-agent",
+                  dataValue: idx,
+                  includeDisabledSelected: true,
+                  showPausedSuffix: true,
+                  emptyHtml: `<div class="error-banner">暂无可用的 Agent，请先接入或恢复 Agent。</div>`,
+                })}
 
                 <input
                   type="text"
@@ -559,9 +517,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       const pbId = String(e.target?.value || "").trim();
       const pb = pbId ? playbooks.find((p) => p.id === pbId) : null;
       if (!pb || !Array.isArray(pb.steps) || !pb.steps.length) return;
-      const suggested = pb.suggested_agents && typeof pb.suggested_agents === "object"
-        ? pb.suggested_agents
-        : suggestStepAgentsClient(pb, agents);
+      const suggested = pickSuggestedStepAgents(pb);
       draft.steps = pb.steps.slice(0, MAX_HUB_SCHEDULE_STEPS).map((st) =>
         normalizeDraftStep({
           name: st.name || "",
