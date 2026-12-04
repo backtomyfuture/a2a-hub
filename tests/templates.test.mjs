@@ -401,3 +401,39 @@ test("Template Library: 老环境出厂快照 agent_templates.json 升级时自�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Template Library: 全部 14 套内置模板（含 leader/worker 双角色）绝不引用已下线 MCP 工具名", () => {
+  const DEPRECATED_MCP_TOOLS = [
+    "a2a_hub_status",
+    "a2a_get_task",
+    "a2a_get_workflow",
+    "a2a_search_threads",
+    "a2a_relay_task",
+    "a2a_prepare_upload",
+  ];
+  for (const tpl of DEFAULT_AGENT_TEMPLATES) {
+    for (const role of ["leader", "worker"]) {
+      const prompt = buildAgentOnboardingPrompt({
+        hubUrl: "https://hub.example.test",
+        agent: {
+          id: `${tpl.id}-${role}`,
+          name: tpl.default_name || tpl.name,
+          role,
+          platform: tpl.id,
+          transport: tpl.transport,
+          poll_interval_min: tpl.poll_interval_min,
+          summary: tpl.summary_hint || "防漂移巡检",
+        },
+        token: `ah_ag_test_${tpl.id}_${role}`,
+        template: tpl,
+      });
+      for (const toolName of DEPRECATED_MCP_TOOLS) {
+        assert.equal(
+          prompt.includes(toolName),
+          false,
+          `${tpl.id} (role=${role}) 不得再引用已下线 MCP 工具 ${toolName}`
+        );
+      }
+    }
+  }
+});

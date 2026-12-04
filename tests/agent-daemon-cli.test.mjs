@@ -579,6 +579,24 @@ test("Update Self-Bootstrap & Stopped-Service Recovery", async () => {
     fs.mkdirSync(strangerDir, { recursive: true });
     assert.equal(await update(strangerDir, { skipSkill: true }), 1);
 
+    // 仅有 bin/ah.mjs 但无 .git 与 .ah-tarball-install 的源码目录必须拒绝覆盖更新并完整保留原目录
+    const manualSrcDir = path.join(tmpRoot, "manual-src");
+    fs.mkdirSync(path.join(manualSrcDir, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(manualSrcDir, "package.json"), JSON.stringify({ name: "a2a-hub", version: "2.0.0-local" }));
+    fs.writeFileSync(path.join(manualSrcDir, "bin", "ah.mjs"), "// local manual source\n", "utf8");
+    let manualDownloadCalled = false;
+    assert.equal(
+      await update(manualSrcDir, { skipSkill: true }, {
+        downloadTarballFn: async () => {
+          manualDownloadCalled = true;
+        },
+      }),
+      1
+    );
+    assert.equal(manualDownloadCalled, false, "无 .ah-tarball-install 标记时不得下载覆盖");
+    assert.equal(fs.readFileSync(path.join(manualSrcDir, "bin", "ah.mjs"), "utf8"), "// local manual source\n");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(manualSrcDir, "package.json"), "utf8")).version, "2.0.0-local");
+
     // 7. resolveClientToken 统一优先级验证
     const tokDir = path.join(tmpRoot, "tok-cfg");
     fs.mkdirSync(tokDir, { recursive: true });

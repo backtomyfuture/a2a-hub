@@ -66,6 +66,9 @@ export async function handleAgentRoutes(ctx) {
     const body = await readJsonBody(req);
     const name = String(body.name || body.id || "").trim();
     if (!name) return sendError(res, 400, "请填写 Agent 名称 name", "missing_name");
+    if (body.role !== undefined && body.role !== "leader" && body.role !== "worker") {
+      return sendError(res, 400, "Agent role 仅允许设置为 leader 或 worker", "invalid_role");
+    }
     const platform = String(body.platform || "generic").trim();
     const tpl = findTemplate(configDir, platform);
     const id = sanitizeSlug(body.id || name, "agent");
@@ -211,6 +214,9 @@ export async function handleAgentRoutes(ctx) {
     if (method === "PATCH") {
       if (!requireOwner(res, actor)) return true;
       const body = await readJsonBody(req);
+      if (body.role !== undefined && body.role !== "leader" && body.role !== "worker") {
+        return sendError(res, 400, "Agent role 仅允许设置为 leader 或 worker", "invalid_role");
+      }
       if (body.webhook_url) {
         const chk = validateWebhookUrl(body.webhook_url);
         if (!chk.ok) return sendError(res, 400, chk.error, "invalid_webhook_url");

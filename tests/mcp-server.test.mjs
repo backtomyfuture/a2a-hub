@@ -1098,8 +1098,9 @@ test("MCP Server: 未知角色（executor / assistant / unknown）最小权限�
   assert.equal(getMcpToolsForRole("leader").length, 19);
   assert.equal(getMcpToolsForRole("controller").length, 15);
   assert.equal(getMcpToolsForRole("worker").length, 6);
-  assert.equal(getMcpToolsForRole("all").length, 19);
-  assert.equal(getMcpToolsForRole("ALL").length, 19);
+  assert.equal(getMcpToolsForRole().length, 6, "无参调用应默认最小权限 worker 6 工具");
+  assert.equal(getMcpToolsForRole("all").length, 6, "role='all' 不再提权，仅返回 6 个 worker 工具");
+  assert.equal(getMcpToolsForRole("ALL").length, 6);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-role-"));
   const rt = await startHubRuntime({
@@ -1110,9 +1111,44 @@ test("MCP Server: 未知角色（executor / assistant / unknown）最小权限�
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "mcp_role_tok" });
+
+    // POST / PATCH /api/v1/agents 严格限制 role 仅允许 leader / worker
+    for (const badRole of ["all", "controller", "executor", ""]) {
+      await assert.rejects(
+        () => owner.post("/api/v1/agents", { id: "bad-role-agent", name: "Bad", role: badRole }),
+        (err) => err.status === 400 && err.code === "invalid_role"
+      );
+    }
+    const validCreated = await owner.post("/api/v1/agents", {
+      id: "valid-worker",
+      name: "Valid",
+      role: "worker",
+      platform: "generic-http",
+    });
+    await assert.rejects(
+      () => owner.patch("/api/v1/agents/valid-worker", { role: "all" }),
+      (err) => err.status === 400 && err.code === "invalid_role"
+    );
+
+    // decideApproval 强制锁定 auth_decision.from_node === "owner"，不信任调用方传入的 fromNode
+    const authTaskRes = await owner.post("/api/v1/tasks", {
+      to: ["valid-worker"],
+      title: "审批来源锁定测试",
+      input_text: "run",
+    });
+    const authTaskId = authTaskRes.tasks[0].id;
+    const wClient = new GatewayClient(rt.url, { token: validCreated.token });
+    await wClient.post(`/api/v1/tasks/${authTaskId}/claim`, {});
+    await wClient.post(`/api/v1/tasks/${authTaskId}/auth`, { reason: "测试锁定 owner", risk_level: "high" });
+    rt.taskService.decideApproval(authTaskId, { fromNode: "spoofed-actor", decision: "approve", note: "ok" });
+    const decisionMsg = rt.store.listMessages(authTaskId).reverse().find((m) => m.kind === "auth_decision");
+    assert.equal(decisionMsg?.from_node, "owner", "decideApproval 落库消息必须强制锁定 from_node=owner");
+
+    // 历史库遗留非标角色通过直写 DB 模拟，OAuth 登录 MCP 时仍降级为 worker 6 工具
     for (const role of ["executor", "assistant"]) {
-      await owner.post("/api/v1/agents", {
+      rt.store.createAgent({
         id: role,
+        kind: "cloud",
         name: role,
         role,
       });

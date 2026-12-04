@@ -9,7 +9,7 @@
 | `submitted` | 已提交排队，等待认领 | `working`, `auth-required`, `canceled`, `rejected` |
 | `working` | 已由执行者锁定（持有租约 `lease_until`）执行中 | `completed`, `failed`, `submitted` (可重试/租约超时重排), `input-required`, `auth-required`, `canceled` |
 | `input-required` | 执行阻塞，等待发起方或机主补充回答 | `submitted` (收到 `reply`), `auth-required` (非机主补充高危/审批任务触发重审), `canceled` |
-| `auth-required` | 命中高危规则或预检策略，等待机主签名放行 | `submitted` (机主签名 `approve`), `rejected` (机主 `deny`), `canceled` |
+| `auth-required` | 命中高危规则或预检策略，等待机主确认放行 | `submitted` (机主批准 `approve`), `rejected` (机主 `deny`), `canceled` |
 | `completed` | 成功完成（终态，不可重开） | — |
 | `failed` | 执行失败且耗尽重试预算（终态） | — |
 | `canceled` | 发起方或机主主动取消（终态） | — |
@@ -28,34 +28,33 @@
 - **健康与发现（免鉴权）**：
   - `GET /api/v1/health`
   - `GET /.well-known/agent.json`
-- **MCP OAuth 2.1 + PKCE 认证与发现**（`open` 免密模式下以下发现与 OAuth 端点统一返回 404，且 `/api/v1/mcp` 不开放 CORS）：
+- **MCP OAuth 2.1 + PKCE 认证与发现**（始终启用，拒绝任何绕过；`/api/v1/mcp` 仅开放给通过 OAuth 2.1 授权的 Agent 与控制端）：
   - `GET /.well-known/oauth-protected-resource` 与 `GET /.well-known/oauth-protected-resource/api/v1/mcp`（RFC 9728 受保护资源元数据，`resource` 为无末尾斜杠的 `<origin>/api/v1/mcp`；公网部署建议设置 `AH_PUBLIC_URL`，未配置时仅回环反代来源采信 `X-Forwarded-*`）
   - `GET /.well-known/oauth-authorization-server` 与 `GET /.well-known/oauth-authorization-server/api/v1/mcp`（RFC 8414 授权服务器元数据）
   - `POST /oauth/register`（RFC 7591 动态客户端注册，仅支持公开客户端 `token_endpoint_auth_method = "none"`，校验 `redirect_uris` 白名单、单 IP 速率限制与 200 条上限）
   - `GET|POST /oauth/authorize`（零 JS 机主同意页，未登录先两步验证机主口令、不泄露 Agent 名单且口令校验按 IP 限流；强制 PKCE `S256`、无状态 HMAC 一次性 CSRF 令牌与严格 CSP/防嵌入头，仅允许绑定独立/云端 Agent 或外部控制端 `controller`，**严禁绑定 `owner` 或 `device-worker`**，且不开放 CORS）
   - `POST /oauth/token`（支持 `authorization_code` 与 `refresh_token` 滚动刷新；Access Token `ah_oa_` TTL 2 小时，Refresh Token `ah_or_` 每次刷新滚动续期 90 天（滑动有效期）并带 30 秒并发刷新宽限，宽限外重放旧 Refresh Token 立即吊销整条授权）
-  - `POST /oauth/revoke`（RFC 7009 令牌撤销，按哈希吊销授权并在关联无手动令牌的 OAuth 控制端无剩余活跃授权时联动撤销控制端）
-  - 401 发现挑战：`WWW-Authenticate`（含 `resource_metadata`，失效/过期令牌追加 `error="invalid_token"`）仅在 `/api/v1/mcp` 返回，不影响其他 REST 接口。
-  - OAuth Access Token（`ah_oa_`）仅接受 `Authorization: Bearer` 请求头（绝不接受 `?token=`），且路由层纵深隔离仅放行 `/api/v1/mcp` 与 `/api/v1/files*`（其余 `/api/*` 返回 403 `oauth_scope_forbidden`）。
-  - 既有 Bearer（`ah_ag_` / `ah_ctl_` / 机主）与 `/api/v1/mcp?token=` 兼容路径原样保留。
-  - 边界隔离：OAuth 2.1 授权仅用于外部 MCP 客户端接入认证，与 A2A 八态任务 `auth-required`（Ed25519 机主私钥签名审批高危操作）完全分离。
+  - `POST /oauth/revoke`（RFC 7009 令牌撤销，按哈希吊销授权并在关联 OAuth 控制端无剩余活跃授权时联动撤销控制端）
+  - 401 发现挑战：`WWW-Authenticate`（含 `resource_metadata`，失效/过期/非 OAuth 令牌追加 `error="invalid_token"`）仅在 `/api/v1/mcp` 返回，不影响其他 REST 接口。
+  - `/api/v1/mcp` 与 OAuth 边界：`ah_oa_` 及所有鉴权均不接受 `?token=`；OAuth Access Token 在路由层纵深隔离仅放行 `/api/v1/mcp` 与 `/api/v1/files*`（其余 `/api/*` 返回 `403 oauth_scope_forbidden`）。`/api/v1/mcp` 已下线静态控制端 Token、Owner Token 与 `ah mcp` stdio 桥接。
+  - 边界隔离：OAuth 2.1 授权仅用于外部 MCP 客户端接入认证，与 A2A 八态任务 `auth-required`（机主审批高危操作，`from_node === "owner"`）完全分离。
 - **认证与控制台状态**：
-  - `GET /api/v1/auth/session`, `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`
+  - `GET /api/v1/auth/session`, `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`（控制台使用 `HttpOnly; SameSite=Lax` 的 `ah_session` Cookie 或本机一次性 `?login=` 码登录，不提供 `?token=` 直登）
   - `GET /api/v1/state` (`owner`)
-  - `GET /api/v1/status/brief`（`owner`、`leader` 或控制端 `controller`：一句话全局健康简报、全量状态计数、阻塞/异常摘要；助手在线分母不含控制端凭证）
+  - `GET /api/v1/status/brief`（`owner`、`leader` 或控制端 `controller`：一句话全局健康简报、全量状态计数、阻塞/异常摘要；助手在线分母不含控制端）
   - `GET /api/v1/poll?since=<seq>&timeout=<sec<=40>` (`owner`)
-  - 控制出口凭证（仅 `owner`）：`GET|POST /api/v1/admin/controllers`，`POST /api/v1/admin/controllers/:id/rotate`，`POST /api/v1/admin/controllers/:id/revoke`。签发 `ah_ctl_` 控制端 Token，不写入 `agents` 表；权限对齐 Leader 控制面，可管理并打卡自己的 `edge` 定时条目，不能审批、不能改 `driver=hub` 调度，也不能冒充其他发起方。签发接口不接受自选 id。MCP 入口 `/api/v1/mcp` 接受该 Token（Bearer 或过渡期 `?token=`）；`DELETE` 结束该控制端会话。HTTP 在场仅在合法 MCP 请求后续租（3 分钟），JSON-RPC 协议错误不续；stdio 随进程进出，收到 SIGINT/SIGTERM 时也会 DELETE 离场。轮换 Token 会清掉旧会话。推荐在控制台「设置 → 允许外部助手指挥中台」签发，不必先创建 Leader。机主 Token 过渡期仍可连 MCP，但不推荐（会共用水位 `actor_id=owner`）。
+  - 控制出口管理（仅 `owner`）：`GET /api/v1/admin/controllers`、`POST|DELETE /api/v1/admin/controllers/:id/revoke`。外部控制端统一经 OAuth 2.1 同意页创建/复用并写入 `agents` 表（`kind='controller'`）；权限对齐 Leader 控制面，可管理并打卡自己的 `edge` 定时条目，不能审批、不能改他人 `edge` 调度，也不能冒充其他发起方。`DELETE /api/v1/mcp` 结束控制端在线会话；`GET /api/v1/admin/controllers` 返回各控制端及其活跃 `oauth_grants`；撤销即吊销关联授权并立即清理在场会话。
 - **电脑宿主设备**：
   - `POST|GET /api/v1/devices`, `PATCH|DELETE /api/v1/devices/:id`, `POST /api/v1/devices/:id/rotate-token` (`owner`)
   - `POST /api/v1/devices/:id/sync`, `GET /api/v1/devices/:id/poll` (`device` 仅限自身或 `owner`)
 - **Agent 管理与协作**：
   - `GET /api/v1/agents`（全网已激活能力目录，不含敏感密钥）
-  - `POST /api/v1/agents`, `PATCH|DELETE /api/v1/agents/:id`, `POST /api/v1/agents/:id/rotate-token`, `GET /api/v1/agents/:id/onboarding`, `POST /api/v1/agents/:id/webhook-test` (`owner`)
+  - `POST /api/v1/agents`, `PATCH|DELETE /api/v1/agents/:id`, `POST /api/v1/agents/:id/rotate-token`, `GET /api/v1/agents/:id/onboarding`, `POST /api/v1/agents/:id/webhook-test` (`owner`；其中 `POST`/`PATCH` 严格校验 `role` 仅允许 `"leader"` 或 `"worker"`，MCP 模板禁止轮换静态 Token)
   - `POST /api/v1/agents/register`, `GET /api/v1/agents/:id/{check,poll}` (`agent` 仅限自身或 `owner`)
   - `GET /api/v1/agents/:id/updates?since=<seq>&ack=<seq>&new=1&full=1&include_working=1`（`leader` 仅限自身或 `owner`；默认过滤纯 `submitted`/`working` 噪音并精简 `input_text` 与重复回执正文，保留单份回执、可重试回退及 `threads_summary`；传 `ack=<seq>` 先确认再拉取且不预推进本次新水位，实现至少投递一次；未传 `ack` 时为兼容存量客户端保持 `new=1`/`advance` 推进约定；`full=1` 返回全量任务）
 - **定时调度与状态报备（`schedules`）**：
   - `GET /api/v1/schedules`（支持可选 `?agent_id=` 过滤：机主 / Leader / 控制端可看全量或按 `agent_id` 过滤，Worker 只能看自身）
-  - `POST /api/v1/schedules`、`PUT|DELETE /api/v1/schedules/:sid`（通过 `agent_id` 或 `driver='edge'` 区分对象：未传或 `__hub__` 为中台定时，限 `owner` 或受 ≥ 30 分钟护栏约束的 `leader` / `controller`；传具体 `agent_id` 或 `driver='edge'` 为该 Agent 的 Edge 定时，限 `owner` 或该 `agent` / `controller` 本身，后者可省略 `agent_id` 自动绑定自身）
+  - `POST /api/v1/schedules`、`PUT|DELETE /api/v1/schedules/:sid`（统一收口于 `/api/v1/schedules/*`，无旧 `/api/v1/agents/:id/schedules/*` 路由；通过 `agent_id` 或 `driver='edge'` 区分对象：未传或 `__hub__` 为中台定时，限 `owner` 或受 ≥ 30 分钟护栏约束的 `leader` / `controller`；传具体 `agent_id` 或 `driver='edge'` 为该 Agent 的 Edge 定时，限 `owner` 或该 `agent` / `controller` 本身；若调用方为 `agent` / `controller` 且未显式指定 `agent_id` / `driver` 时 Hub 与自身 Edge 同名共存，返回 `409 ambiguous_schedule_id`）
   - `POST /api/v1/schedules/:sid/runs`（`agent` / `controller` 自动绑定自身身份，或 `owner` 指定 `agent_id`；默认返回精简 JSON，传 `full=1` 返回完整详情）
   - `POST /api/v1/schedules/:sid/trigger`（支持 `agent_id`，未传按 Hub 处理；Hub 限 `owner` / `leader`，Edge 严格限 `owner` 且仅对 `triggerable=true` 开放）
   - `POST /api/v1/schedules/:sid/ack`（支持 `agent_id`，未传按 Hub 处理；`failing` 仅消红旧失败不动排期，`missed` 清除超时告警并顺延至下个周期窗口）
@@ -70,7 +69,7 @@
   - `POST /api/v1/tasks/resolve-all`（严格限 `owner`，支持可选 `context_id` / `since_ms` 精确范围，批量将未处理的失败/已拒绝任务标为已处理以消红）
   - `POST /api/v1/tasks/:id/{claim,heartbeat,complete,fail,ask,auth,reply,cancel}`
   - `POST /api/v1/tasks/:id/{resolve,retry}`、`DELETE /api/v1/tasks/:id`（严格限 `owner`；`resolve` 标为已处理、`retry` 由机主接管同线程重派并自动消红旧失败且报告过期剔除附件、`DELETE` 仅允许删除已结束的终态任务并级联清理其历史消息）
-  - `POST /api/v1/approvals/:taskId/decide`（**严格限 `owner`**，使用 Ed25519 私钥签名；注：曾触发过 `auth_request` 或策略为 `always` 的任务处于 `input-required` 时，非机主 `reply` 会作废旧审批并重开新 `request_id` 转回 `auth-required`，机主本人 `reply` 则直接恢复 `submitted`）
+  - `POST /api/v1/approvals/:taskId/decide`（**严格限 `owner`**，落库 `auth_decision` 消息强制锁定 `from_node = "owner"` 并绑定最新 `request_id`；注：曾触发过 `auth_request` 或策略为 `always` 的任务处于 `input-required` 时，非机主 `reply` 会作废旧审批并重开新 `request_id` 转回 `auth-required`，机主本人 `reply` 则直接恢复 `submitted`）
   - `GET /api/v1/threads`, `GET|DELETE /api/v1/threads/:contextId`（`DELETE` 严格限 `owner`，且仅允许删除不含活跃任务的线程）
   - `POST /api/v1/files`, `GET /api/v1/files/:id`, `GET /api/v1/files/:id/meta`
   - MCP 附件：`a2a_upload_file` 仅用于 **512KB（524288 字节）** 以内的内联上传；更大文件由具备 HTTP 凭据的客户端一步 `POST /api/v1/files` 直传（上限 50MB）。上传成功后返回 `hub://files/<id>`，授权规则仍按上传者与任务参与方放行。

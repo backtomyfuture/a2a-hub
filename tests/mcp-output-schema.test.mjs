@@ -31,7 +31,7 @@ test("MCP outputSchema：注册表、快照与出门前校验失败不泄露残�
     "outputSchema 已变化，请同步更新 tests/fixtures/mcp-output-schemas.snapshot.json",
   );
 
-  for (const role of ["leader", "worker", "all"]) {
+  for (const role of ["leader", "worker", "controller"]) {
     for (const tool of getMcpToolsForRole(role)) {
       assert.ok(tool.outputSchema, `${role} 视图中 ${tool.name} 缺少 outputSchema`);
     }

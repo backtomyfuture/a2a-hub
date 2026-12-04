@@ -478,3 +478,84 @@ test("HubStore: v2 -> v3 无损迁移（回填 files.task_id -> file_links，删
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("HubStore: 真实文件老库升级前自动生成 hub.db.bak-v* (0600) 备份，且全新库不生成冗余备份", () => {
+  const dir = makeTempDir();
+  const freshDb = path.join(dir, "fresh.db");
+  const legacyDb = path.join(dir, "hub.db");
+  try {
+    // 全新空库首次初始化不应产生备份文件
+    const sFresh = new HubStore(freshDb);
+    sFresh.close();
+    assert.equal(
+      fs.readdirSync(dir).some((f) => f.startsWith("fresh.db.bak-")),
+      false,
+      "全新空库首次初始化不应生成 .bak 备份"
+    );
+
+    // 模拟已存数据表的 v2 老库
+    const raw = new DatabaseSync(legacyDb);
+    raw.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta (key, value) VALUES ('schema_version', '2');
+      CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL DEFAULT '', os_info TEXT NOT NULL DEFAULT '', transport TEXT NOT NULL DEFAULT 'longpoll', poll_interval_min INTEGER NOT NULL DEFAULT 5, max_concurrent INTEGER NOT NULL DEFAULT 4, summary TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', token_hash TEXT, token_prefix TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, last_seen_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE agents (id TEXT PRIMARY KEY, kind TEXT NOT NULL, device_id TEXT, worker_key TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'worker', platform TEXT NOT NULL DEFAULT 'generic', summary TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', skills_json TEXT NOT NULL DEFAULT '[]', tools_json TEXT NOT NULL DEFAULT '[]', models_json TEXT NOT NULL DEFAULT '[]', capabilities_reported INTEGER NOT NULL DEFAULT 0, model_catalog_json TEXT NOT NULL DEFAULT '[]', runtime_modes_json TEXT NOT NULL DEFAULT '[]', constraints_json TEXT NOT NULL DEFAULT '[]', default_model TEXT NOT NULL DEFAULT '', detected_model TEXT NOT NULL DEFAULT '', default_thinking TEXT NOT NULL DEFAULT '', thinking_levels_json TEXT NOT NULL DEFAULT '[]', approval_policy TEXT NOT NULL DEFAULT 'never', transport TEXT NOT NULL DEFAULT 'poll', poll_interval_min INTEGER NOT NULL DEFAULT 5, webhook_url TEXT NOT NULL DEFAULT '', webhook_secret TEXT NOT NULL DEFAULT '', webhook_header TEXT NOT NULL DEFAULT 'X-A2A-Signature', token_hash TEXT, token_prefix TEXT NOT NULL DEFAULT '', scopes_json TEXT NOT NULL DEFAULT '[]', metadata_json TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, last_seen_at INTEGER, active_task_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      INSERT INTO agents (id, kind, name, role, created_at, updated_at) VALUES ('keep-agent', 'cloud', 'Keep', 'worker', 1000, 1000);
+    `);
+    raw.close();
+
+    const upgraded = new HubStore(legacyDb);
+    assert.equal(upgraded.getMeta("schema_version"), String(CURRENT_SCHEMA_VERSION));
+    upgraded.close();
+
+    const backups = fs.readdirSync(dir).filter((f) => /^hub\.db\.bak-v2-\d+$/.test(f));
+    assert.equal(backups.length, 1, "老库升级前必须生成 1 份 hub.db.bak-v2-<timestamp> 备份");
+    const bakPath = path.join(dir, backups[0]);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(bakPath).mode & 0o777, 0o600, "备份文件权限必须为 0600");
+    }
+    const bakDb = new DatabaseSync(bakPath);
+    const bakAgentCols = bakDb.prepare("PRAGMA table_info(agents)").all().map((c) => c.name);
+    assert.equal(bakAgentCols.includes("scopes_json"), true, "备份文件应保留迁移前原始结构");
+    bakDb.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("HubStore: v2 迁移检测到 controllers 与 agents 主键 ID 冲突时中止迁移并保留原表", () => {
+  const dir = makeTempDir();
+  const conflictPath = path.join(dir, "conflict.db");
+  try {
+    const raw = new DatabaseSync(conflictPath);
+    raw.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+      CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL DEFAULT '', os_info TEXT NOT NULL DEFAULT '', transport TEXT NOT NULL DEFAULT 'longpoll', poll_interval_min INTEGER NOT NULL DEFAULT 5, max_concurrent INTEGER NOT NULL DEFAULT 4, summary TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', token_hash TEXT, token_prefix TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, last_seen_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE agents (id TEXT PRIMARY KEY, kind TEXT NOT NULL, device_id TEXT, worker_key TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'worker', platform TEXT NOT NULL DEFAULT 'generic', summary TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', skills_json TEXT NOT NULL DEFAULT '[]', tools_json TEXT NOT NULL DEFAULT '[]', models_json TEXT NOT NULL DEFAULT '[]', capabilities_reported INTEGER NOT NULL DEFAULT 0, model_catalog_json TEXT NOT NULL DEFAULT '[]', runtime_modes_json TEXT NOT NULL DEFAULT '[]', constraints_json TEXT NOT NULL DEFAULT '[]', default_model TEXT NOT NULL DEFAULT '', detected_model TEXT NOT NULL DEFAULT '', default_thinking TEXT NOT NULL DEFAULT '', thinking_levels_json TEXT NOT NULL DEFAULT '[]', approval_policy TEXT NOT NULL DEFAULT 'never', transport TEXT NOT NULL DEFAULT 'poll', poll_interval_min INTEGER NOT NULL DEFAULT 5, webhook_url TEXT NOT NULL DEFAULT '', webhook_secret TEXT NOT NULL DEFAULT '', webhook_header TEXT NOT NULL DEFAULT 'X-A2A-Signature', token_hash TEXT, token_prefix TEXT NOT NULL DEFAULT '', scopes_json TEXT NOT NULL DEFAULT '[]', metadata_json TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, last_seen_at INTEGER, active_task_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE controllers (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT, token_prefix TEXT NOT NULL DEFAULT '', revoked_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE oauth_clients (client_id TEXT PRIMARY KEY, client_name TEXT NOT NULL DEFAULT '', redirect_uris_json TEXT NOT NULL DEFAULT '[]', grant_types_json TEXT NOT NULL DEFAULT '["authorization_code","refresh_token"]', token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none', created_at INTEGER NOT NULL, last_used_at INTEGER);
+      CREATE TABLE oauth_grants (id TEXT PRIMARY KEY, client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE, client_name TEXT NOT NULL DEFAULT '', actor_kind TEXT NOT NULL CHECK (actor_kind IN ('agent', 'controller')), actor_id TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'mcp', access_token_hash TEXT, access_token_expires_at INTEGER, refresh_token_hash TEXT, refresh_token_expires_at INTEGER, prev_refresh_token_hash TEXT, prev_grace_until INTEGER, revoked_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used_at INTEGER);
+
+      INSERT INTO agents (id, kind, name, role, created_at, updated_at) VALUES ('dup-id', 'cloud', 'Existing Agent', 'worker', 1000, 1000);
+      INSERT INTO controllers (id, name, token_hash, token_prefix, revoked_at, created_at, updated_at) VALUES ('dup-id', 'Conflicting Controller', NULL, '', NULL, 2000, 2000);
+    `);
+    raw.close();
+
+    assert.throws(
+      () => new HubStore(conflictPath),
+      (err) => /dup-id/.test(err.message) && /冲突/.test(err.message)
+    );
+
+    const checkDb = new DatabaseSync(conflictPath);
+    const hasControllers = Boolean(
+      checkDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'controllers'").get()
+    );
+    assert.equal(hasControllers, true, "冲突中止后 controllers 表必须原样保留");
+    assert.equal(checkDb.prepare("SELECT name FROM controllers WHERE id = 'dup-id'").get()?.name, "Conflicting Controller");
+    assert.equal(checkDb.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get()?.value, "1");
+    checkDb.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

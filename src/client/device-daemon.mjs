@@ -38,6 +38,8 @@ const DEFAULT_RISK_PATTERNS = [
   /\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=)\b/i,
 ];
 
+const REMOTE_TERMINAL_STATES = new Set(["canceled", "rejected", "failed", "completed"]);
+
 export class DeviceDaemon {
   constructor({
     configDir,
@@ -50,6 +52,7 @@ export class DeviceDaemon {
     pollTimeoutSec = 35,
     heartbeatIntervalMs = undefined,
     maintenanceIntervalMs = 3600 * 1000,
+    manageLocalRetention = true,
     logger = console,
   } = {}) {
     this.configDir = configDir;
@@ -66,6 +69,7 @@ export class DeviceDaemon {
       ? Math.max(Number(heartbeatIntervalMs) || 0, 20)
       : taskHeartbeatIntervalMs();
     this.maintenanceIntervalMs = Math.max(Number(maintenanceIntervalMs) || 3600 * 1000, 1000);
+    this.manageLocalRetention = Boolean(manageLocalRetention);
     this.logger = logger;
 
     this.sessionStore = new SessionStore(configDir);
@@ -80,10 +84,14 @@ export class DeviceDaemon {
     this._maintenanceTimer = null;
   }
 
+  getActiveTaskIds() {
+    return [...this._activeTasks.keys()];
+  }
+
   _pruneArtifacts() {
     try {
       return pruneLocalArtifacts(this.configDir, {
-        activeTaskIds: this._activeTasks.keys(),
+        activeTaskIds: this.getActiveTaskIds(),
       });
     } catch {
       return null;
@@ -217,10 +225,11 @@ export class DeviceDaemon {
     const cwd = worker.cwd && fs.existsSync(worker.cwd) ? worker.cwd : os.homedir();
 
     // 租约只表示守护进程还活着，和任务超时分开。超时仍由 runner 到点杀进程。
-    // 同时监控服务端心跳响应：一旦服务端确认任务已被取消/拒绝/进入非 working 终态，立即中止本地子进程。
+    // 同时监控服务端心跳响应：仅当服务端确认任务已进入终态时才中止本地子进程；runner 结束后禁止迟到心跳误标取消。
     const execAbort = new AbortController();
     const combinedSignal = AbortSignal.any([this._taskAbort.signal, execAbort.signal]);
     let cancelledByServer = false;
+    let runnerSettled = false;
     let hbStopped = false;
     let hbTimer = null;
 
@@ -233,7 +242,7 @@ export class DeviceDaemon {
     };
 
     const abortForRemoteTerminal = (reason = "") => {
-      if (cancelledByServer) return;
+      if (cancelledByServer || runnerSettled || hbStopped) return;
       cancelledByServer = true;
       stopHeartbeat();
       execAbort.abort(reason ? new Error(reason) : undefined);
@@ -241,16 +250,18 @@ export class DeviceDaemon {
 
     const leaseSec = taskLivenessLeaseSec();
     const beat = () => {
-      if (hbStopped || cancelledByServer || combinedSignal.aborted) return;
+      if (hbStopped || runnerSettled || cancelledByServer || combinedSignal.aborted) return;
       try {
         Promise.resolve(this.client.heartbeat(task.id, { progress: { stage: "running" }, leaseSec }))
           .then((hbRes) => {
+            if (hbStopped || runnerSettled || cancelledByServer) return;
             const remoteState = hbRes?.task?.state;
-            if (remoteState && remoteState !== "working") {
+            if (remoteState && REMOTE_TERMINAL_STATES.has(remoteState)) {
               abortForRemoteTerminal(`任务已在服务端变为 ${remoteState}`);
             }
           })
           .catch((err) => {
+            if (hbStopped || runnerSettled || cancelledByServer) return;
             if (
               err?.status === 409 ||
               err?.status === 404 ||
@@ -290,6 +301,9 @@ export class DeviceDaemon {
           },
         }
       );
+      // runner 已返回结果：立刻停掉心跳并锁定 runnerSettled，防止在途 409 心跳回调吞掉合法完成结果。
+      runnerSettled = true;
+      stopHeartbeat();
       if (cancelledByServer || execAbort.signal.aborted) {
         rememberReceipt();
         return;
@@ -328,6 +342,8 @@ export class DeviceDaemon {
       }
       rememberReceipt();
     } catch (err) {
+      runnerSettled = true;
+      stopHeartbeat();
       if (cancelledByServer || execAbort.signal.aborted) {
         rememberReceipt();
         return;
@@ -426,10 +442,12 @@ export class DeviceDaemon {
     if (this._pollAbort.signal.aborted) this._pollAbort = new AbortController();
     if (this._taskAbort.signal.aborted) this._taskAbort = new AbortController();
     this._running = true;
-    this._pruneArtifacts();
-    if (this._maintenanceTimer) clearInterval(this._maintenanceTimer);
-    this._maintenanceTimer = setInterval(() => this._pruneArtifacts(), this.maintenanceIntervalMs);
-    if (typeof this._maintenanceTimer.unref === "function") this._maintenanceTimer.unref();
+    if (this.manageLocalRetention) {
+      this._pruneArtifacts();
+      if (this._maintenanceTimer) clearInterval(this._maintenanceTimer);
+      this._maintenanceTimer = setInterval(() => this._pruneArtifacts(), this.maintenanceIntervalMs);
+      if (typeof this._maintenanceTimer.unref === "function") this._maintenanceTimer.unref();
+    }
 
     // 启动期等待 Hub 就绪并完成首次名片同步（不因暂时连不上而崩溃退出）
     while (this._running) {

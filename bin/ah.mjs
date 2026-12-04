@@ -799,6 +799,16 @@ async function main() {
     throw new Error("用法: ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>");
   }
 
+  if (cmd === "mcp") {
+    // v2.0 已取消 stdio 桥接，直接给出 Streamable HTTP + OAuth 2.1 迁移指引而非通用未知命令报错。
+    const hubAddr = flags.hub || readLiveHubUrl(configDir) || "http://127.0.0.1:8787";
+    const mcpUrl = `${String(hubAddr).replace(/\/+$/, "")}/api/v1/mcp`;
+    console.error(
+      `ah mcp stdio 桥接已下线；请直接将 ${mcpUrl} 填入 MCP 客户端并通过 OAuth 2.1 登录授权。`
+    );
+    return 1;
+  }
+
   console.error(`未知命令: ${cmd}\n`);
   console.log(helpText());
   return 2;

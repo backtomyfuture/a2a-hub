@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { DeviceDaemon } from "../src/client/device-daemon.mjs";
+import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { pruneLocalArtifacts } from "../src/core/retention.mjs";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -107,6 +108,73 @@ test("DeviceDaemon: 启动时自动执行本地过期 runs 清理", async () => 
 
     assert.equal(fs.existsSync(expiredRun), false, "DeviceDaemon 启动时应自动清理过期 runs 目录");
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pruneLocalArtifacts & HubRuntime: 保护非终态任务（submitted/input-required/auth-required）及活跃线程 session，且内嵌 DeviceDaemon 不重复清理", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-rt-retention-"));
+  const nowMs = Date.now();
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "ret_owner_tok" },
+    withDeviceDaemon: true,
+  });
+
+  try {
+    assert.equal(rt.deviceDaemon.manageLocalRetention, false, "内嵌 DeviceDaemon 应关闭独立清理定时器，避免与 HubRuntime 重复清理");
+    assert.deepEqual(rt.deviceDaemon.getActiveTaskIds(), []);
+
+    rt.store.createAgent({ id: "ret-w", kind: "cloud", name: "Retention Worker", role: "worker" });
+
+    // 创建 4 种非终态任务与 1 条已完成任务
+    const tSub = rt.taskService.dispatchTasks({ fromNode: "owner", to: "ret-w", title: "sub", inputText: "x", contextId: "ctx_sub" }).tasks[0];
+    const tWork = rt.taskService.dispatchTasks({ fromNode: "owner", to: "ret-w", title: "work", inputText: "x", contextId: "ctx_work" }).tasks[0];
+    rt.taskService.claimTaskById(tWork.id, { claimant: "ret-w" });
+
+    const tAsk = rt.taskService.dispatchTasks({ fromNode: "owner", to: "ret-w", title: "ask", inputText: "x", contextId: "ctx_ask" }).tasks[0];
+    rt.taskService.claimTaskById(tAsk.id, { claimant: "ret-w" });
+    rt.taskService.ask(tAsk.id, { actorId: "ret-w", prompt: "need info" });
+
+    const tAuth = rt.taskService.dispatchTasks({ fromNode: "owner", to: "ret-w", title: "auth", inputText: "x", contextId: "ctx_auth" }).tasks[0];
+    rt.taskService.claimTaskById(tAuth.id, { claimant: "ret-w" });
+    rt.taskService.requestAuth(tAuth.id, { actorId: "ret-w", reason: "need ok" });
+
+    const tDone = rt.taskService.dispatchTasks({ fromNode: "owner", to: "ret-w", title: "done", inputText: "x", contextId: "ctx_done" }).tasks[0];
+    rt.taskService.claimTaskById(tDone.id, { claimant: "ret-w" });
+    rt.taskService.complete(tDone.id, { actorId: "ret-w", summary: "ok", text: "done" });
+
+    for (const id of [tSub.id, tWork.id, tAsk.id, tAuth.id, tDone.id]) {
+      const rDir = path.join(dir, "runs", id);
+      fs.mkdirSync(rDir, { recursive: true });
+      fs.writeFileSync(path.join(rDir, "prompt.txt"), "p");
+      setMtimeDaysAgo(rDir, 15, nowMs);
+    }
+
+    const sessionsDir = path.join(dir, "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    for (const ctx of ["ctx_sub", "ctx_work", "ctx_ask", "ctx_auth", "ctx_done"]) {
+      const sPath = path.join(sessionsDir, `${ctx}__claude.json`);
+      fs.writeFileSync(sPath, JSON.stringify({ context_id: ctx, session_id: `sess_${ctx}` }));
+      setMtimeDaysAgo(sPath, 45, nowMs);
+    }
+
+    const summary = rt.pruneLocalArtifactsNow({ nowMs });
+    assert.equal(summary.removedRuns, 1, "仅已终态且过期的 runs 目录应被清理");
+    assert.equal(summary.removedSessions, 1, "仅无活跃任务归属的过期 session 应被清理");
+
+    for (const id of [tSub.id, tWork.id, tAsk.id, tAuth.id]) {
+      assert.equal(fs.existsSync(path.join(dir, "runs", id)), true, `非终态任务 ${id} 的 runs 目录应受保护`);
+    }
+    assert.equal(fs.existsSync(path.join(dir, "runs", tDone.id)), false, "已完成过期任务 runs 目录应被清理");
+
+    for (const ctx of ["ctx_sub", "ctx_work", "ctx_ask", "ctx_auth"]) {
+      assert.equal(fs.existsSync(path.join(sessionsDir, `${ctx}__claude.json`)), true, `活跃线程 ${ctx} 的 session 应受保护`);
+    }
+    assert.equal(fs.existsSync(path.join(sessionsDir, "ctx_done__claude.json")), false, "终态线程的过期 session 应被清理");
+  } finally {
+    await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

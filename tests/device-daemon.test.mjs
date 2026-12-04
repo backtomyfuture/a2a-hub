@@ -802,3 +802,89 @@ test("DeviceDaemon: 心跳检测到服务端已取消/终态时立即中止本�
     fs.rmSync(devDir, { recursive: true, force: true });
   }
 });
+
+test("DeviceDaemon: 心跳返回 input-required 不中止，且 runner 返回后迟到 409 不阻止正常 complete", async () => {
+  const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-dd-hb-race-"));
+  try {
+    // 1) 心跳返回 input-required / auth-required 属于非终态，不得触发子进程中止
+    let abortedOnPause = false;
+    let completedOnPause = false;
+    const d1 = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "race-box",
+      hubUrl: "http://127.0.0.1:9",
+      token: "tok",
+      heartbeatIntervalMs: 20,
+      client: {
+        async heartbeat() {
+          return { ok: true, task: { id: "t_pause", state: "input-required" } };
+        },
+        async complete() {
+          completedOnPause = true;
+        },
+        async fail() {},
+      },
+      runner: (_cmd, _stdin, _timeout, _cwd, _env, opts) =>
+        new Promise((resolve) => {
+          opts.signal.addEventListener("abort", () => {
+            abortedOnPause = true;
+          }, { once: true });
+          setTimeout(() => resolve({ code: 0, stdout: "done after input-required", stderr: "" }), 70);
+        }),
+    });
+    d1.workers = [{ key: "sh", name: "Shell", command: "mock", approval_policy: "never" }];
+    await d1.executeTask({
+      id: "t_pause",
+      to_agent_id: "race-box--sh",
+      context_id: "ctx_pause",
+      input_text: "go",
+      messages: [],
+    });
+    assert.equal(abortedOnPause, false, "心跳收到 input-required 不得中止子进程");
+    assert.equal(completedOnPause, true, "非终态心跳后子进程正常完成应正常上报 complete");
+
+    // 2) runner 返回后进入 complete 阶段，在途心跳迟到返回 409 时不得置位 cancelledByServer 或阻断 complete
+    let rejectLateHb = null;
+    let completeCalls = 0;
+    let failCalls = 0;
+    const d2 = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "race-box",
+      hubUrl: "http://127.0.0.1:9",
+      token: "tok",
+      heartbeatIntervalMs: 5000,
+      client: {
+        heartbeat() {
+          return new Promise((_resolve, reject) => {
+            rejectLateHb = () => reject(Object.assign(new Error("conflict"), { status: 409, code: "invalid_state" }));
+          });
+        },
+        async complete() {
+          // 模拟在回传 complete 期间，迟到的在途心跳 409 刚好到达
+          rejectLateHb?.();
+          await new Promise((r) => setTimeout(r, 20));
+          completeCalls += 1;
+        },
+        async fail() {
+          failCalls += 1;
+        },
+      },
+      runner: async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        return { code: 0, stdout: "legitimate output", stderr: "" };
+      },
+    });
+    d2.workers = [{ key: "sh", name: "Shell", command: "mock", approval_policy: "never" }];
+    await d2.executeTask({
+      id: "t_race",
+      to_agent_id: "race-box--sh",
+      context_id: "ctx_race",
+      input_text: "go",
+      messages: [],
+    });
+    assert.equal(completeCalls, 1, "runner 已结算后迟到 409 不得阻止 complete 上报");
+    assert.equal(failCalls, 0);
+  } finally {
+    fs.rmSync(devDir, { recursive: true, force: true });
+  }
+});

@@ -6,6 +6,19 @@
 
 ## [Unreleased]
 
+- **v2 架构精简、安全收口与稳定性加固（PR #94）**：
+  - **破坏性变更与升级清单**：
+    1. **MCP 静态 Token 与 `ah mcp` stdio 桥接下线**：`/api/v1/mcp` 现仅接受 OAuth 2.1 + PKCE 颁发的 `ah_oa_` Bearer 令牌（含 RFC 9728 `WWW-Authenticate` 挑战，不再支持 `ah_ctl_` 静态 Token、`?token=` 参数或 Owner 直连）；`ah mcp` 已移除，运行将返回退出码 `1` 并打印 Streamable HTTP + OAuth 2.1 迁移提示。现有 MCP 客户端需改填 `<Hub地址>/api/v1/mcp` 并重新完成 OAuth 登录授权。
+    2. **移除 Ed25519 审批签名，Hub 与所有远端电脑守护进程必须同步升级**：下线 `approval_key.pem` 与 `hubPublicKey`，改为依据 Hub 鉴权通道消息流中 `from_node === "owner"` 的最新 `request_id` 批准记录放行（`decideApproval` 强制锁定 `from_node = "owner"`）。**升级时务必同步更新 Hub 与全部远端电脑上的 `ah` 守护进程**，否则旧版 `device-daemon` 会因缺少 Ed25519 签名而拒绝新 Hub 的 `auth_decision`。
+    3. **会话与一次性短链失效**：HMAC 密钥收敛至 `server.secret`（不再依赖 `approval_key.pem` 派生签名语义），升级后机主原有 `ah_session` Cookie 与升级前发出且未使用的 `/approve/<令牌>` 短链均会失效，机主需重新登录 Web 控制台并按需重发审批通知。
+    4. **定时任务路由收口至 `/api/v1/schedules/*`**：移除旧双轨 `/api/v1/agents/:id/schedules/*` 路由，统一以 `agent_id` / `driver` 区分 Hub 与 Edge；`PUT|DELETE /api/v1/schedules/:id` 在 Hub 与调用者自身 Edge 同名共存且未传 `agent_id` 时返回 `409 ambiguous_schedule_id`，杜绝静默误抢占 Hub 定时。
+    5. **`ah service` 与安装更新收口**：`ah service` 不再读取旧 `node.json`（仅认 `config.json`）；`ah update`、`install.sh` 与 `install.ps1` 在无 `.git` 时严格只认 `.ah-tarball-install` 标记，移除 `bin/ah.mjs` 兜底，避免误覆盖 Docker `/app` 或手工源码目录；`install.ps1` 移除 UTF-8 BOM 并让 `ah.cmd` 优先使用系统 `PATH` 中 `node >= 24`。
+    6. **命令行入口仅保留 `ah`**：移除 `a2a-hub` 与 `ahub` 二进制别名。
+  - **数据存储、MCP 与守护进程加固**：
+    - `controllers` 并入 `agents`（`kind='controller'`）且 v2 升级先校验主键冲突并在冲突时中止保留原表；数据库执行任何结构迁移前先做 `PRAGMA wal_checkpoint(TRUNCATE)` 并生成 `0600` 的 `hub.db.bak-v<schemaVersion>-<timestamp>` 备份。
+    - 精简 MCP 工具注册表至 **19 个工具**（同步更新 `autoclaw` / `grok-bot` / `gemini` / `amazon-quick` 模板中的已下线工具名）；`getMcpToolsForRole("all")` 不再提权，与未知角色一致按最小权限 6 工具兜底；`POST/PATCH /api/v1/agents` 严格校验 `role` 仅允许 `leader` / `worker`。
+    - 修复 `DeviceDaemon` 心跳取消竞态（仅终态触发中止，排除 `input-required`/`auth-required`，且 `runner` 返回后迟到 `409` 不阻断正常 `complete`）；扩大 `HubRuntime` 本地运行产物清理保护集覆盖全部非终态任务及其线程 `sessions/*.json`，并通过 `getActiveTaskIds()` 与 `manageLocalRetention: false` 解除与内嵌 `DeviceDaemon` 的私有耦合及重复清理。
+
 - **Agent 接入提示词单轨化重构、新版 MCP 提示词升级与常驻 Leader 收件箱补齐**：
   - **13 套平台模板单轨化（每套唯一 `connect_mode: "mcp" | "http"`）**：支持原生 MCP 的 5 套模板（`generic` 通用 MCP 助手推荐、`autoclaw`、`gemini`、`amazon-quick`、`grok-bot` Webhook 门铃 + MCP）仅输出纯 MCP 引导与脱敏激活提示词；不支持 MCP 的 8 套模板（`muse`、`workbuddy`、`doubao`、`xiaodou`、`lingguang`、`qwen`、`today` 及新增末尾兜底 `generic-http`）仅保留原 HTTP / `ah` CLI 单轨。Web 控制台彻底移除「提示词直连 / MCP 挂载」双轨切换，OAuth 优先模板置顶干净地址并折叠手动配置，Webhook 新建表单不再强卡 `webhook_url` 必填（可先拿提示词建完 routine 后回详情补填）。
   - **接口与升级契约说明**：`POST /api/v1/agents` 默认 `platform` 改为 `"generic"`（MCP 单轨）；MCP 模板的 `onboarding_prompt` 直接返回 MCP 激活提示词（不含 Token 明文与 `curl`），HTTP 模板返回 `mcp_onboarding: null`；历史旧 ID（`generic-poll` / `generic-longpoll` / `generic-webhook` 及退役/未知平台 ID）由 `findTemplate` 安全回落到 `generic-http`，避免存量 HTTP Agent 升级后查看说明或轮换 Token 时被误翻为 MCP；自定义 `prompt` 模板在单轨下始终优先保留。

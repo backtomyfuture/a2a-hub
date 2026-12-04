@@ -845,9 +845,9 @@ const WORKER_TOOLS = [
 
 
 // access:
-// - any: 所有角色可见；device 亦可调用（仍受 handler 内的资源级校验）
-// - leader: 仅 role=leader 或 role=all（机主）可见；device 调用在入口即 forbidden
-// - worker: 仅 role=worker 或 role=all 可见
+// - any: 所有角色可见（仍受 handler 内的资源级校验）
+// - leader: 仅 role=leader 或 controller 可见
+// - worker: 仅 role=worker（及未知角色最小权限兜底）可见
 export const MCP_TOOL_REGISTRY = [
   { access: "any", tool: TOOL_REGISTER },
   ...LEADER_TOOLS.map((tool) => ({ access: "leader", tool })),
@@ -863,7 +863,7 @@ for (const entry of MCP_TOOL_REGISTRY) {
   entry.tool.outputSchema = schema;
 }
 
-export function getMcpToolsForRole(role = "all") {
+export function getMcpToolsForRole(role = "worker") {
   const raw = String(role ?? "").trim().toLowerCase();
   if (raw === "controller") {
     return MCP_TOOL_REGISTRY
@@ -873,12 +873,12 @@ export function getMcpToolsForRole(role = "all") {
       })
       .map((entry) => entry.tool);
   }
-  if (raw === "leader" || raw === "all") {
+  if (raw === "leader") {
     // 常驻总管（如 AutoClaw / 通用 MCP 总管）需要同时接收机主直派与 summarize_by 汇总单，
     // 因此开放全部 19 个工具（含 a2a_register、3 个收件箱工具及全部 Leader 与文件工具）。
     return MCP_TOOL_REGISTRY.map((entry) => entry.tool);
   }
-  // 未知或空角色（如历史数据里的 executor / assistant）按最小权限 "worker" 兜底，严禁提权为 "all"。
+  // 默认及未知/非法角色（含历史遗留或外部试探的 "all" / "executor" / "assistant"）一律按最小权限 "worker" 兜底，严禁提权。
   return MCP_TOOL_REGISTRY
     .filter((entry) => entry.access === "any" || entry.access === "worker")
     .map((entry) => entry.tool);

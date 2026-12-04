@@ -202,8 +202,21 @@ export async function handleScheduleRoutes(ctx) {
         return sendError(res, 403, "无权修改外部自管定时条目", "forbidden");
       }
     } else if (reqAgent !== "__hub__" && body?.driver !== "hub" && isSelfScheduleActor(actor)) {
-      const ownEdge = store.getSchedule(actor.id, scheduleId);
-      if (ownEdge?.driver === "edge" || (!isHubManagerActor(actor) && !schedules?._findHubSchedule(scheduleId))) {
+      // 未显式声明 agent_id 或 driver 时：
+      // 若 Hub 与调用者名下 Edge 定时同名共存，严禁静默抢占某一方，必须返回 409 让调用方显式消除歧义；
+      // 仅非 Leader 的 Worker 在只有自己 Edge（或 Hub 不存在）时路由至自身 Edge，Leader/Controller 一律走 Hub。
+      const hubSch = schedules?._findHubSchedule(scheduleId);
+      const ownSch = store.getSchedule(actor.id, scheduleId);
+      const ownEdge = ownSch?.driver === "edge" ? ownSch : null;
+      if (hubSch && ownEdge) {
+        return sendError(
+          res,
+          409,
+          `同时存在中台定时与自身 Edge 定时（${scheduleId}），请显式指定 agent_id=${actor.id} 或 agent_id=__hub__`,
+          "ambiguous_schedule_id"
+        );
+      }
+      if (!isHubManagerActor(actor) && (ownEdge || !hubSch)) {
         targetAgentId = actor.id;
       }
     }

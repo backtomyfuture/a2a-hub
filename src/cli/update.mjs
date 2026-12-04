@@ -354,9 +354,8 @@ export async function update(
   const before = readAppVersion(appDir);
   const hasGit = fsImpl.existsSync(path.join(appDir, ".git"));
   if (!hasGit) {
-    const isTarball =
-      fsImpl.existsSync(path.join(appDir, TARBALL_MARKER_FILE)) ||
-      fsImpl.existsSync(path.join(appDir, "bin", "ah.mjs"));
+    // 无 .git 时仅认明确 tarball 安装标记，防止误覆盖 Docker /app 或手工解压的源码目录。
+    const isTarball = fsImpl.existsSync(path.join(appDir, TARBALL_MARKER_FILE));
     if (!isTarball) {
       const installer = process.platform === "win32" ? "install.ps1" : "install.sh";
       console.error(`当前程序既不是 git 检出也不是压缩包安装（${appDir}），无法自动更新；请重跑 ${installer}。`);

@@ -28,6 +28,9 @@ export const A2A_STATES = new Set([
 ]);
 
 export const TERMINAL_STATES = new Set(["completed", "failed", "canceled", "rejected"]);
+
+// 仅模块内部 expireApprovals 超时自动拒绝时允许将 auth_decision.from_node 记为 hub-approval-timeout，外部调用一律锁定 owner。
+const APPROVAL_TIMEOUT_ACTOR = Symbol("hub-approval-timeout");
 export const FAILED_STATES = new Set(["failed", "rejected"]);
 export const RETRYABLE_TERMINAL_STATES = new Set(["failed", "rejected", "canceled"]);
 
@@ -1237,10 +1240,16 @@ export class TaskService {
         `).run(String(note || "机主拒绝审批"), now, now, seq, task.id);
       }
 
+      const lockedFromNode =
+        normalized === "rejected" && fromNode === APPROVAL_TIMEOUT_ACTOR
+          ? "hub-approval-timeout"
+          : "owner";
+
       const msg = this.store.appendMessage({
         task_id: task.id,
         context_id: task.context_id,
-        from_node: String(fromNode),
+        // 强制锁定 from_node="owner"（仅内部审批超时拒绝记 hub-approval-timeout），与执行端 isTaskApproved 契约一致。
+        from_node: lockedFromNode,
         kind: "auth_decision",
         body: note ? String(note) : normalized,
         data: {
@@ -1647,7 +1656,7 @@ export class TaskService {
     for (const row of rows) {
       try {
         expired.push(this.decideApproval(row.id, {
-          fromNode: "hub-approval-timeout",
+          fromNode: APPROVAL_TIMEOUT_ACTOR,
           decision: "deny",
           note: `审批超时（${minutes} 分钟未处理），已自动拒绝`,
           channel: "timeout",

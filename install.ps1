@@ -1,4 +1,4 @@
-﻿# a2a-hub Windows 一行安装与部署（无需事先 git clone）：
+# a2a-hub Windows 一行安装与部署（无需事先 git clone）：
 #   1) 仅安装命令行工具：
 #      irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
 #   2) 安装并一键启动独立 Hub：
@@ -7,6 +7,7 @@
 #      $env:AH_DEVICE="win-pc"; $env:AH_JOIN="http://<token>@<hub-ip>:8787"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
 # 布局：%USERPROFILE%\.a2a-hub\ 是配置目录（可用 AH_HOME 改），其下 app\ 是程序本体，
 #       bin\ah.cmd 是命令入口（加入当前用户 PATH）。
+#       ah.cmd 优先使用 PATH 中版本 >= 24 的 node，不满足时回退到 %USERPROFILE%\.local\node-v24\node.exe。
 # Windows 不把无扩展名文件当命令，也不保证能建软链，所以入口是 cmd 包装，
 # 用 %~dp0 相对路径指向 app\bin\ah.mjs，用户名含非 ASCII 时也不靠代码页。
 # 不在这里写 config.json / workers.json。重跑本脚本 = 更新程序，已有配置不覆盖。
@@ -334,7 +335,8 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
       Invoke-Native -File "git" -ArgumentList @("-C", $app, "pull", "--ff-only")
     }
   } elseif (Test-Path -LiteralPath $app) {
-    $isTarballApp = (Test-Path -LiteralPath (Join-Path $app ".ah-tarball-install")) -or (Test-Path -LiteralPath (Join-Path $app "bin\ah.mjs"))
+    # 无 .git 时仅认明确 tarball 安装标记，避免误删手工源码或容器目录。
+    $isTarballApp = Test-Path -LiteralPath (Join-Path $app ".ah-tarball-install")
     if ($skipFetch) {
       Write-Host "跳过获取代码（AH_INSTALL_SKIP_FETCH），使用已有目录。"
     } elseif ($isTarballApp) {
@@ -358,8 +360,8 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
   }
 
   New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-  # 优先使用本脚本自动安装到用户目录的 Node 24，避免系统 PATH 中的旧版 Node 抢占执行。
-  $shim = "@echo off`r`nif exist `"%USERPROFILE%\.local\node-v24\node.exe`" (`r`n  `"%USERPROFILE%\.local\node-v24\node.exe`" `"%~dp0..\app\bin\ah.mjs`" %*`r`n) else (`r`n  node `"%~dp0..\app\bin\ah.mjs`" %*`r`n)`r`n"
+  # 优先使用 PATH 中版本 >= 24 的 node（未来升级系统 Node 26+ 时可自动切换），不满足时回退到脚本安装的 node-v24。
+  $shim = "@echo off`r`nnode -e `"process.exit(Number(process.versions.node.split('.')[0])>=24?0:1)`" >nul 2>nul`r`nif not errorlevel 1 goto run_path_node`r`nif exist `"%USERPROFILE%\.local\node-v24\node.exe`" goto run_local_node`r`n:run_path_node`r`nnode `"%~dp0..\app\bin\ah.mjs`" %*`r`nexit /b %ERRORLEVEL%`r`n:run_local_node`r`n`"%USERPROFILE%\.local\node-v24\node.exe`" `"%~dp0..\app\bin\ah.mjs`" %*`r`nexit /b %ERRORLEVEL%`r`n"
   $dest = Join-Path $binDir "ah.cmd"
   [System.IO.File]::WriteAllText($dest, $shim, [System.Text.UTF8Encoding]::new($false))
 

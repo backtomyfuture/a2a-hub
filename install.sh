@@ -211,7 +211,7 @@ if [ -d "$APP/.git" ]; then
 elif [ -e "$APP" ]; then
   if fetch_skipped; then
     echo "跳过获取代码（AH_INSTALL_SKIP_FETCH），使用已有目录。"
-  elif [ -f "$APP/.ah-tarball-install" ] || [ -f "$APP/bin/ah.mjs" ]; then
+  elif [ -f "$APP/.ah-tarball-install" ]; then
     echo "检测到已有压缩包安装，正在拉取最新源码覆盖更新…"
     install_from_tarball
   else

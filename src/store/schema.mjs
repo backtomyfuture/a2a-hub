@@ -458,6 +458,16 @@ export function applyV2ControllerMergeMigration(db) {
     db.exec("BEGIN IMMEDIATE");
     try {
       if (hasControllersTable) {
+        // 若 controllers 与 agents 存在同 ID 冲突，必须立即中止并保留原表，绝不能静默跳过再 DROP TABLE。
+        const conflicts = db
+          .prepare("SELECT c.id FROM controllers c INNER JOIN agents a ON a.id = c.id")
+          .all()
+          .map((row) => String(row.id));
+        if (conflicts.length > 0) {
+          throw new Error(
+            `v2 数据库迁移中止：controllers 表与 agents 表存在主键 ID 冲突（${conflicts.join(", ")}），已保留原表请先人工处理`
+          );
+        }
         db.exec(`
           INSERT INTO agents (
             id, kind, device_id, worker_key, name, role, platform,
@@ -489,7 +499,6 @@ export function applyV2ControllerMergeMigration(db) {
             c.created_at,
             c.updated_at
           FROM controllers c
-          WHERE NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = c.id)
         `);
         db.exec("DROP INDEX IF EXISTS idx_controllers_token");
         db.exec("DROP TABLE IF EXISTS controllers");

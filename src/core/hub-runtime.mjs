@@ -235,6 +235,33 @@ export async function startHubRuntime({
   }, 60_000);
   if (typeof staleTimer.unref === "function") staleTimer.unref();
 
+  let deviceDaemon = null;
+  let deviceLoopPromise = null;
+
+  const pruneLocalArtifactsWithStore = ({ nowMs = Date.now() } = {}) => {
+    // 扩大保护集覆盖全部非终态任务（含 submitted / working / input-required / auth-required）及其线程会话，
+    // 避免长审批或追问挂起超过 7 天后 runs/<task_id>/ 或 sessions/*.json 被误删。
+    const nonTerminalTasks = store.listTasks({
+      states: ["submitted", "working", "input-required", "auth-required"],
+      limit: 1000,
+      summaryOnly: true,
+    });
+    const activeIds = new Set();
+    const activeContextIds = new Set();
+    for (const t of nonTerminalTasks) {
+      if (t?.id) activeIds.add(t.id);
+      if (t?.context_id) activeContextIds.add(t.context_id);
+    }
+    if (deviceDaemon) {
+      for (const id of deviceDaemon.getActiveTaskIds()) activeIds.add(id);
+    }
+    return pruneLocalArtifacts(configDir, {
+      activeTaskIds: activeIds,
+      activeContextIds,
+      nowMs,
+    });
+  };
+
   const maintenanceTimer = setInterval(() => {
     try {
       store.pruneIdempotency();
@@ -242,19 +269,11 @@ export async function startHubRuntime({
       store.checkpointWal("TRUNCATE");
     } catch {}
     try {
-      const activeIds = new Set(
-        store.listTasks({ state: "working", limit: 500 }).map((t) => t.id)
-      );
-      if (deviceDaemon?._activeTasks) {
-        for (const id of deviceDaemon._activeTasks.keys()) activeIds.add(id);
-      }
-      pruneLocalArtifacts(configDir, { activeTaskIds: activeIds });
+      pruneLocalArtifactsWithStore();
     } catch {}
   }, 3600 * 1000);
   if (typeof maintenanceTimer.unref === "function") maintenanceTimer.unref();
 
-  let deviceDaemon = null;
-  let deviceLoopPromise = null;
   if (enableDeviceDaemon) {
     const localClient = new GatewayClient(localUrl, { token: getToken() });
     deviceDaemon = new DeviceDaemon({
@@ -264,6 +283,8 @@ export async function startHubRuntime({
       token: getToken(),
       client: localClient,
       maxConcurrent: Number(cfg.maxConcurrent || 4) || 4,
+      // 由 HubRuntime 统一持有本机 configDir 的清理定时器并注入完整活跃任务/线程保护集，避免与内嵌 DeviceDaemon 重复清理。
+      manageLocalRetention: false,
       logger,
     });
     deviceLoopPromise = deviceDaemon.start().catch((err) => {
@@ -316,6 +337,7 @@ export async function startHubRuntime({
     issueLoopbackLoginCode,
     deviceDaemon,
     deviceLoopPromise,
+    pruneLocalArtifactsNow: pruneLocalArtifactsWithStore,
     stop,
   };
 }

@@ -3078,3 +3078,82 @@ test("Issue #90: 门禁 gate、flow_action 早退、Fail-closed、CLI 哨兵与 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("schedules route: Hub 与总管自身 Edge 同名共存时 PUT/DELETE 未传 agent_id 返回 409 ambiguous_schedule_id", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-sch-ambig-"));
+  const ownerToken = "ah_ambig_owner_tok";
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    withDeviceDaemon: false,
+    env: { AH_API_TOKEN: ownerToken },
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: ownerToken });
+    const leaderRes = await owner.post("/api/v1/agents", {
+      id: "leader-main",
+      name: "Leader Main",
+      role: "leader",
+      platform: "generic-http",
+    });
+    await owner.post("/api/v1/agents", {
+      id: "worker-b",
+      name: "Worker B",
+      role: "worker",
+      platform: "generic-http",
+    });
+    const leader = new GatewayClient(rt.url, { token: leaderRes.token });
+
+    // 同名 ID "shared-job" 同时存在于 Hub 与 leader-main 名下 Edge
+    await owner.post("/api/v1/schedules", {
+      id: "shared-job",
+      name: "中台共享定时",
+      every: "1h",
+      task_template: { to: ["worker-b"], input_text: "hub run" },
+    });
+    await leader.post("/api/v1/schedules/shared-job/runs", {
+      name: "总管自管 Edge 定时",
+      every: "1h",
+      summary: "edge ok",
+    });
+
+    // 不传 agent_id 时 PUT 与 DELETE 均必须拒绝并返回 409 ambiguous_schedule_id，不误改任何一方
+    await assert.rejects(
+      () => leader.put("/api/v1/schedules/shared-job", { name: "未消歧修改" }),
+      (err) => err.status === 409 && err.code === "ambiguous_schedule_id"
+    );
+    await assert.rejects(
+      () => leader.del("/api/v1/schedules/shared-job"),
+      (err) => err.status === 409 && err.code === "ambiguous_schedule_id"
+    );
+    assert.equal(rt.store.getSchedule("__hub__", "shared-job")?.name, "中台共享定时");
+    assert.equal(rt.store.getSchedule("leader-main", "shared-job")?.name, "总管自管 Edge 定时");
+
+    // 显式指定 agent_id=__hub__ 精确修改/删除 Hub 定时
+    await leader.put("/api/v1/schedules/shared-job", {
+      agent_id: "__hub__",
+      name: "中台共享定时-已改",
+    });
+    assert.equal(rt.store.getSchedule("__hub__", "shared-job")?.name, "中台共享定时-已改");
+    assert.equal(rt.store.getSchedule("leader-main", "shared-job")?.name, "总管自管 Edge 定时");
+
+    // 显式指定 agent_id=leader-main 精确修改自身 Edge 定时
+    await leader.put("/api/v1/schedules/shared-job", {
+      agent_id: "leader-main",
+      name: "总管Edge-已改",
+    });
+    assert.equal(rt.store.getSchedule("leader-main", "shared-job")?.name, "总管Edge-已改");
+    assert.equal(rt.store.getSchedule("__hub__", "shared-job")?.name, "中台共享定时-已改");
+
+    await leader.del("/api/v1/schedules/shared-job?agent_id=__hub__");
+    assert.equal(rt.store.getSchedule("__hub__", "shared-job"), null);
+    assert.equal(rt.store.getSchedule("leader-main", "shared-job")?.name, "总管Edge-已改");
+
+    await leader.del("/api/v1/schedules/shared-job?agent_id=leader-main");
+    assert.equal(rt.store.getSchedule("leader-main", "shared-job"), null);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

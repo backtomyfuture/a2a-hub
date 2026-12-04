@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
@@ -56,5 +58,20 @@ test("ah --help --all / -h --all / help --all 列出分组后的全部 16 个命
     }
     assert.match(out, /--max-concurrent/, "详细帮助应包含 --max-concurrent 极客参数说明");
     assert.equal(ALL_COMMANDS.length, 16);
+  }
+});
+
+test("ah mcp 退出码为 1 并输出 Streamable HTTP + OAuth 2.1 迁移提示", () => {
+  const tmpCfg = fs.mkdtempSync(path.join(os.tmpdir(), "ah-cli-mcp-"));
+  try {
+    fs.writeFileSync(path.join(tmpCfg, "config.json"), JSON.stringify({ hubUrl: "https://hub.example.test" }));
+    const res = spawnSync(process.execPath, [AH, "mcp", "--config", tmpCfg], { encoding: "utf8" });
+    assert.equal(res.status, 1, "已下线的 ah mcp 应返回退出码 1");
+    assert.match(res.stderr, /stdio.*下线|已下线/);
+    assert.match(res.stderr, /https:\/\/hub\.example\.test\/api\/v1\/mcp/);
+    assert.match(res.stderr, /OAuth 2\.1/);
+    assert.equal(res.stderr.includes("未知命令"), false, "不应回落为通用未知命令报错");
+  } finally {
+    fs.rmSync(tmpCfg, { recursive: true, force: true });
   }
 });
