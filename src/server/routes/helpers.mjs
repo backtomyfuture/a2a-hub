@@ -10,7 +10,6 @@ import { isLeaderLikeActor } from "../auth.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 export const WEB_ROOT = path.resolve(REPO_ROOT, "src", "web");
-export const SKILLS_ROOT = path.resolve(REPO_ROOT, "skills");
 
 export const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;

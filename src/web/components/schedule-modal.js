@@ -24,7 +24,7 @@ import {
 let modalDraft = null;
 let edgeDraft = {
   agentId: "",
-  name: "iPad应用续签",
+  name: "",
   id: "",
   every: "1d",
   summary: "",
@@ -40,7 +40,7 @@ export function resetScheduleModalState(mode = "hub", prefill = null) {
     const externalFirst = [...agents].sort((a, b) => (a.kind === "device-worker" ? 1 : 0) - (b.kind === "device-worker" ? 1 : 0));
     edgeDraft = {
       agentId: externalFirst[0]?.id || "",
-      name: "iPad应用续签",
+      name: "",
       id: "",
       every: "1d",
       summary: "",
@@ -143,7 +143,7 @@ export function renderScheduleModal(root, refreshFn) {
       e.preventDefault();
       try {
         const payload = buildHubSchedulePayload(draft, { isCreate: true });
-        await api.createHubSchedule(payload);
+        await api.createSchedule(payload);
         closeModal();
         showToast(payload.run ? "定时任务已开启并开始试跑" : "定时任务已开启");
         await refreshFn();
@@ -157,11 +157,11 @@ export function renderScheduleModal(root, refreshFn) {
   // mode === "edge": 接入外部自管打卡
   const externalFirst = [...agents].sort((a, b) => (a.kind === "device-worker" ? 1 : 0) - (b.kind === "device-worker" ? 1 : 0));
   if (!edgeDraft.agentId && externalFirst[0]) edgeDraft.agentId = externalFirst[0].id;
-  const effId = edgeDraft.id || slugifyScheduleId(edgeDraft.name, "ipad-sign");
+  const effId = edgeDraft.id || slugifyScheduleId(edgeDraft.name || "my-job", "my-job");
   const snippets = buildEdgeQuickSnippets({
     hubUrl: store.state?.hub_url,
     schId: effId,
-    schName: edgeDraft.name || "iPad应用续签",
+    schName: edgeDraft.name || "我的定时任务",
     every: edgeDraft.every || "1d",
   });
 
@@ -191,7 +191,7 @@ export function renderScheduleModal(root, refreshFn) {
             </label>
             <label class="field">
               <span>任务名称</span>
-              <input type="text" name="name" id="edge-modal-name" value="${escapeHtml(edgeDraft.name)}" placeholder="例如：iPad应用续签" required />
+              <input type="text" name="name" id="edge-modal-name" value="${escapeHtml(edgeDraft.name)}" placeholder="例如：每日巡检汇报" required />
             </label>
             <label class="field">
               <span>简短英文代号</span>
@@ -224,7 +224,7 @@ export function renderScheduleModal(root, refreshFn) {
           <div style="display:grid;grid-template-columns:1fr auto;gap:10px;align-items:end">
             <label class="field">
               <span>备注说明（可选）</span>
-              <input type="text" name="summary" value="${escapeHtml(edgeDraft.summary)}" placeholder="例如：每周六自动续签" />
+              <input type="text" name="summary" value="${escapeHtml(edgeDraft.summary)}" placeholder="例如：每天定时巡检并汇报异常" />
             </label>
             <label class="row" style="font-size:12px;cursor:pointer;padding-bottom:8px">
               <input type="checkbox" name="triggerable" value="1" ${edgeDraft.triggerable ? "checked" : ""} />
@@ -250,7 +250,7 @@ export function renderScheduleModal(root, refreshFn) {
     edgeDraft.name = root.querySelector("#edge-modal-name")?.value || "";
     edgeDraft.id = root.querySelector("#edge-modal-id")?.value || "";
     edgeDraft.every = root.querySelector("#edge-modal-every")?.value || "1d";
-    const nextId = edgeDraft.id || slugifyScheduleId(edgeDraft.name || "ipad-sign", "ipad-sign");
+    const nextId = edgeDraft.id || slugifyScheduleId(edgeDraft.name || "my-job", "my-job");
     const next = buildEdgeQuickSnippets({
       hubUrl: store.state?.hub_url,
       schId: nextId,
@@ -288,7 +288,7 @@ export function renderScheduleModal(root, refreshFn) {
       triggerable: Boolean(fd.get("triggerable")),
     };
     try {
-      await api.upsertSchedule(agentId, schId, payload);
+      await api.upsertSchedule(schId, payload, agentId);
       closeModal();
       showToast("已登记外部定时监控");
       await refreshFn();

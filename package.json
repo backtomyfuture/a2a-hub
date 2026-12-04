@@ -3,9 +3,7 @@
   "version": "2.0.0",
   "description": "Self-hosted Multi-Agent Orchestration Hub (A2A Data Model + SQLite & HTTP Long-Polling + Web Console + Context_ID Multi-Turn Orchestration)",
   "bin": {
-    "ah": "bin/ah.mjs",
-    "a2a-hub": "bin/ah.mjs",
-    "ahub": "bin/ah.mjs"
+    "ah": "bin/ah.mjs"
   },
   "type": "module",
   "scripts": {

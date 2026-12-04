@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { runDoctor } from "../src/cli/doctor.mjs";
 import {
   looksLikeCloudflareChallenge,
   normalizeExposeUrl,
@@ -23,7 +24,7 @@ import {
   runDeviceJoin,
   runHubSetup,
 } from "../src/cli/setup.mjs";
-import { loadConfigJson, loadOwnerToken } from "../src/core/config.mjs";
+import { loadConfigJson, loadOwnerToken, saveWorkersJson, whichBinary } from "../src/core/config.mjs";
 
 function captureIo() {
   const logs = [];
@@ -82,6 +83,7 @@ test("setup.mjs: 纯函数、初始化幂等与干净控制台地址", async () 
     assert.equal(res1.config.listen, "127.0.0.1:8787");
     assert.equal(res1.config.noDevice, true);
     assert.ok(String(res1.token).startsWith("ah_owner_"));
+    assert.equal(fs.existsSync(path.join(dir, "server.secret")), true);
     const log1 = first.logs.join("\n");
     assert.ok(log1.includes("控制台: http://127.0.0.1:8787/"), "初始化应打印干净的本机控制台地址");
     assert.equal(log1.includes("?token="), false, "初始化日志不得把长期机主 Token 拼进网址");
@@ -100,7 +102,6 @@ test("setup.mjs: 纯函数、初始化幂等与干净控制台地址", async () 
       deviceId: "hub-box-renamed",
       skipSkill: true,
       noDevice: true,
-      autoToken: true,
       io: second.io,
     });
     assert.equal(res2.token, res1.token, "二次初始化应复用已有机主 Token");
@@ -116,16 +117,16 @@ test("setup.mjs: 纯函数、初始化幂等与干净控制台地址", async () 
       skipSkill: true,
       fetchFn: async (url, opts) => {
         calls.push({ url, opts });
-        return { ok: true, json: async () => ({ approval_public_key: "pub-key" }) };
+        return { ok: true, json: async () => ({ ok: true }) };
       },
       io: captureIo().io,
     });
     assert.equal(join.config.mode, "device");
     assert.equal(join.config.hubUrl, "http://10.0.0.8:8787");
     assert.equal(join.config.deviceId, "office-mac");
-    assert.equal(join.config.hubPublicKey, "pub-key");
+    assert.equal(join.config.hubPublicKey, undefined);
     assert.equal(join.token, "join_tok");
-    assert.ok(calls.some((c) => String(c.url).endsWith("/.well-known/agent.json")));
+    assert.equal(calls.length, 0);
 
     await assert.rejects(() => runAgentSetup({ configDir: path.join(dir, "ag-missing"), joinUrl: "http://127.0.0.1:8787", io: captureIo().io }), /必须指定/);
 
@@ -269,7 +270,10 @@ test("expose.mjs: 参数校验、URL 解析、Tailscale 状态与离线探针分
   assert.equal(code, 0);
   const cfg = JSON.parse(fs.readFileSync(path.join(dir, "config.json"), "utf8"));
   assert.equal(cfg.publicUrl, "https://hub.example.test");
+  assert.equal(cfg.appEnv, undefined, "expose 不得再向 config.json 回写冗余 raw.appEnv 字段");
+  assert.ok(loadOwnerToken(dir, {}).startsWith("ah_owner_"), "expose --auto-token 应使用 ah_owner_ 前缀");
   assert.ok(cfIo.logs.some((line) => line.includes("公网自检通过")));
+  assert.equal(cfIo.logs.some((line) => line.includes("?token=")), false, "expose 不得在终端打印携带 ?token= 的网址");
 
   const tsFail = captureIo();
   fs.writeFileSync(path.join(dir, "app.env"), "AH_API_TOKEN=owner_tok\n", { mode: 0o600 });
@@ -374,5 +378,39 @@ test("setup / CLI --max-concurrent: 显式写入、未传保留原配置、边�
     assert.equal(r3.config.maxConcurrent, 10);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor.mjs: 真实检测启用 Worker 对应本地 CLI 可执行文件是否可用", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-doctor-cli-"));
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  try {
+    const okExe = path.join(binDir, "real-worker-cli");
+    fs.writeFileSync(okExe, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+
+    await runHubSetup({ configDir: dir, noDevice: false, skipSkill: true, io: captureIo().io });
+    saveWorkersJson(dir, [
+      { key: "ok-worker", name: "OK CLI", command: `"${okExe}" -p {prompt}`, enabled: true },
+      { key: "missing-worker", name: "Missing CLI", command: "definitely-missing-cli-xyz -p {prompt}", enabled: true },
+      { key: "disabled-worker", name: "Disabled CLI", command: "disabled-missing-xyz -p {prompt}", enabled: false },
+    ]);
+
+    const out = captureIo();
+    const rc = await runDoctor({
+      configDir: dir,
+      whichFn: (bin) => whichBinary(bin, { env: { PATH: binDir }, homeDir: dir }),
+      io: out.io,
+    });
+    assert.equal(rc, 0);
+    const text = out.logs.join("\n");
+    assert.ok(text.includes(`[OK] Worker ok-worker CLI 可用: ${okExe}`), `应报告可用 CLI，实际:\n${text}`);
+    assert.ok(
+      text.includes("[WARN] Worker missing-worker CLI 不可用或缺失: definitely-missing-cli-xyz"),
+      `缺失 CLI 应报 WARN 并指明命令名，实际:\n${text}`
+    );
+    assert.equal(text.includes("disabled-worker"), false, "已禁用的 Worker 不应触发 CLI 检查");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { loadOrCreateHubKey } from "../core/approval-sign.mjs";
+import { loadOrCreateServerSecret } from "../core/server-secret.mjs";
 import {
   BROWSER_USER_AGENT,
   DAEMON_VERSION,
@@ -66,19 +66,6 @@ export function parseJoinHubUrl(rawUrl) {
   return { baseUrl, token };
 }
 
-async function fetchHubPublicKey(baseUrl, fetchFn = globalThis.fetch) {
-  try {
-    const resp = await fetchFn(`${baseUrl}/.well-known/agent.json`, {
-      headers: { "User-Agent": BROWSER_USER_AGENT, Accept: "application/json" },
-    });
-    if (!resp.ok) return "";
-    const data = await resp.json();
-    return String(data?.approval_public_key || "");
-  } catch {
-    return "";
-  }
-}
-
 export function parseMaxConcurrent(raw) {
   if (raw === undefined) return undefined;
   if (raw === true || raw === false || raw === null) {
@@ -101,7 +88,6 @@ export async function runHubSetup({
   listen = "0.0.0.0:8787",
   deviceId = "",
   apiToken = "",
-  autoToken = true,
   force = false,
   skipSkill = false,
   noDevice = undefined,
@@ -115,17 +101,15 @@ export async function runHubSetup({
   const effectiveNoDevice = noDevice !== undefined
     ? Boolean(noDevice)
     : resolveNoDeviceSetting({ env, cfg: prevCfg });
-  const existingToken = loadOwnerToken(configDir);
+  const existingToken = loadOwnerToken(configDir, env);
   let finalToken = String(apiToken || "").trim() || existingToken;
-  if (!finalToken && autoToken) {
+  if (!finalToken) {
     finalToken = `ah_owner_${crypto.randomBytes(18).toString("base64url")}`;
   }
-  if (finalToken) {
-    writeLockedAppEnvVars(configDir, { AH_API_TOKEN: finalToken });
-  }
+  writeLockedAppEnvVars(configDir, { AH_API_TOKEN: finalToken });
 
   const addr = resolveListenAddr(listen || prevCfg.listen || "0.0.0.0:8787");
-  const { publicKey } = loadOrCreateHubKey(configDir);
+  loadOrCreateServerSecret(configDir);
   const resolvedDeviceId = sanitizeSlug(deviceId || prevCfg.deviceId || os.hostname(), "hub-local");
 
   const nextCfg = {
@@ -137,8 +121,8 @@ export async function runHubSetup({
     listen: addr.listen,
     // 仅在显式传入 --max-concurrent 时覆写；未传则延续既有配置或默认 4
     maxConcurrent: explicitMaxConcurrent ?? (Number(prevCfg.maxConcurrent || 4) || 4),
-    hubPublicKey: publicKey,
   };
+  delete nextCfg.hubPublicKey;
   if (noDevice !== undefined) {
     if (noDevice) nextCfg.noDevice = true;
     else delete nextCfg.noDevice;
@@ -189,7 +173,6 @@ export async function runDeviceJoin({
   const explicitMaxConcurrent = parseMaxConcurrent(maxConcurrent);
   const resolvedDeviceId = sanitizeSlug(deviceId || prevCfg.deviceId || os.hostname(), "device");
 
-  const hubPublicKey = await fetchHubPublicKey(parsed.baseUrl, fetchFn);
   const nextCfg = {
     ...prevCfg,
     mode: "device",
@@ -199,8 +182,8 @@ export async function runDeviceJoin({
     hubUrl: parsed.baseUrl,
     // 仅在显式传入 --max-concurrent 时覆写；未传则延续既有配置或默认 4
     maxConcurrent: explicitMaxConcurrent ?? (Number(prevCfg.maxConcurrent || 4) || 4),
-    hubPublicKey: hubPublicKey || prevCfg.hubPublicKey || "",
   };
+  delete nextCfg.hubPublicKey;
   saveConfigJson(configDir, nextCfg);
   if (finalToken) {
     writeLockedAppEnvVars(configDir, { AH_API_TOKEN: finalToken });
@@ -218,7 +201,6 @@ export async function runDeviceJoin({
   io.log(`✓ 已配置接入 Hub: ${parsed.baseUrl}`);
   const discoveredSummary = workers.length ? `: ${workers.map((w) => w.key).join(", ")}` : "";
   io.log(`  本机设备 ID: ${resolvedDeviceId}（已发现 ${workers.length} 个本地 CLI Agent${discoveredSummary}）`);
-  if (hubPublicKey) io.log(`  ✓ 已自动拉取 Hub 审批验签公钥`);
   if (skills.length) io.log(`  已安装控制端 Skill: ${skills.join(", ")}`);
 
   return { configDir, config: nextCfg, token: finalToken, workers };
@@ -327,7 +309,6 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
         listen: flags.listen || "0.0.0.0:8787",
         deviceId: flags.device || flags.node || "",
         apiToken: flags.token || "",
-        autoToken: flags["auto-token"] !== false,
         force: Boolean(flags.force),
         skipSkill: Boolean(flags["skip-skill"]),
         noDevice: flags["no-device"] !== undefined
@@ -377,7 +358,7 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
     }
     const listen = await askPrompt(rl, "Hub HTTP 监听地址", "0.0.0.0:8787");
     const devId = await askPrompt(rl, "本机设备 ID", sanitizeSlug(os.hostname()));
-    return runHubSetup({ configDir, listen, deviceId: devId, autoToken: true, maxConcurrent, io });
+    return runHubSetup({ configDir, listen, deviceId: devId, maxConcurrent, io });
   } finally {
     rl.close();
   }

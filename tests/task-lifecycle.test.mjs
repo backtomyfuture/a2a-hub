@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { loadOrCreateHubKey } from "../src/core/approval-sign.mjs";
 import { TaskService } from "../src/core/task-service.mjs";
 import { HubStore } from "../src/store/db.mjs";
 import { FileStore } from "../src/store/files.mjs";
@@ -12,13 +11,11 @@ import { FileStore } from "../src/store/files.mjs";
 function makeCtx() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-task-"));
   const store = new HubStore(path.join(dir, "hub.db"));
-  const { privateKey, publicKey } = loadOrCreateHubKey(dir);
-  const taskService = new TaskService(store, { approvalPrivateKey: privateKey });
+  const taskService = new TaskService(store);
   return {
     dir,
     store,
     taskService,
-    publicKey,
     cleanup() {
       store.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -132,7 +129,9 @@ test("TaskService: 八态完整流转 (ask -> reply, auth -> sign approve/deny, 
     const approved = ctx.taskService.decideApproval(tId, { decision: "approve", note: "确认放行" });
     assert.equal(approved.state, "submitted");
     const decisionMsg = approved.messages.find((m) => m.kind === "auth_decision");
-    assert.ok(decisionMsg.signature, "批准消息必须携带 Ed25519 签名");
+    assert.equal(decisionMsg.from_node, "owner");
+    assert.equal(decisionMsg.data.decision, "approved");
+    assert.equal(decisionMsg.signature, null);
 
     // 重试上限验证 + 完成终态不可取消
     ctx.taskService.claimTaskById(tId, { claimant: "worker" });
@@ -453,7 +452,7 @@ test("HubStore migration: 老库升级新增 resolved_at 列并自动回填 24 �
   }
 });
 
-test("TaskService: 同 Agent 并发认领多单时，先完成的任务不会过早清空 active_task_id", () => {
+test("TaskService: 同 Agent 并发认领多单时，先完成的任务不会过早清空列表里的活跃任务", () => {
   const ctx = makeCtx();
   try {
     ctx.store.createAgent({ id: "w_concurrent", name: "Concurrent Worker", role: "worker", transport: "longpoll" });
@@ -462,17 +461,21 @@ test("TaskService: 同 Agent 并发认领多单时，先完成的任务不会过
     const t1 = d1.tasks[0].id;
     const t2 = d2.tasks[0].id;
 
+    // 确认数据库 agents 表不再持久化 active_task_id
+    const agentCols = ctx.store.db.prepare("PRAGMA table_info(agents)").all().map((c) => c.name);
+    assert.equal(agentCols.includes("active_task_id"), false);
+
     ctx.taskService.claimTaskById(t1, { claimant: "w_concurrent" });
     ctx.taskService.claimTaskById(t2, { claimant: "w_concurrent" });
-    assert.equal(ctx.store.getAgent("w_concurrent").active_task_id, t2);
+    assert.equal(ctx.store.listActiveTaskIdsByAgent().get("w_concurrent"), t2);
 
-    // 后认领的任务先完成，active_task_id 应自动回填为仍在执行中的 t1
+    // 后认领的任务先完成，动态活跃任务应自动回填为仍在执行中的 t1
     ctx.taskService.complete(t2, { actorId: "w_concurrent", summary: "t2 done" });
-    assert.equal(ctx.store.getAgent("w_concurrent").active_task_id, t1);
+    assert.equal(ctx.store.listActiveTaskIdsByAgent().get("w_concurrent"), t1);
 
     // 全部完成后才清空
     ctx.taskService.complete(t1, { actorId: "w_concurrent", summary: "t1 done" });
-    assert.equal(ctx.store.getAgent("w_concurrent").active_task_id, null);
+    assert.equal(ctx.store.listActiveTaskIdsByAgent().get("w_concurrent"), undefined);
   } finally {
     ctx.cleanup();
   }

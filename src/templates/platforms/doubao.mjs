@@ -9,7 +9,6 @@ export const meta = {
   transport: "poll",
   poll_interval_min: 60,
   connect_mode: "http",
-  preferred_connect: "http",
   badge: "Worker · 60分定时",
   summary_hint: "擅长中文长文写作、资料总结与创意策划的云端 Agent",
   hint: "豆包云端定时任务（60 分钟，在线窗口 90 分钟）：令牌存 0600 文件 /home/user/.a2a/token，不进定时任务 query",

@@ -26,13 +26,12 @@ const WEEKDAY_PART_TO_DOW = {
   Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6,
 };
 
+import { makeHttpError } from "./errors.mjs";
+
 const dtfCache = new Map();
 
 function makeCronError(message) {
-  const err = new Error(message);
-  err.statusCode = 400;
-  err.code = "invalid_cron";
-  return err;
+  return makeHttpError(message, 400, "invalid_cron");
 }
 
 // 默认时区固定单一来源（Asia/Shanghai，仅允许通过中台 AH_TIMEZONE 显式配置覆盖），
@@ -191,15 +190,6 @@ export function parseCronExpr(expr) {
     dowWildcard: dow.wildcard,
     sortedMinutes: [...minutes.values].sort((a, b) => a - b),
   };
-}
-
-export function isValidCronExpr(expr) {
-  try {
-    parseCronExpr(expr);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function matchesDay(parsed, day, dow) {

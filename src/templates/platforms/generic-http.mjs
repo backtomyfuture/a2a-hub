@@ -13,7 +13,6 @@ export const meta = {
   transport: "poll",
   poll_interval_min: 5,
   connect_mode: "http",
-  preferred_connect: "http",
   badge: "HTTP · 兜底",
   summary_hint: "",
   hint: "适用于不支持 MCP 的旧版客户端或自定义 Webhook / 长轮询服务，支持定时轮询、长轮询与 Webhook 三种 HTTP 接入",

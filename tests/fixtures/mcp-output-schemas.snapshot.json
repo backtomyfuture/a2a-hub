@@ -68,9 +68,6 @@
             "total": {
               "type": "number"
             },
-            "states": {
-              "type": "object"
-            },
             "brief": {
               "type": "string"
             }
@@ -349,95 +346,24 @@
       },
       "warnings": {
         "type": "array"
+      },
+      "relayed_from": {
+        "type": "string"
+      },
+      "dropped_attachments": {
+        "type": "number"
+      },
+      "dropped_attachment_names": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
       }
     },
     "required": [
       "ok",
       "context_id",
       "tasks"
-    ]
-  },
-  "a2a_get_task": {
-    "type": "object",
-    "additionalProperties": true,
-    "properties": {
-      "ok": {
-        "type": "boolean"
-      },
-      "from_node": {
-        "type": "string"
-      },
-      "mine": {
-        "type": "boolean"
-      },
-      "state": {
-        "type": "string"
-      },
-      "receipt_quality": {
-        "type": [
-          "string",
-          "null"
-        ]
-      },
-      "receipt_text": {
-        "type": "string"
-      },
-      "attachments": {
-        "type": "array"
-      },
-      "deliverables": {
-        "type": "array"
-      },
-      "workflow_run": {
-        "anyOf": [
-          {
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {}
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "task": {
-        "type": "object",
-        "additionalProperties": true,
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "context_id": {
-            "type": "string"
-          },
-          "state": {
-            "type": "string"
-          },
-          "receipt_quality": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "deliverables": {
-            "type": "array"
-          }
-        },
-        "required": [
-          "id",
-          "context_id",
-          "state"
-        ]
-      }
-    },
-    "required": [
-      "ok",
-      "from_node",
-      "mine",
-      "state",
-      "receipt_text",
-      "attachments",
-      "task"
     ]
   },
   "a2a_get_thread": {
@@ -488,18 +414,6 @@
                 "state"
               ]
             }
-          },
-          "title": {
-            "type": "string"
-          },
-          "mine": {
-            "type": "boolean"
-          },
-          "agents": {
-            "type": "array"
-          },
-          "updated_at": {
-            "type": "number"
           }
         },
         "required": [
@@ -584,12 +498,137 @@
       "thread"
     ]
   },
-  "a2a_get_workflow": {
+  "a2a_inspect": {
     "type": "object",
     "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
+      },
+      "view": {
+        "type": "string",
+        "enum": [
+          "overview",
+          "task",
+          "context",
+          "workflow"
+        ]
+      },
+      "summary": {
+        "type": "string"
+      },
+      "healthy": {
+        "type": "boolean"
+      },
+      "counts": {
+        "type": "object"
+      },
+      "attention_items": {
+        "type": "array"
+      },
+      "checked_at": {
+        "type": "number"
+      },
+      "agents": {
+        "type": "object"
+      },
+      "devices": {
+        "type": "object"
+      },
+      "active_tasks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "context_id": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "context_id",
+            "state"
+          ]
+        }
+      },
+      "pending_approvals": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "context_id": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "context_id",
+            "state"
+          ]
+        }
+      },
+      "unread": {
+        "type": "object"
+      },
+      "from_node": {
+        "type": "string"
+      },
+      "mine": {
+        "type": "boolean"
+      },
+      "state": {
+        "type": "string"
+      },
+      "receipt_quality": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "receipt_text": {
+        "type": "string"
+      },
+      "attachments": {
+        "type": "array"
+      },
+      "deliverables": {
+        "type": "array"
+      },
+      "workflow_run": {
+        "anyOf": [
+          {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          },
+          {
+            "type": "null"
+          }
+        ]
       },
       "run": {
         "type": "object",
@@ -606,19 +645,117 @@
           "id"
         ]
       },
-      "workflow_run": {
+      "task": {
         "type": "object",
         "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"
           },
-          "status": {
+          "context_id": {
             "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "receipt_quality": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deliverables": {
+            "type": "array"
           }
         },
         "required": [
-          "id"
+          "id",
+          "context_id",
+          "state"
+        ]
+      },
+      "approvals": {
+        "type": "array"
+      },
+      "subtasks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "context_id": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            },
+            "receipt_quality": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "deliverables": {
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "context_id",
+            "state"
+          ]
+        }
+      },
+      "thread": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "context_id": {
+            "type": "string"
+          },
+          "from_node": {
+            "type": "string"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "context_id": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                },
+                "receipt_quality": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "deliverables": {
+                  "type": "array"
+                }
+              },
+              "required": [
+                "id",
+                "context_id",
+                "state"
+              ]
+            }
+          }
+        },
+        "required": [
+          "context_id",
+          "from_node",
+          "tasks"
         ]
       },
       "tasks": {
@@ -653,116 +790,11 @@
           ]
         }
       },
-      "next_action_hint": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "ok",
-      "run",
-      "workflow_run",
-      "tasks"
-    ]
-  },
-  "a2a_hub_status": {
-    "type": "object",
-    "additionalProperties": true,
-    "properties": {
-      "ok": {
-        "type": "boolean"
-      },
-      "healthy": {
-        "type": "boolean"
-      },
-      "summary": {
-        "type": "string"
-      },
-      "counts": {
-        "type": "object",
-        "additionalProperties": true,
-        "properties": {
-          "pending_approvals": {
-            "type": "number"
-          },
-          "pending_questions": {
-            "type": "number"
-          },
-          "working": {
-            "type": "number"
-          },
-          "submitted": {
-            "type": "number"
-          },
-          "completed_24h": {
-            "type": "number"
-          },
-          "failed_24h": {
-            "type": "number"
-          },
-          "devices_online": {
-            "type": "number"
-          },
-          "devices_total": {
-            "type": "number"
-          },
-          "agents_online": {
-            "type": "number"
-          },
-          "agents_total": {
-            "type": "number"
-          },
-          "schedules_abnormal": {
-            "type": "number"
-          },
-          "schedules_total": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "pending_approvals",
-          "pending_questions",
-          "working",
-          "submitted",
-          "completed_24h",
-          "failed_24h",
-          "devices_online",
-          "devices_total",
-          "agents_online",
-          "agents_total",
-          "schedules_abnormal",
-          "schedules_total"
-        ]
-      },
-      "attention_items": {
+      "timeline": {
         "type": "array"
       },
-      "checked_at": {
-        "type": "number"
-      }
-    },
-    "required": [
-      "ok",
-      "healthy",
-      "summary",
-      "counts",
-      "attention_items",
-      "checked_at"
-    ]
-  },
-  "a2a_inspect": {
-    "type": "object",
-    "additionalProperties": true,
-    "properties": {
-      "ok": {
-        "type": "boolean"
-      },
-      "view": {
-        "type": "string",
-        "enum": [
-          "overview",
-          "task",
-          "context"
-        ]
+      "next_action_hint": {
+        "type": "string"
       }
     },
     "required": [
@@ -776,192 +808,9 @@
         "properties": {
           "view": {
             "const": "overview"
-          },
-          "summary": {
-            "type": "string"
-          },
-          "healthy": {
-            "type": "boolean"
-          },
-          "counts": {
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-              "pending_approvals": {
-                "type": "number"
-              },
-              "pending_questions": {
-                "type": "number"
-              },
-              "working": {
-                "type": "number"
-              },
-              "submitted": {
-                "type": "number"
-              },
-              "completed_24h": {
-                "type": "number"
-              },
-              "failed_24h": {
-                "type": "number"
-              },
-              "devices_online": {
-                "type": "number"
-              },
-              "devices_total": {
-                "type": "number"
-              },
-              "agents_online": {
-                "type": "number"
-              },
-              "agents_total": {
-                "type": "number"
-              },
-              "schedules_abnormal": {
-                "type": "number"
-              },
-              "schedules_total": {
-                "type": "number"
-              }
-            },
-            "required": [
-              "pending_approvals",
-              "pending_questions",
-              "working",
-              "submitted",
-              "completed_24h",
-              "failed_24h",
-              "devices_online",
-              "devices_total",
-              "agents_online",
-              "agents_total",
-              "schedules_abnormal",
-              "schedules_total"
-            ]
-          },
-          "agents": {
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-              "online": {
-                "type": "number"
-              },
-              "total": {
-                "type": "number"
-              }
-            },
-            "required": [
-              "online",
-              "total"
-            ]
-          },
-          "devices": {
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-              "online": {
-                "type": "number"
-              },
-              "total": {
-                "type": "number"
-              }
-            },
-            "required": [
-              "online",
-              "total"
-            ]
-          },
-          "active_tasks": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "additionalProperties": true,
-              "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "context_id": {
-                  "type": "string"
-                },
-                "state": {
-                  "type": "string"
-                },
-                "from_node": {
-                  "type": "string"
-                },
-                "mine": {
-                  "type": "boolean"
-                },
-                "title": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "context_id",
-                "state"
-              ]
-            }
-          },
-          "pending_approvals": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "additionalProperties": true,
-              "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "context_id": {
-                  "type": "string"
-                },
-                "state": {
-                  "type": "string"
-                },
-                "from_node": {
-                  "type": "string"
-                },
-                "mine": {
-                  "type": "boolean"
-                },
-                "title": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "context_id",
-                "state"
-              ]
-            }
-          },
-          "unread": {
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-              "actor_id": {
-                "type": "string"
-              },
-              "count": {
-                "type": "number"
-              },
-              "watermark": {
-                "type": "number"
-              },
-              "next_seq": {
-                "type": "number"
-              }
-            },
-            "required": [
-              "actor_id",
-              "count",
-              "watermark",
-              "next_seq"
-            ]
           }
         },
         "required": [
-          "ok",
           "view",
           "summary",
           "healthy",
@@ -979,117 +828,9 @@
         "properties": {
           "view": {
             "const": "task"
-          },
-          "from_node": {
-            "type": "string"
-          },
-          "mine": {
-            "type": "boolean"
-          },
-          "state": {
-            "type": "string"
-          },
-          "receipt_quality": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "receipt_text": {
-            "type": "string"
-          },
-          "attachments": {
-            "type": "array"
-          },
-          "deliverables": {
-            "type": "array"
-          },
-          "workflow_run": {
-            "anyOf": [
-              {
-                "type": "object",
-                "additionalProperties": true,
-                "properties": {
-                  "id": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "id"
-                ]
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "task": {
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "context_id": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string"
-              },
-              "receipt_quality": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "deliverables": {
-                "type": "array"
-              }
-            },
-            "required": [
-              "id",
-              "context_id",
-              "state"
-            ]
-          },
-          "approvals": {
-            "type": "array"
-          },
-          "subtasks": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "additionalProperties": true,
-              "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "context_id": {
-                  "type": "string"
-                },
-                "state": {
-                  "type": "string"
-                },
-                "receipt_quality": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "deliverables": {
-                  "type": "array"
-                }
-              },
-              "required": [
-                "id",
-                "context_id",
-                "state"
-              ]
-            }
           }
         },
         "required": [
-          "ok",
           "view",
           "from_node",
           "mine",
@@ -1105,110 +846,28 @@
         "properties": {
           "view": {
             "const": "context"
-          },
-          "thread": {
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-              "context_id": {
-                "type": "string"
-              },
-              "from_node": {
-                "type": "string"
-              },
-              "tasks": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "context_id": {
-                      "type": "string"
-                    },
-                    "state": {
-                      "type": "string"
-                    },
-                    "receipt_quality": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "deliverables": {
-                      "type": "array"
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "context_id",
-                    "state"
-                  ]
-                }
-              },
-              "title": {
-                "type": "string"
-              },
-              "mine": {
-                "type": "boolean"
-              },
-              "agents": {
-                "type": "array"
-              },
-              "updated_at": {
-                "type": "number"
-              }
-            },
-            "required": [
-              "context_id",
-              "from_node",
-              "tasks"
-            ]
-          },
-          "tasks": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "additionalProperties": true,
-              "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "context_id": {
-                  "type": "string"
-                },
-                "state": {
-                  "type": "string"
-                },
-                "receipt_quality": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "deliverables": {
-                  "type": "array"
-                }
-              },
-              "required": [
-                "id",
-                "context_id",
-                "state"
-              ]
-            }
-          },
-          "timeline": {
-            "type": "array"
           }
         },
         "required": [
-          "ok",
           "view",
           "thread",
           "tasks",
           "timeline"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "view": {
+            "const": "workflow"
+          }
+        },
+        "required": [
+          "view",
+          "run",
+          "workflow_run",
+          "tasks"
         ]
       }
     ]
@@ -1346,6 +1005,9 @@
       "count": {
         "type": "number"
       },
+      "query": {
+        "type": "string"
+      },
       "threads": {
         "type": "array",
         "items": {
@@ -1360,18 +1022,31 @@
             },
             "task_count": {
               "type": "number"
-            },
-            "title": {
-              "type": "string"
-            },
-            "mine": {
-              "type": "boolean"
             }
           },
           "required": [
             "context_id",
             "from_node",
             "task_count"
+          ]
+        }
+      },
+      "results": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "context_id": {
+              "type": "string"
+            },
+            "matched_task_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "context_id",
+            "matched_task_id"
           ]
         }
       },
@@ -1385,8 +1060,7 @@
     "required": [
       "ok",
       "scope",
-      "count",
-      "threads"
+      "count"
     ]
   },
   "a2a_poll_inbox": {
@@ -1432,23 +1106,8 @@
             "context_id": {
               "type": "string"
             },
-            "title": {
-              "type": "string"
-            },
             "from_node": {
               "type": "string"
-            },
-            "priority": {
-              "type": "number"
-            },
-            "attachments": {
-              "type": "array"
-            },
-            "attachment_count": {
-              "type": "number"
-            },
-            "created_at": {
-              "type": "number"
             }
           },
           "required": [
@@ -1497,86 +1156,6 @@
       "tasks"
     ]
   },
-  "a2a_prepare_upload": {
-    "type": "object",
-    "additionalProperties": true,
-    "properties": {
-      "ok": {
-        "type": "boolean"
-      },
-      "pending": {
-        "type": "boolean"
-      },
-      "inline_max_bytes": {
-        "type": "number"
-      },
-      "file": {
-        "type": "object",
-        "additionalProperties": true,
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "uri": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "mime": {
-            "type": "string"
-          },
-          "size": {
-            "type": "number"
-          },
-          "sha256": {
-            "type": "string"
-          },
-          "download_path": {
-            "type": "string"
-          },
-          "download_url": {
-            "type": "string"
-          },
-          "pending": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "id",
-          "uri",
-          "name",
-          "size"
-        ]
-      },
-      "upload_method": {
-        "type": "string"
-      },
-      "upload_path": {
-        "type": "string"
-      },
-      "upload_url": {
-        "type": "string"
-      },
-      "upload_headers": {
-        "type": "object",
-        "additionalProperties": true,
-        "properties": {}
-      },
-      "message": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "ok",
-      "pending",
-      "inline_max_bytes",
-      "file",
-      "upload_method",
-      "upload_path",
-      "message"
-    ]
-  },
   "a2a_read_file": {
     "type": "object",
     "additionalProperties": true,
@@ -1597,23 +1176,8 @@
           "name": {
             "type": "string"
           },
-          "mime": {
-            "type": "string"
-          },
           "size": {
             "type": "number"
-          },
-          "sha256": {
-            "type": "string"
-          },
-          "download_path": {
-            "type": "string"
-          },
-          "download_url": {
-            "type": "string"
-          },
-          "pending": {
-            "type": "boolean"
           }
         },
         "required": [
@@ -1664,15 +1228,6 @@
       "role": {
         "type": "string"
       },
-      "summary": {
-        "type": "string"
-      },
-      "skills": {
-        "type": "array",
-        "items": {
-          "type": "string"
-        }
-      },
       "online": {
         "type": "boolean"
       },
@@ -1690,85 +1245,6 @@
       "role",
       "online",
       "muted_schedules"
-    ]
-  },
-  "a2a_relay_task": {
-    "type": "object",
-    "additionalProperties": true,
-    "properties": {
-      "ok": {
-        "type": "boolean"
-      },
-      "context_id": {
-        "type": "string"
-      },
-      "tasks": {
-        "type": "array",
-        "items": {
-          "type": "object",
-          "additionalProperties": true,
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "context_id": {
-              "type": "string"
-            },
-            "state": {
-              "type": "string"
-            },
-            "receipt_quality": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "deliverables": {
-              "type": "array"
-            }
-          },
-          "required": [
-            "id",
-            "context_id",
-            "state"
-          ]
-        }
-      },
-      "workflow_run": {
-        "type": "object",
-        "additionalProperties": true,
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "status": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id"
-        ]
-      },
-      "relayed_from": {
-        "type": "string"
-      },
-      "dropped_attachments": {
-        "type": "number"
-      },
-      "dropped_attachment_names": {
-        "type": "array",
-        "items": {
-          "type": "string"
-        }
-      }
-    },
-    "required": [
-      "ok",
-      "context_id",
-      "tasks",
-      "relayed_from",
-      "dropped_attachments",
-      "dropped_attachment_names"
     ]
   },
   "a2a_reply_task": {
@@ -1942,90 +1418,6 @@
       "schedule"
     ]
   },
-  "a2a_search_threads": {
-    "type": "object",
-    "additionalProperties": true,
-    "properties": {
-      "ok": {
-        "type": "boolean"
-      },
-      "query": {
-        "type": "string"
-      },
-      "scope": {
-        "type": "string"
-      },
-      "count": {
-        "type": "number"
-      },
-      "results": {
-        "type": "array",
-        "items": {
-          "type": "object",
-          "additionalProperties": true,
-          "properties": {
-            "context_id": {
-              "type": "string"
-            },
-            "title": {
-              "type": "string"
-            },
-            "from_node": {
-              "type": "string"
-            },
-            "mine": {
-              "type": "boolean"
-            },
-            "match_in": {
-              "type": "string",
-              "enum": [
-                "title",
-                "task",
-                "body"
-              ]
-            },
-            "matched_task_id": {
-              "type": "string"
-            },
-            "snippet": {
-              "type": "string"
-            },
-            "updated_at": {
-              "type": "number"
-            },
-            "task_count": {
-              "type": "number"
-            },
-            "agents": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          },
-          "required": [
-            "context_id",
-            "title",
-            "from_node",
-            "mine",
-            "match_in",
-            "matched_task_id",
-            "snippet",
-            "updated_at",
-            "task_count",
-            "agents"
-          ]
-        }
-      }
-    },
-    "required": [
-      "ok",
-      "query",
-      "scope",
-      "count",
-      "results"
-    ]
-  },
   "a2a_start_workflow": {
     "type": "object",
     "additionalProperties": true,
@@ -2156,23 +1548,8 @@
           "name": {
             "type": "string"
           },
-          "mime": {
-            "type": "string"
-          },
           "size": {
             "type": "number"
-          },
-          "sha256": {
-            "type": "string"
-          },
-          "download_path": {
-            "type": "string"
-          },
-          "download_url": {
-            "type": "string"
-          },
-          "pending": {
-            "type": "boolean"
           }
         },
         "required": [

@@ -307,7 +307,7 @@ function bindRunPanelEvents(panelEl, sch, root, refreshFn, syncRunFn) {
     if (previewTrigBtn.disabled) return;
     previewTrigBtn.disabled = true;
     try {
-      await api.triggerHubSchedule(sch.id);
+      await api.triggerSchedule(sch.id);
       showToast(`已开始试跑「${sch.name}」`);
       await refreshFn();
       await syncRunFn();
@@ -596,9 +596,9 @@ export function renderScheduleDrawer(root, refreshFn) {
   drawerRunBtn?.addEventListener("click", async () => {
     if (drawerRunBtn.disabled) return;
     drawerRunBtn.disabled = true;
+    const targetAgent = isHub ? null : sch.agent_id;
     try {
-      if (isHub) await api.triggerHubSchedule(sch.id);
-      else await api.triggerSchedule(sch.agent_id, sch.id);
+      await api.triggerSchedule(sch.id, {}, targetAgent);
       showToast(`已触发「${sch.name}」`);
       await refreshFn();
       refreshScheduleDrawerStatus(root, refreshFn);
@@ -612,8 +612,7 @@ export function renderScheduleDrawer(root, refreshFn) {
   root.querySelector("#sch-drawer-delete")?.addEventListener("click", async () => {
     if (!confirm(`确认移除定时「${sch.name}」吗？历史任务记录仍保留。`)) return;
     try {
-      if (isHub) await api.deleteHubSchedule(sch.id);
-      else await api.deleteSchedule(sch.agent_id, sch.id);
+      await api.deleteSchedule(sch.id, isHub ? null : sch.agent_id);
       clearScheduleEditDraft(sch.id);
       setState({ selectedScheduleKey: null });
       showToast("已移除");
@@ -638,7 +637,7 @@ export function renderScheduleDrawer(root, refreshFn) {
     root.querySelector("#sch-drawer-hub-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        await api.upsertHubSchedule(sch.id, buildHubSchedulePayload(draft, { isCreate: false }));
+        await api.upsertSchedule(sch.id, buildHubSchedulePayload(draft, { isCreate: false }));
         clearScheduleEditDraft(sch.id);
         showToast("定时设置已保存");
         await refreshFn();
@@ -676,7 +675,7 @@ export function renderScheduleDrawer(root, refreshFn) {
         triggerable: Boolean(fd.get("triggerable")),
       };
       try {
-        await api.upsertSchedule(sch.agent_id, sch.id, payload);
+        await api.upsertSchedule(sch.id, payload, sch.agent_id);
         showToast("已保存外部定时观测设置");
         await refreshFn();
         renderScheduleDrawer(root, refreshFn);

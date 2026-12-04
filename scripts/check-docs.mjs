@@ -121,6 +121,20 @@ for (const rel of ["README.md", "README.en.md"]) {
   }
 }
 
+// --- 5. install.ps1 无 UTF-8 BOM ---
+// Windows PowerShell 5.1 执行 irm ... | iex 时带 BOM 的首行注释会解析失败。
+const ps1Path = path.join(root, "install.ps1");
+if (!fs.existsSync(ps1Path)) {
+  fail("缺少 install.ps1");
+} else {
+  const ps1Buf = fs.readFileSync(ps1Path);
+  if (ps1Buf.length >= 3 && ps1Buf[0] === 0xef && ps1Buf[1] === 0xbb && ps1Buf[2] === 0xbf) {
+    fail("install.ps1 含有 UTF-8 BOM (EF BB BF)，请存为无 BOM UTF-8");
+  } else {
+    ok("install.ps1 为无 BOM UTF-8");
+  }
+}
+
 if (failed) {
   console.error(`\ncheck-docs 失败：${failed} 项`);
   process.exit(1);

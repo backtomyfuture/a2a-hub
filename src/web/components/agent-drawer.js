@@ -17,7 +17,7 @@ import {
   stateLabel,
   stateTone,
 } from "../utils.js";
-import { bindAgentOnboardingEvents, getPreferredMcpTab, renderAgentOnboardingSection } from "./onboarding-box.js";
+import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
 
 // 长轮询刷新时只更新状态区文字，避免重建整个抽屉导致表单草稿、焦点与滚动位置丢失
 export function refreshAgentDrawerStatus(root) {
@@ -46,7 +46,7 @@ export function renderAgentDrawer(root, refreshFn) {
   const isDeviceWorker = agent.kind === "device-worker";
   const oauthGrants = !isDeviceWorker && Array.isArray(agent.oauth_grants) ? agent.oauth_grants : [];
   const tplMeta = !isDeviceWorker ? (store.templates || []).find((t) => t.id === agent.platform) : null;
-  const isMcpTemplate = (tplMeta?.connect_mode || tplMeta?.preferred_connect) === "mcp";
+  const isMcpTemplate = tplMeta?.connect_mode === "mcp";
   const showOAuthSection = !isDeviceWorker && (oauthGrants.length > 0 || isMcpTemplate);
   const parentDev = isDeviceWorker
     ? (store.state?.devices || []).find((d) => d.id === agent.device_id)
@@ -237,13 +237,13 @@ export function renderAgentDrawer(root, refreshFn) {
           !isDeviceWorker
             ? `
           <div class="section-header" style="margin-top:20px">
-            <h3 style="margin:0;font-size:14px">连接密码与接入说明</h3>
+            <h3 style="margin:0;font-size:14px">${isMcpTemplate ? "MCP 接入说明" : "连接密码与接入说明"}</h3>
             <div class="row">
               <button class="btn btn-secondary btn-sm" id="drawer-view-onboarding">查看说明</button>
-              <button class="btn btn-secondary btn-sm" id="drawer-rotate-token">重设密码</button>
+              ${isMcpTemplate ? "" : `<button class="btn btn-secondary btn-sm" id="drawer-rotate-token">重设密码</button>`}
             </div>
           </div>
-          <div class="muted mono">当前密码前缀：${escapeHtml(agent.token_prefix || "无")}</div>
+          ${isMcpTemplate ? "" : `<div class="muted mono">当前密码前缀：${escapeHtml(agent.token_prefix || "无")}</div>`}
           <div id="drawer-onboarding-box" class="stack-sm hidden" style="margin-top:10px"></div>
           ${
             showOAuthSection
@@ -462,8 +462,6 @@ export function renderAgentDrawer(root, refreshFn) {
     }
   });
 
-  let drawerMcpTab = "http_json";
-
   const renderPromptBox = (promptText, token = "", mcpOnboarding = null, connectMode = "") => {
     const box = root.querySelector("#drawer-onboarding-box");
     if (!box) return;
@@ -477,7 +475,6 @@ export function renderAgentDrawer(root, refreshFn) {
         token,
         mcpOnboarding,
         connectMode: effectiveMode,
-        mcpTab: drawerMcpTab,
         platform: agent.platform || "",
         role: agent.role || "worker",
         showTokenBanner: true,
@@ -489,12 +486,6 @@ export function renderAgentDrawer(root, refreshFn) {
       promptText,
       mcpOnboarding,
       connectMode: effectiveMode,
-      mcpTab: drawerMcpTab,
-      platform: agent.platform || "",
-      onChange: ({ mcpTab }) => {
-        drawerMcpTab = mcpTab;
-        renderPromptBox(promptText, token, mcpOnboarding, effectiveMode);
-      },
     });
     box.querySelector("#drawer-copy-prompt")?.addEventListener("click", () => copyText(activePrompt, "已复制接入提示词"));
   };
@@ -503,7 +494,6 @@ export function renderAgentDrawer(root, refreshFn) {
     try {
       const r = await api.agentOnboarding(agent.id);
       const mode = r.connect_mode || (r.mcp_onboarding ? "mcp" : "http");
-      drawerMcpTab = getPreferredMcpTab(r.mcp_onboarding, agent.platform);
       renderPromptBox(r.onboarding_prompt, "", mode === "mcp" ? (r.mcp_onboarding || null) : null, mode);
     } catch (err) {
       showToast(err.message, true);
@@ -515,7 +505,6 @@ export function renderAgentDrawer(root, refreshFn) {
     try {
       const r = await api.rotateAgentToken(agent.id);
       const mode = r.connect_mode || (r.mcp_onboarding ? "mcp" : "http");
-      drawerMcpTab = getPreferredMcpTab(r.mcp_onboarding, agent.platform);
       renderPromptBox(r.onboarding_prompt, r.token, mode === "mcp" ? (r.mcp_onboarding || null) : null, mode);
       showToast("已生成新 Token 并更新接入提示词");
       await refreshFn();

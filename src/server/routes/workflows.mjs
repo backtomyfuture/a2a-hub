@@ -13,13 +13,7 @@ import {
 } from "./helpers.mjs";
 
 export async function handleWorkflowRoutes(ctx) {
-  const {
-    req, res, url, method, pathname, actor,
-    store, taskService, workflowService, broker, fileStore, webhooks, notifier, schedules,
-    approvalPublicKey, approvalPrivateKey, feishuApproval,
-    configDir, hubDeviceId, getOwnerToken, getHubUrl, curOwnerToken,
-    enrichStateSnapshot, formatAgentsPublicList, loggedDeprecatedKit,
-  } = ctx;
+  const { req, res, url, method, pathname, actor, store, workflowService, formatAgentsPublicList } = ctx;
   let m;
   if (method === "GET" && pathname === "/api/v1/playbooks") {
     if (!requireLeaderAccess(res, actor, {
@@ -148,7 +142,7 @@ export async function handleWorkflowRoutes(ctx) {
     const tasks = store
       .listTasks({ run_id: run.id, order: "asc", limit: 200 })
       .filter((t) => actorCanReadTask(actor, t, store));
-    return sendJson(res, 200, { ok: true, run, workflow_run: run, tasks });
+    return sendJson(res, 200, { ok: true, run, tasks });
   }
 
   m = /^\/api\/v1\/workflows\/runs\/([A-Za-z0-9._-]+)\/(confirm|send-back|retry|skip|cancel)$/.exec(pathname);

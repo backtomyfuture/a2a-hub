@@ -827,15 +827,26 @@ test("6. 绑定独立 Leader Agent 全链路：派单/看线程、单条断开�
     });
     assert.equal(refAfterDisc.status, 400);
 
-    // 2) 新建授权后轮换 Agent Token -> 同步吊销所有 OAuth 授权
+    // 2) MCP Agent 不允许轮换静态 Token（400 oauth_only_agent）；HTTP Agent 轮换静态 Token 时同步吊销其 OAuth 授权
+    await assert.rejects(
+      () => owner.post("/api/v1/agents/muse-leader/rotate-token", {}),
+      (err) => err.status === 400 && err.code === "oauth_only_agent"
+    );
+
+    await owner.post("/api/v1/agents", {
+      id: "http-leader",
+      name: "HTTP 总管",
+      role: "leader",
+      platform: "generic-http",
+    });
     const flow2 = await completeOAuthFlow({
       baseUrl: rt.url,
       ownerToken,
       clientName: "Second Client",
       redirectUri: "https://claude.ai/api/mcp/auth_callback",
-      target: "agent:muse-leader",
+      target: "agent:http-leader",
     });
-    await owner.post("/api/v1/agents/muse-leader/rotate-token", {});
+    await owner.post("/api/v1/agents/http-leader/rotate-token", {});
     const afterRotate = await mcpRpc(rt.url, flow2.tokens.access_token, { jsonrpc: "2.0", id: 4, method: "tools/list" });
     assert.equal(afterRotate.status, 401);
 
@@ -921,7 +932,7 @@ test("7. 绑定外部控制端 controller 全链路：放弃不落库、has_toke
     assert.equal(ctlA.via_oauth, true);
     assert.equal(ctlA.oauth_grants.length, 1);
 
-    // OAuth-only 控制端不允许轮换手动 Token，应返回 409
+    // 已移除手动轮换控制端接口，应返回 404
     const rotateOAuthCtl = await rawHttpRequest(
       rt.url,
       `/api/v1/admin/controllers/${encodeURIComponent(ctlA.id)}/rotate`,
@@ -931,8 +942,14 @@ test("7. 绑定外部控制端 controller 全链路：放弃不落库、has_toke
         body: "{}",
       }
     );
-    assert.equal(rotateOAuthCtl.status, 409);
-    assert.equal(rotateOAuthCtl.json.error, "oauth_controller_no_rotate");
+    assert.equal(rotateOAuthCtl.status, 404);
+
+    // 控制端不出现在 listAgents() 与 stateSnap.agents，且不能通过 /api/v1/agents/:id 删除
+    assert.equal(rt.store.listAgents().some((a) => a.id === ctlA.id || a.id === ctlB.id), false);
+    await assert.rejects(
+      () => owner.del(`/api/v1/agents/${encodeURIComponent(ctlA.id)}`),
+      (err) => err.status === 400 && err.code === "controller_forbidden"
+    );
 
     // 控制端派单并登记 controllerPresence
     const disp = await mcpRpc(rt.url, flowA.tokens.access_token, {
@@ -951,9 +968,10 @@ test("7. 绑定外部控制端 controller 全链路：放弃不落库、has_toke
     const withPresence = await owner.get("/api/v1/admin/controllers");
     assert.ok(withPresence.sessions.some((s) => s.controller_id === ctlA.id));
 
-    // enrichStateSnapshot 包含 controllers 精简列表（id, name, revoked）
+    // enrichStateSnapshot 包含 controllers 精简列表（id, name, revoked），且 agents 不包含控制端
     const stateSnap = await owner.get("/api/v1/state");
     assert.ok(stateSnap.controllers.some((c) => c.id === ctlA.id && c.name === "我的 Cursor" && c.revoked === false));
+    assert.equal(stateSnap.agents.some((a) => a.id === ctlA.id || a.id === ctlB.id), false);
 
     // 撤销 ctlA -> OAuth Token 与 controllerPresence 立即失效，不影响 ctlB
     await owner.post(`/api/v1/admin/controllers/${encodeURIComponent(ctlA.id)}/revoke`, {});
@@ -961,7 +979,7 @@ test("7. 绑定外部控制端 controller 全链路：放弃不落库、has_toke
       jsonrpc: "2.0",
       id: 2,
       method: "tools/call",
-      params: { name: "a2a_hub_status", arguments: {} },
+      params: { name: "a2a_inspect", arguments: { view: "overview" } },
     });
     assert.equal(afterRevokeA.status, 401);
 
@@ -972,7 +990,7 @@ test("7. 绑定外部控制端 controller 全链路：放弃不落库、has_toke
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
-      params: { name: "a2a_hub_status", arguments: {} },
+      params: { name: "a2a_inspect", arguments: { view: "overview" } },
     });
     assert.equal(stillB.status, 200);
     assert.equal(stillB.json.result.structuredContent.ok, true);
@@ -1170,11 +1188,19 @@ test("8 & 9. PKCE 严格校验、授权码防重放与 120s 过期、Refresh 30s
   });
 });
 
-test("10, 11, 12, 13. RFC 7009 撤销、open 免密模式 404、CORS 隔离与既有令牌零破坏兼容", async () => {
+test("10, 11, 12, 13. RFC 7009 撤销、取消 open 免密（自动生成机主密钥）、CORS 隔离与纯 OAuth MCP 拦截", async () => {
   await withOAuthHub(async ({ rt, owner, ownerToken }) => {
     await owner.post("/api/v1/agents", { id: "legacy-leader", name: "Legacy Leader", role: "leader" });
-    const legacyCtl = await owner.post("/api/v1/admin/controllers", { name: "Legacy Ctl" });
-    const legacyAgent = await owner.post("/api/v1/agents", { id: "legacy-worker", name: "Legacy Worker", role: "worker" });
+    await assert.rejects(
+      () => owner.post("/api/v1/admin/controllers", { name: "Legacy Ctl" }),
+      (err) => err.status === 404
+    );
+    const legacyAgent = await owner.post("/api/v1/agents", {
+      id: "legacy-worker",
+      name: "Legacy Worker",
+      role: "worker",
+      platform: "generic-http",
+    });
 
     // 10) RFC 7009：撤销 access 或 refresh 后均失效；未知令牌也返回 200
     const flowA = await completeOAuthFlow({
@@ -1237,48 +1263,38 @@ test("10, 11, 12, 13. RFC 7009 撤销、open 免密模式 404、CORS 隔离与�
     assert.equal(adminRes.status, 200);
     assert.equal(adminRes.headers["access-control-allow-origin"], undefined);
 
-    // 13) 既有 Bearer 与 ?token= 兼容路径零破坏
-    for (const tok of [ownerToken, legacyCtl.token, legacyAgent.token]) {
+    // 13) /api/v1/mcp 仅接受 OAuth 2.1：owner、ah_ag_、?token= 均返回 401 + WWW-Authenticate；HTTP Agent 仍可调 REST
+    for (const tok of [ownerToken, legacyAgent.token]) {
       const rHeader = await mcpRpc(rt.url, tok, { jsonrpc: "2.0", id: 10, method: "tools/list" });
-      assert.equal(rHeader.status, 200);
+      assert.equal(rHeader.status, 401);
+      assert.ok(String(rHeader.headers["www-authenticate"] || "").includes("resource_metadata="));
       const rQuery = await rawHttpRequest(rt.url, `/api/v1/mcp?token=${encodeURIComponent(tok)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/list" }),
       });
-      assert.equal(rQuery.status, 200);
+      assert.equal(rQuery.status, 401);
     }
+    const restCheck = await rawHttpRequest(rt.url, "/api/v1/agents/legacy-worker/check", {
+      headers: { Authorization: `Bearer ${legacyAgent.token}` },
+    });
+    assert.equal(restCheck.status, 200);
   });
 
-  // 11) open 免密模式：/api/v1/mcp 免鉴权工作但不返回 CORS 头，所有 OAuth 端点返回 404
+  // 11) 未传 AH_API_TOKEN 启动时自动生成机主口令并始终开启 OAuth 鉴权（不再存在免密 open 模式）
   await withOAuthHub(
     async ({ rt }) => {
-      const mcpOpen = await rawHttpRequest(rt.url, "/api/v1/mcp", {
+      const mcpNoAuth = await rawHttpRequest(rt.url, "/api/v1/mcp", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
       });
-      assert.equal(mcpOpen.status, 200);
-      assert.ok((mcpOpen.json.result?.tools || []).length > 0);
-      assert.equal(mcpOpen.headers["access-control-allow-origin"], undefined, "open 模式下 /api/v1/mcp 不得开放 CORS");
-      assert.equal(mcpOpen.headers["access-control-expose-headers"], undefined);
+      assert.equal(mcpNoAuth.status, 401);
+      assert.ok(String(mcpNoAuth.headers["www-authenticate"] || "").includes("resource_metadata="));
+      assert.equal(mcpNoAuth.headers["access-control-allow-origin"], "*");
 
-      const mcpOpenOpt = await rawHttpRequest(rt.url, "/api/v1/mcp", { method: "OPTIONS" });
-      assert.equal(mcpOpenOpt.headers["access-control-allow-origin"], undefined, "open 模式下 OPTIONS /api/v1/mcp 不得返回 CORS");
-
-      for (const p of [
-        "/.well-known/oauth-protected-resource",
-        "/.well-known/oauth-protected-resource/api/v1/mcp",
-        "/.well-known/oauth-authorization-server",
-        "/.well-known/oauth-authorization-server/api/v1/mcp",
-        "/oauth/register",
-        "/oauth/authorize",
-        "/oauth/token",
-        "/oauth/revoke",
-      ]) {
-        const res = await rawHttpRequest(rt.url, p, { method: p.startsWith("/oauth/r") || p === "/oauth/token" ? "POST" : "GET" });
-        assert.equal(res.status, 404, `open 模式下 ${p} 应返回 404`);
-      }
+      const metaRes = await rawHttpRequest(rt.url, "/.well-known/oauth-authorization-server");
+      assert.equal(metaRes.status, 200);
     },
     { ownerToken: "" }
   );

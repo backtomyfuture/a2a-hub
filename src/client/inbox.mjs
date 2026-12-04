@@ -6,7 +6,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { GatewayClient } from "./gateway-client.mjs";
-import { loadConfigJson, loadOwnerToken, readLiveHubUrl } from "../core/config.mjs";
+import { parseSimpleFlags } from "../cli/flags.mjs";
+import { loadConfigJson, readLiveHubUrl, resolveClientToken } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { normalizeFlowAction } from "../core/task-service.mjs";
 import { guessMimeByFilename } from "../store/files.mjs";
@@ -47,7 +48,10 @@ export async function uploadLocalAttachments(client, rawAttach, { taskId = null 
 export function makeClientForConfig(configDir, { hubUrl, token } = {}) {
   const cfg = loadConfigJson(configDir);
   const url = hubUrl || readLiveHubUrl(configDir) || cfg.hubUrl || "http://127.0.0.1:8787";
-  const tok = token || loadOwnerToken(configDir) || cfg.agentToken || cfg.deviceToken || "";
+  const tok = resolveClientToken(configDir, {
+    explicitToken: token,
+    prefer: cfg.mode === "agent" ? "agent" : "auto",
+  });
   return {
     client: new GatewayClient(url, { token: tok }),
     cfg,
@@ -92,7 +96,7 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
 
   if (sub === "list") {
     if (targetAgent) {
-      const r = await client.inboxAgent(targetAgent);
+      const r = await client.inboxAgent(targetAgent, { state: flags.state || "" });
       io.log(JSON.stringify(r.tasks || [], null, 2));
       return 0;
     }
@@ -265,7 +269,7 @@ export async function runScheduleCommand(args, { configDir, io = console, spawnF
 
   if (sub === "list") {
     const pathUrl = targetAgent
-      ? `/api/v1/agents/${encodeURIComponent(targetAgent)}/schedules`
+      ? `/api/v1/schedules?agent_id=${encodeURIComponent(targetAgent)}`
       : "/api/v1/schedules";
     const r = await client.get(pathUrl);
     if (flags.json) {
@@ -390,73 +394,4 @@ export async function runScheduleCommand(args, { configDir, io = console, spawnF
   }
 
   throw new Error(`未知 schedule 子命令: ${sub}（支持 list | run | ok | fail | noop）`);
-}
-
-const BOOLEAN_FLAGS = new Set([
-  "yes",
-  "help",
-  "version",
-  "service",
-  "system",
-  "user",
-  "ensure",
-  "remove",
-  "uninstall",
-  "force",
-  "skip-skill",
-  "auto-token",
-  "no-token",
-  "init-only",
-  "setup-only",
-  "no-daemon",
-  "no-device",
-  "pop",
-  "json",
-  "check",
-  "new",
-  "advance",
-  "full",
-  "include-working",
-  "retryable",
-  "foreground",
-  "probe-models",
-]);
-
-const REPEATABLE_FLAGS = new Set(["attach"]);
-
-export function parseSimpleFlags(argv) {
-  const out = { _: [] };
-  const assignFlag = (key, val) => {
-    if (REPEATABLE_FLAGS.has(key)) {
-      if (!Array.isArray(out[key])) out[key] = out[key] ? [out[key]] : [];
-      out[key].push(val);
-    } else {
-      out[key] = val;
-    }
-  };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "-h") {
-      out.help = true;
-    } else if (a === "-v") {
-      out.version = true;
-    } else if (a.startsWith("--")) {
-      const eq = a.indexOf("=");
-      if (eq > 2) {
-        assignFlag(a.slice(2, eq), a.slice(eq + 1));
-      } else {
-        const key = a.slice(2);
-        const next = argv[i + 1];
-        if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("-")) {
-          assignFlag(key, next);
-          i++;
-        } else {
-          assignFlag(key, true);
-        }
-      }
-    } else {
-      out._.push(a);
-    }
-  }
-  return out;
 }

@@ -11,9 +11,26 @@ import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { ExternalNotifier } from "../src/core/notifier.mjs";
 import { BUILTIN_PLAYBOOKS, ensureBuiltinPlaybooks, suggestAgentsForPlaybook } from "../src/core/playbooks.mjs";
 import { WebhookDispatcher, signWebhookPayload } from "../src/core/webhooks.mjs";
-import { HubStore } from "../src/store/db.mjs";
+import { generateToken, hashToken, HubStore } from "../src/store/db.mjs";
 
 const execFileAsync = promisify(execFile);
+
+function mintOAuthToken(store, actorId) {
+  const client = store.createOAuthClient({ clientName: `WF-${actorId}`, redirectUris: ["http://127.0.0.1:9999/cb"] });
+  const accessToken = generateToken("ah_oa_");
+  const now = Date.now();
+  store.createOAuthGrant({
+    clientId: client.client_id,
+    clientName: `WF-${actorId}`,
+    actorId,
+    accessTokenHash: hashToken(accessToken),
+    accessTokenExpiresAt: now + 3600_000,
+    refreshTokenHash: hashToken(generateToken("ah_or_")),
+    refreshTokenExpiresAt: now + 86400_000,
+    now,
+  });
+  return accessToken;
+}
 
 async function claimAndComplete(client, agentId, { summary, text, attachments = [] }) {
   const claimed = await client.claimNext(agentId);
@@ -171,9 +188,9 @@ test("横向并行+自动汇总 (summarize_by) 与 >6000 字自动 .md 附件跨
 
   try {
     const owner = new GatewayClient(rt.url, { token: "sum_owner_tok" });
-    const rA = await owner.post("/api/v1/agents", { id: "res-a", name: "调研 A", summary: "中文资料" });
-    const rB = await owner.post("/api/v1/agents", { id: "res-b", name: "调研 B", summary: "英文资料" });
-    const rSum = await owner.post("/api/v1/agents", { id: "muse-sum", name: "Muse 汇总", role: "leader", summary: "汇总" });
+    const rA = await owner.post("/api/v1/agents", { id: "res-a", name: "调研 A", platform: "generic-http", summary: "中文资料" });
+    const rB = await owner.post("/api/v1/agents", { id: "res-b", name: "调研 B", platform: "generic-http", summary: "英文资料" });
+    const rSum = await owner.post("/api/v1/agents", { id: "muse-sum", name: "Muse 汇总", role: "leader", platform: "muse", summary: "汇总" });
 
     const clientA = new GatewayClient(rt.url, { token: rA.token });
     const clientB = new GatewayClient(rt.url, { token: rB.token });
@@ -246,8 +263,9 @@ test("横向并行+自动汇总 (summarize_by) 与 >6000 字自动 .md 附件跨
     });
 
     const runRes = await owner.getWorkflow(runId);
-    assert.equal(runRes.workflow_run.status, "completed");
-    assert.match(runRes.workflow_run.final_summary, /最终对比报告/);
+    assert.equal(runRes.run.status, "completed");
+    assert.equal(runRes.workflow_run, undefined);
+    assert.match(runRes.run.final_summary, /最终对比报告/);
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -265,10 +283,10 @@ test("LoopForge 风格软件开发模板：跳过可选 ui 步、confirm 权限�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "fdev_owner_tok" });
-    const cLead = await owner.post("/api/v1/agents", { id: "lead", name: "Muse", role: "leader", summary: "总管" });
-    const cPlan = await owner.post("/api/v1/agents", { id: "planner", name: "方案助手", summary: "出方案" });
-    const cCode = await owner.post("/api/v1/agents", { id: "coder", name: "编码助手", summary: "写代码" });
-    const cQa = await owner.post("/api/v1/agents", { id: "qa", name: "测试助手", summary: "测功能" });
+    const cLead = await owner.post("/api/v1/agents", { id: "lead", name: "Muse", role: "leader", platform: "muse", summary: "总管" });
+    const cPlan = await owner.post("/api/v1/agents", { id: "planner", name: "方案助手", platform: "generic-http", summary: "出方案" });
+    const cCode = await owner.post("/api/v1/agents", { id: "coder", name: "编码助手", platform: "generic-http", summary: "写代码" });
+    const cQa = await owner.post("/api/v1/agents", { id: "qa", name: "测试助手", platform: "generic-http", summary: "测功能" });
 
     const leaderClient = new GatewayClient(rt.url, { token: cLead.token });
     const planClient = new GatewayClient(rt.url, { token: cPlan.token });
@@ -329,8 +347,8 @@ test("LoopForge 风格软件开发模板：跳过可选 ui 步、confirm 权限�
     assert.match(verifyRound1.claimedTask.input_text, /已修改 header\.js/);
 
     const atVerifyGate = await owner.getWorkflow(runId);
-    assert.equal(atVerifyGate.workflow_run.status, "waiting_confirm");
-    assert.equal(atVerifyGate.workflow_run.current_step_index, 2);
+    assert.equal(atVerifyGate.run.status, "waiting_confirm");
+    assert.equal(atVerifyGate.run.current_step_index, 2);
 
     // 4) 从 verify 打回 code（第 1 步，index=1）
     const sentBack = await owner.sendBackWorkflow(runId, {
@@ -381,8 +399,8 @@ test("Workflow 异常与恢复：中途目标暂停不回滚上游、retry/skip�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "wferr_owner_tok" });
-    const c1 = await owner.post("/api/v1/agents", { id: "step-a", name: "助手 A", summary: "第一步" });
-    const c2 = await owner.post("/api/v1/agents", { id: "step-b", name: "助手 B", summary: "第二步" });
+    const c1 = await owner.post("/api/v1/agents", { id: "step-a", name: "助手 A", platform: "generic-http", summary: "第一步" });
+    const c2 = await owner.post("/api/v1/agents", { id: "step-b", name: "助手 B", platform: "generic-http", summary: "第二步" });
     const clientA = new GatewayClient(rt.url, { token: c1.token });
     const clientB = new GatewayClient(rt.url, { token: c2.token });
 
@@ -406,9 +424,9 @@ test("Workflow 异常与恢复：中途目标暂停不回滚上游、retry/skip�
     });
 
     const afterPause = await owner.getWorkflow(run1Id);
-    assert.equal(afterPause.workflow_run.status, "paused_error");
-    assert.equal(afterPause.workflow_run.step_states[0].status, "completed", "上游已完成步骤绝对不得回滚");
-    assert.equal(afterPause.workflow_run.current_step_index, 1);
+    assert.equal(afterPause.run.status, "paused_error");
+    assert.equal(afterPause.run.step_states[0].status, "completed", "上游已完成步骤绝对不得回滚");
+    assert.equal(afterPause.run.current_step_index, 1);
 
     // 启用 B 并点重试这一步 -> 正常派发并完成
     await owner.patch("/api/v1/agents/step-b", { enabled: true });
@@ -440,18 +458,18 @@ test("Workflow 异常与恢复：中途目标暂停不回滚上游、retry/skip�
     await clientA.post(`/api/v1/tasks/${claimFail.task.id}/fail`, { node_id: "step-a", error: "网络超时", retryable: false });
 
     const run2Err = await owner.getWorkflow(wf2.workflow_run.id);
-    assert.equal(run2Err.workflow_run.status, "paused_error");
+    assert.equal(run2Err.run.status, "paused_error");
 
     // 调用旧的 task retry 入口
     const taskRetryRes = await owner.post(`/api/v1/tasks/${claimFail.task.id}/retry`, {});
     assert.equal(taskRetryRes.ok, true);
     const run2Resumed = await owner.getWorkflow(wf2.workflow_run.id);
-    assert.equal(run2Resumed.workflow_run.status, "running");
-    assert.equal(run2Resumed.workflow_run.step_states[0].task_ids[0], taskRetryRes.task.id);
+    assert.equal(run2Resumed.run.status, "running");
+    assert.equal(run2Resumed.run.step_states[0].task_ids[0], taskRetryRes.task.id);
 
     await claimAndComplete(clientA, "step-a", { summary: "重试成功", text: "第一步恢复完成" });
     await claimAndComplete(clientB, "step-b", { summary: "第二步完成", text: "全部完成" });
-    assert.equal((await owner.getWorkflow(wf2.workflow_run.id)).workflow_run.status, "completed");
+    assert.equal((await owner.getWorkflow(wf2.workflow_run.id)).run.status, "completed");
 
     // 场景 D：失败后跳过异常继续 (/skip)
     const wf3 = await owner.startWorkflow({
@@ -490,10 +508,12 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
 
   try {
     const owner = new GatewayClient(rt.url, { token: "relay_owner_tok" });
-    const cLead = await owner.post("/api/v1/agents", { id: "muse-mcp", name: "Muse", role: "leader", summary: "调度总管" });
-    const cW1 = await owner.post("/api/v1/agents", { id: "worker-1", name: "员工 1", role: "worker", summary: "检索" });
-    const cW2 = await owner.post("/api/v1/agents", { id: "worker-2", name: "员工 2", role: "worker", summary: "写作" });
+    await owner.post("/api/v1/agents", { id: "muse-mcp", name: "Muse", role: "leader", summary: "调度总管" });
+    const cW1 = await owner.post("/api/v1/agents", { id: "worker-1", name: "员工 1", role: "worker", platform: "generic-http", summary: "检索" });
+    const cW2 = await owner.post("/api/v1/agents", { id: "worker-2", name: "员工 2", role: "worker", platform: "generic-http", summary: "写作" });
 
+    const leadOa = mintOAuthToken(rt.store, "muse-mcp");
+    const w1Oa = mintOAuthToken(rt.store, "worker-1");
     const w1Client = new GatewayClient(rt.url, { token: cW1.token });
     const w2Client = new GatewayClient(rt.url, { token: cW2.token });
 
@@ -529,7 +549,7 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
     await claimAndComplete(w2Client, "worker-2", { summary: "简报完成", text: "一页简报最终稿" });
 
     // 2) Leader 通过 MCP 工具查看模板、发起多步协作、查询进度、发起接力与并行+汇总
-    const mcpPb = await callMcp(rt.url, cLead.token, {
+    const mcpPb = await callMcp(rt.url, leadOa, {
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
@@ -539,7 +559,7 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
     const pbParsed = JSON.parse(mcpPb.json.result.content[0].text);
     assert.ok(pbParsed.playbooks.some((p) => p.id === "research-synth"));
 
-    const mcpStart = await callMcp(rt.url, cLead.token, {
+    const mcpStart = await callMcp(rt.url, leadOa, {
       jsonrpc: "2.0",
       id: 2,
       method: "tools/call",
@@ -556,11 +576,11 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
     const startParsed = JSON.parse(mcpStart.json.result.content[0].text);
     const mcpRunId = startParsed.workflow_run.id;
 
-    const mcpGet = await callMcp(rt.url, cLead.token, {
+    const mcpGet = await callMcp(rt.url, leadOa, {
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
-      params: { name: "a2a_get_workflow", arguments: { run_id: mcpRunId } },
+      params: { name: "a2a_inspect", arguments: { view: "workflow", run_id: mcpRunId } },
     });
     assert.equal(JSON.parse(mcpGet.json.result.content[0].text).workflow_run.id, mcpRunId);
 
@@ -568,14 +588,14 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
     // 回复他人任务仍然拒绝。
     const ownerWmBefore = rt.store.getWatermark("owner");
     const leadWmBefore = rt.store.getWatermark("muse-mcp");
-    const mcpRelayCross = await callMcp(rt.url, cLead.token, {
+    const mcpRelayCross = await callMcp(rt.url, leadOa, {
       jsonrpc: "2.0",
       id: 4,
       method: "tools/call",
       params: {
-        name: "a2a_relay_task",
+        name: "a2a_dispatch_task",
         arguments: {
-          task_id: standalone.tasks[0].id,
+          relay_from_task_id: standalone.tasks[0].id,
           to: ["worker-2"],
           instruction: "接力机主已完成的任务",
         },
@@ -591,7 +611,7 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
     assert.equal(rt.store.getWatermark("owner"), ownerWmBefore);
     assert.equal(rt.store.getWatermark("muse-mcp"), leadWmBefore);
 
-    const replyOthers = await callMcp(rt.url, cLead.token, {
+    const replyOthers = await callMcp(rt.url, leadOa, {
       jsonrpc: "2.0",
       id: 44,
       method: "tools/call",
@@ -605,7 +625,7 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
 
     // Leader 先完成前面 MCP 流程第 1 步中的 worker-1 任务 -> 验证步 1 完成推进到步 2，同时 Leader 用 a2a_dispatch_task 派发并接力自己的任务
     await claimAndComplete(w1Client, "worker-1", { summary: "MCP 流程初稿", text: "初稿正文" });
-    const mcpLeadDispatch = await callMcp(rt.url, cLead.token, {
+    const mcpLeadDispatch = await callMcp(rt.url, leadOa, {
       jsonrpc: "2.0",
       id: 41,
       method: "tools/call",
@@ -621,14 +641,14 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
     const leadTaskId = JSON.parse(mcpLeadDispatch.json.result.content[0].text).tasks[0].id;
     await claimAndComplete(w1Client, "worker-1", { summary: "调研 A 完毕", text: "给 Leader 的调研产出" });
 
-    const mcpRelay = await callMcp(rt.url, cLead.token, {
+    const mcpRelay = await callMcp(rt.url, leadOa, {
       jsonrpc: "2.0",
       id: 42,
       method: "tools/call",
       params: {
-        name: "a2a_relay_task",
+        name: "a2a_dispatch_task",
         arguments: {
-          task_id: leadTaskId,
+          relay_from_task_id: leadTaskId,
           to: ["worker-2"],
           instruction: "MCP 发起再次接力",
         },
@@ -639,23 +659,24 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
     assert.equal(JSON.parse(mcpRelay.json.result.content[0].text).tasks.length, 1);
 
     // Leader A 接力 Leader B 已完成的任务：新任务 from_node 归 A，B 的任务和水位不变。
-    const cClaude = await owner.post("/api/v1/agents", {
+    await owner.post("/api/v1/agents", {
       id: "claude-code",
       name: "Claude Code",
       role: "leader",
       summary: "电脑端总管",
     });
+    const claudeOa = mintOAuthToken(rt.store, "claude-code");
     const museWm = rt.store.getWatermark("muse-mcp");
     const claudeWm = rt.store.getWatermark("claude-code");
     const srcLead = rt.store.getTask(leadTaskId);
-    const crossLeader = await callMcp(rt.url, cClaude.token, {
+    const crossLeader = await callMcp(rt.url, claudeOa, {
       jsonrpc: "2.0",
       id: 45,
       method: "tools/call",
       params: {
-        name: "a2a_relay_task",
+        name: "a2a_dispatch_task",
         arguments: {
-          task_id: leadTaskId,
+          relay_from_task_id: leadTaskId,
           to: ["worker-2"],
           instruction: "Claude Code 接力 Muse 的终态任务",
         },
@@ -672,7 +693,7 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
     assert.equal(rt.store.getWatermark("claude-code"), claudeWm);
 
     // 验证 a2a_dispatch_task 支持 summarize_by 参数
-    const mcpParallelSum = await callMcp(rt.url, cLead.token, {
+    const mcpParallelSum = await callMcp(rt.url, leadOa, {
       jsonrpc: "2.0",
       id: 43,
       method: "tools/call",
@@ -690,7 +711,7 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
     assert.ok(JSON.parse(mcpParallelSum.json.result.content[0].text).workflow_run?.id);
 
     // Worker 不得调用 Leader 专属流程工具
-    const workerDenied = await callMcp(rt.url, cW1.token, {
+    const workerDenied = await callMcp(rt.url, w1Oa, {
       jsonrpc: "2.0",
       id: 5,
       method: "tools/call",
@@ -912,14 +933,16 @@ test("安全边界回归：device/worker 权限封堵、回执异上下文附件
     const devCreated = await owner.post("/api/v1/devices", { id: "dev-box", name: "测试电脑" });
     const devClient = new GatewayClient(rt.url, { token: devCreated.token });
 
-    const cLead = await owner.post("/api/v1/agents", { id: "lead-sec", name: "Muse", role: "leader", summary: "总管" });
-    const cSmug = await owner.post("/api/v1/agents", { id: "smug-w", name: "Smuggler", role: "worker", summary: "工人" });
-    const cDown = await owner.post("/api/v1/agents", { id: "down-w", name: "Downstream", role: "worker", summary: "下游" });
+    const cLead = await owner.post("/api/v1/agents", { id: "lead-sec", name: "Muse", role: "leader", platform: "muse", summary: "总管" });
+    const cSmug = await owner.post("/api/v1/agents", { id: "smug-w", name: "Smuggler", role: "worker", platform: "generic-http", summary: "工人" });
+    const cDown = await owner.post("/api/v1/agents", { id: "down-w", name: "Downstream", role: "worker", platform: "generic-http", summary: "下游" });
 
+    const leadOa = mintOAuthToken(rt.store, "lead-sec");
+    const smugOa = mintOAuthToken(rt.store, "smug-w");
     const leadClient = new GatewayClient(rt.url, { token: cLead.token });
     const smugClient = new GatewayClient(rt.url, { token: cSmug.token });
 
-    // 1) device 与 worker 不可越权调用 Playbooks / Workflows HTTP 与 MCP 接口
+    // 1) device 与 worker 不可越权调用 Playbooks / Workflows HTTP 与 MCP 接口（device / 静态 token 访 /api/v1/mcp 均返回 401）
     await assert.rejects(() => devClient.post("/api/v1/workflows/runs", { goal_text: "越权" }), (e) => e.status === 403);
     await assert.rejects(() => devClient.get("/api/v1/playbooks"), (e) => e.status === 403);
     await assert.rejects(() => smugClient.get("/api/v1/playbooks"), (e) => e.status === 403);
@@ -932,19 +955,19 @@ test("安全边界回归：device/worker 权限封堵、回执异上下文附件
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
-      params: { name: "a2a_get_workflow", arguments: { run_id: leadWf.workflow_run.id } },
+      params: { name: "a2a_inspect", arguments: { view: "workflow", run_id: leadWf.workflow_run.id } },
     });
-    assert.equal(devMcpGet.json?.result?.isError, true);
+    assert.equal(devMcpGet.status, 401);
 
-    const wMcpGet = await callMcp(rt.url, cSmug.token, {
+    const wMcpGet = await callMcp(rt.url, smugOa, {
       jsonrpc: "2.0",
       id: 2,
       method: "tools/call",
-      params: { name: "a2a_get_workflow", arguments: { run_id: leadWf.workflow_run.id } },
+      params: { name: "a2a_inspect", arguments: { view: "workflow", run_id: leadWf.workflow_run.id } },
     });
     assert.equal(wMcpGet.json?.result?.isError, true);
 
-    const wMcpDispatch = await callMcp(rt.url, cSmug.token, {
+    const wMcpDispatch = await callMcp(rt.url, smugOa, {
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
@@ -1027,7 +1050,7 @@ test("安全边界回归：device/worker 权限封堵、回执异上下文附件
       () => owner.dispatchTask({ to: ["smug-w", "down-w"], summarize_by: "lead-sec", input_text: "t", params: nestedEvil }),
       (e) => e.status === 400
     );
-    const mcpNestedSum = await callMcp(rt.url, cLead.token, {
+    const mcpNestedSum = await callMcp(rt.url, leadOa, {
       jsonrpc: "2.0",
       id: 4,
       method: "tools/call",
@@ -1048,7 +1071,7 @@ test("安全边界回归：device/worker 权限封堵、回执异上下文附件
       () => owner.dispatchTask({ to: ["smug-w"], summarize_by: "lead-sec", input_text: "单人不应静默忽略汇总" }),
       (e) => e.status === 400
     );
-    const mcpSingleSum = await callMcp(rt.url, cLead.token, {
+    const mcpSingleSum = await callMcp(rt.url, leadOa, {
       jsonrpc: "2.0",
       id: 5,
       method: "tools/call",
@@ -1088,8 +1111,8 @@ test("原子性与一致性回归：SAVEPOINT 回滚无孤儿、钩子隔离与�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "atom_owner_tok" });
-    const c1 = await owner.post("/api/v1/agents", { id: "a1", name: "一号", summary: "一" });
-    const c2 = await owner.post("/api/v1/agents", { id: "a2", name: "二号", summary: "二" });
+    const c1 = await owner.post("/api/v1/agents", { id: "a1", name: "一号", platform: "generic-http", summary: "一" });
+    const c2 = await owner.post("/api/v1/agents", { id: "a2", name: "二号", platform: "generic-http", summary: "二" });
     const client1 = new GatewayClient(rt.url, { token: c1.token });
     const client2 = new GatewayClient(rt.url, { token: c2.token });
 
@@ -1127,7 +1150,7 @@ test("原子性与一致性回归：SAVEPOINT 回滚无孤儿、钩子隔离与�
     rt.store.updateWorkflowRun = origUpdate;
 
     const afterGlitch = await owner.getWorkflow(wfFault.workflow_run.id);
-    assert.equal(afterGlitch.workflow_run.status, "paused_error");
+    assert.equal(afterGlitch.run.status, "paused_error");
     assert.equal(rt.store.listTasks({ run_id: wfFault.workflow_run.id, step_index: 1 }).length, 0, "回滚后不得遗留步 2 孤儿任务");
 
     await owner.retryWorkflow(wfFault.workflow_run.id);
@@ -1153,7 +1176,7 @@ test("原子性与一致性回归：SAVEPOINT 回滚无孤儿、钩子隔离与�
     const reconciledCount = rt.workflowService.reconcileRunningRuns();
     assert.ok(reconciledCount >= 1);
     const recAfter = await owner.getWorkflow(wfRec.workflow_run.id);
-    assert.equal(recAfter.workflow_run.current_step_index, 1, "reconcileRunningRuns 应自动推进至第 2 步");
+    assert.equal(recAfter.run.current_step_index, 1, "reconcileRunningRuns 应自动推进至第 2 步");
 
     // 4) reclaimStale 过期回收触发流程进入 paused_error
     const s2Claim = await client2.claimNext("a2");
@@ -1386,7 +1409,7 @@ test("原子性与一致性回归：SAVEPOINT 回滚无孤儿、钩子隔离与�
     rt.store.db.prepare("DELETE FROM tasks WHERE id = ?").run(missingTargetTask.id);
     const missingReconciled = rt.workflowService.reconcileRunningRuns();
     assert.ok(missingReconciled >= 1);
-    const missingPaused = (await owner.getWorkflow(wfMissingTask.workflow_run.id)).workflow_run;
+    const missingPaused = (await owner.getWorkflow(wfMissingTask.workflow_run.id)).run;
     assert.equal(missingPaused.status, "paused_error", "当前步任务被删缺失时不得静默推进");
     const recoveredStep = await owner.retryWorkflow(wfMissingTask.workflow_run.id);
     assert.equal(recoveredStep.workflow_run.status, "running");
@@ -1418,6 +1441,49 @@ test("原子性与一致性回归：SAVEPOINT 回滚无孤儿、钩子隔离与�
       "/api/v1/state pending_confirms 独立查询后不得被 60+ 条历史完成 run 挤出"
     );
     await owner.confirmWorkflow(wfOldConfirm.workflow_run.id, "通过");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Workflow Wave 0 回归: 空回执 paused_error 通过 retryStep 恢复并立即返回 running", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-wf-empty-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "empty_owner_tok" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "empty_owner_tok" });
+    const c1 = await owner.post("/api/v1/agents", { id: "e1", name: "收集员", platform: "generic-http", summary: "收集" });
+    const c2 = await owner.post("/api/v1/agents", { id: "e2", name: "汇总员", platform: "generic-http", summary: "汇总" });
+    const client1 = new GatewayClient(rt.url, { token: c1.token });
+    const client2 = new GatewayClient(rt.url, { token: c2.token });
+
+    const wfEmpty = await owner.startWorkflow({
+      goal_text: "空回执 retryStep 回归",
+      steps: [
+        { key: "s1", name: "收集", agents: ["e1"] },
+        { key: "s2", name: "收尾", agents: ["e2"] },
+      ],
+    });
+    const emptyClaim = await client1.claimNext("e1");
+    await client1.complete(emptyClaim.task.id, { node_id: "e1", summary: "   ", text: "\n" });
+    const pausedEmpty = (await owner.getWorkflow(wfEmpty.workflow_run.id)).run;
+    assert.equal(pausedEmpty.status, "paused_error");
+    assert.match(pausedEmpty.error_message, /空回执/);
+
+    const retriedEmpty = await owner.retryWorkflow(wfEmpty.workflow_run.id);
+    assert.equal(retriedEmpty.workflow_run.status, "running", "retryStep 响应必须立刻返回 running 状态");
+    assert.equal(retriedEmpty.tasks.length, 1);
+    assert.equal(retriedEmpty.workflow_run.step_states[0].task_ids[0], retriedEmpty.tasks[0].id);
+
+    await claimAndComplete(client1, "e1", { summary: "补交有效结果", text: "有效调研正文" });
+    await claimAndComplete(client2, "e2", { summary: "收尾完成", text: "最终结论" });
+    assert.equal((await owner.getWorkflow(wfEmpty.workflow_run.id)).run.status, "completed");
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -35,7 +35,7 @@ ah inbox heartbeat <task_id> [--text "当前阶段"] [--lease <sec>]
 ```sh
 # 需要补充条件（转为 input-required）：
 ah inbox ask <task_id> --prompt "请确认部署目标分支是 main 还是 staging？"
-# 涉及高危操作需要机主在线 Ed25519 签名放行（转为 auth-required）：
+# 涉及高危操作需要机主在线审批放行（转为 auth-required）：
 ah inbox auth <task_id> --reason "需要删除旧数据库表并重建索引"
 ```
 7. 回报完成或失败（支持 `--attach` 上传并挂载产物文件）：
@@ -51,4 +51,11 @@ ah inbox updates --agent <你的leader_id> --new
 ```sh
 ah file upload <filepath> [--task <task_id>]
 ah file download <file_id|hub://files/...> [--out <filepath>]
+```
+10. 自管定时状态报备（统一走 `/api/v1/schedules/*` 接口，无旧 `/api/v1/agents/:id/schedules/*` 路由）：
+```sh
+ah schedule run <schedule_id> [--every 6d] -- <原命令与参数...>
+ah schedule ok <schedule_id> [简短说明] [--every 1d]
+ah schedule fail <schedule_id> [失败原因]
+ah schedule noop <schedule_id> [说明]
 ```

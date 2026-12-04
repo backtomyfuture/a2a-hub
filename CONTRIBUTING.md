@@ -1,17 +1,17 @@
 # Contributing
 
-感谢你考虑为 a2a-hub 做贡献。这个项目的第一性原理是：**简单易用，让没有技术基础的人也能方便地把多个助手派上任务**。实现上坚持 Node >= 24 ESM、零运行时依赖（`package.json` 的 `dependencies` 必须保持 `{}`），以及 A2A 八态、指令/数据分离、Ed25519 审批与按 `actor_id` 隔离的水位。
+感谢你考虑为 a2a-hub 做贡献。这个项目的第一性原理是：**简单易用，让没有技术基础的人也能方便地把多个助手派上任务**。实现上坚持 Node >= 24 ESM、零运行时依赖（`package.json` 的 `dependencies` 必须保持 `{}`），以及 A2A 八态、指令/数据分离、机主专属审批放行与按 `actor_id` 隔离的水位。
 
 ## 仓库结构速览
 
-- `bin/ah.mjs`：CLI 入口（`ah` / `a2a-hub` / `ahub`），分发 `up`、`join`、`setup`、`daemon`、`expose`、`service`、`doctor`、`update` 以及任务 / 审批 / 收件箱 / MCP 等命令。
-- `src/core/`：状态机、MCP、定时、协作流、审批签名、配置与运行时。
-- `src/server/`：鉴权（`auth.mjs`）、HTTP 网关与审批页。
-- `src/store/`：`HubStore`（`node:sqlite` + WAL）与文件中转。
+- `bin/ah.mjs`：CLI 入口（仅 `ah`），分发 `up`、`join`、`setup`、`daemon`、`expose`、`service`、`doctor`、`update` 以及任务 / 审批 / 收件箱等命令。
+- `src/core/`：状态机、MCP、OAuth 2.1、定时、协作流、统一密钥与审批链接、配置与运行时。
+- `src/server/`：鉴权（`auth.mjs`）、HTTP 网关、OAuth 与审批页。
+- `src/store/`：`HubStore`（`node:sqlite` + WAL，14 张表）与文件中转。
 - `src/cli/`：安装初始化、自启、自更新、公网暴露与 `doctor`。
 - `src/client/`：`DeviceDaemon`、`AgentDaemon`、网关客户端与收件箱。
 - `src/web/`：零构建 Web 控制台（`首页概览`、`Agent 与电脑`、`任务记录`、`定时任务`）。
-- `src/templates/`：13 套云端 / 桌面端单轨接入模板（`src/core/templates.mjs` 只是兼容重导出）。
+- `src/templates/`：14 套云端 / 桌面端单轨接入模板（`src/core/templates.mjs` 只是兼容重导出）。
 - `docs/`：架构、配置、A2A 规范、生态清单与社区部署参考。**`docs/standard.md` 是协议标准**；实现与标准冲突时先改标准、再改实现，并在 `CHANGELOG.md` 记一笔。
 - `tests/`：内置 `node:test` 测试（不要加 Jest / Mocha / Vitest，也不要加 `devDependencies`）。
 - `scripts/check-docs.mjs`：零依赖守门脚本（依赖红线、语法检查、文档路径与徽章数字）。
@@ -27,7 +27,7 @@
 
 - **改了网关、状态机、MCP、守护进程或控制台行为**：先跑 `node scripts/check-docs.mjs`，再跑 `npm test`。有条件时用 `ah doctor` 对示例配置与真实配置各看一遍。
 - **零依赖红线**：禁止向 `package.json` 的 `dependencies` 或 `devDependencies` 加入外部包。新代码只用 Node 内置模块。
-- **凭据红线**：任何真实 API Token（`AH_API_TOKEN`、`ah_owner_` / `ah_dev_` / `ah_ag_`）、Webhook 地址、私钥（`approval_key.pem`）都不得进仓库；示例一律用占位符，真实值走 `0600` 权限的 `app.env`（已 gitignore）。
+- **凭据红线**：任何真实 API Token（`AH_API_TOKEN`、`ah_owner_` / `ah_dev_` / `ah_ag_` / `ah_oa_`）、Webhook 地址、服务器密钥（`server.secret`）都不得进仓库；示例一律用占位符，真实值走 `0600` 权限的 `app.env`（已 gitignore）。
 - **提交信息**：一行说清动了什么、为什么。版本发布时同步 bump `package.json` 与 `src/core/config.mjs` 的 `DAEMON_VERSION`，并在 `CHANGELOG.md` 的 `[Unreleased]` 之上增加版本条目。本仓库不使用 `package-lock.json`。
 
 ## 测试

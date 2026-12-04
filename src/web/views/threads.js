@@ -1,5 +1,7 @@
 import { api } from "../api.js";
+import { renderAgentPills } from "../components/agent-picker.js";
 import { resetScheduleModalState } from "../components/schedule-modal.js";
+import { bindTaskActionEvents, renderTaskAuthControls, renderTaskReplyForm } from "../components/task-actions.js";
 import { bindWorkflowActionEvents, renderWorkflowActionControls } from "../components/workflow-actions.js";
 import { agentAvatar, uiIcon } from "../icons.js";
 import { renderMarkdown } from "../markdown.js";
@@ -13,7 +15,6 @@ import {
   buildControllerMap,
   copyText,
   escapeHtml,
-  formatBytes,
   formatDateTime,
   formatRelativeTime,
   messageKindLabel,
@@ -24,7 +25,6 @@ import {
   stateTone,
   workflowStatusLabel,
   workflowStatusTone,
-  uploadFilesToAttachments,
 } from "../utils.js";
 
 let loadingContextId = "";
@@ -38,41 +38,13 @@ const openRelayTaskIds = new Set();
 const openReconcileSumKeys = new Set();
 const PLAIN_MSG_KINDS = new Set(["status", "error"]);
 const SAFE_DELIVERABLE_URL_RE = /^(https?:\/\/[^\s<>"'`]+|hub:\/\/files\/[a-f0-9]{16,64}(?:\?[^#\s<>"'`]*)?)$/i;
-const RECEIPT_META_DATA_KEYS = new Set([
-  "worker_key",
-  "session_id",
-  "requested_model",
-  "actual_model",
-  "thinking_level",
-  "effective_thinking",
-]);
 
-function hasMeaningfulReceiptDataClient(data) {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
-  for (const [k, v] of Object.entries(data)) {
-    if (RECEIPT_META_DATA_KEYS.has(k)) continue;
-    if (v === undefined || v === null) continue;
-    if (typeof v === "string" && !v.trim()) continue;
-    if (Array.isArray(v) && v.length === 0) continue;
-    if (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0) continue;
-    return true;
-  }
-  return false;
-}
-
-function collectDeliverablesClient(t) {
-  const fromReceipt = Array.isArray(t?.receipt?.deliverables) ? t.receipt.deliverables : [];
-  const fromTask = Array.isArray(t?.deliverables) ? t.deliverables : [];
-  const out = [];
-  const seen = new Set();
-  for (const d of [...fromReceipt, ...fromTask]) {
-    if (!d || typeof d !== "object") continue;
-    const url = String(d.url || d.uri || "").trim();
-    if (!url || !SAFE_DELIVERABLE_URL_RE.test(url) || seen.has(url)) continue;
-    seen.add(url);
-    out.push({ ...d, url });
-  }
-  return out;
+// 优先读取后端计算好的 deliverables，保留 minimal fallback 兼容离线单测 Mock。
+function getTaskDeliverables(t) {
+  if (Array.isArray(t?.deliverables) && t.deliverables.length) return t.deliverables;
+  return (Array.isArray(t?.receipt?.deliverables) ? t.receipt.deliverables : []).filter((d) =>
+    SAFE_DELIVERABLE_URL_RE.test(String(d?.url || d?.uri || "").trim())
+  );
 }
 
 export function evaluateReceiptQualityClient(t) {
@@ -83,10 +55,9 @@ export function evaluateReceiptQualityClient(t) {
   const summary = String(t.receipt?.summary || "").trim();
   const text = String(t.receipt?.text || "").trim();
   const hasAtts = Array.isArray(t.receipt?.attachments) && t.receipt.attachments.length > 0;
-  const hasDelivs = collectDeliverablesClient(t).length > 0;
-  const hasData = hasMeaningfulReceiptDataClient(t.receipt?.data);
-  if (!summary && !text && !hasAtts && !hasDelivs && !hasData) return "empty";
-  if (summary && !text && !hasAtts && !hasDelivs && !hasData) return "summary_only";
+  const hasDelivs = getTaskDeliverables(t).length > 0;
+  if (!summary && !text && !hasAtts && !hasDelivs) return "empty";
+  if (summary && !text && !hasAtts && !hasDelivs) return "summary_only";
   return "verified";
 }
 
@@ -248,7 +219,7 @@ function renderParallelReconcileCards(detail, agentMap, enabledAgents, controlle
           const conclusion = isEmpty
             ? "未提交有效正文或交付物，请复核或重试"
             : String(t.receipt?.summary || t.receipt?.text || t.error_message || "等待执行中...").trim();
-          const delivs = collectDeliverablesClient(t);
+          const delivs = getTaskDeliverables(t);
           const canRetry = isEmpty || isFail || t.state === "canceled";
 
           return `
@@ -321,71 +292,6 @@ function renderParallelReconcileCards(detail, agentMap, enabledAgents, controlle
     .join("");
 }
 
-function getLatestMessageData(task, kind) {
-  const msgs = Array.isArray(task?.messages) ? task.messages : [];
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i]?.kind === kind && msgs[i]?.data && typeof msgs[i].data === "object") {
-      return msgs[i].data;
-    }
-  }
-  return null;
-}
-
-function renderStructuredConfirmBlock(t) {
-  if (t.state === "input-required") {
-    const data = getLatestMessageData(t, "question");
-    if (!data) return "";
-    const actionSummary = String(data.action_summary || "").trim();
-    const diffPreview = String(data.diff_preview || "").trim();
-    const rawOpts = Array.isArray(data.options) && data.options.length
-      ? data.options
-      : Array.isArray(data.choices)
-        ? data.choices
-        : [];
-    const options = rawOpts
-      .map((item) =>
-        typeof item === "string"
-          ? { label: item.trim(), value: item.trim(), description: "" }
-          : { label: String(item?.label || item?.value || "").trim(), value: String(item?.value ?? item?.label ?? "").trim(), description: String(item?.description || "").trim() }
-      )
-      .filter((o) => o.label);
-    if (!actionSummary && !diffPreview && !options.length) return "";
-    return `
-      <div class="structured-confirm-box">
-        ${actionSummary ? `<div class="structured-action-summary">${escapeHtml(actionSummary)}</div>` : ""}
-        ${diffPreview ? `<pre class="code-box structured-diff-preview">${escapeHtml(diffPreview)}</pre>` : ""}
-        ${
-          options.length
-            ? `<div class="muted" style="font-size:11px;margin-bottom:4px">以下快捷选项由该 Agent 提供，请核实后点击：</div>
-               <div class="structured-options-row">
-                ${options
-                  .map(
-                    (o) =>
-                      `<button type="button" class="btn btn-sm btn-secondary" data-quick-reply-task="${escapeHtml(t.id)}" data-quick-reply-value="${escapeHtml(o.value)}" title="${escapeHtml(o.description)}">${escapeHtml(o.label)}</button>`
-                  )
-                  .join("")}
-              </div>`
-            : ""
-        }
-      </div>
-    `;
-  }
-  if (t.state === "auth-required") {
-    const data = getLatestMessageData(t, "auth_request");
-    if (!data) return "";
-    const actionSummary = String(data.action_summary || "").trim();
-    const diffPreview = String(data.diff_preview || data.command_preview || "").trim();
-    if (!actionSummary && !diffPreview) return "";
-    return `
-      <div class="structured-confirm-box is-auth">
-        ${actionSummary ? `<div class="structured-action-summary">${escapeHtml(actionSummary)}</div>` : ""}
-        ${diffPreview ? `<pre class="code-box structured-diff-preview">${escapeHtml(diffPreview)}</pre>` : ""}
-      </div>
-    `;
-  }
-  return "";
-}
-
 function countTaskUniqueAttachments(t) {
   const keys = new Set();
   for (const att of t.attachments || []) {
@@ -407,43 +313,6 @@ function getOrphanTaskAttachments(t) {
     }
   }
   return (t.attachments || []).filter((att) => !inMessages.has(attachmentUniqueKey(att)));
-}
-
-function renderReplyPendingFilesHtml(taskId) {
-  const files = replyPendingFiles.get(taskId) || [];
-  return files
-    .map(
-      (f, idx) => `
-    <span class="attachment-chip">
-      <span>📎</span>
-      <span class="attachment-name truncate">${escapeHtml(f.name)}</span>
-      <span class="attachment-size">${escapeHtml(formatBytes(f.size))}</span>
-      <button type="button" class="btn btn-ghost btn-sm attachment-action-btn" data-reply-file-rm="${escapeHtml(taskId)}:${idx}">×</button>
-    </span>
-  `
-    )
-    .join("");
-}
-
-function updateReplyPendingList(container, taskId) {
-  const listEl = container.querySelector(`[data-reply-pending-list="${CSS.escape(taskId)}"]`);
-  if (!listEl) return;
-  listEl.innerHTML = renderReplyPendingFilesHtml(taskId);
-  listEl.querySelectorAll("[data-reply-file-rm]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const raw = btn.getAttribute("data-reply-file-rm") || "";
-      const sep = raw.lastIndexOf(":");
-      const id = raw.slice(0, sep);
-      const idx = Number(raw.slice(sep + 1));
-      const cur = replyPendingFiles.get(id) || [];
-      if (Number.isInteger(idx) && idx >= 0) {
-        cur.splice(idx, 1);
-        if (cur.length) replyPendingFiles.set(id, cur);
-        else replyPendingFiles.delete(id);
-        updateReplyPendingList(container, id);
-      }
-    });
-  });
 }
 
 const THREAD_PAGE_SIZE = 12;
@@ -894,19 +763,7 @@ function renderRelayInlineBox(t, enabledAgents) {
         <strong style="font-size:12px">接力交给下一位 Agent（自动带上本条完整结果与附件）</strong>
         <button type="button" class="btn btn-ghost btn-sm" data-toggle-relay="${escapeHtml(t.id)}">收起</button>
       </div>
-      <div class="step-agent-pills">
-        ${enabledAgents
-          .map(
-            (ag) => `
-          <label class="step-agent-pill">
-            <input type="checkbox" name="relay_to" value="${escapeHtml(ag.id)}" />
-            ${agentAvatar(ag, { size: "xs" })}
-            <span>${escapeHtml(agentDisplayName(ag, ag.id))}</span>
-          </label>
-        `
-          )
-          .join("")}
-      </div>
+      ${renderAgentPills({ agents: enabledAgents, inputName: "relay_to" })}
       <div class="hidden" data-relay-sum-wrap="${escapeHtml(t.id)}">
         <label class="field">
           <span>已选多位接力对象，全部完成后是否自动汇总成一份最终总结？</span>
@@ -991,7 +848,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
         .map((t) => {
           const taskAttCount = countTaskUniqueAttachments(t);
           const orphanAtts = getOrphanTaskAttachments(t);
-          const delivs = collectDeliverablesClient(t);
+          const delivs = getTaskDeliverables(t);
           const receiptQuality = evaluateReceiptQualityClient(t);
           const isEmptyReceipt = t.state === "completed" && receiptQuality === "empty";
           const isTerminal = TERMINAL_STATES.has(t.state);
@@ -1081,7 +938,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
                 return `
                   <div class="msg-bubble ${cls}">
                     <div class="msg-head">
-                      <span><strong>${escapeHtml(actorName)}</strong> · ${escapeHtml(kindLabel)} ${m.signature ? "· 已防伪验证 ✓" : ""}</span>
+                      <span><strong>${escapeHtml(actorName)}</strong> · ${escapeHtml(kindLabel)}</span>
                       <span class="msg-head-right">
                         ${
                           canRenderMd
@@ -1104,30 +961,9 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
 
           ${
             t.state === "auth-required"
-              ? `<div class="stack-sm" style="margin-top:10px">
-                  ${renderStructuredConfirmBlock(t)}
-                  <div class="row-between">
-                    <input type="text" placeholder="备注说明..." data-thread-note="${escapeHtml(t.id)}" style="max-width:300px" />
-                    <div class="row">
-                      <button class="btn btn-sm btn-danger" data-thread-deny="${escapeHtml(t.id)}">拒绝</button>
-                      <button class="btn btn-sm btn-primary" data-thread-approve="${escapeHtml(t.id)}" title="将使用你的专属密钥签名确认放行">批准执行</button>
-                    </div>
-                  </div>
-                  <div class="muted" style="font-size:11px">安全提示：点击「批准执行」会使用你的专属密钥签名确认，仅你本人可操作。</div>
-                </div>`
+              ? `<div style="margin-top:10px">${renderTaskAuthControls(t)}</div>`
               : t.state === "input-required"
-                ? `<div class="stack-sm" style="margin-top:10px">
-                    ${renderStructuredConfirmBlock(t)}
-                    <form class="stack-sm" data-thread-reply="${escapeHtml(t.id)}">
-                      <div class="row">
-                        <input type="text" name="body" placeholder="输入补充说明..." />
-                        <input type="file" multiple class="hidden" data-reply-file-input="${escapeHtml(t.id)}" />
-                        <button type="button" class="btn btn-sm btn-secondary" data-reply-file-btn="${escapeHtml(t.id)}" style="white-space:nowrap">📎 附件</button>
-                        <button type="submit" class="btn btn-sm btn-primary" style="white-space:nowrap">回复并继续</button>
-                      </div>
-                      <div class="attachment-pending-list" data-reply-pending-list="${escapeHtml(t.id)}">${renderReplyPendingFilesHtml(t.id)}</div>
-                    </form>
-                  </div>`
+                ? `<div style="margin-top:10px">${renderTaskReplyForm(t, { filesMap: replyPendingFiles })}</div>`
                 : ""
           }
         </div>
@@ -1342,21 +1178,6 @@ function bindThreadActions(container, refreshFn) {
     });
   });
 
-  container.querySelectorAll("[data-quick-reply-task]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.getAttribute("data-quick-reply-task");
-      const val = btn.getAttribute("data-quick-reply-value") || "";
-      if (!id || !val) return;
-      try {
-        await api.replyTask(id, val);
-        showToast("已提交快捷回复");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
   container.querySelectorAll("[data-toggle-relay]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const tid = btn.getAttribute("data-toggle-relay");
@@ -1400,45 +1221,13 @@ function bindThreadActions(container, refreshFn) {
     });
   });
 
-  container.querySelectorAll("[data-cancel-task]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      try {
-        await api.cancelTask(btn.getAttribute("data-cancel-task"), "控制台手动取消");
-        showToast("任务已取消");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-retry-task]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      try {
-        const res = await api.retryTask(btn.getAttribute("data-retry-task"));
-        const dropped = Number(res?.dropped_attachments || 0);
-        showToast(
-          dropped > 0
-            ? `已重新发起任务（原任务有 ${dropped} 个临时附件已过期未携带）`
-            : "已重新发起任务"
-        );
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-resolve-task]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      try {
-        await api.resolveTask(btn.getAttribute("data-resolve-task"));
-        showToast("已标为已处理");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
+  bindTaskActionEvents(container, {
+    reloadFn: reloadThreadAndState,
+    filesMap: replyPendingFiles,
+    cancelMessage: "控制台手动取消",
+    denyDefaultNote: "拒绝",
+    replyToast: "已发送回复",
+    resolveToast: "已标为已处理",
   });
 
   container.querySelectorAll("[data-delete-task]").forEach((btn) => {
@@ -1470,83 +1259,6 @@ function bindThreadActions(container, refreshFn) {
         showToast("协作记录已删除");
         setState({ selectedThreadId: null, selectedThreadDetail: null });
         await refreshFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-thread-approve]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.getAttribute("data-thread-approve");
-      const note = container.querySelector(`[data-thread-note="${CSS.escape(id)}"]`)?.value || "";
-      try {
-        await api.decideApproval(id, "approve", note);
-        showToast("已签名批准执行");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-thread-deny]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.getAttribute("data-thread-deny");
-      const note = container.querySelector(`[data-thread-note="${CSS.escape(id)}"]`)?.value || "拒绝";
-      try {
-        await api.decideApproval(id, "deny", note);
-        showToast("已拒绝");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-reply-file-btn]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.getAttribute("data-reply-file-btn");
-      const input = container.querySelector(`[data-reply-file-input="${CSS.escape(id)}"]`);
-      input?.click();
-    });
-  });
-
-  container.querySelectorAll("[data-reply-file-input]").forEach((input) => {
-    input.addEventListener("change", () => {
-      const id = input.getAttribute("data-reply-file-input");
-      const cur = replyPendingFiles.get(id) || [];
-      for (const f of Array.from(input.files || [])) {
-        const dup = cur.some((x) => x.name === f.name && x.size === f.size && x.lastModified === f.lastModified);
-        if (!dup) cur.push(f);
-      }
-      replyPendingFiles.set(id, cur);
-      input.value = "";
-      updateReplyPendingList(container, id);
-    });
-  });
-
-  for (const form of container.querySelectorAll("[data-thread-reply]")) {
-    const id = form.getAttribute("data-thread-reply");
-    if (id) updateReplyPendingList(container, id);
-  }
-
-  container.querySelectorAll("[data-thread-reply]").forEach((form) => {
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const id = form.getAttribute("data-thread-reply");
-      const text = String(new FormData(form).get("body") || "").trim();
-      const files = replyPendingFiles.get(id) || [];
-      if (!text && !files.length) {
-        showToast("请输入补充说明或附加文件", true);
-        return;
-      }
-      try {
-        const uploaded = await uploadFilesToAttachments(files, { taskId: id });
-        await api.replyTask(id, text, uploaded);
-        replyPendingFiles.delete(id);
-        showToast("已发送回复");
-        await reloadThreadAndState();
       } catch (err) {
         showToast(err.message, true);
       }

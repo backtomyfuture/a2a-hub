@@ -14,17 +14,15 @@ import { deferDaemonRestart, RESTART_DEFERRED_EXIT, scheduleDaemonRestartOutside
 
 const defaultSleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
-function readConfigOrNodeJson(configDir, fsImpl = fs) {
-  for (const name of ["config.json", "node.json"]) {
-    try {
-      return JSON.parse(fsImpl.readFileSync(path.join(configDir, name), "utf8"));
-    } catch {}
-  }
+function readConfigJson(configDir, fsImpl = fs) {
+  try {
+    return JSON.parse(fsImpl.readFileSync(path.join(configDir, "config.json"), "utf8"));
+  } catch {}
   return null;
 }
 
 function nodeNameOf(configDir, fsImpl = fs) {
-  const raw = readConfigOrNodeJson(configDir, fsImpl);
+  const raw = readConfigJson(configDir, fsImpl);
   if (!raw) return "default";
   const name = raw.deviceId || raw.device_id || raw.agentId || raw.agent_id || raw.node || "default";
   return String(name).replace(/[^A-Za-z0-9_.-]/g, "-");
@@ -158,7 +156,7 @@ function roleOf(configDir, opts = {}, fsImpl = fs) {
       if (v === "node" || v === "hub") return v;
     }
   }
-  const raw = readConfigOrNodeJson(configDir, fsImpl);
+  const raw = readConfigJson(configDir, fsImpl);
   if (raw) {
     if (raw.mode === "hub") return "hub";
     if (raw.mode === "device" || raw.mode === "agent") return "node";
@@ -1199,7 +1197,8 @@ export async function service(
   const isEnsure = parsedOverrides.ensure;
   const isRemove = parsedOverrides.remove;
   const isUninstall = parsedOverrides.uninstall;
-  if (isEnsure && (isRemove || isUninstall)) {
+  const shouldRemove = isRemove || isUninstall;
+  if (isEnsure && shouldRemove) {
     console.error("✗ --ensure 与破坏性参数 --remove/--uninstall 互斥，不能同时指定");
     return 1;
   }
@@ -1275,7 +1274,7 @@ export async function service(
     const label = selectAutostartName({ role, node, configDir, homeDir, kind: "launchd", name });
     const plistPath = path.join(agentsDir, `${label}.plist`);
     const uid = String(getuid());
-    if (isRemove) {
+    if (shouldRemove) {
       runWith(exec, "launchctl", ["bootout", `gui/${uid}/${label}`], { ignore: true });
       removeFile(plistPath, fsImpl);
       console.log(`已卸载自启：${label}`);
@@ -1379,7 +1378,7 @@ export async function service(
       return sudoAvailable;
     };
 
-    if (isRemove) {
+    if (shouldRemove) {
       if (scope === "system" && !isRoot && !checkHasSudo()) {
         console.error("✗ 卸载系统级 systemd 服务需要 root 或免密 sudo 权限");
         return 1;
@@ -1731,7 +1730,7 @@ export async function service(
         return 1;
       }
     }
-    return registerWindowsService({ ...winOpts, remove: isRemove });
+    return registerWindowsService({ ...winOpts, remove: shouldRemove });
   }
 
   console.log(`暂不支持在 ${platform} 上自动注册自启；请用任务计划程序手动安排：`);

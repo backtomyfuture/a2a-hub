@@ -4,7 +4,7 @@
 import { MCP_OUTPUT_SCHEMAS } from "./output-schemas.mjs";
 
 
-export const MCP_PROTOCOL_VERSION = "2025-03-26";
+export const MCP_PROTOCOL_VERSION = "2025-06-18";
 export const MAX_MCP_WAIT_SEC = 25;
 
 // 为所有工具显式声明 MCP ToolAnnotations（避免 Gemini 桌面端等 Swift MCP SDK 客户端默认将未声明工具视为 destructiveHint=true）。
@@ -138,7 +138,7 @@ const FILE_TOOLS = [
   {
     name: "a2a_upload_file",
     description:
-      "以 MCP 内联方式上传小文件到 a2a-hub 中转存储，返回 uri（hub://files/<id>）、download_path 与 download_url。内联上限为 512KB（524288 字节，按解码后的实际字节计）。超过此阈值会被拒绝，请改走 a2a_prepare_upload，再用同一凭据把原始字节 POST 到返回的 upload_path（请求头带 X-File-Id）。上传后可将 uri 挂入派单、回复或回执的 attachments。",
+      "以 MCP 内联方式上传小文件到 a2a-hub 中转存储，返回 uri（hub://files/<id>）、download_path 与 download_url。内联上限为 512KB（524288 字节，按解码后的实际字节计）；超过此阈值会被拒绝，请拆分/压缩或改走 POST /api/v1/files 直传（上限 50MB）。上传后可将 uri 挂入派单、回复或回执的 attachments。",
     annotations: {
       title: "上传附件到中台",
       readOnlyHint: false,
@@ -150,35 +150,12 @@ const FILE_TOOLS = [
       type: "object",
       properties: {
         name: { type: "string", description: "文件名（如 report.md）" },
-        content: { type: "string", description: "UTF-8 文本内容（与 content_base64 二选一）。解码后超过 512KB（524288 字节）将被拒绝，请改走 a2a_prepare_upload" },
-        content_base64: { type: "string", description: "二进制或任意文件的 Base64 编码内容（与 content 二选一）。解码后超过 512KB（524288 字节）将被拒绝，请改走 a2a_prepare_upload" },
+        content: { type: "string", description: "UTF-8 文本内容（与 content_base64 二选一），解码后上限 512KB（524288 字节）" },
+        content_base64: { type: "string", description: "Base64 编码内容（与 content 二选一），解码后上限 512KB（524288 字节）" },
         mime: { type: "string", description: "可选 MIME 类型；留空按扩展名自动推断" },
         task_id: { type: "string", description: "可选：立即关联到指定任务 ID" },
       },
       required: ["name"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "a2a_prepare_upload",
-    description:
-      "为超过 512KB（524288 字节）的大文件准备两段式上传：传入文件名、大小与可选 mime，返回 file 占位 id、hub://files/<id> 与 upload_path。请用同一凭据将原始字节 POST 到 upload_path（请求头必须带 X-File-Id，以及 X-File-Name / X-File-Mime），不要把文件内容再放进 MCP JSON-RPC。上传完成后该 id 即成为正式附件，授权规则与 a2a_upload_file 相同（上传者与任务参与方可访问）。小文件请继续使用 a2a_upload_file 内联上传。",
-    annotations: {
-      title: "准备大文件两段式上传",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        name: { type: "string", description: "文件名（如 signed.ipa）" },
-        size: { type: "number", description: "文件字节数，必须与随后 POST 的原始字节长度一致，上限为 AH_FILE_MAX_BYTES（默认 50MB）" },
-        mime: { type: "string", description: "可选 MIME 类型；留空按扩展名自动推断" },
-        task_id: { type: "string", description: "可选：预关联到指定任务 ID，授权规则与 a2a_upload_file 相同" },
-      },
-      required: ["name", "size"],
       additionalProperties: false,
     },
   },
@@ -239,9 +216,9 @@ const LEADER_TOOLS = [
   {
     name: "a2a_dispatch_task",
     description:
-      "向单个或多个目标 Agent 派发协作任务并触发真实执行（支持并发扇出 to: ['agent1', 'agent2']，自动共享同一 context_id 多轮对话上下文；不可在 params 夹带执行控制键）。支持 wait_sec 原地等待快速任务结果。",
+      "向单个或多个目标 Agent 派发协作任务并触发真实执行（支持并发扇出 to: ['agent1', 'agent2'] 与 summarize_by 自动汇总）；传入 relay_from_task_id 时自动进入接力模式，把已终态源任务的结果与附件转交给下一棒。支持 wait_sec 原地等待快速任务结果。",
     annotations: {
-      title: "派发协作任务",
+      title: "派发或接力协作任务",
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
@@ -257,8 +234,12 @@ const LEADER_TOOLS = [
           ],
           description: "目标 Agent ID 或 ID 数组（如 ['mac-mini--claude', 'grok-bot']）",
         },
-        title: { type: "string", description: "简明任务标题" },
-        input_text: { type: "string", description: "完整的任务指令、背景上下文与期望交付格式" },
+        title: { type: "string", description: "简明任务标题（新派单建议填写；接力模式可选）" },
+        input_text: { type: "string", description: "任务指令正文、背景上下文与期望交付格式（接力模式下作为本步具体要求）" },
+        relay_from_task_id: {
+          type: "string",
+          description: "可选：接力模式源任务 ID（需已终态）；传入时将源任务产出正文与合法附件转交给 to，新任务记在当前调用方名下",
+        },
         context_id: {
           type: "string",
           description:
@@ -284,7 +265,7 @@ const LEADER_TOOLS = [
           description: "派单后原地挂起等待子任务回执的秒数（0-25 秒，默认 0 立即返回；设 15-25 可在快速任务完成时一次调用直接拿到结果）",
         },
       },
-      required: ["to", "title", "input_text"],
+      required: ["to"],
       additionalProperties: false,
     },
   },
@@ -347,62 +328,6 @@ const LEADER_TOOLS = [
     },
   },
   {
-    name: "a2a_get_workflow",
-    description:
-      "查询协作流程的当前步骤进度、状态（running / waiting_confirm / paused_error / completed）、各步产出摘要及最终结论；Leader / 控制端可只读巡检自己发起的及中台定时（schedule_id 非空）触发的协作流。",
-    annotations: {
-      title: "查看协作流程进度",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        run_id: { type: "string", description: "协作流程 ID（wf_...），与 context_id 二选一" },
-        context_id: { type: "string", description: "记录 Context ID（ctx_...），与 run_id 二选一" },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "a2a_relay_task",
-    description:
-      "将一条已完成任务的结果正文与全部产出附件无缝接力交给下一位（或多位）Agent 触发真实执行；若选多位还可指定 summarize_by 自动汇总。",
-    annotations: {
-      title: "接力转交任务结果",
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: true,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        task_id: { type: "string", description: "源任务 ID（需已结束）" },
-        to: {
-          oneOf: [
-            { type: "string" },
-            { type: "array", items: { type: "string" }, minItems: 1 },
-          ],
-          description: "下一棒执行 Agent ID 或数组",
-        },
-        instruction: { type: "string", description: "给下一棒的具体接力要求" },
-        title: { type: "string", description: "可选：新任务标题" },
-        summarize_by: { type: "string", description: "可选：多选下一棒时指定汇总 Agent ID" },
-        summarize_prompt: { type: "string", description: "可选：汇总补充要求" },
-        model: { type: "string", description: "可选指定下一棒使用的模型" },
-        thinking_level: THINKING_LEVEL_PROP,
-        timeout_sec: TIMEOUT_SEC_PROP,
-        max_retries: MAX_RETRIES_PROP,
-        attachments: ATTACHMENT_SCHEMA_PROP,
-      },
-      required: ["task_id", "to"],
-      additionalProperties: false,
-    },
-  },
-  {
     name: "a2a_check_updates",
     description:
       "增量拉取当前 Leader 已派发任务的最新进度、完成回执（completed）、失败原因（failed）或阻塞追问（input-required）。推荐通过 ack_seq 显式确认上一批回执（至少投递一次，防丢回执）。",
@@ -445,28 +370,11 @@ const LEADER_TOOLS = [
     },
   },
   {
-    name: "a2a_hub_status",
-    description:
-      "一跳查询整个 a2a-hub 中台的实时健康简报（在线/离线设备与助手数、待审批与追问阻塞项、异常/漏报定时任务及 24 小时统计），适合向机主汇报「中台现在怎么样」。",
-    annotations: {
-      title: "查询中台全局健康简报",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-  },
-  {
     name: "a2a_list_threads",
     description:
-      "只读列出协作线程。Leader 可看全局（scope=all，默认）或只看与自己有关的线程（scope=mine）。每条带 from_node 与 mine，标明是谁派出的。本调用不推进任何 Leader 的水位。",
+      "只读列出或按关键词检索协作线程（不推进任何 Leader 水位）。传入 query 时触发全库关键词检索（标题优先、正文其次，返回 results）；未传 query 时分页列出线程（threads）。支持 scope=all（默认）与 scope=mine。",
     annotations: {
-      title: "只读列出协作线程",
+      title: "只读列出或检索协作线程",
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
@@ -475,9 +383,13 @@ const LEADER_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        query: {
+          type: "string",
+          description: "可选：全库关键词检索（标题优先、正文其次，不承诺穷尽）；传入时返回 results",
+        },
         limit: {
           type: "number",
-          description: "返回条数，默认 20，最大 100",
+          description: "返回条数上限（列出默认 20 最大 100；检索默认 20 最大 50）",
         },
         scope: {
           type: "string",
@@ -549,58 +461,9 @@ const LEADER_TOOLS = [
     },
   },
   {
-    name: "a2a_search_threads",
-    description:
-      "按关键词检索协作线程（按标题优先、正文其次检索，不承诺穷尽，不推进水位）。支持 scope=all（默认）与 scope=mine。",
-    annotations: {
-      title: "只读检索协作线程",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        query: { type: "string", description: "检索关键词（必填）" },
-        scope: {
-          type: "string",
-          enum: ["all", "mine"],
-          description: "all（默认）为 Leader 全局只读检索；mine 只检索当前身份参与的线程",
-        },
-        limit: {
-          type: "number",
-          description: "返回条数上限（1-50，默认 20）",
-        },
-      },
-      required: ["query"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "a2a_get_task",
-    description:
-      "只读查看单条任务：发起方 from_node、是否为自己派出（mine）、当前状态、回执正文、附件列表，以及关联协作流程摘要。Leader 可查看其他总管的任务。不推进水位。",
-    annotations: {
-      title: "只读查看单条任务",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {
-        task_id: { type: "string", description: "任务 ID" },
-      },
-      required: ["task_id"],
-      additionalProperties: false,
-    },
-  },
-  {
     name: "a2a_inspect",
     description:
-      "一次调用完成高频只读巡检，不推进水位。view=overview（默认）返回在线 Agent/设备摘要、当前活跃与待审批任务概览、以及当前调用方的未读回执计数；view=task 需 task_id，一次返回该任务详情、消息列表、审批记录与子任务；view=context 需 context_id，一次返回同一线程下的任务与关键时间线。权限、多 Leader 隔离与协作流脱敏与 a2a_get_task / a2a_get_thread 完全一致。",
+      "一次调用完成高频只读巡检，不推进水位。view=overview（默认）返回中台健康简报、在线 Agent/设备摘要、活跃与待审批任务及未读回执计数；view=task 需 task_id，返回任务详情、回执、附件、消息、审批记录与子任务；view=context 需 context_id，返回线程任务与关键时间线；view=workflow 需 id/run_id 或 context_id，查看自己发起或中台定时触发的协作流进度。",
     annotations: {
       title: "高频只读巡检",
       readOnlyHint: true,
@@ -613,11 +476,13 @@ const LEADER_TOOLS = [
       properties: {
         view: {
           type: "string",
-          enum: ["overview", "task", "context"],
-          description: "巡检视图：overview（默认）、task、context",
+          enum: ["overview", "task", "context", "workflow"],
+          description: "巡检视图：overview（默认）、task、context、workflow",
         },
         task_id: { type: "string", description: "view=task 时必填的任务 ID" },
-        context_id: { type: "string", description: "view=context 时必填的线程 ID" },
+        context_id: { type: "string", description: "view=context 时必填，view=workflow 时可选的线程 ID" },
+        run_id: { type: "string", description: "view=workflow 时可选的协作流程 ID（wf_...）" },
+        id: { type: "string", description: "view=workflow 时可选的流程 ID 或线程 ID 简写" },
       },
       additionalProperties: false,
     },
@@ -696,42 +561,36 @@ const LEADER_TOOLS = [
       properties: {
         agent_id: {
           type: "string",
-          description: "可选：归属 Agent ID；操作中台定时（driver=hub）省略时默认归属 __hub__；操作外部自管定时须指定对应 Agent ID",
+          description: "可选：归属 Agent ID；中台定时省略时默认 __hub__；外部自管定时须指定对应 Agent ID",
         },
         schedule_id: {
           type: "string",
-          description: "定时条目 ID（字母、数字、点、下划线、短横线；与 id 二选一，更新既有条目时必填，新建中台定时留空可自动生成）",
+          description: "定时条目 ID（字母、数字、点、下划线、短横线；更新时必填，新建中台定时留空可自动生成）",
         },
-        id: { type: "string", description: "schedule_id 的别名，与 REST 路径参数一致" },
         name: { type: "string", description: "显示名称（可选）" },
         driver: {
           type: "string",
           enum: ["hub", "edge"],
-          description: "hub=中台按 Cron/周期主动派发（机主全权，总管可在 ≥30 分钟护栏内管理）；edge=外部自管打卡（仅限机主或该 Agent 自身）",
+          description: "hub=中台按 Cron/周期派发（总管可在 ≥30 分钟护栏内管理）；edge=外部自管打卡（仅机主或该 Agent 自身）",
         },
-        cron_expr: { type: "string", description: "5 段 Cron 表达式，如 '0 9 * * *'（总管设置中台定时相邻间隔须 ≥ 30 分钟）" },
-        every: { type: "string", description: "周期简写，如 30m、1h、1d、6d（总管设置中台定时须 ≥ 30 分钟）" },
-        interval_min: { type: "number", description: "周期分钟数；中台派发新建时须提供 cron_expr、every 或 interval_min 之一" },
-        timezone: { type: "string", description: "IANA 时区，默认使用 Hub 的 AH_TIMEZONE（通常为 Asia/Shanghai）" },
-        grace_sec: { type: "number", description: "漏跑宽限秒数；不传则按周期 50% 计算（下限 30 秒，上限 7200 秒）" },
-        summary: { type: "string", description: "任务说明；中台派发时也可作为默认指令文本" },
+        cron_expr: { type: "string", description: "5 段 Cron 表达式，如 '0 9 * * *'（总管设置中台定时相邻间隔须 ≥30 分钟）" },
+        every: { type: "string", description: "周期简写，如 30m、1h、1d、6d（总管设置中台定时须 ≥30 分钟）" },
+        interval_min: { type: "number", description: "周期分钟数；新建中台定时须提供 cron_expr、every 或 interval_min 之一" },
+        timezone: { type: "string", description: "IANA 时区，默认 Asia/Shanghai" },
+        grace_sec: { type: "number", description: "漏跑宽限秒数（30-7200，留空按周期 50% 计算）" },
+        summary: { type: "string", description: "任务说明（中台派发也可作为默认指令）" },
         steps: {
           type: "array",
           minItems: 1,
           maxItems: 6,
-          description: "可选：1~6 个自定义执行步骤；每步支持 name（可选）、agents（必填非空 Agent ID 数组，选多位自动并行）、instruction（可选）、gate（可选布尔门禁，开启后须回执 flow_action 才继续或早退）",
+          description: "可选：1~6 个执行步骤 [{ name?, agents, instruction?, gate? }]；选多位自动并行",
           items: {
             type: "object",
             properties: {
-              name: { type: "string", description: "步骤名称（可选）" },
-              agents: {
-                type: "array",
-                items: { type: "string" },
-                minItems: 1,
-                description: "该步负责执行的 Agent ID 数组（至少 1 位；选多位自动并行）",
-              },
-              instruction: { type: "string", description: "该步具体指令（可选）" },
-              gate: { type: "boolean", description: "可选：是否开启检查关卡门禁（仅在存在后续步骤时生效，默认 false）" },
+              name: { type: "string" },
+              agents: { type: "array", items: { type: "string" }, minItems: 1 },
+              instruction: { type: "string" },
+              gate: { type: "boolean" },
             },
             required: ["agents"],
             additionalProperties: false,
@@ -742,59 +601,25 @@ const LEADER_TOOLS = [
             { type: "string" },
             { type: "array", items: { type: "string" }, minItems: 1 },
           ],
-          description: "单步简写：目标执行 Agent ID 或 ID 数组（传入 to 会替换全部 steps 为 1 步；修改多步请传 steps）",
+          description: "单步简写：目标执行 Agent ID 或数组（传入后会规范化为 1 步 steps）",
         },
-        summarize_by: { type: "string", description: "可选：收尾汇总 Agent ID（所有执行步骤完成后由其收尾并按需通知机主，任何 Agent 均可，不设则静默完成）" },
+        summarize_by: { type: "string", description: "可选：收尾汇总 Agent ID" },
         summarize_prompt: { type: "string", description: "可选：收尾汇总要求" },
+        title: { type: "string", description: "可选：派发任务标题" },
         input_text: { type: "string", description: "任务目标指令正文" },
-        goal_text: { type: "string", description: "任务目标指令别名（与 input_text 等价）" },
-        task_template: {
-          type: "object",
-          description: "中台派发模板：统一使用 steps（1~6 步，每步含 name/agents/instruction）+ 可选 summarize_by/summarize_prompt（兼容单步简写 to）。严禁包含 command、cwd、env 等执行控制字段；timeout_sec 仅允许模板顶层标量",
-          properties: {
-            steps: {
-              type: "array",
-              minItems: 1,
-              maxItems: 6,
-              items: {
-                type: "object",
-                properties: {
-                  name: { type: "string" },
-                  agents: { type: "array", items: { type: "string" }, minItems: 1 },
-                  instruction: { type: "string" },
-                  gate: { type: "boolean" },
-                },
-                required: ["agents"],
-                additionalProperties: false,
-              },
-            },
-            to: {
-              oneOf: [
-                { type: "string" },
-                { type: "array", items: { type: "string" }, minItems: 1 },
-              ],
-              description: "单步简写：目标 Agent ID 或 ID 数组（无 steps 时自动规范化为 1 步 steps）",
-            },
-            title: { type: "string", description: "派发任务标题" },
-            input_text: { type: "string", description: "派发任务目标指令" },
-            summarize_by: { type: "string", description: "可选：收尾汇总 Agent ID" },
-            summarize_prompt: { type: "string", description: "可选：收尾汇总要求" },
-            params: { type: "object", description: "附加参数（不得包含执行控制字段）" },
-            model: { type: "string", description: "可选模型名称" },
-            thinking_level: THINKING_LEVEL_PROP,
-            priority: { type: "number", description: "优先级，默认 5" },
-            timeout_sec: { type: "number", description: "任务执行超时秒数（10-3600）；仅允许出现在模板顶层" },
-            max_retries: { type: "number", description: "最大自动重试次数（0-5）；带外部副作用的任务请设为 0" },
-          },
-          additionalProperties: false,
-        },
+        model: { type: "string", description: "可选模型名称" },
+        thinking_level: THINKING_LEVEL_PROP,
+        priority: { type: "number", description: "优先级 1-10，默认 5" },
+        timeout_sec: TIMEOUT_SEC_PROP,
+        max_retries: MAX_RETRIES_PROP,
+        params: { type: "object", description: "可选附加参数（严禁包含执行控制字段）" },
         context_mode: {
           type: "string",
           enum: ["per_run", "rolling"],
-          description: "仅外部自管定时（driver=edge）生效：rolling（默认）复用固定线程，per_run 每次新建线程；中台定时固定 per_run",
+          description: "仅 driver=edge 生效：rolling（默认）或 per_run；中台定时固定 per_run",
         },
         triggerable: { type: "boolean", description: "外部自管定时是否允许反向立即触发（edge 默认 false）" },
-        enabled: { type: "boolean", description: "是否启用；传 false 即暂停，传 true 即恢复，不靠删除。默认 true" },
+        enabled: { type: "boolean", description: "是否启用；传 false 暂停，传 true 恢复，默认 true" },
         run_now: { type: "boolean", description: "可选：保存后是否立即触发运行一次" },
       },
       additionalProperties: false,
@@ -815,9 +640,9 @@ const LEADER_TOOLS = [
       type: "object",
       properties: {
         agent_id: { type: "string", description: "可选：归属 Agent ID；删除中台定时可省略" },
-        schedule_id: { type: "string", description: "定时条目 ID（与 id 二选一）" },
-        id: { type: "string", description: "schedule_id 的别名" },
+        schedule_id: { type: "string", description: "定时条目 ID" },
       },
+      required: ["schedule_id"],
       additionalProperties: false,
     },
   },
@@ -836,12 +661,12 @@ const LEADER_TOOLS = [
       type: "object",
       properties: {
         agent_id: { type: "string", description: "可选：归属 Agent ID；触发中台定时可省略" },
-        schedule_id: { type: "string", description: "定时条目 ID（与 id 二选一）" },
-        id: { type: "string", description: "schedule_id 的别名" },
+        schedule_id: { type: "string", description: "定时条目 ID" },
         title: { type: "string", description: "可选：覆盖本次派发标题" },
         input_text: { type: "string", description: "可选：覆盖本次派发指令" },
         context_id: { type: "string", description: "可选：指定本次使用的线程 ID" },
       },
+      required: ["schedule_id"],
       additionalProperties: false,
     },
   },
@@ -907,7 +732,7 @@ const WORKER_TOOLS = [
   {
     name: "a2a_submit_receipt",
     description:
-      "提交任务执行结果或状态变更：完成交付（completed，可附带 deliverables）、追问补充信息（input-required）、挂起并触发机主 Ed25519 签名审批（auth-required，仅机主可批）、报错（failed）或心跳续租（heartbeat）。",
+      "提交任务执行结果或状态变更：完成交付（completed，可附带 deliverables）、追问补充信息（input-required）、挂起并触发机主审批（auth-required，仅机主可批）、报错（failed）或心跳续租（heartbeat）。",
     annotations: {
       title: "提交任务执行回执",
       readOnlyHint: false,
@@ -943,7 +768,7 @@ const WORKER_TOOLS = [
         },
         reason: {
           type: "string",
-          description: "高危操作申请机主签名审批的原因说明（status='auth-required' 时必填）",
+          description: "高危操作申请机主审批的原因说明（status='auth-required' 时必填）",
         },
         command_preview: {
           type: "string",
@@ -1020,9 +845,9 @@ const WORKER_TOOLS = [
 
 
 // access:
-// - any: 所有角色可见；device 亦可调用（仍受 handler 内的资源级校验）
-// - leader: 仅 role=leader 或 role=all（机主）可见；device 调用在入口即 forbidden
-// - worker: 仅 role=worker 或 role=all 可见
+// - any: 所有角色可见（仍受 handler 内的资源级校验）
+// - leader: 仅 role=leader 或 controller 可见
+// - worker: 仅 role=worker（及未知角色最小权限兜底）可见
 export const MCP_TOOL_REGISTRY = [
   { access: "any", tool: TOOL_REGISTER },
   ...LEADER_TOOLS.map((tool) => ({ access: "leader", tool })),
@@ -1038,8 +863,8 @@ for (const entry of MCP_TOOL_REGISTRY) {
   entry.tool.outputSchema = schema;
 }
 
-export function getMcpToolsForRole(role = "all") {
-  const raw = String(role || "all").toLowerCase();
+export function getMcpToolsForRole(role = "worker") {
+  const raw = String(role ?? "").trim().toLowerCase();
   if (raw === "controller") {
     return MCP_TOOL_REGISTRY
       .filter((entry) => {
@@ -1050,13 +875,12 @@ export function getMcpToolsForRole(role = "all") {
   }
   if (raw === "leader") {
     // 常驻总管（如 AutoClaw / 通用 MCP 总管）需要同时接收机主直派与 summarize_by 汇总单，
-    // 因此开放全部 25 个工具（含 a2a_register、3 个收件箱工具及全部 Leader 与文件工具）。
+    // 因此开放全部 19 个工具（含 a2a_register、3 个收件箱工具及全部 Leader 与文件工具）。
     return MCP_TOOL_REGISTRY.map((entry) => entry.tool);
   }
-  // 未知角色（如历史数据里的 executor / assistant）按 "all" 兜底，与拆分前行为一致。
-  const r = raw === "worker" || raw === "all" ? raw : "all";
+  // 默认及未知/非法角色（含历史遗留或外部试探的 "all" / "executor" / "assistant"）一律按最小权限 "worker" 兜底，严禁提权。
   return MCP_TOOL_REGISTRY
-    .filter((entry) => r === "all" || entry.access === "any" || entry.access === r)
+    .filter((entry) => entry.access === "any" || entry.access === "worker")
     .map((entry) => entry.tool);
 }
 
@@ -1064,15 +888,13 @@ export function findMcpToolEntry(toolName) {
   return MCP_TOOL_REGISTRY.find((entry) => entry.tool.name === toolName) || null;
 }
 
-// 与拆分前 executeMcpTool 入口判定完全等价：
-// device 调用总管工具 -> forbidden；controller 调用注册或收件箱工具 -> forbidden；已知但当前角色不可见 -> leader_required。
+// 入口权限校验：MCP 仅由 OAuth 绑定的 agent / controller 调用；controller 不暴露注册与收件箱工具；worker 不可调总管工具。
 export function assertMcpToolAccess(toolName, ctx, makeToolError) {
+  if (ctx.actorKind !== "agent" && ctx.actorKind !== "controller") {
+    throw makeToolError("MCP 仅支持 OAuth 绑定的 Agent 或控制端调用", "forbidden", 403);
+  }
   const entry = findMcpToolEntry(toolName);
   const visibleNames = new Set(getMcpToolsForRole(ctx.role).map((t) => t.name));
-  const deviceCanCall = Boolean(entry) && entry.access !== "leader";
-  if (ctx.actorKind === "device" && !deviceCanCall) {
-    throw makeToolError("电脑宿主凭据不可调用总管协作或派单工具", "forbidden", 403);
-  }
   if (ctx.actorKind === "controller" && entry && !visibleNames.has(toolName)) {
     throw makeToolError("控制端凭证不可调用注册或收件箱工具", "forbidden", 403);
   }

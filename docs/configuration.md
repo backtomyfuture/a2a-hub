@@ -2,7 +2,7 @@
 
 ## 配置目录结构（默认 `~/.a2a-hub`，可用 `AH_HOME` 或 `--config` 覆盖）
 
-- `config.json`：运行身份（`mode: "hub" | "device" | "agent"`）、设备 ID、监听地址或上行 `hubUrl`、`maxConcurrent`（默认 4，本地执行池并发安全阀，可通过本机 `config.json` 或 `ah up` / `ah join --max-concurrent` 调整）、Hub 验签公钥 `hubPublicKey`。
+- `config.json`：运行身份（`mode: "hub" | "device" | "agent"`）、设备 ID、监听地址或上行 `hubUrl`、`maxConcurrent`（默认 4，本地执行池并发安全阀，可通过本机 `config.json` 或 `ah up` / `ah join --max-concurrent` 调整）。
 - `workers.json`：本机自动发现与自定义的可执行 CLI 列表（权限边界、工作目录 `cwd`、模型选项与 `--resume` 模板完全由本文件决定，任务参数不可覆盖）。
   - **默认模型留空语义**：`default_model` 留空（`""`）表示**跟随工具自身默认模型**；若扫描或探测到工具配置中的默认模型，会写入 `detected_model` 并仅作展示/候选提示，不强行覆盖命令行参数。
   - **思考等级与模型探测**：支持 `default_thinking`（留空跟随默认，或 `off` / `low` / `medium` / `high` / `max`）与 `thinking_levels`（各 CLI 支持的独立思考档位，不支持的工具会自动忽略思考参数）。REST 与 CLI 入口额外宽容接收 `minimal`（归一为 `low`）与 `xhigh`（归一为 `max`）；MCP 工具严格采用标准 5 档枚举。
@@ -20,8 +20,8 @@
   - `AH_FEISHU_APP_ID` / `AH_FEISHU_APP_SECRET` / `AH_FEISHU_APPROVERS` / `AH_FEISHU_CHAT_ID` / `AH_FEISHU_DOMAIN`：飞书应用审批，见下文
 - `hub.db`（`0600`）：SQLite WAL 主库（仅 Hub 模式）。
 
-- `approval_key.pem`（`0600`）：Hub Ed25519 审批签名私钥（仅 Hub 模式）。
-- `agent_templates.json`（`0600`）：可选的独立 Agent 平台覆盖文件（内置 13 套单轨模板不再主动落盘复制；若存在自定义文件，升级时保留自定义模板并自动刷新内置单轨元数据 `connect_mode` / `preferred_connect` / `mcp_auth_style` / `mcp_config_tab` 等）。
+- `server.secret`（`0600`）：Hub 统一 HMAC 密钥（用于会话 Cookie、OAuth 授权页一次性 CSRF 令牌与一次性审批短链；仅 Hub 模式）。
+- `agent_templates.json`（`0600`）：可选的独立 Agent 平台覆盖文件（内置 14 套单轨模板不再主动落盘复制；若存在自定义文件，升级时保留自定义模板并自动刷新内置单轨元数据 `connect_mode` / `mcp_auth_style` / `mcp_config_tab` 等）。
 - `files/blobs/`：通过 `/api/v1/files` 中转的附件与产物，默认 7 天自动清理（`AH_FILE_TTL_MS`、`AH_FILE_MAX_BYTES` 可调）。
 
 ## 一行无前置安装与增量扫描
@@ -29,6 +29,9 @@
 - **macOS / Linux 一行启动或挂载**：
   - `curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --hub`
   - `curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --join "https://<token>@<hub-host>" --device <id>`
+- **Windows 一行启动或挂载（`ah.cmd` PATH 行为）**：
+  - `$env:AH_HUB="1"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex`
+  - `install.ps1` 生成的 `%USERPROFILE%\.a2a-hub\bin\ah.cmd` 会优先检测并使用系统 `PATH` 中版本 `>= 24` 的 `node`（便于未来升级系统 Node 26+ 时自动切换），仅当未命中或版本低于 24 时回退到脚本安装的 `%USERPROFILE%\.local\node-v24\node.exe`。
 - **增量发现本机 26 种 CLI**：新装 CLI 工具后执行 `ah workers scan`（加 `--force` 可刷新同名内置命令模板）或在控制台点击设备行的「扫描 CLI」。
 
 ## 容器与 PaaS 云端部署（Docker / Railway）
@@ -57,25 +60,25 @@ Railway 读取 [`.railway/railway.ts`](../.railway/railway.ts)（Infrastructure 
 - 变量不由该文件管理（`variables: { managed: false }`），`AH_API_TOKEN` 等仍在 Railway 控制台或 `railway variables` 里设置。
 - 改动前先用 `railway config plan` 预览，确认没有删除数据卷之类的破坏性变更，再 `railway config apply`。预览和应用需要 Railway 的 TypeScript SDK，可用 `npm install --no-save --no-package-lock railway` 临时安装，不改动 `package.json`。
 
-## 浏览器免口令直达与登录安全
+## 浏览器登录与会话安全
 
-控制台支持通过 `?token=<AH_API_TOKEN>` 首次直达，服务端校验通过后立即种入 `HttpOnly; SameSite=Lax` 的 HMAC 签名会话 Cookie（`ah_session`），并通过 `302 Location: /` 将地址栏敏感参数剥离，防止 Token 泄露到浏览器历史或 Referer 中。
+控制台登录支持通过前端登录框提交机主口令（`POST /api/v1/auth/login`）或使用 Hub 启动日志打印的本机回环一次性登录链接（`?login=ah_login_...`），核验通过后服务端下发 `HttpOnly; SameSite=Lax` 的 HMAC 签名会话 Cookie（`ah_session`），并通过 `302 Location: /` 剥离地址栏一次性码。API 仅接受 `Authorization: Bearer` 请求头或会话 Cookie，不接受 `?token=` 查询参数。
 
 ## 审批渠道
 
-所有渠道最终都调用同一个 `decideApproval`，由 Hub 私钥签名。执行端（DeviceDaemon、AgentDaemon）只认签名，不关心审批是从哪里点的。
+所有渠道最终都调用同一个 `decideApproval`，强制锁定 `from_node = "owner"` 写入 `auth_decision`。执行端（DeviceDaemon、AgentDaemon）依据 Hub 鉴权传输层返回的消息流核对最新 `request_id` 的机主批准记录，不关心审批是从哪个渠道发起的。
 
 | 渠道 | 身份证明 | 适用场景 |
 |---|---|---|
 | 控制台 / `ah present approve` | 机主 Token 或会话 Cookie | 默认 |
-| 一次性审批链接 | 持有链接（HMAC 令牌、限时、只能用一次） | Bark、Telegram 私聊、邮件等只有机主能看到的通知 |
+| 一次性审批链接 | 持有链接（`server.secret` 派生的 HMAC 令牌、限时、只能用一次） | Bark、Telegram 私聊、邮件等只有机主能看到的通知 |
 | 飞书应用卡片 | 飞书长连接回调里的操作人在白名单内 | 团队或手机上处理 |
 
 ### 一次性审批链接
 
 1. 设置 `AH_PUBLIC_URL`，确保手机能打开这个地址。
 2. 开启 `AH_APPROVAL_LINKS=1`。之后 `auth-required` 通知会多出一行「一键审批」链接。
-3. 打开链接只会看到确认页；点「签名并放行」或「拒绝」才生效。链接过期、已用过，或任务出现了更新的审批请求时，页面会提示失效。
+3. 打开链接只会看到确认页；点「批准并放行」或「拒绝」才生效。链接过期、已用过，或任务出现了更新的审批请求时，页面会提示失效。
 
 飞书群机器人 Webhook 是群内所有人可见的，开启链接后群成员都能审批。只给机主自己时再开启。
 

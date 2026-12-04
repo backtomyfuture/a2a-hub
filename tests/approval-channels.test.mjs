@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +7,7 @@ import test from "node:test";
 import { AgentDaemon } from "../src/client/agent-daemon.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { ApprovalLinkService, resolveApprovalSettings } from "../src/core/approval-links.mjs";
-import { loadOrCreateHubKey, verifyDecision, verifyTaskApproval } from "../src/core/approval-sign.mjs";
+import { extractLastAuthRequest, isTaskApproved, loadOrCreateServerSecret, readServerSecret } from "../src/core/server-secret.mjs";
 import { FeishuApprovalChannel, resolveFeishuAppConfig } from "../src/core/feishu-approval.mjs";
 import { decodeFrame, encodeFrame } from "../src/core/feishu-ws.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
@@ -17,14 +18,13 @@ import { HubStore } from "../src/store/db.mjs";
 function makeCtx() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-approval-"));
   const store = new HubStore(path.join(dir, "hub.db"));
-  const { privateKey, publicKey } = loadOrCreateHubKey(dir);
-  const taskService = new TaskService(store, { approvalPrivateKey: privateKey });
+  const serverSecret = loadOrCreateServerSecret(dir);
+  const taskService = new TaskService(store);
   return {
     dir,
     store,
     taskService,
-    privateKey,
-    publicKey,
+    serverSecret,
     cleanup() {
       store.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -53,7 +53,7 @@ test("TaskService: 只认最新审批请求，超时自动拒绝并记录渠道"
     assert.equal(approved.state, "submitted");
     const dec = approved.messages.find((m) => m.kind === "auth_decision");
     assert.equal(dec.data.channel, "cli");
-    assert.equal(verifyTaskApproval(approved, ctx.publicKey).ok, true);
+    assert.equal(isTaskApproved(approved).ok, true);
 
     const t2 = ctx.taskService.dispatchTasks({ to: "guarded", title: "迁移", inputText: "migrate" }).tasks[0];
     // 未到期不处理；0 表示关闭
@@ -66,7 +66,7 @@ test("TaskService: 只认最新审批请求，超时自动拒绝并记录渠道"
     const timeoutMsg = expired[0].messages.find((m) => m.kind === "auth_decision");
     assert.equal(timeoutMsg.from_node, "hub-approval-timeout");
     assert.equal(timeoutMsg.data.channel, "timeout");
-    assert.equal(verifyTaskApproval(expired[0], ctx.publicKey).ok, false);
+    assert.equal(isTaskApproved(expired[0]).ok, false);
   } finally {
     ctx.cleanup();
   }
@@ -77,7 +77,7 @@ test("ApprovalLinkService: 篡改、过期、一次性占用", () => {
   try {
     const links = new ApprovalLinkService({
       store: ctx.store,
-      privateKey: ctx.privateKey,
+      serverSecret: ctx.serverSecret,
       hubUrlResolver: () => "https://hub.example.com/",
       envResolver: () => ({ AH_APPROVAL_LINKS: "1", AH_APPROVAL_LINK_TTL_MIN: "5" }),
     });
@@ -102,10 +102,10 @@ test("ApprovalLinkService: 篡改、过期、一次性占用", () => {
     assert.equal(links.consume(ok.nonce), false);
     assert.equal(links.verify(link.token, now).code, "link_used");
 
-    // 另一把 Hub 私钥签出的链接不被接受
+    // 另一台 Hub 密钥签出的链接不被接受
     const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-approval-k2-"));
     try {
-      const other = new ApprovalLinkService({ store: ctx.store, privateKey: loadOrCreateHubKey(otherDir).privateKey, envResolver: () => ({}) });
+      const other = new ApprovalLinkService({ store: ctx.store, serverSecret: loadOrCreateServerSecret(otherDir), envResolver: () => ({}) });
       assert.equal(links.verify(other.issue({ taskId: "tsk_a", requestId: "req_a" }).token).code, "invalid_link");
     } finally {
       fs.rmSync(otherDir, { recursive: true, force: true });
@@ -198,10 +198,7 @@ test("Gateway HTTP: 一次性审批链接 GET 只展示、POST 才签名，用�
     const dec = detail.messages.find((m) => m.kind === "auth_decision");
     assert.equal(dec.data.channel, "link");
     assert.equal(dec.data.note, "好");
-    assert.equal(
-      verifyDecision(rt.publicKey, { taskId: task.id, requestId: dec.data.request_id, decision: "approved" }, dec.signature),
-      true
-    );
+    assert.equal(isTaskApproved(detail).ok, true);
 
     r = await post("decision=deny");
     assert.equal(r.status, 410);
@@ -221,7 +218,7 @@ test("Gateway HTTP: 一次性审批链接 GET 只展示、POST 才签名，用�
   }
 });
 
-test("AgentDaemon: 进入过审批的任务必须带 Hub 签名的批准才执行", async () => {
+test("AgentDaemon: 进入过审批的任务必须经机主批准才执行", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-agent-verify-"));
   const rt = await startHubRuntime({
     configDir: dir,
@@ -231,7 +228,12 @@ test("AgentDaemon: 进入过审批的任务必须带 Hub 签名的批准才执�
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "agent_owner_tok" });
-    const created = await owner.post("/api/v1/agents", { id: "cloud-worker", name: "Cloud Worker", approval_policy: "always" });
+    const created = await owner.post("/api/v1/agents", {
+      id: "cloud-worker",
+      name: "Cloud Worker",
+      platform: "generic-http",
+      approval_policy: "always",
+    });
     const runs = [];
     const daemon = new AgentDaemon({
       configDir: path.join(dir, "agent-home"),
@@ -248,27 +250,96 @@ test("AgentDaemon: 进入过审批的任务必须带 Hub 签名的批准才执�
       logger: { warn() {}, error() {}, log() {} },
     });
     const reg = await daemon.registerOnline();
-    assert.equal(reg.approval_public_key, rt.publicKey);
-    assert.equal(daemon.hubPublicKey, rt.publicKey);
+    assert.equal(reg.approval_public_key, undefined);
 
-    // 合法路径：机主签名批准后执行
+    // 合法路径：机主批准后执行
     const ok = rt.taskService.dispatchTasks({ to: "cloud-worker", title: "合法", inputText: "a" }).tasks[0];
     rt.taskService.decideApproval(ok.id, { decision: "approve" });
     await daemon.runOnce();
     assert.equal(rt.store.getTask(ok.id).state, "completed");
     assert.equal(runs.length, 1);
 
-    // 绕过签名直接改库放回队列：执行端必须拒绝
+    // 绕过机主审批直接改库放回队列：执行端必须拒绝
     const forged = rt.taskService.dispatchTasks({ to: "cloud-worker", title: "伪造", inputText: "b" }).tasks[0];
     rt.store.db.prepare("UPDATE tasks SET state = 'submitted' WHERE id = ?").run(forged.id);
     await daemon.runOnce();
     const forgedRow = rt.store.getTask(forged.id);
     assert.equal(forgedRow.state, "failed");
-    assert.match(forgedRow.error_message, /审批签名无效/);
+    assert.match(forgedRow.error_message, /审批无效或未批准/);
     assert.equal(runs.length, 1);
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("server-secret: 旧 approval_key.pem 平滑派生、readServerSecret 与 isTaskApproved 边界校验", () => {
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-secret-pem-"));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-secret-fresh-"));
+  try {
+    // 1) 未生成前 readServerSecret 返回空串且不创建文件
+    assert.equal(readServerSecret(dirA), "");
+
+    // 2) 旧 approval_key.pem 存在时确定性派生 64 hex 密钥并落盘为 0600 server.secret
+    const legacyPem = "-----BEGIN PRIVATE KEY-----\nFAKE_LEGACY_PEM_MATERIAL\n-----END PRIVATE KEY-----\n";
+    fs.writeFileSync(path.join(dirA, "approval_key.pem"), legacyPem, "utf8");
+    const expectedFromPem = crypto
+      .createHash("sha256")
+      .update("ah-server-secret-from-pem-v1\n")
+      .update(legacyPem)
+      .digest("hex");
+    const derived = loadOrCreateServerSecret(dirA);
+    assert.equal(derived, expectedFromPem);
+    assert.match(derived, /^[0-9a-f]{64}$/);
+    assert.equal(readServerSecret(dirA), derived);
+    assert.equal(loadOrCreateServerSecret(dirA), derived);
+
+    // 3) 无旧 pem 时随机生成 64 hex 密钥且持久化
+    const fresh = loadOrCreateServerSecret(dirB);
+    assert.match(fresh, /^[0-9a-f]{64}$/);
+    assert.equal(loadOrCreateServerSecret(dirB), fresh);
+
+    // 4) extractLastAuthRequest 与 isTaskApproved 边界校验
+    assert.deepEqual(isTaskApproved({ messages: [] }), { needed: false, ok: true, error: "", approvedIndex: -1 });
+    const multiReqTask = {
+      messages: [
+        { kind: "auth_request", data: { request_id: "req_1" } },
+        { kind: "auth_decision", from_node: "owner", data: { request_id: "req_1", decision: "approved" } },
+        { kind: "auth_request", data: { request_id: "req_2" } },
+      ],
+    };
+    assert.equal(extractLastAuthRequest(multiReqTask)?.data?.request_id, "req_2");
+    assert.equal(isTaskApproved(multiReqTask).ok, false, "旧 request_id 的批准不得放行新请求");
+
+    const nonOwnerTask = {
+      messages: [
+        { kind: "auth_request", data: { request_id: "req_2" } },
+        { kind: "auth_decision", from_node: "worker-1", data: { request_id: "req_2", decision: "approved" } },
+      ],
+    };
+    assert.equal(isTaskApproved(nonOwnerTask).ok, false, "非 owner 的决定不得放行");
+
+    const deniedTask = {
+      messages: [
+        { kind: "auth_request", data: { request_id: "req_2" } },
+        { kind: "auth_decision", from_node: "owner", data: { request_id: "req_2", decision: "denied" } },
+      ],
+    };
+    assert.equal(isTaskApproved(deniedTask).ok, false);
+
+    const okTask = {
+      messages: [
+        { kind: "auth_request", data: { request_id: "req_2" } },
+        { kind: "auth_decision", from_node: "owner", data: { request_id: "req_2", decision: "approved" } },
+      ],
+    };
+    const resOk = isTaskApproved(okTask);
+    assert.equal(resOk.needed, true);
+    assert.equal(resOk.ok, true);
+    assert.equal(resOk.approvedIndex, 1);
+  } finally {
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
   }
 });
 
@@ -477,7 +548,7 @@ test("Feishu 应用审批：长连接卡片回调签名放行、白名单拦截�
     const dec = detail.messages.find((m) => m.kind === "auth_decision");
     assert.equal(dec.data.channel, "feishu");
     assert.equal(dec.data.operator, "ou_cto");
-    assert.equal(verifyTaskApproval(detail, ctx.publicKey).ok, true);
+    assert.equal(isTaskApproved(detail).ok, true);
 
     // 其他审批人手里的卡片被刷新为最终状态
     const patches = await waitFor(() => {

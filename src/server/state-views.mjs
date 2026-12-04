@@ -28,10 +28,13 @@ function resolveAgentThinkingView(agent, localSpec = null) {
 export function enrichStateSnapshot(deps, now = Date.now()) {
   const {
     store, broker, configDir, hubDeviceId, taskService, schedules,
-    getHubUrl, getOwnerToken, approvalPublicKey, notifier,
+    getHubUrl, getOwnerToken, notifier,
   } = deps;
   const devicesRaw = store.listDevices();
   const agentsRaw = store.listAgents();
+  const activeTaskByAgent = typeof store.listActiveTaskIdsByAgent === "function"
+    ? store.listActiveTaskIdsByAgent()
+    : new Map();
   const devMap = new Map(devicesRaw.map((d) => [d.id, d]));
   const localWorkerMap = new Map(
     (loadWorkersJson(configDir) || []).filter((w) => w && w.key).map((w) => [String(w.key), w])
@@ -45,7 +48,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       online: broker.isDeviceOnline(d, now),
       connected: broker.isDeviceConnected(d.id),
       worker_count: devAgents.length,
-      active_count: devAgents.filter((a) => Boolean(a.active_task_id)).length,
+      active_count: devAgents.filter((a) => activeTaskByAgent.has(a.id)).length,
     };
   });
 
@@ -66,6 +69,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     const thinkingView = resolveAgentThinkingView(a, localSpec);
     return {
       ...a,
+      active_task_id: activeTaskByAgent.get(a.id) ?? null,
       thinking_levels: thinkingView.thinking_levels,
       thinking_supported: thinkingView.thinking_supported,
       device_name: dev?.name || "",
@@ -94,13 +98,11 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     };
   });
 
-  const controllers = typeof store.listControllers === "function"
-    ? store.listControllers().map((c) => ({
-        id: c.id,
-        name: c.name,
-        revoked: Boolean(c.revoked),
-      }))
-    : [];
+  const controllers = store.listAgents({ kind: "controller" }).map((c) => ({
+    id: c.id,
+    name: c.name,
+    revoked: !c.enabled || Boolean(c.metadata?.revoked_at),
+  }));
 
   const tasks = store.listTasks({ limit: 300, summaryOnly: true });
   const threads = taskService.listThreads({ limit: 200, includeTasks: false });
@@ -239,7 +241,6 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     hub_url: getHubUrl(),
     hub_device_id: hubDeviceId,
     hub_timezone: schedules ? schedules.defaultTimezone() : DEFAULT_TIMEZONE,
-    public_key: approvalPublicKey,
     auth_required: Boolean(getOwnerToken()),
     notifier: notifier ? notifier.configuredChannels() : {},
     devices,
@@ -262,10 +263,14 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
   const devicesRaw = store.listDevices();
   const devMap = new Map(devicesRaw.map((d) => [d.id, d]));
   const queueMap = getAgentQueueDepthMap(store);
+  const activeTaskByAgent = typeof store.listActiveTaskIdsByAgent === "function"
+    ? store.listActiveTaskIdsByAgent()
+    : new Map();
   const list = store.listAgents().map((a) => {
     const dev = a.device_id ? devMap.get(a.device_id) : null;
     const online = broker.isAgentOnline(a, devMap, now);
     const queue_depth = Number(queueMap.get(a.id) || 0);
+    const activeTaskId = activeTaskByAgent.get(a.id) ?? null;
     const thinkingView = resolveAgentThinkingView(a);
     const base = {
       id: a.id,
@@ -293,12 +298,13 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       enabled: a.enabled,
       online,
       queue_depth,
-      active_task_id: a.active_task_id,
+      active_task_id: activeTaskId,
       last_seen_at: a.last_seen_at,
     };
     if (actor.kind === "owner") {
       return {
         ...a,
+        active_task_id: activeTaskId,
         thinking_levels: thinkingView.thinking_levels,
         thinking_supported: thinkingView.thinking_supported,
         device_name: dev?.name || "",

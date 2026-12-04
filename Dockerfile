@@ -7,7 +7,6 @@ COPY package.json ./
 COPY bin ./bin
 COPY src ./src
 COPY skills ./skills
-COPY config ./config
 
 ENV AH_HOME=/data \
     PORT=8787 \

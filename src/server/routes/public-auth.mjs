@@ -11,15 +11,15 @@ import { readJsonBody, sendError, sendJson } from "./helpers.mjs";
 
 export async function handlePublicAuthRoutes(ctx) {
   const {
-    req, res, url, method, pathname,
-    store, broker, approvalPublicKey, approvalPrivateKey, curOwnerToken,
+    req, res, method, pathname,
+    store, broker, serverSecret, curOwnerToken,
   } = ctx;
   if (method === "GET" && pathname === "/api/v1/health") {
     return sendJson(res, 200, {
       ok: true,
       version: DAEMON_VERSION,
       seq: broker.currentSeq(),
-      auth_required: Boolean(curOwnerToken),
+      auth_required: true,
     });
   }
 
@@ -28,8 +28,7 @@ export async function handlePublicAuthRoutes(ctx) {
       name: "a2a-hub",
       version: DAEMON_VERSION,
       protocol: "a2a-hub-v2",
-      approval_public_key: approvalPublicKey,
-      auth_required: Boolean(curOwnerToken),
+      auth_required: true,
     });
   }
 
@@ -37,26 +36,23 @@ export async function handlePublicAuthRoutes(ctx) {
     const actor = resolveRequestActor(req, {
       ownerToken: curOwnerToken,
       store,
-      approvalPrivateKey,
+      serverSecret,
     });
     return sendJson(res, 200, {
       ok: true,
       authenticated: actor.authenticated && actor.kind === "owner",
-      auth_required: Boolean(curOwnerToken),
+      auth_required: true,
       actor_kind: actor.kind,
     });
   }
 
   if (method === "POST" && pathname === "/api/v1/auth/login") {
-    if (!curOwnerToken) {
-      return sendJson(res, 200, { ok: true, authenticated: true, open: true });
-    }
     const body = await readJsonBody(req);
     const token = String(body.token || "").trim();
-    if (!token || !timingSafeEqualStr(token, curOwnerToken)) {
+    if (!curOwnerToken || !token || !timingSafeEqualStr(token, curOwnerToken)) {
       return sendError(res, 401, "机主密钥不正确", "invalid_credentials");
     }
-    const cookieVal = createSessionCookieValue(curOwnerToken, approvalPrivateKey);
+    const cookieVal = createSessionCookieValue(curOwnerToken, serverSecret);
     return sendJson(
       res,
       200,

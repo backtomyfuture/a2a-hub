@@ -3,9 +3,34 @@
 
 import { validateWebhookUrl } from "./webhooks.mjs";
 import { BROWSER_USER_AGENT } from "./config.mjs";
-import { stripMarkdown } from "../web/markdown.js";
 
-// 推送外部通知前先做凭据脱敏，再复用共享 stripMarkdown 清理格式符号、压平单行并截断，
+// 纯文本去 Markdown（内置于 core，不反向依赖 web/markdown.js），保护标识符下划线不被剥离。
+function stripMarkdownText(raw) {
+  let s = String(raw ?? "").replace(/\r\n?/g, "\n").replace(/\u0000/g, "");
+  if (!s.trim()) return "";
+  s = s.replace(/^ {0,3}(?:`{3,}|~{3,})[^\n]*$/gm, " ");
+  s = s.replace(/^ {0,3}([-*_])(?:\s*\1){2,}\s*$/gm, " ");
+  s = s.replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/gm, " ");
+  s = s.replace(/^ {0,3}#{1,6}\s+/gm, "");
+  s = s.replace(/^ {0,3}>\s?/gm, "");
+  s = s.replace(/^ {0,6}[-*+]\s+\[[ xX]\]\s+/gm, "");
+  s = s.replace(/^ {0,6}(?:[-*+]|\d{1,9}[.)])\s+/gm, "");
+  s = s.replace(/\|/g, " ");
+  s = s.replace(/!\[([^\]\n]*)\]\([^)\s\n]+(?:\([^)\s\n]*\)[^)\s\n]*)*\)/g, "$1");
+  s = s.replace(/\[([^\]\n]+)\]\([^)\s\n]+(?:\([^)\s\n]*\)[^)\s\n]*)*\)/g, "$1");
+  s = s.replace(/(`+)([^\n]*?)\1/g, "$2");
+  s = s.replace(/(?<!\*)\*\*\*(?!\s|\*)([^*\n]+?)(?<!\s|\*)\*\*\*(?!\*)/g, "$1");
+  s = s.replace(/(?<!\*)\*\*(?!\s|\*)([^*\n]+?)(?<!\s|\*)\*\*(?!\*)/g, "$1");
+  s = s.replace(/(?<![A-Za-z0-9_])__(?!\s|_)([^_\n]+?)(?<!\s|_)__(?![A-Za-z0-9_])/g, (m, inner) =>
+    /^[a-z][a-z0-9]*$/.test(inner) ? m : inner
+  );
+  s = s.replace(/~~(?!\s|~)([^~\n]+?)(?<!\s|~)~~/g, "$1");
+  s = s.replace(/(?<!\*)\*(?!\s|\*)([^*\n]+?)(?<!\s|\*)\*(?!\*)/g, "$1");
+  s = s.replace(/(?<![A-Za-z0-9_])_(?!\s|_)([^_\n]+?)(?<!\s|_)_(?![A-Za-z0-9_])/g, "$1");
+  return s.replace(/\s+/g, " ").trim();
+}
+
+// 推送外部通知前先做凭据脱敏，再清理 Markdown 格式符号、压平单行并截断，
 // 防止 stderr 中的 Token 外发到飞书/Telegram，也避免手机推送露出裸 ** / ### / | 符号。
 export function sanitizeAlertDetail(raw, maxLen = 160) {
   const redacted = String(raw || "")
@@ -14,7 +39,7 @@ export function sanitizeAlertDetail(raw, maxLen = 160) {
     .replace(/\bah_[A-Za-z0-9_]+\b/g, "ah_[REDACTED]")
     .replace(/([?&](?:token|access_token|api_key|key|secret|password)=)[^&\s]+/gi, "$1[REDACTED]")
     .replace(/((?:token|api_key|secret|password)\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
-  const flat = stripMarkdown(redacted);
+  const flat = stripMarkdownText(redacted);
   if (flat.length <= maxLen) return flat;
   return `${flat.slice(0, maxLen)}…`;
 }

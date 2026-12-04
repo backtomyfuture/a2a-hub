@@ -7,7 +7,7 @@
 #   3) 仅安装命令行工具（不立即配置）：
 #      curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh
 # 布局：~/.a2a-hub/ 是配置目录（可用 AH_HOME 改），~/.a2a-hub/app/ 是程序本体，
-#       ~/.local/bin/ah 是主命令入口（同时提供 a2a-hub / ahub 别名）。
+#       ~/.local/bin/ah 是主命令入口。
 # AH_INSTALL_SKIP_FETCH=1：测试或不触网重入时跳过 clone / pull / npm。生产安装不要设置。
 set -eu
 
@@ -168,6 +168,33 @@ warn_path() {
 EOF
 }
 
+install_from_tarball() {
+  TMP="$(mktemp -d)"
+  if ! curl -fsSL "$REPO_TAR" | tar xz -C "$TMP"; then
+    rm -rf "$TMP"
+    echo "下载或解压源码压缩包失败" >&2
+    exit 1
+  fi
+  if [ ! -f "$TMP/a2a-hub-main/bin/ah.mjs" ]; then
+    rm -rf "$TMP"
+    echo "压缩包里缺少 a2a-hub-main/bin/ah.mjs" >&2
+    exit 1
+  fi
+  printf 'tarball\n' > "$TMP/a2a-hub-main/.ah-tarball-install"
+  if [ -e "$APP" ]; then
+    mv "$APP" "$TMP/old-app"
+    if ! mv "$TMP/a2a-hub-main" "$APP"; then
+      mv "$TMP/old-app" "$APP" 2>/dev/null || true
+      rm -rf "$TMP"
+      echo "替换 ${APP} 失败，已恢复旧版本" >&2
+      exit 1
+    fi
+  else
+    mv "$TMP/a2a-hub-main" "$APP"
+  fi
+  rm -rf "$TMP"
+}
+
 mkdir -p "$HOME_DIR"
 
 if [ -d "$APP/.git" ]; then
@@ -184,8 +211,11 @@ if [ -d "$APP/.git" ]; then
 elif [ -e "$APP" ]; then
   if fetch_skipped; then
     echo "跳过获取代码（AH_INSTALL_SKIP_FETCH），使用已有目录。"
+  elif [ -f "$APP/.ah-tarball-install" ]; then
+    echo "检测到已有压缩包安装，正在拉取最新源码覆盖更新…"
+    install_from_tarball
   else
-    echo "${APP} 已存在但不是 git 检出，请先移走它再重跑" >&2
+    echo "${APP} 已存在但不是 a2a-hub 安装目录，请先移走它再重跑" >&2
     exit 1
   fi
 elif fetch_skipped; then
@@ -195,16 +225,10 @@ elif command -v git >/dev/null 2>&1; then
   git clone --depth 1 "$REPO_GIT" "$APP"
 else
   echo "未找到 git，改用压缩包安装…"
-  TMP="$(mktemp -d)"
-  curl -fsSL "$REPO_TAR" | tar xz -C "$TMP"
-  mv "$TMP"/a2a-hub-main "$APP"
-  rm -rf "$TMP"
+  install_from_tarball
 fi
 
 cd "$APP"
-if ! fetch_skipped && [ -f package-lock.json ]; then
-  npm ci --omit=dev --no-audit --no-fund
-fi
 
 if [ ! -f "$APP/bin/ah.mjs" ]; then
   echo "安装结果里没有 ${APP}/bin/ah.mjs，已停止。未修改配置与命令软链。" >&2
@@ -213,9 +237,7 @@ fi
 chmod +x "$APP/bin/ah.mjs"
 
 mkdir -p "$HOME/.local/bin"
-for name in ah a2a-hub ahub; do
-  ln -sf "$APP/bin/ah.mjs" "$HOME/.local/bin/$name"
-done
+ln -sf "$APP/bin/ah.mjs" "$HOME/.local/bin/ah"
 
 # 仅纯安装 CLI 时预装控制端 ah Skill；带 --hub/--join 时由随后的 ah setup 按角色与宿主形态精准安装
 if [ "$SKIP_SKILL" != "1" ] && [ "$SKIP_SKILL" != "true" ]; then

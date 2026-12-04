@@ -6,7 +6,8 @@
 #   3) 安装并一键挂载当前电脑到已有 Hub：
 #      $env:AH_DEVICE="win-pc"; $env:AH_JOIN="http://<token>@<hub-ip>:8787"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex
 # 布局：%USERPROFILE%\.a2a-hub\ 是配置目录（可用 AH_HOME 改），其下 app\ 是程序本体，
-#       bin\ah.cmd、bin\a2a-hub.cmd 与 bin\ahub.cmd 是命令入口（加入当前用户 PATH）。
+#       bin\ah.cmd 是命令入口（加入当前用户 PATH）。
+#       ah.cmd 优先使用 PATH 中版本 >= 24 的 node，不满足时回退到 %USERPROFILE%\.local\node-v24\node.exe。
 # Windows 不把无扩展名文件当命令，也不保证能建软链，所以入口是 cmd 包装，
 # 用 %~dp0 相对路径指向 app\bin\ah.mjs，用户名含非 ASCII 时也不靠代码页。
 # 不在这里写 config.json / workers.json。重跑本脚本 = 更新程序，已有配置不覆盖。
@@ -148,37 +149,119 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     }
   }
 
-  $nodeCmd = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-  if (-not $nodeCmd) {
-    throw "需要先安装 Node.js >= 24：https://nodejs.org"
-  }
-  $nodeVer = (& $nodeCmd.Source -p "process.versions.node")
-  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($nodeVer)) {
-    throw "无法读取 Node.js 版本"
-  }
-  $nodeVer = $nodeVer.Trim()
-  $nodeMajor = [int]($nodeVer.Split(".")[0])
-  if ($nodeMajor -lt 24) {
-    throw "Node.js 版本过低（当前 v$nodeVer），需要 >= 24"
-  }
-
-  $npmCmd = Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-  if (-not $npmCmd) {
-    $npmCmd = Get-Command npm -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-  }
-  $npmExe = $null
-  if ($npmCmd) { $npmExe = $npmCmd.Source }
-  if (-not $npmExe) {
-    $npmBeside = Join-Path (Split-Path -Parent $nodeCmd.Source) "npm.cmd"
-    if (Test-Path -LiteralPath $npmBeside) { $npmExe = $npmBeside }
-  }
-
   $profileHome = $env:USERPROFILE
   if ([string]::IsNullOrWhiteSpace($profileHome)) {
     $profileHome = [Environment]::GetFolderPath("UserProfile")
   }
   if ([string]::IsNullOrWhiteSpace($profileHome)) {
     throw "无法确定用户目录（USERPROFILE 为空）"
+  }
+
+  function Get-NodeMajor {
+    param([string]$ExePath)
+    if ([string]::IsNullOrWhiteSpace($ExePath)) { return 0 }
+    try {
+      $ver = (& $ExePath -p "process.versions.node.split('.')[0]" 2>$null)
+      if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace([string]$ver)) { return 0 }
+      return [int]([string]$ver).Trim()
+    } catch {
+      return 0
+    }
+  }
+
+  function Install-Node24 {
+    param([string]$ProfileHome)
+    $archStr = ""
+    try { $archStr = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() } catch {}
+    if ([string]::IsNullOrWhiteSpace($archStr)) {
+      $archStr = if (-not [string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    }
+    $nodePlat = switch -Regex ([string]$archStr) {
+      "^(Arm64|AArch64)$" { "win-arm64" }
+      "^(X64|AMD64|x86_64)$" { "win-x64" }
+      default { "" }
+    }
+    if ([string]::IsNullOrWhiteSpace($nodePlat)) {
+      throw "不支持自动安装 Node.js 的架构（$archStr），请手动安装 Node.js >= 24：https://nodejs.org/"
+    }
+
+    $nodeDir = Join-Path $ProfileHome ".local\node-v24"
+    $localNodeExe = Join-Path $nodeDir "node.exe"
+    if ((Test-Path -LiteralPath $localNodeExe) -and ((Get-NodeMajor $localNodeExe) -ge 24)) {
+      $pState = Add-UserPathEntry $nodeDir
+      if ($pState -eq "added") { Broadcast-EnvironmentChange }
+      return $localNodeExe
+    }
+
+    Write-Host "未找到 Node.js >= 24，正在安装官方 Node 24 LTS（$nodePlat）到 $nodeDir…"
+    try {
+      [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch {}
+
+    $indexJson = Invoke-RestMethod -Uri "https://nodejs.org/dist/index.json" -UseBasicParsing
+    $zipTag = "$nodePlat-zip"
+    $v24Entry = $indexJson | Where-Object {
+      ($_.version -match '^v24\.\d+\.\d+$') -and ($null -eq $_.files -or ($_.files -contains $zipTag))
+    } | Select-Object -First 1
+    if (-not $v24Entry) {
+      throw "未能在 https://nodejs.org/dist/index.json 找到适用于 $nodePlat 的 Node 24 LTS，请手动安装：https://nodejs.org/"
+    }
+    $version = [string]$v24Entry.version
+    $zipName = "node-$version-$nodePlat.zip"
+    $distBase = "https://nodejs.org/dist/$version"
+
+    $sumsText = [string](Invoke-RestMethod -Uri "$distBase/SHASUMS256.txt" -UseBasicParsing)
+    $expectedHash = ""
+    foreach ($line in ($sumsText -split "`r?`n")) {
+      if ($line -match ("^([0-9a-fA-F]{64})\s+\*?" + [regex]::Escape($zipName) + "$")) {
+        $expectedHash = $Matches[1].ToLowerInvariant()
+        break
+      }
+    }
+    if ([string]::IsNullOrWhiteSpace($expectedHash)) {
+      throw "校验清单 $distBase/SHASUMS256.txt 中未找到 $zipName 的 SHA256 摘要"
+    }
+
+    $ntmp = Join-Path ([System.IO.Path]::GetTempPath()) ("ah-node24-" + [Guid]::NewGuid().ToString("n"))
+    New-Item -ItemType Directory -Force -Path $ntmp | Out-Null
+    try {
+      $zipPath = Join-Path $ntmp $zipName
+      $extractDir = Join-Path $ntmp "extract"
+      Invoke-WebRequest -Uri "$distBase/$zipName" -OutFile $zipPath -UseBasicParsing
+      $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($actualHash -ne $expectedHash) {
+        throw "Node.js 安装包 SHA-256 校验失败（预期 $expectedHash，实际 $actualHash），已停止"
+      }
+      Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+      $innerDir = Join-Path $extractDir "node-$version-$nodePlat"
+      if (-not (Test-Path -LiteralPath (Join-Path $innerDir "node.exe"))) {
+        throw "Node.js 解压目录缺少 node.exe：$innerDir"
+      }
+      New-Item -ItemType Directory -Force -Path (Split-Path -Parent $nodeDir) | Out-Null
+      if (Test-Path -LiteralPath $nodeDir) {
+        Remove-Item -LiteralPath $nodeDir -Recurse -Force
+      }
+      Move-Item -LiteralPath $innerDir -Destination $nodeDir
+    } finally {
+      if (Test-Path -LiteralPath $ntmp) {
+        Remove-Item -LiteralPath $ntmp -Recurse -Force
+      }
+    }
+
+    $pState = Add-UserPathEntry $nodeDir
+    if ($pState -eq "added") { Broadcast-EnvironmentChange }
+    Write-Host "已安装 Node.js $(& $localNodeExe -v) 到 $nodeDir。"
+    return $localNodeExe
+  }
+
+  $nodeCmd = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  $nodeExe = if ($nodeCmd) { $nodeCmd.Source } else { "" }
+  if ([string]::IsNullOrWhiteSpace($nodeExe) -or ((Get-NodeMajor $nodeExe) -lt 24)) {
+    $nodeExe = Install-Node24 -ProfileHome $profileHome
+  }
+  $nodeMajor = Get-NodeMajor $nodeExe
+  if ($nodeMajor -lt 24) {
+    throw "Node.js 版本过低，需要 >= 24"
   }
 
   $repoGit = "https://github.com/backtomyfuture/a2a-hub.git"
@@ -189,6 +272,52 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
   }
   $app = Join-Path $configHome "app"
   $binDir = Join-Path $configHome "bin"
+
+  function Install-FromTarball {
+    param([string]$TargetApp, [string]$TarUrl)
+    $tar = Get-Command tar.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $tar) {
+      throw "缺少 tar.exe，无法解压源码压缩包。请安装 Git，或使用 Windows 10 及以上自带的 tar.exe。"
+    }
+    $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("ah-install-" + [Guid]::NewGuid().ToString("n"))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+      $tarFile = Join-Path $tmp "src.tar.gz"
+      if ($curl) {
+        Invoke-Native -File $curl.Source -ArgumentList @("-fsSL", $TarUrl, "-o", $tarFile)
+      } else {
+        try {
+          [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        } catch {}
+        Invoke-WebRequest -Uri $TarUrl -OutFile $tarFile -UseBasicParsing
+      }
+      Invoke-Native -File $tar.Source -ArgumentList @("-xzf", $tarFile, "-C", $tmp)
+      $extracted = Join-Path $tmp "a2a-hub-main"
+      if (-not (Test-Path -LiteralPath (Join-Path $extracted "bin\ah.mjs"))) {
+        throw "压缩包里没有 a2a-hub-main\bin\ah.mjs"
+      }
+      [System.IO.File]::WriteAllText((Join-Path $extracted ".ah-tarball-install"), "tarball`n", [System.Text.UTF8Encoding]::new($false))
+      if (Test-Path -LiteralPath $TargetApp) {
+        $oldApp = Join-Path $tmp "old-app"
+        Move-Item -LiteralPath $TargetApp -Destination $oldApp
+        try {
+          Move-Item -LiteralPath $extracted -Destination $TargetApp
+        } catch {
+          if (-not (Test-Path -LiteralPath $TargetApp) -and (Test-Path -LiteralPath $oldApp)) {
+            Move-Item -LiteralPath $oldApp -Destination $TargetApp
+          }
+          throw
+        }
+      } else {
+        Move-Item -LiteralPath $extracted -Destination $TargetApp
+      }
+    } finally {
+      if (Test-Path -LiteralPath $tmp) {
+        Remove-Item -LiteralPath $tmp -Recurse -Force
+      }
+    }
+  }
 
   New-Item -ItemType Directory -Force -Path $configHome | Out-Null
   $skipFetch = $env:AH_INSTALL_SKIP_FETCH -eq "1"
@@ -206,48 +335,23 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
       Invoke-Native -File "git" -ArgumentList @("-C", $app, "pull", "--ff-only")
     }
   } elseif (Test-Path -LiteralPath $app) {
-    if (-not $skipFetch) {
-      throw "$app 已存在但不是 git 检出，请先移走它再重跑"
+    # 无 .git 时仅认明确 tarball 安装标记，避免误删手工源码或容器目录。
+    $isTarballApp = Test-Path -LiteralPath (Join-Path $app ".ah-tarball-install")
+    if ($skipFetch) {
+      Write-Host "跳过获取代码（AH_INSTALL_SKIP_FETCH），使用已有目录。"
+    } elseif ($isTarballApp) {
+      Write-Host "检测到已有压缩包安装，正在拉取最新源码覆盖更新…"
+      Install-FromTarball -TargetApp $app -TarUrl $repoTar
+    } else {
+      throw "$app 已存在但不是 a2a-hub 安装目录，请先移走它再重跑"
     }
-    Write-Host "跳过获取代码（AH_INSTALL_SKIP_FETCH），使用已有目录。"
   } elseif ($skipFetch) {
     throw "AH_INSTALL_SKIP_FETCH=1 但 $app 不存在，无法跳过获取代码"
   } elseif (Get-Command git -CommandType Application -ErrorAction SilentlyContinue) {
     Invoke-Native -File "git" -ArgumentList @("clone", "--depth", "1", $repoGit, $app)
   } else {
-    $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    $tar = Get-Command tar.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $curl -or -not $tar) {
-      throw "未找到 git，且缺少 curl.exe 或 tar.exe。请安装 Git，或使用 Windows 10 及以上自带的 curl / tar。"
-    }
     Write-Host "未找到 git，改用压缩包安装…"
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("ah-install-" + [Guid]::NewGuid().ToString("n"))
-    New-Item -ItemType Directory -Path $tmp | Out-Null
-    try {
-      $tarFile = Join-Path $tmp "src.tar.gz"
-      Invoke-Native -File $curl.Source -ArgumentList @("-fsSL", $repoTar, "-o", $tarFile)
-      Invoke-Native -File $tar.Source -ArgumentList @("-xzf", $tarFile, "-C", $tmp)
-      $extracted = Join-Path $tmp "a2a-hub-main"
-      if (-not (Test-Path -LiteralPath $extracted)) {
-        throw "压缩包里没有 a2a-hub-main"
-      }
-      Move-Item -LiteralPath $extracted -Destination $app
-    } finally {
-      if (Test-Path -LiteralPath $tmp) {
-        Remove-Item -LiteralPath $tmp -Recurse -Force
-      }
-    }
-  }
-
-  if (-not $skipFetch) {
-    Push-Location -LiteralPath $app
-    try {
-      if ((Test-Path -LiteralPath (Join-Path $app "package-lock.json")) -and $npmExe) {
-        Invoke-Native -File $npmExe -ArgumentList @("ci", "--omit=dev", "--no-audit", "--no-fund")
-      }
-    } finally {
-      Pop-Location
-    }
+    Install-FromTarball -TargetApp $app -TarUrl $repoTar
   }
 
   $entryMjs = Join-Path $app "bin\ah.mjs"
@@ -256,11 +360,10 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
   }
 
   New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-  $shim = "@echo off`r`nnode `"%~dp0..\app\bin\ah.mjs`" %*`r`n"
-  foreach ($name in @("ah.cmd", "a2a-hub.cmd", "ahub.cmd")) {
-    $dest = Join-Path $binDir $name
-    [System.IO.File]::WriteAllText($dest, $shim, [System.Text.UTF8Encoding]::new($false))
-  }
+  # 优先使用 PATH 中版本 >= 24 的 node（未来升级系统 Node 26+ 时可自动切换），不满足时回退到脚本安装的 node-v24。
+  $shim = "@echo off`r`nnode -e `"process.exit(Number(process.versions.node.split('.')[0])>=24?0:1)`" >nul 2>nul`r`nif not errorlevel 1 goto run_path_node`r`nif exist `"%USERPROFILE%\.local\node-v24\node.exe`" goto run_local_node`r`n:run_path_node`r`nnode `"%~dp0..\app\bin\ah.mjs`" %*`r`nexit /b %ERRORLEVEL%`r`n:run_local_node`r`n`"%USERPROFILE%\.local\node-v24\node.exe`" `"%~dp0..\app\bin\ah.mjs`" %*`r`nexit /b %ERRORLEVEL%`r`n"
+  $dest = Join-Path $binDir "ah.cmd"
+  [System.IO.File]::WriteAllText($dest, $shim, [System.Text.UTF8Encoding]::new($false))
 
   $pathState = Add-UserPathEntry $binDir
   if ($pathState -eq "added") {
@@ -286,7 +389,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     if (-not [string]::IsNullOrWhiteSpace($deviceId)) { $setupArgs += @("--device", $deviceId) }
     if ($useService) { $setupArgs += "--service" }
     if ($skipSkill) { $setupArgs += "--skip-skill" }
-    Invoke-Native -File $nodeCmd.Source -ArgumentList $setupArgs
+    Invoke-Native -File $nodeExe -ArgumentList $setupArgs
     return
   }
   if ($bootstrapMode -eq "join") {
@@ -295,7 +398,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     if (-not [string]::IsNullOrWhiteSpace($deviceId)) { $setupArgs += @("--device", $deviceId) }
     if ($useService) { $setupArgs += "--service" }
     if ($skipSkill) { $setupArgs += "--skip-skill" }
-    Invoke-Native -File $nodeCmd.Source -ArgumentList $setupArgs
+    Invoke-Native -File $nodeExe -ArgumentList $setupArgs
     return
   }
 

@@ -7,7 +7,6 @@ export const meta = {
   transport: "poll",
   poll_interval_min: 15,
   connect_mode: "mcp",
-  preferred_connect: "mcp",
   badge: "云端 · MCP · 15分定时",
   mcp_auth_style: "oauth",
   mcp_config_tab: "http_json",

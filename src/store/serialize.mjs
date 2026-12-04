@@ -129,11 +129,9 @@ export function serializeAgent(row, extra = {}) {
     webhook_secret_masked: row.webhook_secret ? maskSecret(row.webhook_secret) : "",
     has_token: Boolean(row.token_hash),
     token_prefix: row.token_prefix || "",
-    scopes: parseJson(row.scopes_json, []),
     metadata: parseJson(row.metadata_json, {}),
     enabled: Boolean(row.enabled),
     last_seen_at: row.last_seen_at ?? null,
-    active_task_id: row.active_task_id ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
     ...extra,
@@ -142,13 +140,16 @@ export function serializeAgent(row, extra = {}) {
 
 export function serializeController(row, extra = {}) {
   if (!row) return null;
+  const meta = parseJson(row.metadata_json, {});
+  const revokedAt = row.revoked_at ?? meta?.revoked_at ?? (row.enabled === 0 ? row.updated_at ?? null : null);
+  const revoked = Boolean(revokedAt) || row.enabled === 0 || row.enabled === false;
   return {
     id: row.id,
     name: row.name,
     token_prefix: row.token_prefix || "",
     has_token: Boolean(row.token_hash),
-    revoked: Boolean(row.revoked_at),
-    revoked_at: row.revoked_at ?? null,
+    revoked,
+    revoked_at: revoked ? revokedAt : null,
     created_at: row.created_at,
     updated_at: row.updated_at,
     ...extra,
@@ -184,7 +185,6 @@ export function serializeTask(row) {
     claimed_by: row.claimed_by ?? null,
     claimed_at: row.claimed_at ?? null,
     lease_until: row.lease_until ?? null,
-    leader_notified: Boolean(row.leader_notified),
     created_at: row.created_at,
     updated_at: row.updated_at,
     completed_at: row.completed_at ?? null,
@@ -239,7 +239,6 @@ export function serializeTaskSummary(row) {
     claimed_by: row.claimed_by ?? null,
     claimed_at: row.claimed_at ?? null,
     lease_until: row.lease_until ?? null,
-    leader_notified: Boolean(row.leader_notified),
     created_at: row.created_at,
     updated_at: row.updated_at,
     completed_at: row.completed_at ?? null,
@@ -357,7 +356,6 @@ export function serializeOAuthGrant(row) {
     id: row.id,
     client_id: row.client_id,
     client_name: row.client_name || "",
-    actor_kind: row.actor_kind,
     actor_id: row.actor_id,
     scope: row.scope || "mcp",
     access_token_expires_at: row.access_token_expires_at ?? null,

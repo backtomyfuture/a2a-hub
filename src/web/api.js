@@ -19,6 +19,12 @@ async function apiFetch(path, { method = "GET", body = null } = {}) {
   return data;
 }
 
+function withScheduleAgent(payload = {}, agentId = null) {
+  const id = agentId ? String(agentId).trim() : "";
+  if (!id || id === "__hub__" || payload?.agent_id !== undefined) return payload || {};
+  return { ...(payload || {}), agent_id: id };
+}
+
 export const api = {
   session: () => apiFetch("/api/v1/auth/session"),
   login: (token) => apiFetch("/api/v1/auth/login", { method: "POST", body: { token } }),
@@ -55,7 +61,6 @@ export const api = {
   testWebhook: (id) => apiFetch(`/api/v1/agents/${encodeURIComponent(id)}/webhook-test`, { method: "POST", body: {} }),
 
   dispatchTask: (payload) => apiFetch("/api/v1/tasks", { method: "POST", body: payload }),
-  getTask: (id) => apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}`),
   replyTask: (id, bodyText, attachments = []) =>
     apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}/reply`, {
       method: "POST",
@@ -129,20 +134,11 @@ export const api = {
   },
   deleteThread: (contextId) => apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}`, { method: "DELETE" }),
 
-  playbooks: () => apiFetch("/api/v1/playbooks"),
   createPlaybook: (payload) => apiFetch("/api/v1/playbooks", { method: "POST", body: payload }),
   updatePlaybook: (id, payload) => apiFetch(`/api/v1/playbooks/${encodeURIComponent(id)}`, { method: "PUT", body: payload }),
   deletePlaybook: (id) => apiFetch(`/api/v1/playbooks/${encodeURIComponent(id)}`, { method: "DELETE" }),
   resetPlaybook: (id) => apiFetch(`/api/v1/playbooks/${encodeURIComponent(id)}/reset`, { method: "POST", body: {} }),
 
-  listWorkflows: (params = {}) => {
-    const qs = new URLSearchParams();
-    for (const [k, v] of Object.entries(params)) {
-      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
-    }
-    const q = qs.toString();
-    return apiFetch(`/api/v1/workflows/runs${q ? `?${q}` : ""}`);
-  },
   getWorkflow: (runId) => apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}`),
   startWorkflow: (payload) => apiFetch("/api/v1/workflows/runs", { method: "POST", body: payload }),
   confirmWorkflow: (runId, note = "") =>
@@ -165,44 +161,33 @@ export const api = {
   relayTask: (taskId, payload) =>
     apiFetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/relay`, { method: "POST", body: payload }),
 
-  createHubSchedule: (payload) =>
+  // 统一使用单一 /api/v1/schedules 资源族，不再暴露重复双轨封装。
+  createSchedule: (payload) =>
     apiFetch("/api/v1/schedules", { method: "POST", body: payload }),
-  upsertHubSchedule: (scheduleId, payload) =>
-    apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}`, { method: "PUT", body: payload }),
-  triggerHubSchedule: (scheduleId, payload = {}) =>
-    apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}/trigger`, { method: "POST", body: payload }),
-  ackHubSchedule: (scheduleId) =>
-    apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}/ack`, { method: "POST", body: {} }),
-  deleteHubSchedule: (scheduleId) =>
-    apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}`, { method: "DELETE" }),
-
-  upsertSchedule: (agentId, scheduleId, payload) =>
-    apiFetch(`/api/v1/agents/${encodeURIComponent(agentId)}/schedules/${encodeURIComponent(scheduleId)}`, {
+  upsertSchedule: (scheduleId, payload = {}, agentId = null) =>
+    apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}`, {
       method: "PUT",
-      body: payload,
+      body: withScheduleAgent(payload, agentId),
     }),
-  triggerSchedule: (agentId, scheduleId, payload = {}) =>
-    apiFetch(`/api/v1/agents/${encodeURIComponent(agentId)}/schedules/${encodeURIComponent(scheduleId)}/trigger`, {
+  triggerSchedule: (scheduleId, payload = {}, agentId = null) =>
+    apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}/trigger`, {
       method: "POST",
-      body: payload,
+      body: withScheduleAgent(payload, agentId),
     }),
-  ackSchedule: (agentId, scheduleId) =>
-    apiFetch(`/api/v1/agents/${encodeURIComponent(agentId)}/schedules/${encodeURIComponent(scheduleId)}/ack`, {
+  ackSchedule: (scheduleId, agentId = null) =>
+    apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}/ack`, {
       method: "POST",
-      body: {},
+      body: withScheduleAgent({}, agentId),
     }),
-  deleteSchedule: (agentId, scheduleId) =>
-    apiFetch(`/api/v1/agents/${encodeURIComponent(agentId)}/schedules/${encodeURIComponent(scheduleId)}`, {
-      method: "DELETE",
-    }),
+  deleteSchedule: (scheduleId, agentId = null) =>
+    apiFetch(
+      `/api/v1/schedules/${encodeURIComponent(scheduleId)}${agentId && agentId !== "__hub__" ? `?agent_id=${encodeURIComponent(agentId)}` : ""}`,
+      { method: "DELETE" }
+    ),
 
   getSettings: () => apiFetch("/api/v1/admin/settings"),
   listControllers: () => apiFetch("/api/v1/admin/controllers"),
-  createController: (payload) => apiFetch("/api/v1/admin/controllers", { method: "POST", body: payload }),
-  rotateController: (id) => apiFetch(`/api/v1/admin/controllers/${encodeURIComponent(id)}/rotate`, { method: "POST", body: {} }),
   revokeController: (id) => apiFetch(`/api/v1/admin/controllers/${encodeURIComponent(id)}/revoke`, { method: "POST", body: {} }),
-  convertLeaderToController: (id) =>
-    apiFetch(`/api/v1/admin/agents/${encodeURIComponent(id)}/convert-to-controller`, { method: "POST", body: {} }),
   saveSettings: (payload) => apiFetch("/api/v1/admin/settings", { method: "POST", body: payload }),
   testNotifier: () => apiFetch("/api/v1/admin/notifier-test", { method: "POST", body: {} }),
 };

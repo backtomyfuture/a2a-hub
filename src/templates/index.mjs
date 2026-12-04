@@ -22,7 +22,6 @@ import * as xiaodou from "./platforms/xiaodou.mjs";
 import {
   buildAgentMcpOnboarding as buildMcpOnboardingBase,
   buildAgentMcpPrompt as buildMcpPromptBase,
-  buildControllerMcpOnboarding,
   buildDeviceJoinCommands,
   buildGenericLongpollPrompt,
   buildGenericWebhookPrompt,
@@ -56,12 +55,6 @@ const PLATFORM_BUILDERS = new Map(
 const PLATFORM_MCP_BUILDERS = new Map(
   PLATFORM_MODULES.filter((m) => typeof m.buildMcpPrompt === "function").map((m) => [m.meta.id, m.buildMcpPrompt])
 );
-
-const LEGACY_HTTP_TEMPLATE_ALIASES = new Set([
-  "generic-poll",
-  "generic-longpoll",
-  "generic-webhook",
-]);
 
 const RETIRED_TEMPLATE_IDS = new Set([
   "coze",
@@ -116,10 +109,10 @@ export function loadAgentTemplates(configDir) {
           const builtin = defaultMap.get(t.id);
           if (!builtin) {
             const customMode = resolveTemplateConnectMode(t);
+            const { preferred_connect: _legacyConnect, ...restCustom } = t;
             return {
-              ...t,
+              ...restCustom,
               connect_mode: customMode,
-              preferred_connect: customMode,
             };
           }
           const hasCustomPrompt = Boolean(String(t.prompt || "").trim());
@@ -129,14 +122,13 @@ export function loadAgentTemplates(configDir) {
             const overrideMode = resolveTemplateConnectMode({
               connect_mode:
                 t.connect_mode ||
-                (hasCustomPrompt ? t.preferred_connect || builtin.connect_mode : builtin.connect_mode) ||
-                builtin.preferred_connect,
+                (hasCustomPrompt ? t.preferred_connect || builtin.connect_mode : builtin.connect_mode),
             });
+            const { preferred_connect: _legacyConnect, ...restOverride } = t;
             return {
               ...builtin,
-              ...t,
+              ...restOverride,
               connect_mode: overrideMode,
-              preferred_connect: overrideMode,
             };
           }
           const merged = { ...builtin };
@@ -162,16 +154,13 @@ export function findTemplate(configDir, platformId) {
   }
   const exact = list.find((t) => t.id === raw);
   if (exact) return exact;
-  // 历史 generic-poll/longpoll/webhook 与退役/未知老平台 ID 安全回落到 generic-http，避免存量 HTTP Agent 被静默翻成 MCP。
-  if (LEGACY_HTTP_TEMPLATE_ALIASES.has(raw) || RETIRED_TEMPLATE_IDS.has(raw) || raw) {
-    return (
-      list.find((t) => t.id === "generic-http") ||
-      DEFAULT_AGENT_TEMPLATES.find((t) => t.id === "generic-http") ||
-      list.find((t) => t.id === "generic") ||
-      DEFAULT_AGENT_TEMPLATES[0]
-    );
-  }
-  return list.find((t) => t.id === "generic") || DEFAULT_AGENT_TEMPLATES[0];
+  // 历史与未知老平台 ID 安全回落到 generic-http，避免存量 HTTP Agent 被静默翻成 MCP。
+  return (
+    list.find((t) => t.id === "generic-http") ||
+    DEFAULT_AGENT_TEMPLATES.find((t) => t.id === "generic-http") ||
+    list.find((t) => t.id === "generic") ||
+    DEFAULT_AGENT_TEMPLATES[0]
+  );
 }
 
 export function buildAgentMcpPrompt({ agent, template }) {
@@ -259,7 +248,4 @@ export function buildAgentOnboardingPrompt({ hubUrl, agent, token, template, mod
   });
 }
 
-export { buildControllerMcpOnboarding, buildDeviceJoinCommands };
-export function buildDeviceJoinCommand(opts) {
-  return buildDeviceJoinCommands(opts).unix;
-}
+export { buildDeviceJoinCommands };

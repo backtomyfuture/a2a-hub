@@ -1,6 +1,7 @@
 import { api } from "../api.js";
 import { resetAddModalState } from "../components/add-modal.js";
 import { resetDispatchModalState } from "../components/dispatch-modal.js";
+import { bindTaskActionEvents, renderTaskAuthControls, renderTaskReplyForm } from "../components/task-actions.js";
 import { bindWorkflowActionEvents, renderWorkflowActionControls } from "../components/workflow-actions.js";
 import { agentAvatar, agentStatusOf, deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
 import { renderMarkdown, stripMarkdown } from "../markdown.js";
@@ -24,6 +25,8 @@ import {
   workflowStatusLabel,
   workflowStatusTone,
 } from "../utils.js";
+
+const homeReplyPendingFiles = new Map();
 
 function renderFirstReceiptGuide({ hasConnectedPeer }) {
   const step1Class = hasConnectedPeer ? "is-done" : "is-current";
@@ -174,19 +177,13 @@ function renderActionCard(task, agentMap) {
       ${renderAttachmentsBar(task.attachments || [])}
       ${
         isAuth
-          ? `<div class="stack-sm">
-              <div class="action-reply-row">
-                <input type="text" placeholder="可选备注说明..." data-auth-note="${escapeHtml(task.id)}" />
-                <button type="button" class="btn btn-sm btn-danger" data-decide-deny="${escapeHtml(task.id)}">${uiIcon("x", 12)} 拒绝</button>
-                <button type="button" class="btn btn-sm btn-primary" data-decide-approve="${escapeHtml(task.id)}" title="将使用你的专属密钥签名确认放行">${uiIcon("shield", 12)} 批准执行</button>
-              </div>
-              <div class="muted" style="font-size:11px">安全提示：点击「批准执行」会使用你的专属密钥签名确认，仅你本人可操作。</div>
-            </div>`
-          : `<form class="action-reply-row" data-reply-form="${escapeHtml(task.id)}">
-              <input type="text" name="reply" placeholder="输入补充说明并恢复执行..." required />
-              <button type="button" class="btn btn-sm btn-danger" data-cancel-task="${escapeHtml(task.id)}">${uiIcon("x", 12)} 取消</button>
-              <button type="submit" class="btn btn-sm btn-primary">${uiIcon("send", 12)} 发送回复</button>
-            </form>`
+          ? renderTaskAuthControls(task, { compact: true })
+          : renderTaskReplyForm(task, {
+              filesMap: homeReplyPendingFiles,
+              showCancel: true,
+              placeholder: "输入补充说明并恢复执行...",
+              submitHtml: `${uiIcon("send", 12)} 发送回复`,
+            })
       }
     </div>
   `;
@@ -738,53 +735,14 @@ function bindHomeEvents(container, refreshFn) {
   });
 
   bindWorkflowActionEvents(container, { prefix: "wf", reloadFn: refreshFn, cancelSource: "在首页概览" });
-
-  container.querySelectorAll("[data-cancel-task]").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      const id = btn.getAttribute("data-cancel-task");
-      if (btn.closest(".action-card") && !confirm("确认取消这个等待回复的任务吗？")) return;
-      try {
-        await api.cancelTask(id, "控制台概览取消任务");
-        showToast("任务已取消");
-        await refreshFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-retry-task]").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      const id = btn.getAttribute("data-retry-task");
-      try {
-        const res = await api.retryTask(id);
-        const dropped = Number(res?.dropped_attachments || 0);
-        showToast(
-          dropped > 0
-            ? `已重新发起任务（原任务有 ${dropped} 个临时附件已过期未携带）`
-            : "已重新发起任务"
-        );
-        await refreshFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-resolve-task]").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      const id = btn.getAttribute("data-resolve-task");
-      try {
-        await api.resolveTask(id);
-        showToast("已标为已知晓");
-        await refreshFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
+  bindTaskActionEvents(container, {
+    reloadFn: refreshFn,
+    filesMap: homeReplyPendingFiles,
+    cancelMessage: "控制台概览取消任务",
+    confirmActionCardCancel: true,
+    denyDefaultNote: "拒绝执行",
+    replyToast: "回复已发送，任务继续执行",
+    resolveToast: "已标为已知晓",
   });
 
   container.querySelector("#home-resolve-all-failed")?.addEventListener("click", async (e) => {
@@ -799,49 +757,6 @@ function bindHomeEvents(container, refreshFn) {
     } catch (err) {
       showToast(err.message, true);
     }
-  });
-
-  container.querySelectorAll("[data-decide-approve]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.getAttribute("data-decide-approve");
-      const note = container.querySelector(`[data-auth-note="${CSS.escape(id)}"]`)?.value || "";
-      try {
-        await api.decideApproval(id, "approve", note);
-        showToast("已签名批准执行");
-        await refreshFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-decide-deny]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.getAttribute("data-decide-deny");
-      const note = container.querySelector(`[data-auth-note="${CSS.escape(id)}"]`)?.value || "拒绝执行";
-      try {
-        await api.decideApproval(id, "deny", note);
-        showToast("已拒绝该任务");
-        await refreshFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-reply-form]").forEach((form) => {
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const id = form.getAttribute("data-reply-form");
-      const text = new FormData(form).get("reply");
-      try {
-        await api.replyTask(id, String(text || "").trim());
-        showToast("回复已发送，任务继续执行");
-        await refreshFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
   });
 
   bindMarkdownCopy(container);

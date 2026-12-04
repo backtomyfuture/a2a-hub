@@ -1,9 +1,8 @@
 // MCP OAuth 2.1 + PKCE 发现端点与授权/令牌/撤销路由（零外部依赖、零 JS 同意页）。
 // 安全红线：
-// 1. open 免密模式下所有 /.well-known/oauth-* 与 /oauth/* 统一返回 404。
-// 2. /oauth/authorize 绝不开放 CORS，强制零 JS CSP、X-Frame-Options: DENY 与一次性 CSRF 校验。
-// 3. client_id 或 redirect_uri 非法时绝不 302 重定向，直接返回 400 HTML 错误页。
-// 4. 绝不允许将 OAuth 授权绑定到 owner 或 device-worker。
+// 1. /oauth/authorize 绝不开放 CORS，强制零 JS CSP、X-Frame-Options: DENY 与一次性 CSRF 校验。
+// 2. client_id 或 redirect_uri 非法时绝不 302 重定向，直接返回 400 HTML 错误页。
+// 3. 绝不允许将 OAuth 授权绑定到 owner 或 device-worker。
 
 import {
   isLoopbackRemoteAddress,
@@ -385,15 +384,10 @@ export async function handleOAuthRoutes(ctx) {
     oauthService,
     getHubUrl,
     curOwnerToken,
-    approvalPrivateKey,
+    serverSecret,
   } = ctx;
 
   if (!isOAuthPath(pathname)) return false;
-
-  // open 免密模式下关闭全部 OAuth 发现与授权端点，客户端直接免鉴权连 /api/v1/mcp。
-  if (!curOwnerToken) {
-    return sendError(res, 404, "免密模式下未启用 OAuth", "oauth_disabled");
-  }
 
   // ---- 1. RFC 9728 受保护资源元数据 ----
   if (
@@ -529,7 +523,7 @@ export async function handleOAuthRoutes(ctx) {
     const sessionActor = resolveRequestActor(req, {
       ownerToken: curOwnerToken,
       store,
-      approvalPrivateKey,
+      serverSecret,
     });
     const isOwnerLoggedIn = Boolean(sessionActor.authenticated && sessionActor.kind === "owner");
 
@@ -617,7 +611,7 @@ export async function handleOAuthRoutes(ctx) {
       }
 
       oauthService.clearOwnerAuthFailures(clientIp);
-      const cookieVal = createSessionCookieValue(curOwnerToken, approvalPrivateKey);
+      const cookieVal = createSessionCookieValue(curOwnerToken, serverSecret);
       sessionSetCookie = buildSetSessionCookieHeader(req, cookieVal);
     }
 
@@ -656,8 +650,8 @@ export async function handleOAuthRoutes(ctx) {
       if (!ag) {
         return sendHtmlError(res, 400, "Agent 不存在", "所选 Agent 未在 Hub 注册。");
       }
-      if (ag.kind === "device-worker") {
-        return sendHtmlError(res, 403, "禁止绑定的身份类型", "本机 CLI 执行器（device-worker）不可直接作为 OAuth 客户端身份。");
+      if (ag.kind === "device-worker" || ag.kind === "controller") {
+        return sendHtmlError(res, 403, "禁止绑定的身份类型", "本机 CLI 执行器或控制端不可直接作为独立 Agent 绑定。");
       }
       targetKind = "agent";
       targetId = ag.id;

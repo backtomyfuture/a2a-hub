@@ -5,6 +5,7 @@
 
 import { randomId } from "../store/db.mjs";
 import { clampTimeoutSec, controlKeysIn, sanitizeSlug } from "./config.mjs";
+import { makeHttpError } from "./errors.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 import {
@@ -57,13 +58,6 @@ const TERMINAL_FAIL_STATES = new Set(["failed", "rejected", "canceled"]);
 const TERMINAL_ALL_STATES = new Set(["completed", "failed", "rejected", "canceled"]);
 const ACTIVE_STATES = new Set(["submitted", "working", "input-required", "auth-required"]);
 
-function makeScheduleError(message, statusCode = 400, code = "bad_request") {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  err.code = code;
-  return err;
-}
-
 // 未显式指定 grace_sec 时，按预期周期的 50% 动态计算宽限期（下限 30 秒，上限 2 小时 = 7200 秒），
 // 配合 last_duration_ms 补偿后既兼容重型长耗时任务，又保证日更任务当天漏跑能及时告警。
 export function defaultGraceSecForInterval(intervalMin) {
@@ -78,7 +72,7 @@ export function defaultGraceSecForInterval(intervalMin) {
 export function normalizeOutcome(body = {}) {
   const raw = String(body.outcome || "").trim().toLowerCase();
   if (raw && !["completed", "failed", "noop"].includes(raw)) {
-    throw makeScheduleError(`无效的 outcome "${body.outcome}"（仅支持 completed、failed、noop）`, 400, "invalid_outcome");
+    throw makeHttpError(`无效的 outcome "${body.outcome}"（仅支持 completed、failed、noop）`, 400, "invalid_outcome");
   }
   if (raw === "failed" || Boolean(String(body.error || "").trim())) return "failed";
   if (raw === "noop" || body.noop === true) return "noop";
@@ -656,7 +650,7 @@ export class ScheduleService {
   }
 
   _edgeSelfManagedError() {
-    return makeScheduleError(
+    return makeHttpError(
       "外部自管定时仅能由对应 Agent 自行维护上报，中台与总管不可直接修改；如需调整，请派发任务给对应 Agent 让它自行修改并重新上报",
       403,
       "edge_self_managed"
@@ -671,12 +665,12 @@ export class ScheduleService {
     if (this._isAgentLeader(actor)) {
       throw this._edgeSelfManagedError();
     }
-    throw makeScheduleError("无权修改其他 Agent 的外部自管定时条目，如需调整请派发任务由对方自行修改", 403, "forbidden");
+    throw makeHttpError("无权修改其他 Agent 的外部自管定时条目，如需调整请派发任务由对方自行修改", 403, "forbidden");
   }
 
   _assertHubActor(actor, message = "仅机主或总管 Agent (Leader) 可操作中台派发 (driver=hub) 的定时任务") {
     if (!this._isOwner(actor) && !this._isLeader(actor)) {
-      throw makeScheduleError(message, 403, "owner_or_leader_required");
+      throw makeHttpError(message, 403, "owner_or_leader_required");
     }
   }
 
@@ -700,11 +694,11 @@ export class ScheduleService {
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
     if (obj.params !== undefined && obj.params !== null) {
       if (typeof obj.params !== "object" || Array.isArray(obj.params)) {
-        throw makeScheduleError("task_template.params 必须是对象", 400, "invalid_params");
+        throw makeHttpError("task_template.params 必须是对象", 400, "invalid_params");
       }
       const forbidden = controlKeysIn(obj.params);
       if (forbidden.length) {
-        throw makeScheduleError(`定时任务参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
+        throw makeHttpError(`定时任务参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
       }
     }
     // 仅受控放行模板顶层标量 timeout_sec，其余位置（含 steps 与 params）受 EXEC_CONTROL_KEYS 严格拦截。
@@ -712,15 +706,15 @@ export class ScheduleService {
     if (topTimeoutSec !== undefined && topTimeoutSec !== null && topTimeoutSec !== "") {
       const n = typeof topTimeoutSec === "object" ? NaN : Number(topTimeoutSec);
       if (!Number.isFinite(n) || n <= 0) {
-        throw makeScheduleError("定时任务模板的 timeout_sec 必须是大于 0 的数字", 400, "invalid_timeout_sec");
+        throw makeHttpError("定时任务模板的 timeout_sec 必须是大于 0 的数字", 400, "invalid_timeout_sec");
       }
     }
     const forbiddenTop = controlKeysIn(rest);
     if (forbiddenTop.length) {
-      throw makeScheduleError(`定时任务模板严禁包含执行控制字段: ${forbiddenTop.join(", ")}`, 400, "exec_control_key_forbidden");
+      throw makeHttpError(`定时任务模板严禁包含执行控制字段: ${forbiddenTop.join(", ")}`, 400, "exec_control_key_forbidden");
     }
     if (obj.model !== undefined && obj.model !== null && !isValidModelInput(obj.model)) {
-      throw makeScheduleError(`非法模型参数: ${String(obj.model).slice(0, 40)}`, 400, "invalid_model");
+      throw makeHttpError(`非法模型参数: ${String(obj.model).slice(0, 40)}`, 400, "invalid_model");
     }
     if (obj.thinking_level !== undefined) {
       normalizeThinkingLevel(obj.thinking_level, { strict: true });
@@ -740,7 +734,7 @@ export class ScheduleService {
 
     // 安全红线：普通 Worker 与 Device 无权创建或修改任何 driver='hub' 定时，防止提示注入高频刷单。
     if (!isOwner && !isLeader && isHubTarget) {
-      throw makeScheduleError("仅机主或总管 Agent (Leader) 可创建或修改中台派发 (driver=hub) 的定时任务", 403, "owner_or_leader_required");
+      throw makeHttpError("仅机主或总管 Agent (Leader) 可创建或修改中台派发 (driver=hub) 的定时任务", 403, "owner_or_leader_required");
     }
 
     // Edge 自管铁律（白名单默认拒绝）：仅允许 owner 或本人 agent/controller 写入自身 Edge 条目，严禁将 Edge 改为 Hub，
@@ -755,7 +749,7 @@ export class ScheduleService {
       if (targetDriver !== "hub") {
         this._assertEdgeWriteAllowed(agentId, actor);
       } else if (existing?.driver === "edge") {
-        throw makeScheduleError("外部自管定时不可直接转为中台派发定时", 403, this._isAgentLeader(actor) ? "edge_self_managed" : "forbidden");
+        throw makeHttpError("外部自管定时不可直接转为中台派发定时", 403, this._isAgentLeader(actor) ? "edge_self_managed" : "forbidden");
       }
     }
 
@@ -770,12 +764,12 @@ export class ScheduleService {
 
   _normalizeAndValidateHubTemplate(tpl, agentId) {
     if (!tpl || typeof tpl !== "object" || Array.isArray(tpl)) {
-      throw makeScheduleError("中台定时任务模板 (task_template) 必须是对象", 400, "invalid_template");
+      throw makeHttpError("中台定时任务模板 (task_template) 必须是对象", 400, "invalid_template");
     }
 
     for (const k of Object.keys(tpl)) {
       if (DEPRECATED_HUB_TEMPLATE_KEYS.has(k) && tpl[k] !== undefined) {
-        throw makeScheduleError(
+        throw makeHttpError(
           k === "mode" ? "中台定时已统一为分步协作流，不再支持 mode 字段" : `中台定时已废除字段 ${k}，请直接使用 steps 配置步骤`,
           400,
           k === "mode" ? "invalid_mode" : "deprecated_template_field"
@@ -786,7 +780,7 @@ export class ScheduleService {
     const assertOptionalString = (val, fieldLabel, code = "invalid_template") => {
       if (val === undefined || val === null) return "";
       if (typeof val !== "string") {
-        throw makeScheduleError(`${fieldLabel} 必须是字符串`, 400, code);
+        throw makeHttpError(`${fieldLabel} 必须是字符串`, 400, code);
       }
       return val.trim();
     };
@@ -798,47 +792,50 @@ export class ScheduleService {
     const safeParams = tpl.params && typeof tpl.params === "object" ? { ...tpl.params } : null;
 
     const checkAgentsExist = (ids, label = "目标 Agent") => {
-      const missing = ids.filter((id) => !this.store.getAgent(id));
+      const missing = ids.filter((id) => {
+        const ag = this.store.getAgent(id);
+        return !ag || ag.kind === "controller";
+      });
       if (missing.length) {
-        throw makeScheduleError(`${label}不存在: ${missing.join(", ")}`, 400, "invalid_target");
+        throw makeHttpError(`${label}不存在: ${missing.join(", ")}`, 400, "invalid_target");
       }
     };
 
     let preSteps = [];
     if (tpl.steps !== undefined) {
-      if (!Array.isArray(tpl.steps)) throw makeScheduleError("steps 必须是数组", 400, "invalid_steps");
-      if (tpl.steps.length === 0) throw makeScheduleError("执行步骤不能为空，请至少保留 1 步", 400, "missing_steps");
+      if (!Array.isArray(tpl.steps)) throw makeHttpError("steps 必须是数组", 400, "invalid_steps");
+      if (tpl.steps.length === 0) throw makeHttpError("执行步骤不能为空，请至少保留 1 步", 400, "missing_steps");
       if (tpl.steps.length > MAX_HUB_SCHEDULE_STEPS) {
-        throw makeScheduleError(`中台定时最多支持 ${MAX_HUB_SCHEDULE_STEPS} 个自定义执行步骤`, 400, "too_many_steps");
+        throw makeHttpError(`中台定时最多支持 ${MAX_HUB_SCHEDULE_STEPS} 个自定义执行步骤`, 400, "too_many_steps");
       }
       const rawLen = tpl.steps.length;
       preSteps = tpl.steps.map((raw, idx) => {
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-          throw makeScheduleError(`第 ${idx + 1} 步配置无效`, 400, "invalid_step");
+          throw makeHttpError(`第 ${idx + 1} 步配置无效`, 400, "invalid_step");
         }
         const nestedForbidden = controlKeysIn(raw);
         if (nestedForbidden.length) {
-          throw makeScheduleError(`第 ${idx + 1} 步严禁包含执行控制字段: ${nestedForbidden.join(", ")}`, 400, "exec_control_key_forbidden");
+          throw makeHttpError(`第 ${idx + 1} 步严禁包含执行控制字段: ${nestedForbidden.join(", ")}`, 400, "exec_control_key_forbidden");
         }
         for (const k of Object.keys(raw)) {
           if (!HUB_STEP_ALLOWED_KEYS.has(k)) {
-            throw makeScheduleError(`第 ${idx + 1} 步包含不支持的字段: ${k}`, 400, "invalid_step_field");
+            throw makeHttpError(`第 ${idx + 1} 步包含不支持的字段: ${k}`, 400, "invalid_step_field");
           }
         }
         if (raw.agents !== undefined && !Array.isArray(raw.agents) && typeof raw.agents !== "string") {
-          throw makeScheduleError(`第 ${idx + 1} 步的 agents 必须是 Agent ID 数组`, 400, "invalid_step_agents");
+          throw makeHttpError(`第 ${idx + 1} 步的 agents 必须是 Agent ID 数组`, 400, "invalid_step_agents");
         }
         const rawAgents = Array.isArray(raw.agents) ? raw.agents : typeof raw.agents === "string" ? [raw.agents] : [];
         const dedupAgents = [...new Set(rawAgents.map((a) => String(a || "").trim()).filter(Boolean))];
         if (!dedupAgents.length) {
-          throw makeScheduleError(`第 ${idx + 1} 步至少需要指定 1 位执行 Agent`, 400, "missing_step_agents");
+          throw makeHttpError(`第 ${idx + 1} 步至少需要指定 1 位执行 Agent`, 400, "missing_step_agents");
         }
         checkAgentsExist(dedupAgents, `第 ${idx + 1} 步目标 Agent`);
         const defaultName = rawLen === 1 ? (dedupAgents.length > 1 ? "多方并行执行" : "执行任务") : `第 ${idx + 1} 步`;
         const stepName = assertOptionalString(raw.name, `第 ${idx + 1} 步名称`, "invalid_step") || defaultName;
         const stepInstr = assertOptionalString(raw.instruction, `第 ${idx + 1} 步指令`, "invalid_step");
         if (raw.gate !== undefined && typeof raw.gate !== "boolean") {
-          throw makeScheduleError(`第 ${idx + 1} 步的 gate 必须是布尔值`, 400, "invalid_step");
+          throw makeHttpError(`第 ${idx + 1} 步的 gate 必须是布尔值`, 400, "invalid_step");
         }
         return {
           name: stepName,
@@ -855,7 +852,7 @@ export class ScheduleService {
           : (agentId && agentId !== HUB_SCHEDULE_OWNER ? [agentId] : []);
       const toList = [...new Set(rawTo.map((x) => String(x || "").trim()).filter(Boolean))];
       if (!toList.length) {
-        throw makeScheduleError("请至少选择 1 位执行 Agent 或配置 1 个执行步骤", 400, "missing_target");
+        throw makeHttpError("请至少选择 1 位执行 Agent 或配置 1 个执行步骤", 400, "missing_target");
       }
       checkAgentsExist(toList);
       preSteps = [{ name: toList.length > 1 ? "多方并行执行" : "执行任务", agents: toList, instruction: "" }];
@@ -902,15 +899,14 @@ export class ScheduleService {
     const isVirtualHub = agentId === HUB_SCHEDULE_OWNER;
     if (isVirtualHub) {
       if (body.driver !== undefined && body.driver !== "hub") {
-        throw makeScheduleError("中台定时任务仅支持 driver=hub", 400, "invalid_driver");
+        throw makeHttpError("中台定时任务仅支持 driver=hub", 400, "invalid_driver");
       }
     } else {
       const agent = this.store.getAgent(agentId);
-      const controller = !agent && typeof this.store.getController === "function"
-        ? this.store.getController(agentId)
-        : null;
-      if (!agent && !(controller && !controller.revoked) && !(existing && existing.driver === "hub")) {
-        throw makeScheduleError(`Agent 不存在: ${agentId}`, 404, "not_found");
+      const isController = agent?.kind === "controller";
+      const controllerActive = isController && agent.enabled && !agent.metadata?.revoked_at;
+      if ((!agent || (isController && !controllerActive)) && !(existing && existing.driver === "hub")) {
+        throw makeHttpError(`Agent 不存在: ${agentId}`, 404, "not_found");
       }
     }
     this._validateScheduleSecurity(body, existing, actor, agentId);
@@ -946,7 +942,7 @@ export class ScheduleService {
     }
 
     if (driver === "hub" && !parsedCron && !explicitIntervalProvided && !existing) {
-      throw makeScheduleError("中台定时任务请填写有效的 5 段 Cron 表达式或周期（every / interval_min）", 400, "missing_schedule_time");
+      throw makeHttpError("中台定时任务请填写有效的 5 段 Cron 表达式或周期（every / interval_min）", 400, "missing_schedule_time");
     }
 
     const enabled = body.enabled !== undefined ? Boolean(body.enabled) : (existing ? existing.enabled : true);
@@ -972,7 +968,7 @@ export class ScheduleService {
           )
         : intervalMin;
       if (effectiveMinInterval < LEADER_MIN_INTERVAL_MIN) {
-        throw makeScheduleError(
+        throw makeHttpError(
           "为防高频误触发耗尽额度，总管 Agent 仅可设置周期不少于 30 分钟的中台定时；更高频定时请由机主在控制台设置",
           400,
           "leader_interval_too_short"
@@ -1222,7 +1218,7 @@ export class ScheduleService {
     const existing = this._findHubSchedule(scheduleId);
     if (!existing) {
       if (this._findEdgeSchedule(scheduleId)) throw this._edgeSelfManagedError();
-      throw makeScheduleError(`中台定时条目不存在: ${scheduleId}`, 404, "not_found");
+      throw makeHttpError(`中台定时条目不存在: ${scheduleId}`, 404, "not_found");
     }
     return this.triggerNow(existing.agent_id, existing.id, opts);
   }
@@ -1232,7 +1228,7 @@ export class ScheduleService {
     const existing = this._findHubSchedule(scheduleId);
     if (!existing) {
       if (this._findEdgeSchedule(scheduleId)) throw this._edgeSelfManagedError();
-      throw makeScheduleError(`中台定时条目不存在: ${scheduleId}`, 404, "not_found");
+      throw makeHttpError(`中台定时条目不存在: ${scheduleId}`, 404, "not_found");
     }
     return this.acknowledge(existing.agent_id, existing.id, opts);
   }
@@ -1262,9 +1258,9 @@ export class ScheduleService {
   } = {}) {
     return this.store.transaction(() => {
       const sch = this.store.getSchedule(agentId, scheduleId);
-      if (!sch) throw makeScheduleError(`定时条目不存在: ${scheduleId}`, 404, "not_found");
+      if (!sch) throw makeHttpError(`定时条目不存在: ${scheduleId}`, 404, "not_found");
       if (sch.driver === "edge" && !sch.triggerable) {
-        throw makeScheduleError(`外部自管定时任务「${sch.name}」未开启反向触发能力`, 409, "not_triggerable");
+        throw makeHttpError(`外部自管定时任务「${sch.name}」未开启反向触发能力`, 409, "not_triggerable");
       }
 
       const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
@@ -1285,7 +1281,7 @@ export class ScheduleService {
 
       if (sch.driver === "hub") {
         if (!this.workflowService) {
-          throw makeScheduleError("WorkflowService 未就绪，无法触发中台定时协作流", 500, "no_workflow_service");
+          throw makeHttpError("WorkflowService 未就绪，无法触发中台定时协作流", 500, "no_workflow_service");
         }
         if (idempotencyKey) {
           const cached = this.store.getIdempotency(idemScope, idempotencyKey);
@@ -1296,7 +1292,7 @@ export class ScheduleService {
             ? this.store.hasActiveScheduleWorkflowRun(sch.id)
             : null;
         if (activeRun) {
-          throw makeScheduleError(
+          throw makeHttpError(
             `上轮协作流程 (${activeRun.id}) 仍在进行中，请等待完成或先终止后再触发`,
             409,
             "schedule_already_running"
@@ -1306,7 +1302,7 @@ export class ScheduleService {
           ? stepsOverride
           : this._resolveHubWorkflowSteps(sch).allSteps;
         if (!steps.length) {
-          throw makeScheduleError("请先为该中台定时任务配置至少 1 个执行步骤", 400, "missing_target");
+          throw makeHttpError("请先为该中台定时任务配置至少 1 个执行步骤", 400, "missing_target");
         }
         res = this.workflowService.startRun({
           fromNode,
@@ -1326,7 +1322,7 @@ export class ScheduleService {
         // 外部自管定时（driver=edge & triggerable=true）的反向手动触发直接派单给对应 Agent
         const targets = [String(agentId || "").trim()].filter(Boolean);
         if (!targets.length || targets[0] === HUB_SCHEDULE_OWNER) {
-          throw makeScheduleError("请先为该定时任务选择至少 1 位执行 Agent", 400, "missing_target");
+          throw makeHttpError("请先为该定时任务选择至少 1 位执行 Agent", 400, "missing_target");
         }
 
         res = this.taskService.dispatchTasks({
@@ -1398,17 +1394,16 @@ export class ScheduleService {
     return this.store.transaction(() => {
       this._assertEdgeWriteAllowed(agentId, actor);
       const agent = this.store.getAgent(agentId);
-      const controller = !agent && typeof this.store.getController === "function"
-        ? this.store.getController(agentId)
-        : null;
-      if (!agent && !(controller && !controller.revoked)) {
-        throw makeScheduleError(`Agent 不存在: ${agentId}`, 404, "not_found");
+      const isController = agent?.kind === "controller";
+      const controllerActive = isController && agent.enabled && !agent.metadata?.revoked_at;
+      if (!agent || (isController && !controllerActive)) {
+        throw makeHttpError(`Agent 不存在: ${agentId}`, 404, "not_found");
       }
-      if (agent) this.store.touchAgentSeen(agentId, now);
+      if (!isController) this.store.touchAgentSeen(agentId, now);
 
       let sch = this.store.getSchedule(agentId, scheduleId);
       if (sch && sch.driver === "hub") {
-        throw makeScheduleError("该定时条目由中台统一派发 (driver=hub)，不可作为外部自管条目上报", 409, "hub_schedule_managed_by_hub");
+        throw makeHttpError("该定时条目由中台统一派发 (driver=hub)，不可作为外部自管条目上报", 409, "hub_schedule_managed_by_hub");
       }
 
       if (idemKey) {
@@ -1742,7 +1737,7 @@ export class ScheduleService {
               dueAt,
               nextFutureAt,
               graceMs,
-              err: makeScheduleError("旧版定时格式已下线或缺少执行步骤，请在控制台重新编辑保存", 400, "legacy_template_rebuild_required"),
+              err: makeHttpError("旧版定时格式已下线或缺少执行步骤，请在控制台重新编辑保存", 400, "legacy_template_rebuild_required"),
               now,
               failedOut: failed,
             });
@@ -1864,7 +1859,7 @@ export class ScheduleService {
   acknowledge(agentId, scheduleId, { actor = null, now = Date.now() } = {}) {
     return this.store.transaction(() => {
       const sch = this.store.getSchedule(agentId, scheduleId);
-      if (!sch) throw makeScheduleError(`定时条目不存在: ${scheduleId}`, 404, "not_found");
+      if (!sch) throw makeHttpError(`定时条目不存在: ${scheduleId}`, 404, "not_found");
       if (actor && !this._isOwner(actor)) {
         if (sch.driver === "hub") {
           this._assertHubActor(actor, "仅机主或总管 Agent (Leader) 可消除中台定时告警");
@@ -1989,7 +1984,7 @@ export class ScheduleService {
       const isLeader = this._isLeader(actor);
       if (existing.driver === "hub") {
         if (!isOwner && !isLeader) {
-          throw makeScheduleError("仅机主或总管 Agent (Leader) 可删除中台派发 (driver=hub) 的定时任务", 403, "owner_or_leader_required");
+          throw makeHttpError("仅机主或总管 Agent (Leader) 可删除中台派发 (driver=hub) 的定时任务", 403, "owner_or_leader_required");
         }
       } else {
         this._assertEdgeWriteAllowed(agentId, actor);

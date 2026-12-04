@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// a2a-hub 统一 CLI 入口（ah / a2a-hub / ahub）。
+// a2a-hub 统一 CLI 入口（ah）。
 // 支持代理环境变量自动重拉起（Node >= 24 的 fetch 仅在进程启动时读取 NODE_USE_ENV_PROXY=1）。
 
 import fs from "node:fs";
@@ -19,6 +19,7 @@ import {
   mergeDiscoveredWorkers,
   probeCliModels,
   readLiveHubUrl,
+  resolveClientToken,
   resolveNoDeviceSetting,
   sanitizeSlug,
   saveWorkersJson,
@@ -29,9 +30,9 @@ import { acquireDaemonLock } from "../src/core/daemon-lock.mjs";
 import { DeviceDaemon } from "../src/client/device-daemon.mjs";
 import { AgentDaemon } from "../src/client/agent-daemon.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
-import { parseSimpleFlags, runInboxCommand, runPresentCommand, runScheduleCommand, uploadLocalAttachments } from "../src/client/inbox.mjs";
+import { runInboxCommand, runPresentCommand, runScheduleCommand, uploadLocalAttachments } from "../src/client/inbox.mjs";
+import { parseSimpleFlags } from "../src/cli/flags.mjs";
 import { FILE_ID_RE, extractHubFileId, guessMimeByFilename } from "../src/store/files.mjs";
-import { runMcpStdioCommand } from "../src/core/mcp-server.mjs";
 import { parseMaxConcurrent, runAgentSetup, runDeviceJoin, runHubSetup, runInteractiveSetup } from "../src/cli/setup.mjs";
 import { runDoctor } from "../src/cli/doctor.mjs";
 import { runExpose } from "../src/cli/expose.mjs";
@@ -116,8 +117,6 @@ const HELP_COMMANDS = {
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
   present: `  ah present [list | approve <id> | deny <id> | reply <id> <text>]`,
   inbox: `  ah inbox <check | list | pop | show | claim | heartbeat | complete | done | fail | ask | auth | updates> [...]`,
-  mcp: `  ah mcp [--hub <url>] [--token <tok>] [--agent <id>] [--role leader|worker]
-      启动本机 Stdio MCP 服务（供 Gemini CLI / Claude Desktop / Cursor 等客户端免弹窗挂载）`,
   update: `  ah update [--check] [--skip-skill]`,
 };
 
@@ -127,7 +126,6 @@ const HELP_GROUPS = [
   { title: "日常运维", keys: ["up", "join", "update", "doctor", "service", "setup", "daemon", "expose"] },
   { title: "任务与协作", keys: ["task", "workflow", "present", "inbox", "agents", "workers"] },
   { title: "定时与文件", keys: ["schedule", "file"] },
-  { title: "底层协议与接入", keys: ["mcp"] },
 ];
 
 const HELP_COMMANDS_ALL = {
@@ -149,7 +147,7 @@ function helpText({ all = false } = {}) {
     return `${header}
 ${DAILY_HELP_KEYS.map((key) => HELP_COMMANDS[key]).join("\n")}
 
-查看全部 17 个命令（含任务、协作流、定时、文件与底层 MCP/协议命令），请运行 \`ah --help --all\`。
+查看全部 16 个命令（含任务、协作流、定时与文件命令），请运行 \`ah --help --all\`。
 `;
   }
   const groups = HELP_GROUPS.map(
@@ -162,7 +160,7 @@ ${groups}
 
 async function runDaemon({ configDir, flags = {} }) {
   const cfg = loadConfigJson(configDir);
-  const mode = cfg.mode || (flags.role === "hub" ? "hub" : "hub");
+  const mode = cfg.mode || "hub";
   const releaseLock = acquireDaemonLock(configDir);
 
   let cleanupFn = null;
@@ -218,8 +216,7 @@ async function runDaemon({ configDir, flags = {} }) {
         configDir,
         deviceId: cfg.deviceId || sanitizeSlug(os.hostname()),
         hubUrl: cfg.hubUrl,
-        token: loadOwnerToken(configDir),
-        hubPublicKey: cfg.hubPublicKey || "",
+        token: resolveClientToken(configDir, { prefer: "device" }),
         maxConcurrent: cfg.maxConcurrent || 4,
       });
       cleanupFn = () => daemon.stop();
@@ -230,7 +227,7 @@ async function runDaemon({ configDir, flags = {} }) {
         configDir,
         agentId: cfg.agentId,
         hubUrl: cfg.hubUrl,
-        token: loadOwnerToken(configDir),
+        token: resolveClientToken(configDir, { prefer: "agent" }),
         command: cfg.command,
         cwd: cfg.cwd,
       });
@@ -275,7 +272,6 @@ async function main() {
       listen: flags.listen || (flags.port ? `0.0.0.0:${flags.port}` : "0.0.0.0:8787"),
       deviceId: flags.device || flags.node || "",
       apiToken: flags.token || "",
-      autoToken: flags["no-token"] ? false : true,
       force: Boolean(flags.force),
       skipSkill: Boolean(flags["skip-skill"]),
       noDevice: explicitNoDevice,
@@ -393,14 +389,10 @@ async function main() {
     return await runScheduleCommand(restArgs, { configDir });
   }
 
-  if (cmd === "mcp") {
-    return await runMcpStdioCommand(restArgs, { configDir });
-  }
-
   if (cmd === "agents") {
     const sub = flags._[1] || "list";
     const client = new GatewayClient(flags.hub || readLiveHubUrl(configDir), {
-      token: flags.token || loadOwnerToken(configDir),
+      token: resolveClientToken(configDir, { explicitToken: flags.token, prefer: "auto" }),
     });
     if (sub === "list") {
       const r = await client.listAgents();
@@ -546,7 +538,7 @@ async function main() {
   if (cmd === "task") {
     const sub = flags._[1] || "list";
     const client = new GatewayClient(flags.hub || readLiveHubUrl(configDir), {
-      token: flags.token || loadOwnerToken(configDir),
+      token: resolveClientToken(configDir, { explicitToken: flags.token, prefer: "auto" }),
     });
     if (sub === "list") {
       const r = await client.listTasks({ state: flags.state || "", agent: flags.agent || "", summary: 1 });
@@ -668,7 +660,7 @@ async function main() {
   if (cmd === "workflow" || cmd === "flow") {
     const sub = flags._[1] || "list";
     const client = new GatewayClient(flags.hub || readLiveHubUrl(configDir), {
-      token: flags.token || loadOwnerToken(configDir),
+      token: resolveClientToken(configDir, { explicitToken: flags.token, prefer: "auto" }),
     });
     if (sub === "playbooks" || sub === "templates") {
       const r = await client.listPlaybooks();
@@ -771,7 +763,7 @@ async function main() {
   if (cmd === "file") {
     const sub = flags._[1] || "";
     const client = new GatewayClient(flags.hub || readLiveHubUrl(configDir), {
-      token: flags.token || loadOwnerToken(configDir),
+      token: resolveClientToken(configDir, { explicitToken: flags.token, prefer: "auto" }),
     });
     if (sub === "upload") {
       const filePath = flags._[2] || flags.file;
@@ -805,6 +797,16 @@ async function main() {
       return 0;
     }
     throw new Error("用法: ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>");
+  }
+
+  if (cmd === "mcp") {
+    // v2.0 已取消 stdio 桥接，直接给出 Streamable HTTP + OAuth 2.1 迁移指引而非通用未知命令报错。
+    const hubAddr = flags.hub || readLiveHubUrl(configDir) || "http://127.0.0.1:8787";
+    const mcpUrl = `${String(hubAddr).replace(/\/+$/, "")}/api/v1/mcp`;
+    console.error(
+      `ah mcp stdio 桥接已下线；请直接将 ${mcpUrl} 填入 MCP 客户端并通过 OAuth 2.1 登录授权。`
+    );
+    return 1;
   }
 
   console.error(`未知命令: ${cmd}\n`);

@@ -127,10 +127,7 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
   `;
 }
 
-export function renderAgentsView(container, refreshFn) {
-  const s = store.state;
-  if (!s) return;
-
+function computeAgentsViewState(s) {
   const agents = sortAgentsForDisplay(s.agents || []);
   const devices = sortDevicesForDisplay(s.devices || []);
   const tasks = s.tasks || [];
@@ -201,31 +198,38 @@ export function renderAgentsView(container, refreshFn) {
     ? `当前筛选下没有可接活的匹配。另有 ${pausedHiddenCount} 个已暂停的，打开「暂停」可以查看或恢复。`
     : "当前筛选下暂无匹配的 Agent 或电脑。";
 
-  container.innerHTML = `
-    <div class="section-header" style="margin-top:0">
-      <div class="filter-bar">
-        ${FILTERS.map(
-          (item) => `
-          <button type="button" class="filter-chip ${f === item.id ? "active" : ""}" data-filter="${item.id}">${escapeHtml(item.label)}</button>
-        `
-        ).join("")}
-      </div>
-      <div class="row" style="flex-wrap:wrap">
-        <input
-          type="text"
-          id="agent-search-input"
-          class="toolbar-search"
-          value="${escapeHtml(qRaw)}"
-          placeholder="搜索 Agent、电脑、模型、能力..."
-        />
-        ${
-          deviceEntries.length && !q
-            ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-all-devices">${allShownCollapsed ? "全部展开" : "全部收起"}</button>`
-            : ""
-        }
-      </div>
-    </div>
+  return {
+    tasks,
+    f,
+    qRaw,
+    q,
+    collapsedSet,
+    focusId,
+    FILTERS,
+    cloudFiltered,
+    showCloudSection,
+    deviceEntries,
+    allShownCollapsed,
+    showEmptyGlobal,
+    showNoMatches,
+    emptyMessage,
+  };
+}
 
+function renderAgentsListBody(view) {
+  const {
+    tasks,
+    f,
+    q,
+    cloudFiltered,
+    showCloudSection,
+    deviceEntries,
+    showEmptyGlobal,
+    showNoMatches,
+    emptyMessage,
+  } = view;
+
+  return `
     ${
       showEmptyGlobal
         ? `<div class="empty-box">
@@ -279,52 +283,25 @@ export function renderAgentsView(container, refreshFn) {
         : ""
     }
   `;
+}
 
-  if (focusId) {
-    const focusedCard = container.querySelector(`[data-device-card="${CSS.escape(focusId)}"]`);
-    focusedCard?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
-    store.focusDeviceId = "";
-  }
+function bindAgentListEvents(listRoot, refreshFn) {
+  if (!listRoot || typeof listRoot.querySelectorAll !== "function") return;
 
-  container.querySelectorAll("[data-filter]").forEach((btn) => {
-    btn.addEventListener("click", () => setState({ agentFilter: btn.getAttribute("data-filter") }));
-  });
-
-  const searchInput = container.querySelector("#agent-search-input");
-  searchInput?.addEventListener("input", (e) => {
-    store.agentSearch = e.target.value;
-    renderAgentsView(container, refreshFn);
-    const nextInput = container.querySelector("#agent-search-input");
-    if (nextInput) {
-      nextInput.focus();
-      nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
-    }
-  });
-
-  container.querySelector("#agents-empty-onboard-btn")?.addEventListener("click", () => {
+  listRoot.querySelector("#agents-empty-onboard-btn")?.addEventListener("click", () => {
     resetAddModalState("agent");
     setState({ showAddModal: "agent" });
   });
 
-  container.querySelector("#btn-toggle-all-devices")?.addEventListener("click", () => {
-    const next = new Set(collapsedSet);
-    if (allShownCollapsed) {
-      for (const item of deviceEntries) next.delete(item.device.id);
-    } else {
-      for (const item of deviceEntries) next.add(item.device.id);
-    }
-    setState({ collapsedDeviceIds: [...next] });
-  });
-
   const toggleOneDevice = (id) => {
     if (!id) return;
-    const next = new Set(collapsedSet);
+    const next = new Set(Array.isArray(store.collapsedDeviceIds) ? store.collapsedDeviceIds : []);
     if (next.has(id)) next.delete(id);
     else next.add(id);
     setState({ collapsedDeviceIds: [...next] });
   };
 
-  container.querySelectorAll("[data-toggle-device-collapse]").forEach((el) => {
+  listRoot.querySelectorAll("[data-toggle-device-collapse]").forEach((el) => {
     el.addEventListener("click", () => toggleOneDevice(el.getAttribute("data-toggle-device-collapse")));
     el.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") {
@@ -334,7 +311,7 @@ export function renderAgentsView(container, refreshFn) {
     });
   });
 
-  container.querySelectorAll("[data-dev-add-worker]").forEach((btn) => {
+  listRoot.querySelectorAll("[data-dev-add-worker]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       resetAddWorkerModalState();
@@ -342,7 +319,7 @@ export function renderAgentsView(container, refreshFn) {
     });
   });
 
-  container.querySelectorAll("[data-dev-scan-workers]").forEach((btn) => {
+  listRoot.querySelectorAll("[data-dev-scan-workers]").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
       const id = btn.getAttribute("data-dev-scan-workers");
@@ -365,14 +342,14 @@ export function renderAgentsView(container, refreshFn) {
     });
   });
 
-  container.querySelectorAll("[data-open-agent]").forEach((el) => {
+  listRoot.querySelectorAll("[data-open-agent]").forEach((el) => {
     el.addEventListener("click", (e) => {
       if (e.target.closest("[data-quick-dispatch]")) return;
       setState({ selectedAgentId: el.getAttribute("data-open-agent") });
     });
   });
 
-  container.querySelectorAll("[data-quick-dispatch]").forEach((btn) => {
+  listRoot.querySelectorAll("[data-quick-dispatch]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       setState({
@@ -383,7 +360,7 @@ export function renderAgentsView(container, refreshFn) {
     });
   });
 
-  container.querySelectorAll("[data-dev-toggle]").forEach((btn) => {
+  listRoot.querySelectorAll("[data-dev-toggle]").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
       const id = btn.getAttribute("data-dev-toggle");
@@ -398,10 +375,16 @@ export function renderAgentsView(container, refreshFn) {
     });
   });
 
-  container.querySelectorAll("[data-dev-rotate]").forEach((btn) => {
+  listRoot.querySelectorAll("[data-dev-rotate]").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
       const id = btn.getAttribute("data-dev-rotate");
+      if (
+        typeof globalThis.confirm === "function" &&
+        !globalThis.confirm(`确定重新生成电脑「${id}」的连接命令吗？这会立即作废该电脑当前正在使用的旧连接凭据，需要用新命令重新接入。`)
+      ) {
+        return;
+      }
       try {
         const res = await api.rotateDeviceToken(id);
         await copyText(res.join_command, "已生成新的电脑连接密码并复制命令");
@@ -412,11 +395,11 @@ export function renderAgentsView(container, refreshFn) {
     });
   });
 
-  container.querySelectorAll("[data-dev-delete]").forEach((btn) => {
+  listRoot.querySelectorAll("[data-dev-delete]").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
       const id = btn.getAttribute("data-dev-delete");
-      if (!confirm(`确定移除电脑「${id}」以及上面自动扫描的本地工具吗？`)) return;
+      if (typeof globalThis.confirm === "function" && !globalThis.confirm(`确定移除电脑「${id}」以及上面自动扫描的本地工具吗？`)) return;
       try {
         await api.deleteDevice(id);
         showToast("已移除电脑");
@@ -426,4 +409,84 @@ export function renderAgentsView(container, refreshFn) {
       }
     });
   });
+}
+
+export function renderAgentsView(container, refreshFn) {
+  const s = store.state;
+  if (!s) return;
+
+  let latestView = computeAgentsViewState(s);
+  const { f, qRaw, q, focusId, FILTERS, deviceEntries, allShownCollapsed } = latestView;
+
+  container.innerHTML = `
+    <div class="section-header" style="margin-top:0">
+      <div class="filter-bar">
+        ${FILTERS.map(
+          (item) => `
+          <button type="button" class="filter-chip ${f === item.id ? "active" : ""}" data-filter="${item.id}">${escapeHtml(item.label)}</button>
+        `
+        ).join("")}
+      </div>
+      <div class="row" style="flex-wrap:wrap">
+        <input
+          type="text"
+          id="agent-search-input"
+          class="toolbar-search"
+          value="${escapeHtml(qRaw)}"
+          placeholder="搜索 Agent、电脑、模型、能力..."
+        />
+        <button type="button" class="btn btn-secondary btn-sm${deviceEntries.length && !q ? "" : " hidden"}" id="btn-toggle-all-devices">${allShownCollapsed ? "全部展开" : "全部收起"}</button>
+      </div>
+    </div>
+
+    <div id="agents-list-region">
+      ${renderAgentsListBody(latestView)}
+    </div>
+  `;
+
+  if (focusId) {
+    const focusedCard = container.querySelector(`[data-device-card="${CSS.escape(focusId)}"]`);
+    focusedCard?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    store.focusDeviceId = "";
+  }
+
+  // 局部更新列表区，保证搜索框 DOM 在输入与中文 IME 组合期间不被销毁重建。
+  const syncListRegion = () => {
+    const listRegion = container.querySelector("#agents-list-region");
+    if (!listRegion) return;
+    latestView = computeAgentsViewState(store.state || s);
+    listRegion.innerHTML = renderAgentsListBody(latestView);
+    const toggleAllBtn = container.querySelector("#btn-toggle-all-devices");
+    if (toggleAllBtn) {
+      toggleAllBtn.classList?.toggle("hidden", !(latestView.deviceEntries.length && !latestView.q));
+      toggleAllBtn.textContent = latestView.allShownCollapsed ? "全部展开" : "全部收起";
+    }
+    bindAgentListEvents(listRegion, refreshFn);
+  };
+
+  container.querySelectorAll("[data-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => setState({ agentFilter: btn.getAttribute("data-filter") }));
+  });
+
+  const searchInput = container.querySelector("#agent-search-input");
+  searchInput?.addEventListener("input", (e) => {
+    store.agentSearch = e.target.value;
+    syncListRegion();
+  });
+
+  container.querySelector("#btn-toggle-all-devices")?.addEventListener("click", () => {
+    const next = new Set(Array.isArray(store.collapsedDeviceIds) ? store.collapsedDeviceIds : []);
+    if (latestView.allShownCollapsed) {
+      for (const item of latestView.deviceEntries) next.delete(item.device.id);
+    } else {
+      for (const item of latestView.deviceEntries) next.add(item.device.id);
+    }
+    setState({ collapsedDeviceIds: [...next] });
+  });
+
+  const initialListRegion = container.querySelector("#agents-list-region");
+  bindAgentListEvents(
+    initialListRegion && typeof initialListRegion.querySelectorAll === "function" ? initialListRegion : container,
+    refreshFn
+  );
 }

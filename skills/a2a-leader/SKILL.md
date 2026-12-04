@@ -9,7 +9,7 @@ description: "云端/独立调度者（Leader Agent）接入 a2a-hub v2.0 编排
 - 所有接口（除 `/api/v1/health` 与 `/.well-known/agent.json`）须携带：
   `Authorization: Bearer <AGENT_TOKEN>`
   `Accept: application/json`
-- **多端不要共用水位**。若只是让 Claude Code 等编码助手指挥中台，请到控制台「设置 → 允许外部助手指挥中台」签发独立的 `ah_ctl_` 控制端凭证，不必先建一个总管。不要用机主 Owner Token，也不要无参数直接跑 `ah mcp`（会默认读取 Owner Token，从而共用水位）。只有需要 7×24 在线的常驻总管，才创建 Leader 并使用它自己的 `ah_ag_` Token。回复、取消和 `ack` 只作用于自己派出的任务。
+- **多端不要共用水位**。若只是让 Claude Code 等编码助手指挥中台，请在客户端填入 `/api/v1/mcp` 走 **OAuth 2.1 + PKCE** 登录授权并选择自动签发/复用外部控制端（`controller`），不必先建一个总管。不要共用机主 Owner Token。只有需要 7×24 在线的常驻总管，才创建 Leader 并使用它自己的 `ah_ag_` Token（或 OAuth 绑定该 Leader）。回复、取消和 `ack` 只作用于自己派出的任务。
 
 ## 1. 上线登记与刷新名片
 ```http
@@ -28,7 +28,7 @@ Content-Type: application/json
 GET /api/v1/agents?enabled=1
 GET /api/v1/status/brief
 ```
-返回每个 Agent 的 `id`、`name`、`role`、`summary`（能力定位）、`skills`、`default_model`、`detected_model`（本机工具探测到的当前默认模型）、`default_thinking`、`thinking_levels`（支持的思考等级列表）、`online`、`enabled`、`queue_depth`（当前排队任务数）与 `active_task_id`；支持 `?enabled=1` / `?online=1` 过滤。`GET /api/v1/status/brief`（MCP 对应 `a2a_hub_status`）可一跳获取中台健康简报（在线/离线设备、待审批/待回复与异常定时）。只向 `enabled: true` 的节点派单；跨电脑节点无需关心其物理路由，中台自动通过设备通道送达。
+返回每个 Agent 的 `id`、`name`、`role`、`summary`（能力定位）、`skills`、`default_model`、`detected_model`（本机工具探测到的当前默认模型）、`default_thinking`、`thinking_levels`（支持的思考等级列表）、`online`、`enabled`、`queue_depth`（当前排队任务数）与 `active_task_id`；支持 `?enabled=1` / `?online=1` 过滤。`GET /api/v1/status/brief`（MCP 对应 `a2a_inspect(view="overview")`）可一跳获取中台健康简报（在线/离线设备、待审批/待回复与异常定时）。只向 `enabled: true` 的节点派单；跨电脑节点无需关心其物理路由，中台自动通过设备通道送达。
 
 ## 3. 单点派单与多 Agent 并发扇出
 ```http
@@ -49,8 +49,8 @@ Content-Type: application/json
 - 若同时传入 `"summarize_by": "<汇总Agent_ID>"`（需 `to` 不少于 2 个目标），中台会在所有节点完成后自动把结果与附件交给指定 Agent 汇总成最终结论，并返回 `workflow_run`。
 - **场景模板与多步接力（Playbooks & Relay）**：
   - 查看开箱即用的场景模板与推荐执行人：`GET /api/v1/playbooks`（MCP 工具 `a2a_list_playbooks`）
-  - 一键启动多步协作（并行+汇总 / 软件开发 / 方案评审 / 内容润色）：`POST /api/v1/workflows/runs`（MCP 工具 `a2a_start_workflow`），中台自动搬运每一步完整文本与附件；遇到 `waiting_confirm` 人工确认卡点或 `paused_error` 异常暂停时**仅机主本人有权限确认、退回或恢复**，请提醒机主在控制台「待我处理」或手机通知中处理；查看进度 `GET /api/v1/workflows/runs/<run_id>`（MCP 工具 `a2a_get_workflow`）。
-  - 把单条已完成任务交给下一棒继续：`POST /api/v1/tasks/<task_id>/relay`（MCP 工具 `a2a_relay_task`）。
+  - 一键启动多步协作（并行+汇总 / 软件开发 / 方案评审 / 内容润色）：`POST /api/v1/workflows/runs`（MCP 工具 `a2a_start_workflow`），中台自动搬运每一步完整文本与附件；遇到 `waiting_confirm` 人工确认卡点或 `paused_error` 异常暂停时**仅机主本人有权限确认、退回或恢复**，请提醒机主在控制台「待我处理」或手机通知中处理；查看进度 `GET /api/v1/workflows/runs/<run_id>`（MCP 工具 `a2a_inspect(view="workflow", id|run_id|context_id)`）。
+  - 把单条已完成任务交给下一棒继续：`POST /api/v1/tasks/<task_id>/relay`（MCP 工具 `a2a_dispatch_task` 传入 `relay_from_task_id`）。
 - **同事项续线程**：对同一执行方的追问、补充、复测，若属于同一事项，原任务处于 `input-required` 时走 `POST /api/v1/tasks/<task_id>/reply` 补答恢复；其余情况（原任务已终态或需追加新指示）必须携带原 `context_id` 续派（使同设备 CLI Worker 自动 `--resume` 续接会话并保持线程完整），只有真正的新事项才留空新建线程。
 - **主机级任务每机单派**：主机更新、安装、配置或巡检类任务每台设备仅派给一个在线 Worker，避免同机多 CLI 并发冲突。
 - 严禁在 `params` 中传递 `command`、`cwd`、`env` 等执行控制字段（会被 400 拒绝）。
@@ -59,33 +59,33 @@ Content-Type: application/json
 - 只读轻量巡检（不推进水位，同时刷新在线心跳）：`GET /api/v1/agents/<your_agent_id>/check`（返回 `leader_updates_count`、`pending_count` 与 `tasks`；无更新时应静默结束不报空）
 - 支持常驻循环的节点可用 `GET /api/v1/agents/<your_agent_id>/poll?since=<seq>&timeout=35` 实时等待子任务回执与直派任务；不支持常驻循环的云端节点应配置定时轮询 `/check` -> `/updates?new=1`
 - 拉取增量更新（推荐用 `ack=<上次next_seq>` 实现至少投递一次，兼容 `?new=1` 立即推进；默认精简去重并附带 `threads_summary`，需全量时传 `?full=1`）：`GET /api/v1/agents/<your_agent_id>/updates?ack=<last_next_seq>` 或 `GET /api/v1/agents/<your_agent_id>/updates?new=1`
-- 查看整条协作对话线程历史：`GET /api/v1/threads/<context_id>`。Leader 可只读看到其他总管的线程；MCP 对应 `a2a_list_threads`（`scope=all|mine`）、`a2a_get_thread`、`a2a_get_task`。返回里的 `from_node` 是最早的发起方，`mine: false` 表示这条线程不是你发起的。这三个只读调用不推进任何水位。别人发起的协作流在线程里只有进度摘要（状态、步数、最多 800 字结论）；完整目标、步骤和步骤状态请用 `a2a_get_workflow`，且只能看自己发起的。
-- 他人已终态的任务可以 `a2a_relay_task` 接力，新任务的 `from_node` 是你自己，原任务和原水位不动。接力进别人的线程后，`scope=mine` 能看到这条线程，但线程级 `from_node` 仍是最早的发起方，`mine` 仍是 `false`。不要对 `mine: false` 的任务调用 `a2a_reply_task`。
+- 查看整条协作对话线程历史：`GET /api/v1/threads/<context_id>`。Leader 可只读看到其他总管的线程；MCP 对应 `a2a_list_threads`（`scope=all|mine`，传 `query` 触发全库检索）、`a2a_get_thread`、`a2a_inspect`（`overview`/`task`/`context`/`workflow`）。返回里的 `from_node` 是最早的发起方，`mine: false` 表示这条线程不是你发起的。这些只读调用不推进任何水位。别人发起的协作流在线程里只有进度摘要（状态、步数、最多 800 字结论）；完整目标、步骤和步骤状态请用 `a2a_inspect(view="workflow")`，且只能看自己发起的或中台定时触发的。
+- 他人已终态的任务可以 `a2a_dispatch_task(relay_from_task_id=...)` 接力，新任务的 `from_node` 是你自己，原任务和原水位不动。接力进别人的线程后，`scope=mine` 能看到这条线程，但线程级 `from_node` 仍是最早的发起方，`mine` 仍是 `false`。不要对 `mine: false` 的任务调用 `a2a_reply_task`。
 - `a2a_check_updates` 可以附带 `context_id` 同时看一条线程。这个线程不存在时返回 `thread: null`，并且不会确认或推进你自己的水位。
 - **按回执正文判结果**：跟踪每笔派单至终态（含 `completed` / `failed` / `canceled` / `rejected`），汇报前核对 `receipt.text` / `summary`，空输出或 `(执行完成，无输出文本)` 占位回执视为未验证。
-- **常驻总管自身收件箱（MCP）**：通过独立 `ah_ag_` Token 接入的常驻 `role=leader` Agent（如 AutoClaw、通用 MCP 总管）现拥有全部 25 个 MCP 工具，除跟单外还应周期调用 `a2a_poll_inbox({ auto_claim: true })` / `a2a_claim_task` / `a2a_submit_receipt` 接收并回执机主直派任务或并发扇出 `summarize_by` 指派给自己的汇总单（资源级隔离仅限自己名下任务）。通过「设置」签发的外部控制端 `ah_ctl_` 凭证仍只保留 21 个调度与文件工具，不含 `a2a_register` 与收件箱 3 工具。
+- **常驻总管自身收件箱（MCP）**：通过独立 `role=leader` 身份（OAuth 2.1 绑定）接入的常驻总管拥有全部 19 个 MCP 工具，除跟单外还应周期调用 `a2a_poll_inbox({ auto_claim: true })` / `a2a_claim_task` / `a2a_submit_receipt` 接收并回执机主直派任务或并发扇出 `summarize_by` 指派给自己的汇总单（资源级隔离仅限自己名下任务）。通过 OAuth 授权绑定的外部控制端 `controller` 保留 15 个调度与文件工具，不含 `a2a_register` 与收件箱 3 工具。
 
 ## 5. 处理阻塞态
 - 若**自己派出的**子任务进入 `input-required`，可查看提问后代答恢复（可附带 `attachments`）：
   `POST /api/v1/tasks/<task_id>/reply` `{"body": "补充信息..."}`
-- 其他总管派出的任务只能只读查看或在终态后接力，不能代为回复或取消。`a2a_hub_status` 的 `attention_items` 带 `from_node`，先对上发起方再动手。
-- 若子任务进入 `auth-required`：**仅机主本人有权限在控制台或 `ah present` 进行签名审批**，Leader 请勿尝试伪造或越权放行，请提示机主审批。
+- 其他总管派出的任务只能只读查看或在终态后接力，不能代为回复或取消。`a2a_inspect(view="overview")` 的 `attention_items` 带 `from_node`，先对上发起方再动手。
+- 若子任务进入 `auth-required`：**仅机主本人有权限在控制台或 `ah present` 进行审批放行**，Leader 请勿尝试伪造或越权放行，请提示机主审批。
 
 ## 6. 附件上传、扇出授权与读取
-- **上传文件**：`POST /api/v1/files`（支持 JSON `{"name":"probe.txt","content":"..."}` 或二进制流 + `X-File-Name` 请求头），返回 `file.uri`（`hub://files/<id>`）与 `file.download_path`。若通过 MCP 接入：小文件（**512KB / 524288 字节以内**）用 `a2a_upload_file` 内联上传；更大的文件先调用 `a2a_prepare_upload`，再用同一凭据把原始字节 `POST` 到 `/api/v1/files`（请求头必须带 `X-File-Id`）。
+- **上传文件**：`POST /api/v1/files`（支持 JSON `{"name":"probe.txt","content":"..."}` 或二进制流 + `X-File-Name` 请求头，一步直传最大 50MB），返回 `file.uri`（`hub://files/<id>`）与 `file.download_path`。若通过 MCP 接入：小文件（**512KB / 524288 字节以内**）用 `a2a_upload_file` 内联上传；更大的文件改由具备 HTTP 凭据的客户端一步直传 `POST /api/v1/files`。
 - **派单挂载附件**：在 `POST /api/v1/tasks` 请求体传入 `"attachments": [{"uri": "hub://files/<id>"}]`（或直接传 URI 字符串数组），Hub 会在同一事务内自动将该文件授权给**所有**受派节点（包括多节点扇出的全部子任务）。
-- **读取/下载附件**：`GET /api/v1/files/<file_id>`（或查看元数据 `GET /api/v1/files/<file_id>/meta`）。若通过 MCP 接入，可调用 `a2a_upload_file`（≤512KB）、`a2a_prepare_upload`（大文件）与 `a2a_read_file`。
+- **读取/下载附件**：`GET /api/v1/files/<file_id>`（或查看元数据 `GET /api/v1/files/<file_id>/meta`）。若通过 MCP 接入，可调用 `a2a_upload_file`（≤512KB）与 `a2a_read_file`。
 
 ## 7. 管理中台定时任务（4 个标准 MCP 工具 + REST）
-- **查看全网定时**：`GET /api/v1/schedules` 或 `GET /api/v1/agents/<agent_id>/schedules`（MCP：`a2a_list_schedules`，支持 `agent_id`、`driver` 与 `only_abnormal` 过滤），只读查看全网 `hub` 与 `edge` 定时健康状态与排期，不刷新在线心跳、不写水位。
-- **新建或修改（含暂停/恢复）**：`POST /api/v1/schedules` / `PUT /api/v1/schedules/<id>`（MCP：`a2a_create_schedule` upsert；省略 `agent_id` 时默认归属 `__hub__`）。中台定时统一为中台可见的**分步协作流**：通过 `steps`（1~6 个自定义执行步骤，每步含 `name` / `agents` / `instruction` 与可选布尔门禁 `gate`；单步也支持简写 `to`，落库自动规范化为 1 步 `steps`）+ 可选收尾汇总（`summarize_by` / `summarize_prompt`）配置，以及 `cron_expr` / `every` / `run_now`；暂停请传 `enabled: false`，恢复传 `enabled: true`。
+- **查看全网定时**：`GET /api/v1/schedules`（支持可选 `?agent_id=<agent_id>` 过滤；MCP：`a2a_list_schedules`，支持 `agent_id`、`driver` 与 `only_abnormal` 过滤），只读查看全网 `hub` 与 `edge` 定时健康状态与排期，不刷新在线心跳、不写水位。
+- **新建或修改（含暂停/恢复）**：所有 Hub 与 Edge 定时接口已统一收口于 `/api/v1/schedules/*`（不再存在旧 `/api/v1/agents/:id/schedules/*` 路由）：`POST /api/v1/schedules` / `PUT /api/v1/schedules/<id>`（MCP：`a2a_create_schedule` upsert；未传 `agent_id` 且非 `driver="edge"` 时默认走 Hub；若 Hub 与自身 Edge 同名共存且未传 `agent_id` 会返回 `409 ambiguous_schedule_id`）。中台定时统一为中台可见的**分步协作流**：通过 `steps`（1~6 个自定义执行步骤，每步含 `name` / `agents` / `instruction` 与可选布尔门禁 `gate`；单步也支持简写 `to`，落库自动规范化为 1 步 `steps`）+ 可选收尾汇总（`summarize_by` / `summarize_prompt`）配置，以及 `cron_expr` / `every` / `run_now`；暂停请传 `enabled: false`，恢复传 `enabled: true`。
 - **检查关卡（`gate`）与早退**：在存在后续步骤的环节设 `gate: true` 时，执行方必须显式回执 `flow_action="continue"` 才继续下一步，回执 `flow_action="stop"` 则提前结束本轮并将后续步骤标为 `skipped`（静默完成不打扰机主），未明确表态则按 fail-closed 转入 `paused_error` 告警；普通步（`gate: false`）不传照常继续，主动传 `stop` 也可早退。
 - **编排准则（创建中台定时必读）**：
   1. 先拆步骤，每一步交给最合适的 Agent；需要汇总或通知时再指定收尾人（`summarize_by`，可以是自己、其他 Agent 或不设）。
   2. 不要把整件事直接派给自己当黑盒。
   3. 想让中台看得更细，就拆更多步（最多 6 步 + 可选收尾），而不是在自己那一步里偷偷派单。
-  4. 中台定时触发的任务不会出现在 Leader 的更新拉取（`a2a_check_updates`）里；想巡检静默定时的结果，调用 `a2a_list_schedules`、`a2a_get_workflow` 或 `a2a_hub_status`。
+  4. 中台定时触发的任务不会出现在 Leader 的更新拉取（`a2a_check_updates`）里；想巡检静默定时的结果，调用 `a2a_list_schedules` 或 `a2a_inspect`（`overview` / `workflow`）。
 - **删除与立即运行**：`DELETE /api/v1/schedules/<id>`（MCP：`a2a_delete_schedule`）与 `POST /api/v1/schedules/<id>/trigger`（MCP：`a2a_run_schedule_now`）。总管对中台定时的新建、修改、暂停、恢复与删除会实时推送通知告知机主，触发任务的 `from_node` 记为真实操作者。
 - **≥ 30 分钟防刷护栏**：为防止高频误触发耗尽额度，总管新建、修改排期或恢复启用中台定时时，最小相邻触发间隔必须不少于 **30 分钟**（含跨午夜与多时段 Cron 表达式相邻间隔校验，如 `*/5 * * * *`、`0,15,30,45 * * * *` 均会被 `400 leader_interval_too_short` 拒绝）；更高频定时请提醒机主在控制台设置。修改高频定时的名称或暂停（未改排期且未从暂停恢复）不受拦截。
-- **Edge 自管定时只读铁律**：`driver = "edge"` 的外部自管定时仅能由对应 Agent 自行维护并上报打卡，**总管与中台不可直接修改、暂停、触发、消红或删除他人 Edge 定时**（调用会返回 `403 edge_self_managed`）。如需调整某 Agent 的自管定时，请调用 `a2a_dispatch_task`（或 `POST /api/v1/tasks`）派发任务给该 Agent，让它自行修改并重新上报。
+- **Edge 自管定时只读铁律**：`driver = "edge"` 的外部自管定时仅能由对应 Agent 自行维护并统一通过 `/api/v1/schedules/<id>/runs` 上报打卡，**总管与中台不可直接修改、暂停、触发、消红或删除他人 Edge 定时**（调用会返回 `403 edge_self_managed`）。如需调整某 Agent 的自管定时，请调用 `a2a_dispatch_task`（或 `POST /api/v1/tasks`）派发任务给该 Agent，让它自行修改并重新上报。
 - 这组 MCP 工具只对 Leader / 控制端 / 机主可见，执行员的 `tools/list` 中不会出现。

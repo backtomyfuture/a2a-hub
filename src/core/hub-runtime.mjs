@@ -1,11 +1,12 @@
 // Hub 单进程运行时编排（v2.0）。
 // 在单进程内串联 HubStore + FileStore + LongPollBroker + TaskService + HTTP 网关 + 本机 DeviceDaemon。
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ApprovalLinkService, resolveApprovalSettings } from "./approval-links.mjs";
-import { loadOrCreateHubKey } from "./approval-sign.mjs";
+import { loadOrCreateServerSecret } from "./server-secret.mjs";
 import { LongPollBroker } from "./broker.mjs";
 import { ControllerPresence } from "./controller-presence.mjs";
 import { OAuthService } from "./oauth.mjs";
@@ -19,14 +20,15 @@ import {
   resolveNoDeviceSetting,
   sanitizeSlug,
   writeJsonAtomic,
+  writeLockedAppEnvVars,
 } from "./config.mjs";
 import { FeishuApprovalChannel } from "./feishu-approval.mjs";
 import { HubHealthMonitor } from "./hub-health.mjs";
 import { ExternalNotifier } from "./notifier.mjs";
 import { ensureBuiltinPlaybooks } from "./playbooks.mjs";
+import { pruneLocalArtifacts } from "./retention.mjs";
 import { ScheduleService } from "./schedules.mjs";
 import { TaskService } from "./task-service.mjs";
-import { loadAgentTemplates } from "./templates.mjs";
 import { WebhookDispatcher } from "./webhooks.mjs";
 import { WorkflowService } from "./workflow-service.mjs";
 import { DeviceDaemon } from "../client/device-daemon.mjs";
@@ -49,7 +51,14 @@ export async function startHubRuntime({
     ? Boolean(withDeviceDaemon)
     : !resolveNoDeviceSetting({ env: appEnv, cfg });
   const addr = resolveListenAddr(listen || cfg.listen, appEnv);
-  const { privateKey, publicKey } = loadOrCreateHubKey(configDir);
+  const serverSecret = loadOrCreateServerSecret(configDir);
+
+  // 始终确保存在非空机主口令（未提供 AH_API_TOKEN 且 app.env/配置为空时自动生成并落盘）。
+  let initialOwnerToken = loadOwnerToken(configDir, appEnv);
+  if (!initialOwnerToken) {
+    initialOwnerToken = `ah_owner_${crypto.randomBytes(18).toString("base64url")}`;
+    writeLockedAppEnvVars(configDir, { AH_API_TOKEN: initialOwnerToken });
+  }
 
   const dbPath = path.join(configDir, "hub.db");
   const store = new HubStore(dbPath);
@@ -60,9 +69,8 @@ export async function startHubRuntime({
   const oauthService = new OAuthService({
     store,
     controllerPresence,
-    approvalPrivateKey: privateKey,
+    serverSecret,
   });
-  loadAgentTemplates(configDir);
   ensureBuiltinPlaybooks(store);
 
   let localUrl = addr.url;
@@ -77,7 +85,7 @@ export async function startHubRuntime({
     );
   };
 
-  const taskService = new TaskService(store, { approvalPrivateKey: privateKey });
+  const taskService = new TaskService(store);
   const workflowService = new WorkflowService(store, taskService, { fileStore });
   taskService.setWorkflowHook((ev, payload) => workflowService.handleTaskHook(ev, payload));
   try {
@@ -90,7 +98,7 @@ export async function startHubRuntime({
   const resolveEnv = () => ({ ...loadAppEnv(configDir), ...env });
   const approvalLinks = new ApprovalLinkService({
     store,
-    privateKey,
+    serverSecret,
     hubUrlResolver: resolvePublicUrl,
     envResolver: resolveEnv,
   });
@@ -139,7 +147,7 @@ export async function startHubRuntime({
     }
   }
 
-  const getToken = () => loadOwnerToken(configDir, appEnv);
+  const getToken = () => loadOwnerToken(configDir, appEnv) || initialOwnerToken;
   const { server, issueLoopbackLoginCode } = startHubHttpServer({
     configDir,
     hubDeviceId: enableDeviceDaemon ? deviceId : "",
@@ -156,8 +164,7 @@ export async function startHubRuntime({
     healthMonitor,
     approvalLinks,
     feishuApproval,
-    approvalPublicKey: publicKey,
-    approvalPrivateKey: privateKey,
+    serverSecret,
     ownerToken: getToken,
     listen: addr.listen,
     hubUrlResolver: resolvePublicUrl,
@@ -190,7 +197,6 @@ export async function startHubRuntime({
     listen: `${addr.host}:${actualPort}`,
     url: localUrl,
     public_url: publicUrl,
-    public_key: publicKey,
     started_at: Date.now(),
   }, 0o600);
 
@@ -229,17 +235,41 @@ export async function startHubRuntime({
   }, 60_000);
   if (typeof staleTimer.unref === "function") staleTimer.unref();
 
+  let deviceDaemon = null;
+  let deviceLoopPromise = null;
+
+  const pruneLocalArtifactsWithStore = ({ nowMs = Date.now() } = {}) => {
+    // 扩大保护集覆盖全部非终态任务（含 submitted / working / input-required / auth-required）及其线程会话，
+    // 避免长审批或追问挂起超过 7 天后 runs/<task_id>/ 或 sessions/*.json 被误删。
+    const nonTerminalTasks = store.listNonTerminalTaskRefs();
+    const activeIds = new Set();
+    const activeContextIds = new Set();
+    for (const t of nonTerminalTasks) {
+      if (t?.id) activeIds.add(t.id);
+      if (t?.context_id) activeContextIds.add(t.context_id);
+    }
+    if (deviceDaemon) {
+      for (const id of deviceDaemon.getActiveTaskIds()) activeIds.add(id);
+    }
+    return pruneLocalArtifacts(configDir, {
+      activeTaskIds: activeIds,
+      activeContextIds,
+      nowMs,
+    });
+  };
+
   const maintenanceTimer = setInterval(() => {
     try {
       store.pruneIdempotency();
       store.pruneUnusedOAuthClients();
       store.checkpointWal("TRUNCATE");
     } catch {}
+    try {
+      pruneLocalArtifactsWithStore();
+    } catch {}
   }, 3600 * 1000);
   if (typeof maintenanceTimer.unref === "function") maintenanceTimer.unref();
 
-  let deviceDaemon = null;
-  let deviceLoopPromise = null;
   if (enableDeviceDaemon) {
     const localClient = new GatewayClient(localUrl, { token: getToken() });
     deviceDaemon = new DeviceDaemon({
@@ -249,7 +279,8 @@ export async function startHubRuntime({
       token: getToken(),
       client: localClient,
       maxConcurrent: Number(cfg.maxConcurrent || 4) || 4,
-      hubPublicKey: publicKey,
+      // 由 HubRuntime 统一持有本机 configDir 的清理定时器并注入完整活跃任务/线程保护集，避免与内嵌 DeviceDaemon 重复清理。
+      manageLocalRetention: false,
       logger,
     });
     deviceLoopPromise = deviceDaemon.start().catch((err) => {
@@ -283,7 +314,8 @@ export async function startHubRuntime({
     url: localUrl,
     publicUrl,
     port: actualPort,
-    publicKey,
+    ownerToken: getToken(),
+    serverSecret,
     store,
     taskService,
     workflowService,
@@ -301,6 +333,7 @@ export async function startHubRuntime({
     issueLoopbackLoginCode,
     deviceDaemon,
     deviceLoopPromise,
+    pruneLocalArtifactsNow: pruneLocalArtifactsWithStore,
     stop,
   };
 }

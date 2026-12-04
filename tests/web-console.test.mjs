@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
-import { DEFAULT_AGENT_TEMPLATES, buildAgentOnboardingPrompt, loadAgentTemplates } from "../src/core/templates.mjs";
+import { DEFAULT_AGENT_TEMPLATES, buildAgentOnboardingPrompt, loadAgentTemplates } from "../src/templates/index.mjs";
 import { renderAgentCard } from "../src/web/components/agent-card.js";
 import { escapeHtml } from "../src/web/utils.js";
 
@@ -60,13 +60,16 @@ test("Web Console: 静态资源托管完整性、登录鉴权与 /api/v1/state �
       "/markdown.js",
       "/components/agent-card.js",
       "/components/agent-drawer.js",
+      "/components/agent-picker.js",
       "/components/add-modal.js",
       "/components/add-worker-modal.js",
       "/components/dispatch-modal.js",
+      "/components/file-upload-list.js",
       "/components/schedule-form.js",
       "/components/schedule-drawer.js",
       "/components/schedule-modal.js",
       "/components/settings-drawer.js",
+      "/components/task-actions.js",
       "/cron-human.js",
       "/views/home.js",
       "/views/agents.js",
@@ -238,15 +241,15 @@ test("Web Console UI & Templates: 14 套单轨平台模板、增量合并与专�
     false,
     "不应再把 poll/longpoll/webhook 拆成冗余通用模板"
   );
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic" && t.connect_mode === "mcp" && t.preferred_connect === "mcp"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic" && t.connect_mode === "mcp"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "muse" && t.role === "leader" && t.connect_mode === "http"));
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "autoclaw" && t.role === "leader" && t.connect_mode === "mcp" && t.preferred_connect === "mcp"));
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "gemini" && t.name.includes("桌面端") && t.connect_mode === "mcp" && t.preferred_connect === "mcp" && t.poll_interval_min === 60));
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "amazon-quick" && t.connect_mode === "mcp" && t.preferred_connect === "mcp" && t.poll_interval_min === 15));
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "grok-bot" && t.transport === "webhook" && t.connect_mode === "mcp" && t.preferred_connect === "mcp"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "autoclaw" && t.role === "leader" && t.connect_mode === "mcp"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "gemini" && t.name.includes("桌面端") && t.connect_mode === "mcp" && t.poll_interval_min === 60));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "amazon-quick" && t.connect_mode === "mcp" && t.poll_interval_min === 15));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "grok-bot" && t.transport === "webhook" && t.connect_mode === "mcp"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "instinct" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 5 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "today" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 15 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
-  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic-http" && t.role === "worker" && t.connect_mode === "http" && t.preferred_connect === "http"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic-http" && t.role === "worker" && t.connect_mode === "http"));
   for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"]) {
     assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === id), `DEFAULT_AGENT_TEMPLATES 缺少 ${id}`);
   }
@@ -285,17 +288,17 @@ test("Web Console UI & Templates: 14 套单轨平台模板、增量合并与专�
     const mergedTpls = loadAgentTemplates(tplDir);
     assert.equal(mergedTpls[0].id, "custom-org");
     assert.equal(mergedTpls[0].connect_mode, "http");
-    assert.equal(mergedTpls[0].preferred_connect, "http");
+    assert.equal(mergedTpls[0].preferred_connect, undefined);
     assert.equal(mergedTpls.find((t) => t.id === "generic")?.connect_mode, "mcp");
-    assert.equal(mergedTpls.find((t) => t.id === "generic")?.preferred_connect, "mcp");
+    assert.equal(mergedTpls.find((t) => t.id === "generic")?.preferred_connect, undefined);
     assert.equal(mergedTpls.find((t) => t.id === "muse")?.connect_mode, "http");
-    assert.equal(mergedTpls.find((t) => t.id === "muse")?.preferred_connect, "http");
+    assert.equal(mergedTpls.find((t) => t.id === "muse")?.preferred_connect, undefined);
     assert.equal(mergedTpls.find((t) => t.id === "muse")?.name, "Muse Custom");
-    assert.ok(mergedTpls.some((t) => t.id === "autoclaw" && t.connect_mode === "mcp" && t.preferred_connect === "mcp"));
-    assert.ok(mergedTpls.some((t) => t.id === "gemini" && t.connect_mode === "mcp" && t.preferred_connect === "mcp" && t.transport === "poll" && t.poll_interval_min === 60));
-    assert.ok(mergedTpls.some((t) => t.id === "amazon-quick" && t.connect_mode === "mcp" && t.preferred_connect === "mcp" && t.poll_interval_min === 15));
-    assert.ok(mergedTpls.some((t) => t.id === "instinct" && t.connect_mode === "mcp" && t.preferred_connect === "mcp" && t.poll_interval_min === 5));
-    assert.ok(mergedTpls.some((t) => t.id === "today" && t.connect_mode === "mcp" && t.preferred_connect === "mcp" && t.transport === "poll" && t.poll_interval_min === 15));
+    assert.ok(mergedTpls.some((t) => t.id === "autoclaw" && t.connect_mode === "mcp"));
+    assert.ok(mergedTpls.some((t) => t.id === "gemini" && t.connect_mode === "mcp" && t.transport === "poll" && t.poll_interval_min === 60));
+    assert.ok(mergedTpls.some((t) => t.id === "amazon-quick" && t.connect_mode === "mcp" && t.poll_interval_min === 15));
+    assert.ok(mergedTpls.some((t) => t.id === "instinct" && t.connect_mode === "mcp" && t.poll_interval_min === 5));
+    assert.ok(mergedTpls.some((t) => t.id === "today" && t.connect_mode === "mcp" && t.transport === "poll" && t.poll_interval_min === 15));
     assert.ok(mergedTpls.some((t) => t.id === "generic-http" && t.connect_mode === "http"));
     assert.equal(mergedTpls.some((t) => t.id === "openclaw"), false);
     assert.equal(mergedTpls.some((t) => t.id === "claude-client"), false);
@@ -1805,7 +1808,7 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   const { renderThreadsView, extractSchedulePrefillFromThread } = await import("../src/web/views/threads.js");
   const { renderDispatchModal, resetDispatchModalState } = await import("../src/web/components/dispatch-modal.js");
   const { renderAddModal, resetAddModalState, renderResultStep } = await import("../src/web/components/add-modal.js");
-  const { renderAgentOnboardingSection, getPreferredMcpTab } = await import("../src/web/components/onboarding-box.js");
+  const { renderAgentOnboardingSection } = await import("../src/web/components/onboarding-box.js");
   const { renderAttachmentsBar } = await import("../src/web/utils.js");
   const { renderSchedulesView } = await import("../src/web/views/schedules.js");
   const { renderScheduleModal, resetScheduleModalState } = await import("../src/web/components/schedule-modal.js");
@@ -1967,69 +1970,32 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   assert.ok(joinHtml.includes('data-join-plat="unix"'));
   assert.ok(joinHtml.includes('data-join-plat="windows"') && joinHtml.includes("Windows PowerShell"));
 
-  assert.equal(getPreferredMcpTab({ platform: "gemini" }, "gemini"), "gemini_cli");
-  // 单轨引导 UI：彻底移除双轨切换条，OAuth 优先折叠手动配置，Config 优先直出推荐配置，Worker 不展示 data-claude-mcp-warning
+  // 单轨引导 UI：彻底移除双轨切换条与 5 个手动配置 Tab，MCP 统一 OAuth 2.1 干净地址 + 激活提示词，Worker 不展示 data-claude-mcp-warning
   const oauthWorkerOnboarding = renderAgentOnboardingSection({
     promptText: "MCP 激活说明",
     mcpOnboarding: {
       mcp_url: "https://hub.example.test/api/v1/mcp",
       mcp_prompt: "MCP 激活说明",
-      http_json: '{"mcpServers":{"a2a-hub":{"url":"https://hub.example.test/api/v1/mcp?token=secret"}}}',
       connect_mode: "mcp",
-      preferred_connect: "mcp",
-      auth_style: "oauth",
-      preferred_tab: "http_json",
-      platform: "generic",
     },
     connectMode: "mcp",
-    mcpTab: "http_json",
-    platform: "generic",
     role: "worker",
   });
   assert.equal(oauthWorkerOnboarding.includes("data-onboarding-connect="), false, "单轨 UI 不得再渲染协议切换按钮");
+  assert.equal(oauthWorkerOnboarding.includes("data-onboarding-mcp-tab="), false, "不再渲染 5 个手动配置 Tab");
   assert.ok(oauthWorkerOnboarding.includes("data-onboarding-copy-mcp-url"));
-  assert.ok(oauthWorkerOnboarding.includes("客户端不支持网页登录？展开手动配置"));
+  assert.ok(oauthWorkerOnboarding.includes("https://hub.example.test/api/v1/mcp"));
+  assert.equal(oauthWorkerOnboarding.includes("?token="), false);
   assert.equal(oauthWorkerOnboarding.includes("data-claude-mcp-warning"), false, "Worker 不得展示 Leader 控制端提示");
-
-  const configWorkerOnboarding = renderAgentOnboardingSection({
-    promptText: "Gemini 激活说明",
-    mcpOnboarding: {
-      mcp_url: "https://hub.example.test/api/v1/mcp",
-      mcp_prompt: "Gemini 激活说明",
-      http_json: '{"mcpServers":{"a2a-hub":{"serverUrl":"https://hub.example.test/api/v1/mcp?token=secret"}}}',
-      cli_commands: { gemini: 'gemini mcp add --transport http a2a-hub "https://hub.example.test/api/v1/mcp?token=secret"' },
-      connect_mode: "mcp",
-      preferred_connect: "mcp",
-      auth_style: "config",
-      preferred_tab: "gemini_cli",
-      platform: "gemini",
-    },
-    connectMode: "mcp",
-    mcpTab: "gemini_cli",
-    platform: "gemini",
-    role: "worker",
-  });
-  assert.equal(configWorkerOnboarding.includes("data-onboarding-connect="), false);
-  assert.ok(configWorkerOnboarding.includes("gemini mcp add --transport http"));
-  assert.ok(configWorkerOnboarding.includes("data-onboarding-copy-mcp"));
-  assert.ok(configWorkerOnboarding.includes("其他接入方式（网页登录 / npx / stdio 等）"));
-  assert.equal(configWorkerOnboarding.includes("data-claude-mcp-warning"), false);
 
   const leaderOnboarding = renderAgentOnboardingSection({
     promptText: "AutoClaw 激活说明",
     mcpOnboarding: {
       mcp_url: "https://hub.example.test/api/v1/mcp",
       mcp_prompt: "AutoClaw 激活说明",
-      http_json: "{}",
       connect_mode: "mcp",
-      preferred_connect: "mcp",
-      auth_style: "config",
-      preferred_tab: "http_json",
-      platform: "autoclaw",
     },
     connectMode: "mcp",
-    mcpTab: "http_json",
-    platform: "autoclaw",
     role: "leader",
   });
   assert.ok(leaderOnboarding.includes("data-claude-mcp-warning"), "Leader 应展示控制端提醒");
@@ -2587,21 +2553,17 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
 
     assert.ok(localItem.includes("dot-online"));
     assert.ok(localItem.includes('<span class="pill pill-success">使用中</span>'));
-    assert.ok(localItem.includes('<span class="pill">本机直连</span>'));
     assert.ok(localItem.includes("Claude Code CLI"));
     assert.equal(localItem.includes("data-revoke-controller"), false, "游离本机会话不渲染撤销按钮");
 
     // 有效授权即便不在 3 分钟活跃租约内也常亮绿灯，实时活跃由「使用中」徽标区分
     assert.ok(manualItem.includes("dot-online"));
     assert.equal(manualItem.includes("使用中"), false);
-    assert.ok(manualItem.includes('<span class="pill">旧 Token</span>'));
-    assert.ok(manualItem.includes("ah_ctl_9999..."));
     assert.ok(manualItem.includes('data-revoke-controller="ctl_manual_1"'));
 
     assert.ok(idleOAuthItem.includes("dot-online"));
     assert.equal(idleOAuthItem.includes("使用中"), false);
     assert.ok(idleOAuthItem.includes("授权于"));
-    assert.equal(idleOAuthItem.includes("旧 Token"), false);
     assert.ok(idleOAuthItem.includes('data-revoke-controller="ctl_oauth_2"'));
 
     // 排序：活跃项在前（按 last_active_at 倒序），非活跃在后（按 created_at 倒序）
@@ -2634,14 +2596,9 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
     await new Promise((r) => setTimeout(r, 15));
     assert.ok(settingsRoot.innerHTML.includes("mcp-empty-box"));
     assert.ok(settingsRoot.innerHTML.includes("还没有已授权的客户端。复制上方地址到 Claude、Cursor 等客户端完成授权后会出现在这里。"));
-
-    // 免密模式提示切换
-    setState({ state: { ...store.state, auth_required: false } });
-    renderSettingsDrawer(settingsRoot);
-    assert.ok(settingsRoot.innerHTML.includes('<span class="pill">本机免密</span>'));
-    assert.ok(settingsRoot.innerHTML.includes("把下方地址粘贴到 Claude、Cursor、Antigravity 等客户端的 MCP 设置中即可直接连接指挥中台。"));
-    assert.ok(settingsRoot.innerHTML.includes("当前为本机免密模式；若需公网远程访问或浏览器 OAuth 授权，请先设置访问口令。"));
-    assert.equal(settingsRoot.innerHTML.includes("mcp-client-badges"), false);
+    assert.equal(settingsRoot.innerHTML.includes("本机免密"), false);
+    assert.equal(settingsRoot.innerHTML.includes("旧 Token"), false);
+    assert.equal(settingsRoot.innerHTML.includes("public_key"), false);
   } finally {
     setState({ showSettingsDrawer: false, selectedAgentId: null, threadSearch: "", templates: [] });
     resetSettingsCache();
@@ -2653,29 +2610,21 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
     api.revokeController = origRevokeController;
   }
 
-  // 4) renderAgentOnboardingSection：MCP 模式下主视图仅展示无密钥干净 mcp_url，手动配置折叠在 details 中
+  // 4) renderAgentOnboardingSection：MCP 模式下仅展示无密钥干净 mcp_url 与激活提示词
   const cleanMcpOnboarding = {
     mcp_url: "https://hub.example.test/api/v1/mcp",
-    mcp_url_with_token: "https://hub.example.test/api/v1/mcp?token=secret_ag_tok",
     mcp_prompt: "MCP 激活说明",
-    http_json: JSON.stringify({ mcpServers: { "a2a-hub": { url: "https://hub.example.test/api/v1/mcp?token=secret_ag_tok" } } }),
     connect_mode: "mcp",
-    preferred_connect: "mcp",
-    auth_style: "oauth",
-    platform: "generic",
   };
   const mcpHtml = renderAgentOnboardingSection({
     promptText: "HTTP 接入说明",
     mcpOnboarding: cleanMcpOnboarding,
     connectMode: "mcp",
-    mcpTab: "http_json",
-    platform: "generic",
     role: "worker",
   });
   assert.ok(mcpHtml.includes('data-onboarding-copy-mcp-url'), "MCP 模式下应渲染复制干净地址按钮");
-  const oauthTipBlock = sliceBetween(mcpHtml, "步骤 1：连接 a2a-hub MCP 服务", "客户端不支持网页登录？展开手动配置");
-  assert.ok(oauthTipBlock.includes("https://hub.example.test/api/v1/mcp"), "OAuth 引导区块应展示干净 MCP 地址");
-  assert.equal(oauthTipBlock.includes("secret_ag_tok"), false, "OAuth 引导区块不得携带 ?token= 密钥");
+  assert.ok(mcpHtml.includes("https://hub.example.test/api/v1/mcp"), "OAuth 引导区块应展示干净 MCP 地址");
+  assert.equal(mcpHtml.includes("?token="), false, "OAuth 引导区块不得携带 ?token= 密钥");
 
   // 验证点击绑定也不报错
   const bound = bindAgentOnboardingEvents(
@@ -2687,8 +2636,6 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
       promptText: "HTTP 接入说明",
       mcpOnboarding: cleanMcpOnboarding,
       connectMode: "mcp",
-      mcpTab: "http_json",
-      platform: "generic",
     }
   );
   assert.equal(bound.activePrompt, "MCP 激活说明");
@@ -2708,7 +2655,7 @@ test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模�
       "Content-Type": "application/json",
     };
 
-    // 1) MCP 模板 (grok-bot)：create / onboarding / rotate-token 全部返回 connect_mode=mcp 与脱敏激活提示词
+    // 1) MCP 模板 (grok-bot)：create 不签发静态 Token（token: null）并返回 connect_mode=mcp 与脱敏激活提示词；rotate-token 返回 400 oauth_only_agent
     const createMcpResp = await fetch(`${rt.url}/api/v1/agents`, {
       method: "POST",
       headers: authHeaders,
@@ -2716,10 +2663,10 @@ test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模�
     });
     const createMcp = await createMcpResp.json();
     assert.equal(createMcpResp.status, 201);
+    assert.equal(createMcp.token, null);
     assert.equal(createMcp.connect_mode, "mcp");
     assert.ok(createMcp.mcp_onboarding);
     assert.equal(createMcp.onboarding_prompt, createMcp.mcp_onboarding.mcp_prompt);
-    assert.equal(createMcp.onboarding_prompt.includes(createMcp.token), false);
 
     const getMcpResp = await fetch(`${rt.url}/api/v1/agents/grok-1/onboarding`, { headers: authHeaders });
     const getMcp = await getMcpResp.json();
@@ -2733,9 +2680,8 @@ test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模�
       body: "{}",
     });
     const rotMcp = await rotMcpResp.json();
-    assert.equal(rotMcp.connect_mode, "mcp");
-    assert.ok(rotMcp.mcp_onboarding);
-    assert.equal(rotMcp.onboarding_prompt.includes(rotMcp.token), false);
+    assert.equal(rotMcpResp.status, 400);
+    assert.equal(rotMcp.error, "oauth_only_agent");
 
     // 2) HTTP 模板 (doubao)：create / onboarding / rotate-token 全部返回 connect_mode=http 且 mcp_onboarding=null
     const createHttpResp = await fetch(`${rt.url}/api/v1/agents`, {
@@ -3489,5 +3435,270 @@ test("Web Console Issue #90: schedule-form 条件门禁开关、schedule-drawer 
     api.getWorkflow = origGetWorkflow;
     clearScheduleDrawerCache();
     setState({ showScheduleModal: null, selectedScheduleKey: null, scheduleDrawerTab: "run", selectedThreadId: null, selectedThreadDetail: null, state: null });
+  }
+});
+
+test("Web Console Wave 0 回归: rotateDeviceToken 二次确认、搜索不销毁 input、settings 统一表单保留 refreshFn、无个人硬编码", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const { renderAgentsView } = await import("../src/web/views/agents.js");
+  const { renderSettingsDrawer, resetSettingsCache } = await import("../src/web/components/settings-drawer.js");
+  const { renderScheduleModal, resetScheduleModalState } = await import("../src/web/components/schedule-modal.js");
+  const { api } = await import("../src/web/api.js");
+
+  const origConfirm = globalThis.confirm;
+  const origDoc = globalThis.document;
+  const origRotateDeviceToken = api.rotateDeviceToken;
+  const origGetSettings = api.getSettings;
+  const origListControllers = api.listControllers;
+  const origSaveSettings = api.saveSettings;
+
+  globalThis.document = {
+    getElementById: () => null,
+    createElement: () => ({ className: "", textContent: "", remove() {} }),
+    body: { appendChild() {} },
+  };
+
+  try {
+    // 1) agents.js: 搜索输入只更新 #agents-list-region 不重建 #agent-search-input，且重置电脑连接命令需 confirm
+    const agents = [
+      { id: "dev-1--claude", name: "Claude Code", kind: "device-worker", device_id: "dev-1", enabled: true, online: true },
+      { id: "cloud-1", name: "云端写作", kind: "cloud", enabled: true, online: true },
+    ];
+    const devices = [{ id: "dev-1", name: "工作室 Mac", enabled: true, online: true, max_concurrent: 4 }];
+    setState({
+      agentFilter: "all",
+      agentSearch: "",
+      collapsedDeviceIds: [],
+      focusDeviceId: "",
+      state: { agents, devices, tasks: [] },
+    });
+
+    const listeners = new Map();
+    const listRegionEl = {
+      _html: "",
+      get innerHTML() { return this._html; },
+      set innerHTML(v) { this._html = String(v ?? ""); },
+      querySelector() { return null; },
+      querySelectorAll(sel) {
+        if (sel === "[data-dev-rotate]") {
+          return [...this._html.matchAll(/data-dev-rotate="([^"]+)"/g)].map((m) => ({
+            getAttribute: () => m[1],
+            addEventListener: (ev, fn) => { listeners.set(`rotate:${m[1]}:${ev}`, fn); },
+          }));
+        }
+        return [];
+      },
+    };
+    const searchInputEl = {
+      value: "",
+      addEventListener: (ev, fn) => listeners.set(`search:${ev}`, fn),
+    };
+    let rootAssignCount = 0;
+    let rootHtml = "";
+    const agentsRoot = {
+      get innerHTML() { return rootHtml; },
+      set innerHTML(v) {
+        rootAssignCount += 1;
+        rootHtml = String(v ?? "");
+        listRegionEl._html = rootHtml;
+      },
+      querySelector(sel) {
+        if (sel === "#agents-list-region") return listRegionEl;
+        if (sel === "#agent-search-input") return searchInputEl;
+        return null;
+      },
+      querySelectorAll() { return []; },
+    };
+
+    renderAgentsView(agentsRoot, async () => {});
+    assert.equal(rootAssignCount, 1);
+
+    // 触发搜索输入：仅局部更新 #agents-list-region，绝不重新赋值整个 agentsRoot.innerHTML
+    await listeners.get("search:input")({ target: { value: "云端" } });
+    assert.equal(rootAssignCount, 1, "搜索输入不得重绘外层容器以免打断中文 IME");
+    assert.ok(listRegionEl.innerHTML.includes("云端写作"));
+    assert.equal(listRegionEl.innerHTML.includes("dev-1--claude"), false);
+
+    // 清空搜索词恢复设备列表后测 [data-dev-rotate] 确认拦截
+    await listeners.get("search:input")({ target: { value: "" } });
+    const rotateCalls = [];
+    api.rotateDeviceToken = async (id) => {
+      rotateCalls.push(id);
+      return { ok: true, join_command: "ah join http://new" };
+    };
+    globalThis.confirm = () => false;
+    await listeners.get("rotate:dev-1:click")({ stopPropagation() {} });
+    assert.deepEqual(rotateCalls, [], "取消 confirm 时不得调用 rotateDeviceToken 作废旧 Token");
+
+    let refreshedOnRotate = 0;
+    const origNav = globalThis.navigator;
+    renderAgentsView(agentsRoot, async () => { refreshedOnRotate += 1; });
+    globalThis.confirm = () => true;
+    await listeners.get("rotate:dev-1:click")({ stopPropagation() {} });
+    assert.deepEqual(rotateCalls, ["dev-1"], "确认后才轮换设备 Token");
+    assert.equal(refreshedOnRotate, 1);
+    void origNav;
+
+    // 2) settings-drawer.js: 统一表单保存两块配置且保留 refreshFn
+    resetSettingsCache();
+    api.getSettings = async () => ({
+      hub_url: "https://hub.example.test",
+      public_key: "pub",
+      notifier: { feishu_webhook: "https://open.feishu.cn/hook/1", notify_on: "action" },
+      approval: { links_enabled: false, link_ttl_min: 30, timeout_min: 1440 },
+      feishu_app: {},
+    });
+    api.listControllers = async () => ({ mcp_url: "https://hub.example.test/api/v1/mcp", sessions: [], credentials: [] });
+    const savedPayloads = [];
+    api.saveSettings = async (payload) => {
+      savedPayloads.push(payload);
+      return { ok: true };
+    };
+
+    const formListeners = new Map();
+    const origFormData = globalThis.FormData;
+    globalThis.FormData = class MockFormData {
+      constructor() {
+        this._map = new Map([
+          ["public_url", "https://hub.example.test"],
+          ["notify_on", "all"],
+          ["feishu_webhook", "https://open.feishu.cn/hook/edited"],
+          ["approval_links", "on"],
+          ["approval_link_ttl_min", "45"],
+          ["approval_timeout_min", "600"],
+        ]);
+      }
+      get(k) { return this._map.get(k) ?? null; }
+    };
+    const settingsRoot = {
+      innerHTML: "",
+      querySelector(sel) {
+        if (sel === "#settings-form") {
+          return { addEventListener: (ev, fn) => formListeners.set(ev, fn) };
+        }
+        return null;
+      },
+      querySelectorAll() { return []; },
+    };
+    let settingsRefreshCalls = 0;
+    const settingsRefreshFn = async () => { settingsRefreshCalls += 1; };
+    setState({ showSettingsDrawer: true, state: { auth_required: true, hub_url: "https://hub.example.test" } });
+    try {
+      renderSettingsDrawer(settingsRoot, settingsRefreshFn);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(settingsRoot.innerHTML.includes('id="settings-form"'));
+      assert.equal(settingsRoot.innerHTML.includes("settings-notifier-form"), false);
+      assert.equal(settingsRoot.innerHTML.includes("settings-approval-form"), false);
+
+      await formListeners.get("submit")({ preventDefault() {}, target: {} });
+      assert.equal(savedPayloads.length, 1);
+      assert.equal(savedPayloads[0].feishu_webhook, "https://open.feishu.cn/hook/edited");
+      assert.equal(savedPayloads[0].approval_links, true);
+      assert.equal(savedPayloads[0].approval_link_ttl_min, "45");
+      assert.equal(settingsRefreshCalls, 1, "保存设置后必须调用 refreshFn");
+
+      // 保存后重绘出的新表单仍持有 refreshFn，再次提交仍会触发 refreshFn
+      await formListeners.get("submit")({ preventDefault() {}, target: {} });
+      assert.equal(settingsRefreshCalls, 2, "重绘后的设置抽屉不得丢失 refreshFn");
+    } finally {
+      globalThis.FormData = origFormData;
+    }
+
+    // 3) schedule-modal.js: edge 模式不包含写死的个人 iPad 续签默认值
+    setState({ showScheduleModal: "edge", state: { agents, devices, playbooks: [], hub_url: "https://hub.example.test" } });
+    resetScheduleModalState("edge");
+    const edgeModalEl = mockContainer();
+    renderScheduleModal(edgeModalEl, async () => {});
+    assert.equal(edgeModalEl.innerHTML.includes("iPad应用续签"), false);
+    assert.equal(edgeModalEl.innerHTML.includes("ipad-sign"), false);
+
+    // 4) home.js 与 threads.js 共享 task-actions.js：首页待处理同样渲染 structured-confirm-box、快捷回复与附件上传
+    const { renderHomeView } = await import("../src/web/views/home.js");
+    const origFetch = globalThis.fetch;
+    const apiFetchCalls = [];
+    globalThis.fetch = async (url, opts) => {
+      apiFetchCalls.push({ url: String(url), method: opts?.method || "GET", body: opts?.body || null });
+      return { ok: true, json: async () => ({ ok: true }) };
+    };
+    try {
+      setState({
+        state: {
+          agents: [{ id: "coder", name: "Coder", kind: "agent", enabled: true, online: true }],
+          devices: [],
+          schedules: [],
+          playbooks: [],
+          workflow_runs: [],
+          pending_actions: [
+            {
+              id: "tsk_home_ask",
+              context_id: "ctx_home_1",
+              state: "input-required",
+              title: "确认写入迁移文件",
+              to_agent_id: "coder",
+              updated_at: Date.now(),
+              messages: [
+                {
+                  kind: "question",
+                  body: "请确认是否继续修改？",
+                  data: {
+                    action_summary: "准备修改 db.mjs",
+                    diff_preview: "+ CREATE INDEX idx_test ...",
+                    options: [{ label: "继续执行", value: "继续执行" }],
+                  },
+                },
+              ],
+            },
+            {
+              id: "tsk_home_auth",
+              context_id: "ctx_home_2",
+              state: "auth-required",
+              title: "高危操作待签批",
+              to_agent_id: "coder",
+              updated_at: Date.now(),
+              messages: [
+                {
+                  kind: "auth_request",
+                  body: "准备执行高危命令",
+                  data: {
+                    action_summary: "覆盖生产配置",
+                    command_preview: "cp prod.env.new prod.env",
+                  },
+                },
+              ],
+            },
+          ],
+          recent_tasks: [],
+          attention_items: [],
+          summary: { total_tasks: 2, pending_actions: 2 },
+        },
+      });
+      const homeEl = mockContainer();
+      renderHomeView(homeEl, async () => {});
+      assert.ok(homeEl.innerHTML.includes("structured-confirm-box"), "首页待处理卡片应渲染结构化确认框");
+      assert.ok(homeEl.innerHTML.includes("准备修改 db.mjs"), "首页应展示 action_summary");
+      assert.ok(homeEl.innerHTML.includes("cp prod.env.new prod.env"), "首页审批应展示 command_preview");
+      assert.ok(homeEl.innerHTML.includes('data-quick-reply-value="继续执行"'), "首页应展示快捷回复选项按钮");
+      assert.ok(homeEl.innerHTML.includes('data-reply-file-input="tsk_home_ask"'), "首页追问卡片应提供附件上传入口");
+
+      await api.createSchedule({ name: "S1", every: "1h", task_template: { to: ["coder"], input_text: "go" } });
+      await api.upsertSchedule("s-edge", { name: "Edge", driver: "edge", every: "1d" }, "coder");
+      await api.triggerSchedule("s-edge", {}, "coder");
+      await api.ackSchedule("s-edge", "coder");
+      await api.deleteSchedule("s-edge", "coder");
+      assert.equal(apiFetchCalls.length, 5);
+      assert.ok(apiFetchCalls.every((c) => c.url.startsWith("/api/v1/schedules")), "Web Schedule API 应统一收敛为 /api/v1/schedules");
+      assert.equal(apiFetchCalls[4].url, "/api/v1/schedules/s-edge?agent_id=coder");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  } finally {
+    globalThis.confirm = origConfirm;
+    globalThis.document = origDoc;
+    api.rotateDeviceToken = origRotateDeviceToken;
+    api.getSettings = origGetSettings;
+    api.listControllers = origListControllers;
+    api.saveSettings = origSaveSettings;
+    resetSettingsCache();
+    setState({ showSettingsDrawer: false, showScheduleModal: null, agentSearch: "", state: null });
   }
 });

@@ -6,13 +6,13 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import {
   BROWSER_USER_AGENT,
-  readEnvFile,
   readLiveHubUrl,
+  resolveClientToken,
   resolveListenAddr,
+  saveConfigJson,
   writeLockedAppEnvVars,
 } from "../core/config.mjs";
 
@@ -134,24 +134,22 @@ export async function probePublicEndpoint(publicUrl, { fetchImpl = fetch, timeou
   }
 }
 
-function readNodeJson(configDir) {
+function readConfigFile(configDir) {
   const cfgPath = path.join(configDir, "config.json");
-  const legacyPath = path.join(configDir, "node.json");
-  const file = fs.existsSync(cfgPath) ? cfgPath : legacyPath;
   let raw;
   try {
-    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    raw = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
   } catch (e) {
     throw new Error(`无法读取 ${cfgPath}（请先运行 ah up 或 ah setup --mode hub）：${e.message}`);
   }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error(`${file} 根必须是 JSON 对象`);
+    throw new Error(`${cfgPath} 根必须是 JSON 对象`);
   }
-  return { file, raw };
+  return raw;
 }
 
-function writeNodeJson(file, raw, configDir = path.dirname(file)) {
-  fs.writeFileSync(file, JSON.stringify(raw, null, 2) + "\n", { mode: 0o600 });
+function writeHubConfig(configDir, raw) {
+  saveConfigJson(configDir, raw);
   if (raw?.publicUrl) {
     writeLockedAppEnvVars(configDir, { AH_PUBLIC_URL: String(raw.publicUrl).replace(/\/+$/, "") });
   } else {
@@ -159,24 +157,14 @@ function writeNodeJson(file, raw, configDir = path.dirname(file)) {
   }
 }
 
-function resolveApiTokenFromConfig(configDir, raw, env = process.env) {
-  if (raw?.apiToken && String(raw.apiToken).trim()) return String(raw.apiToken).trim();
-  let kv = {};
-  const appEnvPath = raw?.appEnv ? String(raw.appEnv).replace(/^~/, os.homedir()) : path.join(configDir, "app.env");
-  try { kv = readEnvFile(appEnvPath); } catch {}
-  return String(kv.AH_API_TOKEN ?? env.AH_API_TOKEN ?? "").trim();
-}
-
-function ensureExposeAuth(configDir, file, raw, { autoToken = false, env = process.env } = {}) {
-  const existing = resolveApiTokenFromConfig(configDir, raw, env);
+function ensureExposeAuth(configDir, { autoToken = false, env = process.env } = {}) {
+  const existing = resolveClientToken(configDir, { env, prefer: "owner" });
   if (existing) return { token: existing, generated: false };
   if (!autoToken) {
     throw new Error("拒绝无口令公网暴露：未配置机主 AH_API_TOKEN。请先在 app.env/config.json 配置 apiToken，或加上 --auto-token 自动生成强口令");
   }
-  const generated = crypto.randomBytes(18).toString("base64url");
-  const appEnvPath = writeLockedAppEnvVars(configDir, { AH_API_TOKEN: generated });
-  raw.appEnv = appEnvPath;
-  writeNodeJson(file, raw);
+  const generated = `ah_owner_${crypto.randomBytes(18).toString("base64url")}`;
+  writeLockedAppEnvVars(configDir, { AH_API_TOKEN: generated });
   return { token: generated, generated: true };
 }
 
@@ -260,10 +248,9 @@ export async function runExpose(configDir, argv = [], deps = {}) {
     return 0;
   }
 
-  let file;
   let raw;
   try {
-    ({ file, raw } = readNodeJson(configDir));
+    raw = readConfigFile(configDir);
   } catch (e) {
     errLog(`✗ ${e.message}`);
     return 1;
@@ -283,7 +270,7 @@ export async function runExpose(configDir, argv = [], deps = {}) {
     }
     if (Object.hasOwn(raw, "publicUrl")) {
       delete raw.publicUrl;
-      writeNodeJson(file, raw, configDir);
+      writeHubConfig(configDir, raw);
       log("✓ 已清空 config.json / app.env 的 publicUrl");
     } else {
       writeLockedAppEnvVars(configDir, { AH_PUBLIC_URL: null });
@@ -294,7 +281,7 @@ export async function runExpose(configDir, argv = [], deps = {}) {
 
   if (flags.action === "status") {
     const publicUrl = String(raw.publicUrl ?? env.AH_PUBLIC_URL ?? "").trim().replace(/\/+$/, "");
-    const token = resolveApiTokenFromConfig(configDir, raw, env);
+    const token = resolveClientToken(configDir, { env, prefer: "owner" });
     log(`publicUrl: ${publicUrl || "(未配置)"}`);
     log(`apiToken: ${token ? "已配置（不显示明文）" : "未配置（公网暴露存在风险！）"}`);
     try {
@@ -326,19 +313,19 @@ export async function runExpose(configDir, argv = [], deps = {}) {
     }
     let auth;
     try {
-      auth = ensureExposeAuth(configDir, file, raw, { autoToken: flags.autoToken, env });
+      auth = ensureExposeAuth(configDir, { autoToken: flags.autoToken, env });
     } catch (e) {
       errLog(`✗ ${e.message}`);
       return 1;
     }
     if (auth.generated) log("✓ 已自动生成机主 AH_API_TOKEN 并写入 0600 app.env");
     raw.publicUrl = publicUrl;
-    writeNodeJson(file, raw, configDir);
+    writeHubConfig(configDir, raw);
     log(`✓ 已将 config.json.publicUrl 更新为 ${publicUrl}`);
     const probe = await probePublicEndpoint(publicUrl, { fetchImpl: fetchFn });
     if (probe.ok) {
       log(`✓ Cloudflare 公网自检通过：Bot 探针访问 /api/v1/health 返回正常 JSON (authRequired=${probe.authRequired})`);
-      log(`✓ 公网 Web 控制台：${publicUrl}/?token=${encodeURIComponent(auth.token)}`);
+      log(`✓ 公网 Web 控制台：${publicUrl}/（请在登录页输入机主口令，或先在本机执行 ah daemon 获取一次性登录链接）`);
       return 0;
     }
     errLog(`✗ Cloudflare 公网自检未通过：${probe.error}`);
@@ -355,7 +342,7 @@ export async function runExpose(configDir, argv = [], deps = {}) {
   // 1) 强制校验机主口令，绝不无口令裸奔上公网
   let auth;
   try {
-    auth = ensureExposeAuth(configDir, file, raw, { autoToken: flags.autoToken, env });
+    auth = ensureExposeAuth(configDir, { autoToken: flags.autoToken, env });
   } catch (e) {
     errLog(`✗ ${e.message}`);
     return 1;
@@ -396,10 +383,10 @@ export async function runExpose(configDir, argv = [], deps = {}) {
 
   const publicUrl = `https://${dnsName}`;
   raw.publicUrl = publicUrl;
-  writeNodeJson(file, raw, configDir);
+  writeHubConfig(configDir, raw);
   log(`✓ Tailscale Funnel 已开启：${publicUrl} -> 127.0.0.1:${portNum}`);
   log(`✓ 已自动回填 config.json.publicUrl = ${publicUrl}`);
-  log(`✓ 公网 Web 控制台：${publicUrl}/?token=${encodeURIComponent(auth.token)}`);
+  log(`✓ 公网 Web 控制台：${publicUrl}/（请在登录页输入机主口令，或先在本机执行 ah daemon 获取一次性登录链接）`);
 
   // 4) 若本机 Hub 守护进程已在运行，顺便做一次公网端到端探针；未运行时提示如何启动
   const probe = await probePublicEndpoint(publicUrl, { fetchImpl: fetchFn });

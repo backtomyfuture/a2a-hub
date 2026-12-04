@@ -7,7 +7,6 @@ export const meta = {
   transport: "poll",
   poll_interval_min: 5,
   connect_mode: "mcp",
-  preferred_connect: "mcp",
   badge: "MCP · 推荐",
   mcp_auth_style: "oauth",
   summary_hint: "",

@@ -93,8 +93,3 @@ export function createLoopbackLoginIssuer({ ttlMs = LOOPBACK_LOGIN_TTL_MS } = {}
 
   return { issue, consume };
 }
-
-export function buildLoopbackLoginUrl(baseUrl, code) {
-  const base = String(baseUrl || "").replace(/\/+$/, "") || "http://127.0.0.1";
-  return `${base}/?${LOOPBACK_LOGIN_QUERY}=${encodeURIComponent(code)}`;
-}

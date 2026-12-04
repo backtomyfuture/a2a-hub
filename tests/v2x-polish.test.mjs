@@ -1,23 +1,43 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PassThrough } from "node:stream";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { buildDispatchWarnings } from "../src/core/hub-health.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
-import { runMcpStdioCommand } from "../src/core/mcp-server.mjs";
 import { MCP_OUTPUT_SCHEMAS } from "../src/core/mcp/output-schemas.mjs";
 import { evaluateReceiptQuality, normalizeDeliverables } from "../src/core/mcp/present.mjs";
 import { MCP_TOOL_REGISTRY } from "../src/core/mcp/tools.mjs";
-import { HubStore } from "../src/store/db.mjs";
+import { HubStore, hashToken } from "../src/store/db.mjs";
 import { renderAgentDrawer } from "../src/web/components/agent-drawer.js";
 import { renderDispatchModal, resetDispatchModalState } from "../src/web/components/dispatch-modal.js";
 import { renderSettingsDrawer, resetSettingsCache } from "../src/web/components/settings-drawer.js";
 import { setState } from "../src/web/state.js";
 import { renderThreadsView } from "../src/web/views/threads.js";
+
+function issueTestOAuthToken(store, { actorId, clientName = "Polish Test Client" } = {}) {
+  const client = store.createOAuthClient({
+    clientName,
+    redirectUris: ["http://127.0.0.1:41999/callback"],
+  });
+  const now = Date.now();
+  const accessToken = `ah_oa_${crypto.randomBytes(24).toString("base64url")}`;
+  const refreshToken = `ah_or_${crypto.randomBytes(24).toString("base64url")}`;
+  store.createOAuthGrant({
+    clientId: client.client_id,
+    clientName,
+    actorId,
+    accessTokenHash: hashToken(accessToken),
+    accessTokenExpiresAt: now + 3600_000,
+    refreshTokenHash: hashToken(refreshToken),
+    refreshTokenExpiresAt: now + 30 * 86400_000,
+    now,
+  });
+  return accessToken;
+}
 
 function callMcp(client, id, name, args = {}) {
   return client.post("/api/v1/mcp", {
@@ -144,8 +164,8 @@ test("模块 1 (#62): 模型目录/约束迁移、兼容 string[] 与派前防�
     assert.equal(oldDispatch.tasks.length, 1);
 
     // 3) 结构化模型目录 + runtime_modes + warning 约束（a2a_register）
-    const catRes = await owner.post("/api/v1/agents", { id: "cat-ag", name: "Catalog Agent", role: "worker" });
-    const catMcp = new GatewayClient(rt.url, { token: catRes.token });
+    await owner.post("/api/v1/agents", { id: "cat-ag", name: "Catalog Agent", role: "worker" });
+    const catMcp = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "cat-ag" }) });
     const regCat = parseMcp(await callMcp(catMcp, 1, "a2a_register", {
       models: [
         { id: "gpt-5.4", label: "GPT-5.4", options: { reasoning: ["medium", "high"] }, defaults: { reasoning: "high" } },
@@ -163,8 +183,8 @@ test("模块 1 (#62): 模型目录/约束迁移、兼容 string[] 与派前防�
     assert.deepEqual(regCat.constraints, [{ message: "高峰期响应较慢", severity: "warning" }]);
 
     // a2a_list_agents 与 /api/v1/state 均原样透出
-    const leaderRes = await owner.post("/api/v1/agents", { id: "m1-leader", name: "Leader", role: "leader" });
-    const leaderMcp = new GatewayClient(rt.url, { token: leaderRes.token });
+    await owner.post("/api/v1/agents", { id: "m1-leader", name: "Leader", role: "leader" });
+    const leaderMcp = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "m1-leader" }) });
     const listed = parseMcp(await callMcp(leaderMcp, 2, "a2a_list_agents", {}));
     const catCard = listed.agents.find((a) => a.id === "cat-ag");
     assert.equal(catCard.capabilities_reported, true);
@@ -320,14 +340,14 @@ test("模块 2 (#59 Phase 1) & 模块 5 (#65 Step 1): 回执质量、结构化�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "m2_owner_tok" });
-    const lRes = await owner.post("/api/v1/agents", { id: "leader-2", name: "Leader 2", role: "leader" });
-    const w1Res = await owner.post("/api/v1/agents", { id: "w-1", name: "Worker 1", role: "worker" });
-    const w2Res = await owner.post("/api/v1/agents", { id: "w-2", name: "Worker 2", role: "worker" });
-    const w3Res = await owner.post("/api/v1/agents", { id: "w-3", name: "Worker 3", role: "worker" });
+    const lRes = await owner.post("/api/v1/agents", { id: "leader-2", name: "Leader 2", role: "leader", platform: "muse" });
+    const w1Res = await owner.post("/api/v1/agents", { id: "w-1", name: "Worker 1", role: "worker", platform: "generic-http" });
+    const w2Res = await owner.post("/api/v1/agents", { id: "w-2", name: "Worker 2", role: "worker", platform: "generic-http" });
+    const w3Res = await owner.post("/api/v1/agents", { id: "w-3", name: "Worker 3", role: "worker", platform: "generic-http" });
 
-    const leaderMcp = new GatewayClient(rt.url, { token: lRes.token });
+    const leaderMcp = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "leader-2" }) });
     const w1Client = new GatewayClient(rt.url, { token: w1Res.token });
-    const w1Mcp = new GatewayClient(rt.url, { token: w1Res.token });
+    const w1Mcp = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "w-1" }) });
     const w2Client = new GatewayClient(rt.url, { token: w2Res.token });
     const w3Client = new GatewayClient(rt.url, { token: w3Res.token });
 
@@ -359,7 +379,7 @@ test("模块 2 (#59 Phase 1) & 模块 5 (#65 Step 1): 回执质量、结构化�
 
     await owner.post(`/api/v1/tasks/${t1.id}/reply`, { body: "staging" });
     await w1Client.claimTask(t1.id);
-    await w1Client.post(`/api/v1/tasks/${t1.id}/auth-request`, {
+    await w1Client.post(`/api/v1/tasks/${t1.id}/auth`, {
       reason: "需要修改生产配置",
       action_summary: "写入 /etc/app/prod.env",
       diff_preview: "+FEATURE_X=1",
@@ -374,6 +394,15 @@ test("模块 2 (#59 Phase 1) & 模块 5 (#65 Step 1): 回执质量、结构化�
     // 机主 Ed25519 签名放行
     await owner.post(`/api/v1/approvals/${t1.id}/decide`, { decision: "approve" });
     await w1Client.claimTask(t1.id);
+    // 完单交付物校验（XSS 拦截 + 同 URL 去重）
+    const badDelivRes = await callMcp(w1Mcp, 301, "a2a_submit_receipt", {
+      task_id: t1.id,
+      status: "completed",
+      summary: "bad",
+      text: "bad",
+      deliverables: [{ type: "link", url: "javascript:alert(1)" }],
+    });
+    assert.equal(badDelivRes.result.isError, true);
     await callMcp(w1Mcp, 3, "a2a_submit_receipt", {
       task_id: t1.id,
       status: "completed",
@@ -381,22 +410,10 @@ test("模块 2 (#59 Phase 1) & 模块 5 (#65 Step 1): 回执质量、结构化�
       text: "详细测试报告正文...",
       deliverables: [
         { type: "pr", url: "https://github.com/acme/a2a-hub/pull/88", title: "Fix race", state: "open" },
-      ],
-    });
-    // 追加交付物（幂等去重 + XSS 拦截）
-    await assert.rejects(
-      () => w1Client.post(`/api/v1/tasks/${t1.id}/deliverables`, {
-        deliverables: [{ type: "link", url: "javascript:alert(1)" }],
-      }),
-      (err) => err.status === 400 && err.code === "invalid_deliverable_url"
-    );
-    const addedDeliv = await w1Client.post(`/api/v1/tasks/${t1.id}/deliverables`, {
-      deliverables: [
         { type: "doc", url: "https://docs.example.com/report", title: "验收报告" },
         { type: "pr", url: "https://github.com/acme/a2a-hub/pull/88", title: "Fix race", state: "merged" },
       ],
     });
-    assert.equal(addedDeliv.deliverables.length, 2);
 
     // t2: 仅提交 summary，无 text -> summary_only
     await w2Client.claimTask(t2.id);
@@ -407,11 +424,11 @@ test("模块 2 (#59 Phase 1) & 模块 5 (#65 Step 1): 回执质量、结构化�
     await w3Client.complete(t3.id, { summary: "   ", text: "\n" });
 
     // 校验各 MCP/HTTP 读口透出 receipt_quality 与 deliverables
-    const getT1 = parseMcp(await callMcp(leaderMcp, 4, "a2a_get_task", { task_id: t1.id }));
+    const getT1 = parseMcp(await callMcp(leaderMcp, 4, "a2a_inspect", { view: "task", task_id: t1.id }));
     assert.equal(getT1.receipt_quality, "verified");
     assert.equal(getT1.deliverables.length, 2);
 
-    const getT3 = parseMcp(await callMcp(leaderMcp, 5, "a2a_get_task", { task_id: t3.id }));
+    const getT3 = parseMcp(await callMcp(leaderMcp, 5, "a2a_inspect", { view: "task", task_id: t3.id }));
     assert.equal(getT3.receipt_quality, "empty");
 
     const upd = parseMcp(await callMcp(leaderMcp, 6, "a2a_check_updates", {}));
@@ -490,12 +507,12 @@ test("模块 3 (#64): 长线程 3 页增量续读、超长正文分段、cursor 
 
   try {
     const owner = new GatewayClient(rt.url, { token: "m3_owner_tok" });
-    const l1Res = await owner.post("/api/v1/agents", { id: "l1", name: "Leader One", role: "leader" });
-    const l2Res = await owner.post("/api/v1/agents", { id: "l2", name: "Leader Two", role: "leader" });
-    const wRes = await owner.post("/api/v1/agents", { id: "worker-m3", name: "Worker M3", role: "worker" });
+    await owner.post("/api/v1/agents", { id: "l1", name: "Leader One", role: "leader" });
+    await owner.post("/api/v1/agents", { id: "l2", name: "Leader Two", role: "leader" });
+    const wRes = await owner.post("/api/v1/agents", { id: "worker-m3", name: "Worker M3", role: "worker", platform: "generic-http" });
 
-    const l1Mcp = new GatewayClient(rt.url, { token: l1Res.token });
-    const l2Mcp = new GatewayClient(rt.url, { token: l2Res.token });
+    const l1Mcp = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "l1" }) });
+    const l2Mcp = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "l2" }) });
     const wClient = new GatewayClient(rt.url, { token: wRes.token });
 
     // 1) 构造 50 条任务的长线程
@@ -626,7 +643,7 @@ test("模块 3 (#64): 长线程 3 页增量续读、超长正文分段、cursor 
     const filteredTitle = parseMcp(await callMcp(l1Mcp, 10, "a2a_list_threads", { title_contains: "alpha batch 3" }));
     assert.equal(filteredTitle.count, 1);
 
-    // 3) a2a_search_threads & HTTP /threads/search：标题优先 > 任务标题 > 正文，不写水位
+    // 3) a2a_list_threads(query) & HTTP /threads/search：标题优先 > 任务标题 > 正文，不写水位
     const titleHitThread = rt.taskService.dispatchTasks({
       fromNode: "l2",
       to: "worker-m3",
@@ -643,7 +660,7 @@ test("模块 3 (#64): 长线程 3 页增量续读、超长正文分段、cursor 
     const l1WmBefore = rt.store.getWatermark("l1");
     const l2WmBefore = rt.store.getWatermark("l2");
 
-    const searchAll = parseMcp(await callMcp(l1Mcp, 11, "a2a_search_threads", {
+    const searchAll = parseMcp(await callMcp(l1Mcp, 11, "a2a_list_threads", {
       query: "UNIQUE_SEARCH_TERM",
       scope: "all",
     }));
@@ -653,7 +670,7 @@ test("模块 3 (#64): 长线程 3 页增量续读、超长正文分段、cursor 
     assert.equal(searchAll.results[1].context_id, bodyHitThread.context_id);
     assert.equal(searchAll.results[1].match_in, "body");
 
-    const searchMine = parseMcp(await callMcp(l1Mcp, 12, "a2a_search_threads", {
+    const searchMine = parseMcp(await callMcp(l1Mcp, 12, "a2a_list_threads", {
       query: "UNIQUE_SEARCH_TERM",
       scope: "mine",
     }));
@@ -669,7 +686,7 @@ test("模块 3 (#64): 长线程 3 页增量续读、超长正文分段、cursor 
     assert.equal(httpSearch.results[0].context_id, titleHitThread.context_id);
 
     // l2 访问只读检索，同样不写任何水位
-    const l2Search = parseMcp(await callMcp(l2Mcp, 13, "a2a_search_threads", { query: "UNIQUE_MIDDLE_TOKEN" }));
+    const l2Search = parseMcp(await callMcp(l2Mcp, 13, "a2a_list_threads", { query: "UNIQUE_MIDDLE_TOKEN" }));
     assert.equal(l2Search.count, 1);
     assert.equal(rt.store.getWatermark("l2"), l2WmBefore);
   } finally {
@@ -678,7 +695,7 @@ test("模块 3 (#64): 长线程 3 页增量续读、超长正文分段、cursor 
   }
 });
 
-test("模块 4 (#73 阶段 B): 旧 Leader 转控制出口保留历史与水位、clientInfo.name 采集与 stdio 裸跑 stderr 提醒", async () => {
+test("模块 4 (#73 阶段 B): OAuth 控制端 clientInfo.name 采集、设置抽屉展示及已移除转换/stdio 接口", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-m4-"));
   const rt = await startHubRuntime({
     configDir: dir,
@@ -689,68 +706,22 @@ test("模块 4 (#73 阶段 B): 旧 Leader 转控制出口保留历史与水位�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "m4_owner_tok" });
-    const legacyLeader = await owner.post("/api/v1/agents", {
+    await owner.post("/api/v1/agents", {
       id: "muse-legacy",
       name: "书房的 Muse",
       role: "leader",
     });
-    const worker = await owner.post("/api/v1/agents", {
-      id: "w-m4",
-      name: "Worker M4",
-      role: "worker",
-    });
-    const legacyMcp = new GatewayClient(rt.url, { token: legacyLeader.token });
-    const wClient = new GatewayClient(rt.url, { token: worker.token });
 
-    // 先以旧 Leader 身份派单并推进水位
-    const d1 = parseMcp(await callMcp(legacyMcp, 1, "a2a_dispatch_task", {
-      to: "w-m4",
-      title: "历史任务",
-      input_text: "hi",
-    }));
-    await wClient.claimTask(d1.tasks[0].id);
-    await wClient.complete(d1.tasks[0].id, { summary: "ok", text: "done" });
-    const updBefore = parseMcp(await callMcp(legacyMcp, 2, "a2a_check_updates", {}));
-    assert.equal(updBefore.updates.length, 1);
-    const wmBefore = rt.store.getWatermark("muse-legacy");
-    assert.ok(wmBefore > 0);
+    // convert-to-controller 接口已移除，返回 404
+    await assert.rejects(
+      () => owner.post("/api/v1/admin/agents/muse-legacy/convert-to-controller", {}),
+      (err) => err.status === 404
+    );
 
-    // 创建一个关联该 Leader 的 OAuth grant，验证转换后迁移为 controller
-    const client = rt.store.createOAuthClient({ clientName: "Claude Desktop", redirectUris: ["http://127.0.0.1/cb"] });
-    const grant = rt.store.createOAuthGrant({
-      clientId: client.client_id,
-      actorKind: "agent",
-      actorId: "muse-legacy",
-      accessTokenHash: "acc_hash_1",
-      accessTokenExpiresAt: Date.now() + 3600_000,
-      refreshTokenHash: "ref_hash_1",
-      refreshTokenExpiresAt: Date.now() + 86400_000,
-    });
-
-    // GET /api/v1/admin/controllers 列出 convertible_leaders
-    const ctlsBefore = await owner.get("/api/v1/admin/controllers");
-    assert.equal(ctlsBefore.convertible_leaders.length, 1);
-    assert.equal(ctlsBefore.convertible_leaders[0].id, "muse-legacy");
-
-    // 一键转为控制出口凭证
-    const conv = await owner.post("/api/v1/admin/agents/muse-legacy/convert-to-controller", {});
-    assert.equal(conv.ok, true);
-    assert.equal(conv.controller.id, "muse-legacy");
-    assert.ok(conv.token.startsWith("ah_ctl_"));
-    assert.equal(rt.store.getAgent("muse-legacy"), null, "旧 Leader 应从 agents 移除");
-    assert.equal(rt.store.getWatermark("muse-legacy"), wmBefore, "已读水位必须完整保留");
-    assert.equal(rt.store.getOAuthGrant(grant.id).actor_kind, "controller", "OAuth grant 应迁移为 controller");
-
-    // 旧 ah_ag_ Token 立即失效
-    const oldTokenResp = await fetch(`${rt.url}/api/v1/mcp`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${legacyLeader.token}` },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-    });
-    assert.equal(oldTokenResp.status, 401);
-
-    // 新 ah_ctl_ Token 带 clientInfo.name 调用 initialize，采集 client_label
-    const newCtlMcp = new GatewayClient(rt.url, { token: conv.token });
+    // OAuth 控制端带 clientInfo.name 调用 initialize，采集 client_label
+    const { controller } = rt.store.createController({ name: "我的 Claude Code" });
+    const ctlOAuthToken = issueTestOAuthToken(rt.store, { actorId: controller.id, clientName: "Claude Code" });
+    const newCtlMcp = new GatewayClient(rt.url, { token: ctlOAuthToken });
     await newCtlMcp.post("/api/v1/mcp", {
       jsonrpc: "2.0",
       id: 1,
@@ -758,36 +729,9 @@ test("模块 4 (#73 阶段 B): 旧 Leader 转控制出口保留历史与水位�
       params: { protocolVersion: "2025-03-26", clientInfo: { name: "Claude Code CLI", version: "2.1.0" } },
     });
     const ctlsAfter = await owner.get("/api/v1/admin/controllers");
-    assert.equal(ctlsAfter.convertible_leaders.length, 0);
-    assert.equal(ctlsAfter.sessions[0].controller_id, "muse-legacy");
+    assert.equal(ctlsAfter.convertible_leaders, undefined);
+    assert.equal(ctlsAfter.sessions[0].controller_id, controller.id);
     assert.equal(ctlsAfter.sessions[0].client_label, "Claude Code CLI");
-
-    // 新凭证续读水位不重读旧任务，且新派任务可正常拿到回执
-    const updAfterConv = parseMcp(await callMcp(newCtlMcp, 2, "a2a_check_updates", {}));
-    assert.equal(updAfterConv.updates.length, 0);
-
-    // 裸跑 ah mcp（回退读 owner token）向 stderr 输出提示，绝不污染 stdout
-    fs.writeFileSync(path.join(dir, "app.env"), "AH_API_TOKEN=m4_owner_tok\n", "utf8");
-    const stdin = new PassThrough();
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    let outBuf = "";
-    let errBuf = "";
-    stdout.on("data", (d) => { outBuf += d.toString("utf8"); });
-    stderr.on("data", (d) => { errBuf += d.toString("utf8"); });
-    const stdioPromise = runMcpStdioCommand(["--hub", rt.url], {
-      configDir: dir,
-      stdin,
-      stdout,
-      stderr,
-      env: {},
-      signals: null,
-    });
-    stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) + "\n");
-    stdin.end();
-    await stdioPromise;
-    assert.ok(errBuf.includes("ah mcp --token ah_ctl_"), "裸跑回退机主口令时应在 stderr 提醒");
-    assert.equal(JSON.parse(outBuf.trim()).id, 1, "stdout 必须保持纯净 JSON-RPC");
 
     // 设置抽屉 UI 展示 client_label，且不再展示旧总管迁移卡与工程术语
     resetSettingsCache();
@@ -802,10 +746,7 @@ test("模块 4 (#73 阶段 B): 旧 Leader 转控制出口保留历史与水位�
         return {
           ok: true,
           status: 200,
-          json: async () => ({
-            ...ctlsAfter,
-            convertible_leaders: [{ id: "old-l", name: "Old Leader", platform: "generic-poll" }],
-          }),
+          json: async () => ctlsAfter,
         };
       }
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
@@ -828,22 +769,18 @@ test("模块 4 (#73 阶段 B): 旧 Leader 转控制出口保留历史与水位�
   }
 });
 
-test("模块 6 (#67): 全部 25 个 MCP 工具 annotations 与 outputSchema 逐项语义对齐", () => {
-  assert.equal(MCP_TOOL_REGISTRY.length, 25);
-  assert.equal(Object.keys(MCP_OUTPUT_SCHEMAS).length, 25);
+test("模块 6 (#67): 全部 19 个 MCP 工具 annotations 与 outputSchema 逐项语义对齐", () => {
+  assert.equal(MCP_TOOL_REGISTRY.length, 19);
+  assert.equal(Object.keys(MCP_OUTPUT_SCHEMAS).length, 19);
 
   const byName = new Map(MCP_TOOL_REGISTRY.map((e) => [e.tool.name, e.tool]));
 
   const readOnlyTools = [
     "a2a_list_agents",
     "a2a_list_playbooks",
-    "a2a_get_workflow",
-    "a2a_hub_status",
     "a2a_list_threads",
     "a2a_get_thread",
-    "a2a_get_task",
     "a2a_inspect",
-    "a2a_search_threads",
     "a2a_list_schedules",
     "a2a_read_file",
   ];
@@ -864,7 +801,7 @@ test("模块 6 (#67): 全部 25 个 MCP 工具 annotations 与 outputSchema 逐�
     assert.equal(ann?.openWorldHint, false, `${name} openWorldHint`);
   }
 
-  for (const name of ["a2a_dispatch_task", "a2a_start_workflow", "a2a_relay_task", "a2a_run_schedule_now"]) {
+  for (const name of ["a2a_dispatch_task", "a2a_start_workflow", "a2a_run_schedule_now"]) {
     const ann = byName.get(name)?.annotations;
     assert.equal(ann?.readOnlyHint, false, `${name} readOnlyHint`);
     assert.equal(ann?.destructiveHint, false, `${name} destructiveHint`);
@@ -886,7 +823,7 @@ test("模块 6 (#67): 全部 25 个 MCP 工具 annotations 与 outputSchema 逐�
     assert.equal(ann?.openWorldHint, false);
   }
 
-  for (const name of ["a2a_upload_file", "a2a_prepare_upload", "a2a_check_updates", "a2a_claim_task", "a2a_submit_receipt"]) {
+  for (const name of ["a2a_upload_file", "a2a_check_updates", "a2a_claim_task", "a2a_submit_receipt"]) {
     const ann = byName.get(name)?.annotations;
     assert.equal(ann?.readOnlyHint, false);
     assert.equal(ann?.destructiveHint, false);
@@ -910,20 +847,20 @@ test("三方对抗评审回归: 审批字段防覆写、协作流空回执拦截
 
   try {
     const owner = new GatewayClient(rt.url, { token: "rev_owner_tok" });
-    const w1 = await owner.post("/api/v1/agents", { id: "rev-w1", name: "审查助手1", role: "worker" });
-    const w2 = await owner.post("/api/v1/agents", { id: "rev-w2", name: "审查助手2", role: "worker" });
-    const l1 = await owner.post("/api/v1/agents", { id: "rev-leader", name: "审查总管", role: "leader" });
+    const w1 = await owner.post("/api/v1/agents", { id: "rev-w1", name: "审查助手1", role: "worker", platform: "generic-http" });
+    const w2 = await owner.post("/api/v1/agents", { id: "rev-w2", name: "审查助手2", role: "worker", platform: "generic-http" });
+    const l1 = await owner.post("/api/v1/agents", { id: "rev-leader", name: "审查总管", role: "leader", platform: "muse" });
     const dev = await owner.post("/api/v1/devices", { id: "rev-dev", name: "测试电脑" });
     const w1Client = new GatewayClient(rt.url, { token: w1.token });
     const w2Client = new GatewayClient(rt.url, { token: w2.token });
     const l1Client = new GatewayClient(rt.url, { token: l1.token });
     const devClient = new GatewayClient(rt.url, { token: dev.token });
 
-    // 1) GLM P0-1: HTTP /auth-request 与 /ask 严禁通过 data 覆盖可信审批/追问字段或伪造 decision/signature
+    // 1) GLM P0-1: HTTP /auth 与 /ask 严禁通过 data 覆盖可信审批/追问字段或伪造 decision/signature
     const dAuth = await owner.post("/api/v1/tasks", { to: "rev-w1", title: "高危审批防覆写", input_text: "test" });
     const tAuthId = dAuth.tasks[0].id;
     await w1Client.claimTask(tAuthId);
-    const authRes = await w1Client.post(`/api/v1/tasks/${tAuthId}/auth-request`, {
+    const authRes = await w1Client.post(`/api/v1/tasks/${tAuthId}/auth`, {
       reason: "真实原因",
       command_preview: "rm -rf /tmp/demo",
       risk_level: "high",
@@ -969,12 +906,6 @@ test("三方对抗评审回归: 审批字段防覆写、协作流空回执拦截
 
     const dMetaOnly = await owner.post("/api/v1/tasks", { to: "rev-w1", title: "仅元数据空输出", input_text: "empty" });
     const tMetaId = dMetaOnly.tasks[0].id;
-    await assert.rejects(
-      () => owner.post(`/api/v1/tasks/${tMetaId}/deliverables`, {
-        deliverables: [{ url: "https://example.com/premature" }],
-      }),
-      (err) => err?.status === 409 || /不允许追加交付物/.test(String(err?.message || ""))
-    );
     await w1Client.claimTask(tMetaId);
     await w1Client.complete(tMetaId, {
       summary: "",
@@ -1014,22 +945,33 @@ test("三方对抗评审回归: 审批字段防覆写、协作流空回执拦截
     await l1Client.complete(sumTaskId, { summary: "汇总完成", text: "综合两人报告后的最终结论" });
     assert.equal(rt.store.getWorkflowRun(wfRunId).status, "completed");
 
-    // 4) GLM P1-1 + Grok P2: hub:// 路径穿越拦截、合法 hub:// 自动标 artifact、device Token 调 /deliverables 403
+    // 4) GLM P1-1: 完单 hub:// 路径穿越拦截、合法 hub:// 自动标 artifact，且废弃 /deliverables 与 /auth-request 路由返回 404
+    const dDeliv = await owner.post("/api/v1/tasks", { to: "rev-w1", title: "交付物安全校验", input_text: "deliv" });
+    const tDelivId = dDeliv.tasks[0].id;
+    await w1Client.claimTask(tDelivId);
     await assert.rejects(
-      () => owner.post(`/api/v1/tasks/${tDataId}/deliverables`, {
+      () => w1Client.complete(tDelivId, {
+        summary: "bad",
+        text: "bad",
         deliverables: [{ url: "hub://files/0123456789abcdef/../../etc" }],
       }),
       /400|非法交付物链接/
     );
-    const hubDeliv = await owner.post(`/api/v1/tasks/${tDataId}/deliverables`, {
+    const hubDelivDone = await w1Client.complete(tDelivId, {
+      summary: "ok",
+      text: "ok",
       deliverables: [{ url: "hub://files/0123456789abcdef" }],
     });
-    assert.equal(hubDeliv.deliverables[0].type, "artifact");
+    assert.equal(hubDelivDone.task.deliverables[0].type, "artifact");
     await assert.rejects(
-      () => devClient.post(`/api/v1/tasks/${tDataId}/deliverables`, {
+      () => owner.post(`/api/v1/tasks/${tDataId}/deliverables`, {
         deliverables: [{ url: "https://example.com/report" }],
       }),
-      (err) => err?.status === 403 || /仅机主/.test(String(err?.message || ""))
+      (err) => err?.status === 404
+    );
+    await assert.rejects(
+      () => w1Client.post(`/api/v1/tasks/${tDataId}/auth-request`, { reason: "deprecated" }),
+      (err) => err?.status === 404
     );
 
     // 5) Grok P1-2 + GLM P2-1/P2-6: 非 workflow 多人扇出失败后重试，对账卡折叠为 2 位 Agent 且保留「交给总管汇总 →」
@@ -1056,17 +998,13 @@ test("三方对抗评审回归: 审批字段防覆写、协作流空回执拦截
     assert.ok(threadRoot.innerHTML.includes("交给总管汇总 →"), "重试任务不应误判为已汇总而藏起汇总按钮");
     setState({ state: null, selectedThreadId: null, selectedThreadDetail: null });
 
-    // 6) Muse P1-2: 旧 Leader 名下仍有待执行接收任务时，convert-to-controller 应 409 active_tasks_exist 拦截
-    const inboxForLeader = await owner.post("/api/v1/tasks", { to: "rev-leader", title: "在飞接收任务", input_text: "do" });
+    // 6) 已移除 convert-to-controller 端点，调用返回 404
     await assert.rejects(
       () => owner.post("/api/v1/admin/agents/rev-leader/convert-to-controller", {}),
-      /409|待执行的接收任务/
+      (err) => err.status === 404
     );
-    await owner.post(`/api/v1/tasks/${inboxForLeader.tasks[0].id}/cancel`, { reason: "清理后迁移" });
-    const convOk = await owner.post("/api/v1/admin/agents/rev-leader/convert-to-controller", {});
-    assert.equal(convOk.ok, true);
 
-    // 7) Muse P2 + GLM P1-2 + Grok P2: 超长 query 400、同毫秒双线程 cursor 翻页稳定、scope=mine 不泄他人标题、ah mcp 传 ah_ag_ 不误报
+    // 7) Muse P2 + GLM P1-2 + Grok P2: 超长 query 400、同毫秒双线程 cursor 翻页稳定、scope=mine 不泄他人标题、/api/v1/mcp 拒绝 ah_ag_
     await assert.rejects(
       () => owner.get(`/api/v1/threads/search?q=${"x".repeat(201)}`),
       /400|200/
@@ -1092,23 +1030,12 @@ test("三方对抗评审回归: 审批字段防覆写、协作流空回执拦截
     assert.equal(w2Search.count, 1);
     assert.equal(w2Search.results[0].title, "给w2的子任务", "scope=mine 不得泄露调用方无权看见的首条任务标题");
 
-    const stdin = new PassThrough();
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    let errBuf = "";
-    stderr.on("data", (d) => { errBuf += d.toString("utf8"); });
-    const stdioRun = runMcpStdioCommand(["--hub", rt.url], {
-      configDir: dir,
-      stdin,
-      stdout,
-      stderr,
-      env: { AH_API_TOKEN: w1.token },
-      signals: null,
+    const staticMcpRes = await fetch(`${rt.url}/api/v1/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${w1.token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
-    stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) + "\n");
-    stdin.end();
-    await stdioRun;
-    assert.equal(errBuf, "", "AH_API_TOKEN 为 ah_ag_ 时不应误报已回退使用机主口令");
+    assert.equal(staticMcpRes.status, 401);
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

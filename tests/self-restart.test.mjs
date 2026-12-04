@@ -411,3 +411,71 @@ test("ah update: 守护进程推迟重启时按成功返回，不宣称已经重
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("service --uninstall: darwin / linux / win32 与 --remove 语义一致，不误触发安装", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-svc-uninstall-"));
+  const cfg = path.join(dir, "cfg");
+  const home = path.join(dir, "home");
+  fs.mkdirSync(cfg, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(cfg, "config.json"), JSON.stringify({ mode: "device", deviceId: "mini" }));
+
+  try {
+    // 1) darwin: 应 bootout 并删除 plist，绝不 bootstrap
+    const darwinCalls = [];
+    const plistPath = path.join(home, "Library", "LaunchAgents", "ah-node.mini.plist");
+    fs.mkdirSync(path.dirname(plistPath), { recursive: true });
+    fs.writeFileSync(plistPath, "<plist/>", "utf8");
+    const rcDarwin = await service(cfg, { uninstall: true, name: "ah-node.mini" }, dir, {
+      platform: "darwin",
+      homedir: () => home,
+      getuid: () => 501,
+      execFileSync: (cmd, args) => {
+        darwinCalls.push([cmd, ...args]);
+        return "";
+      },
+      sleep: async () => {},
+    });
+    assert.equal(rcDarwin, 0);
+    assert.equal(fs.existsSync(plistPath), false);
+    assert.ok(darwinCalls.some((c) => c[0] === "launchctl" && c[1] === "bootout"));
+    assert.equal(darwinCalls.some((c) => c[0] === "launchctl" && c[1] === "bootstrap"), false);
+
+    // 2) linux: 应 disable --now 并删除 unit，绝不 enable/restart
+    const linuxCalls = [];
+    const unitPath = path.join(home, ".config", "systemd", "user", "ah-mini.service");
+    fs.mkdirSync(path.dirname(unitPath), { recursive: true });
+    fs.writeFileSync(unitPath, "[Unit]\n", "utf8");
+    const rcLinux = await service(cfg, { uninstall: true, scope: "user" }, dir, {
+      platform: "linux",
+      homedir: () => home,
+      getuid: () => 1000,
+      execFileSync: (cmd, args) => {
+        linuxCalls.push([cmd, ...args]);
+        return "";
+      },
+      sleep: async () => {},
+    });
+    assert.equal(rcLinux, 0);
+    assert.equal(fs.existsSync(unitPath), false);
+    assert.ok(linuxCalls.some((c) => c[0] === "systemctl" && c.includes("disable")));
+    assert.equal(linuxCalls.some((c) => c[0] === "systemctl" && (c.includes("enable") || c.includes("restart"))), false);
+
+    // 3) win32: 应删除计划任务，绝不 /Create
+    const winCalls = [];
+    const rcWin = await service(cfg, { uninstall: true }, dir, {
+      platform: "win32",
+      homedir: () => home,
+      execFileSync: (cmd, args) => {
+        winCalls.push([path.basename(String(cmd)).toLowerCase(), ...args]);
+        return "";
+      },
+      sleep: async () => {},
+    });
+    assert.equal(rcWin, 0);
+    assert.ok(winCalls.some((c) => c[0] === "schtasks" && c.includes("/Delete")));
+    assert.equal(winCalls.some((c) => c[0] === "schtasks" && c.includes("/Create")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -106,7 +106,8 @@ test("Gateway HTTP: 完整闭环 (Hub 启动 -> 设备同步 -> 独立 Agent 注
     assert.equal(done.task.state, "completed");
 
     // 定时自报 missed 检测与丰富执行轨迹聚合
-    await leaderClient.put("/api/v1/agents/muse-cloud/schedules/morning", {
+    await leaderClient.put("/api/v1/schedules/morning", {
+      agent_id: "muse-cloud",
       name: "早报巡检",
       cron_expr: "0 9 * * *",
       interval_min: 1,
@@ -117,7 +118,8 @@ test("Gateway HTTP: 完整闭环 (Hub 启动 -> 设备同步 -> 独立 Agent 注
     assert.equal(schRes.schedules[0].health, "missed");
 
     // 外部旧版 PUT run:true 兼容为一次无副作用成功打卡（不往自身收件箱派发待办任务）
-    const trig = await leaderClient.put("/api/v1/agents/muse-cloud/schedules/check-live", {
+    const trig = await leaderClient.put("/api/v1/schedules/check-live", {
+      agent_id: "muse-cloud",
       name: "实时巡检",
       cron_expr: "*/15 * * * *",
       interval_min: 15,
@@ -134,7 +136,7 @@ test("Gateway HTTP: 完整闭环 (Hub 启动 -> 设备同步 -> 独立 Agent 注
     assert.equal(liveSch.recent_runs[0].state, "completed");
     assert.ok(liveSch.last_context_id);
 
-    await leaderClient.del("/api/v1/agents/muse-cloud/schedules/check-live");
+    await leaderClient.del("/api/v1/schedules/check-live?agent_id=muse-cloud");
     const schRes3 = await owner.get("/api/v1/schedules");
     assert.equal(schRes3.schedules.some((x) => x.id === "check-live"), false);
 
@@ -261,7 +263,12 @@ test("HTTP Optimization: /api/v1/state 裁剪大字段、gzip 压缩、AH_NO_DEV
     assert.equal(rt.deviceDaemon, null, "AH_NO_DEVICE=1 应禁用本机 DeviceDaemon");
 
     const owner = new GatewayClient(rt.url, { token: "opt_owner_tok" });
-    const ag = await owner.post("/api/v1/agents", { id: "worker-x", name: "Worker X", summary: "测试" });
+    const ag = await owner.post("/api/v1/agents", {
+      id: "worker-x",
+      name: "Worker X",
+      platform: "generic-http",
+      summary: "测试",
+    });
     const workerClient = new GatewayClient(rt.url, { token: ag.token });
 
     const bigPrompt = "P".repeat(2500);
@@ -347,7 +354,13 @@ test("Task Exit & Schedule Ack HTTP: 仅机主可消红/重试/删除/定时忽�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "exit_owner_tok" });
-    const ag = await owner.post("/api/v1/agents", { id: "bot-a", name: "Bot A", role: "worker", summary: "执行" });
+    const ag = await owner.post("/api/v1/agents", {
+      id: "bot-a",
+      name: "Bot A",
+      role: "worker",
+      platform: "generic-http",
+      summary: "执行",
+    });
     const botClient = new GatewayClient(rt.url, { token: ag.token });
 
     // 1) 创建并失败两条任务
@@ -408,7 +421,8 @@ test("Task Exit & Schedule Ack HTTP: 仅机主可消红/重试/删除/定时忽�
     assert.equal(schList.find((x) => x.id === "daily-job").health, "healthy");
 
     // 超时未报 (missed) 也可通过 /ack 顺延到下一个周期并消红
-    await botClient.put("/api/v1/agents/bot-a/schedules/missed-job", {
+    await botClient.put("/api/v1/schedules/missed-job", {
+      agent_id: "bot-a",
       name: "超时巡检",
       interval_min: 1,
       last_run_at: Date.now() - 180_000,
@@ -423,14 +437,15 @@ test("Task Exit & Schedule Ack HTTP: 仅机主可消红/重试/删除/定时忽�
 
     // 5) 中台定时任务处于 failing 且已到期（next_run_at <= now）时，ack 只消红、绝不跳过本轮排期；
     //    且重试该定时任务不篡改 last_run_at / last_tick_at 跑批时钟。
-    await owner.put("/api/v1/agents/bot-a/schedules/hub-due", {
+    await owner.put("/api/v1/schedules/hub-due", {
+      agent_id: "bot-a",
       name: "中台到期待跑",
       driver: "hub",
       cron_expr: "0 * * * *",
       summary: "每小时检查",
       task_template: { to: ["bot-a"], title: "每小时检查", input_text: "check" },
     });
-    const trigHub = await owner.post("/api/v1/agents/bot-a/schedules/hub-due/trigger", {});
+    const trigHub = await owner.post("/api/v1/schedules/hub-due/trigger", { agent_id: "bot-a" });
     const hubTaskId = trigHub.task.id;
     await botClient.claimTask(hubTaskId);
     await botClient.fail(hubTaskId, { error: "temp_err", retryable: false });
@@ -448,12 +463,12 @@ test("Task Exit & Schedule Ack HTTP: 仅机主可消红/重试/删除/定时忽�
     // 两次 per_run 失败（T1 较旧、T2 较新）：
     // 重试较旧的 T1 并完成它，不得涂绿较新的 T2，也不得改动 last_run_at / last_tick_at / next_run_at；
     // 重试最新的 T2 并完成它，健康状态恢复 completed 但跑批时钟仍保持原排期不变。
-    const trigT1 = await owner.post("/api/v1/agents/bot-a/schedules/hub-due/trigger", {});
+    const trigT1 = await owner.post("/api/v1/schedules/hub-due/trigger", { agent_id: "bot-a" });
     const t1Id = trigT1.task.id;
     await botClient.claimTask(t1Id);
     await botClient.fail(t1Id, { error: "t1_err", retryable: false });
 
-    const trigT2 = await owner.post("/api/v1/agents/bot-a/schedules/hub-due/trigger", {});
+    const trigT2 = await owner.post("/api/v1/schedules/hub-due/trigger", { agent_id: "bot-a" });
     const t2Id = trigT2.task.id;
     await botClient.claimTask(t2Id);
     await botClient.fail(t2Id, { error: "t2_err", retryable: false });
