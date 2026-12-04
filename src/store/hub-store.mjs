@@ -11,12 +11,15 @@ import {
   normalizeRuntimeModes,
 } from "../core/capabilities.mjs";
 import { normalizeThinkingLevel, normalizeThinkingLevelsList } from "../core/thinking.mjs";
-import { FILE_ID_RE, PENDING_FILE_SHA256, extractHubFileId } from "./files.mjs";
+import { FILE_ID_RE, extractHubFileId } from "./files.mjs";
 import {
   applyAgentMigrations,
   applyScheduleMigrations,
   applyTaskMigrations,
+  applyV2ControllerMergeMigration,
+  applyV3DropInternalColumnsMigration,
   applyWorkflowRunMigrations,
+  CURRENT_SCHEMA_VERSION,
   SCHEMA_SQL,
 } from "./schema.mjs";
 import {
@@ -61,11 +64,19 @@ export class HubStore {
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA journal_size_limit = 16777216;");
     this.db.exec(SCHEMA_SQL);
-    this.migrateAgentsSchema();
-    this.migrateTasksSchema();
-    this.migrateWorkflowRunsSchema();
-    this.migrateSchedulesSchema();
-    this.backfillFileLinks();
+    // 仅当未记录 schema_version 或版本落后时执行增量迁移与附件回填，避免已升级库每次启动重复全表扫描。
+    const rawSchemaVersion = Number(this.getMeta("schema_version", "0"));
+    const schemaVersion = Number.isFinite(rawSchemaVersion) ? rawSchemaVersion : 0;
+    if (schemaVersion < CURRENT_SCHEMA_VERSION) {
+      this.migrateAgentsSchema();
+      this.migrateV2ControllersSchema();
+      this.migrateTasksSchema();
+      this.migrateWorkflowRunsSchema();
+      this.migrateSchedulesSchema();
+      this.migrateV3InternalColumns();
+      this.backfillFileLinks();
+      this.setMeta("schema_version", String(CURRENT_SCHEMA_VERSION));
+    }
     if (dbPath !== ":memory:") {
       try {
         fs.chmodSync(dbPath, 0o600);
@@ -75,6 +86,10 @@ export class HubStore {
 
   migrateAgentsSchema() {
     applyAgentMigrations(this.db);
+  }
+
+  migrateV2ControllersSchema() {
+    applyV2ControllerMergeMigration(this.db);
   }
 
   migrateTasksSchema() {
@@ -87,6 +102,10 @@ export class HubStore {
 
   migrateSchedulesSchema() {
     applyScheduleMigrations(this.db);
+  }
+
+  migrateV3InternalColumns() {
+    applyV3DropInternalColumnsMigration(this.db);
   }
 
   checkpointWal(mode = "PASSIVE") {
@@ -190,11 +209,6 @@ export class HubStore {
     }
   }
 
-  _flushAfterCommit() {
-    if (!this._pendingAfterCommit.length) return;
-    this._runAfterCommit(this._pendingAfterCommit.splice(0, this._pendingAfterCommit.length));
-  }
-
   emitChange(event) {
     if (!event) return;
     if (this._inTx) {
@@ -215,11 +229,6 @@ export class HubStore {
         this.changeHook(ev);
       } catch {}
     }
-  }
-
-  _flushNotifies() {
-    if (!this._pendingNotifies.length) return;
-    this._runNotifies(this._pendingNotifies.splice(0, this._pendingNotifies.length));
   }
 
   // ---- Meta & 单调序号 ----
@@ -264,25 +273,12 @@ export class HubStore {
     if (row.access_token_expires_at === null || Number(row.access_token_expires_at) <= now) {
       return { ok: false, error: "invalid_token" };
     }
-    if (row.actor_kind === "agent") {
-      const agent = this.getAgent(row.actor_id);
-      if (!agent || agent.kind === "device-worker") {
-        return { ok: false, error: "invalid_token" };
-      }
-      this.touchOAuthGrantUsed(row.id, now, 60_000);
-      this.touchOAuthClientUsed(row.client_id, now, 60_000);
-      return {
-        ok: true,
-        actorType: "agent",
-        agent,
-        viaOAuth: true,
-        oauthGrantId: row.id,
-        oauthClientId: row.client_id,
-      };
+    const agent = this.getAgent(row.actor_id);
+    if (!agent || agent.kind === "device-worker") {
+      return { ok: false, error: "invalid_token" };
     }
-    if (row.actor_kind === "controller") {
-      const controller = this.getController(row.actor_id);
-      if (!controller || controller.revoked) {
+    if (agent.kind === "controller") {
+      if (!agent.enabled || agent.metadata?.revoked_at) {
         return { ok: false, error: "invalid_token" };
       }
       this.touchOAuthGrantUsed(row.id, now, 60_000);
@@ -290,13 +286,22 @@ export class HubStore {
       return {
         ok: true,
         actorType: "controller",
-        controller,
+        controller: this.getController(agent.id),
         viaOAuth: true,
         oauthGrantId: row.id,
         oauthClientId: row.client_id,
       };
     }
-    return { ok: false, error: "invalid_token" };
+    this.touchOAuthGrantUsed(row.id, now, 60_000);
+    this.touchOAuthClientUsed(row.client_id, now, 60_000);
+    return {
+      ok: true,
+      actorType: "agent",
+      agent,
+      viaOAuth: true,
+      oauthGrantId: row.id,
+      oauthClientId: row.client_id,
+    };
   }
 
   authenticateToken(rawToken, now = Date.now()) {
@@ -313,15 +318,9 @@ export class HubStore {
     if (dev) {
       return { actorType: "device", device: serializeDevice(dev) };
     }
-    const ag = this.db.prepare("SELECT * FROM agents WHERE token_hash = ? LIMIT 1").get(digest);
+    const ag = this.db.prepare("SELECT * FROM agents WHERE token_hash = ? AND kind != 'controller' LIMIT 1").get(digest);
     if (ag) {
       return { actorType: "agent", agent: serializeAgent(ag) };
-    }
-    const ctl = this.db.prepare(
-      "SELECT * FROM controllers WHERE token_hash = ? AND revoked_at IS NULL LIMIT 1"
-    ).get(digest);
-    if (ctl) {
-      return { actorType: "controller", controller: serializeController(ctl) };
     }
     return null;
   }
@@ -334,87 +333,57 @@ export class HubStore {
   }
 
   touchAgentSeen(agentId, ts = Date.now(), minIntervalMs = 10_000) {
-    const row = this.db.prepare("SELECT last_seen_at FROM agents WHERE id = ?").get(String(agentId));
-    if (!row) return;
+    const row = this.db.prepare("SELECT kind, last_seen_at FROM agents WHERE id = ?").get(String(agentId));
+    if (!row || row.kind === "controller") return;
     if (row.last_seen_at && ts - Number(row.last_seen_at) < minIntervalMs) return;
     this.db.prepare("UPDATE agents SET last_seen_at = ? WHERE id = ?").run(sqlInt(ts), String(agentId));
   }
 
-  // ---- Controllers（控制出口凭证，独立于 agents 表） ----
+  // ---- Controllers（OAuth 控制端，已并入 agents 表 kind='controller'） ----
 
   getController(id) {
     if (!id) return null;
-    const row = this.db.prepare("SELECT * FROM controllers WHERE id = ?").get(String(id));
+    const row = this.db.prepare("SELECT * FROM agents WHERE id = ? AND kind = 'controller'").get(String(id));
     return serializeController(row);
   }
 
   listControllers() {
-    return this.db.prepare("SELECT * FROM controllers ORDER BY created_at DESC").all().map((row) => serializeController(row));
+    return this.db
+      .prepare("SELECT * FROM agents WHERE kind = 'controller' ORDER BY created_at DESC")
+      .all()
+      .map((row) => serializeController(row));
   }
 
-  createController({ name, id, issueToken = true } = {}) {
+  createController({ name, id } = {}) {
     return this.transaction(() => {
-      const trimmed = String(name || "").trim() || "控制端 · 刚刚创建";
+      const trimmed = String(name || "").trim() || "OAuth 控制端";
       const safeName = trimmed.slice(0, 80);
       const controllerId = String(id || "").trim() || randomId("ctl");
-      if (controllerId === "owner" || !/^[A-Za-z0-9_-]{1,64}$/.test(controllerId)) {
+      if (controllerId === "owner" || controllerId === "__hub__" || !/^[A-Za-z0-9_-]{1,64}$/.test(controllerId)) {
         const err = new Error("控制端凭证 id 不合法");
         err.statusCode = 400;
         err.code = "invalid_id";
         throw err;
       }
-      if (this.getController(controllerId)) {
-        const err = new Error("控制端凭证 id 已存在");
-        err.statusCode = 409;
-        err.code = "already_exists";
-        throw err;
-      }
       if (this.getAgent(controllerId) || this.getDevice(controllerId)) {
-        const err = new Error("控制端凭证 id 与已有助手或电脑冲突");
+        const err = new Error("控制端 id 与已有 Agent 或电脑冲突");
         err.statusCode = 409;
         err.code = "id_conflict";
         throw err;
       }
       const now = Date.now();
-      if (issueToken === false) {
-        this.db.prepare(`
-          INSERT INTO controllers (id, name, token_hash, token_prefix, revoked_at, created_at, updated_at)
-          VALUES (?, ?, NULL, '', NULL, ?, ?)
-        `).run(controllerId, safeName, sqlInt(now), sqlInt(now));
-        return { controller: this.getController(controllerId) };
-      }
-      const plainToken = generateToken("ah_ctl_");
       this.db.prepare(`
-        INSERT INTO controllers (id, name, token_hash, token_prefix, revoked_at, created_at, updated_at)
-        VALUES (?, ?, ?, ?, NULL, ?, ?)
-      `).run(controllerId, safeName, hashToken(plainToken), tokenPrefix(plainToken), sqlInt(now), sqlInt(now));
-      return { controller: this.getController(controllerId), token: plainToken };
-    });
-  }
-
-  rotateControllerToken(id) {
-    return this.transaction(() => {
-      const existing = this.getController(id);
-      if (!existing) return null;
-      if (existing.revoked) {
-        const err = new Error("已撤销的凭证不能轮换，请签发一张新的");
-        err.statusCode = 409;
-        err.code = "controller_revoked";
-        throw err;
-      }
-      if (!existing.has_token) {
-        const err = new Error("OAuth 连接的控制端不支持轮换手动 Token，如需断开请直接撤销");
-        err.statusCode = 409;
-        err.code = "oauth_controller_no_rotate";
-        throw err;
-      }
-      const now = Date.now();
-      const plainToken = generateToken("ah_ctl_");
-      this.db.prepare(
-        "UPDATE controllers SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?"
-      ).run(hashToken(plainToken), tokenPrefix(plainToken), sqlInt(now), existing.id);
-      this.revokeOAuthGrantsByActor("controller", existing.id, now);
-      return { controller: this.getController(existing.id), token: plainToken };
+        INSERT INTO agents (
+          id, kind, device_id, worker_key, name, role, platform, summary, note,
+          skills_json, tools_json, models_json, capabilities_reported, model_catalog_json,
+          runtime_modes_json, constraints_json, default_model, detected_model,
+          default_thinking, thinking_levels_json, approval_policy,
+          transport, poll_interval_min, webhook_url, webhook_secret, webhook_header,
+          token_hash, token_prefix, metadata_json, enabled,
+          last_seen_at, created_at, updated_at
+        ) VALUES (?, 'controller', NULL, '', ?, 'leader', 'generic', '', '', '[]', '[]', '[]', 0, '[]', '[]', '[]', '', '', '', '[]', 'never', 'poll', 5, '', '', 'X-A2A-Signature', NULL, '', '{}', 1, NULL, ?, ?)
+      `).run(controllerId, safeName, sqlInt(now), sqlInt(now));
+      return { controller: this.getController(controllerId) };
     });
   }
 
@@ -424,10 +393,16 @@ export class HubStore {
       if (!existing) return null;
       if (existing.revoked) return existing;
       const now = Date.now();
-      this.db.prepare(
-        "UPDATE controllers SET token_hash = NULL, revoked_at = ?, updated_at = ? WHERE id = ?"
-      ).run(sqlInt(now), sqlInt(now), existing.id);
-      this.revokeOAuthGrantsByActor("controller", existing.id, now);
+      this.db.prepare(`
+        UPDATE agents
+        SET enabled = 0,
+            token_hash = NULL,
+            token_prefix = '',
+            metadata_json = json_set(COALESCE(metadata_json, '{}'), '$.revoked_at', ?),
+            updated_at = ?
+        WHERE id = ? AND kind = 'controller'
+      `).run(sqlInt(now), sqlInt(now), existing.id);
+      this.revokeOAuthGrantsByActor(existing.id, now);
       this.db.prepare("DELETE FROM schedules WHERE agent_id = ?").run(existing.id);
       const seq = this.nextSeq();
       this.emitChange({ type: "schedule.deleted", seq, agentId: existing.id });
@@ -435,19 +410,20 @@ export class HubStore {
     });
   }
 
-  // 查找同一 OAuth client_id 下仍活跃的 OAuth-only 控制端，避免重复授权刷出多余控制端行。
+  // 查找同一 OAuth client_id 下仍活跃的控制端，避免重复授权刷出多余控制端行。
   findActiveOAuthControllerByClientId(clientId) {
     const cid = String(clientId || "").trim();
     if (!cid) return null;
     const row = this.db.prepare(`
-      SELECT c.*
-      FROM controllers c
+      SELECT a.*
+      FROM agents a
       INNER JOIN oauth_grants g
-        ON g.actor_kind = 'controller' AND g.actor_id = c.id
+        ON g.actor_id = a.id
       WHERE g.client_id = ?
-        AND c.revoked_at IS NULL
-        AND c.token_hash IS NULL
-      ORDER BY c.updated_at DESC, c.created_at DESC
+        AND a.kind = 'controller'
+        AND a.enabled = 1
+        AND a.token_hash IS NULL
+      ORDER BY a.updated_at DESC, a.created_at DESC
       LIMIT 1
     `).get(cid);
     return serializeController(row);
@@ -461,79 +437,9 @@ export class HubStore {
       if (!trimmed || trimmed === existing.name) return existing;
       const now = Date.now();
       this.db.prepare(
-        "UPDATE controllers SET name = ?, updated_at = ? WHERE id = ?"
+        "UPDATE agents SET name = ?, updated_at = ? WHERE id = ? AND kind = 'controller'"
       ).run(trimmed, sqlInt(now), existing.id);
       return this.getController(existing.id);
-    });
-  }
-
-  // 将历史独立 Leader Agent 无损升级为控制出口凭证：保留原 id 以延续 tasks.from_node 与 watermarks(actor_id)，并迁移活跃 OAuth 授权。
-  convertLeaderAgentToController(agentId) {
-    return this.transaction(() => {
-      const id = String(agentId || "").trim();
-      if (!id) {
-        const err = new Error("缺少 Agent ID");
-        err.statusCode = 400;
-        err.code = "missing_id";
-        throw err;
-      }
-      const existing = this.db.prepare("SELECT * FROM agents WHERE id = ?").get(id);
-      if (!existing) {
-        const err = new Error(`Agent (${id}) 不存在`);
-        err.statusCode = 404;
-        err.code = "not_found";
-        throw err;
-      }
-      if (existing.kind === "device-worker" || existing.role !== "leader") {
-        const err = new Error("仅支持将独立的总管（Leader）Agent 转为控制出口凭证");
-        err.statusCode = 400;
-        err.code = "invalid_agent_role";
-        throw err;
-      }
-      if (this.getController(id)) {
-        const err = new Error(`控制端凭证 id 已存在: ${id}`);
-        err.statusCode = 409;
-        err.code = "id_conflict";
-        throw err;
-      }
-      // 若该旧 Leader 当前仍有分配给它执行的未终结任务，转为控制端后将无人可认领，先拦截请机主处理。
-      const activeInboxRow = this.db.prepare(`
-        SELECT COUNT(*) AS cnt
-        FROM tasks
-        WHERE to_agent_id = ? AND state IN ('submitted', 'working', 'input-required', 'auth-required')
-      `).get(id);
-      const activeInboxCount = Number(activeInboxRow?.cnt || 0);
-      if (activeInboxCount > 0) {
-        const err = new Error(`该总管尚有 ${activeInboxCount} 条待执行的接收任务，转为控制端后将无法认领执行，请先完成或取消后再迁移`);
-        err.statusCode = 409;
-        err.code = "active_tasks_exist";
-        err.active_task_count = activeInboxCount;
-        throw err;
-      }
-      const now = Date.now();
-      const plainToken = generateToken("ah_ctl_");
-      const safeName = String(existing.name || id).trim().slice(0, 80) || id;
-      this.db.prepare(`
-        INSERT INTO controllers (id, name, token_hash, token_prefix, revoked_at, created_at, updated_at)
-        VALUES (?, ?, ?, ?, NULL, ?, ?)
-      `).run(id, safeName, hashToken(plainToken), tokenPrefix(plainToken), sqlInt(now), sqlInt(now));
-
-      // 将该 Leader 名下全部 OAuth 授权无缝迁移为 controller 类型，不留孤儿记录。
-      this.db.prepare(`
-        UPDATE oauth_grants
-        SET actor_kind = 'controller', updated_at = ?
-        WHERE actor_kind = 'agent' AND actor_id = ?
-      `).run(sqlInt(now), id);
-
-      // 仅移除 agents 行，保留该 id 下的定时任务与任务历史归属。
-      this.db.prepare("DELETE FROM agents WHERE id = ?").run(id);
-
-      const seq = this.nextSeq();
-      this.emitChange({ type: "agent.converted", seq, agentId: id, controllerId: id });
-      return {
-        controller: this.getController(id),
-        token: plainToken,
-      };
     });
   }
 
@@ -542,8 +448,6 @@ export class HubStore {
     if (!id || id === "owner") return "机主";
     const agent = this.getAgent(id);
     if (agent) return agent.name;
-    const controller = this.getController(id);
-    if (controller) return controller.name;
     return id;
   }
 
@@ -705,14 +609,14 @@ export class HubStore {
       }
       const existing = this.db.prepare("SELECT * FROM agents WHERE id = ?").get(id);
       if (existing) {
+        if (existing.kind === "controller") {
+          const err = new Error(`助手 id 与已有控制端冲突: ${id}`);
+          err.statusCode = 409;
+          err.code = "id_conflict";
+          throw err;
+        }
         const err = new Error(`Agent 已存在: ${id}`);
         err.statusCode = 409;
-        throw err;
-      }
-      if (this.getController(id)) {
-        const err = new Error(`助手 id 与已有控制端冲突: ${id}`);
-        err.statusCode = 409;
-        err.code = "id_conflict";
         throw err;
       }
       let plainToken = null;
@@ -733,9 +637,9 @@ export class HubStore {
           runtime_modes_json, constraints_json, default_model, detected_model,
           default_thinking, thinking_levels_json, approval_policy,
           transport, poll_interval_min, webhook_url, webhook_secret, webhook_header,
-          token_hash, token_prefix, scopes_json, metadata_json, enabled,
-          last_seen_at, active_task_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          token_hash, token_prefix, metadata_json, enabled,
+          last_seen_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         sqlStr(input.kind || "cloud"),
@@ -765,10 +669,8 @@ export class HubStore {
         sqlStr(input.webhook_header || "X-A2A-Signature"),
         sqlStr(tokenHash),
         sqlStr(tPrefix),
-        JSON.stringify(Array.isArray(input.scopes) ? input.scopes : []),
         JSON.stringify(input.metadata && typeof input.metadata === "object" ? input.metadata : {}),
         sqlBool(input.enabled !== undefined ? input.enabled : true),
-        null,
         null,
         now,
         now
@@ -800,6 +702,9 @@ export class HubStore {
     if (filter.kind) {
       clauses.push("kind = ?");
       args.push(String(filter.kind));
+    } else if (!filter.includeControllers) {
+      // 默认自动排除控制端（kind='controller'），防止进入助手名单、健康分母或离线告警。
+      clauses.push("kind != 'controller'");
     }
     if (filter.device_id) {
       clauses.push("device_id = ?");
@@ -814,7 +719,8 @@ export class HubStore {
       args.push(sqlBool(filter.enabled));
     }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    const rows = this.db.prepare(`SELECT * FROM agents ${where} ORDER BY created_at ASC`).all(...args);
+    const order = filter.kind === "controller" ? "ORDER BY created_at DESC" : "ORDER BY created_at ASC";
+    const rows = this.db.prepare(`SELECT * FROM agents ${where} ${order}`).all(...args);
     return rows.map((r) => serializeAgent(r));
   }
 
@@ -863,10 +769,8 @@ export class HubStore {
       const nextWebhookUrl = sqlStr(patch.webhook_url !== undefined ? patch.webhook_url : existing.webhook_url);
       const nextWebhookSecret = sqlStr(patch.webhook_secret !== undefined ? patch.webhook_secret : existing.webhook_secret);
       const nextWebhookHeader = sqlStr(patch.webhook_header !== undefined ? patch.webhook_header : existing.webhook_header);
-      const nextScopesVal = patch.scopes !== undefined ? patch.scopes : parseJson(existing.scopes_json, []);
       const nextMetadataVal = patch.metadata !== undefined ? patch.metadata : parseJson(existing.metadata_json, {});
       const nextEnabled = sqlBool(patch.enabled !== undefined ? patch.enabled : existing.enabled);
-      const nextActiveTaskId = patch.active_task_id !== undefined ? sqlStr(patch.active_task_id) : existing.active_task_id;
 
       // 名片字段完全未变化时不自增 seq，防止 Agent 重连或定时 register 唤醒全部前端拉取 /state。
       const changed =
@@ -892,10 +796,8 @@ export class HubStore {
         nextWebhookUrl !== existing.webhook_url ||
         nextWebhookSecret !== existing.webhook_secret ||
         nextWebhookHeader !== existing.webhook_header ||
-        !deepValuesEqual(nextScopesVal, parseJson(existing.scopes_json, [])) ||
         !deepValuesEqual(nextMetadataVal, parseJson(existing.metadata_json, {})) ||
-        nextEnabled !== Number(existing.enabled) ||
-        nextActiveTaskId !== (existing.active_task_id ?? null);
+        nextEnabled !== Number(existing.enabled);
 
       if (!changed) {
         return serializeAgent(existing);
@@ -910,8 +812,7 @@ export class HubStore {
           detected_model = ?, default_thinking = ?, thinking_levels_json = ?,
           approval_policy = ?, transport = ?, poll_interval_min = ?,
           webhook_url = ?, webhook_secret = ?, webhook_header = ?,
-          scopes_json = ?, metadata_json = ?, enabled = ?,
-          active_task_id = ?, updated_at = ?
+          metadata_json = ?, enabled = ?, updated_at = ?
         WHERE id = ?
       `).run(
         nextName,
@@ -936,10 +837,8 @@ export class HubStore {
         nextWebhookUrl,
         nextWebhookSecret,
         nextWebhookHeader,
-        JSON.stringify(nextScopesVal),
         JSON.stringify(nextMetadataVal),
         nextEnabled,
-        nextActiveTaskId,
         now,
         String(id)
       );
@@ -953,21 +852,33 @@ export class HubStore {
     return this.transaction(() => {
       const existing = this.db.prepare("SELECT * FROM agents WHERE id = ?").get(String(id));
       if (!existing) return null;
+      if (existing.kind === "controller") {
+        const err = new Error("控制端请使用 OAuth 授权，不支持静态 Token 轮换");
+        err.statusCode = 400;
+        err.code = "controller_forbidden";
+        throw err;
+      }
       const plainToken = generateToken("ah_ag_");
       const now = Date.now();
       this.db.prepare("UPDATE agents SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?")
         .run(hashToken(plainToken), tokenPrefix(plainToken), now, String(id));
       // 轮换 Agent 密钥时同步吊销该 Agent 下所有 OAuth 授权，避免旧客户端继续潜行调用。
-      this.revokeOAuthGrantsByActor("agent", String(id), now);
+      this.revokeOAuthGrantsByActor(String(id), now);
       return { agent: this.getAgent(id), token: plainToken };
     });
   }
 
   deleteAgent(id) {
     return this.transaction(() => {
-      const existing = this.db.prepare("SELECT device_id FROM agents WHERE id = ?").get(String(id));
+      const existing = this.db.prepare("SELECT kind, device_id FROM agents WHERE id = ?").get(String(id));
       if (!existing) return false;
-      this.revokeOAuthGrantsByActor("agent", String(id));
+      if (existing.kind === "controller") {
+        const err = new Error("控制端请通过撤销授权接口管理，不可直接删除");
+        err.statusCode = 400;
+        err.code = "controller_forbidden";
+        throw err;
+      }
+      this.revokeOAuthGrantsByActor(String(id));
       // 显式清理外部自管定时监控，绝不级联删除 driver='hub' 的定时编排
       this.db.prepare("DELETE FROM schedules WHERE agent_id = ? AND driver = 'edge'").run(String(id));
       this.db.prepare("DELETE FROM agents WHERE id = ?").run(String(id));
@@ -1141,9 +1052,9 @@ export class HubStore {
               runtime_modes_json, constraints_json, default_model, detected_model,
               default_thinking, thinking_levels_json, approval_policy,
               transport, poll_interval_min, webhook_url, webhook_secret, webhook_header,
-              token_hash, token_prefix, scopes_json, metadata_json, enabled,
-              last_seen_at, active_task_id, created_at, updated_at
-            ) VALUES (?, 'device-worker', ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 'X-A2A-Signature', NULL, '', '[]', ?, ?, ?, NULL, ?, ?)
+              token_hash, token_prefix, metadata_json, enabled,
+              last_seen_at, created_at, updated_at
+            ) VALUES (?, 'device-worker', ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 'X-A2A-Signature', NULL, '', ?, ?, ?, ?, ?)
           `).run(
             agentId,
             String(deviceId),
@@ -1197,6 +1108,23 @@ export class HubStore {
 
   // ---- Tasks & Messages ----
 
+  // 直接从 tasks 表聚合每位 Agent 当前活跃（working）的最新任务，替代原 agents.active_task_id 缓存列。
+  listActiveTaskIdsByAgent() {
+    const rows = this.db.prepare(`
+      SELECT to_agent_id, id
+      FROM tasks
+      WHERE state = 'working'
+      ORDER BY claimed_at DESC, updated_at DESC, rowid DESC
+    `).all();
+    const map = new Map();
+    for (const row of rows) {
+      if (!map.has(row.to_agent_id)) {
+        map.set(row.to_agent_id, row.id);
+      }
+    }
+    return map;
+  }
+
   getTask(id) {
     const row = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(String(id));
     return serializeTask(row);
@@ -1241,10 +1169,6 @@ export class HubStore {
       clauses.push(`state IN (${filter.states.map(() => "?").join(",")})`);
       args.push(...filter.states.map(String));
     }
-    if (filter.schedule_id) {
-      clauses.push("schedule_id = ?");
-      args.push(String(filter.schedule_id));
-    }
     if (filter.parent_task_id) {
       clauses.push("parent_task_id = ?");
       args.push(String(filter.parent_task_id));
@@ -1264,7 +1188,7 @@ export class HubStore {
          CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
          (receipt_json IS NOT NULL) AS has_receipt,
          CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
-         error_message, retry_count, max_retries, timeout_sec, claimed_by, claimed_at, lease_until, leader_notified,
+         error_message, retry_count, max_retries, timeout_sec, claimed_by, claimed_at, lease_until,
          created_at, updated_at, completed_at, resolved_at, changed_seq`
       : "*";
     const rows = this.db.prepare(`SELECT ${cols} FROM tasks ${where} ${order} LIMIT ?`).all(...args, limit);
@@ -1273,13 +1197,6 @@ export class HubStore {
 
   listMessages(taskId) {
     const rows = this.db.prepare("SELECT * FROM messages WHERE task_id = ? ORDER BY id ASC").all(String(taskId));
-    return rows.map((r) => serializeMessage(r));
-  }
-
-  listContextMessages(contextId, excludeTaskId = null) {
-    const rows = excludeTaskId
-      ? this.db.prepare("SELECT * FROM messages WHERE context_id = ? AND task_id != ? ORDER BY id ASC").all(String(contextId), String(excludeTaskId))
-      : this.db.prepare("SELECT * FROM messages WHERE context_id = ? ORDER BY id ASC").all(String(contextId));
     return rows.map((r) => serializeMessage(r));
   }
 
@@ -1310,7 +1227,6 @@ export class HubStore {
     const row = this.db.prepare("SELECT * FROM files WHERE id = ?").get(fid);
     if (!row) return null;
     if (Number(row.expires_at) <= now && !this.hasActiveWorkflowForFile(row.id)) return null;
-    const pending = String(row.sha256 || "") === PENDING_FILE_SHA256;
     return {
       id: row.id,
       uri: `hub://files/${row.id}`,
@@ -1319,14 +1235,12 @@ export class HubStore {
       size: Number(row.size),
       sha256: row.sha256,
       owner_node: row.owner_node,
-      task_id: row.task_id ?? null,
       created_at: Number(row.created_at),
       expires_at: Number(row.expires_at),
-      ...(pending ? { pending: true } : {}),
     };
   }
 
-  linkFileToTask({ fileId, taskId, contextId = "", messageId = null, createdAt = Date.now() }) {
+  linkFileToTask({ fileId, taskId, contextId = "", createdAt = Date.now() }) {
     const fid = String(fileId || "").trim();
     const tid = String(taskId || "").trim();
     if (!FILE_ID_RE.test(fid) || !tid) return false;
@@ -1336,9 +1250,9 @@ export class HubStore {
     if (!taskRow) return false;
     const cid = String(contextId || taskRow.context_id || "");
     const res = this.db.prepare(`
-      INSERT OR IGNORE INTO file_links (file_id, task_id, context_id, message_id, created_at)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(fid, tid, cid, messageId !== null && messageId !== undefined ? sqlInt(messageId) : null, sqlInt(createdAt, Date.now()));
+      INSERT OR IGNORE INTO file_links (file_id, task_id, context_id, created_at)
+      VALUES (?, ?, ?, ?)
+    `).run(fid, tid, cid, sqlInt(createdAt, Date.now()));
     return res.changes > 0;
   }
 
@@ -1361,17 +1275,11 @@ export class HubStore {
     const row = this.db.prepare(`
       SELECT 1 FROM workflow_runs w
       JOIN tasks t ON t.run_id = w.id
+      JOIN file_links fl ON fl.task_id = t.id
       WHERE w.status IN ('running', 'waiting_confirm', 'paused_error')
-        AND (
-          EXISTS (
-            SELECT 1 FROM file_links fl
-            JOIN files ff ON ff.id = fl.file_id
-            WHERE fl.file_id = ? AND fl.task_id = t.id AND ff.sha256 != 'pending'
-          )
-          OR EXISTS (SELECT 1 FROM files f WHERE f.id = ? AND f.task_id = t.id AND f.sha256 != 'pending')
-        )
+        AND fl.file_id = ?
       LIMIT 1
-    `).get(fid, fid);
+    `).get(fid);
     return Boolean(row);
   }
 
@@ -1383,23 +1291,17 @@ export class HubStore {
     return this.transaction(() => {
       let inserted = 0;
       const insertStmt = this.db.prepare(`
-        INSERT OR IGNORE INTO file_links (file_id, task_id, context_id, message_id, created_at)
-        SELECT ?, ?, ?, ?, ?
-        WHERE EXISTS (SELECT 1 FROM files WHERE id = ? AND sha256 != 'pending')
+        INSERT OR IGNORE INTO file_links (file_id, task_id, context_id, created_at)
+        SELECT ?, ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM files WHERE id = ?)
           AND EXISTS (SELECT 1 FROM tasks WHERE id = ?)
       `);
 
-      const linkIfPresent = (fid, tid, cid, mid, ts) => {
+      const linkIfPresent = (fid, tid, cid, ts) => {
         if (!FILE_ID_RE.test(String(fid || "")) || !tid) return;
-        const r = insertStmt.run(fid, String(tid), String(cid || ""), mid, sqlInt(ts, Date.now()), fid, String(tid));
+        const r = insertStmt.run(fid, String(tid), String(cid || ""), sqlInt(ts, Date.now()), fid, String(tid));
         inserted += Number(r.changes || 0);
       };
-
-      const fileRows = this.db.prepare("SELECT id, task_id, created_at FROM files WHERE task_id IS NOT NULL AND task_id != '' AND sha256 != 'pending'").all();
-      for (const f of fileRows) {
-        const t = this.db.prepare("SELECT context_id FROM tasks WHERE id = ?").get(f.task_id);
-        if (t) linkIfPresent(f.id, f.task_id, t.context_id, null, f.created_at);
-      }
 
       const taskRows = this.db.prepare(
         "SELECT id, context_id, attachments_json, receipt_json, created_at FROM tasks WHERE attachments_json != '[]' OR receipt_json IS NOT NULL"
@@ -1407,13 +1309,13 @@ export class HubStore {
       for (const t of taskRows) {
         for (const att of parseJson(t.attachments_json, [])) {
           const fid = extractHubFileId(att);
-          if (fid) linkIfPresent(fid, t.id, t.context_id, null, t.created_at);
+          if (fid) linkIfPresent(fid, t.id, t.context_id, t.created_at);
         }
         const receipt = parseJson(t.receipt_json, null);
         if (Array.isArray(receipt?.attachments)) {
           for (const att of receipt.attachments) {
             const fid = extractHubFileId(att);
-            if (fid) linkIfPresent(fid, t.id, t.context_id, null, t.created_at);
+            if (fid) linkIfPresent(fid, t.id, t.context_id, t.created_at);
           }
         }
       }
@@ -1422,7 +1324,7 @@ export class HubStore {
       for (const m of msgRows) {
         for (const att of parseJson(m.attachments_json, [])) {
           const fid = extractHubFileId(att);
-          if (fid) linkIfPresent(fid, m.task_id, m.context_id, m.id, m.created_at);
+          if (fid) linkIfPresent(fid, m.task_id, m.context_id, m.created_at);
         }
       }
 
@@ -1439,13 +1341,16 @@ export class HubStore {
     return row ? parseJson(row.result_json, null) : null;
   }
 
-  saveIdempotency(scope, tokenKey, result) {
+  saveIdempotency(scope, tokenKey, result, now = Date.now()) {
     if (!tokenKey) return;
+    // 更新映射时同步刷新 created_at，避免长期活跃的 feishu_card 等按首次创建时间被 7 天清理误删。
     this.db.prepare(`
       INSERT INTO idempotency (scope, token_key, result_json, created_at)
       VALUES (?, ?, ?, ?)
-      ON CONFLICT(scope, token_key) DO UPDATE SET result_json = excluded.result_json
-    `).run(String(scope), String(tokenKey), JSON.stringify(result), Date.now());
+      ON CONFLICT(scope, token_key) DO UPDATE SET
+        result_json = excluded.result_json,
+        created_at = excluded.created_at
+    `).run(String(scope), String(tokenKey), JSON.stringify(result), sqlInt(now, Date.now()));
   }
 
   getWatermark(actorId) {
@@ -2208,7 +2113,7 @@ export class HubStore {
     id = randomId("oag"),
     clientId,
     clientName = "",
-    actorKind,
+    actorKind = "",
     actorId,
     scope = "mcp",
     accessTokenHash,
@@ -2217,7 +2122,7 @@ export class HubStore {
     refreshTokenExpiresAt,
     now = Date.now(),
   } = {}) {
-    if (actorKind !== "agent" && actorKind !== "controller") {
+    if (actorKind && actorKind !== "agent" && actorKind !== "controller") {
       const err = new Error(`禁止为 ${actorKind} 签发 OAuth 授权`);
       err.statusCode = 403;
       err.code = "forbidden_actor_kind";
@@ -2233,38 +2138,33 @@ export class HubStore {
         throw err;
       }
       const aid = String(actorId || "").trim();
-      if (actorKind === "agent") {
-        const ag = this.getAgent(aid);
-        if (!ag || ag.kind === "device-worker") {
-          const err = new Error("目标 Agent 不存在或不允许 OAuth 绑定");
-          err.statusCode = 403;
-          err.code = "forbidden_actor";
-          throw err;
-        }
-      } else {
-        const ctl = this.getController(aid);
-        if (!ctl || ctl.revoked) {
-          const err = new Error("目标控制端不存在或已撤销");
-          err.statusCode = 403;
-          err.code = "forbidden_actor";
-          throw err;
-        }
+      const ag = this.getAgent(aid);
+      if (!ag || ag.kind === "device-worker") {
+        const err = new Error("目标 Agent 不存在或不允许 OAuth 绑定");
+        err.statusCode = 403;
+        err.code = "forbidden_actor";
+        throw err;
+      }
+      if (ag.kind === "controller" && (!ag.enabled || ag.metadata?.revoked_at)) {
+        const err = new Error("目标控制端不存在或已撤销");
+        err.statusCode = 403;
+        err.code = "forbidden_actor";
+        throw err;
       }
       const ts = sqlInt(now, Date.now());
       const grantId = String(id || "").trim() || randomId("oag");
       this.db.prepare(`
         INSERT INTO oauth_grants (
-          id, client_id, client_name, actor_kind, actor_id, scope,
+          id, client_id, client_name, actor_id, scope,
           access_token_hash, access_token_expires_at,
           refresh_token_hash, refresh_token_expires_at,
           prev_refresh_token_hash, prev_grace_until, revoked_at,
           created_at, updated_at, last_used_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)
       `).run(
         grantId,
         cid,
         sqlStr(String(clientName || client.client_name || "").trim().slice(0, 120)),
-        actorKind,
         aid,
         sqlStr(String(scope || "mcp").trim() || "mcp"),
         sqlStr(accessTokenHash),
@@ -2289,19 +2189,26 @@ export class HubStore {
   listOAuthGrants({ actorKind = "", actorId = "", includeRevoked = false } = {}) {
     const clauses = [];
     const args = [];
-    if (actorKind) {
-      clauses.push("actor_kind = ?");
-      args.push(String(actorKind));
+    if (actorKind === "controller") {
+      clauses.push("a.kind = 'controller'");
+    } else if (actorKind === "agent") {
+      clauses.push("a.kind != 'controller'");
     }
     if (actorId) {
-      clauses.push("actor_id = ?");
+      clauses.push("g.actor_id = ?");
       args.push(String(actorId));
     }
     if (!includeRevoked) {
-      clauses.push("revoked_at IS NULL");
+      clauses.push("g.revoked_at IS NULL");
     }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    const rows = this.db.prepare(`SELECT * FROM oauth_grants ${where} ORDER BY created_at DESC`).all(...args);
+    const rows = this.db.prepare(`
+      SELECT g.*
+      FROM oauth_grants g
+      LEFT JOIN agents a ON a.id = g.actor_id
+      ${where}
+      ORDER BY g.created_at DESC
+    `).all(...args);
     return rows.map((row) => serializeOAuthGrant(row));
   }
 
@@ -2414,8 +2321,11 @@ export class HubStore {
     });
   }
 
-  revokeOAuthGrantsByActor(actorKind, actorId, now = Date.now()) {
-    const ts = sqlInt(now, Date.now());
+  revokeOAuthGrantsByActor(actorIdOrKind, maybeActorIdOrNow = undefined, maybeNow = undefined) {
+    const hasLegacyKind = typeof maybeActorIdOrNow === "string" && maybeActorIdOrNow.length > 0;
+    const actorId = hasLegacyKind ? maybeActorIdOrNow : actorIdOrKind;
+    const rawNow = hasLegacyKind ? maybeNow : maybeActorIdOrNow;
+    const ts = sqlInt(rawNow ?? Date.now(), Date.now());
     const res = this.db.prepare(`
       UPDATE oauth_grants SET
         revoked_at = COALESCE(revoked_at, ?),
@@ -2424,8 +2334,8 @@ export class HubStore {
         refresh_token_hash = NULL,
         prev_refresh_token_hash = NULL,
         prev_grace_until = NULL
-      WHERE actor_kind = ? AND actor_id = ? AND revoked_at IS NULL
-    `).run(ts, ts, String(actorKind), String(actorId));
+      WHERE actor_id = ? AND revoked_at IS NULL
+    `).run(ts, ts, String(actorId));
     return Number(res.changes || 0);
   }
 }

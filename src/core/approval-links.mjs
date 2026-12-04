@@ -1,9 +1,8 @@
 // 一次性审批链接：把「机主本人点了批准」从控制台搬到任意推送渠道（Bark / 飞书群 / Telegram / 邮件）。
-// 链接只是证明点击来自持有链接的人，真正的放行签名仍由 TaskService 用 Hub 私钥完成，执行端验签逻辑不变。
 // 令牌 = base64url(JSON{t,r,e,n}) + "." + HMAC-SHA256，绑定任务、审批请求与过期时间；nonce 记入 idempotency 表保证只能用一次。
 
 import crypto from "node:crypto";
-import { extractLastAuthRequest } from "./approval-sign.mjs";
+import { extractLastAuthRequest } from "./server-secret.mjs";
 
 const LINK_SCOPE = "approval_link";
 const DEFAULT_LINK_TTL_MIN = 30;
@@ -31,12 +30,10 @@ export function resolveApprovalSettings(env = {}) {
   };
 }
 
-// 链接密钥从 Hub 审批私钥派生：不新增需要保管的密钥文件，私钥轮换后旧链接自然全部失效。
-function deriveLinkKey(privateKey) {
-  const der = privateKey && typeof privateKey === "object" && typeof privateKey.export === "function"
-    ? privateKey.export({ type: "pkcs8", format: "der" })
-    : Buffer.from(String(privateKey || ""), "utf8");
-  return crypto.createHash("sha256").update("ah-approval-link-v1\n").update(der).digest();
+// 链接密钥从 Hub 统一服务器密钥派生：不新增需要保管的密钥文件，密钥轮换后旧链接自然全部失效。
+function deriveLinkKey(serverSecret) {
+  const mat = Buffer.isBuffer(serverSecret) ? serverSecret : Buffer.from(String(serverSecret || ""), "utf8");
+  return crypto.createHash("sha256").update("ah-approval-link-v1\n").update(mat).digest();
 }
 
 function b64url(buf) {
@@ -44,9 +41,9 @@ function b64url(buf) {
 }
 
 export class ApprovalLinkService {
-  constructor({ store, privateKey, hubUrlResolver = null, envResolver = () => ({}) } = {}) {
+  constructor({ store, serverSecret, hubUrlResolver = null, envResolver = () => ({}) } = {}) {
     this.store = store;
-    this.key = deriveLinkKey(privateKey);
+    this.key = deriveLinkKey(serverSecret);
     this.hubUrlResolver = hubUrlResolver;
     this.envResolver = envResolver;
   }

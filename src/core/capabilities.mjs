@@ -1,15 +1,8 @@
 // Agent 能力目录、运行模式与约束条件归一化及派前校验辅助。
 // 兼容老节点仅传 string[] models 的历史行为，避免在未显式上报能力目录时误拒旧节点。
 
+import { makeHttpError } from "./errors.mjs";
 import { isValidModelInput } from "./thinking.mjs";
-
-function makeCapError(message, statusCode = 400, code = "bad_request", extra = {}) {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  err.code = code;
-  Object.assign(err, extra);
-  return err;
-}
 
 export function normalizeModelCatalog(rawList) {
   if (!Array.isArray(rawList)) return [];
@@ -37,7 +30,7 @@ export function normalizeModelCatalog(rawList) {
     }
     if (!id) continue;
     if (!isValidModelInput(id)) {
-      throw makeCapError(`非法模型参数: ${id.slice(0, 40)}`, 400, "invalid_model");
+      throw makeHttpError(`非法模型参数: ${id.slice(0, 40)}`, 400, "invalid_model");
     }
     if (seen.has(id)) continue;
     seen.add(id);
@@ -156,7 +149,7 @@ export function assertAgentAcceptsDispatch(agent, { model = "" } = {}) {
   const blocking = constraints.filter((c) => c.severity === "blocking");
   if (blocking.length > 0) {
     const reasons = blocking.map((c) => (c.code ? `[${c.code}] ${c.message}` : c.message)).join("；");
-    throw makeCapError(
+    throw makeHttpError(
       `目标 Agent「${agent.name || agent.id}」当前受限不可派单：${reasons}`,
       400,
       "agent_constrained",
@@ -169,7 +162,7 @@ export function assertAgentAcceptsDispatch(agent, { model = "" } = {}) {
 
   const available = resolveAgentAvailableModels(agent);
   if (available.length > 0 && !available.includes(requestedModel)) {
-    throw makeCapError(
+    throw makeHttpError(
       `目标 Agent「${agent.name || agent.id}」不支持模型「${requestedModel}」，可用模型：${available.join(", ")}`,
       400,
       "model_not_supported",

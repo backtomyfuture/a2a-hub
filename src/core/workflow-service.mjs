@@ -9,10 +9,11 @@
 import crypto from "node:crypto";
 import { randomId } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
-import { actorCanReadTask, actorCanSeeTask, deviceOwnsAgent, isSelfIdentifiedSender } from "../server/auth.mjs";
+import { actorCanReadTask, actorCanSeeTask, deviceOwnsAgent, isSelfIdentifiedSender } from "./access.mjs";
 import { assertAgentAcceptsDispatch } from "./capabilities.mjs";
 import { controlKeysIn } from "./config.mjs";
-import { evaluateReceiptQuality } from "./mcp/present.mjs";
+import { makeHttpError } from "./errors.mjs";
+import { evaluateReceiptQuality } from "./task-present.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
 import { normalizeFlowAction, TERMINAL_STATES } from "./task-service.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
@@ -22,13 +23,6 @@ const HANDOFF_PREVIEW_LEN = 2500;
 const HANDOFF_TTL_MS = 30 * 24 * 3600 * 1000;
 const MAX_STEP_ROUNDS = 5;
 export const ACTIVE_WORKFLOW_STATUSES = new Set(["running", "waiting_confirm", "paused_error"]);
-
-function makeError(message, statusCode = 400, code = "bad_request") {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  err.code = code;
-  return err;
-}
 
 function isHandoffFilename(name) {
   return /^(step_\d+_handoff\.md|handoff_[A-Za-z0-9_]+\.md|review_feedback_[a-z0-9]+\.md)$/.test(
@@ -161,16 +155,17 @@ export class WorkflowService {
       ),
     ];
     if (!ids.length) {
-      throw makeError("每个步骤至少需要指定 1 位执行 Agent", 400, "missing_step_agents");
+      throw makeHttpError("每个步骤至少需要指定 1 位执行 Agent", 400, "missing_step_agents");
     }
     for (const id of ids) {
       const ag = this.store.getAgent(id);
-      if (!ag) throw makeError(`目标 Agent 不存在: ${id}`, 404, "agent_not_found");
-      if (!ag.enabled) throw makeError(`目标 Agent 已暂停: ${ag.name || id}`, 409, "agent_paused");
+      if (!ag) throw makeHttpError(`目标 Agent 不存在: ${id}`, 404, "agent_not_found");
+      if (ag.kind === "controller") throw makeHttpError(`控制端不可作为执行 Agent: ${ag.name || id}`, 400, "controller_cannot_receive_tasks");
+      if (!ag.enabled) throw makeHttpError(`目标 Agent 已暂停: ${ag.name || id}`, 409, "agent_paused");
       if (ag.device_id) {
         const dev = this.store.getDevice(ag.device_id);
         if (dev && !dev.enabled) {
-          throw makeError(`目标设备已暂停: ${dev.name || dev.id}`, 409, "device_paused");
+          throw makeHttpError(`目标设备已暂停: ${dev.name || dev.id}`, 409, "device_paused");
         }
       }
       assertAgentAcceptsDispatch(ag, { model });
@@ -255,24 +250,17 @@ export class WorkflowService {
               (meta.owner_node === t.to_agent_id ||
                 deviceOwnsAgent(this.store, meta.owner_node, t.to_agent_id))
           );
-          const directlyLinkedToTask = meta.task_id === t.id;
+          const linked = typeof this.store.listFileLinkedTasks === "function"
+            ? this.store.listFileLinkedTasks(fid)
+            : [];
+          const directlyLinkedToTask = linked.some((lt) => lt.id === t.id);
           if (!ownedByWorker && !directlyLinkedToTask) {
             dropped.push(name);
             continue;
           }
-          if (meta.task_id && meta.task_id !== t.id) {
-            const srcTaskRow = this.store.getTask(meta.task_id);
-            if (!srcTaskRow || (contextId && srcTaskRow.context_id !== contextId)) {
-              dropped.push(name);
-              continue;
-            }
-          }
-          if (contextId && typeof this.store.listFileLinkedTasks === "function") {
-            const linked = this.store.listFileLinkedTasks(fid);
-            if (linked.some((lt) => lt.context_id && lt.context_id !== contextId)) {
-              dropped.push(name);
-              continue;
-            }
+          if (contextId && linked.some((lt) => lt.context_id && lt.context_id !== contextId)) {
+            dropped.push(name);
+            continue;
           }
         }
 
@@ -429,7 +417,7 @@ export class WorkflowService {
         allowedInitFileIds,
       });
       if (attRes.missingHandoffNames.length) {
-        throw makeError(
+        throw makeHttpError(
           `上一步交接附件已丢失或过期（${attRes.missingHandoffNames.join("、")}），请重试上一步或重新生成`,
           409,
           "handoff_file_missing"
@@ -460,7 +448,7 @@ export class WorkflowService {
         allowedInitFileIds,
       });
       if (revAttRes.missingHandoffNames.length) {
-        throw makeError(
+        throw makeHttpError(
           `审查环节交接附件已丢失（${revAttRes.missingHandoffNames.join("、")}）`,
           409,
           "handoff_file_missing"
@@ -523,7 +511,7 @@ export class WorkflowService {
 
   _dispatchStep(run, stepIndex, { confirmNote = "", feedback = "", reviewTasks = [] } = {}) {
     const step = run.steps?.[stepIndex];
-    if (!step) throw makeError(`步骤索引越界: ${stepIndex}`, 400, "invalid_step_index");
+    if (!step) throw makeHttpError(`步骤索引越界: ${stepIndex}`, 400, "invalid_step_index");
     const createdHandoffIds = [];
 
     try {
@@ -601,7 +589,7 @@ export class WorkflowService {
           completed_at: null,
         });
         if (!updatedRun) {
-          throw makeError(`更新协作步骤状态失败: ${run.id}`, 500, "workflow_update_failed");
+          throw makeHttpError(`更新协作步骤状态失败: ${run.id}`, 500, "workflow_update_failed");
         }
         this._syncScheduleActivity(updatedRun, "running", now);
 
@@ -640,7 +628,7 @@ export class WorkflowService {
     maxRetries = undefined,
   } = {}) {
     if (actor?.kind === "device") {
-      throw makeError("电脑宿主凭据不可发起协作流程", 403, "forbidden");
+      throw makeHttpError("电脑宿主凭据不可发起协作流程", 403, "forbidden");
     }
     const defaultThinking = normalizeThinkingLevel(
       thinkingLevel !== "" ? thinkingLevel : thinking_level,
@@ -648,7 +636,7 @@ export class WorkflowService {
     );
     const goal = String(goalText || "").trim();
     if (!goal) {
-      throw makeError("请填写任务目标内容", 400, "missing_goal");
+      throw makeHttpError("请填写任务目标内容", 400, "missing_goal");
     }
 
     return this.store.transaction(() => {
@@ -656,7 +644,7 @@ export class WorkflowService {
       if (playbookId) {
         playbook = this.store.getPlaybook(playbookId);
         if (!playbook) {
-          throw makeError(`协作模板不存在: ${playbookId}`, 404, "playbook_not_found");
+          throw makeHttpError(`协作模板不存在: ${playbookId}`, 404, "playbook_not_found");
         }
       }
 
@@ -681,7 +669,7 @@ export class WorkflowService {
         const rawParams = st.params && typeof st.params === "object" ? st.params : {};
         const forbidden = controlKeysIn(rawParams);
         if (forbidden.length) {
-          throw makeError(`步骤参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
+          throw makeHttpError(`步骤参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
         }
         const validTargets = this._validateTargets(rawAgents, { model: String(st.model || "").trim() });
         const effTimeoutSec = st.timeout_sec !== undefined ? st.timeout_sec : timeoutSec;
@@ -714,7 +702,7 @@ export class WorkflowService {
       }
 
       if (!activeSteps.length) {
-        throw makeError("请至少保留 1 个待执行的协作步骤", 400, "no_active_steps");
+        throw makeHttpError("请至少保留 1 个待执行的协作步骤", 400, "no_active_steps");
       }
 
       const reqContextId = String(contextId || "").trim();
@@ -723,15 +711,15 @@ export class WorkflowService {
         if (isSelfIdentifiedSender(actor) && existingTasks.length > 0) {
           const canSee = existingTasks.some((t) => actorCanSeeTask(actor, t, this.store));
           if (!canSee) {
-            throw makeError("无权将协作流程挂载到他人记录 (context_id)", 403, "forbidden");
+            throw makeHttpError("无权将协作流程挂载到他人记录 (context_id)", 403, "forbidden");
           }
         }
         const existingRuns = this.store.listWorkflowRunsByContext(reqContextId);
         if (isSelfIdentifiedSender(actor) && existingTasks.length === 0 && existingRuns.some((r) => r.from_node !== actor.id)) {
-          throw makeError("无权将协作流程挂载到他人记录 (context_id)", 403, "forbidden");
+          throw makeHttpError("无权将协作流程挂载到他人记录 (context_id)", 403, "forbidden");
         }
         if (existingRuns.some((r) => ACTIVE_WORKFLOW_STATUSES.has(r.status))) {
-          throw makeError("该记录下仍有未结束的多步协作，请先完成、处理或终止后再发起新协作", 409, "active_workflow_exists");
+          throw makeHttpError("该记录下仍有未结束的多步协作，请先完成、处理或终止后再发起新协作", 409, "active_workflow_exists");
         }
       }
 
@@ -824,21 +812,21 @@ export class WorkflowService {
       ...new Set((Array.isArray(to) ? to : to ? [to] : []).map((x) => String(x || "").trim()).filter(Boolean)),
     ];
     const sumId = String(summarizeBy || "").trim();
-    if (!targets.length) throw makeError("请至少指定 1 位执行 Agent", 400, "missing_target");
-    if (!sumId) throw makeError("请指定负责综合汇总的 Agent (summarize_by)", 400, "missing_summarizer");
+    if (!targets.length) throw makeHttpError("请至少指定 1 位执行 Agent", 400, "missing_target");
+    if (!sumId) throw makeHttpError("请指定负责综合汇总的 Agent (summarize_by)", 400, "missing_summarizer");
 
     const normThinking = normalizeThinkingLevel(
       thinkingLevel !== "" ? thinkingLevel : thinking_level,
       { strict: true }
     );
     if (!isValidModelInput(model)) {
-      throw makeError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
+      throw makeHttpError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
     }
 
     const safeParams = params && typeof params === "object" && !Array.isArray(params) ? params : {};
     const forbidden = controlKeysIn(safeParams);
     if (forbidden.length) {
-      throw makeError(`任务参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
+      throw makeHttpError(`任务参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
     }
 
     const goal = String(inputText || "").trim() || String(title || "").trim();
@@ -908,32 +896,32 @@ export class WorkflowService {
     } = {}
   ) {
     if (!actor) {
-      throw makeError("缺少调用身份上下文，禁止越权接力", 403, "forbidden");
+      throw makeHttpError("缺少调用身份上下文，禁止越权接力", 403, "forbidden");
     }
     const normThinking = normalizeThinkingLevel(
       thinkingLevel !== "" ? thinkingLevel : thinking_level,
       { strict: true }
     );
     if (!isValidModelInput(model)) {
-      throw makeError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
+      throw makeHttpError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
     }
     let createdHandoffId = null;
     try {
       return this.store.transaction(() => {
         const srcTask = this.store.getTask(taskId);
-        if (!srcTask) throw makeError("源任务不存在", 404, "task_not_found");
+        if (!srcTask) throw makeHttpError("源任务不存在", 404, "task_not_found");
         // Leader 只读可见全局终态任务，因此可以替他人已结束的任务发起接力。
         // 新任务的 from_node 是当前调用方，不改源任务，也不推进原发起方水位。
         if (!actorCanReadTask(actor, srcTask, this.store)) {
-          throw makeError("无权基于此任务发起接力", 403, "forbidden");
+          throw makeHttpError("无权基于此任务发起接力", 403, "forbidden");
         }
         if (!TERMINAL_STATES.has(srcTask.state)) {
-          throw makeError("当前任务尚未结束，请等待完成后再接力交给下一位", 409, "invalid_state");
+          throw makeHttpError("当前任务尚未结束，请等待完成后再接力交给下一位", 409, "invalid_state");
         }
 
         const activeRun = this._hasActiveWorkflowInContext(srcTask.context_id);
         if (activeRun) {
-          throw makeError("该记录中存在未结束的多步协作，请先完成或终止后再发起临时接力", 409, "active_workflow_exists");
+          throw makeHttpError("该记录中存在未结束的多步协作，请先完成或终止后再发起临时接力", 409, "active_workflow_exists");
         }
 
         const targets = this._validateTargets(to);
@@ -991,7 +979,7 @@ export class WorkflowService {
         const sumId = String(summarizeBy || "").trim();
         if (sumId) {
           if (targets.length < 2) {
-            throw makeError("使用 summarize_by 自动汇总至少需要 2 位执行 Agent", 400, "summarize_requires_multiple_targets");
+            throw makeHttpError("使用 summarize_by 自动汇总至少需要 2 位执行 Agent", 400, "summarize_requires_multiple_targets");
           }
           // 多人接力 + 自动汇总时直接建 run 并复用已通过权鉴的附件集合
           const sumSteps = [
@@ -1177,6 +1165,48 @@ export class WorkflowService {
     return { run: finished, tasks: [] };
   }
 
+  _pauseRunWithError(
+    run,
+    stepIdx,
+    errMsg,
+    { stepPatch = {}, currentStepIndex = undefined, stepNameFallback = "" } = {}
+  ) {
+    const stepStates = [...(run.step_states || [])];
+    if (stepStates[stepIdx]) {
+      stepStates[stepIdx] = {
+        ...stepStates[stepIdx],
+        status: "paused_error",
+        error: errMsg,
+        ...stepPatch,
+      };
+    }
+    const paused = this.store.updateWorkflowRun(run.id, {
+      status: "paused_error",
+      ...(currentStepIndex !== undefined ? { current_step_index: currentStepIndex } : {}),
+      step_states: stepStates,
+      error_message: errMsg,
+    });
+    if (!paused) return null;
+    this._syncScheduleActivity(paused, "paused_error");
+    const seq = this.store.nextSeq();
+    this.store.emitChange({
+      type: "workflow.paused_error",
+      seq,
+      runId: paused.id,
+      contextId: paused.context_id,
+      fromNode: paused.from_node,
+      stepIndex: stepIdx,
+      stepName:
+        stepNameFallback ||
+        stepStates[stepIdx]?.name ||
+        paused.steps?.[stepIdx]?.name ||
+        `第 ${stepIdx + 1} 步`,
+      title: paused.title,
+      error: errMsg,
+    });
+    return paused;
+  }
+
   _advanceOrComplete(run, { confirmNote = "" } = {}) {
     const nextIdx = Number(run.current_step_index ?? 0) + 1;
     const steps = run.steps || [];
@@ -1217,32 +1247,9 @@ export class WorkflowService {
     } catch (err) {
       // 下一步目标 Agent 中途被暂停/删除或交接文件缺失时，绝不回滚上一步的完成态，而是优雅停在 paused_error 等待处理
       const errMsg = err?.message || String(err);
-      const stepStates = [...(run.step_states || [])];
-      if (stepStates[nextIdx]) {
-        stepStates[nextIdx] = {
-          ...stepStates[nextIdx],
-          status: "paused_error",
-          error: errMsg,
-        };
-      }
-      const paused = this.store.updateWorkflowRun(run.id, {
-        status: "paused_error",
-        current_step_index: nextIdx,
-        step_states: stepStates,
-        error_message: errMsg,
-      });
-      this._syncScheduleActivity(paused, "paused_error");
-      const seq = this.store.nextSeq();
-      this.store.emitChange({
-        type: "workflow.paused_error",
-        seq,
-        runId: paused.id,
-        contextId: paused.context_id,
-        fromNode: paused.from_node,
-        stepIndex: nextIdx,
-        stepName: steps[nextIdx]?.name || `第 ${nextIdx + 1} 步`,
-        title: paused.title,
-        error: errMsg,
+      const paused = this._pauseRunWithError(run, nextIdx, errMsg, {
+        currentStepIndex: nextIdx,
+        stepNameFallback: steps[nextIdx]?.name || `第 ${nextIdx + 1} 步`,
       });
       return { run: paused, tasks: [] };
     }
@@ -1263,31 +1270,7 @@ export class WorkflowService {
           const run = this.store.getWorkflowRun(task.run_id);
           if (run && run.status === "running") {
             const idx = Number(run.current_step_index ?? 0);
-            const stepStates = [...(run.step_states || [])];
-            const errMsg = err?.message || String(err);
-            if (stepStates[idx]) {
-              stepStates[idx] = { ...stepStates[idx], status: "paused_error", error: errMsg };
-            }
-            const paused = this.store.updateWorkflowRun(run.id, {
-              status: "paused_error",
-              step_states: stepStates,
-              error_message: errMsg,
-            });
-            if (paused) {
-              this._syncScheduleActivity(paused, "paused_error");
-              const seq = this.store.nextSeq();
-              this.store.emitChange({
-                type: "workflow.paused_error",
-                seq,
-                runId: paused.id,
-                contextId: paused.context_id,
-                fromNode: paused.from_node,
-                stepIndex: idx,
-                stepName: paused.steps?.[idx]?.name || `第 ${idx + 1} 步`,
-                title: paused.title,
-                error: errMsg,
-              });
-            }
+            this._pauseRunWithError(run, idx, err?.message || String(err));
           }
         } catch {}
       }
@@ -1300,8 +1283,7 @@ export class WorkflowService {
       const run = this.store.getWorkflowRun(runId);
       if (!run || run.status !== "running") return false;
       const stepIdx = Number(run.current_step_index ?? 0);
-      const stepStates = [...(run.step_states || [])];
-      const curState = stepStates[stepIdx];
+      const curState = run.step_states?.[stepIdx];
       const taskIds = Array.isArray(curState?.task_ids) ? curState.task_ids : [];
       if (!taskIds.length) return false;
       const stepTasks = taskIds.map((id) => this.store.getTask(id)).filter(Boolean);
@@ -1310,31 +1292,9 @@ export class WorkflowService {
         return false;
       }
       const errMsg = `当前步骤有 ${missingCount} 项任务已被删除，无法自动推进，请重试该步或终止协作`;
-      stepStates[stepIdx] = {
-        ...curState,
-        status: "paused_error",
-        error: errMsg,
-      };
-      const paused = this.store.updateWorkflowRun(run.id, {
-        status: "paused_error",
-        step_states: stepStates,
-        error_message: errMsg,
+      this._pauseRunWithError(run, stepIdx, errMsg, {
+        stepNameFallback: curState.name || run.steps?.[stepIdx]?.name || `第 ${stepIdx + 1} 步`,
       });
-      if (paused) {
-        this._syncScheduleActivity(paused, "paused_error");
-        const seq = this.store.nextSeq();
-        this.store.emitChange({
-          type: "workflow.paused_error",
-          seq,
-          runId: paused.id,
-          contextId: paused.context_id,
-          fromNode: paused.from_node,
-          stepIndex: stepIdx,
-          stepName: curState.name || paused.steps?.[stepIdx]?.name || `第 ${stepIdx + 1} 步`,
-          title: paused.title,
-          error: errMsg,
-        });
-      }
       return true;
     });
   }
@@ -1427,29 +1387,7 @@ export class WorkflowService {
             return `${this._agentDisplayName(t.to_agent_id)}: ${reason}`;
           })
           .join("；");
-        stepStates[stepIdx] = {
-          ...curState,
-          status: "paused_error",
-          error: errMsg,
-        };
-        const paused = this.store.updateWorkflowRun(run.id, {
-          status: "paused_error",
-          step_states: stepStates,
-          error_message: errMsg,
-        });
-        this._syncScheduleActivity(paused, "paused_error");
-        const seq = this.store.nextSeq();
-        this.store.emitChange({
-          type: "workflow.paused_error",
-          seq,
-          runId: paused.id,
-          contextId: paused.context_id,
-          fromNode: paused.from_node,
-          stepIndex: stepIdx,
-          stepName: curState.name,
-          title: paused.title,
-          error: errMsg,
-        });
+        this._pauseRunWithError(run, stepIdx, errMsg, { stepNameFallback: curState.name });
         return;
       }
 
@@ -1480,31 +1418,9 @@ export class WorkflowService {
             .map((a) => this._agentDisplayName(a.task.to_agent_id));
           const stepLabel = stepDef.name || curState.name || `第 ${stepIdx + 1} 步`;
           const errMsg = `第 ${stepIdx + 1} 步「${stepLabel}」检查关卡未收到明确放行/停止判定 flow_action（${missingNames.join("、")}），已拦截后续步骤以防误执行`;
-          stepStates[stepIdx] = {
-            ...curState,
-            status: "paused_error",
-            gate_blocked: true,
-            summary: stepSummary,
-            error: errMsg,
-            completed_at: now,
-          };
-          const paused = this.store.updateWorkflowRun(run.id, {
-            status: "paused_error",
-            step_states: stepStates,
-            error_message: errMsg,
-          });
-          this._syncScheduleActivity(paused, "paused_error");
-          const seq = this.store.nextSeq();
-          this.store.emitChange({
-            type: "workflow.paused_error",
-            seq,
-            runId: paused.id,
-            contextId: paused.context_id,
-            fromNode: paused.from_node,
-            stepIndex: stepIdx,
-            stepName: curState.name,
-            title: paused.title,
-            error: errMsg,
+          this._pauseRunWithError(run, stepIdx, errMsg, {
+            stepPatch: { gate_blocked: true, summary: stepSummary, completed_at: now },
+            stepNameFallback: curState.name,
           });
           return;
         }
@@ -1565,14 +1481,14 @@ export class WorkflowService {
   confirmStep(runId, { note = "" } = {}) {
     return this.store.transaction(() => {
       const run = this.store.getWorkflowRun(runId);
-      if (!run) throw makeError("协作流程不存在", 404, "workflow_not_found");
+      if (!run) throw makeHttpError("协作流程不存在", 404, "workflow_not_found");
       if (run.status !== "waiting_confirm") {
-        throw makeError(`当前状态 (${run.status}) 无需确认`, 409, "invalid_state");
+        throw makeHttpError(`当前状态 (${run.status}) 无需确认`, 409, "invalid_state");
       }
       const stepIdx = Number(run.current_step_index ?? 0);
       const stepStates = [...(run.step_states || [])];
       if (stepStates[stepIdx]?.status !== "waiting_confirm") {
-        throw makeError(`第 ${stepIdx + 1} 步当前状态异常 (${stepStates[stepIdx]?.status})，不可确认通过`, 409, "invalid_step_state");
+        throw makeHttpError(`第 ${stepIdx + 1} 步当前状态异常 (${stepStates[stepIdx]?.status})，不可确认通过`, 409, "invalid_step_state");
       }
       stepStates[stepIdx] = {
         ...stepStates[stepIdx],
@@ -1600,26 +1516,26 @@ export class WorkflowService {
   sendBackStep(runId, { targetStepIndex = 0, feedback = "", agentsOverride = null, force = false } = {}) {
     return this.store.transaction(() => {
       const run = this.store.getWorkflowRun(runId);
-      if (!run) throw makeError("协作流程不存在", 404, "workflow_not_found");
+      if (!run) throw makeHttpError("协作流程不存在", 404, "workflow_not_found");
       if (!["waiting_confirm", "paused_error", "completed"].includes(run.status)) {
-        throw makeError(`当前状态 (${run.status}) 不可退回修改`, 409, "invalid_state");
+        throw makeHttpError(`当前状态 (${run.status}) 不可退回修改`, 409, "invalid_state");
       }
       if (run.status === "completed") {
         const siblingActive = this._hasActiveWorkflowInContext(run.context_id, { excludeRunId: run.id });
         if (siblingActive) {
-          throw makeError("当前记录已有其他进行中的协作，不可同时唤醒已结束的旧协作", 409, "active_workflow_exists");
+          throw makeHttpError("当前记录已有其他进行中的协作，不可同时唤醒已结束的旧协作", 409, "active_workflow_exists");
         }
       }
 
       const maxIdx = Math.min(Number(run.current_step_index ?? 0), (run.steps?.length || 1) - 1);
       const targetIdx = Math.trunc(Number(targetStepIndex));
       if (!Number.isInteger(targetIdx) || targetIdx < 0 || targetIdx > maxIdx) {
-        throw makeError("退回的目标步骤序号无效", 400, "invalid_step_index");
+        throw makeHttpError("退回的目标步骤序号无效", 400, "invalid_step_index");
       }
 
       const curRound = Number(run.step_states?.[targetIdx]?.round || 0);
       if (!force && curRound >= MAX_STEP_ROUNDS) {
-        throw makeError(
+        throw makeHttpError(
           `第 ${targetIdx + 1} 步已连续执行 ${curRound} 轮（达到上限 ${MAX_STEP_ROUNDS}），请先调整方案或传 force=true 强制继续`,
           409,
           "max_rounds_exceeded"
@@ -1681,27 +1597,27 @@ export class WorkflowService {
   }
 
   retryStep(runId) {
-    return this.store.transaction(() => {
+    const res = this.store.transaction(() => {
       const run = this.store.getWorkflowRun(runId);
-      if (!run) throw makeError("协作流程不存在", 404, "workflow_not_found");
+      if (!run) throw makeHttpError("协作流程不存在", 404, "workflow_not_found");
       if (run.status !== "paused_error") {
-        throw makeError(`当前状态 (${run.status}) 无需重试`, 409, "invalid_state");
+        throw makeHttpError(`当前状态 (${run.status}) 无需重试`, 409, "invalid_state");
       }
       const stepIdx = Number(run.current_step_index ?? 0);
       const curState = run.step_states?.[stepIdx];
       if (!curState || !Array.isArray(curState.task_ids) || curState.task_ids.length === 0) {
-        const res = this._dispatchStep(run, stepIdx);
-        return { workflow_run: res.run, tasks: res.tasks };
+        const dispatched = this._dispatchStep(run, stepIdx);
+        return { workflow_run: dispatched.run, tasks: dispatched.tasks, readAfterCommit: false };
       }
 
       const stepTasks = curState.task_ids.map((id) => this.store.getTask(id)).filter(Boolean);
       const failed = stepTasks.filter((t) => this._isFailedStepTask(t));
       if (!failed.length) {
         if (stepTasks.length < curState.task_ids.length || curState.gate_blocked === true) {
-          const res = this._dispatchStep(run, stepIdx);
-          return { workflow_run: res.run, tasks: res.tasks };
+          const dispatched = this._dispatchStep(run, stepIdx);
+          return { workflow_run: dispatched.run, tasks: dispatched.tasks, readAfterCommit: false };
         }
-        throw makeError("当前步骤没有失败的任务可重试", 409, "no_failed_tasks");
+        throw makeHttpError("当前步骤没有失败的任务可重试", 409, "no_failed_tasks");
       }
 
       const newTasks = [];
@@ -1711,18 +1627,24 @@ export class WorkflowService {
         if (r.task) newTasks.push(r.task);
       }
       return {
-        workflow_run: this.store.getWorkflowRun(run.id),
+        workflow_run: null,
         tasks: newTasks,
+        readAfterCommit: true,
       };
     });
+    // taskService.retryTask 通过 afterCommit 触发 onTaskRetried，事务提交后再读一次以确保返回最新的 running 状态与 task_ids。
+    return {
+      workflow_run: res.readAfterCommit ? this.store.getWorkflowRun(runId) : res.workflow_run,
+      tasks: res.tasks,
+    };
   }
 
   skipFailedAndContinue(runId, { note = "", force = false } = {}) {
     return this.store.transaction(() => {
       const run = this.store.getWorkflowRun(runId);
-      if (!run) throw makeError("协作流程不存在", 404, "workflow_not_found");
+      if (!run) throw makeHttpError("协作流程不存在", 404, "workflow_not_found");
       if (run.status !== "paused_error") {
-        throw makeError(`当前状态 (${run.status}) 不可跳过异常继续`, 409, "invalid_state");
+        throw makeHttpError(`当前状态 (${run.status}) 不可跳过异常继续`, 409, "invalid_state");
       }
       const stepIdx = Number(run.current_step_index ?? 0);
       const stepStates = [...(run.step_states || [])];
@@ -1732,7 +1654,7 @@ export class WorkflowService {
       const failedOrCanceled = stepTasks.filter((t) => this._isFailedStepTask(t));
 
       if (!force && completedTasks.length === 0) {
-        throw makeError(
+        throw makeHttpError(
           "当前步骤尚无已完成的节点产出，无可用结果可以继续；请点击「重试失败项」或「终止协作」（如确需空产出跳过请显式传 force=true）",
           409,
           "no_completed_output_to_skip"
@@ -1799,9 +1721,9 @@ export class WorkflowService {
   cancelRun(runId, { fromNode = "owner", reason = "" } = {}) {
     return this.store.transaction(() => {
       const run = this.store.getWorkflowRun(runId);
-      if (!run) throw makeError("协作流程不存在", 404, "workflow_not_found");
+      if (!run) throw makeHttpError("协作流程不存在", 404, "workflow_not_found");
       if (run.status === "completed" || run.status === "canceled") {
-        throw makeError(`协作流程已结束 (${run.status})`, 409, "terminal_workflow");
+        throw makeHttpError(`协作流程已结束 (${run.status})`, 409, "terminal_workflow");
       }
       const curIdx = Number(run.current_step_index ?? 0);
       const curIds = Array.isArray(run.step_states?.[curIdx]?.task_ids) ? run.step_states[curIdx].task_ids : [];

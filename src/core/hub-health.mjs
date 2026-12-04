@@ -233,12 +233,17 @@ export class HubHealthMonitor {
       const rows = this.store.db.prepare(`
         SELECT t.id, t.context_id, t.from_node, t.to_agent_id, t.title, t.retry_count, t.updated_at,
                a.name AS agent_name, a.device_id, a.transport AS agent_transport,
-               a.poll_interval_min AS agent_poll_min, a.active_task_id
+               a.poll_interval_min AS agent_poll_min,
+               EXISTS (
+                 SELECT 1 FROM tasks wt
+                 WHERE wt.to_agent_id = a.id AND wt.state = 'working'
+               ) AS is_busy
         FROM tasks t
         JOIN agents a ON a.id = t.to_agent_id
         LEFT JOIN devices d ON d.id = a.device_id
         WHERE t.state = 'submitted'
           AND a.enabled = 1
+          AND a.kind != 'controller'
           AND (a.device_id IS NULL OR d.enabled = 1)
         ORDER BY t.updated_at ASC
       `).all();
@@ -277,7 +282,7 @@ export class HubHealthMonitor {
         const oldest = list[0];
         const waitMin = Math.max(1, Math.round((now - Number(oldest.updated_at || now)) / 60_000));
         const hasRetry = list.some((x) => Number(x.retry_count || 0) > 0);
-        const isBusy = Boolean(oldest.active_task_id);
+        const isBusy = Boolean(oldest.is_busy);
         const agLabel = oldest.agent_name || agentId;
         const countPrefix = list.length > 1 ? `共 ${list.length} 个任务（最早「${oldest.title || oldest.id}」）` : `任务`;
         const stageLabel = hasRetry ? "失败重试后重新排队" : "已排队";

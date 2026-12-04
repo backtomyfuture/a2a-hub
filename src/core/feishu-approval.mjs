@@ -3,7 +3,7 @@
 // 安全边界：飞书只负责证明「谁点了按钮」，放行签名仍由 TaskService 用 Hub 私钥完成；
 // 只有 AH_FEISHU_APPROVERS 白名单里的用户（open_id / user_id / union_id）的点击会被采纳。
 
-import { extractLastAuthRequest } from "./approval-sign.mjs";
+import { extractLastAuthRequest } from "./server-secret.mjs";
 import { FeishuLongConnection } from "./feishu-ws.mjs";
 
 const CARD_SCOPE = "feishu_card";

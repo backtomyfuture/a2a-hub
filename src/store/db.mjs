@@ -22,4 +22,5 @@ export {
   serializeWorkflowRun,
   tokenPrefix,
 } from "./serialize.mjs";
+export { CURRENT_SCHEMA_VERSION } from "./schema.mjs";
 export { HubStore } from "./hub-store.mjs";

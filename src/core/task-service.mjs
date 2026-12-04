@@ -1,19 +1,19 @@
 // 唯一权威的任务状态机引擎（A2A 八态模型）。
 // 统一处理单/多节点派单、幂等去重、认领租约、上下文历史汇总、Chase 提问回复、
-// Ed25519 审批签名放行与 Leader 增量水位消费；全部状态变更都在单事务中完成。
+// 机主审批放行与 Leader 增量水位消费；全部状态变更都在单事务中完成。
 
-import { actorCanAccessFile } from "../server/auth.mjs";
-import { randomId, serializeMessage, serializeTask } from "../store/db.mjs";
-import { extractHubFileId, isPendingFileMeta } from "../store/files.mjs";
+import { actorCanAccessFile } from "./access.mjs";
+import { randomId, serializeMessage, serializeTask, serializeTaskSummary } from "../store/db.mjs";
+import { extractHubFileId } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
-import { signDecision } from "./approval-sign.mjs";
 import { assertAgentAcceptsDispatch } from "./capabilities.mjs";
+import { makeHttpError } from "./errors.mjs";
 import {
   collectTaskDeliverables,
   evaluateReceiptQuality,
   normalizeDeliverables,
   normalizeStructuredConfirmFields,
-} from "./mcp/present.mjs";
+} from "./task-present.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 
 export const A2A_STATES = new Set([
@@ -51,7 +51,7 @@ export function normalizeFlowAction(raw, { strict = true } = {}) {
   if (raw === undefined || raw === null) return "";
   if (typeof raw !== "string") {
     if (strict) {
-      throw makeError("无效的 flow_action（仅允许 continue 或 stop）", 400, "invalid_flow_action");
+      throw makeHttpError("无效的 flow_action（仅允许 continue 或 stop）", 400, "invalid_flow_action");
     }
     return "";
   }
@@ -59,16 +59,9 @@ export function normalizeFlowAction(raw, { strict = true } = {}) {
   if (!v) return "";
   if (v === "continue" || v === "stop") return v;
   if (strict) {
-    throw makeError(`无效的 flow_action "${raw}"（仅允许 continue 或 stop）`, 400, "invalid_flow_action");
+    throw makeHttpError(`无效的 flow_action "${raw}"（仅允许 continue 或 stop）`, 400, "invalid_flow_action");
   }
   return "";
-}
-
-function makeError(message, statusCode = 400, code = "bad_request") {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  err.code = code;
-  return err;
 }
 
 function encodeThreadCursor({ u, c }) {
@@ -84,7 +77,7 @@ function decodeThreadCursor(raw) {
     if (!Number.isFinite(u) || !c) throw new Error("bad_cursor");
     return { u, c };
   } catch {
-    throw makeError("无效的分页游标 cursor", 400, "invalid_cursor");
+    throw makeHttpError("无效的分页游标 cursor", 400, "invalid_cursor");
   }
 }
 
@@ -103,19 +96,14 @@ function buildSearchSnippet(text, queryLower, maxLen = 120) {
 }
 
 export class TaskService {
-  constructor(store, { approvalPrivateKey = null, defaultLeaseSec = DEFAULT_TASK_LEASE_SEC, workflowHook = null } = {}) {
+  constructor(store, { defaultLeaseSec = DEFAULT_TASK_LEASE_SEC, workflowHook = null } = {}) {
     this.store = store;
-    this.approvalPrivateKey = approvalPrivateKey;
     this.defaultLeaseSec = defaultLeaseSec;
     this.workflowHook = workflowHook;
   }
 
   setWorkflowHook(hook) {
     this.workflowHook = hook;
-  }
-
-  setApprovalPrivateKey(privateKey) {
-    this.approvalPrivateKey = privateKey;
   }
 
   _resolveAttachments(rawAttachments, { actor = null, fromNode = "owner", trustedFileIds = null } = {}) {
@@ -132,14 +120,11 @@ export class TaskService {
       if (fileId) {
         const meta = this.store.getFileMeta(fileId);
         if (!meta) {
-          throw makeError(`附件不存在或已过期: ${fileId}`, 404, "file_not_found");
+          throw makeHttpError(`附件不存在或已过期: ${fileId}`, 404, "file_not_found");
         }
         const isTrusted = trustedFileIds instanceof Set && trustedFileIds.has(meta.id);
         if (!isTrusted && !actorCanAccessFile(effectiveActor, meta, this.store)) {
-          throw makeError(`无权引用该附件: ${fileId}`, 403, "file_forbidden");
-        }
-        if (isPendingFileMeta(meta) || meta.pending) {
-          throw makeError(`附件尚未完成上传，请先将原始字节 POST 到 /api/v1/files（请求头带 X-File-Id）: ${fileId}`, 409, "file_upload_pending");
+          throw makeHttpError(`无权引用该附件: ${fileId}`, 403, "file_forbidden");
         }
         const customName = typeof item === "object" && item?.name ? String(item.name).trim().slice(0, 200) : "";
         normalized.push({
@@ -242,18 +227,18 @@ export class TaskService {
     const targetsRaw = Array.isArray(to) ? to : to ? [to] : [];
     const targets = [...new Set(targetsRaw.map((x) => String(x || "").trim()).filter(Boolean))];
     if (!targets.length) {
-      throw makeError("必须至少指定一个目标 Agent (to)", 400, "missing_target");
+      throw makeHttpError("必须至少指定一个目标 Agent (to)", 400, "missing_target");
     }
 
     const rawThinking = thinkingLevel !== "" ? thinkingLevel : thinking_level;
     const normThinking = normalizeThinkingLevel(rawThinking, { strict: true });
     if (!isValidModelInput(model)) {
-      throw makeError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
+      throw makeHttpError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
     }
 
     const forbidden = controlKeysIn(params);
     if (forbidden.length) {
-      throw makeError(`任务参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
+      throw makeHttpError(`任务参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
     }
 
     const scope = `dispatch:${fromNode}`;
@@ -284,15 +269,18 @@ export class TaskService {
       for (const targetId of targets) {
         const agent = this.store.getAgent(targetId);
         if (!agent) {
-          throw makeError(`目标 Agent 不存在: ${targetId}`, 404, "agent_not_found");
+          throw makeHttpError(`目标 Agent 不存在: ${targetId}`, 404, "agent_not_found");
+        }
+        if (agent.kind === "controller") {
+          throw makeHttpError(`控制端不可接收任务: ${agent.name || targetId}`, 400, "controller_cannot_receive_tasks");
         }
         if (!agent.enabled) {
-          throw makeError(`目标 Agent 已暂停: ${agent.name || targetId}`, 409, "agent_paused");
+          throw makeHttpError(`目标 Agent 已暂停: ${agent.name || targetId}`, 409, "agent_paused");
         }
         if (agent.device_id) {
           const dev = this.store.getDevice(agent.device_id);
           if (dev && !dev.enabled) {
-            throw makeError(`目标设备已暂停: ${dev.name || dev.id}`, 409, "device_paused");
+            throw makeHttpError(`目标设备已暂停: ${dev.name || dev.id}`, 409, "device_paused");
           }
         }
         assertAgentAcceptsDispatch(agent, { model });
@@ -310,9 +298,9 @@ export class TaskService {
             id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, input_text,
             params_json, attachments_json, model, thinking_level, state, priority, source, schedule_id,
             progress_json, receipt_json, error_message, retry_count, max_retries, timeout_sec,
-            claimed_by, claimed_at, lease_until, leader_notified,
+            claimed_by, claimed_at, lease_until,
             created_at, updated_at, completed_at, changed_seq
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, NULL, 0, ?, ?, NULL, NULL, NULL, 0, ?, ?, NULL, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, NULL, 0, ?, ?, NULL, NULL, NULL, ?, ?, NULL, ?)
         `).run(
           taskId,
           finalContextId,
@@ -424,7 +412,7 @@ export class TaskService {
     if (leaseSec !== undefined && leaseSec !== null && leaseSec !== "") {
       const n = Number(leaseSec);
       if (!Number.isFinite(n) || n <= 0) {
-        throw makeError("lease_sec 必须是大于 0 的数字", 400, "invalid_lease_sec");
+        throw makeHttpError("lease_sec 必须是大于 0 的数字", 400, "invalid_lease_sec");
       }
       return Math.min(Math.max(Math.trunc(n), MIN_TASK_LEASE_SEC), MAX_TASK_LEASE_SEC);
     }
@@ -447,6 +435,7 @@ export class TaskService {
       WHERE t.to_agent_id IN (${placeholders})
         AND t.state = 'submitted'
         AND a.enabled = 1
+        AND a.kind != 'controller'
         AND (a.device_id IS NULL OR d.enabled = 1)
       ORDER BY t.priority DESC, t.created_at ASC
       LIMIT 1
@@ -460,6 +449,7 @@ export class TaskService {
          WHERE t.to_agent_id IN (${placeholders})
            AND t.state = 'submitted'
            AND a.enabled = 1
+           AND a.kind != 'controller'
            AND (a.device_id IS NULL OR d.enabled = 1)
          ORDER BY t.priority DESC, t.created_at ASC
          LIMIT 1`
@@ -477,16 +467,19 @@ export class TaskService {
   claimTaskById(taskId, { claimant, allowedAgentIds = null, leaseSec } = {}) {
     return this.store.transaction(() => {
       const row = this.store.db.prepare("SELECT * FROM tasks WHERE id = ?").get(String(taskId));
-      if (!row) throw makeError("任务不存在", 404, "task_not_found");
+      if (!row) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (Array.isArray(allowedAgentIds) && !allowedAgentIds.includes(row.to_agent_id)) {
-        throw makeError("无权认领其他 Agent 的任务", 403, "forbidden");
+        throw makeHttpError("无权认领其他 Agent 的任务", 403, "forbidden");
       }
       const agent = this.store.getAgent(row.to_agent_id);
+      if (agent && agent.kind === "controller") {
+        throw makeHttpError("控制端不可认领任务", 403, "forbidden");
+      }
       if (agent && !agent.enabled) {
-        throw makeError(`Agent 已暂停: ${agent.name}`, 409, "agent_paused");
+        throw makeHttpError(`Agent 已暂停: ${agent.name}`, 409, "agent_paused");
       }
       if (row.state !== "submitted") {
-        throw makeError(`任务当前状态为 ${row.state}，不可认领`, 409, "invalid_state");
+        throw makeHttpError(`任务当前状态为 ${row.state}，不可认领`, 409, "invalid_state");
       }
       return this._claimRow(row, { claimant: claimant || row.to_agent_id, leaseSec });
     });
@@ -504,12 +497,12 @@ export class TaskService {
       WHERE id = ? AND state = 'submitted'
     `).run(String(claimant), now, leaseUntil, now, seq, row.id);
     if (upd.changes === 0) {
-      throw makeError("任务已被其他执行者认领", 409, "claim_conflict");
+      throw makeHttpError("任务已被其他执行者认领", 409, "claim_conflict");
     }
 
     const ag = this.store.getAgent(row.to_agent_id);
-    this.store.db.prepare("UPDATE agents SET active_task_id = ?, last_seen_at = ? WHERE id = ?")
-      .run(row.id, now, row.to_agent_id);
+    this.store.db.prepare("UPDATE agents SET last_seen_at = ? WHERE id = ?")
+      .run(now, row.to_agent_id);
 
     this.store.appendMessage({
       task_id: row.id,
@@ -536,24 +529,12 @@ export class TaskService {
     return this.getTaskDetail(row.id, { includeContextHistory: true });
   }
 
-  // 释放当前 active_task_id；若同 Agent 仍有其他并发中的 working 任务，自动回填最新一条，避免并发场景下过早置空。
-  _releaseActiveTask(agentId, finishedTaskId) {
-    const next = this.store.db.prepare(`
-      SELECT id FROM tasks
-      WHERE to_agent_id = ? AND state = 'working' AND id != ?
-      ORDER BY claimed_at DESC, updated_at DESC
-      LIMIT 1
-    `).get(String(agentId), String(finishedTaskId));
-    this.store.db.prepare("UPDATE agents SET active_task_id = ? WHERE id = ? AND active_task_id = ?")
-      .run(next?.id ?? null, String(agentId), String(finishedTaskId));
-  }
-
   heartbeat(taskId, { actorId, progress = {}, leaseSec } = {}) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
-      if (!task) throw makeError("任务不存在", 404, "task_not_found");
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (task.state !== "working") {
-        throw makeError(`任务状态为 ${task.state}，仅 working 支持心跳续约`, 409, "invalid_state");
+        throw makeHttpError(`任务状态为 ${task.state}，仅 working 支持心跳续约`, 409, "invalid_state");
       }
       const now = Date.now();
       const safeLease = this._resolveLeaseSec(leaseSec, task.timeout_sec);
@@ -571,7 +552,7 @@ export class TaskService {
 
   ask(taskId, { actorId, prompt, choices = [], actionSummary = "", diffPreview = "", options = [], data = {} } = {}) {
     if (!String(prompt || "").trim()) {
-      throw makeError("追问内容 prompt 不能为空", 400, "missing_prompt");
+      throw makeHttpError("追问内容 prompt 不能为空", 400, "missing_prompt");
     }
     const rawData = data && typeof data === "object" && !Array.isArray(data) ? data : {};
     // 剥离受保护字段并把调用方 data 放在展开最前，防止通过 data 覆盖可信控制字段或伪造审批状态。
@@ -590,16 +571,15 @@ export class TaskService {
     });
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
-      if (!task) throw makeError("任务不存在", 404, "task_not_found");
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (!canTransition(task.state, "input-required")) {
-        throw makeError(`状态 ${task.state} 不允许转为 input-required`, 409, "invalid_state");
+        throw makeHttpError(`状态 ${task.state} 不允许转为 input-required`, 409, "invalid_state");
       }
       const now = Date.now();
       const seq = this.store.nextSeq();
       this.store.db.prepare(`
         UPDATE tasks SET state = 'input-required', lease_until = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(now, seq, task.id);
-      this._releaseActiveTask(task.to_agent_id, task.id);
 
       const ag = this.store.getAgent(task.to_agent_id);
       const msg = this.store.appendMessage({
@@ -635,7 +615,7 @@ export class TaskService {
 
   requestAuth(taskId, { actorId, reason, commandPreview = "", riskLevel = "high", actionSummary = "", diffPreview = "", data = {} } = {}) {
     if (!String(reason || "").trim()) {
-      throw makeError("审批原因 reason 不能为空", 400, "missing_reason");
+      throw makeHttpError("审批原因 reason 不能为空", 400, "missing_reason");
     }
     const rawData = data && typeof data === "object" && !Array.isArray(data) ? data : {};
     // 严禁 Worker 通过 data 覆盖审批可信字段或注入伪造的 decision / approved_by / signature。
@@ -655,9 +635,9 @@ export class TaskService {
     });
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
-      if (!task) throw makeError("任务不存在", 404, "task_not_found");
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (!canTransition(task.state, "auth-required")) {
-        throw makeError(`状态 ${task.state} 不允许转为 auth-required`, 409, "invalid_state");
+        throw makeHttpError(`状态 ${task.state} 不允许转为 auth-required`, 409, "invalid_state");
       }
       const now = Date.now();
       const seq = this.store.nextSeq();
@@ -665,7 +645,6 @@ export class TaskService {
       this.store.db.prepare(`
         UPDATE tasks SET state = 'auth-required', lease_until = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(now, seq, task.id);
-      this._releaseActiveTask(task.to_agent_id, task.id);
 
       const ag = this.store.getAgent(task.to_agent_id);
       const msg = this.store.appendMessage({
@@ -719,9 +698,9 @@ export class TaskService {
     const normFlowAction = normalizeFlowAction(rawFlowAction, { strict: true });
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
-      if (!task) throw makeError("任务不存在", 404, "task_not_found");
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (!canTransition(task.state, "completed")) {
-        throw makeError(`状态 ${task.state} 不允许转为 completed`, 409, "invalid_state");
+        throw makeHttpError(`状态 ${task.state} 不允许转为 completed`, 409, "invalid_state");
       }
       const now = Date.now();
       const seq = this.store.nextSeq();
@@ -752,8 +731,6 @@ export class TaskService {
             completed_at = ?, updated_at = ?, changed_seq = ?
         WHERE id = ?
       `).run(JSON.stringify(receipt), now, now, seq, task.id);
-
-      this._releaseActiveTask(task.to_agent_id, task.id);
 
       // 仅自动消红同线程「更早轮次」（created_at 严格小于当前任务）的未处理失败，
       // 同轮并发扇出（created_at 相同）的兄弟失败绝不误消。
@@ -839,13 +816,13 @@ export class TaskService {
   addDeliverables(taskId, { deliverables = [], actorId = "owner" } = {}) {
     const incoming = normalizeDeliverables(deliverables, { strict: true });
     if (!incoming.length) {
-      throw makeError("请提供至少一项有效的交付物 deliverables", 400, "missing_deliverables");
+      throw makeHttpError("请提供至少一项有效的交付物 deliverables", 400, "missing_deliverables");
     }
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
-      if (!task) throw makeError("任务不存在", 404, "task_not_found");
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (!["working", "input-required", "auth-required", "completed"].includes(task.state)) {
-        throw makeError(`当前状态 ${task.state} 不允许追加交付物（请先认领执行或等待完成后再挂接）`, 409, "invalid_state");
+        throw makeHttpError(`当前状态 ${task.state} 不允许追加交付物（请先认领执行或等待完成后再挂接）`, 409, "invalid_state");
       }
       const existing = collectTaskDeliverables(task);
       const merged = normalizeDeliverables([...existing, ...incoming], { strict: false });
@@ -904,13 +881,13 @@ export class TaskService {
   } = {}) {
     const forbidden = controlKeysIn(data);
     if (forbidden.length) {
-      throw makeError(`回执数据严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
+      throw makeHttpError(`回执数据严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
     }
 
     return this.store.transaction(() => {
       const agent = this.store.getAgent(agentId);
       if (!agent) {
-        throw makeError(`Agent 不存在: ${agentId}`, 404, "agent_not_found");
+        throw makeHttpError(`Agent 不存在: ${agentId}`, 404, "agent_not_found");
       }
 
       const isFail = outcome === "failed";
@@ -951,9 +928,9 @@ export class TaskService {
           id, context_id, parent_task_id, from_node, to_agent_id, title, input_text,
           params_json, attachments_json, model, thinking_level, state, priority, source, schedule_id,
           progress_json, receipt_json, error_message, retry_count, max_retries, timeout_sec,
-          claimed_by, claimed_at, lease_until, leader_notified,
+          claimed_by, claimed_at, lease_until,
           created_at, updated_at, completed_at, changed_seq
-        ) VALUES (?, ?, NULL, ?, ?, ?, ?, '{}', ?, ?, ?, ?, 5, 'edge_cron', ?, '{}', ?, ?, 0, 0, 600, ?, ?, NULL, 0, ?, ?, ?, ?)
+        ) VALUES (?, ?, NULL, ?, ?, ?, ?, '{}', ?, ?, ?, ?, 5, 'edge_cron', ?, '{}', ?, ?, 0, 0, 600, ?, ?, NULL, ?, ?, ?, ?)
       `).run(
         taskId,
         finalContextId,
@@ -1018,17 +995,15 @@ export class TaskService {
   fail(taskId, { actorId, error = "execution_failed", retryable = false, data = {} } = {}) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
-      if (!task) throw makeError("任务不存在", 404, "task_not_found");
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (!canTransition(task.state, "failed")) {
-        throw makeError(`状态 ${task.state} 不允许标记失败`, 409, "invalid_state");
+        throw makeHttpError(`状态 ${task.state} 不允许标记失败`, 409, "invalid_state");
       }
       const now = Date.now();
       const seq = this.store.nextSeq();
       const errText = String(error || "execution_failed");
       const canRetry = Boolean(retryable) && Number(task.retry_count) < Number(task.max_retries);
       const ag = this.store.getAgent(task.to_agent_id);
-
-      this._releaseActiveTask(task.to_agent_id, task.id);
 
       if (canRetry) {
         const nextRetry = Number(task.retry_count) + 1;
@@ -1119,13 +1094,13 @@ export class TaskService {
 
   reply(taskId, { fromNode = "owner", body = "", data = {}, attachments = [], actor = null } = {}) {
     if (!String(body || "").trim() && !attachments?.length) {
-      throw makeError("回复内容不能为空", 400, "missing_body");
+      throw makeHttpError("回复内容不能为空", 400, "missing_body");
     }
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
-      if (!task) throw makeError("任务不存在", 404, "task_not_found");
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (task.state !== "input-required") {
-        throw makeError(`当前状态 ${task.state} 不可回复（仅 input-required 可补充回复）`, 409, "invalid_state");
+        throw makeHttpError(`当前状态 ${task.state} 不可回复（仅 input-required 可补充回复）`, 409, "invalid_state");
       }
       const now = Date.now();
       const seq = this.store.nextSeq();
@@ -1224,32 +1199,24 @@ export class TaskService {
         ? "rejected"
         : "";
     if (!normalized) {
-      throw makeError("decision 必须是 approve 或 deny", 400, "invalid_decision");
-    }
-    if (!this.approvalPrivateKey) {
-      throw makeError("Hub 审批签名私钥未就绪", 500, "missing_approval_key");
+      throw makeHttpError("decision 必须是 approve 或 deny", 400, "invalid_decision");
     }
 
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
-      if (!task) throw makeError("任务不存在", 404, "task_not_found");
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (task.state !== "auth-required") {
-        throw makeError(`当前状态 ${task.state} 无需审批`, 409, "invalid_state");
+        throw makeHttpError(`当前状态 ${task.state} 无需审批`, 409, "invalid_state");
       }
 
       const msgs = this.store.listMessages(task.id);
       const lastAuthReq = [...msgs].reverse().find((m) => m.kind === "auth_request");
       const latestReqId = String(lastAuthReq?.data?.request_id || "default");
-      // 外部渠道（链接、飞书卡片）可能拿着旧请求来点：只认最新一条审批请求，避免签出执行端验不过的决定。
+      // 外部渠道（链接、飞书卡片）可能拿着旧请求来点：只认最新一条审批请求，避免放行过期请求。
       if (requestId && String(requestId) !== latestReqId) {
-        throw makeError("该审批请求已过期，请处理最新的审批", 409, "stale_request");
+        throw makeHttpError("该审批请求已过期，请处理最新的审批", 409, "stale_request");
       }
       const finalReqId = latestReqId;
-      const signature = signDecision(this.approvalPrivateKey, {
-        taskId: task.id,
-        requestId: finalReqId,
-        decision: normalized,
-      });
 
       const now = Date.now();
       const seq = this.store.nextSeq();
@@ -1268,7 +1235,6 @@ export class TaskService {
           SET state = 'rejected', error_message = ?, lease_until = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
           WHERE id = ?
         `).run(String(note || "机主拒绝审批"), now, now, seq, task.id);
-        this._releaseActiveTask(task.to_agent_id, task.id);
       }
 
       const msg = this.store.appendMessage({
@@ -1283,9 +1249,8 @@ export class TaskService {
           note: String(note || ""),
           channel: String(channel || "console"),
           ...(operator ? { operator: String(operator) } : {}),
-          signature,
         },
-        signature,
+        signature: null,
         created_at: now,
       });
 
@@ -1317,9 +1282,9 @@ export class TaskService {
   cancel(taskId, { fromNode = "owner", reason = "" } = {}) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
-      if (!task) throw makeError("任务不存在", 404, "task_not_found");
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (TERMINAL_STATES.has(task.state)) {
-        throw makeError(`终态任务 (${task.state}) 不可取消`, 409, "terminal_task");
+        throw makeHttpError(`终态任务 (${task.state}) 不可取消`, 409, "terminal_task");
       }
       const now = Date.now();
       const seq = this.store.nextSeq();
@@ -1330,8 +1295,6 @@ export class TaskService {
         SET state = 'canceled', error_message = ?, lease_until = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
         WHERE id = ?
       `).run(String(reason || "canceled"), now, now, seq, task.id);
-
-      this._releaseActiveTask(task.to_agent_id, task.id);
 
       const msg = this.store.appendMessage({
         task_id: task.id,
@@ -1369,9 +1332,9 @@ export class TaskService {
   resolveTask(taskId, { now = Date.now() } = {}) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
-      if (!task) throw makeError("任务不存在", 404, "task_not_found");
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (!FAILED_STATES.has(task.state)) {
-        throw makeError(`当前状态 ${task.state} 无需消红（仅失败或已拒绝任务可标为已处理）`, 409, "invalid_state");
+        throw makeHttpError(`当前状态 ${task.state} 无需消红（仅失败或已拒绝任务可标为已处理）`, 409, "invalid_state");
       }
       if (task.resolved_at) {
         return { task, already_resolved: true };
@@ -1456,10 +1419,10 @@ export class TaskService {
   } = {}) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
-      if (!task) throw makeError("任务不存在", 404, "task_not_found");
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       const isEmptyCompleted = task.state === "completed" && evaluateReceiptQuality(task) === "empty";
       if (!RETRYABLE_TERMINAL_STATES.has(task.state) && !isEmptyCompleted) {
-        throw makeError(`当前状态 ${task.state} 不可重试（仅失败、已拒绝、已取消或空回执任务可重试）`, 409, "invalid_state");
+        throw makeHttpError(`当前状态 ${task.state} 不可重试（仅失败、已拒绝、已取消或空回执任务可重试）`, 409, "invalid_state");
       }
       let effectiveRunId = task.run_id || null;
       let effectiveStepIndex = task.step_index ?? null;
@@ -1474,7 +1437,7 @@ export class TaskService {
             Array.isArray(curTaskIds) &&
             curTaskIds.includes(task.id);
           if (!isCurrentStepTask) {
-            throw makeError(
+            throw makeHttpError(
               "该任务属于多步协作的旧轮次或非当前暂停步骤，请在协作横幅中使用「退回修改」或「重试失败项」",
               409,
               "obsolete_workflow_task"
@@ -1567,12 +1530,11 @@ export class TaskService {
   deleteTask(taskId) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
-      if (!task) throw makeError("任务不存在", 404, "task_not_found");
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (!TERMINAL_STATES.has(task.state)) {
-        throw makeError(`进行中或待处理的任务 (${task.state}) 不可删除，请先取消`, 409, "active_task_forbidden");
+        throw makeHttpError(`进行中或待处理的任务 (${task.state}) 不可删除，请先取消`, 409, "active_task_forbidden");
       }
       const now = Date.now();
-      this.store.db.prepare("UPDATE files SET task_id = NULL WHERE task_id = ?").run(task.id);
       this.store.db.prepare(`
         UPDATE schedules
         SET last_task_id = NULL,
@@ -1580,7 +1542,6 @@ export class TaskService {
             updated_at = ?
         WHERE last_task_id = ?
       `).run(now, task.id);
-      this.store.db.prepare("UPDATE agents SET active_task_id = NULL WHERE active_task_id = ?").run(task.id);
       this.store.db.prepare("DELETE FROM tasks WHERE id = ?").run(task.id);
 
       const seq = this.store.nextSeq();
@@ -1596,22 +1557,21 @@ export class TaskService {
 
   deleteThread(contextId) {
     const cid = String(contextId || "").trim();
-    if (!cid) throw makeError("缺少 context_id", 400, "missing_context_id");
+    if (!cid) throw makeHttpError("缺少 context_id", 400, "missing_context_id");
     return this.store.transaction(() => {
       const rows = this.store.db.prepare("SELECT id, state FROM tasks WHERE context_id = ?").all(cid);
-      if (!rows.length) throw makeError("Thread 不存在", 404, "thread_not_found");
+      if (!rows.length) throw makeHttpError("Thread 不存在", 404, "thread_not_found");
       const active = rows.find((r) => !TERMINAL_STATES.has(r.state));
       if (active) {
-        throw makeError(`该记录仍有未结束的任务 (${active.state})，请先取消后再删除`, 409, "active_thread_forbidden");
+        throw makeHttpError(`该记录仍有未结束的任务 (${active.state})，请先取消后再删除`, 409, "active_thread_forbidden");
       }
       const activeRun = this.store.listWorkflowRunsByContext(cid).find((r) =>
         ["running", "waiting_confirm", "paused_error"].includes(r.status)
       );
       if (activeRun) {
-        throw makeError("该记录关联的协作流程尚未结束，请先终止或完成后再删除", 409, "active_workflow_forbidden");
+        throw makeHttpError("该记录关联的协作流程尚未结束，请先终止或完成后再删除", 409, "active_workflow_forbidden");
       }
       const now = Date.now();
-      this.store.db.prepare("UPDATE files SET task_id = NULL WHERE task_id IN (SELECT id FROM tasks WHERE context_id = ?)").run(cid);
       this.store.db.prepare(`
         UPDATE schedules
         SET last_task_id = NULL,
@@ -1620,7 +1580,6 @@ export class TaskService {
         WHERE last_task_id IN (SELECT id FROM tasks WHERE context_id = ?)
       `).run(now, cid);
       this.store.db.prepare("UPDATE schedules SET pinned_context_id = NULL, updated_at = ? WHERE pinned_context_id = ?").run(now, cid);
-      this.store.db.prepare("UPDATE agents SET active_task_id = NULL WHERE active_task_id IN (SELECT id FROM tasks WHERE context_id = ?)").run(cid);
       this.store.deleteWorkflowRunsByContext(cid);
       this.store.db.prepare("DELETE FROM tasks WHERE context_id = ?").run(cid);
 
@@ -2017,52 +1976,14 @@ export class TaskService {
          CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
          (receipt_json IS NOT NULL) AS has_receipt,
          CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
-         error_message, retry_count, max_retries, timeout_sec, claimed_by, claimed_at, lease_until, leader_notified,
+         error_message, retry_count, max_retries, timeout_sec, claimed_by, claimed_at, lease_until,
          created_at, updated_at, completed_at, resolved_at, changed_seq`
       : "*";
     const taskRows = this.store.db.prepare(
       `SELECT ${summaryCols} FROM tasks WHERE ${taskClauses.join(" AND ")} ORDER BY updated_at DESC, created_at DESC`
     ).all(...taskArgs);
 
-    const tasks = taskRows.map((r) => {
-      if (!includeTasks) {
-        const hasReceipt = Boolean(r.has_receipt);
-        const inputAttCount = Number(r.input_attachment_count || 0);
-        const receiptAttCount = Number(r.receipt_attachment_count || 0);
-        return {
-          id: r.id,
-          context_id: r.context_id,
-          parent_task_id: r.parent_task_id ?? null,
-          run_id: r.run_id ?? null,
-          step_index: r.step_index === null || r.step_index === undefined ? null : Number(r.step_index),
-          from_node: r.from_node,
-          to_agent_id: r.to_agent_id,
-          title: r.title || "",
-          model: r.model || "",
-          thinking_level: r.thinking_level || "",
-          state: r.state,
-          priority: Number(r.priority ?? 5),
-          source: r.source || "direct",
-          schedule_id: r.schedule_id ?? null,
-          attachment_count: inputAttCount + receiptAttCount,
-          receipt: hasReceipt ? { summary: String(r.receipt_summary || "") } : null,
-          error_message: r.error_message ?? null,
-          retry_count: Number(r.retry_count ?? 0),
-          max_retries: Number(r.max_retries ?? 2),
-          timeout_sec: Number(r.timeout_sec ?? 600),
-          claimed_by: r.claimed_by ?? null,
-          claimed_at: r.claimed_at ?? null,
-          lease_until: r.lease_until ?? null,
-          leader_notified: Boolean(r.leader_notified),
-          created_at: r.created_at,
-          updated_at: r.updated_at,
-          completed_at: r.completed_at ?? null,
-          resolved_at: r.resolved_at ?? null,
-          changed_seq: Number(r.changed_seq ?? 0),
-        };
-      }
-      return serializeTask(r);
-    });
+    const tasks = taskRows.map((r) => (includeTasks ? serializeTask(r) : serializeTaskSummary(r)));
 
     const groups = new Map();
     const visibleTaskIds = new Set();
@@ -2244,10 +2165,10 @@ export class TaskService {
   searchThreads({ query = "", visibleTo = null, actorId = "owner", limit = 20 } = {}) {
     const q = String(query || "").trim();
     if (!q) {
-      throw makeError("缺少检索关键词 query", 400, "missing_query");
+      throw makeHttpError("缺少检索关键词 query", 400, "missing_query");
     }
     if (q.length > 200) {
-      throw makeError("检索关键词 query 长度不能超过 200 字符", 400, "query_too_long");
+      throw makeHttpError("检索关键词 query 长度不能超过 200 字符", 400, "query_too_long");
     }
     const qLower = q.toLowerCase();
     const likePat = `%${escapeSqlLike(q)}%`;

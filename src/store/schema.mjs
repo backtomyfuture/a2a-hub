@@ -1,5 +1,7 @@
 // SQLite 建表 DDL、索引与版本迁移。
-// 表结构（15 张）在此维护；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
+// 表结构（14 张）在此维护；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
+
+export const CURRENT_SCHEMA_VERSION = 3;
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -54,11 +56,9 @@ CREATE TABLE IF NOT EXISTS agents (
   webhook_header    TEXT NOT NULL DEFAULT 'X-A2A-Signature',
   token_hash        TEXT,
   token_prefix      TEXT NOT NULL DEFAULT '',
-  scopes_json       TEXT NOT NULL DEFAULT '[]',
   metadata_json     TEXT NOT NULL DEFAULT '{}',
   enabled           INTEGER NOT NULL DEFAULT 1,
   last_seen_at      INTEGER,
-  active_task_id    TEXT,
   created_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL
 );
@@ -90,7 +90,6 @@ CREATE TABLE IF NOT EXISTS tasks (
   claimed_by        TEXT,
   claimed_at        INTEGER,
   lease_until       INTEGER,
-  leader_notified   INTEGER NOT NULL DEFAULT 0,
   created_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL,
   completed_at      INTEGER,
@@ -190,16 +189,6 @@ CREATE TABLE IF NOT EXISTS watermarks (
   updated_at        INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS controllers (
-  id                TEXT PRIMARY KEY,
-  name              TEXT NOT NULL,
-  token_hash        TEXT,
-  token_prefix      TEXT NOT NULL DEFAULT '',
-  revoked_at        INTEGER,
-  created_at        INTEGER NOT NULL,
-  updated_at        INTEGER NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS files (
   id                TEXT PRIMARY KEY,
   name              TEXT NOT NULL,
@@ -207,7 +196,6 @@ CREATE TABLE IF NOT EXISTS files (
   size              INTEGER NOT NULL,
   sha256            TEXT NOT NULL,
   owner_node        TEXT NOT NULL DEFAULT '',
-  task_id           TEXT,
   created_at        INTEGER NOT NULL,
   expires_at        INTEGER NOT NULL
 );
@@ -216,7 +204,6 @@ CREATE TABLE IF NOT EXISTS file_links (
   file_id           TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
   task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   context_id        TEXT NOT NULL,
-  message_id        INTEGER,
   created_at        INTEGER NOT NULL,
   PRIMARY KEY (file_id, task_id)
 );
@@ -235,7 +222,6 @@ CREATE TABLE IF NOT EXISTS oauth_grants (
   id                       TEXT PRIMARY KEY,
   client_id                TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
   client_name              TEXT NOT NULL DEFAULT '',
-  actor_kind               TEXT NOT NULL CHECK (actor_kind IN ('agent', 'controller')),
   actor_id                 TEXT NOT NULL,
   scope                    TEXT NOT NULL DEFAULT 'mcp',
   access_token_hash        TEXT,
@@ -253,11 +239,10 @@ CREATE TABLE IF NOT EXISTS oauth_grants (
 CREATE INDEX IF NOT EXISTS idx_devices_token ON devices(token_hash);
 CREATE INDEX IF NOT EXISTS idx_agents_device ON agents(device_id);
 CREATE INDEX IF NOT EXISTS idx_agents_token ON agents(token_hash);
-CREATE INDEX IF NOT EXISTS idx_controllers_token ON controllers(token_hash);
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_access ON oauth_grants(access_token_hash);
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_refresh ON oauth_grants(refresh_token_hash);
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_prev_refresh ON oauth_grants(prev_refresh_token_hash);
-CREATE INDEX IF NOT EXISTS idx_oauth_grants_actor ON oauth_grants(actor_kind, actor_id);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_actor ON oauth_grants(actor_id);
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_client ON oauth_grants(client_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_to_state ON tasks(to_agent_id, state, priority DESC, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_tasks_context ON tasks(context_id, created_at ASC);
@@ -266,7 +251,6 @@ CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, lease_until);
 CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_messages_ctx ON messages(context_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_files_expires ON files(expires_at);
-CREATE INDEX IF NOT EXISTS idx_files_task ON files(task_id);
 CREATE INDEX IF NOT EXISTS idx_file_links_file ON file_links(file_id);
 CREATE INDEX IF NOT EXISTS idx_file_links_task ON file_links(task_id);
 CREATE INDEX IF NOT EXISTS idx_file_links_context ON file_links(context_id);
@@ -435,4 +419,174 @@ export function applyScheduleMigrations(db) {
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_schedules_driver_next ON schedules(driver, enabled, next_run_at)"
   );
+}
+
+const OAUTH_GRANTS_V2_TABLE_SQL = `CREATE TABLE oauth_grants__rebuild (
+  id                       TEXT PRIMARY KEY,
+  client_id                TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  client_name              TEXT NOT NULL DEFAULT '',
+  actor_id                 TEXT NOT NULL,
+  scope                    TEXT NOT NULL DEFAULT 'mcp',
+  access_token_hash        TEXT,
+  access_token_expires_at  INTEGER,
+  refresh_token_hash       TEXT,
+  refresh_token_expires_at INTEGER,
+  prev_refresh_token_hash  TEXT,
+  prev_grace_until         INTEGER,
+  revoked_at               INTEGER,
+  created_at               INTEGER NOT NULL,
+  updated_at               INTEGER NOT NULL,
+  last_used_at             INTEGER
+)`;
+
+// v1 -> v2：把 controllers 并入 agents (kind='controller')，并重建 oauth_grants 移除 actor_kind 分叉。
+export function applyV2ControllerMergeMigration(db) {
+  const hasControllersTable = Boolean(
+    db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'controllers'").get()
+  );
+  const grantCols = new Set(
+    db.prepare("PRAGMA table_info(oauth_grants)").all().map((c) => String(c.name))
+  );
+  const hasActorKindCol = grantCols.has("actor_kind");
+
+  if (!hasControllersTable && !hasActorKindCol) {
+    return;
+  }
+
+  db.exec("PRAGMA foreign_keys = OFF");
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (hasControllersTable) {
+        db.exec(`
+          INSERT INTO agents (
+            id, kind, device_id, worker_key, name, role, platform,
+            summary, note, skills_json, tools_json, models_json,
+            capabilities_reported, model_catalog_json, runtime_modes_json, constraints_json,
+            default_model, detected_model, default_thinking, thinking_levels_json,
+            approval_policy, transport, poll_interval_min,
+            webhook_url, webhook_secret, webhook_header,
+            token_hash, token_prefix, metadata_json,
+            enabled, last_seen_at, created_at, updated_at
+          )
+          SELECT
+            c.id,
+            'controller',
+            NULL,
+            '',
+            c.name,
+            'leader',
+            'generic',
+            '', '', '[]', '[]', '[]',
+            0, '[]', '[]', '[]',
+            '', '', '', '[]',
+            'never', 'poll', 5,
+            '', '', 'X-A2A-Signature',
+            NULL, '',
+            CASE WHEN c.revoked_at IS NOT NULL THEN json_object('revoked_at', c.revoked_at) ELSE '{}' END,
+            CASE WHEN c.revoked_at IS NULL THEN 1 ELSE 0 END,
+            NULL,
+            c.created_at,
+            c.updated_at
+          FROM controllers c
+          WHERE NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = c.id)
+        `);
+        db.exec("DROP INDEX IF EXISTS idx_controllers_token");
+        db.exec("DROP TABLE IF EXISTS controllers");
+      }
+
+      if (hasActorKindCol) {
+        db.exec("DROP TABLE IF EXISTS oauth_grants__rebuild");
+        db.exec(OAUTH_GRANTS_V2_TABLE_SQL);
+        db.exec(`
+          INSERT INTO oauth_grants__rebuild (
+            id, client_id, client_name, actor_id, scope,
+            access_token_hash, access_token_expires_at,
+            refresh_token_hash, refresh_token_expires_at,
+            prev_refresh_token_hash, prev_grace_until, revoked_at,
+            created_at, updated_at, last_used_at
+          )
+          SELECT
+            id, client_id, client_name, actor_id, scope,
+            access_token_hash, access_token_expires_at,
+            refresh_token_hash, refresh_token_expires_at,
+            prev_refresh_token_hash, prev_grace_until, revoked_at,
+            created_at, updated_at, last_used_at
+          FROM oauth_grants
+        `);
+        db.exec("DROP TABLE oauth_grants");
+        db.exec("ALTER TABLE oauth_grants__rebuild RENAME TO oauth_grants");
+        db.exec("CREATE INDEX IF NOT EXISTS idx_oauth_grants_access ON oauth_grants(access_token_hash)");
+        db.exec("CREATE INDEX IF NOT EXISTS idx_oauth_grants_refresh ON oauth_grants(refresh_token_hash)");
+        db.exec("CREATE INDEX IF NOT EXISTS idx_oauth_grants_prev_refresh ON oauth_grants(prev_refresh_token_hash)");
+        db.exec("CREATE INDEX IF NOT EXISTS idx_oauth_grants_actor ON oauth_grants(actor_id)");
+        db.exec("CREATE INDEX IF NOT EXISTS idx_oauth_grants_client ON oauth_grants(client_id)");
+      }
+      db.exec("COMMIT");
+    } catch (err) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw err;
+    }
+  } finally {
+    db.exec("PRAGMA foreign_keys = ON");
+  }
+}
+
+// v2 -> v3：先将尚依赖 files.task_id 的记录无损回填到 file_links，再清理 5 个非 A2A 内部死列。
+export function applyV3DropInternalColumnsMigration(db) {
+  const colSet = (table) => new Set(
+    db.prepare(`PRAGMA table_info(${table})`).all().map((c) => String(c.name))
+  );
+  const filesCols = colSet("files");
+  const fileLinksCols = colSet("file_links");
+  const tasksCols = colSet("tasks");
+  const agentsCols = colSet("agents");
+
+  const needsDrop =
+    filesCols.has("task_id") ||
+    fileLinksCols.has("message_id") ||
+    tasksCols.has("leader_notified") ||
+    agentsCols.has("scopes_json") ||
+    agentsCols.has("active_task_id");
+  if (!needsDrop) return;
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    // 无损回填：仅存在于 files.task_id 但尚未进入 file_links 的有效关联补入 file_links。
+    if (filesCols.has("task_id")) {
+      db.exec(`
+        INSERT OR IGNORE INTO file_links (file_id, task_id, context_id, created_at)
+        SELECT f.id, t.id, t.context_id, f.created_at
+        FROM files f
+        JOIN tasks t ON t.id = f.task_id
+        WHERE f.task_id IS NOT NULL
+          AND f.task_id != ''
+          AND f.sha256 != 'pending'
+      `);
+    }
+
+    // 删除列前先移除依赖索引，避免 SQLite 报 index exists 错误。
+    db.exec("DROP INDEX IF EXISTS idx_files_task");
+
+    if (filesCols.has("task_id")) {
+      db.exec("ALTER TABLE files DROP COLUMN task_id");
+    }
+    if (fileLinksCols.has("message_id")) {
+      db.exec("ALTER TABLE file_links DROP COLUMN message_id");
+    }
+    if (tasksCols.has("leader_notified")) {
+      db.exec("ALTER TABLE tasks DROP COLUMN leader_notified");
+    }
+    if (agentsCols.has("scopes_json")) {
+      db.exec("ALTER TABLE agents DROP COLUMN scopes_json");
+    }
+    if (agentsCols.has("active_task_id")) {
+      db.exec("ALTER TABLE agents DROP COLUMN active_task_id");
+    }
+
+    db.exec("COMMIT");
+  } catch (err) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw err;
+  }
 }

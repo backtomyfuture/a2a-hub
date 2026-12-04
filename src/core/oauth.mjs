@@ -3,7 +3,7 @@
 // 滚动刷新令牌（含 30 秒并发宽限与超时重放整条吊销）以及 RFC 7009 令牌撤销。
 
 import crypto from "node:crypto";
-import { timingSafeEqualStr } from "../server/auth.mjs";
+import { timingSafeEqualStr } from "./access.mjs";
 import { generateToken, hashToken } from "../store/db.mjs";
 
 export const OAUTH_ACCESS_TOKEN_TTL_SEC = 7200;
@@ -270,17 +270,12 @@ export function verifyPkceS256(codeVerifier, codeChallenge) {
   return timingSafeEqualStr(computed, codeChallenge);
 }
 
-function deriveCsrfSecret(csrfSecret, approvalPrivateKey) {
+function deriveCsrfSecret(csrfSecret, serverSecret) {
   if (csrfSecret) {
     return crypto.createHash("sha256").update("ah-oauth-csrf-v1:").update(csrfSecret).digest();
   }
-  if (approvalPrivateKey) {
-    let keyMaterial = "";
-    if (typeof approvalPrivateKey === "string" || Buffer.isBuffer(approvalPrivateKey)) {
-      keyMaterial = approvalPrivateKey;
-    } else if (typeof approvalPrivateKey?.export === "function") {
-      keyMaterial = approvalPrivateKey.export({ type: "pkcs8", format: "der" });
-    }
+  if (serverSecret) {
+    const keyMaterial = Buffer.isBuffer(serverSecret) ? serverSecret : String(serverSecret);
     if (keyMaterial && keyMaterial.length > 0) {
       return crypto.createHash("sha256").update("ah-oauth-csrf-v1:").update(keyMaterial).digest();
     }
@@ -305,7 +300,7 @@ export class OAuthService {
     refreshGraceMs = OAUTH_REFRESH_GRACE_MS,
     zombieClientMaxAgeMs = OAUTH_ZOMBIE_CLIENT_MAX_AGE_MS,
     csrfSecret = "",
-    approvalPrivateKey = null,
+    serverSecret = "",
   } = {}) {
     this.store = store;
     this.controllerPresence = controllerPresence;
@@ -321,7 +316,7 @@ export class OAuthService {
     this.refreshTokenTtlSec = Number(refreshTokenTtlSec) || OAUTH_REFRESH_TOKEN_TTL_SEC;
     this.refreshGraceMs = Number(refreshGraceMs) || OAUTH_REFRESH_GRACE_MS;
     this.zombieClientMaxAgeMs = Number(zombieClientMaxAgeMs) || OAUTH_ZOMBIE_CLIENT_MAX_AGE_MS;
-    this._csrfSecret = deriveCsrfSecret(csrfSecret, approvalPrivateKey);
+    this._csrfSecret = deriveCsrfSecret(csrfSecret, serverSecret);
 
     this._authCodes = new Map();
     this._graceCache = new Map();
@@ -772,7 +767,7 @@ export class OAuthService {
           }
         } else if (entry.targetKind === "agent") {
           const ag = this.store.getAgent(actorId);
-          if (!ag || ag.kind === "device-worker") {
+          if (!ag || ag.kind === "device-worker" || ag.kind === "controller") {
             const err = new Error("目标 Agent 不存在或不允许绑定");
             err.statusCode = 400;
             err.code = "invalid_grant";
@@ -788,7 +783,6 @@ export class OAuthService {
         this.store.createOAuthGrant({
           clientId: client.client_id,
           clientName: sanitizeDisplayText(client.client_name, 120),
-          actorKind: entry.targetKind,
           actorId,
           scope: normalizeOAuthScope(entry.scope),
           accessTokenHash: hashToken(accessToken),
@@ -822,15 +816,12 @@ export class OAuthService {
 
   _isGrantActorActive(grant) {
     if (!grant) return false;
-    if (grant.actor_kind === "agent") {
-      const ag = this.store.getAgent(grant.actor_id);
-      return Boolean(ag && ag.kind !== "device-worker");
+    const ag = this.store.getAgent(grant.actor_id);
+    if (!ag || ag.kind === "device-worker") return false;
+    if (ag.kind === "controller") {
+      return Boolean(ag.enabled && !ag.metadata?.revoked_at);
     }
-    if (grant.actor_kind === "controller") {
-      const ctl = this.store.getController(grant.actor_id);
-      return Boolean(ctl && !ctl.revoked);
-    }
-    return false;
+    return true;
   }
 
   clearGraceCacheForGrant(grantId) {
@@ -839,9 +830,10 @@ export class OAuthService {
     }
   }
 
-  clearGraceCacheForActor(actorKind, actorId) {
+  clearGraceCacheForActor(actorIdOrKind, maybeActorId = undefined) {
+    const actorId = typeof maybeActorId === "string" && maybeActorId ? maybeActorId : actorIdOrKind;
     for (const [k, entry] of this._graceCache) {
-      if (entry.actorKind === actorKind && entry.actorId === actorId) {
+      if (entry.actorId === actorId) {
         this._graceCache.delete(k);
       }
     }
@@ -851,14 +843,13 @@ export class OAuthService {
     if (!grant) return null;
     this.clearGraceCacheForGrant(grant.id);
     const revoked = this.store.revokeOAuthGrant(grant.id, ts);
-    if (grant.actor_kind === "controller") {
+    const ag = this.store.getAgent(grant.actor_id);
+    if (ag?.kind === "controller") {
       this.controllerPresence?.endAll?.(grant.actor_id);
-      const ctl = this.store.getController(grant.actor_id);
       const remaining = this.store.listOAuthGrants({
-        actorKind: "controller",
         actorId: grant.actor_id,
       });
-      if (ctl && !ctl.revoked && !ctl.has_token && remaining.length === 0) {
+      if (ag.enabled && !ag.metadata?.revoked_at && !ag.has_token && remaining.length === 0) {
         this.store.revokeController(grant.actor_id);
       }
     }
@@ -970,7 +961,6 @@ export class OAuthService {
       this._graceCache.set(digest, {
         grantId: currentGrant.id,
         clientId: currentGrant.client_id,
-        actorKind: currentGrant.actor_kind,
         actorId: currentGrant.actor_id,
         expiresAt: graceUntil,
         payload,

@@ -10,7 +10,6 @@ export const STALE_MIN = 20;
 export const MAX_RETRIES = 2;
 export const DEFAULT_TIMEOUT_SEC = 600;
 export const MAX_TIMEOUT_SEC = 3600;
-export const HEARTBEAT_MIN_SEC = 90;
 // 任务租约有两套互补语义，数字刻意保持不变，以免破坏既有测试与客户端约定：
 //
 // 1) 守护进程存活租约：心跳 TASK_HEARTBEAT_SEC（30s）× TASK_LEASE_HEARTBEATS（4）= 120s。
@@ -243,28 +242,47 @@ export function saveWorkersJson(configDir, workers) {
   writeJsonAtomic(path.join(configDir, "workers.json"), Array.isArray(workers) ? workers : [], 0o600);
 }
 
-export function loadOwnerToken(configDir, env = process.env) {
-  if (env.AH_API_TOKEN && String(env.AH_API_TOKEN).trim()) {
-    return String(env.AH_API_TOKEN).trim();
-  }
+// 统一客户端令牌解析：收口各端对显式参数、环境变量、app.env、tokenFile 与 config.json 字段的优先级。
+export function resolveClientToken(
+  configDir,
+  { explicitToken = "", env = process.env, prefer = "auto" } = {}
+) {
+  const direct = String(explicitToken || "").trim();
+  if (direct) return direct;
+
+  const envToken = env?.AH_API_TOKEN && String(env.AH_API_TOKEN).trim();
   const appEnv = readEnvFile(path.join(configDir, "app.env"));
-  if (appEnv.AH_API_TOKEN && String(appEnv.AH_API_TOKEN).trim()) {
-    return String(appEnv.AH_API_TOKEN).trim();
-  }
+  const appEnvToken = appEnv.AH_API_TOKEN && String(appEnv.AH_API_TOKEN).trim();
   const cfg = loadConfigJson(configDir);
+
+  let fileToken = "";
   if (cfg.tokenFile) {
     const tf = path.isAbsolute(cfg.tokenFile) ? cfg.tokenFile : path.resolve(configDir, cfg.tokenFile);
     if (fs.existsSync(tf)) {
       try {
-        const fromFile = fs.readFileSync(tf, "utf8").trim();
-        if (fromFile) return fromFile;
+        fileToken = fs.readFileSync(tf, "utf8").trim();
       } catch {}
     }
   }
-  if (cfg.apiToken && String(cfg.apiToken).trim()) {
-    return String(cfg.apiToken).trim();
+
+  const cfgDevice = cfg.deviceToken && String(cfg.deviceToken).trim();
+  const cfgAgent = cfg.agentToken && String(cfg.agentToken).trim();
+  const cfgApi = cfg.apiToken && String(cfg.apiToken).trim();
+
+  if (prefer === "owner") {
+    return envToken || appEnvToken || fileToken || cfgApi || "";
   }
-  return "";
+  if (prefer === "device") {
+    return envToken || appEnvToken || cfgDevice || fileToken || cfgApi || "";
+  }
+  if (prefer === "agent") {
+    return envToken || fileToken || appEnvToken || cfgAgent || cfgApi || "";
+  }
+  return envToken || appEnvToken || fileToken || cfgAgent || cfgDevice || cfgApi || "";
+}
+
+export function loadOwnerToken(configDir, env = process.env) {
+  return resolveClientToken(configDir, { env, prefer: "owner" });
 }
 
 export function resolveListenAddr(listen = "", env = process.env) {
