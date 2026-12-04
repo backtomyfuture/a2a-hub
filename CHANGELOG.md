@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **控制台为 Cue 补上官方图标**：云端 Agent `cue`（以及名字里带 Cue 的节点）使用 [cue.im](https://cue.im/) 官方标，不再显示通用机器人图标。
+
 - **v2 架构精简、安全收口与稳定性加固（PR #94）**：
   - **破坏性变更与升级清单**：
     1. **MCP 静态 Token 与 `ah mcp` stdio 桥接下线**：`/api/v1/mcp` 现仅接受 OAuth 2.1 + PKCE 颁发的 `ah_oa_` Bearer 令牌（含 RFC 9728 `WWW-Authenticate` 挑战，不再支持 `ah_ctl_` 静态 Token、`?token=` 参数或 Owner 直连）；`ah mcp` 已移除，运行将返回退出码 `1` 并打印 Streamable HTTP + OAuth 2.1 迁移提示。现有 MCP 客户端需改填 `<Hub地址>/api/v1/mcp` 并重新完成 OAuth 登录授权。
