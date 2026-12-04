@@ -309,7 +309,6 @@ test("DeviceDaemon: 真并发多 Worker 执行、同上下文 Session 续接与 
       hubUrl: rt.url,
       token: devReg.token,
       maxConcurrent: 3,
-      hubPublicKey: rt.publicKey,
       runner: mockRunner,
       pollTimeoutSec: 1,
     });
@@ -468,7 +467,6 @@ test("DeviceDaemon: 扇出附件下载与 Prompt 显式注入、下载失败报�
       hubUrl: rt.url,
       token: devReg.token,
       maxConcurrent: 4,
-      hubPublicKey: rt.publicKey,
       pollTimeoutSec: 1,
       runner: async (cmd, stdinText, timeoutSec, cwd, extraEnv) => {
         const taskId = extraEnv.AH_TASK_ID;
@@ -628,7 +626,6 @@ test("DeviceDaemon: approval_policy=risk 扫描追问补答与二次审批后新
       hubUrl: rt.url,
       token: devReg.token,
       maxConcurrent: 2,
-      hubPublicKey: rt.publicKey,
       pollTimeoutSec: 1,
       runner: async () => {
         runCalls += 1;
@@ -700,5 +697,108 @@ test("DeviceDaemon: 未显式传 maxConcurrent 时优先读取本机 config.json
   } finally {
     fs.rmSync(dir1, { recursive: true, force: true });
     fs.rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
+test("DeviceDaemon: 心跳检测到服务端已取消/终态时立即中止本地子进程且不再覆盖终态", async () => {
+  const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-dd-cancel-hub-"));
+  const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-dd-cancel-dev-"));
+  const rt = await startHubRuntime({
+    configDir: hubDir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "dd_cancel_owner" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "dd_cancel_owner" });
+    const devReg = await owner.post("/api/v1/devices", { id: "cancel-box", name: "Cancel Box", max_concurrent: 2 });
+    saveWorkersJson(devDir, [
+      {
+        key: "sleeper",
+        name: "Sleeper",
+        command: `${JSON.stringify(process.execPath)} -e "setTimeout(() => console.log('finished'), 20000)"`,
+        approval_policy: "never",
+        timeout_sec: 30,
+      },
+    ]);
+
+    const daemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "cancel-box",
+      hubUrl: rt.url,
+      token: devReg.token,
+      maxConcurrent: 2,
+      pollTimeoutSec: 1,
+      heartbeatIntervalMs: 60,
+    });
+    await daemon.syncNow();
+
+    // 1) 真实 Hub 链路：任务执行期间被 Hub 取消 -> 心跳收到 409 后迅速终止子进程，不覆盖 canceled
+    const disp = await owner.dispatchTask({
+      to: "cancel-box--sleeper",
+      title: "长耗时待取消任务",
+      input_text: "sleep 20s",
+    });
+    const taskId = disp.tasks[0].id;
+    const t0 = Date.now();
+    await daemon.runOnce();
+    await new Promise((r) => setTimeout(r, 120));
+    await owner.cancelTask(taskId, "owner cancelled mid-run");
+    await Promise.all([...daemon._activeTasks.values()]);
+    const elapsed = Date.now() - t0;
+
+    assert.ok(elapsed < 4500, `心跳检测到服务端取消后应迅速中止 20s 子进程，实测 ${elapsed}ms`);
+    const finalTask = (await owner.getTask(taskId)).task;
+    assert.equal(finalTask.state, "canceled", "被取消的任务不得被执行端 complete/fail 覆盖");
+
+    // 2) Mock 心跳返回非 working 状态（如 rejected）时同样立即中止并停止心跳、不上报 complete/fail
+    let completeOrFailCalls = 0;
+    let hbCount = 0;
+    let childAborted = false;
+    const mockDaemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "cancel-box",
+      hubUrl: "http://127.0.0.1:9",
+      token: "tok",
+      heartbeatIntervalMs: 30,
+      client: {
+        async heartbeat() {
+          hbCount += 1;
+          return hbCount >= 2 ? { ok: true, task: { id: "t_mock", state: "rejected" } } : { ok: true, task: { id: "t_mock", state: "working" } };
+        },
+        async complete() {
+          completeOrFailCalls += 1;
+        },
+        async fail() {
+          completeOrFailCalls += 1;
+        },
+      },
+      runner: (_cmd, _stdin, _timeout, _cwd, _env, opts) =>
+        new Promise((resolve) => {
+          opts.signal.addEventListener(
+            "abort",
+            () => {
+              childAborted = true;
+              resolve({ code: null, signal: "SIGTERM", stdout: "", stderr: "" });
+            },
+            { once: true }
+          );
+        }),
+    });
+    mockDaemon.workers = [{ key: "sleeper", name: "Sleeper", command: "mock", approval_policy: "never" }];
+    await mockDaemon.executeTask({
+      id: "t_mock",
+      to_agent_id: "cancel-box--sleeper",
+      context_id: "ctx_mock",
+      input_text: "wait",
+      messages: [],
+    });
+    assert.equal(childAborted, true);
+    assert.equal(completeOrFailCalls, 0);
+  } finally {
+    await rt.stop();
+    fs.rmSync(hubDir, { recursive: true, force: true });
+    fs.rmSync(devDir, { recursive: true, force: true });
   }
 });

@@ -21,7 +21,7 @@
 - `hub.db`（`0600`）：SQLite WAL 主库（仅 Hub 模式）。
 
 - `approval_key.pem`（`0600`）：Hub Ed25519 审批签名私钥（仅 Hub 模式）。
-- `agent_templates.json`（`0600`）：可选的独立 Agent 平台覆盖文件（内置 13 套单轨模板不再主动落盘复制；若存在自定义文件，升级时保留自定义模板并自动刷新内置单轨元数据 `connect_mode` / `preferred_connect` / `mcp_auth_style` / `mcp_config_tab` 等）。
+- `agent_templates.json`（`0600`）：可选的独立 Agent 平台覆盖文件（内置 14 套单轨模板不再主动落盘复制；若存在自定义文件，升级时保留自定义模板并自动刷新内置单轨元数据 `connect_mode` / `mcp_auth_style` / `mcp_config_tab` 等）。
 - `files/blobs/`：通过 `/api/v1/files` 中转的附件与产物，默认 7 天自动清理（`AH_FILE_TTL_MS`、`AH_FILE_MAX_BYTES` 可调）。
 
 ## 一行无前置安装与增量扫描

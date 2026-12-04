@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
+import { hashToken } from "../src/store/db.mjs";
 import { handleMcpRpcMessage } from "../src/core/mcp/rpc.mjs";
 import { presentMcpToolResult } from "../src/core/mcp/output-guard.mjs";
 import { MCP_OUTPUT_SCHEMAS } from "../src/core/mcp/output-schemas.mjs";
@@ -49,19 +51,13 @@ test("MCP outputSchema：注册表、快照与出门前校验失败不泄露残�
   assert.equal(accepted.isError, false);
   assert.equal(accepted.structuredContent.count, 0);
 
-  const undefinedRequired = presentMcpToolResult("a2a_get_task", {
+  const undefinedRequired = presentMcpToolResult("a2a_dispatch_task", {
     ok: true,
-    from_node: "muse",
-    mine: true,
-    state: "completed",
-    receipt_text: "",
-    attachments: [],
-    task: undefined,
+    tasks: undefined,
   }, { logger: { error() {} } });
   assert.equal(undefinedRequired.isError, true);
   assert.equal(undefinedRequired.structuredContent.error, "schema_mismatch");
-  assert.equal(Object.prototype.hasOwnProperty.call(undefinedRequired.structuredContent, "task"), false);
-  assert.equal(Object.prototype.hasOwnProperty.call(undefinedRequired.structuredContent, "from_node"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(undefinedRequired.structuredContent, "tasks"), false);
 
   const emptyInspect = presentMcpToolResult("a2a_inspect", { ok: true, view: "overview" }, { logger: { error() {} } });
   assert.equal(emptyInspect.isError, true);
@@ -71,9 +67,9 @@ test("MCP outputSchema：注册表、快照与出门前校验失败不泄露残�
   assert.equal(emptyWorkflow.isError, true);
   assert.equal(emptyWorkflow.structuredContent.error, "schema_mismatch");
 
-  const emptyRelay = presentMcpToolResult("a2a_relay_task", { ok: true, context_id: "ctx" }, { logger: { error() {} } });
-  assert.equal(emptyRelay.isError, true);
-  assert.equal(emptyRelay.structuredContent.error, "schema_mismatch");
+  const missingInspectTask = presentMcpToolResult("a2a_inspect", { ok: true, view: "task" }, { logger: { error() {} } });
+  assert.equal(missingInspectTask.isError, true);
+  assert.equal(missingInspectTask.structuredContent.error, "schema_mismatch");
 
   const oneOfSibling = {
     type: "object",
@@ -90,22 +86,22 @@ test("MCP outputSchema：注册表、快照与出门前校验失败不泄露残�
 
   const logs = [];
   const rpc = await handleMcpRpcMessage(
-    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "a2a_get_task", arguments: { task_id: "tsk_x" } } },
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "a2a_inspect", arguments: { view: "task", task_id: "tsk_x" } } },
     {
       role: "all",
       actorKind: "owner",
       agentId: "owner",
       rawActor: { kind: "owner", id: "owner" },
       logger: { error: (msg) => logs.push(String(msg)) },
-      executeMcpTool: async () => ({ ok: true, state: "completed" }),
+      executeMcpTool: async () => ({ ok: true, view: "task" }),
     },
   );
   assert.equal(rpc.result.isError, true);
   assert.equal(rpc.result.structuredContent.error, "schema_mismatch");
-  assert.equal(rpc.result.structuredContent.state, undefined);
+  assert.equal(rpc.result.structuredContent.view, undefined);
   assert.equal(rpc.result.structuredContent.task, undefined);
   assert.match(rpc.result.content[0].text, /schema_mismatch|未发送给客户端/);
-  assert.ok(logs.some((line) => line.includes("a2a_get_task")));
+  assert.ok(logs.some((line) => line.includes("a2a_inspect")));
 });
 
 test("MCP outputSchema：tools/list 全量覆盖且真实调用通过出门校验", async () => {
@@ -118,38 +114,62 @@ test("MCP outputSchema：tools/list 全量覆盖且真实调用通过出门校�
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "schema_owner_tok" });
-    const listed = await owner.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    await owner.post("/api/v1/agents", { id: "leader-schema", name: "Leader Schema", role: "leader" });
+    const oaClient = rt.store.createOAuthClient({
+      clientName: "Schema Test Client",
+      redirectUris: ["http://127.0.0.1:41999/callback"],
+    });
+    const oaTok = `ah_oa_${crypto.randomBytes(24).toString("base64url")}`;
+    const oaRef = `ah_or_${crypto.randomBytes(24).toString("base64url")}`;
+    const now = Date.now();
+    rt.store.createOAuthGrant({
+      clientId: oaClient.client_id,
+      clientName: "Schema Test Client",
+      actorId: "leader-schema",
+      accessTokenHash: hashToken(oaTok),
+      accessTokenExpiresAt: now + 3600_000,
+      refreshTokenHash: hashToken(oaRef),
+      refreshTokenExpiresAt: now + 30 * 86400_000,
+      now,
+    });
+    const mcpLeader = new GatewayClient(rt.url, { token: oaTok });
+
+    // 非 OAuth（owner token）访问 /api/v1/mcp 必须 401 + WWW-Authenticate
+    await assert.rejects(
+      () => owner.post("/api/v1/mcp", { jsonrpc: "2.0", id: 0, method: "tools/list" }),
+      (err) => err?.status === 401
+    );
+
+    const listed = await mcpLeader.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
     const tools = listed.result?.tools || [];
-    assert.equal(tools.length, 25);
+    assert.equal(tools.length, 19);
     const names = tools.map((t) => t.name);
     assert.ok(names.includes("a2a_inspect"));
-    assert.ok(names.includes("a2a_search_threads"));
+    assert.ok(names.includes("a2a_list_threads"));
     assert.ok(names.includes("a2a_list_schedules"));
-    assert.ok(names.includes("a2a_prepare_upload"));
+    assert.ok(names.includes("a2a_upload_file"));
+    assert.equal(names.includes("a2a_prepare_upload"), false);
+    assert.equal(names.includes("a2a_hub_status"), false);
+    assert.equal(names.includes("a2a_get_task"), false);
+    assert.equal(names.includes("a2a_get_workflow"), false);
+    assert.equal(names.includes("a2a_search_threads"), false);
+    assert.equal(names.includes("a2a_relay_task"), false);
     for (const tool of tools) {
       assert.equal(tool.outputSchema?.type, "object", `${tool.name} 的 tools/list 必须带 outputSchema`);
     }
 
-    const status = await owner.post("/api/v1/mcp", {
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/call",
-      params: { name: "a2a_hub_status", arguments: {} },
-    });
-    assert.equal(status.result.isError, false, `真实调用被 schema 误伤: ${JSON.stringify(status.result?.structuredContent)}`);
-    assert.equal(status.result.structuredContent.ok, true);
-    assert.equal(typeof status.result.structuredContent.summary, "string");
-
-    const inspect = await owner.post("/api/v1/mcp", {
+    const inspect = await mcpLeader.post("/api/v1/mcp", {
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
       params: { name: "a2a_inspect", arguments: { view: "overview" } },
     });
     assert.equal(inspect.result.isError, false, `inspect overview 被 schema 误伤: ${JSON.stringify(inspect.result?.structuredContent)}`);
+    assert.equal(inspect.result.structuredContent.ok, true);
     assert.equal(inspect.result.structuredContent.view, "overview");
+    assert.equal(typeof inspect.result.structuredContent.summary, "string");
 
-    const threads = await owner.post("/api/v1/mcp", {
+    const threads = await mcpLeader.post("/api/v1/mcp", {
       jsonrpc: "2.0",
       id: 4,
       method: "tools/call",
@@ -157,7 +177,7 @@ test("MCP outputSchema：tools/list 全量覆盖且真实调用通过出门校�
     });
     assert.equal(threads.result.isError, false, `list_threads 被 schema 误伤: ${JSON.stringify(threads.result?.structuredContent)}`);
 
-    const updates = await owner.post("/api/v1/mcp", {
+    const updates = await mcpLeader.post("/api/v1/mcp", {
       jsonrpc: "2.0",
       id: 5,
       method: "tools/call",
@@ -165,7 +185,7 @@ test("MCP outputSchema：tools/list 全量覆盖且真实调用通过出门校�
     });
     assert.equal(updates.result.isError, false, `check_updates 被 schema 误伤: ${JSON.stringify(updates.result?.structuredContent)}`);
 
-    const schedules = await owner.post("/api/v1/mcp", {
+    const schedules = await mcpLeader.post("/api/v1/mcp", {
       jsonrpc: "2.0",
       id: 6,
       method: "tools/call",

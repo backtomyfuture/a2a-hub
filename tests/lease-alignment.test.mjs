@@ -15,12 +15,29 @@ import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { ScheduleService } from "../src/core/schedules.mjs";
 import { TaskService } from "../src/core/task-service.mjs";
 import { WorkflowService } from "../src/core/workflow-service.mjs";
-import { HubStore } from "../src/store/db.mjs";
+import { generateToken, hashToken, HubStore } from "../src/store/db.mjs";
 import { buildAgentOnboardingPrompt } from "../src/templates/index.mjs";
 
 const execFileAsync = promisify(execFile);
 const AH_BIN = path.resolve("bin/ah.mjs");
 const silentIo = { log() {}, error() {}, warn() {} };
+
+function mintOAuthToken(store, actorId) {
+  const client = store.createOAuthClient({ clientName: `Test-${actorId}`, redirectUris: ["http://127.0.0.1:9999/cb"] });
+  const accessToken = generateToken("ah_oa_");
+  const now = Date.now();
+  store.createOAuthGrant({
+    clientId: client.client_id,
+    clientName: `Test-${actorId}`,
+    actorId,
+    accessTokenHash: hashToken(accessToken),
+    accessTokenExpiresAt: now + 3600_000,
+    refreshTokenHash: hashToken(generateToken("ah_or_")),
+    refreshTokenExpiresAt: now + 86400_000,
+    now,
+  });
+  return accessToken;
+}
 
 async function callMcpTool(client, rpcId, name, args = {}) {
   const res = await client.post("/api/v1/mcp", {
@@ -53,8 +70,10 @@ test("1. 默认租约对齐任务超时：TaskService / HTTP / GatewayClient / M
       id: "long-worker",
       name: "Long Worker",
       role: "worker",
+      platform: "generic-http",
     });
     const worker = new GatewayClient(rt.url, { token: workerRes.token });
+    const workerMcp = new GatewayClient(rt.url, { token: mintOAuthToken(rt.store, "long-worker") });
 
     const d1 = rt.taskService.dispatchTasks({ to: "long-worker", title: "T1", inputText: "x", timeoutSec: 600 });
     const d2 = rt.taskService.dispatchTasks({ to: "long-worker", title: "T2", inputText: "x", timeoutSec: 600 });
@@ -76,7 +95,7 @@ test("1. 默认租约对齐任务超时：TaskService / HTTP / GatewayClient / M
     const json3 = await worker.claimTask(d3.tasks[0].id);
     assert.equal(json3.task.lease_until - json3.task.claimed_at, 660_000);
 
-    const mcpRes = await callMcpTool(worker, 1, "a2a_poll_inbox", { auto_claim: true });
+    const mcpRes = await callMcpTool(workerMcp, 1, "a2a_poll_inbox", { auto_claim: true });
     const c4 = mcpRes.claimed_task;
     assert.equal(c4.id, d4.tasks[0].id);
     assert.equal(c4.lease_until - c4.claimed_at, 660_000);
@@ -202,7 +221,7 @@ test("2. 守护进程 120s 存活租约保持不变：timeout_sec=900 时 Device
     // B) AgentDaemon：通过真实 runOnce 校验内部 claim 与 heartbeat 均使用 120s
     const agDir = path.join(dir, "ag");
     fs.mkdirSync(agDir, { recursive: true });
-    const agCreated = await owner.post("/api/v1/agents", { id: "solo-ag", name: "Solo", role: "worker" });
+    const agCreated = await owner.post("/api/v1/agents", { id: "solo-ag", name: "Solo", role: "worker", platform: "generic-http" });
     const ad = new AgentDaemon({
       configDir: agDir,
       agentId: "solo-ag",
@@ -286,7 +305,7 @@ test("4. ah inbox claim --lease 与 heartbeat 子命令正常工作", async () =
 
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok" });
-    const agRes = await owner.post("/api/v1/agents", { id: "inbox-bot", name: "Inbox Bot", role: "worker" });
+    const agRes = await owner.post("/api/v1/agents", { id: "inbox-bot", name: "Inbox Bot", role: "worker", platform: "generic-http" });
     const cliDir = path.join(dir, "cli-home");
     fs.mkdirSync(cliDir, { recursive: true });
     fs.writeFileSync(
@@ -335,10 +354,11 @@ test("5. max_retries: 0 与 timeout_sec 全链路透传（CLI / MCP / HTTP / Wor
 
   try {
     const owner = new GatewayClient(rt.url, { token: "owner_tok" });
-    const leaderRes = await owner.post("/api/v1/agents", { id: "lead", name: "Lead", role: "leader" });
-    const w1Res = await owner.post("/api/v1/agents", { id: "w1", name: "W1", role: "worker" });
-    await owner.post("/api/v1/agents", { id: "w2", name: "W2", role: "worker" });
+    const leaderRes = await owner.post("/api/v1/agents", { id: "lead", name: "Lead", role: "leader", platform: "muse" });
+    const w1Res = await owner.post("/api/v1/agents", { id: "w1", name: "W1", role: "worker", platform: "generic-http" });
+    await owner.post("/api/v1/agents", { id: "w2", name: "W2", role: "worker", platform: "generic-http" });
     const leader = new GatewayClient(rt.url, { token: leaderRes.token });
+    const leaderMcp = new GatewayClient(rt.url, { token: mintOAuthToken(rt.store, "lead") });
     const worker1 = new GatewayClient(rt.url, { token: w1Res.token });
 
     // 1) CLI: ah task create / relay / workflow start
@@ -405,8 +425,8 @@ test("5. max_retries: 0 与 timeout_sec 全链路透传（CLI / MCP / HTTP / Wor
     assert.equal(wfCli.tasks[0].timeout_sec, 1100);
     assert.equal(wfCli.tasks[0].max_retries, 0);
 
-    // 2) MCP: a2a_dispatch_task（单与并行汇总）、a2a_start_workflow、a2a_relay_task
-    const mcpSingle = await callMcpTool(leader, 1, "a2a_dispatch_task", {
+    // 2) MCP: a2a_dispatch_task（单、并行汇总与接力）、a2a_start_workflow
+    const mcpSingle = await callMcpTool(leaderMcp, 1, "a2a_dispatch_task", {
       to: "w1",
       title: "MCP Single",
       input_text: "long run",
@@ -419,8 +439,8 @@ test("5. max_retries: 0 与 timeout_sec 全链路透传（CLI / MCP / HTTP / Wor
     await worker1.claimTask(mcpSingle.tasks[0].id);
     await worker1.complete(mcpSingle.tasks[0].id, { summary: "done", text: "ok" });
 
-    const mcpRelay = await callMcpTool(leader, 2, "a2a_relay_task", {
-      task_id: mcpSingle.tasks[0].id,
+    const mcpRelay = await callMcpTool(leaderMcp, 2, "a2a_dispatch_task", {
+      relay_from_task_id: mcpSingle.tasks[0].id,
       to: "w2",
       instruction: "next step",
       timeout_sec: 1300,
@@ -457,7 +477,7 @@ test("5. max_retries: 0 与 timeout_sec 全链路透传（CLI / MCP / HTTP / Wor
     assert.equal(relayCli.tasks[0].timeout_sec, 1000);
     assert.equal(relayCli.tasks[0].max_retries, 0);
 
-    const mcpParallel = await callMcpTool(leader, 3, "a2a_dispatch_task", {
+    const mcpParallel = await callMcpTool(leaderMcp, 3, "a2a_dispatch_task", {
       to: ["w1", "w2"],
       summarize_by: "lead",
       title: "MCP Summarize",
@@ -470,7 +490,7 @@ test("5. max_retries: 0 与 timeout_sec 全链路透传（CLI / MCP / HTTP / Wor
       assert.equal(pt.timeout_sec, 1500);
     }
 
-    const mcpWf = await callMcpTool(leader, 4, "a2a_start_workflow", {
+    const mcpWf = await callMcpTool(leaderMcp, 4, "a2a_start_workflow", {
       playbook_id: "research-synth",
       goal_text: "mcp workflow",
       step_agents: { gather: ["w1"], synthesize: ["lead"] },

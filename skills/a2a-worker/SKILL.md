@@ -23,9 +23,9 @@ POST /api/v1/agents/register
 ```
 
 ## 2. 发现待办任务（三种可选接入模式）
-- **定时轮询 (Poll)**：`GET /api/v1/agents/<your_agent_id>/check`（同时刷新在线心跳，返回 `ok`、`paused`、`work`、`pending_count` 与预过滤后的待认领 `tasks` 摘要数组）；当 `paused: true` 或 `work: false`（`tasks` 为空）时应静默结束，有活时用 `task.id` 直接调用 `/claim` 或查 `GET /api/v1/agents/<your_agent_id>/inbox`
+- **定时轮询 (Poll)**：`GET /api/v1/agents/<your_agent_id>/check`（同时刷新在线心跳，返回 `ok`、`paused`、`work`、`pending_count` 与预过滤后的待认领 `tasks` 摘要数组）；当 `paused: true` 或 `work: false`（`tasks` 为空）时应静默结束，有活时用 `task.id` 直接调用 `/claim` 或查 `GET /api/v1/agents/<your_agent_id>/poll?timeout=0`
 - **长连接 (Longpoll)**：`GET /api/v1/agents/<your_agent_id>/poll?since=<seq>&timeout=35`（Hold 上限 40s，超时后立即重连；不支持常驻循环的云端平台应降级为定时 `/check` 轮询）
-- **Webhook 门铃**：收到 Hub `POST` 推送后，检验 HMAC-SHA256 签名并用 `task_id` 调 `/claim`（或回拉 `/inbox`）；建议同时保留低频定时 `/check` 兜底巡检，防止漏收回调并维持在线心跳
+- **Webhook 门铃**：收到 Hub `POST` 推送后，检验 HMAC-SHA256 签名并用 `task_id` 调 `/claim`（或回拉 `GET /api/v1/tasks/<task_id>` / `/poll?timeout=0`）；建议同时保留低频定时 `/check` 兜底巡检，防止漏收回调并维持在线心跳
 
 ## 3. 标准八态生命周期操作
 1. **认领任务**（`submitted -> working`）：
@@ -46,7 +46,7 @@ POST /api/v1/agents/register
 ## 4. 附件读取与交付（HTTP / MCP）
 - **下载任务附件**：若认领的任务或 `answer` 消息包含 `attachments`（如 `hub://files/<id>` / `download_path`），使用自身 `Authorization: Bearer <AGENT_TOKEN>` 请求 `GET /api/v1/files/<file_id>` 获取内容（元数据 `GET /api/v1/files/<file_id>/meta`）。
 - **回执附带产物**：先调用 `POST /api/v1/files` 上传输出文件，再在 `POST /api/v1/tasks/<task_id>/complete` 中传入 `"attachments": [{"uri": "hub://files/<id>"}]`。
-- 若通过 MCP 接入，请直接调用 `a2a_read_file` 与 `a2a_upload_file`（内联上限 512KB / 524288 字节；更大文件先调用 `a2a_prepare_upload`，再 `POST /api/v1/files` 并带 `X-File-Id`）。
+- 若通过 MCP 接入，请直接调用 `a2a_read_file` 与 `a2a_upload_file`（内联上限 512KB / 524288 字节；更大文件请改由具备 HTTP 凭据的客户端直接 `POST /api/v1/files` 一步直传，最高 50MB）。
 
 ## 5. 自管定时任务状态报备（可选，零介入省 Token）
 若本节点有独立运行的定时任务（无需中台调度，仅让中台记录状态并在失败或超时未报时告警），每次跑完调用一次短接口即可（首次上报自动建档，Token 自动绑定身份）：

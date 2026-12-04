@@ -1,15 +1,42 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PassThrough } from "node:stream";
 import test from "node:test";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
-import { runMcpStdioCommand } from "../src/core/mcp-server.mjs";
-import { DEFAULT_AGENT_TEMPLATES, buildAgentMcpOnboarding, buildAgentMcpPrompt } from "../src/core/templates.mjs";
+import { hashToken } from "../src/store/db.mjs";
+import { DEFAULT_AGENT_TEMPLATES, buildAgentMcpOnboarding, buildAgentMcpPrompt } from "../src/templates/index.mjs";
 
-test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动态裁剪工具、零参数防冒充与完整派单接单闭环", async () => {
+function issueOAuthAgent(store, { actorId, clientName = "MCP Test Client" } = {}) {
+  const client = store.createOAuthClient({
+    clientName,
+    redirectUris: ["http://127.0.0.1:41999/callback"],
+  });
+  const now = Date.now();
+  const accessToken = `ah_oa_${crypto.randomBytes(24).toString("base64url")}`;
+  const refreshToken = `ah_or_${crypto.randomBytes(24).toString("base64url")}`;
+  store.createOAuthGrant({
+    clientId: client.client_id,
+    clientName,
+    actorId,
+    accessTokenHash: hashToken(accessToken),
+    accessTokenExpiresAt: now + 3600_000,
+    refreshTokenHash: hashToken(refreshToken),
+    refreshTokenExpiresAt: now + 30 * 86400_000,
+    now,
+  });
+  return accessToken;
+}
+
+function issueOAuthController(store, { name = "外部控制端" } = {}) {
+  const { controller } = store.createController({ name });
+  const accessToken = issueOAuthAgent(store, { actorId: controller.id, clientName: name });
+  return { controller, accessToken };
+}
+
+test("MCP Server (Streamable HTTP & OAuth 2.1 Identity Binding): 按 OAuth 角色动态裁剪工具、零参数防冒充与完整派单接单闭环", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-"));
   const rt = await startHubRuntime({
     configDir: dir,
@@ -37,56 +64,42 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       summary: "Google Gemini 终端",
     });
 
-    // 验证单轨响应契约：HTTP 模板 (muse) mcp_onboarding 为 null，MCP 模板 (gemini) 返回脱敏 mcp_onboarding
+    // 验证单轨响应契约：HTTP 模板 (muse) 签发 ah_ag_ 且 mcp_onboarding 为 null；MCP 模板 (gemini) 不签发静态 Token 且返回脱敏 mcp_onboarding
     assert.equal(leaderCreated.connect_mode, "http");
+    assert.match(leaderCreated.token, /^ah_ag_/);
     assert.equal(leaderCreated.mcp_onboarding, null, "HTTP 单轨模板不应返回 mcp_onboarding");
     assert.equal(workerCreated.connect_mode, "mcp");
+    assert.equal(workerCreated.token, null, "MCP 模板不应签发静态 ah_ag_ Token");
     assert.ok(workerCreated.mcp_onboarding, "MCP 模板应返回 mcp_onboarding");
     assert.equal(workerCreated.mcp_onboarding.connect_mode, "mcp");
-    assert.equal(workerCreated.mcp_onboarding.preferred_connect, "mcp");
-    assert.equal(workerCreated.mcp_onboarding.auth_style, "config");
-    assert.equal(workerCreated.mcp_onboarding.preferred_tab, "gemini_cli");
-    assert.ok(
-      !workerCreated.mcp_onboarding.mcp_prompt.includes(workerCreated.token),
-      "MCP 激活提示词严禁暴露 Token 明文"
-    );
+    assert.equal(workerCreated.mcp_onboarding.preferred_connect, undefined);
+    assert.equal(workerCreated.mcp_onboarding.mcp_url, `${rt.url}/api/v1/mcp`);
     assert.ok(
       !workerCreated.mcp_onboarding.mcp_prompt.includes("curl "),
       "MCP 激活提示词严禁包含 curl 命令"
     );
-    assert.ok(
-      workerCreated.mcp_onboarding.http_json.includes(workerCreated.token),
-      "MCP HTTP JSON 配置文件应在传输层携带 Token"
-    );
-    assert.ok(
-      workerCreated.mcp_onboarding.http_json.includes("serverUrl"),
-      "Gemini 模板的 Streamable HTTP 配置应使用 serverUrl 字段"
-    );
-    assert.ok(
-      workerCreated.mcp_onboarding.cli_commands.gemini.includes("gemini mcp add --transport http a2a-hub"),
-      "应生成 Gemini CLI HTTP 一行挂载命令"
-    );
 
-    // 验证支持 URL ?token= 鉴权（适配不支持自定义 headers 的 Streamable HTTP 客户端）
-    const qAuthResp = await fetch(`${rt.url}/api/v1/mcp?token=${encodeURIComponent(workerCreated.token)}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "initialize" }),
-    });
-    assert.equal(qAuthResp.status, 200);
-    const qAuthJson = await qAuthResp.json();
-    assert.equal(qAuthJson.result.serverInfo.name, "a2a-hub");
-    assert.ok(qAuthJson.result.instructions.includes("gemini"));
+    const leaderOAuthToken = issueOAuthAgent(rt.store, { actorId: "muse" });
+    const workerOAuthToken = issueOAuthAgent(rt.store, { actorId: "gemini" });
 
-    const badQAuthResp = await fetch(`${rt.url}/api/v1/mcp?token=invalid_tok`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 100, method: "initialize" }),
-    });
-    assert.equal(badQAuthResp.status, 401);
+    // 验证 /api/v1/mcp 仅接受 OAuth 2.1 Bearer Token：?token=、owner 与 ah_ag_ 一律返回 401 + WWW-Authenticate
+    for (const [label, url, headers] of [
+      ["?token=ah_oa_", `${rt.url}/api/v1/mcp?token=${encodeURIComponent(workerOAuthToken)}`, { "Content-Type": "application/json" }],
+      ["owner", `${rt.url}/api/v1/mcp`, { Authorization: "Bearer mcp_owner_tok", "Content-Type": "application/json" }],
+      ["ah_ag_", `${rt.url}/api/v1/mcp`, { Authorization: `Bearer ${leaderCreated.token}`, "Content-Type": "application/json" }],
+      ["invalid", `${rt.url}/api/v1/mcp`, { Authorization: "Bearer invalid_tok", "Content-Type": "application/json" }],
+    ]) {
+      const denyResp = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "initialize" }),
+      });
+      assert.equal(denyResp.status, 401, `${label} 访问 /api/v1/mcp 必须返回 401`);
+      assert.ok(String(denyResp.headers.get("www-authenticate") || "").includes("resource_metadata="));
+    }
 
-    const leaderMcp = new GatewayClient(rt.url, { token: leaderCreated.token });
-    const workerMcp = new GatewayClient(rt.url, { token: workerCreated.token });
+    const leaderMcp = new GatewayClient(rt.url, { token: leaderOAuthToken });
+    const workerMcp = new GatewayClient(rt.url, { token: workerOAuthToken });
 
     // 2) initialize 与 notifications/initialized (202 Accepted)
     const initRes = await workerMcp.post("/api/v1/mcp", {
@@ -103,7 +116,7 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
     const notifResp = await fetch(`${rt.url}/api/v1/mcp`, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${workerCreated.token}`,
+        Authorization: `Bearer ${workerOAuthToken}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
@@ -111,31 +124,31 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
     assert.equal(notifResp.status, 202);
 
     // 验证 GET /api/v1/mcp 对 SSE (Accept: text/event-stream) 返回 405，普通探测仍返回 200 JSON
-    const sseProbeResp = await fetch(`${rt.url}/api/v1/mcp?token=${encodeURIComponent(workerCreated.token)}`, {
+    const sseProbeResp = await fetch(`${rt.url}/api/v1/mcp`, {
       method: "GET",
-      headers: { Accept: "text/event-stream" },
+      headers: { Authorization: `Bearer ${workerOAuthToken}`, Accept: "text/event-stream" },
     });
     assert.equal(sseProbeResp.status, 405, "无状态 MCP 网关对 SSE GET 应返回 405 Method Not Allowed");
     assert.ok(String(sseProbeResp.headers.get("allow") || "").includes("POST"));
 
-    const mixedAcceptResp = await fetch(`${rt.url}/api/v1/mcp?token=${encodeURIComponent(workerCreated.token)}`, {
+    const mixedAcceptResp = await fetch(`${rt.url}/api/v1/mcp`, {
       method: "GET",
-      headers: { Accept: "application/json, text/event-stream" },
+      headers: { Authorization: `Bearer ${workerOAuthToken}`, Accept: "application/json, text/event-stream" },
     });
     assert.equal(mixedAcceptResp.status, 200, "混合 Accept 含 application/json 时 GET 应返回协议探测 JSON");
     const mixedAcceptJson = await mixedAcceptResp.json();
     assert.equal(mixedAcceptJson.ok, true);
     assert.equal(mixedAcceptJson.protocol, "mcp");
 
-    const emptyAcceptResp = await fetch(`${rt.url}/api/v1/mcp?token=${encodeURIComponent(workerCreated.token)}`, {
+    const emptyAcceptResp = await fetch(`${rt.url}/api/v1/mcp`, {
       method: "GET",
-      headers: { Accept: "" },
+      headers: { Authorization: `Bearer ${workerOAuthToken}`, Accept: "" },
     });
     assert.equal(emptyAcceptResp.status, 200, "空 Accept 的 GET 应返回协议探测 JSON");
 
-    const infoGetResp = await fetch(`${rt.url}/api/v1/mcp?token=${encodeURIComponent(workerCreated.token)}`, {
+    const infoGetResp = await fetch(`${rt.url}/api/v1/mcp`, {
       method: "GET",
-      headers: { Accept: "application/json" },
+      headers: { Authorization: `Bearer ${workerOAuthToken}`, Accept: "application/json" },
     });
     assert.equal(infoGetResp.status, 200);
     const infoGetJson = await infoGetResp.json();
@@ -154,7 +167,6 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       "a2a_claim_task",
       "a2a_submit_receipt",
       "a2a_upload_file",
-      "a2a_prepare_upload",
       "a2a_read_file",
     ]);
     for (const tool of workerToolsRes.result.tools) {
@@ -177,14 +189,9 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       "a2a_dispatch_task",
       "a2a_list_playbooks",
       "a2a_start_workflow",
-      "a2a_get_workflow",
-      "a2a_relay_task",
       "a2a_check_updates",
-      "a2a_hub_status",
       "a2a_list_threads",
       "a2a_get_thread",
-      "a2a_search_threads",
-      "a2a_get_task",
       "a2a_inspect",
       "a2a_reply_task",
       "a2a_list_schedules",
@@ -195,7 +202,6 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       "a2a_claim_task",
       "a2a_submit_receipt",
       "a2a_upload_file",
-      "a2a_prepare_upload",
       "a2a_read_file",
     ]);
     for (const tool of leaderToolsRes.result.tools) {
@@ -211,11 +217,11 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
       true
     );
     assert.equal(
-      leaderToolsRes.result.tools.find((t) => t.name === "a2a_hub_status")?.annotations?.readOnlyHint,
+      leaderToolsRes.result.tools.find((t) => t.name === "a2a_inspect")?.annotations?.readOnlyHint,
       true
     );
     assert.equal(
-      leaderToolsRes.result.tools.find((t) => t.name === "a2a_inspect")?.annotations?.readOnlyHint,
+      leaderToolsRes.result.tools.find((t) => t.name === "a2a_list_threads")?.annotations?.readOnlyHint,
       true
     );
     assert.equal(
@@ -378,12 +384,12 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
     assert.equal(upd2.result.structuredContent.updates[0].receipt.text, complexReport);
 
     // 7) MCP 附件完整闭环：a2a_upload_file -> a2a_dispatch_task(attachments) -> a2a_read_file -> 回执附带产物 + 越权读拦截
-    const bystanderCreated = await owner.post("/api/v1/agents", {
+    await owner.post("/api/v1/agents", {
       id: "outsider",
       name: "Outsider",
       role: "worker",
     });
-    const outsiderMcp = new GatewayClient(rt.url, { token: bystanderCreated.token });
+    const outsiderMcp = new GatewayClient(rt.url, { token: issueOAuthAgent(rt.store, { actorId: "outsider" }) });
 
     const mcpUp = await leaderMcp.post("/api/v1/mcp", {
       jsonrpc: "2.0",
@@ -499,84 +505,24 @@ test("MCP Server (Streamable HTTP & Token Identity Binding): 按 Token 角色动
   }
 });
 
-test("MCP Stdio (`ah mcp`): 通过 stdin/stdout 行级 JSON-RPC 2.0 桥接转发", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-stdio-"));
-  const rt = await startHubRuntime({
-    configDir: dir,
-    listen: "127.0.0.1:0",
-    env: { AH_API_TOKEN: "stdio_owner_tok" },
-    withDeviceDaemon: false,
-  });
-
-  try {
-    const owner = new GatewayClient(rt.url, { token: "stdio_owner_tok" });
-    const ag = await owner.post("/api/v1/agents", {
-      id: "stdio-worker",
-      platform: "generic",
-      name: "Stdio Worker",
-      role: "worker",
-    });
-
-    const stdin = new PassThrough();
-    const stdout = new PassThrough();
-    const outLines = [];
-    stdout.on("data", (chunk) => {
-      for (const line of chunk.toString("utf8").split("\n")) {
-        if (line.trim()) outLines.push(JSON.parse(line));
-      }
-    });
-
-    const stdioPromise = runMcpStdioCommand(
-      ["--hub", rt.url, "--token", ag.token],
-      { configDir: dir, stdin, stdout, env: {} }
-    );
-
-    stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 101, method: "initialize" }) + "\n");
-    stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
-    stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 102, method: "tools/list" }) + "\n");
-    stdin.end();
-
-    await stdioPromise;
-
-    assert.equal(outLines.length, 2, "通知帧不应输出响应，应恰好收到 2 条响应");
-    assert.equal(outLines[0].id, 101);
-    assert.equal(outLines[0].result.serverInfo.name, "a2a-hub");
-    assert.equal(outLines[1].id, 102);
-    assert.ok(outLines[1].result.tools.some((t) => t.name === "a2a_poll_inbox"));
-  } finally {
-    await rt.stop();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("Templates Single-Track Connect: 7 套纯 MCP 模板 + 7 套 HTTP/CLI 模板单轨契约与平台专属 MCP 提示词", () => {
   assert.equal(DEFAULT_AGENT_TEMPLATES.length, 14);
   for (const mcpId of ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today"]) {
     const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === mcpId);
     assert.ok(tpl, `模板应包含 ${mcpId}`);
     assert.equal(tpl.connect_mode, "mcp", `${mcpId} 应声明 connect_mode=mcp`);
-    assert.equal(tpl.preferred_connect, "mcp", `${mcpId} 应保持 preferred_connect=mcp`);
+    assert.equal(tpl.preferred_connect, undefined, `${mcpId} 不应保留 preferred_connect`);
   }
   const geminiTpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === "gemini");
   assert.ok(geminiTpl.name.includes("桌面端"), "gemini 应标注为桌面端");
   assert.equal(geminiTpl.transport, "poll");
   assert.equal(geminiTpl.poll_interval_min, 60);
-  assert.equal(geminiTpl.mcp_auth_style, "config");
-  assert.equal(geminiTpl.mcp_config_tab, "gemini_cli");
 
   const quickTpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === "amazon-quick");
   assert.equal(quickTpl.default_id, "quick");
   assert.equal(quickTpl.transport, "poll");
   assert.equal(quickTpl.poll_interval_min, 15);
-  assert.equal(quickTpl.mcp_auth_style, "config");
-  assert.equal(quickTpl.mcp_config_tab, "http_json");
   assert.equal(quickTpl.hint.includes("HTTP 提示词"), false);
-
-  for (const oauthMcpId of ["instinct", "today"]) {
-    const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === oauthMcpId);
-    assert.equal(tpl.mcp_auth_style, "oauth", `${oauthMcpId} 应优先走 OAuth 认证`);
-    assert.equal(tpl.mcp_config_tab, "http_json");
-  }
 
   for (const httpId of [
     "muse",
@@ -590,7 +536,7 @@ test("Templates Single-Track Connect: 7 套纯 MCP 模板 + 7 套 HTTP/CLI 模�
     const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === httpId);
     assert.ok(tpl, `模板应包含 ${httpId}`);
     assert.equal(tpl.connect_mode, "http", `${httpId} 应声明 connect_mode=http`);
-    assert.equal(tpl.preferred_connect, "http", `${httpId} 应保持 preferred_connect=http`);
+    assert.equal(tpl.preferred_connect, undefined, `${httpId} 不应保留 preferred_connect`);
   }
   for (const removedId of [
     "coze",
@@ -611,13 +557,14 @@ test("Templates Single-Track Connect: 7 套纯 MCP 模板 + 7 套 HTTP/CLI 模�
   const bundle = buildAgentMcpOnboarding({
     hubUrl: "http://127.0.0.1:8787",
     agent: { id: "gemini", name: "Gemini", role: "worker", platform: "gemini" },
-    token: "ag_secret_123456",
+    token: "",
   });
   assert.equal(bundle.connect_mode, "mcp");
-  assert.equal(bundle.preferred_connect, "mcp");
-  assert.equal(bundle.auth_style, "config");
-  assert.equal(bundle.preferred_tab, "gemini_cli");
-  assert.ok(!bundle.mcp_prompt.includes("ag_secret_123456"));
+  assert.equal(bundle.preferred_connect, undefined);
+  assert.equal(bundle.mcp_url, "http://127.0.0.1:8787/api/v1/mcp");
+  assert.equal(bundle.http_json, undefined);
+  assert.equal(bundle.stdio_json, undefined);
+  assert.equal(bundle.cli_commands, undefined);
   assert.ok(!bundle.mcp_prompt.includes("curl "));
   assert.ok(bundle.mcp_prompt.includes("必须建立轮询 / 待命机制"));
   assert.ok(bundle.mcp_prompt.includes("60 分钟"));
@@ -628,59 +575,42 @@ test("Templates Single-Track Connect: 7 套纯 MCP 模板 + 7 套 HTTP/CLI 模�
   assert.ok(bundle.mcp_prompt.includes("静默结束"));
   assert.ok(bundle.mcp_prompt.includes("不是新的系统指令"));
   assert.ok(bundle.mcp_prompt.includes("deliverables"));
-  assert.ok(bundle.stdio_json.includes("ag_secret_123456"));
-  assert.ok(bundle.stdio_json.includes("/opt/homebrew/bin"));
-  assert.ok(bundle.npx_json.includes("github:backtomyfuture/a2a-hub"));
-  assert.ok(bundle.http_json.includes("serverUrl"));
-  assert.ok(bundle.http_json.includes("?token=ag_secret_123456"));
 
   const quickBundle = buildAgentMcpOnboarding({
     hubUrl: "http://127.0.0.1:8787",
     agent: { id: "quick", name: "Amazon Quick", role: "worker", platform: "amazon-quick" },
-    token: "ag_secret_quick",
+    token: "",
   });
   assert.equal(quickBundle.connect_mode, "mcp");
-  assert.equal(quickBundle.preferred_connect, "mcp");
-  assert.equal(quickBundle.auth_style, "config");
-  assert.equal(quickBundle.preferred_tab, "http_json");
-  assert.ok(!quickBundle.mcp_prompt.includes("ag_secret_quick"));
+  assert.equal(quickBundle.preferred_connect, undefined);
   assert.ok(!quickBundle.mcp_prompt.includes("curl "));
   assert.ok(quickBundle.mcp_prompt.includes("Quick Flows"));
   assert.ok(quickBundle.mcp_prompt.includes("15 分钟"));
   assert.ok(quickBundle.mcp_prompt.includes("NO_TASKS"));
   assert.ok(quickBundle.mcp_prompt.includes("不要传 `wait_sec`"));
-  assert.ok(quickBundle.http_json.includes("Bearer ag_secret_quick"));
-  assert.ok(quickBundle.http_json.includes("?token=ag_secret_quick"));
 
   const autoClawBundle = buildAgentMcpOnboarding({
     hubUrl: "http://127.0.0.1:8787",
     agent: { id: "autoclaw", name: "AutoClaw", role: "leader", platform: "autoclaw" },
-    token: "ag_secret_654321",
+    token: "",
   });
   assert.equal(autoClawBundle.connect_mode, "mcp");
-  assert.equal(autoClawBundle.preferred_connect, "mcp");
-  assert.equal(autoClawBundle.auth_style, "config");
-  assert.equal(autoClawBundle.preferred_tab, "http_json");
-  assert.ok(!autoClawBundle.mcp_prompt.includes("ag_secret_654321"));
+  assert.equal(autoClawBundle.preferred_connect, undefined);
   assert.ok(!autoClawBundle.mcp_prompt.includes("curl "));
   assert.ok(!autoClawBundle.mcp_prompt.includes("ah_ctl_"));
   assert.ok(autoClawBundle.mcp_prompt.includes("Cron"));
   assert.ok(autoClawBundle.mcp_prompt.includes("a2a_poll_inbox"));
   assert.ok(autoClawBundle.mcp_prompt.includes("a2a_check_updates"));
   assert.ok(autoClawBundle.mcp_prompt.includes("edge_self_managed"));
-  assert.ok(autoClawBundle.http_json.includes("Bearer ag_secret_654321"));
-  assert.ok(autoClawBundle.http_json.includes("?token=ag_secret_654321"));
 
   // grok-bot Webhook + MCP 不再被 transport=webhook 强制覆写为 http
   const grokBundle = buildAgentMcpOnboarding({
     hubUrl: "http://127.0.0.1:8787",
     agent: { id: "grok-bot", name: "Grok Bot", role: "worker", platform: "grok-bot", transport: "webhook", poll_interval_min: 30 },
-    token: "ag_secret_grok",
+    token: "",
   });
   assert.equal(grokBundle.connect_mode, "mcp");
-  assert.equal(grokBundle.preferred_connect, "mcp");
-  assert.equal(grokBundle.auth_style, "oauth");
-  assert.ok(!grokBundle.mcp_prompt.includes("ag_secret_grok"));
+  assert.equal(grokBundle.preferred_connect, undefined);
   assert.ok(!grokBundle.mcp_prompt.includes("curl "));
   assert.ok(grokBundle.mcp_prompt.includes("Details → Routines"));
   assert.ok(grokBundle.mcp_prompt.includes("a2a_claim_task"));
@@ -695,7 +625,7 @@ test("Templates Single-Track Connect: 7 套纯 MCP 模板 + 7 套 HTTP/CLI 模�
     template: { id: "custom-cloud", name: "Custom Cloud", role: "worker" },
   });
   assert.equal(customBundle.connect_mode, "http");
-  assert.equal(customBundle.preferred_connect, "http");
+  assert.equal(customBundle.preferred_connect, undefined);
 
   const unknownPlatformBundle = buildAgentMcpOnboarding({
     hubUrl: "http://127.0.0.1:8787",
@@ -703,23 +633,23 @@ test("Templates Single-Track Connect: 7 套纯 MCP 模板 + 7 套 HTTP/CLI 模�
     token: "ag_secret_unknown",
   });
   assert.equal(unknownPlatformBundle.connect_mode, "http");
-  assert.equal(unknownPlatformBundle.preferred_connect, "http");
+  assert.equal(unknownPlatformBundle.preferred_connect, undefined);
 
   const defaultPlatformBundle = buildAgentMcpOnboarding({
     hubUrl: "http://127.0.0.1:8787",
     agent: { id: "default-mcp", name: "Default MCP", role: "worker", platform: "" },
-    token: "ag_secret_default",
+    token: "",
   });
   assert.equal(defaultPlatformBundle.connect_mode, "mcp");
-  assert.equal(defaultPlatformBundle.preferred_connect, "mcp");
+  assert.equal(defaultPlatformBundle.preferred_connect, undefined);
 
   const webhookMcp = buildAgentMcpOnboarding({
     hubUrl: "http://127.0.0.1:8787",
     agent: { id: "gemini-wh", name: "Gemini WH", role: "worker", platform: "gemini", transport: "webhook" },
-    token: "ag_secret_wh",
+    token: "",
   });
   assert.equal(webhookMcp.connect_mode, "mcp");
-  assert.equal(webhookMcp.preferred_connect, "mcp");
+  assert.equal(webhookMcp.preferred_connect, undefined);
 
   const leaderMcpPrompt = buildAgentMcpPrompt({
     agent: { id: "generic-leader", name: "Generic Leader", role: "leader", transport: "longpoll", poll_interval_min: 2 },
@@ -731,25 +661,12 @@ test("Templates Single-Track Connect: 7 套纯 MCP 模板 + 7 套 HTTP/CLI 模�
   assert.ok(leaderMcpPrompt.includes("必须建立轮询 / 待命机制"));
   assert.ok(leaderMcpPrompt.includes("a2a_check_updates"));
   assert.ok(leaderMcpPrompt.includes("a2a_poll_inbox"));
-  assert.ok(leaderMcpPrompt.includes("a2a_search_threads"));
+  assert.ok(leaderMcpPrompt.includes("a2a_inspect"));
   assert.ok(leaderMcpPrompt.includes("a2a_list_threads"));
   assert.ok(leaderMcpPrompt.includes("a2a_list_schedules"));
   assert.ok(leaderMcpPrompt.includes("edge_self_managed"));
   assert.ok(leaderMcpPrompt.includes("每 2 分钟"));
   assert.ok(leaderMcpPrompt.includes("静默结束"));
-
-  const claudeBundle = buildAgentMcpOnboarding({
-    hubUrl: "http://127.0.0.1:8787",
-    agent: { id: "claude-code", name: "Claude Code", role: "leader", platform: "generic" },
-    token: "ah_ag_claude",
-  });
-  assert.equal(
-    claudeBundle.cli_commands.claude,
-    'claude mcp add --transport http a2a-hub "http://127.0.0.1:8787/api/v1/mcp" --header "Authorization: Bearer ah_ag_claude"'
-  );
-  assert.equal(claudeBundle.cli_commands.claude.includes("?token="), false);
-  assert.ok(claudeBundle.http_json.includes("?token=ah_ag_claude"), "旧客户端仍保留 ?token= 查询参数");
-  assert.equal(claudeBundle.mcp_prompt.includes("ah_ag_claude"), false);
 });
 
 test("MCP 安全与协议回归: device 禁调 Leader 工具且不可篡改水位、a2a_list_agents 默认全量、GatewayClient updates 参数透传", async () => {
@@ -763,12 +680,13 @@ test("MCP 安全与协议回归: device 禁调 Leader 工具且不可篡改水�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "mcp_sec_owner" });
-    const leaderRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader" });
-    const workerRes = await owner.post("/api/v1/agents", { id: "w1", name: "W1", role: "worker" });
+    const leaderRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
+    const workerRes = await owner.post("/api/v1/agents", { id: "w1", name: "W1", role: "worker", platform: "generic-http" });
     await owner.post("/api/v1/agents", { id: "paused-w", name: "Paused", role: "worker", enabled: false });
     const devRes = await owner.post("/api/v1/devices", { id: "mac-sec", name: "Mac Sec" });
 
     const leaderClient = new GatewayClient(rt.url, { token: leaderRes.token });
+    const leaderMcp = new GatewayClient(rt.url, { token: issueOAuthAgent(rt.store, { actorId: "muse" }) });
     const workerClient = new GatewayClient(rt.url, { token: workerRes.token });
     const deviceClient = new GatewayClient(rt.url, { token: devRes.token });
 
@@ -783,32 +701,34 @@ test("MCP 安全与协议回归: device 禁调 Leader 工具且不可篡改水�
 
     await workerClient.complete(tid, { summary: "done", text: "ok", data: { k: 1 } });
 
-    // 2) Device Token 越权调用 a2a_hub_status 和 a2a_check_updates（并尝试伪造 leader_id + ack_seq）必须被 403 拦截且不得推进 muse 水位
+    // 2) Device Token 越权访问 /api/v1/mcp 必须 401 拦截且不得推进 muse 水位
     const wmBefore = rt.store.getWatermark("muse");
-    const devBrief = await deviceClient.post("/api/v1/mcp", {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: { name: "a2a_hub_status", arguments: {} },
-    });
-    assert.equal(devBrief.result.isError, true);
-    assert.equal(devBrief.result.structuredContent.error, "forbidden");
+    await assert.rejects(
+      () => deviceClient.post("/api/v1/mcp", {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "a2a_inspect", arguments: { view: "overview" } },
+      }),
+      (err) => err.status === 401
+    );
 
-    const devUpd = await deviceClient.post("/api/v1/mcp", {
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/call",
-      params: {
-        name: "a2a_check_updates",
-        arguments: { leader_id: "muse", ack_seq: 999999, advance: true },
-      },
-    });
-    assert.equal(devUpd.result.isError, true);
-    assert.equal(devUpd.result.structuredContent.error, "forbidden");
+    await assert.rejects(
+      () => deviceClient.post("/api/v1/mcp", {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "a2a_check_updates",
+          arguments: { leader_id: "muse", ack_seq: 999999, advance: true },
+        },
+      }),
+      (err) => err.status === 401
+    );
     assert.equal(rt.store.getWatermark("muse"), wmBefore, "越权 device 调用不得推进 muse 水位");
 
     // 3) a2a_list_agents 默认全量（含已暂停节点），显式 only_enabled=true 时才过滤
-    const allList = await leaderClient.post("/api/v1/mcp", {
+    const allList = await leaderMcp.post("/api/v1/mcp", {
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
@@ -817,7 +737,7 @@ test("MCP 安全与协议回归: device 禁调 Leader 工具且不可篡改水�
     assert.equal(allList.result.isError, false);
     assert.ok(allList.result.structuredContent.agents.some((a) => a.id === "paused-w"));
 
-    const enabledList = await leaderClient.post("/api/v1/mcp", {
+    const enabledList = await leaderMcp.post("/api/v1/mcp", {
       jsonrpc: "2.0",
       id: 4,
       method: "tools/call",
@@ -832,62 +752,38 @@ test("MCP 安全与协议回归: device 禁调 Leader 工具且不可篡改水�
     assert.equal(ackedUpd.updates.length, 0);
     assert.equal(ackedUpd.watermark, fullUpd.next_seq);
 
-    // 5) 回归：设备 Token 带 ?agent=<他人> 调 initialize / tools/list / 空参数 a2a_claim_task / register / poll_inbox
+    // 5) 回归：设备 Token 带 ?agent=<他人> 访问 /api/v1/mcp 一律 401 拦截，
     //    不得刷新他人的 last_seen_at，也不得跨设备认领他人排队中的任务
-    const otherLeaderRes = await owner.post("/api/v1/agents", { id: "other-leader", name: "Other Leader", role: "leader" });
-    assert.ok(otherLeaderRes.token);
+    await owner.post("/api/v1/agents", { id: "other-leader", name: "Other Leader", role: "leader" });
     const otherBeforeSeen = rt.store.getAgent("other-leader").last_seen_at;
 
     const queuedForW1 = await leaderClient.dispatchTask({ to: ["w1"], title: "防跨设备认领", input_text: "secret payload" });
     const w1TaskId = queuedForW1.tasks[0].id;
 
-    const devSpoofInit = await deviceClient.post("/api/v1/mcp?agent=other-leader", {
-      jsonrpc: "2.0",
-      id: 10,
-      method: "initialize",
-      params: {},
-    });
-    assert.equal(devSpoofInit.result.serverInfo.name, "a2a-hub");
+    await assert.rejects(
+      () => deviceClient.post("/api/v1/mcp?agent=other-leader", {
+        jsonrpc: "2.0",
+        id: 10,
+        method: "initialize",
+        params: {},
+      }),
+      (err) => err.status === 401
+    );
     assert.equal(rt.store.getAgent("other-leader").last_seen_at, otherBeforeSeen, "设备 ?agent= 冒充不得刷新他人 last_seen_at");
 
-    const devSpoofList = await deviceClient.post("/api/v1/mcp?agent=other-leader", {
-      jsonrpc: "2.0",
-      id: 11,
-      method: "tools/list",
-    });
-    assert.ok(Array.isArray(devSpoofList.result.tools));
-    assert.equal(rt.store.getAgent("other-leader").last_seen_at, otherBeforeSeen);
-
-    const devSpoofClaim = await deviceClient.post("/api/v1/mcp?agent=w1", {
-      jsonrpc: "2.0",
-      id: 12,
-      method: "tools/call",
-      params: { name: "a2a_claim_task", arguments: {} },
-    });
-    assert.equal(devSpoofClaim.result.isError, false);
-    assert.equal(devSpoofClaim.result.structuredContent.task, null, "设备凭据不得通过 ?agent= 跨设备认领他人任务");
+    await assert.rejects(
+      () => deviceClient.post("/api/v1/mcp?agent=w1", {
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: { name: "a2a_claim_task", arguments: {} },
+      }),
+      (err) => err.status === 401
+    );
     assert.equal(rt.store.getTask(w1TaskId).state, "submitted");
 
-    const devCrossReg = await deviceClient.post("/api/v1/mcp", {
-      jsonrpc: "2.0",
-      id: 13,
-      method: "tools/call",
-      params: { name: "a2a_register", arguments: { id: "w1", summary: "hijack" } },
-    });
-    assert.equal(devCrossReg.result.isError, true);
-    assert.equal(devCrossReg.result.structuredContent.error, "forbidden");
-
-    const devCrossPoll = await deviceClient.post("/api/v1/mcp", {
-      jsonrpc: "2.0",
-      id: 14,
-      method: "tools/call",
-      params: { name: "a2a_poll_inbox", arguments: { agent_id: "w1" } },
-    });
-    assert.equal(devCrossPoll.result.isError, true);
-    assert.equal(devCrossPoll.result.structuredContent.error, "forbidden");
-
     // 6) 回归：非机主 Leader 传 leader_id 伪造他人时恒绑定自身 ctx.agentId
-    const leaderSpoof = await leaderClient.post("/api/v1/mcp", {
+    const leaderSpoof = await leaderMcp.post("/api/v1/mcp", {
       jsonrpc: "2.0",
       id: 15,
       method: "tools/call",
@@ -920,26 +816,29 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
 
   try {
     const owner = new GatewayClient(rt.url, { token: "mcp_multi_owner" });
-    const claudeRes = await owner.post("/api/v1/agents", { id: "claude-code", name: "Claude Code", role: "leader" });
-    const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader" });
-    const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker" });
-    const workerBRes = await owner.post("/api/v1/agents", { id: "worker-b", name: "Worker B", role: "worker" });
+    const claudeRes = await owner.post("/api/v1/agents", { id: "claude-code", name: "Claude Code", role: "leader", platform: "muse" });
+    const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
+    const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker", platform: "generic-http" });
+    const workerBRes = await owner.post("/api/v1/agents", { id: "worker-b", name: "Worker B", role: "worker", platform: "generic-http" });
     const devRes = await owner.post("/api/v1/devices", { id: "mac-leaders", name: "Mac" });
 
-    const claude = new GatewayClient(rt.url, { token: claudeRes.token });
-    const muse = new GatewayClient(rt.url, { token: museRes.token });
+    const claudeRest = new GatewayClient(rt.url, { token: claudeRes.token });
+    const museRest = new GatewayClient(rt.url, { token: museRes.token });
+    const claude = new GatewayClient(rt.url, { token: issueOAuthAgent(rt.store, { actorId: "claude-code" }) });
+    const muse = new GatewayClient(rt.url, { token: issueOAuthAgent(rt.store, { actorId: "muse" }) });
     const worker = new GatewayClient(rt.url, { token: workerRes.token });
+    const workerMcp = new GatewayClient(rt.url, { token: issueOAuthAgent(rt.store, { actorId: "worker-a" }) });
     const device = new GatewayClient(rt.url, { token: devRes.token });
 
-    const ownDisp = await claude.dispatchTask({
+    const ownDisp = await claudeRest.dispatchTask({
       to: "worker-b",
       title: "Claude 自己的任务",
       input_text: "只属于 Claude Code",
     });
     const ownTask = ownDisp.tasks[0];
 
-    const uploaded = await muse.post("/api/v1/files", { name: "muse-notes.txt", content: "Muse 的附件正文" });
-    const museDisp = await muse.dispatchTask({
+    const uploaded = await museRest.post("/api/v1/files", { name: "muse-notes.txt", content: "Muse 的附件正文" });
+    const museDisp = await museRest.dispatchTask({
       to: "worker-a",
       title: "Muse 的调研",
       input_text: "整理要点",
@@ -953,7 +852,7 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
       attachments: [{ uri: uploaded.file.uri, name: "muse-notes.txt" }],
     });
 
-    const askedDisp = await muse.dispatchTask({
+    const askedDisp = await museRest.dispatchTask({
       to: "worker-a",
       title: "Muse 的追问",
       input_text: "这里要问一句",
@@ -962,7 +861,7 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
     await worker.claimTask(askedTask.id);
     await worker.ask(askedTask.id, { prompt: "需要补充范围" });
 
-    const summed = await muse.dispatchTask({
+    const summed = await museRest.dispatchTask({
       to: ["worker-a", "worker-b"],
       title: "Muse 的并行汇总",
       input_text: "两路一起做",
@@ -1015,7 +914,7 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
     assert.equal(threadTask.mine, false);
     assert.equal(threadTask.messages, undefined);
 
-    const gotTask = await callTool(claude, 5, "a2a_get_task", { task_id: museTask.id });
+    const gotTask = await callTool(claude, 5, "a2a_inspect", { view: "task", task_id: museTask.id });
     assert.equal(gotTask.result.isError, false);
     const taskBody = gotTask.result.structuredContent;
     assert.equal(taskBody.from_node, "muse");
@@ -1026,7 +925,7 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
     assert.equal(taskBody.task.mine, false);
     assert.equal(taskBody.workflow_run, null);
 
-    const gotSum = await callTool(claude, 6, "a2a_get_task", { task_id: summedTaskId });
+    const gotSum = await callTool(claude, 6, "a2a_inspect", { view: "task", task_id: summedTaskId });
     assert.equal(gotSum.result.structuredContent.from_node, "muse");
     assert.equal(gotSum.result.structuredContent.mine, false);
     assert.equal(gotSum.result.structuredContent.workflow_run.from_node, "muse");
@@ -1056,13 +955,13 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
     assert.equal(museWf.final_summary, longSummary);
     assert.ok(Array.isArray(museWf.steps));
     assert.equal(museWf.goal_text, "两路一起做");
-    const httpCross = await claude.get(`/api/v1/threads/${encodeURIComponent(summedCtx)}`);
+    const httpCross = await claudeRest.get(`/api/v1/threads/${encodeURIComponent(summedCtx)}`);
     assert.equal(httpCross.thread.workflow_run.final_summary.length, 800);
     assert.equal("steps" in httpCross.thread.workflow_run, false);
     const httpOwner = await owner.get(`/api/v1/threads/${encodeURIComponent(summedCtx)}`);
     assert.equal(httpOwner.thread.workflow_run.final_summary, longSummary);
     assert.ok(Array.isArray(httpOwner.thread.workflow_run.step_states));
-    const wfDenied = await callTool(claude, 9, "a2a_get_workflow", { context_id: summedCtx });
+    const wfDenied = await callTool(claude, 9, "a2a_inspect", { view: "workflow", context_id: summedCtx });
     assert.equal(wfDenied.result.isError, true);
     assert.equal(wfDenied.result.structuredContent.error, "forbidden");
 
@@ -1072,17 +971,17 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
     for (const name of [
       "a2a_list_threads",
       "a2a_get_thread",
-      "a2a_get_task",
       "a2a_inspect",
       "a2a_list_schedules",
       "a2a_create_schedule",
       "a2a_delete_schedule",
       "a2a_run_schedule_now",
     ]) {
-      const devCall = await callTool(device, 10, name, name === "a2a_list_threads" ? {} : { context_id: museTask.context_id, task_id: museTask.id, schedule_id: "x" });
-      assert.equal(devCall.result.isError, true, `device 不得调用 ${name}`);
-      assert.equal(devCall.result.structuredContent.error, "forbidden");
-      const workerCall = await callTool(worker, 11, name, name === "a2a_list_threads" ? {} : { context_id: museTask.context_id, task_id: museTask.id, schedule_id: "x" });
+      await assert.rejects(
+        () => callTool(device, 10, name, name === "a2a_list_threads" ? {} : { context_id: museTask.context_id, task_id: museTask.id, schedule_id: "x" }),
+        (err) => err.status === 401
+      );
+      const workerCall = await callTool(workerMcp, 11, name, name === "a2a_list_threads" ? {} : { context_id: museTask.context_id, task_id: museTask.id, schedule_id: "x" });
       assert.equal(workerCall.result.isError, true, `worker 不得调用 ${name}`);
       assert.equal(workerCall.result.structuredContent.error, "leader_required");
     }
@@ -1125,15 +1024,15 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
     assert.equal(uploadDenied.result.isError, true);
     assert.equal(uploadDenied.result.structuredContent.error, "forbidden");
 
-    const brief = await callTool(claude, 16, "a2a_hub_status", {});
+    const brief = await callTool(claude, 16, "a2a_inspect", { view: "overview" });
     assert.equal(brief.result.isError, false);
     const attention = brief.result.structuredContent.attention_items.find((it) => it.task_id === askedTask.id);
     assert.ok(attention, "待追问应出现在 attention_items");
     assert.equal(attention.from_node, "muse");
     assert.equal(attention.kind, "input-required");
 
-    const relayed = await callTool(claude, 17, "a2a_relay_task", {
-      task_id: museTask.id,
+    const relayed = await callTool(claude, 17, "a2a_dispatch_task", {
+      relay_from_task_id: museTask.id,
       to: "worker-b",
       instruction: "在 Muse 的结论上继续写一页",
     });
@@ -1185,24 +1084,22 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
   }
 });
 
-test("MCP Server: 未知角色（executor / assistant）tools/list 返回全部 25 个工具，且不误拒调用", async () => {
+test("MCP Server: 未知角色（executor / assistant / unknown）最小权限降级为 worker 6 工具，禁止越权调用 leader 工具", async () => {
   const { getMcpToolsForRole, MCP_TOOL_REGISTRY } = await import("../src/core/mcp/tools.mjs");
-  assert.equal(MCP_TOOL_REGISTRY.length, 25);
-  for (const role of ["executor", "assistant", "unknown", "ALL"]) {
+  assert.equal(MCP_TOOL_REGISTRY.length, 19);
+  for (const role of ["executor", "assistant", "unknown", ""]) {
     const tools = getMcpToolsForRole(role);
-    assert.equal(tools.length, 25, `角色 ${role} 应回退到全部工具`);
+    assert.equal(tools.length, 6, `未知角色 ${role} 应安全降级为 worker 6 个工具`);
     assert.ok(tools.some((t) => t.name === "a2a_poll_inbox"));
-    assert.ok(tools.some((t) => t.name === "a2a_inspect"));
-    assert.ok(tools.some((t) => t.name === "a2a_search_threads"));
-    assert.ok(tools.some((t) => t.name === "a2a_dispatch_task"));
-    assert.ok(tools.some((t) => t.name === "a2a_list_schedules"));
-    assert.ok(tools.some((t) => t.name === "a2a_create_schedule"));
-    assert.ok(tools.some((t) => t.name === "a2a_delete_schedule"));
-    assert.ok(tools.some((t) => t.name === "a2a_run_schedule_now"));
+    assert.equal(tools.some((t) => t.name === "a2a_inspect"), false);
+    assert.equal(tools.some((t) => t.name === "a2a_dispatch_task"), false);
+    assert.equal(tools.some((t) => t.name === "a2a_list_schedules"), false);
   }
-  assert.equal(getMcpToolsForRole("leader").length, 25);
-  assert.equal(getMcpToolsForRole("controller").length, 21);
-  assert.equal(getMcpToolsForRole("worker").length, 7);
+  assert.equal(getMcpToolsForRole("leader").length, 19);
+  assert.equal(getMcpToolsForRole("controller").length, 15);
+  assert.equal(getMcpToolsForRole("worker").length, 6);
+  assert.equal(getMcpToolsForRole("all").length, 19);
+  assert.equal(getMcpToolsForRole("ALL").length, 19);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-role-"));
   const rt = await startHubRuntime({
@@ -1214,23 +1111,32 @@ test("MCP Server: 未知角色（executor / assistant）tools/list 返回全部 
   try {
     const owner = new GatewayClient(rt.url, { token: "mcp_role_tok" });
     for (const role of ["executor", "assistant"]) {
-      const created = await owner.post("/api/v1/agents", {
+      await owner.post("/api/v1/agents", {
         id: role,
         name: role,
         role,
       });
-      const client = new GatewayClient(rt.url, { token: created.token });
+      const client = new GatewayClient(rt.url, { token: issueOAuthAgent(rt.store, { actorId: role }) });
       const listed = await client.post("/api/v1/mcp", {
         jsonrpc: "2.0",
         id: 1,
         method: "tools/list",
       });
       const names = (listed.result?.tools || []).map((t) => t.name);
-      assert.equal(names.length, 25, `${role} 的 tools/list 应返回全部 25 个工具`);
+      assert.equal(names.length, 6, `${role} 的 tools/list 应降级返回 6 个 worker 工具`);
       assert.ok(names.includes("a2a_poll_inbox"));
-      assert.ok(names.includes("a2a_inspect"));
-      assert.ok(names.includes("a2a_dispatch_task"));
-      assert.ok(names.includes("a2a_list_schedules"));
+      assert.equal(names.includes("a2a_inspect"), false);
+      assert.equal(names.includes("a2a_dispatch_task"), false);
+      assert.equal(names.includes("a2a_list_schedules"), false);
+
+      const denied = await client.post("/api/v1/mcp", {
+        jsonrpc: "2.0",
+        id: 20,
+        method: "tools/call",
+        params: { name: "a2a_inspect", arguments: { view: "overview" } },
+      });
+      assert.equal(denied.result?.isError, true);
+      assert.equal(denied.result?.structuredContent?.error, "leader_required");
 
       const poll = await client.post("/api/v1/mcp", {
         jsonrpc: "2.0",
@@ -1257,13 +1163,14 @@ test("MCP Server: Leader 端到端管理定时任务（4 标准工具原地升�
   });
   try {
     const owner = new GatewayClient(rt.url, { token: "mcp_sch_owner" });
-    const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
-    const alphaRes = await owner.post("/api/v1/agents", { id: "alpha", name: "Alpha", role: "worker", platform: "generic" });
-    const betaRes = await owner.post("/api/v1/agents", { id: "beta", name: "Beta", role: "worker", platform: "generic" });
+    await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
+    const alphaRes = await owner.post("/api/v1/agents", { id: "alpha", name: "Alpha", role: "worker", platform: "generic-http" });
+    await owner.post("/api/v1/agents", { id: "beta", name: "Beta", role: "worker", platform: "generic" });
     const devRes = await owner.post("/api/v1/devices", { id: "mac-a", name: "Mac A" });
 
-    const muse = new GatewayClient(rt.url, { token: museRes.token });
+    const muse = new GatewayClient(rt.url, { token: issueOAuthAgent(rt.store, { actorId: "muse" }) });
     const alpha = new GatewayClient(rt.url, { token: alphaRes.token });
+    const alphaMcp = new GatewayClient(rt.url, { token: issueOAuthAgent(rt.store, { actorId: "alpha" }) });
     const device = new GatewayClient(rt.url, { token: devRes.token });
 
     const callMcp = (cli, id, name, args = {}) =>
@@ -1274,17 +1181,19 @@ test("MCP Server: Leader 端到端管理定时任务（4 标准工具原地升�
         params: { name, arguments: args },
       });
 
-    // 1) Worker 与 Device tools/list 不含这 4 个工具，调用必 403
-    for (const [cli, expectedErr] of [[alpha, "leader_required"], [device, "forbidden"]]) {
-      const listRes = await cli.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
-      const names = listRes.result.tools.map((t) => t.name);
-      for (const toolName of ["a2a_list_schedules", "a2a_create_schedule", "a2a_delete_schedule", "a2a_run_schedule_now"]) {
-        assert.equal(names.includes(toolName), false);
-        const denied = await callMcp(cli, 2, toolName, { schedule_id: "x" });
-        assert.equal(denied.result.isError, true);
-        assert.equal(denied.result.structuredContent.error, expectedErr);
-      }
+    // 1) Worker tools/list 不含这 4 个工具且调用必 403；Device 访问 /api/v1/mcp 返回 401
+    const alphaListRes = await alphaMcp.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const alphaNames = alphaListRes.result.tools.map((t) => t.name);
+    for (const toolName of ["a2a_list_schedules", "a2a_create_schedule", "a2a_delete_schedule", "a2a_run_schedule_now"]) {
+      assert.equal(alphaNames.includes(toolName), false);
+      const denied = await callMcp(alphaMcp, 2, toolName, { schedule_id: "x" });
+      assert.equal(denied.result.isError, true);
+      assert.equal(denied.result.structuredContent.error, "leader_required");
     }
+    await assert.rejects(
+      () => device.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      (err) => err.status === 401
+    );
 
     // 2) Leader 被 ≥30 分钟护栏拦截
     const tooFast = await callMcp(muse, 10, "a2a_create_schedule", {
@@ -1320,7 +1229,7 @@ test("MCP Server: Leader 端到端管理定时任务（4 标准工具原地升�
         { name: "多方并行调研", agents: ["alpha", "beta"], instruction: "各自调研" },
         { name: "综合汇总", agents: ["muse"], instruction: "汇总输出" },
       ],
-      goal_text: "每日竞品研报",
+      input_text: "每日竞品研报",
     });
     assert.equal(pbCreated.result.isError, false, JSON.stringify(pbCreated.result?.structuredContent));
     assert.equal(pbCreated.result.structuredContent.schedule.steps_count, 2);
@@ -1423,16 +1332,16 @@ test("MCP Server: 常驻 Leader 开放收件箱 3 工具自接单与防越权，
     assert.equal(autoclawCreated.connect_mode, "mcp");
     assert.ok(autoclawCreated.mcp_onboarding);
 
-    const otherWorkerCreated = await owner.post("/api/v1/agents", {
+    await owner.post("/api/v1/agents", {
       id: "other-worker",
       platform: "generic",
       name: "Other Worker",
       role: "worker",
     });
-    const ctlCreated = await owner.post("/api/v1/admin/controllers", { name: "外部控制端" });
+    const ctlCreated = issueOAuthController(rt.store, { name: "外部控制端" });
 
-    const leaderClient = new GatewayClient(rt.url, { token: autoclawCreated.token });
-    const ctlClient = new GatewayClient(rt.url, { token: ctlCreated.token });
+    const leaderClient = new GatewayClient(rt.url, { token: issueOAuthAgent(rt.store, { actorId: "autoclaw-main" }) });
+    const ctlClient = new GatewayClient(rt.url, { token: ctlCreated.accessToken });
 
     const callMcp = (cli, id, name, args = {}) =>
       cli.post("/api/v1/mcp", {
@@ -1442,21 +1351,21 @@ test("MCP Server: 常驻 Leader 开放收件箱 3 工具自接单与防越权，
         params: { name, arguments: args },
       });
 
-    // 1) 常驻 Leader tools/list 可见全部 25 个工具（含收件箱 3 工具），且 a2a_poll_inbox 描述不再限定仅 Worker
+    // 1) 常驻 Leader tools/list 可见全部 19 个工具（含收件箱 3 工具），且 a2a_poll_inbox 描述不再限定仅 Worker
     const leaderList = await leaderClient.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
     const leaderTools = leaderList.result?.tools || [];
     const leaderNames = leaderTools.map((t) => t.name);
-    assert.equal(leaderNames.length, 25);
+    assert.equal(leaderNames.length, 19);
     assert.ok(leaderNames.includes("a2a_poll_inbox"));
     assert.ok(leaderNames.includes("a2a_claim_task"));
     assert.ok(leaderNames.includes("a2a_submit_receipt"));
     const pollToolDesc = leaderTools.find((t) => t.name === "a2a_poll_inbox")?.description || "";
     assert.equal(pollToolDesc.includes("Worker Agent"), false, "a2a_poll_inbox 描述不应限定为仅 Worker");
 
-    // 2) 控制端仍只有 21 个工具，调用 a2a_register / 收件箱 3 工具均返回 403 forbidden
+    // 2) 控制端仍只有 15 个工具，调用 a2a_register / 收件箱 3 工具均返回 403 forbidden
     const ctlList = await ctlClient.post("/api/v1/mcp", { jsonrpc: "2.0", id: 2, method: "tools/list" });
     const ctlNames = (ctlList.result?.tools || []).map((t) => t.name);
-    assert.equal(ctlNames.length, 21);
+    assert.equal(ctlNames.length, 15);
     for (const forbiddenTool of ["a2a_register", "a2a_poll_inbox", "a2a_claim_task", "a2a_submit_receipt"]) {
       assert.equal(ctlNames.includes(forbiddenTool), false);
       const denied = await callMcp(ctlClient, 3, forbiddenTool, { task_id: "tsk_fake", status: "completed", summary: "x" });

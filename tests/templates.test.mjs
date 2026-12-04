@@ -41,7 +41,7 @@ test("Template Library: 14 套单轨模板契约、7 套纯 MCP 与 7 套 HTTP/C
     );
 
     for (const tpl of DEFAULT_AGENT_TEMPLATES) {
-      assert.equal(tpl.connect_mode, tpl.preferred_connect, `${tpl.id} 的 connect_mode 与 preferred_connect 必须完全一致`);
+      assert.equal(tpl.preferred_connect, undefined, `${tpl.id} 不再保留 preferred_connect 镜像字段`);
       const resolvedMode = resolveTemplateConnectMode(tpl);
       assert.equal(resolvedMode, tpl.connect_mode);
 
@@ -76,13 +76,14 @@ test("Template Library: 14 套单轨模板契约、7 套纯 MCP 与 7 套 HTTP/C
         const mcp = buildAgentMcpOnboarding({
           hubUrl: "https://hub.example.test",
           agent,
-          token,
           template: tpl,
         });
         assert.equal(mcp.connect_mode, "mcp");
-        assert.equal(mcp.preferred_connect, "mcp");
+        assert.equal(mcp.preferred_connect, undefined);
         assert.equal(mcp.mcp_prompt, prompt);
-        assert.ok(mcp.http_json.includes(token), `${tpl.id} MCP HTTP 配置应携带 Token`);
+        assert.equal(mcp.mcp_url, "https://hub.example.test/api/v1/mcp");
+        assert.equal(mcp.http_json, undefined);
+        assert.equal(mcp.mcp_url_with_token, undefined);
       } else {
         assert.ok(prompt.includes("https://hub.example.test"), `${tpl.id} HTTP 提示词应包含 Hub URL`);
       }
@@ -187,11 +188,13 @@ test("Template Library: 14 套单轨模板契约、7 套纯 MCP 与 7 套 HTTP/C
     assert.ok(instinctPrompt.includes("a2a_register"));
     assert.ok(instinctPrompt.includes('a2a_poll_inbox({ "auto_claim": true })'));
     assert.equal(instinctPrompt.includes("tok_instinct"), false);
-    assert.equal(buildAgentMcpOnboarding({
+    const instinctOnboarding = buildAgentMcpOnboarding({
       hubUrl: "https://hub.example.test",
       agent: { id: "instinct", name: "Instinct", role: "worker", platform: "instinct" },
-      token: "tok_instinct",
-    }).auth_style, "oauth");
+    });
+    assert.equal(instinctOnboarding.connect_mode, "mcp");
+    assert.equal(instinctOnboarding.mcp_url, "https://hub.example.test/api/v1/mcp");
+    assert.equal(instinctOnboarding.auth_style, undefined);
 
     const todayPrompt = buildAgentOnboardingPrompt({
       hubUrl: "https://hub.example.test",
@@ -203,11 +206,13 @@ test("Template Library: 14 套单轨模板契约、7 套纯 MCP 与 7 套 HTTP/C
     assert.ok(todayPrompt.includes("a2a_register"));
     assert.ok(todayPrompt.includes('a2a_poll_inbox({ "auto_claim": true })'));
     assert.equal(todayPrompt.includes("tok_today"), false);
-    assert.equal(buildAgentMcpOnboarding({
+    const todayOnboarding = buildAgentMcpOnboarding({
       hubUrl: "https://hub.example.test",
       agent: { id: "today", name: "Today AI", role: "worker", platform: "today" },
-      token: "tok_today",
-    }).auth_style, "oauth");
+    });
+    assert.equal(todayOnboarding.connect_mode, "mcp");
+    assert.equal(todayOnboarding.mcp_url, "https://hub.example.test/api/v1/mcp");
+    assert.equal(todayOnboarding.auth_style, undefined);
 
     // AutoClaw 切为 Worker 时，开场白不得自称「常驻总管」
     const autoclawWorkerPrompt = buildAgentOnboardingPrompt({
@@ -352,24 +357,24 @@ test("Template Library: 老环境出厂快照 agent_templates.json 升级时自�
 
     const generic = loaded.find((t) => t.id === "generic");
     assert.equal(generic.connect_mode, "mcp");
-    assert.equal(generic.preferred_connect, "mcp");
+    assert.equal(generic.preferred_connect, undefined);
     assert.equal(generic.mcp_auth_style, builtinGeneric.mcp_auth_style);
     assert.equal(generic.hint, builtinGeneric.hint);
 
     const autoclaw = loaded.find((t) => t.id === "autoclaw");
     assert.equal(autoclaw.connect_mode, "mcp");
-    assert.equal(autoclaw.preferred_connect, "mcp");
-    assert.equal(autoclaw.mcp_auth_style, builtinAutoClaw.mcp_auth_style);
-    assert.equal(autoclaw.mcp_config_tab, builtinAutoClaw.mcp_config_tab);
+    assert.equal(autoclaw.preferred_connect, undefined);
+    assert.equal(autoclaw.mcp_auth_style, undefined);
+    assert.equal(autoclaw.mcp_config_tab, undefined);
 
     const grok = loaded.find((t) => t.id === "grok-bot");
     assert.equal(grok.connect_mode, "mcp");
-    assert.equal(grok.preferred_connect, "mcp");
+    assert.equal(grok.preferred_connect, undefined);
     assert.equal(grok.mcp_auth_style, builtinGrok.mcp_auth_style);
 
     const today = loaded.find((t) => t.id === "today");
     assert.equal(today.connect_mode, "mcp");
-    assert.equal(today.preferred_connect, "mcp");
+    assert.equal(today.preferred_connect, undefined);
     assert.equal(today.mcp_auth_style, "oauth");
     assert.ok(loaded.some((t) => t.id === "instinct" && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
 
@@ -385,12 +390,12 @@ test("Template Library: 老环境出厂快照 agent_templates.json 升级时自�
     assert.equal(doubao.intro, "用户显式定制 intro", "显式 custom: true 应保留用户自定义 intro");
     assert.equal(doubao.hint, "用户显式定制 hint");
     assert.equal(doubao.connect_mode, builtinDoubao.connect_mode);
-    assert.equal(doubao.preferred_connect, builtinDoubao.preferred_connect);
+    assert.equal(doubao.preferred_connect, undefined);
 
     const corp = loaded.find((t) => t.id === "my-corp-bot");
     assert.ok(corp && corp.name === "公司自建机器人");
     assert.equal(corp.connect_mode, "http");
-    assert.equal(corp.preferred_connect, "http");
+    assert.equal(corp.preferred_connect, undefined);
     assert.ok(loaded.some((t) => t.id === "generic-http"), "新增内置模板应自动补齐");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { buildHubBrief, HubHealthMonitor } from "../src/core/hub-health.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { ExternalNotifier } from "../src/core/notifier.mjs";
+import { hashToken } from "../src/store/db.mjs";
 
 test("HubHealth & Brief: /api/v1/status/brief、MCP a2a_hub_status、派单离线 warnings、名片 queue_depth 与过滤", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-health-"));
@@ -18,27 +20,46 @@ test("HubHealth & Brief: /api/v1/status/brief、MCP a2a_hub_status、派单离�
   });
 
   try {
+    const { generateToken, hashToken } = await import("../src/store/db.mjs");
     const owner = new GatewayClient(rt.url, { token: "health_owner_tok" });
     const leaderRes = await owner.post("/api/v1/agents", {
       id: "muse",
       name: "Muse",
       role: "leader",
+      platform: "muse",
       summary: "主调度",
     });
     const offlineW = await owner.post("/api/v1/agents", {
       id: "off-w",
       name: "Offline Worker",
       role: "worker",
+      platform: "generic-http",
     });
     const pausedW = await owner.post("/api/v1/agents", {
       id: "paused-w",
       name: "Paused Worker",
       role: "worker",
+      platform: "generic-http",
       enabled: false,
     });
     assert.ok(offlineW.token && pausedW.token);
 
+    const oaClient = rt.store.createOAuthClient({ clientName: "Health MCP", redirectUris: ["http://127.0.0.1:9999/cb"] });
+    const leaderOaTok = generateToken("ah_oa_");
+    const now = Date.now();
+    rt.store.createOAuthGrant({
+      clientId: oaClient.client_id,
+      clientName: "Health MCP",
+      actorId: "muse",
+      accessTokenHash: hashToken(leaderOaTok),
+      accessTokenExpiresAt: now + 3600_000,
+      refreshTokenHash: hashToken(generateToken("ah_or_")),
+      refreshTokenExpiresAt: now + 86400_000,
+      now,
+    });
+
     const leader = new GatewayClient(rt.url, { token: leaderRes.token });
+    const leaderMcp = new GatewayClient(rt.url, { token: leaderOaTok });
 
     // 1) 派单给离线节点：原子成功，同时附带离线 warnings
     const disp = await leader.post("/api/v1/tasks", {
@@ -65,11 +86,11 @@ test("HubHealth & Brief: /api/v1/status/brief、MCP a2a_hub_status、派单离�
     assert.equal(briefHttp.counts.submitted, 1);
     assert.equal(typeof briefHttp.summary, "string");
 
-    const briefMcp = await leader.post("/api/v1/mcp", {
+    const briefMcp = await leaderMcp.post("/api/v1/mcp", {
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
-      params: { name: "a2a_hub_status", arguments: {} },
+      params: { name: "a2a_inspect", arguments: { view: "overview" } },
     });
     assert.equal(briefMcp.result.isError, false);
     assert.equal(briefMcp.result.structuredContent.counts.submitted, 1);
@@ -187,9 +208,9 @@ test("HubHealthMonitor & buildHubBrief 边界回归: >300任务全量统计、ne
         id, context_id, parent_task_id, from_node, to_agent_id, title, input_text,
         params_json, attachments_json, model, state, priority, source, schedule_id,
         progress_json, receipt_json, error_message, retry_count, max_retries, timeout_sec,
-        claimed_by, claimed_at, lease_until, leader_notified,
+        claimed_by, claimed_at, lease_until,
         created_at, updated_at, completed_at, resolved_at, changed_seq
-      ) VALUES (?, ?, NULL, 'leader', 'normal-w', 'cron', 'ok', '{}', '[]', '', 'completed', 5, 'direct', NULL, '{}', '{"summary":"ok"}', NULL, 0, 0, 600, 'normal-w', ?, NULL, 0, ?, ?, ?, NULL, ?)
+      ) VALUES (?, ?, NULL, 'leader', 'normal-w', 'cron', 'ok', '{}', '[]', '', 'completed', 5, 'direct', NULL, '{}', '{"summary":"ok"}', NULL, 0, 0, 600, 'normal-w', ?, NULL, ?, ?, ?, NULL, ?)
     `);
     for (let i = 0; i < 305; i++) {
       const ts = baseNow + i;
@@ -262,6 +283,69 @@ test("HubHealthMonitor & buildHubBrief 边界回归: >300任务全量统计、ne
     await new Promise((r) => setTimeout(r, 30));
     assert.ok(warns.some((w) => w.includes("非法 AH_BARK_URL")), "非法 URL 应输出 warn");
     assert.ok(warns.some((w) => w.includes("全部通道失败")), "全部通道失败应输出 warn");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("OAuth 控制端隔离: 不进入 listAgents / /api/v1/state.agents / hub-health，绝不触发离线告警，设置页可查看与撤销", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-ctl-iso-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "ctl_iso_tok" },
+    withDeviceDaemon: false,
+  });
+  try {
+    const owner = new GatewayClient(rt.url, { token: "ctl_iso_tok" });
+    const baseNow = Date.now();
+    rt.store.createAgent({ id: "w-real", name: "Real Worker", role: "worker" });
+
+    const { controller } = rt.store.createController({ name: "Claude Desktop" });
+    const oaClient = rt.store.createOAuthClient({
+      clientName: "Claude Desktop",
+      redirectUris: ["http://127.0.0.1:41999/callback"],
+    });
+    const accessToken = `ah_oa_${crypto.randomBytes(24).toString("base64url")}`;
+    const refreshToken = `ah_or_${crypto.randomBytes(24).toString("base64url")}`;
+    rt.store.createOAuthGrant({
+      clientId: oaClient.client_id,
+      clientName: "Claude Desktop",
+      actorId: controller.id,
+      accessTokenHash: hashToken(accessToken),
+      accessTokenExpiresAt: baseNow + 3600_000,
+      refreshTokenHash: hashToken(refreshToken),
+      refreshTokenExpiresAt: baseNow + 30 * 86400_000,
+      now: baseNow,
+    });
+
+    // touchAgentSeen 对控制端必须空操作
+    rt.store.touchAgentSeen(controller.id, baseNow, 0);
+    assert.equal(rt.store.getAgent(controller.id)?.last_seen_at, null);
+
+    assert.equal(rt.store.listAgents().some((a) => a.id === controller.id), false);
+    const stateSnap = await owner.get("/api/v1/state");
+    assert.equal(stateSnap.agents.some((a) => a.id === controller.id), false);
+    assert.ok(stateSnap.controllers.some((c) => c.id === controller.id && c.revoked === false));
+
+    const brief = buildHubBrief({ store: rt.store, broker: rt.broker, now: baseNow });
+    assert.equal(brief.counts.agents_total, 1);
+
+    const mon = new HubHealthMonitor({
+      store: rt.store,
+      broker: rt.broker,
+      envResolver: () => ({ AH_ORPHAN_TASK_MIN: "0", AH_OFFLINE_ALERT_MIN: "15" }),
+    });
+    const evs = mon.tick(baseNow + 180 * 60_000);
+    assert.equal(evs.some((e) => e.agentId === controller.id), false, "控制端绝不触发离线告警");
+
+    const listed = await owner.get("/api/v1/admin/controllers");
+    assert.ok(listed.credentials.some((c) => c.id === controller.id && c.revoked === false));
+
+    const revoked = await owner.post(`/api/v1/admin/controllers/${encodeURIComponent(controller.id)}/revoke`, {});
+    assert.equal(revoked.controller.revoked, true);
+    assert.equal(rt.store.authenticateOAuthAccessToken(accessToken).ok, false);
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

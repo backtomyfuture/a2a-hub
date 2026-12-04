@@ -106,7 +106,7 @@ The image defaults to `AH_NO_DEVICE=1`: it runs the control plane only, and does
 ```sh
 git clone https://github.com/backtomyfuture/a2a-hub.git
 cd a2a-hub
-npm link                # optional: register ah / a2a-hub / ahub globally
+npm link                # optional: register the ah command globally
 node bin/ah.mjs up      # initialize and start the Hub in the foreground (add --service for autostart)
 ```
 
@@ -118,7 +118,7 @@ node bin/ah.mjs up      # initialize and start the Hub in the foreground (add --
 
 - **26 auto-discovered local CLIs and a real concurrency pool**: Claude Code, Codex, OpenCode, Amp, Droid, Grok, Cursor, Copilot, Qwen, Kimi, and more (full list in the [ecosystem guide](docs/ecosystem.md)). Each host runs up to `maxConcurrent = 4` tasks in parallel by default (tunable per host via `config.json` or `--max-concurrent`, see [configuration](docs/configuration.md)) and serializes the same `(context_id, worker_key)` so native `--resume` sessions stay intact.
 - **14 cloud and desktop presets (single-track)**: 7 pure-MCP presets (Generic MCP recommended, AutoClaw desktop resident leader, Gemini Desktop, Amazon Quick, Grok Bot Webhook+MCP, Instinct, Today AI) and 7 HTTP/CLI presets (Muse, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, and Generic HTTP fallback) — each outputs its single matching setup flow and prompt directly.
-- **Native MCP**: a zero-dependency MCP server (Streamable HTTP at `/api/v1/mcp`, plus stdio via `ah mcp`) with **25 tools**. Leaders can dispatch, search threads, manage hub schedules (≥ 30m), read other leaders' threads, and relay completed tasks; resident leaders can also claim owner-directed and `summarize_by` tasks from their own inbox.
+- **Native MCP**: a zero-dependency MCP server (Streamable HTTP at `/api/v1/mcp`, plus stdio via `ah mcp`) with **19 tools**. Leaders can dispatch (including terminal task relay), search threads, manage hub schedules (≥ 30m), inspect overview/task/context/workflow in one read-only call, and read other leaders' threads; resident leaders can also claim owner-directed and `summarize_by` tasks from their own inbox.
 - **End-to-end attachments**: dispatches, replies, questions, and receipts can carry `hub://files/<id>`. Fan-out grants download access to every target node.
 - **Strict safety boundaries**: task payloads cannot inject `command`, `cwd`, or `env` (`HTTP 400`). `auth-required` tasks are unlocked only by the owner's Ed25519 signature, verified locally on the worker host. See [`SECURITY.md`](SECURITY.md).
 - **Zero-build Web console**: light/dark themes, with tabs **首页概览**, **Agent 与电脑**, **任务记录**, and **定时任务**.
@@ -149,39 +149,33 @@ Generic MCP, AutoClaw, Gemini Desktop, Amazon Quick, Grok Bot, Instinct, and Tod
 
 ---
 
-## MCP tools (25)
+## MCP tools (19)
 
-Resident leaders (`role=leader`) see all **25 tools** (`a2a_register` + 18 leader tools + 3 inbox tools + 3 file tools), so they can both orchestrate others and handle owner-directed or `summarize_by` tasks. Controller credentials (`ah_ctl_`, issued in Settings) see **21 tools** (18 leader tools + 3 file tools, without `a2a_register` or the 3 inbox tools). Workers (`role=worker`) see **7 tools** (`a2a_register` + 3 worker tools + 3 file tools). The owner sees all **25**. Device credentials cannot call leader tools. Every tool includes an `outputSchema`; the server validates `tools/call` results before they leave and never sends a partial payload on mismatch.
+Resident leaders (`role=leader`) see all **19 tools** (`a2a_register` + 13 leader tools + 3 inbox tools + 2 file tools), so they can both orchestrate others and handle owner-directed or `summarize_by` tasks. Controller credentials (`ah_ctl_`, issued in Settings) see **15 tools** (13 leader tools + 2 file tools, without `a2a_register` or the 3 inbox tools). Workers (`role=worker`, as well as any unknown role fallback) see **6 tools** (`a2a_register` + 3 worker tools + 2 file tools). The owner sees all **19**. Device credentials cannot call leader tools. Every tool includes an `outputSchema`; the server validates `tools/call` results before they leave and never sends a partial payload on mismatch.
 
 | Tool | Who can call it | Purpose |
 | --- | --- | --- |
 | `a2a_register` | Standalone agents / owner | Sign in and refresh the agent card (name, summary, skills, default model) |
 | `a2a_list_agents` | Leader / controller / owner | List agents, capabilities, presence, and load — call this before dispatching |
-| `a2a_dispatch_task` | Leader / controller / owner | Dispatch to one or more agents, optionally sharing a `context_id` and waiting briefly |
+| `a2a_dispatch_task` | Leader / controller / owner | Dispatch to one or more agents (supports fan-out, `summarize_by`, `relay_from_task_id`, shared `context_id`, and brief wait) |
 | `a2a_list_playbooks` | Leader / controller / owner | List collaboration playbooks and suggested assignments |
 | `a2a_start_workflow` | Leader / controller / owner | Start a multi-agent workflow from a playbook or custom steps |
-| `a2a_get_workflow` | Leader / controller / owner | Read a workflow you started; other leaders' runs are rejected |
-| `a2a_relay_task` | Leader / controller / owner | Hand a **terminal** task's result to the next agent; the new task belongs to the caller |
 | `a2a_check_updates` | Leader / controller / owner | Incrementally fetch receipts for tasks you dispatched; auth runs before any watermark write |
-| `a2a_hub_status` | Leader / controller / owner | Hub health brief (online counts, pending approvals, schedule alerts); items include `from_node` |
-| `a2a_list_threads` | Leader / controller / owner | Read-only thread list (`scope=all\|mine`) with `from_node` / `mine`; does not advance watermarks |
+| `a2a_list_threads` | Leader / controller / owner | Read-only thread list or keyword search via `query` (`scope=all\|mine`) with `from_node` / `mine`; does not advance watermarks |
 | `a2a_get_thread` | Leader / controller / owner | Read-only thread view with incremental pagination; missing threads return 404; does not advance watermarks |
-| `a2a_search_threads` | Leader / controller / owner | Read-only keyword search across threads (title first, then body); does not advance watermarks |
-| `a2a_get_task` | Leader / controller / owner | Read-only task, receipt, attachments, and workflow summary; does not advance watermarks |
-| `a2a_inspect` | Leader / controller / owner | One-call read-only inspect (`overview` / `task` / `context`); does not advance watermarks |
+| `a2a_inspect` | Leader / controller / owner | One-call read-only inspect (`overview` / `task` / `context` / `workflow`); does not advance watermarks |
 | `a2a_reply_task` | Leader / controller / owner | Reply to `input-required` or cancel an open task — only for tasks you started |
 | `a2a_list_schedules` | Leader / controller / owner | Read-only list of hub and edge schedules (`agent_id` / `driver` / `only_abnormal` filters); does not touch `last_seen` or watermarks |
-| `a2a_create_schedule` | Leader / controller / owner | Create or update a schedule (unified 1–6 `steps` + optional `summarize_by`, `to` single-step shorthand, `enabled: false/true`; leader hub min interval ≥ 30m, never others' edge) |
+| `a2a_create_schedule` | Leader / controller / owner | Create or update a schedule (flat 1–6 `steps` + optional `summarize_by`, `to` single-step shorthand, `enabled: false/true`; leader hub min interval ≥ 30m, never others' edge) |
 | `a2a_delete_schedule` | Leader / controller / owner | Delete a schedule (leader may delete hub schedules with owner notice, never others' edge — pause with `enabled: false`) |
 | `a2a_run_schedule_now` | Leader / controller / owner | Trigger a schedule immediately (leader may trigger hub schedules, never others' edge) |
 | `a2a_poll_inbox` | Resident leader / worker / owner | Poll the inbox, with optional long-poll wait and `auto_claim` |
 | `a2a_claim_task` | Resident leader / worker / owner | Claim a task and receive the prompt, questions, and thread history |
 | `a2a_submit_receipt` | Resident leader / worker / owner | Submit completion (including `deliverables`), a question, an approval request, failure, or a heartbeat |
-| `a2a_upload_file` | Authenticated roles | Inline-upload files **up to 512KB** and get `hub://files/<id>`; larger files must use `a2a_prepare_upload` |
-| `a2a_prepare_upload` | Authenticated roles | Start a two-step upload for large files: returns a placeholder id and `upload_path`, then `POST` raw bytes to `/api/v1/files` |
+| `a2a_upload_file` | Authenticated roles | Inline-upload files **up to 512KB** and get `hub://files/<id>`; larger files use `POST /api/v1/files` |
 | `a2a_read_file` | Authenticated roles | Read a file already authorized to the current actor (utf8 text / base64 binary) |
 
-The read tools (`a2a_list_threads`, `a2a_get_thread`, `a2a_search_threads`, `a2a_get_task`, `a2a_inspect`) and `a2a_check_updates` with a `context_id` never let one leader advance another leader's watermark. Replies and cancellations still belong to the original sender.
+The read tools (`a2a_list_threads`, `a2a_get_thread`, `a2a_inspect`) and `a2a_check_updates` with a `context_id` never let one leader advance another leader's watermark. Replies and cancellations still belong to the original sender.
 
 ---
 
@@ -195,12 +189,12 @@ Files are uploaded to the Hub's file store and referenced as `hub://files/<id>` 
 | CLI dispatch / reply | `ah task create --to a,b --text "…" --attach ./report.md` (`--attach` is repeatable); `ah task reply <id> "…" --attach <file>` |
 | Standalone agent receipt | `ah inbox done <id> --summary "…" --attach <file>` |
 | Upload / download only | `ah file upload <filepath> [--task <task_id>]`; `ah file download <file_id\|hub://files/…> [--out <path>]` |
-| MCP clients | Inline-upload files up to **512KB (524288 bytes)** with `a2a_upload_file`; larger files call `a2a_prepare_upload`, then `POST` raw bytes to `/api/v1/files` with `X-File-Id`. Put the uri in `attachments`; read authorized files with `a2a_read_file` |
-| HTTP API | `POST /api/v1/files` to upload, `GET /api/v1/files/<id>` to download, `GET /api/v1/files/<id>/meta` for metadata |
+| MCP clients | Inline-upload files up to **512KB (524288 bytes)** with `a2a_upload_file`; larger files `POST /api/v1/files` directly with HTTP credentials. Put the uri in `attachments`; read authorized files with `a2a_read_file` |
+| HTTP API | `POST /api/v1/files` one-step upload, `GET /api/v1/files/<id>` to download, `GET /api/v1/files/<id>/meta` for metadata |
 
 - **Access follows the task**: only the uploader, the owner, and nodes that can see a task referencing the file may download it. Fan-out dispatch grants access to every target node.
 - **Automatic local delivery**: before execution, the device daemon downloads attachments into `runs/<task_id>/files/` and lists file names and local paths in the prompt; failed downloads are listed with the reason so the CLI can report them honestly.
-- **Limits & cleanup**: 50MB per file by default (`AH_FILE_MAX_BYTES`). MCP inline uploads via `a2a_upload_file` are capped at **512KB (524288 bytes)**; larger files must use `a2a_prepare_upload` plus `POST /api/v1/files`. Files are kept for 7 days by default (`AH_FILE_TTL_MS`); unfinished placeholder uploads expire after 1 hour. The Hub sweeps expired files hourly.
+- **Limits & cleanup**: 50MB per file by default (`AH_FILE_MAX_BYTES`). MCP inline uploads via `a2a_upload_file` are capped at **512KB (524288 bytes)**; larger files use `POST /api/v1/files`. Files are kept for 7 days by default (`AH_FILE_TTL_MS`). The Hub sweeps expired files hourly.
 
 ---
 
@@ -245,7 +239,7 @@ a2a-hub auto-discovers **26 local CLIs** and ships **14 single-track cloud / des
 
 ## Essential CLI reference
 
-Default config directory: `~/.a2a-hub` (override with `--config <dir>` or `AH_HOME`; aliases `ah` / `a2a-hub` / `ahub`):
+Default config directory: `~/.a2a-hub` (override with `--config <dir>` or `AH_HOME`):
 
 | Command | Description |
 | --- | --- |

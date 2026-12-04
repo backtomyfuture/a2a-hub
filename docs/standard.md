@@ -51,17 +51,15 @@
 - **Agent 管理与协作**：
   - `GET /api/v1/agents`（全网已激活能力目录，不含敏感密钥）
   - `POST /api/v1/agents`, `PATCH|DELETE /api/v1/agents/:id`, `POST /api/v1/agents/:id/rotate-token`, `GET /api/v1/agents/:id/onboarding`, `POST /api/v1/agents/:id/webhook-test` (`owner`)
-  - `POST /api/v1/agents/register`, `GET /api/v1/agents/:id/{check,poll,inbox}` (`agent` 仅限自身或 `owner`)
+  - `POST /api/v1/agents/register`, `GET /api/v1/agents/:id/{check,poll}` (`agent` 仅限自身或 `owner`)
   - `GET /api/v1/agents/:id/updates?since=<seq>&ack=<seq>&new=1&full=1&include_working=1`（`leader` 仅限自身或 `owner`；默认过滤纯 `submitted`/`working` 噪音并精简 `input_text` 与重复回执正文，保留单份回执、可重试回退及 `threads_summary`；传 `ack=<seq>` 先确认再拉取且不预推进本次新水位，实现至少投递一次；未传 `ack` 时为兼容存量客户端保持 `new=1`/`advance` 推进约定；`full=1` 返回全量任务）
 - **定时调度与状态报备（`schedules`）**：
-  - `GET /api/v1/schedules` (`owner`)
+  - `GET /api/v1/schedules`（支持可选 `?agent_id=` 过滤：机主 / Leader / 控制端可看全量或按 `agent_id` 过滤，Worker 只能看自身）
+  - `POST /api/v1/schedules`、`PUT|DELETE /api/v1/schedules/:sid`（通过 `agent_id` 或 `driver='edge'` 区分对象：未传或 `__hub__` 为中台定时，限 `owner` 或受 ≥ 30 分钟护栏约束的 `leader` / `controller`；传具体 `agent_id` 或 `driver='edge'` 为该 Agent 的 Edge 定时，限 `owner` 或该 `agent` / `controller` 本身，后者可省略 `agent_id` 自动绑定自身）
   - `POST /api/v1/schedules/:sid/runs`（`agent` / `controller` 自动绑定自身身份，或 `owner` 指定 `agent_id`；默认返回精简 JSON，传 `full=1` 返回完整详情）
-  - `GET /api/v1/agents/:id/schedules`（`agent` / `controller` 仅限自身或 `owner`）
-  - `POST /api/v1/agents/:id/schedules/:sid/runs`（`agent` / `controller` 仅限自身或 `owner`；默认返回精简 JSON，传 `full=1` 返回完整详情）
-  - `PUT|DELETE /api/v1/agents/:id/schedules/:sid`（`driver='hub'` 严格限 `owner`；`driver='edge'` 限 `owner` 或该 `agent` / `controller` 本身）
-  - `POST /api/v1/agents/:id/schedules/:sid/trigger`（严格限 `owner`，且仅对 `driver='hub'` 或 `triggerable=true` 的条目开放）
-  - `POST /api/v1/agents/:id/schedules/:sid/ack`（严格限 `owner`；`failing` 仅消红旧失败不动排期，`missed` 清除超时告警并顺延至下个周期窗口）
-  - MCP 映射（仅 Leader / 机主可见，Worker 不可见，权限与上列 REST 一致）：`a2a_list_schedules`、`a2a_create_schedule`（upsert，暂停走 `enabled: false`）、`a2a_delete_schedule`、`a2a_run_schedule_now`（仅机主，对应 `.../trigger`）
+  - `POST /api/v1/schedules/:sid/trigger`（支持 `agent_id`，未传按 Hub 处理；Hub 限 `owner` / `leader`，Edge 严格限 `owner` 且仅对 `triggerable=true` 开放）
+  - `POST /api/v1/schedules/:sid/ack`（支持 `agent_id`，未传按 Hub 处理；`failing` 仅消红旧失败不动排期，`missed` 清除超时告警并顺延至下个周期窗口）
+  - MCP 映射（仅 Leader / 机主可见，Worker 不可见，权限与上列 REST 一致）：`a2a_list_schedules`、`a2a_create_schedule`（upsert，暂停走 `enabled: false`）、`a2a_delete_schedule`、`a2a_run_schedule_now`（对应 `.../trigger`）
 - **任务、线程、审批与文件**：
   - `POST /api/v1/tasks`（支持单目标、`to: [...]` 并发扇出，或追加 `summarize_by` 启动并行+自动汇总协作，`owner`、`leader` 或 `controller`；后两者 `from_node` 锁定为自身 id）
   - `POST /api/v1/tasks/claim`（`controller` 不可认领工人任务）
@@ -75,7 +73,7 @@
   - `POST /api/v1/approvals/:taskId/decide`（**严格限 `owner`**，使用 Ed25519 私钥签名；注：曾触发过 `auth_request` 或策略为 `always` 的任务处于 `input-required` 时，非机主 `reply` 会作废旧审批并重开新 `request_id` 转回 `auth-required`，机主本人 `reply` 则直接恢复 `submitted`）
   - `GET /api/v1/threads`, `GET|DELETE /api/v1/threads/:contextId`（`DELETE` 严格限 `owner`，且仅允许删除不含活跃任务的线程）
   - `POST /api/v1/files`, `GET /api/v1/files/:id`, `GET /api/v1/files/:id/meta`
-  - MCP 附件：`a2a_upload_file` 仅用于 **512KB（524288 字节）** 以内的内联上传；更大文件先调用 `a2a_prepare_upload`（返回占位 id 与 `upload_path`），再以同一凭据 `POST /api/v1/files`（请求头 `X-File-Id`，或 JSON/`?file_id=`）写入原始字节。上传完成后该 id 成为正式 `hub://files/<id>`，授权规则仍按上传者与任务参与方放行。
+  - MCP 附件：`a2a_upload_file` 仅用于 **512KB（524288 字节）** 以内的内联上传；更大文件由具备 HTTP 凭据的客户端一步 `POST /api/v1/files` 直传（上限 50MB）。上传成功后返回 `hub://files/<id>`，授权规则仍按上传者与任务参与方放行。
   - MCP `tools/list` 中全部工具均带 `outputSchema`；`tools/call` 成功结果出门前按 schema 校验，失败返回 `schema_mismatch` 且不把残缺结果发给客户端。
 
 ## 4. 定时任务双模式规范（`hub` / `edge`）

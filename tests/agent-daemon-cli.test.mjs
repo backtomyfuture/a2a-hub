@@ -23,8 +23,8 @@ import { hasInstalledService, runFreshService, update } from "../src/cli/update.
 import { parseJoinHubUrl, resolveSkillsForHost, runDeviceJoin, runHubSetup } from "../src/cli/setup.mjs";
 import { AgentDaemon } from "../src/client/agent-daemon.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
-import { parseSimpleFlags } from "../src/client/inbox.mjs";
-import { loadConfigJson, loadWorkersJson } from "../src/core/config.mjs";
+import { parseSimpleFlags } from "../src/cli/flags.mjs";
+import { loadConfigJson, loadWorkersJson, resolveClientToken } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 
 test("CLI Wrapper & Flags: bin/ah.mjs --version、ah workers add/remove 与布尔参数不吞位置参数", () => {
@@ -41,6 +41,21 @@ test("CLI Wrapper & Flags: bin/ah.mjs --version、ah workers add/remove 与布�
 
   const multiAttach = parseSimpleFlags(["create", "--attach", "a.txt", "--attach", "b.txt"]);
   assert.deepEqual(multiAttach.attach, ["a.txt", "b.txt"]);
+
+  const allHelp = parseSimpleFlags(["--all", "help"]);
+  assert.equal(allHelp.all, true);
+  assert.deepEqual(allHelp._, ["help"]);
+
+  const resolveAll = parseSimpleFlags(["task", "resolve", "--all", "extra"]);
+  assert.equal(resolveAll.all, true);
+  assert.deepEqual(resolveAll._, ["task", "resolve", "extra"]);
+
+  const deadFlag = parseSimpleFlags(["--foreground", "val"]);
+  assert.equal(deadFlag.foreground, "val", "已删除死标志 foreground，不应再当作布尔参数吞掉后续参数");
+
+  // 验证 package.json / 安装脚本已收敛只保留 ah，不再创建冗余别名
+  const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8"));
+  assert.deepEqual(Object.keys(pkg.bin || {}), ["ah"]);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-workers-cli-"));
   try {
@@ -495,6 +510,91 @@ test("Update Self-Bootstrap & Stopped-Service Recovery", async () => {
     );
     assert.equal(rcCheck, 0);
     assert.equal(checkSvcCalls, 0, "--check 必须保持只读");
+
+    // 6. 无 .git 的 tarball 安装支持 --check 与下载替换升级，且绝不改动用户 configDir
+    const tarAppDir = path.join(tmpRoot, "tar-app");
+    const tarCfgDir = path.join(tmpRoot, "tar-cfg");
+    fs.mkdirSync(path.join(tarAppDir, "bin"), { recursive: true });
+    fs.mkdirSync(tarCfgDir, { recursive: true });
+    fs.writeFileSync(path.join(tarAppDir, "package.json"), JSON.stringify({ name: "a2a-hub", version: "2.0.0", dependencies: {} }));
+    fs.writeFileSync(path.join(tarAppDir, "bin", "ah.mjs"), "#!/usr/bin/env node\n// v2.0.0\n", "utf8");
+    fs.writeFileSync(path.join(tarAppDir, ".ah-tarball-install"), "tarball\n", "utf8");
+    fs.writeFileSync(path.join(tarCfgDir, "config.json"), JSON.stringify({ mode: "device", deviceId: "tar-box" }));
+
+    const rcTarCheck = await update(
+      tarAppDir,
+      { check: true, skipSkill: true, configDir: tarCfgDir },
+      {
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ version: "2.0.9" }),
+        }),
+      }
+    );
+    assert.equal(rcTarCheck, 0);
+
+    // 下载失败时保留旧安装目录并报错退出
+    const rcTarFail = await update(
+      tarAppDir,
+      { skipSkill: true, configDir: tarCfgDir },
+      {
+        downloadTarballFn: async () => {
+          throw new Error("network down");
+        },
+      }
+    );
+    assert.equal(rcTarFail, 1);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(tarAppDir, "package.json"), "utf8")).version, "2.0.0");
+
+    let tarPostPullInfo = null;
+    const rcTarUpdate = await update(
+      tarAppDir,
+      { skipSkill: true, configDir: tarCfgDir },
+      {
+        downloadTarballFn: async ({ destFile }) => {
+          fs.writeFileSync(destFile, "fake-tar-bytes", "utf8");
+        },
+        extractTarballFn: async ({ destDir }) => {
+          const root = path.join(destDir, "a2a-hub-main");
+          fs.mkdirSync(path.join(root, "bin"), { recursive: true });
+          fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "a2a-hub", version: "2.0.9", dependencies: {} }));
+          fs.writeFileSync(path.join(root, "bin", "ah.mjs"), "#!/usr/bin/env node\n// v2.0.9\n", "utf8");
+        },
+        reexecPostPullFn: async (info) => {
+          tarPostPullInfo = info;
+          return 0;
+        },
+      }
+    );
+    assert.equal(rcTarUpdate, 0);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(tarAppDir, "package.json"), "utf8")).version, "2.0.9");
+    assert.equal(fs.existsSync(path.join(tarAppDir, ".ah-tarball-install")), true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(tarCfgDir, "config.json"), "utf8")).deviceId, "tar-box");
+    assert.equal(tarPostPullInfo.fromVersion, "2.0.0");
+    assert.equal(tarPostPullInfo.env.__AH_UPDATE_POST_PULL, "1");
+
+    // 既无 .git 又非 tarball 安装的陌生目录仍拒绝更新
+    const strangerDir = path.join(tmpRoot, "stranger");
+    fs.mkdirSync(strangerDir, { recursive: true });
+    assert.equal(await update(strangerDir, { skipSkill: true }), 1);
+
+    // 7. resolveClientToken 统一优先级验证
+    const tokDir = path.join(tmpRoot, "tok-cfg");
+    fs.mkdirSync(tokDir, { recursive: true });
+    const tokFile = path.join(tokDir, "agent.token");
+    fs.writeFileSync(tokFile, "from_file_tok\n", "utf8");
+    fs.writeFileSync(
+      path.join(tokDir, "config.json"),
+      JSON.stringify({ tokenFile: tokFile, deviceToken: "dev_tok", agentToken: "ag_tok", apiToken: "api_tok" })
+    );
+    fs.writeFileSync(path.join(tokDir, "app.env"), "AH_API_TOKEN=app_env_tok\n");
+    assert.equal(resolveClientToken(tokDir, { explicitToken: "explicit_tok", env: { AH_API_TOKEN: "env_tok" } }), "explicit_tok");
+    assert.equal(resolveClientToken(tokDir, { env: { AH_API_TOKEN: "env_tok" } }), "env_tok");
+    assert.equal(resolveClientToken(tokDir, { env: {}, prefer: "owner" }), "app_env_tok");
+    assert.equal(resolveClientToken(tokDir, { env: {}, prefer: "agent" }), "from_file_tok");
+    fs.unlinkSync(path.join(tokDir, "app.env"));
+    assert.equal(resolveClientToken(tokDir, { env: {}, prefer: "device" }), "dev_tok");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -515,6 +615,7 @@ test("AgentDaemon: 独立长连接 Agent 认领并执行完成闭环", async () 
     const created = await owner.post("/api/v1/agents", {
       id: "headless-worker",
       name: "Headless Worker",
+      platform: "generic-http",
       summary: "容器常驻执行器",
     });
 

@@ -1,10 +1,33 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
+import { hashToken } from "../src/store/db.mjs";
+
+function issueTestOAuthToken(store, { actorId, clientName = "Inspect Test Client" } = {}) {
+  const client = store.createOAuthClient({
+    clientName,
+    redirectUris: ["http://127.0.0.1:41999/callback"],
+  });
+  const now = Date.now();
+  const accessToken = `ah_oa_${crypto.randomBytes(24).toString("base64url")}`;
+  const refreshToken = `ah_or_${crypto.randomBytes(24).toString("base64url")}`;
+  store.createOAuthGrant({
+    clientId: client.client_id,
+    clientName,
+    actorId,
+    accessTokenHash: hashToken(accessToken),
+    accessTokenExpiresAt: now + 3600_000,
+    refreshTokenHash: hashToken(refreshToken),
+    refreshTokenExpiresAt: now + 30 * 86400_000,
+    now,
+  });
+  return accessToken;
+}
 
 function callTool(client, id, name, arguments_) {
   return client.post("/api/v1/mcp", {
@@ -30,21 +53,44 @@ test("MCP a2a_inspect: overview/task/context 聚合、跨 Leader 脱敏、权限
 
   try {
     const owner = new GatewayClient(rt.url, { token: "inspect_owner_tok" });
-    const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader" });
-    const claudeRes = await owner.post("/api/v1/agents", { id: "claude-code", name: "Claude Code", role: "leader" });
-    const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker" });
+    const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "generic-http" });
+    const claudeRes = await owner.post("/api/v1/agents", { id: "claude-code", name: "Claude Code", role: "leader", platform: "generic-http" });
+    const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker", platform: "generic-http" });
     const devRes = await owner.post("/api/v1/devices", { id: "mac-inspect", name: "Mac" });
-    const muse = new GatewayClient(rt.url, { token: museRes.token });
-    const claude = new GatewayClient(rt.url, { token: claudeRes.token });
+    const museRest = new GatewayClient(rt.url, { token: museRes.token });
     const worker = new GatewayClient(rt.url, { token: workerRes.token });
+    const muse = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "muse" }) });
+    const claude = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "claude-code" }) });
+    const workerMcp = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "worker-a" }) });
     const device = new GatewayClient(rt.url, { token: devRes.token });
+
+    // 非 OAuth 凭据访问 /api/v1/mcp 一律 401 + WWW-Authenticate
+    for (const [label, tok] of [
+      ["owner", "inspect_owner_tok"],
+      ["ah_ag_", museRes.token],
+      ["ah_dev_", devRes.token],
+    ]) {
+      const denyRes = await fetch(`${rt.url}/api/v1/mcp`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      assert.equal(denyRes.status, 401, `${label} 访问 /api/v1/mcp 必须返回 401`);
+      assert.ok(String(denyRes.headers.get("www-authenticate") || "").includes("resource_metadata="));
+    }
+    const queryDenyRes = await fetch(`${rt.url}/api/v1/mcp?token=${encodeURIComponent(muse.token)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    assert.equal(queryDenyRes.status, 401, "?token= 访问 /api/v1/mcp 必须返回 401");
 
     const museTools = await muse.post("/api/v1/mcp", { jsonrpc: "2.0", id: 2, method: "tools/list" });
     assert.ok(museTools.result.tools.some((t) => t.name === "a2a_inspect"));
-    const workerTools = await worker.post("/api/v1/mcp", { jsonrpc: "2.0", id: 3, method: "tools/list" });
+    const workerTools = await workerMcp.post("/api/v1/mcp", { jsonrpc: "2.0", id: 3, method: "tools/list" });
     assert.equal(workerTools.result.tools.some((t) => t.name === "a2a_inspect"), false, "执行员工具列表不得出现 a2a_inspect");
 
-    const ownDisp = await muse.dispatchTask({
+    const ownDisp = await museRest.dispatchTask({
       to: "worker-a",
       title: "Muse 的调研",
       input_text: "先整理要点",
@@ -53,7 +99,7 @@ test("MCP a2a_inspect: overview/task/context 聚合、跨 Leader 脱敏、权限
     await worker.claimTask(museTask.id);
     await worker.complete(museTask.id, { summary: "调研完成", text: "结论已写好" });
 
-    const authDisp = await muse.dispatchTask({
+    const authDisp = await museRest.dispatchTask({
       to: "worker-a",
       title: "需要审批的操作",
       input_text: "准备执行高危命令",
@@ -62,7 +108,7 @@ test("MCP a2a_inspect: overview/task/context 聚合、跨 Leader 脱敏、权限
     await worker.claimTask(authTask.id);
     await worker.requestAuth(authTask.id, { reason: "要删除过期缓存", commandPreview: "rm -rf /tmp/cache" });
 
-    const childDisp = await muse.dispatchTask({
+    const childDisp = await museRest.dispatchTask({
       to: "worker-a",
       title: "子任务跟进",
       input_text: "在原调研基础上补一节",
@@ -71,7 +117,7 @@ test("MCP a2a_inspect: overview/task/context 聚合、跨 Leader 脱敏、权限
     });
     const childTask = childDisp.tasks[0];
 
-    const summed = await muse.dispatchTask({
+    const summed = await museRest.dispatchTask({
       to: ["worker-a", "claude-code"],
       title: "Muse 的协作流",
       input_text: "两路一起做",
@@ -159,16 +205,17 @@ test("MCP a2a_inspect: overview/task/context 聚合、跨 Leader 脱敏、权限
     assert.equal(rt.store.getWatermark("muse"), wmMuseBefore, "其他总管的 inspect 不得改写 Muse 水位");
     assert.equal(rt.store.getWatermark("claude-code"), wmClaudeBefore, "inspect 不得推进 Claude 自己的水位");
 
-    const workerDenied = await callTool(worker, 30, "a2a_inspect", { view: "overview" });
+    const workerDenied = await callTool(workerMcp, 30, "a2a_inspect", { view: "overview" });
     assert.equal(workerDenied.result.isError, true);
     assert.equal(content(workerDenied).error, "leader_required");
 
-    const workerTaskDenied = await callTool(worker, 31, "a2a_inspect", { view: "task", task_id: museTask.id });
+    const workerTaskDenied = await callTool(workerMcp, 31, "a2a_inspect", { view: "task", task_id: museTask.id });
     assert.equal(content(workerTaskDenied).error, "leader_required");
 
-    const deviceDenied = await callTool(device, 32, "a2a_inspect", { view: "context", context_id: museTask.context_id });
-    assert.equal(deviceDenied.result.isError, true);
-    assert.equal(content(deviceDenied).error, "forbidden");
+    await assert.rejects(
+      () => callTool(device, 32, "a2a_inspect", { view: "context", context_id: museTask.context_id }),
+      (err) => err?.status === 401
+    );
 
     const badView = await callTool(muse, 40, "a2a_inspect", { view: "secret" });
     assert.equal(badView.result.isError, true);
@@ -202,15 +249,16 @@ test("MCP a2a_inspect: pending_approvals 不受 50 条活跃上限截断，跨 L
 
   try {
     const owner = new GatewayClient(rt.url, { token: "inspect_owner_tok2" });
-    const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader" });
-    const claudeRes = await owner.post("/api/v1/agents", { id: "claude-code", name: "Claude Code", role: "leader" });
-    const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker" });
-    await owner.post("/api/v1/agents", { id: "worker-b", name: "Worker B", role: "worker" });
-    const muse = new GatewayClient(rt.url, { token: museRes.token });
-    const claude = new GatewayClient(rt.url, { token: claudeRes.token });
+    const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "generic-http" });
+    const claudeRes = await owner.post("/api/v1/agents", { id: "claude-code", name: "Claude Code", role: "leader", platform: "generic-http" });
+    const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker", platform: "generic-http" });
+    await owner.post("/api/v1/agents", { id: "worker-b", name: "Worker B", role: "worker", platform: "generic-http" });
+    const museRest = new GatewayClient(rt.url, { token: museRes.token });
+    const muse = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "muse" }) });
+    const claude = new GatewayClient(rt.url, { token: issueTestOAuthToken(rt.store, { actorId: "claude-code" }) });
     const worker = new GatewayClient(rt.url, { token: workerRes.token });
 
-    const authDisp = await muse.dispatchTask({
+    const authDisp = await museRest.dispatchTask({
       to: "worker-a",
       title: "较早的待审批",
       input_text: "SECRET_APPROVAL_GOAL",
@@ -220,7 +268,7 @@ test("MCP a2a_inspect: pending_approvals 不受 50 条活跃上限截断，跨 L
     await worker.requestAuth(earlyAuth.id, { reason: "需要机主确认", commandPreview: "rm -rf /tmp/cache" });
 
     for (let i = 0; i < 50; i++) {
-      await muse.dispatchTask({
+      await museRest.dispatchTask({
         to: "worker-a",
         title: `填充活跃任务 ${i}`,
         input_text: "占位",
@@ -243,7 +291,7 @@ test("MCP a2a_inspect: pending_approvals 不受 50 条活跃上限截断，跨 L
     const file = (await up.json()).file;
     assert.ok(file?.id);
 
-    const summed = await muse.dispatchTask({
+    const summed = await museRest.dispatchTask({
       to: ["worker-a", "worker-b"],
       title: "带附件的协作流",
       input_text: "SECRET_WORKFLOW_GOAL",
@@ -275,6 +323,32 @@ test("MCP a2a_inspect: pending_approvals 不受 50 条活跃上限截断，跨 L
       headers: { Authorization: `Bearer ${claudeRes.token}` },
     });
     assert.equal(dl.status, 403, "未参与任务的 Leader 下载附件仍应 403");
+
+    // 6) view="workflow" 支持 id / run_id / context_id 定位发起方自己的协作流，并拒绝非发起 Leader 403
+    const ownRunId = wfTask.run_id || summed.workflow_run?.id;
+    const ownContextId = summed.workflow_run?.context_id || wfTask.context_id;
+    const byId = await callTool(muse, 60, "a2a_inspect", { view: "workflow", id: ownRunId });
+    assert.equal(byId.result.isError, false);
+    assert.equal(content(byId).view, "workflow");
+    assert.equal(content(byId).workflow_run.id, ownRunId);
+    assert.ok(Array.isArray(content(byId).tasks) && content(byId).tasks.length >= 1);
+
+    const byCtx = await callTool(muse, 61, "a2a_inspect", { view: "workflow", context_id: ownContextId });
+    assert.equal(byCtx.result.isError, false);
+    assert.equal(content(byCtx).view, "workflow");
+    assert.equal(content(byCtx).workflow_run.id, ownRunId);
+
+    const crossWf = await callTool(claude, 62, "a2a_inspect", { view: "workflow", id: ownRunId });
+    assert.equal(crossWf.result.isError, true);
+    assert.equal(content(crossWf).error, "forbidden");
+
+    const missingWfParam = await callTool(muse, 63, "a2a_inspect", { view: "workflow" });
+    assert.equal(missingWfParam.result.isError, true);
+    assert.equal(content(missingWfParam).error, "missing_id");
+
+    const unknownWf = await callTool(muse, 64, "a2a_inspect", { view: "workflow", id: "wfr_missing" });
+    assert.equal(unknownWf.result.isError, true);
+    assert.equal(content(unknownWf).error, "not_found");
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

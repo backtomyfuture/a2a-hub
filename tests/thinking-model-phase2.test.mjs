@@ -285,6 +285,7 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
     const createdAg = await owner.post("/api/v1/agents", {
       id: "cloud-ag",
       name: "Cloud Agent",
+      platform: "generic-http",
       models: ["gpt-5.3", "o3"],
       default_model: "gpt-5.3",
       default_thinking: "HIGH",
@@ -406,7 +407,7 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
   }
 });
 
-test("Phase 2 MCP: a2a_list_agents / a2a_register / a2a_dispatch_task / a2a_relay_task / a2a_start_workflow", async () => {
+test("Phase 2 MCP: a2a_list_agents / a2a_register / a2a_dispatch_task(含 relay_from_task_id) / a2a_start_workflow", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-p2-mcp-"));
   const rt = await startHubRuntime({
     configDir: dir,
@@ -416,19 +417,37 @@ test("Phase 2 MCP: a2a_list_agents / a2a_register / a2a_dispatch_task / a2a_rela
   });
 
   try {
+    const { generateToken, hashToken } = await import("../src/store/db.mjs");
     const owner = new GatewayClient(rt.url, { token: "p2_mcp_owner" });
-    const leaderRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader" });
+    await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader" });
     const workerRes = await owner.post("/api/v1/agents", {
       id: "coder",
       name: "Coder",
       role: "worker",
+      platform: "generic-http",
       detected_model: "claude-sonnet-4-6",
       default_thinking: "low",
       thinking_levels: ["low", "medium", "high"],
     });
 
-    const leaderMcp = new GatewayClient(rt.url, { token: leaderRes.token });
-    const workerMcp = new GatewayClient(rt.url, { token: workerRes.token });
+    const mintOa = (actorId) => {
+      const c = rt.store.createOAuthClient({ clientName: `P2-${actorId}`, redirectUris: ["http://127.0.0.1:9999/cb"] });
+      const tok = generateToken("ah_oa_");
+      const now = Date.now();
+      rt.store.createOAuthGrant({
+        clientId: c.client_id,
+        clientName: `P2-${actorId}`,
+        actorId,
+        accessTokenHash: hashToken(tok),
+        accessTokenExpiresAt: now + 3600_000,
+        refreshTokenHash: hashToken(generateToken("ah_or_")),
+        refreshTokenExpiresAt: now + 86400_000,
+        now,
+      });
+      return tok;
+    };
+    const leaderMcp = new GatewayClient(rt.url, { token: mintOa("muse") });
+    const workerMcp = new GatewayClient(rt.url, { token: mintOa("coder") });
     const workerClient = new GatewayClient(rt.url, { token: workerRes.token });
 
     // 1) a2a_register 支持 models / default_thinking / thinking_levels 及非法值报错
@@ -474,12 +493,12 @@ test("Phase 2 MCP: a2a_list_agents / a2a_register / a2a_dispatch_task / a2a_rela
     assert.equal(dispBad.result.isError, true);
     assert.equal(dispBad.result.structuredContent.error, "invalid_thinking_level");
 
-    // 4) a2a_relay_task & a2a_start_workflow 透传 thinking_level
+    // 4) a2a_dispatch_task(relay_from_task_id) & a2a_start_workflow 透传 thinking_level
     await workerClient.claimTask(tid);
     await workerClient.complete(tid, { summary: "ok", text: "ok" });
 
-    const relayRes = await callMcp(leaderMcp, 6, "a2a_relay_task", {
-      task_id: tid,
+    const relayRes = await callMcp(leaderMcp, 6, "a2a_dispatch_task", {
+      relay_from_task_id: tid,
       to: "coder",
       instruction: "deep dive",
       thinking_level: "max",
@@ -539,7 +558,6 @@ test("Phase 2 DeviceDaemon / AgentDaemon / task-runner: 老配置兜底同步、
       deviceId: "legacy-box",
       hubUrl: rt.url,
       token: devReg.token,
-      hubPublicKey: rt.publicKey,
       pollTimeoutSec: 1,
       runner: async (cmd) => {
         executedCmds.push(cmd);
@@ -591,6 +609,7 @@ test("Phase 2 DeviceDaemon / AgentDaemon / task-runner: 老配置兜底同步、
       kind: "independent",
       name: "Codex Ind",
       platform: "codex",
+      connect_mode: "http",
     });
     const indCmds = [];
     const agDaemon = new AgentDaemon({
@@ -692,7 +711,7 @@ console.log("ok");
 
     // 3) ah task create --thinking & ah task relay --thinking
     const owner = new GatewayClient(rt.url, { token: "p2_cli_owner" });
-    const ag = await owner.post("/api/v1/agents", { id: "cli-ag", name: "CLI Agent" });
+    const ag = await owner.post("/api/v1/agents", { id: "cli-ag", name: "CLI Agent", platform: "generic-http" });
     const agClient = new GatewayClient(rt.url, { token: ag.token });
 
     const { stdout: createOut } = await execFileAsync(process.execPath, [

@@ -4,7 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { loadOrCreateHubKey } from "../src/core/approval-sign.mjs";
+import { loadOrCreateServerSecret } from "../src/core/server-secret.mjs";
 import { LongPollBroker } from "../src/core/broker.mjs";
 import { TaskService } from "../src/core/task-service.mjs";
 import { startHubHttpServer } from "../src/server/http-server.mjs";
@@ -16,8 +16,8 @@ async function startTestServer(ownerToken = "owner_secret_token") {
   const store = new HubStore(path.join(dir, "hub.db"));
   const fileStore = new FileStore(store, dir);
   const broker = new LongPollBroker(store);
-  const { privateKey, publicKey } = loadOrCreateHubKey(dir);
-  const taskService = new TaskService(store, { approvalPrivateKey: privateKey });
+  const serverSecret = loadOrCreateServerSecret(dir);
+  const taskService = new TaskService(store);
   store.setChangeHook((ev) => broker.publish(ev));
 
   const { server, issueLoopbackLoginCode } = startHubHttpServer({
@@ -26,8 +26,7 @@ async function startTestServer(ownerToken = "owner_secret_token") {
     taskService,
     broker,
     fileStore,
-    approvalPublicKey: publicKey,
-    approvalPrivateKey: privateKey,
+    serverSecret,
     ownerToken,
   });
 
@@ -51,7 +50,7 @@ async function startTestServer(ownerToken = "owner_secret_token") {
   };
 }
 
-test("Auth: /?token= 兑换 HttpOnly Cookie 并剥离 URL 参数，非授权请求返回 401", async () => {
+test("Auth: /api/v1/auth/login 兑换 HttpOnly Cookie，/?token= 不再种 Cookie，非授权请求返回 401", async () => {
   const srv = await startTestServer("my_secret_123");
   try {
     const health = await fetch(`${srv.baseUrl}/api/v1/health`);
@@ -60,10 +59,18 @@ test("Auth: /?token= 兑换 HttpOnly Cookie 并剥离 URL 参数，非授权请�
     const unauth = await fetch(`${srv.baseUrl}/api/v1/state`);
     assert.equal(unauth.status, 401);
 
-    const exchange = await fetch(`${srv.baseUrl}/?token=my_secret_123`, { redirect: "manual" });
-    assert.equal(exchange.status, 302);
-    assert.equal(exchange.headers.get("location"), "/");
-    const cookie = exchange.headers.get("set-cookie");
+    // Wave 1: GET /?token= 已废弃，不得兑换会话 Cookie
+    const legacyTokenUrl = await fetch(`${srv.baseUrl}/?token=my_secret_123`, { redirect: "manual" });
+    assert.equal(legacyTokenUrl.status, 200);
+    assert.equal(legacyTokenUrl.headers.get("set-cookie"), null);
+
+    const loginRes = await fetch(`${srv.baseUrl}/api/v1/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: "my_secret_123" }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = loginRes.headers.get("set-cookie");
     assert.ok(cookie.includes("HttpOnly"));
     assert.ok(cookie.includes("SameSite=Lax"));
 
@@ -165,7 +172,8 @@ test("File Auth Matrix: 扇出多节点自动授权下载、回执与回复附�
     });
     assert.equal(upRes.status, 201);
     const probeFile = (await upRes.json()).file;
-    assert.equal(probeFile.task_id, null);
+    assert.equal(probeFile.task_id, undefined);
+    assert.deepEqual(srv.store.listFileLinkedTasks(probeFile.id), []);
 
     // 越权窃取防护：第三方 Leader 不能在派单中引用别人的文件 ID
     const stealResp = await fetch(`${srv.baseUrl}/api/v1/tasks`, {
@@ -403,9 +411,10 @@ test("Auth: 本机一次性登录码仅回环可兑换一次，过期与非回�
     assert.equal(loopbackHost.location, "/");
     assert.ok(hasLiveSessionCookie(loopbackHost.setCookie), "本机 Host 兑换应种会话 Cookie");
 
-    // 既有 ?token= 兑换路径保持兼容，远程鉴权强度不降级
+    // 废弃 ?token= 后，URL 直传口令不再种 Cookie
     const legacy = await fetch(`${srv.baseUrl}/?token=owner_login_tok`, { redirect: "manual" });
-    assert.equal(legacy.status, 302);
+    assert.equal(legacy.status, 200);
+    assert.equal(legacy.headers.get("set-cookie"), null);
   } finally {
     await srv.close();
   }

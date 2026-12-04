@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,7 +22,34 @@ import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { ExternalNotifier } from "../src/core/notifier.mjs";
 import { ScheduleService } from "../src/core/schedules.mjs";
 import { TaskService, normalizeFlowAction } from "../src/core/task-service.mjs";
-import { HubStore } from "../src/store/db.mjs";
+import { HubStore, hashToken } from "../src/store/db.mjs";
+
+function issueTestOAuthToken(store, { actorId, clientName = "Schedules Test Client" } = {}) {
+  const client = store.createOAuthClient({
+    clientName,
+    redirectUris: ["http://127.0.0.1:41999/callback"],
+  });
+  const now = Date.now();
+  const accessToken = `ah_oa_${crypto.randomBytes(24).toString("base64url")}`;
+  const refreshToken = `ah_or_${crypto.randomBytes(24).toString("base64url")}`;
+  store.createOAuthGrant({
+    clientId: client.client_id,
+    clientName,
+    actorId,
+    accessTokenHash: hashToken(accessToken),
+    accessTokenExpiresAt: now + 3600_000,
+    refreshTokenHash: hashToken(refreshToken),
+    refreshTokenExpiresAt: now + 30 * 86400_000,
+    now,
+  });
+  return accessToken;
+}
+
+function issueTestOAuthController(store, { name = "外部控制端" } = {}) {
+  const { controller } = store.createController({ name });
+  const accessToken = issueTestOAuthToken(store, { actorId: controller.id, clientName: name });
+  return { controller, accessToken };
+}
 
 // 守护红线：5 段 Cron、宏、闰年 2/29 与 23 小时夏令时拨快日计算精确；
 // 默认时区固定为 Asia/Shanghai（仅认 AH_TIMEZONE，不受容器 TZ=UTC 宿主环境影响，防 8 小时偏移）。
@@ -156,6 +184,7 @@ test("store migration: 去掉 schedules 对 agents 的外键时包事务并保�
       );
       INSERT INTO schedules (id, agent_id, name, interval_min, summary, created_at, updated_at)
       VALUES ('fk-job', 'grok-bot', '带外键的旧条目', 60, '留着', 1700000000000, 1700000000000);
+      DELETE FROM meta WHERE key = 'schema_version';
     `);
     const fksBefore = rawDb.prepare("PRAGMA foreign_key_list(schedules)").all();
     assert.ok(fksBefore.some((fk) => String(fk.table) === "agents"));
@@ -281,7 +310,7 @@ test("missed-alert accuracy: compensates last_duration_ms, eliminates every drif
       id: "grok-bot",
       name: "Grok Bot",
       role: "worker",
-      platform: "grok-bot",
+      platform: "generic-http",
     });
 
     // 场景 A：北京时间 08:00 开跑（即 UTC 00:00），耗时 20 分钟，在 08:20 上报完成（显式设窄宽限 grace_sec=900 复现原缺陷条件）
@@ -384,7 +413,7 @@ test("security, zero-thread-noise check-ins, 3-rule outcome, unified compact res
       id: "instinct",
       name: "Instinct Bot",
       role: "worker",
-      platform: "instinct",
+      platform: "generic-http",
     });
 
     const leader = new GatewayClient(rt.url, { token: leaderCreated.token });
@@ -408,7 +437,7 @@ test("security, zero-thread-noise check-ins, 3-rule outcome, unified compact res
       (err) => err.status === 403 && err.code === "owner_or_leader_required"
     );
     await assert.rejects(
-      () => instinct.del("/api/v1/agents/instinct/schedules/daily-review"),
+      () => instinct.del("/api/v1/schedules/daily-review?agent_id=instinct"),
       (err) => err.status === 403 && err.code === "owner_or_leader_required"
     );
     await assert.rejects(
@@ -416,7 +445,7 @@ test("security, zero-thread-noise check-ins, 3-rule outcome, unified compact res
       (err) => err.status === 409 && err.code === "hub_schedule_managed_by_hub"
     );
     await assert.rejects(
-      () => instinct.post("/api/v1/agents/instinct/schedules/daily-review/trigger", {}),
+      () => instinct.post("/api/v1/schedules/daily-review/trigger", { agent_id: "instinct" }),
       (err) => err.status === 403
     );
 
@@ -459,7 +488,7 @@ test("security, zero-thread-noise check-ins, 3-rule outcome, unified compact res
     // 短路径与长路径默认均为精简回包（不含 schedule 大对象），加 full=1 才返回完整详情
     assert.equal("schedule" in r1, false);
     assert.equal("schedule" in r2, false);
-    const fullRes = await instinct.post("/api/v1/agents/instinct/schedules/fast-sync/runs?full=1", {
+    const fullRes = await instinct.post("/api/v1/schedules/fast-sync/runs?full=1", {
       window_key: "win-1",
       summary: "带幂等键完整回包",
     });
@@ -563,7 +592,7 @@ test("hub-driven cron E2E: fire_once catch-up, fanout sibling overlap guard, and
       id: "peer-worker",
       name: "Peer Worker",
       role: "worker",
-      platform: "generic",
+      platform: "generic-http",
     });
     const peer = new GatewayClient(rt.url, { token: peerCreated.token });
     const workerId = "localbox--cronbot";
@@ -844,7 +873,7 @@ test("Web Console schedules view, drawer & modal: human picker, editing Edge omi
   const origUpsert = api.upsertSchedule;
   const origDoc = globalThis.document;
   let submittedArgs = null;
-  api.upsertSchedule = async (agentId, schId, payload) => {
+  api.upsertSchedule = async (schId, payload, agentId) => {
     submittedArgs = { agentId, schId, payload };
     return { ok: true };
   };
@@ -1063,8 +1092,8 @@ test("fanout partial pause does not block healthy targets and peer failure stick
 
   try {
     const owner = new GatewayClient(rt.url, { token: ownerToken });
-    const aCreated = await owner.post("/api/v1/agents", { id: "agent-a", name: "Agent A", role: "worker", platform: "generic" });
-    const bCreated = await owner.post("/api/v1/agents", { id: "agent-b", name: "Agent B", role: "worker", platform: "generic" });
+    const aCreated = await owner.post("/api/v1/agents", { id: "agent-a", name: "Agent A", role: "worker", platform: "generic-http" });
+    const bCreated = await owner.post("/api/v1/agents", { id: "agent-b", name: "Agent B", role: "worker", platform: "generic-http" });
     const cliA = new GatewayClient(rt.url, { token: aCreated.token });
     const cliB = new GatewayClient(rt.url, { token: bCreated.token });
 
@@ -1145,7 +1174,7 @@ test("target validation, edge period shrink safety, per-schedule window query, i
 
   try {
     const owner = new GatewayClient(rt.url, { token: ownerToken });
-    const workerCreated = await owner.post("/api/v1/agents", { id: "worker-1", name: "Worker 1", role: "worker", platform: "generic" });
+    const workerCreated = await owner.post("/api/v1/agents", { id: "worker-1", name: "Worker 1", role: "worker", platform: "generic-http" });
     const workerClient = new GatewayClient(rt.url, { token: workerCreated.token });
 
     // 1) 校验 task_template.to 存在性
@@ -1483,8 +1512,8 @@ test("hub schedules REST API, fanout_summarize & playbook E2E, history retention
 
   try {
     const owner = new GatewayClient(rt.url, { token: ownerToken });
-    const aRes = await owner.post("/api/v1/agents", { id: "alpha", name: "Alpha", role: "worker", platform: "generic" });
-    const bRes = await owner.post("/api/v1/agents", { id: "beta", name: "Beta", role: "worker", platform: "generic" });
+    const aRes = await owner.post("/api/v1/agents", { id: "alpha", name: "Alpha", role: "worker", platform: "generic-http" });
+    const bRes = await owner.post("/api/v1/agents", { id: "beta", name: "Beta", role: "worker", platform: "generic-http" });
     const mRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
 
     const cliA = new GatewayClient(rt.url, { token: aRes.token });
@@ -1699,7 +1728,7 @@ test("Phase 2: Leader Hub schedule governance, 30m guardrail, Edge immutability,
   try {
     const owner = new GatewayClient(rt.url, { token: ownerToken });
     const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
-    const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker", platform: "generic" });
+    const workerRes = await owner.post("/api/v1/agents", { id: "worker-a", name: "Worker A", role: "worker", platform: "generic-http" });
     const devRes = await owner.post("/api/v1/devices", { id: "mac-1", name: "Mac 1" });
 
     const muse = new GatewayClient(rt.url, { token: museRes.token });
@@ -1743,9 +1772,13 @@ test("Phase 2: Leader Hub schedule governance, 30m guardrail, Edge immutability,
       );
     }
 
-    // 2) Worker 与 Device 调用 /api/v1/schedules 读写接口严格 403
+    // 2) 权限边界：Worker 查看 /api/v1/schedules 只能看自身（查他人 403），Device 全拒；两者调用中台 Hub 写/触发/消红接口严格 403
+    const workerSelfList = await worker.get("/api/v1/schedules");
+    assert.ok(Array.isArray(workerSelfList.schedules));
+    assert.ok(workerSelfList.schedules.every((s) => s.agent_id === "worker-a" || (s.driver === "hub" && (s.resolved_targets || s.task_template?.to || []).includes("worker-a"))));
+    await assert.rejects(() => worker.get("/api/v1/schedules?agent_id=muse"), (err) => err.status === 403);
+    await assert.rejects(() => device.get("/api/v1/schedules"), (err) => err.status === 403);
     for (const badCli of [worker, device]) {
-      await assert.rejects(() => badCli.get("/api/v1/schedules"), (err) => err.status === 403);
       await assert.rejects(
         () =>
           badCli.post("/api/v1/schedules", {
@@ -1944,14 +1977,14 @@ test("P1/P2 回归钉子：恢复高频拦截、非改排期放行、权限白�
   try {
     const owner = new GatewayClient(rt.url, { token: ownerToken });
     const museRes = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
-    const a1Res = await owner.post("/api/v1/agents", { id: "agent-1", name: "Agent 1", role: "worker", platform: "generic" });
-    const a2Res = await owner.post("/api/v1/agents", { id: "agent-2", name: "Agent 2", role: "worker", platform: "generic" });
-    const ctlRes = await owner.post("/api/v1/admin/controllers", { name: "外部控制端" });
+    const a1Res = await owner.post("/api/v1/agents", { id: "agent-1", name: "Agent 1", role: "worker", platform: "generic-http" });
+    const a2Res = await owner.post("/api/v1/agents", { id: "agent-2", name: "Agent 2", role: "worker", platform: "generic-http" });
+    const ctlRes = issueTestOAuthController(rt.store, { name: "外部控制端" });
     const devRes = await owner.post("/api/v1/devices", { id: "dev-x", name: "Dev X" });
 
     const muse = new GatewayClient(rt.url, { token: museRes.token });
     const a1 = new GatewayClient(rt.url, { token: a1Res.token });
-    const ctl = new GatewayClient(rt.url, { token: ctlRes.token });
+    const ctl = new GatewayClient(rt.url, { token: ctlRes.accessToken });
 
     // P2-1: 禁止创建保留 ID __hub__ 的 Agent
     await assert.rejects(
@@ -2065,14 +2098,24 @@ test("P1/P2 回归钉子：恢复高频拦截、非改排期放行、权限白�
         (err) => err.statusCode === 403
       );
     }
-    // controller 创建 Hub 定时审计记为 controller:<id>，不伪装成 owner
-    const ctlHub = await ctl.post("/api/v1/schedules", {
-      id: "ctl-hub-1h",
-      name: "控制端定时",
-      every: "1h",
-      task_template: { to: ["agent-1"], input_text: "hello" },
+    // controller 经 MCP 创建 Hub 定时审计记为 controller:<id>，不伪装成 owner
+    const ctlHubRpc = await ctl.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 77,
+      method: "tools/call",
+      params: {
+        name: "a2a_create_schedule",
+        arguments: {
+          schedule_id: "ctl-hub-1h",
+          name: "控制端定时",
+          every: "1h",
+          to: ["agent-1"],
+          input_text: "hello",
+        },
+      },
     });
-    assert.equal(ctlHub.schedule.created_by, `controller:${ctlRes.controller.id}`);
+    assert.equal(ctlHubRpc.result.isError, false);
+    assert.equal(ctlHubRpc.result.structuredContent.schedule.created_by, `controller:${ctlRes.controller.id}`);
 
     // P1-6: GET /api/v1/agents/:agentId/schedules 包含打给该 Agent 的 __hub__ 定时，muted_schedules 仅含自身 edge 静默项
     await owner.post("/api/v1/schedules", {
@@ -2082,8 +2125,8 @@ test("P1/P2 回归钉子：恢复高频拦截、非改排期放行、权限白�
       enabled: false,
       task_template: { to: ["agent-1"], input_text: "check" },
     });
-    await owner.put("/api/v1/agents/agent-1/schedules/agent1-edge", { enabled: false });
-    const a1RestSchedules = await a1.get("/api/v1/agents/agent-1/schedules");
+    await owner.put("/api/v1/schedules/agent1-edge", { agent_id: "agent-1", enabled: false });
+    const a1RestSchedules = await a1.get("/api/v1/schedules?agent_id=agent-1");
     assert.ok(a1RestSchedules.schedules.some((s) => s.id === "hub-for-a1" && s.agent_id === "__hub__"));
     assert.deepEqual(a1RestSchedules.muted_schedules, ["agent1-edge"]);
 
@@ -2201,7 +2244,8 @@ test("Issue #87 Hub 定时统一分步工作流：单步简写、1+1收尾、静
     const a2 = rt.store.createAgent({ id: "w2", name: "Worker 2", kind: "agent", role: "worker", enabled: true });
     const sum = rt.store.createAgent({ id: "sum-bot", name: "Summarizer", kind: "agent", role: "worker", enabled: true });
     const leader = rt.store.createAgent({ id: "leader-1", name: "Leader 1", kind: "cloud", role: "leader", enabled: true });
-    const ctl = rt.store.createController({ name: "Controller 1" });
+    const leaderOAuthToken = issueTestOAuthToken(rt.store, { actorId: "leader-1" });
+    const ctl = issueTestOAuthController(rt.store, { name: "Controller 1" });
 
     // 1) 单步简写 `to` + model/thinking_level/params 自动规范化为 1 步 steps（清理 to/mode）且触发走 workflow；
     // 单步无独立 instruction 时传给 Agent 的 input_text 为干净原始目标（无【协作总目标】壳）；默认无 summarize_by 静默完成
@@ -2414,7 +2458,7 @@ test("Issue #87 Hub 定时统一分步工作流：单步简写、1+1收尾、静
     rt.taskService.complete(eSumTask.id, { actorId: "sum-bot", summary: "完成", text: "数据=42" });
     assert.equal(rt.store.getWorkflowRun(eTrig.workflow_run.id).status, "completed");
 
-    // 7) Leader / Controller 权限边界：可读 schedule_id 关联 workflow 详情，不可写确认/退回/重试/跳过/取消
+    // 7) Leader / Controller 权限边界：Leader REST 可读 schedule_id 关联 workflow 详情（不可写）；OAuth Controller 经 MCP a2a_get_workflow 可读、REST 纵深拦截 403
     const leaderReadRes = await fetch(`${baseUrl}/api/v1/workflows/runs/${eTrig.workflow_run.id}`, {
       headers: { authorization: `Bearer ${leader.token}` },
     });
@@ -2423,10 +2467,25 @@ test("Issue #87 Hub 定时统一分步工作流：单步简写、1+1收尾、静
     assert.equal(leaderReadBody.run.id, eTrig.workflow_run.id);
     assert.ok(leaderReadBody.tasks.length >= 2);
 
-    const ctlReadRes = await fetch(`${baseUrl}/api/v1/workflows/runs/${eTrig.workflow_run.id}`, {
-      headers: { authorization: `Bearer ${ctl.token}` },
+    const ctlRestDenied = await fetch(`${baseUrl}/api/v1/workflows/runs/${eTrig.workflow_run.id}`, {
+      headers: { authorization: `Bearer ${ctl.accessToken}` },
     });
-    assert.equal(ctlReadRes.status, 200);
+    assert.equal(ctlRestDenied.status, 403);
+
+    const ctlMcpReadRes = await fetch(`${baseUrl}/api/v1/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${ctl.accessToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 86,
+        method: "tools/call",
+        params: { name: "a2a_inspect", arguments: { view: "workflow", run_id: eTrig.workflow_run.id } },
+      }),
+    });
+    assert.equal(ctlMcpReadRes.status, 200);
+    const ctlMcpReadBody = await ctlMcpReadRes.json();
+    assert.equal(ctlMcpReadBody.result.isError, false);
+    assert.equal(ctlMcpReadBody.result.structuredContent.workflow_run.id, eTrig.workflow_run.id);
 
     for (const actionPath of ["confirm", "send-back", "retry", "skip", "cancel"]) {
       const forbidRes = await fetch(`${baseUrl}/api/v1/workflows/runs/${rollRun.id}/${actionPath}`, {
@@ -2437,15 +2496,27 @@ test("Issue #87 Hub 定时统一分步工作流：单步简写、1+1收尾、静
       assert.equal(forbidRes.status, 403, `Leader 不得调用 workflow ${actionPath}`);
     }
 
-    // Leader 通过 MCP a2a_get_workflow 读取 schedule_id 关联 run 且可看到任务列表
-    const mcpRes = await fetch(`${baseUrl}/api/v1/mcp`, {
+    // Leader 通过 MCP a2a_get_workflow 读取 schedule_id 关联 run 且可看到任务列表（非 OAuth 静态 token 拦截 401）
+    const staticMcpDeny = await fetch(`${baseUrl}/api/v1/mcp`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${leader.token}` },
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 87,
         method: "tools/call",
-        params: { name: "a2a_get_workflow", arguments: { run_id: eTrig.workflow_run.id } },
+        params: { name: "a2a_inspect", arguments: { view: "workflow", run_id: eTrig.workflow_run.id } },
+      }),
+    });
+    assert.equal(staticMcpDeny.status, 401);
+
+    const mcpRes = await fetch(`${baseUrl}/api/v1/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${leaderOAuthToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 87,
+        method: "tools/call",
+        params: { name: "a2a_inspect", arguments: { view: "workflow", run_id: eTrig.workflow_run.id } },
       }),
     });
     assert.equal(mcpRes.status, 200);
@@ -2518,7 +2589,7 @@ test("Issue #87 Hub 定时统一分步工作流：单步简写、1+1收尾、静
     ]) {
       const badMcpRes = await fetch(`${baseUrl}/api/v1/mcp`, {
         method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${leader.token}` },
+        headers: { "content-type": "application/json", authorization: `Bearer ${leaderOAuthToken}` },
         body: JSON.stringify({
           jsonrpc: "2.0",
           id: 88,
@@ -2531,21 +2602,26 @@ test("Issue #87 Hub 定时统一分步工作流：单步简写、1+1收尾、静
       assert.equal(badMcpBody.result.isError, true, `MCP a2a_create_schedule ${label} 必须拒绝`);
     }
 
-    // 9c. Controller 经 REST 手动触发保留自身 from_node 且可取消自己触发的 run
-    const ctlTrigRes = await fetch(`${baseUrl}/api/v1/schedules/single-alert-dedupe/trigger`, {
+    // 9c. Controller 经 MCP 手动触发保留自身 from_node 且可取消自己触发的 run
+    const ctlTrigRes = await fetch(`${baseUrl}/api/v1/mcp`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${ctl.token}` },
-      body: JSON.stringify({}),
+      headers: { "content-type": "application/json", authorization: `Bearer ${ctl.accessToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 89,
+        method: "tools/call",
+        params: { name: "a2a_run_schedule_now", arguments: { schedule_id: "single-alert-dedupe" } },
+      }),
     });
     assert.equal(ctlTrigRes.status, 200);
-    const ctlTrigBody = await ctlTrigRes.json();
-    assert.equal(ctlTrigBody.workflow_run.from_node, ctl.controller.id, "Controller 经 REST 手动触发不得被错记为 owner");
-    const ctlCancelRes = await fetch(`${baseUrl}/api/v1/workflows/runs/${ctlTrigBody.workflow_run.id}/cancel`, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${ctl.token}` },
-      body: JSON.stringify({}),
+    const ctlTrigRpc = await ctlTrigRes.json();
+    assert.equal(ctlTrigRpc.result.isError, false);
+    const ctlTrigBody = ctlTrigRpc.result.structuredContent;
+    assert.equal(ctlTrigBody.workflow_run.from_node, ctl.controller.id, "Controller 经 MCP 手动触发不得被错记为 owner");
+    const ctlCancelOut = rt.workflowService.cancelRun(ctlTrigBody.workflow_run.id, {
+      fromNode: ctl.controller.id,
     });
-    assert.equal(ctlCancelRes.status, 200, "Controller 应能取消自己手动触发的定时协作流");
+    assert.equal(ctlCancelOut.workflow_run.status, "canceled", "Controller 应能取消自己手动触发的定时协作流");
 
     // 9d. 并行步跳过空回执时，_formatTasksOutput 过滤空回执不向下游注入 (无正文)
     const fmtOut = rt.workflowService._formatTasksOutput([

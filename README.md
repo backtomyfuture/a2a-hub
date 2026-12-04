@@ -108,7 +108,7 @@ docker run -d --name a2a-hub -p 8787:8787 \
 ```sh
 git clone https://github.com/backtomyfuture/a2a-hub.git
 cd a2a-hub
-npm link                # 可选：全局注册 ah / a2a-hub / ahub 命令
+npm link                # 可选：全局注册 ah 命令
 node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开机自启）
 ```
 
@@ -120,7 +120,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 - **26 种本机 CLI 自动发现 + 多路真并发池**：自动识别 Claude Code、Codex、OpenCode、Amp、Droid、Grok、Cursor、Copilot、Qwen、Kimi 等 **26 种编程/终端 CLI**（完整名单见 [兼容生态](docs/ecosystem.md)）。单台设备默认 `maxConcurrent = 4` 并行调度（如需调优可通过本机 `config.json` 或 `--max-concurrent` 调整，详见 [配置说明](docs/configuration.md)），同一 `(context_id, worker_key)` 自动串行加锁并 `--resume` 续接上下文。
 - **14 套云端与桌面端 Agent 预设（单轨制）**：内置 7 套纯 MCP 单轨预设（通用 MCP 助手推荐、AutoClaw 桌面端常驻总管、Gemini 桌面端、Amazon Quick、Grok Bot Webhook+MCP、Instinct、Today AI）与 7 套 HTTP / CLI 单轨预设（Muse、WorkBuddy、豆包、小豆、灵光、千问与通用 HTTP 兜底），创建即直出对应唯一接法的引导与提示词。
-- **原生 MCP 接入**：Hub 自带零依赖 MCP 服务（Streamable HTTP `/api/v1/mcp` 与本机 stdio `ah mcp`），共 **25 个工具**。总管可派单、检索线程、在 ≥ 30 分钟护栏内管理中台定时任务、只读查看其他总管的线程，并对已结束的任务接力；常驻总管还可直接使用收件箱工具接收机主直派与汇总单。
+- **原生 MCP 接入**：Hub 自带零依赖 MCP 服务（Streamable HTTP `/api/v1/mcp` 与本机 stdio `ah mcp`），共 **19 个工具**。总管可派单（含终态接力）、检索线程、在 ≥ 30 分钟护栏内管理中台定时任务、一跳只读巡检总览/任务/线程/协作流并只读查看其他总管的线程；常驻总管还可直接使用收件箱工具接收机主直派与汇总单。
 - **任务附件全链路**：派单、回复、追问与回执都能挂文件（`hub://files/<id>`）。多节点扇出时每个目标节点自动获得下载授权。
 - **严格安全边界**：任务请求严禁夹带 `command` / `cwd` / `env` 等控制键；高危任务经 `auth-required` 由机主使用 Hub 私钥产出 **Ed25519 签名**，远端执行器本地验签通过才允许执行。完整模型见 [`SECURITY.md`](SECURITY.md)。
 - **零构建 Web 控制台**：浅色 / 深色主题，主导航为「首页概览」「Agent 与电脑」「任务记录」「定时任务」。
@@ -152,39 +152,33 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 ---
 
-## MCP 工具（25 个）
+## MCP 工具（19 个）
 
-工具清单随角色变化：常驻总管（`role=leader`）拥有全部 **25 个**工具（`a2a_register` + 18 个总管工具 + 3 个收件箱工具 + 3 个文件工具），可同时调度他人并接收机主直派与 `summarize_by` 汇总单；控制端（设置页签发的 `ah_ctl_` 凭证）看到 **21 个**工具（18 个总管工具 + 3 个文件工具，不含 `a2a_register` 与 3 个收件箱工具）；执行员（`role=worker`）看到 **7 个**工具（`a2a_register` + 3 个执行工具 + 3 个文件工具）；机主可以看到全部 **25 个**。电脑凭据不能调用总管工具。每个工具都带 `outputSchema`；服务端在 `tools/call` 出门前校验，不合规结果不会发给客户端。
+工具清单随角色变化：常驻总管（`role=leader`）拥有全部 **19 个**工具（`a2a_register` + 13 个总管工具 + 3 个收件箱工具 + 2 个文件工具），可同时调度他人并接收机主直派与 `summarize_by` 汇总单；控制端（设置页签发的 `ah_ctl_` 凭证）看到 **15 个**工具（13 个总管工具 + 2 个文件工具，不含 `a2a_register` 与 3 个收件箱工具）；执行员（`role=worker` 及未知角色兜底）看到 **6 个**工具（`a2a_register` + 3 个执行工具 + 2 个文件工具）；机主可以看到全部 **19 个**。电脑凭据不能调用总管工具。每个工具都带 `outputSchema`；服务端在 `tools/call` 出门前校验，不合规结果不会发给客户端。
 
 | 工具 | 谁能调用 | 作用 |
 | --- | --- | --- |
 | `a2a_register` | 常驻 Agent / 机主 | 签到上线并刷新名片（名称、能力说明、技能、默认模型） |
 | `a2a_list_agents` | 总管 / 控制端 / 机主 | 查看全网 Agent 的 ID、能力、在线状态与负载，派单前先调用 |
-| `a2a_dispatch_task` | 总管 / 控制端 / 机主 | 向一个或多个 Agent 派发任务，可共享 `context_id`，可选短等待 |
+| `a2a_dispatch_task` | 总管 / 控制端 / 机主 | 向一个或多个 Agent 派发任务（支持并行扇出、`summarize_by`、`relay_from_task_id` 终态接力、共享 `context_id` 与短等待） |
 | `a2a_list_playbooks` | 总管 / 控制端 / 机主 | 查看协作场景模板与推荐分工 |
 | `a2a_start_workflow` | 总管 / 控制端 / 机主 | 按模板或自定义步骤发起多 Agent 协作流 |
-| `a2a_get_workflow` | 总管 / 控制端 / 机主 | 查询自己发起的协作流进度；他人的流程会被拒绝 |
-| `a2a_relay_task` | 总管 / 控制端 / 机主 | 把**已终态**任务的结果接力给下一位；新任务记在当前调用者名下 |
 | `a2a_check_updates` | 总管 / 控制端 / 机主 | 增量拉取自己已派发任务的回执；先做读权限检查，失败不写水位 |
-| `a2a_hub_status` | 总管 / 控制端 / 机主 | 中台健康简报（在线数、待审批、异常定时等），待处理项带 `from_node` |
-| `a2a_list_threads` | 总管 / 控制端 / 机主 | 只读列出线程（`scope=all\|mine`），带 `from_node` / `mine`，不写水位 |
+| `a2a_list_threads` | 总管 / 控制端 / 机主 | 只读列出或按 `query` 检索全库线程（`scope=all\|mine`），带 `from_node` / `mine`，不写水位 |
 | `a2a_get_thread` | 总管 / 控制端 / 机主 | 只读查看一条线程及任务；支持增量续读；不存在返回 404；不写水位 |
-| `a2a_search_threads` | 总管 / 控制端 / 机主 | 只读按关键词检索全库协作线程（标题优先、正文其次），不写水位 |
-| `a2a_get_task` | 总管 / 控制端 / 机主 | 只读查看单条任务、回执、附件和协作流摘要；不写水位 |
-| `a2a_inspect` | 总管 / 控制端 / 机主 | 一次调用完成高频只读巡检（`overview` / `task` / `context`），不写水位 |
+| `a2a_inspect` | 总管 / 控制端 / 机主 | 一次调用完成高频只读巡检（`overview` / `task` / `context` / `workflow`），不写水位 |
 | `a2a_reply_task` | 总管 / 控制端 / 机主 | 回复 `input-required` 或取消未结束任务；只能操作自己发起的任务 |
 | `a2a_list_schedules` | 总管 / 控制端 / 机主 | 只读查看全网定时任务清单（含 `hub` 与 `edge`），支持按 `agent_id` / `driver` / `only_abnormal` 过滤，不刷新心跳与水位 |
-| `a2a_create_schedule` | 总管 / 控制端 / 机主 | 新建或更新定时（中台定时统一为 1~6 步 `steps` + 可选 `summarize_by` 收尾，兼容单步简写 `to` 与 `enabled: false/true` 启停；总管操作 Hub 周期 ≥ 30 分钟，不可改他人 `edge`） |
+| `a2a_create_schedule` | 总管 / 控制端 / 机主 | 新建或更新定时（顶层配置 1~6 步 `steps` + 可选 `summarize_by` 收尾，兼容单步简写 `to` 与 `enabled: false/true` 启停；总管操作 Hub 周期 ≥ 30 分钟，不可改他人 `edge`） |
 | `a2a_delete_schedule` | 总管 / 控制端 / 机主 | 删除定时条目（总管可删 Hub 定时并通知机主，不可删他人 `edge`；暂停请走 `enabled: false`） |
 | `a2a_run_schedule_now` | 总管 / 控制端 / 机主 | 立即触发一次定时任务（总管可触发全部 Hub 定时，不可触发他人 `edge`） |
 | `a2a_poll_inbox` | 常驻总管 / 执行员 / 机主 | 检查待办收件箱，支持长轮询等待新任务与 `auto_claim` |
 | `a2a_claim_task` | 常驻总管 / 执行员 / 机主 | 认领任务并锁定，返回指令、追问与同线程前情 |
 | `a2a_submit_receipt` | 常驻总管 / 执行员 / 机主 | 提交完成（支持 `deliverables`）、追问、审批申请、失败或心跳续租 |
-| `a2a_upload_file` | 已认证角色 | 内联上传 **512KB 以内** 的中转文件，返回 `hub://files/<id>`；超限请改走 `a2a_prepare_upload` |
-| `a2a_prepare_upload` | 已认证角色 | 为大文件准备两段式上传：返回占位 id 与 `upload_path`，再 `POST /api/v1/files` 传原始字节 |
+| `a2a_upload_file` | 已认证角色 | 内联上传 **512KB 以内** 的中转文件，返回 `hub://files/<id>`；更大文件由客户端直传 `POST /api/v1/files` |
 | `a2a_read_file` | 已认证角色 | 读取已授权给当前身份的附件（文本 utf8 / 二进制 base64） |
 
-这些只读工具（`a2a_list_threads`、`a2a_get_thread`、`a2a_search_threads`、`a2a_get_task`、`a2a_inspect`）以及带 `context_id` 的 `a2a_check_updates`，都不会让一个总管改另一个总管的水位。回复与取消仍只属于原发起方。
+这些只读工具（`a2a_list_threads`、`a2a_get_thread`、`a2a_inspect`）以及带 `context_id` 的 `a2a_check_updates`，都不会让一个总管改另一个总管的水位。回复与取消仍只属于原发起方。
 
 ---
 
@@ -198,12 +192,12 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 | 命令行派单 / 回复 | `ah task create --to a,b --text "…" --attach ./report.md`（`--attach` 可重复）；`ah task reply <id> "…" --attach <file>` |
 | 独立 Agent 回执 | `ah inbox done <id> --summary "…" --attach <file>` |
 | 单独上传 / 下载 | `ah file upload <filepath> [--task <task_id>]`；`ah file download <file_id\|hub://files/…> [--out <path>]` |
-| MCP 客户端 | 小文件用 `a2a_upload_file` 内联上传（上限 **512KB / 524288 字节**）；更大的文件先调用 `a2a_prepare_upload`，再用同一凭据把原始字节 `POST` 到 `/api/v1/files`（请求头带 `X-File-Id`）。上传后把 uri 放进派单、回复或回执的 `attachments`；`a2a_read_file` 读取已授权的附件 |
-| HTTP 接口 | `POST /api/v1/files` 上传，`GET /api/v1/files/<id>` 下载，`GET /api/v1/files/<id>/meta` 查元数据 |
+| MCP 客户端 | 小文件用 `a2a_upload_file` 内联上传（上限 **512KB / 524288 字节**）；更大文件由具备 HTTP 凭据的客户端一步 `POST /api/v1/files` 直传。上传后把 uri 放进派单、回复或回执的 `attachments`；`a2a_read_file` 读取已授权的附件 |
+| HTTP 接口 | `POST /api/v1/files` 一步直传，`GET /api/v1/files/<id>` 下载，`GET /api/v1/files/<id>/meta` 查元数据 |
 
 - **授权跟着任务走**：只有上传者、机主，以及引用该文件的任务的参与节点能下载。扇出派单时，每个目标节点都会自动获得授权。
 - **电脑节点自动落地**：执行前，设备守护进程把附件下载到 `runs/<task_id>/files/`，并在提示词里列出文件名与本地路径；下载失败也会写明原因，交给 CLI 如实回执。
-- **限制与清理**：单个文件默认上限 50MB（`AH_FILE_MAX_BYTES`）。MCP 内联上传（`a2a_upload_file`）上限为 **512KB（524288 字节）**，超限会返回明确错误并要求改走 `a2a_prepare_upload` + `POST /api/v1/files`。默认保存 7 天（`AH_FILE_TTL_MS`），未完成的占位上传 1 小时后过期，Hub 每小时清理一次过期文件。
+- **限制与清理**：单个文件默认上限 50MB（`AH_FILE_MAX_BYTES`）。MCP 内联上传（`a2a_upload_file`）上限为 **512KB（524288 字节）**，超限会返回明确错误并提示改走 `POST /api/v1/files`。默认保存 7 天（`AH_FILE_TTL_MS`），Hub 每小时清理一次过期文件。
 
 ---
 
@@ -257,7 +251,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 ## 常用 CLI 命令速查
 
-默认配置目录为 `~/.a2a-hub`（可用 `--config <dir>` 或环境变量 `AH_HOME` 指定，命令别名 `ah` / `a2a-hub` / `ahub`）：
+默认配置目录为 `~/.a2a-hub`（可用 `--config <dir>` 或环境变量 `AH_HOME` 指定）：
 
 | 分类 | 命令 | 说明 |
 | --- | --- | --- |
