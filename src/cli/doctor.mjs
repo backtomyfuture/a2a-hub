@@ -5,13 +5,17 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   BROWSER_USER_AGENT,
+  findCliSpec,
   loadConfigJson,
   loadOwnerToken,
   loadWorkersJson,
   readJsonIfExists,
   readLiveHubUrl,
+  resolveSpecBinary,
+  whichBinary,
 } from "../core/config.mjs";
-import { isHubPublicKey, readHubPublicKey } from "../core/approval-sign.mjs";
+import { splitCommandLine } from "../core/proc.mjs";
+import { readServerSecret } from "../core/server-secret.mjs";
 import { readDaemonLockState } from "../core/daemon-lock.mjs";
 
 function isMode0600(filePath) {
@@ -24,7 +28,7 @@ function isMode0600(filePath) {
   }
 }
 
-export async function runDoctor({ configDir, fetchFn = globalThis.fetch, io = console } = {}) {
+export async function runDoctor({ configDir, fetchFn = globalThis.fetch, whichFn = whichBinary, io = console } = {}) {
   const checks = [];
   const push = (level, msg) => checks.push({ level, msg });
 
@@ -46,15 +50,15 @@ export async function runDoctor({ configDir, fetchFn = globalThis.fetch, io = co
 
   const token = loadOwnerToken(configDir);
   if (!token) {
-    push("WARN", "未配置 AH_API_TOKEN（本地免密模式，公网暴露前务必设置）");
+    push("WARN", "未配置 AH_API_TOKEN（启动 Hub 时将自动生成机主口令）");
   } else {
     push("OK", "已配置访问令牌（app.env / 环境变量）");
   }
 
   if (mode === "hub") {
-    const pubKey = readHubPublicKey(configDir);
-    if (isHubPublicKey(pubKey)) push("OK", "Hub 审批签名私钥/公钥对正常");
-    else push("WARN", "Hub approval_key.pem 尚未生成（首次启动时会自动创建）");
+    const secret = readServerSecret(configDir);
+    if (secret) push("OK", "Hub 统一密钥 server.secret 正常");
+    else push("WARN", "Hub server.secret 尚未生成（首次启动时会自动创建）");
 
     const dbPath = path.join(configDir, "hub.db");
     if (fs.existsSync(dbPath)) {
@@ -63,18 +67,33 @@ export async function runDoctor({ configDir, fetchFn = globalThis.fetch, io = co
     } else {
       push("INFO", "hub.db 尚未创建（将在首次启动 Hub 后初始化）");
     }
-  } else {
-    if (isHubPublicKey(cfg.hubPublicKey)) {
-      push("OK", "已信任 Hub 审批验签公钥 (hubPublicKey)");
-    } else {
-      push("WARN", "未配置 hubPublicKey（若需执行含签名审批的任务请运行 ah join 重新拉取）");
-    }
   }
 
   if (mode === "hub" || mode === "device") {
     const workers = loadWorkersJson(configDir);
-    const enabledCount = workers.filter((w) => w.enabled !== false).length;
-    push("OK", `workers.json 共配置 ${workers.length} 个本地 Agent（启用 ${enabledCount} 个）`);
+    const enabledWorkers = workers.filter((w) => w && w.enabled !== false);
+    push("OK", `workers.json 共配置 ${workers.length} 个本地 Agent（启用 ${enabledWorkers.length} 个）`);
+    for (const w of enabledWorkers) {
+      const parts = splitCommandLine(w.command || "");
+      const cmdHead = String(parts[0] || "").trim();
+      const spec =
+        findCliSpec(w.platform || w.key) ||
+        (cmdHead && cmdHead !== "{bin}" ? findCliSpec(path.basename(cmdHead)) : null);
+      let resolvedBin = null;
+      let expectedCmd = cmdHead;
+      if (cmdHead && cmdHead !== "{bin}") {
+        resolvedBin = whichFn(cmdHead);
+      } else if (spec) {
+        resolvedBin = resolveSpecBinary(spec, whichFn);
+        expectedCmd = spec.bin || "";
+      }
+      const label = w.key || w.name || "(未命名)";
+      if (resolvedBin) {
+        push("OK", `Worker ${label} CLI 可用: ${resolvedBin}`);
+      } else {
+        push("WARN", `Worker ${label} CLI 不可用或缺失: ${expectedCmd || "(未配置 command)"}`);
+      }
+    }
   }
 
   const lockState = readDaemonLockState(configDir);

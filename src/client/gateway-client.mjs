@@ -32,14 +32,8 @@ export class GatewayClient {
     const waitMs = Number(timeoutMs || this.defaultTimeoutMs);
     const timer = setTimeout(() => controller.abort(), waitMs);
     if (typeof timer.unref === "function") timer.unref();
-    const combinedSignal = signal
-      ? (typeof AbortSignal.any === "function" ? AbortSignal.any([controller.signal, signal]) : controller.signal)
-      : controller.signal;
-    const onExternalAbort = () => controller.abort();
-    if (signal && typeof AbortSignal.any !== "function") {
-      if (signal.aborted) controller.abort();
-      else signal.addEventListener("abort", onExternalAbort, { once: true });
-    }
+    // 要求 Node >= 24，原生 AbortSignal.any 始终可用。
+    const combinedSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
 
     try {
       const resp = await this.fetchFn(url, {
@@ -68,9 +62,6 @@ export class GatewayClient {
       return await resp.text();
     } finally {
       clearTimeout(timer);
-      if (signal && typeof AbortSignal.any !== "function") {
-        signal.removeEventListener("abort", onExternalAbort);
-      }
     }
   }
 
@@ -142,7 +133,7 @@ export class GatewayClient {
   }
 
   inboxAgent(agentId) {
-    return this.get(`/api/v1/agents/${encodeURIComponent(agentId)}/inbox`);
+    return this.get(`/api/v1/agents/${encodeURIComponent(agentId)}/poll?timeout=0`);
   }
 
   getAgentUpdates(agentId, { since = null, ack = null, advance = false, full = false, includeWorking = false } = {}) {
@@ -157,16 +148,21 @@ export class GatewayClient {
   }
 
   upsertSchedule(agentId, scheduleId, payload = {}) {
-    return this.put(
-      `/api/v1/agents/${encodeURIComponent(agentId)}/schedules/${encodeURIComponent(scheduleId)}`,
-      payload
-    );
+    const body =
+      agentId && agentId !== "__hub__" && payload && typeof payload === "object" && payload.agent_id === undefined
+        ? { agent_id: agentId, ...payload }
+        : payload;
+    return this.put(`/api/v1/schedules/${encodeURIComponent(scheduleId)}`, body);
   }
 
   reportScheduleRun(agentId, scheduleId, payload = {}, idempotencyKey = "") {
+    const body =
+      agentId && agentId !== "__hub__" && payload && typeof payload === "object" && payload.agent_id === undefined
+        ? { agent_id: agentId, ...payload }
+        : payload;
     return this.post(
-      `/api/v1/agents/${encodeURIComponent(agentId)}/schedules/${encodeURIComponent(scheduleId)}/runs`,
-      payload,
+      `/api/v1/schedules/${encodeURIComponent(scheduleId)}/runs`,
+      body,
       {
         headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {},
       }
@@ -343,7 +339,10 @@ export class GatewayClient {
   }
 
   ackSchedule(agentId, scheduleId) {
-    return this.post(`/api/v1/agents/${encodeURIComponent(agentId)}/schedules/${encodeURIComponent(scheduleId)}/ack`, {});
+    const hasAgent = scheduleId !== undefined && scheduleId !== null && scheduleId !== "";
+    const sid = hasAgent ? scheduleId : agentId;
+    const body = hasAgent && agentId && agentId !== "__hub__" ? { agent_id: agentId } : {};
+    return this.post(`/api/v1/schedules/${encodeURIComponent(sid)}/ack`, body);
   }
 
   decideApproval(taskId, { decision, note = "", requestId = "", channel = "" } = {}) {

@@ -2,7 +2,7 @@
 // 核心改进：
 // 1. 真正的多 Worker 并发调度池（maxConcurrent，默认 4）：不同 Worker 或不同 Thread 并行执行，互不阻塞。
 // 2. 同 (context_id, worker_key) 严格串行，防止同一 CLI --resume 会话并发冲突。
-// 3. 本地 workers.json 变动自动同步到 Hub，且高危/预检任务执行前校验 Hub ed25519 审批签名。
+// 3. 本地 workers.json 变动自动同步到 Hub，且高危/预检任务执行前校验机主审批放行状态。
 
 import fs from "node:fs";
 import os from "node:os";
@@ -13,20 +13,16 @@ import {
   findCliSpec,
   loadConfigJson,
   loadWorkersJson,
+  resolveClientToken,
   sanitizeSlug,
   taskHeartbeatIntervalMs,
   taskLivenessLeaseSec,
 } from "../core/config.mjs";
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
-import {
-  extractLastAuthRequest,
-  extractSignedDecisions,
-  isHubPublicKey,
-  pickSignedDecision,
-  verifyDecision,
-} from "../core/approval-sign.mjs";
+import { extractLastAuthRequest, isTaskApproved } from "../core/server-secret.mjs";
 import { runDetachedCommand } from "../core/proc.mjs";
 import { formatCliFailure, parseCliOutput, renderWorkerCommand } from "../core/receipt.mjs";
+import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
 import { buildThinkingArgs, normalizeThinkingLevel } from "../core/thinking.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
@@ -50,22 +46,26 @@ export class DeviceDaemon {
     token = "",
     client = null,
     maxConcurrent = undefined,
-    hubPublicKey = "",
     runner = runDetachedCommand,
     pollTimeoutSec = 35,
+    heartbeatIntervalMs = undefined,
+    maintenanceIntervalMs = 3600 * 1000,
     logger = console,
   } = {}) {
     this.configDir = configDir;
     const cfg = loadConfigJson(configDir);
     this.deviceId = sanitizeSlug(deviceId || cfg.deviceId || os.hostname(), "device");
     this.hubUrl = String(hubUrl || cfg.hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
-    this.token = token || cfg.deviceToken || cfg.apiToken || "";
+    this.token = resolveClientToken(configDir, { explicitToken: token, prefer: "device" });
     this.client = client || new GatewayClient(this.hubUrl, { token: this.token });
     // 未显式传参时优先以本机 config.json 为唯一权威，缺失则回落默认 4
     this.maxConcurrent = Math.max(Number(maxConcurrent ?? cfg.maxConcurrent ?? 4) || 4, 1);
-    this.hubPublicKey = hubPublicKey || cfg.hubPublicKey || "";
     this.runner = runner;
     this.pollTimeoutSec = pollTimeoutSec;
+    this.heartbeatIntervalMs = heartbeatIntervalMs !== undefined
+      ? Math.max(Number(heartbeatIntervalMs) || 0, 20)
+      : taskHeartbeatIntervalMs();
+    this.maintenanceIntervalMs = Math.max(Number(maintenanceIntervalMs) || 3600 * 1000, 1000);
     this.logger = logger;
 
     this.sessionStore = new SessionStore(configDir);
@@ -77,6 +77,17 @@ export class DeviceDaemon {
     this._seq = 0;
     this._pollAbort = new AbortController();
     this._taskAbort = new AbortController();
+    this._maintenanceTimer = null;
+  }
+
+  _pruneArtifacts() {
+    try {
+      return pruneLocalArtifacts(this.configDir, {
+        activeTaskIds: this._activeTasks.keys(),
+      });
+    } catch {
+      return null;
+    }
   }
 
   _loadWorkersIfChanged() {
@@ -111,9 +122,6 @@ export class DeviceDaemon {
       },
       { signal: this._pollAbort.signal }
     );
-    if (res?.approval_public_key && isHubPublicKey(res.approval_public_key)) {
-      this.hubPublicKey = res.approval_public_key;
-    }
     return res;
   }
 
@@ -144,9 +152,8 @@ export class DeviceDaemon {
       return;
     }
 
-    // 校验高危审批或预检签名
+    // 校验高危审批或预检放行
     const authReq = extractLastAuthRequest(task);
-    const decisions = extractSignedDecisions(task);
     const needApproval = worker.approval_policy === "always" || Boolean(authReq);
     let lastApprovedDecisionIdx = -1;
 
@@ -158,30 +165,12 @@ export class DeviceDaemon {
         });
         return;
       }
-      if (!isHubPublicKey(this.hubPublicKey)) {
-        await this.client.fail(task.id, { error: "缺少有效 Hub 审批验签公钥 (hubPublicKey)", retryable: false });
+      const verdict = isTaskApproved(task);
+      if (!verdict.ok) {
+        await this.client.fail(task.id, { error: verdict.error, retryable: false });
         return;
       }
-      const reqId = String(authReq.data?.request_id || "default");
-      const approved = pickSignedDecision(this.hubPublicKey, task.id, reqId, decisions);
-      if (approved !== "approved") {
-        await this.client.fail(task.id, { error: "审批签名无效或未批准", retryable: false });
-        return;
-      }
-      const msgsAll = Array.isArray(task.messages) ? task.messages : [];
-      for (let i = msgsAll.length - 1; i >= 0; i--) {
-        const m = msgsAll[i];
-        if (m?.kind !== "auth_decision") continue;
-        const mDecision = String(m.data?.decision || m.body || "");
-        const mSig = m.signature || m.data?.signature || "";
-        if (
-          mDecision === "approved" &&
-          verifyDecision(this.hubPublicKey, { taskId: task.id, requestId: reqId, decision: "approved" }, mSig)
-        ) {
-          lastApprovedDecisionIdx = i;
-          break;
-        }
-      }
+      lastApprovedDecisionIdx = verdict.approvedIndex;
     }
 
     if (worker.approval_policy === "risk") {
@@ -228,14 +217,53 @@ export class DeviceDaemon {
     const cwd = worker.cwd && fs.existsSync(worker.cwd) ? worker.cwd : os.homedir();
 
     // 租约只表示守护进程还活着，和任务超时分开。超时仍由 runner 到点杀进程。
+    // 同时监控服务端心跳响应：一旦服务端确认任务已被取消/拒绝/进入非 working 终态，立即中止本地子进程。
+    const execAbort = new AbortController();
+    const combinedSignal = AbortSignal.any([this._taskAbort.signal, execAbort.signal]);
+    let cancelledByServer = false;
+    let hbStopped = false;
+    let hbTimer = null;
+
+    const stopHeartbeat = () => {
+      hbStopped = true;
+      if (hbTimer) {
+        clearInterval(hbTimer);
+        hbTimer = null;
+      }
+    };
+
+    const abortForRemoteTerminal = (reason = "") => {
+      if (cancelledByServer) return;
+      cancelledByServer = true;
+      stopHeartbeat();
+      execAbort.abort(reason ? new Error(reason) : undefined);
+    };
+
     const leaseSec = taskLivenessLeaseSec();
     const beat = () => {
+      if (hbStopped || cancelledByServer || combinedSignal.aborted) return;
       try {
-        void Promise.resolve(this.client.heartbeat(task.id, { progress: { stage: "running" }, leaseSec })).catch(() => {});
-      } catch { /* 心跳失败不打断任务 */ }
+        Promise.resolve(this.client.heartbeat(task.id, { progress: { stage: "running" }, leaseSec }))
+          .then((hbRes) => {
+            const remoteState = hbRes?.task?.state;
+            if (remoteState && remoteState !== "working") {
+              abortForRemoteTerminal(`任务已在服务端变为 ${remoteState}`);
+            }
+          })
+          .catch((err) => {
+            if (
+              err?.status === 409 ||
+              err?.status === 404 ||
+              err?.code === "invalid_state" ||
+              err?.code === "task_not_found"
+            ) {
+              abortForRemoteTerminal(`心跳收到服务端终态响应 (${err?.status || err?.code})`);
+            }
+          });
+      } catch { /* 心跳发送异常不打断任务 */ }
     };
     beat();
-    const hbTimer = setInterval(beat, taskHeartbeatIntervalMs());
+    hbTimer = setInterval(beat, this.heartbeatIntervalMs);
     if (typeof hbTimer.unref === "function") hbTimer.unref();
     const rememberReceipt = () => {
       markHubReceipt({ configDir: this.configDir, taskId: task.id, runDir });
@@ -256,12 +284,16 @@ export class DeviceDaemon {
           AH_RUN_DIR: runDir,
         },
         {
-          signal: this._taskAbort.signal,
+          signal: combinedSignal,
           onSpawn: (child) => {
             recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir, pid: child?.pid });
           },
         }
       );
+      if (cancelledByServer || execAbort.signal.aborted) {
+        rememberReceipt();
+        return;
+      }
       const parsed = parseCliOutput(res.stdout, res.stderr);
       if (parsed.sessionId) {
         this.sessionStore.save(task.context_id, worker.key, {
@@ -296,6 +328,10 @@ export class DeviceDaemon {
       }
       rememberReceipt();
     } catch (err) {
+      if (cancelledByServer || execAbort.signal.aborted) {
+        rememberReceipt();
+        return;
+      }
       try {
         await this.client.fail(task.id, {
           error: err?.message || String(err),
@@ -304,7 +340,7 @@ export class DeviceDaemon {
         rememberReceipt();
       } catch { /* 回执没交上，留给短租约回收 */ }
     } finally {
-      clearInterval(hbTimer);
+      stopHeartbeat();
     }
   }
 
@@ -390,6 +426,10 @@ export class DeviceDaemon {
     if (this._pollAbort.signal.aborted) this._pollAbort = new AbortController();
     if (this._taskAbort.signal.aborted) this._taskAbort = new AbortController();
     this._running = true;
+    this._pruneArtifacts();
+    if (this._maintenanceTimer) clearInterval(this._maintenanceTimer);
+    this._maintenanceTimer = setInterval(() => this._pruneArtifacts(), this.maintenanceIntervalMs);
+    if (typeof this._maintenanceTimer.unref === "function") this._maintenanceTimer.unref();
 
     // 启动期等待 Hub 就绪并完成首次名片同步（不因暂时连不上而崩溃退出）
     while (this._running) {
@@ -416,6 +456,10 @@ export class DeviceDaemon {
 
   async stop({ graceMs = 3000 } = {}) {
     this._running = false;
+    if (this._maintenanceTimer) {
+      clearInterval(this._maintenanceTimer);
+      this._maintenanceTimer = null;
+    }
     // 立刻中止挂起中的长轮询和重试退避，避免系统关机或服务重启卡死 35 秒。
     this._pollAbort.abort();
     const pending = [...this._activeTasks.values()];

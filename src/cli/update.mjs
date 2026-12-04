@@ -1,17 +1,20 @@
 // ah update —— 自更新程序本体。
-// 等价于重跑 install.sh / install.ps1 的「更新已有安装」分支：git pull + 依赖重装 +
-// 入口补齐 + Skill 重拷，但不碰配置目录里的任何文件。
-// 只支持 git 检出（安装脚本装出来的就是）：tarball 装的没有 .git，
-// 让用户重跑安装脚本，而不是在这里再实现一遍下载解包。
+// 支持 git 检出（git pull）与无 git 的 tarball 安装（下载 GitHub tarball 替换源码目录），
+// 随后补齐入口、刷新 Skill 并按需重启守护进程，绝不触碰配置目录里的用户文件。
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import { BROWSER_USER_AGENT } from "../core/config.mjs";
 import { isDaemonRunning, readDaemonLockState } from "../core/daemon-lock.mjs";
 import { RESTART_DEFERRED_EXIT } from "./self-restart.mjs";
 import { resolveSkillsForHost } from "./setup.mjs";
 
-// git / npm 输出直接透传：npm ci 可能要几分钟，静默会像卡死。
+export const DEFAULT_REPO_TAR_URL = "https://codeload.github.com/backtomyfuture/a2a-hub/tar.gz/refs/heads/main";
+export const DEFAULT_REMOTE_PKG_URL = "https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/package.json";
+export const TARBALL_MARKER_FILE = ".ah-tarball-install";
+
+// git 输出直接透传，避免长耗时操作看似卡死。
 function run(cmd, args, cwd) {
   execFileSync(cmd, args, { cwd, stdio: "inherit" });
 }
@@ -52,16 +55,14 @@ function ensureEntrySymlinks(appDir) {
   }
   const binDir = path.join(os.homedir(), ".local", "bin");
   const entry = path.join(appDir, "bin", "ah.mjs");
-  for (const name of ["ah", "a2a-hub", "ahub"]) {
-    const link = path.join(binDir, name);
-    const state = ensureSymlink(entry, link);
-    if (state === "missing") {
-      fs.mkdirSync(binDir, { recursive: true });
-      fs.symlinkSync(entry, link);
-      console.log(`  ✓ 已补建软链 ${link}`);
-    } else if (state === "other") {
-      console.log(`  · ${link} 未指向本次安装，保持不动`);
-    }
+  const link = path.join(binDir, "ah");
+  const state = ensureSymlink(entry, link);
+  if (state === "missing") {
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.symlinkSync(entry, link);
+    console.log(`  ✓ 已补建软链 ${link}`);
+  } else if (state === "other") {
+    console.log(`  · ${link} 未指向本次安装，保持不动`);
   }
 }
 
@@ -77,11 +78,7 @@ export function refreshSkill(
   }
   try {
     const wanted = new Set();
-    const cfgFile = configDir && fs.existsSync(path.join(configDir, "config.json"))
-      ? path.join(configDir, "config.json")
-      : configDir
-        ? path.join(configDir, "node.json")
-        : "";
+    const cfgFile = configDir ? path.join(configDir, "config.json") : "";
     if (cfgFile && fs.existsSync(cfgFile)) {
       const cfg = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
       for (const name of resolveSkillsForHost({
@@ -159,30 +156,12 @@ async function finishUpdate({
   before,
   skipSkill = false,
   configDir = "",
-  runFn = run,
   fsImpl = fs,
   isDaemonRunningFn = isDaemonRunning,
   hasInstalledServiceFn = hasInstalledService,
   runServiceFn = (dir, cfg) => runFreshService(dir, cfg),
 }) {
   const after = readAppVersion(appDir);
-  let hasDeps = false;
-  try {
-    const pkg = JSON.parse(fsImpl.readFileSync(path.join(appDir, "package.json"), "utf8"));
-    hasDeps = Object.keys(pkg.dependencies || {}).length > 0;
-  } catch {}
-  if (hasDeps) {
-    try {
-      if (fsImpl.existsSync(path.join(appDir, "package-lock.json"))) {
-        runFn("npm", ["ci", "--omit=dev", "--no-audit", "--no-fund"], appDir);
-      } else {
-        runFn("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], appDir);
-      }
-    } catch (e) {
-      console.error("依赖安装失败：" + e.message);
-      return 1;
-    }
-  }
 
   try {
     fsImpl.chmodSync(path.join(appDir, "bin", "ah.mjs"), 0o755);
@@ -222,6 +201,119 @@ async function finishUpdate({
   return 0;
 }
 
+async function defaultDownloadTarball({ url, destFile, fetchFn = globalThis.fetch }) {
+  const resp = await fetchFn(url, {
+    headers: { "User-Agent": BROWSER_USER_AGENT },
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!resp?.ok) {
+    throw new Error(`下载源码包失败：HTTP ${resp?.status ?? "?"}`);
+  }
+  const buf = Buffer.from(await resp.arrayBuffer());
+  fs.writeFileSync(destFile, buf);
+}
+
+async function defaultExtractTarball({ tarFile, destDir }) {
+  execFileSync("tar", ["-xzf", tarFile, "-C", destDir], {
+    stdio: "pipe",
+    windowsHide: true,
+  });
+}
+
+function findExtractedAppRoot(extractDir, fsImpl = fs) {
+  const preferred = path.join(extractDir, "a2a-hub-main");
+  if (fsImpl.existsSync(path.join(preferred, "bin", "ah.mjs"))) {
+    return preferred;
+  }
+  for (const ent of fsImpl.readdirSync(extractDir, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue;
+    const cand = path.join(extractDir, ent.name);
+    if (fsImpl.existsSync(path.join(cand, "bin", "ah.mjs"))) {
+      return cand;
+    }
+  }
+  throw new Error("压缩包中未找到 bin/ah.mjs");
+}
+
+function replaceAppDir(appDir, extractedRoot, fsImpl = fs) {
+  const backupDir = `${appDir}.bak.${process.pid}.${Date.now()}`;
+  fsImpl.renameSync(appDir, backupDir);
+  try {
+    try {
+      fsImpl.renameSync(extractedRoot, appDir);
+    } catch (err) {
+      // tmp 与 appDir 跨挂载点时 renameSync 会报 EXDEV，回退目录拷贝。
+      if (err?.code === "EXDEV") {
+        fsImpl.cpSync(extractedRoot, appDir, { recursive: true });
+      } else {
+        throw err;
+      }
+    }
+  } catch (err) {
+    try { fsImpl.rmSync(appDir, { recursive: true, force: true }); } catch {}
+    try { fsImpl.renameSync(backupDir, appDir); } catch {}
+    throw err;
+  }
+  try {
+    fsImpl.rmSync(backupDir, { recursive: true, force: true });
+  } catch {}
+}
+
+async function handoffOrFinishUpdate({
+  appDir,
+  before,
+  skipSkill,
+  configDir,
+  env,
+  execPath,
+  fsImpl,
+  spawnSyncFn,
+  isDaemonRunningFn,
+  hasInstalledServiceFn,
+  runServiceFn,
+  reexecPostPullFn,
+}) {
+  // 源码更新落盘后拉起磁盘上最新 bin/ah.mjs update 执行收尾，确保新版本 update/service 逻辑立即生效。
+  const appBin = path.join(appDir, "bin", "ah.mjs");
+  if (reexecPostPullFn || fsImpl.existsSync(appBin)) {
+    const args = [
+      appBin,
+      "update",
+      ...(skipSkill ? ["--skip-skill"] : []),
+      ...(configDir ? ["--config", configDir] : []),
+    ];
+    const childEnv = {
+      ...env,
+      __AH_UPDATE_POST_PULL: "1",
+      __AH_UPDATE_FROM: String(before),
+    };
+    if (reexecPostPullFn) {
+      return await reexecPostPullFn({ appDir, appBin, args, env: childEnv, skipSkill, configDir, fromVersion: before });
+    }
+    const res = spawnSyncFn(execPath, args, {
+      stdio: "inherit",
+      windowsHide: true,
+      env: childEnv,
+    });
+    if (res?.error) {
+      console.error(`拉起新版更新收尾进程失败，回退当前进程继续：${res.error.message}`);
+    } else {
+      return typeof res?.status === "number" ? res.status : 1;
+    }
+  }
+
+  return await finishUpdate({
+    appDir,
+    before,
+    skipSkill,
+    configDir,
+    fsImpl,
+    isDaemonRunningFn,
+    hasInstalledServiceFn,
+    runServiceFn,
+  });
+}
+
 export async function update(
   appDir,
   { check = false, skipSkill = false, configDir = "", postPull = false, fromVersion = "" } = {},
@@ -233,13 +325,18 @@ export async function update(
   const execPath = _deps.execPath ?? process.execPath;
   const env = _deps.env ?? process.env;
   const fsImpl = _deps.fsImpl ?? fs;
+  const fetchFn = _deps.fetchFn ?? globalThis.fetch;
+  const downloadTarballFn = _deps.downloadTarballFn ?? defaultDownloadTarball;
+  const extractTarballFn = _deps.extractTarballFn ?? defaultExtractTarball;
+  const tarballUrl = _deps.tarballUrl ?? DEFAULT_REPO_TAR_URL;
+  const remotePkgUrl = _deps.remotePkgUrl ?? DEFAULT_REMOTE_PKG_URL;
   const isDaemonRunningFn = _deps.isDaemonRunningFn ?? isDaemonRunning;
   const hasInstalledServiceFn = _deps.hasInstalledServiceFn ?? hasInstalledService;
   const runServiceFn =
     _deps.runServiceFn ??
     ((dir, cfg) => runFreshService(dir, cfg, { execPath, spawnSyncFn, env }));
 
-  // 由 git merge 后拉起的第二阶段子进程：跳过 fetch/merge，直接从磁盘全新加载的模块执行收尾与 ah service。
+  // 由源码更新后拉起的第二阶段子进程：跳过下载/拉取，直接从磁盘全新加载的模块执行收尾与 ah service。
   if (postPull || env.__AH_UPDATE_POST_PULL === "1") {
     const before = String(fromVersion || env.__AH_UPDATE_FROM || readAppVersion(appDir));
     return await finishUpdate({
@@ -247,7 +344,6 @@ export async function update(
       before,
       skipSkill,
       configDir,
-      runFn,
       fsImpl,
       isDaemonRunningFn,
       hasInstalledServiceFn,
@@ -255,13 +351,74 @@ export async function update(
     });
   }
 
-  if (!fsImpl.existsSync(path.join(appDir, ".git"))) {
-    const installer = process.platform === "win32" ? "install.ps1" : "install.sh";
-    console.error(`当前程序不是 git 检出（${appDir}），无法自动更新；请重跑 ${installer}。`);
-    return 1;
-  }
-
   const before = readAppVersion(appDir);
+  const hasGit = fsImpl.existsSync(path.join(appDir, ".git"));
+  if (!hasGit) {
+    const isTarball =
+      fsImpl.existsSync(path.join(appDir, TARBALL_MARKER_FILE)) ||
+      fsImpl.existsSync(path.join(appDir, "bin", "ah.mjs"));
+    if (!isTarball) {
+      const installer = process.platform === "win32" ? "install.ps1" : "install.sh";
+      console.error(`当前程序既不是 git 检出也不是压缩包安装（${appDir}），无法自动更新；请重跑 ${installer}。`);
+      return 1;
+    }
+
+    if (check) {
+      try {
+        const resp = await fetchFn(remotePkgUrl, {
+          headers: { "User-Agent": BROWSER_USER_AGENT, Accept: "application/json" },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!resp?.ok) throw new Error(`HTTP ${resp?.status ?? "?"}`);
+        const remotePkg = await resp.json();
+        const remoteVer = String(remotePkg?.version || "?").trim();
+        console.log(
+          remoteVer && remoteVer !== before
+            ? `当前 v${before}，远端最新为 v${remoteVer}（tarball 安装）。运行 ah update 升级。`
+            : `已是最新（v${before}，tarball 安装）。`
+        );
+        return 0;
+      } catch (e) {
+        console.error(`检查远端版本失败：${e?.message || e}`);
+        return 1;
+      }
+    }
+
+    console.log(`正在通过源码压缩包更新（v${before} → …）`);
+    const tmpDir = fsImpl.mkdtempSync(path.join(os.tmpdir(), "ah-update-tar-"));
+    try {
+      const tarFile = path.join(tmpDir, "src.tar.gz");
+      const extractDir = path.join(tmpDir, "extract");
+      fsImpl.mkdirSync(extractDir, { recursive: true });
+      await downloadTarballFn({ url: tarballUrl, destFile: tarFile, fetchFn });
+      await extractTarballFn({ tarFile, destDir: extractDir });
+      const extractedRoot = findExtractedAppRoot(extractDir, fsImpl);
+      fsImpl.writeFileSync(path.join(extractedRoot, TARBALL_MARKER_FILE), "tarball\n", "utf8");
+      replaceAppDir(appDir, extractedRoot, fsImpl);
+    } catch (e) {
+      console.error(`压缩包更新失败：${e?.message || e}`);
+      return 1;
+    } finally {
+      try {
+        fsImpl.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {}
+    }
+
+    return await handoffOrFinishUpdate({
+      appDir,
+      before,
+      skipSkill,
+      configDir,
+      env,
+      execPath,
+      fsImpl,
+      spawnSyncFn,
+      isDaemonRunningFn,
+      hasInstalledServiceFn,
+      runServiceFn,
+      reexecPostPullFn: _deps.reexecPostPullFn,
+    });
+  }
 
   // 跟当前分支走：install.sh 装的是 main，仓库检出可能停在别的分支，不写死。
   let branch;
@@ -324,45 +481,19 @@ export async function update(
     return 1;
   }
 
-  // merge 后硬盘已更新，拉起磁盘上最新 bin/ah.mjs update 执行收尾，确保新版本 update/service 逻辑立即生效。
-  const appBin = path.join(appDir, "bin", "ah.mjs");
-  if (_deps.reexecPostPullFn || fsImpl.existsSync(appBin)) {
-    const args = [
-      appBin,
-      "update",
-      ...(skipSkill ? ["--skip-skill"] : []),
-      ...(configDir ? ["--config", configDir] : []),
-    ];
-    const childEnv = {
-      ...env,
-      __AH_UPDATE_POST_PULL: "1",
-      __AH_UPDATE_FROM: String(before),
-    };
-    if (_deps.reexecPostPullFn) {
-      return await _deps.reexecPostPullFn({ appDir, appBin, args, env: childEnv, skipSkill, configDir, fromVersion: before });
-    }
-    const res = spawnSyncFn(execPath, args, {
-      stdio: "inherit",
-      windowsHide: true,
-      env: childEnv,
-    });
-    if (res?.error) {
-      console.error(`拉起新版更新收尾进程失败，回退当前进程继续：${res.error.message}`);
-    } else {
-      return typeof res?.status === "number" ? res.status : 1;
-    }
-  }
-
-  return await finishUpdate({
+  return await handoffOrFinishUpdate({
     appDir,
     before,
     skipSkill,
     configDir,
-    runFn,
+    env,
+    execPath,
     fsImpl,
+    spawnSyncFn,
     isDaemonRunningFn,
     hasInstalledServiceFn,
     runServiceFn,
+    reexecPostPullFn: _deps.reexecPostPullFn,
   });
 }
 
