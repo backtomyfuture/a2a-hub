@@ -7,7 +7,6 @@ export const meta = {
   transport: "webhook",
   poll_interval_min: 30,
   connect_mode: "mcp",
-  preferred_connect: "mcp",
   webhook_header: "Authorization",
   webhook_url_placeholder: "Grok 桌面端 Details → Routines → POST to",
   webhook_key_placeholder: "复制 Routines 里的 key",

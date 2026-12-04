@@ -9,7 +9,6 @@ export const meta = {
   transport: "poll",
   poll_interval_min: 60,
   connect_mode: "http",
-  preferred_connect: "http",
   badge: "Worker · 小时级定时",
   summary_hint: "擅长结构化数据分析、文档翻译与代码辅助的云端 Agent",
   hint: "千问 Go 小时级定时任务（60 分钟，在线窗口 90 分钟）：凭证存工作区 a2a_token.txt，内置宽任务边界与异常隔离",

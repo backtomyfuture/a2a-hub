@@ -6,17 +6,17 @@ import { buildDispatchWarnings, buildHubBrief } from "../hub-health.mjs";
 import { DEPRECATED_HUB_TEMPLATE_KEYS, HUB_SCHEDULE_OWNER } from "../schedules.mjs";
 import { TERMINAL_STATES } from "../task-service.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../thinking.mjs";
-import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "../../server/auth.mjs";
-import { extractHubFileId, guessMimeByFilename, MCP_INLINE_MAX_BYTES, inlineUploadTooLargeMessage, isPendingFileMeta } from "../../store/files.mjs";
+import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "../access.mjs";
+import { extractHubFileId, guessMimeByFilename, MCP_INLINE_MAX_BYTES, inlineUploadTooLargeMessage } from "../../store/files.mjs";
 import { assertMcpToolAccess } from "./tools.mjs";
 import {
   annotateThreadView,
-  collectTaskAttachments,
-  collectTaskDeliverables,
-  evaluateReceiptQuality,
   readerActorId,
   summarizeWorkflowRun,
   tagTaskMine,
+  collectTaskAttachments,
+  collectTaskDeliverables,
+  evaluateReceiptQuality,
 } from "./present.mjs";
 import { clampWaitSec, makeToolError } from "./util.mjs";
 
@@ -39,15 +39,6 @@ function withFromNodeName(payload, store) {
   return next;
 }
 
-function assertLeaderReadTool(ctx, actionLabel) {
-  if (ctx.actorKind === "device") {
-    throw makeToolError("电脑宿主凭据不可调用总管协作或派单工具", "forbidden", 403);
-  }
-  if (ctx.actorKind === "agent" && ctx.role !== "leader") {
-    throw makeToolError(`仅总管 Agent (Leader) 或机主可${actionLabel}`, "leader_required", 403);
-  }
-}
-
 const SCHEDULE_ID_RE = /^[A-Za-z0-9._-]+$/;
 const SCHEDULE_WRITE_KEYS = [
   "name",
@@ -58,30 +49,29 @@ const SCHEDULE_WRITE_KEYS = [
   "timezone",
   "grace_sec",
   "summary",
-  "task_template",
   "context_mode",
   "triggerable",
   "enabled",
+];
+const SCHEDULE_TEMPLATE_KEYS = [
+  "title",
+  "input_text",
+  "summarize_by",
+  "summarize_prompt",
+  "model",
+  "thinking_level",
+  "priority",
+  "timeout_sec",
+  "max_retries",
+  "params",
 ];
 
 function assertSchedulesReady(ctx) {
   if (!ctx.schedules) throw makeToolError("ScheduleService 未就绪", "no_schedule_service", 500);
 }
 
-function assertScheduleSelfOrOwner(ctx, agentId, message) {
-  if (ctx.actorKind === "owner") return;
-  if ((ctx.actorKind === "agent" || ctx.actorKind === "controller") && ctx.agentId === agentId) return;
-  throw makeToolError(message, "forbidden", 403);
-}
-
-function assertScheduleOwner(ctx, message) {
-  if (ctx.actorKind !== "owner") {
-    throw makeToolError(message, "owner_required", 403);
-  }
-}
-
 function resolveScheduleId(args, { required = true } = {}) {
-  const id = String(args.schedule_id || args.id || "").trim();
+  const id = String(args.schedule_id || "").trim();
   if (!id) {
     if (!required) return "";
     throw makeToolError("缺少 schedule_id", "missing_schedule_id", 400);
@@ -182,7 +172,6 @@ function buildContextTimeline(thread) {
 }
 
 function inspectOverview(ctx) {
-  assertLeaderReadTool(ctx, "只读巡检中台状态");
   const brief = buildHubBrief({
     store: ctx.store,
     broker: ctx.broker,
@@ -202,6 +191,8 @@ function inspectOverview(ctx) {
     summary: brief.summary,
     healthy: brief.healthy,
     counts: brief.counts,
+    attention_items: brief.attention_items,
+    checked_at: brief.checked_at,
     agents: { online: brief.counts.agents_online, total: brief.counts.agents_total },
     devices: { online: brief.counts.devices_online, total: brief.counts.devices_total },
     active_tasks: activeTasks,
@@ -216,7 +207,6 @@ function inspectOverview(ctx) {
 }
 
 function inspectTaskView(ctx, args) {
-  assertLeaderReadTool(ctx, "只读查看任务");
   const taskId = String(args.task_id || "").trim();
   if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
   const detail = ctx.taskService.getTaskDetail(taskId);
@@ -235,7 +225,7 @@ function inspectTaskView(ctx, args) {
   const approvals = messages.filter((msg) => INSPECT_APPROVAL_KINDS.has(msg.kind));
   const subtasks = listReadableTasks(ctx, { parent_task_id: taskId, limit: 200 })
     .map((task) => tagTaskMine(task, actorId));
-  return {
+  return withFromNodeName({
     ok: true,
     view: "task",
     from_node: tagged.from_node,
@@ -249,11 +239,10 @@ function inspectTaskView(ctx, args) {
     task: tagged,
     approvals,
     subtasks,
-  };
+  }, ctx.store);
 }
 
 function inspectContextView(ctx, args) {
-  assertLeaderReadTool(ctx, "只读查看协作线程");
   const thread = readThreadForActor(ctx, args.context_id);
   if (!thread) throw makeToolError("Thread 不存在", "not_found", 404);
   const annotated = annotateThreadView(thread, readerActorId(ctx), { includeMessages: true, actor: ctx.rawActor });
@@ -266,6 +255,50 @@ function inspectContextView(ctx, args) {
   };
 }
 
+function inspectWorkflowView(ctx, args) {
+  const rawRunId = String(args.run_id || "").trim();
+  const rawCtxId = String(args.context_id || "").trim();
+  const rawId = String(args.id || "").trim();
+  const runId = rawRunId || (rawId && !rawId.startsWith("ctx_") ? rawId : "");
+  const ctxId = rawCtxId || (rawId && rawId.startsWith("ctx_") ? rawId : "");
+  if (!runId && !ctxId) {
+    throw makeToolError("请提供 id、run_id 或 context_id", "missing_id", 400);
+  }
+  const run = runId
+    ? ctx.store.getWorkflowRun(runId)
+    : ctx.store.getLatestWorkflowRunByContext(ctxId);
+  if (!run) throw makeToolError("协作流程不存在", "not_found", 404);
+  const isLeaderOrController =
+    ctx.actorKind === "controller" || (ctx.actorKind === "agent" && ctx.role === "leader");
+  const canReadScheduleRun = Boolean(run.schedule_id && isLeaderOrController);
+  if (run.from_node !== ctx.agentId && !canReadScheduleRun) {
+    throw makeToolError("无权查看其他发起方的协作流程", "forbidden", 403);
+  }
+  const tasks = ctx.store
+    .listTasks({ run_id: run.id, order: "asc", limit: 200 })
+    .filter((t) => actorCanReadTask(ctx.rawActor, t, ctx.store));
+  const curStepIdx = Number(run.current_step_index ?? 0);
+  const curStepState = run.step_states?.[curStepIdx];
+  let nextActionHint = "";
+  if (run.status === "waiting_confirm") {
+    nextActionHint = "当前停在人工确认卡点，请提醒机主在控制台或手机通知中确认通过或退回修改";
+  } else if (run.status === "paused_error") {
+    nextActionHint = curStepState?.gate_blocked
+      ? "当前检查关卡未收到明确 flow_action（continue/stop）放行判定，已暂停拦截后续步骤；请提醒机主在控制台重跑本步、跳过继续或终止流程"
+      : "当前步骤执行异常暂停，请提醒机主在控制台重试失败项、跳过继续或终止流程";
+  } else if (run.status === "completed" && Array.isArray(run.step_states) && run.step_states.some((s) => s?.status === "skipped")) {
+    nextActionHint = "检查关卡已判定无需继续，本轮已提前完成并跳过后续步骤";
+  }
+  return withFromNodeName({
+    ok: true,
+    view: "workflow",
+    run,
+    workflow_run: run,
+    tasks,
+    ...(nextActionHint ? { next_action_hint: nextActionHint } : {}),
+  }, ctx.store);
+}
+
 
 export async function executeMcpTool(toolName, rawArgs, ctx) {
   const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
@@ -275,19 +308,16 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
   if (toolName === "a2a_register") {
     const requestedId = String(args.id || "").trim();
-    if (ctx.actorKind === "agent" && requestedId && requestedId !== ctx.agentId) {
+    if (requestedId && requestedId !== ctx.agentId) {
       throw makeToolError(`禁止冒充其他 Agent (${requestedId})`, "impersonation_forbidden", 403);
     }
-    const targetId = ctx.actorKind === "agent" ? ctx.agentId : requestedId || (ctx.agentId !== "owner" ? ctx.agentId : "");
+    const targetId = ctx.agentId;
     if (!targetId) {
-      throw makeToolError("请使用专属 Agent Token 连接，或在参数中提供 id", "missing_id", 400);
+      throw makeToolError("当前 OAuth 凭据未绑定有效 Agent", "missing_id", 400);
     }
     const existing = store.getAgent(targetId);
     if (!existing) {
       throw makeToolError(`Agent (${targetId}) 尚未在 Hub 创建，请先在控制台添加`, "not_found", 404);
-    }
-    if (ctx.actorKind === "device" && existing.device_id !== ctx.rawActor.id) {
-      throw makeToolError(`设备凭据无权操作非本机 Agent (${targetId})`, "forbidden", 403);
     }
     const patch = {};
     if (args.name) patch.name = String(args.name).trim();
@@ -351,15 +381,29 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
   }
 
   if (toolName === "a2a_dispatch_task") {
-    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
-      throw makeToolError("仅 Leader Agent 或机主可发起派单", "leader_required", 403);
-    }
-    const fromNode = ctx.actorKind === "agent"
-      ? ctx.agentId
-      : ctx.agentId && ctx.agentId !== "owner"
-        ? ctx.agentId
-        : "owner";
+    const fromNode = ctx.agentId;
     touchActorSeen(store, ctx, fromNode);
+
+    const relayFromTaskId = String(args.relay_from_task_id || "").trim();
+    if (relayFromTaskId) {
+      if (!ctx.workflowService) throw makeToolError("WorkflowService 未就绪", "no_workflow_service", 500);
+      const resRelay = ctx.workflowService.relayFromTask(relayFromTaskId, {
+        fromNode,
+        to: args.to,
+        title: args.title || "",
+        instruction: args.input_text ?? args.instruction ?? "",
+        summarizeBy: args.summarize_by || "",
+        summarizePrompt: args.summarize_prompt || "",
+        attachments: Array.isArray(args.attachments) ? args.attachments : [],
+        actor: ctx.rawActor,
+        priority: args.priority,
+        model: args.model || "",
+        thinkingLevel: args.thinking_level ?? "",
+        ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
+        ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
+      });
+      return withFromNodeName({ ok: true, from_node: fromNode, ...resRelay }, store);
+    }
 
     const rawTo = Array.isArray(args.to) ? args.to : args.to ? [args.to] : [];
     const uniqTo = [...new Set(rawTo.map((x) => String(x || "").trim()).filter(Boolean))];
@@ -451,9 +495,6 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
   }
 
   if (toolName === "a2a_list_playbooks") {
-    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
-      throw makeToolError("仅 Leader Agent 或机主可查看场景协作模板", "leader_required", 403);
-    }
     touchActorSeen(store, ctx);
     const allAgents = typeof formatAgentsPublicList === "function"
       ? formatAgentsPublicList(ctx.rawActor)
@@ -470,15 +511,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
   }
 
   if (toolName === "a2a_start_workflow") {
-    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
-      throw makeToolError("仅 Leader Agent 或机主可发起协作流程", "leader_required", 403);
-    }
     if (!ctx.workflowService) throw makeToolError("WorkflowService 未就绪", "no_workflow_service", 500);
-    const fromNode = ctx.actorKind === "agent"
-      ? ctx.agentId
-      : ctx.agentId && ctx.agentId !== "owner"
-        ? ctx.agentId
-        : "owner";
+    const fromNode = ctx.agentId;
     touchActorSeen(store, ctx, fromNode);
 
     const resRun = ctx.workflowService.startRun({
@@ -506,106 +540,37 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     };
   }
 
-  if (toolName === "a2a_get_workflow") {
-    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
-      throw makeToolError("仅总管 Agent (Leader) 或机主可查看协作流程", "leader_required", 403);
-    }
-    touchActorSeen(store, ctx);
-    const runId = String(args.run_id || "").trim();
-    const ctxId = String(args.context_id || "").trim();
-    if (!runId && !ctxId) {
-      throw makeToolError("请提供 run_id 或 context_id", "missing_id", 400);
-    }
-    const run = runId ? store.getWorkflowRun(runId) : store.getLatestWorkflowRunByContext(ctxId);
-    if (!run) throw makeToolError("协作流程不存在", "not_found", 404);
-    const isLeaderOrController =
-      ctx.actorKind === "controller" || (ctx.actorKind === "agent" && ctx.role === "leader");
-    const canReadScheduleRun = Boolean(run.schedule_id && isLeaderOrController);
-    if ((ctx.actorKind === "agent" || ctx.actorKind === "controller") && run.from_node !== ctx.agentId && !canReadScheduleRun) {
-      throw makeToolError("无权查看其他发起方的协作流程", "forbidden", 403);
-    }
-    const tasks = store
-      .listTasks({ run_id: run.id, order: "asc", limit: 200 })
-      .filter((t) => actorCanReadTask(ctx.rawActor, t, store));
-    const curStepIdx = Number(run.current_step_index ?? 0);
-    const curStepState = run.step_states?.[curStepIdx];
-    let nextActionHint = "";
-    if (run.status === "waiting_confirm") {
-      nextActionHint = "当前停在人工确认卡点，请提醒机主在控制台或手机通知中确认通过或退回修改";
-    } else if (run.status === "paused_error") {
-      nextActionHint = curStepState?.gate_blocked
-        ? "当前检查关卡未收到明确 flow_action（continue/stop）放行判定，已暂停拦截后续步骤；请提醒机主在控制台重跑本步、跳过继续或终止流程"
-        : "当前步骤执行异常暂停，请提醒机主在控制台重试失败项、跳过继续或终止流程";
-    } else if (run.status === "completed" && Array.isArray(run.step_states) && run.step_states.some((s) => s?.status === "skipped")) {
-      nextActionHint = "检查关卡已判定无需继续，本轮已提前完成并跳过后续步骤";
-    }
-    return {
-      ok: true,
-      run,
-      workflow_run: run,
-      tasks,
-      ...(nextActionHint ? { next_action_hint: nextActionHint } : {}),
-    };
-  }
-
-  if (toolName === "a2a_relay_task") {
-    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
-      throw makeToolError("仅 Leader Agent 或机主可发起接力派单", "leader_required", 403);
-    }
-    if (!ctx.workflowService) throw makeToolError("WorkflowService 未就绪", "no_workflow_service", 500);
-    const taskId = String(args.task_id || "").trim();
-    if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
-    const fromNode = ctx.actorKind === "agent"
-      ? ctx.agentId
-      : ctx.agentId && ctx.agentId !== "owner"
-        ? ctx.agentId
-        : "owner";
-    touchActorSeen(store, ctx, fromNode);
-
-    const resRelay = ctx.workflowService.relayFromTask(taskId, {
-      fromNode,
-      to: args.to,
-      title: args.title || "",
-      instruction: args.instruction || "",
-      summarizeBy: args.summarize_by || "",
-      summarizePrompt: args.summarize_prompt || "",
-      attachments: Array.isArray(args.attachments) ? args.attachments : [],
-      actor: ctx.rawActor,
-      model: args.model || "",
-      thinkingLevel: args.thinking_level ?? "",
-      ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
-      ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
-    });
-    return withFromNodeName({ ok: true, from_node: fromNode, ...resRelay }, store);
-  }
-
-  if (toolName === "a2a_hub_status") {
-    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
-      throw makeToolError("仅 Leader Agent 或机主可查看中台全局健康简报", "leader_required", 403);
-    }
-    touchActorSeen(store, ctx);
-    return buildHubBrief({
-      store,
-      broker,
-      schedules: ctx.schedules || null,
-      hubUrlResolver: ctx.hubUrlResolver,
-    });
-  }
-
   if (toolName === "a2a_list_threads") {
-    assertLeaderReadTool(ctx, "只读查看协作线程");
-    touchActorSeen(store, ctx);
     const scope = String(args.scope || "all").trim().toLowerCase();
     if (scope !== "all" && scope !== "mine") {
       throw makeToolError("scope 只能是 all 或 mine", "invalid_scope", 400);
     }
+    const query = args.query !== undefined && args.query !== null ? String(args.query).trim() : "";
     const rawLimit = args.limit === undefined || args.limit === null || args.limit === "" ? 20 : Number(args.limit);
     if (!Number.isFinite(rawLimit)) throw makeToolError("limit 必须是数字", "invalid_limit", 400);
+    const actorId = readerActorId(ctx);
+    if (query) {
+      // 检索路径严格只读：不刷 last_seen，不推进任何水位（watermarks）。
+      const limit = Math.min(Math.max(Math.trunc(rawLimit), 1), 50);
+      const results = taskService.searchThreads({
+        query,
+        visibleTo: scope === "mine" ? actorId : null,
+        actorId,
+        limit,
+      });
+      return {
+        ok: true,
+        query,
+        scope,
+        count: results.length,
+        results,
+      };
+    }
+    touchActorSeen(store, ctx);
     const limit = Math.min(Math.max(Math.trunc(rawLimit), 1), 100);
     const state = String(args.state || "").trim();
     const cursor = args.cursor !== undefined && args.cursor !== null ? String(args.cursor).trim() : "";
     const titleContains = args.title_contains !== undefined && args.title_contains !== null ? String(args.title_contains) : "";
-    const actorId = readerActorId(ctx);
     // scope=mine 传 visibleTo；scope=all 对 Leader 只读全局。两条路径都不写 watermarks。
     const paged = taskService.listThreadsPage({
       limit,
@@ -620,7 +585,6 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
   }
 
   if (toolName === "a2a_get_thread") {
-    assertLeaderReadTool(ctx, "只读查看协作线程");
     touchActorSeen(store, ctx);
     const includeMessages = args.include_messages !== false;
     const thread = readThreadForActor(ctx, args.context_id);
@@ -767,76 +731,16 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     };
   }
 
-  if (toolName === "a2a_search_threads") {
-    assertLeaderReadTool(ctx, "只读检索协作线程");
-    // 严格只读：不推进任何水位（watermarks）
-    const scope = String(args.scope || "all").trim().toLowerCase();
-    if (scope !== "all" && scope !== "mine") {
-      throw makeToolError("scope 只能是 all 或 mine", "invalid_scope", 400);
-    }
-    const rawLimit = args.limit === undefined || args.limit === null || args.limit === "" ? 20 : Number(args.limit);
-    if (!Number.isFinite(rawLimit)) throw makeToolError("limit 必须是数字", "invalid_limit", 400);
-    const limit = Math.min(Math.max(Math.trunc(rawLimit), 1), 50);
-    const actorId = readerActorId(ctx);
-    const results = taskService.searchThreads({
-      query: args.query,
-      visibleTo: scope === "mine" ? actorId : null,
-      actorId,
-      limit,
-    });
-    return {
-      ok: true,
-      query: String(args.query || "").trim(),
-      scope,
-      count: results.length,
-      results,
-    };
-  }
-
-  if (toolName === "a2a_get_task") {
-    assertLeaderReadTool(ctx, "只读查看任务");
-    touchActorSeen(store, ctx);
-    const taskId = String(args.task_id || "").trim();
-    if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
-    const detail = taskService.getTaskDetail(taskId);
-    if (!detail) throw makeToolError("任务不存在", "not_found", 404);
-    if (!actorCanReadTask(ctx.rawActor, detail, store)) {
-      throw makeToolError("无权查看该任务", "forbidden", 403);
-    }
-    const actorId = readerActorId(ctx);
-    const tagged = tagTaskMine(detail, actorId);
-    const run = detail.run_id
-      ? store.getWorkflowRun(detail.run_id)
-      : (typeof store.getLatestWorkflowRunByContext === "function"
-        ? store.getLatestWorkflowRunByContext(detail.context_id)
-        : null);
-    return withFromNodeName({
-      ok: true,
-      from_node: tagged.from_node,
-      mine: tagged.mine,
-      state: tagged.state,
-      receipt_quality: evaluateReceiptQuality(tagged),
-      receipt_text: String(tagged.receipt?.text || tagged.receipt?.summary || ""),
-      attachments: collectTaskAttachments(tagged),
-      deliverables: collectTaskDeliverables(tagged),
-      workflow_run: summarizeWorkflowRun(run),
-      task: tagged,
-    }, store);
-  }
-
-
   if (toolName === "a2a_inspect") {
     const view = String(args.view || "overview").trim().toLowerCase() || "overview";
     if (view === "overview") return inspectOverview(ctx);
     if (view === "task") return inspectTaskView(ctx, args);
     if (view === "context") return inspectContextView(ctx, args);
-    throw makeToolError("view 只能是 overview、task 或 context", "invalid_view", 400);
+    if (view === "workflow") return inspectWorkflowView(ctx, args);
+    throw makeToolError("view 只能是 overview、task、context 或 workflow", "invalid_view", 400);
   }
 
   if (toolName === "a2a_check_updates") {
-    if (ctx.actorKind === "device" || (ctx.actorKind === "agent" && ctx.role !== "leader")) {
-      throw makeToolError("仅 Leader 角色可使用 updates 水位增量拉取", "leader_required", 403);
-    }
     // context_id 与 a2a_get_thread 用同一套只读校验，禁止无条件 getThread()。
     // 校验放在水位读写之前：无权时直接拒绝，不借这次调用推进任何 Leader 的水位。
     // 线程不存在时返回 thread: null，并且不确认、不推进调用者自己的水位，
@@ -847,9 +751,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       sideThread = readThreadForActor(ctx, args.context_id);
       threadMissing = !sideThread;
     }
-    const leaderId = ctx.actorKind === "owner"
-      ? String(args.leader_id || (ctx.agentId !== "owner" ? ctx.agentId : "owner")).trim()
-      : ctx.agentId;
+    const leaderId = ctx.agentId;
     touchActorSeen(store, ctx, leaderId);
 
     const hasAck = !threadMissing && args.ack_seq !== undefined && args.ack_seq !== null && args.ack_seq !== "";
@@ -901,7 +803,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       throw makeToolError("仅机主或任务发起方可回复或取消该任务", "forbidden", 403);
     }
 
-    const fromNode = (ctx.actorKind === "agent" || ctx.actorKind === "controller") ? ctx.agentId : existing.from_node || "owner";
+    const fromNode = ctx.agentId;
     if (action === "cancel") {
       const task = taskService.cancel(taskId, { fromNode, reason: body || "canceled via mcp" });
       return { ok: true, task };
@@ -917,20 +819,12 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
   if (toolName === "a2a_poll_inbox") {
     const requestedId = String(args.agent_id || "").trim();
-    if (ctx.actorKind === "agent" && requestedId && requestedId !== ctx.agentId) {
+    if (requestedId && requestedId !== ctx.agentId) {
       throw makeToolError("无权检查其他 Agent 的收件箱", "forbidden", 403);
     }
-    const targetId = ctx.actorKind === "agent"
-      ? ctx.agentId
-      : requestedId || (ctx.agentId !== "owner" ? ctx.agentId : "");
+    const targetId = ctx.agentId;
     if (!targetId) {
-      throw makeToolError("请使用专属 Agent Token 连接，或在参数中指定 agent_id", "missing_agent_id", 400);
-    }
-    if (ctx.actorKind === "device") {
-      const targetAg = store.getAgent(targetId);
-      if (targetAg && targetAg.device_id !== ctx.rawActor.id) {
-        throw makeToolError("设备凭据无权检查其他设备的 Agent 收件箱", "forbidden", 403);
-      }
+      throw makeToolError("当前 OAuth 凭据未绑定有效 Agent", "missing_agent_id", 400);
     }
 
     store.touchAgentSeen(targetId);
@@ -969,15 +863,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
   if (toolName === "a2a_claim_task") {
     const taskId = String(args.task_id || "").trim();
-    const targetId = ctx.actorKind === "agent"
-      ? ctx.agentId
-      : ctx.actorKind === "device"
-        ? ctx.agentId
-        : ctx.agentId !== "owner"
-          ? ctx.agentId
-          : "";
+    const targetId = ctx.agentId;
     if (targetId) store.touchAgentSeen(targetId);
-    else if (ctx.actorKind === "device") store.touchDeviceSeen(ctx.rawActor.id);
 
     if (taskId) {
       const existing = store.getTask(taskId);
@@ -985,29 +872,17 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       if (!actorCanOperateTaskAsWorker(ctx.rawActor, existing, store)) {
         throw makeToolError("无权以执行方认领此任务", "forbidden", 403);
       }
-      const allowed = ctx.actorKind === "owner"
-        ? null
-        : ctx.actorKind === "agent"
-          ? [ctx.agentId]
-          : ctx.actorKind === "device"
-            ? store.listAgents({ device_id: ctx.rawActor.id }).map((a) => a.id)
-            : [];
       const task = taskService.claimTaskById(taskId, {
-        claimant: targetId || (ctx.actorKind === "device" ? ctx.rawActor.id : existing.to_agent_id),
-        allowedAgentIds: allowed,
+        claimant: targetId,
+        allowedAgentIds: [targetId],
         leaseSec: args.lease_sec,
       });
       return { ok: true, task };
     }
 
-    const candidateIds = ctx.actorKind === "device"
-      ? (targetId ? [targetId] : store.listAgents({ device_id: ctx.rawActor.id, enabled: true }).map((a) => a.id))
-      : targetId
-        ? [targetId]
-        : store.listAgents({ enabled: true }).map((a) => a.id);
     const task = taskService.claimNext({
-      agentIds: candidateIds,
-      claimant: targetId || (ctx.actorKind === "device" ? ctx.rawActor.id : "owner"),
+      agentIds: [targetId],
+      claimant: targetId,
       leaseSec: args.lease_sec,
     });
     return { ok: true, task };
@@ -1024,11 +899,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     if (!actorCanOperateTaskAsWorker(ctx.rawActor, existing, store)) {
       throw makeToolError("无权以执行方操作此任务", "forbidden", 403);
     }
-    const actorId = ctx.actorKind === "agent"
-      ? ctx.agentId
-      : ctx.agentId && ctx.agentId !== "owner"
-        ? ctx.agentId
-        : existing.to_agent_id;
+    const actorId = ctx.agentId;
 
     if (status === "completed" || status === "complete") {
       const summary = String(args.summary || args.text || "").trim();
@@ -1099,7 +970,6 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
   if (toolName === "a2a_list_schedules") {
     assertSchedulesReady(ctx);
-    assertLeaderReadTool(ctx, "只读查看定时任务列表");
     // 严格只读：不调用 touchActorSeen / touchAgentSeen，也不推进任何水位
     const agentId = resolveScheduleAgentId(args, { required: false });
     const driver = String(args.driver || "all").trim().toLowerCase();
@@ -1123,7 +993,6 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
   if (toolName === "a2a_create_schedule") {
     assertSchedulesReady(ctx);
-    assertLeaderReadTool(ctx, "创建或修改定时任务");
     touchActorSeen(store, ctx);
 
     const rawAgentId = resolveScheduleAgentId(args, { required: false });
@@ -1144,16 +1013,14 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       args.steps !== undefined ||
       args.to !== undefined ||
       args.summarize_by !== undefined ||
-      args.summarize_prompt !== undefined ||
-      args.goal_text !== undefined;
+      args.summarize_prompt !== undefined;
 
     let isHubFlow = false;
     let targetAgentId = rawAgentId;
 
     if (requestedDriver === "edge") {
       if (!rawAgentId) {
-        if (ctx.actorKind !== "owner") throw ctx.schedules._edgeSelfManagedError();
-        throw makeToolError("缺少 agent_id", "missing_agent_id", 400);
+        throw ctx.schedules._edgeSelfManagedError();
       }
       isHubFlow = false;
       targetAgentId = rawAgentId;
@@ -1179,7 +1046,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     } else if (existingHub && rawAgentId === HUB_SCHEDULE_OWNER) {
       isHubFlow = true;
       targetAgentId = existingHub.agent_id;
-    } else if (hasHubTopFields || args.task_template) {
+    } else if (hasHubTopFields) {
       isHubFlow = true;
       targetAgentId = rawAgentId;
     } else {
@@ -1187,8 +1054,9 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       targetAgentId = rawAgentId;
     }
 
-    const { task_template: _skipTplForTopCheck, ...topArgs } = args && typeof args === "object" ? args : {};
-    const forbiddenTop = controlKeysIn(topArgs);
+    const topControlCheck = { ...args };
+    delete topControlCheck.timeout_sec;
+    const forbiddenTop = controlKeysIn(topControlCheck);
     if (forbiddenTop.length) {
       throw makeToolError(
         `定时任务参数严禁包含执行控制字段: ${forbiddenTop.join(", ")}`,
@@ -1197,8 +1065,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       );
     }
     if (requestedDriver !== "edge") {
-      for (const k of Object.keys(topArgs)) {
-        if (DEPRECATED_HUB_TEMPLATE_KEYS.has(k) && topArgs[k] !== undefined) {
+      for (const k of Object.keys(args)) {
+        if (DEPRECATED_HUB_TEMPLATE_KEYS.has(k) && args[k] !== undefined) {
           throw makeToolError(
             k === "mode" ? "中台定时已统一为分步协作流，不再支持 mode 字段" : `中台定时已废除字段 ${k}，请直接使用 steps 配置步骤`,
             k === "mode" ? "invalid_mode" : "deprecated_template_field",
@@ -1219,44 +1087,34 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       body.run = Boolean(args.run_now);
     }
 
-    const hasInputText = args.input_text !== undefined || args.goal_text !== undefined;
-    const rawGoal = String(args.input_text ?? args.goal_text ?? "").trim();
     const hasAnyTemplateField =
-      args.task_template !== undefined || hasHubTopFields || hasInputText;
-
+      hasHubTopFields || SCHEDULE_TEMPLATE_KEYS.some((k) => args[k] !== undefined);
     if (hasAnyTemplateField) {
-      const normalizeTo = (val) =>
-        val === undefined
-          ? undefined
-          : (Array.isArray(val) ? val : [val]).map((x) => String(x || "").trim()).filter(Boolean);
-
-      if (args.task_template !== undefined && (typeof args.task_template !== "object" || args.task_template === null)) {
-        body.task_template = args.task_template;
-      } else {
-        const baseTpl =
-          args.task_template && typeof args.task_template === "object"
-            ? { ...args.task_template }
-            : existingRecord?.task_template && typeof existingRecord.task_template === "object"
-              ? { ...existingRecord.task_template }
-              : {};
-        if (args.steps !== undefined) {
-          baseTpl.steps = args.steps;
-          delete baseTpl.to;
-        } else if (args.to !== undefined) {
-          baseTpl.to = normalizeTo(args.to);
-          delete baseTpl.steps;
-        }
-        if (args.summarize_by !== undefined) baseTpl.summarize_by = String(args.summarize_by || "").trim();
-        if (args.summarize_prompt !== undefined) baseTpl.summarize_prompt = String(args.summarize_prompt || "").trim();
-        if (hasInputText) baseTpl.input_text = rawGoal;
-
-        body.task_template = baseTpl;
+      const baseTpl =
+        existingRecord?.task_template && typeof existingRecord.task_template === "object"
+          ? { ...existingRecord.task_template }
+          : {};
+      if (args.steps !== undefined) {
+        baseTpl.steps = args.steps;
+        delete baseTpl.to;
+      } else if (args.to !== undefined) {
+        baseTpl.to = (Array.isArray(args.to) ? args.to : [args.to]).map((x) => String(x || "").trim()).filter(Boolean);
+        delete baseTpl.steps;
       }
+      for (const k of SCHEDULE_TEMPLATE_KEYS) {
+        if (args[k] === undefined) continue;
+        if (k === "input_text" || k === "summarize_by" || k === "summarize_prompt" || k === "model") {
+          baseTpl[k] = String(args[k] ?? "").trim();
+        } else {
+          baseTpl[k] = args[k];
+        }
+      }
+      body.task_template = baseTpl;
     }
 
     if (!existingRecord && body.name === undefined && isHubFlow) {
       body.name =
-        String(rawGoal || body.task_template?.input_text || body.task_template?.title || "").trim().slice(0, 30) ||
+        String(body.task_template?.input_text || body.task_template?.title || "").trim().slice(0, 30) ||
         "中台定时任务";
     }
 
@@ -1285,7 +1143,6 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
   if (toolName === "a2a_delete_schedule") {
     assertSchedulesReady(ctx);
-    assertLeaderReadTool(ctx, "删除定时任务");
     touchActorSeen(store, ctx);
     const agentId = resolveScheduleAgentId(args, { required: false });
     const scheduleId = resolveScheduleId(args);
@@ -1305,14 +1162,10 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
   if (toolName === "a2a_run_schedule_now") {
     assertSchedulesReady(ctx);
-    assertLeaderReadTool(ctx, "立即触发定时任务");
     touchActorSeen(store, ctx);
     const agentId = resolveScheduleAgentId(args, { required: false });
     const scheduleId = resolveScheduleId(args);
-    const fromNode =
-      ctx.actorKind === "agent" || ctx.actorKind === "controller"
-        ? ctx.agentId
-        : "owner";
+    const fromNode = ctx.agentId;
     const trigOpts = {
       fromNode,
       source: "manual",
@@ -1331,13 +1184,10 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         ctx.schedules._assertHubActor(ctx.rawActor);
         trigRes = ctx.schedules.triggerNow(existing.agent_id, existing.id, trigOpts);
       } else {
-        if (ctx.actorKind !== "owner") {
-          if (ctx.schedules._isLeader(ctx.rawActor)) {
-            throw ctx.schedules._edgeSelfManagedError();
-          }
-          throw makeToolError("仅机主可立即触发外部自管定时任务", "owner_required", 403);
+        if (ctx.schedules._isLeader(ctx.rawActor)) {
+          throw ctx.schedules._edgeSelfManagedError();
         }
-        trigRes = ctx.schedules.triggerNow(existing.agent_id, existing.id, trigOpts);
+        throw makeToolError("仅机主可立即触发外部自管定时任务", "owner_required", 403);
       }
     } else {
       trigRes = ctx.schedules.triggerHubSchedule(scheduleId, trigOpts);
@@ -1347,60 +1197,6 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         (s) => s.id === trigRes.schedule.id && s.agent_id === trigRes.schedule.agent_id
       ) || trigRes.schedule;
     return { ok: true, ...trigRes, schedule: enriched };
-  }
-
-  if (toolName === "a2a_prepare_upload") {
-    if (!ctx.fileStore) throw makeToolError("FileStore 未就绪", "no_file_store", 500);
-    const name = String(args.name || "").trim();
-    if (!name) throw makeToolError("请提供文件名 name", "missing_name", 400);
-    const taskId = args.task_id ? String(args.task_id).trim() : null;
-    if (taskId) {
-      const targetTask = store.getTask(taskId);
-      if (!targetTask) throw makeToolError("关联任务不存在", "task_not_found", 404);
-      if (!actorCanSeeTask(ctx.rawActor, targetTask, store)) {
-        throw makeToolError("无权向该任务上传附件", "forbidden", 403);
-      }
-    }
-    const mime = String(args.mime || "").trim() || guessMimeByFilename(name);
-    const ownerNode = ctx.actorKind === "agent"
-      ? ctx.agentId
-      : ctx.actorKind === "device"
-        ? (ctx.agentId || ctx.rawActor.id)
-        : ctx.agentId && ctx.agentId !== "owner"
-          ? ctx.agentId
-          : "owner";
-    const meta = ctx.fileStore.prepare({
-      name,
-      mime,
-      size: args.size,
-      ownerNode,
-      taskId,
-    });
-    const hubUrl = typeof ctx.hubUrlResolver === "function" ? String(ctx.hubUrlResolver() || "") : "";
-    const uploadPath = "/api/v1/files";
-    const downloadPath = `/api/v1/files/${meta.id}`;
-    return {
-      ok: true,
-      pending: true,
-      inline_max_bytes: MCP_INLINE_MAX_BYTES,
-      file: {
-        ...meta,
-        download_path: downloadPath,
-        ...(hubUrl ? { download_url: `${hubUrl}${downloadPath}` } : {}),
-      },
-      upload_method: "POST",
-      upload_path: uploadPath,
-      ...(hubUrl ? { upload_url: `${hubUrl}${uploadPath}` } : {}),
-      upload_headers: {
-        "X-File-Id": meta.id,
-        "X-File-Name": encodeURIComponent(meta.name),
-        "X-File-Mime": meta.mime,
-        "Content-Type": "application/octet-stream",
-      },
-      message:
-        `请用同一凭据将 ${meta.size} 字节的原始文件 POST 到 ${uploadPath}，请求头必须带 X-File-Id: ${meta.id}。` +
-        `内联通道 a2a_upload_file 仅支持 ${MCP_INLINE_MAX_BYTES} 字节（512KB）以内的文件。上传完成后该 id 即成为正式 ${meta.uri}。`,
-    };
   }
 
   if (toolName === "a2a_upload_file") {
@@ -1425,13 +1221,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         throw makeToolError("无权向该任务上传附件", "forbidden", 403);
       }
     }
-    const ownerNode = ctx.actorKind === "agent"
-      ? ctx.agentId
-      : ctx.actorKind === "device"
-        ? (ctx.agentId || ctx.rawActor.id)
-        : ctx.agentId && ctx.agentId !== "owner"
-          ? ctx.agentId
-          : "owner";
+    const ownerNode = ctx.agentId;
     const meta = ctx.fileStore.put({
       buffer: buf,
       name,
@@ -1457,13 +1247,10 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     if (!fileId) {
       throw makeToolError("请提供有效的 file_id 或 hub://files/<id> uri", "invalid_file_id", 400);
     }
-    const pendingMeta = ctx.fileStore.getMeta(fileId);
-    if (!pendingMeta) throw makeToolError("文件不存在或已过期", "not_found", 404);
-    if (!actorCanAccessFile(ctx.rawActor, pendingMeta, store)) {
+    const meta = store.getFileMeta(fileId);
+    if (!meta) throw makeToolError("文件不存在或已过期", "not_found", 404);
+    if (!actorCanAccessFile(ctx.rawActor, meta, store)) {
       throw makeToolError("无权读取该文件", "forbidden", 403);
-    }
-    if (isPendingFileMeta(pendingMeta)) {
-      throw makeToolError("附件尚未完成上传，请先将原始字节 POST 到 /api/v1/files（请求头带 X-File-Id）", "file_upload_pending", 409);
     }
     const read = ctx.fileStore.readBuffer(fileId);
     if (!read) throw makeToolError("文件不存在或已过期", "not_found", 404);

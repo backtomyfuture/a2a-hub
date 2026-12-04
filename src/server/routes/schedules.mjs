@@ -1,34 +1,120 @@
-// 中台与执行端定时任务（含 Agent 作用域的 edge 打卡接口）。
+// 中台与执行端定时任务统一 REST 路由族（通过 agent_id / driver 区分 Hub 与 Edge，保留双模全部能力与权限边界）。
 
+import crypto from "node:crypto";
 import { readJsonBody, requireOwner, requireOwnerOrLeader, requireSelfOrOwner, sendError, sendJson } from "./helpers.mjs";
 
+function readRequestedAgentId(body, url) {
+  const raw = body?.agent_id ?? url.searchParams.get("agent_id") ?? url.searchParams.get("agent") ?? "";
+  return String(raw).trim();
+}
+
+function isHubManagerActor(actor) {
+  return actor?.kind === "owner" || actor?.kind === "controller" || (actor?.kind === "agent" && actor?.role === "leader");
+}
+
+function isSelfScheduleActor(actor) {
+  return actor?.kind === "agent" || actor?.kind === "controller";
+}
+
+function makeEdgeSlug(body = {}) {
+  const explicit = String(body.id || "").trim();
+  if (explicit) return explicit;
+  const raw = String(body.name || body.task_template?.title || "job")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `${raw || "job"}-${crypto.randomUUID().slice(0, 4)}`;
+}
+
+function formatEdgeMutedIds(list, agentId) {
+  return list
+    .filter((s) => s.driver === "edge" && s.agent_id === agentId && !s.enabled)
+    .map((s) => s.id);
+}
+
 export async function handleScheduleRoutes(ctx) {
-  const {
-    req, res, url, method, pathname, actor,
-    store, taskService, workflowService, broker, fileStore, webhooks, notifier, schedules,
-    approvalPublicKey, approvalPrivateKey, feishuApproval,
-    configDir, hubDeviceId, getOwnerToken, getHubUrl, curOwnerToken,
-    enrichStateSnapshot, formatAgentsPublicList, loggedDeprecatedKit,
-  } = ctx;
+  const { req, res, url, method, pathname, actor, store, schedules } = ctx;
   let m;
+
   if (method === "GET" && pathname === "/api/v1/schedules") {
-    if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可查看定时任务列表")) return true;
+    const requestedAgent = String(url.searchParams.get("agent_id") || url.searchParams.get("agent") || "").trim();
+    if (!isHubManagerActor(actor)) {
+      if (actor?.kind !== "agent") {
+        requireOwnerOrLeader(res, actor, "仅机主、总管或所属 Agent 可查看定时任务列表");
+        return true;
+      }
+      if (requestedAgent && requestedAgent !== actor.id) {
+        return sendError(res, 403, "无权查看其他 Agent 的定时条目", "forbidden");
+      }
+      const list = schedules ? schedules.listWithStatus(actor.id) : [];
+      return sendJson(res, 200, { ok: true, schedules: list, muted_schedules: formatEdgeMutedIds(list, actor.id) });
+    }
+    if (requestedAgent === "__hub__") {
+      const list = (schedules ? schedules.listWithStatus() : []).filter((s) => s.driver === "hub");
+      return sendJson(res, 200, { ok: true, schedules: list });
+    }
+    if (requestedAgent) {
+      const list = schedules ? schedules.listWithStatus(requestedAgent) : [];
+      return sendJson(res, 200, {
+        ok: true,
+        schedules: list,
+        muted_schedules: formatEdgeMutedIds(list, requestedAgent),
+      });
+    }
     return sendJson(res, 200, { ok: true, schedules: schedules ? schedules.listWithStatus() : [] });
   }
 
-  // 中台级定时编排 REST 接口（机主全权，总管 Agent 允许管理 driver=hub 且受 ≥30 分钟护栏约束；Edge 定时一律 403 edge_self_managed）
+  // 创建定时：未传 agent_id（或 __hub__）按 Hub 处理；传 agent_id 或 driver="edge" 按 Edge 处理；Agent/Controller 可省略 agent_id 绑定自身。
   if (method === "POST" && pathname === "/api/v1/schedules") {
-    if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可创建中台定时任务")) return true;
     const body = await readJsonBody(req);
+    const reqAgent = readRequestedAgentId(body, url);
+    let targetAgentId = "";
+    if (reqAgent && reqAgent !== "__hub__") {
+      targetAgentId = reqAgent;
+    } else if (body.driver === "edge") {
+      if (isSelfScheduleActor(actor)) {
+        targetAgentId = actor.id;
+      } else if (actor?.kind === "owner") {
+        return sendError(res, 400, "创建 Edge 定时任务时请指定 agent_id", "missing_agent_id");
+      } else {
+        return sendError(res, 403, "无权创建外部自管定时条目", "forbidden");
+      }
+    }
+
+    if (targetAgentId) {
+      if (!requireSelfOrOwner(res, actor, targetAgentId, "无权创建其他 Agent 的定时条目")) return true;
+      const resSch = schedules.upsertForAgent(targetAgentId, makeEdgeSlug(body), body, { actor });
+      return sendJson(res, 201, { ok: true, ...resSch });
+    }
+
+    if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可创建中台定时任务")) return true;
     const resSch = schedules.upsertHubSchedule(body.id || "", body, { actor });
     return sendJson(res, 201, { ok: true, ...resSch });
   }
 
   m = /^\/api\/v1\/schedules\/([A-Za-z0-9._-]+)\/trigger$/.exec(pathname);
   if (method === "POST" && m) {
-    if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可触发中台定时任务")) return true;
     const body = await readJsonBody(req);
+    const reqAgent = readRequestedAgentId(body, url);
+    const targetAgentId = reqAgent && reqAgent !== "__hub__" ? reqAgent : "";
     const fromNode = actor.kind === "agent" || actor.kind === "controller" ? actor.id : "owner";
+    if (targetAgentId) {
+      if (actor?.kind === "controller" || (actor?.kind === "agent" && actor?.role === "leader")) {
+        throw schedules._edgeSelfManagedError();
+      }
+      if (!requireOwner(res, actor)) return true;
+      const trigRes = schedules.triggerNow(targetAgentId, m[1], {
+        fromNode: "owner",
+        source: "manual",
+        title: body.title || "",
+        inputText: body.input_text || "",
+        contextId: body.context_id || "",
+        actor,
+      });
+      return sendJson(res, 200, { ok: true, ...trigRes });
+    }
+    if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可触发中台定时任务")) return true;
     const trigRes = schedules.triggerHubSchedule(m[1], {
       fromNode,
       source: "manual",
@@ -42,43 +128,38 @@ export async function handleScheduleRoutes(ctx) {
 
   m = /^\/api\/v1\/schedules\/([A-Za-z0-9._-]+)\/ack$/.exec(pathname);
   if (method === "POST" && m) {
+    const body = await readJsonBody(req);
+    const reqAgent = readRequestedAgentId(body, url);
+    const targetAgentId = reqAgent && reqAgent !== "__hub__" ? reqAgent : "";
+    if (targetAgentId) {
+      if (actor?.kind === "controller" || (actor?.kind === "agent" && actor?.role === "leader")) {
+        throw schedules._edgeSelfManagedError();
+      }
+      if (!requireOwner(res, actor)) return true;
+      const ackRes = schedules.acknowledge(targetAgentId, m[1], { actor });
+      return sendJson(res, 200, { ok: true, ...ackRes });
+    }
     if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可消除中台定时告警")) return true;
     const ackRes = schedules.ackHubSchedule(m[1], { actor });
     return sendJson(res, 200, { ok: true, ...ackRes });
   }
 
-  m = /^\/api\/v1\/schedules\/([A-Za-z0-9._-]+)$/.exec(pathname);
-  if (m) {
-    if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可修改或删除中台定时任务")) return true;
-    const scheduleId = m[1];
-    if (method === "PUT") {
-      const body = await readJsonBody(req);
-      const resSch = schedules.upsertHubSchedule(scheduleId, body, { actor });
-      return sendJson(res, 200, { ok: true, ...resSch });
-    }
-    if (method === "DELETE") {
-      const ok = schedules.deleteHubSchedule(scheduleId, { actor });
-      if (!ok) return sendError(res, 404, "定时条目不存在", "not_found");
-      return sendJson(res, 200, { ok: true });
-    }
-  }
-
-  // 极简短路径打卡入口：持专属 Agent Token 时自动识别身份，默认返回精简回包省 Token（传 full=1 返回完整详情）。
+  // Edge 定时打卡上报：Agent/Controller 自动绑定自身 actor.id，机主可传 agent_id；默认精简回包省 Token（full=1 返回完整详情）。
   m = /^\/api\/v1\/schedules\/([A-Za-z0-9._-]+)\/runs$/.exec(pathname);
   if (method === "POST" && m) {
     const scheduleId = m[1];
     const body = await readJsonBody(req);
     let targetAgentId = "";
-    if (actor.kind === "agent" || actor.kind === "controller") {
-      const requested = String(body.agent_id || "").trim();
+    if (isSelfScheduleActor(actor)) {
+      const requested = readRequestedAgentId(body, url);
       if (requested && requested !== actor.id) {
         return sendError(res, 403, "无权上报其他身份的定时运行状态", "forbidden");
       }
       targetAgentId = actor.id;
     } else if (actor.kind === "owner") {
-      targetAgentId = String(body.agent_id || url.searchParams.get("agent") || "").trim();
-      if (!targetAgentId) {
-        return sendError(res, 400, "使用机主 Token 调用短路径时请指定 agent_id", "missing_agent_id");
+      targetAgentId = readRequestedAgentId(body, url);
+      if (!targetAgentId || targetAgentId === "__hub__") {
+        return sendError(res, 400, "使用机主 Token 上报定时运行状态时请指定 agent_id", "missing_agent_id");
       }
     } else {
       return sendError(res, 403, "仅独立 Agent、控制端或机主可上报定时状态", "forbidden");
@@ -104,81 +185,48 @@ export async function handleScheduleRoutes(ctx) {
     });
   }
 
-  m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/schedules$/.exec(pathname);
-  if (method === "GET" && m) {
-    const agentId = m[1];
-    if (!requireSelfOrOwner(res, actor, agentId, "无权查看其他 Agent 的定时条目")) return true;
-    const list = schedules ? schedules.listWithStatus(agentId) : [];
-    const mutedSchedules = list
-      .filter((s) => s.driver === "edge" && s.agent_id === agentId && !s.enabled)
-      .map((s) => s.id);
-    return sendJson(res, 200, { ok: true, schedules: list, muted_schedules: mutedSchedules });
-  }
-
-  m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/schedules\/([A-Za-z0-9._-]+)\/runs$/.exec(pathname);
-  if (method === "POST" && m) {
-    const [, agentId, scheduleId] = m;
-    if (!requireSelfOrOwner(res, actor, agentId, "无权上报其他 Agent 的定时运行回执")) return true;
-    const body = await readJsonBody(req);
-    const idempotencyKey =
-      body.window_key ||
-      body.idempotency_key ||
-      body.client_token ||
-      req.headers["idempotency-key"] ||
-      "";
-    const runRes = schedules.recordEdgeRun(agentId, scheduleId, body, {
-      actor,
-      idempotencyKey,
-    });
-    if (url.searchParams.get("full") === "1" || body.full) {
-      return sendJson(res, 200, { ok: true, ...runRes });
+  m = /^\/api\/v1\/schedules\/([A-Za-z0-9._-]+)$/.exec(pathname);
+  if (m && (method === "PUT" || method === "DELETE")) {
+    const scheduleId = m[1];
+    const body = method === "PUT" ? await readJsonBody(req) : null;
+    const reqAgent = readRequestedAgentId(body, url);
+    let targetAgentId = "";
+    if (reqAgent && reqAgent !== "__hub__") {
+      targetAgentId = reqAgent;
+    } else if (body?.driver === "edge") {
+      if (isSelfScheduleActor(actor)) {
+        targetAgentId = actor.id;
+      } else if (actor?.kind === "owner") {
+        return sendError(res, 400, "修改 Edge 定时任务时请指定 agent_id", "missing_agent_id");
+      } else {
+        return sendError(res, 403, "无权修改外部自管定时条目", "forbidden");
+      }
+    } else if (reqAgent !== "__hub__" && body?.driver !== "hub" && isSelfScheduleActor(actor)) {
+      const ownEdge = store.getSchedule(actor.id, scheduleId);
+      if (ownEdge?.driver === "edge" || (!isHubManagerActor(actor) && !schedules?._findHubSchedule(scheduleId))) {
+        targetAgentId = actor.id;
+      }
     }
-    return sendJson(res, 200, {
-      ok: true,
-      outcome: runRes.outcome,
-      ...(runRes.task?.id ? { task_id: runRes.task.id } : {}),
-      ...(runRes.muted ? { muted: true } : {}),
-    });
-  }
 
-  m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/schedules\/([A-Za-z0-9._-]+)\/trigger$/.exec(pathname);
-  if (method === "POST" && m) {
-    if (!requireOwner(res, actor)) return true;
-    const [, agentId, scheduleId] = m;
-    const body = await readJsonBody(req);
-    const trigRes = schedules.triggerNow(agentId, scheduleId, {
-      fromNode: "owner",
-      source: "manual",
-      title: body.title || "",
-      inputText: body.input_text || "",
-      contextId: body.context_id || "",
-      actor,
-    });
-    return sendJson(res, 200, { ok: true, ...trigRes });
-  }
-
-  m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/schedules\/([A-Za-z0-9._-]+)\/ack$/.exec(pathname);
-  if (method === "POST" && m) {
-    if (!requireOwner(res, actor)) return true;
-    const [, agentId, scheduleId] = m;
-    const ackRes = schedules.acknowledge(agentId, scheduleId);
-    return sendJson(res, 200, { ok: true, ...ackRes });
-  }
-
-  m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/schedules\/([A-Za-z0-9._-]+)$/.exec(pathname);
-  if (m) {
-    const [, agentId, scheduleId] = m;
-    if (!requireSelfOrOwner(res, actor, agentId, "无权修改其他 Agent 的定时条目")) return true;
-    if (method === "PUT") {
-      const body = await readJsonBody(req);
-      const resSch = schedules.upsertForAgent(agentId, scheduleId, body, { actor });
-      return sendJson(res, 200, { ok: true, ...resSch });
-    }
-    if (method === "DELETE") {
-      const ok = schedules.deleteForAgent(agentId, scheduleId, { actor });
+    if (targetAgentId) {
+      if (!requireSelfOrOwner(res, actor, targetAgentId, "无权修改其他 Agent 的定时条目")) return true;
+      if (method === "PUT") {
+        const resSch = schedules.upsertForAgent(targetAgentId, scheduleId, body, { actor });
+        return sendJson(res, 200, { ok: true, ...resSch });
+      }
+      const ok = schedules.deleteForAgent(targetAgentId, scheduleId, { actor });
       if (!ok) return sendError(res, 404, "定时条目不存在", "not_found");
       return sendJson(res, 200, { ok: true });
     }
+
+    if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可修改或删除中台定时任务")) return true;
+    if (method === "PUT") {
+      const resSch = schedules.upsertHubSchedule(scheduleId, body, { actor });
+      return sendJson(res, 200, { ok: true, ...resSch });
+    }
+    const ok = schedules.deleteHubSchedule(scheduleId, { actor });
+    if (!ok) return sendError(res, 404, "定时条目不存在", "not_found");
+    return sendJson(res, 200, { ok: true });
   }
   return false;
 }

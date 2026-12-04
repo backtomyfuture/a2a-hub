@@ -17,7 +17,7 @@ import {
   saveWorkersJson,
 } from "../../core/config.mjs";
 import { shellQuote } from "../../core/receipt.mjs";
-import { buildDeviceJoinCommands } from "../../core/templates.mjs";
+import { buildDeviceJoinCommands } from "../../templates/index.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { readJsonBody, requireOwner, sendError, sendJson } from "./helpers.mjs";
 
@@ -43,13 +43,7 @@ function extractBinFromCommand(command) {
 }
 
 export async function handleDeviceRoutes(ctx) {
-  const {
-    req, res, url, method, pathname, actor,
-    store, taskService, workflowService, broker, fileStore, webhooks, notifier, schedules,
-    approvalPublicKey, approvalPrivateKey, feishuApproval,
-    configDir, hubDeviceId, getOwnerToken, getHubUrl, curOwnerToken,
-    enrichStateSnapshot, formatAgentsPublicList, loggedDeprecatedKit,
-  } = ctx;
+  const { req, res, url, method, pathname, actor, store, broker, configDir, hubDeviceId, getHubUrl } = ctx;
   let m;
   if (method === "GET" && pathname === "/api/v1/devices") {
     if (!requireOwner(res, actor)) return true;
@@ -409,7 +403,6 @@ export async function handleDeviceRoutes(ctx) {
     return sendJson(res, 200, {
       ok: true,
       ...synced,
-      approval_public_key: approvalPublicKey,
     });
   }
 

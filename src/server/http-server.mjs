@@ -9,7 +9,6 @@ import {
 import {
   MCP_PROTOCOL_VERSION,
   handleMcpRpcMessage,
-  resolveMcpActorContext,
 } from "../core/mcp-server.mjs";
 import {
   ControllerPresence,
@@ -22,7 +21,6 @@ import {
   checkSpoofedHeader,
   createSessionCookieValue,
   resolveRequestActor,
-  timingSafeEqualStr,
 } from "./auth.mjs";
 import { handleApprovalLinkRequest } from "./approval-page.mjs";
 import {
@@ -58,6 +56,24 @@ function isJsonRpcProtocolError(rpcRes) {
   return code === -32700 || code === -32600 || code === -32601 || code === -32602;
 }
 
+function sendMcpUnauthorized(req, res, getHubUrl, { invalidToken = false } = {}) {
+  const origin = resolveOAuthOrigin(req, getHubUrl);
+  const resourceMetaUrl = `${origin}/.well-known/oauth-protected-resource/api/v1/mcp`;
+  const wwwAuth = invalidToken
+    ? `Bearer realm="a2a-hub", resource_metadata="${resourceMetaUrl}", error="invalid_token"`
+    : `Bearer realm="a2a-hub", resource_metadata="${resourceMetaUrl}"`;
+  return sendJson(
+    res,
+    401,
+    {
+      ok: false,
+      error: "unauthorized",
+      message: invalidToken ? "无效的 OAuth 访问令牌" : "未登录或缺少 OAuth 2.1 Bearer Token",
+    },
+    { "WWW-Authenticate": wwwAuth }
+  );
+}
+
 export function startHubHttpServer({
   configDir,
   hubDeviceId = "",
@@ -71,8 +87,7 @@ export function startHubHttpServer({
   schedules,
   approvalLinks = null,
   feishuApproval = null,
-  approvalPublicKey = "",
-  approvalPrivateKey = null,
+  serverSecret = "",
   ownerToken = "",
   listen = "0.0.0.0:8787",
   hubUrlResolver = null,
@@ -84,9 +99,8 @@ export function startHubHttpServer({
   const oaService = oauthService || new OAuthService({
     store,
     controllerPresence: presence,
-    approvalPrivateKey,
+    serverSecret,
   });
-  const loggedDeprecatedKit = new Set();
   const loopbackLogin = createLoopbackLoginIssuer();
   const getHubUrl = () => {
     if (typeof hubUrlResolver === "function") return String(hubUrlResolver() || "");
@@ -105,7 +119,6 @@ export function startHubHttpServer({
     schedules,
     getHubUrl,
     getOwnerToken,
-    approvalPublicKey,
     notifier,
   };
   const enrichStateSnapshot = (now) => enrichStateSnapshotView(viewDeps, now);
@@ -130,8 +143,7 @@ export function startHubHttpServer({
       webhooks,
       notifier,
       schedules,
-      approvalPublicKey,
-      approvalPrivateKey,
+      serverSecret,
       feishuApproval,
       configDir,
       hubDeviceId,
@@ -140,20 +152,18 @@ export function startHubHttpServer({
       curOwnerToken,
       enrichStateSnapshot,
       formatAgentsPublicList,
-      loggedDeprecatedKit,
       controllerPresence: presence,
       oauthService: oaService,
     };
 
-    // open 免密模式下关闭 /api/v1/mcp CORS，防止本机免密时任意网页跨域读取 MCP 响应。
-    if (pathname === "/api/v1/mcp" && Boolean(curOwnerToken)) {
+    if (pathname === "/api/v1/mcp") {
       res.setHeader("Access-Control-Allow-Origin", "*");
       res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id");
       if (method === "OPTIONS") {
         res.writeHead(204, {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, Mcp-Protocol-Version, X-A2A-Node, X-A2A-Role, X-A2A-Mcp-Transport, X-A2A-Mcp-Session",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, Mcp-Protocol-Version, X-A2A-Node, X-A2A-Mcp-Transport, X-A2A-Mcp-Session",
           "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
           "Access-Control-Max-Age": "600",
           "Cache-Control": "no-store",
@@ -169,29 +179,17 @@ export function startHubHttpServer({
     const actor = resolveRequestActor(req, {
       ownerToken: curOwnerToken,
       store,
-      approvalPrivateKey,
-      allowQueryToken: pathname === "/api/v1/mcp",
+      serverSecret,
       now: oaService.now(),
     });
     if (!actor.authenticated) {
-      if (pathname === "/api/v1/mcp" && curOwnerToken) {
-        const origin = resolveOAuthOrigin(req, getHubUrl);
-        const resourceMetaUrl = `${origin}/.well-known/oauth-protected-resource/api/v1/mcp`;
-        const wwwAuth = actor.invalidToken
-          ? `Bearer realm="a2a-hub", resource_metadata="${resourceMetaUrl}", error="invalid_token"`
-          : `Bearer realm="a2a-hub", resource_metadata="${resourceMetaUrl}"`;
-        return sendJson(
-          res,
-          401,
-          {
-            ok: false,
-            error: "unauthorized",
-            message: actor.invalidToken ? "无效的访问令牌" : "未登录或缺少 Bearer Token",
-          },
-          { "WWW-Authenticate": wwwAuth }
-        );
+      if (pathname === "/api/v1/mcp") {
+        return sendMcpUnauthorized(req, res, getHubUrl, { invalidToken: Boolean(actor.invalidToken) });
       }
       return sendError(res, 401, actor.invalidToken ? "无效的访问令牌" : "未登录或缺少 Bearer Token", "unauthorized");
+    }
+    if (pathname === "/api/v1/mcp" && (!actor.viaOAuth || (actor.kind !== "agent" && actor.kind !== "controller"))) {
+      return sendMcpUnauthorized(req, res, getHubUrl, { invalidToken: Boolean(req.headers.authorization) });
     }
     const spoofErr = checkSpoofedHeader(req, actor);
     if (spoofErr) {
@@ -211,14 +209,24 @@ export function startHubHttpServer({
 
     const ctx = { ...ctxBase, actor };
 
-    // ---- 2.5 原生 Streamable HTTP MCP 网关入口 (JSON-RPC 2.0) ----
+    // ---- 2.5 原生 Streamable HTTP MCP 网关入口 (JSON-RPC 2.0，纯 OAuth 2.1) ----
     if (pathname === "/api/v1/mcp") {
-      const requestedAgentId = req.headers["x-a2a-node"] || url.searchParams.get("agent") || "";
-      const requestedRole = req.headers["x-a2a-role"] || url.searchParams.get("role") || "";
-      const mcpCtx = resolveMcpActorContext(actor, store, {
-        requestedAgentId,
-        requestedRole,
-      });
+      const mcpCtx = actor.kind === "controller"
+        ? {
+            actorKind: "controller",
+            agentId: actor.id,
+            role: "controller",
+            agent: null,
+            controller: actor.controller,
+            rawActor: actor,
+          }
+        : {
+            actorKind: "agent",
+            agentId: actor.id,
+            role: actor.role || "worker",
+            agent: actor.agent,
+            rawActor: actor,
+          };
       const touchControllerPresence = (clientLabel = "") => {
         if (mcpCtx.actorKind !== "controller") return;
         const controller = mcpCtx.controller || store.getController(mcpCtx.agentId);
@@ -349,16 +357,15 @@ export function startHubHttpServer({
       const url = new URL(req.url || "/", "http://127.0.0.1");
       const pathname = url.pathname;
 
-      // 本机一次性登录码（?login=）或兼容旧的 ?token= 机主口令：核验后种入 HttpOnly 会话 Cookie，302 到干净的 /。
+      // 本机一次性登录码（?login=）：核验后种入 HttpOnly 会话 Cookie，302 到干净的 /。
       if ((req.method || "GET") === "GET" && pathname === "/") {
         const loginCode = url.searchParams.get(LOOPBACK_LOGIN_QUERY);
-        const qToken = url.searchParams.get("token");
         const curOwnerToken = getOwnerToken();
         if (loginCode) {
           if (curOwnerToken) {
             const consumed = loopbackLogin.consume(loginCode, req);
             if (consumed.ok) {
-              const cookieVal = createSessionCookieValue(curOwnerToken, approvalPrivateKey);
+              const cookieVal = createSessionCookieValue(curOwnerToken, serverSecret);
               res.writeHead(302, {
                 Location: "/",
                 "Set-Cookie": buildSetSessionCookieHeader(req, cookieVal),
@@ -372,16 +379,6 @@ export function startHubHttpServer({
           // 不种 Cookie，也不向远端泄露码的具体失败原因。
           res.writeHead(302, {
             Location: "/",
-            "Cache-Control": "no-store",
-          });
-          res.end();
-          return;
-        }
-        if (qToken && curOwnerToken && timingSafeEqualStr(qToken, curOwnerToken)) {
-          const cookieVal = createSessionCookieValue(curOwnerToken, approvalPrivateKey);
-          res.writeHead(302, {
-            Location: "/",
-            "Set-Cookie": buildSetSessionCookieHeader(req, cookieVal),
             "Cache-Control": "no-store",
           });
           res.end();
@@ -409,7 +406,7 @@ export function startHubHttpServer({
         getHubUrl,
         getOwnerToken,
         curOwnerToken: getOwnerToken(),
-        approvalPrivateKey,
+        serverSecret,
       })) {
         return;
       }

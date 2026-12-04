@@ -1,7 +1,7 @@
 // 一次性审批链接的落地页：GET 只展示确认页，POST 才真正决定。
 // 聊天软件和邮件客户端会预抓取链接（GET），所以绝不能在 GET 上做任何状态变更。
 
-import { extractLastAuthRequest } from "../core/approval-sign.mjs";
+import { extractLastAuthRequest } from "../core/server-secret.mjs";
 
 const MAX_FORM_BYTES = 16 * 1024;
 

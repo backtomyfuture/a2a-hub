@@ -9,7 +9,6 @@ export const meta = {
   transport: "longpoll",
   poll_interval_min: 2,
   connect_mode: "http",
-  preferred_connect: "http",
   badge: "Leader · VM 自愈保活",
   summary_hint: "云端主调度 Agent，负责拆解目标并编排本机与云端 Worker 协同完成",
   hint: "Muse 临时云 VM：官方 ah CLI + ah service --ensure + runtime hook 每 5 秒自愈保活，所有文件仅放家目录",

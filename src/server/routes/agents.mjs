@@ -8,7 +8,7 @@ import {
   findTemplate,
   loadAgentTemplates,
   resolveTemplateConnectMode,
-} from "../../core/templates.mjs";
+} from "../../templates/index.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
 import {
@@ -43,10 +43,7 @@ function buildOnboardingResponseFields({ hubUrl, agent, token, template }) {
 export async function handleAgentRoutes(ctx) {
   const {
     req, res, url, method, pathname, actor,
-    store, taskService, workflowService, broker, fileStore, webhooks, notifier, schedules,
-    approvalPublicKey, approvalPrivateKey, feishuApproval,
-    configDir, hubDeviceId, getOwnerToken, getHubUrl, curOwnerToken,
-    enrichStateSnapshot, formatAgentsPublicList, loggedDeprecatedKit,
+    store, taskService, broker, webhooks, configDir, hubDeviceId, getHubUrl, formatAgentsPublicList,
   } = ctx;
   let m;
   if (method === "GET" && pathname === "/api/v1/templates") {
@@ -89,6 +86,7 @@ export async function handleAgentRoutes(ctx) {
     const defaultThinking = normalizeThinkingLevel(body.default_thinking ?? "", { strict: true });
     const thinkingLevels = body.thinking_levels !== undefined ? normalizeThinkingLevelsList(body.thinking_levels) : [];
 
+    const connectMode = resolveTemplateConnectMode(tpl);
     const { agent, token } = store.createAgent({
       id,
       kind: body.kind === "independent" ? "independent" : "cloud",
@@ -115,20 +113,20 @@ export async function handleAgentRoutes(ctx) {
       webhook_secret: String(body.webhook_secret || ""),
       webhook_header: String(body.webhook_header || tpl.webhook_header || "X-A2A-Signature"),
       enabled: body.enabled !== undefined ? Boolean(body.enabled) : true,
-      issueToken: true,
+      issueToken: connectMode !== "mcp",
     });
 
     const onboardingFields = buildOnboardingResponseFields({
       hubUrl: getHubUrl(),
       agent,
-      token,
+      token: token ?? "",
       template: tpl,
     });
 
     return sendJson(res, 201, {
       ok: true,
       agent,
-      token,
+      token: token ?? null,
       hub_url: getHubUrl(),
       ...onboardingFields,
     });
@@ -190,7 +188,6 @@ export async function handleAgentRoutes(ctx) {
     return sendJson(res, 200, {
       ok: true,
       agent: store.getAgent(updated.id),
-      approval_public_key: approvalPublicKey,
       muted_schedules: mutedSchedules,
     });
   }
@@ -238,6 +235,9 @@ export async function handleAgentRoutes(ctx) {
       }
       const existing = store.getAgent(agentId);
       if (!existing) return sendError(res, 404, "Agent 不存在", "not_found");
+      if (existing.kind === "controller") {
+        return sendError(res, 400, "控制端请通过撤销授权接口管理，不可修改配置", "controller_forbidden");
+      }
       const updated = store.updateAgent(agentId, patch);
       if (hubDeviceId && existing.kind === "device-worker" && existing.device_id === hubDeviceId) {
         const workers = loadWorkersJson(configDir);
@@ -267,9 +267,12 @@ export async function handleAgentRoutes(ctx) {
     if (method === "DELETE") {
       if (!requireOwner(res, actor)) return true;
       const existing = store.getAgent(agentId);
+      if (existing?.kind === "controller") {
+        return sendError(res, 400, "控制端请通过撤销授权接口管理，不可直接删除", "controller_forbidden");
+      }
       const ok = store.deleteAgent(agentId);
       if (!ok) return sendError(res, 404, "Agent 不存在", "not_found");
-      ctx.oauthService?.clearGraceCacheForActor?.("agent", agentId);
+      ctx.oauthService?.clearGraceCacheForActor?.(agentId);
       if (hubDeviceId && existing?.kind === "device-worker" && existing.device_id === hubDeviceId) {
         const workers = loadWorkersJson(configDir).filter((w) => w && w.key !== existing.worker_key);
         saveWorkersJson(configDir, workers);
@@ -283,9 +286,9 @@ export async function handleAgentRoutes(ctx) {
     if (!requireOwner(res, actor)) return true;
     const [, agentId, grantId] = m;
     const ag = store.getAgent(agentId);
-    if (!ag) return sendError(res, 404, "Agent 不存在", "not_found");
+    if (!ag || ag.kind === "controller") return sendError(res, 404, "Agent 不存在", "not_found");
     const grant = store.getOAuthGrant(grantId);
-    if (!grant || grant.actor_kind !== "agent" || grant.actor_id !== agentId) {
+    if (!grant || grant.actor_id !== agentId) {
       return sendError(res, 404, "OAuth 授权连接不存在", "not_found");
     }
     const revoked = ctx.oauthService
@@ -297,10 +300,23 @@ export async function handleAgentRoutes(ctx) {
   m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/rotate-token$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
+    const existing = store.getAgent(m[1]);
+    if (!existing) return sendError(res, 404, "Agent 不存在", "not_found");
+    if (existing.kind === "controller") {
+      return sendError(res, 400, "控制端请使用 OAuth 授权，不支持静态 Token 轮换", "controller_forbidden");
+    }
+    const tpl = findTemplate(configDir, existing.platform);
+    if (resolveTemplateConnectMode(tpl) === "mcp") {
+      return sendError(
+        res,
+        400,
+        "MCP Agent 已统一使用 OAuth 2.1 授权，不支持静态 Token，请在客户端重新发起 OAuth 登录",
+        "oauth_only_agent"
+      );
+    }
     const rotated = store.rotateAgentToken(m[1]);
     if (!rotated) return sendError(res, 404, "Agent 不存在", "not_found");
-    ctx.oauthService?.clearGraceCacheForActor?.("agent", m[1]);
-    const tpl = findTemplate(configDir, rotated.agent.platform);
+    ctx.oauthService?.clearGraceCacheForActor?.(m[1]);
     const onboardingFields = buildOnboardingResponseFields({
       hubUrl: getHubUrl(),
       agent: rotated.agent,
@@ -314,9 +330,13 @@ export async function handleAgentRoutes(ctx) {
   if (method === "GET" && m) {
     if (!requireOwner(res, actor)) return true;
     const ag = store.getAgent(m[1]);
-    if (!ag) return sendError(res, 404, "Agent 不存在", "not_found");
+    if (!ag || ag.kind === "controller") return sendError(res, 404, "Agent 不存在", "not_found");
     const tpl = findTemplate(configDir, ag.platform);
-    const placeholderTok = `<使用已有 Token(${ag.token_prefix})；若遗忘请点击「重新生成 Token」>`;
+    const connectMode = resolveTemplateConnectMode(tpl);
+    const placeholderTok =
+      connectMode === "mcp"
+        ? ""
+        : `<使用已有 Token(${ag.token_prefix})；若遗忘请点击「重新生成 Token」>`;
     const onboardingFields = buildOnboardingResponseFields({
       hubUrl: getHubUrl(),
       agent: ag,
@@ -391,17 +411,6 @@ export async function handleAgentRoutes(ctx) {
       paused: !refreshed?.enabled,
       tasks: tasksAfter,
     });
-  }
-
-  m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/inbox$/.exec(pathname);
-  if (method === "GET" && m) {
-    const agentId = m[1];
-    if (!requireSelfOrOwner(res, actor, agentId, "无权读取其他 Agent 的收件箱")) return true;
-    const ag = store.getAgent(agentId);
-    if (!ag) return sendError(res, 404, "Agent 不存在", "not_found");
-    store.touchAgentSeen(agentId);
-    const tasks = store.listTasks({ to_agent_id: agentId, limit: 100 });
-    return sendJson(res, 200, { ok: true, agent: ag, tasks });
   }
 
   m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/updates$/.exec(pathname);

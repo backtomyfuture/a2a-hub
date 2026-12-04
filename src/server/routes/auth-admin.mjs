@@ -1,13 +1,10 @@
-// 控制台状态、长轮询、Skill/Kit 与机主设置。
+// 控制台状态、长轮询与机主设置。
 
-import fs from "node:fs";
-import path from "node:path";
 import { loadAppEnv, writeLockedAppEnvVars } from "../../core/config.mjs";
 import { resolveApprovalSettings } from "../../core/approval-links.mjs";
 import { buildHubBrief } from "../../core/hub-health.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
 import {
-  SKILLS_ROOT,
   readJsonBody,
   requireOwner,
   requireOwnerOrLeader,
@@ -18,10 +15,10 @@ import {
 export async function handleAuthAdminRoutes(ctx) {
   const {
     req, res, url, method, pathname, actor,
-    store, taskService, workflowService, broker, fileStore, webhooks, notifier, schedules,
-    approvalPublicKey, approvalPrivateKey, feishuApproval,
-    configDir, hubDeviceId, getOwnerToken, getHubUrl, curOwnerToken,
-    enrichStateSnapshot, formatAgentsPublicList, loggedDeprecatedKit,
+    store, broker, notifier, schedules,
+    feishuApproval,
+    configDir, getHubUrl, curOwnerToken,
+    enrichStateSnapshot,
   } = ctx;
   if (method === "GET" && pathname === "/api/v1/status/brief") {
     if (!requireOwnerOrLeader(res, actor, "仅机主或 Leader Agent 可查看中台健康简报")) return true;
@@ -56,58 +53,12 @@ export async function handleAuthAdminRoutes(ctx) {
     return sendJson(res, 200, { ok: true, ...resWait });
   }
 
-  // ---- 4. Skills 与脚本套件 ----
-  if (method === "GET" && pathname === "/api/v1/skills") {
-    const names = ["ah", "ah-inbox", "a2a-leader", "a2a-worker"].filter((n) =>
-      fs.existsSync(path.join(SKILLS_ROOT, n, "SKILL.md"))
-    );
-    return sendJson(res, 200, { ok: true, skills: names });
-  }
-
-  let m = /^\/api\/v1\/skills\/([A-Za-z0-9._-]+)$/.exec(pathname);
-  if (method === "GET" && m) {
-    const skillFile = path.resolve(SKILLS_ROOT, m[1], "SKILL.md");
-    if (!skillFile.startsWith(SKILLS_ROOT + path.sep) || !fs.existsSync(skillFile)) {
-      return sendError(res, 404, "Skill 不存在", "not_found");
-    }
-    const md = fs.readFileSync(skillFile, "utf8");
-    res.writeHead(200, {
-      "Content-Type": "text/markdown; charset=utf-8",
-      "Cache-Control": "no-cache",
-    });
-    res.end(md);
-    return true;
-  }
-
-  m = /^\/api\/v1\/kit\/(a2a_check\.(?:py|sh))$/.exec(pathname);
-  if (method === "GET" && m) {
-    const kitPath = path.resolve(SKILLS_ROOT, "a2a-check", m[1]);
-    if (!kitPath.startsWith(SKILLS_ROOT + path.sep) || !fs.existsSync(kitPath)) {
-      return sendError(res, 404, "脚本不存在", "not_found");
-    }
-    // 保留老节点兼容并记录弃用观测日志（按文件+调用方去重限频，避免旧轮询节点刷屏），确认存量无访问后再下线
-    const kitWarnKey = `${m[1]}:${actor.kind}:${actor.id || "-"}`;
-    if (!loggedDeprecatedKit.has(kitWarnKey)) {
-      loggedDeprecatedKit.add(kitWarnKey);
-      console.warn?.(`[a2a-hub] deprecated /api/v1/kit/${m[1]} accessed by ${actor.kind}:${actor.id || "-"}`);
-    }
-    res.writeHead(200, {
-      "Content-Type": "text/plain; charset=utf-8",
-      "Cache-Control": "no-cache",
-      Deprecation: "true",
-    });
-    res.end(fs.readFileSync(kitPath, "utf8"));
-    return true;
-  }
-
-
   if (method === "GET" && pathname === "/api/v1/admin/settings") {
     if (!requireOwner(res, actor)) return true;
     const appEnv = loadAppEnv(configDir);
     return sendJson(res, 200, {
       ok: true,
       hub_url: getHubUrl(),
-      public_key: approvalPublicKey,
       auth_required: Boolean(curOwnerToken),
       notifier: {
         feishu_webhook: appEnv.AH_FEISHU_WEBHOOK || "",

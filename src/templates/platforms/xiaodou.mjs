@@ -9,7 +9,6 @@ export const meta = {
   transport: "poll",
   poll_interval_min: 60,
   connect_mode: "http",
-  preferred_connect: "http",
   badge: "Worker · 60分沙箱",
   summary_hint: "豆包工作独立 Linux 沙箱 Agent，擅长本地工具执行、资料整理与小时级定时接单",
   hint: "豆包工作独立 Linux 沙箱（60 分钟定时）：ah CLI + 0600 凭据存 ~/.a2a-hub-<id>，不写进 chats 对话产物目录",

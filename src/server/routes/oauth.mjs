@@ -385,15 +385,10 @@ export async function handleOAuthRoutes(ctx) {
     oauthService,
     getHubUrl,
     curOwnerToken,
-    approvalPrivateKey,
+    serverSecret,
   } = ctx;
 
   if (!isOAuthPath(pathname)) return false;
-
-  // open 免密模式下关闭全部 OAuth 发现与授权端点，客户端直接免鉴权连 /api/v1/mcp。
-  if (!curOwnerToken) {
-    return sendError(res, 404, "免密模式下未启用 OAuth", "oauth_disabled");
-  }
 
   // ---- 1. RFC 9728 受保护资源元数据 ----
   if (
@@ -529,7 +524,7 @@ export async function handleOAuthRoutes(ctx) {
     const sessionActor = resolveRequestActor(req, {
       ownerToken: curOwnerToken,
       store,
-      approvalPrivateKey,
+      serverSecret,
     });
     const isOwnerLoggedIn = Boolean(sessionActor.authenticated && sessionActor.kind === "owner");
 
@@ -617,7 +612,7 @@ export async function handleOAuthRoutes(ctx) {
       }
 
       oauthService.clearOwnerAuthFailures(clientIp);
-      const cookieVal = createSessionCookieValue(curOwnerToken, approvalPrivateKey);
+      const cookieVal = createSessionCookieValue(curOwnerToken, serverSecret);
       sessionSetCookie = buildSetSessionCookieHeader(req, cookieVal);
     }
 
@@ -656,8 +651,8 @@ export async function handleOAuthRoutes(ctx) {
       if (!ag) {
         return sendHtmlError(res, 400, "Agent 不存在", "所选 Agent 未在 Hub 注册。");
       }
-      if (ag.kind === "device-worker") {
-        return sendHtmlError(res, 403, "禁止绑定的身份类型", "本机 CLI 执行器（device-worker）不可直接作为 OAuth 客户端身份。");
+      if (ag.kind === "device-worker" || ag.kind === "controller") {
+        return sendHtmlError(res, 403, "禁止绑定的身份类型", "本机 CLI 执行器或控制端不可直接作为独立 Agent 绑定。");
       }
       targetKind = "agent";
       targetId = ag.id;

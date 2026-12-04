@@ -1,7 +1,6 @@
 // 中转附件上传、元数据与下载。
 
 import { actorCanAccessFile, actorCanSeeTask } from "../auth.mjs";
-import { isPendingFileMeta } from "../../store/files.mjs";
 import {
   MAX_UPLOAD_BYTES,
   readJsonBody,
@@ -11,13 +10,7 @@ import {
 } from "./helpers.mjs";
 
 export async function handleFileRoutes(ctx) {
-  const {
-    req, res, url, method, pathname, actor,
-    store, taskService, workflowService, broker, fileStore, webhooks, notifier, schedules,
-    approvalPublicKey, approvalPrivateKey, feishuApproval,
-    configDir, hubDeviceId, getOwnerToken, getHubUrl, curOwnerToken,
-    enrichStateSnapshot, formatAgentsPublicList, loggedDeprecatedKit,
-  } = ctx;
+  const { req, res, url, method, pathname, actor, store, fileStore, getHubUrl } = ctx;
   let m;
   if (method === "POST" && pathname === "/api/v1/files") {
     if (!fileStore) return sendError(res, 500, "FileStore 未就绪", "no_file_store");
@@ -28,7 +21,6 @@ export async function handleFileRoutes(ctx) {
     let name = headerName != null && String(headerName).trim() !== "" ? String(headerName) : undefined;
     let mime = headerMime != null && String(headerMime).trim() !== "" ? String(headerMime) : undefined;
     let taskId = req.headers["x-task-id"] ? String(req.headers["x-task-id"]) : null;
-    let fileId = String(req.headers["x-file-id"] || url.searchParams.get("file_id") || "").trim();
     if (ct.includes("application/json")) {
       const body = await readJsonBody(req);
       if (!body.content_base64 && body.content === undefined) {
@@ -40,7 +32,6 @@ export async function handleFileRoutes(ctx) {
       if (body.name) name = String(body.name);
       if (body.mime) mime = String(body.mime);
       if (body.task_id) taskId = String(body.task_id);
-      if (body.file_id) fileId = String(body.file_id).trim();
     } else {
       buf = await readRawBody(req, MAX_UPLOAD_BYTES);
       if (name) {
@@ -57,22 +48,13 @@ export async function handleFileRoutes(ctx) {
       }
     }
     const explicitMime = mime ? (mime.split(";")[0].trim() || undefined) : undefined;
-    const meta = fileId
-      ? fileStore.complete(fileId, {
-          buffer: buf,
-          name,
-          mime: explicitMime,
-          ownerNode: actor.id,
-          taskId,
-          actor,
-        })
-      : fileStore.put({
-          buffer: buf,
-          name: name || "file.bin",
-          mime: explicitMime || ct.split(";")[0].trim() || "application/octet-stream",
-          ownerNode: actor.id,
-          taskId,
-        });
+    const meta = fileStore.put({
+      buffer: buf,
+      name: name || "file.bin",
+      mime: explicitMime || ct.split(";")[0].trim() || "application/octet-stream",
+      ownerNode: actor.id,
+      taskId,
+    });
     const downloadPath = `/api/v1/files/${meta.id}`;
     return sendJson(res, 201, {
       ok: true,
@@ -87,7 +69,7 @@ export async function handleFileRoutes(ctx) {
   m = /^\/api\/v1\/files\/([a-f0-9]{16,64})\/meta$/.exec(pathname);
   if (method === "GET" && m) {
     if (!fileStore) return sendError(res, 500, "FileStore 未就绪", "no_file_store");
-    const meta = fileStore.getMeta(m[1]);
+    const meta = store.getFileMeta(m[1]);
     if (!meta) return sendError(res, 404, "文件不存在或已过期", "not_found");
     if (!actorCanAccessFile(actor, meta, store)) {
       return sendError(res, 403, "无权访问该文件元数据", "forbidden");
@@ -106,13 +88,10 @@ export async function handleFileRoutes(ctx) {
   m = /^\/api\/v1\/files\/([a-f0-9]{16,64})$/.exec(pathname);
   if (method === "GET" && m) {
     if (!fileStore) return sendError(res, 500, "FileStore 未就绪", "no_file_store");
-    const meta = fileStore.getMeta(m[1]);
+    const meta = store.getFileMeta(m[1]);
     if (!meta) return sendError(res, 404, "文件不存在或已过期", "not_found");
     if (!actorCanAccessFile(actor, meta, store)) {
       return sendError(res, 403, "无权下载该文件", "forbidden");
-    }
-    if (isPendingFileMeta(meta)) {
-      return sendError(res, 409, "附件尚未完成上传，请先将原始字节 POST 到 /api/v1/files（请求头带 X-File-Id）", "file_upload_pending");
     }
     const read = fileStore.readBuffer(m[1]);
     if (!read) return sendError(res, 404, "文件不存在或已过期", "not_found");

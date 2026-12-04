@@ -2,7 +2,7 @@
 
 import { controlKeysIn } from "../../core/config.mjs";
 import { buildDispatchWarnings } from "../../core/hub-health.mjs";
-import { presentThreadForReader } from "../../core/mcp/present.mjs";
+import { presentThreadForReader } from "../../core/task-present.mjs";
 import {
   actorCanControlTaskAsSender,
   actorCanOperateTaskAsWorker,
@@ -18,14 +18,30 @@ import {
   sendJson,
 } from "./helpers.mjs";
 
+function resolveClaimTargetIds(actor, store, body = {}, { forQueue = false } = {}) {
+  if (actor.kind === "agent") return [actor.id];
+  if (actor.kind === "device") {
+    const list = store.listAgents({ device_id: actor.id });
+    const devIds = (forQueue ? list.filter((a) => a.enabled) : list).map((a) => a.id);
+    if (forQueue && Array.isArray(body.agent_ids) && body.agent_ids.length) {
+      return body.agent_ids.filter((id) => devIds.includes(id));
+    }
+    return devIds;
+  }
+  return forQueue
+    ? (Array.isArray(body.agent_ids) ? body.agent_ids : store.listAgents({ enabled: true }).map((a) => a.id))
+    : null;
+}
+
+function sendClaimResponse(res, taskService, { taskId = null, claimant, agentIds, leaseSec } = {}) {
+  const task = taskId
+    ? taskService.claimTaskById(taskId, { claimant, allowedAgentIds: agentIds, leaseSec })
+    : taskService.claimNext({ agentIds: agentIds || [], claimant, leaseSec });
+  return sendJson(res, 200, { ok: true, task });
+}
+
 export async function handleTaskRoutes(ctx) {
-  const {
-    req, res, url, method, pathname, actor,
-    store, taskService, workflowService, broker, fileStore, webhooks, notifier, schedules,
-    approvalPublicKey, approvalPrivateKey, feishuApproval,
-    configDir, hubDeviceId, getOwnerToken, getHubUrl, curOwnerToken,
-    enrichStateSnapshot, formatAgentsPublicList, loggedDeprecatedKit,
-  } = ctx;
+  const { req, res, url, method, pathname, actor, store, taskService, workflowService, broker } = ctx;
   let m;
   if (method === "GET" && pathname === "/api/v1/tasks") {
     const filter = {
@@ -118,25 +134,11 @@ export async function handleTaskRoutes(ctx) {
     if (actor.kind === "anonymous") return sendError(res, 401, "未认证", "unauthorized");
     if (actor.kind === "controller") return sendError(res, 403, "控制端凭证不可认领工人任务", "forbidden");
     const body = await readJsonBody(req);
-    let candidateIds = [];
-    if (actor.kind === "agent") {
-      candidateIds = [actor.id];
-    } else if (actor.kind === "device") {
-      const devIds = store.listAgents({ device_id: actor.id }).filter((a) => a.enabled).map((a) => a.id);
-      if (Array.isArray(body.agent_ids) && body.agent_ids.length) {
-        candidateIds = body.agent_ids.filter((id) => devIds.includes(id));
-      } else {
-        candidateIds = devIds;
-      }
-    } else if (actor.kind === "owner") {
-      candidateIds = Array.isArray(body.agent_ids) ? body.agent_ids : store.listAgents({ enabled: true }).map((a) => a.id);
-    }
-    const task = taskService.claimNext({
-      agentIds: candidateIds,
+    return sendClaimResponse(res, taskService, {
       claimant: actor.id,
+      agentIds: resolveClaimTargetIds(actor, store, body, { forQueue: true }),
       leaseSec: body.lease_sec,
     });
-    return sendJson(res, 200, { ok: true, task });
   }
 
   if (method === "POST" && pathname === "/api/v1/tasks/resolve-all") {
@@ -213,35 +215,9 @@ export async function handleTaskRoutes(ctx) {
     return sendJson(res, 201, { ok: true, ...result });
   }
 
-  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/deliverables$/.exec(pathname);
+  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/(claim|heartbeat|complete|fail|ask|auth|reply|cancel)$/.exec(pathname);
   if (method === "POST" && m) {
-    const taskId = m[1];
-    const existing = store.getTask(taskId);
-    if (!existing) return sendError(res, 404, "任务不存在", "not_found");
-    const allowed =
-      actor.kind === "owner" ||
-      actorCanControlTaskAsSender(actor, existing) ||
-      actorCanOperateTaskAsWorker(actor, existing, store);
-    if (!allowed) {
-      return sendError(res, 403, "仅机主、发起方或执行方可追加交付物", "forbidden");
-    }
-    const body = await readJsonBody(req);
-    const list = Array.isArray(body.deliverables)
-      ? body.deliverables
-      : body.url || body.uri
-        ? [body]
-        : [];
-    const task = taskService.addDeliverables(taskId, {
-      deliverables: list,
-      actorId: actor.id,
-    });
-    return sendJson(res, 200, { ok: true, task, deliverables: task.deliverables || [] });
-  }
-
-  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/(claim|heartbeat|complete|fail|ask|auth|auth-request|reply|cancel)$/.exec(pathname);
-  if (method === "POST" && m) {
-    const [, taskId, rawAction] = m;
-    const action = rawAction === "auth-request" ? "auth" : rawAction;
+    const [, taskId, action] = m;
     const existing = store.getTask(taskId);
     if (!existing) return sendError(res, 404, "任务不存在", "not_found");
     const body = await readJsonBody(req);
@@ -252,9 +228,12 @@ export async function handleTaskRoutes(ctx) {
       }
       const actorId = actor.kind === "device" ? existing.to_agent_id : actor.id;
       if (action === "claim") {
-        const allowed = actor.kind === "owner" ? null : actor.kind === "agent" ? [actor.id] : store.listAgents({ device_id: actor.id }).map((a) => a.id);
-        const task = taskService.claimTaskById(taskId, { claimant: actorId, allowedAgentIds: allowed, leaseSec: body.lease_sec });
-        return sendJson(res, 200, { ok: true, task });
+        return sendClaimResponse(res, taskService, {
+          taskId,
+          claimant: actorId,
+          agentIds: resolveClaimTargetIds(actor, store, body, { forQueue: false }),
+          leaseSec: body.lease_sec,
+        });
       }
       if (action === "heartbeat") {
         const task = taskService.heartbeat(taskId, { actorId, progress: body.progress || {}, leaseSec: body.lease_sec });

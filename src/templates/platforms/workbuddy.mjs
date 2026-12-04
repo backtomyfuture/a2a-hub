@@ -9,7 +9,6 @@ export const meta = {
   transport: "poll",
   poll_interval_min: 10,
   connect_mode: "http",
-  preferred_connect: "http",
   badge: "Worker · 10分新沙箱",
   summary_hint: "负责办公日程、会议纪要整理与团队消息触达的助手",
   hint: "腾讯 WorkBuddy 云端定时任务（10 分钟）：每次运行都是新沙箱，令牌直接写在【每次运行】请求头中，不另存文件",

@@ -9,7 +9,6 @@ export const meta = {
   transport: "poll",
   poll_interval_min: 60,
   connect_mode: "http",
-  preferred_connect: "http",
   badge: "Worker · 60分定时",
   summary_hint: "擅长中文资料整理、结构化总结与日常办公内容协作的云端 Agent",
   hint: "灵光云端定时任务（60 分钟）：凭据存工作区独立配置文件，内置免确认内容处理范围",
