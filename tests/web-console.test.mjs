@@ -642,6 +642,8 @@ test("Web Console Icons: 站点图标、平台品牌图标映射与文件完整�
   assert.equal(resolveAgentBrand({ kind: "agent", platform: "muse" }).brand, "muse");
   assert.equal(resolveAgentBrand({ kind: "agent", platform: "today" }).brand, "todayai");
   assert.equal(resolveAgentBrand({ kind: "agent", platform: "generic", name: "Today AI 助手" }).brand, "todayai");
+  assert.equal(resolveAgentBrand({ kind: "cloud", id: "cue", platform: "generic", name: "Cue" }).brand, "cue");
+  assert.ok(agentAvatar({ kind: "cloud", id: "cue", platform: "generic", name: "Cue" }).includes("/icons/brands/cue.svg"));
   assert.ok(resolveAgentBrand({ kind: "device-worker", platform: "crush" }).mono, "无官方图标的平台应退回字母徽标");
   assert.ok(agentAvatar({ kind: "agent", platform: "autoclaw" }).includes("/icons/brands/autoclaw.png"));
   assert.equal(resolveAgentBrand({ kind: "device-worker", platform: "cli", worker_key: "my-tool" }).glyph, "terminal");
