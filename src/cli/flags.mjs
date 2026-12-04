@@ -14,7 +14,6 @@ const BOOLEAN_FLAGS = new Set([
   "force",
   "skip-skill",
   "auto-token",
-  "no-token",
   "init-only",
   "setup-only",
   "no-daemon",

@@ -132,8 +132,12 @@ export class GatewayClient {
     });
   }
 
-  inboxAgent(agentId) {
-    return this.get(`/api/v1/agents/${encodeURIComponent(agentId)}/poll?timeout=0`);
+  inboxAgent(agentId, { state = "", limit = 100 } = {}) {
+    return this.listTasks({
+      agent: agentId,
+      ...(state ? { state } : {}),
+      limit,
+    });
   }
 
   getAgentUpdates(agentId, { since = null, ack = null, advance = false, full = false, includeWorking = false } = {}) {

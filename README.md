@@ -243,8 +243,8 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 | 角色 \ 接入形态 | 本机装有 `ah` CLI | 无 CLI 纯 HTTP 接入 |
 | --- | --- | --- |
-| **控制端 / Leader**（查名册、派单与跟单） | [`skills/ah/SKILL.md`](skills/ah/SKILL.md) | [`skills/a2a-leader/SKILL.md`](skills/a2a-leader/SKILL.md)（`GET /api/v1/skills/a2a-leader`） |
-| **执行端 / Worker**（取单、提问、审批、回执） | [`skills/ah-inbox/SKILL.md`](skills/ah-inbox/SKILL.md) | [`skills/a2a-worker/SKILL.md`](skills/a2a-worker/SKILL.md)（`GET /api/v1/skills/a2a-worker`） |
+| **控制端 / Leader**（查名册、派单与跟单） | [`skills/ah/SKILL.md`](skills/ah/SKILL.md) | [`skills/a2a-leader/SKILL.md`](skills/a2a-leader/SKILL.md) |
+| **执行端 / Worker**（取单、提问、审批、回执） | [`skills/ah-inbox/SKILL.md`](skills/ah-inbox/SKILL.md) | [`skills/a2a-worker/SKILL.md`](skills/a2a-worker/SKILL.md) |
 
 ---
 

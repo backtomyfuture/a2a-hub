@@ -44,8 +44,13 @@ export async function handleTaskRoutes(ctx) {
   const { req, res, url, method, pathname, actor, store, taskService, workflowService, broker } = ctx;
   let m;
   if (method === "GET" && pathname === "/api/v1/tasks") {
+    const statesRaw = String(url.searchParams.get("states") || "").trim();
+    const states = statesRaw
+      ? [...new Set(statesRaw.split(",").map((s) => s.trim()).filter(Boolean))]
+      : undefined;
     const filter = {
       state: url.searchParams.get("state") || undefined,
+      ...(states?.length ? { states } : {}),
       to_agent_id: url.searchParams.get("agent") || url.searchParams.get("to") || undefined,
       context_id: url.searchParams.get("context_id") || undefined,
       summaryOnly: url.searchParams.get("summary") === "1",
@@ -59,8 +64,9 @@ export async function handleTaskRoutes(ctx) {
       if (!leaderReadsAll) filter.visible_to = actor.id;
     } else if (actor.kind === "device") {
       const devAgents = store.listAgents({ device_id: actor.id }).map((a) => a.id);
-      const tasks = store.listTasks(filter).filter((t) => devAgents.includes(t.to_agent_id) || devAgents.includes(t.from_node));
-      return sendJson(res, 200, { ok: true, tasks });
+      if (devAgents.length === 0) return sendJson(res, 200, { ok: true, tasks: [] });
+      // 在 SQL 层过滤可见范围，避免全局 LIMIT 把本设备的非终态任务截断
+      return sendJson(res, 200, { ok: true, tasks: store.listTasks({ ...filter, visible_to_any: devAgents }) });
     }
     return sendJson(res, 200, { ok: true, tasks: store.listTasks(filter) });
   }

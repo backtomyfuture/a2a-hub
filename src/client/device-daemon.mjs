@@ -88,10 +88,35 @@ export class DeviceDaemon {
     return [...this._activeTasks.keys()];
   }
 
-  _pruneArtifacts() {
+  async _pruneArtifacts({ nowMs = Date.now() } = {}) {
+    const activeIds = new Set(this.getActiveTaskIds());
+    const activeContextIds = new Set();
+    // 独立 Edge 节点在清理前向 Hub 拉取本设备全部非终态任务（含 submitted / input-required / auth-required）及其线程，
+    // 若 Hub 暂不可达则只做日志轮转、跳过 runs/ 与 sessions/ 删除，防止断网期间误删挂起任务目录。
+    let canPruneDirs = true;
+    if (typeof this.client?.listTasks === "function") {
+      canPruneDirs = false;
+      try {
+        const res = await this.client.listTasks({
+          states: "submitted,working,input-required,auth-required",
+          summary: "1",
+          limit: 1000,
+        });
+        if (Array.isArray(res?.tasks)) {
+          for (const t of res.tasks) {
+            if (t?.id) activeIds.add(t.id);
+            if (t?.context_id) activeContextIds.add(t.context_id);
+          }
+          canPruneDirs = true;
+        }
+      } catch {}
+    }
     try {
       return pruneLocalArtifacts(this.configDir, {
-        activeTaskIds: this.getActiveTaskIds(),
+        activeTaskIds: activeIds,
+        activeContextIds,
+        ...(canPruneDirs ? {} : { runsMaxAgeDays: 0, sessionsMaxAgeDays: 0 }),
+        nowMs,
       });
     } catch {
       return null;
@@ -442,12 +467,6 @@ export class DeviceDaemon {
     if (this._pollAbort.signal.aborted) this._pollAbort = new AbortController();
     if (this._taskAbort.signal.aborted) this._taskAbort = new AbortController();
     this._running = true;
-    if (this.manageLocalRetention) {
-      this._pruneArtifacts();
-      if (this._maintenanceTimer) clearInterval(this._maintenanceTimer);
-      this._maintenanceTimer = setInterval(() => this._pruneArtifacts(), this.maintenanceIntervalMs);
-      if (typeof this._maintenanceTimer.unref === "function") this._maintenanceTimer.unref();
-    }
 
     // 启动期等待 Hub 就绪并完成首次名片同步（不因暂时连不上而崩溃退出）
     while (this._running) {
@@ -459,6 +478,15 @@ export class DeviceDaemon {
         this.logger.warn?.(`[device-daemon] 同步失败，3s 后重试: ${err?.message || err}`);
         await sleepAbortable(3000, this._pollAbort.signal);
       }
+    }
+
+    if (this._running && this.manageLocalRetention) {
+      void this._pruneArtifacts();
+      if (this._maintenanceTimer) clearInterval(this._maintenanceTimer);
+      this._maintenanceTimer = setInterval(() => {
+        void this._pruneArtifacts();
+      }, this.maintenanceIntervalMs);
+      if (typeof this._maintenanceTimer.unref === "function") this._maintenanceTimer.unref();
     }
 
     while (this._running) {

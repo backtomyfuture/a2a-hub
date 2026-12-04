@@ -96,7 +96,7 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
 
   if (sub === "list") {
     if (targetAgent) {
-      const r = await client.inboxAgent(targetAgent);
+      const r = await client.inboxAgent(targetAgent, { state: flags.state || "" });
       io.log(JSON.stringify(r.tasks || [], null, 2));
       return 0;
     }

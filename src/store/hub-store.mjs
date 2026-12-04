@@ -620,8 +620,8 @@ export class HubStore {
     return this.transaction(() => {
       const now = Date.now();
       const id = String(input.id).trim();
-      if (id === "__hub__") {
-        const err = new Error("Agent ID 不能使用系统保留标识 __hub__");
+      if (id === "__hub__" || id === "owner") {
+        const err = new Error(`Agent ID 不能使用系统保留标识 ${id}`);
         err.statusCode = 400;
         err.code = "reserved_agent_id";
         throw err;
@@ -1196,6 +1196,12 @@ export class HubStore {
       clauses.push("(to_agent_id = ? OR from_node = ?)");
       args.push(String(filter.visible_to), String(filter.visible_to));
     }
+    if (Array.isArray(filter.visible_to_any) && filter.visible_to_any.length) {
+      const placeholders = filter.visible_to_any.map(() => "?").join(",");
+      clauses.push(`(to_agent_id IN (${placeholders}) OR from_node IN (${placeholders}))`);
+      const ids = filter.visible_to_any.map(String);
+      args.push(...ids, ...ids);
+    }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.min(Math.max(Number(filter.limit || 200), 1), 1000);
     const order = filter.order === "asc"
@@ -1212,6 +1218,13 @@ export class HubStore {
       : "*";
     const rows = this.db.prepare(`SELECT ${cols} FROM tasks ${where} ${order} LIMIT ?`).all(...args, limit);
     return rows.map((r) => (filter.summaryOnly ? serializeTaskSummary(r) : serializeTask(r)));
+  }
+
+  listNonTerminalTaskRefs() {
+    // 仅供清理保护集使用，不设 1000 条截断上限，确保全部非终态任务及其线程会话受保护
+    return this.db
+      .prepare("SELECT id, context_id FROM tasks WHERE state IN ('submitted', 'working', 'input-required', 'auth-required')")
+      .all();
   }
 
   listMessages(taskId) {

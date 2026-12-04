@@ -732,7 +732,7 @@ const WORKER_TOOLS = [
   {
     name: "a2a_submit_receipt",
     description:
-      "提交任务执行结果或状态变更：完成交付（completed，可附带 deliverables）、追问补充信息（input-required）、挂起并触发机主 Ed25519 签名审批（auth-required，仅机主可批）、报错（failed）或心跳续租（heartbeat）。",
+      "提交任务执行结果或状态变更：完成交付（completed，可附带 deliverables）、追问补充信息（input-required）、挂起并触发机主审批（auth-required，仅机主可批）、报错（failed）或心跳续租（heartbeat）。",
     annotations: {
       title: "提交任务执行回执",
       readOnlyHint: false,
@@ -768,7 +768,7 @@ const WORKER_TOOLS = [
         },
         reason: {
           type: "string",
-          description: "高危操作申请机主签名审批的原因说明（status='auth-required' 时必填）",
+          description: "高危操作申请机主审批的原因说明（status='auth-required' 时必填）",
         },
         command_preview: {
           type: "string",

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { DeviceDaemon } from "../src/client/device-daemon.mjs";
+import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { pruneLocalArtifacts } from "../src/core/retention.mjs";
 
@@ -176,5 +177,100 @@ test("pruneLocalArtifacts & HubRuntime: 保护非终态任务（submitted/input-
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("DeviceDaemon (独立 Edge): 通过 Hub 保护远端非终态任务与会话，Hub 不可达时仅轮转日志不盲删目录", async () => {
+  const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-edge-hub-"));
+  const edgeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-edge-ret-"));
+  const nowMs = Date.now();
+  const rt = await startHubRuntime({
+    configDir: hubDir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "edge_owner_tok" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "edge_owner_tok" });
+    const devRes = await owner.post("/api/v1/devices", { id: "remote-mac", name: "Remote Mac" });
+    const devClient = new GatewayClient(rt.url, { token: devRes.token });
+    await devClient.syncDevice("remote-mac", [
+      { key: "claude", name: "Claude CLI", platform: "claude-code", role: "worker", enabled: true },
+    ]);
+    const workerId = "remote-mac--claude";
+
+    const tSub = rt.taskService.dispatchTasks({ fromNode: "owner", to: workerId, title: "sub", inputText: "x", contextId: "edge_ctx_sub" }).tasks[0];
+    const tAsk = rt.taskService.dispatchTasks({ fromNode: "owner", to: workerId, title: "ask", inputText: "x", contextId: "edge_ctx_ask" }).tasks[0];
+    rt.taskService.claimTaskById(tAsk.id, { claimant: workerId });
+    rt.taskService.ask(tAsk.id, { actorId: workerId, prompt: "need info" });
+
+    const tAuth = rt.taskService.dispatchTasks({ fromNode: "owner", to: workerId, title: "auth", inputText: "x", contextId: "edge_ctx_auth" }).tasks[0];
+    rt.taskService.claimTaskById(tAuth.id, { claimant: workerId });
+    rt.taskService.requestAuth(tAuth.id, { actorId: workerId, reason: "need approval" });
+
+    const tDone = rt.taskService.dispatchTasks({ fromNode: "owner", to: workerId, title: "done", inputText: "x", contextId: "edge_ctx_done" }).tasks[0];
+    rt.taskService.claimTaskById(tDone.id, { claimant: workerId });
+    rt.taskService.complete(tDone.id, { actorId: workerId, summary: "ok", text: "done" });
+
+    for (const id of [tSub.id, tAsk.id, tAuth.id, tDone.id]) {
+      const rDir = path.join(edgeDir, "runs", id);
+      fs.mkdirSync(rDir, { recursive: true });
+      fs.writeFileSync(path.join(rDir, "prompt.txt"), "p");
+      setMtimeDaysAgo(rDir, 15, nowMs);
+    }
+    const sessionsDir = path.join(edgeDir, "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    for (const ctx of ["edge_ctx_sub", "edge_ctx_ask", "edge_ctx_auth", "edge_ctx_done"]) {
+      const sPath = path.join(sessionsDir, `${ctx}__claude.json`);
+      fs.writeFileSync(sPath, JSON.stringify({ context_id: ctx, session_id: `sess_${ctx}` }));
+      setMtimeDaysAgo(sPath, 45, nowMs);
+    }
+
+    const edgeDaemon = new DeviceDaemon({
+      configDir: edgeDir,
+      deviceId: "remote-mac",
+      hubUrl: rt.url,
+      client: devClient,
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    const res = await edgeDaemon._pruneArtifacts({ nowMs });
+    assert.equal(res.removedRuns, 1, "独立 Edge 仅应清理已完成且过期的任务目录");
+    assert.equal(res.removedSessions, 1, "独立 Edge 仅应清理已完成线程的过期 session");
+    for (const id of [tSub.id, tAsk.id, tAuth.id]) {
+      assert.equal(fs.existsSync(path.join(edgeDir, "runs", id)), true, `独立 Edge 挂起/待办任务 ${id} 应受保护`);
+    }
+    assert.equal(fs.existsSync(path.join(edgeDir, "runs", tDone.id)), false);
+    for (const ctx of ["edge_ctx_sub", "edge_ctx_ask", "edge_ctx_auth"]) {
+      assert.equal(fs.existsSync(path.join(sessionsDir, `${ctx}__claude.json`)), true, `独立 Edge 活跃线程 ${ctx} session 应受保护`);
+    }
+    assert.equal(fs.existsSync(path.join(sessionsDir, "edge_ctx_done__claude.json")), false);
+
+    // Hub 不可达时应 fail-safe：跳过 runs/ 与 sessions/ 删除，但仍允许大日志轮转
+    const offlineRun = path.join(edgeDir, "runs", "tsk_offline_old");
+    fs.mkdirSync(offlineRun, { recursive: true });
+    setMtimeDaysAgo(offlineRun, 20, nowMs);
+    fs.writeFileSync(path.join(edgeDir, "daemon.log"), "z".repeat(11 * 1024 * 1024));
+
+    const offlineDaemon = new DeviceDaemon({
+      configDir: edgeDir,
+      deviceId: "remote-mac",
+      hubUrl: "http://127.0.0.1:9",
+      client: {
+        async listTasks() {
+          throw new Error("ECONNREFUSED");
+        },
+      },
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    const offlineRes = await offlineDaemon._pruneArtifacts({ nowMs });
+    assert.equal(offlineRes.removedRuns, 0);
+    assert.equal(offlineRes.removedSessions, 0);
+    assert.equal(offlineRes.rotatedLog, true);
+    assert.equal(fs.existsSync(offlineRun), true, "Hub 不可达时不得盲删任何本地 runs 目录");
+  } finally {
+    await rt.stop();
+    fs.rmSync(hubDir, { recursive: true, force: true });
+    fs.rmSync(edgeDir, { recursive: true, force: true });
   }
 });

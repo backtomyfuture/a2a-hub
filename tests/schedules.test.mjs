@@ -1986,15 +1986,17 @@ test("P1/P2 回归钉子：恢复高频拦截、非改排期放行、权限白�
     const a1 = new GatewayClient(rt.url, { token: a1Res.token });
     const ctl = new GatewayClient(rt.url, { token: ctlRes.accessToken });
 
-    // P2-1: 禁止创建保留 ID __hub__ 的 Agent
-    await assert.rejects(
-      () => owner.post("/api/v1/agents", { id: "__hub__", name: "冒充Hub", role: "worker" }),
-      (err) => err.status === 400 && err.code === "reserved_agent_id"
-    );
-    assert.throws(
-      () => rt.store.createAgent({ id: "__hub__", name: "直接创建" }),
-      (err) => err.statusCode === 400 && err.code === "reserved_agent_id"
-    );
+    // P2-1: 禁止创建保留 ID __hub__ 与 owner 的 Agent
+    for (const reservedId of ["__hub__", "owner"]) {
+      await assert.rejects(
+        () => owner.post("/api/v1/agents", { id: reservedId, name: `冒充${reservedId}`, role: "worker" }),
+        (err) => err.status === 400 && err.code === "reserved_agent_id"
+      );
+      assert.throws(
+        () => rt.store.createAgent({ id: reservedId, name: `直接创建${reservedId}` }),
+        (err) => err.statusCode === 400 && err.code === "reserved_agent_id"
+      );
+    }
 
     // P2-3: core/schedules.mjs 不得反向依赖 web/cron-human.js
     const schedulesSrc = fs.readFileSync(path.resolve("src/core/schedules.mjs"), "utf8");

@@ -241,11 +241,7 @@ export async function startHubRuntime({
   const pruneLocalArtifactsWithStore = ({ nowMs = Date.now() } = {}) => {
     // 扩大保护集覆盖全部非终态任务（含 submitted / working / input-required / auth-required）及其线程会话，
     // 避免长审批或追问挂起超过 7 天后 runs/<task_id>/ 或 sessions/*.json 被误删。
-    const nonTerminalTasks = store.listTasks({
-      states: ["submitted", "working", "input-required", "auth-required"],
-      limit: 1000,
-      summaryOnly: true,
-    });
+    const nonTerminalTasks = store.listNonTerminalTaskRefs();
     const activeIds = new Set();
     const activeContextIds = new Set();
     for (const t of nonTerminalTasks) {

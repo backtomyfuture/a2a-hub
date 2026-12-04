@@ -17,7 +17,10 @@
   - **数据存储、MCP 与守护进程加固**：
     - `controllers` 并入 `agents`（`kind='controller'`）且 v2 升级先校验主键冲突并在冲突时中止保留原表；数据库执行任何结构迁移前先做 `PRAGMA wal_checkpoint(TRUNCATE)` 并生成 `0600` 的 `hub.db.bak-v<schemaVersion>-<timestamp>` 备份。
     - 精简 MCP 工具注册表至 **19 个工具**（同步更新 `autoclaw` / `grok-bot` / `gemini` / `amazon-quick` 模板中的已下线工具名）；`getMcpToolsForRole("all")` 不再提权，与未知角色一致按最小权限 6 工具兜底；`POST/PATCH /api/v1/agents` 严格校验 `role` 仅允许 `leader` / `worker`。
-    - 修复 `DeviceDaemon` 心跳取消竞态（仅终态触发中止，排除 `input-required`/`auth-required`，且 `runner` 返回后迟到 `409` 不阻断正常 `complete`）；扩大 `HubRuntime` 本地运行产物清理保护集覆盖全部非终态任务及其线程 `sessions/*.json`，并通过 `getActiveTaskIds()` 与 `manageLocalRetention: false` 解除与内嵌 `DeviceDaemon` 的私有耦合及重复清理。
+    - `POST/PATCH /api/v1/agents` 与 `store.createAgent` 统一保留系统标识 `__hub__` 与 `owner`，严格校验 `role` 仅允许 `leader` / `worker`。
+    - 修复 `DeviceDaemon` 心跳取消竞态（仅终态触发中止，排除 `input-required`/`auth-required`，且 `runner` 返回后迟到 `409` 不阻断正常 `complete`）；修复 `ah inbox list --agent` 改走 `/api/v1/tasks` 保留全状态任务可见；`HubRuntime` 与独立 Edge `DeviceDaemon` 均保护全部非终态任务及其线程 `sessions/*.json`（Edge 断网时仅轮转日志不盲删目录），并通过 `getActiveTaskIds()` 与 `manageLocalRetention: false` 解除内嵌重复清理与私有耦合。
+
+> 注：以下为 PR #94 之前同周期内的历史演进记录；凡涉及 MCP 静态 Token、`ah_ctl_`、`ah mcp`、Ed25519 审批、24–25 个工具、两段式占位上传或 `/api/v1/agents/:id/schedules/*` 的旧约定，均已被上方 PR #94 变更取代。
 
 - **Agent 接入提示词单轨化重构、新版 MCP 提示词升级与常驻 Leader 收件箱补齐**：
   - **13 套平台模板单轨化（每套唯一 `connect_mode: "mcp" | "http"`）**：支持原生 MCP 的 5 套模板（`generic` 通用 MCP 助手推荐、`autoclaw`、`gemini`、`amazon-quick`、`grok-bot` Webhook 门铃 + MCP）仅输出纯 MCP 引导与脱敏激活提示词；不支持 MCP 的 8 套模板（`muse`、`workbuddy`、`doubao`、`xiaodou`、`lingguang`、`qwen`、`today` 及新增末尾兜底 `generic-http`）仅保留原 HTTP / `ah` CLI 单轨。Web 控制台彻底移除「提示词直连 / MCP 挂载」双轨切换，OAuth 优先模板置顶干净地址并折叠手动配置，Webhook 新建表单不再强卡 `webhook_url` 必填（可先拿提示词建完 routine 后回详情补填）。

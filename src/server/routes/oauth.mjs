@@ -1,9 +1,8 @@
 // MCP OAuth 2.1 + PKCE 发现端点与授权/令牌/撤销路由（零外部依赖、零 JS 同意页）。
 // 安全红线：
-// 1. open 免密模式下所有 /.well-known/oauth-* 与 /oauth/* 统一返回 404。
-// 2. /oauth/authorize 绝不开放 CORS，强制零 JS CSP、X-Frame-Options: DENY 与一次性 CSRF 校验。
-// 3. client_id 或 redirect_uri 非法时绝不 302 重定向，直接返回 400 HTML 错误页。
-// 4. 绝不允许将 OAuth 授权绑定到 owner 或 device-worker。
+// 1. /oauth/authorize 绝不开放 CORS，强制零 JS CSP、X-Frame-Options: DENY 与一次性 CSRF 校验。
+// 2. client_id 或 redirect_uri 非法时绝不 302 重定向，直接返回 400 HTML 错误页。
+// 3. 绝不允许将 OAuth 授权绑定到 owner 或 device-worker。
 
 import {
   isLoopbackRemoteAddress,

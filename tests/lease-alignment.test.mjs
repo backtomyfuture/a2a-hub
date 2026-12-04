@@ -599,3 +599,72 @@ test("6. 接入模板已移除 lease_sec:300 并修复 grok-bot 409 强跑缺陷
   });
   assert.equal(genericPrompt.includes('"lease_sec":300'), false);
 });
+
+test("7. ah inbox list --agent 返回全状态收件箱任务（含 working/input-required/auth-required）并支持 --state 过滤", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-inbox-list-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "owner_tok" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "owner_tok" });
+    const botRes = await owner.post("/api/v1/agents", { id: "inbox-list-bot", name: "Inbox List Bot", role: "worker", platform: "generic-http" });
+    await owner.post("/api/v1/agents", { id: "other-bot", name: "Other Bot", role: "worker", platform: "generic-http" });
+
+    const cliDir = path.join(dir, "cli");
+    fs.mkdirSync(cliDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(cliDir, "config.json"),
+      JSON.stringify({ mode: "agent", agentId: "inbox-list-bot", hubUrl: rt.url, agentToken: botRes.token })
+    );
+
+    const tSub = rt.taskService.dispatchTasks({ to: "inbox-list-bot", title: "Sub", inputText: "1" }).tasks[0];
+    const tWork = rt.taskService.dispatchTasks({ to: "inbox-list-bot", title: "Work", inputText: "2" }).tasks[0];
+    rt.taskService.claimTaskById(tWork.id, { claimant: "inbox-list-bot" });
+
+    const tAsk = rt.taskService.dispatchTasks({ to: "inbox-list-bot", title: "Ask", inputText: "3" }).tasks[0];
+    rt.taskService.claimTaskById(tAsk.id, { claimant: "inbox-list-bot" });
+    rt.taskService.ask(tAsk.id, { actorId: "inbox-list-bot", prompt: "need details" });
+
+    const tAuth = rt.taskService.dispatchTasks({ to: "inbox-list-bot", title: "Auth", inputText: "4" }).tasks[0];
+    rt.taskService.claimTaskById(tAuth.id, { claimant: "inbox-list-bot" });
+    rt.taskService.requestAuth(tAuth.id, { actorId: "inbox-list-bot", reason: "need owner ok" });
+
+    // 另一位 Agent 的任务不应出现在 inbox-list-bot 的收件箱中
+    rt.taskService.dispatchTasks({ to: "other-bot", title: "Other", inputText: "5" });
+
+    const outAll = [];
+    await runInboxCommand(["list", "--agent", "inbox-list-bot"], {
+      configDir: cliDir,
+      io: { log: (s) => outAll.push(s), error() {}, warn() {} },
+    });
+    const listAll = JSON.parse(outAll.join("\n"));
+    const ids = new Set(listAll.map((t) => t.id));
+    assert.equal(ids.size, 4, "ah inbox list --agent 应列出全部 4 种状态任务，而非仅 submitted");
+    for (const id of [tSub.id, tWork.id, tAsk.id, tAuth.id]) {
+      assert.equal(ids.has(id), true, `应包含任务 ${id}`);
+    }
+
+    const outFiltered = [];
+    await runInboxCommand(["list", "--agent", "inbox-list-bot", "--state", "input-required"], {
+      configDir: cliDir,
+      io: { log: (s) => outFiltered.push(s), error() {}, warn() {} },
+    });
+    const listFiltered = JSON.parse(outFiltered.join("\n"));
+    assert.deepEqual(listFiltered.map((t) => t.id), [tAsk.id]);
+
+    // Worker 查他人 --agent 不应泄漏无关任务
+    const outOther = [];
+    await runInboxCommand(["list", "--agent", "other-bot"], {
+      configDir: cliDir,
+      io: { log: (s) => outOther.push(s), error() {}, warn() {} },
+    });
+    assert.deepEqual(JSON.parse(outOther.join("\n")), []);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

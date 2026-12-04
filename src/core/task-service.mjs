@@ -351,7 +351,6 @@ export class TaskService {
             fileId: fid,
             taskId,
             contextId: finalContextId,
-            messageId: dispatchMsg.id,
             createdAt: now,
           });
         }
@@ -364,7 +363,7 @@ export class TaskService {
             context_id: finalContextId,
             from_node: "hub",
             kind: "auth_request",
-            body: `Agent「${agent.name}」配置为执行前需机主签名审批`,
+            body: `Agent「${agent.name}」配置为执行前需机主审批`,
             data: {
               request_id: authRequestId,
               reason: "预检审批策略（approval_policy=always）",
@@ -785,7 +784,6 @@ export class TaskService {
           fileId: fid,
           taskId: task.id,
           contextId: task.context_id,
-          messageId: msg.id,
           createdAt: now,
         });
       }
@@ -972,7 +970,6 @@ export class TaskService {
           fileId: fid,
           taskId,
           contextId: finalContextId,
-          messageId: msg.id,
           createdAt: now,
         });
       }
@@ -1113,7 +1110,7 @@ export class TaskService {
       const prevMsgs = this.store.listMessages(task.id);
       const hadAuthRequest = prevMsgs.some((m) => m.kind === "auth_request");
       // 安全边界：任务若已走过机主审批或目标策略为 always，非机主（如 Leader）补答可能注入新指令，
-      // 必须作废旧审批并重新生成新 request_id 交由机主确认，防止复用旧 Ed25519 签名绕过审批。
+      // 必须作废旧审批并重新生成新 request_id 交由机主确认，防止复用旧审批决定绕过审批。
       const needsReauth = !isOwner && (ag?.approval_policy === "always" || hadAuthRequest);
       const nextState = needsReauth ? "auth-required" : "submitted";
 
@@ -1139,7 +1136,6 @@ export class TaskService {
           fileId: fid,
           taskId: task.id,
           contextId: task.context_id,
-          messageId: msg.id,
           createdAt: now,
         });
       }
