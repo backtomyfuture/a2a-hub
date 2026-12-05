@@ -19,6 +19,10 @@ export const meta = {
 // 无外部 Webhook 唤醒入口，依赖平台自身 Scheduled Tasks 按间隔定时巡检，无待办时静默退出节省额度。
 export function buildPrompt({ baseUrl, agent, token, tpl, pollMin, intro, transport }) {
   if (transport !== "poll") return null;
+  const runPreamble = token
+    ? "每次运行先从 /workspace/.a2a/token 读取令牌并放入请求头 Authorization: Bearer <token>（JSON 请求加 Content-Type: application/json、Accept: application/json）；若该文件缺失则立即停轮并提醒机主补写，不要把明文令牌写进回复、日志或定时任务指令。"
+    : "当前中台未开启鉴权，请求不带 Authorization 头；JSON 请求带 Content-Type: application/json 与 Accept: application/json。";
+
   return buildScheduledPrompt({
     baseUrl,
     agent,
@@ -26,8 +30,9 @@ export function buildPrompt({ baseUrl, agent, token, tpl, pollMin, intro, transp
     tpl,
     pollMin,
     intro,
-    tokenStoreHint: "请将令牌存为 0600 文件 /workspace/.a2a/token（mkdir -p /workspace/.a2a && chmod 600 /workspace/.a2a/token）；仅 /workspace 跨轮持久，切勿存放在 $HOME、/tmp，也不要把明文令牌写进 Scheduled Tasks 指令或普通对话记忆。",
-    credLostHint: "（或 /workspace/.a2a/token 缺失）",
+    tokenStoreHint: "请先将令牌写入 0600 文件 /workspace/.a2a/token（mkdir -p /workspace/.a2a && printf '%s' '<TOKEN>' > /workspace/.a2a/token && chmod 600 /workspace/.a2a/token）；仅 /workspace 跨轮持久，切勿存放在 $HOME、/tmp，也不要把明文令牌写进 Scheduled Tasks 指令或普通对话记忆。",
+    runPreamble,
+    credLostHint: token ? "（或 /workspace/.a2a/token 缺失）" : "",
     autoWhitelistHint: "网页调研、跨站信息采集、资料整理、方案起草与结构化分析",
   });
 }

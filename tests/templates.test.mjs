@@ -224,6 +224,8 @@ test("Template Library: 15 套单轨模板契约、7 套纯 MCP 与 8 套 HTTP/C
     assert.ok(harkPrompt.includes("/workspace/.a2a/token"));
     assert.ok(harkPrompt.includes("Scheduled Tasks"));
     assert.ok(harkPrompt.includes("0600"));
+    assert.ok(harkPrompt.includes("printf '%s'"));
+    assert.ok(harkPrompt.includes("每次运行先从 /workspace/.a2a/token 读取令牌"));
     assert.ok(harkPrompt.includes("tok_hark"));
 
     // AutoClaw 切为 Worker 时，开场白不得自称「常驻总管」

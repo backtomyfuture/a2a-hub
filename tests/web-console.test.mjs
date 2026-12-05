@@ -422,6 +422,7 @@ test("Web Console UI & Templates: 15 套单轨平台模板、增量合并与专�
   assert.ok(harkPrompt.includes("/workspace/.a2a/token"));
   assert.ok(harkPrompt.includes("0600"));
   assert.ok(harkPrompt.includes("Scheduled Tasks"));
+  assert.ok(harkPrompt.includes("每次运行先从 /workspace/.a2a/token 读取令牌"));
   assert.ok(harkPrompt.includes("/workspace/.a2a/token 缺失"));
   assert.ok(harkPrompt.includes("404/409/422"));
 
