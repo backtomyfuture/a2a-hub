@@ -1,7 +1,7 @@
 // SQLite 建表 DDL、索引与版本迁移。
 // 表结构（14 张）在此维护；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
 
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   claimed_by        TEXT,
   claimed_at        INTEGER,
   lease_until       INTEGER,
+  claim_token       TEXT,
   created_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL,
   completed_at      INTEGER,
@@ -332,6 +333,9 @@ export function applyTaskMigrations(db) {
   }
   if (!cols.has("thinking_level")) {
     db.exec("ALTER TABLE tasks ADD COLUMN thinking_level TEXT NOT NULL DEFAULT ''");
+  }
+  if (!cols.has("claim_token")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN claim_token TEXT");
   }
   db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, step_index, created_at ASC)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_schedule_only ON tasks(schedule_id, created_at DESC)");

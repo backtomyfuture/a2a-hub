@@ -446,8 +446,8 @@ test("HubStore: v2 -> v3 无损迁移（回填 files.task_id -> file_links，删
     raw.close();
 
     const migrated = new HubStore(v2Path);
-    assert.equal(migrated.getMeta("schema_version"), "3");
-    assert.equal(CURRENT_SCHEMA_VERSION, 3);
+    assert.equal(migrated.getMeta("schema_version"), "4");
+    assert.equal(CURRENT_SCHEMA_VERSION, 4);
 
     // 5 个内部死列与 idx_files_task 均已删除
     const cols = (table) => migrated.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
@@ -471,9 +471,37 @@ test("HubStore: v2 -> v3 无损迁移（回填 files.task_id -> file_links，删
 
     // 再次打开幂等
     const reopened = new HubStore(v2Path);
-    assert.equal(reopened.getMeta("schema_version"), "3");
+    assert.equal(reopened.getMeta("schema_version"), "4");
     assert.deepEqual(reopened.listFileLinkedTasks("a0000000000000000000000000000001").map((t) => t.id), ["tsk_v2"]);
     reopened.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("HubStore: v3 -> v4 老库平滑迁移（自动补出 tasks.claim_token 列且幂等）", () => {
+  const dir = makeTempDir();
+  const v3Path = path.join(dir, "v3.db");
+  try {
+    const raw = new DatabaseSync(v3Path);
+    raw.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta (key, value) VALUES ('schema_version', '3');
+      CREATE TABLE tasks (id TEXT PRIMARY KEY, context_id TEXT NOT NULL, parent_task_id TEXT, run_id TEXT, step_index INTEGER, from_node TEXT NOT NULL, to_agent_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', input_text TEXT NOT NULL DEFAULT '', params_json TEXT NOT NULL DEFAULT '{}', attachments_json TEXT NOT NULL DEFAULT '[]', model TEXT NOT NULL DEFAULT '', thinking_level TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 5, source TEXT NOT NULL DEFAULT 'direct', schedule_id TEXT, progress_json TEXT NOT NULL DEFAULT '{}', receipt_json TEXT, error_message TEXT, retry_count INTEGER NOT NULL DEFAULT 0, max_retries INTEGER NOT NULL DEFAULT 2, timeout_sec INTEGER NOT NULL DEFAULT 600, claimed_by TEXT, claimed_at INTEGER, lease_until INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER, resolved_at INTEGER, changed_seq INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO tasks (id, context_id, from_node, to_agent_id, title, input_text, state, claimed_by, claimed_at, created_at, updated_at, changed_seq)
+        VALUES ('tsk_v3', 'ctx_v3', 'owner', 'w-v3', 'V3 任务', 'hi', 'working', 'w-v3', 1000, 1000, 1000, 1);
+    `);
+    raw.close();
+
+    for (let i = 0; i < 2; i++) {
+      const store = new HubStore(v3Path);
+      assert.equal(store.getMeta("schema_version"), "4");
+      assert.equal(store.db.prepare("PRAGMA table_info(tasks)").all().some((c) => c.name === "claim_token"), true);
+      assert.equal(store.db.prepare("SELECT claim_token FROM tasks WHERE id = ?").get("tsk_v3").claim_token, null);
+      assert.equal(store.getTask("tsk_v3").claim_token, undefined);
+      assert.equal(store.getTask("tsk_v3").claimed_by, "w-v3");
+      store.close();
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

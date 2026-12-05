@@ -744,6 +744,10 @@ const WORKER_TOOLS = [
       type: "object",
       properties: {
         task_id: { type: "string", description: "任务 ID" },
+        claim_token: {
+          type: "string",
+          description: "强烈建议原样回传认领任务（a2a_claim_task / a2a_poll_inbox auto_claim）返回的 claim_token，防止租约过期回收重领后旧会话误提交过时回执或心跳",
+        },
         status: {
           type: "string",
           enum: ["completed", "input-required", "auth-required", "failed", "heartbeat"],

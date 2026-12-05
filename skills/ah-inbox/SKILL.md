@@ -24,7 +24,7 @@ ah inbox claim <task_id> [--lease <sec>]
 # 或按优先级拉取并认领下一条：
 ah inbox pop [--agent <你的agent_id>] [--lease <sec>] [--json]
 ```
-> 提示：默认省略 `--lease` 时租约自动对齐 `max(300s, timeout_sec + 60s)`（即下限 300s、上限 3660s）。
+> 提示：默认省略 `--lease` 时租约自动对齐 `max(300s, timeout_sec + 60s)`（即下限 300s、上限 3660s）。认领输出的 JSON 中含本轮 `claim_token`，在后续 `heartbeat / done / fail / ask / auth` 时可通过 `--claim-token <token>` 或环境变量 `AH_CLAIM_TOKEN` 原样回传，防止过期重派后旧会话误提交。
 
 5. 多阶段长耗时任务心跳续租（可选）：
 ```sh
