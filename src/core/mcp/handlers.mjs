@@ -900,6 +900,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       throw makeToolError("无权以执行方操作此任务", "forbidden", 403);
     }
     const actorId = ctx.agentId;
+    const claimToken = args.claim_token ?? null;
 
     if (status === "completed" || status === "complete") {
       const summary = String(args.summary || args.text || "").trim();
@@ -911,6 +912,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       }
       const task = taskService.complete(taskId, {
         actorId,
+        claimToken,
         summary: summary || text.slice(0, 200),
         text,
         deliverables: Array.isArray(args.deliverables) ? args.deliverables : [],
@@ -925,6 +927,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       const prompt = String(args.prompt || args.text || args.summary || "").trim();
       const task = taskService.ask(taskId, {
         actorId,
+        claimToken,
         prompt,
         actionSummary: String(args.action_summary || ""),
         diffPreview: String(args.diff_preview || ""),
@@ -937,6 +940,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       const reason = String(args.reason || args.prompt || args.summary || "").trim();
       const task = taskService.requestAuth(taskId, {
         actorId,
+        claimToken,
         reason,
         commandPreview: String(args.command_preview || ""),
         riskLevel: "high",
@@ -950,6 +954,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       const errText = String(args.error || args.reason || args.summary || "execution_failed").trim();
       const task = taskService.fail(taskId, {
         actorId,
+        claimToken,
         error: errText,
         retryable: Boolean(args.retryable),
       });
@@ -959,6 +964,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     if (status === "heartbeat") {
       const task = taskService.heartbeat(taskId, {
         actorId,
+        claimToken,
         progress: args.progress || {},
         leaseSec: args.lease_sec,
       });

@@ -4,7 +4,7 @@ import { escapeHtml } from "./utils.js";
 
 // 单色品牌图标在 <img> 内 currentColor 恒为黑色，打标记便于样式单独处理
 // 自带底板的应用图标需铺满头像，否则会在白底里缩成一个小方块
-const FULL_BLEED_BRANDS = new Set(["codex", "doubao", "autoclaw", "todayai", "instinct", "factory", "aider"]);
+const FULL_BLEED_BRANDS = new Set(["codex", "doubao", "autoclaw", "todayai", "instinct", "factory", "aider", "cue"]);
 // 无矢量源的品牌用 128px 位图，其余默认 .svg
 const PNG_BRANDS = new Set(["autoclaw", "doubao", "awsquick", "todayai", "instinct", "factory", "aider"]);
 const MONO_BRANDS = new Set(["opencode", "goose", "grok", "cursor", "githubcopilot", "cline", "kilocode", "apple", "linux"]);
@@ -58,6 +58,7 @@ const CLOUD_BRANDS = {
   todayai: "todayai",
   "today-ai": "todayai",
   instinct: "instinct",
+  cue: "cue",
 };
 
 // 暂无官方矢量图标的平台，用品牌色字母徽标兜底，保证视觉节奏一致
@@ -87,6 +88,7 @@ const NAME_HINTS = [
   [/amazon\s*quick|aws\s*quick|^quick$/i, "awsquick"],
   [/today[\s-]*ai/i, "todayai"],
   [/instinct/i, "instinct"],
+  [/\bcue\b/i, "cue"],
 ];
 
 const UI_ICONS = {

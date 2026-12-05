@@ -10,7 +10,7 @@ import { runDetachedCommand } from "../core/proc.mjs";
 import { formatCliFailure, parseCliOutput, renderWorkerCommand } from "../core/receipt.mjs";
 import { buildThinkingArgs, normalizeThinkingLevel } from "../core/thinking.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
-import { buildTaskPrompt, prepareTaskRunDir, sleepAbortable } from "./task-runner.mjs";
+import { buildTaskPrompt, isClaimConflictError, prepareTaskRunDir, sleepAbortable, startTaskHeartbeat } from "./task-runner.mjs";
 
 export const AGENT_RECONNECT_DELAYS_MS = [1000, 3000, 8000, 30_000];
 
@@ -27,6 +27,7 @@ export class AgentDaemon {
     client = null,
     runner = runDetachedCommand,
     pollTimeoutSec = 35,
+    heartbeatIntervalMs = undefined,
     idleWaitMs = 2000,
     reconnectDelaysMs = AGENT_RECONNECT_DELAYS_MS,
     logger = console,
@@ -43,6 +44,9 @@ export class AgentDaemon {
     this.client = client || new GatewayClient(this.hubUrl, { token: this.token });
     this.runner = runner;
     this.pollTimeoutSec = pollTimeoutSec;
+    this.heartbeatIntervalMs = heartbeatIntervalMs !== undefined
+      ? Math.max(Number(heartbeatIntervalMs) || 0, 20)
+      : taskHeartbeatIntervalMs();
     this.idleWaitMs = idleWaitMs;
     this.reconnectDelaysMs = Array.isArray(reconnectDelaysMs) && reconnectDelaysMs.length
       ? reconnectDelaysMs
@@ -110,10 +114,13 @@ export class AgentDaemon {
     }
     if (!claimed) return 0;
 
+    const claimToken = claimed.claim_token || undefined;
+    const claimTokenOpt = claimToken ? { claimToken } : {};
+
     // 与 DeviceDaemon 同一条边界：进入过 auth-required 的任务，没有机主放行记录就不执行。
     const verdict = isTaskApproved(claimed);
     if (!verdict.ok) {
-      await this.client.fail(claimed.id, { error: verdict.error, retryable: false });
+      await this.client.fail(claimed.id, { error: verdict.error, retryable: false, ...claimTokenOpt });
       return 1;
     }
 
@@ -140,15 +147,14 @@ export class AgentDaemon {
       thinkingLevel: requestedThinking,
     });
     const timeoutSec = clampTimeoutSec(claimed.timeout_sec);
-    const leaseSec = taskLivenessLeaseSec();
-    const beat = () => {
-      try {
-        void Promise.resolve(this.client.heartbeat(claimed.id, { progress: { stage: "running" }, leaseSec })).catch(() => {});
-      } catch { /* 心跳失败不打断任务 */ }
-    };
-    beat();
-    const hbTimer = setInterval(beat, taskHeartbeatIntervalMs());
-    if (typeof hbTimer.unref === "function") hbTimer.unref();
+    const hb = startTaskHeartbeat({
+      client: this.client,
+      taskId: claimed.id,
+      leaseSec: taskLivenessLeaseSec(),
+      claimToken,
+      intervalMs: this.heartbeatIntervalMs,
+      baseSignal: this._taskAbort.signal,
+    });
     const taskPromise = (async () => {
       try {
         const res = await this.runner(
@@ -163,12 +169,17 @@ export class AgentDaemon {
             AH_RUN_DIR: runDir,
           },
           {
-            signal: this._taskAbort.signal,
+            signal: hb.signal,
             onSpawn: (child) => {
               recordActiveWorker({ configDir: this.configDir, taskId: claimed.id, runDir, pid: child?.pid });
             },
           }
         );
+        hb.settle();
+        if (hb.isAborted()) {
+          markHubReceipt({ configDir: this.configDir, taskId: claimed.id, runDir });
+          return;
+        }
         const parsed = parseCliOutput(res.stdout, res.stderr);
         if (res.code === 0 && !parsed.isError) {
           const text = parsed.text || "(完成)";
@@ -182,16 +193,28 @@ export class AgentDaemon {
               thinking_level: requestedThinking,
               effective_thinking: effectiveThinking,
             },
+            ...claimTokenOpt,
           });
         } else {
           await this.client.fail(claimed.id, {
             error: formatCliFailure(parsed, res.stderr, res.code),
             retryable: false,
+            ...claimTokenOpt,
           });
         }
         markHubReceipt({ configDir: this.configDir, taskId: claimed.id, runDir });
+      } catch (err) {
+        hb.settle();
+        if (hb.isAborted() || isClaimConflictError(err)) {
+          if (!hb.isAborted()) {
+            this.logger.warn?.(`[agent-daemon] 丢弃过时任务回执 ${claimed.id}: ${err?.code || err?.message}`);
+          }
+          markHubReceipt({ configDir: this.configDir, taskId: claimed.id, runDir });
+          return;
+        }
+        throw err;
       } finally {
-        clearInterval(hbTimer);
+        hb.stop();
       }
     })();
     this._activeTaskPromise = taskPromise;

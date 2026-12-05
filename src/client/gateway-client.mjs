@@ -2,6 +2,11 @@
 
 import { BROWSER_USER_AGENT } from "../core/config.mjs";
 
+function withClaimToken(body, claimToken, claim_token) {
+  const tok = claimToken ?? claim_token;
+  return tok !== undefined && tok !== null && tok !== "" ? { ...body, claim_token: String(tok) } : body;
+}
+
 export class GatewayClient {
   constructor(baseUrl, { token = "", fetchFn = globalThis.fetch, defaultTimeoutMs = 20_000 } = {}) {
     this.baseUrl = String(baseUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
@@ -207,40 +212,41 @@ export class GatewayClient {
     });
   }
 
-  heartbeat(taskId, { progress = {}, leaseSec } = {}) {
-    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/heartbeat`, {
+  heartbeat(taskId, { progress = {}, leaseSec, claimToken, claim_token } = {}) {
+    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/heartbeat`, withClaimToken({
       progress,
       ...(leaseSec !== undefined && leaseSec !== null && leaseSec !== "" ? { lease_sec: leaseSec } : {}),
-    });
+    }, claimToken, claim_token));
   }
 
   complete(taskId, payload = {}) {
-    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/complete`, payload);
+    const { claimToken, claim_token, ...rest } = payload || {};
+    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/complete`, withClaimToken(rest, claimToken, claim_token));
   }
 
-  fail(taskId, { error = "execution_failed", retryable = false, data = {} } = {}) {
-    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/fail`, {
+  fail(taskId, { error = "execution_failed", retryable = false, data = {}, claimToken, claim_token } = {}) {
+    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/fail`, withClaimToken({
       error,
       retryable,
       data,
-    });
+    }, claimToken, claim_token));
   }
 
-  ask(taskId, { prompt, choices = [], data = {} } = {}) {
-    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/ask`, {
+  ask(taskId, { prompt, choices = [], data = {}, claimToken, claim_token } = {}) {
+    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/ask`, withClaimToken({
       prompt,
       choices,
       data,
-    });
+    }, claimToken, claim_token));
   }
 
-  requestAuth(taskId, { reason, commandPreview = "", riskLevel = "high", data = {} } = {}) {
-    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/auth`, {
+  requestAuth(taskId, { reason, commandPreview = "", riskLevel = "high", data = {}, claimToken, claim_token } = {}) {
+    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/auth`, withClaimToken({
       reason,
       command_preview: commandPreview,
       risk_level: riskLevel,
       data,
-    });
+    }, claimToken, claim_token));
   }
 
   replyTask(taskId, { body, data = {}, attachments = [] } = {}) {

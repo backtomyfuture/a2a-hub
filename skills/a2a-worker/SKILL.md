@@ -30,7 +30,7 @@ POST /api/v1/agents/register
 ## 3. 标准八态生命周期操作
 1. **认领任务**（`submitted -> working`）：
    `POST /api/v1/tasks/<task_id>/claim` `{}`
-   默认省略 `lease_sec` 时租约自动对齐 `max(300s, timeout_sec + 60s)`（即下限 `300s`、上限 `3660s`）。
+   默认省略 `lease_sec` 时租约自动对齐 `max(300s, timeout_sec + 60s)`（即下限 `300s`、上限 `3660s`）。认领响应包含本次轮次令牌 `claim_token`，**强烈建议**在后续 `heartbeat / ask / auth / complete / fail`（及 MCP `a2a_submit_receipt`）中原样回传 `claim_token`，防止租约过期重派后旧会话误提交覆盖新结果。
 2. **心跳续租**（多阶段长耗时任务阶段切换时使用）：
    `POST /api/v1/tasks/<task_id>/heartbeat` `{"progress":{"text":"阶段2"}}`
 3. **需要机主或 Leader 补充条件**（`working -> input-required`）：

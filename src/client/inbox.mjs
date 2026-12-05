@@ -74,6 +74,8 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
   const pos = flags._.slice(1);
   const { client, agentId } = makeClientForConfig(configDir, { hubUrl: flags.hub, token: flags.token });
   const targetAgent = (typeof flags.agent === "string" ? flags.agent : "") || agentId;
+  const rawClaimToken = flags["claim-token"] ?? flags.claim_token ?? process.env.AH_CLAIM_TOKEN;
+  const claimTokenOpt = typeof rawClaimToken === "string" && rawClaimToken.trim() ? { claimToken: rawClaimToken.trim() } : {};
 
   if (sub === "check") {
     if (!targetAgent) throw new Error("请指定 --agent <id> 或在 agent 模式下配置 agentId");
@@ -132,6 +134,7 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
     const r = await client.heartbeat(taskId, {
       progress: progressText ? { text: progressText } : {},
       ...(leaseSec !== undefined ? { leaseSec } : {}),
+      ...claimTokenOpt,
     });
     io.log(JSON.stringify(r.task, null, 2));
     return 0;
@@ -148,6 +151,7 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
       text: flags.text || flags.summary || "完成",
       ...(attachments.length ? { attachments } : {}),
       ...(flowAction ? { flow_action: flowAction } : {}),
+      ...claimTokenOpt,
     });
     io.log(JSON.stringify(r.task, null, 2));
     return 0;
@@ -159,6 +163,7 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
     const r = await client.fail(taskId, {
       error: flags.error || flags.text || "failed",
       retryable: Boolean(flags.retryable),
+      ...claimTokenOpt,
     });
     io.log(JSON.stringify(r.task, null, 2));
     return 0;
@@ -167,7 +172,7 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
   if (sub === "ask") {
     const taskId = pos[0];
     if (!taskId) throw new Error("用法: ah inbox ask <task_id> --prompt <问题>");
-    const r = await client.ask(taskId, { prompt: flags.prompt || flags.text || "" });
+    const r = await client.ask(taskId, { prompt: flags.prompt || flags.text || "", ...claimTokenOpt });
     io.log(JSON.stringify(r.task, null, 2));
     return 0;
   }
@@ -178,6 +183,7 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
     const r = await client.requestAuth(taskId, {
       reason: flags.reason || flags.text || "需要机主审批",
       riskLevel: flags.risk || "high",
+      ...claimTokenOpt,
     });
     io.log(JSON.stringify(r.task, null, 2));
     return 0;
