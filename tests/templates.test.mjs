@@ -13,13 +13,13 @@ import {
 } from "../src/templates/index.mjs";
 
 const MCP_TEMPLATE_IDS = ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today"];
-const HTTP_TEMPLATE_IDS = ["muse", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"];
+const HTTP_TEMPLATE_IDS = ["muse", "hark", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"];
 
-test("Template Library: 14 套单轨模板契约、7 套纯 MCP 与 7 套 HTTP/CLI 各自唯一路径", () => {
+test("Template Library: 15 套单轨模板契约、7 套纯 MCP 与 8 套 HTTP/CLI 各自唯一路径", () => {
   const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-tpl-clean-"));
   try {
     const loaded = loadAgentTemplates(emptyDir);
-    assert.equal(loaded.length, 14);
+    assert.equal(loaded.length, 15);
     assert.equal(loaded.length, DEFAULT_AGENT_TEMPLATES.length);
     assert.equal(loaded[0].id, "generic");
     assert.equal(loaded[loaded.length - 1].id, "generic-http");
@@ -37,7 +37,7 @@ test("Template Library: 14 套单轨模板契约、7 套纯 MCP 与 7 套 HTTP/C
     assert.deepEqual(
       loaded.filter((t) => t.connect_mode === "http").map((t) => t.id),
       HTTP_TEMPLATE_IDS,
-      "7 套 HTTP/CLI 模板应准确声明 connect_mode=http"
+      "8 套 HTTP/CLI 模板应准确声明 connect_mode=http"
     );
 
     for (const tpl of DEFAULT_AGENT_TEMPLATES) {
@@ -213,6 +213,18 @@ test("Template Library: 14 套单轨模板契约、7 套纯 MCP 与 7 套 HTTP/C
     assert.equal(todayOnboarding.connect_mode, "mcp");
     assert.equal(todayOnboarding.mcp_url, "https://hub.example.test/api/v1/mcp");
     assert.equal(todayOnboarding.auth_style, undefined);
+
+    const harkPrompt = buildAgentOnboardingPrompt({
+      hubUrl: "https://hub.example.test",
+      agent: { id: "hark", name: "Hark", role: "worker", platform: "hark", transport: "poll", poll_interval_min: 15 },
+      token: "tok_hark",
+    });
+    assert.ok(harkPrompt.includes("Hark（hark.com）"));
+    assert.ok(harkPrompt.includes("每 15 分钟"));
+    assert.ok(harkPrompt.includes("/workspace/.a2a/token"));
+    assert.ok(harkPrompt.includes("Scheduled Tasks"));
+    assert.ok(harkPrompt.includes("0600"));
+    assert.ok(harkPrompt.includes("tok_hark"));
 
     // AutoClaw 切为 Worker 时，开场白不得自称「常驻总管」
     const autoclawWorkerPrompt = buildAgentOnboardingPrompt({
@@ -402,7 +414,7 @@ test("Template Library: 老环境出厂快照 agent_templates.json 升级时自�
   }
 });
 
-test("Template Library: 全部 14 套内置模板（含 leader/worker 双角色）绝不引用已下线 MCP 工具名", () => {
+test("Template Library: 全部 15 套内置模板（含 leader/worker 双角色）绝不引用已下线 MCP 工具名", () => {
   const DEPRECATED_MCP_TOOLS = [
     "a2a_hub_status",
     "a2a_get_task",

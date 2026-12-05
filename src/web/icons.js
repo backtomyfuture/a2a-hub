@@ -66,6 +66,7 @@ const MONOGRAMS = {
   crush: { text: "C", bg: "#E0559B" },
   pi: { text: "π", bg: "#334155" },
   iflow: { text: "iF", bg: "#2563EB" },
+  hark: { text: "H", bg: "#0F172A" },
 };
 
 const NAME_HINTS = [
