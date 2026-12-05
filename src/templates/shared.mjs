@@ -1,5 +1,5 @@
 // 平台模板库公共协议片段与 MCP / 设备挂载命令生成器。
-// 供 src/templates/platforms/*.mjs 复用，避免 13 个平台各自重复拼写基础协议条款。
+// 供 src/templates/platforms/*.mjs 复用，避免各平台各自重复拼写基础协议条款。
 
 export function shellSingleQuoteEscape(str) {
   return String(str).replace(/'/g, "'\\''");

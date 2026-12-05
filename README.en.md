@@ -23,7 +23,7 @@ Under the hood: Node.js >= 24, zero npm runtime dependencies, a single SQLite WA
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933.svg" alt="Node.js >= 24" />
   <img src="https://img.shields.io/badge/Dependencies-0%20runtime-10b981.svg" alt="Zero Runtime Dependencies" />
   <img src="https://img.shields.io/badge/Local%20CLIs-26%2B%20Auto--Discovery-6366f1.svg" alt="26+ CLIs" />
-  <img src="https://img.shields.io/badge/Cloud%20Templates-14%20Presets-0ea5e9.svg" alt="14 Cloud Templates" />
+  <img src="https://img.shields.io/badge/Cloud%20Templates-15%20Presets-0ea5e9.svg" alt="15 Cloud Templates" />
   <img src="https://img.shields.io/badge/Protocol-A2A%208--State-f59e0b.svg" alt="A2A 8-State" />
 </p>
 
@@ -117,7 +117,7 @@ node bin/ah.mjs up      # initialize and start the Hub in the foreground (add --
 ## What you get
 
 - **26 auto-discovered local CLIs and a real concurrency pool**: Claude Code, Codex, OpenCode, Amp, Droid, Grok, Cursor, Copilot, Qwen, Kimi, and more (full list in the [ecosystem guide](docs/ecosystem.md)). Each host runs up to `maxConcurrent = 4` tasks in parallel by default (tunable per host via `config.json` or `--max-concurrent`, see [configuration](docs/configuration.md)) and serializes the same `(context_id, worker_key)` so native `--resume` sessions stay intact.
-- **14 cloud and desktop presets (single-track)**: 7 pure-MCP presets (Generic MCP recommended, AutoClaw desktop resident leader, Gemini Desktop, Amazon Quick, Grok Bot Webhook+MCP, Instinct, Today AI) and 7 HTTP/CLI presets (Muse, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, and Generic HTTP fallback) — each outputs its single matching setup flow and prompt directly.
+- **15 cloud and desktop presets (single-track)**: 7 pure-MCP presets (Generic MCP recommended, AutoClaw desktop resident leader, Gemini Desktop, Amazon Quick, Grok Bot Webhook+MCP, Instinct, Today AI) and 8 HTTP/CLI presets (Muse, Hark, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, and Generic HTTP fallback) — each outputs its single matching setup flow and prompt directly.
 - **Native MCP**: a zero-dependency Streamable HTTP MCP server (`/api/v1/mcp`, OAuth 2.1 + PKCE) with **19 tools**. Leaders can dispatch (including terminal task relay), search threads, manage hub schedules (≥ 30m), inspect overview/task/context/workflow in one read-only call, and read other leaders' threads; resident leaders can also claim owner-directed and `summarize_by` tasks from their own inbox.
 - **End-to-end attachments**: dispatches, replies, questions, and receipts can carry `hub://files/<id>`. Fan-out grants download access to every target node.
 - **Strict safety boundaries**: task payloads cannot inject `command`, `cwd`, or `env` (`HTTP 400`). `auth-required` tasks can only be unlocked by the owner (`from_node === "owner"`), and execution daemons verify a matching owner approval for the latest `request_id` on the authenticated Hub message stream before running. See [`SECURITY.md`](SECURITY.md).
@@ -135,7 +135,7 @@ Already have `ah`? Run `ah join <Hub URL> --device <name>`.
 
 ### 2. Onboard cloud / standalone agents
 
-In **"接入 Agent / 电脑" → "接入独立 Agent"**, pick one of the **14 single-track presets** (Generic MCP is recommended by default; choose Generic HTTP or a legacy HTTP preset when MCP is unsupported). Submitting issues a scoped `ah_ag_` token and directly renders that preset's single onboarding path without protocol toggles. The full preset table is in [`docs/ecosystem.md`](docs/ecosystem.md).
+In **"接入 Agent / 电脑" → "接入独立 Agent"**, pick one of the **15 single-track presets** (Generic MCP is recommended by default; choose Generic HTTP or a legacy HTTP preset when MCP is unsupported). Submitting issues a scoped `ah_ag_` token and directly renders that preset's single onboarding path without protocol toggles. The full preset table is in [`docs/ecosystem.md`](docs/ecosystem.md).
 
 ### 3. Connect via MCP (Generic MCP, AutoClaw, Gemini Desktop, Amazon Quick, Grok Bot, Instinct, Today AI, Claude Desktop, Cursor, …)
 
@@ -204,7 +204,7 @@ flowchart LR
     U["Web Console / ah CLI / Leader"] -->|POST /tasks| GW["Hub HTTP Gateway\nLongPollBroker (40s) + OAuth 2.1"]
     GW <-->|BEGIN IMMEDIATE| DB[("SQLite WAL\nhub.db\n14 tables including tasks, watermarks, oauth_grants")]
     GW <-->|Outbound Long-Poll| DEV["DeviceDaemon Pool (maxConcurrent=4)\n26 Auto-Discovered CLIs + --resume"]
-    GW <-->|Poll / Webhook / MCP| CLD["Cloud & Standalone Agents\n14 Single-Track Presets"]
+    GW <-->|Poll / Webhook / MCP| CLD["Cloud & Standalone Agents\n15 Single-Track Presets"]
     GW -.->|Alerts| NTF["Feishu / Bark / Telegram / Webhook"]
 ```
 
@@ -232,7 +232,7 @@ The 14 SQLite tables and multi-leader read/write rules are documented in [`docs/
 
 ## Supported ecosystem
 
-a2a-hub auto-discovers **26 local CLIs** and ships **14 single-track cloud / desktop presets** (Generic MCP, Muse, AutoClaw, Gemini, Amazon Quick, Grok Bot, Instinct, Today AI, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, and Generic HTTP fallback). The full tables, default intervals, and command flags are in [`docs/ecosystem.md`](docs/ecosystem.md).
+a2a-hub auto-discovers **26 local CLIs** and ships **15 single-track cloud / desktop presets** (Generic MCP, Muse, AutoClaw, Gemini, Amazon Quick, Grok Bot, Instinct, Today AI, Hark, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, and Generic HTTP fallback). The full tables, default intervals, and command flags are in [`docs/ecosystem.md`](docs/ecosystem.md).
 
 ---
 
@@ -273,7 +273,7 @@ See [`SECURITY.md`](SECURITY.md) and [`docs/standard.md`](docs/standard.md) for 
 | Doc | What it covers |
 | --- | --- |
 | [`docs/architecture.md`](docs/architecture.md) | Layering, the 14 SQLite tables, 40s long-poll, and multi-leader rules |
-| [`docs/ecosystem.md`](docs/ecosystem.md) | Full list of 26 local CLIs and 14 cloud / desktop presets |
+| [`docs/ecosystem.md`](docs/ecosystem.md) | Full list of 26 local CLIs and 15 cloud / desktop presets |
 | [`docs/community-deploy/README.md`](docs/community-deploy/README.md) | Community Fly.io / Render / Zeabur configs (not CI-verified) |
 | [`docs/configuration.md`](docs/configuration.md) | Config directory, `workers.json`, notifier env vars, Docker / Railway |
 | [`docs/standard.md`](docs/standard.md) | **Normative spec**: A2A 8-state machine, append-only messages, REST API |

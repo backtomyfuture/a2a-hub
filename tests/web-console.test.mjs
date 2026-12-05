@@ -233,7 +233,7 @@ test("Web Console DOM Safety: 非 document 对象禁止调用 getElementById", (
   }
 });
 
-test("Web Console UI & Templates: 14 套单轨平台模板、增量合并与专属接入提示词", () => {
+test("Web Console UI & Templates: 15 套单轨平台模板、增量合并与专属接入提示词", () => {
   assert.equal(DEFAULT_AGENT_TEMPLATES[0].id, "generic");
   assert.equal(DEFAULT_AGENT_TEMPLATES[DEFAULT_AGENT_TEMPLATES.length - 1].id, "generic-http");
   assert.equal(
@@ -249,11 +249,12 @@ test("Web Console UI & Templates: 14 套单轨平台模板、增量合并与专�
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "grok-bot" && t.transport === "webhook" && t.connect_mode === "mcp"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "instinct" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 5 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "today" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 15 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "hark" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 15 && t.connect_mode === "http"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic-http" && t.role === "worker" && t.connect_mode === "http"));
-  for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"]) {
+  for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today", "hark", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"]) {
     assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === id), `DEFAULT_AGENT_TEMPLATES 缺少 ${id}`);
   }
-  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 14, "应包含 14 套单轨模板");
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 15, "应包含 15 套单轨模板");
   for (const removedId of [
     "coze",
     "dify",
@@ -299,6 +300,7 @@ test("Web Console UI & Templates: 14 套单轨平台模板、增量合并与专�
     assert.ok(mergedTpls.some((t) => t.id === "amazon-quick" && t.connect_mode === "mcp" && t.poll_interval_min === 15));
     assert.ok(mergedTpls.some((t) => t.id === "instinct" && t.connect_mode === "mcp" && t.poll_interval_min === 5));
     assert.ok(mergedTpls.some((t) => t.id === "today" && t.connect_mode === "mcp" && t.transport === "poll" && t.poll_interval_min === 15));
+    assert.ok(mergedTpls.some((t) => t.id === "hark" && t.connect_mode === "http" && t.transport === "poll" && t.poll_interval_min === 15));
     assert.ok(mergedTpls.some((t) => t.id === "generic-http" && t.connect_mode === "http"));
     assert.equal(mergedTpls.some((t) => t.id === "openclaw"), false);
     assert.equal(mergedTpls.some((t) => t.id === "claude-client"), false);
@@ -410,6 +412,19 @@ test("Web Console UI & Templates: 14 套单轨平台模板、增量合并与专�
   assert.ok(todayPrompt.includes("a2a_register"));
   assert.ok(todayPrompt.includes('a2a_poll_inbox({ "auto_claim": true })'));
   assert.ok(todayPrompt.includes("NO_TASKS"));
+
+  const harkPrompt = buildAgentOnboardingPrompt({
+    hubUrl: "https://hub.example.test",
+    agent: { id: "hark", name: "Hark", role: "worker", platform: "hark", transport: "poll", poll_interval_min: 15 },
+    token: "ah_ag_hark_tok",
+  });
+  assert.ok(harkPrompt.includes("每 15 分钟"));
+  assert.ok(harkPrompt.includes("/workspace/.a2a/token"));
+  assert.ok(harkPrompt.includes("0600"));
+  assert.ok(harkPrompt.includes("Scheduled Tasks"));
+  assert.ok(harkPrompt.includes("每次运行先从 /workspace/.a2a/token 读取令牌"));
+  assert.ok(harkPrompt.includes("/workspace/.a2a/token 缺失"));
+  assert.ok(harkPrompt.includes("404/409/422"));
 
   const instinctPrompt = buildAgentOnboardingPrompt({
     hubUrl: "https://hub.example.test",
@@ -642,6 +657,7 @@ test("Web Console Icons: 站点图标、平台品牌图标映射与文件完整�
   assert.equal(resolveAgentBrand({ kind: "agent", platform: "muse" }).brand, "muse");
   assert.equal(resolveAgentBrand({ kind: "agent", platform: "today" }).brand, "todayai");
   assert.equal(resolveAgentBrand({ kind: "agent", platform: "generic", name: "Today AI 助手" }).brand, "todayai");
+  assert.equal(resolveAgentBrand({ kind: "agent", platform: "hark" }).mono?.text, "H");
   assert.equal(resolveAgentBrand({ kind: "cloud", id: "cue", platform: "generic", name: "Cue" }).brand, "cue");
   assert.ok(agentAvatar({ kind: "cloud", id: "cue", platform: "generic", name: "Cue" }).includes("/icons/brands/cue.svg"));
   assert.ok(resolveAgentBrand({ kind: "device-worker", platform: "crush" }).mono, "无官方图标的平台应退回字母徽标");
