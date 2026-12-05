@@ -31,6 +31,8 @@ export const TERMINAL_STATES = new Set(["completed", "failed", "canceled", "reje
 
 // 仅模块内部 expireApprovals 超时自动拒绝时允许将 auth_decision.from_node 记为 hub-approval-timeout，外部调用一律锁定 owner。
 const APPROVAL_TIMEOUT_ACTOR = Symbol("hub-approval-timeout");
+// 仅模块内部 reclaimStale 超时回收时允许跳过认领归属校验并记为 hub-stale-reaper，严禁外部传同名字符串绕过。
+const STALE_REAPER_ACTOR = Symbol("hub-stale-reaper");
 export const FAILED_STATES = new Set(["failed", "rejected"]);
 export const RETRYABLE_TERMINAL_STATES = new Set(["failed", "rejected", "canceled"]);
 
@@ -425,6 +427,8 @@ export class TaskService {
     return Math.min(Math.max(aligned, MIN_TASK_LEASE_SEC), MAX_TASK_LEASE_SEC);
   }
 
+  // 服务层契约：TaskService 属于无鉴权领域状态机，agentIds 与 claimant 必须由上层 HTTP / MCP 网关
+  // 从已验签令牌派生后注入，严禁将客户端自报的 agent_ids 或 claimant 未经收窄直接透传至此。
   claimNext({ agentIds, claimant, leaseSec } = {}) {
     const ids = [...new Set((Array.isArray(agentIds) ? agentIds : [agentIds]).map((x) => String(x || "").trim()).filter(Boolean))];
     if (!ids.length) return null;
@@ -466,6 +470,8 @@ export class TaskService {
     });
   }
 
+  // 服务层契约：TaskService 属于无鉴权领域状态机，allowedAgentIds 与 claimant 必须由上层 HTTP / MCP 网关
+  // 从已验签令牌派生后注入，严禁将客户端自报字段直接透传至服务层跳过归属校验。
   claimTaskById(taskId, { claimant, allowedAgentIds = null, leaseSec } = {}) {
     return this.store.transaction(() => {
       const row = this.store.db.prepare("SELECT * FROM tasks WHERE id = ?").get(String(taskId));
@@ -492,12 +498,14 @@ export class TaskService {
     const safeLease = this._resolveLeaseSec(leaseSec, row.timeout_sec);
     const leaseUntil = now + safeLease * 1000;
     const seq = this.store.nextSeq();
+    // 每次认领签发唯一轮次令牌（Fencing Token），防止租约回收重领后遭旧会话迟到心跳/回执覆盖。
+    const claimToken = randomId("clm");
 
     const upd = this.store.db.prepare(`
       UPDATE tasks
-      SET state = 'working', claimed_by = ?, claimed_at = ?, lease_until = ?, updated_at = ?, changed_seq = ?
+      SET state = 'working', claimed_by = ?, claimed_at = ?, lease_until = ?, claim_token = ?, updated_at = ?, changed_seq = ?
       WHERE id = ? AND state = 'submitted'
-    `).run(String(claimant), now, leaseUntil, now, seq, row.id);
+    `).run(String(claimant), now, leaseUntil, claimToken, now, seq, row.id);
     if (upd.changes === 0) {
       throw makeHttpError("任务已被其他执行者认领", 409, "claim_conflict");
     }
@@ -528,16 +536,39 @@ export class TaskService {
       title: row.title,
     });
 
-    return this.getTaskDetail(row.id, { includeContextHistory: true });
+    return { ...this.getTaskDetail(row.id, { includeContextHistory: true }), claim_token: claimToken };
   }
 
-  heartbeat(taskId, { actorId, progress = {}, leaseSec } = {}) {
+  // 认领归属与轮次令牌护栏：仅在 working 态校验；claim_token 不经公开读接口暴露，仅认领时下发给获胜方。
+  // 升级兼容：v3 -> v4 迁移时已处于 working 且 claim_token=NULL 的存量任务，未传 claimToken 时跳过 claimed_by 校验。
+  _assertClaimOwnership(task, { actorId, claimToken } = {}) {
+    if (task.state !== "working") return;
+    const storedToken = this.store.db.prepare("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token ?? null;
+    if (storedToken && task.claimed_by) {
+      const callerId = actorId ? String(actorId) : String(task.to_agent_id || "");
+      if (callerId !== String(task.claimed_by)) {
+        throw makeHttpError(
+          `任务当前由 ${task.claimed_by} 认领执行中，无权以 ${callerId || "unknown"} 身份操作`,
+          409,
+          "claim_ownership_mismatch"
+        );
+      }
+    }
+    if (claimToken !== undefined && claimToken !== null) {
+      if (!storedToken || String(claimToken) !== String(storedToken)) {
+        throw makeHttpError("认领令牌已失效，任务可能已被回收并重新认领", 409, "stale_claim");
+      }
+    }
+  }
+
+  heartbeat(taskId, { actorId, claimToken = null, progress = {}, leaseSec } = {}) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (task.state !== "working") {
         throw makeHttpError(`任务状态为 ${task.state}，仅 working 支持心跳续约`, 409, "invalid_state");
       }
+      this._assertClaimOwnership(task, { actorId, claimToken });
       const now = Date.now();
       const safeLease = this._resolveLeaseSec(leaseSec, task.timeout_sec);
       const leaseUntil = now + safeLease * 1000;
@@ -552,7 +583,7 @@ export class TaskService {
     });
   }
 
-  ask(taskId, { actorId, prompt, choices = [], actionSummary = "", diffPreview = "", options = [], data = {} } = {}) {
+  ask(taskId, { actorId, claimToken = null, prompt, choices = [], actionSummary = "", diffPreview = "", options = [], data = {} } = {}) {
     if (!String(prompt || "").trim()) {
       throw makeHttpError("追问内容 prompt 不能为空", 400, "missing_prompt");
     }
@@ -577,10 +608,11 @@ export class TaskService {
       if (!canTransition(task.state, "input-required")) {
         throw makeHttpError(`状态 ${task.state} 不允许转为 input-required`, 409, "invalid_state");
       }
+      this._assertClaimOwnership(task, { actorId, claimToken });
       const now = Date.now();
       const seq = this.store.nextSeq();
       this.store.db.prepare(`
-        UPDATE tasks SET state = 'input-required', lease_until = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
+        UPDATE tasks SET state = 'input-required', lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(now, seq, task.id);
 
       const ag = this.store.getAgent(task.to_agent_id);
@@ -615,7 +647,7 @@ export class TaskService {
     });
   }
 
-  requestAuth(taskId, { actorId, reason, commandPreview = "", riskLevel = "high", actionSummary = "", diffPreview = "", data = {} } = {}) {
+  requestAuth(taskId, { actorId, claimToken = null, reason, commandPreview = "", riskLevel = "high", actionSummary = "", diffPreview = "", data = {} } = {}) {
     if (!String(reason || "").trim()) {
       throw makeHttpError("审批原因 reason 不能为空", 400, "missing_reason");
     }
@@ -641,11 +673,14 @@ export class TaskService {
       if (!canTransition(task.state, "auth-required")) {
         throw makeHttpError(`状态 ${task.state} 不允许转为 auth-required`, 409, "invalid_state");
       }
+      if (task.state === "working") {
+        this._assertClaimOwnership(task, { actorId, claimToken });
+      }
       const now = Date.now();
       const seq = this.store.nextSeq();
       const requestId = randomId("req");
       this.store.db.prepare(`
-        UPDATE tasks SET state = 'auth-required', lease_until = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
+        UPDATE tasks SET state = 'auth-required', lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(now, seq, task.id);
 
       const ag = this.store.getAgent(task.to_agent_id);
@@ -694,7 +729,7 @@ export class TaskService {
     return Boolean(row);
   }
 
-  complete(taskId, { actorId, summary = "", text = "", artifacts = [], deliverables = [], data = {}, usage = null, attachments = [], flowAction, flow_action, actor = null } = {}) {
+  complete(taskId, { actorId, claimToken = null, summary = "", text = "", artifacts = [], deliverables = [], data = {}, usage = null, attachments = [], flowAction, flow_action, actor = null } = {}) {
     const normalizedDeliverables = normalizeDeliverables(deliverables, { strict: true });
     const rawFlowAction = flowAction !== undefined ? flowAction : flow_action;
     const normFlowAction = normalizeFlowAction(rawFlowAction, { strict: true });
@@ -704,6 +739,7 @@ export class TaskService {
       if (!canTransition(task.state, "completed")) {
         throw makeHttpError(`状态 ${task.state} 不允许转为 completed`, 409, "invalid_state");
       }
+      this._assertClaimOwnership(task, { actorId, claimToken });
       const now = Date.now();
       const seq = this.store.nextSeq();
       const { attachments: normalizedAttachments, fileIds } = this._resolveAttachments(attachments, {
@@ -729,7 +765,7 @@ export class TaskService {
 
       this.store.db.prepare(`
         UPDATE tasks
-        SET state = 'completed', receipt_json = ?, error_message = NULL, lease_until = NULL,
+        SET state = 'completed', receipt_json = ?, error_message = NULL, lease_until = NULL, claim_token = NULL,
             completed_at = ?, updated_at = ?, changed_seq = ?
         WHERE id = ?
       `).run(JSON.stringify(receipt), now, now, seq, task.id);
@@ -814,7 +850,7 @@ export class TaskService {
   }
 
   // 追加或幂等更新任务交付物（按 URL 去重），支持执行中或完成后补挂 PR/文档/链接。
-  addDeliverables(taskId, { deliverables = [], actorId = "owner" } = {}) {
+  addDeliverables(taskId, { deliverables = [], actorId = "owner", claimToken = null } = {}) {
     const incoming = normalizeDeliverables(deliverables, { strict: true });
     if (!incoming.length) {
       throw makeHttpError("请提供至少一项有效的交付物 deliverables", 400, "missing_deliverables");
@@ -824,6 +860,9 @@ export class TaskService {
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (!["working", "input-required", "auth-required", "completed"].includes(task.state)) {
         throw makeHttpError(`当前状态 ${task.state} 不允许追加交付物（请先认领执行或等待完成后再挂接）`, 409, "invalid_state");
+      }
+      if (task.state === "working") {
+        this._assertClaimOwnership(task, { actorId, claimToken });
       }
       const existing = collectTaskDeliverables(task);
       const merged = normalizeDeliverables([...existing, ...incoming], { strict: false });
@@ -992,13 +1031,18 @@ export class TaskService {
     });
   }
 
-  fail(taskId, { actorId, error = "execution_failed", retryable = false, data = {} } = {}) {
+  fail(taskId, { actorId, claimToken = null, error = "execution_failed", retryable = false, data = {} } = {}) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (!canTransition(task.state, "failed")) {
         throw makeHttpError(`状态 ${task.state} 不允许标记失败`, 409, "invalid_state");
       }
+      const isReaper = actorId === STALE_REAPER_ACTOR;
+      if (!isReaper) {
+        this._assertClaimOwnership(task, { actorId, claimToken });
+      }
+      const msgFromNode = isReaper ? "hub-stale-reaper" : String(actorId || task.to_agent_id);
       const now = Date.now();
       const seq = this.store.nextSeq();
       const errText = String(error || "execution_failed");
@@ -1010,14 +1054,14 @@ export class TaskService {
         this.store.db.prepare(`
           UPDATE tasks
           SET state = 'submitted', retry_count = ?, error_message = ?, claimed_by = NULL,
-              claimed_at = NULL, lease_until = NULL, updated_at = ?, changed_seq = ?
+              claimed_at = NULL, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ?
           WHERE id = ?
         `).run(nextRetry, errText, now, seq, task.id);
 
         const msg = this.store.appendMessage({
           task_id: task.id,
           context_id: task.context_id,
-          from_node: String(actorId || task.to_agent_id),
+          from_node: msgFromNode,
           kind: "retry",
           body: errText,
           data: { retry_count: nextRetry, ...(data && typeof data === "object" ? data : {}) },
@@ -1041,7 +1085,7 @@ export class TaskService {
 
       this.store.db.prepare(`
         UPDATE tasks
-        SET state = 'failed', error_message = ?, lease_until = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
+        SET state = 'failed', error_message = ?, lease_until = NULL, claim_token = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
         WHERE id = ?
       `).run(errText, now, now, seq, task.id);
 
@@ -1061,7 +1105,7 @@ export class TaskService {
       const msg = this.store.appendMessage({
         task_id: task.id,
         context_id: task.context_id,
-        from_node: String(actorId || task.to_agent_id),
+        from_node: msgFromNode,
         kind: "error",
         body: errText,
         data: data && typeof data === "object" ? data : {},
@@ -1116,7 +1160,7 @@ export class TaskService {
 
       this.store.db.prepare(`
         UPDATE tasks
-        SET state = ?, claimed_by = NULL, claimed_at = NULL, lease_until = NULL, updated_at = ?, changed_seq = ?
+        SET state = ?, claimed_by = NULL, claimed_at = NULL, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ?
         WHERE id = ?
       `).run(nextState, now, seq, task.id);
 
@@ -1225,13 +1269,13 @@ export class TaskService {
       if (normalized === "approved") {
         this.store.db.prepare(`
           UPDATE tasks
-          SET state = 'submitted', claimed_by = NULL, claimed_at = NULL, lease_until = NULL, updated_at = ?, changed_seq = ?
+          SET state = 'submitted', claimed_by = NULL, claimed_at = NULL, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ?
           WHERE id = ?
         `).run(now, seq, task.id);
       } else {
         this.store.db.prepare(`
           UPDATE tasks
-          SET state = 'rejected', error_message = ?, lease_until = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
+          SET state = 'rejected', error_message = ?, lease_until = NULL, claim_token = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
           WHERE id = ?
         `).run(String(note || "机主拒绝审批"), now, now, seq, task.id);
       }
@@ -1297,7 +1341,7 @@ export class TaskService {
 
       this.store.db.prepare(`
         UPDATE tasks
-        SET state = 'canceled', error_message = ?, lease_until = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
+        SET state = 'canceled', error_message = ?, lease_until = NULL, claim_token = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
         WHERE id = ?
       `).run(String(reason || "canceled"), now, now, seq, task.id);
 
@@ -1623,10 +1667,12 @@ export class TaskService {
               : Number(cur.updated_at) < staleCutoff;
           if (!isExpired) return null;
           if ((cur.claimed_at ?? null) !== (row.claimed_at ?? null)) return null;
+          const curClaimToken = this.store.db.prepare("SELECT claim_token FROM tasks WHERE id = ?").get(row.id)?.claim_token ?? null;
+          if ((curClaimToken ?? null) !== (row.claim_token ?? null)) return null;
 
           const canRetry = Number(cur.retry_count) < Number(cur.max_retries);
           return this.fail(cur.id, {
-            actorId: "hub-stale-reaper",
+            actorId: STALE_REAPER_ACTOR,
             error: "task_lease_expired",
             retryable: canRetry,
           });

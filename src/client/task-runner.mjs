@@ -53,6 +53,50 @@ export function sleepAbortable(ms, signal) {
   });
 }
 
+const REMOTE_TERMINAL_STATES = new Set(["canceled", "rejected", "failed", "completed"]);
+const CLAIM_CONFLICT_CODES = new Set(["stale_claim", "claim_ownership_mismatch", "invalid_state"]);
+
+// 仅认定认领冲突 / 状态冲突类错误，避免把其他业务 409（如 agent_paused）误当成过时回执静默吞掉。
+export const isClaimConflictError = (err) =>
+  CLAIM_CONFLICT_CODES.has(err?.code) ||
+  (err?.status === 409 && (!err?.code || err.code === "http_409"));
+
+// 共享任务心跳守卫：立即打首拍并周期续约，远端终态或认领失效（409/404）时立刻中止本地子进程。
+export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = undefined, intervalMs, baseSignal }) {
+  const execAbort = new AbortController();
+  const signal = baseSignal ? AbortSignal.any([baseSignal, execAbort.signal]) : execAbort.signal;
+  let cancelled = false, settled = false, hbTimer = null;
+  const stop = () => {
+    settled = true;
+    if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
+  };
+  const abort = (reason) => {
+    if (settled || cancelled) return;
+    cancelled = true;
+    stop();
+    execAbort.abort(reason ? new Error(reason) : undefined);
+  };
+  const beat = () => {
+    if (settled || cancelled || signal.aborted) return;
+    try {
+      Promise.resolve(client.heartbeat(taskId, { progress: { stage: "running" }, leaseSec, ...(claimToken ? { claimToken } : {}) }))
+        .then((res) => {
+          const s = res?.task?.state;
+          if (s && REMOTE_TERMINAL_STATES.has(s)) abort(`任务已在服务端变为 ${s}`);
+        })
+        .catch((err) => {
+          if (isClaimConflictError(err) || err?.status === 404 || err?.code === "task_not_found") {
+            abort(`心跳收到服务端终态响应 (${err?.status || err?.code})`);
+          }
+        });
+    } catch { /* 心跳发送异常不打断任务 */ }
+  };
+  beat();
+  hbTimer = setInterval(beat, intervalMs);
+  if (typeof hbTimer.unref === "function") hbTimer.unref();
+  return { signal, isAborted: () => cancelled, settle: stop, stop };
+}
+
 export function buildTaskPrompt(
   task,
   { agentId = "", deviceId = "", downloaded = [], failedDownloads = [], externalAttachments = [], inputPath = "" } = {}

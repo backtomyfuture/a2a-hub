@@ -26,7 +26,7 @@ import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
 import { buildThinkingArgs, normalizeThinkingLevel } from "../core/thinking.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
-import { buildTaskPrompt, prepareTaskRunDir, sleepAbortable } from "./task-runner.mjs";
+import { buildTaskPrompt, isClaimConflictError, prepareTaskRunDir, sleepAbortable, startTaskHeartbeat } from "./task-runner.mjs";
 
 const DEFAULT_RISK_PATTERNS = [
   /\brm\s+-[a-z]*r[a-z]*f\b/i,
@@ -37,8 +37,6 @@ const DEFAULT_RISK_PATTERNS = [
   /\b(?:curl|wget)\b[\s\S]*?\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/i,
   /\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=)\b/i,
 ];
-
-const REMOTE_TERMINAL_STATES = new Set(["canceled", "rejected", "failed", "completed"]);
 
 export class DeviceDaemon {
   constructor({
@@ -179,9 +177,15 @@ export class DeviceDaemon {
   }
 
   async executeTask(task) {
+    const claimToken = task.claim_token || undefined;
+    const claimTokenOpt = claimToken ? { claimToken } : {};
     const worker = this._findWorkerByAgentId(task.to_agent_id);
     if (!worker) {
-      await this.client.fail(task.id, { error: `本地未找到 Worker 配置: ${task.to_agent_id}`, retryable: false });
+      await this.client.fail(task.id, {
+        error: `本地未找到 Worker 配置: ${task.to_agent_id}`,
+        retryable: false,
+        ...claimTokenOpt,
+      });
       return;
     }
 
@@ -195,12 +199,13 @@ export class DeviceDaemon {
         await this.client.requestAuth(task.id, {
           reason: `本地 Worker「${worker.name || worker.key}」要求机主确认后执行`,
           riskLevel: "preflight",
+          ...claimTokenOpt,
         });
         return;
       }
       const verdict = isTaskApproved(task);
       if (!verdict.ok) {
-        await this.client.fail(task.id, { error: verdict.error, retryable: false });
+        await this.client.fail(task.id, { error: verdict.error, retryable: false, ...claimTokenOpt });
         return;
       }
       lastApprovedDecisionIdx = verdict.approvedIndex;
@@ -220,6 +225,7 @@ export class DeviceDaemon {
           reason: "任务文本或补充回复命中高危命令关键词，等待机主确认放行",
           commandPreview: hitText.slice(0, 200),
           riskLevel: "high",
+          ...claimTokenOpt,
         });
         return;
       }
@@ -250,57 +256,14 @@ export class DeviceDaemon {
     const cwd = worker.cwd && fs.existsSync(worker.cwd) ? worker.cwd : os.homedir();
 
     // 租约只表示守护进程还活着，和任务超时分开。超时仍由 runner 到点杀进程。
-    // 同时监控服务端心跳响应：仅当服务端确认任务已进入终态时才中止本地子进程；runner 结束后禁止迟到心跳误标取消。
-    const execAbort = new AbortController();
-    const combinedSignal = AbortSignal.any([this._taskAbort.signal, execAbort.signal]);
-    let cancelledByServer = false;
-    let runnerSettled = false;
-    let hbStopped = false;
-    let hbTimer = null;
-
-    const stopHeartbeat = () => {
-      hbStopped = true;
-      if (hbTimer) {
-        clearInterval(hbTimer);
-        hbTimer = null;
-      }
-    };
-
-    const abortForRemoteTerminal = (reason = "") => {
-      if (cancelledByServer || runnerSettled || hbStopped) return;
-      cancelledByServer = true;
-      stopHeartbeat();
-      execAbort.abort(reason ? new Error(reason) : undefined);
-    };
-
-    const leaseSec = taskLivenessLeaseSec();
-    const beat = () => {
-      if (hbStopped || runnerSettled || cancelledByServer || combinedSignal.aborted) return;
-      try {
-        Promise.resolve(this.client.heartbeat(task.id, { progress: { stage: "running" }, leaseSec }))
-          .then((hbRes) => {
-            if (hbStopped || runnerSettled || cancelledByServer) return;
-            const remoteState = hbRes?.task?.state;
-            if (remoteState && REMOTE_TERMINAL_STATES.has(remoteState)) {
-              abortForRemoteTerminal(`任务已在服务端变为 ${remoteState}`);
-            }
-          })
-          .catch((err) => {
-            if (hbStopped || runnerSettled || cancelledByServer) return;
-            if (
-              err?.status === 409 ||
-              err?.status === 404 ||
-              err?.code === "invalid_state" ||
-              err?.code === "task_not_found"
-            ) {
-              abortForRemoteTerminal(`心跳收到服务端终态响应 (${err?.status || err?.code})`);
-            }
-          });
-      } catch { /* 心跳发送异常不打断任务 */ }
-    };
-    beat();
-    hbTimer = setInterval(beat, this.heartbeatIntervalMs);
-    if (typeof hbTimer.unref === "function") hbTimer.unref();
+    const hb = startTaskHeartbeat({
+      client: this.client,
+      taskId: task.id,
+      leaseSec: taskLivenessLeaseSec(),
+      claimToken,
+      intervalMs: this.heartbeatIntervalMs,
+      baseSignal: this._taskAbort.signal,
+    });
     const rememberReceipt = () => {
       markHubReceipt({ configDir: this.configDir, taskId: task.id, runDir });
     };
@@ -320,16 +283,15 @@ export class DeviceDaemon {
           AH_RUN_DIR: runDir,
         },
         {
-          signal: combinedSignal,
+          signal: hb.signal,
           onSpawn: (child) => {
             recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir, pid: child?.pid });
           },
         }
       );
-      // runner 已返回结果：立刻停掉心跳并锁定 runnerSettled，防止在途 409 心跳回调吞掉合法完成结果。
-      runnerSettled = true;
-      stopHeartbeat();
-      if (cancelledByServer || execAbort.signal.aborted) {
+      // runner 已返回结果：立刻停掉心跳并锁定 settle，防止在途 409 心跳回调吞掉合法完成结果。
+      hb.settle();
+      if (hb.isAborted()) {
         rememberReceipt();
         return;
       }
@@ -356,6 +318,7 @@ export class DeviceDaemon {
             thinking_level: requestedThinking,
             effective_thinking: effectiveThinking,
           },
+          ...claimTokenOpt,
         });
       } else {
         const errMsg = formatCliFailure(parsed, res.stderr, res.code);
@@ -363,13 +326,16 @@ export class DeviceDaemon {
           error: errMsg,
           retryable: false,
           data: { code: res.code, signal: res.signal },
+          ...claimTokenOpt,
         });
       }
       rememberReceipt();
     } catch (err) {
-      runnerSettled = true;
-      stopHeartbeat();
-      if (cancelledByServer || execAbort.signal.aborted) {
+      hb.settle();
+      if (hb.isAborted() || isClaimConflictError(err)) {
+        if (!hb.isAborted()) {
+          this.logger.warn?.(`[device-daemon] 丢弃过时任务回执 ${task.id}: ${err?.code || err?.message}`);
+        }
         rememberReceipt();
         return;
       }
@@ -377,11 +343,12 @@ export class DeviceDaemon {
         await this.client.fail(task.id, {
           error: err?.message || String(err),
           retryable: false,
+          ...claimTokenOpt,
         });
         rememberReceipt();
       } catch { /* 回执没交上，留给短租约回收 */ }
     } finally {
-      stopHeartbeat();
+      hb.stop();
     }
   }
 

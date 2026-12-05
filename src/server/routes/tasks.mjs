@@ -141,7 +141,9 @@ export async function handleTaskRoutes(ctx) {
     if (actor.kind === "controller") return sendError(res, 403, "控制端凭证不可认领工人任务", "forbidden");
     const body = await readJsonBody(req);
     return sendClaimResponse(res, taskService, {
-      claimant: actor.id,
+      // device 凭据代领旗下 Worker 任务时，统一落为实际执行的 candidate.to_agent_id，
+      // 与 POST /tasks/:id/claim 及后续 heartbeat/complete 的归属校验对齐。
+      claimant: actor.kind === "device" ? "" : actor.id,
       agentIds: resolveClaimTargetIds(actor, store, body, { forQueue: true }),
       leaseSec: body.lease_sec,
     });
@@ -233,6 +235,7 @@ export async function handleTaskRoutes(ctx) {
         return sendError(res, 403, "无权以执行方操作此任务", "forbidden");
       }
       const actorId = actor.kind === "device" ? existing.to_agent_id : actor.id;
+      const claimToken = body.claim_token ?? body.claimToken ?? null;
       if (action === "claim") {
         return sendClaimResponse(res, taskService, {
           taskId,
@@ -242,12 +245,13 @@ export async function handleTaskRoutes(ctx) {
         });
       }
       if (action === "heartbeat") {
-        const task = taskService.heartbeat(taskId, { actorId, progress: body.progress || {}, leaseSec: body.lease_sec });
+        const task = taskService.heartbeat(taskId, { actorId, claimToken, progress: body.progress || {}, leaseSec: body.lease_sec });
         return sendJson(res, 200, { ok: true, task });
       }
       if (action === "complete") {
         const task = taskService.complete(taskId, {
           actorId,
+          claimToken,
           summary: body.summary || "",
           text: body.text || body.output || "",
           artifacts: body.artifacts || [],
@@ -263,6 +267,7 @@ export async function handleTaskRoutes(ctx) {
       if (action === "fail") {
         const task = taskService.fail(taskId, {
           actorId,
+          claimToken,
           error: body.error || body.message || "execution_failed",
           retryable: Boolean(body.retryable),
           data: body.data || {},
@@ -272,6 +277,7 @@ export async function handleTaskRoutes(ctx) {
       if (action === "ask") {
         const task = taskService.ask(taskId, {
           actorId,
+          claimToken,
           prompt: body.prompt || body.question || "",
           choices: body.choices || [],
           actionSummary: body.action_summary || "",
@@ -284,6 +290,7 @@ export async function handleTaskRoutes(ctx) {
       if (action === "auth") {
         const task = taskService.requestAuth(taskId, {
           actorId,
+          claimToken,
           reason: body.reason || "",
           commandPreview: body.command_preview || "",
           riskLevel: body.risk_level || "high",
