@@ -208,8 +208,8 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     url: existingCheck && !isGithubPreset ? String(existingCheck.url || "") : "",
     headersText: existingHeadersText,
     bodyText: existingBodyText,
-    pick: existingCheck && !isGithubPreset ? String(existingCheck.pick || "$") : "$.items[0]",
-    dedupKey: existingCheck && !isGithubPreset ? String(existingCheck.dedup_key || "") : "$.id",
+    pick: existingCheck && !isGithubPreset ? String(existingCheck.pick || "$") : "",
+    dedupKey: existingCheck && !isGithubPreset ? String(existingCheck.dedup_key || "") : "",
     injectFieldsText:
       existingCheck && !isGithubPreset && Array.isArray(existingCheck.inject_fields)
         ? existingCheck.inject_fields.join(", ")
@@ -457,8 +457,8 @@ export function renderHubCheckSection(draft) {
     url: "",
     headersText: "",
     bodyText: "",
-    pick: "$.items[0]",
-    dedupKey: "$.id",
+    pick: "",
+    dedupKey: "",
     injectFieldsText: "",
     customParams: {},
   };
@@ -498,7 +498,7 @@ export function renderHubCheckSection(draft) {
                         <span>GitHub Token（私有库必填，公开库可留空）</span>
                         <input type="password" data-sch-check-field="ghToken" value="${escapeHtml(c.ghToken || "")}" placeholder="已保存的密钥显示为 ***；保持 *** 不变，清空将移除 Token" autocomplete="off" />
                       </label>
-                      <div class="muted" style="font-size:11px">自动使用 GitHub Search API 过滤 PR，按 Issue ID 去重，每次取最早 1 条新 Issue 注入下方步骤。</div>
+                      <div class="muted" style="font-size:11px">自动使用 GitHub Search API 过滤 PR，按 Issue ID 去重并顺序选取首条未处理的新 Issue；公开仓库 Issue 正文属于外部不可信内容，请谨慎授予自动执行写权限。</div>
                     </div>`
                   : `<div class="stack-sm" data-sch-check-preset="custom">
                       <div style="display:grid;grid-template-columns:110px 1fr;gap:10px">
@@ -517,11 +517,11 @@ export function renderHubCheckSection(draft) {
                       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px">
                         <label class="field">
                           <span>取值路径 (pick)</span>
-                          <input type="text" class="mono" data-sch-check-field="pick" value="${escapeHtml(c.pick || "$")}" placeholder="$.items[0] 或 $.data.issues.nodes[0]" />
+                          <input type="text" class="mono" data-sch-check-field="pick" value="${escapeHtml(c.pick || "")}" placeholder="$.items 或 $.data.issues.nodes" />
                         </label>
                         <label class="field">
                           <span>去重键 (dedup_key)</span>
-                          <input type="text" class="mono" data-sch-check-field="dedupKey" value="${escapeHtml(c.dedupKey || "")}" placeholder="例如：$.id" />
+                          <input type="text" class="mono" data-sch-check-field="dedupKey" value="${escapeHtml(c.dedupKey || "")}" placeholder="例如：$.id（建议填写防重复派单）" />
                         </label>
                       </div>
                       <label class="field">
@@ -964,16 +964,16 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
       const label = String(c.ghLabel || "").trim();
       const token = String(c.ghToken || "").trim();
       const queryParts = ["repo:{params.repo}", "is:issue", "is:open"];
-      if (label) queryParts.push("label:{params.label}");
+      if (label) queryParts.push("label:%22{params.label}%22");
       const headers = { Accept: "application/vnd.github+json" };
       if (token) headers.Authorization = "Bearer {secret:params.github_token}";
       taskTemplate.check = {
         type: "http",
         preset: "github_issues",
         method: "GET",
-        url: `https://api.github.com/search/issues?q=${queryParts.join("+")}&sort=created&order=asc&per_page=1`,
+        url: `https://api.github.com/search/issues?q=${queryParts.join("+")}&sort=created&order=asc&per_page=10`,
         headers,
-        pick: "$.items[0]",
+        pick: "$.items",
         dedup_key: "$.id",
         inject_fields: ["number", "title", "html_url", "body"],
       };

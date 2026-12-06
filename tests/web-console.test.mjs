@@ -3758,7 +3758,8 @@ test("Web Console Issue #92: 定时任务编辑器前置检查开关、GitHub �
   assert.equal(ghPayload.run, undefined, "启用前置检查时不得传同步 run: true");
   assert.equal(ghPayload.task_template.check.preset, "github_issues");
   assert.equal(ghPayload.task_template.check.method, "GET");
-  assert.match(ghPayload.task_template.check.url, /api\.github\.com\/search\/issues\?q=repo:\{params\.repo\}\+is:issue\+is:open\+label:\{params\.label\}/);
+  assert.match(ghPayload.task_template.check.url, /api\.github\.com\/search\/issues\?q=repo:\{params\.repo\}\+is:issue\+is:open\+label:%22\{params\.label\}%22&sort=created&order=asc&per_page=10/);
+  assert.equal(ghPayload.task_template.check.pick, "$.items");
   assert.equal(ghPayload.task_template.check.headers.Authorization, "Bearer {secret:params.github_token}");
   assert.equal(ghPayload.task_template.check.dedup_key, "$.id");
   assert.equal(ghPayload.task_template.params.repo, "backtomyfuture/a2a-hub");
@@ -3900,6 +3901,54 @@ test("Web Console Issue #92: 定时任务编辑器前置检查开关、GitHub �
   assert.equal(evDraft.runAfterSave, false);
   assert.equal(runChk.disabled, true);
   assert.ok(checkSlot.innerHTML.includes('data-sch-check-preset="github_issues"'));
+  assert.equal(evDraft.check.pick, "", "新建草稿自定义默认 pick 应为空，避免残留 GitHub 路径");
+  assert.equal(evDraft.check.dedupKey, "", "新建草稿自定义默认 dedupKey 应为空");
+
+  // 6) 真实交互事件模拟：GitHub 预设 -> 自定义模式切换、GET -> POST 切换、动态识别占位符刷新参数区
+  const modeListeners = new Map();
+  const fieldListeners = new Map();
+  const paramsSlot = { innerHTML: "" };
+  const customModeBtn = {
+    getAttribute: (a) => (a === "data-sch-check-mode" ? "custom" : ""),
+    addEventListener: (ev, fn) => modeListeners.set(`custom:${ev}`, fn),
+  };
+  const methodSel = {
+    tagName: "SELECT",
+    value: "GET",
+    getAttribute: (a) => (a === "data-sch-check-field" ? "method" : ""),
+    addEventListener: (ev, fn) => fieldListeners.set(`method:${ev}`, fn),
+  };
+  const headersTa = {
+    tagName: "TEXTAREA",
+    value: "",
+    getAttribute: (a) => (a === "data-sch-check-field" ? "headersText" : ""),
+    addEventListener: (ev, fn) => fieldListeners.set(`headers:${ev}`, fn),
+  };
+  const interactiveRoot = {
+    querySelector(sel) {
+      if (sel === "[data-sch-check-slot]") return checkSlot;
+      if (sel === "[data-sch-check-params-slot]") return paramsSlot;
+      if (sel === "[data-sch-run-after]") return runChk;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "[data-sch-check-mode]") return [customModeBtn];
+      if (sel === "[data-sch-check-field]") return [methodSel, headersTa];
+      return [];
+    },
+  };
+  bindHubFormEvents(interactiveRoot, evDraft, { agents, devices: [], playbooks: [] });
+  modeListeners.get("custom:click")();
+  assert.equal(evDraft.check.mode, "custom");
+  assert.ok(checkSlot.innerHTML.includes('data-sch-check-preset="custom"'));
+  methodSel.value = "POST";
+  fieldListeners.get("method:change")({ target: methodSel });
+  assert.equal(evDraft.check.method, "POST");
+  assert.ok(checkSlot.innerHTML.includes('data-sch-check-field="bodyText"'));
+  assert.ok(checkSlot.innerHTML.includes('<details class="adv-details" open>'));
+  headersTa.value = '{"X-Auth": "{secret:params.live_tok}"}';
+  fieldListeners.get("headers:input")({ target: headersTa });
+  assert.ok(paramsSlot.innerHTML.includes('data-sch-check-param="live_tok"'));
 
   clearScheduleDrawerCache();
   setState({ showScheduleModal: null, selectedScheduleKey: null, scheduleDrawerTab: "run", state: null });

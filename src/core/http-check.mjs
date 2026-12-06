@@ -8,14 +8,26 @@
 import dns from "node:dns/promises";
 import https from "node:https";
 import net from "node:net";
+import tls from "node:tls";
 import { makeHttpError } from "./errors.mjs";
 
 export const HTTP_CHECK_ALLOWED_METHODS = new Set(["GET", "POST"]);
 export const HTTP_CHECK_DEFAULT_TIMEOUT_MS = 15_000;
 export const HTTP_CHECK_MAX_TIMEOUT_MS = 30_000;
 export const HTTP_CHECK_MAX_BODY_BYTES = 256 * 1024;
+export const HTTP_CHECK_MAX_INJECTED_CHARS = 16_000;
 export const HTTP_CHECK_MAX_SEEN_IDS = 100;
 export const HTTP_CHECK_SECRET_MASK = "***";
+
+const FORBIDDEN_REQUEST_HEADERS = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "upgrade",
+  "proxy-authorization",
+]);
 
 const CHECK_ALLOWED_KEYS = new Set([
   "type",
@@ -58,20 +70,28 @@ function parseIpv4Octets(ip) {
   return nums;
 }
 
-function isForbiddenIpv4(ip) {
+function isFakeIpV4(ip) {
+  const o = parseIpv4Octets(ip);
+  return Boolean(o && o[0] === 198 && (o[1] === 18 || o[1] === 19));
+}
+
+function isForbiddenIpv4(ip, { allowFakeIp = false } = {}) {
   const o = parseIpv4Octets(ip);
   if (!o) return true;
-  const [a, b] = o;
+  const [a, b, c] = o;
   if (a === 0) return true; // 0.0.0.0/8
   if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT / 含阿里云元数据 100.100.100.200)
   if (a === 127) return true; // 127.0.0.0/8 (loopback)
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / 云元数据)
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
-  if (a === 192 && b === 0 && o[2] === 0) return true; // 192.0.0.0/24
-  if (a === 192 && b === 0 && o[2] === 2) return true; // 192.0.2.0/24
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 (6to4 Relay)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a === 198 && (b === 18 || b === 19)) return !allowFakeIp; // 198.18.0.0/15 (Benchmarking / Clash fake-IP)
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3)
   if (a >= 224) return true; // multicast & reserved
   return false;
 }
@@ -111,7 +131,7 @@ function parseIpv6Hextets(raw) {
   return [...left, ...new Array(fill).fill(0), ...right];
 }
 
-function isForbiddenIpv6(raw) {
+function isForbiddenIpv6(raw, { allowFakeIp = false } = {}) {
   const h = parseIpv6Hextets(raw);
   if (!h) return true;
   const [h0, h1, h2, h3, h4, h5, h6, h7] = h;
@@ -120,7 +140,7 @@ function isForbiddenIpv6(raw) {
   // ::ffff:0:0/96（IPv4-mapped IPv6，按内嵌 IPv4 校验）
   if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
     const v4 = `${(h6 >> 8) & 0xff}.${h6 & 0xff}.${(h7 >> 8) & 0xff}.${h7 & 0xff}`;
-    return isForbiddenIpv4(v4);
+    return isForbiddenIpv4(v4, { allowFakeIp });
   }
   // ::ffff:0:0:0/96（IPv4-translated）
   if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) return true;
@@ -128,10 +148,12 @@ function isForbiddenIpv6(raw) {
   if (h0 === 0x0064 && h1 === 0xff9b && ((h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) || h2 === 1)) return true;
   // 100::/64（Discard）
   if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
-  // 2001::/32（Teredo）与 2001:db8::/32（Documentation）
-  if (h0 === 0x2001 && (h1 === 0x0000 || h1 === 0x0db8)) return true;
+  // 2001::/23（IETF Protocol Assignments，含 Teredo 2001::/32）与 2001:db8::/32（Documentation）
+  if (h0 === 0x2001 && ((h1 & 0xfe00) === 0x0000 || h1 === 0x0db8)) return true;
   // 2002::/16（6to4）
   if (h0 === 0x2002) return true;
+  // 3fff::/20（RFC 9637 Documentation）
+  if (h0 === 0x3fff && (h1 & 0xf000) === 0x0000) return true;
   // fc00::/7（ULA 私网）
   if ((h0 & 0xfe00) === 0xfc00) return true;
   // fe80::/10（Link-Local）与 fec0::/10（已弃用 Site-Local）
@@ -141,19 +163,55 @@ function isForbiddenIpv6(raw) {
   return false;
 }
 
-export function isForbiddenIp(rawIp) {
+export function isForbiddenIp(rawIp, { allowFakeIp = false } = {}) {
   const cleaned = String(rawIp || "")
     .trim()
     .replace(/^\[|\]$/g, "")
     .split("%")[0]
     .toLowerCase();
   const ver = net.isIP(cleaned);
-  if (ver === 4) return isForbiddenIpv4(cleaned);
-  if (ver === 6) return isForbiddenIpv6(cleaned);
+  if (ver === 4) return isForbiddenIpv4(cleaned, { allowFakeIp });
+  if (ver === 6) return isForbiddenIpv6(cleaned, { allowFakeIp });
   return true;
 }
 
-function assertStaticSafeHttpsUrl(rawUrl) {
+function isFakeIpAllowed(env = process.env, explicitAllow = null) {
+  if (typeof explicitAllow === "boolean") return explicitAllow;
+  const v = String(env?.AH_HTTP_CHECK_ALLOW_FAKE_IP || "").trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes";
+}
+
+function isNoProxyHost(host, noProxyRaw) {
+  const list = String(noProxyRaw || "")
+    .split(",")
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+  if (!list.length) return false;
+  const target = String(host || "").toLowerCase();
+  for (const entry of list) {
+    if (entry === "*") return true;
+    const clean = entry.replace(/^\./, "").split(":")[0];
+    if (!clean) continue;
+    if (target === clean || target.endsWith(`.${clean}`)) return true;
+  }
+  return false;
+}
+
+export function resolveHttpsProxyUrl(targetHost, env = process.env) {
+  const raw = String(env?.HTTPS_PROXY || env?.https_proxy || env?.ALL_PROXY || env?.all_proxy || "").trim();
+  if (!raw) return null;
+  if (isNoProxyHost(targetHost, env?.NO_PROXY || env?.no_proxy || "")) return null;
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+  return u;
+}
+
+function assertStaticSafeHttpsUrl(rawUrl, { allowLoopback = false } = {}) {
   const s = String(rawUrl || "").trim();
   if (!s) throw makeHttpError("前置检查 URL 不能为空", 400, "invalid_check_url");
   if (/[\r\n\0]/.test(s)) {
@@ -175,25 +233,28 @@ function assertStaticSafeHttpsUrl(rawUrl) {
   const rawHost = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   const host = rawHost.replace(/\.+$/, "");
   if (!host) throw makeHttpError("前置检查 URL 缺少主机名", 400, "invalid_check_url");
-  if (
-    BLOCKED_HOSTNAMES.has(host) ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal")
-  ) {
-    throw makeHttpError(`安全策略禁止访问内网或保留主机: ${host}`, 400, "ssrf_blocked");
-  }
-  if (net.isIP(host) && isForbiddenIp(host)) {
-    throw makeHttpError(`安全策略禁止访问私网、回环或保留 IP: ${host}`, 400, "ssrf_blocked");
+  if (!allowLoopback) {
+    if (
+      BLOCKED_HOSTNAMES.has(host) ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal")
+    ) {
+      throw makeHttpError(`安全策略禁止访问内网或保留主机: ${host}`, 400, "ssrf_blocked");
+    }
+    if (net.isIP(host) && isForbiddenIp(host)) {
+      throw makeHttpError(`安全策略禁止访问私网、回环或保留 IP: ${host}`, 400, "ssrf_blocked");
+    }
   }
   return { url: u.toString(), host };
 }
 
-export async function resolvePublicHttpsTarget(rawUrl, { lookupFn = null } = {}) {
-  const { url, host } = assertStaticSafeHttpsUrl(rawUrl);
+export async function resolvePublicHttpsTarget(rawUrl, { lookupFn = null, env = process.env, allowFakeIp = null, allowLoopback = false } = {}) {
+  const { url, host } = assertStaticSafeHttpsUrl(rawUrl, { allowLoopback });
   const literalVer = net.isIP(host);
   if (literalVer) {
-    return { url, host, address: host, family: literalVer };
+    const single = { address: host, family: literalVer };
+    return { url, host, address: single.address, family: single.family, addresses: [single] };
   }
   const resolver = typeof lookupFn === "function" ? lookupFn : (h, opts) => dns.lookup(h, opts);
   let records;
@@ -206,21 +267,35 @@ export async function resolvePublicHttpsTarget(rawUrl, { lookupFn = null } = {})
   if (!list.length) {
     throw makeHttpError(`DNS 未返回有效地址: ${host}`, 400, "ssrf_dns_failed");
   }
-  let chosen = null;
+  const fakeIpOk = isFakeIpAllowed(env, allowFakeIp);
+  const valid = [];
   for (const rec of list) {
     const addr = typeof rec === "string" ? rec : rec?.address;
-    if (!addr || isForbiddenIp(addr)) {
+    if (!addr) {
+      throw makeHttpError(`安全策略拦截：${host} 解析到无效地址`, 400, "ssrf_blocked");
+    }
+    if (!allowLoopback && isForbiddenIp(addr, { allowFakeIp: fakeIpOk })) {
+      if (isFakeIpV4(addr)) {
+        throw makeHttpError(
+          `安全策略拦截：${host} 解析到 198.18.x.x（常见于 Clash/Surge fake-IP 代理），请配置 HTTPS_PROXY 环境变量或设置 AH_HTTP_CHECK_ALLOW_FAKE_IP=1`,
+          400,
+          "ssrf_blocked"
+        );
+      }
       throw makeHttpError(`安全策略拦截：${host} 解析到非公网地址`, 400, "ssrf_blocked");
     }
-    if (!chosen) {
-      chosen = { address: addr, family: net.isIP(addr) || rec?.family || 4 };
-    }
+    valid.push({ address: addr, family: net.isIP(addr) || rec?.family || 4 });
   }
-  return { url, host, address: chosen.address, family: chosen.family };
+  // 优先选择 IPv4（避免纯 IPv4 网络在 AAAA 优先时 ENETUNREACH），并保留全部合法记录供连接回退
+  const addresses = [
+    ...valid.filter((r) => r.family === 4),
+    ...valid.filter((r) => r.family !== 4),
+  ];
+  return { url, host, address: addresses[0].address, family: addresses[0].family, addresses };
 }
 
-export async function assertPublicHttpsUrl(rawUrl, { lookupFn = null } = {}) {
-  const resolved = await resolvePublicHttpsTarget(rawUrl, { lookupFn });
+export async function assertPublicHttpsUrl(rawUrl, opts = {}) {
+  const resolved = await resolvePublicHttpsTarget(rawUrl, opts);
   return resolved.url;
 }
 
@@ -290,15 +365,21 @@ export function extractJsonPath(data, rawPath) {
   const tokens = parseSimpleJsonPath(rawPath);
   let cur = data;
   for (const tk of tokens) {
-    if (cur === null || cur === undefined) return { found: false, value: undefined };
+    if (cur === null || cur === undefined) return { found: false, value: undefined, reason: "null_parent" };
     if (tk.kind === "index") {
-      if (!Array.isArray(cur) || tk.index < 0 || tk.index >= cur.length) {
-        return { found: false, value: undefined };
+      if (!Array.isArray(cur)) {
+        return { found: false, value: undefined, reason: "type_mismatch" };
+      }
+      if (tk.index < 0 || tk.index >= cur.length) {
+        return { found: false, value: undefined, reason: "index_out_of_bounds" };
       }
       cur = cur[tk.index];
     } else {
-      if (typeof cur !== "object" || Array.isArray(cur) || !Object.prototype.hasOwnProperty.call(cur, tk.key)) {
-        return { found: false, value: undefined };
+      if (typeof cur !== "object" || Array.isArray(cur)) {
+        return { found: false, value: undefined, reason: "type_mismatch" };
+      }
+      if (!Object.prototype.hasOwnProperty.call(cur, tk.key)) {
+        return { found: false, value: undefined, reason: "missing_property", missingKey: tk.key };
       }
       cur = cur[tk.key];
     }
@@ -421,7 +502,7 @@ export function maskSecretParamsInTemplate(tpl) {
   return { ...tpl, params: maskedParams };
 }
 
-function renderTemplateString(str, params = {}) {
+function renderTemplateString(str, params = {}, { urlEncode = false } = {}) {
   const s = String(str ?? "");
   scanTemplatePlaceholders(s);
   return s.replace(PLACEHOLDER_RE, (_, rawInner) => {
@@ -435,7 +516,12 @@ function renderTemplateString(str, params = {}) {
     if (/[\r\n\0]/.test(out)) {
       throw makeHttpError(`前置检查参数 params.${key} 包含非法换行字符`, 400, "invalid_check_param");
     }
-    return out;
+    if (!urlEncode) return out;
+    // GitHub owner/repo 参数保留单个斜杠，其余全部按 URL 组件严格编码防查询参数注入
+    if (key === "repo" && /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(out)) {
+      return out.split("/").map(encodeURIComponent).join("/");
+    }
+    return encodeURIComponent(out);
   });
 }
 
@@ -507,6 +593,9 @@ export function normalizeHttpCheckConfig(rawCheck, params = {}) {
         const name = String(hk || "").trim();
         if (!name || /[\r\n:]/.test(name)) {
           throw makeHttpError(`前置检查 Header 名称无效: ${hk}`, 400, "invalid_check_headers");
+        }
+        if (FORBIDDEN_REQUEST_HEADERS.has(name.toLowerCase())) {
+          throw makeHttpError(`安全策略禁止自定义请求头: ${name}`, 400, "invalid_check_headers");
         }
         if (typeof hv !== "string") {
           throw makeHttpError(`前置检查 Header "${name}" 的值必须是字符串`, 400, "invalid_check_headers");
@@ -584,71 +673,181 @@ export function normalizeHttpCheckConfig(rawCheck, params = {}) {
   }
 }
 
-// 绑定已校验公网 IP 直连的 HTTPS 请求（agent: false），彻底消除 DNS Rebinding TOCTOU 与 HTTPS_PROXY 绕过。
-function pinnedHttpsRequest({ url, address, family, method, headers, body, signal, maxBodyBytes }) {
+function executeNodeHttpsRequest(reqOptions, { body, maxBodyBytes }) {
   return new Promise((resolve, reject) => {
-    const u = new URL(url);
-    const req = https.request(
-      {
-        protocol: "https:",
-        hostname: u.hostname,
-        port: u.port ? Number(u.port) : 443,
-        path: `${u.pathname}${u.search}`,
-        method,
-        headers,
-        agent: false,
-        servername: u.hostname,
-        lookup: (_hostname, opts, cb) => {
-          const callback = typeof opts === "function" ? opts : cb;
-          if (opts && typeof opts === "object" && opts.all) {
-            callback(null, [{ address, family }]);
-          } else {
-            callback(null, address, family);
-          }
-        },
-        signal,
-      },
-      (res) => {
-        const status = Number(res.statusCode || 0);
-        const cl = Number(res.headers["content-length"] || 0);
-        if (Number.isFinite(cl) && cl > maxBodyBytes) {
+    const req = https.request(reqOptions, (res) => {
+      const status = Number(res.statusCode || 0);
+      const cl = Number(res.headers["content-length"] || 0);
+      if (Number.isFinite(cl) && cl > maxBodyBytes) {
+        res.destroy();
+        reject(new Error(`响应体超过上限 (${maxBodyBytes} 字节)`));
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      let settled = false;
+      res.on("data", (chunk) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.byteLength;
+        if (total > maxBodyBytes) {
+          settled = true;
           res.destroy();
           reject(new Error(`响应体超过上限 (${maxBodyBytes} 字节)`));
           return;
         }
-        const chunks = [];
-        let total = 0;
-        let settled = false;
-        res.on("data", (chunk) => {
-          if (settled) return;
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          total += buf.byteLength;
-          if (total > maxBodyBytes) {
-            settled = true;
-            res.destroy();
-            reject(new Error(`响应体超过上限 (${maxBodyBytes} 字节)`));
-            return;
-          }
-          chunks.push(buf);
-        });
-        res.on("end", () => {
-          if (settled) return;
-          settled = true;
-          resolve({ status, text: Buffer.concat(chunks).toString("utf8") });
-        });
-        res.on("error", (err) => {
-          if (settled) return;
-          settled = true;
-          reject(err);
-        });
-      }
-    );
+        chunks.push(buf);
+      });
+      res.on("end", () => {
+        if (settled) return;
+        settled = true;
+        resolve({ status, text: Buffer.concat(chunks).toString("utf8") });
+      });
+      res.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      });
+    });
     req.on("error", reject);
     if (body !== undefined) {
       req.write(body);
     }
     req.end();
   });
+}
+
+// 绑定已校验公网 IP 直连的 HTTPS 请求（agent: false），消除 DNS Rebinding TOCTOU。
+function pinnedHttpsRequest({ url, address, family, method, headers, body, signal, maxBodyBytes, tlsOptions = null }) {
+  const u = new URL(url);
+  return executeNodeHttpsRequest(
+    {
+      protocol: "https:",
+      hostname: u.hostname,
+      port: u.port ? Number(u.port) : 443,
+      path: `${u.pathname}${u.search}`,
+      method,
+      headers,
+      agent: false,
+      servername: u.hostname,
+      ...(tlsOptions && typeof tlsOptions === "object" ? tlsOptions : {}),
+      lookup: (_hostname, opts, cb) => {
+        const callback = typeof opts === "function" ? opts : cb;
+        if (opts && typeof opts === "object" && opts.all) {
+          callback(null, [{ address, family }]);
+        } else {
+          callback(null, address, family);
+        }
+      },
+      signal,
+    },
+    { body, maxBodyBytes }
+  );
+}
+
+// 零依赖 HTTP CONNECT 隧道：当运行环境配置了 HTTPS_PROXY 时，把出网与 DNS 交给本机/企业代理，同时保留 SNI、证书校验、禁重定向与大小/超时限制。
+function openProxyConnectSocket({ proxyUrl, targetHost, targetPort, signal, tlsOptions = null }) {
+  return new Promise((resolve, reject) => {
+    const proxyHost = proxyUrl.hostname.replace(/^\[|\]$/g, "");
+    const proxyPort = proxyUrl.port ? Number(proxyUrl.port) : (proxyUrl.protocol === "https:" ? 443 : 80);
+    const rawSock =
+      proxyUrl.protocol === "https:"
+        ? tls.connect({ host: proxyHost, port: proxyPort, servername: proxyHost })
+        : net.connect({ host: proxyHost, port: proxyPort });
+
+    let settled = false;
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rawSock.destroy();
+      reject(err);
+    };
+    const onAbort = () => {
+      const err = new Error("前置检查请求超时");
+      err.name = "AbortError";
+      finishErr(err);
+    };
+    let headerBuf = Buffer.alloc(0);
+    const onData = (chunk) => {
+      if (settled) return;
+      headerBuf = Buffer.concat([headerBuf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+      const sepIdx = headerBuf.indexOf("\r\n\r\n");
+      if (sepIdx === -1) {
+        if (headerBuf.length > 16 * 1024) {
+          finishErr(new Error("代理 CONNECT 响应头过长"));
+        }
+        return;
+      }
+      const headText = headerBuf.subarray(0, sepIdx).toString("latin1");
+      const leftover = headerBuf.subarray(sepIdx + 4);
+      const statusLine = headText.split("\r\n")[0] || "";
+      const m = /^HTTP\/1\.[01]\s+(\d{3})/.exec(statusLine);
+      const code = m ? Number(m[1]) : 0;
+      if (code !== 200) {
+        finishErr(new Error(`代理 CONNECT 隧道建立失败 (${code || statusLine})`));
+        return;
+      }
+      settled = true;
+      cleanup();
+      rawSock.pause();
+      if (leftover.length > 0) rawSock.unshift(leftover);
+      resolve(rawSock);
+    };
+    const cleanup = () => {
+      rawSock.removeListener("data", onData);
+      rawSock.removeListener("error", finishErr);
+      rawSock.removeListener("close", onClose);
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+    const onClose = () => {
+      if (!settled) finishErr(new Error("代理连接在完成 CONNECT 握手前关闭"));
+    };
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    rawSock.on("data", onData);
+    rawSock.on("error", finishErr);
+    rawSock.on("close", onClose);
+    rawSock.once(proxyUrl.protocol === "https:" ? "secureConnect" : "connect", () => {
+      const lines = [`CONNECT ${targetHost}:${targetPort} HTTP/1.1`, `Host: ${targetHost}:${targetPort}`];
+      if (proxyUrl.username || proxyUrl.password) {
+        const cred = Buffer.from(
+          `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`
+        ).toString("base64");
+        lines.push(`Proxy-Authorization: Basic ${cred}`);
+      }
+      rawSock.write(`${lines.join("\r\n")}\r\n\r\n`);
+    });
+  });
+}
+
+async function proxiedHttpsRequest({ url, proxyUrl, method, headers, body, signal, maxBodyBytes, tlsOptions = null }) {
+  const u = new URL(url);
+  const targetPort = u.port ? Number(u.port) : 443;
+  const tunnelSock = await openProxyConnectSocket({
+    proxyUrl,
+    targetHost: u.hostname,
+    targetPort,
+    signal,
+  });
+  return executeNodeHttpsRequest(
+    {
+      protocol: "https:",
+      hostname: u.hostname,
+      port: targetPort,
+      path: `${u.pathname}${u.search}`,
+      method,
+      headers,
+      agent: false,
+      socket: tunnelSock,
+      servername: u.hostname,
+      ...(tlsOptions && typeof tlsOptions === "object" ? tlsOptions : {}),
+      signal,
+    },
+    { body, maxBodyBytes }
+  );
 }
 
 async function readResponseTextWithLimit(resp, maxBytes = HTTP_CHECK_MAX_BODY_BYTES) {
@@ -693,7 +892,10 @@ export function appendSeenId(seenIds, id, max = HTTP_CHECK_MAX_SEEN_IDS) {
   return next.slice(-max);
 }
 
-export function formatPickedItemMarkdown(picked, { injectFields = [], secretValues = [] } = {}) {
+export function formatPickedItemMarkdown(
+  picked,
+  { injectFields = [], secretValues = [], maxChars = HTTP_CHECK_MAX_INJECTED_CHARS } = {}
+) {
   let raw = "";
   if (picked && typeof picked === "object" && !Array.isArray(picked)) {
     const fields = Array.isArray(injectFields) && injectFields.length ? injectFields : null;
@@ -720,8 +922,20 @@ export function formatPickedItemMarkdown(picked, { injectFields = [], secretValu
   } else {
     raw = typeof picked === "string" ? picked : JSON.stringify(picked, null, 2);
   }
-  return redactSecrets(raw, secretValues);
+  const redacted = redactSecrets(raw, secretValues);
+  if (maxChars > 0 && redacted.length > maxChars) {
+    return `${redacted.slice(0, maxChars)}\n\n...(内容已按 ${Math.round(maxChars / 1000)}KB 上限截断)`;
+  }
+  return redacted;
 }
+
+const FALLBACK_CONNECT_ERROR_CODES = new Set([
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "ECONNREFUSED",
+  "EADDRNOTAVAIL",
+  "ETIMEDOUT",
+]);
 
 export async function runHttpCheck(
   rawCheck,
@@ -732,13 +946,26 @@ export async function runHttpCheck(
     timeoutMs = null,
     maxBodyBytes = HTTP_CHECK_MAX_BODY_BYTES,
     signal: externalSignal = null,
+    env = process.env,
+    allowFakeIp = null,
+    allowLoopback = false,
+    tlsOptions = null,
   } = {}
 ) {
   const secretValues = collectSecretValues(rawCheck, params);
   try {
     const check = normalizeHttpCheckConfig(rawCheck, params);
-    const renderedUrl = renderTemplateString(check.url, params);
-    const target = await resolvePublicHttpsTarget(renderedUrl, { lookupFn });
+    const renderedUrl = renderTemplateString(check.url, params, { urlEncode: true });
+    const staticTarget = assertStaticSafeHttpsUrl(renderedUrl, { allowLoopback });
+    const proxyUrl =
+      typeof fetchFn === "function" && fetchFn !== globalThis.fetch
+        ? null
+        : allowLoopback
+          ? null
+          : resolveHttpsProxyUrl(staticTarget.host, env);
+    const target = proxyUrl
+      ? { url: staticTarget.url, host: staticTarget.host, address: null, family: null, addresses: [] }
+      : await resolvePublicHttpsTarget(renderedUrl, { lookupFn, env, allowFakeIp, allowLoopback });
 
     const headers = {};
     if (check.headers) {
@@ -760,7 +987,7 @@ export async function runHttpCheck(
     }
 
     const effTimeout = Math.min(
-      Math.max(Number(timeoutMs || check.timeout_ms || HTTP_CHECK_DEFAULT_TIMEOUT_MS), 1000),
+      Math.max(Number(timeoutMs || check.timeout_ms || HTTP_CHECK_DEFAULT_TIMEOUT_MS), 100),
       HTTP_CHECK_MAX_TIMEOUT_MS
     );
     const controller = new AbortController();
@@ -787,19 +1014,50 @@ export async function runHttpCheck(
         if (status >= 200 && status < 300) {
           rawText = await readResponseTextWithLimit(resp, maxBodyBytes);
         }
-      } else {
-        const res = await pinnedHttpsRequest({
+      } else if (proxyUrl) {
+        const res = await proxiedHttpsRequest({
           url: target.url,
-          address: target.address,
-          family: target.family,
+          proxyUrl,
           method: check.method,
           headers,
           body: requestBody,
           signal: controller.signal,
           maxBodyBytes,
+          tlsOptions,
         });
         status = res.status;
         rawText = res.text;
+      } else {
+        const candidates = target.addresses?.length
+          ? target.addresses
+          : [{ address: target.address, family: target.family }];
+        let lastConnErr = null;
+        for (let i = 0; i < candidates.length; i++) {
+          const cand = candidates[i];
+          try {
+            const res = await pinnedHttpsRequest({
+              url: target.url,
+              address: cand.address,
+              family: cand.family,
+              method: check.method,
+              headers,
+              body: requestBody,
+              signal: controller.signal,
+              maxBodyBytes,
+              tlsOptions,
+            });
+            status = res.status;
+            rawText = res.text;
+            lastConnErr = null;
+            break;
+          } catch (err) {
+            lastConnErr = err;
+            if (controller.signal.aborted || i === candidates.length - 1 || !FALLBACK_CONNECT_ERROR_CODES.has(err?.code)) {
+              throw err;
+            }
+          }
+        }
+        if (lastConnErr) throw lastConnErr;
       }
     } finally {
       clearTimeout(timer);
@@ -837,20 +1095,62 @@ export async function runHttpCheck(
     }
 
     const pickedRes = extractJsonPath(parsedJson, check.pick || "$");
-    const picked = pickedRes.found ? pickedRes.value : undefined;
-    const isEmpty =
-      !pickedRes.found ||
-      picked === null ||
-      picked === undefined ||
-      (Array.isArray(picked) && picked.length === 0) ||
-      (typeof picked === "string" && picked.trim() === "");
-    if (isEmpty) {
+    if (!pickedRes.found) {
+      // 仅数组下标越界（如空列表取 $.items[0]）视为正常无新内容；属性键或父路径缺失一律报错告警，防止配置写错静默失效
+      if (pickedRes.reason === "index_out_of_bounds") {
+        return { ok: true, matched: false, reason: "empty" };
+      }
+      return { ok: false, error: `前置检查取值路径不存在: ${check.pick || "$"}` };
+    }
+    const pickedRaw = pickedRes.value;
+    if (
+      pickedRaw === null ||
+      pickedRaw === undefined ||
+      (Array.isArray(pickedRaw) && pickedRaw.length === 0) ||
+      (typeof pickedRaw === "string" && pickedRaw.trim() === "")
+    ) {
       return { ok: true, matched: false, reason: "empty" };
     }
 
+    const seenSet = new Set((Array.isArray(params?._seen_ids) ? params._seen_ids : []).map((x) => String(x)));
+    let selectedItem = pickedRaw;
     let dedupId = "";
-    if (check.dedup_key) {
-      const dkRes = extractJsonPath(picked, check.dedup_key);
+
+    if (Array.isArray(pickedRaw)) {
+      // 列表模式（如 GitHub $.items、Linear $.data.issues.nodes）：配合 dedup_key 顺序扫描首个未见项，彻底避免旧 open 条目饿死新条目
+      if (check.dedup_key) {
+        let matchedItem = null;
+        let matchedId = "";
+        let lastSeenId = "";
+        for (const item of pickedRaw) {
+          const dkRes = extractJsonPath(item, check.dedup_key);
+          if (!dkRes.found || dkRes.value === null || dkRes.value === undefined) {
+            return { ok: false, error: `前置检查去重键路径不存在: ${check.dedup_key}` };
+          }
+          if (typeof dkRes.value === "object") {
+            return { ok: false, error: `前置检查去重键 ${check.dedup_key} 必须指向标量字段（字符串或数字）` };
+          }
+          const curId = String(dkRes.value).trim();
+          if (!curId) {
+            return { ok: false, error: `前置检查去重键值为空: ${check.dedup_key}` };
+          }
+          lastSeenId = curId;
+          if (!seenSet.has(curId)) {
+            matchedItem = item;
+            matchedId = curId;
+            break;
+          }
+        }
+        if (!matchedItem) {
+          return { ok: true, matched: false, reason: "duplicate", ...(lastSeenId ? { dedup_id: lastSeenId } : {}) };
+        }
+        selectedItem = matchedItem;
+        dedupId = matchedId;
+      } else {
+        selectedItem = pickedRaw[0];
+      }
+    } else if (check.dedup_key) {
+      const dkRes = extractJsonPath(pickedRaw, check.dedup_key);
       if (!dkRes.found || dkRes.value === null || dkRes.value === undefined) {
         return { ok: false, error: `前置检查去重键路径不存在: ${check.dedup_key}` };
       }
@@ -861,18 +1161,19 @@ export async function runHttpCheck(
       if (!dedupId) {
         return { ok: false, error: `前置检查去重键值为空: ${check.dedup_key}` };
       }
-      const seen = Array.isArray(params?._seen_ids) ? params._seen_ids.map((x) => String(x)) : [];
-      if (seen.includes(dedupId)) {
+      if (seenSet.has(dedupId)) {
         return { ok: true, matched: false, reason: "duplicate", dedup_id: dedupId };
       }
     }
 
-    const injectedText = formatPickedItemMarkdown(picked, {
+    const injectedText = formatPickedItemMarkdown(selectedItem, {
       injectFields: check.inject_fields || [],
       secretValues,
     });
     const rawTitle =
-      picked && typeof picked === "object" && typeof picked.title === "string" ? picked.title.trim() : "";
+      selectedItem && typeof selectedItem === "object" && typeof selectedItem.title === "string"
+        ? selectedItem.title.trim()
+        : "";
     const pickedTitle = rawTitle ? redactSecrets(rawTitle, secretValues).slice(0, 120) : "";
 
     return {
