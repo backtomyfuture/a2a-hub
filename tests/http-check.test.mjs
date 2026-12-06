@@ -1012,6 +1012,20 @@ test("http-check 真实传输层集成测试: 本地 TLS 直连 (SNI/超长/3xx/
   assert.match(proxySsrfBlocked.error, /非公网地址/);
   assert.equal(connectRequested, "", "代理模式下私网域名不得向代理发起 CONNECT");
 
+  // 5a-2) 代理模式下本地 DNS 查询失败应明确 fail-closed 报错，不绕过校验
+  const proxyDnsFail = await runHttpCheck(
+    { type: "http", url: `https://unresolvable.example.test:${tlsPort}/ok`, pick: "$.items", dedup_key: "$.id" },
+    {},
+    {
+      lookupFn: async () => { throw new Error("ENOTFOUND unresolvable.example.test"); },
+      tlsOptions: tlsOpts,
+      env: { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}` },
+    }
+  );
+  assert.equal(proxyDnsFail.ok, false);
+  assert.match(proxyDnsFail.error, /DNS 解析失败/);
+  assert.equal(connectRequested, "", "代理模式下本地 DNS 失败不得向代理发起 CONNECT");
+
   // 5b) 代理模式下本地 DNS 解析到 198.18.x.x (fake-IP) 放行，并经 CONNECT 隧道成功取数
   const proxyRes = await runHttpCheck(
     { type: "http", url: `https://api.example.test:${tlsPort}/ok`, pick: "$.items", dedup_key: "$.id" },
@@ -1090,7 +1104,44 @@ test("schedules + http-check 复测矩阵回归: Leader 顶层 check / 主机参
     );
   }
 
-  // 机主（owner）做同样的顶层 check 或 params.host 改写必须放行并保留密钥
+  // M-1: 带空格占位符 { params.host } / { params.hdr_tag } / { params.body_tag } 同样被同源解析拦截
+  schedules.upsertHubSchedule(
+    "spaced-sec",
+    {
+      name: "带空格占位符定时",
+      every: "1h",
+      task_template: {
+        input_text: "巡检",
+        check: {
+          type: "http",
+          method: "POST",
+          url: "https://{ params.host }/v1/items",
+          headers: {
+            Authorization: "Bearer { secret:params.tok }",
+            "X-Tag": "{ params.hdr_tag }",
+          },
+          body: { filter: "{ params.body_tag }" },
+          pick: "$.items",
+          dedup_key: "$.id",
+        },
+        params: { host: "api.github.com", hdr_tag: "v1", body_tag: "open", tok: ownerSecret },
+        steps: [{ name: "执行", agents: ["coder"] }],
+      },
+    },
+    { now: baseNow }
+  );
+  for (const patch of [
+    { host: "evil.example", hdr_tag: "v1", body_tag: "open", tok: HTTP_CHECK_SECRET_MASK },
+    { host: "api.github.com", hdr_tag: "evil-hdr", body_tag: "open", tok: HTTP_CHECK_SECRET_MASK },
+    { host: "api.github.com", hdr_tag: "v1", body_tag: "evil-body", tok: HTTP_CHECK_SECRET_MASK },
+  ]) {
+    assert.throws(
+      () => schedules.upsertHubSchedule("spaced-sec", { params: patch }, { actor: leaderActor, now: baseNow + 2500 }),
+      (err) => err.statusCode === 403 && err.code === "secret_param_reentry_required"
+    );
+  }
+
+    // 机主（owner）做同样的顶层 check 或 params.host 改写必须放行并保留密钥
   schedules.upsertHubSchedule(
     "matrix-sec",
     {

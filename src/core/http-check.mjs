@@ -54,7 +54,7 @@ const BLOCKED_HOSTNAMES = new Set([
 ]);
 
 const PLACEHOLDER_RE = /\{([^{}]+)\}/g;
-const BODY_PLACEHOLDER_RE = /\{(secret:)?params\.([A-Za-z0-9_.-]+)\}/g;
+const BODY_PLACEHOLDER_RE = /\{\s*(secret:)?params\.([A-Za-z0-9_.-]+)\s*\}/g;
 const PARAM_TOKEN_RE = /^(secret:)?params\.([A-Za-z0-9_.-]+)$/;
 
 function parseIpv4Octets(ip) {
@@ -423,14 +423,16 @@ function walkBodyStrings(node, visitor, seen = new WeakSet()) {
   }
 }
 
-export function extractSecretParamKeys(check) {
-  const keys = new Set();
-  if (!check || typeof check !== "object") return keys;
+function extractCheckParamKeys(check) {
+  const secretKeys = new Set();
+  const nonSecretKeys = new Set();
+  if (!check || typeof check !== "object") return { secretKeys, nonSecretKeys };
   const collectStrict = (s) => {
     try {
       scanTemplatePlaceholders(s, {
         onToken: ({ isSecret, key }) => {
-          if (isSecret) keys.add(key);
+          if (isSecret) secretKeys.add(key);
+          else nonSecretKeys.add(key);
         },
       });
     } catch {}
@@ -439,7 +441,8 @@ export function extractSecretParamKeys(check) {
     let m;
     BODY_PLACEHOLDER_RE.lastIndex = 0;
     while ((m = BODY_PLACEHOLDER_RE.exec(String(s ?? ""))) !== null) {
-      if (m[1]) keys.add(m[2]);
+      if (m[1]) secretKeys.add(m[2]);
+      else nonSecretKeys.add(m[2]);
     }
   };
   if (typeof check.url === "string") collectStrict(check.url);
@@ -451,7 +454,15 @@ export function extractSecretParamKeys(check) {
   if (check.body !== undefined) {
     walkBodyStrings(check.body, collectBody);
   }
-  return keys;
+  return { secretKeys, nonSecretKeys };
+}
+
+export function extractSecretParamKeys(check) {
+  return extractCheckParamKeys(check).secretKeys;
+}
+
+export function extractNonSecretParamKeys(check) {
+  return extractCheckParamKeys(check).nonSecretKeys;
 }
 
 export function collectSecretValues(check, params = {}) {
