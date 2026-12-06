@@ -1188,7 +1188,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       if (!existing) throw makeToolError(`定时条目不存在: ${scheduleId}`, "not_found", 404);
       if (existing.driver === "hub") {
         ctx.schedules._assertHubActor(ctx.rawActor);
-        trigRes = ctx.schedules.triggerNow(existing.agent_id, existing.id, trigOpts);
+        trigRes = await ctx.schedules.triggerHubScheduleAsync(existing.id, trigOpts);
       } else {
         if (ctx.schedules._isLeader(ctx.rawActor)) {
           throw ctx.schedules._edgeSelfManagedError();
@@ -1196,7 +1196,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         throw makeToolError("仅机主可立即触发外部自管定时任务", "owner_required", 403);
       }
     } else {
-      trigRes = ctx.schedules.triggerHubSchedule(scheduleId, trigOpts);
+      trigRes = await ctx.schedules.triggerHubScheduleAsync(scheduleId, trigOpts);
     }
     const enriched =
       (ctx.schedules.listWithStatus(trigRes.schedule.agent_id) || []).find(

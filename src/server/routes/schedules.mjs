@@ -115,7 +115,7 @@ export async function handleScheduleRoutes(ctx) {
       return sendJson(res, 200, { ok: true, ...trigRes });
     }
     if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可触发中台定时任务")) return true;
-    const trigRes = schedules.triggerHubSchedule(m[1], {
+    const trigRes = await schedules.triggerHubScheduleAsync(m[1], {
       fromNode,
       source: "manual",
       title: body.title || "",

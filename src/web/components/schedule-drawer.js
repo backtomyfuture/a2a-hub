@@ -24,6 +24,7 @@ import {
   createHubFormDraft,
   EDGE_EVERY_PRESETS,
   renderHubAdvancedDetails,
+  renderHubCheckSection,
   renderHubStepsEditor,
   renderHubSummarizeSection,
   renderHumanTimePicker,
@@ -298,6 +299,15 @@ function bindJumpThreadButtons(container) {
   });
 }
 
+function formatTriggerToast(res, name, fallbackVerb = "已触发") {
+  if (res?.noop) {
+    if (res.reason === "duplicate" || res.reason === "dedup_hit") return `「${name}」前置检查已去重跳过（无新内容）`;
+    if (res.reason === "in_flight") return `「${name}」前置检查正在执行中，请稍候`;
+    return `「${name}」前置检查未发现新内容，已跳过`;
+  }
+  return `${fallbackVerb}「${name}」`;
+}
+
 function bindRunPanelEvents(panelEl, sch, root, refreshFn, syncRunFn) {
   if (!panelEl || typeof panelEl.querySelector !== "function") return;
   bindJumpThreadButtons(panelEl);
@@ -307,8 +317,8 @@ function bindRunPanelEvents(panelEl, sch, root, refreshFn, syncRunFn) {
     if (previewTrigBtn.disabled) return;
     previewTrigBtn.disabled = true;
     try {
-      await api.triggerSchedule(sch.id);
-      showToast(`已开始试跑「${sch.name}」`);
+      const res = await api.triggerSchedule(sch.id);
+      showToast(formatTriggerToast(res, sch.name, "已开始试跑"));
       await refreshFn();
       await syncRunFn();
     } catch (err) {
@@ -521,6 +531,7 @@ export function renderScheduleDrawer(root, refreshFn) {
                       <span>运行周期</span>
                       <div data-sch-time-slot>${renderHumanTimePicker(draft)}</div>
                     </div>
+                    <div data-sch-check-slot>${renderHubCheckSection(draft)}</div>
                     <label class="field">
                       <span>任务目标 *</span>
                       <textarea name="input_text" data-sch-goal-input rows="3" placeholder="写明执行目标与预期交付物..." required>${escapeHtml(draft.inputText)}</textarea>
@@ -598,8 +609,8 @@ export function renderScheduleDrawer(root, refreshFn) {
     drawerRunBtn.disabled = true;
     const targetAgent = isHub ? null : sch.agent_id;
     try {
-      await api.triggerSchedule(sch.id, {}, targetAgent);
-      showToast(`已触发「${sch.name}」`);
+      const res = await api.triggerSchedule(sch.id, {}, targetAgent);
+      showToast(formatTriggerToast(res, sch.name, "已触发"));
       await refreshFn();
       refreshScheduleDrawerStatus(root, refreshFn);
     } catch (err) {
