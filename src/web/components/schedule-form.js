@@ -16,6 +16,22 @@ import { pickSuggestedStepAgents, renderAgentPills } from "./agent-picker.js";
 
 export const MAX_HUB_SCHEDULE_STEPS = 6;
 
+const CHECK_PARAM_PLACEHOLDER_RE = /\{\s*(secret:)?params\.([A-Za-z0-9_.-]+)\s*\}/g;
+
+export function extractCheckParamRefs(sources = []) {
+  const map = new Map();
+  for (const src of sources) {
+    if (typeof src !== "string" || !src) continue;
+    for (const m of src.matchAll(CHECK_PARAM_PLACEHOLDER_RE)) {
+      const isSecret = Boolean(m[1]);
+      const key = m[2];
+      const prev = map.get(key);
+      map.set(key, { key, isSecret: Boolean(prev?.isSecret || isSecret) });
+    }
+  }
+  return [...map.values()];
+}
+
 const FREQ_OPTIONS = [
   { id: "daily", label: "每天" },
   { id: "weekdays", label: "工作日" },
@@ -150,6 +166,58 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     }
   }
 
+  const existingCheck = tpl.check && typeof tpl.check === "object" && !Array.isArray(tpl.check) ? tpl.check : null;
+  const existingParams = tpl.params && typeof tpl.params === "object" && !Array.isArray(tpl.params) ? tpl.params : {};
+  const isGithubPreset = Boolean(existingCheck && existingCheck.preset === "github_issues");
+  const existingHeadersText =
+    existingCheck && !isGithubPreset && existingCheck.headers && Object.keys(existingCheck.headers).length
+      ? JSON.stringify(existingCheck.headers, null, 2)
+      : "";
+  const existingBodyText =
+    existingCheck && !isGithubPreset && existingCheck.body !== undefined
+      ? JSON.stringify(existingCheck.body, null, 2)
+      : "";
+  const initialRefs = existingCheck
+    ? extractCheckParamRefs([
+        String(existingCheck.url || ""),
+        existingCheck.headers ? JSON.stringify(existingCheck.headers) : "",
+        existingCheck.body !== undefined ? JSON.stringify(existingCheck.body) : "",
+      ])
+    : [];
+  const initialCheckParamKeys = [
+    ...new Set([
+      ...(isGithubPreset ? ["repo", "label", "github_token"] : []),
+      ...initialRefs.map((r) => r.key),
+    ]),
+  ];
+  const customParams = {};
+  if (existingCheck && !isGithubPreset) {
+    for (const ref of initialRefs) {
+      if (Object.prototype.hasOwnProperty.call(existingParams, ref.key)) {
+        customParams[ref.key] = String(existingParams[ref.key] ?? "");
+      }
+    }
+  }
+  const check = {
+    enabled: Boolean(existingCheck),
+    mode: existingCheck ? (isGithubPreset ? "github_issues" : "custom") : "github_issues",
+    ghRepo: isGithubPreset ? String(existingParams.repo || "") : "",
+    ghLabel: isGithubPreset ? String(existingParams.label || "") : "ai-todo",
+    ghToken: isGithubPreset ? String(existingParams.github_token || "") : "",
+    method: existingCheck ? String(existingCheck.method || "GET").toUpperCase() : "GET",
+    url: existingCheck && !isGithubPreset ? String(existingCheck.url || "") : "",
+    headersText: existingHeadersText,
+    bodyText: existingBodyText,
+    pick: existingCheck && !isGithubPreset ? String(existingCheck.pick || "$") : "",
+    dedupKey: existingCheck && !isGithubPreset ? String(existingCheck.dedup_key || "") : "",
+    injectFieldsText:
+      existingCheck && !isGithubPreset && Array.isArray(existingCheck.inject_fields)
+        ? existingCheck.inject_fields.join(", ")
+        : "",
+    customParams,
+    _initialCheckParamKeys: initialCheckParamKeys,
+  };
+
   return {
     id: existing?.id || "",
     name: existing ? existing.name || "" : (prefill?.name || ""),
@@ -157,6 +225,7 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     human,
     _initialTiming: initialTiming,
     _preservedTemplateFields: preserved,
+    check,
     steps,
     summarizeBy: existing ? String(tpl.summarize_by || "") : String(prefill?.summarize_by || ""),
     summarizePrompt: existing ? String(tpl.summarize_prompt || "") : String(prefill?.summarize_prompt || ""),
@@ -342,6 +411,146 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
           ${atLimit ? `已达上限 ${MAX_HUB_SCHEDULE_STEPS} 步（如需收尾可在下方指定）` : `当前 ${steps.length}/${MAX_HUB_SCHEDULE_STEPS} 步`}
         </span>
       </div>
+    </div>
+  `;
+}
+
+function renderCustomCheckParamsHtml(c) {
+  const refs = extractCheckParamRefs([c.url, c.headersText, c.method === "POST" ? c.bodyText : ""]);
+  if (!refs.length) {
+    return `<div class="muted" style="font-size:11px">如需鉴权密钥或动态参数，可在 URL / Headers / Body 中写入 <code class="mono">{secret:params.api_key}</code> 或 <code class="mono">{params.team_id}</code>，下方会自动出现对应输入框。</div>`;
+  }
+  const vals = c.customParams && typeof c.customParams === "object" ? c.customParams : {};
+  return `
+    <div class="stack-sm" data-sch-check-params-list>
+      <div style="font-size:12px;font-weight:600">参数与密钥（自动识别占位符）</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px">
+        ${refs
+          .map(
+            (ref) => `
+              <label class="field">
+                <span>${escapeHtml(ref.key)}${ref.isSecret ? "（密钥，自动脱敏）" : "（参数）"} *</span>
+                <input
+                  type="${ref.isSecret ? "password" : "text"}"
+                  data-sch-check-param="${escapeHtml(ref.key)}"
+                  value="${escapeHtml(vals[ref.key] ?? "")}"
+                  placeholder="${ref.isSecret ? "已保存显示为 ***，保持不变或输入新密钥" : "填入参数值"}"
+                  autocomplete="off"
+                />
+              </label>
+            `
+          )
+          .join("")}
+      </div>
+    </div>
+  `;
+}
+
+export function renderHubCheckSection(draft) {
+  const c = draft.check || {
+    enabled: false,
+    mode: "github_issues",
+    ghRepo: "",
+    ghLabel: "ai-todo",
+    ghToken: "",
+    method: "GET",
+    url: "",
+    headersText: "",
+    bodyText: "",
+    pick: "",
+    dedupKey: "",
+    injectFieldsText: "",
+    customParams: {},
+  };
+  const isGithub = c.mode !== "custom";
+  const hasCustomExtra = Boolean(c.method === "POST" || String(c.headersText || "").trim() || String(c.bodyText || "").trim());
+
+  return `
+    <div class="summarize-box sch-check-box" data-sch-check-box>
+      <label class="row" style="gap:8px;cursor:pointer;font-size:13px;font-weight:600">
+        <input type="checkbox" data-sch-check-enabled ${c.enabled ? "checked" : ""} />
+        <span>执行前先检查数据源（零 LLM 巡检）</span>
+      </label>
+      <div class="muted" style="font-size:11px;margin-top:2px">无新内容时静默跳过，不唤醒 Agent、不产生空任务记录。</div>
+
+      ${
+        c.enabled
+          ? `<div class="stack-sm" style="margin-top:10px" data-sch-check-body>
+              <div class="seg-control" role="tablist">
+                <button type="button" class="seg-btn ${isGithub ? "active" : ""}" data-sch-check-mode="github_issues">GitHub 新 Issue</button>
+                <button type="button" class="seg-btn ${!isGithub ? "active" : ""}" data-sch-check-mode="custom">自定义 HTTPS JSON</button>
+              </div>
+
+              ${
+                isGithub
+                  ? `<div class="stack-sm" data-sch-check-preset="github_issues">
+                      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px">
+                        <label class="field">
+                          <span>GitHub 仓库 (owner/repo) *</span>
+                          <input type="text" data-sch-check-field="ghRepo" value="${escapeHtml(c.ghRepo || "")}" placeholder="例如：backtomyfuture/a2a-hub" />
+                        </label>
+                        <label class="field">
+                          <span>触发标签（选填）</span>
+                          <input type="text" data-sch-check-field="ghLabel" value="${escapeHtml(c.ghLabel || "")}" placeholder="例如：ai-todo，留空监听全部新 Issue" />
+                        </label>
+                      </div>
+                      <label class="field">
+                        <span>GitHub Token（私有库必填，公开库可留空）</span>
+                        <input type="password" data-sch-check-field="ghToken" value="${escapeHtml(c.ghToken || "")}" placeholder="已保存的密钥显示为 ***；保持 *** 不变，清空将移除 Token" autocomplete="off" />
+                      </label>
+                      <div class="muted" style="font-size:11px">自动使用 GitHub Search API 过滤 PR，拉取最新 30 条未关闭 Issue 按 ID 去重并优先处理最新未处理项（首次启用会按新旧顺序逐条消化窗口内未关闭 Issue）；公开仓库 Issue 正文属于外部不可信内容，请谨慎授予自动执行写权限。</div>
+                    </div>`
+                  : `<div class="stack-sm" data-sch-check-preset="custom">
+                      <div style="display:grid;grid-template-columns:110px 1fr;gap:10px">
+                        <label class="field">
+                          <span>请求方式</span>
+                          <select data-sch-check-field="method">
+                            <option value="GET" ${c.method !== "POST" ? "selected" : ""}>GET</option>
+                            <option value="POST" ${c.method === "POST" ? "selected" : ""}>POST</option>
+                          </select>
+                        </label>
+                        <label class="field">
+                          <span>HTTPS 接口地址 *</span>
+                          <input type="text" class="mono" data-sch-check-field="url" value="${escapeHtml(c.url || "")}" placeholder="https://api.linear.app/graphql" />
+                        </label>
+                      </div>
+                      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px">
+                        <label class="field">
+                          <span>取值路径 (pick)</span>
+                          <input type="text" class="mono" data-sch-check-field="pick" value="${escapeHtml(c.pick || "")}" placeholder="$.items 或 $.data.issues.nodes" />
+                        </label>
+                        <label class="field">
+                          <span>去重键 (dedup_key)</span>
+                          <input type="text" class="mono" data-sch-check-field="dedupKey" value="${escapeHtml(c.dedupKey || "")}" placeholder="例如：$.id（建议填写防重复派单）" />
+                        </label>
+                      </div>
+                      <label class="field">
+                        <span>注入字段（选填，逗号分隔，支持嵌套路径）</span>
+                        <input type="text" class="mono" data-sch-check-field="injectFieldsText" value="${escapeHtml(c.injectFieldsText || "")}" placeholder="例如：title, url, state.name, description" />
+                      </label>
+                      <details class="adv-details" ${hasCustomExtra ? "open" : ""}>
+                        <summary>Headers 与 POST Body（可选 JSON）</summary>
+                        <div class="stack-sm" style="margin-top:8px">
+                          <label class="field">
+                            <span>Headers（JSON 键值对象，支持 {secret:params.key}）</span>
+                            <textarea class="mono" rows="2" data-sch-check-field="headersText" placeholder='{ "Authorization": "Bearer {secret:params.api_key}" }'>${escapeHtml(c.headersText || "")}</textarea>
+                          </label>
+                          ${
+                            c.method === "POST"
+                              ? `<label class="field">
+                                  <span>POST Body（JSON 对象或数组，支持 GraphQL 与 Notion Query）</span>
+                                  <textarea class="mono" rows="3" data-sch-check-field="bodyText" placeholder='{ "query": "{ issues(first: 1) { nodes { id title url } } }" }'>${escapeHtml(c.bodyText || "")}</textarea>
+                                </label>`
+                              : ""
+                          }
+                        </div>
+                      </details>
+                      <div data-sch-check-params-slot>${renderCustomCheckParamsHtml(c)}</div>
+                    </div>`
+              }
+            </div>`
+          : ""
+      }
     </div>
   `;
 }
@@ -587,8 +796,89 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     });
   };
 
+  const syncRunAfterToggle = () => {
+    const runChk = root.querySelector("[data-sch-run-after]");
+    if (!runChk) return;
+    const checkOn = Boolean(draft.check?.enabled);
+    if (checkOn) {
+      draft.runAfterSave = false;
+      runChk.checked = false;
+      runChk.disabled = true;
+    } else {
+      runChk.disabled = false;
+    }
+  };
+
+  const rerenderCheckSection = () => {
+    const slot = root.querySelector("[data-sch-check-slot]");
+    if (!slot) return;
+    slot.innerHTML = renderHubCheckSection(draft);
+    bindCheckEvents();
+    syncRunAfterToggle();
+  };
+
+  let lastCustomRefsSig = "";
+  const bindCustomParamInputs = () => {
+    root.querySelectorAll("[data-sch-check-param]").forEach((el) => {
+      const key = el.getAttribute("data-sch-check-param");
+      el.addEventListener("input", (e) => {
+        if (!draft.check) draft.check = { enabled: true, mode: "custom", customParams: {} };
+        if (!draft.check.customParams || typeof draft.check.customParams !== "object") draft.check.customParams = {};
+        draft.check.customParams[key] = e.target.value;
+      });
+    });
+  };
+
+  const syncCustomParamsSlot = () => {
+    const c = draft.check;
+    if (!c || c.mode !== "custom") return;
+    const refs = extractCheckParamRefs([c.url, c.headersText, c.method === "POST" ? c.bodyText : ""]);
+    const sig = refs.map((r) => `${r.key}:${r.isSecret ? 1 : 0}`).join(",");
+    if (sig === lastCustomRefsSig) return;
+    lastCustomRefsSig = sig;
+    const slot = root.querySelector("[data-sch-check-params-slot]");
+    if (!slot) return;
+    slot.innerHTML = renderCustomCheckParamsHtml(c);
+    bindCustomParamInputs();
+  };
+
+  const bindCheckEvents = () => {
+    const c = draft.check;
+    lastCustomRefsSig = c && c.mode === "custom"
+      ? extractCheckParamRefs([c.url, c.headersText, c.method === "POST" ? c.bodyText : ""]).map((r) => `${r.key}:${r.isSecret ? 1 : 0}`).join(",")
+      : "";
+    root.querySelector("[data-sch-check-enabled]")?.addEventListener("change", (e) => {
+      if (!draft.check) draft.check = { enabled: false, mode: "github_issues", customParams: {} };
+      draft.check.enabled = Boolean(e.target.checked);
+      rerenderCheckSection();
+    });
+    root.querySelectorAll("[data-sch-check-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!draft.check) draft.check = { enabled: true, mode: "github_issues", customParams: {} };
+        draft.check.mode = btn.getAttribute("data-sch-check-mode") === "custom" ? "custom" : "github_issues";
+        rerenderCheckSection();
+      });
+    });
+    root.querySelectorAll("[data-sch-check-field]").forEach((el) => {
+      const field = el.getAttribute("data-sch-check-field");
+      const evName = el.tagName === "SELECT" ? "change" : "input";
+      el.addEventListener(evName, (e) => {
+        if (!draft.check) draft.check = { enabled: true, mode: "github_issues", customParams: {} };
+        draft.check[field] = e.target.value;
+        if (field === "method") {
+          rerenderCheckSection();
+        } else if (field === "url" || field === "headersText" || field === "bodyText") {
+          syncCustomParamsSlot();
+        }
+      });
+    });
+    bindCustomParamInputs();
+  };
+
   bindTimeEvents();
   bindStepsEvents();
+  bindCheckEvents();
+  syncRunAfterToggle();
 
   root.querySelector("[data-sch-summarize-by]")?.addEventListener("change", (e) => {
     draft.summarizeBy = e.target.value;
@@ -647,6 +937,14 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
 
   const name = String(draft.name || "").trim() || inputText.replace(/\s+/g, " ").slice(0, 22) || "定时任务";
   const sumPrompt = String(draft.summarizePrompt || "").trim();
+  // 先剥离原前置检查占用的 params 键，保留 MCP/用户自定义的非 check 参数；再按当前模式回填
+  const baseParams =
+    draft._preservedTemplateFields?.params && typeof draft._preservedTemplateFields.params === "object"
+      ? { ...draft._preservedTemplateFields.params }
+      : {};
+  for (const staleKey of Array.isArray(draft.check?._initialCheckParamKeys) ? draft.check._initialCheckParamKeys : []) {
+    delete baseParams[staleKey];
+  }
   const taskTemplate = {
     ...(draft._preservedTemplateFields && typeof draft._preservedTemplateFields === "object" ? draft._preservedTemplateFields : {}),
     steps: cleanSteps,
@@ -655,6 +953,106 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     title: `[定时] ${name}`,
     input_text: inputText,
   };
+
+  if (draft.check?.enabled) {
+    const c = draft.check;
+    if (c.mode !== "custom") {
+      const repo = String(c.ghRepo || "").trim();
+      const [repoOwner, repoName] = repo.split("/");
+      if (
+        !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo) ||
+        repoOwner === "." ||
+        repoOwner === ".." ||
+        repoName === "." ||
+        repoName === ".."
+      ) {
+        throw new Error("请填写有效的 GitHub 仓库名，格式为 owner/repo（例如 backtomyfuture/a2a-hub）");
+      }
+      const label = String(c.ghLabel || "").trim();
+      const token = String(c.ghToken || "").trim();
+      const queryParts = ["repo:{params.repo}", "is:issue", "is:open"];
+      if (label) queryParts.push("label:%22{params.label}%22");
+      const headers = { Accept: "application/vnd.github+json" };
+      if (token) headers.Authorization = "Bearer {secret:params.github_token}";
+      taskTemplate.check = {
+        type: "http",
+        preset: "github_issues",
+        method: "GET",
+        url: `https://api.github.com/search/issues?q=${queryParts.join("+")}&sort=created&order=desc&per_page=30`,
+        headers,
+        pick: "$.items",
+        dedup_key: "$.id",
+        inject_fields: ["number", "title", "html_url", "body"],
+      };
+      baseParams.repo = repo;
+      if (label) baseParams.label = label;
+      else delete baseParams.label;
+      if (token) baseParams.github_token = token;
+      else delete baseParams.github_token;
+    } else {
+      const url = String(c.url || "").trim();
+      if (!url || !url.startsWith("https://")) {
+        throw new Error("自定义前置检查请填写以 https:// 开头的公网接口地址");
+      }
+      const method = String(c.method || "GET").trim().toUpperCase() === "POST" ? "POST" : "GET";
+      let headers;
+      const rawHeaders = String(c.headersText || "").trim();
+      if (rawHeaders) {
+        try {
+          headers = JSON.parse(rawHeaders);
+        } catch {
+          throw new Error("前置检查 Headers 必须是合法的 JSON 对象");
+        }
+        if (!headers || typeof headers !== "object" || Array.isArray(headers)) {
+          throw new Error("前置检查 Headers 必须是 JSON 键值对象");
+        }
+      }
+      let body;
+      const rawBody = String(c.bodyText || "").trim();
+      if (method === "POST" && rawBody) {
+        try {
+          body = JSON.parse(rawBody);
+        } catch {
+          throw new Error("前置检查 POST Body 必须是合法的 JSON 对象或数组");
+        }
+        if (!body || typeof body !== "object") {
+          throw new Error("前置检查 POST Body 必须是 JSON 对象或数组");
+        }
+      }
+      const customRefs = extractCheckParamRefs([url, rawHeaders, method === "POST" ? rawBody : ""]);
+      const customVals = c.customParams && typeof c.customParams === "object" ? c.customParams : {};
+      for (const ref of customRefs) {
+        const val = String(customVals[ref.key] ?? "").trim();
+        if (!val) {
+          throw new Error(`前置检查引用了参数 ${ref.key}，请在下方参数与密钥区填写对应值`);
+        }
+        baseParams[ref.key] = val;
+      }
+      const pick = String(c.pick || "$").trim() || "$";
+      const dedupKey = String(c.dedupKey || "").trim();
+      const injectFields = String(c.injectFieldsText || "")
+        .split(/[,，\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      taskTemplate.check = {
+        type: "http",
+        method,
+        url,
+        ...(headers && Object.keys(headers).length ? { headers } : {}),
+        ...(body !== undefined ? { body } : {}),
+        pick,
+        ...(dedupKey ? { dedup_key: dedupKey } : {}),
+        ...(injectFields.length ? { inject_fields: injectFields } : {}),
+      };
+    }
+  } else {
+    delete taskTemplate.check;
+  }
+  if (Object.keys(baseParams).length) {
+    taskTemplate.params = baseParams;
+  } else {
+    delete taskTemplate.params;
+  }
 
   const timeoutRaw = String(draft.timeoutSec || "").trim();
   if (timeoutRaw !== "") {
@@ -687,6 +1085,6 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
       : {}),
     summary: inputText.slice(0, 140),
     task_template: taskTemplate,
-    ...(isCreate && draft.runAfterSave ? { run: true } : {}),
+    ...(isCreate && draft.runAfterSave && !draft.check?.enabled ? { run: true } : {}),
   };
 }

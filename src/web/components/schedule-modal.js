@@ -15,6 +15,7 @@ import {
   createHubFormDraft,
   EDGE_EVERY_PRESETS,
   renderHubAdvancedDetails,
+  renderHubCheckSection,
   renderHubStepsEditor,
   renderHubSummarizeSection,
   renderHumanTimePicker,
@@ -91,6 +92,7 @@ export function renderScheduleModal(root, refreshFn) {
             <div class="sch-wizard-step">
               <div class="sch-wizard-title"><span class="sch-step-num">1</span> 什么时候运行？</div>
               <div data-sch-time-slot>${renderHumanTimePicker(draft)}</div>
+              <div data-sch-check-slot style="margin-top:10px">${renderHubCheckSection(draft)}</div>
             </div>
 
             <div class="sch-wizard-step">

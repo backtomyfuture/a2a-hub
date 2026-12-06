@@ -574,8 +574,16 @@ function bindScheduleListEvents(listRoot, schedules, container, refreshFn, syncL
       if (!target) return;
       btn.disabled = true;
       try {
-        await api.triggerSchedule(schId, {}, target.driver === "hub" ? null : agentId);
-        showToast(`已触发「${target.name}」`);
+        const res = await api.triggerSchedule(schId, {}, target.driver === "hub" ? null : agentId);
+        if (res?.noop) {
+          showToast(
+            res.reason === "duplicate" || res.reason === "dedup_hit"
+              ? `「${target.name}」前置检查已去重跳过（无新内容）`
+              : `「${target.name}」前置检查未发现新内容，已跳过`
+          );
+        } else {
+          showToast(`已触发「${target.name}」`);
+        }
         await refreshFn();
       } catch (err) {
         showToast(err.message, true);

@@ -3704,3 +3704,261 @@ test("Web Console Wave 0 回归: rotateDeviceToken 二次确认、搜索不销�
     setState({ showSettingsDrawer: false, showScheduleModal: null, agentSearch: "", state: null });
   }
 });
+
+test("Web Console Issue #92: 定时任务编辑器前置检查开关、GitHub 三字段预设与自定义 HTTPS JSON 表单", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const {
+    createHubFormDraft,
+    renderHubCheckSection,
+    bindHubFormEvents,
+    buildHubSchedulePayload,
+  } = await import("../src/web/components/schedule-form.js");
+  const { renderScheduleModal, resetScheduleModalState } = await import("../src/web/components/schedule-modal.js");
+  const { renderScheduleDrawer, clearScheduleDrawerCache } = await import("../src/web/components/schedule-drawer.js");
+
+  const agents = [
+    { id: "muse", name: "Muse", kind: "cloud", role: "leader", enabled: true, online: true },
+    { id: "coder", name: "Coder", kind: "cloud", role: "worker", enabled: true, online: true },
+  ];
+
+  // 1) 新建弹窗默认折叠前置检查内容，仅展示开关
+  resetScheduleModalState("hub");
+  setState({
+    showScheduleModal: "hub",
+    scheduleModalPrefill: null,
+    selectedScheduleKey: null,
+    state: { agents, devices: [], playbooks: [], schedules: [], tasks: [], pending_actions: [], pending_confirms: [] },
+  });
+  const modalEl = mockContainer();
+  renderScheduleModal(modalEl, async () => {});
+  assert.ok(modalEl.innerHTML.includes("data-sch-check-slot"), "新建弹窗应挂载前置检查区域");
+  assert.ok(modalEl.innerHTML.includes("执行前先检查数据源（零 LLM 巡检）"));
+  assert.equal(modalEl.innerHTML.includes("data-sch-check-body"), false, "默认关闭时不展开配置体");
+
+  // 2) 开启 GitHub 新 Issue 三字段预设并编译 payload
+  const draft = createHubFormDraft({
+    prefill: { name: "GitHub 闭环", input_text: "评审并处理新 Issue", steps: [{ name: "评审", agents: ["muse"] }] },
+  });
+  draft.check.enabled = true;
+  const ghHtml = renderHubCheckSection(draft);
+  assert.ok(ghHtml.includes('data-sch-check-preset="github_issues"'));
+  assert.ok(ghHtml.includes('data-sch-check-field="ghRepo"'));
+  assert.ok(ghHtml.includes('data-sch-check-field="ghLabel"'));
+  assert.ok(ghHtml.includes('data-sch-check-field="ghToken"'));
+
+  // 仓库格式不合法应报错
+  draft.check.ghRepo = "invalid-repo";
+  assert.throws(() => buildHubSchedulePayload(draft, { isCreate: true }), /owner\/repo/);
+
+  draft.check.ghRepo = "backtomyfuture/a2a-hub";
+  draft.check.ghLabel = "ai-todo";
+  draft.check.ghToken = "mock-web-tok-123";
+  draft.runAfterSave = true; // 带前置检查时自动屏蔽同步 run: true
+  const ghPayload = buildHubSchedulePayload(draft, { isCreate: true });
+  assert.equal(ghPayload.run, undefined, "启用前置检查时不得传同步 run: true");
+  assert.equal(ghPayload.task_template.check.preset, "github_issues");
+  assert.equal(ghPayload.task_template.check.method, "GET");
+  assert.match(ghPayload.task_template.check.url, /api\.github\.com\/search\/issues\?q=repo:\{params\.repo\}\+is:issue\+is:open\+label:%22\{params\.label\}%22&sort=created&order=desc&per_page=30/);
+  assert.equal(ghPayload.task_template.check.pick, "$.items");
+  assert.equal(ghPayload.task_template.check.headers.Authorization, "Bearer {secret:params.github_token}");
+  assert.equal(ghPayload.task_template.check.dedup_key, "$.id");
+  assert.equal(ghPayload.task_template.params.repo, "backtomyfuture/a2a-hub");
+  assert.equal(ghPayload.task_template.params.label, "ai-todo");
+  assert.equal(ghPayload.task_template.params.github_token, "mock-web-tok-123");
+
+  // 3) 切换自定义 HTTPS JSON（POST + GraphQL body + 自动识别 {secret:params.*} 与 {params.*}）
+  draft.check.mode = "custom";
+  draft.check.method = "POST";
+  draft.check.url = "https://api.linear.app/graphql?team={params.team_id}";
+  draft.check.pick = "$.data.issues.nodes[0]";
+  draft.check.dedupKey = "$.id";
+  draft.check.injectFieldsText = "title, url, state.name";
+  draft.check.headersText = "";
+  draft.check.bodyText = "";
+  const postEmptyHtml = renderHubCheckSection(draft);
+  assert.ok(postEmptyHtml.includes('<details class="adv-details" open>'), "POST 模式即使 Headers/Body 为空也应展开高级折叠区");
+
+  draft.check.headersText = '{"Authorization": "{secret:params.linear_key}"}';
+  draft.check.bodyText = '{"query": "{ issues(first: 1) { nodes { id title url } } }"}';
+  const customHtml = renderHubCheckSection(draft);
+  assert.ok(customHtml.includes('data-sch-check-preset="custom"'));
+  assert.ok(customHtml.includes('data-sch-check-field="bodyText"'), "POST 模式应展示 POST Body 输入框");
+  assert.ok(customHtml.includes('type="password"') && customHtml.includes('data-sch-check-param="linear_key"'), "应自动渲染密钥参数输入框");
+  assert.ok(customHtml.includes('type="text"') && customHtml.includes('data-sch-check-param="team_id"'), "应自动渲染普通参数输入框");
+  assert.throws(() => buildHubSchedulePayload(draft, { isCreate: true }), /team_id|linear_key/);
+
+  draft.check.customParams = { team_id: "eng", linear_key: "demo-val-1" };
+  const customPayload = buildHubSchedulePayload(draft, { isCreate: true });
+  assert.equal(customPayload.task_template.check.method, "POST");
+  assert.equal(customPayload.task_template.check.url, "https://api.linear.app/graphql?team={params.team_id}");
+  assert.deepEqual(customPayload.task_template.check.inject_fields, ["title", "url", "state.name"]);
+  assert.equal(typeof customPayload.task_template.check.body, "object");
+  assert.deepEqual(customPayload.task_template.params, { team_id: "eng", linear_key: "demo-val-1" });
+
+  // 4) 编辑抽屉回填已有 GitHub 预设（含脱敏 ***），且关闭开关可清除 check
+  clearScheduleDrawerCache();
+  const existingSch = {
+    id: "gh-watch-ui",
+    agent_id: "__hub__",
+    name: "GitHub 闭环",
+    driver: "hub",
+    interval_min: 5,
+    timezone: "Asia/Shanghai",
+    enabled: true,
+    health: "healthy",
+    recent_runs: [],
+    task_template: {
+      input_text: "评审新 Issue",
+      steps: [{ name: "评审", agents: ["muse"] }],
+      check: ghPayload.task_template.check,
+      params: { repo: "backtomyfuture/a2a-hub", label: "ai-todo", github_token: "***" },
+    },
+  };
+  const editDraft = createHubFormDraft({ existing: existingSch });
+  assert.equal(editDraft.check.enabled, true);
+  assert.equal(editDraft.check.mode, "github_issues");
+  assert.equal(editDraft.check.ghRepo, "backtomyfuture/a2a-hub");
+  assert.equal(editDraft.check.ghToken, "***");
+
+  setState({
+    showScheduleModal: null,
+    selectedScheduleKey: "__hub__:::gh-watch-ui",
+    scheduleDrawerTab: "edit",
+    state: { agents, devices: [], playbooks: [], schedules: [existingSch], tasks: [], pending_actions: [], pending_confirms: [] },
+  });
+  const drawerEl = mockContainer();
+  renderScheduleDrawer(drawerEl, async () => {});
+  assert.ok(drawerEl.innerHTML.includes("data-sch-check-slot"), "编辑抽屉应挂载前置检查区域");
+  assert.ok(drawerEl.innerHTML.includes("backtomyfuture/a2a-hub"), "编辑抽屉应回填 GitHub 仓库名");
+  assert.ok(drawerEl.innerHTML.includes("保持 *** 不变，清空将移除 Token"), "Token 提示文案应与清空移除行为一致");
+
+  // 切到自定义模式应清除 GitHub 预设 params 并写入新 custom param
+  editDraft.check.mode = "custom";
+  editDraft.check.url = "https://api.example.com/items";
+  editDraft.check.headersText = '{"X-Custom": "{secret:params.custom_hdr}"}';
+  editDraft.check.customParams = { custom_hdr: "demo-val-2" };
+  const switchedPayload = buildHubSchedulePayload(editDraft, { isCreate: false });
+  assert.deepEqual(switchedPayload.task_template.params, { custom_hdr: "demo-val-2" });
+
+  // 关闭前置检查开关后应同时清除 check 与 check 占用的 params
+  editDraft.check.enabled = false;
+  const disabledPayload = buildHubSchedulePayload(editDraft, { isCreate: false });
+  assert.equal("check" in disabledPayload.task_template, false, "关闭前置检查开关后保存应清除 check 字段");
+  assert.equal("params" in disabledPayload.task_template, false, "关闭前置检查开关后应清理残留的预设 params");
+
+  // 存在非 check 参数（如 env）时，关闭开关应仅剔除 check 参数、保留非 check 参数
+  const mixedDraft = createHubFormDraft({
+    existing: {
+      ...existingSch,
+      task_template: {
+        ...existingSch.task_template,
+        params: { ...existingSch.task_template.params, env: "prod" },
+      },
+    },
+  });
+  mixedDraft.check.enabled = false;
+  const mixedPayload = buildHubSchedulePayload(mixedDraft, { isCreate: false });
+  assert.deepEqual(mixedPayload.task_template.params, { env: "prod" }, "关闭前置检查应保留无关自定义 params");
+
+  // 编辑既有自定义 HTTPS JSON 定时：自动回填脱敏 *** customParams
+  const editCustomDraft = createHubFormDraft({
+    existing: {
+      ...existingSch,
+      task_template: {
+        input_text: "巡检 Linear",
+        steps: [{ name: "评审", agents: ["muse"] }],
+        check: customPayload.task_template.check,
+        params: { team_id: "eng", linear_key: "***" },
+      },
+    },
+  });
+  assert.equal(editCustomDraft.check.mode, "custom");
+  assert.deepEqual(editCustomDraft.check.customParams, { team_id: "eng", linear_key: "***" });
+
+  // 5) bindHubFormEvents: 勾选前置检查开关时自动禁用 runAfterSave 复选框
+  const evDraft = createHubFormDraft({ prefill: { input_text: "测试", steps: [{ name: "步1", agents: ["muse"] }] } });
+  evDraft.runAfterSave = true;
+  const evListeners = new Map();
+  const checkSlot = { innerHTML: "" };
+  const runChk = { checked: true, disabled: false, addEventListener() {} };
+  const enableChk = {
+    checked: false,
+    addEventListener(ev, fn) { evListeners.set(`check:${ev}`, fn); },
+  };
+  const fakeRoot = {
+    querySelector(sel) {
+      if (sel === "[data-sch-check-slot]") return checkSlot;
+      if (sel === "[data-sch-check-enabled]") return enableChk;
+      if (sel === "[data-sch-run-after]") return runChk;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  bindHubFormEvents(fakeRoot, evDraft, { agents, devices: [], playbooks: [] });
+  enableChk.checked = true;
+  evListeners.get("check:change")({ target: enableChk });
+  assert.equal(evDraft.check.enabled, true);
+  assert.equal(evDraft.runAfterSave, false);
+  assert.equal(runChk.disabled, true);
+  assert.ok(checkSlot.innerHTML.includes('data-sch-check-preset="github_issues"'));
+  assert.equal(evDraft.check.pick, "", "新建草稿自定义默认 pick 应为空，避免残留 GitHub 路径");
+  assert.equal(evDraft.check.dedupKey, "", "新建草稿自定义默认 dedupKey 应为空");
+
+  // 6) 真实交互事件模拟：GitHub 预设 -> 自定义模式切换、GET -> POST 切换、动态识别占位符刷新参数区
+  const modeListeners = new Map();
+  const fieldListeners = new Map();
+  const paramsSlot = { innerHTML: "" };
+  const customModeBtn = {
+    getAttribute: (a) => (a === "data-sch-check-mode" ? "custom" : ""),
+    addEventListener: (ev, fn) => modeListeners.set(`custom:${ev}`, fn),
+  };
+  const methodSel = {
+    tagName: "SELECT",
+    value: "GET",
+    getAttribute: (a) => (a === "data-sch-check-field" ? "method" : ""),
+    addEventListener: (ev, fn) => fieldListeners.set(`method:${ev}`, fn),
+  };
+  const headersTa = {
+    tagName: "TEXTAREA",
+    value: "",
+    getAttribute: (a) => (a === "data-sch-check-field" ? "headersText" : ""),
+    addEventListener: (ev, fn) => fieldListeners.set(`headers:${ev}`, fn),
+  };
+  const interactiveRoot = {
+    querySelector(sel) {
+      if (sel === "[data-sch-check-slot]") return checkSlot;
+      if (sel === "[data-sch-check-params-slot]") return paramsSlot;
+      if (sel === "[data-sch-run-after]") return runChk;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "[data-sch-check-mode]") return [customModeBtn];
+      if (sel === "[data-sch-check-field]") return [methodSel, headersTa];
+      return [];
+    },
+  };
+  bindHubFormEvents(interactiveRoot, evDraft, { agents, devices: [], playbooks: [] });
+  modeListeners.get("custom:click")();
+  assert.equal(evDraft.check.mode, "custom");
+  assert.ok(checkSlot.innerHTML.includes('data-sch-check-preset="custom"'));
+  methodSel.value = "POST";
+  fieldListeners.get("method:change")({ target: methodSel });
+  assert.equal(evDraft.check.method, "POST");
+  assert.ok(checkSlot.innerHTML.includes('data-sch-check-field="bodyText"'));
+  assert.ok(checkSlot.innerHTML.includes('<details class="adv-details" open>'));
+  headersTa.value = '{"X-Auth": "{ secret:params.live_tok }", "X-Team": "{ params.live_team }"}';
+  fieldListeners.get("headers:input")({ target: headersTa });
+  assert.ok(paramsSlot.innerHTML.includes('data-sch-check-param="live_tok"'), "应兼容带空格的 secret 占位符");
+  assert.ok(paramsSlot.innerHTML.includes('data-sch-check-param="live_team"'), "应兼容带空格的普通参数占位符");
+
+  // L-3: GitHub 预设拒绝 ../admin 路径穿越段
+  const badRepoDraft = createHubFormDraft({
+    prefill: { name: "非法仓库", input_text: "测试", steps: [{ name: "步1", agents: ["muse"] }] },
+  });
+  badRepoDraft.check.enabled = true;
+  badRepoDraft.check.ghRepo = "../admin";
+  assert.throws(() => buildHubSchedulePayload(badRepoDraft, { isCreate: true }), /owner\/repo/);
+
+  clearScheduleDrawerCache();
+  setState({ showScheduleModal: null, selectedScheduleKey: null, scheduleDrawerTab: "run", state: null });
+});

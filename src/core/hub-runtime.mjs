@@ -208,6 +208,9 @@ export async function startHubRuntime({
     } catch (err) {
       logger?.error?.(`[a2a-hub] schedule tick failed: ${err?.message || err}`);
     }
+    void schedules.tickAsync().catch((err) => {
+      logger?.error?.(`[a2a-hub] schedule async check failed: ${err?.message || err}`);
+    });
   }, 15_000);
   if (typeof scheduleTimer.unref === "function") scheduleTimer.unref();
 
@@ -292,6 +295,7 @@ export async function startHubRuntime({
     clearInterval(scheduleTimer);
     clearInterval(staleTimer);
     clearInterval(maintenanceTimer);
+    schedules.abortInFlightChecks();
     fileRetention.stop();
     await feishuApproval.stop();
     if (deviceDaemon) {
