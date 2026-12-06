@@ -3758,7 +3758,7 @@ test("Web Console Issue #92: 定时任务编辑器前置检查开关、GitHub �
   assert.equal(ghPayload.run, undefined, "启用前置检查时不得传同步 run: true");
   assert.equal(ghPayload.task_template.check.preset, "github_issues");
   assert.equal(ghPayload.task_template.check.method, "GET");
-  assert.match(ghPayload.task_template.check.url, /api\.github\.com\/search\/issues\?q=repo:\{params\.repo\}\+is:issue\+is:open\+label:%22\{params\.label\}%22&sort=created&order=asc&per_page=10/);
+  assert.match(ghPayload.task_template.check.url, /api\.github\.com\/search\/issues\?q=repo:\{params\.repo\}\+is:issue\+is:open\+label:%22\{params\.label\}%22&sort=created&order=desc&per_page=30/);
   assert.equal(ghPayload.task_template.check.pick, "$.items");
   assert.equal(ghPayload.task_template.check.headers.Authorization, "Bearer {secret:params.github_token}");
   assert.equal(ghPayload.task_template.check.dedup_key, "$.id");

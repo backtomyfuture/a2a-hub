@@ -963,9 +963,13 @@ export async function runHttpCheck(
         : allowLoopback
           ? null
           : resolveHttpsProxyUrl(staticTarget.host, env);
-    const target = proxyUrl
-      ? { url: staticTarget.url, host: staticTarget.host, address: null, family: null, addresses: [] }
-      : await resolvePublicHttpsTarget(renderedUrl, { lookupFn, env, allowFakeIp, allowLoopback });
+    // 代理模式下仍先做本地 DNS SSRF 校验：放行 198.18.0.0/15（Clash/Surge fake-IP 预期行为），拒绝 127.0.0.1/私网/元数据等非公网地址
+    const target = await resolvePublicHttpsTarget(renderedUrl, {
+      lookupFn,
+      env,
+      allowFakeIp: proxyUrl ? true : allowFakeIp,
+      allowLoopback,
+    });
 
     const headers = {};
     if (check.headers) {

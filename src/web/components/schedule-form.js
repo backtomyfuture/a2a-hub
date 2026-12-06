@@ -498,7 +498,7 @@ export function renderHubCheckSection(draft) {
                         <span>GitHub Token（私有库必填，公开库可留空）</span>
                         <input type="password" data-sch-check-field="ghToken" value="${escapeHtml(c.ghToken || "")}" placeholder="已保存的密钥显示为 ***；保持 *** 不变，清空将移除 Token" autocomplete="off" />
                       </label>
-                      <div class="muted" style="font-size:11px">自动使用 GitHub Search API 过滤 PR，按 Issue ID 去重并顺序选取首条未处理的新 Issue；公开仓库 Issue 正文属于外部不可信内容，请谨慎授予自动执行写权限。</div>
+                      <div class="muted" style="font-size:11px">自动使用 GitHub Search API 过滤 PR，拉取最新 30 条未关闭 Issue 按 ID 去重并优先处理最新未处理项（首次启用会按新旧顺序逐条消化窗口内未关闭 Issue）；公开仓库 Issue 正文属于外部不可信内容，请谨慎授予自动执行写权限。</div>
                     </div>`
                   : `<div class="stack-sm" data-sch-check-preset="custom">
                       <div style="display:grid;grid-template-columns:110px 1fr;gap:10px">
@@ -971,7 +971,7 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
         type: "http",
         preset: "github_issues",
         method: "GET",
-        url: `https://api.github.com/search/issues?q=${queryParts.join("+")}&sort=created&order=asc&per_page=10`,
+        url: `https://api.github.com/search/issues?q=${queryParts.join("+")}&sort=created&order=desc&per_page=30`,
         headers,
         pick: "$.items",
         dedup_key: "$.id",
