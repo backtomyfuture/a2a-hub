@@ -1176,4 +1176,100 @@ test("schedules + http-check 复测矩阵回归: Leader 顶层 check / 主机参
   assert.equal(descRes.matched, true);
   assert.equal(descRes.dedup_id, "16");
   assert.equal(descRes.picked_title, "Issue #16");
+
+  // L-3: params.repo 为 ../admin 等路径穿越段时必须按普通组件编码，不得保留未编码斜杠
+  let encodedRepoUrl = "";
+  const repoTravRes = await runHttpCheck(
+    { type: "http", url: "https://api.github.com/repos/{params.repo}/issues", pick: "$.items" },
+    { repo: "../admin" },
+    {
+      lookupFn: PUBLIC_LOOKUP,
+      fetchFn: async (u) => {
+        encodedRepoUrl = u;
+        return makeJsonResponse({ items: [] });
+      },
+    }
+  );
+  assert.equal(repoTravRes.ok, true);
+  assert.ok(encodedRepoUrl.includes("..%2Fadmin"), "repo 含 .. 段时必须编码斜杠防路径穿越");
+
+  // M-1: tickAsync 内 triggerNow 抛错 3 次耗尽后必须推进 next_run_at，绝不每 60 秒无限重放外部 HTTP 请求
+  const { store: s2, workflowService: wf2, schedules: sch2 } = makeHarness(t);
+  const t0 = Date.parse("2026-12-06T13:00:00Z");
+  sch2.upsertHubSchedule(
+    "retry-cap",
+    {
+      name: "建单失败熔断测试",
+      every: "1h",
+      task_template: {
+        input_text: "巡检",
+        check: { type: "http", url: "https://api.example.test/items", pick: "$.items", dedup_key: "$.id" },
+        steps: [{ name: "执行", agents: ["coder"] }],
+      },
+    },
+    { now: t0 }
+  );
+  wf2.startRun = () => {
+    throw new Error("simulated workflow dispatch error");
+  };
+  let httpCalls = 0;
+  const mockMatchFetch = async () => {
+    httpCalls += 1;
+    return makeJsonResponse({ items: [{ id: "m1-1", title: "触发建单" }] });
+  };
+  const origDue = s2.getSchedule("__hub__", "retry-cap").next_run_at;
+  for (let i = 0; i < 4; i++) {
+    await sch2.tickAsync(t0 + 61 * 60_000 + i * 65_000, { fetchFn: mockMatchFetch });
+  }
+  assert.equal(httpCalls, 3, "第 3 次耗尽推进窗口后，第 4 次不应再重放外部 HTTP 检查");
+  assert.ok(s2.getSchedule("__hub__", "retry-cap").next_run_at > origDue, "3 次耗尽后必须推进 next_run_at 到下一窗口");
+});
+
+test("http-check 传输层边界: 公网 IPv4 字面量不向 Node TLS 传非法 IP servername (L-2)", async (t) => {
+  const certDir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-ip-sni-"));
+  t.after(() => { try { fs.rmSync(certDir, { recursive: true, force: true }); } catch {} });
+  const keyPath = path.join(certDir, "key.pem");
+  const certPath = path.join(certDir, "cert.pem");
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", keyPath, "-out", certPath, "-days", "1", "-subj", "/CN=1.1.1.1"],
+    { stdio: "ignore" }
+  );
+  const tlsServer = https.createServer(
+    { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) },
+    (_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ items: [{ id: "ip-ok", title: "IPv4 Literal OK" }] }));
+    }
+  );
+  await new Promise((resolve) => tlsServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => { tlsServer.closeAllConnections?.(); return new Promise((resolve) => tlsServer.close(resolve)); });
+  const tlsPort = tlsServer.address().port;
+
+  const proxySocks = new Set();
+  const proxyServer = net.createServer((clientSock) => {
+    proxySocks.add(clientSock);
+    clientSock.on("close", () => proxySocks.delete(clientSock));
+    clientSock.once("data", () => {
+      const upstream = net.connect({ host: "127.0.0.1", port: tlsPort }, () => {
+        clientSock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        upstream.pipe(clientSock);
+        clientSock.pipe(upstream);
+      });
+      upstream.on("error", () => clientSock.destroy());
+      clientSock.on("error", () => upstream.destroy());
+    });
+  });
+  await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => { for (const s of proxySocks) s.destroy(); return new Promise((resolve) => proxyServer.close(resolve)); });
+  const proxyPort = proxyServer.address().port;
+
+  const res = await runHttpCheck(
+    { type: "http", url: `https://1.1.1.1:${tlsPort}/ok`, pick: "$.items", dedup_key: "$.id" },
+    {},
+    { tlsOptions: { rejectUnauthorized: false }, env: { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}` } }
+  );
+  assert.equal(res.ok, true, res.error || JSON.stringify(res));
+  assert.equal(res.matched, true);
+  assert.equal(res.dedup_id, "ip-ok");
 });

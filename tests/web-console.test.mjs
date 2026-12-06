@@ -3946,9 +3946,18 @@ test("Web Console Issue #92: 定时任务编辑器前置检查开关、GitHub �
   assert.equal(evDraft.check.method, "POST");
   assert.ok(checkSlot.innerHTML.includes('data-sch-check-field="bodyText"'));
   assert.ok(checkSlot.innerHTML.includes('<details class="adv-details" open>'));
-  headersTa.value = '{"X-Auth": "{secret:params.live_tok}"}';
+  headersTa.value = '{"X-Auth": "{ secret:params.live_tok }", "X-Team": "{ params.live_team }"}';
   fieldListeners.get("headers:input")({ target: headersTa });
-  assert.ok(paramsSlot.innerHTML.includes('data-sch-check-param="live_tok"'));
+  assert.ok(paramsSlot.innerHTML.includes('data-sch-check-param="live_tok"'), "应兼容带空格的 secret 占位符");
+  assert.ok(paramsSlot.innerHTML.includes('data-sch-check-param="live_team"'), "应兼容带空格的普通参数占位符");
+
+  // L-3: GitHub 预设拒绝 ../admin 路径穿越段
+  const badRepoDraft = createHubFormDraft({
+    prefill: { name: "非法仓库", input_text: "测试", steps: [{ name: "步1", agents: ["muse"] }] },
+  });
+  badRepoDraft.check.enabled = true;
+  badRepoDraft.check.ghRepo = "../admin";
+  assert.throws(() => buildHubSchedulePayload(badRepoDraft, { isCreate: true }), /owner\/repo/);
 
   clearScheduleDrawerCache();
   setState({ showScheduleModal: null, selectedScheduleKey: null, scheduleDrawerTab: "run", state: null });

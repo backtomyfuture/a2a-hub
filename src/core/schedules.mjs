@@ -2136,6 +2136,8 @@ export class ScheduleService {
       }
 
       let sch = null;
+      let dueAt = null;
+      let nextFutureAt = null;
       try {
         // 每条开始前重读最新库记录，避免前序慢请求导致后续条目的 next_run_at / _seen_ids 快照陈旧
         sch = this.store.getSchedule(seed.agent_id, seed.id);
@@ -2158,8 +2160,8 @@ export class ScheduleService {
 
         if (now < Number(sch.next_run_at)) continue;
 
-        const dueAt = Number(sch.next_run_at);
-        const nextFutureAt = computeNextRunTimestamp({
+        dueAt = Number(sch.next_run_at);
+        nextFutureAt = computeNextRunTimestamp({
           cronExpr: parsedCron,
           intervalMin: sch.interval_min,
           timezone: sch.timezone || this._defaultTimezone(),
@@ -2368,26 +2370,37 @@ export class ScheduleService {
           const baseTitle = String(freshTpl.title || "").trim() || `[定时调度] ${fresh.name}`;
           const enrichedTitle = checkRes.picked_title ? `${baseTitle} · ${checkRes.picked_title}`.slice(0, 140) : baseTitle;
           const winKey = `hub_cron:${fresh.agent_id}:${fresh.id}:${formatScheduleWindowKey(dueAt, fresh.timezone || this._defaultTimezone())}`;
-          const runRes = this.triggerNow(fresh.agent_id, fresh.id, {
-            fromNode: "hub:cron",
-            source: "hub_cron",
-            title: enrichedTitle,
-            inputText: combinedInput,
-            idempotencyKey: winKey,
-            stepsOverride: freshFilteredSteps,
-            advanceNextRunAt: nextFutureAt,
-            recordDedupId: checkRes.dedup_id || "",
-            now,
-          });
-          if (runRes.noop) {
-            noop.push({ agent_id: fresh.agent_id, id: fresh.id, reason: runRes.reason || "duplicate", ...(checkRes.dedup_id ? { dedup_id: checkRes.dedup_id } : {}) });
-          } else {
-            dispatched.push({
-              agent_id: fresh.agent_id,
-              id: fresh.id,
-              context_id: runRes.context_id,
-              task_ids: (runRes.tasks || []).map((t) => t.id),
-              ...(checkRes.dedup_id ? { dedup_id: checkRes.dedup_id } : {}),
+          try {
+            const runRes = this.triggerNow(fresh.agent_id, fresh.id, {
+              fromNode: "hub:cron",
+              source: "hub_cron",
+              title: enrichedTitle,
+              inputText: combinedInput,
+              idempotencyKey: winKey,
+              stepsOverride: freshFilteredSteps,
+              advanceNextRunAt: nextFutureAt,
+              recordDedupId: checkRes.dedup_id || "",
+              now,
+            });
+            if (runRes.noop) {
+              noop.push({ agent_id: fresh.agent_id, id: fresh.id, reason: runRes.reason || "duplicate", ...(checkRes.dedup_id ? { dedup_id: checkRes.dedup_id } : {}) });
+            } else {
+              dispatched.push({
+                agent_id: fresh.agent_id,
+                id: fresh.id,
+                context_id: runRes.context_id,
+                task_ids: (runRes.tasks || []).map((t) => t.id),
+                ...(checkRes.dedup_id ? { dedup_id: checkRes.dedup_id } : {}),
+              });
+            }
+          } catch (err) {
+            this._recordHubDispatchFailure(fresh, freshAgents, {
+              dueAt,
+              nextFutureAt,
+              graceMs,
+              err,
+              now,
+              failedOut: failed,
             });
           }
         } finally {
@@ -2397,8 +2410,8 @@ export class ScheduleService {
       } catch (err) {
         const target = sch || seed;
         this._recordHubDispatchFailure(target, agents, {
-          dueAt: Number(target.next_run_at || now),
-          nextFutureAt: null,
+          dueAt: dueAt ?? Number(target.next_run_at || now),
+          nextFutureAt,
           graceMs: this._effectiveGraceSec(target) * 1000,
           err,
           now,

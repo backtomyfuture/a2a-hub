@@ -16,7 +16,7 @@ import { pickSuggestedStepAgents, renderAgentPills } from "./agent-picker.js";
 
 export const MAX_HUB_SCHEDULE_STEPS = 6;
 
-const CHECK_PARAM_PLACEHOLDER_RE = /\{(secret:)?params\.([A-Za-z0-9_.-]+)\}/g;
+const CHECK_PARAM_PLACEHOLDER_RE = /\{\s*(secret:)?params\.([A-Za-z0-9_.-]+)\s*\}/g;
 
 export function extractCheckParamRefs(sources = []) {
   const map = new Map();
@@ -958,7 +958,14 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     const c = draft.check;
     if (c.mode !== "custom") {
       const repo = String(c.ghRepo || "").trim();
-      if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo)) {
+      const [repoOwner, repoName] = repo.split("/");
+      if (
+        !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo) ||
+        repoOwner === "." ||
+        repoOwner === ".." ||
+        repoName === "." ||
+        repoName === ".."
+      ) {
         throw new Error("请填写有效的 GitHub 仓库名，格式为 owner/repo（例如 backtomyfuture/a2a-hub）");
       }
       const label = String(c.ghLabel || "").trim();

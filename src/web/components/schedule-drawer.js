@@ -302,7 +302,6 @@ function bindJumpThreadButtons(container) {
 function formatTriggerToast(res, name, fallbackVerb = "已触发") {
   if (res?.noop) {
     if (res.reason === "duplicate" || res.reason === "dedup_hit") return `「${name}」前置检查已去重跳过（无新内容）`;
-    if (res.reason === "in_flight") return `「${name}」前置检查正在执行中，请稍候`;
     return `「${name}」前置检查未发现新内容，已跳过`;
   }
   return `${fallbackVerb}「${name}」`;

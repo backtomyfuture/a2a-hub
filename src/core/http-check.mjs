@@ -528,9 +528,12 @@ function renderTemplateString(str, params = {}, { urlEncode = false } = {}) {
       throw makeHttpError(`前置检查参数 params.${key} 包含非法换行字符`, 400, "invalid_check_param");
     }
     if (!urlEncode) return out;
-    // GitHub owner/repo 参数保留单个斜杠，其余全部按 URL 组件严格编码防查询参数注入
+    // GitHub owner/repo 参数保留单个斜杠（禁止 . / .. 路径段），其余全部按 URL 组件严格编码防查询参数注入
     if (key === "repo" && /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(out)) {
-      return out.split("/").map(encodeURIComponent).join("/");
+      const [owner, repoName] = out.split("/");
+      if (owner !== "." && owner !== ".." && repoName !== "." && repoName !== "..") {
+        return `${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`;
+      }
     }
     return encodeURIComponent(out);
   });
@@ -731,6 +734,7 @@ function executeNodeHttpsRequest(reqOptions, { body, maxBodyBytes }) {
 // 绑定已校验公网 IP 直连的 HTTPS 请求（agent: false），消除 DNS Rebinding TOCTOU。
 function pinnedHttpsRequest({ url, address, family, method, headers, body, signal, maxBodyBytes, tlsOptions = null }) {
   const u = new URL(url);
+  const cleanHost = u.hostname.replace(/^\[|\]$/g, "");
   return executeNodeHttpsRequest(
     {
       protocol: "https:",
@@ -740,7 +744,7 @@ function pinnedHttpsRequest({ url, address, family, method, headers, body, signa
       method,
       headers,
       agent: false,
-      servername: u.hostname,
+      ...(net.isIP(cleanHost) ? {} : { servername: cleanHost }),
       ...(tlsOptions && typeof tlsOptions === "object" ? tlsOptions : {}),
       lookup: (_hostname, opts, cb) => {
         const callback = typeof opts === "function" ? opts : cb;
@@ -757,7 +761,7 @@ function pinnedHttpsRequest({ url, address, family, method, headers, body, signa
 }
 
 // 零依赖 HTTP CONNECT 隧道：当运行环境配置了 HTTPS_PROXY 时，把出网与 DNS 交给本机/企业代理，同时保留 SNI、证书校验、禁重定向与大小/超时限制。
-function openProxyConnectSocket({ proxyUrl, targetHost, targetPort, signal, tlsOptions = null }) {
+function openProxyConnectSocket({ proxyUrl, targetHost, targetPort, signal }) {
   return new Promise((resolve, reject) => {
     const proxyHost = proxyUrl.hostname.replace(/^\[|\]$/g, "");
     const proxyPort = proxyUrl.port ? Number(proxyUrl.port) : (proxyUrl.protocol === "https:" ? 443 : 80);
@@ -836,6 +840,7 @@ function openProxyConnectSocket({ proxyUrl, targetHost, targetPort, signal, tlsO
 
 async function proxiedHttpsRequest({ url, proxyUrl, method, headers, body, signal, maxBodyBytes, tlsOptions = null }) {
   const u = new URL(url);
+  const cleanHost = u.hostname.replace(/^\[|\]$/g, "");
   const targetPort = u.port ? Number(u.port) : 443;
   const tunnelSock = await openProxyConnectSocket({
     proxyUrl,
@@ -853,7 +858,7 @@ async function proxiedHttpsRequest({ url, proxyUrl, method, headers, body, signa
       headers,
       agent: false,
       socket: tunnelSock,
-      servername: u.hostname,
+      ...(net.isIP(cleanHost) ? {} : { servername: cleanHost }),
       ...(tlsOptions && typeof tlsOptions === "object" ? tlsOptions : {}),
       signal,
     },
