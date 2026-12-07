@@ -636,8 +636,9 @@ test("macOS / Linux / Windows: service 安装、--ensure 四合一收敛与 serv
       execFileSync: linExec,
       sleep: async () => {},
     });
+    const escSystemd = (p) => String(p).replaceAll("\\", "\\\\").replaceAll('"', '\\"');
     assert.equal(rcLinInstall, 0);
-    assert.ok(fs.readFileSync(userUnitPath, "utf8").includes(`ExecStart="${stableNode}"`));
+    assert.ok(fs.readFileSync(userUnitPath, "utf8").includes(`ExecStart="${escSystemd(stableNode)}"`));
 
     // 健康无漂移时不重建
     linRestarts = 0;
@@ -655,7 +656,11 @@ test("macOS / Linux / Windows: service 安装、--ensure 四合一收敛与 serv
     assert.equal(linRestarts, 0);
 
     // 注入版本化路径漂移 -> --ensure 重建
-    fs.writeFileSync(userUnitPath, fs.readFileSync(userUnitPath, "utf8").replaceAll(stableNode, cellarNode), "utf8");
+    fs.writeFileSync(
+      userUnitPath,
+      fs.readFileSync(userUnitPath, "utf8").replaceAll(escSystemd(stableNode), escSystemd(cellarNode)),
+      "utf8",
+    );
     const rcLinDrift = await service(linCfg, { ensure: true, scope: "user" }, appDir, {
       platform: "linux",
       homedir: () => home,
@@ -668,7 +673,7 @@ test("macOS / Linux / Windows: service 安装、--ensure 四合一收敛与 serv
     });
     assert.equal(rcLinDrift, 0);
     assert.equal(linRestarts, 1);
-    assert.ok(fs.readFileSync(userUnitPath, "utf8").includes(`ExecStart="${stableNode}"`));
+    assert.ok(fs.readFileSync(userUnitPath, "utf8").includes(`ExecStart="${escSystemd(stableNode)}"`));
 
     // 无 systemd 环境回退 mode=spawn，再次 --ensure 复用存活 spawn 进程
     const spawnCfg = path.join(root, "spawn-cfg");
