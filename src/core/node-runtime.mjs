@@ -156,7 +156,7 @@ export function resolveStableNodeExec({
   const pathMod = winStyle ? path.win32 : path.posix;
   const normExec = originalExecPath.replaceAll("\\", "/");
   const normHome = String(homeDir ?? "").replaceAll("\\", "/").replace(/\/+$/, "");
-  const binName = winStyle ? "node.exe" : "node";
+  const binName = platform === "win32" || /\.exe$/i.test(normExec) ? "node.exe" : "node";
 
   if (!isVersionedNodePath(originalExecPath) && fileExists(fsImpl, originalExecPath)) {
     return {
@@ -278,11 +278,18 @@ export function resolveStableNodeExec({
     // Homebrew 升级但尚未 brew cleanup 时，旧 Cellar 与新版本并存；
     // 只要同前缀稳定入口的 realpath 仍指向同一 formula 的 Cellar 目录（不跨 node 与 node@24），即可安全收敛。
     if (cellarMatch) {
-      const sameFormulaPrefix = `${cellarMatch[1]}/Cellar/${cellarMatch[2]}/`;
+      const realOrigNorm = realOrig.replaceAll("\\", "/");
+      const realCellarMatch = /^(.+)\/Cellar\/(node(?:@[^/]+)?)\/[^/]+\/bin\/node$/.exec(realOrigNorm);
+      // 优先以 realOrig 推导规范化 formula 前缀，兼容 macOS /var -> /private/var 等软链父目录。
+      const sameFormulaPrefix = realCellarMatch
+        ? `${realCellarMatch[1]}/Cellar/${realCellarMatch[2]}/`
+        : `${cellarMatch[1]}/Cellar/${cellarMatch[2]}/`;
+      const prefixCheck = winStyle ? sameFormulaPrefix.toLowerCase() : sameFormulaPrefix;
       for (const cand of dedupePaths(fallbackPrefix, winStyle).filter((c) => !isVersionedNodePath(c))) {
         if (!fileExists(fsImpl, cand)) continue;
         const realCand = safeRealpath(fsImpl, cand).replaceAll("\\", "/");
-        if (realCand && realCand.startsWith(sameFormulaPrefix)) {
+        const candCheck = winStyle ? realCand.toLowerCase() : realCand;
+        if (candCheck && candCheck.startsWith(prefixCheck)) {
           return {
             execPath: cand,
             originalExecPath,

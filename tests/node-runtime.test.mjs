@@ -505,7 +505,9 @@ test("macOS / Linux / Windows: service 安装、--ensure 四合一收敛与 serv
     assert.equal(macPlist.includes("Cellar"), false);
     const svcEnvPath = path.join(macCfg, "service.env");
     assert.equal(fs.existsSync(svcEnvPath), true, "普通 macOS service 安装也应写 service.env");
-    assert.equal(fs.statSync(svcEnvPath).mode & 0o777, 0o600);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(svcEnvPath).mode & 0o777, 0o600);
+    }
     assert.ok(fs.readFileSync(svcEnvPath, "utf8").includes("AH_SERVICE_MODE=launchd"));
 
     // 健康 + 指纹一致 + 配置无漂移 -> --ensure 跳过重建
