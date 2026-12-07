@@ -10,7 +10,28 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn as defaultSpawn } from "node:child_process";
 import { isPidAlive as defaultIsPidAlive } from "../core/daemon-lock.mjs";
+import {
+  configDirTag,
+  inspectInstalledService,
+  isDefaultHubConfigDir,
+  launchdLabel,
+  resolveStableNodeExec,
+  sameExecPath,
+  sanitizeServicePath,
+  selectAutostartName,
+  systemdUnitName,
+  unitTextTargetsConfig,
+} from "../core/node-runtime.mjs";
 import { deferDaemonRestart, RESTART_DEFERRED_EXIT, scheduleDaemonRestartOutside } from "./self-restart.mjs";
+
+export {
+  configDirTag,
+  isDefaultHubConfigDir,
+  launchdLabel,
+  selectAutostartName,
+  systemdUnitName,
+  unitTextTargetsConfig,
+};
 
 const defaultSleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
@@ -28,35 +49,6 @@ function nodeNameOf(configDir, fsImpl = fs) {
   return String(name).replace(/[^A-Za-z0-9_.-]/g, "-");
 }
 
-function isWinPathStyle(p) {
-  return /^[A-Za-z]:[\\/]/.test(String(p ?? "")) || String(p ?? "").includes("\\");
-}
-
-// 自启名字带角色和节点名。两份配置如果节点名相同，后装的会覆盖先装的。
-// 默认目录 ~/.a2a-hub 用稳定名字；macOS/Windows 其它目录在名字后加配置路径 sha256 前 8 位，避免互相覆盖。
-export function isDefaultHubConfigDir(configDir, homeDir = os.homedir()) {
-  if (isWinPathStyle(configDir) || isWinPathStyle(homeDir)) {
-    return (
-      path.win32.resolve(String(configDir)).toLowerCase() ===
-      path.win32.resolve(String(homeDir), ".a2a-hub").toLowerCase()
-    );
-  }
-  return path.resolve(configDir) === path.resolve(homeDir, ".a2a-hub");
-}
-
-export function configDirTag(configDir) {
-  return crypto.createHash("sha256").update(path.resolve(configDir)).digest("hex").slice(0, 8);
-}
-
-export function launchdLabel(role, node) {
-  return `ah-${role}.${node}`;
-}
-
-// 2B 统一 Linux systemd 短命名：hub 用 ah-hub-<node>.service，其余角色统一为 ah-<node>.service。
-export function systemdUnitName(role, node) {
-  return role === "hub" ? `ah-hub-${node}.service` : `ah-${node}.service`;
-}
-
 function escapeRegExp(s) {
   return String(s ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -71,40 +63,6 @@ function textContainsConfigPath(raw, target) {
     idx = raw.indexOf(target, idx + 1);
   }
   return false;
-}
-
-// plist / unit 正文里带有 --config 的目录时，说明这个历史名字已经属于本次安装。
-export function unitTextTargetsConfig(text, configDir) {
-  const raw = String(text ?? "");
-  if (!raw || !configDir) return false;
-  const resolved = path.resolve(configDir);
-  return textContainsConfigPath(raw, resolved) || textContainsConfigPath(raw, configDir);
-}
-
-export function selectAutostartName({
-  role,
-  node,
-  configDir,
-  homeDir = os.homedir(),
-  kind = "launchd",
-  name = "",
-}) {
-  const rawName = String(name ?? "").trim();
-  if (rawName) {
-    const sanitized = rawName.replace(/[^A-Za-z0-9_.@-]/g, "-");
-    if (kind === "systemd") {
-      return sanitized.endsWith(".service") ? sanitized : `${sanitized}.service`;
-    }
-    return sanitized;
-  }
-  if (kind === "systemd") {
-    return systemdUnitName(role, node);
-  }
-  const tag = configDir && !isDefaultHubConfigDir(configDir, homeDir) ? configDirTag(configDir) : "";
-  if (kind === "task") {
-    return tag ? `ah-${role}-${node}-${tag}` : `ah-${role}-${node}`;
-  }
-  return tag ? `ah-${role}.${node}.${tag}` : launchdLabel(role, node);
 }
 
 // 扫描旧命名单元（ah-node-<node>.service 或带 8 位 hash 的历史单元），只选指向同一 configDir 的文件以便升级清理。
@@ -362,14 +320,36 @@ function readDaemonLockPid(configDir, fsImpl = fs) {
   }
 }
 
-function isSystemdUnitActiveNow(unit, isUser, exec) {
+const SYSTEMD_KNOWN_INACTIVE_STATES = new Set([
+  "inactive",
+  "failed",
+  "activating",
+  "deactivating",
+  "reloading",
+  "maintenance",
+  "unknown",
+]);
+
+// 白名单判定：仅当 systemctl 明确返回已知非活跃状态（exit 3/4 + stdout=inactive/failed/...）时判 "inactive"；
+// 其余 stdout 为空、非 3/4 退出码或 ENOENT 等总线/环境异常一律判 "unavailable"，避免新版 systemd 报错措辞或本地化变化导致误杀。
+function probeSystemdUnitState(unit, isUser, exec) {
   const args = isUser ? ["--user", "is-active", unit] : ["is-active", unit];
   try {
-    const out = String(exec("systemctl", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }) ?? "").trim();
-    return out === "active";
-  } catch {
-    return false;
+    const out = String(exec("systemctl", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }) ?? "").trim().toLowerCase();
+    return out === "active" ? "active" : "inactive";
+  } catch (e) {
+    const stdout = String(e?.stdout ?? "").trim().toLowerCase();
+    const status = e?.status;
+    const statusIsUnitState = status === undefined || status === null || status === 3 || status === 4;
+    if (SYSTEMD_KNOWN_INACTIVE_STATES.has(stdout) && statusIsUnitState) {
+      return "inactive";
+    }
+    return "unavailable";
   }
+}
+
+function isSystemdUnitActiveNow(unit, isUser, exec) {
+  return probeSystemdUnitState(unit, isUser, exec) === "active";
 }
 
 // 重建或收敛切换模式前，先安全终止残留的直启 daemon（仅限 cmdline 确认为 ah.mjs daemon 的进程），避免抢占 daemon.lock。
@@ -403,19 +383,34 @@ async function spawnEnsureDaemon({
   homeDir,
   currentFingerprint,
   execPath,
+  platform = process.platform,
   fsImpl,
   spawnFn,
   isPidAlive,
   sleep,
 }) {
+  const cleanPath = sanitizeServicePath({
+    rawPath: platform === "win32" ? (env?.PATH || env?.Path || "") : (env?.PATH || ""),
+    nodeExec: execPath,
+    homeDir,
+    platform,
+  });
   // 启动前把当前代理指纹与已选模式写入 0600 service.env，供后续 --ensure 比对。
   const envObj = {
-    ...collectServiceEnv(env, { includePath: true, home: homeDir }),
+    ...collectServiceEnv(env, { includePath: true, pathValue: cleanPath, home: homeDir }),
     NODE_USE_ENV_PROXY: "1",
     AH_PROXY_FINGERPRINT: currentFingerprint,
     AH_SERVICE_MODE: "spawn",
   };
   writeServiceEnvFile(configDir, envObj, fsImpl);
+
+  const spawnEnv = { ...env, NODE_USE_ENV_PROXY: "1" };
+  if (cleanPath) {
+    if (platform === "win32") {
+      delete spawnEnv.Path;
+    }
+    spawnEnv.PATH = cleanPath;
+  }
 
   let child;
   try {
@@ -423,7 +418,7 @@ async function spawnEnsureDaemon({
       detached: true,
       stdio: "ignore",
       windowsHide: true,
-      env: { ...env, NODE_USE_ENV_PROXY: "1" },
+      env: spawnEnv,
     });
     if (typeof child?.unref === "function") child.unref();
   } catch (e) {
@@ -507,13 +502,54 @@ function runWith(execFn, cmd, args, { ignore = false } = {}) {
   }
 }
 
-function launchctlPrintOk(execFn, uid, label) {
+function launchctlPrintOutput(execFn, uid, label) {
   try {
-    execFn("launchctl", ["print", `gui/${uid}/${label}`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-    return true;
-  } catch {
+    const out = execFn("launchctl", ["print", `gui/${uid}/${label}`], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { ok: true, stdout: String(out ?? ""), unavailable: false };
+  } catch (e) {
+    const detail = `${String(e?.stderr ?? "")} ${String(e?.message ?? "")}`;
+    const isNotFound = /Could not find service/i.test(detail);
+    const unavailable =
+      !isNotFound &&
+      (e?.code === "ENOENT" || /Could not find domain for|Bad request|Operation not permitted|not found|ENOENT/i.test(detail));
+    return { ok: false, stdout: "", unavailable };
+  }
+}
+
+function launchctlPrintOk(execFn, uid, label) {
+  return launchctlPrintOutput(execFn, uid, label).ok;
+}
+
+export function parseLaunchctlPrint(stdout) {
+  const raw = String(stdout ?? "");
+  const stateMatch = /^\s*state\s*=\s*([^\r\n]+)$/m.exec(raw);
+  const activeMatch = /^\s*active count\s*=\s*(\d+)\s*$/m.exec(raw);
+  const pidMatch = /^\s*pid\s*=\s*(\d+)\s*$/m.exec(raw);
+  const exitMatch = /^\s*last exit code\s*=\s*(\d+)(?:\s*:\s*([^\r\n]+))?\s*$/m.exec(raw);
+  const progMatch = /^\s*program\s*=\s*([^\r\n]+)$/m.exec(raw);
+  return {
+    state: stateMatch ? stateMatch[1].trim().toLowerCase() : "",
+    activeCount: activeMatch ? Number(activeMatch[1]) : null,
+    pid: pidMatch ? Number(pidMatch[1]) : null,
+    lastExitCode: exitMatch ? Number(exitMatch[1]) : null,
+    lastExitReason: exitMatch?.[2] ? exitMatch[2].trim() : "",
+    program: progMatch ? progMatch[1].trim() : null,
+  };
+}
+
+export function isLaunchdJobHealthy(parsed) {
+  if (!parsed || typeof parsed !== "object") return false;
+  const state = String(parsed.state ?? "").trim().toLowerCase();
+  if (state === "spawn scheduled" || state === "spawn failed" || state === "not running") return false;
+  // 明确报出 active count = 0 一律判不健康，防止僵尸占位误判存活。
+  if (parsed.activeCount !== null && parsed.activeCount !== undefined && Number(parsed.activeCount) <= 0) {
     return false;
   }
+  if (state === "running") return true;
+  return Number(parsed.activeCount) >= 1 && Number.isInteger(parsed.pid) && parsed.pid > 0;
 }
 
 // bootout 是异步卸载：旧守护进程收到 SIGTERM 后还要逐个把节点能力标记为离线（涉及网络请求），
@@ -538,25 +574,76 @@ export async function awaitLaunchdUnload(
 }
 
 // bootstrap 成功后 launchd 的装载也是异步的，立刻 print 可能还看不到服务。
-// 这里轮询 print 确认服务真的可见（最多 10 秒）再算安装成功；
+// 先轮询 print 确认服务可见，再做短暂沉降校验确认真正进入运行态（拦截 EX_CONFIG/78 与 spawn scheduled 僵尸态）；
 // bootstrap 本身抛错则不重试——前面已经等过卸载，此时失败不是竞态，直接上抛让调用方处置。
 export async function bootstrapAndVerify(
   execFn,
   uid,
   label,
   plistPath,
-  { timeoutMs = 10000, intervalMs = 500, sleep = defaultSleep, now = () => Date.now() } = {},
+  {
+    timeoutMs = 10000,
+    intervalMs = 500,
+    settleMs = 500,
+    healthTimeoutMs = 5000,
+    sleep = defaultSleep,
+    now = () => Date.now(),
+  } = {},
 ) {
   runWith(execFn, "launchctl", ["bootstrap", `gui/${uid}`, plistPath]);
   const startedAt = now();
-  for (;;) {
-    if (launchctlPrintOk(execFn, uid, label)) return;
+  const maxWaitChecks = Math.max(5, Math.ceil(timeoutMs / Math.max(1, intervalMs)) + 5);
+  let seenPrint = null;
+  for (let i = 0; i < maxWaitChecks; i++) {
+    const res = launchctlPrintOutput(execFn, uid, label);
+    if (res.ok) {
+      seenPrint = res.stdout;
+      break;
+    }
     const elapsedMs = now() - startedAt;
     if (elapsedMs >= timeoutMs) {
       throw new Error(`launchctl bootstrap 已提交，但 ${timeoutMs}ms 内 print 未确认服务 ${label} 已装载`);
     }
     await sleep(intervalMs);
   }
+  if (seenPrint === null) {
+    throw new Error(`launchctl bootstrap 已提交，但 ${timeoutMs}ms 内 print 未确认服务 ${label} 已装载`);
+  }
+
+  if (settleMs > 0) await sleep(settleMs);
+  const healthStartedAt = now();
+  const maxHealthChecks = Math.max(2, Math.ceil(healthTimeoutMs / Math.max(1, intervalMs)) + 1);
+  let lastParsed = parseLaunchctlPrint(seenPrint);
+
+  for (let i = 0; i < maxHealthChecks; i++) {
+    const res = launchctlPrintOutput(execFn, uid, label);
+    if (res.ok) {
+      lastParsed = parseLaunchctlPrint(res.stdout);
+      if (isLaunchdJobHealthy(lastParsed)) {
+        return lastParsed;
+      }
+      if (lastParsed.lastExitCode === 78 || lastParsed.state === "spawn failed") {
+        const codePart = lastParsed.lastExitCode !== null
+          ? `, last exit code=${lastParsed.lastExitCode}${lastParsed.lastExitReason ? ` (${lastParsed.lastExitReason})` : ""}`
+          : "";
+        const progPart = lastParsed.program ? `, program=${lastParsed.program}` : "";
+        throw new Error(
+          `launchd 服务 ${label} 启动失败（state=${lastParsed.state || "unknown"}, active count=${lastParsed.activeCount ?? "?"}${codePart}${progPart}）`
+        );
+      }
+    }
+    const elapsedMs = now() - healthStartedAt;
+    if (elapsedMs >= healthTimeoutMs || i + 1 >= maxHealthChecks) break;
+    await sleep(intervalMs);
+  }
+
+  const codePart = lastParsed.lastExitCode !== null
+    ? `, last exit code=${lastParsed.lastExitCode}${lastParsed.lastExitReason ? ` (${lastParsed.lastExitReason})` : ""}`
+    : "";
+  const progPart = lastParsed.program ? `, program=${lastParsed.program}` : "";
+  throw new Error(
+    `launchd 服务 ${label} 未能进入健康运行态（state=${lastParsed.state || "unknown"}, active count=${lastParsed.activeCount ?? "?"}${codePart}${progPart}）`
+  );
 }
 
 export async function checkSystemdActive(
@@ -604,14 +691,37 @@ export async function checkSystemdActive(
   return { ok: false, status: lastStatus || "failed", detail };
 }
 
-export function renderPlist({ label, appBin, configDir, role, logPath }) {
+export function renderPlist({
+  label,
+  appBin,
+  configDir,
+  role,
+  logPath,
+  execPath = process.execPath,
+  nodeExec = "",
+  env = process.env,
+  homeDir = os.homedir(),
+  fsImpl = fs,
+}) {
+  const rawExec = nodeExec || execPath || process.execPath;
+  const resolvedExec = resolveStableNodeExec({
+    execPath: rawExec,
+    env,
+    homeDir,
+    platform: "darwin",
+    fsImpl,
+  }).execPath || rawExec;
+  const uniquePath = sanitizeServicePath({
+    rawPath: env?.PATH || "",
+    nodeExec: resolvedExec,
+    homeDir,
+    platform: "darwin",
+  });
+
   const envEntries = [];
-  const defaultPath = `${path.dirname(process.execPath)}:${path.join(os.homedir(), ".local", "bin")}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`;
-  const pathVal = process.env.PATH ? `${process.env.PATH}:${defaultPath}` : defaultPath;
-  const uniquePath = [...new Set(pathVal.split(":").filter(Boolean))].join(":");
   envEntries.push(`<key>PATH</key><string>${xmlEscape(uniquePath)}</string>`);
 
-  const collected = collectServiceEnv(process.env);
+  const collected = collectServiceEnv(env);
   for (const [k, v] of Object.entries(collected)) {
     envEntries.push(`<key>${xmlEscape(k)}</key><string>${xmlEscape(v)}</string>`);
   }
@@ -621,7 +731,7 @@ export function renderPlist({ label, appBin, configDir, role, logPath }) {
 <plist version="1.0"><dict>
 <key>Label</key><string>${xmlEscape(label)}</string>
 <key>ProgramArguments</key><array>
-<string>${xmlEscape(process.execPath)}</string>
+<string>${xmlEscape(resolvedExec)}</string>
 <string>${xmlEscape(appBin)}</string>
 <string>daemon</string>
 <string>--config</string>
@@ -651,9 +761,18 @@ export function renderSystemdUnit({
   user = "",
   home = "",
   nodeExec = process.execPath,
+  env = process.env,
+  homeDir = os.homedir(),
+  fsImpl = fs,
   envFile = path.join(configDir, "service.env"),
 }) {
-  void home;
+  const resolvedExec = resolveStableNodeExec({
+    execPath: nodeExec,
+    env,
+    homeDir: home || homeDir,
+    platform: "linux",
+    fsImpl,
+  }).execPath || nodeExec;
   const serviceLines = [];
   if (isSystem && user) {
     serviceLines.push(`User=${user}`);
@@ -664,7 +783,7 @@ export function renderSystemdUnit({
     serviceLines.push(`EnvironmentFile=-${cleanEnvFile}`);
   }
   serviceLines.push(
-    `ExecStart=${systemdArg(nodeExec)} ${systemdArg(appBin)} daemon --config ${systemdArg(configDir)} --role ${systemdArg(role)}`,
+    `ExecStart=${systemdArg(resolvedExec)} ${systemdArg(appBin)} daemon --config ${systemdArg(configDir)} --role ${systemdArg(role)}`,
     `WorkingDirectory=${configDir}`,
     `Restart=always`,
     `RestartSec=5`,
@@ -691,9 +810,18 @@ export function windowsTaskName(role, node, configDir, homeDir = os.homedir()) {
 // 不写进去，node 和 ah 这类用户目录里的命令会找不到。
 export function windowsServicePath(configDir, currentPath, execPath) {
   // 用 win32 规则切路径：这个函数的入参是 Windows 路径，测试和 CI 跑在 macOS / Linux 上。
-  const extra = [path.win32.dirname(execPath), path.win32.join(configDir, "bin")];
-  const cur = String(currentPath || "").split(";").filter(Boolean);
-  return [...new Set([...extra, ...cur])].join(";");
+  const binDir = path.win32.join(configDir, "bin");
+  const base = sanitizeServicePath({
+    rawPath: currentPath || "",
+    nodeExec: execPath,
+    platform: "win32",
+  });
+  const parts = base ? base.split(";") : [];
+  const nodeDir = execPath ? path.win32.dirname(execPath) : "";
+  const filtered = parts.filter((p) => p.toLowerCase() !== binDir.toLowerCase());
+  const insertAt = nodeDir && filtered[0]?.toLowerCase() === nodeDir.toLowerCase() ? 1 : 0;
+  filtered.splice(insertAt, 0, binDir);
+  return filtered.join(";");
 }
 
 export function windowsLauncherPath(configDir, role, node) {
@@ -887,9 +1015,9 @@ function windowsUserId(exec = execFileSync) {
   }
 }
 
-function nodeBinary() {
-  try { return fs.realpathSync(process.execPath); }
-  catch { return process.execPath; }
+function resolveWinNodeBinary({ execPath = "", env = process.env, homeDir = os.homedir(), fsImpl = fs } = {}) {
+  const raw = execPath || process.execPath;
+  return resolveStableNodeExec({ execPath: raw, env, homeDir, platform: "win32", fsImpl });
 }
 
 // 只认本仓库守护进程的命令行，避免锁文件里的 pid 被系统复用后误杀别的进程。
@@ -1069,6 +1197,7 @@ async function registerWindowsService({
   env = process.env,
   homeDir = os.homedir(),
   execPath = "",
+  currentFingerprint = computeProxyFingerprint(env),
   sleep = defaultSleep,
 }) {
   const taskName = selectAutostartName({ role, node, configDir, homeDir, kind: "task", name });
@@ -1080,6 +1209,15 @@ async function registerWindowsService({
     await cleanupLegacyWindowsTasks({ configDir, role, node, currentTaskName: taskName, homeDir, exec, fsImpl, sleep });
     stopLockedDaemon(configDir, { exec, fsImpl });
     for (const file of [launcher, starter]) removeFile(file, fsImpl);
+    // 若该配置目录不再保留任何 Windows 自启启动器，同步清理 service.env。
+    let hasRemaining = false;
+    try {
+      const files = fsImpl.readdirSync(path.join(configDir, "service"));
+      hasRemaining = files.some((f) => /^ah-(?:node|hub)\..+\.(?:mjs|vbs)$/i.test(String(typeof f === "string" ? f : f?.name || "")));
+    } catch {}
+    if (!hasRemaining) {
+      try { removeFile(path.join(configDir, "service.env"), fsImpl); } catch {}
+    }
     console.log(`已卸载自启：${taskName}`);
     return 0;
   }
@@ -1088,7 +1226,8 @@ async function registerWindowsService({
   const cleaned = await cleanupLegacyWindowsTasks({ configDir, role, node, currentTaskName: taskName, homeDir, exec, fsImpl, sleep });
   stopLockedDaemon(configDir, { exec, fsImpl });
 
-  const nodeExe = execPath || nodeBinary();
+  const nodeInfo = resolveWinNodeBinary({ execPath, env, homeDir, fsImpl });
+  const nodeExe = nodeInfo.execPath || execPath || process.execPath;
   const serviceEnv = {
     PATH: windowsServicePath(configDir, env.PATH || env.Path, nodeExe),
     ...collectServiceEnv(env),
@@ -1121,6 +1260,16 @@ async function registerWindowsService({
     try { fsImpl.unlinkSync(xmlPath); } catch { /* 临时 XML 删不掉不影响任务 */ }
   }
   runWith(exec, "schtasks", ["/Run", "/TN", taskName]);
+  writeServiceEnvFile(configDir, {
+    ...collectServiceEnv(env, { includePath: true, pathValue: serviceEnv.PATH, home: homeDir }),
+    AH_PROXY_FINGERPRINT: currentFingerprint,
+    AH_SERVICE_MODE: "win32",
+  }, fsImpl);
+  if (nodeInfo.reason === "versioned-no-stable-entry") {
+    console.log(
+      `· 提示：未找到可跨升级保持稳定的 Node 入口，当前将使用 ${nodeExe}（切换或清理该版本 Node 后请重新运行 ah service）。`
+    );
+  }
   console.log(`自启已安装并启动：${taskName}（role: ${role}，已启用 3 分钟周期保活）`);
   if (cleaned.taskNames.length > 0) {
     console.log(`  已自动清理旧任务：${cleaned.taskNames.join(", ")}`);
@@ -1213,6 +1362,35 @@ export async function service(
   const logPath = path.join(configDir, "daemon.log");
   const homeDir = homedirFn();
   const currentFingerprint = computeProxyFingerprint(env);
+  const nodeInfo = resolveStableNodeExec({ execPath, env, homeDir, platform, fsImpl });
+  const stableExecPath = nodeInfo.execPath || execPath;
+  const servicePath = sanitizeServicePath({
+    rawPath: platform === "win32" ? (env?.PATH || env?.Path || "") : (env?.PATH || ""),
+    nodeExec: stableExecPath,
+    homeDir,
+    platform,
+  });
+  const warnIfUnstableNode = () => {
+    if (nodeInfo.reason !== "versioned-no-stable-entry") return;
+    console.log(
+      `· 提示：未找到可跨升级保持稳定的 Node 入口，当前将使用 ${stableExecPath}（如 nvm 环境在切换或清理 Node 版本后需重新运行 ah service）。`
+    );
+  };
+  const isServiceConfigCurrent = (installedInfo) => {
+    if (!installedInfo?.installed) return false;
+    if (!installedInfo.nodeExec || !installedInfo.nodeExists) return false;
+    // 已安装 Node 存在且本身已是稳定入口时直接放行，避免登录 shell 与 cron/hook 命中不同稳定 Node 导致来回重启；
+    // 仅当已安装为版本化路径且当前存在稳定替代入口时才判定漂移。
+    if (
+      installedInfo.nodeIsVersioned &&
+      nodeInfo.isStable &&
+      !sameExecPath(installedInfo.nodeExec, stableExecPath, platform)
+    ) {
+      return false;
+    }
+    if (!installedInfo.appBin || !sameExecPath(installedInfo.appBin, appBin, platform)) return false;
+    return true;
+  };
   const checkDaemonLockHealth = () => {
     const pid = readDaemonLockPid(configDir, fsImpl);
     if (!pid || !isPidAlive(pid)) return { alive: false, pid: null };
@@ -1244,7 +1422,7 @@ export async function service(
           ...(isUninstall ? ["--uninstall"] : []),
         ];
         const scheduled = scheduleRestart({
-          execPath,
+          execPath: stableExecPath,
           commandParts,
           workerPid: deferred.workerPid,
           receiptPath: deferred.receiptPath,
@@ -1255,6 +1433,7 @@ export async function service(
           spawnFn,
           execFileSyncFn: exec,
           fsImpl,
+          homeDir,
         });
         if (!scheduled?.ok) {
           console.error(`无法把守护进程重启移出当前任务：${scheduled?.error || "未知错误"}。请在另一个终端执行 ah update。`);
@@ -1273,40 +1452,77 @@ export async function service(
     const agentsDir = path.join(homeDir, "Library", "LaunchAgents");
     const label = selectAutostartName({ role, node, configDir, homeDir, kind: "launchd", name });
     const plistPath = path.join(agentsDir, `${label}.plist`);
+    const serviceEnvPath = path.join(configDir, "service.env");
     const uid = String(getuid());
     if (shouldRemove) {
       runWith(exec, "launchctl", ["bootout", `gui/${uid}/${label}`], { ignore: true });
       removeFile(plistPath, fsImpl);
+      // 仅当同一 configDir 不再有其他 LaunchAgent plist 引用时才清理 service.env。
+      let stillReferenced = false;
+      try {
+        stillReferenced = fsImpl.readdirSync(agentsDir).some((entry) => {
+          const file = typeof entry === "string" ? entry : entry?.name;
+          if (!file || !file.endsWith(".plist")) return false;
+          try {
+            const text = fsImpl.readFileSync(path.join(agentsDir, file), "utf8");
+            return unitTextTargetsConfig(text, configDir);
+          } catch {
+            return false;
+          }
+        });
+      } catch {}
+      if (!stillReferenced) {
+        try { removeFile(serviceEnvPath, fsImpl); } catch {}
+      }
       console.log(`已卸载自启：${label}`);
       return 0;
     }
     if (isEnsure) {
       const savedEnv = parseServiceEnvFile(configDir, fsImpl);
       const fingerprintUnchanged = Boolean(savedEnv && savedEnv.AH_PROXY_FINGERPRINT === currentFingerprint);
-      let launchdActive = false;
-      try {
-        exec("launchctl", ["print", `gui/${uid}/${label}`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-        launchdActive = true;
-      } catch {
-        launchdActive = false;
-      }
+      const printRes = launchctlPrintOutput(exec, uid, label);
+      const launchdHealthy = printRes.ok && isLaunchdJobHealthy(parseLaunchctlPrint(printRes.stdout));
       const lockHealth = checkDaemonLockHealth();
-      if (fingerprintUnchanged && launchdActive) {
+      const installedInfo = inspectInstalledService({
+        configDir,
+        role,
+        node,
+        name,
+        homeDir,
+        platform: "darwin",
+        fsImpl,
+      });
+      if (fingerprintUnchanged && launchdHealthy && lockHealth.alive && isServiceConfigCurrent(installedInfo)) {
         console.log(`ok: ${label} active (launchd, config=${configDir})`);
         return 0;
       }
-      if (fingerprintUnchanged && lockHealth.alive) {
+      if (
+        fingerprintUnchanged &&
+        printRes.unavailable &&
+        savedEnv?.AH_SERVICE_MODE === "launchd" &&
+        lockHealth.alive &&
+        isServiceConfigCurrent(installedInfo)
+      ) {
+        console.log(`ok: ${label} alive (pid=${lockHealth.pid}, mode=launchd, domain-unavailable, config=${configDir})`);
+        return 0;
+      }
+      if (fingerprintUnchanged && savedEnv?.AH_SERVICE_MODE === "spawn" && lockHealth.alive) {
         console.log(`ok: daemon alive (pid=${lockHealth.pid}, mode=spawn, config=${configDir})`);
         return 0;
       }
       await stopStandaloneDaemonIfAlive({ configDir, fsImpl, isPidAlive, readProcessCmdline, killFn, sleep });
       try {
-        writeServiceEnvFile(configDir, {
-          ...collectServiceEnv(env, { includePath: true, home: homeDir }),
-          AH_PROXY_FINGERPRINT: currentFingerprint,
-          AH_SERVICE_MODE: "launchd",
-        }, fsImpl);
-        const plist = renderPlist({ label, appBin, configDir, role, logPath });
+        const plist = renderPlist({
+          label,
+          appBin,
+          configDir,
+          role,
+          logPath,
+          execPath: stableExecPath,
+          env,
+          homeDir,
+          fsImpl,
+        });
         fsImpl.mkdirSync(path.dirname(plistPath), { recursive: true });
         fsImpl.writeFileSync(plistPath, plist, { mode: 0o600 });
         try { fsImpl.chmodSync(plistPath, 0o600); } catch {}
@@ -1315,6 +1531,12 @@ export async function service(
         // 再 bootstrap 并用 print 验证装载，避免竞态下服务停在已卸载状态。
         await awaitLaunchdUnload(exec, uid, label, { sleep, now });
         await bootstrapAndVerify(exec, uid, label, plistPath, { sleep, now });
+        writeServiceEnvFile(configDir, {
+          ...collectServiceEnv(env, { includePath: true, pathValue: servicePath, home: homeDir }),
+          AH_PROXY_FINGERPRINT: currentFingerprint,
+          AH_SERVICE_MODE: "launchd",
+        }, fsImpl);
+        warnIfUnstableNode();
         console.log(`ok: ${label} active (launchd, config=${configDir})`);
         return 0;
       } catch (launchdErr) {
@@ -1324,13 +1546,15 @@ export async function service(
           env,
           homeDir,
           currentFingerprint,
-          execPath,
+          execPath: stableExecPath,
+          platform: "darwin",
           fsImpl,
           spawnFn,
           isPidAlive,
           sleep,
         });
         if (spawnRes.ok) {
+          warnIfUnstableNode();
           console.log(`ok: daemon alive (pid=${spawnRes.pid}, mode=spawn, config=${configDir})`);
           return 0;
         }
@@ -1338,7 +1562,17 @@ export async function service(
         return 1;
       }
     }
-    const plist = renderPlist({ label, appBin, configDir, role, logPath });
+    const plist = renderPlist({
+      label,
+      appBin,
+      configDir,
+      role,
+      logPath,
+      execPath: stableExecPath,
+      env,
+      homeDir,
+      fsImpl,
+    });
     fsImpl.mkdirSync(path.dirname(plistPath), { recursive: true });
     fsImpl.writeFileSync(plistPath, plist, { mode: 0o600 });
     try { fsImpl.chmodSync(plistPath, 0o600); } catch {}
@@ -1348,6 +1582,12 @@ export async function service(
     // 先等 print 报错确认完全卸载（默认 30 秒上限），再 bootstrap 并用 print 验证装载。
     await awaitLaunchdUnload(exec, uid, label, { sleep, now });
     await bootstrapAndVerify(exec, uid, label, plistPath, { sleep, now });
+    writeServiceEnvFile(configDir, {
+      ...collectServiceEnv(env, { includePath: true, pathValue: servicePath, home: homeDir }),
+      AH_PROXY_FINGERPRINT: currentFingerprint,
+      AH_SERVICE_MODE: "launchd",
+    }, fsImpl);
+    warnIfUnstableNode();
     console.log(`自启已安装并启动：${label}（role: ${role}）`);
     console.log(`  plist：${plistPath}`);
     console.log(`  日志：${logPath}`);
@@ -1433,9 +1673,10 @@ export async function service(
     }
 
     const installUserUnit = async ({ quietError = false } = {}) => {
+      const hadUnitBefore = fsImpl.existsSync(unitPath);
       try {
         const envObj = {
-          ...collectServiceEnv(env, { includePath: true }),
+          ...collectServiceEnv(env, { includePath: true, pathValue: servicePath }),
           AH_PROXY_FINGERPRINT: currentFingerprint,
           AH_SERVICE_MODE: "user",
         };
@@ -1446,7 +1687,10 @@ export async function service(
           appBin,
           configDir,
           isSystem: false,
-          nodeExec: execPath,
+          nodeExec: stableExecPath,
+          env,
+          homeDir,
+          fsImpl,
           envFile: serviceEnvPath,
         });
         fsImpl.mkdirSync(userUnitDir, { recursive: true });
@@ -1465,9 +1709,14 @@ export async function service(
           if (!quietError) console.error(`✗ ${msg}`);
           return { code: 1, error: msg };
         }
+        warnIfUnstableNode();
         console.log(`ok: ${unit} active (user, config=${configDir})`);
         return { code: 0, error: "" };
       } catch (e) {
+        // 无 systemd 环境首次探测失败时清理刚写入的 unit 文件，避免后续误判为已安装 systemd 服务。
+        if (!hadUnitBefore) {
+          try { removeFile(unitPath, fsImpl); } catch {}
+        }
         const msg = `安装 systemd 用户服务 ${unit} 失败：${e?.message || e}`;
         if (!quietError) console.error(`✗ ${msg}`);
         return { code: 1, error: msg };
@@ -1480,10 +1729,11 @@ export async function service(
         if (!quietError) console.error(`✗ ${msg}`);
         return { code: 1, error: msg };
       }
+      const hadSysUnitBefore = fsImpl.existsSync(sysUnitPath);
       const info = userInfoFn();
       const curUser = info?.username || "";
       const envObj = {
-        ...collectServiceEnv(env, { includePath: true, home: homeDir }),
+        ...collectServiceEnv(env, { includePath: true, pathValue: servicePath, home: homeDir }),
         AH_PROXY_FINGERPRINT: currentFingerprint,
         AH_SERVICE_MODE: "system",
       };
@@ -1497,7 +1747,10 @@ export async function service(
           isSystem: true,
           user: curUser,
           home: homeDir,
-          nodeExec: execPath,
+          nodeExec: stableExecPath,
+          env,
+          homeDir,
+          fsImpl,
           envFile: serviceEnvPath,
         });
         if (isRoot) {
@@ -1536,33 +1789,71 @@ export async function service(
           if (!quietError) console.error(`✗ ${msg}`);
           return { code: 1, error: msg };
         }
+        warnIfUnstableNode();
         console.log(`ok: ${unit} active (system, config=${configDir})`);
         return { code: 0, error: "" };
       } catch (e) {
+        if (isRoot && !hadSysUnitBefore) {
+          try { removeFile(sysUnitPath, fsImpl); } catch {}
+        }
         const msg = `安装 systemd 系统服务 ${unit} 失败：${e?.message || e}`;
         if (!quietError) console.error(`✗ ${msg}`);
         return { code: 1, error: msg };
       }
     };
 
-    // --ensure 独立分支：先做健康与代理指纹校验，不健康或指纹变化时按 system -> user -> spawn 顺序收敛。
+    // --ensure 独立分支：先做健康、代理指纹与配置一致性校验，不满足四合一时按 system -> user -> spawn 顺序收敛。
     if (isEnsure) {
       const savedEnv = parseServiceEnvFile(configDir, fsImpl);
       const fingerprintUnchanged = Boolean(savedEnv && savedEnv.AH_PROXY_FINGERPRINT === currentFingerprint);
-      const sysActive = scope !== "user" ? isSystemdUnitActiveNow(unit, false, exec) : false;
-      const userActive = scope !== "system" ? isSystemdUnitActiveNow(unit, true, exec) : false;
-      const lockHealth = scope === "auto" ? checkDaemonLockHealth() : { alive: false, pid: null };
+      const sysState = scope !== "user" ? probeSystemdUnitState(unit, false, exec) : "inactive";
+      const userState = scope !== "system" ? probeSystemdUnitState(unit, true, exec) : "inactive";
+      const sysActive = sysState === "active";
+      const userActive = userState === "active";
+      const lockHealth = checkDaemonLockHealth();
+      const inspectScope = sysActive
+        ? "system"
+        : userActive
+          ? "user"
+          : scope !== "auto"
+            ? scope
+            : savedEnv?.AH_SERVICE_MODE === "system" || savedEnv?.AH_SERVICE_MODE === "user"
+              ? savedEnv.AH_SERVICE_MODE
+              : "auto";
+      const installedInfo = inspectInstalledService({
+        configDir,
+        role,
+        node,
+        name,
+        homeDir,
+        platform: "linux",
+        fsImpl,
+        systemUnitDir,
+        scope: inspectScope,
+      });
+      const configOk = isServiceConfigCurrent(installedInfo);
 
       if (fingerprintUnchanged) {
-        if (sysActive) {
+        if (sysActive && configOk) {
           console.log(`ok: ${unit} active (system, config=${configDir})`);
           return 0;
         }
-        if (userActive) {
+        if (userActive && configOk) {
           console.log(`ok: ${unit} active (user, config=${configDir})`);
           return 0;
         }
-        if (lockHealth.alive) {
+        // cron/hook 无 D-Bus 会话导致 systemctl 不可达时，若守护进程锁存活且已装 unit 配置无漂移，绝不误杀健康服务。
+        if (lockHealth.alive && configOk) {
+          if (savedEnv?.AH_SERVICE_MODE === "user" && userState === "unavailable") {
+            console.log(`ok: ${unit} alive (pid=${lockHealth.pid}, mode=user, bus-unavailable, config=${configDir})`);
+            return 0;
+          }
+          if (savedEnv?.AH_SERVICE_MODE === "system" && sysState === "unavailable") {
+            console.log(`ok: ${unit} alive (pid=${lockHealth.pid}, mode=system, bus-unavailable, config=${configDir})`);
+            return 0;
+          }
+        }
+        if (scope === "auto" && savedEnv?.AH_SERVICE_MODE === "spawn" && lockHealth.alive) {
           console.log(`ok: daemon alive (pid=${lockHealth.pid}, mode=spawn, config=${configDir})`);
           return 0;
         }
@@ -1603,13 +1894,15 @@ export async function service(
           env,
           homeDir,
           currentFingerprint,
-          execPath,
+          execPath: stableExecPath,
+          platform: "linux",
           fsImpl,
           spawnFn,
           isPidAlive,
           sleep,
         });
         if (spawnRes.ok) {
+          warnIfUnstableNode();
           console.log(`ok: daemon alive (pid=${spawnRes.pid}, mode=spawn, config=${configDir})`);
           return 0;
         }
@@ -1661,14 +1954,15 @@ export async function service(
     try {
       fsImpl.mkdirSync(configDir, { recursive: true });
       const outFd = fsImpl.openSync(logPath, "a");
-      const extraEnv = collectServiceEnv(env);
-      const child = spawnFn(execPath, [appBin, "daemon", "--config", configDir, "--role", role], {
+      const extraEnv = collectServiceEnv(env, { includePath: true, pathValue: servicePath });
+      const child = spawnFn(stableExecPath, [appBin, "daemon", "--config", configDir, "--role", role], {
         detached: true,
         stdio: ["ignore", outFd, outFd],
         cwd: configDir,
         env: { ...env, ...extraEnv },
       });
       child.unref();
+      warnIfUnstableNode();
       console.log(`· 当前环境未提供可用 systemd，已后台拉起守护进程（PID: ${child.pid}，日志：${logPath}）`);
       return 0;
     } catch (e) {
@@ -1689,24 +1983,33 @@ export async function service(
       fsImpl,
       env,
       homeDir,
-      execPath: _deps.execPath ? execPath : "",
+      execPath: stableExecPath,
+      currentFingerprint,
       sleep,
     };
     if (isEnsure) {
       const savedEnv = parseServiceEnvFile(configDir, fsImpl);
       const fingerprintUnchanged = Boolean(savedEnv && savedEnv.AH_PROXY_FINGERPRINT === currentFingerprint);
       const lockHealth = checkDaemonLockHealth();
-      if (fingerprintUnchanged && lockHealth.alive) {
+      const installedInfo = inspectInstalledService({
+        configDir,
+        role,
+        node,
+        name,
+        homeDir,
+        platform: "win32",
+        fsImpl,
+      });
+      if (fingerprintUnchanged && lockHealth.alive && isServiceConfigCurrent(installedInfo)) {
         console.log(`ok: daemon alive (pid=${lockHealth.pid}, mode=${savedEnv?.AH_SERVICE_MODE || "win32"}, config=${configDir})`);
+        return 0;
+      }
+      if (fingerprintUnchanged && savedEnv?.AH_SERVICE_MODE === "spawn" && lockHealth.alive) {
+        console.log(`ok: daemon alive (pid=${lockHealth.pid}, mode=spawn, config=${configDir})`);
         return 0;
       }
       await stopStandaloneDaemonIfAlive({ configDir, fsImpl, isPidAlive, readProcessCmdline, killFn, sleep });
       try {
-        writeServiceEnvFile(configDir, {
-          ...collectServiceEnv(env, { includePath: true, home: homeDir }),
-          AH_PROXY_FINGERPRINT: currentFingerprint,
-          AH_SERVICE_MODE: "win32",
-        }, fsImpl);
         const code = await registerWindowsService({ ...winOpts, remove: false });
         if (code === 0) return 0;
       } catch (winErr) {
@@ -1716,13 +2019,15 @@ export async function service(
           env,
           homeDir,
           currentFingerprint,
-          execPath,
+          execPath: stableExecPath,
+          platform: "win32",
           fsImpl,
           spawnFn,
           isPidAlive,
           sleep,
         });
         if (spawnRes.ok) {
+          warnIfUnstableNode();
           console.log(`ok: daemon alive (pid=${spawnRes.pid}, mode=spawn, config=${configDir})`);
           return 0;
         }
@@ -1734,6 +2039,6 @@ export async function service(
   }
 
   console.log(`暂不支持在 ${platform} 上自动注册自启；请用任务计划程序手动安排：`);
-  console.log(`  ${execPath} ${appBin} daemon --config ${configDir} --role ${role}`);
+  console.log(`  ${stableExecPath} ${appBin} daemon --config ${configDir} --role ${role}`);
   return 1;
 }
