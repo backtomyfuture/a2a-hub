@@ -67,6 +67,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     const localCfg = isLocalWorker ? localWorkerMap.get(a.worker_key) : null;
     const localSpec = localCfg ? findCliSpec(localCfg.platform || localCfg.key) : null;
     const thinkingView = resolveAgentThinkingView(a, localSpec);
+    const commandError = String(a.metadata?.command_error || "").trim();
     return {
       ...a,
       active_task_id: activeTaskByAgent.get(a.id) ?? null,
@@ -74,6 +75,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       thinking_supported: thinkingView.thinking_supported,
       device_name: dev?.name || "",
       is_local_worker: isLocalWorker,
+      ...(commandError ? { command_error: commandError } : {}),
       ...(a.kind !== "device-worker"
         ? { oauth_grants: grantsByAgentId.get(a.id) || [] }
         : {}),
@@ -269,6 +271,8 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
   const list = store.listAgents().map((a) => {
     const dev = a.device_id ? devMap.get(a.device_id) : null;
     const online = broker.isAgentOnline(a, devMap, now);
+    const rawCommandError = String(a.metadata?.command_error || "").trim().slice(0, 240);
+    const publicCommandError = rawCommandError ? "本地启动命令配置异常，请机主在所属电脑运行 ah doctor 检查修复" : "";
     const queue_depth = Number(queueMap.get(a.id) || 0);
     const activeTaskId = activeTaskByAgent.get(a.id) ?? null;
     const thinkingView = resolveAgentThinkingView(a);
@@ -297,6 +301,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       transport: a.transport,
       enabled: a.enabled,
       online,
+      ...(publicCommandError ? { command_error: publicCommandError } : {}),
       queue_depth,
       active_task_id: activeTaskId,
       last_seen_at: a.last_seen_at,
@@ -309,6 +314,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
         thinking_supported: thinkingView.thinking_supported,
         device_name: dev?.name || "",
         online,
+        ...(rawCommandError ? { command_error: rawCommandError } : {}),
         queue_depth,
       };
     }

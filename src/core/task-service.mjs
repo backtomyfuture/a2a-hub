@@ -282,6 +282,16 @@ export class TaskService {
         if (!agent.enabled) {
           throw makeHttpError(`目标 Agent 已暂停: ${agent.name || targetId}`, 409, "agent_paused");
         }
+        const cmdError = String(agent.metadata?.command_error || "").trim().slice(0, 240);
+        if (cmdError) {
+          const isOwner = actor ? actor.kind === "owner" : String(fromNode) === "owner";
+          const detail = isOwner ? cmdError : "本地启动命令配置异常，请联系机主在所属电脑运行 ah doctor 检查修复";
+          throw makeHttpError(
+            `目标 Agent 配置异常，无法执行任务（${agent.name || targetId}）：${detail}`,
+            400,
+            "agent_command_invalid"
+          );
+        }
         if (agent.device_id) {
           const dev = this.store.getDevice(agent.device_id);
           if (dev && !dev.enabled) {

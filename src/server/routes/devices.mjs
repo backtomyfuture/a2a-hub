@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   KNOWN_CLIS,
+  buildValidatedWorkerSyncEntry,
   detectConfiguredModels,
   detectDefaultModel,
   discoverLocalWorkers,
@@ -193,17 +194,18 @@ export async function handleDeviceRoutes(ctx) {
     if (hubDeviceId && devId === hubDeviceId) {
       const discovered = discoverLocalWorkers();
       const existing = loadWorkersJson(configDir);
-      const merged = mergeDiscoveredWorkers(existing, discovered, { force: Boolean(body.force) });
-      if (merged.added.length || merged.updated.length || !fs.existsSync(path.join(configDir, "workers.json"))) {
+      const merged = mergeDiscoveredWorkers(existing, discovered, { force: Boolean(body.force), repairBroken: true });
+      if (merged.added.length || merged.updated.length || merged.repaired.length || !fs.existsSync(path.join(configDir, "workers.json"))) {
         saveWorkersJson(configDir, merged.workers);
       }
-      const synced = store.syncDeviceWorkers(devId, merged.workers.map((w) => enrichWorkerSyncEntry(w)), {});
+      const synced = store.syncDeviceWorkers(devId, merged.workers.map((w) => buildValidatedWorkerSyncEntry(w)), {});
       return sendJson(res, 200, {
         ok: true,
         local: true,
         discovered_count: discovered.length,
         added: merged.added.map((w) => w.key),
         updated: merged.updated.map((w) => w.key),
+        repaired: merged.repaired.map((w) => w.key),
         total: merged.workers.length,
         ...synced,
       });
@@ -269,7 +271,7 @@ export async function handleDeviceRoutes(ctx) {
       cur.thinking_levels = [...spec.thinking.levels];
     }
     saveWorkersJson(configDir, workers);
-    store.syncDeviceWorkers(devId, workers.map((w) => enrichWorkerSyncEntry(w)), {});
+    store.syncDeviceWorkers(devId, workers.map((w) => buildValidatedWorkerSyncEntry(w)), {});
     return sendJson(res, 200, {
       ok: true,
       worker_key: workerKey,
@@ -348,7 +350,7 @@ export async function handleDeviceRoutes(ctx) {
       if (idx >= 0) workers[idx] = { ...workers[idx], ...workerObj };
       else workers.push(workerObj);
       saveWorkersJson(configDir, workers);
-      const synced = store.syncDeviceWorkers(devId, workers.map((w) => enrichWorkerSyncEntry(w)), {});
+      const synced = store.syncDeviceWorkers(devId, workers.map((w) => buildValidatedWorkerSyncEntry(w)), {});
       return sendJson(res, 201, {
         ok: true,
         local: true,
@@ -388,8 +390,20 @@ export async function handleDeviceRoutes(ctx) {
     }
     const body = await readJsonBody(req);
     const isLocalHubDevice = Boolean(hubDeviceId && devId === hubDeviceId && fs.existsSync(path.join(configDir, "workers.json")));
+    const incomingByKey = new Map(
+      (Array.isArray(body.workers) ? body.workers : [])
+        .filter((w) => w && w.key)
+        .map((w) => [String(w.key), w])
+    );
     const workers = isLocalHubDevice
-      ? loadWorkersJson(configDir).map((w) => enrichWorkerSyncEntry(w))
+      ? loadWorkersJson(configDir).map((w) => {
+          const incoming = incomingByKey.get(String(w.key));
+          const incomingErr = incoming?.metadata?.command_error;
+          return enrichWorkerSyncEntry(
+            w,
+            incomingErr !== undefined ? { commandError: incomingErr } : {}
+          );
+        })
       : Array.isArray(body.workers)
         ? body.workers
         : [];

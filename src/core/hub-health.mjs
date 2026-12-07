@@ -167,11 +167,25 @@ export function buildHubBrief({ store, broker, schedules = null, hubUrlResolver 
       link: base ? `${base}/` : "",
     });
   }
+  const brokenAgents = enabledAgents.filter((a) => String(a.metadata?.command_error || "").trim());
+  for (const a of brokenAgents.slice(0, 5)) {
+    attentionItems.push({
+      kind: "agent.command_error",
+      agent_id: a.id,
+      device_id: a.device_id || "",
+      title: a.name || a.id,
+      detail: String(a.metadata?.command_error || "").trim(),
+      link: base ? `${base}/` : "",
+    });
+  }
 
   const issueParts = [];
   if (pendingApprovalCount) issueParts.push(`待审批 ${pendingApprovalCount}`);
   if (pendingQuestionCount) issueParts.push(`待回复 ${pendingQuestionCount}`);
   if (abnormalSchedules.length) issueParts.push(`异常定时 ${abnormalSchedules.length}`);
+  if (brokenAgents.length) {
+    issueParts.push(`配置异常助手 ${brokenAgents.length}（${brokenAgents.slice(0, 3).map((a) => a.name || a.id).join("、")}）`);
+  }
   if (offlineDevices.length) {
     issueParts.push(`离线设备 ${offlineDevices.length}（${offlineDevices.slice(0, 3).map((d) => d.name || d.id).join("、")}）`);
   }

@@ -58,7 +58,8 @@ function renderLiveTaskBanner(live) {
 
 export function renderAgentCard(agent, tasks = [], options = {}) {
   const compactInDevice = Boolean(options?.compactInDevice);
-  const statusText = !agent.enabled ? "已暂停" : agent.online ? "在线" : "离线";
+  const commandError = String(agent.command_error || agent.metadata?.command_error || "").trim();
+  const statusText = !agent.enabled ? "已暂停" : commandError ? "配置异常" : agent.online ? "在线" : "离线";
   const roleBadge = agent.role === "leader"
     ? `<span class="pill pill-primary">总管 Agent</span>`
     : `<span class="pill">执行 Agent</span>`;
@@ -66,7 +67,7 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
   const subId = compactInDevice ? (agent.worker_key || agent.id) : agent.id;
   const needsApproval = Boolean(agent.approval_policy && agent.approval_policy !== "never");
   const footMeta = compactInDevice ? (needsApproval ? "执行前需确认" : "") : agentSourceLabel(agent);
-  const footTitle = [statusText, footMeta, formatRelativeTime(agent.last_seen_at)].filter(Boolean).join(" · ");
+  const footTitle = [statusText, commandError, footMeta, formatRelativeTime(agent.last_seen_at)].filter(Boolean).join(" · ");
 
   const summary = agent.summary || "还没写擅长什么 — 点这里补充说明";
   const tags = [
@@ -95,6 +96,8 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
 
       <div class="agent-summary">${escapeHtml(summary)}</div>
 
+      ${commandError ? `<div class="agent-running is-warn truncate" title="${escapeHtml(commandError)}"><span class="status-dot is-warn"></span>${escapeHtml(commandError)}</div>` : ""}
+
       <div class="chip-row">
         ${displayModel ? `<span class="chip chip-model">${escapeHtml(displayModel)}</span>` : ""}
         ${agent.default_thinking ? `<span class="chip chip-thinking" title="默认思考等级">${escapeHtml(agent.default_thinking)}</span>` : ""}
@@ -114,7 +117,7 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
           class="btn btn-sm btn-secondary"
           type="button"
           data-quick-dispatch="${escapeHtml(agent.id)}"
-          ${agent.enabled ? "" : "disabled"}
+          ${agent.enabled && !commandError ? "" : "disabled"}
         >
           ${uiIcon("send", 12)} 派任务
         </button>

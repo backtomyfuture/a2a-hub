@@ -14,9 +14,11 @@ import {
   loadConfigJson,
   loadWorkersJson,
   resolveClientToken,
+  sanitizeCommandError,
   sanitizeSlug,
   taskHeartbeatIntervalMs,
   taskLivenessLeaseSec,
+  validateWorkerCommand,
 } from "../core/config.mjs";
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { extractLastAuthRequest, isTaskApproved } from "../core/server-secret.mjs";
@@ -47,6 +49,7 @@ export class DeviceDaemon {
     client = null,
     maxConcurrent = undefined,
     runner = runDetachedCommand,
+    validateWorker = undefined,
     pollTimeoutSec = 35,
     heartbeatIntervalMs = undefined,
     maintenanceIntervalMs = 3600 * 1000,
@@ -62,6 +65,10 @@ export class DeviceDaemon {
     // 未显式传参时优先以本机 config.json 为唯一权威，缺失则回落默认 4
     this.maxConcurrent = Math.max(Number(maxConcurrent ?? cfg.maxConcurrent ?? 4) || 4, 1);
     this.runner = runner;
+    // 默认对真实运行器启用本地命令可执行性校验；单测注入 mock runner 时可通过 validateWorker 显式开启。
+    this.validateWorker = validateWorker !== undefined
+      ? validateWorker
+      : (runner === runDetachedCommand ? validateWorkerCommand : null);
     this.pollTimeoutSec = pollTimeoutSec;
     this.heartbeatIntervalMs = heartbeatIntervalMs !== undefined
       ? Math.max(Number(heartbeatIntervalMs) || 0, 20)
@@ -73,6 +80,7 @@ export class DeviceDaemon {
     this.sessionStore = new SessionStore(configDir);
     this.workers = [];
     this._workersMtime = -1;
+    this._warnedCommandErrors = new Map(); // workerKey -> lastReason
     this._activeTasks = new Map(); // taskId -> Promise
     this._contextTail = new Map(); // `${context_id}::${worker_key}` -> Promise
     this._running = false;
@@ -140,7 +148,22 @@ export class DeviceDaemon {
     this._loadWorkersIfChanged();
     const payload = this.workers
       .filter((w) => w && w.key)
-      .map((w) => enrichWorkerSyncEntry(w));
+      .map((w) => {
+        let commandError = "";
+        if (w.enabled !== false && typeof this.validateWorker === "function") {
+          const check = this.validateWorker(w);
+          if (check && check.ok === false && check.blocking !== false) {
+            commandError = sanitizeCommandError(check.reason || "本地命令不可执行");
+            if (this._warnedCommandErrors.get(w.key) !== commandError) {
+              this._warnedCommandErrors.set(w.key, commandError);
+              this.logger.warn?.(`[device-daemon] Worker ${w.key} 不可执行: ${commandError}`);
+            }
+          } else {
+            this._warnedCommandErrors.delete(w.key);
+          }
+        }
+        return enrichWorkerSyncEntry(w, { commandError });
+      });
 
     const res = await this.client.syncDevice(
       this.deviceId,
@@ -415,8 +438,25 @@ export class DeviceDaemon {
     return started;
   }
 
+  // 轮询期低成本复检曾报错的 Worker，确保外部装好 CLI 或修好 PATH 后无需改 workers.json 即可自动清除异常；
+  // 正常 Worker 仅在启动或 workers.json mtime 变化时校验，避免每轮高频扫盘。
+  _hasCommandErrorChanged() {
+    if (typeof this.validateWorker !== "function") return false;
+    for (const w of this.workers) {
+      if (!w || !w.key || w.enabled === false) continue;
+      if (!this._warnedCommandErrors.has(w.key)) continue;
+      const check = this.validateWorker(w);
+      const isBlocking = Boolean(check && check.ok === false && check.blocking !== false);
+      const nextErr = isBlocking ? sanitizeCommandError(check.reason || "本地命令不可执行") : "";
+      if (nextErr !== (this._warnedCommandErrors.get(w.key) || "")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async runOnce() {
-    if (this._loadWorkersIfChanged()) {
+    if (this._loadWorkersIfChanged() || (this._warnedCommandErrors.size > 0 && this._hasCommandErrorChanged())) {
       await this.syncNow();
     }
     const pollRes = await this.client.pollDevice(this.deviceId, {

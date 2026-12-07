@@ -397,8 +397,9 @@ async function main() {
     if (sub === "list") {
       const r = await client.listAgents();
       for (const a of r.agents || []) {
-        const status = !a.enabled ? "PAUSED" : a.online ? "ONLINE" : "OFFLINE";
-        console.log(`${a.id.padEnd(28)} ${status.padEnd(8)} ${a.role.padEnd(7)} ${a.name} — ${a.summary}`);
+        const status = !a.enabled ? "PAUSED" : a.command_error ? "ERROR" : a.online ? "ONLINE" : "OFFLINE";
+        const errSuffix = a.command_error ? `  [异常: ${a.command_error}]` : "";
+        console.log(`${a.id.padEnd(28)} ${status.padEnd(8)} ${a.role.padEnd(7)} ${a.name} — ${a.summary}${errSuffix}`);
       }
       return 0;
     }
@@ -444,7 +445,7 @@ async function main() {
         );
       }
       const force = Boolean(flags.force);
-      const merged = mergeDiscoveredWorkers(workers, discovered, { force });
+      const merged = mergeDiscoveredWorkers(workers, discovered, { force, repairBroken: true });
       let modelsUpdated = false;
       if (probeModels && probedMap.size > 0) {
         for (const w of merged.workers) {
@@ -458,7 +459,7 @@ async function main() {
           }
         }
       }
-      if (merged.added.length || merged.updated.length || modelsUpdated || !fs.existsSync(path.join(configDir, "workers.json"))) {
+      if (merged.added.length || merged.updated.length || merged.repaired.length || modelsUpdated || !fs.existsSync(path.join(configDir, "workers.json"))) {
         saveWorkersJson(configDir, merged.workers);
       }
       if (!discovered.length) {
@@ -467,11 +468,13 @@ async function main() {
       }
       const addedKeys = merged.added.map((w) => w.key).join(", ");
       const updatedKeys = merged.updated.map((w) => w.key).join(", ");
+      const repairedKeys = merged.repaired.map((w) => w.key).join(", ");
       console.log(`✓ 本机共探测到 ${discovered.length} 个 CLI Agent: ${discovered.map((w) => w.key).join(", ")}`);
       if (merged.added.length) console.log(`  新增写入 (${merged.added.length}): ${addedKeys}`);
+      if (merged.repaired.length) console.log(`  自动修复不可执行命令 (${merged.repaired.length}): ${repairedKeys}`);
       if (merged.updated.length) console.log(`  强制覆盖 (${merged.updated.length}): ${updatedKeys}`);
       if (modelsUpdated) console.log(`  模型列表已探测更新: ${[...probedMap.keys()].join(", ")}`);
-      if (!merged.added.length && !merged.updated.length && !modelsUpdated) {
+      if (!merged.added.length && !merged.updated.length && !merged.repaired.length && !modelsUpdated) {
         console.log("  全部均已在 workers.json 中配置，未重复写入。");
       } else {
         console.log("  守护进程将在下次轮询自动同步到 Hub。");
