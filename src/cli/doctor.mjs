@@ -2,6 +2,7 @@
 // 检查配置完整性、密钥文件权限、SQLite 数据库与 Hub 连通性，绝不修改任何状态。
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   BROWSER_USER_AGENT,
@@ -14,6 +15,7 @@ import {
   resolveSpecBinary,
   whichBinary,
 } from "../core/config.mjs";
+import { inspectInstalledService, resolveStableNodeExec, sameExecPath } from "../core/node-runtime.mjs";
 import { splitCommandLine } from "../core/proc.mjs";
 import { readServerSecret } from "../core/server-secret.mjs";
 import { readDaemonLockState } from "../core/daemon-lock.mjs";
@@ -28,7 +30,17 @@ function isMode0600(filePath) {
   }
 }
 
-export async function runDoctor({ configDir, fetchFn = globalThis.fetch, whichFn = whichBinary, io = console } = {}) {
+export async function runDoctor({
+  configDir,
+  fetchFn = globalThis.fetch,
+  whichFn = whichBinary,
+  io = console,
+  env = process.env,
+  homeDir = os.homedir(),
+  platform = process.platform,
+  fsImpl = fs,
+  systemUnitDir = "/etc/systemd/system",
+} = {}) {
   const checks = [];
   const push = (level, msg) => checks.push({ level, msg });
 
@@ -103,6 +115,39 @@ export async function runDoctor({ configDir, fetchFn = globalThis.fetch, whichFn
     push("WARN", `检测到陈旧锁文件 daemon.lock (pid=${lockState.pid ?? "?"})，本机守护进程未运行；请运行 ah service --ensure 恢复`);
   } else {
     push("INFO", "本地守护进程当前未运行（如需后台常驻，请运行 ah service 或 ah daemon）");
+  }
+
+  // 仅当本配置目录实际安装过自启服务时巡检其 Node 入口，避免未安装自启的用户被刷屏干扰。
+  const svcInfo = inspectInstalledService({ configDir, homeDir, platform, fsImpl, systemUnitDir });
+  if (svcInfo.installed) {
+    if (!svcInfo.nodeExec || !svcInfo.nodeExists) {
+      push(
+        "WARN",
+        `自启服务（${svcInfo.kind}）指向的 Node 二进制已不存在: ${svcInfo.nodeExec || "(未解析)"}；请运行 ah service --config ${configDir} 刷新`
+      );
+    } else if (svcInfo.nodeIsVersioned) {
+      const resolved = resolveStableNodeExec({
+        execPath: svcInfo.nodeExec,
+        env,
+        homeDir,
+        platform,
+        fsImpl,
+      });
+      if (resolved.isStable && !sameExecPath(resolved.execPath, svcInfo.nodeExec, platform)) {
+        push(
+          "WARN",
+          `自启服务（${svcInfo.kind}）仍使用易失的版本化 Node 路径: ${svcInfo.nodeExec}；升级 Node 后可能无法拉起，建议运行 ah service --config ${configDir} 刷新为稳定路径（${resolved.execPath}）`
+        );
+      } else {
+        // 如纯 nvm 环境无稳定入口，刷新后仍为原路径，降级为 INFO 避免产生无法消除的常驻告警。
+        push(
+          "INFO",
+          `自启服务（${svcInfo.kind}）使用版本管理器 Node 路径: ${svcInfo.nodeExec}（当前未找到稳定软链入口）；切换或清理该 Node 版本后请重新运行 ah service --config ${configDir}`
+        );
+      }
+    } else {
+      push("OK", `自启服务（${svcInfo.kind}）Node 路径稳定: ${svcInfo.nodeExec}`);
+    }
   }
 
   const rt = readJsonIfExists(path.join(configDir, "hub_runtime.json"), null);

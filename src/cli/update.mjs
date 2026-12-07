@@ -7,6 +7,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { BROWSER_USER_AGENT } from "../core/config.mjs";
 import { isDaemonRunning, readDaemonLockState } from "../core/daemon-lock.mjs";
+import { inspectInstalledService, resolveStableNodeExec, sameExecPath } from "../core/node-runtime.mjs";
 import { RESTART_DEFERRED_EXIT } from "./self-restart.mjs";
 import { resolveSkillsForHost } from "./setup.mjs";
 
@@ -132,14 +133,22 @@ function daemonHint(configDir) {
 export function runFreshService(
   appDir,
   configDir = "",
-  { execPath = process.execPath, spawnSyncFn = spawnSync, env = process.env } = {}
+  {
+    execPath = process.execPath,
+    spawnSyncFn = spawnSync,
+    env = process.env,
+    fsImpl = fs,
+    homeDir = os.homedir(),
+    platform = process.platform,
+  } = {}
 ) {
   const appBin = path.join(appDir, "bin", "ah.mjs");
   const args = [appBin, "service", ...(configDir ? ["--config", configDir] : [])];
   const childEnv = { ...env };
   delete childEnv.__AH_UPDATE_POST_PULL;
   delete childEnv.__AH_UPDATE_FROM;
-  const res = spawnSyncFn(execPath, args, {
+  const stableExec = resolveStableNodeExec({ execPath, env, homeDir, platform, fsImpl }).execPath || execPath;
+  const res = spawnSyncFn(stableExec, args, {
     stdio: "inherit",
     windowsHide: true,
     env: childEnv,
@@ -332,9 +341,15 @@ export async function update(
   const remotePkgUrl = _deps.remotePkgUrl ?? DEFAULT_REMOTE_PKG_URL;
   const isDaemonRunningFn = _deps.isDaemonRunningFn ?? isDaemonRunning;
   const hasInstalledServiceFn = _deps.hasInstalledServiceFn ?? hasInstalledService;
+  const platform = _deps.platform ?? process.platform;
+  const homeDir = _deps.homeDir ?? os.homedir();
+  const systemUnitDir = _deps.systemUnitDir ?? "/etc/systemd/system";
+  const inspectInstalledServiceFn =
+    _deps.inspectInstalledServiceFn ??
+    ((cfg) => inspectInstalledService({ configDir: cfg, platform, homeDir, fsImpl, systemUnitDir }));
   const runServiceFn =
     _deps.runServiceFn ??
-    ((dir, cfg) => runFreshService(dir, cfg, { execPath, spawnSyncFn, env }));
+    ((dir, cfg) => runFreshService(dir, cfg, { execPath, spawnSyncFn, env, fsImpl, homeDir, platform }));
 
   // 由源码更新后拉起的第二阶段子进程：跳过下载/拉取，直接从磁盘全新加载的模块执行收尾与 ah service。
   if (postPull || env.__AH_UPDATE_POST_PULL === "1") {
@@ -453,16 +468,35 @@ export async function update(
 
   if (behind === 0) {
     const running = Boolean(configDir && isDaemonRunningFn(configDir));
-    const installed = Boolean(configDir && !running && hasInstalledServiceFn(configDir));
-    if (installed) {
-      console.log(`已是最新（v${before}，分支 ${branch}）。检测到已配置自启服务但当前未运行，正在刷新并拉起守护进程…`);
+    const svcInfo = configDir ? inspectInstalledServiceFn(configDir) : { installed: false };
+    const hasCustomInstalledFn = _deps.hasInstalledServiceFn && _deps.hasInstalledServiceFn !== hasInstalledService;
+    const isInstalled = hasCustomInstalledFn
+      ? Boolean(configDir && hasInstalledServiceFn(configDir))
+      : Boolean(svcInfo?.installed) || Boolean(configDir && platform === "linux" && fsImpl.existsSync(path.join(configDir, "service.env")));
+    const stableNode = resolveStableNodeExec({ execPath, env, homeDir, platform, fsImpl });
+    const serviceDrifted = Boolean(
+      configDir &&
+        running &&
+        isInstalled &&
+        svcInfo?.installed &&
+        svcInfo?.nodeExec &&
+        (!svcInfo.nodeExists ||
+          (svcInfo.nodeIsVersioned && stableNode.isStable && !sameExecPath(svcInfo.nodeExec, stableNode.execPath, platform)))
+    );
+    const needRecover = Boolean(configDir && !running && isInstalled);
+    if (needRecover || serviceDrifted) {
+      console.log(
+        serviceDrifted
+          ? `已是最新（v${before}，分支 ${branch}）。检测到自启服务 Node 路径配置漂移（${svcInfo.nodeExists ? svcInfo.nodeExec : `缺失: ${svcInfo.nodeExec}`}），正在刷新自启配置…`
+          : `已是最新（v${before}，分支 ${branch}）。检测到已配置自启服务但当前未运行，正在刷新并拉起守护进程…`
+      );
       const rc = await runServiceFn(appDir, configDir);
       if (rc === RESTART_DEFERRED_EXIT) {
         console.log("已是最新。守护进程重启改到当前任务回执之后，避免把自己杀掉。");
         return 0;
       }
       if (rc === 0) {
-        console.log("守护进程已拉起，当前版本生效。");
+        console.log(serviceDrifted ? "自启配置已刷新，守护进程运行正常。" : "守护进程已拉起，当前版本生效。");
       } else {
         console.error(`守护进程拉起失败（exit ${rc}），请手动运行 ah service --config ${configDir}`);
       }
@@ -499,50 +533,19 @@ export async function update(
 // 判断本配置目录是否已经安装过后台自启服务（只读探测，不修改任何系统状态）。
 export function hasInstalledService(
   configDir,
-  { platform = process.platform, homeDir = os.homedir(), fsImpl = fs } = {}
+  { platform = process.platform, homeDir = os.homedir(), fsImpl = fs, systemUnitDir = "/etc/systemd/system" } = {}
 ) {
   if (!configDir) return false;
-  if (platform === "win32") {
+  if (inspectInstalledService({ configDir, platform, homeDir, fsImpl, systemUnitDir }).installed) {
+    return true;
+  }
+  // Linux 无 systemd 的 spawn 模式仅落 0600 service.env（如 Muse VM），保留判定以防 ah update 漏恢复。
+  if (platform === "linux") {
     try {
-      const svcDir = path.join(configDir, "service");
-      const files = fsImpl.readdirSync(svcDir);
-      return files.some((f) => /^ah-(?:node|hub)\..+\.(?:mjs|vbs)$/i.test(String(f)));
+      return Boolean(fsImpl.existsSync(path.join(configDir, "service.env")));
     } catch {
       return false;
     }
-  }
-  if (platform === "darwin") {
-    try {
-      const agentsDir = path.join(homeDir, "Library", "LaunchAgents");
-      const resolved = path.resolve(configDir);
-      for (const f of fsImpl.readdirSync(agentsDir)) {
-        if (!/^ah-(?:node|hub)\..+\.plist$/.test(String(f))) continue;
-        try {
-          const text = fsImpl.readFileSync(path.join(agentsDir, f), "utf8");
-          if (text.includes(`<string>${resolved}</string>`) || text.includes(`<string>${configDir}</string>`)) {
-            return true;
-          }
-        } catch {}
-      }
-    } catch {}
-    return false;
-  }
-  if (platform === "linux") {
-    if (fsImpl.existsSync(path.join(configDir, "service.env"))) return true;
-    const userUnitDir = path.join(homeDir, ".config", "systemd", "user");
-    const resolved = path.resolve(configDir);
-    for (const dir of [userUnitDir, "/etc/systemd/system"]) {
-      try {
-        for (const f of fsImpl.readdirSync(dir)) {
-          if (!/^ah-.*\.service$/.test(String(f))) continue;
-          try {
-            const text = fsImpl.readFileSync(path.join(dir, f), "utf8");
-            if (text.includes(resolved) || text.includes(configDir)) return true;
-          } catch {}
-        }
-      } catch {}
-    }
-    return false;
   }
   return false;
 }

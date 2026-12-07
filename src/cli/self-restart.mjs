@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { isPidAlive } from "../core/daemon-lock.mjs";
 import { activeTaskFiles, runDirTaskFiles } from "../core/active-task.mjs";
+import { resolveStableNodeExec } from "../core/node-runtime.mjs";
 
 // 75 = EX_TEMPFAIL。ah update 把它当成「已安排重启」而不是失败。
 export const RESTART_DEFERRED_EXIT = 75;
@@ -341,12 +342,21 @@ export function scheduleDaemonRestartOutside({
   spawnFn = defaultSpawn,
   execFileSyncFn,
   fsImpl = fs,
+  homeDir = os.homedir(),
   taskName = `ah-update-restart-${process.pid}`,
   now = Date.now(),
 } = {}) {
   if (!execPath || !Array.isArray(commandParts) || commandParts.length === 0) {
     return { ok: false, error: "缺少重启命令" };
   }
+  // 延迟重启在外部异步执行，避免记录易失版本化 Node 路径在升级清理后失效。
+  const stableExecPath = resolveStableNodeExec({
+    execPath,
+    env,
+    homeDir,
+    platform,
+    fsImpl,
+  }).execPath || execPath;
   if (platform === "win32") {
     if (typeof execFileSyncFn !== "function") {
       return { ok: false, error: "Windows 重启需要 schtasks" };
@@ -358,7 +368,7 @@ export function scheduleDaemonRestartOutside({
       workerPid,
       graceMs,
       maxWaitMs,
-      commandParts: [execPath, ...commandParts],
+      commandParts: [stableExecPath, ...commandParts],
       taskName: safeTask,
       xmlPath,
       receiptPath,
@@ -395,7 +405,7 @@ export function scheduleDaemonRestartOutside({
 
   if (platform === "linux" && typeof execFileSyncFn === "function") {
     const linux = startLinuxRestartService({
-      execPath,
+      execPath: stableExecPath,
       commandParts,
       workerPid,
       graceMs,
@@ -415,13 +425,13 @@ export function scheduleDaemonRestartOutside({
     workerPid,
     graceMs,
     maxWaitMs,
-    execPath,
+    execPath: stableExecPath,
     commandParts,
     receiptPath,
     holdWithoutPid,
   });
   try {
-    const child = spawnFn(execPath, ["--input-type=module", "-e", source], {
+    const child = spawnFn(stableExecPath, ["--input-type=module", "-e", source], {
       detached: true,
       stdio: "ignore",
       env: { ...env },
