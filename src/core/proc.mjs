@@ -235,12 +235,19 @@ export function resolveNodeCmdShim(
     return null;
   }
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let declaredNodeVar = "";
   for (const line of lines) {
     if (/^SET\s+/i.test(line)) {
+      const nodeVarMatch = /^SET\s+"?node=([^"\r\n]+)"?$/i.exec(line);
+      if (nodeVarMatch) {
+        declaredNodeVar = nodeVarMatch[1].trim();
+        continue;
+      }
       const isStandardSet =
         /^SET\s+dp0=%~dp0$/i.test(line) ||
         /^SET\s+"?_prog=/i.test(line) ||
-        /^SET\s+PATHEXT=/i.test(line);
+        /^SET\s+PATHEXT=/i.test(line) ||
+        /^SET\s+"?[A-Za-z0-9_]*exit_code=%ERRORLEVEL%"?$/i.test(line);
       if (!isStandardSet) return null;
     }
   }
@@ -249,7 +256,7 @@ export function resolveNodeCmdShim(
   const pApi = isWinStyle ? path.win32 : path.posix;
   const dir = pApi.dirname(rawBin);
 
-  const finalize = (rawFlags, rawRelScript) => {
+  const finalize = (rawFlags, rawRelScript, preferredNode = "") => {
     const cleanRel = String(rawRelScript || "").trim().replace(/^[\\/]+/, "");
     if (!cleanRel) return null;
     const relScript = isWinStyle ? cleanRel : cleanRel.replaceAll("\\", "/");
@@ -266,9 +273,15 @@ export function resolveNodeCmdShim(
     const nodeFlags = rawFlags ? rawFlags.trim().split(/\s+/).filter(Boolean) : [];
     const bundledNode = pApi.join(dir, "node.exe");
     let nodeBin = execPath;
-    try {
-      if (fsImpl.existsSync(bundledNode)) nodeBin = bundledNode;
-    } catch {}
+    if (preferredNode && !/^node(?:\.exe)?$/i.test(preferredNode)) {
+      try {
+        if (fsImpl.existsSync(preferredNode)) nodeBin = preferredNode;
+      } catch {}
+    } else {
+      try {
+        if (fsImpl.existsSync(bundledNode)) nodeBin = bundledNode;
+      } catch {}
+    }
     return {
       node: nodeBin,
       args: [...nodeFlags, scriptPath],
@@ -283,13 +296,14 @@ export function resolveNodeCmdShim(
     return finalize(npmMatch[1], npmMatch[2]);
   }
 
-  // 模式 2：轻量 Node .cmd 启动器（如 Pi 的 `node "%~dp0\pi-launcher.js" %*` 或 `node pi-launcher.js %*`）
+  // 模式 2：轻量 Node .cmd 启动器（如 `node "%~dp0\pi-launcher.js" %*` 或 `node pi-launcher.js %*`）
   // 仅当全部语句都是严格无副作用样板行 + 单条 node 启动行时才解包，防止跳过自定义环境或批处理逻辑。
   const simpleNodeRe =
     /^@?(?:"?(?:node(?:\.exe)?|(?:%dp0%|%~dp0)[\\/]?node\.exe)"?)\s+((?:--[A-Za-z0-9._=-]+\s+)*)"?(?:(?:%dp0%|%~dp0)[\\/]?)?([^"\r\n*?<>|]+\.(?:[cm]?js))"?\s+%\*\s*$/i;
   const safeBoilerplateRe =
     /^(?:@?echo\s+off|@?setlocal(?:\s+(?:enableextensions|disableextensions|enabledelayedexpansion|disabledelayedexpansion))*|@?endlocal|rem(?:\s.*)?|::.*|SET\s+dp0=%~dp0)$/i;
   let matchedNode = null;
+  let mode2Valid = true;
   for (const line of lines) {
     if (safeBoilerplateRe.test(line)) {
       continue;
@@ -299,10 +313,37 @@ export function resolveNodeCmdShim(
       matchedNode = m;
       continue;
     }
-    return null;
+    mode2Valid = false;
+    break;
   }
-  if (matchedNode) {
+  if (mode2Valid && matchedNode) {
     return finalize(matchedNode[1], matchedNode[2]);
+  }
+
+  // 模式 3：Pi 官方 Windows 启动器（SET "node=node" + "%node%" "%~dp0pi-launcher.js" %* + 9009 缺失提示）
+  // 要求调用行之前全为无副作用样板行，且调用行之后仅做退出码传递或 node 缺失提示。
+  if (declaredNodeVar) {
+    const varNodeRe =
+      /^@?"?%node%"?\s+((?:--[A-Za-z0-9._=-]+\s+)*)"?(?:(?:%dp0%|%~dp0)[\\/]?)?([^"\r\n*?<>|]+\.(?:[cm]?js))"?\s+%\*\s*$/i;
+    const varIdx = lines.findIndex((l) => varNodeRe.test(l));
+    if (varIdx >= 0) {
+      const beforeOk = lines
+        .slice(0, varIdx)
+        .every((l) => safeBoilerplateRe.test(l) || /^SET\s+"?node=[^"\r\n]+"?$/i.test(l));
+      if (beforeOk) {
+        const afterLines = lines.slice(varIdx + 1);
+        const hasExitPassThrough = afterLines.some((l) => /^EXIT\s+\/B\b/i.test(l));
+        const afterSafe = afterLines.every((l) =>
+          /^(?:SET\s+"?[A-Za-z0-9_]*exit_code=%ERRORLEVEL%"?|IF\b.*|\)\s*(?:ELSE\b.*)?|ELSE\b.*|EXIT\s+\/B\b.*|:[A-Za-z0-9_-]+|ECHO\b.*|"?%SystemRoot%\\System32\\where\.exe"?\s+\/Q\s+node|@?endlocal)$/i.test(
+            l
+          )
+        );
+        if (hasExitPassThrough && afterSafe) {
+          const m = varNodeRe.exec(lines[varIdx]);
+          if (m) return finalize(m[1], m[2], declaredNodeVar);
+        }
+      }
+    }
   }
   return null;
 }

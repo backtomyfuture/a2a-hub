@@ -209,6 +209,43 @@ test("resolveNodeCmdShim: 识别 Pi 等轻量 node <launcher.js> .cmd 启动器�
     const endlocalInjectCmd = path.join(tmpDir, "endlocal-inject.cmd");
     fs.writeFileSync(endlocalInjectCmd, "@echo off\r\nnode pi-launcher.js %*\r\nendlocal & goto :x\r\n");
     assert.equal(resolveNodeCmdShim(endlocalInjectCmd), null, "endlocal 后夹带 & 命令不得解包");
+
+    // 真实 Pi Windows 启动器（NUC 实测模板）：SET "node=node" + "%node%" "%~dp0pi-launcher.js" %* + 9009 检查
+    const realPiCmd = path.join(tmpDir, "pi-official.cmd");
+    fs.writeFileSync(
+      realPiCmd,
+      [
+        "@ECHO off",
+        "SETLOCAL",
+        'SET "node=node"',
+        '"%node%" "%~dp0pi-launcher.js" %*',
+        'SET "pi_exit_code=%ERRORLEVEL%"',
+        'IF "%pi_exit_code%"=="9009" (',
+        '  IF "%node%"=="node" (',
+        '    "%SystemRoot%\\System32\\where.exe" /Q node',
+        "    IF ERRORLEVEL 1 GOTO node_missing",
+        '  ) ELSE IF NOT EXIST "%node%" GOTO node_missing',
+        ")",
+        "EXIT /B %pi_exit_code%",
+        ":node_missing",
+        "ECHO Pi could not find Node.js. 1>&2",
+        "EXIT /B %pi_exit_code%",
+      ].join("\r\n")
+    );
+    const parsedOfficial = resolveNodeCmdShim(realPiCmd, { execPath: "/usr/local/bin/node" });
+    assert.ok(parsedOfficial, "Pi 官方 Windows pi.cmd 应被解包直跑 node");
+    assert.equal(parsedOfficial.node, "/usr/local/bin/node");
+    assert.deepEqual(parsedOfficial.args, [launcherJs]);
+
+    const officialSpec = buildSpawnSpec(`"${realPiCmd}" -p --mode json "### 当前执行节点身份\n你是什么模型"`, {
+      platform: "win32",
+      cwd: tmpDir,
+      env: { Path: tmpDir },
+      execPath: "/usr/local/bin/node",
+    });
+    assert.equal(officialSpec.file, "/usr/local/bin/node");
+    assert.deepEqual(officialSpec.args, [launcherJs, "-p", "--mode", "json", "### 当前执行节点身份\n你是什么模型"]);
+    assert.equal(officialSpec.options.shell, false, "Pi 官方启动器必须绕过 cmd.exe 防止截断多行 Prompt");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
