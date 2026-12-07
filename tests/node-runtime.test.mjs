@@ -761,9 +761,13 @@ test("macOS / Linux / Windows: service 安装、--ensure 四合一收敛与 serv
     assert.equal(rcWinSkip, 0);
     assert.equal(winCreates, 0);
 
-    // 修改 launcher 中的 node 路径为不存在的旧路径 -> --ensure 触发重建
+    // 修改 launcher 中的 node 路径为不存在的旧路径 -> --ensure 触发重建（spec 为 JSON 序列化，Windows 路径反斜杠已转义）
     const winLauncher = path.join(winCfg, "service", "ah-node.winbox.mjs");
-    fs.writeFileSync(winLauncher, fs.readFileSync(winLauncher, "utf8").replaceAll(stableNode, "/missing/old/node.exe"), "utf8");
+    fs.writeFileSync(
+      winLauncher,
+      fs.readFileSync(winLauncher, "utf8").replaceAll(JSON.stringify(stableNode), JSON.stringify("/missing/old/node.exe")),
+      "utf8",
+    );
     const rcWinDrift = await service(winCfg, { ensure: true }, appDir, {
       platform: "win32",
       homedir: () => home,
