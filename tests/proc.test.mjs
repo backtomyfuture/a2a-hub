@@ -6,6 +6,8 @@ import test from "node:test";
 import {
   buildProcEnv,
   buildSpawnSpec,
+  formatSpawnError,
+  resolveNodeCmdShim,
   resolveNpmCmdShim,
   runDetachedCommand,
   splitCommandLine,
@@ -88,6 +90,17 @@ test("buildSpawnSpec: Windows 下统一 windowsHide:true 且禁用 detached:true
   assert.equal(posixSpec.args, null);
   assert.equal(posixSpec.options.shell, true);
   assert.equal(posixSpec.options.detached, true);
+
+  // R3 回归：Windows 下带点命令名（如 python3.11）不能被当作已有可执行扩展名，必须继续解析为 .exe/.cmd
+  const dottedSpec = buildSpawnSpec("python3.11 -V", {
+    platform: "win32",
+    cwd: "C:\\Work",
+    env: { Path: "C:\\Python", PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+    whichFn: (bin) => (bin === "python3.11" ? "C:\\Python\\python3.11.exe" : null),
+  });
+  assert.equal(dottedSpec.file, "C:\\Python\\python3.11.exe");
+  assert.deepEqual(dottedSpec.args, ["-V"]);
+  assert.equal(dottedSpec.options.shell, false);
 });
 
 test("resolveNpmCmdShim: 标准 npm .cmd shim 直跑 node 绕过 cmd.exe，自定义环境变量或路径穿越安全回退", () => {
@@ -149,6 +162,72 @@ test("resolveNpmCmdShim: 标准 npm .cmd shim 直跑 node 绕过 cmd.exe，自�
     const escapeShim = path.join(tmpDir, "escape.cmd");
     fs.writeFileSync(escapeShim, '@ECHO off\r\n"%_prog%" "%dp0%\\..\\outside.js" %*\r\n');
     assert.equal(resolveNpmCmdShim(escapeShim), null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveNodeCmdShim: 识别 Pi 等轻量 node <launcher.js> .cmd 启动器并直跑 node，拒绝多命令或路径穿越", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-pi-shim-"));
+  try {
+    const launcherJs = path.join(tmpDir, "pi-launcher.js");
+    fs.writeFileSync(launcherJs, "console.log('pi ok');\n");
+
+    const piCmd = path.join(tmpDir, "pi.cmd");
+    fs.writeFileSync(piCmd, '@echo off\r\nnode "%~dp0\\pi-launcher.js" %*\r\n');
+    const parsed = resolveNodeCmdShim(piCmd, { execPath: "/usr/local/bin/node" });
+    assert.ok(parsed, "轻量 node pi-launcher.js .cmd 应被识别直跑");
+    assert.equal(parsed.node, "/usr/local/bin/node");
+    assert.deepEqual(parsed.args, [launcherJs]);
+
+    const piRelCmd = path.join(tmpDir, "pi-rel.cmd");
+    fs.writeFileSync(piRelCmd, "@node pi-launcher.js %*\r\n");
+    const parsedRel = resolveNodeCmdShim(piRelCmd, { execPath: "/usr/local/bin/node" });
+    assert.ok(parsedRel, "相对路径 node pi-launcher.js %* 应被识别直跑");
+    assert.deepEqual(parsedRel.args, [launcherJs]);
+
+    const winSpec = buildSpawnSpec(`"${piCmd}" -p --mode json "第一行\n第二行"`, {
+      platform: "win32",
+      cwd: tmpDir,
+      env: { Path: tmpDir },
+      execPath: "/usr/local/bin/node",
+    });
+    assert.equal(winSpec.file, "/usr/local/bin/node");
+    assert.deepEqual(winSpec.args, [launcherJs, "-p", "--mode", "json", "第一行\n第二行"]);
+    assert.equal(winSpec.options.shell, false);
+    assert.equal(winSpec.options.windowsHide, true);
+
+    const multiCmd = path.join(tmpDir, "multi.cmd");
+    fs.writeFileSync(multiCmd, "@echo off\r\ncall setup.bat\r\nnode pi-launcher.js %*\r\n");
+    assert.equal(resolveNodeCmdShim(multiCmd), null, "含额外批处理命令的 .cmd 必须回退 shell:true");
+
+    // R1 回归：setlocal / endlocal 后面夹带 & 命令时绝不可被当成无副作用样板行跳过
+    const setlocalInjectCmd = path.join(tmpDir, "setlocal-inject.cmd");
+    fs.writeFileSync(setlocalInjectCmd, "@echo off\r\nsetlocal & set FOO=bar\r\nnode pi-launcher.js %*\r\n");
+    assert.equal(resolveNodeCmdShim(setlocalInjectCmd), null, "setlocal 后夹带 & 命令不得解包");
+
+    const endlocalInjectCmd = path.join(tmpDir, "endlocal-inject.cmd");
+    fs.writeFileSync(endlocalInjectCmd, "@echo off\r\nnode pi-launcher.js %*\r\nendlocal & goto :x\r\n");
+    assert.equal(resolveNodeCmdShim(endlocalInjectCmd), null, "endlocal 后夹带 & 命令不得解包");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("formatSpawnError: Windows 遇无扩展名文件的 ENOENT 输出可读诊断并提示可用入口", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-enoent-"));
+  try {
+    const shFile = path.join(tmpDir, "pi");
+    const cmdFile = path.join(tmpDir, "pi.cmd");
+    fs.writeFileSync(shFile, "#!/bin/sh\nexec node pi-launcher.js \"$@\"\n");
+    fs.writeFileSync(cmdFile, '@echo off\r\nnode "%~dp0\\pi-launcher.js" %*\r\n');
+
+    const rawErr = Object.assign(new Error(`spawn ${shFile} ENOENT`), { code: "ENOENT" });
+    const formatted = formatSpawnError(rawErr, { file: shFile }, { platform: "win32", env: { PATHEXT: ".COM;.EXE;.BAT;.CMD" } });
+    assert.equal(formatted.code, "ENOENT");
+    assert.ok(formatted.message.includes("目标文件存在但不是 Windows 可执行形式"));
+    assert.ok(formatted.message.includes(cmdFile));
+    assert.ok(formatted.message.includes("ah workers scan"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

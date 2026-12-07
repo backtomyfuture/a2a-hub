@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { sanitizeCommandError } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import {
   mergeAgentModelCapabilities,
@@ -948,7 +949,12 @@ export class HubStore {
         const prev = byWorkerKey.get(key) || this.db.prepare("SELECT * FROM agents WHERE id = ?").get(agentId);
         const skills = Array.isArray(w.skills) ? w.skills : [];
         const tools = Array.isArray(w.tools) ? w.tools : [];
-        const meta = w.metadata && typeof w.metadata === "object" ? w.metadata : {};
+        const meta = w.metadata && typeof w.metadata === "object" ? { ...w.metadata } : {};
+        if (meta.command_error !== undefined) {
+          const cleanErr = sanitizeCommandError(meta.command_error);
+          if (cleanErr) meta.command_error = cleanErr;
+          else delete meta.command_error;
+        }
         if (prev) {
           const prevCaps = {
             capabilities_reported: Boolean(prev.capabilities_reported),

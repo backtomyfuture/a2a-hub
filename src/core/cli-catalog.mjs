@@ -5,6 +5,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { findWinSibling, getWinSpawnExts, isWinSpawnableExt, resolveNodeCmdShim, splitCommandLine } from "./proc.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "./thinking.mjs";
 
 function readJsonIfExists(filePath, fallback = null) {
@@ -512,36 +513,60 @@ export function findCliSpec(platformOrKey) {
   );
 }
 
-function isExecutableFile(filePath) {
+function getEnvPathValue(env = process.env, isWin = false) {
+  if (!env || typeof env !== "object") return "";
+  if (!isWin) return String(env.PATH || "");
+  const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH");
+  return key ? String(env[key] || "") : "";
+}
+
+function expandHomePath(rawPath, homeDir = os.homedir(), isWin = false) {
+  const s = String(rawPath || "").trim();
+  if (!s) return "";
+  if (s === "~") return homeDir;
+  if (s.startsWith("~/") || (isWin && s.startsWith("~\\"))) {
+    const pApi = isWin ? path.win32 : path.posix;
+    return pApi.join(homeDir, s.slice(2));
+  }
+  return s;
+}
+
+const POSIX_ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+function isExecutableFile(filePath, { platform = process.platform, fsImpl = fs, env = process.env } = {}) {
   try {
     // statSync 会解引用软链，自动排除指向已删除目标的坏链与目录
-    const st = fs.statSync(filePath);
-    if (!st.isFile()) return false;
-    if (process.platform !== "win32") {
-      fs.accessSync(filePath, fs.constants.X_OK);
+    const st = fsImpl.statSync(filePath);
+    if (!st?.isFile?.()) return false;
+    if (platform === "win32") {
+      return isWinSpawnableExt(filePath, env);
     }
+    fsImpl.accessSync(filePath, fs.constants.X_OK);
     return true;
   } catch {
     return false;
   }
 }
 
-export function whichBinary(name, { env = process.env, homeDir = os.homedir() } = {}) {
+export function whichBinary(
+  name,
+  { env = process.env, homeDir = os.homedir(), platform = process.platform, fsImpl = fs } = {}
+) {
   const target = String(name || "").trim();
   if (!target) return null;
 
-  const isWin = process.platform === "win32";
-  const pathExts = isWin
-    ? (env.PATHEXT || ".COM;.EXE;.BAT;.CMD")
-        .split(";")
-        .map((e) => e.trim())
-        .filter(Boolean)
-    : [""];
+  const isWin = platform === "win32";
+  const pApi = isWin ? path.win32 : path.posix;
+  const pathExts = isWin ? getWinSpawnExts(env) : [""];
 
+  // Windows 下严禁命中无扩展名或非白名单脚本（.sh/.ps1/.vbs/.js）；
+  // 对含点但非可执行后缀的名字（如 python3.11）仍继续尝试追加 .exe/.cmd。
   const probe = (basePath) => {
-    const candidates = isWin && !path.extname(basePath) ? [basePath, ...pathExts.map((ext) => `${basePath}${ext}`)] : [basePath];
+    const candidates = isWin
+      ? (isWinSpawnableExt(basePath, env) ? [basePath] : pathExts.map((ext) => `${basePath}${ext}`))
+      : [basePath];
     for (const c of candidates) {
-      if (isExecutableFile(c)) return c;
+      if (isExecutableFile(c, { platform, fsImpl, env })) return c;
     }
     return null;
   };
@@ -550,33 +575,37 @@ export function whichBinary(name, { env = process.env, homeDir = os.homedir() } 
     return probe(target);
   }
 
-  const rawPath = env.PATH || (isWin ? env.Path : "") || "";
-  const pathDirs = rawPath.split(path.delimiter).map((d) => d.trim()).filter(Boolean);
+  const rawPath = getEnvPathValue(env, isWin);
+  const pathDelim = isWin ? ";" : ":";
+  const pathDirs = rawPath.split(pathDelim).map((d) => d.trim()).filter(Boolean);
   const searchDirs = [...pathDirs];
   if (!isWin) {
     searchDirs.push(
-      path.join(homeDir, ".local", "bin"),
-      path.join(homeDir, ".amp", "bin"),
-      path.join(homeDir, ".grok", "bin"),
-      path.join(homeDir, ".bun", "bin"),
-      path.join(homeDir, ".cargo", "bin"),
+      pApi.join(homeDir, ".local", "bin"),
+      pApi.join(homeDir, ".pi", "agent", "bin"),
+      pApi.join(homeDir, ".amp", "bin"),
+      pApi.join(homeDir, ".grok", "bin"),
+      pApi.join(homeDir, ".bun", "bin"),
+      pApi.join(homeDir, ".cargo", "bin"),
       "/opt/homebrew/bin",
       "/usr/local/bin"
     );
   } else {
     searchDirs.push(
-      path.join(homeDir, "AppData", "Roaming", "npm"),
-      path.join(homeDir, ".local", "bin"),
-      path.join(homeDir, ".cargo", "bin"),
-      path.join(homeDir, "AppData", "Local", "Programs")
+      pApi.join(homeDir, "AppData", "Roaming", "npm"),
+      pApi.join(homeDir, ".pi", "agent", "bin"),
+      pApi.join(homeDir, ".local", "bin"),
+      pApi.join(homeDir, ".cargo", "bin"),
+      pApi.join(homeDir, "AppData", "Local", "Programs")
     );
   }
 
   const seen = new Set();
   for (const dir of searchDirs) {
-    if (!dir || seen.has(dir)) continue;
-    seen.add(dir);
-    const hit = probe(path.join(dir, target));
+    const key = isWin ? dir.toLowerCase() : dir;
+    if (!dir || seen.has(key)) continue;
+    seen.add(key);
+    const hit = probe(pApi.join(dir, target));
     if (hit) return hit;
   }
   return null;
@@ -590,6 +619,132 @@ export function resolveSpecBinary(spec, whichFn = whichBinary) {
     if (hit) return hit;
   }
   return null;
+}
+
+// 统一跨平台 Worker 命令可执行性校验（供 ah doctor、DeviceDaemon 与 workers scan 自愈共用）。
+// blocking 语义：
+// - win32：无 shell 包装，可执行文件缺失、无扩展名脚本或入口 JS 缺失均会直接 spawn 失败，因此 blocking=true；
+// - POSIX：走 shell:true，支持环境变量前缀、shell 内建/函数与相对 cwd，仅 missing_command 为 blocking，
+//   not_found / script_not_found 仅用于 doctor WARN 提示，绝不误拦手写命令或触发 scan 覆盖。
+export function validateWorkerCommand(
+  worker,
+  { env = process.env, homeDir = os.homedir(), platform = process.platform, fsImpl = fs, whichFn = null } = {}
+) {
+  const rawParts = splitCommandLine(worker?.command || "");
+  const isWin = platform === "win32";
+  const pApi = isWin ? path.win32 : path.posix;
+
+  let headIdx = 0;
+  if (!isWin) {
+    while (headIdx < rawParts.length && POSIX_ENV_ASSIGN_RE.test(String(rawParts[headIdx] || ""))) {
+      headIdx += 1;
+    }
+  }
+  const parts = rawParts.slice(headIdx);
+  const rawHead = String(parts[0] || "").trim();
+  const effectiveCwd = expandHomePath(worker?.cwd, homeDir, isWin) || homeDir;
+  const effectiveWhich =
+    typeof whichFn === "function"
+      ? (name) => whichFn(name, { env, homeDir, platform, fsImpl })
+      : (name) => whichBinary(name, { env, homeDir, platform, fsImpl });
+
+  if (!rawHead) {
+    return {
+      ok: false,
+      blocking: true,
+      code: "missing_command",
+      bin: "",
+      reason: "未配置可执行 command",
+      suggestedBin: "",
+    };
+  }
+
+  if (rawHead === "{bin}") {
+    const spec = findCliSpec(worker?.platform || worker?.key);
+    const resolved = spec ? resolveSpecBinary(spec, effectiveWhich) : null;
+    if (resolved) return { ok: true, blocking: false, resolved };
+    const expected = spec?.bin || "{bin}";
+    return {
+      ok: false,
+      blocking: isWin,
+      code: "not_found",
+      bin: expected,
+      reason: `找不到可执行文件: ${expected}`,
+      suggestedBin: "",
+    };
+  }
+
+  const expandedHead = expandHomePath(rawHead, homeDir, isWin);
+  const hasDirSep = expandedHead.includes("/") || (isWin && expandedHead.includes("\\"));
+  const cmdHead =
+    hasDirSep && !pApi.isAbsolute(expandedHead)
+      ? pApi.resolve(effectiveCwd, expandedHead)
+      : expandedHead;
+
+  // Windows 显式路径指向无扩展名或非白名单扩展名文件（如 Pi/npm 的 #!/bin/sh 脚本）时，
+  // 直接判定不可执行并提示同目录可用入口，绝不能放行到真正派单才裸报 ENOENT。
+  if (isWin && hasDirSep && !isWinSpawnableExt(cmdHead, env)) {
+    let existsAsFile = false;
+    try {
+      existsAsFile = Boolean(fsImpl.statSync(cmdHead)?.isFile?.());
+    } catch {
+      existsAsFile = false;
+    }
+    const suggestedBin = findWinSibling(cmdHead, { env, fsImpl });
+    const hint = suggestedBin ? `，同目录存在可用入口 ${suggestedBin}` : "";
+    return {
+      ok: false,
+      blocking: true,
+      code: "win32_non_executable_extension",
+      bin: cmdHead,
+      suggestedBin,
+      reason: existsAsFile
+        ? `目标文件存在但不是 Windows 可执行形式（${cmdHead}）${hint}；请运行 ah workers scan 修复`
+        : `目标路径缺少 Windows 可执行扩展名（${cmdHead}）${hint}；请运行 ah workers scan 修复`,
+    };
+  }
+
+  const resolved = effectiveWhich(cmdHead);
+  if (!resolved) {
+    return {
+      ok: false,
+      blocking: isWin,
+      code: "not_found",
+      bin: rawHead,
+      reason: `找不到可执行文件或无执行权限: ${rawHead}`,
+      suggestedBin: "",
+    };
+  }
+
+  // 若命令显式以 node <entry.js> 启动，按 worker.cwd 与 ~ 展开后校验入口脚本是否存在。
+  const baseName = pApi.basename(resolved).toLowerCase();
+  if ((baseName === "node" || baseName === "node.exe") && parts.length >= 2) {
+    const rawScriptArg = String(parts[1] || "").trim();
+    if (rawScriptArg && !rawScriptArg.startsWith("-") && /\.(?:[cm]?js)$/i.test(rawScriptArg)) {
+      const expandedScript = expandHomePath(rawScriptArg, homeDir, isWin);
+      const resolvedScript = pApi.isAbsolute(expandedScript)
+        ? expandedScript
+        : pApi.resolve(effectiveCwd, expandedScript);
+      let scriptOk = false;
+      try {
+        scriptOk = Boolean(fsImpl.statSync(resolvedScript)?.isFile?.());
+      } catch {
+        scriptOk = false;
+      }
+      if (!scriptOk) {
+        return {
+          ok: false,
+          blocking: isWin,
+          code: "script_not_found",
+          bin: rawScriptArg,
+          reason: `Node 启动脚本不存在: ${rawScriptArg}`,
+          suggestedBin: "",
+        };
+      }
+    }
+  }
+
+  return { ok: true, blocking: false, resolved };
 }
 
 const JSON_MODEL_PATHS = {
@@ -861,10 +1016,11 @@ export async function probeCliModels(
     );
     const useCustomRunner = typeof execFileFn === "function";
     const runner = useCustomRunner ? execFileFn : execFile;
-    // Windows 下 Node >= 20 直接 execFile 执行 .cmd/.bat 会报 EINVAL，需经由 cmd.exe /d /c 启动。
+    // Windows 下优先解包 Node .cmd shim 直接运行 node，避免 cmd.exe 闪窗与 Node >= 20 EINVAL。
     const isWinBatch = !useCustomRunner && process.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolvedBin);
-    const execTarget = isWinBatch ? (process.env.ComSpec || "cmd.exe") : resolvedBin;
-    const execArgs = isWinBatch ? ["/d", "/c", resolvedBin, ...args] : args;
+    const nodeShim = isWinBatch ? resolveNodeCmdShim(resolvedBin) : null;
+    const execTarget = nodeShim ? nodeShim.node : isWinBatch ? (process.env.ComSpec || "cmd.exe") : resolvedBin;
+    const execArgs = nodeShim ? [...nodeShim.args, ...args] : isWinBatch ? ["/d", "/c", resolvedBin, ...args] : args;
 
     const stdout = await new Promise((resolve) => {
       runner(
@@ -932,7 +1088,20 @@ export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homed
   return found;
 }
 
-export function mergeDiscoveredWorkers(existingWorkers = [], discoveredWorkers = [], { force = false } = {}) {
+export function sanitizeCommandError(raw, maxLen = 240) {
+  return String(raw || "")
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function mergeDiscoveredWorkers(
+  existingWorkers = [],
+  discoveredWorkers = [],
+  { force = false, repairBroken = false, validateFn = validateWorkerCommand } = {}
+) {
   const existing = Array.isArray(existingWorkers) ? existingWorkers.filter((w) => w && w.key) : [];
   const discovered = Array.isArray(discoveredWorkers) ? discoveredWorkers.filter((w) => w && w.key) : [];
   const discoveredByKey = new Map(discovered.map((w) => [w.key, w]));
@@ -940,6 +1109,7 @@ export function mergeDiscoveredWorkers(existingWorkers = [], discoveredWorkers =
   const workers = [];
   const added = [];
   const updated = [];
+  const repaired = [];
   const seenKeys = new Set();
 
   for (const w of existing) {
@@ -968,6 +1138,22 @@ export function mergeDiscoveredWorkers(existingWorkers = [], discoveredWorkers =
       };
       workers.push(next);
       updated.push(next);
+    } else if (repairBroken && w.enabled !== false && discoveredByKey.has(w.key) && typeof validateFn === "function") {
+      // 存量坏配置自愈：仅当已有条目的 command 命中阻断性不可执行故障时，刷新 command / resume_command，
+      // 避免在 POSIX 下误覆盖用户手写命令；同时清理可能残留旧路径的 resume_command。
+      const check = validateFn(w);
+      if (check && check.ok === false && check.blocking !== false) {
+        const fresh = discoveredByKey.get(w.key);
+        const next = {
+          ...w,
+          command: fresh.command,
+          resume_command: fresh.resume_command || "",
+        };
+        workers.push(next);
+        repaired.push(next);
+      } else {
+        workers.push({ ...w });
+      }
     } else {
       workers.push({ ...w });
     }
@@ -981,11 +1167,11 @@ export function mergeDiscoveredWorkers(existingWorkers = [], discoveredWorkers =
     added.push(next);
   }
 
-  return { workers, added, updated };
+  return { workers, added, updated, repaired };
 }
 
 // 为旧版 workers.json 兜底补全 detected_model / default_thinking / thinking_levels，使老配置无需重扫即可上报完整能力。
-export function enrichWorkerSyncEntry(worker, { homeDir = os.homedir() } = {}) {
+export function enrichWorkerSyncEntry(worker, { homeDir = os.homedir(), commandError = undefined } = {}) {
   if (!worker || !worker.key) return worker;
   const spec = findCliSpec(worker.platform || worker.key);
   const detectedModel =
@@ -999,6 +1185,12 @@ export function enrichWorkerSyncEntry(worker, { homeDir = os.homedir() } = {}) {
         ? worker.thinking.levels
         : (Array.isArray(spec?.thinking?.levels) ? spec.thinking.levels : []));
   const thinkingLevels = normalizeThinkingLevelsList(rawLevels);
+  const baseMeta = worker.metadata && typeof worker.metadata === "object" ? { ...worker.metadata } : {};
+  if (commandError !== undefined) {
+    const cleanErr = sanitizeCommandError(commandError);
+    if (cleanErr) baseMeta.command_error = cleanErr;
+    else delete baseMeta.command_error;
+  }
   return {
     key: worker.key,
     name: worker.name || worker.key,
@@ -1014,5 +1206,22 @@ export function enrichWorkerSyncEntry(worker, { homeDir = os.homedir() } = {}) {
     thinking_levels: thinkingLevels,
     approval_policy: worker.approval_policy || "never",
     enabled: worker.enabled !== false,
+    ...(Object.keys(baseMeta).length ? { metadata: baseMeta } : {}),
   };
+}
+
+// 共享「校验 + 上报条目构造」入口，供 DeviceDaemon 与本机 Hub 路由（scan / probe-models / add-worker）统一调用。
+export function buildValidatedWorkerSyncEntry(
+  worker,
+  { homeDir = os.homedir(), env = process.env, platform = process.platform, fsImpl = fs, validateFn = validateWorkerCommand } = {}
+) {
+  if (!worker || !worker.key) return worker;
+  let commandError = "";
+  if (worker.enabled !== false && typeof validateFn === "function") {
+    const check = validateFn(worker, { env, homeDir, platform, fsImpl });
+    if (check && check.ok === false && check.blocking !== false) {
+      commandError = sanitizeCommandError(check.reason || "本地命令不可执行");
+    }
+  }
+  return enrichWorkerSyncEntry(worker, { homeDir, commandError });
 }

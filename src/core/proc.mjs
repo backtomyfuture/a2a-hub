@@ -174,9 +174,47 @@ export function buildProcEnv(baseEnv = process.env, platform = process.platform)
   return env;
 }
 
-// 识别 npm / pnpm / yarn 生成的标准 Node .cmd shim（不含自定义环境脚本），
+// Windows 下 Node child_process.spawn / cmd.exe 可直接启动的扩展名白名单（排除 .VBS/.JS/.WSH 等不可直接 spawn 的脚本）。
+export const WIN_SPAWN_EXTS = [".com", ".exe", ".bat", ".cmd"];
+
+export function getWinSpawnExts(env = process.env) {
+  const raw = String(env?.PATHEXT || env?.pathext || ".COM;.EXE;.BAT;.CMD");
+  const allowed = new Set(WIN_SPAWN_EXTS);
+  const out = [];
+  const seen = new Set();
+  for (const item of raw.split(";")) {
+    const clean = item.trim();
+    if (!clean) continue;
+    const withDot = (clean.startsWith(".") ? clean : `.${clean}`).toLowerCase();
+    if (!allowed.has(withDot) || seen.has(withDot)) continue;
+    seen.add(withDot);
+    out.push(withDot);
+  }
+  return out.length ? out : [...WIN_SPAWN_EXTS];
+}
+
+export function isWinSpawnableExt(filePath, env = process.env) {
+  const ext = path.win32.extname(String(filePath || "")).toLowerCase();
+  if (!ext) return false;
+  return getWinSpawnExts(env).includes(ext);
+}
+
+export function findWinSibling(target, { env = process.env, fsImpl = fs } = {}) {
+  const raw = String(target || "").trim();
+  if (!raw || isWinSpawnableExt(raw, env)) return "";
+  for (const candExt of getWinSpawnExts(env)) {
+    const cand = `${raw}${candExt}`;
+    try {
+      if (fsImpl.statSync(cand)?.isFile?.()) return cand;
+    } catch {}
+  }
+  return "";
+}
+
+// 识别 Windows 下可安全直跑的 Node .cmd 启动器（含标准 npm/pnpm/yarn shim 与 Pi 等轻量 `node <entry.js> %*` 启动器），
 // 绕过 cmd.exe 直接用 node 执行目标入口，既根除黑框闪窗又避免 cmd.exe 截断多行参数。
-export function resolveNpmCmdShim(
+// 注意：未找到同目录 node.exe 时回退到当前守护进程的 process.execPath。
+export function resolveNodeCmdShim(
   binPath,
   { fsImpl = fs, execPath = process.execPath } = {}
 ) {
@@ -207,36 +245,101 @@ export function resolveNpmCmdShim(
     }
   }
 
-  const m = text.match(
-    /"%_prog%"\s+((?:--[A-Za-z0-9._=-]+\s+)*)"%dp0%\\([^"\r\n]+\.(?:[cm]?js))"\s+%\*/i
-  );
-  if (!m) return null;
-
   const isWinStyle = /^[A-Za-z]:[\\/]/.test(rawBin) || rawBin.includes("\\");
   const pApi = isWinStyle ? path.win32 : path.posix;
   const dir = pApi.dirname(rawBin);
-  const relScript = isWinStyle ? m[2] : m[2].replaceAll("\\", "/");
-  const scriptPath = pApi.resolve(dir, relScript);
-  const relBack = pApi.relative(dir, scriptPath);
-  if (!relBack || relBack.startsWith("..") || pApi.isAbsolute(relBack)) {
-    return null;
-  }
-  try {
-    if (!fsImpl.existsSync(scriptPath)) return null;
-  } catch {
-    return null;
+
+  const finalize = (rawFlags, rawRelScript) => {
+    const cleanRel = String(rawRelScript || "").trim().replace(/^[\\/]+/, "");
+    if (!cleanRel) return null;
+    const relScript = isWinStyle ? cleanRel : cleanRel.replaceAll("\\", "/");
+    const scriptPath = pApi.resolve(dir, relScript);
+    const relBack = pApi.relative(dir, scriptPath);
+    if (!relBack || relBack.startsWith("..") || pApi.isAbsolute(relBack)) {
+      return null;
+    }
+    try {
+      if (!fsImpl.existsSync(scriptPath)) return null;
+    } catch {
+      return null;
+    }
+    const nodeFlags = rawFlags ? rawFlags.trim().split(/\s+/).filter(Boolean) : [];
+    const bundledNode = pApi.join(dir, "node.exe");
+    let nodeBin = execPath;
+    try {
+      if (fsImpl.existsSync(bundledNode)) nodeBin = bundledNode;
+    } catch {}
+    return {
+      node: nodeBin,
+      args: [...nodeFlags, scriptPath],
+    };
+  };
+
+  // 模式 1：npm / pnpm / yarn 标准 .cmd shim
+  const npmMatch = text.match(
+    /"%_prog%"\s+((?:--[A-Za-z0-9._=-]+\s+)*)"%dp0%\\([^"\r\n]+\.(?:[cm]?js))"\s+%\*/i
+  );
+  if (npmMatch) {
+    return finalize(npmMatch[1], npmMatch[2]);
   }
 
-  const nodeFlags = m[1] ? m[1].trim().split(/\s+/).filter(Boolean) : [];
-  const bundledNode = pApi.join(dir, "node.exe");
-  let nodeBin = execPath;
+  // 模式 2：轻量 Node .cmd 启动器（如 Pi 的 `node "%~dp0\pi-launcher.js" %*` 或 `node pi-launcher.js %*`）
+  // 仅当全部语句都是严格无副作用样板行 + 单条 node 启动行时才解包，防止跳过自定义环境或批处理逻辑。
+  const simpleNodeRe =
+    /^@?(?:"?(?:node(?:\.exe)?|(?:%dp0%|%~dp0)[\\/]?node\.exe)"?)\s+((?:--[A-Za-z0-9._=-]+\s+)*)"?(?:(?:%dp0%|%~dp0)[\\/]?)?([^"\r\n*?<>|]+\.(?:[cm]?js))"?\s+%\*\s*$/i;
+  const safeBoilerplateRe =
+    /^(?:@?echo\s+off|@?setlocal(?:\s+(?:enableextensions|disableextensions|enabledelayedexpansion|disabledelayedexpansion))*|@?endlocal|rem(?:\s.*)?|::.*|SET\s+dp0=%~dp0)$/i;
+  let matchedNode = null;
+  for (const line of lines) {
+    if (safeBoilerplateRe.test(line)) {
+      continue;
+    }
+    const m = simpleNodeRe.exec(line);
+    if (m && !matchedNode) {
+      matchedNode = m;
+      continue;
+    }
+    return null;
+  }
+  if (matchedNode) {
+    return finalize(matchedNode[1], matchedNode[2]);
+  }
+  return null;
+}
+
+// 兼容旧导出名
+export const resolveNpmCmdShim = resolveNodeCmdShim;
+
+// 专门诊断 Windows 下「目标文件存在但缺少可执行扩展名（如无扩展名 sh 脚本）」导致的裸 ENOENT；
+// 其他路径写错或文件缺失的 ENOENT 保持原错误不变。
+export function formatSpawnError(
+  err,
+  spec,
+  { platform = process.platform, fsImpl = fs, env = process.env } = {}
+) {
+  if (!err || platform !== "win32" || err.code !== "ENOENT" || spec?.options?.shell === true) return err;
+  const target = String(spec?.file || "").trim();
+  if (!target || isWinSpawnableExt(target, env)) return err;
+
+  let existsAsFile = false;
   try {
-    if (fsImpl.existsSync(bundledNode)) nodeBin = bundledNode;
-  } catch {}
-  return {
-    node: nodeBin,
-    args: [...nodeFlags, scriptPath],
-  };
+    existsAsFile = Boolean(fsImpl.statSync(target)?.isFile?.());
+  } catch {
+    existsAsFile = false;
+  }
+  if (!existsAsFile) return err;
+
+  const sibling = findWinSibling(target, { env, fsImpl });
+  const siblingHint = sibling ? `，同目录存在可用入口 ${sibling}` : "";
+  const wrapped = new Error(
+    `启动失败 (${target})：目标文件存在但不是 Windows 可执行形式（如无扩展名 sh 脚本）${siblingHint}；请运行 ah workers scan 修复配置（原错误: ${err.message}）`
+  );
+  wrapped.code = err.code;
+  if (err.errno !== undefined) wrapped.errno = err.errno;
+  if (err.syscall !== undefined) wrapped.syscall = err.syscall;
+  if (err.path !== undefined) wrapped.path = err.path;
+  wrapped.cause = err;
+  return wrapped;
 }
 
 // 构造跨平台 spawn 参数：
@@ -260,9 +363,8 @@ export function buildSpawnSpec(
     let bin = parts[0] || "";
     const args = parts.slice(1);
     const hasDirSep = bin.includes("\\") || bin.includes("/");
-    const hasExt = /\.[A-Za-z0-9]+$/.test(bin);
     const resolver = whichFn || (process.platform === "win32" ? whichBinary : null);
-    if (bin && !hasDirSep && !hasExt && typeof resolver === "function") {
+    if (bin && !hasDirSep && !isWinSpawnableExt(bin, env) && typeof resolver === "function") {
       try {
         const hit = resolver(bin, { env });
         if (hit) bin = hit;
@@ -271,7 +373,7 @@ export function buildSpawnSpec(
 
     const isBatch = /\.(?:bat|cmd)$/i.test(bin);
     if (isBatch) {
-      const shim = resolveNpmCmdShim(bin, { fsImpl, execPath });
+      const shim = resolveNodeCmdShim(bin, { fsImpl, execPath });
       if (shim) {
         return {
           file: shim.node,
@@ -342,12 +444,12 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
       resolve({ code: null, signal: "SIGTERM", stdout: "", stderr: "" });
       return;
     }
+    const spec = buildSpawnSpec(command, { cwd: cwd || os.homedir(), env, platform: process.platform });
     let p;
     try {
-      const spec = buildSpawnSpec(command, { cwd: cwd || os.homedir(), env, platform: process.platform });
       p = spec.args === null ? spawn(spec.file, spec.options) : spawn(spec.file, spec.args, spec.options);
     } catch (e) {
-      reject(e);
+      reject(formatSpawnError(e, spec, { platform: process.platform, env }));
       return;
     }
     try { opts?.onSpawn?.(p); } catch { /* 记下 pid 失败不能挡住任务 */ }
@@ -396,7 +498,7 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
     }
     p.stdout?.on("data", (d) => { outCap.push(d); });
     p.stderr?.on("data", (d) => { errCap.push(d); });
-    p.on("error", (e) => finish(reject, e));
+    p.on("error", (e) => finish(reject, formatSpawnError(e, spec, { platform: process.platform, env })));
     // EPIPE 表示对端已经退出，交给 close 收口，不能把守护进程打崩。
     p.stdin?.on("error", (e) => {
       if (e?.code === "EPIPE" || e?.code === "ERR_STREAM_DESTROYED") return;

@@ -88,12 +88,21 @@ export function renderAgentDrawer(root, refreshFn) {
         <div class="row-between card" style="padding:10px 14px;margin-bottom:14px" data-drawer-status>
           <div>
             <div style="font-weight:600">${agent.enabled ? "当前已启用接单" : "当前已暂停接单"}</div>
-            <div class="muted" style="font-size:12px">最后活跃：${formatRelativeTime(agent.last_seen_at)} · ${agent.online ? "在线" : "离线"}</div>
+            <div class="muted" style="font-size:12px">最后活跃：${formatRelativeTime(agent.last_seen_at)} · ${agent.command_error || agent.metadata?.command_error ? "配置异常" : agent.online ? "在线" : "离线"}</div>
           </div>
           <button class="btn btn-sm ${agent.enabled ? "btn-secondary" : "btn-primary"}" id="drawer-toggle-enabled">
             ${agent.enabled ? "暂停 Agent" : "恢复启用"}
           </button>
         </div>
+
+        ${
+          agent.command_error || agent.metadata?.command_error
+            ? `<div class="stack-sm card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg)">
+                <div style="font-weight:600;font-size:12px;color:var(--danger, #c62828)">本地启动命令不可执行</div>
+                <div style="font-size:12px;word-break:break-word">${escapeHtml(agent.command_error || agent.metadata?.command_error)}</div>
+              </div>`
+            : ""
+        }
 
         ${
           agentConstraints.length

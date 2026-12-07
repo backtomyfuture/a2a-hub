@@ -57,6 +57,7 @@ export class LongPollBroker {
 
   isAgentOnline(agent, deviceMap = new Map(), now = Date.now()) {
     if (!agent) return false;
+    if (String(agent.metadata?.command_error || "").trim()) return false;
     if (agent.kind === "device-worker" && agent.device_id) {
       const dev = deviceMap.get(agent.device_id);
       if (dev) return this.isDeviceOnline(dev, now);

@@ -6,17 +6,15 @@ import os from "node:os";
 import path from "node:path";
 import {
   BROWSER_USER_AGENT,
-  findCliSpec,
   loadConfigJson,
   loadOwnerToken,
   loadWorkersJson,
   readJsonIfExists,
   readLiveHubUrl,
-  resolveSpecBinary,
+  validateWorkerCommand,
   whichBinary,
 } from "../core/config.mjs";
 import { inspectInstalledService, resolveStableNodeExec, sameExecPath } from "../core/node-runtime.mjs";
-import { splitCommandLine } from "../core/proc.mjs";
 import { readServerSecret } from "../core/server-secret.mjs";
 import { readDaemonLockState } from "../core/daemon-lock.mjs";
 
@@ -86,24 +84,14 @@ export async function runDoctor({
     const enabledWorkers = workers.filter((w) => w && w.enabled !== false);
     push("OK", `workers.json 共配置 ${workers.length} 个本地 Agent（启用 ${enabledWorkers.length} 个）`);
     for (const w of enabledWorkers) {
-      const parts = splitCommandLine(w.command || "");
-      const cmdHead = String(parts[0] || "").trim();
-      const spec =
-        findCliSpec(w.platform || w.key) ||
-        (cmdHead && cmdHead !== "{bin}" ? findCliSpec(path.basename(cmdHead)) : null);
-      let resolvedBin = null;
-      let expectedCmd = cmdHead;
-      if (cmdHead && cmdHead !== "{bin}") {
-        resolvedBin = whichFn(cmdHead);
-      } else if (spec) {
-        resolvedBin = resolveSpecBinary(spec, whichFn);
-        expectedCmd = spec.bin || "";
-      }
       const label = w.key || w.name || "(未命名)";
-      if (resolvedBin) {
-        push("OK", `Worker ${label} CLI 可用: ${resolvedBin}`);
+      const check = validateWorkerCommand(w, { env, homeDir, platform, fsImpl, whichFn });
+      if (check.ok) {
+        push("OK", `Worker ${label} CLI 可用: ${check.resolved}`);
+      } else if (check.code === "not_found" || check.code === "missing_command") {
+        push("WARN", `Worker ${label} CLI 不可用或缺失: ${check.bin || "(未配置 command)"}`);
       } else {
-        push("WARN", `Worker ${label} CLI 不可用或缺失: ${expectedCmd || "(未配置 command)"}`);
+        push("WARN", `Worker ${label} CLI 不可执行: ${check.reason}`);
       }
     }
   }
