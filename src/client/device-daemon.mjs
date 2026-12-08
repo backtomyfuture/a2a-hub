@@ -565,7 +565,10 @@ export class DeviceDaemon {
     return buildTaskPrompt(task, { ...opts, deviceId: this.deviceId });
   }
 
-  async _prepareRunDir(task, { executionHint = "", resumeAfterQuestion = false, resumeAfterReclaim = false } = {}) {
+  async _prepareRunDir(
+    task,
+    { executionHint = "", resumeAfterQuestion = false, resumeAfterReclaim = false, isResumingSession = false } = {}
+  ) {
     return await prepareTaskRunDir(task, {
       configDir: this.configDir,
       client: this.client,
@@ -573,6 +576,7 @@ export class DeviceDaemon {
       executionHint,
       resumeAfterQuestion,
       resumeAfterReclaim,
+      isResumingSession,
       logTag: "device-daemon",
       logger: this.logger,
     });
@@ -633,25 +637,30 @@ export class DeviceDaemon {
       }
     }
 
+    // SSOT 边界：执行端只认 Hub 下发的 task.model 与 task.thinking_level，绝不私自回退本地 worker.default_model / default_thinking
+    const requestedModel = String(task.model || "").trim();
     const prevSess = this.sessionStore.get(task.context_id, worker.key);
+    const prevModel = String(prevSess?.model || "").trim();
+    // 跨模型会话隔离：同上下文切换模型（含显式模型切回默认空模型）时严禁复用旧 CLI session，防止上下文与模型状态串台
+    const modelMismatch = Boolean(prevSess?.session_id && prevModel !== requestedModel);
     const isT3Worker = worker.platform === "t3" || worker.key === "t3";
     const executionHint = String(
       worker.prompt_hint || findCliSpec(worker.platform || worker.key)?.promptHint || ""
     ).trim();
-    const canResume = Boolean(prevSess?.session_id && worker.resume_command);
+    const canResume = Boolean(prevSess?.session_id && worker.resume_command && !modelMismatch);
     const hasNewAnswers = collectAnswersSinceLastQuestion(task.messages).length > 0;
     const resumeAfterQuestion = canResume && prevSess.last_task_id === task.id && hasNewAnswers;
     const resumeAfterReclaim = isT3Worker && canResume && prevSess.last_task_id === task.id && !hasNewAnswers;
+
     let { runDir, promptPath, promptText } = await this._prepareRunDir(task, {
       executionHint,
       resumeAfterQuestion,
       resumeAfterReclaim,
+      isResumingSession: canResume,
     });
     const activeTpl = canResume ? worker.resume_command : worker.command;
     // 命令模板已通过参数传入提示词时，不再向 stdin 重复注入 promptText
     const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(activeTpl || ""));
-    // SSOT 边界：执行端只认 Hub 下发的 task.model 与 task.thinking_level，绝不私自回退本地 worker.default_model / default_thinking
-    const requestedModel = String(task.model || "").trim();
     const rawThinking = normalizeThinkingLevel(task.thinking_level || "");
     const probed = this._probedCapabilities.get(worker.key);
     const catalog = Array.isArray(probed?.model_catalog)
@@ -674,7 +683,7 @@ export class DeviceDaemon {
       worker: workerForRender,
       prompt: promptText,
       promptFile: promptPath,
-      sessionId: prevSess?.session_id || "",
+      sessionId: canResume ? prevSess.session_id : "",
       model: requestedModel,
       thinkingLevel: requestedThinking,
     });
@@ -716,7 +725,7 @@ export class DeviceDaemon {
       );
 
     try {
-      let effectivePrevSessionId = prevSess?.session_id || "";
+      let effectivePrevSessionId = canResume ? prevSess.session_id : "";
       let res = await runWorkerProcess(cmd, usesPromptArg, promptText, runDir);
 
       // 续接失败且明确提示远端线程已不存在（仅限 T3 Worker，避免误伤其他 CLI 正文包含类似词句）时，
@@ -733,6 +742,7 @@ export class DeviceDaemon {
             executionHint,
             resumeAfterQuestion: false,
             resumeAfterReclaim: false,
+            isResumingSession: false,
           });
           runDir = freshRun.runDir;
           promptPath = freshRun.promptPath;

@@ -129,6 +129,7 @@ export function buildTaskPrompt(
     executionHint = "",
     resumeAfterQuestion = false,
     resumeAfterReclaim = false,
+    isResumingSession = false,
   } = {}
 ) {
   const parts = [];
@@ -160,10 +161,13 @@ export function buildTaskPrompt(
     parts.push("### 续接确认（任务因异常中断后重新认领）");
     parts.push("上一轮执行已在本线程创建会话但回执未成功提交中台；请检查本线程既有进度，若已完成请直接输出最终结论，若未完成请继续完成当前任务。");
   } else {
-    if (Array.isArray(task.context_history) && task.context_history.length > 0) {
+    // 本地 CLI 已通过 --resume 持有自身对话历史，续聊时不再重复拼入 context_history 避免叠罗汉
+    if (!isResumingSession && Array.isArray(task.context_history) && task.context_history.length > 0) {
       parts.push("### 同线程其他/前序任务记录（仅供参考，非你本节点身份）");
       for (const h of task.context_history) {
-        parts.push(`- [${h.to_agent_id} | ${h.state}] ${h.title}: ${h.summary || h.input_text}`);
+        const rawInput = String(h.input_text || "");
+        const inputFallback = rawInput.length > 1200 ? `${rawInput.slice(0, 1200)}…` : rawInput;
+        parts.push(`- [${h.to_agent_id} | ${h.state}] ${h.title}: ${h.summary || inputFallback}`);
       }
       parts.push("");
     }
@@ -220,6 +224,7 @@ export async function prepareTaskRunDir(
     executionHint = "",
     resumeAfterQuestion = false,
     resumeAfterReclaim = false,
+    isResumingSession = false,
     logTag = "daemon",
     logger = console,
   } = {}
@@ -307,6 +312,7 @@ export async function prepareTaskRunDir(
     executionHint,
     resumeAfterQuestion,
     resumeAfterReclaim,
+    isResumingSession,
   });
   const promptPath = path.join(runDir, "prompt.txt");
   fs.writeFileSync(promptPath, promptText, { mode: 0o600 });
