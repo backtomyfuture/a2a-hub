@@ -99,7 +99,7 @@ export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = unde
 
 export function buildTaskPrompt(
   task,
-  { agentId = "", deviceId = "", downloaded = [], failedDownloads = [], externalAttachments = [], inputPath = "" } = {}
+  { agentId = "", deviceId = "", downloaded = [], failedDownloads = [], externalAttachments = [], inputPath = "", isResumingSession = false } = {}
 ) {
   const parts = [];
   // 在指令开头固定写入当前执行节点的真实身份，防止同 Thread 多节点并发扇出时自报身份错位。
@@ -111,10 +111,13 @@ export function buildTaskPrompt(
   parts.push(`- 发起方：${task.from_node}`);
   parts.push("");
 
-  if (Array.isArray(task.context_history) && task.context_history.length > 0) {
+  // 本地 CLI 已通过 --resume 持有自身对话历史，续聊时不再重复拼入 context_history 避免叠罗汉
+  if (!isResumingSession && Array.isArray(task.context_history) && task.context_history.length > 0) {
     parts.push("### 同线程其他/前序任务记录（仅供参考，非你本节点身份）");
     for (const h of task.context_history) {
-      parts.push(`- [${h.to_agent_id} | ${h.state}] ${h.title}: ${h.summary || h.input_text}`);
+      const rawInput = String(h.input_text || "");
+      const inputFallback = rawInput.length > 1200 ? `${rawInput.slice(0, 1200)}…` : rawInput;
+      parts.push(`- [${h.to_agent_id} | ${h.state}] ${h.title}: ${h.summary || inputFallback}`);
     }
     parts.push("");
   }
@@ -163,7 +166,7 @@ export function buildTaskPrompt(
 
 export async function prepareTaskRunDir(
   task,
-  { configDir, client, agentId = "", deviceId = "", logTag = "daemon", logger = console } = {}
+  { configDir, client, agentId = "", deviceId = "", logTag = "daemon", logger = console, isResumingSession = false } = {}
 ) {
   const runDir = path.join(configDir, "runs", sanitizeSlug(task.id, "task"));
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
@@ -245,6 +248,7 @@ export async function prepareTaskRunDir(
     failedDownloads,
     externalAttachments,
     inputPath,
+    isResumingSession,
   });
   const promptPath = path.join(runDir, "prompt.txt");
   fs.writeFileSync(promptPath, promptText, { mode: 0o600 });

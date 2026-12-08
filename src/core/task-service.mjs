@@ -17,6 +17,7 @@ import {
   isCoordinatorRequested,
   isCoordinatorSubtask,
   isCoordinatorTask,
+  stripCoordinatorGuideText,
   stripUntrustedCoordinatorParams,
   summarizeThreadCoordinators,
 } from "./coordinator-service.mjs";
@@ -326,12 +327,15 @@ export class TaskService {
       const summary = t.receipt?.text || t.receipt?.summary || t.error_message || "";
       // 同轮并发扇出下仍在执行且尚无产出的兄弟任务，不注入其他节点的上下文前情，避免浪费 Token 与身份串联
       if (t.state === "working" && !String(summary).trim()) continue;
+      // 防止超长历史任务或含协作指引的轮次任务在普通线程中撑爆上下文
+      const rawInput = isCoordinatorTask(t) ? stripCoordinatorGuideText(t) : String(t.input_text || "");
+      const truncatedInput = rawInput.length > 1200 ? `${rawInput.slice(0, 1200)}…` : rawInput;
       history.push({
         task_id: t.id,
         to_agent_id: t.to_agent_id,
         from_node: t.from_node,
         title: t.title,
-        input_text: t.input_text,
+        input_text: truncatedInput,
         state: t.state,
         summary: String(summary).slice(0, 2400),
         created_at: t.created_at,
@@ -341,11 +345,22 @@ export class TaskService {
     return history.slice(-limit);
   }
 
-  getTaskDetail(taskId, { includeContextHistory = true } = {}) {
+  getTaskDetail(taskId, { includeContextHistory = true, compactForClaim = false } = {}) {
     const task = this.store.getTask(taskId);
     if (!task) return null;
-    const messages = this.store.listMessages(taskId);
-    const context_history = includeContextHistory ? this.buildContextHistory(task.context_id, task.id) : [];
+    const rawMessages = this.store.listMessages(taskId);
+    const isCoordRole = isCoordinatorSubtask(task) || isCoordinatorTask(task);
+    // claim 响应中消除与 task.input_text 完全重复的 dispatch 消息正文拷贝（DB 原记录与 GET /api/v1/tasks/:id 不受影响）
+    const messages = compactForClaim && task.input_text
+      ? rawMessages.map((m) =>
+          m.kind === "dispatch" && m.body === task.input_text ? { ...m, body: "" } : m
+        )
+      : rawMessages;
+    // 负责人轮次与协作子任务已各自持有完整上下文，跳过全线程 context_history 避免重复灌入与交叉污染
+    const context_history =
+      includeContextHistory && !(compactForClaim && isCoordRole)
+        ? this.buildContextHistory(task.context_id, task.id)
+        : [];
     return {
       ...task,
       receipt_quality: evaluateReceiptQuality(task),
@@ -380,6 +395,7 @@ export class TaskService {
     maxRetries = MAX_RETRIES,
     trustedFileIds = null,
     coordinator = null,
+    coordinatorExternalDataOffset = null,
     summarizeBy = "",
   } = {}) {
     const targetsRaw = Array.isArray(to) ? to : to ? [to] : [];
@@ -535,6 +551,12 @@ export class TaskService {
         let finalParams = { ...cleanBaseParams };
         if (coordConfig) {
           const deadlineSec = Number(coordConfig.deadline_sec || DEFAULT_COORDINATOR_DEADLINE_SEC);
+          const validExtOffset =
+            Number.isInteger(coordinatorExternalDataOffset) &&
+            coordinatorExternalDataOffset >= 0 &&
+            coordinatorExternalDataOffset <= finalInputText.length
+              ? coordinatorExternalDataOffset
+              : null;
           finalParams.coordinator = {
             _origin: COORDINATOR_ORIGIN,
             enabled: true,
@@ -547,6 +569,7 @@ export class TaskService {
             deadline_sec: deadlineSec,
             deadline_at: now + deadlineSec * 1000,
             guide_offset: finalInputText.length,
+            ...(validExtOffset !== null ? { external_data_offset: validExtOffset } : {}),
             wakeup_task_id: null,
             status: "running",
             current_round: 1,
@@ -750,7 +773,7 @@ export class TaskService {
       title: row.title,
     });
 
-    return { ...this.getTaskDetail(row.id, { includeContextHistory: true }), claim_token: claimToken };
+    return { ...this.getTaskDetail(row.id, { includeContextHistory: true, compactForClaim: true }), claim_token: claimToken };
   }
 
   // 认领归属与轮次令牌护栏：仅在 working 态校验；claim_token 不经公开读接口暴露，仅认领时下发给获胜方。
@@ -2022,10 +2045,12 @@ export class TaskService {
       : storedWatermark;
 
     const filterNoise = !includeWorking && !full;
+    const filterCoordSubtasks = !full;
     const rows = this.store.db.prepare(`
       SELECT * FROM tasks
       WHERE from_node = ? AND changed_seq > ?
       ${filterNoise ? "AND (state NOT IN ('submitted', 'working') OR (state = 'submitted' AND retry_count > 0))" : ""}
+      ${filterCoordSubtasks ? "AND NOT (source = 'coordinator_subtask' AND state NOT IN ('input-required', 'auth-required'))" : ""}
       ORDER BY changed_seq ASC
       LIMIT 200
     `).all(actorKey, effectiveSince);
@@ -2206,9 +2231,12 @@ export class TaskService {
     if (!agent) return null;
     const pendingTasks = this.store.listTasks({ to_agent_id: agent.id, state: "submitted", limit: 20 });
     const watermark = this.store.getWatermark(agent.id);
-    const leaderUpdatesRow = this.store.db.prepare(
-      "SELECT COUNT(*) AS cnt FROM tasks WHERE from_node = ? AND changed_seq > ? AND (state NOT IN ('submitted', 'working') OR (state = 'submitted' AND retry_count > 0))"
-    ).get(agent.id, watermark);
+    const leaderUpdatesRow = this.store.db.prepare(`
+      SELECT COUNT(*) AS cnt FROM tasks
+      WHERE from_node = ? AND changed_seq > ?
+        AND (state NOT IN ('submitted', 'working') OR (state = 'submitted' AND retry_count > 0))
+        AND NOT (source = 'coordinator_subtask' AND state NOT IN ('input-required', 'auth-required'))
+    `).get(agent.id, watermark);
     const leaderUpdatesCount = Number(leaderUpdatesRow?.cnt || 0);
 
     const mutedSchedules = this.store.listMutedScheduleIds(agent.id);

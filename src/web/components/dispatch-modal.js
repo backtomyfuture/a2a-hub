@@ -266,12 +266,17 @@ function renderQuickCoordinatorBoxContent(agents, selectedTargets) {
                 <span>限定总管可调用的 Agent（不勾选则允许调用全部已启用 Agent）</span>
                 <div class="step-agent-pills">
                   ${subAgents
-                    .map(
-                      (a) => `<label class="step-agent-pill">
+                    .map((a) => {
+                      const modelHint = effectiveAgentModel(a);
+                      const thinkHint = modelHint && a.default_thinking ? `/${a.default_thinking}` : "";
+                      const modelBadge = modelHint
+                        ? `<span class="muted" style="font-size:11px"> · ${escapeHtml(modelHint + thinkHint)}</span>`
+                        : "";
+                      return `<label class="step-agent-pill">
                         <input type="checkbox" name="coordinator_allowed_agents" data-coord-allowed value="${escapeHtml(a.id)}" ${allowedSet.has(a.id) ? "checked" : ""} />
-                        <span>${escapeHtml(agentDisplayName(a, a.id))}</span>
-                      </label>`
-                    )
+                        <span>${escapeHtml(agentDisplayName(a, a.id))}${modelBadge}</span>
+                      </label>`;
+                    })
                     .join("")}
                 </div>
               </div>`

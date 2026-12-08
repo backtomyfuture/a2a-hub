@@ -256,7 +256,7 @@ function renderParallelReconcileCards(detail, agentMap, enabledAgents, controlle
                   <div class="row" style="gap:4px;flex-wrap:wrap;margin-top:2px">
                     ${badgeHtml}
                     ${modelLabel ? `<span class="chip chip-model">${escapeHtml(modelLabel)}</span>` : ""}
-                    ${t.thinking_level ? `<span class="chip chip-thinking">${escapeHtml(t.thinking_level)}</span>` : ""}
+                    ${(t.thinking_level || t.receipt?.data?.effective_thinking) ? `<span class="chip chip-thinking">${escapeHtml(t.thinking_level || t.receipt.data.effective_thinking)}</span>` : ""}
                   </div>
                 </div>
               </div>
@@ -702,6 +702,20 @@ function renderCoordTreeNode(task, { agentMap, isRound = false, labelPrefix = ""
           ${agentAvatar(ag || { id: task.to_agent_id }, { size: "xs" })}
           <strong style="font-size:12px">${escapeHtml(agName)}</strong>
           ${pillHtml}
+          ${
+            task.model
+              ? `<span class="chip chip-model">${escapeHtml(task.model)}</span>`
+              : task.receipt?.data?.actual_model
+                ? `<span class="chip chip-model chip-model-auto" title="工具实际使用模型">${escapeHtml(task.receipt.data.actual_model)}</span>`
+                : ""
+          }
+          ${
+            task.thinking_level
+              ? `<span class="chip chip-thinking" title="思考等级">${escapeHtml(task.thinking_level)}</span>`
+              : task.receipt?.data?.effective_thinking
+                ? `<span class="chip chip-thinking" title="工具实际思考等级">${escapeHtml(task.receipt.data.effective_thinking)}</span>`
+                : ""
+          }
           ${!isRound && task.title ? `<span class="muted truncate" style="font-size:12px;max-width:260px">${escapeHtml(task.title)}</span>` : ""}
           ${durLabel ? `<span class="muted" style="font-size:11px">${escapeHtml(durLabel)}</span>` : ""}
         </div>
@@ -1159,7 +1173,13 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
                     ? `<span class="chip chip-model chip-model-auto" title="工具实际使用模型">${escapeHtml(t.receipt.data.actual_model)}</span>`
                     : ""
               }
-              ${t.thinking_level ? `<span class="chip chip-thinking" title="思考等级">${escapeHtml(t.thinking_level)}</span>` : ""}
+              ${
+                t.thinking_level
+                  ? `<span class="chip chip-thinking" title="思考等级">${escapeHtml(t.thinking_level)}</span>`
+                  : t.receipt?.data?.effective_thinking
+                    ? `<span class="chip chip-thinking" title="工具实际思考等级">${escapeHtml(t.receipt.data.effective_thinking)}</span>`
+                    : ""
+              }
               ${taskAttCount ? `<span class="attachment-tag">📎 ${taskAttCount}</span>` : ""}
             </div>
             <div class="row" style="gap:6px;flex-shrink:0">
@@ -1271,13 +1291,18 @@ export function extractSchedulePrefillFromThread(detail, _playbooks = []) {
     const rootTask = (Array.isArray(detail.tasks) ? detail.tasks : []).find((t) => t.id === coord.root_task_id) || detail.tasks?.[0] || null;
     const rawStr = String(rootTask?.input_text || baseName);
     const guideOffset = rootTask?.params?.coordinator?.guide_offset;
-    let rawInput = rawStr;
+    let rawSlice = rawStr;
     if (Number.isInteger(guideOffset) && guideOffset >= 0 && guideOffset <= rawStr.length) {
-      rawInput = rawStr.slice(0, guideOffset).trim();
+      rawSlice = rawStr.slice(0, guideOffset);
     } else {
       const markerIdx = rawStr.lastIndexOf("\n\n---\n【负责人异步协作指引】");
-      rawInput = (markerIdx >= 0 ? rawStr.slice(0, markerIdx) : rawStr).trim();
+      rawSlice = markerIdx >= 0 ? rawStr.slice(0, markerIdx) : rawStr;
     }
+    const extOffset = rootTask?.params?.coordinator?.external_data_offset;
+    if (Number.isInteger(extOffset) && extOffset >= 0 && extOffset <= rawSlice.length) {
+      rawSlice = rawSlice.slice(0, extOffset);
+    }
+    const rawInput = rawSlice.trim();
     const leaderId = coord.agent_id || rootTask?.to_agent_id || "";
     return {
       name: baseName,

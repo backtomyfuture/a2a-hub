@@ -475,13 +475,14 @@ export class DeviceDaemon {
     return buildTaskPrompt(task, { ...opts, deviceId: this.deviceId });
   }
 
-  async _prepareRunDir(task) {
+  async _prepareRunDir(task, { isResumingSession = false } = {}) {
     return await prepareTaskRunDir(task, {
       configDir: this.configDir,
       client: this.client,
       deviceId: this.deviceId,
       logTag: "device-daemon",
       logger: this.logger,
+      isResumingSession,
     });
   }
 
@@ -540,13 +541,20 @@ export class DeviceDaemon {
       }
     }
 
-    const { runDir, promptPath, promptText } = await this._prepareRunDir(task);
-    const prevSess = this.sessionStore.get(task.context_id, worker.key);
-    const activeTpl = prevSess?.session_id && worker.resume_command ? worker.resume_command : worker.command;
-    // 命令模板已通过参数传入提示词时，不再向 stdin 重复注入 promptText
-    const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(activeTpl || ""));
     // SSOT 边界：执行端只认 Hub 下发的 task.model 与 task.thinking_level，绝不私自回退本地 worker.default_model / default_thinking
     const requestedModel = String(task.model || "").trim();
+    const prevSess = this.sessionStore.get(task.context_id, worker.key);
+    const prevModel = String(prevSess?.model || "").trim();
+    // 跨模型会话隔离：同上下文切换模型（含显式模型切回默认空模型）时严禁复用旧 CLI session，防止上下文与模型状态串台
+    const modelMismatch = Boolean(prevSess?.session_id && prevModel !== requestedModel);
+    const canResume = Boolean(prevSess?.session_id && worker.resume_command && !modelMismatch);
+
+    const { runDir, promptPath, promptText } = await this._prepareRunDir(task, {
+      isResumingSession: canResume,
+    });
+    const activeTpl = canResume ? worker.resume_command : worker.command;
+    // 命令模板已通过参数传入提示词时，不再向 stdin 重复注入 promptText
+    const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(activeTpl || ""));
     const rawThinking = normalizeThinkingLevel(task.thinking_level || "");
     const probed = this._probedCapabilities.get(worker.key);
     const catalog = Array.isArray(probed?.model_catalog)
@@ -568,7 +576,7 @@ export class DeviceDaemon {
       worker: catalog.length ? { ...worker, model_catalog: catalog } : worker,
       prompt: promptText,
       promptFile: promptPath,
-      sessionId: prevSess?.session_id || "",
+      sessionId: canResume ? prevSess.session_id : "",
       model: requestedModel,
       thinkingLevel: requestedThinking,
     });
@@ -632,7 +640,7 @@ export class DeviceDaemon {
           usage: parsed.usage,
           data: {
             worker_key: worker.key,
-            session_id: parsed.sessionId || prevSess?.session_id || "",
+            session_id: parsed.sessionId || (canResume ? prevSess?.session_id : "") || "",
             requested_model: requestedModel,
             actual_model: parsed.actualModel || "",
             thinking_level: requestedThinking,
