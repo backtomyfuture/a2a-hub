@@ -889,3 +889,121 @@ test("DeviceDaemon: 心跳返回 input-required 不中止，且 runner 返回后
     fs.rmSync(devDir, { recursive: true, force: true });
   }
 });
+
+test("DeviceDaemon: 同模型续聊跳过 prompt 重复历史，切换模型与切回默认空模型时隔离 CLI session", async () => {
+  const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-dd-session-iso-"));
+  try {
+    const runRecords = [];
+    const daemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "iso-box",
+      hubUrl: "http://127.0.0.1:9",
+      token: "tok",
+      heartbeatIntervalMs: 5000,
+      client: {
+        async heartbeat() { return { ok: true }; },
+        async complete() {},
+        async fail() {},
+      },
+      runner: async (cmd) => {
+        const idx = runRecords.length + 1;
+        const promptArgMatch = cmd.match(/'([^']+)'$/) || [];
+        runRecords.push({ cmd, idx });
+        return {
+          code: 0,
+          stdout: JSON.stringify({ result: `ok_${idx}`, session_id: `sess_${idx}` }),
+          stderr: "",
+        };
+      },
+    });
+    daemon.workers = [
+      {
+        key: "cli",
+        name: "Mock CLI",
+        command: "mock-cli {model_args} -p {prompt_file}",
+        resume_command: "mock-cli --resume {session} {model_args} -p {prompt_file}",
+        model_flag: "--model",
+        approval_policy: "never",
+      },
+    ];
+
+    const ctxId = "ctx_model_iso";
+    const histItem = {
+      task_id: "t_prev",
+      to_agent_id: "iso-box--cli",
+      state: "completed",
+      title: "历史步骤",
+      summary: "HISTORICAL_CONTEXT_MARKER",
+    };
+
+    // 第 1 次：显式模型 gemini-4-neon-xhigh，无历史 session，应走 command 且 prompt.txt 保留 context_history
+    await daemon.executeTask({
+      id: "t_iso_1",
+      to_agent_id: "iso-box--cli",
+      context_id: ctxId,
+      from_node: "owner",
+      title: "第1轮",
+      input_text: "请用 neon 执行",
+      model: "gemini-4-neon-xhigh",
+      context_history: [histItem],
+      messages: [],
+    });
+    assert.equal(runRecords[0].cmd.includes("--resume"), false);
+    assert.equal(daemon.sessionStore.get(ctxId, "cli").session_id, "sess_1");
+    assert.equal(daemon.sessionStore.get(ctxId, "cli").model, "gemini-4-neon-xhigh");
+    const prompt1 = fs.readFileSync(path.join(devDir, "runs", "t_iso_1", "prompt.txt"), "utf8");
+    assert.ok(prompt1.includes("HISTORICAL_CONTEXT_MARKER"), "首次新建会话应保留 context_history");
+
+    // 第 2 次：同线程同模型 gemini-4-neon-xhigh，应触发 --resume sess_1 且 prompt.txt 跳过重复的 context_history
+    await daemon.executeTask({
+      id: "t_iso_2",
+      to_agent_id: "iso-box--cli",
+      context_id: ctxId,
+      from_node: "owner",
+      title: "第2轮同模型",
+      input_text: "继续执行",
+      model: "gemini-4-neon-xhigh",
+      context_history: [histItem],
+      messages: [],
+    });
+    assert.ok(runRecords[1].cmd.includes("--resume 'sess_1'") || runRecords[1].cmd.includes("--resume sess_1"));
+    const prompt2 = fs.readFileSync(path.join(devDir, "runs", "t_iso_2", "prompt.txt"), "utf8");
+    assert.equal(prompt2.includes("HISTORICAL_CONTEXT_MARKER"), false, "--resume 续聊时 prompt.txt 不得重复拼入 context_history");
+
+    // 第 3 次：同线程切换模型为 gemini-4-hydrogen-high，严禁复用 sess_1（不传 --resume），应开启新会话并更新 model
+    await daemon.executeTask({
+      id: "t_iso_3",
+      to_agent_id: "iso-box--cli",
+      context_id: ctxId,
+      from_node: "owner",
+      title: "第3轮切换模型",
+      input_text: "切换为 hydrogen",
+      model: "gemini-4-hydrogen-high",
+      context_history: [histItem],
+      messages: [],
+    });
+    assert.equal(runRecords[2].cmd.includes("--resume"), false, "切换模型时严禁传入 --resume 复用旧模型会话");
+    assert.equal(daemon.sessionStore.get(ctxId, "cli").session_id, "sess_3");
+    assert.equal(daemon.sessionStore.get(ctxId, "cli").model, "gemini-4-hydrogen-high");
+    const prompt3 = fs.readFileSync(path.join(devDir, "runs", "t_iso_3", "prompt.txt"), "utf8");
+    assert.ok(prompt3.includes("HISTORICAL_CONTEXT_MARKER"), "新建会话应重新提供 context_history");
+
+    // 第 4 次：从显式模型切回默认空模型 ""，同样不得复用 sess_3，且 SessionStore.model 应更新为 ""
+    await daemon.executeTask({
+      id: "t_iso_4",
+      to_agent_id: "iso-box--cli",
+      context_id: ctxId,
+      from_node: "owner",
+      title: "第4轮切回默认空模型",
+      input_text: "用默认模型",
+      model: "",
+      context_history: [histItem],
+      messages: [],
+    });
+    assert.equal(runRecords[3].cmd.includes("--resume"), false, "从显式模型切回空模型时严禁复用旧会话");
+    assert.equal(daemon.sessionStore.get(ctxId, "cli").session_id, "sess_4");
+    assert.equal(daemon.sessionStore.get(ctxId, "cli").model, "", "SessionStore 必须把 model 准确更新为空字符串");
+  } finally {
+    fs.rmSync(devDir, { recursive: true, force: true });
+  }
+});
