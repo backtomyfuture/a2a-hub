@@ -95,6 +95,11 @@ export async function handleTaskRoutes(ctx) {
         to: toList,
         summarizeBy,
         summarizePrompt: body.summarize_prompt || "",
+        summarizeModel: body.summarize_model || "",
+        summarizeThinkingLevel:
+          body.summarize_thinking_level !== undefined
+            ? body.summarize_thinking_level
+            : (body.summarizeThinkingLevel ?? ""),
         title: body.title || "",
         inputText: body.input_text ?? body.prompt ?? body.input ?? "",
         params: body.params || {},

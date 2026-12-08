@@ -120,6 +120,7 @@ async function handleSingleRpc(msg, ctx) {
         ...(Array.isArray(err?.available_models) ? { available_models: err.available_models } : {}),
         ...(err?.requested_model ? { requested_model: err.requested_model } : {}),
         ...(Array.isArray(err?.constraints) ? { constraints: err.constraints } : {}),
+        ...(err?.details && typeof err.details === "object" ? { details: err.details } : {}),
       };
       return {
         jsonrpc: "2.0",

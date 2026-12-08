@@ -9,7 +9,11 @@ import { uiIcon } from "../icons.js";
 import { store } from "../state.js";
 import {
   agentDisplayName,
+  bindAgentModelThinkingPair,
+  effectiveAgentModel,
   escapeHtml,
+  renderAgentModelThinkingPair,
+  resolveThinkingControlState,
   sortAgentsForDisplay,
 } from "../utils.js";
 import { pickSuggestedStepAgents, renderAgentPills } from "./agent-picker.js";
@@ -94,7 +98,7 @@ export function resolveHubTimezone() {
 }
 
 function makeEmptyStep() {
-  return { name: "", agents: [], instruction: "", gate: false };
+  return { name: "", agents: [], instruction: "", gate: false, model: "", thinking_level: "" };
 }
 
 function normalizeDraftStep(raw) {
@@ -105,11 +109,14 @@ function normalizeDraftStep(raw) {
         .filter(Boolean)
     ),
   ];
+  // 保留后端已配置的步级 model / thinking_level（含并行步），避免打开编辑并保存时被前端静默抹掉
   return {
     name: String(raw?.name || "").trim(),
     agents,
     instruction: String(raw?.instruction || "").trim(),
     gate: Boolean(raw?.gate),
+    model: String(raw?.model || "").trim(),
+    thinking_level: String(raw?.thinking_level || "").trim(),
   };
 }
 
@@ -155,10 +162,9 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
       }
     : null;
 
-  // 保留表单未直接展示的模板高级字段（如 MCP 设置的 max_retries / model / priority / params），避免 Web 编辑改名时静默丢失
+  // 保留表单未直接展示的模板高级字段（max_retries / priority / params），但不再保留已废弃的顶层 model
   const preserved = {};
   if (existing) {
-    if (tpl.model) preserved.model = String(tpl.model).trim();
     if (tpl.priority !== undefined && tpl.priority !== null && tpl.priority !== "") preserved.priority = tpl.priority;
     if (tpl.max_retries !== undefined && tpl.max_retries !== null && tpl.max_retries !== "") preserved.max_retries = tpl.max_retries;
     if (tpl.params && typeof tpl.params === "object" && !Array.isArray(tpl.params) && Object.keys(tpl.params).length) {
@@ -229,9 +235,12 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     steps,
     summarizeBy: existing ? String(tpl.summarize_by || "") : String(prefill?.summarize_by || ""),
     summarizePrompt: existing ? String(tpl.summarize_prompt || "") : String(prefill?.summarize_prompt || ""),
+    summarizeModel: existing ? String(tpl.summarize_model || "") : String(prefill?.summarize_model || ""),
+    summarizeThinkingLevel: existing
+      ? String(tpl.summarize_thinking_level || "")
+      : String(prefill?.summarize_thinking_level || ""),
     inputText: existing ? String(tpl.input_text || existing.summary || "") : String(prefill?.input_text || ""),
     timeoutSec: tpl.timeout_sec !== undefined && tpl.timeout_sec !== null ? String(tpl.timeout_sec) : "",
-    thinkingLevel: existing ? String(tpl.thinking_level || "") : String(prefill?.thinking_level || ""),
     runAfterSave: false,
   };
 }
@@ -323,12 +332,65 @@ export function renderHumanTimePicker(draft, { prefix = "sch" } = {}) {
   `;
 }
 
+function renderStepModelThinkingHtml(idx, st, agentMap) {
+  const stepAgents = Array.isArray(st?.agents) ? st.agents : [];
+  if (stepAgents.length >= 2) {
+    const fixedModel = String(st?.model || "").trim();
+    const fixedThinking = String(st?.thinking_level || "").trim();
+    if (fixedModel || fixedThinking) {
+      const desc = [fixedModel ? `模型 ${fixedModel}` : "", fixedThinking ? `思考 ${fixedThinking}` : ""].filter(Boolean).join(" · ");
+      return `
+        <div class="row-between dispatch-multi-model-hint" style="font-size:11px;min-height:28px;padding:4px 8px;gap:8px;flex-wrap:wrap">
+          <span>当前并行步已统一指定：<strong>${escapeHtml(desc)}</strong>（将同步下发给本步全部 Agent）</span>
+          <button type="button" class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px" data-sch-step-clear-model="${idx}">清除为各自默认</button>
+        </div>
+      `;
+    }
+    return `<div class="muted dispatch-multi-model-hint" style="font-size:11px;min-height:28px;padding:4px 8px">多位并行将各自使用自身默认模型与思考等级</div>`;
+  }
+  if (stepAgents.length !== 1) return "";
+  const targetAgent = agentMap.get(stepAgents[0]) || null;
+  return renderAgentModelThinkingPair({
+    agent: targetAgent,
+    modelValue: st?.model || "",
+    thinkingValue: st?.thinking_level || "",
+    selectId: `sch-step-${idx}-model-select`,
+    inputId: `sch-step-${idx}-model-input`,
+    inputName: `step_${idx}_model`,
+    thinkingBoxId: `sch-step-${idx}-thinking-box`,
+    thinkingSelectId: `sch-step-${idx}-thinking`,
+    thinkingName: `step_${idx}_thinking`,
+    warnId: `sch-step-${idx}-model-warn`,
+  });
+}
+
+function renderSummarizeModelSlotHtml(draft, agentMap) {
+  const sumBy = String(draft?.summarizeBy || "").trim();
+  if (!sumBy) return "";
+  const sumAgent = agentMap.get(sumBy) || null;
+  return renderAgentModelThinkingPair({
+    agent: sumAgent,
+    modelValue: draft.summarizeModel || "",
+    thinkingValue: draft.summarizeThinkingLevel || "",
+    selectId: "sch-summarize-model-select",
+    inputId: "sch-summarize-model-input",
+    inputName: "summarize_model",
+    thinkingBoxId: "sch-summarize-thinking-box",
+    thinkingSelectId: "sch-summarize-thinking",
+    thinkingName: "summarize_thinking_level",
+    warnId: "sch-summarize-model-warn",
+    modelLabel: "收尾模型（可选）",
+    thinkingLabel: "收尾思考等级（可选）",
+  });
+}
+
 export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
   void _devices;
   const steps = Array.isArray(draft.steps) && draft.steps.length ? draft.steps : [makeEmptyStep()];
   const atLimit = steps.length >= MAX_HUB_SCHEDULE_STEPS;
   const hasSummarize = Boolean(String(draft.summarizeBy || "").trim());
   const sortedAgents = sortAgentsForDisplay(agents);
+  const agentMap = new Map(sortedAgents.map((a) => [a.id, a]));
 
   return `
     <div class="stack-sm" data-sch-steps-editor>
@@ -384,6 +446,10 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
                   showPausedSuffix: true,
                   emptyHtml: `<div class="error-banner">暂无可用的 Agent，请先接入或恢复 Agent。</div>`,
                 })}
+
+                <div data-sch-step-model-slot="${idx}">
+                  ${renderStepModelThinkingHtml(idx, st, agentMap)}
+                </div>
 
                 <input
                   type="text"
@@ -559,6 +625,7 @@ export function renderHubSummarizeSection(draft, agents) {
   const selectableAgents = sortAgentsForDisplay(agents).filter(
     (a) => a.enabled || (draft.summarizeBy && a.id === draft.summarizeBy)
   );
+  const agentMap = new Map(selectableAgents.map((a) => [a.id, a]));
   return `
     <div class="summarize-box sch-summarize-box" data-sch-summarize-box>
       <div style="font-size:12px;font-weight:600">收尾与通知（可选）</div>
@@ -587,6 +654,9 @@ export function renderHubSummarizeSection(draft, agents) {
           />
         </label>
       </div>
+      <div class="sch-summarize-model-slot ${draft.summarizeBy ? "" : "hidden"}" data-sch-summarize-model-slot>
+        ${renderSummarizeModelSlotHtml(draft, agentMap)}
+      </div>
     </div>
   `;
 }
@@ -594,22 +664,11 @@ export function renderHubSummarizeSection(draft, agents) {
 export function renderHubAdvancedDetails(draft, { isCreate = false } = {}) {
   const hasAdv =
     Boolean(draft.timeoutSec) ||
-    Boolean(draft.thinkingLevel) ||
     (draft.timezone && draft.timezone !== resolveHubTimezone());
-  const curThinking = String(draft.thinkingLevel || "");
   return `
     <details class="adv-details" ${hasAdv && !isCreate ? "open" : ""}>
-      <summary>高级选项（时区 / 思考等级 / 超时）</summary>
+      <summary>高级选项（时区 / 超时）</summary>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-top:8px">
-        <label class="field">
-          <span>思考等级</span>
-          <select name="thinking_level" data-sch-adv="thinkingLevel">
-            <option value="" ${!curThinking ? "selected" : ""}>跟随默认</option>
-            ${["off", "low", "medium", "high", "max"]
-              .map((lv) => `<option value="${lv}" ${curThinking === lv ? "selected" : ""}>${lv}</option>`)
-              .join("")}
-          </select>
-        </label>
         <label class="field">
           <span>时区</span>
           <input type="text" name="timezone" data-sch-adv="timezone" value="${escapeHtml(draft.timezone)}" />
@@ -695,6 +754,9 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     });
   };
 
+  const effectiveAgents = Array.isArray(agents) && agents.length ? agents : (store.state?.agents || []);
+  const agentMap = new Map(effectiveAgents.map((a) => [a.id, a]));
+
   const syncStepsFromDom = () => {
     root.querySelectorAll("[data-sch-step-name]").forEach((el) => {
       const idx = Number(el.getAttribute("data-sch-step-name"));
@@ -708,6 +770,74 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       const idx = Number(el.getAttribute("data-sch-step-gate"));
       if (draft.steps[idx]) draft.steps[idx].gate = Boolean(el.checked);
     });
+    draft.steps.forEach((st, idx) => {
+      if (!st) return;
+      const mEl = root.querySelector(`#sch-step-${idx}-model-input`);
+      if (mEl) st.model = String(mEl.value || "").trim();
+      const tEl = root.querySelector(`#sch-step-${idx}-thinking`);
+      if (tEl && !tEl.disabled) st.thinking_level = String(tEl.value || "").trim();
+    });
+  };
+
+  const bindOneStepModelEvents = (idx) => {
+    const st = draft.steps[idx];
+    if (!st) return;
+    if ((st.agents || []).length >= 2) {
+      root.querySelector(`[data-sch-step-clear-model="${idx}"]`)?.addEventListener("click", () => {
+        if (!draft.steps[idx]) return;
+        draft.steps[idx].model = "";
+        draft.steps[idx].thinking_level = "";
+        const modelSlot = root.querySelector(`[data-sch-step-model-slot="${idx}"]`);
+        if (modelSlot) {
+          modelSlot.innerHTML = renderStepModelThinkingHtml(idx, draft.steps[idx], agentMap);
+          bindOneStepModelEvents(idx);
+        }
+      });
+      return;
+    }
+    if ((st.agents || []).length !== 1) return;
+    const targetAgent = agentMap.get(st.agents[0]) || null;
+    bindAgentModelThinkingPair({
+      root,
+      agent: targetAgent,
+      selectId: `sch-step-${idx}-model-select`,
+      inputId: `sch-step-${idx}-model-input`,
+      thinkingBoxId: `sch-step-${idx}-thinking-box`,
+      thinkingSelectId: `sch-step-${idx}-thinking`,
+      thinkingName: `step_${idx}_thinking`,
+      warnId: `sch-step-${idx}-model-warn`,
+      initialThinking: st.thinking_level || "",
+      onModelChange: (m) => {
+        if (draft.steps[idx]) draft.steps[idx].model = m;
+      },
+      onThinkingChange: (lv) => {
+        if (draft.steps[idx]) draft.steps[idx].thinking_level = lv;
+      },
+    });
+  };
+
+  const bindSummarizeModelEvents = () => {
+    const sumBy = String(draft.summarizeBy || "").trim();
+    if (!sumBy) return;
+    const sumAgent = agentMap.get(sumBy) || null;
+    bindAgentModelThinkingPair({
+      root,
+      agent: sumAgent,
+      selectId: "sch-summarize-model-select",
+      inputId: "sch-summarize-model-input",
+      thinkingBoxId: "sch-summarize-thinking-box",
+      thinkingSelectId: "sch-summarize-thinking",
+      thinkingName: "summarize_thinking_level",
+      warnId: "sch-summarize-model-warn",
+      thinkingLabel: "收尾思考等级（可选）",
+      initialThinking: draft.summarizeThinkingLevel || "",
+      onModelChange: (m) => {
+        draft.summarizeModel = m;
+      },
+      onThinkingChange: (lv) => {
+        draft.summarizeThinkingLevel = lv;
+      },
+    });
   };
 
   const rerenderStepsEditor = () => {
@@ -717,7 +847,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     }
     const slot = root.querySelector("[data-sch-steps-slot]");
     if (!slot) return;
-    slot.innerHTML = renderHubStepsEditor(draft, agents, devices, playbooks);
+    slot.innerHTML = renderHubStepsEditor(draft, effectiveAgents, devices, playbooks);
     bindStepsEvents();
   };
 
@@ -733,6 +863,8 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
           agents: Array.isArray(suggested[st.key]) && suggested[st.key].length ? suggested[st.key] : (st.default_agents || []),
           instruction: st.instruction || "",
           gate: Boolean(st.gate),
+          model: st.model || "",
+          thinking_level: st.thinking_level || "",
         })
       );
       rerenderStepsEditor();
@@ -782,18 +914,32 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       chk.addEventListener("change", () => {
         const idx = Number(chk.getAttribute("data-sch-step-agent"));
         if (!draft.steps[idx]) return;
+        const prevAgents = [...(draft.steps[idx].agents || [])];
         const checked = [];
         root.querySelectorAll(`[data-sch-step-agent="${idx}"]:checked`).forEach((el) => checked.push(el.value));
-        draft.steps[idx].agents = [...new Set(checked)];
+        const nextAgents = [...new Set(checked)];
+        draft.steps[idx].agents = nextAgents;
+        // 切换目标 Agent 或切为多人并行时重置步级模型/思考等级，避免把单节点模型带入并行或异构节点。
+        if (nextAgents.length !== 1 || (prevAgents.length === 1 && prevAgents[0] !== nextAgents[0])) {
+          draft.steps[idx].model = "";
+          draft.steps[idx].thinking_level = "";
+        }
         const badgeEl = root.querySelector(`[data-sch-step-badge="${idx}"]`);
-        if (badgeEl) badgeEl.classList?.toggle?.("pill-primary", draft.steps[idx].agents.length > 1);
+        if (badgeEl) badgeEl.classList?.toggle?.("pill-primary", nextAgents.length > 1);
         const hintEl = root.querySelector(`[data-sch-step-parallel-hint="${idx}"]`);
         if (hintEl) {
-          hintEl.textContent = `自动并行 ×${draft.steps[idx].agents.length}`;
-          hintEl.classList?.toggle?.("hidden", draft.steps[idx].agents.length <= 1);
+          hintEl.textContent = `自动并行 ×${nextAgents.length}`;
+          hintEl.classList?.toggle?.("hidden", nextAgents.length <= 1);
+        }
+        const modelSlot = root.querySelector(`[data-sch-step-model-slot="${idx}"]`);
+        if (modelSlot) {
+          modelSlot.innerHTML = renderStepModelThinkingHtml(idx, draft.steps[idx], agentMap);
+          bindOneStepModelEvents(idx);
         }
       });
     });
+
+    draft.steps.forEach((_, idx) => bindOneStepModelEvents(idx));
   };
 
   const syncRunAfterToggle = () => {
@@ -878,11 +1024,23 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
   bindTimeEvents();
   bindStepsEvents();
   bindCheckEvents();
+  bindSummarizeModelEvents();
   syncRunAfterToggle();
 
   root.querySelector("[data-sch-summarize-by]")?.addEventListener("change", (e) => {
+    const prevSum = String(draft.summarizeBy || "").trim();
     draft.summarizeBy = e.target.value;
+    if (!draft.summarizeBy || draft.summarizeBy !== prevSum) {
+      draft.summarizeModel = "";
+      draft.summarizeThinkingLevel = "";
+    }
     root.querySelector("[data-sch-summarize-prompt-wrap]")?.classList?.toggle?.("hidden", !draft.summarizeBy);
+    const sumSlot = root.querySelector("[data-sch-summarize-model-slot]");
+    if (sumSlot) {
+      sumSlot.classList?.toggle?.("hidden", !draft.summarizeBy);
+      sumSlot.innerHTML = renderSummarizeModelSlotHtml(draft, agentMap);
+      bindSummarizeModelEvents();
+    }
     // 切换收尾人会改变最后一步是否存在后续步骤，同步刷新步骤门禁勾选框显示
     syncStepsFromDom();
     rerenderStepsEditor();
@@ -920,6 +1078,17 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   if (!rawSteps.length) throw new Error("请至少保留 1 个执行步骤");
   if (rawSteps.length > MAX_HUB_SCHEDULE_STEPS) throw new Error(`最多支持 ${MAX_HUB_SCHEDULE_STEPS} 个执行步骤`);
 
+  const agentsMap = new Map((store.state?.agents || []).map((a) => [a.id, a]));
+  const resolveAllowedStepThinking = (agentId, stepModel, rawThinking) => {
+    const lv = String(rawThinking || "").trim();
+    if (!lv) return "";
+    const ag = agentsMap.get(agentId) || null;
+    if (!ag) return lv;
+    const activeModel = String(stepModel || "").trim() || effectiveAgentModel(ag);
+    const tState = resolveThinkingControlState(ag, activeModel);
+    return tState.visible && tState.supported ? lv : "";
+  };
+
   const sumBy = String(draft.summarizeBy || "").trim();
   const cleanSteps = rawSteps.map((st, idx) => {
     const stepAgents = [...new Set((st?.agents || []).map((x) => String(x || "").trim()).filter(Boolean))];
@@ -927,16 +1096,26 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     const stepName = String(st?.name || "").trim();
     const stepInstr = String(st?.instruction || "").trim();
     const hasNextStep = idx < rawSteps.length - 1 || Boolean(sumBy);
+    const isSingle = stepAgents.length === 1;
+    // 并行步若原本通过 MCP/API 显式配置了同步模型或思考等级，编辑保存时原样保留，绝不静默清空
+    const stepModel = String(st?.model || "").trim();
+    const stepThinking = isSingle
+      ? resolveAllowedStepThinking(stepAgents[0], stepModel, st?.thinking_level)
+      : String(st?.thinking_level || "").trim();
     return {
       ...(stepName ? { name: stepName } : {}),
       agents: stepAgents,
       ...(stepInstr ? { instruction: stepInstr } : {}),
+      ...(stepModel ? { model: stepModel } : {}),
+      ...(stepThinking ? { thinking_level: stepThinking } : {}),
       ...(st?.gate === true && hasNextStep ? { gate: true } : {}),
     };
   });
 
   const name = String(draft.name || "").trim() || inputText.replace(/\s+/g, " ").slice(0, 22) || "定时任务";
   const sumPrompt = String(draft.summarizePrompt || "").trim();
+  const sumModel = sumBy ? String(draft.summarizeModel || "").trim() : "";
+  const sumThinking = sumBy ? resolveAllowedStepThinking(sumBy, sumModel, draft.summarizeThinkingLevel) : "";
   // 先剥离原前置检查占用的 params 键，保留 MCP/用户自定义的非 check 参数；再按当前模式回填
   const baseParams =
     draft._preservedTemplateFields?.params && typeof draft._preservedTemplateFields.params === "object"
@@ -945,11 +1124,19 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   for (const staleKey of Array.isArray(draft.check?._initialCheckParamKeys) ? draft.check._initialCheckParamKeys : []) {
     delete baseParams[staleKey];
   }
+  const preservedCopy =
+    draft._preservedTemplateFields && typeof draft._preservedTemplateFields === "object"
+      ? { ...draft._preservedTemplateFields }
+      : {};
+  delete preservedCopy.model;
+  delete preservedCopy.thinking_level;
   const taskTemplate = {
-    ...(draft._preservedTemplateFields && typeof draft._preservedTemplateFields === "object" ? draft._preservedTemplateFields : {}),
+    ...preservedCopy,
     steps: cleanSteps,
     ...(sumBy ? { summarize_by: sumBy } : {}),
     ...(sumBy && sumPrompt ? { summarize_prompt: sumPrompt } : {}),
+    ...(sumBy && sumModel ? { summarize_model: sumModel } : {}),
+    ...(sumBy && sumThinking ? { summarize_thinking_level: sumThinking } : {}),
     title: `[定时] ${name}`,
     input_text: inputText,
   };
@@ -1059,8 +1246,6 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     const t = Math.trunc(Number(timeoutRaw));
     if (Number.isFinite(t) && t > 0) taskTemplate.timeout_sec = t;
   }
-  const thinkingVal = String(draft.thinkingLevel || "").trim();
-  if (thinkingVal) taskTemplate.thinking_level = thinkingVal;
 
   const tz = String(draft.timezone || resolveHubTimezone()).trim() || resolveHubTimezone();
   const init = !isCreate && draft._initialTiming ? draft._initialTiming : null;

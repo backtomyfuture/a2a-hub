@@ -1,5 +1,5 @@
 import { agentAvatar, agentStatusOf, uiIcon } from "../icons.js";
-import { agentSourceLabel, effectiveAgentModel, escapeHtml, formatRelativeTime, stateLabel } from "../utils.js";
+import { agentDisplayModelInfo, agentSourceLabel, escapeHtml, formatRelativeTime, stateLabel } from "../utils.js";
 
 const LIVE_STATE_PRIORITY = {
   working: 0,
@@ -79,7 +79,15 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
 
   const live = getAgentLiveTaskSummary(agent, tasks);
 
-  const displayModel = effectiveAgentModel(agent);
+  const modelInfo = agentDisplayModelInfo(agent);
+  const modelChipHtml =
+    modelInfo.source === "configured" && modelInfo.invalid
+      ? `<span class="chip pill-danger" title="当前中台配置的默认模型不在最新可用目录中，请点开重选">⚠ ${escapeHtml(modelInfo.model)}（已下线）</span>`
+      : modelInfo.source === "configured"
+        ? `<span class="chip chip-model">${escapeHtml(modelInfo.model)}</span>`
+        : modelInfo.source === "detected"
+          ? `<span class="chip chip-model is-detected" title="跟随终端自身默认模型">默认 · ${escapeHtml(modelInfo.model)}</span>`
+          : "";
 
   return `
     <article class="agent-card ${compactInDevice ? "is-in-device" : ""} ${agent.enabled ? "" : "is-paused"}" data-open-agent="${escapeHtml(agent.id)}">
@@ -99,7 +107,7 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
       ${commandError ? `<div class="agent-running is-warn truncate" title="${escapeHtml(commandError)}"><span class="status-dot is-warn"></span>${escapeHtml(commandError)}</div>` : ""}
 
       <div class="chip-row">
-        ${displayModel ? `<span class="chip chip-model">${escapeHtml(displayModel)}</span>` : ""}
+        ${modelChipHtml}
         ${agent.default_thinking ? `<span class="chip chip-thinking" title="默认思考等级">${escapeHtml(agent.default_thinking)}</span>` : ""}
         ${visibleTags.map((tag) => `<span class="chip">#${escapeHtml(tag)}</span>`).join("")}
         ${extraCount > 0 ? `<span class="chip">+${extraCount}</span>` : ""}

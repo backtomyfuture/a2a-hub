@@ -5,14 +5,14 @@ import path from "node:path";
 import {
   KNOWN_CLIS,
   buildValidatedWorkerSyncEntry,
-  detectConfiguredModels,
   detectDefaultModel,
+  detectDefaultThinking,
   discoverLocalWorkers,
   enrichWorkerSyncEntry,
   findCliSpec,
   loadWorkersJson,
   mergeDiscoveredWorkers,
-  probeCliModels,
+  probeCliModelCatalog,
   resolveSpecBinary,
   sanitizeSlug,
   saveWorkersJson,
@@ -41,6 +41,68 @@ function extractBinFromCommand(command) {
     return end > 1 ? raw.slice(1, end) : "";
   }
   return raw.split(/\s+/)[0] || "";
+}
+
+function saveWorkersJsonIfChanged(configDir, workers) {
+  const filePath = path.join(configDir, "workers.json");
+  const nextJson = JSON.stringify(workers, null, 2);
+  let prevJson = "";
+  try {
+    prevJson = fs.readFileSync(filePath, "utf8").trim();
+  } catch {
+    prevJson = "";
+  }
+  if (prevJson === nextJson.trim()) return false;
+  saveWorkersJson(configDir, workers);
+  return true;
+}
+
+// 并发探测本机 Worker 的实时模型目录与配置文件状态；只刷新能力快照，绝不修改 default_model / default_thinking。
+async function probeLocalWorkersCapabilities({ store, devId, workers, targetWorkerKey = "" }) {
+  const list = Array.isArray(workers) ? workers : [];
+  const entries = await Promise.all(
+    list.map(async (w) => {
+      if (!w || !w.key) return null;
+      if (targetWorkerKey && w.key !== targetWorkerKey) {
+        // 单点探测某一 Worker 时保留同一设备上其他已探测 Worker 的目录状态，防止意外退回未上报态
+        const prevAg = store.getAgent(`${devId}--${w.key}`);
+        if (prevAg?.capabilities_reported && Array.isArray(prevAg.model_catalog) && prevAg.model_catalog.length > 0) {
+          return buildValidatedWorkerSyncEntry(w, {
+            probedCatalog: prevAg.model_catalog,
+            capabilitiesReported: true,
+          });
+        }
+        return buildValidatedWorkerSyncEntry(w, { preserveExistingCatalog: true });
+      }
+
+      const spec = findCliSpec(w.platform || w.key);
+      const cmdBin = extractBinFromCommand(w.command);
+      const binPath =
+        (cmdBin && fs.existsSync(cmdBin) ? cmdBin : "") ||
+        (spec ? resolveSpecBinary(spec) : "") ||
+        cmdBin ||
+        "";
+      const probeRes = spec?.modelsCommand?.length ? await probeCliModelCatalog(spec, binPath) : null;
+      const entry = probeRes?.authoritative
+        ? buildValidatedWorkerSyncEntry(w, {
+            probedCatalog: probeRes,
+            probedDefaultModel: probeRes.detected_model || "",
+            capabilitiesReported: true,
+          })
+        : buildValidatedWorkerSyncEntry(w, {
+            probedCatalog: null,
+            preserveExistingCatalog: true,
+          });
+      w.models = [...entry.models];
+      w.detected_model = entry.detected_model;
+      w.detected_thinking = entry.detected_thinking;
+      if (!Array.isArray(w.thinking_levels) && spec?.thinking?.levels) {
+        w.thinking_levels = [...spec.thinking.levels];
+      }
+      return entry;
+    })
+  );
+  return entries.filter(Boolean);
 }
 
 export async function handleDeviceRoutes(ctx) {
@@ -167,9 +229,10 @@ export async function handleDeviceRoutes(ctx) {
         skills: spec.skills,
         tools: spec.tools,
         models,
-        default_model: detected,
+        default_model: "",
         detected_model: detected,
         default_thinking: "",
+        detected_thinking: detectDefaultThinking(spec.key),
         thinking_levels: Array.isArray(spec.thinking?.levels) ? [...spec.thinking.levels] : [],
         has_model_probe: Boolean(spec.modelsCommand?.length),
         model_flag: spec.modelFlag,
@@ -195,10 +258,12 @@ export async function handleDeviceRoutes(ctx) {
       const discovered = discoverLocalWorkers();
       const existing = loadWorkersJson(configDir);
       const merged = mergeDiscoveredWorkers(existing, discovered, { force: Boolean(body.force), repairBroken: true });
-      if (merged.added.length || merged.updated.length || merged.repaired.length || !fs.existsSync(path.join(configDir, "workers.json"))) {
-        saveWorkersJson(configDir, merged.workers);
+      // 本机扫描后同步刷新已有 Worker 的实时能力（不覆盖中台 default_model / default_thinking）
+      const syncEntries = await probeLocalWorkersCapabilities({ store, devId, workers: merged.workers });
+      if (merged.added.length || merged.updated.length || merged.repaired.length || syncEntries.length || !fs.existsSync(path.join(configDir, "workers.json"))) {
+        saveWorkersJsonIfChanged(configDir, merged.workers);
       }
-      const synced = store.syncDeviceWorkers(devId, merged.workers.map((w) => buildValidatedWorkerSyncEntry(w)), {});
+      const synced = store.syncDeviceWorkers(devId, syncEntries, {});
       return sendJson(res, 200, {
         ok: true,
         local: true,
@@ -218,6 +283,51 @@ export async function handleDeviceRoutes(ctx) {
     });
   }
 
+  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/refresh-capabilities$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (!requireOwner(res, actor)) return true;
+    const devId = m[1];
+    const dev = store.getDevice(devId);
+    if (!dev) return sendError(res, 404, "设备不存在", "not_found");
+
+    const body = await readJsonBody(req);
+    const workerKey = String(body.worker_key || body.workerKey || "").trim();
+    if (hubDeviceId && devId === hubDeviceId) {
+      const workers = loadWorkersJson(configDir);
+      if (workerKey && !workers.some((w) => w && w.key === workerKey)) {
+        return sendError(res, 404, `Worker 不存在: ${workerKey}`, "worker_not_found");
+      }
+      const syncEntries = await probeLocalWorkersCapabilities({ store, devId, workers, targetWorkerKey: workerKey });
+      if (workers.length > 0 || fs.existsSync(path.join(configDir, "workers.json"))) {
+        saveWorkersJsonIfChanged(configDir, workers);
+      }
+      const synced = store.syncDeviceWorkers(devId, syncEntries, {});
+      return sendJson(res, 200, {
+        ok: true,
+        local: true,
+        queued: false,
+        refreshed_count: workerKey ? 1 : syncEntries.length,
+        agents: synced?.agents || [],
+      });
+    }
+
+    broker.requestDeviceRefresh(devId, { workerKey });
+    const seq = store.nextSeq();
+    broker.publish({
+      type: "device.refresh_requested",
+      seq,
+      deviceId: devId,
+      ...(workerKey ? { workerKey } : {}),
+    });
+    return sendJson(res, 200, {
+      ok: true,
+      local: false,
+      queued: true,
+      online: broker.isDeviceOnline(dev),
+      ...(workerKey ? { worker_key: workerKey } : {}),
+    });
+  }
+
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers\/([A-Za-z0-9._-]+)\/probe-models$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
@@ -225,60 +335,38 @@ export async function handleDeviceRoutes(ctx) {
     const dev = store.getDevice(devId);
     if (!dev) return sendError(res, 404, "设备不存在", "not_found");
     if (!hubDeviceId || devId !== hubDeviceId) {
-      return sendError(
-        res,
-        400,
-        "仅支持本机设备按需探测可用模型，远端设备可运行 ah workers scan --probe-models",
-        "local_device_only"
-      );
+      // 远端设备通过长轮询信令队列下发刷新，零新连接唤醒远端节点
+      broker.requestDeviceRefresh(devId, { workerKey });
+      const seq = store.nextSeq();
+      broker.publish({ type: "device.refresh_requested", seq, deviceId: devId, workerKey });
+      return sendJson(res, 200, {
+        ok: true,
+        local: false,
+        queued: true,
+        online: broker.isDeviceOnline(dev),
+        worker_key: workerKey,
+      });
     }
     const workers = loadWorkersJson(configDir);
     const idx = workers.findIndex((w) => w && w.key === workerKey);
     if (idx < 0) return sendError(res, 404, `Worker 不存在: ${workerKey}`, "worker_not_found");
 
-    const cur = workers[idx];
-    const spec = findCliSpec(cur.platform || cur.key);
-    const cmdBin = extractBinFromCommand(cur.command);
-    const binPath =
-      (cmdBin && fs.existsSync(cmdBin) ? cmdBin : "") ||
-      (spec ? resolveSpecBinary(spec) : "") ||
-      cmdBin ||
-      "";
-    const probed = spec ? await probeCliModels(spec, binPath) : [];
-    const refreshedDetected = spec ? detectDefaultModel(spec.key) : "";
-    const configuredModels = spec ? detectConfiguredModels(spec.key) : [];
-    const detectedModel = refreshedDetected || cur.detected_model || "";
-    const mergedModels = [
-      ...new Set(
-        [
-          detectedModel,
-          ...probed,
-          ...configuredModels,
-          ...(Array.isArray(cur.models) ? cur.models : []),
-          ...(spec?.defaultModels || []),
-        ]
-          .map((x) => String(x || "").trim())
-          .filter(Boolean)
-      ),
-    ];
-
-    cur.models = mergedModels;
-    cur.detected_model = detectedModel;
-    if (!cur.default_model && detectedModel) {
-      cur.default_model = detectedModel;
-    }
-    if (!Array.isArray(cur.thinking_levels) && spec?.thinking?.levels) {
-      cur.thinking_levels = [...spec.thinking.levels];
-    }
-    saveWorkersJson(configDir, workers);
-    store.syncDeviceWorkers(devId, workers.map((w) => buildValidatedWorkerSyncEntry(w)), {});
+    const syncEntries = await probeLocalWorkersCapabilities({ store, devId, workers, targetWorkerKey: workerKey });
+    saveWorkersJsonIfChanged(configDir, workers);
+    store.syncDeviceWorkers(devId, syncEntries, {});
+    const targetEntry = syncEntries.find((e) => e.key === workerKey);
+    const updatedAgent = store.getAgent(`${devId}--${workerKey}`);
     return sendJson(res, 200, {
       ok: true,
+      local: true,
       worker_key: workerKey,
-      models: mergedModels,
-      default_model: cur.default_model || "",
-      detected_model: detectedModel,
-      probed_count: probed.length,
+      models: updatedAgent?.models || targetEntry?.models || [],
+      model_catalog: updatedAgent?.model_catalog || targetEntry?.model_catalog || [],
+      capabilities_reported: Boolean(updatedAgent?.capabilities_reported),
+      default_model: updatedAgent?.default_model || "",
+      detected_model: updatedAgent?.detected_model || "",
+      detected_thinking: updatedAgent?.metadata?.detected_thinking || "",
+      probed_count: targetEntry?.capabilities_reported ? targetEntry.model_catalog.length : 0,
     });
   }
 
@@ -322,6 +410,7 @@ export async function handleDeviceRoutes(ctx) {
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean);
+    const explicitDefaultModel = String(body.default_model || "").trim();
     const workerObj = {
       key,
       name,
@@ -331,7 +420,7 @@ export async function handleDeviceRoutes(ctx) {
       skills,
       tools: Array.isArray(body.tools) ? body.tools.map((s) => String(s).trim()).filter(Boolean) : [],
       models: Array.isArray(body.models) ? body.models.map((s) => String(s).trim()).filter(Boolean) : [],
-      default_model: String(body.default_model || "").trim(),
+      default_model: explicitDefaultModel,
       detected_model: detectedModel,
       default_thinking: defaultThinking,
       thinking_levels: thinkingLevels,
@@ -346,11 +435,31 @@ export async function handleDeviceRoutes(ctx) {
 
     if (isLocalHub) {
       const workers = loadWorkersJson(configDir);
+      const localWorkerDisk = {
+        ...workerObj,
+        // 本机 workers.json 不存默认模型/思考等级偏好，统一由中台 agents 表管理
+        default_model: "",
+        default_thinking: "",
+      };
       const idx = workers.findIndex((w) => w && w.key === key);
-      if (idx >= 0) workers[idx] = { ...workers[idx], ...workerObj };
-      else workers.push(workerObj);
+      if (idx >= 0) workers[idx] = { ...workers[idx], ...localWorkerDisk };
+      else workers.push(localWorkerDisk);
       saveWorkersJson(configDir, workers);
-      const synced = store.syncDeviceWorkers(devId, workers.map((w) => buildValidatedWorkerSyncEntry(w)), {});
+      let synced = store.syncDeviceWorkers(
+        devId,
+        workers.map((w) => buildValidatedWorkerSyncEntry(w, { preserveExistingCatalog: true })),
+        {}
+      );
+      if (explicitDefaultModel || defaultThinking) {
+        store.updateAgent(`${devId}--${key}`, {
+          ...(explicitDefaultModel ? { default_model: explicitDefaultModel } : {}),
+          ...(defaultThinking ? { default_thinking: defaultThinking } : {}),
+        });
+        synced = {
+          device: store.getDevice(devId),
+          agents: store.listAgents({ device_id: devId }),
+        };
+      }
       return sendJson(res, 201, {
         ok: true,
         local: true,
@@ -359,6 +468,8 @@ export async function handleDeviceRoutes(ctx) {
       });
     }
 
+    // SSOT 边界：远端 workers.json 不承载 default_model / default_thinking，接入命令不拼 --model / --thinking，
+    // 避免用户执行后同步到中台被静默忽略。
     const cliParts = [
       "ah workers add",
       `--key ${shellQuote(workerObj.key)}`,
@@ -368,17 +479,20 @@ export async function handleDeviceRoutes(ctx) {
     if (workerObj.resume_command) cliParts.push(`--resume ${shellQuote(workerObj.resume_command)}`);
     if (workerObj.cwd && workerObj.cwd !== "~") cliParts.push(`--cwd ${shellQuote(workerObj.cwd)}`);
     if (workerObj.summary) cliParts.push(`--summary ${shellQuote(workerObj.summary)}`);
-    if (workerObj.default_model) cliParts.push(`--model ${shellQuote(workerObj.default_model)}`);
-    if (workerObj.default_thinking) cliParts.push(`--thinking ${shellQuote(workerObj.default_thinking)}`);
     if (workerObj.model_flag) cliParts.push(`--model-flag ${shellQuote(workerObj.model_flag)}`);
     if (workerObj.skills.length) cliParts.push(`--skills ${shellQuote(workerObj.skills.join(","))}`);
     if (workerObj.approval_policy !== "never") cliParts.push(`--approval ${shellQuote(workerObj.approval_policy)}`);
+    const modelNotice =
+      explicitDefaultModel || defaultThinking
+        ? "默认模型与思考等级由中台统一管理，远端 Worker 上线后请在 Agent 详情抽屉中设置。"
+        : "";
 
     return sendJson(res, 200, {
       ok: true,
       local: false,
-      worker: workerObj,
+      worker: { ...workerObj, default_model: "", default_thinking: "" },
       cli_command: cliParts.join(" "),
+      ...(modelNotice ? { model_notice: modelNotice } : {}),
     });
   }
 
@@ -389,24 +503,47 @@ export async function handleDeviceRoutes(ctx) {
       return sendError(res, 403, "无权同步其他设备", "forbidden");
     }
     const body = await readJsonBody(req);
-    const isLocalHubDevice = Boolean(hubDeviceId && devId === hubDeviceId && fs.existsSync(path.join(configDir, "workers.json")));
-    const incomingByKey = new Map(
-      (Array.isArray(body.workers) ? body.workers : [])
-        .filter((w) => w && w.key)
-        .map((w) => [String(w.key), w])
-    );
-    const workers = isLocalHubDevice
-      ? loadWorkersJson(configDir).map((w) => {
-          const incoming = incomingByKey.get(String(w.key));
-          const incomingErr = incoming?.metadata?.command_error;
-          return enrichWorkerSyncEntry(
-            w,
-            incomingErr !== undefined ? { commandError: incomingErr } : {}
-          );
-        })
-      : Array.isArray(body.workers)
-        ? body.workers
-        : [];
+    // 安全边界：本机 Hub 设备始终只信磁盘 workers.json（即使文件尚不存在也同步为空，绝不回退信任请求体）
+    const isLocalHubDevice = Boolean(hubDeviceId && devId === hubDeviceId);
+    let workers;
+    if (isLocalHubDevice) {
+      // 安全边界：本机 Hub 设备的 Worker 清单与名称/角色/技能/审批策略严格只信磁盘 workers.json，
+      // 严禁通过请求体增删本机 Worker 或篡改配置；仅对磁盘已有同 key Worker 合并本机守护进程上报的 command_error 与能力目录。
+      const incomingByKey = new Map(
+        (Array.isArray(body.workers) ? body.workers : [])
+          .filter((w) => w && typeof w === "object" && String(w.key || "").trim())
+          .map((w) => [String(w.key).trim(), w])
+      );
+      workers = loadWorkersJson(configDir).map((diskW) => {
+        const inc = incomingByKey.get(String(diskW?.key || "").trim());
+        const incomingErr = inc?.metadata?.command_error;
+        const errOpt = incomingErr !== undefined ? { commandError: incomingErr } : {};
+        if (!inc) return enrichWorkerSyncEntry(diskW, { preserveExistingCatalog: true });
+        if (inc.force_clear_capabilities) {
+          return enrichWorkerSyncEntry(diskW, {
+            ...errOpt,
+            probedCatalog: null,
+            capabilitiesReported: false,
+            forceClearCapabilities: true,
+          });
+        }
+        const hasAuthCatalog =
+          Boolean(inc.capabilities_reported) &&
+          ((Array.isArray(inc.model_catalog) && inc.model_catalog.length > 0) ||
+            (Array.isArray(inc.models) && inc.models.length > 0));
+        if (hasAuthCatalog) {
+          return enrichWorkerSyncEntry(diskW, {
+            ...errOpt,
+            probedCatalog: Array.isArray(inc.model_catalog) && inc.model_catalog.length > 0 ? inc.model_catalog : inc.models,
+            probedDefaultModel: String(inc.detected_model || "").trim(),
+            capabilitiesReported: true,
+          });
+        }
+        return enrichWorkerSyncEntry(diskW, { ...errOpt, preserveExistingCatalog: true });
+      });
+    } else {
+      workers = Array.isArray(body.workers) ? body.workers : [];
+    }
     const synced = store.syncDeviceWorkers(devId, workers, {
       platform: body.platform,
       os_info: body.os_info,
@@ -431,14 +568,23 @@ export async function handleDeviceRoutes(ctx) {
     store.touchDeviceSeen(devId);
     const since = Number(url.searchParams.get("since") || 0);
     const timeout = Number(url.searchParams.get("timeout") || 30);
+    const pendingRefresh = broker.consumeDeviceRefresh(devId);
+    const refreshFields = (reqObj) =>
+      reqObj
+        ? {
+            refresh_capabilities: true,
+            ...(reqObj.worker_key ? { refresh_worker_key: reqObj.worker_key } : {}),
+          }
+        : {};
     if (!dev.enabled) {
       return sendJson(res, 200, {
         ok: true,
         seq: broker.currentSeq(),
-        woke: false,
+        woke: Boolean(pendingRefresh),
         paused: true,
         pending_count: 0,
         tasks: [],
+        ...refreshFields(pendingRefresh),
       });
     }
     const devAgents = store.listAgents({ device_id: devId });
@@ -448,13 +594,14 @@ export async function handleDeviceRoutes(ctx) {
     const pendingNow = enabledIds.length
       ? store.listTasks({ to_agent_ids: enabledIds, state: "submitted", order: "asc", limit: 50 })
       : [];
-    if (pendingNow.length > 0 || timeout <= 0) {
+    if (pendingNow.length > 0 || pendingRefresh || timeout <= 0) {
       return sendJson(res, 200, {
         ok: true,
         seq: broker.currentSeq(),
-        woke: pendingNow.length > 0,
+        woke: pendingNow.length > 0 || Boolean(pendingRefresh),
         pending_count: pendingNow.length,
         tasks: pendingNow,
+        ...refreshFields(pendingRefresh),
       });
     }
 
@@ -476,6 +623,7 @@ export async function handleDeviceRoutes(ctx) {
     }
     if (waitRes.aborted || ac.signal.aborted || res.destroyed || res.writableEnded) return true;
     store.touchDeviceSeen(devId);
+    const refreshAfter = broker.consumeDeviceRefresh(devId);
     const devAgentsAfter = store.listAgents({ device_id: devId });
     const enabledAfter = devAgentsAfter.filter((a) => a.enabled).map((a) => a.id);
     const tasksAfter = enabledAfter.length
@@ -486,6 +634,7 @@ export async function handleDeviceRoutes(ctx) {
       ...waitRes,
       pending_count: tasksAfter.length,
       tasks: tasksAfter,
+      ...refreshFields(refreshAfter),
     });
   }
   return false;

@@ -159,26 +159,56 @@ export async function handleAgentRoutes(ctx) {
     if (Array.isArray(body.runtime_modes)) patch.runtime_modes = body.runtime_modes;
     if (Array.isArray(body.constraints)) patch.constraints = body.constraints;
     if (body.capabilities_reported !== undefined) patch.capabilities_reported = Boolean(body.capabilities_reported);
-    if (body.default_model !== undefined) {
-      if (!isValidModelInput(body.default_model)) {
-        return sendError(res, 400, `非法模型参数: ${String(body.default_model).slice(0, 40)}`, "invalid_model");
-      }
-      patch.default_model = String(body.default_model ?? "").trim();
-    }
+    const isOwnerActor = actor.kind === "owner";
+    let reportedDetectedModel;
     if (body.detected_model !== undefined) {
       if (!isValidModelInput(body.detected_model)) {
         return sendError(res, 400, `非法模型参数: ${String(body.detected_model).slice(0, 40)}`, "invalid_model");
       }
-      patch.detected_model = String(body.detected_model ?? "").trim();
+      reportedDetectedModel = String(body.detected_model ?? "").trim();
+    }
+    if (body.default_model !== undefined) {
+      if (!isValidModelInput(body.default_model)) {
+        return sendError(res, 400, `非法模型参数: ${String(body.default_model).slice(0, 40)}`, "invalid_model");
+      }
+      const normModel = String(body.default_model ?? "").trim();
+      // SSOT 边界：Agent 自身 register 仅上报能力与探测事实，绝不覆写机主在中台设置的 default_model
+      if (isOwnerActor) {
+        patch.default_model = normModel;
+      } else if (reportedDetectedModel === undefined && normModel) {
+        reportedDetectedModel = normModel;
+      }
+    }
+    if (reportedDetectedModel !== undefined) {
+      patch.detected_model = reportedDetectedModel;
+    }
+
+    let reportedDetectedThinking;
+    if (body.detected_thinking !== undefined) {
+      reportedDetectedThinking = normalizeThinkingLevel(body.detected_thinking, { strict: true });
     }
     if (body.default_thinking !== undefined) {
-      patch.default_thinking = normalizeThinkingLevel(body.default_thinking, { strict: true });
+      const normThinking = normalizeThinkingLevel(body.default_thinking, { strict: true });
+      // SSOT 边界：Agent 自身 register 绝不覆写机主在中台设置的 default_thinking，仅作探测事实参考
+      if (isOwnerActor) {
+        patch.default_thinking = normThinking;
+      } else if (reportedDetectedThinking === undefined && normThinking) {
+        reportedDetectedThinking = normThinking;
+      }
     }
     if (body.thinking_levels !== undefined) {
       patch.thinking_levels = normalizeThinkingLevelsList(body.thinking_levels);
     }
-    if (body.metadata && typeof body.metadata === "object") {
-      patch.metadata = { ...(existing.metadata || {}), ...body.metadata };
+    if ((body.metadata && typeof body.metadata === "object") || reportedDetectedThinking !== undefined) {
+      const nextMeta = {
+        ...(existing.metadata || {}),
+        ...(body.metadata && typeof body.metadata === "object" ? body.metadata : {}),
+      };
+      if (reportedDetectedThinking !== undefined) {
+        if (reportedDetectedThinking) nextMeta.detected_thinking = reportedDetectedThinking;
+        else delete nextMeta.detected_thinking;
+      }
+      patch.metadata = nextMeta;
     }
     const wasOnline = broker.isAgentOnline(existing);
     const updated = store.updateAgent(targetId, patch);
@@ -245,27 +275,27 @@ export async function handleAgentRoutes(ctx) {
         return sendError(res, 400, "控制端请通过撤销授权接口管理，不可修改配置", "controller_forbidden");
       }
       const updated = store.updateAgent(agentId, patch);
+      // SSOT 边界：default_model / default_thinking 仅写中台 agents 表，不再回写本机 workers.json，消除本机与远端分裂。
       if (hubDeviceId && existing.kind === "device-worker" && existing.device_id === hubDeviceId) {
         const workers = loadWorkersJson(configDir);
         const idx = workers.findIndex((w) => w && w.key === existing.worker_key);
         if (idx >= 0) {
           const cur = workers[idx];
-          if (patch.name !== undefined) cur.name = String(patch.name);
-          if (patch.summary !== undefined) cur.summary = String(patch.summary);
-          if (patch.role !== undefined) cur.role = String(patch.role);
-          if (Array.isArray(patch.skills)) cur.skills = patch.skills;
-          if (Array.isArray(patch.models)) cur.models = updated.models;
-          if (patch.default_model !== undefined) cur.default_model = updated.default_model;
-          if (patch.default_thinking !== undefined) cur.default_thinking = updated.default_thinking;
-          if (patch.thinking_levels !== undefined) cur.thinking_levels = updated.thinking_levels;
-          if (patch.approval_policy !== undefined) cur.approval_policy = String(patch.approval_policy);
-          if (patch.enabled !== undefined) cur.enabled = Boolean(patch.enabled);
-          if (patch.command !== undefined && String(patch.command).trim()) cur.command = String(patch.command).trim();
-          if (patch.resume_command !== undefined) cur.resume_command = String(patch.resume_command).trim();
-          if (patch.cwd !== undefined && String(patch.cwd).trim()) cur.cwd = String(patch.cwd).trim();
-          if (patch.model_flag !== undefined) cur.model_flag = String(patch.model_flag).trim();
-          if (patch.timeout_sec !== undefined && Number(patch.timeout_sec) > 0) cur.timeout_sec = Number(patch.timeout_sec);
-          saveWorkersJson(configDir, workers);
+          let localChanged = false;
+          if (patch.name !== undefined) { cur.name = String(patch.name); localChanged = true; }
+          if (patch.summary !== undefined) { cur.summary = String(patch.summary); localChanged = true; }
+          if (patch.role !== undefined) { cur.role = String(patch.role); localChanged = true; }
+          if (Array.isArray(patch.skills)) { cur.skills = patch.skills; localChanged = true; }
+          if (Array.isArray(patch.models)) { cur.models = updated.models; localChanged = true; }
+          if (patch.thinking_levels !== undefined) { cur.thinking_levels = updated.thinking_levels; localChanged = true; }
+          if (patch.approval_policy !== undefined) { cur.approval_policy = String(patch.approval_policy); localChanged = true; }
+          if (patch.enabled !== undefined) { cur.enabled = Boolean(patch.enabled); localChanged = true; }
+          if (patch.command !== undefined && String(patch.command).trim()) { cur.command = String(patch.command).trim(); localChanged = true; }
+          if (patch.resume_command !== undefined) { cur.resume_command = String(patch.resume_command).trim(); localChanged = true; }
+          if (patch.cwd !== undefined && String(patch.cwd).trim()) { cur.cwd = String(patch.cwd).trim(); localChanged = true; }
+          if (patch.model_flag !== undefined) { cur.model_flag = String(patch.model_flag).trim(); localChanged = true; }
+          if (patch.timeout_sec !== undefined && Number(patch.timeout_sec) > 0) { cur.timeout_sec = Number(patch.timeout_sec); localChanged = true; }
+          if (localChanged) saveWorkersJson(configDir, workers);
         }
       }
       return sendJson(res, 200, { ok: true, agent: updated });

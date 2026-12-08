@@ -42,6 +42,11 @@ export const api = {
     apiFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/workers`, { method: "POST", body: payload }),
   scanDeviceWorkers: (deviceId, payload = {}) =>
     apiFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/workers/scan`, { method: "POST", body: payload }),
+  refreshDeviceCapabilities: (deviceId, { workerKey = "" } = {}) =>
+    apiFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/refresh-capabilities`, {
+      method: "POST",
+      body: workerKey ? { worker_key: workerKey } : {},
+    }),
   probeWorkerModels: (deviceId, workerKey) =>
     apiFetch(
       `/api/v1/devices/${encodeURIComponent(deviceId)}/workers/${encodeURIComponent(workerKey)}/probe-models`,

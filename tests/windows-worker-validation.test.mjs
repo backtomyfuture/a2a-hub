@@ -284,53 +284,67 @@ test("DeviceDaemon -> Hub: 命令不可执行时名录标异常、派单拦截�
   }
 });
 
-test("POSIX 回归 (B1) 与 Windows 边界 (R3/R4/R6): 环境变量前缀、相对 cwd、~、./run.sh 与带点命令名/非白名单后缀", () => {
-  // 1) POSIX 手写命令全部正常通过，不误判、不阻断、不被 repairBroken 覆盖
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-posix-b1-"));
-  const workDir = path.join(tmpDir, "work");
-  const binDir = path.join(tmpDir, "bin");
-  fs.mkdirSync(workDir, { recursive: true });
-  fs.mkdirSync(binDir, { recursive: true });
-  try {
-    const mockClaude = path.join(binDir, "claude");
-    fs.writeFileSync(mockClaude, "#!/bin/sh\necho ok\n", { mode: 0o755 });
-    const runSh = path.join(workDir, "run.sh");
-    fs.writeFileSync(runSh, "#!/bin/sh\necho ok\n", { mode: 0o755 });
-    fs.writeFileSync(path.join(workDir, "agent.js"), "console.log('ok');\n");
-    fs.writeFileSync(path.join(tmpDir, "home-agent.js"), "console.log('ok');\n");
-
-    const env = { PATH: `${binDir}:${path.dirname(process.execPath)}` };
-    const cases = [
-      { key: "c1", command: "FOO=1 BAR=2 claude -p {prompt}", cwd: workDir },
-      { key: "c2", command: `${JSON.stringify(process.execPath)} agent.js {prompt}`, cwd: workDir },
-      { key: "c3", command: `${JSON.stringify(process.execPath)} ./agent.js {prompt}`, cwd: workDir },
-      { key: "c4", command: `${JSON.stringify(process.execPath)} ~/home-agent.js {prompt}`, cwd: workDir },
-      { key: "c5", command: "./run.sh {prompt}", cwd: workDir },
-    ];
-    for (const w of cases) {
-      const res = validateWorkerCommand(w, { platform: "darwin", env, homeDir: tmpDir });
-      assert.equal(res.ok, true, `POSIX 合法命令 ${w.command} 不得误判失败，实际: ${JSON.stringify(res)}`);
-      assert.equal(res.blocking, false);
-    }
-
-    // POSIX 下即使某条自定义命令 not_found，也不得设 blocking=true 或被 repairBroken 覆盖
-    const customMissing = { key: "claude", command: "my-shell-fn -p {prompt}", cwd: workDir, enabled: true };
-    const checkPosixMissing = validateWorkerCommand(customMissing, { platform: "darwin", env, homeDir: tmpDir });
-    assert.equal(checkPosixMissing.ok, false);
-    assert.equal(checkPosixMissing.blocking, false, "POSIX not_found 不得阻断或覆盖手写命令");
-    const mergedPosix = mergeDiscoveredWorkers(
-      [customMissing],
-      [{ key: "claude", command: `${mockClaude} -p {prompt}` }],
-      {
-        repairBroken: true,
-        validateFn: (w) => validateWorkerCommand(w, { platform: "darwin", env, homeDir: tmpDir }),
+function makeVirtualPosixFs(filesSet) {
+  const normalized = new Set([...filesSet].map((p) => String(p || "")));
+  return {
+    statSync(p) {
+      if (normalized.has(String(p || ""))) {
+        return { isFile: () => true, size: 128 };
       }
-    );
-    assert.equal(mergedPosix.repaired.length, 0);
-    assert.equal(mergedPosix.workers[0].command, "my-shell-fn -p {prompt}");
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+      const err = new Error(`ENOENT: ${p}`);
+      err.code = "ENOENT";
+      throw err;
+    },
+    existsSync(p) {
+      return normalized.has(String(p || ""));
+    },
+    accessSync() {},
+  };
+}
+
+test("POSIX 回归 (B1) 与 Windows 边界 (R3/R4/R6): 环境变量前缀、相对 cwd、~、./run.sh 与带点命令名/非白名单后缀", () => {
+  // 1) POSIX 手写命令全部正常通过，不误判、不阻断、不被 repairBroken 覆盖（使用纯 POSIX 虚拟文件系统，避免 Windows 盘符冒号切裂 PATH）
+  const tmpDir = "/tmp/ah-test-posix-b1";
+  const workDir = `${tmpDir}/work`;
+  const binDir = `${tmpDir}/bin`;
+  const mockClaude = `${binDir}/claude`;
+  const mockNode = "/usr/local/bin/node";
+  const posixFs = makeVirtualPosixFs([
+    mockClaude,
+    mockNode,
+    `${workDir}/run.sh`,
+    `${workDir}/agent.js`,
+    `${tmpDir}/home-agent.js`,
+  ]);
+  const env = { PATH: `${binDir}:/usr/local/bin` };
+  const cases = [
+    { key: "c1", command: "FOO=1 BAR=2 claude -p {prompt}", cwd: workDir },
+    { key: "c2", command: `"${mockNode}" agent.js {prompt}`, cwd: workDir },
+    { key: "c3", command: `"${mockNode}" ./agent.js {prompt}`, cwd: workDir },
+    { key: "c4", command: `"${mockNode}" ~/home-agent.js {prompt}`, cwd: workDir },
+    { key: "c5", command: "./run.sh {prompt}", cwd: workDir },
+  ];
+  for (const w of cases) {
+    const res = validateWorkerCommand(w, { platform: "darwin", env, homeDir: tmpDir, fsImpl: posixFs });
+    assert.equal(res.ok, true, `POSIX 合法命令 ${w.command} 不得误判失败，实际: ${JSON.stringify(res)}`);
+    assert.equal(res.blocking, false);
   }
+
+  // POSIX 下即使某条自定义命令 not_found，也不得设 blocking=true 或被 repairBroken 覆盖
+  const customMissing = { key: "claude", command: "my-shell-fn -p {prompt}", cwd: workDir, enabled: true };
+  const checkPosixMissing = validateWorkerCommand(customMissing, { platform: "darwin", env, homeDir: tmpDir, fsImpl: posixFs });
+  assert.equal(checkPosixMissing.ok, false);
+  assert.equal(checkPosixMissing.blocking, false, "POSIX not_found 不得阻断或覆盖手写命令");
+  const mergedPosix = mergeDiscoveredWorkers(
+    [customMissing],
+    [{ key: "claude", command: `${mockClaude} -p {prompt}` }],
+    {
+      repairBroken: true,
+      validateFn: (w) => validateWorkerCommand(w, { platform: "darwin", env, homeDir: tmpDir, fsImpl: posixFs }),
+    }
+  );
+  assert.equal(mergedPosix.repaired.length, 0);
+  assert.equal(mergedPosix.workers[0].command, "my-shell-fn -p {prompt}");
 
   // 2) Windows 带点命令名（python3.11）、非白名单 PATHEXT（.VBS/.JS）与带空格路径（R3/R4）
   const winFs = makeVirtualWinFs([

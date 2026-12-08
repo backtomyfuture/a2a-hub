@@ -11,9 +11,12 @@ import {
   clampTimeoutSec,
   enrichWorkerSyncEntry,
   findCliSpec,
+  getCliConfigPathsForWorker,
   loadConfigJson,
   loadWorkersJson,
+  probeCliModelCatalog,
   resolveClientToken,
+  resolveSpecBinary,
   sanitizeCommandError,
   sanitizeSlug,
   taskHeartbeatIntervalMs,
@@ -26,7 +29,7 @@ import { runDetachedCommand } from "../core/proc.mjs";
 import { formatCliFailure, parseCliOutput, renderWorkerCommand } from "../core/receipt.mjs";
 import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
-import { buildThinkingArgs, normalizeThinkingLevel } from "../core/thinking.mjs";
+import { buildThinkingArgs, isThinkingEmbeddedInModel, normalizeThinkingLevel } from "../core/thinking.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
 import { buildTaskPrompt, isClaimConflictError, prepareTaskRunDir, sleepAbortable, startTaskHeartbeat } from "./task-runner.mjs";
 
@@ -39,6 +42,56 @@ const DEFAULT_RISK_PATTERNS = [
   /\b(?:curl|wget)\b[\s\S]*?\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/i,
   /\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=)\b/i,
 ];
+
+const DEFAULT_MODEL_PROBE_INTERVAL_MS = 6 * 3600 * 1000;
+const DEFAULT_CONFIG_WATCH_INTERVAL_MS = 5000;
+const PROBE_DEGRADE_FAILURE_THRESHOLD = 3;
+
+function extractBinFromCommand(command) {
+  const raw = String(command || "").trim();
+  if (!raw) return "";
+  if (raw.startsWith('"')) {
+    const end = raw.indexOf('"', 1);
+    return end > 1 ? raw.slice(1, end) : "";
+  }
+  if (raw.startsWith("'")) {
+    const end = raw.indexOf("'", 1);
+    return end > 1 ? raw.slice(1, end) : "";
+  }
+  return raw.split(/\s+/)[0] || "";
+}
+
+function normalizeProbeResult(raw) {
+  if (Array.isArray(raw)) {
+    const models = raw.map((x) => String(x || "").trim()).filter(Boolean);
+    return {
+      models,
+      model_catalog: models.map((id) => ({ id })),
+      detected_model: "",
+      authoritative: models.length > 0,
+    };
+  }
+  if (raw && typeof raw === "object") {
+    const catalog = Array.isArray(raw.model_catalog)
+      ? raw.model_catalog
+      : Array.isArray(raw.models)
+        ? raw.models.map((id) => ({ id: String(id || "").trim() })).filter((x) => x.id)
+        : [];
+    const models = Array.isArray(raw.models)
+      ? raw.models.map((x) => String(x || "").trim()).filter(Boolean)
+      : catalog.map((x) => x.id);
+    const authoritative = raw.authoritative !== undefined
+      ? Boolean(raw.authoritative && (models.length > 0 || catalog.length > 0))
+      : models.length > 0 || catalog.length > 0;
+    return {
+      models,
+      model_catalog: catalog,
+      detected_model: String(raw.detected_model || "").trim(),
+      authoritative,
+    };
+  }
+  return { models: [], model_catalog: [], detected_model: "", authoritative: false };
+}
 
 export class DeviceDaemon {
   constructor({
@@ -53,10 +106,16 @@ export class DeviceDaemon {
     pollTimeoutSec = 35,
     heartbeatIntervalMs = undefined,
     maintenanceIntervalMs = 3600 * 1000,
+    modelProbeIntervalMs = DEFAULT_MODEL_PROBE_INTERVAL_MS,
+    configWatchIntervalMs = DEFAULT_CONFIG_WATCH_INTERVAL_MS,
+    probeDegradeThreshold = PROBE_DEGRADE_FAILURE_THRESHOLD,
+    probeModelsFn = probeCliModelCatalog,
+    homeDir = os.homedir(),
     manageLocalRetention = true,
     logger = console,
   } = {}) {
     this.configDir = configDir;
+    this.homeDir = homeDir;
     const cfg = loadConfigJson(configDir);
     this.deviceId = sanitizeSlug(deviceId || cfg.deviceId || os.hostname(), "device");
     this.hubUrl = String(hubUrl || cfg.hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
@@ -74,6 +133,12 @@ export class DeviceDaemon {
       ? Math.max(Number(heartbeatIntervalMs) || 0, 20)
       : taskHeartbeatIntervalMs();
     this.maintenanceIntervalMs = Math.max(Number(maintenanceIntervalMs) || 3600 * 1000, 1000);
+    const rawProbeMs = Number(modelProbeIntervalMs);
+    this.modelProbeIntervalMs = Number.isFinite(rawProbeMs) && rawProbeMs > 0 ? rawProbeMs : 0;
+    const rawWatchMs = Number(configWatchIntervalMs);
+    this.configWatchIntervalMs = Number.isFinite(rawWatchMs) && rawWatchMs > 0 ? rawWatchMs : 0;
+    this.probeDegradeThreshold = Math.max(Math.trunc(Number(probeDegradeThreshold) || PROBE_DEGRADE_FAILURE_THRESHOLD), 1);
+    this.probeModelsFn = typeof probeModelsFn === "function" ? probeModelsFn : probeCliModelCatalog;
     this.manageLocalRetention = Boolean(manageLocalRetention);
     this.logger = logger;
 
@@ -81,6 +146,11 @@ export class DeviceDaemon {
     this.workers = [];
     this._workersMtime = -1;
     this._warnedCommandErrors = new Map(); // workerKey -> lastReason
+    this._cliConfigSignature = "";
+    this._lastSyncedPayloadJson = "";
+    this._probedCapabilities = new Map();
+    this._probeFailCounts = new Map();
+    this._probeDegradedKeys = new Set();
     this._activeTasks = new Map(); // taskId -> Promise
     this._contextTail = new Map(); // `${context_id}::${worker_key}` -> Promise
     this._running = false;
@@ -88,6 +158,13 @@ export class DeviceDaemon {
     this._pollAbort = new AbortController();
     this._taskAbort = new AbortController();
     this._maintenanceTimer = null;
+    this._modelProbeTimer = null;
+    this._configWatchTimer = null;
+    this._refreshInFlight = null;
+    this._pendingRefresh = null;
+    this._pendingConfigSync = false;
+    this._pendingConfigForceSync = false;
+    this._pendingConfigProbeReason = "";
   }
 
   getActiveTaskIds() {
@@ -144,9 +221,37 @@ export class DeviceDaemon {
     return true;
   }
 
-  async syncNow() {
-    this._loadWorkersIfChanged();
-    const payload = this.workers
+  _computeCliConfigSignature() {
+    const paths = new Set();
+    for (const w of this.workers) {
+      if (!w || !w.key) continue;
+      for (const p of getCliConfigPathsForWorker(w, this.homeDir)) {
+        paths.add(p);
+      }
+    }
+    const sorted = [...paths].sort();
+    return sorted
+      .map((p) => {
+        let mtime = 0;
+        try {
+          mtime = fs.statSync(p).mtimeMs;
+        } catch {
+          mtime = 0;
+        }
+        return `${p}=${mtime}`;
+      })
+      .join("|");
+  }
+
+  _hasCliConfigChanged() {
+    const sig = this._computeCliConfigSignature();
+    if (sig === this._cliConfigSignature) return false;
+    this._cliConfigSignature = sig;
+    return true;
+  }
+
+  _buildSyncPayload() {
+    return this.workers
       .filter((w) => w && w.key)
       .map((w) => {
         let commandError = "";
@@ -162,21 +267,202 @@ export class DeviceDaemon {
             this._warnedCommandErrors.delete(w.key);
           }
         }
-        return enrichWorkerSyncEntry(w, { commandError });
+        const probed = this._probedCapabilities.get(w.key);
+        const degraded = this._probeDegradedKeys.has(w.key);
+        if (probed?.authoritative) {
+          return enrichWorkerSyncEntry(w, {
+            homeDir: this.homeDir,
+            commandError,
+            probedCatalog: probed,
+            probedDefaultModel: probed.detected_model || "",
+            capabilitiesReported: true,
+          });
+        }
+        if (degraded) {
+          return enrichWorkerSyncEntry(w, {
+            homeDir: this.homeDir,
+            commandError,
+            probedCatalog: null,
+            capabilitiesReported: false,
+            forceClearCapabilities: true,
+          });
+        }
+        // 启动首连或尚未探测成功时省略目录覆盖字段，保留 Hub 已有的权威目录，避免 Fail-Closed 窗口失守
+        return enrichWorkerSyncEntry(w, {
+          homeDir: this.homeDir,
+          commandError,
+          probedCatalog: null,
+          preserveExistingCatalog: true,
+        });
       });
+  }
+
+  async syncNow({ onlyIfChanged = false } = {}) {
+    this._loadWorkersIfChanged();
+    this._cliConfigSignature = this._computeCliConfigSignature();
+    const payload = this._buildSyncPayload();
+    const deviceMeta = {
+      platform: os.platform(),
+      os_info: `${os.type()} ${os.release()} (${os.arch()})`,
+      transport: "longpoll",
+      max_concurrent: this.maxConcurrent,
+    };
+    const nextJson = JSON.stringify({ payload, deviceMeta });
+    if (onlyIfChanged && nextJson === this._lastSyncedPayloadJson) {
+      return null;
+    }
 
     const res = await this.client.syncDevice(
       this.deviceId,
       payload,
-      {
-        platform: os.platform(),
-        os_info: `${os.type()} ${os.release()} (${os.arch()})`,
-        transport: "longpoll",
-        max_concurrent: this.maxConcurrent,
-      },
+      deviceMeta,
       { signal: this._pollAbort.signal }
     );
+    this._lastSyncedPayloadJson = nextJson;
     return res;
+  }
+
+  async _flushLocalConfigChanges({ awaitSync = true } = {}) {
+    const workersChanged = this._loadWorkersIfChanged();
+    const cliConfigChanged = this._hasCliConfigChanged();
+    if (workersChanged) {
+      this._pendingConfigSync = true;
+      this._pendingConfigForceSync = true;
+      this._pendingConfigProbeReason = "workers_changed";
+    } else if (cliConfigChanged) {
+      this._pendingConfigSync = true;
+      if (!this._pendingConfigProbeReason) this._pendingConfigProbeReason = "cli_config_changed";
+    }
+    if (!this._pendingConfigSync && !this._pendingConfigProbeReason) return false;
+
+    const forceSync = this._pendingConfigForceSync;
+    const probeReason = this._pendingConfigProbeReason;
+    if (this._pendingConfigSync) {
+      const doSync = this.syncNow({ onlyIfChanged: !forceSync });
+      if (awaitSync) await doSync;
+      else await doSync;
+      // 仅在 syncNow() 成功提交到 Hub 后才清除脏标记，防止网络/Hub 重启瞬态失败吞掉本地配置变更
+      this._pendingConfigSync = false;
+      this._pendingConfigForceSync = false;
+    }
+    if (probeReason) {
+      this._pendingConfigProbeReason = "";
+      void this.refreshCapabilities({ reason: probeReason }).catch(() => {});
+    }
+    return true;
+  }
+
+  async _checkLocalConfigWatchTick() {
+    if (!this._running || this._pollAbort.signal.aborted) return;
+    try {
+      await this._flushLocalConfigChanges();
+    } catch (err) {
+      if (!this._pollAbort.signal.aborted) {
+        this.logger.warn?.(`[device-daemon] 本地配置变更同步失败，将在下轮自动重试: ${err?.message || err}`);
+      }
+    }
+  }
+
+  async _executeRefreshCapabilities({ reason = "manual", forceSync = false, workerKey = "" } = {}) {
+    this._loadWorkersIfChanged();
+    this._cliConfigSignature = this._computeCliConfigSignature();
+    const activeKeys = new Set(this.workers.map((w) => w?.key).filter(Boolean));
+    for (const k of this._probedCapabilities.keys()) {
+      if (!activeKeys.has(k)) this._probedCapabilities.delete(k);
+    }
+    for (const k of this._probeFailCounts.keys()) {
+      if (!activeKeys.has(k)) this._probeFailCounts.delete(k);
+    }
+    for (const k of this._probeDegradedKeys) {
+      if (!activeKeys.has(k)) this._probeDegradedKeys.delete(k);
+    }
+
+    const targets = this.workers.filter(
+      (w) => w && w.key && (!workerKey || w.key === workerKey)
+    );
+    await Promise.allSettled(
+      targets.map(async (w) => {
+        const spec = findCliSpec(w.platform || w.key);
+        if (!spec?.modelsCommand?.length) return;
+        const cmdBin = extractBinFromCommand(w.command);
+        const binPath =
+          (cmdBin && fs.existsSync(cmdBin) ? cmdBin : "") ||
+          resolveSpecBinary(spec) ||
+          cmdBin ||
+          "";
+        let normalized = { models: [], model_catalog: [], detected_model: "", authoritative: false };
+        try {
+          const raw = await this.probeModelsFn(spec, binPath, {
+            reason,
+            worker: w,
+            signal: this._pollAbort.signal,
+          });
+          normalized = normalizeProbeResult(raw);
+        } catch {
+          normalized = { models: [], model_catalog: [], detected_model: "", authoritative: false };
+        }
+        if (normalized.authoritative && (normalized.models.length > 0 || normalized.model_catalog.length > 0)) {
+          this._probedCapabilities.set(w.key, normalized);
+          this._probeFailCounts.delete(w.key);
+          this._probeDegradedKeys.delete(w.key);
+          return;
+        }
+        // 单次探测失败（如断网/超时）保留既有权威快照；连续失败达到阈值后再显式降级并告警
+        const fails = (this._probeFailCounts.get(w.key) || 0) + 1;
+        this._probeFailCounts.set(w.key, fails);
+        if (fails >= this.probeDegradeThreshold) {
+          this._probedCapabilities.delete(w.key);
+          this._probeDegradedKeys.add(w.key);
+          this.logger.warn?.(
+            `[device-daemon] Worker「${w.key}」连续 ${fails} 次探测模型目录失败，已降级为非权威候选模式`
+          );
+        }
+      })
+    );
+
+    if (this._pollAbort.signal.aborted) return null;
+    return await this.syncNow({ onlyIfChanged: !forceSync });
+  }
+
+  // 串行合并队列：避免启动探测、远端手动刷新与定期巡检并发互踩 _probedCapabilities 或同步顺序。
+  async refreshCapabilities({ reason = "manual", forceSync = false, workerKey = "" } = {}) {
+    const req = {
+      reason,
+      forceSync: Boolean(forceSync),
+      workerKey: String(workerKey || "").trim(),
+    };
+    if (this._refreshInFlight) {
+      if (!this._pendingRefresh) {
+        this._pendingRefresh = req;
+      } else {
+        this._pendingRefresh = {
+          reason: req.reason || this._pendingRefresh.reason,
+          forceSync: this._pendingRefresh.forceSync || req.forceSync,
+          workerKey:
+            this._pendingRefresh.workerKey && this._pendingRefresh.workerKey === req.workerKey
+              ? req.workerKey
+              : "",
+        };
+      }
+      return this._refreshInFlight;
+    }
+
+    const drainLoop = async () => {
+      let cur = req;
+      let lastRes = null;
+      while (cur && !this._pollAbort.signal.aborted) {
+        lastRes = await this._executeRefreshCapabilities(cur);
+        cur = this._pendingRefresh;
+        this._pendingRefresh = null;
+      }
+      return lastRes;
+    };
+
+    const p = drainLoop().finally(() => {
+      if (this._refreshInFlight === p) this._refreshInFlight = null;
+    });
+    this._refreshInFlight = p;
+    return p;
   }
 
   _findWorkerByAgentId(agentId) {
@@ -259,8 +545,19 @@ export class DeviceDaemon {
     const activeTpl = prevSess?.session_id && worker.resume_command ? worker.resume_command : worker.command;
     // 命令模板已通过参数传入提示词时，不再向 stdin 重复注入 promptText
     const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(activeTpl || ""));
-    const requestedModel = String(task.model || worker.default_model || "").trim();
-    const requestedThinking = normalizeThinkingLevel(task.thinking_level || worker.default_thinking || "");
+    // SSOT 边界：执行端只认 Hub 下发的 task.model 与 task.thinking_level，绝不私自回退本地 worker.default_model / default_thinking
+    const requestedModel = String(task.model || "").trim();
+    const rawThinking = normalizeThinkingLevel(task.thinking_level || "");
+    const probed = this._probedCapabilities.get(worker.key);
+    const catalog = Array.isArray(probed?.model_catalog)
+      ? probed.model_catalog
+      : (Array.isArray(worker.model_catalog) ? worker.model_catalog : []);
+    const shouldSuppressThinking =
+      isThinkingEmbeddedInModel(requestedModel, worker.platform || worker.key) ||
+      catalog.some(
+        (m) => m && m.id === requestedModel && (m.options?.thinking_embedded === true || m.options?.thinking === false)
+      );
+    const requestedThinking = shouldSuppressThinking ? "" : rawThinking;
     const thinkingSpec =
       worker.thinking ||
       findCliSpec(worker.platform)?.thinking ||
@@ -268,7 +565,7 @@ export class DeviceDaemon {
       null;
     const { effectiveLevel: effectiveThinking } = buildThinkingArgs(thinkingSpec, requestedThinking);
     const cmd = renderWorkerCommand({
-      worker,
+      worker: catalog.length ? { ...worker, model_catalog: catalog } : worker,
       prompt: promptText,
       promptFile: promptPath,
       sessionId: prevSess?.session_id || "",
@@ -323,7 +620,7 @@ export class DeviceDaemon {
         this.sessionStore.save(task.context_id, worker.key, {
           sessionId: parsed.sessionId,
           taskId: task.id,
-          model: task.model || worker.default_model || "",
+          model: requestedModel,
         });
       }
 
@@ -456,15 +753,27 @@ export class DeviceDaemon {
   }
 
   async runOnce() {
-    if (this._loadWorkersIfChanged() || (this._warnedCommandErrors.size > 0 && this._hasCommandErrorChanged())) {
-      await this.syncNow();
+    if (this._warnedCommandErrors.size > 0 && this._hasCommandErrorChanged()) {
+      this._pendingConfigSync = true;
+      this._pendingConfigForceSync = true;
     }
+    await this._flushLocalConfigChanges();
     const pollRes = await this.client.pollDevice(this.deviceId, {
       since: this._seq,
       timeout: this.pollTimeoutSec,
       signal: this._pollAbort.signal,
     });
     if (pollRes?.seq) this._seq = Math.max(this._seq, Number(pollRes.seq));
+    // 远端刷新改为后台异步触发，优先立刻认领本轮任务，防止探测超时阻塞任务领取与心跳
+    if (pollRes?.refresh_capabilities) {
+      void this.refreshCapabilities({
+        reason: "remote",
+        forceSync: true,
+        workerKey: pollRes.refresh_worker_key || "",
+      }).catch((err) => {
+        this.logger.warn?.(`[device-daemon] 远端刷新能力失败: ${err?.message || err}`);
+      });
+    }
     if (pollRes?.paused) return 0;
     return this.drainPendingTasks(pollRes?.tasks || []);
   }
@@ -484,6 +793,26 @@ export class DeviceDaemon {
         if (!this._running || this._pollAbort.signal.aborted) break;
         this.logger.warn?.(`[device-daemon] 同步失败，3s 后重试: ${err?.message || err}`);
         await sleepAbortable(3000, this._pollAbort.signal);
+      }
+    }
+
+    if (this._running) {
+      // 首次快速上线后异步非阻塞探测模型目录，避免阻塞长轮询启动
+      void this.refreshCapabilities({ reason: "startup" }).catch(() => {});
+      if (this.modelProbeIntervalMs > 0) {
+        if (this._modelProbeTimer) clearInterval(this._modelProbeTimer);
+        this._modelProbeTimer = setInterval(() => {
+          void this.refreshCapabilities({ reason: "periodic" }).catch(() => {});
+        }, this.modelProbeIntervalMs);
+        if (typeof this._modelProbeTimer.unref === "function") this._modelProbeTimer.unref();
+      }
+      // 轻量秒级 mtime 巡检（默认 5s，纯 statSync），无需等待 35s 长轮询返回即可感知本地 CLI 配置改动
+      if (this.configWatchIntervalMs > 0) {
+        if (this._configWatchTimer) clearInterval(this._configWatchTimer);
+        this._configWatchTimer = setInterval(() => {
+          void this._checkLocalConfigWatchTick();
+        }, this.configWatchIntervalMs);
+        if (typeof this._configWatchTimer.unref === "function") this._configWatchTimer.unref();
       }
     }
 
@@ -512,6 +841,14 @@ export class DeviceDaemon {
     if (this._maintenanceTimer) {
       clearInterval(this._maintenanceTimer);
       this._maintenanceTimer = null;
+    }
+    if (this._modelProbeTimer) {
+      clearInterval(this._modelProbeTimer);
+      this._modelProbeTimer = null;
+    }
+    if (this._configWatchTimer) {
+      clearInterval(this._configWatchTimer);
+      this._configWatchTimer = null;
     }
     // 立刻中止挂起中的长轮询和重试退避，避免系统关机或服务重启卡死 35 秒。
     this._pollAbort.abort();

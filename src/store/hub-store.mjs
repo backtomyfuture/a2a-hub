@@ -949,11 +949,27 @@ export class HubStore {
         const prev = byWorkerKey.get(key) || this.db.prepare("SELECT * FROM agents WHERE id = ?").get(agentId);
         const skills = Array.isArray(w.skills) ? w.skills : [];
         const tools = Array.isArray(w.tools) ? w.tools : [];
-        const meta = w.metadata && typeof w.metadata === "object" ? { ...w.metadata } : {};
+        const prevMeta = prev ? parseJson(prev.metadata_json, {}) : {};
+        // 始终保留既有 metadata 键再增量合并，避免仅上报 detected_thinking 时把其他字段清空；
+        // 但若本次携带了 metadata 快照且未包含 command_error，则同步清除已修复的历史 command_error。
+        const hasIncomingMeta = Boolean(w.metadata && typeof w.metadata === "object");
+        const meta = hasIncomingMeta ? { ...prevMeta, ...w.metadata } : { ...prevMeta };
+        if (hasIncomingMeta && !Object.prototype.hasOwnProperty.call(w.metadata, "command_error")) {
+          delete meta.command_error;
+        }
         if (meta.command_error !== undefined) {
           const cleanErr = sanitizeCommandError(meta.command_error);
           if (cleanErr) meta.command_error = cleanErr;
           else delete meta.command_error;
+        }
+        if (w.detected_thinking !== undefined) {
+          const dt = normalizeThinkingLevel(w.detected_thinking);
+          if (dt) meta.detected_thinking = dt;
+          else delete meta.detected_thinking;
+        } else if (meta.detected_thinking !== undefined) {
+          const dt = normalizeThinkingLevel(meta.detected_thinking);
+          if (dt) meta.detected_thinking = dt;
+          else delete meta.detected_thinking;
         }
         if (prev) {
           const prevCaps = {
@@ -966,6 +982,7 @@ export class HubStore {
               ...(w.models !== undefined ? { models: w.models } : {}),
               ...(w.model_catalog !== undefined ? { model_catalog: w.model_catalog } : {}),
               ...(w.capabilities_reported !== undefined ? { capabilities_reported: w.capabilities_reported } : {}),
+              ...(w.force_clear_capabilities ? { force_clear_capabilities: true } : {}),
             },
             prevCaps
           );
@@ -984,13 +1001,10 @@ export class HubStore {
           const wRole = sqlStr(w.role || prev.role || "worker");
           const wPlatform = sqlStr(w.platform || prev.platform || "cli");
           const wSummary = sqlStr(w.summary !== undefined ? w.summary : prev.summary);
-          const incomingDefaultModel = sqlStr(w.default_model ?? "").trim();
-          // 远端设备同步传空串表示“本地未覆盖”，保留机主在中台控制台选好的默认模型与思考等级。
-          const wDefaultModel = incomingDefaultModel || prev.default_model || "";
+          // SSOT 边界：device-worker 的 default_model 与 default_thinking 唯一权威在中台 agents 表，设备同步绝不覆盖。
+          const wDefaultModel = prev.default_model || "";
           const wDetectedModel = sqlStr(w.detected_model ?? prev.detected_model ?? "");
-          const incomingDefaultThinking =
-            w.default_thinking !== undefined ? normalizeThinkingLevel(w.default_thinking) : "";
-          const wDefaultThinking = incomingDefaultThinking || prev.default_thinking || "";
+          const wDefaultThinking = prev.default_thinking || "";
           const rawThinkingLevels =
             w.thinking_levels !== undefined
               ? w.thinking_levels
@@ -1095,9 +1109,9 @@ export class HubStore {
             JSON.stringify(insCaps.model_catalog),
             JSON.stringify(insRuntimeModes),
             JSON.stringify(insConstraints),
-            sqlStr(w.default_model || ""),
+            "",
             sqlStr(w.detected_model || ""),
-            normalizeThinkingLevel(w.default_thinking || ""),
+            "",
             JSON.stringify(insThinkingLevels),
             sqlStr(w.approval_policy || "never"),
             nextTransport,

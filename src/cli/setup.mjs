@@ -13,6 +13,8 @@ import {
   discoverLocalWorkers,
   loadConfigJson,
   loadOwnerToken,
+  loadWorkersJson,
+  mergeDiscoveredWorkers,
   resolveListenAddr,
   resolveNoDeviceSetting,
   sanitizeSlug,
@@ -83,6 +85,19 @@ export function parseMaxConcurrent(raw) {
   return n;
 }
 
+function refreshWorkersOnSetup(configDir, { force = false } = {}) {
+  const workersPath = path.join(configDir, "workers.json");
+  const exists = fs.existsSync(workersPath);
+  if (exists && !force) return [];
+  const discovered = discoverLocalWorkers();
+  // force 重跑时保留用户自定义的本机 worker，仅刷新内置 CLI 模板与能力元数据
+  const workers = exists
+    ? mergeDiscoveredWorkers(loadWorkersJson(configDir), discovered, { force: true }).workers
+    : discovered;
+  saveWorkersJson(configDir, workers);
+  return workers;
+}
+
 export async function runHubSetup({
   configDir,
   listen = "0.0.0.0:8787",
@@ -129,11 +144,9 @@ export async function runHubSetup({
   }
   saveConfigJson(configDir, nextCfg);
 
-  const workersPath = path.join(configDir, "workers.json");
   let workers = [];
-  if (!effectiveNoDevice && (!fs.existsSync(workersPath) || force)) {
-    workers = discoverLocalWorkers();
-    saveWorkersJson(configDir, workers);
+  if (!effectiveNoDevice) {
+    workers = refreshWorkersOnSetup(configDir, { force });
   }
 
   const skills = installLocalSkills(resolveSkillsForHost({ mode: "hub" }), { skip: skipSkill });
@@ -189,12 +202,7 @@ export async function runDeviceJoin({
     writeLockedAppEnvVars(configDir, { AH_API_TOKEN: finalToken });
   }
 
-  const workersPath = path.join(configDir, "workers.json");
-  let workers = [];
-  if (!fs.existsSync(workersPath) || force) {
-    workers = discoverLocalWorkers();
-    saveWorkersJson(configDir, workers);
-  }
+  const workers = refreshWorkersOnSetup(configDir, { force });
 
   const skills = installLocalSkills(resolveSkillsForHost({ mode: "device" }), { skip: skipSkill });
 

@@ -76,8 +76,10 @@ test("Phase 3 Web: agent-card 与 views/agents.js 渲染与搜索", () => {
     skills: ["coding"],
   };
   const cardAuto = renderAgentCard(agentAuto);
-  assert.ok(cardAuto.includes('<span class="chip chip-model">claude-sonnet-4-6</span>'), "统一展示有效默认模型，不再区分双轨徽章");
-  assert.equal(cardAuto.includes("自动 ·"), false);
+  assert.ok(
+    cardAuto.includes('<span class="chip chip-model is-detected" title="跟随终端自身默认模型">默认 · claude-sonnet-4-6</span>'),
+    "未指定 default_model 时卡片应展示跟随终端默认模型的柔和徽章"
+  );
   assert.ok(cardAuto.includes('class="chip chip-thinking" title="默认思考等级">high</span>'));
 
   const agentExplicit = {
@@ -90,8 +92,19 @@ test("Phase 3 Web: agent-card 与 views/agents.js 渲染与搜索", () => {
   };
   const cardExplicit = renderAgentCard(agentExplicit);
   assert.ok(cardExplicit.includes('<span class="chip chip-model">gpt-5.3-codex</span>'));
-  assert.equal(cardExplicit.includes("chip-model-auto"), false);
+  assert.equal(cardExplicit.includes("is-detected"), false);
   assert.equal(cardExplicit.includes("chip-thinking"), false);
+
+  const agentInvalid = {
+    ...agentExplicit,
+    id: "mac--bad",
+    name: "Bad Model CLI",
+    default_model: "retired-model-x",
+    default_model_invalid: true,
+  };
+  const cardInvalid = renderAgentCard(agentInvalid);
+  assert.ok(cardInvalid.includes('class="chip pill-danger"'), "default_model_invalid=true 应显示警告芯片");
+  assert.ok(cardInvalid.includes("⚠ retired-model-x（已下线）"));
 
   setState({
     agentFilter: "all",
@@ -202,9 +215,10 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
     renderAgentDrawer(root, async () => { refreshed += 1; });
 
     assert.ok(root.innerHTML.includes('<select id="drawer-default-model-select">'));
-    assert.ok(root.innerHTML.includes('<option value="" >跟随工具默认</option>'));
+    assert.ok(root.innerHTML.includes('<option value="" selected>跟随终端默认（当前：openai/gpt-5）</option>'), "未锁定 default_model 时应选中跟随终端默认而非预填锁死");
     assert.ok(root.innerHTML.includes('<option value="__custom__" >自定义模型 ID…</option>'));
     assert.ok(root.innerHTML.includes('id="drawer-probe-models"'));
+    assert.ok(root.innerHTML.includes("刷新模型"));
     assert.ok(root.innerHTML.includes('<select name="default_thinking" id="drawer-default-thinking">'));
     assert.ok(/<option value=""\s*>跟随默认<\/option>/.test(root.innerHTML));
     assert.ok(root.innerHTML.includes('<option value="medium" selected>medium</option>'));
@@ -220,7 +234,7 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
     const optCount = (root.innerHTML.match(/<option value="openai\/gpt-5"/g) || []).length;
     assert.equal(optCount, 1, "下拉框应去重 detected_model 与 models");
 
-    // 切换下拉选择模型应同步到隐藏的 default_model 输入框；清空模型时隐藏思考等级
+    // 切换下拉选择模型应同步到隐藏的 default_model 输入框；选回「跟随终端默认」时因 detected_model 支持思考仍保留思考框
     drawerModelSelectEl.value = "anthropic/claude-4";
     await drawerModelSelectEl.dispatch("change");
     assert.equal(drawerModelInputEl.value, "anthropic/claude-4");
@@ -230,7 +244,7 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
     drawerModelSelectEl.value = "";
     await drawerModelSelectEl.dispatch("change");
     assert.equal(drawerModelInputEl.value, "");
-    assert.equal(drawerThinkingBoxEl.classList.contains("hidden"), true, "未选模型时应隐藏思考等级");
+    assert.equal(drawerThinkingBoxEl.classList.contains("hidden"), false, "跟随终端默认且终端模型支持思考时应保持思考框可见");
 
     drawerModelSelectEl.value = "__custom__";
     await drawerModelSelectEl.dispatch("change");
@@ -280,8 +294,8 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
     assert.ok(root2.innerHTML.includes('id="drawer-default-thinking-box" class="field hidden"'));
     // 无候选模型时退回单文本框（不渲染空下拉）
     assert.equal(root2.innerHTML.includes('id="drawer-default-model-select"'), false);
-    assert.ok(root2.innerHTML.includes('placeholder="跟随工具默认"'));
-    assert.equal(root2.innerHTML.includes('id="drawer-probe-models"'), false);
+    assert.ok(root2.innerHTML.includes('placeholder="跟随终端默认"'));
+    assert.ok(root2.innerHTML.includes('id="drawer-probe-models"'), "device-worker 统一展示「刷新模型」按钮");
 
     await formEl2.dispatch("submit");
     assert.equal(calls[2].url, "/api/v1/agents/mac--gemini");
@@ -391,15 +405,15 @@ test("Phase 3 Web: add-worker-modal 默认留空、预设动态 placeholder 与 
     };
 
     renderAddWorkerModal(root, async () => {});
-    assert.ok(root.innerHTML.includes('placeholder="留空跟随工具默认"'));
+    assert.ok(root.innerHTML.includes('placeholder="跟随终端默认"'));
     assert.ok(root.innerHTML.includes('id="add-worker-thinking-box" class="field hidden"'));
     assert.ok(root.innerHTML.includes('<select name="default_thinking">'));
     assert.ok(root.innerHTML.includes('<datalist id="add-worker-model-list">'));
 
     await presetSel.dispatch("change");
-    assert.equal(inputs.default_model.value, "claude-sonnet-4-6");
-    assert.equal(inputs.default_model.placeholder, "留空跟随工具默认");
-    assert.equal(thinkingBox.classList.contains("hidden"), false, "预设填入模型后应带出思考等级");
+    assert.equal(inputs.default_model.value, "", "选内置预设后 default_model 应留空，绝不静默预填锁死");
+    assert.equal(inputs.default_model.placeholder, "跟随终端默认（当前：claude-sonnet-4-6）");
+    assert.equal(thinkingBox.classList.contains("hidden"), false, "预设带 detected_model 且支持思考时应带出思考等级");
     assert.ok(modelList.innerHTML.includes("claude-sonnet-4-6") && modelList.innerHTML.includes("opus"));
 
     globalThis.FormData = class {
@@ -763,8 +777,642 @@ test("Phase 3 Web: threads 视图徽章与 styles.css 样式", () => {
   assert.ok(thEl.innerHTML.includes('<span class="chip chip-thinking" title="思考等级">high</span>'));
   assert.ok(thEl.innerHTML.includes('<span class="chip chip-model">opus</span>'));
 
-  // 3) styles.css 包含 .chip-model-auto 与 .chip-thinking
+  // 3) styles.css 包含 .chip-model-auto 与 .chip-thinking 及阶段 3 样式
   const css = fs.readFileSync(path.join(process.cwd(), "src/web/styles.css"), "utf8");
   assert.ok(css.includes(".chip-model-auto"));
   assert.ok(css.includes(".chip-thinking"));
+  assert.ok(css.includes(".chip-model.is-detected"));
+  assert.ok(css.includes(".sch-step-model-row"));
+  assert.ok(css.includes(".sch-effective-models"));
+});
+
+test("Stage 3 Web: utils 纯函数、抽屉不锁死默认模型、agy 内嵌隐藏、下线提醒与跨机刷新", async () => {
+  const {
+    agentConfiguredModel,
+    agentDisplayModelInfo,
+    isModelThinkingEmbedded,
+    resolveThinkingControlState,
+  } = await import("../src/web/utils.js");
+
+  const agyAgent = {
+    id: "mac--agy",
+    name: "Antigravity",
+    kind: "device-worker",
+    device_id: "mac",
+    worker_key: "agy",
+    platform: "agy",
+    enabled: true,
+    online: true,
+    default_model: "",
+    detected_model: "gemini-4-hydrogen-medium",
+    default_thinking: "",
+    thinking_levels: ["low", "medium", "high"],
+    capabilities_reported: true,
+    model_catalog: [
+      { id: "gemini-4-hydrogen-medium", options: { thinking: false, thinking_embedded: true } },
+      { id: "claude-sonnet-4-6", options: { thinking: true } },
+    ],
+  };
+  const piAgent = {
+    id: "win--pi",
+    name: "Pi CLI",
+    kind: "device-worker",
+    device_id: "win",
+    worker_key: "pi",
+    platform: "pi",
+    enabled: true,
+    online: true,
+    default_model: "pi-fast",
+    detected_model: "pi-base",
+    default_thinking: "",
+    thinking_levels: ["low", "high"],
+    capabilities_reported: true,
+    model_catalog: [
+      { id: "pi-fast", options: { thinking: false } },
+      { id: "pi-think", options: { thinking: true } },
+    ],
+  };
+
+  assert.equal(isModelThinkingEmbedded(agyAgent, "gemini-4-hydrogen-medium"), true);
+  assert.equal(isModelThinkingEmbedded({ platform: "antigravity" }, "claude-opus-4-high"), true);
+  assert.equal(isModelThinkingEmbedded(agyAgent, "claude-sonnet-4-6"), false);
+
+  const agyState = resolveThinkingControlState(agyAgent, "gemini-4-hydrogen-medium");
+  assert.equal(agyState.visible, false);
+  assert.equal(agyState.embedded, true);
+
+  const piFastState = resolveThinkingControlState(piAgent, "pi-fast");
+  assert.equal(piFastState.visible, true);
+  assert.equal(piFastState.supported, false);
+
+  assert.equal(agentConfiguredModel(agyAgent), "");
+  assert.deepEqual(agentDisplayModelInfo(agyAgent), {
+    model: "gemini-4-hydrogen-medium",
+    source: "detected",
+    invalid: false,
+  });
+  assert.deepEqual(agentDisplayModelInfo({ ...piAgent, default_model_invalid: true }), {
+    model: "pi-fast",
+    source: "configured",
+    invalid: true,
+  });
+
+  const prevFetch = globalThis.fetch;
+  const prevDocument = globalThis.document;
+  const prevFormData = globalThis.FormData;
+  const calls = [];
+  globalThis.document = { getElementById: () => null, querySelector: () => null };
+  globalThis.fetch = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+    if (String(url).includes("/probe-models")) {
+      if (String(url).includes("/devices/win/")) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, local: false, queued: true, online: true }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          local: true,
+          models: ["claude-opus-5-5", "claude-sonnet-4-6"],
+          detected_model: "claude-opus-5-5",
+          probed_count: 2,
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, local: false, queued: true, online: true }) };
+  };
+
+  try {
+    // 1) 打开 default_model="" 且 detected_model="claude-opus-5-5" 的抽屉，保存后仍为 "" 不被锁死，且保留 default_thinking
+    const claudeAgent = {
+      id: "mac--claude",
+      name: "Claude Code",
+      kind: "device-worker",
+      device_id: "mac",
+      worker_key: "claude",
+      is_local_worker: true,
+      can_refresh_models: true,
+      role: "worker",
+      approval_policy: "never",
+      enabled: true,
+      online: true,
+      default_model: "",
+      detected_model: "claude-opus-5-5",
+      default_thinking: "high",
+      detected_thinking: "medium",
+      thinking_levels: ["low", "medium", "high", "max"],
+      models: ["claude-opus-5-5", "claude-sonnet-4-6"],
+      capabilities_reported: true,
+    };
+    setState({
+      selectedAgentId: "mac--claude",
+      state: {
+        agents: [claudeAgent, agyAgent, piAgent],
+        devices: [
+          { id: "mac", name: "Mac", is_local: true, enabled: true, online: true },
+          { id: "win", name: "Win", is_local: false, enabled: true, online: true },
+        ],
+        tasks: [],
+      },
+    });
+
+    const formEl = makeMockElement();
+    const probeBtn = makeMockElement();
+    const modelBox = makeMockElement();
+    const modelInputEl = makeMockElement({ value: "" });
+    const root = {
+      innerHTML: "",
+      querySelector(sel) {
+        if (sel === "#drawer-agent-form") return formEl;
+        if (sel === "#drawer-probe-models") return probeBtn;
+        if (sel === "#drawer-default-model-box") return modelBox;
+        if (sel === "#drawer-default-model") return modelInputEl;
+        return null;
+      },
+      querySelectorAll: () => [],
+    };
+    renderAgentDrawer(root, async () => {});
+    assert.ok(root.innerHTML.includes('<option value="" selected>跟随终端默认（当前：claude-opus-5-5）</option>'));
+    assert.ok(root.innerHTML.includes('<option value="" >跟随默认（当前：medium）</option>'));
+    assert.ok(root.innerHTML.includes('id="drawer-default-thinking-box" class="field "'));
+
+    // 刷新模型时，空草稿不得被 detected_model 硬填
+    await probeBtn.dispatch("click");
+    assert.ok(modelBox.innerHTML.includes('<option value="" selected>跟随终端默认（当前：claude-opus-5-5）</option>'));
+
+    globalThis.FormData = class {
+      constructor() {
+        this.map = new Map([
+          ["name", "Claude Code"],
+          ["summary", ""],
+          ["note", ""],
+          ["role", "worker"],
+          ["approval_policy", "never"],
+          ["default_model", ""],
+          ["default_thinking", "high"],
+          ["skills", ""],
+        ]);
+      }
+      get(k) { return this.map.get(k) ?? null; }
+    };
+    await formEl.dispatch("submit");
+    const patchCall = calls.find((c) => c.method === "PATCH");
+    assert.equal(patchCall.body.default_model, "", "保存未改动的抽屉绝不可将 detected_model 锁死为 default_model");
+    assert.equal(patchCall.body.default_thinking, "high", "跟随终端默认且模型支持思考时不得误清 default_thinking");
+
+    // 2) agy 内嵌模型自动隐藏抽屉思考等级框
+    setState({ selectedAgentId: "mac--agy" });
+    renderAgentDrawer(root, async () => {});
+    assert.ok(root.innerHTML.includes('id="drawer-default-thinking-box" class="field hidden"'), "agy 内嵌模型应隐藏思考等级框");
+
+    // 3) default_model_invalid 抽屉警告与远端刷新模型按钮
+    const badRemoteAgent = {
+      ...piAgent,
+      id: "win--bad",
+      worker_key: "bad",
+      default_model: "retired-v1",
+      default_model_invalid: true,
+      can_refresh_models: true,
+      models: ["pi-fast", "pi-think"],
+      model_catalog: [
+        { id: "pi-fast", options: { thinking: false } },
+        { id: "pi-think", options: { thinking: true } },
+      ],
+    };
+    setState({
+      selectedAgentId: "win--bad",
+      state: {
+        agents: [claudeAgent, agyAgent, badRemoteAgent],
+        devices: [
+          { id: "mac", name: "Mac", is_local: true, enabled: true, online: true },
+          { id: "win", name: "Win", is_local: false, enabled: true, online: true },
+        ],
+        tasks: [],
+      },
+    });
+    const invalidHintEl = makeMockElement();
+    const remoteSelectEl = makeMockElement({ value: "retired-v1" });
+    const remoteInputEl = makeMockElement({ value: "retired-v1", classes: ["hidden"] });
+    const remoteRoot = {
+      innerHTML: "",
+      querySelector(sel) {
+        if (sel === "#drawer-probe-models") return probeBtn;
+        if (sel === "#drawer-default-model-invalid") return invalidHintEl;
+        if (sel === "#drawer-default-model-select") return remoteSelectEl;
+        if (sel === "#drawer-default-model") return remoteInputEl;
+        return null;
+      },
+      querySelectorAll: () => [],
+    };
+    renderAgentDrawer(remoteRoot, async () => {});
+    assert.ok(remoteRoot.innerHTML.includes("当前配置的默认模型「retired-v1」不在该终端最新可用目录中"));
+    assert.ok(remoteRoot.innerHTML.includes('id="drawer-probe-models"'), "远端节点也应显示「刷新模型」按钮");
+
+    await probeBtn.dispatch("click");
+    assert.ok(calls.some((c) => c.url === "/api/v1/devices/win/workers/bad/probe-models"));
+
+    remoteSelectEl.value = "pi-think";
+    await remoteSelectEl.dispatch("change");
+    assert.equal(invalidHintEl.classList.contains("hidden"), true, "切回合法目录模型后应立即消除失效警告");
+
+    // 4) views/agents.js 电脑列表头部渲染刷新模型按钮并调用 refresh-capabilities
+    setState({ agentFilter: "all", agentSearch: "", collapsedDeviceIds: [], focusDeviceId: "" });
+    const refreshBtns = new Map();
+    const agentsContainer = {
+      innerHTML: "",
+      querySelector(sel) {
+        if (sel === "#agents-list-region") return this;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === "[data-dev-refresh-models]") {
+          const btnWin = makeMockElement({ attrs: { "data-dev-refresh-models": "win" } });
+          refreshBtns.set("win", btnWin);
+          return [btnWin];
+        }
+        return [];
+      },
+      addEventListener() {},
+    };
+    renderAgentsView(agentsContainer, async () => {});
+    assert.ok(agentsContainer.innerHTML.includes('data-dev-refresh-models="mac"'));
+    assert.ok(agentsContainer.innerHTML.includes('data-dev-refresh-models="win"'));
+    await refreshBtns.get("win").dispatch("click");
+    assert.ok(calls.some((c) => c.url === "/api/v1/devices/win/refresh-capabilities" && c.method === "POST"));
+  } finally {
+    globalThis.fetch = prevFetch;
+    globalThis.document = prevDocument;
+    globalThis.FormData = prevFormData;
+  }
+});
+
+test("Stage 3 Web: 定时步级模型/收尾模型表单、列表与抽屉可观测性、以及派单多步模型对齐", async () => {
+  const {
+    bindHubFormEvents,
+    buildHubSchedulePayload,
+    createHubFormDraft,
+    renderHubAdvancedDetails,
+    renderHubStepsEditor,
+    renderHubSummarizeSection,
+  } = await import("../src/web/components/schedule-form.js");
+  const { renderSchedulesView } = await import("../src/web/views/schedules.js");
+  const { clearScheduleDrawerCache, renderScheduleDrawer } = await import("../src/web/components/schedule-drawer.js");
+
+  const agClaude = {
+    id: "mac--claude",
+    name: "Claude Code",
+    kind: "device-worker",
+    device_id: "mac",
+    worker_key: "claude",
+    platform: "claude-code",
+    enabled: true,
+    online: true,
+    default_model: "claude-sonnet-4-6",
+    detected_model: "claude-sonnet-4-6",
+    models: ["claude-sonnet-4-6", "claude-opus-4-6"],
+    thinking_levels: ["low", "medium", "high"],
+    capabilities_reported: true,
+  };
+  const agAgy = {
+    id: "mac--agy",
+    name: "Antigravity",
+    kind: "device-worker",
+    device_id: "mac",
+    worker_key: "agy",
+    platform: "agy",
+    enabled: true,
+    online: true,
+    default_model: "",
+    detected_model: "gemini-4-hydrogen-medium",
+    models: ["gemini-4-hydrogen-medium", "claude-sonnet-4-6"],
+    model_catalog: [
+      { id: "gemini-4-hydrogen-medium", options: { thinking: false, thinking_embedded: true } },
+      { id: "claude-sonnet-4-6", options: { thinking: true } },
+    ],
+    thinking_levels: ["low", "medium", "high"],
+    capabilities_reported: true,
+  };
+  const agSum = {
+    id: "muse",
+    name: "Muse",
+    kind: "agent",
+    role: "leader",
+    enabled: true,
+    online: true,
+    default_model: "gpt-5.4",
+    detected_model: "",
+    models: ["gpt-5.4", "o3"],
+    capabilities_reported: true,
+  };
+
+  setState({
+    state: {
+      agents: [agClaude, agAgy, agSum],
+      devices: [{ id: "mac", name: "Mac", is_local: true, enabled: true, online: true }],
+      tasks: [],
+      schedules: [],
+      playbooks: [],
+    },
+  });
+
+  // 1) 创建草稿与编辑既有草稿（剥离旧顶层 model / thinking_level，保留步级与收尾级）
+  const draft = createHubFormDraft({
+    existing: {
+      id: "sch-step-model",
+      name: "多模型流水线",
+      driver: "hub",
+      cron_expr: "0 9 * * *",
+      timezone: "Asia/Shanghai",
+      task_template: {
+        model: "legacy-top-model",
+        thinking_level: "low",
+        input_text: "跑分析",
+        steps: [
+          { name: "步1", agents: ["mac--claude"], model: "claude-opus-4-6", thinking_level: "high" },
+          { name: "步2", agents: ["mac--agy"], model: "gemini-4-hydrogen-medium", thinking_level: "high" },
+          { name: "步3并行", agents: ["mac--claude", "mac--agy"], model: "should-strip" },
+        ],
+        summarize_by: "muse",
+        summarize_model: "o3",
+        summarize_thinking_level: "medium",
+      },
+    },
+  });
+  assert.equal(draft.steps[0].model, "claude-opus-4-6");
+  assert.equal(draft.steps[0].thinking_level, "high");
+  assert.equal(draft.steps[2].model, "should-strip", "多人并行步若已带步级模型，编辑草稿应保留而非静默抹掉");
+  assert.equal(draft.summarizeModel, "o3");
+  assert.equal(draft.summarizeThinkingLevel, "medium");
+
+  const stepsHtml = renderHubStepsEditor(draft, [agClaude, agAgy, agSum], [], []);
+  assert.ok(stepsHtml.includes('id="sch-step-0-model-select"'));
+  assert.ok(stepsHtml.includes('id="sch-step-0-thinking"'));
+  assert.ok(stepsHtml.includes('id="sch-step-1-thinking-box" class="field hidden"'), "agy 内嵌模型步骤应自动隐藏思考等级下拉框");
+  assert.ok(stepsHtml.includes("should-strip"), "带模型的并行步应展示当前统一指定模型");
+  assert.ok(stepsHtml.includes('data-sch-step-clear-model="2"'), "带模型的并行步应提供一键清除为各自默认按钮");
+  assert.equal(stepsHtml.includes('id="sch-step-2-model-select"'), false, "多人并行步不渲染单 Agent 下拉选择器");
+
+  const sumHtml = renderHubSummarizeSection(draft, [agClaude, agAgy, agSum]);
+  assert.ok(sumHtml.includes('id="sch-summarize-model-select"'));
+  assert.ok(sumHtml.includes('id="sch-summarize-thinking"'));
+
+  const advHtml = renderHubAdvancedDetails(draft, { isCreate: false });
+  assert.ok(advHtml.includes("高级选项（时区 / 超时）"));
+  assert.equal(advHtml.includes("thinking_level"), false);
+
+  const payload = buildHubSchedulePayload(draft, { isCreate: false });
+  assert.equal(payload.task_template.model, undefined, "提交 payload 顶层绝不含旧 model");
+  assert.equal(payload.task_template.thinking_level, undefined, "提交 payload 顶层绝不含旧 thinking_level");
+  assert.equal(payload.task_template.steps[0].model, "claude-opus-4-6");
+  assert.equal(payload.task_template.steps[0].thinking_level, "high");
+  assert.equal(payload.task_template.steps[1].model, "gemini-4-hydrogen-medium");
+  assert.equal(payload.task_template.steps[1].thinking_level, undefined, "agy 内嵌模型提交时不输出冲突 thinking_level");
+  assert.equal(payload.task_template.steps[2].model, "should-strip", "多人并行步未点清除前保存应保留原有同步模型");
+  assert.equal(payload.task_template.summarize_model, "o3");
+  assert.equal(payload.task_template.summarize_thinking_level, "medium");
+
+  // 点击「清除为各自默认」按钮后，并行步清空模型并恢复「各自使用自身默认」提示
+  const clearBtn = makeMockElement();
+  const step2Slot = makeMockElement();
+  const sumSel = makeMockElement({ value: "" });
+  const sumSlot = makeMockElement();
+  const formMockRoot = {
+    querySelector(sel) {
+      if (sel === "[data-sch-summarize-by]") return sumSel;
+      if (sel === "[data-sch-summarize-model-slot]") return sumSlot;
+      if (sel === '[data-sch-step-clear-model="2"]') return clearBtn;
+      if (sel === '[data-sch-step-model-slot="2"]') return step2Slot;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  bindHubFormEvents(formMockRoot, draft, { agents: [agClaude, agAgy, agSum], devices: [], playbooks: [] });
+  await clearBtn.dispatch("click");
+  assert.equal(draft.steps[2].model, "");
+  assert.ok(step2Slot.innerHTML.includes("多位并行将各自使用自身默认模型与思考等级"));
+  await sumSel.dispatch("change");
+  assert.equal(sumSlot.classList.contains("hidden"), true);
+  const payloadNoSum = buildHubSchedulePayload(draft, { isCreate: false });
+  assert.equal(payloadNoSum.task_template.steps[2].model, undefined, "点击清除后提交不再带并行步模型");
+  assert.equal(payloadNoSum.task_template.summarize_model, undefined);
+  assert.equal(payloadNoSum.task_template.summarize_thinking_level, undefined);
+
+  // 2) 定时列表与抽屉展示 has_invalid_model 与 effective_steps 来源标签
+  const schWithEffective = {
+    id: "sch-obs",
+    agent_id: "__hub__",
+    legacy_top_level_ignored: true,
+    name: "可观测性巡检",
+    driver: "hub",
+    cron_expr: "0 9 * * *",
+    timezone: "Asia/Shanghai",
+    enabled: true,
+    health: "healthy",
+    has_invalid_model: true,
+    resolved_targets: ["mac--claude", "mac--agy", "muse"],
+    recent_runs: [],
+    task_template: {
+      input_text: "巡检",
+      steps: [
+        { name: "分析", agents: ["mac--claude"], model: "retired-x" },
+        { name: "实现", agents: ["mac--agy"] },
+      ],
+      summarize_by: "muse",
+    },
+    effective_steps: [
+      {
+        key: "step-1",
+        name: "分析",
+        targets: [
+          {
+            agent_id: "mac--claude",
+            agent_name: "Claude Code",
+            effective_model: "retired-x",
+            model_source: "step",
+            effective_thinking: "high",
+            thinking_source: "agent_default",
+            model_valid: false,
+            model_error: "第 1 步（分析）· 模型「retired-x」不在可用目录中",
+          },
+        ],
+      },
+      {
+        key: "step-2",
+        name: "实现",
+        targets: [
+          {
+            agent_id: "mac--agy",
+            agent_name: "Antigravity",
+            effective_model: "",
+            model_source: "cli_default",
+            effective_thinking: "",
+            thinking_source: "embedded",
+            model_valid: true,
+            model_error: "",
+          },
+        ],
+      },
+      {
+        key: "summarize",
+        name: "收尾汇总",
+        targets: [
+          {
+            agent_id: "muse",
+            agent_name: "Muse",
+            effective_model: "gpt-5.4",
+            model_source: "agent_default",
+            effective_thinking: "",
+            thinking_source: "cli_default",
+            model_valid: true,
+            model_error: "",
+          },
+        ],
+      },
+    ],
+  };
+
+  setState({
+    selectedScheduleKey: "__hub__:::sch-obs",
+    scheduleDrawerTab: "run",
+    scheduleFilter: "all",
+    scheduleGroupMode: "source",
+    state: {
+      agents: [agClaude, agAgy, agSum],
+      devices: [{ id: "mac", name: "Mac", is_local: true, enabled: true, online: true }],
+      tasks: [],
+      schedules: [schWithEffective],
+      playbooks: [],
+    },
+  });
+  const schListEl = mockContainer();
+  renderSchedulesView(schListEl, async () => {});
+  assert.ok(schListEl.innerHTML.includes("模型配置失效"), "定时列表应渲染模型配置失效警告 pill");
+
+  const schDrawerEl = mockContainer();
+  clearScheduleDrawerCache();
+  renderScheduleDrawer(schDrawerEl, async () => {});
+  assert.ok(schDrawerEl.innerHTML.includes("检测到旧版顶层模型配置已废除"), "P1-3: 定时详情抽屉应渲染废弃顶层模型提醒横幅");
+  assert.ok(schDrawerEl.innerHTML.includes("步骤指定"));
+  assert.ok(schDrawerEl.innerHTML.includes("终端默认"));
+  assert.ok(schDrawerEl.innerHTML.includes("Agent 默认"));
+  assert.ok(schDrawerEl.innerHTML.includes("第 1 步（分析）· 模型「retired-x」不在可用目录中"));
+
+  // P1-2：远端设备打开「添加 Worker」弹窗时隐藏本地默认模型/思考等级输入框，避免误导
+  setState({
+    showAddWorkerDeviceId: "remote-pc",
+    workerPresets: [],
+    state: {
+      agents: [],
+      devices: [{ id: "remote-pc", name: "远端电脑", is_local: false, enabled: true, online: true }],
+      tasks: [],
+      schedules: [],
+      playbooks: [],
+    },
+  });
+  const addWorkerEl = mockContainer();
+  renderAddWorkerModal(addWorkerEl, async () => {});
+  assert.equal(addWorkerEl.innerHTML.includes('name="default_model"'), false, "远端电脑添加 Worker 不显示 default_model 输入框");
+  assert.equal(addWorkerEl.innerHTML.includes('name="default_thinking"'), false, "远端电脑添加 Worker 不显示 default_thinking 下拉框");
+  assert.ok(addWorkerEl.innerHTML.includes("默认模型与思考等级由中台统一管理"), "远端电脑添加 Worker 应提示上线后在中台配置");
+  setState({ showAddWorkerDeviceId: null });
+
+  // 3) dispatch-modal: 快速模式对 agy 内嵌模型隐藏思考框；自定义多步支持步级 model / thinking_level
+  const prevFetch = globalThis.fetch;
+  const prevDocument = globalThis.document;
+  const prevFormData = globalThis.FormData;
+  const dispatchCalls = [];
+  globalThis.document = { getElementById: () => null, querySelector: () => null };
+  globalThis.fetch = async (url, opts = {}) => {
+    dispatchCalls.push({ url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+    return { ok: true, status: 200, json: async () => ({ ok: true, context_id: "ctx_wf", tasks: [] }) };
+  };
+
+  try {
+    resetDispatchModalState();
+    setState({
+      showDispatchModal: true,
+      dispatchMode: "quick",
+      dispatchPreselect: ["mac--agy"],
+      dispatchContextId: "",
+      state: {
+        agents: [agClaude, agAgy, agSum],
+        devices: [{ id: "mac", name: "Mac", is_local: true, enabled: true, online: true }],
+        tasks: [],
+        playbooks: [],
+      },
+    });
+    const dRoot = mockContainer();
+    renderDispatchModal(dRoot, async () => {});
+    assert.ok(dRoot.innerHTML.includes('id="dispatch-thinking-box" class="field hidden"'), "快速派单选中 agy 内嵌模型时应隐藏思考框");
+
+    // 自定义多步模式：步 1 选 1 人显示步级模型/思考框，提交时附带在 steps[0]
+    resetDispatchModalState();
+    setState({ dispatchMode: "custom" });
+    const step0ChkClaude = makeMockElement({ value: "mac--claude", checked: true });
+    const step0ChkAgy = makeMockElement({ value: "mac--agy", checked: false });
+    const step0ModelSlot = makeMockElement();
+    const step0ModelSel = makeMockElement({ value: "" });
+    const step0ModelInp = makeMockElement({ value: "" });
+    const step0ThinkSel = makeMockElement({ value: "" });
+    const step0Name = makeMockElement({ value: "第 1 步" });
+    const step0Instr = makeMockElement({ value: "审查代码" });
+    const step0Confirm = makeMockElement({ checked: false });
+    let wfFormEl = makeMockElement();
+    const customRoot = {
+      _html: "",
+      get innerHTML() { return this._html; },
+      set innerHTML(v) {
+        this._html = String(v ?? "");
+        wfFormEl = makeMockElement();
+      },
+      querySelector(sel) {
+        if (sel === "#dispatch-form") return wfFormEl;
+        if (sel === '[data-custom-step-model-slot="0"]') return step0ModelSlot;
+        if (sel === "#custom-step-0-model-select") return step0ModelSel;
+        if (sel === "#custom-step-0-model-input") return step0ModelInp;
+        if (sel === "#custom-step-0-thinking") return step0ThinkSel;
+        if (sel === '[data-custom-step-agent="0"]') return step0ChkClaude;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === "[data-custom-step-agent]") return [step0ChkClaude, step0ChkAgy];
+        if (sel === '[data-custom-step-agent="0"]:checked') return [step0ChkClaude, step0ChkAgy].filter((c) => c.checked);
+        if (sel === "[data-custom-step-name]") return [step0Name];
+        if (sel === "[data-custom-step-instr]") return [step0Instr];
+        if (sel === "[data-custom-step-confirm]") return [step0Confirm];
+        return [];
+      },
+    };
+    renderDispatchModal(customRoot, async () => {});
+    // 勾选步 1 单 Agent 后，动态渲染出步级模型与思考等级控件
+    await step0ChkClaude.dispatch("change");
+    assert.ok(step0ModelSlot.innerHTML.includes('id="custom-step-0-model-select"'));
+    assert.ok(step0ModelSlot.innerHTML.includes('id="custom-step-0-thinking"'));
+
+    // 选定模型与思考等级后提交
+    step0ModelInp.value = "claude-opus-4-6";
+    step0ThinkSel.value = "high";
+    globalThis.FormData = class {
+      constructor() {
+        this.map = new Map([["goal_text", "自定义步级模型测试"], ["thinking_level", ""]]);
+      }
+      getAll() { return []; }
+      get(k) { return this.map.get(k) ?? null; }
+    };
+    await wfFormEl.dispatch("submit");
+    const wfCall = dispatchCalls.find((c) => c.url === "/api/v1/workflows/runs");
+    assert.equal(wfCall.body.steps[0].model, "claude-opus-4-6");
+    assert.equal(wfCall.body.steps[0].thinking_level, "high");
+
+    // 勾选第 2 个 Agent 变为多人并行后，自动隐藏步级模型控件并展示柔和提示
+    step0ChkAgy.checked = true;
+    await step0ChkAgy.dispatch("change");
+    assert.ok(step0ModelSlot.innerHTML.includes("多位并行将各自使用自身默认模型与思考等级"));
+    assert.equal(step0ModelSlot.innerHTML.includes("custom-step-0-model-select"), false);
+  } finally {
+    globalThis.fetch = prevFetch;
+    globalThis.document = prevDocument;
+    globalThis.FormData = prevFormData;
+  }
 });

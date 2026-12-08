@@ -156,8 +156,9 @@ test("CLI Auto-Discovery: >=26 种 CLI 唯一性、坏软链跳过、多别名�
   const binDir = path.join(tmpDir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   try {
-    const mockExe = path.join(binDir, "cbc");
-    fs.writeFileSync(mockExe, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    const isWin = process.platform === "win32";
+    const mockExe = path.join(binDir, isWin ? "cbc.cmd" : "cbc");
+    fs.writeFileSync(mockExe, isWin ? "@echo off\r\necho ok\r\n" : "#!/bin/sh\necho ok\n", { mode: 0o755 });
     const danglingLink = path.join(binDir, "dangling-cli-tool");
     fs.symlinkSync(path.join(tmpDir, "nonexistent-target"), danglingLink);
 

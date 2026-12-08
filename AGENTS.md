@@ -12,7 +12,7 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 - `src/core/config.mjs`：加载 `config.json`、`workers.json`、`app.env`；自动发现本机 CLI（目录见 `src/core/cli-catalog.mjs` 的 26 种 `KNOWN_CLIS`）与默认模型；强制递归校验 `EXEC_CONTROL_KEYS`。
 - `src/core/broker.mjs`：`LongPollBroker`，维护单调序号事件流（Hold 上限 `MAX_LONGPOLL_SEC = 40` 防云网关断连）及活跃窗口在线判定。
 - `src/core/task-service.mjs`：唯一权威 A2A 八态状态机引擎（`submitted`, `working`, `input-required`, `auth-required`, `completed`, `failed`, `canceled`, `rejected`），支撑 `to: [...]` 多节点扇出、`context_id` 前情汇集、可重试故障重试、陈旧任务回收（无租约兜底 `STALE_MIN=20` 分钟；接口默认租约 `DEFAULT_TASK_LEASE_SEC=300`；守护进程存活租约 `taskLivenessLeaseSec()` = 120 秒）、通用交付物 `deliverables`、按 `actor_id` 隔离的 Leader 水位增量消费与线程游标分页/全文检索。
-- `src/core/capabilities.mjs`：Agent 结构化模型目录（`model_catalog`）、运行模式（`runtime_modes`）与约束条件（`constraints`）归一化，以及派前防错校验（兼容未上报能力目录的老节点）。
+- `src/core/capabilities.mjs`：Agent 结构化模型目录（`model_catalog`）、运行模式（`runtime_modes`）与约束条件（`constraints`）归一化，统一两层模型/思考等级优先级解析（`resolveEffectiveDispatchConfig`：显式/步级指定 > Agent 中台默认 > CLI 自身默认，并自动消除 `agy` 等内嵌思考档位冲突）及派前防错校验（兼容未上报能力目录的老节点）。
 - `src/core/playbooks.mjs` / `src/core/workflow-service.mjs`：4 套开箱即用协作场景模板（`research-synth`、`feature-dev`、`multi-review`、`content-pipeline`）与横纵统一多步协作引擎（支持多节点并行加 `summarize_by` 自动汇总、超 6000 字自动 `.md` 交接附件、`waiting_confirm` 人工确认/退回门控、`paused_error` 恢复，以及事后 `relay` 转交）。
 - `src/core/server-secret.mjs`：Hub 统一密钥 `<configDir>/server.secret`（用于 Cookie、CSRF、审批短链 HMAC）与执行端审批放行校验 `isTaskApproved`、`extractLastAuthRequest`。
 - `src/core/approval-links.mjs` / `src/server/approval-page.mjs`：一次性审批链接（HMAC 令牌、限时、单次使用）与 `/approve/<令牌>` 确认页；审批超时等设置解析。
@@ -27,7 +27,7 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 - `src/core/oauth.mjs` / `src/server/routes/oauth.mjs`：零依赖 MCP OAuth 2.1 + PKCE（元数据发现、动态客户端注册、零 JS 同意页授权、滚动刷新令牌与撤销）；始终启用，绝不绑定 `owner` 或 `device-worker`。
 - `src/client/`：`GatewayClient`、`DeviceDaemon`（支持 `maxConcurrent` 真并发池 + 同 `(context_id, worker_key)` 串行锁）、`AgentDaemon` 与 `inbox`/`present`/`schedule` CLI 实现。
 - `src/cli/`：`flags.mjs`、`setup.mjs`、`doctor.mjs`、`expose.mjs`（Tailscale Funnel 与 Cloudflare WAF Bot 探针）、`service.mjs`（macOS LaunchAgent / Linux systemd + `--ensure` / Windows schtasks）、`self-restart.mjs`、`update.mjs`。后四者属于自启/自更新冻结区，非必要不顺手改。
-- `src/web/`：零构建原生 HTML + CSS + Browser ESM Web 控制台。主导航是 `首页概览`、`Agent 与电脑`、`任务记录`、`定时任务`；右上角是 `设置` 与 `接入 Agent / 电脑`。
+- `src/web/`：零构建原生 HTML + CSS + Browser ESM Web 控制台。主导航是 `首页概览`、`Agent 与电脑`、`任务记录`、`定时任务`；右上角是 `设置` 与 `接入 Agent / 电脑`。明确区分「跟随终端默认」与「中台已指定」模型、支持本机/远端统一刷新模型目录、下线模型提醒，以及定时任务与多步协作的步级模型/思考等级与 `effective_steps` 来源可观测展示。
 - `docs/ecosystem.md`：26 种本机 CLI 与 14 套云端/桌面单轨模板的完整清单。`docs/community-deploy/` 是 Fly.io / Render / Zeabur 的社区部署参考（不随 CI 验证）。
 - `skills/`：2×2 四类 Skill（`ah`、`ah-inbox`、`a2a-leader`、`a2a-worker`）。
 - `tests/`：内置 `node:test` 测试集。`scripts/check-docs.mjs`：文档与语法守门。

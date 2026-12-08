@@ -6,7 +6,7 @@ import { actorCanAccessFile } from "./access.mjs";
 import { randomId, serializeMessage, serializeTask, serializeTaskSummary } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
-import { assertAgentAcceptsDispatch } from "./capabilities.mjs";
+import { assertAgentAcceptsDispatch, resolveEffectiveDispatchConfig } from "./capabilities.mjs";
 import { makeHttpError } from "./errors.mjs";
 import {
   collectTaskDeliverables,
@@ -298,15 +298,23 @@ export class TaskService {
             throw makeHttpError(`目标设备已暂停: ${dev.name || dev.id}`, 409, "device_paused");
           }
         }
-        assertAgentAcceptsDispatch(agent, { model });
+        const resolved = resolveEffectiveDispatchConfig(agent, {
+          model,
+          thinkingLevel: normThinking,
+          overrideSource: "dispatch",
+        });
+        assertAgentAcceptsDispatch(agent, {
+          model: resolved.effective_model,
+          modelSource: resolved.model_source,
+        });
 
         const taskId = randomId("tsk");
         const requirePreflight = agent.approval_policy === "always" || Boolean(params?.require_approval);
         const initialState = requirePreflight ? "auth-required" : "submitted";
         const seq = this.store.nextSeq();
         const taskTitle = String(title || "").trim() || String(inputText || "").trim().slice(0, 80) || `Task -> ${agent.name}`;
-        const chosenModel = String(model || agent.default_model || "").trim();
-        const chosenThinking = normThinking || agent.default_thinking || "";
+        const chosenModel = resolved.effective_model;
+        const chosenThinking = resolved.effective_thinking;
 
         this.store.db.prepare(`
           INSERT INTO tasks (

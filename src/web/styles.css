@@ -263,6 +263,11 @@ select option {
   background: var(--primary-soft);
   color: var(--primary);
 }
+.chip-model.is-detected {
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px dashed var(--border-strong);
+}
 .chip-model-auto {
   background: var(--surface-2);
   color: var(--muted);
@@ -2049,6 +2054,26 @@ button.home-onboarding-action:hover {
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: 8px;
   margin-top: 2px;
+}
+.sch-step-model-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.sch-summarize-model-slot {
+  margin-top: 2px;
+}
+.sch-effective-models {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+}
+.sch-effective-model-item {
+  font-size: 11px;
+}
+@media (max-width: 600px) {
+  .sch-step-model-row { grid-template-columns: 1fr; }
 }
 .sch-step-progress {
   font-size: 11px;

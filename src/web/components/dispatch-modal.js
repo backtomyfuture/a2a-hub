@@ -1,7 +1,25 @@
 import { api } from "../api.js";
 import { agentAvatar, agentStatusOf, deviceAvatar, uiIcon } from "../icons.js";
 import { setState, store } from "../state.js";
-import { ALL_THINKING_LEVELS, agentSourceLabel, bindBackdropClose, bindModelPicker, effectiveAgentModel, escapeHtml, normalizeModelPickerEntries, renderModelPicker, renderThinkingSelect, resolveThinkingControlState, showToast, sortAgentsForDisplay, uploadFilesToAttachments } from "../utils.js";
+import {
+  ALL_THINKING_LEVELS,
+  agentDefaultModelOptionLabel,
+  agentSourceLabel,
+  bindAgentModelThinkingPair,
+  bindBackdropClose,
+  bindModelPicker,
+  effectiveAgentModel,
+  escapeHtml,
+  isModelInAgentCatalog,
+  normalizeModelPickerEntries,
+  renderAgentModelThinkingPair,
+  renderModelPicker,
+  renderThinkingSelect,
+  resolveThinkingControlState,
+  showToast,
+  sortAgentsForDisplay,
+  uploadFilesToAttachments,
+} from "../utils.js";
 import { groupAgentsByDevice, pickSuggestedStepAgents, renderAgentPills } from "./agent-picker.js";
 import { appendPendingFiles, bindPendingFileList } from "./file-upload-list.js";
 
@@ -21,7 +39,7 @@ let tplInstructionOverrides = {};
 let tplLastPlaybookId = "";
 let customStepSeq = 1;
 let customSteps = [
-  { key: "step-1", name: "第 1 步", agents: [], instruction: "", confirm_after: false },
+  { key: "step-1", name: "第 1 步", agents: [], instruction: "", confirm_after: false, model: "", thinking_level: "" },
 ];
 
 export function nextCustomStepKey() {
@@ -46,7 +64,7 @@ export function resetDispatchModalState() {
   tplLastPlaybookId = "";
   customStepSeq = 1;
   customSteps = [
-    { key: "step-1", name: "第 1 步", agents: [], instruction: "", confirm_after: false },
+    { key: "step-1", name: "第 1 步", agents: [], instruction: "", confirm_after: false, model: "", thinking_level: "" },
   ];
 }
 
@@ -144,21 +162,9 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
         ...(Array.isArray(singleAgent.model_catalog) ? singleAgent.model_catalog : []),
       ])
     : [];
-  const strictCatalogIds = singleAgent?.capabilities_reported
-    ? [
-        ...new Set([
-          ...(Array.isArray(singleAgent.model_catalog) ? singleAgent.model_catalog.map((m) => String(m?.id || "").trim()).filter(Boolean) : []),
-          ...(Array.isArray(singleAgent.models) ? singleAgent.models.map((m) => String(m || "").trim()).filter(Boolean) : []),
-        ]),
-      ]
-    : [];
-  const modelMismatch = Boolean(
-    singleAgent?.capabilities_reported &&
-      strictCatalogIds.length > 0 &&
-      draftModel.trim() &&
-      !strictCatalogIds.includes(draftModel.trim())
-  );
-  const modelPlaceholder = hintModel ? `跟随默认（${hintModel}）` : "跟随默认";
+  const catalogCheck = isModelInAgentCatalog(singleAgent, draftModel.trim());
+  const modelMismatch = !catalogCheck.valid;
+  const modelPlaceholder = singleAgent ? agentDefaultModelOptionLabel(singleAgent) : "跟随默认";
   const activeModel = draftModel.trim() || hintModel;
   const thinkingField = renderQuickThinkingField(singleAgent, activeModel);
 
@@ -177,7 +183,7 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
       })}
       <div id="dispatch-model-hint" class="muted ${modelMismatch ? "" : "hidden"}" style="font-size:11px;color:var(--warning);margin-top:4px">${
         modelMismatch
-          ? `提示：「${escapeHtml(draftModel.trim())}」不在该节点已上报的模型目录中（可用：${escapeHtml(strictCatalogIds.slice(0, 6).join("、"))}）`
+          ? `提示：「${escapeHtml(draftModel.trim())}」不在该节点已上报的模型目录中（可用：${escapeHtml(catalogCheck.available.slice(0, 6).join("、"))}）`
           : ""
       }</div>
     </div>
@@ -439,7 +445,29 @@ function renderTemplateModeBody(agents, playbooks) {
   `;
 }
 
+function renderCustomStepModelHtml(idx, st, agentMap) {
+  const stepAgents = Array.isArray(st?.agents) ? st.agents : [];
+  if (stepAgents.length >= 2) {
+    return `<div class="muted dispatch-multi-model-hint" style="font-size:11px;min-height:28px;padding:4px 8px">多位并行将各自使用自身默认模型与思考等级</div>`;
+  }
+  if (stepAgents.length !== 1) return "";
+  const targetAgent = agentMap.get(stepAgents[0]) || null;
+  return renderAgentModelThinkingPair({
+    agent: targetAgent,
+    modelValue: st?.model || "",
+    thinkingValue: st?.thinking_level || "",
+    selectId: `custom-step-${idx}-model-select`,
+    inputId: `custom-step-${idx}-model-input`,
+    inputName: `custom_step_${idx}_model`,
+    thinkingBoxId: `custom-step-${idx}-thinking-box`,
+    thinkingSelectId: `custom-step-${idx}-thinking`,
+    thinkingName: `custom_step_${idx}_thinking`,
+    warnId: `custom-step-${idx}-model-warn`,
+  });
+}
+
 function renderCustomModeBody(agents) {
+  const agentMap = new Map(agents.map((a) => [a.id, a]));
   return `
     <label class="field">
       <span>1. 写下协作总目标 *</span>
@@ -461,7 +489,7 @@ function renderCustomModeBody(agents) {
               <div class="step-editor-card">
                 <div class="row-between" style="gap:8px;flex-wrap:wrap">
                   <div class="row" style="flex:1;min-width:180px">
-                    <span class="pill ${selectedSet.size > 1 ? "pill-primary" : ""}">第 ${idx + 1} 步</span>
+                    <span class="pill ${selectedSet.size > 1 ? "pill-primary" : ""}" data-custom-step-badge="${idx}">第 ${idx + 1} 步</span>
                     <input type="text" data-custom-step-name="${idx}" value="${escapeHtml(st.name)}" placeholder="步骤名称，如：搜集资料 / 写初稿 / 汇总" style="max-width:240px" required />
                   </div>
                   <div class="row" style="gap:8px">
@@ -482,6 +510,9 @@ function renderCustomModeBody(agents) {
                   dataAttr: "data-custom-step-agent",
                   dataValue: idx,
                 })}
+                <div data-custom-step-model-slot="${idx}">
+                  ${renderCustomStepModelHtml(idx, st, agentMap)}
+                </div>
                 <input type="text" data-custom-step-instr="${idx}" value="${escapeHtml(st.instruction || "")}" placeholder="这一步具体要做什么（可选，留空自动继承总目标或上一步结果）" />
               </div>
             `;
@@ -589,6 +620,10 @@ export function renderDispatchModal(root, refreshFn) {
       if (chks.length || root.querySelector(`[data-custom-step-agent="${i}"]`)) {
         st.agents = Array.from(chks).map((c) => c.value);
       }
+      const mEl = root.querySelector(`#custom-step-${i}-model-input`);
+      if (mEl) st.model = String(mEl.value || "").trim();
+      const tEl = root.querySelector(`#custom-step-${i}-thinking`);
+      if (tEl && !tEl.disabled) st.thinking_level = String(tEl.value || "").trim();
     });
   };
 
@@ -698,17 +733,10 @@ export function renderDispatchModal(root, refreshFn) {
       const single = selectedIds.length === 1 ? agents.find((a) => a.id === selectedIds[0]) || null : null;
       const hintEl = root.querySelector("#dispatch-model-hint");
       if (hintEl) {
-        const allowed = single?.capabilities_reported
-          ? [
-              ...new Set([
-                ...(Array.isArray(single.model_catalog) ? single.model_catalog.map((m) => String(m?.id || "").trim()).filter(Boolean) : []),
-                ...(Array.isArray(single.models) ? single.models.map((m) => String(m || "").trim()).filter(Boolean) : []),
-              ]),
-            ]
-          : [];
         const val = draftModel.trim();
-        if (single?.capabilities_reported && allowed.length > 0 && val && !allowed.includes(val)) {
-          hintEl.textContent = `提示：「${val}」不在该节点已上报的模型目录中（可用：${allowed.slice(0, 6).join("、")}）`;
+        const check = isModelInAgentCatalog(single, val);
+        if (!check.valid) {
+          hintEl.textContent = `提示：「${val}」不在该节点已上报的模型目录中（可用：${check.available.slice(0, 6).join("、")}）`;
           hintEl.classList.remove("hidden");
         } else {
           hintEl.textContent = "";
@@ -824,10 +852,59 @@ export function renderDispatchModal(root, refreshFn) {
   });
 
   // 模式 3（自定义多步协作）事件
+  const customAgentMap = new Map(agents.map((a) => [a.id, a]));
+  const bindOneCustomStepModel = (idx) => {
+    const st = customSteps[idx];
+    if (!st || (st.agents || []).length !== 1) return;
+    const targetAgent = customAgentMap.get(st.agents[0]) || null;
+    bindAgentModelThinkingPair({
+      root,
+      agent: targetAgent,
+      selectId: `custom-step-${idx}-model-select`,
+      inputId: `custom-step-${idx}-model-input`,
+      thinkingBoxId: `custom-step-${idx}-thinking-box`,
+      thinkingSelectId: `custom-step-${idx}-thinking`,
+      thinkingName: `custom_step_${idx}_thinking`,
+      warnId: `custom-step-${idx}-model-warn`,
+      initialThinking: st.thinking_level || "",
+      onModelChange: (m) => {
+        if (customSteps[idx]) customSteps[idx].model = m;
+      },
+      onThinkingChange: (lv) => {
+        if (customSteps[idx]) customSteps[idx].thinking_level = lv;
+      },
+    });
+  };
+
+  if (mode === "custom") {
+    customSteps.forEach((_, idx) => bindOneCustomStepModel(idx));
+    root.querySelectorAll("[data-custom-step-agent]").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const idx = Number(chk.getAttribute("data-custom-step-agent"));
+        if (!customSteps[idx]) return;
+        const prevAgents = [...(customSteps[idx].agents || [])];
+        const checked = Array.from(root.querySelectorAll(`[data-custom-step-agent="${idx}"]:checked`)).map((el) => el.value);
+        const nextAgents = [...new Set(checked)];
+        customSteps[idx].agents = nextAgents;
+        if (nextAgents.length !== 1 || (prevAgents.length === 1 && prevAgents[0] !== nextAgents[0])) {
+          customSteps[idx].model = "";
+          customSteps[idx].thinking_level = "";
+        }
+        const badgeEl = root.querySelector(`[data-custom-step-badge="${idx}"]`);
+        if (badgeEl) badgeEl.classList?.toggle?.("pill-primary", nextAgents.length > 1);
+        const slot = root.querySelector(`[data-custom-step-model-slot="${idx}"]`);
+        if (slot) {
+          slot.innerHTML = renderCustomStepModelHtml(idx, customSteps[idx], customAgentMap);
+          bindOneCustomStepModel(idx);
+        }
+      });
+    });
+  }
+
   root.querySelector("#btn-add-custom-step")?.addEventListener("click", () => {
     syncAllDrafts();
     const n = customSteps.length + 1;
-    customSteps.push({ key: nextCustomStepKey(), name: `第 ${n} 步`, agents: [], instruction: "", confirm_after: false });
+    customSteps.push({ key: nextCustomStepKey(), name: `第 ${n} 步`, agents: [], instruction: "", confirm_after: false, model: "", thinking_level: "" });
     renderDispatchModal(root, refreshFn);
   });
 
@@ -981,15 +1058,26 @@ export function renderDispatchModal(root, refreshFn) {
           showToast("请先写下协作总目标", true);
           return;
         }
-        const stepsPayload = customSteps.map((st, idx) => ({
-          key: st.key || `step-${idx + 1}`,
-          name: String(st.name || `第 ${idx + 1} 步`).trim(),
-          mode: (st.agents || []).length > 1 ? "parallel" : "single",
-          agents: st.agents || [],
-          instruction: String(st.instruction || "").trim(),
-          confirm_after: Boolean(st.confirm_after),
-          optional: false,
-        }));
+        const stepsPayload = customSteps.map((st, idx) => {
+          const stepAgents = [...new Set((st.agents || []).map((x) => String(x || "").trim()).filter(Boolean))];
+          const isSingle = stepAgents.length === 1;
+          const stepModel = isSingle ? String(st.model || "").trim() : "";
+          const targetAgent = isSingle ? customAgentMap.get(stepAgents[0]) || null : null;
+          const activeModel = stepModel || (targetAgent ? effectiveAgentModel(targetAgent) : "");
+          const tState = targetAgent ? resolveThinkingControlState(targetAgent, activeModel) : { visible: true, supported: true };
+          const stepThinking = isSingle && tState.visible && tState.supported ? String(st.thinking_level || "").trim() : "";
+          return {
+            key: st.key || `step-${idx + 1}`,
+            name: String(st.name || `第 ${idx + 1} 步`).trim(),
+            mode: stepAgents.length > 1 ? "parallel" : "single",
+            agents: stepAgents,
+            instruction: String(st.instruction || "").trim(),
+            ...(stepModel ? { model: stepModel } : {}),
+            ...(stepThinking ? { thinking_level: stepThinking } : {}),
+            confirm_after: Boolean(st.confirm_after),
+            optional: false,
+          };
+        });
         for (const st of stepsPayload) {
           if (!st.agents.length) {
             showToast(`请为「${st.name}」至少选择 1 位执行 Agent`, true);

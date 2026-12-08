@@ -8,7 +8,7 @@ import { clampTimeoutSec, findCliSpec, loadConfigJson, resolveClientToken, taskH
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { runDetachedCommand } from "../core/proc.mjs";
 import { formatCliFailure, parseCliOutput, renderWorkerCommand } from "../core/receipt.mjs";
-import { buildThinkingArgs, normalizeThinkingLevel } from "../core/thinking.mjs";
+import { buildThinkingArgs, isThinkingEmbeddedInModel, normalizeThinkingLevel } from "../core/thinking.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
 import { buildTaskPrompt, isClaimConflictError, prepareTaskRunDir, sleepAbortable, startTaskHeartbeat } from "./task-runner.mjs";
 
@@ -131,12 +131,16 @@ export class AgentDaemon {
     const cmdBinBase = cmdFirstTok ? path.basename(cmdFirstTok).replace(/\.(?:exe|cmd|bat)$/i, "") : "";
     const spec = findCliSpec(this.platform) || findCliSpec(this.agentId) || findCliSpec(cmdBinBase);
     const requestedModel = String(claimed.model || "").trim();
-    const requestedThinking = normalizeThinkingLevel(claimed.thinking_level || "");
+    const rawThinking = normalizeThinkingLevel(claimed.thinking_level || "");
+    const effectivePlatform = (spec && spec.platform) || this.platform || "";
+    const requestedThinking = isThinkingEmbeddedInModel(requestedModel, effectivePlatform || this.agentId)
+      ? ""
+      : rawThinking;
     const { effectiveLevel: effectiveThinking } = buildThinkingArgs(spec?.thinking || null, requestedThinking);
     const cmd = renderWorkerCommand({
       worker: {
         key: this.agentId,
-        platform: (spec && spec.platform) || this.platform || "",
+        platform: effectivePlatform,
         model_flag: this.modelFlag || spec?.modelFlag || "",
         command: this.command,
         cwd: this.cwd,

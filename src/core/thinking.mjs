@@ -9,6 +9,17 @@ const THINKING_ALIASES = new Map([
 ]);
 const DEFAULT_THINKING_TOKENS = new Set(["", "default", "auto"]);
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const EMBEDDED_THINKING_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/i;
+const EMBEDDED_THINKING_PLATFORMS = new Set(["agy", "antigravity"]);
+
+// 判断模型 ID 是否已内嵌思考档位后缀（例如 agy 的 gemini-4-hydrogen-medium），避免与外部 --effort 冲突。
+export function isThinkingEmbeddedInModel(model, platformOrKey = "") {
+  const m = String(model || "").trim();
+  if (!m) return false;
+  const p = String(platformOrKey || "").trim().toLowerCase();
+  if (p && !EMBEDDED_THINKING_PLATFORMS.has(p)) return false;
+  return EMBEDDED_THINKING_SUFFIX_RE.test(m);
+}
 
 // 统一做最小 POSIX/Windows shell 转义，避免 thinking.mjs 反向依赖 receipt.mjs。
 export function shellQuote(s) {

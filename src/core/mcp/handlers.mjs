@@ -58,6 +58,8 @@ const SCHEDULE_TEMPLATE_KEYS = [
   "input_text",
   "summarize_by",
   "summarize_prompt",
+  "summarize_model",
+  "summarize_thinking_level",
   "model",
   "thinking_level",
   "priority",
@@ -329,14 +331,39 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     if (args.capabilities_reported !== undefined) patch.capabilities_reported = Boolean(args.capabilities_reported);
     if (Array.isArray(args.runtime_modes)) patch.runtime_modes = args.runtime_modes;
     if (Array.isArray(args.constraints)) patch.constraints = args.constraints;
+    // SSOT 边界：a2a_register 仅上报能力名片与本地默认观测事实（detected_model / detected_thinking），
+    // 绝不覆写机主在中台配置的 default_model / default_thinking。
+    let reportedDetectedModel;
+    if (args.detected_model !== undefined) {
+      if (!isValidModelInput(args.detected_model)) {
+        throw makeToolError(`非法模型参数: ${String(args.detected_model).slice(0, 40)}`, "invalid_model", 400);
+      }
+      reportedDetectedModel = String(args.detected_model).trim();
+    }
     if (args.default_model !== undefined) {
       if (!isValidModelInput(args.default_model)) {
         throw makeToolError(`非法模型参数: ${String(args.default_model).slice(0, 40)}`, "invalid_model", 400);
       }
-      patch.default_model = String(args.default_model).trim();
+      const normModel = String(args.default_model).trim();
+      if (reportedDetectedModel === undefined && normModel) reportedDetectedModel = normModel;
+    }
+    if (reportedDetectedModel !== undefined) {
+      patch.detected_model = reportedDetectedModel;
+    }
+
+    let reportedDetectedThinking;
+    if (args.detected_thinking !== undefined) {
+      reportedDetectedThinking = normalizeThinkingLevel(args.detected_thinking, { strict: true });
     }
     if (args.default_thinking !== undefined) {
-      patch.default_thinking = normalizeThinkingLevel(args.default_thinking, { strict: true });
+      const normThinking = normalizeThinkingLevel(args.default_thinking, { strict: true });
+      if (reportedDetectedThinking === undefined && normThinking) reportedDetectedThinking = normThinking;
+    }
+    if (reportedDetectedThinking !== undefined) {
+      const nextMeta = { ...(existing.metadata || {}) };
+      if (reportedDetectedThinking) nextMeta.detected_thinking = reportedDetectedThinking;
+      else delete nextMeta.detected_thinking;
+      patch.metadata = nextMeta;
     }
     if (Array.isArray(args.thinking_levels)) {
       patch.thinking_levels = normalizeThinkingLevelsList(args.thinking_levels);
@@ -360,6 +387,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       default_model: updated.default_model || "",
       detected_model: updated.detected_model || "",
       default_thinking: updated.default_thinking || "",
+      detected_thinking: String(updated.metadata?.detected_thinking || ""),
       thinking_levels: Array.isArray(updated.thinking_levels) ? updated.thinking_levels : [],
       online: true,
       muted_schedules: store.listMutedScheduleIds(targetId),
@@ -419,6 +447,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           to: uniqTo,
           summarizeBy,
           summarizePrompt: args.summarize_prompt || "",
+          summarizeModel: args.summarize_model || "",
+          summarizeThinkingLevel: args.summarize_thinking_level ?? "",
           title: args.title || "",
           inputText: args.input_text ?? args.prompt ?? "",
           params: args.params || {},
@@ -1019,7 +1049,9 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       args.steps !== undefined ||
       args.to !== undefined ||
       args.summarize_by !== undefined ||
-      args.summarize_prompt !== undefined;
+      args.summarize_prompt !== undefined ||
+      args.summarize_model !== undefined ||
+      args.summarize_thinking_level !== undefined;
 
     let isHubFlow = false;
     let targetAgentId = rawAgentId;
@@ -1100,6 +1132,11 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         existingRecord?.task_template && typeof existingRecord.task_template === "object"
           ? { ...existingRecord.task_template }
           : {};
+      if (isHubFlow) {
+        // 增量更新已有 Hub 定时时剥离老库残留顶层 model / thinking_level，避免被新步级规范误拦
+        if (args.model === undefined) delete baseTpl.model;
+        if (args.thinking_level === undefined) delete baseTpl.thinking_level;
+      }
       if (args.steps !== undefined) {
         baseTpl.steps = args.steps;
         delete baseTpl.to;
@@ -1109,7 +1146,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       }
       for (const k of SCHEDULE_TEMPLATE_KEYS) {
         if (args[k] === undefined) continue;
-        if (k === "input_text" || k === "summarize_by" || k === "summarize_prompt" || k === "model") {
+        if (k === "input_text" || k === "summarize_by" || k === "summarize_prompt" || k === "summarize_model" || k === "model") {
           baseTpl[k] = String(args[k] ?? "").trim();
         } else {
           baseTpl[k] = args[k];
