@@ -286,3 +286,124 @@ test("runDetachedCommand: 支持外部 AbortSignal 及时中止长耗时子进�
   assert.ok(elapsed < 3000, `AbortSignal 应快速中止子进程，实测 ${elapsed}ms`);
   assert.notEqual(res.code, 0);
 });
+
+test("runDetachedCommand: 孙进程继承 stdio 管道时不永挂，按主进程真实退出码收口并清理同组残留（Issue #110）", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-grandchild-"));
+  const pidFile = path.join(tmpDir, "guard.pid");
+  const scriptFile = path.join(tmpDir, "parent.mjs");
+  fs.writeFileSync(
+    scriptFile,
+    [
+      'import fs from "node:fs";',
+      'import { spawn } from "node:child_process";',
+      'const guard = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], { stdio: "inherit" });',
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, String(guard.pid));`,
+      'guard.unref();',
+      'process.stdout.write("WORKER_DONE_OK\\n");',
+      'process.exit(Number(process.env.TEST_EXIT_CODE || 0));',
+    ].join("\n")
+  );
+  try {
+    const t0 = Date.now();
+    const res = await runDetachedCommand(
+      `"${process.execPath}" "${scriptFile}"`,
+      null,
+      30,
+      tmpDir,
+      { TEST_EXIT_CODE: "0" },
+      { exitDrainGraceMs: 120, exitCleanupKillMs: 150 }
+    );
+    const elapsed = Date.now() - t0;
+    assert.equal(res.code, 0, "必须保留主进程的真实退出码 0，而非误判为超时或 SIGKILL");
+    assert.ok(res.stdout.includes("WORKER_DONE_OK"), "必须保留主进程已输出的内容");
+    assert.ok(elapsed < 3000, `不应挂死到 timeoutSec，实测 ${elapsed}ms`);
+
+    if (process.platform !== "win32") {
+      const guardPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      assert.ok(guardPid > 0);
+      await new Promise((r) => setTimeout(r, 80));
+      let alive = true;
+      try { process.kill(guardPid, 0); } catch { alive = false; }
+      assert.equal(alive, false, "POSIX 下同组残留孙进程应已被 SIGTERM/SIGKILL 清理");
+    }
+
+    // 非零退出码同样应按真实退出码收口
+    const resFail = await runDetachedCommand(
+      `"${process.execPath}" "${scriptFile}"`,
+      null,
+      30,
+      tmpDir,
+      { TEST_EXIT_CODE: "2" },
+      { exitDrainGraceMs: 100, exitCleanupKillMs: 120 }
+    );
+    assert.equal(resFail.code, 2, "孙进程占着管道时也应保留主进程非零退出码 2");
+  } finally {
+    try {
+      const guardPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      if (guardPid > 0) process.kill(guardPid, "SIGKILL");
+    } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runDetachedCommand: 孙进程忽略 SIGTERM 时升级 SIGKILL 并拆掉 stdio 及时收口", async () => {
+  if (process.platform === "win32") return;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-stubborn-"));
+  const pidFile = path.join(tmpDir, "stubborn.pid");
+  const scriptFile = path.join(tmpDir, "parent-stubborn.mjs");
+  fs.writeFileSync(
+    scriptFile,
+    [
+      'import fs from "node:fs";',
+      'import { spawn } from "node:child_process";',
+      'const guard = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => {}); setInterval(() => {}, 10000);"], { stdio: "inherit" });',
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, String(guard.pid));`,
+      'guard.unref();',
+      'process.stdout.write("STUBBORN_PARENT_OK\\n");',
+      'process.exit(0);',
+    ].join("\n")
+  );
+  try {
+    const t0 = Date.now();
+    const res = await runDetachedCommand(
+      `"${process.execPath}" "${scriptFile}"`,
+      null,
+      30,
+      tmpDir,
+      null,
+      { exitDrainGraceMs: 100, exitCleanupKillMs: 150 }
+    );
+    const elapsed = Date.now() - t0;
+    assert.equal(res.code, 0);
+    assert.ok(res.stdout.includes("STUBBORN_PARENT_OK"));
+    assert.ok(elapsed < 3000, `忽略 SIGTERM 的孙进程应升级 SIGKILL 快速收口，实测 ${elapsed}ms`);
+
+    const guardPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    await new Promise((r) => setTimeout(r, 80));
+    let alive = true;
+    try { process.kill(guardPid, 0); } catch { alive = false; }
+    assert.equal(alive, false, "忽略 SIGTERM 的同组孙进程应被 SIGKILL 彻底清理");
+  } finally {
+    try {
+      const guardPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      if (guardPid > 0) process.kill(guardPid, "SIGKILL");
+    } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runDetachedCommand: 正常无残留子进程在 close 时零延迟收口，不等待 exitDrainGraceMs", async () => {
+  const t0 = Date.now();
+  const res = await runDetachedCommand(
+    `"${process.execPath}" -e "process.stdout.write('FAST_OK')"`,
+    null,
+    30,
+    os.tmpdir(),
+    null,
+    { exitDrainGraceMs: 5000, exitCleanupKillMs: 5000 }
+  );
+  const elapsed = Date.now() - t0;
+  assert.equal(res.code, 0);
+  assert.equal(res.stdout, "FAST_OK");
+  assert.ok(elapsed < 2000, `正常命令应在 close 时立即收口，不应等待 5000ms 宽限，实测 ${elapsed}ms`);
+});

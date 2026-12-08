@@ -8,6 +8,9 @@ import { whichBinary } from "./config.mjs";
 
 // direct 在途账本的超时收口用同一个宽限，避免两处各写一个数。
 export const KILL_GRACE_MS = 2500;
+// 主进程已退出但孙进程仍占着 stdio 管道时，短排空后再清理同组残留并强行收口（Issue #110）。
+export const EXIT_DRAIN_GRACE_MS = 1500;
+export const EXIT_CLEANUP_KILL_MS = 1000;
 // 回执在输出尾部，启动报错在头部。中间的模型日志不留，避免无上限拼接撑满内存。
 const OUTPUT_HEAD_BYTES = 64 * 1024;
 const OUTPUT_TAIL_BYTES = 1024 * 1024;
@@ -470,8 +473,10 @@ export function buildSpawnSpec(
   };
 }
 
-// 独立进程组执行。超时或外部中止先向整组发 SIGTERM，宽限后再 SIGKILL，并拆掉 stdio，
-// 避免 shell 死后孙进程继续占着管道，使 close 永远不来。
+// 独立进程组执行。
+// 1) 主进程正常退出但孙进程仍占着 stdio 管道时，短排空后向同组发 SIGTERM -> SIGKILL 并拆掉 stdio，
+//    按主进程真实退出码收口，避免 close 永远不触发导致任务永挂 working（Issue #110）。
+// 2) 超时或外部中止先向整组发 SIGTERM，宽限后再 SIGKILL，并拆掉 stdio。
 export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv = null, opts = null) {
   return new Promise((resolve, reject) => {
     const env = buildProcEnv(
@@ -480,6 +485,12 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
     );
     const sec = Number(timeoutSec);
     const ms = Math.min(2_147_483_647, Math.max(0, Number.isFinite(sec) ? sec : 0) * 1000);
+    const drainGraceMs = Number.isFinite(Number(opts?.exitDrainGraceMs))
+      ? Math.max(0, Number(opts.exitDrainGraceMs))
+      : EXIT_DRAIN_GRACE_MS;
+    const cleanupKillMs = Number.isFinite(Number(opts?.exitCleanupKillMs))
+      ? Math.max(0, Number(opts.exitCleanupKillMs))
+      : EXIT_CLEANUP_KILL_MS;
     const signal = opts?.signal || null;
     if (signal?.aborted) {
       resolve({ code: null, signal: "SIGTERM", stdout: "", stderr: "" });
@@ -498,13 +509,22 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
     const errCap = createBoundedCapture();
     let settled = false;
     let terminating = false;
+    let exited = false;
+    let exitCode = null;
+    let exitSignal = null;
     let timer = null;
     let killTimer = null;
+    let exitDrainTimer = null;
+    let exitKillTimer = null;
     const clearTimers = () => {
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      if (exitDrainTimer) clearTimeout(exitDrainTimer);
+      if (exitKillTimer) clearTimeout(exitKillTimer);
       timer = null;
       killTimer = null;
+      exitDrainTimer = null;
+      exitKillTimer = null;
     };
     const dropStdio = () => {
       for (const s of [p.stdin, p.stdout, p.stderr]) {
@@ -514,6 +534,8 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
     const terminateProcess = () => {
       if (settled || terminating) return;
       terminating = true;
+      if (exitDrainTimer) { clearTimeout(exitDrainTimer); exitDrainTimer = null; }
+      if (exitKillTimer) { clearTimeout(exitKillTimer); exitKillTimer = null; }
       killProcessGroup(p, "SIGTERM");
       if (settled) return;
       killTimer = setTimeout(() => {
@@ -540,12 +562,40 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
     p.stdout?.on("data", (d) => { outCap.push(d); });
     p.stderr?.on("data", (d) => { errCap.push(d); });
     p.on("error", (e) => finish(reject, formatSpawnError(e, spec, { platform: process.platform, env })));
-    // EPIPE 表示对端已经退出，交给 close 收口，不能把守护进程打崩。
+    // EPIPE 表示对端已经退出，交给 exit / close 收口，不能把守护进程打崩。
     p.stdin?.on("error", (e) => {
       if (e?.code === "EPIPE" || e?.code === "ERR_STREAM_DESTROYED") return;
       finish(reject, e);
     });
-    p.on("close", (code, sig) => finish(resolve, { code, signal: sig, stdout: outCap.text(), stderr: errCap.text() }));
+    // 主进程已退出：先停掉总超时，给 stdio 短暂排空；若孙进程仍占着管道导致 close 不来，
+    // 清理同组残留并销毁 stdio，按主进程真实退出码收口。
+    p.on("exit", (code, sig) => {
+      if (settled || terminating || exited) return;
+      exited = true;
+      exitCode = code;
+      exitSignal = sig;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      exitDrainTimer = setTimeout(() => {
+        if (settled || terminating) return;
+        killProcessGroup(p, "SIGTERM");
+        if (settled) return;
+        exitKillTimer = setTimeout(() => {
+          if (settled) return;
+          killProcessGroup(p, "SIGKILL");
+          dropStdio();
+          finish(resolve, { code: exitCode, signal: exitSignal, stdout: outCap.text(), stderr: errCap.text() });
+        }, cleanupKillMs);
+      }, drainGraceMs);
+    });
+    p.on("close", (code, sig) => finish(resolve, {
+      code: exited ? exitCode : code,
+      signal: exited ? exitSignal : sig,
+      stdout: outCap.text(),
+      stderr: errCap.text(),
+    }));
     timer = setTimeout(terminateProcess, ms);
     try {
       if (stdinText != null) p.stdin.write(stdinText);
