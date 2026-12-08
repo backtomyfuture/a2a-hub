@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **新增本机 T3 Code（`t3` CLI）一等公民 Worker 支持（#114）**：`KNOWN_CLIS` 扩充至 27 种，自动搜索 `~/.t3/bin` 与 `$T3CODE_HOME/bin` 并采用 stdin（`-`）投递任务提示词规避 Windows 多行截断与命令行长度限制；跨机预设保留可移植 `~/.t3/scratch`，`renderWorkerCommand` 在替换占位符前对本地命令模板里的 `~/...` 路径按目标本机环境与 `T3CODE_HOME` 展开；原生衔接 T3 `exit 2` / `status: "waiting"` 至 A2A `input-required`（自动校验线程 ID 并拉取线程最新追问与链接、带线程 ID 区分文字追问与 T3 桌面端审批）、旧线程被删自动清会话重建、防环执行边界、`ah doctor` 服务与工作区探活以及 Web 控制台 `T3` 徽标。
+
 - **控制台为 Cue 补上官方图标**：云端 Agent `cue`（以及名字里带 Cue 的节点）使用 [cue.im](https://cue.im/) 官方标，不再显示通用机器人图标。
 
 - **v2 架构精简、安全收口与稳定性加固（PR #94）**：

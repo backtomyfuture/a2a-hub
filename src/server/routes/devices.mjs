@@ -9,6 +9,7 @@ import {
   detectDefaultThinking,
   discoverLocalWorkers,
   enrichWorkerSyncEntry,
+  expandCliCommandTemplate,
   findCliSpec,
   loadWorkersJson,
   mergeDiscoveredWorkers,
@@ -236,8 +237,12 @@ export async function handleDeviceRoutes(ctx) {
         thinking_levels: Array.isArray(spec.thinking?.levels) ? [...spec.thinking.levels] : [],
         has_model_probe: Boolean(spec.modelsCommand?.length),
         model_flag: spec.modelFlag,
-        command: spec.command.replace(/\{bin\}/g, binExpr),
-        resume_command: spec.resumeCommand ? spec.resumeCommand.replace(/\{bin\}/g, binExpr) : "",
+        // 预设保留可移植的 ~/... 字面量（不在此按 Hub 宿主机家目录展开），避免远端电脑添加预设时被写死成 Hub 路径；
+        // 执行端在 discoverLocalWorkers 或 renderWorkerCommand 渲染时再按目标本机环境展开。
+        command: expandCliCommandTemplate(spec.command, { bin: binExpr, specKey: spec.key, expandHome: false }),
+        resume_command: spec.resumeCommand
+          ? expandCliCommandTemplate(spec.resumeCommand, { bin: binExpr, specKey: spec.key, expandHome: false })
+          : "",
         timeout_sec: spec.timeoutSec,
         approval_policy: spec.approvalPolicy,
         installed: Boolean(binPath),

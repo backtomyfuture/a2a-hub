@@ -1,6 +1,6 @@
 // 本地 CLI 执行命令构造与输出回执解析（支持 Claude JSON、Codex JSONL、OpenCode JSON 与纯文本）。
 
-import { findCliSpec } from "./cli-catalog.mjs";
+import { expandCommandHomeTokens, findCliSpec } from "./cli-catalog.mjs";
 import { buildThinkingArgs, isThinkingEmbeddedInModel, isValidModelInput, shellQuote } from "./thinking.mjs";
 
 export { shellQuote };
@@ -58,7 +58,11 @@ export function renderWorkerCommand({
     null;
   const { args: thinkingArgs } = buildThinkingArgs(thinkingSpec, effectiveThinking);
 
-  let rawTpl = String(tpl);
+  // 仅对本地 workers.json 中的原始命令模板展开 ~/...（如跨机预设保留的 ~/.t3/scratch），
+  // 发生在替换 {prompt}/{session}/{model} 之前，绝不触碰用户输入内容。
+  let rawTpl = expandCommandHomeTokens(String(tpl), {
+    specKey: worker.platform || worker.key || "",
+  });
   const hasThinkingToken = rawTpl.includes("{thinking_args}");
   // 老版本 workers.json 若未包含 {thinking_args}：
   // 1) 有 {model_args} 时紧跟在 modelArgs 后；
@@ -213,23 +217,123 @@ function parseEventList(events, raw) {
     }
   }
 
+  const extractedText = finalResultText.trim() || messageChunks.join("\n").trim();
+  const hasExtractedText = Boolean(extractedText);
   return {
-    text: finalResultText.trim() || messageChunks.join("\n").trim() || raw,
+    text: extractedText || raw,
     sessionId,
     actualModel,
     usage: lastUsage,
     structured: events,
     isError,
+    status: "",
+    needsInput: false,
+    hasExtractedText,
   };
+}
+
+const T3_WAITING_STDERR_RE = /\bThread\s+([A-Za-z0-9:._-]+)\s+is waiting for an answer/i;
+const T3_WAITING_GENERIC_RE = /is waiting for an answer/i;
+
+function extractWaitingThreadIdFromStderr(stderr) {
+  const m = T3_WAITING_STDERR_RE.exec(String(stderr || ""));
+  return m ? m[1] : "";
+}
+
+function appendHintWithinLimit(baseMsg, hint, maxLen = 1000) {
+  const cleanHint = String(hint || "").trim();
+  const cleanBase = String(baseMsg || "").trim();
+  if (!cleanHint) return cleanBase.slice(0, maxLen);
+  if (!cleanBase) return cleanHint.slice(0, maxLen);
+  const full = `${cleanBase}\n${cleanHint}`;
+  if (full.length <= maxLen) return full;
+  const budget = maxLen - cleanHint.length - 2; // 预留 \n 与 …
+  if (budget <= 0) return cleanHint.slice(0, maxLen);
+  return `${cleanBase.slice(0, budget)}…\n${cleanHint}`;
+}
+
+// 解析 `t3 thread show <threadId> --json --messages N` 输出，提取最近一条 assistant 文本、直达链接与待审批数。
+export function parseT3ThreadShowOutput(stdout) {
+  const raw = String(stdout || "").trim();
+  if (!raw) return null;
+  const parsed = tryParseJson(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const thread = parsed.thread && typeof parsed.thread === "object" ? parsed.thread : {};
+  const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+  let lastAssistantText = "";
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || typeof m !== "object") continue;
+    const role = String(m.role || "").trim().toLowerCase();
+    if (role !== "assistant") continue;
+    const txt = extractContentText(m.text ?? m.content ?? "").trim();
+    if (txt) {
+      lastAssistantText = txt;
+      break;
+    }
+  }
+  return {
+    threadId: String(thread.threadId || thread.id || "").trim(),
+    title: String(thread.title || "").trim(),
+    link: String(thread.link || "").trim(),
+    status: String(thread.status || "").trim(),
+    pendingRequestCount: Math.max(0, Math.trunc(Number(thread.pendingRequestCount || 0) || 0)),
+    lastAssistantText,
+  };
+}
+
+function keepHeadAndTail(text, maxLen) {
+  const s = String(text || "").trim();
+  if (s.length <= maxLen) return s;
+  const marker = "\n…[已省略中间内容]…\n";
+  if (maxLen <= marker.length + 40) return s.slice(-maxLen);
+  const headLen = Math.min(500, Math.floor((maxLen - marker.length) / 4));
+  const tailLen = maxLen - marker.length - headLen;
+  return `${s.slice(0, headLen)}${marker}${s.slice(-tailLen)}`;
+}
+
+export function buildNeedsInputPrompt(parsed, { threadInfo = null, sessionId = "" } = {}) {
+  const tid = String(sessionId || parsed?.sessionId || threadInfo?.threadId || "").trim();
+  const link = String(threadInfo?.link || "").trim();
+  const pendingCount = Math.max(0, Math.trunc(Number(threadInfo?.pendingRequestCount || 0) || 0));
+  const ref = tid ? `T3 线程 \`${tid}\`` : "T3 Code 线程";
+  const refWithLink = link ? `${ref}（${link}）` : ref;
+
+  const extracted =
+    parsed?.hasExtractedText && String(parsed?.text || "").trim()
+      ? String(parsed.text).trim()
+      : String(threadInfo?.lastAssistantText || "").trim();
+
+  if (extracted) {
+    const footer =
+      pendingCount > 0
+        ? `（${refWithLink} 有 ${pendingCount} 项待确认/审批请求，请在 T3 Code 桌面端打开该线程处理；若仅为文字追问，也可在此直接回复作为下一条消息发送。）`
+        : `（${refWithLink} 正在等待回答或批准：若为文字问题可直接在此回复继续执行；若为 T3 内部审批/选项卡片，请打开 T3 Code 桌面端处理。）`;
+    const budget = Math.max(100, 4000 - footer.length - 2);
+    // 追问通常位于长回复末尾：超长时保留开头上下文与尾部提问，绝不把末尾问题截掉。
+    return `${keepHeadAndTail(extracted, budget)}\n\n${footer}`;
+  }
+
+  if (pendingCount > 0) {
+    return `${refWithLink} 有 ${pendingCount} 项待确认/审批请求，请打开 T3 Code 桌面端查看并处理；若仅为文字追问，也可直接在此回复，系统将作为下一条消息发给该线程。`;
+  }
+  return `${refWithLink} 正在等待你的回答或批准。请打开 T3 Code 桌面端查看并处理；若仅为文字追问，也可直接在此回复，系统将作为下一条消息发给该线程。`;
 }
 
 export function formatCliFailure(parsed, stderr = "", code = 1) {
   const errText = String(stderr || "").trim();
   const outText = String(parsed?.text || "").trim();
-  if (parsed?.isError && outText) {
-    return outText.slice(0, 1000);
-  }
-  if (parsed?.structured && outText) {
+  const statusStr = String(parsed?.status || "").trim().toLowerCase();
+  const isCancelledNoBody =
+    Boolean(parsed?.structured) &&
+    !parsed?.hasExtractedText &&
+    ["cancelled", "canceled", "interrupted"].includes(statusStr);
+  let msg = "";
+  if (isCancelledNoBody) {
+    msg = "T3 Code 线程已被中断或取消。";
+  } else if (parsed?.isError && outText) {
+    msg = outText;
+  } else if (parsed?.structured && outText) {
     const nonEmptyErrLines = errText
       .split(/\r?\n/)
       .map((l) => l.trim())
@@ -237,24 +341,44 @@ export function formatCliFailure(parsed, stderr = "", code = 1) {
     const onlyHarmlessWarnings =
       nonEmptyErrLines.length === 0 ||
       nonEmptyErrLines.every((l) => /^(warning|ignored)\b/i.test(l));
-    if (onlyHarmlessWarnings) {
-      return outText.slice(0, 1000);
-    }
-    return `${outText}\n${errText}`.slice(0, 1000);
+    msg = onlyHarmlessWarnings ? outText : `${outText}\n${errText}`;
+  } else {
+    msg = (errText || outText || `exit_code=${code}`).trim();
   }
-  return (errText || outText || `exit_code=${code}`).trim().slice(0, 1000);
+  if (code === 2 && (parsed?.needsInput || T3_WAITING_GENERIC_RE.test(errText))) {
+    const tid = String(parsed?.sessionId || extractWaitingThreadIdFromStderr(errText) || "").trim();
+    const tidPart = tid ? `（T3 线程 ${tid}）` : "";
+    const prefix = `waiting / needs_input (exit 2)${tidPart}：进程正在等待用户输入或批准。请打开 T3 Code 处理；若仅为文字问题且已捕获 session，可在同一 context 续聊。`;
+    msg = msg ? `${prefix}\n${msg}` : prefix;
+  }
+  const matchPool = `${msg}\n${errText}`;
+  let actionHint = "";
+  if (/No running T3 Code server|Could not reach the T3 Code server/i.test(matchPool)) {
+    actionHint =
+      "提示：本机 T3 Code 后台服务未运行或无法连接，请先打开 T3 Code 桌面端，或在终端执行 t3 up / t3 service install 启动后重试。";
+  } else if (/No T3 Code project matches/i.test(matchPool)) {
+    actionHint =
+      "提示：T3 Code 尚未登记该工作区路径，请在 T3 Code 中打开一次默认工作区（~/.t3/scratch）或执行 t3 project add <目录> 后重试。";
+  }
+  return appendHintWithinLimit(msg, actionHint, 1000);
 }
 
 export function parseCliOutput(stdout, stderr = "") {
   const raw = String(stdout || "").trim();
+  const stderrText = String(stderr || "").trim();
+  const stderrWaiting = T3_WAITING_GENERIC_RE.test(stderrText);
+  const stderrThreadId = stderrWaiting ? extractWaitingThreadIdFromStderr(stderrText) : "";
   if (!raw) {
     return {
-      text: String(stderr || "").trim(),
-      sessionId: "",
+      text: stderrText,
+      sessionId: stderrThreadId,
       actualModel: "",
       usage: null,
       structured: null,
       isError: false,
+      status: stderrWaiting ? "waiting" : "",
+      needsInput: stderrWaiting,
+      hasExtractedText: false,
     };
   }
 
@@ -265,39 +389,77 @@ export function parseCliOutput(stdout, stderr = "") {
     return parseEventList(parsedJson, raw);
   }
 
-  // 2) 单对象 JSON（如 Claude Code / Droid / Agy / Cursor / Grok / Qwen -p --output-format json）
+  // 2) 单对象 JSON（如 Claude Code / Droid / Agy / Cursor / Grok / Qwen / T3 -p --output-format json）
   if (parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson)) {
+    const statusStr = String(parsedJson.status || "").trim().toLowerCase();
+    // 实测 T3 Code v0.1.15 等待输入时 JSON 输出 status: "waiting"（同时兼容未来可能的 "needs_input"）。
+    const needsInput = statusStr === "waiting" || statusStr === "needs_input";
+    const isCancelled = statusStr === "cancelled" || statusStr === "canceled" || statusStr === "interrupted";
+    const hasErrField =
+      typeof parsedJson.error === "string"
+        ? parsedJson.error.trim().length > 0
+        : Boolean(parsedJson.error);
     const isError = Boolean(
       parsedJson.is_error ||
         parsedJson.subtype === "failure" ||
         parsedJson.subtype === "error" ||
-        parsedJson.error
+        statusStr === "failed" ||
+        statusStr === "error" ||
+        isCancelled ||
+        hasErrField
     );
-    const candidate =
-      parsedJson.result ??
-      parsedJson.response ??
-      parsedJson.output ??
-      parsedJson.text ??
-      parsedJson.message ??
-      parsedJson.content ??
-      parsedJson.summary ??
-      parsedJson.error;
-    const extracted = candidate !== undefined ? extractContentText(candidate) : "";
-    const text =
-      extracted ||
-      (typeof candidate === "string" ? candidate : candidate !== undefined ? JSON.stringify(candidate) : raw);
-    const sessionId = pickSessionId(parsedJson);
+    const candidateKeys = [
+      "result",
+      "response",
+      "output",
+      "text",
+      "message",
+      "content",
+      "summary",
+      "reply",
+      ...(needsInput ? ["question", "prompt"] : []),
+      "error",
+    ];
+    let candidate;
+    let hasCandidate = false;
+    let sawEmptyStringCandidate = false;
+    for (const k of candidateKeys) {
+      const val = parsedJson[k];
+      if (val === undefined || val === null) continue;
+      if (typeof val === "string" && val.trim() === "") {
+        if (k !== "error") sawEmptyStringCandidate = true;
+        continue;
+      }
+      candidate = val;
+      hasCandidate = true;
+      break;
+    }
+    const extracted = hasCandidate ? extractContentText(candidate) : "";
+    const resolved = hasCandidate
+      ? (extracted || (typeof candidate === "string" ? candidate : JSON.stringify(candidate)))
+      : "";
+    const textStr = typeof resolved === "string" ? resolved : JSON.stringify(resolved);
+    const hasExtractedText = Boolean(hasCandidate && textStr.trim());
+    // 兼容 Claude 等 CLI 最后一轮仅调用工具返回 result: "" 的原有语义：返回空串交给上层展示占位文案，
+    // 绝不把含 session_id/usage 的整段原始 JSON 暴露成任务摘要；等待态/取消态/无正文键时则保留 raw。
+    const text = hasExtractedText
+      ? textStr
+      : (sawEmptyStringCandidate && !needsInput && !isCancelled ? "" : raw);
+    const sessionId = pickSessionId(parsedJson) || (needsInput ? stderrThreadId : "");
     const actualModel = pickModel(parsedJson);
     const usage =
       parsedJson.usage ||
       (parsedJson.total_cost_usd !== undefined ? { total_cost_usd: parsedJson.total_cost_usd } : null);
     return {
-      text: typeof text === "string" ? text : JSON.stringify(text),
+      text,
       sessionId,
       actualModel,
       usage,
       structured: parsedJson,
       isError,
+      status: statusStr,
+      needsInput,
+      hasExtractedText,
     };
   }
 
@@ -311,10 +473,13 @@ export function parseCliOutput(stdout, stderr = "") {
   // 4) 纯文本回退
   return {
     text: raw,
-    sessionId: "",
+    sessionId: stderrThreadId,
     actualModel: "",
     usage: null,
     structured: null,
     isError: false,
+    status: stderrWaiting ? "waiting" : "",
+    needsInput: stderrWaiting,
+    hasExtractedText: false,
   };
 }

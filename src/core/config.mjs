@@ -335,6 +335,8 @@ export {
   detectDefaultThinking,
   discoverLocalWorkers,
   enrichWorkerSyncEntry,
+  expandCliCommandTemplate,
+  expandCommandHomeTokens,
   findCliSpec,
   getCliConfigPathsForWorker,
   mergeDiscoveredWorkers,

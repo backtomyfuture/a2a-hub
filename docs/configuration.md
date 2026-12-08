@@ -32,7 +32,7 @@
 - **Windows 一行启动或挂载（`ah.cmd` PATH 行为）**：
   - `$env:AH_HUB="1"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex`
   - `install.ps1` 生成的 `%USERPROFILE%\.a2a-hub\bin\ah.cmd` 会优先检测并使用系统 `PATH` 中版本 `>= 24` 的 `node`（便于未来升级系统 Node 26+ 时自动切换），仅当未命中或版本低于 24 时回退到脚本安装的 `%USERPROFILE%\.local\node-v24\node.exe`。
-- **增量发现本机 26 种 CLI**：新装 CLI 工具后执行 `ah workers scan`（加 `--force` 可刷新同名内置命令模板）或在控制台点击设备行的「扫描 CLI」。
+- **增量发现本机 27 种 CLI**：新装 CLI 工具后执行 `ah workers scan`（加 `--force` 可刷新同名内置命令模板）或在控制台点击设备行的「扫描 CLI」。
 
 ## 容器与 PaaS 云端部署（Docker / Railway）
 

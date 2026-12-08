@@ -46,16 +46,38 @@ test("splitCommandLine: 正确切分命令与参数，完整保留引号内多�
 });
 
 test("buildProcEnv: 跨平台 PATH 拼接与分隔符", () => {
-  // POSIX 环境
-  const posixEnv = buildProcEnv({ PATH: "/usr/bin:/bin" }, "darwin");
-  assert.ok(posixEnv.PATH.includes("/opt/homebrew/bin"));
-  assert.ok(posixEnv.PATH.includes("/usr/bin"));
+  // POSIX 环境：T3 回退目录追加在用户现有 PATH 之后，避免覆盖用户显式优先的同名 t3
+  const posixEnv = buildProcEnv({ PATH: "/my/custom/bin:/usr/bin:/bin", T3CODE_HOME: "/custom/t3home" }, "darwin");
+  const posixParts = posixEnv.PATH.split(":");
+  assert.ok(posixParts.includes("/opt/homebrew/bin"));
+  assert.ok(posixParts.includes("/usr/bin"));
+  const posixT3Bin = path.posix.join(os.homedir(), ".t3", "bin");
+  const posixCustomT3Bin = path.posix.join("/custom/t3home", "bin");
+  // 注意：Windows 宿主机跑模拟 darwin 测试时 os.homedir() 含盘符冒号（如 C:\...），不能对 posixT3Bin 用 split(":") 精确匹配。
+  assert.ok(posixEnv.PATH.includes(posixT3Bin));
+  assert.ok(posixParts.includes(posixCustomT3Bin));
+  assert.ok(
+    posixEnv.PATH.indexOf("/my/custom/bin") < posixEnv.PATH.indexOf(posixT3Bin),
+    "POSIX 下用户显式 PATH 应优先于 ~/.t3/bin 兜底目录"
+  );
+  assert.ok(
+    posixParts.indexOf("/my/custom/bin") < posixParts.indexOf(posixCustomT3Bin),
+    "POSIX 下用户显式 PATH 应优先于 $T3CODE_HOME/bin 兜底目录"
+  );
   assert.equal(posixEnv.PATH.includes(";"), false, "POSIX 下 PATH 绝不应包含分号");
 
-  // Windows 环境：必须使用分号且合并 npm/node 目录
-  const winBase = { Path: "C:\\Windows\\System32;C:\\Windows", SystemRoot: "C:\\Windows" };
+  // Windows 环境：必须使用分号与 Windows 分隔符，且合并 npm/node 与 .t3/bin 目录
+  const winBase = { Path: "C:\\MyBin;C:\\Windows\\System32;C:\\Windows", SystemRoot: "C:\\Windows", T3CODE_HOME: "D:\\T3Home" };
   const winEnv = buildProcEnv(winBase, "win32");
+  const winParts = winEnv.Path.split(";");
   assert.ok(winEnv.Path.includes(";"), "Windows 下 PATH 必须以分号分隔");
+  const winT3Bin = path.win32.join(os.homedir(), ".t3", "bin");
+  assert.ok(winParts.includes(winT3Bin));
+  assert.ok(winParts.includes("D:\\T3Home\\bin"));
+  assert.ok(
+    winParts.indexOf("C:\\MyBin") < winParts.indexOf(winT3Bin),
+    "Windows 下用户显式 Path 应优先于 .t3\\bin 兜底目录"
+  );
   assert.equal(winEnv.Path.includes(":C:\\Windows"), false, "Windows 下 PATH 绝不可使用冒号分隔目录");
   assert.equal(winEnv.PATH, undefined, "不得留下大小写冲突的重复 PATH 键");
 });
