@@ -346,6 +346,7 @@ test("四重无感模型更新：启动异步探测、周期巡检、配置文�
       hubUrl: rt.url,
       token: devReg.token,
       homeDir,
+      validateWorker: null,
       pollTimeoutSec: 5,
       modelProbeIntervalMs: 80,
       probeModelsFn: async (spec) => {
@@ -565,6 +566,8 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
       hubUrl: rt.url,
       token: devReg.token,
       homeDir,
+      validateWorker: null,
+      runner: async () => ({ code: 0, stdout: "done", stderr: "" }),
       pollTimeoutSec: 2,
       modelProbeIntervalMs: 0,
       configWatchIntervalMs: 0,
@@ -771,6 +774,7 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
         hubUrl: "http://127.0.0.1:1",
         token: "fake",
         homeDir: retryHome,
+        validateWorker: null,
         modelProbeIntervalMs: 0,
         configWatchIntervalMs: 0,
         client: {

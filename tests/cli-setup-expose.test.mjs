@@ -386,8 +386,9 @@ test("doctor.mjs: 真实检测启用 Worker 对应本地 CLI 可执行文件是�
   const binDir = path.join(dir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   try {
-    const okExe = path.join(binDir, "real-worker-cli");
-    fs.writeFileSync(okExe, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    const isWin = process.platform === "win32";
+    const okExe = path.join(binDir, isWin ? "real-worker-cli.cmd" : "real-worker-cli");
+    fs.writeFileSync(okExe, isWin ? "@echo off\r\necho ok\r\n" : "#!/bin/sh\necho ok\n", { mode: 0o755 });
 
     await runHubSetup({ configDir: dir, noDevice: false, skipSkill: true, io: captureIo().io });
     saveWorkersJson(dir, [

@@ -1550,7 +1550,6 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     metadata: baseMeta,
     approval_policy: worker.approval_policy || "never",
     enabled: worker.enabled !== false,
-    ...(Object.keys(baseMeta).length ? { metadata: baseMeta } : {}),
   };
 }
 
