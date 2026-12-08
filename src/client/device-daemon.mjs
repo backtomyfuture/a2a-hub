@@ -4,6 +4,7 @@
 // 2. 同 (context_id, worker_key) 严格串行，防止同一 CLI --resume 会话并发冲突。
 // 3. 本地 workers.json 变动自动同步到 Hub，且高危/预检任务执行前校验机主审批放行状态。
 
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,13 +26,26 @@ import {
 } from "../core/config.mjs";
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { extractLastAuthRequest, isTaskApproved } from "../core/server-secret.mjs";
-import { runDetachedCommand } from "../core/proc.mjs";
-import { formatCliFailure, parseCliOutput, renderWorkerCommand } from "../core/receipt.mjs";
+import { buildProcEnv, resolveNodeCmdShim, runDetachedCommand, splitCommandLine } from "../core/proc.mjs";
+import {
+  buildNeedsInputPrompt,
+  formatCliFailure,
+  parseCliOutput,
+  parseT3ThreadShowOutput,
+  renderWorkerCommand,
+} from "../core/receipt.mjs";
 import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
 import { buildThinkingArgs, isThinkingEmbeddedInModel, normalizeThinkingLevel } from "../core/thinking.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
-import { buildTaskPrompt, isClaimConflictError, prepareTaskRunDir, sleepAbortable, startTaskHeartbeat } from "./task-runner.mjs";
+import {
+  buildTaskPrompt,
+  collectAnswersSinceLastQuestion,
+  isClaimConflictError,
+  prepareTaskRunDir,
+  sleepAbortable,
+  startTaskHeartbeat,
+} from "./task-runner.mjs";
 
 const DEFAULT_RISK_PATTERNS = [
   /\brm\s+-[a-z]*r[a-z]*f\b/i,
@@ -46,6 +60,77 @@ const DEFAULT_RISK_PATTERNS = [
 const DEFAULT_MODEL_PROBE_INTERVAL_MS = 6 * 3600 * 1000;
 const DEFAULT_CONFIG_WATCH_INTERVAL_MS = 5000;
 const PROBE_DEGRADE_FAILURE_THRESHOLD = 3;
+const T3_THREAD_NOT_FOUND_RE = /\bthread\b[^\n]*not\s+found/i;
+const T3_WAITING_STDERR_RE = /is waiting for an answer/i;
+const T3_SAFE_THREAD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
+const T3_SHOW_TIMEOUT_MS = 5000;
+
+function extractT3BaseDirFromCommand(command) {
+  const parts = splitCommandLine(command || "");
+  for (let i = 0; i < parts.length; i++) {
+    const tok = String(parts[i] || "");
+    if (tok === "--base-dir" && i + 1 < parts.length) {
+      return String(parts[i + 1] || "").trim();
+    }
+    if (tok.startsWith("--base-dir=")) {
+      return tok.slice("--base-dir=".length).trim();
+    }
+  }
+  return "";
+}
+
+// 只读查询 T3 线程最近消息与待审批计数（用于 waiting/exit 2 时补齐提问内容，失败静默返回 null）。
+async function defaultInspectT3Thread(worker, threadId, { signal = null } = {}) {
+  const tid = String(threadId || "").trim();
+  // 严格校验 threadId：阻止以 "-" 开头伪装 CLI flag 以及 Windows cmd.exe 元字符注入。
+  if (!tid || !T3_SAFE_THREAD_ID_RE.test(tid) || signal?.aborted) return null;
+  const spec = findCliSpec("t3");
+  const cmdBin = extractBinFromCommand(worker?.command || worker?.resume_command || "");
+  const resolvedBin =
+    (cmdBin && fs.existsSync(cmdBin) ? cmdBin : "") ||
+    (spec ? resolveSpecBinary(spec) : "") ||
+    cmdBin ||
+    "";
+  if (!resolvedBin) return null;
+
+  const baseDir = extractT3BaseDirFromCommand(worker?.command || worker?.resume_command || "");
+  const args = [
+    "thread",
+    "show",
+    ...(baseDir ? ["--base-dir", baseDir] : []),
+    "--json",
+    "--messages",
+    "3",
+    tid,
+  ];
+  const isWinBatch = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolvedBin);
+  const nodeShim = isWinBatch ? resolveNodeCmdShim(resolvedBin) : null;
+  const execTarget = nodeShim ? nodeShim.node : isWinBatch ? (process.env.ComSpec || "cmd.exe") : resolvedBin;
+  const execArgs = nodeShim ? [...nodeShim.args, ...args] : isWinBatch ? ["/d", "/c", resolvedBin, ...args] : args;
+  const env = buildProcEnv(process.env, process.platform);
+
+  return await new Promise((resolve) => {
+    try {
+      execFile(
+        execTarget,
+        execArgs,
+        {
+          timeout: T3_SHOW_TIMEOUT_MS,
+          maxBuffer: 512 * 1024,
+          windowsHide: true,
+          env,
+          ...(signal ? { signal } : {}),
+        },
+        (err, out) => {
+          if (err) return resolve(null);
+          resolve(parseT3ThreadShowOutput(out));
+        }
+      );
+    } catch {
+      resolve(null);
+    }
+  });
+}
 
 function extractBinFromCommand(command) {
   const raw = String(command || "").trim();
@@ -110,6 +195,7 @@ export class DeviceDaemon {
     configWatchIntervalMs = DEFAULT_CONFIG_WATCH_INTERVAL_MS,
     probeDegradeThreshold = PROBE_DEGRADE_FAILURE_THRESHOLD,
     probeModelsFn = probeCliModelCatalog,
+    inspectT3ThreadFn = undefined,
     homeDir = os.homedir(),
     manageLocalRetention = true,
     logger = console,
@@ -139,6 +225,10 @@ export class DeviceDaemon {
     this.configWatchIntervalMs = Number.isFinite(rawWatchMs) && rawWatchMs > 0 ? rawWatchMs : 0;
     this.probeDegradeThreshold = Math.max(Math.trunc(Number(probeDegradeThreshold) || PROBE_DEGRADE_FAILURE_THRESHOLD), 1);
     this.probeModelsFn = typeof probeModelsFn === "function" ? probeModelsFn : probeCliModelCatalog;
+    this.inspectT3ThreadFn =
+      inspectT3ThreadFn !== undefined
+        ? inspectT3ThreadFn
+        : (runner === runDetachedCommand ? defaultInspectT3Thread : null);
     this.manageLocalRetention = Boolean(manageLocalRetention);
     this.logger = logger;
 
@@ -475,11 +565,14 @@ export class DeviceDaemon {
     return buildTaskPrompt(task, { ...opts, deviceId: this.deviceId });
   }
 
-  async _prepareRunDir(task) {
+  async _prepareRunDir(task, { executionHint = "", resumeAfterQuestion = false, resumeAfterReclaim = false } = {}) {
     return await prepareTaskRunDir(task, {
       configDir: this.configDir,
       client: this.client,
       deviceId: this.deviceId,
+      executionHint,
+      resumeAfterQuestion,
+      resumeAfterReclaim,
       logTag: "device-daemon",
       logger: this.logger,
     });
@@ -540,9 +633,21 @@ export class DeviceDaemon {
       }
     }
 
-    const { runDir, promptPath, promptText } = await this._prepareRunDir(task);
     const prevSess = this.sessionStore.get(task.context_id, worker.key);
-    const activeTpl = prevSess?.session_id && worker.resume_command ? worker.resume_command : worker.command;
+    const isT3Worker = worker.platform === "t3" || worker.key === "t3";
+    const executionHint = String(
+      worker.prompt_hint || findCliSpec(worker.platform || worker.key)?.promptHint || ""
+    ).trim();
+    const canResume = Boolean(prevSess?.session_id && worker.resume_command);
+    const hasNewAnswers = collectAnswersSinceLastQuestion(task.messages).length > 0;
+    const resumeAfterQuestion = canResume && prevSess.last_task_id === task.id && hasNewAnswers;
+    const resumeAfterReclaim = isT3Worker && canResume && prevSess.last_task_id === task.id && !hasNewAnswers;
+    let { runDir, promptPath, promptText } = await this._prepareRunDir(task, {
+      executionHint,
+      resumeAfterQuestion,
+      resumeAfterReclaim,
+    });
+    const activeTpl = canResume ? worker.resume_command : worker.command;
     // 命令模板已通过参数传入提示词时，不再向 stdin 重复注入 promptText
     const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(activeTpl || ""));
     // SSOT 边界：执行端只认 Hub 下发的 task.model 与 task.thinking_level，绝不私自回退本地 worker.default_model / default_thinking
@@ -564,8 +669,9 @@ export class DeviceDaemon {
       findCliSpec(worker.key)?.thinking ||
       null;
     const { effectiveLevel: effectiveThinking } = buildThinkingArgs(thinkingSpec, requestedThinking);
+    const workerForRender = catalog.length ? { ...worker, model_catalog: catalog } : worker;
     const cmd = renderWorkerCommand({
-      worker: catalog.length ? { ...worker, model_catalog: catalog } : worker,
+      worker: workerForRender,
       prompt: promptText,
       promptFile: promptPath,
       sessionId: prevSess?.session_id || "",
@@ -587,11 +693,10 @@ export class DeviceDaemon {
     const rememberReceipt = () => {
       markHubReceipt({ configDir: this.configDir, taskId: task.id, runDir });
     };
-
-    try {
-      const res = await this.runner(
-        cmd,
-        usesPromptArg ? null : promptText,
+    const runWorkerProcess = (execCmd, useArgPrompt, stdinBody, curRunDir) =>
+      this.runner(
+        execCmd,
+        useArgPrompt ? null : stdinBody,
         timeoutSec,
         cwd,
         {
@@ -600,15 +705,51 @@ export class DeviceDaemon {
           AH_WORKER_KEY: worker.key,
           AH_TASK_ID: task.id,
           AH_CONTEXT_ID: task.context_id,
-          AH_RUN_DIR: runDir,
+          AH_RUN_DIR: curRunDir,
         },
         {
           signal: hb.signal,
           onSpawn: (child) => {
-            recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir, pid: child?.pid });
+            recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
           },
         }
       );
+
+    try {
+      let effectivePrevSessionId = prevSess?.session_id || "";
+      let res = await runWorkerProcess(cmd, usesPromptArg, promptText, runDir);
+
+      // 续接失败且明确提示远端线程已不存在（仅限 T3 Worker，避免误伤其他 CLI 正文包含类似词句）时，
+      // 在保持心跳期间清除过期本地会话，自动降级为新建线程重试一次，避免同上下文永久卡死。
+      if (isT3Worker && !hb.isAborted() && canResume && res.code !== 0 && worker.command) {
+        const firstParsed = parseCliOutput(res.stdout, res.stderr);
+        if (T3_THREAD_NOT_FOUND_RE.test(`${firstParsed.text}\n${res.stderr || ""}`)) {
+          this.logger.warn?.(
+            `[device-daemon] 会话 ${effectivePrevSessionId} 已失效，清除旧会话并新建线程重试任务 ${task.id}`
+          );
+          this.sessionStore.delete(task.context_id, worker.key);
+          effectivePrevSessionId = "";
+          const freshRun = await this._prepareRunDir(task, {
+            executionHint,
+            resumeAfterQuestion: false,
+            resumeAfterReclaim: false,
+          });
+          runDir = freshRun.runDir;
+          promptPath = freshRun.promptPath;
+          promptText = freshRun.promptText;
+          const freshUsesPromptArg = /\{prompt(?:_file)?\}/.test(String(worker.command || ""));
+          const freshCmd = renderWorkerCommand({
+            worker: workerForRender,
+            prompt: promptText,
+            promptFile: promptPath,
+            sessionId: "",
+            model: requestedModel,
+            thinkingLevel: requestedThinking,
+          });
+          res = await runWorkerProcess(freshCmd, freshUsesPromptArg, promptText, runDir);
+        }
+      }
+
       // runner 已返回结果：立刻停掉心跳并锁定 settle，防止在途 409 心跳回调吞掉合法完成结果。
       hb.settle();
       if (hb.isAborted()) {
@@ -616,6 +757,7 @@ export class DeviceDaemon {
         return;
       }
       const parsed = parseCliOutput(res.stdout, res.stderr);
+      const activeSessionId = parsed.sessionId || effectivePrevSessionId || "";
       if (parsed.sessionId) {
         this.sessionStore.save(task.context_id, worker.key, {
           sessionId: parsed.sessionId,
@@ -624,7 +766,11 @@ export class DeviceDaemon {
         });
       }
 
-      if (res.code === 0 && !parsed.isError) {
+      const isNeedsInput =
+        (res.code === 2 || res.code === 0) &&
+        (parsed.needsInput || (res.code === 2 && T3_WAITING_STDERR_RE.test(String(res.stderr || ""))));
+
+      if (res.code === 0 && !parsed.isError && !isNeedsInput) {
         const text = parsed.text || "(执行完成，无输出文本)";
         await this.client.complete(task.id, {
           summary: text.slice(0, 240),
@@ -632,7 +778,7 @@ export class DeviceDaemon {
           usage: parsed.usage,
           data: {
             worker_key: worker.key,
-            session_id: parsed.sessionId || prevSess?.session_id || "",
+            session_id: activeSessionId,
             requested_model: requestedModel,
             actual_model: parsed.actualModel || "",
             thinking_level: requestedThinking,
@@ -640,12 +786,47 @@ export class DeviceDaemon {
           },
           ...claimTokenOpt,
         });
+      } else if (isNeedsInput && typeof this.client?.ask === "function") {
+        let threadInfo = null;
+        if (isT3Worker && activeSessionId && !parsed.hasExtractedText && typeof this.inspectT3ThreadFn === "function") {
+          try {
+            threadInfo = await this.inspectT3ThreadFn(worker, activeSessionId, { signal: this._taskAbort.signal });
+          } catch {
+            threadInfo = null;
+          }
+        }
+        await this.client.ask(task.id, {
+          prompt: buildNeedsInputPrompt(parsed, { threadInfo, sessionId: activeSessionId }),
+          data: {
+            worker_key: worker.key,
+            session_id: activeSessionId,
+            ...(threadInfo?.link ? { thread_link: threadInfo.link } : {}),
+            ...(threadInfo?.pendingRequestCount ? { pending_request_count: threadInfo.pendingRequestCount } : {}),
+            code: res.code,
+            status: parsed.status || "waiting",
+          },
+          ...claimTokenOpt,
+        });
       } else {
-        const errMsg = formatCliFailure(parsed, res.stderr, res.code);
+        let errMsg = formatCliFailure(parsed, res.stderr, res.code);
+        if (isT3Worker && (res.code === null || res.signal === "SIGTERM" || res.signal === "SIGKILL")) {
+          const stopHint =
+            "提示：超时或取消仅终止了本地 t3 CLI 进程，T3 Code 后台线程可能仍在运行，如需彻底停止请在 T3 Code 桌面端中止该线程。";
+          if (!errMsg.includes(stopHint)) {
+            const budget = 1000 - stopHint.length - 2;
+            errMsg = errMsg.length + stopHint.length + 1 <= 1000
+              ? `${errMsg}\n${stopHint}`
+              : `${errMsg.slice(0, Math.max(0, budget))}…\n${stopHint}`;
+          }
+        }
         await this.client.fail(task.id, {
           error: errMsg,
           retryable: false,
-          data: { code: res.code, signal: res.signal },
+          data: {
+            code: res.code,
+            signal: res.signal,
+            ...(activeSessionId ? { session_id: activeSessionId } : {}),
+          },
           ...claimTokenOpt,
         });
       }

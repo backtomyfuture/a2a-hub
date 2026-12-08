@@ -22,7 +22,7 @@ Under the hood: Node.js >= 24, zero npm runtime dependencies, a single SQLite WA
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933.svg" alt="Node.js >= 24" />
   <img src="https://img.shields.io/badge/Dependencies-0%20runtime-10b981.svg" alt="Zero Runtime Dependencies" />
-  <img src="https://img.shields.io/badge/Local%20CLIs-26%2B%20Auto--Discovery-6366f1.svg" alt="26+ CLIs" />
+  <img src="https://img.shields.io/badge/Local%20CLIs-27%2B%20Auto--Discovery-6366f1.svg" alt="27+ CLIs" />
   <img src="https://img.shields.io/badge/Cloud%20Templates-14%20Presets-0ea5e9.svg" alt="14 Cloud Templates" />
   <img src="https://img.shields.io/badge/Protocol-A2A%208--State-f59e0b.svg" alt="A2A 8-State" />
 </p>
@@ -116,7 +116,7 @@ node bin/ah.mjs up      # initialize and start the Hub in the foreground (add --
 
 ## What you get
 
-- **26 auto-discovered local CLIs and a real concurrency pool**: Claude Code, Codex, OpenCode, Amp, Droid, Grok, Cursor, Copilot, Qwen, Kimi, and more (full list in the [ecosystem guide](docs/ecosystem.md)). Each host runs up to `maxConcurrent = 4` tasks in parallel by default (tunable per host via `config.json` or `--max-concurrent`, see [configuration](docs/configuration.md)) and serializes the same `(context_id, worker_key)` so native `--resume` sessions stay intact.
+- **27 auto-discovered local CLIs and a real concurrency pool**: Claude Code, Codex, OpenCode, Amp, Droid, Grok, Cursor, Copilot, Qwen, Kimi, and more (full list in the [ecosystem guide](docs/ecosystem.md)). Each host runs up to `maxConcurrent = 4` tasks in parallel by default (tunable per host via `config.json` or `--max-concurrent`, see [configuration](docs/configuration.md)) and serializes the same `(context_id, worker_key)` so native `--resume` sessions stay intact.
 - **14 cloud and desktop presets (single-track)**: 7 pure-MCP presets (Generic MCP recommended, AutoClaw desktop resident leader, Gemini Desktop, Amazon Quick, Grok Bot Webhook+MCP, Instinct, Today AI) and 7 HTTP/CLI presets (Muse, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, and Generic HTTP fallback) — each outputs its single matching setup flow and prompt directly.
 - **Native MCP**: a zero-dependency Streamable HTTP MCP server (`/api/v1/mcp`, OAuth 2.1 + PKCE) with **19 tools**. Leaders can dispatch (including terminal task relay), search threads, manage hub schedules (≥ 30m), inspect overview/task/context/workflow in one read-only call, and read other leaders' threads; resident leaders can also claim owner-directed and `summarize_by` tasks from their own inbox.
 - **End-to-end attachments**: dispatches, replies, questions, and receipts can carry `hub://files/<id>`. Fan-out grants download access to every target node.
@@ -203,7 +203,7 @@ Files are uploaded to the Hub's file store and referenced as `hub://files/<id>` 
 flowchart LR
     U["Web Console / ah CLI / Leader"] -->|POST /tasks| GW["Hub HTTP Gateway\nLongPollBroker (40s) + OAuth 2.1"]
     GW <-->|BEGIN IMMEDIATE| DB[("SQLite WAL\nhub.db\n14 tables including tasks, watermarks, oauth_grants")]
-    GW <-->|Outbound Long-Poll| DEV["DeviceDaemon Pool (maxConcurrent=4)\n26 Auto-Discovered CLIs + --resume"]
+    GW <-->|Outbound Long-Poll| DEV["DeviceDaemon Pool (maxConcurrent=4)\n27 Auto-Discovered CLIs + --resume"]
     GW <-->|Poll / Webhook / MCP| CLD["Cloud & Standalone Agents\n14 Single-Track Presets"]
     GW -.->|Alerts| NTF["Feishu / Bark / Telegram / Webhook"]
 ```
@@ -232,7 +232,7 @@ The 14 SQLite tables and multi-leader read/write rules are documented in [`docs/
 
 ## Supported ecosystem
 
-a2a-hub auto-discovers **26 local CLIs** and ships **14 single-track cloud / desktop presets** (Generic MCP, Muse, AutoClaw, Gemini, Amazon Quick, Grok Bot, Instinct, Today AI, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, and Generic HTTP fallback). The full tables, default intervals, and command flags are in [`docs/ecosystem.md`](docs/ecosystem.md).
+a2a-hub auto-discovers **27 local CLIs** and ships **14 single-track cloud / desktop presets** (Generic MCP, Muse, AutoClaw, Gemini, Amazon Quick, Grok Bot, Instinct, Today AI, WorkBuddy, Doubao, Xiaodou, Lingguang, Qwen, and Generic HTTP fallback). The full tables, default intervals, and command flags are in [`docs/ecosystem.md`](docs/ecosystem.md).
 
 ---
 
@@ -245,7 +245,7 @@ Default config directory: `~/.a2a-hub` (override with `--config <dir>` or `AH_HO
 | `ah up [--listen …] [--service]` | Initialize and start a standalone SQLite Hub |
 | `ah join <url> [--device <id>] [--service]` | Attach this machine to an existing Hub and auto-discover CLIs |
 | `ah expose [tailscale\|cf <url>\|status\|off] [--auto-token]` | Expose a local Hub via Tailscale Funnel 443 or probe Cloudflare WAF |
-| `ah workers <list \| scan \| add \| remove>` | List, incrementally scan 26 CLIs, add, or remove local workers |
+| `ah workers <list \| scan \| add \| remove>` | List, incrementally scan 27 CLIs, add, or remove local workers |
 | `ah doctor` | Read-only check of config, `0600` permissions, keys, SQLite, and reachability |
 | `ah agents [list \| pause <id> \| resume <id>]` | Inspect the agent catalog or pause/resume an agent |
 | `ah task <create \| list \| show \| reply \| cancel>` | Dispatch tasks (fan-out, `context_id`, and `--attach` files), reply, or cancel |
@@ -273,7 +273,7 @@ See [`SECURITY.md`](SECURITY.md) and [`docs/standard.md`](docs/standard.md) for 
 | Doc | What it covers |
 | --- | --- |
 | [`docs/architecture.md`](docs/architecture.md) | Layering, the 14 SQLite tables, 40s long-poll, and multi-leader rules |
-| [`docs/ecosystem.md`](docs/ecosystem.md) | Full list of 26 local CLIs and 14 cloud / desktop presets |
+| [`docs/ecosystem.md`](docs/ecosystem.md) | Full list of 27 local CLIs and 14 cloud / desktop presets |
 | [`docs/community-deploy/README.md`](docs/community-deploy/README.md) | Community Fly.io / Render / Zeabur configs (not CI-verified) |
 | [`docs/configuration.md`](docs/configuration.md) | Config directory, `workers.json`, notifier env vars, Docker / Railway |
 | [`docs/standard.md`](docs/standard.md) | **Normative spec**: A2A 8-state machine, append-only messages, REST API |

@@ -159,6 +159,8 @@ export function buildProcEnv(baseEnv = process.env, platform = process.platform)
       (isWin ? `${baseEnv.SystemRoot || "C:\\Windows"}\\System32;${baseEnv.SystemRoot || "C:\\Windows"}` : "/usr/bin:/bin")
   );
   const homeDir = os.homedir();
+  const pApi = isWin ? path.win32 : path.posix;
+  const t3Home = String(baseEnv?.T3CODE_HOME || "").trim();
   const extra = isWin
     ? [
         path.dirname(process.execPath),
@@ -171,8 +173,13 @@ export function buildProcEnv(baseEnv = process.env, platform = process.platform)
         path.join(homeDir, ".local/bin"),
         "/usr/local/bin",
       ];
+  // 将 T3 默认目录追加在现有 PATH 之后，与 whichBinary 优先级对齐，不覆盖用户显式安装到 PATH 前段的同名 t3。
+  const t3Fallback = [
+    ...(t3Home ? [pApi.join(t3Home, "bin")] : []),
+    pApi.join(homeDir, ".t3", "bin"),
+  ];
   const existingDirs = curPath.split(isWin ? ";" : ":").map((d) => d.trim()).filter(Boolean);
-  const combinedPath = [...new Set([...extra, ...existingDirs])].join(isWin ? ";" : ":");
+  const combinedPath = [...new Set([...extra, ...existingDirs, ...t3Fallback])].join(isWin ? ";" : ":");
   env[pathKey] = combinedPath;
   if (isWin && pathKey !== "PATH") {
     delete env.PATH;

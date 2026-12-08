@@ -165,10 +165,14 @@ test("Device Workers Management: worker-presets、本机 Worker 热增改删落�
     assert.ok(localDev, "本机 Device 应标记 is_local=true");
 
     const presetsRes = await owner.get("/api/v1/worker-presets");
-    assert.ok(Array.isArray(presetsRes.presets) && presetsRes.presets.length >= 26);
-    for (const k of ["amp", "droid", "agy", "grok", "cursor", "codebuddy", "copilot", "qwen", "kimi", "kiro", "cline", "kilo"]) {
+    assert.ok(Array.isArray(presetsRes.presets) && presetsRes.presets.length >= 27);
+    for (const k of ["amp", "droid", "agy", "grok", "cursor", "codebuddy", "copilot", "qwen", "kimi", "kiro", "cline", "kilo", "t3"]) {
       assert.ok(presetsRes.presets.some((p) => p.key === k), `presets 应包含 ${k}`);
     }
+    const t3Preset = presetsRes.presets.find((p) => p.key === "t3");
+    assert.ok(t3Preset, "presets 应包含 t3");
+    assert.ok(t3Preset.command.includes("~/.t3/scratch"), "worker-presets 应保留可移植的 ~/.t3/scratch，不得把 Hub 家目录写死给远端设备");
+    assert.ok(t3Preset.command.endsWith(" -"), "t3 preset command 应以 stdin - 结尾");
     const firstUninstalledIdx = presetsRes.presets.findIndex((p) => !p.installed);
     if (firstUninstalledIdx >= 0) {
       assert.equal(

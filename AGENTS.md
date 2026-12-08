@@ -9,7 +9,7 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 - `src/store/db.mjs`：持久化入口，保持全部既有导出兼容。实现拆在 `src/store/schema.mjs`（14 张表 DDL、索引与版本迁移至 v4）、`src/store/serialize.mjs`（实体序列化与 Token / SQL 辅助）和 `src/store/hub-store.mjs`（`HubStore` 门面：内置 `node:sqlite` `DatabaseSync` + WAL + `BEGIN IMMEDIATE` / 嵌套 `SAVEPOINT` 与提交后 `afterCommit`）。14 张表为：`meta`、`devices`、`agents`（含 `kind='controller'` 控制端）、`tasks`、`playbooks`、`workflow_runs`、`messages`、`schedules`、`idempotency`、`watermarks`、`files`、`file_links`、`oauth_clients`、`oauth_grants`。
 - `src/store/files.mjs`：`FileStore` 与 `FileRetentionService`，共享 `hub.db` 的 `files` / `file_links` 表，并在 `<configDir>/files/blobs` 落地中转文件。
 - `src/core/errors.mjs` / `src/core/access.mjs` / `src/core/task-present.mjs`：公共 HTTP 错误构造函数（`makeHttpError`）、角色与任务/文件权限判定纯函数，以及任务/线程/协作流脱敏序列化出口（彻底解除业务核心层 `src/core/` 对 `src/server/`、`src/core/mcp/` 与 `src/web/` 的反向依赖；仅 `src/core/hub-runtime.mjs` 作为进程装配入口引用 `src/server/http-server.mjs`）。
-- `src/core/config.mjs`：加载 `config.json`、`workers.json`、`app.env`；自动发现本机 CLI（目录见 `src/core/cli-catalog.mjs` 的 26 种 `KNOWN_CLIS`）与默认模型；强制递归校验 `EXEC_CONTROL_KEYS`。
+- `src/core/config.mjs`：加载 `config.json`、`workers.json`、`app.env`；自动发现本机 CLI（目录见 `src/core/cli-catalog.mjs` 的 27 种 `KNOWN_CLIS`）与默认模型；强制递归校验 `EXEC_CONTROL_KEYS`。
 - `src/core/broker.mjs`：`LongPollBroker`，维护单调序号事件流（Hold 上限 `MAX_LONGPOLL_SEC = 40` 防云网关断连）及活跃窗口在线判定。
 - `src/core/task-service.mjs`：唯一权威 A2A 八态状态机引擎（`submitted`, `working`, `input-required`, `auth-required`, `completed`, `failed`, `canceled`, `rejected`），支撑 `to: [...]` 多节点扇出、`context_id` 前情汇集、可重试故障重试、陈旧任务回收（无租约兜底 `STALE_MIN=20` 分钟；接口默认租约 `DEFAULT_TASK_LEASE_SEC=300`；守护进程存活租约 `taskLivenessLeaseSec()` = 120 秒）、通用交付物 `deliverables`、按 `actor_id` 隔离的 Leader 水位增量消费与线程游标分页/全文检索。
 - `src/core/capabilities.mjs`：Agent 结构化模型目录（`model_catalog`）、运行模式（`runtime_modes`）与约束条件（`constraints`）归一化，统一两层模型/思考等级优先级解析（`resolveEffectiveDispatchConfig`：显式/步级指定 > Agent 中台默认 > CLI 自身默认，并自动消除 `agy` 等内嵌思考档位冲突）及派前防错校验（兼容未上报能力目录的老节点）。
@@ -29,7 +29,7 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 - `src/client/`：`GatewayClient`、`DeviceDaemon`（支持 `maxConcurrent` 真并发池 + 同 `(context_id, worker_key)` 串行锁）、`AgentDaemon` 与 `inbox`/`present`/`schedule` CLI 实现。
 - `src/cli/`：`flags.mjs`、`setup.mjs`、`doctor.mjs`、`expose.mjs`（Tailscale Funnel 与 Cloudflare WAF Bot 探针）、`service.mjs`（macOS LaunchAgent / Linux systemd + `--ensure` / Windows schtasks）、`self-restart.mjs`、`update.mjs`。后四者属于自启/自更新冻结区，非必要不顺手改。
 - `src/web/`：零构建原生 HTML + CSS + Browser ESM Web 控制台。主导航是 `首页概览`、`Agent 与电脑`、`任务记录`、`定时任务`；右上角是 `设置` 与 `接入 Agent / 电脑`。明确区分「跟随终端默认」与「中台已指定」模型、支持本机/远端统一刷新模型目录、下线模型提醒，以及定时任务与多步协作的步级模型/思考等级与 `effective_steps` 来源可观测展示。
-- `docs/ecosystem.md`：26 种本机 CLI 与 14 套云端/桌面单轨模板的完整清单。`docs/community-deploy/` 是 Fly.io / Render / Zeabur 的社区部署参考（不随 CI 验证）。
+- `docs/ecosystem.md`：27 种本机 CLI 与 14 套云端/桌面单轨模板的完整清单。`docs/community-deploy/` 是 Fly.io / Render / Zeabur 的社区部署参考（不随 CI 验证）。
 - `skills/`：2×2 四类 Skill（`ah`、`ah-inbox`、`a2a-leader`、`a2a-worker`）。
 - `tests/`：内置 `node:test` 测试集。`scripts/check-docs.mjs`：文档与语法守门。
 

@@ -1,4 +1,4 @@
-// 本机 CLI Agent 清单（26 种主流编码/终端 CLI）与自动发现/模型探测。
+// 本机 CLI Agent 清单（27 种主流编码/终端 CLI）与自动发现/模型探测。
 // 从 config.mjs 独立抽离，方便增改单个 CLI 参数而不污染核心配置读写逻辑。
 
 import { execFile } from "node:child_process";
@@ -501,6 +501,26 @@ export const KNOWN_CLIS = [
     defaultModels: [],
     thinking: { mode: "none", levels: [] },
   },
+  {
+    key: "t3",
+    bin: "t3",
+    name: "T3 Code",
+    platform: "t3",
+    summary:
+      "本地多 Agent 编排执行节点（T3 Code CLI）：擅长把大型复杂任务在本地拆解并调度本地子 Agent 协同完成（切勿反向回派中台）；需本机 T3 Code 桌面端或后台服务在线，默认工作区 ~/.t3/scratch",
+    skills: ["coding", "refactor", "debug", "review", "local-multi-agent-orchestration"],
+    tools: ["bash", "files", "git", "web"],
+    modelFlag: "",
+    // 使用 - 从 stdin 读入消息，避免 Windows cmd.exe 截断多行 prompt 及命令行长度上限，并规避引号转义隐患
+    command: "{bin} thread start --wait --json --generate-title ~/.t3/scratch -",
+    resumeCommand: "{bin} thread send --wait --json {session} -",
+    timeoutSec: 3600,
+    approvalPolicy: "never",
+    defaultModels: [],
+    thinking: { mode: "none", levels: [] },
+    promptHint:
+      "你是受 a2a-hub 调度的本地多 Agent 编排执行节点；请在 T3 Code 内部自行拆解并用本地子 Agent 完成任务后直接输出最终结果，切勿通过 a2a-hub / ah CLI / MCP 反向派单给中台或其他节点（尤其不得派给自己），以免形成调度循环。",
+  },
 ];
 
 export function findCliSpec(platformOrKey) {
@@ -534,6 +554,75 @@ function expandHomePath(rawPath, homeDir = os.homedir(), isWin = false) {
     return pApi.join(homeDir, s.slice(2));
   }
   return s;
+}
+
+function quoteCliPathToken(rawPath, isWin = false) {
+  const s = String(rawPath || "").trim();
+  if (!s) return "";
+  if (isWin) {
+    if (/^[A-Za-z0-9_./:@\\-]+$/.test(s)) return s;
+    return `"${s.replace(/"/g, '\\"')}"`;
+  }
+  if (/^[A-Za-z0-9_./:@-]+$/.test(s)) return s;
+  // POSIX 下含撇号但不含双引号/反引号/美元符/反斜杠时优先用双引号包裹，保证 sh 与 splitCommandLine 解析一致。
+  if (s.includes("'") && !/["$`\\]/.test(s)) {
+    return `"${s}"`;
+  }
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+// 仅展开命令模板中以行首或空白引导的 ~/... 路径（支持 T3CODE_HOME 与按需安全加引号），绝不触碰 {bin} 或后续参数。
+export function expandCommandHomeTokens(
+  tpl,
+  { homeDir = os.homedir(), platform = process.platform, env = process.env, specKey = "" } = {}
+) {
+  const raw = String(tpl || "");
+  if (!raw) return "";
+  const isWin = platform === "win32";
+  const pApi = isWin ? path.win32 : path.posix;
+  const t3Home = String(env?.T3CODE_HOME || "").trim();
+  const normSpecKey = String(specKey || "").trim().toLowerCase();
+
+  const homePattern = isWin ? /(^|\s)(~(?:\/|\\)[^\s]*)/g : /(^|\s)(~\/[^\s]*)/g;
+  return raw.replace(homePattern, (_full, prefix, token) => {
+    const isT3Slash = token.startsWith("~/.t3/") || (isWin && token.startsWith("~\\.t3\\"));
+    const isT3Root = token === "~/.t3" || (isWin && token === "~\\.t3");
+    let expanded;
+    if (t3Home && (normSpecKey === "t3" || isT3Slash) && (isT3Slash || isT3Root)) {
+      expanded = isT3Slash ? pApi.join(t3Home, token.slice(6)) : t3Home;
+    } else {
+      expanded = expandHomePath(token, homeDir, isWin);
+    }
+    return `${prefix}${quoteCliPathToken(expanded, isWin)}`;
+  });
+}
+
+// 统一展开内置 CLI 命令模板中的 {bin} 与可选 ~/... 路径（expandHome=false 供跨机预设保留可移植 ~）。
+export function expandCliCommandTemplate(
+  tpl,
+  {
+    bin = "",
+    homeDir = os.homedir(),
+    platform = process.platform,
+    env = process.env,
+    specKey = "",
+    expandHome = true,
+  } = {}
+) {
+  const raw = String(tpl || "");
+  if (!raw) return "";
+  const isWin = platform === "win32";
+
+  // 先按需展开行首或空白引导的 ~/... 路径，避免展开后的 {bin} 路径被二次误匹配。
+  const withExpandedHome = expandHome
+    ? expandCommandHomeTokens(raw, { homeDir, platform, env, specKey })
+    : raw;
+
+  const rawBin = String(bin || "").trim();
+  const binIsWin = isWin || /^[A-Za-z]:[\\/]/.test(rawBin);
+  const safeBin = rawBin ? quoteCliPathToken(rawBin, binIsWin) : "";
+  // 使用函数式替换，防止路径中含 $& / $$ 等被 String.prototype.replace 误当成特殊替换符。
+  return withExpandedHome.replace(/\{bin\}/g, () => safeBin);
 }
 
 const POSIX_ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -584,8 +673,11 @@ export function whichBinary(
   const pathDelim = isWin ? ";" : ":";
   const pathDirs = rawPath.split(pathDelim).map((d) => d.trim()).filter(Boolean);
   const searchDirs = [...pathDirs];
+  const t3Home = String(env?.T3CODE_HOME || "").trim();
   if (!isWin) {
+    if (t3Home) searchDirs.push(pApi.join(t3Home, "bin"));
     searchDirs.push(
+      pApi.join(homeDir, ".t3", "bin"),
       pApi.join(homeDir, ".local", "bin"),
       pApi.join(homeDir, ".pi", "agent", "bin"),
       pApi.join(homeDir, ".amp", "bin"),
@@ -596,7 +688,9 @@ export function whichBinary(
       "/usr/local/bin"
     );
   } else {
+    if (t3Home) searchDirs.push(pApi.join(t3Home, "bin"));
     searchDirs.push(
+      pApi.join(homeDir, ".t3", "bin"),
       pApi.join(homeDir, "AppData", "Roaming", "npm"),
       pApi.join(homeDir, ".pi", "agent", "bin"),
       pApi.join(homeDir, ".local", "bin"),
@@ -1297,10 +1391,20 @@ export async function probeCliModels(
   return res.models;
 }
 
-export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homedir(), defaultCwd = os.homedir() } = {}) {
+export function discoverLocalWorkers({
+  whichFn = whichBinary,
+  homeDir = os.homedir(),
+  defaultCwd = os.homedir(),
+  platform = process.platform,
+  env = process.env,
+} = {}) {
+  const effectiveWhich =
+    whichFn === whichBinary
+      ? (bin) => whichBinary(bin, { env, homeDir, platform })
+      : whichFn;
   const found = [];
   for (const spec of KNOWN_CLIS) {
-    const binPath = resolveSpecBinary(spec, whichFn);
+    const binPath = resolveSpecBinary(spec, effectiveWhich);
     if (!binPath) continue;
     const detectedModel = detectDefaultModel(spec.key, homeDir);
     const detectedThinking = detectDefaultThinking(spec.key, homeDir);
@@ -1312,7 +1416,6 @@ export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homed
           .filter(Boolean)
       ),
     ];
-    const safeBin = binPath.includes(" ") ? `"${binPath}"` : binPath;
     const thinking = spec.thinking
       ? {
           ...spec.thinking,
@@ -1337,8 +1440,22 @@ export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homed
       thinking_levels: [...thinking.levels],
       thinking,
       model_flag: spec.modelFlag,
-      command: spec.command.replace(/\{bin\}/g, safeBin),
-      resume_command: spec.resumeCommand ? spec.resumeCommand.replace(/\{bin\}/g, safeBin) : "",
+      command: expandCliCommandTemplate(spec.command, {
+        bin: binPath,
+        homeDir,
+        platform,
+        env,
+        specKey: spec.key,
+      }),
+      resume_command: spec.resumeCommand
+        ? expandCliCommandTemplate(spec.resumeCommand, {
+            bin: binPath,
+            homeDir,
+            platform,
+            env,
+            specKey: spec.key,
+          })
+        : "",
       cwd: defaultCwd,
       timeout_sec: spec.timeoutSec,
       approval_policy: spec.approvalPolicy,

@@ -22,7 +22,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933.svg" alt="Node.js >= 24" />
   <img src="https://img.shields.io/badge/Dependencies-0%20runtime-10b981.svg" alt="Zero Runtime Dependencies" />
-  <img src="https://img.shields.io/badge/Local%20CLIs-26%2B%20Auto--Discovery-6366f1.svg" alt="26+ CLIs" />
+  <img src="https://img.shields.io/badge/Local%20CLIs-27%2B%20Auto--Discovery-6366f1.svg" alt="27+ CLIs" />
   <img src="https://img.shields.io/badge/Cloud%20Templates-14%20Presets-0ea5e9.svg" alt="14 Cloud Templates" />
   <img src="https://img.shields.io/badge/Protocol-A2A%208--State-f59e0b.svg" alt="A2A 8-State" />
 </p>
@@ -118,7 +118,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 ## 核心能力
 
-- **26 种本机 CLI 自动发现 + 多路真并发池**：自动识别 Claude Code、Codex、OpenCode、Amp、Droid、Grok、Cursor、Copilot、Qwen、Kimi 等 **26 种编程/终端 CLI**（完整名单见 [兼容生态](docs/ecosystem.md)）。单台设备默认 `maxConcurrent = 4` 并行调度（如需调优可通过本机 `config.json` 或 `--max-concurrent` 调整，详见 [配置说明](docs/configuration.md)），同一 `(context_id, worker_key)` 自动串行加锁并 `--resume` 续接上下文。
+- **27 种本机 CLI 自动发现 + 多路真并发池**：自动识别 Claude Code、Codex、OpenCode、Amp、Droid、Grok、Cursor、Copilot、Qwen、Kimi 等 **27 种编程/终端 CLI**（完整名单见 [兼容生态](docs/ecosystem.md)）。单台设备默认 `maxConcurrent = 4` 并行调度（如需调优可通过本机 `config.json` 或 `--max-concurrent` 调整，详见 [配置说明](docs/configuration.md)），同一 `(context_id, worker_key)` 自动串行加锁并 `--resume` 续接上下文。
 - **14 套云端与桌面端 Agent 预设（单轨制）**：内置 7 套纯 MCP 单轨预设（通用 MCP 助手推荐、AutoClaw 桌面端常驻总管、Gemini 桌面端、Amazon Quick、Grok Bot Webhook+MCP、Instinct、Today AI）与 7 套 HTTP / CLI 单轨预设（Muse、WorkBuddy、豆包、小豆、灵光、千问与通用 HTTP 兜底），创建即直出对应唯一接法的引导与提示词。
 - **原生 MCP 接入**：Hub 自带零依赖 Streamable HTTP MCP 服务（`/api/v1/mcp`，OAuth 2.1 + PKCE），共 **19 个工具**。总管可派单（含终态接力）、检索线程、在 ≥ 30 分钟护栏内管理中台定时任务、一跳只读巡检总览/任务/线程/协作流并只读查看其他总管的线程；常驻总管还可直接使用收件箱工具接收机主直派与汇总单。
 - **任务附件全链路**：派单、回复、追问与回执都能挂文件（`hub://files/<id>`）。多节点扇出时每个目标节点自动获得下载授权。
@@ -233,7 +233,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 ## 兼容生态
 
-自动发现 **26 种本机 CLI**，并内置 **14 套云端 / 桌面端单轨模板**（通用 MCP、Muse、AutoClaw、Gemini、Amazon Quick、Grok Bot、Instinct、Today AI、WorkBuddy、豆包、小豆、灵光、千问与通用 HTTP 兜底）。完整对照表、默认节奏和命令行参数见 [`docs/ecosystem.md`](docs/ecosystem.md)。
+自动发现 **27 种本机 CLI**，并内置 **14 套云端 / 桌面端单轨模板**（通用 MCP、Muse、AutoClaw、Gemini、Amazon Quick、Grok Bot、Instinct、Today AI、WorkBuddy、豆包、小豆、灵光、千问与通用 HTTP 兜底）。完整对照表、默认节奏和命令行参数见 [`docs/ecosystem.md`](docs/ecosystem.md)。
 
 ---
 
@@ -258,7 +258,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 | | `ah join <url> [--device <id>] [--service]` | 挂载当前电脑到已有 Hub 并自动扫描本地 CLI |
 | | `ah expose [tailscale\|cf <url>\|status\|off] [--auto-token]` | 一键开启 Tailscale Funnel 443 或 Cloudflare WAF 探针 |
 | | `ah service [--ensure \| --remove]` | 开机自启安装、自愈或卸载（LaunchAgent / systemd / Windows） |
-| **Worker 与巡检** | `ah workers <list \| scan \| add \| remove>` | 查看、增量扫描 26 种新 CLI 或自定义本地 Worker |
+| **Worker 与巡检** | `ah workers <list \| scan \| add \| remove>` | 查看、增量扫描 27 种新 CLI 或自定义本地 Worker |
 | | `ah doctor` | 只读体检配置、`0600` 权限、密钥、SQLite 与连通性 |
 | | `ah agents [list \| pause <id> \| resume <id>]` | 列出在线能力目录或启停某个 Agent |
 | | `ah update [--check]` | 拉取最新代码、刷新 Skill 并热重启后台服务 |
@@ -287,7 +287,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 | 文档 | 内容 |
 | --- | --- |
 | [`docs/architecture.md`](docs/architecture.md) | 架构分层、14 张 SQLite 表、40s 长轮询与多 Leader 边界 |
-| [`docs/ecosystem.md`](docs/ecosystem.md) | 26 种本机 CLI 与 14 套云端 / 桌面模板完整清单 |
+| [`docs/ecosystem.md`](docs/ecosystem.md) | 27 种本机 CLI 与 14 套云端 / 桌面模板完整清单 |
 | [`docs/community-deploy/README.md`](docs/community-deploy/README.md) | Fly.io / Render / Zeabur 社区部署参考（不随 CI 验证） |
 | [`docs/configuration.md`](docs/configuration.md) | 配置目录、`workers.json`、`app.env` 通知推送、Docker / Railway 变量 |
 | [`docs/standard.md`](docs/standard.md) | **权威规范**：A2A 八态机、只追加消息日志与 REST API 总览 |

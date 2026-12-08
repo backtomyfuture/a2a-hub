@@ -1,6 +1,7 @@
 // 只读健康自检（ah doctor）。
 // 检查配置完整性、密钥文件权限、SQLite 数据库与 Hub 连通性，绝不修改任何状态。
 
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,8 +16,108 @@ import {
   whichBinary,
 } from "../core/config.mjs";
 import { inspectInstalledService, resolveStableNodeExec, sameExecPath } from "../core/node-runtime.mjs";
+import { buildProcEnv, resolveNodeCmdShim, splitCommandLine } from "../core/proc.mjs";
 import { readServerSecret } from "../core/server-secret.mjs";
 import { readDaemonLockState } from "../core/daemon-lock.mjs";
+
+const T3_VALUE_FLAGS = new Set([
+  "--base-dir",
+  "--title",
+  "--provider",
+  "--model",
+  "--option",
+  "--worktree",
+  "--branch",
+  "--output-schema",
+  "--log-level",
+  "--completions",
+]);
+
+function expandDoctorT3Path(raw, { homeDir = os.homedir(), platform = process.platform, env = process.env } = {}) {
+  const s = String(raw || "").trim();
+  const isWin = platform === "win32";
+  const pApi = isWin ? path.win32 : path.posix;
+  const t3Home = String(env?.T3CODE_HOME || "").trim();
+  if (!s) return t3Home ? pApi.join(t3Home, "scratch") : pApi.join(homeDir, ".t3", "scratch");
+  if (s === "~/.t3/scratch" || (isWin && s === "~\\.t3\\scratch")) {
+    return t3Home ? pApi.join(t3Home, "scratch") : pApi.join(homeDir, ".t3", "scratch");
+  }
+  if (s.startsWith("~/") || (isWin && s.startsWith("~\\"))) {
+    return pApi.join(homeDir, s.slice(2));
+  }
+  return s;
+}
+
+function extractT3ProbeArgs(worker, { homeDir = os.homedir(), platform = process.platform, env = process.env } = {}) {
+  const parts = splitCommandLine(worker?.command || "");
+  let baseDir = "";
+  let project = "";
+  let idx = 1;
+  if (parts[idx] === "thread" && parts[idx + 1] === "start") {
+    idx += 2;
+    while (idx < parts.length) {
+      const tok = String(parts[idx] || "");
+      if (tok === "--base-dir" && idx + 1 < parts.length) {
+        baseDir = String(parts[idx + 1] || "").trim();
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith("--base-dir=")) {
+        baseDir = tok.slice("--base-dir=".length).trim();
+        idx += 1;
+        continue;
+      }
+      if (T3_VALUE_FLAGS.has(tok)) {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      project = tok;
+      break;
+    }
+  }
+  return {
+    baseDir: baseDir ? expandDoctorT3Path(baseDir, { homeDir, platform, env }) : "",
+    project: expandDoctorT3Path(project, { homeDir, platform, env }),
+  };
+}
+
+async function defaultProbeT3Worker(binPath, worker, { env = process.env, homeDir = os.homedir(), platform = process.platform } = {}) {
+  const { baseDir, project } = extractT3ProbeArgs(worker, { homeDir, platform, env });
+  const args = [
+    "thread",
+    "list",
+    ...(baseDir ? ["--base-dir", baseDir] : []),
+    "--project",
+    project,
+    "--json",
+  ];
+  const isWinBatch = platform === "win32" && /\.(?:cmd|bat)$/i.test(binPath);
+  const nodeShim = isWinBatch ? resolveNodeCmdShim(binPath) : null;
+  const execTarget = nodeShim ? nodeShim.node : isWinBatch ? (env.ComSpec || "cmd.exe") : binPath;
+  const execArgs = nodeShim ? [...nodeShim.args, ...args] : isWinBatch ? ["/d", "/c", binPath, ...args] : args;
+  const procEnv = buildProcEnv(env, platform);
+
+  return await new Promise((resolve) => {
+    try {
+      execFile(
+        execTarget,
+        execArgs,
+        { timeout: 3000, maxBuffer: 512 * 1024, windowsHide: true, env: procEnv },
+        (err, stdout, stderr) => {
+          if (!err) return resolve({ ok: true, project });
+          const detail = String(stderr || stdout || err.message || "").trim();
+          resolve({ ok: false, project, error: detail });
+        }
+      );
+    } catch (err) {
+      resolve({ ok: false, project, error: err?.message || String(err) });
+    }
+  });
+}
 
 function isMode0600(filePath) {
   try {
@@ -32,6 +133,7 @@ export async function runDoctor({
   configDir,
   fetchFn = globalThis.fetch,
   whichFn = whichBinary,
+  probeT3Fn = undefined,
   io = console,
   env = process.env,
   homeDir = os.homedir(),
@@ -88,6 +190,41 @@ export async function runDoctor({
       const check = validateWorkerCommand(w, { env, homeDir, platform, fsImpl, whichFn });
       if (check.ok) {
         push("OK", `Worker ${label} CLI 可用: ${check.resolved}`);
+        if (w.platform === "t3" || w.key === "t3") {
+          const effectiveProbeT3 =
+            typeof probeT3Fn === "function"
+              ? probeT3Fn
+              : (probeT3Fn !== null && whichFn === whichBinary && fsImpl === fs ? defaultProbeT3Worker : null);
+          if (effectiveProbeT3) {
+            const probe = await effectiveProbeT3(check.resolved, w, { env, homeDir, platform });
+            if (probe?.ok) {
+              push("OK", `Worker ${label} 对应的 T3 Code 服务在线且工作区可用`);
+            } else {
+              const detail = String(probe?.error || "").trim();
+              if (/No running T3 Code server|Could not reach the T3 Code server/i.test(detail)) {
+                push(
+                  "WARN",
+                  `Worker ${label} 依赖的 T3 Code 后台服务未运行或不可达（请打开 T3 Code 桌面端，或执行 t3 up / t3 service install 启动）`
+                );
+              } else if (/No T3 Code project matches/i.test(detail)) {
+                push(
+                  "WARN",
+                  `Worker ${label} 配置的工作区尚未在 T3 Code 中登记（请在 T3 Code 打开一次默认工作区 ~/.t3/scratch 或执行 t3 project add <目录>）`
+                );
+              } else {
+                push(
+                  "WARN",
+                  `Worker ${label} T3 Code 服务探活未通过: ${detail.slice(0, 180) || "未知错误"}`
+                );
+              }
+            }
+          } else {
+            push(
+              "INFO",
+              `Worker ${label} 依赖本机 T3 Code 桌面端或后台服务在线（离线时派单会报错；可打开 T3 Code 或执行 t3 up / t3 service install 启动）`
+            );
+          }
+        }
       } else if (check.code === "not_found" || check.code === "missing_command") {
         push("WARN", `Worker ${label} CLI 不可用或缺失: ${check.bin || "(未配置 command)"}`);
       } else {

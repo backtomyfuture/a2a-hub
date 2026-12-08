@@ -1,10 +1,10 @@
 # a2a-hub 兼容生态
 
-这份清单是 README 里「26 种本机 CLI + 14 套云端 / 桌面模板」的完整明细。自动发现逻辑在 [`src/core/cli-catalog.mjs`](../src/core/cli-catalog.mjs)（`KNOWN_CLIS`），模板在 [`src/templates/`](../src/templates/)（由 [`src/templates/index.mjs`](../src/templates/index.mjs) 聚合）。
+这份清单是 README 里「27 种本机 CLI + 14 套云端 / 桌面模板」的完整明细。自动发现逻辑在 [`src/core/cli-catalog.mjs`](../src/core/cli-catalog.mjs)（`KNOWN_CLIS`），模板在 [`src/templates/`](../src/templates/)（由 [`src/templates/index.mjs`](../src/templates/index.mjs) 聚合）。
 
 Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把它登记为可调度的 Worker，或在控制台为云端 / 桌面 Agent 生成接入提示词。
 
-## 26 种自动发现的本机 CLI
+## 27 种自动发现的本机 CLI
 
 | CLI Key | 工具名称 | 可执行命令 / 别名 | 非交互免审批模式与能力特点 |
 | --- | --- | --- | --- |
@@ -34,8 +34,14 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `openhands` | OpenHands CLI | `openhands` | `--headless --json -t` |
 | `iflow` | iFlow CLI | `iflow` | `-p {prompt} --yolo` |
 | `qoder` | Qoder CLI | `qodercli` / `qoder` | `-p {prompt} --output-format json --yolo` |
+| `t3` | T3 Code | `t3` | `thread start --wait --json --generate-title ~/.t3/scratch -`（stdin `-` 传参），支持 `thread send` 续接与 `input-required` 原生追问 |
 
 新装 CLI 后执行 `ah workers scan`（加 `--force` 可刷新同名内置命令模板，加 `--probe-models` 可探测 CLI 可用模型列表），或在控制台「Agent 与电脑」里扫描本机 / 抽屉内点击「探测模型」。
+
+- **T3 Code（`t3`）本地多 Agent 编排节点**：通过 `-` 从 stdin 读入任务提示词（彻底规避 Windows `cmd.exe` 多行截断、长度上限与引号转义隐患），默认工作区指向 `~/.t3/scratch`（若设置了环境变量 `T3CODE_HOME` 则优先使用 `$T3CODE_HOME/scratch`；新装 T3 Code 首次使用前需在 T3 中打开一次默认工作区或执行 `t3 project add <目录>`）。
+  - **等待输入与续聊**：当 `t3` 以 `exit 2` 且 `status: "waiting"`（或 stderr 提示 waiting for an answer）暂停时，`DeviceDaemon` 会只读拉取该线程最新回复与链接并转为原生 A2A `input-required` 状态；普通文字追问可直接在控制台 / 通知 / Leader 回复后经 `t3 thread send` 续接同一线程，但 **T3 内部命令/文件/选项审批卡片无法仅靠文本消息放行，需打开 T3 Code 桌面端处理**。
+  - **旧线程失效自愈与超时边界**：若用户在 T3 Code 删掉了历史线程导致续接返回 `Thread ... was not found`，守护进程会自动清除过期本地会话并新建线程重试一次；但因 `t3` CLI 暂无 `thread interrupt` 子命令，在 Hub 取消或任务超时仅终止本地 `t3` 客户端进程，T3 后台线程可能仍在运行，必要时请在 T3 Code 桌面端停止。
+  - **防环说明**：节点在执行身份中自动注入 `promptHint` 防环边界（属于提示词级软约束），提醒内部线程勿反向通过 `ah` / MCP 回派中台。
 
 ### 默认模型与 `thinking_level` 支持矩阵
 
@@ -55,7 +61,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `grok` | `--reasoning-effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
 | `copilot` | `--effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
 | `pi` | `--thinking <level>` | `off` / `low` / `medium` / `high` / `max` | 原值透传 |
-| 其余 16 种 CLI | 无独立思考参数 | `[]`（不支持） | 透传时自动忽略并正常执行 |
+| 其余 17 种 CLI | 无独立思考参数 | `[]`（不支持） | 透传时自动忽略并正常执行 |
 
 ## 14 套云端 / 桌面端接入模板（单轨制）
 

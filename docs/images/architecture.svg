@@ -121,7 +121,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto
 <text x="732" y="115" class="s">纯出站拉单、干完回写</text>
 <rect class="item" x="730" y="136" width="194" height="44" rx="8"/>
 <text x="827" y="156" class="r" text-anchor="middle">电脑节点 DeviceDaemon</text>
-<text x="827" y="172" class="s" text-anchor="middle">26+ CLI · 并发池 ≤ 4</text>
+<text x="827" y="172" class="s" text-anchor="middle">27+ CLI · 并发池 ≤ 4</text>
 <rect class="item" x="730" y="190" width="194" height="44" rx="8"/>
 <text x="827" y="210" class="r" text-anchor="middle">本地 workers.json</text>
 <text x="827" y="226" class="s" text-anchor="middle">锁定真实命令、cwd 与策略</text>

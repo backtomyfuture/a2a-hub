@@ -3,18 +3,31 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { runDoctor } from "../src/cli/doctor.mjs";
 import { DeviceDaemon } from "../src/client/device-daemon.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
+import { collectAnswersSinceLastQuestion } from "../src/client/task-runner.mjs";
 import {
   KNOWN_CLIS,
   discoverLocalWorkers,
+  expandCliCommandTemplate,
+  findCliSpec,
   mergeDiscoveredWorkers,
   resolveSpecBinary,
+  saveConfigJson,
   saveWorkersJson,
   whichBinary,
 } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
-import { formatCliFailure, parseCliOutput, renderWorkerCommand, shellQuote } from "../src/core/receipt.mjs";
+import { splitCommandLine } from "../src/core/proc.mjs";
+import {
+  buildNeedsInputPrompt,
+  formatCliFailure,
+  parseCliOutput,
+  parseT3ThreadShowOutput,
+  renderWorkerCommand,
+  shellQuote,
+} from "../src/core/receipt.mjs";
 
 test("Receipt Parser: 解析单对象 JSON、Amp/Claude stream-json、Cline 与 Pi 输出并提取 sessionId", () => {
   const claudeOut = JSON.stringify({ result: "修改完成", session_id: "sess_claude_99", usage: { input_tokens: 10 } });
@@ -143,7 +156,7 @@ test("Receipt Parser: 解析单对象 JSON、Amp/Claude stream-json、Cline 与 
 });
 
 test("CLI Auto-Discovery: >=26 种 CLI 唯一性、坏软链跳过、多别名探测与无损增量合并", () => {
-  assert.ok(KNOWN_CLIS.length >= 26, `预期 KNOWN_CLIS >= 26，实际 ${KNOWN_CLIS.length}`);
+  assert.ok(KNOWN_CLIS.length >= 27, `预期 KNOWN_CLIS >= 27，实际 ${KNOWN_CLIS.length}`);
   const keys = KNOWN_CLIS.map((s) => s.key);
   assert.equal(new Set(keys).size, keys.length, "KNOWN_CLIS 中不得存在重复 key");
   for (const required of ["claude", "codex", "opencode", "amp", "droid", "agy", "grok", "cursor", "codebuddy", "kimi", "qwen", "copilot", "cline", "kilo"]) {
@@ -886,6 +899,705 @@ test("DeviceDaemon: 心跳返回 input-required 不中止，且 runner 返回后
     assert.equal(completeCalls, 1, "runner 已结算后迟到 409 不得阻止 complete 上报");
     assert.equal(failCalls, 0);
   } finally {
+    fs.rmSync(devDir, { recursive: true, force: true });
+  }
+});
+
+test("T3 Code Receipt & Failure: parseCliOutput / parseT3ThreadShowOutput / buildNeedsInputPrompt / formatCliFailure 全边界", () => {
+  // 1) 成功态：提取 reply 与 threadId，error: null 不误判失败
+  const okOut = parseCliOutput(
+    JSON.stringify({ status: "completed", reply: "已完成重构并跑通测试", threadId: "thr_t3_1", runId: "r_1", error: null })
+  );
+  assert.equal(okOut.text, "已完成重构并跑通测试");
+  assert.equal(okOut.sessionId, "thr_t3_1");
+  assert.equal(okOut.isError, false);
+  assert.equal(okOut.needsInput, false);
+  assert.equal(okOut.hasExtractedText, true);
+
+  // 2) error: null 且无其他正文候选时，不得兜成 "null"；但 Claude 等 CLI 显式返回 result: "" 时保持空串回归兼容
+  const nullErrOnly = parseCliOutput(JSON.stringify({ threadId: "thr_only", error: null }));
+  assert.equal(nullErrOnly.isError, false);
+  assert.equal(nullErrOnly.hasExtractedText, false);
+  assert.notEqual(nullErrOnly.text, "null");
+
+  const claudeEmptyResult = parseCliOutput(
+    JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "", session_id: "s_claude_empty" })
+  );
+  assert.equal(claudeEmptyResult.text, "", "result 为空字符串时不得退回含 session_id 的原始 JSON");
+  assert.equal(claudeEmptyResult.sessionId, "s_claude_empty");
+  assert.equal(claudeEmptyResult.isError, false);
+  assert.equal(claudeEmptyResult.hasExtractedText, false);
+
+  // 空 reply + 非空 error 时仍须取到 error（不得被空串吞掉）
+  const emptyReplyWithError = parseCliOutput(
+    JSON.stringify({ threadId: "thr_err", status: "failed", reply: "", error: "Workspace not found" })
+  );
+  assert.equal(emptyReplyWithError.isError, true);
+  assert.equal(emptyReplyWithError.text, "Workspace not found");
+
+  // 3) 真实 T3 v0.1.15 等待输入 payload：status === "waiting", reply: null, error: null + stderr 文案
+  const realWaitingStdout = JSON.stringify({
+    threadId: "thr_real_wait",
+    runId: "run_w1",
+    status: "waiting",
+    reply: null,
+    error: null,
+  });
+  const realWaitingStderr = "Thread thr_real_wait is waiting for an answer. Open it in T3 Code to respond.";
+  const realWaiting = parseCliOutput(realWaitingStdout, realWaitingStderr);
+  assert.equal(realWaiting.needsInput, true, "真实 T3 status: waiting 必须识别为 needsInput");
+  assert.equal(realWaiting.isError, false);
+  assert.equal(realWaiting.sessionId, "thr_real_wait");
+  assert.equal(realWaiting.hasExtractedText, false);
+
+  // 超长回复进入 buildNeedsInputPrompt 时须保留末尾提问而非只保留开头
+  const longQuestion = `${"前置背景。".repeat(300)}\n${"中间日志。".repeat(700)}\n请问最终是否要删除旧表？`;
+  const longPrompt = buildNeedsInputPrompt(realWaiting, {
+    threadInfo: { threadId: "thr_real_wait", lastAssistantText: longQuestion, pendingRequestCount: 0 },
+  });
+  assert.ok(longPrompt.length <= 4000, `超长追问应控制在 4000 字内，实际 ${longPrompt.length}`);
+  assert.ok(longPrompt.includes("请问最终是否要删除旧表？"), "超长追问必须保留末尾真正的问题");
+  assert.ok(longPrompt.includes("thr_real_wait"), "超长追问必须保留底部线程引导");
+
+  // 无 thread show 预览时，prompt 仍须带 threadId 并明确告知回 T3 桌面端或回复文字
+  const promptWithoutShow = buildNeedsInputPrompt(realWaiting);
+  assert.ok(promptWithoutShow.includes("thr_real_wait"));
+  assert.ok(promptWithoutShow.includes("T3 Code 桌面端"));
+
+  // 结合 t3 thread show --json 提取最近 assistant 提问、直达链接与 pendingRequestCount
+  const showJson = JSON.stringify({
+    thread: {
+      threadId: "thr_real_wait",
+      title: "重构模块 A",
+      link: "https://app.t3.codes/threads/env1/thr_real_wait",
+      status: "waiting",
+      pendingRequestCount: 1,
+    },
+    messages: [
+      { role: "user", text: "帮我重构" },
+      { role: "assistant", text: "请确认是否修改数据库 schema？" },
+    ],
+  });
+  const threadInfo = parseT3ThreadShowOutput(showJson);
+  assert.equal(threadInfo.threadId, "thr_real_wait");
+  assert.equal(threadInfo.pendingRequestCount, 1);
+  assert.equal(threadInfo.lastAssistantText, "请确认是否修改数据库 schema？");
+  const promptWithShow = buildNeedsInputPrompt(realWaiting, { threadInfo });
+  assert.ok(promptWithShow.includes("请确认是否修改数据库 schema？"));
+  assert.ok(promptWithShow.includes("thr_real_wait"));
+  assert.ok(promptWithShow.includes("https://app.t3.codes/threads/env1/thr_real_wait"));
+  assert.ok(promptWithShow.includes("待确认/审批请求"));
+
+  // 4) 仅 stderr 提示 waiting（无 stdout JSON）时仍可捕获 threadId 与 needsInput
+  const stderrOnlyWait = parseCliOutput("", realWaitingStderr);
+  assert.equal(stderrOnlyWait.needsInput, true);
+  assert.equal(stderrOnlyWait.sessionId, "thr_real_wait");
+
+  // 5) 兼容未来可能出现的 status: "needs_input" + reply/question
+  const compatAsk = parseCliOutput(
+    JSON.stringify({ status: "needs_input", reply: "请确认目标分支？", threadId: "thr_compat", error: null })
+  );
+  assert.equal(compatAsk.needsInput, true);
+  assert.equal(compatAsk.hasExtractedText, true);
+  const compatPrompt = buildNeedsInputPrompt(compatAsk);
+  assert.ok(compatPrompt.includes("请确认目标分支？") && compatPrompt.includes("thr_compat"));
+
+  // 6) 离线、不可达与工作区未登记报错：超长报错正文绝不截断末尾中文行动提示
+  const longPrefix = "E".repeat(1200);
+  const serverOff = parseCliOutput("", `${longPrefix}\nNo running T3 Code server uses /Users/a/.t3. Start T3 Code, then retry.`);
+  const serverOffMsg = formatCliFailure(serverOff, `${longPrefix}\nNo running T3 Code server uses /Users/a/.t3.`, 1);
+  assert.ok(serverOffMsg.length <= 1000, `总长度不得超过 1000，实际 ${serverOffMsg.length}`);
+  assert.ok(serverOffMsg.includes("t3 up / t3 service install"), "超长报错不得把中文启动提示截掉");
+
+  const unreachableMsg = formatCliFailure(
+    parseCliOutput("", "Could not reach the T3 Code server at http://127.0.0.1:3773"),
+    "Could not reach the T3 Code server at http://127.0.0.1:3773",
+    1
+  );
+  assert.ok(unreachableMsg.includes("t3 up / t3 service install"));
+
+  const noProjMsg = formatCliFailure(
+    parseCliOutput("", "No T3 Code project matches '/Users/alice/.t3/scratch'. Pass a project id or a path inside a project."),
+    "No T3 Code project matches '/Users/alice/.t3/scratch'. Pass a project id or a path inside a project.",
+    1
+  );
+  assert.ok(noProjMsg.includes("t3 project add"));
+
+  // 7) cancelled / interrupted 无正文时转友好中文而非裸 JSON
+  const cancelledOut = parseCliOutput(
+    JSON.stringify({ threadId: "thr_c1", runId: "r_c1", status: "cancelled", reply: null, error: null })
+  );
+  assert.equal(cancelledOut.isError, true);
+  assert.equal(formatCliFailure(cancelledOut, "", 1), "T3 Code 线程已被中断或取消。");
+
+  // 8) 降级 formatCliFailure：仅 code === 2 && needsInput/waiting 才加前缀；普通 exit 2 绝不误报
+  const waitingFailMsg = formatCliFailure(realWaiting, realWaitingStderr, 2);
+  assert.ok(waitingFailMsg.startsWith("waiting / needs_input (exit 2)（T3 线程 thr_real_wait）"));
+
+  const plainExit2 = parseCliOutput("", "getopt: invalid option -- 'z'");
+  assert.equal(plainExit2.needsInput, false);
+  assert.equal(plainExit2.hasExtractedText, false);
+  const plainExit2Msg = formatCliFailure(plainExit2, "getopt: invalid option -- 'z'", 2);
+  assert.equal(plainExit2Msg.includes("needs_input"), false, "普通 exit 2 不得误报 needs_input");
+  assert.ok(plainExit2Msg.includes("invalid option"));
+
+  // 纯文本回退的 hasExtractedText 为 false
+  const plainText = parseCliOutput("hello world");
+  assert.equal(plainText.needsInput, false);
+  assert.equal(plainText.hasExtractedText, false);
+});
+
+test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemplate / renderWorkerCommand / discoverLocalWorkers", () => {
+  const spec = findCliSpec("t3");
+  assert.ok(spec, "KNOWN_CLIS 应包含 t3");
+  assert.equal(spec.key, "t3");
+  assert.equal(spec.timeoutSec, 3600);
+  assert.equal(spec.approvalPolicy, "never");
+  assert.ok(spec.command.endsWith(" -"));
+  assert.ok(spec.resumeCommand.endsWith(" -"));
+  assert.ok(spec.promptHint.includes("切勿"));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-t3-which-"));
+  try {
+    // 1) POSIX: ~/.t3/bin 与 $T3CODE_HOME/bin 发现
+    const defaultT3Bin = path.join(tmpDir, ".t3", "bin");
+    const customT3Home = path.join(tmpDir, "custom t3 home");
+    const customT3Bin = path.join(customT3Home, "bin");
+    fs.mkdirSync(defaultT3Bin, { recursive: true });
+    fs.mkdirSync(customT3Bin, { recursive: true });
+
+    const isWinHost = process.platform === "win32";
+    const defExe = path.join(defaultT3Bin, isWinHost ? "t3.cmd" : "t3");
+    const cusExe = path.join(customT3Bin, isWinHost ? "t3.cmd" : "t3");
+    fs.writeFileSync(defExe, isWinHost ? "@echo off\r\n" : "#!/bin/sh\n", { mode: 0o755 });
+    fs.writeFileSync(cusExe, isWinHost ? "@echo off\r\n" : "#!/bin/sh\n", { mode: 0o755 });
+
+    assert.equal(whichBinary("t3", { env: { PATH: "" }, homeDir: tmpDir }), defExe);
+    assert.equal(
+      whichBinary("t3", { env: { PATH: "", T3CODE_HOME: customT3Home }, homeDir: tmpDir }),
+      cusExe,
+      "设置 T3CODE_HOME 时应优先发现 $T3CODE_HOME/bin"
+    );
+
+    // 2) Windows 虚拟 fs: ~/.t3/bin 与 T3CODE_HOME/bin
+    const makeWinFs = (files) => {
+      const set = new Set(files.map((f) => f.toLowerCase()));
+      return {
+        statSync(p) {
+          if (set.has(String(p).toLowerCase())) return { isFile: () => true };
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        },
+        accessSync() {},
+      };
+    };
+    const winFs = makeWinFs(["C:\\Users\\alice\\.t3\\bin\\t3.exe", "D:\\T3 Alt\\bin\\t3.cmd"]);
+    assert.equal(
+      whichBinary("t3", {
+        platform: "win32",
+        homeDir: "C:\\Users\\alice",
+        env: { Path: "", PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+        fsImpl: winFs,
+      }),
+      "C:\\Users\\alice\\.t3\\bin\\t3.exe"
+    );
+    assert.equal(
+      whichBinary("t3", {
+        platform: "win32",
+        homeDir: "C:\\Users\\alice",
+        env: { Path: "", PATHEXT: ".COM;.EXE;.BAT;.CMD", T3CODE_HOME: "D:\\T3 Alt" },
+        fsImpl: winFs,
+      }),
+      "D:\\T3 Alt\\bin\\t3.cmd"
+    );
+
+    // 3) expandCliCommandTemplate: 常规路径、含 $&/$$ 路径、含撇号路径与 splitCommandLine 互操作、win32 与 expandHome=false
+    assert.equal(
+      expandCliCommandTemplate(spec.command, {
+        bin: "/usr/local/bin/t3",
+        homeDir: "/Users/alice",
+        platform: "darwin",
+        env: {},
+        specKey: "t3",
+      }),
+      "/usr/local/bin/t3 thread start --wait --json --generate-title /Users/alice/.t3/scratch -"
+    );
+    // $& 与 $$ 不得被 String.replace 误解析
+    const dollarCmd = expandCliCommandTemplate(spec.command, {
+      bin: "/opt/a$&$$b/t3",
+      homeDir: "/Users/alice",
+      platform: "darwin",
+      env: {},
+      specKey: "t3",
+    });
+    assert.equal(
+      dollarCmd,
+      "'/opt/a$&$$b/t3' thread start --wait --json --generate-title /Users/alice/.t3/scratch -"
+    );
+    // POSIX 含撇号路径用双引号包裹，保证 sh 与 splitCommandLine 双向一致
+    const apostropheCmd = expandCliCommandTemplate(spec.command, {
+      bin: "/Users/O'Brien/bin/t3",
+      homeDir: "/Users/O'Brien",
+      platform: "darwin",
+      env: {},
+      specKey: "t3",
+    });
+    assert.equal(
+      apostropheCmd,
+      '"/Users/O\'Brien/bin/t3" thread start --wait --json --generate-title "/Users/O\'Brien/.t3/scratch" -'
+    );
+    const splitApo = splitCommandLine(apostropheCmd);
+    assert.equal(splitApo[0], "/Users/O'Brien/bin/t3");
+    assert.equal(splitApo[6], "/Users/O'Brien/.t3/scratch");
+
+    // expandHome=false 保留可移植 ~/.t3/scratch（用于跨机 preset）
+    assert.equal(
+      expandCliCommandTemplate(spec.command, {
+        bin: "t3",
+        homeDir: "/Users/hub-host",
+        platform: "darwin",
+        env: {},
+        specKey: "t3",
+        expandHome: false,
+      }),
+      "t3 thread start --wait --json --generate-title ~/.t3/scratch -"
+    );
+    assert.equal(
+      expandCliCommandTemplate(spec.command, {
+        bin: "C:\\Program Files\\T3 Code\\t3.exe",
+        homeDir: "C:\\Users\\My Name",
+        platform: "win32",
+        env: {},
+        specKey: "t3",
+      }),
+      '"C:\\Program Files\\T3 Code\\t3.exe" thread start --wait --json --generate-title "C:\\Users\\My Name\\.t3\\scratch" -'
+    );
+    assert.equal(
+      expandCliCommandTemplate(spec.command, {
+        bin: "C:\\t3\\t3.exe",
+        homeDir: "C:\\Users\\alice",
+        platform: "win32",
+        env: { T3CODE_HOME: "D:\\T3 Data" },
+        specKey: "t3",
+      }),
+      'C:\\t3\\t3.exe thread start --wait --json --generate-title "D:\\T3 Data\\scratch" -'
+    );
+
+    // 4) renderWorkerCommand 运行时展开残留的 ~/.t3/scratch，同时绝不改动 {prompt} 内的 ~/
+    const runtimeRendered = renderWorkerCommand({
+      worker: {
+        key: "t3",
+        platform: "t3",
+        command: "t3 thread start --wait --json --generate-title ~/.t3/scratch -",
+      },
+      prompt: "check ~/secret",
+    });
+    assert.equal(runtimeRendered.includes("~/.t3/scratch"), false, "renderWorkerCommand 应在目标机运行时展开 ~/.t3/scratch");
+    assert.ok(runtimeRendered.endsWith(" -"));
+
+    const promptKeptTilde = renderWorkerCommand({
+      worker: {
+        key: "claude",
+        platform: "claude-code",
+        command: "claude -p {prompt}",
+      },
+      prompt: "inspect ~/.ssh/config",
+    });
+    assert.ok(promptKeptTilde.includes("~/.ssh/config"), "renderWorkerCommand 绝不得展开用户输入 {prompt} 中的 ~/");
+
+    // 5) discoverLocalWorkers 渲染 t3 command & resume_command
+    const discovered = discoverLocalWorkers({
+      whichFn: (b) => (b === "t3" ? "/Users/alice/.t3/bin/t3" : null),
+      homeDir: "/Users/alice",
+      defaultCwd: "/Users/alice",
+      platform: "darwin",
+      env: { T3CODE_HOME: "/var/t3 home" },
+    });
+    assert.equal(discovered.length, 1);
+    assert.equal(discovered[0].key, "t3");
+    assert.equal(
+      discovered[0].command,
+      "/Users/alice/.t3/bin/t3 thread start --wait --json --generate-title '/var/t3 home/scratch' -"
+    );
+    assert.equal(
+      discovered[0].resume_command,
+      "/Users/alice/.t3/bin/t3 thread send --wait --json {session} -"
+    );
+
+    // 6) collectAnswersSinceLastQuestion 仅取最后一条 question 之后的 answer 或非空 auth_decision
+    assert.deepEqual(collectAnswersSinceLastQuestion([{ kind: "answer", body: "orphan" }]), []);
+    assert.deepEqual(
+      collectAnswersSinceLastQuestion([
+        { kind: "question", body: "q1" },
+        { kind: "answer", body: "a1" },
+        { kind: "question", body: "q2" },
+        { kind: "auth_decision", body: "" },
+        { kind: "answer", body: "a2" },
+      ]),
+      [{ kind: "answer", body: "a2" }]
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("DeviceDaemon + T3 Code: 真实 waiting 追问补齐与续接、旧线程失效自愈、重领防重投、超时提示与 doctor 探活", async () => {
+  const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-t3-hub-"));
+  const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-t3-dev-"));
+  const rt = await startHubRuntime({
+    configDir: hubDir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "t3_owner_tok" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "t3_owner_tok" });
+    const devReg = await owner.post("/api/v1/devices", { id: "mac-t3", name: "Mac T3", max_concurrent: 2 });
+    const t3Spec = findCliSpec("t3");
+
+    saveWorkersJson(devDir, [
+      {
+        key: "t3",
+        name: "T3 Code",
+        platform: "t3",
+        command: "mock-t3 thread start --wait --json --generate-title /tmp/t3-scratch -",
+        resume_command: "mock-t3 thread send --wait --json {session} -",
+        timeout_sec: 3600,
+        approval_policy: "never",
+      },
+    ]);
+
+    const invocations = [];
+    const inspectedThreads = [];
+    let callIdx = 0;
+    const daemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "mac-t3",
+      hubUrl: rt.url,
+      token: devReg.token,
+      maxConcurrent: 2,
+      pollTimeoutSec: 1,
+      inspectT3ThreadFn: async (_worker, threadId) => {
+        inspectedThreads.push(threadId);
+        return {
+          threadId,
+          title: "重构模块 A",
+          link: `https://app.t3.codes/threads/env1/${threadId}`,
+          status: "waiting",
+          pendingRequestCount: 0,
+          lastAssistantText: "请确认目标分支名（main 还是 dev）？",
+        };
+      },
+      runner: async (cmd, stdinText) => {
+        callIdx += 1;
+        invocations.push({ cmd, stdinText });
+        if (callIdx === 1) {
+          // 真实 T3 v0.1.15 waiting payload：reply 与 error 均为 null
+          return {
+            code: 2,
+            stdout: JSON.stringify({
+              threadId: "thr_t3_abc",
+              runId: "run_1",
+              status: "waiting",
+              reply: null,
+              error: null,
+            }),
+            stderr: "Thread thr_t3_abc is waiting for an answer. Open it in T3 Code to respond.",
+          };
+        }
+        if (callIdx === 2) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              threadId: "thr_t3_abc",
+              runId: "run_2",
+              status: "completed",
+              reply: "已在 dev 分支完成任务1",
+              error: null,
+            }),
+            stderr: "",
+          };
+        }
+        if (callIdx === 3) {
+          // 模拟用户在 T3 Code 删除了 thr_t3_abc，触发旧会话失效自愈
+          return {
+            code: 1,
+            stdout: "",
+            stderr: "Thread thr_t3_abc was not found.",
+          };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            threadId: "thr_t3_reborn",
+            runId: "run_3",
+            status: "completed",
+            reply: "旧线程已自动重建并完成任务2",
+            error: null,
+          }),
+          stderr: "",
+        };
+      },
+    });
+    await daemon.syncNow();
+
+    // 1) 首轮派单 -> exit 2 + 真实 status: waiting -> 自动调用 inspectT3ThreadFn 并转原生 input-required
+    const d1 = await owner.dispatchTask({
+      to: "mac-t3--t3",
+      title: "重构模块 A",
+      input_text: "ORIGINAL_TASK_1_INSTRUCTIONS_XYZ",
+    });
+    const t1Id = d1.tasks[0].id;
+    await daemon.runOnce();
+    await Promise.all([...daemon._activeTasks.values()]);
+
+    assert.equal(invocations.length, 1);
+    assert.ok(invocations[0].cmd.startsWith("mock-t3 thread start "));
+    assert.ok(invocations[0].cmd.endsWith(" -"));
+    assert.ok(invocations[0].stdinText.includes(t3Spec.promptHint), "首次派单 stdin 应包含防环执行边界提示");
+    assert.ok(invocations[0].stdinText.includes("ORIGINAL_TASK_1_INSTRUCTIONS_XYZ"));
+    assert.deepEqual(inspectedThreads, ["thr_t3_abc"]);
+
+    const t1Waiting = (await owner.getTask(t1Id)).task;
+    assert.equal(t1Waiting.state, "input-required");
+    const qMsg = t1Waiting.messages.find((m) => m.kind === "question");
+    assert.ok(qMsg, "应写入 question 消息");
+    assert.ok(qMsg.body.includes("main 还是 dev"), "应透传 thread show 拉取到的真实提问");
+    assert.ok(qMsg.body.includes("thr_t3_abc"), "追问正文必须携带 T3 threadId");
+    assert.ok(qMsg.body.includes("https://app.t3.codes/threads/env1/thr_t3_abc"));
+    assert.ok(qMsg.body.includes("T3 Code 桌面端"));
+
+    // 2) 机主回复 -> DeviceDaemon 自动 thread send 续接同一 threadId 且仅发送简洁续接回复
+    await owner.replyTask(t1Id, { body: "使用 dev 分支继续" });
+    await daemon.runOnce();
+    await Promise.all([...daemon._activeTasks.values()]);
+
+    assert.equal(invocations.length, 2);
+    assert.ok(invocations[1].cmd.includes("thread send --wait --json"));
+    assert.ok(invocations[1].cmd.includes("thr_t3_abc"));
+    assert.ok(invocations[1].cmd.endsWith(" -"));
+    assert.ok(invocations[1].stdinText.includes("### 续接回复（回答上一轮追问，继续当前任务）"));
+    assert.ok(invocations[1].stdinText.includes("使用 dev 分支继续"));
+    assert.ok(invocations[1].stdinText.includes(t3Spec.promptHint), "续接回复也应保留防环执行边界");
+    assert.equal(
+      invocations[1].stdinText.includes("ORIGINAL_TASK_1_INSTRUCTIONS_XYZ"),
+      false,
+      "同一任务追问续接时不得重复发送原始 input_text"
+    );
+
+    const t1Done = (await owner.getTask(t1Id)).task;
+    assert.equal(t1Done.state, "completed");
+    assert.equal(t1Done.receipt.text, "已在 dev 分支完成任务1");
+
+    // 3) 同 context_id 下派发新任务 -> 先尝试复用 thr_t3_abc 遇 was not found -> 自动删旧会话并用 thread start 重建完成
+    const d2 = await owner.dispatchTask({
+      to: "mac-t3--t3",
+      title: "补充单测",
+      input_text: "NEW_TASK_2_FULL_GOAL_ABC",
+      context_id: d1.context_id,
+    });
+    await daemon.runOnce();
+    await Promise.all([...daemon._activeTasks.values()]);
+
+    assert.equal(invocations.length, 4, "旧线程 not found 应自动清除并重试一次 thread start");
+    assert.ok(invocations[2].cmd.includes("thread send --wait --json"));
+    assert.ok(invocations[2].cmd.includes("thr_t3_abc"));
+    assert.ok(invocations[3].cmd.startsWith("mock-t3 thread start "));
+    assert.ok(invocations[3].stdinText.includes("NEW_TASK_2_FULL_GOAL_ABC"));
+    const t2Done = (await owner.getTask(d2.tasks[0].id)).task;
+    assert.equal(t2Done.state, "completed");
+    assert.equal(t2Done.receipt.text, "旧线程已自动重建并完成任务2");
+    assert.equal(daemon.sessionStore.get(d1.context_id, "t3")?.session_id, "thr_t3_reborn");
+
+    // 4) 崩溃重领防重复投递 + 超时/SIGTERM 提示 + 无 ask() 降级
+    const failPayloads = [];
+    const reclaimStdins = [];
+    const liteDaemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "mac-t3",
+      hubUrl: "http://127.0.0.1:9",
+      client: {
+        async heartbeat() { return { ok: true, task: { state: "working" } }; },
+        async complete() {},
+        async fail(id, payload) { failPayloads.push({ id, payload }); },
+      },
+      runner: async (_cmd, stdinText) => {
+        reclaimStdins.push(stdinText);
+        if (reclaimStdins.length === 1) {
+          return {
+            code: 2,
+            stdout: JSON.stringify({ threadId: "thr_lite", runId: "r_l1", status: "waiting", reply: null, error: null }),
+            stderr: "Thread thr_lite is waiting for an answer. Open it in T3 Code to respond.",
+          };
+        }
+        return {
+          code: null,
+          signal: "SIGTERM",
+          stdout: "",
+          stderr: "timed out",
+        };
+      },
+    });
+    liteDaemon.workers = [
+      {
+        key: "t3",
+        name: "T3 Code",
+        platform: "t3",
+        command: "mock-t3 thread start --wait --json /tmp/s -",
+        resume_command: "mock-t3 thread send --wait --json {session} -",
+        approval_policy: "never",
+      },
+    ];
+    await liteDaemon.executeTask({
+      id: "tsk_lite_t3",
+      to_agent_id: "mac-t3--t3",
+      context_id: "ctx_lite_t3",
+      input_text: "BIG_INITIAL_PROMPT_SHOULD_NOT_REPEAT",
+      messages: [],
+    });
+    assert.equal(failPayloads.length, 1);
+    assert.equal(failPayloads[0].payload.retryable, false);
+    assert.ok(failPayloads[0].payload.error.startsWith("waiting / needs_input (exit 2)（T3 线程 thr_lite）"));
+    assert.equal(failPayloads[0].payload.data.code, 2);
+    assert.equal(failPayloads[0].payload.data.session_id, "thr_lite");
+
+    // 同一 tsk_lite_t3 无新回答再次被认领（模拟崩溃/租约回收重试）：不得重复投喂首条完整指令，且超时失败带 T3 停止提示与 session_id
+    await liteDaemon.executeTask({
+      id: "tsk_lite_t3",
+      to_agent_id: "mac-t3--t3",
+      context_id: "ctx_lite_t3",
+      input_text: "BIG_INITIAL_PROMPT_SHOULD_NOT_REPEAT",
+      messages: [],
+    });
+    assert.equal(reclaimStdins.length, 2);
+    assert.ok(reclaimStdins[1].includes("### 续接确认（任务因异常中断后重新认领）"));
+    assert.equal(reclaimStdins[1].includes("BIG_INITIAL_PROMPT_SHOULD_NOT_REPEAT"), false);
+    assert.equal(failPayloads.length, 2);
+    assert.ok(failPayloads[1].payload.error.includes("T3 Code 后台线程可能仍在运行"));
+    assert.equal(failPayloads[1].payload.data.session_id, "thr_lite");
+
+    // 4b) 防御回归：非 T3 Worker 输出含 "thread ... not found" 不得误删会话重跑；exit 0 + status: "waiting" 也走 ask()
+    const nonT3Fails = [];
+    let nonT3Runs = 0;
+    const nonT3Daemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "mac-t3",
+      hubUrl: "http://127.0.0.1:9",
+      client: {
+        async heartbeat() { return { ok: true, task: { state: "working" } }; },
+        async complete() {},
+        async fail(id, payload) { nonT3Fails.push({ id, payload }); },
+      },
+      runner: async () => {
+        nonT3Runs += 1;
+        return { code: 1, stdout: "Error: thread 123 not found in repo tests", stderr: "" };
+      },
+    });
+    nonT3Daemon.workers = [
+      {
+        key: "claude",
+        name: "Claude Code",
+        platform: "claude-code",
+        command: "mock-claude -p {prompt}",
+        resume_command: "mock-claude --resume {session} -p {prompt}",
+        approval_policy: "never",
+      },
+    ];
+    nonT3Daemon.sessionStore.save("ctx_non_t3", "claude", { sessionId: "cl_keep", taskId: "tsk_prev" });
+    await nonT3Daemon.executeTask({
+      id: "tsk_non_t3",
+      to_agent_id: "mac-t3--claude",
+      context_id: "ctx_non_t3",
+      input_text: "run test",
+      messages: [],
+    });
+    assert.equal(nonT3Runs, 1, "非 T3 Worker 不得因报错文案含 thread not found 而重跑");
+    assert.equal(nonT3Fails.length, 1);
+    assert.equal(nonT3Daemon.sessionStore.get("ctx_non_t3", "claude")?.session_id, "cl_keep", "非 T3 Worker 会话不得被误删");
+
+    const exit0Asks = [];
+    let exit0Completes = 0;
+    const exit0Daemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "mac-t3",
+      hubUrl: "http://127.0.0.1:9",
+      client: {
+        async heartbeat() { return { ok: true, task: { state: "working" } }; },
+        async complete() { exit0Completes += 1; },
+        async ask(id, payload) { exit0Asks.push({ id, payload }); },
+        async fail() {},
+      },
+      runner: async () => ({
+        code: 0,
+        stdout: JSON.stringify({ threadId: "thr_zero_wait", runId: "r0", status: "waiting", reply: null, error: null }),
+        stderr: "",
+      }),
+    });
+    exit0Daemon.workers = [
+      { key: "t3", name: "T3 Code", platform: "t3", command: "mock-t3 -", approval_policy: "never" },
+    ];
+    await exit0Daemon.executeTask({
+      id: "tsk_zero_wait",
+      to_agent_id: "mac-t3--t3",
+      context_id: "ctx_zero_wait",
+      input_text: "run",
+      messages: [],
+    });
+    assert.equal(exit0Completes, 0, "exit 0 但 status=waiting 不得误判完成");
+    assert.equal(exit0Asks.length, 1);
+    assert.ok(exit0Asks[0].payload.prompt.includes("thr_zero_wait"));
+
+    // 5) runDoctor 对 t3 Worker 支持实时探活（在线 / 服务未运行 / 工作区未登记）及无探活 INFO 兜底
+    const docDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-t3-doc-"));
+    try {
+      saveConfigJson(docDir, { mode: "device", deviceId: "mac-t3" });
+      saveWorkersJson(docDir, [
+        { key: "t3", name: "T3 Code", platform: "t3", command: "t3 thread start --wait --json ~/.t3/scratch -", enabled: true },
+      ]);
+
+      const mockWhich = (bin) => (bin === "t3" ? "/mock/.t3/bin/t3" : null);
+      const okLogs = [];
+      await runDoctor({
+        configDir: docDir,
+        whichFn: mockWhich,
+        probeT3Fn: async () => ({ ok: true }),
+        io: { log: (m) => okLogs.push(m) },
+      });
+      assert.ok(okLogs.some((l) => l.includes("[OK]") && l.includes("T3 Code 服务在线且工作区可用")));
+
+      const offLogs = [];
+      await runDoctor({
+        configDir: docDir,
+        whichFn: mockWhich,
+        probeT3Fn: async () => ({ ok: false, error: "No running T3 Code server uses ~/.t3" }),
+        io: { log: (m) => offLogs.push(m) },
+      });
+      assert.ok(offLogs.some((l) => l.includes("[WARN]") && l.includes("T3 Code 后台服务未运行")));
+
+      const noProjLogs = [];
+      await runDoctor({
+        configDir: docDir,
+        whichFn: mockWhich,
+        probeT3Fn: async () => ({ ok: false, error: "No T3 Code project matches '/mock/.t3/scratch'" }),
+        io: { log: (m) => noProjLogs.push(m) },
+      });
+      assert.ok(noProjLogs.some((l) => l.includes("[WARN]") && l.includes("t3 project add")));
+
+      const infoLogs = [];
+      await runDoctor({
+        configDir: docDir,
+        whichFn: mockWhich,
+        io: { log: (m) => infoLogs.push(m) },
+      });
+      assert.ok(
+        infoLogs.some((l) => l.includes("[INFO]") && l.includes("Worker t3") && l.includes("T3 Code 桌面端或后台服务在线"))
+      );
+    } finally {
+      fs.rmSync(docDir, { recursive: true, force: true });
+    }
+  } finally {
+    await rt.stop();
+    fs.rmSync(hubDir, { recursive: true, force: true });
     fs.rmSync(devDir, { recursive: true, force: true });
   }
 });

@@ -37,4 +37,12 @@ export class SessionStore {
     writeJsonAtomic(this._path(contextId, workerKey), record, 0o600);
     return record;
   }
+
+  delete(contextId, workerKey) {
+    if (!contextId || !workerKey) return false;
+    const p = this._path(contextId, workerKey);
+    if (!fs.existsSync(p)) return false;
+    fs.rmSync(p, { force: true });
+    return true;
+  }
 }

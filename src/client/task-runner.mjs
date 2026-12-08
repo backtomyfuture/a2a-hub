@@ -97,9 +97,39 @@ export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = unde
   return { signal, isAborted: () => cancelled, settle: stop, stop };
 }
 
+export function collectAnswersSinceLastQuestion(messages) {
+  const msgs = Array.isArray(messages) ? messages : [];
+  let lastQIdx = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]?.kind === "question") {
+      lastQIdx = i;
+      break;
+    }
+  }
+  if (lastQIdx < 0) return [];
+  return msgs
+    .slice(lastQIdx + 1)
+    .filter(
+      (m) =>
+        m &&
+        (m.kind === "answer" ||
+          (m.kind === "auth_decision" && typeof m.body === "string" && m.body.trim() !== ""))
+    );
+}
+
 export function buildTaskPrompt(
   task,
-  { agentId = "", deviceId = "", downloaded = [], failedDownloads = [], externalAttachments = [], inputPath = "" } = {}
+  {
+    agentId = "",
+    deviceId = "",
+    downloaded = [],
+    failedDownloads = [],
+    externalAttachments = [],
+    inputPath = "",
+    executionHint = "",
+    resumeAfterQuestion = false,
+    resumeAfterReclaim = false,
+  } = {}
 ) {
   const parts = [];
   // 在指令开头固定写入当前执行节点的真实身份，防止同 Thread 多节点并发扇出时自报身份错位。
@@ -109,31 +139,50 @@ export function buildTaskPrompt(
   parts.push(`- 任务 ID：${task.id}`);
   parts.push(`- 线程 ID：${task.context_id}`);
   parts.push(`- 发起方：${task.from_node}`);
+  const cleanHint = String(executionHint || "").trim();
+  if (cleanHint) {
+    parts.push(`- 执行边界：${cleanHint}`);
+  }
   parts.push("");
 
-  if (Array.isArray(task.context_history) && task.context_history.length > 0) {
-    parts.push("### 同线程其他/前序任务记录（仅供参考，非你本节点身份）");
-    for (const h of task.context_history) {
-      parts.push(`- [${h.to_agent_id} | ${h.state}] ${h.title}: ${h.summary || h.input_text}`);
-    }
-    parts.push("");
-  }
-
   const msgs = Array.isArray(task.messages) ? task.messages : [];
-  const extraNotes = msgs.filter((m) => m.kind === "answer" || m.kind === "auth_decision");
-  parts.push("### 当前任务目标");
-  if (task.title) parts.push(`标题：${task.title}`);
-  if (task.input_text) {
-    parts.push(task.input_text);
-  } else if (!task.title) {
-    parts.push("(未提供具体任务文本)");
-  }
+  const resumeAnswers = resumeAfterQuestion ? collectAnswersSinceLastQuestion(msgs) : [];
 
-  if (extraNotes.length > 0) {
-    parts.push("");
-    parts.push("### 机主/发起方最新补充说明");
-    for (const n of extraNotes) {
-      parts.push(`- [${n.kind}] ${n.body}`);
+  if (resumeAnswers.length > 0) {
+    // 追问续接时仅发送新增回复与身份边界，避免向已存在的本地线程会话重复投喂整篇初始指令。
+    parts.push("### 续接回复（回答上一轮追问，继续当前任务）");
+    for (const n of resumeAnswers) {
+      const bodyText = String(n.body || "").trim() || "(见附件)";
+      parts.push(`- [${n.kind}] ${bodyText}`);
+    }
+  } else if (resumeAfterReclaim) {
+    // 守护进程在保存会话后、提交回执前发生中断并被中台重新认领时，发轻量续接确认避免在原线程重复投递整篇首条指令。
+    parts.push("### 续接确认（任务因异常中断后重新认领）");
+    parts.push("上一轮执行已在本线程创建会话但回执未成功提交中台；请检查本线程既有进度，若已完成请直接输出最终结论，若未完成请继续完成当前任务。");
+  } else {
+    if (Array.isArray(task.context_history) && task.context_history.length > 0) {
+      parts.push("### 同线程其他/前序任务记录（仅供参考，非你本节点身份）");
+      for (const h of task.context_history) {
+        parts.push(`- [${h.to_agent_id} | ${h.state}] ${h.title}: ${h.summary || h.input_text}`);
+      }
+      parts.push("");
+    }
+
+    const extraNotes = msgs.filter((m) => m.kind === "answer" || m.kind === "auth_decision");
+    parts.push("### 当前任务目标");
+    if (task.title) parts.push(`标题：${task.title}`);
+    if (task.input_text) {
+      parts.push(task.input_text);
+    } else if (!task.title) {
+      parts.push("(未提供具体任务文本)");
+    }
+
+    if (extraNotes.length > 0) {
+      parts.push("");
+      parts.push("### 机主/发起方最新补充说明");
+      for (const n of extraNotes) {
+        parts.push(`- [${n.kind}] ${n.body}`);
+      }
     }
   }
 
@@ -163,7 +212,17 @@ export function buildTaskPrompt(
 
 export async function prepareTaskRunDir(
   task,
-  { configDir, client, agentId = "", deviceId = "", logTag = "daemon", logger = console } = {}
+  {
+    configDir,
+    client,
+    agentId = "",
+    deviceId = "",
+    executionHint = "",
+    resumeAfterQuestion = false,
+    resumeAfterReclaim = false,
+    logTag = "daemon",
+    logger = console,
+  } = {}
 ) {
   const runDir = path.join(configDir, "runs", sanitizeSlug(task.id, "task"));
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
@@ -245,6 +304,9 @@ export async function prepareTaskRunDir(
     failedDownloads,
     externalAttachments,
     inputPath,
+    executionHint,
+    resumeAfterQuestion,
+    resumeAfterReclaim,
   });
   const promptPath = path.join(runDir, "prompt.txt");
   fs.writeFileSync(promptPath, promptText, { mode: 0o600 });
