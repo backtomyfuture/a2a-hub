@@ -73,9 +73,12 @@ export function createBoundedCapture(headLimit = OUTPUT_HEAD_BYTES, tailLimit = 
   };
 }
 
-function killProcessGroup(child, sig) {
+function killProcessGroup(child, sig, { exited = false } = {}) {
   if (!child?.pid) return;
   if (process.platform === "win32") {
+    // Windows 无 POSIX 进程组且 PID 复用积极；主进程已退出后不再按旧 PID 调 taskkill，
+    // 避免清不掉孙进程还误杀新复用同 PID 的无关进程树（仅靠 dropStdio + finish 收口）。
+    if (exited) return;
     try {
       // 直接调用 taskkill 并隐藏窗口，避免 execSync 额外拉起 cmd.exe 闪黑框
       execFileSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
@@ -485,10 +488,10 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
     );
     const sec = Number(timeoutSec);
     const ms = Math.min(2_147_483_647, Math.max(0, Number.isFinite(sec) ? sec : 0) * 1000);
-    const drainGraceMs = Number.isFinite(Number(opts?.exitDrainGraceMs))
+    const drainGraceMs = opts?.exitDrainGraceMs != null && Number.isFinite(Number(opts.exitDrainGraceMs))
       ? Math.max(0, Number(opts.exitDrainGraceMs))
       : EXIT_DRAIN_GRACE_MS;
-    const cleanupKillMs = Number.isFinite(Number(opts?.exitCleanupKillMs))
+    const cleanupKillMs = opts?.exitCleanupKillMs != null && Number.isFinite(Number(opts.exitCleanupKillMs))
       ? Math.max(0, Number(opts.exitCleanupKillMs))
       : EXIT_CLEANUP_KILL_MS;
     const signal = opts?.signal || null;
@@ -536,15 +539,20 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
       terminating = true;
       if (exitDrainTimer) { clearTimeout(exitDrainTimer); exitDrainTimer = null; }
       if (exitKillTimer) { clearTimeout(exitKillTimer); exitKillTimer = null; }
-      killProcessGroup(p, "SIGTERM");
+      killProcessGroup(p, "SIGTERM", { exited });
       if (settled) return;
       killTimer = setTimeout(() => {
         if (settled) return;
-        killProcessGroup(p, "SIGKILL");
+        killProcessGroup(p, "SIGKILL", { exited });
         dropStdio();
         if (settled) return;
         killTimer = setTimeout(() => {
-          finish(resolve, { code: null, signal: "SIGKILL", stdout: outCap.text(), stderr: errCap.text() });
+          finish(resolve, {
+            code: exited ? exitCode : null,
+            signal: exited ? exitSignal : "SIGKILL",
+            stdout: outCap.text(),
+            stderr: errCap.text(),
+          });
         }, 500);
       }, KILL_GRACE_MS);
     };
@@ -568,7 +576,7 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
       finish(reject, e);
     });
     // 主进程已退出：先停掉总超时，给 stdio 短暂排空；若孙进程仍占着管道导致 close 不来，
-    // 清理同组残留并销毁 stdio，按主进程真实退出码收口。
+    // POSIX 清理同组残留并销毁 stdio，Windows 直接销毁 stdio，按主进程真实退出码收口。
     p.on("exit", (code, sig) => {
       if (settled || terminating || exited) return;
       exited = true;
@@ -580,11 +588,16 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
       }
       exitDrainTimer = setTimeout(() => {
         if (settled || terminating) return;
-        killProcessGroup(p, "SIGTERM");
+        if (process.platform === "win32") {
+          dropStdio();
+          finish(resolve, { code: exitCode, signal: exitSignal, stdout: outCap.text(), stderr: errCap.text() });
+          return;
+        }
+        killProcessGroup(p, "SIGTERM", { exited: true });
         if (settled) return;
         exitKillTimer = setTimeout(() => {
           if (settled) return;
-          killProcessGroup(p, "SIGKILL");
+          killProcessGroup(p, "SIGKILL", { exited: true });
           dropStdio();
           finish(resolve, { code: exitCode, signal: exitSignal, stdout: outCap.text(), stderr: errCap.text() });
         }, cleanupKillMs);

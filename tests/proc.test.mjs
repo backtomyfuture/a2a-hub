@@ -287,6 +287,30 @@ test("runDetachedCommand: 支持外部 AbortSignal 及时中止长耗时子进�
   assert.notEqual(res.code, 0);
 });
 
+async function waitUntilDead(pid, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    if (!alive) return true;
+    if (process.platform === "linux") {
+      try {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+        const rparen = stat.lastIndexOf(")");
+        if (rparen >= 0 && stat.slice(rparen + 2, rparen + 3) === "Z") return true;
+      } catch {
+        return true;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  return false;
+}
+
 test("runDetachedCommand: 孙进程继承 stdio 管道时不永挂，按主进程真实退出码收口并清理同组残留（Issue #110）", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-grandchild-"));
   const pidFile = path.join(tmpDir, "guard.pid");
@@ -299,7 +323,7 @@ test("runDetachedCommand: 孙进程继承 stdio 管道时不永挂，按主进�
       'const guard = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], { stdio: "inherit" });',
       `fs.writeFileSync(${JSON.stringify(pidFile)}, String(guard.pid));`,
       'guard.unref();',
-      'process.stdout.write("WORKER_DONE_OK\\n");',
+      'fs.writeSync(1, "WORKER_DONE_OK\\n");',
       'process.exit(Number(process.env.TEST_EXIT_CODE || 0));',
     ].join("\n")
   );
@@ -321,10 +345,8 @@ test("runDetachedCommand: 孙进程继承 stdio 管道时不永挂，按主进�
     if (process.platform !== "win32") {
       const guardPid = Number(fs.readFileSync(pidFile, "utf8").trim());
       assert.ok(guardPid > 0);
-      await new Promise((r) => setTimeout(r, 80));
-      let alive = true;
-      try { process.kill(guardPid, 0); } catch { alive = false; }
-      assert.equal(alive, false, "POSIX 下同组残留孙进程应已被 SIGTERM/SIGKILL 清理");
+      const dead = await waitUntilDead(guardPid, 2000);
+      assert.equal(dead, true, "POSIX 下同组残留孙进程应已被 SIGTERM/SIGKILL 清理");
     }
 
     // 非零退出码同样应按真实退出码收口
@@ -350,16 +372,24 @@ test("runDetachedCommand: 孙进程忽略 SIGTERM 时升级 SIGKILL 并拆掉 st
   if (process.platform === "win32") return;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-stubborn-"));
   const pidFile = path.join(tmpDir, "stubborn.pid");
+  const readyFile = path.join(tmpDir, "stubborn.ready");
   const scriptFile = path.join(tmpDir, "parent-stubborn.mjs");
+  const guardScript = `
+    import fs from "node:fs";
+    process.on("SIGTERM", () => {});
+    fs.writeFileSync(${JSON.stringify(readyFile)}, "1");
+    setInterval(() => {}, 10000);
+  `;
   fs.writeFileSync(
     scriptFile,
     [
       'import fs from "node:fs";',
       'import { spawn } from "node:child_process";',
-      'const guard = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => {}); setInterval(() => {}, 10000);"], { stdio: "inherit" });',
+      `const guard = spawn(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(guardScript)}], { stdio: "inherit" });`,
       `fs.writeFileSync(${JSON.stringify(pidFile)}, String(guard.pid));`,
       'guard.unref();',
-      'process.stdout.write("STUBBORN_PARENT_OK\\n");',
+      `const deadline = Date.now() + 5000; while (!fs.existsSync(${JSON.stringify(readyFile)}) && Date.now() < deadline) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); }`,
+      'fs.writeSync(1, "STUBBORN_PARENT_OK\\n");',
       'process.exit(0);',
     ].join("\n")
   );
@@ -371,18 +401,16 @@ test("runDetachedCommand: 孙进程忽略 SIGTERM 时升级 SIGKILL 并拆掉 st
       30,
       tmpDir,
       null,
-      { exitDrainGraceMs: 100, exitCleanupKillMs: 150 }
+      { exitDrainGraceMs: 120, exitCleanupKillMs: 150 }
     );
     const elapsed = Date.now() - t0;
     assert.equal(res.code, 0);
     assert.ok(res.stdout.includes("STUBBORN_PARENT_OK"));
-    assert.ok(elapsed < 3000, `忽略 SIGTERM 的孙进程应升级 SIGKILL 快速收口，实测 ${elapsed}ms`);
+    assert.ok(elapsed < 5000, `忽略 SIGTERM 的孙进程应升级 SIGKILL 快速收口，实测 ${elapsed}ms`);
 
     const guardPid = Number(fs.readFileSync(pidFile, "utf8").trim());
-    await new Promise((r) => setTimeout(r, 80));
-    let alive = true;
-    try { process.kill(guardPid, 0); } catch { alive = false; }
-    assert.equal(alive, false, "忽略 SIGTERM 的同组孙进程应被 SIGKILL 彻底清理");
+    const dead = await waitUntilDead(guardPid, 2000);
+    assert.equal(dead, true, "忽略 SIGTERM 的同组孙进程应被 SIGKILL 彻底清理");
   } finally {
     try {
       const guardPid = Number(fs.readFileSync(pidFile, "utf8").trim());
@@ -395,7 +423,7 @@ test("runDetachedCommand: 孙进程忽略 SIGTERM 时升级 SIGKILL 并拆掉 st
 test("runDetachedCommand: 正常无残留子进程在 close 时零延迟收口，不等待 exitDrainGraceMs", async () => {
   const t0 = Date.now();
   const res = await runDetachedCommand(
-    `"${process.execPath}" -e "process.stdout.write('FAST_OK')"`,
+    `"${process.execPath}" -e "require('node:fs').writeSync(1, 'FAST_OK')"`,
     null,
     30,
     os.tmpdir(),
