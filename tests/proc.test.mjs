@@ -53,11 +53,16 @@ test("buildProcEnv: 跨平台 PATH 拼接与分隔符", () => {
   assert.ok(posixParts.includes("/usr/bin"));
   const posixT3Bin = path.posix.join(os.homedir(), ".t3", "bin");
   const posixCustomT3Bin = path.posix.join("/custom/t3home", "bin");
-  assert.ok(posixParts.includes(posixT3Bin));
+  // 注意：Windows 宿主机跑模拟 darwin 测试时 os.homedir() 含盘符冒号（如 C:\...），不能对 posixT3Bin 用 split(":") 精确匹配。
+  assert.ok(posixEnv.PATH.includes(posixT3Bin));
   assert.ok(posixParts.includes(posixCustomT3Bin));
   assert.ok(
-    posixParts.indexOf("/my/custom/bin") < posixParts.indexOf(posixT3Bin),
+    posixEnv.PATH.indexOf("/my/custom/bin") < posixEnv.PATH.indexOf(posixT3Bin),
     "POSIX 下用户显式 PATH 应优先于 ~/.t3/bin 兜底目录"
+  );
+  assert.ok(
+    posixParts.indexOf("/my/custom/bin") < posixParts.indexOf(posixCustomT3Bin),
+    "POSIX 下用户显式 PATH 应优先于 $T3CODE_HOME/bin 兜底目录"
   );
   assert.equal(posixEnv.PATH.includes(";"), false, "POSIX 下 PATH 绝不应包含分号");
 
