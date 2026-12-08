@@ -4,7 +4,7 @@ import { resetScheduleModalState } from "../components/schedule-modal.js";
 import { bindTaskActionEvents, renderTaskAuthControls, renderTaskReplyForm } from "../components/task-actions.js";
 import { bindWorkflowActionEvents, renderWorkflowActionControls } from "../components/workflow-actions.js";
 import { agentAvatar, uiIcon } from "../icons.js";
-import { renderMarkdown } from "../markdown.js";
+import { renderMarkdown, stripMarkdown } from "../markdown.js";
 import { setState, store } from "../state.js";
 import {
   actorDisplayName,
@@ -13,9 +13,12 @@ import {
   bindAttachmentPreview,
   bindMarkdownCopy,
   buildControllerMap,
+  coordinatorStatusLabel,
+  coordinatorStatusTone,
   copyText,
   escapeHtml,
   formatDateTime,
+  formatDuration,
   formatRelativeTime,
   messageKindLabel,
   renderAttachmentsBar,
@@ -84,6 +87,24 @@ function renderDeliverablesBar(deliverables) {
   return chips ? `<div class="deliverable-bar">${chips}</div>` : "";
 }
 
+function isTrustedCoordRoundTask(t) {
+  return Boolean(
+    t &&
+    (t.source === "coordinator" || t.source === "coordinator_wakeup") &&
+    t.params?.coordinator?.enabled === true &&
+    t.params?.coordinator?._origin === "hub:coordinator:v1"
+  );
+}
+
+function isTrustedCoordSubtask(t) {
+  return Boolean(
+    t &&
+    t.source === "coordinator_subtask" &&
+    t.params?._coord_subtask?.root_task_id &&
+    t.params?._coord_subtask?._origin === "hub:coordinator:v1"
+  );
+}
+
 function findParallelBatches(tasks, wf) {
   const list = Array.isArray(tasks) ? tasks : [];
   if (list.length < 2) return [];
@@ -131,7 +152,11 @@ function findParallelBatches(tasks, wf) {
       const k = `wf:${t.run_id}:${t.step_index}`;
       if (!wfMap.has(k)) wfMap.set(k, []);
       wfMap.get(k).push(t);
-    } else if (!retryTaskIds.has(t.id)) {
+    } else if (
+      !retryTaskIds.has(t.id) &&
+      !isTrustedCoordRoundTask(t) &&
+      !isTrustedCoordSubtask(t)
+    ) {
       adhocPool.push(t);
     }
   }
@@ -330,8 +355,26 @@ function threadUnresolvedFailCount(th) {
 const THREAD_FILTERS = [
   { id: "all", label: "全部", match: () => true },
   { id: "pending", label: "待处理", match: (th) => th.pending_action_count > 0 || th.workflow?.status === "waiting_confirm" },
-  { id: "active", label: "进行中", match: (th) => Boolean(th.states?.working || th.states?.submitted || th.workflow?.status === "running") },
-  { id: "failed", label: "有失败", match: (th) => threadUnresolvedFailCount(th) > 0 || th.workflow?.status === "paused_error" },
+  {
+    id: "active",
+    label: "进行中",
+    match: (th) =>
+      Boolean(
+        th.states?.working ||
+          th.states?.submitted ||
+          th.workflow?.status === "running" ||
+          th.coordinator?.status === "running" ||
+          th.coordinator?.status === "waiting_subtasks"
+      ),
+  },
+  {
+    id: "failed",
+    label: "有失败",
+    match: (th) =>
+      threadUnresolvedFailCount(th) > 0 ||
+      th.workflow?.status === "paused_error" ||
+      th.coordinator?.status === "failed",
+  },
 ];
 
 function agentNameFromMap(agentMap, id) {
@@ -404,6 +447,7 @@ function renderThreadItems(pageThreads, activeContextId, agentMap, agentName, se
         <span class="thread-state-summary">${renderThreadStateSummary(th)}</span>
         <span class="muted">
           ${th.workflow ? `<span class="pill ${workflowStatusTone(th.workflow.status)}">${escapeHtml(th.workflow.playbook_name || "多步协作")} · ${th.workflow.current_step_index + 1}/${th.workflow.total_steps}</span> ` : ""}
+          ${th.coordinator ? `<span class="pill ${coordinatorStatusTone(th.coordinator.status)}">负责人 · ${Number(th.coordinator.current_round || 1)}/${Number(th.coordinator.max_rounds || 8)}轮</span> ` : ""}
           ${th.task_count} 项${th.attachment_count ? ` · 📎 ${th.attachment_count}` : ""}${
             th.pending_action_count ? ` · <span class="thread-pending">${th.pending_action_count} 待处理</span>` : ""
           }
@@ -612,6 +656,207 @@ function visibleTaskCount(contextId) {
   return Number(store.threadTaskVisible?.[contextId]) || THREAD_TASK_STEP;
 }
 
+function renderCoordTreeNode(task, { agentMap, isRound = false, labelPrefix = "" } = {}) {
+  if (!task) return "";
+  const ag = agentMap.get(task.to_agent_id);
+  const agName = ag ? agentDisplayName(ag, task.to_agent_id) : task.to_agent_id;
+  const receiptQuality = evaluateReceiptQualityClient(task);
+  const isEmptyReceipt = task.state === "completed" && receiptQuality === "empty";
+  const isTerminal = TERMINAL_STATES.has(task.state);
+  // 负责人轮次与协作子任务均由负责人状态机统一驱动，不提供单点重试死按钮
+  const canRetry = false;
+  const durMs = task.completed_at && task.created_at
+    ? Math.max(0, Number(task.completed_at) - Number(task.created_at))
+    : task.state === "working" && (task.claimed_at || task.created_at)
+      ? Math.max(0, Date.now() - Number(task.claimed_at || task.created_at))
+      : null;
+  const durLabel = durMs !== null ? (task.completed_at ? formatDuration(durMs) : `已运行 ${formatDuration(durMs)}`) : "";
+
+  const pillHtml = isEmptyReceipt
+    ? `<span class="pill pill-warning recon-empty-badge">⚠ 空回执</span>`
+    : `<span class="pill ${stateTone(task.state)}">${escapeHtml(stateLabel(task.state))}</span>`;
+
+  const delivs = getTaskDeliverables(task);
+  const mergedAtts = [];
+  const seenAttKeys = new Set();
+  for (const att of [...(Array.isArray(task.attachments) ? task.attachments : []), ...(Array.isArray(task.receipt?.attachments) ? task.receipt.attachments : [])]) {
+    if (!att) continue;
+    const k = attachmentUniqueKey(att);
+    if (k && seenAttKeys.has(k)) continue;
+    if (k) seenAttKeys.add(k);
+    mergedAtts.push(att);
+  }
+  const atts = mergedAtts;
+
+  const previewText = task.error_message
+    ? task.error_message
+    : isEmptyReceipt
+      ? "任务已结束，但未提交有效正文、附件或交付物"
+      : stripMarkdown(String(task.receipt?.summary || task.receipt?.text || "")).slice(0, 200);
+
+  return `
+    <div class="${isRound ? "coord-round-head" : "coord-subtask-node"}" data-coord-node="${escapeHtml(task.id)}">
+      <div class="row-between" style="gap:8px;flex-wrap:wrap">
+        <div class="row" style="gap:7px;flex-wrap:wrap;min-width:0">
+          ${labelPrefix ? `<span class="tag-subtle">${escapeHtml(labelPrefix)}</span>` : ""}
+          ${agentAvatar(ag || { id: task.to_agent_id }, { size: "xs" })}
+          <strong style="font-size:12px">${escapeHtml(agName)}</strong>
+          ${pillHtml}
+          ${!isRound && task.title ? `<span class="muted truncate" style="font-size:12px;max-width:260px">${escapeHtml(task.title)}</span>` : ""}
+          ${durLabel ? `<span class="muted" style="font-size:11px">${escapeHtml(durLabel)}</span>` : ""}
+        </div>
+        <div class="row" style="gap:6px;flex-shrink:0">
+          <button type="button" class="btn btn-ghost btn-sm" data-scroll-task="${escapeHtml(task.id)}">定位正文</button>
+          ${!isTerminal ? `<button type="button" class="btn btn-danger btn-sm" data-cancel-task="${escapeHtml(task.id)}">取消</button>` : ""}
+          ${canRetry ? `<button type="button" class="btn btn-secondary btn-sm" data-retry-task="${escapeHtml(task.id)}">${uiIcon("retry", 12)} 重试</button>` : ""}
+        </div>
+      </div>
+      ${previewText ? `<div class="${task.error_message || isEmptyReceipt ? "schedule-snippet is-err" : "muted"}" style="font-size:12px;margin-top:6px;white-space:normal">${escapeHtml(previewText)}</div>` : ""}
+      ${delivs.length ? `<div style="margin-top:6px">${renderDeliverablesBar(delivs)}</div>` : ""}
+      ${atts.length ? `<div style="margin-top:6px">${renderAttachmentsBar(atts)}</div>` : ""}
+      ${
+        task.state === "auth-required"
+          ? `<div style="margin-top:8px">${renderTaskAuthControls(task)}</div>`
+          : task.state === "input-required"
+            ? `<div style="margin-top:8px">${renderTaskReplyForm(task, { filesMap: replyPendingFiles })}</div>`
+            : ""
+      }
+    </div>
+  `;
+}
+
+function renderCoordinatorSection(detail, agentMap) {
+  const coordinators = Array.isArray(detail?.coordinators) ? detail.coordinators : [];
+  const coord = detail?.coordinator || (coordinators.length ? coordinators[coordinators.length - 1] : null);
+  if (!coord) return "";
+
+  const tasks = Array.isArray(detail.tasks) ? detail.tasks : [];
+  const taskById = new Map(tasks.map((t) => [t.id, t]));
+  const leaderAg = agentMap.get(coord.agent_id);
+  const leaderName = leaderAg ? agentDisplayName(leaderAg, coord.agent_id) : coord.agent_id;
+  const isCoordActive = coord.status === "running" || coord.status === "waiting_subtasks";
+  const bannerCls =
+    coord.status === "waiting_subtasks"
+      ? "is-waiting"
+      : coord.status === "failed"
+        ? "is-error"
+        : coord.status === "completed"
+          ? "is-done"
+          : "";
+
+  const finalTask = (coord.final_task_id && taskById.get(coord.final_task_id)) || null;
+  const finalText = coord.status === "completed" ? String(finalTask?.receipt?.text || finalTask?.receipt?.summary || "").trim() : "";
+  const finalDelivs = finalTask ? getTaskDeliverables(finalTask) : [];
+  const finalAtts = Array.isArray(finalTask?.receipt?.attachments) ? finalTask.receipt.attachments : [];
+
+  const rounds = Array.isArray(coord.rounds) ? coord.rounds : [];
+  const olderCoords = coordinators.filter((c) => c && c.root_task_id !== coord.root_task_id);
+
+  return `
+    ${
+      coord.status === "completed" && finalText
+        ? `<div class="wf-final-card coord-final-card">
+            <div class="row-between" style="margin-bottom:8px">
+              <strong style="font-size:14px">${uiIcon("check", 14)} 最终结论</strong>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-coord-final">复制最终结论</button>
+            </div>
+            <div class="md-content" id="coord-final-content">${renderMarkdown(finalText)}</div>
+            ${finalDelivs.length ? `<div style="margin-top:8px">${renderDeliverablesBar(finalDelivs)}</div>` : ""}
+            ${renderAttachmentsBar(finalAtts)}
+          </div>`
+        : ""
+    }
+
+    <div class="coord-banner ${bannerCls}">
+      <div class="row-between" style="flex-wrap:wrap;gap:8px">
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          ${agentAvatar(leaderAg || { id: coord.agent_id }, { size: "sm" })}
+          <strong style="font-size:13px">${escapeHtml(leaderName)}</strong>
+          <span class="pill ${coordinatorStatusTone(coord.status)}">${escapeHtml(coordinatorStatusLabel(coord.status))}</span>
+          <span class="tag-subtle">第 ${Number(coord.current_round || 1)}/${Number(coord.max_rounds || 8)} 轮</span>
+          <span class="tag-subtle">已派子任务 ${Number(coord.total_subtasks || 0)}/${Number(coord.max_subtasks || 12)}</span>
+        </div>
+        ${
+          isCoordActive
+            ? `<button type="button" class="btn btn-sm btn-danger" data-coord-stop="${escapeHtml(detail.context_id)}" data-coord-root="${escapeHtml(coord.root_task_id)}">停止协作</button>`
+            : ""
+        }
+      </div>
+      ${
+        coord.status === "failed" && coord.error_message
+          ? `<div class="error-banner" style="margin-top:10px;font-size:12px">异常中止：${escapeHtml(coord.error_message)}</div>`
+          : coord.status === "stopped" && coord.stop_reason
+            ? `<div class="muted" style="margin-top:8px;font-size:12px">已停止：${escapeHtml(coord.stop_reason)}</div>`
+            : ""
+      }
+
+      <div class="coord-tree">
+        ${rounds
+          .map((r) => {
+            const rTask = taskById.get(r.task_id) || null;
+            const subIds = Array.isArray(r.subtask_ids) ? r.subtask_ids : [];
+            const subsHtml = subIds.length
+              ? `<div class="coord-subtasks">
+                  ${subIds
+                    .map((sid) => {
+                      const subTask = taskById.get(sid);
+                      return subTask ? renderCoordTreeNode(subTask, { agentMap, isRound: false }) : "";
+                    })
+                    .join("")}
+                </div>`
+              : "";
+            const pendingSubCount = subIds.filter((sid) => {
+              const st = taskById.get(sid);
+              return st && !TERMINAL_STATES.has(st.state);
+            }).length;
+            const waitHintHtml =
+              coord.status === "waiting_subtasks" && !r.wakeup_task_id && rTask?.state === "completed" && pendingSubCount > 0
+                ? `<div class="muted" style="font-size:11px;padding-left:14px">⏳ 等待 ${pendingSubCount}/${subIds.length} 个子任务全部终态后，中台将自动唤醒进入第 ${Number(r.round || 1) + 1} 轮</div>`
+                : "";
+            const roundLabel = r.round > 1 ? `第 ${r.round} 轮 · 自动唤醒` : `第 ${r.round} 轮 · 负责人`;
+            return `
+              <div class="coord-round-node">
+                ${rTask ? renderCoordTreeNode(rTask, { agentMap, isRound: true, labelPrefix: roundLabel }) : `<div class="muted" style="font-size:12px">第 ${r.round} 轮 (${escapeHtml(r.task_id)})</div>`}
+                ${subsHtml}
+                ${waitHintHtml}
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+    </div>
+
+    ${
+      olderCoords.length
+        ? `<details class="adv-details" style="margin-bottom:10px" ${olderCoords.some((c) => ["running", "waiting_subtasks"].includes(c.status)) ? "open" : ""}>
+            <summary>查看本记录的更早负责人协作链（${olderCoords.length} 次）</summary>
+            <div class="stack-sm">
+              ${olderCoords
+                .map((c) => {
+                  const olderActive = c.status === "running" || c.status === "waiting_subtasks";
+                  return `<div class="row-between card" style="padding:8px 10px;background:var(--surface)">
+                    <div class="row" style="gap:8px;min-width:0">
+                      <span class="pill ${coordinatorStatusTone(c.status)}">${escapeHtml(coordinatorStatusLabel(c.status))}</span>
+                      <span class="truncate" style="font-size:12px">${escapeHtml(agentNameFromMap(agentMap, c.agent_id))}</span>
+                    </div>
+                    <div class="row" style="gap:8px;flex-shrink:0">
+                      <span class="muted" style="font-size:11px">第 ${c.current_round}/${c.max_rounds} 轮 · ${c.total_subtasks} 子任务</span>
+                      ${
+                        olderActive
+                          ? `<button type="button" class="btn btn-sm btn-danger" data-coord-stop="${escapeHtml(detail.context_id)}" data-coord-root="${escapeHtml(c.root_task_id)}">停止协作</button>`
+                          : ""
+                      }
+                    </div>
+                  </div>`;
+                })
+                .join("")}
+            </div>
+          </details>`
+        : ""
+    }
+  `;
+}
+
 function renderWorkflowBanner(wf, tasks, agentMap, allRuns = [], controllerMap = null) {
   if (!wf) return "";
   const steps = Array.isArray(wf.steps) ? wf.steps : [];
@@ -795,7 +1040,29 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
   const doneCount = detail.tasks.filter((t) => t.state === "completed").length;
   const wf = detail.workflow_run || null;
   const wfActive = wf && ["running", "waiting_confirm", "paused_error"].includes(wf.status);
-  const canDeleteThread = !wfActive && detail.tasks.every((t) => TERMINAL_STATES.has(t.state));
+  const allCoords = Array.isArray(detail.coordinators) && detail.coordinators.length
+    ? detail.coordinators
+    : detail.coordinator
+      ? [detail.coordinator]
+      : [];
+  const coord = detail.coordinator || (allCoords.length ? allCoords[allCoords.length - 1] : null);
+  const activeCoordRootIds = new Set(
+    allCoords
+      .filter((c) => c && ["running", "waiting_subtasks"].includes(c.status))
+      .map((c) => c.root_task_id)
+  );
+  const coordActive = activeCoordRootIds.size > 0;
+  // 记录已在上方「过程树」中渲染交互控件的任务 ID，避免下方卡片重复挂载审批/回复表单与 DOM 冲突
+  const coordTreeTaskIds = new Set();
+  if (coord && Array.isArray(coord.rounds)) {
+    for (const r of coord.rounds) {
+      if (r?.task_id) coordTreeTaskIds.add(r.task_id);
+      for (const sid of r?.subtask_ids || []) {
+        if (sid) coordTreeTaskIds.add(sid);
+      }
+    }
+  }
+  const canDeleteThread = !wfActive && !coordActive && detail.tasks.every((t) => TERMINAL_STATES.has(t.state));
   const canMakeSchedule = total > 0 || Boolean(wf);
 
   return `
@@ -831,6 +1098,8 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
       </div>
     </div>
 
+    ${renderCoordinatorSection(detail, agentMap)}
+
     ${renderWorkflowBanner(wf, detail.tasks, agentMap, detail.workflow_runs || [], controllerMap)}
 
     ${renderParallelReconcileCards(detail, agentMap, enabledAgents, controllerMap)}
@@ -854,7 +1123,18 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
           const isTerminal = TERMINAL_STATES.has(t.state);
           const isFailed = FAILED_STATES.has(t.state);
           const isResolvedFail = isFailed && Boolean(t.resolved_at);
-          const canRetry = isFailed || t.state === "canceled" || isEmptyReceipt;
+          const isCoordRound = isTrustedCoordRoundTask(t);
+          const isCoordSub = isTrustedCoordSubtask(t);
+          const isCoordAny = isCoordRound || isCoordSub;
+          const taskCoordRootId = isCoordRound
+            ? String(t.params.coordinator.root_task_id || t.id)
+            : isCoordSub
+              ? String(t.params._coord_subtask.root_task_id || "")
+              : "";
+          const inCoordTree = coordTreeTaskIds.has(t.id);
+          const canRetry = !isCoordAny && (isFailed || t.state === "canceled" || isEmptyReceipt);
+          const canRelay = t.state === "completed" && enabledAgents.length > 0 && (!isCoordAny || t.id === coord?.final_task_id);
+          const canDeleteTask = isTerminal && !(taskCoordRootId && activeCoordRootIds.has(taskCoordRootId));
           const pillHtml = isResolvedFail
             ? `<span class="pill" title="该失败已处理，不再触发告警">${escapeHtml(stateLabel(t.state))} · 已处理</span>`
             : isEmptyReceipt
@@ -884,13 +1164,13 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
             </div>
             <div class="row" style="gap:6px;flex-shrink:0">
               ${
-                t.state === "completed" && enabledAgents.length
+                canRelay
                   ? `<button type="button" class="btn btn-sm btn-secondary" data-toggle-relay="${escapeHtml(t.id)}">接力给下一位 →</button>`
                   : ""
               }
               ${
                 !isTerminal
-                  ? `<button type="button" class="btn btn-sm btn-danger" data-cancel-task="${escapeHtml(t.id)}">取消任务</button>`
+                  ? (!inCoordTree ? `<button type="button" class="btn btn-sm btn-danger" data-cancel-task="${escapeHtml(t.id)}">取消任务</button>` : "")
                   : `
                     ${
                       canRetry
@@ -902,7 +1182,11 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
                         ? `<button type="button" class="btn btn-sm btn-ghost" data-resolve-task="${escapeHtml(t.id)}">${uiIcon("check", 12)} 已处理</button>`
                         : ""
                     }
-                    <button type="button" class="btn btn-sm btn-ghost btn-icon btn-danger-ghost" data-delete-task="${escapeHtml(t.id)}" title="删除这条记录" aria-label="删除任务">${uiIcon("trash", 13)}</button>
+                    ${
+                      canDeleteTask
+                        ? `<button type="button" class="btn btn-sm btn-ghost btn-icon btn-danger-ghost" data-delete-task="${escapeHtml(t.id)}" title="删除这条记录" aria-label="删除任务">${uiIcon("trash", 13)}</button>`
+                        : ""
+                    }
                   `
               }
             </div>
@@ -960,11 +1244,13 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
           ${openRelayTaskIds.has(t.id) && enabledAgents.length ? renderRelayInlineBox(t, enabledAgents) : ""}
 
           ${
-            t.state === "auth-required"
-              ? `<div style="margin-top:10px">${renderTaskAuthControls(t)}</div>`
-              : t.state === "input-required"
-                ? `<div style="margin-top:10px">${renderTaskReplyForm(t, { filesMap: replyPendingFiles })}</div>`
-                : ""
+            t.state === "auth-required" || t.state === "input-required"
+              ? inCoordTree
+                ? `<div class="muted" style="margin-top:8px;font-size:12px">请在上方「协作过程树」中处理本条任务的${t.state === "auth-required" ? "审批" : "回复"}。</div>`
+                : t.state === "auth-required"
+                  ? `<div style="margin-top:10px">${renderTaskAuthControls(t)}</div>`
+                  : `<div style="margin-top:10px">${renderTaskReplyForm(t, { filesMap: replyPendingFiles })}</div>`
+              : ""
           }
         </div>
       `;
@@ -977,8 +1263,35 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
 export function extractSchedulePrefillFromThread(detail, _playbooks = []) {
   void _playbooks;
   if (!detail) return null;
+  const coord = detail.coordinator || (Array.isArray(detail.coordinators) ? detail.coordinators[detail.coordinators.length - 1] : null);
   const wf = detail.workflow_run || (Array.isArray(detail.workflow_runs) ? detail.workflow_runs[0] : null) || null;
   const baseName = String(detail.title || wf?.title || "").trim();
+
+  if (coord) {
+    const rootTask = (Array.isArray(detail.tasks) ? detail.tasks : []).find((t) => t.id === coord.root_task_id) || detail.tasks?.[0] || null;
+    const rawStr = String(rootTask?.input_text || baseName);
+    const guideOffset = rootTask?.params?.coordinator?.guide_offset;
+    let rawInput = rawStr;
+    if (Number.isInteger(guideOffset) && guideOffset >= 0 && guideOffset <= rawStr.length) {
+      rawInput = rawStr.slice(0, guideOffset).trim();
+    } else {
+      const markerIdx = rawStr.lastIndexOf("\n\n---\n【负责人异步协作指引】");
+      rawInput = (markerIdx >= 0 ? rawStr.slice(0, markerIdx) : rawStr).trim();
+    }
+    const leaderId = coord.agent_id || rootTask?.to_agent_id || "";
+    return {
+      name: baseName,
+      steps: [{ name: "负责人异步协作", agents: leaderId ? [leaderId] : [], instruction: "" }],
+      coordinator: {
+        enabled: true,
+        max_rounds: Number(coord.max_rounds || 8),
+        max_subtasks: Number(coord.max_subtasks || 12),
+        ...(Array.isArray(coord.allowed_agents) && coord.allowed_agents.length ? { allowed_agents: [...coord.allowed_agents] } : {}),
+        ...(Number.isInteger(Number(coord.deadline_sec)) && Number(coord.deadline_sec) >= 60 ? { deadline_sec: Number(coord.deadline_sec) } : {}),
+      },
+      input_text: rawInput || baseName,
+    };
+  }
 
   if (wf && Array.isArray(wf.steps) && wf.steps.length > 0) {
     const rawSteps = wf.steps;
@@ -1058,6 +1371,16 @@ function bindThreadActions(container, refreshFn) {
     if (text) void copyText(text, "已复制最终结论");
   });
 
+  container.querySelector("#btn-copy-coord-final")?.addEventListener("click", () => {
+    const detail = store.selectedThreadDetail;
+    const coord = detail?.coordinator;
+    const finalTask = coord?.final_task_id
+      ? (detail.tasks || []).find((t) => t.id === coord.final_task_id)
+      : null;
+    const text = String(finalTask?.receipt?.text || finalTask?.receipt?.summary || "").trim();
+    if (text) void copyText(text, "已复制最终结论");
+  });
+
   const reloadThreadAndState = async () => {
     if (store.selectedThreadId) {
       const r = await api.getThread(store.selectedThreadId);
@@ -1065,6 +1388,21 @@ function bindThreadActions(container, refreshFn) {
     }
     await refreshFn();
   };
+
+  container.querySelectorAll("[data-coord-stop]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cid = btn.getAttribute("data-coord-stop");
+      const rootId = btn.getAttribute("data-coord-root") || "";
+      if (!cid || !confirm("确认停止负责人异步协作并取消全部在途任务吗？")) return;
+      try {
+        await api.stopCoordinator(cid, { ...(rootId ? { root_task_id: rootId } : {}), reason: "在协作详情页手动停止" });
+        showToast("已停止负责人异步协作");
+        await reloadThreadAndState();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
 
   bindWorkflowActionEvents(container, { prefix: "thread-wf", reloadFn: reloadThreadAndState, cancelSource: "在协作详情页" });
 

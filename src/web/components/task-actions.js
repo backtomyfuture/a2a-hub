@@ -194,7 +194,8 @@ export function bindTaskActionEvents(
   container.querySelectorAll("[data-decide-approve]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.getAttribute("data-decide-approve");
-      const note = container.querySelector(`[data-auth-note="${CSS.escape(id)}"]`)?.value || "";
+      const scope = btn.closest(".stack-sm") || container;
+      const note = scope.querySelector(`[data-auth-note="${CSS.escape(id)}"]`)?.value || "";
       try {
         await api.decideApproval(id, "approve", note);
         showToast("已签名批准执行");
@@ -208,7 +209,8 @@ export function bindTaskActionEvents(
   container.querySelectorAll("[data-decide-deny]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.getAttribute("data-decide-deny");
-      const note = container.querySelector(`[data-auth-note="${CSS.escape(id)}"]`)?.value || denyDefaultNote;
+      const scope = btn.closest(".stack-sm") || container;
+      const note = scope.querySelector(`[data-auth-note="${CSS.escape(id)}"]`)?.value || denyDefaultNote;
       try {
         await api.decideApproval(id, "deny", note);
         showToast(denyDefaultNote === "拒绝执行" ? "已拒绝该任务" : "已拒绝");

@@ -14,6 +14,7 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 - `src/core/task-service.mjs`：唯一权威 A2A 八态状态机引擎（`submitted`, `working`, `input-required`, `auth-required`, `completed`, `failed`, `canceled`, `rejected`），支撑 `to: [...]` 多节点扇出、`context_id` 前情汇集、可重试故障重试、陈旧任务回收（无租约兜底 `STALE_MIN=20` 分钟；接口默认租约 `DEFAULT_TASK_LEASE_SEC=300`；守护进程存活租约 `taskLivenessLeaseSec()` = 120 秒）、通用交付物 `deliverables`、按 `actor_id` 隔离的 Leader 水位增量消费与线程游标分页/全文检索。
 - `src/core/capabilities.mjs`：Agent 结构化模型目录（`model_catalog`）、运行模式（`runtime_modes`）与约束条件（`constraints`）归一化，统一两层模型/思考等级优先级解析（`resolveEffectiveDispatchConfig`：显式/步级指定 > Agent 中台默认 > CLI 自身默认，并自动消除 `agy` 等内嵌思考档位冲突）及派前防错校验（兼容未上报能力目录的老节点）。
 - `src/core/playbooks.mjs` / `src/core/workflow-service.mjs`：4 套开箱即用协作场景模板（`research-synth`、`feature-dev`、`multi-review`、`content-pipeline`）与横纵统一多步协作引擎（支持多节点并行加 `summarize_by` 自动汇总、超 6000 字自动 `.md` 交接附件、`waiting_confirm` 人工确认/退回门控、`paused_error` 恢复，以及事后 `relay` 转交）。
+- `src/core/coordinator-service.mjs`：负责人异步协作内核（由独立常驻 `role=leader` Agent 担任负责人，零新表持久化在 `tasks.params_json`；单事务双触发自动唤醒、活跃轮次自动归属与防绕过强护栏、链级总时限自动回收与统一终态收尾、不可伪造 `guide_offset` 与下游回执围栏、超 6000 字 `.md` 交接附件安全隔离、一键停止熔断 `ah task stop` 与定时闭环聚合）。
 - `src/core/server-secret.mjs`：Hub 统一密钥 `<configDir>/server.secret`（用于 Cookie、CSRF、审批短链 HMAC）与执行端审批放行校验 `isTaskApproved`、`extractLastAuthRequest`。
 - `src/core/approval-links.mjs` / `src/server/approval-page.mjs`：一次性审批链接（HMAC 令牌、限时、单次使用）与 `/approve/<令牌>` 确认页；审批超时等设置解析。
 - `src/core/feishu-ws.mjs` / `src/core/feishu-approval.mjs`：零依赖飞书长连接（pbbp2 帧协议）与飞书应用审批卡片渠道（审批人白名单）。

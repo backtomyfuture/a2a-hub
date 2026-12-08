@@ -1,6 +1,7 @@
 // MCP 工具执行 handler：入口鉴权已由声明式注册表覆盖，这里只做业务逻辑与资源级校验。
 
 import { controlKeysIn } from "../config.mjs";
+import { isCoordinatorRequested } from "../coordinator-service.mjs";
 import { suggestAgentsForPlaybook } from "../playbooks.mjs";
 import { buildDispatchWarnings, buildHubBrief } from "../hub-health.mjs";
 import { DEPRECATED_HUB_TEMPLATE_KEYS, HUB_SCHEDULE_OWNER } from "../schedules.mjs";
@@ -60,6 +61,7 @@ const SCHEDULE_TEMPLATE_KEYS = [
   "summarize_prompt",
   "summarize_model",
   "summarize_thinking_level",
+  "coordinator",
   "model",
   "thinking_level",
   "priority",
@@ -412,8 +414,13 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const fromNode = ctx.agentId;
     touchActorSeen(store, ctx, fromNode);
 
+    const hasCoordinator = isCoordinatorRequested(args.coordinator);
+
     const relayFromTaskId = String(args.relay_from_task_id || "").trim();
     if (relayFromTaskId) {
+      if (hasCoordinator) {
+        throw makeToolError("负责人异步协作不可与 relay_from_task_id 同时使用", "coordinator_incompatible_with_relay", 400);
+      }
       if (!ctx.workflowService) throw makeToolError("WorkflowService 未就绪", "no_workflow_service", 500);
       const resRelay = ctx.workflowService.relayFromTask(relayFromTaskId, {
         fromNode,
@@ -437,6 +444,9 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const uniqTo = [...new Set(rawTo.map((x) => String(x || "").trim()).filter(Boolean))];
     const summarizeBy = String(args.summarize_by || "").trim();
 
+    if (summarizeBy && hasCoordinator) {
+      throw makeToolError("负责人异步协作不可与 summarize_by 同时使用", "coordinator_incompatible_with_summarize", 400);
+    }
     if (summarizeBy && uniqTo.length < 2) {
       throw makeToolError("使用 summarize_by 自动汇总至少需要 2 位执行 Agent", "summarize_requires_multiple_targets", 400);
     }
@@ -467,6 +477,9 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           title: args.title || "",
           inputText: args.input_text ?? args.prompt ?? "",
           contextId: args.context_id || "",
+          parentTaskId: args.parent_task_id || null,
+          coordinator: args.coordinator ?? null,
+          summarizeBy,
           priority: args.priority,
           model: args.model || "",
           thinkingLevel: args.thinking_level ?? "",
@@ -1051,7 +1064,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       args.summarize_by !== undefined ||
       args.summarize_prompt !== undefined ||
       args.summarize_model !== undefined ||
-      args.summarize_thinking_level !== undefined;
+      args.summarize_thinking_level !== undefined ||
+      args.coordinator !== undefined;
 
     let isHubFlow = false;
     let targetAgentId = rawAgentId;

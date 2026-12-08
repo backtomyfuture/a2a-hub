@@ -109,6 +109,7 @@ export const MCP_OUTPUT_SCHEMAS = {
     context_id: { type: "string" },
     tasks: { type: "array", items: taskObject },
     workflow_run: workflowObject,
+    coordinator: { type: "object" },
     warnings: { type: "array" },
     relayed_from: { type: "string" },
     dropped_attachments: { type: "number" },

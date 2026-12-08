@@ -1631,11 +1631,14 @@ export class HubStore {
     const safeLimit = Math.min(Math.max(sqlInt(perScheduleLimit, 45), 1), 200);
     const placeholders = ids.map(() => "?").join(",");
     const taskCols = `id, context_id, run_id, step_index, parent_task_id, from_node, to_agent_id, source, schedule_id, state, title,
+      json_extract(params_json, '$.coordinator') AS coordinator_json,
+      json_extract(params_json, '$._coord_subtask') AS coord_subtask_json,
       CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
       CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN substr(json_extract(receipt_json, '$.text'), 1, 300) ELSE NULL END AS receipt_text_head,
       error_message, created_at, completed_at, resolved_at`;
     const sql = `
       SELECT id, context_id, run_id, step_index, parent_task_id, from_node, to_agent_id, source, schedule_id, state, title,
+             coordinator_json, coord_subtask_json,
              receipt_summary, receipt_text_head, error_message, created_at, completed_at, resolved_at
       FROM (
         SELECT ${taskCols},
@@ -1674,6 +1677,36 @@ export class HubStore {
       WHERE schedule_id = ? AND status IN ('running', 'waiting_confirm')
       LIMIT 1
     `).get(sid) || null;
+  }
+
+  hasActiveScheduleCoordinatorRun(scheduleId, contextId = null) {
+    const sid = String(scheduleId || "").trim();
+    if (!sid) return null;
+    const sql = contextId
+      ? `SELECT id, context_id, json_extract(params_json, '$.coordinator.status') AS status
+         FROM tasks
+         WHERE schedule_id = ? AND context_id = ?
+           AND source = 'coordinator'
+           AND json_extract(params_json, '$.coordinator.enabled') = 1
+           AND json_extract(params_json, '$.coordinator._origin') = 'hub:coordinator:v1'
+           AND json_extract(params_json, '$.coordinator.round') = 1
+           AND json_extract(params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks')
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`
+      : `SELECT id, context_id, json_extract(params_json, '$.coordinator.status') AS status
+         FROM tasks
+         WHERE schedule_id = ?
+           AND source = 'coordinator'
+           AND json_extract(params_json, '$.coordinator.enabled') = 1
+           AND json_extract(params_json, '$.coordinator._origin') = 'hub:coordinator:v1'
+           AND json_extract(params_json, '$.coordinator.round') = 1
+           AND json_extract(params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks')
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`;
+    const row = contextId
+      ? this.db.prepare(sql).get(sid, String(contextId))
+      : this.db.prepare(sql).get(sid);
+    return row ? { id: row.id, status: row.status, context_id: row.context_id } : null;
   }
 
   hasFailedScheduleSiblingTask(scheduleId, contextId) {

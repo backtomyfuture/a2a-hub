@@ -138,6 +138,8 @@ export const api = {
     return apiFetch(`/api/v1/threads/search?${qs.toString()}`);
   },
   deleteThread: (contextId) => apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}`, { method: "DELETE" }),
+  stopCoordinator: (contextId, payload = {}) =>
+    apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}/coordinator/stop`, { method: "POST", body: payload }),
 
   createPlaybook: (payload) => apiFetch("/api/v1/playbooks", { method: "POST", body: payload }),
   updatePlaybook: (id, payload) => apiFetch(`/api/v1/playbooks/${encodeURIComponent(id)}`, { method: "PUT", body: payload }),

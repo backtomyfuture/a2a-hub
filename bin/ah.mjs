@@ -111,8 +111,8 @@ const HELP_COMMANDS = {
   agents: `  ah agents [list | pause <id> | resume <id>]`,
   workers: `  ah workers <list | scan [--probe-models] | add | remove> [...]
       管理本机 workers.json 可执行 Worker 列表（查看、增量扫描新 CLI、新增、移除）`,
-  task: `  ah task <create | relay | list | show | reply | cancel | retry | resolve | delete> [...]
-      创建/接力任务支持 [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>]`,
+  task: `  ah task <create | relay | list | show | reply | cancel | stop | retry | resolve | delete> [...]
+      创建/接力任务支持 [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
   workflow: `  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
       查看协作模板、发起横纵多步协作、确认卡点或打回修改（别名 ah flow）`,
   schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list>`,
@@ -591,15 +591,47 @@ async function main() {
       const targets = toRaw.split(",").map((s) => s.trim()).filter(Boolean);
       const inputText = String(flags.text || flags.prompt || flags.input || flags._.slice(3).join(" ") || "");
       if (!targets.length || !inputText) {
-        throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]");
+        throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]");
       }
       const dispatchOpts = parseDispatchOptions(flags);
+      let coordinator;
+      const hasCoordFlag =
+        Boolean(flags.coordinator) ||
+        flags["max-rounds"] !== undefined ||
+        flags["max-subtasks"] !== undefined ||
+        flags["allowed-agents"] !== undefined;
+      if (hasCoordFlag && flags.coordinator !== false) {
+        coordinator = { enabled: true };
+        if (flags["max-rounds"] !== undefined) {
+          const mr = Number(flags["max-rounds"]);
+          if (!Number.isInteger(mr) || mr < 2 || mr > 20) {
+            throw new Error("--max-rounds 必须是 2 到 20 之间的整数");
+          }
+          coordinator.max_rounds = mr;
+        }
+        if (flags["max-subtasks"] !== undefined) {
+          const ms = Number(flags["max-subtasks"]);
+          if (!Number.isInteger(ms) || ms < 1 || ms > 50) {
+            throw new Error("--max-subtasks 必须是 1 到 50 之间的整数");
+          }
+          coordinator.max_subtasks = ms;
+        }
+        if (flags["allowed-agents"] !== undefined && flags["allowed-agents"] !== true) {
+          coordinator.allowed_agents = String(flags["allowed-agents"])
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        }
+      }
+      const parentTaskId = flags.parent && flags.parent !== true ? String(flags.parent).trim() : "";
       const attachments = await uploadLocalAttachments(client, flags.attach);
       const r = await client.dispatchTask({
         to: targets,
         title: flags.title || "",
         input_text: inputText,
         context_id: flags.context || "",
+        ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
+        ...(coordinator ? { coordinator } : {}),
         model: flags.model && flags.model !== true ? String(flags.model).trim() : "",
         priority: flags.priority ? Number(flags.priority) : 5,
         ...dispatchOpts,
@@ -648,6 +680,24 @@ async function main() {
       if (!id) throw new Error("用法: ah task cancel <task_id>");
       const r = await client.cancelTask(id, flags.reason || "cli cancel");
       console.log(`✓ 已取消任务 ${id} -> ${r.task.state}`);
+      return 0;
+    }
+    if (sub === "stop") {
+      const contextId = String(flags.context || flags._[2] || "").trim();
+      if (!contextId) throw new Error("用法: ah task stop <context_id> [--root <root_task_id>] [--reason <说明>]");
+      const rootTaskId = flags.root && flags.root !== true ? String(flags.root).trim() : "";
+      const reason = flags.reason && flags.reason !== true ? String(flags.reason).trim() : "";
+      const r = await client.stopCoordinator(contextId, { rootTaskId, reason });
+      if (flags.json) {
+        console.log(JSON.stringify(r, null, 2));
+        return 0;
+      }
+      const cnt = Array.isArray(r.canceled_task_ids) ? r.canceled_task_ids.length : 0;
+      console.log(
+        r.already_stopped
+          ? `✓ 协作链 ${r.root_task_id || contextId} 已处于停止状态`
+          : `✓ 已停止负责人协作 ${r.root_task_id || contextId}（取消在途任务 ${cnt} 项）`
+      );
       return 0;
     }
     if (sub === "resolve") {

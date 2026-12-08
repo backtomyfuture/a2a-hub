@@ -9,6 +9,18 @@ import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MA
 import { assertAgentAcceptsDispatch, resolveEffectiveDispatchConfig } from "./capabilities.mjs";
 import { makeHttpError } from "./errors.mjs";
 import {
+  COORDINATOR_ORIGIN,
+  COORDINATOR_ROOT_SOURCE,
+  COORDINATOR_SUBTASK_SOURCE,
+  CoordinatorService,
+  DEFAULT_COORDINATOR_DEADLINE_SEC,
+  isCoordinatorRequested,
+  isCoordinatorSubtask,
+  isCoordinatorTask,
+  stripUntrustedCoordinatorParams,
+  summarizeThreadCoordinators,
+} from "./coordinator-service.mjs";
+import {
   collectTaskDeliverables,
   evaluateReceiptQuality,
   normalizeDeliverables,
@@ -101,10 +113,15 @@ function buildSearchSnippet(text, queryLower, maxLen = 120) {
 }
 
 export class TaskService {
-  constructor(store, { defaultLeaseSec = DEFAULT_TASK_LEASE_SEC, workflowHook = null } = {}) {
+  constructor(store, { defaultLeaseSec = DEFAULT_TASK_LEASE_SEC, workflowHook = null, fileStore = null, broker = null } = {}) {
     this.store = store;
     this.defaultLeaseSec = defaultLeaseSec;
     this.workflowHook = workflowHook;
+    this.coordinatorService = new CoordinatorService(store, this, { fileStore, broker });
+  }
+
+  setCoordinatorDeps({ fileStore = null, broker = null } = {}) {
+    this.coordinatorService.setDeps({ fileStore, broker });
   }
 
   setWorkflowHook(hook) {
@@ -161,6 +178,140 @@ export class TaskService {
     }
 
     return { attachments: normalized, fileIds: [...fileIds] };
+  }
+
+  _isCrossContextFile(fileId, targetContextId, allowFileIds = null) {
+    if (!fileId || !targetContextId) return false;
+    if (allowFileIds instanceof Set && allowFileIds.has(fileId)) return false;
+    if (typeof this.store.listFileLinkedTasks !== "function") return false;
+    const linked = this.store.listFileLinkedTasks(fileId);
+    return linked.some((lt) => lt.context_id && lt.context_id !== targetContextId);
+  }
+
+  // 统一事务内任务落库、消息写入、附件授权、预检审批与事件发射（首轮派单、协作子任务与跨轮唤醒共用唯一路径）。
+  _createTaskRecordInTx({
+    taskId = randomId("tsk"),
+    contextId,
+    parentTaskId = null,
+    runId = null,
+    stepIndex = null,
+    fromNode = "owner",
+    agent,
+    title = "",
+    inputText = "",
+    params = {},
+    attachments = [],
+    fileIds = [],
+    model = "",
+    thinkingLevel = "",
+    priority = 5,
+    source = "direct",
+    scheduleId = null,
+    maxRetries = 0,
+    timeoutSec = 600,
+    coordinatorSubtask = false,
+    now = Date.now(),
+  }) {
+    const requirePreflight = agent.approval_policy === "always" || Boolean(params?.require_approval);
+    const initialState = requirePreflight ? "auth-required" : "submitted";
+    const seq = this.store.nextSeq();
+
+    this.store.db.prepare(`
+      INSERT INTO tasks (
+        id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, input_text,
+        params_json, attachments_json, model, thinking_level, state, priority, source, schedule_id,
+        progress_json, receipt_json, error_message, retry_count, max_retries, timeout_sec,
+        claimed_by, claimed_at, lease_until,
+        created_at, updated_at, completed_at, changed_seq
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, NULL, 0, ?, ?, NULL, NULL, NULL, ?, ?, NULL, ?)
+    `).run(
+      taskId,
+      String(contextId),
+      parentTaskId ? String(parentTaskId) : null,
+      runId ? String(runId) : null,
+      stepIndex !== null && stepIndex !== undefined ? Math.trunc(Number(stepIndex)) : null,
+      String(fromNode),
+      agent.id,
+      String(title || ""),
+      String(inputText || ""),
+      JSON.stringify(params || {}),
+      JSON.stringify(attachments || []),
+      String(model || ""),
+      String(thinkingLevel || ""),
+      initialState,
+      Number(priority || 5),
+      String(source || "direct"),
+      scheduleId ? String(scheduleId) : null,
+      Number(maxRetries ?? 0),
+      Number(timeoutSec || 600),
+      now,
+      now,
+      seq
+    );
+
+    const dispatchMsg = this.store.appendMessage({
+      task_id: taskId,
+      context_id: String(contextId),
+      from_node: String(fromNode),
+      kind: "dispatch",
+      body: String(inputText || "") || String(title || ""),
+      data: {
+        title: String(title || ""),
+        model: String(model || ""),
+        thinking_level: String(thinkingLevel || ""),
+        params: params || {},
+        to_agent_id: agent.id,
+      },
+      attachments: attachments || [],
+      created_at: now,
+    });
+
+    for (const fid of fileIds || []) {
+      this.store.linkFileToTask({
+        fileId: fid,
+        taskId,
+        contextId: String(contextId),
+        createdAt: now,
+      });
+    }
+
+    if (requirePreflight) {
+      const authRequestId = randomId("req");
+      const isPolicyAlways = agent.approval_policy === "always";
+      this.store.appendMessage({
+        task_id: taskId,
+        context_id: String(contextId),
+        from_node: "hub",
+        kind: "auth_request",
+        body: isPolicyAlways
+          ? `Agent「${agent.name}」配置为执行前需机主审批`
+          : `该任务要求执行前需机主审批（require_approval）`,
+        data: {
+          request_id: authRequestId,
+          reason: isPolicyAlways ? "预检审批策略（approval_policy=always）" : "任务显式要求执行前审批（require_approval）",
+          risk_level: "preflight",
+          title: String(title || ""),
+        },
+        created_at: now,
+      });
+    }
+
+    const task = this.store.getTask(taskId);
+    this.store.emitChange({
+      type: requirePreflight ? "task.auth_required" : "task.created",
+      seq,
+      taskId,
+      contextId: String(contextId),
+      fromNode: String(fromNode),
+      agentId: agent.id,
+      deviceId: agent.device_id ?? null,
+      state: initialState,
+      title: String(title || ""),
+      reason: requirePreflight ? "执行前需机主签名确认" : undefined,
+      messageId: dispatchMsg.id,
+      ...(coordinatorSubtask ? { coordinatorSubtask: true } : {}),
+    });
+    return task;
   }
 
   // 构建同 Thread（context_id）的跨任务前序摘要，便于新接入的 Worker 或续接任务拿到完整前情。
@@ -228,6 +379,8 @@ export class TaskService {
     timeoutSec,
     maxRetries = MAX_RETRIES,
     trustedFileIds = null,
+    coordinator = null,
+    summarizeBy = "",
   } = {}) {
     const targetsRaw = Array.isArray(to) ? to : to ? [to] : [];
     const targets = [...new Set(targetsRaw.map((x) => String(x || "").trim()).filter(Boolean))];
@@ -252,7 +405,8 @@ export class TaskService {
       if (cached) return { ...cached, idempotent: true };
     }
 
-    const finalContextId = String(contextId || "").trim() || randomId("ctx");
+    const hasCoordinatorReq = isCoordinatorRequested(coordinator);
+    const reqContextId = String(contextId || "").trim();
     const safePriority = Math.min(Math.max(Number(priority || 5), 1), 10);
     const safeTimeout = clampTimeoutSec(timeoutSec);
     const rawMaxRetries =
@@ -265,11 +419,75 @@ export class TaskService {
     const now = Date.now();
 
     return this.store.transaction(() => {
+      const cleanBaseParams = stripUntrustedCoordinatorParams(params);
+      const rawParentTaskId = parentTaskId ? String(parentTaskId).trim() : "";
+      const rawParentTask = rawParentTaskId ? this.store.getTask(rawParentTaskId) : null;
+
+      // 统一入口归属与防绕过：发件人正处于未终态协作轮次时，中台强制归属或拦阻旁路（同时放行既有静态流的续派）
+      const { parentTask } = this.coordinatorService.resolveActiveRoundAttribution({
+        fromNode,
+        actor,
+        rawParentTaskId,
+        parentTask: rawParentTask,
+        reqContextId,
+        hasCoordinatorReq,
+        isWorkflowDispatch: Boolean(runId) || String(source || "") === "relay",
+        runId,
+      });
+      const effectiveParentTaskId = parentTask ? parentTask.id : (rawParentTaskId || null);
+
+      let coordConfig = null;
+      if (hasCoordinatorReq) {
+        if (targets.length !== 1) {
+          throw makeHttpError("负责人异步协作仅支持指定 1 位负责人 Agent", 400, "coordinator_single_target_only");
+        }
+        const preTarget = this.store.getAgent(targets[0]);
+        if (!preTarget) {
+          throw makeHttpError(`目标 Agent 不存在: ${targets[0]}`, 404, "agent_not_found");
+        }
+        coordConfig = this.coordinatorService.prepareInitialRound({
+          rawCoordinator: coordinator,
+          targets,
+          targetAgent: preTarget,
+          parentTask,
+          summarizeBy,
+        });
+      }
+
+      const subtaskCtx = parentTask && isCoordinatorTask(parentTask)
+        ? this.coordinatorService.validateAndPrepareSubtaskInTx({
+            parentTask,
+            targets,
+            fromNode,
+            actor,
+            contextId: reqContextId,
+            now,
+          })
+        : null;
+
+      const finalContextId = subtaskCtx?.effectiveContextId || reqContextId || randomId("ctx");
+      const effectiveScheduleId = scheduleId ? String(scheduleId) : (subtaskCtx?.effectiveScheduleId || null);
+
       const { attachments: normalizedAttachments, fileIds } = this._resolveAttachments(attachments, {
         actor,
         fromNode,
         trustedFileIds,
       });
+      // 对称跨上下文附件防护：非机主在协作子任务派单时，禁止把其他 context_id 的 Hub 文件挂入当前协作上下文
+      const isOwnerSender = actor ? actor.kind === "owner" : String(fromNode) === "owner";
+      if (subtaskCtx && !isOwnerSender && fileIds.length) {
+        for (const fid of fileIds) {
+          if (this._isCrossContextFile(fid, finalContextId, subtaskCtx.rootInitHubIds)) {
+            throw makeHttpError(`禁止在协作子任务中引用其他上下文的附件: ${fid}`, 403, "file_forbidden");
+          }
+        }
+      }
+      const effectiveSource = coordConfig
+        ? COORDINATOR_ROOT_SOURCE
+        : subtaskCtx
+          ? COORDINATOR_SUBTASK_SOURCE
+          : String(source || "direct");
+
       const created = [];
       for (const targetId of targets) {
         const agent = this.store.getAgent(targetId);
@@ -309,93 +527,80 @@ export class TaskService {
         });
 
         const taskId = randomId("tsk");
-        const requirePreflight = agent.approval_policy === "always" || Boolean(params?.require_approval);
-        const initialState = requirePreflight ? "auth-required" : "submitted";
-        const seq = this.store.nextSeq();
         const taskTitle = String(title || "").trim() || String(inputText || "").trim().slice(0, 80) || `Task -> ${agent.name}`;
         const chosenModel = resolved.effective_model;
         const chosenThinking = resolved.effective_thinking;
 
-        this.store.db.prepare(`
-          INSERT INTO tasks (
-            id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, input_text,
-            params_json, attachments_json, model, thinking_level, state, priority, source, schedule_id,
-            progress_json, receipt_json, error_message, retry_count, max_retries, timeout_sec,
-            claimed_by, claimed_at, lease_until,
-            created_at, updated_at, completed_at, changed_seq
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, NULL, 0, ?, ?, NULL, NULL, NULL, ?, ?, NULL, ?)
-        `).run(
-          taskId,
-          finalContextId,
-          parentTaskId ? String(parentTaskId) : null,
-          runId ? String(runId) : null,
-          stepIndex !== null && stepIndex !== undefined ? Math.trunc(Number(stepIndex)) : null,
-          String(fromNode),
-          agent.id,
-          taskTitle,
-          String(inputText || ""),
-          JSON.stringify(params && typeof params === "object" ? params : {}),
-          JSON.stringify(normalizedAttachments),
-          chosenModel,
-          chosenThinking,
-          initialState,
-          safePriority,
-          String(source || "direct"),
-          scheduleId ? String(scheduleId) : null,
-          safeMaxRetries,
-          safeTimeout,
-          now,
-          now,
-          seq
-        );
-
-        const dispatchMsg = this.store.appendMessage({
-          task_id: taskId,
-          context_id: finalContextId,
-          from_node: String(fromNode),
-          kind: "dispatch",
-          body: String(inputText || taskTitle),
-          data: {
-            title: taskTitle,
-            model: chosenModel,
-            thinking_level: chosenThinking,
-            params: params && typeof params === "object" ? params : {},
-            to_agent_id: agent.id,
-          },
-          attachments: normalizedAttachments,
-          created_at: now,
-        });
-
-        for (const fid of fileIds) {
-          this.store.linkFileToTask({
-            fileId: fid,
+        let finalInputText = String(inputText || "");
+        let finalParams = { ...cleanBaseParams };
+        if (coordConfig) {
+          const deadlineSec = Number(coordConfig.deadline_sec || DEFAULT_COORDINATOR_DEADLINE_SEC);
+          finalParams.coordinator = {
+            _origin: COORDINATOR_ORIGIN,
+            enabled: true,
+            root_task_id: taskId,
+            prev_round_task_id: null,
+            round: 1,
+            max_rounds: coordConfig.max_rounds,
+            max_subtasks: coordConfig.max_subtasks,
+            allowed_agents: coordConfig.allowed_agents,
+            deadline_sec: deadlineSec,
+            deadline_at: now + deadlineSec * 1000,
+            guide_offset: finalInputText.length,
+            wakeup_task_id: null,
+            status: "running",
+            current_round: 1,
+            latest_round_task_id: taskId,
+            total_subtasks: 0,
+            stopped: false,
+            stopped_at: null,
+            stopped_by: null,
+            stop_reason: "",
+            finished_at: null,
+            final_task_id: null,
+            error_message: "",
+          };
+          finalInputText += this.coordinatorService.buildRoundGuidance({
             taskId,
             contextId: finalContextId,
-            createdAt: now,
+            coordinatorAgentId: agent.id,
+            round: 1,
+            maxRounds: coordConfig.max_rounds,
+            totalSubtasks: 0,
+            maxSubtasks: coordConfig.max_subtasks,
+            allowedAgents: coordConfig.allowed_agents,
+            now,
           });
+        } else if (subtaskCtx) {
+          finalParams._coord_subtask = { ...subtaskCtx.subtaskMeta };
         }
 
-        let authRequestId = null;
-        if (requirePreflight) {
-          authRequestId = randomId("req");
-          this.store.appendMessage({
-            task_id: taskId,
-            context_id: finalContextId,
-            from_node: "hub",
-            kind: "auth_request",
-            body: `Agent「${agent.name}」配置为执行前需机主审批`,
-            data: {
-              request_id: authRequestId,
-              reason: "预检审批策略（approval_policy=always）",
-              risk_level: "preflight",
-              title: taskTitle,
-            },
-            created_at: now,
-          });
-        }
+        const task = this._createTaskRecordInTx({
+          taskId,
+          contextId: finalContextId,
+          parentTaskId: effectiveParentTaskId,
+          runId: runId ? String(runId) : null,
+          stepIndex,
+          fromNode: String(fromNode),
+          agent,
+          title: taskTitle,
+          inputText: finalInputText,
+          params: finalParams,
+          attachments: normalizedAttachments,
+          fileIds,
+          model: chosenModel,
+          thinkingLevel: chosenThinking,
+          priority: safePriority,
+          source: effectiveSource,
+          scheduleId: effectiveScheduleId,
+          maxRetries: safeMaxRetries,
+          timeoutSec: safeTimeout,
+          coordinatorSubtask: Boolean(subtaskCtx),
+          now,
+        });
 
-        if (scheduleId && touchScheduleRunAt) {
-          this.store.recordScheduleTaskActivity(agent.id, scheduleId, {
+        if (effectiveScheduleId && touchScheduleRunAt && !coordConfig && !subtaskCtx) {
+          this.store.recordScheduleTaskActivity(agent.id, effectiveScheduleId, {
             taskId,
             touchRunAt: true,
             clearAlert: true,
@@ -404,25 +609,16 @@ export class TaskService {
           });
         }
 
-        const task = this.store.getTask(taskId);
         created.push(task);
-
-        this.store.emitChange({
-          type: requirePreflight ? "task.auth_required" : "task.created",
-          seq,
-          taskId,
-          contextId: finalContextId,
-          fromNode: String(fromNode),
-          agentId: agent.id,
-          deviceId: agent.device_id,
-          state: initialState,
-          title: taskTitle,
-          reason: requirePreflight ? "执行前需机主签名确认" : undefined,
-          messageId: dispatchMsg.id,
-        });
       }
 
-      const result = { context_id: finalContextId, tasks: created };
+      const result = {
+        context_id: finalContextId,
+        tasks: created,
+        ...(coordConfig && created[0]
+          ? { coordinator: summarizeThreadCoordinators(created).coordinator }
+          : {}),
+      };
       if (idempotencyKey) {
         this.store.saveIdempotency(scope, idempotencyKey, result);
       }
@@ -660,6 +856,7 @@ export class TaskService {
         title: task.title,
         prompt: String(prompt),
         messageId: msg.id,
+        ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
       });
       return this.getTaskDetail(task.id, { includeContextHistory: false });
     });
@@ -731,6 +928,7 @@ export class TaskService {
         title: task.title,
         reason: String(reason),
         messageId: msg.id,
+        ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
       });
       return this.getTaskDetail(task.id, { includeContextHistory: false });
     });
@@ -760,10 +958,34 @@ export class TaskService {
       this._assertClaimOwnership(task, { actorId, claimToken });
       const now = Date.now();
       const seq = this.store.nextSeq();
-      const { attachments: normalizedAttachments, fileIds } = this._resolveAttachments(attachments, {
+      const { attachments: rawResolvedAttachments, fileIds: rawResolvedFileIds } = this._resolveAttachments(attachments, {
         actor,
         fromNode: actorId || task.to_agent_id,
       });
+      // 跨上下文下载授权隔离（必须在写入 file_links 之前生效）：
+      // 非机主提交回执时，若附件已关联至其他 context_id 且非本任务输入附件，绝不写入 file_links，防止向 task.from_node 越权授予下载权。
+      const isOwnerCompleter = actor ? actor.kind === "owner" : String(actorId || "") === "owner";
+      const inputHubIdsOnTask = new Set();
+      for (const att of task.attachments || []) {
+        const fid = extractHubFileId(att);
+        if (fid) inputHubIdsOnTask.add(fid);
+      }
+      const blockedCrossCtxIds = new Set();
+      if (!isOwnerCompleter) {
+        for (const fid of rawResolvedFileIds) {
+          if (this._isCrossContextFile(fid, task.context_id, inputHubIdsOnTask)) {
+            blockedCrossCtxIds.add(fid);
+          }
+        }
+      }
+      const fileIds = rawResolvedFileIds.filter((fid) => !blockedCrossCtxIds.has(fid));
+      const normalizedAttachments =
+        blockedCrossCtxIds.size > 0 && isCoordinatorSubtask(task)
+          ? rawResolvedAttachments.filter((att) => {
+              const fid = extractHubFileId(att);
+              return !fid || !blockedCrossCtxIds.has(fid);
+            })
+          : rawResolvedAttachments;
       const existingDeliverables = collectTaskDeliverables(task);
       const mergedDeliverables = existingDeliverables.length || normalizedDeliverables.length
         ? normalizeDeliverables([...existingDeliverables, ...normalizedDeliverables], { strict: false })
@@ -797,8 +1019,8 @@ export class TaskService {
           AND state IN ('failed', 'rejected') AND resolved_at IS NULL
       `).run(now, task.context_id, task.id, Number(task.created_at || 0));
 
-      // 属于协作流的定时任务由 WorkflowService._syncScheduleActivity 统一收口写入状态，避免子任务完成中途抢写
-      if (task.schedule_id && !task.run_id) {
+      // 属于协作流或负责人异步协作的定时任务由各自引擎统一收口写入状态，避免子任务完成中途抢写
+      if (task.schedule_id && !task.run_id && !isCoordinatorTask(task) && !isCoordinatorSubtask(task)) {
         const isRetry = Boolean(task.parent_task_id);
         if (!isRetry || this._scheduleMatchesRetryHead(task.schedule_id, task)) {
           const durationMs = task.created_at ? Math.max(0, now - Number(task.created_at)) : undefined;
@@ -855,9 +1077,11 @@ export class TaskService {
         title: task.title,
         summary: receipt.summary,
         messageId: msg.id,
+        ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
       });
 
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
+      this.coordinatorService.handleTaskTerminalInTx(detail, { now });
       this.store.afterCommit(() => {
         try {
           this.workflowHook?.("task.completed", detail);
@@ -1064,7 +1288,13 @@ export class TaskService {
       const now = Date.now();
       const seq = this.store.nextSeq();
       const errText = String(error || "execution_failed");
-      const canRetry = Boolean(retryable) && Number(task.retry_count) < Number(task.max_retries);
+      // 负责人轮次一旦已派出子任务即产生了不可逆副作用，发生故障或租约过期时禁止自动重入队重跑（避免重复扇出与孤儿任务）
+      const hasDispatchedCoordSubtasks =
+        isCoordinatorTask(task) && this.coordinatorService._listDirectSubtasks(task.id).length > 0;
+      const canRetry =
+        Boolean(retryable) &&
+        !hasDispatchedCoordSubtasks &&
+        Number(task.retry_count) < Number(task.max_retries);
       const ag = this.store.getAgent(task.to_agent_id);
 
       if (canRetry) {
@@ -1107,8 +1337,8 @@ export class TaskService {
         WHERE id = ?
       `).run(errText, now, now, seq, task.id);
 
-      // 属于协作流的定时任务由 WorkflowService._syncScheduleActivity 统一收口写入状态，避免子任务完成中途抢写
-      if (task.schedule_id && !task.run_id) {
+      // 属于协作流或负责人异步协作的定时任务由各自引擎统一收口写入状态，避免子任务完成中途抢写
+      if (task.schedule_id && !task.run_id && !isCoordinatorTask(task) && !isCoordinatorSubtask(task)) {
         const isRetry = Boolean(task.parent_task_id);
         if (!isRetry || this._scheduleMatchesRetryHead(task.schedule_id, task)) {
           this.store.recordScheduleTaskActivity(task.to_agent_id, task.schedule_id, {
@@ -1143,8 +1373,10 @@ export class TaskService {
         title: task.title,
         error: errText,
         messageId: msg.id,
+        ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
       });
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
+      this.coordinatorService.handleTaskTerminalInTx(detail, { now });
       this.store.afterCommit(() => {
         try {
           this.workflowHook?.("task.failed", detail);
@@ -1169,6 +1401,18 @@ export class TaskService {
       const { attachments: normalizedAttachments, fileIds } = this._resolveAttachments(attachments, { actor, fromNode });
       const ag = this.store.getAgent(task.to_agent_id);
       const isOwner = actor ? actor.kind === "owner" : String(fromNode) === "owner";
+      if (!isOwner && fileIds.length) {
+        const inputHubIdsOnTask = new Set();
+        for (const att of task.attachments || []) {
+          const fid = extractHubFileId(att);
+          if (fid) inputHubIdsOnTask.add(fid);
+        }
+        for (const fid of fileIds) {
+          if (this._isCrossContextFile(fid, task.context_id, inputHubIdsOnTask)) {
+            throw makeHttpError(`禁止在回复中引用其他上下文的附件: ${fid}`, 403, "file_forbidden");
+          }
+        }
+      }
       const prevMsgs = this.store.listMessages(task.id);
       const hadAuthRequest = prevMsgs.some((m) => m.kind === "auth_request");
       // 安全边界：任务若已走过机主审批或目标策略为 always，非机主（如 Leader）补答可能注入新指令，
@@ -1232,6 +1476,7 @@ export class TaskService {
           title: task.title,
           reason,
           messageId: authMsg.id,
+          ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
         });
         return this.getTaskDetail(task.id, { includeContextHistory: false });
       }
@@ -1332,10 +1577,12 @@ export class TaskService {
         state: nextState,
         title: task.title,
         messageId: msg.id,
+        ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
       });
 
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
       if (normalized === "rejected") {
+        this.coordinatorService.handleTaskTerminalInTx(detail, { now });
         this.store.afterCommit(() => {
           try {
             this.workflowHook?.("task.rejected", detail);
@@ -1385,6 +1632,7 @@ export class TaskService {
         messageId: msg.id,
       });
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
+      this.coordinatorService.handleTaskTerminalInTx(detail, { now });
       this.store.afterCommit(() => {
         try {
           this.workflowHook?.("task.canceled", detail);
@@ -1408,8 +1656,8 @@ export class TaskService {
       }
       this.store.db.prepare("UPDATE tasks SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL")
         .run(now, task.id);
-      // 属于协作流的定时任务由 WorkflowService._syncScheduleActivity 统一收口写入状态，避免子任务完成中途抢写
-      if (task.schedule_id && !task.run_id) {
+      // 属于协作流或负责人异步协作的定时任务由各自引擎统一收口写入状态，避免子任务完成中途抢写
+      if (task.schedule_id && !task.run_id && !isCoordinatorTask(task) && !isCoordinatorSubtask(task)) {
         this.store.db.prepare(`
           UPDATE schedules
           SET last_outcome = NULL, updated_at = ?
@@ -1487,6 +1735,15 @@ export class TaskService {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
+      if (isCoordinatorTask(task) || isCoordinatorSubtask(task)) {
+        throw makeHttpError(
+          isCoordinatorSubtask(task)
+            ? "该任务属于负责人异步协作子任务，不可单独重试；负责人会在汇总后自动决策是否重派，或可重新发起协作"
+            : "该任务属于负责人异步协作轮次，不可单点重试，请重新发起协作或停止当前协作",
+          409,
+          "obsolete_coordinator_task"
+        );
+      }
       const isEmptyCompleted = task.state === "completed" && evaluateReceiptQuality(task) === "empty";
       if (!RETRYABLE_TERMINAL_STATES.has(task.state) && !isEmptyCompleted) {
         throw makeHttpError(`当前状态 ${task.state} 不可重试（仅失败、已拒绝、已取消或空回执任务可重试）`, 409, "invalid_state");
@@ -1544,7 +1801,7 @@ export class TaskService {
         to: to || task.to_agent_id,
         title: task.title,
         inputText: inputText !== undefined ? String(inputText) : task.input_text,
-        params: task.params && typeof task.params === "object" ? task.params : {},
+        params: stripUntrustedCoordinatorParams(task.params),
         attachments: validAttachments,
         actor,
         model: model !== undefined ? (model === null ? "" : model) : task.model,
@@ -1601,6 +1858,7 @@ export class TaskService {
       if (!TERMINAL_STATES.has(task.state)) {
         throw makeHttpError(`进行中或待处理的任务 (${task.state}) 不可删除，请先取消`, 409, "active_task_forbidden");
       }
+      this.coordinatorService.assertTaskDeletableInTx(task);
       const now = Date.now();
       this.store.db.prepare(`
         UPDATE schedules
@@ -1637,6 +1895,19 @@ export class TaskService {
       );
       if (activeRun) {
         throw makeHttpError("该记录关联的协作流程尚未结束，请先终止或完成后再删除", 409, "active_workflow_forbidden");
+      }
+      const activeCoord = this.store.db.prepare(`
+        SELECT id FROM tasks
+        WHERE context_id = ?
+          AND source = 'coordinator'
+          AND json_extract(params_json, '$.coordinator.enabled') = 1
+          AND json_extract(params_json, '$.coordinator._origin') = ?
+          AND json_extract(params_json, '$.coordinator.round') = 1
+          AND json_extract(params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks')
+        LIMIT 1
+      `).get(cid, COORDINATOR_ORIGIN);
+      if (activeCoord) {
+        throw makeHttpError("该记录关联的负责人异步协作尚未结束，请先停止协作后再删除", 409, "active_coordinator_forbidden");
       }
       const now = Date.now();
       this.store.db.prepare(`
@@ -1701,6 +1972,7 @@ export class TaskService {
         if (err?.statusCode !== 409) throw err;
       }
     }
+    this.coordinatorService.reconcileExpiredCoordinators(now);
     return reclaimed;
   }
 
@@ -2190,13 +2462,55 @@ export class TaskService {
       }
     }
 
+    const coordByCtx = new Map();
+    if (groups.size > 0) {
+      const ctxIds = [...groups.keys()];
+      const placeholders = ctxIds.map(() => "?").join(",");
+      const coordRows = this.store.db.prepare(`
+        SELECT id, context_id, to_agent_id, params_json, created_at
+        FROM tasks
+        WHERE context_id IN (${placeholders})
+          AND source = 'coordinator'
+          AND json_extract(params_json, '$.coordinator.enabled') = 1
+          AND json_extract(params_json, '$.coordinator._origin') = ?
+          AND json_extract(params_json, '$.coordinator.round') = 1
+        ORDER BY
+          CASE WHEN json_extract(params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks') THEN 0 ELSE 1 END ASC,
+          created_at DESC,
+          rowid DESC
+      `).all(...ctxIds, COORDINATOR_ORIGIN);
+      for (const r of coordRows) {
+        if (coordByCtx.has(r.context_id)) continue;
+        try {
+          const p = JSON.parse(r.params_json || "{}");
+          const c = p?.coordinator;
+          if (c?.enabled) {
+            coordByCtx.set(r.context_id, {
+              root_task_id: r.id,
+              agent_id: r.to_agent_id,
+              status: c.status || "running",
+              current_round: Number(c.current_round || 1),
+              max_rounds: Number(c.max_rounds || 8),
+              total_subtasks: Number(c.total_subtasks || 0),
+            });
+          }
+        } catch {}
+      }
+    }
+
     let list = [...groups.values()]
       .map((g) => {
         const attachment_count = g._attKeys.size > 0 ? g._attKeys.size : g._fallbackAttCount;
         delete g._attKeys;
         delete g._fallbackAttCount;
         const workflow = wfByCtx.get(g.context_id) || null;
-        return { ...g, attachment_count, ...(workflow ? { workflow } : {}) };
+        const coordinator = coordByCtx.get(g.context_id) || null;
+        return {
+          ...g,
+          attachment_count,
+          ...(workflow ? { workflow } : {}),
+          ...(coordinator ? { coordinator } : {}),
+        };
       })
       .sort((a, b) => {
         const diff = Number(b.updated_at || 0) - Number(a.updated_at || 0);
@@ -2392,14 +2706,24 @@ export class TaskService {
   }
 
   getThread(contextId) {
-    const tasks = this.store.listTasks({ context_id: contextId, order: "asc", limit: 1000 });
-    if (!tasks.length) return null;
+    // 按 created_at DESC, rowid DESC 取最新 1000 条再反转为严格时间升序：
+    // 常规线程（<=1000 条）与全量升序完全一致，超长滚动线程绝不漏掉最新任务与最新协作链。
+    const latestRows = this.store.db.prepare(
+      "SELECT * FROM tasks WHERE context_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1000"
+    ).all(String(contextId));
+    if (!latestRows.length) return null;
+    const tasks = latestRows.reverse().map(serializeTask);
     const enriched = tasks.map((t) => ({
       ...t,
       receipt_quality: evaluateReceiptQuality(t),
       deliverables: collectTaskDeliverables(t),
       messages: this.store.listMessages(t.id),
     }));
+    const firstRow = tasks.length >= 1000
+      ? this.store.db.prepare(
+          "SELECT title, input_text, from_node FROM tasks WHERE context_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 1"
+        ).get(String(contextId))
+      : null;
     const agents = [...new Set(enriched.map((t) => t.to_agent_id))];
     const updatedAt = enriched.reduce((m, t) => Math.max(m, t.updated_at), 0);
     const workflowRuns = typeof this.store.listWorkflowRunsByContext === "function"
@@ -2408,15 +2732,29 @@ export class TaskService {
     const workflowRun = typeof this.store.getLatestWorkflowRunByContext === "function"
       ? this.store.getLatestWorkflowRunByContext(contextId)
       : (workflowRuns.length ? workflowRuns[workflowRuns.length - 1] : null);
+    // 若线程超过 1000 条，额外按服务端协作标识补齐全部协作任务（避免更早活跃链根任务落出 1000 条窗口）
+    let coordInputTasks = enriched;
+    if (tasks.length >= 1000) {
+      const allCoordTasks = this.coordinatorService.listAllCoordinatorTasksForContext(contextId);
+      if (allCoordTasks.length) {
+        const byId = new Map(enriched.map((t) => [t.id, t]));
+        for (const ct of allCoordTasks) {
+          if (!byId.has(ct.id)) byId.set(ct.id, ct);
+        }
+        coordInputTasks = [...byId.values()].sort((a, b) => Number(a.created_at || 0) - Number(b.created_at || 0));
+      }
+    }
+    const { coordinator, coordinators } = summarizeThreadCoordinators(coordInputTasks);
     return {
       context_id: String(contextId),
-      title: enriched[0].title || enriched[0].input_text.slice(0, 80),
-      from_node: enriched[0].from_node,
+      title: (firstRow?.title || firstRow?.input_text?.slice(0, 80)) || (enriched[0].title || enriched[0].input_text.slice(0, 80)),
+      from_node: firstRow?.from_node || enriched[0].from_node,
       agents,
       updated_at: updatedAt,
       tasks: enriched,
       workflow_run: workflowRun,
       workflow_runs: workflowRuns,
+      ...(coordinators.length ? { coordinator, coordinators } : {}),
     };
   }
 }

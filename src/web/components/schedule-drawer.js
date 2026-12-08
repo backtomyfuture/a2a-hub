@@ -6,6 +6,8 @@ import { setState, store } from "../state.js";
 import {
   agentDisplayName,
   bindBackdropClose,
+  coordinatorStatusLabel,
+  coordinatorStatusTone,
   copyText,
   escapeHtml,
   formatDateTime,
@@ -25,6 +27,7 @@ import {
   EDGE_EVERY_PRESETS,
   renderHubAdvancedDetails,
   renderHubCheckSection,
+  renderHubCoordinatorSection,
   renderHubStepsEditor,
   renderHubSummarizeSection,
   renderHumanTimePicker,
@@ -64,12 +67,17 @@ function resolveDrawerActiveTab(sch) {
   return ["edit", "history", "checkin"].includes(cur) ? cur : "edit";
 }
 
-function findLatestRunId(sch) {
+function findLatestWorkflowRun(sch) {
   const runs = Array.isArray(sch?.recent_runs) ? sch.recent_runs : [];
   for (let i = runs.length - 1; i >= 0; i--) {
-    if (runs[i]?.run_id) return String(runs[i].run_id);
+    if (runs[i]?.run_id) return runs[i];
   }
-  return sch?.last_run?.run_id ? String(sch.last_run.run_id) : null;
+  return sch?.last_run?.run_id ? sch.last_run : null;
+}
+
+function findLatestRunId(sch) {
+  const wf = findLatestWorkflowRun(sch);
+  return wf?.run_id ? String(wf.run_id) : null;
 }
 
 function healthInfo(sch) {
@@ -155,8 +163,83 @@ function renderEffectiveStepTargetsHtml(effStep) {
   `;
 }
 
+function findLatestCoordinatorRun(sch) {
+  const runs = Array.isArray(sch?.recent_runs) ? sch.recent_runs : [];
+  for (let i = runs.length - 1; i >= 0; i--) {
+    if (runs[i]?.source === "coordinator") return runs[i];
+  }
+  return sch?.last_run?.source === "coordinator" ? sch.last_run : null;
+}
+
+function shouldShowCoordinatorRunTab(sch) {
+  const tpl = sch?.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
+  const coordRun = findLatestCoordinatorRun(sch);
+  const wfRun = findLatestWorkflowRun(sch);
+  if (coordRun && (!wfRun || Number(coordRun.created_at || 0) >= Number(wfRun.created_at || 0))) {
+    return true;
+  }
+  if (tpl.coordinator?.enabled && !coordRun) return true;
+  return false;
+}
+
 // 统一渲染「本轮过程」（未跑过时展示步骤预览+试跑按钮，有 run 时叠加各步实时状态、产出与就地操作栏）
 function renderRunTabHtml(sch, wfDetail, agentMap) {
+  const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
+  const coordRun = findLatestCoordinatorRun(sch);
+  if (shouldShowCoordinatorRunTab(sch)) {
+    const c = coordRun?.coordinator || null;
+    const isCoordActive = Boolean(c && ["running", "waiting_subtasks"].includes(c.status));
+    const leaderId = c?.agent_id || tpl.steps?.[0]?.agents?.[0] || "";
+    const leaderAg = leaderId ? agentMap.get(leaderId) : null;
+    const summaryText = coordRun?.error_message || stripMarkdown(coordRun?.summary || "") || tpl.input_text || sch.summary || "";
+    return `
+      <div class="stack-md">
+        ${
+          coordRun && c
+            ? `<div class="card stack-sm" style="padding:12px;background:var(--bg)">
+                <div class="row-between" style="gap:8px;flex-wrap:wrap">
+                  <div class="row" style="gap:8px;flex-wrap:wrap">
+                    <span class="pill ${coordinatorStatusTone(c.status)}">${escapeHtml(coordinatorStatusLabel(c.status))}</span>
+                    <strong style="font-size:13px">${escapeHtml(coordRun.title || sch.name)}</strong>
+                    <span class="tag-subtle">第 ${c.current_round}/${c.max_rounds} 轮 · 已派 ${c.total_subtasks}/${c.max_subtasks} 子任务</span>
+                  </div>
+                  <div class="row" style="gap:6px">
+                    ${
+                      isCoordActive && coordRun.context_id
+                        ? `<button type="button" class="btn btn-danger btn-sm" data-sch-coord-stop="${escapeHtml(coordRun.context_id)}" data-sch-coord-root="${escapeHtml(c.root_task_id || "")}">停止协作</button>`
+                        : ""
+                    }
+                    ${
+                      coordRun.context_id
+                        ? `<button type="button" class="btn btn-secondary btn-sm" data-sch-jump-thread="${escapeHtml(coordRun.context_id)}">查看过程树 →</button>`
+                        : ""
+                    }
+                  </div>
+                </div>
+                <div class="row" style="gap:6px;margin-top:4px">
+                  ${leaderId ? `${agentAvatar(leaderAg || { id: leaderId }, { size: "xs" })}<span class="muted" style="font-size:12px">负责人：${escapeHtml(leaderAg ? agentDisplayName(leaderAg, leaderId) : leaderId)}</span>` : ""}
+                  ${coordRun.duration_ms != null ? `<span class="muted" style="font-size:11px">· 耗时 ${escapeHtml(formatDuration(coordRun.duration_ms))}</span>` : ""}
+                </div>
+                ${summaryText ? `<div class="${coordRun.error_message ? "schedule-snippet is-err" : "muted"}" style="font-size:12px;white-space:normal;margin-top:4px">${escapeHtml(summaryText)}</div>` : ""}
+              </div>`
+            : `<div class="card stack-sm" style="padding:12px;background:var(--bg)">
+                <div class="row-between" style="gap:8px;flex-wrap:wrap">
+                  <div class="row" style="gap:8px">
+                    <span class="chip chip-hub">负责人异步协作</span>
+                    <strong style="font-size:13px">尚未运行过 · 当前配置预览</strong>
+                  </div>
+                  <button type="button" class="btn btn-primary btn-sm" id="sch-run-preview-trigger">${uiIcon("play", 12)} 立即试跑</button>
+                </div>
+                <div class="muted" style="font-size:12px">
+                  负责人：${escapeHtml(leaderAg ? agentDisplayName(leaderAg, leaderId) : (leaderId || "-"))} · 最多 ${Number(tpl.coordinator?.max_rounds || 8)} 轮 · 最多 ${Number(tpl.coordinator?.max_subtasks || 12)} 子任务
+                </div>
+                ${summaryText ? `<div class="muted" style="font-size:12px">${escapeHtml(summaryText)}</div>` : ""}
+              </div>`
+        }
+      </div>
+    `;
+  }
+
   const latestRunId = findLatestRunId(sch);
   if (latestRunId && (!wfDetail || !wfDetail.run)) {
     return `<div class="muted" style="padding:16px">正在加载本轮协作过程...</div>`;
@@ -164,7 +247,6 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
 
   const run = wfDetail?.run || null;
   const tasks = Array.isArray(wfDetail?.tasks) ? wfDetail.tasks : [];
-  const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
   const effSteps = Array.isArray(sch.effective_steps) ? sch.effective_steps : [];
   const hasCanonicalSteps = Array.isArray(tpl.steps) && tpl.steps.length > 0;
   const legacyTo = !hasCanonicalSteps && tpl.to ? (Array.isArray(tpl.to) ? tpl.to : [tpl.to]).map(String).filter(Boolean) : [];
@@ -389,6 +471,22 @@ function bindRunPanelEvents(panelEl, sch, root, refreshFn, syncRunFn) {
     });
   });
 
+  panelEl.querySelectorAll?.("[data-sch-coord-stop]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cid = btn.getAttribute("data-sch-coord-stop");
+      const rootId = btn.getAttribute("data-sch-coord-root") || "";
+      if (!cid || !confirm("确认停止本轮负责人异步协作并取消全部在途任务吗？")) return;
+      try {
+        await api.stopCoordinator(cid, { ...(rootId ? { root_task_id: rootId } : {}), reason: "在定时任务抽屉停止协作" });
+        showToast("已停止本轮负责人协作");
+        await refreshFn();
+        await syncRunFn();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+
   bindWorkflowActionEvents(panelEl, {
     prefix: "sch-wf",
     reloadFn: async () => {
@@ -476,7 +574,7 @@ export function refreshScheduleDrawerStatus(root, refreshFn = () => {}) {
   } else if (activeTab === "run" && sch.driver === "hub") {
     const runPanel = root.querySelector("[data-sch-run-panel]");
     if (!runPanel) return;
-    if (!findLatestRunId(sch)) {
+    if (shouldShowCoordinatorRunTab(sch) || !findLatestRunId(sch)) {
       const agentMap = new Map((store.state?.agents || []).map((a) => [a.id, a]));
       runPanel.innerHTML = renderRunTabHtml(sch, null, agentMap);
       bindRunPanelEvents(runPanel, sch, root, refreshFn, () => loadRunDetailAndUpdate(sch, root, refreshFn));
@@ -520,7 +618,7 @@ export function renderScheduleDrawer(root, refreshFn) {
     }
   }
 
-  const latestRunId = isHub ? findLatestRunId(sch) : null;
+  const latestRunId = isHub && !shouldShowCoordinatorRunTab(sch) ? findLatestRunId(sch) : null;
   const cachedWfDetail = latestRunId ? wfDetailCache.get(latestRunId) || null : null;
 
   const edgeAgent = !isHub ? agentMap.get(sch.agent_id) : null;
@@ -600,6 +698,7 @@ export function renderScheduleDrawer(root, refreshFn) {
                     <div class="field">
                       <span>执行步骤</span>
                       <div data-sch-steps-slot>${renderHubStepsEditor(draft, agents, devices, playbooks)}</div>
+                      <div data-sch-coordinator-slot style="margin-top:10px">${renderHubCoordinatorSection(draft, agents)}</div>
                     </div>
                     ${renderHubSummarizeSection(draft, agents)}
                     ${renderHubAdvancedDetails(draft, { isCreate: false })}

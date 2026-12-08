@@ -416,6 +416,9 @@
           "id"
         ]
       },
+      "coordinator": {
+        "type": "object"
+      },
       "warnings": {
         "type": "array"
       },

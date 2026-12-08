@@ -6,6 +6,13 @@
 import { randomId } from "../store/db.mjs";
 import { assertAgentAcceptsDispatch, resolveEffectiveDispatchConfig, validateAgentModelDispatch } from "./capabilities.mjs";
 import { clampTimeoutSec, controlKeysIn, sanitizeSlug } from "./config.mjs";
+import {
+  isCoordinatorRequested,
+  isEligibleCoordinatorAgent,
+  isTrustedCoordinatorRoundRow,
+  isTrustedCoordinatorSubtaskRow,
+  normalizeCoordinatorConfig,
+} from "./coordinator-service.mjs";
 import { makeHttpError } from "./errors.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
@@ -88,6 +95,7 @@ const TOP_TEMPLATE_KEYS = new Set([
   "summarize_prompt",
   "summarize_model",
   "summarize_thinking_level",
+  "coordinator",
   "input_text",
   "goal_text",
   "title",
@@ -369,16 +377,44 @@ export class ScheduleService {
     };
   }
 
+  _findActiveHubRun(scheduleId, contextId = null) {
+    const wf =
+      typeof this.store.hasActiveScheduleWorkflowRun === "function"
+        ? this.store.hasActiveScheduleWorkflowRun(scheduleId, contextId)
+        : null;
+    if (wf) return { ...wf, kind: "workflow" };
+    const coord =
+      typeof this.store.hasActiveScheduleCoordinatorRun === "function"
+        ? this.store.hasActiveScheduleCoordinatorRun(scheduleId, contextId)
+        : null;
+    if (coord) return { ...coord, kind: "coordinator" };
+    return null;
+  }
+
   _aggregateHubRounds(sch, rawTasks, wfRuns, agentsMap, now) {
-    const tasksByRunId = new Map();
-    for (const t of rawTasks || []) {
-      if (!t.run_id) continue;
-      let arr = tasksByRunId.get(t.run_id);
-      if (!arr) {
-        arr = [];
-        tasksByRunId.set(t.run_id, arr);
+    const parseJsonSafe = (raw) => {
+      if (!raw) return null;
+      if (typeof raw === "object") return raw;
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return null;
       }
-      arr.push(t);
+    };
+
+    const tasksByRunId = new Map();
+    const nonWfTasks = [];
+    for (const t of rawTasks || []) {
+      if (t.run_id) {
+        let arr = tasksByRunId.get(t.run_id);
+        if (!arr) {
+          arr = [];
+          tasksByRunId.set(t.run_id, arr);
+        }
+        arr.push(t);
+      } else {
+        nonWfTasks.push(t);
+      }
     }
 
     const rounds = [];
@@ -459,6 +495,109 @@ export class ScheduleService {
       });
     }
 
+    // 聚合无 run_id 的负责人异步协作链（严格校验服务端 source + _origin，免疫升级前旧业务同名 params）
+    const coordRoots = [];
+    for (const t of nonWfTasks) {
+      const c = parseJsonSafe(t.coordinator_json);
+      if (isTrustedCoordinatorRoundRow(t, c) && Number(c.round || 1) === 1) {
+        coordRoots.push({ task: t, coord: c });
+      }
+    }
+    for (const { task: rootTask, coord: rootCoord } of coordRoots) {
+      const chainTasks = nonWfTasks
+        .filter((t) => {
+          if (t.id === rootTask.id) return true;
+          const c = parseJsonSafe(t.coordinator_json);
+          if (isTrustedCoordinatorRoundRow(t, c) && c.root_task_id === rootTask.id) return true;
+          const sub = parseJsonSafe(t.coord_subtask_json);
+          if (isTrustedCoordinatorSubtaskRow(t, sub) && sub.root_task_id === rootTask.id) return true;
+          return false;
+        })
+        .sort((a, b) => Number(a.created_at || 0) - Number(b.created_at || 0));
+
+      const roundTasks = chainTasks.filter((t) => isTrustedCoordinatorRoundRow(t, parseJsonSafe(t.coordinator_json)));
+      const subtasks = chainTasks.filter((t) => isTrustedCoordinatorSubtaskRow(t, parseJsonSafe(t.coord_subtask_json)));
+      const latestRoundTask = roundTasks[roundTasks.length - 1] || rootTask;
+      const createdAt = Number(rootTask.created_at || 0);
+      const coordStatus = String(rootCoord.status || "running");
+      const currentRound = Number(rootCoord.current_round || roundTasks.length || 1);
+      const maxRounds = Number(rootCoord.max_rounds || 8);
+      const totalSubtasks = Math.max(Number(rootCoord.total_subtasks || 0), subtasks.length);
+
+      const failTasks = chainTasks.filter((t) => TERMINAL_FAIL_STATES.has(t.state));
+      const unresolvedFail = failTasks.find((t) => !t.resolved_at);
+      const resolveFailAt = () =>
+        failTasks.length > 0
+          ? (!unresolvedFail ? (failTasks[0].resolved_at || now) : null)
+          : (sch.last_outcome !== "failed" && Number(sch.updated_at || 0) >= Number(rootCoord.finished_at || rootTask.completed_at || 0)
+              ? Number(sch.updated_at)
+              : null);
+
+      const blockedTask =
+        chainTasks.find((t) => t.state === "auth-required") ||
+        chainTasks.find((t) => t.state === "input-required") ||
+        null;
+
+      let state = "working";
+      let completedAt = null;
+      let resolvedAt = null;
+      let errorMessage = "";
+      let summary = "";
+
+      if (coordStatus === "completed") {
+        state = "completed";
+        const finalTask = chainTasks.find((t) => t.id === rootCoord.final_task_id) || latestRoundTask;
+        completedAt = rootCoord.finished_at ?? finalTask?.completed_at ?? null;
+        summary = String(finalTask?.receipt_summary || finalTask?.receipt_text_head || "").slice(0, 300);
+      } else if (coordStatus === "stopped") {
+        state = "canceled";
+        completedAt = rootCoord.finished_at ?? rootCoord.stopped_at ?? latestRoundTask?.completed_at ?? null;
+        errorMessage = rootCoord.stop_reason || "负责人协作已停止";
+        resolvedAt = resolveFailAt();
+      } else if (coordStatus === "failed") {
+        state = "failed";
+        completedAt = rootCoord.finished_at ?? latestRoundTask?.completed_at ?? null;
+        errorMessage = rootCoord.error_message || failTasks[0]?.error_message || "负责人协作失败";
+        resolvedAt = resolveFailAt();
+      } else {
+        state = blockedTask ? blockedTask.state : "working";
+        summary = `第 ${currentRound}/${maxRounds} 轮 · 已派 ${totalSubtasks} 项子任务`;
+      }
+
+      const endAt = completedAt || (ACTIVE_STATES.has(state) ? now : null);
+      rounds.push({
+        id: rootTask.id,
+        context_id: rootTask.context_id,
+        run_id: null,
+        state,
+        source: "coordinator",
+        title: rootTask.title || sch.name,
+        summary,
+        error_message: errorMessage,
+        created_at: createdAt,
+        completed_at: completedAt,
+        resolved_at: resolvedAt,
+        duration_ms: endAt && createdAt ? Math.max(0, Number(endAt) - createdAt) : null,
+        coordinator: {
+          root_task_id: rootTask.id,
+          agent_id: rootTask.to_agent_id,
+          status: coordStatus,
+          current_round: currentRound,
+          max_rounds: maxRounds,
+          total_subtasks: totalSubtasks,
+          max_subtasks: Number(rootCoord.max_subtasks || 12),
+        },
+        targets_summary: chainTasks.map((t) => ({
+          task_id: t.id,
+          agent_id: t.to_agent_id,
+          agent_name: agentsMap.get(t.to_agent_id)?.name || t.to_agent_id,
+          state: t.state,
+          step_index: null,
+          error_message: t.error_message || "",
+        })),
+      });
+    }
+
     return rounds.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
   }
 
@@ -522,7 +661,7 @@ export class ScheduleService {
     const hubScheduleIds = matched.filter(({ sch }) => sch.driver === "hub").map(({ sch }) => sch.id);
     const hubTaskRows =
       hubScheduleIds.length && typeof this.store.listRecentTasksByScheduleIds === "function"
-        ? this.store.listRecentTasksByScheduleIds(hubScheduleIds, 45)
+        ? this.store.listRecentTasksByScheduleIds(hubScheduleIds, 120)
         : [];
     const hubWfRows =
       hubScheduleIds.length && typeof this.store.listRecentScheduleWorkflowRuns === "function"
@@ -675,7 +814,8 @@ export class ScheduleService {
       const activeTaskState = latestTaskRun && ACTIVE_STATES.has(latestTaskRun.state) ? latestTaskRun.state : null;
       const isCurrentlyActive = Boolean(
         activeTaskState ||
-        (latestTaskRun?.workflow_status && ["running", "waiting_confirm"].includes(latestTaskRun.workflow_status))
+        (latestTaskRun?.workflow_status && ["running", "waiting_confirm"].includes(latestTaskRun.workflow_status)) ||
+        (latestTaskRun?.coordinator && ["running", "waiting_subtasks"].includes(latestTaskRun.coordinator.status))
       );
 
       const hubFailedCurrentTick = Boolean(
@@ -895,6 +1035,9 @@ export class ScheduleService {
   }
 
   _validateScheduleSecurity(body, existing, actor, agentId = null) {
+    this.taskService?.coordinatorService?.assertAgentNotBoundByCoordinator(actor, {
+      actionLabel: "创建或修改定时任务",
+    });
     const isOwner = this._isOwner(actor);
     const isLeader = this._isLeader(actor);
     const targetDriver =
@@ -1102,6 +1245,33 @@ export class ScheduleService {
       checkStepModels([summarizeBy], summarizeModel, `第 ${canonicalSteps.length + 1} 步（收尾汇总）`);
     }
 
+    let normalizedCoordinator = null;
+    if (isCoordinatorRequested(tpl.coordinator)) {
+      if (canonicalSteps.length !== 1 || canonicalSteps[0].agents.length !== 1) {
+        throw makeHttpError(
+          "启用负责人异步协作的定时任务必须配置为 1 个步骤且仅选择 1 位负责人 Agent",
+          400,
+          "coordinator_single_target_only"
+        );
+      }
+      if (summarizeBy) {
+        throw makeHttpError("负责人异步协作定时不可同时配置 summarize_by", 400, "coordinator_incompatible_with_summarize");
+      }
+      const targetId = canonicalSteps[0].agents[0];
+      const targetAgent = this.store.getAgent(targetId);
+      if (!isEligibleCoordinatorAgent(targetAgent)) {
+        throw makeHttpError(
+          `负责人异步协作仅允许独立常驻 role=leader Agent（${targetAgent?.name || targetId} 不符合资格）`,
+          400,
+          "coordinator_requires_standalone_leader"
+        );
+      }
+      normalizedCoordinator = normalizeCoordinatorConfig(tpl.coordinator, {
+        store: this.store,
+        targetAgentId: targetId,
+      });
+    }
+
     const rawTitle = assertOptionalString(tpl.title, "title");
     const rawInput = tpl.input_text !== undefined && tpl.input_text !== null
       ? assertOptionalString(tpl.input_text, "input_text")
@@ -1111,6 +1281,15 @@ export class ScheduleService {
         ? normalizeHttpCheckConfig(tpl.check, safeParams || {})
         : null;
 
+    // 外部数据源（如公开 GitHub Issue）属于不可信输入：与负责人异步协作联用时，必须显式限定白名单 Agent 防止注入越权扩散
+    if (normalizedCheck && normalizedCoordinator && (!Array.isArray(normalizedCoordinator.allowed_agents) || normalizedCoordinator.allowed_agents.length === 0)) {
+      throw makeHttpError(
+        "同时开启「执行前检查数据源」与「负责人异步协作」时，为防止外部不可信内容越权调度，请至少指定 1 位允许调用的白名单 Agent (coordinator.allowed_agents)",
+        400,
+        "coordinator_check_requires_allowed_agents"
+      );
+    }
+
     return {
       ...(normalizedCheck ? { check: normalizedCheck } : {}),
       steps: canonicalSteps,
@@ -1118,6 +1297,7 @@ export class ScheduleService {
       ...(summarizeBy && summarizePrompt ? { summarize_prompt: summarizePrompt } : {}),
       ...(summarizeBy && summarizeModel ? { summarize_model: summarizeModel } : {}),
       ...(summarizeBy && summarizeThinking ? { summarize_thinking_level: summarizeThinking } : {}),
+      ...(normalizedCoordinator ? { coordinator: normalizedCoordinator } : {}),
       ...(rawTitle ? { title: rawTitle } : {}),
       ...(rawInput ? { input_text: rawInput } : {}),
       ...(tpl.priority !== undefined && tpl.priority !== null && tpl.priority !== ""
@@ -1547,6 +1727,9 @@ export class ScheduleService {
 
   triggerHubSchedule(scheduleId, opts = {}) {
     this._assertHubActor(opts.actor);
+    this.taskService?.coordinatorService?.assertAgentNotBoundByCoordinator(opts.actor, {
+      actionLabel: "手动触发定时任务",
+    });
     const existing = this._findHubSchedule(scheduleId);
     if (!existing) {
       if (this._findEdgeSchedule(scheduleId)) throw this._edgeSelfManagedError();
@@ -1555,9 +1738,12 @@ export class ScheduleService {
     return this.triggerNow(existing.agent_id, existing.id, opts);
   }
 
-  // 异步触发中台定时（供 REST/MCP 手动「立即运行」使用）：共用 _inFlightChecks 互斥，先检活跃流再执行前置 HTTP 检查。
+  // 异步触发中台定时（供 REST/MCP 手动「立即运行」使用）：共用 _inFlightChecks 互斥，先检绑定与活跃流再执行前置 HTTP 检查。
   async triggerHubScheduleAsync(scheduleId, opts = {}) {
     this._assertHubActor(opts.actor);
+    this.taskService?.coordinatorService?.assertAgentNotBoundByCoordinator(opts.actor, {
+      actionLabel: "手动触发定时任务",
+    });
     const existing = this._findHubSchedule(scheduleId);
     if (!existing) {
       if (this._findEdgeSchedule(scheduleId)) throw this._edgeSelfManagedError();
@@ -1567,10 +1753,7 @@ export class ScheduleService {
     if (!tpl.check) {
       return this.triggerNow(existing.agent_id, existing.id, opts);
     }
-    const activeRun =
-      typeof this.store.hasActiveScheduleWorkflowRun === "function"
-        ? this.store.hasActiveScheduleWorkflowRun(existing.id)
-        : null;
+    const activeRun = this._findActiveHubRun(existing.id);
     if (activeRun) {
       throw makeHttpError(
         `上轮协作流程 (${activeRun.id}) 仍在进行中，请等待完成或先终止后再触发`,
@@ -1624,7 +1807,7 @@ export class ScheduleService {
       }
       const latestTpl = latest.task_template && typeof latest.task_template === "object" ? latest.task_template : {};
       const baseInput = String(opts.inputText || latestTpl.input_text || latest.summary || "").trim();
-      const combinedInput = [baseInput, `${HTTP_CHECK_INJECT_HEADER}\n${checkRes.injected_text}`].filter(Boolean).join("\n\n");
+      const combinedInput = [baseInput, `${HTTP_CHECK_INJECT_HEADER}\n<external-check-data>\n${checkRes.injected_text}\n</external-check-data>`].filter(Boolean).join("\n\n");
       const baseTitle = String(opts.title || latestTpl.title || "").trim() || `[定时调度] ${latest.name}`;
       const enrichedTitle = checkRes.picked_title ? `${baseTitle} · ${checkRes.picked_title}`.slice(0, 140) : baseTitle;
       return this.triggerNow(latest.agent_id, latest.id, {
@@ -1675,6 +1858,11 @@ export class ScheduleService {
     now = Date.now(),
   } = {}) {
     return this.store.transaction(() => {
+      if (actor) {
+        this.taskService?.coordinatorService?.assertAgentNotBoundByCoordinator(actor, {
+          actionLabel: "触发定时任务",
+        });
+      }
       const sch = this.store.getSchedule(agentId, scheduleId);
       if (!sch) throw makeHttpError(`定时条目不存在: ${scheduleId}`, 404, "not_found");
       if (sch.driver === "edge" && !sch.triggerable) {
@@ -1697,7 +1885,8 @@ export class ScheduleService {
       let res;
 
       if (sch.driver === "hub") {
-        if (!this.workflowService) {
+        const isCoordinatorMode = Boolean(tpl.coordinator?.enabled);
+        if (!isCoordinatorMode && !this.workflowService) {
           throw makeHttpError("WorkflowService 未就绪，无法触发中台定时协作流", 500, "no_workflow_service");
         }
         if (idempotencyKey) {
@@ -1718,10 +1907,7 @@ export class ScheduleService {
             return { schedule: this._presentSchedule(updatedDup), noop: true, reason: "duplicate", tasks: [] };
           }
         }
-        const activeRun =
-          typeof this.store.hasActiveScheduleWorkflowRun === "function"
-            ? this.store.hasActiveScheduleWorkflowRun(sch.id)
-            : null;
+        const activeRun = this._findActiveHubRun(sch.id);
         if (activeRun) {
           throw makeHttpError(
             `上轮协作流程 (${activeRun.id}) 仍在进行中，请等待完成或先终止后再触发`,
@@ -1742,19 +1928,55 @@ export class ScheduleService {
         if (!steps.length) {
           throw makeHttpError("请先为该中台定时任务配置至少 1 个执行步骤", 400, "missing_target");
         }
-        res = this.workflowService.startRun({
-          fromNode,
-          title: taskTitle,
-          goalText: promptText,
-          steps,
-          contextId: finalContextId,
-          scheduleId: sch.id,
-          skipConfirm: false,
-          priority: tpl.priority ?? 5,
-          timeoutSec: tpl.timeout_sec,
-          maxRetries: tpl.max_retries,
-          actor,
-        });
+        if (isCoordinatorMode) {
+          const coordTarget = steps[0]?.agents?.[0] || "";
+          if (!coordTarget) {
+            throw makeHttpError("请先为负责人异步协作定时配置 1 位负责人 Agent", 400, "missing_target");
+          }
+          const rawParams = tpl.params && typeof tpl.params === "object" && !Array.isArray(tpl.params) ? tpl.params : {};
+          const secretKeys = tpl.check ? extractSecretParamKeys(tpl.check) : new Set();
+          const safeParams = {};
+          for (const [pk, pv] of Object.entries(rawParams)) {
+            if (pk === "_seen_ids" || secretKeys.has(pk)) continue;
+            safeParams[pk] = pv;
+          }
+          const stepInstr = String(steps[0]?.instruction || "").trim();
+          const finalGoalText = stepInstr && stepInstr !== promptText ? `${promptText}\n\n${stepInstr}` : promptText;
+          const stepModel = String(steps[0]?.model || "").trim();
+          const stepThinking = normalizeThinkingLevel(steps[0]?.thinking_level ?? "", { strict: true });
+          res = this.taskService.dispatchTasks({
+            fromNode,
+            to: [coordTarget],
+            title: taskTitle,
+            inputText: finalGoalText,
+            params: safeParams,
+            model: stepModel,
+            thinkingLevel: stepThinking,
+            priority: tpl.priority ?? 5,
+            timeoutSec: tpl.timeout_sec,
+            maxRetries: tpl.max_retries,
+            contextId: finalContextId,
+            source,
+            scheduleId: sch.id,
+            touchScheduleRunAt: false,
+            coordinator: tpl.coordinator,
+            actor,
+          });
+        } else {
+          res = this.workflowService.startRun({
+            fromNode,
+            title: taskTitle,
+            goalText: promptText,
+            steps,
+            contextId: finalContextId,
+            scheduleId: sch.id,
+            skipConfirm: false,
+            priority: tpl.priority ?? 5,
+            timeoutSec: tpl.timeout_sec,
+            maxRetries: tpl.max_retries,
+            actor,
+          });
+        }
       } else {
         // 外部自管定时（driver=edge & triggerable=true）的反向手动触发直接派单给对应 Agent
         const targets = [String(agentId || "").trim()].filter(Boolean);
@@ -1825,6 +2047,7 @@ export class ScheduleService {
         tasks: res.tasks,
         task: primaryTask,
         ...(res.workflow_run ? { workflow_run: res.workflow_run } : {}),
+        ...(res.coordinator ? { coordinator: res.coordinator } : {}),
       };
       if (sch.driver === "hub" && idempotencyKey) {
         this.store.saveIdempotency(idemScope, idempotencyKey, out);
@@ -2167,11 +2390,8 @@ export class ScheduleService {
             continue;
           }
 
-          // 中台定时固定防重入（仅检查 running / waiting_confirm；保留 P1-5 契约：paused_error 不阻塞新一轮准点触发）
-          const activeRun =
-            typeof this.store.hasActiveScheduleWorkflowRun === "function"
-              ? this.store.hasActiveScheduleWorkflowRun(sch.id)
-              : null;
+          // 中台定时固定防重入（检查 running / waiting_confirm 或活跃负责人协作链；paused_error 不阻塞新一轮准点触发）
+          const activeRun = this._findActiveHubRun(sch.id);
           if (activeRun) {
             const nextTicks = [
               ...recentTicks,
@@ -2386,10 +2606,7 @@ export class ScheduleService {
           continue;
         }
 
-        const activeRun =
-          typeof this.store.hasActiveScheduleWorkflowRun === "function"
-            ? this.store.hasActiveScheduleWorkflowRun(sch.id)
-            : null;
+        const activeRun = this._findActiveHubRun(sch.id);
         if (activeRun) {
           const nextTicks = [
             ...recentTicks,
@@ -2517,10 +2734,7 @@ export class ScheduleService {
             continue;
           }
 
-          const concurrentActive =
-            typeof this.store.hasActiveScheduleWorkflowRun === "function"
-              ? this.store.hasActiveScheduleWorkflowRun(fresh.id)
-              : null;
+          const concurrentActive = this._findActiveHubRun(fresh.id);
           if (concurrentActive) {
             const nextTicks = [
               ...freshTicks,
@@ -2577,7 +2791,7 @@ export class ScheduleService {
 
           const freshTpl = fresh.task_template && typeof fresh.task_template === "object" ? fresh.task_template : {};
           const baseInput = String(freshTpl.input_text || fresh.summary || "").trim();
-          const combinedInput = [baseInput, `${HTTP_CHECK_INJECT_HEADER}\n${checkRes.injected_text}`].filter(Boolean).join("\n\n");
+          const combinedInput = [baseInput, `${HTTP_CHECK_INJECT_HEADER}\n<external-check-data>\n${checkRes.injected_text}\n</external-check-data>`].filter(Boolean).join("\n\n");
           const baseTitle = String(freshTpl.title || "").trim() || `[定时调度] ${fresh.name}`;
           const enrichedTitle = checkRes.picked_title ? `${baseTitle} · ${checkRes.picked_title}`.slice(0, 140) : baseTitle;
           const winKey = `hub_cron:${fresh.agent_id}:${fresh.id}:${formatScheduleWindowKey(dueAt, fresh.timezone || this._defaultTimezone())}`;
@@ -2652,7 +2866,7 @@ export class ScheduleService {
       const lastTask = sch.driver === "edge" && sch.last_task_id ? this.store.getTask(sch.last_task_id) : null;
       const isCurrentlyActive = Boolean(
         sch.driver === "hub"
-          ? typeof this.store.hasActiveScheduleWorkflowRun === "function" && this.store.hasActiveScheduleWorkflowRun(sch.id)
+          ? this._findActiveHubRun(sch.id)
           : lastTask && ACTIVE_STATES.has(lastTask.state)
       );
 
@@ -2759,6 +2973,9 @@ export class ScheduleService {
 
   deleteForAgent(agentId, scheduleId, { actor = null } = {}) {
     return this.store.transaction(() => {
+      this.taskService?.coordinatorService?.assertAgentNotBoundByCoordinator(actor, {
+        actionLabel: "删除定时任务",
+      });
       const existing = this.store.getSchedule(agentId, scheduleId);
       if (!existing) return false;
       const isOwner = this._isOwner(actor);

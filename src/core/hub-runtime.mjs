@@ -86,6 +86,7 @@ export async function startHubRuntime({
   };
 
   const taskService = new TaskService(store);
+  taskService.setCoordinatorDeps({ fileStore, broker });
   const workflowService = new WorkflowService(store, taskService, { fileStore });
   taskService.setWorkflowHook((ev, payload) => workflowService.handleTaskHook(ev, payload));
   try {

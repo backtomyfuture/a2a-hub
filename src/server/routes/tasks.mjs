@@ -1,6 +1,7 @@
 // 任务派单、认领、状态迁移、审批、线程只读与终态接力。
 
 import { controlKeysIn } from "../../core/config.mjs";
+import { isCoordinatorRequested, RESERVED_INTERNAL_TASK_SOURCES } from "../../core/coordinator-service.mjs";
 import { buildDispatchWarnings } from "../../core/hub-health.mjs";
 import { presentThreadForReader } from "../../core/task-present.mjs";
 import {
@@ -82,6 +83,18 @@ export async function handleTaskRoutes(ctx) {
     const rawTo = body.to || body.to_agent_id || body.agent_id;
     const toList = [...new Set((Array.isArray(rawTo) ? rawTo : rawTo ? [rawTo] : []).map((x) => String(x || "").trim()).filter(Boolean))];
     const summarizeBy = String(body.summarize_by || "").trim();
+    const hasCoordinator = isCoordinatorRequested(body.coordinator);
+    // 定时归属仅由 ScheduleService 内部写入（协作子任务自动继承），禁止普通派单手动伪造 schedule_id 干扰定时账本与防重入
+    if (body.schedule_id !== undefined && body.schedule_id !== null && String(body.schedule_id).trim() !== "") {
+      return sendError(res, 400, "普通派单禁止手动指定 schedule_id（定时归属仅由定时调度器写入）", "schedule_id_forbidden");
+    }
+    const rawSource = String(body.source || "direct").trim() || "direct";
+    if (RESERVED_INTERNAL_TASK_SOURCES.has(rawSource)) {
+      return sendError(res, 400, `普通派单禁止使用系统保留任务来源 source=${rawSource}`, "invalid_source");
+    }
+    if (summarizeBy && hasCoordinator) {
+      return sendError(res, 400, "负责人异步协作不可与 summarize_by 同时使用", "coordinator_incompatible_with_summarize");
+    }
     if (summarizeBy && toList.length < 2) {
       return sendError(res, 400, "指定 summarize_by 自动汇总时，请至少选择 2 位执行 Agent", "summarize_requires_multiple_targets");
     }
@@ -127,11 +140,13 @@ export async function handleTaskRoutes(ctx) {
       priority: body.priority,
       contextId: body.context_id || "",
       parentTaskId: body.parent_task_id || null,
-      source: body.source || "direct",
-      scheduleId: body.schedule_id || null,
+      source: rawSource,
+      scheduleId: null,
       idempotencyKey: body.client_token || body.idempotency_key || req.headers["idempotency-key"] || "",
       timeoutSec: body.timeout_sec,
       maxRetries: body.max_retries,
+      coordinator: body.coordinator,
+      summarizeBy,
     });
     const warnings = buildDispatchWarnings({ tasks: result.tasks, store, broker });
     return sendJson(res, 201, {
@@ -376,6 +391,20 @@ export async function handleTaskRoutes(ctx) {
       limit,
     });
     return sendJson(res, 200, { ok: true, query: q, scope: effectiveScope, count: results.length, results });
+  }
+
+  m = /^\/api\/v1\/threads\/([A-Za-z0-9._-]+)\/coordinator\/stop$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (actor.kind === "anonymous") return sendError(res, 401, "未认证", "unauthorized");
+    if (actor.kind === "device") return sendError(res, 403, "电脑宿主凭据不可操作协作线程", "forbidden");
+    const body = await readJsonBody(req);
+    const result = taskService.coordinatorService.stopCoordinator(m[1], {
+      rootTaskId: body.root_task_id || null,
+      fromNode: actor.kind === "owner" ? "owner" : actor.id,
+      reason: body.reason || "",
+      actor,
+    });
+    return sendJson(res, 200, result);
   }
 
   m = /^\/api\/v1\/threads\/([A-Za-z0-9._-]+)$/.exec(pathname);

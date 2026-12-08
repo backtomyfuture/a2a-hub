@@ -7,6 +7,25 @@ import { MCP_OUTPUT_SCHEMAS } from "./output-schemas.mjs";
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 export const MAX_MCP_WAIT_SEC = 25;
 
+const COORDINATOR_SCHEMA_PROP = {
+  oneOf: [
+    { type: "boolean" },
+    {
+      type: "object",
+      properties: {
+        enabled: { type: "boolean" },
+        max_rounds: { type: "integer", minimum: 2, maximum: 20 },
+        max_subtasks: { type: "integer", minimum: 1, maximum: 50 },
+        allowed_agents: { type: "array", items: { type: "string" } },
+        deadline_sec: { type: "integer", minimum: 60, maximum: 604800 },
+      },
+      additionalProperties: false,
+    },
+  ],
+  description:
+    "可选：开启负责人异步协作模式（仅限单选 1 位独立常驻 role=leader Agent，不可与 summarize_by 同时使用）",
+};
+
 // 为所有工具显式声明 MCP ToolAnnotations（避免 Gemini 桌面端等 Swift MCP SDK 客户端默认将未声明工具视为 destructiveHint=true）。
 const TOOL_REGISTER = {
   name: "a2a_register",
@@ -250,6 +269,12 @@ const LEADER_TOOLS = [
           description:
             "同事项续线程必填：对同一执行方的追问、补充或复测若属同一事项（非 input-required 补答），必须传原 context_id 以续接会话与历史；仅真正的新事项留空自动新建线程",
         },
+        parent_task_id: {
+          type: "string",
+          description:
+            "可选：父级负责人轮次任务 ID（仅在负责人异步协作轮次中下发子任务时传入，需搭配同线程 context_id）",
+        },
+        coordinator: COORDINATOR_SCHEMA_PROP,
         priority: { type: "number", description: "优先级 1-10，默认 5" },
         model: { type: "string", description: "可选指定目标节点使用的模型" },
         thinking_level: THINKING_LEVEL_PROP,
@@ -625,6 +650,7 @@ const LEADER_TOOLS = [
         summarize_prompt: { type: "string", description: "可选：收尾汇总要求" },
         summarize_model: { type: "string", description: "可选：覆盖收尾汇总步骤使用的模型" },
         summarize_thinking_level: THINKING_LEVEL_PROP,
+        coordinator: COORDINATOR_SCHEMA_PROP,
         title: { type: "string", description: "可选：派发任务标题" },
         input_text: { type: "string", description: "任务目标指令正文" },
         model: {

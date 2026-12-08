@@ -12,8 +12,10 @@ import {
   bindAgentModelThinkingPair,
   effectiveAgentModel,
   escapeHtml,
+  isEligibleCoordinatorAgent,
   renderAgentModelThinkingPair,
   resolveThinkingControlState,
+  showToast,
   sortAgentsForDisplay,
 } from "../utils.js";
 import { pickSuggestedStepAgents, renderAgentPills } from "./agent-picker.js";
@@ -224,6 +226,17 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     _initialCheckParamKeys: initialCheckParamKeys,
   };
 
+  const rawCoord = existing ? tpl.coordinator : prefill?.coordinator;
+  const rawDeadlineSec = rawCoord?.deadline_sec;
+  const coordinator = {
+    enabled: Boolean(rawCoord?.enabled),
+    maxRounds: Number(rawCoord?.max_rounds || 8),
+    maxSubtasks: Number(rawCoord?.max_subtasks || 12),
+    allowedAgents: Array.isArray(rawCoord?.allowed_agents) ? rawCoord.allowed_agents.map(String).filter(Boolean) : [],
+    // 保留通过 API/MCP 配置的自定义链级总时限，避免在控制台编辑改名/改周期时静默丢失
+    deadlineSec: Number.isInteger(Number(rawDeadlineSec)) && Number(rawDeadlineSec) > 0 ? Number(rawDeadlineSec) : null,
+  };
+
   return {
     id: existing?.id || "",
     name: existing ? existing.name || "" : (prefill?.name || ""),
@@ -233,12 +246,13 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     _preservedTemplateFields: preserved,
     check,
     steps,
-    summarizeBy: existing ? String(tpl.summarize_by || "") : String(prefill?.summarize_by || ""),
-    summarizePrompt: existing ? String(tpl.summarize_prompt || "") : String(prefill?.summarize_prompt || ""),
-    summarizeModel: existing ? String(tpl.summarize_model || "") : String(prefill?.summarize_model || ""),
-    summarizeThinkingLevel: existing
-      ? String(tpl.summarize_thinking_level || "")
-      : String(prefill?.summarize_thinking_level || ""),
+    coordinator,
+    summarizeBy: coordinator.enabled ? "" : (existing ? String(tpl.summarize_by || "") : String(prefill?.summarize_by || "")),
+    summarizePrompt: coordinator.enabled ? "" : (existing ? String(tpl.summarize_prompt || "") : String(prefill?.summarize_prompt || "")),
+    summarizeModel: coordinator.enabled ? "" : (existing ? String(tpl.summarize_model || "") : String(prefill?.summarize_model || "")),
+    summarizeThinkingLevel: coordinator.enabled
+      ? ""
+      : (existing ? String(tpl.summarize_thinking_level || "") : String(prefill?.summarize_thinking_level || "")),
     inputText: existing ? String(tpl.input_text || existing.summary || "") : String(prefill?.input_text || ""),
     timeoutSec: tpl.timeout_sec !== undefined && tpl.timeout_sec !== null ? String(tpl.timeout_sec) : "",
     runAfterSave: false,
@@ -384,20 +398,86 @@ function renderSummarizeModelSlotHtml(draft, agentMap) {
   });
 }
 
+export function resolveScheduleCoordinatorEligibility(draft, agents = []) {
+  const steps = Array.isArray(draft?.steps) ? draft.steps : [];
+  if (steps.length !== 1) return { eligible: false, leader: null };
+  const stepAgents = Array.isArray(steps[0]?.agents) ? steps[0].agents.filter(Boolean) : [];
+  if (stepAgents.length !== 1) return { eligible: false, leader: null };
+  const leader = (agents || []).find((a) => a.id === stepAgents[0]) || null;
+  if (!isEligibleCoordinatorAgent(leader)) return { eligible: false, leader: null };
+  return { eligible: true, leader };
+}
+
+export function renderHubCoordinatorSection(draft, agents = []) {
+  const { eligible, leader } = resolveScheduleCoordinatorEligibility(draft, agents);
+  if (!eligible || !leader) {
+    // 保持渲染函数纯净，不静默改写 draft；状态切换由交互事件处理
+    return `<div class="summarize-box hidden" data-sch-coordinator-box></div>`;
+  }
+  const c = draft.coordinator || { enabled: false, maxRounds: 8, maxSubtasks: 12, allowedAgents: [] };
+  const checkEnabled = Boolean(draft.check?.enabled);
+  const subAgents = sortAgentsForDisplay(agents).filter(
+    (a) => a.id !== leader.id && a.kind !== "controller" && (a.enabled || c.allowedAgents.includes(a.id))
+  );
+  const allowedSet = new Set((c.allowedAgents || []).filter((id) => id !== leader.id));
+  return `
+    <div class="summarize-box" data-sch-coordinator-box>
+      <label class="row" style="gap:8px;cursor:pointer;font-size:12px;font-weight:600">
+        <input type="checkbox" data-sch-coord-enabled ${c.enabled ? "checked" : ""} />
+        <span>让总管自己拆分任务并等待结果</span>
+        <span class="muted" style="font-weight:400">（自主派发子任务，全部完成后自动汇总闭环）</span>
+      </label>
+      <div class="stack-sm ${c.enabled ? "" : "hidden"}" data-sch-coord-opts style="padding-top:4px">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <label class="field">
+            <span>最多自动唤醒轮次 (2-20)</span>
+            <input type="number" data-sch-coord-max-rounds min="2" max="20" value="${escapeHtml(c.maxRounds ?? 8)}" />
+          </label>
+          <label class="field">
+            <span>累计子任务上限 (1-50)</span>
+            <input type="number" data-sch-coord-max-subtasks min="1" max="50" value="${escapeHtml(c.maxSubtasks ?? 12)}" />
+          </label>
+        </div>
+        ${
+          subAgents.length
+            ? `<div class="field">
+                <span>${checkEnabled ? "允许总管调用的 Agent *（开启数据源检查时必选，防止外部内容越权调度）" : "限定总管可调用的 Agent（不勾选则允许调用全部已启用 Agent）"}</span>
+                <div class="step-agent-pills">
+                  ${subAgents
+                    .map(
+                      (a) => `<label class="step-agent-pill">
+                        <input type="checkbox" data-sch-coord-allowed value="${escapeHtml(a.id)}" ${allowedSet.has(a.id) ? "checked" : ""} />
+                        <span>${escapeHtml(agentDisplayName(a, a.id))}${!a.enabled ? "（已暂停）" : ""}</span>
+                      </label>`
+                    )
+                    .join("")}
+                </div>
+              </div>`
+            : checkEnabled
+              ? `<div class="error-banner" style="font-size:12px">当前暂无其他可被调用的 Agent；同时开启数据源检查与负责人自主协作时，需要至少 1 位白名单 Agent。</div>`
+              : ""
+        }
+      </div>
+    </div>
+  `;
+}
+
 export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
   void _devices;
   const steps = Array.isArray(draft.steps) && draft.steps.length ? draft.steps : [makeEmptyStep()];
   const atLimit = steps.length >= MAX_HUB_SCHEDULE_STEPS;
-  const hasSummarize = Boolean(String(draft.summarizeBy || "").trim());
+  const { eligible: coordEligible } = resolveScheduleCoordinatorEligibility(draft, agents);
+  const coordOn = Boolean(draft.coordinator?.enabled && coordEligible);
+  const hasSummarize = !coordOn && Boolean(String(draft.summarizeBy || "").trim());
   const sortedAgents = sortAgentsForDisplay(agents);
   const agentMap = new Map(sortedAgents.map((a) => [a.id, a]));
 
   return `
     <div class="stack-sm" data-sch-steps-editor>
       <div class="row-between" style="flex-wrap:wrap;gap:8px">
-        <span class="muted" style="font-size:12px">1~${MAX_HUB_SCHEDULE_STEPS} 步顺序执行；同一步选多位即自动并行</span>
+        <span class="muted" style="font-size:12px">${coordOn ? "负责人异步协作模式（固定由该总管担任第 1 步负责人）" : `1~${MAX_HUB_SCHEDULE_STEPS} 步顺序执行；同一步选多位即自动并行`}</span>
         ${
-          Array.isArray(playbooks) && playbooks.length
+          !coordOn && Array.isArray(playbooks) && playbooks.length
             ? `<select data-sch-import-playbook class="sch-import-select" title="从协作模板预填步骤">
                 <option value="">从协作模板导入步骤...</option>
                 ${playbooks
@@ -471,7 +551,7 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
           .join("")}
       </div>
 
-      <div class="row-between" style="flex-wrap:wrap;gap:8px;padding-top:2px">
+      <div class="row-between ${coordOn ? "hidden" : ""}" style="flex-wrap:wrap;gap:8px;padding-top:2px" data-sch-add-step-row>
         <button type="button" class="btn btn-secondary btn-sm" data-sch-add-step ${atLimit ? "disabled" : ""}>+ 添加一步</button>
         <span class="muted" style="font-size:11px" data-sch-steps-limit-hint>
           ${atLimit ? `已达上限 ${MAX_HUB_SCHEDULE_STEPS} 步（如需收尾可在下方指定）` : `当前 ${steps.length}/${MAX_HUB_SCHEDULE_STEPS} 步`}
@@ -622,12 +702,14 @@ export function renderHubCheckSection(draft) {
 }
 
 export function renderHubSummarizeSection(draft, agents) {
+  const { eligible: coordEligible } = resolveScheduleCoordinatorEligibility(draft, agents);
+  const coordOn = Boolean(draft?.coordinator?.enabled && coordEligible);
   const selectableAgents = sortAgentsForDisplay(agents).filter(
     (a) => a.enabled || (draft.summarizeBy && a.id === draft.summarizeBy)
   );
   const agentMap = new Map(selectableAgents.map((a) => [a.id, a]));
   return `
-    <div class="summarize-box sch-summarize-box" data-sch-summarize-box>
+    <div class="summarize-box sch-summarize-box ${coordOn ? "hidden" : ""}" data-sch-summarize-box>
       <div style="font-size:12px;font-weight:600">收尾与通知（可选）</div>
       <div class="muted" style="font-size:11px">全部步骤完成后可交给任意一位 Agent 汇总并通知你；默认静默完成，仅出错提醒。</div>
       <div class="sch-summarize-grid">
@@ -840,7 +922,62 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     });
   };
 
+  const syncCoordinatorEligibilityInDraft = ({ notify = false } = {}) => {
+    const { eligible } = resolveScheduleCoordinatorEligibility(draft, agents);
+    if (draft.coordinator?.enabled && !eligible) {
+      draft.coordinator.enabled = false;
+      if (notify) {
+        showToast("负责人自主协作仅支持 1 步且仅选 1 位总管，已自动切回常规步骤模式");
+      }
+    }
+    return eligible;
+  };
+
+  const rerenderCoordinatorSection = () => {
+    const slot = root.querySelector("[data-sch-coordinator-slot]");
+    if (!slot) return;
+    slot.innerHTML = renderHubCoordinatorSection(draft, agents);
+    bindCoordinatorEvents();
+  };
+
+  const syncCoordinatorUiVisibility = () => {
+    const { eligible } = resolveScheduleCoordinatorEligibility(draft, agents);
+    const coordOn = Boolean(draft.coordinator?.enabled && eligible);
+    // 仅隐藏收尾区，不清空 draft.summarizeBy / summarizePrompt，避免用户取消勾选后丢失原配置
+    root.querySelector("[data-sch-summarize-box]")?.classList?.toggle?.("hidden", coordOn);
+    root.querySelector("[data-sch-summarize-step]")?.classList?.toggle?.("hidden", coordOn);
+    root.querySelector("[data-sch-add-step-row]")?.classList?.toggle?.("hidden", coordOn);
+  };
+
+  const bindCoordinatorEvents = () => {
+    root.querySelector("[data-sch-coord-enabled]")?.addEventListener("change", (e) => {
+      if (!draft.coordinator) draft.coordinator = { enabled: false, maxRounds: 8, maxSubtasks: 12, allowedAgents: [] };
+      draft.coordinator.enabled = Boolean(e.target.checked);
+      root.querySelector("[data-sch-coord-opts]")?.classList?.toggle?.("hidden", !draft.coordinator.enabled);
+      syncStepsFromDom();
+      rerenderStepsEditor();
+      syncCoordinatorUiVisibility();
+    });
+    root.querySelector("[data-sch-coord-max-rounds]")?.addEventListener("input", (e) => {
+      if (!draft.coordinator) draft.coordinator = { enabled: true, maxRounds: 8, maxSubtasks: 12, allowedAgents: [] };
+      draft.coordinator.maxRounds = e.target.value;
+    });
+    root.querySelector("[data-sch-coord-max-subtasks]")?.addEventListener("input", (e) => {
+      if (!draft.coordinator) draft.coordinator = { enabled: true, maxRounds: 8, maxSubtasks: 12, allowedAgents: [] };
+      draft.coordinator.maxSubtasks = e.target.value;
+    });
+    root.querySelectorAll("[data-sch-coord-allowed]").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        if (!draft.coordinator) draft.coordinator = { enabled: true, maxRounds: 8, maxSubtasks: 12, allowedAgents: [] };
+        draft.coordinator.allowedAgents = Array.from(root.querySelectorAll("[data-sch-coord-allowed]:checked")).map(
+          (el) => el.value
+        );
+      });
+    });
+  };
+
   const rerenderStepsEditor = () => {
+    syncCoordinatorEligibilityInDraft({ notify: true });
     // 末步且无收尾人时门禁开关已隐藏，清掉残留勾选避免后续增步时意外复活
     if (!String(draft.summarizeBy || "").trim() && Array.isArray(draft.steps) && draft.steps.length) {
       draft.steps[draft.steps.length - 1].gate = false;
@@ -849,6 +986,8 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     if (!slot) return;
     slot.innerHTML = renderHubStepsEditor(draft, effectiveAgents, devices, playbooks);
     bindStepsEvents();
+    rerenderCoordinatorSection();
+    syncCoordinatorUiVisibility();
   };
 
   const bindStepsEvents = () => {
@@ -936,6 +1075,9 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
           modelSlot.innerHTML = renderStepModelThinkingHtml(idx, draft.steps[idx], agentMap);
           bindOneStepModelEvents(idx);
         }
+        syncCoordinatorEligibilityInDraft({ notify: true });
+        rerenderCoordinatorSection();
+        syncCoordinatorUiVisibility();
       });
     });
 
@@ -997,6 +1139,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       if (!draft.check) draft.check = { enabled: false, mode: "github_issues", customParams: {} };
       draft.check.enabled = Boolean(e.target.checked);
       rerenderCheckSection();
+      rerenderCoordinatorSection();
     });
     root.querySelectorAll("[data-sch-check-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1023,6 +1166,8 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
 
   bindTimeEvents();
   bindStepsEvents();
+  bindCoordinatorEvents();
+  syncCoordinatorUiVisibility();
   bindCheckEvents();
   bindSummarizeModelEvents();
   syncRunAfterToggle();
@@ -1089,7 +1234,8 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     return tState.visible && tState.supported ? lv : "";
   };
 
-  const sumBy = String(draft.summarizeBy || "").trim();
+  const coordEnabled = Boolean(draft.coordinator?.enabled);
+  const sumBy = coordEnabled ? "" : String(draft.summarizeBy || "").trim();
   const cleanSteps = rawSteps.map((st, idx) => {
     const stepAgents = [...new Set((st?.agents || []).map((x) => String(x || "").trim()).filter(Boolean))];
     if (!stepAgents.length) throw new Error(`第 ${idx + 1} 步请至少选择 1 位执行 Agent`);
@@ -1111,6 +1257,10 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
       ...(st?.gate === true && hasNextStep ? { gate: true } : {}),
     };
   });
+
+  if (coordEnabled && (cleanSteps.length !== 1 || cleanSteps[0].agents.length !== 1)) {
+    throw new Error("启用负责人异步协作时，仅支持 1 个步骤且仅选择 1 位负责人 Agent");
+  }
 
   const name = String(draft.name || "").trim() || inputText.replace(/\s+/g, " ").slice(0, 22) || "定时任务";
   const sumPrompt = String(draft.summarizePrompt || "").trim();
@@ -1140,6 +1290,36 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     title: `[定时] ${name}`,
     input_text: inputText,
   };
+  if (coordEnabled) {
+    const leaderId = cleanSteps[0].agents[0];
+    const rawRounds = draft.coordinator.maxRounds;
+    const rawSubtasks = draft.coordinator.maxSubtasks;
+    const maxRounds = rawRounds === undefined || rawRounds === null || String(rawRounds).trim() === "" ? 8 : Number(rawRounds);
+    const maxSubtasks = rawSubtasks === undefined || rawSubtasks === null || String(rawSubtasks).trim() === "" ? 12 : Number(rawSubtasks);
+    if (!Number.isInteger(maxRounds) || maxRounds < 2 || maxRounds > 20) {
+      throw new Error("最多自动唤醒轮次必须是 2 到 20 之间的整数");
+    }
+    if (!Number.isInteger(maxSubtasks) || maxSubtasks < 1 || maxSubtasks > 50) {
+      throw new Error("累计子任务上限必须是 1 到 50 之间的整数");
+    }
+    const allowedAgents = [...new Set((draft.coordinator.allowedAgents || []).map(String).filter((id) => id && id !== leaderId))];
+    if (draft.check?.enabled && !allowedAgents.length) {
+      throw new Error("同时开启「执行前检查数据源」与「负责人自主拆解协作」时，请至少勾选 1 位允许总管调用的 Agent");
+    }
+    const preservedDeadlineSec =
+      Number.isInteger(Number(draft.coordinator.deadlineSec)) && Number(draft.coordinator.deadlineSec) >= 60
+        ? Number(draft.coordinator.deadlineSec)
+        : null;
+    taskTemplate.coordinator = {
+      enabled: true,
+      max_rounds: maxRounds,
+      max_subtasks: maxSubtasks,
+      ...(allowedAgents.length ? { allowed_agents: allowedAgents } : {}),
+      ...(preservedDeadlineSec ? { deadline_sec: preservedDeadlineSec } : {}),
+    };
+  } else {
+    delete taskTemplate.coordinator;
+  }
 
   if (draft.check?.enabled) {
     const c = draft.check;

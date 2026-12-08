@@ -174,6 +174,29 @@ export function workflowStatusTone(status) {
   return "";
 }
 
+export function isEligibleCoordinatorAgent(agent) {
+  return Boolean(agent && agent.role === "leader" && agent.kind !== "device-worker" && agent.kind !== "controller");
+}
+
+export function coordinatorStatusLabel(status) {
+  const map = {
+    running: "负责人执行中",
+    waiting_subtasks: "等待子任务",
+    completed: "已闭环完成",
+    stopped: "已停止",
+    failed: "异常失败",
+  };
+  return map[status] || status || "-";
+}
+
+export function coordinatorStatusTone(status) {
+  if (status === "completed") return "pill-success";
+  if (status === "running") return "pill-primary";
+  if (status === "waiting_subtasks") return "pill-warning";
+  if (status === "failed") return "pill-danger";
+  return "";
+}
+
 export function showToast(msg, isError = false) {
   const root = document.getElementById("toast-root");
   if (!root) return;

@@ -57,17 +57,20 @@ export function bindPendingFileList(listEl, getFiles, { attrName = "data-remove-
 export function bindTaskReplyFiles(container, filesMap) {
   if (!container || !filesMap) return;
   const syncList = (taskId) => {
-    const listEl = container.querySelector(`[data-reply-pending-list="${CSS.escape(taskId)}"]`);
-    if (!listEl) return;
-    bindPendingFileList(listEl, () => filesMap.get(taskId) || [], {
-      attrName: "data-reply-file-rm",
-      idPrefix: `${taskId}:`,
-      onRemove: (idx) => {
-        const cur = filesMap.get(taskId) || [];
-        cur.splice(idx, 1);
-        if (cur.length) filesMap.set(taskId, cur);
-        else filesMap.delete(taskId);
-      },
+    const lists = container.querySelectorAll(`[data-reply-pending-list="${CSS.escape(taskId)}"]`);
+    if (!lists.length) return;
+    lists.forEach((listEl) => {
+      bindPendingFileList(listEl, () => filesMap.get(taskId) || [], {
+        attrName: "data-reply-file-rm",
+        idPrefix: `${taskId}:`,
+        onRemove: (idx) => {
+          const cur = filesMap.get(taskId) || [];
+          cur.splice(idx, 1);
+          if (cur.length) filesMap.set(taskId, cur);
+          else filesMap.delete(taskId);
+          syncList(taskId);
+        },
+      });
     });
   };
 
@@ -75,7 +78,8 @@ export function bindTaskReplyFiles(container, filesMap) {
     btn.addEventListener("click", () => {
       const id = btn.getAttribute("data-reply-file-btn");
       if (!id) return;
-      container.querySelector(`[data-reply-file-input="${CSS.escape(id)}"]`)?.click();
+      const scope = btn.closest("[data-reply-form]") || container;
+      scope.querySelector(`[data-reply-file-input="${CSS.escape(id)}"]`)?.click();
     });
   });
 
@@ -91,8 +95,12 @@ export function bindTaskReplyFiles(container, filesMap) {
     });
   });
 
+  const syncedIds = new Set();
   for (const form of container.querySelectorAll("[data-reply-form]")) {
     const id = form.getAttribute("data-reply-form");
-    if (id) syncList(id);
+    if (id && !syncedIds.has(id)) {
+      syncedIds.add(id);
+      syncList(id);
+    }
   }
 }
