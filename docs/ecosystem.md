@@ -1,6 +1,6 @@
 # a2a-hub 兼容生态
 
-这份清单是 README 里「26 种本机 CLI + 14 套云端 / 桌面模板」的完整明细。自动发现逻辑在 [`src/core/cli-catalog.mjs`](../src/core/cli-catalog.mjs)（`KNOWN_CLIS`），模板在 [`src/templates/`](../src/templates/)（由 [`src/templates/index.mjs`](../src/templates/index.mjs) 聚合）。
+这份清单是 README 里「26 种本机 CLI + 15 套云端 / 桌面模板」的完整明细。自动发现逻辑在 [`src/core/cli-catalog.mjs`](../src/core/cli-catalog.mjs)（`KNOWN_CLIS`），模板在 [`src/templates/`](../src/templates/)（由 [`src/templates/index.mjs`](../src/templates/index.mjs) 聚合）。
 
 Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把它登记为可调度的 Worker，或在控制台为云端 / 桌面 Agent 生成接入提示词。
 
@@ -57,9 +57,9 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `pi` | `--thinking <level>` | `off` / `low` / `medium` / `high` / `max` | 原值透传 |
 | 其余 16 种 CLI | 无独立思考参数 | `[]`（不支持） | 透传时自动忽略并正常执行 |
 
-## 14 套云端 / 桌面端接入模板（单轨制）
+## 15 套云端 / 桌面端接入模板（单轨制）
 
-每套模板唯一绑定一种接入协议（`connect_mode: "mcp" | "http"`）：其中 7 套支持 MCP 原生挂载的平台仅走纯 MCP 单轨；其余 7 套不支持 MCP 的平台保留 HTTP / CLI 提示词单轨（`generic-http` 置于末尾作 HTTP 兜底）。
+每套模板唯一绑定一种接入协议（`connect_mode: "mcp" | "http"`）：其中 7 套支持 MCP 原生挂载的平台仅走纯 MCP 单轨；其余 8 套不支持 MCP 的平台保留 HTTP / CLI 提示词单轨（`generic-http` 置于末尾作 HTTP 兜底）。
 
 | 模板 ID | 预设名称 | 角色 | 单轨协议 | 接入方式与默认节奏 | 典型定位 |
 | --- | --- | --- | --- | --- | --- |
@@ -71,6 +71,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `grok-bot` | Grok Bot（Webhook 门铃 + MCP） | `worker` | `mcp`（OAuth 优先） | Webhook 门铃唤醒 + MCP + 30 分钟兜底 | 实时联网搜索与 X/Web 舆情分析 |
 | `instinct` | Instinct（MCP 助手） | `worker` | `mcp`（OAuth 优先） | MCP 定时 5 分钟 | Instinct AI 助手，通过 MCP + OAuth 接入中台协同 |
 | `today` | Today AI（云端 MCP） | `worker` | `mcp`（OAuth 优先） | MCP 定时 15 分钟 | Today AI 云端 Agent，自定义 MCP + OAuth 接入巡检 |
+| `hark` | Hark（云端工作区） | `worker` | `http` | HTTP 定时 15 分钟（`/workspace` 持久化凭据） | Hark Pro 云端助手，自带 Linux `/workspace`、Handoff 浏览器自动化与 Scheduled Tasks |
 | `workbuddy` | WorkBuddy（云端定时版） | `worker` | `http` | HTTP 定时 10 分钟（新沙箱请求头） | 办公日程、会议纪要与团队触达，每次运行都是新沙箱 |
 | `doubao` | 豆包（云端定时） | `worker` | `http` | HTTP 定时 60 分钟 | 中文长文写作、资料总结与创意策划 |
 | `xiaodou` | 小豆（豆包工作沙箱） | `worker` | `http` | `ah` CLI + `ensure.sh` + 60 分钟定时 | 豆包工作 Linux 沙箱小时级定时接单 |
