@@ -82,10 +82,15 @@ const TOOL_REGISTER = {
         },
         description: "可选：节点当前限制或约束说明（warning 提醒或 blocking 阻断派单）",
       },
-      default_model: { type: "string", description: "默认模型名称（可选，留空跟随工具自身默认）" },
+      detected_model: { type: "string", description: "可选：节点当前观测到的本地默认模型（只读参考事实，不覆盖机主中台配置）" },
+      detected_thinking: {
+        type: "string",
+        description: "可选：节点当前观测到的本地默认思考等级（只读参考事实，off/low/medium/high/max）",
+      },
+      default_model: { type: "string", description: "兼容旧客户端上报的本地默认模型参考（仅记入 detected_model，不覆盖机主在中台配置的默认模型）" },
       default_thinking: {
         type: "string",
-        description: "可选默认思考等级（留空跟随默认，或 off/low/medium/high/max）",
+        description: "兼容旧客户端上报的本地默认思考等级参考（仅记入 detected_thinking，不覆盖机主在中台配置的默认思考等级）",
       },
       thinking_levels: {
         type: "array",
@@ -259,6 +264,14 @@ const LEADER_TOOLS = [
         summarize_prompt: {
           type: "string",
           description: "可选：自定义汇总环节的补充指令（仅在指定 summarize_by 时生效）",
+        },
+        summarize_model: {
+          type: "string",
+          description: "可选：收尾汇总 Agent 单独使用的模型（仅在指定 summarize_by 时生效）",
+        },
+        summarize_thinking_level: {
+          ...THINKING_LEVEL_PROP,
+          description: "可选：收尾汇总 Agent 的思考等级（仅在指定 summarize_by 时生效）",
         },
         wait_sec: {
           type: "number",
@@ -583,7 +596,7 @@ const LEADER_TOOLS = [
           type: "array",
           minItems: 1,
           maxItems: 6,
-          description: "可选：1~6 个执行步骤 [{ name?, agents, instruction?, gate? }]；选多位自动并行",
+          description: "可选：1~6 个执行步骤 [{ name?, agents, instruction?, gate?, model?, thinking_level? }]；选多位自动并行",
           items: {
             type: "object",
             properties: {
@@ -591,6 +604,11 @@ const LEADER_TOOLS = [
               agents: { type: "array", items: { type: "string" }, minItems: 1 },
               instruction: { type: "string" },
               gate: { type: "boolean" },
+              model: {
+                type: "string",
+                description: "可选：覆盖该步骤使用的模型（不填则自动跟随目标 Agent 的中台默认模型）",
+              },
+              thinking_level: THINKING_LEVEL_PROP,
             },
             required: ["agents"],
             additionalProperties: false,
@@ -605,10 +623,18 @@ const LEADER_TOOLS = [
         },
         summarize_by: { type: "string", description: "可选：收尾汇总 Agent ID" },
         summarize_prompt: { type: "string", description: "可选：收尾汇总要求" },
+        summarize_model: { type: "string", description: "可选：覆盖收尾汇总步骤使用的模型" },
+        summarize_thinking_level: THINKING_LEVEL_PROP,
         title: { type: "string", description: "可选：派发任务标题" },
         input_text: { type: "string", description: "任务目标指令正文" },
-        model: { type: "string", description: "可选模型名称" },
-        thinking_level: THINKING_LEVEL_PROP,
+        model: {
+          type: "string",
+          description: "可选模型名称（仅用于单步简写 to（会自动下沉到第 1 步）或 edge 定时；多步 steps 请直接在对应步骤内填写 model / thinking_level）",
+        },
+        thinking_level: {
+          ...THINKING_LEVEL_PROP,
+          description: "可选思考等级（仅用于单步简写 to（会自动下沉到第 1 步）或 edge 定时；多步 steps 请直接在对应步骤内填写 thinking_level；留空跟随默认，或 off/low/medium/high/max）",
+        },
         priority: { type: "number", description: "优先级 1-10，默认 5" },
         timeout_sec: TIMEOUT_SEC_PROP,
         max_retries: MAX_RETRIES_PROP,

@@ -10,6 +10,8 @@ import { fileURLToPath } from "node:url";
 import {
   DAEMON_VERSION,
   defaultConfigDir,
+  detectDefaultModel,
+  detectDefaultThinking,
   discoverLocalWorkers,
   findCliSpec,
   loadAppEnv,
@@ -17,7 +19,7 @@ import {
   loadOwnerToken,
   loadWorkersJson,
   mergeDiscoveredWorkers,
-  probeCliModels,
+  probeCliModelCatalog,
   readLiveHubUrl,
   resolveClientToken,
   resolveNoDeviceSetting,
@@ -436,10 +438,13 @@ async function main() {
           discovered.map(async (w) => {
             const spec = findCliSpec(w.platform || w.key);
             if (!spec?.modelsCommand?.length) return;
-            const probed = await probeCliModels(spec);
-            if (probed.length > 0) {
-              probedMap.set(w.key, probed);
-              w.models = [...new Set([w.detected_model, ...probed, ...(w.models || [])].filter(Boolean))];
+            const probeRes = await probeCliModelCatalog(spec);
+            if (probeRes.authoritative && probeRes.models.length > 0) {
+              probedMap.set(w.key, probeRes);
+              w.models = [...probeRes.models];
+              if (!w.detected_model && probeRes.detected_model) {
+                w.detected_model = probeRes.detected_model;
+              }
             }
           })
         );
@@ -449,13 +454,16 @@ async function main() {
       let modelsUpdated = false;
       if (probeModels && probedMap.size > 0) {
         for (const w of merged.workers) {
-          const probed = probedMap.get(w.key);
-          if (!probed) continue;
-          const nextModels = [...new Set([w.detected_model, ...probed, ...(w.models || [])].filter(Boolean))];
+          const probeRes = probedMap.get(w.key);
+          if (!probeRes) continue;
+          const nextModels = [...probeRes.models];
           const prevModels = Array.isArray(w.models) ? w.models : [];
           if (nextModels.length !== prevModels.length || nextModels.some((m, i) => m !== prevModels[i])) {
             w.models = nextModels;
             modelsUpdated = true;
+          }
+          if (!w.detected_model && probeRes.detected_model) {
+            w.detected_model = probeRes.detected_model;
           }
         }
       }
@@ -486,20 +494,30 @@ async function main() {
       const command = String(flags.command || "").trim();
       const key = sanitizeSlug(flags.key || name, "");
       if (!key || !name || !command) {
-        throw new Error("用法: ah workers add --key <id> --name <名称> --command <执行命令> [--cwd <dir>] [--summary <定位>] [--model <m>] [--thinking <level>]");
+        throw new Error("用法: ah workers add --key <id> --name <名称> --command <执行命令> [--cwd <dir>] [--summary <定位>]");
       }
       if (flags.thinking === true) {
         throw new Error("--thinking 需要指定思考等级 (off/low/medium/high/max)");
       }
-      const defaultThinking = flags.thinking !== undefined
+      const requestedThinking = flags.thinking !== undefined
         ? normalizeThinkingLevel(flags.thinking, { strict: true })
         : "";
-      const defaultModel = flags.model !== undefined && flags.model !== true ? String(flags.model).trim() : "";
-      if (!isValidModelInput(defaultModel)) {
-        throw new Error(`非法模型参数: ${defaultModel.slice(0, 40)}`);
+      const requestedModel = flags.model !== undefined && flags.model !== true ? String(flags.model).trim() : "";
+      if (!isValidModelInput(requestedModel)) {
+        throw new Error(`非法模型参数: ${requestedModel.slice(0, 40)}`);
       }
       const platform = String(flags.platform || "cli");
       const spec = findCliSpec(platform) || findCliSpec(key);
+      const detectedModel = spec ? detectDefaultModel(spec.key) : "";
+      const detectedThinking = spec ? detectDefaultThinking(spec.key) : "";
+      const cleanModels = [
+        ...new Set(
+          [detectedModel, ...(spec?.defaultModels || [])]
+            .map((m) => String(m || "").trim())
+            .filter(Boolean)
+        ),
+      ];
+      // SSOT 边界：workers.json 不再持久化 default_model / default_thinking，统一由中台 agents 表维护
       const next = {
         key,
         name,
@@ -508,9 +526,11 @@ async function main() {
         summary: String(flags.summary || ""),
         skills: String(flags.skills || "").split(",").map((s) => s.trim()).filter(Boolean),
         tools: [],
-        models: defaultModel ? [defaultModel] : [],
-        default_model: defaultModel,
-        default_thinking: defaultThinking,
+        models: cleanModels,
+        default_model: "",
+        detected_model: detectedModel,
+        default_thinking: "",
+        detected_thinking: detectedThinking,
         thinking_levels: Array.isArray(spec?.thinking?.levels) ? [...spec.thinking.levels] : [],
         model_flag: String(flags["model-flag"] || ""),
         command,
@@ -525,6 +545,11 @@ async function main() {
       else workers.push(next);
       saveWorkersJson(configDir, workers);
       console.log(`✓ 已写入本机 Worker: ${key}（守护进程将在下次轮询自动同步）`);
+      if (requestedModel || requestedThinking) {
+        console.warn(
+          "提示：默认模型与思考等级已统一由中台管理，不再写入本地 workers.json；该 Worker 上线后请在 Web 控制台对应 Agent 详情中设置。"
+        );
+      }
       return 0;
     }
     if (sub === "remove" || sub === "rm" || sub === "delete") {

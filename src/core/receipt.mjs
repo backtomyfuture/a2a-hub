@@ -1,7 +1,7 @@
 // 本地 CLI 执行命令构造与输出回执解析（支持 Claude JSON、Codex JSONL、OpenCode JSON 与纯文本）。
 
 import { findCliSpec } from "./cli-catalog.mjs";
-import { buildThinkingArgs, isValidModelInput, shellQuote } from "./thinking.mjs";
+import { buildThinkingArgs, isThinkingEmbeddedInModel, isValidModelInput, shellQuote } from "./thinking.mjs";
 
 export { shellQuote };
 
@@ -33,7 +33,8 @@ export function renderWorkerCommand({
     err.code = "invalid_model";
     throw err;
   }
-  const effectiveModel = String(model || worker.default_model || "").trim();
+  // SSOT 边界：执行命令只认任务下发的 model 与 thinkingLevel，绝不私自回退本地 worker.default_model / default_thinking
+  const effectiveModel = String(model || "").trim();
   if (!isValidModelInput(effectiveModel)) {
     const err = new Error(`非法模型参数: ${effectiveModel.slice(0, 40)}`);
     err.status = 400;
@@ -43,7 +44,13 @@ export function renderWorkerCommand({
   }
   const modelArgs = buildModelArgs(worker.model_flag, effectiveModel);
 
-  const effectiveThinking = thinkingLevel || worker.default_thinking || "";
+  const shouldSuppressThinking =
+    isThinkingEmbeddedInModel(effectiveModel, worker.platform || worker.key) ||
+    (Array.isArray(worker.model_catalog) &&
+      worker.model_catalog.some(
+        (m) => m && m.id === effectiveModel && (m.options?.thinking_embedded === true || m.options?.thinking === false)
+      ));
+  const effectiveThinking = shouldSuppressThinking ? "" : (thinkingLevel || "");
   const thinkingSpec =
     worker.thinking ||
     findCliSpec(worker.platform)?.thinking ||

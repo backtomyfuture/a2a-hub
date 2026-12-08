@@ -1,10 +1,29 @@
 // 控制台状态快照与 Agent 公开列表视图（供 HTTP 与 MCP 共用）。
 
+import { resolveAgentAvailableModels } from "../core/capabilities.mjs";
 import { DAEMON_VERSION, findCliSpec, loadWorkersJson } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { suggestAgentsForPlaybook } from "../core/playbooks.mjs";
 import { getAgentQueueDepthMap } from "../core/hub-health.mjs";
 import { serializeOAuthGrantSummary } from "../store/db.mjs";
+
+function resolveAgentModelMeta(agent) {
+  const detectedThinking = String(agent?.metadata?.detected_thinking || "").trim();
+  const defaultModel = String(agent?.default_model || "").trim();
+  const capabilitiesReported = Boolean(agent?.capabilities_reported);
+  const available = resolveAgentAvailableModels(agent);
+  const defaultModelInvalid = Boolean(
+    capabilitiesReported &&
+      defaultModel &&
+      available.length > 0 &&
+      !available.includes(defaultModel)
+  );
+  return {
+    detected_thinking: detectedThinking,
+    default_model_invalid: defaultModelInvalid,
+    can_refresh_models: agent?.kind === "device-worker",
+  };
+}
 
 // 老库迁移或旧版远端 DeviceDaemon 未上报 thinking_levels 时，按已知 CLI 目录兜底补全，
 // 避免前端把已知支持的 CLI 误判为「不支持」。只有目录明确 mode="none" 才标为 thinking_supported=false。
@@ -68,8 +87,10 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     const localSpec = localCfg ? findCliSpec(localCfg.platform || localCfg.key) : null;
     const thinkingView = resolveAgentThinkingView(a, localSpec);
     const commandError = String(a.metadata?.command_error || "").trim();
+    const modelMeta = resolveAgentModelMeta(a);
     return {
       ...a,
+      ...modelMeta,
       active_task_id: activeTaskByAgent.get(a.id) ?? null,
       thinking_levels: thinkingView.thinking_levels,
       thinking_supported: thinkingView.thinking_supported,
@@ -276,6 +297,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
     const queue_depth = Number(queueMap.get(a.id) || 0);
     const activeTaskId = activeTaskByAgent.get(a.id) ?? null;
     const thinkingView = resolveAgentThinkingView(a);
+    const modelMeta = resolveAgentModelMeta(a);
     const base = {
       id: a.id,
       kind: a.kind,
@@ -296,6 +318,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       default_model: a.default_model,
       detected_model: a.detected_model || "",
       default_thinking: a.default_thinking || "",
+      ...modelMeta,
       thinking_levels: thinkingView.thinking_levels,
       thinking_supported: thinkingView.thinking_supported,
       transport: a.transport,
@@ -309,6 +332,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
     if (actor.kind === "owner") {
       return {
         ...a,
+        ...modelMeta,
         active_task_id: activeTaskId,
         thinking_levels: thinkingView.thinking_levels,
         thinking_supported: thinkingView.thinking_supported,

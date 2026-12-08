@@ -117,6 +117,44 @@ function renderAgentTags(agentIds, agentMap) {
     .join("")}</div>`;
 }
 
+function modelSourceLabel(src) {
+  if (src === "step") return "步骤指定";
+  if (src === "agent_default") return "Agent 默认";
+  if (src === "dispatch") return "派单指定";
+  return "终端默认";
+}
+
+function renderEffectiveStepTargetsHtml(effStep) {
+  const targets = Array.isArray(effStep?.targets) ? effStep.targets : [];
+  if (!targets.length) return "";
+  return `
+    <div class="sch-effective-models">
+      ${targets
+        .map((t) => {
+          const mText = t.effective_model || "跟随终端默认";
+          const srcText = modelSourceLabel(t.model_source);
+          const thinkText = t.effective_thinking
+            ? ` · ${t.effective_thinking}`
+            : t.thinking_source === "embedded"
+              ? " · 内置档位"
+              : "";
+          const isBad = t.model_valid === false;
+          return `
+            <div class="sch-effective-model-item ${isBad ? "is-invalid" : ""}">
+              <div class="row" style="gap:5px;flex-wrap:wrap">
+                ${targets.length > 1 ? `<span class="muted" style="font-size:11px">${escapeHtml(t.agent_name || t.agent_id)}:</span>` : ""}
+                <span class="chip ${isBad ? "pill-danger" : "chip-model"}" style="font-size:11px">${escapeHtml(mText)}${escapeHtml(thinkText)}</span>
+                <span class="tag-subtle">${escapeHtml(srcText)}</span>
+              </div>
+              ${isBad && t.model_error ? `<div class="schedule-snippet is-err" style="font-size:11px;margin-top:3px;white-space:normal">⚠ ${escapeHtml(t.model_error)}</div>` : ""}
+            </div>
+          `;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
 // 统一渲染「本轮过程」（未跑过时展示步骤预览+试跑按钮，有 run 时叠加各步实时状态、产出与就地操作栏）
 function renderRunTabHtml(sch, wfDetail, agentMap) {
   const latestRunId = findLatestRunId(sch);
@@ -127,6 +165,7 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
   const run = wfDetail?.run || null;
   const tasks = Array.isArray(wfDetail?.tasks) ? wfDetail.tasks : [];
   const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
+  const effSteps = Array.isArray(sch.effective_steps) ? sch.effective_steps : [];
   const hasCanonicalSteps = Array.isArray(tpl.steps) && tpl.steps.length > 0;
   const legacyTo = !hasCanonicalSteps && tpl.to ? (Array.isArray(tpl.to) ? tpl.to : [tpl.to]).map(String).filter(Boolean) : [];
   const steps = run
@@ -168,7 +207,12 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
         ${tpl.input_text || sch.summary ? `<div class="muted" style="font-size:12px">${escapeHtml(tpl.input_text || sch.summary)}</div>` : ""}
       </div>`;
 
+  const legacyModelBannerHtml = sch.legacy_top_level_ignored
+    ? `<div class="schedule-snippet is-err" style="white-space:normal;padding:8px 10px;border-radius:8px;background:var(--danger-soft,rgba(239,68,68,.08))">⚠ 检测到旧版顶层模型配置已废除，已拦截自动运行以防静默换模型；请点右上角「编辑」按步骤重新指定模型并保存。</div>`
+    : "";
+
   const timelineHtml = `
+    ${legacyModelBannerHtml}
     <div class="sch-run-timeline">
       ${steps
         .map((st, idx) => {
@@ -176,6 +220,8 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
           const stInfo = stepStatusInfo(run ? (ss.status || "pending") : "pending");
           const stepTasks = run ? tasks.filter((t) => Number(t.step_index) === idx) : [];
           const durationMs = ss.completed_at && ss.started_at ? Math.max(0, Number(ss.completed_at) - Number(ss.started_at)) : null;
+          const effStep = effSteps.find((es) => es && es.key === st.key) || effSteps[idx] || null;
+          const effModelsHtml = renderEffectiveStepTargetsHtml(effStep);
 
           const bodyHtml = stepTasks.length
             ? `<div class="stack-sm" style="margin-top:8px">
@@ -227,6 +273,7 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
                   <span class="muted" style="font-size:11px">${escapeHtml(stInfo.text)}</span>
                 </div>
               </div>
+              ${effModelsHtml}
               ${bodyHtml}
             </div>
           `;
@@ -497,6 +544,7 @@ export function renderScheduleDrawer(root, refreshFn) {
               <span class="status-dot ${hi.dot}" data-sch-drawer-status-dot></span>
               <h2 style="margin:0;font-size:17px" class="truncate">${escapeHtml(sch.name)}</h2>
               <span class="${hi.pill}" data-sch-drawer-health-pill>${escapeHtml(hi.text)}</span>
+              ${sch.has_invalid_model ? `<span class="pill pill-danger">模型配置失效</span>` : ""}
             </div>
             <div class="muted" style="font-size:12px;margin-top:4px">${escapeHtml(sourceLabel)} · ${escapeHtml(formatHumanSchedule(sch))}</div>
             ${auditParts.length ? `<div class="muted" style="font-size:11px;margin-top:3px">${escapeHtml(auditParts.join(" · "))}</div>` : ""}
@@ -526,6 +574,16 @@ export function renderScheduleDrawer(root, refreshFn) {
             : activeTab === "edit"
               ? isHub
                 ? `<form id="sch-drawer-hub-form" class="stack-md" data-sch-edit-panel>
+                    ${
+                      sch.has_invalid_model
+                        ? `<div class="error-banner" style="font-size:12px">检测到模型配置失效：${escapeHtml(
+                            (Array.isArray(sch.effective_steps) ? sch.effective_steps : [])
+                              .flatMap((st) => (Array.isArray(st.targets) ? st.targets : []))
+                              .find((t) => t.model_valid === false && t.model_error)?.model_error ||
+                              "部分步骤配置的模型不在最新可用目录中，请在下方重新选择"
+                          )}</div>`
+                        : ""
+                    }
                     <div class="field">
                       <span>运行周期</span>
                       <div data-sch-time-slot>${renderHumanTimePicker(draft)}</div>

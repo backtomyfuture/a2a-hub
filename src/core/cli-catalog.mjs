@@ -6,7 +6,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { findWinSibling, getWinSpawnExts, isWinSpawnableExt, resolveNodeCmdShim, splitCommandLine } from "./proc.mjs";
-import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "./thinking.mjs";
+import {
+  isThinkingEmbeddedInModel,
+  isValidModelInput,
+  normalizeThinkingLevel,
+  normalizeThinkingLevelsList,
+} from "./thinking.mjs";
 
 function readJsonIfExists(filePath, fallback = null) {
   try {
@@ -52,7 +57,7 @@ export const KNOWN_CLIS = [
     resumeCommand: "{bin} exec resume --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {model_args} {thinking_args} {session} {prompt}",
     timeoutSec: 900,
     approvalPolicy: "never",
-    defaultModels: ["gpt-5.3-codex", "o3"],
+    defaultModels: [],
     thinking: {
       mode: "template",
       template: "-c model_reasoning_effort={level}",
@@ -95,7 +100,7 @@ export const KNOWN_CLIS = [
     resumeCommand: "",
     timeoutSec: 600,
     approvalPolicy: "never",
-    defaultModels: ["gemini-2.5-pro", "gemini-2.5-flash"],
+    defaultModels: [],
     thinking: { mode: "none", levels: [] },
   },
   {
@@ -759,18 +764,68 @@ const JSON_MODEL_PATHS = {
 };
 
 const TOML_MODEL_SPECS = {
-  codex: { parts: [".codex", "config.toml"], key: "model" },
-  grok: { parts: [".grok", "config.toml"], key: "model" },
-  kimi: { parts: [".kimi", "config.toml"], key: "default_model" },
+  codex: { parts: [".codex", "config.toml"], key: "model", thinkingKeys: ["model_reasoning_effort"] },
+  grok: { parts: [".grok", "config.toml"], key: "model", thinkingKeys: ["reasoning_effort", "model_reasoning_effort"] },
+  kimi: { parts: [".kimi", "config.toml"], key: "default_model", thinkingKeys: [] },
 };
 
-function parseAiderConfModel(confPath) {
+const CLI_CONFIG_PATH_PARTS = {
+  ...JSON_MODEL_PATHS,
+  codex: TOML_MODEL_SPECS.codex.parts,
+  grok: TOML_MODEL_SPECS.grok.parts,
+  kimi: TOML_MODEL_SPECS.kimi.parts,
+  droid: [".factory", "settings.json"],
+  pi: [".pi", "agent", "settings.json"],
+  aider: [".aider.conf.yml"],
+  cursor: [".cursor", "cli-config.json"],
+};
+
+// 返回指定 Worker 依赖的本地 CLI 配置文件路径，供守护进程监听 mtime 变化即时重同步。
+export function getCliConfigPathsForWorker(worker, homeDir = os.homedir()) {
+  const needle = typeof worker === "string" ? worker : (worker?.platform || worker?.key || "");
+  const spec = findCliSpec(needle) || (worker?.key ? findCliSpec(worker.key) : null);
+  const parts = spec ? CLI_CONFIG_PATH_PARTS[spec.key] : null;
+  if (!parts) return [];
+  return [path.join(homeDir, ...parts)];
+}
+
+// 仅解析 TOML 顶层键值，遇到首个 [section] 即停止，避免误读 [profiles.xxx] 等分段覆盖配置。
+function parseTopLevelTomlString(tomlPath, tomlKey) {
+  if (!fs.existsSync(tomlPath)) return "";
+  const raw = fs.readFileSync(tomlPath, "utf8");
+  const escapedKey = String(tomlKey || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const keyRe = new RegExp(`^\\s*${escapedKey}\\s*=\\s*(.+)$`);
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (trimmed.startsWith("[")) break;
+    const m = keyRe.exec(trimmed);
+    if (!m) continue;
+    let val = m[1].trim();
+    if ((val.startsWith('"') && val.includes('"', 1)) || (val.startsWith("'") && val.includes("'", 1))) {
+      const q = val[0];
+      const end = val.indexOf(q, 1);
+      return val.slice(1, end).trim();
+    }
+    const hashIdx = val.indexOf("#");
+    if (hashIdx >= 0) val = val.slice(0, hashIdx);
+    val = val.trim();
+    // 跳过内联表、数组等非标量 TOML 值，避免误将结构语法当成模型名
+    if (!val || val.startsWith("{") || val.startsWith("[")) return "";
+    return val;
+  }
+  return "";
+}
+
+function parseAiderConfField(confPath, fieldName = "model") {
   if (!fs.existsSync(confPath)) return "";
   const raw = fs.readFileSync(confPath, "utf8");
+  const escaped = String(fieldName || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const fieldRe = new RegExp(`^${escaped}\\s*:\\s*(.+)$`);
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
-    const m = /^model\s*:\s*(.+)$/.exec(trimmed);
+    const m = fieldRe.exec(trimmed);
     if (!m) continue;
     let val = m[1].trim();
     if ((val.startsWith('"') && val.includes('"', 1)) || (val.startsWith("'") && val.includes("'", 1))) {
@@ -807,16 +862,11 @@ export function detectDefaultModel(key, homeDir = os.homedir()) {
       if (typeof s?.model === "string") return safe(s.model);
     } else if (TOML_MODEL_SPECS[key]) {
       const { parts, key: tomlKey } = TOML_MODEL_SPECS[key];
-      const tomlPath = path.join(homeDir, ...parts);
-      if (fs.existsSync(tomlPath)) {
-        const re = new RegExp(`^\\s*${tomlKey}\\s*=\\s*["']([^"']+)["']`, "m");
-        const m = re.exec(fs.readFileSync(tomlPath, "utf8"));
-        if (m) return safe(m[1]);
-      }
+      return safe(parseTopLevelTomlString(path.join(homeDir, ...parts), tomlKey));
     } else if (key === "droid") {
       const f = readDroidSettings(homeDir);
-      // 新版 Droid 将默认模型写入 sessionDefaultSettings.model，旧版则位于顶层 model / defaultModel
-      for (const cand of [f?.model, f?.defaultModel, f?.sessionDefaultSettings?.model]) {
+      // 新版 Droid 优先将默认模型写入 sessionDefaultSettings.model，仅在其缺失时才回退旧版顶层字段
+      for (const cand of [f?.sessionDefaultSettings?.model, f?.defaultModel, f?.model]) {
         if (typeof cand === "string" && safe(cand)) return safe(cand);
       }
     } else if (key === "pi") {
@@ -824,7 +874,7 @@ export function detectDefaultModel(key, homeDir = os.homedir()) {
       if (typeof p?.defaultModel === "string" && safe(p.defaultModel)) return safe(p.defaultModel);
       if (typeof p?.model === "string") return safe(p.model);
     } else if (key === "aider") {
-      return safe(parseAiderConfModel(path.join(homeDir, ".aider.conf.yml")));
+      return safe(parseAiderConfField(path.join(homeDir, ".aider.conf.yml"), "model"));
     } else if (key === "cursor") {
       const c = readJsonIfExists(path.join(homeDir, ".cursor", "cli-config.json"), null);
       const mid = typeof c?.model === "string" ? c.model : c?.model?.modelId;
@@ -832,6 +882,54 @@ export function detectDefaultModel(key, homeDir = os.homedir()) {
         const trimmed = safe(mid);
         if (trimmed && trimmed !== "default" && trimmed !== "auto") return trimmed;
       }
+    }
+  } catch {}
+  return "";
+}
+
+// 读取本机 CLI 配置文件中的当前默认思考等级（只读，绝不回写）。
+export function detectDefaultThinking(key, homeDir = os.homedir()) {
+  const pickNorm = (cands) => {
+    for (const c of cands) {
+      if (typeof c === "string" && c.trim()) {
+        const norm = normalizeThinkingLevel(c, { strict: false });
+        if (norm) return norm;
+      }
+    }
+    return "";
+  };
+  try {
+    if (key === "droid") {
+      const f = readDroidSettings(homeDir);
+      return pickNorm([f?.sessionDefaultSettings?.reasoningEffort, f?.reasoningEffort, f?.sessionDefaultSettings?.thinkingLevel]);
+    }
+    if (TOML_MODEL_SPECS[key]) {
+      const { parts, thinkingKeys = [] } = TOML_MODEL_SPECS[key];
+      const tomlPath = path.join(homeDir, ...parts);
+      return pickNorm(thinkingKeys.map((tk) => parseTopLevelTomlString(tomlPath, tk)));
+    }
+    if (key === "pi") {
+      const p = readJsonIfExists(path.join(homeDir, ".pi", "agent", "settings.json"), null);
+      return pickNorm([p?.defaultThinkingLevel, p?.thinkingLevel, p?.thinking]);
+    }
+    if (key === "claude") {
+      const s = readJsonIfExists(path.join(homeDir, ".claude", "settings.json"), null);
+      return pickNorm([s?.effortLevel, s?.effort, s?.thinkingLevel]);
+    }
+    if (key === "agy") {
+      const s = readJsonIfExists(path.join(homeDir, ".agy", "settings.json"), null);
+      return pickNorm([s?.effort, s?.effortLevel, s?.thinkingLevel]);
+    }
+    if (key === "opencode") {
+      const s = readJsonIfExists(path.join(homeDir, ".config", "opencode", "opencode.json"), null);
+      return pickNorm([s?.variant, s?.reasoningEffort, s?.thinkingLevel]);
+    }
+    if (key === "copilot") {
+      const s = readJsonIfExists(path.join(homeDir, ".copilot", "config.json"), null);
+      return pickNorm([s?.effort, s?.reasoningEffort, s?.reasoning_effort]);
+    }
+    if (key === "aider") {
+      return pickNorm([parseAiderConfField(path.join(homeDir, ".aider.conf.yml"), "reasoning-effort")]);
     }
   } catch {}
   return "";
@@ -868,8 +966,10 @@ export function detectConfiguredModels(key, homeDir = os.homedir()) {
   return out;
 }
 
-const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
+const OSC_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const MODEL_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{1,120}$/;
+const SPINNER_NOISE_RE = /^(?:fetching|loading|connecting|refreshing|updating|checking)\b/i;
 const MODEL_STOP_WORDS = new Set([
   "id",
   "model",
@@ -905,23 +1005,85 @@ function extractModelCandidate(token) {
   return clean;
 }
 
-function parseCliModelsStdout(stdout) {
-  const cleanText = String(stdout || "").replace(ANSI_ESCAPE_RE, "").trim();
-  if (!cleanText) return [];
+function cleanCliProbeLines(stdout) {
+  const normalized = String(stdout || "").replace(/\r\n/g, "\n");
+  const lines = [];
+  for (const rawLine of normalized.split("\n")) {
+    // 终端 spinner 常用 \r 覆盖同一行进度提示，只保留最后一个 \r 后的最终内容
+    const segment = rawLine.includes("\r") ? rawLine.split("\r").pop() : rawLine;
+    const clean = String(segment || "")
+      .replace(OSC_ESCAPE_RE, "")
+      .replace(ANSI_ESCAPE_RE, "")
+      .trim();
+    if (clean) lines.push(clean);
+  }
+  return lines;
+}
 
-  const out = [];
-  const seen = new Set();
-  const push = (cand) => {
-    const m = extractModelCandidate(cand);
-    if (m && !seen.has(m)) {
-      seen.add(m);
-      out.push(m);
+function parseThinkingCellOption(val) {
+  const s = String(val || "").trim().toLowerCase();
+  if (s === "yes" || s === "true" || s === "1" || s === "enabled" || s === "supported") return { thinking: true };
+  if (s === "no" || s === "false" || s === "0" || s === "disabled" || s === "none" || s === "-") return { thinking: false };
+  return null;
+}
+
+function stripDefaultMarkers(text) {
+  return String(text || "")
+    .replace(/\((?:default|current)\)/gi, "")
+    .replace(/\[default\]/gi, "")
+    .replace(/\s+\*$/, "")
+    .trim();
+}
+
+export function parseCliModelCatalogStdout(stdout, specOrKey = null) {
+  const spec = typeof specOrKey === "string" ? findCliSpec(specOrKey) : specOrKey;
+  const specKey = String(spec?.key || (typeof specOrKey === "string" ? specOrKey : "")).trim().toLowerCase();
+  const lines = cleanCliProbeLines(stdout);
+  if (!lines.length) {
+    return { models: [], model_catalog: [], detected_model: "", authoritative: false };
+  }
+
+  const catalog = [];
+  const byId = new Map();
+  let detectedModel = "";
+
+  const pushEntry = (cand, { label = "", options = null, defaults = null, isDefault = false } = {}) => {
+    const id = extractModelCandidate(cand);
+    if (!id) return;
+    if (isDefault && !detectedModel) {
+      detectedModel = id;
     }
+    let nextOpts = options && typeof options === "object" ? { ...options } : null;
+    if (isThinkingEmbeddedInModel(id, specKey)) {
+      nextOpts = { ...(nextOpts || {}), thinking: false, thinking_embedded: true };
+    }
+    const cleanLabel = label ? stripDefaultMarkers(label).slice(0, 120) : "";
+    const existing = byId.get(id);
+    if (!existing) {
+      if (catalog.length >= 200) return;
+      const entry = {
+        id,
+        ...(cleanLabel ? { label: cleanLabel } : {}),
+        ...(nextOpts ? { options: nextOpts } : {}),
+        ...(defaults && typeof defaults === "object" ? { defaults: { ...defaults } } : {}),
+      };
+      byId.set(id, entry);
+      catalog.push(entry);
+      return;
+    }
+    if (cleanLabel && !existing.label) existing.label = cleanLabel;
+    if (nextOpts) existing.options = { ...(existing.options || {}), ...nextOpts };
+    if (defaults && typeof defaults === "object" && !existing.defaults) existing.defaults = { ...defaults };
   };
 
-  if (cleanText.startsWith("[") || cleanText.startsWith("{")) {
+  const joined = lines.join("\n").trim();
+  if (joined.startsWith("[") || joined.startsWith("{")) {
     try {
-      const parsed = JSON.parse(cleanText);
+      const parsed = JSON.parse(joined);
+      const explicitDef = extractModelCandidate(
+        parsed?.default_model || parsed?.defaultModel || parsed?.default || ""
+      );
+      if (explicitDef) detectedModel = explicitDef;
       const arr = Array.isArray(parsed)
         ? parsed
         : Array.isArray(parsed?.models)
@@ -931,31 +1093,82 @@ function parseCliModelsStdout(stdout) {
             : [];
       if (arr.length > 0) {
         for (const item of arr) {
-          if (typeof item === "string") push(item);
-          else if (item && typeof item === "object") push(item.id || item.model || item.name || "");
+          if (typeof item === "string") {
+            pushEntry(item);
+          } else if (item && typeof item === "object") {
+            pushEntry(item.id || item.model || item.name || "", {
+              label: item.label || item.displayName || "",
+              options: item.options,
+              defaults: item.defaults,
+              isDefault: Boolean(item.default || item.isDefault),
+            });
+          }
         }
-        return out.slice(0, 200);
+        return {
+          models: catalog.map((m) => m.id),
+          model_catalog: catalog,
+          detected_model: detectedModel,
+          authoritative: catalog.length > 0,
+        };
       }
     } catch {}
   }
 
-  let modelColIdx = -1;
-  for (const rawLine of cleanText.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || /^[-=+─│┌┐└┘├┤┬┴┼*#\s]+$/.test(line) || line.startsWith("#")) continue;
+  const starLineCount = lines.filter((l) => /^\*\s+/.test(l)).length;
+  const hasNonStarContent = lines.some(
+    (l) =>
+      !/^\*\s+/.test(l) &&
+      !/^[-=+─│┌┐└┘├┤┬┴┼*#\s]+$/.test(l) &&
+      !l.startsWith("#") &&
+      !SPINNER_NOISE_RE.test(l) &&
+      !/^default\s+model\s*:/i.test(l) &&
+      !/^available\s+models\s*:?$/i.test(l)
+  );
+  // 仅当整段输出里恰好只有 1 行以 "* " 开头且同时存在其他非星号模型行时，才视为默认模型标记，
+  // 避免普通 Markdown 星号项目符号列表被误判为默认模型。
+  const allowStarAsDefault = starLineCount === 1 && hasNonStarContent;
 
-    // 表格输出（竖线分列或双空格/制表符分列）先探测模型列名，再取对应列。
+  let modelColIdx = -1;
+  let thinkingColIdx = -1;
+  let labelColIdx = -1;
+  for (const line of lines) {
+    if (!line || /^[-=+─│┌┐└┘├┤┬┴┼*#\s]+$/.test(line) || line.startsWith("#")) continue;
+    if (SPINNER_NOISE_RE.test(line)) continue;
+
+    // 识别形如 "Default model: grok-4" 的默认模型行
+    const defLineMatch = /^default\s+model\s*:\s*(\S+)/i.exec(line);
+    if (defLineMatch) {
+      const cand = extractModelCandidate(defLineMatch[1]);
+      if (cand) {
+        detectedModel = cand;
+        pushEntry(cand, { isDefault: true });
+      }
+      continue;
+    }
+
+    const isStarMarked = /^\*\s+/.test(line) && allowStarAsDefault;
+    const isDefaultTagged = isStarMarked || /\((?:default|current)\)|\[default\]/i.test(line) || /\s+\*$/.test(line);
+
+    // 表格输出（竖线分列或双空格/制表符分列）先探测模型列与 thinking 列，再取对应列。
     if (line.includes("|") || line.includes("│")) {
       const cells = line.split(/[|│]/).map((c) => c.trim()).filter(Boolean);
       if (!cells.length) continue;
       if (cells.every((c) => /^[-:]+$/.test(c))) continue;
       const hdrIdx = cells.findIndex((c) => /^(model|id|model[_\s-]?id)$/i.test(c));
-      if (hdrIdx >= 0 && cells.some((c) => /^(provider|context|thinking|name|description)$/i.test(c))) {
+      if (hdrIdx >= 0 && cells.some((c) => /^(provider|context|thinking|reasoning|name|label|description)$/i.test(c))) {
         modelColIdx = hdrIdx;
+        thinkingColIdx = cells.findIndex((c) => /^(thinking|reasoning)$/i.test(c));
+        labelColIdx = cells.findIndex((c) => /^(label|name|description)$/i.test(c));
         continue;
       }
       const targetCell = modelColIdx >= 0 && cells[modelColIdx] !== undefined ? cells[modelColIdx] : cells[0];
-      push(targetCell.split(/\s+/)[0]);
+      const thinkingOpt = thinkingColIdx >= 0 ? parseThinkingCellOption(cells[thinkingColIdx]) : null;
+      const labelText = labelColIdx >= 0 && labelColIdx !== modelColIdx ? cells[labelColIdx] || "" : "";
+      pushEntry(targetCell.split(/\s+/)[0], {
+        label: labelText,
+        options: thinkingOpt,
+        isDefault: isDefaultTagged,
+      });
       continue;
     }
 
@@ -963,42 +1176,72 @@ function parseCliModelsStdout(stdout) {
     const cols = stripped.split(/\s{2,}|\t+/).map((c) => c.trim()).filter(Boolean);
     if (cols.length >= 2) {
       const hdrIdx = cols.findIndex((c) => /^(model|id|model[_\s-]?id)$/i.test(c));
-      if (hdrIdx >= 0 && cols.some((c) => /^(provider|context|thinking|name|description)$/i.test(c))) {
+      if (hdrIdx >= 0 && cols.some((c) => /^(provider|context|thinking|reasoning|name|label|description)$/i.test(c))) {
         modelColIdx = hdrIdx;
+        thinkingColIdx = cols.findIndex((c) => /^(thinking|reasoning)$/i.test(c));
+        labelColIdx = cols.findIndex((c) => /^(label|name|description)$/i.test(c));
         continue;
       }
-      const targetCell = modelColIdx >= 0 && cols[modelColIdx] !== undefined ? cols[modelColIdx] : cols[0];
-      push(targetCell.split(/\s+/)[0]);
+      if (modelColIdx >= 0) {
+        const targetCell = cols[modelColIdx] !== undefined ? cols[modelColIdx] : cols[0];
+        const thinkingOpt = thinkingColIdx >= 0 ? parseThinkingCellOption(cols[thinkingColIdx]) : null;
+        const labelText = labelColIdx >= 0 && labelColIdx !== modelColIdx ? cols[labelColIdx] || "" : "";
+        pushEntry(targetCell.split(/\s+/)[0], {
+          label: labelText,
+          options: thinkingOpt,
+          isDefault: isDefaultTagged,
+        });
+      } else {
+        // 如 agy models 输出 "id\tlabel" 或 "id   label"
+        const firstTok = stripDefaultMarkers(cols[0]).split(/\s+/)[0];
+        const labelText = cols[1] && !/^\((?:default|current)\)$/i.test(cols[1]) ? cols[1] : "";
+        pushEntry(firstTok, {
+          label: labelText,
+          isDefault: isDefaultTagged,
+        });
+      }
       continue;
     }
 
     const parts = stripped.split(/\s+/);
     if (parts.length === 1) {
-      push(parts[0]);
+      pushEntry(parts[0], { isDefault: isDefaultTagged });
       continue;
     }
+    const dashMatch = /^\s*[-–—]\s+(.+)$/.exec(stripped.slice(parts[0].length));
     // 形如 "claude-4-sonnet - description" 或首 token 明显是模型标识符的行才采集，避免误采自然语言提示。
-    if (/^\s*[-–—]\s+/.test(stripped.slice(parts[0].length)) || /[-_./:@0-9]/.test(parts[0])) {
-      push(parts[0]);
+    if (dashMatch || /[-_./:@0-9]/.test(parts[0])) {
+      pushEntry(parts[0], {
+        label: dashMatch ? dashMatch[1] : "",
+        isDefault: isDefaultTagged,
+      });
     }
   }
-  return out.slice(0, 200);
+
+  return {
+    models: catalog.map((m) => m.id),
+    model_catalog: catalog,
+    detected_model: detectedModel,
+    authoritative: catalog.length > 0,
+  };
 }
 
 // 默认 15s（上限 30s）：部分 CLI（如 agy models）需联网拉取目录，耗时常达 8~10s，4s 容易误超时。
 const DEFAULT_PROBE_MODELS_TIMEOUT_MS = 15000;
 const MAX_PROBE_MODELS_TIMEOUT_MS = 30000;
 
-// 按需异步探测本地 CLI 支持的模型列表；使用 execFile 避免 shell 注入，失败静默返回 []。
-export async function probeCliModels(
+// 按需异步探测本地 CLI 的结构化模型目录；使用 execFile 避免 shell 注入，失败静默返回空非权威结构。
+export async function probeCliModelCatalog(
   specOrKey,
   binPath = "",
-  { timeoutMs = DEFAULT_PROBE_MODELS_TIMEOUT_MS, execFileFn = null } = {}
+  { timeoutMs = DEFAULT_PROBE_MODELS_TIMEOUT_MS, execFileFn = null, signal = null } = {}
 ) {
+  const empty = { models: [], model_catalog: [], detected_model: "", authoritative: false };
   try {
+    if (signal?.aborted) return empty;
     const spec = typeof specOrKey === "string" ? findCliSpec(specOrKey) : specOrKey;
     if (!spec || !Array.isArray(spec.modelsCommand) || spec.modelsCommand.length === 0) {
-      return [];
+      return empty;
     }
     let resolvedBin = String(binPath || "").trim();
     if (resolvedBin.startsWith('"') && resolvedBin.endsWith('"') && resolvedBin.length >= 2) {
@@ -1007,7 +1250,7 @@ export async function probeCliModels(
     if (!resolvedBin) {
       resolvedBin = resolveSpecBinary(spec) || "";
     }
-    if (!resolvedBin) return [];
+    if (!resolvedBin) return empty;
 
     const args = spec.modelsCommand.map((a) => String(a));
     const timeout = Math.min(
@@ -1026,17 +1269,32 @@ export async function probeCliModels(
       runner(
         execTarget,
         execArgs,
-        { timeout, maxBuffer: 1024 * 1024, windowsHide: true },
+        {
+          timeout,
+          maxBuffer: 1024 * 1024,
+          windowsHide: true,
+          ...(signal ? { signal } : {}),
+        },
         (err, out) => {
           if (err) return resolve("");
           resolve(String(out || ""));
         }
       );
     });
-    return parseCliModelsStdout(stdout);
+    return parseCliModelCatalogStdout(stdout, spec);
   } catch {
-    return [];
+    return empty;
   }
+}
+
+// 兼容旧调用方：仅返回模型 ID 字符串列表。
+export async function probeCliModels(
+  specOrKey,
+  binPath = "",
+  opts = {}
+) {
+  const res = await probeCliModelCatalog(specOrKey, binPath, opts);
+  return res.models;
 }
 
 export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homedir(), defaultCwd = os.homedir() } = {}) {
@@ -1045,6 +1303,7 @@ export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homed
     const binPath = resolveSpecBinary(spec, whichFn);
     if (!binPath) continue;
     const detectedModel = detectDefaultModel(spec.key, homeDir);
+    const detectedThinking = detectDefaultThinking(spec.key, homeDir);
     const configuredModels = detectConfiguredModels(spec.key, homeDir);
     const models = [
       ...new Set(
@@ -1070,10 +1329,11 @@ export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homed
       skills: [...spec.skills],
       tools: [...spec.tools],
       models,
-      // 探测到本机默认模型时预填 default_model，方便中台直接选改或沿用；未探测到则留空跟随工具自身默认
-      default_model: detectedModel,
+      // SSOT 边界：default_model / default_thinking 唯一权威在中台 agents 表，本机发现阶段一律留空跟随终端自身默认
+      default_model: "",
       detected_model: detectedModel,
       default_thinking: "",
+      detected_thinking: detectedThinking,
       thinking_levels: [...thinking.levels],
       thinking,
       model_flag: spec.modelFlag,
@@ -1115,26 +1375,13 @@ export function mergeDiscoveredWorkers(
   for (const w of existing) {
     seenKeys.add(w.key);
     if (force && discoveredByKey.has(w.key)) {
-      // force 仅用于刷新内置命令模板与能力定义，保留用户已显式设置的默认模型与默认思考等级偏好。
+      // force 刷新内置命令模板与最新能力快照，不再把 detected_model 塞进 default_model，也不粘连历史僵尸模型
       const fresh = discoveredByKey.get(w.key);
-      const keepModel = typeof w.default_model === "string" && w.default_model.trim() ? w.default_model.trim() : "";
-      const keepThinking = normalizeThinkingLevel(w.default_thinking || "");
-      const mergedModels = [
-        ...new Set(
-          [
-            fresh.detected_model,
-            keepModel,
-            ...(Array.isArray(fresh.models) ? fresh.models : []),
-          ]
-            .map((m) => String(m || "").trim())
-            .filter(Boolean)
-        ),
-      ];
       const next = {
         ...fresh,
-        default_model: keepModel || fresh.default_model || "",
-        default_thinking: keepThinking || fresh.default_thinking || "",
-        models: mergedModels,
+        default_model: "",
+        default_thinking: "",
+        models: Array.isArray(fresh.models) ? [...fresh.models] : [],
       };
       workers.push(next);
       updated.push(next);
@@ -1170,27 +1417,117 @@ export function mergeDiscoveredWorkers(
   return { workers, added, updated, repaired };
 }
 
-// 为旧版 workers.json 兜底补全 detected_model / default_thinking / thinking_levels，使老配置无需重扫即可上报完整能力。
-export function enrichWorkerSyncEntry(worker, { homeDir = os.homedir(), commandError = undefined } = {}) {
+function normalizeProbedCatalogInput(probedCatalog, specKey) {
+  if (!probedCatalog) return [];
+  const rawList = Array.isArray(probedCatalog)
+    ? probedCatalog
+    : Array.isArray(probedCatalog.model_catalog)
+      ? probedCatalog.model_catalog
+      : Array.isArray(probedCatalog.models)
+        ? probedCatalog.models
+        : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    if (!item) continue;
+    const id = typeof item === "string" ? item.trim() : String(item.id || item.model || "").trim();
+    if (!id || !isValidModelInput(id) || seen.has(id)) continue;
+    seen.add(id);
+    let options = typeof item === "object" && item.options && typeof item.options === "object"
+      ? { ...item.options }
+      : null;
+    if (isThinkingEmbeddedInModel(id, specKey)) {
+      options = { ...(options || {}), thinking: false, thinking_embedded: true };
+    }
+    const entry = { id };
+    if (typeof item === "object" && item.label) entry.label = String(item.label).trim().slice(0, 120);
+    if (options) entry.options = options;
+    if (typeof item === "object" && item.defaults && typeof item.defaults === "object") {
+      entry.defaults = { ...item.defaults };
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+// 始终实时探测本地 CLI 配置文件并返回同步载荷；绝不携带 default_model / default_thinking，守住中台 SSOT 单向边界。
+export function enrichWorkerSyncEntry(worker, opts = {}) {
   if (!worker || !worker.key) return worker;
+  const {
+    homeDir = os.homedir(),
+    commandError = undefined,
+    probedCatalog = null,
+    probedDefaultModel = "",
+    capabilitiesReported = undefined,
+    preserveExistingCatalog = false,
+    forceClearCapabilities = false,
+  } = opts || {};
   const spec = findCliSpec(worker.platform || worker.key);
-  const detectedModel =
-    worker.detected_model !== undefined && String(worker.detected_model).trim() !== ""
-      ? String(worker.detected_model).trim()
-      : (spec ? detectDefaultModel(spec.key, homeDir) : "");
-  const defaultThinking = normalizeThinkingLevel(worker.default_thinking || "");
+  const specKey = spec?.key || String(worker.platform || worker.key || "").trim().toLowerCase();
+
+  // 始终实时重读本机配置，不复用 worker.detected_model 旧缓存
+  const liveDetectedModel = spec
+    ? detectDefaultModel(spec.key, homeDir)
+    : sanitizeDetectedModel(worker.detected_model || "");
+  const probedObjDefault =
+    probedCatalog && !Array.isArray(probedCatalog) && typeof probedCatalog === "object"
+      ? probedCatalog.detected_model
+      : "";
+  const probedDef = sanitizeDetectedModel(probedDefaultModel || probedObjDefault || "");
+  const detectedModel = liveDetectedModel || probedDef || "";
+  const detectedThinking = spec
+    ? detectDefaultThinking(spec.key, homeDir)
+    : normalizeThinkingLevel(worker.detected_thinking || "");
+
   const rawLevels = Array.isArray(worker.thinking_levels)
     ? worker.thinking_levels
     : (Array.isArray(worker.thinking?.levels)
         ? worker.thinking.levels
         : (Array.isArray(spec?.thinking?.levels) ? spec.thinking.levels : []));
   const thinkingLevels = normalizeThinkingLevelsList(rawLevels);
+
+  const normalizedProbed = normalizeProbedCatalogInput(probedCatalog, specKey);
+  const explicitReported = capabilitiesReported !== undefined
+    ? Boolean(capabilitiesReported)
+    : (probedCatalog && !Array.isArray(probedCatalog) && typeof probedCatalog === "object" && probedCatalog.authoritative !== undefined
+        ? Boolean(probedCatalog.authoritative)
+        : normalizedProbed.length > 0);
+  const isAuthoritative = Boolean(explicitReported && normalizedProbed.length > 0);
+
+  let models;
+  let modelCatalog;
+  let finalReported;
+  if (isAuthoritative) {
+    finalReported = true;
+    modelCatalog = normalizedProbed;
+    models = normalizedProbed.map((m) => m.id);
+  } else {
+    finalReported = false;
+    modelCatalog = [];
+    if (spec) {
+      const configured = detectConfiguredModels(spec.key, homeDir);
+      const base = spec.modelsCommand?.length
+        ? [detectedModel, ...(Array.isArray(worker.models) ? worker.models : [])]
+        : [detectedModel, ...configured, ...(spec.defaultModels || [])];
+      models = [
+        ...new Set(base.map((m) => String(m || "").trim()).filter((m) => m && isValidModelInput(m))),
+      ];
+    } else {
+      models = Array.isArray(worker.models) ? worker.models : [];
+    }
+  }
+
   const baseMeta = worker.metadata && typeof worker.metadata === "object" ? { ...worker.metadata } : {};
   if (commandError !== undefined) {
     const cleanErr = sanitizeCommandError(commandError);
     if (cleanErr) baseMeta.command_error = cleanErr;
     else delete baseMeta.command_error;
   }
+  if (detectedThinking) baseMeta.detected_thinking = detectedThinking;
+  else delete baseMeta.detected_thinking;
+
+  // 未探测态且要求保留已有权威目录时，省略 capabilities_reported 与 model_catalog，防止把中台权威态降级清空
+  const omitCatalogFields = !isAuthoritative && preserveExistingCatalog && !forceClearCapabilities;
   return {
     key: worker.key,
     name: worker.name || worker.key,
@@ -1199,11 +1536,18 @@ export function enrichWorkerSyncEntry(worker, { homeDir = os.homedir(), commandE
     summary: worker.summary || "",
     skills: Array.isArray(worker.skills) ? worker.skills : [],
     tools: Array.isArray(worker.tools) ? worker.tools : [],
-    models: Array.isArray(worker.models) ? worker.models : [],
-    default_model: worker.default_model || "",
+    models,
+    ...(omitCatalogFields
+      ? {}
+      : {
+          model_catalog: modelCatalog,
+          capabilities_reported: finalReported,
+          ...(forceClearCapabilities ? { force_clear_capabilities: true } : {}),
+        }),
     detected_model: detectedModel,
-    default_thinking: defaultThinking,
+    detected_thinking: detectedThinking,
     thinking_levels: thinkingLevels,
+    metadata: baseMeta,
     approval_policy: worker.approval_policy || "never",
     enabled: worker.enabled !== false,
     ...(Object.keys(baseMeta).length ? { metadata: baseMeta } : {}),
@@ -1213,7 +1557,14 @@ export function enrichWorkerSyncEntry(worker, { homeDir = os.homedir(), commandE
 // 共享「校验 + 上报条目构造」入口，供 DeviceDaemon 与本机 Hub 路由（scan / probe-models / add-worker）统一调用。
 export function buildValidatedWorkerSyncEntry(
   worker,
-  { homeDir = os.homedir(), env = process.env, platform = process.platform, fsImpl = fs, validateFn = validateWorkerCommand } = {}
+  {
+    homeDir = os.homedir(),
+    env = process.env,
+    platform = process.platform,
+    fsImpl = fs,
+    validateFn = validateWorkerCommand,
+    ...enrichOpts
+  } = {}
 ) {
   if (!worker || !worker.key) return worker;
   let commandError = "";
@@ -1223,5 +1574,5 @@ export function buildValidatedWorkerSyncEntry(
       commandError = sanitizeCommandError(check.reason || "本地命令不可执行");
     }
   }
-  return enrichWorkerSyncEntry(worker, { homeDir, commandError });
+  return enrichWorkerSyncEntry(worker, { ...enrichOpts, homeDir, commandError });
 }

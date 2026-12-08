@@ -843,8 +843,9 @@ test("Web Console schedules view, drawer & modal: human picker, editing Edge omi
   const modalEl = makeMockContainer();
   renderScheduleModal(modalEl, async () => {});
   assert.ok(modalEl.innerHTML.includes('id="sch-modal-hub-form"'));
-  assert.ok(modalEl.innerHTML.includes("高级选项"));
-  assert.ok(modalEl.innerHTML.includes('name="thinking_level"') && modalEl.innerHTML.includes('name="timezone"') && modalEl.innerHTML.includes('name="timeout_sec"'));
+  assert.ok(modalEl.innerHTML.includes("高级选项（时区 / 超时）"));
+  assert.ok(modalEl.innerHTML.includes('name="timezone"') && modalEl.innerHTML.includes('name="timeout_sec"'));
+  assert.equal(modalEl.innerHTML.includes('data-sch-adv="thinkingLevel"'), false, "方案 B: 高级选项不再提供全局 thinking_level");
   assert.equal(modalEl.innerHTML.includes('name="misfire_policy"'), false, "精简版中台定时表单不再暴露 misfire_policy");
   assert.equal(modalEl.innerHTML.includes('name="overlap_policy"'), false, "精简版中台定时表单不再暴露 overlap_policy");
   assert.ok(modalEl.innerHTML.includes("data-sch-preview-text"));
@@ -2272,8 +2273,10 @@ test("Issue #87 Hub 定时统一分步工作流：单步简写、1+1收尾、静
     assert.equal(shortSch.task_template.mode, undefined);
     assert.equal(shortSch.task_template.steps.length, 1);
     assert.deepEqual(shortSch.task_template.steps[0].agents, ["w1"]);
-    assert.equal(shortSch.task_template.model, "gpt-5");
-    assert.equal(shortSch.task_template.thinking_level, "medium");
+    assert.equal(shortSch.task_template.model, undefined, "方案B: 顶层不再保留 model");
+    assert.equal(shortSch.task_template.thinking_level, undefined, "方案B: 顶层不再保留 thinking_level");
+    assert.equal(shortSch.task_template.steps[0].model, "gpt-5", "单步简写 model 应自动下沉到 steps[0]");
+    assert.equal(shortSch.task_template.steps[0].thinking_level, "medium", "单步简写 thinking_level 应自动下沉到 steps[0]");
     assert.deepEqual(shortSch.task_template.params, { scope: "prod" });
     assert.equal(shortSch.context_mode, "per_run", "中台定时固定每轮独立记录");
     const shortView = rt.schedules.listWithStatus().find((s) => s.id === "short-to-1");
@@ -2283,6 +2286,8 @@ test("Issue #87 Hub 定时统一分步工作流：单步简写、1+1收尾、静
     const shortTrig = rt.schedules.triggerNow("__hub__", "short-to-1", { now: baseNow });
     assert.ok(shortTrig.workflow_run?.id);
     assert.equal(shortTrig.tasks.length, 1);
+    assert.equal(shortTrig.tasks[0].model, "gpt-5");
+    assert.equal(shortTrig.tasks[0].thinking_level, "medium");
     assert.equal(shortTrig.tasks[0].input_text, "请检查服务状态并只回报异常", "单步无自定义指令时不得套【协作总目标】壳");
     assert.equal(shortTrig.tasks[0].source, "workflow");
 
@@ -2378,7 +2383,8 @@ test("Issue #87 Hub 定时统一分步工作流：单步简写、1+1收尾、静
       ["空agents", { input_text: "x", steps: [{ name: "空", agents: [] }] }, "missing_step_agents"],
       ["非白名单字段", { input_text: "x", steps: [{ name: "坏字段", agents: ["w1"], extra_foo: 1 }] }, "invalid_step_field"],
       ["步骤不允许confirm_after", { input_text: "x", steps: [{ name: "卡点", agents: ["w1"], confirm_after: true }] }, "invalid_step_field"],
-      ["步骤不允许model", { input_text: "x", steps: [{ name: "单步模型", agents: ["w1"], model: "gpt-5" }] }, "invalid_step_field"],
+      ["多步顶层不允许model", { input_text: "x", model: "gpt-5", steps: [{ name: "步1", agents: ["w1"] }] }, "deprecated_template_field"],
+      ["多步顶层不允许thinking_level", { input_text: "x", thinking_level: "high", steps: [{ name: "步1", agents: ["w1"] }] }, "deprecated_template_field"],
       ["步骤name为非法对象不抛500", { input_text: "x", steps: [{ name: { toString: 1 }, agents: ["w1"] }] }, "invalid_step"],
       ["步骤含EXEC_CONTROL_KEYS", { input_text: "x", steps: [{ name: "注入", agents: ["w1"], command: "rm -rf /" }] }, "exec_control_key_forbidden"],
       ["废除mode字段", { input_text: "x", mode: "direct", steps: [{ agents: ["w1"] }] }, "invalid_mode"],

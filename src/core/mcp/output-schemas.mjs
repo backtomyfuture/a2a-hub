@@ -55,12 +55,32 @@ const fileObject = objectOpen({
   size: { type: "number" },
 }, ["id", "uri", "name", "size"]);
 
+const effectiveStepTargetObject = objectOpen({
+  agent_id: { type: "string" },
+  effective_model: { type: "string" },
+  model_source: { type: "string" },
+  effective_thinking: { type: "string" },
+  thinking_source: { type: "string" },
+  model_valid: { type: "boolean" },
+}, ["agent_id", "effective_model", "model_source", "effective_thinking", "thinking_source", "model_valid"]);
+
+const effectiveStepObject = objectOpen({
+  key: { type: "string" },
+  name: { type: "string" },
+  is_summarize: { type: "boolean" },
+  agents: { type: "array", items: { type: "string" } },
+  targets: { type: "array", items: effectiveStepTargetObject },
+}, ["key", "name", "is_summarize", "agents", "targets"]);
+
 const scheduleObject = objectOpen({
   id: { type: "string" },
   agent_id: { type: "string" },
   enabled: { type: "boolean" },
   next_expected_at: numberOrNull,
   last_run: { type: ["object", "null"] },
+  effective_steps: { type: "array", items: effectiveStepObject },
+  has_invalid_model: { type: "boolean" },
+  legacy_top_level_ignored: { type: "boolean" },
 }, ["id"]);
 
 const workflowObject = objectOpen({

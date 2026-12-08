@@ -10,7 +10,7 @@ import crypto from "node:crypto";
 import { randomId } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { actorCanReadTask, actorCanSeeTask, deviceOwnsAgent, isSelfIdentifiedSender } from "./access.mjs";
-import { assertAgentAcceptsDispatch } from "./capabilities.mjs";
+import { assertAgentAcceptsDispatch, resolveEffectiveDispatchConfig } from "./capabilities.mjs";
 import { controlKeysIn } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
 import { evaluateReceiptQuality } from "./task-present.mjs";
@@ -148,27 +148,33 @@ export class WorkflowService {
     );
   }
 
-  _validateTargets(agentIds, { model = "" } = {}) {
+  _validateTargets(agentIds, { model = "", stepLabel = "", overrideSource = "step" } = {}) {
     const ids = [
       ...new Set(
         (Array.isArray(agentIds) ? agentIds : [agentIds]).map((x) => String(x || "").trim()).filter(Boolean)
       ),
     ];
+    const stepPrefix = stepLabel ? `${stepLabel} · ` : "";
     if (!ids.length) {
-      throw makeHttpError("每个步骤至少需要指定 1 位执行 Agent", 400, "missing_step_agents");
+      throw makeHttpError(`${stepPrefix}每个步骤至少需要指定 1 位执行 Agent`, 400, "missing_step_agents");
     }
     for (const id of ids) {
       const ag = this.store.getAgent(id);
-      if (!ag) throw makeHttpError(`目标 Agent 不存在: ${id}`, 404, "agent_not_found");
-      if (ag.kind === "controller") throw makeHttpError(`控制端不可作为执行 Agent: ${ag.name || id}`, 400, "controller_cannot_receive_tasks");
-      if (!ag.enabled) throw makeHttpError(`目标 Agent 已暂停: ${ag.name || id}`, 409, "agent_paused");
+      if (!ag) throw makeHttpError(`${stepPrefix}目标 Agent 不存在: ${id}`, 404, "agent_not_found");
+      if (ag.kind === "controller") throw makeHttpError(`${stepPrefix}控制端不可作为执行 Agent: ${ag.name || id}`, 400, "controller_cannot_receive_tasks");
+      if (!ag.enabled) throw makeHttpError(`${stepPrefix}目标 Agent 已暂停: ${ag.name || id}`, 409, "agent_paused");
       if (ag.device_id) {
         const dev = this.store.getDevice(ag.device_id);
         if (dev && !dev.enabled) {
-          throw makeHttpError(`目标设备已暂停: ${dev.name || dev.id}`, 409, "device_paused");
+          throw makeHttpError(`${stepPrefix}目标设备已暂停: ${dev.name || dev.id}`, 409, "device_paused");
         }
       }
-      assertAgentAcceptsDispatch(ag, { model });
+      const resolved = resolveEffectiveDispatchConfig(ag, { model, overrideSource });
+      assertAgentAcceptsDispatch(ag, {
+        model: resolved.effective_model,
+        stepLabel,
+        modelSource: resolved.model_source,
+      });
     }
     return ids;
   }
@@ -516,7 +522,10 @@ export class WorkflowService {
 
     try {
       return this.store.transaction(() => {
-        const targets = this._validateTargets(step.agents);
+        const targets = this._validateTargets(step.agents, {
+          model: String(step.model || "").trim(),
+          stepLabel: `第 ${stepIndex + 1} 步（${step.name}）`,
+        });
         const { inputText, attachments, trustedFileIds, createdFileIds } = this._buildStepInput(run, stepIndex, {
           confirmNote,
           feedback,
@@ -671,7 +680,8 @@ export class WorkflowService {
         if (forbidden.length) {
           throw makeHttpError(`步骤参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
         }
-        const validTargets = this._validateTargets(rawAgents, { model: String(st.model || "").trim() });
+        const rawAgentsList = Array.isArray(rawAgents) ? rawAgents : rawAgents ? [rawAgents] : [];
+        const dedupAgents = [...new Set(rawAgentsList.map((x) => String(x || "").trim()).filter(Boolean))];
         const effTimeoutSec = st.timeout_sec !== undefined ? st.timeout_sec : timeoutSec;
         const effMaxRetries = st.max_retries !== undefined ? st.max_retries : maxRetries;
         const overrideInstr = instructionOverrides?.[st.key] ?? instructionOverrides?.[String(i)];
@@ -690,8 +700,8 @@ export class WorkflowService {
           ...st,
           instruction: effInstruction,
           confirm_after: effConfirmAfter,
-          agents: validTargets,
-          mode: validTargets.length > 1 ? "parallel" : st.mode,
+          agents: dedupAgents,
+          mode: dedupAgents.length > 1 ? "parallel" : st.mode,
           model: String(st.model || "").trim(),
           thinking_level: st.thinking_level || defaultThinking,
           priority: safePriority,
@@ -703,6 +713,17 @@ export class WorkflowService {
 
       if (!activeSteps.length) {
         throw makeHttpError("请至少保留 1 个待执行的协作步骤", 400, "no_active_steps");
+      }
+
+      // 整轮起点 Fail-Closed 全步预检：在步骤 0 落库前校验每一步（含执行步与收尾步），任一步不合法立即报错
+      for (let idx = 0; idx < activeSteps.length; idx++) {
+        const st = activeSteps[idx];
+        const validTargets = this._validateTargets(st.agents, {
+          model: String(st.model || "").trim(),
+          stepLabel: `第 ${idx + 1} 步（${st.name}）`,
+        });
+        st.agents = validTargets;
+        st.mode = validTargets.length > 1 ? "parallel" : st.mode;
       }
 
       const reqContextId = String(contextId || "").trim();
@@ -793,6 +814,10 @@ export class WorkflowService {
     to,
     summarizeBy,
     summarizePrompt = "",
+    summarizeModel = "",
+    summarize_model = "",
+    summarizeThinkingLevel = "",
+    summarize_thinking_level = "",
     title = "",
     inputText = "",
     params = {},
@@ -822,6 +847,12 @@ export class WorkflowService {
     if (!isValidModelInput(model)) {
       throw makeHttpError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
     }
+    const effSumModel = String(summarizeModel || summarize_model || "").trim();
+    if (!isValidModelInput(effSumModel)) {
+      throw makeHttpError(`非法模型参数: ${String(effSumModel).slice(0, 40)}`, 400, "invalid_model");
+    }
+    const rawSumThinking = summarizeThinkingLevel !== "" ? summarizeThinkingLevel : summarize_thinking_level;
+    const normSumThinking = normalizeThinkingLevel(rawSumThinking, { strict: true });
 
     const safeParams = params && typeof params === "object" && !Array.isArray(params) ? params : {};
     const forbidden = controlKeysIn(safeParams);
@@ -855,7 +886,8 @@ export class WorkflowService {
         agents: [sumId],
         confirm_after: false,
         optional: false,
-        thinking_level: normThinking,
+        ...(effSumModel ? { model: effSumModel } : {}),
+        thinking_level: normSumThinking || normThinking,
       },
     ];
 
@@ -924,7 +956,14 @@ export class WorkflowService {
           throw makeHttpError("该记录中存在未结束的多步协作，请先完成或终止后再发起临时接力", 409, "active_workflow_exists");
         }
 
-        const targets = this._validateTargets(to);
+        const sumIdPreview = String(summarizeBy || "").trim();
+        const targets = this._validateTargets(to, {
+          model: String(model || "").trim(),
+          ...(sumIdPreview ? { stepLabel: "第 1 步（多方并行接力）", overrideSource: "step" } : { overrideSource: "dispatch" }),
+        });
+        if (sumIdPreview) {
+          this._validateTargets([sumIdPreview], { stepLabel: "第 2 步（综合汇总结论）", overrideSource: "step" });
+        }
         // 先按调用方真实权限校验新上传的附件，防止越权引用
         const { attachments: callerAtts, fileIds: callerFileIds } = this.taskService._resolveAttachments(attachments, {
           actor,

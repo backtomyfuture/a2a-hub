@@ -102,6 +102,7 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
         <div class="row device-node-actions">
           <button type="button" class="btn btn-sm btn-primary" data-dev-add-worker="${escapeHtml(d.id)}">${uiIcon("plus", 12)} 添加本地工具</button>
           <button type="button" class="btn btn-sm btn-secondary" data-dev-scan-workers="${escapeHtml(d.id)}">${uiIcon("scan", 12)} 扫描本机工具</button>
+          <button type="button" class="btn btn-sm btn-secondary" data-dev-refresh-models="${escapeHtml(d.id)}" title="刷新该电脑上各工具的可用模型与默认配置">${uiIcon("retry", 12)} 刷新模型</button>
           <button type="button" class="btn btn-sm btn-secondary" data-dev-toggle="${escapeHtml(d.id)}" data-dev-enabled="${d.enabled ? "1" : "0"}">
             ${d.enabled ? `${uiIcon("pause", 12)} 暂停电脑` : `${uiIcon("play", 12)} 恢复电脑`}
           </button>
@@ -338,6 +339,28 @@ function bindAgentListEvents(listRoot, refreshFn) {
         }
       } catch (err) {
         showToast(err.message, true);
+      }
+    });
+  });
+
+  listRoot.querySelectorAll("[data-dev-refresh-models]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (btn.disabled) return;
+      const id = btn.getAttribute("data-dev-refresh-models");
+      btn.disabled = true;
+      try {
+        const res = await api.refreshDeviceCapabilities(id);
+        if (res?.local) {
+          showToast(`已刷新 ${Number(res.refreshed_count ?? 0)} 个工具的可用模型`);
+          await refreshFn();
+        } else {
+          showToast(res?.online ? "已通知远端电脑刷新模型，几秒后自动同步" : "远端电脑当前离线，将在下次上线后自动刷新");
+        }
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
       }
     });
   });

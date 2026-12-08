@@ -555,18 +555,112 @@ export function onlineFractionLabel(agents, options = {}) {
 
 export const CUSTOM_MODEL_OPTION = "__custom__";
 export const ALL_THINKING_LEVELS = ["off", "low", "medium", "high", "max"];
+const EMBEDDED_THINKING_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/i;
+const EMBEDDED_THINKING_PLATFORMS = new Set(["agy", "antigravity"]);
 
-// 统一有效默认模型（兼容未重扫的老节点只带 detected_model 的情况），前端不再区分双轨概念。
+// 仅返回中台显式锁定的 default_model，避免编辑抽屉把终端探测的 detected_model 静默锁死。
+export function agentConfiguredModel(agent) {
+  return String(agent?.default_model || "").trim();
+}
+
+// 区分「中台已指定」与「跟随终端默认」，供卡片徽章、选择器默认提示及失效提醒共用。
+export function agentDisplayModelInfo(agent) {
+  const configured = agentConfiguredModel(agent);
+  if (configured) {
+    return {
+      model: configured,
+      source: "configured",
+      invalid: Boolean(agent?.default_model_invalid),
+    };
+  }
+  const detected = String(agent?.detected_model || "").trim();
+  if (detected) {
+    return {
+      model: detected,
+      source: "detected",
+      invalid: false,
+    };
+  }
+  return {
+    model: "",
+    source: "none",
+    invalid: false,
+  };
+}
+
+// 统一有效默认模型（兼容搜索与快速展示），不用于区分是否已配置。
 export function effectiveAgentModel(agent) {
   return String(agent?.default_model || agent?.detected_model || "").trim();
 }
 
-// 思考等级必须搭配模型出现：未选定模型时不带出；选中模型后按工具/模型支持档位渲染。
+export function getAgentCatalogIds(agent) {
+  if (!agent || typeof agent !== "object") return [];
+  return [
+    ...new Set([
+      ...(Array.isArray(agent.model_catalog)
+        ? agent.model_catalog.map((m) => String(m?.id || m?.model || "").trim()).filter(Boolean)
+        : []),
+      ...(Array.isArray(agent.models) ? agent.models.map((m) => String(m || "").trim()).filter(Boolean) : []),
+    ]),
+  ];
+}
+
+export function isModelInAgentCatalog(agent, model) {
+  const m = String(model || "").trim();
+  const available = getAgentCatalogIds(agent);
+  if (!m || !agent?.capabilities_reported || available.length === 0) {
+    return { valid: true, available };
+  }
+  return { valid: available.includes(m), available };
+}
+
+export function agentDefaultModelOptionLabel(agent, { forDrawer = false } = {}) {
+  if (!agent) return "跟随默认";
+  const info = agentDisplayModelInfo(agent);
+  if (forDrawer) {
+    return info.source === "detected" || (info.source === "configured" && agent.detected_model)
+      ? `跟随终端默认（当前：${agent.detected_model}）`
+      : "跟随终端默认";
+  }
+  if (info.source === "configured") return `跟随 Agent 默认（${info.model}）`;
+  if (info.source === "detected") return `跟随终端默认（${info.model}）`;
+  return "跟随默认";
+}
+
+function findAgentCatalogEntry(agent, model) {
+  const m = String(model || "").trim();
+  if (!m || !Array.isArray(agent?.model_catalog)) return null;
+  return agent.model_catalog.find((item) => String(item?.id || item?.model || "").trim() === m) || null;
+}
+
+// 模型名自带思考档位（如 agy 的 gemini-4-hydrogen-medium）时禁止再叠加独立思考等级，防止冲突。
+export function isModelThinkingEmbedded(agent, model) {
+  const m = String(model || "").trim();
+  if (!m) return false;
+  const catalogEntry = findAgentCatalogEntry(agent, m);
+  if (catalogEntry?.options?.thinking_embedded === true) return true;
+  const platform = String(agent?.platform || "").trim().toLowerCase();
+  const workerKey = String(agent?.worker_key || "").trim().toLowerCase();
+  if (
+    (EMBEDDED_THINKING_PLATFORMS.has(platform) || EMBEDDED_THINKING_PLATFORMS.has(workerKey)) &&
+    EMBEDDED_THINKING_SUFFIX_RE.test(m)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+// 思考等级必须搭配模型出现：未选定模型时不带出；内嵌档位模型直接隐藏；不支持的模型禁用并说明原因。
 export function resolveThinkingControlState(agent, selectedModel = "") {
   const model = String(selectedModel || "").trim();
   if (!model) {
     return { visible: false, supported: false, levels: [], reason: "请先选择模型" };
   }
+  if (isModelThinkingEmbedded(agent, model)) {
+    return { visible: false, supported: false, levels: [], embedded: true, reason: "该模型已内置思考档位" };
+  }
+  const catalogEntry = findAgentCatalogEntry(agent, model);
+  const unsupportedByCatalog = catalogEntry?.options?.thinking === false;
   const unsupportedByAgent = Boolean(
     agent &&
       (agent.thinking_supported === false ||
@@ -577,7 +671,7 @@ export function resolveThinkingControlState(agent, selectedModel = "") {
   );
   const modelMap = agent?.metadata?.model_thinking;
   const perModel = modelMap && typeof modelMap === "object" && Array.isArray(modelMap[model]) ? modelMap[model] : null;
-  if (unsupportedByAgent || (perModel && perModel.length === 0) || model.toLowerCase() === "auto") {
+  if (unsupportedByAgent || unsupportedByCatalog || (perModel && perModel.length === 0)) {
     return { visible: true, supported: false, levels: [], reason: "该模型不支持思考等级" };
   }
   const levels = perModel?.length
@@ -686,4 +780,152 @@ export function bindModelPicker({ root, selectId, inputId, onChange } = {}) {
       onChange?.(String(e.target?.value ?? ""));
     });
   }
+}
+
+export function renderAgentModelThinkingPair({
+  agent = null,
+  modelValue = "",
+  thinkingValue = "",
+  selectId,
+  inputId,
+  inputName,
+  thinkingBoxId,
+  thinkingSelectId,
+  thinkingName,
+  warnId,
+  modelLabel = "模型（可选）",
+  thinkingLabel = "思考等级（可选）",
+  rowClass = "sch-step-model-row",
+} = {}) {
+  const curModel = String(modelValue || "").trim();
+  const hintModel = agent ? effectiveAgentModel(agent) : "";
+  const emptyModelLabel = agent ? agentDefaultModelOptionLabel(agent) : "跟随默认";
+  const modelOptions = agent
+    ? normalizeModelPickerEntries([
+        curModel,
+        hintModel,
+        ...(Array.isArray(agent.models) ? agent.models : []),
+        ...(Array.isArray(agent.model_catalog) ? agent.model_catalog : []),
+      ])
+    : normalizeModelPickerEntries([curModel]);
+  const activeModel = curModel || hintModel;
+  const thinkingState = resolveThinkingControlState(agent, activeModel);
+  const rawThinking = String(thinkingValue || "").trim();
+  const curThinking = thinkingState.supported && thinkingState.levels.includes(rawThinking) ? rawThinking : "";
+  const emptyThinkingLabel = agent?.default_thinking
+    ? `跟随默认（${agent.default_thinking}）`
+    : agent?.detected_thinking
+      ? `跟随默认（${agent.detected_thinking}）`
+      : "跟随默认";
+  const catalogCheck = isModelInAgentCatalog(agent, curModel);
+  const warnMsg = !catalogCheck.valid
+    ? `提示：「${curModel}」不在该 Agent 最新可用目录中（可用：${catalogCheck.available.slice(0, 6).join("、")}）`
+    : "";
+
+  return `
+    <div class="${escapeHtml(rowClass)}">
+      <div class="field">
+        <label for="${escapeHtml(modelOptions.length ? selectId : inputId)}" style="font-weight:550;color:var(--muted);font-size:11px">${escapeHtml(modelLabel)}</label>
+        ${renderModelPicker({
+          selectId,
+          inputId,
+          inputName,
+          value: curModel,
+          options: modelOptions,
+          emptyLabel: emptyModelLabel,
+          customPlaceholder: "输入自定义模型 ID",
+        })}
+        <div id="${escapeHtml(warnId)}" class="muted ${warnMsg ? "" : "hidden"}" style="font-size:11px;color:var(--warning);margin-top:3px">${escapeHtml(warnMsg)}</div>
+      </div>
+      <div id="${escapeHtml(thinkingBoxId)}" class="field ${thinkingState.visible ? "" : "hidden"}">
+        <label for="${escapeHtml(thinkingSelectId)}" style="font-weight:550;color:var(--muted);font-size:11px">${escapeHtml(thinkingLabel)}</label>
+        ${renderThinkingSelect({
+          selectId: thinkingSelectId,
+          name: thinkingName,
+          value: curThinking,
+          state: thinkingState,
+          emptyLabel: emptyThinkingLabel,
+        })}
+      </div>
+    </div>
+  `;
+}
+
+export function bindAgentModelThinkingPair({
+  root,
+  agent = null,
+  selectId,
+  inputId,
+  thinkingBoxId,
+  thinkingSelectId,
+  thinkingName,
+  warnId,
+  thinkingLabel = "思考等级（可选）",
+  initialThinking = "",
+  onModelChange,
+  onThinkingChange,
+} = {}) {
+  let thinkingDraft = String(initialThinking || "").trim();
+  const emptyThinkingLabel = agent?.default_thinking
+    ? `跟随默认（${agent.default_thinking}）`
+    : agent?.detected_thinking
+      ? `跟随默认（${agent.detected_thinking}）`
+      : "跟随默认";
+
+  const bindThinkingSelect = () => {
+    root?.querySelector?.(`#${thinkingSelectId}`)?.addEventListener("change", (e) => {
+      thinkingDraft = String(e.target?.value ?? "").trim();
+      onThinkingChange?.(thinkingDraft);
+    });
+  };
+
+  bindModelPicker({
+    root,
+    selectId,
+    inputId,
+    onChange: (rawVal) => {
+      const m = String(rawVal ?? "").trim();
+      onModelChange?.(m);
+
+      const warnEl = root?.querySelector?.(`#${warnId}`);
+      if (warnEl) {
+        const check = isModelInAgentCatalog(agent, m);
+        if (!check.valid) {
+          warnEl.textContent = `提示：「${m}」不在该 Agent 最新可用目录中（可用：${check.available.slice(0, 6).join("、")}）`;
+          warnEl.classList?.remove("hidden");
+        } else {
+          warnEl.textContent = "";
+          warnEl.classList?.add("hidden");
+        }
+      }
+
+      const tBox = root?.querySelector?.(`#${thinkingBoxId}`);
+      if (tBox) {
+        const curSel = root?.querySelector?.(`#${thinkingSelectId}`);
+        if (curSel && !curSel.disabled) thinkingDraft = String(curSel.value ?? "").trim();
+        const activeModel = m || (agent ? effectiveAgentModel(agent) : "");
+        const nextState = resolveThinkingControlState(agent, activeModel);
+        if (!nextState.visible || !nextState.supported) {
+          thinkingDraft = "";
+        } else if (thinkingDraft && !nextState.levels.includes(thinkingDraft)) {
+          thinkingDraft = "";
+        }
+        onThinkingChange?.(thinkingDraft);
+        tBox.classList?.toggle("hidden", !nextState.visible);
+        tBox.innerHTML = `
+          <label for="${escapeHtml(thinkingSelectId)}" style="font-weight:550;color:var(--muted);font-size:11px">${escapeHtml(thinkingLabel)}</label>
+          ${renderThinkingSelect({
+            selectId: thinkingSelectId,
+            name: thinkingName,
+            value: thinkingDraft,
+            state: nextState,
+            emptyLabel: emptyThinkingLabel,
+          })}
+        `;
+        bindThinkingSelect();
+      }
+    },
+  });
+
+  bindThinkingSelect();
 }

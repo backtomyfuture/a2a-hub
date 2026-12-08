@@ -2050,7 +2050,8 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   renderScheduleModal(schModalEl, async () => {});
   const adv = sliceBetween(schModalEl.innerHTML, "高级选项", "</details>");
   assert.ok(adv, "新建中台定时弹窗应包含高级选项折叠块");
-  assert.ok(/name="thinking_level"/.test(adv) && /name="timezone"/.test(adv) && /name="timeout_sec"/.test(adv));
+  assert.ok(/name="timezone"/.test(adv) && /name="timeout_sec"/.test(adv));
+  assert.equal(/name="thinking_level"/.test(adv), false, "方案 B: 高级选项不再渲染全局 thinking_level");
   assert.equal(/name="misfire_policy"|name="overlap_policy"|name="context_mode"/.test(adv), false, "精简版高级选项不得暴露工程开关");
   assert.ok(schModalEl.innerHTML.includes("data-sch-preview-text"), "应渲染实时下次触发预览");
 
@@ -3164,7 +3165,7 @@ test("Web Console Hub 定时统一分步工作流编辑器、抽屉本轮过程�
     refreshScheduleDrawerStatus(editRoot, async () => {});
     assert.equal(touchedBody, false, "在编辑标签页局部刷新不得重绘 .drawer-body 表单");
 
-    // 三方评审回归：Web 编辑保留隐藏高级字段(max_retries/model/priority/params)、兼容旧 to 回填、已删除 Agent 可见可移除、getWorkflow 失败展示重试
+    // 三方评审回归：Web 编辑保留隐藏高级字段(max_retries/priority/params)并剥离已废弃顶层 model/thinking_level、兼容旧 to 回填、已删除 Agent 可见可移除、getWorkflow 失败展示重试
     const draftPreserve = createHubFormDraft({
       existing: {
         ...hubSch,
@@ -3173,6 +3174,7 @@ test("Web Console Hub 定时统一分步工作流编辑器、抽屉本轮过程�
           input_text: "巡检",
           max_retries: 0,
           model: "gpt-5",
+          thinking_level: "high",
           priority: 8,
           params: { env: "prod" },
         },
@@ -3181,7 +3183,8 @@ test("Web Console Hub 定时统一分步工作流编辑器、抽屉本轮过程�
     draftPreserve.name = "改名不丢隐藏字段";
     const preservedPayload = buildHubSchedulePayload(draftPreserve, { isCreate: false });
     assert.equal(preservedPayload.task_template.max_retries, 0);
-    assert.equal(preservedPayload.task_template.model, "gpt-5");
+    assert.equal(preservedPayload.task_template.model, undefined, "方案 B: 编辑保存不再偷偷保留旧顶层 model");
+    assert.equal(preservedPayload.task_template.thinking_level, undefined, "方案 B: 编辑保存不再输出顶层 thinking_level");
     assert.equal(preservedPayload.task_template.priority, 8);
     assert.deepEqual(preservedPayload.task_template.params, { env: "prod" });
     const deletedAgentHtml = renderHubStepsEditor(draftPreserve, agents, devices, playbooks);

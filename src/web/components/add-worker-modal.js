@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { setState, store } from "../state.js";
-import { bindBackdropClose, copyText, escapeHtml, showToast } from "../utils.js";
+import { bindBackdropClose, copyText, escapeHtml, resolveThinkingControlState, showToast } from "../utils.js";
 
 let remoteCliCommand = "";
 
@@ -95,7 +95,7 @@ export function renderAddWorkerModal(root, refreshFn) {
             </div>
 
             <details class="adv-details">
-              <summary>高级运行选项（工作目录 / 默认模型 / 思考等级 / 技能标签）</summary>
+              <summary>${isLocal ? "高级运行选项（工作目录 / 默认模型 / 思考等级 / 技能标签）" : "高级运行选项（工作目录 / 继续对话命令 / 技能标签）"}</summary>
               <div class="stack-md">
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
                   <label class="field">
@@ -107,24 +107,28 @@ export function renderAddWorkerModal(root, refreshFn) {
                     <input type="text" name="resume_command" placeholder="含 {session} 占位符" />
                   </label>
                 </div>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-                  <label class="field">
-                    <span>默认模型</span>
-                    <input type="text" name="default_model" list="add-worker-model-list" placeholder="留空跟随工具默认" />
-                    <datalist id="add-worker-model-list"></datalist>
-                  </label>
-                  <label id="add-worker-thinking-box" class="field hidden">
-                    <span>默认思考等级</span>
-                    <select name="default_thinking">
-                      <option value="">跟随默认</option>
-                      <option value="off">off</option>
-                      <option value="low">low</option>
-                      <option value="medium">medium</option>
-                      <option value="high">high</option>
-                      <option value="max">max</option>
-                    </select>
-                  </label>
-                </div>
+                ${
+                  isLocal
+                    ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                        <label class="field">
+                          <span>默认模型</span>
+                          <input type="text" name="default_model" list="add-worker-model-list" placeholder="跟随终端默认" />
+                          <datalist id="add-worker-model-list"></datalist>
+                        </label>
+                        <label id="add-worker-thinking-box" class="field hidden">
+                          <span>默认思考等级</span>
+                          <select name="default_thinking">
+                            <option value="">跟随默认</option>
+                            <option value="off">off</option>
+                            <option value="low">low</option>
+                            <option value="medium">medium</option>
+                            <option value="high">high</option>
+                            <option value="max">max</option>
+                          </select>
+                        </label>
+                      </div>`
+                    : `<div class="muted" style="font-size:12px">默认模型与思考等级由中台统一管理，远端 Worker 上线后可在 Agent 详情抽屉中配置。</div>`
+                }
                 <label class="field">
                   <span>擅长领域标签（逗号分隔）</span>
                   <input type="text" name="skills" placeholder="coding, git" />
@@ -160,12 +164,26 @@ export function renderAddWorkerModal(root, refreshFn) {
   const formEl = root.querySelector("#form-add-worker");
   if (!formEl) return;
 
+  let selectedPreset = null;
   const syncThinkingVisibility = (modelVal) => {
     const box = formEl.querySelector("#add-worker-thinking-box");
     const thinkingSel = formEl.querySelector('select[name="default_thinking"]');
-    const hasModel = Boolean(String(modelVal || "").trim());
-    box?.classList?.toggle("hidden", !hasModel);
-    if (!hasModel && thinkingSel) thinkingSel.value = "";
+    const previewModel = String(modelVal || "").trim() || String(selectedPreset?.detected_model || "").trim();
+    const pseudoAgent = selectedPreset
+      ? {
+          kind: "device-worker",
+          platform: selectedPreset.platform || selectedPreset.key || "cli",
+          worker_key: selectedPreset.key || "",
+          thinking_levels: Array.isArray(selectedPreset.thinking_levels) ? selectedPreset.thinking_levels : [],
+          thinking_supported: Array.isArray(selectedPreset.thinking_levels)
+            ? selectedPreset.thinking_levels.length > 0
+            : true,
+        }
+      : null;
+    const state = resolveThinkingControlState(pseudoAgent, previewModel);
+    const show = Boolean(state.visible && state.supported);
+    box?.classList?.toggle("hidden", !show);
+    if (!show && thinkingSel) thinkingSel.value = "";
   };
 
   formEl.querySelector('input[name="default_model"]')?.addEventListener("input", (e) => {
@@ -175,19 +193,25 @@ export function renderAddWorkerModal(root, refreshFn) {
   const presetSel = formEl.querySelector("#select-worker-preset");
   presetSel?.addEventListener("change", () => {
     const p = presets.find((x) => x.key === presetSel.value);
-    if (!p) return;
+    selectedPreset = p || null;
+    if (!p) {
+      const modelInput = formEl.querySelector('input[name="default_model"]');
+      if (modelInput) modelInput.placeholder = "跟随终端默认";
+      syncThinkingVisibility(modelInput?.value || "");
+      return;
+    }
     formEl.querySelector('input[name="name"]').value = p.name || p.key;
     formEl.querySelector('input[name="key"]').value = p.key;
     formEl.querySelector('input[name="command"]').value = p.command || "";
     formEl.querySelector('input[name="resume_command"]').value = p.resume_command || "";
     formEl.querySelector('textarea[name="summary"]').value = p.summary || "";
     const modelInput = formEl.querySelector('input[name="default_model"]');
-    const nextModelVal = p.default_model || p.detected_model || "";
+    // 选择内置预设时默认留空，只用 placeholder 提示当前终端默认模型，避免静默锁死。
     if (modelInput) {
-      modelInput.value = nextModelVal;
-      modelInput.placeholder = "留空跟随工具默认";
+      modelInput.value = "";
+      modelInput.placeholder = p.detected_model ? `跟随终端默认（当前：${p.detected_model}）` : "跟随终端默认";
     }
-    syncThinkingVisibility(nextModelVal);
+    syncThinkingVisibility("");
     const modelList = formEl.querySelector("#add-worker-model-list");
     if (modelList) {
       const candidates = [

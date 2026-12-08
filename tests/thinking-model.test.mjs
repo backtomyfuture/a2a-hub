@@ -194,12 +194,13 @@ test("cli-catalog.mjs & config.mjs: thinking 声明、default_model 留空、新
     });
 
     const droidW = workers.find((w) => w.key === "droid");
-    assert.equal(droidW.default_model, "gpt-6-luna");
+    assert.equal(droidW.default_model, "", "SSOT: discoverLocalWorkers 不再把 detected_model 写入 default_model");
     assert.equal(droidW.detected_model, "gpt-6-luna");
+    assert.equal(droidW.detected_thinking, "max");
     assert.deepEqual(droidW.models, ["gpt-6-luna", "claude-opus-5-5", "custom:openrouter-0"]);
 
     const claudeW = workers.find((w) => w.key === "claude");
-    assert.equal(claudeW.default_model, "claude-sonnet-4-6", "探测到本机默认模型时应预填 default_model");
+    assert.equal(claudeW.default_model, "", "SSOT: discoverLocalWorkers 始终留空 default_model");
     assert.equal(claudeW.detected_model, "claude-sonnet-4-6");
     assert.equal(claudeW.default_thinking, "");
     assert.deepEqual(claudeW.thinking_levels, ["low", "medium", "high", "max"]);
@@ -251,21 +252,23 @@ test("cli-catalog.mjs & config.mjs: thinking 声明、default_model 留空、新
     assert.deepEqual(failedProbe, []);
     assert.deepEqual(await probeCliModels("claude", "/mock/claude"), []);
 
-    // P1-1 回归：force 重扫只刷新模板与能力定义，保留用户显式设置的 default_model 与 default_thinking
+    // SSOT 回归：force 重扫以 fresh 为准刷新模板与能力定义，不再保留本地残留 default_model / default_thinking 与历史僵尸模型
     const existingWithPrefs = [
       {
         ...claudeW,
         command: "/old/claude -p {prompt}",
-        default_model: "opus",
+        default_model: "zombie-model",
         default_thinking: "high",
+        models: ["zombie-model", "sonnet"],
       },
     ];
     const forceMerged = mergeDiscoveredWorkers(existingWithPrefs, workers, { force: true });
     const updatedClaude = forceMerged.workers.find((w) => w.key === "claude");
     assert.ok(updatedClaude.command.includes("{thinking_args}"));
-    assert.equal(updatedClaude.default_model, "opus");
-    assert.equal(updatedClaude.default_thinking, "high");
-    assert.ok(updatedClaude.models.includes("opus"));
+    assert.equal(updatedClaude.default_model, "");
+    assert.equal(updatedClaude.default_thinking, "");
+    assert.equal(updatedClaude.models.includes("zombie-model"), false);
+    assert.deepEqual(updatedClaude.models, ["claude-sonnet-4-6", "sonnet", "opus", "haiku"]);
 
     // P2 回归：detectDefaultModel 过滤非法/注入型模型名
     fs.writeFileSync(path.join(homeDir, ".claude", "settings.json"), JSON.stringify({ model: "--evil-flag" }));
@@ -297,11 +300,13 @@ test("receipt.mjs: {thinking_args} 渲染、老模板无占位符兼容、模型
   assert.ok(agyCmd.includes(`--effort ${shellQuote("high")}`));
   assert.ok(agyCmd.endsWith(`-p ${shellQuote("hello")}`));
 
-  // 2) 老版本 workers.json 模板不含 {thinking_args} 且不含 worker.thinking：通过 platform/key 兜底且紧跟 {model_args}
+  // 2) 老版本 workers.json 模板不含 {thinking_args} 且不含 worker.thinking：通过 platform/key 兜底且紧跟 {model_args}；
+  // 且 SSOT 下绝不回退读 worker.default_model / worker.default_thinking
   const legacyClaude = {
     key: "claude",
     platform: "claude-code",
     model_flag: "--model",
+    default_model: "zombie-default",
     default_thinking: "medium",
     command: "/usr/local/bin/claude -p --output-format json {model_args} {prompt}",
   };
@@ -309,10 +314,19 @@ test("receipt.mjs: {thinking_args} 渲染、老模板无占位符兼容、模型
     worker: legacyClaude,
     prompt: "hi",
     model: "sonnet",
+    thinkingLevel: "medium",
   });
   assert.equal(
     legacyWithModel,
     `/usr/local/bin/claude -p --output-format json --model ${shellQuote("sonnet")} --effort ${shellQuote("medium")} ${shellQuote("hi")}`
+  );
+  const legacyNoFallback = renderWorkerCommand({
+    worker: legacyClaude,
+    prompt: "hi",
+  });
+  assert.equal(
+    legacyNoFallback,
+    `/usr/local/bin/claude -p --output-format json ${shellQuote("hi")}`
   );
   const legacyNoModel = renderWorkerCommand({
     worker: legacyClaude,
@@ -380,10 +394,9 @@ test("receipt.mjs: {thinking_args} 渲染、老模板无占位符兼容、模型
     () => renderWorkerCommand({ worker: legacyClaude, prompt: "hi", model: "sonnet\nrm -rf /" }),
     (err) => err.code === "invalid_model"
   );
-  assert.throws(
-    () => renderWorkerCommand({ worker: { ...legacyClaude, default_model: "-evil" }, prompt: "hi" }),
-    (err) => err.code === "invalid_model"
-  );
+  // SSOT：renderWorkerCommand 忽略 worker.default_model，传空 model 时不会触发注入校验
+  const ignoredDefaultCmd = renderWorkerCommand({ worker: { ...legacyClaude, default_model: "-evil" }, prompt: "hi" });
+  assert.equal(ignoredDefaultCmd.includes("-evil"), false);
 
   // 4) parseCliOutput 提取 actualModel（单对象、事件流最后一次出现、数组事件与空值兜底）
   const singleJson = parseCliOutput(JSON.stringify({ result: "ok", session_id: "s1", model: "claude-sonnet-4-5" }));
@@ -471,50 +484,69 @@ test("store schema & HubStore: 老库幂等迁移、Agent/Task 新字段读写�
     assert.equal(updated.detected_model, "opus");
     assert.ok(store.currentSeq() > seqBeforeNoop);
 
-    // 3) syncDeviceWorkers 读写 detected_model / default_thinking / thinking_levels 并保持 default_model 同步语义
+    // 3) syncDeviceWorkers SSOT 边界：新建 device-worker 时 default_model / default_thinking 恒为 ""，更新时绝不覆盖中台偏好
     store.upsertDevice({ id: "mbp", name: "MBP" });
     store.syncDeviceWorkers("mbp", [
       {
         key: "codex",
         name: "Codex",
-        default_model: "",
+        default_model: "should-be-ignored",
         detected_model: "gpt-5.3-codex",
         default_thinking: "medium",
+        detected_thinking: "medium",
         thinking_levels: ["low", "medium", "high", "max"],
       },
     ]);
     const synced1 = store.getAgent("mbp--codex");
     assert.equal(synced1.default_model, "");
     assert.equal(synced1.detected_model, "gpt-5.3-codex");
-    assert.equal(synced1.default_thinking, "medium");
+    assert.equal(synced1.default_thinking, "");
+    assert.equal(synced1.metadata?.detected_thinking, "medium");
     assert.deepEqual(synced1.thinking_levels, ["low", "medium", "high", "max"]);
 
-    // 当后续同步对象未传 default_model / detected_model 时，保留既有字段
+    // 当后续同步对象未传 detected_model / metadata 时，保留既有字段且不自增 seq
     const seqBeforeIdem = store.currentSeq();
     store.syncDeviceWorkers("mbp", [
       { key: "codex", name: "Codex" },
     ]);
     const synced2 = store.getAgent("mbp--codex");
     assert.equal(synced2.detected_model, "gpt-5.3-codex");
-    assert.equal(synced2.default_thinking, "medium");
+    assert.equal(synced2.default_thinking, "");
+    assert.equal(synced2.metadata?.detected_thinking, "medium");
     assert.deepEqual(synced2.thinking_levels, ["low", "medium", "high", "max"]);
     assert.equal(store.currentSeq(), seqBeforeIdem);
 
-    // 机主在中台选定了默认模型/思考等级后，远端设备重扫传回空串不得覆写清空
+    // 机主在中台选定了默认模型/思考等级后，远端设备重扫传回任意值均不得覆盖中台偏好
     store.updateAgent("mbp--codex", { default_model: "o3", default_thinking: "high" });
     store.syncDeviceWorkers("mbp", [
       {
         key: "codex",
         name: "Codex",
-        default_model: "",
+        default_model: "gpt-5.3-codex",
         detected_model: "gpt-5.3-codex",
-        default_thinking: "",
+        default_thinking: "low",
         thinking_levels: ["low", "medium", "high", "max"],
       },
     ]);
     const syncedPreserved = store.getAgent("mbp--codex");
     assert.equal(syncedPreserved.default_model, "o3");
     assert.equal(syncedPreserved.default_thinking, "high");
+
+    // 机主特意在中台清空为 "" 后，设备再次上报也不得重新写回
+    store.updateAgent("mbp--codex", { default_model: "", default_thinking: "" });
+    store.syncDeviceWorkers("mbp", [
+      {
+        key: "codex",
+        name: "Codex",
+        default_model: "gpt-5.3-codex",
+        detected_model: "gpt-5.3-codex",
+        default_thinking: "max",
+        thinking_levels: ["low", "medium", "high", "max"],
+      },
+    ]);
+    const syncedCleared = store.getAgent("mbp--codex");
+    assert.equal(syncedCleared.default_model, "");
+    assert.equal(syncedCleared.default_thinking, "");
 
     // 4) tasks.thinking_level 序列化与 summaryOnly 查询
     store.db.prepare(`

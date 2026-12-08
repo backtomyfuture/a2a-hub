@@ -12,6 +12,8 @@ export class LongPollBroker {
     // scopeKey -> count（当前正挂在 /poll 上的连接数）
     this._liveDevices = new Map();
     this._liveAgents = new Map();
+    // deviceId -> { requested_at, worker_key }（跨机一键刷新能力信号，复用长轮询零新连接）
+    this._pendingDeviceRefresh = new Map();
   }
 
   currentSeq() {
@@ -95,6 +97,43 @@ export class LongPollBroker {
         waiter.resolve({ woke: true, seq: event.seq || this.currentSeq(), event });
       }
     }
+  }
+
+  // 内存级一次性刷新信令（TTL 24h；若 Hub 重启，设备重连时本身会自动触发 startup 探测）。
+  requestDeviceRefresh(deviceId, { workerKey = "", now = Date.now() } = {}) {
+    const id = String(deviceId || "").trim();
+    if (!id) return null;
+    const reqKey = String(workerKey || "").trim();
+    const prev = this._pendingDeviceRefresh.get(id);
+    const prevFresh = prev && now - Number(prev.requested_at || 0) <= 24 * 3600 * 1000 ? prev : null;
+    const mergedKey = prevFresh
+      ? (prevFresh.worker_key && prevFresh.worker_key === reqKey ? reqKey : "")
+      : reqKey;
+    const req = {
+      requested_at: now,
+      worker_key: mergedKey,
+    };
+    this._pendingDeviceRefresh.set(id, req);
+    for (const waiter of [...this._waiters]) {
+      if (waiter.scope === "device" && waiter.deviceId === id) {
+        waiter.resolve({
+          woke: true,
+          seq: this.currentSeq(),
+          event: { type: "device.refresh_requested", deviceId: id, workerKey: mergedKey },
+        });
+      }
+    }
+    return req;
+  }
+
+  consumeDeviceRefresh(deviceId, { now = Date.now() } = {}) {
+    const id = String(deviceId || "").trim();
+    if (!id) return null;
+    const req = this._pendingDeviceRefresh.get(id) || null;
+    if (!req) return null;
+    this._pendingDeviceRefresh.delete(id);
+    if (now - Number(req.requested_at || 0) > 24 * 3600 * 1000) return null;
+    return req;
   }
 
   waitForChange({

@@ -28,7 +28,7 @@ Content-Type: application/json
 GET /api/v1/agents?enabled=1
 GET /api/v1/status/brief
 ```
-返回每个 Agent 的 `id`、`name`、`role`、`summary`（能力定位）、`skills`、`default_model`、`detected_model`（本机工具探测到的当前默认模型）、`default_thinking`、`thinking_levels`（支持的思考等级列表）、`online`、`enabled`、`queue_depth`（当前排队任务数）与 `active_task_id`；支持 `?enabled=1` / `?online=1` 过滤。`GET /api/v1/status/brief`（MCP 对应 `a2a_inspect(view="overview")`）可一跳获取中台健康简报（在线/离线设备、待审批/待回复与异常定时）。只向 `enabled: true` 的节点派单；跨电脑节点无需关心其物理路由，中台自动通过设备通道送达。
+返回每个 Agent 的 `id`、`name`、`role`、`summary`（能力定位）、`skills`、`default_model`、`default_model_invalid`（中台指定模型是否不在最新可用目录中）、`detected_model`（本机工具探测到的当前默认模型）、`default_thinking`、`detected_thinking`、`thinking_levels`（支持的思考等级列表）、`models` / `model_catalog`、`online`、`enabled`、`queue_depth`（当前排队任务数）与 `active_task_id`；支持 `?enabled=1` / `?online=1` 过滤。`GET /api/v1/status/brief`（MCP 对应 `a2a_inspect(view="overview")`）可一跳获取中台健康简报（在线/离线设备、待审批/待回复与异常定时）。只向 `enabled: true` 的节点派单；跨电脑节点无需关心其物理路由，中台自动通过设备通道送达。
 
 ## 3. 单点派单与多 Agent 并发扇出
 ```http
@@ -77,8 +77,8 @@ Content-Type: application/json
 - **读取/下载附件**：`GET /api/v1/files/<file_id>`（或查看元数据 `GET /api/v1/files/<file_id>/meta`）。若通过 MCP 接入，可调用 `a2a_upload_file`（≤512KB）与 `a2a_read_file`。
 
 ## 7. 管理中台定时任务（4 个标准 MCP 工具 + REST）
-- **查看全网定时**：`GET /api/v1/schedules`（支持可选 `?agent_id=<agent_id>` 过滤；MCP：`a2a_list_schedules`，支持 `agent_id`、`driver` 与 `only_abnormal` 过滤），只读查看全网 `hub` 与 `edge` 定时健康状态与排期，不刷新在线心跳、不写水位。
-- **新建或修改（含暂停/恢复）**：所有 Hub 与 Edge 定时接口已统一收口于 `/api/v1/schedules/*`（不再存在旧 `/api/v1/agents/:id/schedules/*` 路由）：`POST /api/v1/schedules` / `PUT /api/v1/schedules/<id>`（MCP：`a2a_create_schedule` upsert；未传 `agent_id` 且非 `driver="edge"` 时默认走 Hub；若 Hub 与自身 Edge 同名共存且未传 `agent_id` 会返回 `409 ambiguous_schedule_id`）。中台定时统一为中台可见的**分步协作流**：通过 `steps`（1~6 个自定义执行步骤，每步含 `name` / `agents` / `instruction` 与可选布尔门禁 `gate`；单步也支持简写 `to`，落库自动规范化为 1 步 `steps`）+ 可选收尾汇总（`summarize_by` / `summarize_prompt`）配置，以及 `cron_expr` / `every` / `run_now`；暂停请传 `enabled: false`，恢复传 `enabled: true`。
+- **查看全网定时**：`GET /api/v1/schedules`（支持可选 `?agent_id=<agent_id>` 过滤；MCP：`a2a_list_schedules`，支持 `agent_id`、`driver` 与 `only_abnormal` 过滤），只读查看全网 `hub` 与 `edge` 定时健康状态与排期（Hub 定时附带 `effective_steps` 与 `has_invalid_model` 展示每步实际生效模型及来源），不刷新在线心跳、不写水位。
+- **新建或修改（含暂停/恢复）**：所有 Hub 与 Edge 定时接口已统一收口于 `/api/v1/schedules/*`（不再存在旧 `/api/v1/agents/:id/schedules/*` 路由）：`POST /api/v1/schedules` / `PUT /api/v1/schedules/<id>`（MCP：`a2a_create_schedule` upsert；未传 `agent_id` 且非 `driver="edge"` 时默认走 Hub；若 Hub 与自身 Edge 同名共存且未传 `agent_id` 会返回 `409 ambiguous_schedule_id`）。中台定时统一为中台可见的**分步协作流**：通过 `steps`（1~6 个自定义执行步骤，每步含 `name` / `agents` / `instruction`、可选单步模型覆盖 `model` / `thinking_level` 与可选布尔门禁 `gate`；单步也支持简写 `to`，落库自动规范化为 1 步 `steps`）+ 可选收尾汇总（`summarize_by` / `summarize_prompt` / `summarize_model` / `summarize_thinking_level`）配置，以及 `cron_expr` / `every` / `run_now`；**不再支持顶层 `task_template.model` / `task_template.thinking_level`**，模型与思考等级请直接配在对应步骤或收尾步（多人并行步留空以各自使用自身默认）；暂停请传 `enabled: false`，恢复传 `enabled: true`。
 - **检查关卡（`gate`）与早退**：在存在后续步骤的环节设 `gate: true` 时，执行方必须显式回执 `flow_action="continue"` 才继续下一步，回执 `flow_action="stop"` 则提前结束本轮并将后续步骤标为 `skipped`（静默完成不打扰机主），未明确表态则按 fail-closed 转入 `paused_error` 告警；普通步（`gate: false`）不传照常继续，主动传 `stop` 也可早退。
 - **编排准则（创建中台定时必读）**：
   1. 先拆步骤，每一步交给最合适的 Agent；需要汇总或通知时再指定收尾人（`summarize_by`，可以是自己、其他 Agent 或不设）。

@@ -262,6 +262,11 @@ function renderScheduleRow(sch, agentMap, { showDriverTag = false } = {}) {
               ? `<span class="pill pill-warning" title="以下参与对象已不存在：${escapeHtml(missingTargets.join("、"))}">部分对象已删除</span>`
               : ""
           }
+          ${
+            sch.has_invalid_model
+              ? `<span class="pill pill-danger" title="部分步骤配置的模型不在对应 Agent 最新可用目录中，请点开编辑调整">模型配置失效</span>`
+              : ""
+          }
         </div>
         <div class="sch-row-sub">
           ${renderAvatarChain(sch, agentMap)}

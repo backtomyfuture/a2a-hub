@@ -196,7 +196,10 @@ test("Phase 2 Core (TaskService / Playbooks / WorkflowService / ScheduleService)
       every: "1h",
       task_template: { to: ["ag-plain"], input_text: "hi", model: "sonnet", thinking_level: "XHIGH" },
     });
-    assert.equal(schDirect.schedule.task_template.thinking_level, "max");
+    assert.equal(schDirect.schedule.task_template.thinking_level, undefined);
+    assert.equal(schDirect.schedule.task_template.model, undefined);
+    assert.equal(schDirect.schedule.task_template.steps[0].thinking_level, "max");
+    assert.equal(schDirect.schedule.task_template.steps[0].model, "sonnet");
     const trigDirect = schedules.triggerNow("ag-plain", "good-sch");
     assert.equal(trigDirect.tasks[0].thinking_level, "max");
     assert.equal(trigDirect.tasks[0].model, "sonnet");
@@ -262,11 +265,11 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
     const st0 = await owner.get("/api/v1/state");
     const localDev = st0.devices.find((d) => d.is_local);
 
-    // 1) GET /api/v1/worker-presets 统一由 detected_model 预填 default_model 与 thinking/probe 元数据
+    // 1) GET /api/v1/worker-presets 按 SSOT 固定 default_model 为 ""，仅通过 detected_model 暴露本地探测值
     const presetsRes = await owner.get("/api/v1/worker-presets");
     const claudePreset = presetsRes.presets.find((p) => p.key === "claude");
     const agyPreset = presetsRes.presets.find((p) => p.key === "agy");
-    assert.equal(claudePreset.default_model, claudePreset.detected_model);
+    assert.equal(claudePreset.default_model, "");
     assert.equal(claudePreset.default_thinking, "");
     assert.deepEqual(claudePreset.thinking_levels, ["low", "medium", "high", "max"]);
     assert.equal(claudePreset.has_model_probe, false);
@@ -296,13 +299,18 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
     assert.deepEqual(createdAg.agent.thinking_levels, ["low", "medium", "high"]);
 
     const agClient = new GatewayClient(rt.url, { token: createdAg.token });
+    // SSOT 回归：独立 Agent 自身调用 /agents/register 不得覆写机主在中台配置的 default_model / default_thinking，
+    // 仅将上报的本地默认参考写入 detected_model / metadata.detected_thinking
     const regRes = await agClient.registerAgent({
+      default_model: "agent-self-model",
       detected_model: "gpt-5.4",
       default_thinking: "max",
       models: ["gpt-5.4", "gpt-5.3"],
     });
+    assert.equal(regRes.agent.default_model, "gpt-5.3", "Agent 自注册严禁覆写中台 default_model");
+    assert.equal(regRes.agent.default_thinking, "high", "Agent 自注册严禁覆写中台 default_thinking");
     assert.equal(regRes.agent.detected_model, "gpt-5.4");
-    assert.equal(regRes.agent.default_thinking, "max");
+    assert.equal(regRes.agent.metadata.detected_thinking, "max");
 
     // 3) POST /api/v1/devices/:id/workers + PATCH /api/v1/agents/:id 同步回写 workers.json + /state worker_config
     const addLocal = await owner.post(`/api/v1/devices/${encodeURIComponent(localDev.id)}/workers`, {
@@ -318,27 +326,36 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
 
     const piAgentId = `${localDev.id}--pi`;
     await owner.patch(`/api/v1/agents/${encodeURIComponent(piAgentId)}`, {
+      default_model: "pi-custom",
       default_thinking: "high",
       models: ["pi-custom"],
     });
     const workersDisk = loadWorkersJson(dir);
     const piDisk = workersDisk.find((w) => w.key === "pi");
-    assert.equal(piDisk.default_thinking, "high");
+    assert.equal(piDisk.default_model, "", "SSOT: PATCH agents 不得将 default_model 回写进 workers.json");
+    assert.equal(piDisk.default_thinking, "", "SSOT: PATCH agents 不得将 default_thinking 回写进 workers.json");
     assert.deepEqual(piDisk.models, ["pi-custom"]);
 
     const st1 = await owner.get("/api/v1/state");
     const piState = st1.agents.find((a) => a.id === piAgentId);
-    assert.equal(piState.worker_config.default_thinking, "high");
+    assert.equal(piState.default_model, "pi-custom");
+    assert.equal(piState.default_thinking, "high");
+    assert.equal(piState.can_refresh_models, true);
     assert.deepEqual(piState.worker_config.thinking_levels, ["off", "low", "medium", "high", "max"]);
     assert.equal(piState.worker_config.has_model_probe, true);
 
-    // 4) POST /api/v1/devices/:id/workers/:key/probe-models 本机探测与远端 400
+    // 4) POST /api/v1/devices/:id/workers/:key/probe-models 本机直接替换探测结果且远端入队长轮询刷新
     const probeRes = await owner.post(`/api/v1/devices/${encodeURIComponent(localDev.id)}/workers/pi/probe-models`, {});
     assert.equal(probeRes.ok, true);
+    assert.equal(probeRes.local, true);
     assert.equal(probeRes.probed_count, 2);
-    assert.ok(probeRes.models.includes("claude-opus-4-6"));
-    assert.ok(probeRes.models.includes("gpt-5.4-pro"));
-    assert.ok(probeRes.models.includes("pi-custom"));
+    assert.equal(probeRes.capabilities_reported, true);
+    assert.deepEqual(probeRes.models, ["claude-opus-4-6", "gpt-5.4-pro"]);
+    assert.equal(probeRes.default_model, "pi-custom", "probe-models 绝不偷偷修改中台 default_model");
+
+    const stAfterProbe = await owner.get("/api/v1/state");
+    const piAfterProbe = stAfterProbe.agents.find((a) => a.id === piAgentId);
+    assert.equal(piAfterProbe.default_model_invalid, true, "已配置的 default_model 不在权威探测目录中时应标记 default_model_invalid");
 
     await owner.post("/api/v1/devices", { id: "remote-p2", name: "Remote P2" });
     const remoteAdd = await owner.post("/api/v1/devices/remote-p2/workers", {
@@ -346,13 +363,17 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
       name: "Remote Codex",
       platform: "codex",
       command: "codex exec {prompt}",
+      default_model: "gpt-5.4",
       default_thinking: "high",
     });
-    assert.ok(remoteAdd.cli_command.includes("--thinking"));
-    await assert.rejects(
-      () => owner.post("/api/v1/devices/remote-p2/workers/codex/probe-models", {}),
-      (err) => err.status === 400 && err.code === "local_device_only"
-    );
+    assert.equal(remoteAdd.cli_command.includes("--thinking"), false, "远端接入命令不再拼 --thinking，防止写入本地被同步忽略");
+    assert.equal(remoteAdd.cli_command.includes("--model "), false, "远端接入命令不再拼 --model，默认模型由中台 SSOT 管理");
+    assert.match(remoteAdd.model_notice || "", /中台统一管理/);
+    const remoteProbe = await owner.post("/api/v1/devices/remote-p2/workers/codex/probe-models", {});
+    assert.equal(remoteProbe.ok, true);
+    assert.equal(remoteProbe.local, false);
+    assert.equal(remoteProbe.queued, true);
+    assert.equal(remoteProbe.online, false);
 
     // P1-3 回归：老库迁移或旧版远端 DeviceDaemon 未上报 thinking_levels 时，state/agents 按目录兜底补全而非误判不支持
     rt.store.syncDeviceWorkers("remote-p2", [
@@ -450,27 +471,32 @@ test("Phase 2 MCP: a2a_list_agents / a2a_register / a2a_dispatch_task(含 relay_
     const workerMcp = new GatewayClient(rt.url, { token: mintOa("coder") });
     const workerClient = new GatewayClient(rt.url, { token: workerRes.token });
 
-    // 1) a2a_register 支持 models / default_thinking / thinking_levels 及非法值报错
+    // 1) a2a_register 单向 SSOT：只上报能力名片与 detected_model / detected_thinking，绝不覆写机主在中台设置的 default_model / default_thinking
+    await owner.patch("/api/v1/agents/coder", { default_model: "claude-opus-4-6", default_thinking: "high" });
     const regOk = await callMcp(workerMcp, 1, "a2a_register", {
       models: ["claude-sonnet-4-6", "claude-opus-4-6"],
+      default_model: "claude-sonnet-4-6",
       default_thinking: "medium",
       thinking_levels: ["low", "medium", "high", "max"],
     });
     assert.equal(regOk.result.isError, false);
-    assert.equal(regOk.result.structuredContent.default_model, "");
+    assert.equal(regOk.result.structuredContent.default_model, "claude-opus-4-6", "a2a_register 严禁覆写中台 default_model");
+    assert.equal(regOk.result.structuredContent.default_thinking, "high", "a2a_register 严禁覆写中台 default_thinking");
     assert.equal(regOk.result.structuredContent.detected_model, "claude-sonnet-4-6");
-    assert.equal(regOk.result.structuredContent.default_thinking, "medium");
+    assert.equal(regOk.result.structuredContent.detected_thinking, "medium");
     assert.deepEqual(regOk.result.structuredContent.thinking_levels, ["low", "medium", "high", "max"]);
 
     const regBad = await callMcp(workerMcp, 2, "a2a_register", { default_thinking: "mega" });
     assert.equal(regBad.result.isError, true);
     assert.equal(regBad.result.structuredContent.error, "invalid_thinking_level");
 
-    // 2) a2a_list_agents 暴露 detected_model / default_thinking / thinking_levels
+    // 2) a2a_list_agents 暴露 detected_model / detected_thinking / default_thinking / thinking_levels
     const listRes = await callMcp(leaderMcp, 3, "a2a_list_agents", {});
     const coderCard = listRes.result.structuredContent.agents.find((a) => a.id === "coder");
+    assert.equal(coderCard.default_model, "claude-opus-4-6");
     assert.equal(coderCard.detected_model, "claude-sonnet-4-6");
-    assert.equal(coderCard.default_thinking, "medium");
+    assert.equal(coderCard.default_thinking, "high");
+    assert.equal(coderCard.detected_thinking, "medium");
     assert.deepEqual(coderCard.thinking_levels, ["low", "medium", "high", "max"]);
 
     // 3) a2a_dispatch_task 透传 thinking_level 与非法值报错
@@ -572,7 +598,7 @@ test("Phase 2 DeviceDaemon / AgentDaemon / task-runner: 老配置兜底同步、
     const synced = await daemon.syncNow();
     const syncedClaude = synced.agents.find((a) => a.id === "legacy-box--claude");
     assert.deepEqual(syncedClaude.thinking_levels, ["low", "medium", "high", "max"]);
-    assert.equal(syncedClaude.default_thinking, "medium");
+    assert.equal(syncedClaude.default_thinking, "", "SSOT: 本地 workers.json 残留 default_thinking 不得同步覆盖中台");
 
     const d = await owner.dispatchTask({
       to: "legacy-box--claude",
@@ -687,8 +713,8 @@ console.log("ok");
     assert.ok(piW, "应扫描到 mock pi");
     assert.ok(piW.models.includes("gpt-5.4-codex"), "开启 --probe-models 后应合入探测出的模型");
 
-    // 2) ah workers add --thinking
-    await execFileAsync(process.execPath, [
+    // 2) ah workers add --thinking（SSOT：不写入本地 workers.json，但显式打印提示引导在中台设置）
+    const addRes = await execFileAsync(process.execPath, [
       ahBin,
       "workers",
       "add",
@@ -706,7 +732,9 @@ console.log("ok");
       dir,
     ]);
     const addedW = loadWorkersJson(dir).find((w) => w.key === "custom-codex");
-    assert.equal(addedW.default_thinking, "high");
+    assert.equal(addedW.default_model, "", "SSOT：本地 workers.json 不保存 default_model");
+    assert.equal(addedW.default_thinking, "", "SSOT：本地 workers.json 不保存 default_thinking");
+    assert.match(addRes.stderr, /由中台管理/, "传入 --thinking 时应显式提示而非静默丢弃");
     assert.deepEqual(addedW.thinking_levels, ["low", "medium", "high", "max"]);
 
     // 3) ah task create --thinking & ah task relay --thinking

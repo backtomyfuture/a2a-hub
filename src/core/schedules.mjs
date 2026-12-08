@@ -4,6 +4,7 @@
 // 2. driver = 'edge'（外部自管）：Bot 或脚本按自身定时器运行，跑完报一次状态（成功/空转仅记打卡账本不刷屏线程，失败或带附件才归档任务并告警）。
 
 import { randomId } from "../store/db.mjs";
+import { assertAgentAcceptsDispatch, resolveEffectiveDispatchConfig, validateAgentModelDispatch } from "./capabilities.mjs";
 import { clampTimeoutSec, controlKeysIn, sanitizeSlug } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
@@ -69,7 +70,7 @@ function canonicalCheckTarget(chk, params = {}) {
   );
 }
 
-const HUB_STEP_ALLOWED_KEYS = new Set(["name", "agents", "instruction", "gate"]);
+const HUB_STEP_ALLOWED_KEYS = new Set(["name", "agents", "instruction", "gate", "model", "thinking_level"]);
 export const DEPRECATED_HUB_TEMPLATE_KEYS = new Set([
   "mode",
   "playbook_id",
@@ -85,6 +86,8 @@ const TOP_TEMPLATE_KEYS = new Set([
   "to",
   "summarize_by",
   "summarize_prompt",
+  "summarize_model",
+  "summarize_thinking_level",
   "input_text",
   "goal_text",
   "title",
@@ -170,12 +173,91 @@ export class ScheduleService {
     this._abortControllers.clear();
   }
 
-  _presentSchedule(sch) {
+  // 计算 Hub 定时每步对每个目标 Agent 的最终生效模型/思考等级与目录合法性视图，供列表与详情回读可观测。
+  _buildEffectiveStepsView(sch, agentsMap = null) {
+    if (!sch || sch.driver !== "hub") return [];
+    const map =
+      agentsMap instanceof Map
+        ? agentsMap
+        : new Map((typeof this.store?.listAgents === "function" ? this.store.listAgents() : []).map((a) => [a.id, a]));
+    const { allSteps } = this._resolveHubWorkflowSteps(sch);
+    return allSteps.map((st, idx) => ({
+      key: st.key,
+      name: st.name,
+      is_summarize: st.key === "summarize",
+      agents: [...st.agents],
+      gate: Boolean(st.gate),
+      configured_model: st.model || "",
+      configured_thinking: st.thinking_level || "",
+      targets: st.agents.map((aid) => {
+        const ag = map.get(aid) || null;
+        if (!ag) {
+          return {
+            agent_id: aid,
+            agent_name: aid,
+            effective_model: st.model || "",
+            model_source: st.model ? "step" : "cli_default",
+            effective_thinking: st.thinking_level || "",
+            thinking_source: st.thinking_level ? "step" : "cli_default",
+            model_valid: false,
+            model_error: `目标 Agent 不存在: ${aid}`,
+          };
+        }
+        const resolved = resolveEffectiveDispatchConfig(ag, {
+          model: st.model || "",
+          thinkingLevel: st.thinking_level || "",
+          overrideSource: "step",
+        });
+        let modelValid = true;
+        let modelError = "";
+        try {
+          validateAgentModelDispatch(ag, {
+            model: resolved.effective_model,
+            stepLabel: `第 ${idx + 1} 步（${st.name}）`,
+            modelSource: resolved.model_source,
+          });
+        } catch (err) {
+          modelValid = false;
+          modelError = err?.message || String(err);
+        }
+        return {
+          agent_id: ag.id,
+          agent_name: ag.name || ag.id,
+          effective_model: resolved.effective_model,
+          model_source: resolved.model_source,
+          effective_thinking: resolved.effective_thinking,
+          thinking_source: resolved.thinking_source,
+          model_valid: modelValid,
+          model_error: modelError,
+        };
+      }),
+    }));
+  }
+
+  _hasLegacyTopLevelModel(sch) {
+    if (!sch || sch.driver !== "hub") return false;
+    const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : null;
+    if (!tpl) return false;
+    const legacyModel = typeof tpl.model === "string" ? tpl.model.trim() : "";
+    const legacyThinking = typeof tpl.thinking_level === "string" ? tpl.thinking_level.trim() : "";
+    return Boolean(legacyModel || legacyThinking);
+  }
+
+  _presentSchedule(sch, agentsMap = null) {
     if (!sch || typeof sch !== "object") return sch;
-    return {
+    const masked = {
       ...sch,
       task_template: sch.task_template ? maskSecretParamsInTemplate(sch.task_template) : sch.task_template,
     };
+    if (sch.driver === "hub") {
+      const effective_steps = this._buildEffectiveStepsView(sch, agentsMap);
+      masked.effective_steps = effective_steps;
+      masked.has_invalid_model = effective_steps.some((st) => st.targets.some((t) => !t.model_valid));
+      if (this._hasLegacyTopLevelModel(sch)) {
+        masked.legacy_top_level_ignored = true;
+      }
+    }
+    return masked;
   }
 
   _isAgentUsable(agent, devicesMap) {
@@ -191,8 +273,6 @@ export class ScheduleService {
   // 严禁将前置检查的 {secret:params.<key>} 密钥或内部去重集合 _seen_ids 透传进下游任务参数。
   _resolveHubWorkflowSteps(sch) {
     const tpl = sch?.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
-    const tplThinking = normalizeThinkingLevel(tpl.thinking_level ?? "", { strict: false });
-    const tplModel = String(tpl.model || "").trim();
     const rawParams = tpl.params && typeof tpl.params === "object" && !Array.isArray(tpl.params) ? tpl.params : {};
     const secretKeys = tpl.check ? extractSecretParamKeys(tpl.check) : new Set();
     const safeParams = {};
@@ -220,8 +300,8 @@ export class ScheduleService {
           confirm_after: false,
           optional: false,
           gate: Boolean(st?.gate),
-          model: tplModel,
-          thinking_level: tplThinking,
+          model: String(st?.model || "").trim(),
+          thinking_level: normalizeThinkingLevel(st?.thinking_level ?? "", { strict: false }),
           ...(Object.keys(safeParams).length ? { params: safeParams } : {}),
         };
       })
@@ -229,6 +309,8 @@ export class ScheduleService {
 
     const summarizeBy = String(tpl.summarize_by || "").trim() || null;
     const summarizePrompt = String(tpl.summarize_prompt || "").trim();
+    const summarizeModel = String(tpl.summarize_model || "").trim();
+    const summarizeThinking = normalizeThinkingLevel(tpl.summarize_thinking_level ?? "", { strict: false });
     const summarizeStep = summarizeBy
       ? {
           key: "summarize",
@@ -239,7 +321,8 @@ export class ScheduleService {
           confirm_after: false,
           optional: false,
           gate: false,
-          thinking_level: tplThinking,
+          model: summarizeModel,
+          thinking_level: summarizeThinking,
         }
       : null;
 
@@ -658,10 +741,20 @@ export class ScheduleService {
         }
         return agents.get(id)?.name || this.store.resolveActorName?.(id) || id;
       };
+      const effectiveSteps = isHub ? this._buildEffectiveStepsView(sch, agents) : null;
+      const hasInvalidModel = isHub ? effectiveSteps.some((st) => st.targets.some((t) => !t.model_valid)) : false;
+      const hasLegacyTopLevel = isHub ? this._hasLegacyTopLevelModel(sch) : false;
       return {
         ...restSch,
         task_template: maskedTemplate,
         ...meta,
+        ...(isHub
+          ? {
+              effective_steps: effectiveSteps,
+              has_invalid_model: hasInvalidModel,
+              ...(hasLegacyTopLevel ? { legacy_top_level_ignored: true } : {}),
+            }
+          : {}),
         created_by: sch.created_by || "owner",
         updated_by: sch.updated_by || "owner",
         created_by_name: resolveActorName(sch.created_by),
@@ -793,6 +886,12 @@ export class ScheduleService {
     if (obj.thinking_level !== undefined) {
       normalizeThinkingLevel(obj.thinking_level, { strict: true });
     }
+    if (obj.summarize_model !== undefined && obj.summarize_model !== null && !isValidModelInput(obj.summarize_model)) {
+      throw makeHttpError(`非法模型参数: ${String(obj.summarize_model).slice(0, 40)}`, 400, "invalid_model");
+    }
+    if (obj.summarize_thinking_level !== undefined) {
+      normalizeThinkingLevel(obj.summarize_thinking_level, { strict: true });
+    }
   }
 
   _validateScheduleSecurity(body, existing, actor, agentId = null) {
@@ -865,6 +964,15 @@ export class ScheduleService {
     const topModel = assertOptionalString(tpl.model, "model", "invalid_model");
     const safeParams = tpl.params && typeof tpl.params === "object" ? { ...tpl.params } : null;
 
+    // 方案 B 铁律：多步定时严禁顶层传 model / thinking_level 一刀切覆盖，必须配置在对应步骤或收尾步
+    if (tpl.steps !== undefined && (topModel || topThinking)) {
+      throw makeHttpError(
+        "请将 model / thinking_level 配置在对应步骤（steps[].model / steps[].thinking_level）或收尾步（summarize_model / summarize_thinking_level）中，不再支持顶层一刀切覆盖",
+        400,
+        "deprecated_template_field"
+      );
+    }
+
     const checkAgentsExist = (ids, label = "目标 Agent") => {
       const missing = ids.filter((id) => {
         const ag = this.store.getAgent(id);
@@ -911,15 +1019,24 @@ export class ScheduleService {
         if (raw.gate !== undefined && typeof raw.gate !== "boolean") {
           throw makeHttpError(`第 ${idx + 1} 步的 gate 必须是布尔值`, 400, "invalid_step");
         }
+        const stepModel = assertOptionalString(raw.model, `第 ${idx + 1} 步模型`, "invalid_model");
+        if (!isValidModelInput(stepModel)) {
+          throw makeHttpError(`第 ${idx + 1} 步模型参数无效: ${stepModel.slice(0, 40)}`, 400, "invalid_model");
+        }
+        const stepThinking = raw.thinking_level !== undefined
+          ? normalizeThinkingLevel(raw.thinking_level, { strict: true })
+          : "";
         return {
           name: stepName,
           agents: dedupAgents,
           instruction: stepInstr,
           ...(raw.gate === true ? { gate: true } : {}),
+          ...(stepModel ? { model: stepModel } : {}),
+          ...(stepThinking ? { thinking_level: stepThinking } : {}),
         };
       });
     } else {
-      // 单步简写兼容：仅传 to（或归属具体 agentId）时立即规范化为 1 步 steps 落库
+      // 单步简写自动下沉：仅传 to（或归属具体 agentId）时将顶层 model / thinking_level 下沉写入 steps[0]，顶层不再保留
       const rawTo =
         tpl.to !== undefined
           ? (Array.isArray(tpl.to) ? tpl.to : tpl.to ? [tpl.to] : [])
@@ -929,7 +1046,13 @@ export class ScheduleService {
         throw makeHttpError("请至少选择 1 位执行 Agent 或配置 1 个执行步骤", 400, "missing_target");
       }
       checkAgentsExist(toList);
-      preSteps = [{ name: toList.length > 1 ? "多方并行执行" : "执行任务", agents: toList, instruction: "" }];
+      preSteps = [{
+        name: toList.length > 1 ? "多方并行执行" : "执行任务",
+        agents: toList,
+        instruction: "",
+        ...(topModel ? { model: topModel } : {}),
+        ...(topThinking ? { thinking_level: topThinking } : {}),
+      }];
     }
 
     const canonicalSteps = normalizePlaybookSteps(preSteps).map((ns) => ({
@@ -937,11 +1060,48 @@ export class ScheduleService {
       agents: [...ns.default_agents],
       instruction: ns.instruction,
       ...(ns.gate ? { gate: true } : {}),
+      ...(ns.model ? { model: ns.model } : {}),
+      ...(ns.thinking_level ? { thinking_level: ns.thinking_level } : {}),
     }));
 
     const summarizeBy = assertOptionalString(tpl.summarize_by, "summarize_by");
     if (summarizeBy) checkAgentsExist([summarizeBy], "收尾 Agent");
     const summarizePrompt = summarizeBy ? assertOptionalString(tpl.summarize_prompt, "summarize_prompt") : "";
+    const rawSumModel = assertOptionalString(tpl.summarize_model, "summarize_model", "invalid_model");
+    if (!isValidModelInput(rawSumModel)) {
+      throw makeHttpError(`非法模型参数: ${rawSumModel.slice(0, 40)}`, 400, "invalid_model");
+    }
+    const rawSumThinking = tpl.summarize_thinking_level !== undefined
+      ? normalizeThinkingLevel(tpl.summarize_thinking_level, { strict: true })
+      : "";
+    const summarizeModel = summarizeBy ? rawSumModel : "";
+    const summarizeThinking = summarizeBy ? rawSumThinking : "";
+
+    // 保存时全步模型预检（Fail-Closed）：仅校验模型目录合法性，不带入临时 blocking 约束，
+    // 避免目标 Agent 临时受限时误拦改名/改周期/暂停等与模型无关的编辑保存。
+    const checkStepModels = (stepAgents, stepModel, stepLabel) => {
+      for (const aid of stepAgents) {
+        const ag = this.store.getAgent(aid);
+        if (!ag) continue;
+        const resolved = resolveEffectiveDispatchConfig(ag, {
+          model: stepModel,
+          overrideSource: "step",
+        });
+        validateAgentModelDispatch(ag, {
+          model: resolved.effective_model,
+          stepLabel,
+          modelSource: resolved.model_source,
+        });
+      }
+    };
+    for (let i = 0; i < canonicalSteps.length; i++) {
+      const cs = canonicalSteps[i];
+      checkStepModels(cs.agents, cs.model || "", `第 ${i + 1} 步（${cs.name}）`);
+    }
+    if (summarizeBy) {
+      checkStepModels([summarizeBy], summarizeModel, `第 ${canonicalSteps.length + 1} 步（收尾汇总）`);
+    }
+
     const rawTitle = assertOptionalString(tpl.title, "title");
     const rawInput = tpl.input_text !== undefined && tpl.input_text !== null
       ? assertOptionalString(tpl.input_text, "input_text")
@@ -956,6 +1116,8 @@ export class ScheduleService {
       steps: canonicalSteps,
       ...(summarizeBy ? { summarize_by: summarizeBy } : {}),
       ...(summarizeBy && summarizePrompt ? { summarize_prompt: summarizePrompt } : {}),
+      ...(summarizeBy && summarizeModel ? { summarize_model: summarizeModel } : {}),
+      ...(summarizeBy && summarizeThinking ? { summarize_thinking_level: summarizeThinking } : {}),
       ...(rawTitle ? { title: rawTitle } : {}),
       ...(rawInput ? { input_text: rawInput } : {}),
       ...(tpl.priority !== undefined && tpl.priority !== null && tpl.priority !== ""
@@ -967,8 +1129,6 @@ export class ScheduleService {
       ...(tpl.max_retries !== undefined && tpl.max_retries !== null && tpl.max_retries !== ""
         ? { max_retries: Math.min(Math.max(Math.trunc(Number(tpl.max_retries)), 0), 5) }
         : {}),
-      ...(topModel ? { model: topModel } : {}),
-      ...(topThinking ? { thinking_level: topThinking } : {}),
       ...(safeParams && Object.keys(safeParams).length ? { params: safeParams } : {}),
     };
   }
@@ -1075,6 +1235,39 @@ export class ScheduleService {
           : existing?.task_template && typeof existing.task_template === "object" && !Array.isArray(existing.task_template)
             ? { ...existing.task_template }
             : {};
+      // 更新已有 Hub 定时时自动剥离老库残留的已废除顶层 model / thinking_level：
+      // 1) 增量更新（未传 task_template）且未显式新传顶层字段时直接剥离；
+      // 2) 整份 task_template 往返编辑时，若顶层字段与库中旧残留值完全一致也自动剥离，避免阻塞脚本/MCP 往返；
+      // 3) 新建或显式写入/改写顶层 model / thinking_level（且含 steps）时仍严格 400 deprecated_template_field 拒收。
+      const existingLegacyModel =
+        existing?.driver === "hub" && typeof existing?.task_template?.model === "string"
+          ? existing.task_template.model.trim()
+          : "";
+      const existingLegacyThinking =
+        existing?.driver === "hub" && typeof existing?.task_template?.thinking_level === "string"
+          ? existing.task_template.thinking_level.trim()
+          : "";
+      if (body.task_template === undefined) {
+        if (body.model === undefined) delete baseTpl.model;
+        if (body.thinking_level === undefined) delete baseTpl.thinking_level;
+      } else {
+        if (
+          body.model === undefined &&
+          existingLegacyModel &&
+          typeof baseTpl.model === "string" &&
+          baseTpl.model.trim() === existingLegacyModel
+        ) {
+          delete baseTpl.model;
+        }
+        if (
+          body.thinking_level === undefined &&
+          existingLegacyThinking &&
+          typeof baseTpl.thinking_level === "string" &&
+          baseTpl.thinking_level.trim() === existingLegacyThinking
+        ) {
+          delete baseTpl.thinking_level;
+        }
+      }
       if (hasTopTemplateFields) {
         if (body.steps !== undefined) {
           baseTpl.steps = body.steps;
@@ -1500,7 +1693,6 @@ export class ScheduleService {
         String(inputText || tpl.input_text || sch.summary || "").trim() ||
         `定时任务「${sch.name}」开始执行`;
 
-      const tplThinking = normalizeThinkingLevel(tpl.thinking_level ?? "", { strict: true });
       const idemScope = `schedule_trigger:${sch.agent_id}:${sch.id}`;
       let res;
 
@@ -1537,6 +1729,13 @@ export class ScheduleService {
             "schedule_already_running"
           );
         }
+        if (this._hasLegacyTopLevelModel(sch)) {
+          throw makeHttpError(
+            `定时任务「${sch.name || sch.id}」仍包含已废除的旧版顶层 model/thinking_level 配置，为避免静默切换模型已拦截本次运行；请在控制台或通过 MCP 重新按步骤配置模型并保存`,
+            400,
+            "legacy_template_rebuild_required"
+          );
+        }
         const steps = Array.isArray(stepsOverride) && stepsOverride.length
           ? stepsOverride
           : this._resolveHubWorkflowSteps(sch).allSteps;
@@ -1552,7 +1751,6 @@ export class ScheduleService {
           scheduleId: sch.id,
           skipConfirm: false,
           priority: tpl.priority ?? 5,
-          thinkingLevel: tplThinking,
           timeoutSec: tpl.timeout_sec,
           maxRetries: tpl.max_retries,
           actor,
@@ -1563,6 +1761,7 @@ export class ScheduleService {
         if (!targets.length || targets[0] === HUB_SCHEDULE_OWNER) {
           throw makeHttpError("请先为该定时任务选择至少 1 位执行 Agent", 400, "missing_target");
         }
+        const edgeThinking = normalizeThinkingLevel(tpl.thinking_level ?? "", { strict: true });
 
         res = this.taskService.dispatchTasks({
           fromNode,
@@ -1571,7 +1770,7 @@ export class ScheduleService {
           inputText: promptText,
           params: tpl.params && typeof tpl.params === "object" ? tpl.params : {},
           model: tpl.model || "",
-          thinkingLevel: tplThinking,
+          thinkingLevel: edgeThinking,
           priority: tpl.priority ?? 5,
           timeoutSec: tpl.timeout_sec,
           maxRetries: tpl.max_retries,
@@ -1987,13 +2186,19 @@ export class ScheduleService {
           }
 
           const { execSteps, allSteps } = this._resolveHubWorkflowSteps(sch);
-          // 存量旧模板（无有效 steps）显式记失败并推送告警，绝不伪装成 skipped_paused 静默空转
-          if (execSteps.length === 0) {
+          // 存量旧模板（无有效 steps 或残留已废除顶层 model/thinking_level）显式记失败并推送告警，绝不静默换模型或空转
+          if (execSteps.length === 0 || this._hasLegacyTopLevelModel(sch)) {
             this._recordHubDispatchFailure(sch, agents, {
               dueAt,
               nextFutureAt,
               graceMs,
-              err: makeHttpError("旧版定时格式已下线或缺少执行步骤，请在控制台重新编辑保存", 400, "legacy_template_rebuild_required"),
+              err: makeHttpError(
+                this._hasLegacyTopLevelModel(sch)
+                  ? "旧版顶层 model/thinking_level 配置已废除，请在控制台按步骤重新配置模型并保存"
+                  : "旧版定时格式已下线或缺少执行步骤，请在控制台重新编辑保存",
+                400,
+                "legacy_template_rebuild_required"
+              ),
               now,
               failedOut: failed,
             });
@@ -2199,12 +2404,18 @@ export class ScheduleService {
         }
 
         const { execSteps, allSteps } = this._resolveHubWorkflowSteps(sch);
-        if (execSteps.length === 0) {
+        if (execSteps.length === 0 || this._hasLegacyTopLevelModel(sch)) {
           this._recordHubDispatchFailure(sch, agents, {
             dueAt,
             nextFutureAt,
             graceMs,
-            err: makeHttpError("旧版定时格式已下线或缺少执行步骤，请在控制台重新编辑保存", 400, "legacy_template_rebuild_required"),
+            err: makeHttpError(
+              this._hasLegacyTopLevelModel(sch)
+                ? "旧版顶层 model/thinking_level 配置已废除，请在控制台按步骤重新配置模型并保存"
+                : "旧版定时格式已下线或缺少执行步骤，请在控制台重新编辑保存",
+              400,
+              "legacy_template_rebuild_required"
+            ),
             now,
             failedOut: failed,
           });
