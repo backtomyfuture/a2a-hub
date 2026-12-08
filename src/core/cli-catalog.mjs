@@ -1,4 +1,4 @@
-// 本机 CLI Agent 清单（26 种主流编码/终端 CLI）与自动发现/模型探测。
+// 本机 CLI Agent 清单（27 种主流编码/终端 CLI）与自动发现/模型探测。
 // 从 config.mjs 独立抽离，方便增改单个 CLI 参数而不污染核心配置读写逻辑。
 
 import { execFile } from "node:child_process";
@@ -497,6 +497,23 @@ export const KNOWN_CLIS = [
     command: "{bin} -p {prompt} --output-format json --yolo",
     resumeCommand: "",
     timeoutSec: 900,
+    approvalPolicy: "never",
+    defaultModels: [],
+    thinking: { mode: "none", levels: [] },
+  },
+  {
+    key: "t3",
+    bin: "t3",
+    name: "T3 Code",
+    platform: "t3",
+    summary:
+      "本地多 Agent 编排执行节点（T3 Code CLI）：内部会自行编排子 Agent 并行执行，请勿在子任务中回派中台；需本机 T3 后台服务在线，默认项目 ~/.t3/scratch",
+    skills: ["coding", "refactor", "debug", "review", "local-multi-agent-orchestration"],
+    tools: ["bash", "files", "git"],
+    modelFlag: "",
+    command: "{bin} thread start --wait --json --generate-title ~/.t3/scratch {prompt}",
+    resumeCommand: "{bin} thread send --wait --json {session} {prompt}",
+    timeoutSec: 3600,
     approvalPolicy: "never",
     defaultModels: [],
     thinking: { mode: "none", levels: [] },
@@ -1313,6 +1330,11 @@ export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homed
       ),
     ];
     const safeBin = binPath.includes(" ") ? `"${binPath}"` : binPath;
+    const isWin = process.platform === "win32";
+    const expandCmdHome = (tpl) =>
+      String(tpl || "")
+        .replace(/\{bin\}/g, safeBin)
+        .replace(/(^|\s)(~\/[^\s]+)/g, (_, lead, p) => `${lead}${expandHomePath(p, homeDir, isWin)}`);
     const thinking = spec.thinking
       ? {
           ...spec.thinking,
@@ -1337,8 +1359,8 @@ export function discoverLocalWorkers({ whichFn = whichBinary, homeDir = os.homed
       thinking_levels: [...thinking.levels],
       thinking,
       model_flag: spec.modelFlag,
-      command: spec.command.replace(/\{bin\}/g, safeBin),
-      resume_command: spec.resumeCommand ? spec.resumeCommand.replace(/\{bin\}/g, safeBin) : "",
+      command: expandCmdHome(spec.command),
+      resume_command: spec.resumeCommand ? expandCmdHome(spec.resumeCommand) : "",
       cwd: defaultCwd,
       timeout_sec: spec.timeoutSec,
       approval_policy: spec.approvalPolicy,

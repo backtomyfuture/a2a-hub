@@ -142,6 +142,101 @@ test("Receipt Parser: 解析单对象 JSON、Amp/Claude stream-json、Cline 与 
   assert.equal(cb.text.includes("<system-reminder>"), false);
 });
 
+test("Receipt Parser (t3): reply 优先级、error:null 防护与 exit 2 失败前缀", () => {
+  // ① t3 正常样例：提取 reply 与 threadId，不返回 "null"
+  const t3OkRaw = JSON.stringify({
+    threadId: "th_t3_1",
+    runId: "run_1",
+    status: "completed",
+    reply: "T3 完成重构",
+    error: null,
+  });
+  const t3Ok = parseCliOutput(t3OkRaw);
+  assert.equal(t3Ok.text, "T3 完成重构");
+  assert.equal(t3Ok.sessionId, "th_t3_1");
+  assert.equal(t3Ok.isError, false);
+  assert.notEqual(t3Ok.text, "null");
+
+  // ② 无 reply 且 error: null：回退整段原始 JSON，绝不返回 "null"
+  const t3NoReplyRaw = JSON.stringify({
+    threadId: "th_t3_2",
+    runId: "run_2",
+    status: "completed",
+    error: null,
+  });
+  const t3NoReply = parseCliOutput(t3NoReplyRaw);
+  assert.equal(t3NoReply.text, t3NoReplyRaw);
+  assert.equal(t3NoReply.sessionId, "th_t3_2");
+  assert.notEqual(t3NoReply.text, "null");
+
+  // ③ needs_input 且 error: null 无 reply：回退原始 JSON，绝不返回 "null"
+  const t3NeedsInputRaw = JSON.stringify({
+    threadId: "th_t3_3",
+    runId: "run_3",
+    status: "needs_input",
+    reply: null,
+    error: null,
+  });
+  const t3NeedsInput = parseCliOutput(t3NeedsInputRaw);
+  assert.equal(t3NeedsInput.text, t3NeedsInputRaw);
+  assert.equal(t3NeedsInput.sessionId, "th_t3_3");
+  assert.notEqual(t3NeedsInput.text, "null");
+
+  // ④ 单对象只有 error 字符串：取 error
+  const onlyErr = parseCliOutput(JSON.stringify({ error: "Out of Credits" }));
+  assert.equal(onlyErr.text, "Out of Credits");
+  assert.equal(onlyErr.isError, true);
+
+  // ⑤ result 与 reply 并存：取 result
+  const resAndReply = parseCliOutput(JSON.stringify({ result: "R", reply: "P" }));
+  assert.equal(resAndReply.text, "R");
+
+  // ⑥ summary 与 reply 并存：取 summary
+  const sumAndReply = parseCliOutput(JSON.stringify({ summary: "S", reply: "P" }));
+  assert.equal(sumAndReply.text, "S");
+
+  // ⑦ reply 与 error 并存：取 reply
+  const replyAndErr = parseCliOutput(JSON.stringify({ reply: "P", error: "E" }));
+  assert.equal(replyAndErr.text, "P");
+
+  // ⑨ exit 2 带 needs_input 前缀；exit 1 不带前缀
+  const exit2Msg = formatCliFailure(t3NeedsInput, "", 2);
+  assert.ok(
+    exit2Msg.startsWith("needs_input (exit 2)：进程等待用户输入。若已捕获 session 则已保存，可在同一 context 再次派给该 Worker 续聊。"),
+    `exit 2 应带通用前缀，实际: ${exit2Msg}`
+  );
+  const exit1Msg = formatCliFailure(onlyErr, "", 1);
+  assert.equal(exit1Msg.includes("needs_input (exit 2)"), false, "exit 1 不得附加 exit 2 前缀");
+  assert.equal(exit1Msg, "Out of Credits");
+
+  // ⑩ 空串/纯空白串跳过（阶段5修复：避免吞掉 error 或前序空字段阻断后续正文）
+  const emptyReplyErr = parseCliOutput(
+    JSON.stringify({ threadId: "th_x", status: "failed", reply: "", error: "Workspace not found" })
+  );
+  assert.equal(emptyReplyErr.text, "Workspace not found");
+  assert.equal(emptyReplyErr.isError, true);
+  assert.equal(formatCliFailure(emptyReplyErr, "", 1), "Workspace not found");
+
+  const emptyReplyNullErrRaw = JSON.stringify({
+    threadId: "th_x",
+    status: "completed",
+    reply: "",
+    error: null,
+  });
+  const emptyReplyNullErr = parseCliOutput(emptyReplyNullErrRaw);
+  assert.equal(emptyReplyNullErr.text, emptyReplyNullErrRaw);
+  assert.notEqual(emptyReplyNullErr.text, "");
+  assert.notEqual(emptyReplyNullErr.text, "null");
+
+  const emptyResultReply = parseCliOutput(JSON.stringify({ result: "", reply: "后续正文" }));
+  assert.equal(emptyResultReply.text, "后续正文");
+
+  const whitespaceResultReply = parseCliOutput(
+    JSON.stringify({ result: "  \t\n ", reply: "跳过纯空白", error: null })
+  );
+  assert.equal(whitespaceResultReply.text, "跳过纯空白");
+});
+
 test("CLI Auto-Discovery: >=26 种 CLI 唯一性、坏软链跳过、多别名探测与无损增量合并", () => {
   assert.ok(KNOWN_CLIS.length >= 26, `预期 KNOWN_CLIS >= 26，实际 ${KNOWN_CLIS.length}`);
   const keys = KNOWN_CLIS.map((s) => s.key);
@@ -151,6 +246,19 @@ test("CLI Auto-Discovery: >=26 种 CLI 唯一性、坏软链跳过、多别名�
   }
   const kimiSpec = KNOWN_CLIS.find((s) => s.key === "kimi");
   assert.equal(kimiSpec.command.includes("--yolo"), false, "Kimi -p 模式不得拼接冲突的 --yolo 参数");
+
+  // ⑩ t3 catalog 条目校验
+  const t3Spec = KNOWN_CLIS.find((s) => s.key === "t3");
+  assert.ok(t3Spec, "KNOWN_CLIS 应包含 t3");
+  assert.equal(t3Spec.timeoutSec, 3600);
+  assert.equal(t3Spec.modelFlag, "");
+  assert.equal(t3Spec.command, "{bin} thread start --wait --json --generate-title ~/.t3/scratch {prompt}");
+  assert.equal(t3Spec.resumeCommand, "{bin} thread send --wait --json {session} {prompt}");
+  assert.equal(t3Spec.command.includes("{project}"), false);
+  assert.equal(t3Spec.command.includes("{cwd}"), false);
+  assert.equal(t3Spec.command.includes("{model_args}"), false);
+  assert.ok(t3Spec.summary.includes("本地多 Agent 编排执行节点"));
+  assert.ok(t3Spec.skills.includes("local-multi-agent-orchestration"));
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-which-"));
   const binDir = path.join(tmpDir, "bin");
@@ -207,6 +315,19 @@ test("CLI Auto-Discovery: >=26 种 CLI 唯一性、坏软链跳过、多别名�
     const agyResumeCmd = renderWorkerCommand({ worker: agyWorker, prompt: "hello", sessionId: "conv_1" });
     assert.ok(agyResumeCmd.includes(`--conversation ${shellQuote("conv_1")}`));
     assert.ok(agyResumeCmd.endsWith(quotedHello), `agy 续接命令应以 ${quotedHello} 结尾，实际: ${agyResumeCmd}`);
+
+    const t3Discovered = discoverLocalWorkers({
+      whichFn: (bin) => (bin === "t3" ? "/mock/t3" : null),
+      homeDir: tmpDir,
+      defaultCwd: "/work",
+    });
+    assert.equal(t3Discovered.length, 1);
+    const t3Worker = t3Discovered[0];
+    const expectedScratch = path.join(tmpDir, ".t3", "scratch");
+    assert.equal(t3Worker.timeout_sec, 3600);
+    assert.equal(t3Worker.command.includes("~/.t3/scratch"), false, "discoverLocalWorkers 应展开 ~/.t3/scratch 为绝对路径");
+    assert.ok(t3Worker.command.includes(`--generate-title ${expectedScratch} {prompt}`), `实际 command: ${t3Worker.command}`);
+    assert.equal(t3Worker.command.includes(`"${expectedScratch}"`), false, "展开后的默认项目路径不得额外加引号");
 
     const devinCmd = renderWorkerCommand({ worker: devinWorker, prompt: "hello" });
     assert.ok(devinCmd.includes("--permission-mode dangerous"));
@@ -885,6 +1006,94 @@ test("DeviceDaemon: 心跳返回 input-required 不中止，且 runner 返回后
     });
     assert.equal(completeCalls, 1, "runner 已结算后迟到 409 不得阻止 complete 上报");
     assert.equal(failCalls, 0);
+  } finally {
+    fs.rmSync(devDir, { recursive: true, force: true });
+  }
+});
+
+test("DeviceDaemon (t3): exit 2 失败保持 retryable=false 并保存 threadId 供同上下文续聊", async () => {
+  const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-dd-t3-"));
+  const cmds = [];
+  const fails = [];
+  const completes = [];
+  try {
+    const d = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "t3-box",
+      heartbeatIntervalMs: 5000,
+      client: {
+        async heartbeat() {
+          return { ok: true };
+        },
+        async fail(taskId, payload) {
+          fails.push({ taskId, payload });
+        },
+        async complete(taskId, payload) {
+          completes.push({ taskId, payload });
+        },
+      },
+      runner: async (cmd) => {
+        cmds.push(cmd);
+        if (cmds.length === 1) {
+          return {
+            code: 2,
+            stdout: JSON.stringify({
+              threadId: "th_keep_1",
+              runId: "r1",
+              status: "needs_input",
+              reply: null,
+              error: null,
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            threadId: "th_keep_1",
+            runId: "r2",
+            status: "completed",
+            reply: "继续完成",
+            error: null,
+          }),
+          stderr: "",
+        };
+      },
+    });
+    d.workers = [
+      {
+        key: "t3",
+        name: "T3 Code",
+        command: "t3 thread start --wait --json --generate-title /tmp/scratch {prompt}",
+        resume_command: "t3 thread send --wait --json {session} {prompt}",
+        timeout_sec: 3600,
+        approval_policy: "never",
+      },
+    ];
+
+    await d.executeTask({
+      id: "tsk_t3_1",
+      to_agent_id: "t3-box--t3",
+      context_id: "ctx_t3_1",
+      input_text: "first step",
+      messages: [],
+    });
+    assert.equal(fails.length, 1);
+    assert.equal(fails[0].payload.retryable, false);
+    assert.ok(fails[0].payload.error.startsWith("needs_input (exit 2)："));
+    assert.equal(fails[0].payload.data.code, 2);
+
+    await d.executeTask({
+      id: "tsk_t3_2",
+      to_agent_id: "t3-box--t3",
+      context_id: "ctx_t3_1",
+      input_text: "answer",
+      messages: [],
+    });
+    assert.equal(completes.length, 1);
+    assert.equal(completes[0].payload.text, "继续完成");
+    assert.ok(cmds[1].includes("t3 thread send --wait --json"));
+    assert.ok(cmds[1].includes(shellQuote("th_keep_1")));
   } finally {
     fs.rmSync(devDir, { recursive: true, force: true });
   }

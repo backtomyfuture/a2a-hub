@@ -226,10 +226,10 @@ function parseEventList(events, raw) {
 export function formatCliFailure(parsed, stderr = "", code = 1) {
   const errText = String(stderr || "").trim();
   const outText = String(parsed?.text || "").trim();
+  let msg = "";
   if (parsed?.isError && outText) {
-    return outText.slice(0, 1000);
-  }
-  if (parsed?.structured && outText) {
+    msg = outText;
+  } else if (parsed?.structured && outText) {
     const nonEmptyErrLines = errText
       .split(/\r?\n/)
       .map((l) => l.trim())
@@ -237,12 +237,15 @@ export function formatCliFailure(parsed, stderr = "", code = 1) {
     const onlyHarmlessWarnings =
       nonEmptyErrLines.length === 0 ||
       nonEmptyErrLines.every((l) => /^(warning|ignored)\b/i.test(l));
-    if (onlyHarmlessWarnings) {
-      return outText.slice(0, 1000);
-    }
-    return `${outText}\n${errText}`.slice(0, 1000);
+    msg = onlyHarmlessWarnings ? outText : `${outText}\n${errText}`;
+  } else {
+    msg = (errText || outText || `exit_code=${code}`).trim();
   }
-  return (errText || outText || `exit_code=${code}`).trim().slice(0, 1000);
+  if (code === 2) {
+    const prefix = "needs_input (exit 2)：进程等待用户输入。若已捕获 session 则已保存，可在同一 context 再次派给该 Worker 续聊。";
+    msg = msg ? `${prefix}\n${msg}` : prefix;
+  }
+  return msg.slice(0, 1000);
 }
 
 export function parseCliOutput(stdout, stderr = "") {
@@ -273,15 +276,25 @@ export function parseCliOutput(stdout, stderr = "") {
         parsedJson.subtype === "error" ||
         parsedJson.error
     );
-    const candidate =
-      parsedJson.result ??
-      parsedJson.response ??
-      parsedJson.output ??
-      parsedJson.text ??
-      parsedJson.message ??
-      parsedJson.content ??
-      parsedJson.summary ??
-      parsedJson.error;
+    const candidateKeys = [
+      "result",
+      "response",
+      "output",
+      "text",
+      "message",
+      "content",
+      "summary",
+      "reply",
+      "error",
+    ];
+    let candidate;
+    for (const key of candidateKeys) {
+      const val = parsedJson[key];
+      if (val === undefined || val === null) continue;
+      if (typeof val === "string" && val.trim() === "") continue;
+      candidate = val;
+      break;
+    }
     const extracted = candidate !== undefined ? extractContentText(candidate) : "";
     const text =
       extracted ||

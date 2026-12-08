@@ -1,10 +1,10 @@
 # a2a-hub 兼容生态
 
-这份清单是 README 里「26 种本机 CLI + 14 套云端 / 桌面模板」的完整明细。自动发现逻辑在 [`src/core/cli-catalog.mjs`](../src/core/cli-catalog.mjs)（`KNOWN_CLIS`），模板在 [`src/templates/`](../src/templates/)（由 [`src/templates/index.mjs`](../src/templates/index.mjs) 聚合）。
+这份清单是 README 里「27 种本机 CLI + 14 套云端 / 桌面模板」的完整明细。自动发现逻辑在 [`src/core/cli-catalog.mjs`](../src/core/cli-catalog.mjs)（`KNOWN_CLIS`），模板在 [`src/templates/`](../src/templates/)（由 [`src/templates/index.mjs`](../src/templates/index.mjs) 聚合）。
 
 Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把它登记为可调度的 Worker，或在控制台为云端 / 桌面 Agent 生成接入提示词。
 
-## 26 种自动发现的本机 CLI
+## 27 种自动发现的本机 CLI
 
 | CLI Key | 工具名称 | 可执行命令 / 别名 | 非交互免审批模式与能力特点 |
 | --- | --- | --- | --- |
@@ -34,6 +34,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `openhands` | OpenHands CLI | `openhands` | `--headless --json -t` |
 | `iflow` | iFlow CLI | `iflow` | `-p {prompt} --yolo` |
 | `qoder` | Qoder CLI | `qodercli` / `qoder` | `-p {prompt} --output-format json --yolo` |
+| `t3` | T3 Code | `t3` | `thread start --wait --json --generate-title ~/.t3/scratch`，支持 `thread send` 续接；本地多 Agent 编排执行节点（勿回派中台）、默认项目 `~/.t3/scratch`、exit 2 提示 `needs_input` 可同线程续聊、需本机 T3 后台在线（离线仅提醒） |
 
 新装 CLI 后执行 `ah workers scan`（加 `--force` 可刷新同名内置命令模板，加 `--probe-models` 可探测 CLI 可用模型列表），或在控制台「Agent 与电脑」里扫描本机 / 抽屉内点击「探测模型」。
 
@@ -55,7 +56,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `grok` | `--reasoning-effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
 | `copilot` | `--effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
 | `pi` | `--thinking <level>` | `off` / `low` / `medium` / `high` / `max` | 原值透传 |
-| 其余 16 种 CLI | 无独立思考参数 | `[]`（不支持） | 透传时自动忽略并正常执行 |
+| 其余 17 种 CLI | 无独立思考参数 | `[]`（不支持） | 透传时自动忽略并正常执行 |
 
 ## 14 套云端 / 桌面端接入模板（单轨制）
 
