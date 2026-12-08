@@ -907,7 +907,6 @@ test("DeviceDaemon: 同模型续聊跳过 prompt 重复历史，切换模型与�
       },
       runner: async (cmd) => {
         const idx = runRecords.length + 1;
-        const promptArgMatch = cmd.match(/'([^']+)'$/) || [];
         runRecords.push({ cmd, idx });
         return {
           code: 0,
@@ -966,7 +965,8 @@ test("DeviceDaemon: 同模型续聊跳过 prompt 重复历史，切换模型与�
       context_history: [histItem],
       messages: [],
     });
-    assert.ok(runRecords[1].cmd.includes("--resume 'sess_1'") || runRecords[1].cmd.includes("--resume sess_1"));
+    // 兼容 POSIX 单引号（'sess_1'）与 Windows 双引号（"sess_1"）
+    assert.match(runRecords[1].cmd, /--resume\s+(['"]?)sess_1\1/);
     const prompt2 = fs.readFileSync(path.join(devDir, "runs", "t_iso_2", "prompt.txt"), "utf8");
     assert.equal(prompt2.includes("HISTORICAL_CONTEXT_MARKER"), false, "--resume 续聊时 prompt.txt 不得重复拼入 context_history");
 
