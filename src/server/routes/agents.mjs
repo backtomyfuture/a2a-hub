@@ -11,6 +11,7 @@ import {
 } from "../../templates/index.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
+import { changedDeviceSyncedFields, DEVICE_SYNCED_FIELDS, isRemoteDeviceWorker } from "../../core/device-sync-fields.mjs";
 import {
   readJsonBody,
   requireOwner,
@@ -274,9 +275,23 @@ export async function handleAgentRoutes(ctx) {
       if (existing.kind === "controller") {
         return sendError(res, 400, "控制端请通过撤销授权接口管理，不可修改配置", "controller_forbidden");
       }
+      // 远端 device-worker 的设备同步字段只读：实质变更返回 409 并列出字段；同值 no-op 放行（兼容旧前端全量 PATCH）。
+      if (isRemoteDeviceWorker(existing, hubDeviceId)) {
+        const changedFields = changedDeviceSyncedFields(existing, patch);
+        if (changedFields.length) {
+          return sendJson(res, 409, {
+            ok: false,
+            error: "readonly_fields",
+            message: `远端电脑的 Agent 字段由该电脑 workers.json 管理，中台不可修改：${changedFields.join(", ")}。请在对应电脑上修改。`,
+            readonly_fields: changedFields,
+          });
+        }
+        for (const field of DEVICE_SYNCED_FIELDS) delete patch[field];
+      }
+      const localWorkerPatch = Boolean(hubDeviceId && existing.kind === "device-worker" && existing.device_id === hubDeviceId);
       const updated = store.updateAgent(agentId, patch);
       // SSOT 边界：default_model / default_thinking 仅写中台 agents 表，不再回写本机 workers.json，消除本机与远端分裂。
-      if (hubDeviceId && existing.kind === "device-worker" && existing.device_id === hubDeviceId) {
+      if (localWorkerPatch) {
         const workers = loadWorkersJson(configDir);
         const idx = workers.findIndex((w) => w && w.key === existing.worker_key);
         if (idx >= 0) {
@@ -295,7 +310,19 @@ export async function handleAgentRoutes(ctx) {
           if (patch.cwd !== undefined && String(patch.cwd).trim()) { cur.cwd = String(patch.cwd).trim(); localChanged = true; }
           if (patch.model_flag !== undefined) { cur.model_flag = String(patch.model_flag).trim(); localChanged = true; }
           if (patch.timeout_sec !== undefined && Number(patch.timeout_sec) > 0) { cur.timeout_sec = Number(patch.timeout_sec); localChanged = true; }
-          if (localChanged) saveWorkersJson(configDir, workers);
+          if (localChanged) {
+            // workers.json 写失败时回滚中台表到 PATCH 前的值，避免“内存已改、文件未改”的半成功状态。
+            try {
+              saveWorkersJson(configDir, workers);
+            } catch (err) {
+              const rollback = {};
+              for (const key of Object.keys(patch)) {
+                if (key in existing) rollback[key] = existing[key];
+              }
+              store.updateAgent(agentId, rollback);
+              return sendError(res, 500, `写入本机 workers.json 失败，未保存：${err.message}`, "workers_write_failed");
+            }
+          }
         }
       }
       return sendJson(res, 200, { ok: true, agent: updated });

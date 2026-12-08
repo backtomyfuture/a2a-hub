@@ -4,6 +4,7 @@ import { resolveAgentAvailableModels } from "../core/capabilities.mjs";
 import { DAEMON_VERSION, findCliSpec, loadWorkersJson } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { suggestAgentsForPlaybook } from "../core/playbooks.mjs";
+import { readonlyFieldsFor } from "../core/device-sync-fields.mjs";
 import { getAgentQueueDepthMap } from "../core/hub-health.mjs";
 import { serializeOAuthGrantSummary } from "../store/db.mjs";
 
@@ -96,6 +97,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       thinking_supported: thinkingView.thinking_supported,
       device_name: dev?.name || "",
       is_local_worker: isLocalWorker,
+      readonly_fields: readonlyFieldsFor(a, hubDeviceId),
       ...(commandError ? { command_error: commandError } : {}),
       ...(a.kind !== "device-worker"
         ? { oauth_grants: grantsByAgentId.get(a.id) || [] }
@@ -280,7 +282,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
 }
 
 export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
-  const { store, broker } = deps;
+  const { store, broker, hubDeviceId } = deps;
   const opts = typeof optsOrNow === "object" && optsOrNow !== null ? optsOrNow : { now: optsOrNow };
   const now = Number(opts.now || Date.now());
   const devicesRaw = store.listDevices();
@@ -318,6 +320,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       default_model: a.default_model,
       detected_model: a.detected_model || "",
       default_thinking: a.default_thinking || "",
+      readonly_fields: readonlyFieldsFor(a, hubDeviceId),
       ...modelMeta,
       thinking_levels: thinkingView.thinking_levels,
       thinking_supported: thinkingView.thinking_supported,
@@ -338,6 +341,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
         thinking_supported: thinkingView.thinking_supported,
         device_name: dev?.name || "",
         online,
+        readonly_fields: readonlyFieldsFor(a, hubDeviceId),
         ...(rawCommandError ? { command_error: rawCommandError } : {}),
         queue_depth,
       };
