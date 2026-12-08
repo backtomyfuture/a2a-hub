@@ -287,6 +287,13 @@ export class GatewayClient {
     return this.del(`/api/v1/threads/${encodeURIComponent(contextId)}`);
   }
 
+  stopCoordinator(contextId, { rootTaskId = null, reason = "" } = {}) {
+    return this.post(`/api/v1/threads/${encodeURIComponent(contextId)}/coordinator/stop`, {
+      ...(rootTaskId ? { root_task_id: rootTaskId } : {}),
+      ...(reason ? { reason } : {}),
+    });
+  }
+
   // ---- Playbooks & Workflows ----
 
   listPlaybooks() {

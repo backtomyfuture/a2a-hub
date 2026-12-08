@@ -2363,3 +2363,49 @@ button.home-onboarding-action:hover {
     white-space: normal;
   }
 }
+
+/* 负责人异步协作横幅与过程树 */
+.coord-banner {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  margin-bottom: 14px;
+}
+.coord-banner.is-waiting { border-left: 3px solid var(--warning); }
+.coord-banner.is-error { border-left: 3px solid var(--danger); }
+.coord-banner.is-done { border-left: 3px solid var(--success); }
+
+.coord-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+.coord-round-node {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.coord-round-head {
+  display: flex;
+  flex-direction: column;
+}
+.coord-subtasks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-left: 14px;
+  padding-left: 12px;
+  border-left: 2px solid color-mix(in srgb, var(--primary) 30%, var(--border));
+}
+.coord-subtask-node {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  padding: 8px 10px;
+}

@@ -16,9 +16,11 @@ import {
   EDGE_EVERY_PRESETS,
   renderHubAdvancedDetails,
   renderHubCheckSection,
+  renderHubCoordinatorSection,
   renderHubStepsEditor,
   renderHubSummarizeSection,
   renderHumanTimePicker,
+  resolveScheduleCoordinatorEligibility,
   slugifyScheduleId,
 } from "./schedule-form.js";
 
@@ -112,9 +114,10 @@ export function renderScheduleModal(root, refreshFn) {
             <div class="sch-wizard-step">
               <div class="sch-wizard-title"><span class="sch-step-num">3</span> 执行步骤</div>
               <div data-sch-steps-slot>${renderHubStepsEditor(draft, agents, devices, playbooks)}</div>
+              <div data-sch-coordinator-slot style="margin-top:10px">${renderHubCoordinatorSection(draft, agents)}</div>
             </div>
 
-            <div class="sch-wizard-step" style="border-bottom:none;padding-bottom:2px">
+            <div class="sch-wizard-step ${draft.coordinator?.enabled && resolveScheduleCoordinatorEligibility(draft, agents).eligible ? "hidden" : ""}" data-sch-summarize-step style="border-bottom:none;padding-bottom:2px">
               <div class="sch-wizard-title"><span class="sch-step-num">4</span> 收尾与通知（可选）</div>
               ${renderHubSummarizeSection(draft, agents)}
             </div>

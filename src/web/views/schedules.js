@@ -192,6 +192,9 @@ function renderAvatarChain(sch, agentMap) {
 function renderStepChip(sch) {
   if (sch.driver !== "hub") return "";
   const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
+  if (tpl.coordinator?.enabled) {
+    return `<span class="chip chip-hub">负责人协作</span>`;
+  }
   const stepsCount = Number(
     sch.steps_count ?? (Array.isArray(tpl.steps) && tpl.steps.length ? tpl.steps.length : 1)
   );
@@ -226,6 +229,7 @@ function renderScheduleRow(sch, agentMap, { showDriverTag = false } = {}) {
   const lastAtText = sch.last_tick_at ? formatRelativeTime(sch.last_tick_at) : "尚未运行";
   const missingTargets = Array.isArray(sch.missing_targets) ? sch.missing_targets : [];
   const wfStep = lastRun?.workflow_step;
+  const coordRun = lastRun?.source === "coordinator" ? lastRun?.coordinator : null;
   const showStepProgress = Boolean(
     wfStep &&
       wfStep.total > 0 &&
@@ -235,9 +239,11 @@ function renderScheduleRow(sch, agentMap, { showDriverTag = false } = {}) {
         (lastRun?.workflow_status && lastRun.workflow_status !== "completed") ||
         wfStep.total > 1)
   );
-  const stepProgressText = showStepProgress
-    ? `第 ${Number(wfStep.index) + 1}/${wfStep.total} 步${wfStep.name ? ` · ${wfStep.name}` : ""}`
-    : "";
+  const stepProgressText = coordRun
+    ? `第 ${coordRun.current_round}/${coordRun.max_rounds} 轮 · ${coordRun.total_subtasks} 子任务`
+    : showStepProgress
+      ? `第 ${Number(wfStep.index) + 1}/${wfStep.total} 步${wfStep.name ? ` · ${wfStep.name}` : ""}`
+      : "";
 
   return `
     <div class="sch-row ${isAbnormal(sch) ? "is-alert" : ""} ${!sch.enabled ? "is-paused" : ""}" data-sch-open="${escapeHtml(key)}" data-sch-driver="${escapeHtml(sch.driver || "edge")}">

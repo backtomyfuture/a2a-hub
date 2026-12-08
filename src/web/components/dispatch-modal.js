@@ -4,12 +4,14 @@ import { setState, store } from "../state.js";
 import {
   ALL_THINKING_LEVELS,
   agentDefaultModelOptionLabel,
+  agentDisplayName,
   agentSourceLabel,
   bindAgentModelThinkingPair,
   bindBackdropClose,
   bindModelPicker,
   effectiveAgentModel,
   escapeHtml,
+  isEligibleCoordinatorAgent,
   isModelInAgentCatalog,
   normalizeModelPickerEntries,
   renderAgentModelThinkingPair,
@@ -32,6 +34,10 @@ let draftSummarizePrompt = "";
 let draftQuickTargets = null;
 let draftThinkingLevel = "";
 let draftModel = "";
+let draftCoordinatorEnabled = false;
+let draftCoordinatorMaxRounds = 8;
+let draftCoordinatorMaxSubtasks = 12;
+let draftCoordinatorAllowedAgents = [];
 let tplStepAgents = {};
 let tplSkippedSteps = new Set();
 let tplConfirmOverrides = {};
@@ -57,6 +63,10 @@ export function resetDispatchModalState() {
   draftQuickTargets = null;
   draftThinkingLevel = "";
   draftModel = "";
+  draftCoordinatorEnabled = false;
+  draftCoordinatorMaxRounds = 8;
+  draftCoordinatorMaxSubtasks = 12;
+  draftCoordinatorAllowedAgents = [];
   tplStepAgents = {};
   tplSkippedSteps = new Set();
   tplConfirmOverrides = {};
@@ -223,10 +233,60 @@ function renderAttachmentsDropzone() {
   `;
 }
 
+function renderQuickCoordinatorBoxContent(agents, selectedTargets) {
+  const selectedIds = [...selectedTargets];
+  const singleTarget = selectedIds.length === 1 ? agents.find((a) => a.id === selectedIds[0]) || null : null;
+  if (!isEligibleCoordinatorAgent(singleTarget)) {
+    return { eligible: false, html: "" };
+  }
+  const subAgents = agents.filter((a) => a.id !== singleTarget.id && a.kind !== "controller");
+  const allowedSet = new Set(draftCoordinatorAllowedAgents.filter((id) => id !== singleTarget.id));
+  return {
+    eligible: true,
+    html: `
+      <label class="row" style="gap:8px;cursor:pointer;font-size:12px;font-weight:600">
+        <input type="checkbox" name="coordinator_enabled" id="dispatch-coordinator-chk" value="1" ${draftCoordinatorEnabled ? "checked" : ""} />
+        <span>让总管自己拆分任务并等待结果</span>
+        <span class="muted" style="font-weight:400">（自主派发子任务，全部完成后自动汇总闭环）</span>
+      </label>
+      <div id="dispatch-coordinator-opts" class="stack-sm ${draftCoordinatorEnabled ? "" : "hidden"}" style="padding-top:4px">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <label class="field">
+            <span>最多自动唤醒轮次 (2-20)</span>
+            <input type="number" name="coordinator_max_rounds" id="dispatch-coord-max-rounds" min="2" max="20" value="${escapeHtml(draftCoordinatorMaxRounds)}" />
+          </label>
+          <label class="field">
+            <span>累计子任务上限 (1-50)</span>
+            <input type="number" name="coordinator_max_subtasks" id="dispatch-coord-max-subtasks" min="1" max="50" value="${escapeHtml(draftCoordinatorMaxSubtasks)}" />
+          </label>
+        </div>
+        ${
+          subAgents.length
+            ? `<div class="field">
+                <span>限定总管可调用的 Agent（不勾选则允许调用全部已启用 Agent）</span>
+                <div class="step-agent-pills">
+                  ${subAgents
+                    .map(
+                      (a) => `<label class="step-agent-pill">
+                        <input type="checkbox" name="coordinator_allowed_agents" data-coord-allowed value="${escapeHtml(a.id)}" ${allowedSet.has(a.id) ? "checked" : ""} />
+                        <span>${escapeHtml(agentDisplayName(a, a.id))}</span>
+                      </label>`
+                    )
+                    .join("")}
+                </div>
+              </div>`
+            : ""
+        }
+      </div>
+    `,
+  };
+}
+
 function renderQuickModeBody(agents, groups, preselect, contextId) {
   const selectedTargets = draftQuickTargets || preselect;
   const defaultSum = draftSummarizeBy || "";
   const checkedCount = selectedTargets.size;
+  const coordBox = renderQuickCoordinatorBoxContent(agents, selectedTargets);
 
   return `
     <div class="field">
@@ -276,7 +336,7 @@ function renderQuickModeBody(agents, groups, preselect, contextId) {
             ${agents
               .map(
                 (a) =>
-                  `<option value="${escapeHtml(a.id)}" ${defaultSum === a.id ? "selected" : ""}>自动交给「${escapeHtml(a.name)}」汇总${a.role === "leader" ? "（推荐 · 总管）" : ""}</option>`
+                  `<option value="${escapeHtml(a.id)}" ${defaultSum === a.id ? "selected" : ""}>自动交给「${escapeHtml(agentDisplayName(a, a.id))}」汇总${a.role === "leader" ? "（推荐 · 总管）" : ""}</option>`
               )
               .join("")}
           </select>
@@ -286,6 +346,10 @@ function renderQuickModeBody(agents, groups, preselect, contextId) {
           <input type="text" name="summarize_prompt" value="${escapeHtml(draftSummarizePrompt)}" placeholder="默认：对比去重后输出完整总结" />
         </label>
       </div>
+    </div>
+
+    <div id="dispatch-coordinator-box" class="summarize-box ${coordBox.eligible ? "" : "hidden"}">
+      ${coordBox.html}
     </div>
 
     <label class="field">
@@ -641,6 +705,15 @@ export function renderDispatchModal(root, refreshFn) {
         Array.from(root.querySelectorAll('input[name="targets"]:checked')).map((el) => el.value)
       );
     }
+    const coordChk = root.querySelector("#dispatch-coordinator-chk");
+    if (coordChk) draftCoordinatorEnabled = Boolean(coordChk.checked);
+    const coordRounds = root.querySelector("#dispatch-coord-max-rounds");
+    if (coordRounds) draftCoordinatorMaxRounds = Number(coordRounds.value || 8);
+    const coordSubtasks = root.querySelector("#dispatch-coord-max-subtasks");
+    if (coordSubtasks) draftCoordinatorMaxSubtasks = Number(coordSubtasks.value || 12);
+    if (root.querySelector("[data-coord-allowed]")) {
+      draftCoordinatorAllowedAgents = Array.from(root.querySelectorAll("[data-coord-allowed]:checked")).map((el) => el.value);
+    }
     const modelEl = root.querySelector("#dispatch-model-input");
     if (modelEl) draftModel = modelEl.value;
     const thinkingEl = root.querySelector('select[name="thinking_level"]');
@@ -762,6 +835,27 @@ export function renderDispatchModal(root, refreshFn) {
   };
   bindQuickModelThinkingEvents();
 
+  const bindQuickCoordinatorEvents = () => {
+    const chk = root.querySelector("#dispatch-coordinator-chk");
+    const opts = root.querySelector("#dispatch-coordinator-opts");
+    chk?.addEventListener("change", () => {
+      draftCoordinatorEnabled = Boolean(chk.checked);
+      opts?.classList?.toggle("hidden", !draftCoordinatorEnabled);
+    });
+    root.querySelector("#dispatch-coord-max-rounds")?.addEventListener("input", (e) => {
+      draftCoordinatorMaxRounds = e.target.value;
+    });
+    root.querySelector("#dispatch-coord-max-subtasks")?.addEventListener("input", (e) => {
+      draftCoordinatorMaxSubtasks = e.target.value;
+    });
+    root.querySelectorAll("[data-coord-allowed]").forEach((el) => {
+      el.addEventListener("change", () => {
+        draftCoordinatorAllowedAgents = Array.from(root.querySelectorAll("[data-coord-allowed]:checked")).map((c) => c.value);
+      });
+    });
+  };
+  bindQuickCoordinatorEvents();
+
   const syncQuickSummarizeBox = () => {
     const checkedIds = Array.from(root.querySelectorAll('input[name="targets"]:checked')).map((el) => el.value);
     const checked = checkedIds.length;
@@ -770,6 +864,15 @@ export function renderDispatchModal(root, refreshFn) {
     const cntEl = root.querySelector("#dispatch-selected-count");
     if (cntEl) cntEl.textContent = String(checked);
     if (box) box.classList.toggle("hidden", checked < 2);
+
+    const coordBoxEl = root.querySelector("#dispatch-coordinator-box");
+    if (coordBoxEl) {
+      const nextCoord = renderQuickCoordinatorBoxContent(agents, draftQuickTargets);
+      if (!nextCoord.eligible) draftCoordinatorEnabled = false;
+      coordBoxEl.classList.toggle("hidden", !nextCoord.eligible);
+      coordBoxEl.innerHTML = nextCoord.html;
+      bindQuickCoordinatorEvents();
+    }
 
     const modelEl = root.querySelector("#dispatch-model-input");
     if (modelEl) draftModel = modelEl.value;
@@ -940,6 +1043,29 @@ export function renderDispatchModal(root, refreshFn) {
           showToast("请至少勾选 1 位执行 Agent", true);
           return;
         }
+        const singleTarget = targets.length === 1 ? agents.find((a) => a.id === targets[0]) || null : null;
+        let coordinatorPayload;
+        if (targets.length === 1 && isEligibleCoordinatorAgent(singleTarget) && fd.get("coordinator_enabled") === "1") {
+          const rawRounds = String(fd.get("coordinator_max_rounds") ?? "").trim();
+          const rawSubtasks = String(fd.get("coordinator_max_subtasks") ?? "").trim();
+          const maxRounds = rawRounds === "" ? 8 : Number(rawRounds);
+          const maxSubtasks = rawSubtasks === "" ? 12 : Number(rawSubtasks);
+          if (!Number.isInteger(maxRounds) || maxRounds < 2 || maxRounds > 20) {
+            showToast("最多自动唤醒轮次必须是 2 到 20 之间的整数", true);
+            return;
+          }
+          if (!Number.isInteger(maxSubtasks) || maxSubtasks < 1 || maxSubtasks > 50) {
+            showToast("累计子任务上限必须是 1 到 50 之间的整数", true);
+            return;
+          }
+          const allowedAgents = fd.getAll("coordinator_allowed_agents").map(String).filter((id) => id && id !== singleTarget.id);
+          coordinatorPayload = {
+            enabled: true,
+            max_rounds: maxRounds,
+            max_subtasks: maxSubtasks,
+            ...(allowedAgents.length ? { allowed_agents: [...new Set(allowedAgents)] } : {}),
+          };
+        }
         if (submitBtn) submitBtn.disabled = true;
         const uploadedAttachments = await uploadAllPending();
         if (submitBtn) submitBtn.textContent = "正在发送...";
@@ -947,7 +1073,6 @@ export function renderDispatchModal(root, refreshFn) {
         const summarizeBy = targets.length >= 2 ? String(fd.get("summarize_by") || "").trim() : "";
         const summarizePrompt = summarizeBy ? String(fd.get("summarize_prompt") || "").trim() : "";
         const modelVal = targets.length === 1 ? String(fd.get("model") || "").trim() : "";
-        const singleTarget = targets.length === 1 ? agents.find((a) => a.id === targets[0]) || null : null;
         const activeTargetModel = modelVal || (singleTarget ? effectiveAgentModel(singleTarget) : "");
         const thinkingVal = targets.length === 1 && activeTargetModel ? String(fd.get("thinking_level") || "").trim() : "";
         const res = await api.dispatchTask({
@@ -960,11 +1085,18 @@ export function renderDispatchModal(root, refreshFn) {
           priority: Number(fd.get("priority") || 5),
           ...(summarizeBy ? { summarize_by: summarizeBy } : {}),
           ...(summarizePrompt ? { summarize_prompt: summarizePrompt } : {}),
+          ...(coordinatorPayload ? { coordinator: coordinatorPayload } : {}),
           ...(uploadedAttachments.length ? { attachments: uploadedAttachments } : {}),
         });
         resetDispatchModalState();
         const warnSuffix = Array.isArray(res.warnings) && res.warnings.length ? `（提示：${res.warnings[0]}）` : "";
-        showToast(res.workflow_run ? `已发起多人并行 + 自动汇总协作${warnSuffix}` : `已派发 ${res.tasks.length} 个任务${warnSuffix}`);
+        showToast(
+          res.workflow_run
+            ? `已发起多人并行 + 自动汇总协作${warnSuffix}`
+            : coordinatorPayload
+              ? `已启动负责人异步协作${warnSuffix}`
+              : `已派发 ${res.tasks.length} 个任务${warnSuffix}`
+        );
         setState({
           showDispatchModal: false,
           dispatchMode: "quick",
