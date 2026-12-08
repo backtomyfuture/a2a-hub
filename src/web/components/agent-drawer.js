@@ -57,6 +57,12 @@ export function renderAgentDrawer(root, refreshFn) {
 
   const tasks = (store.state?.tasks || []).filter((t) => t.to_agent_id === agent.id).slice(0, 8);
   const isDeviceWorker = agent.kind === "device-worker";
+  // 远端 device-worker 的设备同步字段由服务端下发 readonly_fields，前端只按其声明式禁用。
+  const readonlyFields = new Set(Array.isArray(agent.readonly_fields) ? agent.readonly_fields : []);
+  const ro = (field) => (readonlyFields.has(field) ? "disabled" : "");
+  const syncHint = readonlyFields.size
+    ? `<div class="muted" style="font-size:12px;padding:6px 8px;background:var(--bg);border-radius:6px">带锁定的字段由 ${escapeHtml(agent.device_name || "所属电脑")} 上的 workers.json 管理，请在该电脑上修改，中台仅可编辑备注、默认模型与思考等级。</div>`
+    : "";
   const oauthGrants = !isDeviceWorker && Array.isArray(agent.oauth_grants) ? agent.oauth_grants : [];
   const tplMeta = !isDeviceWorker ? (store.templates || []).find((t) => t.id === agent.platform) : null;
   const isMcpTemplate = tplMeta?.connect_mode === "mcp";
@@ -140,13 +146,14 @@ export function renderAgentDrawer(root, refreshFn) {
         }
 
         <form id="drawer-agent-form" class="stack-md">
+          ${syncHint}
           <label class="field">
             <span>显示名称</span>
-            <input type="text" name="name" value="${escapeHtml(agent.name)}" required />
+            <input type="text" name="name" value="${escapeHtml(agent.name)}" required ${ro("name")} />
           </label>
           <label class="field">
             <span>擅长做什么（展示在卡片正面，方便一眼选对它）</span>
-            <textarea name="summary" rows="2">${escapeHtml(agent.summary || "")}</textarea>
+            <textarea name="summary" rows="2" ${ro("summary")}>${escapeHtml(agent.summary || "")}</textarea>
           </label>
           <label class="field">
             <span>私人备注（仅自己可见）</span>
@@ -155,14 +162,14 @@ export function renderAgentDrawer(root, refreshFn) {
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
             <label class="field">
               <span>角色分工</span>
-              <select name="role">
+              <select name="role" ${ro("role")}>
                 <option value="worker" ${agent.role === "worker" ? "selected" : ""}>执行 Agent（专注干活）</option>
                 <option value="leader" ${agent.role === "leader" ? "selected" : ""}>总管 Agent（可给别人派活）</option>
               </select>
             </label>
             <label class="field">
               <span>安全确认策略</span>
-              <select name="approval_policy">
+              <select name="approval_policy" ${ro("approval_policy")}>
                 <option value="never" ${agent.approval_policy === "never" ? "selected" : ""}>直接执行（不额外确认）</option>
                 <option value="risk" ${agent.approval_policy === "risk" ? "selected" : ""}>敏感操作先问我</option>
                 <option value="always" ${agent.approval_policy === "always" ? "selected" : ""}>每次执行前都问我</option>
@@ -207,7 +214,8 @@ export function renderAgentDrawer(root, refreshFn) {
           </div>
           <label class="field">
             <span>擅长标签（逗号分隔）</span>
-            <input type="text" name="skills" value="${escapeHtml((agent.skills || []).join(", "))}" />
+            <input type="text" name="skills" value="${escapeHtml((agent.skills || []).join(", "))}" ${ro("skills")} />
+            <span class="muted" style="font-size:11px">仅用于 Playbook 推荐打分与派单检索，不改变 Agent 真实可执行能力</span>
           </label>
 
           <details class="adv-details">
@@ -478,6 +486,8 @@ export function renderAgentDrawer(root, refreshFn) {
         .map((s) => s.trim())
         .filter(Boolean),
     };
+    // 只读的同步字段不提交，避免远端 device-worker 因全量 payload 被服务端拒绝。
+    for (const field of readonlyFields) delete patch[field];
     if (!isDeviceWorker) {
       patch.webhook_url = String(fd.get("webhook_url") || "").trim();
       patch.webhook_header = String(fd.get("webhook_header") || "X-A2A-Signature").trim();
