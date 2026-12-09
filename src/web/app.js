@@ -52,18 +52,47 @@ window.matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener?.("change"
 
 let pollSeq = 0;
 let pollingStarted = false;
+let eventStreamHandle = null;
+let sseErrorCount = 0;
+let refreshTimer = null;
+let pendingThreadRefresh = false;
 let lastRenderedMainTab = "";
 let lastRenderedModalKey = "";
 let lastRenderedDrawerKey = "";
 
-async function refreshState() {
+async function refreshState({ refreshThread = true } = {}) {
   const data = await api.state();
   pollSeq = Math.max(pollSeq, Number(data.seq || 0));
-  const nextThreadDetail =
-    store.selectedThreadId && store.activeTab === "threads"
-      ? await api.getThread(store.selectedThreadId).then((r) => r.thread).catch(() => null)
-      : store.selectedThreadDetail;
+  const shouldFetchThread = Boolean(refreshThread && store.selectedThreadId && store.activeTab === "threads");
+  const nextThreadDetail = shouldFetchThread
+    ? await api.getThread(store.selectedThreadId).then((r) => r.thread).catch(() => null)
+    : store.selectedThreadDetail;
   setState({ state: data, selectedThreadDetail: nextThreadDetail });
+}
+
+function scheduleRefreshState({ refreshThread = false } = {}) {
+  if (refreshThread) pendingThreadRefresh = true;
+  if (refreshTimer) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    const needThread = pendingThreadRefresh;
+    pendingThreadRefresh = false;
+    void refreshState({ refreshThread: needThread }).catch(() => {});
+  }, 120);
+}
+
+function stopLiveSync() {
+  pollingStarted = false;
+  sseErrorCount = 0;
+  if (refreshTimer) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+  pendingThreadRefresh = false;
+  if (eventStreamHandle) {
+    eventStreamHandle.close();
+    eventStreamHandle = null;
+  }
 }
 
 function renderAll() {
@@ -158,15 +187,17 @@ subscribe(renderAll);
 async function startLongPollLoop() {
   if (pollingStarted) return;
   pollingStarted = true;
-  while (true) {
+  while (pollingStarted) {
     try {
       const res = await api.poll(pollSeq, 30);
+      if (!pollingStarted) return;
       if (!store.pollConnected) setState({ pollConnected: true });
       if (res?.woke || Number(res?.seq || 0) > pollSeq) {
         pollSeq = Number(res.seq || pollSeq);
         await refreshState();
       }
     } catch (err) {
+      if (!pollingStarted) return;
       if (err?.status === 401) {
         loginOverlay.classList.remove("hidden");
         pollingStarted = false;
@@ -175,6 +206,66 @@ async function startLongPollLoop() {
       setState({ pollConnected: false });
       await new Promise((r) => setTimeout(r, 3000));
     }
+  }
+}
+
+function startLiveSync() {
+  if (eventStreamHandle || pollingStarted) return;
+  const conn = api.connectEvents?.({
+    onReady: (payload) => {
+      sseErrorCount = 0;
+      const wasDisconnected = !store.pollConnected;
+      if (wasDisconnected) setState({ pollConnected: true });
+      const nextSeq = Number(payload?.seq || 0);
+      if (nextSeq > pollSeq) {
+        pollSeq = nextSeq;
+        if (wasDisconnected) scheduleRefreshState({ refreshThread: true });
+      }
+    },
+    onDelta: (payload) => {
+      sseErrorCount = 0;
+      if (!store.pollConnected) setState({ pollConnected: true });
+      const nextSeq = Number(payload?.seq || 0);
+      if (nextSeq > pollSeq) pollSeq = nextSeq;
+      const events = Array.isArray(payload?.events) ? payload.events : [];
+      const tid = store.selectedThreadId;
+      const matchesThread = Boolean(
+        tid &&
+        store.activeTab === "threads" &&
+        events.some((ev) => {
+          if (!ev) return false;
+          if (ev.contextId && ev.contextId === tid) return true;
+          if (!ev.contextId && ev.type === "task.resolved") return true;
+          return false;
+        })
+      );
+      scheduleRefreshState({ refreshThread: matchesThread });
+    },
+    onError: (_err, es) => {
+      setState({ pollConnected: false });
+      sseErrorCount += 1;
+      const isClosed = typeof EventSource === "function" && es?.readyState === EventSource.CLOSED;
+      if (isClosed || sseErrorCount >= 3) {
+        if (eventStreamHandle) {
+          eventStreamHandle.close();
+          eventStreamHandle = null;
+        }
+        void api.session().then((sess) => {
+          if (sess?.auth_required && !sess?.authenticated) {
+            loginOverlay.classList.remove("hidden");
+            return;
+          }
+          void startLongPollLoop();
+        }).catch(() => {
+          void startLongPollLoop();
+        });
+      }
+    },
+  });
+  if (conn) {
+    eventStreamHandle = conn;
+  } else {
+    void startLongPollLoop();
   }
 }
 
@@ -205,7 +296,7 @@ async function bootApp() {
     templates: tplRes.templates || [],
     workerPresets: presetRes.presets || [],
   });
-  void startLongPollLoop();
+  startLiveSync();
 }
 
 document.querySelectorAll(".nav-tab").forEach((btn) => {
@@ -252,7 +343,7 @@ loginForm?.addEventListener("submit", async (e) => {
 
 logoutBtn?.addEventListener("click", async () => {
   await api.logout().catch(() => {});
-  pollingStarted = false;
+  stopLiveSync();
   setState({ state: null });
   await bootApp();
 });

@@ -1,6 +1,7 @@
 // 共享的 HTTP 响应、请求体读取、静态资源与路由级权限守卫。
 // 权限 helper 只统一判定结构，错误文案仍由调用方按原接口传入，避免行为变化。
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,10 +27,28 @@ const MIME_BY_EXT = {
 };
 
 const COMPRESSIBLE_EXTS = new Set([".html", ".css", ".js", ".mjs", ".json", ".svg"]);
-const GZIP_MIN_BYTES = 1024;
+const GZIP_MIN_BYTES = 4096;
+const STATIC_GZIP_MIN_BYTES = 1024;
+const MAX_CACHED_STATIC_BYTES = 2 * 1024 * 1024;
+const MAX_STATIC_CACHE_ENTRIES = 128;
+const _staticAssetCache = new Map();
 
 function acceptsGzip(res) {
   return /\bgzip\b/i.test(String(res?._acceptEncoding || ""));
+}
+
+export function etagMatches(ifNoneMatchHeader, etag) {
+  if (!ifNoneMatchHeader || !etag) return false;
+  const raw = String(ifNoneMatchHeader).trim();
+  if (!raw) return false;
+  if (raw === "*") return true;
+  const stripWeak = (v) => String(v || "").trim().replace(/^W\//i, "");
+  const target = stripWeak(etag);
+  for (const part of raw.split(",")) {
+    const candidate = stripWeak(part);
+    if (candidate && candidate === target) return true;
+  }
+  return false;
 }
 
 function deferSocketCloseUntilRequestDrained(res) {
@@ -74,31 +93,60 @@ function deferSocketCloseUntilRequestDrained(res) {
   try { req.resume(); } catch {}
 }
 
-export function sendJson(res, status, data, extraHeaders = {}) {
+export function sendJson(res, status, data, extraHeaders = {}, opts = {}) {
   if (res.writableEnded || res.destroyed) return true;
-  const body = JSON.stringify(data);
+  const req = opts?.req || extraHeaders?.req || res?.req || null;
+  const etag = String(opts?.etag || extraHeaders?.etag || extraHeaders?.ETag || "").trim();
   const headers = {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
-    ...extraHeaders,
   };
+  if (extraHeaders && typeof extraHeaders === "object") {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (k === "req" || k === "etag") continue;
+      if (v !== undefined) headers[k] = v;
+    }
+  }
+  if (etag) headers.ETag = etag;
+  if (etag && status === 200 && req && etagMatches(req.headers?.["if-none-match"], etag)) {
+    res.writeHead(304, {
+      ETag: etag,
+      "Cache-Control": headers["Cache-Control"] || "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end();
+    return true;
+  }
   // 请求体超限时关闭连接，避免暂停读取后的残留字节污染 keep-alive 下一请求。
   if (status === 413 && !headers.Connection && !headers.connection) {
     headers.Connection = "close";
   }
-  const payload = (body.length >= GZIP_MIN_BYTES && acceptsGzip(res))
-    ? (() => {
-      const gz = zlib.gzipSync(Buffer.from(body, "utf8"), { level: 6 });
+  const buf = Buffer.from(JSON.stringify(data), "utf8");
+  if (buf.byteLength >= GZIP_MIN_BYTES && acceptsGzip(res)) {
+    // >= 4 KiB 响应使用 libuv 线程池异步 gzip（level 4），避免阻塞主事件循环
+    zlib.gzip(buf, { level: 4 }, (err, gz) => {
+      if (res.writableEnded || res.destroyed) return;
+      if (err) {
+        headers["Content-Length"] = buf.byteLength;
+        res.writeHead(status, headers);
+        if (status === 413) deferSocketCloseUntilRequestDrained(res);
+        res.end(buf);
+        return;
+      }
       headers["Content-Encoding"] = "gzip";
       headers["Vary"] = "Accept-Encoding";
       headers["Content-Length"] = gz.byteLength;
-      return gz;
-    })()
-    : body;
+      res.writeHead(status, headers);
+      if (status === 413) deferSocketCloseUntilRequestDrained(res);
+      res.end(gz);
+    });
+    return true;
+  }
+  headers["Content-Length"] = buf.byteLength;
   res.writeHead(status, headers);
   if (status === 413) deferSocketCloseUntilRequestDrained(res);
-  res.end(payload);
+  res.end(buf);
   return true;
 }
 
@@ -179,7 +227,7 @@ export async function readJsonBody(req) {
   }
 }
 
-export function serveStaticFile(res, rootDir, relPath) {
+export function serveStaticFile(res, rootDir, relPath, req = res?.req) {
   const safeRel = String(relPath || "").replace(/^\/+/, "");
   const fullPath = path.resolve(rootDir, safeRel);
   if (!fullPath.startsWith(rootDir + path.sep) && fullPath !== rootDir) {
@@ -190,33 +238,119 @@ export function serveStaticFile(res, rootDir, relPath) {
   try {
     stat = fs.statSync(fullPath);
   } catch {
+    _staticAssetCache.delete(fullPath);
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Not Found");
     return true;
   }
   if (!stat.isFile()) {
+    _staticAssetCache.delete(fullPath);
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Not Found");
     return true;
   }
   const ext = path.extname(fullPath).toLowerCase();
   const contentType = MIME_BY_EXT[ext] || "application/octet-stream";
-  const headers = {
-    "Content-Type": contentType,
-    "Cache-Control": "no-cache",
-    "X-Content-Type-Options": "nosniff",
-  };
-  if (COMPRESSIBLE_EXTS.has(ext) && stat.size >= GZIP_MIN_BYTES && acceptsGzip(res)) {
-    const gz = zlib.gzipSync(fs.readFileSync(fullPath), { level: 6 });
-    headers["Content-Encoding"] = "gzip";
-    headers["Vary"] = "Accept-Encoding";
-    headers["Content-Length"] = gz.byteLength;
+
+  let cached = _staticAssetCache.get(fullPath);
+  if (
+    !cached ||
+    cached.mtimeMs !== stat.mtimeMs ||
+    cached.ctimeMs !== stat.ctimeMs ||
+    cached.size !== stat.size ||
+    cached.ino !== stat.ino
+  ) {
+    if (stat.size <= MAX_CACHED_STATIC_BYTES) {
+      const rawBuf = fs.readFileSync(fullPath);
+      const etag = `"${crypto.createHash("sha1").update(rawBuf).digest("hex").slice(0, 16)}"`;
+      const gzipBuf = (COMPRESSIBLE_EXTS.has(ext) && rawBuf.byteLength >= STATIC_GZIP_MIN_BYTES)
+        ? zlib.gzipSync(rawBuf, { level: 6 })
+        : null;
+      cached = {
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+        size: stat.size,
+        ino: stat.ino,
+        etag,
+        contentType,
+        rawBuf,
+        gzipBuf,
+      };
+      if (_staticAssetCache.size >= MAX_STATIC_CACHE_ENTRIES && !_staticAssetCache.has(fullPath)) {
+        const oldest = _staticAssetCache.keys().next().value;
+        if (oldest !== undefined) _staticAssetCache.delete(oldest);
+      }
+      _staticAssetCache.set(fullPath, cached);
+    } else {
+      _staticAssetCache.delete(fullPath);
+      cached = null;
+    }
+  }
+
+  if (cached) {
+    const useGzip = Boolean(cached.gzipBuf && acceptsGzip(res));
+    const effectiveEtag = useGzip ? `${cached.etag.slice(0, -1)}-gz"` : cached.etag;
+    const varyHeader = cached.gzipBuf ? { Vary: "Accept-Encoding" } : {};
+    if (etagMatches(req?.headers?.["if-none-match"], effectiveEtag)) {
+      res.writeHead(304, {
+        ETag: effectiveEtag,
+        "Cache-Control": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+        ...varyHeader,
+      });
+      res.end();
+      return true;
+    }
+    const headers = {
+      "Content-Type": cached.contentType,
+      "Cache-Control": "no-cache",
+      ETag: effectiveEtag,
+      "X-Content-Type-Options": "nosniff",
+      ...varyHeader,
+    };
+    if (useGzip) {
+      headers["Content-Encoding"] = "gzip";
+      headers["Content-Length"] = cached.gzipBuf.byteLength;
+      res.writeHead(200, headers);
+      res.end(cached.gzipBuf);
+      return true;
+    }
+    headers["Content-Length"] = cached.rawBuf.byteLength;
     res.writeHead(200, headers);
-    res.end(gz);
+    res.end(cached.rawBuf);
     return true;
   }
-  res.writeHead(200, headers);
-  fs.createReadStream(fullPath).pipe(res);
+
+  const etag = `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`;
+  if (etagMatches(req?.headers?.["if-none-match"], etag)) {
+    res.writeHead(304, {
+      ETag: etag,
+      "Cache-Control": "no-cache",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end();
+    return true;
+  }
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Cache-Control": "no-cache",
+    ETag: etag,
+    "Content-Length": stat.size,
+    "X-Content-Type-Options": "nosniff",
+  });
+  const stream = fs.createReadStream(fullPath);
+  const onClose = () => {
+    if (!stream.destroyed) stream.destroy();
+  };
+  res.once("close", onClose);
+  stream.once("error", () => {
+    res.off("close", onClose);
+    if (!res.destroyed) res.destroy();
+  });
+  stream.once("end", () => {
+    res.off("close", onClose);
+  });
+  stream.pipe(res);
   return true;
 }
 

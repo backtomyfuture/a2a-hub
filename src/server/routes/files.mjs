@@ -3,6 +3,7 @@
 import { actorCanAccessFile, actorCanSeeTask } from "../auth.mjs";
 import {
   MAX_UPLOAD_BYTES,
+  etagMatches,
   readJsonBody,
   readRawBody,
   sendError,
@@ -32,13 +33,36 @@ export async function handleFileRoutes(ctx) {
       if (body.name) name = String(body.name);
       if (body.mime) mime = String(body.mime);
       if (body.task_id) taskId = String(body.task_id);
-    } else {
-      buf = await readRawBody(req, MAX_UPLOAD_BYTES);
-      if (name) {
-        try {
-          name = decodeURIComponent(name);
-        } catch {}
+      if (taskId) {
+        const targetTask = store.getTask(taskId);
+        if (!targetTask) return sendError(res, 404, "关联任务不存在", "task_not_found");
+        if (!actorCanSeeTask(actor, targetTask, store)) {
+          return sendError(res, 403, "无权向该任务上传附件", "forbidden");
+        }
       }
+      const explicitMime = mime ? (mime.split(";")[0].trim() || undefined) : undefined;
+      const meta = fileStore.put({
+        buffer: buf,
+        name: name || "file.bin",
+        mime: explicitMime || ct.split(";")[0].trim() || "application/octet-stream",
+        ownerNode: actor.id,
+        taskId,
+      });
+      const downloadPath = `/api/v1/files/${meta.id}`;
+      return sendJson(res, 201, {
+        ok: true,
+        file: {
+          ...meta,
+          download_path: downloadPath,
+          download_url: `${getHubUrl()}${downloadPath}`,
+        },
+      });
+    }
+
+    if (name) {
+      try {
+        name = decodeURIComponent(name);
+      } catch {}
     }
     if (taskId) {
       const targetTask = store.getTask(taskId);
@@ -48,13 +72,27 @@ export async function handleFileRoutes(ctx) {
       }
     }
     const explicitMime = mime ? (mime.split(";")[0].trim() || undefined) : undefined;
-    const meta = fileStore.put({
-      buffer: buf,
-      name: name || "file.bin",
-      mime: explicitMime || ct.split(";")[0].trim() || "application/octet-stream",
-      ownerNode: actor.id,
-      taskId,
-    });
+    const finalMime = explicitMime || ct.split(";")[0].trim() || "application/octet-stream";
+    let meta;
+    if (typeof fileStore.putFromStream === "function") {
+      // 优先流式落盘 + 增量 SHA-256，避免 50 MiB 二进制上传整块驻留内存
+      meta = await fileStore.putFromStream(req, {
+        name: name || "file.bin",
+        mime: finalMime,
+        ownerNode: actor.id,
+        taskId,
+        maxBytes: MAX_UPLOAD_BYTES,
+      });
+    } else {
+      buf = await readRawBody(req, MAX_UPLOAD_BYTES);
+      meta = fileStore.put({
+        buffer: buf,
+        name: name || "file.bin",
+        mime: finalMime,
+        ownerNode: actor.id,
+        taskId,
+      });
+    }
     const downloadPath = `/api/v1/files/${meta.id}`;
     return sendJson(res, 201, {
       ok: true,
@@ -93,8 +131,18 @@ export async function handleFileRoutes(ctx) {
     if (!actorCanAccessFile(actor, meta, store)) {
       return sendError(res, 403, "无权下载该文件", "forbidden");
     }
-    const read = fileStore.readBuffer(m[1]);
-    if (!read) return sendError(res, 404, "文件不存在或已过期", "not_found");
+    const etag = `"file-${meta.id}"`;
+    const cacheControl = "private, max-age=86400, immutable";
+    if (etagMatches(req.headers?.["if-none-match"], etag)) {
+      res.writeHead(304, {
+        ETag: etag,
+        "Cache-Control": cacheControl,
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end();
+      return true;
+    }
+
     const SAFE_INLINE_MIMES = new Set([
       "text/plain",
       "text/markdown",
@@ -106,17 +154,52 @@ export async function handleFileRoutes(ctx) {
       "image/webp",
       "application/pdf",
     ]);
-    const baseMime = String(read.meta.mime || "application/octet-stream").split(";")[0].trim().toLowerCase();
-    const allowInline = url.searchParams.get("inline") === "1" && SAFE_INLINE_MIMES.has(baseMime);
-    const dispType = allowInline ? "inline" : "attachment";
-    const asciiName = read.meta.name.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_") || "file.bin";
-    res.writeHead(200, {
-      "Content-Type": read.meta.mime || "application/octet-stream",
-      "Content-Length": read.buffer.byteLength,
-      "Content-Disposition": `${dispType}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(read.meta.name)}`,
-      "Content-Security-Policy": "default-src 'none'; sandbox",
-      "X-Content-Type-Options": "nosniff",
-    });
+    const buildHeaders = (fileMeta, byteLength) => {
+      const baseMime = String(fileMeta.mime || "application/octet-stream").split(";")[0].trim().toLowerCase();
+      const allowInline = url.searchParams.get("inline") === "1" && SAFE_INLINE_MIMES.has(baseMime);
+      const dispType = allowInline ? "inline" : "attachment";
+      const asciiName = fileMeta.name.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_") || "file.bin";
+      return {
+        "Content-Type": fileMeta.mime || "application/octet-stream",
+        "Content-Length": byteLength,
+        "Content-Disposition": `${dispType}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(fileMeta.name)}`,
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "X-Content-Type-Options": "nosniff",
+        ETag: etag,
+        "Cache-Control": cacheControl,
+      };
+    };
+
+    if (typeof fileStore.createReadStream === "function") {
+      const opened = fileStore.createReadStream(m[1]);
+      if (!opened || !opened.stream) {
+        return sendError(res, 404, "文件不存在或已过期", "not_found");
+      }
+      const fileMeta = opened.meta || meta;
+      const stream = opened.stream;
+      res.writeHead(200, buildHeaders(fileMeta, Number(fileMeta.size || 0)));
+      const onClose = () => {
+        if (!stream.destroyed) stream.destroy();
+      };
+      res.once("close", onClose);
+      stream.once("error", () => {
+        res.off("close", onClose);
+        if (!res.headersSent) {
+          sendError(res, 404, "文件不存在或已过期", "not_found");
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+      });
+      stream.once("end", () => {
+        res.off("close", onClose);
+      });
+      stream.pipe(res);
+      return true;
+    }
+
+    const read = fileStore.readBuffer(m[1]);
+    if (!read) return sendError(res, 404, "文件不存在或已过期", "not_found");
+    res.writeHead(200, buildHeaders(read.meta, read.buffer.byteLength));
     res.end(read.buffer);
     return true;
   }

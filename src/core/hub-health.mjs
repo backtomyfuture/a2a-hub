@@ -27,7 +27,7 @@ function formatAgo(ms, now = Date.now()) {
 }
 
 export function getAgentQueueDepthMap(store) {
-  const rows = store.db.prepare(
+  const rows = (typeof store.stmt === "function" ? store.stmt.bind(store) : store.db.prepare.bind(store.db))(
     "SELECT to_agent_id, COUNT(*) AS cnt FROM tasks WHERE state = 'submitted' GROUP BY to_agent_id"
   ).all();
   const map = new Map();
@@ -87,8 +87,10 @@ export function buildHubBrief({ store, broker, schedules = null, hubUrlResolver 
   const enabledAgents = agents.filter((a) => a.enabled);
   const onlineAgents = enabledAgents.filter((a) => broker.isAgentOnline(a, devMap, now));
 
+  const _stmt = typeof store.stmt === "function" ? (sql) => store.stmt(sql) : (sql) => store.db.prepare(sql);
+
   // 全量按状态 SQL 聚合统计，不受 listTasks(limit) 窗口截断影响，确保待审批/待追问永远不会被定时任务挤出视野
-  const stateRows = store.db.prepare(
+  const stateRows = _stmt(
     "SELECT state, COUNT(*) AS cnt FROM tasks WHERE state IN ('auth-required', 'input-required', 'working', 'submitted') GROUP BY state"
   ).all();
   const stateCount = new Map(stateRows.map((r) => [r.state, Number(r.cnt || 0)]));
@@ -98,29 +100,30 @@ export function buildHubBrief({ store, broker, schedules = null, hubUrlResolver 
   const submittedCount = stateCount.get("submitted") || 0;
 
   const cutoff24h = now - 86_400_000;
+  // 按 state = 'completed' AND completed_at >= ? 走 idx_tasks_state_completed 部分索引，避免修改历史交付物/元数据引起计数漂移。
   const completed24h = Number(
-    store.db.prepare(
-      "SELECT COUNT(*) AS cnt FROM tasks WHERE state = 'completed' AND COALESCE(completed_at, updated_at) >= ?"
+    _stmt(
+      "SELECT COUNT(*) AS cnt FROM tasks WHERE state = 'completed' AND completed_at >= ?"
     ).get(cutoff24h)?.cnt || 0
   );
   const failed24h = Number(
-    store.db.prepare(
+    _stmt(
       "SELECT COUNT(*) AS cnt FROM tasks WHERE state IN ('failed', 'rejected') AND resolved_at IS NULL AND updated_at >= ?"
     ).get(cutoff24h)?.cnt || 0
   );
 
   const pendingApprovals = pendingApprovalCount > 0
-    ? store.db.prepare(
+    ? _stmt(
         "SELECT id, context_id, from_node, to_agent_id, title FROM tasks WHERE state = 'auth-required' ORDER BY updated_at ASC LIMIT 5"
       ).all()
     : [];
   const pendingQuestions = pendingQuestionCount > 0
-    ? store.db.prepare(
+    ? _stmt(
         "SELECT id, context_id, from_node, to_agent_id, title FROM tasks WHERE state = 'input-required' ORDER BY updated_at ASC LIMIT 5"
       ).all()
     : [];
 
-  const scheduleList = schedules ? schedules.listWithStatus(null, now) : [];
+  const scheduleList = schedules ? schedules.listWithStatus(null, now, { devices, agents }) : [];
   const abnormalSchedules = scheduleList.filter(
     (s) => s.health === "missed" || s.health === "failing" || s.health === "attention"
   );
@@ -244,7 +247,10 @@ export class HubHealthMonitor {
     //    - 目标所属设备已离线时不再逐条刷屏（由 device.offline 统一归口告警）；
     //    - 按目标 Agent 聚合为单条摘要告警，避免积压 50 单触发 50 条推送风暴。
     if (orphanMin > 0) {
-      const rows = this.store.db.prepare(`
+      const _stmt = typeof this.store.stmt === "function"
+        ? (sql) => this.store.stmt(sql)
+        : (sql) => this.store.db.prepare(sql);
+      const rows = _stmt(`
         SELECT t.id, t.context_id, t.from_node, t.to_agent_id, t.title, t.retry_count, t.updated_at,
                a.name AS agent_name, a.device_id, a.transport AS agent_transport,
                a.poll_interval_min AS agent_poll_min,

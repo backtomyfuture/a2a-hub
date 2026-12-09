@@ -1,7 +1,7 @@
 // SQLite 建表 DDL、索引与版本迁移。
 // 表结构（14 张）在此维护；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
 
-export const CURRENT_SCHEMA_VERSION = 5;
+export const CURRENT_SCHEMA_VERSION = 6;
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -254,12 +254,21 @@ CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, lease_until);
 CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_messages_ctx ON messages(context_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_files_expires ON files(expires_at);
-CREATE INDEX IF NOT EXISTS idx_file_links_file ON file_links(file_id);
+CREATE INDEX IF NOT EXISTS idx_files_sha_name ON files(sha256, name);
 CREATE INDEX IF NOT EXISTS idx_file_links_task ON file_links(task_id);
 CREATE INDEX IF NOT EXISTS idx_file_links_context ON file_links(context_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_schedule ON tasks(to_agent_id, schedule_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks(updated_at DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_ctx_updated ON tasks(context_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id, source) WHERE parent_task_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_schedule_recent ON tasks(schedule_id, created_at DESC) WHERE schedule_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_state_updated ON tasks(state, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_state_completed ON tasks(state, completed_at DESC) WHERE state = 'completed';
+CREATE INDEX IF NOT EXISTS idx_tasks_coord_source ON tasks(source, state) WHERE source IN ('coordinator', 'coordinator_wakeup');
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_context ON workflow_runs(context_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_updated ON workflow_runs(updated_at DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency(created_at);
 `;
 
 const SCHEDULE_MIGRATION_COLUMNS = [
@@ -276,6 +285,7 @@ const SCHEDULE_MIGRATION_COLUMNS = [
   ["last_tick_at", "INTEGER"],
   ["last_duration_ms", "INTEGER"],
   ["last_outcome", "TEXT"],
+  ["last_task_id", "TEXT"],
   ["alerted_missed_at", "INTEGER"],
   ["recent_ticks_json", "TEXT NOT NULL DEFAULT '[]'"],
   ["created_by", "TEXT NOT NULL DEFAULT 'owner'"],
@@ -430,6 +440,9 @@ export function applyScheduleMigrations(db) {
   }
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_schedules_driver_next ON schedules(driver, enabled, next_run_at)"
+  );
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_schedules_last_task ON schedules(last_task_id) WHERE last_task_id IS NOT NULL"
   );
 }
 
@@ -610,4 +623,148 @@ export function applyV3DropInternalColumnsMigration(db) {
     try { db.exec("ROLLBACK"); } catch {}
     throw err;
   }
+}
+
+const TASKS_FTS_RECEIPT_SQL = `CASE
+  WHEN json_valid(NEW.receipt_json) THEN
+    TRIM(
+      COALESCE(json_extract(NEW.receipt_json, '$.text'), '') ||
+      CASE
+        WHEN COALESCE(json_extract(NEW.receipt_json, '$.summary'), '') != ''
+          AND COALESCE(json_extract(NEW.receipt_json, '$.summary'), '') != COALESCE(json_extract(NEW.receipt_json, '$.text'), '')
+        THEN ' ' || json_extract(NEW.receipt_json, '$.summary')
+        ELSE ''
+      END
+    )
+  ELSE ''
+END`;
+
+const TASKS_FTS_BACKFILL_RECEIPT_SQL = `CASE
+  WHEN json_valid(receipt_json) THEN
+    TRIM(
+      COALESCE(json_extract(receipt_json, '$.text'), '') ||
+      CASE
+        WHEN COALESCE(json_extract(receipt_json, '$.summary'), '') != ''
+          AND COALESCE(json_extract(receipt_json, '$.summary'), '') != COALESCE(json_extract(receipt_json, '$.text'), '')
+        THEN ' ' || json_extract(receipt_json, '$.summary')
+        ELSE ''
+      END
+    )
+  ELSE ''
+END`;
+
+// v5 -> v6：补齐高频查询组合/部分索引、清理重复前缀索引、建立 tasks_fts/messages_fts 全文索引与触发器并执行 ANALYZE。
+export function applyV6PerfIndexesAndFtsMigration(db) {
+  db.exec(`
+    DROP INDEX IF EXISTS idx_file_links_file;
+    CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks(updated_at DESC, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tasks_ctx_updated ON tasks(context_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id, source) WHERE parent_task_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_tasks_schedule_recent ON tasks(schedule_id, created_at DESC) WHERE schedule_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_tasks_state_updated ON tasks(state, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tasks_state_completed ON tasks(state, completed_at DESC) WHERE state = 'completed';
+    CREATE INDEX IF NOT EXISTS idx_tasks_coord_source ON tasks(source, state) WHERE source IN ('coordinator', 'coordinator_wakeup');
+    CREATE INDEX IF NOT EXISTS idx_workflow_runs_updated ON workflow_runs(updated_at DESC, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency(created_at);
+    CREATE INDEX IF NOT EXISTS idx_files_sha_name ON files(sha256, name);
+    CREATE INDEX IF NOT EXISTS idx_schedules_last_task ON schedules(last_task_id) WHERE last_task_id IS NOT NULL;
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS tasks_fts USING fts5(
+      task_id UNINDEXED,
+      context_id UNINDEXED,
+      title,
+      input_text,
+      receipt_text,
+      error_message,
+      tokenize='unicode61'
+    );
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+      msg_id UNINDEXED,
+      context_id UNINDEXED,
+      body,
+      tokenize='unicode61'
+    );
+
+    DROP TRIGGER IF EXISTS trg_tasks_fts_ai;
+    DROP TRIGGER IF EXISTS trg_tasks_fts_au;
+    DROP TRIGGER IF EXISTS trg_tasks_fts_ad;
+
+    -- 以 tasks.rowid 对齐 tasks_fts.rowid，确保 UPDATE/DELETE 按主键 O(log N) 删除而非全表扫 UNINDEXED task_id。
+    CREATE TRIGGER trg_tasks_fts_ai AFTER INSERT ON tasks BEGIN
+      INSERT INTO tasks_fts (rowid, task_id, context_id, title, input_text, receipt_text, error_message)
+      VALUES (
+        NEW.rowid,
+        NEW.id,
+        NEW.context_id,
+        COALESCE(NEW.title, ''),
+        COALESCE(NEW.input_text, ''),
+        ${TASKS_FTS_RECEIPT_SQL},
+        COALESCE(NEW.error_message, '')
+      );
+    END;
+
+    CREATE TRIGGER trg_tasks_fts_au AFTER UPDATE OF context_id, title, input_text, receipt_json, error_message ON tasks BEGIN
+      DELETE FROM tasks_fts WHERE rowid = OLD.rowid;
+      INSERT INTO tasks_fts (rowid, task_id, context_id, title, input_text, receipt_text, error_message)
+      VALUES (
+        NEW.rowid,
+        NEW.id,
+        NEW.context_id,
+        COALESCE(NEW.title, ''),
+        COALESCE(NEW.input_text, ''),
+        ${TASKS_FTS_RECEIPT_SQL},
+        COALESCE(NEW.error_message, '')
+      );
+    END;
+
+    CREATE TRIGGER trg_tasks_fts_ad AFTER DELETE ON tasks BEGIN
+      DELETE FROM tasks_fts WHERE rowid = OLD.rowid;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_messages_fts_ai AFTER INSERT ON messages BEGIN
+      INSERT INTO messages_fts (rowid, msg_id, context_id, body)
+      VALUES (NEW.id, CAST(NEW.id AS TEXT), NEW.context_id, COALESCE(NEW.body, ''));
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_messages_fts_au AFTER UPDATE OF context_id, body ON messages BEGIN
+      DELETE FROM messages_fts WHERE rowid = OLD.id;
+      INSERT INTO messages_fts (rowid, msg_id, context_id, body)
+      VALUES (NEW.id, CAST(NEW.id AS TEXT), NEW.context_id, COALESCE(NEW.body, ''));
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_messages_fts_ad AFTER DELETE ON messages BEGIN
+      DELETE FROM messages_fts WHERE rowid = OLD.id;
+    END;
+  `);
+
+  // 仅当 FTS 虚表为空且源表非空时回填历史数据，保证重复运行幂等。
+  const hasTasks = Boolean(db.prepare("SELECT 1 FROM tasks LIMIT 1").get());
+  const hasTasksFts = Boolean(db.prepare("SELECT 1 FROM tasks_fts LIMIT 1").get());
+  if (hasTasks && !hasTasksFts) {
+    db.exec(`
+      INSERT INTO tasks_fts (rowid, task_id, context_id, title, input_text, receipt_text, error_message)
+      SELECT
+        rowid,
+        id,
+        context_id,
+        COALESCE(title, ''),
+        COALESCE(input_text, ''),
+        ${TASKS_FTS_BACKFILL_RECEIPT_SQL},
+        COALESCE(error_message, '')
+      FROM tasks;
+    `);
+  }
+
+  const hasMessages = Boolean(db.prepare("SELECT 1 FROM messages LIMIT 1").get());
+  const hasMessagesFts = Boolean(db.prepare("SELECT 1 FROM messages_fts LIMIT 1").get());
+  if (hasMessages && !hasMessagesFts) {
+    db.exec(`
+      INSERT INTO messages_fts (rowid, msg_id, context_id, body)
+      SELECT id, CAST(id AS TEXT), context_id, COALESCE(body, '')
+      FROM messages;
+    `);
+  }
+
+  db.exec("ANALYZE;");
 }

@@ -21,6 +21,7 @@ import {
   applyTaskMigrations,
   applyV2ControllerMergeMigration,
   applyV3DropInternalColumnsMigration,
+  applyV6PerfIndexesAndFtsMigration,
   applyWorkflowRunMigrations,
   CURRENT_SCHEMA_VERSION,
   SCHEMA_SQL,
@@ -57,6 +58,17 @@ export class HubStore {
     this._inTx = false;
     this._pendingNotifies = [];
     this._pendingAfterCommit = [];
+    this._stmtCache = new Map();
+    this._seq = null;
+    this._authCache = new Map();
+    this._dirtyDevices = new Map();
+    this._dirtyAgents = new Map();
+    this._dirtyOAuthGrants = new Map();
+    this._dirtyOAuthClients = new Map();
+    this._seenDeviceCache = new Map();
+    this._seenAgentCache = new Map();
+    this._seenGrantCache = new Map();
+    this._seenClientCache = new Map();
     if (dbPath !== ":memory:") {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
@@ -66,6 +78,10 @@ export class HubStore {
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA journal_size_limit = 16777216;");
+    this.db.exec("PRAGMA cache_size = -65536;");
+    this.db.exec("PRAGMA mmap_size = 268435456;");
+    this.db.exec("PRAGMA temp_store = MEMORY;");
+    this.db.exec("PRAGMA wal_autocheckpoint = 4000;");
     const hadExistingTables = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get()
     );
@@ -91,19 +107,88 @@ export class HubStore {
         this.migrateSchedulesSchema();
         this.migrateV3InternalColumns();
         this.backfillFileLinks();
+        this.migrateV6PerfSchema();
         this.setMeta("schema_version", String(CURRENT_SCHEMA_VERSION));
       } catch (err) {
         try {
+          this._stmtCache.clear();
           this.db.close();
         } catch {}
         throw err;
       }
     }
+    this._seq = Number(this.getMeta("seq", "0")) || 0;
     if (dbPath !== ":memory:") {
       try {
         fs.chmodSync(dbPath, 0o600);
       } catch {}
     }
+  }
+
+  // 缓存 StatementSync，避免热点查询重复 SQL 解析与编译；设上限防止动态 IN 占位符无限增长内存。
+  stmt(sql) {
+    let cached = this._stmtCache.get(sql);
+    if (!cached) {
+      cached = this.db.prepare(sql);
+      if (this._stmtCache.size >= 1024) {
+        const firstKey = this._stmtCache.keys().next().value;
+        if (firstKey !== undefined) this._stmtCache.delete(firstKey);
+      }
+      this._stmtCache.set(sql, cached);
+    }
+    return cached;
+  }
+
+  _invalidateAuthCache() {
+    if (this._authCache.size > 0) this._authCache.clear();
+  }
+
+  _putAuthCache(digest, entry) {
+    if (this._authCache.size >= 512) {
+      const firstKey = this._authCache.keys().next().value;
+      if (firstKey !== undefined) this._authCache.delete(firstKey);
+    }
+    this._authCache.set(digest, entry);
+  }
+
+  _deviceSeenExtra(row) {
+    if (!row || !this._dirtyDevices.size) return undefined;
+    const dirtyTs = this._dirtyDevices.get(row.id);
+    if (dirtyTs === undefined) return undefined;
+    if (row.last_seen_at === null || row.last_seen_at === undefined || dirtyTs > Number(row.last_seen_at)) {
+      return { last_seen_at: dirtyTs };
+    }
+    return undefined;
+  }
+
+  _agentSeenExtra(row) {
+    if (!row || !this._dirtyAgents.size) return undefined;
+    const dirtyTs = this._dirtyAgents.get(row.id);
+    if (dirtyTs === undefined) return undefined;
+    if (row.last_seen_at === null || row.last_seen_at === undefined || dirtyTs > Number(row.last_seen_at)) {
+      return { last_seen_at: dirtyTs };
+    }
+    return undefined;
+  }
+
+  _overlayOAuthGrantSeen(grant) {
+    if (!grant || !this._dirtyOAuthGrants.size) return grant;
+    const dirtyTs = this._dirtyOAuthGrants.get(grant.id);
+    if (dirtyTs === undefined) return grant;
+    if (grant.last_used_at === null || grant.last_used_at === undefined || dirtyTs > Number(grant.last_used_at)) {
+      grant.last_used_at = dirtyTs;
+    }
+    return grant;
+  }
+
+  _overlayOAuthClientSeen(client) {
+    if (!client || !this._dirtyOAuthClients.size) return client;
+    const dirtyTs = this._dirtyOAuthClients.get(client.client_id);
+    if (dirtyTs === undefined) return client;
+    if (client.last_used_at === null || client.last_used_at === undefined || dirtyTs > Number(client.last_used_at)) {
+      client.last_used_at = dirtyTs;
+    }
+    return client;
   }
 
   migrateAgentsSchema() {
@@ -130,23 +215,40 @@ export class HubStore {
     applyV3DropInternalColumnsMigration(this.db);
   }
 
+  migrateV6PerfSchema() {
+    applyV6PerfIndexesAndFtsMigration(this.db);
+  }
+
   checkpointWal(mode = "PASSIVE") {
     const safeMode = ["PASSIVE", "FULL", "RESTART", "TRUNCATE"].includes(String(mode || "").toUpperCase())
       ? String(mode).toUpperCase()
       : "PASSIVE";
     this.db.exec(`PRAGMA wal_checkpoint(${safeMode});`);
+    if (safeMode === "PASSIVE") {
+      try {
+        this.db.exec("PRAGMA optimize;");
+      } catch {}
+    }
   }
 
   pruneIdempotency(maxAgeMs = 7 * 24 * 3600 * 1000, now = Date.now()) {
     const cutoff = now - Math.max(Number(maxAgeMs || 0), 60_000);
-    const res = this.db.prepare("DELETE FROM idempotency WHERE created_at < ?").run(cutoff);
+    const res = this.stmt("DELETE FROM idempotency WHERE created_at < ?").run(cutoff);
     return res.changes;
   }
 
   close() {
     try {
+      this.flushPresence();
+    } catch {}
+    try {
+      this.db.exec("PRAGMA optimize;");
+    } catch {}
+    try {
       this.checkpointWal("TRUNCATE");
     } catch {}
+    this._stmtCache.clear();
+    this._authCache.clear();
     this.db.close();
   }
 
@@ -176,6 +278,8 @@ export class HubStore {
         } catch {}
         this._pendingNotifies.length = notifyMark;
         this._pendingAfterCommit.length = hookMark;
+        this._seq = null;
+        this._invalidateAuthCache();
         this._txDepth -= 1;
         this._inTx = this._txDepth > 0;
         throw err;
@@ -202,6 +306,8 @@ export class HubStore {
       } catch {}
       this._pendingNotifies.length = 0;
       this._pendingAfterCommit.length = 0;
+      this._seq = null;
+      this._invalidateAuthCache();
       this._txDepth = 0;
       this._inTx = false;
       throw err;
@@ -256,28 +362,40 @@ export class HubStore {
   // ---- Meta & 单调序号 ----
 
   getMeta(key, defaultValue = null) {
-    const row = this.db.prepare("SELECT value FROM meta WHERE key = ?").get(String(key));
+    const row = this.stmt("SELECT value FROM meta WHERE key = ?").get(String(key));
     return row ? row.value : defaultValue;
   }
 
   setMeta(key, value) {
-    this.db.prepare(
+    const k = String(key);
+    const v = String(value);
+    this.stmt(
       "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-    ).run(String(key), String(value));
+    ).run(k, v);
+    if (k === "seq") {
+      this._seq = Number(v) || 0;
+    }
+  }
+
+  syncSeq() {
+    const raw = this.getMeta("seq", "0");
+    this._seq = Number(raw) || 0;
+    return this._seq;
   }
 
   currentSeq() {
-    const raw = this.getMeta("seq", "0");
-    return Number(raw) || 0;
+    if (this._seq !== null) return this._seq;
+    return this.syncSeq();
   }
 
   nextSeq() {
-    const row = this.db.prepare(`
+    const row = this.stmt(`
       INSERT INTO meta (key, value) VALUES ('seq', '1')
       ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
       RETURNING CAST(value AS INTEGER) AS seq
     `).get();
-    return Number(row.seq);
+    this._seq = Number(row.seq);
+    return this._seq;
   }
 
   // ---- Auth Lookup & Touch ----
@@ -288,35 +406,62 @@ export class HubStore {
       return { ok: false, error: "invalid_token" };
     }
     const digest = hashToken(token);
-    const row = this.db.prepare("SELECT * FROM oauth_grants WHERE access_token_hash = ? LIMIT 1").get(digest);
+    const cached = this._authCache.get(digest);
+    if (cached && cached.kind === "oauth" && Date.now() - cached.cachedAt < 10_000) {
+      if (cached.tokenExpiresAt === null || cached.tokenExpiresAt <= now) {
+        this._authCache.delete(digest);
+        return { ok: false, error: "invalid_token" };
+      }
+      this.touchOAuthGrantUsed(cached.result.oauthGrantId, now, 60_000);
+      this.touchOAuthClientUsed(cached.result.oauthClientId, now, 60_000);
+      if (cached.result.actorType === "agent") {
+        const extra = this._agentSeenExtra(cached.result.agent);
+        return {
+          ...cached.result,
+          agent: { ...cached.result.agent, ...(extra || {}) },
+        };
+      }
+      return {
+        ...cached.result,
+        ...(cached.result.controller ? { controller: { ...cached.result.controller } } : {}),
+      };
+    }
+
+    const row = this.stmt("SELECT * FROM oauth_grants WHERE access_token_hash = ? LIMIT 1").get(digest);
     if (!row || row.revoked_at !== null) {
       return { ok: false, error: "invalid_token" };
     }
-    if (row.access_token_expires_at === null || Number(row.access_token_expires_at) <= now) {
+    const tokenExpiresAt = row.access_token_expires_at === null ? null : Number(row.access_token_expires_at);
+    if (tokenExpiresAt === null || tokenExpiresAt <= now) {
       return { ok: false, error: "invalid_token" };
     }
-    const agent = this.getAgent(row.actor_id);
-    if (!agent || agent.kind === "device-worker") {
+    const agentRow = this.stmt("SELECT * FROM agents WHERE id = ?").get(String(row.actor_id));
+    if (!agentRow || agentRow.kind === "device-worker") {
       return { ok: false, error: "invalid_token" };
     }
-    if (agent.kind === "controller") {
-      if (!agent.enabled || agent.metadata?.revoked_at) {
+    if (agentRow.kind === "controller") {
+      const meta = parseJson(agentRow.metadata_json, {});
+      if (!agentRow.enabled || meta?.revoked_at) {
         return { ok: false, error: "invalid_token" };
       }
       this.touchOAuthGrantUsed(row.id, now, 60_000);
       this.touchOAuthClientUsed(row.client_id, now, 60_000);
-      return {
+      // 直接基于已查出的 agentRow 构造控制端投影，消除二次查询与冗余 9 列 JSON 反序列化。
+      const result = {
         ok: true,
         actorType: "controller",
-        controller: this.getController(agent.id),
+        controller: serializeController(agentRow),
         viaOAuth: true,
         oauthGrantId: row.id,
         oauthClientId: row.client_id,
       };
+      this._putAuthCache(digest, { kind: "oauth", tokenExpiresAt, cachedAt: Date.now(), result });
+      return result;
     }
     this.touchOAuthGrantUsed(row.id, now, 60_000);
     this.touchOAuthClientUsed(row.client_id, now, 60_000);
-    return {
+    const agent = serializeAgent(agentRow, this._agentSeenExtra(agentRow));
+    const result = {
       ok: true,
       actorType: "agent",
       agent,
@@ -324,6 +469,8 @@ export class HubStore {
       oauthGrantId: row.id,
       oauthClientId: row.client_id,
     };
+    this._putAuthCache(digest, { kind: "oauth", tokenExpiresAt, cachedAt: Date.now(), result });
+    return result;
   }
 
   authenticateToken(rawToken, now = Date.now()) {
@@ -336,42 +483,169 @@ export class HubStore {
       return rest;
     }
     const digest = hashToken(token);
-    const dev = this.db.prepare("SELECT * FROM devices WHERE token_hash = ? LIMIT 1").get(digest);
-    if (dev) {
-      return { actorType: "device", device: serializeDevice(dev) };
+    const cached = this._authCache.get(digest);
+    if (cached && cached.kind === "static" && Date.now() - cached.cachedAt < 10_000) {
+      if (cached.result.actorType === "device") {
+        const extra = this._deviceSeenExtra(cached.result.device);
+        return { actorType: "device", device: { ...cached.result.device, ...(extra || {}) } };
+      }
+      const extra = this._agentSeenExtra(cached.result.agent);
+      return { actorType: "agent", agent: { ...cached.result.agent, ...(extra || {}) } };
     }
-    const ag = this.db.prepare("SELECT * FROM agents WHERE token_hash = ? AND kind != 'controller' LIMIT 1").get(digest);
+
+    // 按令牌前缀精确路由：ah_ag_ 仅查 agents，ah_dev_ 仅查 devices，消除无效跨表查询。
+    if (token.startsWith("ah_ag_")) {
+      const ag = this.stmt("SELECT * FROM agents WHERE token_hash = ? AND kind != 'controller' LIMIT 1").get(digest);
+      if (!ag) return null;
+      const result = { actorType: "agent", agent: serializeAgent(ag, this._agentSeenExtra(ag)) };
+      this._putAuthCache(digest, { kind: "static", cachedAt: Date.now(), result });
+      return result;
+    }
+    if (token.startsWith("ah_dev_")) {
+      const dev = this.stmt("SELECT * FROM devices WHERE token_hash = ? LIMIT 1").get(digest);
+      if (!dev) return null;
+      const result = { actorType: "device", device: serializeDevice(dev, this._deviceSeenExtra(dev)) };
+      this._putAuthCache(digest, { kind: "static", cachedAt: Date.now(), result });
+      return result;
+    }
+
+    const dev = this.stmt("SELECT * FROM devices WHERE token_hash = ? LIMIT 1").get(digest);
+    if (dev) {
+      const result = { actorType: "device", device: serializeDevice(dev, this._deviceSeenExtra(dev)) };
+      this._putAuthCache(digest, { kind: "static", cachedAt: Date.now(), result });
+      return result;
+    }
+    const ag = this.stmt("SELECT * FROM agents WHERE token_hash = ? AND kind != 'controller' LIMIT 1").get(digest);
     if (ag) {
-      return { actorType: "agent", agent: serializeAgent(ag) };
+      const result = { actorType: "agent", agent: serializeAgent(ag, this._agentSeenExtra(ag)) };
+      this._putAuthCache(digest, { kind: "static", cachedAt: Date.now(), result });
+      return result;
     }
     return null;
   }
 
   touchDeviceSeen(deviceId, ts = Date.now(), minIntervalMs = 10_000) {
-    const row = this.db.prepare("SELECT last_seen_at FROM devices WHERE id = ?").get(String(deviceId));
-    if (!row) return;
-    if (row.last_seen_at && ts - Number(row.last_seen_at) < minIntervalMs) return;
-    this.db.prepare("UPDATE devices SET last_seen_at = ? WHERE id = ?").run(sqlInt(ts), String(deviceId));
+    const id = String(deviceId || "");
+    if (!id) return;
+    const nextTs = sqlInt(ts, Date.now());
+    if (Number(minIntervalMs) <= 0) {
+      const res = this.stmt("UPDATE devices SET last_seen_at = ? WHERE id = ?").run(nextTs, id);
+      this._dirtyDevices.delete(id);
+      if (res.changes > 0) this._seenDeviceCache.set(id, nextTs);
+      return;
+    }
+    let prev = this._dirtyDevices.get(id) ?? this._seenDeviceCache.get(id);
+    if (prev === undefined) {
+      const row = this.stmt("SELECT last_seen_at FROM devices WHERE id = ?").get(id);
+      if (!row) return;
+      prev = row.last_seen_at ?? 0;
+      this._seenDeviceCache.set(id, prev);
+    }
+    if (prev && nextTs - Number(prev) < minIntervalMs) return;
+    this._dirtyDevices.set(id, nextTs);
+    this._seenDeviceCache.set(id, nextTs);
   }
 
   touchAgentSeen(agentId, ts = Date.now(), minIntervalMs = 10_000) {
-    const row = this.db.prepare("SELECT kind, last_seen_at FROM agents WHERE id = ?").get(String(agentId));
-    if (!row || row.kind === "controller") return;
-    if (row.last_seen_at && ts - Number(row.last_seen_at) < minIntervalMs) return;
-    this.db.prepare("UPDATE agents SET last_seen_at = ? WHERE id = ?").run(sqlInt(ts), String(agentId));
+    const id = String(agentId || "");
+    if (!id) return;
+    const nextTs = sqlInt(ts, Date.now());
+    if (Number(minIntervalMs) <= 0) {
+      const res = this.stmt("UPDATE agents SET last_seen_at = ? WHERE id = ? AND kind != 'controller'").run(nextTs, id);
+      this._dirtyAgents.delete(id);
+      if (res.changes > 0) this._seenAgentCache.set(id, { isController: false, ts: nextTs });
+      return;
+    }
+    let cached = this._seenAgentCache.get(id);
+    if (!cached) {
+      const row = this.stmt("SELECT kind, last_seen_at FROM agents WHERE id = ?").get(id);
+      if (!row) return;
+      cached = { isController: row.kind === "controller", ts: row.last_seen_at ?? 0 };
+      this._seenAgentCache.set(id, cached);
+    }
+    if (cached.isController) return;
+    const prev = this._dirtyAgents.get(id) ?? cached.ts;
+    if (prev && nextTs - Number(prev) < minIntervalMs) return;
+    this._dirtyAgents.set(id, nextTs);
+    cached.ts = nextTs;
+  }
+
+  // 将内存缓冲的心跳/使用时间戳合并为单次事务落盘，避免每次长轮询或 OAuth 请求触发独立 WAL 写。
+  // 先快照再于事务成功提交后清理对应条目，避免 COMMIT 异常时丢失时间戳或误清提交期间的新写入。
+  flushPresence() {
+    if (
+      this._dirtyDevices.size === 0 &&
+      this._dirtyAgents.size === 0 &&
+      this._dirtyOAuthGrants.size === 0 &&
+      this._dirtyOAuthClients.size === 0
+    ) {
+      return 0;
+    }
+    const devBatch = [...this._dirtyDevices.entries()];
+    const agBatch = [...this._dirtyAgents.entries()];
+    const grantBatch = [...this._dirtyOAuthGrants.entries()];
+    const clientBatch = [...this._dirtyOAuthClients.entries()];
+    const updated = this.transaction(() => {
+      let count = 0;
+      if (devBatch.length > 0) {
+        const stmt = this.stmt(
+          "UPDATE devices SET last_seen_at = ? WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at <= ?)"
+        );
+        for (const [id, ts] of devBatch) {
+          count += Number(stmt.run(ts, id, ts).changes || 0);
+        }
+      }
+      if (agBatch.length > 0) {
+        const stmt = this.stmt(
+          "UPDATE agents SET last_seen_at = ? WHERE id = ? AND kind != 'controller' AND (last_seen_at IS NULL OR last_seen_at <= ?)"
+        );
+        for (const [id, ts] of agBatch) {
+          count += Number(stmt.run(ts, id, ts).changes || 0);
+        }
+      }
+      if (grantBatch.length > 0) {
+        const stmt = this.stmt(
+          "UPDATE oauth_grants SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)"
+        );
+        for (const [id, ts] of grantBatch) {
+          count += Number(stmt.run(ts, id, ts).changes || 0);
+        }
+      }
+      if (clientBatch.length > 0) {
+        const stmt = this.stmt(
+          "UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ? AND (last_used_at IS NULL OR last_used_at <= ?)"
+        );
+        for (const [id, ts] of clientBatch) {
+          count += Number(stmt.run(ts, id, ts).changes || 0);
+        }
+      }
+      return count;
+    });
+    for (const [id, ts] of devBatch) {
+      if (this._dirtyDevices.get(id) === ts) this._dirtyDevices.delete(id);
+    }
+    for (const [id, ts] of agBatch) {
+      if (this._dirtyAgents.get(id) === ts) this._dirtyAgents.delete(id);
+    }
+    for (const [id, ts] of grantBatch) {
+      if (this._dirtyOAuthGrants.get(id) === ts) this._dirtyOAuthGrants.delete(id);
+    }
+    for (const [id, ts] of clientBatch) {
+      if (this._dirtyOAuthClients.get(id) === ts) this._dirtyOAuthClients.delete(id);
+    }
+    return updated;
   }
 
   // ---- Controllers（OAuth 控制端，已并入 agents 表 kind='controller'） ----
 
   getController(id) {
     if (!id) return null;
-    const row = this.db.prepare("SELECT * FROM agents WHERE id = ? AND kind = 'controller'").get(String(id));
+    const row = this.stmt("SELECT * FROM agents WHERE id = ? AND kind = 'controller'").get(String(id));
     return serializeController(row);
   }
 
   listControllers() {
-    return this.db
-      .prepare("SELECT * FROM agents WHERE kind = 'controller' ORDER BY created_at DESC")
+    return this.stmt("SELECT * FROM agents WHERE kind = 'controller' ORDER BY created_at DESC")
       .all()
       .map((row) => serializeController(row));
   }
@@ -394,7 +668,7 @@ export class HubStore {
         throw err;
       }
       const now = Date.now();
-      this.db.prepare(`
+      this.stmt(`
         INSERT INTO agents (
           id, kind, device_id, worker_key, name, role, platform, summary, note,
           skills_json, tools_json, models_json, capabilities_reported, model_catalog_json,
@@ -405,6 +679,8 @@ export class HubStore {
           last_seen_at, created_at, updated_at
         ) VALUES (?, 'controller', NULL, '', ?, 'leader', 'generic', '', '', '[]', '[]', '[]', 0, '[]', '[]', '[]', '', '', '', '[]', 'never', 'poll', 5, '', '', 'X-A2A-Signature', NULL, '', '{}', 1, NULL, ?, ?)
       `).run(controllerId, safeName, sqlInt(now), sqlInt(now));
+      this._seenAgentCache.set(controllerId, { isController: true, ts: 0 });
+      this._invalidateAuthCache();
       return { controller: this.getController(controllerId) };
     });
   }
@@ -415,7 +691,7 @@ export class HubStore {
       if (!existing) return null;
       if (existing.revoked) return existing;
       const now = Date.now();
-      this.db.prepare(`
+      this.stmt(`
         UPDATE agents
         SET enabled = 0,
             token_hash = NULL,
@@ -425,7 +701,8 @@ export class HubStore {
         WHERE id = ? AND kind = 'controller'
       `).run(sqlInt(now), sqlInt(now), existing.id);
       this.revokeOAuthGrantsByActor(existing.id, now);
-      this.db.prepare("DELETE FROM schedules WHERE agent_id = ?").run(existing.id);
+      this.stmt("DELETE FROM schedules WHERE agent_id = ?").run(existing.id);
+      this._invalidateAuthCache();
       const seq = this.nextSeq();
       this.emitChange({ type: "schedule.deleted", seq, agentId: existing.id });
       return this.getController(existing.id);
@@ -436,7 +713,7 @@ export class HubStore {
   findActiveOAuthControllerByClientId(clientId) {
     const cid = String(clientId || "").trim();
     if (!cid) return null;
-    const row = this.db.prepare(`
+    const row = this.stmt(`
       SELECT a.*
       FROM agents a
       INNER JOIN oauth_grants g
@@ -458,9 +735,10 @@ export class HubStore {
       const trimmed = String(name || "").trim().slice(0, 80);
       if (!trimmed || trimmed === existing.name) return existing;
       const now = Date.now();
-      this.db.prepare(
+      this.stmt(
         "UPDATE agents SET name = ?, updated_at = ? WHERE id = ? AND kind = 'controller'"
       ).run(trimmed, sqlInt(now), existing.id);
+      this._invalidateAuthCache();
       return this.getController(existing.id);
     });
   }
@@ -480,7 +758,7 @@ export class HubStore {
     return this.transaction(() => {
       const now = Date.now();
       const id = String(input.id).trim();
-      const existing = this.db.prepare("SELECT * FROM devices WHERE id = ?").get(id);
+      const existing = this.stmt("SELECT * FROM devices WHERE id = ?").get(id);
       if (!existing && this.getController(id)) {
         const err = new Error(`电脑 id 与已有控制端冲突: ${id}`);
         err.statusCode = 409;
@@ -496,7 +774,7 @@ export class HubStore {
         tPrefix = tokenPrefix(plainToken);
       }
       if (existing) {
-        this.db.prepare(`
+        this.stmt(`
           UPDATE devices SET
             name = ?, platform = ?, os_info = ?, transport = ?,
             poll_interval_min = ?, max_concurrent = ?, summary = ?, note = ?,
@@ -518,7 +796,7 @@ export class HubStore {
           id
         );
       } else {
-        this.db.prepare(`
+        this.stmt(`
           INSERT INTO devices (
             id, name, platform, os_info, transport, poll_interval_min, max_concurrent,
             summary, note, token_hash, token_prefix, enabled, last_seen_at, created_at, updated_at
@@ -541,6 +819,7 @@ export class HubStore {
           now
         );
       }
+      this._invalidateAuthCache();
       const seq = this.nextSeq();
       const device = this.getDevice(id);
       this.emitChange({ type: "device.updated", seq, deviceId: id });
@@ -549,21 +828,22 @@ export class HubStore {
   }
 
   getDevice(id) {
-    const row = this.db.prepare("SELECT * FROM devices WHERE id = ?").get(String(id));
-    return serializeDevice(row);
+    const row = this.stmt("SELECT * FROM devices WHERE id = ?").get(String(id));
+    if (!row) return null;
+    return serializeDevice(row, this._deviceSeenExtra(row));
   }
 
   listDevices() {
-    const rows = this.db.prepare("SELECT * FROM devices ORDER BY created_at ASC").all();
-    return rows.map((r) => serializeDevice(r));
+    const rows = this.stmt("SELECT * FROM devices ORDER BY created_at ASC").all();
+    return rows.map((r) => serializeDevice(r, this._deviceSeenExtra(r)));
   }
 
   updateDevice(id, patch) {
     return this.transaction(() => {
-      const existing = this.db.prepare("SELECT * FROM devices WHERE id = ?").get(String(id));
+      const existing = this.stmt("SELECT * FROM devices WHERE id = ?").get(String(id));
       if (!existing) return null;
       const now = Date.now();
-      this.db.prepare(`
+      this.stmt(`
         UPDATE devices SET
           name = ?, platform = ?, os_info = ?, transport = ?,
           poll_interval_min = ?, max_concurrent = ?, summary = ?, note = ?,
@@ -582,6 +862,7 @@ export class HubStore {
         now,
         String(id)
       );
+      this._invalidateAuthCache();
       const seq = this.nextSeq();
       this.emitChange({ type: "device.updated", seq, deviceId: String(id) });
       return this.getDevice(id);
@@ -590,12 +871,13 @@ export class HubStore {
 
   rotateDeviceToken(id) {
     return this.transaction(() => {
-      const existing = this.db.prepare("SELECT * FROM devices WHERE id = ?").get(String(id));
+      const existing = this.stmt("SELECT * FROM devices WHERE id = ?").get(String(id));
       if (!existing) return null;
       const plainToken = generateToken("ah_dev_");
       const now = Date.now();
-      this.db.prepare("UPDATE devices SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?")
+      this.stmt("UPDATE devices SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?")
         .run(hashToken(plainToken), tokenPrefix(plainToken), now, String(id));
+      this._invalidateAuthCache();
       return { device: this.getDevice(id), token: plainToken };
     });
   }
@@ -604,11 +886,19 @@ export class HubStore {
     return this.transaction(() => {
       // 设备移除时只清理其下工具的外部自管打卡监控，绝不误删中台派发的 driver='hub' 定时
       const deviceId = String(id);
-      this.db.prepare(
+      const childIds = this.stmt("SELECT id FROM agents WHERE device_id = ?").all(deviceId).map((r) => String(r.id));
+      this.stmt(
         "DELETE FROM schedules WHERE driver = 'edge' AND agent_id IN (SELECT id FROM agents WHERE device_id = ?)"
       ).run(deviceId);
-      const res = this.db.prepare("DELETE FROM devices WHERE id = ?").run(deviceId);
+      const res = this.stmt("DELETE FROM devices WHERE id = ?").run(deviceId);
       if (res.changes > 0) {
+        this._dirtyDevices.delete(deviceId);
+        this._seenDeviceCache.delete(deviceId);
+        for (const aid of childIds) {
+          this._dirtyAgents.delete(aid);
+          this._seenAgentCache.delete(aid);
+        }
+        this._invalidateAuthCache();
         const seq = this.nextSeq();
         this.emitChange({ type: "device.deleted", seq, deviceId: String(id) });
         return true;
@@ -629,7 +919,7 @@ export class HubStore {
         err.code = "reserved_agent_id";
         throw err;
       }
-      const existing = this.db.prepare("SELECT * FROM agents WHERE id = ?").get(id);
+      const existing = this.stmt("SELECT * FROM agents WHERE id = ?").get(id);
       if (existing) {
         if (existing.kind === "controller") {
           const err = new Error(`助手 id 与已有控制端冲突: ${id}`);
@@ -653,7 +943,7 @@ export class HubStore {
       const nextRuntimeModes = normalizeRuntimeModes(input.runtime_modes);
       const nextConstraints = normalizeAgentConstraints(input.constraints);
       const nextWorkspaces = normalizeWorkspacesList(input.workspaces);
-      this.db.prepare(`
+      this.stmt(`
         INSERT INTO agents (
           id, kind, device_id, worker_key, name, role, platform, summary, note,
           skills_json, tools_json, models_json, capabilities_reported, model_catalog_json,
@@ -699,6 +989,8 @@ export class HubStore {
         now,
         now
       );
+      this._seenAgentCache.set(id, { isController: (input.kind || "cloud") === "controller", ts: 0 });
+      this._invalidateAuthCache();
       const seq = this.nextSeq();
       this.emitChange({ type: "agent.updated", seq, agentId: id, deviceId: input.device_id ?? null });
       return { agent: this.getAgent(id), ...(plainToken ? { token: plainToken } : {}) };
@@ -706,12 +998,13 @@ export class HubStore {
   }
 
   getAgent(id) {
-    const row = this.db.prepare("SELECT * FROM agents WHERE id = ?").get(String(id));
-    return serializeAgent(row);
+    const row = this.stmt("SELECT * FROM agents WHERE id = ?").get(String(id));
+    if (!row) return null;
+    return serializeAgent(row, this._agentSeenExtra(row));
   }
 
   getAgentWebhookSecret(id) {
-    const row = this.db.prepare("SELECT webhook_url, webhook_secret, webhook_header FROM agents WHERE id = ?").get(String(id));
+    const row = this.stmt("SELECT webhook_url, webhook_secret, webhook_header FROM agents WHERE id = ?").get(String(id));
     if (!row) return null;
     return {
       url: row.webhook_url || "",
@@ -744,13 +1037,13 @@ export class HubStore {
     }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const order = filter.kind === "controller" ? "ORDER BY created_at DESC" : "ORDER BY created_at ASC";
-    const rows = this.db.prepare(`SELECT * FROM agents ${where} ${order}`).all(...args);
-    return rows.map((r) => serializeAgent(r));
+    const rows = this.stmt(`SELECT * FROM agents ${where} ${order}`).all(...args);
+    return rows.map((r) => serializeAgent(r, this._agentSeenExtra(r)));
   }
 
   updateAgent(id, patch) {
     return this.transaction(() => {
-      const existing = this.db.prepare("SELECT * FROM agents WHERE id = ?").get(String(id));
+      const existing = this.stmt("SELECT * FROM agents WHERE id = ?").get(String(id));
       if (!existing) return null;
 
       const nextName = sqlStr(patch.name !== undefined ? patch.name : existing.name);
@@ -827,11 +1120,11 @@ export class HubStore {
         nextEnabled !== Number(existing.enabled);
 
       if (!changed) {
-        return serializeAgent(existing);
+        return serializeAgent(existing, this._agentSeenExtra(existing));
       }
 
       const now = Date.now();
-      this.db.prepare(`
+      this.stmt(`
         UPDATE agents SET
           name = ?, role = ?, platform = ?, summary = ?, note = ?,
           tools_json = ?, models_json = ?, capabilities_reported = ?,
@@ -869,6 +1162,7 @@ export class HubStore {
         now,
         String(id)
       );
+      this._invalidateAuthCache();
       const seq = this.nextSeq();
       this.emitChange({ type: "agent.updated", seq, agentId: String(id), deviceId: existing.device_id });
       return this.getAgent(id);
@@ -877,7 +1171,7 @@ export class HubStore {
 
   rotateAgentToken(id) {
     return this.transaction(() => {
-      const existing = this.db.prepare("SELECT * FROM agents WHERE id = ?").get(String(id));
+      const existing = this.stmt("SELECT * FROM agents WHERE id = ?").get(String(id));
       if (!existing) return null;
       if (existing.kind === "controller") {
         const err = new Error("控制端请使用 OAuth 授权，不支持静态 Token 轮换");
@@ -887,17 +1181,18 @@ export class HubStore {
       }
       const plainToken = generateToken("ah_ag_");
       const now = Date.now();
-      this.db.prepare("UPDATE agents SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?")
+      this.stmt("UPDATE agents SET token_hash = ?, token_prefix = ?, updated_at = ? WHERE id = ?")
         .run(hashToken(plainToken), tokenPrefix(plainToken), now, String(id));
       // 轮换 Agent 密钥时同步吊销该 Agent 下所有 OAuth 授权，避免旧客户端继续潜行调用。
       this.revokeOAuthGrantsByActor(String(id), now);
+      this._invalidateAuthCache();
       return { agent: this.getAgent(id), token: plainToken };
     });
   }
 
   deleteAgent(id) {
     return this.transaction(() => {
-      const existing = this.db.prepare("SELECT kind, device_id FROM agents WHERE id = ?").get(String(id));
+      const existing = this.stmt("SELECT kind, device_id FROM agents WHERE id = ?").get(String(id));
       if (!existing) return false;
       if (existing.kind === "controller") {
         const err = new Error("控制端请通过撤销授权接口管理，不可直接删除");
@@ -907,8 +1202,11 @@ export class HubStore {
       }
       this.revokeOAuthGrantsByActor(String(id));
       // 显式清理外部自管定时监控，绝不级联删除 driver='hub' 的定时编排
-      this.db.prepare("DELETE FROM schedules WHERE agent_id = ? AND driver = 'edge'").run(String(id));
-      this.db.prepare("DELETE FROM agents WHERE id = ?").run(String(id));
+      this.stmt("DELETE FROM schedules WHERE agent_id = ? AND driver = 'edge'").run(String(id));
+      this.stmt("DELETE FROM agents WHERE id = ?").run(String(id));
+      this._dirtyAgents.delete(String(id));
+      this._seenAgentCache.delete(String(id));
+      this._invalidateAuthCache();
       const seq = this.nextSeq();
       this.emitChange({ type: "agent.deleted", seq, agentId: String(id), deviceId: existing.device_id });
       return true;
@@ -918,10 +1216,11 @@ export class HubStore {
   // 设备上线/心跳时同步本地 workers.json；保留机主在面板自定义的 note 与启停状态。
   syncDeviceWorkers(deviceId, workers = [], deviceMeta = {}) {
     return this.transaction(() => {
-      const dev = this.db.prepare("SELECT * FROM devices WHERE id = ?").get(String(deviceId));
+      const dev = this.stmt("SELECT * FROM devices WHERE id = ?").get(String(deviceId));
       if (!dev) return null;
       const now = Date.now();
-      const wasOffline = !dev.last_seen_at || now - Number(dev.last_seen_at) > 5 * 60_000;
+      const effectiveDevSeen = this._dirtyDevices.get(String(deviceId)) ?? dev.last_seen_at;
+      const wasOffline = !effectiveDevSeen || now - Number(effectiveDevSeen) > 5 * 60_000;
 
       const nextPlatform = sqlStr(deviceMeta.platform ?? dev.platform);
       const nextOsInfo = sqlStr(deviceMeta.os_info ?? dev.os_info);
@@ -934,16 +1233,20 @@ export class HubStore {
         nextMaxConcurrent !== Number(dev.max_concurrent ?? 4);
 
       if (devMetaChanged) {
-        this.db.prepare(`
+        this.stmt(`
           UPDATE devices SET
             platform = ?, os_info = ?, transport = ?, max_concurrent = ?, last_seen_at = ?, updated_at = ?
           WHERE id = ?
         `).run(nextPlatform, nextOsInfo, nextTransport, nextMaxConcurrent, now, now, String(deviceId));
-      } else if (!dev.last_seen_at || now - Number(dev.last_seen_at) >= 10_000) {
-        this.db.prepare("UPDATE devices SET last_seen_at = ? WHERE id = ?").run(now, String(deviceId));
+        this._dirtyDevices.delete(String(deviceId));
+        this._seenDeviceCache.set(String(deviceId), now);
+      } else if (!effectiveDevSeen || now - Number(effectiveDevSeen) >= 10_000) {
+        this.stmt("UPDATE devices SET last_seen_at = ? WHERE id = ?").run(now, String(deviceId));
+        this._dirtyDevices.delete(String(deviceId));
+        this._seenDeviceCache.set(String(deviceId), now);
       }
 
-      const existingRows = this.db.prepare("SELECT * FROM agents WHERE device_id = ? AND kind = 'device-worker'").all(String(deviceId));
+      const existingRows = this.stmt("SELECT * FROM agents WHERE device_id = ? AND kind = 'device-worker'").all(String(deviceId));
       const byWorkerKey = new Map(existingRows.map((r) => [r.worker_key, r]));
       const keepIds = new Set();
       let workersChanged = false;
@@ -953,7 +1256,7 @@ export class HubStore {
         if (!key) continue;
         const agentId = `${deviceId}--${key}`;
         keepIds.add(agentId);
-        const prev = byWorkerKey.get(key) || this.db.prepare("SELECT * FROM agents WHERE id = ?").get(agentId);
+        const prev = byWorkerKey.get(key) || this.stmt("SELECT * FROM agents WHERE id = ?").get(agentId);
         const tools = Array.isArray(w.tools) ? w.tools : [];
         const prevMeta = prev ? parseJson(prev.metadata_json, {}) : {};
         // 始终保留既有 metadata 键再增量合并，避免仅上报 detected_thinking 时把其他字段清空；
@@ -1034,7 +1337,7 @@ export class HubStore {
 
           if (rowChanged) {
             workersChanged = true;
-            this.db.prepare(`
+            this.stmt(`
               UPDATE agents SET
                 name = ?, role = ?, platform = ?, summary = ?,
                 tools_json = ?, models_json = ?, capabilities_reported = ?,
@@ -1065,8 +1368,15 @@ export class HubStore {
               now,
               prev.id
             );
-          } else if (!prev.last_seen_at || now - Number(prev.last_seen_at) >= 10_000) {
-            this.db.prepare("UPDATE agents SET last_seen_at = ? WHERE id = ?").run(now, prev.id);
+            this._dirtyAgents.delete(prev.id);
+            this._seenAgentCache.set(prev.id, { isController: false, ts: now });
+          } else {
+            const effectiveAgSeen = this._dirtyAgents.get(prev.id) ?? prev.last_seen_at;
+            if (!effectiveAgSeen || now - Number(effectiveAgSeen) >= 10_000) {
+              this.stmt("UPDATE agents SET last_seen_at = ? WHERE id = ?").run(now, prev.id);
+              this._dirtyAgents.delete(prev.id);
+              this._seenAgentCache.set(prev.id, { isController: false, ts: now });
+            }
           }
         } else {
           workersChanged = true;
@@ -1086,7 +1396,7 @@ export class HubStore {
           const insThinkingLevels = cardFields ? cardFields.thinking_levels : [];
           const insWorkspaces = normalizeWorkspacesList(w.workspaces);
           const insDetectedModel = cardFields ? cardFields.detected_model : "";
-          this.db.prepare(`
+          this.stmt(`
             INSERT INTO agents (
               id, kind, device_id, worker_key, name, role, platform, summary, note,
               skills_json, tools_json, models_json, capabilities_reported, model_catalog_json,
@@ -1125,15 +1435,22 @@ export class HubStore {
             now,
             now
           );
+          this._seenAgentCache.set(agentId, { isController: false, ts: now });
         }
       }
 
       for (const prev of existingRows) {
         if (!keepIds.has(prev.id)) {
           workersChanged = true;
-          this.db.prepare("DELETE FROM schedules WHERE agent_id = ? AND driver = 'edge'").run(prev.id);
-          this.db.prepare("DELETE FROM agents WHERE id = ?").run(prev.id);
+          this.stmt("DELETE FROM schedules WHERE agent_id = ? AND driver = 'edge'").run(prev.id);
+          this.stmt("DELETE FROM agents WHERE id = ?").run(prev.id);
+          this._dirtyAgents.delete(prev.id);
+          this._seenAgentCache.delete(prev.id);
         }
+      }
+
+      if (devMetaChanged || workersChanged) {
+        this._invalidateAuthCache();
       }
 
       // 仅在配置/设备元信息真变化或设备由离线重连时才递增 seq 广播，避免幂等同步打断长轮询。
@@ -1152,7 +1469,7 @@ export class HubStore {
 
   // 直接从 tasks 表聚合每位 Agent 当前活跃（working）的最新任务，替代原 agents.active_task_id 缓存列。
   listActiveTaskIdsByAgent() {
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT to_agent_id, id
       FROM tasks
       WHERE state = 'working'
@@ -1168,7 +1485,7 @@ export class HubStore {
   }
 
   getTask(id) {
-    const row = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(String(id));
+    const row = this.stmt("SELECT * FROM tasks WHERE id = ?").get(String(id));
     return serializeTask(row);
   }
 
@@ -1230,33 +1547,47 @@ export class HubStore {
     const order = filter.order === "asc"
       ? "ORDER BY created_at ASC"
       : "ORDER BY updated_at DESC, created_at DESC";
-    const cols = filter.summaryOnly
-      ? `id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, model, thinking_level, workspace, state, priority, source, schedule_id,
-         CASE WHEN attachments_json IS NOT NULL AND json_valid(attachments_json) AND json_type(attachments_json) = 'array' THEN json_array_length(attachments_json) ELSE 0 END AS input_attachment_count,
-         CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
-         (receipt_json IS NOT NULL) AS has_receipt,
-         CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
-         error_message, retry_count, max_retries, timeout_sec, claimed_by, claimed_at, lease_until,
-         created_at, updated_at, completed_at, resolved_at, changed_seq`
-      : "*";
-    const rows = this.db.prepare(`SELECT ${cols} FROM tasks ${where} ${order} LIMIT ?`).all(...args, limit);
+    const sql = filter.summaryOnly
+      ? `WITH picked AS MATERIALIZED (
+           SELECT id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title,
+                  model, thinking_level, workspace, state, priority, source, schedule_id,
+                  attachments_json, receipt_json, error_message, retry_count, max_retries, timeout_sec,
+                  claimed_by, claimed_at, lease_until, created_at, updated_at, completed_at, resolved_at, changed_seq
+           FROM tasks ${where} ${order} LIMIT ?
+         )
+         SELECT id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title,
+                model, thinking_level, workspace, state, priority, source, schedule_id,
+                CASE WHEN attachments_json IS NOT NULL AND json_valid(attachments_json) AND json_type(attachments_json) = 'array' THEN json_array_length(attachments_json) ELSE 0 END AS input_attachment_count,
+                CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
+                (receipt_json IS NOT NULL) AS has_receipt,
+                CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
+                error_message, retry_count, max_retries, timeout_sec, claimed_by, claimed_at, lease_until,
+                created_at, updated_at, completed_at, resolved_at, changed_seq
+         FROM picked ${order}`
+      : `SELECT * FROM tasks ${where} ${order} LIMIT ?`;
+    const rows = this.stmt(sql).all(...args, limit);
     return rows.map((r) => (filter.summaryOnly ? serializeTaskSummary(r) : serializeTask(r)));
   }
 
   listNonTerminalTaskRefs() {
     // 仅供清理保护集使用，不设 1000 条截断上限，确保全部非终态任务及其线程会话受保护
-    return this.db
-      .prepare("SELECT id, context_id FROM tasks WHERE state IN ('submitted', 'working', 'input-required', 'auth-required')")
-      .all();
+    return this.stmt(
+      "SELECT id, context_id FROM tasks WHERE state IN ('submitted', 'working', 'input-required', 'auth-required')"
+    ).all();
   }
 
   listMessages(taskId) {
-    const rows = this.db.prepare("SELECT * FROM messages WHERE task_id = ? ORDER BY id ASC").all(String(taskId));
+    const rows = this.stmt("SELECT * FROM messages WHERE task_id = ? ORDER BY id ASC").all(String(taskId));
+    return rows.map((r) => serializeMessage(r));
+  }
+
+  listMessagesByContext(contextId) {
+    const rows = this.stmt("SELECT * FROM messages WHERE context_id = ? ORDER BY id ASC").all(String(contextId));
     return rows.map((r) => serializeMessage(r));
   }
 
   appendMessage({ task_id, context_id, from_node, kind, body = "", data = {}, attachments = [], signature = null, created_at = Date.now() }) {
-    const res = this.db.prepare(`
+    const res = this.stmt(`
       INSERT INTO messages (task_id, context_id, from_node, kind, body, data_json, attachments_json, signature, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       RETURNING *
@@ -1279,7 +1610,7 @@ export class HubStore {
   getFileMeta(id, now = Date.now()) {
     const fid = String(id || "").trim();
     if (!FILE_ID_RE.test(fid)) return null;
-    const row = this.db.prepare("SELECT * FROM files WHERE id = ?").get(fid);
+    const row = this.stmt("SELECT * FROM files WHERE id = ?").get(fid);
     if (!row) return null;
     if (Number(row.expires_at) <= now && !this.hasActiveWorkflowForFile(row.id)) return null;
     return {
@@ -1295,16 +1626,69 @@ export class HubStore {
     };
   }
 
+  createFileRecord({
+    id,
+    name,
+    mime,
+    size,
+    sha256,
+    ownerNode = "",
+    taskId = null,
+    contextId = null,
+    createdAt = Date.now(),
+    expiresAt,
+  }) {
+    return this.transaction(() => {
+      this.stmt(`
+        INSERT INTO files (id, name, mime, size, sha256, owner_node, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        String(id),
+        String(name || "file.bin"),
+        String(mime || "application/octet-stream"),
+        sqlInt(size, 0),
+        String(sha256),
+        String(ownerNode || ""),
+        sqlInt(createdAt, Date.now()),
+        sqlInt(expiresAt, Date.now())
+      );
+
+      if (taskId) {
+        const linkedTask = this.getTask(String(taskId));
+        if (linkedTask) {
+          this.linkFileToTask({
+            fileId: id,
+            taskId: linkedTask.id,
+            contextId: contextId || linkedTask.context_id,
+            createdAt,
+          });
+        }
+      }
+
+      return {
+        id: String(id),
+        uri: `hub://files/${id}`,
+        name: String(name || "file.bin"),
+        mime: String(mime || "application/octet-stream"),
+        size: sqlInt(size, 0),
+        sha256: String(sha256),
+        owner_node: String(ownerNode || ""),
+        created_at: sqlInt(createdAt, Date.now()),
+        expires_at: sqlInt(expiresAt, Date.now()),
+      };
+    });
+  }
+
   linkFileToTask({ fileId, taskId, contextId = "", createdAt = Date.now() }) {
     const fid = String(fileId || "").trim();
     const tid = String(taskId || "").trim();
     if (!FILE_ID_RE.test(fid) || !tid) return false;
-    const fileRow = this.db.prepare("SELECT 1 FROM files WHERE id = ?").get(fid);
+    const fileRow = this.stmt("SELECT 1 FROM files WHERE id = ?").get(fid);
     if (!fileRow) return false;
-    const taskRow = this.db.prepare("SELECT context_id FROM tasks WHERE id = ?").get(tid);
+    const taskRow = this.stmt("SELECT context_id FROM tasks WHERE id = ?").get(tid);
     if (!taskRow) return false;
     const cid = String(contextId || taskRow.context_id || "");
-    const res = this.db.prepare(`
+    const res = this.stmt(`
       INSERT OR IGNORE INTO file_links (file_id, task_id, context_id, created_at)
       VALUES (?, ?, ?, ?)
     `).run(fid, tid, cid, sqlInt(createdAt, Date.now()));
@@ -1314,7 +1698,7 @@ export class HubStore {
   listFileLinkedTasks(fileId) {
     const fid = String(fileId || "").trim();
     if (!FILE_ID_RE.test(fid)) return [];
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT t.* FROM file_links fl
       JOIN tasks t ON t.id = fl.task_id
       WHERE fl.file_id = ?
@@ -1323,11 +1707,20 @@ export class HubStore {
     return rows.map((r) => serializeTask(r));
   }
 
+  listFileLinkedContexts(fileId) {
+    const fid = String(fileId || "").trim();
+    if (!FILE_ID_RE.test(fid)) return [];
+    return this.stmt("SELECT DISTINCT context_id FROM file_links WHERE file_id = ?")
+      .all(fid)
+      .map((r) => String(r.context_id || ""))
+      .filter(Boolean);
+  }
+
   // 检查附件是否仍被未终局（running / waiting_confirm / paused_error）的协作流程关联，用于在确认长期停留时豁免过期清理。
   hasActiveWorkflowForFile(fileId) {
     const fid = String(fileId || "").trim();
     if (!FILE_ID_RE.test(fid)) return false;
-    const row = this.db.prepare(`
+    const row = this.stmt(`
       SELECT 1 FROM workflow_runs w
       JOIN tasks t ON t.run_id = w.id
       JOIN file_links fl ON fl.task_id = t.id
@@ -1391,7 +1784,7 @@ export class HubStore {
 
   getIdempotency(scope, tokenKey) {
     if (!tokenKey) return null;
-    const row = this.db.prepare("SELECT result_json FROM idempotency WHERE scope = ? AND token_key = ?")
+    const row = this.stmt("SELECT result_json FROM idempotency WHERE scope = ? AND token_key = ?")
       .get(String(scope), String(tokenKey));
     return row ? parseJson(row.result_json, null) : null;
   }
@@ -1399,7 +1792,7 @@ export class HubStore {
   saveIdempotency(scope, tokenKey, result, now = Date.now()) {
     if (!tokenKey) return;
     // 更新映射时同步刷新 created_at，避免长期活跃的 feishu_card 等按首次创建时间被 7 天清理误删。
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO idempotency (scope, token_key, result_json, created_at)
       VALUES (?, ?, ?, ?)
       ON CONFLICT(scope, token_key) DO UPDATE SET
@@ -1409,12 +1802,12 @@ export class HubStore {
   }
 
   getWatermark(actorId) {
-    const row = this.db.prepare("SELECT last_seq FROM watermarks WHERE actor_id = ?").get(String(actorId));
+    const row = this.stmt("SELECT last_seq FROM watermarks WHERE actor_id = ?").get(String(actorId));
     return row ? Number(row.last_seq) : 0;
   }
 
   setWatermark(actorId, seq) {
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO watermarks (actor_id, last_seq, updated_at)
       VALUES (?, ?, ?)
       ON CONFLICT(actor_id) DO UPDATE SET last_seq = MAX(watermarks.last_seq, excluded.last_seq), updated_at = excluded.updated_at
@@ -1428,7 +1821,7 @@ export class HubStore {
       const id = String(input.id).trim();
       const agentId = String(input.agent_id).trim();
       const now = sqlInt(input.now, Date.now());
-      const existing = this.db.prepare("SELECT * FROM schedules WHERE agent_id = ? AND id = ?").get(agentId, id);
+      const existing = this.stmt("SELECT * FROM schedules WHERE agent_id = ? AND id = ?").get(agentId, id);
 
       const pickNullableInt = (val, prev) =>
         val === undefined ? (prev ?? null) : val === null ? null : sqlInt(val, null);
@@ -1503,7 +1896,7 @@ export class HubStore {
       }
 
       const createdAt = existing?.created_at ?? now;
-      this.db.prepare(`
+      this.stmt(`
         INSERT INTO schedules (
           id, agent_id, name, driver, cron_expr, interval_min, timezone, grace_sec,
           summary, task_template_json, context_mode, pinned_context_id,
@@ -1582,49 +1975,53 @@ export class HubStore {
   }
 
   getSchedule(agentId, id) {
-    const row = this.db.prepare("SELECT * FROM schedules WHERE agent_id = ? AND id = ?").get(String(agentId), String(id));
+    const row = this.stmt("SELECT * FROM schedules WHERE agent_id = ? AND id = ?").get(String(agentId), String(id));
     return serializeSchedule(row);
   }
 
   listSchedules(agentId = null) {
     const rows = agentId
-      ? this.db.prepare("SELECT * FROM schedules WHERE agent_id = ? ORDER BY id ASC").all(String(agentId))
-      : this.db.prepare("SELECT * FROM schedules ORDER BY agent_id ASC, id ASC").all();
+      ? this.stmt("SELECT * FROM schedules WHERE agent_id = ? ORDER BY id ASC").all(String(agentId))
+      : this.stmt("SELECT * FROM schedules ORDER BY agent_id ASC, id ASC").all();
     return rows.map((r) => serializeSchedule(r));
   }
 
   listMutedScheduleIds(agentId) {
     // 仅返回该 Agent 自身的外部自管（driver='edge'）静默条目，避免混入 Hub 定时 ID 干扰外部 Bot 判断。
-    const rows = this.db
-      .prepare("SELECT id FROM schedules WHERE agent_id = ? AND driver = 'edge' AND enabled = 0 ORDER BY id ASC")
-      .all(String(agentId));
+    const rows = this.stmt(
+      "SELECT id FROM schedules WHERE agent_id = ? AND driver = 'edge' AND enabled = 0 ORDER BY id ASC"
+    ).all(String(agentId));
     return rows.map((r) => String(r.id));
   }
 
   listRecentScheduleTasks(agentId = null, perScheduleLimit = 15) {
     const safeLimit = Math.min(Math.max(sqlInt(perScheduleLimit, 15), 1), 100);
-    const taskCols = `id, context_id, from_node, to_agent_id, source, schedule_id, state, title,
-      CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
-      CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN substr(json_extract(receipt_json, '$.text'), 1, 300) ELSE NULL END AS receipt_text_head,
-      error_message, created_at, completed_at, resolved_at`;
     const where = agentId
       ? "WHERE schedule_id IS NOT NULL AND to_agent_id = ?"
       : "WHERE schedule_id IS NOT NULL";
+    // 窗口过滤仅走索引列筛选出 id，仅对命中窗口的少量行回表提取 receipt_json 摘要，避免历史全表 JSON 解析。
     const sql = `
-      SELECT id, context_id, from_node, to_agent_id, source, schedule_id, state, title,
-             receipt_summary, receipt_text_head, error_message, created_at, completed_at, resolved_at
-      FROM (
-        SELECT ${taskCols},
-               ROW_NUMBER() OVER (PARTITION BY to_agent_id, schedule_id ORDER BY created_at DESC) AS rn
-        FROM tasks
-        ${where}
+      WITH filtered AS MATERIALIZED (
+        SELECT id
+        FROM (
+          SELECT id,
+                 ROW_NUMBER() OVER (PARTITION BY to_agent_id, schedule_id ORDER BY created_at DESC) AS rn
+          FROM tasks
+          ${where}
+        )
+        WHERE rn <= ?
       )
-      WHERE rn <= ?
-      ORDER BY created_at DESC
+      SELECT t.id, t.context_id, t.from_node, t.to_agent_id, t.source, t.schedule_id, t.state, t.title,
+             CASE WHEN t.receipt_json IS NOT NULL AND json_valid(t.receipt_json) THEN json_extract(t.receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
+             CASE WHEN t.receipt_json IS NOT NULL AND json_valid(t.receipt_json) THEN substr(json_extract(t.receipt_json, '$.text'), 1, 300) ELSE NULL END AS receipt_text_head,
+             t.error_message, t.created_at, t.completed_at, t.resolved_at
+      FROM filtered f
+      JOIN tasks t ON t.id = f.id
+      ORDER BY t.created_at DESC
     `;
     return agentId
-      ? this.db.prepare(sql).all(String(agentId), safeLimit)
-      : this.db.prepare(sql).all(safeLimit);
+      ? this.stmt(sql).all(String(agentId), safeLimit)
+      : this.stmt(sql).all(safeLimit);
   }
 
   // 按 schedule_id 聚合查回全部参与 Agent 的子任务（含 run_id 与 step_index），防止多目标 Hub 定时漏掉同伴状态
@@ -1633,30 +2030,32 @@ export class HubStore {
     if (!ids.length) return [];
     const safeLimit = Math.min(Math.max(sqlInt(perScheduleLimit, 45), 1), 200);
     const placeholders = ids.map(() => "?").join(",");
-    const taskCols = `id, context_id, run_id, step_index, parent_task_id, from_node, to_agent_id, source, schedule_id, state, title,
-      json_extract(params_json, '$.coordinator') AS coordinator_json,
-      json_extract(params_json, '$._coord_subtask') AS coord_subtask_json,
-      CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
-      CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN substr(json_extract(receipt_json, '$.text'), 1, 300) ELSE NULL END AS receipt_text_head,
-      error_message, created_at, completed_at, resolved_at`;
     const sql = `
-      SELECT id, context_id, run_id, step_index, parent_task_id, from_node, to_agent_id, source, schedule_id, state, title,
-             coordinator_json, coord_subtask_json,
-             receipt_summary, receipt_text_head, error_message, created_at, completed_at, resolved_at
-      FROM (
-        SELECT ${taskCols},
-               ROW_NUMBER() OVER (PARTITION BY schedule_id ORDER BY created_at DESC, id DESC) AS rn
-        FROM tasks
-        WHERE schedule_id IN (${placeholders})
+      WITH filtered AS MATERIALIZED (
+        SELECT id
+        FROM (
+          SELECT id,
+                 ROW_NUMBER() OVER (PARTITION BY schedule_id ORDER BY created_at DESC, id DESC) AS rn
+          FROM tasks
+          WHERE schedule_id IN (${placeholders})
+        )
+        WHERE rn <= ?
       )
-      WHERE rn <= ?
-      ORDER BY created_at DESC, id DESC
+      SELECT t.id, t.context_id, t.run_id, t.step_index, t.parent_task_id, t.from_node, t.to_agent_id, t.source, t.schedule_id, t.state, t.title,
+             json_extract(t.params_json, '$.coordinator') AS coordinator_json,
+             json_extract(t.params_json, '$._coord_subtask') AS coord_subtask_json,
+             CASE WHEN t.receipt_json IS NOT NULL AND json_valid(t.receipt_json) THEN json_extract(t.receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
+             CASE WHEN t.receipt_json IS NOT NULL AND json_valid(t.receipt_json) THEN substr(json_extract(t.receipt_json, '$.text'), 1, 300) ELSE NULL END AS receipt_text_head,
+             t.error_message, t.created_at, t.completed_at, t.resolved_at
+      FROM filtered f
+      JOIN tasks t ON t.id = f.id
+      ORDER BY t.created_at DESC, t.id DESC
     `;
-    return this.db.prepare(sql).all(...ids, safeLimit);
+    return this.stmt(sql).all(...ids, safeLimit);
   }
 
   hasActiveScheduleSiblingTask(scheduleId, contextId) {
-    const row = this.db.prepare(`
+    const row = this.stmt(`
       SELECT id, state FROM tasks
       WHERE schedule_id = ? AND context_id = ? AND source IN ('hub_cron', 'workflow')
         AND state IN ('submitted', 'working', 'input-required', 'auth-required')
@@ -1669,13 +2068,13 @@ export class HubStore {
     const sid = String(scheduleId || "").trim();
     if (!sid) return null;
     if (contextId) {
-      return this.db.prepare(`
+      return this.stmt(`
         SELECT id, status, context_id FROM workflow_runs
         WHERE schedule_id = ? AND context_id = ? AND status IN ('running', 'waiting_confirm')
         LIMIT 1
       `).get(sid, String(contextId)) || null;
     }
-    return this.db.prepare(`
+    return this.stmt(`
       SELECT id, status, context_id FROM workflow_runs
       WHERE schedule_id = ? AND status IN ('running', 'waiting_confirm')
       LIMIT 1
@@ -1707,13 +2106,13 @@ export class HubStore {
          ORDER BY created_at DESC, rowid DESC
          LIMIT 1`;
     const row = contextId
-      ? this.db.prepare(sql).get(sid, String(contextId))
-      : this.db.prepare(sql).get(sid);
+      ? this.stmt(sql).get(sid, String(contextId))
+      : this.stmt(sql).get(sid);
     return row ? { id: row.id, status: row.status, context_id: row.context_id } : null;
   }
 
   hasFailedScheduleSiblingTask(scheduleId, contextId) {
-    const row = this.db.prepare(`
+    const row = this.stmt(`
       SELECT id, state FROM tasks
       WHERE schedule_id = ? AND context_id = ?
         AND state IN ('failed', 'rejected', 'canceled')
@@ -1734,13 +2133,13 @@ export class HubStore {
 
     if (targetAid === "__hub__") {
       // 优先命中 __hub__ 虚拟归属；若仅存在存量按具体 agent_id 归属的 Hub 定时行也能精准回写。
-      const hubRows = this.db
-        .prepare("SELECT agent_id FROM schedules WHERE id = ? AND driver = 'hub' ORDER BY CASE WHEN agent_id = '__hub__' THEN 0 ELSE 1 END, updated_at DESC")
-        .all(sid);
+      const hubRows = this.stmt(
+        "SELECT agent_id FROM schedules WHERE id = ? AND driver = 'hub' ORDER BY CASE WHEN agent_id = '__hub__' THEN 0 ELSE 1 END, updated_at DESC"
+      ).all(sid);
       if (hubRows.length === 1 || hubRows[0]?.agent_id === "__hub__") {
         ownerAgentId = hubRows[0].agent_id;
       } else if (hubRows.length > 1 && contextId) {
-        const siblingRow = this.db.prepare(`
+        const siblingRow = this.stmt(`
           SELECT s.agent_id
           FROM schedules s
           JOIN tasks t ON t.id = s.last_task_id
@@ -1754,22 +2153,20 @@ export class HubStore {
     }
 
     if (!ownerAgentId) {
-      const directRow = this.db
-        .prepare("SELECT agent_id FROM schedules WHERE agent_id = ? AND id = ?")
-        .get(targetAid, sid);
+      const directRow = this.stmt("SELECT agent_id FROM schedules WHERE agent_id = ? AND id = ?").get(targetAid, sid);
       if (directRow) {
         ownerAgentId = directRow.agent_id;
       } else {
-        const virtualHubRow = this.db
-          .prepare("SELECT agent_id FROM schedules WHERE agent_id = '__hub__' AND id = ? AND driver = 'hub'")
-          .get(sid);
+        const virtualHubRow = this.stmt(
+          "SELECT agent_id FROM schedules WHERE agent_id = '__hub__' AND id = ? AND driver = 'hub'"
+        ).get(sid);
         if (virtualHubRow) {
           ownerAgentId = virtualHubRow.agent_id;
         }
       }
     }
     if (!ownerAgentId && contextId) {
-      const siblingRow = this.db.prepare(`
+      const siblingRow = this.stmt(`
         SELECT s.agent_id
         FROM schedules s
         JOIN tasks t ON t.id = s.last_task_id
@@ -1780,9 +2177,7 @@ export class HubStore {
     }
 
     if (!ownerAgentId) {
-      const hubRows = this.db
-        .prepare("SELECT agent_id, task_template_json FROM schedules WHERE id = ? AND driver = 'hub'")
-        .all(sid);
+      const hubRows = this.stmt("SELECT agent_id, task_template_json FROM schedules WHERE id = ? AND driver = 'hub'").all(sid);
       const matches = hubRows.filter((r) => {
         const tpl = parseJson(r.task_template_json, {});
         const list = [];
@@ -1836,14 +2231,12 @@ export class HubStore {
     if (!sets.length) return;
     sets.push("updated_at = ?");
     vals.push(sqlInt(now), String(ownerAgentId), sid);
-    this.db
-      .prepare(`UPDATE schedules SET ${sets.join(", ")} WHERE agent_id = ? AND id = ?`)
-      .run(...vals);
+    this.stmt(`UPDATE schedules SET ${sets.join(", ")} WHERE agent_id = ? AND id = ?`).run(...vals);
   }
 
   deleteSchedule(agentId, id) {
     return this.transaction(() => {
-      const res = this.db.prepare("DELETE FROM schedules WHERE agent_id = ? AND id = ?").run(String(agentId), String(id));
+      const res = this.stmt("DELETE FROM schedules WHERE agent_id = ? AND id = ?").run(String(agentId), String(id));
       if (res.changes > 0) {
         const seq = this.nextSeq();
         this.emitChange({ type: "schedule.deleted", seq, agentId: String(agentId), scheduleId: String(id) });
@@ -1856,12 +2249,12 @@ export class HubStore {
   // ---- Playbooks（场景协作模板） ----
 
   listPlaybooks() {
-    const rows = this.db.prepare("SELECT * FROM playbooks ORDER BY builtin DESC, created_at ASC, id ASC").all();
+    const rows = this.stmt("SELECT * FROM playbooks ORDER BY builtin DESC, created_at ASC, id ASC").all();
     return rows.map((r) => serializePlaybook(r));
   }
 
   getPlaybook(id) {
-    const row = this.db.prepare("SELECT * FROM playbooks WHERE id = ?").get(String(id));
+    const row = this.stmt("SELECT * FROM playbooks WHERE id = ?").get(String(id));
     return serializePlaybook(row);
   }
 
@@ -1869,7 +2262,7 @@ export class HubStore {
     return this.transaction(() => {
       const id = String(input.id).trim();
       const now = sqlInt(input.now, Date.now());
-      const existing = this.db.prepare("SELECT * FROM playbooks WHERE id = ?").get(id);
+      const existing = this.stmt("SELECT * FROM playbooks WHERE id = ?").get(id);
       const nextName = sqlStr(input.name !== undefined ? input.name : (existing?.name || id)) || id;
       const nextIcon = sqlStr(input.icon !== undefined ? input.icon : (existing?.icon || "")) || "";
       const nextCategory = sqlStr(input.category !== undefined ? input.category : (existing?.category || "general")) || "general";
@@ -1878,7 +2271,7 @@ export class HubStore {
       const nextSteps = Array.isArray(input.steps) ? input.steps : parseJson(existing?.steps_json, []);
       const createdAt = existing?.created_at ?? now;
 
-      this.db.prepare(`
+      this.stmt(`
         INSERT INTO playbooks (id, name, icon, category, description, builtin, steps_json, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
@@ -1910,7 +2303,7 @@ export class HubStore {
 
   deletePlaybook(id) {
     return this.transaction(() => {
-      const existing = this.db.prepare("SELECT builtin FROM playbooks WHERE id = ?").get(String(id));
+      const existing = this.stmt("SELECT builtin FROM playbooks WHERE id = ?").get(String(id));
       if (!existing) return false;
       if (existing.builtin) {
         const err = new Error("内置场景模板不可删除，如需恢复默认请点击恢复默认");
@@ -1918,7 +2311,7 @@ export class HubStore {
         err.code = "builtin_protected";
         throw err;
       }
-      const res = this.db.prepare("DELETE FROM playbooks WHERE id = ?").run(String(id));
+      const res = this.stmt("DELETE FROM playbooks WHERE id = ?").run(String(id));
       if (res.changes > 0) {
         const seq = this.nextSeq();
         this.emitChange({ type: "playbook.deleted", seq, playbookId: String(id) });
@@ -1934,7 +2327,7 @@ export class HubStore {
     return this.transaction(() => {
       const now = sqlInt(input.now, Date.now());
       const id = String(input.id || randomId("wf")).trim();
-      this.db.prepare(`
+      this.stmt(`
         INSERT INTO workflow_runs (
           id, context_id, schedule_id, playbook_id, playbook_name, from_node, title, goal_text,
           attachments_json, status, current_step_index, steps_json, step_states_json,
@@ -1965,12 +2358,12 @@ export class HubStore {
   }
 
   getWorkflowRun(id) {
-    const row = this.db.prepare("SELECT * FROM workflow_runs WHERE id = ?").get(String(id));
+    const row = this.stmt("SELECT * FROM workflow_runs WHERE id = ?").get(String(id));
     return serializeWorkflowRun(row);
   }
 
   getLatestWorkflowRunByContext(contextId) {
-    const row = this.db.prepare(`
+    const row = this.stmt(`
       SELECT * FROM workflow_runs
       WHERE context_id = ?
       ORDER BY CASE WHEN status IN ('running', 'waiting_confirm', 'paused_error') THEN 0 ELSE 1 END ASC,
@@ -1985,7 +2378,7 @@ export class HubStore {
     const ids = [...new Set((Array.isArray(contextIds) ? contextIds : []).map((x) => String(x || "").trim()).filter(Boolean))];
     if (!ids.length) return [];
     const placeholders = ids.map(() => "?").join(",");
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT id, context_id, schedule_id, playbook_id, playbook_name, status, current_step_index, steps_json, created_at, updated_at
       FROM workflow_runs
       WHERE context_id IN (${placeholders})
@@ -2018,7 +2411,7 @@ export class HubStore {
       if (!ids.length) return [];
       const safePer = Math.min(Math.max(sqlInt(perScheduleLimit, 15), 1), 100);
       const placeholders = ids.map(() => "?").join(",");
-      const rows = this.db.prepare(`
+      const rows = this.stmt(`
         SELECT * FROM (
           SELECT *, ROW_NUMBER() OVER (PARTITION BY schedule_id ORDER BY created_at DESC, rowid DESC) AS rn
           FROM workflow_runs
@@ -2030,7 +2423,7 @@ export class HubStore {
       return rows.map((r) => serializeWorkflowRun(r));
     }
     const safeLimit = Math.min(Math.max(sqlInt(limitOrScheduleIds, 60), 1), 500);
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT * FROM workflow_runs
       WHERE schedule_id IS NOT NULL
       ORDER BY created_at DESC, id DESC
@@ -2040,7 +2433,7 @@ export class HubStore {
   }
 
   listWorkflowRunsByContext(contextId) {
-    const rows = this.db.prepare(
+    const rows = this.stmt(
       "SELECT * FROM workflow_runs WHERE context_id = ? ORDER BY created_at ASC"
     ).all(String(contextId));
     return rows.map((r) => serializeWorkflowRun(r));
@@ -2071,7 +2464,7 @@ export class HubStore {
     }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.min(Math.max(Number(filter.limit || 100), 1), 500);
-    const rows = this.db.prepare(
+    const rows = this.stmt(
       `SELECT * FROM workflow_runs ${where} ORDER BY updated_at DESC, created_at DESC LIMIT ?`
     ).all(...args, limit);
     return rows.map((r) => serializeWorkflowRun(r));
@@ -2079,7 +2472,7 @@ export class HubStore {
 
   updateWorkflowRun(id, patch) {
     return this.transaction(() => {
-      const existing = this.db.prepare("SELECT * FROM workflow_runs WHERE id = ?").get(String(id));
+      const existing = this.stmt("SELECT * FROM workflow_runs WHERE id = ?").get(String(id));
       if (!existing) return null;
       const now = sqlInt(patch.now, Date.now());
       const nextStatus = patch.status !== undefined ? String(patch.status) : existing.status;
@@ -2094,7 +2487,7 @@ export class HubStore {
         ? (patch.completed_at === null ? null : sqlInt(patch.completed_at))
         : existing.completed_at;
 
-      this.db.prepare(`
+      this.stmt(`
         UPDATE workflow_runs SET
           status = ?, current_step_index = ?, steps_json = ?, step_states_json = ?,
           final_summary = ?, error_message = ?, updated_at = ?, completed_at = ?
@@ -2115,7 +2508,7 @@ export class HubStore {
   }
 
   deleteWorkflowRunsByContext(contextId) {
-    const res = this.db.prepare("DELETE FROM workflow_runs WHERE context_id = ?").run(String(contextId));
+    const res = this.stmt("DELETE FROM workflow_runs WHERE context_id = ?").run(String(contextId));
     return Number(res.changes || 0);
   }
 
@@ -2132,7 +2525,7 @@ export class HubStore {
     return this.transaction(() => {
       const id = String(clientId || "").trim() || randomId("oac");
       const ts = sqlInt(now, Date.now());
-      this.db.prepare(`
+      this.stmt(`
         INSERT INTO oauth_clients (
           client_id, client_name, redirect_uris_json, grant_types_json,
           token_endpoint_auth_method, created_at, last_used_at
@@ -2151,29 +2544,45 @@ export class HubStore {
 
   getOAuthClient(clientId) {
     if (!clientId) return null;
-    const row = this.db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?").get(String(clientId));
-    return serializeOAuthClient(row);
+    const row = this.stmt("SELECT * FROM oauth_clients WHERE client_id = ?").get(String(clientId));
+    return this._overlayOAuthClientSeen(serializeOAuthClient(row));
   }
 
   countOAuthClients() {
-    const row = this.db.prepare("SELECT COUNT(*) AS cnt FROM oauth_clients").get();
+    const row = this.stmt("SELECT COUNT(*) AS cnt FROM oauth_clients").get();
     return Number(row?.cnt || 0);
   }
 
   touchOAuthClientUsed(clientId, ts = Date.now(), minIntervalMs = 60_000) {
     const id = String(clientId || "").trim();
     if (!id) return;
-    const row = this.db.prepare("SELECT last_used_at FROM oauth_clients WHERE client_id = ?").get(id);
-    if (!row) return;
-    if (row.last_used_at && ts - Number(row.last_used_at) < minIntervalMs) return;
-    this.db.prepare("UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?").run(sqlInt(ts), id);
+    const nextTs = sqlInt(ts, Date.now());
+    if (Number(minIntervalMs) <= 0) {
+      const res = this.stmt("UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?").run(nextTs, id);
+      this._dirtyOAuthClients.delete(id);
+      if (res.changes > 0) this._seenClientCache.set(id, nextTs);
+      return;
+    }
+    let prev = this._dirtyOAuthClients.get(id) ?? this._seenClientCache.get(id);
+    if (prev === undefined) {
+      const row = this.stmt("SELECT last_used_at FROM oauth_clients WHERE client_id = ?").get(id);
+      if (!row) return;
+      prev = row.last_used_at ?? 0;
+      this._seenClientCache.set(id, prev);
+    }
+    if (prev && nextTs - Number(prev) < minIntervalMs) return;
+    this._dirtyOAuthClients.set(id, nextTs);
+    this._seenClientCache.set(id, nextTs);
   }
 
   pruneUnusedOAuthClients(maxAgeMs = 24 * 3600 * 1000, now = Date.now()) {
+    if (this._dirtyOAuthClients.size > 0) {
+      this.flushPresence();
+    }
     const ts = sqlInt(now, Date.now());
     const cutoff = ts - Math.max(Number(maxAgeMs || 0), 1000);
     // 仅当客户端不再关联任何未撤销且未过期的活跃授权时才回收，防止历史撤销记录永久占用 200 名额。
-    const res = this.db.prepare(`
+    const res = this.stmt(`
       DELETE FROM oauth_clients
       WHERE COALESCE(last_used_at, created_at) < ?
         AND NOT EXISTS (
@@ -2241,7 +2650,7 @@ export class HubStore {
       }
       const ts = sqlInt(now, Date.now());
       const grantId = String(id || "").trim() || randomId("oag");
-      this.db.prepare(`
+      this.stmt(`
         INSERT INTO oauth_grants (
           id, client_id, client_name, actor_id, scope,
           access_token_hash, access_token_expires_at,
@@ -2263,15 +2672,19 @@ export class HubStore {
         ts,
         ts
       );
-      this.db.prepare("UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?").run(ts, cid);
+      this.stmt("UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?").run(ts, cid);
+      this._dirtyOAuthClients.delete(cid);
+      this._seenClientCache.set(cid, ts);
+      this._seenGrantCache.set(grantId, ts);
+      this._invalidateAuthCache();
       return this.getOAuthGrant(grantId);
     });
   }
 
   getOAuthGrant(grantId) {
     if (!grantId) return null;
-    const row = this.db.prepare("SELECT * FROM oauth_grants WHERE id = ?").get(String(grantId));
-    return serializeOAuthGrant(row);
+    const row = this.stmt("SELECT * FROM oauth_grants WHERE id = ?").get(String(grantId));
+    return this._overlayOAuthGrantSeen(serializeOAuthGrant(row));
   }
 
   listOAuthGrants({ actorKind = "", actorId = "", includeRevoked = false } = {}) {
@@ -2290,32 +2703,32 @@ export class HubStore {
       clauses.push("g.revoked_at IS NULL");
     }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    const rows = this.db.prepare(`
+    const rows = this.stmt(`
       SELECT g.*
       FROM oauth_grants g
       LEFT JOIN agents a ON a.id = g.actor_id
       ${where}
       ORDER BY g.created_at DESC
     `).all(...args);
-    return rows.map((row) => serializeOAuthGrant(row));
+    return rows.map((row) => this._overlayOAuthGrantSeen(serializeOAuthGrant(row)));
   }
 
   findOAuthGrantByAccessTokenHash(digest) {
     if (!digest) return null;
-    const row = this.db.prepare("SELECT * FROM oauth_grants WHERE access_token_hash = ? LIMIT 1").get(String(digest));
-    return this._formatOAuthGrantInternal(row);
+    const row = this.stmt("SELECT * FROM oauth_grants WHERE access_token_hash = ? LIMIT 1").get(String(digest));
+    return this._overlayOAuthGrantSeen(this._formatOAuthGrantInternal(row));
   }
 
   findOAuthGrantByRefreshTokenHash(digest) {
     if (!digest) return null;
-    const row = this.db.prepare("SELECT * FROM oauth_grants WHERE refresh_token_hash = ? LIMIT 1").get(String(digest));
-    return this._formatOAuthGrantInternal(row);
+    const row = this.stmt("SELECT * FROM oauth_grants WHERE refresh_token_hash = ? LIMIT 1").get(String(digest));
+    return this._overlayOAuthGrantSeen(this._formatOAuthGrantInternal(row));
   }
 
   findOAuthGrantByPrevRefreshTokenHash(digest) {
     if (!digest) return null;
-    const row = this.db.prepare("SELECT * FROM oauth_grants WHERE prev_refresh_token_hash = ? LIMIT 1").get(String(digest));
-    return this._formatOAuthGrantInternal(row);
+    const row = this.stmt("SELECT * FROM oauth_grants WHERE prev_refresh_token_hash = ? LIMIT 1").get(String(digest));
+    return this._overlayOAuthGrantSeen(this._formatOAuthGrantInternal(row));
   }
 
   rotateOAuthGrantTokens(
@@ -2332,7 +2745,7 @@ export class HubStore {
     } = {}
   ) {
     return this.transaction(() => {
-      const existing = this.db.prepare("SELECT * FROM oauth_grants WHERE id = ?").get(String(grantId));
+      const existing = this.stmt("SELECT * FROM oauth_grants WHERE id = ?").get(String(grantId));
       if (!existing || existing.revoked_at !== null) return null;
       const ts = sqlInt(now, Date.now());
       const hasExpected = expectedRefreshTokenHash !== undefined && expectedRefreshTokenHash !== null;
@@ -2374,9 +2787,14 @@ export class HubStore {
         existing.id,
       ];
       if (hasExpected) params.push(sqlStr(expectedRefreshTokenHash));
-      const res = this.db.prepare(sql).run(...params);
+      const res = this.stmt(sql).run(...params);
       if (Number(res?.changes || 0) !== 1) return null;
-      this.db.prepare("UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?").run(ts, existing.client_id);
+      this.stmt("UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?").run(ts, existing.client_id);
+      this._dirtyOAuthGrants.delete(existing.id);
+      this._dirtyOAuthClients.delete(existing.client_id);
+      this._seenGrantCache.set(existing.id, ts);
+      this._seenClientCache.set(existing.client_id, ts);
+      this._invalidateAuthCache();
       return this.getOAuthGrant(existing.id);
     });
   }
@@ -2384,18 +2802,31 @@ export class HubStore {
   touchOAuthGrantUsed(grantId, ts = Date.now(), minIntervalMs = 60_000) {
     const id = String(grantId || "").trim();
     if (!id) return;
-    const row = this.db.prepare("SELECT last_used_at FROM oauth_grants WHERE id = ?").get(id);
-    if (!row) return;
-    if (row.last_used_at && ts - Number(row.last_used_at) < minIntervalMs) return;
-    this.db.prepare("UPDATE oauth_grants SET last_used_at = ? WHERE id = ?").run(sqlInt(ts), id);
+    const nextTs = sqlInt(ts, Date.now());
+    if (Number(minIntervalMs) <= 0) {
+      const res = this.stmt("UPDATE oauth_grants SET last_used_at = ? WHERE id = ?").run(nextTs, id);
+      this._dirtyOAuthGrants.delete(id);
+      if (res.changes > 0) this._seenGrantCache.set(id, nextTs);
+      return;
+    }
+    let prev = this._dirtyOAuthGrants.get(id) ?? this._seenGrantCache.get(id);
+    if (prev === undefined) {
+      const row = this.stmt("SELECT last_used_at FROM oauth_grants WHERE id = ?").get(id);
+      if (!row) return;
+      prev = row.last_used_at ?? 0;
+      this._seenGrantCache.set(id, prev);
+    }
+    if (prev && nextTs - Number(prev) < minIntervalMs) return;
+    this._dirtyOAuthGrants.set(id, nextTs);
+    this._seenGrantCache.set(id, nextTs);
   }
 
   revokeOAuthGrant(grantId, now = Date.now()) {
     return this.transaction(() => {
-      const existing = this.db.prepare("SELECT * FROM oauth_grants WHERE id = ?").get(String(grantId));
+      const existing = this.stmt("SELECT * FROM oauth_grants WHERE id = ?").get(String(grantId));
       if (!existing) return null;
       const ts = sqlInt(now, Date.now());
-      this.db.prepare(`
+      this.stmt(`
         UPDATE oauth_grants SET
           revoked_at = COALESCE(revoked_at, ?),
           updated_at = ?,
@@ -2405,6 +2836,9 @@ export class HubStore {
           prev_grace_until = NULL
         WHERE id = ?
       `).run(ts, ts, existing.id);
+      this._dirtyOAuthGrants.delete(existing.id);
+      this._seenGrantCache.delete(existing.id);
+      this._invalidateAuthCache();
       return this.getOAuthGrant(existing.id);
     });
   }
@@ -2414,7 +2848,7 @@ export class HubStore {
     const actorId = hasLegacyKind ? maybeActorIdOrNow : actorIdOrKind;
     const rawNow = hasLegacyKind ? maybeNow : maybeActorIdOrNow;
     const ts = sqlInt(rawNow ?? Date.now(), Date.now());
-    const res = this.db.prepare(`
+    const res = this.stmt(`
       UPDATE oauth_grants SET
         revoked_at = COALESCE(revoked_at, ?),
         updated_at = ?,
@@ -2424,6 +2858,9 @@ export class HubStore {
         prev_grace_until = NULL
       WHERE actor_id = ? AND revoked_at IS NULL
     `).run(ts, ts, String(actorId));
+    if (Number(res.changes || 0) > 0) {
+      this._invalidateAuthCache();
+    }
     return Number(res.changes || 0);
   }
 }

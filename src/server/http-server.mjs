@@ -50,6 +50,17 @@ import {
   createLoopbackLoginIssuer,
 } from "./loopback-login.mjs";
 
+function isOAuthPath(pathname) {
+  return (
+    pathname === "/.well-known/oauth-protected-resource" ||
+    pathname === "/.well-known/oauth-protected-resource/api/v1/mcp" ||
+    pathname === "/.well-known/oauth-authorization-server" ||
+    pathname === "/.well-known/oauth-authorization-server/api/v1/mcp" ||
+    pathname.startsWith("/.well-known/oauth-") ||
+    pathname.startsWith("/oauth/")
+  );
+}
+
 function isJsonRpcProtocolError(rpcRes) {
   if (!rpcRes || typeof rpcRes !== "object" || Array.isArray(rpcRes)) return false;
   const code = rpcRes.error?.code;
@@ -122,13 +133,17 @@ export function startHubHttpServer({
     getOwnerToken,
     notifier,
   };
-  const enrichStateSnapshot = (now) => enrichStateSnapshotView(viewDeps, now);
+  const enrichStateSnapshot = (now, resolvedOwnerToken) =>
+    enrichStateSnapshotView(
+      resolvedOwnerToken !== undefined ? { ...viewDeps, getOwnerToken: () => resolvedOwnerToken } : viewDeps,
+      now
+    );
   const formatAgentsPublicList = (actor, optsOrNow) => formatAgentsPublicListView(viewDeps, actor, optsOrNow);
 
-  async function handleApi(req, res, url) {
+  async function handleApi(req, res, url, preResolvedOwnerToken = undefined) {
     const method = req.method || "GET";
     const pathname = url.pathname;
-    const curOwnerToken = getOwnerToken();
+    const curOwnerToken = preResolvedOwnerToken !== undefined ? preResolvedOwnerToken : getOwnerToken();
 
     const ctxBase = {
       req,
@@ -148,10 +163,10 @@ export function startHubHttpServer({
       feishuApproval,
       configDir,
       hubDeviceId,
-      getOwnerToken,
+      getOwnerToken: () => curOwnerToken,
       getHubUrl,
       curOwnerToken,
-      enrichStateSnapshot,
+      enrichStateSnapshot: (now) => enrichStateSnapshot(now, curOwnerToken),
       formatAgentsPublicList,
       controllerPresence: presence,
       oauthService: oaService,
@@ -362,8 +377,8 @@ export function startHubHttpServer({
       // 本机一次性登录码（?login=）：核验后种入 HttpOnly 会话 Cookie，302 到干净的 /。
       if ((req.method || "GET") === "GET" && pathname === "/") {
         const loginCode = url.searchParams.get(LOOPBACK_LOGIN_QUERY);
-        const curOwnerToken = getOwnerToken();
         if (loginCode) {
+          const curOwnerToken = getOwnerToken();
           if (curOwnerToken) {
             const consumed = loopbackLogin.consume(loginCode, req);
             if (consumed.ok) {
@@ -386,7 +401,7 @@ export function startHubHttpServer({
           res.end();
           return;
         }
-        return serveStaticFile(res, WEB_ROOT, "index.html");
+        return serveStaticFile(res, WEB_ROOT, "index.html", req);
       }
 
       // 一次性审批链接：令牌本身就是凭据，不走机主鉴权
@@ -396,21 +411,24 @@ export function startHubHttpServer({
         return;
       }
 
-      if (await handleOAuthRoutes({
-        req,
-        res,
-        url,
-        method: req.method || "GET",
-        pathname,
-        store,
-        oauthService: oaService,
-        controllerPresence: presence,
-        getHubUrl,
-        getOwnerToken,
-        curOwnerToken: getOwnerToken(),
-        serverSecret,
-      })) {
-        return;
+      if (isOAuthPath(pathname)) {
+        const curOwnerToken = getOwnerToken();
+        if (await handleOAuthRoutes({
+          req,
+          res,
+          url,
+          method: req.method || "GET",
+          pathname,
+          store,
+          oauthService: oaService,
+          controllerPresence: presence,
+          getHubUrl,
+          getOwnerToken: () => curOwnerToken,
+          curOwnerToken,
+          serverSecret,
+        })) {
+          return;
+        }
       }
 
       if (pathname.startsWith("/api/") || pathname === "/.well-known/agent.json") {
@@ -420,8 +438,8 @@ export function startHubHttpServer({
 
       if ((req.method || "GET") === "GET") {
         // 部分浏览器固定请求 /favicon.ico，不跟随 <link rel="icon">，复用 PNG 避免 404
-        if (pathname === "/favicon.ico") return serveStaticFile(res, WEB_ROOT, "favicon-32.png");
-        return serveStaticFile(res, WEB_ROOT, pathname);
+        if (pathname === "/favicon.ico") return serveStaticFile(res, WEB_ROOT, "favicon-32.png", req);
+        return serveStaticFile(res, WEB_ROOT, pathname, req);
       }
 
       sendError(res, 404, "Not Found", "not_found");

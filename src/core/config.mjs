@@ -146,6 +146,87 @@ export function sanitizeSlug(raw, fallback = "default") {
   return s || fallback;
 }
 
+// 进程内基于 stat (mtime/ctime/size/ino) 校验的配置缓存，热路径免除重复 readFileSync 与 JSON.parse；
+// 任意进程内写入立即失效，外部直接改盘也可在下次 stat 时立刻感知。
+const MAX_CONFIG_CACHE_ENTRIES = 256;
+const _configStatCache = new Map();
+
+function _cacheSet(key, entry) {
+  if (_configStatCache.size >= MAX_CONFIG_CACHE_ENTRIES && !_configStatCache.has(key)) {
+    const oldest = _configStatCache.keys().next().value;
+    if (oldest !== undefined) _configStatCache.delete(oldest);
+  }
+  _configStatCache.set(key, entry);
+}
+
+function _readCachedByStat(cacheKey, filePath, parser, fallback) {
+  let st;
+  try {
+    st = fs.statSync(filePath);
+  } catch {
+    _configStatCache.delete(cacheKey);
+    return fallback;
+  }
+  const hit = _configStatCache.get(cacheKey);
+  if (
+    hit &&
+    hit.mtimeMs === st.mtimeMs &&
+    hit.ctimeMs === st.ctimeMs &&
+    hit.size === st.size &&
+    hit.ino === st.ino
+  ) {
+    return hit.value;
+  }
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const value = parser(raw);
+    _cacheSet(cacheKey, {
+      mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
+      size: st.size,
+      ino: st.ino,
+      value,
+    });
+    return value;
+  } catch {
+    _configStatCache.delete(cacheKey);
+    return fallback;
+  }
+}
+
+export function invalidateConfigCache(configDir = "") {
+  if (!configDir) {
+    _configStatCache.clear();
+    return;
+  }
+  const prefix = path.resolve(configDir);
+  const prefixWithSep = prefix.endsWith(path.sep) ? prefix : `${prefix}${path.sep}`;
+  for (const k of [..._configStatCache.keys()]) {
+    const sepIdx = k.indexOf("\0");
+    const p = sepIdx >= 0 ? k.slice(sepIdx + 1) : k;
+    if (p === prefix || p.startsWith(prefixWithSep)) {
+      _configStatCache.delete(k);
+    }
+  }
+}
+
+function _parseEnvText(raw) {
+  const out = {};
+  for (const line of String(raw || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let val = trimmed.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
 export function readJsonIfExists(filePath, fallback = null) {
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf8"));
@@ -165,26 +246,13 @@ export function writeJsonAtomic(filePath, data, mode = 0o600) {
 }
 
 export function readEnvFile(envPath) {
-  const out = {};
-  let raw = "";
-  try {
-    raw = fs.readFileSync(envPath, "utf8");
-  } catch {
-    return out;
-  }
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
-    const key = trimmed.slice(0, eq).trim();
-    let val = trimmed.slice(eq + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1);
-    }
-    out[key] = val;
-  }
-  return out;
+  return { ...readEnvFileCached(envPath) };
+}
+
+export function readEnvFileCached(envPath) {
+  const resolved = path.resolve(envPath);
+  const val = _readCachedByStat(`env\0${resolved}`, resolved, _parseEnvText, null);
+  return val ? { ...val } : {};
 }
 
 function formatEnvValue(val) {
@@ -214,76 +282,128 @@ export function writeLockedAppEnvVars(configDir, updates = {}) {
   try {
     fs.chmodSync(envPath, 0o600);
   } catch {}
+  invalidateConfigCache(configDir);
   return envPath;
 }
 
+export function mergeAppEnv(configDir, baseEnv = process.env) {
+  const out = readEnvFileCached(path.join(configDir, "app.env"));
+  if (baseEnv && typeof baseEnv === "object") {
+    for (const k of Object.keys(baseEnv)) {
+      const v = baseEnv[k];
+      if (v !== undefined) out[k] = v;
+    }
+  }
+  return out;
+}
+
 export function loadAppEnv(configDir) {
-  return {
-    ...readEnvFile(path.join(configDir, "app.env")),
-    ...Object.fromEntries(
-      Object.entries(process.env).filter(([, v]) => v !== undefined)
-    ),
-  };
+  return mergeAppEnv(configDir, process.env);
+}
+
+export function loadAppEnvCached(configDir, baseEnv = process.env) {
+  return mergeAppEnv(configDir, baseEnv);
+}
+
+function _loadConfigJsonRawCached(configDir) {
+  const resolved = path.resolve(configDir, "config.json");
+  return _readCachedByStat(
+    `json\0${resolved}`,
+    resolved,
+    (raw) => {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    },
+    {}
+  );
+}
+
+export function loadConfigJsonCached(configDir) {
+  return { ..._loadConfigJsonRawCached(configDir) };
 }
 
 export function loadConfigJson(configDir) {
-  return readJsonIfExists(path.join(configDir, "config.json"), {});
+  return loadConfigJsonCached(configDir);
 }
 
 export function saveConfigJson(configDir, cfg) {
   writeJsonAtomic(path.join(configDir, "config.json"), cfg, 0o600);
+  invalidateConfigCache(configDir);
+}
+
+export function loadWorkersJsonCached(configDir) {
+  const resolved = path.resolve(configDir, "workers.json");
+  const list = _readCachedByStat(
+    `workers\0${resolved}`,
+    resolved,
+    (raw) => {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : Array.isArray(parsed?.workers) ? parsed.workers : [];
+    },
+    []
+  );
+  return list.map((w) => (w && typeof w === "object" ? { ...w } : w));
 }
 
 export function loadWorkersJson(configDir) {
-  const raw = readJsonIfExists(path.join(configDir, "workers.json"), []);
-  return Array.isArray(raw) ? raw : Array.isArray(raw?.workers) ? raw.workers : [];
+  return loadWorkersJsonCached(configDir);
 }
 
 export function saveWorkersJson(configDir, workers) {
   writeJsonAtomic(path.join(configDir, "workers.json"), Array.isArray(workers) ? workers : [], 0o600);
+  invalidateConfigCache(configDir);
+}
+
+function _readTokenFileCached(configDir, tokenFile) {
+  if (!tokenFile) return "";
+  const tf = path.isAbsolute(tokenFile) ? tokenFile : path.resolve(configDir, tokenFile);
+  return _readCachedByStat(`tok\0${tf}`, tf, (raw) => String(raw || "").trim(), "");
 }
 
 // 统一客户端令牌解析：收口各端对显式参数、环境变量、app.env、tokenFile 与 config.json 字段的优先级。
-export function resolveClientToken(
+export function resolveClientTokenCached(
   configDir,
   { explicitToken = "", env = process.env, prefer = "auto" } = {}
 ) {
   const direct = String(explicitToken || "").trim();
   if (direct) return direct;
 
+  // 环境变量优先于一切磁盘配置：命中时零磁盘系统调用直接返回
   const envToken = env?.AH_API_TOKEN && String(env.AH_API_TOKEN).trim();
-  const appEnv = readEnvFile(path.join(configDir, "app.env"));
-  const appEnvToken = appEnv.AH_API_TOKEN && String(appEnv.AH_API_TOKEN).trim();
-  const cfg = loadConfigJson(configDir);
+  if (envToken) return envToken;
 
-  let fileToken = "";
-  if (cfg.tokenFile) {
-    const tf = path.isAbsolute(cfg.tokenFile) ? cfg.tokenFile : path.resolve(configDir, cfg.tokenFile);
-    if (fs.existsSync(tf)) {
-      try {
-        fileToken = fs.readFileSync(tf, "utf8").trim();
-      } catch {}
-    }
+  const appEnvPath = path.resolve(configDir, "app.env");
+  const appEnv = _readCachedByStat(`env\0${appEnvPath}`, appEnvPath, _parseEnvText, null);
+  const appEnvToken = appEnv?.AH_API_TOKEN && String(appEnv.AH_API_TOKEN).trim();
+  if (appEnvToken && prefer !== "agent") {
+    return appEnvToken;
   }
+
+  const cfg = _loadConfigJsonRawCached(configDir);
+  const fileToken = _readTokenFileCached(configDir, cfg.tokenFile);
 
   const cfgDevice = cfg.deviceToken && String(cfg.deviceToken).trim();
   const cfgAgent = cfg.agentToken && String(cfg.agentToken).trim();
   const cfgApi = cfg.apiToken && String(cfg.apiToken).trim();
 
   if (prefer === "owner") {
-    return envToken || appEnvToken || fileToken || cfgApi || "";
+    return appEnvToken || fileToken || cfgApi || "";
   }
   if (prefer === "device") {
-    return envToken || appEnvToken || cfgDevice || fileToken || cfgApi || "";
+    return appEnvToken || cfgDevice || fileToken || cfgApi || "";
   }
   if (prefer === "agent") {
-    return envToken || fileToken || appEnvToken || cfgAgent || cfgApi || "";
+    return fileToken || appEnvToken || cfgAgent || cfgApi || "";
   }
-  return envToken || appEnvToken || fileToken || cfgAgent || cfgDevice || cfgApi || "";
+  return appEnvToken || fileToken || cfgAgent || cfgDevice || cfgApi || "";
+}
+
+export function resolveClientToken(configDir, opts = {}) {
+  return resolveClientTokenCached(configDir, opts);
 }
 
 export function loadOwnerToken(configDir, env = process.env) {
-  return resolveClientToken(configDir, { env, prefer: "owner" });
+  return resolveClientTokenCached(configDir, { env, prefer: "owner" });
 }
 
 export function resolveListenAddr(listen = "", env = process.env) {

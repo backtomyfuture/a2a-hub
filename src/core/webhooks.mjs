@@ -132,13 +132,18 @@ export class WebhookDispatcher {
 
   handleEvent(event) {
     if (!event) return;
-    const hubUrl = this._hubBaseUrl();
+    const hasCustomSender = this.sendToAgent !== WebhookDispatcher.prototype.sendToAgent;
     if (
       event.runId &&
       event.fromNode &&
       event.fromNode !== "owner" &&
       ["workflow.completed", "workflow.confirm_required", "workflow.paused_error"].includes(event.type)
     ) {
+      // 先确认发起方确实配置了 Webhook，再读取 Hub URL，避免无 Webhook 节点高频触发配置读取。
+      if (!hasCustomSender) {
+        const cfg = this.store.getAgentWebhookSecret(event.fromNode);
+        if (!cfg || !cfg.url) return;
+      }
       const dedupeKey = `${event.type}:${event.fromNode}:${event.runId}:${event.seq || 0}`;
       if (this._remember(dedupeKey)) {
         const payload = {
@@ -151,7 +156,7 @@ export class WebhookDispatcher {
           step_name: event.stepName || "",
           title: event.title || "",
           ...(event.early_stopped === true ? { early_stopped: true } : {}),
-          hub_url: hubUrl,
+          hub_url: this._hubBaseUrl(),
           timestamp: Date.now(),
         };
         void this.sendToAgent(event.fromNode, payload).catch(() => {});
@@ -182,7 +187,18 @@ export class WebhookDispatcher {
       targets.push({ targetId: event.fromNode, webhookEvent: event.type });
     }
 
-    for (const item of targets) {
+    if (targets.length === 0) return;
+
+    const configuredTargets = hasCustomSender
+      ? targets
+      : targets.filter((item) => {
+          const cfg = this.store.getAgentWebhookSecret(item.targetId);
+          return Boolean(cfg && cfg.url);
+        });
+    if (configuredTargets.length === 0) return;
+
+    const hubUrl = this._hubBaseUrl();
+    for (const item of configuredTargets) {
       const dedupeKey = `${item.webhookEvent}:${item.targetId}:${event.taskId}:${event.seq || 0}:${event.messageId || 0}`;
       if (!this._remember(dedupeKey)) continue;
       const payload = {
