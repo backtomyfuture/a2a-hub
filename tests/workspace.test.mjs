@@ -1663,6 +1663,18 @@ test("T09 & T10 & T11 & T12: 别名必填/非法名、大小写重名全跳过�
     assert.equal(winRes.warnings.filter((w) => w.code === "relative_path_forbidden").length, 3);
     assert.equal(winRes.warnings.filter((w) => w.code === "env_var_forbidden").length, 1);
 
+    // 真实 fs 下即使注入跨平台 platform 参数，路径校验与解析仍跟随宿主机（仅虚拟 fsImpl 跟随注入 platform）
+    const oppositePlatform = process.platform === "win32" ? "darwin" : "win32";
+    const hostFollowRes = loadT3TrustedFolders({
+      homeDir,
+      env: { T3CODE_HOME: t11Home },
+      platform: oppositePlatform,
+    });
+    assert.equal(hostFollowRes.status, "ok");
+    assert.deepEqual(hostFollowRes.workspaces, ["tilde-ok"]);
+    assert.equal(hostFollowRes.entries.get("tilde-ok").realPath, fs.realpathSync(homeSubDir));
+    assert.equal(isT3TrustedFoldersPresent({ homeDir, env: { T3CODE_HOME: t11Home }, platform: oppositePlatform }), true);
+
     // T12: 末端软链拦截（含尾斜杠 /link-valid/ 绕过陷阱）、坏链、普通文件 vs 祖先软链兼容
     const t12Home = path.join(tmpDir, "t12");
     fs.mkdirSync(t12Home, { recursive: true });

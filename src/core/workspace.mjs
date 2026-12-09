@@ -340,6 +340,12 @@ export function isT3Worker(worker) {
   return platform === "t3" || key === "t3";
 }
 
+function resolveFsPathPlatform(fsImpl, platform = process.platform) {
+  // 真实文件系统（fsImpl === fs）的路径格式必须跟随宿主机；
+  // 仅在注入虚拟 fsImpl（如跨平台单测的 makeFakeFs）时才按注入 platform 切换 win32/posix。
+  return fsImpl === fs ? process.platform : (platform || process.platform);
+}
+
 export function resolveT3TrustedFoldersPath({
   homeDir = os.homedir(),
   env = process.env,
@@ -361,9 +367,11 @@ export function isT3TrustedFoldersPresent({
   platform = process.platform,
   fsImpl = fs,
 } = {}) {
-  const filePath = resolveT3TrustedFoldersPath({ homeDir, env, platform });
+  const effFs = fsImpl || fs;
+  const pathPlatform = resolveFsPathPlatform(effFs, platform);
+  const filePath = resolveT3TrustedFoldersPath({ homeDir, env, platform: pathPlatform });
   if (!filePath) return false;
-  const ls = safeLstat(filePath, fsImpl);
+  const ls = safeLstat(filePath, effFs);
   if (ls.ok) return true;
   const code = ls.err?.code;
   if (code === "ENOENT" || code === "ENOTDIR") return false;
@@ -497,9 +505,11 @@ export function loadT3TrustedFolders({
   platform = process.platform,
   fsImpl = fs,
 } = {}) {
-  const pApi = platform === "win32" ? path.win32 : path.posix;
+  const effFs = fsImpl || fs;
+  const pathPlatform = resolveFsPathPlatform(effFs, platform);
+  const pApi = pathPlatform === "win32" ? path.win32 : path.posix;
   const effHome = String(homeDir || env?.HOME || env?.USERPROFILE || "").trim();
-  const filePath = resolveT3TrustedFoldersPath({ homeDir: effHome, env, platform });
+  const filePath = resolveT3TrustedFoldersPath({ homeDir: effHome, env, platform: pathPlatform });
   if (!filePath) {
     return {
       status: "absent",
@@ -515,7 +525,7 @@ export function loadT3TrustedFolders({
     };
   }
 
-  const ls = safeLstat(filePath, fsImpl);
+  const ls = safeLstat(filePath, effFs);
   if (!ls.ok) {
     const code = ls.err?.code;
     if (code === "ENOENT" || code === "ENOTDIR") {
@@ -540,7 +550,7 @@ export function loadT3TrustedFolders({
 
   let st;
   try {
-    st = fsImpl.statSync(filePath);
+    st = effFs.statSync(filePath);
   } catch (err) {
     return makeTrustedErrorResult(
       filePath,
@@ -559,7 +569,7 @@ export function loadT3TrustedFolders({
 
   let rawText;
   try {
-    rawText = fsImpl.readFileSync(filePath, "utf8");
+    rawText = effFs.readFileSync(filePath, "utf8");
   } catch (err) {
     return makeTrustedErrorResult(
       filePath,
@@ -659,14 +669,14 @@ export function loadT3TrustedFolders({
   // Pass 2：仅对唯一别名候选执行 D9 path 规范校验与 D5 末端软链/目录/realpath 校验。
   const validList = [];
   for (const cand of uniqueCandidates) {
-    const pathRes = parseTrustedFolderPath(cand.item.path, { homeDir: effHome, platform, pApi });
+    const pathRes = parseTrustedFolderPath(cand.item.path, { homeDir: effHome, platform: pathPlatform, pApi });
     if (!pathRes.ok) {
       const msg = `第 ${cand.index} 项「${cand.name}」${pathRes.message}`;
       warnings.push({ code: pathRes.code, name: cand.name, index: cand.index, message: msg });
       skippedByName.set(cand.name, { code: pathRes.code, name: cand.name, index: cand.index, message: msg });
       continue;
     }
-    const dirRes = verifyTrustedFolderDir(pathRes.configuredPath, { fsImpl, pApi });
+    const dirRes = verifyTrustedFolderDir(pathRes.configuredPath, { fsImpl: effFs, pApi });
     if (!dirRes.ok) {
       const msg = `第 ${cand.index} 项「${cand.name}」${dirRes.message}`;
       warnings.push({ code: dirRes.code, name: cand.name, index: cand.index, message: msg });
