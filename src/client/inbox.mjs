@@ -10,7 +10,7 @@ import { parseSimpleFlags } from "../cli/flags.mjs";
 import { loadConfigJson, readLiveHubUrl, resolveClientToken } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { normalizeFlowAction } from "../core/task-service.mjs";
-import { guessMimeByFilename } from "../store/files.mjs";
+import { extractHubFileId, guessMimeByFilename } from "../store/files.mjs";
 
 export async function uploadLocalAttachments(client, rawAttach, { taskId = null } = {}) {
   if (!rawAttach) return [];
@@ -22,6 +22,12 @@ export async function uploadLocalAttachments(client, rawAttach, { taskId = null 
   for (const filePath of list) {
     const absPath = path.resolve(filePath);
     if (!fs.existsSync(absPath)) {
+      // 支持直接使用 hub://files/<id> 或 /api/v1/files/<id> 零拷贝转发已有附件
+      const fid = extractHubFileId(filePath);
+      if (fid) {
+        uploaded.push({ id: fid, uri: `hub://files/${fid}` });
+        continue;
+      }
       throw new Error(`附件文件不存在: ${filePath}`);
     }
     const st = fs.statSync(absPath);

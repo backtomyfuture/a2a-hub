@@ -148,3 +148,134 @@ test("ExternalNotifier: 飞书/Bark/Telegram/Webhook 多渠道投递与 action �
   assert.ok(!clean.includes("###") && !clean.includes("**") && !clean.includes("https://example.com") && !clean.includes("|"));
   assert.ok(clean.includes("告警 失败") && clean.includes("__init__") && clean.includes("日志") && clean.includes("mac fail"));
 });
+
+test("ExternalNotifier: 负责人异步协作屏蔽中间子任务完成/失败，保留阻塞审批/追问与整链级通知", async () => {
+  const sentAction = [];
+  const notifierAction = new ExternalNotifier(
+    {
+      AH_FEISHU_WEBHOOK: "https://open.feishu.cn/hook/abc",
+      AH_NOTIFY_ON: "action",
+    },
+    {
+      fetchFn: async (_url, opts) => {
+        sentAction.push(JSON.parse(opts.body));
+        return { ok: true, status: 200 };
+      },
+      hubUrlResolver: () => "https://hub.example.com",
+    }
+  );
+
+  // 1) 中间子任务与轮次任务的 completed / failed 一律屏蔽（即使 AH_NOTIFY_ON=all 也不误推）
+  const sentAll = [];
+  const notifierAll = new ExternalNotifier(
+    {
+      AH_FEISHU_WEBHOOK: "https://open.feishu.cn/hook/abc",
+      AH_NOTIFY_ON: "all",
+    },
+    {
+      fetchFn: async (_url, opts) => {
+        sentAll.push(JSON.parse(opts.body));
+        return { ok: true, status: 200 };
+      },
+      hubUrlResolver: () => "https://hub.example.com",
+    }
+  );
+
+  for (const src of ["coordinator", "coordinator_wakeup", "coordinator_subtask"]) {
+    notifierAll.handleEvent({ type: "task.completed", seq: 10, taskId: `tsk_ok_${src}`, source: src, agentId: "w1", title: "x" });
+    notifierAll.handleEvent({ type: "task.failed", seq: 11, taskId: `tsk_fail_${src}`, source: src, agentId: "w1", title: "x", error: "err" });
+    notifierAction.handleEvent({ type: "task.failed", seq: 12, taskId: `tsk_fail_act_${src}`, source: src, agentId: "w1", title: "x", error: "err" });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sentAll.length, 0, "协作中间态 task.completed/failed 不得触发通知");
+  assert.equal(sentAction.length, 0, "action 模式下协作中间态 task.failed 不得触发通知");
+
+  // 2) 协作子任务阻塞态 auth_required / input_required 必须照常推送
+  notifierAction.handleEvent({
+    type: "task.auth_required",
+    seq: 13,
+    taskId: "tsk_sub_auth",
+    contextId: "ctx_coord",
+    source: "coordinator_subtask",
+    agentId: "w1",
+    title: "子任务审批",
+    reason: "需要机主批准",
+    coordinatorSubtask: true,
+  });
+  notifierAction.handleEvent({
+    type: "task.input_required",
+    seq: 14,
+    taskId: "tsk_sub_ask",
+    contextId: "ctx_coord",
+    source: "coordinator_subtask",
+    agentId: "w1",
+    title: "子任务追问",
+    prompt: "请确认环境变量",
+    coordinatorSubtask: true,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sentAction.length, 2);
+  assert.ok(sentAction[0].content.text.includes("待审批确认"));
+  assert.ok(sentAction[1].content.text.includes("Agent 向你追问"));
+
+  // 3) coordinator.stopped 不打扰机主
+  notifierAll.handleEvent({ type: "coordinator.stopped", seq: 15, rootTaskId: "tsk_root", contextId: "ctx_coord", title: "协作" });
+  notifierAction.handleEvent({ type: "coordinator.stopped", seq: 16, rootTaskId: "tsk_root", contextId: "ctx_coord", title: "协作" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sentAll.length, 0);
+  assert.equal(sentAction.length, 2);
+
+  // 4) coordinator.completed 仅在 all 模式推送，action 模式不推
+  const compEv = {
+    type: "coordinator.completed",
+    seq: 17,
+    rootTaskId: "tsk_root",
+    taskId: "tsk_r3",
+    contextId: "ctx_coord",
+    agentId: "leader-main",
+    agentName: "总管",
+    title: "代码审计协作",
+    round: 3,
+    summary: "全部问题已修复并验证",
+  };
+  notifierAction.handleEvent(compEv);
+  notifierAll.handleEvent(compEv);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sentAction.length, 2, "action 模式不推送 coordinator.completed");
+  assert.equal(sentAll.length, 1, "all 模式应推送 coordinator.completed");
+  assert.ok(sentAll[0].content.text.includes("负责人协作已完成"));
+  assert.ok(sentAll[0].content.text.includes("代码审计协作"));
+  assert.ok(sentAll[0].content.text.includes("共 3 轮"));
+
+  // 5) coordinator.failed / coordinator.wakeup_failed 始终推送
+  notifierAction.handleEvent({
+    type: "coordinator.failed",
+    seq: 18,
+    rootTaskId: "tsk_root_f",
+    taskId: "tsk_r2_f",
+    contextId: "ctx_f",
+    agentId: "leader-main",
+    agentName: "总管",
+    title: "失败协作",
+    round: 2,
+    error: "总时限超时",
+  });
+  notifierAction.handleEvent({
+    type: "coordinator.wakeup_failed",
+    seq: 19,
+    rootTaskId: "tsk_root_wf",
+    taskId: "tsk_r2_wf",
+    contextId: "ctx_wf",
+    agentId: "leader-main",
+    agentName: "总管",
+    title: "唤醒异常",
+    round: 2,
+    error: "负责人已暂停",
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sentAction.length, 4);
+  assert.ok(sentAction[2].content.text.includes("负责人协作异常中止"));
+  assert.ok(sentAction[2].content.text.includes("总时限超时"));
+  assert.ok(sentAction[3].content.text.includes("负责人协作异常中止"));
+  assert.ok(sentAction[3].content.text.includes("负责人已暂停"));
+});

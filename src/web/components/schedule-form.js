@@ -428,40 +428,50 @@ export function renderHubCoordinatorSection(draft, agents = []) {
         <span class="muted" style="font-weight:400">（自主派发子任务，全部完成后自动汇总闭环）</span>
       </label>
       <div class="stack-sm ${c.enabled ? "" : "hidden"}" data-sch-coord-opts style="padding-top:4px">
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-          <label class="field">
-            <span>最多自动唤醒轮次 (2-20)</span>
-            <input type="number" data-sch-coord-max-rounds min="2" max="20" value="${escapeHtml(c.maxRounds ?? 8)}" />
-          </label>
-          <label class="field">
-            <span>累计子任务上限 (1-50)</span>
-            <input type="number" data-sch-coord-max-subtasks min="1" max="50" value="${escapeHtml(c.maxSubtasks ?? 12)}" />
-          </label>
-        </div>
-        ${
-          subAgents.length
-            ? `<div class="field">
-                <span>${checkEnabled ? "允许总管调用的 Agent *（开启数据源检查时必选，防止外部内容越权调度）" : "限定总管可调用的 Agent（不勾选则允许调用全部已启用 Agent）"}</span>
-                <div class="step-agent-pills">
-                  ${subAgents
-                    .map((a) => {
-                      const modelHint = effectiveAgentModel(a);
-                      const thinkHint = modelHint && a.default_thinking ? `/${a.default_thinking}` : "";
-                      const modelBadge = modelHint
-                        ? `<span class="muted" style="font-size:11px"> · ${escapeHtml(modelHint + thinkHint)}</span>`
-                        : "";
-                      return `<label class="step-agent-pill">
-                        <input type="checkbox" data-sch-coord-allowed value="${escapeHtml(a.id)}" ${allowedSet.has(a.id) ? "checked" : ""} />
-                        <span>${escapeHtml(agentDisplayName(a, a.id))}${!a.enabled ? "（已暂停）" : ""}${modelBadge}</span>
-                      </label>`;
-                    })
-                    .join("")}
-                </div>
-              </div>`
-            : checkEnabled
-              ? `<div class="error-banner" style="font-size:12px">当前暂无其他可被调用的 Agent；同时开启数据源检查与负责人自主协作时，需要至少 1 位白名单 Agent。</div>`
-              : ""
-        }
+        <div class="muted" style="font-size:12px">${
+          !checkEnabled && Number(c.maxRounds ?? 8) === 8 && Number(c.maxSubtasks ?? 12) === 12 && allowedSet.size === 0
+            ? "已启用默认护栏：最多 8 轮 · 12 个子任务，可直接发起"
+            : `已启用安全护栏：最多 ${escapeHtml(c.maxRounds ?? 8)} 轮 · ${escapeHtml(c.maxSubtasks ?? 12)} 个子任务${allowedSet.size ? ` · 限定 ${allowedSet.size} 位 Agent` : checkEnabled ? " · 请在下方勾选允许调用的 Agent" : ""}`
+        }</div>
+        <details class="adv-details" ${checkEnabled || Number(c.maxRounds ?? 8) !== 8 || Number(c.maxSubtasks ?? 12) !== 12 || allowedSet.size > 0 ? "open" : ""}>
+          <summary>${checkEnabled ? "高级护栏与必填白名单（轮次上限 / 子任务上限 / 允许调用的 Agent）" : "高级护栏与白名单（轮次上限 / 子任务上限 / 限定可调用 Agent）"}</summary>
+          <div class="stack-sm" style="margin-top:8px">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+              <label class="field">
+                <span>最多自动唤醒轮次 (2-20)</span>
+                <input type="number" data-sch-coord-max-rounds min="2" max="20" value="${escapeHtml(c.maxRounds ?? 8)}" />
+              </label>
+              <label class="field">
+                <span>累计子任务上限 (1-50)</span>
+                <input type="number" data-sch-coord-max-subtasks min="1" max="50" value="${escapeHtml(c.maxSubtasks ?? 12)}" />
+              </label>
+            </div>
+            ${
+              subAgents.length
+                ? `<div class="field">
+                    <span>${checkEnabled ? "允许总管调用的 Agent *（开启数据源检查时必选，防止外部内容越权调度）" : "限定总管可调用的 Agent（不勾选则允许调用全部已启用 Agent）"}</span>
+                    <div class="step-agent-pills">
+                      ${subAgents
+                        .map((a) => {
+                          const modelHint = effectiveAgentModel(a);
+                          const thinkHint = modelHint && a.default_thinking ? `/${a.default_thinking}` : "";
+                          const modelBadge = modelHint
+                            ? `<span class="muted" style="font-size:11px"> · ${escapeHtml(modelHint + thinkHint)}</span>`
+                            : "";
+                          return `<label class="step-agent-pill">
+                            <input type="checkbox" data-sch-coord-allowed value="${escapeHtml(a.id)}" ${allowedSet.has(a.id) ? "checked" : ""} />
+                            <span>${escapeHtml(agentDisplayName(a, a.id))}${!a.enabled ? "（已暂停）" : ""}${modelBadge}</span>
+                          </label>`;
+                        })
+                        .join("")}
+                    </div>
+                  </div>`
+                : checkEnabled
+                  ? `<div class="error-banner" style="font-size:12px">当前暂无其他可被调用的 Agent；同时开启数据源检查与负责人自主协作时，需要至少 1 位白名单 Agent。</div>`
+                  : ""
+            }
+          </div>
+        </details>
       </div>
     </div>
   `;

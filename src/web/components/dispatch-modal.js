@@ -235,38 +235,48 @@ function renderQuickCoordinatorBoxContent(agents, selectedTargets) {
         <span class="muted" style="font-weight:400">（自主派发子任务，全部完成后自动汇总闭环）</span>
       </label>
       <div id="dispatch-coordinator-opts" class="stack-sm ${draftCoordinatorEnabled ? "" : "hidden"}" style="padding-top:4px">
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-          <label class="field">
-            <span>最多自动唤醒轮次 (2-20)</span>
-            <input type="number" name="coordinator_max_rounds" id="dispatch-coord-max-rounds" min="2" max="20" value="${escapeHtml(draftCoordinatorMaxRounds)}" />
-          </label>
-          <label class="field">
-            <span>累计子任务上限 (1-50)</span>
-            <input type="number" name="coordinator_max_subtasks" id="dispatch-coord-max-subtasks" min="1" max="50" value="${escapeHtml(draftCoordinatorMaxSubtasks)}" />
-          </label>
-        </div>
-        ${
-          subAgents.length
-            ? `<div class="field">
-                <span>限定总管可调用的 Agent（不勾选则允许调用全部已启用 Agent）</span>
-                <div class="step-agent-pills">
-                  ${subAgents
-                    .map((a) => {
-                      const modelHint = effectiveAgentModel(a);
-                      const thinkHint = modelHint && a.default_thinking ? `/${a.default_thinking}` : "";
-                      const modelBadge = modelHint
-                        ? `<span class="muted" style="font-size:11px"> · ${escapeHtml(modelHint + thinkHint)}</span>`
-                        : "";
-                      return `<label class="step-agent-pill">
-                        <input type="checkbox" name="coordinator_allowed_agents" data-coord-allowed value="${escapeHtml(a.id)}" ${allowedSet.has(a.id) ? "checked" : ""} />
-                        <span>${escapeHtml(agentDisplayName(a, a.id))}${modelBadge}</span>
-                      </label>`;
-                    })
-                    .join("")}
-                </div>
-              </div>`
-            : ""
-        }
+        <div class="muted" style="font-size:12px">${
+          Number(draftCoordinatorMaxRounds || 8) === 8 && Number(draftCoordinatorMaxSubtasks || 12) === 12 && allowedSet.size === 0
+            ? "已启用默认护栏：最多 8 轮 · 12 个子任务，可直接发起"
+            : `已启用安全护栏：最多 ${escapeHtml(draftCoordinatorMaxRounds || 8)} 轮 · ${escapeHtml(draftCoordinatorMaxSubtasks || 12)} 个子任务${allowedSet.size ? ` · 限定 ${allowedSet.size} 位 Agent` : ""}`
+        }</div>
+        <details class="adv-details" ${Number(draftCoordinatorMaxRounds || 8) !== 8 || Number(draftCoordinatorMaxSubtasks || 12) !== 12 || allowedSet.size > 0 ? "open" : ""}>
+          <summary>高级护栏与白名单（轮次上限 / 子任务上限 / 限定可调用 Agent）</summary>
+          <div class="stack-sm" style="margin-top:8px">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+              <label class="field">
+                <span>最多自动唤醒轮次 (2-20)</span>
+                <input type="number" name="coordinator_max_rounds" id="dispatch-coord-max-rounds" min="2" max="20" value="${escapeHtml(draftCoordinatorMaxRounds)}" />
+              </label>
+              <label class="field">
+                <span>累计子任务上限 (1-50)</span>
+                <input type="number" name="coordinator_max_subtasks" id="dispatch-coord-max-subtasks" min="1" max="50" value="${escapeHtml(draftCoordinatorMaxSubtasks)}" />
+              </label>
+            </div>
+            ${
+              subAgents.length
+                ? `<div class="field">
+                    <span>限定总管可调用的 Agent（不勾选则允许调用全部已启用 Agent）</span>
+                    <div class="step-agent-pills">
+                      ${subAgents
+                        .map((a) => {
+                          const modelHint = effectiveAgentModel(a);
+                          const thinkHint = modelHint && a.default_thinking ? `/${a.default_thinking}` : "";
+                          const modelBadge = modelHint
+                            ? `<span class="muted" style="font-size:11px"> · ${escapeHtml(modelHint + thinkHint)}</span>`
+                            : "";
+                          return `<label class="step-agent-pill">
+                            <input type="checkbox" name="coordinator_allowed_agents" data-coord-allowed value="${escapeHtml(a.id)}" ${allowedSet.has(a.id) ? "checked" : ""} />
+                            <span>${escapeHtml(agentDisplayName(a, a.id))}${modelBadge}</span>
+                          </label>`;
+                        })
+                        .join("")}
+                    </div>
+                  </div>`
+                : ""
+            }
+          </div>
+        </details>
       </div>
     `,
   };

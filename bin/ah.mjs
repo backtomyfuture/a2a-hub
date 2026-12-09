@@ -590,7 +590,7 @@ async function main() {
       const targets = toRaw.split(",").map((s) => s.trim()).filter(Boolean);
       const inputText = String(flags.text || flags.prompt || flags.input || flags._.slice(3).join(" ") || "");
       if (!targets.length || !inputText) {
-        throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]");
+        throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]");
       }
       const dispatchOpts = parseDispatchOptions(flags);
       let coordinator;
@@ -646,7 +646,7 @@ async function main() {
       const toRaw = String(flags.to || "");
       const targets = toRaw.split(",").map((s) => s.trim()).filter(Boolean);
       if (!taskId || !targets.length) {
-        throw new Error("用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file>]");
+        throw new Error("用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file|hub://files/id>]");
       }
       const dispatchOpts = parseDispatchOptions(flags);
       const attachments = await uploadLocalAttachments(client, flags.attach, { taskId });

@@ -392,7 +392,7 @@ export class TaskService {
     touchScheduleRunAt = true,
     idempotencyKey = "",
     timeoutSec,
-    maxRetries = MAX_RETRIES,
+    maxRetries = undefined,
     trustedFileIds = null,
     coordinator = null,
     coordinatorExternalDataOffset = null,
@@ -425,13 +425,7 @@ export class TaskService {
     const reqContextId = String(contextId || "").trim();
     const safePriority = Math.min(Math.max(Number(priority || 5), 1), 10);
     const safeTimeout = clampTimeoutSec(timeoutSec);
-    const rawMaxRetries =
-      maxRetries !== undefined && maxRetries !== null && maxRetries !== ""
-        ? Number(maxRetries)
-        : MAX_RETRIES;
-    const safeMaxRetries = Number.isFinite(rawMaxRetries)
-      ? Math.min(Math.max(Math.trunc(rawMaxRetries), 0), 5)
-      : MAX_RETRIES;
+    const hasExplicitMaxRetries = maxRetries !== undefined && maxRetries !== null && maxRetries !== "";
     const now = Date.now();
 
     return this.store.transaction(() => {
@@ -503,6 +497,12 @@ export class TaskService {
         : subtaskCtx
           ? COORDINATOR_SUBTASK_SOURCE
           : String(source || "direct");
+      // 负责人首轮与协作子任务未显式指定 max_retries 时默认 0，防止双倍派单与副作用重跑；普通任务保持 MAX_RETRIES
+      const defaultRetries = coordConfig || subtaskCtx ? 0 : MAX_RETRIES;
+      const rawMaxRetries = hasExplicitMaxRetries ? Number(maxRetries) : defaultRetries;
+      const safeMaxRetries = Number.isFinite(rawMaxRetries)
+        ? Math.min(Math.max(Math.trunc(rawMaxRetries), 0), 5)
+        : defaultRetries;
 
       const created = [];
       for (const targetId of targets) {
@@ -1094,6 +1094,7 @@ export class TaskService {
         taskId: task.id,
         contextId: task.context_id,
         runId: task.run_id ?? null,
+        source: task.source,
         fromNode: task.from_node,
         agentId: task.to_agent_id,
         deviceId: ag?.device_id ?? null,
@@ -1390,6 +1391,7 @@ export class TaskService {
         taskId: task.id,
         contextId: task.context_id,
         runId: task.run_id ?? null,
+        source: task.source,
         fromNode: task.from_node,
         agentId: task.to_agent_id,
         deviceId: ag?.device_id ?? null,

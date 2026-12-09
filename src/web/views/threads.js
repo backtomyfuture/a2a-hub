@@ -36,9 +36,12 @@ let searchReqSeq = 0;
 let backendSearchState = { query: "", results: null };
 const replyPendingFiles = new Map();
 const rawMessageStore = new Map();
+const cleanMessageStore = new Map();
 const rawViewMessageKeys = new Set();
+const protocolRawMessageKeys = new Set();
 const openRelayTaskIds = new Set();
 const openReconcileSumKeys = new Set();
+const openCoordContinueRoots = new Set();
 const PLAIN_MSG_KINDS = new Set(["status", "error"]);
 const SAFE_DELIVERABLE_URL_RE = /^(https?:\/\/[^\s<>"'`]+|hub:\/\/files\/[a-f0-9]{16,64}(?:\?[^#\s<>"'`]*)?)$/i;
 
@@ -112,6 +115,26 @@ function isTrustedCoordSubtask(t) {
     t.params?._coord_subtask?.root_task_id &&
     t.params?._coord_subtask?._origin === "hub:coordinator:v1"
   );
+}
+
+// 默认展示友好视图：剥离尾部「负责人异步协作指引」与原始 XML 围栏标签壳（保留内部数据内容，不改底层存储）。
+export function stripCoordinatorProtocolNoise(rawText, task = null) {
+  const src = String(rawText ?? "");
+  if (!src) return "";
+  const guideOffset = task?.params?.coordinator?.guide_offset;
+  let body = src;
+  if (Number.isInteger(guideOffset) && guideOffset >= 0 && guideOffset <= src.length) {
+    body = src.slice(0, guideOffset);
+  } else {
+    const markerIdx = src.lastIndexOf("\n\n---\n【负责人异步协作指引】");
+    if (markerIdx >= 0) body = src.slice(0, markerIdx);
+  }
+  const cleaned = body
+    .replace(/<\/?untrusted-subtask-output(?:\s+[^>]*)?>/gi, "")
+    .replace(/<\/?external-check-data>/gi, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return cleaned || body.trim() || src;
 }
 
 function findParallelBatches(tasks, wf) {
@@ -724,12 +747,19 @@ function renderCoordTreeNode(task, { agentMap, isRound = false, labelPrefix = ""
               ? `<span class="chip chip-thinking" title="${passed.actual ? "实际传递的思考等级" : "思考等级"}">${escapeHtml(passed.text)}</span>`
               : "";
           })()}
+          ${Number(task.retry_count || 0) > 0 ? `<span class="chip chip-retry" title="该任务已自动重试 ${Number(task.retry_count)} 次">重试×${Number(task.retry_count)}</span>` : ""}
           ${!isRound && task.title ? `<span class="muted truncate" style="font-size:12px;max-width:260px">${escapeHtml(task.title)}</span>` : ""}
           ${durLabel ? `<span class="muted" style="font-size:11px">${escapeHtml(durLabel)}</span>` : ""}
         </div>
         <div class="row" style="gap:6px;flex-shrink:0">
           <button type="button" class="btn btn-ghost btn-sm" data-scroll-task="${escapeHtml(task.id)}">定位正文</button>
-          ${!isTerminal ? `<button type="button" class="btn btn-danger btn-sm" data-cancel-task="${escapeHtml(task.id)}">取消</button>` : ""}
+          ${
+            !isTerminal
+              ? (!isRound
+                  ? `<button type="button" class="btn btn-danger btn-sm" data-skip-coord-subtask="${escapeHtml(task.id)}" title="取消这个子任务并跳过它，不会中止整条协作，其余子任务完成后将自动唤醒负责人进入下一轮">跳过此节点</button>`
+                  : `<button type="button" class="btn btn-danger btn-sm" data-cancel-task="${escapeHtml(task.id)}">取消</button>`)
+              : ""
+          }
           ${canRetry ? `<button type="button" class="btn btn-secondary btn-sm" data-retry-task="${escapeHtml(task.id)}">${uiIcon("retry", 12)} 重试</button>` : ""}
         </div>
       </div>
@@ -773,6 +803,12 @@ function renderCoordinatorSection(detail, agentMap) {
 
   const rounds = Array.isArray(coord.rounds) ? coord.rounds : [];
   const olderCoords = coordinators.filter((c) => c && c.root_task_id !== coord.root_task_id);
+  const pendingNotes = Array.isArray(coord.pending_owner_notes)
+    ? coord.pending_owner_notes.filter((n) => n && String(n.body || "").trim())
+    : [];
+  const canContinueCoord = !isCoordActive && ["completed", "failed", "stopped"].includes(coord.status);
+  const showContinueBox = canContinueCoord && openCoordContinueRoots.has(coord.root_task_id);
+  const isAtFinalRound = Number(coord.current_round || 1) >= Number(coord.max_rounds || 8);
 
   return `
     ${
@@ -798,17 +834,52 @@ function renderCoordinatorSection(detail, agentMap) {
           <span class="tag-subtle">第 ${Number(coord.current_round || 1)}/${Number(coord.max_rounds || 8)} 轮</span>
           <span class="tag-subtle">已派子任务 ${Number(coord.total_subtasks || 0)}/${Number(coord.max_subtasks || 12)}</span>
         </div>
-        ${
-          isCoordActive
-            ? `<button type="button" class="btn btn-sm btn-danger" data-coord-stop="${escapeHtml(detail.context_id)}" data-coord-root="${escapeHtml(coord.root_task_id)}">停止协作</button>`
-            : ""
-        }
+        <div class="row" style="gap:6px;flex-shrink:0">
+          ${
+            isCoordActive
+              ? `<button type="button" class="btn btn-sm btn-danger" data-coord-stop="${escapeHtml(detail.context_id)}" data-coord-root="${escapeHtml(coord.root_task_id)}">停止协作</button>`
+              : canContinueCoord
+                ? `<button type="button" class="btn btn-sm btn-primary" data-toggle-coord-continue="${escapeHtml(coord.root_task_id)}">继续推进（+4 轮）</button>`
+                : ""
+          }
+        </div>
       </div>
+      ${
+        showContinueBox
+          ? `<form class="coord-continue-box" data-coord-continue-form="${escapeHtml(detail.context_id)}" data-coord-root="${escapeHtml(coord.root_task_id)}">
+              <input type="text" name="instruction" placeholder="可选：补充接下来的推进要求（留空则沿既有进展继续）" maxlength="4000" />
+              <button type="submit" class="btn btn-sm btn-primary">确认继续</button>
+              <button type="button" class="btn btn-sm btn-ghost" data-toggle-coord-continue="${escapeHtml(coord.root_task_id)}">取消</button>
+            </form>`
+          : ""
+      }
       ${
         coord.status === "failed" && coord.error_message
           ? `<div class="error-banner" style="margin-top:10px;font-size:12px">异常中止：${escapeHtml(coord.error_message)}</div>`
           : coord.status === "stopped" && coord.stop_reason
             ? `<div class="muted" style="margin-top:8px;font-size:12px">已停止：${escapeHtml(coord.stop_reason)}</div>`
+            : ""
+      }
+      ${
+        isCoordActive && (Number(coord.pending_notes_count || 0) > 0 || pendingNotes.length > 0)
+          ? `<div class="coord-pending-notes">
+              <div style="font-weight:600;margin-bottom:4px">待下轮唤醒时优先响应的补充指示（${pendingNotes.length || Number(coord.pending_notes_count || 0)} 条）：</div>
+              ${
+                pendingNotes.length
+                  ? `<ul>${pendingNotes.map((n) => `<li>${escapeHtml(n.body)}</li>`).join("")}</ul>`
+                  : `<div class="muted">已提交补充指示，将在下一轮唤醒时带入总管上下文。</div>`
+              }
+            </div>`
+          : ""
+      }
+      ${
+        isCoordActive && !isAtFinalRound
+          ? `<form class="coord-steer-bar" data-coord-steer-form="${escapeHtml(detail.context_id)}" data-coord-root="${escapeHtml(coord.root_task_id)}">
+              <input type="text" name="note" placeholder="给总管捎句话（下轮唤醒时优先响应，不会打断当前在途子任务）" maxlength="4000" />
+              <button type="submit" class="btn btn-sm btn-secondary">下轮生效</button>
+            </form>`
+          : isCoordActive && isAtFinalRound
+            ? `<div class="muted" style="margin-top:8px;font-size:12px">当前已是最后一轮（第 ${Number(coord.current_round || 1)}/${Number(coord.max_rounds || 8)} 轮），本轮结束后可点击「继续推进（+4 轮）」追加补充要求。</div>`
             : ""
       }
 
@@ -1055,6 +1126,7 @@ function renderRelayInlineBox(t, enabledAgents) {
 
 function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], controllerMap = null) {
   rawMessageStore.clear();
+  cleanMessageStore.clear();
   const total = detail.tasks.length;
   const visible = Math.min(total, visibleTaskCount(detail.context_id));
   const hidden = total - visible;
@@ -1241,16 +1313,29 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
                 const canRenderMd = hasBodyText && !PLAIN_MSG_KINDS.has(m.kind);
                 const msgKey = String(m.id || `${t.id}:${mIdx}`);
                 rawMessageStore.set(msgKey, rawText);
+                const isCoordProtocolDispatch = isCoordRound && m.kind === "dispatch" && hasBodyText;
+                const cleanText = isCoordProtocolDispatch ? stripCoordinatorProtocolNoise(rawText, t) : rawText;
+                const hasProtocolDiff = isCoordProtocolDispatch && cleanText !== rawText;
+                if (hasProtocolDiff) {
+                  cleanMessageStore.set(msgKey, cleanText);
+                }
+                const showProtocolRaw = hasProtocolDiff && protocolRawMessageKeys.has(msgKey);
+                const displayText = hasProtocolDiff && !showProtocolRaw ? cleanText : rawText;
                 const showRaw = rawViewMessageKeys.has(msgKey);
                 const bodyHtml =
                   canRenderMd && !showRaw
-                    ? `<div class="msg-body md-content" data-msg-body="${escapeHtml(msgKey)}">${renderMarkdown(rawText)}</div>`
-                    : `<div class="msg-body" data-msg-body="${escapeHtml(msgKey)}">${escapeHtml(rawText)}</div>`;
+                    ? `<div class="msg-body md-content" data-msg-body="${escapeHtml(msgKey)}">${renderMarkdown(displayText)}</div>`
+                    : `<div class="msg-body" data-msg-body="${escapeHtml(msgKey)}">${escapeHtml(displayText)}</div>`;
                 return `
                   <div class="msg-bubble ${cls}">
                     <div class="msg-head">
                       <span><strong>${escapeHtml(actorName)}</strong> · ${escapeHtml(kindLabel)}</span>
                       <span class="msg-head-right">
+                        ${
+                          hasProtocolDiff
+                            ? `<button type="button" class="msg-head-btn" data-toggle-msg-protocol="${escapeHtml(msgKey)}" title="切换友好视图与完整协议原文">${showProtocolRaw ? "收起协议" : "协议原文"}</button>`
+                            : ""
+                        }
                         ${
                           canRenderMd
                             ? `<button type="button" class="msg-head-btn" data-toggle-msg-raw="${escapeHtml(msgKey)}" title="切换排版与纯文本">${showRaw ? "排版" : "原文"}</button>`
@@ -1429,6 +1514,76 @@ function bindThreadActions(container, refreshFn) {
       try {
         await api.stopCoordinator(cid, { ...(rootId ? { root_task_id: rootId } : {}), reason: "在协作详情页手动停止" });
         showToast("已停止负责人异步协作");
+        await reloadThreadAndState();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-coord-steer-form]").forEach((form) => {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const cid = form.getAttribute("data-coord-steer-form");
+      const rootId = form.getAttribute("data-coord-root") || "";
+      const fd = new FormData(form);
+      const note = String(fd.get("note") || "").trim();
+      if (!note) {
+        showToast("请输入要补充给总管的指示", true);
+        return;
+      }
+      try {
+        await api.steerCoordinator(cid, { ...(rootId ? { root_task_id: rootId } : {}), note });
+        showToast("已记录，将在下一轮唤醒时交给总管");
+        await reloadThreadAndState();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-toggle-coord-continue]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rootId = btn.getAttribute("data-toggle-coord-continue") || "";
+      if (!rootId) return;
+      if (openCoordContinueRoots.has(rootId)) openCoordContinueRoots.delete(rootId);
+      else openCoordContinueRoots.add(rootId);
+      renderThreadsView(container, refreshFn);
+    });
+  });
+
+  container.querySelectorAll("[data-coord-continue-form]").forEach((form) => {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const cid = form.getAttribute("data-coord-continue-form");
+      const rootId = form.getAttribute("data-coord-root") || "";
+      const fd = new FormData(form);
+      const instruction = String(fd.get("instruction") || "").trim();
+      try {
+        await api.continueCoordinator(cid, {
+          ...(rootId ? { root_task_id: rootId } : {}),
+          instruction,
+          add_rounds: 4,
+          add_subtasks: 8,
+        });
+        if (rootId) openCoordContinueRoots.delete(rootId);
+        showToast("已续接总管继续推进（+4 轮）");
+        await reloadThreadAndState();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-skip-coord-subtask]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const id = btn.getAttribute("data-skip-coord-subtask");
+      if (!id) return;
+      if (!confirm("确认跳过该子任务吗？跳过该子任务不会终止整条协作，其余子任务完成后将自动唤醒负责人进入下一轮。")) return;
+      try {
+        await api.cancelTask(id, "在协作过程树跳过此子任务");
+        showToast("已跳过该子任务");
         await reloadThreadAndState();
       } catch (err) {
         showToast(err.message, true);
@@ -1635,25 +1790,55 @@ function bindThreadActions(container, refreshFn) {
     });
   });
 
+  const resolveShownMsgText = (key) => {
+    if (cleanMessageStore.has(key) && !protocolRawMessageKeys.has(key)) {
+      return cleanMessageStore.get(key) || "";
+    }
+    return rawMessageStore.get(key) || "";
+  };
+
+  const applyMsgBodyRender = (key) => {
+    const bodyEl = container.querySelector(`[data-msg-body="${CSS.escape(key)}"]`);
+    if (!bodyEl) return;
+    const text = resolveShownMsgText(key);
+    if (rawViewMessageKeys.has(key)) {
+      bodyEl.classList.remove("md-content");
+      bodyEl.textContent = text;
+    } else {
+      bodyEl.classList.add("md-content");
+      bodyEl.innerHTML = renderMarkdown(text);
+      bindMarkdownCopy(bodyEl);
+    }
+  };
+
+  container.querySelectorAll("[data-toggle-msg-protocol]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-toggle-msg-protocol") || "";
+      if (!key || !cleanMessageStore.has(key)) return;
+      if (protocolRawMessageKeys.has(key)) {
+        protocolRawMessageKeys.delete(key);
+        btn.textContent = "协议原文";
+      } else {
+        protocolRawMessageKeys.add(key);
+        btn.textContent = "收起协议";
+      }
+      applyMsgBodyRender(key);
+    });
+  });
+
   container.querySelectorAll("[data-toggle-msg-raw]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const key = btn.getAttribute("data-toggle-msg-raw") || "";
       if (!key || !rawMessageStore.has(key)) return;
-      const bodyEl = container.querySelector(`[data-msg-body="${CSS.escape(key)}"]`);
-      if (!bodyEl) return;
       const nextRaw = !rawViewMessageKeys.has(key);
       if (nextRaw) {
         rawViewMessageKeys.add(key);
-        bodyEl.classList.remove("md-content");
-        bodyEl.textContent = rawMessageStore.get(key) || "";
         btn.textContent = "排版";
       } else {
         rawViewMessageKeys.delete(key);
-        bodyEl.classList.add("md-content");
-        bodyEl.innerHTML = renderMarkdown(rawMessageStore.get(key) || "");
-        bindMarkdownCopy(bodyEl);
         btn.textContent = "原文";
       }
+      applyMsgBodyRender(key);
     });
   });
 
@@ -1661,7 +1846,7 @@ function bindThreadActions(container, refreshFn) {
     btn.addEventListener("click", () => {
       const key = btn.getAttribute("data-copy-msg") || "";
       if (!key || !rawMessageStore.has(key)) return;
-      void copyText(rawMessageStore.get(key) || "", "已复制正文");
+      void copyText(resolveShownMsgText(key), "已复制正文");
     });
   });
 

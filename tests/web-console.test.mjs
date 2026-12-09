@@ -4061,3 +4061,173 @@ test("Issue #117 Web 回归: 卡片不渲染 #skill/#tool 芯片、列表与派�
     globalThis.document = prevDoc;
   }
 });
+
+test("Coordinator Web UX 回归: 协议噪音默认折叠、过程树跳过与重试芯片、Steer/Continue 交互、零门槛折叠面板与 XSS 转义", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const { messageKindLabel } = await import("../src/web/utils.js");
+  const { renderThreadsView, stripCoordinatorProtocolNoise } = await import("../src/web/views/threads.js");
+  const { renderDispatchModal, resetDispatchModalState } = await import("../src/web/components/dispatch-modal.js");
+  const { createHubFormDraft, renderHubCoordinatorSection } = await import("../src/web/components/schedule-form.js");
+
+  assert.equal(messageKindLabel("owner_note"), "机主补充");
+
+  // 1) stripCoordinatorProtocolNoise: 按 guide_offset 剥离尾部指引 + 去掉 XML 标签壳，不丢正文
+  const protoGoal = "【原始协作目标】\n分析仓库安全漏洞\n\n<external-check-data>\nIssue #42 内容\n</external-check-data>\n\n<untrusted-subtask-output nonce=\"abcd1234\" task_id=\"tsk_s1\">\n子任务结论正文\n</untrusted-subtask-output nonce=\"abcd1234\">";
+  const protoFull = `${protoGoal}\n\n---\n【负责人异步协作指引】\n- 仅供内部协议`;
+  const fakeRoundTask = {
+    source: "coordinator_wakeup",
+    params: {
+      coordinator: {
+        enabled: true,
+        _origin: "hub:coordinator:v1",
+        guide_offset: protoGoal.length,
+      },
+    },
+  };
+  const cleaned = stripCoordinatorProtocolNoise(protoFull, fakeRoundTask);
+  assert.ok(cleaned.includes("分析仓库安全漏洞"));
+  assert.ok(cleaned.includes("Issue #42 内容"));
+  assert.ok(cleaned.includes("子任务结论正文"));
+  assert.equal(cleaned.includes("负责人异步协作指引"), false);
+  assert.equal(cleaned.includes("<untrusted-subtask-output"), false);
+  assert.equal(cleaned.includes("<external-check-data>"), false);
+
+  // 2) threads 视图渲染：协议原文按钮、过程树「跳过此节点」与「重试×N」、Steer 输入条与 XSS 转义、Continue 按钮
+  const agents = [
+    { id: "leader-main", name: "总管", role: "leader", kind: "cloud", enabled: true, online: true },
+    { id: "worker-a", name: "编码器", role: "worker", kind: "cloud", enabled: true, online: true },
+  ];
+  const activeDetail = {
+    context_id: "ctx_ux_1",
+    title: "UX 协作测试",
+    from_node: "owner",
+    agents: ["leader-main", "worker-a"],
+    coordinator: {
+      root_task_id: "tsk_r1",
+      agent_id: "leader-main",
+      status: "waiting_subtasks",
+      current_round: 1,
+      max_rounds: 8,
+      total_subtasks: 1,
+      max_subtasks: 12,
+      pending_notes_count: 1,
+      pending_owner_notes: [{ id: "note_1", from_node: "owner", body: "<img src=x onerror=alert(1)>优先安全", created_at: Date.now() }],
+      rounds: [{ round: 1, task_id: "tsk_r1", state: "completed", wakeup_task_id: null, subtask_ids: ["tsk_sub_1"] }],
+    },
+    coordinators: [],
+    tasks: [
+      {
+        id: "tsk_r1",
+        context_id: "ctx_ux_1",
+        source: "coordinator",
+        from_node: "owner",
+        to_agent_id: "leader-main",
+        title: "第1轮",
+        state: "completed",
+        created_at: Date.now() - 5000,
+        completed_at: Date.now() - 4000,
+        params: { coordinator: { enabled: true, _origin: "hub:coordinator:v1", root_task_id: "tsk_r1", round: 1, guide_offset: protoGoal.length } },
+        messages: [{ id: "msg_1", kind: "dispatch", from_node: "owner", body: protoFull, created_at: Date.now() - 5000 }],
+      },
+      {
+        id: "tsk_sub_1",
+        context_id: "ctx_ux_1",
+        parent_task_id: "tsk_r1",
+        source: "coordinator_subtask",
+        from_node: "leader-main",
+        to_agent_id: "worker-a",
+        title: "检查模块",
+        state: "working",
+        retry_count: 2,
+        created_at: Date.now() - 3000,
+        params: { _coord_subtask: { _origin: "hub:coordinator:v1", root_task_id: "tsk_r1", round_task_id: "tsk_r1", round: 1 } },
+        messages: [],
+      },
+    ],
+  };
+
+  const listEl = mockContainer();
+  const pagerEl = mockContainer();
+  const threadsContainer = {
+    innerHTML: "",
+    querySelector(sel) {
+      if (sel === "#thread-list") return listEl;
+      if (sel === "#thread-pager") return pagerEl;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  setState({
+    state: { agents, devices: [], tasks: activeDetail.tasks, threads: [{ context_id: "ctx_ux_1", title: "UX 协作测试", agents: ["leader-main", "worker-a"], task_count: 2, updated_at: Date.now(), states: { working: 1, completed: 1 }, coordinator: activeDetail.coordinator }], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] },
+    selectedThreadId: "ctx_ux_1",
+    selectedThreadDetail: activeDetail,
+  });
+  renderThreadsView(threadsContainer, () => {});
+  assert.ok(threadsContainer.innerHTML.includes('data-toggle-msg-protocol="msg_1"'), "可信轮次 dispatch 应提供协议原文切换按钮");
+  assert.equal(threadsContainer.innerHTML.includes("仅供内部协议"), false, "默认视图应折叠协议指引噪音");
+  assert.ok(threadsContainer.innerHTML.includes("跳过此节点"), "过程树运行中协作子任务按钮文案应为「跳过此节点」");
+  assert.ok(threadsContainer.innerHTML.includes("chip-retry") && threadsContainer.innerHTML.includes("重试×2"), "过程树应展示重试次数芯片");
+  assert.ok(threadsContainer.innerHTML.includes('data-coord-steer-form="ctx_ux_1"'), "活跃链应渲染给总管捎句话输入条");
+  assert.equal(threadsContainer.innerHTML.includes("<img src=x"), false, "待下轮生效的补充指示必须转义防 XSS");
+  assert.ok(threadsContainer.innerHTML.includes("&lt;img src=x onerror=alert(1)&gt;优先安全"));
+
+  // 最后一轮（current_round === max_rounds）隐藏捎话表单并给出友好提示
+  const finalRoundDetail = {
+    ...activeDetail,
+    coordinator: { ...activeDetail.coordinator, current_round: 6, max_rounds: 6 },
+  };
+  setState({ selectedThreadDetail: finalRoundDetail });
+  renderThreadsView(threadsContainer, () => {});
+  assert.equal(threadsContainer.innerHTML.includes('data-coord-steer-form="ctx_ux_1"'), false, "最后一轮应隐藏下轮生效捎话输入条");
+  assert.ok(threadsContainer.innerHTML.includes("当前已是最后一轮"), "最后一轮应提示结束后点击继续推进");
+
+  // 终态链展示「继续推进（+4 轮）」按钮
+  const doneDetail = {
+    ...activeDetail,
+    coordinator: { ...activeDetail.coordinator, status: "completed", pending_notes_count: 0, pending_owner_notes: [] },
+  };
+  setState({ selectedThreadDetail: doneDetail });
+  renderThreadsView(threadsContainer, () => {});
+  assert.ok(threadsContainer.innerHTML.includes('data-toggle-coord-continue="tsk_r1"') && threadsContainer.innerHTML.includes("继续推进（+4 轮）"));
+
+  // 3) 零门槛发起配置：dispatch-modal 默认折叠高级护栏，schedule-form 在 checkEnabled=true 或非默认参数时自动展开
+  const prevDoc = globalThis.document;
+  globalThis.document = { getElementById: () => null, querySelector: () => null };
+  try {
+    resetDispatchModalState();
+    setState({
+      showDispatchModal: true,
+      dispatchMode: "quick",
+      dispatchPlaybookId: "",
+      dispatchPreselect: ["leader-main"],
+      state: { agents, devices: [], tasks: [], threads: [], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] },
+    });
+    const dispatchEl = mockContainer();
+    renderDispatchModal(dispatchEl, async () => {});
+    assert.ok(dispatchEl.innerHTML.includes("已启用默认护栏：最多 8 轮 · 12 个子任务，可直接发起"));
+    assert.equal(dispatchEl.innerHTML.includes('<details class="adv-details" open>'), false, "派单弹窗默认高级护栏应折叠");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+
+  const defaultDraft = createHubFormDraft({
+    prefill: { steps: [{ agents: ["leader-main"] }], coordinator: { enabled: true }, input_text: "go" },
+  });
+  const defaultSchedHtml = renderHubCoordinatorSection(defaultDraft, agents);
+  assert.ok(defaultSchedHtml.includes("已启用默认护栏：最多 8 轮 · 12 个子任务，可直接发起"));
+  assert.equal(defaultSchedHtml.includes('<details class="adv-details" open>'), false, "定时表单默认配置下护栏应折叠");
+
+  const checkDraft = createHubFormDraft({
+    prefill: { steps: [{ agents: ["leader-main"] }], coordinator: { enabled: true }, input_text: "go" },
+  });
+  checkDraft.check.enabled = true;
+  const checkSchedHtml = renderHubCoordinatorSection(checkDraft, agents);
+  assert.ok(checkSchedHtml.includes('<details class="adv-details" open>'), "定时表单开启数据源检查时必须自动展开护栏与必填白名单");
+
+  const customDraft = createHubFormDraft({
+    prefill: { steps: [{ agents: ["leader-main"] }], coordinator: { enabled: true, max_rounds: 10 }, input_text: "go" },
+  });
+  const customSchedHtml = renderHubCoordinatorSection(customDraft, agents);
+  assert.ok(customSchedHtml.includes('<details class="adv-details" open>'), "存在非默认配置时应自动展开护栏面板");
+  assert.ok(customSchedHtml.includes("最多 10 轮 · 12 个子任务"), "自定义参数下护栏摘要应动态展示真实数值");
+});
