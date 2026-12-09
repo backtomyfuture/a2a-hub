@@ -109,7 +109,8 @@ export function serializeAgent(row, extra = {}) {
     platform: row.platform,
     summary: row.summary,
     note: row.note,
-    skills: parseJson(row.skills_json, []),
+    // 为兼容老客户端保留空数组字段；skills_json 历史列保留但产品路径不再读取。
+    skills: [],
     tools: parseJson(row.tools_json, []),
     models: parseJson(row.models_json, []),
     capabilities_reported: Boolean(row.capabilities_reported),
@@ -249,6 +250,14 @@ export function serializeTaskSummary(row) {
 
 export function serializePlaybook(row) {
   if (!row) return null;
+  const rawSteps = parseJson(row.steps_json, []);
+  const steps = Array.isArray(rawSteps)
+    ? rawSteps.map((s) => {
+        if (!s || typeof s !== "object" || !Object.prototype.hasOwnProperty.call(s, "skill_hints")) return s;
+        const { skill_hints: _ignored, ...rest } = s;
+        return rest;
+      })
+    : [];
   return {
     id: row.id,
     name: row.name,
@@ -256,7 +265,7 @@ export function serializePlaybook(row) {
     category: row.category || "general",
     description: row.description || "",
     builtin: Boolean(row.builtin),
-    steps: parseJson(row.steps_json, []),
+    steps,
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
   };

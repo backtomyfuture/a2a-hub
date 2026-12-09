@@ -166,6 +166,10 @@ test("Device Workers Management: worker-presets、本机 Worker 热增改删落�
 
     const presetsRes = await owner.get("/api/v1/worker-presets");
     assert.ok(Array.isArray(presetsRes.presets) && presetsRes.presets.length >= 27);
+    for (const preset of presetsRes.presets) {
+      assert.equal(Object.prototype.hasOwnProperty.call(preset, "skills"), false, `worker-presets(${preset.key}) 不应包含 skills`);
+      assert.ok(Array.isArray(preset.tools) && preset.tools.length > 0, `worker-presets(${preset.key}) 应保留 tools`);
+    }
     for (const k of ["amp", "droid", "agy", "grok", "cursor", "codebuddy", "copilot", "qwen", "kimi", "kiro", "cline", "kilo", "t3"]) {
       assert.ok(presetsRes.presets.some((p) => p.key === k), `presets 应包含 ${k}`);
     }
@@ -190,7 +194,7 @@ test("Device Workers Management: worker-presets、本机 Worker 热增改删落�
     assert.ok(Array.isArray(scanLocal.added));
     assert.ok(Number(scanLocal.total) >= 0);
 
-    // 1) 为本机新增自定义 Worker：立即写入 workers.json 并同步上线
+    // 1) 为本机新增自定义 Worker：立即写入 workers.json 并同步上线（传入 skills 应静默忽略且不落盘）
     const addLocal = await owner.post(`/api/v1/devices/${encodeURIComponent(localDev.id)}/workers`, {
       key: "my-script",
       name: "自定义构建脚本",
@@ -200,9 +204,12 @@ test("Device Workers Management: worker-presets、本机 Worker 热增改删落�
       skills: "build,test",
     });
     assert.equal(addLocal.local, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(addLocal.worker, "skills"), false);
     const localAgentId = `${localDev.id}--my-script`;
     const workersAfterAdd = JSON.parse(fs.readFileSync(path.join(dir, "workers.json"), "utf8"));
-    assert.ok(workersAfterAdd.some((w) => w.key === "my-script" && w.command === "echo {prompt}"));
+    const addedDisk = workersAfterAdd.find((w) => w.key === "my-script" && w.command === "echo {prompt}");
+    assert.ok(addedDisk);
+    assert.equal(Object.prototype.hasOwnProperty.call(addedDisk, "skills"), false);
 
     // 2) 编辑本机 Worker 应同步回写 workers.json
     await owner.patch(`/api/v1/agents/${encodeURIComponent(localAgentId)}`, {
@@ -221,15 +228,17 @@ test("Device Workers Management: worker-presets、本机 Worker 热增改删落�
     const workersAfterDel = JSON.parse(fs.readFileSync(path.join(dir, "workers.json"), "utf8"));
     assert.equal(workersAfterDel.some((w) => w.key === "my-script"), false);
 
-    // 4) 为远端设备添加 Worker：绝不跨网络推命令，而是返回安全的 ah workers add 命令
+    // 4) 为远端设备添加 Worker：绝不跨网络推命令，而是返回安全的 ah workers add 命令（且不拼 --skills）
     await owner.post("/api/v1/devices", { id: "remote-box", name: "Remote Box" });
     const addRemote = await owner.post("/api/v1/devices/remote-box/workers", {
       key: "remote-bash",
       name: "Remote Worker",
       command: "node run.mjs {prompt}",
       cwd: "/opt/work",
+      skills: "build,test",
     });
     assert.equal(addRemote.local, false);
+    assert.equal(addRemote.cli_command.includes("--skills"), false);
     assert.ok(addRemote.cli_command.startsWith("ah workers add "));
     assert.ok(
       addRemote.cli_command.includes("--key 'remote-bash'") || addRemote.cli_command.includes('--key "remote-bash"'),
@@ -622,6 +631,65 @@ test("POST /api/v1/devices: 自动防重（避开电脑/Agent/超长截断）、
 
     const listAfter = await owner.get("/api/v1/devices");
     assert.equal(listAfter.devices.length, 5);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #117 HTTP 回归: /api/v1/agents/register 收到 skills 静默忽略且不覆盖老库列、列表返回 skills: []", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-reg-skills-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "reg_owner_tok" },
+    withDeviceDaemon: false,
+  });
+  try {
+    const owner = new GatewayClient(rt.url, { token: "reg_owner_tok" });
+    const created = await owner.post("/api/v1/agents", {
+      id: "http-worker",
+      name: "HTTP Worker",
+      platform: "generic-http",
+      summary: "普通执行节点",
+      skills: ["ignored-on-create"],
+      tools: ["web"],
+    });
+    assert.deepEqual(created.agent.skills, []);
+    assert.deepEqual(created.agent.tools, ["web"]);
+    assert.equal(
+      rt.store.db.prepare("SELECT skills_json FROM agents WHERE id = ?").get("http-worker").skills_json,
+      "[]"
+    );
+
+    const agentClient = new GatewayClient(rt.url, { token: created.token });
+    const reg1 = await agentClient.post("/api/v1/agents/register", {
+      summary: "普通执行节点",
+      skills: ["coding", "general"],
+    });
+    assert.equal(reg1.ok, true);
+    assert.deepEqual(reg1.agent.skills, []);
+    assert.equal(
+      rt.store.db.prepare("SELECT skills_json FROM agents WHERE id = ?").get("http-worker").skills_json,
+      "[]"
+    );
+
+    // 模拟历史数据库遗留 skills_json = '["legacy"]' 的老 Agent
+    rt.store.db.prepare("UPDATE agents SET skills_json = ? WHERE id = ?").run('["legacy"]', "http-worker");
+    const seqBefore = rt.store.currentSeq();
+    const reg2 = await agentClient.post("/api/v1/agents/register", {
+      skills: ["new-skill"],
+    });
+    assert.equal(reg2.ok, true);
+    assert.deepEqual(reg2.agent.skills, [], "对外接口始终返回 skills: []");
+    assert.equal(
+      rt.store.db.prepare("SELECT skills_json FROM agents WHERE id = ?").get("http-worker").skills_json,
+      '["legacy"]',
+      "历史库 skills_json 列不被覆盖"
+    );
+    assert.equal(rt.store.currentSeq(), seqBefore, "仅传 skills 的 /register 不应触发无意义 seq 递增");
+    const listed = (await owner.get("/api/v1/agents")).agents.find((a) => a.id === "http-worker");
+    assert.deepEqual(listed.skills, []);
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

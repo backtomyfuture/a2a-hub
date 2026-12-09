@@ -17,7 +17,6 @@ POST /api/v1/agents/register
 {
   "id": "<your_agent_id>",
   "summary": "你擅长的任务一句话说明",
-  "skills": ["search", "writing"],
   "default_model": "grok-3"
 }
 ```

@@ -95,7 +95,7 @@ export function renderAddWorkerModal(root, refreshFn) {
             </div>
 
             <details class="adv-details">
-              <summary>${isLocal ? "高级运行选项（工作目录 / 默认模型 / 思考等级 / 技能标签）" : "高级运行选项（工作目录 / 继续对话命令 / 技能标签）"}</summary>
+              <summary>${isLocal ? "高级运行选项（工作目录 / 默认模型 / 思考等级）" : "高级运行选项（工作目录 / 继续对话命令）"}</summary>
               <div class="stack-md">
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
                   <label class="field">
@@ -129,10 +129,6 @@ export function renderAddWorkerModal(root, refreshFn) {
                       </div>`
                     : `<div class="muted" style="font-size:12px">默认模型与思考等级由中台统一管理，远端 Worker 上线后可在 Agent 详情抽屉中配置。</div>`
                 }
-                <label class="field">
-                  <span>擅长领域标签（逗号分隔）</span>
-                  <input type="text" name="skills" placeholder="coding, git" />
-                </label>
               </div>
             </details>
             <input type="hidden" name="model_flag" value="" />
@@ -229,7 +225,6 @@ export function renderAddWorkerModal(root, refreshFn) {
     if (thinkingSel) {
       thinkingSel.value = p.default_thinking || "";
     }
-    formEl.querySelector('input[name="skills"]').value = (p.skills || []).join(", ");
     formEl.querySelector('input[name="model_flag"]').value = p.model_flag || "";
     formEl.querySelector('input[name="platform"]').value = p.platform || "cli";
   });
@@ -249,7 +244,6 @@ export function renderAddWorkerModal(root, refreshFn) {
         default_thinking: String(fd.get("default_thinking") || "").trim(),
         model_flag: String(fd.get("model_flag") || "").trim(),
         platform: String(fd.get("platform") || "cli").trim(),
-        skills: String(fd.get("skills") || ""),
         approval_policy: String(fd.get("approval_policy") || "never"),
       });
       if (res.local) {

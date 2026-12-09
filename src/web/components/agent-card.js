@@ -70,12 +70,6 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
   const footTitle = [statusText, commandError, footMeta, formatRelativeTime(agent.last_seen_at)].filter(Boolean).join(" · ");
 
   const summary = agent.summary || "还没写擅长什么 — 点这里补充说明";
-  const tags = [
-    ...(Array.isArray(agent.skills) ? agent.skills : []),
-    ...(Array.isArray(agent.tools) ? agent.tools.map((t) => `tool:${t}`) : []),
-  ];
-  const visibleTags = tags.slice(0, 4);
-  const extraCount = Math.max(0, tags.length - visibleTags.length);
 
   const live = getAgentLiveTaskSummary(agent, tasks);
 
@@ -88,6 +82,13 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
         : modelInfo.source === "detected"
           ? `<span class="chip chip-model is-detected" title="跟随终端自身默认模型">默认 · ${escapeHtml(modelInfo.model)}</span>`
           : "";
+
+  const thinkingChipHtml = agent.default_thinking
+    ? `<span class="chip chip-thinking" title="默认思考等级">${escapeHtml(agent.default_thinking)}</span>`
+    : "";
+  const chipRowHtml = modelChipHtml || thinkingChipHtml
+    ? `<div class="chip-row">${modelChipHtml}${thinkingChipHtml}</div>`
+    : "";
 
   return `
     <article class="agent-card ${compactInDevice ? "is-in-device" : ""} ${agent.enabled ? "" : "is-paused"}" data-open-agent="${escapeHtml(agent.id)}">
@@ -106,12 +107,7 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
 
       ${commandError ? `<div class="agent-running is-warn truncate" title="${escapeHtml(commandError)}"><span class="status-dot is-warn"></span>${escapeHtml(commandError)}</div>` : ""}
 
-      <div class="chip-row">
-        ${modelChipHtml}
-        ${agent.default_thinking ? `<span class="chip chip-thinking" title="默认思考等级">${escapeHtml(agent.default_thinking)}</span>` : ""}
-        ${visibleTags.map((tag) => `<span class="chip">#${escapeHtml(tag)}</span>`).join("")}
-        ${extraCount > 0 ? `<span class="chip">+${extraCount}</span>` : ""}
-      </div>
+      ${chipRowHtml}
 
       ${renderLiveTaskBanner(live)}
 

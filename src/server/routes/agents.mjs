@@ -99,7 +99,6 @@ export async function handleAgentRoutes(ctx) {
       platform: tpl.id,
       summary: String(body.summary || tpl.summary_hint || ""),
       note: String(body.note || ""),
-      skills: Array.isArray(body.skills) ? body.skills : [],
       tools: Array.isArray(body.tools) ? body.tools : [],
       ...(Array.isArray(body.models) ? { models: body.models } : {}),
       ...(Array.isArray(body.model_catalog) ? { model_catalog: body.model_catalog } : {}),
@@ -153,7 +152,6 @@ export async function handleAgentRoutes(ctx) {
     const patch = {};
     if (body.name) patch.name = String(body.name);
     if (body.summary !== undefined) patch.summary = String(body.summary);
-    if (Array.isArray(body.skills)) patch.skills = body.skills;
     if (Array.isArray(body.tools)) patch.tools = body.tools;
     if (Array.isArray(body.models)) patch.models = body.models;
     if (Array.isArray(body.model_catalog)) patch.model_catalog = body.model_catalog;
@@ -259,6 +257,7 @@ export async function handleAgentRoutes(ctx) {
         return sendError(res, 400, `非法模型参数: ${String(body.detected_model).slice(0, 40)}`, "invalid_model");
       }
       const patch = { ...body };
+      delete patch.skills;
       if (patch.default_model !== undefined) patch.default_model = String(patch.default_model ?? "").trim();
       if (patch.detected_model !== undefined) patch.detected_model = String(patch.detected_model ?? "").trim();
       if (patch.default_thinking !== undefined) {
@@ -300,7 +299,6 @@ export async function handleAgentRoutes(ctx) {
           if (patch.name !== undefined) { cur.name = String(patch.name); localChanged = true; }
           if (patch.summary !== undefined) { cur.summary = String(patch.summary); localChanged = true; }
           if (patch.role !== undefined) { cur.role = String(patch.role); localChanged = true; }
-          if (Array.isArray(patch.skills)) { cur.skills = patch.skills; localChanged = true; }
           if (Array.isArray(patch.models)) { cur.models = updated.models; localChanged = true; }
           if (patch.thinking_levels !== undefined) { cur.thinking_levels = updated.thinking_levels; localChanged = true; }
           if (patch.approval_policy !== undefined) { cur.approval_policy = String(patch.approval_policy); localChanged = true; }

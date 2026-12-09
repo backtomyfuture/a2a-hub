@@ -18,8 +18,7 @@ Content-Type: application/json
 
 {
   "id": "<your_agent_id>",
-  "summary": "云端主调度 Agent，负责目标拆解与汇总",
-  "skills": ["planning", "orchestration"]
+  "summary": "云端主调度 Agent，负责目标拆解与汇总"
 }
 ```
 
@@ -28,7 +27,7 @@ Content-Type: application/json
 GET /api/v1/agents?enabled=1
 GET /api/v1/status/brief
 ```
-返回每个 Agent 的 `id`、`name`、`role`、`summary`（能力定位）、`skills`、`default_model`、`default_model_invalid`（中台指定模型是否不在最新可用目录中）、`detected_model`（本机工具探测到的当前默认模型）、`default_thinking`、`detected_thinking`、`thinking_levels`（支持的思考等级列表）、`models` / `model_catalog`、`online`、`enabled`、`queue_depth`（当前排队任务数）与 `active_task_id`；支持 `?enabled=1` / `?online=1` 过滤。`GET /api/v1/status/brief`（MCP 对应 `a2a_inspect(view="overview")`）可一跳获取中台健康简报（在线/离线设备、待审批/待回复与异常定时）。只向 `enabled: true` 的节点派单；跨电脑节点无需关心其物理路由，中台自动通过设备通道送达。
+返回每个 Agent 的 `id`、`name`、`role`、`summary`（能力定位）、`default_model`、`default_model_invalid`（中台指定模型是否不在最新可用目录中）、`detected_model`（本机工具探测到的当前默认模型）、`default_thinking`、`detected_thinking`、`thinking_levels`（支持的思考等级列表）、`models` / `model_catalog`、`online`、`enabled`、`queue_depth`（当前排队任务数）与 `active_task_id`；支持 `?enabled=1` / `?online=1` 过滤（响应中 `skills` 仅为兼容旧客户端保留的空数组，不参与派单；选人请依据 `name`、`role`、`summary`、`online`、`enabled`、`queue_depth` 与模型/思考能力，不要按技能标签选人）。`GET /api/v1/status/brief`（MCP 对应 `a2a_inspect(view="overview")`）可一跳获取中台健康简报（在线/离线设备、待审批/待回复与异常定时）。只向 `enabled: true` 的节点派单；跨电脑节点无需关心其物理路由，中台自动通过设备通道送达。
 
 ## 3. 单点派单与多 Agent 并发扇出
 ```http

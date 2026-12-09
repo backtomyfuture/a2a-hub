@@ -229,7 +229,6 @@ export async function handleDeviceRoutes(ctx) {
         name: spec.name,
         platform: spec.platform,
         summary: spec.summary,
-        skills: spec.skills,
         tools: spec.tools,
         models,
         default_model: "",
@@ -412,12 +411,6 @@ export async function handleDeviceRoutes(ctx) {
         ? String(body.detected_model || "").trim()
         : (isLocalHub && spec ? detectDefaultModel(spec.key) : "");
 
-    const skills = Array.isArray(body.skills)
-      ? body.skills.map((s) => String(s).trim()).filter(Boolean)
-      : String(body.skills || "")
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
     const explicitDefaultModel = String(body.default_model || "").trim();
     const workerObj = {
       key,
@@ -425,7 +418,6 @@ export async function handleDeviceRoutes(ctx) {
       role: body.role === "leader" ? "leader" : "worker",
       platform,
       summary: String(body.summary || "").trim(),
-      skills,
       tools: Array.isArray(body.tools) ? body.tools.map((s) => String(s).trim()).filter(Boolean) : [],
       models: Array.isArray(body.models) ? body.models.map((s) => String(s).trim()).filter(Boolean) : [],
       default_model: explicitDefaultModel,
@@ -488,7 +480,6 @@ export async function handleDeviceRoutes(ctx) {
     if (workerObj.cwd && workerObj.cwd !== "~") cliParts.push(`--cwd ${shellQuote(workerObj.cwd)}`);
     if (workerObj.summary) cliParts.push(`--summary ${shellQuote(workerObj.summary)}`);
     if (workerObj.model_flag) cliParts.push(`--model-flag ${shellQuote(workerObj.model_flag)}`);
-    if (workerObj.skills.length) cliParts.push(`--skills ${shellQuote(workerObj.skills.join(","))}`);
     if (workerObj.approval_policy !== "never") cliParts.push(`--approval ${shellQuote(workerObj.approval_policy)}`);
     const modelNotice =
       explicitDefaultModel || defaultThinking
@@ -515,7 +506,7 @@ export async function handleDeviceRoutes(ctx) {
     const isLocalHubDevice = Boolean(hubDeviceId && devId === hubDeviceId);
     let workers;
     if (isLocalHubDevice) {
-      // 安全边界：本机 Hub 设备的 Worker 清单与名称/角色/技能/审批策略严格只信磁盘 workers.json，
+      // 安全边界：本机 Hub 设备的 Worker 清单与名称/角色/审批策略严格只信磁盘 workers.json，
       // 严禁通过请求体增删本机 Worker 或篡改配置；仅对磁盘已有同 key Worker 合并本机守护进程上报的 command_error 与能力目录。
       const incomingByKey = new Map(
         (Array.isArray(body.workers) ? body.workers : [])

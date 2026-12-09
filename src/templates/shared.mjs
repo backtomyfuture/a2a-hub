@@ -61,7 +61,6 @@ export function registerPayloadJson(agent, tpl) {
       id: agent.id,
       name: agent.name,
       summary: agent.summary || tpl?.summary_hint || "",
-      skills: agent.skills?.length ? agent.skills : ["general"],
       tools: agent.tools || [],
     })
   );

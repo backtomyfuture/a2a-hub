@@ -268,7 +268,6 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
           ["approval_policy", "never"],
           ["default_model", "anthropic/claude-4"],
           ["default_thinking", "high"],
-          ["skills", "coding"],
           ["cwd", "~"],
           ["command", "opencode run"],
           ["resume_command", ""],
@@ -281,6 +280,9 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
     assert.equal(calls[1].method, "PATCH");
     assert.equal(calls[1].body.default_model, "anthropic/claude-4");
     assert.equal(calls[1].body.default_thinking, "high");
+    assert.equal("skills" in calls[1].body, false, "agent-drawer 提交体不得包含 skills 键");
+    assert.equal(root.innerHTML.includes('name="skills"'), false, "agent-drawer 不得渲染 skills 输入框");
+    assert.equal(root.innerHTML.includes("擅长标签"), false, "agent-drawer 不得渲染擅长标签文案");
 
     // 切换为不支持 thinking_levels 的 device-worker，保存时不得覆写清空 default_thinking（P1-3 回归）
     const formEl2 = makeMockElement();
@@ -377,7 +379,6 @@ test("Phase 3 Web: add-worker-modal 默认留空、预设动态 placeholder 与 
       resume_command: makeMockElement(),
       summary: makeMockElement(),
       default_model: makeMockElement(),
-      skills: makeMockElement(),
       model_flag: makeMockElement(),
       platform: makeMockElement(),
       default_thinking: makeMockElement({ value: "" }),
@@ -409,6 +410,9 @@ test("Phase 3 Web: add-worker-modal 默认留空、预设动态 placeholder 与 
     assert.ok(root.innerHTML.includes('id="add-worker-thinking-box" class="field hidden"'));
     assert.ok(root.innerHTML.includes('<select name="default_thinking">'));
     assert.ok(root.innerHTML.includes('<datalist id="add-worker-model-list">'));
+    assert.equal(root.innerHTML.includes('name="skills"'), false, "add-worker-modal 不得渲染 skills 输入框");
+    assert.equal(root.innerHTML.includes("擅长领域标签"), false, "add-worker-modal 不得渲染擅长领域标签");
+    assert.equal(root.innerHTML.includes("技能标签"), false, "add-worker-modal 标题不得包含技能标签");
 
     await presetSel.dispatch("change");
     assert.equal(inputs.default_model.value, "", "选内置预设后 default_model 应留空，绝不静默预填锁死");
@@ -429,7 +433,6 @@ test("Phase 3 Web: add-worker-modal 默认留空、预设动态 placeholder 与 
           ["default_thinking", "high"],
           ["model_flag", "--model"],
           ["platform", "claude-code"],
-          ["skills", "coding"],
           ["approval_policy", "never"],
         ]);
       }
@@ -440,6 +443,7 @@ test("Phase 3 Web: add-worker-modal 默认留空、预设动态 placeholder 与 
     assert.equal(calls[0].url, "/api/v1/devices/mac/workers");
     assert.equal(calls[0].body.default_thinking, "high");
     assert.equal(calls[0].body.default_model, "");
+    assert.equal("skills" in calls[0].body, false, "add-worker-modal 提交体不得包含 skills 键");
   } finally {
     globalThis.fetch = prevFetch;
     globalThis.document = prevDocument;
@@ -951,7 +955,6 @@ test("Stage 3 Web: utils 纯函数、抽屉不锁死默认模型、agy 内嵌隐
           ["approval_policy", "never"],
           ["default_model", ""],
           ["default_thinking", "high"],
-          ["skills", ""],
         ]);
       }
       get(k) { return this.map.get(k) ?? null; }

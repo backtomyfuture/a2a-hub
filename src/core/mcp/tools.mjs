@@ -30,7 +30,7 @@ const COORDINATOR_SCHEMA_PROP = {
 const TOOL_REGISTER = {
   name: "a2a_register",
   description:
-    "向 a2a-hub 编排中台签到上线并刷新当前 Agent 的名片信息（显示名称、一句话能力定位 summary、技能标签 skills、默认模型）。",
+    "向 a2a-hub 编排中台签到上线并刷新当前 Agent 的名片信息（显示名称、一句话能力定位 summary、默认模型与能力目录）。",
   annotations: {
     title: "签到并刷新 Agent 名片",
     readOnlyHint: false,
@@ -47,11 +47,6 @@ const TOOL_REGISTER = {
       },
       name: { type: "string", description: "显示名称（可选）" },
       summary: { type: "string", description: "一句话能力定位与擅长任务说明（可选）" },
-      skills: {
-        type: "array",
-        items: { type: "string" },
-        description: "技能标签列表，如 ['coding', 'search']（可选）",
-      },
       models: {
         type: "array",
         items: {
@@ -218,7 +213,7 @@ const LEADER_TOOLS = [
   {
     name: "a2a_list_agents",
     description:
-      "查看 a2a-hub 全网可用 Agent 节点（含本机 CLI Worker 与云端/独立 Agent）的 ID、能力定位 summary、技能、在线状态与当前负载。派单前请先调用此工具。",
+      "查看 a2a-hub 全网可用 Agent 节点（含本机 CLI Worker 与云端/独立 Agent）的 ID、角色 role、能力定位 summary、模型目录、在线状态与当前负载（响应中 skills 仅为兼容旧客户端保留的空数组，不参与派单）。派单前请先调用此工具。",
     annotations: {
       title: "查看全网 Agent 节点",
       readOnlyHint: true,
