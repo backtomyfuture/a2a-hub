@@ -859,6 +859,12 @@ export function resolveT3SettingsPath(homeDir = os.homedir(), env = process.env)
   return path.join(homeDir, ".t3", "userdata", "settings.json");
 }
 
+export function resolveT3CachesDir(homeDir = os.homedir(), env = process.env) {
+  const t3Home = String(env?.T3CODE_HOME || "").trim();
+  if (t3Home) return path.join(t3Home, "caches");
+  return path.join(homeDir, ".t3", "caches");
+}
+
 export function expandWorkerCwdPath(
   rawPath,
   { homeDir = os.homedir(), platform = process.platform, env = process.env, specKey = "" } = {}
@@ -882,7 +888,7 @@ export function getCliConfigPathsForWorker(worker, homeDir = os.homedir(), env =
   const needle = typeof worker === "string" ? worker : (worker?.platform || worker?.key || "");
   const spec = findCliSpec(needle) || (worker?.key ? findCliSpec(worker.key) : null);
   if (spec?.key === "t3") {
-    return [resolveT3SettingsPath(homeDir, env)];
+    return [resolveT3SettingsPath(homeDir, env), resolveT3CachesDir(homeDir, env)];
   }
   const parts = spec ? CLI_CONFIG_PATH_PARTS[spec.key] : null;
   if (!parts) return [];
@@ -1059,7 +1065,6 @@ export function detectDefaultThinking(key, homeDir = os.homedir(), env = process
 export function detectConfiguredModels(key, homeDir = os.homedir(), env = process.env) {
   if (key === "t3") {
     const s = readT3Settings(homeDir, env);
-    if (!s || typeof s !== "object") return [];
     const out = [];
     const seen = new Set();
     const push = (raw) => {
@@ -1069,27 +1074,69 @@ export function detectConfiguredModels(key, homeDir = os.homedir(), env = proces
         out.push(clean);
       }
     };
-    push(formatT3ModelSelection(s.defaultModelSelection));
-    if (s.projectSettingsOverrides && typeof s.projectSettingsOverrides === "object") {
-      for (const projCfg of Object.values(s.projectSettingsOverrides)) {
-        push(formatT3ModelSelection(projCfg?.defaultModelSelection));
+    const disabledInstances = new Set();
+    if (s && typeof s === "object") {
+      push(formatT3ModelSelection(s.defaultModelSelection));
+      if (s.projectSettingsOverrides && typeof s.projectSettingsOverrides === "object") {
+        for (const projCfg of Object.values(s.projectSettingsOverrides)) {
+          push(formatT3ModelSelection(projCfg?.defaultModelSelection));
+        }
+      }
+      if (Array.isArray(s.providerInstances)) {
+        for (const p of s.providerInstances) {
+          if (p && p.enabled === false && p.id) disabledInstances.add(String(p.id).trim());
+        }
+      } else if (s.providerInstances && typeof s.providerInstances === "object") {
+        for (const [instId, cfg] of Object.entries(s.providerInstances)) {
+          if (cfg && cfg.enabled === false) disabledInstances.add(String(instId || "").trim());
+        }
       }
     }
-    const enabledInstances = Array.isArray(s.providerInstances)
-      ? new Set(s.providerInstances.filter((p) => p && p.enabled !== false && p.id).map((p) => String(p.id).trim()))
-      : null;
-    if (s.providerModelPreferences && typeof s.providerModelPreferences === "object") {
-      for (const [instId, pref] of Object.entries(s.providerModelPreferences)) {
-        const cleanInst = String(instId || "").trim();
-        if (!cleanInst || /\s/.test(cleanInst)) continue;
-        if (enabledInstances && !enabledInstances.has(cleanInst)) continue;
-        const hidden = new Set(Array.isArray(pref?.hiddenModels) ? pref.hiddenModels.map((m) => String(m || "").trim()) : []);
-        const ordered = Array.isArray(pref?.modelOrder) ? pref.modelOrder : [];
-        for (const m of ordered) {
-          const slug = String(m || "").trim();
-          if (!slug || hidden.has(slug)) continue;
-          push(`${cleanInst}/${slug}`);
+    const prefs = s && typeof s.providerModelPreferences === "object" && s.providerModelPreferences ? s.providerModelPreferences : {};
+    const cachedInsts = new Set();
+    // 优先读取 ~/.t3/caches/*.json 中 T3 Code 已就绪 provider 的实时模型目录，并结合 settings.json 的 hiddenModels / modelOrder 过滤排序
+    const cachesDir = resolveT3CachesDir(homeDir, env);
+    try {
+      if (fs.existsSync(cachesDir)) {
+        const files = fs.readdirSync(cachesDir).filter((f) => f.endsWith(".json")).sort();
+        for (const file of files) {
+          const cache = readJsonIfExists(path.join(cachesDir, file), null);
+          if (!cache || typeof cache !== "object") continue;
+          const instId = String(cache.instanceId || path.basename(file, ".json")).trim();
+          if (!instId || /\s/.test(instId)) continue;
+          cachedInsts.add(instId);
+          if (cache.enabled !== true || cache.status !== "ready" || disabledInstances.has(instId)) continue;
+          const pref = prefs[instId];
+          const hidden = new Set(Array.isArray(pref?.hiddenModels) ? pref.hiddenModels.map((m) => String(m || "").trim()) : []);
+          const cacheSlugs = [];
+          const cacheSlugSet = new Set();
+          for (const item of Array.isArray(cache.models) ? cache.models : []) {
+            const slug = String(item?.slug || item?.id || "").trim();
+            if (!slug || hidden.has(slug) || cacheSlugSet.has(slug)) continue;
+            cacheSlugSet.add(slug);
+            cacheSlugs.push(slug);
+          }
+          const ordered = Array.isArray(pref?.modelOrder) ? pref.modelOrder : [];
+          for (const m of ordered) {
+            const slug = String(m || "").trim();
+            if (slug && cacheSlugSet.has(slug)) push(`${instId}/${slug}`);
+          }
+          for (const slug of cacheSlugs) {
+            push(`${instId}/${slug}`);
+          }
         }
+      }
+    } catch {}
+    // 兜底：若尚无 caches 文件，则回退读取 settings.json 中手动排序过的 modelOrder
+    for (const [instId, pref] of Object.entries(prefs)) {
+      const cleanInst = String(instId || "").trim();
+      if (!cleanInst || /\s/.test(cleanInst) || cachedInsts.has(cleanInst) || disabledInstances.has(cleanInst)) continue;
+      const hidden = new Set(Array.isArray(pref?.hiddenModels) ? pref.hiddenModels.map((m) => String(m || "").trim()) : []);
+      const ordered = Array.isArray(pref?.modelOrder) ? pref.modelOrder : [];
+      for (const m of ordered) {
+        const slug = String(m || "").trim();
+        if (!slug || hidden.has(slug)) continue;
+        push(`${cleanInst}/${slug}`);
       }
     }
     return out;
@@ -1637,6 +1684,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
   if (!worker || !worker.key) return worker;
   const {
     homeDir = os.homedir(),
+    env = process.env,
     commandError = undefined,
     probedCatalog = null,
     probedDefaultModel = "",
@@ -1649,7 +1697,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
 
   // 始终实时重读本机配置，不复用 worker.detected_model 旧缓存
   const liveDetectedModel = spec
-    ? detectDefaultModel(spec.key, homeDir)
+    ? detectDefaultModel(spec.key, homeDir, env)
     : sanitizeDetectedModel(worker.detected_model || "");
   const probedObjDefault =
     probedCatalog && !Array.isArray(probedCatalog) && typeof probedCatalog === "object"
@@ -1658,7 +1706,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
   const probedDef = sanitizeDetectedModel(probedDefaultModel || probedObjDefault || "");
   const detectedModel = liveDetectedModel || probedDef || "";
   const detectedThinking = spec
-    ? detectDefaultThinking(spec.key, homeDir)
+    ? detectDefaultThinking(spec.key, homeDir, env)
     : normalizeThinkingLevel(worker.detected_thinking || "");
 
   const rawLevels = Array.isArray(worker.thinking_levels)
@@ -1687,7 +1735,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     finalReported = false;
     modelCatalog = [];
     if (spec) {
-      const configured = detectConfiguredModels(spec.key, homeDir);
+      const configured = detectConfiguredModels(spec.key, homeDir, env);
       const base = spec.modelsCommand?.length
         ? [detectedModel, ...(Array.isArray(worker.models) ? worker.models : [])]
         : [detectedModel, ...configured, ...(spec.defaultModels || [])];

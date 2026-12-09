@@ -1311,6 +1311,71 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       "claudeAgent/claude-sonnet-4-6",
     ]);
 
+    // 4c) 真实 T3 结构：caches/*.json 提供就绪 provider 模型，settings.json providerInstances 为对象映射且 modelOrder 为空
+    const t3CacheHome = path.join(tmpDir, "t3-cache-home");
+    fs.mkdirSync(path.join(t3CacheHome, "userdata"), { recursive: true });
+    fs.mkdirSync(path.join(t3CacheHome, "caches"), { recursive: true });
+    fs.writeFileSync(
+      path.join(t3CacheHome, "userdata", "settings.json"),
+      JSON.stringify({
+        providerInstances: {
+          grok: { enabled: true },
+          pi: { enabled: true },
+          disabledInSettings: { enabled: false },
+        },
+        providerModelPreferences: {
+          grok: { hiddenModels: ["grok-4.6"], modelOrder: [] },
+          pi: { hiddenModels: ["hidden/model"], modelOrder: ["magpie/strata/qwen3.8"] },
+        },
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(t3CacheHome, "caches", "grok.json"),
+      JSON.stringify({
+        instanceId: "grok",
+        enabled: true,
+        status: "ready",
+        models: [{ slug: "grok-4.7" }, { slug: "grok-4.6" }],
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(t3CacheHome, "caches", "pi.json"),
+      JSON.stringify({
+        instanceId: "pi",
+        enabled: true,
+        status: "ready",
+        models: [{ slug: "default" }, { slug: "magpie/strata/qwen3.8" }, { slug: "hidden/model" }],
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(t3CacheHome, "caches", "cursor.json"),
+      JSON.stringify({
+        instanceId: "cursor",
+        enabled: false,
+        status: "disabled",
+        models: [{ slug: "cursor-small" }],
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(t3CacheHome, "caches", "disabledInSettings.json"),
+      JSON.stringify({
+        instanceId: "disabledInSettings",
+        enabled: true,
+        status: "ready",
+        models: [{ slug: "should-skip" }],
+      }),
+      "utf8"
+    );
+    assert.deepEqual(detectConfiguredModels("t3", tmpDir, { T3CODE_HOME: t3CacheHome }), [
+      "grok/grok-4.7",
+      "pi/magpie/strata/qwen3.8",
+      "pi/default",
+    ]);
+
     // 5) discoverLocalWorkers 渲染 t3 command、resume_command 与默认工作区 cwd
     const discovered = discoverLocalWorkers({
       whichFn: (b) => (b === "t3" ? "/Users/alice/.t3/bin/t3" : null),
