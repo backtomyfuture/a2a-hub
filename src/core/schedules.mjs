@@ -2944,14 +2944,14 @@ export class ScheduleService {
         this.store.db.prepare(`
           UPDATE tasks
           SET resolved_at = ?
-          WHERE schedule_id = ? AND state IN ('failed', 'rejected') AND resolved_at IS NULL
+          WHERE schedule_id = ? AND state IN ('failed', 'rejected', 'canceled') AND resolved_at IS NULL
             AND (to_agent_id = ? OR context_id = ?)
         `).run(now, String(scheduleId), String(agentId), String(lastTask.context_id));
       } else {
         this.store.db.prepare(`
           UPDATE tasks
           SET resolved_at = ?
-          WHERE to_agent_id = ? AND schedule_id = ? AND state IN ('failed', 'rejected') AND resolved_at IS NULL
+          WHERE to_agent_id = ? AND schedule_id = ? AND state IN ('failed', 'rejected', 'canceled') AND resolved_at IS NULL
         `).run(now, String(agentId), String(scheduleId));
       }
 

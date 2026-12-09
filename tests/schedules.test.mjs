@@ -3165,3 +3165,53 @@ test("schedules route: Hub 与总管自身 Edge 同名共存时 PUT/DELETE 未�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Edge schedule: retry-then-cancel 产生 canceled 任务后，/ack 必须同步消红恢复 healthy", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-sch-edge-cancel-ack-"));
+  const ownerToken = "ah_edge_cancel_owner_tok";
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    withDeviceDaemon: false,
+    env: { AH_API_TOKEN: ownerToken },
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: ownerToken });
+    const botRes = await owner.post("/api/v1/agents", {
+      id: "muse",
+      name: "Muse",
+      role: "leader",
+      platform: "generic-http",
+    });
+    const bot = new GatewayClient(rt.url, { token: botRes.token });
+
+    const failRun = await bot.post("/api/v1/schedules/mail-watch/runs", {
+      name: "个人邮箱重要邮件监控",
+      every: "10m",
+      error: "gws exited code 5",
+    });
+    const failedTaskId = failRun.task_id;
+    assert.ok(failedTaskId);
+
+    // 模拟在控制台概览点击「重新执行」后又取消该重试任务，再有后续 noop 打卡
+    const retried = await owner.post(`/api/v1/tasks/${failedTaskId}/retry`, {});
+    const canceledTaskId = retried.task.id;
+    await owner.post(`/api/v1/tasks/${canceledTaskId}/cancel`, { reason: "控制台概览取消任务" });
+    await bot.post("/api/v1/schedules/mail-watch/runs", { noop: true, summary: "无重要新邮件" });
+
+    let sch = (await owner.get("/api/v1/schedules")).schedules.find((s) => s.id === "mail-watch");
+    assert.equal(sch.health, "failing");
+    assert.equal(sch.last_run?.id, canceledTaskId);
+    assert.equal(sch.last_run?.state, "canceled");
+
+    // 机主点击「忽略异常」必须将 Edge 的 canceled 任务一并标为 resolved_at，不能卡死在 failing
+    await owner.ackSchedule("muse", "mail-watch");
+    sch = (await owner.get("/api/v1/schedules")).schedules.find((s) => s.id === "mail-watch");
+    assert.equal(sch.health, "healthy");
+    assert.ok(sch.last_run?.resolved_at);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
