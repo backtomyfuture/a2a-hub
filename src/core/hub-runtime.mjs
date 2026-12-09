@@ -286,6 +286,8 @@ export async function startHubRuntime({
       maxConcurrent: Number(cfg.maxConcurrent || 4) || 4,
       // 由 HubRuntime 统一持有本机 configDir 的清理定时器并注入完整活跃任务/线程保护集，避免与内嵌 DeviceDaemon 重复清理。
       manageLocalRetention: false,
+      // 本机 Hub 设备默认允许控制台勾选可信工作区（可用 AH_REMOTE_WORKSPACE_EDIT=0 关闭）；远端设备默认关闭。
+      allowRemoteWorkspaceEdit: true,
       env: appEnv,
       logger,
     });

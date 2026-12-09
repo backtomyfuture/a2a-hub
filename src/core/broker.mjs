@@ -3,6 +3,7 @@
 // 并依据活跃连接与名片轮询间隔 × 1.5 动态计算 Agent 与电脑设备的在线状态。
 
 export const MAX_LONGPOLL_SEC = 40;
+const WORKSPACE_APPLY_TTL_MS = 10 * 60 * 1000;
 
 export class LongPollBroker {
   constructor(store) {
@@ -14,6 +15,8 @@ export class LongPollBroker {
     this._liveAgents = new Map();
     // deviceId -> { requested_at, worker_key }（跨机一键刷新能力信号，复用长轮询零新连接）
     this._pendingDeviceRefresh = new Map();
+    // `${deviceId}\u0000${workerKey}` -> 待设备落盘的可信工作区名单（只含目录 name；内存级、短 TTL，Hub 重启即丢弃，控制台会显示未确认）
+    this._pendingWorkspaceApply = new Map();
   }
 
   currentSeq() {
@@ -134,6 +137,37 @@ export class LongPollBroker {
     this._pendingDeviceRefresh.delete(id);
     if (now - Number(req.requested_at || 0) > 24 * 3600 * 1000) return null;
     return req;
+  }
+
+  requestWorkspaceApply(deviceId, { workerKey, workspaces, requestId, operator = "owner", now = Date.now() }) {
+    const id = String(deviceId || "").trim();
+    this._pendingWorkspaceApply.set(`${id}\u0000${workerKey}`, {
+      request_id: requestId,
+      worker_key: workerKey,
+      workspaces,
+      operator,
+      requested_at: now,
+    });
+    for (const waiter of [...this._waiters]) {
+      if (waiter.scope === "device" && waiter.deviceId === id) {
+        waiter.resolve({
+          woke: true,
+          seq: this.currentSeq(),
+          event: { type: "device.workspace_apply_requested", deviceId: id, workerKey },
+        });
+      }
+    }
+  }
+
+  consumeWorkspaceApply(deviceId, { now = Date.now() } = {}) {
+    const prefix = `${String(deviceId || "").trim()}\u0000`;
+    const out = [];
+    for (const [key, req] of [...this._pendingWorkspaceApply]) {
+      if (!key.startsWith(prefix)) continue;
+      this._pendingWorkspaceApply.delete(key);
+      if (now - req.requested_at <= WORKSPACE_APPLY_TTL_MS) out.push(req);
+    }
+    return out;
   }
 
   waitForChange({

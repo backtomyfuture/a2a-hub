@@ -16,7 +16,8 @@ import {
   normalizeThinkingLevel,
   normalizeThinkingLevelsList,
 } from "./thinking.mjs";
-import { listWorkspacesForWorker, normalizeWorkspacesList, resolveT3TrustedFoldersPath } from "./workspace.mjs";
+import { buildT3WorkspaceState, sanitizeWorkspaceEditMeta } from "./workspace-edit.mjs";
+import { isT3Worker, listWorkspacesForWorker, normalizeWorkspacesList, resolveT3TrustedFoldersPath } from "./workspace.mjs";
 
 function readJsonIfExists(filePath, fallback = null) {
   try {
@@ -1786,6 +1787,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     omitCapabilityCard = false,
     workspaces = undefined,
     trustedFoldersResult = null,
+    workspaceEdit = undefined,
   } = opts || {};
   const spec = findCliSpec(worker.platform || worker.key);
 
@@ -1819,6 +1821,18 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
         ...(trustedFoldersResult ? { trustedFoldersResult } : {}),
         ...(execFileSyncFn ? { execFileSyncFn } : {}),
       });
+  // T3 Worker 额外上报可信工作区状态（只含 name 与原因码）；workspace_edit 由设备守护提供，缺省时沿用中台已存值。
+  if (isT3Worker(worker)) {
+    baseMeta.workspace_state = buildT3WorkspaceState(worker, {
+      homeDir,
+      env,
+      platform,
+      fsImpl,
+      ...(trustedFoldersResult ? { trustedFoldersResult } : {}),
+      ...(execFileSyncFn ? { execFileSyncFn } : {}),
+    });
+    if (workspaceEdit) baseMeta.workspace_edit = sanitizeWorkspaceEditMeta(workspaceEdit);
+  }
   return {
     key: worker.key,
     name: worker.name || worker.key,

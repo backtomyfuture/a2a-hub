@@ -47,6 +47,11 @@ export const api = {
       method: "POST",
       body: workerKey ? { worker_key: workerKey } : {},
     }),
+  setWorkspaceTrust: (deviceId, workerKey, workspaces) =>
+    apiFetch(
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/workers/${encodeURIComponent(workerKey)}/workspace-trust`,
+      { method: "POST", body: { workspaces } }
+    ),
   probeWorkerModels: (deviceId, workerKey) =>
     apiFetch(
       `/api/v1/devices/${encodeURIComponent(deviceId)}/workers/${encodeURIComponent(workerKey)}/probe-models`,
