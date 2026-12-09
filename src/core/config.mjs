@@ -345,6 +345,7 @@ export {
   probeCliModelCatalog,
   probeCliModels,
   resolveSpecBinary,
+  resolveT3ModelThinkingOption,
   resolveT3SettingsPath,
   sanitizeCommandError,
   validateWorkerCommand,

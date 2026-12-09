@@ -103,8 +103,34 @@ export function parseT3ModelSelection(raw) {
   return { valid: true, provider, model };
 }
 
+const T3_SELECT_FALLBACKS = {
+  low: ["low", "minimal"],
+  medium: ["medium", "low"],
+  high: ["high", "medium"],
+  max: ["max", "xhigh", "high"],
+};
+
+function pickT3OptionValue(norm, supportedValues) {
+  if (!Array.isArray(supportedValues) || supportedValues.length === 0) {
+    return norm;
+  }
+  const byLower = new Map();
+  for (const v of supportedValues) {
+    const s = String(v || "").trim();
+    if (s && !byLower.has(s.toLowerCase())) {
+      byLower.set(s.toLowerCase(), s);
+    }
+  }
+  const candidates = T3_SELECT_FALLBACKS[norm] || [norm];
+  for (const cand of candidates) {
+    const hit = byLower.get(cand);
+    if (hit) return hit;
+  }
+  return "";
+}
+
 // 按 CLI 声明式 thinking 规范生成安全命令行参数，不支持时优雅降级为空参数。
-export function buildThinkingArgs(thinkingSpec, level, { model = "" } = {}) {
+export function buildThinkingArgs(thinkingSpec, level, { model = "", t3OptionSpec = null } = {}) {
   const hasMode = Boolean(thinkingSpec && typeof thinkingSpec === "object" && thinkingSpec.mode && thinkingSpec.mode !== "none");
   const norm = normalizeThinkingLevel(level, { strict: false });
   if (!hasMode) {
@@ -115,16 +141,49 @@ export function buildThinkingArgs(thinkingSpec, level, { model = "" } = {}) {
   }
 
   if (thinkingSpec.mode === "t3-option") {
-    // T3 CLI 要求 --option 必须与 --provider 和 --model 同时传入，未显式指定 <provider>/<model> 时优雅降级不传参。
+    // T3 CLI 要求 --option 必须与 --provider 和 --model 同时传入，且 off 不传 --option。
+    if (norm === "off") {
+      return { args: "", effectiveLevel: "", supported: true };
+    }
     const sel = parseT3ModelSelection(model);
     if (!sel || !sel.valid) {
       return { args: "", effectiveLevel: "", supported: true };
     }
-    const isCodex = /codex/i.test(sel.provider);
-    const optionKey = isCodex ? "reasoningEffort" : "effort";
-    const codexMap = { off: "low", low: "low", medium: "medium", high: "high", max: "xhigh" };
+    if (t3OptionSpec && t3OptionSpec.found === true) {
+      const optKey = String(t3OptionSpec.key || "").trim();
+      if (!optKey) {
+        return { args: "", effectiveLevel: "", supported: true };
+      }
+      if (t3OptionSpec.type === "boolean") {
+        return {
+          args: `--option ${shellQuote(`${optKey}=true`)}`,
+          effectiveLevel: "true",
+          supported: true,
+        };
+      }
+      const mapped = pickT3OptionValue(norm, t3OptionSpec.values);
+      if (!mapped) {
+        return { args: "", effectiveLevel: "", supported: true };
+      }
+      return {
+        args: `--option ${shellQuote(`${optKey}=${mapped}`)}`,
+        effectiveLevel: mapped,
+        supported: true,
+      };
+    }
+    // 缓存不可用时按常见 provider 兜底（codex/grok -> reasoningEffort，antigravity -> thought_level，其余 -> effort）
+    const isCodexOrGrok = /codex|grok/i.test(sel.provider);
+    const isAntigravity = /antigravity/i.test(sel.provider);
+    const optionKey = isCodexOrGrok
+      ? "reasoningEffort"
+      : isAntigravity
+        ? "thought_level"
+        : "effort";
+    const xhighMap = { low: "low", medium: "medium", high: "high", max: "xhigh" };
     const hasMap = Boolean(thinkingSpec.map && typeof thinkingSpec.map === "object");
-    const mappedRaw = isCodex ? codexMap[norm] : (hasMap ? thinkingSpec.map[norm] : norm);
+    const mappedRaw = (isCodexOrGrok || isAntigravity)
+      ? xhighMap[norm]
+      : (hasMap ? thinkingSpec.map[norm] : norm);
     const mapped = String(mappedRaw ?? "").trim();
     if (!mapped) {
       return { args: "", effectiveLevel: "", supported: true };

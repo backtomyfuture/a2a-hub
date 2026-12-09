@@ -1195,7 +1195,7 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       'C:\\t3\\t3.exe thread start --wait --json --generate-title "D:\\T3 Data\\scratch" -'
     );
 
-    // 4) renderWorkerCommand: T3 工作区 {cwd}、模型 <provider>/<model>、思考等级 t3-option、旧模板兼容与 thread send 抑制
+    // 4) renderWorkerCommand: T3 工作区 {cwd}、模型 <provider>/<model>、动态思考等级 t3-option、旧模板兼容与 thread send 抑制
     const t3Worker = {
       key: "t3",
       platform: "t3",
@@ -1203,11 +1203,15 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       resume_command: "t3 thread send --wait --json {session} -",
       cwd: "/Users/alice/projects/demo",
     };
+    // 无缓存兜底（隔离宿主机 ~/.t3/caches）：claudeAgent->effort, codex/grok->reasoningEffort, antigravity->thought_level, off 不传 --option
+    const emptyT3Env = { T3CODE_HOME: path.join(tmpDir, "no-such-t3-home") };
     const t3ClaudeCmd = renderWorkerCommand({
       worker: t3Worker,
       prompt: "hi",
       model: "claudeAgent/claude-opus-4-6",
       thinkingLevel: "high",
+      homeDir: tmpDir,
+      env: emptyT3Env,
     });
     assert.ok(t3ClaudeCmd.includes(`--provider ${shellQuote("claudeAgent")} --model ${shellQuote("claude-opus-4-6")}`));
     assert.ok(t3ClaudeCmd.includes(`--option ${shellQuote("effort=high")}`));
@@ -1218,9 +1222,211 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       prompt: "hi",
       model: "codex/gpt-5.4",
       thinkingLevel: "max",
+      homeDir: tmpDir,
+      env: emptyT3Env,
     });
     assert.ok(t3CodexMaxCmd.includes(`--provider ${shellQuote("codex")} --model ${shellQuote("gpt-5.4")}`));
     assert.ok(t3CodexMaxCmd.includes(`--option ${shellQuote("reasoningEffort=xhigh")}`));
+
+    const t3OffCmd = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "hi",
+      model: "claudeAgent/claude-opus-4-6",
+      thinkingLevel: "off",
+      homeDir: tmpDir,
+      env: emptyT3Env,
+    });
+    assert.equal(t3OffCmd.includes("--option"), false, "thinkingLevel=off 时不得传 --option");
+
+    // 命中 ~/.t3/caches/*.json 的 optionDescriptors：按模型实际支持动态拼装，无思考选项的模型不传 --option
+    const t3OptHome = path.join(tmpDir, "t3-opt-home");
+    fs.mkdirSync(path.join(t3OptHome, "caches"), { recursive: true });
+    fs.writeFileSync(
+      path.join(t3OptHome, "caches", "antigravity.json"),
+      JSON.stringify({
+        instanceId: "antigravity",
+        enabled: true,
+        status: "ready",
+        models: [
+          {
+            slug: "gemini-4-neon",
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "thought_level",
+                  type: "select",
+                  options: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }],
+                },
+              ],
+            },
+          },
+          {
+            slug: "gemini-pro-orchestrator-neon",
+            capabilities: { optionDescriptors: [] },
+          },
+        ],
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(t3OptHome, "caches", "pi.json"),
+      JSON.stringify({
+        instanceId: "pi",
+        enabled: true,
+        status: "ready",
+        models: [
+          { slug: "default", capabilities: { optionDescriptors: [] } },
+          {
+            slug: "magpie/strata/qwen3.8",
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "thinking",
+                  type: "select",
+                  options: [{ id: "off" }, { id: "minimal" }, { id: "low" }, { id: "medium" }, { id: "high" }],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(t3OptHome, "caches", "acpRegistry_factory_droid.json"),
+      JSON.stringify({
+        instanceId: "acpRegistry_factory_droid",
+        enabled: true,
+        status: "ready",
+        models: [
+          {
+            slug: "auto",
+            capabilities: {
+              optionDescriptors: [{ id: "autonomy_level", type: "select", options: [{ id: "auto-high" }] }],
+            },
+          },
+          {
+            slug: "claude-fable-5.2",
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "reasoning_effort",
+                  type: "select",
+                  options: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }, { id: "max" }],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(t3OptHome, "caches", "claudeAgent.json"),
+      JSON.stringify({
+        instanceId: "claudeAgent",
+        enabled: true,
+        status: "ready",
+        models: [
+          {
+            slug: "claude-haiku-4-5",
+            capabilities: { optionDescriptors: [{ id: "thinking", type: "boolean" }] },
+          },
+        ],
+      }),
+      "utf8"
+    );
+    const t3OptEnv = { T3CODE_HOME: t3OptHome };
+
+    const agyNeonHigh = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "hi",
+      model: "antigravity/gemini-4-neon",
+      thinkingLevel: "high",
+      homeDir: tmpDir,
+      env: t3OptEnv,
+    });
+    assert.ok(agyNeonHigh.includes(`--option ${shellQuote("thought_level=high")}`));
+
+    const agyNeonMax = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "hi",
+      model: "antigravity/gemini-4-neon",
+      thinkingLevel: "max",
+      homeDir: tmpDir,
+      env: t3OptEnv,
+    });
+    assert.ok(agyNeonMax.includes(`--option ${shellQuote("thought_level=xhigh")}`));
+
+    const agyNeonOff = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "hi",
+      model: "antigravity/gemini-4-neon",
+      thinkingLevel: "off",
+      homeDir: tmpDir,
+      env: t3OptEnv,
+    });
+    assert.equal(agyNeonOff.includes("--option"), false);
+
+    const agyOrchHigh = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "hi",
+      model: "antigravity/gemini-pro-orchestrator-neon",
+      thinkingLevel: "high",
+      homeDir: tmpDir,
+      env: t3OptEnv,
+    });
+    assert.equal(agyOrchHigh.includes("--option"), false, "无 optionDescriptors 的模型不得传 --option");
+
+    const piDefaultHigh = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "hi",
+      model: "pi/default",
+      thinkingLevel: "high",
+      homeDir: tmpDir,
+      env: t3OptEnv,
+    });
+    assert.equal(piDefaultHigh.includes("--option"), false, "pi/default 不支持思考选项，不得传 --option");
+
+    const piQwenMax = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "hi",
+      model: "pi/magpie/strata/qwen3.8",
+      thinkingLevel: "max",
+      homeDir: tmpDir,
+      env: t3OptEnv,
+    });
+    assert.ok(piQwenMax.includes(`--option ${shellQuote("thinking=high")}`), "pi 不含 max/xhigh 时应平滑降级到 high");
+
+    const droidAutoHigh = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "hi",
+      model: "acpRegistry_factory_droid/auto",
+      thinkingLevel: "high",
+      homeDir: tmpDir,
+      env: t3OptEnv,
+    });
+    assert.equal(droidAutoHigh.includes("--option"), false, "仅有 autonomy_level 时不得误拼思考 --option");
+
+    const droidFableMax = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "hi",
+      model: "acpRegistry_factory_droid/claude-fable-5.2",
+      thinkingLevel: "max",
+      homeDir: tmpDir,
+      env: t3OptEnv,
+    });
+    assert.ok(droidFableMax.includes(`--option ${shellQuote("reasoning_effort=max")}`));
+
+    const haikuBool = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "hi",
+      model: "claudeAgent/claude-haiku-4-5",
+      thinkingLevel: "high",
+      homeDir: tmpDir,
+      env: t3OptEnv,
+    });
+    assert.ok(haikuBool.includes(`--option ${shellQuote("thinking=true")}`));
 
     // 未传模型时即使指定 thinkingLevel 也不得注入 --option（避免 T3 CLI 报 Needs --provider and --model）
     const t3NoModelThinkingCmd = renderWorkerCommand({
@@ -1228,6 +1434,8 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       prompt: "hi",
       model: "",
       thinkingLevel: "high",
+      homeDir: tmpDir,
+      env: emptyT3Env,
     });
     assert.equal(t3NoModelThinkingCmd.includes("--option"), false);
 
@@ -1244,6 +1452,8 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       sessionId: "thr_1",
       model: "claudeAgent/claude-opus-4-6",
       thinkingLevel: "high",
+      homeDir: tmpDir,
+      env: emptyT3Env,
     });
     assert.equal(t3ResumeCmd.includes("--provider"), false);
     assert.equal(t3ResumeCmd.includes("--model"), false);
@@ -1260,10 +1470,12 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       prompt: "check ~/secret",
       model: "grok/grok-4.7",
       thinkingLevel: "medium",
+      homeDir: tmpDir,
+      env: emptyT3Env,
     });
     assert.equal(legacyRendered.includes("~/.t3/scratch"), false, "renderWorkerCommand 应在目标机运行时展开 ~/.t3/scratch");
     assert.ok(legacyRendered.includes(`--provider ${shellQuote("grok")} --model ${shellQuote("grok-4.7")}`));
-    assert.ok(legacyRendered.includes(`--option ${shellQuote("effort=medium")}`));
+    assert.ok(legacyRendered.includes(`--option ${shellQuote("reasoningEffort=medium")}`));
     assert.ok(legacyRendered.endsWith(" -"));
 
     const promptKeptTilde = renderWorkerCommand({
