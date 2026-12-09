@@ -99,7 +99,7 @@ const TOOL_REGISTER = {
       detected_model: { type: "string", description: "可选：节点当前观测到的本地默认模型（只读参考事实，不覆盖机主中台配置）" },
       detected_thinking: {
         type: "string",
-        description: "可选：节点当前观测到的本地默认思考等级（只读参考事实，off/low/medium/high/max）",
+        description: "兼容旧客户端。中台不再把它当作派单思考等级。",
       },
       default_model: { type: "string", description: "兼容旧客户端上报的本地默认模型参考（仅记入 detected_model，不覆盖机主在中台配置的默认模型）" },
       default_thinking: {
@@ -109,7 +109,7 @@ const TOOL_REGISTER = {
       thinking_levels: {
         type: "array",
         items: { type: "string" },
-        description: "可选：支持的思考等级列表（如 ['low', 'medium', 'high', 'max']）",
+        description: "可选：该节点各模型思考原词的并集。电脑 Worker 以能力卡为准。",
       },
     },
     additionalProperties: false,
@@ -118,8 +118,7 @@ const TOOL_REGISTER = {
 
 const THINKING_LEVEL_PROP = {
   type: "string",
-  enum: ["", "off", "low", "medium", "high", "max"],
-  description: "可选思考等级：留空跟随默认，或 off/low/medium/high/max",
+  description: "可选思考等级原词。留空表示不传该参数。电脑 Worker 必须使用该模型能力卡上的 id。",
 };
 
 const ATTACHMENT_SCHEMA_PROP = {
@@ -654,7 +653,7 @@ const LEADER_TOOLS = [
         },
         thinking_level: {
           ...THINKING_LEVEL_PROP,
-          description: "可选思考等级（仅用于单步简写 to（会自动下沉到第 1 步）或 edge 定时；多步 steps 请直接在对应步骤内填写 thinking_level；留空跟随默认，或 off/low/medium/high/max）",
+          description: "可选思考等级原词（仅用于单步简写 to（会自动下沉到第 1 步）或 edge 定时；多步 steps 请直接在对应步骤内填写 thinking_level；留空跟随默认，电脑 Worker 须使用该模型能力卡上的 id）",
         },
         priority: { type: "number", description: "优先级 1-10，默认 5" },
         timeout_sec: TIMEOUT_SEC_PROP,

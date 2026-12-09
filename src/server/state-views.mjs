@@ -1,6 +1,5 @@
 // 控制台状态快照与 Agent 公开列表视图（供 HTTP 与 MCP 共用）。
 
-import { resolveAgentAvailableModels } from "../core/capabilities.mjs";
 import { DAEMON_VERSION, findCliSpec, loadWorkersJson } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { suggestAgentsForPlaybook } from "../core/playbooks.mjs";
@@ -11,11 +10,11 @@ import { serializeOAuthGrantSummary } from "../store/db.mjs";
 function resolveAgentModelMeta(agent) {
   const detectedThinking = String(agent?.metadata?.detected_thinking || "").trim();
   const defaultModel = String(agent?.default_model || "").trim();
-  const capabilitiesReported = Boolean(agent?.capabilities_reported);
-  const available = resolveAgentAvailableModels(agent);
+  const available = Array.isArray(agent?.model_catalog)
+    ? agent.model_catalog.map((m) => String(m?.id || "").trim()).filter(Boolean)
+    : [];
   const defaultModelInvalid = Boolean(
-    capabilitiesReported &&
-      defaultModel &&
+    defaultModel &&
       available.length > 0 &&
       !available.includes(defaultModel)
   );
@@ -26,23 +25,13 @@ function resolveAgentModelMeta(agent) {
   };
 }
 
-// 老库迁移或旧版远端 DeviceDaemon 未上报 thinking_levels 时，按已知 CLI 目录兜底补全，
-// 避免前端把已知支持的 CLI 误判为「不支持」。只有目录明确 mode="none" 才标为 thinking_supported=false。
-function resolveAgentThinkingView(agent, localSpec = null) {
+// 思考原词只来自已同步的能力卡。没有卡时不拿静态目录冒充。
+function resolveAgentThinkingView(agent, _localSpec = null) {
   const storedLevels = Array.isArray(agent?.thinking_levels) ? agent.thinking_levels : [];
   if (agent?.kind !== "device-worker") {
     return { thinking_levels: storedLevels, thinking_supported: true };
   }
-  const spec = localSpec || findCliSpec(agent.platform || agent.worker_key);
-  if (storedLevels.length > 0) {
-    return { thinking_levels: storedLevels, thinking_supported: true };
-  }
-  if (spec) {
-    const specLevels = Array.isArray(spec.thinking?.levels) ? [...spec.thinking.levels] : [];
-    const supported = Boolean(spec.thinking && spec.thinking.mode !== "none" && specLevels.length > 0);
-    return { thinking_levels: specLevels, thinking_supported: supported };
-  }
-  return { thinking_levels: [], thinking_supported: null };
+  return { thinking_levels: storedLevels, thinking_supported: storedLevels.length > 0 };
 }
 
 export function enrichStateSnapshot(deps, now = Date.now()) {
@@ -110,9 +99,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
               cwd: localCfg.cwd || "",
               model_flag: localCfg.model_flag || "",
               default_thinking: localCfg.default_thinking || "",
-              thinking_levels: Array.isArray(localCfg.thinking_levels)
-                ? localCfg.thinking_levels
-                : (Array.isArray(localSpec?.thinking?.levels) ? localSpec.thinking.levels : []),
+              thinking_levels: Array.isArray(localCfg.thinking_levels) ? localCfg.thinking_levels : [],
               has_model_probe: Boolean(localSpec?.modelsCommand?.length),
               timeout_sec: Number(localCfg.timeout_sec || 600),
             },

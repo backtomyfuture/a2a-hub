@@ -62,7 +62,7 @@ test("capabilities: resolveEffectiveDispatchConfig 2 层解析与内嵌/禁思�
     ],
   };
 
-  // 1) agy 内嵌档位模型：effective_thinking === "" 且 thinking_source === "embedded"
+  // 1) 解析只做优先级，内嵌模型不再在这里把思考词清掉；拒绝发生在能力卡校验
   const emb = resolveEffectiveDispatchConfig(agyAgent, {
     model: "gemini-4-hydrogen-medium",
     thinkingLevel: "high",
@@ -71,11 +71,11 @@ test("capabilities: resolveEffectiveDispatchConfig 2 层解析与内嵌/禁思�
   assert.deepEqual(emb, {
     effective_model: "gemini-4-hydrogen-medium",
     model_source: "step",
-    effective_thinking: "",
-    thinking_source: "embedded",
+    effective_thinking: "high",
+    thinking_source: "step",
   });
 
-  // 2) 不支持思考的模型（仅依赖目录 options.thinking === false）：thinking_source === "none"；不对 "Auto" 硬编码误杀
+  // 2) options.thinking === false 同样留到能力卡校验，解析阶段原词保留；不对 "Auto" 硬编码误杀
   const noThink = resolveEffectiveDispatchConfig(agyAgent, {
     model: "gpt-4o-no-think",
     thinkingLevel: "max",
@@ -84,8 +84,8 @@ test("capabilities: resolveEffectiveDispatchConfig 2 层解析与内嵌/禁思�
   assert.deepEqual(noThink, {
     effective_model: "gpt-4o-no-think",
     model_source: "step",
-    effective_thinking: "",
-    thinking_source: "none",
+    effective_thinking: "max",
+    thinking_source: "step",
   });
 
   const autoModel = resolveEffectiveDispatchConfig(agyAgent, {
@@ -245,8 +245,8 @@ test("Issue #104 端到端：定时多步异构模型、默认联动、去顶层
       agent_name: "Antigravity",
       effective_model: "gemini-4-hydrogen-medium",
       model_source: "step",
-      effective_thinking: "",
-      thinking_source: "embedded",
+      effective_thinking: "high",
+      thinking_source: "step",
       model_valid: true,
       model_error: "",
     });
@@ -278,7 +278,7 @@ test("Issue #104 端到端：定时多步异构模型、默认联动、去顶层
     const wf1 = trig1.result.structuredContent.workflow_run;
     const step0Task = trig1.result.structuredContent.tasks[0];
     assert.equal(step0Task.model, "gemini-4-hydrogen-medium");
-    assert.equal(step0Task.thinking_level, "", "agy 内嵌档位模型派单时 thinking_level 必须置空");
+    assert.equal(step0Task.thinking_level, "high", "非电脑 Worker 不按能力卡拒绝，请求的思考原词原样落库");
 
     rt.taskService.claimTaskById(step0Task.id, { claimant: "mac--agy" });
     rt.taskService.complete(step0Task.id, { actorId: "mac--agy", summary: "检索完毕", text: "检索结果" });
@@ -333,12 +333,12 @@ test("Issue #104 端到端：定时多步异构模型、默认联动、去顶层
     const liveItem = listAfterPatch.result.structuredContent.schedules.find((s) => s.id === "live-default-link");
     assert.equal(liveItem.effective_steps[0].targets[0].effective_model, "gemini-4-hydrogen-medium");
     assert.equal(liveItem.effective_steps[0].targets[0].model_source, "agent_default");
-    assert.equal(liveItem.effective_steps[0].targets[0].effective_thinking, "");
-    assert.equal(liveItem.effective_steps[0].targets[0].thinking_source, "embedded");
+    assert.equal(liveItem.effective_steps[0].targets[0].effective_thinking, "high");
+    assert.equal(liveItem.effective_steps[0].targets[0].thinking_source, "agent_default");
 
     const runLinked2 = await callMcp(leaderMcp, 7, "a2a_run_schedule_now", { schedule_id: "live-default-link" });
     assert.equal(runLinked2.result.structuredContent.tasks[0].model, "gemini-4-hydrogen-medium");
-    assert.equal(runLinked2.result.structuredContent.tasks[0].thinking_level, "");
+    assert.equal(runLinked2.result.structuredContent.tasks[0].thinking_level, "high");
     rt.taskService.claimTaskById(runLinked2.result.structuredContent.tasks[0].id, { claimant: "mac--agy" });
     rt.taskService.complete(runLinked2.result.structuredContent.tasks[0].id, { actorId: "mac--agy", summary: "ok2", text: "ok2" });
 

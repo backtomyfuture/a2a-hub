@@ -57,15 +57,17 @@ test("Phase 2 Core (TaskService / Playbooks / WorkflowService / ScheduleService)
       default_thinking: "low",
     });
 
-    // 1) dispatchTasks：非法 thinking_level 与非法 model 均抛 400
+    // 1) 不安全的思考词与非法 model 抛 400；云端 Agent 接受卡以外的安全原词
     assert.throws(
-      () => taskService.dispatchTasks({ to: "ag-think", title: "bad", inputText: "hi", thinkingLevel: "turbo" }),
+      () => taskService.dispatchTasks({ to: "ag-think", title: "bad", inputText: "hi", thinkingLevel: "bad level" }),
       (err) => err.statusCode === 400 && err.code === "invalid_thinking_level"
     );
     assert.throws(
-      () => taskService.dispatchTasks({ to: "ag-think", title: "bad-alias", inputText: "hi", thinking_level: "ultra" }),
+      () => taskService.dispatchTasks({ to: "ag-think", title: "bad-alias", inputText: "hi", thinking_level: "--skip" }),
       (err) => err.statusCode === 400 && err.code === "invalid_thinking_level"
     );
+    const passthrough = taskService.dispatchTasks({ to: "ag-think", title: "native", inputText: "hi", thinkingLevel: "turbo" });
+    assert.equal(passthrough.tasks[0].thinking_level, "turbo");
     assert.throws(
       () => taskService.dispatchTasks({ to: "ag-think", title: "bad-m", inputText: "hi", model: "--dangerously-skip" }),
       (err) => err.statusCode === 400 && err.code === "invalid_model"
@@ -90,14 +92,14 @@ test("Phase 2 Core (TaskService / Playbooks / WorkflowService / ScheduleService)
     });
     const tExplicit = explicit.tasks[0];
     assert.equal(tExplicit.model, "opus");
-    assert.equal(tExplicit.thinking_level, "max");
-    assert.equal(store.listMessages(tExplicit.id).find((m) => m.kind === "dispatch").data.thinking_level, "max");
+    assert.equal(tExplicit.thinking_level, "xhigh");
+    assert.equal(store.listMessages(tExplicit.id).find((m) => m.kind === "dispatch").data.thinking_level, "xhigh");
 
     // 3) retryTask 继承原 task.thinking_level，显式传入时可覆盖
     taskService.claimTaskById(tExplicit.id, { claimant: "ag-think" });
     taskService.fail(tExplicit.id, { actorId: "ag-think", error: "boom", retryable: false });
     const retryInherit = taskService.retryTask(tExplicit.id);
-    assert.equal(retryInherit.task.thinking_level, "max");
+    assert.equal(retryInherit.task.thinking_level, "xhigh");
     assert.equal(retryInherit.task.model, "opus");
 
     taskService.claimTaskById(retryInherit.task.id, { claimant: "ag-think" });
@@ -107,14 +109,14 @@ test("Phase 2 Core (TaskService / Playbooks / WorkflowService / ScheduleService)
 
     // 4) normalizePlaybookSteps 校验与保留 thinking_level / model
     assert.throws(
-      () => normalizePlaybookSteps([{ name: "Step 1", agents: ["ag-think"], thinking_level: "invalid" }]),
+      () => normalizePlaybookSteps([{ name: "Step 1", agents: ["ag-think"], thinking_level: "bad level" }]),
       (err) => err.statusCode === 400 && err.code === "invalid_thinking_level"
     );
     const normSteps = normalizePlaybookSteps([
       { name: "Analyze", agents: ["ag-think"], model: "opus", thinking_level: "xhigh" },
       { name: "Review", agents: ["ag-plain"] },
     ]);
-    assert.equal(normSteps[0].thinking_level, "max");
+    assert.equal(normSteps[0].thinking_level, "xhigh");
     assert.equal(normSteps[0].model, "opus");
     assert.equal(normSteps[1].thinking_level, undefined);
 
@@ -185,7 +187,7 @@ test("Phase 2 Core (TaskService / Playbooks / WorkflowService / ScheduleService)
           driver: "hub",
           name: "Bad",
           every: "1h",
-          task_template: { to: ["ag-plain"], input_text: "hi", thinking_level: "extreme" },
+          task_template: { to: ["ag-plain"], input_text: "hi", thinking_level: "bad level" },
         }),
       (err) => err.statusCode === 400 && err.code === "invalid_thinking_level"
     );
@@ -198,10 +200,10 @@ test("Phase 2 Core (TaskService / Playbooks / WorkflowService / ScheduleService)
     });
     assert.equal(schDirect.schedule.task_template.thinking_level, undefined);
     assert.equal(schDirect.schedule.task_template.model, undefined);
-    assert.equal(schDirect.schedule.task_template.steps[0].thinking_level, "max");
+    assert.equal(schDirect.schedule.task_template.steps[0].thinking_level, "XHIGH");
     assert.equal(schDirect.schedule.task_template.steps[0].model, "sonnet");
     const trigDirect = schedules.triggerNow("ag-plain", "good-sch");
-    assert.equal(trigDirect.tasks[0].thinking_level, "max");
+    assert.equal(trigDirect.tasks[0].thinking_level, "XHIGH");
     assert.equal(trigDirect.tasks[0].model, "sonnet");
 
     schedules.upsertForAgent("ag-think", "good-multi-sch", {
@@ -281,7 +283,7 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
       (err) => err.status === 400 && err.code === "invalid_model"
     );
     await assert.rejects(
-      () => owner.post("/api/v1/agents", { id: "bad-ag2", name: "Bad2", default_thinking: "extreme" }),
+      () => owner.post("/api/v1/agents", { id: "bad-ag2", name: "Bad2", default_thinking: "bad level" }),
       (err) => err.status === 400 && err.code === "invalid_thinking_level"
     );
 
@@ -294,7 +296,7 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
       default_thinking: "HIGH",
       thinking_levels: ["low", "medium", "high"],
     });
-    assert.equal(createdAg.agent.default_thinking, "high");
+    assert.equal(createdAg.agent.default_thinking, "HIGH");
     assert.deepEqual(createdAg.agent.models, ["gpt-5.3", "o3"]);
     assert.deepEqual(createdAg.agent.thinking_levels, ["low", "medium", "high"]);
 
@@ -308,7 +310,7 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
       models: ["gpt-5.4", "gpt-5.3"],
     });
     assert.equal(regRes.agent.default_model, "gpt-5.3", "Agent 自注册严禁覆写中台 default_model");
-    assert.equal(regRes.agent.default_thinking, "high", "Agent 自注册严禁覆写中台 default_thinking");
+    assert.equal(regRes.agent.default_thinking, "HIGH", "Agent 自注册严禁覆写中台 default_thinking");
     assert.equal(regRes.agent.detected_model, "gpt-5.4");
     assert.equal(regRes.agent.metadata.detected_thinking, "max");
 
@@ -318,16 +320,14 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
       name: "Mock Pi",
       platform: "pi",
       command: `${mockPi} -p --mode json {model_args} {thinking_args} {prompt}`,
-      default_thinking: "medium",
     });
     assert.equal(addLocal.local, true);
-    assert.equal(addLocal.worker.default_thinking, "medium");
-    assert.deepEqual(addLocal.worker.thinking_levels, ["off", "low", "medium", "high", "max"]);
+    assert.equal(addLocal.worker.default_thinking, "");
+    assert.deepEqual(addLocal.worker.thinking_levels, []);
 
     const piAgentId = `${localDev.id}--pi`;
     await owner.patch(`/api/v1/agents/${encodeURIComponent(piAgentId)}`, {
       default_model: "pi-custom",
-      default_thinking: "high",
       models: ["pi-custom"],
     });
     const workersDisk = loadWorkersJson(dir);
@@ -339,9 +339,9 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
     const st1 = await owner.get("/api/v1/state");
     const piState = st1.agents.find((a) => a.id === piAgentId);
     assert.equal(piState.default_model, "pi-custom");
-    assert.equal(piState.default_thinking, "high");
+    assert.equal(piState.default_thinking, "");
     assert.equal(piState.can_refresh_models, true);
-    assert.deepEqual(piState.worker_config.thinking_levels, ["off", "low", "medium", "high", "max"]);
+    assert.deepEqual(piState.worker_config.thinking_levels, []);
     assert.equal(piState.worker_config.has_model_probe, true);
 
     // 4) POST /api/v1/devices/:id/workers/:key/probe-models 本机直接替换探测结果且远端入队长轮询刷新
@@ -351,11 +351,12 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
     assert.equal(probeRes.probed_count, 2);
     assert.equal(probeRes.capabilities_reported, true);
     assert.deepEqual(probeRes.models, ["claude-opus-4-6", "gpt-5.4-pro"]);
-    assert.equal(probeRes.default_model, "pi-custom", "probe-models 绝不偷偷修改中台 default_model");
+    assert.equal(probeRes.default_model, "", "新能力卡不再包含已选模型时清空默认值");
 
     const stAfterProbe = await owner.get("/api/v1/state");
     const piAfterProbe = stAfterProbe.agents.find((a) => a.id === piAgentId);
-    assert.equal(piAfterProbe.default_model_invalid, true, "已配置的 default_model 不在权威探测目录中时应标记 default_model_invalid");
+    assert.equal(piAfterProbe.default_model, "");
+    assert.equal(piAfterProbe.default_model_invalid, false);
 
     await owner.post("/api/v1/devices", { id: "remote-p2", name: "Remote P2" });
     const remoteAdd = await owner.post("/api/v1/devices/remote-p2/workers", {
@@ -375,7 +376,7 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
     assert.equal(remoteProbe.queued, true);
     assert.equal(remoteProbe.online, false);
 
-    // P1-3 回归：老库迁移或旧版远端 DeviceDaemon 未上报 thinking_levels 时，state/agents 按目录兜底补全而非误判不支持
+    // 没有能力卡时不再用静态目录冒充思考等级
     rt.store.syncDeviceWorkers("remote-p2", [
       { key: "claude", name: "Legacy Remote Claude", platform: "claude-code" },
       { key: "gemini", name: "Legacy Remote Gemini", platform: "gemini-cli" },
@@ -385,12 +386,12 @@ console.log(JSON.stringify({ result: "ok", model: "claude-opus-4-6" }));
     const legacyRemoteClaude = stAfterLegacySync.agents.find((a) => a.id === "remote-p2--claude");
     const legacyRemoteGemini = stAfterLegacySync.agents.find((a) => a.id === "remote-p2--gemini");
     const legacyRemoteCustom = stAfterLegacySync.agents.find((a) => a.id === "remote-p2--custom-sh");
-    assert.deepEqual(legacyRemoteClaude.thinking_levels, ["low", "medium", "high", "max"]);
-    assert.equal(legacyRemoteClaude.thinking_supported, true);
+    assert.deepEqual(legacyRemoteClaude.thinking_levels, []);
+    assert.equal(legacyRemoteClaude.thinking_supported, false);
     assert.deepEqual(legacyRemoteGemini.thinking_levels, []);
     assert.equal(legacyRemoteGemini.thinking_supported, false);
     assert.deepEqual(legacyRemoteCustom.thinking_levels, []);
-    assert.equal(legacyRemoteCustom.thinking_supported, null);
+    assert.equal(legacyRemoteCustom.thinking_supported, false);
 
     // 5) POST /tasks, /tasks/:id/retry, /tasks/:id/relay, /workflows/runs 透传 thinking_level
     const dTask = await owner.dispatchTask({
@@ -486,7 +487,7 @@ test("Phase 2 MCP: a2a_list_agents / a2a_register / a2a_dispatch_task(含 relay_
     assert.equal(regOk.result.structuredContent.detected_thinking, "medium");
     assert.deepEqual(regOk.result.structuredContent.thinking_levels, ["low", "medium", "high", "max"]);
 
-    const regBad = await callMcp(workerMcp, 2, "a2a_register", { default_thinking: "mega" });
+    const regBad = await callMcp(workerMcp, 2, "a2a_register", { default_thinking: "bad level" });
     assert.equal(regBad.result.isError, true);
     assert.equal(regBad.result.structuredContent.error, "invalid_thinking_level");
 
@@ -514,7 +515,7 @@ test("Phase 2 MCP: a2a_list_agents / a2a_register / a2a_dispatch_task(含 relay_
       to: "coder",
       title: "Bad",
       input_text: "x",
-      thinking_level: "super",
+      thinking_level: "bad level",
     });
     assert.equal(dispBad.result.isError, true);
     assert.equal(dispBad.result.structuredContent.error, "invalid_thinking_level");
@@ -662,12 +663,13 @@ test("Phase 2 DeviceDaemon / AgentDaemon / task-runner: 老配置兜底同步、
     assert.equal(indCmds.length, 1);
     assert.ok(indCmds[0].includes("gpt-5.3-codex"));
     assert.ok(indCmds[0].includes("model_reasoning_effort="));
-    assert.ok(indCmds[0].includes("xhigh"));
+    assert.ok(indCmds[0].includes("max"));
+    assert.equal(indCmds[0].includes("xhigh"), false);
     const indDone = (await owner.getTask(dInd.tasks[0].id)).task;
     assert.equal(indDone.state, "completed");
     assert.equal(indDone.receipt?.data?.actual_model, "gpt-5.3-codex-actual");
     assert.equal(indDone.receipt?.data?.thinking_level, "max");
-    assert.equal(indDone.receipt?.data?.effective_thinking, "xhigh");
+    assert.equal(indDone.receipt?.data?.effective_thinking, "max");
   } finally {
     await rt.stop();
     fs.rmSync(hubDir, { recursive: true, force: true });
@@ -735,7 +737,7 @@ console.log("ok");
     assert.equal(addedW.default_model, "", "SSOT：本地 workers.json 不保存 default_model");
     assert.equal(addedW.default_thinking, "", "SSOT：本地 workers.json 不保存 default_thinking");
     assert.match(addRes.stderr, /由中台管理/, "传入 --thinking 时应显式提示而非静默丢弃");
-    assert.deepEqual(addedW.thinking_levels, ["low", "medium", "high", "max"]);
+    assert.deepEqual(addedW.thinking_levels, ["low", "medium", "high", "xhigh"]);
 
     // 3) ah task create --thinking & ah task relay --thinking
     const owner = new GatewayClient(rt.url, { token: "p2_cli_owner" });

@@ -9,6 +9,7 @@ import {
   loadAgentTemplates,
   resolveTemplateConnectMode,
 } from "../../templates/index.mjs";
+import { assertCapabilityDispatch } from "../../core/capability-card.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
 import { changedDeviceSyncedFields, DEVICE_SYNCED_FIELDS, isRemoteDeviceWorker } from "../../core/device-sync-fields.mjs";
@@ -273,6 +274,15 @@ export async function handleAgentRoutes(ctx) {
       if (!existing) return sendError(res, 404, "Agent 不存在", "not_found");
       if (existing.kind === "controller") {
         return sendError(res, 400, "控制端请通过撤销授权接口管理，不可修改配置", "controller_forbidden");
+      }
+      if (existing.kind === "device-worker" && (patch.default_model !== undefined || patch.default_thinking !== undefined)) {
+        const nextModel = patch.default_model !== undefined ? patch.default_model : String(existing.default_model || "");
+        const nextThinking = patch.default_thinking !== undefined ? patch.default_thinking : String(existing.default_thinking || "");
+        try {
+          assertCapabilityDispatch(existing, { model: nextModel, thinkingLevel: nextThinking });
+        } catch (err) {
+          return sendError(res, err.statusCode || 400, err.message, err.code || "invalid_dispatch");
+        }
       }
       // 远端 device-worker 的设备同步字段只读：实质变更返回 409 并列出字段；同值 no-op 放行（兼容旧前端全量 PATCH）。
       if (isRemoteDeviceWorker(existing, hubDeviceId)) {

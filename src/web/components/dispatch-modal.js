@@ -2,7 +2,7 @@ import { api } from "../api.js";
 import { agentAvatar, agentStatusOf, deviceAvatar, uiIcon } from "../icons.js";
 import { setState, store } from "../state.js";
 import {
-  ALL_THINKING_LEVELS,
+  agentConfiguredModel,
   agentDefaultModelOptionLabel,
   agentDisplayName,
   agentSourceLabel,
@@ -18,6 +18,7 @@ import {
   renderModelPicker,
   renderThinkingSelect,
   resolveThinkingControlState,
+  thinkingChoiceId,
   showToast,
   sortAgentsForDisplay,
   uploadFilesToAttachments,
@@ -133,8 +134,9 @@ function renderDispatchOption(agent, preselect) {
 
 function renderQuickThinkingField(singleAgent, activeModel) {
   const thinkingState = resolveThinkingControlState(singleAgent, activeModel);
+  const levelIds = thinkingState.levels.map((lv) => thinkingChoiceId(lv));
   const effectiveThinking =
-    thinkingState.supported && thinkingState.levels.includes(draftThinkingLevel) ? draftThinkingLevel : "";
+    thinkingState.supported && levelIds.includes(draftThinkingLevel) ? draftThinkingLevel : "";
   if (!thinkingState.visible) draftThinkingLevel = "";
   return {
     visible: thinkingState.visible,
@@ -163,13 +165,12 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
     `;
   }
 
-  const hintModel = singleAgent ? effectiveAgentModel(singleAgent) : "";
+  const isSingleDevice = singleAgent?.kind === "device-worker";
+  const hintModel = singleAgent
+    ? (isSingleDevice ? agentConfiguredModel(singleAgent) : effectiveAgentModel(singleAgent))
+    : "";
   const catalogEntries = singleAgent
-    ? normalizeModelPickerEntries([
-        hintModel,
-        ...(Array.isArray(singleAgent.models) ? singleAgent.models : []),
-        ...(Array.isArray(singleAgent.model_catalog) ? singleAgent.model_catalog : []),
-      ])
+    ? normalizeModelPickerEntries(Array.isArray(singleAgent.model_catalog) ? singleAgent.model_catalog : [])
     : [];
   const catalogCheck = isModelInAgentCatalog(singleAgent, draftModel.trim());
   const modelMismatch = !catalogCheck.valid;
@@ -188,7 +189,6 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
         value: draftModel,
         options: catalogEntries,
         emptyLabel: modelPlaceholder,
-        customPlaceholder: "输入自定义模型 ID",
       })}
       <div id="dispatch-model-hint" class="muted ${modelMismatch ? "" : "hidden"}" style="font-size:11px;color:var(--warning);margin-top:4px">${
         modelMismatch
@@ -199,20 +199,6 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
     <div id="dispatch-thinking-box" class="field ${thinkingField.visible ? "" : "hidden"}">
       ${thinkingField.html}
     </div>
-  `;
-}
-
-function renderWorkflowThinkingSelect() {
-  return `
-    <label class="row" style="font-size:12px;gap:6px">
-      <span class="muted">思考等级</span>
-      <select name="thinking_level" style="width:auto;padding:4px 8px;font-size:12px">
-        <option value="" ${!draftThinkingLevel ? "selected" : ""}>跟随默认</option>
-        ${ALL_THINKING_LEVELS.map(
-          (lv) => `<option value="${lv}" ${draftThinkingLevel === lv ? "selected" : ""}>${lv}</option>`
-        ).join("")}
-      </select>
-    </label>
   `;
 }
 
@@ -502,7 +488,6 @@ function renderTemplateModeBody(agents, playbooks) {
 
     <div class="row-between" style="flex-wrap:wrap;gap:10px">
       <div class="row" style="flex-wrap:wrap;gap:12px">
-        ${renderWorkflowThinkingSelect()}
         <label class="row" style="font-size:12px;cursor:pointer">
           <input type="checkbox" name="save_step_defaults" value="1" />
           <span>记住这次的 Agent 分配到该模板，下次直接一键用</span>
@@ -591,7 +576,6 @@ function renderCustomModeBody(agents) {
 
     <div class="row-between" style="flex-wrap:wrap;gap:10px">
       <div class="row" style="flex-wrap:wrap;gap:10px">
-        ${renderWorkflowThinkingSelect()}
         <label class="row" style="font-size:12px;cursor:pointer">
           <input type="checkbox" name="save_as_playbook" id="chk-save-as-playbook" value="1" />
           <span>存为常用模板</span>
@@ -688,7 +672,7 @@ export function renderDispatchModal(root, refreshFn) {
       if (chks.length || root.querySelector(`[data-custom-step-agent="${i}"]`)) {
         st.agents = Array.from(chks).map((c) => c.value);
       }
-      const mEl = root.querySelector(`#custom-step-${i}-model-input`);
+      const mEl = root.querySelector(`#custom-step-${i}-model-select`) || root.querySelector(`#custom-step-${i}-model-input`);
       if (mEl) st.model = String(mEl.value || "").trim();
       const tEl = root.querySelector(`#custom-step-${i}-thinking`);
       if (tEl && !tEl.disabled) st.thinking_level = String(tEl.value || "").trim();
@@ -718,7 +702,7 @@ export function renderDispatchModal(root, refreshFn) {
     if (root.querySelector("[data-coord-allowed]")) {
       draftCoordinatorAllowedAgents = Array.from(root.querySelectorAll("[data-coord-allowed]:checked")).map((el) => el.value);
     }
-    const modelEl = root.querySelector("#dispatch-model-input");
+    const modelEl = root.querySelector("#dispatch-model-select") || root.querySelector("#dispatch-model-input");
     if (modelEl) draftModel = modelEl.value;
     const thinkingEl = root.querySelector('select[name="thinking_level"]');
     if (thinkingEl && !thinkingEl.disabled) draftThinkingLevel = thinkingEl.value;
@@ -822,7 +806,10 @@ export function renderDispatchModal(root, refreshFn) {
       }
       const thinkingBox = root.querySelector("#dispatch-thinking-box");
       if (thinkingBox) {
-        const activeModel = draftModel.trim() || (single ? effectiveAgentModel(single) : "");
+        const fallbackModel = single
+          ? (single.kind === "device-worker" ? agentConfiguredModel(single) : effectiveAgentModel(single))
+          : "";
+        const activeModel = draftModel.trim() || fallbackModel;
         const nextField = renderQuickThinkingField(single, activeModel);
         thinkingBox.classList?.toggle("hidden", !nextField.visible);
         thinkingBox.innerHTML = nextField.html;
@@ -878,7 +865,7 @@ export function renderDispatchModal(root, refreshFn) {
       bindQuickCoordinatorEvents();
     }
 
-    const modelEl = root.querySelector("#dispatch-model-input");
+    const modelEl = root.querySelector("#dispatch-model-select") || root.querySelector("#dispatch-model-input");
     if (modelEl) draftModel = modelEl.value;
     const thinkingEl = root.querySelector("#dispatch-thinking-select");
     if (thinkingEl && !thinkingEl.disabled) draftThinkingLevel = thinkingEl.value;
@@ -1150,12 +1137,10 @@ export function renderDispatchModal(root, refreshFn) {
         if (submitBtn) submitBtn.disabled = true;
         const uploadedAttachments = await uploadAllPending();
         if (submitBtn) submitBtn.textContent = "正在启动协作...";
-        const wfThinking = String(fd.get("thinking_level") || "").trim();
         const res = await api.startWorkflow({
           playbook_id: activePb.id,
           goal_text: goalText,
           steps: activeSteps,
-          ...(wfThinking ? { thinking_level: wfThinking } : {}),
           ...(uploadedAttachments.length ? { attachments: uploadedAttachments } : {}),
         });
         if (fd.get("save_step_defaults") === "1") {
@@ -1224,11 +1209,9 @@ export function renderDispatchModal(root, refreshFn) {
 
         const uploadedAttachments = await uploadAllPending();
         if (submitBtn) submitBtn.textContent = "正在启动协作...";
-        const wfThinking = String(fd.get("thinking_level") || "").trim();
         const res = await api.startWorkflow({
           goal_text: goalText,
           steps: stepsPayload,
-          ...(wfThinking ? { thinking_level: wfThinking } : {}),
           ...(uploadedAttachments.length ? { attachments: uploadedAttachments } : {}),
         });
         if (fd.get("save_as_playbook") === "1") {

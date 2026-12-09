@@ -227,6 +227,7 @@ export class ScheduleService {
         try {
           validateAgentModelDispatch(ag, {
             model: resolved.effective_model,
+            thinkingLevel: resolved.effective_thinking,
             stepLabel: `第 ${idx + 1} 步（${st.name}）`,
             modelSource: resolved.model_source,
           });
@@ -1228,16 +1229,18 @@ export class ScheduleService {
 
     // 保存时全步模型预检（Fail-Closed）：仅校验模型目录合法性，不带入临时 blocking 约束，
     // 避免目标 Agent 临时受限时误拦改名/改周期/暂停等与模型无关的编辑保存。
-    const checkStepModels = (stepAgents, stepModel, stepLabel) => {
+    const checkStepModels = (stepAgents, stepModel, stepThinking, stepLabel) => {
       for (const aid of stepAgents) {
         const ag = this.store.getAgent(aid);
         if (!ag) continue;
         const resolved = resolveEffectiveDispatchConfig(ag, {
           model: stepModel,
+          thinkingLevel: stepThinking,
           overrideSource: "step",
         });
         validateAgentModelDispatch(ag, {
           model: resolved.effective_model,
+          thinkingLevel: resolved.effective_thinking,
           stepLabel,
           modelSource: resolved.model_source,
         });
@@ -1245,10 +1248,10 @@ export class ScheduleService {
     };
     for (let i = 0; i < canonicalSteps.length; i++) {
       const cs = canonicalSteps[i];
-      checkStepModels(cs.agents, cs.model || "", `第 ${i + 1} 步（${cs.name}）`);
+      checkStepModels(cs.agents, cs.model || "", cs.thinking_level || "", `第 ${i + 1} 步（${cs.name}）`);
     }
     if (summarizeBy) {
-      checkStepModels([summarizeBy], summarizeModel, `第 ${canonicalSteps.length + 1} 步（收尾汇总）`);
+      checkStepModels([summarizeBy], summarizeModel, summarizeThinking, `第 ${canonicalSteps.length + 1} 步（收尾汇总）`);
     }
 
     let normalizedCoordinator = null;

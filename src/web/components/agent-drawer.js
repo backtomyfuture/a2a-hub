@@ -15,6 +15,7 @@ import {
   renderModelPicker,
   renderThinkingSelect,
   resolveThinkingControlState,
+  thinkingChoiceId,
   showToast,
   stateLabel,
   stateTone,
@@ -73,15 +74,10 @@ export function renderAgentDrawer(root, refreshFn) {
   // 严格区分中台显式配置与终端探测默认值：未配置时表单值为空，避免打开保存静默锁死终端默认模型。
   const configuredModel = agentConfiguredModel(agent);
   const detectedModel = String(agent.detected_model || "").trim();
-  const modelOptions = normalizeModelPickerEntries([
-    configuredModel,
-    detectedModel,
-    ...(Array.isArray(agent.models) ? agent.models : []),
-    ...(Array.isArray(agent.model_catalog) ? agent.model_catalog : []),
-  ]);
+  const modelOptions = normalizeModelPickerEntries(Array.isArray(agent.model_catalog) ? agent.model_catalog : []);
   const agentConstraints = Array.isArray(agent.constraints) ? agent.constraints.filter((c) => c && c.message) : [];
   const modelEmptyLabel = agentDefaultModelOptionLabel(agent, { forDrawer: true });
-  const thinkingEmptyLabel = agent.detected_thinking ? `跟随默认（当前：${agent.detected_thinking}）` : "跟随默认";
+  const thinkingEmptyLabel = agent.default_thinking ? `跟随默认（${agent.default_thinking}）` : "跟随默认";
   const canProbeModels = Boolean(agent.can_refresh_models || isDeviceWorker);
   const curThinking = String(agent.default_thinking || "").trim();
   // 仅当服务端明确标记不支持（thinking_supported === false），或离线单测未提供该标志且为空列表时才禁用。
@@ -92,7 +88,7 @@ export function renderAgentDrawer(root, refreshFn) {
         Array.isArray(agent.thinking_levels) &&
         agent.thinking_levels.length === 0)
   );
-  const previewModel = configuredModel || detectedModel;
+  const previewModel = isDeviceWorker ? configuredModel : (configuredModel || detectedModel);
   const thinkingState = resolveThinkingControlState(agent, previewModel);
   const initialInvalidMsg = resolveDrawerModelInvalidMessage(agent, configuredModel);
 
@@ -179,7 +175,7 @@ export function renderAgentDrawer(root, refreshFn) {
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
             <div class="field">
               <div class="row-between" style="gap:6px">
-                <label for="drawer-default-model" style="font-weight:550;color:var(--muted);font-size:12px">默认模型</label>
+                <label for="${modelOptions.length ? "drawer-default-model-select" : "drawer-default-model"}" style="font-weight:550;color:var(--muted);font-size:12px">默认模型</label>
                 ${
                   canProbeModels
                     ? `<button type="button" class="btn btn-ghost btn-sm" id="drawer-probe-models" style="padding:1px 6px;font-size:11px;height:auto">刷新模型</button>`
@@ -194,7 +190,6 @@ export function renderAgentDrawer(root, refreshFn) {
                   value: configuredModel,
                   options: modelOptions,
                   emptyLabel: modelEmptyLabel,
-                  customPlaceholder: "输入自定义模型 ID",
                 })}
               </div>
               <div id="drawer-default-model-invalid" class="error-banner ${initialInvalidMsg ? "" : "hidden"}" style="font-size:11px;padding:6px 8px;margin-top:6px">
@@ -377,13 +372,15 @@ export function renderAgentDrawer(root, refreshFn) {
     const tBox = root.querySelector("#drawer-default-thinking-box");
     const curSel = root.querySelector("#drawer-default-thinking");
     if (curSel && !curSel.disabled) activeThinkingDraft = String(curSel.value ?? "");
-    const effectivePreviewModel = String(modelDraftVal || "").trim() || String(agent.detected_model || "").trim();
+    const draftModel = String(modelDraftVal || "").trim();
+    const effectivePreviewModel = isDeviceWorker ? draftModel : (draftModel || String(agent.detected_model || "").trim());
     const nextState = resolveThinkingControlState(agent, effectivePreviewModel);
+    const nextIds = nextState.levels.map((lv) => thinkingChoiceId(lv));
     if (!nextState.visible || !nextState.supported) activeThinkingDraft = "";
-    else if (activeThinkingDraft && !nextState.levels.includes(activeThinkingDraft)) activeThinkingDraft = "";
+    else if (activeThinkingDraft && !nextIds.includes(activeThinkingDraft)) activeThinkingDraft = "";
     if (!tBox) return;
     tBox.classList?.toggle("hidden", !nextState.visible);
-    const nextThinkingEmpty = agent.detected_thinking ? `跟随默认（当前：${agent.detected_thinking}）` : "跟随默认";
+    const nextThinkingEmpty = agent.default_thinking ? `跟随默认（${agent.default_thinking}）` : "跟随默认";
     tBox.innerHTML = `
       <label for="drawer-default-thinking" style="font-weight:550;color:var(--muted);font-size:12px">默认思考等级</label>
       ${renderThinkingSelect({
@@ -423,14 +420,9 @@ export function renderAgentDrawer(root, refreshFn) {
 
       const cnt = Number(res?.probed_count ?? res?.models?.length ?? 0);
       // 保留用户在抽屉表单里尚未保存的草稿（空草稿绝不硬填成 detected_model）
-      const inputEl = root.querySelector("#drawer-default-model");
-      const curDraftVal = String(inputEl ? inputEl.value : configuredModel).trim();
-      const nextModels = normalizeModelPickerEntries([
-        curDraftVal,
-        agent.detected_model,
-        ...(Array.isArray(agent.models) ? agent.models : []),
-        ...(Array.isArray(agent.model_catalog) ? agent.model_catalog : []),
-      ]);
+      const modelEl = root.querySelector("#drawer-default-model-select") || root.querySelector("#drawer-default-model");
+      const curDraftVal = String(modelEl ? modelEl.value : configuredModel).trim();
+      const nextModels = normalizeModelPickerEntries(Array.isArray(agent.model_catalog) ? agent.model_catalog : []);
       const box = root.querySelector("#drawer-default-model-box");
       if (box) {
         box.innerHTML = renderModelPicker({
@@ -440,7 +432,6 @@ export function renderAgentDrawer(root, refreshFn) {
           value: curDraftVal,
           options: nextModels,
           emptyLabel: agentDefaultModelOptionLabel(agent, { forDrawer: true }),
-          customPlaceholder: "输入自定义模型 ID",
         });
         bindDrawerModelControl();
         syncDrawerThinkingBox(curDraftVal);
@@ -458,7 +449,7 @@ export function renderAgentDrawer(root, refreshFn) {
     e.preventDefault();
     const fd = new FormData(e.target);
     const submittedModel = String(fd.get("default_model") || "").trim();
-    const effectivePreviewModel = submittedModel || String(agent.detected_model || "").trim();
+    const effectivePreviewModel = isDeviceWorker ? submittedModel : (submittedModel || String(agent.detected_model || "").trim());
     const submitThinkingState = resolveThinkingControlState(agent, effectivePreviewModel);
     const patch = {
       name: String(fd.get("name") || "").trim(),

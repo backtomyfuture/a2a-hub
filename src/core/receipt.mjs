@@ -4,12 +4,13 @@ import {
   expandCommandHomeTokens,
   expandWorkerCwdPath,
   findCliSpec,
-  resolveT3ModelThinkingOption,
 } from "./cli-catalog.mjs";
+import { makeHttpError } from "./errors.mjs";
 import {
   buildThinkingArgs,
   isThinkingEmbeddedInModel,
   isValidModelInput,
+  normalizeThinkingLevel,
   parseT3ModelSelection,
   shellQuote,
 } from "./thinking.mjs";
@@ -21,6 +22,43 @@ export function buildModelArgs(modelFlag, model) {
   const flag = String(modelFlag || "").trim();
   if (!m || !flag) return "";
   return `${flag} ${shellQuote(m)}`;
+}
+
+// 执行端只透传任务上的思考原词。T3 用能力卡上的 thinking_key，缺了就失败，不回头读缓存。
+export function buildWorkerThinkingCommand({ worker, model = "", thinkingLevel = "", resume = false } = {}) {
+  const isT3 = String(worker?.platform || worker?.key || "").trim().toLowerCase() === "t3";
+  if (isT3 && resume) return { args: "", effectiveLevel: "" };
+  const level = normalizeThinkingLevel(thinkingLevel || "", { strict: false });
+  if (!level) return { args: "", effectiveLevel: "" };
+  const modelId = String(model || "").trim();
+  const catalog = Array.isArray(worker?.model_catalog) ? worker.model_catalog : [];
+  const entry = modelId ? catalog.find((m) => m && m.id === modelId) || null : null;
+  const embedded = Boolean(
+    (modelId && isThinkingEmbeddedInModel(modelId, worker?.platform || worker?.key)) ||
+      entry?.options?.thinking_embedded === true ||
+      entry?.options?.thinking === false
+  );
+  if (embedded) {
+    throw makeHttpError(`模型「${modelId}」不接受单独的思考等级「${level}」`, 400, "thinking_not_supported");
+  }
+  const thinkingSpec =
+    worker?.thinking ||
+    findCliSpec(worker?.platform)?.thinking ||
+    findCliSpec(worker?.key)?.thinking ||
+    null;
+  let t3OptionSpec = null;
+  if (thinkingSpec?.mode === "t3-option") {
+    const key = String(entry?.thinking_key || "").trim();
+    if (!key) {
+      throw makeHttpError(`能力卡没有给出模型「${modelId}」的思考参数名，无法传递「${level}」`, 400, "thinking_not_supported");
+    }
+    t3OptionSpec = { key, type: entry?.thinking_type === "boolean" ? "boolean" : "select" };
+  }
+  const built = buildThinkingArgs(thinkingSpec, level, { t3OptionSpec });
+  if (!built.supported || !built.args) {
+    throw makeHttpError(`无法传递思考等级「${level}」`, 400, "thinking_not_supported");
+  }
+  return { args: built.args, effectiveLevel: built.effectiveLevel };
 }
 
 // 用单遍占位符替换已知模板变量，绝不使用任意代码求值，同时兼容无 {thinking_args} 的旧模板。
@@ -58,7 +96,6 @@ export function renderWorkerCommand({
 
   const isT3 = String(worker.platform || worker.key || "").trim().toLowerCase() === "t3";
   let modelArgs = "";
-  let t3OptionSpec = null;
   if (isT3) {
     // T3 thread send 不支持 --provider/--model/--option；仅 thread start 传模型参数
     if (!useResume && effectiveModel) {
@@ -73,28 +110,16 @@ export function renderWorkerCommand({
         throw err;
       }
       modelArgs = `--provider ${shellQuote(t3Sel.provider)} --model ${shellQuote(t3Sel.model)}`;
-      t3OptionSpec = resolveT3ModelThinkingOption(t3Sel.provider, t3Sel.model, { homeDir, env });
     }
   } else {
     modelArgs = buildModelArgs(worker.model_flag, effectiveModel);
   }
 
-  const shouldSuppressThinking =
-    (isT3 && useResume) ||
-    isThinkingEmbeddedInModel(effectiveModel, worker.platform || worker.key) ||
-    (Array.isArray(worker.model_catalog) &&
-      worker.model_catalog.some(
-        (m) => m && m.id === effectiveModel && (m.options?.thinking_embedded === true || m.options?.thinking === false)
-      ));
-  const effectiveThinking = shouldSuppressThinking ? "" : (thinkingLevel || "");
-  const thinkingSpec =
-    worker.thinking ||
-    findCliSpec(worker.platform)?.thinking ||
-    findCliSpec(worker.key)?.thinking ||
-    null;
-  const { args: thinkingArgs } = buildThinkingArgs(thinkingSpec, effectiveThinking, {
+  const { args: thinkingArgs } = buildWorkerThinkingCommand({
+    worker,
     model: effectiveModel,
-    t3OptionSpec,
+    thinkingLevel,
+    resume: isT3 && useResume,
   });
 
   // 仅对本地 workers.json 中的原始命令模板展开 ~/...（如跨机预设保留的 ~/.t3/scratch），

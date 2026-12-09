@@ -145,7 +145,17 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
       return {
         ok: true,
         status: 200,
-        json: async () => ({ ok: true, worker_key: "opencode", models: ["openai/gpt-5", "anthropic/claude-4"], detected_model: "openai/gpt-5", probed_count: 2 }),
+        json: async () => ({
+          ok: true,
+          worker_key: "opencode",
+          models: ["openai/gpt-5", "anthropic/claude-4"],
+          model_catalog: [
+            { id: "openai/gpt-5", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "max" }] },
+            { id: "anthropic/claude-4", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "max" }] },
+          ],
+          detected_model: "openai/gpt-5",
+          probed_count: 2,
+        }),
       };
     }
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
@@ -166,6 +176,10 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
       default_model: "",
       detected_model: "openai/gpt-5",
       models: ["openai/gpt-5", "anthropic/claude-4"],
+      model_catalog: [
+        { id: "openai/gpt-5", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "max" }] },
+        { id: "anthropic/claude-4", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "max" }] },
+      ],
       default_thinking: "medium",
       thinking_levels: ["low", "medium", "high", "max"],
       worker_config: { cwd: "~", command: "opencode run", resume_command: "", has_model_probe: true },
@@ -179,6 +193,7 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
       default_model: "",
       detected_model: "",
       models: [],
+      model_catalog: [],
       default_thinking: "",
       thinking_levels: [],
       worker_config: { cwd: "~", command: "gemini", resume_command: "", has_model_probe: false },
@@ -214,13 +229,14 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
     let refreshed = 0;
     renderAgentDrawer(root, async () => { refreshed += 1; });
 
-    assert.ok(root.innerHTML.includes('<select id="drawer-default-model-select">'));
+    assert.ok(root.innerHTML.includes('<select id="drawer-default-model-select" name="default_model">'));
+    assert.equal(root.innerHTML.includes('id="drawer-default-model"'), false, "有能力卡时只渲染 select，不再渲染 input");
     assert.ok(root.innerHTML.includes('<option value="" selected>跟随终端默认（当前：openai/gpt-5）</option>'), "未锁定 default_model 时应选中跟随终端默认而非预填锁死");
-    assert.ok(root.innerHTML.includes('<option value="__custom__" >自定义模型 ID…</option>'));
+    assert.equal(root.innerHTML.includes("__custom__"), false, "能力卡已有模型时不再提供自定义模型");
     assert.ok(root.innerHTML.includes('id="drawer-probe-models"'));
     assert.ok(root.innerHTML.includes("刷新模型"));
     assert.ok(root.innerHTML.includes('<select name="default_thinking" id="drawer-default-thinking">'));
-    assert.ok(/<option value=""\s*>跟随默认<\/option>/.test(root.innerHTML));
+    assert.ok(root.innerHTML.includes('<option value="" >跟随默认（medium）</option>'));
     assert.ok(root.innerHTML.includes('<option value="medium" selected>medium</option>'));
     // OpenCode thinking_levels 不含 off，不应在未选中时额外展示 off
     assert.equal(root.innerHTML.includes('value="off"'), false);
@@ -232,23 +248,16 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
 
     // 验证重复 model 去重
     const optCount = (root.innerHTML.match(/<option value="openai\/gpt-5"/g) || []).length;
-    assert.equal(optCount, 1, "下拉框应去重 detected_model 与 models");
+    assert.equal(optCount, 1, "下拉框应去重 model_catalog");
 
-    // 切换下拉选择模型应同步到隐藏的 default_model 输入框；选回「跟随终端默认」时因 detected_model 支持思考仍保留思考框
+    // 切换下拉选择模型联动思考框；选回「跟随终端默认」时因 detected_model 支持思考仍保留思考框
     drawerModelSelectEl.value = "anthropic/claude-4";
     await drawerModelSelectEl.dispatch("change");
-    assert.equal(drawerModelInputEl.value, "anthropic/claude-4");
-    assert.equal(drawerModelInputEl.classList.contains("hidden"), true);
     assert.equal(drawerThinkingBoxEl.classList.contains("hidden"), false);
 
     drawerModelSelectEl.value = "";
     await drawerModelSelectEl.dispatch("change");
-    assert.equal(drawerModelInputEl.value, "");
     assert.equal(drawerThinkingBoxEl.classList.contains("hidden"), false, "跟随终端默认且终端模型支持思考时应保持思考框可见");
-
-    drawerModelSelectEl.value = "__custom__";
-    await drawerModelSelectEl.dispatch("change");
-    assert.equal(drawerModelInputEl.classList.contains("hidden"), false);
 
     // 触发「探测模型」按钮
     await probeBtn.dispatch("click");
@@ -293,7 +302,8 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
     };
     setState({ selectedAgentId: "mac--gemini" });
     renderAgentDrawer(root2, async () => {});
-    assert.ok(root2.innerHTML.includes('id="drawer-default-thinking-box" class="field hidden"'));
+    assert.ok(root2.innerHTML.includes("请先选择模型"));
+    assert.equal(root2.innerHTML.includes('id="drawer-default-thinking-box" class="field hidden"'), false);
     // 无候选模型时退回单文本框（不渲染空下拉）
     assert.equal(root2.innerHTML.includes('id="drawer-default-model-select"'), false);
     assert.ok(root2.innerHTML.includes('placeholder="跟随终端默认"'));
@@ -329,8 +339,8 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
       },
     });
     renderAgentDrawer(root2, async () => {});
-    assert.ok(root2.innerHTML.includes('<select name="default_thinking" id="drawer-default-thinking">'));
-    assert.equal(root2.innerHTML.includes('id="drawer-default-thinking" disabled'), false);
+    assert.ok(root2.innerHTML.includes("该模型不支持思考等级"));
+    assert.ok(root2.innerHTML.includes('id="drawer-default-thinking" disabled'));
   } finally {
     globalThis.fetch = prevFetch;
     globalThis.document = prevDocument;
@@ -338,7 +348,7 @@ test("Phase 3 Web: agent-drawer 模型 datalist、思考等级选择器、探测
   }
 });
 
-test("Phase 3 Web: add-worker-modal 默认留空、预设动态 placeholder 与 default_thinking 提交", async () => {
+test("Phase 3 Web (M3): add-worker-modal 去掉默认模型与硬编码五档思考，仅保留提示与基础配置", async () => {
   const prevFetch = globalThis.fetch;
   const prevDocument = globalThis.document;
   const prevFormData = globalThis.FormData;
@@ -361,7 +371,6 @@ test("Phase 3 Web: add-worker-modal 默认留空、预设动态 placeholder 与 
           command: "claude -p {prompt}",
           resume_command: "",
           summary: "Claude CLI",
-          skills: ["coding"],
           models: ["claude-sonnet-4-6", "sonnet", "opus"],
           default_model: "",
           detected_model: "claude-sonnet-4-6",
@@ -377,21 +386,16 @@ test("Phase 3 Web: add-worker-modal 默认留空、预设动态 placeholder 与 
       key: makeMockElement(),
       command: makeMockElement(),
       resume_command: makeMockElement(),
+      cwd: makeMockElement({ value: "~" }),
       summary: makeMockElement(),
-      default_model: makeMockElement(),
       model_flag: makeMockElement(),
       platform: makeMockElement(),
-      default_thinking: makeMockElement({ value: "" }),
     };
     const presetSel = makeMockElement({ value: "claude" });
-    const modelList = makeMockElement();
-    const thinkingBox = makeMockElement({ classes: ["hidden"] });
     const formEl = {
       addEventListener(type, fn) { this._onSubmit = fn; },
       querySelector(sel) {
         if (sel === "#select-worker-preset") return presetSel;
-        if (sel === "#add-worker-model-list") return modelList;
-        if (sel === "#add-worker-thinking-box") return thinkingBox;
         const m = /^(?:input|textarea|select)\[name="([^"]+)"\]$/.exec(sel);
         return m ? inputs[m[1]] || null : null;
       },
@@ -406,19 +410,18 @@ test("Phase 3 Web: add-worker-modal 默认留空、预设动态 placeholder 与 
     };
 
     renderAddWorkerModal(root, async () => {});
-    assert.ok(root.innerHTML.includes('placeholder="跟随终端默认"'));
-    assert.ok(root.innerHTML.includes('id="add-worker-thinking-box" class="field hidden"'));
-    assert.ok(root.innerHTML.includes('<select name="default_thinking">'));
-    assert.ok(root.innerHTML.includes('<datalist id="add-worker-model-list">'));
+    assert.equal(root.innerHTML.includes('name="default_model"'), false, "M3: 本机新建 Worker 不得渲染 default_model");
+    assert.equal(root.innerHTML.includes('add-worker-model-list'), false, "M3: 本机新建 Worker 不得渲染 datalist");
+    assert.equal(root.innerHTML.includes('name="default_thinking"'), false, "M3: 本机新建 Worker 不得渲染硬编码五档思考下拉");
+    assert.ok(root.innerHTML.includes("上线采集能力卡后可在 Agent 详情抽屉中配置"));
     assert.equal(root.innerHTML.includes('name="skills"'), false, "add-worker-modal 不得渲染 skills 输入框");
     assert.equal(root.innerHTML.includes("擅长领域标签"), false, "add-worker-modal 不得渲染擅长领域标签");
     assert.equal(root.innerHTML.includes("技能标签"), false, "add-worker-modal 标题不得包含技能标签");
 
     await presetSel.dispatch("change");
-    assert.equal(inputs.default_model.value, "", "选内置预设后 default_model 应留空，绝不静默预填锁死");
-    assert.equal(inputs.default_model.placeholder, "跟随终端默认（当前：claude-sonnet-4-6）");
-    assert.equal(thinkingBox.classList.contains("hidden"), false, "预设带 detected_model 且支持思考时应带出思考等级");
-    assert.ok(modelList.innerHTML.includes("claude-sonnet-4-6") && modelList.innerHTML.includes("opus"));
+    assert.equal(inputs.name.value, "Claude Code");
+    assert.equal(inputs.key.value, "claude");
+    assert.equal(inputs.command.value, "claude -p {prompt}");
 
     globalThis.FormData = class {
       constructor() {
@@ -429,8 +432,6 @@ test("Phase 3 Web: add-worker-modal 默认留空、预设动态 placeholder 与 
           ["resume_command", ""],
           ["cwd", "~"],
           ["summary", "Claude CLI"],
-          ["default_model", ""],
-          ["default_thinking", "high"],
           ["model_flag", "--model"],
           ["platform", "claude-code"],
           ["approval_policy", "never"],
@@ -441,8 +442,8 @@ test("Phase 3 Web: add-worker-modal 默认留空、预设动态 placeholder 与 
     await formEl._onSubmit({ preventDefault() {}, target: formEl });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, "/api/v1/devices/mac/workers");
-    assert.equal(calls[0].body.default_thinking, "high");
-    assert.equal(calls[0].body.default_model, "");
+    assert.equal("default_thinking" in calls[0].body, false, "M3: 提交体不再带 default_thinking");
+    assert.equal("default_model" in calls[0].body, false, "M3: 提交体不再带 default_model");
     assert.equal("skills" in calls[0].body, false, "add-worker-modal 提交体不得包含 skills 键");
   } finally {
     globalThis.fetch = prevFetch;
@@ -480,6 +481,10 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
         default_model: "",
         detected_model: "claude-sonnet-4-6",
         models: ["claude-sonnet-4-6", "opus"],
+        model_catalog: [
+          { id: "claude-sonnet-4-6", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "max" }] },
+          { id: "opus", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "max" }] },
+        ],
         default_thinking: "medium",
         thinking_levels: ["low", "medium", "high", "max"],
       },
@@ -564,8 +569,9 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
     assert.equal(root.innerHTML.includes("自动 ·"), false);
     assert.ok(root.innerHTML.includes('class="chip chip-thinking" title="默认思考等级">medium</span>'));
     assert.ok(root.innerHTML.includes('data-search-text="claude code mac--claude claude mac claude-sonnet-4-6 medium"'));
-    assert.ok(root.innerHTML.includes('id="dispatch-model-select"'));
-    assert.ok(root.innerHTML.includes('id="dispatch-model-input"'));
+    assert.ok(root.innerHTML.includes('id="dispatch-model-select" name="model"'));
+    assert.equal(root.innerHTML.includes('id="dispatch-model-input"'), false, "有能力卡时只渲染 select，不渲染 input");
+    assert.equal(root.innerHTML.includes("__custom__"), false, "有能力卡时不渲染自定义模型入口");
     assert.ok(root.innerHTML.includes('id="dispatch-thinking-select"'));
     assert.ok(
       root.innerHTML.indexOf('id="dispatch-model-select"') < root.innerHTML.indexOf('id="dispatch-thinking-box"'),
@@ -578,7 +584,6 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
     // 模拟从下拉框选择模型与思考等级草稿，然后勾选第 2 个 Agent（变为多选）
     modelSelectEl.value = "opus";
     await modelSelectEl.dispatch("change");
-    assert.equal(modelInputEl.value, "opus");
     thinkingSelectEl.value = "high";
     await thinkingSelectEl.dispatch("change");
 
@@ -594,13 +599,12 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
     modelInputEl = null; // 多选状态下已不在 DOM
     chkGemini.checked = false;
     await chkGemini.dispatch("change");
-    assert.ok(optsBox.innerHTML.includes('id="dispatch-model-select"'));
-    assert.ok(optsBox.innerHTML.includes('id="dispatch-model-input"'));
+    assert.ok(optsBox.innerHTML.includes('id="dispatch-model-select" name="model"'));
+    assert.equal(optsBox.innerHTML.includes('id="dispatch-model-input"'), false);
     assert.ok(optsBox.innerHTML.includes('<option value="opus" selected>opus</option>'), "切换回单选时应选中之前的模型草稿");
-    assert.ok(optsBox.innerHTML.includes('value="opus"'), "切换回单选时应保留之前的模型草稿");
     assert.ok(optsBox.innerHTML.includes('<option value="high" selected>high</option>'));
 
-    // 单选无默认模型的 Agent (muse)：未填模型时不带出思考等级；输入模型后才带出
+    // 单选空卡云端 Agent (muse)：无思考声明时填写模型也不会捏造五档思考枚举
     chkClaude.checked = false;
     chkMuse.checked = true;
     setState({ dispatchPreselect: ["muse"] });
@@ -608,10 +612,12 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
     modelInputEl = makeMockElement({ value: "" });
     thinkingBoxEl = makeMockElement({ classes: ["hidden"] });
     renderDispatchModal(root, async () => {});
+    assert.ok(root.innerHTML.includes('id="dispatch-model-input"'), "空卡应退回文本输入框");
+    assert.equal(root.innerHTML.includes('id="dispatch-model-select"'), false);
     assert.ok(root.innerHTML.includes('id="dispatch-thinking-box" class="field hidden"'));
     modelInputEl.value = "gpt-5.4";
     await modelInputEl.dispatch("input");
-    assert.equal(thinkingBoxEl.classList.contains("hidden"), false, "填写模型后应立即带出思考等级");
+    assert.equal(thinkingBoxEl.classList.contains("hidden"), true, "M1: 无按模型声明 thinking_values 时不得兜底五档");
 
     // 单选不支持 thinking 的 device-worker (Gemini CLI)
     chkMuse.checked = false;
@@ -642,7 +648,7 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
     assert.equal("thinking_level" in calls[0].body, false, "多选提交不广播单个 thinking_level");
     assert.equal("model" in calls[0].body, false, "多选提交绝不能把单个 model 广播给多个 Agent");
 
-    // 2) 模板模式透传 thinking_level
+    // 2) 模板模式移除顶部硬编码五档 thinking_level
     resetDispatchModalState();
     setState({
       showDispatchModal: true,
@@ -662,22 +668,19 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
       },
     });
     renderDispatchModal(root, async () => {});
-    assert.ok(root.innerHTML.includes('<select name="thinking_level"'));
+    assert.equal(root.innerHTML.includes('name="thinking_level"'), false, "M1: 模板模式不再渲染顶部五档思考枚举");
     globalThis.FormData = class {
       constructor() {
-        this.map = new Map([
-          ["goal_text", "模板目标"],
-          ["thinking_level", "max"],
-        ]);
+        this.map = new Map([["goal_text", "模板目标"]]);
       }
       getAll() { return []; }
       get(k) { return this.map.get(k) ?? null; }
     };
     await formEl.dispatch("submit");
     assert.equal(calls[1].url, "/api/v1/workflows/runs");
-    assert.equal(calls[1].body.thinking_level, "max");
+    assert.equal("thinking_level" in calls[1].body, false);
 
-    // 3) 自定义模式透传 thinking_level
+    // 3) 自定义模式移除顶部硬编码五档 thinking_level（仅保留步级思考选择）
     resetDispatchModalState();
     setState({
       showDispatchModal: true,
@@ -702,20 +705,17 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
       return origQs(sel);
     };
     renderDispatchModal(root, async () => {});
-    assert.ok(root.innerHTML.includes('<select name="thinking_level"'));
+    assert.equal(root.innerHTML.includes('name="thinking_level"'), false, "M1: 自定义模式不再渲染顶部五档思考枚举");
     globalThis.FormData = class {
       constructor() {
-        this.map = new Map([
-          ["goal_text", "自定义目标"],
-          ["thinking_level", "low"],
-        ]);
+        this.map = new Map([["goal_text", "自定义目标"]]);
       }
       getAll() { return []; }
       get(k) { return this.map.get(k) ?? null; }
     };
     await formEl.dispatch("submit");
     assert.equal(calls[2].url, "/api/v1/workflows/runs");
-    assert.equal(calls[2].body.thinking_level, "low");
+    assert.equal("thinking_level" in calls[2].body, false);
   } finally {
     globalThis.fetch = prevFetch;
     globalThis.document = prevDocument;
@@ -842,8 +842,10 @@ test("Stage 3 Web: utils 纯函数、抽屉不锁死默认模型、agy 内嵌隐
   assert.equal(isModelThinkingEmbedded(agyAgent, "claude-sonnet-4-6"), false);
 
   const agyState = resolveThinkingControlState(agyAgent, "gemini-4-hydrogen-medium");
-  assert.equal(agyState.visible, false);
+  assert.equal(agyState.visible, true);
+  assert.equal(agyState.supported, false);
   assert.equal(agyState.embedded, true);
+  assert.equal(agyState.reason, "该模型不支持思考等级");
 
   const piFastState = resolveThinkingControlState(piAgent, "pi-fast");
   assert.equal(piFastState.visible, true);
@@ -879,6 +881,10 @@ test("Stage 3 Web: utils 纯函数、抽屉不锁死默认模型、agy 内嵌隐
           ok: true,
           local: true,
           models: ["claude-opus-5-5", "claude-sonnet-4-6"],
+          model_catalog: [
+            { id: "claude-opus-5-5", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "max" }] },
+            { id: "claude-sonnet-4-6", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "max" }] },
+          ],
           detected_model: "claude-opus-5-5",
           probed_count: 2,
         }),
@@ -907,6 +913,10 @@ test("Stage 3 Web: utils 纯函数、抽屉不锁死默认模型、agy 内嵌隐
       detected_thinking: "medium",
       thinking_levels: ["low", "medium", "high", "max"],
       models: ["claude-opus-5-5", "claude-sonnet-4-6"],
+      model_catalog: [
+        { id: "claude-opus-5-5", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "max" }] },
+        { id: "claude-sonnet-4-6", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "max" }] },
+      ],
       capabilities_reported: true,
     };
     setState({
@@ -938,7 +948,7 @@ test("Stage 3 Web: utils 纯函数、抽屉不锁死默认模型、agy 内嵌隐
     };
     renderAgentDrawer(root, async () => {});
     assert.ok(root.innerHTML.includes('<option value="" selected>跟随终端默认（当前：claude-opus-5-5）</option>'));
-    assert.ok(root.innerHTML.includes('<option value="" >跟随默认（当前：medium）</option>'));
+    assert.ok(root.innerHTML.includes('<option value="" >跟随默认（high）</option>'));
     assert.ok(root.innerHTML.includes('id="drawer-default-thinking-box" class="field "'));
 
     // 刷新模型时，空草稿不得被 detected_model 硬填
@@ -967,7 +977,8 @@ test("Stage 3 Web: utils 纯函数、抽屉不锁死默认模型、agy 内嵌隐
     // 2) agy 内嵌模型自动隐藏抽屉思考等级框
     setState({ selectedAgentId: "mac--agy" });
     renderAgentDrawer(root, async () => {});
-    assert.ok(root.innerHTML.includes('id="drawer-default-thinking-box" class="field hidden"'), "agy 内嵌模型应隐藏思考等级框");
+    assert.ok(root.innerHTML.includes("该模型不支持思考等级"), "agy 内嵌模型应显示不支持，而不是再提供思考词");
+    assert.equal(root.innerHTML.includes('id="drawer-default-thinking-box" class="field hidden"'), false);
 
     // 3) default_model_invalid 抽屉警告与远端刷新模型按钮
     const badRemoteAgent = {
@@ -1074,6 +1085,10 @@ test("Stage 3 Web: 定时步级模型/收尾模型表单、列表与抽屉可观
     default_model: "claude-sonnet-4-6",
     detected_model: "claude-sonnet-4-6",
     models: ["claude-sonnet-4-6", "claude-opus-4-6"],
+    model_catalog: [
+      { id: "claude-sonnet-4-6", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }] },
+      { id: "claude-opus-4-6", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }] },
+    ],
     thinking_levels: ["low", "medium", "high"],
     capabilities_reported: true,
   };
@@ -1106,6 +1121,10 @@ test("Stage 3 Web: 定时步级模型/收尾模型表单、列表与抽屉可观
     default_model: "gpt-5.4",
     detected_model: "",
     models: ["gpt-5.4", "o3"],
+    model_catalog: [
+      { id: "gpt-5.4", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }] },
+      { id: "o3", thinking_values: [{ id: "low" }, { id: "medium" }, { id: "high" }] },
+    ],
     capabilities_reported: true,
   };
 
@@ -1151,7 +1170,8 @@ test("Stage 3 Web: 定时步级模型/收尾模型表单、列表与抽屉可观
   const stepsHtml = renderHubStepsEditor(draft, [agClaude, agAgy, agSum], [], []);
   assert.ok(stepsHtml.includes('id="sch-step-0-model-select"'));
   assert.ok(stepsHtml.includes('id="sch-step-0-thinking"'));
-  assert.ok(stepsHtml.includes('id="sch-step-1-thinking-box" class="field hidden"'), "agy 内嵌模型步骤应自动隐藏思考等级下拉框");
+  assert.ok(stepsHtml.includes("该模型不支持思考等级"), "agy 内嵌模型步骤应显示不支持");
+  assert.equal(stepsHtml.includes('id="sch-step-1-thinking-box" class="field hidden"'), false);
   assert.ok(stepsHtml.includes("should-strip"), "带模型的并行步应展示当前统一指定模型");
   assert.ok(stepsHtml.includes('data-sch-step-clear-model="2"'), "带模型的并行步应提供一键清除为各自默认按钮");
   assert.equal(stepsHtml.includes('id="sch-step-2-model-select"'), false, "多人并行步不渲染单 Agent 下拉选择器");
@@ -1347,7 +1367,13 @@ test("Stage 3 Web: 定时步级模型/收尾模型表单、列表与抽屉可观
     });
     const dRoot = mockContainer();
     renderDispatchModal(dRoot, async () => {});
-    assert.ok(dRoot.innerHTML.includes('id="dispatch-thinking-box" class="field hidden"'), "快速派单选中 agy 内嵌模型时应隐藏思考框");
+    assert.equal(
+      dRoot.innerHTML.includes('id="dispatch-thinking-box" class="field hidden"'),
+      false,
+      "快速派单选中内嵌思考模型时仍显示思考框"
+    );
+    assert.ok(dRoot.innerHTML.includes("该模型不支持思考等级"), "内嵌思考模型的思考框应为禁用说明");
+    assert.ok(dRoot.innerHTML.includes('id="dispatch-thinking-select" disabled'));
 
     // 自定义多步模式：步 1 选 1 人显示步级模型/思考框，提交时附带在 steps[0]
     resetDispatchModalState();
@@ -1394,11 +1420,11 @@ test("Stage 3 Web: 定时步级模型/收尾模型表单、列表与抽屉可观
     assert.ok(step0ModelSlot.innerHTML.includes('id="custom-step-0-thinking"'));
 
     // 选定模型与思考等级后提交
-    step0ModelInp.value = "claude-opus-4-6";
+    step0ModelSel.value = "claude-opus-4-6";
     step0ThinkSel.value = "high";
     globalThis.FormData = class {
       constructor() {
-        this.map = new Map([["goal_text", "自定义步级模型测试"], ["thinking_level", ""]]);
+        this.map = new Map([["goal_text", "自定义步级模型测试"]]);
       }
       getAll() { return []; }
       get(k) { return this.map.get(k) ?? null; }
@@ -1418,4 +1444,105 @@ test("Stage 3 Web: 定时步级模型/收尾模型表单、列表与抽屉可观
     globalThis.document = prevDocument;
     globalThis.FormData = prevFormData;
   }
+});
+
+test("M1/M2 Web 回归: 无 ALL_THINKING_LEVELS 与 CUSTOM_MODEL_OPTION，只认 model_catalog", async () => {
+  const utils = await import("../src/web/utils.js");
+  assert.equal("ALL_THINKING_LEVELS" in utils, false, "M1: utils.js 不得导出 ALL_THINKING_LEVELS");
+  assert.equal("CUSTOM_MODEL_OPTION" in utils, false, "M2: utils.js 不得导出 CUSTOM_MODEL_OPTION");
+
+  const cloudNoCard = {
+    id: "cloud-plain",
+    kind: "cloud",
+    models: ["legacy-only"],
+    capabilities_reported: true,
+    model_catalog: [],
+  };
+  assert.deepEqual(utils.getAgentCatalogIds(cloudNoCard), [], "M2: getAgentCatalogIds 不再合并旧 agent.models");
+  assert.deepEqual(utils.isModelInAgentCatalog(cloudNoCard, "any-model"), { valid: true, available: [] });
+  assert.deepEqual(
+    utils.resolveThinkingControlState(cloudNoCard, "any-model"),
+    { visible: false, supported: false, levels: [], reason: "" },
+    "M1: 无 model_catalog / model_thinking 声明时不得兜底五档"
+  );
+
+  const cloudWithCard = {
+    id: "cloud-card",
+    kind: "cloud",
+    capabilities_reported: false,
+    model_catalog: [
+      { id: "m1", thinking_values: [{ id: "low" }, { id: "xhigh" }] },
+      { id: "m2" },
+    ],
+  };
+  assert.deepEqual(utils.isModelInAgentCatalog(cloudWithCard, "bad-m"), {
+    valid: false,
+    available: ["m1", "m2"],
+  }, "M2: 只要 model_catalog 非空即校验，不依赖 capabilities_reported");
+  assert.deepEqual(
+    utils.resolveThinkingControlState(cloudWithCard, "m1"),
+    { visible: true, supported: true, levels: [{ id: "low", label: "low" }, { id: "xhigh", label: "xhigh" }], reason: "" }
+  );
+  assert.deepEqual(
+    utils.resolveThinkingControlState(cloudWithCard, "m2"),
+    { visible: false, supported: false, levels: [], reason: "" }
+  );
+
+  const selHtml = utils.renderModelPicker({
+    selectId: "s1",
+    inputId: "i1",
+    inputName: "model",
+    options: cloudWithCard.model_catalog,
+  });
+  assert.ok(selHtml.includes('<select id="s1" name="model">'));
+  assert.equal(selHtml.includes("<input"), false);
+  assert.equal(selHtml.includes("__custom__"), false);
+
+  const inpHtml = utils.renderModelPicker({
+    selectId: "s2",
+    inputId: "i2",
+    inputName: "model",
+    options: [],
+  });
+  assert.ok(inpHtml.includes('<input id="i2" type="text" name="model"'));
+  assert.equal(inpHtml.includes("<select"), false);
+
+  // T3 设备 Worker：未设 default_model 时，即使有 detected_model，步骤/派单留空模型也必须禁用思考框；
+  // 设了 default_model 时，留空模型应按 default_model 能力卡启用思考框。
+  const t3NoDefault = {
+    id: "mac--t3",
+    kind: "device-worker",
+    platform: "t3",
+    worker_key: "t3",
+    default_model: "",
+    detected_model: "antigravity/gemini-4-hydrogen",
+    model_catalog: [
+      { id: "antigravity/gemini-4-hydrogen", thinking_values: [{ id: "high" }, { id: "xhigh" }] },
+    ],
+  };
+  const pairNoDefaultHtml = utils.renderAgentModelThinkingPair({
+    agent: t3NoDefault,
+    selectId: "p-s1",
+    inputId: "p-i1",
+    inputName: "m",
+    thinkingBoxId: "p-tb1",
+    thinkingSelectId: "p-t1",
+    thinkingName: "t",
+    warnId: "p-w1",
+  });
+  assert.ok(pairNoDefaultHtml.includes("disabled") && pairNoDefaultHtml.includes("请先选择模型"));
+
+  const t3WithDefault = { ...t3NoDefault, default_model: "antigravity/gemini-4-hydrogen" };
+  const pairWithDefaultHtml = utils.renderAgentModelThinkingPair({
+    agent: t3WithDefault,
+    selectId: "p-s2",
+    inputId: "p-i2",
+    inputName: "m",
+    thinkingBoxId: "p-tb2",
+    thinkingSelectId: "p-t2",
+    thinkingName: "t",
+    warnId: "p-w2",
+  });
+  assert.ok(pairWithDefaultHtml.includes('<option value="xhigh" >xhigh</option>'));
+  assert.equal(pairWithDefaultHtml.includes("请先选择模型"), false);
 });

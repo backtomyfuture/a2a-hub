@@ -576,8 +576,6 @@ export function onlineFractionLabel(agents, options = {}) {
   return `在线 ${online}/${active.length}`;
 }
 
-export const CUSTOM_MODEL_OPTION = "__custom__";
-export const ALL_THINKING_LEVELS = ["off", "low", "medium", "high", "max"];
 const EMBEDDED_THINKING_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/i;
 const EMBEDDED_THINKING_PLATFORMS = new Set(["agy", "antigravity"]);
 
@@ -617,21 +615,18 @@ export function effectiveAgentModel(agent) {
 }
 
 export function getAgentCatalogIds(agent) {
-  if (!agent || typeof agent !== "object") return [];
+  if (!agent || typeof agent !== "object" || !Array.isArray(agent.model_catalog)) return [];
   return [
-    ...new Set([
-      ...(Array.isArray(agent.model_catalog)
-        ? agent.model_catalog.map((m) => String(m?.id || m?.model || "").trim()).filter(Boolean)
-        : []),
-      ...(Array.isArray(agent.models) ? agent.models.map((m) => String(m || "").trim()).filter(Boolean) : []),
-    ]),
+    ...new Set(
+      agent.model_catalog.map((m) => String(m?.id || m?.model || "").trim()).filter(Boolean)
+    ),
   ];
 }
 
 export function isModelInAgentCatalog(agent, model) {
   const m = String(model || "").trim();
   const available = getAgentCatalogIds(agent);
-  if (!m || !agent?.capabilities_reported || available.length === 0) {
+  if (!m || available.length === 0) {
     return { valid: true, available };
   }
   return { valid: available.includes(m), available };
@@ -673,9 +668,53 @@ export function isModelThinkingEmbedded(agent, model) {
   return false;
 }
 
-// 思考等级必须搭配模型出现：未选定模型时不带出；内嵌档位模型直接隐藏；不支持的模型禁用并说明原因。
+export function thinkingChoiceId(level) {
+  return typeof level === "string" ? level.trim() : String(level?.id || "").trim();
+}
+
+export function thinkingChoiceLabel(level) {
+  if (typeof level === "string") return level;
+  return String(level?.label || level?.id || "").trim();
+}
+
+function catalogThinkingChoices(entry) {
+  const raw = entry?.thinking_values;
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const id = thinkingChoiceId(item);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(typeof item === "string" ? { id, label: id } : { id, label: thinkingChoiceLabel(item) || id });
+  }
+  return out;
+}
+
+function agentIsT3(agent) {
+  const platform = String(agent?.platform || "").trim().toLowerCase();
+  const key = String(agent?.worker_key || agent?.key || "").trim().toLowerCase();
+  return platform === "t3" || key === "t3";
+}
+
+// 电脑 Worker 的思考选项只来自所选模型的能力卡。云端 Agent 仍用自己上报的等级。
 export function resolveThinkingControlState(agent, selectedModel = "") {
   const model = String(selectedModel || "").trim();
+  if (agent?.kind === "device-worker") {
+    const targetId = model || (agentIsT3(agent) ? "" : String(agent.detected_model || "").trim());
+    if (!targetId) {
+      return { visible: true, supported: false, levels: [], reason: "请先选择模型" };
+    }
+    const entry = findAgentCatalogEntry(agent, targetId);
+    if (isModelThinkingEmbedded(agent, targetId) || entry?.options?.thinking === false || entry?.options?.thinking_embedded === true) {
+      return { visible: true, supported: false, levels: [], embedded: true, reason: "该模型不支持思考等级" };
+    }
+    const levels = catalogThinkingChoices(entry);
+    if (!levels.length) {
+      return { visible: true, supported: false, levels: [], reason: "该模型不支持思考等级" };
+    }
+    return { visible: true, supported: true, levels, reason: "" };
+  }
   if (!model) {
     return { visible: false, supported: false, levels: [], reason: "请先选择模型" };
   }
@@ -684,24 +723,16 @@ export function resolveThinkingControlState(agent, selectedModel = "") {
   }
   const catalogEntry = findAgentCatalogEntry(agent, model);
   const unsupportedByCatalog = catalogEntry?.options?.thinking === false;
-  const unsupportedByAgent = Boolean(
-    agent &&
-      (agent.thinking_supported === false ||
-        (agent.thinking_supported === undefined &&
-          agent.kind === "device-worker" &&
-          Array.isArray(agent.thinking_levels) &&
-          agent.thinking_levels.length === 0))
-  );
   const modelMap = agent?.metadata?.model_thinking;
   const perModel = modelMap && typeof modelMap === "object" && Array.isArray(modelMap[model]) ? modelMap[model] : null;
-  if (unsupportedByAgent || unsupportedByCatalog || (perModel && perModel.length === 0)) {
+  if (unsupportedByCatalog || (perModel && perModel.length === 0)) {
     return { visible: true, supported: false, levels: [], reason: "该模型不支持思考等级" };
   }
-  const levels = perModel?.length
-    ? perModel
-    : agent?.kind === "device-worker" && Array.isArray(agent.thinking_levels) && agent.thinking_levels.length > 0
-      ? agent.thinking_levels
-      : ALL_THINKING_LEVELS;
+  const catalogLevels = catalogThinkingChoices(catalogEntry);
+  const levels = catalogLevels.length ? catalogLevels : (perModel?.length ? perModel : []);
+  if (!levels.length) {
+    return { visible: false, supported: false, levels: [], reason: "" };
+  }
   return { visible: true, supported: true, levels, reason: "" };
 }
 
@@ -720,11 +751,14 @@ export function renderThinkingSelect({
     return `<select name="${escapeHtml(name)}"${idAttr} disabled><option value="" selected>${escapeHtml(state.reason || "该模型不支持思考等级")}</option></select>`;
   }
   const cur = String(value || "").trim();
-  const options = cur && !state.levels.includes(cur) ? [...state.levels, cur] : state.levels;
+  const options = state.levels.map((lv) => ({
+    id: thinkingChoiceId(lv),
+    label: thinkingChoiceLabel(lv) || thinkingChoiceId(lv),
+  })).filter((lv) => lv.id);
   return `
     <select name="${escapeHtml(name)}"${idAttr}>
       <option value="" ${!cur ? "selected" : ""}>${escapeHtml(emptyLabel)}</option>
-      ${options.map((lv) => `<option value="${escapeHtml(lv)}" ${cur === lv ? "selected" : ""}>${escapeHtml(lv)}</option>`).join("")}
+      ${options.map((lv) => `<option value="${escapeHtml(lv.id)}" ${cur === lv.id ? "selected" : ""}>${escapeHtml(lv.label)}</option>`).join("")}
     </select>
   `;
 }
@@ -742,7 +776,7 @@ export function normalizeModelPickerEntries(rawOptions = []) {
   return out;
 }
 
-// 有候选模型时渲染真实 <select> 下拉（含跟随默认与自定义入口），无候选时退回单文本框。
+// 有候选模型（卡非空）只渲染 <select> 下拉框；无候选模型（空卡）退回文本 <input>。
 export function renderModelPicker({
   selectId,
   inputId,
@@ -750,7 +784,6 @@ export function renderModelPicker({
   value = "",
   options = [],
   emptyLabel = "跟随工具默认",
-  customPlaceholder = "输入自定义模型 ID",
 } = {}) {
   const entries = normalizeModelPickerEntries(options);
   const cur = String(value || "").trim();
@@ -758,44 +791,26 @@ export function renderModelPicker({
     return `<input id="${escapeHtml(inputId)}" type="text" name="${escapeHtml(inputName)}" value="${escapeHtml(cur)}" placeholder="${escapeHtml(emptyLabel)}" />`;
   }
   const hasMatch = entries.some((m) => m.id === cur);
-  const isCustom = Boolean(cur && !hasMatch);
+  const shown = hasMatch ? cur : "";
   return `
-    <select id="${escapeHtml(selectId)}">
-      <option value="" ${!cur ? "selected" : ""}>${escapeHtml(emptyLabel)}</option>
+    <select id="${escapeHtml(selectId)}" name="${escapeHtml(inputName)}">
+      <option value="" ${!shown ? "selected" : ""}>${escapeHtml(emptyLabel)}</option>
       ${entries
         .map((m) => {
           const text = m.label && m.label !== m.id ? `${m.id} (${m.label})` : m.id;
-          return `<option value="${escapeHtml(m.id)}" ${cur === m.id ? "selected" : ""}>${escapeHtml(text)}</option>`;
+          return `<option value="${escapeHtml(m.id)}" ${shown === m.id ? "selected" : ""}>${escapeHtml(text)}</option>`;
         })
         .join("")}
-      <option value="${CUSTOM_MODEL_OPTION}" ${isCustom ? "selected" : ""}>自定义模型 ID…</option>
     </select>
-    <input
-      id="${escapeHtml(inputId)}"
-      type="text"
-      name="${escapeHtml(inputName)}"
-      value="${escapeHtml(cur)}"
-      placeholder="${escapeHtml(customPlaceholder)}"
-      class="${isCustom ? "" : "hidden"}"
-      style="margin-top:6px"
-    />
   `;
 }
 
 export function bindModelPicker({ root, selectId, inputId, onChange } = {}) {
   const selectEl = root?.querySelector?.(`#${selectId}`);
   const inputEl = root?.querySelector?.(`#${inputId}`);
-  if (selectEl && inputEl) {
+  if (selectEl) {
     selectEl.addEventListener("change", (e) => {
-      const val = String(e.target?.value ?? "");
-      if (val === CUSTOM_MODEL_OPTION) {
-        inputEl.classList?.remove("hidden");
-        if (typeof inputEl.focus === "function") inputEl.focus();
-        return;
-      }
-      inputEl.value = val;
-      inputEl.classList?.add("hidden");
-      onChange?.(val);
+      onChange?.(String(e.target?.value ?? ""));
     });
   }
   if (inputEl) {
@@ -821,25 +836,20 @@ export function renderAgentModelThinkingPair({
   rowClass = "sch-step-model-row",
 } = {}) {
   const curModel = String(modelValue || "").trim();
-  const hintModel = agent ? effectiveAgentModel(agent) : "";
+  const isDevice = agent?.kind === "device-worker";
+  const hintModel = agent && !isDevice ? effectiveAgentModel(agent) : "";
   const emptyModelLabel = agent ? agentDefaultModelOptionLabel(agent) : "跟随默认";
-  const modelOptions = agent
-    ? normalizeModelPickerEntries([
-        curModel,
-        hintModel,
-        ...(Array.isArray(agent.models) ? agent.models : []),
-        ...(Array.isArray(agent.model_catalog) ? agent.model_catalog : []),
-      ])
-    : normalizeModelPickerEntries([curModel]);
-  const activeModel = curModel || hintModel;
+  const modelOptions = !agent
+    ? normalizeModelPickerEntries([curModel])
+    : normalizeModelPickerEntries(Array.isArray(agent.model_catalog) ? agent.model_catalog : []);
+  const activeModel = isDevice ? (curModel || agentConfiguredModel(agent)) : (curModel || hintModel);
   const thinkingState = resolveThinkingControlState(agent, activeModel);
   const rawThinking = String(thinkingValue || "").trim();
-  const curThinking = thinkingState.supported && thinkingState.levels.includes(rawThinking) ? rawThinking : "";
+  const levelIds = thinkingState.levels.map((lv) => thinkingChoiceId(lv));
+  const curThinking = thinkingState.supported && levelIds.includes(rawThinking) ? rawThinking : "";
   const emptyThinkingLabel = agent?.default_thinking
     ? `跟随默认（${agent.default_thinking}）`
-    : agent?.detected_thinking
-      ? `跟随默认（${agent.detected_thinking}）`
-      : "跟随默认";
+    : "跟随默认";
   const catalogCheck = isModelInAgentCatalog(agent, curModel);
   const warnMsg = !catalogCheck.valid
     ? `提示：「${curModel}」不在该 Agent 最新可用目录中（可用：${catalogCheck.available.slice(0, 6).join("、")}）`
@@ -856,7 +866,6 @@ export function renderAgentModelThinkingPair({
           value: curModel,
           options: modelOptions,
           emptyLabel: emptyModelLabel,
-          customPlaceholder: "输入自定义模型 ID",
         })}
         <div id="${escapeHtml(warnId)}" class="muted ${warnMsg ? "" : "hidden"}" style="font-size:11px;color:var(--warning);margin-top:3px">${escapeHtml(warnMsg)}</div>
       </div>
@@ -889,11 +898,10 @@ export function bindAgentModelThinkingPair({
   onThinkingChange,
 } = {}) {
   let thinkingDraft = String(initialThinking || "").trim();
+  const isDevice = agent?.kind === "device-worker";
   const emptyThinkingLabel = agent?.default_thinking
     ? `跟随默认（${agent.default_thinking}）`
-    : agent?.detected_thinking
-      ? `跟随默认（${agent.detected_thinking}）`
-      : "跟随默认";
+    : "跟随默认";
 
   const bindThinkingSelect = () => {
     root?.querySelector?.(`#${thinkingSelectId}`)?.addEventListener("change", (e) => {
@@ -926,11 +934,14 @@ export function bindAgentModelThinkingPair({
       if (tBox) {
         const curSel = root?.querySelector?.(`#${thinkingSelectId}`);
         if (curSel && !curSel.disabled) thinkingDraft = String(curSel.value ?? "").trim();
-        const activeModel = m || (agent ? effectiveAgentModel(agent) : "");
+        const activeModel = isDevice
+          ? (m || agentConfiguredModel(agent))
+          : (m || (agent ? effectiveAgentModel(agent) : ""));
         const nextState = resolveThinkingControlState(agent, activeModel);
+        const nextIds = nextState.levels.map((lv) => thinkingChoiceId(lv));
         if (!nextState.visible || !nextState.supported) {
           thinkingDraft = "";
-        } else if (thinkingDraft && !nextState.levels.includes(thinkingDraft)) {
+        } else if (thinkingDraft && !nextIds.includes(thinkingDraft)) {
           thinkingDraft = "";
         }
         onThinkingChange?.(thinkingDraft);

@@ -43,6 +43,15 @@ const PLAIN_MSG_KINDS = new Set(["status", "error"]);
 const SAFE_DELIVERABLE_URL_RE = /^(https?:\/\/[^\s<>"'`]+|hub:\/\/files\/[a-f0-9]{16,64}(?:\?[^#\s<>"'`]*)?)$/i;
 
 // 优先读取后端计算好的 deliverables，保留 minimal fallback 兼容离线单测 Mock。
+function passedThinkingText(task) {
+  const data = task?.receipt?.data;
+  const hasPassed = data && Object.prototype.hasOwnProperty.call(data, "effective_thinking");
+  return {
+    text: hasPassed ? String(data.effective_thinking || "").trim() : String(task?.thinking_level || "").trim(),
+    actual: hasPassed,
+  };
+}
+
 function getTaskDeliverables(t) {
   if (Array.isArray(t?.deliverables) && t.deliverables.length) return t.deliverables;
   return (Array.isArray(t?.receipt?.deliverables) ? t.receipt.deliverables : []).filter((d) =>
@@ -256,7 +265,7 @@ function renderParallelReconcileCards(detail, agentMap, enabledAgents, controlle
                   <div class="row" style="gap:4px;flex-wrap:wrap;margin-top:2px">
                     ${badgeHtml}
                     ${modelLabel ? `<span class="chip chip-model">${escapeHtml(modelLabel)}</span>` : ""}
-                    ${(t.thinking_level || t.receipt?.data?.effective_thinking) ? `<span class="chip chip-thinking">${escapeHtml(t.thinking_level || t.receipt.data.effective_thinking)}</span>` : ""}
+                    ${passedThinkingText(t).text ? `<span class="chip chip-thinking">${escapeHtml(passedThinkingText(t).text)}</span>` : ""}
                   </div>
                 </div>
               </div>
@@ -709,13 +718,12 @@ function renderCoordTreeNode(task, { agentMap, isRound = false, labelPrefix = ""
                 ? `<span class="chip chip-model chip-model-auto" title="工具实际使用模型">${escapeHtml(task.receipt.data.actual_model)}</span>`
                 : ""
           }
-          ${
-            task.thinking_level
-              ? `<span class="chip chip-thinking" title="思考等级">${escapeHtml(task.thinking_level)}</span>`
-              : task.receipt?.data?.effective_thinking
-                ? `<span class="chip chip-thinking" title="工具实际思考等级">${escapeHtml(task.receipt.data.effective_thinking)}</span>`
-                : ""
-          }
+          ${(() => {
+            const passed = passedThinkingText(task);
+            return passed.text
+              ? `<span class="chip chip-thinking" title="${passed.actual ? "实际传递的思考等级" : "思考等级"}">${escapeHtml(passed.text)}</span>`
+              : "";
+          })()}
           ${!isRound && task.title ? `<span class="muted truncate" style="font-size:12px;max-width:260px">${escapeHtml(task.title)}</span>` : ""}
           ${durLabel ? `<span class="muted" style="font-size:11px">${escapeHtml(durLabel)}</span>` : ""}
         </div>
@@ -1173,13 +1181,12 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
                     ? `<span class="chip chip-model chip-model-auto" title="工具实际使用模型">${escapeHtml(t.receipt.data.actual_model)}</span>`
                     : ""
               }
-              ${
-                t.thinking_level
-                  ? `<span class="chip chip-thinking" title="思考等级">${escapeHtml(t.thinking_level)}</span>`
-                  : t.receipt?.data?.effective_thinking
-                    ? `<span class="chip chip-thinking" title="工具实际思考等级">${escapeHtml(t.receipt.data.effective_thinking)}</span>`
-                    : ""
-              }
+              ${(() => {
+                const passed = passedThinkingText(t);
+                return passed.text
+                  ? `<span class="chip chip-thinking" title="${passed.actual ? "实际传递的思考等级" : "思考等级"}">${escapeHtml(passed.text)}</span>`
+                  : "";
+              })()}
               ${taskAttCount ? `<span class="attachment-tag">📎 ${taskAttCount}</span>` : ""}
             </div>
             <div class="row" style="gap:6px;flex-shrink:0">

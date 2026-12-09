@@ -7,6 +7,7 @@ import { runDoctor } from "../src/cli/doctor.mjs";
 import { DeviceDaemon } from "../src/client/device-daemon.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { collectAnswersSinceLastQuestion } from "../src/client/task-runner.mjs";
+import { readT3CapabilityCard } from "../src/core/cli-catalog.mjs";
 import {
   KNOWN_CLIS,
   detectConfiguredModels,
@@ -1195,15 +1196,26 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       'C:\\t3\\t3.exe thread start --wait --json --generate-title "D:\\T3 Data\\scratch" -'
     );
 
-    // 4) renderWorkerCommand: T3 工作区 {cwd}、模型 <provider>/<model>、动态思考等级 t3-option、旧模板兼容与 thread send 抑制
+    // 4) renderWorkerCommand: T3 只认任务原词和能力卡上的 thinking_key，不读缓存、不猜键名、不翻译
     const t3Worker = {
       key: "t3",
       platform: "t3",
       command: "t3 thread start --wait --json --generate-title {model_args} {thinking_args} {cwd} -",
       resume_command: "t3 thread send --wait --json {session} -",
       cwd: "/Users/alice/projects/demo",
+      model_catalog: [
+        { id: "claudeAgent/claude-opus-4-6", thinking_key: "effort", thinking_type: "select", thinking_values: [{ id: "high" }, { id: "off" }] },
+        { id: "codex/gpt-5.4", thinking_key: "reasoningEffort", thinking_type: "select", thinking_values: [{ id: "max" }] },
+        { id: "antigravity/gemini-4-neon", thinking_key: "thought_level", thinking_type: "select", thinking_values: [{ id: "high" }, { id: "max" }] },
+        { id: "antigravity/gemini-pro-orchestrator-neon" },
+        { id: "pi/default" },
+        { id: "pi/magpie/strata/qwen3.8", thinking_key: "thinking", thinking_type: "select", thinking_values: [{ id: "high" }] },
+        { id: "acpRegistry_factory_droid/auto" },
+        { id: "acpRegistry_factory_droid/claude-fable-5.2", thinking_key: "reasoning_effort", thinking_type: "select", thinking_values: [{ id: "max" }] },
+        { id: "claudeAgent/claude-haiku-4-5", thinking_key: "thinking", thinking_type: "boolean", thinking_values: [{ id: "true", label: "开" }] },
+        { id: "grok/grok-4.7", thinking_key: "reasoningEffort", thinking_type: "select", thinking_values: [{ id: "medium" }, { id: "xhigh" }] },
+      ],
     };
-    // 无缓存兜底（隔离宿主机 ~/.t3/caches）：claudeAgent->effort, codex/grok->reasoningEffort, antigravity->thought_level, off 不传 --option
     const emptyT3Env = { T3CODE_HOME: path.join(tmpDir, "no-such-t3-home") };
     const t3ClaudeCmd = renderWorkerCommand({
       worker: t3Worker,
@@ -1226,7 +1238,7 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       env: emptyT3Env,
     });
     assert.ok(t3CodexMaxCmd.includes(`--provider ${shellQuote("codex")} --model ${shellQuote("gpt-5.4")}`));
-    assert.ok(t3CodexMaxCmd.includes(`--option ${shellQuote("reasoningEffort=xhigh")}`));
+    assert.ok(t3CodexMaxCmd.includes(`--option ${shellQuote("reasoningEffort=max")}`));
 
     const t3OffCmd = renderWorkerCommand({
       worker: t3Worker,
@@ -1236,7 +1248,32 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       homeDir: tmpDir,
       env: emptyT3Env,
     });
-    assert.equal(t3OffCmd.includes("--option"), false, "thinkingLevel=off 时不得传 --option");
+    assert.ok(t3OffCmd.includes(`--option ${shellQuote("effort=off")}`), "off 是原词，有键名时照传");
+
+    const cacheHome = path.join(tmpDir, "t3-render-ignores-cache");
+    fs.mkdirSync(path.join(cacheHome, "caches"), { recursive: true });
+    fs.writeFileSync(
+      path.join(cacheHome, "caches", "grok.json"),
+      JSON.stringify({
+        instanceId: "grok",
+        enabled: true,
+        status: "ready",
+        models: [{ slug: "grok-4.7", capabilities: { optionDescriptors: [{ id: "reasoningEffort", type: "select", options: [{ id: "xhigh" }] }] } }],
+      }),
+      "utf8"
+    );
+    assert.throws(
+      () => renderWorkerCommand({
+        worker: { ...t3Worker, model_catalog: [] },
+        prompt: "hi",
+        model: "grok/grok-4.7",
+        thinkingLevel: "xhigh",
+        homeDir: tmpDir,
+        env: { T3CODE_HOME: cacheHome },
+      }),
+      (err) => err && err.code === "thinking_not_supported",
+      "执行端不得回头读 T3 缓存猜思考参数名"
+    );
 
     // 命中 ~/.t3/caches/*.json 的 optionDescriptors：按模型实际支持动态拼装，无思考选项的模型不传 --option
     const t3OptHome = path.join(tmpDir, "t3-opt-home");
@@ -1356,7 +1393,7 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       homeDir: tmpDir,
       env: t3OptEnv,
     });
-    assert.ok(agyNeonMax.includes(`--option ${shellQuote("thought_level=xhigh")}`));
+    assert.ok(agyNeonMax.includes(`--option ${shellQuote("thought_level=max")}`));
 
     const agyNeonOff = renderWorkerCommand({
       worker: t3Worker,
@@ -1366,27 +1403,27 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       homeDir: tmpDir,
       env: t3OptEnv,
     });
-    assert.equal(agyNeonOff.includes("--option"), false);
+    assert.ok(agyNeonOff.includes(`--option ${shellQuote("thought_level=off")}`));
 
-    const agyOrchHigh = renderWorkerCommand({
-      worker: t3Worker,
-      prompt: "hi",
-      model: "antigravity/gemini-pro-orchestrator-neon",
-      thinkingLevel: "high",
-      homeDir: tmpDir,
-      env: t3OptEnv,
-    });
-    assert.equal(agyOrchHigh.includes("--option"), false, "无 optionDescriptors 的模型不得传 --option");
+    assert.throws(
+      () => renderWorkerCommand({
+        worker: t3Worker,
+        prompt: "hi",
+        model: "antigravity/gemini-pro-orchestrator-neon",
+        thinkingLevel: "high",
+      }),
+      (err) => err && err.code === "thinking_not_supported"
+    );
 
-    const piDefaultHigh = renderWorkerCommand({
-      worker: t3Worker,
-      prompt: "hi",
-      model: "pi/default",
-      thinkingLevel: "high",
-      homeDir: tmpDir,
-      env: t3OptEnv,
-    });
-    assert.equal(piDefaultHigh.includes("--option"), false, "pi/default 不支持思考选项，不得传 --option");
+    assert.throws(
+      () => renderWorkerCommand({
+        worker: t3Worker,
+        prompt: "hi",
+        model: "pi/default",
+        thinkingLevel: "high",
+      }),
+      (err) => err && err.code === "thinking_not_supported"
+    );
 
     const piQwenMax = renderWorkerCommand({
       worker: t3Worker,
@@ -1396,17 +1433,17 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       homeDir: tmpDir,
       env: t3OptEnv,
     });
-    assert.ok(piQwenMax.includes(`--option ${shellQuote("thinking=high")}`), "pi 不含 max/xhigh 时应平滑降级到 high");
+    assert.ok(piQwenMax.includes(`--option ${shellQuote("thinking=max")}`), "不含该原词时也不再降级，原词照传");
 
-    const droidAutoHigh = renderWorkerCommand({
-      worker: t3Worker,
-      prompt: "hi",
-      model: "acpRegistry_factory_droid/auto",
-      thinkingLevel: "high",
-      homeDir: tmpDir,
-      env: t3OptEnv,
-    });
-    assert.equal(droidAutoHigh.includes("--option"), false, "仅有 autonomy_level 时不得误拼思考 --option");
+    assert.throws(
+      () => renderWorkerCommand({
+        worker: t3Worker,
+        prompt: "hi",
+        model: "acpRegistry_factory_droid/auto",
+        thinkingLevel: "high",
+      }),
+      (err) => err && err.code === "thinking_not_supported"
+    );
 
     const droidFableMax = renderWorkerCommand({
       worker: t3Worker,
@@ -1428,16 +1465,18 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
     });
     assert.ok(haikuBool.includes(`--option ${shellQuote("thinking=true")}`));
 
-    // 未传模型时即使指定 thinkingLevel 也不得注入 --option（避免 T3 CLI 报 Needs --provider and --model）
-    const t3NoModelThinkingCmd = renderWorkerCommand({
-      worker: t3Worker,
-      prompt: "hi",
-      model: "",
-      thinkingLevel: "high",
-      homeDir: tmpDir,
-      env: emptyT3Env,
-    });
-    assert.equal(t3NoModelThinkingCmd.includes("--option"), false);
+    // 未传模型时无法从能力卡取出 thinking_key，必须失败，不能猜键名
+    assert.throws(
+      () => renderWorkerCommand({
+        worker: t3Worker,
+        prompt: "hi",
+        model: "",
+        thinkingLevel: "high",
+        homeDir: tmpDir,
+        env: emptyT3Env,
+      }),
+      (err) => err && err.code === "thinking_not_supported"
+    );
 
     // 裸模型名（缺少 <provider>/）必须抛 400 invalid_model
     assert.throws(
@@ -1466,6 +1505,7 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
         key: "t3",
         platform: "t3",
         command: "t3 thread start --wait --json --generate-title ~/.t3/scratch -",
+        model_catalog: t3Worker.model_catalog,
       },
       prompt: "check ~/secret",
       model: "grok/grok-4.7",
@@ -1600,7 +1640,7 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
     assert.equal(discovered[0].key, "t3");
     assert.equal(discovered[0].cwd, "/var/t3 home/scratch");
     assert.equal(discovered[0].model_flag, "--model");
-    assert.deepEqual(discovered[0].thinking_levels, ["low", "medium", "high", "max"]);
+    assert.deepEqual(discovered[0].thinking_levels, [], "T3 思考原词只来自缓存能力卡，静态发现不再填五档");
     assert.equal(
       discovered[0].command,
       "/Users/alice/.t3/bin/t3 thread start --wait --json --generate-title {model_args} {thinking_args} {cwd} -"
@@ -2122,5 +2162,172 @@ test("DeviceDaemon: 同模型续聊跳过 prompt 重复历史，切换模型与�
     assert.equal(daemon.sessionStore.get(ctxId, "cli").model, "", "SessionStore 必须把 model 准确更新为空字符串");
   } finally {
     fs.rmSync(devDir, { recursive: true, force: true });
+  }
+});
+
+test("S3 T3 缓存保护：仅改子文件 .json mtime 触发重同步，且存在 enabled && status!==ready 时保旧卡不误清默认值", async () => {
+  const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-s3-t3-hub-"));
+  const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-s3-t3-dev-"));
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-s3-t3-home-"));
+  const t3Home = path.join(homeDir, ".t3");
+  const cachesDir = path.join(t3Home, "caches");
+  const userdataDir = path.join(t3Home, "userdata");
+  fs.mkdirSync(cachesDir, { recursive: true });
+  fs.mkdirSync(userdataDir, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(userdataDir, "settings.json"),
+    JSON.stringify({
+      providerInstances: {
+        grok: { enabled: true },
+        pi: { enabled: true },
+        disabledProv: { enabled: false },
+      },
+    })
+  );
+  const grokFile = path.join(cachesDir, "grok.json");
+  const piFile = path.join(cachesDir, "pi.json");
+  const disabledFile = path.join(cachesDir, "disabledProv.json");
+  fs.writeFileSync(
+    grokFile,
+    JSON.stringify({
+      instanceId: "grok",
+      enabled: true,
+      status: "ready",
+      models: [{ slug: "grok-4.7", name: "Grok 4.7" }],
+    })
+  );
+  fs.writeFileSync(
+    piFile,
+    JSON.stringify({
+      instanceId: "pi",
+      enabled: true,
+      status: "ready",
+      models: [{ slug: "pi-1", name: "Pi 1" }],
+    })
+  );
+  // settings.json 里已禁用的实例即使未 ready，也不阻塞整体就绪判定
+  fs.writeFileSync(
+    disabledFile,
+    JSON.stringify({
+      instanceId: "disabledProv",
+      enabled: true,
+      status: "loading",
+      models: [],
+    })
+  );
+
+  saveWorkersJson(devDir, [
+    {
+      key: "t3",
+      name: "T3 Code",
+      platform: "t3",
+      command: "mock-t3 thread start --wait --json {model_args} {thinking_args} -",
+      resume_command: "mock-t3 thread send --wait --json {session} -",
+    },
+  ]);
+
+  const rt = await startHubRuntime({
+    configDir: hubDir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "s3_t3_owner" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "s3_t3_owner" });
+    const devReg = await owner.post("/api/v1/devices", { id: "edge-t3-s3", name: "Edge T3 S3" });
+    const daemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "edge-t3-s3",
+      hubUrl: rt.url,
+      token: devReg.token,
+      homeDir,
+      env: { T3CODE_HOME: t3Home },
+      validateWorker: null,
+      pollTimeoutSec: 1,
+      modelProbeIntervalMs: 0,
+      configWatchIntervalMs: 0,
+    });
+    daemon._running = true;
+
+    await daemon.refreshCapabilities({ reason: "boot", forceSync: true });
+    await owner.patch("/api/v1/agents/edge-t3-s3--t3", { default_model: "pi/pi-1" });
+    assert.deepEqual(
+      rt.store.getAgent("edge-t3-s3--t3").models,
+      ["grok/grok-4.7", "pi/pi-1"]
+    );
+
+    // 1) 瞬态未就绪：pi.json 处于 enabled=true 且 status='loading' 时，readT3CapabilityCard 返回 null
+    fs.writeFileSync(
+      piFile,
+      JSON.stringify({
+        instanceId: "pi",
+        enabled: true,
+        status: "loading",
+        models: [],
+      })
+    );
+    const prevT = fs.statSync(piFile).mtimeMs;
+    const bumped1 = new Date(Math.max(Date.now() + 2000, prevT + 2000));
+    fs.utimesSync(piFile, bumped1, bumped1);
+
+    assert.equal(readT3CapabilityCard(homeDir, { T3CODE_HOME: t3Home }), null);
+    assert.deepEqual(detectConfiguredModels("t3", homeDir, { T3CODE_HOME: t3Home }), []);
+    assert.equal(daemon._hasCliConfigChanged(), true, "仅修改子文件 .json mtime 必须触发签名变化");
+
+    // 刷新能力卡时不覆盖上一张成功的卡，也不误清机主设置的 pi/pi-1
+    await daemon.refreshCapabilities({ reason: "transient-loading", forceSync: true });
+    const agDuringLoading = rt.store.getAgent("edge-t3-s3--t3");
+    assert.deepEqual(agDuringLoading.models, ["grok/grok-4.7", "pi/pi-1"]);
+    assert.equal(agDuringLoading.default_model, "pi/pi-1");
+
+    // 2) 恢复 ready 并新增模型后，仅改子文件 .json mtime 即可被 _checkLocalConfigWatchTick 捕获重同步
+    fs.writeFileSync(
+      piFile,
+      JSON.stringify({
+        instanceId: "pi",
+        enabled: true,
+        status: "ready",
+        models: [{ slug: "pi-1", name: "Pi 1" }, { slug: "pi-2", name: "Pi 2" }],
+      })
+    );
+    const bumped2 = new Date(bumped1.getTime() + 2000);
+    fs.utimesSync(piFile, bumped2, bumped2);
+
+    await daemon._checkLocalConfigWatchTick();
+    // 等待 _flushLocalConfigChanges 触发的后台 refreshCapabilities 完成
+    const deadline = Date.now() + 3000;
+    let agAfterReady = null;
+    while (Date.now() < deadline) {
+      agAfterReady = rt.store.getAgent("edge-t3-s3--t3");
+      if (agAfterReady?.models?.includes("pi/pi-2")) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.deepEqual(agAfterReady.models, ["grok/grok-4.7", "pi/pi-1", "pi/pi-2"]);
+    assert.equal(agAfterReady.default_model, "pi/pi-1");
+
+    // 3) 某个已启用 provider 处于非瞬态 error 时，仅跳过该 provider，不拖死其余 ready provider
+    fs.writeFileSync(
+      path.join(cachesDir, "broken.json"),
+      JSON.stringify({
+        instanceId: "broken",
+        enabled: true,
+        status: "error",
+        models: [],
+      })
+    );
+    const cardWithBroken = readT3CapabilityCard(homeDir, { T3CODE_HOME: t3Home });
+    assert.ok(cardWithBroken, "单个 provider error 不应导致整张 T3 能力卡返回 null");
+    assert.deepEqual(
+      cardWithBroken.models.map((m) => m.id),
+      ["grok/grok-4.7", "pi/pi-1", "pi/pi-2"]
+    );
+    await daemon.stop();
+  } finally {
+    await rt.stop();
+    fs.rmSync(hubDir, { recursive: true, force: true });
+    fs.rmSync(devDir, { recursive: true, force: true });
+    fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });

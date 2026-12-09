@@ -17,7 +17,6 @@ import {
 } from "../src/core/config.mjs";
 import { parseCliOutput, renderWorkerCommand, shellQuote } from "../src/core/receipt.mjs";
 import {
-  THINKING_LEVELS,
   buildThinkingArgs,
   isValidModelInput,
   normalizeThinkingLevel,
@@ -27,34 +26,42 @@ import { HubStore, serializeAgent, serializeTask, serializeTaskSummary } from ".
 import { applyAgentMigrations, applyTaskMigrations } from "../src/store/schema.mjs";
 
 test("thinking.mjs: 档位归一化、严格校验、模型防注入与参数构造", () => {
-  assert.deepEqual(THINKING_LEVELS, ["off", "low", "medium", "high", "max"]);
-
-  // 空值 / default / auto 均归一为 ""
-  for (const empty of ["", "   ", null, undefined, "default", "DEFAULT", " auto "]) {
+  // 仅 null / undefined / 空白串归一为 ""；auto / default 等非空原词原样保留，不吞词也不翻译。
+  for (const empty of ["", "   ", null, undefined]) {
     assert.equal(normalizeThinkingLevel(empty), "");
     assert.equal(normalizeThinkingLevel(empty, { strict: true }), "");
   }
+  assert.equal(normalizeThinkingLevel("auto"), "auto");
+  assert.equal(normalizeThinkingLevel(" auto "), "auto");
+  assert.equal(normalizeThinkingLevel("auto", { strict: true }), "auto");
+  assert.equal(normalizeThinkingLevel("default"), "default");
+  assert.equal(normalizeThinkingLevel("DEFAULT"), "DEFAULT");
+  assert.equal(normalizeThinkingLevel("default", { strict: true }), "default");
 
-  // 标准档位与别名
-  assert.equal(normalizeThinkingLevel("OFF"), "off");
-  assert.equal(normalizeThinkingLevel(" Low "), "low");
-  assert.equal(normalizeThinkingLevel("MEDIUM"), "medium");
+  assert.equal(normalizeThinkingLevel("OFF"), "OFF");
+  assert.equal(normalizeThinkingLevel(" Low "), "Low");
+  assert.equal(normalizeThinkingLevel("MEDIUM"), "MEDIUM");
   assert.equal(normalizeThinkingLevel("high"), "high");
-  assert.equal(normalizeThinkingLevel("MAX"), "max");
-  assert.equal(normalizeThinkingLevel("minimal"), "low");
-  assert.equal(normalizeThinkingLevel("  xhigh "), "max");
+  assert.equal(normalizeThinkingLevel("MAX"), "MAX");
+  assert.equal(normalizeThinkingLevel("minimal"), "minimal");
+  assert.equal(normalizeThinkingLevel("  xhigh "), "xhigh");
+  assert.equal(normalizeThinkingLevel("ultra"), "ultra");
+  assert.equal(normalizeThinkingLevel("ultra", { strict: true }), "ultra");
 
-  // 非法档位处理
-  assert.equal(normalizeThinkingLevel("ultra", { strict: false }), "");
+  assert.equal(normalizeThinkingLevel("bad level", { strict: false }), "");
   assert.throws(
-    () => normalizeThinkingLevel("ultra", { strict: true }),
+    () => normalizeThinkingLevel("bad level", { strict: true }),
+    (err) => err instanceof Error && err.status === 400 && err.code === "invalid_thinking_level"
+  );
+  assert.throws(
+    () => normalizeThinkingLevel("--skip", { strict: true }),
     (err) => err instanceof Error && err.status === 400 && err.code === "invalid_thinking_level"
   );
 
-  // normalizeThinkingLevelsList 过滤、别名归一并去重
+  // 只丢掉空词和不安全词，同词去重，保留 auto/default 原词，不再把 xhigh 收成 max。
   assert.deepEqual(
-    normalizeThinkingLevelsList(["off", "LOW", "minimal", "xhigh", "auto", "bad", "low", "max"]),
-    ["off", "low", "max"]
+    normalizeThinkingLevelsList(["off", "LOW", "minimal", "xhigh", "auto", "default", "bad level", "low", "max", "low"]),
+    ["off", "LOW", "minimal", "xhigh", "auto", "default", "low", "max"]
   );
   assert.deepEqual(normalizeThinkingLevelsList(null), []);
 
@@ -81,30 +88,39 @@ test("thinking.mjs: 档位归一化、严格校验、模型防注入与参数构
     supported: false,
   });
 
-  // 支持但传空/default 时不传参数
+  // 支持但传空时不传参数；传 default 时原词透传
   const claudeSpec = findCliSpec("claude").thinking;
   assert.deepEqual(buildThinkingArgs(claudeSpec, ""), { args: "", effectiveLevel: "", supported: true });
-  assert.deepEqual(buildThinkingArgs(claudeSpec, "default"), { args: "", effectiveLevel: "", supported: true });
-
-  // flag 模式映射（claude off->low）
-  assert.deepEqual(buildThinkingArgs(claudeSpec, "off"), {
-    args: `--effort ${shellQuote("low")}`,
-    effectiveLevel: "low",
+  assert.deepEqual(buildThinkingArgs(claudeSpec, "default"), {
+    args: `--effort ${shellQuote("default")}`,
+    effectiveLevel: "default",
     supported: true,
   });
 
-  // template 模式映射（codex max->xhigh）
+  // flag 模式原词透传，不再把 claude 的 off 翻译成 low
+  assert.deepEqual(buildThinkingArgs(claudeSpec, "off"), {
+    args: `--effort ${shellQuote("off")}`,
+    effectiveLevel: "off",
+    supported: true,
+  });
+
+  // template 模式原词透传，不再把 max 翻译成 xhigh
   const codexSpec = findCliSpec("codex").thinking;
   assert.deepEqual(buildThinkingArgs(codexSpec, "max"), {
+    args: `-c model_reasoning_effort=${shellQuote("max")}`,
+    effectiveLevel: "max",
+    supported: true,
+  });
+  assert.deepEqual(buildThinkingArgs(codexSpec, "xhigh"), {
     args: `-c model_reasoning_effort=${shellQuote("xhigh")}`,
     effectiveLevel: "xhigh",
     supported: true,
   });
 
-  // map 显式为空或未命中时返回空 args 且 supported=true
+  // 旧 map 不再参与拼参，原词照传
   assert.deepEqual(
     buildThinkingArgs({ mode: "flag", flag: "--effort", map: { off: "", low: "low" } }, "off"),
-    { args: "", effectiveLevel: "", supported: true }
+    { args: `--effort ${shellQuote("off")}`, effectiveLevel: "off", supported: true }
   );
   // 未配置 map 时直接使用 norm
   assert.deepEqual(buildThinkingArgs({ mode: "flag", flag: "--thinking" }, "high"), {
@@ -293,7 +309,7 @@ test("receipt.mjs: {thinking_args} 渲染、老模板无占位符兼容、模型
     thinkingLevel: "max",
   });
   assert.ok(codexCmd.includes(`-m ${shellQuote("gpt-5.3-codex")}`));
-  assert.ok(codexCmd.includes(`-c model_reasoning_effort=${shellQuote("xhigh")}`));
+  assert.ok(codexCmd.includes(`-c model_reasoning_effort=${shellQuote("max")}`));
 
   // agy 保持 -p {prompt} 在末尾
   const agyWorker = discoverLocalWorkers({ whichFn: (b) => (b === "agy" ? "/mock/agy" : null) })[0];
@@ -470,27 +486,34 @@ test("store schema & HubStore: 老库幂等迁移、Agent/Task 新字段读写�
       thinking_levels: ["low", "medium", "high", "xhigh", "low"],
     });
     assert.equal(created.detected_model, "claude-sonnet-4-6");
-    assert.equal(created.default_thinking, "high");
-    assert.deepEqual(created.thinking_levels, ["low", "medium", "high", "max"]);
+    assert.equal(created.default_thinking, "HIGH");
+    assert.deepEqual(created.thinking_levels, ["low", "medium", "high", "xhigh"]);
 
     const seqBeforeNoop = store.currentSeq();
     store.updateAgent("cloud-claude", {
       detected_model: "claude-sonnet-4-6",
-      default_thinking: "high",
-      thinking_levels: ["low", "medium", "high", "max"],
+      default_thinking: "HIGH",
+      thinking_levels: ["low", "medium", "high", "xhigh"],
     });
     assert.equal(store.currentSeq(), seqBeforeNoop);
 
     const updated = store.updateAgent("cloud-claude", {
-      default_thinking: "default",
+      default_thinking: "",
       detected_model: "opus",
     });
     assert.equal(updated.default_thinking, "");
     assert.equal(updated.detected_model, "opus");
     assert.ok(store.currentSeq() > seqBeforeNoop);
+    const updatedAuto = store.updateAgent("cloud-claude", { default_thinking: "auto" });
+    assert.equal(updatedAuto.default_thinking, "auto");
+    store.updateAgent("cloud-claude", { default_thinking: "" });
 
     // 3) syncDeviceWorkers SSOT 边界：新建 device-worker 时 default_model / default_thinking 恒为 ""，更新时绝不覆盖中台偏好
     store.upsertDevice({ id: "mbp", name: "MBP" });
+    const codexCard = [
+      { id: "gpt-5.3-codex", thinking_values: ["low", "medium", "high", "xhigh"] },
+      { id: "o3", thinking_values: ["low", "medium", "high", "xhigh"] },
+    ];
     store.syncDeviceWorkers("mbp", [
       {
         key: "codex",
@@ -500,16 +523,19 @@ test("store schema & HubStore: 老库幂等迁移、Agent/Task 新字段读写�
         default_thinking: "medium",
         detected_thinking: "medium",
         thinking_levels: ["low", "medium", "high", "max"],
+        capability_card_included: true,
+        model_catalog: codexCard,
       },
     ]);
     const synced1 = store.getAgent("mbp--codex");
     assert.equal(synced1.default_model, "");
     assert.equal(synced1.detected_model, "gpt-5.3-codex");
     assert.equal(synced1.default_thinking, "");
-    assert.equal(synced1.metadata?.detected_thinking, "medium");
-    assert.deepEqual(synced1.thinking_levels, ["low", "medium", "high", "max"]);
+    assert.equal(synced1.metadata?.detected_thinking, undefined);
+    assert.deepEqual(synced1.models, ["gpt-5.3-codex", "o3"]);
+    assert.deepEqual(synced1.thinking_levels, ["low", "medium", "high", "xhigh"]);
 
-    // 当后续同步对象未传 detected_model / metadata 时，保留既有字段且不自增 seq
+    // 后续同步不带能力卡时，保留上一张卡，且不自增 seq
     const seqBeforeIdem = store.currentSeq();
     store.syncDeviceWorkers("mbp", [
       { key: "codex", name: "Codex" },
@@ -517,8 +543,8 @@ test("store schema & HubStore: 老库幂等迁移、Agent/Task 新字段读写�
     const synced2 = store.getAgent("mbp--codex");
     assert.equal(synced2.detected_model, "gpt-5.3-codex");
     assert.equal(synced2.default_thinking, "");
-    assert.equal(synced2.metadata?.detected_thinking, "medium");
-    assert.deepEqual(synced2.thinking_levels, ["low", "medium", "high", "max"]);
+    assert.equal(synced2.metadata?.detected_thinking, undefined);
+    assert.deepEqual(synced2.thinking_levels, ["low", "medium", "high", "xhigh"]);
     assert.equal(store.currentSeq(), seqBeforeIdem);
 
     // 机主在中台选定了默认模型/思考等级后，远端设备重扫传回任意值均不得覆盖中台偏好
@@ -530,7 +556,8 @@ test("store schema & HubStore: 老库幂等迁移、Agent/Task 新字段读写�
         default_model: "gpt-5.3-codex",
         detected_model: "gpt-5.3-codex",
         default_thinking: "low",
-        thinking_levels: ["low", "medium", "high", "max"],
+        capability_card_included: true,
+        model_catalog: codexCard,
       },
     ]);
     const syncedPreserved = store.getAgent("mbp--codex");
@@ -546,7 +573,8 @@ test("store schema & HubStore: 老库幂等迁移、Agent/Task 新字段读写�
         default_model: "gpt-5.3-codex",
         detected_model: "gpt-5.3-codex",
         default_thinking: "max",
-        thinking_levels: ["low", "medium", "high", "max"],
+        capability_card_included: true,
+        model_catalog: codexCard,
       },
     ]);
     const syncedCleared = store.getAgent("mbp--codex");

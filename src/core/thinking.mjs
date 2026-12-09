@@ -1,14 +1,8 @@
-// 思考等级规范化、CLI 参数构造与模型输入安全校验（纯函数、零依赖）。
+// 思考原词透传与模型输入安全校验（纯函数、零依赖）。
+// 不把各 CLI 收成同一套 off/low/medium/high/max，原词由能力卡决定。
 
-export const THINKING_LEVELS = Object.freeze(["off", "low", "medium", "high", "max"]);
-
-const VALID_THINKING_SET = new Set(THINKING_LEVELS);
-const THINKING_ALIASES = new Map([
-  ["minimal", "low"],
-  ["xhigh", "max"],
-]);
-const DEFAULT_THINKING_TOKENS = new Set(["", "default", "auto"]);
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const THINKING_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
 const EMBEDDED_THINKING_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/i;
 const EMBEDDED_THINKING_PLATFORMS = new Set(["agy", "antigravity"]);
 
@@ -30,31 +24,28 @@ export function shellQuote(s) {
   return `'${str.replace(/'/g, "'\\''")}'`;
 }
 
-// 规范化思考等级：空值 / default / auto 统一归一为 ""（跟随工具默认）。
+function rejectThinking(raw) {
+  const err = new Error(`无效的思考等级: ${String(raw).slice(0, 40)}`);
+  err.status = 400;
+  err.statusCode = 400;
+  err.code = "invalid_thinking_level";
+  throw err;
+}
+
+// 仅 null / undefined / 空白串归一为 ""；auto / default 等非空原词原样保留，不做跨 CLI 翻译。
 export function normalizeThinkingLevel(raw, { strict = false } = {}) {
   if (raw === null || raw === undefined) return "";
   if (typeof raw !== "string") {
-    if (strict) {
-      const err = new Error(`无效的思考等级: ${String(raw)}`);
-      err.status = 400;
-      err.statusCode = 400;
-      err.code = "invalid_thinking_level";
-      throw err;
-    }
+    if (strict) rejectThinking(raw);
     return "";
   }
-  const s = raw.trim().toLowerCase();
-  if (DEFAULT_THINKING_TOKENS.has(s)) return "";
-  if (VALID_THINKING_SET.has(s)) return s;
-  if (THINKING_ALIASES.has(s)) return THINKING_ALIASES.get(s);
-  if (strict) {
-    const err = new Error(`无效的思考等级: ${raw.trim()}`);
-    err.status = 400;
-    err.statusCode = 400;
-    err.code = "invalid_thinking_level";
-    throw err;
+  const s = raw.trim();
+  if (!s) return "";
+  if (!THINKING_TOKEN_RE.test(s)) {
+    if (strict) rejectThinking(s);
+    return "";
   }
-  return "";
+  return s;
 }
 
 // 防范模型名注入控制字符、超长字符串或以 "-" 开头伪装成额外 CLI flag。
@@ -68,7 +59,7 @@ export function isValidModelInput(raw) {
   return true;
 }
 
-// 过滤并去重为 THINKING_LEVELS 的标准子集数组。
+// 过滤并去重为安全思考原词。不再裁成统一五档。
 export function normalizeThinkingLevelsList(raw) {
   const items = Array.isArray(raw)
     ? raw
@@ -103,34 +94,8 @@ export function parseT3ModelSelection(raw) {
   return { valid: true, provider, model };
 }
 
-const T3_SELECT_FALLBACKS = {
-  low: ["low", "minimal"],
-  medium: ["medium", "low"],
-  high: ["high", "medium"],
-  max: ["max", "xhigh", "high"],
-};
-
-function pickT3OptionValue(norm, supportedValues) {
-  if (!Array.isArray(supportedValues) || supportedValues.length === 0) {
-    return norm;
-  }
-  const byLower = new Map();
-  for (const v of supportedValues) {
-    const s = String(v || "").trim();
-    if (s && !byLower.has(s.toLowerCase())) {
-      byLower.set(s.toLowerCase(), s);
-    }
-  }
-  const candidates = T3_SELECT_FALLBACKS[norm] || [norm];
-  for (const cand of candidates) {
-    const hit = byLower.get(cand);
-    if (hit) return hit;
-  }
-  return "";
-}
-
-// 按 CLI 声明式 thinking 规范生成安全命令行参数，不支持时优雅降级为空参数。
-export function buildThinkingArgs(thinkingSpec, level, { model = "", t3OptionSpec = null } = {}) {
+// 按 CLI 旗标原样拼出思考参数。没有键名或旗标时 supported=false，由调用方失败，不再降级。
+export function buildThinkingArgs(thinkingSpec, level, { t3OptionSpec = null } = {}) {
   const hasMode = Boolean(thinkingSpec && typeof thinkingSpec === "object" && thinkingSpec.mode && thinkingSpec.mode !== "none");
   const norm = normalizeThinkingLevel(level, { strict: false });
   if (!hasMode) {
@@ -141,70 +106,29 @@ export function buildThinkingArgs(thinkingSpec, level, { model = "", t3OptionSpe
   }
 
   if (thinkingSpec.mode === "t3-option") {
-    // T3 CLI 要求 --option 必须与 --provider 和 --model 同时传入，且 off 不传 --option。
-    if (norm === "off") {
-      return { args: "", effectiveLevel: "", supported: true };
+    const optKey = String(t3OptionSpec?.key || "").trim();
+    if (!optKey) {
+      return { args: "", effectiveLevel: "", supported: false };
     }
-    const sel = parseT3ModelSelection(model);
-    if (!sel || !sel.valid) {
-      return { args: "", effectiveLevel: "", supported: true };
-    }
-    if (t3OptionSpec && t3OptionSpec.found === true) {
-      const optKey = String(t3OptionSpec.key || "").trim();
-      if (!optKey) {
-        return { args: "", effectiveLevel: "", supported: true };
-      }
-      if (t3OptionSpec.type === "boolean") {
-        return {
-          args: `--option ${shellQuote(`${optKey}=true`)}`,
-          effectiveLevel: "true",
-          supported: true,
-        };
-      }
-      const mapped = pickT3OptionValue(norm, t3OptionSpec.values);
-      if (!mapped) {
-        return { args: "", effectiveLevel: "", supported: true };
-      }
+    if (t3OptionSpec.type === "boolean") {
       return {
-        args: `--option ${shellQuote(`${optKey}=${mapped}`)}`,
-        effectiveLevel: mapped,
+        args: `--option ${shellQuote(`${optKey}=true`)}`,
+        effectiveLevel: "true",
         supported: true,
       };
     }
-    // 缓存不可用时按常见 provider 兜底（codex/grok -> reasoningEffort，antigravity -> thought_level，其余 -> effort）
-    const isCodexOrGrok = /codex|grok/i.test(sel.provider);
-    const isAntigravity = /antigravity/i.test(sel.provider);
-    const optionKey = isCodexOrGrok
-      ? "reasoningEffort"
-      : isAntigravity
-        ? "thought_level"
-        : "effort";
-    const xhighMap = { low: "low", medium: "medium", high: "high", max: "xhigh" };
-    const hasMap = Boolean(thinkingSpec.map && typeof thinkingSpec.map === "object");
-    const mappedRaw = (isCodexOrGrok || isAntigravity)
-      ? xhighMap[norm]
-      : (hasMap ? thinkingSpec.map[norm] : norm);
-    const mapped = String(mappedRaw ?? "").trim();
-    if (!mapped) {
-      return { args: "", effectiveLevel: "", supported: true };
-    }
     return {
-      args: `--option ${shellQuote(`${optionKey}=${mapped}`)}`,
-      effectiveLevel: mapped,
+      args: `--option ${shellQuote(`${optKey}=${norm}`)}`,
+      effectiveLevel: norm,
       supported: true,
     };
   }
 
-  const hasMap = Boolean(thinkingSpec.map && typeof thinkingSpec.map === "object");
-  const mappedRaw = hasMap ? thinkingSpec.map[norm] : norm;
-  const mapped = String(mappedRaw ?? "").trim();
-  if (!mapped) {
-    return { args: "", effectiveLevel: "", supported: true };
-  }
+  const mapped = norm;
 
   if (thinkingSpec.mode === "flag" && thinkingSpec.flag) {
     const flag = String(thinkingSpec.flag).trim();
-    if (!flag) return { args: "", effectiveLevel: "", supported: true };
+    if (!flag) return { args: "", effectiveLevel: "", supported: false };
     return {
       args: `${flag} ${shellQuote(mapped)}`,
       effectiveLevel: mapped,
@@ -221,5 +145,5 @@ export function buildThinkingArgs(thinkingSpec, level, { model = "", t3OptionSpe
     };
   }
 
-  return { args: "", effectiveLevel: "", supported: true };
+  return { args: "", effectiveLevel: "", supported: false };
 }
