@@ -12,6 +12,7 @@ import {
   loadWorkersJson,
   readJsonIfExists,
   readLiveHubUrl,
+  resolveT3SettingsPath,
   validateWorkerCommand,
   whichBinary,
 } from "../core/config.mjs";
@@ -32,6 +33,22 @@ const T3_VALUE_FLAGS = new Set([
   "--log-level",
   "--completions",
 ]);
+
+const T3_TEMPLATE_PLACEHOLDERS = new Set(["{model_args}", "{thinking_args}"]);
+
+function hasConfiguredT3DefaultModel({ homeDir = os.homedir(), env = process.env } = {}) {
+  const settingsPath = resolveT3SettingsPath(homeDir, env);
+  if (!fs.existsSync(settingsPath)) return null;
+  const s = readJsonIfExists(settingsPath, null);
+  if (!s || typeof s !== "object") return null;
+  if (s.defaultModelSelection && s.defaultModelSelection.model) return true;
+  if (s.projectSettingsOverrides && typeof s.projectSettingsOverrides === "object") {
+    for (const projCfg of Object.values(s.projectSettingsOverrides)) {
+      if (projCfg?.defaultModelSelection?.model) return true;
+    }
+  }
+  return false;
+}
 
 function expandDoctorT3Path(raw, { homeDir = os.homedir(), platform = process.platform, env = process.env } = {}) {
   const s = String(raw || "").trim();
@@ -71,13 +88,17 @@ function extractT3ProbeArgs(worker, { homeDir = os.homedir(), platform = process
         idx += 2;
         continue;
       }
-      if (tok.startsWith("-")) {
+      if (tok.startsWith("-") || T3_TEMPLATE_PLACEHOLDERS.has(tok)) {
         idx += 1;
         continue;
       }
       project = tok;
       break;
     }
+  }
+  if (!project || project === "{cwd}") {
+    const rawCwd = String(worker?.cwd || "").trim();
+    project = rawCwd && rawCwd !== "~" ? rawCwd : "";
   }
   return {
     baseDir: baseDir ? expandDoctorT3Path(baseDir, { homeDir, platform, env }) : "",
@@ -199,6 +220,13 @@ export async function runDoctor({
             const probe = await effectiveProbeT3(check.resolved, w, { env, homeDir, platform });
             if (probe?.ok) {
               push("OK", `Worker ${label} 对应的 T3 Code 服务在线且工作区可用`);
+              const hasDefModel = hasConfiguredT3DefaultModel({ homeDir, env });
+              if (hasDefModel === false) {
+                push(
+                  "INFO",
+                  `Worker ${label} 对应的 T3 Code 尚未设置默认模型（可在 T3 Code 桌面端为项目选定默认模型，或在中台为 t3 配置 <provider>/<model>，否则派单可能提示 Pass modelSelection）`
+                );
+              }
             } else {
               const detail = String(probe?.error || "").trim();
               if (/No running T3 Code server|Could not reach the T3 Code server/i.test(detail)) {

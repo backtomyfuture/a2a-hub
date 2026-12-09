@@ -481,16 +481,21 @@ export const KNOWN_CLIS = [
     name: "T3 Code",
     platform: "t3",
     summary:
-      "本地多 Agent 编排执行节点（T3 Code CLI）：擅长把大型复杂任务在本地拆解并调度本地子 Agent 协同完成（切勿反向回派中台）；需本机 T3 Code 桌面端或后台服务在线，默认工作区 ~/.t3/scratch",
+      "本地多 Agent 编排执行节点（T3 Code CLI）：擅长把大型复杂任务在本地拆解并调度本地子 Agent 协同完成（切勿反向回派中台）；需本机 T3 Code 桌面端或后台服务在线，默认工作区 ~/.t3/scratch（可通过 cwd 指定项目目录）",
     tools: ["bash", "files", "git", "web"],
-    modelFlag: "",
-    // 使用 - 从 stdin 读入消息，避免 Windows cmd.exe 截断多行 prompt 及命令行长度上限，并规避引号转义隐患
-    command: "{bin} thread start --wait --json --generate-title ~/.t3/scratch -",
+    modelFlag: "--model",
+    defaultCwd: "~/.t3/scratch",
+    // 使用 - 从 stdin 读入消息，避免 Windows cmd.exe 截断多行 prompt 及命令行长度上限；{cwd} 绑定目标项目工作区
+    command: "{bin} thread start --wait --json --generate-title {model_args} {thinking_args} {cwd} -",
     resumeCommand: "{bin} thread send --wait --json {session} -",
     timeoutSec: 3600,
     approvalPolicy: "never",
     defaultModels: [],
-    thinking: { mode: "none", levels: [] },
+    thinking: {
+      mode: "t3-option",
+      levels: ["low", "medium", "high", "max"],
+      map: { off: "low", low: "low", medium: "medium", high: "high", max: "max" },
+    },
     promptHint:
       "你是受 a2a-hub 调度的本地多 Agent 编排执行节点；请在 T3 Code 内部自行拆解并用本地子 Agent 完成任务后直接输出最终结果，切勿通过 a2a-hub / ah CLI / MCP 反向派单给中台或其他节点（尤其不得派给自己），以免形成调度循环。",
   },
@@ -845,12 +850,40 @@ const CLI_CONFIG_PATH_PARTS = {
   pi: [".pi", "agent", "settings.json"],
   aider: [".aider.conf.yml"],
   cursor: [".cursor", "cli-config.json"],
+  t3: [".t3", "userdata", "settings.json"],
 };
 
+export function resolveT3SettingsPath(homeDir = os.homedir(), env = process.env) {
+  const t3Home = String(env?.T3CODE_HOME || "").trim();
+  if (t3Home) return path.join(t3Home, "userdata", "settings.json");
+  return path.join(homeDir, ".t3", "userdata", "settings.json");
+}
+
+export function expandWorkerCwdPath(
+  rawPath,
+  { homeDir = os.homedir(), platform = process.platform, env = process.env, specKey = "" } = {}
+) {
+  const s = String(rawPath || "").trim();
+  if (!s) return "";
+  const isWin = platform === "win32";
+  const pApi = isWin ? path.win32 : path.posix;
+  const t3Home = String(env?.T3CODE_HOME || "").trim();
+  const normSpecKey = String(specKey || "").trim().toLowerCase();
+  const isT3Slash = s.startsWith("~/.t3/") || (isWin && s.startsWith("~\\.t3\\"));
+  const isT3Root = s === "~/.t3" || (isWin && s === "~\\.t3");
+  if (t3Home && (normSpecKey === "t3" || isT3Slash) && (isT3Slash || isT3Root)) {
+    return isT3Slash ? pApi.join(t3Home, s.slice(6)) : t3Home;
+  }
+  return expandHomePath(s, homeDir, isWin);
+}
+
 // 返回指定 Worker 依赖的本地 CLI 配置文件路径，供守护进程监听 mtime 变化即时重同步。
-export function getCliConfigPathsForWorker(worker, homeDir = os.homedir()) {
+export function getCliConfigPathsForWorker(worker, homeDir = os.homedir(), env = process.env) {
   const needle = typeof worker === "string" ? worker : (worker?.platform || worker?.key || "");
   const spec = findCliSpec(needle) || (worker?.key ? findCliSpec(worker.key) : null);
+  if (spec?.key === "t3") {
+    return [resolveT3SettingsPath(homeDir, env)];
+  }
   const parts = spec ? CLI_CONFIG_PATH_PARTS[spec.key] : null;
   if (!parts) return [];
   return [path.join(homeDir, ...parts)];
@@ -920,7 +953,19 @@ function readDroidSettings(homeDir = os.homedir()) {
   return readJsonIfExists(path.join(homeDir, ".factory", "settings.json"), null);
 }
 
-export function detectDefaultModel(key, homeDir = os.homedir()) {
+function readT3Settings(homeDir = os.homedir(), env = process.env) {
+  return readJsonIfExists(resolveT3SettingsPath(homeDir, env), null);
+}
+
+function formatT3ModelSelection(sel) {
+  if (!sel || typeof sel !== "object") return "";
+  const provider = String(sel.instanceId || sel.providerInstanceId || sel.provider || "").trim();
+  const model = String(sel.model || "").trim();
+  if (!provider || !model || /\s/.test(provider)) return "";
+  return sanitizeDetectedModel(`${provider}/${model}`);
+}
+
+export function detectDefaultModel(key, homeDir = os.homedir(), env = process.env) {
   const safe = sanitizeDetectedModel;
   try {
     // 仅读取纯字符串模型字段，避免接触任何自定义 API 配置或密钥
@@ -949,13 +994,16 @@ export function detectDefaultModel(key, homeDir = os.homedir()) {
         const trimmed = safe(mid);
         if (trimmed && trimmed !== "default" && trimmed !== "auto") return trimmed;
       }
+    } else if (key === "t3") {
+      const s = readT3Settings(homeDir, env);
+      return formatT3ModelSelection(s?.defaultModelSelection);
     }
   } catch {}
   return "";
 }
 
 // 读取本机 CLI 配置文件中的当前默认思考等级（只读，绝不回写）。
-export function detectDefaultThinking(key, homeDir = os.homedir()) {
+export function detectDefaultThinking(key, homeDir = os.homedir(), env = process.env) {
   const pickNorm = (cands) => {
     for (const c of cands) {
       if (typeof c === "string" && c.trim()) {
@@ -998,12 +1046,54 @@ export function detectDefaultThinking(key, homeDir = os.homedir()) {
     if (key === "aider") {
       return pickNorm([parseAiderConfField(path.join(homeDir, ".aider.conf.yml"), "reasoning-effort")]);
     }
+    if (key === "t3") {
+      const s = readT3Settings(homeDir, env);
+      const opts = s?.defaultModelSelection?.options;
+      return pickNorm([opts?.effort, opts?.reasoningEffort]);
+    }
   } catch {}
   return "";
 }
 
 // 从本地 CLI 配置文件收集用户收藏或自定义的非密钥模型候选 ID。
-export function detectConfiguredModels(key, homeDir = os.homedir()) {
+export function detectConfiguredModels(key, homeDir = os.homedir(), env = process.env) {
+  if (key === "t3") {
+    const s = readT3Settings(homeDir, env);
+    if (!s || typeof s !== "object") return [];
+    const out = [];
+    const seen = new Set();
+    const push = (raw) => {
+      const clean = sanitizeDetectedModel(raw);
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    };
+    push(formatT3ModelSelection(s.defaultModelSelection));
+    if (s.projectSettingsOverrides && typeof s.projectSettingsOverrides === "object") {
+      for (const projCfg of Object.values(s.projectSettingsOverrides)) {
+        push(formatT3ModelSelection(projCfg?.defaultModelSelection));
+      }
+    }
+    const enabledInstances = Array.isArray(s.providerInstances)
+      ? new Set(s.providerInstances.filter((p) => p && p.enabled !== false && p.id).map((p) => String(p.id).trim()))
+      : null;
+    if (s.providerModelPreferences && typeof s.providerModelPreferences === "object") {
+      for (const [instId, pref] of Object.entries(s.providerModelPreferences)) {
+        const cleanInst = String(instId || "").trim();
+        if (!cleanInst || /\s/.test(cleanInst)) continue;
+        if (enabledInstances && !enabledInstances.has(cleanInst)) continue;
+        const hidden = new Set(Array.isArray(pref?.hiddenModels) ? pref.hiddenModels.map((m) => String(m || "").trim()) : []);
+        const ordered = Array.isArray(pref?.modelOrder) ? pref.modelOrder : [];
+        for (const m of ordered) {
+          const slug = String(m || "").trim();
+          if (!slug || hidden.has(slug)) continue;
+          push(`${cleanInst}/${slug}`);
+        }
+      }
+    }
+    return out;
+  }
   if (key !== "droid") return [];
   const f = readDroidSettings(homeDir);
   if (!f || typeof f !== "object") return [];
@@ -1379,9 +1469,9 @@ export function discoverLocalWorkers({
   for (const spec of KNOWN_CLIS) {
     const binPath = resolveSpecBinary(spec, effectiveWhich);
     if (!binPath) continue;
-    const detectedModel = detectDefaultModel(spec.key, homeDir);
-    const detectedThinking = detectDefaultThinking(spec.key, homeDir);
-    const configuredModels = detectConfiguredModels(spec.key, homeDir);
+    const detectedModel = detectDefaultModel(spec.key, homeDir, env);
+    const detectedThinking = detectDefaultThinking(spec.key, homeDir, env);
+    const configuredModels = detectConfiguredModels(spec.key, homeDir, env);
     const models = [
       ...new Set(
         [detectedModel, ...configuredModels, ...(spec.defaultModels || [])]
@@ -1396,6 +1486,9 @@ export function discoverLocalWorkers({
           ...(spec.thinking.map ? { map: { ...spec.thinking.map } } : {}),
         }
       : { mode: "none", levels: [] };
+    const resolvedWorkerCwd = spec.defaultCwd
+      ? expandWorkerCwdPath(spec.defaultCwd, { homeDir, platform, env, specKey: spec.key })
+      : defaultCwd;
     found.push({
       key: spec.key,
       name: spec.name,
@@ -1428,7 +1521,7 @@ export function discoverLocalWorkers({
             specKey: spec.key,
           })
         : "",
-      cwd: defaultCwd,
+      cwd: resolvedWorkerCwd,
       timeout_sec: spec.timeoutSec,
       approval_policy: spec.approvalPolicy,
       enabled: true,

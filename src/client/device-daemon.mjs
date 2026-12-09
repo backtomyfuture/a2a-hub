@@ -11,6 +11,7 @@ import path from "node:path";
 import {
   clampTimeoutSec,
   enrichWorkerSyncEntry,
+  expandWorkerCwdPath,
   findCliSpec,
   getCliConfigPathsForWorker,
   loadConfigJson,
@@ -677,7 +678,11 @@ export class DeviceDaemon {
       findCliSpec(worker.platform)?.thinking ||
       findCliSpec(worker.key)?.thinking ||
       null;
-    const { effectiveLevel: effectiveThinking } = buildThinkingArgs(thinkingSpec, requestedThinking);
+    const { effectiveLevel: effectiveThinking } = buildThinkingArgs(
+      thinkingSpec,
+      isT3Worker && canResume ? "" : requestedThinking,
+      { model: requestedModel }
+    );
     const workerForRender = catalog.length ? { ...worker, model_catalog: catalog } : worker;
     const cmd = renderWorkerCommand({
       worker: workerForRender,
@@ -688,7 +693,10 @@ export class DeviceDaemon {
       thinkingLevel: requestedThinking,
     });
     const timeoutSec = clampTimeoutSec(worker.timeout_sec || task.timeout_sec);
-    const cwd = worker.cwd && fs.existsSync(worker.cwd) ? worker.cwd : os.homedir();
+    const expandedCwd = worker.cwd
+      ? expandWorkerCwdPath(worker.cwd, { homeDir: this.homeDir, specKey: worker.platform || worker.key || "" })
+      : "";
+    const cwd = expandedCwd && fs.existsSync(expandedCwd) ? expandedCwd : os.homedir();
 
     // 租约只表示守护进程还活着，和任务超时分开。超时仍由 runner 到点杀进程。
     const hb = startTaskHeartbeat({
@@ -781,6 +789,14 @@ export class DeviceDaemon {
         (parsed.needsInput || (res.code === 2 && T3_WAITING_STDERR_RE.test(String(res.stderr || ""))));
 
       if (res.code === 0 && !parsed.isError && !isNeedsInput) {
+        let threadInfo = null;
+        if (isT3Worker && activeSessionId && typeof this.inspectT3ThreadFn === "function") {
+          try {
+            threadInfo = await this.inspectT3ThreadFn(worker, activeSessionId, { signal: this._taskAbort.signal });
+          } catch {
+            threadInfo = null;
+          }
+        }
         const text = parsed.text || "(执行完成，无输出文本)";
         await this.client.complete(task.id, {
           summary: text.slice(0, 240),
@@ -790,9 +806,11 @@ export class DeviceDaemon {
             worker_key: worker.key,
             session_id: activeSessionId,
             requested_model: requestedModel,
-            actual_model: parsed.actualModel || "",
+            actual_model: parsed.actualModel || threadInfo?.actualModel || "",
             thinking_level: requestedThinking,
             effective_thinking: effectiveThinking,
+            ...(threadInfo?.link ? { thread_link: threadInfo.link } : {}),
+            ...(threadInfo?.status ? { thread_status: threadInfo.status } : {}),
           },
           ...claimTokenOpt,
         });
@@ -818,6 +836,14 @@ export class DeviceDaemon {
           ...claimTokenOpt,
         });
       } else {
+        let threadInfo = null;
+        if (isT3Worker && activeSessionId && typeof this.inspectT3ThreadFn === "function") {
+          try {
+            threadInfo = await this.inspectT3ThreadFn(worker, activeSessionId, { signal: this._taskAbort.signal });
+          } catch {
+            threadInfo = null;
+          }
+        }
         let errMsg = formatCliFailure(parsed, res.stderr, res.code);
         if (isT3Worker && (res.code === null || res.signal === "SIGTERM" || res.signal === "SIGKILL")) {
           const stopHint =
@@ -836,6 +862,8 @@ export class DeviceDaemon {
             code: res.code,
             signal: res.signal,
             ...(activeSessionId ? { session_id: activeSessionId } : {}),
+            ...(threadInfo?.link ? { thread_link: threadInfo.link } : {}),
+            ...(threadInfo?.status ? { thread_status: threadInfo.status } : {}),
           },
           ...claimTokenOpt,
         });

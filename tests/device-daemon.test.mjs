@@ -9,6 +9,9 @@ import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { collectAnswersSinceLastQuestion } from "../src/client/task-runner.mjs";
 import {
   KNOWN_CLIS,
+  detectConfiguredModels,
+  detectDefaultModel,
+  detectDefaultThinking,
   discoverLocalWorkers,
   expandCliCommandTemplate,
   findCliSpec,
@@ -971,6 +974,8 @@ test("T3 Code Receipt & Failure: parseCliOutput / parseT3ThreadShowOutput / buil
       title: "重构模块 A",
       link: "https://app.t3.codes/threads/env1/thr_real_wait",
       status: "waiting",
+      providerInstanceId: "claudeAgent",
+      model: "claude-opus-4-6",
       pendingRequestCount: 1,
     },
     messages: [
@@ -980,6 +985,9 @@ test("T3 Code Receipt & Failure: parseCliOutput / parseT3ThreadShowOutput / buil
   });
   const threadInfo = parseT3ThreadShowOutput(showJson);
   assert.equal(threadInfo.threadId, "thr_real_wait");
+  assert.equal(threadInfo.providerInstanceId, "claudeAgent");
+  assert.equal(threadInfo.model, "claude-opus-4-6");
+  assert.equal(threadInfo.actualModel, "claudeAgent/claude-opus-4-6");
   assert.equal(threadInfo.pendingRequestCount, 1);
   assert.equal(threadInfo.lastAssistantText, "请确认是否修改数据库 schema？");
   const promptWithShow = buildNeedsInputPrompt(realWaiting, { threadInfo });
@@ -1022,6 +1030,10 @@ test("T3 Code Receipt & Failure: parseCliOutput / parseT3ThreadShowOutput / buil
     1
   );
   assert.ok(noProjMsg.includes("t3 project add"));
+
+  const noModelErr = "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.";
+  const noModelMsg = formatCliFailure(parseCliOutput("", noModelErr), noModelErr, 1);
+  assert.ok(noModelMsg.includes("未设置默认模型") && noModelMsg.includes("<provider>/<model>"));
 
   // 7) cancelled / interrupted 无正文时转友好中文而非裸 JSON
   const cancelledOut = parseCliOutput(
@@ -1110,7 +1122,7 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       "D:\\T3 Alt\\bin\\t3.cmd"
     );
 
-    // 3) expandCliCommandTemplate: 常规路径、含 $&/$$ 路径、含撇号路径与 splitCommandLine 互操作、win32 与 expandHome=false
+    // 3) expandCliCommandTemplate: {bin} 展开（含 $&/$$、含撇号与 win32），以及旧版 ~/.t3/scratch 模板兼容
     assert.equal(
       expandCliCommandTemplate(spec.command, {
         bin: "/usr/local/bin/t3",
@@ -1119,7 +1131,7 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
         env: {},
         specKey: "t3",
       }),
-      "/usr/local/bin/t3 thread start --wait --json --generate-title /Users/alice/.t3/scratch -"
+      "/usr/local/bin/t3 thread start --wait --json --generate-title {model_args} {thinking_args} {cwd} -"
     );
     // $& 与 $$ 不得被 String.replace 误解析
     const dollarCmd = expandCliCommandTemplate(spec.command, {
@@ -1131,10 +1143,11 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
     });
     assert.equal(
       dollarCmd,
-      "'/opt/a$&$$b/t3' thread start --wait --json --generate-title /Users/alice/.t3/scratch -"
+      "'/opt/a$&$$b/t3' thread start --wait --json --generate-title {model_args} {thinking_args} {cwd} -"
     );
     // POSIX 含撇号路径用双引号包裹，保证 sh 与 splitCommandLine 双向一致
-    const apostropheCmd = expandCliCommandTemplate(spec.command, {
+    const legacyT3Tpl = "{bin} thread start --wait --json --generate-title ~/.t3/scratch -";
+    const apostropheCmd = expandCliCommandTemplate(legacyT3Tpl, {
       bin: "/Users/O'Brien/bin/t3",
       homeDir: "/Users/O'Brien",
       platform: "darwin",
@@ -1149,7 +1162,7 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
     assert.equal(splitApo[0], "/Users/O'Brien/bin/t3");
     assert.equal(splitApo[6], "/Users/O'Brien/.t3/scratch");
 
-    // expandHome=false 保留可移植 ~/.t3/scratch（用于跨机 preset）
+    // expandHome=false 保留可移植模板（用于跨机 preset）
     assert.equal(
       expandCliCommandTemplate(spec.command, {
         bin: "t3",
@@ -1159,10 +1172,10 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
         specKey: "t3",
         expandHome: false,
       }),
-      "t3 thread start --wait --json --generate-title ~/.t3/scratch -"
+      "t3 thread start --wait --json --generate-title {model_args} {thinking_args} {cwd} -"
     );
     assert.equal(
-      expandCliCommandTemplate(spec.command, {
+      expandCliCommandTemplate(legacyT3Tpl, {
         bin: "C:\\Program Files\\T3 Code\\t3.exe",
         homeDir: "C:\\Users\\My Name",
         platform: "win32",
@@ -1172,7 +1185,7 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       '"C:\\Program Files\\T3 Code\\t3.exe" thread start --wait --json --generate-title "C:\\Users\\My Name\\.t3\\scratch" -'
     );
     assert.equal(
-      expandCliCommandTemplate(spec.command, {
+      expandCliCommandTemplate(legacyT3Tpl, {
         bin: "C:\\t3\\t3.exe",
         homeDir: "C:\\Users\\alice",
         platform: "win32",
@@ -1182,17 +1195,76 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
       'C:\\t3\\t3.exe thread start --wait --json --generate-title "D:\\T3 Data\\scratch" -'
     );
 
-    // 4) renderWorkerCommand 运行时展开残留的 ~/.t3/scratch，同时绝不改动 {prompt} 内的 ~/
-    const runtimeRendered = renderWorkerCommand({
+    // 4) renderWorkerCommand: T3 工作区 {cwd}、模型 <provider>/<model>、思考等级 t3-option、旧模板兼容与 thread send 抑制
+    const t3Worker = {
+      key: "t3",
+      platform: "t3",
+      command: "t3 thread start --wait --json --generate-title {model_args} {thinking_args} {cwd} -",
+      resume_command: "t3 thread send --wait --json {session} -",
+      cwd: "/Users/alice/projects/demo",
+    };
+    const t3ClaudeCmd = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "hi",
+      model: "claudeAgent/claude-opus-4-6",
+      thinkingLevel: "high",
+    });
+    assert.ok(t3ClaudeCmd.includes(`--provider ${shellQuote("claudeAgent")} --model ${shellQuote("claude-opus-4-6")}`));
+    assert.ok(t3ClaudeCmd.includes(`--option ${shellQuote("effort=high")}`));
+    assert.ok(t3ClaudeCmd.includes(shellQuote("/Users/alice/projects/demo")));
+
+    const t3CodexMaxCmd = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "hi",
+      model: "codex/gpt-5.4",
+      thinkingLevel: "max",
+    });
+    assert.ok(t3CodexMaxCmd.includes(`--provider ${shellQuote("codex")} --model ${shellQuote("gpt-5.4")}`));
+    assert.ok(t3CodexMaxCmd.includes(`--option ${shellQuote("reasoningEffort=xhigh")}`));
+
+    // 未传模型时即使指定 thinkingLevel 也不得注入 --option（避免 T3 CLI 报 Needs --provider and --model）
+    const t3NoModelThinkingCmd = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "hi",
+      model: "",
+      thinkingLevel: "high",
+    });
+    assert.equal(t3NoModelThinkingCmd.includes("--option"), false);
+
+    // 裸模型名（缺少 <provider>/）必须抛 400 invalid_model
+    assert.throws(
+      () => renderWorkerCommand({ worker: t3Worker, prompt: "hi", model: "claude-opus-4-6" }),
+      (err) => err && err.code === "invalid_model" && err.status === 400
+    );
+
+    // thread send 续接时不得带 --provider/--model/--option
+    const t3ResumeCmd = renderWorkerCommand({
+      worker: t3Worker,
+      prompt: "follow up",
+      sessionId: "thr_1",
+      model: "claudeAgent/claude-opus-4-6",
+      thinkingLevel: "high",
+    });
+    assert.equal(t3ResumeCmd.includes("--provider"), false);
+    assert.equal(t3ResumeCmd.includes("--model"), false);
+    assert.equal(t3ResumeCmd.includes("--option"), false);
+    assert.ok(t3ResumeCmd.includes(`thread send --wait --json ${shellQuote("thr_1")} -`));
+
+    // 兼容 PR #120 旧模板（无 {model_args}/{thinking_args}）：自动在 thread start 后注入
+    const legacyRendered = renderWorkerCommand({
       worker: {
         key: "t3",
         platform: "t3",
         command: "t3 thread start --wait --json --generate-title ~/.t3/scratch -",
       },
       prompt: "check ~/secret",
+      model: "grok/grok-4.7",
+      thinkingLevel: "medium",
     });
-    assert.equal(runtimeRendered.includes("~/.t3/scratch"), false, "renderWorkerCommand 应在目标机运行时展开 ~/.t3/scratch");
-    assert.ok(runtimeRendered.endsWith(" -"));
+    assert.equal(legacyRendered.includes("~/.t3/scratch"), false, "renderWorkerCommand 应在目标机运行时展开 ~/.t3/scratch");
+    assert.ok(legacyRendered.includes(`--provider ${shellQuote("grok")} --model ${shellQuote("grok-4.7")}`));
+    assert.ok(legacyRendered.includes(`--option ${shellQuote("effort=medium")}`));
+    assert.ok(legacyRendered.endsWith(" -"));
 
     const promptKeptTilde = renderWorkerCommand({
       worker: {
@@ -1204,7 +1276,42 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
     });
     assert.ok(promptKeptTilde.includes("~/.ssh/config"), "renderWorkerCommand 绝不得展开用户输入 {prompt} 中的 ~/");
 
-    // 5) discoverLocalWorkers 渲染 t3 command & resume_command
+    // 4b) detectDefaultModel / detectDefaultThinking / detectConfiguredModels 读取 T3 settings.json（排除 hiddenModels 与禁用 provider）
+    const t3CfgHome = path.join(tmpDir, "t3-settings-home");
+    fs.mkdirSync(path.join(t3CfgHome, "userdata"), { recursive: true });
+    fs.writeFileSync(
+      path.join(t3CfgHome, "userdata", "settings.json"),
+      JSON.stringify({
+        defaultModelSelection: {
+          providerInstanceId: "claudeAgent",
+          model: "claude-opus-4-6",
+          options: { effort: "high" },
+        },
+        providerInstances: [
+          { id: "claudeAgent", enabled: true },
+          { id: "disabledProv", enabled: false },
+        ],
+        providerModelPreferences: {
+          claudeAgent: {
+            modelOrder: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-hidden"],
+            hiddenModels: ["claude-hidden"],
+          },
+          disabledProv: {
+            modelOrder: ["should-not-appear"],
+            hiddenModels: [],
+          },
+        },
+      }),
+      "utf8"
+    );
+    assert.equal(detectDefaultModel("t3", tmpDir, { T3CODE_HOME: t3CfgHome }), "claudeAgent/claude-opus-4-6");
+    assert.equal(detectDefaultThinking("t3", tmpDir, { T3CODE_HOME: t3CfgHome }), "high");
+    assert.deepEqual(detectConfiguredModels("t3", tmpDir, { T3CODE_HOME: t3CfgHome }), [
+      "claudeAgent/claude-opus-4-6",
+      "claudeAgent/claude-sonnet-4-6",
+    ]);
+
+    // 5) discoverLocalWorkers 渲染 t3 command、resume_command 与默认工作区 cwd
     const discovered = discoverLocalWorkers({
       whichFn: (b) => (b === "t3" ? "/Users/alice/.t3/bin/t3" : null),
       homeDir: "/Users/alice",
@@ -1214,9 +1321,12 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
     });
     assert.equal(discovered.length, 1);
     assert.equal(discovered[0].key, "t3");
+    assert.equal(discovered[0].cwd, "/var/t3 home/scratch");
+    assert.equal(discovered[0].model_flag, "--model");
+    assert.deepEqual(discovered[0].thinking_levels, ["low", "medium", "high", "max"]);
     assert.equal(
       discovered[0].command,
-      "/Users/alice/.t3/bin/t3 thread start --wait --json --generate-title '/var/t3 home/scratch' -"
+      "/Users/alice/.t3/bin/t3 thread start --wait --json --generate-title {model_args} {thinking_args} {cwd} -"
     );
     assert.equal(
       discovered[0].resume_command,
@@ -1283,7 +1393,10 @@ test("DeviceDaemon + T3 Code: 真实 waiting 追问补齐与续接、旧线程�
           threadId,
           title: "重构模块 A",
           link: `https://app.t3.codes/threads/env1/${threadId}`,
-          status: "waiting",
+          status: callIdx === 1 ? "waiting" : "idle",
+          providerInstanceId: "claudeAgent",
+          model: "claude-opus-4-6",
+          actualModel: "claudeAgent/claude-opus-4-6",
           pendingRequestCount: 0,
           lastAssistantText: "请确认目标分支名（main 还是 dev）？",
         };
@@ -1388,6 +1501,9 @@ test("DeviceDaemon + T3 Code: 真实 waiting 追问补齐与续接、旧线程�
     const t1Done = (await owner.getTask(t1Id)).task;
     assert.equal(t1Done.state, "completed");
     assert.equal(t1Done.receipt.text, "已在 dev 分支完成任务1");
+    assert.equal(t1Done.receipt.data.actual_model, "claudeAgent/claude-opus-4-6");
+    assert.equal(t1Done.receipt.data.thread_link, "https://app.t3.codes/threads/env1/thr_t3_abc");
+    assert.equal(t1Done.receipt.data.thread_status, "idle");
 
     // 3) 同 context_id 下派发新任务 -> 先尝试复用 thr_t3_abc 遇 was not found -> 自动删旧会话并用 thread start 重建完成
     const d2 = await owner.dispatchTask({
@@ -1552,18 +1668,30 @@ test("DeviceDaemon + T3 Code: 真实 waiting 追问补齐与续接、旧线程�
     try {
       saveConfigJson(docDir, { mode: "device", deviceId: "mac-t3" });
       saveWorkersJson(docDir, [
-        { key: "t3", name: "T3 Code", platform: "t3", command: "t3 thread start --wait --json ~/.t3/scratch -", enabled: true },
+        {
+          key: "t3",
+          name: "T3 Code",
+          platform: "t3",
+          command: "t3 thread start --wait --json --generate-title {model_args} {thinking_args} {cwd} -",
+          cwd: "~/.t3/scratch",
+          enabled: true,
+        },
       ]);
 
       const mockWhich = (bin) => (bin === "t3" ? "/mock/.t3/bin/t3" : null);
       const okLogs = [];
+      const emptyT3Home = path.join(docDir, "empty-t3-home");
+      fs.mkdirSync(path.join(emptyT3Home, "userdata"), { recursive: true });
+      fs.writeFileSync(path.join(emptyT3Home, "userdata", "settings.json"), JSON.stringify({ defaultModelSelection: null }), "utf8");
       await runDoctor({
         configDir: docDir,
+        env: { ...process.env, T3CODE_HOME: emptyT3Home },
         whichFn: mockWhich,
         probeT3Fn: async () => ({ ok: true }),
         io: { log: (m) => okLogs.push(m) },
       });
       assert.ok(okLogs.some((l) => l.includes("[OK]") && l.includes("T3 Code 服务在线且工作区可用")));
+      assert.ok(okLogs.some((l) => l.includes("[INFO]") && l.includes("尚未设置默认模型")));
 
       const offLogs = [];
       await runDoctor({

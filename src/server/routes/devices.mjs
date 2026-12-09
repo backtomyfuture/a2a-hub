@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   KNOWN_CLIS,
   buildValidatedWorkerSyncEntry,
+  detectConfiguredModels,
   detectDefaultModel,
   detectDefaultThinking,
   discoverLocalWorkers,
@@ -214,10 +215,11 @@ export async function handleDeviceRoutes(ctx) {
     const presets = KNOWN_CLIS.map((spec) => {
       const binPath = resolveSpecBinary(spec) || "";
       const detected = detectDefaultModel(spec.key);
+      const configured = detectConfiguredModels(spec.key);
       const binExpr = binPath || spec.bin;
       const models = [
         ...new Set(
-          [detected, ...(spec.defaultModels || [])]
+          [detected, ...configured, ...(spec.defaultModels || [])]
             .map((x) => String(x || "").trim())
             .filter(Boolean)
         ),
@@ -236,6 +238,7 @@ export async function handleDeviceRoutes(ctx) {
         thinking_levels: Array.isArray(spec.thinking?.levels) ? [...spec.thinking.levels] : [],
         has_model_probe: Boolean(spec.modelsCommand?.length),
         model_flag: spec.modelFlag,
+        cwd: spec.defaultCwd || "",
         // 预设保留可移植的 ~/... 字面量（不在此按 Hub 宿主机家目录展开），避免远端电脑添加预设时被写死成 Hub 路径；
         // 执行端在 discoverLocalWorkers 或 renderWorkerCommand 渲染时再按目标本机环境展开。
         command: expandCliCommandTemplate(spec.command, { bin: binExpr, specKey: spec.key, expandHome: false }),

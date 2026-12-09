@@ -87,8 +87,24 @@ export function normalizeThinkingLevelsList(raw) {
   return out;
 }
 
+// 解析 T3 Code 模型格式 `<provider>/<model>`（T3 CLI 的 --provider 与 --model 须成对传入）。
+export function parseT3ModelSelection(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  const slashIdx = s.indexOf("/");
+  if (slashIdx <= 0 || slashIdx === s.length - 1) {
+    return { valid: false, provider: "", model: s };
+  }
+  const provider = s.slice(0, slashIdx).trim();
+  const model = s.slice(slashIdx + 1).trim();
+  if (!provider || !model || !isValidModelInput(provider) || !isValidModelInput(model) || /\s/.test(provider)) {
+    return { valid: false, provider, model };
+  }
+  return { valid: true, provider, model };
+}
+
 // 按 CLI 声明式 thinking 规范生成安全命令行参数，不支持时优雅降级为空参数。
-export function buildThinkingArgs(thinkingSpec, level) {
+export function buildThinkingArgs(thinkingSpec, level, { model = "" } = {}) {
   const hasMode = Boolean(thinkingSpec && typeof thinkingSpec === "object" && thinkingSpec.mode && thinkingSpec.mode !== "none");
   const norm = normalizeThinkingLevel(level, { strict: false });
   if (!hasMode) {
@@ -96,6 +112,28 @@ export function buildThinkingArgs(thinkingSpec, level) {
   }
   if (!norm) {
     return { args: "", effectiveLevel: "", supported: true };
+  }
+
+  if (thinkingSpec.mode === "t3-option") {
+    // T3 CLI 要求 --option 必须与 --provider 和 --model 同时传入，未显式指定 <provider>/<model> 时优雅降级不传参。
+    const sel = parseT3ModelSelection(model);
+    if (!sel || !sel.valid) {
+      return { args: "", effectiveLevel: "", supported: true };
+    }
+    const isCodex = /codex/i.test(sel.provider);
+    const optionKey = isCodex ? "reasoningEffort" : "effort";
+    const codexMap = { off: "low", low: "low", medium: "medium", high: "high", max: "xhigh" };
+    const hasMap = Boolean(thinkingSpec.map && typeof thinkingSpec.map === "object");
+    const mappedRaw = isCodex ? codexMap[norm] : (hasMap ? thinkingSpec.map[norm] : norm);
+    const mapped = String(mappedRaw ?? "").trim();
+    if (!mapped) {
+      return { args: "", effectiveLevel: "", supported: true };
+    }
+    return {
+      args: `--option ${shellQuote(`${optionKey}=${mapped}`)}`,
+      effectiveLevel: mapped,
+      supported: true,
+    };
   }
 
   const hasMap = Boolean(thinkingSpec.map && typeof thinkingSpec.map === "object");
