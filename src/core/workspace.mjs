@@ -9,6 +9,11 @@ import { makeHttpError } from "./errors.mjs";
 
 export const MAX_WORKSPACES = 200;
 export const MAX_WORKSPACE_NAME_LEN = 128;
+export const T3_TRUSTED_FOLDERS_VERSION = 1;
+export const T3_TRUSTED_FOLDERS_FILENAME = "trusted-folders.json";
+export const MAX_TRUSTED_FOLDERS_FILE_BYTES = 1024 * 1024;
+
+const T3_ENV_VAR_RE = /(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)/;
 
 // 仅在进程内缓存默认文稿目录（按调用方注入的 execFileSyncFn 与 fsImpl 隔离），避免每次任务重复拉起系统命令。
 const defaultDocumentsCache = new WeakMap();
@@ -313,11 +318,435 @@ function safeRealpath(targetPath, fsImpl, pApi) {
   return pApi.resolve(targetPath);
 }
 
+function safeLstat(targetPath, fsImpl) {
+  try {
+    const stat = typeof fsImpl?.lstatSync === "function"
+      ? fsImpl.lstatSync(targetPath)
+      : fsImpl.statSync(targetPath);
+    return { ok: true, stat };
+  } catch (err) {
+    return { ok: false, err };
+  }
+}
+
+function makeLocalWorkspaceError(message, statusCode, code, localDetail = "") {
+  return makeHttpError(message, statusCode, code, localDetail ? { localDetail: String(localDetail) } : null);
+}
+
+export function isT3Worker(worker) {
+  if (!worker || typeof worker !== "object") return false;
+  const platform = String(worker.platform || "").trim().toLowerCase();
+  const key = String(worker.key || "").trim().toLowerCase();
+  return platform === "t3" || key === "t3";
+}
+
+export function resolveT3TrustedFoldersPath({
+  homeDir = os.homedir(),
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  const pApi = platform === "win32" ? path.win32 : path.posix;
+  const t3Home = String(env?.T3CODE_HOME || "").trim();
+  if (t3Home) {
+    return pApi.join(t3Home, T3_TRUSTED_FOLDERS_FILENAME);
+  }
+  const effHome = String(homeDir || env?.HOME || env?.USERPROFILE || "").trim();
+  if (!effHome) return "";
+  return pApi.join(effHome, ".t3", T3_TRUSTED_FOLDERS_FILENAME);
+}
+
+export function isT3TrustedFoldersPresent({
+  homeDir = os.homedir(),
+  env = process.env,
+  platform = process.platform,
+  fsImpl = fs,
+} = {}) {
+  const filePath = resolveT3TrustedFoldersPath({ homeDir, env, platform });
+  if (!filePath) return false;
+  const ls = safeLstat(filePath, fsImpl);
+  if (ls.ok) return true;
+  const code = ls.err?.code;
+  if (code === "ENOENT" || code === "ENOTDIR") return false;
+  // 权限不足、ELOOP 等无法证明文件不存在时一律按存在处理，守住 D4 fail-closed。
+  return true;
+}
+
+function parseTrustedFolderPath(rawPath, { homeDir, platform, pApi }) {
+  if (typeof rawPath !== "string" || rawPath.length === 0) {
+    return { ok: false, code: "missing_path", message: "缺少有效路径 path" };
+  }
+  if (rawPath !== rawPath.trim() || rawPath.trim() === "" || /[\x00-\x1f\x7f]/.test(rawPath)) {
+    return { ok: false, code: "invalid_path", message: "path 包含首尾空白、纯空白或控制字符" };
+  }
+  if (T3_ENV_VAR_RE.test(rawPath)) {
+    return {
+      ok: false,
+      code: "env_var_forbidden",
+      message: `path 禁止包含环境变量表达式（已拒绝: ${rawPath}）`,
+    };
+  }
+  const segments = rawPath.split(/[\\/]+/);
+  if (segments.includes("..")) {
+    return {
+      ok: false,
+      code: "relative_path_forbidden",
+      message: `path 禁止包含 ".." 相对路径跳转段（已拒绝: ${rawPath}）`,
+    };
+  }
+  const isWin = platform === "win32";
+  let expanded = "";
+  if (rawPath.startsWith("~/") || (isWin && rawPath.startsWith("~\\"))) {
+    if (!homeDir) {
+      return { ok: false, code: "invalid_path", message: "无法展开 ~/ 路径（缺少用户主目录）" };
+    }
+    expanded = pApi.join(homeDir, rawPath.slice(2));
+  } else if (rawPath === "~" || rawPath.startsWith("~")) {
+    return {
+      ok: false,
+      code: "relative_path_forbidden",
+      message: `path 仅支持绝对路径或 ~/ 展开，禁止裸 ~ 或 ~user 表达（已拒绝: ${rawPath}）`,
+    };
+  } else {
+    const isAbs = isWin ? /^[A-Za-z]:[\\/]/.test(rawPath) : path.posix.isAbsolute(rawPath);
+    if (!isAbs) {
+      return {
+        ok: false,
+        code: "relative_path_forbidden",
+        message: `path 必须为当前平台绝对路径或 ~/ 开头（已拒绝: ${rawPath}）`,
+      };
+    }
+    expanded = rawPath;
+  }
+  // 校验前剥离非根路径末尾斜杠，防止 POSIX lstatSync(link + "/") 隐式解引用绕过末端符号链接检测。
+  return { ok: true, configuredPath: pApi.resolve(expanded) };
+}
+
+function verifyTrustedFolderDir(configuredPath, { fsImpl, pApi }) {
+  const ls = safeLstat(configuredPath, fsImpl);
+  if (!ls.ok) {
+    const code = ls.err?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { ok: false, code: "path_not_found", message: `目标目录不存在: ${configuredPath}` };
+    }
+    return {
+      ok: false,
+      code: "path_inaccessible",
+      message: `目标目录不可访问 (${code || ls.err?.message || "unknown"}): ${configuredPath}`,
+    };
+  }
+  if (ls.stat?.isSymbolicLink?.() === true) {
+    return {
+      ok: false,
+      code: "trailing_symlink_forbidden",
+      message: `目标路径末端为符号链接，已拒绝: ${configuredPath}`,
+    };
+  }
+  if (!ls.stat?.isDirectory?.()) {
+    return {
+      ok: false,
+      code: "path_not_directory",
+      message: `目标路径不是目录: ${configuredPath}`,
+    };
+  }
+
+  let realPath;
+  try {
+    realPath = safeRealpath(configuredPath, fsImpl, pApi);
+  } catch (err) {
+    return {
+      ok: false,
+      code: "path_realpath_failed",
+      message: `无法解析目录真实路径 (${err?.code || err?.message || err}): ${configuredPath}`,
+    };
+  }
+
+  let st;
+  try {
+    st = fsImpl.statSync(realPath);
+  } catch (err) {
+    return {
+      ok: false,
+      code: "path_inaccessible",
+      message: `真实目录不可访问 (${err?.code || err?.message || err}): ${realPath}`,
+    };
+  }
+  if (!st || !st.isDirectory?.()) {
+    return { ok: false, code: "path_not_directory", message: `真实路径不是目录: ${realPath}` };
+  }
+  return { ok: true, realPath };
+}
+
+function makeTrustedErrorResult(filePath, errorMessage) {
+  return {
+    status: "error",
+    active: true,
+    failClosed: true,
+    filePath,
+    errorMessage,
+    rawCount: 0,
+    workspaces: [],
+    entries: new Map(),
+    skippedByName: new Map(),
+    warnings: [],
+  };
+}
+
+export function loadT3TrustedFolders({
+  homeDir = os.homedir(),
+  env = process.env,
+  platform = process.platform,
+  fsImpl = fs,
+} = {}) {
+  const pApi = platform === "win32" ? path.win32 : path.posix;
+  const effHome = String(homeDir || env?.HOME || env?.USERPROFILE || "").trim();
+  const filePath = resolveT3TrustedFoldersPath({ homeDir: effHome, env, platform });
+  if (!filePath) {
+    return {
+      status: "absent",
+      active: false,
+      failClosed: false,
+      filePath: "",
+      errorMessage: "",
+      rawCount: 0,
+      workspaces: [],
+      entries: new Map(),
+      skippedByName: new Map(),
+      warnings: [],
+    };
+  }
+
+  const ls = safeLstat(filePath, fsImpl);
+  if (!ls.ok) {
+    const code = ls.err?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return {
+        status: "absent",
+        active: false,
+        failClosed: false,
+        filePath,
+        errorMessage: "",
+        rawCount: 0,
+        workspaces: [],
+        entries: new Map(),
+        skippedByName: new Map(),
+        warnings: [],
+      };
+    }
+    return makeTrustedErrorResult(
+      filePath,
+      `无法读取 T3 可信文件夹清单 ${filePath} (${code || ls.err?.message || "unknown"})`
+    );
+  }
+
+  let st;
+  try {
+    st = fsImpl.statSync(filePath);
+  } catch (err) {
+    return makeTrustedErrorResult(
+      filePath,
+      `无法访问 T3 可信文件夹清单 ${filePath} (${err?.code || err?.message || "unknown"})`
+    );
+  }
+  if (st?.isDirectory?.() || (typeof st?.isFile === "function" && !st.isFile())) {
+    return makeTrustedErrorResult(filePath, `T3 可信文件夹清单路径不是常规文件: ${filePath}`);
+  }
+  if (typeof st?.size === "number" && st.size > MAX_TRUSTED_FOLDERS_FILE_BYTES) {
+    return makeTrustedErrorResult(
+      filePath,
+      `T3 可信文件夹清单超过大小限制 (${st.size} > ${MAX_TRUSTED_FOLDERS_FILE_BYTES} 字节): ${filePath}`
+    );
+  }
+
+  let rawText;
+  try {
+    rawText = fsImpl.readFileSync(filePath, "utf8");
+  } catch (err) {
+    return makeTrustedErrorResult(
+      filePath,
+      `读取 T3 可信文件夹清单失败 ${filePath} (${err?.code || err?.message || "unknown"})`
+    );
+  }
+  if (typeof rawText !== "string" || !rawText.trim()) {
+    return makeTrustedErrorResult(filePath, `T3 可信文件夹清单内容为空: ${filePath}`);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    return makeTrustedErrorResult(
+      filePath,
+      `T3 可信文件夹清单 JSON 解析失败 (${filePath}): ${err?.message || err}`
+    );
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return makeTrustedErrorResult(filePath, `T3 可信文件夹清单顶层必须是 JSON 对象: ${filePath}`);
+  }
+  if (parsed.version !== T3_TRUSTED_FOLDERS_VERSION) {
+    return makeTrustedErrorResult(
+      filePath,
+      `T3 可信文件夹清单 version 必须为数字 ${T3_TRUSTED_FOLDERS_VERSION}: ${filePath}`
+    );
+  }
+  if (!Array.isArray(parsed.folders)) {
+    return makeTrustedErrorResult(filePath, `T3 可信文件夹清单缺少 folders 数组: ${filePath}`);
+  }
+
+  const rawCount = parsed.folders.length;
+  if (rawCount === 0) {
+    return {
+      status: "empty_explicit",
+      active: true,
+      failClosed: false,
+      filePath,
+      errorMessage: "",
+      rawCount: 0,
+      workspaces: [],
+      entries: new Map(),
+      skippedByName: new Map(),
+      warnings: [],
+    };
+  }
+
+  // Pass 1：校验条目结构与 name 合法性，并按大小写不敏感分组判重（先于路径校验，防止挂载盘离线时静默切换同名目录）。
+  const groups = new Map();
+  const warnings = [];
+  const skippedByName = new Map();
+
+  for (let i = 0; i < parsed.folders.length; i++) {
+    const item = parsed.folders[i];
+    const pos = i + 1;
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      warnings.push({ code: "invalid_entry", index: pos, message: `第 ${pos} 项不是有效的 JSON 对象` });
+      continue;
+    }
+    if (typeof item.name !== "string" || item.name.length === 0) {
+      warnings.push({ code: "missing_name", index: pos, message: `第 ${pos} 项缺少必填别名 name` });
+      continue;
+    }
+    try {
+      validateWorkspaceName(item.name);
+    } catch (err) {
+      const msg = `第 ${pos} 项别名不合法 (${JSON.stringify(item.name)}): ${err?.message || err}`;
+      warnings.push({ code: "invalid_name", name: item.name, index: pos, message: msg });
+      skippedByName.set(item.name, { code: "invalid_name", name: item.name, index: pos, message: msg });
+      continue;
+    }
+    const foldKey = item.name.toLowerCase();
+    let list = groups.get(foldKey);
+    if (!list) {
+      list = [];
+      groups.set(foldKey, list);
+    }
+    list.push({ item, name: item.name, index: pos });
+  }
+
+  const uniqueCandidates = [];
+  for (const list of groups.values()) {
+    if (list.length > 1) {
+      const positions = list.map((x) => `#${x.index}(${x.name})`).join(", ");
+      for (const dup of list) {
+        const msg = `第 ${dup.index} 项「${dup.name}」存在大小写不敏感重名冲突（冲突位置: ${positions}），同名项已全部跳过`;
+        warnings.push({ code: "duplicate_name", name: dup.name, index: dup.index, message: msg });
+        skippedByName.set(dup.name, { code: "duplicate_name", name: dup.name, index: dup.index, message: msg });
+      }
+      continue;
+    }
+    uniqueCandidates.push(list[0]);
+  }
+
+  // Pass 2：仅对唯一别名候选执行 D9 path 规范校验与 D5 末端软链/目录/realpath 校验。
+  const validList = [];
+  for (const cand of uniqueCandidates) {
+    const pathRes = parseTrustedFolderPath(cand.item.path, { homeDir: effHome, platform, pApi });
+    if (!pathRes.ok) {
+      const msg = `第 ${cand.index} 项「${cand.name}」${pathRes.message}`;
+      warnings.push({ code: pathRes.code, name: cand.name, index: cand.index, message: msg });
+      skippedByName.set(cand.name, { code: pathRes.code, name: cand.name, index: cand.index, message: msg });
+      continue;
+    }
+    const dirRes = verifyTrustedFolderDir(pathRes.configuredPath, { fsImpl, pApi });
+    if (!dirRes.ok) {
+      const msg = `第 ${cand.index} 项「${cand.name}」${dirRes.message}`;
+      warnings.push({ code: dirRes.code, name: cand.name, index: cand.index, message: msg });
+      skippedByName.set(cand.name, { code: dirRes.code, name: cand.name, index: cand.index, message: msg });
+      continue;
+    }
+    validList.push({
+      name: cand.name,
+      configuredPath: pathRes.configuredPath,
+      realPath: dirRes.realPath,
+      index: cand.index,
+    });
+  }
+
+  if (validList.length === 0) {
+    return {
+      status: "all_filtered_empty",
+      active: true,
+      failClosed: true,
+      filePath,
+      errorMessage: "",
+      rawCount,
+      workspaces: [],
+      entries: new Map(),
+      skippedByName,
+      warnings,
+    };
+  }
+
+  validList.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  let kept = validList;
+  if (validList.length > MAX_WORKSPACES) {
+    kept = validList.slice(0, MAX_WORKSPACES);
+    const dropped = validList.slice(MAX_WORKSPACES);
+    const preview = dropped.slice(0, 5).map((d) => d.name).join(", ");
+    const summaryMsg = `有效工作区共 ${validList.length} 个，已按名称排序保留前 ${MAX_WORKSPACES} 个，截断 ${dropped.length} 个（${preview}${dropped.length > 5 ? " 等" : ""}）`;
+    warnings.push({ code: "workspaces_truncated", message: summaryMsg });
+    for (const d of dropped) {
+      skippedByName.set(d.name, {
+        code: "workspaces_truncated",
+        name: d.name,
+        index: d.index,
+        message: `工作区「${d.name}」超出上限 ${MAX_WORKSPACES} 个，已被截断忽略`,
+      });
+    }
+  }
+
+  const entries = new Map(kept.map((e) => [e.name, e]));
+  const workspaces = kept.map((e) => e.name);
+  return {
+    status: "ok",
+    active: true,
+    failClosed: false,
+    filePath,
+    errorMessage: "",
+    rawCount,
+    workspaces,
+    entries,
+    skippedByName,
+    warnings,
+  };
+}
+
 export function listWorkspacesForWorker(worker, opts = {}) {
   const platform = opts.platform || process.platform;
   // 目录读写走真实文件系统，路径格式必须跟随本机；platform 只影响默认文稿目录解析。
   const pApi = path;
   const fsImpl = opts.fsImpl || fs;
+
+  if (isT3Worker(worker)) {
+    const trusted = opts.trustedFoldersResult || loadT3TrustedFolders({
+      homeDir: opts.homeDir,
+      env: opts.env,
+      platform,
+      fsImpl,
+    });
+    if (trusted.active) {
+      return [...trusted.workspaces];
+    }
+  }
 
   const rootDir = resolveWorkerWorkspaceRoot(worker, { ...opts, platform, fsImpl });
   if (!rootDir) return [];
@@ -369,6 +798,98 @@ export function resolveWorkspaceDir(worker, workspaceName, opts = {}) {
   const platform = opts.platform || process.platform;
   const pApi = path;
   const fsImpl = opts.fsImpl || fs;
+
+  if (isT3Worker(worker)) {
+    // 执行期强制实时无缓存重读并重跑末端软链与 realpath 校验（D5），杜绝扫描后调包。
+    const trusted = loadT3TrustedFolders({
+      homeDir: opts.homeDir,
+      env: opts.env,
+      platform,
+      fsImpl,
+    });
+    if (trusted.active) {
+      if (trusted.status === "error") {
+        throw makeLocalWorkspaceError(
+          `T3 可信文件夹清单不可用或无有效项（fail-closed），无法使用工作区「${name}」，请机主在所属设备运行 ah doctor 检查`,
+          400,
+          "workspace_unavailable",
+          trusted.errorMessage || `status=${trusted.status}, file=${trusted.filePath}`
+        );
+      }
+      if (trusted.status === "empty_explicit") {
+        throw makeLocalWorkspaceError(
+          `T3 可信文件夹清单已显式配置为空，工作区暴露已关闭，无法使用工作区「${name}」`,
+          400,
+          "workspace_unavailable",
+          `file=${trusted.filePath}`
+        );
+      }
+      const entry = trusted.entries.get(name);
+      if (!entry) {
+        const skipped = trusted.skippedByName.get(name);
+        if (skipped) {
+          if (skipped.code === "trailing_symlink_forbidden") {
+            throw makeLocalWorkspaceError(
+              `工作区「${name}」路径末端为符号链接，已拒绝执行`,
+              400,
+              "workspace_escape_forbidden",
+              skipped.message
+            );
+          }
+          if (skipped.code === "duplicate_name") {
+            throw makeLocalWorkspaceError(
+              `工作区「${name}」在可信清单中存在重名冲突，已拒绝执行`,
+              400,
+              "workspace_unavailable",
+              skipped.message
+            );
+          }
+          if (
+            skipped.code === "path_not_found" ||
+            skipped.code === "path_not_directory" ||
+            skipped.code === "path_inaccessible" ||
+            skipped.code === "path_realpath_failed"
+          ) {
+            throw makeLocalWorkspaceError(
+              `工作区目录不存在或不可访问: ${name}`,
+              400,
+              "workspace_not_found",
+              skipped.message
+            );
+          }
+          if (skipped.code === "workspaces_truncated") {
+            throw makeLocalWorkspaceError(
+              `工作区「${name}」超出上限被截断，不在可用清单中`,
+              400,
+              "workspace_not_found",
+              skipped.message
+            );
+          }
+          throw makeLocalWorkspaceError(
+            `工作区「${name}」路径配置不符合规范，已拒绝执行`,
+            400,
+            "workspace_unavailable",
+            skipped.message
+          );
+        }
+        if (trusted.failClosed) {
+          throw makeLocalWorkspaceError(
+            `T3 可信文件夹清单不可用或无有效项（fail-closed），无法使用工作区「${name}」，请机主在所属设备运行 ah doctor 检查`,
+            400,
+            "workspace_unavailable",
+            trusted.errorMessage || `status=${trusted.status}, file=${trusted.filePath}`
+          );
+        }
+        throw makeLocalWorkspaceError(
+          `工作区「${name}」不在 T3 可信文件夹清单中`,
+          400,
+          "workspace_not_found",
+          `file=${trusted.filePath}`
+        );
+      }
+      return entry.realPath;
+    }
+  }
 
   const rootDir = resolveWorkerWorkspaceRoot(worker, { ...opts, platform, fsImpl });
   if (!rootDir) {
