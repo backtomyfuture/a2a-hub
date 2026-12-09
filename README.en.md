@@ -260,7 +260,7 @@ Default config directory: `~/.a2a-hub` (override with `--config <dir>` or `AH_HO
 
 See [`SECURITY.md`](SECURITY.md) and [`docs/standard.md`](docs/standard.md) for the complete threat model:
 
-- **Command / data separation**: executable commands, `cwd`, and `approval_policy` live strictly in local `workers.json`; any task request containing execution control keys (`command`, `cwd`, `env`, etc.) is rejected with `HTTP 400`.
+- **Command / data separation**: executable commands, `cwd`, `workspace_root`, and `approval_policy` live strictly in local `workers.json`; any task request containing execution control keys (`command`, `cwd`, `workdir`, `env`, etc.) is rejected with `HTTP 400`; task-level `workspace` accepts only whitelisted direct subdirectory names reported from `workspace_root` and enforces `realpath` containment at execution time.
 - **Zero inbound node ports**: worker hosts and standalone daemons only initiate outbound HTTP(S) long-polls to the Hub.
 - **Owner-only approval gating**: only the `owner` can decide `auth-required` tasks via `/api/v1/approvals/:taskId/decide`, one-time approval links, or Feishu approval cards (`from_node` is locked to `"owner"`); execution daemons verify a matching owner approval for the latest `request_id` on the authenticated Hub message stream before execution.
 - **Read does not mean write**: a leader may read another leader's threads, but cannot advance someone else's watermark or reply to / cancel someone else's tasks.

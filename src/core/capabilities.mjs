@@ -4,6 +4,7 @@
 import { assertCapabilityDispatch, reconcileOwnerDefaults, unionThinkingIds } from "./capability-card.mjs";
 import { makeHttpError } from "./errors.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
+import { validateWorkspaceName } from "./workspace.mjs";
 
 const THINKING_KEY_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
@@ -258,7 +259,38 @@ export function validateAgentModelDispatch(agent, { model = "", thinkingLevel = 
   }
 }
 
-export function assertAgentAcceptsDispatch(agent, { model = "", thinkingLevel = "", stepLabel = "", modelSource = "" } = {}) {
+export function validateAgentWorkspaceDispatch(agent, { workspace = "", stepLabel = "" } = {}) {
+  const normWorkspace = validateWorkspaceName(workspace);
+  if (!normWorkspace || !agent) return;
+  const available = Array.isArray(agent.workspaces)
+    ? [...new Set(agent.workspaces.map((w) => String(w || "").trim()).filter(Boolean))]
+    : [];
+  const stepPrefix = stepLabel ? `${stepLabel} · ` : "";
+  const agentLabel = `Agent「${agent.name || agent.id}」(${agent.id})`;
+  if (available.length === 0) {
+    throw makeHttpError(
+      `${stepPrefix}目标 ${agentLabel} 未上报可用工作区（可能未开启 workspace_root 或目录不存在），不能指定工作区「${normWorkspace}」`,
+      400,
+      "invalid_workspace",
+      { agent_id: agent.id, requested_workspace: normWorkspace, available_workspaces: [] }
+    );
+  }
+  if (!available.includes(normWorkspace)) {
+    const preview = available.slice(0, 12).join("、");
+    const extra = available.length > 12 ? ` 等共 ${available.length} 个` : "";
+    throw makeHttpError(
+      `${stepPrefix}目标 ${agentLabel} 不存在工作区「${normWorkspace}」，可选工作区：${preview}${extra}`,
+      400,
+      "invalid_workspace",
+      { agent_id: agent.id, requested_workspace: normWorkspace, available_workspaces: available }
+    );
+  }
+}
+
+export function assertAgentAcceptsDispatch(
+  agent,
+  { model = "", thinkingLevel = "", workspace = "", stepLabel = "", modelSource = "" } = {}
+) {
   if (!agent) return;
   const constraints = normalizeAgentConstraints(agent.constraints);
   const blocking = constraints.filter((c) => c.severity === "blocking");
@@ -274,6 +306,7 @@ export function assertAgentAcceptsDispatch(agent, { model = "", thinkingLevel = 
   }
 
   validateAgentModelDispatch(agent, { model, thinkingLevel, stepLabel, modelSource });
+  validateAgentWorkspaceDispatch(agent, { workspace, stepLabel });
 }
 
 // 设备同步带来一张非空能力卡时，替换目录并核对机主默认值。没有这张卡就返回 null，调用方保留原值。

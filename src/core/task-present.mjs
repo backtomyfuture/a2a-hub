@@ -16,6 +16,7 @@ const RECEIPT_META_DATA_KEYS = new Set([
   "actual_model",
   "thinking_level",
   "effective_thinking",
+  "workspace",
 ]);
 
 function hasMeaningfulReceiptData(data) {

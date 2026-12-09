@@ -71,6 +71,7 @@ export function renderWorkerCommand({
   thinkingLevel = "",
   homeDir,
   env,
+  workspaceDir = "",
 }) {
   const useResume = Boolean(sessionId && worker.resume_command);
   const tpl = useResume ? worker.resume_command : worker.command;
@@ -151,11 +152,14 @@ export function renderWorkerCommand({
     }
   }
 
+  const explicitWorkspaceDir = String(workspaceDir || "").trim();
   const rawCwd = String(worker.cwd || "").trim();
   const effectiveRawCwd = isT3 && (!rawCwd || rawCwd === "~") ? "~/.t3/scratch" : rawCwd;
-  const resolvedCwd = effectiveRawCwd
-    ? expandWorkerCwdPath(effectiveRawCwd, { specKey: worker.platform || worker.key || "" })
-    : process.cwd();
+  const resolvedCwd = explicitWorkspaceDir
+    ? explicitWorkspaceDir
+    : effectiveRawCwd
+      ? expandWorkerCwdPath(effectiveRawCwd, { specKey: worker.platform || worker.key || "" })
+      : process.cwd();
 
   const replacements = new Map([
     ["{prompt}", shellQuote(prompt)],

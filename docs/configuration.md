@@ -6,7 +6,8 @@
 - `workers.json`：本机自动发现与自定义的可执行 CLI 列表（权限边界、工作目录 `cwd`、模型选项与 `--resume` 模板完全由本文件决定，任务参数不可覆盖）。
   - **默认模型留空语义**：`default_model` 留空（`""`）表示**跟随工具自身默认模型**；若扫描或探测到工具配置中的默认模型，会写入 `detected_model` 并仅作展示/候选提示，不强行覆盖命令行参数。
   - **思考等级与模型探测**：支持 `default_thinking`（留空跟随默认，或 `off` / `low` / `medium` / `high` / `max`）与 `thinking_levels`（各 CLI 支持的独立思考档位，不支持的工具会自动忽略思考参数）。REST 与 CLI 入口额外宽容接收 `minimal`（归一为 `low`）与 `xhigh`（归一为 `max`）；MCP 工具严格采用标准 5 档枚举。
-  - **CLI 常用参数**：`ah workers scan --probe-models` 扫描并按需探测各 CLI 可用模型列表；`ah workers add --model <m> --thinking <level>` 配置默认模型与默认思考等级；`ah task create` / `ah task relay` 支持 `--model <m>` 与 `--thinking <level>` 覆盖单次任务参数。
+  - **CLI 常用参数**：`ah workers scan --probe-models` 扫描并按需探测各 CLI 可用模型列表；`ah workers add --model <m> --thinking <level>` 配置默认模型与默认思考等级；`ah task create` / `ah task relay` 支持 `--model <m>`、`--thinking <level>` 与 `--workspace <name>` 覆盖单次任务参数。
+  - **任务级工作区（`workspace_root` + `workspace`）**：本地 `workers.json` 支持可选字段 `workspace_root`（未配置时默认取系统「文稿」目录：macOS `~/Documents`、Windows 经注册表 `Personal` / PowerShell `MyDocuments` 解析兼容 OneDrive 重定向、Linux 读取 `user-dirs.dirs` / `xdg-user-dir DOCUMENTS` 并回退 `~/Documents`；显式设为 `""` 或目录不存在则关闭该能力）。DeviceDaemon 同步时会把根目录下一级非隐藏子目录名列表上报为 `workspaces`，派单时传 `workspace: "<子目录名>"` 即可在目标目录中执行（T3 Worker 若目录尚未登记会自动执行 `t3 project add`；切换工作区自动隔离 CLI 会话；执行端继续经 `realpath` 防符号链接逃逸，且 `EXEC_CONTROL_KEYS` 仍严格禁止 `cwd`/`workdir`）。
 - `app.env`（`0600`）：机主 Token `AH_API_TOKEN`、公网基址 `AH_PUBLIC_URL`、默认定时时区 `AH_TIMEZONE`（默认固定为 `Asia/Shanghai`，不受宿主机或容器 `UTC` 时区影响）及外部告警推送环境变量：
   - `AH_FEISHU_WEBHOOK`
   - `AH_BARK_URL`

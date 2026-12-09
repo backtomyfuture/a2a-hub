@@ -17,6 +17,7 @@ import { evaluateReceiptQuality } from "./task-present.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
 import { normalizeFlowAction, TERMINAL_STATES } from "./task-service.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
+import { validateWorkspaceName } from "./workspace.mjs";
 
 const HANDOFF_INLINE_LIMIT = 6000;
 const HANDOFF_PREVIEW_LEN = 2500;
@@ -148,7 +149,7 @@ export class WorkflowService {
     );
   }
 
-  _validateTargets(agentIds, { model = "", thinkingLevel = "", stepLabel = "", overrideSource = "step" } = {}) {
+  _validateTargets(agentIds, { model = "", thinkingLevel = "", workspace = "", stepLabel = "", overrideSource = "step" } = {}) {
     const ids = [
       ...new Set(
         (Array.isArray(agentIds) ? agentIds : [agentIds]).map((x) => String(x || "").trim()).filter(Boolean)
@@ -173,6 +174,7 @@ export class WorkflowService {
       assertAgentAcceptsDispatch(ag, {
         model: resolved.effective_model,
         thinkingLevel: resolved.effective_thinking,
+        workspace,
         stepLabel,
         modelSource: resolved.model_source,
       });
@@ -526,6 +528,7 @@ export class WorkflowService {
         const targets = this._validateTargets(step.agents, {
           model: String(step.model || "").trim(),
           thinkingLevel: step.thinking_level || "",
+          workspace: step.workspace || "",
           stepLabel: `第 ${stepIndex + 1} 步（${step.name}）`,
         });
         const { inputText, attachments, trustedFileIds, createdFileIds } = this._buildStepInput(run, stepIndex, {
@@ -560,6 +563,7 @@ export class WorkflowService {
           trustedFileIds,
           model: step.model || "",
           thinkingLevel: step.thinking_level || "",
+          workspace: step.workspace || "",
           priority: step.priority || 5,
           ...(step.timeout_sec !== undefined ? { timeoutSec: step.timeout_sec } : {}),
           ...(step.max_retries !== undefined ? { maxRetries: step.max_retries } : {}),
@@ -635,6 +639,7 @@ export class WorkflowService {
     priority = 5,
     thinkingLevel = "",
     thinking_level = "",
+    workspace = "",
     timeoutSec = undefined,
     maxRetries = undefined,
   } = {}) {
@@ -645,6 +650,7 @@ export class WorkflowService {
       thinkingLevel !== "" ? thinkingLevel : thinking_level,
       { strict: true }
     );
+    const defaultWorkspace = validateWorkspaceName(workspace);
     const goal = String(goalText || "").trim();
     if (!goal) {
       throw makeHttpError("请填写任务目标内容", 400, "missing_goal");
@@ -706,6 +712,7 @@ export class WorkflowService {
           mode: dedupAgents.length > 1 ? "parallel" : st.mode,
           model: String(st.model || "").trim(),
           thinking_level: st.thinking_level || defaultThinking,
+          ...(st.workspace || defaultWorkspace ? { workspace: st.workspace || defaultWorkspace } : {}),
           priority: safePriority,
           ...(effTimeoutSec !== undefined ? { timeout_sec: effTimeoutSec } : {}),
           ...(effMaxRetries !== undefined ? { max_retries: effMaxRetries } : {}),
@@ -723,6 +730,7 @@ export class WorkflowService {
         const validTargets = this._validateTargets(st.agents, {
           model: String(st.model || "").trim(),
           thinkingLevel: st.thinking_level || "",
+          workspace: st.workspace || "",
           stepLabel: `第 ${idx + 1} 步（${st.name}）`,
         });
         st.agents = validTargets;
@@ -833,6 +841,7 @@ export class WorkflowService {
     model = "",
     thinkingLevel = "",
     thinking_level = "",
+    workspace = "",
     timeoutSec = undefined,
     maxRetries = undefined,
   } = {}) {
@@ -847,6 +856,7 @@ export class WorkflowService {
       thinkingLevel !== "" ? thinkingLevel : thinking_level,
       { strict: true }
     );
+    const normWorkspace = validateWorkspaceName(workspace);
     if (!isValidModelInput(model)) {
       throw makeHttpError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
     }
@@ -879,6 +889,7 @@ export class WorkflowService {
         optional: false,
         model: String(model || "").trim(),
         thinking_level: normThinking,
+        ...(normWorkspace ? { workspace: normWorkspace } : {}),
         ...(Object.keys(safeParams).length ? { params: safeParams } : {}),
       },
       {
@@ -926,6 +937,7 @@ export class WorkflowService {
       model = "",
       thinkingLevel = "",
       thinking_level = "",
+      workspace = "",
       timeoutSec = undefined,
       maxRetries = undefined,
     } = {}
@@ -937,6 +949,7 @@ export class WorkflowService {
       thinkingLevel !== "" ? thinkingLevel : thinking_level,
       { strict: true }
     );
+    const normWorkspace = validateWorkspaceName(workspace);
     if (!isValidModelInput(model)) {
       throw makeHttpError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
     }
@@ -963,6 +976,7 @@ export class WorkflowService {
         const targets = this._validateTargets(to, {
           model: String(model || "").trim(),
           thinkingLevel: normThinking,
+          workspace: normWorkspace,
           ...(sumIdPreview ? { stepLabel: "第 1 步（多方并行接力）", overrideSource: "step" } : { overrideSource: "dispatch" }),
         });
         if (sumIdPreview) {
@@ -1040,6 +1054,7 @@ export class WorkflowService {
               optional: false,
               model: String(model || "").trim(),
               thinking_level: normThinking,
+              ...(normWorkspace ? { workspace: normWorkspace } : {}),
             },
             {
               key: "summarize",
@@ -1125,6 +1140,7 @@ export class WorkflowService {
           trustedFileIds,
           model,
           thinkingLevel: normThinking,
+          workspace: normWorkspace,
           priority,
           ...(timeoutSec !== undefined ? { timeoutSec } : {}),
           ...(maxRetries !== undefined ? { maxRetries } : {}),
@@ -1602,6 +1618,7 @@ export class WorkflowService {
         const validAgents = this._validateTargets(agentsOverride, {
           model: String(overriddenStep.model || "").trim(),
           thinkingLevel: overriddenStep.thinking_level || "",
+          workspace: overriddenStep.workspace || "",
         });
         steps[targetIdx] = {
           ...steps[targetIdx],

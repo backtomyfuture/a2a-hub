@@ -122,6 +122,7 @@ export async function handleTaskRoutes(ctx) {
         priority: body.priority,
         model: body.model || "",
         thinkingLevel: body.thinking_level !== undefined ? body.thinking_level : (body.thinkingLevel ?? ""),
+        workspace: body.workspace ?? "",
         timeoutSec: body.timeout_sec,
         maxRetries: body.max_retries,
       });
@@ -137,6 +138,7 @@ export async function handleTaskRoutes(ctx) {
       actor,
       model: body.model || "",
       thinkingLevel: body.thinking_level !== undefined ? body.thinking_level : (body.thinkingLevel ?? ""),
+      workspace: body.workspace ?? "",
       priority: body.priority,
       contextId: body.context_id || "",
       parentTaskId: body.parent_task_id || null,
@@ -217,6 +219,7 @@ export async function handleTaskRoutes(ctx) {
       priority: body.priority,
       model: body.model || "",
       thinkingLevel: body.thinking_level !== undefined ? body.thinking_level : (body.thinkingLevel ?? ""),
+      workspace: body.workspace ?? "",
       timeoutSec: body.timeout_sec,
       maxRetries: body.max_retries,
     });
@@ -239,6 +242,7 @@ export async function handleTaskRoutes(ctx) {
       to: body.to !== undefined ? body.to : undefined,
       model: body.model !== undefined ? body.model : undefined,
       thinkingLevel: body.thinking_level !== undefined ? body.thinking_level : body.thinkingLevel,
+      workspace: body.workspace !== undefined ? body.workspace : undefined,
     });
     return sendJson(res, 201, { ok: true, ...result });
   }

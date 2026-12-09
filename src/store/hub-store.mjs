@@ -13,6 +13,7 @@ import {
   normalizeRuntimeModes,
 } from "../core/capabilities.mjs";
 import { normalizeThinkingLevel, normalizeThinkingLevelsList } from "../core/thinking.mjs";
+import { normalizeWorkspacesList } from "../core/workspace.mjs";
 import { FILE_ID_RE, extractHubFileId } from "./files.mjs";
 import {
   applyAgentMigrations,
@@ -651,16 +652,17 @@ export class HubStore {
       const capMerged = mergeAgentModelCapabilities(input);
       const nextRuntimeModes = normalizeRuntimeModes(input.runtime_modes);
       const nextConstraints = normalizeAgentConstraints(input.constraints);
+      const nextWorkspaces = normalizeWorkspacesList(input.workspaces);
       this.db.prepare(`
         INSERT INTO agents (
           id, kind, device_id, worker_key, name, role, platform, summary, note,
           skills_json, tools_json, models_json, capabilities_reported, model_catalog_json,
           runtime_modes_json, constraints_json, default_model, detected_model,
-          default_thinking, thinking_levels_json, approval_policy,
+          default_thinking, thinking_levels_json, workspaces_json, approval_policy,
           transport, poll_interval_min, webhook_url, webhook_secret, webhook_header,
           token_hash, token_prefix, metadata_json, enabled,
           last_seen_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         sqlStr(input.kind || "cloud"),
@@ -682,6 +684,7 @@ export class HubStore {
         sqlStr(input.detected_model || ""),
         normalizeThinkingLevel(input.default_thinking || ""),
         JSON.stringify(normalizeThinkingLevelsList(input.thinking_levels)),
+        JSON.stringify(nextWorkspaces),
         sqlStr(input.approval_policy || "never"),
         sqlStr(input.transport || "poll"),
         sqlInt(input.poll_interval_min, 5),
@@ -783,6 +786,10 @@ export class HubStore {
         patch.thinking_levels !== undefined
           ? normalizeThinkingLevelsList(patch.thinking_levels)
           : parseJson(existing.thinking_levels_json, []);
+      const nextWorkspacesVal =
+        patch.workspaces !== undefined
+          ? normalizeWorkspacesList(patch.workspaces)
+          : parseJson(existing.workspaces_json, []);
       const nextApprovalPolicy = sqlStr(patch.approval_policy !== undefined ? patch.approval_policy : existing.approval_policy);
       const nextTransport = sqlStr(patch.transport !== undefined ? patch.transport : existing.transport);
       const nextPollInterval = sqlInt(patch.poll_interval_min !== undefined ? patch.poll_interval_min : existing.poll_interval_min, 5);
@@ -809,6 +816,7 @@ export class HubStore {
         nextDetectedModel !== (existing.detected_model || "") ||
         nextDefaultThinking !== (existing.default_thinking || "") ||
         !deepValuesEqual(nextThinkingLevelsVal, parseJson(existing.thinking_levels_json, [])) ||
+        !deepValuesEqual(nextWorkspacesVal, parseJson(existing.workspaces_json, [])) ||
         nextApprovalPolicy !== existing.approval_policy ||
         nextTransport !== existing.transport ||
         nextPollInterval !== Number(existing.poll_interval_min ?? 5) ||
@@ -829,7 +837,7 @@ export class HubStore {
           tools_json = ?, models_json = ?, capabilities_reported = ?,
           model_catalog_json = ?, runtime_modes_json = ?, constraints_json = ?, default_model = ?,
           detected_model = ?, default_thinking = ?, thinking_levels_json = ?,
-          approval_policy = ?, transport = ?, poll_interval_min = ?,
+          workspaces_json = ?, approval_policy = ?, transport = ?, poll_interval_min = ?,
           webhook_url = ?, webhook_secret = ?, webhook_header = ?,
           metadata_json = ?, enabled = ?, updated_at = ?
         WHERE id = ?
@@ -849,6 +857,7 @@ export class HubStore {
         nextDetectedModel,
         nextDefaultThinking,
         JSON.stringify(nextThinkingLevelsVal),
+        JSON.stringify(nextWorkspacesVal),
         nextApprovalPolicy,
         nextTransport,
         nextPollInterval,
@@ -1001,6 +1010,7 @@ export class HubStore {
           const wThinkingLevels = cardFields
             ? cardFields.thinking_levels
             : parseJson(prev.thinking_levels_json, []);
+          const wWorkspaces = Array.isArray(w.workspaces) ? normalizeWorkspacesList(w.workspaces) : [];
           const wApproval = sqlStr(w.approval_policy || prev.approval_policy || "never");
           const rowChanged =
             wName !== prev.name ||
@@ -1017,6 +1027,7 @@ export class HubStore {
             wDetectedModel !== (prev.detected_model || "") ||
             wDefaultThinking !== (prev.default_thinking || "") ||
             !deepValuesEqual(wThinkingLevels, parseJson(prev.thinking_levels_json, [])) ||
+            !deepValuesEqual(wWorkspaces, parseJson(prev.workspaces_json, [])) ||
             wApproval !== prev.approval_policy ||
             nextTransport !== prev.transport ||
             !deepValuesEqual(meta, parseJson(prev.metadata_json, {}));
@@ -1029,7 +1040,7 @@ export class HubStore {
                 tools_json = ?, models_json = ?, capabilities_reported = ?,
                 model_catalog_json = ?, runtime_modes_json = ?, constraints_json = ?, default_model = ?,
                 detected_model = ?, default_thinking = ?, thinking_levels_json = ?,
-                approval_policy = ?, transport = ?, metadata_json = ?, last_seen_at = ?, updated_at = ?
+                workspaces_json = ?, approval_policy = ?, transport = ?, metadata_json = ?, last_seen_at = ?, updated_at = ?
               WHERE id = ?
             `).run(
               wName,
@@ -1046,6 +1057,7 @@ export class HubStore {
               wDetectedModel,
               wDefaultThinking,
               JSON.stringify(wThinkingLevels),
+              JSON.stringify(wWorkspaces),
               wApproval,
               nextTransport,
               JSON.stringify(meta),
@@ -1072,17 +1084,18 @@ export class HubStore {
           const insRuntimeModes = normalizeRuntimeModes(w.runtime_modes);
           const insConstraints = normalizeAgentConstraints(w.constraints);
           const insThinkingLevels = cardFields ? cardFields.thinking_levels : [];
+          const insWorkspaces = normalizeWorkspacesList(w.workspaces);
           const insDetectedModel = cardFields ? cardFields.detected_model : "";
           this.db.prepare(`
             INSERT INTO agents (
               id, kind, device_id, worker_key, name, role, platform, summary, note,
               skills_json, tools_json, models_json, capabilities_reported, model_catalog_json,
               runtime_modes_json, constraints_json, default_model, detected_model,
-              default_thinking, thinking_levels_json, approval_policy,
+              default_thinking, thinking_levels_json, workspaces_json, approval_policy,
               transport, poll_interval_min, webhook_url, webhook_secret, webhook_header,
               token_hash, token_prefix, metadata_json, enabled,
               last_seen_at, created_at, updated_at
-            ) VALUES (?, 'device-worker', ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 'X-A2A-Signature', NULL, '', ?, ?, ?, ?, ?)
+            ) VALUES (?, 'device-worker', ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 'X-A2A-Signature', NULL, '', ?, ?, ?, ?, ?)
           `).run(
             agentId,
             String(deviceId),
@@ -1102,6 +1115,7 @@ export class HubStore {
             sqlStr(insDetectedModel),
             "",
             JSON.stringify(insThinkingLevels),
+            JSON.stringify(insWorkspaces),
             sqlStr(w.approval_policy || "never"),
             nextTransport,
             sqlInt(dev.poll_interval_min, 5),
@@ -1217,7 +1231,7 @@ export class HubStore {
       ? "ORDER BY created_at ASC"
       : "ORDER BY updated_at DESC, created_at DESC";
     const cols = filter.summaryOnly
-      ? `id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, model, thinking_level, state, priority, source, schedule_id,
+      ? `id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, model, thinking_level, workspace, state, priority, source, schedule_id,
          CASE WHEN attachments_json IS NOT NULL AND json_valid(attachments_json) AND json_type(attachments_json) = 'array' THEN json_array_length(attachments_json) ELSE 0 END AS input_attachment_count,
          CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
          (receipt_json IS NOT NULL) AS has_receipt,

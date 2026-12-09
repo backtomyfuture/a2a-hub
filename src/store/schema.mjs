@@ -1,7 +1,7 @@
 // SQLite 建表 DDL、索引与版本迁移。
 // 表结构（14 张）在此维护；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS agents (
   detected_model    TEXT NOT NULL DEFAULT '',
   default_thinking  TEXT NOT NULL DEFAULT '',
   thinking_levels_json TEXT NOT NULL DEFAULT '[]',
+  workspaces_json   TEXT NOT NULL DEFAULT '[]',
   approval_policy   TEXT NOT NULL DEFAULT 'never',
   transport         TEXT NOT NULL DEFAULT 'poll',
   poll_interval_min INTEGER NOT NULL DEFAULT 5,
@@ -77,6 +78,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   attachments_json  TEXT NOT NULL DEFAULT '[]',
   model             TEXT NOT NULL DEFAULT '',
   thinking_level    TEXT NOT NULL DEFAULT '',
+  workspace         TEXT NOT NULL DEFAULT '',
   state             TEXT NOT NULL,
   priority          INTEGER NOT NULL DEFAULT 5,
   source            TEXT NOT NULL DEFAULT 'direct',
@@ -307,6 +309,9 @@ export function applyAgentMigrations(db) {
   if (!cols.has("constraints_json")) {
     db.exec("ALTER TABLE agents ADD COLUMN constraints_json TEXT NOT NULL DEFAULT '[]'");
   }
+  if (!cols.has("workspaces_json")) {
+    db.exec("ALTER TABLE agents ADD COLUMN workspaces_json TEXT NOT NULL DEFAULT '[]'");
+  }
 }
 
 export function applyTaskMigrations(db) {
@@ -336,6 +341,9 @@ export function applyTaskMigrations(db) {
   }
   if (!cols.has("claim_token")) {
     db.exec("ALTER TABLE tasks ADD COLUMN claim_token TEXT");
+  }
+  if (!cols.has("workspace")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN workspace TEXT NOT NULL DEFAULT ''");
   }
   db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, step_index, created_at ASC)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_schedule_only ON tasks(schedule_id, created_at DESC)");

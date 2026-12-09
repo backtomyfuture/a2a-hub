@@ -567,6 +567,9 @@ export class CoordinatorService {
         const thinkingLevels = (Array.isArray(a.thinking_levels) ? a.thinking_levels : [])
           .map((lv) => sanitizeSingleLine(lv, 24))
           .filter(Boolean);
+        const workspaces = (Array.isArray(a.workspaces) ? a.workspaces : [])
+          .map((w) => sanitizeSingleLine(w, 128))
+          .filter(Boolean);
         const platformKey = a.platform || a.worker_key || "";
         const rawCatalog = Array.isArray(a.model_catalog) ? a.model_catalog : [];
         const modelCatalog = [];
@@ -594,6 +597,7 @@ export class CoordinatorService {
           detected_model: sanitizeSingleLine(a.detected_model || "", 80),
           default_thinking: sanitizeSingleLine(a.default_thinking || "", 24),
           thinking_levels: thinkingLevels,
+          workspaces,
           models,
           model_catalog: modelCatalog,
         };
@@ -899,6 +903,11 @@ export class CoordinatorService {
             const defThink = a.default_thinking ? `默认 ${a.default_thinking}` : "";
             capParts.push(`思考: ${[defThink, lvStr].filter(Boolean).join(", ")}`);
           }
+        }
+        if (a.workspaces?.length) {
+          const shownWs = a.workspaces.slice(0, 8).join(", ");
+          const moreWs = a.workspaces.length > 8 ? ` 等共 ${a.workspaces.length} 个` : "";
+          capParts.push(`可选工作区: ${shownWs}${moreWs}`);
         }
         const desc = a.summary ? ` — ${a.summary}` : "";
         lines.push(`  * \`${a.id}\` (${a.name}, ${a.role}, ${statusStr}) | ${capParts.join(" | ")}${desc}`);

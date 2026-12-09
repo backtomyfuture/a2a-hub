@@ -121,6 +121,12 @@ const THINKING_LEVEL_PROP = {
   description: "可选思考等级原词。留空表示不传该参数。电脑 Worker 必须使用该模型能力卡上的 id。",
 };
 
+const WORKSPACE_PROP = {
+  type: "string",
+  description:
+    "可选：指定目标 Agent 工作区根目录（如 ~/Documents）下的一级子目录名（只传目录名，不传路径）；可用目录见 a2a_list_agents 返回的 workspaces 字段",
+};
+
 const ATTACHMENT_SCHEMA_PROP = {
   type: "array",
   description: "可选附件列表，元素可为 hub://files/<id> 字符串或 { uri, name, mime } 对象",
@@ -212,7 +218,7 @@ const LEADER_TOOLS = [
   {
     name: "a2a_list_agents",
     description:
-      "查看 a2a-hub 全网可用 Agent 节点（含本机 CLI Worker 与云端/独立 Agent）的 ID、角色 role、能力定位 summary、模型目录、在线状态与当前负载（响应中 skills 仅为兼容旧客户端保留的空数组，不参与派单）。派单前请先调用此工具。",
+      "查看 a2a-hub 全网可用 Agent 节点（含本机 CLI Worker 与云端/独立 Agent）的 ID、角色 role、能力定位 summary、模型目录、可用工作区列表 workspaces、在线状态与当前负载（响应中 skills 仅为兼容旧客户端保留的空数组，不参与派单）。派单前请先调用此工具。",
     annotations: {
       title: "查看全网 Agent 节点",
       readOnlyHint: true,
@@ -272,6 +278,7 @@ const LEADER_TOOLS = [
         priority: { type: "number", description: "优先级 1-10，默认 5" },
         model: { type: "string", description: "可选指定目标节点使用的模型" },
         thinking_level: THINKING_LEVEL_PROP,
+        workspace: WORKSPACE_PROP,
         timeout_sec: TIMEOUT_SEC_PROP,
         max_retries: MAX_RETRIES_PROP,
         attachments: ATTACHMENT_SCHEMA_PROP,
@@ -346,11 +353,12 @@ const LEADER_TOOLS = [
         },
         steps: {
           type: "array",
-          description: "可选：不使用模板时，直接传入自定义步骤列表 [{name, mode, agents, instruction, confirm_after, gate, model, thinking_level}]",
+          description: "可选：不使用模板时，直接传入自定义步骤列表 [{name, mode, agents, instruction, confirm_after, gate, model, thinking_level, workspace}]",
           items: { type: "object" },
         },
         context_id: { type: "string", description: "可选：在已有记录线程中启动该流程" },
         thinking_level: THINKING_LEVEL_PROP,
+        workspace: WORKSPACE_PROP,
         timeout_sec: TIMEOUT_SEC_PROP,
         max_retries: MAX_RETRIES_PROP,
         attachments: ATTACHMENT_SCHEMA_PROP,
@@ -615,7 +623,7 @@ const LEADER_TOOLS = [
           type: "array",
           minItems: 1,
           maxItems: 6,
-          description: "可选：1~6 个执行步骤 [{ name?, agents, instruction?, gate?, model?, thinking_level? }]；选多位自动并行",
+          description: "可选：1~6 个执行步骤 [{ name?, agents, instruction?, gate?, model?, thinking_level?, workspace? }]；选多位自动并行",
           items: {
             type: "object",
             properties: {
@@ -628,6 +636,7 @@ const LEADER_TOOLS = [
                 description: "可选：覆盖该步骤使用的模型（不填则自动跟随目标 Agent 的中台默认模型）",
               },
               thinking_level: THINKING_LEVEL_PROP,
+              workspace: WORKSPACE_PROP,
             },
             required: ["agents"],
             additionalProperties: false,
@@ -655,6 +664,7 @@ const LEADER_TOOLS = [
           ...THINKING_LEVEL_PROP,
           description: "可选思考等级原词（仅用于单步简写 to（会自动下沉到第 1 步）或 edge 定时；多步 steps 请直接在对应步骤内填写 thinking_level；留空跟随默认，电脑 Worker 须使用该模型能力卡上的 id）",
         },
+        workspace: WORKSPACE_PROP,
         priority: { type: "number", description: "优先级 1-10，默认 5" },
         timeout_sec: TIMEOUT_SEC_PROP,
         max_retries: MAX_RETRIES_PROP,

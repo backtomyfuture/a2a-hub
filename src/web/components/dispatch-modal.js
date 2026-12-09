@@ -35,6 +35,7 @@ let draftSummarizePrompt = "";
 let draftQuickTargets = null;
 let draftThinkingLevel = "";
 let draftModel = "";
+let draftWorkspace = "";
 let draftCoordinatorEnabled = false;
 let draftCoordinatorMaxRounds = 8;
 let draftCoordinatorMaxSubtasks = 12;
@@ -64,6 +65,7 @@ export function resetDispatchModalState() {
   draftQuickTargets = null;
   draftThinkingLevel = "";
   draftModel = "";
+  draftWorkspace = "";
   draftCoordinatorEnabled = false;
   draftCoordinatorMaxRounds = 8;
   draftCoordinatorMaxSubtasks = 12;
@@ -130,6 +132,44 @@ function renderDispatchOption(agent, preselect) {
       </div>
     </label>
   `;
+}
+
+function resolveSelectedWorkspaces(agents, selectedTargets) {
+  const selectedIds = [...selectedTargets];
+  if (!selectedIds.length) return [];
+  const selectedAgents = selectedIds.map((id) => agents.find((a) => a.id === id)).filter(Boolean);
+  if (selectedAgents.length !== selectedIds.length) return [];
+  const firstList = Array.isArray(selectedAgents[0].workspaces) ? selectedAgents[0].workspaces : [];
+  if (!firstList.length) return [];
+  if (selectedAgents.length === 1) return [...firstList];
+  let common = [...firstList];
+  for (let i = 1; i < selectedAgents.length; i++) {
+    const set = new Set(Array.isArray(selectedAgents[i].workspaces) ? selectedAgents[i].workspaces : []);
+    common = common.filter((ws) => set.has(ws));
+    if (!common.length) return [];
+  }
+  return common;
+}
+
+function renderQuickWorkspaceField(agents, selectedTargets) {
+  const workspaces = resolveSelectedWorkspaces(agents, selectedTargets);
+  if (!workspaces.length) {
+    draftWorkspace = "";
+    return { visible: false, html: "" };
+  }
+  if (draftWorkspace && !workspaces.includes(draftWorkspace)) {
+    draftWorkspace = "";
+  }
+  return {
+    visible: true,
+    html: `
+      <label for="dispatch-workspace-select" style="font-weight:550;color:var(--muted);font-size:12px">工作区（可选）</label>
+      <select name="workspace" id="dispatch-workspace-select">
+        <option value="" ${!draftWorkspace ? "selected" : ""}>默认工作区（不指定）</option>
+        ${workspaces.map((ws) => `<option value="${escapeHtml(ws)}" ${draftWorkspace === ws ? "selected" : ""}>${escapeHtml(ws)}</option>`).join("")}
+      </select>
+    `,
+  };
 }
 
 function renderQuickThinkingField(singleAgent, activeModel) {
@@ -287,6 +327,7 @@ function renderQuickModeBody(agents, groups, preselect, contextId) {
   const defaultSum = draftSummarizeBy || "";
   const checkedCount = selectedTargets.size;
   const coordBox = renderQuickCoordinatorBoxContent(agents, selectedTargets);
+  const wsField = renderQuickWorkspaceField(agents, selectedTargets);
 
   return `
     <div class="field">
@@ -359,6 +400,10 @@ function renderQuickModeBody(agents, groups, preselect, contextId) {
 
     <div id="dispatch-quick-opts" class="dispatch-quick-opts">
       ${renderQuickModelThinkingRow(agents, selectedTargets)}
+    </div>
+
+    <div id="dispatch-workspace-box" class="field ${wsField.visible ? "" : "hidden"}">
+      ${wsField.html}
     </div>
 
     ${renderAttachmentsDropzone()}
@@ -716,6 +761,8 @@ export function renderDispatchModal(root, refreshFn) {
     if (modelEl) draftModel = modelEl.value;
     const thinkingEl = root.querySelector('select[name="thinking_level"]');
     if (thinkingEl && !thinkingEl.disabled) draftThinkingLevel = thinkingEl.value;
+    const wsEl = root.querySelector("#dispatch-workspace-select");
+    if (wsEl) draftWorkspace = wsEl.value;
     if (root.querySelector("[data-custom-step-name]")) {
       syncCustomStepInputs();
     }
@@ -836,6 +883,13 @@ export function renderDispatchModal(root, refreshFn) {
   };
   bindQuickModelThinkingEvents();
 
+  const bindQuickWorkspaceEvent = () => {
+    root.querySelector("#dispatch-workspace-select")?.addEventListener("change", (e) => {
+      draftWorkspace = e.target.value;
+    });
+  };
+  bindQuickWorkspaceEvent();
+
   const bindQuickCoordinatorEvents = () => {
     const chk = root.querySelector("#dispatch-coordinator-chk");
     const opts = root.querySelector("#dispatch-coordinator-opts");
@@ -884,6 +938,16 @@ export function renderDispatchModal(root, refreshFn) {
     if (optsBox) {
       optsBox.innerHTML = renderQuickModelThinkingRow(agents, draftQuickTargets);
       bindQuickModelThinkingEvents();
+    }
+
+    const wsEl = root.querySelector("#dispatch-workspace-select");
+    if (wsEl) draftWorkspace = wsEl.value;
+    const wsBox = root.querySelector("#dispatch-workspace-box");
+    if (wsBox) {
+      const nextWs = renderQuickWorkspaceField(agents, draftQuickTargets);
+      wsBox.classList.toggle("hidden", !nextWs.visible);
+      wsBox.innerHTML = nextWs.html;
+      bindQuickWorkspaceEvent();
     }
   };
   root.querySelectorAll('input[name="targets"]').forEach((chk) => {
@@ -1076,6 +1140,7 @@ export function renderDispatchModal(root, refreshFn) {
         const modelVal = targets.length === 1 ? String(fd.get("model") || "").trim() : "";
         const activeTargetModel = modelVal || (singleTarget ? effectiveAgentModel(singleTarget) : "");
         const thinkingVal = targets.length === 1 && activeTargetModel ? String(fd.get("thinking_level") || "").trim() : "";
+        const workspaceVal = String(fd.get("workspace") || "").trim();
         const res = await api.dispatchTask({
           to: targets,
           title: String(fd.get("title") || "").trim(),
@@ -1083,6 +1148,7 @@ export function renderDispatchModal(root, refreshFn) {
           context_id: String(fd.get("context_id") || "").trim() || undefined,
           ...(modelVal ? { model: modelVal } : {}),
           ...(thinkingVal ? { thinking_level: thinkingVal } : {}),
+          ...(workspaceVal ? { workspace: workspaceVal } : {}),
           priority: Number(fd.get("priority") || 5),
           ...(summarizeBy ? { summarize_by: summarizeBy } : {}),
           ...(summarizePrompt ? { summarize_prompt: summarizePrompt } : {}),

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **任务级指定工作区（#133）**：本地 `workers.json` 支持可选 `workspace_root`（默认自动解析三平台系统「文稿」目录：macOS `~/Documents`、Windows 注册表 `Personal` / PowerShell `MyDocuments` 兼容 OneDrive 重定向、Linux `user-dirs.dirs` / `xdg-user-dir DOCUMENTS` 并回退 `~/Documents`，结果缓存且可设 `""` 关闭）；`DeviceDaemon` 同步上报根目录下非隐藏一级子目录名列表 `workspaces`；任务新增一级字段 `workspace`（入库 `tasks.workspace`、Schema v5），Hub 创建/扇出/协作流/定时任务阶段严格校验白名单并返回 `HTTP 400 invalid_workspace`；执行端对 `workspace` 做字符与 `realpath` 防符号链接逃逸校验后同时用作 runner `cwd` 与命令模板 `{cwd}`，T3 Worker 首次进入未登记目录时自动 `t3 thread list` 探测并 `t3 project add`；`SessionStore` 记录 `workspace` 并在同 `context_id` 切换工作区时隔离旧会话，回执 `data` 回显 `workspace`；同步覆盖 `ah task create --workspace`、HTTP API、MCP `a2a_dispatch_task` / `a2a_start_workflow` / `a2a_create_schedule` 与 Web 控制台派单下拉框（无可用工作区时隐藏），`EXEC_CONTROL_KEYS` 仍严格拦截 `cwd`/`workdir`。
+
 - **新增本机 T3 Code（`t3` CLI）一等公民 Worker 支持（#114）与后续增强**：`KNOWN_CLIS` 扩充至 27 种，自动搜索 `~/.t3/bin` 与 `$T3CODE_HOME/bin` 并采用 stdin（`-`）投递任务提示词规避 Windows 多行截断与命令行长度限制；命令模板使用 `{model_args} {thinking_args} {cwd}`，默认 `cwd` 指向 `~/.t3/scratch`（支持按项目目录定制工作区且跨机预设保留可移植 `~`）；支持 `<provider>/<model>` 自动拆分 `--provider` / `--model`、自动读取 `~/.t3/userdata/settings.json` 非密钥默认模型与可见候选、仅在显式指定模型时按 provider 透传 `--option effort/reasoningEffort` 思考等级、缺省默认模型友好中文报错与 `ah doctor` 提示；原生衔接 T3 `exit 2` / `status: "waiting"` 至 A2A `input-required`（自动校验线程 ID 并拉取线程最新追问与链接、带线程 ID 区分文字追问与 T3 桌面端审批），完成与失败回执同时附带 `thread_link` / `thread_status` / `actual_model`；旧线程被删自动清会话重建、防环执行边界、`ah doctor` 服务与工作区探活以及 Web 控制台 `T3` 徽标。
 
 - **控制台为 Cue 补上官方图标**：云端 Agent `cue`（以及名字里带 Cue 的节点）使用 [cue.im](https://cue.im/) 官方标，不再显示通用机器人图标。

@@ -289,6 +289,7 @@ function renderParallelReconcileCards(detail, agentMap, enabledAgents, controlle
                     ${badgeHtml}
                     ${modelLabel ? `<span class="chip chip-model">${escapeHtml(modelLabel)}</span>` : ""}
                     ${passedThinkingText(t).text ? `<span class="chip chip-thinking">${escapeHtml(passedThinkingText(t).text)}</span>` : ""}
+                    ${t.workspace || t.receipt?.data?.workspace ? `<span class="chip" title="工作区">${escapeHtml(t.workspace || t.receipt?.data?.workspace)}</span>` : ""}
                   </div>
                 </div>
               </div>
@@ -1259,6 +1260,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
                   ? `<span class="chip chip-thinking" title="${passed.actual ? "实际传递的思考等级" : "思考等级"}">${escapeHtml(passed.text)}</span>`
                   : "";
               })()}
+              ${t.workspace || t.receipt?.data?.workspace ? `<span class="chip" title="工作区">${escapeHtml(t.workspace || t.receipt?.data?.workspace)}</span>` : ""}
               ${taskAttCount ? `<span class="attachment-tag">📎 ${taskAttCount}</span>` : ""}
             </div>
             <div class="row" style="gap:6px;flex-shrink:0">

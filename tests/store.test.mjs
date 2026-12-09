@@ -447,8 +447,8 @@ test("HubStore: v2 -> v3 无损迁移（回填 files.task_id -> file_links，删
     raw.close();
 
     const migrated = new HubStore(v2Path);
-    assert.equal(migrated.getMeta("schema_version"), "4");
-    assert.equal(CURRENT_SCHEMA_VERSION, 4);
+    assert.equal(migrated.getMeta("schema_version"), String(CURRENT_SCHEMA_VERSION));
+    assert.equal(CURRENT_SCHEMA_VERSION, 5);
 
     // 5 个内部死列与 idx_files_task 均已删除
     const cols = (table) => migrated.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
@@ -472,7 +472,7 @@ test("HubStore: v2 -> v3 无损迁移（回填 files.task_id -> file_links，删
 
     // 再次打开幂等
     const reopened = new HubStore(v2Path);
-    assert.equal(reopened.getMeta("schema_version"), "4");
+    assert.equal(reopened.getMeta("schema_version"), String(CURRENT_SCHEMA_VERSION));
     assert.deepEqual(reopened.listFileLinkedTasks("a0000000000000000000000000000001").map((t) => t.id), ["tsk_v2"]);
     reopened.close();
   } finally {
@@ -496,7 +496,7 @@ test("HubStore: v3 -> v4 老库平滑迁移（自动补出 tasks.claim_token 列
 
     for (let i = 0; i < 2; i++) {
       const store = new HubStore(v3Path);
-      assert.equal(store.getMeta("schema_version"), "4");
+      assert.equal(store.getMeta("schema_version"), String(CURRENT_SCHEMA_VERSION));
       assert.equal(store.db.prepare("PRAGMA table_info(tasks)").all().some((c) => c.name === "claim_token"), true);
       assert.equal(store.db.prepare("SELECT claim_token FROM tasks WHERE id = ?").get("tsk_v3").claim_token, null);
       assert.equal(store.getTask("tsk_v3").claim_token, undefined);

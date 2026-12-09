@@ -533,19 +533,29 @@ export async function handleDeviceRoutes(ctx) {
         const inc = incomingByKey.get(String(diskW?.key || "").trim());
         const incomingErr = inc?.metadata?.command_error;
         const errOpt = incomingErr !== undefined ? { commandError: incomingErr } : {};
+        const diskWsDisabled =
+          diskW &&
+          Object.prototype.hasOwnProperty.call(diskW, "workspace_root") &&
+          String(diskW.workspace_root ?? "").trim() === "";
+        const wsOpt = diskWsDisabled
+          ? { workspaces: [] }
+          : Array.isArray(inc?.workspaces)
+            ? { workspaces: inc.workspaces }
+            : {};
         if (
           inc?.capability_card_included &&
           isNonEmptyCapabilityCard({ detected_model: inc.detected_model, models: inc.model_catalog })
         ) {
           return enrichWorkerSyncEntry(diskW, {
             ...errOpt,
+            ...wsOpt,
             capabilityCard: {
               detected_model: String(inc.detected_model || "").trim(),
               models: Array.isArray(inc.model_catalog) ? inc.model_catalog : [],
             },
           });
         }
-        return enrichWorkerSyncEntry(diskW, { ...errOpt, omitCapabilityCard: true });
+        return enrichWorkerSyncEntry(diskW, { ...errOpt, ...wsOpt, omitCapabilityCard: true });
       });
     } else {
       workers = Array.isArray(body.workers) ? body.workers : [];

@@ -274,7 +274,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 完整安全模型见 [`SECURITY.md`](SECURITY.md) 与 [`docs/standard.md`](docs/standard.md)：
 
-1. **指令与数据严格分离**：可执行命令、`cwd`、`resume_command`、`approval_policy` 仅读本地 `workers.json`；任何任务请求包含 `command` / `cmd` / `argv` / `cwd` / `env` 等控制字段即返回 `HTTP 400` 拒收。
+1. **指令与数据严格分离**：可执行命令、`cwd`、`workspace_root`、`resume_command`、`approval_policy` 仅读本地 `workers.json`；任何任务请求包含 `command` / `cmd` / `argv` / `cwd` / `workdir` / `env` 等控制字段即返回 `HTTP 400` 拒收；任务级工作区 `workspace` 仅接受能力卡上报的 `workspace_root` 一级子目录白名单并在执行端校验 `realpath` 防逃逸。
 2. **节点零入站**：电脑节点与独立 Agent Daemon 均只向 Hub 发起纯出站 HTTP/HTTPS 请求，不开放任何入站监听端口。
 3. **机主专属审批放行**：`auth-required` 状态严格仅允许机主（`owner`）通过 `/api/v1/approvals/:taskId/decide`、一次性审批短链或飞书审批卡片写入放行决定（强制锁定 `from_node = "owner"`）；执行端运行前强制校验消息流中存在匹配最新 `request_id` 的机主批准记录。
 4. **多 Leader 只读不等于可写**：总管可以看其他总管的线程，但不能改别人的水位，也不能代为回复或取消。

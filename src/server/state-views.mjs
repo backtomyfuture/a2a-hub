@@ -311,6 +311,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       ...modelMeta,
       thinking_levels: thinkingView.thinking_levels,
       thinking_supported: thinkingView.thinking_supported,
+      workspaces: Array.isArray(a.workspaces) ? a.workspaces : [],
       transport: a.transport,
       enabled: a.enabled,
       online,
