@@ -859,7 +859,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     });
     draft.steps.forEach((st, idx) => {
       if (!st) return;
-      const mEl = root.querySelector(`#sch-step-${idx}-model-input`);
+      const mEl = root.querySelector(`#sch-step-${idx}-model-select`) || root.querySelector(`#sch-step-${idx}-model-input`);
       if (mEl) st.model = String(mEl.value || "").trim();
       const tEl = root.querySelector(`#sch-step-${idx}-thinking`);
       if (tEl && !tEl.disabled) st.thinking_level = String(tEl.value || "").trim();

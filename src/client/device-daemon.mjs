@@ -19,7 +19,6 @@ import {
   probeCliModelCatalog,
   resolveClientToken,
   resolveSpecBinary,
-  resolveT3ModelThinkingOption,
   sanitizeCommandError,
   sanitizeSlug,
   taskHeartbeatIntervalMs,
@@ -30,7 +29,13 @@ import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { extractLastAuthRequest, isTaskApproved } from "../core/server-secret.mjs";
 import { buildProcEnv, resolveNodeCmdShim, runDetachedCommand, splitCommandLine } from "../core/proc.mjs";
 import {
+  capabilityCardFromProbe,
+  isNonEmptyCapabilityCard,
+} from "../core/capability-card.mjs";
+import { readT3CapabilityCard } from "../core/cli-catalog.mjs";
+import {
   buildNeedsInputPrompt,
+  buildWorkerThinkingCommand,
   formatCliFailure,
   parseCliOutput,
   parseT3ThreadShowOutput,
@@ -38,12 +43,7 @@ import {
 } from "../core/receipt.mjs";
 import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
-import {
-  buildThinkingArgs,
-  isThinkingEmbeddedInModel,
-  normalizeThinkingLevel,
-  parseT3ModelSelection,
-} from "../core/thinking.mjs";
+import { normalizeThinkingLevel } from "../core/thinking.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
 import {
   buildTaskPrompt,
@@ -204,11 +204,13 @@ export class DeviceDaemon {
     probeModelsFn = probeCliModelCatalog,
     inspectT3ThreadFn = undefined,
     homeDir = os.homedir(),
+    env = process.env,
     manageLocalRetention = true,
     logger = console,
   } = {}) {
     this.configDir = configDir;
     this.homeDir = homeDir;
+    this.env = env && typeof env === "object" ? env : process.env;
     const cfg = loadConfigJson(configDir);
     this.deviceId = sanitizeSlug(deviceId || cfg.deviceId || os.hostname(), "device");
     this.hubUrl = String(hubUrl || cfg.hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
@@ -246,6 +248,7 @@ export class DeviceDaemon {
     this._cliConfigSignature = "";
     this._lastSyncedPayloadJson = "";
     this._probedCapabilities = new Map();
+    this._capabilityCards = new Map();
     this._probeFailCounts = new Map();
     this._probeDegradedKeys = new Set();
     this._activeTasks = new Map(); // taskId -> Promise
@@ -322,7 +325,7 @@ export class DeviceDaemon {
     const paths = new Set();
     for (const w of this.workers) {
       if (!w || !w.key) continue;
-      for (const p of getCliConfigPathsForWorker(w, this.homeDir)) {
+      for (const p of getCliConfigPathsForWorker(w, this.homeDir, this.env)) {
         paths.add(p);
       }
     }
@@ -348,6 +351,10 @@ export class DeviceDaemon {
   }
 
   _buildSyncPayload() {
+    const activeKeys = new Set(this.workers.map((w) => w?.key).filter(Boolean));
+    for (const k of this._capabilityCards.keys()) {
+      if (!activeKeys.has(k)) this._capabilityCards.delete(k);
+    }
     return this.workers
       .filter((w) => w && w.key)
       .map((w) => {
@@ -364,33 +371,26 @@ export class DeviceDaemon {
             this._warnedCommandErrors.delete(w.key);
           }
         }
-        const probed = this._probedCapabilities.get(w.key);
-        const degraded = this._probeDegradedKeys.has(w.key);
-        if (probed?.authoritative) {
+        const spec = findCliSpec(w.platform || w.key);
+        const card = this._capabilityCards.get(w.key);
+        if (isNonEmptyCapabilityCard(card)) {
           return enrichWorkerSyncEntry(w, {
             homeDir: this.homeDir,
+            env: this.env,
             commandError,
-            probedCatalog: probed,
-            probedDefaultModel: probed.detected_model || "",
-            capabilitiesReported: true,
+            capabilityCard: card,
           });
         }
-        if (degraded) {
+        // 探测还没成功，或这一次失败：不带能力卡，中台保留上一张成功的卡。
+        if (!spec || spec.key === "t3" || spec.modelsCommand?.length) {
           return enrichWorkerSyncEntry(w, {
             homeDir: this.homeDir,
+            env: this.env,
             commandError,
-            probedCatalog: null,
-            capabilitiesReported: false,
-            forceClearCapabilities: true,
+            omitCapabilityCard: true,
           });
         }
-        // 启动首连或尚未探测成功时省略目录覆盖字段，保留 Hub 已有的权威目录，避免 Fail-Closed 窗口失守
-        return enrichWorkerSyncEntry(w, {
-          homeDir: this.homeDir,
-          commandError,
-          probedCatalog: null,
-          preserveExistingCatalog: true,
-        });
+        return enrichWorkerSyncEntry(w, { homeDir: this.homeDir, env: this.env, commandError });
       });
   }
 
@@ -467,6 +467,9 @@ export class DeviceDaemon {
     for (const k of this._probedCapabilities.keys()) {
       if (!activeKeys.has(k)) this._probedCapabilities.delete(k);
     }
+    for (const k of this._capabilityCards.keys()) {
+      if (!activeKeys.has(k)) this._capabilityCards.delete(k);
+    }
     for (const k of this._probeFailCounts.keys()) {
       if (!activeKeys.has(k)) this._probeFailCounts.delete(k);
     }
@@ -480,7 +483,21 @@ export class DeviceDaemon {
     await Promise.allSettled(
       targets.map(async (w) => {
         const spec = findCliSpec(w.platform || w.key);
-        if (!spec?.modelsCommand?.length) return;
+        if (!spec) return;
+        if (spec.key === "t3") {
+          try {
+            const card = readT3CapabilityCard(this.homeDir, this.env);
+            if (isNonEmptyCapabilityCard(card)) {
+              this._capabilityCards.set(w.key, card);
+              this._probeFailCounts.delete(w.key);
+              this._probeDegradedKeys.delete(w.key);
+            }
+          } catch {
+            // 读缓存失败时保留上一张成功的卡。
+          }
+          return;
+        }
+        if (!spec.modelsCommand?.length) return;
         const cmdBin = extractBinFromCommand(w.command);
         const binPath =
           (cmdBin && fs.existsSync(cmdBin) ? cmdBin : "") ||
@@ -499,19 +516,19 @@ export class DeviceDaemon {
           normalized = { models: [], model_catalog: [], detected_model: "", authoritative: false };
         }
         if (normalized.authoritative && (normalized.models.length > 0 || normalized.model_catalog.length > 0)) {
+          const card = capabilityCardFromProbe(spec, normalized);
+          if (isNonEmptyCapabilityCard(card)) this._capabilityCards.set(w.key, card);
           this._probedCapabilities.set(w.key, normalized);
           this._probeFailCounts.delete(w.key);
           this._probeDegradedKeys.delete(w.key);
           return;
         }
-        // 单次探测失败（如断网/超时）保留既有权威快照；连续失败达到阈值后再显式降级并告警
+        // 探测失败不删上一张卡，也不把空目录同步上去。
         const fails = (this._probeFailCounts.get(w.key) || 0) + 1;
         this._probeFailCounts.set(w.key, fails);
         if (fails >= this.probeDegradeThreshold) {
-          this._probedCapabilities.delete(w.key);
-          this._probeDegradedKeys.add(w.key);
           this.logger.warn?.(
-            `[device-daemon] Worker「${w.key}」连续 ${fails} 次探测模型目录失败，已降级为非权威候选模式`
+            `[device-daemon] Worker「${w.key}」连续 ${fails} 次探测模型目录失败，保留上一张成功的能力卡`
           );
         }
       })
@@ -669,41 +686,10 @@ export class DeviceDaemon {
     // 命令模板已通过参数传入提示词时，不再向 stdin 重复注入 promptText
     const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(activeTpl || ""));
     const rawThinking = normalizeThinkingLevel(task.thinking_level || "");
-    const probed = this._probedCapabilities.get(worker.key);
-    const catalog = Array.isArray(probed?.model_catalog)
-      ? probed.model_catalog
-      : (Array.isArray(worker.model_catalog) ? worker.model_catalog : []);
-    const shouldSuppressThinking =
-      isThinkingEmbeddedInModel(requestedModel, worker.platform || worker.key) ||
-      catalog.some(
-        (m) => m && m.id === requestedModel && (m.options?.thinking_embedded === true || m.options?.thinking === false)
-      );
-    const requestedThinking = shouldSuppressThinking ? "" : rawThinking;
-    const thinkingSpec =
-      worker.thinking ||
-      findCliSpec(worker.platform)?.thinking ||
-      findCliSpec(worker.key)?.thinking ||
-      null;
-    const t3Sel = isT3Worker && !canResume && requestedModel ? parseT3ModelSelection(requestedModel) : null;
-    const t3OptionSpec =
-      t3Sel && t3Sel.valid
-        ? resolveT3ModelThinkingOption(t3Sel.provider, t3Sel.model, { homeDir: this.homeDir })
-        : null;
-    const { effectiveLevel: effectiveThinking } = buildThinkingArgs(
-      thinkingSpec,
-      isT3Worker && canResume ? "" : requestedThinking,
-      { model: requestedModel, t3OptionSpec }
-    );
-    const workerForRender = catalog.length ? { ...worker, model_catalog: catalog } : worker;
-    const cmd = renderWorkerCommand({
-      worker: workerForRender,
-      prompt: promptText,
-      promptFile: promptPath,
-      sessionId: canResume ? prevSess.session_id : "",
-      model: requestedModel,
-      thinkingLevel: requestedThinking,
-      homeDir: this.homeDir,
-    });
+    const card = this._capabilityCards.get(worker.key);
+    const workerForRender = isNonEmptyCapabilityCard(card)
+      ? { ...worker, model_catalog: card.models }
+      : worker;
     const timeoutSec = clampTimeoutSec(worker.timeout_sec || task.timeout_sec);
     const expandedCwd = worker.cwd
       ? expandWorkerCwdPath(worker.cwd, { homeDir: this.homeDir, specKey: worker.platform || worker.key || "" })
@@ -744,7 +730,24 @@ export class DeviceDaemon {
         }
       );
 
+    let effectiveThinking = "";
     try {
+      const planned = buildWorkerThinkingCommand({
+        worker: workerForRender,
+        model: requestedModel,
+        thinkingLevel: rawThinking,
+        resume: isT3Worker && canResume,
+      });
+      effectiveThinking = planned.effectiveLevel;
+      const cmd = renderWorkerCommand({
+        worker: workerForRender,
+        prompt: promptText,
+        promptFile: promptPath,
+        sessionId: canResume ? prevSess.session_id : "",
+        model: requestedModel,
+        thinkingLevel: rawThinking,
+        homeDir: this.homeDir,
+      });
       let effectivePrevSessionId = canResume ? prevSess.session_id : "";
       let res = await runWorkerProcess(cmd, usesPromptArg, promptText, runDir);
 
@@ -768,13 +771,20 @@ export class DeviceDaemon {
           promptPath = freshRun.promptPath;
           promptText = freshRun.promptText;
           const freshUsesPromptArg = /\{prompt(?:_file)?\}/.test(String(worker.command || ""));
+          const freshPlanned = buildWorkerThinkingCommand({
+            worker: workerForRender,
+            model: requestedModel,
+            thinkingLevel: rawThinking,
+            resume: false,
+          });
+          effectiveThinking = freshPlanned.effectiveLevel;
           const freshCmd = renderWorkerCommand({
             worker: workerForRender,
             prompt: promptText,
             promptFile: promptPath,
             sessionId: "",
             model: requestedModel,
-            thinkingLevel: requestedThinking,
+            thinkingLevel: rawThinking,
             homeDir: this.homeDir,
           });
           res = await runWorkerProcess(freshCmd, freshUsesPromptArg, promptText, runDir);
@@ -820,7 +830,7 @@ export class DeviceDaemon {
             session_id: activeSessionId,
             requested_model: requestedModel,
             actual_model: parsed.actualModel || threadInfo?.actualModel || "",
-            thinking_level: requestedThinking,
+            thinking_level: rawThinking,
             effective_thinking: effectiveThinking,
             ...(threadInfo?.link ? { thread_link: threadInfo.link } : {}),
             ...(threadInfo?.status ? { thread_status: threadInfo.status } : {}),

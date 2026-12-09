@@ -7,6 +7,10 @@ import os from "node:os";
 import path from "node:path";
 import { findWinSibling, getWinSpawnExts, isWinSpawnableExt, resolveNodeCmdShim, splitCommandLine } from "./proc.mjs";
 import {
+  capabilityCardFromFiles,
+  isNonEmptyCapabilityCard,
+} from "./capability-card.mjs";
+import {
   isThinkingEmbeddedInModel,
   isValidModelInput,
   normalizeThinkingLevel,
@@ -40,7 +44,6 @@ export const KNOWN_CLIS = [
       mode: "flag",
       flag: "--effort",
       levels: ["low", "medium", "high", "max"],
-      map: { off: "low", low: "low", medium: "medium", high: "high", max: "max" },
     },
   },
   {
@@ -59,8 +62,7 @@ export const KNOWN_CLIS = [
     thinking: {
       mode: "template",
       template: "-c model_reasoning_effort={level}",
-      levels: ["low", "medium", "high", "max"],
-      map: { off: "low", low: "low", medium: "medium", high: "high", max: "xhigh" },
+      levels: ["low", "medium", "high", "xhigh"],
     },
   },
   {
@@ -81,7 +83,6 @@ export const KNOWN_CLIS = [
       mode: "flag",
       flag: "--variant",
       levels: ["low", "medium", "high", "max"],
-      map: { off: "low", low: "low", medium: "medium", high: "high", max: "max" },
     },
   },
   {
@@ -116,7 +117,6 @@ export const KNOWN_CLIS = [
       mode: "flag",
       flag: "--reasoning-effort",
       levels: ["low", "medium", "high"],
-      map: { off: "low", low: "low", medium: "medium", high: "high", max: "high" },
     },
   },
   {
@@ -151,7 +151,6 @@ export const KNOWN_CLIS = [
       mode: "flag",
       flag: "--effort",
       levels: ["low", "medium", "high", "max"],
-      map: { off: "low", low: "low", medium: "medium", high: "high", max: "max" },
     },
   },
   {
@@ -171,7 +170,6 @@ export const KNOWN_CLIS = [
       mode: "flag",
       flag: "--reasoning-effort",
       levels: ["off", "low", "medium", "high"],
-      map: { off: "off", low: "low", medium: "medium", high: "high", max: "high" },
     },
   },
   {
@@ -193,7 +191,6 @@ export const KNOWN_CLIS = [
       mode: "flag",
       flag: "--effort",
       levels: ["low", "medium", "high", "max"],
-      map: { off: "low", low: "low", medium: "medium", high: "high", max: "max" },
     },
   },
   {
@@ -213,8 +210,8 @@ export const KNOWN_CLIS = [
     thinking: {
       mode: "flag",
       flag: "--reasoning-effort",
-      levels: ["low", "medium", "high", "max"],
-      map: { off: "low", low: "low", medium: "medium", high: "high", max: "max" },
+      levels: ["low", "medium", "high", "xhigh"],
+      labels: { low: "Low", medium: "Medium", high: "High", xhigh: "Extra High" },
     },
   },
   {
@@ -266,7 +263,6 @@ export const KNOWN_CLIS = [
       mode: "flag",
       flag: "--effort",
       levels: ["low", "medium", "high", "max"],
-      map: { off: "low", low: "low", medium: "medium", high: "high", max: "max" },
     },
   },
   {
@@ -410,7 +406,6 @@ export const KNOWN_CLIS = [
       mode: "flag",
       flag: "--thinking",
       levels: ["off", "low", "medium", "high", "max"],
-      map: { off: "off", low: "low", medium: "medium", high: "high", max: "max" },
     },
   },
   {
@@ -491,11 +486,7 @@ export const KNOWN_CLIS = [
     timeoutSec: 3600,
     approvalPolicy: "never",
     defaultModels: [],
-    thinking: {
-      mode: "t3-option",
-      levels: ["low", "medium", "high", "max"],
-      map: { off: "", low: "low", medium: "medium", high: "high", max: "max" },
-    },
+    thinking: { mode: "t3-option" },
     promptHint:
       "你是受 a2a-hub 调度的本地多 Agent 编排执行节点；请在 T3 Code 内部自行拆解并用本地子 Agent 完成任务后直接输出最终结果，切勿通过 a2a-hub / ah CLI / MCP 反向派单给中台或其他节点（尤其不得派给自己），以免形成调度循环。",
   },
@@ -865,6 +856,21 @@ export function resolveT3CachesDir(homeDir = os.homedir(), env = process.env) {
   return path.join(homeDir, ".t3", "caches");
 }
 
+// 监听 settings 与每个缓存 json。覆盖写子文件时目录 mtime 不一定变。
+export function listT3WatchPaths(homeDir = os.homedir(), env = process.env) {
+  const paths = [resolveT3SettingsPath(homeDir, env)];
+  const cachesDir = resolveT3CachesDir(homeDir, env);
+  paths.push(cachesDir);
+  try {
+    if (fs.existsSync(cachesDir)) {
+      for (const file of fs.readdirSync(cachesDir)) {
+        if (file.endsWith(".json")) paths.push(path.join(cachesDir, file));
+      }
+    }
+  } catch {}
+  return paths;
+}
+
 const T3_THINKING_OPTION_KEYS = [
   "thought_level",
   "reasoningEffort",
@@ -959,7 +965,7 @@ export function getCliConfigPathsForWorker(worker, homeDir = os.homedir(), env =
   const needle = typeof worker === "string" ? worker : (worker?.platform || worker?.key || "");
   const spec = findCliSpec(needle) || (worker?.key ? findCliSpec(worker.key) : null);
   if (spec?.key === "t3") {
-    return [resolveT3SettingsPath(homeDir, env), resolveT3CachesDir(homeDir, env)];
+    return listT3WatchPaths(homeDir, env);
   }
   const parts = spec ? CLI_CONFIG_PATH_PARTS[spec.key] : null;
   if (!parts) return [];
@@ -1138,85 +1144,126 @@ export function detectDefaultThinking(key, homeDir = os.homedir(), env = process
   return "";
 }
 
+function t3ThinkingFromDescriptors(descriptors) {
+  const list = Array.isArray(descriptors) ? descriptors : [];
+  let matched = null;
+  for (const keyName of T3_THINKING_OPTION_KEYS) {
+    const target = keyName.toLowerCase();
+    matched = list.find((d) => d && typeof d === "object" && String(d.id || "").trim().toLowerCase() === target);
+    if (matched) break;
+  }
+  if (!matched) return null;
+  const key = String(matched.id || "").trim();
+  if (!key) return null;
+  const type = String(matched.type || "select").trim().toLowerCase() || "select";
+  if (type === "boolean") {
+    return { thinking_key: key, thinking_type: "boolean", thinking_values: [{ id: "true", label: "开" }] };
+  }
+  const values = [];
+  const seen = new Set();
+  for (const option of Array.isArray(matched.options) ? matched.options : []) {
+    const id = typeof option === "string" ? option.trim() : String(option?.id || "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof option === "object" && option?.label ? String(option.label).trim().slice(0, 80) : "";
+    values.push(label ? { id, label } : { id });
+  }
+  if (!values.length) return null;
+  return { thinking_key: key, thinking_type: "select", thinking_values: values };
+}
+
+// T3 能力卡只来自已就绪缓存。模型 ID 固定为 provider/model，思考原词用选项 id。
+export function readT3CapabilityCard(homeDir = os.homedir(), env = process.env) {
+  const s = readT3Settings(homeDir, env);
+  const detected = formatT3ModelSelection(s?.defaultModelSelection);
+  const disabledInstances = new Set();
+  if (s && typeof s === "object") {
+    if (Array.isArray(s.providerInstances)) {
+      for (const p of s.providerInstances) {
+        if (p && p.enabled === false && p.id) disabledInstances.add(String(p.id).trim());
+      }
+    } else if (s.providerInstances && typeof s.providerInstances === "object") {
+      for (const [instId, cfg] of Object.entries(s.providerInstances)) {
+        if (cfg && cfg.enabled === false) disabledInstances.add(String(instId || "").trim());
+      }
+    }
+  }
+  const prefs = s && typeof s.providerModelPreferences === "object" && s.providerModelPreferences ? s.providerModelPreferences : {};
+  const models = [];
+  const seen = new Set();
+  const pushModel = (instId, slug, item) => {
+    const id = sanitizeDetectedModel(`${instId}/${slug}`);
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const label = item && typeof item === "object" && item.name ? String(item.name).trim().slice(0, 120) : "";
+    const thinking = t3ThinkingFromDescriptors(item?.capabilities?.optionDescriptors);
+    models.push({
+      id,
+      ...(label ? { label } : {}),
+      ...(thinking || {}),
+    });
+  };
+  const cachedInsts = new Set();
+  const cachesDir = resolveT3CachesDir(homeDir, env);
+  try {
+    if (fs.existsSync(cachesDir)) {
+      const files = fs.readdirSync(cachesDir).filter((file) => file.endsWith(".json")).sort();
+      for (const file of files) {
+        const cache = readJsonIfExists(path.join(cachesDir, file), null);
+        if (!cache || typeof cache !== "object") continue;
+        const instId = String(cache.instanceId || path.basename(file, ".json")).trim();
+        if (!instId || /\s/.test(instId)) continue;
+        cachedInsts.add(instId);
+        if (cache.enabled !== true || disabledInstances.has(instId)) continue;
+        const status = String(cache.status || "").trim().toLowerCase();
+        if (status !== "ready") {
+          // 瞬态加载/初始化中（如 T3 正在重启）返回 null，避免残缺小卡覆盖上一张成功卡；
+          // 长期报错/不可用的单个 provider 则跳过，不拖死其余已就绪的 provider。
+          if (!status || /^(?:init|initializing|loading|starting|connecting|pending|refreshing|probing)$/.test(status)) {
+            return null;
+          }
+          continue;
+        }
+        const pref = prefs[instId];
+        const hidden = new Set(Array.isArray(pref?.hiddenModels) ? pref.hiddenModels.map((m) => String(m || "").trim()) : []);
+        const bySlug = new Map();
+        for (const item of Array.isArray(cache.models) ? cache.models : []) {
+          const slug = String(item?.slug || item?.id || "").trim();
+          if (!slug || hidden.has(slug) || bySlug.has(slug)) continue;
+          bySlug.set(slug, item);
+        }
+        const ordered = Array.isArray(pref?.modelOrder) ? pref.modelOrder : [];
+        const emitted = new Set();
+        for (const raw of ordered) {
+          const slug = String(raw || "").trim();
+          if (!slug || !bySlug.has(slug)) continue;
+          pushModel(instId, slug, bySlug.get(slug));
+          emitted.add(slug);
+        }
+        for (const [slug, item] of bySlug) {
+          if (emitted.has(slug)) continue;
+          pushModel(instId, slug, item);
+        }
+      }
+    }
+  } catch {}
+  for (const [instId, pref] of Object.entries(prefs)) {
+    const cleanInst = String(instId || "").trim();
+    if (!cleanInst || /\s/.test(cleanInst) || cachedInsts.has(cleanInst) || disabledInstances.has(cleanInst)) continue;
+    const hidden = new Set(Array.isArray(pref?.hiddenModels) ? pref.hiddenModels.map((m) => String(m || "").trim()) : []);
+    for (const raw of Array.isArray(pref?.modelOrder) ? pref.modelOrder : []) {
+      const slug = String(raw || "").trim();
+      if (!slug || hidden.has(slug)) continue;
+      pushModel(cleanInst, slug, null);
+    }
+  }
+  return { detected_model: detected, models };
+}
+
 // 从本地 CLI 配置文件收集用户收藏或自定义的非密钥模型候选 ID。
 export function detectConfiguredModels(key, homeDir = os.homedir(), env = process.env) {
   if (key === "t3") {
-    const s = readT3Settings(homeDir, env);
-    const out = [];
-    const seen = new Set();
-    const push = (raw) => {
-      const clean = sanitizeDetectedModel(raw);
-      if (clean && !seen.has(clean)) {
-        seen.add(clean);
-        out.push(clean);
-      }
-    };
-    const disabledInstances = new Set();
-    if (s && typeof s === "object") {
-      push(formatT3ModelSelection(s.defaultModelSelection));
-      if (s.projectSettingsOverrides && typeof s.projectSettingsOverrides === "object") {
-        for (const projCfg of Object.values(s.projectSettingsOverrides)) {
-          push(formatT3ModelSelection(projCfg?.defaultModelSelection));
-        }
-      }
-      if (Array.isArray(s.providerInstances)) {
-        for (const p of s.providerInstances) {
-          if (p && p.enabled === false && p.id) disabledInstances.add(String(p.id).trim());
-        }
-      } else if (s.providerInstances && typeof s.providerInstances === "object") {
-        for (const [instId, cfg] of Object.entries(s.providerInstances)) {
-          if (cfg && cfg.enabled === false) disabledInstances.add(String(instId || "").trim());
-        }
-      }
-    }
-    const prefs = s && typeof s.providerModelPreferences === "object" && s.providerModelPreferences ? s.providerModelPreferences : {};
-    const cachedInsts = new Set();
-    // 优先读取 ~/.t3/caches/*.json 中 T3 Code 已就绪 provider 的实时模型目录，并结合 settings.json 的 hiddenModels / modelOrder 过滤排序
-    const cachesDir = resolveT3CachesDir(homeDir, env);
-    try {
-      if (fs.existsSync(cachesDir)) {
-        const files = fs.readdirSync(cachesDir).filter((f) => f.endsWith(".json")).sort();
-        for (const file of files) {
-          const cache = readJsonIfExists(path.join(cachesDir, file), null);
-          if (!cache || typeof cache !== "object") continue;
-          const instId = String(cache.instanceId || path.basename(file, ".json")).trim();
-          if (!instId || /\s/.test(instId)) continue;
-          cachedInsts.add(instId);
-          if (cache.enabled !== true || cache.status !== "ready" || disabledInstances.has(instId)) continue;
-          const pref = prefs[instId];
-          const hidden = new Set(Array.isArray(pref?.hiddenModels) ? pref.hiddenModels.map((m) => String(m || "").trim()) : []);
-          const cacheSlugs = [];
-          const cacheSlugSet = new Set();
-          for (const item of Array.isArray(cache.models) ? cache.models : []) {
-            const slug = String(item?.slug || item?.id || "").trim();
-            if (!slug || hidden.has(slug) || cacheSlugSet.has(slug)) continue;
-            cacheSlugSet.add(slug);
-            cacheSlugs.push(slug);
-          }
-          const ordered = Array.isArray(pref?.modelOrder) ? pref.modelOrder : [];
-          for (const m of ordered) {
-            const slug = String(m || "").trim();
-            if (slug && cacheSlugSet.has(slug)) push(`${instId}/${slug}`);
-          }
-          for (const slug of cacheSlugs) {
-            push(`${instId}/${slug}`);
-          }
-        }
-      }
-    } catch {}
-    // 兜底：若尚无 caches 文件，则回退读取 settings.json 中手动排序过的 modelOrder
-    for (const [instId, pref] of Object.entries(prefs)) {
-      const cleanInst = String(instId || "").trim();
-      if (!cleanInst || /\s/.test(cleanInst) || cachedInsts.has(cleanInst) || disabledInstances.has(cleanInst)) continue;
-      const hidden = new Set(Array.isArray(pref?.hiddenModels) ? pref.hiddenModels.map((m) => String(m || "").trim()) : []);
-      const ordered = Array.isArray(pref?.modelOrder) ? pref.modelOrder : [];
-      for (const m of ordered) {
-        const slug = String(m || "").trim();
-        if (!slug || hidden.has(slug)) continue;
-        push(`${cleanInst}/${slug}`);
-      }
-    }
-    return out;
+    return (readT3CapabilityCard(homeDir, env)?.models || []).map((m) => m.id);
   }
   if (key !== "droid") return [];
   const f = readDroidSettings(homeDir);
@@ -1607,7 +1654,6 @@ export function discoverLocalWorkers({
       ? {
           ...spec.thinking,
           levels: Array.isArray(spec.thinking.levels) ? [...spec.thinking.levels] : [],
-          ...(spec.thinking.map ? { map: { ...spec.thinking.map } } : {}),
         }
       : { mode: "none", levels: [] };
     const resolvedWorkerCwd = spec.defaultCwd
@@ -1723,39 +1769,6 @@ export function mergeDiscoveredWorkers(
   return { workers, added, updated, repaired };
 }
 
-function normalizeProbedCatalogInput(probedCatalog, specKey) {
-  if (!probedCatalog) return [];
-  const rawList = Array.isArray(probedCatalog)
-    ? probedCatalog
-    : Array.isArray(probedCatalog.model_catalog)
-      ? probedCatalog.model_catalog
-      : Array.isArray(probedCatalog.models)
-        ? probedCatalog.models
-        : [];
-  const out = [];
-  const seen = new Set();
-  for (const item of rawList) {
-    if (!item) continue;
-    const id = typeof item === "string" ? item.trim() : String(item.id || item.model || "").trim();
-    if (!id || !isValidModelInput(id) || seen.has(id)) continue;
-    seen.add(id);
-    let options = typeof item === "object" && item.options && typeof item.options === "object"
-      ? { ...item.options }
-      : null;
-    if (isThinkingEmbeddedInModel(id, specKey)) {
-      options = { ...(options || {}), thinking: false, thinking_embedded: true };
-    }
-    const entry = { id };
-    if (typeof item === "object" && item.label) entry.label = String(item.label).trim().slice(0, 120);
-    if (options) entry.options = options;
-    if (typeof item === "object" && item.defaults && typeof item.defaults === "object") {
-      entry.defaults = { ...item.defaults };
-    }
-    out.push(entry);
-  }
-  return out;
-}
-
 // 始终实时探测本地 CLI 配置文件并返回同步载荷；绝不携带 default_model / default_thinking，守住中台 SSOT 单向边界。
 export function enrichWorkerSyncEntry(worker, opts = {}) {
   if (!worker || !worker.key) return worker;
@@ -1763,78 +1776,31 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     homeDir = os.homedir(),
     env = process.env,
     commandError = undefined,
-    probedCatalog = null,
-    probedDefaultModel = "",
-    capabilitiesReported = undefined,
-    preserveExistingCatalog = false,
-    forceClearCapabilities = false,
+    capabilityCard = null,
+    omitCapabilityCard = false,
   } = opts || {};
   const spec = findCliSpec(worker.platform || worker.key);
-  const specKey = spec?.key || String(worker.platform || worker.key || "").trim().toLowerCase();
 
-  // 始终实时重读本机配置，不复用 worker.detected_model 旧缓存
-  const liveDetectedModel = spec
-    ? detectDefaultModel(spec.key, homeDir, env)
-    : sanitizeDetectedModel(worker.detected_model || "");
-  const probedObjDefault =
-    probedCatalog && !Array.isArray(probedCatalog) && typeof probedCatalog === "object"
-      ? probedCatalog.detected_model
-      : "";
-  const probedDef = sanitizeDetectedModel(probedDefaultModel || probedObjDefault || "");
-  const detectedModel = liveDetectedModel || probedDef || "";
-  const detectedThinking = spec
-    ? detectDefaultThinking(spec.key, homeDir, env)
-    : normalizeThinkingLevel(worker.detected_thinking || "");
-
-  const rawLevels = Array.isArray(worker.thinking_levels)
-    ? worker.thinking_levels
-    : (Array.isArray(worker.thinking?.levels)
-        ? worker.thinking.levels
-        : (Array.isArray(spec?.thinking?.levels) ? spec.thinking.levels : []));
-  const thinkingLevels = normalizeThinkingLevelsList(rawLevels);
-
-  const normalizedProbed = normalizeProbedCatalogInput(probedCatalog, specKey);
-  const explicitReported = capabilitiesReported !== undefined
-    ? Boolean(capabilitiesReported)
-    : (probedCatalog && !Array.isArray(probedCatalog) && typeof probedCatalog === "object" && probedCatalog.authoritative !== undefined
-        ? Boolean(probedCatalog.authoritative)
-        : normalizedProbed.length > 0);
-  const isAuthoritative = Boolean(explicitReported && normalizedProbed.length > 0);
-
-  let models;
-  let modelCatalog;
-  let finalReported;
-  if (isAuthoritative) {
-    finalReported = true;
-    modelCatalog = normalizedProbed;
-    models = normalizedProbed.map((m) => m.id);
-  } else {
-    finalReported = false;
-    modelCatalog = [];
-    if (spec) {
-      const configured = detectConfiguredModels(spec.key, homeDir, env);
-      const base = spec.modelsCommand?.length
-        ? [detectedModel, ...(Array.isArray(worker.models) ? worker.models : [])]
-        : [detectedModel, ...configured, ...(spec.defaultModels || [])];
-      models = [
-        ...new Set(base.map((m) => String(m || "").trim()).filter((m) => m && isValidModelInput(m))),
-      ];
-    } else {
-      models = Array.isArray(worker.models) ? worker.models : [];
-    }
+  let card = null;
+  if (isNonEmptyCapabilityCard(capabilityCard)) {
+    card = {
+      detected_model: String(capabilityCard.detected_model || "").trim(),
+      models: Array.isArray(capabilityCard.models) ? capabilityCard.models : [],
+    };
+  } else if (!omitCapabilityCard && spec && spec.key !== "t3" && !spec.modelsCommand?.length) {
+    card = capabilityCardFromFiles(spec, homeDir, env);
   }
 
   const baseMeta = worker.metadata && typeof worker.metadata === "object" ? { ...worker.metadata } : {};
+  delete baseMeta.detected_thinking;
   if (commandError !== undefined) {
     const cleanErr = sanitizeCommandError(commandError);
     if (cleanErr) baseMeta.command_error = cleanErr;
     else delete baseMeta.command_error;
   }
-  if (detectedThinking) baseMeta.detected_thinking = detectedThinking;
-  else delete baseMeta.detected_thinking;
 
-  // 未探测态且要求保留已有权威目录时，省略 capabilities_reported 与 model_catalog，防止把中台权威态降级清空
-  const omitCatalogFields = !isAuthoritative && preserveExistingCatalog && !forceClearCapabilities;
+  const includeCard = isNonEmptyCapabilityCard(card);
+  const catalog = includeCard ? card.models : [];
   return {
     key: worker.key,
     name: worker.name || worker.key,
@@ -1842,20 +1808,18 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     platform: worker.platform || "cli",
     summary: worker.summary || "",
     tools: Array.isArray(worker.tools) ? worker.tools : [],
-    models,
-    ...(omitCatalogFields
-      ? {}
-      : {
-          model_catalog: modelCatalog,
-          capabilities_reported: finalReported,
-          ...(forceClearCapabilities ? { force_clear_capabilities: true } : {}),
-        }),
-    detected_model: detectedModel,
-    detected_thinking: detectedThinking,
-    thinking_levels: thinkingLevels,
     metadata: baseMeta,
     approval_policy: worker.approval_policy || "never",
     enabled: worker.enabled !== false,
+    ...(includeCard
+      ? {
+          capability_card_included: true,
+          model_catalog: catalog,
+          models: catalog.map((m) => m.id),
+          capabilities_reported: true,
+          detected_model: String(card.detected_model || "").trim(),
+        }
+      : {}),
   };
 }
 
@@ -1879,5 +1843,5 @@ export function buildValidatedWorkerSyncEntry(
       commandError = sanitizeCommandError(check.reason || "本地命令不可执行");
     }
   }
-  return enrichWorkerSyncEntry(worker, { ...enrichOpts, homeDir, commandError });
+  return enrichWorkerSyncEntry(worker, { ...enrichOpts, homeDir, env, commandError });
 }

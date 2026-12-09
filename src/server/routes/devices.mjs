@@ -19,6 +19,12 @@ import {
   sanitizeSlug,
   saveWorkersJson,
 } from "../../core/config.mjs";
+import { capabilityFieldsFromSync } from "../../core/capabilities.mjs";
+import {
+  capabilityCardForWorker,
+  isNonEmptyCapabilityCard,
+  assertCapabilityDispatch,
+} from "../../core/capability-card.mjs";
 import { shellQuote } from "../../core/receipt.mjs";
 import { buildDeviceJoinCommands } from "../../templates/index.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
@@ -66,15 +72,7 @@ async function probeLocalWorkersCapabilities({ store, devId, workers, targetWork
     list.map(async (w) => {
       if (!w || !w.key) return null;
       if (targetWorkerKey && w.key !== targetWorkerKey) {
-        // 单点探测某一 Worker 时保留同一设备上其他已探测 Worker 的目录状态，防止意外退回未上报态
-        const prevAg = store.getAgent(`${devId}--${w.key}`);
-        if (prevAg?.capabilities_reported && Array.isArray(prevAg.model_catalog) && prevAg.model_catalog.length > 0) {
-          return buildValidatedWorkerSyncEntry(w, {
-            probedCatalog: prevAg.model_catalog,
-            capabilitiesReported: true,
-          });
-        }
-        return buildValidatedWorkerSyncEntry(w, { preserveExistingCatalog: true });
+        return buildValidatedWorkerSyncEntry(w, { omitCapabilityCard: true });
       }
 
       const spec = findCliSpec(w.platform || w.key);
@@ -84,24 +82,15 @@ async function probeLocalWorkersCapabilities({ store, devId, workers, targetWork
         (spec ? resolveSpecBinary(spec) : "") ||
         cmdBin ||
         "";
-      const probeRes = spec?.modelsCommand?.length ? await probeCliModelCatalog(spec, binPath) : null;
-      const entry = probeRes?.authoritative
-        ? buildValidatedWorkerSyncEntry(w, {
-            probedCatalog: probeRes,
-            probedDefaultModel: probeRes.detected_model || "",
-            capabilitiesReported: true,
-          })
-        : buildValidatedWorkerSyncEntry(w, {
-            probedCatalog: null,
-            preserveExistingCatalog: true,
-          });
-      w.models = [...entry.models];
-      w.detected_model = entry.detected_model;
-      w.detected_thinking = entry.detected_thinking;
-      if (!Array.isArray(w.thinking_levels) && spec?.thinking?.levels) {
-        w.thinking_levels = [...spec.thinking.levels];
+      let probe = null;
+      if (spec?.modelsCommand?.length && spec.key !== "t3") {
+        probe = await probeCliModelCatalog(spec, binPath);
       }
-      return entry;
+      const card = capabilityCardForWorker(w, { probe });
+      if (!isNonEmptyCapabilityCard(card)) {
+        return buildValidatedWorkerSyncEntry(w, { omitCapabilityCard: true });
+      }
+      return buildValidatedWorkerSyncEntry(w, { capabilityCard: card });
     })
   );
   return entries.filter(Boolean);
@@ -373,7 +362,7 @@ export async function handleDeviceRoutes(ctx) {
       default_model: updatedAgent?.default_model || "",
       detected_model: updatedAgent?.detected_model || "",
       detected_thinking: updatedAgent?.metadata?.detected_thinking || "",
-      probed_count: targetEntry?.capabilities_reported ? targetEntry.model_catalog.length : 0,
+      probed_count: targetEntry?.capability_card_included ? targetEntry.model_catalog.length : 0,
     });
   }
 
@@ -404,7 +393,7 @@ export async function handleDeviceRoutes(ctx) {
     const thinkingLevels =
       body.thinking_levels !== undefined
         ? normalizeThinkingLevelsList(body.thinking_levels)
-        : (Array.isArray(spec?.thinking?.levels) ? [...spec.thinking.levels] : []);
+        : [];
     const isLocalHub = Boolean(hubDeviceId && devId === hubDeviceId);
     const detectedModel =
       body.detected_model !== undefined
@@ -441,13 +430,40 @@ export async function handleDeviceRoutes(ctx) {
         default_model: "",
         default_thinking: "",
       };
+      // 先在内存中校验新同步卡片与默认模型/思考等级，失败时严禁写 workers.json 或 hub.db
+      if (explicitDefaultModel || defaultThinking) {
+        const existingAgent = store.getAgent(`${devId}--${key}`);
+        const previewEntry = buildValidatedWorkerSyncEntry(localWorkerDisk);
+        const cardFields = capabilityFieldsFromSync(previewEntry, {
+          platform: localWorkerDisk.platform,
+          key,
+        });
+        const tempAgent = {
+          id: `${devId}--${key}`,
+          kind: "device-worker",
+          device_id: devId,
+          worker_key: key,
+          name: previewEntry.name || name,
+          platform: previewEntry.platform || platform,
+          model_catalog: cardFields ? cardFields.model_catalog : (existingAgent?.model_catalog || []),
+          detected_model: cardFields ? cardFields.detected_model : (existingAgent?.detected_model || ""),
+        };
+        try {
+          assertCapabilityDispatch(tempAgent, {
+            model: explicitDefaultModel,
+            thinkingLevel: defaultThinking,
+          });
+        } catch (err) {
+          return sendError(res, err.statusCode || 400, err.message, err.code || "invalid_dispatch");
+        }
+      }
       const idx = workers.findIndex((w) => w && w.key === key);
       if (idx >= 0) workers[idx] = { ...workers[idx], ...localWorkerDisk };
       else workers.push(localWorkerDisk);
       saveWorkersJson(configDir, workers);
       let synced = store.syncDeviceWorkers(
         devId,
-        workers.map((w) => buildValidatedWorkerSyncEntry(w, { preserveExistingCatalog: true })),
+        workers.map((w) => buildValidatedWorkerSyncEntry(w)),
         {}
       );
       if (explicitDefaultModel || defaultThinking) {
@@ -517,28 +533,19 @@ export async function handleDeviceRoutes(ctx) {
         const inc = incomingByKey.get(String(diskW?.key || "").trim());
         const incomingErr = inc?.metadata?.command_error;
         const errOpt = incomingErr !== undefined ? { commandError: incomingErr } : {};
-        if (!inc) return enrichWorkerSyncEntry(diskW, { preserveExistingCatalog: true });
-        if (inc.force_clear_capabilities) {
+        if (
+          inc?.capability_card_included &&
+          isNonEmptyCapabilityCard({ detected_model: inc.detected_model, models: inc.model_catalog })
+        ) {
           return enrichWorkerSyncEntry(diskW, {
             ...errOpt,
-            probedCatalog: null,
-            capabilitiesReported: false,
-            forceClearCapabilities: true,
+            capabilityCard: {
+              detected_model: String(inc.detected_model || "").trim(),
+              models: Array.isArray(inc.model_catalog) ? inc.model_catalog : [],
+            },
           });
         }
-        const hasAuthCatalog =
-          Boolean(inc.capabilities_reported) &&
-          ((Array.isArray(inc.model_catalog) && inc.model_catalog.length > 0) ||
-            (Array.isArray(inc.models) && inc.models.length > 0));
-        if (hasAuthCatalog) {
-          return enrichWorkerSyncEntry(diskW, {
-            ...errOpt,
-            probedCatalog: Array.isArray(inc.model_catalog) && inc.model_catalog.length > 0 ? inc.model_catalog : inc.models,
-            probedDefaultModel: String(inc.detected_model || "").trim(),
-            capabilitiesReported: true,
-          });
-        }
-        return enrichWorkerSyncEntry(diskW, { ...errOpt, preserveExistingCatalog: true });
+        return enrichWorkerSyncEntry(diskW, { ...errOpt, omitCapabilityCard: true });
       });
     } else {
       workers = Array.isArray(body.workers) ? body.workers : [];

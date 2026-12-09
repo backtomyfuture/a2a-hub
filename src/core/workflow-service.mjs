@@ -148,7 +148,7 @@ export class WorkflowService {
     );
   }
 
-  _validateTargets(agentIds, { model = "", stepLabel = "", overrideSource = "step" } = {}) {
+  _validateTargets(agentIds, { model = "", thinkingLevel = "", stepLabel = "", overrideSource = "step" } = {}) {
     const ids = [
       ...new Set(
         (Array.isArray(agentIds) ? agentIds : [agentIds]).map((x) => String(x || "").trim()).filter(Boolean)
@@ -169,9 +169,10 @@ export class WorkflowService {
           throw makeHttpError(`${stepPrefix}目标设备已暂停: ${dev.name || dev.id}`, 409, "device_paused");
         }
       }
-      const resolved = resolveEffectiveDispatchConfig(ag, { model, overrideSource });
+      const resolved = resolveEffectiveDispatchConfig(ag, { model, thinkingLevel, overrideSource });
       assertAgentAcceptsDispatch(ag, {
         model: resolved.effective_model,
+        thinkingLevel: resolved.effective_thinking,
         stepLabel,
         modelSource: resolved.model_source,
       });
@@ -524,6 +525,7 @@ export class WorkflowService {
       return this.store.transaction(() => {
         const targets = this._validateTargets(step.agents, {
           model: String(step.model || "").trim(),
+          thinkingLevel: step.thinking_level || "",
           stepLabel: `第 ${stepIndex + 1} 步（${step.name}）`,
         });
         const { inputText, attachments, trustedFileIds, createdFileIds } = this._buildStepInput(run, stepIndex, {
@@ -720,6 +722,7 @@ export class WorkflowService {
         const st = activeSteps[idx];
         const validTargets = this._validateTargets(st.agents, {
           model: String(st.model || "").trim(),
+          thinkingLevel: st.thinking_level || "",
           stepLabel: `第 ${idx + 1} 步（${st.name}）`,
         });
         st.agents = validTargets;
@@ -959,10 +962,15 @@ export class WorkflowService {
         const sumIdPreview = String(summarizeBy || "").trim();
         const targets = this._validateTargets(to, {
           model: String(model || "").trim(),
+          thinkingLevel: normThinking,
           ...(sumIdPreview ? { stepLabel: "第 1 步（多方并行接力）", overrideSource: "step" } : { overrideSource: "dispatch" }),
         });
         if (sumIdPreview) {
-          this._validateTargets([sumIdPreview], { stepLabel: "第 2 步（综合汇总结论）", overrideSource: "step" });
+          this._validateTargets([sumIdPreview], {
+            thinkingLevel: normThinking,
+            stepLabel: "第 2 步（综合汇总结论）",
+            overrideSource: "step",
+          });
         }
         // 先按调用方真实权限校验新上传的附件，防止越权引用
         const { attachments: callerAtts, fileIds: callerFileIds } = this.taskService._resolveAttachments(attachments, {
@@ -1590,7 +1598,11 @@ export class WorkflowService {
 
       const steps = [...(run.steps || [])];
       if (Array.isArray(agentsOverride) && agentsOverride.length) {
-        const validAgents = this._validateTargets(agentsOverride);
+        const overriddenStep = steps[targetIdx] || {};
+        const validAgents = this._validateTargets(agentsOverride, {
+          model: String(overriddenStep.model || "").trim(),
+          thinkingLevel: overriddenStep.thinking_level || "",
+        });
         steps[targetIdx] = {
           ...steps[targetIdx],
           agents: validAgents,

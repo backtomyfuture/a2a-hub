@@ -11,11 +11,13 @@ import {
   detectDefaultModel,
   detectDefaultThinking,
   enrichWorkerSyncEntry,
+  findCliSpec,
   getCliConfigPathsForWorker,
   parseCliModelCatalogStdout,
   probeCliModelCatalog,
   saveWorkersJson,
 } from "../src/core/config.mjs";
+import { capabilityCardFromProbe } from "../src/core/capability-card.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { renderWorkerCommand, shellQuote } from "../src/core/receipt.mjs";
 import { isThinkingEmbeddedInModel } from "../src/core/thinking.mjs";
@@ -68,7 +70,7 @@ test("精准探测修复：droid 优先级、codex 只读顶层 TOML、清理过
       ].join("\n")
     );
     assert.equal(detectDefaultModel("codex", homeDir), "gpt-5.4");
-    assert.equal(detectDefaultThinking("codex", homeDir), "max");
+    assert.equal(detectDefaultThinking("codex", homeDir), "xhigh");
 
     // 当顶层没有配置、仅 [profiles.xxx] 里有时，顶层探测应返回 ""
     fs.writeFileSync(
@@ -173,14 +175,20 @@ test("精准探测修复：droid 优先级、codex 只读顶层 TOML、清理过
       command: "/mock/agy --output-format json {model_args} {thinking_args} -p {prompt}",
       thinking: { mode: "flag", flag: "--effort", levels: ["low", "medium", "high", "max"] },
     };
-    const embeddedCmd = renderWorkerCommand({
-      worker: agyWorker,
-      prompt: "hello",
-      model: "gemini-4-hydrogen-medium",
-      thinkingLevel: "high",
-    });
-    assert.ok(embeddedCmd.includes(`--model ${shellQuote("gemini-4-hydrogen-medium")}`));
-    assert.equal(embeddedCmd.includes("--effort"), false, "内嵌思考档位模型不得重复追加 --effort");
+    assert.throws(
+      () => renderWorkerCommand({
+        worker: agyWorker,
+        prompt: "hello",
+        model: "gemini-4-hydrogen-medium",
+        thinkingLevel: "high",
+      }),
+      (err) => {
+        assert.equal(err.code, "thinking_not_supported");
+        assert.match(err.message, /gemini-4-hydrogen-medium/);
+        return true;
+      },
+      "内嵌思考档位的模型再带单独思考词应拒绝，不能静默丢掉"
+    );
 
     const normalCmd = renderWorkerCommand({
       worker: agyWorker,
@@ -203,16 +211,23 @@ test("精准探测修复：droid 优先级、codex 只读顶层 TOML、清理过
     assert.equal("default_model" in droidEntry, false);
     assert.equal("default_thinking" in droidEntry, false);
     assert.equal(droidEntry.detected_model, "fallback-def");
-    assert.equal(droidEntry.detected_thinking, "low");
-    assert.equal(droidEntry.capabilities_reported, false, "无 modelsCommand 的 droid 仅提供候选建议");
-    assert.deepEqual(droidEntry.model_catalog, []);
-    assert.equal(droidEntry.models.includes("stale-cached-model"), false);
+    assert.equal(droidEntry.detected_thinking, undefined, "同步载荷不再带 detected_thinking");
+    assert.equal(droidEntry.capabilities_reported, true, "没有列表命令的 droid 用配置文件组成能力卡");
+    assert.deepEqual(droidEntry.models, ["fallback-def"]);
+    assert.equal(droidEntry.model_catalog[0]?.id, "fallback-def");
+    assert.deepEqual(
+      droidEntry.model_catalog[0]?.thinking_values?.map((v) => v.id),
+      ["off", "low", "medium", "high"]
+    );
+
+    assert.equal("thinking_levels" in droidEntry, false, "S1: 设备 Worker 同步载荷不再额外输出 thinking_levels");
 
     const agyEntry = enrichWorkerSyncEntry(
       { key: "agy", platform: "antigravity" },
-      { homeDir, probedCatalog: agyRes, capabilitiesReported: true }
+      { homeDir, capabilityCard: capabilityCardFromProbe(findCliSpec("agy"), agyRes) }
     );
-    assert.equal(agyEntry.capabilities_reported, true);
+    assert.equal(agyEntry.capability_card_included, true);
+    assert.equal("thinking_levels" in agyEntry, false);
     assert.equal(agyEntry.model_catalog.length, 3);
     assert.deepEqual(agyEntry.models, ["gemini-4-hydrogen-medium", "claude-opus-5-5-high", "claude-sonnet-4-6"]);
   } finally {
@@ -276,21 +291,18 @@ test("SSOT 执行边界：DeviceDaemon.executeTask 绝不回退 worker.default_m
     assert.equal(cmds[0].includes("--model"), false);
     assert.equal(cmds[0].includes("--effort"), false);
 
-    // 2) 中台指定内嵌思考档位模型 + thinking_level="high" 时，传递 --model 但不传 --effort
-    const tEmb = await owner.dispatchTask({
-      to: "ssot-box--agy",
-      title: "Embedded Thinking Model",
-      input_text: "go",
-      model: "gemini-4-hydrogen-medium",
-      thinking_level: "high",
-    });
-    await daemon.runOnce();
-    await Promise.all([...daemon._activeTasks.values()]);
-    assert.equal(cmds.length, 2);
-    assert.ok(cmds[1].includes(`--model ${shellQuote("gemini-4-hydrogen-medium")}`));
-    assert.equal(cmds[1].includes("--effort"), false);
-    const embDetail = (await owner.getTask(tEmb.tasks[0].id)).task;
-    assert.equal(embDetail.receipt.data.effective_thinking, "");
+    // 2) 内嵌模型再带单独思考词：中台直接拒绝，执行端不会发出命令
+    await assert.rejects(
+      () => owner.dispatchTask({
+        to: "ssot-box--agy",
+        title: "Embedded Thinking Model",
+        input_text: "go",
+        model: "gemini-4-hydrogen-medium",
+        thinking_level: "high",
+      }),
+      (err) => err.status === 400 && err.code === "thinking_not_supported"
+    );
+    assert.equal(cmds.length, 1);
   } finally {
     await rt.stop();
     fs.rmSync(hubDir, { recursive: true, force: true });
@@ -395,10 +407,9 @@ test("四重无感模型更新：启动异步探测、周期巡检、配置文�
     // 机主在中台设定默认模型为 gemini-4-hydrogen-medium 与 default_thinking="high"
     await owner.patch("/api/v1/agents/edge-4x--agy", {
       default_model: "gemini-4-hydrogen-medium",
-      default_thinking: "high",
     });
 
-    // 2) 周期巡检切到阶段 2：替换掉已下线模型并保留机主 default_model，同时状态视图标出 default_model_invalid=true
+    // 2) 新卡不再包含已选模型时，两个默认值一起清空，而不是留着一个失效默认
     probePhase = 2;
     await waitUntil(async () => {
       const ag = rt.store.getAgent("edge-4x--agy");
@@ -406,12 +417,12 @@ test("四重无感模型更新：启动异步探测、周期巡检、配置文�
     });
     const stInvalid = await owner.get("/api/v1/state");
     const agyInvalid = stInvalid.agents.find((a) => a.id === "edge-4x--agy");
-    assert.equal(agyInvalid.default_model, "gemini-4-hydrogen-medium", "周期刷新绝不覆盖中台 default_model");
-    assert.equal(agyInvalid.default_thinking, "high");
-    assert.equal(agyInvalid.default_model_invalid, true, "已配置默认模型下线时应标记 default_model_invalid=true");
+    assert.equal(agyInvalid.default_model, "");
+    assert.equal(agyInvalid.default_thinking, "");
+    assert.equal(agyInvalid.default_model_invalid, false);
     assert.equal(agyInvalid.can_refresh_models, true);
 
-    // 3) 修改 ~/.factory/settings.json（mtime 变化），runOnce 立即感应并同步最新 detected_model 与 detected_thinking
+    // 3) 修改 ~/.factory/settings.json（mtime 变化），runOnce 立即感应并同步最新 detected_model。思考原词只活在能力卡里。
     const prevMtime = fs.statSync(droidCfgPath).mtimeMs;
     fs.writeFileSync(
       droidCfgPath,
@@ -423,12 +434,12 @@ test("四重无感模型更新：启动异步探测、周期巡检、配置文�
 
     await waitUntil(async () => {
       const dAg = rt.store.getAgent("edge-4x--droid");
-      return dAg?.detected_model === "droid-m2" && dAg?.metadata?.detected_thinking === "high";
+      return dAg?.detected_model === "droid-m2" && dAg?.metadata?.detected_thinking === undefined;
     });
     const stDroid = await owner.get("/api/v1/state");
     const droidView = stDroid.agents.find((a) => a.id === "edge-4x--droid");
-    assert.equal(droidView.detected_thinking, "high");
-    assert.equal(droidView.capabilities_reported, false);
+    assert.equal(droidView.detected_thinking, "");
+    assert.equal(droidView.capabilities_reported, true);
 
     // 4) 跨机网页一键刷新信号：远端设备挂在 /poll 上，POST /refresh-capabilities 立即唤醒并触发新一轮探测
     const callsBeforeRefresh = probeCalls;
@@ -520,9 +531,13 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
         metadata: { custom_tag: "keep-me" },
       },
     ]);
-    await owner.patch("/api/v1/agents/edge-rev--agy", { default_model: "retired-old-model" });
+    await assert.rejects(
+      () => owner.patch("/api/v1/agents/edge-rev--agy", { default_model: "retired-old-model" }),
+      (err) => err.status === 400 && err.code === "model_not_supported"
+    );
+    assert.equal(rt.store.getAgent("edge-rev--agy").default_model, "");
 
-    // 模拟设备重启/重连：首次 syncNow 尚无探测结果，且只带 detected_thinking（不带 metadata）
+    // 模拟设备重启/重连：首次 syncNow 尚无探测结果，空卡不得覆盖上一张成功的卡
     rt.store.syncDeviceWorkers("edge-rev", [
       {
         key: "agy",
@@ -537,13 +552,18 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
     const agAfterReconnect = rt.store.getAgent("edge-rev--agy");
     assert.equal(agAfterReconnect.capabilities_reported, true, "P1-1: 重连空载荷绝不可将权威目录降级为 false");
     assert.equal(agAfterReconnect.model_catalog.length, 2, "P1-1: 重连空载荷绝不可清空权威 model_catalog");
-    assert.equal(agAfterReconnect.default_model, "retired-old-model");
-    assert.equal(agAfterReconnect.metadata.custom_tag, "keep-me", "P2-6: 仅上报 detected_thinking 时应保留既有 metadata 键");
-    assert.equal(agAfterReconnect.metadata.detected_thinking, "medium");
+    assert.equal(agAfterReconnect.default_model, "");
+    assert.equal(agAfterReconnect.metadata.custom_tag, "keep-me", "空同步仍保留既有 metadata 键");
+    assert.equal(agAfterReconnect.metadata.detected_thinking, undefined);
 
-    // 权威校验仍有效，下线默认模型继续被拦截
+    // 权威校验仍有效：不在卡上的模型在派单时拒绝
     await assert.rejects(
-      () => owner.dispatchTask({ to: "edge-rev--agy", title: "Should Fail", input_text: "hi" }),
+      () => owner.dispatchTask({
+        to: "edge-rev--agy",
+        title: "Should Fail",
+        input_text: "hi",
+        model: "retired-old-model",
+      }),
       (err) => err.status === 400 && err.code === "model_not_supported"
     );
 
@@ -601,10 +621,10 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
     assert.equal(rt.store.getAgent("edge-rev--agy").capabilities_reported, true, "前 2 次探测失败应保留权威目录");
     assert.equal(rt.store.getAgent("edge-rev--agy").model_catalog.length, 2);
 
-    // 3) 第 3 次连续失败达到阈值，显式降级回非权威候选态
+    // 3) 连续失败不再清空上一张成功的能力卡
     await daemon.refreshCapabilities({ reason: "fail-3", forceSync: true });
-    assert.equal(rt.store.getAgent("edge-rev--agy").capabilities_reported, false, "连续 3 次探测失败后应显式降级");
-    assert.equal(rt.store.getAgent("edge-rev--agy").model_catalog.length, 0);
+    assert.equal(rt.store.getAgent("edge-rev--agy").capabilities_reported, true, "连续探测失败仍保留上一张成功的能力卡");
+    assert.equal(rt.store.getAgent("edge-rev--agy").model_catalog.length, 2);
 
     // 4) P2-3：并发触发多次 refreshCapabilities（含 forceSync / workerKey）必须严格串行合并
     probeOutcome = "ok";
@@ -690,9 +710,13 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
     );
     assert.equal(detectDefaultModel("codex", homeDir), "", "P2-8: TOML 数组不得被解析成模型 ID");
 
-    // 7) N2 安全边界：本机 Hub 设备 POST /sync 严格只信磁盘 workers.json，禁止通过请求体注入新 Worker 或篡改角色/审批策略，
-    //    同时允许合并磁盘已有同 key Worker 的合法权威能力目录。
+    // 7) N2 安全边界：本机 Hub 设备 POST /sync 只信磁盘 workers.json。
+    //    请求体不能改名称、角色、审批策略，不能注入新 Worker，也不能在没有 capability_card_included 时塞进能力目录。
+    //    能力目录来自本机守护进程读到的文件卡。这里把 HOME 指到临时目录，避免读到这台电脑真实的 Codex 配置。
     const localHubDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-n2-local-"));
+    const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-n2-home-"));
+    fs.mkdirSync(path.join(isolatedHome, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(isolatedHome, ".codex", "config.toml"), 'model = "disk-only-model"\n');
     fs.writeFileSync(path.join(localHubDir, "config.json"), JSON.stringify({ deviceId: "local-hub-n2" }));
     saveWorkersJson(localHubDir, [
       {
@@ -706,15 +730,28 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
         command: "/mock/codex exec {prompt}",
       },
     ]);
-    const localRt = await startHubRuntime({
-      configDir: localHubDir,
-      listen: "127.0.0.1:0",
-      deviceId: "local-hub-n2",
-      env: { AH_API_TOKEN: "n2_owner" },
-      withDeviceDaemon: true,
-    });
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    process.env.HOME = isolatedHome;
+    process.env.USERPROFILE = isolatedHome;
+    let localRt;
     try {
+      localRt = await startHubRuntime({
+        configDir: localHubDir,
+        listen: "127.0.0.1:0",
+        deviceId: "local-hub-n2",
+        env: { AH_API_TOKEN: "n2_owner" },
+        withDeviceDaemon: true,
+      });
       const localOwner = new GatewayClient(localRt.url, { token: "n2_owner" });
+      const deadline = Date.now() + 4000;
+      let ready = null;
+      while (Date.now() < deadline) {
+        ready = localRt.store.getAgent("local-hub-n2--codex");
+        if (ready?.models?.includes("disk-only-model")) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.ok(ready?.models?.includes("disk-only-model"), "本机守护进程应先同步隔离目录里的 Codex 文件卡");
       await localOwner.post("/api/v1/devices/local-hub-n2/sync", {
         workers: [
           {
@@ -739,8 +776,8 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
       assert.equal(localCodex.role, "worker", "N2: 本机 /sync 严禁将磁盘 Worker 提权为 leader");
       assert.equal(localCodex.approval_policy, "always", "N2: 本机 /sync 严禁降级审批策略");
       assert.deepEqual(localCodex.skills, [], "N2: 本机 /sync 已停用 skills，始终返回空数组");
-      assert.equal(localCodex.capabilities_reported, true, "N2: 同 key 合法权威能力目录应正常合并");
-      assert.deepEqual(localCodex.models, ["gpt-5.4"]);
+      assert.equal(localCodex.capabilities_reported, true, "N2: 文件卡落地后 capabilities_reported 为 true");
+      assert.deepEqual(localCodex.models, ["disk-only-model"], "N2: 没有 capability_card_included 的请求体目录不得覆盖文件卡");
       assert.equal(localRt.store.getAgent("local-hub-n2--injected-ghost"), null, "N2: 本机 /sync 严禁注入磁盘不存在的 Worker");
 
       // P1-4：即使本机磁盘删除了 workers.json，/sync 依然不得回退信任请求体 body.workers
@@ -754,8 +791,13 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
         "P1-4: 本机无 workers.json 时 /sync 必须同步为空，绝不回退信任 body.workers"
       );
     } finally {
-      await localRt.stop();
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+      if (localRt) await localRt.stop();
       fs.rmSync(localHubDir, { recursive: true, force: true });
+      fs.rmSync(isolatedHome, { recursive: true, force: true });
     }
 
     // 8) P1-3：本地 CLI 配置 mtime 变动时若 syncNow() 瞬态失败，不得吞掉事件，下轮自动重试成功
@@ -812,20 +854,27 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
       fs.rmSync(retryHome, { recursive: true, force: true });
     }
 
-    // 9) P2-2 & P2-4：执行端屏蔽 options.thinking === false 模型 + probeCliModelCatalog 支持 AbortSignal
-    const noThinkCmd = renderWorkerCommand({
-      worker: {
-        key: "pi",
-        platform: "pi",
-        model_flag: "--model",
-        command: "pi -p {model_args} {thinking_args} {prompt}",
-        model_catalog: [{ id: "fast-no-think", options: { thinking: false } }],
+    // 9) P2-2 & P2-4：options.thinking === false 时拒绝单独思考词，探测支持 AbortSignal
+    assert.throws(
+      () => renderWorkerCommand({
+        worker: {
+          key: "pi",
+          platform: "pi",
+          model_flag: "--model",
+          command: "pi -p {model_args} {thinking_args} {prompt}",
+          model_catalog: [{ id: "fast-no-think", options: { thinking: false } }],
+        },
+        prompt: "hi",
+        model: "fast-no-think",
+        thinkingLevel: "high",
+      }),
+      (err) => {
+        assert.equal(err.code, "thinking_not_supported");
+        assert.match(err.message, /fast-no-think/);
+        return true;
       },
-      prompt: "hi",
-      model: "fast-no-think",
-      thinkingLevel: "high",
-    });
-    assert.equal(noThinkCmd.includes("--thinking"), false, "P2-2: 执行端对 options.thinking===false 模型必须兜底屏蔽思考参数");
+      "P2-2: options.thinking===false 的模型不得静默丢掉思考词"
+    );
 
     const ac = new AbortController();
     ac.abort();

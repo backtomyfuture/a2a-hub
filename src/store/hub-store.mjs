@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { sanitizeCommandError } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import {
+  capabilityFieldsFromSync,
   mergeAgentModelCapabilities,
   normalizeAgentConstraints,
   normalizeRuntimeModes,
@@ -958,33 +959,17 @@ export class HubStore {
           if (cleanErr) meta.command_error = cleanErr;
           else delete meta.command_error;
         }
-        if (w.detected_thinking !== undefined) {
-          const dt = normalizeThinkingLevel(w.detected_thinking);
-          if (dt) meta.detected_thinking = dt;
-          else delete meta.detected_thinking;
-        } else if (meta.detected_thinking !== undefined) {
-          const dt = normalizeThinkingLevel(meta.detected_thinking);
-          if (dt) meta.detected_thinking = dt;
-          else delete meta.detected_thinking;
-        }
+        delete meta.detected_thinking;
         if (prev) {
-          const prevCaps = {
-            capabilities_reported: Boolean(prev.capabilities_reported),
-            models: parseJson(prev.models_json, []),
-            model_catalog: parseJson(prev.model_catalog_json, []),
-          };
-          const mergedCaps = mergeAgentModelCapabilities(
-            {
-              ...(w.models !== undefined ? { models: w.models } : {}),
-              ...(w.model_catalog !== undefined ? { model_catalog: w.model_catalog } : {}),
-              ...(w.capabilities_reported !== undefined ? { capabilities_reported: w.capabilities_reported } : {}),
-              ...(w.force_clear_capabilities ? { force_clear_capabilities: true } : {}),
-            },
-            prevCaps
-          );
-          const models = mergedCaps.models;
-          const wCapabilitiesReported = sqlBool(mergedCaps.capabilities_reported);
-          const wModelCatalog = mergedCaps.model_catalog;
+          const cardFields = capabilityFieldsFromSync(w, {
+            defaultModel: prev.default_model || "",
+            defaultThinking: prev.default_thinking || "",
+            platform: w.platform || prev.platform,
+            key,
+          });
+          const models = cardFields ? cardFields.models : parseJson(prev.models_json, []);
+          const wCapabilitiesReported = sqlBool(cardFields ? cardFields.capabilities_reported : prev.capabilities_reported);
+          const wModelCatalog = cardFields ? cardFields.model_catalog : parseJson(prev.model_catalog_json, []);
           const wRuntimeModes =
             w.runtime_modes !== undefined
               ? normalizeRuntimeModes(w.runtime_modes)
@@ -997,18 +982,25 @@ export class HubStore {
           const wRole = sqlStr(w.role || prev.role || "worker");
           const wPlatform = sqlStr(w.platform || prev.platform || "cli");
           const wSummary = sqlStr(w.summary !== undefined ? w.summary : prev.summary);
-          // SSOT 边界：device-worker 的 default_model 与 default_thinking 唯一权威在中台 agents 表，设备同步绝不覆盖。
-          const wDefaultModel = prev.default_model || "";
-          const wDetectedModel = sqlStr(w.detected_model ?? prev.detected_model ?? "");
-          const wDefaultThinking = prev.default_thinking || "";
-          const rawThinkingLevels =
-            w.thinking_levels !== undefined
-              ? w.thinking_levels
-              : (w.thinking && Array.isArray(w.thinking.levels) ? w.thinking.levels : undefined);
-          const wThinkingLevels =
-            rawThinkingLevels !== undefined
-              ? normalizeThinkingLevelsList(rawThinkingLevels)
-              : parseJson(prev.thinking_levels_json, []);
+          // 设备同步不改机主默认值，除非新到的非空能力卡让原来的选择失效。
+          const wDefaultModel = cardFields ? cardFields.default_model : (prev.default_model || "");
+          const wDetectedModel = cardFields ? sqlStr(cardFields.detected_model) : (prev.detected_model || "");
+          const wDefaultThinking = cardFields ? cardFields.default_thinking : (prev.default_thinking || "");
+          if (cardFields?.cleared_defaults?.length) {
+            const agentId = prev.id;
+            const clearedItems = cardFields.cleared_defaults;
+            // 事务提交后再告警，避免事务回滚时产生误报日志
+            this.afterCommit(() => {
+              for (const item of clearedItems) {
+                console.warn(
+                  `[a2a-hub] 能力卡更新已清空 Agent「${agentId}」的 ${item.field}（原值: ${item.old_value}）：${item.reason}`
+                );
+              }
+            });
+          }
+          const wThinkingLevels = cardFields
+            ? cardFields.thinking_levels
+            : parseJson(prev.thinking_levels_json, []);
           const wApproval = sqlStr(w.approval_policy || prev.approval_policy || "never");
           const rowChanged =
             wName !== prev.name ||
@@ -1066,18 +1058,21 @@ export class HubStore {
           }
         } else {
           workersChanged = true;
-          const insCaps = mergeAgentModelCapabilities({
-            models: Array.isArray(w.models) ? w.models : [],
-            ...(w.model_catalog !== undefined ? { model_catalog: w.model_catalog } : {}),
-            ...(w.capabilities_reported !== undefined ? { capabilities_reported: w.capabilities_reported } : {}),
+          const cardFields = capabilityFieldsFromSync(w, {
+            defaultModel: "",
+            defaultThinking: "",
+            platform: w.platform,
+            key,
           });
+          const insCaps = cardFields || {
+            models: [],
+            capabilities_reported: false,
+            model_catalog: [],
+          };
           const insRuntimeModes = normalizeRuntimeModes(w.runtime_modes);
           const insConstraints = normalizeAgentConstraints(w.constraints);
-          const insThinkingLevels = normalizeThinkingLevelsList(
-            w.thinking_levels !== undefined
-              ? w.thinking_levels
-              : (w.thinking && Array.isArray(w.thinking.levels) ? w.thinking.levels : [])
-          );
+          const insThinkingLevels = cardFields ? cardFields.thinking_levels : [];
+          const insDetectedModel = cardFields ? cardFields.detected_model : "";
           this.db.prepare(`
             INSERT INTO agents (
               id, kind, device_id, worker_key, name, role, platform, summary, note,
@@ -1104,7 +1099,7 @@ export class HubStore {
             JSON.stringify(insRuntimeModes),
             JSON.stringify(insConstraints),
             "",
-            sqlStr(w.detected_model || ""),
+            sqlStr(insDetectedModel),
             "",
             JSON.stringify(insThinkingLevels),
             sqlStr(w.approval_policy || "never"),

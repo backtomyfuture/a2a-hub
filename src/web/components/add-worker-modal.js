@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { setState, store } from "../state.js";
-import { bindBackdropClose, copyText, escapeHtml, resolveThinkingControlState, showToast } from "../utils.js";
+import { bindBackdropClose, copyText, escapeHtml, showToast } from "../utils.js";
 
 let remoteCliCommand = "";
 
@@ -95,7 +95,7 @@ export function renderAddWorkerModal(root, refreshFn) {
             </div>
 
             <details class="adv-details">
-              <summary>${isLocal ? "高级运行选项（工作目录 / 默认模型 / 思考等级）" : "高级运行选项（工作目录 / 继续对话命令）"}</summary>
+              <summary>高级运行选项（工作目录 / 继续对话命令）</summary>
               <div class="stack-md">
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
                   <label class="field">
@@ -107,28 +107,11 @@ export function renderAddWorkerModal(root, refreshFn) {
                     <input type="text" name="resume_command" placeholder="含 {session} 占位符" />
                   </label>
                 </div>
-                ${
+                <div class="muted" style="font-size:12px">${
                   isLocal
-                    ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-                        <label class="field">
-                          <span>默认模型</span>
-                          <input type="text" name="default_model" list="add-worker-model-list" placeholder="跟随终端默认" />
-                          <datalist id="add-worker-model-list"></datalist>
-                        </label>
-                        <label id="add-worker-thinking-box" class="field hidden">
-                          <span>默认思考等级</span>
-                          <select name="default_thinking">
-                            <option value="">跟随默认</option>
-                            <option value="off">off</option>
-                            <option value="low">low</option>
-                            <option value="medium">medium</option>
-                            <option value="high">high</option>
-                            <option value="max">max</option>
-                          </select>
-                        </label>
-                      </div>`
-                    : `<div class="muted" style="font-size:12px">默认模型与思考等级由中台统一管理，远端 Worker 上线后可在 Agent 详情抽屉中配置。</div>`
-                }
+                    ? "默认模型与思考等级由中台统一管理，上线采集能力卡后可在 Agent 详情抽屉中配置。"
+                    : "默认模型与思考等级由中台统一管理，远端 Worker 上线后可在 Agent 详情抽屉中配置。"
+                }</div>
               </div>
             </details>
             <input type="hidden" name="model_flag" value="" />
@@ -160,42 +143,10 @@ export function renderAddWorkerModal(root, refreshFn) {
   const formEl = root.querySelector("#form-add-worker");
   if (!formEl) return;
 
-  let selectedPreset = null;
-  const syncThinkingVisibility = (modelVal) => {
-    const box = formEl.querySelector("#add-worker-thinking-box");
-    const thinkingSel = formEl.querySelector('select[name="default_thinking"]');
-    const previewModel = String(modelVal || "").trim() || String(selectedPreset?.detected_model || "").trim();
-    const pseudoAgent = selectedPreset
-      ? {
-          kind: "device-worker",
-          platform: selectedPreset.platform || selectedPreset.key || "cli",
-          worker_key: selectedPreset.key || "",
-          thinking_levels: Array.isArray(selectedPreset.thinking_levels) ? selectedPreset.thinking_levels : [],
-          thinking_supported: Array.isArray(selectedPreset.thinking_levels)
-            ? selectedPreset.thinking_levels.length > 0
-            : true,
-        }
-      : null;
-    const state = resolveThinkingControlState(pseudoAgent, previewModel);
-    const show = Boolean(state.visible && state.supported);
-    box?.classList?.toggle("hidden", !show);
-    if (!show && thinkingSel) thinkingSel.value = "";
-  };
-
-  formEl.querySelector('input[name="default_model"]')?.addEventListener("input", (e) => {
-    syncThinkingVisibility(e.target?.value);
-  });
-
   const presetSel = formEl.querySelector("#select-worker-preset");
   presetSel?.addEventListener("change", () => {
     const p = presets.find((x) => x.key === presetSel.value);
-    selectedPreset = p || null;
-    if (!p) {
-      const modelInput = formEl.querySelector('input[name="default_model"]');
-      if (modelInput) modelInput.placeholder = "跟随终端默认";
-      syncThinkingVisibility(modelInput?.value || "");
-      return;
-    }
+    if (!p) return;
     formEl.querySelector('input[name="name"]').value = p.name || p.key;
     formEl.querySelector('input[name="key"]').value = p.key;
     formEl.querySelector('input[name="command"]').value = p.command || "";
@@ -203,28 +154,6 @@ export function renderAddWorkerModal(root, refreshFn) {
     const cwdInput = formEl.querySelector('input[name="cwd"]');
     if (cwdInput) cwdInput.value = p.cwd || "~";
     formEl.querySelector('textarea[name="summary"]').value = p.summary || "";
-    const modelInput = formEl.querySelector('input[name="default_model"]');
-    // 选择内置预设时默认留空，只用 placeholder 提示当前终端默认模型，避免静默锁死。
-    if (modelInput) {
-      modelInput.value = "";
-      modelInput.placeholder = p.detected_model ? `跟随终端默认（当前：${p.detected_model}）` : "跟随终端默认";
-    }
-    syncThinkingVisibility("");
-    const modelList = formEl.querySelector("#add-worker-model-list");
-    if (modelList) {
-      const candidates = [
-        ...new Set(
-          [p.detected_model, ...(Array.isArray(p.models) ? p.models : [])]
-            .map((m) => String(m || "").trim())
-            .filter(Boolean)
-        ),
-      ];
-      modelList.innerHTML = candidates.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
-    }
-    const thinkingSel = formEl.querySelector('select[name="default_thinking"]');
-    if (thinkingSel) {
-      thinkingSel.value = p.default_thinking || "";
-    }
     formEl.querySelector('input[name="model_flag"]').value = p.model_flag || "";
     formEl.querySelector('input[name="platform"]').value = p.platform || "cli";
   });
@@ -240,8 +169,6 @@ export function renderAddWorkerModal(root, refreshFn) {
         resume_command: String(fd.get("resume_command") || "").trim(),
         cwd: String(fd.get("cwd") || "").trim() || "~",
         summary: String(fd.get("summary") || "").trim(),
-        default_model: String(fd.get("default_model") || "").trim(),
-        default_thinking: String(fd.get("default_thinking") || "").trim(),
         model_flag: String(fd.get("model_flag") || "").trim(),
         platform: String(fd.get("platform") || "cli").trim(),
         approval_policy: String(fd.get("approval_policy") || "never"),

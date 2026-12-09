@@ -539,6 +539,7 @@ export class TaskService {
         });
         assertAgentAcceptsDispatch(agent, {
           model: resolved.effective_model,
+          thinkingLevel: resolved.effective_thinking,
           modelSource: resolved.model_source,
         });
 

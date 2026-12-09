@@ -1490,6 +1490,7 @@ export class CoordinatorService {
         });
         assertAgentAcceptsDispatch(leaderAgent, {
           model: resolvedDispatch.effective_model,
+          thinkingLevel: resolvedDispatch.effective_thinking,
           modelSource: resolvedDispatch.model_source,
         });
 

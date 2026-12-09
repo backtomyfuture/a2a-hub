@@ -1,8 +1,27 @@
 // Agent 能力目录、运行模式与约束条件归一化及派前校验辅助。
 // 兼容老节点仅传 string[] models 的历史行为，避免在未显式上报能力目录时误拒旧节点。
 
+import { assertCapabilityDispatch, reconcileOwnerDefaults, unionThinkingIds } from "./capability-card.mjs";
 import { makeHttpError } from "./errors.mjs";
-import { isThinkingEmbeddedInModel, isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
+import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
+
+const THINKING_KEY_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+
+function normalizeCatalogThinkingValues(raw) {
+  if (!Array.isArray(raw)) return undefined;
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const id = normalizeThinkingLevel(typeof item === "string" ? item : item?.id, { strict: false });
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof item === "object" && item?.label != null
+      ? String(item.label).trim().slice(0, 80)
+      : "";
+    out.push(label ? { id, label } : { id });
+  }
+  return out.length ? out : undefined;
+}
 
 export function normalizeModelCatalog(rawList) {
   if (!Array.isArray(rawList)) return [];
@@ -14,6 +33,9 @@ export function normalizeModelCatalog(rawList) {
     let label = "";
     let options;
     let defaults;
+    let thinkingValues;
+    let thinkingKey = "";
+    let thinkingType = "";
     if (typeof item === "string") {
       id = item.trim();
     } else if (typeof item === "object") {
@@ -27,6 +49,11 @@ export function normalizeModelCatalog(rawList) {
       if (item.defaults && typeof item.defaults === "object" && !Array.isArray(item.defaults)) {
         defaults = item.defaults;
       }
+      thinkingValues = normalizeCatalogThinkingValues(item.thinking_values);
+      const key = String(item.thinking_key || "").trim();
+      if (THINKING_KEY_RE.test(key)) thinkingKey = key;
+      const type = String(item.thinking_type || "").trim();
+      if (type === "boolean" || type === "select") thinkingType = type;
     }
     if (!id) continue;
     if (!isValidModelInput(id)) {
@@ -38,6 +65,9 @@ export function normalizeModelCatalog(rawList) {
     if (label) entry.label = label;
     if (options) entry.options = options;
     if (defaults) entry.defaults = defaults;
+    if (thinkingValues) entry.thinking_values = thinkingValues;
+    if (thinkingKey) entry.thinking_key = thinkingKey;
+    if (thinkingType) entry.thinking_type = thinkingType;
     out.push(entry);
   }
   return out;
@@ -94,37 +124,18 @@ export function resolveAgentAvailableModels(agent) {
   return [...new Set([...catalogIds, ...rawIds])];
 }
 
-// 统一归并 models（string[] 或结构化对象数组）、model_catalog 与 capabilities_reported。
+// 云端 Agent 归并 models（string[] 或结构化对象数组）与 model_catalog；设备 Worker 走 capabilityFieldsFromSync。
 export function mergeAgentModelCapabilities(input = {}, existing = null) {
   const hasModels = Array.isArray(input.models);
   const hasCatalog = Array.isArray(input.model_catalog);
   const hasFlag = input.capabilities_reported !== undefined;
   const hasObjectModels = hasModels && input.models.some((m) => m && typeof m === "object");
-  const forceClear = Boolean(input.force_clear_capabilities);
 
   const prevReported = Boolean(existing?.capabilities_reported);
   const prevModels = Array.isArray(existing?.models) ? existing.models : [];
   const prevCatalog = Array.isArray(existing?.model_catalog) ? existing.model_catalog : [];
 
-  const incomingReported = hasFlag
-    ? Boolean(input.capabilities_reported)
-    : (hasCatalog || hasObjectModels ? true : prevReported);
-  const hasNewAuthoritativeCatalog = Boolean(
-    incomingReported &&
-      ((hasCatalog && input.model_catalog.length > 0) || hasObjectModels || (hasFlag && Boolean(input.capabilities_reported) && hasModels && input.models.length > 0))
-  );
-
-  // 单调保护：已有权威目录时，重连首次同步（省略目录或空 models）或单次探测失败发来的非权威载荷不得降级或清空，
-  // 除非上报了新的非空权威目录，或调用方显式传 force_clear_capabilities: true（例如连续探测失败达到阈值）。
-  if (prevReported && (prevCatalog.length > 0 || prevModels.length > 0) && !forceClear && !hasNewAuthoritativeCatalog) {
-    return {
-      capabilities_reported: true,
-      models: prevModels,
-      model_catalog: prevCatalog,
-    };
-  }
-
-  let capabilitiesReported = incomingReported;
+  let capabilitiesReported = prevReported;
   let models = prevModels;
   let modelCatalog = prevCatalog;
 
@@ -137,15 +148,20 @@ export function mergeAgentModelCapabilities(input = {}, existing = null) {
     } else {
       models = catalogIds;
     }
+    capabilitiesReported = hasFlag ? Boolean(input.capabilities_reported) : modelCatalog.length > 0;
   } else if (hasModels) {
     const parsed = normalizeModelCatalog(input.models);
     models = parsed.map((m) => m.id);
-    // 显式降级或原本非权威上报时清空历史结构化目录，防止残留已下线模型的旧元数据
+    capabilitiesReported = hasFlag ? Boolean(input.capabilities_reported) : hasObjectModels;
+    // 仅纯 string[] 且未声明能力目录时保持 modelCatalog 为空，保留老节点放行语义
     modelCatalog = capabilitiesReported ? parsed : [];
-  } else if (hasFlag && capabilitiesReported && !modelCatalog.length && models.length) {
-    modelCatalog = normalizeModelCatalog(models);
-  } else if (hasFlag && !capabilitiesReported && !hasCatalog) {
-    modelCatalog = [];
+  } else if (hasFlag) {
+    capabilitiesReported = Boolean(input.capabilities_reported);
+    if (capabilitiesReported && !modelCatalog.length && models.length) {
+      modelCatalog = normalizeModelCatalog(models);
+    } else if (!capabilitiesReported) {
+      modelCatalog = [];
+    }
   }
 
   return {
@@ -171,27 +187,10 @@ export function resolveEffectiveDispatchConfig(agent, { model = "", thinkingLeve
 
   const requestedThinking = normalizeThinkingLevel(thinkingLevel, { strict: false });
   const agentDefaultThinking = normalizeThinkingLevel(agent?.default_thinking || "", { strict: false });
-
-  const catalogEntry =
-    effective_model && Array.isArray(agent?.model_catalog)
-      ? agent.model_catalog.find((m) => String(m?.id || "").trim() === effective_model) || null
-      : null;
-  const isEmbedded = Boolean(
-    effective_model &&
-      (isThinkingEmbeddedInModel(effective_model, agent?.platform || agent?.worker_key) ||
-        catalogEntry?.options?.thinking_embedded === true)
-  );
-  const isThinkingDisabled = Boolean(catalogEntry?.options?.thinking === false);
-
-  let effective_thinking = "";
-  let thinking_source = "cli_default";
-  if (isEmbedded || isThinkingDisabled) {
-    effective_thinking = "";
-    thinking_source = isEmbedded ? "embedded" : "none";
-  } else {
-    effective_thinking = requestedThinking || agentDefaultThinking || "";
-    thinking_source = requestedThinking ? overrideSource : (agentDefaultThinking ? "agent_default" : "cli_default");
-  }
+  const effective_thinking = requestedThinking || agentDefaultThinking || "";
+  const thinking_source = requestedThinking
+    ? overrideSource
+    : (agentDefaultThinking ? "agent_default" : "cli_default");
 
   return {
     effective_model,
@@ -202,20 +201,33 @@ export function resolveEffectiveDispatchConfig(agent, { model = "", thinkingLeve
 }
 
 // 校验目标 Agent 是否接受最终生效模型（非权威目录仅做输入字符安全校验，不误杀内置别名）。
-export function validateAgentModelDispatch(agent, { model = "", stepLabel = "", modelSource = "" } = {}) {
+export function validateAgentModelDispatch(agent, { model = "", thinkingLevel = "", stepLabel = "", modelSource = "" } = {}) {
   if (!agent) return;
   const fallbackOverride = stepLabel ? "step" : "dispatch";
-  const resolved = resolveEffectiveDispatchConfig(agent, { model, overrideSource: fallbackOverride });
+  const resolved = resolveEffectiveDispatchConfig(agent, {
+    model,
+    thinkingLevel,
+    overrideSource: fallbackOverride,
+  });
   const effectiveModel = resolved.effective_model;
   const effectiveSource = modelSource || resolved.model_source;
-  if (!effectiveModel) return;
-
-  if (!isValidModelInput(effectiveModel)) {
+  if (effectiveModel && !isValidModelInput(effectiveModel)) {
     throw makeHttpError(`非法模型参数: ${effectiveModel.slice(0, 40)}`, 400, "invalid_model");
   }
-  if (!agent.capabilities_reported) return;
+  if (agent.kind === "device-worker") {
+    assertCapabilityDispatch(agent, {
+      model: effectiveModel,
+      thinkingLevel: resolved.effective_thinking,
+      stepLabel,
+    });
+    return;
+  }
+  if (!effectiveModel) return;
 
-  const available = resolveAgentAvailableModels(agent);
+  // 云端 Agent 只要有可用模型目录（model_catalog）即校验，不再依赖 capabilities_reported 开关
+  const available = Array.isArray(agent?.model_catalog)
+    ? [...new Set(agent.model_catalog.map((m) => String(m?.id || "").trim()).filter(Boolean))]
+    : [];
   if (available.length > 0 && !available.includes(effectiveModel)) {
     const sourceLabel = MODEL_SOURCE_LABELS[effectiveSource] || effectiveSource || "指定";
     const previewModels = available.slice(0, 12).join(", ");
@@ -246,7 +258,7 @@ export function validateAgentModelDispatch(agent, { model = "", stepLabel = "", 
   }
 }
 
-export function assertAgentAcceptsDispatch(agent, { model = "", stepLabel = "", modelSource = "" } = {}) {
+export function assertAgentAcceptsDispatch(agent, { model = "", thinkingLevel = "", stepLabel = "", modelSource = "" } = {}) {
   if (!agent) return;
   const constraints = normalizeAgentConstraints(agent.constraints);
   const blocking = constraints.filter((c) => c.severity === "blocking");
@@ -261,5 +273,32 @@ export function assertAgentAcceptsDispatch(agent, { model = "", stepLabel = "", 
     );
   }
 
-  validateAgentModelDispatch(agent, { model, stepLabel, modelSource });
+  validateAgentModelDispatch(agent, { model, thinkingLevel, stepLabel, modelSource });
+}
+
+// 设备同步带来一张非空能力卡时，替换目录并核对机主默认值。没有这张卡就返回 null，调用方保留原值。
+export function capabilityFieldsFromSync(worker, { defaultModel = "", defaultThinking = "", platform = "", key = "" } = {}) {
+  if (!worker) return null;
+  const hasCatalog = Array.isArray(worker.model_catalog) && worker.model_catalog.length > 0;
+  if (worker.capability_card_included !== true && !hasCatalog) return null;
+  const catalog = normalizeModelCatalog(Array.isArray(worker.model_catalog) ? worker.model_catalog : []);
+  const detected = String(worker.detected_model || "").trim();
+  if (!catalog.length && !detected) return null;
+  const reconciled = reconcileOwnerDefaults({
+    defaultModel,
+    defaultThinking,
+    detectedModel: detected,
+    models: catalog,
+    isT3: String(platform || worker.platform || "").toLowerCase() === "t3" || String(key || worker.key || "").toLowerCase() === "t3",
+  });
+  return {
+    models: catalog.map((m) => m.id),
+    model_catalog: catalog,
+    capabilities_reported: true,
+    detected_model: detected,
+    default_model: reconciled.default_model,
+    default_thinking: reconciled.default_thinking,
+    thinking_levels: unionThinkingIds(catalog),
+    cleared_defaults: reconciled.cleared,
+  };
 }
