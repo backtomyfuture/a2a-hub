@@ -14,6 +14,7 @@ import {
   expandWorkerCwdPath,
   findCliSpec,
   getCliConfigPathsForWorker,
+  loadAppEnv,
   loadConfigJson,
   loadWorkersJson,
   probeCliModelCatalog,
@@ -44,6 +45,7 @@ import {
 import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
 import { normalizeThinkingLevel } from "../core/thinking.mjs";
+import { applyT3TrustedWorkspaces, resolveRemoteWorkspaceEdit } from "../core/workspace-edit.mjs";
 import { isT3Worker, loadT3TrustedFolders, resolveWorkspaceDir } from "../core/workspace.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
 import {
@@ -270,6 +272,7 @@ export class DeviceDaemon {
     fsImpl = fs,
     execFileSyncFn = undefined,
     manageLocalRetention = true,
+    allowRemoteWorkspaceEdit = undefined,
     logger = console,
   } = {}) {
     this.configDir = configDir;
@@ -311,6 +314,12 @@ export class DeviceDaemon {
         : (runner === runDetachedCommand ? defaultEnsureT3Project : null);
     this.manageLocalRetention = Boolean(manageLocalRetention);
     this.logger = logger;
+    // 是否接受控制台远程修改本机 T3 可信工作区：AH_REMOTE_WORKSPACE_EDIT 显式开关优先，否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭）。
+    this.remoteWorkspaceEdit = resolveRemoteWorkspaceEdit(
+      { ...loadAppEnv(configDir), ...this.env },
+      allowRemoteWorkspaceEdit === true
+    );
+    this._lastWorkspaceApply = new Map(); // workerKey -> 最近一次远程修改结果（只含 name 与原因码）
 
     this.sessionStore = new SessionStore(configDir);
     this.workers = [];
@@ -554,6 +563,9 @@ export class DeviceDaemon {
           fsImpl: this.fsImpl,
           ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
           ...(t3TrustedResult && isT3Worker(w) ? { trustedFoldersResult: t3TrustedResult } : {}),
+          ...(isT3Worker(w)
+            ? { workspaceEdit: { remote_edit: this.remoteWorkspaceEdit, applied: this._lastWorkspaceApply.get(w.key) } }
+            : {}),
         };
         if (isNonEmptyCapabilityCard(card)) {
           return enrichWorkerSyncEntry(w, {
@@ -572,6 +584,44 @@ export class DeviceDaemon {
         }
         return enrichWorkerSyncEntry(w, { ...wsOpts, commandError });
       });
+  }
+
+  // 处理控制台下发的可信工作区名单：先查本机开关，再由 applyT3TrustedWorkspaces 校验并原子落盘，结果随下一次同步回传。
+  async _applyWorkspaceRequests(requests) {
+    for (const req of requests) {
+      const worker = this.workers.find((w) => w && w.key === req?.worker_key && w.enabled !== false);
+      let res;
+      if (!worker) res = { ok: false, code: "worker_not_found", added: [], removed: [], errors: [] };
+      else if (!this.remoteWorkspaceEdit) res = { ok: false, code: "remote_edit_disabled", added: [], removed: [], errors: [] };
+      else {
+        res = applyT3TrustedWorkspaces(worker, req.workspaces, {
+          homeDir: this.homeDir,
+          env: this.env,
+          platform: this.platform,
+          fsImpl: this.fsImpl,
+          ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
+        });
+      }
+      const operator = String(req?.operator || "owner");
+      this._lastWorkspaceApply.set(req.worker_key, {
+        request_id: String(req?.request_id || ""),
+        at: Date.now(),
+        ok: res.ok,
+        code: res.ok ? "" : res.code,
+        operator,
+        added: res.added,
+        removed: res.removed,
+        errors: res.errors,
+      });
+      const names = `+[${res.added.join(", ")}] -[${res.removed.join(", ")}]`;
+      if (res.ok) {
+        this.logger.info?.(`[device-daemon] 控制台(${operator})修改了 ${req.worker_key} 的可信工作区 ${res.changed ? names : "（无变化）"} request=${req?.request_id}`);
+      } else {
+        const detail = res.errors.map((e) => `${e.name || "-"}:${e.code}`).join(", ");
+        this.logger.warn?.(`[device-daemon] 控制台(${operator})修改 ${req.worker_key} 的可信工作区被拒绝: ${res.code}${detail ? ` (${detail})` : ""}${res.detail ? ` ${res.detail}` : ""}`);
+      }
+    }
+    await this.syncNow();
   }
 
   async syncNow({ onlyIfChanged = false } = {}) {
@@ -1249,6 +1299,9 @@ export class DeviceDaemon {
       }).catch((err) => {
         this.logger.warn?.(`[device-daemon] 远端刷新能力失败: ${err?.message || err}`);
       });
+    }
+    if (Array.isArray(pollRes?.workspace_apply) && pollRes.workspace_apply.length) {
+      await this._applyWorkspaceRequests(pollRes.workspace_apply);
     }
     if (pollRes?.paused) return 0;
     return this.drainPendingTasks(pollRes?.tasks || []);

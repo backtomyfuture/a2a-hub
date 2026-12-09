@@ -379,7 +379,7 @@ export function isT3TrustedFoldersPresent({
   return true;
 }
 
-function parseTrustedFolderPath(rawPath, { homeDir, platform, pApi }) {
+export function parseTrustedFolderPath(rawPath, { homeDir, platform, pApi }) {
   if (typeof rawPath !== "string" || rawPath.length === 0) {
     return { ok: false, code: "missing_path", message: "缺少有效路径 path" };
   }
@@ -429,7 +429,7 @@ function parseTrustedFolderPath(rawPath, { homeDir, platform, pApi }) {
   return { ok: true, configuredPath: pApi.resolve(expanded) };
 }
 
-function verifyTrustedFolderDir(configuredPath, { fsImpl, pApi }) {
+export function verifyTrustedFolderDir(configuredPath, { fsImpl, pApi }) {
   const ls = safeLstat(configuredPath, fsImpl);
   if (!ls.ok) {
     const code = ls.err?.code;
