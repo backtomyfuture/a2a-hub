@@ -804,7 +804,7 @@ test("workspace: DeviceDaemon 同步、cwd/{cwd} 注入、T3 project add、会�
         promptFile: "/tmp/p.txt",
         homeDir,
       });
-      assert.ok(plainCmd.includes(".t3/scratch"));
+      assert.ok(/\.t3[\\/]scratch/.test(plainCmd));
     } finally {
       await rt.stop();
     }
