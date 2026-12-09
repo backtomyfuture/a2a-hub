@@ -315,8 +315,8 @@ function safeRealpath(targetPath, fsImpl, pApi) {
 
 export function listWorkspacesForWorker(worker, opts = {}) {
   const platform = opts.platform || process.platform;
-  const isWin = platform === "win32";
-  const pApi = isWin ? path.win32 : path.posix;
+  // 目录读写走真实文件系统，路径格式必须跟随本机；platform 只影响默认文稿目录解析。
+  const pApi = path;
   const fsImpl = opts.fsImpl || fs;
 
   const rootDir = resolveWorkerWorkspaceRoot(worker, { ...opts, platform, fsImpl });
@@ -367,8 +367,7 @@ export function resolveWorkspaceDir(worker, workspaceName, opts = {}) {
   if (!name) return "";
 
   const platform = opts.platform || process.platform;
-  const isWin = platform === "win32";
-  const pApi = isWin ? path.win32 : path.posix;
+  const pApi = path;
   const fsImpl = opts.fsImpl || fs;
 
   const rootDir = resolveWorkerWorkspaceRoot(worker, { ...opts, platform, fsImpl });
