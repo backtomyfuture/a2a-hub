@@ -1,9 +1,312 @@
-// MCP JSON-RPC 2.0 协议分发（initialize / ping / tools/list / tools/call）。
+// MCP JSON-RPC 2.0 协议分发（initialize / ping / tools/list / tools/call / resources/list / resources/read）。
 
-import { DAEMON_VERSION } from "../config.mjs";
-import { MCP_PROTOCOL_VERSION, getMcpToolsForRole } from "./tools.mjs";
+import { actorCanAccessFile } from "../access.mjs";
+import { controlKeysIn, DAEMON_VERSION } from "../config.mjs";
+import { suggestAgentsForPlaybook } from "../playbooks.mjs";
+import { extractHubFileId } from "../../store/files.mjs";
+import { MCP_PROTOCOL_VERSION, assertMcpToolAccess, findMcpToolEntry, getMcpToolsForRole } from "./tools.mjs";
 import { executeMcpTool } from "./handlers.mjs";
+import { validateJsonSchema } from "./json-schema.mjs";
 import { presentMcpToolResult } from "./output-guard.mjs";
+import { makeToolError } from "./util.mjs";
+
+// 兼容历史/测试别名字段，不放入 tools/list schema，但允许入参透传到 handler 校验或忽略。
+const COMPAT_ALIASES = {
+  a2a_register: new Set(["skills", "tools"]),
+  a2a_dispatch_task: new Set(["instruction", "prompt", "params"]),
+  a2a_check_updates: new Set(["since_seq", "leader_id"]),
+  a2a_submit_receipt: new Set(["flowAction"]),
+  a2a_reply_task: new Set(["add_rounds", "add_subtasks"]),
+  a2a_create_schedule: new Set([
+    "goal_text",
+    "mode",
+    "playbook_id",
+    "step_agents",
+    "command",
+    "cwd",
+    "env",
+    "approval_policy",
+    "args",
+    "shell",
+    "executable",
+    "script",
+  ]),
+};
+
+function levenshtein(a, b) {
+  const m = a.length;
+  const n = b.length;
+  const dp = Array.from({ length: m + 1 }, (_, i) => i);
+  for (let j = 1; j <= n; j++) {
+    let prev = dp[0];
+    dp[0] = j;
+    for (let i = 1; i <= m; i++) {
+      const tmp = dp[i];
+      dp[i] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[i], dp[i - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[m];
+}
+
+function findClosestKey(unknownKey, validKeys) {
+  if (!validKeys.length) return "";
+  const snake = unknownKey.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  if (validKeys.includes(snake)) return snake;
+  const lower = unknownKey.toLowerCase();
+  let best = "";
+  let bestDist = Infinity;
+  for (const k of validKeys) {
+    const d = Math.min(levenshtein(lower, k.toLowerCase()), levenshtein(snake, k.toLowerCase()));
+    if (d < bestDist) {
+      bestDist = d;
+      best = k;
+    }
+  }
+  const threshold = Math.max(2, Math.min(4, Math.ceil(unknownKey.length / 2)));
+  return bestDist <= threshold ? best : "";
+}
+
+function validateToolArguments(toolName, entry, rawArgs) {
+  if (rawArgs !== undefined && rawArgs !== null && (typeof rawArgs !== "object" || Array.isArray(rawArgs))) {
+    throw makeToolError("arguments 必须是 JSON 对象", "invalid_arguments", 400);
+  }
+  const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+  const schema = entry?.tool?.inputSchema;
+  if (!schema || typeof schema !== "object") return args;
+
+  const props = schema.properties || {};
+  const validKeys = Object.keys(props);
+  const compat = COMPAT_ALIASES[toolName];
+
+  if (schema.additionalProperties === false) {
+    for (const key of Object.getOwnPropertyNames(args)) {
+      if (!Object.prototype.hasOwnProperty.call(props, key) && !compat?.has(key)) {
+        const hint = findClosestKey(key, validKeys);
+        const hintText = hint ? `，你是不是想传 "${hint}"？` : "";
+        throw makeToolError(`未知参数 "${key}"${hintText} (工具 ${toolName})`, "invalid_arguments", 400);
+      }
+    }
+  }
+
+  // 剥离兼容别名与由业务 handler 返回更精确域错误码的字段，再执行结构与类型校验。
+  const checkArgs = { ...args };
+  if (compat) {
+    for (const k of compat) delete checkArgs[k];
+  }
+  if (toolName === "a2a_inspect" && typeof checkArgs.view === "string" && !props.view?.enum?.includes(checkArgs.view)) {
+    delete checkArgs.view;
+  }
+  if (toolName === "a2a_submit_receipt" && typeof checkArgs.flow_action === "string" && !props.flow_action?.enum?.includes(checkArgs.flow_action)) {
+    delete checkArgs.flow_action;
+  }
+  if (toolName === "a2a_create_schedule") {
+    if (checkArgs.timeout_sec !== undefined && typeof checkArgs.timeout_sec !== "number") {
+      delete checkArgs.timeout_sec;
+    }
+    if (Array.isArray(checkArgs.steps)) {
+      checkArgs.steps = checkArgs.steps.map((st) => {
+        if (!st || typeof st !== "object" || Array.isArray(st)) return st;
+        const copy = { ...st };
+        for (const ck of controlKeysIn(copy)) delete copy[ck];
+        if (copy.gate !== undefined && typeof copy.gate !== "boolean") delete copy.gate;
+        return copy;
+      });
+    }
+  }
+
+  const errors = validateJsonSchema(schema, checkArgs);
+  if (errors.length) {
+    throw makeToolError(`参数校验失败: ${errors[0]}`, "invalid_arguments", 400);
+  }
+  return args;
+}
+
+function isTextResourceBuffer(buffer, mime) {
+  const baseMime = String(mime || "").split(";")[0].trim().toLowerCase();
+  const textLikeMime =
+    baseMime.startsWith("text/") ||
+    [
+      "application/json",
+      "application/xml",
+      "application/yaml",
+      "application/javascript",
+      "application/typescript",
+      "application/x-sh",
+    ].includes(baseMime);
+  const isValidUtf8 = !buffer.includes(0) && Buffer.from(buffer.toString("utf8"), "utf8").equals(buffer);
+  return textLikeMime || isValidUtf8;
+}
+
+function handleResourcesList(msg, ctx) {
+  if (ctx.actorKind !== "agent" && ctx.actorKind !== "controller") {
+    return {
+      jsonrpc: "2.0",
+      id: msg.id ?? null,
+      error: { code: -32003, message: "MCP 仅支持 OAuth 绑定的 Agent 或控制端调用", data: { status: 403, error: "forbidden" } },
+    };
+  }
+  const isLeaderOrCtl = ctx.actorKind === "controller" || ctx.role === "leader";
+  const resources = isLeaderOrCtl
+    ? [
+        {
+          uri: "hub://agents",
+          name: "可用 Agent 节点目录",
+          description: "当前 a2a-hub 全网 Agent 能力、在线状态与可用工作区",
+          mimeType: "application/json",
+        },
+        {
+          uri: "hub://playbooks",
+          name: "协作场景模板",
+          description: "内置多步协作 Playbooks 与推荐 Agent",
+          mimeType: "application/json",
+        },
+      ]
+    : [];
+  return {
+    jsonrpc: "2.0",
+    id: msg.id ?? null,
+    result: { resources },
+  };
+}
+
+function handleResourcesRead(msg, ctx) {
+  if (ctx.actorKind !== "agent" && ctx.actorKind !== "controller") {
+    return {
+      jsonrpc: "2.0",
+      id: msg.id ?? null,
+      error: { code: -32003, message: "MCP 仅支持 OAuth 绑定的 Agent 或控制端调用", data: { status: 403, error: "forbidden" } },
+    };
+  }
+  const uri = String(msg.params?.uri || "").trim();
+  if (!uri) {
+    return {
+      jsonrpc: "2.0",
+      id: msg.id ?? null,
+      error: { code: -32602, message: "缺少资源 URI params.uri" },
+    };
+  }
+  const isLeaderOrCtl = ctx.actorKind === "controller" || ctx.role === "leader";
+
+  if (uri === "hub://agents") {
+    if (!isLeaderOrCtl) {
+      return {
+        jsonrpc: "2.0",
+        id: msg.id ?? null,
+        error: { code: -32003, message: "仅总管 Agent (Leader) 或控制端可读取 hub://agents", data: { status: 403, error: "leader_required" } },
+      };
+    }
+    const agents = typeof ctx.formatAgentsPublicList === "function"
+      ? ctx.formatAgentsPublicList(ctx.rawActor)
+      : ctx.store.listAgents();
+    return {
+      jsonrpc: "2.0",
+      id: msg.id ?? null,
+      result: {
+        contents: [
+          {
+            uri: "hub://agents",
+            mimeType: "application/json",
+            text: JSON.stringify({ ok: true, count: agents.length, agents }),
+          },
+        ],
+      },
+    };
+  }
+
+  if (uri === "hub://playbooks") {
+    if (!isLeaderOrCtl) {
+      return {
+        jsonrpc: "2.0",
+        id: msg.id ?? null,
+        error: { code: -32003, message: "仅总管 Agent (Leader) 或控制端可读取 hub://playbooks", data: { status: 403, error: "leader_required" } },
+      };
+    }
+    const allAgents = typeof ctx.formatAgentsPublicList === "function"
+      ? ctx.formatAgentsPublicList(ctx.rawActor)
+      : ctx.store.listAgents();
+    const playbooks = ctx.store.listPlaybooks().map((p) => ({
+      ...p,
+      suggested_agents: suggestAgentsForPlaybook(p, allAgents),
+    }));
+    return {
+      jsonrpc: "2.0",
+      id: msg.id ?? null,
+      result: {
+        contents: [
+          {
+            uri: "hub://playbooks",
+            mimeType: "application/json",
+            text: JSON.stringify({ ok: true, count: playbooks.length, playbooks }),
+          },
+        ],
+      },
+    };
+  }
+
+  const fileId = extractHubFileId(uri);
+  if (fileId) {
+    if (!ctx.fileStore || !ctx.store) {
+      return {
+        jsonrpc: "2.0",
+        id: msg.id ?? null,
+        error: { code: -32603, message: "FileStore 未就绪" },
+      };
+    }
+    const meta = ctx.store.getFileMeta(fileId);
+    if (!meta) {
+      return {
+        jsonrpc: "2.0",
+        id: msg.id ?? null,
+        error: { code: -32002, message: "文件不存在或已过期", data: { status: 404, error: "not_found" } },
+      };
+    }
+    if (!actorCanAccessFile(ctx.rawActor, meta, ctx.store)) {
+      return {
+        jsonrpc: "2.0",
+        id: msg.id ?? null,
+        error: { code: -32003, message: "无权读取该文件", data: { status: 403, error: "forbidden" } },
+      };
+    }
+    if (Number(meta.size || 0) > 2097152) {
+      return {
+        jsonrpc: "2.0",
+        id: msg.id ?? null,
+        error: { code: -32002, message: "文件大小超过直接读取上限 (2MB)，请通过 /api/v1/files 下载", data: { status: 413, error: "file_too_large" } },
+      };
+    }
+    const read = ctx.fileStore.readBuffer(fileId);
+    if (!read) {
+      return {
+        jsonrpc: "2.0",
+        id: msg.id ?? null,
+        error: { code: -32002, message: "文件不存在或已过期", data: { status: 404, error: "not_found" } },
+      };
+    }
+    if (read.buffer.byteLength > 2097152) {
+      return {
+        jsonrpc: "2.0",
+        id: msg.id ?? null,
+        error: { code: -32002, message: "文件大小超过直接读取上限 (2MB)，请通过 /api/v1/files 下载", data: { status: 413, error: "file_too_large" } },
+      };
+    }
+    const mimeType = read.meta.mime || "application/octet-stream";
+    const item = isTextResourceBuffer(read.buffer, mimeType)
+      ? { uri, mimeType, text: read.buffer.toString("utf8") }
+      : { uri, mimeType, blob: read.buffer.toString("base64") };
+    return {
+      jsonrpc: "2.0",
+      id: msg.id ?? null,
+      result: { contents: [item] },
+    };
+  }
+
+  return {
+    jsonrpc: "2.0",
+    id: msg.id ?? null,
+    error: { code: -32002, message: `未知资源 URI: ${uri}`, data: { status: 404, error: "resource_not_found" } },
+  };
+}
 
 async function handleSingleRpc(msg, ctx) {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
@@ -47,6 +350,7 @@ async function handleSingleRpc(msg, ctx) {
         protocolVersion,
         capabilities: {
           tools: { listChanged: false },
+          resources: { subscribe: false, listChanged: false },
         },
         serverInfo: {
           name: "a2a-hub",
@@ -78,6 +382,14 @@ async function handleSingleRpc(msg, ctx) {
     };
   }
 
+  if (method === "resources/list") {
+    return handleResourcesList(msg, ctx);
+  }
+
+  if (method === "resources/read") {
+    return handleResourcesRead(msg, ctx);
+  }
+
   if (method === "tools/call") {
     const toolName = String(msg.params?.name || "").trim();
     if (!toolName) {
@@ -88,8 +400,21 @@ async function handleSingleRpc(msg, ctx) {
       };
     }
     try {
+      const hasCustomExec = typeof ctx.executeMcpTool === "function";
+      if (!hasCustomExec) {
+        assertMcpToolAccess(toolName, ctx, makeToolError);
+      }
+      const entry = findMcpToolEntry(toolName);
+      if (!entry && !hasCustomExec) {
+        const notFoundErr = new Error(`未知 MCP 工具: ${toolName}`);
+        notFoundErr.rpcCode = -32602;
+        throw notFoundErr;
+      }
+      const validatedArgs = entry
+        ? validateToolArguments(toolName, entry, msg.params?.arguments)
+        : (msg.params?.arguments || {});
       // ctx.executeMcpTool 是测试注入点，生产路径走默认的 executeMcpTool。
-      const result = await (ctx.executeMcpTool || executeMcpTool)(toolName, msg.params?.arguments || {}, ctx);
+      const result = await (ctx.executeMcpTool || executeMcpTool)(toolName, validatedArgs, ctx);
       const presented = presentMcpToolResult(toolName, result, { logger: ctx.logger });
       return {
         jsonrpc: "2.0",
@@ -98,7 +423,7 @@ async function handleSingleRpc(msg, ctx) {
           content: [
             {
               type: "text",
-              text: JSON.stringify(presented.structuredContent, null, 2),
+              text: JSON.stringify(presented.structuredContent),
             },
           ],
           structuredContent: presented.structuredContent,
@@ -119,6 +444,8 @@ async function handleSingleRpc(msg, ctx) {
         message: err?.message || String(err),
         ...(Array.isArray(err?.available_models) ? { available_models: err.available_models } : {}),
         ...(err?.requested_model ? { requested_model: err.requested_model } : {}),
+        ...(Array.isArray(err?.available_thinking) ? { available_thinking: err.available_thinking } : {}),
+        ...(err?.requested_thinking ? { requested_thinking: err.requested_thinking } : {}),
         ...(Array.isArray(err?.available_workspaces) ? { available_workspaces: err.available_workspaces } : {}),
         ...(err?.requested_workspace ? { requested_workspace: err.requested_workspace } : {}),
         ...(Array.isArray(err?.constraints) ? { constraints: err.constraints } : {}),
@@ -131,7 +458,7 @@ async function handleSingleRpc(msg, ctx) {
           content: [
             {
               type: "text",
-              text: JSON.stringify(errPayload, null, 2),
+              text: JSON.stringify(errPayload),
             },
           ],
           structuredContent: errPayload,

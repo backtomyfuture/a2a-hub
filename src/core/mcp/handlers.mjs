@@ -9,7 +9,7 @@ import { TERMINAL_STATES } from "../task-service.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../thinking.mjs";
 import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "../access.mjs";
 import { extractHubFileId, guessMimeByFilename, MCP_INLINE_MAX_BYTES, inlineUploadTooLargeMessage } from "../../store/files.mjs";
-import { assertMcpToolAccess } from "./tools.mjs";
+import { MAX_MCP_WAIT_SEC, assertMcpToolAccess } from "./tools.mjs";
 import {
   annotateThreadView,
   readerActorId,
@@ -211,6 +211,82 @@ function inspectOverview(ctx) {
   };
 }
 
+function deduplicateTaskMessages(task) {
+  if (!task || !Array.isArray(task.messages) || !task.messages.length) return task;
+  const recText = String(task.receipt?.text || "");
+  const recSummary = String(task.receipt?.summary || "");
+  const inputText = String(task.input_text || "");
+  const messages = task.messages.map((m) => {
+    if (!m || typeof m !== "object") return m;
+    if (m.kind === "receipt" && task.receipt) {
+      const bodyStr = typeof m.body === "string" ? m.body : "";
+      const dataText = typeof m.data?.text === "string" ? m.data.text : "";
+      const dupBody = Boolean(
+        bodyStr &&
+          (bodyStr === recText ||
+            (recText && bodyStr.length > 500) ||
+            (recSummary && bodyStr === recSummary && bodyStr.length > 240))
+      );
+      const dupData = Boolean(dataText && (dataText === recText || (recText && dataText.length > 500)));
+      if (dupBody || dupData) {
+        const shortSummary = recSummary ? recSummary.slice(0, 240) : "";
+        const nextData = {
+          ...(shortSummary ? { summary: shortSummary } : {}),
+          deduplicated: true,
+          ref: "task.receipt",
+        };
+        return {
+          ...m,
+          body: dupBody ? shortSummary : bodyStr,
+          data: nextData,
+        };
+      }
+    }
+    if (m.kind === "dispatch" && inputText) {
+      const bodyStr = typeof m.body === "string" ? m.body : "";
+      if (bodyStr && (bodyStr === inputText || bodyStr.length > 500)) {
+        const nextData = m.data && typeof m.data === "object"
+          ? {
+              ...(m.data.title !== undefined ? { title: m.data.title } : {}),
+              ...(m.data.model !== undefined ? { model: m.data.model } : {}),
+              ...(m.data.thinking_level !== undefined ? { thinking_level: m.data.thinking_level } : {}),
+              ...(m.data.workspace !== undefined ? { workspace: m.data.workspace } : {}),
+              ...(m.data.to_agent_id !== undefined ? { to_agent_id: m.data.to_agent_id } : {}),
+            }
+          : {};
+        nextData.deduplicated = true;
+        nextData.ref = "task.input_text";
+        return {
+          ...m,
+          body: bodyStr.length > 240 ? "" : bodyStr,
+          data: nextData,
+        };
+      }
+    }
+    return m;
+  });
+  return { ...task, messages };
+}
+
+function compactThreadTaskSummary(task) {
+  return {
+    id: task.id,
+    context_id: task.context_id,
+    parent_task_id: task.parent_task_id ?? null,
+    from_node: task.from_node || "",
+    mine: Boolean(task.mine),
+    to_agent_id: task.to_agent_id || "",
+    title: task.title || "",
+    state: task.state,
+    receipt_quality: task.receipt_quality ?? null,
+    deliverables: Array.isArray(task.deliverables) ? task.deliverables : [],
+    summary: String(task.receipt?.summary || task.receipt?.text || "").slice(0, 240),
+    created_at: task.created_at,
+    updated_at: task.updated_at,
+    completed_at: task.completed_at ?? null,
+  };
+}
+
 function inspectTaskView(ctx, args) {
   const taskId = String(args.task_id || "").trim();
   if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
@@ -220,16 +296,17 @@ function inspectTaskView(ctx, args) {
     throw makeToolError("无权查看该任务", "forbidden", 403);
   }
   const actorId = readerActorId(ctx);
-  const tagged = tagTaskMine(detail, actorId);
+  const taggedRaw = tagTaskMine(detail, actorId);
+  const tagged = deduplicateTaskMessages(taggedRaw);
   const run = detail.run_id
     ? ctx.store.getWorkflowRun(detail.run_id)
     : (typeof ctx.store.getLatestWorkflowRunByContext === "function"
       ? ctx.store.getLatestWorkflowRunByContext(detail.context_id)
       : null);
-  const messages = Array.isArray(tagged.messages) ? tagged.messages : [];
-  const approvals = messages.filter((msg) => INSPECT_APPROVAL_KINDS.has(msg.kind));
+  const rawMessages = Array.isArray(taggedRaw.messages) ? taggedRaw.messages : [];
+  const approvals = rawMessages.filter((msg) => INSPECT_APPROVAL_KINDS.has(msg.kind));
   const subtasks = listReadableTasks(ctx, { parent_task_id: taskId, limit: 200 })
-    .map((task) => tagTaskMine(task, actorId));
+    .map((task) => deduplicateTaskMessages(tagTaskMine(task, actorId)));
   return withFromNodeName({
     ok: true,
     view: "task",
@@ -251,12 +328,15 @@ function inspectContextView(ctx, args) {
   const thread = readThreadForActor(ctx, args.context_id);
   if (!thread) throw makeToolError("Thread 不存在", "not_found", 404);
   const annotated = annotateThreadView(thread, readerActorId(ctx), { includeMessages: true, actor: ctx.rawActor });
+  const timeline = buildContextTimeline(annotated);
+  const detailedTasks = (annotated.tasks || []).map(deduplicateTaskMessages);
+  const summaryTasks = detailedTasks.map(compactThreadTaskSummary);
   return {
     ok: true,
     view: "context",
-    thread: annotated,
-    tasks: annotated.tasks || [],
-    timeline: buildContextTimeline(annotated),
+    thread: { ...annotated, tasks: summaryTasks },
+    tasks: detailedTasks,
+    timeline,
   };
 }
 
@@ -415,65 +495,90 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     touchActorSeen(store, ctx, fromNode);
 
     const hasCoordinator = isCoordinatorRequested(args.coordinator);
-
+    const idempotencyKey = String(args.idempotency_key || "").trim();
     const relayFromTaskId = String(args.relay_from_task_id || "").trim();
+
+    let dispatched;
     if (relayFromTaskId) {
       if (hasCoordinator) {
         throw makeToolError("负责人异步协作不可与 relay_from_task_id 同时使用", "coordinator_incompatible_with_relay", 400);
       }
       if (!ctx.workflowService) throw makeToolError("WorkflowService 未就绪", "no_workflow_service", 500);
-      const resRelay = ctx.workflowService.relayFromTask(relayFromTaskId, {
-        fromNode,
-        to: args.to,
-        title: args.title || "",
-        instruction: args.input_text ?? args.instruction ?? "",
-        summarizeBy: args.summarize_by || "",
-        summarizePrompt: args.summarize_prompt || "",
-        attachments: Array.isArray(args.attachments) ? args.attachments : [],
-        actor: ctx.rawActor,
-        priority: args.priority,
-        model: args.model || "",
-        thinkingLevel: args.thinking_level ?? "",
-        workspace: args.workspace ?? "",
-        ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
-        ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
-      });
-      return withFromNodeName({ ok: true, from_node: fromNode, ...resRelay }, store);
-    }
-
-    const rawTo = Array.isArray(args.to) ? args.to : args.to ? [args.to] : [];
-    const uniqTo = [...new Set(rawTo.map((x) => String(x || "").trim()).filter(Boolean))];
-    const summarizeBy = String(args.summarize_by || "").trim();
-
-    if (summarizeBy && hasCoordinator) {
-      throw makeToolError("负责人异步协作不可与 summarize_by 同时使用", "coordinator_incompatible_with_summarize", 400);
-    }
-    if (summarizeBy && uniqTo.length < 2) {
-      throw makeToolError("使用 summarize_by 自动汇总至少需要 2 位执行 Agent", "summarize_requires_multiple_targets", 400);
-    }
-
-    const dispatched = ctx.workflowService && summarizeBy && uniqTo.length >= 2
-      ? ctx.workflowService.startParallelSummarize({
+      const idemScope = `dispatch_mcp:${fromNode}`;
+      const cachedRelay = idempotencyKey && typeof store.getIdempotency === "function"
+        ? store.getIdempotency(idemScope, idempotencyKey)
+        : null;
+      if (cachedRelay) {
+        dispatched = { ...cachedRelay, idempotent: true };
+      } else {
+        dispatched = ctx.workflowService.relayFromTask(relayFromTaskId, {
           fromNode,
-          to: uniqTo,
-          summarizeBy,
+          to: args.to,
+          title: args.title || "",
+          instruction: args.input_text ?? args.instruction ?? "",
+          summarizeBy: args.summarize_by || "",
           summarizePrompt: args.summarize_prompt || "",
           summarizeModel: args.summarize_model || "",
           summarizeThinkingLevel: args.summarize_thinking_level ?? "",
-          title: args.title || "",
-          inputText: args.input_text ?? args.prompt ?? "",
-          params: args.params || {},
           attachments: Array.isArray(args.attachments) ? args.attachments : [],
           actor: ctx.rawActor,
-          contextId: args.context_id || "",
           priority: args.priority,
           model: args.model || "",
           thinkingLevel: args.thinking_level ?? "",
           workspace: args.workspace ?? "",
           ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
           ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
-        })
-      : taskService.dispatchTasks({
+        });
+        if (idempotencyKey && typeof store.saveIdempotency === "function") {
+          store.saveIdempotency(idemScope, idempotencyKey, dispatched);
+        }
+      }
+    } else {
+      const rawTo = Array.isArray(args.to) ? args.to : args.to ? [args.to] : [];
+      const uniqTo = [...new Set(rawTo.map((x) => String(x || "").trim()).filter(Boolean))];
+      const summarizeBy = String(args.summarize_by || "").trim();
+
+      if (summarizeBy && hasCoordinator) {
+        throw makeToolError("负责人异步协作不可与 summarize_by 同时使用", "coordinator_incompatible_with_summarize", 400);
+      }
+      if (summarizeBy && uniqTo.length < 2) {
+        throw makeToolError("使用 summarize_by 自动汇总至少需要 2 位执行 Agent", "summarize_requires_multiple_targets", 400);
+      }
+
+      if (ctx.workflowService && summarizeBy && uniqTo.length >= 2) {
+        const idemScope = `dispatch_mcp:${fromNode}`;
+        const cachedWf = idempotencyKey && typeof store.getIdempotency === "function"
+          ? store.getIdempotency(idemScope, idempotencyKey)
+          : null;
+        if (cachedWf) {
+          dispatched = { ...cachedWf, idempotent: true };
+        } else {
+          dispatched = ctx.workflowService.startParallelSummarize({
+            fromNode,
+            to: uniqTo,
+            summarizeBy,
+            summarizePrompt: args.summarize_prompt || "",
+            summarizeModel: args.summarize_model || "",
+            summarizeThinkingLevel: args.summarize_thinking_level ?? "",
+            title: args.title || "",
+            inputText: args.input_text ?? args.prompt ?? "",
+            params: args.params || {},
+            attachments: Array.isArray(args.attachments) ? args.attachments : [],
+            actor: ctx.rawActor,
+            contextId: args.context_id || "",
+            priority: args.priority,
+            model: args.model || "",
+            thinkingLevel: args.thinking_level ?? "",
+            workspace: args.workspace ?? "",
+            ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
+            ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
+          });
+          if (idempotencyKey && typeof store.saveIdempotency === "function") {
+            store.saveIdempotency(idemScope, idempotencyKey, dispatched);
+          }
+        }
+      } else {
+        dispatched = taskService.dispatchTasks({
           fromNode,
           to: args.to,
           title: args.title || "",
@@ -482,6 +587,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           parentTaskId: args.parent_task_id || null,
           coordinator: args.coordinator ?? null,
           summarizeBy,
+          idempotencyKey,
           priority: args.priority,
           model: args.model || "",
           thinkingLevel: args.thinking_level ?? "",
@@ -492,42 +598,105 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
           ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
         });
+      }
+    }
 
     const warnings = buildDispatchWarnings({ tasks: dispatched.tasks, store, broker });
 
-    const waitSec = clampWaitSec(args.wait_sec);
+    const maxWait = Number(ctx.maxWaitSec) > 0 ? Number(ctx.maxWaitSec) : MAX_MCP_WAIT_SEC;
+    const waitSec = clampWaitSec(args.wait_sec, maxWait);
     if (waitSec > 0 && broker) {
       const deadline = Date.now() + waitSec * 1000;
-      const taskIds = dispatched.tasks.map((t) => t.id);
+      const taskIds = (dispatched.tasks || []).map((t) => t.id);
       const wfId = dispatched.workflow_run?.id || "";
-      while (Date.now() < deadline) {
+      const hasProgress = typeof ctx.onProgress === "function";
+      let lastWaitSeq = broker.currentSeq();
+      const deadlineAc = new AbortController();
+      const onExtAbort = () => deadlineAc.abort();
+      if (signal) {
+        if (signal.aborted) deadlineAc.abort();
+        else signal.addEventListener("abort", onExtAbort, { once: true });
+      }
+      const deadlineTimer = setTimeout(() => deadlineAc.abort(), waitSec * 1000);
+      if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
+
+      const computeProgress = () => {
         if (wfId) {
           const wf = store.getWorkflowRun(wfId);
-          if (wf && ["completed", "waiting_confirm", "paused_error", "canceled"].includes(wf.status)) break;
-        } else {
-          const latest = taskIds.map((id) => store.getTask(id)).filter(Boolean);
-          const allSettledOrBlocked = latest.every(
-            (t) => TERMINAL_STATES.has(t.state) || t.state === "input-required" || t.state === "auth-required"
-          );
-          if (allSettledOrBlocked) break;
+          const total = Array.isArray(wf?.steps) && wf.steps.length ? wf.steps.length : 1;
+          const done = Array.isArray(wf?.step_states)
+            ? wf.step_states.filter((s) => s?.status === "completed").length
+            : 0;
+          const curIdx = Number(wf?.current_step_index ?? 0);
+          const curName = wf?.steps?.[curIdx]?.name || "";
+          const settled = Boolean(wf && ["completed", "waiting_confirm", "paused_error", "canceled"].includes(wf.status));
+          return {
+            settled,
+            progress: settled && wf?.status === "completed" ? total : done,
+            total,
+            message: wf
+              ? `协作流程 ${done}/${total} 步（${curName || wf.status}）`
+              : "等待协作流程执行...",
+          };
         }
-        const remainSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
-        const waitRes = await broker.waitForChange({
-          scope: "agent",
-          sinceSeq: broker.currentSeq(),
-          timeoutSec: remainSec,
-          agentId: fromNode,
-          signal,
-        });
-        if (waitRes.aborted || waitRes.timeout) break;
+        const latest = taskIds.map((id) => store.getTask(id)).filter(Boolean);
+        const total = latest.length || 1;
+        const doneCount = latest.filter(
+          (t) => TERMINAL_STATES.has(t.state) || t.state === "input-required" || t.state === "auth-required"
+        ).length;
+        const workingCount = latest.filter((t) => t.state === "working").length;
+        return {
+          settled: latest.length > 0 && doneCount === latest.length,
+          progress: doneCount,
+          total,
+          message: `已完成 ${doneCount}/${total}，执行中 ${workingCount}`,
+        };
+      };
+
+      try {
+        let stateInfo = computeProgress();
+        if (hasProgress) {
+          ctx.onProgress({ progress: stateInfo.progress, total: stateInfo.total, message: stateInfo.message });
+        }
+        while (!stateInfo.settled && Date.now() < deadline && !signal?.aborted) {
+          const remainSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
+          const sliceSec = hasProgress ? Math.min(remainSec, 5) : remainSec;
+          const waitRes = await broker.waitForChange({
+            scope: "agent",
+            sinceSeq: lastWaitSeq,
+            timeoutSec: sliceSec,
+            agentId: fromNode,
+            signal: deadlineAc.signal,
+          });
+          lastWaitSeq = Math.max(lastWaitSeq, Number(waitRes?.seq || 0), broker.currentSeq());
+          touchActorSeen(store, ctx, fromNode);
+          stateInfo = computeProgress();
+          if (hasProgress) {
+            ctx.onProgress({ progress: stateInfo.progress, total: stateInfo.total, message: stateInfo.message });
+          }
+          if (waitRes?.aborted || deadlineAc.signal.aborted || Date.now() >= deadline) break;
+        }
+      } finally {
+        clearTimeout(deadlineTimer);
+        if (signal) signal.removeEventListener("abort", onExtAbort);
       }
-      const refreshedTasks = dispatched.tasks.map((t) => taskService.getTaskDetail(t.id, { includeContextHistory: false }));
+
+      const sourceTasks = wfId
+        ? store.listTasks({ run_id: wfId, order: "asc", limit: 200 })
+        : dispatched.tasks;
+      const refreshedTasks = (sourceTasks?.length ? sourceTasks : dispatched.tasks)
+        .map((t) => taskService.getTaskDetail(t.id, { includeContextHistory: false }));
       return withFromNodeName({
         ok: true,
         context_id: dispatched.context_id,
         from_node: fromNode,
         tasks: refreshedTasks,
         ...(wfId ? { workflow_run: store.getWorkflowRun(wfId) } : {}),
+        ...(dispatched.coordinator ? { coordinator: dispatched.coordinator } : {}),
+        ...(dispatched.relayed_from ? { relayed_from: dispatched.relayed_from } : {}),
+        ...(dispatched.dropped_attachments !== undefined ? { dropped_attachments: dispatched.dropped_attachments } : {}),
+        ...(dispatched.dropped_attachment_names ? { dropped_attachment_names: dispatched.dropped_attachment_names } : {}),
+        ...(dispatched.idempotent ? { idempotent: true } : {}),
         ...(warnings.length ? { warnings } : {}),
       }, store);
     }
@@ -815,9 +984,11 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     };
     let resUpd = taskService.getLeaderUpdates(leaderId, updOpts);
 
-    const waitSec = clampWaitSec(args.wait_sec);
+    const maxWait = Number(ctx.maxWaitSec) > 0 ? Number(ctx.maxWaitSec) : MAX_MCP_WAIT_SEC;
+    const waitSec = clampWaitSec(args.wait_sec, maxWait);
     if (resUpd.updates.length === 0 && waitSec > 0 && broker) {
       const deadline = Date.now() + waitSec * 1000;
+      const hasProgress = typeof ctx.onProgress === "function";
       let lastWaitSeq = broker.currentSeq();
       const deadlineAc = new AbortController();
       const onExtAbort = () => deadlineAc.abort();
@@ -828,19 +999,30 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       const deadlineTimer = setTimeout(() => deadlineAc.abort(), waitSec * 1000);
       if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
       try {
+        if (hasProgress) {
+          ctx.onProgress({ progress: 0, total: 1, message: "等待任务增量回执..." });
+        }
         while (resUpd.updates.length === 0 && Date.now() < deadline && !signal?.aborted) {
           const remainingSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
+          const sliceSec = hasProgress ? Math.min(remainingSec, 5) : remainingSec;
           const waitRes = await broker.waitForChange({
             scope: "agent",
             sinceSeq: lastWaitSeq,
-            timeoutSec: remainingSec,
+            timeoutSec: sliceSec,
             agentId: leaderId,
             signal: deadlineAc.signal,
           });
           lastWaitSeq = Math.max(lastWaitSeq, Number(waitRes?.seq || 0), broker.currentSeq());
           touchActorSeen(store, ctx, leaderId);
           resUpd = taskService.getLeaderUpdates(leaderId, { ...updOpts, ackSeq: null });
-          if (waitRes?.aborted || waitRes?.timeout) break;
+          if (hasProgress) {
+            ctx.onProgress({
+              progress: resUpd.updates.length > 0 ? 1 : 0,
+              total: 1,
+              message: resUpd.updates.length > 0 ? `收到 ${resUpd.updates.length} 条回执` : "等待任务增量回执...",
+            });
+          }
+          if (waitRes?.aborted || deadlineAc.signal.aborted || Date.now() >= deadline) break;
         }
       } finally {
         clearTimeout(deadlineTimer);
@@ -859,9 +1041,94 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
   if (toolName === "a2a_reply_task") {
     const taskId = String(args.task_id || "").trim();
-    const body = String(args.body || "").trim();
-    const action = String(args.action || "reply").toLowerCase();
+    const contextIdInput = String(args.context_id || "").trim();
+    const action = String(args.action || "reply").trim().toLowerCase();
+    const fromNode = ctx.agentId;
+
+    if (action === "steer" || action === "stop" || action === "continue") {
+      const coordSvc = taskService.coordinatorService;
+      if (!coordSvc) throw makeToolError("CoordinatorService 未就绪", "no_coordinator_service", 500);
+      let resolvedContextId = contextIdInput;
+      let resolvedRootTaskId = null;
+      if (taskId) {
+        const targetTask = store.getTask(taskId);
+        if (!targetTask) throw makeToolError("任务不存在", "not_found", 404);
+        if (!actorCanControlTaskAsSender(ctx.rawActor, targetTask)) {
+          throw makeToolError("仅机主或任务发起方可操作该协作链", "forbidden", 403);
+        }
+        resolvedContextId = resolvedContextId || targetTask.context_id;
+        if (targetTask.params?.coordinator?.enabled) {
+          resolvedRootTaskId = targetTask.params.coordinator.root_task_id || targetTask.id;
+        } else if (targetTask.params?._coord_subtask?.root_task_id) {
+          resolvedRootTaskId = targetTask.params._coord_subtask.root_task_id;
+        }
+      }
+      if (!resolvedContextId) {
+        throw makeToolError("steer/stop/continue 需要提供 task_id 或 context_id", "missing_context_id", 400);
+      }
+
+      if (action === "steer") {
+        const note = String(args.note ?? args.body ?? args.reason ?? "").trim();
+        const res = coordSvc.steerCoordinator(resolvedContextId, {
+          rootTaskId: resolvedRootTaskId,
+          fromNode,
+          note,
+          actor: ctx.rawActor,
+        });
+        const rootTask = store.getTask(res.root_task_id);
+        return { ...res, action: "steer", task: rootTask };
+      }
+
+      if (action === "stop") {
+        const reason = String(args.reason ?? args.body ?? args.note ?? "").trim();
+        const res = coordSvc.stopCoordinator(resolvedContextId, {
+          rootTaskId: resolvedRootTaskId,
+          fromNode,
+          reason,
+          actor: ctx.rawActor,
+        });
+        const rootTask = store.getTask(res.root_task_id);
+        return { ...res, action: "stop", task: rootTask };
+      }
+
+      const instruction = String(args.note ?? args.body ?? args.reason ?? "").trim();
+      let addRounds = args.add_rounds;
+      let addSubtasks = args.add_subtasks;
+      if (addRounds === undefined && args.max_rounds !== undefined) {
+        const nMax = Number(args.max_rounds);
+        if (!Number.isInteger(nMax) || nMax < 1) {
+          throw makeToolError("max_rounds 必须是正整数", "invalid_coordinator_config", 400);
+        }
+        const targetRoot = coordSvc._findStopTargetRoot(resolvedContextId, resolvedRootTaskId);
+        const curMax = Number(targetRoot?.params?.coordinator?.max_rounds || 8);
+        addRounds = Math.max(1, Math.min(10, nMax - curMax));
+      }
+      if (addSubtasks === undefined && args.max_subtasks !== undefined) {
+        const nMaxSub = Number(args.max_subtasks);
+        if (!Number.isInteger(nMaxSub) || nMaxSub < 0) {
+          throw makeToolError("max_subtasks 必须是非负整数", "invalid_coordinator_config", 400);
+        }
+        const targetRoot = coordSvc._findStopTargetRoot(resolvedContextId, resolvedRootTaskId);
+        const curMaxSub = Number(targetRoot?.params?.coordinator?.max_subtasks || 12);
+        addSubtasks = Math.max(0, Math.min(30, nMaxSub - curMaxSub));
+      }
+      const res = coordSvc.continueCoordinator(resolvedContextId, {
+        rootTaskId: resolvedRootTaskId,
+        fromNode,
+        instruction,
+        addRounds,
+        addSubtasks,
+        actor: ctx.rawActor,
+      });
+      return { ...res, action: "continue" };
+    }
+
+    if (action !== "reply" && action !== "cancel") {
+      throw makeToolError(`不支持的 action: ${action}`, "invalid_action", 400);
+    }
+
     if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
+    const body = String(args.body ?? args.reason ?? args.note ?? "").trim();
     if (!body && action === "reply") throw makeToolError("回复内容 body 不能为空", "missing_body", 400);
 
     const existing = store.getTask(taskId);
@@ -870,7 +1137,6 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       throw makeToolError("仅机主或任务发起方可回复或取消该任务", "forbidden", 403);
     }
 
-    const fromNode = ctx.agentId;
     if (action === "cancel") {
       const task = taskService.cancel(taskId, { fromNode, reason: body || "canceled via mcp" });
       return { ok: true, task };
@@ -898,9 +1164,11 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     let checked = taskService.checkAgentInbox(targetId);
     if (!checked) throw makeToolError(`Agent (${targetId}) 不存在`, "not_found", 404);
 
-    const waitSec = clampWaitSec(args.wait_sec);
+    const maxWait = Number(ctx.maxWaitSec) > 0 ? Number(ctx.maxWaitSec) : MAX_MCP_WAIT_SEC;
+    const waitSec = clampWaitSec(args.wait_sec, maxWait);
     if (checked.pending_count === 0 && !checked.paused && waitSec > 0 && broker) {
       const deadline = Date.now() + waitSec * 1000;
+      const hasProgress = typeof ctx.onProgress === "function";
       let lastWaitSeq = broker.currentSeq();
       const deadlineAc = new AbortController();
       const onExtAbort = () => deadlineAc.abort();
@@ -911,19 +1179,30 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       const deadlineTimer = setTimeout(() => deadlineAc.abort(), waitSec * 1000);
       if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
       try {
+        if (hasProgress) {
+          ctx.onProgress({ progress: 0, total: 1, message: "等待收件箱新任务..." });
+        }
         while (checked.pending_count === 0 && !checked.paused && Date.now() < deadline && !signal?.aborted) {
           const remainingSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
+          const sliceSec = hasProgress ? Math.min(remainingSec, 5) : remainingSec;
           const waitRes = await broker.waitForChange({
             scope: "agent",
             sinceSeq: lastWaitSeq,
-            timeoutSec: remainingSec,
+            timeoutSec: sliceSec,
             agentId: targetId,
             signal: deadlineAc.signal,
           });
           lastWaitSeq = Math.max(lastWaitSeq, Number(waitRes?.seq || 0), broker.currentSeq());
           store.touchAgentSeen(targetId);
           checked = taskService.checkAgentInbox(targetId);
-          if (waitRes?.aborted || waitRes?.timeout) break;
+          if (hasProgress) {
+            ctx.onProgress({
+              progress: checked.pending_count > 0 ? 1 : 0,
+              total: 1,
+              message: checked.pending_count > 0 ? `收到 ${checked.pending_count} 条待办` : "等待收件箱新任务...",
+            });
+          }
+          if (waitRes?.aborted || deadlineAc.signal.aborted || Date.now() >= deadline) break;
         }
       } finally {
         clearTimeout(deadlineTimer);
@@ -937,13 +1216,20 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           claimant: targetId,
           allowedAgentIds: [targetId],
         });
-        return {
-          ...checked,
+        const refreshed = taskService.checkAgentInbox(targetId);
+        checked = {
+          ...(refreshed || checked),
           claimed_task: claimed,
         };
       } catch {
         // 若并发被抢先认领则退回普通列表结果
       }
+    }
+    if (args.include_updates && ctx.role === "leader") {
+      checked = {
+        ...checked,
+        leader_updates: taskService.getLeaderUpdates(targetId, { advance: false }),
+      };
     }
     return checked;
   }

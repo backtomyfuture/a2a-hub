@@ -296,6 +296,17 @@ function scoreAgentForStep(agent, step, usedVerifyAvoid = new Set()) {
   if (step.key === "verify" && usedVerifyAvoid.has(agent.id)) {
     score -= 40;
   }
+
+  // 存在本地命令异常、阻断约束或近期连续失败退化时主动降权，避免默认把故障节点推给用户
+  const hasCommandError = Boolean(String(agent?.command_error || agent?.metadata?.command_error || "").trim());
+  const hasBlockingConstraint =
+    Array.isArray(agent?.constraints) && agent.constraints.some((c) => c && c.severity === "blocking");
+  if (hasCommandError || hasBlockingConstraint) {
+    score -= 200;
+  }
+  if (agent?.telemetry?.health_status === "degraded") {
+    score -= 80;
+  }
   return score;
 }
 

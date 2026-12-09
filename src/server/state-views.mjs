@@ -38,8 +38,9 @@ function resolveAgentThinkingView(agent, _localSpec = null) {
 export function enrichStateSnapshot(deps, now = Date.now()) {
   const {
     store, broker, configDir, hubDeviceId, taskService, schedules,
-    getHubUrl, getOwnerToken, notifier,
+    getHubUrl, getOwnerToken, notifier, telemetry = null,
   } = deps;
+  const telEngine = telemetry || store?._telemetry || null;
   const devicesRaw = store.listDevices();
   const agentsRaw = store.listAgents();
   const activeTaskByAgent = typeof store.listActiveTaskIdsByAgent === "function"
@@ -60,12 +61,14 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     (loadWorkersJsonCached(configDir) || []).filter((w) => w && w.key).map((w) => [String(w.key), w])
   );
 
+  const activeCountByDevice = new Map();
   const devices = devicesRaw.map((d) => {
     const devAgents = agentsByDevice.get(d.id) || [];
     let activeCount = 0;
     for (const a of devAgents) {
       if (activeTaskByAgent.has(a.id)) activeCount += 1;
     }
+    activeCountByDevice.set(d.id, activeCount);
     return {
       ...d,
       is_local: Boolean(hubDeviceId && d.id === hubDeviceId),
@@ -89,14 +92,23 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     const dev = a.device_id ? devMap.get(a.device_id) : null;
     const isLocalWorker = Boolean(hubDeviceId && a.kind === "device-worker" && a.device_id === hubDeviceId);
     const localCfg = isLocalWorker ? localWorkerMap.get(a.worker_key) : null;
+    const cliSpec = findCliSpec(a.platform || a.worker_key);
     const localSpec = localCfg ? findCliSpec(localCfg.platform || localCfg.key) : null;
     const thinkingView = resolveAgentThinkingView(a, localSpec);
     const commandError = String(a.metadata?.command_error || "").trim();
     const modelMeta = resolveAgentModelMeta(a);
+    const rawTel = telEngine && typeof telEngine.getAgentTelemetry === "function" ? telEngine.getAgentTelemetry(a.id) : null;
+    const agentTelemetry = rawTel && rawTel.sample_count > 0 ? rawTel : null;
+    const deviceLoad = dev
+      ? { active: activeCountByDevice.get(dev.id) || 0, max_concurrent: Number(dev.max_concurrent || 4) }
+      : null;
     return {
       ...a,
       ...modelMeta,
       active_task_id: activeTaskByAgent.get(a.id) ?? null,
+      supports_resume: Boolean(cliSpec?.resumeCommand),
+      device_load: deviceLoad,
+      telemetry: agentTelemetry,
       thinking_levels: thinkingView.thinking_levels,
       thinking_supported: thinkingView.thinking_supported,
       device_name: dev?.name || "",
@@ -306,7 +318,8 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
 }
 
 export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
-  const { store, broker, hubDeviceId } = deps;
+  const { store, broker, hubDeviceId, telemetry = null } = deps;
+  const telEngine = telemetry || store?._telemetry || null;
   const opts = typeof optsOrNow === "object" && optsOrNow !== null ? optsOrNow : { now: optsOrNow };
   const now = Number(opts.now || Date.now());
   const devicesRaw = store.listDevices();
@@ -315,7 +328,14 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
   const activeTaskByAgent = typeof store.listActiveTaskIdsByAgent === "function"
     ? store.listActiveTaskIdsByAgent()
     : new Map();
-  const list = store.listAgents().map((a) => {
+  const agentsRaw = store.listAgents();
+  const activeCountByDevice = new Map();
+  for (const ag of agentsRaw) {
+    if (ag.device_id && activeTaskByAgent.has(ag.id)) {
+      activeCountByDevice.set(ag.device_id, (activeCountByDevice.get(ag.device_id) || 0) + 1);
+    }
+  }
+  const list = agentsRaw.map((a) => {
     const dev = a.device_id ? devMap.get(a.device_id) : null;
     const online = broker.isAgentOnline(a, devMap, now);
     const rawCommandError = String(a.metadata?.command_error || "").trim().slice(0, 240);
@@ -324,6 +344,13 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
     const activeTaskId = activeTaskByAgent.get(a.id) ?? null;
     const thinkingView = resolveAgentThinkingView(a);
     const modelMeta = resolveAgentModelMeta(a);
+    const cliSpec = findCliSpec(a.platform || a.worker_key);
+    const supports_resume = Boolean(cliSpec?.resumeCommand);
+    const device_load = dev
+      ? { active: activeCountByDevice.get(dev.id) || 0, max_concurrent: Number(dev.max_concurrent || 4) }
+      : null;
+    const rawTel = telEngine && typeof telEngine.getAgentTelemetry === "function" ? telEngine.getAgentTelemetry(a.id) : null;
+    const agentTelemetry = rawTel && rawTel.sample_count > 0 ? rawTel : null;
     const base = {
       id: a.id,
       kind: a.kind,
@@ -348,6 +375,9 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       ...modelMeta,
       thinking_levels: thinkingView.thinking_levels,
       thinking_supported: thinkingView.thinking_supported,
+      supports_resume,
+      device_load,
+      telemetry: agentTelemetry,
       workspaces: Array.isArray(a.workspaces) ? a.workspaces : [],
       transport: a.transport,
       enabled: a.enabled,
@@ -366,6 +396,9 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
         active_task_id: activeTaskId,
         thinking_levels: thinkingView.thinking_levels,
         thinking_supported: thinkingView.thinking_supported,
+        supports_resume,
+        device_load,
+        telemetry: agentTelemetry,
         device_name: dev?.name || "",
         online,
         readonly_fields: readonlyFieldsFor(a, hubDeviceId),

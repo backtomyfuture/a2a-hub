@@ -10,6 +10,7 @@ import {
   MCP_PROTOCOL_VERSION,
   handleMcpRpcMessage,
 } from "../core/mcp-server.mjs";
+import { MAX_MCP_SSE_WAIT_SEC } from "../core/mcp/tools.mjs";
 import {
   ControllerPresence,
   readMcpSessionId,
@@ -104,6 +105,7 @@ export function startHubHttpServer({
   hubUrlResolver = null,
   controllerPresence = null,
   oauthService = null,
+  telemetry = null,
   env = process.env,
 } = {}) {
   const getOwnerToken = () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
@@ -132,6 +134,7 @@ export function startHubHttpServer({
     getHubUrl,
     getOwnerToken,
     notifier,
+    telemetry,
   };
   const enrichStateSnapshot = (now, resolvedOwnerToken) =>
     enrichStateSnapshotView(
@@ -236,6 +239,7 @@ export function startHubHttpServer({
             agent: null,
             controller: actor.controller,
             rawActor: actor,
+            telemetry: telemetry ?? null,
           }
         : {
             actorKind: "agent",
@@ -243,6 +247,7 @@ export function startHubHttpServer({
             role: actor.role || "worker",
             agent: actor.agent,
             rawActor: actor,
+            telemetry: telemetry ?? null,
           };
       const touchControllerPresence = (clientLabel = "") => {
         if (mcpCtx.actorKind !== "controller") return;
@@ -317,6 +322,123 @@ export function startHubHttpServer({
             error: { code: -32700, message: "Parse error" },
           });
         }
+        const acceptHeader = String(req.headers.accept || "").toLowerCase();
+        const isSingleToolsCall =
+          rpcPayload &&
+          typeof rpcPayload === "object" &&
+          !Array.isArray(rpcPayload) &&
+          rpcPayload.method === "tools/call";
+        const rawProgressToken = rpcPayload?.params?._meta?.progressToken;
+        const waitSecArg = Number(rpcPayload?.params?.arguments?.wait_sec || 0);
+        const wantsStreamingWait =
+          acceptHeader.includes("text/event-stream") &&
+          isSingleToolsCall &&
+          (rawProgressToken !== undefined || (Number.isFinite(waitSecArg) && waitSecArg > 25));
+
+        if (wantsStreamingWait) {
+          req.setTimeout?.(0);
+          res.setTimeout?.(0);
+          req.socket?.setTimeout?.(0);
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+            "X-Accel-Buffering": "no",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
+          });
+          if (typeof res.flushHeaders === "function") res.flushHeaders();
+
+          const ac = new AbortController();
+          const onAbort = () => {
+            if (!res.writableEnded) ac.abort();
+          };
+          req.once("close", onAbort);
+          res.once("close", onAbort);
+
+          const validProgressToken =
+            typeof rawProgressToken === "string" || (typeof rawProgressToken === "number" && Number.isFinite(rawProgressToken))
+              ? rawProgressToken
+              : null;
+          let progressSeq = 0;
+          let lastProgressState = { total: undefined, message: "waiting" };
+          const writeSseFrame = (obj) => {
+            if (ac.signal.aborted || res.destroyed || res.writableEnded) return;
+            res.write(`event: message\ndata: ${JSON.stringify(obj)}\n\n`);
+          };
+          const emitProgress = (ev = {}) => {
+            if (ac.signal.aborted || res.destroyed || res.writableEnded) return;
+            if (validProgressToken === null) {
+              // 客户端未传合法 progressToken 时发送标准 SSE 注释保活，不伪造非法 progressToken
+              res.write(": keepalive\n\n");
+              return;
+            }
+            const reqProg = Number(ev.progress);
+            // 严格遵守 MCP 规范：同一 progressToken 的 progress 值单调递增
+            progressSeq = Number.isFinite(reqProg) && reqProg > progressSeq ? reqProg : progressSeq + 1;
+            const total = Number.isFinite(Number(ev.total)) ? Number(ev.total) : lastProgressState.total;
+            const message = ev.message !== undefined ? String(ev.message) : lastProgressState.message;
+            lastProgressState = { total, message };
+            writeSseFrame({
+              jsonrpc: "2.0",
+              method: "notifications/progress",
+              params: {
+                progressToken: validProgressToken,
+                progress: progressSeq,
+                ...(total !== undefined ? { total } : {}),
+                ...(message ? { message } : {}),
+              },
+            });
+          };
+          const keepaliveTimer = setInterval(() => {
+            emitProgress({ message: lastProgressState.message });
+          }, 10_000);
+          if (typeof keepaliveTimer.unref === "function") keepaliveTimer.unref();
+
+          let rpcRes;
+          let clientLabel = "";
+          try {
+            rpcRes = await handleMcpRpcMessage(rpcPayload, {
+              ...mcpCtx,
+              store,
+              taskService,
+              workflowService,
+              broker,
+              fileStore,
+              schedules,
+              hubUrlResolver: getHubUrl,
+              formatAgentsPublicList,
+              maxWaitSec: MAX_MCP_SSE_WAIT_SEC,
+              onProgress: emitProgress,
+              onClientInfo: (label) => {
+                if (label) clientLabel = label;
+              },
+              signal: ac.signal,
+            });
+            if (!isJsonRpcProtocolError(rpcRes)) {
+              touchControllerPresence(clientLabel);
+            }
+            if (!ac.signal.aborted && !res.destroyed && !res.writableEnded) {
+              if (rpcRes !== null) writeSseFrame(rpcRes);
+              res.end();
+            }
+          } catch (err) {
+            if (!ac.signal.aborted && !res.destroyed && !res.writableEnded) {
+              writeSseFrame({
+                jsonrpc: "2.0",
+                id: rpcPayload?.id ?? null,
+                error: { code: -32603, message: err?.message || "Internal error" },
+              });
+              res.end();
+            }
+          } finally {
+            clearInterval(keepaliveTimer);
+            req.off("close", onAbort);
+            res.off("close", onAbort);
+          }
+          return;
+        }
+
         const ac = new AbortController();
         const onAbort = () => ac.abort();
         req.once("close", onAbort);

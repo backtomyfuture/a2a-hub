@@ -14,7 +14,7 @@ import {
   resolveEffectiveDispatchConfig,
 } from "./capabilities.mjs";
 import { thinkingValueIds } from "./capability-card.mjs";
-import { controlKeysIn } from "./config.mjs";
+import { controlKeysIn, findCliSpec } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
 import { collectTaskDeliverables, evaluateReceiptQuality } from "./task-present.mjs";
 import { isThinkingEmbeddedInModel, normalizeThinkingLevel } from "./thinking.mjs";
@@ -554,6 +554,7 @@ export class CoordinatorService {
     const devices = this.store.listDevices();
     const devMap = new Map(devices.map((d) => [d.id, d]));
     const allowedSet = Array.isArray(allowedAgents) && allowedAgents.length ? new Set(allowedAgents) : null;
+    const telEngine = this.store?._telemetry || null;
 
     return agents
       .filter((a) => {
@@ -601,6 +602,10 @@ export class CoordinatorService {
           .filter((c) => c.severity === "blocking")
           .map((c) => sanitizeSingleLine(c.code ? `[${c.code}] ${c.message}` : c.message, 100))
           .filter(Boolean);
+        const cliSpec = findCliSpec(platformKey);
+        const supportsResume = Boolean(cliSpec?.resumeCommand);
+        const rawTel = telEngine && typeof telEngine.getAgentTelemetry === "function" ? telEngine.getAgentTelemetry(a.id) : null;
+        const agentTelemetry = rawTel && rawTel.sample_count >= 2 ? rawTel : null;
         return {
           id: a.id,
           name: sanitizeSingleLine(a.name || a.id, 40) || a.id,
@@ -614,6 +619,8 @@ export class CoordinatorService {
           workspaces,
           tools,
           blocking_constraints: blockingConstraints,
+          supports_resume: supportsResume,
+          telemetry: agentTelemetry,
           models,
           model_catalog: modelCatalog,
         };
@@ -967,6 +974,15 @@ export class CoordinatorService {
           const shownTools = a.tools.slice(0, 8).join(", ");
           const moreTools = a.tools.length > 8 ? ` 等共 ${a.tools.length} 个` : "";
           capParts.push(`工具: ${shownTools}${moreTools}`);
+        }
+        if (a.supports_resume) {
+          capParts.push("支持续聊");
+        }
+        if (a.telemetry && a.telemetry.sample_count >= 2) {
+          const ratePct = Math.round(Number(a.telemetry.success_rate ?? 1) * 100);
+          const p50Str = a.telemetry.exec_p50_ms != null ? formatDurationText(a.telemetry.exec_p50_ms) : "-";
+          const degradedPart = a.telemetry.health_status === "degraded" ? " ⚠️ degraded" : "";
+          capParts.push(`实测: 成功率${ratePct}%/p50=${p50Str} (n=${a.telemetry.sample_count})${degradedPart}`);
         }
         if (a.blocking_constraints?.length) {
           capParts.push(`⚠️ 阻断约束(暂勿派单): ${a.blocking_constraints.join("；")}`);

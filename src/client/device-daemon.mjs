@@ -46,8 +46,15 @@ import {
 import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
 import { normalizeThinkingLevel } from "../core/thinking.mjs";
+import { extractStreamProgressHint, WarmWorkerPool } from "../core/worker-transport.mjs";
 import { applyWorkspaceRoot, resolveRemoteWorkspaceEdit } from "../core/workspace-edit.mjs";
-import { isT3Worker, loadT3TrustedFolders, resolveWorkerWorkspaceRoot, resolveWorkspaceDir } from "../core/workspace.mjs";
+import {
+  isT3Worker,
+  loadT3TrustedFolders,
+  resolveWorkerWorkspaceRoot,
+  resolveWorkspaceDir,
+  WorkspaceLockManager,
+} from "../core/workspace.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
 import {
   buildTaskPrompt,
@@ -278,6 +285,9 @@ export class DeviceDaemon {
     execFileSyncFn = undefined,
     manageLocalRetention = true,
     allowRemoteWorkspaceEdit = undefined,
+    warmPool = null,
+    maxWarmWorkers = 4,
+    warmIdleTtlMs = 5 * 60_000,
     logger = console,
   } = {}) {
     this.configDir = configDir;
@@ -327,6 +337,14 @@ export class DeviceDaemon {
     this._lastWorkspaceApply = new Map(); // workerKey -> 最近一次远程修改结果（只含 name 与原因码）
 
     this.sessionStore = new SessionStore(configDir);
+    this.warmPool = warmPool || new WarmWorkerPool({
+      maxWarmWorkers,
+      idleTtlMs: warmIdleTtlMs,
+      env: this.env,
+      logger: this.logger,
+    });
+    this.workspaceLocks = new WorkspaceLockManager({ fsImpl: this.fsImpl });
+    this._ensuredT3Projects = new Set();
     this.workers = [];
     this._workersMtime = -1;
     this._warnedCommandErrors = new Map(); // workerKey -> lastReason
@@ -1057,8 +1075,30 @@ export class DeviceDaemon {
 
     // 租约只表示守护进程还活着，和任务超时分开。超时仍由 runner 到点杀进程。
     // 提前在附件下载前开启心跳，避免大文件下载超过 120s 触发误回收。
+    const liveProgress = { stage: "running", detail: "", updated_at: Date.now() };
+    let streamedSessionId = "";
+    const updateLiveProgress = (prog) => {
+      if (!prog || typeof prog !== "object") return;
+      if (prog.stage) liveProgress.stage = String(prog.stage);
+      if (prog.detail !== undefined) liveProgress.detail = String(prog.detail);
+      liveProgress.updated_at = Date.now();
+    };
+    const handleStdoutLine = (line) => {
+      const hint = extractStreamProgressHint(line);
+      if (!hint) return;
+      if (hint.sessionId) streamedSessionId = hint.sessionId;
+      if (hint.progress) updateLiveProgress(hint.progress);
+    };
+    const hbClient = {
+      heartbeat: (id, payload = {}) => {
+        const mergedProgress = liveProgress.detail
+          ? { stage: liveProgress.stage || "running", detail: liveProgress.detail, updated_at: liveProgress.updated_at }
+          : (payload.progress || { stage: "running" });
+        return this.client.heartbeat(id, { ...payload, progress: mergedProgress });
+      },
+    };
     const hb = startTaskHeartbeat({
-      client: this.client,
+      client: hbClient,
       taskId: task.id,
       leaseSec: taskLivenessLeaseSec(),
       claimToken,
@@ -1066,31 +1106,65 @@ export class DeviceDaemon {
       baseSignal: this._taskAbort.signal,
     });
     let runDir = "";
+    let releaseWorkspaceLock = null;
     const rememberReceipt = () => {
       if (runDir) markHubReceipt({ configDir: this.configDir, taskId: task.id, runDir });
     };
-    const runWorkerProcess = (execCmd, useArgPrompt, stdinBody, curRunDir) =>
-      this.runner(
+    const runWorkerProcess = async (execCmd, useArgPrompt, stdinBody, curRunDir, resumeSessionId = "") => {
+      const taskEnv = {
+        AH_AGENT_ID: task.to_agent_id,
+        AH_DEVICE_ID: this.deviceId,
+        AH_WORKER_KEY: worker.key,
+        AH_TASK_ID: task.id,
+        AH_CONTEXT_ID: task.context_id,
+        AH_RUN_DIR: curRunDir,
+        ...(requestedWorkspace ? { AH_WORKSPACE: requestedWorkspace } : {}),
+      };
+      const warmProtocol = String(
+        worker.warm_protocol || (worker.transport_mode === "ndjson-stdio" ? "ndjson-stdio" : "")
+      ).trim();
+      if (warmProtocol && this.warmPool?.enabled && this.runner === runDetachedCommand) {
+        const warmRes = await this.warmPool.execute({
+          worker: workerForRender,
+          prompt: stdinBody,
+          task,
+          sessionId: resumeSessionId,
+          cwd,
+          model: requestedModel,
+          thinkingLevel: effectiveThinking || rawThinking,
+          timeoutSec,
+          env: taskEnv,
+          homeDir: this.homeDir,
+          signal: hb.signal,
+          onSpawn: (child) => {
+            recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
+          },
+          onProgress: (prog) => {
+            if (prog?.sessionId) streamedSessionId = prog.sessionId;
+            updateLiveProgress(prog);
+          },
+          onStdoutLine: handleStdoutLine,
+        });
+        if (!warmRes?.fallbackToCold) {
+          return warmRes;
+        }
+        this.logger.debug?.(`[device-daemon] 热池回退冷执行 (${worker.key}): ${warmRes.reason || "fallback"}`);
+      }
+      return await this.runner(
         execCmd,
         useArgPrompt ? null : stdinBody,
         timeoutSec,
         cwd,
-        {
-          AH_AGENT_ID: task.to_agent_id,
-          AH_DEVICE_ID: this.deviceId,
-          AH_WORKER_KEY: worker.key,
-          AH_TASK_ID: task.id,
-          AH_CONTEXT_ID: task.context_id,
-          AH_RUN_DIR: curRunDir,
-          ...(requestedWorkspace ? { AH_WORKSPACE: requestedWorkspace } : {}),
-        },
+        taskEnv,
         {
           signal: hb.signal,
           onSpawn: (child) => {
             recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir: curRunDir, pid: child?.pid });
           },
+          onStdoutLine: handleStdoutLine,
         }
       );
+    };
 
     let effectiveThinking = "";
     try {
@@ -1111,9 +1185,21 @@ export class DeviceDaemon {
         return;
       }
 
+      // 命名工作区或显式开启 workspace_isolation="lock" 时按 realPath 加读写锁，防并发破坏 .git/index.lock
+      const shouldLockWorkspace = Boolean(requestedWorkspace) || worker.workspace_isolation === "lock";
+      if (shouldLockWorkspace && this.workspaceLocks) {
+        const lockMode = task.params?.workspace_mode === "readonly" ? "read" : "write";
+        releaseWorkspaceLock = await this.workspaceLocks.acquire(cwd, { mode: lockMode, signal: hb.signal });
+      }
+
       let t3ProjectEnsured = false;
       if (isT3 && resolvedWorkspaceDir && !canResume && typeof this.ensureT3ProjectFn === "function") {
-        await this.ensureT3ProjectFn(worker, resolvedWorkspaceDir, { signal: hb.signal });
+        if (!this._ensuredT3Projects.has(resolvedWorkspaceDir)) {
+          const ensureRes = await this.ensureT3ProjectFn(worker, resolvedWorkspaceDir, { signal: hb.signal });
+          if (ensureRes?.ok !== false) {
+            this._ensuredT3Projects.add(resolvedWorkspaceDir);
+          }
+        }
         t3ProjectEnsured = true;
       }
       const planned = buildWorkerThinkingCommand({
@@ -1135,8 +1221,11 @@ export class DeviceDaemon {
         workspaceDir: resolvedWorkspaceDir,
       });
       let effectivePrevSessionId = canResume ? prevSess.session_id : "";
-      let res = await runWorkerProcess(cmd, usesPromptArg, promptText, runDir);
+      let res = await runWorkerProcess(cmd, usesPromptArg, promptText, runDir, effectivePrevSessionId);
       saveTaskRunLogs(runDir, res);
+      if (isT3 && resolvedWorkspaceDir && T3_PROJECT_NOT_MATCHED_RE.test(`${res.stdout || ""}\n${res.stderr || ""}`)) {
+        this._ensuredT3Projects.delete(resolvedWorkspaceDir);
+      }
 
       // 仅在进程非零退出或结构化解析明确报错时，才检查是否为过期会话并降级重建；绝不对 exit 0 正常成功输出触发重跑。
       // thread ... not found 仅匹配 thread 语义的 CLI（t3/codex/amp），避免误伤其他 CLI 的测试/代码文本。
@@ -1155,7 +1244,12 @@ export class DeviceDaemon {
             this.sessionStore.delete(task.context_id, worker.key);
             effectivePrevSessionId = "";
             if (resolvedWorkspaceDir && !t3ProjectEnsured && typeof this.ensureT3ProjectFn === "function") {
-              await this.ensureT3ProjectFn(worker, resolvedWorkspaceDir, { signal: hb.signal });
+              if (!this._ensuredT3Projects.has(resolvedWorkspaceDir)) {
+                const ensureRes = await this.ensureT3ProjectFn(worker, resolvedWorkspaceDir, { signal: hb.signal });
+                if (ensureRes?.ok !== false) {
+                  this._ensuredT3Projects.add(resolvedWorkspaceDir);
+                }
+              }
               t3ProjectEnsured = true;
             }
             const freshRun = await this._prepareRunDir(task, {
@@ -1187,8 +1281,11 @@ export class DeviceDaemon {
               env: this.env,
               workspaceDir: resolvedWorkspaceDir,
             });
-            res = await runWorkerProcess(freshCmd, freshUsesPromptArg, promptText, runDir);
+            res = await runWorkerProcess(freshCmd, freshUsesPromptArg, promptText, runDir, "");
             saveTaskRunLogs(runDir, res);
+            if (isT3 && resolvedWorkspaceDir && T3_PROJECT_NOT_MATCHED_RE.test(`${res.stdout || ""}\n${res.stderr || ""}`)) {
+              this._ensuredT3Projects.delete(resolvedWorkspaceDir);
+            }
           }
         }
       }
@@ -1199,13 +1296,14 @@ export class DeviceDaemon {
         return;
       }
       const parsed = parseCliOutput(res.stdout, res.stderr, { outputMode });
-      const activeSessionId = parsed.sessionId || effectivePrevSessionId || "";
+      const resolvedSessionId = parsed.sessionId || streamedSessionId || "";
+      const activeSessionId = resolvedSessionId || effectivePrevSessionId || "";
       const isNeedsInput =
         (res.code === 2 || res.code === 0) &&
         (parsed.needsInput || (res.code === 2 && T3_WAITING_STDERR_RE.test(String(res.stderr || ""))));
 
       // 仅在执行成功或进入合法追问挂起态时保存会话，防止失败运行覆盖已有健康会话
-      if (parsed.sessionId && !parsed.isError && (res.code === 0 || isNeedsInput)) {
+      if (resolvedSessionId && !parsed.isError && (res.code === 0 || isNeedsInput)) {
         const seqNums = [Number(task.changed_seq || 0)];
         const histIds = [];
         for (const h of Array.isArray(task.context_history) ? task.context_history : []) {
@@ -1214,7 +1312,7 @@ export class DeviceDaemon {
         }
         const maxKnownSeq = Math.max(0, ...seqNums.filter((n) => Number.isFinite(n) && n > 0));
         this.sessionStore.save(task.context_id, worker.key, {
-          sessionId: parsed.sessionId,
+          sessionId: resolvedSessionId,
           taskId: task.id,
           model: requestedModel,
           workspace: requestedWorkspace,
@@ -1352,6 +1450,7 @@ export class DeviceDaemon {
         rememberReceipt();
       } catch { /* 回执没交上，留给短租约回收 */ }
     } finally {
+      try { releaseWorkspaceLock?.(); } catch {}
       hb.stop();
     }
   }
@@ -1639,12 +1738,16 @@ export class DeviceDaemon {
     // 立刻中止挂起中的长轮询和重试退避，避免系统关机或服务重启卡死 35 秒。
     this._pollAbort.abort();
     const pending = [...this._activeTasks.values()];
-    if (pending.length === 0) return;
+    if (pending.length === 0) {
+      await this.warmPool?.stopAll?.();
+      return;
+    }
 
     const allDone = Promise.allSettled(pending);
     if (!Number.isFinite(graceMs) || graceMs <= 0) {
       this._taskAbort.abort();
       await Promise.race([allDone, sleepAbortable(500)]);
+      await this.warmPool?.stopAll?.();
       return;
     }
 
@@ -1659,5 +1762,6 @@ export class DeviceDaemon {
       this._taskAbort.abort();
       await Promise.race([allDone, sleepAbortable(500)]);
     }
+    await this.warmPool?.stopAll?.();
   }
 }
