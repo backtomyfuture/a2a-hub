@@ -97,7 +97,9 @@ test("apply: 文件不存在时创建（空名单写入显式 []），文件损�
   try {
     const created = applyT3TrustedWorkspaces(sb.worker, ["alpha"], sb.opts);
     assert.equal(created.ok, true);
-    assert.equal(fs.statSync(sb.file).mode & 0o777, 0o600);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(sb.file).mode & 0o777, 0o600);
+    }
     assert.deepEqual(sb.readFile(), { version: 1, folders: [{ name: "alpha", path: path.join(sb.root, "alpha") }] });
 
     const closed = applyT3TrustedWorkspaces(sb.worker, [], sb.opts);
