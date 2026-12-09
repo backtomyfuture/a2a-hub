@@ -139,9 +139,9 @@ test("能力卡：T3 与 Grok 只接受卡上的原词，失败探测不覆盖�
       model: "grok/grok-4.7",
       thinkingLevel: "xhigh",
     });
-    assert.match(t3Cmd, /--provider 'grok'/);
-    assert.match(t3Cmd, /--model 'grok-4.7'/);
-    assert.match(t3Cmd, /--option 'reasoningEffort=xhigh'/);
+    assert.match(t3Cmd, /--provider ['"]grok['"]/);
+    assert.match(t3Cmd, /--model ['"]grok-4\.7['"]/);
+    assert.match(t3Cmd, /--option ['"]reasoningEffort=xhigh['"]/);
 
     const t3Resume = renderWorkerCommand({
       worker: { ...daemon.workers.find((w) => w.key === "t3"), model_catalog: t3.model_catalog },
@@ -161,8 +161,8 @@ test("能力卡：T3 与 Grok 只接受卡上的原词，失败探测不覆盖�
       model: "grok-4.7",
       thinkingLevel: "xhigh",
     });
-    assert.match(grokCmd, /-m 'grok-4.7'/);
-    assert.match(grokCmd, /--reasoning-effort 'xhigh'/);
+    assert.match(grokCmd, /-m ['"]grok-4\.7['"]/);
+    assert.match(grokCmd, /--reasoning-effort ['"]xhigh['"]/);
     assert.doesNotMatch(grokCmd, /max/);
 
     await owner.patch(`/api/v1/agents/${grok.id}`, { default_model: "grok-4.7", default_thinking: "xhigh" });
