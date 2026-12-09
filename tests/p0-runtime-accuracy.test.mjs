@@ -62,7 +62,7 @@ test("1. renderWorkerCommand 完整保留多行 Python/YAML 缩进、换行与�
   // 占位符为空时，模板两侧多余空格仍应折叠成单空格，但 prompt 内换行与缩进必须 100% 原样保留
   assert.ok(cmd.includes("-p --output-format json "));
   assert.ok(cmd.includes(shellQuote(pythonPrompt)), "多行 Python/YAML 缩进与空行不得被 \\s{2,} 压平");
-  assert.ok(cmd.includes(shellQuote("/Users/custom-t3/custom-work")), "应透传 env.T3CODE_HOME 展开 ~/.t3 cwd");
+  assert.ok(cmd.includes(shellQuote(path.join("/Users/custom-t3", "custom-work"))), "应透传 env.T3CODE_HOME 展开 ~/.t3 cwd");
 
   const cmdHome = renderWorkerCommand({
     worker: {
@@ -75,7 +75,7 @@ test("1. renderWorkerCommand 完整保留多行 Python/YAML 缩进、换行与�
     promptFile: "/tmp/p.txt",
     homeDir: "/Users/custom-home",
   });
-  assert.ok(cmdHome.includes(shellQuote("/Users/custom-home/my-work")), "应透传 homeDir 展开 ~/ cwd");
+  assert.ok(cmdHome.includes(shellQuote(path.join("/Users/custom-home", "my-work"))), "应透传 homeDir 展开 ~/ cwd");
 
   // Windows shellQuote 对末尾反斜杠与引号前连续反斜杠转义（CommandLineToArgvW / splitCommandLine 对称）
   const trickyWinStr = 'C:\\dir\\with\\trailing\\and\\"quote\\';
