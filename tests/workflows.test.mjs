@@ -1650,4 +1650,280 @@ test("Issue #117 回归: 四模板逐步预填推演、确定性排序、验收�
   });
 });
 
+test("Issue #125 单元回归: b-early/a-late 探针、null/空串防护与混合缺失严格全序", () => {
+  const pbById = Object.fromEntries(BUILTIN_PLAYBOOKS.map((p) => [p.id, p]));
+  const featureDev = pbById["feature-dev"];
+  const researchSynth = pbById["research-synth"];
+
+  // A1: 同分早建探针正反序（b-early=100 vs a-late=500，a-late 字典序靠前但创建时间更晚）
+  const probeForward = [
+    { id: "b-early", role: "worker", online: true, enabled: true, created_at: 100 },
+    { id: "a-late", role: "worker", online: true, enabled: true, created_at: 500 },
+  ];
+  const probeReversed = [...probeForward].reverse();
+  for (const agents of [probeForward, probeReversed]) {
+    assert.deepEqual(suggestAgentsForPlaybook(featureDev, agents), {
+      plan: ["b-early"],
+      ui: ["b-early"],
+      code: ["b-early"],
+      verify: ["a-late"],
+    });
+    assert.deepEqual(suggestAgentsForPlaybook(researchSynth, agents).gather, ["b-early", "a-late"]);
+  }
+
+  // A2: 双方缺失确定性降级（undefined/null/""/NaN 及省略字段场景正反序均降级 id ASCII 升序）
+  const missingVariants = [
+    { label: "omitted", apply: (base) => base },
+    { label: "undefined", apply: (base) => ({ ...base, created_at: undefined }) },
+    { label: "null", apply: (base) => ({ ...base, created_at: null }) },
+    { label: "empty_string", apply: (base) => ({ ...base, created_at: "" }) },
+    { label: "blank_string", apply: (base) => ({ ...base, created_at: "   " }) },
+    { label: "NaN", apply: (base) => ({ ...base, created_at: Number.NaN }) },
+  ];
+  for (const v of missingVariants) {
+    const pairForward = [
+      v.apply({ id: "b-early", role: "worker", online: true, enabled: true }),
+      v.apply({ id: "a-late", role: "worker", online: true, enabled: true }),
+    ];
+    for (const agents of [pairForward, [...pairForward].reverse()]) {
+      const suggested = suggestAgentsForPlaybook(featureDev, agents);
+      assert.deepEqual(suggested.code, ["a-late"], `${v.label} 双方缺失时 code 应降级 id ASCII 升序`);
+      assert.deepEqual(suggested.verify, ["b-early"], `${v.label} 双方缺失时 verify 应避开 code`);
+    }
+  }
+
+  // A3: null/""/false 不得被 Number() 误判为 0（即使其 id 字典序小于 b-early，也必须排在有效 created_at=100 之后）
+  const bEarly = { id: "b-early", role: "worker", online: true, enabled: true, created_at: 100 };
+  const invalidZeroTrapCases = [
+    { id: "a-null", role: "worker", online: true, enabled: true, created_at: null },
+    { id: "a-empty", role: "worker", online: true, enabled: true, created_at: "" },
+    { id: "a-bool", role: "worker", online: true, enabled: true, created_at: false },
+  ];
+  for (const invalidAgent of invalidZeroTrapCases) {
+    for (const agents of [[invalidAgent, bEarly], [bEarly, invalidAgent]]) {
+      const suggested = suggestAgentsForPlaybook(featureDev, agents);
+      assert.deepEqual(suggested.plan, ["b-early"], `${invalidAgent.id} 不得被误判为 0 抢占 plan`);
+      assert.deepEqual(suggested.ui, ["b-early"], `${invalidAgent.id} 不得被误判为 0 抢占 ui`);
+      assert.deepEqual(suggested.code, ["b-early"], `${invalidAgent.id} 不得被误判为 0 抢占 code`);
+    }
+  }
+
+  // A4: 混合三节点全排列传递性（3! = 6 种排列结果恒等）
+  const mixedThree = [
+    { id: "a-late", role: "worker", online: true, enabled: true, created_at: 500 },
+    { id: "b-missing", role: "worker", online: true, enabled: true },
+    { id: "c-early", role: "worker", online: true, enabled: true, created_at: 100 },
+  ];
+  const permutations = [];
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      if (j === i) continue;
+      const k = 3 - i - j;
+      permutations.push([mixedThree[i], mixedThree[j], mixedThree[k]]);
+    }
+  }
+  assert.equal(permutations.length, 6);
+  for (const perm of permutations) {
+    const fdev = suggestAgentsForPlaybook(featureDev, perm);
+    const rsynth = suggestAgentsForPlaybook(researchSynth, perm);
+    assert.deepEqual(fdev.code, ["c-early"]);
+    assert.deepEqual(fdev.verify, ["a-late"]);
+    assert.deepEqual(rsynth.gather, ["c-early", "a-late"]);
+  }
+});
+
+test("Issue #125 端到端跨入口回归: 非 owner 公开对象保留 created_at，/state、HTTP 与 MCP 推荐严格一致", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-125-e2e-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "pb125_owner_tok" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "pb125_owner_tok" });
+
+    const cMuse = await owner.post("/api/v1/agents", {
+      id: "muse",
+      name: "Muse 总管",
+      role: "leader",
+      platform: "muse",
+      summary: "统筹总管",
+    });
+    assert.ok(cMuse.token, "Leader muse 应签发静态 HTTP Token");
+    const museOa = mintOAuthToken(rt.store, "muse");
+
+    await owner.post("/api/v1/agents", {
+      id: "b-early",
+      name: "Worker Early",
+      role: "worker",
+      platform: "generic-http",
+      summary: "早建测试助手",
+      note: "owner-secret-note",
+      webhook_url: "https://example.invalid/hook",
+      webhook_secret: "whsec_secret",
+    });
+    rt.store.db.prepare("UPDATE agents SET created_at = ? WHERE id = ?").run(100, "b-early");
+
+    await owner.post("/api/v1/agents", {
+      id: "a-late",
+      name: "Worker Late",
+      role: "worker",
+      platform: "generic-http",
+      summary: "晚建测试助手",
+    });
+    rt.store.db.prepare("UPDATE agents SET created_at = ? WHERE id = ?").run(500, "a-late");
+
+    const { controller: ctl } = rt.store.createController({ id: "ctl-125", name: "External Controller" });
+    const ctlOa = mintOAuthToken(rt.store, ctl.id);
+
+    // 调任何接口前先统一刷新在线态，消除在线窗口时间副作用
+    const seenNow = Date.now();
+    for (const id of ["muse", "b-early", "a-late"]) {
+      rt.store.touchAgentSeen(id, seenNow);
+    }
+
+    const stateRes = await owner.get("/api/v1/state");
+    assert.equal(stateRes.ok, true);
+    const stateAgentsById = Object.fromEntries(stateRes.agents.map((a) => [a.id, a]));
+    assert.equal(stateAgentsById["b-early"].created_at, 100);
+    assert.equal(stateAgentsById["a-late"].created_at, 500);
+    assert.equal(stateAgentsById["b-early"].note, "owner-secret-note");
+    assert.equal(stateAgentsById["b-early"].webhook_url, "https://example.invalid/hook");
+    assert.equal(stateAgentsById["b-early"].webhook_has_secret, true);
+
+    // B1: 三条非 owner 列表入口校验 created_at 保留与私有字段脱敏边界
+    const leaderHttp = new GatewayClient(rt.url, { token: cMuse.token });
+    const leaderAgentsRes = await leaderHttp.get("/api/v1/agents");
+    assert.equal(leaderAgentsRes.ok, true);
+
+    const mcpLeaderAgents = await callMcp(rt.url, museOa, {
+      jsonrpc: "2.0",
+      id: 1251,
+      method: "tools/call",
+      params: { name: "a2a_list_agents", arguments: {} },
+    });
+    assert.equal(mcpLeaderAgents.status, 200);
+    assert.equal(mcpLeaderAgents.json?.result?.isError, false);
+    const mcpLeaderAgentsPayload = JSON.parse(mcpLeaderAgents.json.result.content[0].text);
+
+    const mcpCtlAgents = await callMcp(rt.url, ctlOa, {
+      jsonrpc: "2.0",
+      id: 1252,
+      method: "tools/call",
+      params: { name: "a2a_list_agents", arguments: {} },
+    });
+    assert.equal(mcpCtlAgents.status, 200);
+    assert.equal(mcpCtlAgents.json?.result?.isError, false);
+    const mcpCtlAgentsPayload = JSON.parse(mcpCtlAgents.json.result.content[0].text);
+
+    const forbiddenPrivateFields = [
+      "updated_at",
+      "note",
+      "token_prefix",
+      "has_token",
+      "webhook_url",
+      "webhook_secret_masked",
+      "webhook_has_secret",
+      "approval_policy",
+      "metadata",
+    ];
+    for (const [label, list] of [
+      ["Leader HTTP GET /api/v1/agents", leaderAgentsRes.agents],
+      ["Leader MCP a2a_list_agents", mcpLeaderAgentsPayload.agents],
+      ["Controller MCP a2a_list_agents", mcpCtlAgentsPayload.agents],
+    ]) {
+      const byId = Object.fromEntries(list.map((a) => [a.id, a]));
+      assert.equal(byId["b-early"]?.created_at, 100, `${label} 应保留 b-early.created_at===100`);
+      assert.equal(byId["a-late"]?.created_at, 500, `${label} 应保留 a-late.created_at===500`);
+      assert.equal(byId["b-early"].created_at, stateAgentsById["b-early"].created_at);
+      assert.equal(byId["a-late"].created_at, stateAgentsById["a-late"].created_at);
+      assert.equal(byId["muse"]?.created_at, stateAgentsById["muse"].created_at);
+      for (const ag of list) {
+        for (const field of forbiddenPrivateFields) {
+          assert.equal(
+            Object.prototype.hasOwnProperty.call(ag, field),
+            false,
+            `${label} 非 owner 对象(${ag.id}) 不得泄露私有字段 ${field}`
+          );
+        }
+      }
+    }
+
+    // B2: 5 入口 suggested_agents 逐模板逐键完全一致
+    const ownerPlaybooksRes = await owner.get("/api/v1/playbooks");
+    assert.equal(ownerPlaybooksRes.ok, true);
+
+    const leaderHttpPlaybooksRes = await leaderHttp.get("/api/v1/playbooks");
+    assert.equal(leaderHttpPlaybooksRes.ok, true);
+
+    const mcpLeaderPlaybooks = await callMcp(rt.url, museOa, {
+      jsonrpc: "2.0",
+      id: 1253,
+      method: "tools/call",
+      params: { name: "a2a_list_playbooks", arguments: {} },
+    });
+    assert.equal(mcpLeaderPlaybooks.status, 200);
+    assert.equal(mcpLeaderPlaybooks.json?.result?.isError, false);
+    const mcpLeaderPlaybooksPayload = JSON.parse(mcpLeaderPlaybooks.json.result.content[0].text);
+
+    const mcpCtlPlaybooks = await callMcp(rt.url, ctlOa, {
+      jsonrpc: "2.0",
+      id: 1254,
+      method: "tools/call",
+      params: { name: "a2a_list_playbooks", arguments: {} },
+    });
+    assert.equal(mcpCtlPlaybooks.status, 200);
+    assert.equal(mcpCtlPlaybooks.json?.result?.isError, false);
+    const mcpCtlPlaybooksPayload = JSON.parse(mcpCtlPlaybooks.json.result.content[0].text);
+
+    const mapSuggestions = (pbs) => Object.fromEntries(pbs.map((p) => [p.id, p.suggested_agents]));
+    const expectedFromState = mapSuggestions(stateRes.playbooks);
+
+    assert.deepEqual(Object.keys(expectedFromState).sort(), [
+      "content-pipeline",
+      "feature-dev",
+      "multi-review",
+      "research-synth",
+    ]);
+    assert.deepEqual(expectedFromState["feature-dev"], {
+      plan: ["b-early"],
+      ui: ["b-early"],
+      code: ["b-early"],
+      verify: ["a-late"],
+    });
+    assert.deepEqual(expectedFromState["research-synth"], {
+      gather: ["b-early", "a-late"],
+      synthesize: ["muse"],
+    });
+    assert.deepEqual(expectedFromState["multi-review"], {
+      perspectives: ["b-early", "a-late"],
+      compare: ["muse"],
+    });
+    assert.deepEqual(expectedFromState["content-pipeline"], {
+      draft: ["b-early"],
+      polish: ["b-early"],
+    });
+
+    assert.deepEqual(mapSuggestions(ownerPlaybooksRes.playbooks), expectedFromState);
+    assert.deepEqual(mapSuggestions(leaderHttpPlaybooksRes.playbooks), expectedFromState);
+    assert.deepEqual(mapSuggestions(mcpLeaderPlaybooksPayload.playbooks), expectedFromState);
+    assert.deepEqual(mapSuggestions(mcpCtlPlaybooksPayload.playbooks), expectedFromState);
+
+    // B3: 非 owner GET /api/v1/agents 返回数组及其 reverse() 直接传入 suggestAgentsForPlaybook，与 /state 完全一致
+    const publicForward = leaderAgentsRes.agents;
+    const publicReversed = [...publicForward].reverse();
+    for (const pb of stateRes.playbooks) {
+      assert.deepEqual(suggestAgentsForPlaybook(pb, publicForward), expectedFromState[pb.id]);
+      assert.deepEqual(suggestAgentsForPlaybook(pb, publicReversed), expectedFromState[pb.id]);
+    }
+    assert.deepEqual(suggestAgentsForPlaybook(stateRes.playbooks.find((p) => p.id === "feature-dev"), publicForward).code, ["b-early"]);
+    assert.deepEqual(suggestAgentsForPlaybook(stateRes.playbooks.find((p) => p.id === "feature-dev"), publicReversed).code, ["b-early"]);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
