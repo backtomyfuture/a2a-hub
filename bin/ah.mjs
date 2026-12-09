@@ -25,6 +25,7 @@ import {
   resolveNoDeviceSetting,
   sanitizeSlug,
   saveWorkersJson,
+  validateWorkspaceName,
 } from "../src/core/config.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "../src/core/thinking.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
@@ -88,6 +89,12 @@ function parseDispatchOptions(flags) {
   if (flags.model !== undefined && flags.model !== true && !isValidModelInput(flags.model)) {
     throw new Error(`非法模型参数: ${String(flags.model).slice(0, 40)}`);
   }
+  if (flags.workspace !== undefined) {
+    if (flags.workspace === true) {
+      throw new Error("--workspace 需要指定工作区目录名");
+    }
+    out.workspace = validateWorkspaceName(String(flags.workspace));
+  }
   return out;
 }
 
@@ -112,7 +119,7 @@ const HELP_COMMANDS = {
   workers: `  ah workers <list | scan [--probe-models] | add | remove> [...]
       管理本机 workers.json 可执行 Worker 列表（查看、增量扫描新 CLI、新增、移除）`,
   task: `  ah task <create | relay | list | show | reply | cancel | stop | retry | resolve | delete> [...]
-      创建/接力任务支持 [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
+      创建/接力任务支持 [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
   workflow: `  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
       查看协作模板、发起横纵多步协作、确认卡点或打回修改（别名 ah flow）`,
   schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list>`,
@@ -590,7 +597,7 @@ async function main() {
       const targets = toRaw.split(",").map((s) => s.trim()).filter(Boolean);
       const inputText = String(flags.text || flags.prompt || flags.input || flags._.slice(3).join(" ") || "");
       if (!targets.length || !inputText) {
-        throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]");
+        throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]");
       }
       const dispatchOpts = parseDispatchOptions(flags);
       let coordinator;
@@ -646,7 +653,7 @@ async function main() {
       const toRaw = String(flags.to || "");
       const targets = toRaw.split(",").map((s) => s.trim()).filter(Boolean);
       if (!taskId || !targets.length) {
-        throw new Error("用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--model <m>] [--thinking <level>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file>]");
+        throw new Error("用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file>]");
       }
       const dispatchOpts = parseDispatchOptions(flags);
       const attachments = await uploadLocalAttachments(client, flags.attach, { taskId });

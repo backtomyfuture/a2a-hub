@@ -107,6 +107,8 @@ export function sendError(res, status, message, code = "error", extra = null) {
   if (extra && typeof extra === "object") {
     if (Array.isArray(extra.available_models)) payload.available_models = extra.available_models;
     if (extra.requested_model) payload.requested_model = extra.requested_model;
+    if (Array.isArray(extra.available_workspaces)) payload.available_workspaces = extra.available_workspaces;
+    if (extra.requested_workspace) payload.requested_workspace = extra.requested_workspace;
     if (Array.isArray(extra.constraints)) payload.constraints = extra.constraints;
     if (extra.details && typeof extra.details === "object") payload.details = extra.details;
   }

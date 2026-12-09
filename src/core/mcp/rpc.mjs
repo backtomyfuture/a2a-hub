@@ -119,6 +119,8 @@ async function handleSingleRpc(msg, ctx) {
         message: err?.message || String(err),
         ...(Array.isArray(err?.available_models) ? { available_models: err.available_models } : {}),
         ...(err?.requested_model ? { requested_model: err.requested_model } : {}),
+        ...(Array.isArray(err?.available_workspaces) ? { available_workspaces: err.available_workspaces } : {}),
+        ...(err?.requested_workspace ? { requested_workspace: err.requested_workspace } : {}),
         ...(Array.isArray(err?.constraints) ? { constraints: err.constraints } : {}),
         ...(err?.details && typeof err.details === "object" ? { details: err.details } : {}),
       };

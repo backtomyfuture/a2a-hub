@@ -16,6 +16,7 @@ import {
   normalizeThinkingLevel,
   normalizeThinkingLevelsList,
 } from "./thinking.mjs";
+import { listWorkspacesForWorker, normalizeWorkspacesList } from "./workspace.mjs";
 
 function readJsonIfExists(filePath, fallback = null) {
   try {
@@ -1775,9 +1776,13 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
   const {
     homeDir = os.homedir(),
     env = process.env,
+    platform = process.platform,
+    fsImpl = fs,
+    execFileSyncFn,
     commandError = undefined,
     capabilityCard = null,
     omitCapabilityCard = false,
+    workspaces = undefined,
   } = opts || {};
   const spec = findCliSpec(worker.platform || worker.key);
 
@@ -1801,6 +1806,15 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
 
   const includeCard = isNonEmptyCapabilityCard(card);
   const catalog = includeCard ? card.models : [];
+  const safeWorkspaces = Array.isArray(workspaces)
+    ? normalizeWorkspacesList(workspaces)
+    : listWorkspacesForWorker(worker, {
+        homeDir,
+        env,
+        platform,
+        fsImpl,
+        ...(execFileSyncFn ? { execFileSyncFn } : {}),
+      });
   return {
     key: worker.key,
     name: worker.name || worker.key,
@@ -1808,6 +1822,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     platform: worker.platform || "cli",
     summary: worker.summary || "",
     tools: Array.isArray(worker.tools) ? worker.tools : [],
+    workspaces: safeWorkspaces,
     metadata: baseMeta,
     approval_policy: worker.approval_policy || "never",
     enabled: worker.enabled !== false,

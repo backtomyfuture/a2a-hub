@@ -22,20 +22,25 @@ export class SessionStore {
     return readJsonIfExists(this._path(contextId, workerKey), null);
   }
 
-  save(contextId, workerKey, { sessionId, taskId, model } = {}) {
+  save(contextId, workerKey, { sessionId, taskId, model, workspace } = {}) {
     if (!contextId || !workerKey || !sessionId) return null;
     const prev = this.get(contextId, workerKey);
     const nextSid = String(sessionId);
-    // 仅当调用方未传 model 且沿用同一 session_id 时才继承旧模型；切换新会话或显式传空模型时按新请求更新
+    // 仅当调用方未传 model/workspace 且沿用同一 session_id 时才继承旧值；切换新会话或显式传空时按新请求更新
     const nextModel =
       model !== undefined
         ? String(model || "")
         : (prev?.session_id === nextSid ? String(prev?.model || "") : "");
+    const nextWorkspace =
+      workspace !== undefined
+        ? String(workspace || "")
+        : (prev?.session_id === nextSid ? String(prev?.workspace || "") : "");
     const record = {
       context_id: String(contextId),
       worker_key: String(workerKey),
       session_id: nextSid,
       model: nextModel,
+      workspace: nextWorkspace,
       last_task_id: String(taskId || ""),
       task_count: (prev?.task_count || 0) + 1,
       updated_at: Date.now(),

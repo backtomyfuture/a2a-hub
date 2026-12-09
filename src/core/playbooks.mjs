@@ -4,6 +4,7 @@
 
 import { clampTimeoutSec, controlKeysIn, sanitizeSlug } from "./config.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
+import { validateWorkspaceName } from "./workspace.mjs";
 
 export const BUILTIN_PLAYBOOKS = [
   {
@@ -221,6 +222,7 @@ export function normalizePlaybookSteps(rawSteps) {
     const model = String(raw.model || "").trim();
     const rawThinking = raw.thinking_level !== undefined ? raw.thinking_level : raw.thinkingLevel;
     const thinkingLevel = normalizeThinkingLevel(rawThinking, { strict: true });
+    const workspace = validateWorkspaceName(raw.workspace ?? "");
     const hasTimeout = raw.timeout_sec !== undefined && raw.timeout_sec !== null && raw.timeout_sec !== "";
     const hasRetries = raw.max_retries !== undefined && raw.max_retries !== null && raw.max_retries !== "";
     const stepTimeoutSec =
@@ -251,6 +253,7 @@ export function normalizePlaybookSteps(rawSteps) {
       gate: raw.gate === true,
       ...(model ? { model } : {}),
       ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}),
+      ...(workspace ? { workspace } : {}),
       ...(stepTimeoutSec !== undefined ? { timeout_sec: stepTimeoutSec } : {}),
       ...(stepMaxRetries !== undefined ? { max_retries: stepMaxRetries } : {}),
       ...(rawParams && Object.keys(rawParams).length ? { params: rawParams } : {}),

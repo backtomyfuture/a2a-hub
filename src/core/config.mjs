@@ -351,3 +351,13 @@ export {
   validateWorkerCommand,
   whichBinary,
 } from "./cli-catalog.mjs";
+
+export {
+  isSafeWorkspaceName,
+  listWorkspacesForWorker,
+  normalizeWorkspacesList,
+  resolveDefaultDocumentsDir,
+  resolveWorkerWorkspaceRoot,
+  resolveWorkspaceDir,
+  validateWorkspaceName,
+} from "./workspace.mjs";

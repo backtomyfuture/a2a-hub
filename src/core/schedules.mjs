@@ -4,7 +4,7 @@
 // 2. driver = 'edge'（外部自管）：Bot 或脚本按自身定时器运行，跑完报一次状态（成功/空转仅记打卡账本不刷屏线程，失败或带附件才归档任务并告警）。
 
 import { randomId } from "../store/db.mjs";
-import { assertAgentAcceptsDispatch, resolveEffectiveDispatchConfig, validateAgentModelDispatch } from "./capabilities.mjs";
+import { assertAgentAcceptsDispatch, resolveEffectiveDispatchConfig, validateAgentModelDispatch, validateAgentWorkspaceDispatch } from "./capabilities.mjs";
 import { clampTimeoutSec, controlKeysIn, sanitizeSlug } from "./config.mjs";
 import {
   isCoordinatorRequested,
@@ -16,6 +16,7 @@ import {
 import { makeHttpError } from "./errors.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
+import { validateWorkspaceName } from "./workspace.mjs";
 import {
   DEFAULT_TIMEZONE,
   defaultHubTimezone,
@@ -83,7 +84,7 @@ function canonicalCheckTarget(chk, params = {}) {
   );
 }
 
-const HUB_STEP_ALLOWED_KEYS = new Set(["name", "agents", "instruction", "gate", "model", "thinking_level"]);
+const HUB_STEP_ALLOWED_KEYS = new Set(["name", "agents", "instruction", "gate", "model", "thinking_level", "workspace"]);
 export const DEPRECATED_HUB_TEMPLATE_KEYS = new Set([
   "mode",
   "playbook_id",
@@ -107,6 +108,7 @@ const TOP_TEMPLATE_KEYS = new Set([
   "title",
   "model",
   "thinking_level",
+  "workspace",
   "timeout_sec",
   "max_retries",
   "priority",
@@ -317,6 +319,7 @@ export class ScheduleService {
           gate: Boolean(st?.gate),
           model: String(st?.model || "").trim(),
           thinking_level: normalizeThinkingLevel(st?.thinking_level ?? "", { strict: false }),
+          ...(st?.workspace ? { workspace: String(st.workspace).trim() } : {}),
           ...(Object.keys(safeParams).length ? { params: safeParams } : {}),
         };
       })
@@ -1112,6 +1115,9 @@ export class ScheduleService {
     const topTimeoutSec = tpl.timeout_sec;
     const topThinking = tpl.thinking_level !== undefined ? normalizeThinkingLevel(tpl.thinking_level, { strict: true }) : "";
     const topModel = assertOptionalString(tpl.model, "model", "invalid_model");
+    const topWorkspace = tpl.workspace !== undefined && tpl.workspace !== null
+      ? validateWorkspaceName(assertOptionalString(tpl.workspace, "workspace", "invalid_workspace"))
+      : "";
     const safeParams = tpl.params && typeof tpl.params === "object" ? { ...tpl.params } : null;
 
     // 方案 B 铁律：多步定时严禁顶层传 model / thinking_level 一刀切覆盖，必须配置在对应步骤或收尾步
@@ -1176,6 +1182,9 @@ export class ScheduleService {
         const stepThinking = raw.thinking_level !== undefined
           ? normalizeThinkingLevel(raw.thinking_level, { strict: true })
           : "";
+        const stepWorkspace = raw.workspace !== undefined && raw.workspace !== null
+          ? validateWorkspaceName(assertOptionalString(raw.workspace, `第 ${idx + 1} 步工作区`, "invalid_workspace"))
+          : "";
         return {
           name: stepName,
           agents: dedupAgents,
@@ -1183,6 +1192,7 @@ export class ScheduleService {
           ...(raw.gate === true ? { gate: true } : {}),
           ...(stepModel ? { model: stepModel } : {}),
           ...(stepThinking ? { thinking_level: stepThinking } : {}),
+          ...(stepWorkspace ? { workspace: stepWorkspace } : {}),
         };
       });
     } else {
@@ -1202,6 +1212,7 @@ export class ScheduleService {
         instruction: "",
         ...(topModel ? { model: topModel } : {}),
         ...(topThinking ? { thinking_level: topThinking } : {}),
+        ...(topWorkspace ? { workspace: topWorkspace } : {}),
       }];
     }
 
@@ -1212,6 +1223,7 @@ export class ScheduleService {
       ...(ns.gate ? { gate: true } : {}),
       ...(ns.model ? { model: ns.model } : {}),
       ...(ns.thinking_level ? { thinking_level: ns.thinking_level } : {}),
+      ...(ns.workspace ? { workspace: ns.workspace } : {}),
     }));
 
     const summarizeBy = assertOptionalString(tpl.summarize_by, "summarize_by");
@@ -1229,7 +1241,7 @@ export class ScheduleService {
 
     // 保存时全步模型预检（Fail-Closed）：仅校验模型目录合法性，不带入临时 blocking 约束，
     // 避免目标 Agent 临时受限时误拦改名/改周期/暂停等与模型无关的编辑保存。
-    const checkStepModels = (stepAgents, stepModel, stepThinking, stepLabel) => {
+    const checkStepModels = (stepAgents, stepModel, stepThinking, stepLabel, stepWorkspace = "") => {
       for (const aid of stepAgents) {
         const ag = this.store.getAgent(aid);
         if (!ag) continue;
@@ -1244,11 +1256,14 @@ export class ScheduleService {
           stepLabel,
           modelSource: resolved.model_source,
         });
+        if (stepWorkspace) {
+          validateAgentWorkspaceDispatch(ag, { workspace: stepWorkspace, stepLabel });
+        }
       }
     };
     for (let i = 0; i < canonicalSteps.length; i++) {
       const cs = canonicalSteps[i];
-      checkStepModels(cs.agents, cs.model || "", cs.thinking_level || "", `第 ${i + 1} 步（${cs.name}）`);
+      checkStepModels(cs.agents, cs.model || "", cs.thinking_level || "", `第 ${i + 1} 步（${cs.name}）`, cs.workspace || "");
     }
     if (summarizeBy) {
       checkStepModels([summarizeBy], summarizeModel, summarizeThinking, `第 ${canonicalSteps.length + 1} 步（收尾汇总）`);
@@ -1963,6 +1978,7 @@ export class ScheduleService {
           const finalGoalText = extBlock ? `${trustedGoal}\n\n${extBlock}` : trustedGoal;
           const stepModel = String(steps[0]?.model || "").trim();
           const stepThinking = normalizeThinkingLevel(steps[0]?.thinking_level ?? "", { strict: true });
+          const stepWorkspace = String(steps[0]?.workspace || "").trim();
           res = this.taskService.dispatchTasks({
             fromNode,
             to: [coordTarget],
@@ -1971,6 +1987,7 @@ export class ScheduleService {
             params: safeParams,
             model: stepModel,
             thinkingLevel: stepThinking,
+            workspace: stepWorkspace,
             priority: tpl.priority ?? 5,
             timeoutSec: tpl.timeout_sec,
             maxRetries: tpl.max_retries,
@@ -2013,6 +2030,7 @@ export class ScheduleService {
           params: tpl.params && typeof tpl.params === "object" ? tpl.params : {},
           model: tpl.model || "",
           thinkingLevel: edgeThinking,
+          workspace: tpl.workspace || "",
           priority: tpl.priority ?? 5,
           timeoutSec: tpl.timeout_sec,
           maxRetries: tpl.max_retries,

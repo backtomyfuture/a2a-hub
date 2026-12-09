@@ -27,7 +27,7 @@ Content-Type: application/json
 GET /api/v1/agents?enabled=1
 GET /api/v1/status/brief
 ```
-返回每个 Agent 的 `id`、`name`、`role`、`summary`（能力定位）、`default_model`、`default_model_invalid`（中台指定模型是否不在最新可用目录中）、`detected_model`（本机工具探测到的当前默认模型）、`default_thinking`、`detected_thinking`、`thinking_levels`（支持的思考等级列表）、`models` / `model_catalog`、`online`、`enabled`、`queue_depth`（当前排队任务数）与 `active_task_id`；支持 `?enabled=1` / `?online=1` 过滤（响应中 `skills` 仅为兼容旧客户端保留的空数组，不参与派单；选人请依据 `name`、`role`、`summary`、`online`、`enabled`、`queue_depth` 与模型/思考能力，不要按技能标签选人）。`GET /api/v1/status/brief`（MCP 对应 `a2a_inspect(view="overview")`）可一跳获取中台健康简报（在线/离线设备、待审批/待回复与异常定时）。只向 `enabled: true` 的节点派单；跨电脑节点无需关心其物理路由，中台自动通过设备通道送达。
+返回每个 Agent 的 `id`、`name`、`role`、`summary`（能力定位）、`default_model`、`default_model_invalid`（中台指定模型是否不在最新可用目录中）、`detected_model`（本机工具探测到的当前默认模型）、`default_thinking`、`detected_thinking`、`thinking_levels`（支持的思考等级列表）、`models` / `model_catalog`、`workspaces`（电脑 Worker 上报的可用工作区一级子目录名列表）、`online`、`enabled`、`queue_depth`（当前排队任务数）与 `active_task_id`；支持 `?enabled=1` / `?online=1` 过滤（响应中 `skills` 仅为兼容旧客户端保留的空数组，不参与派单；选人请依据 `name`、`role`、`summary`、`online`、`enabled`、`queue_depth` 与模型/思考能力，不要按技能标签选人）。`GET /api/v1/status/brief`（MCP 对应 `a2a_inspect(view="overview")`）可一跳获取中台健康简报（在线/离线设备、待审批/待回复与异常定时）。只向 `enabled: true` 的节点派单；跨电脑节点无需关心其物理路由，中台自动通过设备通道送达。
 
 ## 3. 单点派单与多 Agent 并发扇出
 ```http
@@ -40,10 +40,12 @@ Content-Type: application/json
   "input_text": "请各自检查并发回报...",
   "context_id": "<可选：沿用已有线程实现多轮上下文共享>",
   "thinking_level": "<可选：留空跟随默认，或 off/low/medium/high/max>",
+  "workspace": "<可选：目标 Agent 上报 workspaces 中的一级子目录名>",
   "priority": 7
 }
 ```
 - `thinking_level` 为可选参数（`off` / `low` / `medium` / `high` / `max`，留空跟随目标 Agent 或本机工具自身默认）；多目标派单时各节点按自身支持的 `thinking_levels` 自动映射，不支持独立思考参数的工具会自动忽略而不报错。
+- `workspace` 为可选参数：仅传目标 Agent `workspaces` 列表中的一级子目录名（禁止传路径或 `..`），不在列表或目标未上报 `workspaces` 时会被 Hub 400 拒绝；同一 `context_id` 切换 `workspace` 时自动开启全新会话以免串台。
 - `to` 传多个 Agent ID 时，Hub 会在同一个 `context_id` 下原子创建多条子任务并各自追踪状态；多目标列表中若含任一已暂停（`enabled: false`）节点，整笔请求会被 `409` 拒绝。
 - 若同时传入 `"summarize_by": "<汇总Agent_ID>"`（需 `to` 不少于 2 个目标），中台会在所有节点完成后自动把结果与附件交给指定 Agent 汇总成最终结论，并返回 `workflow_run`。
 - **场景模板与多步接力（Playbooks & Relay）**：

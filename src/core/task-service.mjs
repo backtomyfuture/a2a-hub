@@ -28,6 +28,7 @@ import {
   normalizeStructuredConfirmFields,
 } from "./task-present.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
+import { validateWorkspaceName } from "./workspace.mjs";
 
 export const A2A_STATES = new Set([
   "submitted",
@@ -205,6 +206,7 @@ export class TaskService {
     fileIds = [],
     model = "",
     thinkingLevel = "",
+    workspace = "",
     priority = 5,
     source = "direct",
     scheduleId = null,
@@ -220,11 +222,11 @@ export class TaskService {
     this.store.db.prepare(`
       INSERT INTO tasks (
         id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, input_text,
-        params_json, attachments_json, model, thinking_level, state, priority, source, schedule_id,
+        params_json, attachments_json, model, thinking_level, workspace, state, priority, source, schedule_id,
         progress_json, receipt_json, error_message, retry_count, max_retries, timeout_sec,
         claimed_by, claimed_at, lease_until,
         created_at, updated_at, completed_at, changed_seq
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, NULL, 0, ?, ?, NULL, NULL, NULL, ?, ?, NULL, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', NULL, NULL, 0, ?, ?, NULL, NULL, NULL, ?, ?, NULL, ?)
     `).run(
       taskId,
       String(contextId),
@@ -239,6 +241,7 @@ export class TaskService {
       JSON.stringify(attachments || []),
       String(model || ""),
       String(thinkingLevel || ""),
+      String(workspace || ""),
       initialState,
       Number(priority || 5),
       String(source || "direct"),
@@ -260,6 +263,7 @@ export class TaskService {
         title: String(title || ""),
         model: String(model || ""),
         thinking_level: String(thinkingLevel || ""),
+        ...(workspace ? { workspace: String(workspace) } : {}),
         params: params || {},
         to_agent_id: agent.id,
       },
@@ -382,6 +386,7 @@ export class TaskService {
     model = "",
     thinkingLevel = "",
     thinking_level = "",
+    workspace = "",
     priority = 5,
     contextId = "",
     parentTaskId = null,
@@ -409,6 +414,7 @@ export class TaskService {
     if (!isValidModelInput(model)) {
       throw makeHttpError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
     }
+    const normWorkspace = validateWorkspaceName(workspace);
 
     const forbidden = controlKeysIn(params);
     if (forbidden.length) {
@@ -540,6 +546,7 @@ export class TaskService {
         assertAgentAcceptsDispatch(agent, {
           model: resolved.effective_model,
           thinkingLevel: resolved.effective_thinking,
+          workspace: normWorkspace,
           modelSource: resolved.model_source,
         });
 
@@ -614,6 +621,7 @@ export class TaskService {
           fileIds,
           model: chosenModel,
           thinkingLevel: chosenThinking,
+          workspace: normWorkspace,
           priority: safePriority,
           source: effectiveSource,
           scheduleId: effectiveScheduleId,
@@ -1754,6 +1762,7 @@ export class TaskService {
     model = undefined,
     thinkingLevel = undefined,
     thinking_level = undefined,
+    workspace = undefined,
     now = Date.now(),
   } = {}) {
     return this.store.transaction(() => {
@@ -1830,6 +1839,7 @@ export class TaskService {
         actor,
         model: model !== undefined ? (model === null ? "" : model) : task.model,
         thinkingLevel: effectiveThinking,
+        workspace: workspace !== undefined ? (workspace === null ? "" : workspace) : (task.workspace || ""),
         priority: task.priority,
         contextId: task.context_id,
         parentTaskId: task.id,
@@ -2341,7 +2351,7 @@ export class TaskService {
       taskArgs.push(stateFilter);
     }
     const summaryCols = !includeTasks
-      ? `id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, model, thinking_level, state, priority, source, schedule_id,
+      ? `id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, model, thinking_level, workspace, state, priority, source, schedule_id,
          CASE WHEN attachments_json IS NOT NULL AND json_valid(attachments_json) AND json_type(attachments_json) = 'array' THEN json_array_length(attachments_json) ELSE 0 END AS input_attachment_count,
          CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
          (receipt_json IS NOT NULL) AS has_receipt,

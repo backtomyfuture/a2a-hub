@@ -64,6 +64,7 @@ const SCHEDULE_TEMPLATE_KEYS = [
   "coordinator",
   "model",
   "thinking_level",
+  "workspace",
   "priority",
   "timeout_sec",
   "max_retries",
@@ -433,6 +434,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         priority: args.priority,
         model: args.model || "",
         thinkingLevel: args.thinking_level ?? "",
+        workspace: args.workspace ?? "",
         ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
         ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
       });
@@ -467,6 +469,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           priority: args.priority,
           model: args.model || "",
           thinkingLevel: args.thinking_level ?? "",
+          workspace: args.workspace ?? "",
           ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
           ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
         })
@@ -482,6 +485,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           priority: args.priority,
           model: args.model || "",
           thinkingLevel: args.thinking_level ?? "",
+          workspace: args.workspace ?? "",
           params: args.params || {},
           attachments: Array.isArray(args.attachments) ? args.attachments : [],
           actor: ctx.rawActor,
@@ -569,6 +573,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       actor: ctx.rawActor,
       contextId: args.context_id || "",
       thinkingLevel: args.thinking_level ?? "",
+      workspace: args.workspace ?? "",
       ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
       ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
     });
@@ -1159,7 +1164,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       }
       for (const k of SCHEDULE_TEMPLATE_KEYS) {
         if (args[k] === undefined) continue;
-        if (k === "input_text" || k === "summarize_by" || k === "summarize_prompt" || k === "summarize_model" || k === "model") {
+        if (k === "input_text" || k === "summarize_by" || k === "summarize_prompt" || k === "summarize_model" || k === "model" || k === "workspace") {
           baseTpl[k] = String(args[k] ?? "").trim();
         } else {
           baseTpl[k] = args[k];

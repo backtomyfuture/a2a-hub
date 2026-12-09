@@ -44,6 +44,7 @@ import {
 import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
 import { normalizeThinkingLevel } from "../core/thinking.mjs";
+import { resolveWorkspaceDir } from "../core/workspace.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
 import {
   buildTaskPrompt,
@@ -69,6 +70,8 @@ const DEFAULT_CONFIG_WATCH_INTERVAL_MS = 5000;
 const PROBE_DEGRADE_FAILURE_THRESHOLD = 3;
 const T3_THREAD_NOT_FOUND_RE = /\bthread\b[^\n]*not\s+found/i;
 const T3_WAITING_STDERR_RE = /is waiting for an answer/i;
+const T3_PROJECT_NOT_MATCHED_RE = /No T3 Code project matches/i;
+const T3_PROJECT_ALREADY_EXISTS_RE = /already\s+(?:exists|registered)/i;
 const T3_SAFE_THREAD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
 const T3_SHOW_TIMEOUT_MS = 5000;
 
@@ -86,11 +89,14 @@ function extractT3BaseDirFromCommand(command) {
   return "";
 }
 
-// 只读查询 T3 线程最近消息与待审批计数（用于 waiting/exit 2 时补齐提问内容，失败静默返回 null）。
-async function defaultInspectT3Thread(worker, threadId, { signal = null } = {}) {
-  const tid = String(threadId || "").trim();
-  // 严格校验 threadId：阻止以 "-" 开头伪装 CLI flag 以及 Windows cmd.exe 元字符注入。
-  if (!tid || !T3_SAFE_THREAD_ID_RE.test(tid) || signal?.aborted) return null;
+async function runT3Subcommand(
+  worker,
+  subArgs,
+  { timeoutMs = T3_SHOW_TIMEOUT_MS, signal = null, execFileFn = execFile, platform = process.platform, env = process.env } = {}
+) {
+  if (signal?.aborted) {
+    return { missingBin: false, aborted: true, err: null, stdout: "", stderr: "" };
+  }
   const spec = findCliSpec("t3");
   const cmdBin = extractBinFromCommand(worker?.command || worker?.resume_command || "");
   const resolvedBin =
@@ -98,45 +104,99 @@ async function defaultInspectT3Thread(worker, threadId, { signal = null } = {}) 
     (spec ? resolveSpecBinary(spec) : "") ||
     cmdBin ||
     "";
-  if (!resolvedBin) return null;
+  if (!resolvedBin) {
+    return { missingBin: true, aborted: false, err: null, stdout: "", stderr: "" };
+  }
 
   const baseDir = extractT3BaseDirFromCommand(worker?.command || worker?.resume_command || "");
-  const args = [
-    "thread",
-    "show",
-    ...(baseDir ? ["--base-dir", baseDir] : []),
-    "--json",
-    "--messages",
-    "3",
-    tid,
-  ];
-  const isWinBatch = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolvedBin);
+  const args = baseDir
+    ? [...subArgs.slice(0, 2), "--base-dir", baseDir, ...subArgs.slice(2)]
+    : [...subArgs];
+  const isWinBatch = platform === "win32" && /\.(?:cmd|bat)$/i.test(resolvedBin);
   const nodeShim = isWinBatch ? resolveNodeCmdShim(resolvedBin) : null;
-  const execTarget = nodeShim ? nodeShim.node : isWinBatch ? (process.env.ComSpec || "cmd.exe") : resolvedBin;
+  const execTarget = nodeShim ? nodeShim.node : isWinBatch ? (env?.ComSpec || "cmd.exe") : resolvedBin;
   const execArgs = nodeShim ? [...nodeShim.args, ...args] : isWinBatch ? ["/d", "/c", resolvedBin, ...args] : args;
-  const env = buildProcEnv(process.env, process.platform);
+  const procEnv = buildProcEnv(env, platform);
 
   return await new Promise((resolve) => {
     try {
-      execFile(
+      execFileFn(
         execTarget,
         execArgs,
         {
-          timeout: T3_SHOW_TIMEOUT_MS,
+          timeout: timeoutMs,
           maxBuffer: 512 * 1024,
           windowsHide: true,
-          env,
+          env: procEnv,
           ...(signal ? { signal } : {}),
         },
-        (err, out) => {
-          if (err) return resolve(null);
-          resolve(parseT3ThreadShowOutput(out));
+        (err, out, errOut) => {
+          resolve({
+            missingBin: false,
+            aborted: Boolean(signal?.aborted),
+            err: err || null,
+            stdout: String(out || ""),
+            stderr: String(errOut || ""),
+          });
         }
       );
-    } catch {
-      resolve(null);
+    } catch (err) {
+      resolve({ missingBin: false, aborted: Boolean(signal?.aborted), err, stdout: "", stderr: "" });
     }
   });
+}
+
+// 仅在指定 workspace 首次启动 T3 线程前探测项目是否已登记；未登记时自动执行 t3 project add。
+export async function defaultEnsureT3Project(
+  worker,
+  projectPath,
+  { signal = null, execFileFn = execFile, platform = process.platform, env = process.env } = {}
+) {
+  const target = String(projectPath || "").trim();
+  if (!target || signal?.aborted) return { ok: false, added: false };
+
+  const listRes = await runT3Subcommand(worker, ["thread", "list", "--project", target, "--json"], {
+    timeoutMs: T3_SHOW_TIMEOUT_MS,
+    signal,
+    execFileFn,
+    platform,
+    env,
+  });
+  if (listRes.missingBin) return { ok: true, added: false, skipped: true };
+  if (listRes.aborted) return { ok: false, added: false };
+
+  const combinedList = `${listRes.stdout}\n${listRes.stderr}`;
+  if (!T3_PROJECT_NOT_MATCHED_RE.test(combinedList)) {
+    return { ok: true, added: false };
+  }
+
+  const addRes = await runT3Subcommand(worker, ["project", "add", target], {
+    timeoutMs: T3_SHOW_TIMEOUT_MS,
+    signal,
+    execFileFn,
+    platform,
+    env,
+  });
+  if (addRes.err && !addRes.aborted) {
+    const combinedAdd = `${addRes.stdout}\n${addRes.stderr}`.trim();
+    if (!T3_PROJECT_ALREADY_EXISTS_RE.test(combinedAdd)) {
+      throw new Error(`自动登记 T3 项目失败 (${target}): ${combinedAdd || addRes.err.message || "unknown error"}`);
+    }
+  }
+  return { ok: true, added: true };
+}
+
+// 只读查询 T3 线程最近消息与待审批计数（用于 waiting/exit 2 时补齐提问内容，失败静默返回 null）。
+async function defaultInspectT3Thread(worker, threadId, { signal = null } = {}) {
+  const tid = String(threadId || "").trim();
+  // 严格校验 threadId：阻止以 "-" 开头伪装 CLI flag 以及 Windows cmd.exe 元字符注入。
+  if (!tid || !T3_SAFE_THREAD_ID_RE.test(tid) || signal?.aborted) return null;
+  const res = await runT3Subcommand(worker, ["thread", "show", "--json", "--messages", "3", tid], {
+    timeoutMs: T3_SHOW_TIMEOUT_MS,
+    signal,
+  });
+  if (res.missingBin || res.err) return null;
+  return parseT3ThreadShowOutput(res.stdout);
 }
 
 function extractBinFromCommand(command) {
@@ -203,14 +263,21 @@ export class DeviceDaemon {
     probeDegradeThreshold = PROBE_DEGRADE_FAILURE_THRESHOLD,
     probeModelsFn = probeCliModelCatalog,
     inspectT3ThreadFn = undefined,
+    ensureT3ProjectFn = undefined,
     homeDir = os.homedir(),
     env = process.env,
+    platform = process.platform,
+    fsImpl = fs,
+    execFileSyncFn = undefined,
     manageLocalRetention = true,
     logger = console,
   } = {}) {
     this.configDir = configDir;
     this.homeDir = homeDir;
     this.env = env && typeof env === "object" ? env : process.env;
+    this.platform = platform;
+    this.fsImpl = fsImpl;
+    this.execFileSyncFn = execFileSyncFn;
     const cfg = loadConfigJson(configDir);
     this.deviceId = sanitizeSlug(deviceId || cfg.deviceId || os.hostname(), "device");
     this.hubUrl = String(hubUrl || cfg.hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
@@ -238,6 +305,10 @@ export class DeviceDaemon {
       inspectT3ThreadFn !== undefined
         ? inspectT3ThreadFn
         : (runner === runDetachedCommand ? defaultInspectT3Thread : null);
+    this.ensureT3ProjectFn =
+      ensureT3ProjectFn !== undefined
+        ? ensureT3ProjectFn
+        : (runner === runDetachedCommand ? defaultEnsureT3Project : null);
     this.manageLocalRetention = Boolean(manageLocalRetention);
     this.logger = logger;
 
@@ -373,10 +444,16 @@ export class DeviceDaemon {
         }
         const spec = findCliSpec(w.platform || w.key);
         const card = this._capabilityCards.get(w.key);
+        const wsOpts = {
+          homeDir: this.homeDir,
+          env: this.env,
+          platform: this.platform,
+          fsImpl: this.fsImpl,
+          ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
+        };
         if (isNonEmptyCapabilityCard(card)) {
           return enrichWorkerSyncEntry(w, {
-            homeDir: this.homeDir,
-            env: this.env,
+            ...wsOpts,
             commandError,
             capabilityCard: card,
           });
@@ -384,13 +461,12 @@ export class DeviceDaemon {
         // 探测还没成功，或这一次失败：不带能力卡，中台保留上一张成功的卡。
         if (!spec || spec.key === "t3" || spec.modelsCommand?.length) {
           return enrichWorkerSyncEntry(w, {
-            homeDir: this.homeDir,
-            env: this.env,
+            ...wsOpts,
             commandError,
             omitCapabilityCard: true,
           });
         }
-        return enrichWorkerSyncEntry(w, { homeDir: this.homeDir, env: this.env, commandError });
+        return enrichWorkerSyncEntry(w, { ...wsOpts, commandError });
       });
   }
 
@@ -663,15 +739,42 @@ export class DeviceDaemon {
 
     // SSOT 边界：执行端只认 Hub 下发的 task.model 与 task.thinking_level，绝不私自回退本地 worker.default_model / default_thinking
     const requestedModel = String(task.model || "").trim();
+    const requestedWorkspace = String(task.workspace || "").trim();
+    let resolvedWorkspaceDir = "";
+    if (requestedWorkspace) {
+      try {
+        resolvedWorkspaceDir = resolveWorkspaceDir(worker, requestedWorkspace, {
+          homeDir: this.homeDir,
+          env: this.env,
+          platform: this.platform,
+          fsImpl: this.fsImpl,
+          ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
+        });
+      } catch (err) {
+        await this.client.fail(task.id, {
+          error: err?.message || String(err),
+          retryable: false,
+          data: {
+            worker_key: worker.key,
+            workspace: requestedWorkspace,
+          },
+          ...claimTokenOpt,
+        });
+        return;
+      }
+    }
+
     const prevSess = this.sessionStore.get(task.context_id, worker.key);
     const prevModel = String(prevSess?.model || "").trim();
-    // 跨模型会话隔离：同上下文切换模型（含显式模型切回默认空模型）时严禁复用旧 CLI session，防止上下文与模型状态串台
+    const prevWorkspace = String(prevSess?.workspace || "").trim();
+    // 跨模型或跨工作区会话隔离：同上下文切换模型或工作区时严禁复用旧 CLI session，防止上下文串台
     const modelMismatch = Boolean(prevSess?.session_id && prevModel !== requestedModel);
+    const workspaceMismatch = Boolean(prevSess?.session_id && prevWorkspace !== requestedWorkspace);
     const isT3Worker = worker.platform === "t3" || worker.key === "t3";
     const executionHint = String(
       worker.prompt_hint || findCliSpec(worker.platform || worker.key)?.promptHint || ""
     ).trim();
-    const canResume = Boolean(prevSess?.session_id && worker.resume_command && !modelMismatch);
+    const canResume = Boolean(prevSess?.session_id && worker.resume_command && !modelMismatch && !workspaceMismatch);
     const hasNewAnswers = collectAnswersSinceLastQuestion(task.messages).length > 0;
     const resumeAfterQuestion = canResume && prevSess.last_task_id === task.id && hasNewAnswers;
     const resumeAfterReclaim = isT3Worker && canResume && prevSess.last_task_id === task.id && !hasNewAnswers;
@@ -694,7 +797,9 @@ export class DeviceDaemon {
     const expandedCwd = worker.cwd
       ? expandWorkerCwdPath(worker.cwd, { homeDir: this.homeDir, specKey: worker.platform || worker.key || "" })
       : "";
-    const cwd = expandedCwd && fs.existsSync(expandedCwd) ? expandedCwd : os.homedir();
+    const cwd = resolvedWorkspaceDir
+      ? resolvedWorkspaceDir
+      : (expandedCwd && fs.existsSync(expandedCwd) ? expandedCwd : os.homedir());
 
     // 租约只表示守护进程还活着，和任务超时分开。超时仍由 runner 到点杀进程。
     const hb = startTaskHeartbeat({
@@ -721,6 +826,7 @@ export class DeviceDaemon {
           AH_TASK_ID: task.id,
           AH_CONTEXT_ID: task.context_id,
           AH_RUN_DIR: curRunDir,
+          ...(requestedWorkspace ? { AH_WORKSPACE: requestedWorkspace } : {}),
         },
         {
           signal: hb.signal,
@@ -732,6 +838,11 @@ export class DeviceDaemon {
 
     let effectiveThinking = "";
     try {
+      let t3ProjectEnsured = false;
+      if (isT3Worker && resolvedWorkspaceDir && !canResume && typeof this.ensureT3ProjectFn === "function") {
+        await this.ensureT3ProjectFn(worker, resolvedWorkspaceDir, { signal: hb.signal });
+        t3ProjectEnsured = true;
+      }
       const planned = buildWorkerThinkingCommand({
         worker: workerForRender,
         model: requestedModel,
@@ -747,6 +858,7 @@ export class DeviceDaemon {
         model: requestedModel,
         thinkingLevel: rawThinking,
         homeDir: this.homeDir,
+        workspaceDir: resolvedWorkspaceDir,
       });
       let effectivePrevSessionId = canResume ? prevSess.session_id : "";
       let res = await runWorkerProcess(cmd, usesPromptArg, promptText, runDir);
@@ -761,6 +873,10 @@ export class DeviceDaemon {
           );
           this.sessionStore.delete(task.context_id, worker.key);
           effectivePrevSessionId = "";
+          if (resolvedWorkspaceDir && !t3ProjectEnsured && typeof this.ensureT3ProjectFn === "function") {
+            await this.ensureT3ProjectFn(worker, resolvedWorkspaceDir, { signal: hb.signal });
+            t3ProjectEnsured = true;
+          }
           const freshRun = await this._prepareRunDir(task, {
             executionHint,
             resumeAfterQuestion: false,
@@ -786,6 +902,7 @@ export class DeviceDaemon {
             model: requestedModel,
             thinkingLevel: rawThinking,
             homeDir: this.homeDir,
+            workspaceDir: resolvedWorkspaceDir,
           });
           res = await runWorkerProcess(freshCmd, freshUsesPromptArg, promptText, runDir);
         }
@@ -804,6 +921,7 @@ export class DeviceDaemon {
           sessionId: parsed.sessionId,
           taskId: task.id,
           model: requestedModel,
+          workspace: requestedWorkspace,
         });
       }
 
@@ -832,6 +950,7 @@ export class DeviceDaemon {
             actual_model: parsed.actualModel || threadInfo?.actualModel || "",
             thinking_level: rawThinking,
             effective_thinking: effectiveThinking,
+            ...(requestedWorkspace ? { workspace: requestedWorkspace } : {}),
             ...(threadInfo?.link ? { thread_link: threadInfo.link } : {}),
             ...(threadInfo?.status ? { thread_status: threadInfo.status } : {}),
           },
@@ -851,6 +970,7 @@ export class DeviceDaemon {
           data: {
             worker_key: worker.key,
             session_id: activeSessionId,
+            ...(requestedWorkspace ? { workspace: requestedWorkspace } : {}),
             ...(threadInfo?.link ? { thread_link: threadInfo.link } : {}),
             ...(threadInfo?.pendingRequestCount ? { pending_request_count: threadInfo.pendingRequestCount } : {}),
             code: res.code,
@@ -884,6 +1004,7 @@ export class DeviceDaemon {
           data: {
             code: res.code,
             signal: res.signal,
+            ...(requestedWorkspace ? { workspace: requestedWorkspace } : {}),
             ...(activeSessionId ? { session_id: activeSessionId } : {}),
             ...(threadInfo?.link ? { thread_link: threadInfo.link } : {}),
             ...(threadInfo?.status ? { thread_status: threadInfo.status } : {}),
