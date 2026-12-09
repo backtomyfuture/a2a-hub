@@ -169,9 +169,12 @@ export class WebhookDispatcher {
     }
 
     // 2) Leader 侧门铃：如果任务发起方是注册在 Hub 上的 Leader Agent，在阻塞或终态时回调通知
-    // 负责人异步协作的子任务由中台在全部终态后统一生成下一轮唤醒任务（task.created）通知，避免中途单子任务提前或重复响铃
+    // 负责人异步协作的子任务在正常终态时由中台汇总后统一生成下一轮唤醒任务（task.created）通知，
+    // 避免中途单子任务提前或重复响铃；但进入 input-required / auth-required 阻塞追问/审批时必须立即响铃通知发起方。
+    const isCoordSubtaskBlocked =
+      event.coordinatorSubtask && ["task.input_required", "task.auth_required"].includes(event.type);
     if (
-      !event.coordinatorSubtask &&
+      (!event.coordinatorSubtask || isCoordSubtaskBlocked) &&
       event.fromNode &&
       event.fromNode !== "owner" &&
       ["task.completed", "task.failed", "task.input_required", "task.auth_required", "task.rejected"].includes(event.type)

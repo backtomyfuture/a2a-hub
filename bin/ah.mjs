@@ -7,42 +7,24 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import {
-  DAEMON_VERSION,
-  defaultConfigDir,
-  detectDefaultModel,
-  detectDefaultThinking,
-  discoverLocalWorkers,
-  findCliSpec,
-  loadAppEnv,
-  loadConfigJson,
-  loadOwnerToken,
-  loadWorkersJson,
-  mergeDiscoveredWorkers,
-  probeCliModelCatalog,
-  readLiveHubUrl,
-  resolveClientToken,
-  resolveNoDeviceSetting,
-  sanitizeSlug,
-  saveWorkersJson,
-  validateWorkspaceName,
-} from "../src/core/config.mjs";
-import { isValidModelInput, normalizeThinkingLevel } from "../src/core/thinking.mjs";
-import { startHubRuntime } from "../src/core/hub-runtime.mjs";
-import { acquireDaemonLock } from "../src/core/daemon-lock.mjs";
-import { DeviceDaemon } from "../src/client/device-daemon.mjs";
-import { AgentDaemon } from "../src/client/agent-daemon.mjs";
-import { GatewayClient } from "../src/client/gateway-client.mjs";
-import { runInboxCommand, runPresentCommand, runScheduleCommand, uploadLocalAttachments } from "../src/client/inbox.mjs";
 import { parseSimpleFlags } from "../src/cli/flags.mjs";
-import { FILE_ID_RE, extractHubFileId, guessMimeByFilename } from "../src/store/files.mjs";
-import { parseMaxConcurrent, runAgentSetup, runDeviceJoin, runHubSetup, runInteractiveSetup } from "../src/cli/setup.mjs";
-import { runDoctor } from "../src/cli/doctor.mjs";
-import { runExpose } from "../src/cli/expose.mjs";
-import { service } from "../src/cli/service.mjs";
-import { update } from "../src/cli/update.mjs";
+
+const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+let _cachedVersion = "";
+
+function readPackageVersion() {
+  if (_cachedVersion) return _cachedVersion;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, "package.json"), "utf8"));
+    _cachedVersion = String(pkg?.version || "2.0.0");
+  } catch {
+    _cachedVersion = "2.0.0";
+  }
+  return _cachedVersion;
+}
 
 // 若环境配置了 HTTP(S)_PROXY 且尚未启用 NODE_USE_ENV_PROXY=1，自动原地重启使内置 fetch 生效。
+// 仅对确实需要走网络/启动守护进程的子命令触发，避免离线命令（--version / --help / workers / service）双进程冷启动。
 function maybeReexecWithProxy() {
   if (process.env.NODE_USE_ENV_PROXY === "1" || process.env.__AH_PROXY_REEXEC === "1") return;
   const hasProxy = Boolean(
@@ -62,9 +44,7 @@ function maybeReexecWithProxy() {
   process.exit(res.status ?? 1);
 }
 
-maybeReexecWithProxy();
-
-function parseDispatchOptions(flags) {
+async function parseDispatchOptions(flags) {
   const out = {};
   if (flags.timeout !== undefined) {
     const n = flags.timeout === true || flags.timeout === "" ? NaN : Number(flags.timeout);
@@ -80,16 +60,20 @@ function parseDispatchOptions(flags) {
     }
     out.max_retries = Math.trunc(n);
   }
-  if (flags.thinking !== undefined) {
-    if (flags.thinking === true) {
-      throw new Error("--thinking 需要指定思考等级 (off/low/medium/high/max 或留空)");
+  if (flags.thinking !== undefined || flags.model !== undefined) {
+    const { isValidModelInput, normalizeThinkingLevel } = await import("../src/core/thinking.mjs");
+    if (flags.thinking !== undefined) {
+      if (flags.thinking === true) {
+        throw new Error("--thinking 需要指定思考等级 (off/low/medium/high/max 或留空)");
+      }
+      out.thinking_level = normalizeThinkingLevel(flags.thinking, { strict: true });
     }
-    out.thinking_level = normalizeThinkingLevel(flags.thinking, { strict: true });
-  }
-  if (flags.model !== undefined && flags.model !== true && !isValidModelInput(flags.model)) {
-    throw new Error(`非法模型参数: ${String(flags.model).slice(0, 40)}`);
+    if (flags.model !== undefined && flags.model !== true && !isValidModelInput(flags.model)) {
+      throw new Error(`非法模型参数: ${String(flags.model).slice(0, 40)}`);
+    }
   }
   if (flags.workspace !== undefined) {
+    const { validateWorkspaceName } = await import("../src/core/workspace.mjs");
     if (flags.workspace === true) {
       throw new Error("--workspace 需要指定工作区目录名");
     }
@@ -149,7 +133,7 @@ const HELP_COMMANDS_ALL = {
 };
 
 function helpText({ all = false } = {}) {
-  const header = `a2a-hub v${DAEMON_VERSION} — 个人多 Agent 编排中台 CLI
+  const header = `a2a-hub v${readPackageVersion()} — 个人多 Agent 编排中台 CLI
 
 用法:`;
   if (!all) {
@@ -168,6 +152,16 @@ ${groups}
 }
 
 async function runDaemon({ configDir, flags = {} }) {
+  const {
+    DAEMON_VERSION,
+    loadAppEnv,
+    loadConfigJson,
+    loadOwnerToken,
+    resolveClientToken,
+    resolveNoDeviceSetting,
+    sanitizeSlug,
+  } = await import("../src/core/config.mjs");
+  const { acquireDaemonLock } = await import("../src/core/daemon-lock.mjs");
   const cfg = loadConfigJson(configDir);
   const mode = cfg.mode || "hub";
   const releaseLock = acquireDaemonLock(configDir);
@@ -201,6 +195,7 @@ async function runDaemon({ configDir, flags = {} }) {
 
   try {
     if (mode === "hub") {
+      const { startHubRuntime } = await import("../src/core/hub-runtime.mjs");
       const appEnv = { ...loadAppEnv(configDir), ...process.env };
       const noDevice = resolveNoDeviceSetting({ flags, env: appEnv, cfg });
       const rt = await startHubRuntime({
@@ -221,6 +216,7 @@ async function runDaemon({ configDir, flags = {} }) {
       }
       await new Promise(() => {}); // 阻塞保活直到收到退出信号
     } else if (mode === "device") {
+      const { DeviceDaemon } = await import("../src/client/device-daemon.mjs");
       const daemon = new DeviceDaemon({
         configDir,
         deviceId: cfg.deviceId || sanitizeSlug(os.hostname()),
@@ -232,6 +228,7 @@ async function runDaemon({ configDir, flags = {} }) {
       console.log(`✓ 设备节点 ${daemon.deviceId} 已连接 -> ${daemon.hubUrl}`);
       await daemon.start();
     } else if (mode === "agent") {
+      const { AgentDaemon } = await import("../src/client/agent-daemon.mjs");
       const daemon = new AgentDaemon({
         configDir,
         agentId: cfg.agentId,
@@ -252,16 +249,16 @@ async function runDaemon({ configDir, flags = {} }) {
   }
 }
 
+const OFFLINE_COMMANDS = new Set(["workers", "service", "mcp"]);
+
 async function main() {
   const argv = process.argv.slice(2);
   const flags = parseSimpleFlags(argv);
   const cmd = String(flags._[0] || "").trim();
   const restArgs = argv.slice(argv.indexOf(cmd) + 1);
-  const configDir = flags.config ? path.resolve(String(flags.config)) : defaultConfigDir();
-  const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
   if (flags.version || cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log(DAEMON_VERSION);
+    console.log(readPackageVersion());
     return 0;
   }
   if (!cmd || flags.help || flags.h || cmd === "help") {
@@ -269,7 +266,22 @@ async function main() {
     return 0;
   }
 
+  if (!OFFLINE_COMMANDS.has(cmd)) {
+    maybeReexecWithProxy();
+  }
+
+  const configDir = flags.config
+    ? path.resolve(String(flags.config))
+    : (process.env.AH_HOME && process.env.AH_HOME.trim()
+        ? path.resolve(process.env.AH_HOME.trim())
+        : path.join(os.homedir(), ".a2a-hub"));
+  const appDir = APP_DIR;
+
   if (cmd === "up") {
+    const [{ resolveNoDeviceSetting }, { parseMaxConcurrent, runHubSetup }] = await Promise.all([
+      import("../src/core/config.mjs"),
+      import("../src/cli/setup.mjs"),
+    ]);
     const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"]);
     const explicitNoDevice = flags["no-device"] !== undefined
       ? resolveNoDeviceSetting({ flags })
@@ -287,6 +299,7 @@ async function main() {
       maxConcurrent,
     });
     if (flags.service) {
+      const { service } = await import("../src/cli/service.mjs");
       return await service(
         configDir,
         { scope: flags.system ? "system" : flags.user ? "user" : "auto" },
@@ -298,6 +311,7 @@ async function main() {
   }
 
   if (cmd === "join") {
+    const { parseMaxConcurrent, runAgentSetup, runDeviceJoin } = await import("../src/cli/setup.mjs");
     const agentArgUrl = typeof flags.agent === "string" && /^https?:\/\//i.test(flags.agent) ? flags.agent : "";
     const joinUrl = flags._[1] || flags.hub || agentArgUrl;
     if (!joinUrl) throw new Error("用法: ah join http://[token@]<hub-host>:8787 [--device <name>] [--service]");
@@ -330,6 +344,7 @@ async function main() {
       });
     }
     if (flags.service) {
+      const { service } = await import("../src/cli/service.mjs");
       return await service(
         configDir,
         { scope: flags.system ? "system" : flags.user ? "user" : "auto" },
@@ -341,8 +356,10 @@ async function main() {
   }
 
   if (cmd === "setup") {
+    const { runInteractiveSetup } = await import("../src/cli/setup.mjs");
     await runInteractiveSetup({ configDir, flags });
     if (flags.service) {
+      const { service } = await import("../src/cli/service.mjs");
       return await service(
         configDir,
         { scope: flags.system ? "system" : flags.user ? "user" : "auto" },
@@ -357,6 +374,7 @@ async function main() {
   }
 
   if (cmd === "service") {
+    const { service } = await import("../src/cli/service.mjs");
     return await service(
       configDir,
       {
@@ -371,14 +389,17 @@ async function main() {
   }
 
   if (cmd === "expose") {
+    const { runExpose } = await import("../src/cli/expose.mjs");
     return await runExpose(configDir, restArgs);
   }
 
   if (cmd === "doctor") {
+    const { runDoctor } = await import("../src/cli/doctor.mjs");
     return await runDoctor({ configDir });
   }
 
   if (cmd === "update") {
+    const { update } = await import("../src/cli/update.mjs");
     return await update(appDir, {
       check: Boolean(flags.check),
       skipSkill: Boolean(flags["skip-skill"]),
@@ -387,18 +408,25 @@ async function main() {
   }
 
   if (cmd === "present") {
+    const { runPresentCommand } = await import("../src/client/inbox.mjs");
     return await runPresentCommand(restArgs, { configDir });
   }
 
   if (cmd === "inbox") {
+    const { runInboxCommand } = await import("../src/client/inbox.mjs");
     return await runInboxCommand(restArgs, { configDir });
   }
 
   if (cmd === "schedule") {
+    const { runScheduleCommand } = await import("../src/client/inbox.mjs");
     return await runScheduleCommand(restArgs, { configDir });
   }
 
   if (cmd === "agents") {
+    const [{ readLiveHubUrl, resolveClientToken }, { GatewayClient }] = await Promise.all([
+      import("../src/core/config.mjs"),
+      import("../src/client/gateway-client.mjs"),
+    ]);
     const sub = flags._[1] || "list";
     const client = new GatewayClient(flags.hub || readLiveHubUrl(configDir), {
       token: resolveClientToken(configDir, { explicitToken: flags.token, prefer: "auto" }),
@@ -424,6 +452,22 @@ async function main() {
   }
 
   if (cmd === "workers") {
+    const [cfgMod, thinkMod] = await Promise.all([
+      import("../src/core/config.mjs"),
+      import("../src/core/thinking.mjs"),
+    ]);
+    const {
+      detectDefaultModel,
+      detectDefaultThinking,
+      discoverLocalWorkers,
+      findCliSpec,
+      loadWorkersJson,
+      mergeDiscoveredWorkers,
+      probeCliModelCatalog,
+      sanitizeSlug,
+      saveWorkersJson,
+    } = cfgMod;
+    const { isValidModelInput, normalizeThinkingLevel } = thinkMod;
     const sub = flags._[1] || "list";
     const workers = loadWorkersJson(configDir);
     if (sub === "list") {
@@ -570,6 +614,11 @@ async function main() {
   }
 
   if (cmd === "task") {
+    const [{ readLiveHubUrl, resolveClientToken }, { GatewayClient }, { uploadLocalAttachments }] = await Promise.all([
+      import("../src/core/config.mjs"),
+      import("../src/client/gateway-client.mjs"),
+      import("../src/client/inbox.mjs"),
+    ]);
     const sub = flags._[1] || "list";
     const client = new GatewayClient(flags.hub || readLiveHubUrl(configDir), {
       token: resolveClientToken(configDir, { explicitToken: flags.token, prefer: "auto" }),
@@ -599,7 +648,7 @@ async function main() {
       if (!targets.length || !inputText) {
         throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]");
       }
-      const dispatchOpts = parseDispatchOptions(flags);
+      const dispatchOpts = await parseDispatchOptions(flags);
       let coordinator;
       const hasCoordFlag =
         Boolean(flags.coordinator) ||
@@ -655,7 +704,7 @@ async function main() {
       if (!taskId || !targets.length) {
         throw new Error("用法: ah task relay <task_id> --to <agent1[,agent2]> [--text <接力要求>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--summarize-by <agent>] [--attach <file|hub://files/id>]");
       }
-      const dispatchOpts = parseDispatchOptions(flags);
+      const dispatchOpts = await parseDispatchOptions(flags);
       const attachments = await uploadLocalAttachments(client, flags.attach, { taskId });
       const r = await client.relayTask(taskId, {
         to: targets,
@@ -742,6 +791,11 @@ async function main() {
   }
 
   if (cmd === "workflow" || cmd === "flow") {
+    const [{ readLiveHubUrl, resolveClientToken }, { GatewayClient }, { uploadLocalAttachments }] = await Promise.all([
+      import("../src/core/config.mjs"),
+      import("../src/client/gateway-client.mjs"),
+      import("../src/client/inbox.mjs"),
+    ]);
     const sub = flags._[1] || "list";
     const client = new GatewayClient(flags.hub || readLiveHubUrl(configDir), {
       token: resolveClientToken(configDir, { explicitToken: flags.token, prefer: "auto" }),
@@ -764,7 +818,7 @@ async function main() {
       if (!goalText) {
         throw new Error("用法: ah workflow start --playbook <id> --goal <任务目标> [--step-agents '{\"gather\":[\"a\",\"b\"]}'] [--skip ui] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]");
       }
-      const dispatchOpts = parseDispatchOptions(flags);
+      const dispatchOpts = await parseDispatchOptions(flags);
       let stepAgents = {};
       if (flags["step-agents"]) {
         stepAgents = JSON.parse(String(flags["step-agents"]));
@@ -845,6 +899,12 @@ async function main() {
   }
 
   if (cmd === "file") {
+    const [{ readLiveHubUrl, resolveClientToken }, { GatewayClient }, { FILE_ID_RE, extractHubFileId, guessMimeByFilename }] =
+      await Promise.all([
+        import("../src/core/config.mjs"),
+        import("../src/client/gateway-client.mjs"),
+        import("../src/store/files.mjs"),
+      ]);
     const sub = flags._[1] || "";
     const client = new GatewayClient(flags.hub || readLiveHubUrl(configDir), {
       token: resolveClientToken(configDir, { explicitToken: flags.token, prefer: "auto" }),
@@ -885,6 +945,7 @@ async function main() {
 
   if (cmd === "mcp") {
     // v2.0 已取消 stdio 桥接，直接给出 Streamable HTTP + OAuth 2.1 迁移指引而非通用未知命令报错。
+    const { readLiveHubUrl } = await import("../src/core/config.mjs");
     const hubAddr = flags.hub || readLiveHubUrl(configDir) || "http://127.0.0.1:8787";
     const mcpUrl = `${String(hubAddr).replace(/\/+$/, "")}/api/v1/mcp`;
     console.error(

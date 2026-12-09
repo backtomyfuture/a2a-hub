@@ -126,6 +126,8 @@ export function renderWorkerCommand({
   // 仅对本地 workers.json 中的原始命令模板展开 ~/...（如跨机预设保留的 ~/.t3/scratch），
   // 发生在替换 {prompt}/{session}/{model} 之前，绝不触碰用户输入内容。
   let rawTpl = expandCommandHomeTokens(String(tpl), {
+    ...(homeDir !== undefined ? { homeDir } : {}),
+    ...(env !== undefined ? { env } : {}),
     specKey: worker.platform || worker.key || "",
   });
   const hasThinkingToken = rawTpl.includes("{thinking_args}");
@@ -158,7 +160,11 @@ export function renderWorkerCommand({
   const resolvedCwd = explicitWorkspaceDir
     ? explicitWorkspaceDir
     : effectiveRawCwd
-      ? expandWorkerCwdPath(effectiveRawCwd, { specKey: worker.platform || worker.key || "" })
+      ? expandWorkerCwdPath(effectiveRawCwd, {
+          ...(homeDir !== undefined ? { homeDir } : {}),
+          ...(env !== undefined ? { env } : {}),
+          specKey: worker.platform || worker.key || "",
+        })
       : process.cwd();
 
   const replacements = new Map([
@@ -171,11 +177,41 @@ export function renderWorkerCommand({
     ["{cwd}", shellQuote(resolvedCwd)],
   ]);
 
-  const out = rawTpl.replace(
-    /\{(?:prompt|prompt_file|session|model_args|thinking_args|model|cwd)\}/g,
-    (token) => replacements.get(token) ?? token
-  );
-  return out.replace(/\s{2,}/g, " ").trim();
+  // 按已知占位符切分模板：只对非替换值的纯模板片段折叠多余空白，完整保留 {prompt} 等替换值内的换行与缩进。
+  const tokenRe = /\{(?:prompt|prompt_file|session|model_args|thinking_args|model|cwd)\}/g;
+  const parts = [];
+  let lastIdx = 0;
+  for (const match of rawTpl.matchAll(tokenRe)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIdx) {
+      parts.push({ isValue: false, text: rawTpl.slice(lastIdx, idx) });
+    }
+    const token = match[0];
+    const val = replacements.get(token) ?? token;
+    if (val !== "") {
+      parts.push({ isValue: true, text: val });
+    }
+    lastIdx = idx + token.length;
+  }
+  if (lastIdx < rawTpl.length) {
+    parts.push({ isValue: false, text: rawTpl.slice(lastIdx) });
+  }
+  const merged = [];
+  for (const part of parts) {
+    if (!part.isValue && merged.length > 0 && !merged[merged.length - 1].isValue) {
+      merged[merged.length - 1].text += part.text;
+    } else {
+      merged.push({ ...part });
+    }
+  }
+  for (let i = 0; i < merged.length; i++) {
+    if (!merged[i].isValue) {
+      merged[i].text = merged[i].text.replace(/\s{2,}/g, " ");
+      if (i === 0) merged[i].text = merged[i].text.replace(/^\s+/, "");
+      if (i === merged.length - 1) merged[i].text = merged[i].text.replace(/\s+$/, "");
+    }
+  }
+  return merged.map((part) => part.text).join("");
 }
 
 function tryParseJson(line) {
@@ -235,7 +271,41 @@ function pickModel(obj) {
   for (const c of candidates) {
     if (typeof c === "string" && c.trim()) return c.trim();
   }
+  // Claude Code 等单对象回执仅在 modelUsage 对象键中带出实际模型名
+  if (obj.modelUsage && typeof obj.modelUsage === "object" && !Array.isArray(obj.modelUsage)) {
+    const keys = Object.keys(obj.modelUsage)
+      .map((k) => k.trim())
+      .filter(Boolean);
+    if (keys.length === 1) return keys[0];
+    if (keys.length > 1) {
+      keys.sort((a, b) => Number(obj.modelUsage[b]?.costUSD || 0) - Number(obj.modelUsage[a]?.costUSD || 0));
+      return keys[0];
+    }
+  }
   return "";
+}
+
+function isPlainJsonObject(val) {
+  return Boolean(val && typeof val === "object" && !Array.isArray(val));
+}
+
+function mergeUsageRecord(prevUsage, nextUsageObj, totalCostUsd) {
+  const hasObj = isPlainJsonObject(nextUsageObj);
+  if (!hasObj && totalCostUsd === undefined) return prevUsage;
+  const out = prevUsage ? { ...prevUsage } : {};
+  if (hasObj) {
+    for (const [k, v] of Object.entries(nextUsageObj)) {
+      if (typeof v === "number" && Number.isFinite(v) && !/cost/i.test(k)) {
+        out[k] = (typeof out[k] === "number" && Number.isFinite(out[k]) ? out[k] : 0) + v;
+      } else if (v !== undefined) {
+        out[k] = v;
+      }
+    }
+  }
+  if (totalCostUsd !== undefined) {
+    out.total_cost_usd = totalCostUsd;
+  }
+  return out;
 }
 
 function parseEventList(events, raw) {
@@ -259,17 +329,24 @@ function parseEventList(events, raw) {
       actualModel = evModel;
     }
 
-    if (ev.is_error === true || ev.subtype === "failure" || ev.subtype === "error" || ev.type === "error") {
+    // 终态 result 明确声明 is_error: false 时，清除流中间曾出现的可恢复错误标记
+    if (ev.type === "result" && ev.is_error === false) {
+      isError = false;
+    } else if (ev.is_error === true || ev.subtype === "failure" || ev.subtype === "error" || ev.type === "error") {
       isError = true;
     }
 
-    if (ev.type === "result" && ev.result !== undefined) {
+    const resultExtracted =
+      ev.type === "result" && ev.result !== undefined
+        ? (extractContentText(ev.result) || (typeof ev.result === "string" ? ev.result : JSON.stringify(ev.result)))
+        : "";
+    if (ev.type === "result" && ev.result !== undefined && !(ev.is_error === true && !String(resultExtracted).trim())) {
       // 终态 result 字段已汇总最终答复，避免与前序 assistant 分片重复拼接
-      finalResultText = extractContentText(ev.result) || (typeof ev.result === "string" ? ev.result : JSON.stringify(ev.result));
+      finalResultText = resultExtracted;
     } else if (ev.type === "run_result" && typeof ev.text === "string") {
       finalResultText = ev.text;
     } else if (ev.type === "error" || (ev.type === "result" && ev.is_error === true)) {
-      // Amp 欠费等失败的 result 事件不带 result 字段，原因只在 error 里；漏取会回退成整段原始 JSONL
+      // Amp/Claude 失败的 result 事件不带 result 字段或 result 为空串，原因只在 error 里；漏取会回退成整段原始 JSONL
       const errCand = ev.error ?? ev.message ?? ev.text;
       const errTxt = errCand !== undefined ? (extractContentText(errCand) || (typeof errCand === "string" ? errCand : JSON.stringify(errCand))) : "";
       if (errTxt) finalResultText = errTxt;
@@ -293,7 +370,7 @@ function parseEventList(events, raw) {
     }
 
     if (ev.usage || ev.total_cost_usd !== undefined) {
-      lastUsage = ev.usage || { total_cost_usd: ev.total_cost_usd };
+      lastUsage = mergeUsageRecord(lastUsage, ev.usage, ev.total_cost_usd);
     }
   }
 
@@ -406,7 +483,45 @@ export function buildNeedsInputPrompt(parsed, { threadInfo = null, sessionId = "
   return `${refWithLink} 正在等待你的回答或批准。请打开 T3 Code 桌面端查看并处理；若仅为文字追问，也可直接在此回复，系统将作为下一条消息发给该线程。`;
 }
 
-export function formatCliFailure(parsed, stderr = "", code = 1) {
+const HARMLESS_STDERR_LINE_RE = /^(?:warning|ignored)\b/i;
+
+function extractMeaningfulStderrLines(stderrText) {
+  return String(stderrText || "")
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !HARMLESS_STDERR_LINE_RE.test(l));
+}
+
+function formatExitFallback({ code, signal, timedOut }) {
+  if (timedOut && signal) return `timed out (${signal})`;
+  if (timedOut) return "timed out";
+  if (signal) return `terminated by ${signal}`;
+  if (code !== null && code !== undefined) return `exit_code=${code}`;
+  return "process exited abnormally";
+}
+
+// 判定是否为可重试的瞬态故障（限流 429、临时网络抖动、502/503/504）；权限/欠费/参数错误与语义挂起一律不重试。
+export function isTransientCliFailure({ parsed = null, stderr = "", code = 1, signal = null, timedOut = false } = {}) {
+  if (timedOut || signal) return false;
+  if (code === 2 && parsed?.needsInput) return false;
+  // 仅扫描 stderr 与明确报错的结构化正文，绝不对普通回答内容中的 429/503 数字产生误判
+  const errText = parsed?.isError ? String(parsed?.text || "") : "";
+  const pool = `${errText}\n${String(stderr || "")}`.trim();
+  if (!pool) return false;
+  if (
+    /(?:HTTP|status|code|error)\s*[:=]?\s*(?:401|402|403)\b|\b(?:401\s+unauthorized|402\s+payment|403\s+forbidden)\b|unauthorized|forbidden|out of credits|invalid (?:api[_ ]?key|option|flag|argument)|unknown option|command not found|No T3 Code project matches|Pass modelSelection/i.test(
+      pool
+    )
+  ) {
+    return false;
+  }
+  return /(?:HTTP(?:\/[0-9.]+)?|status|status[_ ]?code|error)\s*[:=]?\s*(?:429|50[234])\b|\b(?:429\s+too many requests|502\s+bad gateway|503\s+service unavailable|504\s+gateway timeout)\b|too many requests|rate[_ ]limit(?:ed| exceeded)?|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|socket hang up|connection\s+reset|bad gateway|service unavailable|gateway timeout|overloaded_error|temporarily unavailable|network\s+(?:error|timeout)|fetch failed/i.test(
+    pool
+  );
+}
+
+export function formatCliFailure(parsed, stderr = "", code = 1, { signal = null, timedOut = false, maxLen = 1000 } = {}) {
   const errText = String(stderr || "").trim();
   const outText = String(parsed?.text || "").trim();
   const statusStr = String(parsed?.status || "").trim().toLowerCase();
@@ -414,22 +529,27 @@ export function formatCliFailure(parsed, stderr = "", code = 1) {
     Boolean(parsed?.structured) &&
     !parsed?.hasExtractedText &&
     ["cancelled", "canceled", "interrupted"].includes(statusStr);
+  const meaningfulErrLines = extractMeaningfulStderrLines(errText);
   let msg = "";
   if (isCancelledNoBody) {
     msg = "T3 Code 线程已被中断或取消。";
   } else if (parsed?.isError && outText) {
     msg = outText;
+    if (meaningfulErrLines.length > 0) {
+      const errSnippet = meaningfulErrLines.join("\n").slice(0, 400);
+      if (errSnippet && !outText.includes(errSnippet)) {
+        msg = `${outText}\n${errSnippet}`;
+      }
+    }
   } else if (parsed?.structured && outText) {
-    const nonEmptyErrLines = errText
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const onlyHarmlessWarnings =
-      nonEmptyErrLines.length === 0 ||
-      nonEmptyErrLines.every((l) => /^(warning|ignored)\b/i.test(l));
-    msg = onlyHarmlessWarnings ? outText : `${outText}\n${errText}`;
+    msg = meaningfulErrLines.length === 0 ? outText : `${outText}\n${errText}`;
   } else {
-    msg = (errText || outText || `exit_code=${code}`).trim();
+    const exitFallback = formatExitFallback({ code, signal, timedOut });
+    if (timedOut && (errText || outText)) {
+      msg = `[${exitFallback}] ${errText || outText}`.trim();
+    } else {
+      msg = (errText || outText || exitFallback).trim();
+    }
   }
   if (code === 2 && (parsed?.needsInput || T3_WAITING_GENERIC_RE.test(errText))) {
     const tid = String(parsed?.sessionId || extractWaitingThreadIdFromStderr(errText) || "").trim();
@@ -449,13 +569,186 @@ export function formatCliFailure(parsed, stderr = "", code = 1) {
     actionHint =
       "提示：T3 Code 该项目未设置默认模型。请在 T3 Code 桌面端为该工作区选定默认模型，或在中台为 t3 Agent 配置模型（格式 <provider>/<model>，如 grok/grok-4.7）后重试。";
   }
-  return appendHintWithinLimit(msg, actionHint, 1000);
+  return appendHintWithinLimit(msg, actionHint, maxLen);
 }
 
-export function parseCliOutput(stdout, stderr = "") {
+const CLI_RECEIPT_HINT_KEYS = new Set([
+  "result",
+  "response",
+  "output",
+  "text",
+  "message",
+  "content",
+  "summary",
+  "reply",
+  "error",
+  "status",
+  "session_id",
+  "sessionId",
+  "sessionID",
+  "thread_id",
+  "threadId",
+  "conversation_id",
+  "conversationId",
+  "chat_id",
+  "chatId",
+  "usage",
+  "total_cost_usd",
+]);
+
+// 从包含前后非 JSON 横幅/提示行的输出中提取最后一个完整 JSON 对象块（仅用于 json/auto 回退）
+function extractLastJsonObjectBlock(
+  raw,
+  { requireLineBoundary = false, requireReceiptKey = false, allowSingleLineMiddle = true } = {}
+) {
+  const s = String(raw || "");
+  if (!s.includes("{") || !s.includes("}")) return null;
+
+  const openPositions = [];
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] !== "{") continue;
+    if (requireLineBoundary) {
+      const lineStart = s.lastIndexOf("\n", i - 1) + 1;
+      if (s.slice(lineStart, i).trim() !== "") continue;
+    }
+    openPositions.push(i);
+  }
+  // 从右往左扫描最外层匹配的闭合块，优先命中尾部完整 JSON 对象
+  const limitStart = Math.max(0, openPositions.length - 100);
+  for (let idx = openPositions.length - 1; idx >= limitStart; idx--) {
+    const start = openPositions[idx];
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let end = -1;
+    for (let j = start; j < s.length; j++) {
+      const ch = s[j];
+      if (inStr) {
+        if (esc) {
+          esc = false;
+        } else if (ch === "\\") {
+          esc = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = j;
+          break;
+        }
+      }
+    }
+    if (end < 0) continue;
+    if (requireLineBoundary) {
+      const nextNl = s.indexOf("\n", end + 1);
+      const tailSlice = nextNl < 0 ? s.slice(end + 1) : s.slice(end + 1, nextNl);
+      if (tailSlice.trim() !== "") continue;
+    }
+    if (!allowSingleLineMiddle) {
+      const slice = s.slice(start, end + 1);
+      const isMultiLine = slice.includes("\n");
+      const hasBefore = s.slice(0, start).trim().length > 0;
+      if (!isMultiLine && hasBefore) continue;
+    }
+    const obj = tryParseJson(s.slice(start, end + 1));
+    if (!isPlainJsonObject(obj)) continue;
+    if (requireReceiptKey && !Object.keys(obj).some((k) => CLI_RECEIPT_HINT_KEYS.has(k))) continue;
+    return obj;
+  }
+  return null;
+}
+
+function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting) {
+  const statusStr = String(parsedJson.status || "").trim().toLowerCase();
+  // 实测 T3 Code v0.1.15 等待输入时 JSON 输出 status: "waiting"（同时兼容未来可能的 "needs_input"）。
+  const needsInput = statusStr === "waiting" || statusStr === "needs_input";
+  const isCancelled = statusStr === "cancelled" || statusStr === "canceled" || statusStr === "interrupted";
+  const hasErrField =
+    typeof parsedJson.error === "string"
+      ? parsedJson.error.trim().length > 0
+      : Boolean(parsedJson.error);
+  const isError = Boolean(
+    parsedJson.is_error ||
+      parsedJson.subtype === "failure" ||
+      parsedJson.subtype === "error" ||
+      statusStr === "failed" ||
+      statusStr === "error" ||
+      isCancelled ||
+      hasErrField
+  );
+  const candidateKeys = [
+    "result",
+    "response",
+    "output",
+    "text",
+    "message",
+    "content",
+    "summary",
+    "reply",
+    ...(needsInput ? ["question", "prompt"] : []),
+    "error",
+  ];
+  let candidate;
+  let hasCandidate = false;
+  let sawEmptyStringCandidate = false;
+  for (const k of candidateKeys) {
+    const val = parsedJson[k];
+    if (val === undefined || val === null) continue;
+    if (typeof val === "string" && val.trim() === "") {
+      if (k !== "error") sawEmptyStringCandidate = true;
+      continue;
+    }
+    candidate = val;
+    hasCandidate = true;
+    break;
+  }
+  const extracted = hasCandidate ? extractContentText(candidate) : "";
+  const resolved = hasCandidate
+    ? (extracted || (typeof candidate === "string" ? candidate : JSON.stringify(candidate)))
+    : "";
+  const textStr = typeof resolved === "string" ? resolved : JSON.stringify(resolved);
+  const hasExtractedText = Boolean(hasCandidate && textStr.trim());
+  // 兼容 Claude 等 CLI 最后一轮仅调用工具返回 result: "" 的原有语义：返回空串交给上层展示占位文案，
+  // 绝不把含 session_id/usage 的整段原始 JSON 暴露成任务摘要；等待态/取消态/无正文键时则保留 raw。
+  const text = hasExtractedText
+    ? textStr
+    : (sawEmptyStringCandidate && !needsInput && !isCancelled ? "" : raw);
+  const sessionId = pickSessionId(parsedJson) || (needsInput ? stderrThreadId : "");
+  const actualModel = pickModel(parsedJson);
+  const usage = mergeUsageRecord(null, parsedJson.usage, parsedJson.total_cost_usd);
+  return {
+    text,
+    sessionId,
+    actualModel,
+    usage,
+    structured: parsedJson,
+    isError,
+    status: statusStr,
+    needsInput,
+    hasExtractedText,
+  };
+}
+
+export function parseCliOutput(stdout, stderrOrOpts = "", maybeOpts = {}) {
+  let stderr = "";
+  let opts = {};
+  if (isPlainJsonObject(stderrOrOpts)) {
+    opts = stderrOrOpts;
+  } else {
+    stderr = stderrOrOpts ?? "";
+    opts = isPlainJsonObject(maybeOpts) ? maybeOpts : {};
+  }
+  const outputMode = String(opts.outputMode || "auto").trim().toLowerCase() || "auto";
   const raw = String(stdout || "").trim();
   const stderrText = String(stderr || "").trim();
-  const stderrWaiting = T3_WAITING_GENERIC_RE.test(stderrText);
+  const stderrWaiting = T3_WAITING_STDERR_RE.test(stderrText);
   const stderrThreadId = stderrWaiting ? extractWaitingThreadIdFromStderr(stderrText) : "";
   if (!raw) {
     return {
@@ -471,7 +764,22 @@ export function parseCliOutput(stdout, stderr = "") {
     };
   }
 
-  const parsedJson = tryParseJson(raw);
+  // 0) 显式纯文本模式 CLI（如 gemini / aider / goose）：跳过 JSON/JSONL 解析，避免正文内嵌 JSON 劫持回执
+  if (outputMode === "text") {
+    return {
+      text: raw,
+      sessionId: stderrThreadId,
+      actualModel: "",
+      usage: null,
+      structured: null,
+      isError: false,
+      status: stderrWaiting ? "waiting" : "",
+      needsInput: stderrWaiting,
+      hasExtractedText: Boolean(raw),
+    };
+  }
+
+  const parsedJson = outputMode === "jsonl" ? null : tryParseJson(raw);
 
   // 1) 顶层 JSON 事件数组（如 CodeBuddy -p --output-format json）
   if (Array.isArray(parsedJson) && parsedJson.some((it) => it && typeof it === "object")) {
@@ -479,87 +787,52 @@ export function parseCliOutput(stdout, stderr = "") {
   }
 
   // 2) 单对象 JSON（如 Claude Code / Droid / Agy / Cursor / Grok / Qwen / T3 -p --output-format json）
-  if (parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson)) {
-    const statusStr = String(parsedJson.status || "").trim().toLowerCase();
-    // 实测 T3 Code v0.1.15 等待输入时 JSON 输出 status: "waiting"（同时兼容未来可能的 "needs_input"）。
-    const needsInput = statusStr === "waiting" || statusStr === "needs_input";
-    const isCancelled = statusStr === "cancelled" || statusStr === "canceled" || statusStr === "interrupted";
-    const hasErrField =
-      typeof parsedJson.error === "string"
-        ? parsedJson.error.trim().length > 0
-        : Boolean(parsedJson.error);
-    const isError = Boolean(
-      parsedJson.is_error ||
-        parsedJson.subtype === "failure" ||
-        parsedJson.subtype === "error" ||
-        statusStr === "failed" ||
-        statusStr === "error" ||
-        isCancelled ||
-        hasErrField
-    );
-    const candidateKeys = [
-      "result",
-      "response",
-      "output",
-      "text",
-      "message",
-      "content",
-      "summary",
-      "reply",
-      ...(needsInput ? ["question", "prompt"] : []),
-      "error",
-    ];
-    let candidate;
-    let hasCandidate = false;
-    let sawEmptyStringCandidate = false;
-    for (const k of candidateKeys) {
-      const val = parsedJson[k];
-      if (val === undefined || val === null) continue;
-      if (typeof val === "string" && val.trim() === "") {
-        if (k !== "error") sawEmptyStringCandidate = true;
-        continue;
-      }
-      candidate = val;
-      hasCandidate = true;
-      break;
-    }
-    const extracted = hasCandidate ? extractContentText(candidate) : "";
-    const resolved = hasCandidate
-      ? (extracted || (typeof candidate === "string" ? candidate : JSON.stringify(candidate)))
-      : "";
-    const textStr = typeof resolved === "string" ? resolved : JSON.stringify(resolved);
-    const hasExtractedText = Boolean(hasCandidate && textStr.trim());
-    // 兼容 Claude 等 CLI 最后一轮仅调用工具返回 result: "" 的原有语义：返回空串交给上层展示占位文案，
-    // 绝不把含 session_id/usage 的整段原始 JSON 暴露成任务摘要；等待态/取消态/无正文键时则保留 raw。
-    const text = hasExtractedText
-      ? textStr
-      : (sawEmptyStringCandidate && !needsInput && !isCancelled ? "" : raw);
-    const sessionId = pickSessionId(parsedJson) || (needsInput ? stderrThreadId : "");
-    const actualModel = pickModel(parsedJson);
-    const usage =
-      parsedJson.usage ||
-      (parsedJson.total_cost_usd !== undefined ? { total_cost_usd: parsedJson.total_cost_usd } : null);
-    return {
-      text,
-      sessionId,
-      actualModel,
-      usage,
-      structured: parsedJson,
-      isError,
-      status: statusStr,
-      needsInput,
-      hasExtractedText,
-    };
+  if (isPlainJsonObject(parsedJson)) {
+    return parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting);
   }
 
   // 3) JSONL 事件流（如 Amp / Claude / Codex / OpenCode / Kimi / Cline / Pi / Kilo）
-  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const events = lines.map(tryParseJson).filter((ev) => ev && typeof ev === "object");
-  if (events.length > 0) {
-    return parseEventList(events, raw);
+  if (outputMode === "jsonl" || outputMode === "auto") {
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const parsedLines = lines.map(tryParseJson);
+    const events = parsedLines.filter(isPlainJsonObject);
+    if (outputMode === "jsonl") {
+      if (events.length > 0) {
+        return parseEventList(events, raw);
+      }
+      const singleFallback = tryParseJson(raw);
+      if (Array.isArray(singleFallback) && singleFallback.some((it) => it && typeof it === "object")) {
+        return parseEventList(singleFallback, raw);
+      }
+      if (isPlainJsonObject(singleFallback)) {
+        return parseSingleJsonObject(singleFallback, raw, stderrThreadId, stderrWaiting);
+      }
+    } else if (events.length >= 2) {
+      // auto 模式下仅当至少存在 2 条 JSON 事件且严格过半为 JSON 对象（且首/末行为 JSON 对象）时才按 JSONL 解析，
+      // 防止「1 行说明 + 1 行示例 JSON」的两行纯文本被误判为 JSONL 劫持正文。
+      const firstIsObj = isPlainJsonObject(parsedLines[0]);
+      const lastIsObj = isPlainJsonObject(parsedLines[parsedLines.length - 1]);
+      if (events.length * 2 > lines.length && (firstIsObj || lastIsObj)) {
+        return parseEventList(events, raw);
+      }
+    }
   }
 
-  // 4) 纯文本回退
+  // 4) 带前后横幅/噪声日志的 JSON 对象提取：
+  //    - json 模式要求独立行边界（防止正文行内 JSON 片段被误抽取）；
+  //    - auto 模式仅提取多行 JSON 块或首行即 JSON 且含典型回执字段的对象，防止"Here is the API reply:\n{...}"劫持纯文本。
+  if (outputMode === "json" || outputMode === "auto") {
+    const extractedObj = extractLastJsonObjectBlock(raw, {
+      requireLineBoundary: true,
+      requireReceiptKey: outputMode === "auto",
+      allowSingleLineMiddle: outputMode === "json",
+    });
+    if (extractedObj) {
+      return parseSingleJsonObject(extractedObj, raw, stderrThreadId, stderrWaiting);
+    }
+  }
+
+  // 5) 纯文本回退
   return {
     text: raw,
     sessionId: stderrThreadId,

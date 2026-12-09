@@ -61,7 +61,7 @@ export const isClaimConflictError = (err) =>
   CLAIM_CONFLICT_CODES.has(err?.code) ||
   (err?.status === 409 && (!err?.code || err.code === "http_409"));
 
-// 共享任务心跳守卫：立即打首拍并周期续约，远端终态或认领失效（409/404）时立刻中止本地子进程。
+// 共享任务心跳守卫：claimTask 已刚设置 lease_until，等待首个 intervalMs 后周期续约，远端终态或认领失效（409/404）时立刻中止本地子进程。
 export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = undefined, intervalMs, baseSignal }) {
   const execAbort = new AbortController();
   const signal = baseSignal ? AbortSignal.any([baseSignal, execAbort.signal]) : execAbort.signal;
@@ -91,7 +91,6 @@ export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = unde
         });
     } catch { /* 心跳发送异常不打断任务 */ }
   };
-  beat();
   hbTimer = setInterval(beat, intervalMs);
   if (typeof hbTimer.unref === "function") hbTimer.unref();
   return { signal, isAborted: () => cancelled, settle: stop, stop };
@@ -130,6 +129,8 @@ export function buildTaskPrompt(
     resumeAfterQuestion = false,
     resumeAfterReclaim = false,
     isResumingSession = false,
+    lastSeenSeq = 0,
+    seenTaskIds = null,
   } = {}
 ) {
   const parts = [];
@@ -161,7 +162,8 @@ export function buildTaskPrompt(
     parts.push("### 续接确认（任务因异常中断后重新认领）");
     parts.push("上一轮执行已在本线程创建会话但回执未成功提交中台；请检查本线程既有进度，若已完成请直接输出最终结论，若未完成请继续完成当前任务。");
   } else {
-    // 本地 CLI 已通过 --resume 持有自身对话历史，续聊时不再重复拼入 context_history 避免叠罗汉
+    // 本地 CLI 已通过 --resume 持有自身对话历史，续聊时不再重复拼入整段 context_history 避免叠罗汉；
+    // 但若期间有其他 Agent 产出了新任务进展（如 Claude -> Codex -> Claude），仍需注入增量摘要防止上下文断档。
     if (!isResumingSession && Array.isArray(task.context_history) && task.context_history.length > 0) {
       parts.push("### 同线程其他/前序任务记录（仅供参考，非你本节点身份）");
       for (const h of task.context_history) {
@@ -170,6 +172,33 @@ export function buildTaskPrompt(
         parts.push(`- [${h.to_agent_id} | ${h.state}] ${h.title}: ${h.summary || inputFallback}`);
       }
       parts.push("");
+    } else if (isResumingSession && Array.isArray(task.context_history) && task.context_history.length > 0) {
+      const selfAgentId = String(task.to_agent_id || agentId || "").trim();
+      const seenSet = seenTaskIds instanceof Set
+        ? seenTaskIds
+        : new Set(Array.isArray(seenTaskIds) ? seenTaskIds : []);
+      const deltaHistory = task.context_history.filter((h) => {
+        if (!h || typeof h !== "object") return false;
+        // 绝不把当前 Agent 自己的前序任务重复注入到「其他 Agent 增量进展」中
+        if (selfAgentId && h.to_agent_id === selfAgentId) return false;
+        if (seenSet.size > 0 && h.task_id && seenSet.has(h.task_id)) return false;
+        const hSeq = Number(h.changed_seq);
+        if (Number.isFinite(hSeq) && hSeq > 0 && lastSeenSeq > 0) {
+          return hSeq > lastSeenSeq;
+        }
+        return Boolean(h.to_agent_id && h.to_agent_id !== selfAgentId);
+      });
+      if (deltaHistory.length > 0) {
+        parts.push("### 【其他 Agent 增量进展】（自你上次会话后的新输出，非你本节点身份）");
+        for (const h of deltaHistory) {
+          const rawInput = String(h.input_text || "");
+          const inputFallback = rawInput.length > 600 ? `${rawInput.slice(0, 600)}…` : rawInput;
+          const body = String(h.summary || inputFallback || "");
+          const clipped = body.length > 1600 ? `${body.slice(0, 1600)}…` : body;
+          parts.push(`- [${h.to_agent_id} | ${h.state}] ${h.title}: ${clipped}`);
+        }
+        parts.push("");
+      }
     }
 
     const extraNotes = msgs.filter((m) => m.kind === "answer" || m.kind === "auth_decision");
@@ -214,6 +243,21 @@ export function buildTaskPrompt(
   return parts.join("\n");
 }
 
+export function saveTaskRunLogs(runDir, { stdout = "", stderr = "", maxBytes = 2 * 1024 * 1024 } = {}) {
+  if (!runDir) return;
+  const writeBounded = (filename, content) => {
+    const buf = Buffer.from(String(content || ""), "utf8");
+    const safeBuf = buf.byteLength > maxBytes ? buf.subarray(buf.byteLength - maxBytes) : buf;
+    const target = path.join(runDir, filename);
+    fs.writeFileSync(target, safeBuf, { mode: 0o600 });
+    try { fs.chmodSync(target, 0o600); } catch {}
+  };
+  try {
+    writeBounded("stdout.log", stdout);
+    writeBounded("stderr.log", stderr);
+  } catch { /* 日志落盘失败不影响任务主流程 */ }
+}
+
 export async function prepareTaskRunDir(
   task,
   {
@@ -225,12 +269,28 @@ export async function prepareTaskRunDir(
     resumeAfterQuestion = false,
     resumeAfterReclaim = false,
     isResumingSession = false,
+    lastSeenSeq = 0,
+    seenTaskIds = null,
+    signal = null,
     logTag = "daemon",
     logger = console,
   } = {}
 ) {
   const runDir = path.join(configDir, "runs", sanitizeSlug(task.id, "task"));
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+
+  const inputPath = path.join(runDir, "input.json");
+  const prevDownloadedById = new Map();
+  try {
+    if (fs.existsSync(inputPath)) {
+      const prevInput = JSON.parse(fs.readFileSync(inputPath, "utf8"));
+      for (const prev of Array.isArray(prevInput?.downloaded_files) ? prevInput.downloaded_files : []) {
+        if (prev?.id && prev?.local_path) {
+          prevDownloadedById.set(String(prev.id), prev);
+        }
+      }
+    }
+  } catch {}
 
   const downloaded = [];
   const failedDownloads = [];
@@ -246,11 +306,40 @@ export async function prepareTaskRunDir(
       if (fileId) {
         const uri = (typeof att === "object" && att?.uri) || `hub://files/${fileId}`;
         const displayName = path.basename(String((typeof att === "object" && att?.name) || `${fileId}.bin`)).slice(0, 200) || `${fileId}.bin`;
+        const fname = usedNames.has(displayName) ? `${idx + 1}_${displayName}` : displayName;
+        const dest = path.join(filesDir, fname);
+        const expectedSize = typeof att === "object" && Number.isFinite(Number(att?.size)) ? Number(att.size) : null;
         try {
-          const buf = await client.downloadFile(fileId);
-          const fname = usedNames.has(displayName) ? `${idx + 1}_${displayName}` : displayName;
+          // 同任务重试/再认领时，若目标文件已落盘且文件 ID / 大小一致，跳过重复下载
+          let reusedSize = null;
+          const prevEntry = prevDownloadedById.get(fileId);
+          if (prevEntry && prevEntry.local_path === dest && fs.existsSync(dest)) {
+            const st = fs.statSync(dest);
+            if (st.isFile() && st.size === Number(prevEntry.size) && (expectedSize === null || st.size === expectedSize)) {
+              reusedSize = st.size;
+            }
+          } else if (expectedSize !== null && expectedSize >= 0 && fs.existsSync(dest)) {
+            const st = fs.statSync(dest);
+            if (st.isFile() && st.size === expectedSize) {
+              reusedSize = st.size;
+            }
+          }
+
+          if (reusedSize !== null) {
+            usedNames.add(fname);
+            downloaded.push({
+              id: fileId,
+              uri,
+              name: displayName,
+              mime: (typeof att === "object" && att?.mime) || "",
+              size: reusedSize,
+              local_path: dest,
+            });
+            continue;
+          }
+
+          const buf = await client.downloadFile(fileId, { signal });
           usedNames.add(fname);
-          const dest = path.join(filesDir, fname);
           fs.writeFileSync(dest, buf, { mode: 0o600 });
           downloaded.push({
             id: fileId,
@@ -299,7 +388,6 @@ export async function prepareTaskRunDir(
     context_history: task.context_history || [],
     messages: task.messages || [],
   };
-  const inputPath = path.join(runDir, "input.json");
   fs.writeFileSync(inputPath, JSON.stringify(inputObj, null, 2), { mode: 0o600 });
   try { fs.chmodSync(inputPath, 0o600); } catch {}
 
@@ -314,6 +402,8 @@ export async function prepareTaskRunDir(
     resumeAfterQuestion,
     resumeAfterReclaim,
     isResumingSession,
+    lastSeenSeq,
+    seenTaskIds,
   });
   const promptPath = path.join(runDir, "prompt.txt");
   fs.writeFileSync(promptPath, promptText, { mode: 0o600 });

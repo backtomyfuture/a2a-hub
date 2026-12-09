@@ -271,7 +271,7 @@ test("#99 HTTP / MCP 与 DeviceDaemon / AgentDaemon Fencing 集成", async () =>
         : p === "complete" ? (id, o) => { cmpToks.push(o?.claimToken ?? o?.claim_token); return t.complete(id, o); }
         : typeof t[p] === "function" ? t[p].bind(t) : t[p],
     });
-    const agOk = new AgentDaemon({ configDir: agDir, agentId: "w-ag", hubUrl: rt.url, token: wAgReg.token, command: "mock {prompt}", client: proxyAg, pollTimeoutSec: 1, heartbeatIntervalMs: 30, runner: async () => ({ code: 0, stdout: "ag ok", stderr: "" }) });
+    const agOk = new AgentDaemon({ configDir: agDir, agentId: "w-ag", hubUrl: rt.url, token: wAgReg.token, command: "mock {prompt}", client: proxyAg, pollTimeoutSec: 1, heartbeatIntervalMs: 25, runner: async () => { await new Promise((r) => setTimeout(r, 45)); return { code: 0, stdout: "ag ok", stderr: "" }; } });
     const a1 = (await owner.dispatchTask({ to: "w-ag", title: "A1", input_text: "hi" })).tasks[0].id;
     await agOk.runOnce();
     assert.ok(hbToks[0]?.startsWith("clm_") && cmpToks[0] === hbToks[0]);

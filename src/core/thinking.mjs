@@ -16,10 +16,11 @@ export function isThinkingEmbeddedInModel(model, platformOrKey = "") {
 }
 
 // 统一做最小 POSIX/Windows shell 转义，避免 thinking.mjs 反向依赖 receipt.mjs。
-export function shellQuote(s) {
+export function shellQuote(s, platform = process.platform) {
   const str = String(s ?? "");
-  if (process.platform === "win32") {
-    return `"${str.replace(/"/g, '\\"')}"`;
+  if (platform === "win32") {
+    // 遵循 Windows CommandLineToArgvW 与 splitCommandLine 规则：成对转义引号前及末尾的连续反斜杠
+    return `"${str.replace(/(\\*)"/g, (_, bs) => `${bs}${bs}\\"`).replace(/(\\+)$/, "$1$1")}"`;
   }
   return `'${str.replace(/'/g, "'\\''")}'`;
 }

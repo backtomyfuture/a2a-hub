@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { whichBinary } from "./config.mjs";
 
 // direct 在途账本的超时收口用同一个宽限，避免两处各写一个数。
@@ -80,11 +80,17 @@ function killProcessGroup(child, sig, { exited = false } = {}) {
     // 避免清不掉孙进程还误杀新复用同 PID 的无关进程树（仅靠 dropStdio + finish 收口）。
     if (exited) return;
     try {
-      // 直接调用 taskkill 并隐藏窗口，避免 execSync 额外拉起 cmd.exe 闪黑框
-      execFileSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
+      // 异步调用 taskkill 并设置 5s 超时，避免阻塞事件循环，同时保留 windowsHide 防止黑框闪窗
+      execFile(
+        "taskkill",
+        ["/pid", String(child.pid), "/T", "/F"],
+        { windowsHide: true, timeout: 5000 },
+        (err) => {
+          if (err) {
+            try { child.kill(sig); } catch { /* 已退出 */ }
+          }
+        }
+      );
     } catch {
       try { child.kill(sig); } catch { /* 已退出 */ }
     }
@@ -519,6 +525,7 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
     const errCap = createBoundedCapture();
     let settled = false;
     let terminating = false;
+    let timedOut = false;
     let exited = false;
     let exitCode = null;
     let exitSignal = null;
@@ -557,6 +564,7 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
           finish(resolve, {
             code: exited ? exitCode : null,
             signal: exited ? exitSignal : "SIGKILL",
+            timedOut,
             stdout: outCap.text(),
             stderr: errCap.text(),
           });
@@ -597,7 +605,7 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
         if (settled || terminating) return;
         if (process.platform === "win32") {
           dropStdio();
-          finish(resolve, { code: exitCode, signal: exitSignal, stdout: outCap.text(), stderr: errCap.text() });
+          finish(resolve, { code: exitCode, signal: exitSignal, timedOut, stdout: outCap.text(), stderr: errCap.text() });
           return;
         }
         killProcessGroup(p, "SIGTERM", { exited: true });
@@ -606,17 +614,21 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
           if (settled) return;
           killProcessGroup(p, "SIGKILL", { exited: true });
           dropStdio();
-          finish(resolve, { code: exitCode, signal: exitSignal, stdout: outCap.text(), stderr: errCap.text() });
+          finish(resolve, { code: exitCode, signal: exitSignal, timedOut, stdout: outCap.text(), stderr: errCap.text() });
         }, cleanupKillMs);
       }, drainGraceMs);
     });
     p.on("close", (code, sig) => finish(resolve, {
       code: exited ? exitCode : code,
       signal: exited ? exitSignal : sig,
+      timedOut,
       stdout: outCap.text(),
       stderr: errCap.text(),
     }));
-    timer = setTimeout(terminateProcess, ms);
+    timer = setTimeout(() => {
+      timedOut = true;
+      terminateProcess();
+    }, ms);
     try {
       if (stdinText != null) p.stdin.write(stdinText);
       p.stdin.end();

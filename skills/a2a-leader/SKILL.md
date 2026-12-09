@@ -39,12 +39,12 @@ Content-Type: application/json
   "title": "并行调研与代码修复",
   "input_text": "请各自检查并发回报...",
   "context_id": "<可选：沿用已有线程实现多轮上下文共享>",
-  "thinking_level": "<可选：留空跟随默认，或 off/low/medium/high/max>",
+  "thinking_level": "<可选：留空跟随默认，或按目标模型能力卡支持的原词传入>",
   "workspace": "<可选：目标 Agent 上报 workspaces 中的一级子目录名>",
   "priority": 7
 }
 ```
-- `thinking_level` 为可选参数（`off` / `low` / `medium` / `high` / `max`，留空跟随目标 Agent 或本机工具自身默认）；多目标派单时各节点按自身支持的 `thinking_levels` 自动映射，不支持独立思考参数的工具会自动忽略而不报错。
+- `thinking_level` 为可选参数（留空跟随目标 Agent 或本机工具自身默认）；对 `device-worker` 派单时中台按能力卡严格校验：`model` 须在目标 `model_catalog`（非空时）内，`thinking_level` 须严格命中该模型支持的 `thinking_values`（T3 指定思考等级时须同时传 `model`），不支持或未命中将直接返回 `400`（`model_not_supported` / `thinking_not_supported` / `thinking_requires_model`）而不会静默忽略；多目标混派时如节点思考能力不同，建议分开派单或留空跟随各自默认。
 - `workspace` 为可选参数：仅传目标 Agent `workspaces` 列表中的一级子目录名（禁止传路径或 `..`），不在列表或目标未上报 `workspaces` 时会被 Hub 400 拒绝；同一 `context_id` 切换 `workspace` 时自动开启全新会话以免串台。
 - `to` 传多个 Agent ID 时，Hub 会在同一个 `context_id` 下原子创建多条子任务并各自追踪状态；多目标列表中若含任一已暂停（`enabled: false`）节点，整笔请求会被 `409` 拒绝。
 - 若同时传入 `"summarize_by": "<汇总Agent_ID>"`（需 `to` 不少于 2 个目标），中台会在所有节点完成后自动把结果与附件交给指定 Agent 汇总成最终结论，并返回 `workflow_run`。

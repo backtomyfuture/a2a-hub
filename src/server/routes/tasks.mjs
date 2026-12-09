@@ -269,7 +269,14 @@ export async function handleTaskRoutes(ctx) {
         });
       }
       if (action === "heartbeat") {
-        const task = taskService.heartbeat(taskId, { actorId, claimToken, progress: body.progress || {}, leaseSec: body.lease_sec });
+        const task = taskService.heartbeat(taskId, {
+          actorId,
+          claimToken,
+          progress: body.progress || {},
+          leaseSec: body.lease_sec,
+          actor,
+          requireClaimTokenOnRetry: true,
+        });
         return sendJson(res, 200, { ok: true, task });
       }
       if (action === "complete") {
@@ -285,6 +292,7 @@ export async function handleTaskRoutes(ctx) {
           attachments: body.attachments || [],
           flowAction: body.flow_action !== undefined ? body.flow_action : body.flowAction,
           actor,
+          requireClaimTokenOnRetry: true,
         });
         return sendJson(res, 200, { ok: true, task });
       }
@@ -295,6 +303,8 @@ export async function handleTaskRoutes(ctx) {
           error: body.error || body.message || "execution_failed",
           retryable: Boolean(body.retryable),
           data: body.data || {},
+          actor,
+          requireClaimTokenOnRetry: true,
         });
         return sendJson(res, 200, { ok: true, task });
       }
@@ -308,6 +318,8 @@ export async function handleTaskRoutes(ctx) {
           diffPreview: body.diff_preview || "",
           options: body.options || [],
           data: body.data || {},
+          actor,
+          requireClaimTokenOnRetry: true,
         });
         return sendJson(res, 200, { ok: true, task });
       }
@@ -321,6 +333,8 @@ export async function handleTaskRoutes(ctx) {
           actionSummary: body.action_summary || "",
           diffPreview: body.diff_preview || "",
           data: body.data || {},
+          actor,
+          requireClaimTokenOnRetry: true,
         });
         return sendJson(res, 200, { ok: true, task });
       }

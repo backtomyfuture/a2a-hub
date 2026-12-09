@@ -321,7 +321,11 @@ export class TaskService {
 
   // 构建同 Thread（context_id）的跨任务前序摘要，便于新接入的 Worker 或续接任务拿到完整前情。
   buildContextHistory(contextId, excludeTaskId = null, limit = 10) {
-    const tasks = this.store.listTasks({ context_id: contextId, order: "asc", limit: 50 });
+    // 按创建时间与 rowid 倒序取最近 50 条再反转为严格创建正序，避免长线程超 50 条冻结与同毫秒扇出顺序翻转
+    const rows = this.store.db.prepare(
+      "SELECT * FROM tasks WHERE context_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 50"
+    ).all(String(contextId));
+    const tasks = rows.reverse().map(serializeTask);
     const history = [];
     for (const t of tasks) {
       if (excludeTaskId && t.id === excludeTaskId) continue;
@@ -344,25 +348,36 @@ export class TaskService {
         summary: String(summary).slice(0, 2400),
         created_at: t.created_at,
         completed_at: t.completed_at,
+        changed_seq: t.changed_seq,
       });
     }
     return history.slice(-limit);
   }
 
-  getTaskDetail(taskId, { includeContextHistory = true, compactForClaim = false } = {}) {
+  getTaskDetail(taskId, options = {}) {
+    const { includeContextHistory = true, compactForClaim = false } = options;
     const task = this.store.getTask(taskId);
     if (!task) return null;
     const rawMessages = this.store.listMessages(taskId);
     const isCoordRole = isCoordinatorSubtask(task) || isCoordinatorTask(task);
+    const isSelfContainedSource = task.source === "workflow" || task.source === "relay";
+    const explicitIncludeHistory =
+      Object.prototype.hasOwnProperty.call(options, "includeContextHistory") &&
+      options.includeContextHistory === true &&
+      !compactForClaim;
     // claim 响应中消除与 task.input_text 完全重复的 dispatch 消息正文拷贝（DB 原记录与 GET /api/v1/tasks/:id 不受影响）
     const messages = compactForClaim && task.input_text
       ? rawMessages.map((m) =>
           m.kind === "dispatch" && m.body === task.input_text ? { ...m, body: "" } : m
         )
       : rawMessages;
-    // 负责人轮次与协作子任务已各自持有完整上下文，跳过全线程 context_history 避免重复灌入与交叉污染
+    // 负责人轮次、协作子任务与已内嵌上一步产出的 workflow/relay 任务已各自持有完整上下文，
+    // 跳过全线程 context_history 避免重复灌入与交叉污染（未显式传 includeContextHistory=true 时跳过，claim 始终精简）。
+    const skipContextHistory =
+      (compactForClaim && isCoordRole) ||
+      (isSelfContainedSource && !explicitIncludeHistory);
     const context_history =
-      includeContextHistory && !(compactForClaim && isCoordRole)
+      includeContextHistory && !skipContextHistory
         ? this.buildContextHistory(task.context_id, task.id)
         : [];
     return {
@@ -430,12 +445,14 @@ export class TaskService {
     const hasCoordinatorReq = isCoordinatorRequested(coordinator);
     const reqContextId = String(contextId || "").trim();
     const safePriority = Math.min(Math.max(Number(priority || 5), 1), 10);
+    const hasExplicitTimeout = timeoutSec !== undefined && timeoutSec !== null && timeoutSec !== "";
     const safeTimeout = clampTimeoutSec(timeoutSec);
     const hasExplicitMaxRetries = maxRetries !== undefined && maxRetries !== null && maxRetries !== "";
     const now = Date.now();
 
     return this.store.transaction(() => {
       const cleanBaseParams = stripUntrustedCoordinatorParams(params);
+      delete cleanBaseParams._timeout_explicit;
       const rawParentTaskId = parentTaskId ? String(parentTaskId).trim() : "";
       const rawParentTask = rawParentTaskId ? this.store.getTask(rawParentTaskId) : null;
 
@@ -556,7 +573,10 @@ export class TaskService {
         const chosenThinking = resolved.effective_thinking;
 
         let finalInputText = String(inputText || "");
-        let finalParams = { ...cleanBaseParams };
+        let finalParams = {
+          ...cleanBaseParams,
+          ...(hasExplicitTimeout ? { _timeout_explicit: true } : {}),
+        };
         if (coordConfig) {
           const deadlineSec = Number(coordConfig.deadline_sec || DEFAULT_COORDINATOR_DEADLINE_SEC);
           const validExtOffset =
@@ -786,8 +806,9 @@ export class TaskService {
   }
 
   // 认领归属与轮次令牌护栏：仅在 working 态校验；claim_token 不经公开读接口暴露，仅认领时下发给获胜方。
-  // 升级兼容：v3 -> v4 迁移时已处于 working 且 claim_token=NULL 的存量任务，未传 claimToken 时跳过 claimed_by 校验。
-  _assertClaimOwnership(task, { actorId, claimToken } = {}) {
+  // 升级兼容：v3 -> v4 迁移时已处于 working 且 claim_token=NULL 的存量任务，未传 claimToken 时跳过 claimed_by 校验；
+  // 若任务已发生过回收或重试（retry_count > 0），对远端执行通道（HTTP/MCP）强制要求回传匹配的最新 claim_token，防止同 Agent 僵尸会话竞态覆盖。
+  _assertClaimOwnership(task, { actorId, claimToken, requireTokenOnRetry = false } = {}) {
     if (task.state !== "working") return;
     const storedToken = this.store.db.prepare("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token ?? null;
     if (storedToken && task.claimed_by) {
@@ -800,21 +821,28 @@ export class TaskService {
         );
       }
     }
-    if (claimToken !== undefined && claimToken !== null) {
+    const missingToken = claimToken === undefined || claimToken === null || claimToken === "";
+    if (!missingToken) {
       if (!storedToken || String(claimToken) !== String(storedToken)) {
         throw makeHttpError("认领令牌已失效，任务可能已被回收并重新认领", 409, "stale_claim");
       }
+    } else if (requireTokenOnRetry && storedToken && Number(task.retry_count || 0) > 0) {
+      throw makeHttpError("任务已发生回收或重试，必须携带最新 claim_token 才能提交状态", 409, "stale_claim");
     }
   }
 
-  heartbeat(taskId, { actorId, claimToken = null, progress = {}, leaseSec } = {}) {
+  heartbeat(taskId, { actorId, claimToken = null, progress = {}, leaseSec, actor = null, requireClaimTokenOnRetry = false } = {}) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (task.state !== "working") {
         throw makeHttpError(`任务状态为 ${task.state}，仅 working 支持心跳续约`, 409, "invalid_state");
       }
-      this._assertClaimOwnership(task, { actorId, claimToken });
+      this._assertClaimOwnership(task, {
+        actorId,
+        claimToken,
+        requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor),
+      });
       const now = Date.now();
       const safeLease = this._resolveLeaseSec(leaseSec, task.timeout_sec);
       const leaseUntil = now + safeLease * 1000;
@@ -829,7 +857,7 @@ export class TaskService {
     });
   }
 
-  ask(taskId, { actorId, claimToken = null, prompt, choices = [], actionSummary = "", diffPreview = "", options = [], data = {} } = {}) {
+  ask(taskId, { actorId, claimToken = null, prompt, choices = [], actionSummary = "", diffPreview = "", options = [], data = {}, actor = null, requireClaimTokenOnRetry = false } = {}) {
     if (!String(prompt || "").trim()) {
       throw makeHttpError("追问内容 prompt 不能为空", 400, "missing_prompt");
     }
@@ -854,7 +882,11 @@ export class TaskService {
       if (!canTransition(task.state, "input-required")) {
         throw makeHttpError(`状态 ${task.state} 不允许转为 input-required`, 409, "invalid_state");
       }
-      this._assertClaimOwnership(task, { actorId, claimToken });
+      this._assertClaimOwnership(task, {
+        actorId,
+        claimToken,
+        requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor),
+      });
       const now = Date.now();
       const seq = this.store.nextSeq();
       this.store.db.prepare(`
@@ -894,7 +926,7 @@ export class TaskService {
     });
   }
 
-  requestAuth(taskId, { actorId, claimToken = null, reason, commandPreview = "", riskLevel = "high", actionSummary = "", diffPreview = "", data = {} } = {}) {
+  requestAuth(taskId, { actorId, claimToken = null, reason, commandPreview = "", riskLevel = "high", actionSummary = "", diffPreview = "", data = {}, actor = null, requireClaimTokenOnRetry = false } = {}) {
     if (!String(reason || "").trim()) {
       throw makeHttpError("审批原因 reason 不能为空", 400, "missing_reason");
     }
@@ -921,7 +953,11 @@ export class TaskService {
         throw makeHttpError(`状态 ${task.state} 不允许转为 auth-required`, 409, "invalid_state");
       }
       if (task.state === "working") {
-        this._assertClaimOwnership(task, { actorId, claimToken });
+        this._assertClaimOwnership(task, {
+          actorId,
+          claimToken,
+          requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor),
+        });
       }
       const now = Date.now();
       const seq = this.store.nextSeq();
@@ -977,7 +1013,7 @@ export class TaskService {
     return Boolean(row);
   }
 
-  complete(taskId, { actorId, claimToken = null, summary = "", text = "", artifacts = [], deliverables = [], data = {}, usage = null, attachments = [], flowAction, flow_action, actor = null } = {}) {
+  complete(taskId, { actorId, claimToken = null, summary = "", text = "", artifacts = [], deliverables = [], data = {}, usage = null, attachments = [], flowAction, flow_action, actor = null, requireClaimTokenOnRetry = false } = {}) {
     const normalizedDeliverables = normalizeDeliverables(deliverables, { strict: true });
     const rawFlowAction = flowAction !== undefined ? flowAction : flow_action;
     const normFlowAction = normalizeFlowAction(rawFlowAction, { strict: true });
@@ -987,7 +1023,11 @@ export class TaskService {
       if (!canTransition(task.state, "completed")) {
         throw makeHttpError(`状态 ${task.state} 不允许转为 completed`, 409, "invalid_state");
       }
-      this._assertClaimOwnership(task, { actorId, claimToken });
+      this._assertClaimOwnership(task, {
+        actorId,
+        claimToken,
+        requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor),
+      });
       const now = Date.now();
       const seq = this.store.nextSeq();
       const { attachments: rawResolvedAttachments, fileIds: rawResolvedFileIds } = this._resolveAttachments(attachments, {
@@ -1042,14 +1082,26 @@ export class TaskService {
         WHERE id = ?
       `).run(JSON.stringify(receipt), now, now, seq, task.id);
 
-      // 仅自动消红同线程「更早轮次」（created_at 严格小于当前任务）的未处理失败，
-      // 同轮并发扇出（created_at 相同）的兄弟失败绝不误消。
+      // 仅自动消红同线程「更早轮次」（created_at 严格小于当前任务）的未处理失败；
+      // 同轮并发扇出（created_at 相同）、同协调轮次（parent_task_id 相同）或同工作流步骤（run_id + step_index 相同）的兄弟失败绝不误消。
+      const extraResolveGuards = [];
+      const extraResolveArgs = [];
+      if (task.parent_task_id) {
+        extraResolveGuards.push("(parent_task_id IS NULL OR parent_task_id != ?)");
+        extraResolveArgs.push(String(task.parent_task_id));
+      }
+      if (task.run_id && task.step_index !== null && task.step_index !== undefined) {
+        extraResolveGuards.push("(run_id IS NULL OR step_index IS NULL OR run_id != ? OR step_index != ?)");
+        extraResolveArgs.push(String(task.run_id), Number(task.step_index));
+      }
+      const resolveGuardSql = extraResolveGuards.length ? `AND ${extraResolveGuards.join(" AND ")}` : "";
       this.store.db.prepare(`
         UPDATE tasks
         SET resolved_at = ?
         WHERE context_id = ? AND id != ? AND created_at < ?
           AND state IN ('failed', 'rejected') AND resolved_at IS NULL
-      `).run(now, task.context_id, task.id, Number(task.created_at || 0));
+          ${resolveGuardSql}
+      `).run(now, task.context_id, task.id, Number(task.created_at || 0), ...extraResolveArgs);
 
       // 属于协作流或负责人异步协作的定时任务由各自引擎统一收口写入状态，避免子任务完成中途抢写
       if (task.schedule_id && !task.run_id && !isCoordinatorTask(task) && !isCoordinatorSubtask(task)) {
@@ -1306,7 +1358,7 @@ export class TaskService {
     });
   }
 
-  fail(taskId, { actorId, claimToken = null, error = "execution_failed", retryable = false, data = {} } = {}) {
+  fail(taskId, { actorId, claimToken = null, error = "execution_failed", retryable = false, data = {}, actor = null, requireClaimTokenOnRetry = false } = {}) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
@@ -1315,7 +1367,11 @@ export class TaskService {
       }
       const isReaper = actorId === STALE_REAPER_ACTOR;
       if (!isReaper) {
-        this._assertClaimOwnership(task, { actorId, claimToken });
+        this._assertClaimOwnership(task, {
+          actorId,
+          claimToken,
+          requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor),
+        });
       }
       const msgFromNode = isReaper ? "hub-stale-reaper" : String(actorId || task.to_agent_id);
       const now = Date.now();
@@ -2352,7 +2408,9 @@ export class TaskService {
       taskClauses.push("state = ?");
       taskArgs.push(stateFilter);
     }
-    const summaryCols = !includeTasks
+    const includeFullTasks = includeTasks === true;
+    const embedTasks = Boolean(includeTasks);
+    const summaryCols = !includeFullTasks
       ? `id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, model, thinking_level, workspace, state, priority, source, schedule_id,
          CASE WHEN attachments_json IS NOT NULL AND json_valid(attachments_json) AND json_type(attachments_json) = 'array' THEN json_array_length(attachments_json) ELSE 0 END AS input_attachment_count,
          CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
@@ -2365,7 +2423,7 @@ export class TaskService {
       `SELECT ${summaryCols} FROM tasks WHERE ${taskClauses.join(" AND ")} ORDER BY updated_at DESC, created_at DESC`
     ).all(...taskArgs);
 
-    const tasks = taskRows.map((r) => (includeTasks ? serializeTask(r) : serializeTaskSummary(r)));
+    const tasks = taskRows.map((r) => (includeFullTasks ? serializeTask(r) : serializeTaskSummary(r)));
 
     const groups = new Map();
     const visibleTaskIds = new Set();
@@ -2394,7 +2452,7 @@ export class TaskService {
           attachment_count: 0,
           _attKeys: new Set(),
           _fallbackAttCount: 0,
-          ...(includeTasks ? { tasks: [] } : {}),
+          ...(embedTasks ? { tasks: [] } : {}),
         };
         groups.set(t.context_id, g);
       }
@@ -2426,11 +2484,11 @@ export class TaskService {
       } else if (Number(t.attachment_count || 0) > 0) {
         g._fallbackAttCount += Number(t.attachment_count || 0);
       }
-      if (includeTasks) g.tasks.push(t);
+      if (embedTasks) g.tasks.push(t);
     }
 
     if (groups.size > 0) {
-      if (!includeTasks) {
+      if (!includeFullTasks) {
         const now = Date.now();
         const linkRows = this.store.db.prepare(
           `SELECT fl.task_id, fl.context_id, fl.file_id

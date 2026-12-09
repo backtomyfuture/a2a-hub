@@ -1,6 +1,7 @@
 // 统一配置加载与本地 Agent CLI 发现（v2.0）。
 // 仅保留三种极简文件：config.json（身份与连接）、workers.json（本机 CLI 能力）、app.env（机主密钥与通知）。
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -155,7 +156,7 @@ export function readJsonIfExists(filePath, fallback = null) {
 
 export function writeJsonAtomic(filePath, data, mode = 0o600) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode });
   fs.renameSync(tmp, filePath);
   try {
@@ -207,7 +208,7 @@ export function writeLockedAppEnvVars(configDir, updates = {}) {
     "# a2a-hub 运行时密钥与通知配置（0600 仅机主可读，勿提交到版本库）",
     ...Object.entries(cur).map(([k, v]) => `${k}=${formatEnvValue(v)}`),
   ];
-  const tmp = `${envPath}.tmp.${process.pid}.${Date.now()}`;
+  const tmp = `${envPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
   fs.writeFileSync(tmp, lines.join("\n") + "\n", { mode: 0o600 });
   fs.renameSync(tmp, envPath);
   try {

@@ -31,13 +31,17 @@ export function buildAhCliSetupParts({ baseUrl, agent, token, createWorkspace = 
     `3. 创建自愈脚本 ${home}/ensure.sh（chmod 700），内容：`,
     "   #!/bin/sh",
     '   export PATH="$HOME/.local/bin:$PATH"',
+    "   export NODE_USE_ENV_PROXY=1",
+    `   LOCK_FILE="$HOME/.a2a-hub-${agent.id}/daemon.lock"`,
+    '   if [ -f "$LOCK_FILE" ] && [ -z "$(find "$LOCK_FILE" -mmin +3 2>/dev/null)" ]; then PID=$(head -n 1 "$LOCK_FILE" 2>/dev/null | tr -dc \'0-9\'); [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && exit 0; fi',
     `   if command -v flock >/dev/null 2>&1; then exec 9>/tmp/.a2a-hub-${agent.id}.lock; flock -n 9 || exit 0; fi`,
     `   ah service --ensure --config "$HOME/.a2a-hub-${agent.id}" >/dev/null 2>&1`,
   ];
 
   const leaderLines = isLeader
     ? [
-        `- 跟单与派单：ah inbox --config ${home} updates --new 看子任务回执（汇报前核对正文，空输出视为未验证）；ah task create --config ${home} --to <agent_id> --text "..." 派单（同事项追问/补充/复测须带 --context <原ctx_id> 续派，仅新事项才新开线程；主机级操作每机单派，勿把已暂停节点放入 --to）；ah task reply --config ${home} <task_id> "..." 仅用于回复 input-required 追问；ah task list --config ${home} 查看全网状态与 context_id。`,
+        `- 发现全网能力：派单前先跑 ah agents --config ${home} list 确认在线可用节点、模型、思考等级与 workspaces（勿把已暂停节点放入 --to，主机级操作每机单派）。`,
+        `- 跟单与派单：ah inbox --config ${home} updates --ack <上次next_seq> 增量拉取子任务回执（推荐用 --ack 实现至少投递一次，仅首次/一次性兜底可用 --new；汇报前核对正文，空输出视为未验证）；ah task create --config ${home} --to <agent_id> --text "..." [--workspace <name>] [--model <m>] [--thinking <level>] [--summarize-by <agent>] [--coordinator [--max-rounds 8] [--max-subtasks 12]] 派单（同事项追问/补充/复测须带 --context <原ctx_id> 续派，仅新事项才新开线程）；ah task reply --config ${home} <task_id> "..." 仅用于回复 input-required 追问；ah task list --config ${home} 查看全网状态与 context_id。`,
       ]
     : [];
 
