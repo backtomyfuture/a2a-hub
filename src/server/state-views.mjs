@@ -331,6 +331,8 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       queue_depth,
       active_task_id: activeTaskId,
       last_seen_at: a.last_seen_at,
+      // 公开保留低敏不可变注册时间戳以对齐 /state 与 HTTP/MCP 的 playbooks 预填排序；updated_at 及其他机主私有字段继续仅对 owner 返回。
+      created_at: a.created_at,
     };
     if (actor.kind === "owner") {
       return {

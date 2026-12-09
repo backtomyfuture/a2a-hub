@@ -296,6 +296,22 @@ function scoreAgentForStep(agent, step, usedVerifyAvoid = new Set()) {
   return score;
 }
 
+// 将 created_at 规整为可比较的有限数值；缺失或非法输入（null/undefined/boolean/空白串/非有限数等）统一映射为 Infinity，
+// 确保严格全序传递性：有效时间戳排在缺失者之前，双方同分或均缺失时降级到三级键 id ASCII 升序，结果与输入顺序无关。
+function parseSortableCreatedAt(agent) {
+  const raw = agent?.created_at;
+  if (raw === null || raw === undefined || typeof raw === "boolean") return Infinity;
+  if (typeof raw === "string") {
+    if (!raw.trim()) return Infinity;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : Infinity;
+  }
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? raw : Infinity;
+  }
+  return Infinity;
+}
+
 // 为模板每一步返回推荐的可用 Agent 列表（优先使用用户保存的 default_agents，否则按在线状态、角色分工与验收错开推荐）。
 export function suggestAgentsForPlaybook(playbook, allAgents = []) {
   const enabledAgents = (Array.isArray(allAgents) ? allAgents : []).filter((a) => a && a.enabled);
@@ -322,9 +338,10 @@ export function suggestAgentsForPlaybook(playbook, allAgents = []) {
     const ranked = [...enabledAgents].sort((a, b) => {
       const scoreDiff = scoreAgentForStep(b, step, codeAgents) - scoreAgentForStep(a, step, codeAgents);
       if (scoreDiff !== 0) return scoreDiff;
-      const ca = Number(a.created_at);
-      const cb = Number(b.created_at);
-      if (Number.isFinite(ca) && Number.isFinite(cb) && ca !== cb) return ca - cb;
+      const ca = parseSortableCreatedAt(a);
+      const cb = parseSortableCreatedAt(b);
+      // 有效 created_at 为有限数，缺失/非法统一为 Infinity；用 < 比较避免 Infinity 相减产生 NaN，并确保混合缺失场景满足严格全序。
+      if (ca !== cb) return ca < cb ? -1 : 1;
       const aid = String(a.id || "");
       const bid = String(b.id || "");
       return aid < bid ? -1 : aid > bid ? 1 : 0;
