@@ -89,7 +89,6 @@ function renderDispatchOption(agent, preselect) {
     agent.detected_model,
     agent.default_thinking,
     agent.summary,
-    ...(Array.isArray(agent.skills) ? agent.skills : []),
   ]
     .filter(Boolean)
     .join(" ")

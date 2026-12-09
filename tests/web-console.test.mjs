@@ -188,6 +188,9 @@ test("Agent Card: 正面显著展示能力定位 Summary（不被机主备注掩
   assert.ok(html.includes("擅长 TypeScript 重构与疑难单测修复"));
   assert.ok(!html.includes("这条备注绝对不能覆盖能力定位"));
   assert.ok(!html.includes("<script>"), "必须转义名称中的 HTML 标签");
+  assert.equal(html.includes("#coding"), false, "Agent 卡片不得渲染 #skill 标签芯片");
+  assert.equal(html.includes("#tool:bash"), false, "Agent 卡片不得因移除 skills 而露出 #tool:* 芯片");
+  assert.ok(html.includes("claude-sonnet-4-5"), "模型芯片应正常展示");
 
   const compactHtml = renderAgentCard(
     {
@@ -341,6 +344,11 @@ test("Web Console UI & Templates: 14 套单轨平台模板、增量合并与专�
   assert.ok(leaderSkillSrc.includes("同事项续线程"), "skills/a2a-leader/SKILL.md 应包含同事项续线程判断规则");
   assert.ok(leaderSkillSrc.includes("input-required") && leaderSkillSrc.includes("/reply"));
   assert.ok(leaderSkillSrc.includes("按回执正文判结果"));
+  assert.equal(leaderSkillSrc.includes('"skills": ["planning", "orchestration"]'), false);
+  assert.ok(leaderSkillSrc.includes("不要按技能标签选人") && leaderSkillSrc.includes("不参与派单"));
+
+  const workerSkillSrc = fs.readFileSync(path.resolve("skills", "a2a-worker", "SKILL.md"), "utf8");
+  assert.equal(workerSkillSrc.includes('"skills":'), false);
 
   const wbPrompt = buildAgentOnboardingPrompt({
     hubUrl: "https://hub.example.test",
@@ -3967,4 +3975,89 @@ test("Web Console Issue #92: 定时任务编辑器前置检查开关、GitHub �
 
   clearScheduleDrawerCache();
   setState({ showScheduleModal: null, selectedScheduleKey: null, scheduleDrawerTab: "run", state: null });
+});
+
+test("Issue #117 Web 回归: 卡片不渲染 #skill/#tool 芯片、列表与派单弹窗搜索不再凭 skills 命中", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const { renderAgentsView } = await import("../src/web/views/agents.js");
+  const { renderDispatchModal, resetDispatchModalState } = await import("../src/web/components/dispatch-modal.js");
+
+  const cardWithTags = renderAgentCard({
+    id: "tag-card",
+    name: "Worker One",
+    role: "worker",
+    summary: "代码审查",
+    skills: ["coding", "git", "qa", "review", "extra"],
+    tools: ["bash", "files"],
+    default_model: "claude-opus-4-6",
+    default_thinking: "high",
+    enabled: true,
+    online: true,
+  });
+  assert.equal(cardWithTags.includes("#coding"), false);
+  assert.equal(cardWithTags.includes("#git"), false);
+  assert.equal(cardWithTags.includes("#tool:bash"), false);
+  assert.equal(cardWithTags.includes("+1"), false);
+  assert.ok(cardWithTags.includes("claude-opus-4-6"));
+  assert.ok(cardWithTags.includes("chip-thinking"));
+
+  const cardNoModelNoThink = renderAgentCard({
+    id: "bare-card",
+    name: "Bare Worker",
+    role: "worker",
+    summary: "极简节点",
+    skills: ["coding"],
+    tools: ["bash"],
+    enabled: true,
+    online: true,
+  });
+  assert.equal(cardNoModelNoThink.includes('class="chip-row"'), false, "无模型与思考等级时不渲染多余 chip-row");
+
+  const agents = [
+    {
+      id: "ag-alpha",
+      name: "Alpha Runner",
+      role: "worker",
+      kind: "cloud",
+      summary: "负责日志分析",
+      default_model: "gpt-5.4",
+      skills: ["legacy-secret-tag"],
+      enabled: true,
+      online: true,
+    },
+  ];
+  const prevDoc = globalThis.document;
+  globalThis.document = { getElementById: () => null, querySelector: () => null };
+  try {
+    setState({
+      agentFilter: "all",
+      agentSearch: "legacy-secret-tag",
+      state: { agents, devices: [], tasks: [], threads: [], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] },
+    });
+    const missView = mockContainer();
+    renderAgentsView(missView, async () => {});
+    assert.equal(missView.innerHTML.includes("Alpha Runner"), false, "Agent 列表搜索不得凭 skills 命中");
+
+    setState({ agentSearch: "日志分析" });
+    const hitView = mockContainer();
+    renderAgentsView(hitView, async () => {});
+    assert.ok(hitView.innerHTML.includes("Alpha Runner"), "Agent 列表搜索应凭 summary 命中");
+
+    resetDispatchModalState();
+    setState({
+      showDispatchModal: true,
+      dispatchMode: "quick",
+      dispatchPlaybookId: "",
+      dispatchPreselect: [],
+      state: { agents, devices: [], tasks: [], threads: [], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] },
+    });
+    const dispatchEl = mockContainer();
+    renderDispatchModal(dispatchEl, async () => {});
+    const blobMatch = /data-search-text="([^"]*)"/.exec(dispatchEl.innerHTML);
+    assert.ok(blobMatch, "派单弹窗选项应含 data-search-text");
+    assert.equal(blobMatch[1].includes("legacy-secret-tag"), false, "派单弹窗搜索串不得包含 agent.skills");
+    assert.ok(blobMatch[1].includes("alpha runner") && blobMatch[1].includes("日志分析"));
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });

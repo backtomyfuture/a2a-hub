@@ -154,7 +154,7 @@ Resident leaders (`role=leader`) see all **19 tools** (`a2a_register` + 13 leade
 
 | Tool | Who can call it | Purpose |
 | --- | --- | --- |
-| `a2a_register` | Standalone agents | Sign in and refresh the agent card (name, summary, skills, default model) |
+| `a2a_register` | Standalone agents | Sign in and refresh the agent card (name, summary, default model) |
 | `a2a_list_agents` | Leader / controller | List agents, capabilities, presence, and load — call this before dispatching |
 | `a2a_dispatch_task` | Leader / controller | Dispatch to one or more agents (supports fan-out, `summarize_by`, `relay_from_task_id`, shared `context_id`, and brief wait) |
 | `a2a_list_playbooks` | Leader / controller | List collaboration playbooks and suggested assignments |

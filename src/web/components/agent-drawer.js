@@ -212,11 +212,6 @@ export function renderAgentDrawer(root, refreshFn) {
               })}
             </div>
           </div>
-          <label class="field">
-            <span>擅长标签（逗号分隔）</span>
-            <input type="text" name="skills" value="${escapeHtml((agent.skills || []).join(", "))}" ${ro("skills")} />
-            <span class="muted" style="font-size:11px">仅用于 Playbook 推荐打分与派单检索，不改变 Agent 真实可执行能力</span>
-          </label>
 
           <details class="adv-details">
             <summary>高级连接与运行设置</summary>
@@ -481,10 +476,6 @@ export function renderAgentDrawer(root, refreshFn) {
                 : "",
           }
         : {}),
-      skills: String(fd.get("skills") || "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
     };
     // 只读的同步字段不提交，避免远端 device-worker 因全量 payload 被服务端拒绝。
     for (const field of readonlyFields) delete patch[field];

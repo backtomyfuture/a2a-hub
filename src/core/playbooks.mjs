@@ -20,7 +20,6 @@ export const BUILTIN_PLAYBOOKS = [
         mode: "parallel",
         instruction: "请围绕总目标独立开展调研与资料搜集，列出关键事实、数据依据、主要观点与结论摘要。",
         default_agents: [],
-        skill_hints: ["search", "research", "analysis", "web", "doc"],
         prefer_leader: false,
         confirm_after: false,
         optional: false,
@@ -31,7 +30,6 @@ export const BUILTIN_PLAYBOOKS = [
         mode: "single",
         instruction: "请汇总上一步每位助手的调研结果，进行交叉核对、去重补漏与对比分析，输出一份结构清晰的最终报告。",
         default_agents: [],
-        skill_hints: ["planning", "orchestration", "writing", "summary", "general"],
         prefer_leader: true,
         confirm_after: false,
         optional: false,
@@ -52,7 +50,6 @@ export const BUILTIN_PLAYBOOKS = [
         mode: "single",
         instruction: "请先了解需求目标与相关代码结构，输出清晰的实施方案、改动范围与风险说明，等待确认后再开始编码。",
         default_agents: [],
-        skill_hints: ["planning", "architecture", "research", "coding"],
         prefer_leader: false,
         confirm_after: true,
         optional: false,
@@ -63,7 +60,6 @@ export const BUILTIN_PLAYBOOKS = [
         mode: "single",
         instruction: "请根据已确认的方案梳理页面布局、交互细节与界面文案（纯后台或脚本任务可跳过此步）。",
         default_agents: [],
-        skill_hints: ["design", "ui", "frontend", "css"],
         prefer_leader: false,
         confirm_after: false,
         optional: true,
@@ -74,7 +70,6 @@ export const BUILTIN_PLAYBOOKS = [
         mode: "single",
         instruction: "请严格按照前面确认的方案完成代码修改与自测，并清楚汇报改动的文件、运行验证情况与注意事项。",
         default_agents: [],
-        skill_hints: ["coding", "git", "engineering", "cli"],
         prefer_leader: false,
         confirm_after: false,
         optional: false,
@@ -85,7 +80,6 @@ export const BUILTIN_PLAYBOOKS = [
         mode: "single",
         instruction: "请站在独立测试与审查的角度检查前面已完成的实现：核对需求是否全部覆盖、运行验证或排查潜在缺陷，并给出明确验收结论。",
         default_agents: [],
-        skill_hints: ["testing", "review", "coding", "qa"],
         prefer_leader: false,
         confirm_after: true,
         optional: false,
@@ -106,7 +100,6 @@ export const BUILTIN_PLAYBOOKS = [
         mode: "parallel",
         instruction: "请从你最擅长的视角独立评估本次主题，提出亮点、潜在风险、遗漏点以及你的推荐思路。",
         default_agents: [],
-        skill_hints: ["analysis", "review", "planning", "general"],
         prefer_leader: false,
         confirm_after: false,
         optional: false,
@@ -117,7 +110,6 @@ export const BUILTIN_PLAYBOOKS = [
         mode: "single",
         instruction: "请综合上一步所有评审意见，对比各方思路的优缺点与分歧点，给出明确可执行的最终推荐方案。",
         default_agents: [],
-        skill_hints: ["planning", "orchestration", "summary", "general"],
         prefer_leader: true,
         confirm_after: false,
         optional: false,
@@ -138,7 +130,6 @@ export const BUILTIN_PLAYBOOKS = [
         mode: "single",
         instruction: "请先梳理核心要点与结构提纲，并写出完整流畅的初稿内容。",
         default_agents: [],
-        skill_hints: ["writing", "search", "research", "general"],
         prefer_leader: false,
         confirm_after: false,
         optional: false,
@@ -149,7 +140,6 @@ export const BUILTIN_PLAYBOOKS = [
         mode: "single",
         instruction: "请对上一步初稿做事实核对、逻辑与可读性优化及语言润色，直接输出可交付的最终版本。",
         default_agents: [],
-        skill_hints: ["writing", "editing", "summary", "general"],
         prefer_leader: false,
         confirm_after: false,
         optional: false,
@@ -165,7 +155,6 @@ function cloneBuiltinStep(s) {
     mode: s.mode === "parallel" ? "parallel" : "single",
     instruction: String(s.instruction || ""),
     default_agents: Array.isArray(s.default_agents) ? [...s.default_agents] : [],
-    skill_hints: Array.isArray(s.skill_hints) ? [...s.skill_hints] : [],
     prefer_leader: Boolean(s.prefer_leader),
     confirm_after: Boolean(s.confirm_after),
     optional: Boolean(s.optional),
@@ -256,9 +245,6 @@ export function normalizePlaybookSteps(rawSteps) {
       mode,
       instruction: String(raw.instruction || "").trim(),
       default_agents: defaultAgents,
-      skill_hints: Array.isArray(raw.skill_hints)
-        ? raw.skill_hints.map((h) => String(h || "").trim()).filter(Boolean)
-        : [],
       prefer_leader: Boolean(raw.prefer_leader),
       confirm_after: Boolean(raw.confirm_after),
       optional: Boolean(raw.optional),
@@ -303,14 +289,6 @@ function scoreAgentForStep(agent, step, usedVerifyAvoid = new Set()) {
   if (step.prefer_leader && agent.role === "leader") score += 60;
   if (!step.prefer_leader && agent.role !== "leader") score += 15;
 
-  const hints = Array.isArray(step.skill_hints) ? step.skill_hints.map((x) => x.toLowerCase()) : [];
-  const skills = new Set((Array.isArray(agent.skills) ? agent.skills : []).map((x) => String(x).toLowerCase()));
-  const blob = `${agent.summary || ""} ${agent.name || ""} ${agent.worker_key || ""} ${agent.platform || ""}`.toLowerCase();
-  for (const h of hints) {
-    if (skills.has(h)) score += 25;
-    else if (blob.includes(h)) score += 10;
-  }
-
   // 软件开发模板的独立验收步优先避开编码同一 Agent，鼓励交叉检查
   if (step.key === "verify" && usedVerifyAvoid.has(agent.id)) {
     score -= 40;
@@ -318,7 +296,7 @@ function scoreAgentForStep(agent, step, usedVerifyAvoid = new Set()) {
   return score;
 }
 
-// 为模板每一步返回推荐的可用 Agent 列表（优先使用用户保存的 default_agents，否则按角色与技能推荐）。
+// 为模板每一步返回推荐的可用 Agent 列表（优先使用用户保存的 default_agents，否则按在线状态、角色分工与验收错开推荐）。
 export function suggestAgentsForPlaybook(playbook, allAgents = []) {
   const enabledAgents = (Array.isArray(allAgents) ? allAgents : []).filter((a) => a && a.enabled);
   const enabledMap = new Map(enabledAgents.map((a) => [a.id, a]));
@@ -341,9 +319,16 @@ export function suggestAgentsForPlaybook(playbook, allAgents = []) {
       continue;
     }
 
-    const ranked = [...enabledAgents].sort(
-      (a, b) => scoreAgentForStep(b, step, codeAgents) - scoreAgentForStep(a, step, codeAgents)
-    );
+    const ranked = [...enabledAgents].sort((a, b) => {
+      const scoreDiff = scoreAgentForStep(b, step, codeAgents) - scoreAgentForStep(a, step, codeAgents);
+      if (scoreDiff !== 0) return scoreDiff;
+      const ca = Number(a.created_at);
+      const cb = Number(b.created_at);
+      if (Number.isFinite(ca) && Number.isFinite(cb) && ca !== cb) return ca - cb;
+      const aid = String(a.id || "");
+      const bid = String(b.id || "");
+      return aid < bid ? -1 : aid > bid ? 1 : 0;
+    });
 
     if (step.mode === "parallel") {
       const nonLeaders = ranked.filter((a) => a.role !== "leader");

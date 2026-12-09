@@ -738,7 +738,7 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
       assert.equal(localCodex.name, "Local Disk Codex", "N2: 本机 /sync 严禁篡改磁盘 Worker 名称");
       assert.equal(localCodex.role, "worker", "N2: 本机 /sync 严禁将磁盘 Worker 提权为 leader");
       assert.equal(localCodex.approval_policy, "always", "N2: 本机 /sync 严禁降级审批策略");
-      assert.deepEqual(localCodex.skills, ["coding"], "N2: 本机 /sync 严禁篡改 skills");
+      assert.deepEqual(localCodex.skills, [], "N2: 本机 /sync 已停用 skills，始终返回空数组");
       assert.equal(localCodex.capabilities_reported, true, "N2: 同 key 合法权威能力目录应正常合并");
       assert.deepEqual(localCodex.models, ["gpt-5.4"]);
       assert.equal(localRt.store.getAgent("local-hub-n2--injected-ghost"), null, "N2: 本机 /sync 严禁注入磁盘不存在的 Worker");
