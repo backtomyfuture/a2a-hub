@@ -204,6 +204,8 @@ export function renderAddWorkerModal(root, refreshFn) {
     formEl.querySelector('input[name="key"]').value = p.key;
     formEl.querySelector('input[name="command"]').value = p.command || "";
     formEl.querySelector('input[name="resume_command"]').value = p.resume_command || "";
+    const cwdInput = formEl.querySelector('input[name="cwd"]');
+    if (cwdInput) cwdInput.value = p.cwd || "~";
     formEl.querySelector('textarea[name="summary"]').value = p.summary || "";
     const modelInput = formEl.querySelector('input[name="default_model"]');
     // 选择内置预设时默认留空，只用 placeholder 提示当前终端默认模型，避免静默锁死。

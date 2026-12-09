@@ -117,13 +117,14 @@ test("thinking.mjs: 档位归一化、严格校验、模型防注入与参数构
 test("cli-catalog.mjs & config.mjs: thinking 声明、default_model 留空、新配置探测与 probeCliModels", async () => {
   assert.equal(KNOWN_CLIS.length, 27);
 
-  const expectedThinkingKeys = ["claude", "codex", "opencode", "amp", "droid", "agy", "grok", "copilot", "pi", "aider"];
+  const expectedThinkingKeys = ["claude", "codex", "opencode", "amp", "droid", "agy", "grok", "copilot", "pi", "aider", "t3"];
   for (const spec of KNOWN_CLIS) {
     assert.ok(spec.thinking && typeof spec.thinking === "object", `${spec.key} 缺少 thinking 声明`);
     if (expectedThinkingKeys.includes(spec.key)) {
       assert.notEqual(spec.thinking.mode, "none");
       assert.ok(spec.command.includes("{thinking_args}"), `${spec.key}.command 缺少 {thinking_args}`);
-      if (spec.resumeCommand) {
+      // t3 thread send 暂不支持 --option 思考参数，仅 thread start 支持
+      if (spec.resumeCommand && spec.key !== "t3") {
         assert.ok(spec.resumeCommand.includes("{thinking_args}"), `${spec.key}.resumeCommand 缺少 {thinking_args}`);
       }
     } else {

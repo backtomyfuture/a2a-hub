@@ -171,7 +171,8 @@ test("Device Workers Management: worker-presets、本机 Worker 热增改删落�
     }
     const t3Preset = presetsRes.presets.find((p) => p.key === "t3");
     assert.ok(t3Preset, "presets 应包含 t3");
-    assert.ok(t3Preset.command.includes("~/.t3/scratch"), "worker-presets 应保留可移植的 ~/.t3/scratch，不得把 Hub 家目录写死给远端设备");
+    assert.equal(t3Preset.cwd, "~/.t3/scratch", "worker-presets 应在 cwd 保留可移植的 ~/.t3/scratch，不得把 Hub 家目录写死给远端设备");
+    assert.ok(t3Preset.command.includes("{model_args}") && t3Preset.command.includes("{thinking_args}") && t3Preset.command.includes("{cwd}"));
     assert.ok(t3Preset.command.endsWith(" -"), "t3 preset command 应以 stdin - 结尾");
     const firstUninstalledIdx = presetsRes.presets.findIndex((p) => !p.installed);
     if (firstUninstalledIdx >= 0) {

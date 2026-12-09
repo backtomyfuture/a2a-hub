@@ -1,7 +1,13 @@
 // 本地 CLI 执行命令构造与输出回执解析（支持 Claude JSON、Codex JSONL、OpenCode JSON 与纯文本）。
 
-import { expandCommandHomeTokens, findCliSpec } from "./cli-catalog.mjs";
-import { buildThinkingArgs, isThinkingEmbeddedInModel, isValidModelInput, shellQuote } from "./thinking.mjs";
+import { expandCommandHomeTokens, expandWorkerCwdPath, findCliSpec } from "./cli-catalog.mjs";
+import {
+  buildThinkingArgs,
+  isThinkingEmbeddedInModel,
+  isValidModelInput,
+  parseT3ModelSelection,
+  shellQuote,
+} from "./thinking.mjs";
 
 export { shellQuote };
 
@@ -42,9 +48,30 @@ export function renderWorkerCommand({
     err.code = "invalid_model";
     throw err;
   }
-  const modelArgs = buildModelArgs(worker.model_flag, effectiveModel);
+
+  const isT3 = String(worker.platform || worker.key || "").trim().toLowerCase() === "t3";
+  let modelArgs = "";
+  if (isT3) {
+    // T3 thread send 不支持 --provider/--model/--option；仅 thread start 传模型参数
+    if (!useResume && effectiveModel) {
+      const t3Sel = parseT3ModelSelection(effectiveModel);
+      if (!t3Sel || !t3Sel.valid) {
+        const err = new Error(
+          `T3 Code 模型需使用 <provider>/<model> 格式（例如 grok/grok-4.7），当前值: ${effectiveModel.slice(0, 40)}`
+        );
+        err.status = 400;
+        err.statusCode = 400;
+        err.code = "invalid_model";
+        throw err;
+      }
+      modelArgs = `--provider ${shellQuote(t3Sel.provider)} --model ${shellQuote(t3Sel.model)}`;
+    }
+  } else {
+    modelArgs = buildModelArgs(worker.model_flag, effectiveModel);
+  }
 
   const shouldSuppressThinking =
+    (isT3 && useResume) ||
     isThinkingEmbeddedInModel(effectiveModel, worker.platform || worker.key) ||
     (Array.isArray(worker.model_catalog) &&
       worker.model_catalog.some(
@@ -56,7 +83,7 @@ export function renderWorkerCommand({
     findCliSpec(worker.platform)?.thinking ||
     findCliSpec(worker.key)?.thinking ||
     null;
-  const { args: thinkingArgs } = buildThinkingArgs(thinkingSpec, effectiveThinking);
+  const { args: thinkingArgs } = buildThinkingArgs(thinkingSpec, effectiveThinking, { model: effectiveModel });
 
   // 仅对本地 workers.json 中的原始命令模板展开 ~/...（如跨机预设保留的 ~/.t3/scratch），
   // 发生在替换 {prompt}/{session}/{model} 之前，绝不触碰用户输入内容。
@@ -64,15 +91,21 @@ export function renderWorkerCommand({
     specKey: worker.platform || worker.key || "",
   });
   const hasThinkingToken = rawTpl.includes("{thinking_args}");
+  const hasModelArgsToken = rawTpl.includes("{model_args}");
+  // 兼容 PR #120 旧版 t3 模板（无 {model_args}/{thinking_args} 占位符）：在 thread start 后注入
+  if (isT3 && !useResume && !hasModelArgsToken && !hasThinkingToken && (modelArgs || thinkingArgs) && /\bthread\s+start\b/.test(rawTpl)) {
+    rawTpl = rawTpl.replace(/(\bthread\s+start\b)/, "$1 {model_args} {thinking_args}");
+  }
   // 老版本 workers.json 若未包含 {thinking_args}：
   // 1) 有 {model_args} 时紧跟在 modelArgs 后；
   // 2) 两处都没有但有 {prompt}（如旧版 Amp resume 的 `-x {prompt}`），插在引导提示词的 flag 或 {prompt} 之前。
-  const hasModelArgsToken = rawTpl.includes("{model_args}");
+  const hasThinkingTokenNow = rawTpl.includes("{thinking_args}");
+  const hasModelArgsTokenNow = rawTpl.includes("{model_args}");
   const modelSlotValue =
-    !hasThinkingToken && thinkingArgs && hasModelArgsToken
+    !hasThinkingTokenNow && thinkingArgs && hasModelArgsTokenNow
       ? [modelArgs, thinkingArgs].filter(Boolean).join(" ")
       : modelArgs;
-  if (!hasThinkingToken && thinkingArgs && !hasModelArgsToken && rawTpl.includes("{prompt}")) {
+  if (!hasThinkingTokenNow && thinkingArgs && !hasModelArgsTokenNow && rawTpl.includes("{prompt}")) {
     const promptFlagRe = /((?:^|\s)(?:-[A-Za-z]|--[A-Za-z0-9-]+)\s+\{prompt\})/;
     if (promptFlagRe.test(rawTpl)) {
       rawTpl = rawTpl.replace(promptFlagRe, " {thinking_args}$1");
@@ -81,6 +114,12 @@ export function renderWorkerCommand({
     }
   }
 
+  const rawCwd = String(worker.cwd || "").trim();
+  const effectiveRawCwd = isT3 && (!rawCwd || rawCwd === "~") ? "~/.t3/scratch" : rawCwd;
+  const resolvedCwd = effectiveRawCwd
+    ? expandWorkerCwdPath(effectiveRawCwd, { specKey: worker.platform || worker.key || "" })
+    : process.cwd();
+
   const replacements = new Map([
     ["{prompt}", shellQuote(prompt)],
     ["{prompt_file}", shellQuote(promptFile)],
@@ -88,7 +127,7 @@ export function renderWorkerCommand({
     ["{model_args}", modelSlotValue],
     ["{thinking_args}", thinkingArgs],
     ["{model}", shellQuote(effectiveModel)],
-    ["{cwd}", shellQuote(worker.cwd || process.cwd())],
+    ["{cwd}", shellQuote(resolvedCwd)],
   ]);
 
   const out = rawTpl.replace(
@@ -272,11 +311,17 @@ export function parseT3ThreadShowOutput(stdout) {
       break;
     }
   }
+  const providerInstanceId = String(thread.providerInstanceId || "").trim();
+  const model = String(thread.model || "").trim();
+  const actualModel = providerInstanceId && model ? `${providerInstanceId}/${model}` : model;
   return {
     threadId: String(thread.threadId || thread.id || "").trim(),
     title: String(thread.title || "").trim(),
     link: String(thread.link || "").trim(),
     status: String(thread.status || "").trim(),
+    providerInstanceId,
+    model,
+    actualModel,
     pendingRequestCount: Math.max(0, Math.trunc(Number(thread.pendingRequestCount || 0) || 0)),
     lastAssistantText,
   };
@@ -359,6 +404,9 @@ export function formatCliFailure(parsed, stderr = "", code = 1) {
   } else if (/No T3 Code project matches/i.test(matchPool)) {
     actionHint =
       "提示：T3 Code 尚未登记该工作区路径，请在 T3 Code 中打开一次默认工作区（~/.t3/scratch）或执行 t3 project add <目录> 后重试。";
+  } else if (/Pass modelSelection|project has no default model/i.test(matchPool)) {
+    actionHint =
+      "提示：T3 Code 该项目未设置默认模型。请在 T3 Code 桌面端为该工作区选定默认模型，或在中台为 t3 Agent 配置模型（格式 <provider>/<model>，如 grok/grok-4.7）后重试。";
   }
   return appendHintWithinLimit(msg, actionHint, 1000);
 }
