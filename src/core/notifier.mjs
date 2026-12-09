@@ -4,6 +4,8 @@
 import { validateWebhookUrl } from "./webhooks.mjs";
 import { BROWSER_USER_AGENT } from "./config.mjs";
 
+const COORD_TASK_SOURCES = new Set(["coordinator", "coordinator_wakeup", "coordinator_subtask"]);
+
 // 纯文本去 Markdown（内置于 core，不反向依赖 web/markdown.js），保护标识符下划线不被剥离。
 function stripMarkdownText(raw) {
   let s = String(raw ?? "").replace(/\r\n?/g, "\n").replace(/\u0000/g, "");
@@ -269,6 +271,37 @@ export class ExternalNotifier {
       this._dispatchAlert({ title, body, link, event });
       return;
     }
+    if (event.type === "coordinator.failed" || event.type === "coordinator.wakeup_failed") {
+      const dedupeKey = `${event.type}:${event.rootTaskId || ""}:${event.seq || 0}`;
+      if (!this._remember(dedupeKey)) return;
+      const title = "a2a-hub · 负责人协作异常中止";
+      const coordLabel = sanitizeAlertDetail(event.title || event.rootTaskId || "-", 80);
+      const agentLabel = sanitizeAlertDetail(event.agentName || event.agentId || "-", 60);
+      const reason = sanitizeAlertDetail(event.error || event.summary || "负责人协作异常中止", 160);
+      const roundLabel = Number(event.round || 1);
+      const body = `协作: ${coordLabel}\n负责人: ${agentLabel}\n轮次: 第 ${roundLabel} 轮\n原因: ${reason}`;
+      const link = this._deepLink({ ...event, taskId: event.taskId || event.rootTaskId });
+      this._dispatchAlert({ title, body, link, event });
+      return;
+    }
+    if (event.type === "coordinator.completed") {
+      const mode = String(this.env.AH_NOTIFY_ON || "action").toLowerCase();
+      if (mode !== "all") return;
+      const dedupeKey = `coordinator.completed:${event.rootTaskId || ""}:${event.seq || 0}`;
+      if (!this._remember(dedupeKey)) return;
+      const title = "a2a-hub · 负责人协作已完成";
+      const coordLabel = sanitizeAlertDetail(event.title || event.rootTaskId || "-", 80);
+      const agentLabel = sanitizeAlertDetail(event.agentName || event.agentId || "-", 60);
+      const detail = sanitizeAlertDetail(event.summary || event.title || event.rootTaskId, 160);
+      const roundLabel = Number(event.round || 1);
+      const body = `协作: ${coordLabel}\n负责人: ${agentLabel}\n轮次: 共 ${roundLabel} 轮\n结论: ${detail}`;
+      const link = this._deepLink({ ...event, taskId: event.taskId || event.finalTaskId || event.rootTaskId });
+      this._dispatchAlert({ title, body, link, event });
+      return;
+    }
+    if (event.type === "coordinator.stopped") {
+      return;
+    }
     if (event.type === "device.offline") {
       const dedupeKey = `device.offline:${event.deviceId || ""}`;
       if (!this._remember(dedupeKey, 300_000)) return;
@@ -299,8 +332,10 @@ export class ExternalNotifier {
       return;
     }
     if (!event.taskId) return;
-    // 属于协作流的任务终态由 workflow.paused_error / workflow.completed 统一按流程粒度推送，避免步骤级重复打扰或早退漏推
-    if ((event.type === "task.failed" || event.type === "task.completed") && event.runId) return;
+    // 属于协作流或负责人异步协作的任务终态由各自整链级事件统一推送，避免中间子任务/轮次刷屏（阻塞审批与追问照常推送）
+    if ((event.type === "task.failed" || event.type === "task.completed") && (event.runId || COORD_TASK_SOURCES.has(event.source))) {
+      return;
+    }
     const mode = String(this.env.AH_NOTIFY_ON || "action").toLowerCase();
     const actionable = ["task.auth_required", "task.input_required", "task.failed"].includes(event.type);
     const completed = event.type === "task.completed";

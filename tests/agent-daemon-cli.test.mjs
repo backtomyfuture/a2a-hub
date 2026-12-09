@@ -23,6 +23,7 @@ import { hasInstalledService, runFreshService, update } from "../src/cli/update.
 import { parseJoinHubUrl, resolveSkillsForHost, runDeviceJoin, runHubSetup } from "../src/cli/setup.mjs";
 import { AgentDaemon } from "../src/client/agent-daemon.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
+import { uploadLocalAttachments } from "../src/client/inbox.mjs";
 import { parseSimpleFlags } from "../src/cli/flags.mjs";
 import { loadConfigJson, loadWorkersJson, resolveClientToken } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
@@ -815,5 +816,55 @@ test("Muse VM Keepalive & Inbox Flow: ah join --agent --token-file --no-daemon�
     await rt.stop();
     fs.rmSync(hubDir, { recursive: true, force: true });
     fs.rmSync(museDir, { recursive: true, force: true });
+  }
+});
+
+test("uploadLocalAttachments: 支持 hub://files/<id> 与 /api/v1/files/<id> 零拷贝透传，同时保留本地上传与缺失报错", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-attach-"));
+  try {
+    const localFile = path.join(dir, "spec.md");
+    fs.writeFileSync(localFile, "# Spec\nHello\n", "utf8");
+
+    const uploadCalls = [];
+    const fakeClient = {
+      async uploadFile({ buffer, name, mime, taskId }) {
+        uploadCalls.push({ size: buffer.byteLength, name, mime, taskId });
+        return {
+          file: {
+            id: "0123456789abcdef0123456789abcdef",
+            uri: "hub://files/0123456789abcdef0123456789abcdef",
+            name,
+            mime,
+            size: buffer.byteLength,
+            sha256: "abc",
+          },
+        };
+      },
+    };
+
+    const hubId1 = "fedcba9876543210fedcba9876543210";
+    const hubId2 = "11223344556677889900aabbccddeeff";
+    const res = await uploadLocalAttachments(
+      fakeClient,
+      [
+        `hub://files/${hubId1}`,
+        `/api/v1/files/${hubId2}`,
+        localFile,
+      ],
+      { taskId: "tsk_demo" }
+    );
+    assert.equal(uploadCalls.length, 1, "已有 Hub URI 不得触发本地读盘与重复上传");
+    assert.equal(uploadCalls[0].name, "spec.md");
+    assert.equal(uploadCalls[0].taskId, "tsk_demo");
+    assert.deepEqual(res[0], { id: hubId1, uri: `hub://files/${hubId1}` });
+    assert.deepEqual(res[1], { id: hubId2, uri: `hub://files/${hubId2}` });
+    assert.equal(res[2].id, "0123456789abcdef0123456789abcdef");
+
+    await assert.rejects(
+      () => uploadLocalAttachments(fakeClient, path.join(dir, "not-exist.md")),
+      /附件文件不存在/
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

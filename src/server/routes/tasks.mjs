@@ -411,6 +411,44 @@ export async function handleTaskRoutes(ctx) {
     return sendJson(res, 200, result);
   }
 
+  m = /^\/api\/v1\/threads\/([A-Za-z0-9._-]+)\/coordinator\/steer$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (actor.kind === "anonymous") return sendError(res, 401, "未认证", "unauthorized");
+    if (actor.kind === "device") return sendError(res, 403, "电脑宿主凭据不可操作协作线程", "forbidden");
+    const body = await readJsonBody(req);
+    const forbidden = controlKeysIn(body);
+    if (forbidden.length) {
+      return sendError(res, 400, `请求参数严禁包含执行控制字段: ${forbidden.join(", ")}`, "exec_control_key_forbidden");
+    }
+    const result = taskService.coordinatorService.steerCoordinator(m[1], {
+      rootTaskId: body.root_task_id || null,
+      fromNode: actor.kind === "owner" ? "owner" : actor.id,
+      note: body.note ?? body.instruction ?? body.body ?? "",
+      actor,
+    });
+    return sendJson(res, 200, result);
+  }
+
+  m = /^\/api\/v1\/threads\/([A-Za-z0-9._-]+)\/coordinator\/continue$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (actor.kind === "anonymous") return sendError(res, 401, "未认证", "unauthorized");
+    if (actor.kind === "device") return sendError(res, 403, "电脑宿主凭据不可操作协作线程", "forbidden");
+    const body = await readJsonBody(req);
+    const forbidden = controlKeysIn(body);
+    if (forbidden.length) {
+      return sendError(res, 400, `请求参数严禁包含执行控制字段: ${forbidden.join(", ")}`, "exec_control_key_forbidden");
+    }
+    const result = taskService.coordinatorService.continueCoordinator(m[1], {
+      rootTaskId: body.root_task_id || null,
+      fromNode: actor.kind === "owner" ? "owner" : actor.id,
+      instruction: body.instruction ?? body.note ?? body.text ?? "",
+      addRounds: body.add_rounds,
+      addSubtasks: body.add_subtasks,
+      actor,
+    });
+    return sendJson(res, 200, result);
+  }
+
   m = /^\/api\/v1\/threads\/([A-Za-z0-9._-]+)$/.exec(pathname);
   if (m) {
     if (method === "GET") {
