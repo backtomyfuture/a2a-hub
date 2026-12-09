@@ -140,6 +140,10 @@ export const api = {
   deleteThread: (contextId) => apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}`, { method: "DELETE" }),
   stopCoordinator: (contextId, payload = {}) =>
     apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}/coordinator/stop`, { method: "POST", body: payload }),
+  steerCoordinator: (contextId, payload = {}) =>
+    apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}/coordinator/steer`, { method: "POST", body: payload }),
+  continueCoordinator: (contextId, payload = {}) =>
+    apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}/coordinator/continue`, { method: "POST", body: payload }),
 
   createPlaybook: (payload) => apiFetch("/api/v1/playbooks", { method: "POST", body: payload }),
   updatePlaybook: (id, payload) => apiFetch(`/api/v1/playbooks/${encodeURIComponent(id)}`, { method: "PUT", body: payload }),

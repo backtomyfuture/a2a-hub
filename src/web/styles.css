@@ -279,6 +279,11 @@ select option {
   color: var(--text);
   border: 1px solid var(--border);
 }
+.chip-retry {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+}
 .dispatch-quick-opts {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -2408,4 +2413,31 @@ button.home-onboarding-action:hover {
   border-radius: 7px;
   background: var(--bg);
   padding: 8px 10px;
+}
+.coord-steer-bar,
+.coord-continue-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+.coord-steer-bar input,
+.coord-continue-box input {
+  flex: 1;
+  min-width: 220px;
+  height: 32px;
+  font-size: 12px;
+}
+.coord-pending-notes {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--warning-soft);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+  font-size: 12px;
+}
+.coord-pending-notes ul {
+  margin: 0;
+  padding-left: 18px;
 }
