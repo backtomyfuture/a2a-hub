@@ -353,10 +353,17 @@ export {
 } from "./cli-catalog.mjs";
 
 export {
+  MAX_TRUSTED_FOLDERS_FILE_BYTES,
+  T3_TRUSTED_FOLDERS_FILENAME,
+  T3_TRUSTED_FOLDERS_VERSION,
   isSafeWorkspaceName,
+  isT3TrustedFoldersPresent,
+  isT3Worker,
   listWorkspacesForWorker,
+  loadT3TrustedFolders,
   normalizeWorkspacesList,
   resolveDefaultDocumentsDir,
+  resolveT3TrustedFoldersPath,
   resolveWorkerWorkspaceRoot,
   resolveWorkspaceDir,
   validateWorkspaceName,

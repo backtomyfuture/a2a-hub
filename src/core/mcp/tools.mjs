@@ -124,7 +124,7 @@ const THINKING_LEVEL_PROP = {
 const WORKSPACE_PROP = {
   type: "string",
   description:
-    "可选：指定目标 Agent 工作区根目录（如 ~/Documents）下的一级子目录名（只传目录名，不传路径）；可用目录见 a2a_list_agents 返回的 workspaces 字段",
+    "可选：指定目标 Agent 工作区名称或子目录名（只传名称或别名，不传路径；如 T3 可信文件夹别名或根目录 ~/Documents 下的一级子目录名）；可用列表见 a2a_list_agents 返回的 workspaces 字段",
 };
 
 const ATTACHMENT_SCHEMA_PROP = {

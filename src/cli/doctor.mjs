@@ -7,8 +7,10 @@ import os from "node:os";
 import path from "node:path";
 import {
   BROWSER_USER_AGENT,
+  isT3Worker,
   loadConfigJson,
   loadOwnerToken,
+  loadT3TrustedFolders,
   loadWorkersJson,
   readJsonIfExists,
   readLiveHubUrl,
@@ -211,7 +213,7 @@ export async function runDoctor({
       const check = validateWorkerCommand(w, { env, homeDir, platform, fsImpl, whichFn });
       if (check.ok) {
         push("OK", `Worker ${label} CLI 可用: ${check.resolved}`);
-        if (w.platform === "t3" || w.key === "t3") {
+        if (isT3Worker(w)) {
           const effectiveProbeT3 =
             typeof probeT3Fn === "function"
               ? probeT3Fn
@@ -257,6 +259,67 @@ export async function runDoctor({
         push("WARN", `Worker ${label} CLI 不可用或缺失: ${check.bin || "(未配置 command)"}`);
       } else {
         push("WARN", `Worker ${label} CLI 不可执行: ${check.reason}`);
+      }
+    }
+
+    const enabledT3Workers = enabledWorkers.filter(isT3Worker);
+    if (enabledT3Workers.length > 0) {
+      const trustedRes = loadT3TrustedFolders({ homeDir, env, platform, fsImpl });
+      if (trustedRes.status === "absent") {
+        push(
+          "INFO",
+          `T3 可信文件夹清单未配置 (${trustedRes.filePath})，T3 Worker 当前回退 workspace_root 扫描模式`
+        );
+      } else if (trustedRes.status === "empty_explicit") {
+        push(
+          "INFO",
+          `T3 可信文件夹清单已显式配置为空 (${trustedRes.filePath})，T3 工作区暴露已关闭（不回退 workspace_root）`
+        );
+      } else if (trustedRes.status === "ok") {
+        if (trustedRes.warnings.length === 0) {
+          push(
+            "OK",
+            `T3 可信文件夹清单正常 (${trustedRes.filePath}): 已加载 ${trustedRes.workspaces.length} 个工作区`
+          );
+        } else {
+          push(
+            "OK",
+            `T3 可信文件夹清单生效 (${trustedRes.filePath}): 已加载 ${trustedRes.workspaces.length} 个工作区（跳过 ${trustedRes.warnings.length} 条异常/冲突项）`
+          );
+          for (const itemWarn of trustedRes.warnings) {
+            push("WARN", `T3 可信文件夹项已跳过 [${itemWarn.code}]: ${itemWarn.message}`);
+          }
+        }
+      } else if (trustedRes.status === "all_filtered_empty") {
+        push(
+          "WARN",
+          `T3 可信文件夹清单异常（fail-closed，已暴露空清单 [] 且不回退 workspace_root）：${trustedRes.filePath} 共 ${trustedRes.rawCount} 项但全部被过滤，请修复后重试`
+        );
+        for (const itemWarn of trustedRes.warnings) {
+          push("WARN", `T3 可信文件夹项已跳过 [${itemWarn.code}]: ${itemWarn.message}`);
+        }
+      } else if (trustedRes.status === "error") {
+        push(
+          "WARN",
+          `T3 可信文件夹清单异常（fail-closed，已暴露空清单 [] 且不回退 workspace_root）：${trustedRes.errorMessage}`
+        );
+      }
+
+      if (trustedRes.active) {
+        const overridden = enabledT3Workers.filter(
+          (w) =>
+            w &&
+            Object.prototype.hasOwnProperty.call(w, "workspace_root") &&
+            w.workspace_root !== undefined &&
+            w.workspace_root !== null
+        );
+        if (overridden.length > 0) {
+          const labels = overridden.map((w) => w.key || w.name || "t3").join("、");
+          push(
+            "INFO",
+            `Worker ${labels} 的 workspace_root 配置已被 T3 可信文件夹清单覆盖忽略（如需恢复 workspace_root 模式请移除 ${trustedRes.filePath}）`
+          );
+        }
       }
     }
   }

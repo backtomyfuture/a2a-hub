@@ -268,8 +268,14 @@ export function validateAgentWorkspaceDispatch(agent, { workspace = "", stepLabe
   const stepPrefix = stepLabel ? `${stepLabel} · ` : "";
   const agentLabel = `Agent「${agent.name || agent.id}」(${agent.id})`;
   if (available.length === 0) {
+    const isT3 =
+      String(agent.platform || "").trim().toLowerCase() === "t3" ||
+      String(agent.worker_key || "").trim().toLowerCase() === "t3";
+    const reasonHint = isT3
+      ? "可能 T3 可信文件夹清单为空或校验失败，或未开启 workspace_root / 目录不存在"
+      : "可能未开启 workspace_root 或目录不存在";
     throw makeHttpError(
-      `${stepPrefix}目标 ${agentLabel} 未上报可用工作区（可能未开启 workspace_root 或目录不存在），不能指定工作区「${normWorkspace}」`,
+      `${stepPrefix}目标 ${agentLabel} 未上报可用工作区（${reasonHint}），不能指定工作区「${normWorkspace}」`,
       400,
       "invalid_workspace",
       { agent_id: agent.id, requested_workspace: normWorkspace, available_workspaces: [] }

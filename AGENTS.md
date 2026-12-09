@@ -10,7 +10,7 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 - `src/store/files.mjs`：`FileStore` 与 `FileRetentionService`，共享 `hub.db` 的 `files` / `file_links` 表，并在 `<configDir>/files/blobs` 落地中转文件。
 - `src/core/errors.mjs` / `src/core/access.mjs` / `src/core/task-present.mjs`：公共 HTTP 错误构造函数（`makeHttpError`）、角色与任务/文件权限判定纯函数，以及任务/线程/协作流脱敏序列化出口（彻底解除业务核心层 `src/core/` 对 `src/server/`、`src/core/mcp/` 与 `src/web/` 的反向依赖；仅 `src/core/hub-runtime.mjs` 作为进程装配入口引用 `src/server/http-server.mjs`）。
 - `src/core/config.mjs`：加载 `config.json`、`workers.json`、`app.env`；自动发现本机 CLI（目录见 `src/core/cli-catalog.mjs` 的 27 种 `KNOWN_CLIS`）与默认模型；强制递归校验 `EXEC_CONTROL_KEYS`。
-- `src/core/workspace.mjs`：任务级工作区根目录解析（本地 `workspace_root` 或三平台系统「文稿」目录缓存）、白名单一级子目录扫描，以及执行端防路径穿越与符号链接逃逸校验。
+- `src/core/workspace.mjs`：任务级工作区根目录解析（本地 `workspace_root` 或三平台系统「文稿」目录缓存）、白名单一级子目录扫描、T3 Worker 可信文件夹白名单（`~/.t3/trusted-folders.json` / `$T3CODE_HOME/trusted-folders.json` 的 schema/别名/重名/`path` 校验、fail-closed 与五态语义），以及执行端无缓存 `lstat`/`realpath` 防路径穿越与符号链接逃逸校验。
 - `src/core/broker.mjs`：`LongPollBroker`，维护单调序号事件流（Hold 上限 `MAX_LONGPOLL_SEC = 40` 防云网关断连）及活跃窗口在线判定。
 - `src/core/task-service.mjs`：唯一权威 A2A 八态状态机引擎（`submitted`, `working`, `input-required`, `auth-required`, `completed`, `failed`, `canceled`, `rejected`），支撑 `to: [...]` 多节点扇出、`context_id` 前情汇集、可重试故障重试、陈旧任务回收（无租约兜底 `STALE_MIN=20` 分钟；接口默认租约 `DEFAULT_TASK_LEASE_SEC=300`；守护进程存活租约 `taskLivenessLeaseSec()` = 120 秒）、通用交付物 `deliverables`、按 `actor_id` 隔离的 Leader 水位增量消费与线程游标分页/全文检索。
 - `src/core/capabilities.mjs`：Agent 结构化模型目录（`model_catalog`）、运行模式（`runtime_modes`）与约束条件（`constraints`）归一化，统一两层模型/思考等级优先级解析（`resolveEffectiveDispatchConfig`：显式/步级指定 > Agent 中台默认 > CLI 自身默认，并自动消除 `agy` 等内嵌思考档位冲突）及派前防错校验（兼容未上报能力目录的老节点）。

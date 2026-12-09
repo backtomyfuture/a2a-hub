@@ -169,6 +169,7 @@ export async function startHubRuntime({
     ownerToken: getToken,
     listen: addr.listen,
     hubUrlResolver: resolvePublicUrl,
+    env: appEnv,
   });
 
   await new Promise((resolve, reject) => {
@@ -285,6 +286,7 @@ export async function startHubRuntime({
       maxConcurrent: Number(cfg.maxConcurrent || 4) || 4,
       // 由 HubRuntime 统一持有本机 configDir 的清理定时器并注入完整活跃任务/线程保护集，避免与内嵌 DeviceDaemon 重复清理。
       manageLocalRetention: false,
+      env: appEnv,
       logger,
     });
     deviceLoopPromise = deviceDaemon.start().catch((err) => {

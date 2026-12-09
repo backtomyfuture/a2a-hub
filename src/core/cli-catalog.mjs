@@ -16,7 +16,7 @@ import {
   normalizeThinkingLevel,
   normalizeThinkingLevelsList,
 } from "./thinking.mjs";
-import { listWorkspacesForWorker, normalizeWorkspacesList } from "./workspace.mjs";
+import { listWorkspacesForWorker, normalizeWorkspacesList, resolveT3TrustedFoldersPath } from "./workspace.mjs";
 
 function readJsonIfExists(filePath, fallback = null) {
   try {
@@ -857,9 +857,11 @@ export function resolveT3CachesDir(homeDir = os.homedir(), env = process.env) {
   return path.join(homeDir, ".t3", "caches");
 }
 
-// 监听 settings 与每个缓存 json。覆盖写子文件时目录 mtime 不一定变。
+// 监听 settings、trusted-folders 与每个缓存 json。覆盖写子文件时目录 mtime 不一定变。
 export function listT3WatchPaths(homeDir = os.homedir(), env = process.env) {
   const paths = [resolveT3SettingsPath(homeDir, env)];
+  const trustedPath = resolveT3TrustedFoldersPath({ homeDir, env });
+  if (trustedPath) paths.push(trustedPath);
   const cachesDir = resolveT3CachesDir(homeDir, env);
   paths.push(cachesDir);
   try {
@@ -1783,6 +1785,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     capabilityCard = null,
     omitCapabilityCard = false,
     workspaces = undefined,
+    trustedFoldersResult = null,
   } = opts || {};
   const spec = findCliSpec(worker.platform || worker.key);
 
@@ -1813,6 +1816,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
         env,
         platform,
         fsImpl,
+        ...(trustedFoldersResult ? { trustedFoldersResult } : {}),
         ...(execFileSyncFn ? { execFileSyncFn } : {}),
       });
   return {
@@ -1858,5 +1862,5 @@ export function buildValidatedWorkerSyncEntry(
       commandError = sanitizeCommandError(check.reason || "本地命令不可执行");
     }
   }
-  return enrichWorkerSyncEntry(worker, { ...enrichOpts, homeDir, env, commandError });
+  return enrichWorkerSyncEntry(worker, { ...enrichOpts, homeDir, env, platform, fsImpl, commandError });
 }

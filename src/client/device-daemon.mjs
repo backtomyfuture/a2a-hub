@@ -44,7 +44,7 @@ import {
 import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
 import { normalizeThinkingLevel } from "../core/thinking.mjs";
-import { resolveWorkspaceDir } from "../core/workspace.mjs";
+import { isT3Worker, loadT3TrustedFolders, resolveWorkspaceDir } from "../core/workspace.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
 import {
   buildTaskPrompt,
@@ -317,6 +317,9 @@ export class DeviceDaemon {
     this._workersMtime = -1;
     this._warnedCommandErrors = new Map(); // workerKey -> lastReason
     this._cliConfigSignature = "";
+    this._lastT3TrustedDiagSig = "";
+    this._lastT3TrustedStatus = "";
+    this._hadT3TrustedAlert = false;
     this._lastSyncedPayloadJson = "";
     this._probedCapabilities = new Map();
     this._capabilityCards = new Map();
@@ -401,15 +404,25 @@ export class DeviceDaemon {
       }
     }
     const sorted = [...paths].sort();
+    const fsImpl = this.fsImpl || fs;
     return sorted
       .map((p) => {
-        let mtime = 0;
+        let lPart = "missing";
         try {
-          mtime = fs.statSync(p).mtimeMs;
-        } catch {
-          mtime = 0;
+          const ls = typeof fsImpl.lstatSync === "function" ? fsImpl.lstatSync(p) : fsImpl.statSync(p);
+          const isSym = ls?.isSymbolicLink?.() ? 1 : 0;
+          lPart = `${ls?.mtimeMs ?? 0}:${ls?.size ?? 0}:${ls?.mode ?? 0}:${isSym}`;
+        } catch (err) {
+          lPart = `err:${err?.code || "ERR"}`;
         }
-        return `${p}=${mtime}`;
+        let sPart = "missing";
+        try {
+          const st = fsImpl.statSync(p);
+          sPart = `${st?.mtimeMs ?? 0}:${st?.size ?? 0}:${st?.mode ?? 0}`;
+        } catch (err) {
+          sPart = `err:${err?.code || "ERR"}`;
+        }
+        return `${p}=${lPart}/${sPart}`;
       })
       .join("|");
   }
@@ -421,10 +434,100 @@ export class DeviceDaemon {
     return true;
   }
 
+  _reportT3TrustedFoldersDiagnostics(result) {
+    if (!result || typeof result !== "object") return;
+    const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+    const sig = `${result.status}|${result.filePath || ""}|${result.errorMessage || ""}|${warnings
+      .map((w) => `${w.code}:${w.message}`)
+      .join(";")}`;
+    if (sig === this._lastT3TrustedDiagSig) return;
+
+    const prevStatus = this._lastT3TrustedStatus;
+    const hadAlert = this._hadT3TrustedAlert;
+    this._lastT3TrustedDiagSig = sig;
+    this._lastT3TrustedStatus = result.status;
+
+    if (result.status === "error") {
+      this._hadT3TrustedAlert = true;
+      this.logger.warn?.(
+        `[device-daemon] [强告警] T3 可信文件夹清单不可用（fail-closed，已暴露空清单 [] 且不回退 workspace_root）: ${result.errorMessage}`
+      );
+      return;
+    }
+
+    if (result.status === "all_filtered_empty") {
+      this._hadT3TrustedAlert = true;
+      this.logger.warn?.(
+        `[device-daemon] [强告警] T3 可信文件夹清单 ${result.filePath} 共 ${result.rawCount} 项但全部被过滤（fail-closed，已暴露空清单 [] 且不回退 workspace_root）`
+      );
+      const maxShow = 20;
+      for (const w of warnings.slice(0, maxShow)) {
+        this.logger.warn?.(`[device-daemon]   - [${w.code}] ${w.message}`);
+      }
+      if (warnings.length > maxShow) {
+        this.logger.warn?.(`[device-daemon]   …其余 ${warnings.length - maxShow} 条请运行 ah doctor 查看`);
+      }
+      return;
+    }
+
+    if (result.status === "ok" && warnings.length > 0) {
+      this._hadT3TrustedAlert = true;
+      this.logger.warn?.(
+        `[device-daemon] T3 可信文件夹清单 ${result.filePath} 已加载 ${result.workspaces.length} 个工作区，跳过 ${warnings.length} 条异常/冲突项：`
+      );
+      const maxShow = 20;
+      for (const w of warnings.slice(0, maxShow)) {
+        this.logger.warn?.(`[device-daemon]   - [${w.code}] ${w.message}`);
+      }
+      if (warnings.length > maxShow) {
+        this.logger.warn?.(`[device-daemon]   …其余 ${warnings.length - maxShow} 条请运行 ah doctor 查看`);
+      }
+      return;
+    }
+
+    if (result.status === "empty_explicit") {
+      this._hadT3TrustedAlert = false;
+      this.logger.info?.(
+        `[device-daemon] T3 可信文件夹清单 ${result.filePath} 已显式配置为空，工作区暴露已关闭（不回退 workspace_root）`
+      );
+      return;
+    }
+
+    if (result.status === "ok" && warnings.length === 0) {
+      if (hadAlert || prevStatus === "empty_explicit") {
+        this.logger.info?.(
+          `[device-daemon] T3 可信文件夹清单已恢复正常（${result.filePath}，可用 ${result.workspaces.length} 个工作区）`
+        );
+      }
+      this._hadT3TrustedAlert = false;
+      return;
+    }
+
+    if (result.status === "absent") {
+      if (prevStatus && prevStatus !== "absent") {
+        this.logger.info?.(
+          `[device-daemon] T3 可信文件夹清单已移除（${result.filePath}），已回退 workspace_root 扫描模式`
+        );
+      }
+      this._hadT3TrustedAlert = false;
+    }
+  }
+
   _buildSyncPayload() {
     const activeKeys = new Set(this.workers.map((w) => w?.key).filter(Boolean));
     for (const k of this._capabilityCards.keys()) {
       if (!activeKeys.has(k)) this._capabilityCards.delete(k);
+    }
+    const hasEnabledT3 = this.workers.some((w) => w && w.enabled !== false && isT3Worker(w));
+    let t3TrustedResult = null;
+    if (hasEnabledT3) {
+      t3TrustedResult = loadT3TrustedFolders({
+        homeDir: this.homeDir,
+        env: this.env,
+        platform: this.platform,
+        fsImpl: this.fsImpl,
+      });
+      this._reportT3TrustedFoldersDiagnostics(t3TrustedResult);
     }
     return this.workers
       .filter((w) => w && w.key)
@@ -450,6 +553,7 @@ export class DeviceDaemon {
           platform: this.platform,
           fsImpl: this.fsImpl,
           ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
+          ...(t3TrustedResult && isT3Worker(w) ? { trustedFoldersResult: t3TrustedResult } : {}),
         };
         if (isNonEmptyCapabilityCard(card)) {
           return enrichWorkerSyncEntry(w, {
@@ -751,6 +855,9 @@ export class DeviceDaemon {
           ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
         });
       } catch (err) {
+        this.logger.warn?.(
+          `[device-daemon] 任务 ${task.id}（Worker ${worker.key}）工作区「${requestedWorkspace}」校验失败 [${err?.code || "workspace_error"}]: ${err?.message || String(err)}${err?.localDetail ? ` (${err.localDetail})` : ""}`
+        );
         await this.client.fail(task.id, {
           error: err?.message || String(err),
           retryable: false,
@@ -767,17 +874,22 @@ export class DeviceDaemon {
     const prevSess = this.sessionStore.get(task.context_id, worker.key);
     const prevModel = String(prevSess?.model || "").trim();
     const prevWorkspace = String(prevSess?.workspace || "").trim();
-    // 跨模型或跨工作区会话隔离：同上下文切换模型或工作区时严禁复用旧 CLI session，防止上下文串台
+    const prevWorkspaceDir = String(prevSess?.workspace_dir || "").trim();
+    // 跨模型或跨工作区（含同别名改指不同本机目录）会话隔离：严禁复用旧 CLI session，防止上下文串台
     const modelMismatch = Boolean(prevSess?.session_id && prevModel !== requestedModel);
-    const workspaceMismatch = Boolean(prevSess?.session_id && prevWorkspace !== requestedWorkspace);
-    const isT3Worker = worker.platform === "t3" || worker.key === "t3";
+    const workspaceMismatch = Boolean(
+      prevSess?.session_id &&
+        (prevWorkspace !== requestedWorkspace ||
+          (prevWorkspaceDir && resolvedWorkspaceDir && prevWorkspaceDir !== resolvedWorkspaceDir))
+    );
+    const isT3 = isT3Worker(worker);
     const executionHint = String(
       worker.prompt_hint || findCliSpec(worker.platform || worker.key)?.promptHint || ""
     ).trim();
     const canResume = Boolean(prevSess?.session_id && worker.resume_command && !modelMismatch && !workspaceMismatch);
     const hasNewAnswers = collectAnswersSinceLastQuestion(task.messages).length > 0;
     const resumeAfterQuestion = canResume && prevSess.last_task_id === task.id && hasNewAnswers;
-    const resumeAfterReclaim = isT3Worker && canResume && prevSess.last_task_id === task.id && !hasNewAnswers;
+    const resumeAfterReclaim = isT3 && canResume && prevSess.last_task_id === task.id && !hasNewAnswers;
 
     let { runDir, promptPath, promptText } = await this._prepareRunDir(task, {
       executionHint,
@@ -839,7 +951,7 @@ export class DeviceDaemon {
     let effectiveThinking = "";
     try {
       let t3ProjectEnsured = false;
-      if (isT3Worker && resolvedWorkspaceDir && !canResume && typeof this.ensureT3ProjectFn === "function") {
+      if (isT3 && resolvedWorkspaceDir && !canResume && typeof this.ensureT3ProjectFn === "function") {
         await this.ensureT3ProjectFn(worker, resolvedWorkspaceDir, { signal: hb.signal });
         t3ProjectEnsured = true;
       }
@@ -847,7 +959,7 @@ export class DeviceDaemon {
         worker: workerForRender,
         model: requestedModel,
         thinkingLevel: rawThinking,
-        resume: isT3Worker && canResume,
+        resume: isT3 && canResume,
       });
       effectiveThinking = planned.effectiveLevel;
       const cmd = renderWorkerCommand({
@@ -865,7 +977,7 @@ export class DeviceDaemon {
 
       // 续接失败且明确提示远端线程已不存在（仅限 T3 Worker，避免误伤其他 CLI 正文包含类似词句）时，
       // 在保持心跳期间清除过期本地会话，自动降级为新建线程重试一次，避免同上下文永久卡死。
-      if (isT3Worker && !hb.isAborted() && canResume && res.code !== 0 && worker.command) {
+      if (isT3 && !hb.isAborted() && canResume && res.code !== 0 && worker.command) {
         const firstParsed = parseCliOutput(res.stdout, res.stderr);
         if (T3_THREAD_NOT_FOUND_RE.test(`${firstParsed.text}\n${res.stderr || ""}`)) {
           this.logger.warn?.(
@@ -922,6 +1034,7 @@ export class DeviceDaemon {
           taskId: task.id,
           model: requestedModel,
           workspace: requestedWorkspace,
+          workspaceDir: resolvedWorkspaceDir,
         });
       }
 
@@ -931,7 +1044,7 @@ export class DeviceDaemon {
 
       if (res.code === 0 && !parsed.isError && !isNeedsInput) {
         let threadInfo = null;
-        if (isT3Worker && activeSessionId && typeof this.inspectT3ThreadFn === "function") {
+        if (isT3 && activeSessionId && typeof this.inspectT3ThreadFn === "function") {
           try {
             threadInfo = await this.inspectT3ThreadFn(worker, activeSessionId, { signal: this._taskAbort.signal });
           } catch {
@@ -958,7 +1071,7 @@ export class DeviceDaemon {
         });
       } else if (isNeedsInput && typeof this.client?.ask === "function") {
         let threadInfo = null;
-        if (isT3Worker && activeSessionId && !parsed.hasExtractedText && typeof this.inspectT3ThreadFn === "function") {
+        if (isT3 && activeSessionId && !parsed.hasExtractedText && typeof this.inspectT3ThreadFn === "function") {
           try {
             threadInfo = await this.inspectT3ThreadFn(worker, activeSessionId, { signal: this._taskAbort.signal });
           } catch {
@@ -980,7 +1093,7 @@ export class DeviceDaemon {
         });
       } else {
         let threadInfo = null;
-        if (isT3Worker && activeSessionId && typeof this.inspectT3ThreadFn === "function") {
+        if (isT3 && activeSessionId && typeof this.inspectT3ThreadFn === "function") {
           try {
             threadInfo = await this.inspectT3ThreadFn(worker, activeSessionId, { signal: this._taskAbort.signal });
           } catch {
@@ -988,7 +1101,7 @@ export class DeviceDaemon {
           }
         }
         let errMsg = formatCliFailure(parsed, res.stderr, res.code);
-        if (isT3Worker && (res.code === null || res.signal === "SIGTERM" || res.signal === "SIGKILL")) {
+        if (isT3 && (res.code === null || res.signal === "SIGTERM" || res.signal === "SIGKILL")) {
           const stopHint =
             "提示：超时或取消仅终止了本地 t3 CLI 进程，T3 Code 后台线程可能仍在运行，如需彻底停止请在 T3 Code 桌面端中止该线程。";
           if (!errMsg.includes(stopHint)) {

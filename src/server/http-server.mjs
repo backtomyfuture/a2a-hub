@@ -93,6 +93,7 @@ export function startHubHttpServer({
   hubUrlResolver = null,
   controllerPresence = null,
   oauthService = null,
+  env = process.env,
 } = {}) {
   const getOwnerToken = () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
   const presence = controllerPresence || new ControllerPresence();
@@ -154,6 +155,7 @@ export function startHubHttpServer({
       formatAgentsPublicList,
       controllerPresence: presence,
       oauthService: oaService,
+      env,
     };
 
     if (pathname === "/api/v1/mcp") {
