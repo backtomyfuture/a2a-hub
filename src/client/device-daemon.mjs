@@ -19,6 +19,7 @@ import {
   probeCliModelCatalog,
   resolveClientToken,
   resolveSpecBinary,
+  resolveT3ModelThinkingOption,
   sanitizeCommandError,
   sanitizeSlug,
   taskHeartbeatIntervalMs,
@@ -37,7 +38,12 @@ import {
 } from "../core/receipt.mjs";
 import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
-import { buildThinkingArgs, isThinkingEmbeddedInModel, normalizeThinkingLevel } from "../core/thinking.mjs";
+import {
+  buildThinkingArgs,
+  isThinkingEmbeddedInModel,
+  normalizeThinkingLevel,
+  parseT3ModelSelection,
+} from "../core/thinking.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
 import {
   buildTaskPrompt,
@@ -678,10 +684,15 @@ export class DeviceDaemon {
       findCliSpec(worker.platform)?.thinking ||
       findCliSpec(worker.key)?.thinking ||
       null;
+    const t3Sel = isT3Worker && !canResume && requestedModel ? parseT3ModelSelection(requestedModel) : null;
+    const t3OptionSpec =
+      t3Sel && t3Sel.valid
+        ? resolveT3ModelThinkingOption(t3Sel.provider, t3Sel.model, { homeDir: this.homeDir })
+        : null;
     const { effectiveLevel: effectiveThinking } = buildThinkingArgs(
       thinkingSpec,
       isT3Worker && canResume ? "" : requestedThinking,
-      { model: requestedModel }
+      { model: requestedModel, t3OptionSpec }
     );
     const workerForRender = catalog.length ? { ...worker, model_catalog: catalog } : worker;
     const cmd = renderWorkerCommand({
@@ -691,6 +702,7 @@ export class DeviceDaemon {
       sessionId: canResume ? prevSess.session_id : "",
       model: requestedModel,
       thinkingLevel: requestedThinking,
+      homeDir: this.homeDir,
     });
     const timeoutSec = clampTimeoutSec(worker.timeout_sec || task.timeout_sec);
     const expandedCwd = worker.cwd
@@ -763,6 +775,7 @@ export class DeviceDaemon {
             sessionId: "",
             model: requestedModel,
             thinkingLevel: requestedThinking,
+            homeDir: this.homeDir,
           });
           res = await runWorkerProcess(freshCmd, freshUsesPromptArg, promptText, runDir);
         }

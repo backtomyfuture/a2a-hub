@@ -1,6 +1,11 @@
 // 本地 CLI 执行命令构造与输出回执解析（支持 Claude JSON、Codex JSONL、OpenCode JSON 与纯文本）。
 
-import { expandCommandHomeTokens, expandWorkerCwdPath, findCliSpec } from "./cli-catalog.mjs";
+import {
+  expandCommandHomeTokens,
+  expandWorkerCwdPath,
+  findCliSpec,
+  resolveT3ModelThinkingOption,
+} from "./cli-catalog.mjs";
 import {
   buildThinkingArgs,
   isThinkingEmbeddedInModel,
@@ -26,6 +31,8 @@ export function renderWorkerCommand({
   sessionId = "",
   model = "",
   thinkingLevel = "",
+  homeDir,
+  env,
 }) {
   const useResume = Boolean(sessionId && worker.resume_command);
   const tpl = useResume ? worker.resume_command : worker.command;
@@ -51,6 +58,7 @@ export function renderWorkerCommand({
 
   const isT3 = String(worker.platform || worker.key || "").trim().toLowerCase() === "t3";
   let modelArgs = "";
+  let t3OptionSpec = null;
   if (isT3) {
     // T3 thread send 不支持 --provider/--model/--option；仅 thread start 传模型参数
     if (!useResume && effectiveModel) {
@@ -65,6 +73,7 @@ export function renderWorkerCommand({
         throw err;
       }
       modelArgs = `--provider ${shellQuote(t3Sel.provider)} --model ${shellQuote(t3Sel.model)}`;
+      t3OptionSpec = resolveT3ModelThinkingOption(t3Sel.provider, t3Sel.model, { homeDir, env });
     }
   } else {
     modelArgs = buildModelArgs(worker.model_flag, effectiveModel);
@@ -83,7 +92,10 @@ export function renderWorkerCommand({
     findCliSpec(worker.platform)?.thinking ||
     findCliSpec(worker.key)?.thinking ||
     null;
-  const { args: thinkingArgs } = buildThinkingArgs(thinkingSpec, effectiveThinking, { model: effectiveModel });
+  const { args: thinkingArgs } = buildThinkingArgs(thinkingSpec, effectiveThinking, {
+    model: effectiveModel,
+    t3OptionSpec,
+  });
 
   // 仅对本地 workers.json 中的原始命令模板展开 ~/...（如跨机预设保留的 ~/.t3/scratch），
   // 发生在替换 {prompt}/{session}/{model} 之前，绝不触碰用户输入内容。
