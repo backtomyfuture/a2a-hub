@@ -9,9 +9,14 @@ import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { controlKeysIn } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { ExternalNotifier } from "../src/core/notifier.mjs";
-import { BUILTIN_PLAYBOOKS, ensureBuiltinPlaybooks, suggestAgentsForPlaybook } from "../src/core/playbooks.mjs";
+import {
+  BUILTIN_PLAYBOOKS,
+  ensureBuiltinPlaybooks,
+  normalizePlaybookSteps,
+  suggestAgentsForPlaybook,
+} from "../src/core/playbooks.mjs";
 import { WebhookDispatcher, signWebhookPayload } from "../src/core/webhooks.mjs";
-import { generateToken, hashToken, HubStore } from "../src/store/db.mjs";
+import { generateToken, hashToken, HubStore, serializePlaybook } from "../src/store/db.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -1489,4 +1494,160 @@ test("Workflow Wave 0 回归: 空回执 paused_error 通过 retryStep 恢复并�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Issue #117 回归: 四模板逐步预填推演、确定性排序、验收错开边界、干扰标签与遗留 skill_hints 免疫", () => {
+  // 1) BUILTIN_PLAYBOOKS 全部 10 步均不含 skill_hints，保留核心字段
+  const totalSteps = BUILTIN_PLAYBOOKS.reduce((acc, p) => acc + p.steps.length, 0);
+  assert.equal(totalSteps, 10);
+  for (const pb of BUILTIN_PLAYBOOKS) {
+    for (const s of pb.steps) {
+      assert.equal(Object.prototype.hasOwnProperty.call(s, "skill_hints"), false, `${pb.id}.${s.key} 不应含 skill_hints`);
+      assert.ok(typeof s.instruction === "string" && s.instruction.length > 0);
+      assert.equal(typeof s.prefer_leader, "boolean");
+      assert.equal(typeof s.confirm_after, "boolean");
+      assert.equal(typeof s.optional, "boolean");
+    }
+  }
+  assert.equal(BUILTIN_PLAYBOOKS.find((p) => p.id === "feature-dev").steps.find((s) => s.key === "plan").confirm_after, true);
+  assert.equal(BUILTIN_PLAYBOOKS.find((p) => p.id === "feature-dev").steps.find((s) => s.key === "ui").optional, true);
+  assert.equal(BUILTIN_PLAYBOOKS.find((p) => p.id === "feature-dev").steps.find((s) => s.key === "verify").confirm_after, true);
+
+  // 2) normalizePlaybookSteps 静默丢弃入参 skill_hints
+  const normalized = normalizePlaybookSteps([
+    { name: "调研", key: "gather", mode: "parallel", skill_hints: ["search", "coding"] },
+  ]);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized[0], "skill_hints"), false);
+
+  // 3) serializePlaybook 剥离老库遗留 skill_hints 并保留 default_agents
+  const serializedLegacy = serializePlaybook({
+    id: "legacy-pb",
+    name: "Legacy",
+    builtin: 0,
+    steps_json: JSON.stringify([
+      { key: "code", name: "编码", mode: "single", default_agents: ["w-alpha"], skill_hints: ["coding", "git"] },
+    ]),
+    created_at: 1000,
+    updated_at: 1000,
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(serializedLegacy.steps[0], "skill_hints"), false);
+  assert.deepEqual(serializedLegacy.steps[0].default_agents, ["w-alpha"]);
+
+  // 4) 拓扑 A（标准池 + 强干扰标签）与遗留 skill_hints 免疫
+  const topoA = [
+    { id: "muse", name: "Muse", role: "leader", online: true, enabled: true, created_at: 100, skills: ["coding", "git", "qa"] },
+    { id: "w-alpha", name: "Alpha", role: "worker", online: true, enabled: true, created_at: 200, skills: ["general", "planning", "summary", "writing"] },
+    { id: "w-beta", name: "Beta", role: "worker", online: true, enabled: true, created_at: 300, skills: ["coding", "testing", "review"] },
+    { id: "w-off", name: "Offline", role: "worker", online: false, enabled: true, created_at: 50, skills: ["search", "coding", "writing"] },
+    { id: "w-paused", name: "Paused", role: "worker", online: true, enabled: false, created_at: 10, skills: ["coding", "general"] },
+  ];
+  const topoAClean = topoA.map((a) => ({ ...a, skills: [] }));
+
+  const pbById = Object.fromEntries(BUILTIN_PLAYBOOKS.map((p) => [p.id, p]));
+  assert.deepEqual(suggestAgentsForPlaybook(pbById["research-synth"], topoA), {
+    gather: ["w-alpha", "w-beta"],
+    synthesize: ["muse"],
+  });
+  assert.deepEqual(suggestAgentsForPlaybook(pbById["feature-dev"], topoA), {
+    plan: ["w-alpha"],
+    ui: ["w-alpha"],
+    code: ["w-alpha"],
+    verify: ["w-beta"],
+  });
+  assert.deepEqual(suggestAgentsForPlaybook(pbById["multi-review"], topoA), {
+    perspectives: ["w-alpha", "w-beta"],
+    compare: ["muse"],
+  });
+  assert.deepEqual(suggestAgentsForPlaybook(pbById["content-pipeline"], topoA), {
+    draft: ["w-alpha"],
+    polish: ["w-alpha"],
+  });
+
+  // 构造带遗留 skill_hints 的旧模板对象 + 满干扰标签，验证输出逐键与干净版本完全一致
+  for (const pb of BUILTIN_PLAYBOOKS) {
+    const legacyPb = {
+      ...pb,
+      steps: pb.steps.map((s) => ({
+        ...s,
+        skill_hints: ["coding", "general", "planning", "orchestration", "summary", "testing", "review", "qa"],
+      })),
+    };
+    assert.deepEqual(
+      suggestAgentsForPlaybook(legacyPb, topoA),
+      suggestAgentsForPlaybook(pb, topoAClean),
+      `${pb.id} 不得受干扰标签或遗留 skill_hints 影响`
+    );
+  }
+
+  // 5) 拓扑 B（小池：1 在线总管 + 1 在线执行者）
+  const topoB = [
+    { id: "muse", role: "leader", online: true, enabled: true, created_at: 100 },
+    { id: "w-alpha", role: "worker", online: true, enabled: true, created_at: 200 },
+  ];
+  assert.deepEqual(suggestAgentsForPlaybook(pbById["research-synth"], topoB), {
+    gather: ["w-alpha", "muse"],
+    synthesize: ["muse"],
+  });
+  assert.deepEqual(suggestAgentsForPlaybook(pbById["feature-dev"], topoB), {
+    plan: ["w-alpha"],
+    ui: ["w-alpha"],
+    code: ["w-alpha"],
+    verify: ["muse"],
+  });
+
+  // 6) 拓扑 C（极端单在线池）
+  const topoC1 = [{ id: "w-alpha", role: "worker", online: true, enabled: true, created_at: 200 }];
+  assert.deepEqual(suggestAgentsForPlaybook(pbById["feature-dev"], topoC1), {
+    plan: ["w-alpha"],
+    ui: ["w-alpha"],
+    code: ["w-alpha"],
+    verify: ["w-alpha"],
+  });
+  const topoC2 = [
+    { id: "muse", role: "leader", online: true, enabled: true, created_at: 100 },
+    { id: "w-off", role: "worker", online: false, enabled: true, created_at: 50 },
+  ];
+  assert.deepEqual(suggestAgentsForPlaybook(pbById["feature-dev"], topoC2), {
+    plan: ["muse"],
+    ui: ["muse"],
+    code: ["muse"],
+    verify: ["muse"],
+  });
+  assert.deepEqual(suggestAgentsForPlaybook(pbById["research-synth"], topoC2), {
+    gather: ["muse", "w-off"],
+    synthesize: ["muse"],
+  });
+
+  // 7) 拓扑 D（已保存 default_agents 保护 + code 使用 default_agents 时 verify 仍避开该编码者）
+  const featureWithSavedCode = {
+    ...pbById["feature-dev"],
+    steps: pbById["feature-dev"].steps.map((s) =>
+      s.key === "code" ? { ...s, default_agents: ["w-beta"] } : s
+    ),
+  };
+  assert.deepEqual(suggestAgentsForPlaybook(featureWithSavedCode, topoA), {
+    plan: ["w-alpha"],
+    ui: ["w-alpha"],
+    code: ["w-beta"],
+    verify: ["w-alpha"],
+  });
+
+  // 8) 确定性 tie-breaker：同分同毫秒 created_at 下乱序输入结果恒等（created_at ASC -> id ASCII ASC）
+  const sameTsAgents = [
+    { id: "dev--z", role: "worker", online: true, enabled: true, created_at: 1000 },
+    { id: "dev--a", role: "worker", online: true, enabled: true, created_at: 1000 },
+    { id: "dev--m", role: "worker", online: true, enabled: true, created_at: 1000 },
+  ];
+  const reversedSameTs = [...sameTsAgents].reverse();
+  assert.deepEqual(
+    suggestAgentsForPlaybook(pbById["feature-dev"], sameTsAgents),
+    suggestAgentsForPlaybook(pbById["feature-dev"], reversedSameTs)
+  );
+  assert.deepEqual(suggestAgentsForPlaybook(pbById["feature-dev"], reversedSameTs), {
+    plan: ["dev--a"],
+    ui: ["dev--a"],
+    code: ["dev--a"],
+    verify: ["dev--m"],
+  });
+});
+
 

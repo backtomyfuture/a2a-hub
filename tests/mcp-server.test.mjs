@@ -216,6 +216,12 @@ test("MCP Server (Streamable HTTP & OAuth 2.1 Identity Binding): 按 OAuth 角�
       leaderToolsRes.result.tools.find((t) => t.name === "a2a_list_agents")?.annotations?.readOnlyHint,
       true
     );
+    const registerTool = leaderToolsRes.result.tools.find((t) => t.name === "a2a_register");
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(registerTool?.inputSchema?.properties || {}, "skills"),
+      false,
+      "a2a_register inputSchema 不应再暴露 skills"
+    );
     assert.equal(
       leaderToolsRes.result.tools.find((t) => t.name === "a2a_inspect")?.annotations?.readOnlyHint,
       true
@@ -250,6 +256,42 @@ test("MCP Server (Streamable HTTP & OAuth 2.1 Identity Binding): 按 OAuth 角�
     assert.equal(regWorker.result.isError, false);
     assert.equal(regWorker.result.structuredContent.agent_id, "gemini");
     assert.equal(regWorker.result.structuredContent.online, true);
+    assert.deepEqual(regWorker.result.structuredContent.skills, [], "a2a_register 应静默忽略 skills 并返回空数组");
+    assert.equal(
+      rt.store.db.prepare("SELECT skills_json FROM agents WHERE id = ?").get("gemini").skills_json,
+      "[]",
+      "a2a_register 收到 skills 时不得写入 skills_json"
+    );
+
+    // 历史库已有 skills_json = '["legacy"]' 时再次调用 a2a_register({ skills: ["new"] }) 不覆盖原列、不自增 seq，对外仍返回 []
+    rt.store.db.prepare("UPDATE agents SET skills_json = ? WHERE id = ?").run('["legacy"]', "gemini");
+    const seqBeforeLegacy = rt.store.currentSeq();
+    const regLegacy = await workerMcp.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 401,
+      method: "tools/call",
+      params: {
+        name: "a2a_register",
+        arguments: { skills: ["new-skill"] },
+      },
+    });
+    assert.equal(regLegacy.result.isError, false);
+    assert.deepEqual(regLegacy.result.structuredContent.skills, []);
+    assert.equal(
+      rt.store.db.prepare("SELECT skills_json FROM agents WHERE id = ?").get("gemini").skills_json,
+      '["legacy"]'
+    );
+    assert.equal(rt.store.currentSeq(), seqBeforeLegacy, "仅传 skills 调用 a2a_register 不应自增 seq");
+    const listedByLeader = await leaderMcp.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 402,
+      method: "tools/call",
+      params: { name: "a2a_list_agents", arguments: {} },
+    });
+    assert.deepEqual(
+      listedByLeader.result.structuredContent.agents.find((a) => a.id === "gemini")?.skills,
+      []
+    );
 
     const spoofAttempt = await workerMcp.post("/api/v1/mcp", {
       jsonrpc: "2.0",

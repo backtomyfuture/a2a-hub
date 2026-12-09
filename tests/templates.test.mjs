@@ -437,3 +437,29 @@ test("Template Library: 全部 14 套内置模板（含 leader/worker 双角色�
     }
   }
 });
+
+test("Issue #117 Template 回归: 全部 14 套内置模板（含 HTTP 三模式与 workbuddy）签到 JSON 不含 skills 与 [\"general\"]", () => {
+  for (const tpl of DEFAULT_AGENT_TEMPLATES) {
+    const transports = tpl.id === "generic-http" ? ["poll", "longpoll", "webhook"] : [tpl.transport || "poll"];
+    for (const transport of transports) {
+      const prompt = buildAgentOnboardingPrompt({
+        hubUrl: "https://hub.example.test",
+        agent: {
+          id: `${tpl.id}-${transport}`,
+          name: tpl.default_name || tpl.name,
+          role: tpl.role,
+          platform: tpl.id,
+          transport,
+          poll_interval_min: tpl.poll_interval_min,
+          summary: tpl.summary_hint || "测试助手",
+          skills: ["coding", "general"],
+          tools: ["web"],
+        },
+        token: `ah_ag_test_${tpl.id}_${transport}`,
+        template: tpl,
+      });
+      assert.equal(prompt.includes('"skills"'), false, `${tpl.id} (${transport}) 提示词不得含 "skills"`);
+      assert.equal(prompt.includes('["general"]'), false, `${tpl.id} (${transport}) 提示词不得含 ["general"]`);
+    }
+  }
+});

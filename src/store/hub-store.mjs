@@ -670,7 +670,7 @@ export class HubStore {
         sqlStr(input.platform || "generic"),
         sqlStr(input.summary || ""),
         sqlStr(input.note || ""),
-        JSON.stringify(Array.isArray(input.skills) ? input.skills : []),
+        "[]",
         JSON.stringify(Array.isArray(input.tools) ? input.tools : []),
         JSON.stringify(capMerged.models),
         sqlBool(capMerged.capabilities_reported),
@@ -754,7 +754,6 @@ export class HubStore {
       const nextPlatform = sqlStr(patch.platform !== undefined ? patch.platform : existing.platform);
       const nextSummary = sqlStr(patch.summary !== undefined ? patch.summary : existing.summary);
       const nextNote = sqlStr(patch.note !== undefined ? patch.note : existing.note);
-      const nextSkillsVal = patch.skills !== undefined ? patch.skills : parseJson(existing.skills_json, []);
       const nextToolsVal = patch.tools !== undefined ? patch.tools : parseJson(existing.tools_json, []);
       const existingCaps = {
         capabilities_reported: Boolean(existing.capabilities_reported),
@@ -799,7 +798,6 @@ export class HubStore {
         nextPlatform !== existing.platform ||
         nextSummary !== existing.summary ||
         nextNote !== existing.note ||
-        !deepValuesEqual(nextSkillsVal, parseJson(existing.skills_json, [])) ||
         !deepValuesEqual(nextToolsVal, parseJson(existing.tools_json, [])) ||
         !deepValuesEqual(nextModelsVal, parseJson(existing.models_json, [])) ||
         nextCapabilitiesReported !== Number(existing.capabilities_reported ?? 0) ||
@@ -827,7 +825,7 @@ export class HubStore {
       this.db.prepare(`
         UPDATE agents SET
           name = ?, role = ?, platform = ?, summary = ?, note = ?,
-          skills_json = ?, tools_json = ?, models_json = ?, capabilities_reported = ?,
+          tools_json = ?, models_json = ?, capabilities_reported = ?,
           model_catalog_json = ?, runtime_modes_json = ?, constraints_json = ?, default_model = ?,
           detected_model = ?, default_thinking = ?, thinking_levels_json = ?,
           approval_policy = ?, transport = ?, poll_interval_min = ?,
@@ -840,7 +838,6 @@ export class HubStore {
         nextPlatform,
         nextSummary,
         nextNote,
-        JSON.stringify(nextSkillsVal),
         JSON.stringify(nextToolsVal),
         JSON.stringify(nextModelsVal),
         nextCapabilitiesReported,
@@ -947,7 +944,6 @@ export class HubStore {
         const agentId = `${deviceId}--${key}`;
         keepIds.add(agentId);
         const prev = byWorkerKey.get(key) || this.db.prepare("SELECT * FROM agents WHERE id = ?").get(agentId);
-        const skills = Array.isArray(w.skills) ? w.skills : [];
         const tools = Array.isArray(w.tools) ? w.tools : [];
         const prevMeta = prev ? parseJson(prev.metadata_json, {}) : {};
         // 始终保留既有 metadata 键再增量合并，避免仅上报 detected_thinking 时把其他字段清空；
@@ -1019,7 +1015,6 @@ export class HubStore {
             wRole !== prev.role ||
             wPlatform !== prev.platform ||
             wSummary !== prev.summary ||
-            !deepValuesEqual(skills, parseJson(prev.skills_json, [])) ||
             !deepValuesEqual(tools, parseJson(prev.tools_json, [])) ||
             !deepValuesEqual(models, parseJson(prev.models_json, [])) ||
             wCapabilitiesReported !== Number(prev.capabilities_reported ?? 0) ||
@@ -1039,7 +1034,7 @@ export class HubStore {
             this.db.prepare(`
               UPDATE agents SET
                 name = ?, role = ?, platform = ?, summary = ?,
-                skills_json = ?, tools_json = ?, models_json = ?, capabilities_reported = ?,
+                tools_json = ?, models_json = ?, capabilities_reported = ?,
                 model_catalog_json = ?, runtime_modes_json = ?, constraints_json = ?, default_model = ?,
                 detected_model = ?, default_thinking = ?, thinking_levels_json = ?,
                 approval_policy = ?, transport = ?, metadata_json = ?, last_seen_at = ?, updated_at = ?
@@ -1049,7 +1044,6 @@ export class HubStore {
               wRole,
               wPlatform,
               wSummary,
-              JSON.stringify(skills),
               JSON.stringify(tools),
               JSON.stringify(models),
               wCapabilitiesReported,
@@ -1102,7 +1096,7 @@ export class HubStore {
             sqlStr(w.role || "worker"),
             sqlStr(w.platform || "cli"),
             sqlStr(w.summary || ""),
-            JSON.stringify(skills),
+            "[]",
             JSON.stringify(tools),
             JSON.stringify(insCaps.models),
             sqlBool(insCaps.capabilities_reported),

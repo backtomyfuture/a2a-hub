@@ -119,6 +119,8 @@ test("cli-catalog.mjs & config.mjs: thinking 声明、default_model 留空、新
 
   const expectedThinkingKeys = ["claude", "codex", "opencode", "amp", "droid", "agy", "grok", "copilot", "pi", "aider"];
   for (const spec of KNOWN_CLIS) {
+    assert.equal(Object.prototype.hasOwnProperty.call(spec, "skills"), false, `${spec.key} 不应再包含 skills 字段`);
+    assert.ok(Array.isArray(spec.tools) && spec.tools.length > 0, `${spec.key} 应保留非空 tools 数组`);
     assert.ok(spec.thinking && typeof spec.thinking === "object", `${spec.key} 缺少 thinking 声明`);
     if (expectedThinkingKeys.includes(spec.key)) {
       assert.notEqual(spec.thinking.mode, "none");
@@ -194,6 +196,8 @@ test("cli-catalog.mjs & config.mjs: thinking 声明、default_model 留空、新
     });
 
     const droidW = workers.find((w) => w.key === "droid");
+    assert.equal(Object.prototype.hasOwnProperty.call(droidW, "skills"), false, "discoverLocalWorkers 不得输出 skills 字段");
+    assert.ok(Array.isArray(droidW.tools) && droidW.tools.length > 0, "discoverLocalWorkers 应保留 tools 数组");
     assert.equal(droidW.default_model, "", "SSOT: discoverLocalWorkers 不再把 detected_model 写入 default_model");
     assert.equal(droidW.detected_model, "gpt-6-luna");
     assert.equal(droidW.detected_thinking, "max");

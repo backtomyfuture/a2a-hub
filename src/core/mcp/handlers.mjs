@@ -326,7 +326,6 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const patch = {};
     if (args.name) patch.name = String(args.name).trim();
     if (args.summary !== undefined) patch.summary = String(args.summary).trim();
-    if (Array.isArray(args.skills)) patch.skills = args.skills.map((s) => String(s).trim()).filter(Boolean);
     if (Array.isArray(args.tools)) patch.tools = args.tools.map((s) => String(s).trim()).filter(Boolean);
     if (Array.isArray(args.models)) patch.models = args.models;
     if (Array.isArray(args.model_catalog)) patch.model_catalog = args.model_catalog;

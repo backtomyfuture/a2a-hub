@@ -34,7 +34,6 @@ function matchesQuery(agent, qLower) {
     agent.default_model,
     agent.detected_model,
     agent.default_thinking,
-    ...(Array.isArray(agent.skills) ? agent.skills : []),
     ...(Array.isArray(agent.tools) ? agent.tools : []),
   ];
   return parts.filter(Boolean).join(" ").toLowerCase().includes(qLower);

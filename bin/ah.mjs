@@ -524,7 +524,6 @@ async function main() {
         role: flags.role === "leader" ? "leader" : "worker",
         platform,
         summary: String(flags.summary || ""),
-        skills: String(flags.skills || "").split(",").map((s) => s.trim()).filter(Boolean),
         tools: [],
         models: cleanModels,
         default_model: "",

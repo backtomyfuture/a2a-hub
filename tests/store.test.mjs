@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { CURRENT_SCHEMA_VERSION, HubStore } from "../src/store/db.mjs";
+import { CURRENT_SCHEMA_VERSION, HubStore, serializeAgent } from "../src/store/db.mjs";
+import { enrichWorkerSyncEntry, mergeDiscoveredWorkers } from "../src/core/cli-catalog.mjs";
 import { FileStore, extractHubFileId, guessMimeByFilename, parseHubFileUri } from "../src/store/files.mjs";
 
 function makeTempDir() {
@@ -583,6 +584,89 @@ test("HubStore: v2 迁移检测到 controllers 与 agents 主键 ID 冲突时中
     assert.equal(checkDb.prepare("SELECT name FROM controllers WHERE id = 'dup-id'").get()?.name, "Conflicting Controller");
     assert.equal(checkDb.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get()?.value, "1");
     checkDb.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #117 Store 回归: 旧 workers.json 无损同步、忽略 skills、保留 skills_json 列且 serializeAgent 固定输出空数组", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new HubStore(path.join(dir, "hub.db"));
+    const cols = store.db.prepare("PRAGMA table_info(agents)").all().map((c) => c.name);
+    assert.equal(cols.includes("skills_json"), true, "不做表迁移，保留 agents.skills_json 列");
+
+    store.upsertDevice({ id: "mac-old", name: "Old Mac" });
+
+    // 旧版 workers.json 含 skills 与自定义 name/summary/role/approval_policy/tools
+    const legacyWorkers = [
+      {
+        key: "claude",
+        name: "My Custom Claude",
+        role: "worker",
+        platform: "claude-code",
+        summary: "专门处理前端构建",
+        skills: ["coding", "git"],
+        tools: ["bash", "files"],
+        approval_policy: "risk",
+        command: "/mock/claude -p {prompt}",
+      },
+    ];
+    const discovered = [
+      {
+        key: "claude",
+        name: "Claude Code",
+        role: "worker",
+        platform: "claude-code",
+        summary: "默认说明",
+        tools: ["bash", "files", "git", "web"],
+        approval_policy: "never",
+        command: "/mock/claude -p {prompt}",
+      },
+    ];
+    const merged = mergeDiscoveredWorkers(legacyWorkers, discovered, { force: false });
+    assert.equal(merged.workers[0].name, "My Custom Claude");
+    assert.equal(merged.workers[0].summary, "专门处理前端构建");
+    assert.equal(merged.workers[0].approval_policy, "risk");
+    assert.deepEqual(merged.workers[0].tools, ["bash", "files"]);
+
+    const enriched = enrichWorkerSyncEntry(merged.workers[0], { commandError: "" });
+    assert.equal(Object.prototype.hasOwnProperty.call(enriched, "skills"), false, "enrichWorkerSyncEntry 不应输出 skills");
+    assert.deepEqual(enriched.tools, ["bash", "files"]);
+
+    store.syncDeviceWorkers("mac-old", [enriched]);
+    store.updateAgent("mac-old--claude", { note: "保留备注", default_model: "sonnet", enabled: false });
+
+    // 模拟未升级的旧 Daemon 上报含 skills 的条目，断言不触发无效写库/seq 且所有有效字段不变
+    const events = [];
+    store.setChangeHook((ev) => events.push(ev));
+    const seqBefore = store.currentSeq();
+    store.syncDeviceWorkers("mac-old", [
+      {
+        ...enriched,
+        skills: ["old-daemon-skill-1", "old-daemon-skill-2"],
+      },
+    ]);
+    assert.equal(store.currentSeq(), seqBefore, "仅上报 skills 变化不应自增 seq");
+    assert.equal(events.length, 0, "仅上报 skills 变化不应广播 device.synced");
+
+    const loaded = store.getAgent("mac-old--claude");
+    assert.equal(loaded.name, "My Custom Claude");
+    assert.equal(loaded.summary, "专门处理前端构建");
+    assert.equal(loaded.role, "worker");
+    assert.equal(loaded.approval_policy, "risk");
+    assert.deepEqual(loaded.tools, ["bash", "files"]);
+    assert.equal(loaded.note, "保留备注");
+    assert.equal(loaded.default_model, "sonnet");
+    assert.equal(loaded.enabled, false);
+    assert.deepEqual(loaded.skills, []);
+
+    // 老库已有 skills_json = '["legacy"]' 时，serializeAgent 对外仍固定返回 []
+    store.db.prepare("UPDATE agents SET skills_json = ? WHERE id = ?").run('["legacy"]', "mac-old--claude");
+    const rawRow = store.db.prepare("SELECT * FROM agents WHERE id = ?").get("mac-old--claude");
+    assert.deepEqual(serializeAgent(rawRow).skills, []);
+
+    store.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

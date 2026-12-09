@@ -157,7 +157,7 @@ node bin/ah.mjs up      # 初始化并前台启动 Hub（加 --service 注册开
 
 | 工具 | 谁能调用 | 作用 |
 | --- | --- | --- |
-| `a2a_register` | 常驻 Agent | 签到上线并刷新名片（名称、能力说明、技能、默认模型） |
+| `a2a_register` | 常驻 Agent | 签到上线并刷新名片（名称、能力说明、默认模型） |
 | `a2a_list_agents` | 总管 / 控制端 | 查看全网 Agent 的 ID、能力、在线状态与负载，派单前先调用 |
 | `a2a_dispatch_task` | 总管 / 控制端 | 向一个或多个 Agent 派发任务（支持并行扇出、`summarize_by`、`relay_from_task_id` 终态接力、共享 `context_id` 与短等待） |
 | `a2a_list_playbooks` | 总管 / 控制端 | 查看协作场景模板与推荐分工 |
