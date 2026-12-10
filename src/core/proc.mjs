@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { whichBinary } from "./config.mjs";
 
 // direct 在途账本的超时收口用同一个宽限，避免两处各写一个数。
@@ -402,10 +403,148 @@ export function formatSpawnError(
   return wrapped;
 }
 
+const DEFAULT_MAX_LINE_BYTES = 256 * 1024;
+
+// 将二进制数据流安全切分为按换行分隔的文本行（使用 StringDecoder 避免多字节 UTF-8 跨 chunk 撕裂）；
+// 对超过 maxLineBytes 的单行执行截断与丢弃溢出，避免无换行巨型流导致进程 OOM。
+export function createLineStreamer(onLine, { maxLineBytes = DEFAULT_MAX_LINE_BYTES } = {}) {
+  if (typeof onLine !== "function") return null;
+  const maxLen = Math.max(1024, Math.trunc(Number(maxLineBytes) || DEFAULT_MAX_LINE_BYTES));
+  const decoder = new StringDecoder("utf8");
+  let buf = "";
+  let overflowing = false;
+  const emit = (line) => {
+    try { onLine(line); } catch { /* 回调异常不打断子进程执行 */ }
+  };
+  const consumeChunkText = (text) => {
+    if (!text) return;
+    let pos = 0;
+    while (pos < text.length) {
+      const nl = text.indexOf("\n", pos);
+      if (nl < 0) {
+        if (!overflowing) {
+          const remain = maxLen - buf.length;
+          if (text.length - pos > remain) {
+            if (remain > 0) buf += text.slice(pos, pos + remain);
+            overflowing = true;
+          } else {
+            buf += text.slice(pos);
+          }
+        }
+        break;
+      }
+      if (!overflowing) {
+        const piece = text.slice(pos, nl);
+        const remain = maxLen - buf.length;
+        if (piece.length > remain) {
+          if (remain > 0) buf += piece.slice(0, remain);
+          emit(buf.replace(/\r$/, ""));
+        } else {
+          emit((buf + piece).replace(/\r$/, ""));
+        }
+      } else {
+        emit(buf.replace(/\r$/, ""));
+      }
+      buf = "";
+      overflowing = false;
+      pos = nl + 1;
+    }
+  };
+  return {
+    push(chunk) {
+      if (chunk == null) return;
+      const decoded = Buffer.isBuffer(chunk) ? decoder.write(chunk) : decoder.write(Buffer.from(String(chunk)));
+      consumeChunkText(decoded);
+    },
+    flush() {
+      const rest = decoder.end();
+      consumeChunkText(rest);
+      if (buf.length > 0) {
+        emit(buf.replace(/\r$/, ""));
+        buf = "";
+      }
+      overflowing = false;
+    },
+  };
+}
+
+const POSIX_SHELL_BUILTINS = new Set([
+  ".", ":", "[", "[[", "alias", "bg", "break", "builtin", "case", "cd", "command",
+  "continue", "coproc", "do", "done", "elif", "else", "esac", "eval", "exec", "exit",
+  "export", "fg", "fi", "for", "function", "getopts", "hash", "if", "in", "jobs",
+  "local", "read", "readonly", "return", "select", "set", "shift", "source", "then",
+  "time", "trap", "type", "typeset", "ulimit", "umask", "unalias", "unset", "until",
+  "wait", "while",
+]);
+const POSIX_SIMPLE_BIN_RE = /^[A-Za-z0-9._+-]+$/;
+const POSIX_ENV_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const POSIX_UNQUOTED_META_RE = /[|&;><$`*?(){}\[\]\n\r\\#~!]/;
+const POSIX_DQUOTE_META_RE = /[$`\\]/;
+
+// 判断 POSIX 命令是否不含任何 shell 特性（管道、重定向、变量展开、环境前缀、~ 展开、双引号反斜杠转义等），
+// 并按严格 POSIX 词法直接分词（单引号内一切字符含反斜杠均按字面保留，绝不复用 Windows 风格 splitCommandLine），
+// 安全直跑绕过多余的 /bin/sh -c fork；存在任何疑难字符一律回退 shell:true。
+export function parseDirectPosixCommand(command) {
+  const raw = String(command || "").trim();
+  if (!raw) return null;
+
+  const parts = [];
+  let current = "";
+  let hasToken = false;
+  let inQuotes = false;
+  let quoteChar = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (!inQuotes) {
+      if (ch === " " || ch === "\t") {
+        if (hasToken || current.length > 0) {
+          parts.push(current);
+          current = "";
+          hasToken = false;
+        }
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        inQuotes = true;
+        quoteChar = ch;
+        hasToken = true;
+        continue;
+      }
+      if (POSIX_UNQUOTED_META_RE.test(ch)) return null;
+      current += ch;
+      hasToken = true;
+    } else if (quoteChar === "'") {
+      if (ch === "'") {
+        inQuotes = false;
+        quoteChar = "";
+      } else {
+        // POSIX 单引号内所有字符（含 \、"、$、`）均严格按字面值保留
+        current += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inQuotes = false;
+        quoteChar = "";
+        continue;
+      }
+      if (POSIX_DQUOTE_META_RE.test(ch)) return null;
+      current += ch;
+    }
+  }
+  if (inQuotes) return null;
+  if (hasToken || current.length > 0) parts.push(current);
+  if (!parts.length) return null;
+  const bin = parts[0];
+  if (!bin || bin.startsWith("~") || POSIX_ENV_PREFIX_RE.test(bin)) return null;
+  if (POSIX_SHELL_BUILTINS.has(bin)) return null;
+  if (!path.posix.isAbsolute(bin) && !POSIX_SIMPLE_BIN_RE.test(bin)) return null;
+  return { file: bin, args: parts.slice(1) };
+}
+
 // 构造跨平台 spawn 参数：
 // - Windows 严禁与 windowsHide 混用 detached:true（libuv 会叠加 DETACHED_PROCESS 导致脱离隐藏控制台或弹黑框），
 //   统一 detached:false + windowsHide:true + pipe stdio，让 libuv 精确传递 CREATE_NO_WINDOW | SW_HIDE 并加入全局 Job Object。
-// - POSIX 保持 detached:true 以便按负 PID 一次性清理整组子进程。
+// - POSIX 保持 detached:true 以便按负 PID 一次性清理整组子进程；显式启用 directPosix 且无 shell 元字符时跳过 /bin/sh -c。
 export function buildSpawnSpec(
   command,
   {
@@ -415,6 +554,7 @@ export function buildSpawnSpec(
     fsImpl = fs,
     execPath = process.execPath,
     whichFn = null,
+    directPosix = false,
   } = {}
 ) {
   const effectiveCwd = cwd || os.homedir();
@@ -476,6 +616,23 @@ export function buildSpawnSpec(
     };
   }
 
+  if (directPosix) {
+    const parsed = parseDirectPosixCommand(command);
+    if (parsed) {
+      return {
+        file: parsed.file,
+        args: parsed.args,
+        options: {
+          shell: false,
+          cwd: effectiveCwd,
+          env,
+          detached: true,
+          stdio: ["pipe", "pipe", "pipe"],
+        },
+      };
+    }
+  }
+
   return {
     file: command,
     args: null,
@@ -512,7 +669,12 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
       resolve({ code: null, signal: "SIGTERM", stdout: "", stderr: "" });
       return;
     }
-    const spec = buildSpawnSpec(command, { cwd: cwd || os.homedir(), env, platform: process.platform });
+    const spec = buildSpawnSpec(command, {
+      cwd: cwd || os.homedir(),
+      env,
+      platform: process.platform,
+      directPosix: opts?.directPosix !== false,
+    });
     let p;
     try {
       p = spec.args === null ? spawn(spec.file, spec.options) : spawn(spec.file, spec.args, spec.options);
@@ -523,6 +685,8 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
     try { opts?.onSpawn?.(p); } catch { /* 记下 pid 失败不能挡住任务 */ }
     const outCap = createBoundedCapture();
     const errCap = createBoundedCapture();
+    const outStreamer = createLineStreamer(opts?.onStdoutLine);
+    const errStreamer = createLineStreamer(opts?.onStderrLine);
     let settled = false;
     let terminating = false;
     let timedOut = false;
@@ -577,13 +741,21 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
       settled = true;
       clearTimers();
       if (signal) signal.removeEventListener("abort", onAbort);
+      outStreamer?.flush();
+      errStreamer?.flush();
       fn(value);
     };
     if (signal) {
       signal.addEventListener("abort", onAbort, { once: true });
     }
-    p.stdout?.on("data", (d) => { outCap.push(d); });
-    p.stderr?.on("data", (d) => { errCap.push(d); });
+    p.stdout?.on("data", (d) => {
+      outCap.push(d);
+      outStreamer?.push(d);
+    });
+    p.stderr?.on("data", (d) => {
+      errCap.push(d);
+      errStreamer?.push(d);
+    });
     p.on("error", (e) => finish(reject, formatSpawnError(e, spec, { platform: process.platform, env })));
     // EPIPE 表示对端已经退出，交给 exit / close 收口，不能把守护进程打崩。
     p.stdin?.on("error", (e) => {

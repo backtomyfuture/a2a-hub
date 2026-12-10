@@ -1,7 +1,8 @@
 // 任务级工作区根目录解析、白名单扫描与防逃逸路径校验。
 // 根目录仅从本地 workers.json 的 workspace_root 或系统「文稿」目录解析，绝不接受远端任务传入路径。
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1092,4 +1093,281 @@ export function resolveWorkspaceDir(worker, workspaceName, opts = {}) {
   }
 
   return targetReal;
+}
+
+// ---- 任务级工作区读写并发锁 & 可选 Git Worktree 隔离 ----
+
+function makeLockAbortError(reason = "工作区锁等待已中止") {
+  const err = new Error(reason);
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
+function canonicalWorkspaceLockKey(dirPath, fsImpl = fs, pApi = path) {
+  const raw = String(dirPath || "").trim();
+  if (!raw) return "";
+  try {
+    return typeof fsImpl.realpathSync === "function" ? fsImpl.realpathSync(raw) : pApi.resolve(raw);
+  } catch {
+    return pApi.resolve(raw);
+  }
+}
+
+// 基于规范化 realPath 的进程内读写锁（FIFO 公平排队，防写锁饥饿）：
+// - 同一目录多个 readonly 任务可真并发；
+// - 任意 write 任务与读/写任务互斥串行，防止并发写破坏 .git/index.lock 或互相覆盖文件。
+export class WorkspaceLockManager {
+  constructor({ fsImpl = fs } = {}) {
+    this.fsImpl = fsImpl;
+    this._locks = new Map(); // canonicalPath -> { activeReaders, activeWriter, queue }
+  }
+
+  _getState(key) {
+    let st = this._locks.get(key);
+    if (!st) {
+      st = { activeReaders: 0, activeWriter: false, queue: [] };
+      this._locks.set(key, st);
+    }
+    return st;
+  }
+
+  _cleanupIfIdle(key, st) {
+    if (!st.activeWriter && st.activeReaders === 0 && st.queue.length === 0) {
+      this._locks.delete(key);
+    }
+  }
+
+  _makeRelease(key, st, mode) {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (mode === "read") {
+        st.activeReaders = Math.max(0, st.activeReaders - 1);
+      } else {
+        st.activeWriter = false;
+      }
+      this._drain(key, st);
+      this._cleanupIfIdle(key, st);
+    };
+  }
+
+  _drain(key, st) {
+    while (st.queue.length > 0) {
+      const head = st.queue[0];
+      if (head.settled) {
+        st.queue.shift();
+        continue;
+      }
+      if (head.mode === "read") {
+        if (st.activeWriter) break;
+        st.queue.shift();
+        head.settled = true;
+        head.cleanup?.();
+        st.activeReaders += 1;
+        head.resolve(this._makeRelease(key, st, "read"));
+        continue;
+      }
+      // write 模式：必须等所有在途读/写全部释放，且排在队列首部挡住后续读请求防饥饿
+      if (st.activeWriter || st.activeReaders > 0) break;
+      st.queue.shift();
+      head.settled = true;
+      head.cleanup?.();
+      st.activeWriter = true;
+      head.resolve(this._makeRelease(key, st, "write"));
+      break;
+    }
+  }
+
+  acquire(dirPath, { mode = "write", signal = null } = {}) {
+    if (signal?.aborted) {
+      return Promise.reject(makeLockAbortError());
+    }
+    const normMode = mode === "read" ? "read" : "write";
+    const key = canonicalWorkspaceLockKey(dirPath, this.fsImpl);
+    if (!key) {
+      return Promise.resolve(() => {});
+    }
+
+    const st = this._getState(key);
+    const hasWaiting = st.queue.length > 0;
+    if (!hasWaiting) {
+      if (normMode === "read" && !st.activeWriter) {
+        st.activeReaders += 1;
+        return Promise.resolve(this._makeRelease(key, st, "read"));
+      }
+      if (normMode === "write" && !st.activeWriter && st.activeReaders === 0) {
+        st.activeWriter = true;
+        return Promise.resolve(this._makeRelease(key, st, "write"));
+      }
+    }
+
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        mode: normMode,
+        settled: false,
+        resolve,
+        reject,
+        cleanup: null,
+      };
+      if (signal) {
+        const onAbort = () => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          const idx = st.queue.indexOf(waiter);
+          if (idx >= 0) st.queue.splice(idx, 1);
+          waiter.cleanup = null;
+          // 排队的写锁取消后必须立刻唤醒其后阻塞的读锁
+          this._drain(key, st);
+          this._cleanupIfIdle(key, st);
+          reject(makeLockAbortError());
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        waiter.cleanup = () => signal.removeEventListener("abort", onAbort);
+      }
+      st.queue.push(waiter);
+    });
+  }
+
+  getLockStats(dirPath) {
+    const key = canonicalWorkspaceLockKey(dirPath, this.fsImpl);
+    const st = this._locks.get(key);
+    if (!st) return { activeReaders: 0, activeWriter: false, queued: 0 };
+    return { activeReaders: st.activeReaders, activeWriter: st.activeWriter, queued: st.queue.length };
+  }
+}
+
+function execGitAsync(args, cwd) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "git",
+      args,
+      { cwd, windowsHide: true, timeout: 30_000, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          const msg = String(stderr || stdout || err.message || "git command failed").trim();
+          const wrapped = new Error(`git ${args[0]} 失败: ${msg}`);
+          wrapped.cause = err;
+          reject(wrapped);
+          return;
+        }
+        resolve({ stdout: String(stdout || ""), stderr: String(stderr || "") });
+      }
+    );
+  });
+}
+
+function sanitizeWorktreeTaskSlug(rawTaskId) {
+  const cleaned = String(rawTaskId || "")
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return `wt-${crypto.randomBytes(4).toString("hex")}`;
+  }
+  return cleaned;
+}
+
+// 为同仓库并发写任务创建隔离的临时 detached git worktree，避免互相破坏工作树或 .git/index.lock。
+export async function acquireGitWorktree(repoDir, { taskId = "", baseRef = "HEAD", worktreeRoot = "" } = {}) {
+  const targetDir = String(repoDir || "").trim();
+  if (!targetDir) {
+    throw makeHttpError("缺少 git 仓库目录", 400, "invalid_workspace");
+  }
+  const ref = String(baseRef || "HEAD").trim();
+  if (!ref || ref.startsWith("-")) {
+    throw makeHttpError("非法的 git baseRef", 400, "invalid_git_ref");
+  }
+  const topRes = await execGitAsync(["rev-parse", "--show-toplevel"], targetDir);
+  const repoRoot = topRes.stdout.trim();
+  if (!repoRoot) {
+    throw makeHttpError(`目录不是有效的 git 仓库: ${targetDir}`, 400, "not_git_repo");
+  }
+
+  const slug = sanitizeWorktreeTaskSlug(taskId);
+  let wtPath;
+  if (worktreeRoot && String(worktreeRoot).trim()) {
+    const absRoot = path.resolve(String(worktreeRoot).trim());
+    await fs.promises.mkdir(absRoot, { recursive: true });
+    wtPath = path.join(absRoot, slug);
+  } else {
+    const tmpBase = path.join(os.tmpdir(), "ah-worktrees");
+    await fs.promises.mkdir(tmpBase, { recursive: true });
+    const repoSlug = sanitizeWorktreeTaskSlug(path.basename(repoRoot));
+    wtPath = path.join(tmpBase, `${repoSlug}-${slug}-${crypto.randomBytes(3).toString("hex")}`);
+  }
+
+  await execGitAsync(["worktree", "add", "--detach", wtPath, ref], repoRoot);
+  const realWt = fs.realpathSync(wtPath);
+  let baseCommit = "";
+  try {
+    baseCommit = (await execGitAsync(["rev-parse", "HEAD"], realWt)).stdout.trim();
+  } catch {}
+  return { repoRoot, worktreePath: realWt, baseRef: ref, baseCommit };
+}
+
+// 安全释放临时 worktree：仅当工作区干净且无未合并新提交（或显式传入 force=true）时移除，否则保留目录并汇报变更摘要防丢工。
+export async function releaseGitWorktree(repoDir, worktreePath, { force = false, baseCommit = "" } = {}) {
+  const wt = String(worktreePath || "").trim();
+  if (!wt || !fs.existsSync(wt)) {
+    return { removed: false, dirty: false, worktreePath: wt, reason: "missing" };
+  }
+
+  let changedFiles = [];
+  let dirty = false;
+  let newCommitCount = 0;
+  try {
+    const statusRes = await execGitAsync(["status", "--porcelain"], wt);
+    changedFiles = statusRes.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter(Boolean);
+    dirty = changedFiles.length > 0;
+    if (!force && baseCommit && /^[0-9a-f]{7,40}$/i.test(String(baseCommit).trim())) {
+      const cntRes = await execGitAsync(["rev-list", "--count", `${String(baseCommit).trim()}..HEAD`], wt);
+      newCommitCount = Math.max(0, Number(cntRes.stdout.trim()) || 0);
+    }
+  } catch (err) {
+    if (!force) {
+      return {
+        removed: false,
+        dirty: true,
+        worktreePath: wt,
+        changedFiles: [],
+        summary: err?.message || "无法检查 worktree 状态",
+      };
+    }
+  }
+
+  if ((dirty || newCommitCount > 0) && !force) {
+    let diffSummary = "";
+    try {
+      const diffRes = dirty
+        ? await execGitAsync(["diff", "--stat"], wt)
+        : await execGitAsync(["log", "--oneline", `${String(baseCommit).trim()}..HEAD`], wt);
+      diffSummary = diffRes.stdout.trim();
+    } catch {}
+    return {
+      removed: false,
+      dirty: true,
+      hasCommits: newCommitCount > 0,
+      worktreePath: wt,
+      changedFiles,
+      summary: diffSummary || changedFiles.slice(0, 15).join("\n"),
+    };
+  }
+
+  let repoRoot = String(repoDir || "").trim() || wt;
+  try {
+    const topRes = await execGitAsync(["rev-parse", "--show-toplevel"], repoRoot);
+    if (topRes.stdout.trim()) repoRoot = topRes.stdout.trim();
+  } catch {}
+
+  await execGitAsync(["worktree", "remove", "--force", wt], repoRoot);
+  try {
+    await execGitAsync(["worktree", "prune"], repoRoot);
+  } catch {}
+  return { removed: true, dirty, worktreePath: wt, changedFiles };
 }

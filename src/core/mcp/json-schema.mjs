@@ -15,6 +15,10 @@ function typeMatches(expected, value) {
   return actual === expected;
 }
 
+function appendErrors(target, items) {
+  for (const err of items) target.push(err);
+}
+
 export function validateJsonSchema(schema, value, path = "$") {
   if (!schema || typeof schema !== "object") return [];
   const errors = [];
@@ -64,7 +68,7 @@ export function validateJsonSchema(schema, value, path = "$") {
     const props = schema.properties || {};
     for (const [key, sub] of Object.entries(props)) {
       if (Object.prototype.hasOwnProperty.call(value, key) && value[key] !== undefined) {
-        errors.push(...validateJsonSchema(sub, value[key], `${path}.${key}`));
+        appendErrors(errors, validateJsonSchema(sub, value[key], `${path}.${key}`));
       }
     }
     if (schema.additionalProperties === false) {
@@ -81,11 +85,11 @@ export function validateJsonSchema(schema, value, path = "$") {
     if (Array.isArray(schema.items)) {
       value.forEach((item, i) => {
         const sub = schema.items[i];
-        if (sub) errors.push(...validateJsonSchema(sub, item, `${path}[${i}]`));
+        if (sub) appendErrors(errors, validateJsonSchema(sub, item, `${path}[${i}]`));
       });
     } else {
       value.forEach((item, i) => {
-        errors.push(...validateJsonSchema(schema.items, item, `${path}[${i}]`));
+        appendErrors(errors, validateJsonSchema(schema.items, item, `${path}[${i}]`));
       });
     }
   }

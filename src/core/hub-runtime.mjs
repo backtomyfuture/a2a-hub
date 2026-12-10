@@ -36,6 +36,7 @@ import { ensureBuiltinPlaybooks } from "./playbooks.mjs";
 import { pruneLocalArtifacts } from "./retention.mjs";
 import { ScheduleService } from "./schedules.mjs";
 import { TaskService } from "./task-service.mjs";
+import { CapabilityTelemetry } from "./telemetry.mjs";
 import { WebhookDispatcher } from "./webhooks.mjs";
 import { WorkflowService } from "./workflow-service.mjs";
 import { DeviceDaemon } from "../client/device-daemon.mjs";
@@ -486,6 +487,9 @@ export async function startHubRuntime({
 
   const dbPath = path.join(configDir, "hub.db");
   const store = new HubStore(dbPath);
+  const telemetry = new CapabilityTelemetry();
+  telemetry.warmup(store);
+  store._telemetry = telemetry;
   const fileStore = new FileStore(store, configDir);
   const fileRetention = new FileRetentionService(fileStore);
   const broker = new LongPollBroker(store);
@@ -543,6 +547,15 @@ export async function startHubRuntime({
   const healthMonitor = new HubHealthMonitor({ store, broker, envResolver: resolveEnv });
 
   store.setChangeHook((event) => {
+    if (
+      event?.taskId &&
+      (event.type === "task.completed" || event.type === "task.failed" || event.type === "task.rejected")
+    ) {
+      try {
+        const terminalTask = store.getTask(event.taskId);
+        if (terminalTask) telemetry.recordTaskOutcome(terminalTask);
+      } catch {}
+    }
     broker.publish(event);
     webhooks.handleEvent(event);
     notifier.handleEvent(event);
@@ -587,6 +600,7 @@ export async function startHubRuntime({
     notifier,
     schedules,
     healthMonitor,
+    telemetry,
     approvalLinks,
     feishuApproval,
     serverSecret,
@@ -782,6 +796,7 @@ export async function startHubRuntime({
     notifier,
     schedules,
     healthMonitor,
+    telemetry,
     approvalLinks,
     feishuApproval,
     server,
