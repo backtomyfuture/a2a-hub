@@ -29,8 +29,7 @@ import {
   assertCapabilityDispatch,
 } from "../../core/capability-card.mjs";
 import { shellQuote } from "../../core/receipt.mjs";
-import { WORKSPACE_EDIT_ERROR_MESSAGES } from "../../core/workspace-edit.mjs";
-import { MAX_WORKSPACES, validateWorkspaceName } from "../../core/workspace.mjs";
+import { MAX_ROOT_PATH_LEN, WORKSPACE_ROOT_MODES } from "../../core/workspace-edit.mjs";
 import { buildDeviceJoinCommands } from "../../templates/index.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { readJsonBody, requireOwner, sendError, sendJson } from "./helpers.mjs";
@@ -330,8 +329,8 @@ export async function handleDeviceRoutes(ctx) {
     });
   }
 
-  // 机主在控制台勾选 T3 可信工作区：Hub 只转交目录 name 名单，设备本机校验后原子写入 trusted-folders.json。
-  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers\/([A-Za-z0-9._-]+)\/workspace-trust$/.exec(pathname);
+  // 机主在控制台设置某个 Worker 的工作区根目录：Hub 只做基本格式校验并转交，设备本机校验后写入 workers.json。
+  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/workers\/([A-Za-z0-9._-]+)\/workspace-root$/.exec(pathname);
   if (method === "POST" && m) {
     if (!requireOwner(res, actor)) return true;
     const [, devId, workerKey] = m;
@@ -339,26 +338,20 @@ export async function handleDeviceRoutes(ctx) {
     if (!dev) return sendError(res, 404, "设备不存在", "not_found");
     const agent = store.getAgent(`${devId}--${workerKey}`);
     if (!agent || agent.device_id !== devId) return sendError(res, 404, `Worker 不存在: ${workerKey}`, "worker_not_found");
-    if (!isT3Worker({ platform: agent.platform, key: workerKey })) {
-      return sendError(res, 400, WORKSPACE_EDIT_ERROR_MESSAGES.not_t3_worker, "not_t3_worker");
-    }
     const body = await readJsonBody(req);
-    const names = body.workspaces;
-    if (!Array.isArray(names) || names.length > MAX_WORKSPACES) {
-      return sendError(res, 400, "workspaces 必须是目录名称数组", "invalid_workspaces");
+    const mode = body.mode;
+    const rootPath = typeof body.path === "string" ? body.path : "";
+    if (!WORKSPACE_ROOT_MODES.includes(mode)) {
+      return sendError(res, 400, "mode 必须是 default / custom / disabled", "invalid_workspace_root");
     }
-    for (const n of names) {
-      try {
-        if (!validateWorkspaceName(n)) throw new Error("empty");
-      } catch {
-        return sendError(res, 400, `目录名称不合法: ${String(n).slice(0, 64)}`, "invalid_workspaces");
-      }
+    if (mode === "custom" && (!rootPath.trim() || rootPath.length > MAX_ROOT_PATH_LEN || /[\x00-\x1f\x7f]/.test(rootPath))) {
+      return sendError(res, 400, "自定义目录路径不合法", "invalid_workspace_root");
     }
     if (agent.metadata?.workspace_edit?.remote_edit !== true) {
       return sendError(
         res,
         403,
-        "该电脑未开启远程修改可信工作区：请在该电脑配置目录的 app.env 加入 AH_REMOTE_WORKSPACE_EDIT=1 并重启 ah",
+        "该电脑未开启远程修改工作区根目录：请在该电脑配置目录的 app.env 加入 AH_REMOTE_WORKSPACE_EDIT=1 并重启 ah",
         "remote_edit_disabled"
       );
     }
@@ -366,15 +359,13 @@ export async function handleDeviceRoutes(ctx) {
       return sendError(res, 409, "设备当前离线，修改未提交，请设备上线后重试", "device_offline");
     }
     const requestId = crypto.randomUUID();
-    broker.requestWorkspaceApply(devId, { workerKey, workspaces: names, requestId, operator: actor.kind });
-    const current = new Set(agent.workspaces || []);
-    const added = names.filter((n) => !current.has(n));
-    const removed = [...current].filter((n) => !names.includes(n));
-    console.log(`[a2a-hub] 机主修改可信工作区 device=${devId} worker=${workerKey} request=${requestId} +[${added.join(", ")}] -[${removed.join(", ")}]`);
+    const root = { mode, ...(mode === "custom" ? { path: rootPath.trim() } : {}) };
+    broker.requestWorkspaceApply(devId, { workerKey, root, requestId, operator: actor.kind });
+    console.log(`[a2a-hub] 机主修改工作区根目录 device=${devId} worker=${workerKey} request=${requestId} mode=${mode}${root.path ? ` path=${root.path}` : ""}`);
     void ctx.notifier
       ?.sendAlert?.({
-        title: "a2a-hub · 机主修改了可信工作区",
-        body: `设备: ${dev.name || devId}\nWorker: ${workerKey}\n新增: ${added.join(", ") || "-"}\n移除: ${removed.join(", ") || "-"}`,
+        title: "a2a-hub · 机主修改了工作区根目录",
+        body: `设备: ${dev.name || devId}\nWorker: ${workerKey}\n模式: ${mode}\n路径: ${root.path || "-"}`,
       })
       .catch(() => {});
     return sendJson(res, 202, { ok: true, pending: true, request_id: requestId });

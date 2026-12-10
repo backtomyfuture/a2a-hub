@@ -15,7 +15,7 @@ export class LongPollBroker {
     this._liveAgents = new Map();
     // deviceId -> { requested_at, worker_key }（跨机一键刷新能力信号，复用长轮询零新连接）
     this._pendingDeviceRefresh = new Map();
-    // `${deviceId}\u0000${workerKey}` -> 待设备落盘的可信工作区名单（只含目录 name；内存级、短 TTL，Hub 重启即丢弃，控制台会显示未确认）
+    // `${deviceId}\u0000${workerKey}` -> 待设备落盘的工作区根目录修改（{ mode, path }；内存级、短 TTL，Hub 重启即丢弃，控制台会显示未确认）
     this._pendingWorkspaceApply = new Map();
   }
 
@@ -139,12 +139,12 @@ export class LongPollBroker {
     return req;
   }
 
-  requestWorkspaceApply(deviceId, { workerKey, workspaces, requestId, operator = "owner", now = Date.now() }) {
+  requestWorkspaceApply(deviceId, { workerKey, root, requestId, operator = "owner", now = Date.now() }) {
     const id = String(deviceId || "").trim();
     this._pendingWorkspaceApply.set(`${id}\u0000${workerKey}`, {
       request_id: requestId,
       worker_key: workerKey,
-      workspaces,
+      root,
       operator,
       requested_at: now,
     });
