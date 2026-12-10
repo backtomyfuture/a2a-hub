@@ -6,7 +6,7 @@
 import crypto from "node:crypto";
 import { randomId, serializeTask } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
-import { actorCanControlTaskAsSender, deviceOwnsAgent } from "./access.mjs";
+import { actorCanControlTaskAsSender } from "./access.mjs";
 import {
   assertAgentAcceptsDispatch,
   normalizeAgentConstraints,
@@ -16,9 +16,23 @@ import {
 import { thinkingValueIds } from "./capability-card.mjs";
 import { controlKeysIn, findCliSpec } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
+import {
+  attachmentDisplayName,
+  buildHandoffPackage,
+  cleanupCreatedHandoffFiles,
+  collectValidTaskAttachments,
+  HANDOFF_INLINE_LIMIT,
+  HANDOFF_PREVIEW_LEN,
+  HANDOFF_TTL_MS,
+  storeMarkdownAttachment,
+} from "./handoff.mjs";
 import { collectTaskDeliverables, evaluateReceiptQuality } from "./task-present.mjs";
 import { isThinkingEmbeddedInModel, normalizeThinkingLevel } from "./thinking.mjs";
 import { DEFAULT_AGENT_TEMPLATES, resolveTemplateConnectMode } from "../templates/index.mjs";
+
+export { HANDOFF_INLINE_LIMIT, HANDOFF_PREVIEW_LEN, HANDOFF_TTL_MS };
+
+export const VALID_WAKE_POLICIES = new Set(["all", "on_blocker", "any_first"]);
 
 export const DEFAULT_MAX_ROUNDS = 8;
 export const MIN_MAX_ROUNDS = 2;
@@ -32,10 +46,6 @@ export const DEFAULT_COORDINATOR_DEADLINE_SEC = 24 * 3600;
 export const MIN_COORDINATOR_DEADLINE_SEC = 60;
 export const MAX_COORDINATOR_DEADLINE_SEC = 7 * 24 * 3600;
 export const MAX_ACTIVE_COORDINATOR_CHAINS_PER_AGENT = 5;
-
-export const HANDOFF_INLINE_LIMIT = 6000;
-export const HANDOFF_PREVIEW_LEN = 2500;
-export const HANDOFF_TTL_MS = 30 * 24 * 3600 * 1000;
 
 export const COORDINATOR_GOAL_INLINE_LIMIT = 1500;
 export const COORDINATOR_GOAL_PREVIEW_LEN = 400;
@@ -214,6 +224,22 @@ export function normalizeCoordinatorConfig(raw, { store = null, targetAgentId = 
     deadlineSec = n;
   }
 
+  let wakePolicy = "";
+  if (raw.wake_policy !== undefined && raw.wake_policy !== null && raw.wake_policy !== "") {
+    if (typeof raw.wake_policy !== "string") {
+      throw makeHttpError("coordinator.wake_policy 必须是字符串 (all / on_blocker / any_first)", 400, "invalid_coordinator_config");
+    }
+    const wp = raw.wake_policy.trim().toLowerCase();
+    if (!VALID_WAKE_POLICIES.has(wp)) {
+      throw makeHttpError(
+        `无效的 coordinator.wake_policy "${raw.wake_policy}"（仅允许 all、on_blocker 或 any_first）`,
+        400,
+        "invalid_coordinator_config"
+      );
+    }
+    wakePolicy = wp;
+  }
+
   let allowedAgents = null;
   if (raw.allowed_agents !== undefined && raw.allowed_agents !== null) {
     if (!Array.isArray(raw.allowed_agents)) {
@@ -252,6 +278,7 @@ export function normalizeCoordinatorConfig(raw, { store = null, targetAgentId = 
     max_subtasks: maxSubtasks,
     allowed_agents: allowedAgents,
     deadline_sec: deadlineSec,
+    ...(wakePolicy ? { wake_policy: wakePolicy } : {}),
   };
 }
 
@@ -261,6 +288,7 @@ export function stripUntrustedCoordinatorParams(rawParams) {
   const copy = { ...rawParams };
   delete copy._coord_subtask;
   delete copy.coordinator;
+  delete copy._timeout_explicit;
   return copy;
 }
 
@@ -365,12 +393,6 @@ export function extractCoordinatorGoalParts(rootTask) {
   }
 
   return { trustedGoal: stripped, externalDataBlock: "" };
-}
-
-function attachmentDisplayName(att, fallback = "attachment") {
-  if (!att) return fallback;
-  if (typeof att === "string") return att.split("/").pop()?.slice(0, 200) || fallback;
-  return String(att.name || att.uri || att.url || att.id || fallback).slice(0, 200);
 }
 
 function formatDurationText(ms) {
@@ -493,6 +515,7 @@ export function summarizeThreadCoordinators(tasks = []) {
       total_subtasks: Math.max(Number(rootCoord.total_subtasks || 0), chainSubtasks.length),
       max_subtasks: Number(rootCoord.max_subtasks || DEFAULT_MAX_SUBTASKS),
       allowed_agents: Array.isArray(rootCoord.allowed_agents) ? rootCoord.allowed_agents : null,
+      wake_policy: rootCoord.wake_policy || "all",
       deadline_sec: Number.isInteger(rootCoord.deadline_sec) ? rootCoord.deadline_sec : null,
       deadline_at: rootCoord.deadline_at ?? null,
       active_subtasks_count: activeSubtasks,
@@ -534,6 +557,14 @@ export class CoordinatorService {
   setDeps({ fileStore = null, broker = null } = {}) {
     if (fileStore !== undefined) this.fileStore = fileStore;
     if (broker !== undefined) this.broker = broker;
+  }
+
+  _stmt(sql) {
+    return typeof this.store?.stmt === "function"
+      ? this.store.stmt(sql)
+      : typeof this.store?._stmt === "function"
+        ? this.store._stmt(sql)
+        : this.store.db.prepare(sql);
   }
 
   _agentDisplayName(agentId) {
@@ -640,9 +671,9 @@ export class CoordinatorService {
       if (tpl) return resolveTemplateConnectMode(tpl);
     }
     try {
-      const grant = this.store.db
-        .prepare("SELECT 1 FROM oauth_grants WHERE actor_id = ? AND revoked_at IS NULL LIMIT 1")
-        .get(aid);
+      const grant = this._stmt(
+        "SELECT 1 FROM oauth_grants WHERE actor_id = ? AND revoked_at IS NULL LIMIT 1"
+      ).get(aid);
       if (grant) return "mcp";
     } catch {}
     return "http";
@@ -654,7 +685,7 @@ export class CoordinatorService {
   listBoundCoordinatorRoundsForAgent(agentId) {
     const aid = String(agentId || "").trim();
     if (!aid) return [];
-    const rows = this.store.db.prepare(`
+    const rows = this._stmt(`
       SELECT * FROM tasks
       WHERE to_agent_id = ?
         AND source IN ('coordinator', 'coordinator_wakeup')
@@ -692,7 +723,7 @@ export class CoordinatorService {
   countActiveCoordinatorChainsForAgent(agentId) {
     const aid = String(agentId || "").trim();
     if (!aid) return 0;
-    const row = this.store.db.prepare(`
+    const row = this._stmt(`
       SELECT COUNT(*) AS cnt FROM tasks
       WHERE to_agent_id = ?
         AND source = 'coordinator'
@@ -735,9 +766,7 @@ export class CoordinatorService {
 
     // 事前已授权启动的静态工作流在后续步骤自动续派时（tasks 表中已存在同 run_id 任务），不得被负责人当前绑定误拦
     if (isWorkflowDispatch && runId) {
-      const existingRunTask = this.store.db
-        .prepare("SELECT 1 FROM tasks WHERE run_id = ? LIMIT 1")
-        .get(String(runId));
+      const existingRunTask = this._stmt("SELECT 1 FROM tasks WHERE run_id = ? LIMIT 1").get(String(runId));
       if (existingRunTask) {
         return { parentTask, autoAttributed: false };
       }
@@ -1023,7 +1052,7 @@ export class CoordinatorService {
   }
 
   _updateTaskParamsJson(taskId, nextParams) {
-    this.store.db.prepare("UPDATE tasks SET params_json = ? WHERE id = ?").run(JSON.stringify(nextParams), String(taskId));
+    this._stmt("UPDATE tasks SET params_json = ? WHERE id = ?").run(JSON.stringify(nextParams), String(taskId));
   }
 
   // 基于 idx_tasks_context 精确查出某条协作链的全部任务（无 1000 条截断限制）。
@@ -1031,7 +1060,7 @@ export class CoordinatorService {
     const cid = String(contextId || "").trim();
     const rid = String(rootTaskId || "").trim();
     if (!cid || !rid) return [];
-    const rows = this.store.db.prepare(`
+    const rows = this._stmt(`
       SELECT * FROM tasks
       WHERE context_id = ?
         AND (
@@ -1047,7 +1076,7 @@ export class CoordinatorService {
   listAllCoordinatorTasksForContext(contextId) {
     const cid = String(contextId || "").trim();
     if (!cid) return [];
-    const rows = this.store.db.prepare(`
+    const rows = this._stmt(`
       SELECT * FROM tasks
       WHERE context_id = ?
         AND (
@@ -1075,7 +1104,7 @@ export class CoordinatorService {
       }
       return null;
     }
-    const row = this.store.db.prepare(`
+    const row = this._stmt(`
       SELECT * FROM tasks
       WHERE context_id = ?
         AND source = 'coordinator'
@@ -1174,7 +1203,7 @@ export class CoordinatorService {
 
     const maxSubtasks = Number(rootCoord.max_subtasks || parentCoord.max_subtasks || DEFAULT_MAX_SUBTASKS);
     // 限定 context_id 与服务端来源走 idx_tasks_context 索引，避免全表扫描
-    const actualCountRow = this.store.db.prepare(`
+    const actualCountRow = this._stmt(`
       SELECT COUNT(*) AS cnt FROM tasks
       WHERE context_id = ?
         AND source = 'coordinator_subtask'
@@ -1259,7 +1288,7 @@ export class CoordinatorService {
   _isLatestScheduleCoordinatorRoot(rootTask) {
     const sid = String(rootTask?.schedule_id || "").trim();
     if (!sid) return false;
-    const latestCoordRow = this.store.db.prepare(`
+    const latestCoordRow = this._stmt(`
       SELECT id, created_at FROM tasks
       WHERE schedule_id = ?
         AND source = 'coordinator'
@@ -1271,7 +1300,7 @@ export class CoordinatorService {
     `).get(sid, COORDINATOR_ORIGIN);
     if (latestCoordRow && latestCoordRow.id !== rootTask.id) return false;
 
-    const latestWfRow = this.store.db.prepare(
+    const latestWfRow = this._stmt(
       "SELECT id, created_at FROM workflow_runs WHERE schedule_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1"
     ).get(sid);
     if (latestWfRow && Number(latestWfRow.created_at || 0) > Number(rootTask.created_at || 0)) {
@@ -1408,7 +1437,7 @@ export class CoordinatorService {
   }
 
   _listDirectSubtasks(roundTaskId) {
-    const rows = this.store.db.prepare(
+    const rows = this._stmt(
       "SELECT * FROM tasks WHERE parent_task_id = ? AND source = 'coordinator_subtask' ORDER BY created_at ASC, id ASC"
     ).all(String(roundTaskId));
     return rows.map(serializeTask).filter((t) => isCoordinatorSubtask(t));
@@ -1416,90 +1445,12 @@ export class CoordinatorService {
 
   // 安全收集子任务合法附件：输入附件与回执附件对称执行跨 context_id 隔离，并严禁透传回执中的非 Hub 外部链接。
   _collectValidSubtaskAttachments(tasks = [], { contextId = "", allowedInitFileIds = new Set() } = {}) {
-    const valid = [];
-    const trustedIds = new Set();
-    const seen = new Set();
-
-    const isCrossContextFile = (fid) => {
-      if (!contextId || allowedInitFileIds.has(fid)) return false;
-      const linked = typeof this.store.listFileLinkedTasks === "function"
-        ? this.store.listFileLinkedTasks(fid)
-        : [];
-      return linked.some((lt) => lt.context_id && lt.context_id !== contextId);
-    };
-
-    for (const t of tasks) {
-      if (!t) continue;
-      const inputHubIdsOnTask = new Set();
-
-      for (const att of t.attachments || []) {
-        if (!att) continue;
-        const fid = extractHubFileId(att);
-        const key = fid ? `hub:${fid}` : String(att?.uri || att?.url || att?.name || JSON.stringify(att));
-        if (!key || seen.has(key)) continue;
-
-        if (fid) {
-          const meta = this.store.getFileMeta(fid);
-          if (!meta) continue;
-          if (isCrossContextFile(fid)) continue;
-          inputHubIdsOnTask.add(fid);
-          seen.add(key);
-          trustedIds.add(meta.id);
-          valid.push({
-            id: meta.id,
-            uri: meta.uri,
-            name: (typeof att === "object" && att?.name) || meta.name,
-            mime: meta.mime,
-            size: meta.size,
-            sha256: meta.sha256,
-            download_path: `/api/v1/files/${meta.id}`,
-          });
-        } else {
-          seen.add(key);
-          valid.push(att);
-        }
-      }
-
-      for (const att of t.receipt?.attachments || []) {
-        if (!att) continue;
-        const fid = extractHubFileId(att);
-        // 回执中的非 Hub 外部链接一律过滤，避免不可控外部 URI 注入
-        if (!fid) continue;
-        const key = `hub:${fid}`;
-        if (seen.has(key)) continue;
-
-        const meta = this.store.getFileMeta(fid);
-        if (!meta) continue;
-
-        const fromTaskInput = inputHubIdsOnTask.has(fid) || allowedInitFileIds.has(fid);
-        if (!fromTaskInput) {
-          const ownedByWorker = Boolean(
-            meta.owner_node &&
-              (meta.owner_node === t.to_agent_id ||
-                deviceOwnsAgent(this.store, meta.owner_node, t.to_agent_id))
-          );
-          const linked = typeof this.store.listFileLinkedTasks === "function"
-            ? this.store.listFileLinkedTasks(fid)
-            : [];
-          const directlyLinkedToTask = linked.some((lt) => lt.id === t.id);
-          if (!ownedByWorker && !directlyLinkedToTask) continue;
-          if (contextId && linked.some((lt) => lt.context_id && lt.context_id !== contextId)) continue;
-        }
-
-        seen.add(key);
-        trustedIds.add(meta.id);
-        valid.push({
-          id: meta.id,
-          uri: meta.uri,
-          name: (typeof att === "object" && att?.name) || meta.name,
-          mime: meta.mime,
-          size: meta.size,
-          sha256: meta.sha256,
-          download_path: `/api/v1/files/${meta.id}`,
-        });
-      }
-    }
-
+    const { valid, trustedIds } = collectValidTaskAttachments(this.store, tasks, {
+      contextId,
+      allowedInitFileIds,
+      includeInputNonHub: true,
+      isolateInputCrossContext: true,
+    });
     return { valid, trustedIds };
   }
 
@@ -1512,35 +1463,14 @@ export class CoordinatorService {
     appendUniqueAttachment = null,
     createdFileIds = null,
   }) {
-    if (!this.fileStore) return null;
-    const buf = Buffer.from(String(content || ""), "utf8");
-    const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
-    let meta =
-      typeof this.fileStore.findBySha256AndTask === "function"
-        ? this.fileStore.findBySha256AndTask({ sha256, name: filename, taskId: sourceTaskId })
-        : null;
-    if (!meta) {
-      meta = this.fileStore.put({
-        buffer: buf,
-        name: filename,
-        mime: "text/markdown",
-        ownerNode: "hub",
-        taskId: sourceTaskId,
-        ttlMs: HANDOFF_TTL_MS,
-      });
-      if (Array.isArray(createdFileIds)) createdFileIds.push(meta.id);
-    }
-    if (trustedIds instanceof Set) trustedIds.add(meta.id);
-    const att = {
-      id: meta.id,
-      uri: meta.uri,
-      name: meta.name,
-      mime: meta.mime,
-      size: meta.size,
-      sha256: meta.sha256,
-      download_path: `/api/v1/files/${meta.id}`,
-    };
-    if (typeof appendUniqueAttachment === "function") appendUniqueAttachment(att);
+    const att = storeMarkdownAttachment(this.fileStore, {
+      content,
+      filename,
+      sourceTaskId,
+      trustedIds,
+      createdFileIds,
+    });
+    if (att && typeof appendUniqueAttachment === "function") appendUniqueAttachment(att);
     return att;
   }
 
@@ -1653,6 +1583,37 @@ export class CoordinatorService {
             );
           }
         }
+      } else if (c.state === "working" || c.state === "submitted") {
+        const liveMsg =
+          c.state === "working"
+            ? "⏳ 仍在执行中 (working)，本次为提前唤醒，尚未产出最终结果"
+            : "⏳ 尚在排队中 (submitted)，本次为提前唤醒，尚未开始执行";
+        const safeLive = escapeSubtaskFenceTags(liveMsg);
+        untrustedLines.push(safeLive);
+        handoffUntrustedLines.push(safeLive);
+        compactUntrustedLines.push(safeLive);
+      } else if (c.state === "input-required") {
+        const msgs = typeof this.store.listMessages === "function" ? this.store.listMessages(c.id) : [];
+        const lastQ = [...msgs].reverse().find((m) => m.kind === "question");
+        const qText = String(lastQ?.body || "").trim();
+        const rawBlockedLine = qText
+          ? `⏸️ 阻塞等待补充回复 (input-required)：${qText}`
+          : "⏸️ 阻塞等待补充回复 (input-required)";
+        const safeBlocked = escapeSubtaskFenceTags(rawBlockedLine);
+        untrustedLines.push(safeBlocked);
+        handoffUntrustedLines.push(safeBlocked);
+        compactUntrustedLines.push(
+          escapeSubtaskFenceTags(
+            rawBlockedLine.length > COORDINATOR_COMPACT_ITEM_PREVIEW_LEN
+              ? `${rawBlockedLine.slice(0, COORDINATOR_COMPACT_ITEM_PREVIEW_LEN)}…`
+              : rawBlockedLine
+          )
+        );
+      } else if (c.state === "auth-required") {
+        const safeAuth = escapeSubtaskFenceTags("🔐 等待机主审批 (auth-required)");
+        untrustedLines.push(safeAuth);
+        handoffUntrustedLines.push(safeAuth);
+        compactUntrustedLines.push(safeAuth);
       } else {
         const err = String(c.error_message || c.state || "execution_failed").trim();
         const rawErrLine = `❌ 执行未成功 (${c.state})：${err}`;
@@ -1728,9 +1689,11 @@ export class CoordinatorService {
       compactSections.push(compactLines.join("\n"));
     }
 
-    const fullBody = `【第 ${roundNo} 轮子任务执行汇总（共 ${children.length} 项）】\n\n${fullSections.join("\n\n")}`;
-    const compactBody = `【第 ${roundNo} 轮子任务执行汇总（共 ${children.length} 项）】\n\n${compactSections.join("\n\n")}`;
-    const handoffBody = `【第 ${roundNo} 轮子任务执行汇总（共 ${children.length} 项）】\n\n${handoffSections.join("\n\n")}`;
+    const hasLiveSiblings = children.some((c) => !TERMINAL_STATES.has(c.state));
+    const earlyWakeNote = hasLiveSiblings ? "（提前唤醒：部分兄弟子任务仍在执行或等待输入中）" : "";
+    const fullBody = `【第 ${roundNo} 轮子任务执行汇总（共 ${children.length} 项）${earlyWakeNote}】\n\n${fullSections.join("\n\n")}`;
+    const compactBody = `【第 ${roundNo} 轮子任务执行汇总（共 ${children.length} 项）${earlyWakeNote}】\n\n${compactSections.join("\n\n")}`;
+    const handoffBody = `【第 ${roundNo} 轮子任务执行汇总（共 ${children.length} 项）${earlyWakeNote}】\n\n${handoffSections.join("\n\n")}`;
     return { roundNo, fullBody, compactBody, handoffBody };
   }
 
@@ -1814,32 +1777,24 @@ export class CoordinatorService {
     previewNotice = null,
     compactText = null,
   }) {
-    const text = String(handoffText || "").trim();
-    const checkText = inlineCheckText !== null && inlineCheckText !== undefined
-      ? String(inlineCheckText).trim()
-      : text;
-    if (!text) return { inlineText: "", extraAttachment: null, createdFileId: null };
-    if (checkText.length <= inlineLimit || !this.fileStore) {
-      return { inlineText: checkText, extraAttachment: null, createdFileId: null };
-    }
-
-    const createdFileIds = [];
-    const extraAttachment = this._storeMarkdownAttachment({
-      content: text,
+    return buildHandoffPackage(this.fileStore, {
+      handoffText,
+      inlineCheckText,
       filename,
+      roundNo,
       sourceTaskId,
       trustedIds,
-      createdFileIds,
+      inlineLimit,
+      previewLen,
+      previewNotice:
+        typeof previewNotice === "function"
+          ? previewNotice
+          : ({ meta, length }) => {
+              const roundPrefix = roundNo ? `第 ${roundNo} 轮` : "";
+              return `> ${roundPrefix}完整汇总材料共 ${length} 字，已自动保存为附件「${meta.name}」(${meta.uri})，请按需读取该附件获取全部细节。`;
+            },
+      compactText,
     });
-    const roundPrefix = roundNo ? `第 ${roundNo} 轮` : "";
-    const notice = typeof previewNotice === "function"
-      ? previewNotice({ meta: extraAttachment, length: text.length, roundNo })
-      : `> ${roundPrefix}完整汇总材料共 ${text.length} 字，已自动保存为附件「${extraAttachment.name}」(${extraAttachment.uri})，请按需读取该附件获取全部细节。`;
-    const bodyHead = typeof compactText === "string" && compactText.trim()
-      ? compactText.trim()
-      : checkText.slice(0, previewLen);
-    const inlineText = `${bodyHead}\n\n${notice}`;
-    return { inlineText, extraAttachment, createdFileId: createdFileIds[0] || null };
   }
 
   // 共用负责人资格、暂停状态与模型/思考分发校验。
@@ -2016,6 +1971,7 @@ export class CoordinatorService {
 
         const nextTaskId = randomId("tsk");
         const cleanBaseParams = stripUntrustedCoordinatorParams(freshRoot.params);
+        const wakePolicy = String(freshRootCoord.wake_policy || freshParentCoord.wake_policy || "all");
         const nextTaskParams = {
           ...cleanBaseParams,
           coordinator: {
@@ -2027,6 +1983,7 @@ export class CoordinatorService {
             max_rounds: maxRounds,
             max_subtasks: maxSubtasks,
             allowed_agents: allowedAgents,
+            wake_policy: wakePolicy,
             wakeup_task_id: null,
           },
         };
@@ -2140,13 +2097,7 @@ export class CoordinatorService {
       });
     } catch (err) {
       // SAVEPOINT 回滚后清理本次事务内新建的全部孤儿文件（handoff / goal / external_data）
-      for (const fid of createdFileIds) {
-        if (this.fileStore) {
-          try {
-            this.fileStore.delete(fid);
-          } catch {}
-        }
-      }
+      cleanupCreatedHandoffFiles(this.fileStore, createdFileIds);
       const isExpectedError = Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 500;
       if (!isExpectedError) {
         console.error("[a2a-hub][coordinator] unexpected wakeup error:", err);
@@ -2196,11 +2147,20 @@ export class CoordinatorService {
             this._triggerNextRoundInTx(rootTask, task, [], now);
             return;
           }
+          const wakePolicyForClose = String(rootCoord.wake_policy || coord.wake_policy || "all");
           this._finalizeChainInTx(rootTask, {
             status: "completed",
             now,
             finalTaskId: task.id,
             scheduleTaskId: task.id,
+            // 提前唤醒策略（on_blocker / any_first）下负责人直接闭环时，自动取消上一轮可能残留的在途子任务防止失控孤儿
+            ...(wakePolicyForClose !== "all"
+              ? {
+                  cancelInFlight: true,
+                  cancelFromNode: "hub",
+                  cancelReason: "负责人协作已提前完成，自动取消剩余在途子任务",
+                }
+              : {}),
             eventType: "coordinator.completed",
             eventExtra: {
               taskId: task.id,
@@ -2214,6 +2174,16 @@ export class CoordinatorService {
 
         const hasNonTerminal = children.some((c) => !TERMINAL_STATES.has(c.state));
         if (hasNonTerminal) {
+          const wakePolicy = String(rootCoord.wake_policy || coord.wake_policy || "all");
+          const shouldEarlyWake =
+            !coord.wakeup_task_id &&
+            ((wakePolicy === "any_first" && children.some((c) => TERMINAL_STATES.has(c.state))) ||
+              (wakePolicy === "on_blocker" &&
+                children.some((c) => FAILED_OR_CANCELED_STATES.has(c.state) || c.state === "input-required")));
+          if (shouldEarlyWake) {
+            this._triggerNextRoundInTx(rootTask, task, children, now);
+            return;
+          }
           this._updateTaskParamsJson(rootTask.id, {
             ...rootTask.params,
             coordinator: {
@@ -2282,14 +2252,46 @@ export class CoordinatorService {
 
     const children = this._listDirectSubtasks(parentTask.id);
     if (!children.length) return;
-    if (children.some((c) => !TERMINAL_STATES.has(c.state))) return;
+
+    const wakePolicy = String(rootCoord.wake_policy || parentCoord.wake_policy || "all");
+    const allTerminal = children.every((c) => TERMINAL_STATES.has(c.state));
+    const shouldWake =
+      allTerminal ||
+      (wakePolicy === "any_first" && TERMINAL_STATES.has(task.state)) ||
+      (wakePolicy === "on_blocker" && FAILED_OR_CANCELED_STATES.has(task.state));
+    if (!shouldWake) return;
 
     this._triggerNextRoundInTx(rootTask, parentTask, children, now);
   }
 
+  // 在 TaskService.ask() 事务内同步调用：当 wake_policy="on_blocker" 且子任务进入 input-required 时提前唤醒负责人。
+  handleTaskBlockedInTx(task, { now = Date.now() } = {}) {
+    if (!task || task.state !== "input-required") return null;
+    if (!isCoordinatorSubtask(task) || !task.parent_task_id) return null;
+    const parentTask = this.store.getTask(task.parent_task_id);
+    if (!parentTask || !isCoordinatorTask(parentTask)) return null;
+    if (parentTask.state !== "completed") return null;
+
+    const parentCoord = parentTask.params.coordinator;
+    if (parentCoord.wakeup_task_id) return null;
+
+    const rootId = String(parentCoord.root_task_id || parentTask.id);
+    const rootTask = rootId === parentTask.id ? parentTask : this.store.getTask(rootId);
+    if (!rootTask || !isCoordinatorTask(rootTask)) return null;
+    const rootCoord = rootTask.params.coordinator;
+    if (rootCoord.stopped || !ACTIVE_COORDINATOR_STATUSES.has(rootCoord.status)) return null;
+
+    const wakePolicy = String(rootCoord.wake_policy || parentCoord.wake_policy || "all");
+    if (wakePolicy !== "on_blocker") return null;
+
+    const children = this._listDirectSubtasks(parentTask.id);
+    if (!children.length) return null;
+    return this._triggerNextRoundInTx(rootTask, parentTask, children, now);
+  }
+
   // 巡检并回收超过总时限（deadline_at）的活跃协作链（随 reclaimStale 每分钟运行，防止 input-required 或离线子任务永久卡死定时）。
   reconcileExpiredCoordinators(now = Date.now()) {
-    const expiredRows = this.store.db.prepare(`
+    const expiredRows = this._stmt(`
       SELECT * FROM tasks
       WHERE source = 'coordinator'
         AND json_extract(params_json, '$.coordinator.enabled') = 1
@@ -2716,6 +2718,7 @@ export class CoordinatorService {
 
         const nextTaskId = randomId("tsk");
         const cleanBaseParams = stripUntrustedCoordinatorParams(freshRoot.params);
+        const wakePolicy = String(freshRootCoord.wake_policy || "all");
         const nextTaskParams = {
           ...cleanBaseParams,
           coordinator: {
@@ -2727,6 +2730,7 @@ export class CoordinatorService {
             max_rounds: nextMaxRounds,
             max_subtasks: nextMaxSubtasks,
             allowed_agents: allowedAgents,
+            wake_policy: wakePolicy,
             wakeup_task_id: null,
           },
         };
@@ -2847,13 +2851,7 @@ export class CoordinatorService {
         };
       });
     } catch (err) {
-      for (const fid of createdFileIds) {
-        if (this.fileStore) {
-          try {
-            this.fileStore.delete(fid);
-          } catch {}
-        }
-      }
+      cleanupCreatedHandoffFiles(this.fileStore, createdFileIds);
       throw err;
     }
   }
