@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { findWinSibling, getWinSpawnExts, isWinSpawnableExt, resolveNodeCmdShim, splitCommandLine } from "./proc.mjs";
+import { buildProcEnv, findWinSibling, getWinSpawnExts, isWinSpawnableExt, resolveNodeCmdShim, splitCommandLine } from "./proc.mjs";
 import {
   capabilityCardFromFiles,
   isNonEmptyCapabilityCard,
@@ -36,6 +36,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Anthropic Claude Code 编程与仓库操作 CLI",
     tools: ["bash", "files", "git", "web"],
     modelFlag: "--model",
+    outputMode: "json",
     command: "{bin} -p --output-format json --dangerously-skip-permissions {model_args} {thinking_args} {prompt}",
     resumeCommand: "{bin} --resume {session} -p --output-format json --dangerously-skip-permissions {model_args} {thinking_args} {prompt}",
     timeoutSec: 900,
@@ -56,6 +57,7 @@ export const KNOWN_CLIS = [
     summary: "本机 OpenAI Codex 非交互代码执行与测试 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "-m",
+    outputMode: "jsonl",
     command: "{bin} exec --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {model_args} {thinking_args} {prompt}",
     resumeCommand: "{bin} exec resume --dangerously-bypass-approvals-and-sandbox --json --skip-git-repo-check {model_args} {thinking_args} {session} {prompt}",
     timeoutSec: 900,
@@ -75,6 +77,7 @@ export const KNOWN_CLIS = [
     summary: "本机多模型 OpenCode 编程与任务执行 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "-m",
+    outputMode: "jsonl",
     command: "{bin} run --format json {model_args} {thinking_args} {prompt}",
     resumeCommand: "{bin} run -s {session} --format json {model_args} {thinking_args} {prompt}",
     timeoutSec: 900,
@@ -95,6 +98,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Google Gemini 终端代理与搜索 CLI",
     tools: ["bash", "files", "web"],
     modelFlag: "-m",
+    outputMode: "text",
     command: "{bin} -p {prompt} {model_args} --yolo",
     resumeCommand: "",
     timeoutSec: 600,
@@ -110,6 +114,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Aider AI Git 结对编程工具",
     tools: ["files", "git"],
     modelFlag: "--model",
+    outputMode: "text",
     command: "{bin} --yes --no-auto-commits {model_args} {thinking_args} --message {prompt}",
     resumeCommand: "",
     timeoutSec: 600,
@@ -129,6 +134,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Goose 开源自动化工程助手 CLI",
     tools: ["bash", "files"],
     modelFlag: "",
+    outputMode: "text",
     command: "{bin} run --text {prompt}",
     resumeCommand: "",
     timeoutSec: 600,
@@ -144,6 +150,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Sourcegraph Amp 自主编程与多步工程 CLI",
     tools: ["bash", "files", "git", "web"],
     modelFlag: "--model",
+    outputMode: "jsonl",
     command: "{bin} --dangerously-allow-all --stream-json {model_args} {thinking_args} -x {prompt}",
     resumeCommand: "{bin} threads continue {session} --dangerously-allow-all --stream-json {thinking_args} -x {prompt}",
     timeoutSec: 900,
@@ -163,6 +170,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Factory Droid 工程代理与多步代码执行 CLI",
     tools: ["bash", "files", "git", "web"],
     modelFlag: "-m",
+    outputMode: "json",
     command: "{bin} exec --output-format json --auto high {model_args} {thinking_args} {prompt}",
     resumeCommand: "{bin} exec --output-format json --auto high -s {session} {model_args} {thinking_args} {prompt}",
     timeoutSec: 900,
@@ -182,6 +190,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Google Antigravity 终端工程与多模态代理 CLI",
     tools: ["bash", "files", "git", "web"],
     modelFlag: "--model",
+    outputMode: "json",
     // agy 的 -p/--prompt 为带值参数，须紧邻 {prompt} 放在其他 flag 之后
     command: "{bin} --output-format json --dangerously-skip-permissions {model_args} {thinking_args} -p {prompt}",
     resumeCommand: "{bin} --conversation {session} --output-format json --dangerously-skip-permissions {model_args} {thinking_args} -p {prompt}",
@@ -203,6 +212,7 @@ export const KNOWN_CLIS = [
     summary: "本机 xAI Grok Build 编程与实时搜索 CLI",
     tools: ["bash", "files", "git", "web"],
     modelFlag: "-m",
+    outputMode: "json",
     command: "{bin} --output-format json --always-approve {model_args} {thinking_args} -p {prompt}",
     resumeCommand: "{bin} --output-format json --always-approve -r {session} {model_args} {thinking_args} -p {prompt}",
     timeoutSec: 900,
@@ -224,6 +234,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Cursor Agent CLI 代码编辑与终端执行代理",
     tools: ["bash", "files", "git"],
     modelFlag: "--model",
+    outputMode: "json",
     command: "{bin} -p --output-format json --force {model_args} {prompt}",
     resumeCommand: "{bin} -p --output-format json --force --resume {session} {model_args} {prompt}",
     timeoutSec: 900,
@@ -241,6 +252,7 @@ export const KNOWN_CLIS = [
     summary: "本机腾讯 CodeBuddy Code 编程与多模型开发 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "--model",
+    outputMode: "json",
     command: "{bin} -p --output-format json -y {model_args} {prompt}",
     resumeCommand: "{bin} -p --output-format json -y -r {session} {model_args} {prompt}",
     timeoutSec: 900,
@@ -256,6 +268,7 @@ export const KNOWN_CLIS = [
     summary: "本机 GitHub Copilot 终端编程与仓库助手 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "--model",
+    outputMode: "text",
     command: "{bin} -p {prompt} --allow-all --silent {model_args} {thinking_args}",
     resumeCommand: "",
     timeoutSec: 900,
@@ -275,6 +288,7 @@ export const KNOWN_CLIS = [
     summary: "本机阿里通义千问 Qwen Code 终端编程代理 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "-m",
+    outputMode: "json",
     command: "{bin} -p {prompt} --yolo --output-format json {model_args}",
     resumeCommand: "{bin} --resume {session} -p {prompt} --yolo --output-format json {model_args}",
     timeoutSec: 900,
@@ -290,6 +304,7 @@ export const KNOWN_CLIS = [
     summary: "本机月之暗面 Kimi Code 终端代理 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "-m",
+    outputMode: "jsonl",
     // kimi -p 与 --yolo/-y 互斥，非交互模式无需也不得附带 --yolo
     command: "{bin} -p {prompt} --output-format stream-json {model_args}",
     resumeCommand: "{bin} -S {session} -p {prompt} --output-format stream-json {model_args}",
@@ -306,6 +321,7 @@ export const KNOWN_CLIS = [
     summary: "本机 AWS Kiro 规范驱动开发与云资源自动化 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "--model",
+    outputMode: "text",
     command: "{bin} chat --no-interactive --trust-all-tools {model_args} {prompt}",
     resumeCommand: "",
     timeoutSec: 900,
@@ -321,6 +337,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Cline 自主编程与多模型任务执行 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "-m",
+    outputMode: "jsonl",
     command: "{bin} -y --json {model_args} {prompt}",
     resumeCommand: "",
     timeoutSec: 900,
@@ -337,6 +354,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Kilo Code 开源多模型自主开发 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "-m",
+    outputMode: "jsonl",
     command: "{bin} run --auto --format json {model_args} {prompt}",
     resumeCommand: "",
     timeoutSec: 900,
@@ -352,6 +370,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Augment Code 上下文引擎与代码库分析 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "--model",
+    outputMode: "text",
     command: "{bin} --print {model_args} {prompt}",
     resumeCommand: "{bin} --print --resume {session} {model_args} {prompt}",
     timeoutSec: 900,
@@ -367,6 +386,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Mistral Vibe Devstral 轻量终端编程 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "",
+    outputMode: "json",
     command: "{bin} -p {prompt} --auto-approve --output json",
     resumeCommand: "{bin} --resume {session} -p {prompt} --auto-approve --output json",
     timeoutSec: 900,
@@ -382,6 +402,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Charmbracelet Crush 终端多模型编程 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "",
+    outputMode: "text",
     // crush run 默认无交互且不接受 --yolo/--model 参数
     command: "{bin} run {prompt}",
     resumeCommand: "",
@@ -398,6 +419,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Pi 极简可扩展终端编程 Agent CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "--model",
+    outputMode: "jsonl",
     command: "{bin} -p --mode json {model_args} {thinking_args} {prompt}",
     resumeCommand: "",
     timeoutSec: 900,
@@ -418,6 +440,7 @@ export const KNOWN_CLIS = [
     summary: "本机 Cognition Devin 自主软件工程代理 CLI",
     tools: ["bash", "files", "git", "web"],
     modelFlag: "--model",
+    outputMode: "text",
     // devin -p 在未信任工作区需 --respect-workspace-trust false 才能无交互运行
     command: "{bin} --permission-mode dangerous --respect-workspace-trust false {model_args} -p {prompt}",
     resumeCommand: "",
@@ -434,6 +457,7 @@ export const KNOWN_CLIS = [
     summary: "本机 OpenHands 开源端到端软件工程代理 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "",
+    outputMode: "jsonl",
     command: "{bin} --headless --json -t {prompt}",
     resumeCommand: "",
     timeoutSec: 900,
@@ -449,6 +473,7 @@ export const KNOWN_CLIS = [
     summary: "本机阿里心流 iFlow 终端工程与自动化代理 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "-m",
+    outputMode: "text",
     command: "{bin} -p {prompt} --yolo {model_args}",
     resumeCommand: "",
     timeoutSec: 900,
@@ -465,6 +490,7 @@ export const KNOWN_CLIS = [
     summary: "本机阿里 Qoder 终端自主编程与仓库审查 CLI",
     tools: ["bash", "files", "git"],
     modelFlag: "",
+    outputMode: "json",
     command: "{bin} -p {prompt} --output-format json --yolo",
     resumeCommand: "",
     timeoutSec: 900,
@@ -481,6 +507,7 @@ export const KNOWN_CLIS = [
       "本地多 Agent 编排执行节点（T3 Code CLI）：擅长把大型复杂任务在本地拆解并调度本地子 Agent 协同完成（切勿反向回派中台）；需本机 T3 Code 桌面端或后台服务在线，默认工作区 ~/.t3/scratch（可通过 cwd 指定项目目录）",
     tools: ["bash", "files", "git", "web"],
     modelFlag: "--model",
+    outputMode: "json",
     defaultCwd: "~/.t3/scratch",
     // 使用 - 从 stdin 读入消息，避免 Windows cmd.exe 截断多行 prompt 及命令行长度上限；{cwd} 绑定目标项目工作区
     command: "{bin} thread start --wait --json --generate-title {model_args} {thinking_args} {cwd} -",
@@ -1566,7 +1593,7 @@ const MAX_PROBE_MODELS_TIMEOUT_MS = 30000;
 export async function probeCliModelCatalog(
   specOrKey,
   binPath = "",
-  { timeoutMs = DEFAULT_PROBE_MODELS_TIMEOUT_MS, execFileFn = null, signal = null } = {}
+  { timeoutMs = DEFAULT_PROBE_MODELS_TIMEOUT_MS, execFileFn = null, signal = null, env = process.env } = {}
 ) {
   const empty = { models: [], model_catalog: [], detected_model: "", authoritative: false };
   try {
@@ -1575,12 +1602,14 @@ export async function probeCliModelCatalog(
     if (!spec || !Array.isArray(spec.modelsCommand) || spec.modelsCommand.length === 0) {
       return empty;
     }
+    const procEnv = buildProcEnv(env, process.platform);
     let resolvedBin = String(binPath || "").trim();
     if (resolvedBin.startsWith('"') && resolvedBin.endsWith('"') && resolvedBin.length >= 2) {
       resolvedBin = resolvedBin.slice(1, -1);
     }
     if (!resolvedBin) {
-      resolvedBin = resolveSpecBinary(spec) || "";
+      // 查找可执行文件时优先尊重传入 env.PATH（避免 buildProcEnv 前置 /opt/homebrew/bin 遮蔽用户自定义或测试 PATH）
+      resolvedBin = resolveSpecBinary(spec, (name) => whichBinary(name, { env })) || "";
     }
     if (!resolvedBin) return empty;
 
@@ -1594,7 +1623,7 @@ export async function probeCliModelCatalog(
     // Windows 下优先解包 Node .cmd shim 直接运行 node，避免 cmd.exe 闪窗与 Node >= 20 EINVAL。
     const isWinBatch = !useCustomRunner && process.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolvedBin);
     const nodeShim = isWinBatch ? resolveNodeCmdShim(resolvedBin) : null;
-    const execTarget = nodeShim ? nodeShim.node : isWinBatch ? (process.env.ComSpec || "cmd.exe") : resolvedBin;
+    const execTarget = nodeShim ? nodeShim.node : isWinBatch ? (procEnv.ComSpec || "cmd.exe") : resolvedBin;
     const execArgs = nodeShim ? [...nodeShim.args, ...args] : isWinBatch ? ["/d", "/c", resolvedBin, ...args] : args;
 
     const stdout = await new Promise((resolve) => {
@@ -1605,6 +1634,7 @@ export async function probeCliModelCatalog(
           timeout,
           maxBuffer: 1024 * 1024,
           windowsHide: true,
+          env: procEnv,
           ...(signal ? { signal } : {}),
         },
         (err, out) => {

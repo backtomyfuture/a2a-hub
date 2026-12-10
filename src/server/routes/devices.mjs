@@ -637,7 +637,8 @@ export async function handleDeviceRoutes(ctx) {
     if (!dev) return sendError(res, 404, "设备不存在", "not_found");
     store.touchDeviceSeen(devId);
     const since = Number(url.searchParams.get("since") || 0);
-    const timeout = Number(url.searchParams.get("timeout") || 30);
+    const rawTimeout = url.searchParams.get("timeout");
+    const timeout = rawTimeout === null || rawTimeout === "" ? 30 : Math.max(0, Number(rawTimeout) || 0);
     const pendingRefresh = broker.consumeDeviceRefresh(devId);
     // 机主在控制台勾选的可信工作区（只含 name）；设备在本机校验并落盘，路径不经过 Hub
     const pendingApply = broker.consumeWorkspaceApply(devId);
@@ -651,14 +652,64 @@ export async function handleDeviceRoutes(ctx) {
       ...(applyList.length ? { workspace_apply: applyList } : {}),
     });
     if (!dev.enabled) {
+      if (timeout <= 0 || pendingRefresh || pendingApply.length > 0) {
+        return sendJson(res, 200, {
+          ok: true,
+          seq: broker.currentSeq(),
+          woke: Boolean(pendingRefresh) || pendingApply.length > 0,
+          paused: true,
+          pending_count: 0,
+          tasks: [],
+          ...refreshFields(pendingRefresh, pendingApply),
+        });
+      }
+      // 暂停状态下仍保持长轮询挂起（最长 15s），避免守护进程收到 200 后毫秒级空转打满 CPU/连接数
+      const pausedAgents = store.listAgents({ device_id: devId });
+      const acPaused = new AbortController();
+      const onAbortPaused = () => acPaused.abort();
+      req.once("close", onAbortPaused);
+      let pausedWait;
+      try {
+        pausedWait = await broker.waitForChange({
+          scope: "device",
+          sinceSeq: broker.currentSeq(),
+          timeoutSec: Math.min(timeout, 15),
+          deviceId: dev.id,
+          agentIds: pausedAgents.map((a) => a.id),
+          signal: acPaused.signal,
+        });
+      } finally {
+        req.off("close", onAbortPaused);
+      }
+      if (pausedWait.aborted || acPaused.signal.aborted || res.destroyed || res.writableEnded) return true;
+      store.touchDeviceSeen(devId);
+      const freshDev = store.getDevice(devId);
+      const refreshAfterPause = broker.consumeDeviceRefresh(devId);
+      const applyAfterPause = broker.consumeWorkspaceApply(devId);
+      if (!freshDev || !freshDev.enabled) {
+        return sendJson(res, 200, {
+          ok: true,
+          seq: pausedWait.seq || broker.currentSeq(),
+          woke: Boolean(refreshAfterPause) || applyAfterPause.length > 0,
+          paused: true,
+          pending_count: 0,
+          tasks: [],
+          ...refreshFields(refreshAfterPause, applyAfterPause),
+        });
+      }
+      const resumedAgents = store.listAgents({ device_id: devId });
+      const resumedEnabledIds = resumedAgents.filter((a) => a.enabled).map((a) => a.id);
+      const resumedTasks = resumedEnabledIds.length
+        ? store.listTasks({ to_agent_ids: resumedEnabledIds, state: "submitted", order: "asc", limit: 50 })
+        : [];
       return sendJson(res, 200, {
         ok: true,
-        seq: broker.currentSeq(),
-        woke: Boolean(pendingRefresh) || pendingApply.length > 0,
-        paused: true,
-        pending_count: 0,
-        tasks: [],
-        ...refreshFields(pendingRefresh, pendingApply),
+        seq: pausedWait.seq || broker.currentSeq(),
+        woke: resumedTasks.length > 0 || Boolean(refreshAfterPause) || applyAfterPause.length > 0,
+        paused: false,
+        pending_count: resumedTasks.length,
+        tasks: resumedTasks,
+        ...refreshFields(refreshAfterPause, applyAfterPause),
       });
     }
     const devAgents = store.listAgents({ device_id: devId });

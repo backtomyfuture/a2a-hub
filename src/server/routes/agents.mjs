@@ -442,9 +442,25 @@ export async function handleAgentRoutes(ctx) {
     if (!ag) return sendError(res, 404, "Agent 不存在", "not_found");
     store.touchAgentSeen(agentId);
     const since = Number(url.searchParams.get("since") || 0);
-    const timeout = Number(url.searchParams.get("timeout") || 30);
+    const rawTimeout = url.searchParams.get("timeout");
+    const timeout = rawTimeout === null || rawTimeout === "" ? 30 : Math.max(0, Number(rawTimeout) || 0);
+    const rawExclude = String(url.searchParams.get("exclude_ids") || "").trim();
+    const excludeSet = new Set(rawExclude ? rawExclude.split(",").map((s) => s.trim()).filter(Boolean) : []);
+    const rawMinSeq = url.searchParams.get("min_seq");
+    const minSeq = rawMinSeq !== null && rawMinSeq !== "" && Number.isFinite(Number(rawMinSeq))
+      ? Number(rawMinSeq)
+      : null;
 
-    const pendingNow = ag.enabled ? store.listTasks({ to_agent_id: agentId, state: "submitted", order: "asc", limit: 30 }) : [];
+    const listFilteredPending = (enabled) => {
+      if (!enabled) return [];
+      const scanLimit = excludeSet.size > 0 ? Math.min(200, 30 + excludeSet.size) : 30;
+      const rows = store.listTasks({ to_agent_id: agentId, state: "submitted", order: "asc", limit: scanLimit });
+      return rows
+        .filter((t) => !excludeSet.has(t.id) && (minSeq === null || Number(t.changed_seq || 0) > minSeq))
+        .slice(0, 30);
+    };
+
+    const pendingNow = listFilteredPending(ag.enabled);
     if (pendingNow.length > 0 || timeout <= 0) {
       return sendJson(res, 200, {
         ok: true,
@@ -455,6 +471,14 @@ export async function handleAgentRoutes(ctx) {
       });
     }
 
+    // 暂停或带 exclude_ids / min_seq 过滤的保活轮询：对齐当前 seq 避免因旧任务未认领导致无意义立即唤醒空转
+    const waitSinceSeq = !ag.enabled
+      ? broker.currentSeq()
+      : excludeSet.size > 0 || minSeq !== null
+        ? Math.max(since, minSeq ?? 0, broker.currentSeq())
+        : since;
+    const waitTimeoutSec = !ag.enabled ? Math.min(timeout, 15) : timeout;
+
     const ac = new AbortController();
     const onAbort = () => ac.abort();
     req.once("close", onAbort);
@@ -462,8 +486,8 @@ export async function handleAgentRoutes(ctx) {
     try {
       waitRes = await broker.waitForChange({
         scope: "agent",
-        sinceSeq: since,
-        timeoutSec: timeout,
+        sinceSeq: waitSinceSeq,
+        timeoutSec: waitTimeoutSec,
         agentId,
         signal: ac.signal,
       });
@@ -473,9 +497,7 @@ export async function handleAgentRoutes(ctx) {
     if (waitRes.aborted || ac.signal.aborted || res.destroyed || res.writableEnded) return true;
     store.touchAgentSeen(agentId);
     const refreshed = store.getAgent(agentId);
-    const tasksAfter = refreshed?.enabled
-      ? store.listTasks({ to_agent_id: agentId, state: "submitted", order: "asc", limit: 30 })
-      : [];
+    const tasksAfter = listFilteredPending(Boolean(refreshed?.enabled));
     return sendJson(res, 200, {
       ok: true,
       ...waitRes,

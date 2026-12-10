@@ -181,8 +181,12 @@ test("2. 守护进程 120s 存活租约保持不变：timeout_sec=900 时 Device
       deviceId: "mac-a",
       hubUrl: rt.url,
       token: devCreated.token,
+      heartbeatIntervalMs: 25,
       logger: silentIo,
-      runner: async () => ({ code: 0, stdout: "ok", stderr: "" }),
+      runner: async () => {
+        await new Promise((r) => setTimeout(r, 45));
+        return { code: 0, stdout: "ok", stderr: "" };
+      },
     });
     dd.workers = [{ key: "cli", name: "CLI", command: "echo ok", timeout_sec: 900, approval_policy: "never", enabled: true }];
     const origDdClaim = dd.client.claimTask.bind(dd.client);
@@ -229,8 +233,12 @@ test("2. 守护进程 120s 存活租约保持不变：timeout_sec=900 时 Device
       token: agCreated.token,
       command: "echo hi",
       pollTimeoutSec: 0,
+      heartbeatIntervalMs: 25,
       logger: silentIo,
-      runner: async () => ({ code: 0, stdout: "agent ok", stderr: "" }),
+      runner: async () => {
+        await new Promise((r) => setTimeout(r, 45));
+        return { code: 0, stdout: "agent ok", stderr: "" };
+      },
     });
     const adClaimLeases = [];
     const adHbLeases = [];

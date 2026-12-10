@@ -623,7 +623,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       limit,
       visibleTo: scope === "mine" ? actorId : null,
       state: state || null,
-      includeTasks: true,
+      includeTasks: "summary",
       cursor: cursor || null,
       titleContains,
     });
@@ -817,15 +817,35 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
     const waitSec = clampWaitSec(args.wait_sec);
     if (resUpd.updates.length === 0 && waitSec > 0 && broker) {
-      await broker.waitForChange({
-        scope: "agent",
-        sinceSeq: broker.currentSeq(),
-        timeoutSec: waitSec,
-        agentId: leaderId,
-        signal,
-      });
-      touchActorSeen(store, ctx, leaderId);
-      resUpd = taskService.getLeaderUpdates(leaderId, { ...updOpts, ackSeq: null });
+      const deadline = Date.now() + waitSec * 1000;
+      let lastWaitSeq = broker.currentSeq();
+      const deadlineAc = new AbortController();
+      const onExtAbort = () => deadlineAc.abort();
+      if (signal) {
+        if (signal.aborted) deadlineAc.abort();
+        else signal.addEventListener("abort", onExtAbort, { once: true });
+      }
+      const deadlineTimer = setTimeout(() => deadlineAc.abort(), waitSec * 1000);
+      if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
+      try {
+        while (resUpd.updates.length === 0 && Date.now() < deadline && !signal?.aborted) {
+          const remainingSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
+          const waitRes = await broker.waitForChange({
+            scope: "agent",
+            sinceSeq: lastWaitSeq,
+            timeoutSec: remainingSec,
+            agentId: leaderId,
+            signal: deadlineAc.signal,
+          });
+          lastWaitSeq = Math.max(lastWaitSeq, Number(waitRes?.seq || 0), broker.currentSeq());
+          touchActorSeen(store, ctx, leaderId);
+          resUpd = taskService.getLeaderUpdates(leaderId, { ...updOpts, ackSeq: null });
+          if (waitRes?.aborted || waitRes?.timeout) break;
+        }
+      } finally {
+        clearTimeout(deadlineTimer);
+        if (signal) signal.removeEventListener("abort", onExtAbort);
+      }
     }
 
     const out = { ok: true, ...resUpd };
@@ -880,15 +900,35 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
     const waitSec = clampWaitSec(args.wait_sec);
     if (checked.pending_count === 0 && !checked.paused && waitSec > 0 && broker) {
-      await broker.waitForChange({
-        scope: "agent",
-        sinceSeq: broker.currentSeq(),
-        timeoutSec: waitSec,
-        agentId: targetId,
-        signal,
-      });
-      store.touchAgentSeen(targetId);
-      checked = taskService.checkAgentInbox(targetId);
+      const deadline = Date.now() + waitSec * 1000;
+      let lastWaitSeq = broker.currentSeq();
+      const deadlineAc = new AbortController();
+      const onExtAbort = () => deadlineAc.abort();
+      if (signal) {
+        if (signal.aborted) deadlineAc.abort();
+        else signal.addEventListener("abort", onExtAbort, { once: true });
+      }
+      const deadlineTimer = setTimeout(() => deadlineAc.abort(), waitSec * 1000);
+      if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
+      try {
+        while (checked.pending_count === 0 && !checked.paused && Date.now() < deadline && !signal?.aborted) {
+          const remainingSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
+          const waitRes = await broker.waitForChange({
+            scope: "agent",
+            sinceSeq: lastWaitSeq,
+            timeoutSec: remainingSec,
+            agentId: targetId,
+            signal: deadlineAc.signal,
+          });
+          lastWaitSeq = Math.max(lastWaitSeq, Number(waitRes?.seq || 0), broker.currentSeq());
+          store.touchAgentSeen(targetId);
+          checked = taskService.checkAgentInbox(targetId);
+          if (waitRes?.aborted || waitRes?.timeout) break;
+        }
+      } finally {
+        clearTimeout(deadlineTimer);
+        if (signal) signal.removeEventListener("abort", onExtAbort);
+      }
     }
 
     if (args.auto_claim && checked.tasks?.length > 0) {
@@ -966,6 +1006,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         attachments: Array.isArray(args.attachments) ? args.attachments : [],
         flowAction: args.flow_action !== undefined ? args.flow_action : args.flowAction,
         actor: ctx.rawActor,
+        requireClaimTokenOnRetry: true,
       });
       return { ok: true, task };
     }
@@ -979,6 +1020,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         actionSummary: String(args.action_summary || ""),
         diffPreview: String(args.diff_preview || ""),
         options: Array.isArray(args.options) ? args.options : [],
+        actor: ctx.rawActor,
+        requireClaimTokenOnRetry: true,
       });
       return { ok: true, task };
     }
@@ -993,6 +1036,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         riskLevel: "high",
         actionSummary: String(args.action_summary || ""),
         diffPreview: String(args.diff_preview || ""),
+        actor: ctx.rawActor,
+        requireClaimTokenOnRetry: true,
       });
       return { ok: true, task };
     }
@@ -1004,6 +1049,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         claimToken,
         error: errText,
         retryable: Boolean(args.retryable),
+        actor: ctx.rawActor,
+        requireClaimTokenOnRetry: true,
       });
       return { ok: true, task };
     }
@@ -1014,6 +1061,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         claimToken,
         progress: args.progress || {},
         leaseSec: args.lease_sec,
+        actor: ctx.rawActor,
+        requireClaimTokenOnRetry: true,
       });
       return { ok: true, task };
     }

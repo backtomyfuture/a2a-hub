@@ -64,6 +64,7 @@ test("DeviceDaemon: 执行时记下任务 pid，回执提交后留下标记，�
     deviceId: "mba",
     hubUrl: "http://127.0.0.1:9",
     token: "t",
+    heartbeatIntervalMs: 25,
     logger: { log() {}, warn() {}, error() {} },
     client: {
       async heartbeat(id, body) { heartbeats.push({ id, body }); },
@@ -72,6 +73,7 @@ test("DeviceDaemon: 执行时记下任务 pid，回执提交后留下标记，�
     },
     runner: async (_cmd, _stdin, _timeout, _cwd, _env, opts) => {
       opts.onSpawn({ pid: 2468 });
+      await new Promise((r) => setTimeout(r, 45));
       return { code: 0, stdout: JSON.stringify({ result: "done" }), stderr: "" };
     },
   });

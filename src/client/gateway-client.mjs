@@ -129,8 +129,14 @@ export class GatewayClient {
     return this.get(`/api/v1/agents/${encodeURIComponent(agentId)}/check`);
   }
 
-  pollAgent(agentId, { since = 0, timeout = 35, signal = null } = {}) {
+  pollAgent(agentId, { since = 0, timeout = 35, excludeIds = null, minSeq = null, signal = null } = {}) {
     const qs = new URLSearchParams({ since: String(since), timeout: String(timeout) });
+    if (Array.isArray(excludeIds) && excludeIds.length > 0) {
+      qs.set("exclude_ids", excludeIds.slice(0, 50).join(","));
+    }
+    if (minSeq !== null && minSeq !== undefined && Number(minSeq) > 0) {
+      qs.set("min_seq", String(minSeq));
+    }
     return this.get(`/api/v1/agents/${encodeURIComponent(agentId)}/poll?${qs}`, {
       timeoutMs: (timeout + 15) * 1000,
       signal,
@@ -373,27 +379,43 @@ export class GatewayClient {
 
   // ---- Files ----
 
-  uploadFile({ buffer, name = "file.bin", mime = "application/octet-stream", taskId = null } = {}) {
+  uploadFile({ buffer, name = "file.bin", mime = "application/octet-stream", taskId = null, timeoutMs = 120_000, signal = null } = {}) {
     const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || "");
-    return this.post("/api/v1/files", {
-      name,
-      mime,
-      task_id: taskId,
-      content_base64: buf.toString("base64"),
+    // 使用原生二进制流 + 头部元数据直传（对齐 routes/files.mjs，规避 JSON base64 膨胀触发 2 MiB 上限 413）
+    const headers = {
+      "Content-Type": "application/octet-stream",
+      "X-File-Name": encodeURIComponent(String(name || "file.bin")),
+      ...(mime ? { "X-File-Mime": String(mime) } : {}),
+      ...(taskId ? { "X-Task-Id": String(taskId) } : {}),
+    };
+    return this.request("POST", "/api/v1/files", {
+      rawBuffer: buf,
+      headers,
+      timeoutMs,
+      signal,
     });
   }
 
-  async downloadFile(fileId) {
+  async downloadFile(fileId, { timeoutMs = 60_000, signal = null } = {}) {
     const url = `${this.baseUrl}/api/v1/files/${encodeURIComponent(fileId)}`;
     const headers = { "User-Agent": BROWSER_USER_AGENT };
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
-    const resp = await this.fetchFn(url, { headers });
-    if (!resp.ok) {
-      const err = new Error(`下载文件失败: HTTP ${resp.status}`);
-      err.status = resp.status;
-      throw err;
+    const controller = new AbortController();
+    const waitMs = Math.max(1000, Number(timeoutMs) || 60_000);
+    const timer = setTimeout(() => controller.abort(), waitMs);
+    if (typeof timer.unref === "function") timer.unref();
+    const combinedSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+    try {
+      const resp = await this.fetchFn(url, { headers, signal: combinedSignal });
+      if (!resp.ok) {
+        const err = new Error(`下载文件失败: HTTP ${resp.status}`);
+        err.status = resp.status;
+        throw err;
+      }
+      const ab = await resp.arrayBuffer();
+      return Buffer.from(ab);
+    } finally {
+      clearTimeout(timer);
     }
-    const ab = await resp.arrayBuffer();
-    return Buffer.from(ab);
   }
 }
