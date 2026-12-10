@@ -3,7 +3,7 @@
 // 1. driver = 'hub'（机主全权，总管在 ≥30 分钟护栏内可管理）：由中台按排期主动派发分步协作流，固定 per_run + skip + fire_once；
 // 2. driver = 'edge'（外部自管）：Bot 或脚本按自身定时器运行，跑完报一次状态（成功/空转仅记打卡账本不刷屏线程，失败或带附件才归档任务并告警）。
 
-import { randomId } from "../store/db.mjs";
+import { randomId, serializeSchedule } from "../store/db.mjs";
 import { assertAgentAcceptsDispatch, resolveEffectiveDispatchConfig, validateAgentModelDispatch, validateAgentWorkspaceDispatch } from "./capabilities.mjs";
 import { clampTimeoutSec, controlKeysIn, sanitizeSlug } from "./config.mjs";
 import {
@@ -178,7 +178,12 @@ export class ScheduleService {
     this.logger = logger;
     this._inFlightChecks = new Set();
     this._abortControllers = new Set();
+    this._tickAsyncRunning = false;
     this._stopped = false;
+  }
+
+  _stmt(sql) {
+    return typeof this.store.stmt === "function" ? this.store.stmt(sql) : this.store.db.prepare(sql);
   }
 
   abortInFlightChecks() {
@@ -647,11 +652,20 @@ export class ScheduleService {
     return baseAt;
   }
 
-  listWithStatus(agentId = null, now = Date.now()) {
+  listWithStatus(agentId = null, now = Date.now(), { devices: preloadedDevices = null, agents: preloadedAgents = null } = {}) {
     const allSchedules = this.store.listSchedules(null);
     if (!allSchedules.length) return [];
-    const devices = new Map(this.store.listDevices().map((d) => [d.id, d]));
-    const agents = new Map(this.store.listAgents().map((a) => [a.id, a]));
+    const devices = preloadedDevices instanceof Map
+      ? preloadedDevices
+      : new Map((Array.isArray(preloadedDevices) ? preloadedDevices : this.store.listDevices()).map((d) => [d.id, d]));
+    const agents = preloadedAgents instanceof Map
+      ? preloadedAgents
+      : new Map((Array.isArray(preloadedAgents) ? preloadedAgents : this.store.listAgents()).map((a) => [a.id, a]));
+    const controllerCache = new Map();
+    const actorNameCache = new Map([["owner", "机主"]]);
+    for (const [id, ag] of agents) {
+      if (ag?.name) actorNameCache.set(id, ag.name);
+    }
 
     const targetFilter = agentId ? String(agentId) : null;
     const matched = [];
@@ -732,9 +746,15 @@ export class ScheduleService {
     return matched.map(({ sch, meta }) => {
       const isHub = sch.driver === "hub";
       const ag = agents.get(sch.agent_id);
-      const controller = !ag && typeof this.store.getController === "function"
-        ? this.store.getController(sch.agent_id)
-        : null;
+      let controller = null;
+      if (!ag && sch.agent_id !== HUB_SCHEDULE_OWNER && typeof this.store.getController === "function") {
+        if (controllerCache.has(sch.agent_id)) {
+          controller = controllerCache.get(sch.agent_id);
+        } else {
+          controller = this.store.getController(sch.agent_id) || null;
+          controllerCache.set(sch.agent_id, controller);
+        }
+      }
       const dev = ag?.device_id ? devices.get(ag.device_id) : null;
 
       let taskRunsNewestFirst;
@@ -884,12 +904,17 @@ export class ScheduleService {
       const maskedTemplate = restSch.task_template ? maskSecretParamsInTemplate(restSch.task_template) : restSch.task_template;
       const resolveActorName = (actorId) => {
         const id = String(actorId || "owner").trim() || "owner";
-        if (id === "owner") return "机主";
-        if (id.startsWith("controller:")) {
-          const rawId = id.slice("controller:".length);
-          return this.store.resolveActorName?.(rawId) || id;
+        if (actorNameCache.has(id)) return actorNameCache.get(id);
+        const lookupId = id.startsWith("controller:") ? id.slice("controller:".length) : id;
+        if (actorNameCache.has(lookupId)) {
+          const cached = actorNameCache.get(lookupId);
+          actorNameCache.set(id, cached);
+          return cached;
         }
-        return agents.get(id)?.name || this.store.resolveActorName?.(id) || id;
+        const resolved = this.store.resolveActorName?.(lookupId) || id;
+        actorNameCache.set(lookupId, resolved);
+        actorNameCache.set(id, resolved);
+        return resolved;
       };
       const effectiveSteps = isHub ? this._buildEffectiveStepsView(sch, agents) : null;
       const hasInvalidModel = isHub ? effectiveSteps.some((st) => st.targets.some((t) => !t.model_valid)) : false;
@@ -1718,17 +1743,19 @@ export class ScheduleService {
     if (!sid) return null;
     const direct = this.store.getSchedule(HUB_SCHEDULE_OWNER, sid);
     if (direct && direct.driver === "hub") return direct;
-    const rows = this.store
-      .listSchedules()
-      .filter((s) => s.id === sid && s.driver === "hub")
-      .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
-    return rows[0] || null;
+    const row = this._stmt(
+      "SELECT * FROM schedules WHERE id = ? AND driver = 'hub' ORDER BY updated_at DESC LIMIT 1"
+    ).get(sid);
+    return row ? serializeSchedule(row) : null;
   }
 
   _findEdgeSchedule(scheduleId) {
     const sid = String(scheduleId || "").trim();
     if (!sid) return null;
-    return this.store.listSchedules().find((s) => s.id === sid && s.driver === "edge") || null;
+    const row = this._stmt(
+      "SELECT * FROM schedules WHERE id = ? AND driver = 'edge' LIMIT 1"
+    ).get(sid);
+    return row ? serializeSchedule(row) : null;
   }
 
   upsertHubSchedule(scheduleId, body = {}, { actor = null, now = Date.now() } = {}) {
@@ -2374,155 +2401,184 @@ export class ScheduleService {
     const failed = [];
     const missedAlerts = [];
 
-    const allSchedules = this.store.listSchedules();
-    if (!allSchedules.length) {
+    // 直接走 idx_schedules_driver_next 索引过滤到期或未初始化的条目，空闲心跳不扫全表也不反序列化 agents/devices。
+    const hubCandidates = this._stmt(`
+      SELECT * FROM schedules
+      WHERE driver = 'hub' AND enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)
+      ORDER BY agent_id ASC, id ASC
+    `)
+      .all(now)
+      .map((r) => serializeSchedule(r))
+      .filter((sch) => !sch.task_template?.check);
+
+    const edgeCandidates = this._stmt(`
+      SELECT * FROM schedules
+      WHERE driver = 'edge' AND enabled = 1 AND alerted_missed_at IS NULL
+        AND (next_run_at IS NULL OR next_run_at <= ?)
+      ORDER BY agent_id ASC, id ASC
+    `)
+      .all(now)
+      .map((r) => serializeSchedule(r))
+      .filter((sch) => {
+        const expectedAt = this._resolveExpectedNextAt(sch);
+        if (!expectedAt) return false;
+        const graceMs = this._effectiveGraceSec(sch) * 1000;
+        return now > expectedAt + graceMs;
+      });
+
+    if (!hubCandidates.length && !edgeCandidates.length) {
       return { dispatched, skipped, failed, missed_alerts: missedAlerts };
     }
 
     const agents = new Map(this.store.listAgents().map((a) => [a.id, a]));
     const devices = new Map(this.store.listDevices().map((d) => [d.id, d]));
 
-    for (const sch of allSchedules) {
-      if (!sch.enabled) continue;
-
+    for (const sch of hubCandidates) {
       try {
-        if (sch.driver === "hub") {
-          // 带前置 HTTP 检查的定时由 tickAsync() 异步执行，避免在同步 SQLite 事务周期内阻塞网络 I/O
-          if (sch.task_template?.check) continue;
-          const parsedCron = sch.cron_expr ? parseCronExpr(sch.cron_expr) : null;
-          if (!sch.next_run_at) {
-            const initNext = computeNextRunTimestamp({
-              cronExpr: parsedCron,
-              intervalMin: sch.interval_min,
-              timezone: sch.timezone || this._defaultTimezone(),
-              afterMs: now,
-            });
-            this.store.upsertSchedule(
-              { id: sch.id, agent_id: sch.agent_id, next_run_at: initNext, now },
-              { eventType: null }
-            );
-            continue;
-          }
-
-          if (now < Number(sch.next_run_at)) continue;
-
-          const dueAt = Number(sch.next_run_at);
-          const nextFutureAt = computeNextRunTimestamp({
+        const parsedCron = sch.cron_expr ? parseCronExpr(sch.cron_expr) : null;
+        if (!sch.next_run_at) {
+          const initNext = computeNextRunTimestamp({
             cronExpr: parsedCron,
             intervalMin: sch.interval_min,
             timezone: sch.timezone || this._defaultTimezone(),
             afterMs: now,
           });
-          const graceMs = this._effectiveGraceSec(sch) * 1000;
-
-          // 同一到期窗口失败重试冷却期（60s）内不重复拉起派发
-          const recentTicks = Array.isArray(sch.recent_ticks) ? sch.recent_ticks : [];
-          const lastTk = recentTicks.length ? recentTicks[recentTicks.length - 1] : null;
-          if (
-            lastTk &&
-            lastTk.outcome === "failed" &&
-            Number(lastTk.due_at || 0) === dueAt &&
-            now - Number(lastTk.at || 0) < 60_000
-          ) {
-            skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "failure_cooldown" });
-            continue;
-          }
-
-          // 中台定时固定防重入（检查 running / waiting_confirm 或活跃负责人协作链；paused_error 不阻塞新一轮准点触发）
-          const activeRun = this._findActiveHubRun(sch.id);
-          if (activeRun) {
-            const nextTicks = [
-              ...recentTicks,
-              { at: now, outcome: "skipped_overlap", duration_ms: 0, summary: `上轮协作流程 ${activeRun.id} 仍在 ${activeRun.status}` },
-            ].slice(-20);
-            this.store.upsertSchedule(
-              { id: sch.id, agent_id: sch.agent_id, next_run_at: nextFutureAt, recent_ticks: nextTicks, now },
-              { eventType: "schedule.ticked", includeActorScope: false }
-            );
-            skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "overlap_skipped" });
-            continue;
-          }
-
-          const { execSteps, allSteps } = this._resolveHubWorkflowSteps(sch);
-          // 存量旧模板（无有效 steps 或残留已废除顶层 model/thinking_level）显式记失败并推送告警，绝不静默换模型或空转
-          if (execSteps.length === 0 || this._hasLegacyTopLevelModel(sch)) {
-            this._recordHubDispatchFailure(sch, agents, {
-              dueAt,
-              nextFutureAt,
-              graceMs,
-              err: makeHttpError(
-                this._hasLegacyTopLevelModel(sch)
-                  ? "旧版顶层 model/thinking_level 配置已废除，请在控制台按步骤重新配置模型并保存"
-                  : "旧版定时格式已下线或缺少执行步骤，请在控制台重新编辑保存",
-                400,
-                "legacy_template_rebuild_required"
-              ),
-              now,
-              failedOut: failed,
-            });
-            continue;
-          }
-
-          const filteredSteps = [];
-          const pausedStepNames = [];
-          for (let i = 0; i < allSteps.length; i++) {
-            const st = allSteps[i];
-            const enabledArr = (st.agents || []).filter((id) => this._isAgentUsable(agents.get(id), devices));
-            if (enabledArr.length === 0) {
-              pausedStepNames.push(st.name || `第${i + 1}步`);
-            } else {
-              filteredSteps.push({
-                ...st,
-                agents: enabledArr,
-                mode: enabledArr.length > 1 ? "parallel" : "single",
-              });
-            }
-          }
-
-          if (pausedStepNames.length > 0) {
-            const pausedSummary = `步骤「${pausedStepNames.join("、")}」所有执行 Agent 已暂停，本轮跳过`;
-            const nextTicks = [
-              ...recentTicks,
-              { at: now, outcome: "skipped_paused", duration_ms: 0, summary: pausedSummary },
-            ].slice(-20);
-            this.store.upsertSchedule(
-              { id: sch.id, agent_id: sch.agent_id, next_run_at: nextFutureAt, recent_ticks: nextTicks, now },
-              { eventType: "schedule.ticked", includeActorScope: false }
-            );
-            skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "target_paused" });
-            continue;
-          }
-
-          const winKey = `hub_cron:${sch.agent_id}:${sch.id}:${formatScheduleWindowKey(dueAt, sch.timezone || this._defaultTimezone())}`;
-          try {
-            const runRes = this.triggerNow(sch.agent_id, sch.id, {
-              fromNode: "hub:cron",
-              source: "hub_cron",
-              idempotencyKey: winKey,
-              stepsOverride: filteredSteps,
-              advanceNextRunAt: nextFutureAt,
-              now,
-            });
-            dispatched.push({
-              agent_id: sch.agent_id,
-              id: sch.id,
-              context_id: runRes.context_id,
-              task_ids: (runRes.tasks || []).map((t) => t.id),
-            });
-          } catch (err) {
-            this._recordHubDispatchFailure(sch, agents, {
-              dueAt,
-              nextFutureAt,
-              graceMs,
-              err,
-              now,
-              failedOut: failed,
-            });
-          }
+          this.store.upsertSchedule(
+            { id: sch.id, agent_id: sch.agent_id, next_run_at: initNext, now },
+            { eventType: null }
+          );
           continue;
         }
 
-        // Edge 任务超时未报检测（expectedAt 已包含 last_duration_ms 耗时补偿）
+        if (now < Number(sch.next_run_at)) continue;
+
+        const dueAt = Number(sch.next_run_at);
+        const nextFutureAt = computeNextRunTimestamp({
+          cronExpr: parsedCron,
+          intervalMin: sch.interval_min,
+          timezone: sch.timezone || this._defaultTimezone(),
+          afterMs: now,
+        });
+        const graceMs = this._effectiveGraceSec(sch) * 1000;
+
+        // 同一到期窗口失败重试冷却期（60s）内不重复拉起派发
+        const recentTicks = Array.isArray(sch.recent_ticks) ? sch.recent_ticks : [];
+        const lastTk = recentTicks.length ? recentTicks[recentTicks.length - 1] : null;
+        if (
+          lastTk &&
+          lastTk.outcome === "failed" &&
+          Number(lastTk.due_at || 0) === dueAt &&
+          now - Number(lastTk.at || 0) < 60_000
+        ) {
+          skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "failure_cooldown" });
+          continue;
+        }
+
+        // 中台定时固定防重入（检查 running / waiting_confirm 或活跃负责人协作链；paused_error 不阻塞新一轮准点触发）
+        const activeRun = this._findActiveHubRun(sch.id);
+        if (activeRun) {
+          const nextTicks = [
+            ...recentTicks,
+            { at: now, outcome: "skipped_overlap", duration_ms: 0, summary: `上轮协作流程 ${activeRun.id} 仍在 ${activeRun.status}` },
+          ].slice(-20);
+          this.store.upsertSchedule(
+            { id: sch.id, agent_id: sch.agent_id, next_run_at: nextFutureAt, recent_ticks: nextTicks, now },
+            { eventType: "schedule.ticked", includeActorScope: false }
+          );
+          skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "overlap_skipped" });
+          continue;
+        }
+
+        const { execSteps, allSteps } = this._resolveHubWorkflowSteps(sch);
+        // 存量旧模板（无有效 steps 或残留已废除顶层 model/thinking_level）显式记失败并推送告警，绝不静默换模型或空转
+        if (execSteps.length === 0 || this._hasLegacyTopLevelModel(sch)) {
+          this._recordHubDispatchFailure(sch, agents, {
+            dueAt,
+            nextFutureAt,
+            graceMs,
+            err: makeHttpError(
+              this._hasLegacyTopLevelModel(sch)
+                ? "旧版顶层 model/thinking_level 配置已废除，请在控制台按步骤重新配置模型并保存"
+                : "旧版定时格式已下线或缺少执行步骤，请在控制台重新编辑保存",
+              400,
+              "legacy_template_rebuild_required"
+            ),
+            now,
+            failedOut: failed,
+          });
+          continue;
+        }
+
+        const filteredSteps = [];
+        const pausedStepNames = [];
+        for (let i = 0; i < allSteps.length; i++) {
+          const st = allSteps[i];
+          const enabledArr = (st.agents || []).filter((id) => this._isAgentUsable(agents.get(id), devices));
+          if (enabledArr.length === 0) {
+            pausedStepNames.push(st.name || `第${i + 1}步`);
+          } else {
+            filteredSteps.push({
+              ...st,
+              agents: enabledArr,
+              mode: enabledArr.length > 1 ? "parallel" : "single",
+            });
+          }
+        }
+
+        if (pausedStepNames.length > 0) {
+          const pausedSummary = `步骤「${pausedStepNames.join("、")}」所有执行 Agent 已暂停，本轮跳过`;
+          const nextTicks = [
+            ...recentTicks,
+            { at: now, outcome: "skipped_paused", duration_ms: 0, summary: pausedSummary },
+          ].slice(-20);
+          this.store.upsertSchedule(
+            { id: sch.id, agent_id: sch.agent_id, next_run_at: nextFutureAt, recent_ticks: nextTicks, now },
+            { eventType: "schedule.ticked", includeActorScope: false }
+          );
+          skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "target_paused" });
+          continue;
+        }
+
+        const winKey = `hub_cron:${sch.agent_id}:${sch.id}:${formatScheduleWindowKey(dueAt, sch.timezone || this._defaultTimezone())}`;
+        try {
+          const runRes = this.triggerNow(sch.agent_id, sch.id, {
+            fromNode: "hub:cron",
+            source: "hub_cron",
+            idempotencyKey: winKey,
+            stepsOverride: filteredSteps,
+            advanceNextRunAt: nextFutureAt,
+            now,
+          });
+          dispatched.push({
+            agent_id: sch.agent_id,
+            id: sch.id,
+            context_id: runRes.context_id,
+            task_ids: (runRes.tasks || []).map((t) => t.id),
+          });
+        } catch (err) {
+          this._recordHubDispatchFailure(sch, agents, {
+            dueAt,
+            nextFutureAt,
+            graceMs,
+            err,
+            now,
+            failedOut: failed,
+          });
+        }
+      } catch (err) {
+        this._recordHubDispatchFailure(sch, agents, {
+          dueAt: Number(sch.next_run_at || now),
+          nextFutureAt: null,
+          graceMs: this._effectiveGraceSec(sch) * 1000,
+          err,
+          now,
+          failedOut: failed,
+        });
+      }
+    }
+
+    for (const sch of edgeCandidates) {
+      try {
         const expectedAt = this._resolveExpectedNextAt(sch);
         if (!expectedAt) continue;
         const graceMs = this._effectiveGraceSec(sch) * 1000;
@@ -2573,318 +2629,350 @@ export class ScheduleService {
   }
 
   // 异步前置 HTTP 检查巡检入口：专责处理配置了 task_template.check 的中台定时任务。
-  // 单行故障隔离 + 每轮前/后重读最新库状态防幽灵复活与旧快照竞争；无新单或去重仅记轻量 noop 打卡。
+  // 单行故障隔离 + 重入保护 + 有限并发（concurrency=4），避免慢源队头阻塞后续检查。
   async tickAsync(now = Date.now(), { fetchFn = null, lookupFn = null } = {}) {
     const dispatched = [];
     const noop = [];
     const skipped = [];
     const failed = [];
-    if (this._stopped) return { dispatched, noop, skipped, failed };
-
-    const initialList = this.store.listSchedules();
-    if (!initialList.length) {
+    if (this._stopped || this._tickAsyncRunning) {
       return { dispatched, noop, skipped, failed };
     }
 
-    const agents = new Map(this.store.listAgents().map((a) => [a.id, a]));
-    const devices = new Map(this.store.listDevices().map((d) => [d.id, d]));
+    const hasExplicitNow = arguments.length > 0 && now !== undefined;
+    const tickNow = () => (hasExplicitNow ? now : Date.now());
+    this._tickAsyncRunning = true;
 
-    for (const seed of initialList) {
-      if (this._stopped) break;
-      if (!seed.enabled || seed.driver !== "hub" || !seed.task_template?.check) continue;
-      const lockKey = `${seed.agent_id}::${seed.id}`;
-      if (this._inFlightChecks.has(lockKey)) {
-        skipped.push({ agent_id: seed.agent_id, id: seed.id, reason: "check_in_flight" });
-        continue;
+    try {
+      const scanNow = tickNow();
+      const dueSeeds = this._stmt(`
+        SELECT * FROM schedules
+        WHERE driver = 'hub' AND enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)
+        ORDER BY agent_id ASC, id ASC
+      `)
+        .all(scanNow)
+        .map((r) => serializeSchedule(r))
+        .filter((sch) => Boolean(sch.task_template?.check));
+
+      if (!dueSeeds.length) {
+        return { dispatched, noop, skipped, failed };
       }
 
-      let sch = null;
-      let dueAt = null;
-      let nextFutureAt = null;
-      try {
-        // 每条开始前重读最新库记录，避免前序慢请求导致后续条目的 next_run_at / _seen_ids 快照陈旧
-        sch = this.store.getSchedule(seed.agent_id, seed.id);
-        if (!sch || !sch.enabled || sch.driver !== "hub" || !sch.task_template?.check) continue;
+      const agents = new Map(this.store.listAgents().map((a) => [a.id, a]));
+      const devices = new Map(this.store.listDevices().map((d) => [d.id, d]));
 
-        const parsedCron = sch.cron_expr ? parseCronExpr(sch.cron_expr) : null;
-        if (!sch.next_run_at) {
-          const initNext = computeNextRunTimestamp({
+      const processSeed = async (seed) => {
+        if (this._stopped) return;
+        const lockKey = `${seed.agent_id}::${seed.id}`;
+        if (this._inFlightChecks.has(lockKey)) {
+          skipped.push({ agent_id: seed.agent_id, id: seed.id, reason: "check_in_flight" });
+          return;
+        }
+
+        let sch = null;
+        let dueAt = null;
+        let nextFutureAt = null;
+        const preNow = tickNow();
+        try {
+          sch = this.store.getSchedule(seed.agent_id, seed.id);
+          if (!sch || !sch.enabled || sch.driver !== "hub" || !sch.task_template?.check) return;
+
+          const parsedCron = sch.cron_expr ? parseCronExpr(sch.cron_expr) : null;
+          if (!sch.next_run_at) {
+            const initNext = computeNextRunTimestamp({
+              cronExpr: parsedCron,
+              intervalMin: sch.interval_min,
+              timezone: sch.timezone || this._defaultTimezone(),
+              afterMs: preNow,
+            });
+            this.store.upsertSchedule(
+              { id: sch.id, agent_id: sch.agent_id, next_run_at: initNext, now: preNow },
+              { eventType: null }
+            );
+            return;
+          }
+
+          if (preNow < Number(sch.next_run_at)) return;
+
+          dueAt = Number(sch.next_run_at);
+          nextFutureAt = computeNextRunTimestamp({
             cronExpr: parsedCron,
             intervalMin: sch.interval_min,
             timezone: sch.timezone || this._defaultTimezone(),
-            afterMs: now,
+            afterMs: preNow,
           });
-          this.store.upsertSchedule(
-            { id: sch.id, agent_id: sch.agent_id, next_run_at: initNext, now },
-            { eventType: null }
-          );
-          continue;
-        }
+          const graceMs = this._effectiveGraceSec(sch) * 1000;
+          const recentTicks = Array.isArray(sch.recent_ticks) ? sch.recent_ticks : [];
+          const lastTk = recentTicks.length ? recentTicks[recentTicks.length - 1] : null;
 
-        if (now < Number(sch.next_run_at)) continue;
+          if (
+            lastTk &&
+            lastTk.outcome === "failed" &&
+            Number(lastTk.due_at || 0) === dueAt &&
+            preNow - Number(lastTk.at || 0) < 60_000
+          ) {
+            skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "failure_cooldown" });
+            return;
+          }
 
-        dueAt = Number(sch.next_run_at);
-        nextFutureAt = computeNextRunTimestamp({
-          cronExpr: parsedCron,
-          intervalMin: sch.interval_min,
-          timezone: sch.timezone || this._defaultTimezone(),
-          afterMs: now,
-        });
-        const graceMs = this._effectiveGraceSec(sch) * 1000;
-        const recentTicks = Array.isArray(sch.recent_ticks) ? sch.recent_ticks : [];
-        const lastTk = recentTicks.length ? recentTicks[recentTicks.length - 1] : null;
+          const activeRun = this._findActiveHubRun(sch.id);
+          if (activeRun) {
+            const nextTicks = [
+              ...recentTicks,
+              { at: preNow, outcome: "skipped_overlap", duration_ms: 0, summary: `上轮协作流程 ${activeRun.id} 仍在 ${activeRun.status}` },
+            ].slice(-20);
+            this.store.upsertSchedule(
+              { id: sch.id, agent_id: sch.agent_id, next_run_at: nextFutureAt, recent_ticks: nextTicks, now: preNow },
+              { eventType: "schedule.ticked", includeActorScope: false }
+            );
+            skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "overlap_skipped" });
+            return;
+          }
 
-        if (
-          lastTk &&
-          lastTk.outcome === "failed" &&
-          Number(lastTk.due_at || 0) === dueAt &&
-          now - Number(lastTk.at || 0) < 60_000
-        ) {
-          skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "failure_cooldown" });
-          continue;
-        }
+          const { execSteps, allSteps } = this._resolveHubWorkflowSteps(sch);
+          if (execSteps.length === 0 || this._hasLegacyTopLevelModel(sch)) {
+            this._recordHubDispatchFailure(sch, agents, {
+              dueAt,
+              nextFutureAt,
+              graceMs,
+              err: makeHttpError(
+                this._hasLegacyTopLevelModel(sch)
+                  ? "旧版顶层 model/thinking_level 配置已废除，请在控制台按步骤重新配置模型并保存"
+                  : "旧版定时格式已下线或缺少执行步骤，请在控制台重新编辑保存",
+                400,
+                "legacy_template_rebuild_required"
+              ),
+              now: preNow,
+              failedOut: failed,
+            });
+            return;
+          }
 
-        const activeRun = this._findActiveHubRun(sch.id);
-        if (activeRun) {
-          const nextTicks = [
-            ...recentTicks,
-            { at: now, outcome: "skipped_overlap", duration_ms: 0, summary: `上轮协作流程 ${activeRun.id} 仍在 ${activeRun.status}` },
-          ].slice(-20);
-          this.store.upsertSchedule(
-            { id: sch.id, agent_id: sch.agent_id, next_run_at: nextFutureAt, recent_ticks: nextTicks, now },
-            { eventType: "schedule.ticked", includeActorScope: false }
-          );
-          skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "overlap_skipped" });
-          continue;
-        }
+          const pausedStepNames = [];
+          for (let i = 0; i < allSteps.length; i++) {
+            const st = allSteps[i];
+            const enabledArr = (st.agents || []).filter((id) => this._isAgentUsable(agents.get(id), devices));
+            if (enabledArr.length === 0) {
+              pausedStepNames.push(st.name || `第${i + 1}步`);
+            }
+          }
 
-        const { execSteps, allSteps } = this._resolveHubWorkflowSteps(sch);
-        if (execSteps.length === 0 || this._hasLegacyTopLevelModel(sch)) {
-          this._recordHubDispatchFailure(sch, agents, {
-            dueAt,
+          if (pausedStepNames.length > 0) {
+            const pausedSummary = `步骤「${pausedStepNames.join("、")}」所有执行 Agent 已暂停，本轮跳过`;
+            const nextTicks = [
+              ...recentTicks,
+              { at: preNow, outcome: "skipped_paused", duration_ms: 0, summary: pausedSummary },
+            ].slice(-20);
+            this.store.upsertSchedule(
+              { id: sch.id, agent_id: sch.agent_id, next_run_at: nextFutureAt, recent_ticks: nextTicks, now: preNow },
+              { eventType: "schedule.ticked", includeActorScope: false }
+            );
+            skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "target_paused" });
+            return;
+          }
+
+          this._inFlightChecks.add(lockKey);
+          const ac = new AbortController();
+          this._abortControllers.add(ac);
+          const startedAt = Date.now();
+          try {
+            const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
+            const env = typeof this.envResolver === "function" ? this.envResolver() : process.env;
+            const checkRes = await runHttpCheck(tpl.check, tpl.params || {}, {
+              fetchFn: fetchFn || this.fetchFn,
+              lookupFn: lookupFn ?? this.lookupFn,
+              signal: ac.signal,
+              env,
+            });
+            if (this._stopped) return;
+            const postNow = tickNow();
+            const durationMs = Math.max(0, Date.now() - startedAt);
+
+            // await 返回后重读最新记录与 Agent/设备状态，防止挂起期间被删/暂停/修改步骤导致旧快照覆盖
+            const fresh = this.store.getSchedule(sch.agent_id, sch.id);
+            if (!fresh || !fresh.enabled || fresh.driver !== "hub" || !fresh.task_template?.check) {
+              skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "schedule_changed_while_checking" });
+              return;
+            }
+            if (fresh.next_run_at && postNow < Number(fresh.next_run_at)) {
+              skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "already_advanced" });
+              return;
+            }
+
+            const freshParsedCron = fresh.cron_expr ? parseCronExpr(fresh.cron_expr) : null;
+            const postNextFutureAt = computeNextRunTimestamp({
+              cronExpr: freshParsedCron,
+              intervalMin: fresh.interval_min,
+              timezone: fresh.timezone || this._defaultTimezone(),
+              afterMs: postNow,
+            });
+
+            const freshAgents = new Map(this.store.listAgents().map((a) => [a.id, a]));
+            const freshDevices = new Map(this.store.listDevices().map((d) => [d.id, d]));
+
+            if (!checkRes.ok) {
+              this._recordHubDispatchFailure(fresh, freshAgents, {
+                dueAt,
+                nextFutureAt: postNextFutureAt,
+                graceMs,
+                err: new Error(checkRes.error || "前置检查失败"),
+                now: postNow,
+                failedOut: failed,
+              });
+              return;
+            }
+
+            const freshTicks = Array.isArray(fresh.recent_ticks) ? fresh.recent_ticks : [];
+            if (!checkRes.matched) {
+              const summary = checkRes.reason === "duplicate" ? "前置检查已去重跳过" : "前置检查无新内容";
+              const nextTicks = [
+                ...freshTicks,
+                { at: postNow, outcome: "noop", duration_ms: durationMs, summary },
+              ].slice(-20);
+              this.store.upsertSchedule(
+                {
+                  id: fresh.id,
+                  agent_id: fresh.agent_id,
+                  last_tick_at: postNow,
+                  last_outcome: "noop",
+                  next_run_at: postNextFutureAt,
+                  recent_ticks: nextTicks,
+                  now: postNow,
+                },
+                { eventType: "schedule.ticked", includeActorScope: false }
+              );
+              noop.push({ agent_id: fresh.agent_id, id: fresh.id, reason: checkRes.reason, ...(checkRes.dedup_id ? { dedup_id: checkRes.dedup_id } : {}) });
+              return;
+            }
+
+            const concurrentActive = this._findActiveHubRun(fresh.id);
+            if (concurrentActive) {
+              const nextTicks = [
+                ...freshTicks,
+                { at: postNow, outcome: "skipped_overlap", duration_ms: durationMs, summary: `上轮协作流程 ${concurrentActive.id} 仍在 ${concurrentActive.status}` },
+              ].slice(-20);
+              this.store.upsertSchedule(
+                { id: fresh.id, agent_id: fresh.agent_id, next_run_at: postNextFutureAt, recent_ticks: nextTicks, now: postNow },
+                { eventType: "schedule.ticked", includeActorScope: false }
+              );
+              skipped.push({ agent_id: fresh.agent_id, id: fresh.id, reason: "overlap_skipped" });
+              return;
+            }
+
+            const { execSteps: freshExecSteps, allSteps: freshAllSteps } = this._resolveHubWorkflowSteps(fresh);
+            if (freshExecSteps.length === 0) {
+              this._recordHubDispatchFailure(fresh, freshAgents, {
+                dueAt,
+                nextFutureAt: postNextFutureAt,
+                graceMs,
+                err: makeHttpError("旧版定时格式已下线或缺少执行步骤，请在控制台重新编辑保存", 400, "legacy_template_rebuild_required"),
+                now: postNow,
+                failedOut: failed,
+              });
+              return;
+            }
+            const freshFilteredSteps = [];
+            const freshPausedStepNames = [];
+            for (let i = 0; i < freshAllSteps.length; i++) {
+              const st = freshAllSteps[i];
+              const enabledArr = (st.agents || []).filter((id) => this._isAgentUsable(freshAgents.get(id), freshDevices));
+              if (enabledArr.length === 0) {
+                freshPausedStepNames.push(st.name || `第${i + 1}步`);
+              } else {
+                freshFilteredSteps.push({
+                  ...st,
+                  agents: enabledArr,
+                  mode: enabledArr.length > 1 ? "parallel" : "single",
+                });
+              }
+            }
+            if (freshPausedStepNames.length > 0) {
+              const pausedSummary = `步骤「${freshPausedStepNames.join("、")}」所有执行 Agent 已暂停，本轮跳过`;
+              const nextTicks = [
+                ...freshTicks,
+                { at: postNow, outcome: "skipped_paused", duration_ms: durationMs, summary: pausedSummary },
+              ].slice(-20);
+              this.store.upsertSchedule(
+                { id: fresh.id, agent_id: fresh.agent_id, next_run_at: postNextFutureAt, recent_ticks: nextTicks, now: postNow },
+                { eventType: "schedule.ticked", includeActorScope: false }
+              );
+              skipped.push({ agent_id: fresh.agent_id, id: fresh.id, reason: "target_paused" });
+              return;
+            }
+
+            const freshTpl = fresh.task_template && typeof fresh.task_template === "object" ? fresh.task_template : {};
+            const baseInput = String(freshTpl.input_text || fresh.summary || "").trim();
+            const externalCheckBlock = formatExternalCheckBlock(checkRes.injected_text);
+            const baseTitle = String(freshTpl.title || "").trim() || `[定时调度] ${fresh.name}`;
+            const enrichedTitle = checkRes.picked_title ? `${baseTitle} · ${checkRes.picked_title}`.slice(0, 140) : baseTitle;
+            const winKey = `hub_cron:${fresh.agent_id}:${fresh.id}:${formatScheduleWindowKey(dueAt, fresh.timezone || this._defaultTimezone())}`;
+            try {
+              const runRes = this.triggerNow(fresh.agent_id, fresh.id, {
+                fromNode: "hub:cron",
+                source: "hub_cron",
+                title: enrichedTitle,
+                inputText: baseInput,
+                externalCheckBlock,
+                idempotencyKey: winKey,
+                stepsOverride: freshFilteredSteps,
+                advanceNextRunAt: postNextFutureAt,
+                recordDedupId: checkRes.dedup_id || "",
+                now: postNow,
+              });
+              if (runRes.noop) {
+                noop.push({ agent_id: fresh.agent_id, id: fresh.id, reason: runRes.reason || "duplicate", ...(checkRes.dedup_id ? { dedup_id: checkRes.dedup_id } : {}) });
+              } else {
+                dispatched.push({
+                  agent_id: fresh.agent_id,
+                  id: fresh.id,
+                  context_id: runRes.context_id,
+                  task_ids: (runRes.tasks || []).map((t) => t.id),
+                  ...(checkRes.dedup_id ? { dedup_id: checkRes.dedup_id } : {}),
+                });
+              }
+            } catch (err) {
+              this._recordHubDispatchFailure(fresh, freshAgents, {
+                dueAt,
+                nextFutureAt: postNextFutureAt,
+                graceMs,
+                err,
+                now: postNow,
+                failedOut: failed,
+              });
+            }
+          } finally {
+            this._abortControllers.delete(ac);
+            this._inFlightChecks.delete(lockKey);
+          }
+        } catch (err) {
+          const target = sch || seed;
+          const errNow = tickNow();
+          this._recordHubDispatchFailure(target, agents, {
+            dueAt: dueAt ?? Number(target.next_run_at || errNow),
             nextFutureAt,
-            graceMs,
-            err: makeHttpError(
-              this._hasLegacyTopLevelModel(sch)
-                ? "旧版顶层 model/thinking_level 配置已废除，请在控制台按步骤重新配置模型并保存"
-                : "旧版定时格式已下线或缺少执行步骤，请在控制台重新编辑保存",
-              400,
-              "legacy_template_rebuild_required"
-            ),
-            now,
+            graceMs: this._effectiveGraceSec(target) * 1000,
+            err,
+            now: errNow,
             failedOut: failed,
           });
-          continue;
         }
+      };
 
-        const filteredSteps = [];
-        const pausedStepNames = [];
-        for (let i = 0; i < allSteps.length; i++) {
-          const st = allSteps[i];
-          const enabledArr = (st.agents || []).filter((id) => this._isAgentUsable(agents.get(id), devices));
-          if (enabledArr.length === 0) {
-            pausedStepNames.push(st.name || `第${i + 1}步`);
-          } else {
-            filteredSteps.push({
-              ...st,
-              agents: enabledArr,
-              mode: enabledArr.length > 1 ? "parallel" : "single",
-            });
-          }
+      const CONCURRENCY = Math.min(4, dueSeeds.length);
+      let cursor = 0;
+      const workers = Array.from({ length: CONCURRENCY }, async () => {
+        while (!this._stopped) {
+          const idx = cursor++;
+          if (idx >= dueSeeds.length) break;
+          await processSeed(dueSeeds[idx]);
         }
+      });
+      await Promise.all(workers);
 
-        if (pausedStepNames.length > 0) {
-          const pausedSummary = `步骤「${pausedStepNames.join("、")}」所有执行 Agent 已暂停，本轮跳过`;
-          const nextTicks = [
-            ...recentTicks,
-            { at: now, outcome: "skipped_paused", duration_ms: 0, summary: pausedSummary },
-          ].slice(-20);
-          this.store.upsertSchedule(
-            { id: sch.id, agent_id: sch.agent_id, next_run_at: nextFutureAt, recent_ticks: nextTicks, now },
-            { eventType: "schedule.ticked", includeActorScope: false }
-          );
-          skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "target_paused" });
-          continue;
-        }
-
-        this._inFlightChecks.add(lockKey);
-        const ac = new AbortController();
-        this._abortControllers.add(ac);
-        const startedAt = Date.now();
-        try {
-          const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
-          const env = typeof this.envResolver === "function" ? this.envResolver() : process.env;
-          const checkRes = await runHttpCheck(tpl.check, tpl.params || {}, {
-            fetchFn: fetchFn || this.fetchFn,
-            lookupFn: lookupFn ?? this.lookupFn,
-            signal: ac.signal,
-            env,
-          });
-          if (this._stopped) break;
-          const durationMs = Math.max(0, Date.now() - startedAt);
-
-          // await 返回后重读最新记录与 Agent/设备状态，防止挂起期间被删/暂停/修改步骤导致旧快照覆盖
-          const fresh = this.store.getSchedule(sch.agent_id, sch.id);
-          if (!fresh || !fresh.enabled || fresh.driver !== "hub" || !fresh.task_template?.check) {
-            skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "schedule_changed_while_checking" });
-            continue;
-          }
-          if (fresh.next_run_at && now < Number(fresh.next_run_at)) {
-            skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "already_advanced" });
-            continue;
-          }
-
-          const freshAgents = new Map(this.store.listAgents().map((a) => [a.id, a]));
-          const freshDevices = new Map(this.store.listDevices().map((d) => [d.id, d]));
-
-          if (!checkRes.ok) {
-            this._recordHubDispatchFailure(fresh, freshAgents, {
-              dueAt,
-              nextFutureAt,
-              graceMs,
-              err: new Error(checkRes.error || "前置检查失败"),
-              now,
-              failedOut: failed,
-            });
-            continue;
-          }
-
-          const freshTicks = Array.isArray(fresh.recent_ticks) ? fresh.recent_ticks : [];
-          if (!checkRes.matched) {
-            const summary = checkRes.reason === "duplicate" ? "前置检查已去重跳过" : "前置检查无新内容";
-            const nextTicks = [
-              ...freshTicks,
-              { at: now, outcome: "noop", duration_ms: durationMs, summary },
-            ].slice(-20);
-            this.store.upsertSchedule(
-              {
-                id: fresh.id,
-                agent_id: fresh.agent_id,
-                last_tick_at: now,
-                last_outcome: "noop",
-                next_run_at: nextFutureAt,
-                recent_ticks: nextTicks,
-                now,
-              },
-              { eventType: "schedule.ticked", includeActorScope: false }
-            );
-            noop.push({ agent_id: fresh.agent_id, id: fresh.id, reason: checkRes.reason, ...(checkRes.dedup_id ? { dedup_id: checkRes.dedup_id } : {}) });
-            continue;
-          }
-
-          const concurrentActive = this._findActiveHubRun(fresh.id);
-          if (concurrentActive) {
-            const nextTicks = [
-              ...freshTicks,
-              { at: now, outcome: "skipped_overlap", duration_ms: durationMs, summary: `上轮协作流程 ${concurrentActive.id} 仍在 ${concurrentActive.status}` },
-            ].slice(-20);
-            this.store.upsertSchedule(
-              { id: fresh.id, agent_id: fresh.agent_id, next_run_at: nextFutureAt, recent_ticks: nextTicks, now },
-              { eventType: "schedule.ticked", includeActorScope: false }
-            );
-            skipped.push({ agent_id: fresh.agent_id, id: fresh.id, reason: "overlap_skipped" });
-            continue;
-          }
-
-          const { execSteps: freshExecSteps, allSteps: freshAllSteps } = this._resolveHubWorkflowSteps(fresh);
-          if (freshExecSteps.length === 0) {
-            this._recordHubDispatchFailure(fresh, freshAgents, {
-              dueAt,
-              nextFutureAt,
-              graceMs,
-              err: makeHttpError("旧版定时格式已下线或缺少执行步骤，请在控制台重新编辑保存", 400, "legacy_template_rebuild_required"),
-              now,
-              failedOut: failed,
-            });
-            continue;
-          }
-          const freshFilteredSteps = [];
-          const freshPausedStepNames = [];
-          for (let i = 0; i < freshAllSteps.length; i++) {
-            const st = freshAllSteps[i];
-            const enabledArr = (st.agents || []).filter((id) => this._isAgentUsable(freshAgents.get(id), freshDevices));
-            if (enabledArr.length === 0) {
-              freshPausedStepNames.push(st.name || `第${i + 1}步`);
-            } else {
-              freshFilteredSteps.push({
-                ...st,
-                agents: enabledArr,
-                mode: enabledArr.length > 1 ? "parallel" : "single",
-              });
-            }
-          }
-          if (freshPausedStepNames.length > 0) {
-            const pausedSummary = `步骤「${freshPausedStepNames.join("、")}」所有执行 Agent 已暂停，本轮跳过`;
-            const nextTicks = [
-              ...freshTicks,
-              { at: now, outcome: "skipped_paused", duration_ms: durationMs, summary: pausedSummary },
-            ].slice(-20);
-            this.store.upsertSchedule(
-              { id: fresh.id, agent_id: fresh.agent_id, next_run_at: nextFutureAt, recent_ticks: nextTicks, now },
-              { eventType: "schedule.ticked", includeActorScope: false }
-            );
-            skipped.push({ agent_id: fresh.agent_id, id: fresh.id, reason: "target_paused" });
-            continue;
-          }
-
-          const freshTpl = fresh.task_template && typeof fresh.task_template === "object" ? fresh.task_template : {};
-          const baseInput = String(freshTpl.input_text || fresh.summary || "").trim();
-          const externalCheckBlock = formatExternalCheckBlock(checkRes.injected_text);
-          const baseTitle = String(freshTpl.title || "").trim() || `[定时调度] ${fresh.name}`;
-          const enrichedTitle = checkRes.picked_title ? `${baseTitle} · ${checkRes.picked_title}`.slice(0, 140) : baseTitle;
-          const winKey = `hub_cron:${fresh.agent_id}:${fresh.id}:${formatScheduleWindowKey(dueAt, fresh.timezone || this._defaultTimezone())}`;
-          try {
-            const runRes = this.triggerNow(fresh.agent_id, fresh.id, {
-              fromNode: "hub:cron",
-              source: "hub_cron",
-              title: enrichedTitle,
-              inputText: baseInput,
-              externalCheckBlock,
-              idempotencyKey: winKey,
-              stepsOverride: freshFilteredSteps,
-              advanceNextRunAt: nextFutureAt,
-              recordDedupId: checkRes.dedup_id || "",
-              now,
-            });
-            if (runRes.noop) {
-              noop.push({ agent_id: fresh.agent_id, id: fresh.id, reason: runRes.reason || "duplicate", ...(checkRes.dedup_id ? { dedup_id: checkRes.dedup_id } : {}) });
-            } else {
-              dispatched.push({
-                agent_id: fresh.agent_id,
-                id: fresh.id,
-                context_id: runRes.context_id,
-                task_ids: (runRes.tasks || []).map((t) => t.id),
-                ...(checkRes.dedup_id ? { dedup_id: checkRes.dedup_id } : {}),
-              });
-            }
-          } catch (err) {
-            this._recordHubDispatchFailure(fresh, freshAgents, {
-              dueAt,
-              nextFutureAt,
-              graceMs,
-              err,
-              now,
-              failedOut: failed,
-            });
-          }
-        } finally {
-          this._abortControllers.delete(ac);
-          this._inFlightChecks.delete(lockKey);
-        }
-      } catch (err) {
-        const target = sch || seed;
-        this._recordHubDispatchFailure(target, agents, {
-          dueAt: dueAt ?? Number(target.next_run_at || now),
-          nextFutureAt,
-          graceMs: this._effectiveGraceSec(target) * 1000,
-          err,
-          now,
-          failedOut: failed,
-        });
-      }
+      return { dispatched, noop, skipped, failed };
+    } finally {
+      this._tickAsyncRunning = false;
     }
-
-    return { dispatched, noop, skipped, failed };
   }
 
   // 机主确认并消除定时任务的「上次失败 / 超时未报」告警：

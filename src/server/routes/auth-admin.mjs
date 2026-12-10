@@ -1,16 +1,21 @@
 // 控制台状态、长轮询与机主设置。
 
+import crypto from "node:crypto";
 import { loadAppEnv, writeLockedAppEnvVars } from "../../core/config.mjs";
 import { resolveApprovalSettings } from "../../core/approval-links.mjs";
 import { buildHubBrief } from "../../core/hub-health.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
 import {
+  etagMatches,
   readJsonBody,
   requireOwner,
   requireOwnerOrLeader,
   sendError,
   sendJson,
 } from "./helpers.mjs";
+
+const SSE_BATCH_MS = 50;
+const SSE_PING_MS = 25_000;
 
 export async function handleAuthAdminRoutes(ctx) {
   const {
@@ -28,7 +33,106 @@ export async function handleAuthAdminRoutes(ctx) {
 
   if (method === "GET" && pathname === "/api/v1/state") {
     if (!requireOwner(res, actor)) return true;
-    return sendJson(res, 200, { ok: true, ...enrichStateSnapshot() });
+    const snap = enrichStateSnapshot();
+    const payload = { ok: true, ...snap };
+    // 基于真实响应内容摘要生成弱 ETag（排除逐毫秒递增的 now/server_time/overdue_ms/duration_ms），
+    // 既能命中 304 省流，又能即时感知仅依赖时间或内存 presence 的在线状态/定时健康变化。
+    const canonical = JSON.stringify(payload, (k, v) =>
+      k === "now" || k === "server_time" || k === "overdue_ms" || k === "duration_ms" ? undefined : v
+    );
+    const digest = crypto.createHash("sha1").update(canonical).digest("hex").slice(0, 16);
+    const etag = `W/"state-${snap.seq}-${digest}"`;
+    return sendJson(res, 200, payload, {}, { req, etag });
+  }
+
+  if (method === "GET" && pathname === "/api/v1/events") {
+    if (!requireOwner(res, actor)) return true;
+    req.socket?.setTimeout?.(0);
+    res.setTimeout?.(0);
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.flushHeaders?.();
+
+    let closed = false;
+    let batchTimer = null;
+    let pingTimer = null;
+    let batch = [];
+    let batchMaxSeq = broker.currentSeq();
+
+    const safeWrite = (chunk) => {
+      if (closed || res.destroyed || res.writableEnded) return false;
+      try {
+        res.write(chunk);
+        return true;
+      } catch {
+        cleanup();
+        return false;
+      }
+    };
+
+    const flushBatch = () => {
+      batchTimer = null;
+      if (closed || batch.length === 0) return;
+      const events = batch;
+      batch = [];
+      const payload = JSON.stringify({ seq: batchMaxSeq, events });
+      safeWrite(`event: delta\ndata: ${payload}\n\n`);
+    };
+
+    const unsubscribe = typeof broker.subscribe === "function"
+      ? broker.subscribe((ev) => {
+          if (closed || !ev) return;
+          const evSeq = Number(ev.seq || 0);
+          if (evSeq > batchMaxSeq) batchMaxSeq = evSeq;
+          batch.push({
+            type: ev.type || "",
+            taskId: ev.taskId || "",
+            contextId: ev.contextId || "",
+            agentId: ev.agentId || "",
+            deviceId: ev.deviceId || "",
+            state: ev.state || "",
+          });
+          if (!batchTimer) {
+            // 50ms 合并窗口：高并发扇出或状态连跳时聚合成单次 delta 推送，避免浏览器高频重刷
+            batchTimer = setTimeout(flushBatch, SSE_BATCH_MS);
+            if (typeof batchTimer.unref === "function") batchTimer.unref();
+          }
+        })
+      : () => {};
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (batchTimer) {
+        clearTimeout(batchTimer);
+        batchTimer = null;
+      }
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      batch = [];
+      unsubscribe();
+      req.off("close", cleanup);
+      res.off("close", cleanup);
+      res.off("error", cleanup);
+    };
+
+    req.on("close", cleanup);
+    res.on("close", cleanup);
+    res.on("error", cleanup);
+
+    pingTimer = setInterval(() => {
+      safeWrite(": ping\n\n");
+    }, SSE_PING_MS);
+    if (typeof pingTimer.unref === "function") pingTimer.unref();
+
+    safeWrite(`event: ready\ndata: ${JSON.stringify({ seq: batchMaxSeq })}\n\n`);
+    return true;
   }
 
   if (method === "GET" && pathname === "/api/v1/poll") {

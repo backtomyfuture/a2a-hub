@@ -182,9 +182,16 @@ export class TaskService {
     return { attachments: normalized, fileIds: [...fileIds] };
   }
 
+  _stmt(sql) {
+    return typeof this.store.stmt === "function" ? this.store.stmt(sql) : this.store.db.prepare(sql);
+  }
+
   _isCrossContextFile(fileId, targetContextId, allowFileIds = null) {
     if (!fileId || !targetContextId) return false;
     if (allowFileIds instanceof Set && allowFileIds.has(fileId)) return false;
+    if (typeof this.store.listFileLinkedContexts === "function") {
+      return this.store.listFileLinkedContexts(fileId).some((cid) => cid && cid !== targetContextId);
+    }
     if (typeof this.store.listFileLinkedTasks !== "function") return false;
     const linked = this.store.listFileLinkedTasks(fileId);
     return linked.some((lt) => lt.context_id && lt.context_id !== targetContextId);
@@ -219,7 +226,7 @@ export class TaskService {
     const initialState = requirePreflight ? "auth-required" : "submitted";
     const seq = this.store.nextSeq();
 
-    this.store.db.prepare(`
+    this._stmt(`
       INSERT INTO tasks (
         id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title, input_text,
         params_json, attachments_json, model, thinking_level, workspace, state, priority, source, schedule_id,
@@ -322,7 +329,7 @@ export class TaskService {
   // 构建同 Thread（context_id）的跨任务前序摘要，便于新接入的 Worker 或续接任务拿到完整前情。
   buildContextHistory(contextId, excludeTaskId = null, limit = 10) {
     // 按创建时间与 rowid 倒序取最近 50 条再反转为严格创建正序，避免长线程超 50 条冻结与同毫秒扇出顺序翻转
-    const rows = this.store.db.prepare(
+    const rows = this._stmt(
       "SELECT * FROM tasks WHERE context_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 50"
     ).all(String(contextId));
     const tasks = rows.reverse().map(serializeTask);
@@ -714,7 +721,7 @@ export class TaskService {
     `;
     // 空队列先只读检查，避免每次空认领都开启一次 SQLite BEGIN IMMEDIATE 写事务
     if (!this.store._inTx) {
-      const probe = this.store.db.prepare(
+      const probe = this._stmt(
         `SELECT t.id FROM tasks t
          JOIN agents a ON a.id = t.to_agent_id
          LEFT JOIN devices d ON d.id = a.device_id
@@ -730,7 +737,7 @@ export class TaskService {
     }
 
     return this.store.transaction(() => {
-      const candidate = this.store.db.prepare(selectSql).get(...ids);
+      const candidate = this._stmt(selectSql).get(...ids);
       if (!candidate) return null;
       return this._claimRow(candidate, { claimant: claimant || candidate.to_agent_id, leaseSec });
     });
@@ -740,7 +747,7 @@ export class TaskService {
   // 从已验签令牌派生后注入，严禁将客户端自报字段直接透传至服务层跳过归属校验。
   claimTaskById(taskId, { claimant, allowedAgentIds = null, leaseSec } = {}) {
     return this.store.transaction(() => {
-      const row = this.store.db.prepare("SELECT * FROM tasks WHERE id = ?").get(String(taskId));
+      const row = this._stmt("SELECT * FROM tasks WHERE id = ?").get(String(taskId));
       if (!row) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (Array.isArray(allowedAgentIds) && !allowedAgentIds.includes(row.to_agent_id)) {
         throw makeHttpError("无权认领其他 Agent 的任务", 403, "forbidden");
@@ -767,7 +774,7 @@ export class TaskService {
     // 每次认领签发唯一轮次令牌（Fencing Token），防止租约回收重领后遭旧会话迟到心跳/回执覆盖。
     const claimToken = randomId("clm");
 
-    const upd = this.store.db.prepare(`
+    const upd = this._stmt(`
       UPDATE tasks
       SET state = 'working', claimed_by = ?, claimed_at = ?, lease_until = ?, claim_token = ?, updated_at = ?, changed_seq = ?
       WHERE id = ? AND state = 'submitted'
@@ -777,8 +784,7 @@ export class TaskService {
     }
 
     const ag = this.store.getAgent(row.to_agent_id);
-    this.store.db.prepare("UPDATE agents SET last_seen_at = ? WHERE id = ?")
-      .run(now, row.to_agent_id);
+    this.store.touchAgentSeen(row.to_agent_id, now, 0);
 
     this.store.appendMessage({
       task_id: row.id,
@@ -810,7 +816,7 @@ export class TaskService {
   // 若任务已发生过回收或重试（retry_count > 0），对远端执行通道（HTTP/MCP）强制要求回传匹配的最新 claim_token，防止同 Agent 僵尸会话竞态覆盖。
   _assertClaimOwnership(task, { actorId, claimToken, requireTokenOnRetry = false } = {}) {
     if (task.state !== "working") return;
-    const storedToken = this.store.db.prepare("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token ?? null;
+    const storedToken = this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token ?? null;
     if (storedToken && task.claimed_by) {
       const callerId = actorId ? String(actorId) : String(task.to_agent_id || "");
       if (callerId !== String(task.claimed_by)) {
@@ -848,12 +854,17 @@ export class TaskService {
       const leaseUntil = now + safeLease * 1000;
       const mergedProgress = { ...(task.progress || {}), ...(progress && typeof progress === "object" ? progress : {}), updated_at: now };
 
-      this.store.db.prepare(`
+      this._stmt(`
         UPDATE tasks SET lease_until = ?, progress_json = ?, updated_at = ? WHERE id = ?
       `).run(leaseUntil, JSON.stringify(mergedProgress), now, task.id);
 
       this.store.touchAgentSeen(actorId || task.to_agent_id, now);
-      return this.store.getTask(task.id);
+      return {
+        ...task,
+        lease_until: leaseUntil,
+        progress: mergedProgress,
+        updated_at: now,
+      };
     });
   }
 
@@ -2378,7 +2389,7 @@ export class TaskService {
       : "";
     const havingArgs = decodedCursor ? [decodedCursor.u, decodedCursor.u, decodedCursor.c] : [];
     const ctxLimit = titleNeedle ? Math.min(Math.max(safeLimit * 4, 200), 600) : safeLimit + 1;
-    const ctxRows = this.store.db.prepare(`
+    const ctxRows = this._stmt(`
       SELECT context_id, MAX(updated_at) AS max_u
       FROM tasks
       ${ctxWhere}
@@ -2392,7 +2403,8 @@ export class TaskService {
       return { threads: [], next_cursor: null };
     }
 
-    const candidateCtxIds = ctxRows.map((r) => String(r.context_id));
+    const hasMoreByCtx = !titleNeedle && ctxRows.length > safeLimit;
+    const candidateCtxIds = (titleNeedle ? ctxRows : ctxRows.slice(0, safeLimit)).map((r) => String(r.context_id));
     const ctxPlaceholders = candidateCtxIds.map(() => "?").join(",");
     const taskClauses = [`context_id IN (${ctxPlaceholders})`];
     const taskArgs = [...candidateCtxIds];
@@ -2630,7 +2642,7 @@ export class TaskService {
     }
 
     const pageItems = list.slice(0, safeLimit);
-    const hasMore = list.length > safeLimit;
+    const hasMore = titleNeedle ? list.length > safeLimit : (hasMoreByCtx || list.length > safeLimit);
     const last = pageItems[pageItems.length - 1] || null;
     const next_cursor = hasMore && last
       ? encodeThreadCursor({ u: last.updated_at, c: last.context_id })
@@ -2641,6 +2653,17 @@ export class TaskService {
 
   listThreads(opts = {}) {
     return this.listThreadsPage(opts).threads;
+  }
+
+  _buildFtsSearchExpr(q) {
+    // 仅对纯 ASCII 词/前缀使用 unicode61 FTS5 快速路径；CJK 子串与特殊符号直接走 SQL LIKE 保全精度。
+    if (!/^[\x20-\x7E]+$/.test(q)) return null;
+    const parts = q.split(/\s+/).filter(Boolean);
+    if (!parts.length) return null;
+    if (!parts.every((p) => /^[A-Za-z0-9_.\-:]+$/.test(p) && /[A-Za-z0-9]{2,}/.test(p))) {
+      return null;
+    }
+    return parts.map((p) => `"${p.replace(/"/g, '""')}"*`).join(" ");
   }
 
   // 全库协作线程检索：只读且不推进水位；按线程标题 > 任务标题 > 指令/回执/消息正文排序。
@@ -2657,48 +2680,118 @@ export class TaskService {
     const safeLimit = Math.min(Math.max(Number(limit || 20), 1), 50);
 
     const taskVisClause = visibleTo ? "AND (to_agent_id = ? OR from_node = ?)" : "";
+    const joinedTaskVisClause = visibleTo ? "AND (t.to_agent_id = ? OR t.from_node = ?)" : "";
     const visArgs = visibleTo ? [String(visibleTo), String(visibleTo)] : [];
-    const matchedTaskCtxRows = this.store.db.prepare(`
-      SELECT context_id, MAX(updated_at) AS max_u
-      FROM tasks
-      WHERE (
-        title LIKE ? ESCAPE '\\'
-        OR input_text LIKE ? ESCAPE '\\'
-        OR receipt_json LIKE ? ESCAPE '\\'
-        OR error_message LIKE ? ESCAPE '\\'
-        OR context_id LIKE ? ESCAPE '\\'
-      )
-      ${taskVisClause}
-      GROUP BY context_id
-      ORDER BY max_u DESC
-      LIMIT 150
-    `).all(likePat, likePat, likePat, likePat, likePat, ...visArgs);
 
-    const msgVisClause = visibleTo
-      ? "AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = messages.task_id AND (t.to_agent_id = ? OR t.from_node = ?))"
-      : "";
-    const matchedMsgCtxRows = this.store.db.prepare(`
-      SELECT context_id, MAX(created_at) AS max_u
-      FROM messages
-      WHERE body LIKE ? ESCAPE '\\'
-      ${msgVisClause}
-      GROUP BY context_id
-      ORDER BY max_u DESC
-      LIMIT 150
-    `).all(likePat, ...visArgs);
+    const runLikeSearch = () => {
+      const matchedTaskCtxRows = this._stmt(`
+        SELECT context_id, MAX(updated_at) AS max_u
+        FROM tasks
+        WHERE (
+          title LIKE ? ESCAPE '\\'
+          OR input_text LIKE ? ESCAPE '\\'
+          OR receipt_json LIKE ? ESCAPE '\\'
+          OR error_message LIKE ? ESCAPE '\\'
+          OR context_id LIKE ? ESCAPE '\\'
+        )
+        ${taskVisClause}
+        GROUP BY context_id
+        ORDER BY max_u DESC
+        LIMIT 150
+      `).all(likePat, likePat, likePat, likePat, likePat, ...visArgs);
 
-    const ctxList = [
-      ...new Set([
-        ...matchedTaskCtxRows.map((r) => String(r.context_id)),
-        ...matchedMsgCtxRows.map((r) => String(r.context_id)),
-      ]),
-    ].slice(0, 200);
+      const msgVisClause = visibleTo
+        ? "AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = messages.task_id AND (t.to_agent_id = ? OR t.from_node = ?))"
+        : "";
+      const matchedMsgCtxRows = this._stmt(`
+        SELECT context_id, MAX(created_at) AS max_u
+        FROM messages
+        WHERE body LIKE ? ESCAPE '\\'
+        ${msgVisClause}
+        GROUP BY context_id
+        ORDER BY max_u DESC
+        LIMIT 150
+      `).all(likePat, ...visArgs);
+
+      return [
+        ...new Set([
+          ...matchedTaskCtxRows.map((r) => String(r.context_id)),
+          ...matchedMsgCtxRows.map((r) => String(r.context_id)),
+        ]),
+      ].slice(0, 200);
+    };
+
+    let ctxList = [];
+    const ftsExpr = this._buildFtsSearchExpr(q);
+    if (ftsExpr) {
+      const ftsTaskRows = this._stmt(`
+        SELECT t.context_id, MAX(t.updated_at) AS max_u
+        FROM tasks_fts f
+        JOIN tasks t ON t.id = f.task_id
+        WHERE tasks_fts MATCH ?
+        ${joinedTaskVisClause}
+        GROUP BY t.context_id
+        ORDER BY max_u DESC
+        LIMIT 150
+      `).all(ftsExpr, ...visArgs);
+
+      const ftsMsgRows = visibleTo
+        ? this._stmt(`
+            SELECT m.context_id, MAX(m.created_at) AS max_u
+            FROM messages_fts f
+            JOIN messages m ON m.id = f.rowid
+            JOIN tasks t ON t.id = m.task_id
+            WHERE messages_fts MATCH ?
+              AND (t.to_agent_id = ? OR t.from_node = ?)
+            GROUP BY m.context_id
+            ORDER BY max_u DESC
+            LIMIT 150
+          `).all(ftsExpr, ...visArgs)
+        : this._stmt(`
+            SELECT m.context_id, MAX(m.created_at) AS max_u
+            FROM messages_fts f
+            JOIN messages m ON m.id = f.rowid
+            WHERE messages_fts MATCH ?
+            GROUP BY m.context_id
+            ORDER BY max_u DESC
+            LIMIT 150
+          `).all(ftsExpr);
+
+      // context_id 在 FTS5 中为 UNINDEXED，额外按索引扫描补充按 context_id 检索的场景。
+      const ctxIdRows = !q.includes(" ")
+        ? this._stmt(`
+            SELECT context_id, MAX(updated_at) AS max_u
+            FROM tasks
+            WHERE context_id LIKE ? ESCAPE '\\'
+            ${taskVisClause}
+            GROUP BY context_id
+            ORDER BY max_u DESC
+            LIMIT 50
+          `).all(likePat, ...visArgs)
+        : [];
+
+      ctxList = [
+        ...new Set([
+          ...ftsTaskRows.map((r) => String(r.context_id)),
+          ...ftsMsgRows.map((r) => String(r.context_id)),
+          ...ctxIdRows.map((r) => String(r.context_id)),
+        ]),
+      ].slice(0, 200);
+
+      // 词中子串（如 AAAUNIQUE_MIDDLE_TOKENBBB）unicode61 FTS5 无法按词前缀命中：无命中时兜底 SQL LIKE 确保 100% 召回。
+      if (ctxList.length === 0) {
+        ctxList = runLikeSearch();
+      }
+    } else {
+      ctxList = runLikeSearch();
+    }
+
     if (!ctxList.length) return [];
 
-    // 批量查命中消息正文，消除循环内逐任务 listMessages 的 N+1 查询。
+    // 批量查命中消息正文与候选线程任务，消除循环内逐线程 listTasks / listMessages 的 N+1 查询。
     const ctxPlaceholders = ctxList.map(() => "?").join(",");
     const matchedMsgsByTask = new Map();
-    const hitMsgRows = this.store.db.prepare(`
+    const hitMsgRows = this._stmt(`
       SELECT task_id, body
       FROM messages
       WHERE context_id IN (${ctxPlaceholders}) AND body LIKE ? ESCAPE '\\'
@@ -2711,9 +2804,25 @@ export class TaskService {
       }
     }
 
+    const allTaskRows = this._stmt(`
+      SELECT * FROM tasks
+      WHERE context_id IN (${ctxPlaceholders})
+      ORDER BY created_at ASC, rowid ASC
+    `).all(...ctxList);
+    const tasksByCtx = new Map();
+    for (const row of allTaskRows) {
+      const t = serializeTask(row);
+      let arr = tasksByCtx.get(t.context_id);
+      if (!arr) {
+        arr = [];
+        tasksByCtx.set(t.context_id, arr);
+      }
+      if (arr.length < 1000) arr.push(t);
+    }
+
     const results = [];
     for (const ctxId of ctxList) {
-      const allTasks = this.store.listTasks({ context_id: ctxId, order: "asc", limit: 1000 });
+      const allTasks = tasksByCtx.get(ctxId) || [];
       if (!allTasks.length) continue;
       const readableTasks = visibleTo
         ? allTasks.filter((t) => t.to_agent_id === visibleTo || t.from_node === visibleTo)
@@ -2807,19 +2916,36 @@ export class TaskService {
   getThread(contextId) {
     // 按 created_at DESC, rowid DESC 取最新 1000 条再反转为严格时间升序：
     // 常规线程（<=1000 条）与全量升序完全一致，超长滚动线程绝不漏掉最新任务与最新协作链。
-    const latestRows = this.store.db.prepare(
+    const latestRows = this._stmt(
       "SELECT * FROM tasks WHERE context_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1000"
     ).all(String(contextId));
     if (!latestRows.length) return null;
     const tasks = latestRows.reverse().map(serializeTask);
+
+    // 单次批量拉取整条线程消息并按 task_id 分组，消除 100+ 任务线程下的 N+1 listMessages 查询。
+    const msgsByTask = new Map();
+    const allMsgs = typeof this.store.listMessagesByContext === "function"
+      ? this.store.listMessagesByContext(contextId)
+      : this._stmt("SELECT * FROM messages WHERE context_id = ? ORDER BY id ASC")
+          .all(String(contextId))
+          .map((r) => serializeMessage(r));
+    for (const m of allMsgs) {
+      let arr = msgsByTask.get(m.task_id);
+      if (!arr) {
+        arr = [];
+        msgsByTask.set(m.task_id, arr);
+      }
+      arr.push(m);
+    }
+
     const enriched = tasks.map((t) => ({
       ...t,
       receipt_quality: evaluateReceiptQuality(t),
       deliverables: collectTaskDeliverables(t),
-      messages: this.store.listMessages(t.id),
+      messages: msgsByTask.get(t.id) || [],
     }));
     const firstRow = tasks.length >= 1000
-      ? this.store.db.prepare(
+      ? this._stmt(
           "SELECT title, input_text, from_node FROM tasks WHERE context_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 1"
         ).get(String(contextId))
       : null;
@@ -2828,9 +2954,18 @@ export class TaskService {
     const workflowRuns = typeof this.store.listWorkflowRunsByContext === "function"
       ? this.store.listWorkflowRunsByContext(contextId)
       : [];
-    const workflowRun = typeof this.store.getLatestWorkflowRunByContext === "function"
-      ? this.store.getLatestWorkflowRunByContext(contextId)
-      : (workflowRuns.length ? workflowRuns[workflowRuns.length - 1] : null);
+    // 直接从已查回的 workflowRuns 派生最新活跃/最近一条流程，省去冗余的第二次 getLatestWorkflowRunByContext 查询。
+    const activeWfStatuses = new Set(["running", "waiting_confirm", "paused_error"]);
+    const workflowRun = workflowRuns.length
+      ? [...workflowRuns].sort((a, b) => {
+          const aAct = activeWfStatuses.has(a.status) ? 0 : 1;
+          const bAct = activeWfStatuses.has(b.status) ? 0 : 1;
+          if (aAct !== bAct) return aAct - bAct;
+          const uDiff = Number(b.updated_at || 0) - Number(a.updated_at || 0);
+          if (uDiff !== 0) return uDiff;
+          return Number(b.created_at || 0) - Number(a.created_at || 0);
+        })[0]
+      : null;
     // 若线程超过 1000 条，额外按服务端协作标识补齐全部协作任务（避免更早活跃链根任务落出 1000 条窗口）
     let coordInputTasks = enriched;
     if (tasks.length >= 1000) {

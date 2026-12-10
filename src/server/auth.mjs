@@ -23,9 +23,21 @@ import { hashToken } from "../store/db.mjs";
 export const SESSION_COOKIE_NAME = "ah_session";
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 
+const SESSION_KEY_CACHE_MAX = 8;
+const _sessionSigningKeyCache = new Map();
+
 function sessionSigningKey(ownerToken, serverSecret = "") {
+  const cacheKey = `${ownerToken || ""}\0${serverSecret || ""}`;
+  const cached = _sessionSigningKeyCache.get(cacheKey);
+  if (cached) return cached;
   const material = `sess:${ownerToken || ""}:${serverSecret || ""}`;
-  return crypto.createHash("sha256").update(material, "utf8").digest();
+  const key = crypto.createHash("sha256").update(material, "utf8").digest();
+  if (_sessionSigningKeyCache.size >= SESSION_KEY_CACHE_MAX) {
+    const oldest = _sessionSigningKeyCache.keys().next().value;
+    if (oldest !== undefined) _sessionSigningKeyCache.delete(oldest);
+  }
+  _sessionSigningKeyCache.set(cacheKey, key);
+  return key;
 }
 
 export function createSessionCookieValue(ownerToken, serverSecret = "", now = Date.now()) {

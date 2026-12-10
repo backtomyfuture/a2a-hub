@@ -2,6 +2,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   KNOWN_CLIS,
@@ -16,6 +17,7 @@ import {
   isT3TrustedFoldersPresent,
   isT3Worker,
   loadWorkersJson,
+  loadWorkersJsonCached,
   mergeDiscoveredWorkers,
   probeCliModelCatalog,
   resolveSpecBinary,
@@ -98,6 +100,50 @@ async function probeLocalWorkersCapabilities({ store, devId, workers, targetWork
     })
   );
   return entries.filter(Boolean);
+}
+
+const WORKER_PRESETS_TTL_MS = 60_000;
+let _workerPresetsCache = { key: "", expiresAt: 0, presets: null };
+
+function computeWorkerPresets() {
+  return KNOWN_CLIS.map((spec) => {
+    const binPath = resolveSpecBinary(spec) || "";
+    const detected = detectDefaultModel(spec.key);
+    const configured = detectConfiguredModels(spec.key);
+    const binExpr = binPath || spec.bin;
+    const models = [
+      ...new Set(
+        [detected, ...configured, ...(spec.defaultModels || [])]
+          .map((x) => String(x || "").trim())
+          .filter(Boolean)
+      ),
+    ];
+    return {
+      key: spec.key,
+      name: spec.name,
+      platform: spec.platform,
+      summary: spec.summary,
+      tools: spec.tools,
+      models,
+      default_model: "",
+      detected_model: detected,
+      default_thinking: "",
+      detected_thinking: detectDefaultThinking(spec.key),
+      thinking_levels: Array.isArray(spec.thinking?.levels) ? [...spec.thinking.levels] : [],
+      has_model_probe: Boolean(spec.modelsCommand?.length),
+      model_flag: spec.modelFlag,
+      cwd: spec.defaultCwd || "",
+      // 预设保留可移植的 ~/... 字面量（不在此按 Hub 宿主机家目录展开），避免远端电脑添加预设时被写死成 Hub 路径；
+      // 执行端在 discoverLocalWorkers 或 renderWorkerCommand 渲染时再按目标本机环境展开。
+      command: expandCliCommandTemplate(spec.command, { bin: binExpr, specKey: spec.key, expandHome: false }),
+      resume_command: spec.resumeCommand
+        ? expandCliCommandTemplate(spec.resumeCommand, { bin: binExpr, specKey: spec.key, expandHome: false })
+        : "",
+      timeout_sec: spec.timeoutSec,
+      approval_policy: spec.approvalPolicy,
+      installed: Boolean(binPath),
+    };
+  }).sort((a, b) => Number(b.installed) - Number(a.installed));
 }
 
 export async function handleDeviceRoutes(ctx) {
@@ -206,44 +252,16 @@ export async function handleDeviceRoutes(ctx) {
 
   if (method === "GET" && pathname === "/api/v1/worker-presets") {
     if (!requireOwner(res, actor)) return true;
-    const presets = KNOWN_CLIS.map((spec) => {
-      const binPath = resolveSpecBinary(spec) || "";
-      const detected = detectDefaultModel(spec.key);
-      const configured = detectConfiguredModels(spec.key);
-      const binExpr = binPath || spec.bin;
-      const models = [
-        ...new Set(
-          [detected, ...configured, ...(spec.defaultModels || [])]
-            .map((x) => String(x || "").trim())
-            .filter(Boolean)
-        ),
-      ];
-      return {
-        key: spec.key,
-        name: spec.name,
-        platform: spec.platform,
-        summary: spec.summary,
-        tools: spec.tools,
-        models,
-        default_model: "",
-        detected_model: detected,
-        default_thinking: "",
-        detected_thinking: detectDefaultThinking(spec.key),
-        thinking_levels: Array.isArray(spec.thinking?.levels) ? [...spec.thinking.levels] : [],
-        has_model_probe: Boolean(spec.modelsCommand?.length),
-        model_flag: spec.modelFlag,
-        cwd: spec.defaultCwd || "",
-        // 预设保留可移植的 ~/... 字面量（不在此按 Hub 宿主机家目录展开），避免远端电脑添加预设时被写死成 Hub 路径；
-        // 执行端在 discoverLocalWorkers 或 renderWorkerCommand 渲染时再按目标本机环境展开。
-        command: expandCliCommandTemplate(spec.command, { bin: binExpr, specKey: spec.key, expandHome: false }),
-        resume_command: spec.resumeCommand
-          ? expandCliCommandTemplate(spec.resumeCommand, { bin: binExpr, specKey: spec.key, expandHome: false })
-          : "",
-        timeout_sec: spec.timeoutSec,
-        approval_policy: spec.approvalPolicy,
-        installed: Boolean(binPath),
-      };
-    }).sort((a, b) => Number(b.installed) - Number(a.installed));
+    const forceRefresh = url.searchParams.get("refresh") === "1";
+    const cacheKey = `${process.env.PATH || ""}\0${process.env.HOME || os.homedir()}`;
+    const now = Date.now();
+    let presets;
+    if (!forceRefresh && _workerPresetsCache.presets && _workerPresetsCache.key === cacheKey && now < _workerPresetsCache.expiresAt) {
+      presets = _workerPresetsCache.presets;
+    } else {
+      presets = computeWorkerPresets();
+      _workerPresetsCache = { key: cacheKey, expiresAt: now + WORKER_PRESETS_TTL_MS, presets };
+    }
     return sendJson(res, 200, { ok: true, presets });
   }
 
@@ -576,11 +594,14 @@ export async function handleDeviceRoutes(ctx) {
           .filter((w) => w && typeof w === "object" && String(w.key || "").trim())
           .map((w) => [String(w.key).trim(), w])
       );
-      workers = loadWorkersJson(configDir).map((diskW) => {
+      const diskWorkers = loadWorkersJsonCached(configDir);
+      const hasAnyT3 = diskWorkers.some((w) => isT3Worker(w));
+      const t3TrustedPresent = hasAnyT3 ? isT3TrustedFoldersPresent({ env: routeEnv }) : false;
+      workers = diskWorkers.map((diskW) => {
         const inc = incomingByKey.get(String(diskW?.key || "").trim());
         const incomingErr = inc?.metadata?.command_error;
         const errOpt = incomingErr !== undefined ? { commandError: incomingErr } : {};
-        const t3HasTrusted = isT3Worker(diskW) && isT3TrustedFoldersPresent({ env: routeEnv });
+        const t3HasTrusted = isT3Worker(diskW) && t3TrustedPresent;
         const diskWsDisabled =
           diskW &&
           Object.prototype.hasOwnProperty.call(diskW, "workspace_root") &&

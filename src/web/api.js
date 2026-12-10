@@ -31,6 +31,28 @@ export const api = {
   logout: () => apiFetch("/api/v1/auth/logout", { method: "POST", body: {} }),
   state: () => apiFetch("/api/v1/state"),
   poll: (since, timeout = 30) => apiFetch(`/api/v1/poll?since=${since}&timeout=${timeout}`),
+  connectEvents: ({ onReady, onDelta, onError } = {}) => {
+    if (typeof EventSource !== "function") return null;
+    const es = new EventSource("/api/v1/events", { withCredentials: true });
+    es.addEventListener("ready", (ev) => {
+      try {
+        onReady?.(JSON.parse(ev.data || "{}"));
+      } catch {}
+    });
+    es.addEventListener("delta", (ev) => {
+      try {
+        onDelta?.(JSON.parse(ev.data || "{}"));
+      } catch {}
+    });
+    es.onerror = (err) => {
+      onError?.(err, es);
+    };
+    return {
+      close: () => {
+        try { es.close(); } catch {}
+      },
+    };
+  },
   templates: () => apiFetch("/api/v1/templates"),
 
   createDevice: (payload) => apiFetch("/api/v1/devices", { method: "POST", body: payload }),

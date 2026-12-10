@@ -39,6 +39,9 @@ export function sqlInt(v, fallback = 0) {
 
 export function parseJson(raw, fallback) {
   if (raw === undefined || raw === null || raw === "") return fallback;
+  // 高频空容器快速路径，跳过 JSON.parse 调用但仍返回独立新引用防止调用方原地修改污染。
+  if (raw === "[]" && Array.isArray(fallback)) return [];
+  if (raw === "{}" && fallback && typeof fallback === "object" && !Array.isArray(fallback)) return {};
   try {
     return JSON.parse(raw);
   } catch {

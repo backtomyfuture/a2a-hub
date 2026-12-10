@@ -1,11 +1,12 @@
 // 控制台状态快照与 Agent 公开列表视图（供 HTTP 与 MCP 共用）。
 
-import { DAEMON_VERSION, findCliSpec, loadWorkersJson } from "../core/config.mjs";
+import { DAEMON_VERSION, findCliSpec, loadWorkersJsonCached } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { suggestAgentsForPlaybook } from "../core/playbooks.mjs";
 import { readonlyFieldsFor } from "../core/device-sync-fields.mjs";
 import { getAgentQueueDepthMap } from "../core/hub-health.mjs";
 import { serializeOAuthGrantSummary } from "../store/db.mjs";
+import { parseJson, serializeMessage } from "../store/serialize.mjs";
 
 function resolveAgentModelMeta(agent) {
   const detectedThinking = String(agent?.metadata?.detected_thinking || "").trim();
@@ -45,19 +46,33 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     ? store.listActiveTaskIdsByAgent()
     : new Map();
   const devMap = new Map(devicesRaw.map((d) => [d.id, d]));
+  const agentsByDevice = new Map();
+  for (const a of agentsRaw) {
+    if (!a.device_id) continue;
+    let list = agentsByDevice.get(a.device_id);
+    if (!list) {
+      list = [];
+      agentsByDevice.set(a.device_id, list);
+    }
+    list.push(a);
+  }
   const localWorkerMap = new Map(
-    (loadWorkersJson(configDir) || []).filter((w) => w && w.key).map((w) => [String(w.key), w])
+    (loadWorkersJsonCached(configDir) || []).filter((w) => w && w.key).map((w) => [String(w.key), w])
   );
 
   const devices = devicesRaw.map((d) => {
-    const devAgents = agentsRaw.filter((a) => a.device_id === d.id);
+    const devAgents = agentsByDevice.get(d.id) || [];
+    let activeCount = 0;
+    for (const a of devAgents) {
+      if (activeTaskByAgent.has(a.id)) activeCount += 1;
+    }
     return {
       ...d,
       is_local: Boolean(hubDeviceId && d.id === hubDeviceId),
       online: broker.isDeviceOnline(d, now),
       connected: broker.isDeviceConnected(d.id),
       worker_count: devAgents.length,
-      active_count: devAgents.filter((a) => activeTaskByAgent.has(a.id)).length,
+      active_count: activeCount,
     };
   });
 
@@ -118,15 +133,37 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
 
   const tasks = store.listTasks({ limit: 300, summaryOnly: true });
   const threads = taskService.listThreads({ limit: 200, includeTasks: false });
-  const pendingActions = tasks.filter((t) => t.state === "auth-required" || t.state === "input-required").map((t) => {
-    const full = store.getTask(t.id);
-    return {
+  const pendingActionTasks = tasks.filter((t) => t.state === "auth-required" || t.state === "input-required");
+  let pendingActions = [];
+  if (pendingActionTasks.length > 0) {
+    const actionIds = pendingActionTasks.map((t) => t.id);
+    const ph = actionIds.map(() => "?").join(",");
+    const attByTaskId = new Map();
+    const attRows = store.db.prepare(`SELECT id, attachments_json FROM tasks WHERE id IN (${ph})`).all(...actionIds);
+    for (const r of attRows) {
+      const parsed = parseJson(r.attachments_json, []);
+      attByTaskId.set(r.id, Array.isArray(parsed) ? parsed : []);
+    }
+    const msgsByTaskId = new Map();
+    const msgRows = store.db.prepare(`SELECT * FROM messages WHERE task_id IN (${ph}) ORDER BY id ASC`).all(...actionIds);
+    for (const r of msgRows) {
+      const m = serializeMessage(r);
+      let arr = msgsByTaskId.get(m.task_id);
+      if (!arr) {
+        arr = [];
+        msgsByTaskId.set(m.task_id, arr);
+      }
+      arr.push(m);
+    }
+    pendingActions = pendingActionTasks.map((t) => ({
       ...t,
-      attachments: full?.attachments || [],
-      messages: store.listMessages(t.id),
-    };
-  });
-  const scheduleList = schedules ? schedules.listWithStatus(null, now) : [];
+      attachments: attByTaskId.get(t.id) || [],
+      messages: msgsByTaskId.get(t.id) || [],
+    }));
+  }
+  const scheduleList = schedules
+    ? schedules.listWithStatus(null, now, { devices: devicesRaw, agents: agentsRaw })
+    : [];
   const playbooks =
     typeof store.listPlaybooks === "function"
       ? store.listPlaybooks().map((p) => ({

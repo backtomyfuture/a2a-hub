@@ -448,7 +448,7 @@ test("HubStore: v2 -> v3 无损迁移（回填 files.task_id -> file_links，删
 
     const migrated = new HubStore(v2Path);
     assert.equal(migrated.getMeta("schema_version"), String(CURRENT_SCHEMA_VERSION));
-    assert.equal(CURRENT_SCHEMA_VERSION, 5);
+    assert.equal(CURRENT_SCHEMA_VERSION, 6);
 
     // 5 个内部死列与 idx_files_task 均已删除
     const cols = (table) => migrated.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);

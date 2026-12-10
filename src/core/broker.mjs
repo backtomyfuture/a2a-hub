@@ -5,14 +5,62 @@
 export const MAX_LONGPOLL_SEC = 40;
 const WORKSPACE_APPLY_TTL_MS = 10 * 60 * 1000;
 
+const DEVICE_WAKE_EVENT_TYPES = new Set([
+  "task.created",
+  "task.resumed",
+  "task.requeued",
+  "task.canceled",
+  "device.updated",
+  "device.refresh_requested",
+  "agent.updated",
+  "agent.created",
+]);
+
+const DEVICE_SUPPRESS_EVENT_TYPES = new Set([
+  "task.working",
+  "task.completed",
+  "task.failed",
+  "task.input_required",
+  "task.auth_required",
+  "task.updated",
+  "task.rejected",
+  "task.resolved",
+  "task.deleted",
+  "thread.deleted",
+  "device.synced",
+  "device.deleted",
+  "agent.deleted",
+]);
+
+function isDeviceWakeEvent(event) {
+  const t = String(event?.type || "");
+  if (!t) return true;
+  if (DEVICE_WAKE_EVENT_TYPES.has(t)) return true;
+  if (DEVICE_SUPPRESS_EVENT_TYPES.has(t)) return false;
+  return true;
+}
+
 export class LongPollBroker {
   constructor(store) {
     this.store = store;
     this._lastSeq = 0;
+    this._initSeq = 0;
+    try {
+      if (this.store) {
+        const s = Number(this.store.currentSeq() || 0);
+        this._initSeq = s;
+        this._lastSeq = s;
+      }
+    } catch {}
     this._waiters = new Set();
+    this._subscribers = new Set();
     // scopeKey -> count（当前正挂在 /poll 上的连接数）
     this._liveDevices = new Map();
     this._liveAgents = new Map();
+    // 作用域最新相关 seq，避免无关事件导致设备/Agent 长轮询立即假唤醒
+    this._deviceSeq = new Map();
+    this._agentDeviceWakeSeq = new Map();
+    this._agentSeq = new Map();
     // deviceId -> { requested_at, worker_key }（跨机一键刷新能力信号，复用长轮询零新连接）
     this._pendingDeviceRefresh = new Map();
     // `${deviceId}\u0000${workerKey}` -> 待设备落盘的工作区根目录修改（{ mode, path }；内存级、短 TTL，Hub 重启即丢弃，控制台会显示未确认）
@@ -22,9 +70,9 @@ export class LongPollBroker {
   currentSeq() {
     try {
       if (!this.store) return this._lastSeq;
-      const seq = this.store.currentSeq();
-      this._lastSeq = seq;
-      return seq;
+      const seq = Number(this.store.currentSeq() || 0);
+      if (seq > this._lastSeq) this._lastSeq = seq;
+      return this._lastSeq;
     } catch {
       // 服务优雅关闭阶段 store 可能先于 socket close 回调关闭，此时回退最近已知 seq 避免未捕获异常
       return this._lastSeq;
@@ -75,12 +123,22 @@ export class LongPollBroker {
     return now - Number(agent.last_seen_at) <= windowMs;
   }
 
+  subscribe(listener) {
+    if (typeof listener !== "function") return () => {};
+    this._subscribers.add(listener);
+    return () => {
+      this._subscribers.delete(listener);
+    };
+  }
+
   _matchesEvent(waiter, event) {
     if (!event) return false;
     const evSeq = Number(event.seq || 0);
     if (evSeq <= waiter.sinceSeq) return false;
     if (waiter.scope === "all" || waiter.scope === "web") return true;
     if (waiter.scope === "device") {
+      // 过滤掉 DeviceDaemon 自身状态回响（working/completed/failed 等），只在新单/恢复/取消/配置变更时唤醒
+      if (!isDeviceWakeEvent(event)) return false;
       if (event.deviceId && event.deviceId === waiter.deviceId) return true;
       if (event.agentId && waiter.agentIds?.has(event.agentId)) return true;
       return false;
@@ -95,9 +153,40 @@ export class LongPollBroker {
 
   publish(event) {
     if (!event) return;
+    const rawSeq = Number(event.seq || 0);
+    if (rawSeq > this._lastSeq) this._lastSeq = rawSeq;
+    const effectiveSeq = rawSeq > 0 ? rawSeq : this._lastSeq;
+
+    if (effectiveSeq > 0) {
+      if (isDeviceWakeEvent(event)) {
+        if (event.deviceId) {
+          this._deviceSeq.set(event.deviceId, Math.max(this._deviceSeq.get(event.deviceId) || 0, effectiveSeq));
+        }
+        if (event.agentId) {
+          this._agentDeviceWakeSeq.set(
+            event.agentId,
+            Math.max(this._agentDeviceWakeSeq.get(event.agentId) || 0, effectiveSeq)
+          );
+        }
+      }
+      if (event.agentId) {
+        this._agentSeq.set(event.agentId, Math.max(this._agentSeq.get(event.agentId) || 0, effectiveSeq));
+      }
+      if (event.fromNode) {
+        this._agentSeq.set(event.fromNode, Math.max(this._agentSeq.get(event.fromNode) || 0, effectiveSeq));
+      }
+    }
+
     for (const waiter of [...this._waiters]) {
       if (this._matchesEvent(waiter, event)) {
-        waiter.resolve({ woke: true, seq: event.seq || this.currentSeq(), event });
+        waiter.resolve({ woke: true, seq: effectiveSeq || this.currentSeq(), event });
+      }
+    }
+    if (this._subscribers.size > 0) {
+      for (const listener of [...this._subscribers]) {
+        try {
+          listener(event);
+        } catch {}
       }
     }
   }
@@ -180,7 +269,30 @@ export class LongPollBroker {
     signal = null,
   } = {}) {
     const curSeq = this.currentSeq();
-    if (curSeq > Number(sinceSeq || 0)) {
+    const since = Number(sinceSeq || 0);
+    const agentIdSet = agentIds ? new Set(agentIds) : null;
+
+    let shouldWakeImmediate = false;
+    if (curSeq > since) {
+      if (scope === "all" || scope === "web" || since === 0 || since < this._initSeq) {
+        shouldWakeImmediate = true;
+      } else if (scope === "device") {
+        let scopeSeq = deviceId ? (this._deviceSeq.get(deviceId) || 0) : 0;
+        if (agentIdSet) {
+          for (const aid of agentIdSet) {
+            const aSeq = this._agentDeviceWakeSeq.get(aid) || 0;
+            if (aSeq > scopeSeq) scopeSeq = aSeq;
+          }
+        }
+        shouldWakeImmediate = scopeSeq > since;
+      } else if (scope === "agent") {
+        const scopeSeq = agentId ? (this._agentSeq.get(agentId) || 0) : 0;
+        shouldWakeImmediate = scopeSeq > since;
+      } else {
+        shouldWakeImmediate = true;
+      }
+    }
+    if (shouldWakeImmediate) {
       return Promise.resolve({ woke: true, seq: curSeq, immediate: true });
     }
     const clampedSec = Math.min(Math.max(Number(timeoutSec || 30), 1), MAX_LONGPOLL_SEC);
@@ -190,7 +302,6 @@ export class LongPollBroker {
 
     return new Promise((resolve) => {
       let settled = false;
-      const agentIdSet = agentIds ? new Set(agentIds) : null;
 
       if (deviceId) this._incMap(this._liveDevices, deviceId);
       if (agentId) this._incMap(this._liveAgents, agentId);

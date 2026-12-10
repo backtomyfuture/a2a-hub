@@ -663,8 +663,13 @@ test("hub-driven cron E2E: fire_once catch-up, fanout sibling overlap guard, and
     for (const tid of liveTick.dispatched[0]?.task_ids || []) {
       const cur = rt.store.getTask(tid);
       if (cur && cur.state === "submitted") {
-        await owner.post(`/api/v1/tasks/${tid}/claim`, {});
-        await owner.post(`/api/v1/tasks/${tid}/complete`, { summary: "实时窗口巡检完成" });
+        // 本机 DeviceDaemon 通过内存长轮询可能在微任务内先一步认领，遇到 409 并发认领冲突时交由其继续执行即可。
+        try {
+          await owner.post(`/api/v1/tasks/${tid}/claim`, {});
+          await owner.post(`/api/v1/tasks/${tid}/complete`, { summary: "实时窗口巡检完成" });
+        } catch (err) {
+          if (err?.status !== 409) throw err;
+        }
       }
     }
     const schView = (await owner.get("/api/v1/schedules")).schedules.find((s) => s.id === "joint-check");

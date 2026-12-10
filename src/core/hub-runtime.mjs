@@ -6,16 +6,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ApprovalLinkService, resolveApprovalSettings } from "./approval-links.mjs";
+import { actorCanAccessFile, actorCanOperateTaskAsWorker, actorCanSeeTask } from "./access.mjs";
+import { isNonEmptyCapabilityCard } from "./capability-card.mjs";
 import { loadOrCreateServerSecret } from "./server-secret.mjs";
 import { LongPollBroker } from "./broker.mjs";
 import { ControllerPresence } from "./controller-presence.mjs";
 import { OAuthService } from "./oauth.mjs";
 import {
   DAEMON_VERSION,
+  enrichWorkerSyncEntry,
   inferCloudPublicUrl,
-  loadAppEnv,
-  loadConfigJson,
-  loadOwnerToken,
+  isT3TrustedFoldersPresent,
+  isT3Worker,
+  loadAppEnvCached,
+  loadConfigJsonCached,
+  loadWorkersJsonCached,
+  readEnvFileCached,
+  resolveClientTokenCached,
   resolveListenAddr,
   resolveNoDeviceSetting,
   sanitizeSlug,
@@ -37,6 +44,423 @@ import { startHubHttpServer } from "../server/http-server.mjs";
 import { HubStore } from "../store/db.mjs";
 import { FileRetentionService, FileStore } from "../store/files.mjs";
 
+function makeHttpLikeError(status, message, code = "error") {
+  const err = new Error(message);
+  err.status = status;
+  err.statusCode = status;
+  err.code = code;
+  return err;
+}
+
+function makeAbortError() {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
+function wrapServiceCall(fn) {
+  try {
+    return fn();
+  } catch (err) {
+    if (err && err.statusCode && !err.status) err.status = err.statusCode;
+    throw err;
+  }
+}
+
+function clampMaxConcurrent(raw, fallback = 4) {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const n = Math.trunc(Number(raw));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(32, Math.max(1, n));
+}
+
+// Hub 同进程零拷贝设备传输通道：跳过本机回环 HTTP、Bearer 鉴权、JSON 往返与 50 MiB 文件 HTTP 中转。
+export function createInProcessDeviceClient({
+  store,
+  taskService,
+  broker,
+  fileStore,
+  configDir,
+  deviceId,
+  hubDeviceId = "",
+  hubUrlResolver = null,
+  env = process.env,
+} = {}) {
+  const deviceActor = { kind: "device", id: deviceId, authenticated: true };
+
+  const assertTaskOperable = (taskId) => {
+    const existing = store.getTask(taskId);
+    if (!existing) throw makeHttpLikeError(404, "任务不存在", "not_found");
+    if (!actorCanOperateTaskAsWorker(deviceActor, existing, store)) {
+      throw makeHttpLikeError(403, "无权以执行方操作此任务", "forbidden");
+    }
+    return existing;
+  };
+
+  return {
+    async syncDevice(targetDeviceId, workers, deviceMeta = {}, opts = {}) {
+      if (opts?.signal?.aborted) throw makeAbortError();
+      const devId = String(targetDeviceId || deviceId);
+      if (devId !== deviceId) {
+        throw makeHttpLikeError(403, "无权同步其他设备", "forbidden");
+      }
+      const isLocalHubDevice = Boolean(hubDeviceId && devId === hubDeviceId);
+      let resolvedWorkers;
+      if (isLocalHubDevice) {
+        // 与 HTTP /sync 保持完全一致的安全边界：本机 Hub 设备严格只信磁盘 workers.json 与 T3 trusted-folders
+        const incomingByKey = new Map(
+          (Array.isArray(workers) ? workers : [])
+            .filter((w) => w && typeof w === "object" && String(w.key || "").trim())
+            .map((w) => [String(w.key).trim(), w])
+        );
+        const diskWorkers = loadWorkersJsonCached(configDir);
+        const hasAnyT3 = diskWorkers.some((w) => isT3Worker(w));
+        const t3TrustedPresent = hasAnyT3 ? isT3TrustedFoldersPresent({ env }) : false;
+        resolvedWorkers = diskWorkers.map((diskW) => {
+          const inc = incomingByKey.get(String(diskW?.key || "").trim());
+          const incomingErr = inc?.metadata?.command_error;
+          const errOpt = incomingErr !== undefined ? { commandError: incomingErr } : {};
+          const t3HasTrusted = isT3Worker(diskW) && t3TrustedPresent;
+          const diskWsDisabled =
+            diskW &&
+            Object.prototype.hasOwnProperty.call(diskW, "workspace_root") &&
+            String(diskW.workspace_root ?? "").trim() === "";
+          const wsOpt = t3HasTrusted
+            ? {}
+            : diskWsDisabled
+              ? { workspaces: [] }
+              : Array.isArray(inc?.workspaces)
+                ? { workspaces: inc.workspaces }
+                : {};
+          // 远程修改开关与最近一次修改结果只是展示数据（授权在设备本机守护），照单转入；其余字段仍只信磁盘。
+          const editOpt = inc?.metadata?.workspace_edit ? { workspaceEdit: inc.metadata.workspace_edit } : {};
+          if (
+            inc?.capability_card_included &&
+            isNonEmptyCapabilityCard({ detected_model: inc.detected_model, models: inc.model_catalog })
+          ) {
+            return enrichWorkerSyncEntry(diskW, {
+              env,
+              ...errOpt,
+              ...wsOpt,
+              ...editOpt,
+              capabilityCard: {
+                detected_model: String(inc.detected_model || "").trim(),
+                models: Array.isArray(inc.model_catalog) ? inc.model_catalog : [],
+              },
+            });
+          }
+          return enrichWorkerSyncEntry(diskW, { env, ...errOpt, ...wsOpt, ...editOpt, omitCapabilityCard: true });
+        });
+      } else {
+        resolvedWorkers = Array.isArray(workers) ? workers : [];
+      }
+      const synced = store.syncDeviceWorkers(devId, resolvedWorkers, {
+        platform: deviceMeta.platform,
+        os_info: deviceMeta.os_info,
+        transport: deviceMeta.transport || "longpoll",
+        max_concurrent: clampMaxConcurrent(deviceMeta.max_concurrent, undefined),
+      });
+      if (!synced) throw makeHttpLikeError(404, "设备不存在", "not_found");
+      return { ok: true, ...synced };
+    },
+
+    async pollDevice(targetDeviceId, { since = 0, timeout = 35, signal = null } = {}) {
+      if (signal?.aborted) throw makeAbortError();
+      const devId = String(targetDeviceId || deviceId);
+      if (devId !== deviceId) {
+        throw makeHttpLikeError(403, "无权轮询其他设备", "forbidden");
+      }
+      const dev = store.getDevice(devId);
+      if (!dev) throw makeHttpLikeError(404, "设备不存在", "not_found");
+      store.touchDeviceSeen(devId);
+      const pendingRefresh = broker.consumeDeviceRefresh(devId);
+      const pendingApply = broker.consumeWorkspaceApply(devId);
+      const refreshFields = (reqObj, applyList = []) => ({
+        ...(reqObj
+          ? {
+              refresh_capabilities: true,
+              ...(reqObj.worker_key ? { refresh_worker_key: reqObj.worker_key } : {}),
+            }
+          : {}),
+        ...(applyList.length ? { workspace_apply: applyList } : {}),
+      });
+
+      if (!dev.enabled) {
+        if (timeout <= 0 || pendingRefresh || pendingApply.length > 0) {
+          return {
+            ok: true,
+            seq: broker.currentSeq(),
+            woke: Boolean(pendingRefresh) || pendingApply.length > 0,
+            paused: true,
+            pending_count: 0,
+            tasks: [],
+            ...refreshFields(pendingRefresh, pendingApply),
+          };
+        }
+        const pausedAgents = store.listAgents({ device_id: devId });
+        const pausedWait = await broker.waitForChange({
+          scope: "device",
+          sinceSeq: broker.currentSeq(),
+          timeoutSec: Math.min(timeout, 15),
+          deviceId: dev.id,
+          agentIds: pausedAgents.map((a) => a.id),
+          signal,
+        });
+        if (pausedWait.aborted || signal?.aborted) throw makeAbortError();
+        store.touchDeviceSeen(devId);
+        const freshDev = store.getDevice(devId);
+        const refreshAfterPause = broker.consumeDeviceRefresh(devId);
+        const applyAfterPause = broker.consumeWorkspaceApply(devId);
+        if (!freshDev || !freshDev.enabled) {
+          return {
+            ok: true,
+            seq: pausedWait.seq || broker.currentSeq(),
+            woke: Boolean(refreshAfterPause) || applyAfterPause.length > 0,
+            paused: true,
+            pending_count: 0,
+            tasks: [],
+            ...refreshFields(refreshAfterPause, applyAfterPause),
+          };
+        }
+        const resumedAgents = store.listAgents({ device_id: devId });
+        const resumedEnabledIds = resumedAgents.filter((a) => a.enabled).map((a) => a.id);
+        const resumedTasks = resumedEnabledIds.length
+          ? store.listTasks({ to_agent_ids: resumedEnabledIds, state: "submitted", order: "asc", limit: 50 })
+          : [];
+        return {
+          ok: true,
+          seq: pausedWait.seq || broker.currentSeq(),
+          woke: resumedTasks.length > 0 || Boolean(refreshAfterPause) || applyAfterPause.length > 0,
+          paused: false,
+          pending_count: resumedTasks.length,
+          tasks: resumedTasks,
+          ...refreshFields(refreshAfterPause, applyAfterPause),
+        };
+      }
+
+      const devAgents = store.listAgents({ device_id: devId });
+      const enabledIds = devAgents.filter((a) => a.enabled).map((a) => a.id);
+      const allIds = devAgents.map((a) => a.id);
+      const pendingNow = enabledIds.length
+        ? store.listTasks({ to_agent_ids: enabledIds, state: "submitted", order: "asc", limit: 50 })
+        : [];
+      if (pendingNow.length > 0 || pendingRefresh || pendingApply.length > 0 || timeout <= 0) {
+        return {
+          ok: true,
+          seq: broker.currentSeq(),
+          woke: pendingNow.length > 0 || Boolean(pendingRefresh) || pendingApply.length > 0,
+          pending_count: pendingNow.length,
+          tasks: pendingNow,
+          ...refreshFields(pendingRefresh, pendingApply),
+        };
+      }
+
+      const waitRes = await broker.waitForChange({
+        scope: "device",
+        sinceSeq: Number(since || 0),
+        timeoutSec: timeout,
+        deviceId: devId,
+        agentIds: allIds,
+        signal,
+      });
+      if (waitRes.aborted || signal?.aborted) throw makeAbortError();
+      store.touchDeviceSeen(devId);
+      const refreshAfter = broker.consumeDeviceRefresh(devId);
+      const applyAfter = broker.consumeWorkspaceApply(devId);
+      const devAgentsAfter = store.listAgents({ device_id: devId });
+      const enabledAfter = devAgentsAfter.filter((a) => a.enabled).map((a) => a.id);
+      const tasksAfter = enabledAfter.length
+        ? store.listTasks({ to_agent_ids: enabledAfter, state: "submitted", order: "asc", limit: 50 })
+        : [];
+      return {
+        ok: true,
+        ...waitRes,
+        pending_count: tasksAfter.length,
+        tasks: tasksAfter,
+        ...refreshFields(refreshAfter, applyAfter),
+      };
+    },
+
+    async claimTask(taskId, { leaseSec } = {}) {
+      const existing = assertTaskOperable(taskId);
+      const devIds = store.listAgents({ device_id: deviceId }).map((a) => a.id);
+      const task = wrapServiceCall(() =>
+        taskService.claimTaskById(taskId, {
+          claimant: existing.to_agent_id,
+          allowedAgentIds: devIds,
+          leaseSec,
+        })
+      );
+      return { ok: true, task };
+    },
+
+    async claimNext({ agentIds = null, leaseSec } = {}) {
+      const devIds = store.listAgents({ device_id: deviceId }).filter((a) => a.enabled).map((a) => a.id);
+      const targetIds = Array.isArray(agentIds) && agentIds.length
+        ? agentIds.filter((id) => devIds.includes(id))
+        : devIds;
+      const task = wrapServiceCall(() =>
+        taskService.claimNext({ agentIds: targetIds, claimant: "", leaseSec })
+      );
+      return { ok: true, task };
+    },
+
+    async heartbeat(taskId, { progress = {}, leaseSec, claimToken, claim_token } = {}) {
+      const existing = assertTaskOperable(taskId);
+      const task = wrapServiceCall(() =>
+        taskService.heartbeat(taskId, {
+          actorId: existing.to_agent_id,
+          claimToken: claimToken ?? claim_token ?? null,
+          progress,
+          leaseSec,
+          actor: deviceActor,
+          requireClaimTokenOnRetry: true,
+        })
+      );
+      return { ok: true, task };
+    },
+
+    async complete(taskId, payload = {}) {
+      const existing = assertTaskOperable(taskId);
+      const task = wrapServiceCall(() =>
+        taskService.complete(taskId, {
+          actorId: existing.to_agent_id,
+          claimToken: payload.claimToken ?? payload.claim_token ?? null,
+          summary: payload.summary || "",
+          text: payload.text || payload.output || "",
+          artifacts: payload.artifacts || [],
+          deliverables: payload.deliverables || [],
+          data: payload.data || {},
+          usage: payload.usage || null,
+          attachments: payload.attachments || [],
+          flowAction: payload.flow_action !== undefined ? payload.flow_action : payload.flowAction,
+          actor: deviceActor,
+          requireClaimTokenOnRetry: true,
+        })
+      );
+      return { ok: true, task };
+    },
+
+    async fail(taskId, { error = "execution_failed", retryable = false, data = {}, claimToken, claim_token } = {}) {
+      const existing = assertTaskOperable(taskId);
+      const task = wrapServiceCall(() =>
+        taskService.fail(taskId, {
+          actorId: existing.to_agent_id,
+          claimToken: claimToken ?? claim_token ?? null,
+          error,
+          retryable: Boolean(retryable),
+          data,
+          actor: deviceActor,
+          requireClaimTokenOnRetry: true,
+        })
+      );
+      return { ok: true, task };
+    },
+
+    async ask(taskId, { prompt, choices = [], data = {}, claimToken, claim_token } = {}) {
+      const existing = assertTaskOperable(taskId);
+      const task = wrapServiceCall(() =>
+        taskService.ask(taskId, {
+          actorId: existing.to_agent_id,
+          claimToken: claimToken ?? claim_token ?? null,
+          prompt: prompt || "",
+          choices,
+          data,
+          actor: deviceActor,
+          requireClaimTokenOnRetry: true,
+        })
+      );
+      return { ok: true, task };
+    },
+
+    async requestAuth(taskId, { reason, commandPreview = "", riskLevel = "high", data = {}, claimToken, claim_token } = {}) {
+      const existing = assertTaskOperable(taskId);
+      const task = wrapServiceCall(() =>
+        taskService.requestAuth(taskId, {
+          actorId: existing.to_agent_id,
+          claimToken: claimToken ?? claim_token ?? null,
+          reason: reason || "",
+          commandPreview,
+          riskLevel,
+          data,
+          actor: deviceActor,
+          requireClaimTokenOnRetry: true,
+        })
+      );
+      return { ok: true, task };
+    },
+
+    async listTasks(params = {}) {
+      const devAgents = store.listAgents({ device_id: deviceId }).map((a) => a.id);
+      if (devAgents.length === 0) return { ok: true, tasks: [] };
+      const rawStates = params.states;
+      const states = Array.isArray(rawStates)
+        ? rawStates.map((s) => String(s || "").trim()).filter(Boolean)
+        : rawStates
+          ? [...new Set(String(rawStates).split(",").map((s) => s.trim()).filter(Boolean))]
+          : undefined;
+      const filter = {
+        state: params.state || undefined,
+        ...(states?.length ? { states } : {}),
+        to_agent_id: params.agent || params.to || undefined,
+        context_id: params.context_id || undefined,
+        summaryOnly: params.summary === "1" || params.summary === true,
+        limit: Number(params.limit || 150),
+        visible_to_any: devAgents,
+      };
+      return { ok: true, tasks: store.listTasks(filter) };
+    },
+
+    async downloadFile(fileId, { signal = null } = {}) {
+      if (signal?.aborted) throw makeAbortError();
+      if (!fileStore) throw makeHttpLikeError(500, "FileStore 未就绪", "no_file_store");
+      const meta = store.getFileMeta(fileId);
+      if (!meta) throw makeHttpLikeError(404, "文件不存在或已过期", "not_found");
+      if (!actorCanAccessFile(deviceActor, meta, store)) {
+        throw makeHttpLikeError(403, "无权下载该文件", "forbidden");
+      }
+      if (typeof fileStore.getBlobPath === "function") {
+        const bp = fileStore.getBlobPath(fileId);
+        const filePath = typeof bp === "string" ? bp : bp?.filePath;
+        if (!filePath) throw makeHttpLikeError(404, "文件不存在或已过期", "not_found");
+        return await fs.promises.readFile(filePath);
+      }
+      const read = fileStore.readBuffer(fileId);
+      if (!read) throw makeHttpLikeError(404, "文件不存在或已过期", "not_found");
+      return read.buffer;
+    },
+
+    async uploadFile({ buffer, name = "file.bin", mime = "application/octet-stream", taskId = null } = {}) {
+      if (!fileStore) throw makeHttpLikeError(500, "FileStore 未就绪", "no_file_store");
+      if (taskId) {
+        const targetTask = store.getTask(taskId);
+        if (!targetTask) throw makeHttpLikeError(404, "关联任务不存在", "task_not_found");
+        if (!actorCanSeeTask(deviceActor, targetTask, store)) {
+          throw makeHttpLikeError(403, "无权向该任务上传附件", "forbidden");
+        }
+      }
+      const meta = fileStore.put({
+        buffer,
+        name: name || "file.bin",
+        mime: mime || "application/octet-stream",
+        ownerNode: deviceId,
+        taskId,
+      });
+      const downloadPath = `/api/v1/files/${meta.id}`;
+      const baseUrl = typeof hubUrlResolver === "function" ? String(hubUrlResolver() || "").replace(/\/+$/, "") : "";
+      return {
+        ok: true,
+        file: {
+          ...meta,
+          download_path: downloadPath,
+          download_url: `${baseUrl}${downloadPath}`,
+        },
+      };
+    },
+  };
+}
+
 export async function startHubRuntime({
   configDir,
   listen = "",
@@ -45,8 +469,8 @@ export async function startHubRuntime({
   logger = console,
 } = {}) {
   fs.mkdirSync(configDir, { recursive: true });
-  const cfg = loadConfigJson(configDir);
-  const appEnv = { ...loadAppEnv(configDir), ...env };
+  const cfg = loadConfigJsonCached(configDir);
+  const appEnv = loadAppEnvCached(configDir, env);
   const enableDeviceDaemon = withDeviceDaemon !== undefined
     ? Boolean(withDeviceDaemon)
     : !resolveNoDeviceSetting({ env: appEnv, cfg });
@@ -54,7 +478,7 @@ export async function startHubRuntime({
   const serverSecret = loadOrCreateServerSecret(configDir);
 
   // 始终确保存在非空机主口令（未提供 AH_API_TOKEN 且 app.env/配置为空时自动生成并落盘）。
-  let initialOwnerToken = loadOwnerToken(configDir, appEnv);
+  let initialOwnerToken = resolveClientTokenCached(configDir, { env: appEnv, prefer: "owner" });
   if (!initialOwnerToken) {
     initialOwnerToken = `ah_owner_${crypto.randomBytes(18).toString("base64url")}`;
     writeLockedAppEnvVars(configDir, { AH_API_TOKEN: initialOwnerToken });
@@ -75,8 +499,8 @@ export async function startHubRuntime({
 
   let localUrl = addr.url;
   const resolvePublicUrl = () => {
-    const latestCfg = loadConfigJson(configDir);
-    const latestEnv = loadAppEnv(configDir);
+    const latestCfg = loadConfigJsonCached(configDir);
+    const latestEnv = loadAppEnvCached(configDir);
     return (
       String(latestEnv.AH_PUBLIC_URL || "").replace(/\/+$/, "") ||
       String(latestCfg.publicUrl || "").replace(/\/+$/, "") ||
@@ -96,7 +520,7 @@ export async function startHubRuntime({
   }
   const webhooks = new WebhookDispatcher(store, { hubUrlResolver: resolvePublicUrl });
   // 审批相关开关在控制台可改（写 app.env），每次使用时重读，无需重启
-  const resolveEnv = () => ({ ...loadAppEnv(configDir), ...env });
+  const resolveEnv = () => loadAppEnvCached(configDir, env);
   const approvalLinks = new ApprovalLinkService({
     store,
     serverSecret,
@@ -148,7 +572,7 @@ export async function startHubRuntime({
     }
   }
 
-  const getToken = () => loadOwnerToken(configDir, appEnv) || initialOwnerToken;
+  const getToken = () => resolveClientTokenCached(configDir, { env: appEnv, prefer: "owner" }) || initialOwnerToken;
   const { server, issueLoopbackLoginCode } = startHubHttpServer({
     configDir,
     hubDeviceId: enableDeviceDaemon ? deviceId : "",
@@ -275,8 +699,28 @@ export async function startHubRuntime({
   }, 3600 * 1000);
   if (typeof maintenanceTimer.unref === "function") maintenanceTimer.unref();
 
+  const presenceTimer = setInterval(() => {
+    try {
+      store.flushPresence?.();
+    } catch {}
+  }, 30_000);
+  if (typeof presenceTimer.unref === "function") presenceTimer.unref();
+
   if (enableDeviceDaemon) {
-    const localClient = new GatewayClient(localUrl, { token: getToken() });
+    const useInProcessDevice = String(appEnv.AH_INPROCESS_DEVICE ?? "1").trim() !== "0";
+    const localClient = useInProcessDevice
+      ? createInProcessDeviceClient({
+          store,
+          taskService,
+          broker,
+          fileStore,
+          configDir,
+          deviceId,
+          hubDeviceId: deviceId,
+          hubUrlResolver: resolvePublicUrl,
+          env: appEnv,
+        })
+      : new GatewayClient(localUrl, { token: getToken() });
     deviceDaemon = new DeviceDaemon({
       configDir,
       deviceId,
@@ -300,6 +744,7 @@ export async function startHubRuntime({
     clearInterval(scheduleTimer);
     clearInterval(staleTimer);
     clearInterval(maintenanceTimer);
+    clearInterval(presenceTimer);
     schedules.abortInFlightChecks();
     fileRetention.stop();
     await feishuApproval.stop();
@@ -314,6 +759,7 @@ export async function startHubRuntime({
     });
     // 等待已中止的长轮询请求完成回调清理，再关闭 SQLite 句柄避免竞态报错
     await new Promise((resolve) => setImmediate(resolve));
+    try { store.flushPresence?.(); } catch {}
     try { fs.unlinkSync(runtimePath); } catch {}
     store.close();
   };

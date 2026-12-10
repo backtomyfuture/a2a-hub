@@ -371,7 +371,7 @@ test("workspace: v4 -> v5 数据库迁移、Hub 派单/扇出/协作流/定时�
 
     const migrated = new HubStore(dbPath);
     assert.equal(migrated.getMeta("schema_version"), String(CURRENT_SCHEMA_VERSION));
-    assert.equal(CURRENT_SCHEMA_VERSION, 5);
+    assert.equal(CURRENT_SCHEMA_VERSION, 6);
     assert.deepEqual(migrated.getAgent("v4-ag").workspaces, []);
     assert.equal(migrated.getTask("tsk_v4").workspace, "");
     migrated.close();

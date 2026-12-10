@@ -90,6 +90,10 @@ export class FileStore {
     fs.mkdirSync(this.blobsDir, { recursive: true });
   }
 
+  _stmt(sql) {
+    return typeof this.store.stmt === "function" ? this.store.stmt(sql) : this.store.db.prepare(sql);
+  }
+
   _blobPath(id) {
     if (!FILE_ID_RE.test(String(id || ""))) {
       const err = new Error("非法 file_id");
@@ -99,7 +103,29 @@ export class FileStore {
     return path.join(this.blobsDir, id.slice(0, 2), id);
   }
 
-  put({ buffer, name = "file.bin", mime = "application/octet-stream", ownerNode = "", taskId = null, ttlMs } = {}) {
+  // 零拷贝本地文件绝对路径查询（供 InProcessTransport 直接访问，不将整文件读入内存）。
+  getBlobPath(id, now = Date.now()) {
+    const meta = this.store.getFileMeta(id, now);
+    if (!meta) return null;
+    const p = this._blobPath(id);
+    if (!fs.existsSync(p)) return null;
+    return p;
+  }
+
+  // 返回流式读取句柄（供 HTTP 下载流式回传，避免大文件 readFileSync 阻塞事件循环）。
+  createReadStream(id, now = Date.now()) {
+    const meta = this.store.getFileMeta(id, now);
+    if (!meta) return null;
+    const filePath = this._blobPath(id);
+    if (!fs.existsSync(filePath)) return null;
+    return {
+      meta,
+      filePath,
+      stream: fs.createReadStream(filePath),
+    };
+  }
+
+  put({ buffer, name = "file.bin", mime = "application/octet-stream", ownerNode = "", taskId = null, contextId = null, ttlMs } = {}) {
     const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || "");
     if (buf.byteLength > this.maxFileBytes) {
       const err = new Error(`文件超出大小限制 (${this.maxFileBytes} bytes)`);
@@ -122,47 +148,194 @@ export class FileStore {
       fs.chmodSync(dest, 0o600);
     } catch {}
 
-    this.store.db.prepare(`
-      INSERT INTO files (id, name, mime, size, sha256, owner_node, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, safeName, safeMime, buf.byteLength, sha256, String(ownerNode || ""), now, expiresAt);
-
-    if (taskId && typeof this.store.getTask === "function" && typeof this.store.linkFileToTask === "function") {
-      const linkedTask = this.store.getTask(String(taskId));
-      if (linkedTask) {
-        this.store.linkFileToTask({
-          fileId: id,
-          taskId: linkedTask.id,
-          contextId: linkedTask.context_id,
+    try {
+      if (typeof this.store.createFileRecord === "function") {
+        return this.store.createFileRecord({
+          id,
+          name: safeName,
+          mime: safeMime,
+          size: buf.byteLength,
+          sha256,
+          ownerNode,
+          taskId,
+          contextId,
           createdAt: now,
+          expiresAt,
         });
       }
+
+      this._stmt(`
+        INSERT INTO files (id, name, mime, size, sha256, owner_node, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, safeName, safeMime, buf.byteLength, sha256, String(ownerNode || ""), now, expiresAt);
+
+      if (taskId && typeof this.store.getTask === "function" && typeof this.store.linkFileToTask === "function") {
+        const linkedTask = this.store.getTask(String(taskId));
+        if (linkedTask) {
+          this.store.linkFileToTask({
+            fileId: id,
+            taskId: linkedTask.id,
+            contextId: contextId || linkedTask.context_id,
+            createdAt: now,
+          });
+        }
+      }
+
+      return {
+        id,
+        uri: `hub://files/${id}`,
+        name: safeName,
+        mime: safeMime,
+        size: buf.byteLength,
+        sha256,
+        owner_node: String(ownerNode || ""),
+        created_at: now,
+        expires_at: expiresAt,
+      };
+    } catch (err) {
+      // 元数据落库失败时清理已写入磁盘的 Blob，避免产生孤儿文件。
+      try {
+        fs.unlinkSync(dest);
+      } catch {}
+      throw err;
+    }
+  }
+
+  // 流式上传：先增量计算 SHA-256 并落盘临时文件，仅在最终重命名完成后申请一次极短 SQLite 元数据写入锁。
+  async putFromStream(
+    readableStream,
+    { name = "file.bin", mime = "application/octet-stream", ownerNode = "", taskId = null, contextId = null, ttlMs, maxBytes } = {}
+  ) {
+    if (!readableStream || typeof readableStream[Symbol.asyncIterator] !== "function") {
+      const err = new Error("无效的可读流");
+      err.statusCode = 400;
+      throw err;
+    }
+    const limit = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Number(maxBytes) : this.maxFileBytes;
+    const id = crypto.randomBytes(16).toString("hex");
+    const safeName = path.basename(String(name || "file.bin")).slice(0, 200) || "file.bin";
+    const safeMime = String(mime || "application/octet-stream").slice(0, 120);
+    const dest = this._blobPath(id);
+    await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+    const tmp = `${dest}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
+
+    const hash = crypto.createHash("sha256");
+    const ws = fs.createWriteStream(tmp, { mode: 0o600 });
+    let size = 0;
+
+    const cleanupTmp = async () => {
+      try {
+        ws.destroy();
+      } catch {}
+      try {
+        await fs.promises.unlink(tmp);
+      } catch {}
+    };
+
+    try {
+      for await (const rawChunk of readableStream) {
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        size += chunk.byteLength;
+        if (size > limit) {
+          const err = new Error(`文件超出大小限制 (${limit} bytes)`);
+          err.statusCode = 413;
+          err.code = "payload_too_large";
+          throw err;
+        }
+        hash.update(chunk);
+        if (!ws.write(chunk)) {
+          await new Promise((resolve, reject) => {
+            const onDrain = () => {
+              ws.off("error", onErr);
+              resolve();
+            };
+            const onErr = (e) => {
+              ws.off("drain", onDrain);
+              reject(e);
+            };
+            ws.once("drain", onDrain);
+            ws.once("error", onErr);
+          });
+        }
+      }
+      await new Promise((resolve, reject) => {
+        ws.once("error", reject);
+        ws.end(resolve);
+      });
+      await fs.promises.rename(tmp, dest);
+      try {
+        await fs.promises.chmod(dest, 0o600);
+      } catch {}
+    } catch (err) {
+      await cleanupTmp();
+      throw err;
     }
 
-    return {
-      id,
-      uri: `hub://files/${id}`,
-      name: safeName,
-      mime: safeMime,
-      size: buf.byteLength,
-      sha256,
-      owner_node: String(ownerNode || ""),
-      created_at: now,
-      expires_at: expiresAt,
-    };
+    const sha256 = hash.digest("hex");
+    const now = Date.now();
+    const effectiveTtl = Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : this.defaultTtlMs;
+    const expiresAt = now + effectiveTtl;
+
+    try {
+      if (typeof this.store.createFileRecord === "function") {
+        return this.store.createFileRecord({
+          id,
+          name: safeName,
+          mime: safeMime,
+          size,
+          sha256,
+          ownerNode,
+          taskId,
+          contextId,
+          createdAt: now,
+          expiresAt,
+        });
+      }
+      this._stmt(`
+        INSERT INTO files (id, name, mime, size, sha256, owner_node, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, safeName, safeMime, size, sha256, String(ownerNode || ""), now, expiresAt);
+      if (taskId && typeof this.store.getTask === "function" && typeof this.store.linkFileToTask === "function") {
+        const linkedTask = this.store.getTask(String(taskId));
+        if (linkedTask) {
+          this.store.linkFileToTask({
+            fileId: id,
+            taskId: linkedTask.id,
+            contextId: contextId || linkedTask.context_id,
+            createdAt: now,
+          });
+        }
+      }
+      return {
+        id,
+        uri: `hub://files/${id}`,
+        name: safeName,
+        mime: safeMime,
+        size,
+        sha256,
+        owner_node: String(ownerNode || ""),
+        created_at: now,
+        expires_at: expiresAt,
+      };
+    } catch (err) {
+      try {
+        await fs.promises.unlink(dest);
+      } catch {}
+      throw err;
+    }
   }
 
   findBySha256AndTask({ sha256, name, taskId, now = Date.now() } = {}) {
     const hash = String(sha256 || "").trim();
     if (!hash) return null;
     const rows = taskId
-      ? this.store.db.prepare(
+      ? this._stmt(
           `SELECT f.* FROM files f
            JOIN file_links fl ON fl.file_id = f.id
            WHERE f.sha256 = ? AND f.name = ? AND fl.task_id = ?
            ORDER BY f.created_at DESC LIMIT 5`
         ).all(hash, String(name || ""), String(taskId))
-      : this.store.db.prepare(
+      : this._stmt(
           "SELECT * FROM files WHERE sha256 = ? AND name = ? ORDER BY created_at DESC LIMIT 5"
         ).all(hash, String(name || ""));
     for (const row of rows) {
@@ -183,7 +356,7 @@ export class FileStore {
 
   delete(id) {
     if (!FILE_ID_RE.test(String(id || ""))) return false;
-    const res = this.store.db.prepare("DELETE FROM files WHERE id = ?").run(String(id));
+    const res = this._stmt("DELETE FROM files WHERE id = ?").run(String(id));
     try {
       fs.unlinkSync(this._blobPath(id));
     } catch {}
@@ -191,7 +364,7 @@ export class FileStore {
   }
 
   sweepExpired(now = Date.now()) {
-    const rows = this.store.db.prepare("SELECT id FROM files WHERE expires_at <= ?").all(now);
+    const rows = this._stmt("SELECT id FROM files WHERE expires_at <= ?").all(now);
     let removed = 0;
     for (const r of rows) {
       if (this.store.hasActiveWorkflowForFile?.(r.id)) continue;
