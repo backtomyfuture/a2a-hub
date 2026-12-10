@@ -45,7 +45,7 @@ import {
 import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
 import { normalizeThinkingLevel } from "../core/thinking.mjs";
-import { applyT3TrustedWorkspaces, resolveRemoteWorkspaceEdit } from "../core/workspace-edit.mjs";
+import { applyWorkspaceRoot, resolveRemoteWorkspaceEdit } from "../core/workspace-edit.mjs";
 import { isT3Worker, loadT3TrustedFolders, resolveWorkspaceDir } from "../core/workspace.mjs";
 import { GatewayClient } from "./gateway-client.mjs";
 import {
@@ -314,7 +314,7 @@ export class DeviceDaemon {
         : (runner === runDetachedCommand ? defaultEnsureT3Project : null);
     this.manageLocalRetention = Boolean(manageLocalRetention);
     this.logger = logger;
-    // 是否接受控制台远程修改本机 T3 可信工作区：AH_REMOTE_WORKSPACE_EDIT 显式开关优先，否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭）。
+    // 是否接受控制台远程修改本机工作区根目录：AH_REMOTE_WORKSPACE_EDIT 显式开关优先，否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭）。
     this.remoteWorkspaceEdit = resolveRemoteWorkspaceEdit(
       { ...loadAppEnv(configDir), ...this.env },
       allowRemoteWorkspaceEdit === true
@@ -563,9 +563,7 @@ export class DeviceDaemon {
           fsImpl: this.fsImpl,
           ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
           ...(t3TrustedResult && isT3Worker(w) ? { trustedFoldersResult: t3TrustedResult } : {}),
-          ...(isT3Worker(w)
-            ? { workspaceEdit: { remote_edit: this.remoteWorkspaceEdit, applied: this._lastWorkspaceApply.get(w.key) } }
-            : {}),
+          workspaceEdit: { remote_edit: this.remoteWorkspaceEdit, applied: this._lastWorkspaceApply.get(w.key) },
         };
         if (isNonEmptyCapabilityCard(card)) {
           return enrichWorkerSyncEntry(w, {
@@ -586,41 +584,40 @@ export class DeviceDaemon {
       });
   }
 
-  // 处理控制台下发的可信工作区名单：先查本机开关，再由 applyT3TrustedWorkspaces 校验并原子落盘，结果随下一次同步回传。
+  // 处理控制台下发的工作区根目录修改：先查本机开关，再由 applyWorkspaceRoot 校验并写 workers.json，结果随下一次同步回传。
   async _applyWorkspaceRequests(requests) {
     for (const req of requests) {
-      const worker = this.workers.find((w) => w && w.key === req?.worker_key && w.enabled !== false);
+      const workerKey = String(req?.worker_key || "");
+      const root = req?.root || {};
       let res;
-      if (!worker) res = { ok: false, code: "worker_not_found", added: [], removed: [], errors: [] };
-      else if (!this.remoteWorkspaceEdit) res = { ok: false, code: "remote_edit_disabled", added: [], removed: [], errors: [] };
+      if (!this.remoteWorkspaceEdit) res = { ok: false, code: "remote_edit_disabled" };
       else {
-        res = applyT3TrustedWorkspaces(worker, req.workspaces, {
+        res = applyWorkspaceRoot(this.configDir, workerKey, root, {
           homeDir: this.homeDir,
           env: this.env,
           platform: this.platform,
           fsImpl: this.fsImpl,
-          ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
         });
       }
       const operator = String(req?.operator || "owner");
-      this._lastWorkspaceApply.set(req.worker_key, {
+      this._lastWorkspaceApply.set(workerKey, {
         request_id: String(req?.request_id || ""),
         at: Date.now(),
         ok: res.ok,
         code: res.ok ? "" : res.code,
         operator,
-        added: res.added,
-        removed: res.removed,
-        errors: res.errors,
+        mode: root.mode,
+        path: res.ok ? res.path : String(root.path || ""),
       });
-      const names = `+[${res.added.join(", ")}] -[${res.removed.join(", ")}]`;
+      const what = `mode=${root.mode}${root.path ? ` path=${root.path}` : ""}`;
       if (res.ok) {
-        this.logger.info?.(`[device-daemon] 控制台(${operator})修改了 ${req.worker_key} 的可信工作区 ${res.changed ? names : "（无变化）"} request=${req?.request_id}`);
+        this.logger.info?.(`[device-daemon] 控制台(${operator})修改了 ${workerKey} 的工作区根目录 ${res.changed ? what : "（无变化）"} request=${req?.request_id}`);
       } else {
-        const detail = res.errors.map((e) => `${e.name || "-"}:${e.code}`).join(", ");
-        this.logger.warn?.(`[device-daemon] 控制台(${operator})修改 ${req.worker_key} 的可信工作区被拒绝: ${res.code}${detail ? ` (${detail})` : ""}${res.detail ? ` ${res.detail}` : ""}`);
+        this.logger.warn?.(`[device-daemon] 控制台(${operator})修改 ${workerKey} 的工作区根目录被拒绝: ${res.code} ${what}${res.detail ? ` ${res.detail}` : ""}`);
       }
     }
+    // workers.json 刚被改写：强制下次同步重新加载，避免 mtime 同刻时漏读
+    this._workersMtime = null;
     await this.syncNow();
   }
 

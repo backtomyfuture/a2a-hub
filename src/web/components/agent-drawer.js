@@ -21,7 +21,7 @@ import {
   stateTone,
 } from "../utils.js";
 import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
-import { bindWorkspaceTrust, isWorkspaceTrustAgent, renderWorkspaceTrustSection } from "./workspace-trust.js";
+import { bindWorkspaceRoot, isWorkspaceRootAgent, renderWorkspaceRootSection } from "./workspace-root.js";
 
 // 长轮询刷新时只更新状态区文字，避免重建整个抽屉导致表单草稿、焦点与滚动位置丢失
 export function refreshAgentDrawerStatus(root) {
@@ -264,7 +264,7 @@ export function renderAgentDrawer(root, refreshFn) {
           </div>
         </form>
 
-        ${isWorkspaceTrustAgent(agent) ? renderWorkspaceTrustSection(agent) : ""}
+        ${isWorkspaceRootAgent(agent) ? renderWorkspaceRootSection(agent) : ""}
 
         ${
           !isDeviceWorker
@@ -352,7 +352,7 @@ export function renderAgentDrawer(root, refreshFn) {
     }
   });
 
-  if (isWorkspaceTrustAgent(agent)) bindWorkspaceTrust(root, agent, refreshFn, () => renderAgentDrawer(root, refreshFn));
+  if (isWorkspaceRootAgent(agent)) bindWorkspaceRoot(root, agent, refreshFn, () => renderAgentDrawer(root, refreshFn));
 
   root.querySelector("#drawer-dispatch-btn")?.addEventListener("click", () => {
     setState({
