@@ -37,6 +37,7 @@ import { readT3CapabilityCard } from "../core/cli-catalog.mjs";
 import {
   buildNeedsInputPrompt,
   buildWorkerThinkingCommand,
+  extractDeliverables,
   formatCliFailure,
   isTransientCliFailure,
   parseCliOutput,
@@ -1338,9 +1339,21 @@ export class DeviceDaemon {
           return;
         }
         const text = parsed.text || "(执行完成，无输出文本)";
+        const extractedDeliverables = extractDeliverables(text);
+        // 仅向 Hub 透传合法 http(s):// 外部链接交付物，防止不可信 CLI 文本借自动提取宣称任意 hub://files/<id>
+        const ALLOWED_HUB_DELIVERABLE_TYPES = new Set(["pr", "doc", "link", "commit", "artifact"]);
+        const SAFE_HUB_DELIVERABLE_URL_RE = /^https?:\/\/[^\s<>"'`]+$/i;
+        const deliverables = extractedDeliverables
+          .filter((d) => d?.url && SAFE_HUB_DELIVERABLE_URL_RE.test(d.url))
+          .map((d) => ({
+            type: ALLOWED_HUB_DELIVERABLE_TYPES.has(d.kind) ? d.kind : "link",
+            title: d.title,
+            url: d.url,
+          }));
         await this.client.complete(task.id, {
           summary: text.slice(0, 240),
           text,
+          ...(deliverables.length ? { deliverables } : {}),
           usage: parsed.usage,
           data: {
             worker_key: worker.key,

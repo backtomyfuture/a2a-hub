@@ -1270,6 +1270,31 @@ function sanitizeWorktreeTaskSlug(rawTaskId) {
   return cleaned;
 }
 
+const _gitWorktreeOpLocks = new Map();
+
+// git worktree add/remove/prune 会并发扫描并改写共享的 .git/worktrees/* 元数据，
+// 按仓库根路径串行化 worktree 元数据操作，避免并发创建时出现 failed to read .git/worktrees/*/commondir 竞态。
+function withGitWorktreeOpLock(repoRoot, fn) {
+  const key = canonicalWorkspaceLockKey(repoRoot);
+  const prev = _gitWorktreeOpLocks.get(key) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => current);
+  _gitWorktreeOpLocks.set(key, chained);
+  return prev.then(async () => {
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (_gitWorktreeOpLocks.get(key) === chained) {
+        _gitWorktreeOpLocks.delete(key);
+      }
+    }
+  });
+}
+
 // 为同仓库并发写任务创建隔离的临时 detached git worktree，避免互相破坏工作树或 .git/index.lock。
 export async function acquireGitWorktree(repoDir, { taskId = "", baseRef = "HEAD", worktreeRoot = "" } = {}) {
   const targetDir = String(repoDir || "").trim();
@@ -1299,13 +1324,15 @@ export async function acquireGitWorktree(repoDir, { taskId = "", baseRef = "HEAD
     wtPath = path.join(tmpBase, `${repoSlug}-${slug}-${crypto.randomBytes(3).toString("hex")}`);
   }
 
-  await execGitAsync(["worktree", "add", "--detach", wtPath, ref], repoRoot);
-  const realWt = fs.realpathSync(wtPath);
-  let baseCommit = "";
-  try {
-    baseCommit = (await execGitAsync(["rev-parse", "HEAD"], realWt)).stdout.trim();
-  } catch {}
-  return { repoRoot, worktreePath: realWt, baseRef: ref, baseCommit };
+  return withGitWorktreeOpLock(repoRoot, async () => {
+    await execGitAsync(["worktree", "add", "--detach", wtPath, ref], repoRoot);
+    const realWt = fs.realpathSync(wtPath);
+    let baseCommit = "";
+    try {
+      baseCommit = (await execGitAsync(["rev-parse", "HEAD"], realWt)).stdout.trim();
+    } catch {}
+    return { repoRoot, worktreePath: realWt, baseRef: ref, baseCommit };
+  });
 }
 
 // 安全释放临时 worktree：仅当工作区干净且无未合并新提交（或显式传入 force=true）时移除，否则保留目录并汇报变更摘要防丢工。
@@ -1365,9 +1392,11 @@ export async function releaseGitWorktree(repoDir, worktreePath, { force = false,
     if (topRes.stdout.trim()) repoRoot = topRes.stdout.trim();
   } catch {}
 
-  await execGitAsync(["worktree", "remove", "--force", wt], repoRoot);
-  try {
-    await execGitAsync(["worktree", "prune"], repoRoot);
-  } catch {}
+  await withGitWorktreeOpLock(repoRoot, async () => {
+    await execGitAsync(["worktree", "remove", "--force", wt], repoRoot);
+    try {
+      await execGitAsync(["worktree", "prune"], repoRoot);
+    } catch {}
+  });
   return { removed: true, dirty, worktreePath: wt, changedFiles };
 }

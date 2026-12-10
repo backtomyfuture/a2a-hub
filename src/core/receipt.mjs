@@ -845,3 +845,78 @@ export function parseCliOutput(stdout, stderrOrOpts = "", maybeOpts = {}) {
     hasExtractedText: false,
   };
 }
+
+const MAX_EXTRACTED_DELIVERABLES = 20;
+const MAX_DELIVERABLE_LINE_LEN = 2048;
+const MAX_DELIVERABLE_SCAN_LEN = 512 * 1024;
+const EXPLICIT_DELIVERABLE_PREFIX = "[deliverable:";
+const GITHUB_DELIVERABLE_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/(pull|issues|commit)\/([0-9a-fA-F]+)[^\s<>"'`]*/gi;
+const TRAILING_URL_PUNCT_RE = /[.,;:!?)\]}>"']+$/;
+
+// 纯索引解析单行 `[DELIVERABLE: kind | title | ref]`，彻底避免正则回溯（O(n) 线性时间）。
+function parseExplicitDeliverableLine(rawLine) {
+  if (!rawLine || rawLine.length > MAX_DELIVERABLE_LINE_LEN) return null;
+  let start = 0;
+  while (start < rawLine.length) {
+    const ch = rawLine[start];
+    if (ch === " " || ch === "\t" || ch === ">" || ch === "*" || ch === "-") start += 1;
+    else break;
+  }
+  const trimmed = rawLine.slice(start).trimEnd();
+  if (trimmed.length < EXPLICIT_DELIVERABLE_PREFIX.length + 1) return null;
+  if (!trimmed.endsWith("]")) return null;
+  if (trimmed.slice(0, EXPLICIT_DELIVERABLE_PREFIX.length).toLowerCase() !== EXPLICIT_DELIVERABLE_PREFIX) {
+    return null;
+  }
+  const inner = trimmed.slice(EXPLICIT_DELIVERABLE_PREFIX.length, -1);
+  const p1 = inner.indexOf("|");
+  if (p1 < 0) return null;
+  const p2 = inner.indexOf("|", p1 + 1);
+  if (p2 < 0) return null;
+  const kind = inner.slice(0, p1).trim().toLowerCase().slice(0, 40);
+  const title = inner.slice(p1 + 1, p2).trim().slice(0, 200);
+  let url = inner.slice(p2 + 1).trim();
+  if (/^(?:https?:\/\/|hub:\/\/files\/)/i.test(url)) {
+    url = url.replace(TRAILING_URL_PUNCT_RE, "");
+  }
+  if (!kind || !title || !url) return null;
+  return { kind, title, url };
+}
+
+// 线性时间、无 ReDoS 风险的结构化交付物提取（显式 [DELIVERABLE: kind | title | ref] 行优先，其次 GitHub PR/Issue/Commit URL）。
+export function extractDeliverables(text) {
+  if (typeof text !== "string" || !text.trim()) return [];
+  const bounded = text.length > MAX_DELIVERABLE_SCAN_LEN ? text.slice(0, MAX_DELIVERABLE_SCAN_LEN) : text;
+  const byUrl = new Map();
+
+  for (const rawLine of bounded.split(/\r?\n/)) {
+    if (byUrl.size >= MAX_EXTRACTED_DELIVERABLES) break;
+    const item = parseExplicitDeliverableLine(rawLine);
+    if (!item || byUrl.has(item.url)) continue;
+    byUrl.set(item.url, item);
+  }
+
+  GITHUB_DELIVERABLE_URL_RE.lastIndex = 0;
+  for (const m of bounded.matchAll(GITHUB_DELIVERABLE_URL_RE)) {
+    if (byUrl.size >= MAX_EXTRACTED_DELIVERABLES) break;
+    const owner = m[1];
+    const repo = m[2];
+    const kindWord = m[3].toLowerCase();
+    const refId = m[4];
+    const url = m[0].replace(TRAILING_URL_PUNCT_RE, "");
+    if (!url || url.length > MAX_DELIVERABLE_LINE_LEN || byUrl.has(url)) continue;
+
+    if (kindWord === "pull") {
+      if (!/^\d+$/.test(refId)) continue;
+      byUrl.set(url, { kind: "pr", title: `PR #${refId} (${owner}/${repo})`, url });
+    } else if (kindWord === "issues") {
+      if (!/^\d+$/.test(refId)) continue;
+      byUrl.set(url, { kind: "issue", title: `Issue #${refId} (${owner}/${repo})`, url });
+    } else if (kindWord === "commit") {
+      if (!/^[0-9a-f]{7,40}$/i.test(refId)) continue;
+      byUrl.set(url, { kind: "commit", title: `Commit ${refId.slice(0, 8)} (${owner}/${repo})`, url });
+    }
+  }
+
+  return [...byUrl.values()];
+}

@@ -601,6 +601,7 @@ export class TaskService {
             max_rounds: coordConfig.max_rounds,
             max_subtasks: coordConfig.max_subtasks,
             allowed_agents: coordConfig.allowed_agents,
+            wake_policy: coordConfig.wake_policy || "all",
             deadline_sec: deadlineSec,
             deadline_at: now + deadlineSec * 1000,
             guide_offset: finalInputText.length,
@@ -933,7 +934,9 @@ export class TaskService {
         messageId: msg.id,
         ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
       });
-      return this.getTaskDetail(task.id, { includeContextHistory: false });
+      const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
+      this.coordinatorService?.handleTaskBlockedInTx?.(detail, { now });
+      return detail;
     });
   }
 
@@ -1009,7 +1012,9 @@ export class TaskService {
         messageId: msg.id,
         ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
       });
-      return this.getTaskDetail(task.id, { includeContextHistory: false });
+      const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
+      this.coordinatorService?.handleTaskBlockedInTx?.(detail, { now });
+      return detail;
     });
   }
 
@@ -1855,11 +1860,13 @@ export class TaskService {
       if (task.run_id && typeof this.store.getWorkflowRun === "function") {
         const run = this.store.getWorkflowRun(task.run_id);
         if (run) {
-          const curIdx = Number(run.current_step_index ?? 0);
-          const curTaskIds = run.step_states?.[curIdx]?.task_ids || [];
+          const isDag = Array.isArray(run.steps) && run.steps.some((s) => Array.isArray(s?.depends_on));
+          const stepIdx = isDag ? Number(task.step_index) : Number(run.current_step_index ?? 0);
+          const curTaskIds = run.step_states?.[stepIdx]?.task_ids || [];
           const isCurrentStepTask =
             run.status === "paused_error" &&
-            Number(task.step_index) === curIdx &&
+            Number(task.step_index) === stepIdx &&
+            (!isDag || run.step_states?.[stepIdx]?.status === "paused_error") &&
             Array.isArray(curTaskIds) &&
             curTaskIds.includes(task.id);
           if (!isCurrentStepTask) {
