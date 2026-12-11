@@ -307,7 +307,7 @@ export function createInProcessDeviceClient({
       return { ok: true, task };
     },
 
-    async heartbeat(taskId, { progress = {}, leaseSec, claimToken, claim_token } = {}) {
+    async heartbeat(taskId, { progress = {}, leaseSec, claimToken, claim_token, ackSteerIds, ack_steer_ids } = {}) {
       const existing = assertTaskOperable(taskId);
       const task = wrapServiceCall(() =>
         taskService.heartbeat(taskId, {
@@ -317,9 +317,10 @@ export function createInProcessDeviceClient({
           leaseSec,
           actor: deviceActor,
           requireClaimTokenOnRetry: true,
+          ackSteerIds: ackSteerIds ?? ack_steer_ids ?? [],
         })
       );
-      return { ok: true, task };
+      return { ok: true, task, pending_steers: task.pending_steers || [] };
     },
 
     async complete(taskId, payload = {}) {

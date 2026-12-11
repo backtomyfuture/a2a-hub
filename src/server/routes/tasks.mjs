@@ -98,8 +98,16 @@ export async function handleTaskRoutes(ctx) {
     if (summarizeBy && toList.length < 2) {
       return sendError(res, 400, "指定 summarize_by 自动汇总时，请至少选择 2 位执行 Agent", "summarize_requires_multiple_targets");
     }
+    const idempotencyKey = String(body.client_token || body.idempotency_key || req.headers["idempotency-key"] || "").trim();
     if (workflowService && summarizeBy && toList.length >= 2) {
-      const forbidden = controlKeysIn(body.params || {});
+      const paramsForControlCheck = body.params && typeof body.params === "object" && !Array.isArray(body.params)
+        ? (() => {
+            const copy = { ...body.params };
+            delete copy.receipt_schema;
+            return copy;
+          })()
+        : (body.params || {});
+      const forbidden = controlKeysIn(paramsForControlCheck);
       if (forbidden.length) {
         return sendError(res, 400, `任务参数严禁包含执行控制字段: ${forbidden.join(", ")}`, "exec_control_key_forbidden");
       }
@@ -123,6 +131,10 @@ export async function handleTaskRoutes(ctx) {
         model: body.model || "",
         thinkingLevel: body.thinking_level !== undefined ? body.thinking_level : (body.thinkingLevel ?? ""),
         workspace: body.workspace ?? "",
+        isolation: body.isolation ?? "",
+        baseRef: body.base_ref ?? body.baseRef ?? "",
+        receiptSchema: body.receipt_schema ?? body.receiptSchema ?? null,
+        idempotencyKey,
         timeoutSec: body.timeout_sec,
         maxRetries: body.max_retries,
       });
@@ -139,12 +151,15 @@ export async function handleTaskRoutes(ctx) {
       model: body.model || "",
       thinkingLevel: body.thinking_level !== undefined ? body.thinking_level : (body.thinkingLevel ?? ""),
       workspace: body.workspace ?? "",
+      isolation: body.isolation ?? "",
+      baseRef: body.base_ref ?? body.baseRef ?? "",
+      receiptSchema: body.receipt_schema ?? body.receiptSchema ?? null,
       priority: body.priority,
       contextId: body.context_id || "",
       parentTaskId: body.parent_task_id || null,
       source: rawSource,
       scheduleId: null,
-      idempotencyKey: body.client_token || body.idempotency_key || req.headers["idempotency-key"] || "",
+      idempotencyKey,
       timeoutSec: body.timeout_sec,
       maxRetries: body.max_retries,
       coordinator: body.coordinator,
@@ -247,7 +262,7 @@ export async function handleTaskRoutes(ctx) {
     return sendJson(res, 201, { ok: true, ...result });
   }
 
-  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/(claim|heartbeat|complete|fail|ask|auth|reply|cancel)$/.exec(pathname);
+  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/(claim|heartbeat|complete|fail|ask|auth|reply|steer|cancel)$/.exec(pathname);
   if (method === "POST" && m) {
     const [, taskId, action] = m;
     const existing = store.getTask(taskId);
@@ -274,10 +289,11 @@ export async function handleTaskRoutes(ctx) {
           claimToken,
           progress: body.progress || {},
           leaseSec: body.lease_sec,
+          ackSteerIds: body.ack_steer_ids ?? body.ackSteerIds ?? [],
           actor,
           requireClaimTokenOnRetry: true,
         });
-        return sendJson(res, 200, { ok: true, task });
+        return sendJson(res, 200, { ok: true, task, pending_steers: task.pending_steers || [] });
       }
       if (action === "complete") {
         const task = taskService.complete(taskId, {
@@ -288,6 +304,7 @@ export async function handleTaskRoutes(ctx) {
           artifacts: body.artifacts || [],
           deliverables: body.deliverables || [],
           data: body.data || {},
+          transfer: body.transfer ?? null,
           usage: body.usage || null,
           attachments: body.attachments || [],
           flowAction: body.flow_action !== undefined ? body.flow_action : body.flowAction,
@@ -344,14 +361,35 @@ export async function handleTaskRoutes(ctx) {
       if (!actorCanControlTaskAsSender(actor, existing)) {
         return sendError(res, 403, "仅机主或任务发起方可补充回复", "forbidden");
       }
+      const idempotencyKey = String(body.idempotency_key || body.client_token || req.headers["idempotency-key"] || "").trim();
       const task = taskService.reply(taskId, {
         fromNode: actor.id,
         body: body.body ?? body.text ?? body.answer ?? "",
         data: body.data || {},
         attachments: body.attachments || [],
+        requestId: body.request_id ?? body.requestId ?? "",
+        idempotencyKey,
         actor,
       });
       return sendJson(res, 200, { ok: true, task });
+    }
+
+    if (action === "steer") {
+      if (!actorCanControlTaskAsSender(actor, existing)) {
+        return sendError(res, 403, "仅机主或任务发起方可对运行中任务纠偏", "forbidden");
+      }
+      const forbidden = controlKeysIn(body);
+      if (forbidden.length) {
+        return sendError(res, 400, `请求参数严禁包含执行控制字段: ${forbidden.join(", ")}`, "exec_control_key_forbidden");
+      }
+      const idempotencyKey = String(body.idempotency_key || body.client_token || req.headers["idempotency-key"] || "").trim();
+      const result = taskService.steerTask(taskId, {
+        fromNode: actor.id,
+        text: body.text ?? body.note ?? body.body ?? "",
+        actor,
+        idempotencyKey,
+      });
+      return sendJson(res, 200, { ok: true, ...result });
     }
 
     if (action === "cancel") {
@@ -361,6 +399,27 @@ export async function handleTaskRoutes(ctx) {
       const task = taskService.cancel(taskId, { fromNode: actor.id, reason: body.reason || "" });
       return sendJson(res, 200, { ok: true, task });
     }
+  }
+
+  m = /^\/api\/v1\/pending-requests\/([A-Za-z0-9._-]+)\/reply$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (actor.kind === "anonymous") return sendError(res, 401, "未认证", "unauthorized");
+    if (actor.kind === "device") return sendError(res, 403, "电脑宿主凭据不可回复提问", "forbidden");
+    const body = await readJsonBody(req);
+    const forbidden = controlKeysIn(body);
+    if (forbidden.length) {
+      return sendError(res, 400, `请求参数严禁包含执行控制字段: ${forbidden.join(", ")}`, "exec_control_key_forbidden");
+    }
+    const idempotencyKey = String(body.idempotency_key || body.client_token || req.headers["idempotency-key"] || "").trim();
+    const task = taskService.replyPendingRequest(m[1], {
+      fromNode: actor.id,
+      body: body.body ?? body.text ?? body.answer ?? "",
+      data: body.data || {},
+      attachments: body.attachments || [],
+      actor,
+      idempotencyKey,
+    });
+    return sendJson(res, 200, { ok: true, task });
   }
 
   m = /^\/api\/v1\/approvals\/([A-Za-z0-9._-]+)\/decide$/.exec(pathname);

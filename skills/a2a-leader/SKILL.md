@@ -76,7 +76,7 @@ Content-Type: application/json
      - MCP：`a2a_dispatch_task({ to: ["worker-a"], context_id: "<ctx>", parent_task_id: "<round_task_id>", title: "...", input_text: "..." })`
      - REST：`POST /api/v1/tasks` `{ "to": ["worker-a"], "context_id": "<ctx>", "parent_task_id": "<round_task_id>", ... }`
      - CLI：`ah task create --to worker-a --context <ctx> --parent <round_task_id> --attach hub://files/<id> --text "..."`
-  2. 派出本轮所需子任务后，立即调用 `complete` 提交简短回执（可写明阶段进展与下轮计划，中台会在下一轮以 `【你上一轮的进度记录】` 自动回带）并退出休眠等待；若目标要求指定特定模型或思考等级，派单须显式传 `model` / `thinking_level`（第 1 轮指引已附带各节点默认/可选模型与对应思考原词，省略将退回节点默认模型）。中台会在**全部子任务终态**（`completed`/`failed`/`rejected`/`canceled`）后原子唤醒生成下一轮任务：
+  2. 派出本轮所需子任务后，立即调用 `complete` 提交简短回执（可写明阶段进展与下轮计划，中台会在下一轮以 `【你上一轮的进度记录】` 自动回带）并退出休眠等待，严禁在工作轮次内 sleep、轮询或等待子任务状态；若目标要求指定特定模型或思考等级，派单须显式传 `model` / `thinking_level`（第 1 轮指引已附带各节点默认/可选模型与对应思考原词，省略将退回节点默认模型）。中台会在**全部子任务终态**（`completed`/`failed`/`rejected`/`canceled`）后原子唤醒生成下一轮任务：
      - **双向附件引用中转（Pass-by-Reference）**：第 2..N 轮中，超 1500 字原始目标自动保存/复用 `coord_goal.md`、超 600 字外部检查数据复用 `coord_external_data.md`、超 1500 字单子任务产出独立打包为 `r{round}_{agent}_{shortId}.md`（正文仅附 400 字预览且严格闭合围栏），超 6000 字整轮汇总生成 `coord_round_{round}_handoff.md`，历史轮次速览亦附带前轮关键 `.md` 附件索引；负责人可使用 `--attach hub://files/<id>`（CLI）或 `attachments: ["hub://files/<id>"]`（MCP/REST）零拷贝转发长材料给下游子任务，避免在指令正文中整篇复述。
   3. 协作子任务认领默认不注入全线程 `context_history`（请由负责人在 `input_text` 中精准下发所需背景，保障独立评审隔离并节省上下文）；活跃协作子任务的终态由下一轮唤醒统一承载，不再重复出现在 `leader_updates`（仅 `input-required`/`auth-required` 或 `full=true` 可见）。本地 CLI 同线程 `--resume` 续聊同样跳过重复历史灌入，切换模型时自动启用全新会话避免串台。
   4. 严禁私下通过 SSH 或本地脚本直连其他节点；最后 1 轮（`round >= max_rounds`）禁止再派子任务，必须直接输出最终结论并提交 `complete` 完成闭环；0 子任务提交 `complete` 即视为协作正常闭环。

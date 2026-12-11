@@ -299,7 +299,8 @@ export function normalizePlaybookSteps(rawSteps) {
 
     const rawParams = raw.params && typeof raw.params === "object" && !Array.isArray(raw.params) ? raw.params : null;
     if (rawParams) {
-      const forbidden = controlKeysIn(rawParams);
+      const { receipt_schema: _ignoredReceiptSchema, ...paramsForControl } = rawParams;
+      const forbidden = controlKeysIn(paramsForControl);
       if (forbidden.length) {
         const err = new Error(`第 ${idx + 1} 步参数严禁包含执行控制字段: ${forbidden.join(", ")}`);
         err.statusCode = 400;

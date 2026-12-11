@@ -5,6 +5,7 @@ export {
   collectTaskAttachments,
   collectTaskDeliverables,
   evaluateReceiptQuality,
+  evaluateReceiptSchemaValidation,
   normalizeDeliverables,
   normalizeStructuredConfirmFields,
   presentThreadForReader,

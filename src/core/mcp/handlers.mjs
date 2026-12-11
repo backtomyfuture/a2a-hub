@@ -5,7 +5,8 @@ import { isCoordinatorRequested } from "../coordinator-service.mjs";
 import { suggestAgentsForPlaybook } from "../playbooks.mjs";
 import { buildDispatchWarnings, buildHubBrief } from "../hub-health.mjs";
 import { DEPRECATED_HUB_TEMPLATE_KEYS, HUB_SCHEDULE_OWNER } from "../schedules.mjs";
-import { TERMINAL_STATES } from "../task-service.mjs";
+import { computeIdempotencyHash, readIdempotencyWithHash, saveIdempotencyWithHash, TERMINAL_STATES } from "../task-service.mjs";
+import { normalizeReceiptTransfer } from "../receipt-schema.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../thinking.mjs";
 import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "../access.mjs";
 import { extractHubFileId, guessMimeByFilename, MCP_INLINE_MAX_BYTES, inlineUploadTooLargeMessage } from "../../store/files.mjs";
@@ -18,6 +19,7 @@ import {
   collectTaskAttachments,
   collectTaskDeliverables,
   evaluateReceiptQuality,
+  evaluateReceiptSchemaValidation,
 } from "./present.mjs";
 import { clampWaitSec, makeToolError } from "./util.mjs";
 
@@ -279,6 +281,7 @@ function compactThreadTaskSummary(task) {
     title: task.title || "",
     state: task.state,
     receipt_quality: task.receipt_quality ?? null,
+    ...(task.receipt_schema_validation ? { receipt_schema_validation: task.receipt_schema_validation } : {}),
     deliverables: Array.isArray(task.deliverables) ? task.deliverables : [],
     summary: String(task.receipt?.summary || task.receipt?.text || "").slice(0, 240),
     created_at: task.created_at,
@@ -314,6 +317,7 @@ function inspectTaskView(ctx, args) {
     mine: tagged.mine,
     state: tagged.state,
     receipt_quality: evaluateReceiptQuality(tagged),
+    ...(tagged.receipt_schema_validation ? { receipt_schema_validation: tagged.receipt_schema_validation } : {}),
     receipt_text: String(tagged.receipt?.text || tagged.receipt?.summary || ""),
     attachments: collectTaskAttachments(tagged),
     deliverables: collectTaskDeliverables(tagged),
@@ -504,14 +508,29 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         throw makeToolError("负责人异步协作不可与 relay_from_task_id 同时使用", "coordinator_incompatible_with_relay", 400);
       }
       if (!ctx.workflowService) throw makeToolError("WorkflowService 未就绪", "no_workflow_service", 500);
-      const idemScope = `dispatch_mcp:${fromNode}`;
-      const cachedRelay = idempotencyKey && typeof store.getIdempotency === "function"
-        ? store.getIdempotency(idemScope, idempotencyKey)
-        : null;
-      if (cachedRelay) {
-        dispatched = { ...cachedRelay, idempotent: true };
-      } else {
-        dispatched = ctx.workflowService.relayFromTask(relayFromTaskId, {
+      const idemScope = `relay_mcp:${fromNode}`;
+      const relayPayload = {
+        relayFromTaskId,
+        to: args.to,
+        title: args.title || "",
+        instruction: args.input_text ?? args.instruction ?? "",
+        summarizeBy: args.summarize_by || "",
+        summarizePrompt: args.summarize_prompt || "",
+        summarizeModel: args.summarize_model || "",
+        summarizeThinkingLevel: args.summarize_thinking_level ?? "",
+        attachments: Array.isArray(args.attachments) ? args.attachments : [],
+        priority: args.priority ?? null,
+        model: args.model || "",
+        thinkingLevel: args.thinking_level ?? "",
+        workspace: args.workspace ?? "",
+        timeoutSec: args.timeout_sec ?? null,
+        maxRetries: args.max_retries ?? null,
+      };
+      const idemHash = idempotencyKey ? computeIdempotencyHash(relayPayload) : "";
+      dispatched = store.transaction(() => {
+        const cachedRelay = readIdempotencyWithHash(store, idemScope, idempotencyKey, idemHash);
+        if (cachedRelay) return cachedRelay;
+        const res = ctx.workflowService.relayFromTask(relayFromTaskId, {
           fromNode,
           to: args.to,
           title: args.title || "",
@@ -529,10 +548,9 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
           ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
         });
-        if (idempotencyKey && typeof store.saveIdempotency === "function") {
-          store.saveIdempotency(idemScope, idempotencyKey, dispatched);
-        }
-      }
+        if (idempotencyKey) saveIdempotencyWithHash(store, idemScope, idempotencyKey, idemHash, res);
+        return res;
+      });
     } else {
       const rawTo = Array.isArray(args.to) ? args.to : args.to ? [args.to] : [];
       const uniqTo = [...new Set(rawTo.map((x) => String(x || "").trim()).filter(Boolean))];
@@ -546,37 +564,30 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       }
 
       if (ctx.workflowService && summarizeBy && uniqTo.length >= 2) {
-        const idemScope = `dispatch_mcp:${fromNode}`;
-        const cachedWf = idempotencyKey && typeof store.getIdempotency === "function"
-          ? store.getIdempotency(idemScope, idempotencyKey)
-          : null;
-        if (cachedWf) {
-          dispatched = { ...cachedWf, idempotent: true };
-        } else {
-          dispatched = ctx.workflowService.startParallelSummarize({
-            fromNode,
-            to: uniqTo,
-            summarizeBy,
-            summarizePrompt: args.summarize_prompt || "",
-            summarizeModel: args.summarize_model || "",
-            summarizeThinkingLevel: args.summarize_thinking_level ?? "",
-            title: args.title || "",
-            inputText: args.input_text ?? args.prompt ?? "",
-            params: args.params || {},
-            attachments: Array.isArray(args.attachments) ? args.attachments : [],
-            actor: ctx.rawActor,
-            contextId: args.context_id || "",
-            priority: args.priority,
-            model: args.model || "",
-            thinkingLevel: args.thinking_level ?? "",
-            workspace: args.workspace ?? "",
-            ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
-            ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
-          });
-          if (idempotencyKey && typeof store.saveIdempotency === "function") {
-            store.saveIdempotency(idemScope, idempotencyKey, dispatched);
-          }
-        }
+        dispatched = ctx.workflowService.startParallelSummarize({
+          fromNode,
+          to: uniqTo,
+          summarizeBy,
+          summarizePrompt: args.summarize_prompt || "",
+          summarizeModel: args.summarize_model || "",
+          summarizeThinkingLevel: args.summarize_thinking_level ?? "",
+          title: args.title || "",
+          inputText: args.input_text ?? args.prompt ?? "",
+          params: args.params || {},
+          attachments: Array.isArray(args.attachments) ? args.attachments : [],
+          actor: ctx.rawActor,
+          contextId: args.context_id || "",
+          priority: args.priority,
+          model: args.model || "",
+          thinkingLevel: args.thinking_level ?? "",
+          workspace: args.workspace ?? "",
+          isolation: args.isolation ?? "",
+          baseRef: args.base_ref ?? "",
+          receiptSchema: args.receipt_schema ?? null,
+          idempotencyKey,
+          ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
+          ...(args.max_retries !== undefined ? { maxRetries: args.max_retries } : {}),
+        });
       } else {
         dispatched = taskService.dispatchTasks({
           fromNode,
@@ -592,6 +603,9 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           model: args.model || "",
           thinkingLevel: args.thinking_level ?? "",
           workspace: args.workspace ?? "",
+          isolation: args.isolation ?? "",
+          baseRef: args.base_ref ?? "",
+          receiptSchema: args.receipt_schema ?? args.params?.receipt_schema ?? null,
           params: args.params || {},
           attachments: Array.isArray(args.attachments) ? args.attachments : [],
           actor: ctx.rawActor,
@@ -1042,8 +1056,27 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
   if (toolName === "a2a_reply_task") {
     const taskId = String(args.task_id || "").trim();
     const contextIdInput = String(args.context_id || "").trim();
+    const requestId = String(args.request_id || "").trim();
+    const idempotencyKey = String(args.idempotency_key || "").trim();
     const action = String(args.action || "reply").trim().toLowerCase();
     const fromNode = ctx.agentId;
+
+    if (action === "steer_task") {
+      if (!taskId) throw makeToolError("action=steer_task 必须提供 task_id", "missing_task_id", 400);
+      const targetTask = store.getTask(taskId);
+      if (!targetTask) throw makeToolError("任务不存在", "not_found", 404);
+      if (!actorCanControlTaskAsSender(ctx.rawActor, targetTask)) {
+        throw makeToolError("仅机主或任务发起方可对运行中任务纠偏", "forbidden", 403);
+      }
+      const note = String(args.note ?? args.body ?? args.reason ?? "").trim();
+      const res = taskService.steerTask(taskId, {
+        fromNode,
+        text: note,
+        actor: ctx.rawActor,
+        idempotencyKey,
+      });
+      return { ok: true, action: "steer_task", ...res };
+    }
 
     if (action === "steer" || action === "stop" || action === "continue") {
       const coordSvc = taskService.coordinatorService;
@@ -1127,8 +1160,20 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       throw makeToolError(`不支持的 action: ${action}`, "invalid_action", 400);
     }
 
-    if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
     const body = String(args.body ?? args.reason ?? args.note ?? "").trim();
+    if (action === "reply" && !taskId && requestId) {
+      if (!body) throw makeToolError("回复内容 body 不能为空", "missing_body", 400);
+      const task = taskService.replyPendingRequest(requestId, {
+        fromNode,
+        body,
+        attachments: Array.isArray(args.attachments) ? args.attachments : [],
+        actor: ctx.rawActor,
+        idempotencyKey,
+      });
+      return { ok: true, task };
+    }
+
+    if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
     if (!body && action === "reply") throw makeToolError("回复内容 body 不能为空", "missing_body", 400);
 
     const existing = store.getTask(taskId);
@@ -1146,6 +1191,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       body,
       attachments: Array.isArray(args.attachments) ? args.attachments : [],
       actor: ctx.rawActor,
+      requestId,
+      idempotencyKey,
     });
     return { ok: true, task };
   }
@@ -1280,7 +1327,14 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       const text = String(args.text || "").trim();
       const hasAtts = Array.isArray(args.attachments) && args.attachments.length > 0;
       const hasDelivs = Array.isArray(args.deliverables) && args.deliverables.length > 0;
-      if (!summary && !text && !hasAtts && !hasDelivs) {
+      const hasData = Array.isArray(args.data)
+        ? args.data.length > 0
+        : Boolean(
+            args.data && typeof args.data === "object" &&
+            Object.values(args.data).some((v) => v !== undefined && v !== null && v !== "")
+          );
+      const hasTransfer = normalizeReceiptTransfer(args.transfer, { strict: false }) !== null;
+      if (!summary && !text && !hasAtts && !hasDelivs && !hasData && !hasTransfer) {
         throw makeToolError("status=completed 时请提供 summary 或 text", "missing_summary", 400);
       }
       const task = taskService.complete(taskId, {
@@ -1288,6 +1342,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         claimToken,
         summary: summary || text.slice(0, 200),
         text,
+        data: args.data !== null && typeof args.data === "object" ? args.data : {},
+        transfer: args.transfer ?? null,
         deliverables: Array.isArray(args.deliverables) ? args.deliverables : [],
         attachments: Array.isArray(args.attachments) ? args.attachments : [],
         flowAction: args.flow_action !== undefined ? args.flow_action : args.flowAction,

@@ -2,7 +2,8 @@
 // 统一处理单/多节点派单、幂等去重、认领租约、上下文历史汇总、Chase 提问回复、
 // 机主审批放行与 Leader 增量水位消费；全部状态变更都在单事务中完成。
 
-import { actorCanAccessFile } from "./access.mjs";
+import crypto from "node:crypto";
+import { actorCanAccessFile, actorCanControlTaskAsSender } from "./access.mjs";
 import { randomId, serializeMessage, serializeTask, serializeTaskSummary } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
@@ -22,13 +23,58 @@ import {
   summarizeThreadCoordinators,
 } from "./coordinator-service.mjs";
 import {
+  normalizeReceiptSchema,
+  normalizeReceiptTransfer,
+  validateReceiptDataAgainstSchema,
+} from "./receipt-schema.mjs";
+import {
   collectTaskDeliverables,
   evaluateReceiptQuality,
+  evaluateReceiptSchemaValidation,
   normalizeDeliverables,
   normalizeStructuredConfirmFields,
 } from "./task-present.mjs";
+
+export const MAX_STEERS_PER_TASK = 5;
+
+function canonicalizeForIdemHash(val) {
+  if (val === null || val === undefined) return null;
+  if (Array.isArray(val)) return val.map(canonicalizeForIdemHash);
+  if (typeof val === "object") {
+    const out = {};
+    for (const k of Object.keys(val).sort()) {
+      if (val[k] !== undefined) out[k] = canonicalizeForIdemHash(val[k]);
+    }
+    return out;
+  }
+  return val;
+}
+
+export function computeIdempotencyHash(payload) {
+  return crypto.createHash("sha256").update(JSON.stringify(canonicalizeForIdemHash(payload))).digest("hex");
+}
+
+export function readIdempotencyWithHash(store, scope, key, hash) {
+  const cleanKey = String(key || "").trim();
+  if (!cleanKey || typeof store?.getIdempotency !== "function") return null;
+  const cached = store.getIdempotency(scope, cleanKey);
+  if (!cached) return null;
+  if (cached && typeof cached === "object" && cached.__idem_v === 1) {
+    if (cached.hash && hash && cached.hash !== hash) {
+      throw makeHttpError("幂等键已用于不同请求参数，请更换 idempotency_key", 409, "idempotency_key_conflict");
+    }
+    return { ...(cached.response && typeof cached.response === "object" ? cached.response : {}), idempotent: true };
+  }
+  return { ...(cached && typeof cached === "object" ? cached : {}), idempotent: true };
+}
+
+export function saveIdempotencyWithHash(store, scope, key, hash, response) {
+  const cleanKey = String(key || "").trim();
+  if (!cleanKey || typeof store?.saveIdempotency !== "function") return;
+  store.saveIdempotency(scope, cleanKey, { __idem_v: 1, hash: String(hash || ""), response });
+}
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
-import { validateWorkspaceName } from "./workspace.mjs";
+import { validateGitBaseRef, validateWorkspaceIsolation, validateWorkspaceName } from "./workspace.mjs";
 
 export const A2A_STATES = new Set([
   "submitted",
@@ -387,9 +433,11 @@ export class TaskService {
       includeContextHistory && !skipContextHistory
         ? this.buildContextHistory(task.context_id, task.id)
         : [];
+    const schemaValidation = evaluateReceiptSchemaValidation(task);
     return {
       ...task,
       receipt_quality: evaluateReceiptQuality(task),
+      ...(schemaValidation ? { receipt_schema_validation: schemaValidation } : {}),
       deliverables: collectTaskDeliverables(task),
       messages,
       context_history,
@@ -409,6 +457,11 @@ export class TaskService {
     thinkingLevel = "",
     thinking_level = "",
     workspace = "",
+    isolation = "",
+    baseRef = "",
+    base_ref = "",
+    receiptSchema = null,
+    receipt_schema = null,
     priority = 5,
     contextId = "",
     parentTaskId = null,
@@ -437,18 +490,26 @@ export class TaskService {
       throw makeHttpError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
     }
     const normWorkspace = validateWorkspaceName(workspace);
+    const normIsolation = validateWorkspaceIsolation(isolation !== "" ? isolation : params?.isolation);
+    const rawBaseRef = baseRef !== "" ? baseRef : (base_ref !== "" ? base_ref : (params?.base_ref ?? ""));
+    const normBaseRef = validateGitBaseRef(rawBaseRef);
+    const rawReceiptSchema = receiptSchema ?? receipt_schema ?? params?.receipt_schema ?? null;
+    const normReceiptSchema = normalizeReceiptSchema(rawReceiptSchema);
 
-    const forbidden = controlKeysIn(params);
+    // 剥离合法声明的 receipt_schema 再做 EXEC_CONTROL_KEYS 扫描，避免业务 Schema 定义如 thinking/command 等属性名被误拦。
+    const paramsForControlCheck = params && typeof params === "object" && !Array.isArray(params)
+      ? (() => {
+          const copy = { ...params };
+          delete copy.receipt_schema;
+          return copy;
+        })()
+      : params;
+    const forbidden = controlKeysIn(paramsForControlCheck);
     if (forbidden.length) {
       throw makeHttpError(`任务参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
     }
 
     const scope = `dispatch:${fromNode}`;
-    if (idempotencyKey) {
-      const cached = this.store.getIdempotency(scope, idempotencyKey);
-      if (cached) return { ...cached, idempotent: true };
-    }
-
     const hasCoordinatorReq = isCoordinatorRequested(coordinator);
     const reqContextId = String(contextId || "").trim();
     const safePriority = Math.min(Math.max(Number(priority || 5), 1), 10);
@@ -461,6 +522,30 @@ export class TaskService {
       const cleanBaseParams = stripUntrustedCoordinatorParams(params);
       delete cleanBaseParams._timeout_explicit;
       const rawParentTaskId = parentTaskId ? String(parentTaskId).trim() : "";
+      const idemHash = idempotencyKey
+        ? computeIdempotencyHash({
+            to: targets,
+            title: String(title || ""),
+            inputText: String(inputText || ""),
+            params: cleanBaseParams,
+            attachments: Array.isArray(attachments) ? attachments : [],
+            model: String(model || ""),
+            thinking: normThinking,
+            workspace: normWorkspace,
+            isolation: normIsolation,
+            baseRef: normBaseRef,
+            receiptSchema: normReceiptSchema,
+            priority: safePriority,
+            timeoutSec: hasExplicitTimeout ? safeTimeout : null,
+            maxRetries: hasExplicitMaxRetries ? Number(maxRetries) : null,
+            contextId: reqContextId,
+            parentTaskId: rawParentTaskId,
+            coordinator: coordinator ?? null,
+            summarizeBy: String(summarizeBy || ""),
+          })
+        : "";
+      const cachedDispatch = readIdempotencyWithHash(this.store, scope, idempotencyKey, idemHash);
+      if (cachedDispatch) return cachedDispatch;
       const rawParentTask = rawParentTaskId ? this.store.getTask(rawParentTaskId) : null;
 
       // 统一入口归属与防绕过：发件人正处于未终态协作轮次时，中台强制归属或拦阻旁路（同时放行既有静态流的续派）
@@ -584,6 +669,13 @@ export class TaskService {
           ...cleanBaseParams,
           ...(hasExplicitTimeout ? { _timeout_explicit: true } : {}),
         };
+        // 零迁移落库：仅在 worktree 隔离、显式指定 base_ref 或声明 receipt_schema 时写入 params_json
+        if (normIsolation === "worktree") finalParams.isolation = "worktree";
+        else delete finalParams.isolation;
+        if (normBaseRef) finalParams.base_ref = normBaseRef;
+        else delete finalParams.base_ref;
+        if (normReceiptSchema) finalParams.receipt_schema = normReceiptSchema;
+        else delete finalParams.receipt_schema;
         if (coordConfig) {
           const deadlineSec = Number(coordConfig.deadline_sec || DEFAULT_COORDINATOR_DEADLINE_SEC);
           const validExtOffset =
@@ -632,6 +724,7 @@ export class TaskService {
           });
         } else if (subtaskCtx) {
           finalParams._coord_subtask = { ...subtaskCtx.subtaskMeta };
+          if (subtaskCtx.rootRequireApproval) finalParams.require_approval = true;
         }
 
         const task = this._createTaskRecordInTx({
@@ -680,7 +773,7 @@ export class TaskService {
           : {}),
       };
       if (idempotencyKey) {
-        this.store.saveIdempotency(scope, idempotencyKey, result);
+        saveIdempotencyWithHash(this.store, scope, idempotencyKey, idemHash, result);
       }
       return result;
     });
@@ -838,7 +931,7 @@ export class TaskService {
     }
   }
 
-  heartbeat(taskId, { actorId, claimToken = null, progress = {}, leaseSec, actor = null, requireClaimTokenOnRetry = false } = {}) {
+  heartbeat(taskId, { actorId, claimToken = null, progress = {}, leaseSec, ackSteerIds = [], actor = null, requireClaimTokenOnRetry = false } = {}) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
@@ -853,7 +946,19 @@ export class TaskService {
       const now = Date.now();
       const safeLease = this._resolveLeaseSec(leaseSec, task.timeout_sec);
       const leaseUntil = now + safeLease * 1000;
-      const mergedProgress = { ...(task.progress || {}), ...(progress && typeof progress === "object" ? progress : {}), updated_at: now };
+      const { pending_steers: _ignoredPendingSteers, ...safeProgress } = progress && typeof progress === "object" ? progress : {};
+      const ackSet = new Set((Array.isArray(ackSteerIds) ? ackSteerIds : []).map((x) => String(x || "").trim()).filter(Boolean));
+      const existingSteers = Array.isArray(task.progress?.pending_steers) ? task.progress.pending_steers : [];
+      const remainingSteers = ackSet.size > 0
+        ? existingSteers.filter((s) => !ackSet.has(String(s?.steer_id || "")))
+        : existingSteers;
+      const mergedProgress = {
+        ...(task.progress || {}),
+        ...safeProgress,
+        updated_at: now,
+      };
+      if (remainingSteers.length > 0) mergedProgress.pending_steers = remainingSteers;
+      else delete mergedProgress.pending_steers;
 
       this._stmt(`
         UPDATE tasks SET lease_until = ?, progress_json = ?, updated_at = ? WHERE id = ?
@@ -864,8 +969,129 @@ export class TaskService {
         ...task,
         lease_until: leaseUntil,
         progress: mergedProgress,
+        pending_steers: remainingSteers,
         updated_at: now,
       };
+    });
+  }
+
+  // 运行中任务纠偏（Issue #151）：仅 working 态且目标 Worker 支持 native/restart steer 时放行；
+  // 不修改 context_id / parent_task_id / 负责人配额或轮次归属。
+  steerTask(taskId, { fromNode = "owner", text = "", actor = null, idempotencyKey = "" } = {}) {
+    const cleanText = String(text || "").trim().slice(0, 16000);
+    if (!cleanText) {
+      throw makeHttpError("纠偏内容 text 不能为空", 400, "missing_text");
+    }
+    const idemKey = String(idempotencyKey || "").trim();
+    const idemScope = `steer:${fromNode}:${taskId}`;
+    const idemHash = idemKey ? computeIdempotencyHash({ taskId: String(taskId), text: cleanText }) : "";
+    return this.store.transaction(() => {
+      const cached = readIdempotencyWithHash(this.store, idemScope, idemKey, idemHash);
+      if (cached) return cached;
+      const task = this.store.getTask(taskId);
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
+      const effectiveActor = actor || (String(fromNode) === "owner" ? { kind: "owner", id: "owner" } : { kind: "agent", id: String(fromNode) });
+      if (!actorCanControlTaskAsSender(effectiveActor, task)) {
+        throw makeHttpError("仅机主或任务发起方可对运行中任务纠偏", 403, "forbidden");
+      }
+      if (task.state !== "working") {
+        throw makeHttpError(`当前状态 ${task.state} 不可运行中纠偏（仅 working 状态支持 steer）`, 409, "invalid_state");
+      }
+      const ag = this.store.getAgent(task.to_agent_id);
+      const prevMsgs = this.store.listMessages(task.id);
+      // 安全边界：已走过审批或需审批任务，禁止非机主（如负责人）绕过审批注入新执行指令
+      const isOwner = effectiveActor.kind === "owner";
+      if (!isOwner) {
+        const hadAuthRequest = prevMsgs.some((m) => m.kind === "auth_request");
+        const rootTaskId = task.params?._coord_subtask?.root_task_id || "";
+        const rootTask = rootTaskId ? this.store.getTask(rootTaskId) : null;
+        const requiresApproval = Boolean(
+          ag?.approval_policy === "always" ||
+          ag?.approval_policy === "risk" ||
+          task.params?.require_approval ||
+          rootTask?.params?.require_approval ||
+          hadAuthRequest
+        );
+        if (requiresApproval) {
+          throw makeHttpError("需审批任务仅允许机主进行运行中纠偏", 403, "steer_requires_owner");
+        }
+      }
+      // 仅信任已绑定设备端明确上报的 metadata.steer_mode，避免向无 steer 消费能力的 Agent 写入幽灵纠偏
+      const declaredSteerMode = String(ag?.metadata?.steer_mode || "").trim().toLowerCase();
+      const steerMode =
+        ag?.device_id && (declaredSteerMode === "native" || declaredSteerMode === "restart")
+          ? declaredSteerMode
+          : "none";
+      if (steerMode === "none") {
+        throw makeHttpError(
+          `目标执行端（${ag?.name || task.to_agent_id}）不支持运行中纠偏（steer_mode=none）`,
+          400,
+          "steer_not_supported"
+        );
+      }
+      const prevSteerCount = prevMsgs.filter((m) => m.kind === "steer").length;
+      if (prevSteerCount >= MAX_STEERS_PER_TASK) {
+        throw makeHttpError(`单任务运行中纠偏次数已达上限（${MAX_STEERS_PER_TASK} 次）`, 409, "steer_limit_reached");
+      }
+      const now = Date.now();
+      const seq = this.store.nextSeq();
+      const steerEntry = {
+        steer_id: randomId("str"),
+        text: cleanText,
+        from_node: String(fromNode),
+        steer_mode: steerMode,
+        created_at: now,
+      };
+      const prevProgress = task.progress && typeof task.progress === "object" ? task.progress : {};
+      const prevSteers = Array.isArray(prevProgress.pending_steers) ? prevProgress.pending_steers : [];
+      const nextSteers = [...prevSteers, steerEntry].slice(-50);
+      const nextProgress = {
+        ...prevProgress,
+        pending_steers: nextSteers,
+        updated_at: now,
+      };
+      this._stmt(`
+        UPDATE tasks SET progress_json = ?, updated_at = ?, changed_seq = ? WHERE id = ?
+      `).run(JSON.stringify(nextProgress), now, seq, task.id);
+
+      const msg = this.store.appendMessage({
+        task_id: task.id,
+        context_id: task.context_id,
+        from_node: String(fromNode),
+        kind: "steer",
+        body: cleanText,
+        data: {
+          steer_id: steerEntry.steer_id,
+          steer_mode: steerMode,
+          created_at: now,
+        },
+        created_at: now,
+      });
+
+      this.store.emitChange({
+        type: "task.steered",
+        seq,
+        taskId: task.id,
+        contextId: task.context_id,
+        fromNode: String(fromNode),
+        agentId: task.to_agent_id,
+        deviceId: ag?.device_id ?? null,
+        state: task.state,
+        title: task.title,
+        steerId: steerEntry.steer_id,
+        steerMode,
+        messageId: msg.id,
+      });
+
+      const res = {
+        task: this.getTaskDetail(task.id, { includeContextHistory: false }),
+        steer: steerEntry,
+        steer_mode: steerMode,
+      };
+      if (idemKey) {
+        saveIdempotencyWithHash(this.store, idemScope, idemKey, idemHash, res);
+      }
+      return res;
     });
   }
 
@@ -901,9 +1127,12 @@ export class TaskService {
       });
       const now = Date.now();
       const seq = this.store.nextSeq();
+      const requestId = randomId("qreq");
+      const askProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
+      delete askProgress.pending_steers;
       this.store.db.prepare(`
-        UPDATE tasks SET state = 'input-required', lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
-      `).run(now, seq, task.id);
+        UPDATE tasks SET state = 'input-required', progress_json = ?, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
+      `).run(JSON.stringify(askProgress), now, seq, task.id);
 
       const ag = this.store.getAgent(task.to_agent_id);
       const msg = this.store.appendMessage({
@@ -914,6 +1143,7 @@ export class TaskService {
         body: String(prompt),
         data: {
           ...safeExtraData,
+          request_id: requestId,
           choices: Array.isArray(choices) ? choices : [],
           ...structured,
         },
@@ -931,6 +1161,7 @@ export class TaskService {
         state: "input-required",
         title: task.title,
         prompt: String(prompt),
+        requestId,
         messageId: msg.id,
         ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
       });
@@ -1029,11 +1260,12 @@ export class TaskService {
     return Boolean(row);
   }
 
-  complete(taskId, { actorId, claimToken = null, summary = "", text = "", artifacts = [], deliverables = [], data = {}, usage = null, attachments = [], flowAction, flow_action, actor = null, requireClaimTokenOnRetry = false } = {}) {
+  complete(taskId, { actorId, claimToken = null, summary = "", text = "", artifacts = [], deliverables = [], data = {}, transfer = null, usage = null, attachments = [], flowAction, flow_action, actor = null, requireClaimTokenOnRetry = false } = {}) {
     const normalizedDeliverables = normalizeDeliverables(deliverables, { strict: true });
     const rawFlowAction = flowAction !== undefined ? flowAction : flow_action;
     const normFlowAction = normalizeFlowAction(rawFlowAction, { strict: true });
-    return this.store.transaction(() => {
+    const normTransfer = normalizeReceiptTransfer(transfer, { strict: true });
+    const txResult = this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (!canTransition(task.state, "completed")) {
@@ -1046,6 +1278,36 @@ export class TaskService {
       });
       const now = Date.now();
       const seq = this.store.nextSeq();
+
+      // 若派单声明了 receipt_schema，提交回执时强校验并原样保存 receipt.data（支持对象、数组及标量根 Schema）；
+      // 不合规时记录校验失败状态到 progress_json 并保持 working（不消耗 max_retries），允许 worker 修正后重交。
+      const declaredSchema = task.params?.receipt_schema;
+      const hasDeclaredSchema = Boolean(declaredSchema && typeof declaredSchema === "object");
+      const receiptData = hasDeclaredSchema
+        ? (data === undefined ? {} : data)
+        : (data !== null && typeof data === "object" ? data : {});
+      let schemaValidationMeta = null;
+      if (hasDeclaredSchema) {
+        const check = validateReceiptDataAgainstSchema(declaredSchema, receiptData);
+        if (!check.valid) {
+          const nextProgress = {
+            ...(task.progress && typeof task.progress === "object" ? task.progress : {}),
+            receipt_schema_validation: {
+              status: "failed",
+              errors: check.errors,
+              checked_at: now,
+            },
+          };
+          this.store.db.prepare(`
+            UPDATE tasks
+            SET progress_json = ?, updated_at = ?, changed_seq = ?
+            WHERE id = ?
+          `).run(JSON.stringify(nextProgress), now, seq, task.id);
+          return { __schemaFailure: check };
+        }
+        schemaValidationMeta = { status: "passed", checked_at: now };
+      }
+
       const { attachments: rawResolvedAttachments, fileIds: rawResolvedFileIds } = this._resolveAttachments(attachments, {
         actor,
         fromNode: actorId || task.to_agent_id,
@@ -1086,17 +1348,22 @@ export class TaskService {
         attachments: normalizedAttachments,
         ...(mergedDeliverables.length ? { deliverables: mergedDeliverables } : {}),
         ...(normFlowAction ? { flow_action: normFlowAction } : {}),
-        data: data && typeof data === "object" ? data : {},
+        ...(normTransfer ? { transfer: normTransfer } : {}),
+        ...(schemaValidationMeta ? { schema_validation: schemaValidationMeta } : {}),
+        data: receiptData,
         usage: usage || null,
         completed_by: String(actorId || task.to_agent_id),
       };
 
+      const cleanedProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
+      delete cleanedProgress.receipt_schema_validation;
+      delete cleanedProgress.pending_steers;
       this.store.db.prepare(`
         UPDATE tasks
-        SET state = 'completed', receipt_json = ?, error_message = NULL, lease_until = NULL, claim_token = NULL,
+        SET state = 'completed', receipt_json = ?, progress_json = ?, error_message = NULL, lease_until = NULL, claim_token = NULL,
             completed_at = ?, updated_at = ?, changed_seq = ?
         WHERE id = ?
-      `).run(JSON.stringify(receipt), now, now, seq, task.id);
+      `).run(JSON.stringify(receipt), JSON.stringify(cleanedProgress), now, now, seq, task.id);
 
       // 仅自动消红同线程「更早轮次」（created_at 严格小于当前任务）的未处理失败；
       // 同轮并发扇出（created_at 相同）、同协调轮次（parent_task_id 相同）或同工作流步骤（run_id + step_index 相同）的兄弟失败绝不误消。
@@ -1190,6 +1457,16 @@ export class TaskService {
       });
       return detail;
     });
+    if (txResult?.__schemaFailure) {
+      const errs = txResult.__schemaFailure.errors || [];
+      throw makeHttpError(
+        `回执 data 未通过 receipt_schema 校验: ${errs.join("; ")}`,
+        400,
+        "receipt_schema_violation",
+        { details: { errors: errs } }
+      );
+    }
+    return txResult;
   }
 
   // 追加或幂等更新任务交付物（按 URL 去重），支持执行中或完成后补挂 PR/文档/链接。
@@ -1492,16 +1769,38 @@ export class TaskService {
     });
   }
 
-  reply(taskId, { fromNode = "owner", body = "", data = {}, attachments = [], actor = null } = {}) {
+  reply(taskId, { fromNode = "owner", body = "", data = {}, attachments = [], actor = null, requestId = "", idempotencyKey = "" } = {}) {
     if (!String(body || "").trim() && !attachments?.length) {
       throw makeHttpError("回复内容不能为空", 400, "missing_body");
     }
+    const idemKey = String(idempotencyKey || "").trim();
+    const cleanReqId = String(requestId || "").trim();
+    const idemScope = `reply:${fromNode}:${taskId}`;
+    const idemHash = idemKey
+      ? computeIdempotencyHash({
+          taskId: String(taskId),
+          requestId: cleanReqId,
+          body: String(body || ""),
+          data: data && typeof data === "object" ? data : {},
+          attachments: Array.isArray(attachments) ? attachments : [],
+        })
+      : "";
     return this.store.transaction(() => {
+      const cached = readIdempotencyWithHash(this.store, idemScope, idemKey, idemHash);
+      if (cached) return cached;
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (task.state !== "input-required") {
         throw makeHttpError(`当前状态 ${task.state} 不可回复（仅 input-required 可补充回复）`, 409, "invalid_state");
       }
+      const prevMsgs = this.store.listMessages(task.id);
+      const lastQuestion = [...prevMsgs].reverse().find((m) => m.kind === "question");
+      const latestQuestionReqId = String(lastQuestion?.data?.request_id || "").trim();
+      if (cleanReqId && latestQuestionReqId && cleanReqId !== latestQuestionReqId) {
+        throw makeHttpError("该提问请求已过期或 request_id 不匹配", 409, "stale_request");
+      }
+      const effectiveReqId = cleanReqId || latestQuestionReqId;
+
       const now = Date.now();
       const seq = this.store.nextSeq();
       const { attachments: normalizedAttachments, fileIds } = this._resolveAttachments(attachments, { actor, fromNode });
@@ -1519,7 +1818,6 @@ export class TaskService {
           }
         }
       }
-      const prevMsgs = this.store.listMessages(task.id);
       const hadAuthRequest = prevMsgs.some((m) => m.kind === "auth_request");
       // 安全边界：任务若已走过机主审批或目标策略为 always，非机主（如 Leader）补答可能注入新指令，
       // 必须作废旧审批并重新生成新 request_id 交由机主确认，防止复用旧审批决定绕过审批。
@@ -1538,7 +1836,10 @@ export class TaskService {
         from_node: String(fromNode),
         kind: "answer",
         body: String(body || ""),
-        data: data && typeof data === "object" ? data : {},
+        data: {
+          ...(data && typeof data === "object" ? data : {}),
+          ...(effectiveReqId ? { request_id: effectiveReqId } : {}),
+        },
         attachments: normalizedAttachments,
         created_at: now,
       });
@@ -1584,7 +1885,9 @@ export class TaskService {
           messageId: authMsg.id,
           ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
         });
-        return this.getTaskDetail(task.id, { includeContextHistory: false });
+        const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
+        if (idemKey) saveIdempotencyWithHash(this.store, idemScope, idemKey, idemHash, detail);
+        return detail;
       }
 
       this.store.emitChange({
@@ -1599,7 +1902,38 @@ export class TaskService {
         title: task.title,
         messageId: msg.id,
       });
-      return this.getTaskDetail(task.id, { includeContextHistory: false });
+      const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
+      if (idemKey) saveIdempotencyWithHash(this.store, idemScope, idemKey, idemHash, detail);
+      return detail;
+    });
+  }
+
+  // 按待答提问 request_id 路由回复（Issue #154）：仅回答 question 类提问，审批（auth-required）始终由机主通道处理。
+  replyPendingRequest(requestId, { fromNode = "owner", body = "", data = {}, attachments = [], actor = null, idempotencyKey = "" } = {}) {
+    const cleanReqId = String(requestId || "").trim();
+    if (!cleanReqId) throw makeHttpError("缺少 request_id", 400, "missing_request_id");
+    const row = this._stmt(`
+      SELECT task_id FROM messages
+      WHERE kind = 'question' AND json_extract(data_json, '$.request_id') = ?
+      ORDER BY id DESC LIMIT 1
+    `).get(cleanReqId);
+    if (!row?.task_id) {
+      throw makeHttpError(`未找到对应的提问请求: ${cleanReqId}`, 404, "request_not_found");
+    }
+    const task = this.store.getTask(row.task_id);
+    if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
+    const effectiveActor = actor || (String(fromNode) === "owner" ? { kind: "owner", id: "owner" } : { kind: "agent", id: String(fromNode) });
+    if (!actorCanControlTaskAsSender(effectiveActor, task)) {
+      throw makeHttpError("仅机主或任务发起方可回复该提问", 403, "forbidden");
+    }
+    return this.reply(row.task_id, {
+      fromNode,
+      body,
+      data,
+      attachments,
+      actor,
+      requestId: cleanReqId,
+      idempotencyKey,
     });
   }
 
@@ -2060,6 +2394,8 @@ export class TaskService {
           // 事务内二次核对当前状态、租约是否仍过期及认领时间，防止扫描间隙刚续租或重认领被误杀
           const cur = this.store.getTask(row.id);
           if (!cur || cur.state !== "working") return null;
+          // Issue #149：结构化回执未通过 receipt_schema 校验而保持 working 的任务，不触发租约回收重跑以免重复执行副作用或耗尽重试
+          if (cur.progress?.receipt_schema_validation?.status === "failed") return null;
           const isExpired =
             cur.lease_until !== null && cur.lease_until !== undefined
               ? Number(cur.lease_until) < now
@@ -2213,6 +2549,9 @@ export class TaskService {
             from_node: latestMsg.from_node,
             body: bodyTruncated ? `${rawBody.slice(0, 1200)}…` : rawBody,
             ...(bodyTruncated ? { body_truncated: true, full_body_length: rawBody.length } : {}),
+            ...(latestMsg.kind === "question" && latestMsg.data?.request_id
+              ? { request_id: latestMsg.data.request_id }
+              : {}),
             ...(latestMsg.kind === "question" && latestMsg.data?.choices?.length
               ? { choices: latestMsg.data.choices }
               : {}),
@@ -2298,6 +2637,49 @@ export class TaskService {
       }
     }
 
+    // Issue #154：为负责人单独汇总当前挂起中的子任务提问（pending_requests）；
+    // 审批类（auth-required）严禁进入 pending_requests，仍归机主专属审批通道。
+    const pendingReqRows = this.store.db.prepare(`
+      SELECT * FROM tasks
+      WHERE from_node = ? AND source = 'coordinator_subtask' AND state = 'input-required'
+      ORDER BY updated_at ASC
+      LIMIT 50
+    `).all(actorKey);
+    const pendingRequests = [];
+    if (pendingReqRows.length > 0) {
+      const prTaskIds = pendingReqRows.map((r) => r.id);
+      const prPlaceholders = prTaskIds.map(() => "?").join(",");
+      const qMsgRows = this.store.db.prepare(`
+        SELECT m.* FROM messages m
+        INNER JOIN (
+          SELECT task_id, MAX(id) AS max_id FROM messages
+          WHERE kind = 'question' AND task_id IN (${prPlaceholders})
+          GROUP BY task_id
+        ) lm ON lm.task_id = m.task_id AND lm.max_id = m.id
+      `).all(...prTaskIds);
+      const qByTask = new Map();
+      for (const mr of qMsgRows) qByTask.set(mr.task_id, serializeMessage(mr));
+      for (const r of pendingReqRows) {
+        const t = serializeTask(r);
+        const qm = qByTask.get(t.id);
+        pendingRequests.push({
+          request_id: String(qm?.data?.request_id || ""),
+          task_id: t.id,
+          context_id: t.context_id,
+          parent_task_id: t.parent_task_id,
+          to_agent_id: t.to_agent_id,
+          title: t.title,
+          prompt: String(qm?.body || ""),
+          ...(Array.isArray(qm?.data?.choices) && qm.data.choices.length ? { choices: qm.data.choices } : {}),
+          ...(Array.isArray(qm?.data?.options) && qm.data.options.length ? { options: qm.data.options } : {}),
+          ...(qm?.data?.action_summary ? { action_summary: qm.data.action_summary } : {}),
+          ...(qm?.data?.diff_preview ? { diff_preview: qm.data.diff_preview } : {}),
+          created_at: qm?.created_at || t.updated_at,
+          updated_at: t.updated_at,
+        });
+      }
+    }
+
     if (advance && maxSeq > storedWatermark) {
       this.store.setWatermark(actorKey, maxSeq);
     }
@@ -2309,6 +2691,7 @@ export class TaskService {
       next_seq: maxSeq,
       ack_required: !advance && updates.length > 0,
       updates,
+      ...(pendingRequests.length ? { pending_requests: pendingRequests } : {}),
       ...(threadsSummary.length ? { threads_summary: threadsSummary } : {}),
     };
   }

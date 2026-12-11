@@ -1,6 +1,6 @@
 // 控制台状态快照与 Agent 公开列表视图（供 HTTP 与 MCP 共用）。
 
-import { DAEMON_VERSION, findCliSpec, loadWorkersJsonCached } from "../core/config.mjs";
+import { DAEMON_VERSION, findCliSpec, loadWorkersJsonCached, resolveWorkerSteerMode } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { suggestAgentsForPlaybook } from "../core/playbooks.mjs";
 import { readonlyFieldsFor } from "../core/device-sync-fields.mjs";
@@ -107,6 +107,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       ...modelMeta,
       active_task_id: activeTaskByAgent.get(a.id) ?? null,
       supports_resume: Boolean(cliSpec?.resumeCommand),
+      steer_mode: resolveWorkerSteerMode(localCfg ? { ...a, ...localCfg } : a),
       device_load: deviceLoad,
       telemetry: agentTelemetry,
       thinking_levels: thinkingView.thinking_levels,
@@ -346,6 +347,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
     const modelMeta = resolveAgentModelMeta(a);
     const cliSpec = findCliSpec(a.platform || a.worker_key);
     const supports_resume = Boolean(cliSpec?.resumeCommand);
+    const steer_mode = resolveWorkerSteerMode(a);
     const device_load = dev
       ? { active: activeCountByDevice.get(dev.id) || 0, max_concurrent: Number(dev.max_concurrent || 4) }
       : null;
@@ -376,6 +378,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       thinking_levels: thinkingView.thinking_levels,
       thinking_supported: thinkingView.thinking_supported,
       supports_resume,
+      steer_mode,
       device_load,
       telemetry: agentTelemetry,
       workspaces: Array.isArray(a.workspaces) ? a.workspaces : [],
@@ -397,6 +400,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
         thinking_levels: thinkingView.thinking_levels,
         thinking_supported: thinkingView.thinking_supported,
         supports_resume,
+        steer_mode,
         device_load,
         telemetry: agentTelemetry,
         device_name: dev?.name || "",

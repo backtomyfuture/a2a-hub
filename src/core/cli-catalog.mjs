@@ -1803,6 +1803,41 @@ export function mergeDiscoveredWorkers(
   return { workers, added, updated, repaired };
 }
 
+// 按能力分档解析 Worker 运行中 steer 能力：
+// - native：支持持久化热流协议（ndjson-stdio / claude-stream-json），可直接向运行中进程注入纠偏帧；
+// - restart：支持 resume_command，可中断当前执行并在同一会话上以纠偏内容续跑；
+// - none：不支持会话续跑或热流，API 须显式拒绝而非静默吞掉。
+export function resolveWorkerSteerMode(workerOrAgent) {
+  if (!workerOrAgent || typeof workerOrAgent !== "object") return "none";
+  const meta = workerOrAgent.metadata && typeof workerOrAgent.metadata === "object" ? workerOrAgent.metadata : {};
+  const explicit = String(workerOrAgent.steer_mode ?? meta.steer_mode ?? "").trim().toLowerCase();
+  if (explicit === "native" || explicit === "restart" || explicit === "none") {
+    return explicit;
+  }
+  const proto = String(
+    workerOrAgent.warm_protocol ??
+    workerOrAgent.transport_mode ??
+    meta.warm_protocol ??
+    meta.transport_mode ??
+    ""
+  ).trim().toLowerCase();
+  if (
+    proto === "claude-stream-json" ||
+    (proto === "ndjson-stdio" && Boolean(workerOrAgent.native_steer ?? meta.native_steer))
+  ) {
+    return "native";
+  }
+  const resumeCmd = String(workerOrAgent.resume_command ?? meta.resume_command ?? "").trim();
+  if (resumeCmd) {
+    return "restart";
+  }
+  const spec = findCliSpec(workerOrAgent.platform || workerOrAgent.worker_key || workerOrAgent.key);
+  if (spec && String(spec.resumeCommand || "").trim()) {
+    return "restart";
+  }
+  return "none";
+}
+
 // 始终实时探测本地 CLI 配置文件并返回同步载荷；绝不携带 default_model / default_thinking，守住中台 SSOT 单向边界。
 export function enrichWorkerSyncEntry(worker, opts = {}) {
   if (!worker || !worker.key) return worker;
@@ -1833,6 +1868,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
 
   const baseMeta = worker.metadata && typeof worker.metadata === "object" ? { ...worker.metadata } : {};
   delete baseMeta.detected_thinking;
+  baseMeta.steer_mode = resolveWorkerSteerMode(worker);
   if (commandError !== undefined) {
     const cleanErr = sanitizeCommandError(commandError);
     if (cleanErr) baseMeta.command_error = cleanErr;

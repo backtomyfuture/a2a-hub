@@ -62,7 +62,7 @@ export const isClaimConflictError = (err) =>
   (err?.status === 409 && (!err?.code || err.code === "http_409"));
 
 // 共享任务心跳守卫：claimTask 已刚设置 lease_until，等待首个 intervalMs 后周期续约，远端终态或认领失效（409/404）时立刻中止本地子进程。
-export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = undefined, intervalMs, baseSignal }) {
+export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = undefined, intervalMs, baseSignal, onSteers = null }) {
   const execAbort = new AbortController();
   const signal = baseSignal ? AbortSignal.any([baseSignal, execAbort.signal]) : execAbort.signal;
   let cancelled = false, settled = false, hbTimer = null;
@@ -82,7 +82,14 @@ export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = unde
       Promise.resolve(client.heartbeat(taskId, { progress: { stage: "running" }, leaseSec, ...(claimToken ? { claimToken } : {}) }))
         .then((res) => {
           const s = res?.task?.state;
-          if (s && REMOTE_TERMINAL_STATES.has(s)) abort(`任务已在服务端变为 ${s}`);
+          if (s && REMOTE_TERMINAL_STATES.has(s)) {
+            abort(`任务已在服务端变为 ${s}`);
+            return;
+          }
+          const steers = res?.pending_steers ?? res?.task?.pending_steers;
+          if (Array.isArray(steers) && steers.length > 0 && typeof onSteers === "function") {
+            try { onSteers(steers); } catch {}
+          }
         })
         .catch((err) => {
           if (isClaimConflictError(err) || err?.status === 404 || err?.code === "task_not_found") {
@@ -239,6 +246,14 @@ export function buildTaskPrompt(
     if (inputPath) {
       parts.push(`完整任务输入元数据 JSON：${inputPath}`);
     }
+  }
+  if (task?.params?.receipt_schema && typeof task.params.receipt_schema === "object") {
+    parts.push("");
+    parts.push("### 回执结构要求 (receipt_schema)");
+    parts.push("本任务已声明回执结构契约，提交回执时 `receipt.data` 必须符合以下 JSON Schema：");
+    parts.push("```json");
+    parts.push(JSON.stringify(task.params.receipt_schema, null, 2));
+    parts.push("```");
   }
   return parts.join("\n");
 }

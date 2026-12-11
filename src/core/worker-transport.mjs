@@ -520,7 +520,35 @@ export class WarmWorkerPool {
       };
 
       const turnState = {
+        taskId: String(task?.id || ""),
         get settled() { return settled; },
+        sendSteer(text, { steerId = "" } = {}) {
+          if (settled || entry.exited || entry.disposed || entry.terminated) {
+            return { delivered: false, reason: "turn_not_active" };
+          }
+          if (!entry.child?.stdin || entry.child.stdin.destroyed || !entry.child.stdin.writable) {
+            return { delivered: false, reason: "stdin_not_writable" };
+          }
+          const steerLine =
+            protocol === "ndjson-stdio"
+              ? JSON.stringify({
+                  type: "steer",
+                  id: turnId,
+                  steer_id: String(steerId || ""),
+                  task_id: String(task?.id || ""),
+                  text: String(text || ""),
+                }) + "\n"
+              : JSON.stringify({
+                  type: "user",
+                  message: { role: "user", content: String(text || "") },
+                }) + "\n";
+          try {
+            entry.child.stdin.write(steerLine, "utf8");
+            return { delivered: true, protocol };
+          } catch (err) {
+            return { delivered: false, reason: err?.message || "stdin_write_error" };
+          }
+        },
         handleStderrLine(line) {
           try { onStderrLine?.(line); } catch {}
         },
@@ -819,6 +847,17 @@ export class WarmWorkerPool {
     const p = waitPrev.then(runTurn);
     entry.turnChain = p.catch(() => {});
     return await p;
+  }
+
+  steerActiveTask(taskId, { steerId = "", text = "" } = {}) {
+    const cleanTaskId = String(taskId || "").trim();
+    if (!cleanTaskId) return { delivered: false, reason: "missing_task_id" };
+    for (const entry of this._entries.values()) {
+      if (entry.active && entry.currentTurn && !entry.currentTurn.settled && entry.currentTurn.taskId === cleanTaskId) {
+        return entry.currentTurn.sendSteer(text, { steerId });
+      }
+    }
+    return { delivered: false, reason: "no_active_turn" };
   }
 
   async stopAll() {
