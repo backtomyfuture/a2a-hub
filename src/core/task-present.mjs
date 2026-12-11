@@ -1,6 +1,7 @@
 // 纯领域任务/线程/协作流展示与回执质量评估逻辑（供 TaskService、WorkflowService、HTTP 与 MCP 共用）。
 
 import { makeHttpError } from "./errors.mjs";
+import { normalizeReceiptTransfer } from "./receipt-schema.mjs";
 
 const ALLOWED_DELIVERABLE_TYPES = new Set(["pr", "doc", "link", "commit", "artifact"]);
 const SAFE_DELIVERABLE_URL_RE = /^(https?:\/\/[^\s<>"'`]+|hub:\/\/files\/[a-f0-9]{16,64}(?:\?[^#\s<>"'`]*)?)$/i;
@@ -121,9 +122,26 @@ export function evaluateReceiptQuality(task) {
   const hasAttachments = Array.isArray(receipt.attachments) && receipt.attachments.length > 0;
   const hasDeliverables = collectTaskDeliverables(task).length > 0;
   const hasData = hasMeaningfulReceiptData(receipt.data);
-  if (!summary && !text && !hasAttachments && !hasDeliverables && !hasData) return "empty";
-  if (summary && !text && !hasAttachments && !hasDeliverables && !hasData) return "summary_only";
+  const hasTransfer = Boolean(normalizeReceiptTransfer(receipt.transfer, { strict: false }));
+  if (!summary && !text && !hasAttachments && !hasDeliverables && !hasData && !hasTransfer) return "empty";
+  if (summary && !text && !hasAttachments && !hasDeliverables && !hasData && !hasTransfer) return "summary_only";
   return "verified";
+}
+
+// 与 receipt_quality 并列呈现的回执结构校验状态。
+export function evaluateReceiptSchemaValidation(task) {
+  if (!task || !task.params?.receipt_schema || typeof task.params.receipt_schema !== "object") {
+    return null;
+  }
+  const fromReceipt = task.receipt?.schema_validation;
+  if (fromReceipt && typeof fromReceipt === "object" && fromReceipt.status) {
+    return fromReceipt;
+  }
+  const fromProgress = task.progress?.receipt_schema_validation;
+  if (fromProgress && typeof fromProgress === "object" && fromProgress.status) {
+    return fromProgress;
+  }
+  return { status: "pending" };
 }
 
 export function normalizeStructuredConfirmFields(input = {}) {
@@ -159,11 +177,13 @@ export function normalizeStructuredConfirmFields(input = {}) {
 export function tagTaskMine(task, actorId) {
   if (!task || typeof task !== "object") return task;
   const fromNode = task.from_node || "";
+  const schemaValidation = evaluateReceiptSchemaValidation(task);
   return {
     ...task,
     from_node: fromNode,
     mine: fromNode === actorId,
     receipt_quality: evaluateReceiptQuality(task),
+    ...(schemaValidation ? { receipt_schema_validation: schemaValidation } : {}),
     deliverables: collectTaskDeliverables(task),
   };
 }

@@ -148,13 +148,31 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
 
   if (sub === "complete" || sub === "done") {
     const taskId = pos[0];
-    if (!taskId) throw new Error("用法: ah inbox done <task_id> [--summary ...] [--text ...] [--attach <file>] [--flow-action <continue|stop>]");
+    if (!taskId) throw new Error("用法: ah inbox done <task_id> [--summary ...] [--text ...] [--data <json|@file>] [--transfer <json|@file>] [--attach <file>] [--flow-action <continue|stop>]");
+    const parseJsonOrFileFlag = (flagName) => {
+      const raw = flags[flagName];
+      if (raw === undefined) return undefined;
+      if (raw === true || !String(raw).trim()) throw new Error(`--${flagName} 需要指定 JSON 字符串或 @文件路径`);
+      const spec = String(raw).trim();
+      const text = spec.startsWith("@")
+        ? fs.readFileSync(path.resolve(spec.slice(1).trim()), "utf8")
+        : spec;
+      try {
+        return JSON.parse(text);
+      } catch (err) {
+        throw new Error(`--${flagName} 不是合法 JSON: ${err.message}`);
+      }
+    };
+    const dataObj = parseJsonOrFileFlag("data");
+    const transferObj = parseJsonOrFileFlag("transfer");
     const rawFlowAction = flags["flow-action"] !== undefined ? flags["flow-action"] : flags.flow_action;
     const flowAction = rawFlowAction !== undefined ? normalizeFlowAction(rawFlowAction, { strict: true }) : "";
     const attachments = await uploadLocalAttachments(client, flags.attach, { taskId });
     const r = await client.complete(taskId, {
       summary: flags.summary || flags.text || "完成",
       text: flags.text || flags.summary || "完成",
+      ...(dataObj !== undefined ? { data: dataObj } : {}),
+      ...(transferObj !== undefined ? { transfer: transferObj } : {}),
       ...(attachments.length ? { attachments } : {}),
       ...(flowAction ? { flow_action: flowAction } : {}),
       ...claimTokenOpt,

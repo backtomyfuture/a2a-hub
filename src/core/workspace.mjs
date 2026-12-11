@@ -14,6 +14,43 @@ export const T3_TRUSTED_FOLDERS_VERSION = 1;
 export const T3_TRUSTED_FOLDERS_FILENAME = "trusted-folders.json";
 export const MAX_TRUSTED_FOLDERS_FILE_BYTES = 1024 * 1024;
 
+export const VALID_WORKSPACE_ISOLATIONS = new Set(["shared", "worktree"]);
+
+export function validateWorkspaceIsolation(raw) {
+  if (raw === undefined || raw === null || raw === "") return "shared";
+  if (typeof raw !== "string") {
+    throw makeHttpError("isolation 必须是字符串 (shared 或 worktree)", 400, "invalid_isolation");
+  }
+  const v = raw.trim().toLowerCase();
+  if (!v) return "shared";
+  if (!VALID_WORKSPACE_ISOLATIONS.has(v)) {
+    throw makeHttpError(`非法工作区隔离策略: ${String(raw).slice(0, 40)}（仅允许 shared 或 worktree）`, 400, "invalid_isolation");
+  }
+  return v;
+}
+
+export function validateGitBaseRef(raw) {
+  if (raw === undefined || raw === null || raw === "") return "";
+  if (typeof raw !== "string") {
+    throw makeHttpError("非法的 git base_ref", 400, "invalid_git_ref");
+  }
+  const v = raw.trim();
+  if (!v) return "";
+  if (
+    v.startsWith("-") ||
+    v.length > 200 ||
+    /[\s\x00-\x1f\x7f~^:?*\[\\]/.test(v) ||
+    v.includes("..") ||
+    v.includes("@{ ".trim()) ||
+    v.endsWith(".") ||
+    v.endsWith("/") ||
+    v.endsWith(".lock")
+  ) {
+    throw makeHttpError("非法的 git base_ref", 400, "invalid_git_ref");
+  }
+  return v;
+}
+
 const T3_ENV_VAR_RE = /(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)/;
 
 // 仅在进程内缓存默认文稿目录与列表扫描结果（按注入的 fsImpl 隔离），避免热路径反复扫盘。
@@ -1301,11 +1338,13 @@ export async function acquireGitWorktree(repoDir, { taskId = "", baseRef = "HEAD
   if (!targetDir) {
     throw makeHttpError("缺少 git 仓库目录", 400, "invalid_workspace");
   }
-  const ref = String(baseRef || "HEAD").trim();
-  if (!ref || ref.startsWith("-")) {
-    throw makeHttpError("非法的 git baseRef", 400, "invalid_git_ref");
+  const ref = validateGitBaseRef(baseRef || "HEAD") || "HEAD";
+  let topRes;
+  try {
+    topRes = await execGitAsync(["rev-parse", "--show-toplevel"], targetDir);
+  } catch {
+    throw makeHttpError(`目录不是有效的 git 仓库: ${targetDir}`, 400, "not_git_repo");
   }
-  const topRes = await execGitAsync(["rev-parse", "--show-toplevel"], targetDir);
   const repoRoot = topRes.stdout.trim();
   if (!repoRoot) {
     throw makeHttpError(`目录不是有效的 git 仓库: ${targetDir}`, 400, "not_git_repo");
@@ -1330,6 +1369,11 @@ export async function acquireGitWorktree(repoDir, { taskId = "", baseRef = "HEAD
     let baseCommit = "";
     try {
       baseCommit = (await execGitAsync(["rev-parse", "HEAD"], realWt)).stdout.trim();
+      const wtGitDir = (await execGitAsync(["rev-parse", "--git-dir"], realWt)).stdout.trim();
+      if (baseCommit && wtGitDir) {
+        const absGitDir = path.isAbsolute(wtGitDir) ? wtGitDir : path.resolve(realWt, wtGitDir);
+        fs.writeFileSync(path.join(absGitDir, "ah_base_commit"), `${baseCommit}\n`, "utf8");
+      }
     } catch {}
     return { repoRoot, worktreePath: realWt, baseRef: ref, baseCommit };
   });
@@ -1345,6 +1389,20 @@ export async function releaseGitWorktree(repoDir, worktreePath, { force = false,
   let changedFiles = [];
   let dirty = false;
   let newCommitCount = 0;
+  let cleanBaseCommit = String(baseCommit || "").trim();
+  if (!cleanBaseCommit) {
+    try {
+      const wtGitDir = (await execGitAsync(["rev-parse", "--git-dir"], wt)).stdout.trim();
+      if (wtGitDir) {
+        const absGitDir = path.isAbsolute(wtGitDir) ? wtGitDir : path.resolve(wt, wtGitDir);
+        const markerPath = path.join(absGitDir, "ah_base_commit");
+        if (fs.existsSync(markerPath)) {
+          cleanBaseCommit = fs.readFileSync(markerPath, "utf8").trim();
+        }
+      }
+    } catch {}
+  }
+  const hasValidBaseCommit = /^[0-9a-f]{7,40}$/i.test(cleanBaseCommit);
   try {
     const statusRes = await execGitAsync(["status", "--porcelain"], wt);
     changedFiles = statusRes.stdout
@@ -1352,8 +1410,19 @@ export async function releaseGitWorktree(repoDir, worktreePath, { force = false,
       .map((l) => l.trimEnd())
       .filter(Boolean);
     dirty = changedFiles.length > 0;
-    if (!force && baseCommit && /^[0-9a-f]{7,40}$/i.test(String(baseCommit).trim())) {
-      const cntRes = await execGitAsync(["rev-list", "--count", `${String(baseCommit).trim()}..HEAD`], wt);
+    if (!force && !hasValidBaseCommit) {
+      // 缺少有效基准提交时无法判断是否产生新 commit，默认保留防丢工
+      return {
+        removed: false,
+        dirty: true,
+        reason: "missing_base_commit",
+        worktreePath: wt,
+        changedFiles,
+        summary: "缺少基准提交 baseCommit，已保留 worktree 防丢工",
+      };
+    }
+    if (!force && hasValidBaseCommit) {
+      const cntRes = await execGitAsync(["rev-list", "--count", `${cleanBaseCommit}..HEAD`], wt);
       newCommitCount = Math.max(0, Number(cntRes.stdout.trim()) || 0);
     }
   } catch (err) {
@@ -1373,7 +1442,7 @@ export async function releaseGitWorktree(repoDir, worktreePath, { force = false,
     try {
       const diffRes = dirty
         ? await execGitAsync(["diff", "--stat"], wt)
-        : await execGitAsync(["log", "--oneline", `${String(baseCommit).trim()}..HEAD`], wt);
+        : await execGitAsync(["log", "--oneline", `${cleanBaseCommit}..HEAD`], wt);
       diffSummary = diffRes.stdout.trim();
     } catch {}
     return {

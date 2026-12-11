@@ -149,6 +149,7 @@ export function messageKindLabel(kind) {
     auth_decision: "审批结果",
     receipt: "提交结果",
     owner_note: "机主补充",
+    steer: "运行中纠偏",
     error: "出错信息",
     retry: "自动重试",
     cancel: "已取消",

@@ -21,9 +21,16 @@ import {
 } from "./handoff.mjs";
 import { evaluateReceiptQuality, formatDeliverablesLine } from "./task-present.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
-import { normalizeFlowAction, TERMINAL_STATES } from "./task-service.mjs";
+import { normalizeReceiptSchema } from "./receipt-schema.mjs";
+import {
+  computeIdempotencyHash,
+  normalizeFlowAction,
+  readIdempotencyWithHash,
+  saveIdempotencyWithHash,
+  TERMINAL_STATES,
+} from "./task-service.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
-import { validateWorkspaceName } from "./workspace.mjs";
+import { validateGitBaseRef, validateWorkspaceIsolation, validateWorkspaceName } from "./workspace.mjs";
 
 const MAX_STEP_ROUNDS = 5;
 export const ACTIVE_WORKFLOW_STATUSES = new Set(["running", "waiting_confirm", "paused_error"]);
@@ -660,6 +667,9 @@ export class WorkflowService {
     workspace = "",
     timeoutSec = undefined,
     maxRetries = undefined,
+    idempotencyScope = "",
+    idempotencyKey = "",
+    idempotencyHash = "",
   } = {}) {
     if (actor?.kind === "device") {
       throw makeHttpError("电脑宿主凭据不可发起协作流程", 403, "forbidden");
@@ -675,6 +685,10 @@ export class WorkflowService {
     }
 
     return this.store.transaction(() => {
+      if (idempotencyScope && idempotencyKey) {
+        const cachedRun = readIdempotencyWithHash(this.store, idempotencyScope, idempotencyKey, idempotencyHash);
+        if (cachedRun) return cachedRun;
+      }
       let playbook = null;
       if (playbookId) {
         playbook = this.store.getPlaybook(playbookId);
@@ -702,7 +716,9 @@ export class WorkflowService {
               : [overrideAgents]
             : st.default_agents;
         const rawParams = st.params && typeof st.params === "object" ? st.params : {};
-        const forbidden = controlKeysIn(rawParams);
+        const paramsForControl = { ...rawParams };
+        delete paramsForControl.receipt_schema;
+        const forbidden = controlKeysIn(paramsForControl);
         if (forbidden.length) {
           throw makeHttpError(`步骤参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
         }
@@ -877,11 +893,15 @@ export class WorkflowService {
         playbookName: latestRun.playbook_name,
       });
 
-      return {
+      const out = {
         workflow_run: latestRun,
         context_id: latestRun.context_id,
         tasks: dispatchedTasks,
       };
+      if (idempotencyScope && idempotencyKey) {
+        saveIdempotencyWithHash(this.store, idempotencyScope, idempotencyKey, idempotencyHash, out);
+      }
+      return out;
     });
   }
 
@@ -907,6 +927,12 @@ export class WorkflowService {
     thinkingLevel = "",
     thinking_level = "",
     workspace = "",
+    isolation = "",
+    baseRef = "",
+    base_ref = "",
+    receiptSchema = null,
+    receipt_schema = null,
+    idempotencyKey = "",
     timeoutSec = undefined,
     maxRetries = undefined,
   } = {}) {
@@ -933,10 +959,25 @@ export class WorkflowService {
     const normSumThinking = normalizeThinkingLevel(rawSumThinking, { strict: true });
 
     const safeParams = params && typeof params === "object" && !Array.isArray(params) ? params : {};
-    const forbidden = controlKeysIn(safeParams);
+    const normIsolation = validateWorkspaceIsolation(isolation !== "" ? isolation : safeParams.isolation);
+    const rawBaseRef = baseRef !== "" ? baseRef : (base_ref !== "" ? base_ref : (safeParams.base_ref ?? ""));
+    const normBaseRef = validateGitBaseRef(rawBaseRef);
+    const rawReceiptSchema = receiptSchema ?? receipt_schema ?? safeParams.receipt_schema ?? null;
+    const normReceiptSchema = normalizeReceiptSchema(rawReceiptSchema);
+
+    const paramsForControl = { ...safeParams };
+    delete paramsForControl.receipt_schema;
+    const forbidden = controlKeysIn(paramsForControl);
     if (forbidden.length) {
       throw makeHttpError(`任务参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
     }
+
+    const step0Params = {
+      ...safeParams,
+      ...(normIsolation ? { isolation: normIsolation } : {}),
+      ...(normBaseRef ? { base_ref: normBaseRef } : {}),
+      ...(normReceiptSchema ? { receipt_schema: normReceiptSchema } : {}),
+    };
 
     const goal = String(inputText || "").trim() || String(title || "").trim();
     const sumInstr =
@@ -955,7 +996,7 @@ export class WorkflowService {
         model: String(model || "").trim(),
         thinking_level: normThinking,
         ...(normWorkspace ? { workspace: normWorkspace } : {}),
-        ...(Object.keys(safeParams).length ? { params: safeParams } : {}),
+        ...(Object.keys(step0Params).length ? { params: step0Params } : {}),
       },
       {
         key: "summarize",
@@ -969,6 +1010,27 @@ export class WorkflowService {
         thinking_level: normSumThinking || normThinking,
       },
     ];
+
+    const cleanIdemKey = String(idempotencyKey || "").trim();
+    const idemScope = cleanIdemKey ? `summarize:${fromNode}` : "";
+    const idemHash = cleanIdemKey
+      ? computeIdempotencyHash({
+          to: targets,
+          summarizeBy: sumId,
+          summarizePrompt: sumInstr,
+          summarizeModel: effSumModel,
+          summarizeThinking: normSumThinking,
+          title: String(title || "").trim(),
+          goal,
+          params: step0Params,
+          attachments: Array.isArray(attachments) ? attachments : [],
+          contextId: String(contextId || "").trim(),
+          priority: Number(priority || 5),
+          model: String(model || "").trim(),
+          thinking: normThinking,
+          workspace: normWorkspace,
+        })
+      : "";
 
     return this.startRun({
       fromNode,
@@ -984,6 +1046,9 @@ export class WorkflowService {
       thinkingLevel: normThinking,
       timeoutSec,
       maxRetries,
+      idempotencyScope: idemScope,
+      idempotencyKey: cleanIdemKey,
+      idempotencyHash: idemHash,
     });
   }
 

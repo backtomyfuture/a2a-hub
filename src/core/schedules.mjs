@@ -1038,13 +1038,18 @@ export class ScheduleService {
       if (typeof obj.params !== "object" || Array.isArray(obj.params)) {
         throw makeHttpError("task_template.params 必须是对象", 400, "invalid_params");
       }
-      const forbidden = controlKeysIn(obj.params);
+      const { receipt_schema: _ignoredReceiptSchema, ...paramsForControl } = obj.params;
+      const forbidden = controlKeysIn(paramsForControl);
       if (forbidden.length) {
         throw makeHttpError(`定时任务参数严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
       }
     }
-    // 仅受控放行模板顶层标量 timeout_sec，其余位置（含 steps 与 params）受 EXEC_CONTROL_KEYS 严格拦截。
-    const { timeout_sec: topTimeoutSec, ...rest } = obj;
+    // 仅受控放行模板顶层标量 timeout_sec 与合法 receipt_schema，其余位置受 EXEC_CONTROL_KEYS 严格拦截。
+    const { timeout_sec: topTimeoutSec, receipt_schema: _ignoredTopSchema, ...rest } = obj;
+    if (rest.params && typeof rest.params === "object" && !Array.isArray(rest.params)) {
+      const { receipt_schema: _ignoredInnerSchema, ...cleanRestParams } = rest.params;
+      rest.params = cleanRestParams;
+    }
     if (topTimeoutSec !== undefined && topTimeoutSec !== null && topTimeoutSec !== "") {
       const n = typeof topTimeoutSec === "object" ? NaN : Number(topTimeoutSec);
       if (!Number.isFinite(n) || n <= 0) {

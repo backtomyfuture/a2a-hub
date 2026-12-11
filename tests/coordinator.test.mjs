@@ -1256,7 +1256,11 @@ test("CoordinatorService (P0-2/P0-3/P1-3): deleteTask 保护、require_approval 
     const cr1 = await leader.claimTask(r1.id);
     const s1 = (await leader.dispatchTask({ to: "worker-a", input_text: "s1", parent_task_id: r1.id })).tasks[0];
     const s2 = (await leader.dispatchTask({ to: "worker-a", input_text: "s2", parent_task_id: r1.id })).tasks[0];
+    assert.equal(s1.state, "auth-required", "审批单调性：require_approval 协作链的子任务必须继承审批");
+    assert.equal(s2.state, "auth-required", "审批单调性：require_approval 协作链的子任务必须继承审批");
     await leader.complete(r1.id, { summary: "r1", text: "r1", claim_token: cr1.task.claim_token });
+    await owner.decideApproval(s1.id, { decision: "approve", note: "批准子任务 s1" });
+    await owner.decideApproval(s2.id, { decision: "approve", note: "批准子任务 s2" });
 
     // s1 终态失败，s2 仍在进行（链处于 waiting_subtasks）
     const cs1 = await w1.claimTask(s1.id);
@@ -1770,7 +1774,9 @@ test("独立评审回归 A (R1-P1-1/R1-P1-2/R2-P0-1): 未认领与审批间隙�
 
     // 正常派出白名单子任务并完成 Round 1 -> 进入 waiting_subtasks 后解除绑定
     const s1 = (await leader.dispatchTask({ to: "worker-a", input_text: "legit sub" })).tasks[0];
+    assert.equal(s1.state, "auth-required", "审批单调性：require_approval 协作链的子任务必须继承审批");
     await leader.complete(r1.id, { summary: "r1", text: "r1", claim_token: cr1.task.claim_token });
+    await owner.decideApproval(s1.id, { decision: "approve" });
 
     // 完成子任务唤醒 Round 2（继承 require_approval -> auth-required）
     const cs1 = await w1.claimTask(s1.id);

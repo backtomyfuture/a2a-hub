@@ -232,6 +232,9 @@ const LEADER_TOOLS = [
         model: { type: "string", description: "模型" },
         thinking_level: THINKING_LEVEL_PROP,
         workspace: WORKSPACE_PROP,
+        isolation: { type: "string", enum: ["shared", "worktree"], description: "工作区隔离(shared|worktree)" },
+        base_ref: { type: "string", description: "worktree基准ref" },
+        receipt_schema: { type: "object", description: "回执data的JSON Schema" },
         timeout_sec: TIMEOUT_SEC_PROP,
         max_retries: MAX_RETRIES_PROP,
         attachments: ATTACHMENT_SCHEMA_PROP,
@@ -387,7 +390,7 @@ const LEADER_TOOLS = [
   },
   {
     name: "a2a_reply_task",
-    description: "回复/取消任务或干预负责人链(steer/stop/continue)",
+    description: "回复/取消任务、对运行中单任务纠偏(steer_task)或干预负责人链(steer/stop/continue)",
     annotations: {
       title: "回复、取消或干预协作链",
       readOnlyHint: false,
@@ -400,7 +403,9 @@ const LEADER_TOOLS = [
       properties: {
         task_id: { type: "string", description: "任务ID" },
         context_id: { type: "string", description: "线程ID" },
-        action: { type: "string", enum: ["reply", "cancel", "steer", "stop", "continue"], description: "动作" },
+        request_id: { type: "string", description: "提问ID" },
+        idempotency_key: { type: "string", description: "幂等键" },
+        action: { type: "string", enum: ["reply", "cancel", "steer_task", "steer", "stop", "continue"], description: "动作(steer_task=单任务运行中纠偏,steer=协作链方向调整)" },
         body: { type: "string", description: "回复(reply必填)" },
         note: { type: "string", description: "steer/continue指示" },
         reason: { type: "string", description: "cancel/stop原因" },
@@ -607,6 +612,8 @@ const WORKER_TOOLS = [
         status: { type: "string", enum: ["completed", "input-required", "auth-required", "failed", "heartbeat"], description: "状态" },
         summary: { type: "string", description: "摘要" },
         text: { type: "string", description: "正文" },
+        data: { type: ["object", "array"], description: "结构化数据" },
+        transfer: { type: "object", description: "增量交接" },
         flow_action: { type: "string", enum: ["continue", "stop"], description: "流向" },
         prompt: { type: "string", description: "追问" },
         reason: { type: "string", description: "审批原因" },

@@ -705,9 +705,15 @@ function renderCoordTreeNode(task, { agentMap, isRound = false, labelPrefix = ""
       : null;
   const durLabel = durMs !== null ? (task.completed_at ? formatDuration(durMs) : `已运行 ${formatDuration(durMs)}`) : "";
 
-  const pillHtml = isEmptyReceipt
+  const schemaVal = task.receipt_schema_validation;
+  const schemaBadgeHtml = schemaVal?.status === "failed"
+    ? ` <span class="pill pill-danger" title="${escapeHtml((schemaVal.errors || []).join("; "))}">✗ schema校验失败</span>`
+    : schemaVal?.status === "passed"
+      ? ` <span class="pill pill-success">✓ schema已校验</span>`
+      : "";
+  const pillHtml = (isEmptyReceipt
     ? `<span class="pill pill-warning recon-empty-badge">⚠ 空回执</span>`
-    : `<span class="pill ${stateTone(task.state)}">${escapeHtml(stateLabel(task.state))}</span>`;
+    : `<span class="pill ${stateTone(task.state)}">${escapeHtml(stateLabel(task.state))}</span>`) + schemaBadgeHtml;
 
   const delivs = getTaskDeliverables(task);
   const mergedAtts = [];
@@ -1307,7 +1313,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
                     ? "is-receipt"
                     : m.kind === "error"
                       ? "is-error"
-                      : m.kind === "auth_request" || m.kind === "auth_decision" || m.kind === "question"
+                      : m.kind === "auth_request" || m.kind === "auth_decision" || m.kind === "question" || m.kind === "steer"
                         ? "is-auth"
                         : "";
                 const hasBodyText = typeof m.body === "string" && m.body.trim().length > 0;

@@ -1,0 +1,632 @@
+// Wave 2 集成回归测试：
+// - Issue #149: 派单声明 receipt_schema（REST / MCP / CLI inline & @file），提交回执强校验、字段级错误、修正重交不消耗 max_retries、协调唤醒标注失败原因与控制台徽章
+// - Issue #150: 轮次交接增量传递 transfer（decisions/files/commands/conclusions），默认仅递 summary+transfer 不展开全量 text，按 task_id 回查原文，未填 transfer 回退现状
+
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import { DeviceDaemon } from "../src/client/device-daemon.mjs";
+import { GatewayClient } from "../src/client/gateway-client.mjs";
+import { buildTaskPrompt } from "../src/client/task-runner.mjs";
+import { startHubRuntime } from "../src/core/hub-runtime.mjs";
+import { extractStructuredReceiptFromText } from "../src/core/receipt-schema.mjs";
+import { generateToken, hashToken } from "../src/store/db.mjs";
+
+const execFileAsync = promisify(execFile);
+
+function makeTempDir(prefix = "ah-wave2-") {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function setupEnv(dir, { ownerToken = "wave2_owner_tok" } = {}) {
+  return startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: ownerToken },
+    withDeviceDaemon: false,
+  });
+}
+
+function createFixtureAgents(rt) {
+  const leaderRes = rt.store.createAgent({
+    id: "leader-w2",
+    kind: "cloud",
+    name: "总管W2",
+    role: "leader",
+    platform: "openclaw",
+    summary: "主协调 Leader",
+    issueToken: true,
+  });
+  const w1Res = rt.store.createAgent({
+    id: "worker-w2",
+    kind: "cloud",
+    name: "工人W2",
+    role: "worker",
+    platform: "openclaw",
+    summary: "负责开发",
+    issueToken: true,
+  });
+  const now = Date.now();
+  rt.store.touchAgentSeen("leader-w2", now);
+  rt.store.touchAgentSeen("worker-w2", now);
+  return { leaderToken: leaderRes.token, w1Token: w1Res.token };
+}
+
+function mintOAuthToken(store, actorId) {
+  const client = store.createOAuthClient({
+    clientName: `Wave2-${actorId}`,
+    redirectUris: ["http://127.0.0.1:9999/cb"],
+  });
+  const accessToken = generateToken("ah_oa_");
+  const now = Date.now();
+  store.createOAuthGrant({
+    clientId: client.client_id,
+    clientName: `Wave2-${actorId}`,
+    actorId,
+    accessTokenHash: hashToken(accessToken),
+    accessTokenExpiresAt: now + 3600_000,
+    refreshTokenHash: hashToken(generateToken("ah_or_")),
+    refreshTokenExpiresAt: now + 86400_000,
+    now,
+  });
+  return accessToken;
+}
+
+async function callMcp(baseUrl, token, body) {
+  const resp = await fetch(`${baseUrl}/api/v1/mcp`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify(body),
+  });
+  const text = await resp.text();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    const dataLine = text.split(/\r?\n/).find((l) => l.startsWith("data:"));
+    if (dataLine) parsed = JSON.parse(dataLine.slice(5).trim());
+  }
+  return { status: resp.status, json: parsed, raw: text };
+}
+
+test("Issue #149: REST 派单声明 receipt_schema（含 thinking 等属性名不被 EXEC_CONTROL_KEYS 误拦）、不合规 400 字段级报错、修正重交不消耗 max_retries 且任务详情可见", async () => {
+  const dir = makeTempDir("ah-w2-schema-rest-");
+  const rt = await setupEnv(dir);
+  try {
+    const owner = new GatewayClient(rt.url, { token: "wave2_owner_tok" });
+    const { w1Token } = createFixtureAgents(rt);
+    const w1 = new GatewayClient(rt.url, { token: w1Token });
+
+    const schema = {
+      type: "object",
+      required: ["task_id", "model", "thinking", "score"],
+      additionalProperties: false,
+      properties: {
+        task_id: { type: "string", minLength: 3 },
+        model: { type: "string" },
+        thinking: { type: "string", enum: ["low", "medium", "high"] },
+        score: { type: "integer", minimum: 0, maximum: 100 },
+      },
+    };
+
+    const res = await owner.dispatchTask({
+      to: "worker-w2",
+      title: "带 schema 的结构化任务",
+      input_text: "请按契约上报",
+      receipt_schema: schema,
+      max_retries: 0,
+    });
+    const t = res.tasks[0];
+    assert.deepEqual(t.params.receipt_schema, schema);
+
+    // 本地提示词构建透传 receipt_schema
+    const promptText = buildTaskPrompt(t);
+    assert.ok(promptText.includes("回执结构要求 (receipt_schema)"));
+    assert.ok(promptText.includes('"thinking"'));
+
+    // 认领后提交不合规 data -> 400 receipt_schema_violation + 字段级错误，任务仍保持 working 且 retry_count=0
+    const claimed = await w1.claimTask(t.id);
+    await assert.rejects(
+      () => w1.complete(t.id, {
+        summary: "bad receipt",
+        text: "bad",
+        data: { task_id: "x", thinking: "ultra", extra_key: 1 },
+        claim_token: claimed.task.claim_token,
+      }),
+      (e) =>
+        e.status === 400 &&
+        e.code === "receipt_schema_violation" &&
+        e.message.includes("$.model 缺失") &&
+        e.message.includes("$.score 缺失") &&
+        e.message.includes("$.thinking") &&
+        e.message.includes("$.extra_key")
+    );
+
+    const midDetail = (await owner.getTask(t.id)).task;
+    assert.equal(midDetail.state, "working", "schema 校验失败后任务应保持 working，允许 worker 修正重交");
+    assert.equal(midDetail.retry_count, 0, "修正重交不应消耗 max_retries");
+    assert.equal(midDetail.receipt_schema_validation?.status, "failed");
+    assert.ok(midDetail.receipt_schema_validation.errors.length >= 3);
+
+    // 修正 data 后用同一 claim_token 正常提交 -> completed + verified + schema_validation.status === "passed"
+    const completed = await w1.complete(t.id, {
+      summary: "ok receipt",
+      text: "done",
+      data: { task_id: t.id, model: "gpt-5", thinking: "high", score: 95 },
+      claim_token: claimed.task.claim_token,
+    });
+    assert.equal(completed.task.state, "completed");
+    assert.equal(completed.task.receipt_quality, "verified");
+    assert.equal(completed.task.receipt_schema_validation?.status, "passed");
+
+    const finalDetail = (await owner.getTask(t.id)).task;
+    assert.equal(finalDetail.receipt_schema_validation?.status, "passed");
+    assert.equal(finalDetail.progress?.receipt_schema_validation, undefined, "通过后应清理旧失败记录");
+
+    // 不带 schema 的普通任务行为与现状一致（不附带 receipt_schema_validation）
+    const plain = (await owner.dispatchTask({ to: "worker-w2", input_text: "plain" })).tasks[0];
+    const plainDetail = (await owner.getTask(plain.id)).task;
+    assert.equal(plainDetail.receipt_schema_validation, undefined);
+  } finally {
+    await rt.stop();
+  }
+});
+
+test("Issue #149: CLI (--receipt-schema inline & @file) 与 MCP (a2a_dispatch_task + a2a_submit_receipt) 三面一致校验", async () => {
+  const dir = makeTempDir("ah-w2-schema-cli-mcp-");
+  const rt = await setupEnv(dir);
+  try {
+    const { leaderToken, w1Token } = createFixtureAgents(rt);
+    const oauthLeader = mintOAuthToken(rt.store, "leader-w2");
+    const oauthWorker = mintOAuthToken(rt.store, "worker-w2");
+    const ahBin = path.resolve("bin/ah.mjs");
+
+    // 1. CLI --receipt-schema @file
+    const schemaFile = path.join(dir, "receipt.schema.json");
+    fs.writeFileSync(
+      schemaFile,
+      JSON.stringify({
+        type: "object",
+        required: ["verdict"],
+        properties: { verdict: { type: "string", enum: ["pass", "fail"] } },
+      }),
+      "utf8"
+    );
+    const cliOut = await execFileAsync(process.execPath, [
+      ahBin,
+      "task", "create",
+      "--hub", rt.url,
+      "--token", "wave2_owner_tok",
+      "--to", "worker-w2",
+      "--text", "CLI schema file task",
+      "--receipt-schema", `@${schemaFile}`,
+    ]);
+    const cliTask = JSON.parse(cliOut.stdout).tasks[0];
+    assert.deepEqual(cliTask.params.receipt_schema.required, ["verdict"]);
+
+    // 2. CLI ah inbox done --data 校验拒绝后修正通过
+    const w1 = new GatewayClient(rt.url, { token: w1Token });
+    const cCli = await w1.claimTask(cliTask.id);
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [
+        ahBin,
+        "inbox", "done", cliTask.id,
+        "--hub", rt.url,
+        "--token", w1Token,
+        "--claim-token", cCli.task.claim_token,
+        "--summary", "cli bad",
+        "--data", '{"verdict":"maybe"}',
+      ]),
+      (err) => String(err.stderr || err.message).includes("$.verdict")
+    );
+    const cliDoneOk = await execFileAsync(process.execPath, [
+      ahBin,
+      "inbox", "done", cliTask.id,
+      "--hub", rt.url,
+      "--token", w1Token,
+      "--claim-token", cCli.task.claim_token,
+      "--summary", "cli ok",
+      "--data", '{"verdict":"pass"}',
+    ]);
+    const cliDoneParsed = JSON.parse(cliDoneOk.stdout);
+    assert.equal(cliDoneParsed.state, "completed");
+    assert.equal(cliDoneParsed.receipt_schema_validation?.status, "passed");
+
+    // 3. MCP a2a_dispatch_task 带 receipt_schema + a2a_submit_receipt 带 data 校验
+    const mcpDispatch = await callMcp(rt.url, oauthLeader, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "a2a_dispatch_task",
+        arguments: {
+          to: "worker-w2",
+          input_text: "MCP schema task",
+          receipt_schema: {
+            type: "object",
+            required: ["count"],
+            properties: { count: { type: "integer", minimum: 1 } },
+          },
+        },
+      },
+    });
+    assert.equal(mcpDispatch.json.result.isError, false);
+    const mcpTaskId = mcpDispatch.json.result.structuredContent.tasks[0].id;
+    const cMcp = await w1.claimTask(mcpTaskId);
+
+    const mcpBad = await callMcp(rt.url, oauthWorker, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "a2a_submit_receipt",
+        arguments: {
+          task_id: mcpTaskId,
+          claim_token: cMcp.task.claim_token,
+          status: "completed",
+          summary: "bad count",
+          data: { count: 0 },
+        },
+      },
+    });
+    assert.equal(mcpBad.json.result.isError, true);
+    assert.ok(JSON.stringify(mcpBad.json.result).includes("$.count"));
+
+    const mcpOk = await callMcp(rt.url, oauthWorker, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "a2a_submit_receipt",
+        arguments: {
+          task_id: mcpTaskId,
+          claim_token: cMcp.task.claim_token,
+          status: "completed",
+          summary: "good count",
+          data: { count: 3 },
+        },
+      },
+    });
+    assert.equal(mcpOk.json.result.isError, false);
+    assert.equal(mcpOk.json.result.structuredContent.task.receipt_schema_validation?.status, "passed");
+    void leaderToken;
+  } finally {
+    await rt.stop();
+  }
+});
+
+test("Issue #149 + #150: Coordinator 子任务 schema 失败标注唤醒材料 + transfer 增量交接不展开全量 text 且可回查原文", async () => {
+  const dir = makeTempDir("ah-w2-coord-");
+  const rt = await setupEnv(dir);
+  try {
+    const owner = new GatewayClient(rt.url, { token: "wave2_owner_tok" });
+    const { leaderToken, w1Token } = createFixtureAgents(rt);
+    const leader = new GatewayClient(rt.url, { token: leaderToken });
+    const w1 = new GatewayClient(rt.url, { token: w1Token });
+
+    const init = await owner.dispatchTask({
+      to: "leader-w2",
+      input_text: "验证 schema 失败提示与 transfer 增量交接",
+      coordinator: { enabled: true, max_rounds: 4, max_subtasks: 6, allowed_agents: ["worker-w2"] },
+    });
+    const r1 = init.tasks[0];
+    const cr1 = await leader.claimTask(r1.id);
+
+    // 子任务 1：带 receipt_schema，校验失败后 worker 放弃并 fail
+    const sSchemaFail = (await leader.dispatchTask({
+      to: "worker-w2",
+      title: "结构校验失败子任务",
+      input_text: "必须上报字段 report_id",
+      parent_task_id: r1.id,
+      receipt_schema: {
+        type: "object",
+        required: ["report_id"],
+        properties: { report_id: { type: "string" } },
+      },
+    })).tasks[0];
+
+    // 子任务 2：带 transfer 增量交接，且有很长的全量 text（不应默认展开到 Round 2 唤醒材料）
+    const sTransfer = (await leader.dispatchTask({
+      to: "worker-w2",
+      title: "增量交接子任务",
+      input_text: "重构认证中间件并产出 transfer",
+      parent_task_id: r1.id,
+    })).tasks[0];
+
+    // 子任务 3：未填 transfer，应回退现状递入正文
+    const sLegacy = (await leader.dispatchTask({
+      to: "worker-w2",
+      title: "传统全量交接子任务",
+      input_text: "输出常规检查结果",
+      parent_task_id: r1.id,
+    })).tasks[0];
+
+    await leader.complete(r1.id, { summary: "dispatched 3", text: "waiting", claim_token: cr1.task.claim_token });
+
+    // 执行子任务 1：先提交不合规 data 被 400 拒收，随后 fail
+    const c1 = await w1.claimTask(sSchemaFail.id);
+    await assert.rejects(
+      () => w1.complete(sSchemaFail.id, {
+        summary: "forgot report_id",
+        text: "forgot",
+        data: {},
+        claim_token: c1.task.claim_token,
+      }),
+      (e) => e.status === 400 && e.code === "receipt_schema_violation"
+    );
+    await w1.fail(sSchemaFail.id, {
+      error: "worker_gave_up_after_schema_error",
+      retryable: false,
+      claim_token: c1.task.claim_token,
+    });
+
+    // 执行子任务 2：提交 summary + transfer + 全量超长 text
+    const fullSecretBody = "VERBOSE_FULL_LOG_SHOULD_NOT_APPEAR_IN_WAKEUP_" + "Z".repeat(2500);
+    const c2 = await w1.claimTask(sTransfer.id);
+    await w1.complete(sTransfer.id, {
+      summary: "认证中间件重构完成，测试全绿",
+      text: fullSecretBody,
+      transfer: {
+        decisions: ["采用 JWT + 短期刷新令牌双轨方案"],
+        files: ["src/auth/middleware.mjs", "tests/auth.test.mjs"],
+        commands: ["npm test -- tests/auth.test.mjs"],
+        conclusions: ["鉴权延迟下降 35%，兼容旧客户端"],
+      },
+      claim_token: c2.task.claim_token,
+    });
+
+    // 执行子任务 3：不带 transfer，正常提交 text
+    const c3 = await w1.claimTask(sLegacy.id);
+    await w1.complete(sLegacy.id, {
+      summary: "传统摘要",
+      text: "LEGACY_FULL_TEXT_MARKER_SHOULD_APPEAR",
+      claim_token: c3.task.claim_token,
+    });
+
+    // 校验 Round 2 唤醒材料
+    const th = (await owner.get(`/api/v1/threads/${init.context_id}`)).thread;
+    assert.equal(th.coordinator.rounds.length, 2);
+    const r2 = th.tasks.find((t) => t.id === th.coordinator.rounds[1].task_id);
+
+    // 1. 子任务 1 明确标注 schema 校验失败及字段级原因
+    assert.ok(r2.input_text.includes("schema校验失败"), "唤醒材料标题应标注 schema 校验失败");
+    assert.ok(r2.input_text.includes("回执结构校验失败 (receipt_schema)"), "唤醒材料应明确标注校验失败");
+    assert.ok(r2.input_text.includes("$.report_id 缺失"), "唤醒材料应带出具体字段级失败原因");
+
+    // 2. 子任务 2 仅出现 summary + transfer（含来源标识），绝不含全量 text
+    assert.ok(r2.input_text.includes("认证中间件重构完成，测试全绿"));
+    assert.ok(r2.input_text.includes("采用 JWT + 短期刷新令牌双轨方案"));
+    assert.ok(r2.input_text.includes("src/auth/middleware.mjs"));
+    assert.ok(r2.input_text.includes("npm test -- tests/auth.test.mjs"));
+    assert.ok(r2.input_text.includes("鉴权延迟下降 35%，兼容旧客户端"));
+    assert.ok(r2.input_text.includes(`worker-w2 / ${sTransfer.id}`), "transfer 块应标注来源 agent / task_id");
+    assert.equal(
+      r2.input_text.includes("VERBOSE_FULL_LOG_SHOULD_NOT_APPEAR_IN_WAKEUP_"),
+      false,
+      "带 transfer 的子任务绝不应把全量 text 默认展开进唤醒材料"
+    );
+
+    // 3. 负责人仍可按 task_id 回查子任务 2 的完整原文
+    const inspected = (await leader.getTask(sTransfer.id)).task;
+    assert.equal(inspected.receipt.text, fullSecretBody);
+
+    // 4. 子任务 3 未填 transfer，回退现状保留正文
+    assert.ok(r2.input_text.includes("LEGACY_FULL_TEXT_MARKER_SHOULD_APPEAR"));
+  } finally {
+    await rt.stop();
+  }
+});
+
+test("Review 回归: receipt_schema 严格校验(关键字/深度/数组根)、MCP 空 transfer 拦截与 DeviceDaemon CLI 结构化提取/失败保活", async () => {
+  const dir = makeTempDir("ah-w2-review-reg-");
+  const rt = await setupEnv(dir);
+  try {
+    const owner = new GatewayClient(rt.url, { token: "wave2_owner_tok" });
+    const { w1Token } = createFixtureAgents(rt);
+    const w1 = new GatewayClient(rt.url, { token: w1Token });
+    const oauthW1 = mintOAuthToken(rt.store, "worker-w2");
+
+    // 1. 未知关键字、非法 required/enum 类型与超深嵌套必须被派单拒收
+    await assert.rejects(
+      () => owner.dispatchTask({ to: "worker-w2", input_text: "bad kw", receipt_schema: { type: "object", unknown_kw: 123 } }),
+      (e) => e.status === 400 && e.code === "invalid_receipt_schema"
+    );
+    await assert.rejects(
+      () => owner.dispatchTask({ to: "worker-w2", input_text: "bad req", receipt_schema: { type: "object", required: "verdict" } }),
+      (e) => e.status === 400 && e.code === "invalid_receipt_schema"
+    );
+    let deep = { type: "string" };
+    for (let i = 0; i < 12; i++) deep = { type: "object", properties: { nested: deep } };
+    await assert.rejects(
+      () => owner.dispatchTask({ to: "worker-w2", input_text: "too deep", receipt_schema: deep }),
+      (e) => e.status === 400 && e.code === "invalid_receipt_schema"
+    );
+
+    // 2. 根类型为 array 的 receipt_schema 校验通过并原样保存数组 data
+    const arrTask = (await owner.dispatchTask({
+      to: "worker-w2",
+      input_text: "list items",
+      receipt_schema: { type: "array", minItems: 1, items: { type: "string" } },
+    })).tasks[0];
+    const cArr = await w1.claimTask(arrTask.id);
+    const doneArr = await w1.complete(arrTask.id, {
+      summary: "数组结果",
+      data: ["alpha", "beta"],
+      claimToken: cArr.task.claim_token,
+    });
+    assert.equal(doneArr.task.state, "completed");
+    assert.deepEqual(doneArr.task.receipt.data, ["alpha", "beta"]);
+
+    // 2b. 标量根 schema 落库保持原值（不退化为 {}）
+    const scalarTask = (await owner.dispatchTask({
+      to: "worker-w2",
+      input_text: "return scalar",
+      receipt_schema: { type: "string", minLength: 2 },
+    })).tasks[0];
+    const cScalar = await w1.claimTask(scalarTask.id);
+    const doneScalar = await w1.complete(scalarTask.id, {
+      summary: "标量结果",
+      data: "hello",
+      claimToken: cScalar.task.claim_token,
+    });
+    assert.equal(doneScalar.task.state, "completed");
+    assert.equal(doneScalar.task.receipt.data, "hello");
+
+    // 2c. MCP a2a_submit_receipt 支持提交数组 data
+    const mcpArrTask = (await owner.dispatchTask({
+      to: "worker-w2",
+      input_text: "mcp array",
+      receipt_schema: { type: "array", items: { type: "string" } },
+    })).tasks[0];
+    const cMcpArr = await w1.claimTask(mcpArrTask.id);
+    const mcpArrRes = await callMcp(rt.url, oauthW1, {
+      jsonrpc: "2.0",
+      id: 98,
+      method: "tools/call",
+      params: {
+        name: "a2a_submit_receipt",
+        arguments: {
+          task_id: mcpArrTask.id,
+          status: "completed",
+          claim_token: cMcpArr.task.claim_token,
+          summary: "MCP 数组",
+          data: ["x", "y"],
+        },
+      },
+    });
+    assert.equal(mcpArrRes.json.result.isError, false);
+    assert.deepEqual((await owner.getTask(mcpArrTask.id)).task.receipt.data, ["x", "y"]);
+
+    // 2d. 提取器边界与 O(n) 性能回归（尾随 [1]、{see above} 与 100KB 病态输入）
+    const objSchema = { type: "object", required: ["verdict"], properties: { verdict: { type: "string" } } };
+    const exTrailRef = extractStructuredReceiptFromText('{"verdict":"pass"}\n\n详见 [1]', objSchema);
+    assert.equal(exTrailRef.found, true);
+    assert.deepEqual(exTrailRef.data, { verdict: "pass" });
+    const exTrailBad = extractStructuredReceiptFromText('{"verdict":"pass"}\n{see above}', objSchema);
+    assert.equal(exTrailBad.found, true);
+    assert.deepEqual(exTrailBad.data, { verdict: "pass" });
+    const t0 = Date.now();
+    const exPathological = extractStructuredReceiptFromText("[".repeat(100_000), objSchema);
+    assert.equal(exPathological.found, false);
+    assert.ok(Date.now() - t0 < 500, "100KB 病态括号输入应在 500ms 内完成");
+
+    // 3. MCP a2a_submit_receipt 空 transfer: {} 不得绕过 missing_summary
+    const emptyCheckTask = (await owner.dispatchTask({ to: "worker-w2", input_text: "check empty" })).tasks[0];
+    const cEmpty = await w1.claimTask(emptyCheckTask.id);
+    const mcpEmpty = await callMcp(rt.url, oauthW1, {
+      jsonrpc: "2.0",
+      id: 99,
+      method: "tools/call",
+      params: {
+        name: "a2a_submit_receipt",
+        arguments: {
+          task_id: emptyCheckTask.id,
+          status: "completed",
+          claim_token: cEmpty.task.claim_token,
+          transfer: {},
+        },
+      },
+    });
+    assert.equal(mcpEmpty.json.result.isError, true);
+    assert.equal(mcpEmpty.json.result.structuredContent.error, "missing_summary");
+
+    // 4. P0-2 核心回归：DeviceDaemon 执行带 receipt_schema(additionalProperties:false) 的任务
+    const devReg = rt.store.upsertDevice({
+      id: "mac-schema",
+      name: "MacSchema",
+      platform: "darwin",
+      issueToken: true,
+    });
+    fs.writeFileSync(
+      path.join(dir, "workers.json"),
+      JSON.stringify([
+        {
+          key: "cli_schema",
+          name: "Schema CLI",
+          enabled: true,
+          command: "fake-cli run --prompt-file {prompt_file}",
+          platform: "custom",
+          output_mode: "text",
+          timeout_sec: 60,
+        },
+      ]),
+      "utf8"
+    );
+    const devClient = new GatewayClient(rt.url, { token: devReg.token });
+    let nextCliOutput = "";
+    const daemon = new DeviceDaemon({
+      configDir: dir,
+      deviceId: "mac-schema",
+      hubUrl: rt.url,
+      token: devReg.token,
+      client: devClient,
+      runner: async () => ({
+        code: 0,
+        signal: null,
+        stdout: nextCliOutput,
+        stderr: "",
+        timedOut: false,
+      }),
+      validateWorker: null,
+      heartbeatIntervalMs: 5000,
+      modelProbeIntervalMs: 0,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    await daemon.syncNow();
+    const agentId = "mac-schema--cli_schema";
+
+    // 4a. CLI 输出合法 JSON -> 自动提取进 receipt.data（不掺入 worker_key）并正常 completed
+    nextCliOutput = '执行结果如下：\n```json\n{"verdict":"pass","score":98}\n```';
+    const tPass = (await owner.dispatchTask({
+      to: agentId,
+      title: "CLI schema pass",
+      input_text: "输出结构化 JSON",
+      receipt_schema: {
+        type: "object",
+        required: ["verdict", "score"],
+        properties: { verdict: { type: "string" }, score: { type: "number" } },
+        additionalProperties: false,
+      },
+    })).tasks[0];
+    const cPass = await devClient.claimTask(tPass.id);
+    await daemon.executeTask(cPass.task);
+    const tPassFinal = (await owner.getTask(tPass.id)).task;
+    assert.equal(tPassFinal.state, "completed", "CLI 输出合法 JSON 时 DeviceDaemon 应成功完成");
+    assert.deepEqual(tPassFinal.receipt.data, { verdict: "pass", score: 98 });
+
+    // 4b. CLI 输出不合规文本 -> Hub 返回 400 receipt_schema_violation，DeviceDaemon 绝不调用 fail()，任务保持 working 且 retry_count=0
+    nextCliOutput = "纯文本没有 JSON";
+    const tBad = (await owner.dispatchTask({
+      to: agentId,
+      title: "CLI schema violation",
+      input_text: "输出结构化 JSON",
+      receipt_schema: {
+        type: "object",
+        required: ["verdict"],
+        properties: { verdict: { type: "string" } },
+      },
+    })).tasks[0];
+    const cBad = await devClient.claimTask(tBad.id);
+    await daemon.executeTask(cBad.task);
+    const tBadAfter = (await owner.getTask(tBad.id)).task;
+    assert.equal(tBadAfter.state, "working", "receipt_schema 校验失败时任务必须保持 working，不可被打成 failed");
+    assert.equal(tBadAfter.retry_count, 0, "receipt_schema 校验失败不可消耗 retry_count");
+    assert.equal(tBadAfter.progress?.receipt_schema_validation?.status, "failed");
+    // P1-C 回归：即使推进时间超过 lease_until，reclaimStale 也不得回收重跑或增加 retry_count
+    const reclaimed = rt.taskService.reclaimStale(Date.now() + 600_000);
+    assert.equal(reclaimed.some((t) => t.id === tBad.id), false);
+    const tBadAfterReclaim = (await owner.getTask(tBad.id)).task;
+    assert.equal(tBadAfterReclaim.state, "working");
+    assert.equal(tBadAfterReclaim.retry_count, 0);
+  } finally {
+    await rt.stop();
+  }
+});

@@ -218,10 +218,12 @@ export class GatewayClient {
     });
   }
 
-  heartbeat(taskId, { progress = {}, leaseSec, claimToken, claim_token } = {}) {
+  heartbeat(taskId, { progress = {}, leaseSec, claimToken, claim_token, ackSteerIds, ack_steer_ids } = {}) {
+    const acks = Array.isArray(ackSteerIds) ? ackSteerIds : Array.isArray(ack_steer_ids) ? ack_steer_ids : [];
     return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/heartbeat`, withClaimToken({
       progress,
       ...(leaseSec !== undefined && leaseSec !== null && leaseSec !== "" ? { lease_sec: leaseSec } : {}),
+      ...(acks.length ? { ack_steer_ids: acks } : {}),
     }, claimToken, claim_token));
   }
 
@@ -255,11 +257,33 @@ export class GatewayClient {
     }, claimToken, claim_token));
   }
 
-  replyTask(taskId, { body, data = {}, attachments = [] } = {}) {
+  replyTask(taskId, { body, data = {}, attachments = [], requestId = "", request_id = "", idempotencyKey = "" } = {}) {
+    const reqId = String(requestId || request_id || "").trim();
     return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/reply`, {
       body,
       data,
       attachments,
+      ...(reqId ? { request_id: reqId } : {}),
+    }, {
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {},
+    });
+  }
+
+  steerTask(taskId, { text = "", idempotencyKey = "" } = {}) {
+    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/steer`, {
+      text,
+    }, {
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {},
+    });
+  }
+
+  replyPendingRequest(requestId, { body = "", data = {}, attachments = [], idempotencyKey = "" } = {}) {
+    return this.post(`/api/v1/pending-requests/${encodeURIComponent(requestId)}/reply`, {
+      body,
+      data,
+      attachments,
+    }, {
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {},
     });
   }
 

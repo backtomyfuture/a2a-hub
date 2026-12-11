@@ -79,6 +79,21 @@ async function parseDispatchOptions(flags) {
     }
     out.workspace = validateWorkspaceName(String(flags.workspace));
   }
+  if (flags.isolation !== undefined || flags["base-ref"] !== undefined) {
+    const { validateGitBaseRef, validateWorkspaceIsolation } = await import("../src/core/workspace.mjs");
+    if (flags.isolation !== undefined) {
+      if (flags.isolation === true) {
+        throw new Error("--isolation 需要指定隔离策略 (shared/worktree)");
+      }
+      out.isolation = validateWorkspaceIsolation(String(flags.isolation));
+    }
+    if (flags["base-ref"] !== undefined) {
+      if (flags["base-ref"] === true) {
+        throw new Error("--base-ref 需要指定 Git 基准引用（分支名、标签或 commit）");
+      }
+      out.base_ref = validateGitBaseRef(String(flags["base-ref"]));
+    }
+  }
   return out;
 }
 
@@ -102,8 +117,8 @@ const HELP_COMMANDS = {
   agents: `  ah agents [list | pause <id> | resume <id>]`,
   workers: `  ah workers <list | scan [--probe-models] | add | remove> [...]
       管理本机 workers.json 可执行 Worker 列表（查看、增量扫描新 CLI、新增、移除）`,
-  task: `  ah task <create | relay | list | show | reply | cancel | stop | retry | resolve | delete> [...]
-      创建/接力任务支持 [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
+  task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
+      创建/接力任务支持 [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
   workflow: `  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
       查看协作模板、发起横纵多步协作、确认卡点或打回修改（别名 ah flow）`,
   schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list>`,
@@ -646,9 +661,36 @@ async function main() {
       const targets = toRaw.split(",").map((s) => s.trim()).filter(Boolean);
       const inputText = String(flags.text || flags.prompt || flags.input || flags._.slice(3).join(" ") || "");
       if (!targets.length || !inputText) {
-        throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]");
+        throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]");
       }
       const dispatchOpts = await parseDispatchOptions(flags);
+      let receiptSchema;
+      if (flags["receipt-schema"] !== undefined) {
+        if (flags["receipt-schema"] === true || !String(flags["receipt-schema"]).trim()) {
+          throw new Error("--receipt-schema 需要指定 JSON 字符串或 @文件路径");
+        }
+        const rawSchemaSpec = String(flags["receipt-schema"]).trim();
+        let rawSchemaText = rawSchemaSpec;
+        if (rawSchemaSpec.startsWith("@")) {
+          const schemaPath = path.resolve(rawSchemaSpec.slice(1).trim());
+          if (!fs.existsSync(schemaPath) || !fs.statSync(schemaPath).isFile()) {
+            throw new Error(`--receipt-schema 文件不存在: ${rawSchemaSpec.slice(1)}`);
+          }
+          rawSchemaText = fs.readFileSync(schemaPath, "utf8");
+        }
+        try {
+          receiptSchema = JSON.parse(rawSchemaText);
+        } catch (err) {
+          throw new Error(`--receipt-schema 不是合法 JSON: ${err.message}`);
+        }
+      }
+      let idempotencyKey = "";
+      if (flags["idempotency-key"] !== undefined) {
+        if (flags["idempotency-key"] === true || !String(flags["idempotency-key"]).trim()) {
+          throw new Error("--idempotency-key 需要指定幂等键");
+        }
+        idempotencyKey = String(flags["idempotency-key"]).trim();
+      }
       let coordinator;
       const hasCoordFlag =
         Boolean(flags.coordinator) ||
@@ -687,13 +729,14 @@ async function main() {
         context_id: flags.context || "",
         ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
         ...(coordinator ? { coordinator } : {}),
+        ...(receiptSchema !== undefined ? { receipt_schema: receiptSchema } : {}),
         model: flags.model && flags.model !== true ? String(flags.model).trim() : "",
         priority: flags.priority ? Number(flags.priority) : 5,
         ...dispatchOpts,
         ...(flags["summarize-by"] ? { summarize_by: String(flags["summarize-by"]).trim() } : {}),
         ...(flags["summarize-prompt"] ? { summarize_prompt: String(flags["summarize-prompt"]) } : {}),
         ...(attachments.length ? { attachments } : {}),
-      });
+      }, idempotencyKey);
       console.log(JSON.stringify(r, null, 2));
       return 0;
     }
@@ -720,14 +763,49 @@ async function main() {
       return 0;
     }
     if (sub === "reply") {
-      const id = flags._[2];
-      const body = flags.text || flags.body || flags._.slice(3).join(" ");
+      const requestId = flags["request-id"] && flags["request-id"] !== true ? String(flags["request-id"]).trim() : "";
+      const idempotencyKey = flags["idempotency-key"] && flags["idempotency-key"] !== true ? String(flags["idempotency-key"]).trim() : "";
+      const rawPos2 = String(flags._[2] || "").trim();
+      // 支持 `ah task reply --request-id <qreq_id> <回复文本>` 位置参数写法，避免把回复文本误当 task_id
+      const isPos2TaskId = Boolean(rawPos2) && (!requestId || rawPos2.startsWith("tsk_"));
+      const id = isPos2TaskId ? rawPos2 : "";
+      const flagText = flags.text && flags.text !== true ? String(flags.text) : "";
+      const flagBody = flags.body && flags.body !== true ? String(flags.body) : "";
+      const posBody = isPos2TaskId ? flags._.slice(3).join(" ") : flags._.slice(2).join(" ");
+      const body = String(flagText || flagBody || posBody || "").trim();
+      if (!id && requestId) {
+        const attachments = await uploadLocalAttachments(client, flags.attach);
+        if (!body && !attachments.length) {
+          throw new Error("用法: ah task reply --request-id <qreq_id> --text <回复文本> [--idempotency-key <key>] [--attach <file>]");
+        }
+        const r = await client.replyPendingRequest(requestId, { body: body || "", attachments, idempotencyKey });
+        console.log(`✓ 已按 request_id(${requestId}) 回复任务 ${r.task?.id || "-"} -> ${r.task?.state || "submitted"}`);
+        return 0;
+      }
       const attachments = await uploadLocalAttachments(client, flags.attach, { taskId: id });
       if (!id || (!body && !attachments.length)) {
-        throw new Error("用法: ah task reply <task_id> <回复文本> [--attach <file>]");
+        throw new Error("用法: ah task reply <task_id> <回复文本> [--request-id <qreq_id>] [--idempotency-key <key>] [--attach <file>]");
       }
-      const r = await client.replyTask(id, { body: body || "", attachments });
+      const r = await client.replyTask(id, { body: body || "", attachments, requestId, idempotencyKey });
       console.log(`✓ 已回复任务 ${id} -> ${r.task.state}`);
+      return 0;
+    }
+    if (sub === "steer") {
+      const id = flags._[2];
+      const flagText = flags.text && flags.text !== true ? String(flags.text) : "";
+      const flagNote = flags.note && flags.note !== true ? String(flags.note) : "";
+      const flagBody = flags.body && flags.body !== true ? String(flags.body) : "";
+      const text = String(flagText || flagNote || flagBody || flags._.slice(3).join(" ") || "").trim();
+      const idempotencyKey = flags["idempotency-key"] && flags["idempotency-key"] !== true ? String(flags["idempotency-key"]).trim() : "";
+      if (!id || !text) {
+        throw new Error("用法: ah task steer <task_id> --text <纠偏指令> [--idempotency-key <key>]");
+      }
+      const r = await client.steerTask(id, { text, idempotencyKey });
+      if (flags.json) {
+        console.log(JSON.stringify(r, null, 2));
+        return 0;
+      }
+      console.log(`✓ 已向运行中任务 ${id} 发送纠偏 (${r.steer_mode || "native"}): ${r.steer?.steer_id || "-"}`);
       return 0;
     }
     if (sub === "cancel") {

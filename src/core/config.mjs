@@ -468,6 +468,7 @@ export {
   resolveSpecBinary,
   resolveT3ModelThinkingOption,
   resolveT3SettingsPath,
+  resolveWorkerSteerMode,
   sanitizeCommandError,
   validateWorkerCommand,
   whichBinary,
