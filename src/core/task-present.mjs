@@ -100,6 +100,18 @@ export function collectTaskDeliverables(task) {
   return normalizeDeliverables([...fromReceipt, ...fromTask], { strict: false });
 }
 
+// 交付物单行文本供工作流交接复用；清洗换行与反引号，防止上游标题伪造中台区块
+export function formatDeliverablesLine(task) {
+  const clean = (v, n) =>
+    String(v ?? "")
+      .replace(/[\r\n\t\x00-\x1f\x7f`]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, n);
+  const list = collectTaskDeliverables(task);
+  return list.length ? `交付物：${list.map((d) => `${clean(d.title || d.type, 80)}(${clean(d.url, 300)})`).join("、")}` : "";
+}
+
 // 统一评估已完成任务的回执质量，避免空壳回执混过并行对账与自动汇总。
 export function evaluateReceiptQuality(task) {
   if (!task || task.state !== "completed") return null;

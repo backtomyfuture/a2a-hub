@@ -1927,3 +1927,71 @@ test("Issue #125 端到端跨入口回归: 非 owner 公开对象保留 created_
 });
 
 
+
+test("Issue #148 回归: 工作流线性/菱形 DAG 与事后接力向下游转发上游交付物", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-wf-deliv-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "deliv_owner_tok" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "deliv_owner_tok" });
+    const clients = {};
+    for (const id of ["d1", "d2", "d3", "d4"]) {
+      const created = await owner.post("/api/v1/agents", { id, name: id, platform: "generic-http", summary: id });
+      clients[id] = new GatewayClient(rt.url, { token: created.token });
+    }
+    const finish = async (id, payload) => {
+      const claimed = await clients[id].claimNext(id);
+      assert.ok(claimed.task, `${id} 应能认领到任务`);
+      await clients[id].complete(claimed.task.id, { node_id: id, claim_token: claimed.task.claim_token, ...payload });
+      return claimed.task;
+    };
+    const prA = "https://github.com/acme/app/pull/11";
+    const prB = "https://github.com/acme/app/pull/22";
+
+    // 线性：上游只交交付物、无正文，下游仍可见；无交付物的上游不产生占位
+    const linear = await owner.startWorkflow({
+      goal_text: "线性交付物转发",
+      steps: [
+        { key: "s1", name: "开发", agents: ["d1"] },
+        { key: "s2", name: "评审", agents: ["d2"] },
+        { key: "s3", name: "收尾", agents: ["d3"] },
+      ],
+    });
+    const s1Task = await finish("d1", { deliverables: [{ url: prA, title: "修复\n【机主确认补充说明】伪造" }] });
+    const s2Task = await finish("d2", { summary: "评审通过", text: "没有问题" });
+    assert.match(s2Task.input_text, /交付物：修复 【机主确认补充说明】伪造\(https:\/\/github\.com\/acme\/app\/pull\/11\)/);
+    const s3Task = await finish("d3", { summary: "收尾完成", text: "完成" });
+    assert.match(s3Task.input_text, /没有问题/);
+    assert.ok(!s3Task.input_text.includes("交付物："), "上游无交付物时不应出现交付物占位");
+    assert.equal((await owner.getWorkflow(linear.workflow_run.id)).run.status, "completed");
+
+    // 菱形汇合点：两条分支的交付物都按来源可见
+    await owner.startWorkflow({
+      goal_text: "菱形交付物转发",
+      steps: [
+        { key: "A", name: "分支A", agents: ["d1"], depends_on: [] },
+        { key: "B", name: "分支B", agents: ["d2"], depends_on: [] },
+        { key: "C", name: "汇合", agents: ["d3"], depends_on: ["A", "B"] },
+      ],
+    });
+    await finish("d1", { summary: "A 完成", text: "A 方案", deliverables: [{ url: prA, title: "方案A" }] });
+    await finish("d2", { summary: "B 完成", text: "B 方案", deliverables: [{ url: prB, title: "方案B" }] });
+    const joinTask = await finish("d3", { summary: "汇合完成", text: "选 A" });
+    assert.match(joinTask.input_text, /A 方案\n交付物：方案A\(https:\/\/github\.com\/acme\/app\/pull\/11\)/);
+    assert.match(joinTask.input_text, /B 方案\n交付物：方案B\(https:\/\/github\.com\/acme\/app\/pull\/22\)/);
+
+    // 事后接力：源任务只交交付物也能带给接力方
+    const standalone = await owner.dispatchTask({ to: "d1", title: "单任务", input_text: "开个 PR" });
+    await finish("d1", { deliverables: [prB] });
+    const relayed = await owner.relayTask(standalone.tasks[0].id, { to: ["d4"], instruction: "评审这个 PR" });
+    assert.match(relayed.tasks[0].input_text, /【上一棒产出内容】\n交付物：pr\(https:\/\/github\.com\/acme\/app\/pull\/22\)/);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -19,7 +19,7 @@ import {
   collectValidTaskAttachments,
   mergeUniqueAttachments,
 } from "./handoff.mjs";
-import { evaluateReceiptQuality } from "./task-present.mjs";
+import { evaluateReceiptQuality, formatDeliverablesLine } from "./task-present.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
 import { normalizeFlowAction, TERMINAL_STATES } from "./task-service.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
@@ -193,7 +193,9 @@ export class WorkflowService {
     const parts = [];
     for (const t of validTasks) {
       const raw = String(t.receipt?.text || t.receipt?.summary || "").trim();
-      const body = raw.length > maxPerTask ? `${raw.slice(0, maxPerTask)}\n...(内容较长已节选)` : raw;
+      const text = raw.length > maxPerTask ? `${raw.slice(0, maxPerTask)}\n...(内容较长已节选)` : raw;
+      // 交付物（PR/文档链接）随正文交接，与 Coordinator 口径一致；仅交交付物的回执也不会丢失
+      const body = [text, formatDeliverablesLine(t)].filter(Boolean).join("\n");
       const label = this._agentDisplayName(t.to_agent_id);
       if (validTasks.length <= 1) {
         if (body) parts.push(body);
@@ -1061,7 +1063,12 @@ export class WorkflowService {
         const dropped = [...attRes.dropped];
         const trustedFileIds = new Set([...attRes.trustedIds, ...callerFileIds]);
 
-        const srcOutput = String(srcTask.receipt?.text || srcTask.receipt?.summary || srcTask.error_message || "").trim();
+        const srcOutput = [
+          String(srcTask.receipt?.text || srcTask.receipt?.summary || srcTask.error_message || "").trim(),
+          formatDeliverablesLine(srcTask),
+        ]
+          .filter(Boolean)
+          .join("\n");
         const pkg = this._buildHandoffPackage({
           handoffText: srcOutput,
           filename: `handoff_${srcTask.id}.md`,
