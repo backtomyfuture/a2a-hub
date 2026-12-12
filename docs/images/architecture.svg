@@ -1,165 +1,458 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 640" role="img" aria-labelledby="t">
-<title id="t">a2a-hub v2.0 架构图：SQLite WAL 与统一 HTTP 网关</title>
-<defs>
-<style>
-svg{--bg:#faf9f5;--ink:#1d1c19;--muted:#6e6b64;--line:#d6d3cb;--card:#fff;--item:#f4f2ec;--accent:#4f46e5;--core:#111113;--core-ink:#fafafa;--core-duty:#1e1e24;--core-chip:#1b1b1f;--core-line:#30303a;--core-sub:#a1a1aa;--tag-bg:rgba(99,102,241,0.22);--tag-ink:#c7d2fe;--you-bg:#eef2ff}
-@media (prefers-color-scheme:dark){svg{--bg:#09090b;--ink:#f4f4f5;--muted:#8b8b94;--line:#27272a;--card:#111113;--item:#18181b;--accent:#818cf8;--core:#18181b;--core-ink:#fafafa;--core-duty:#202026;--core-chip:#27272a;--core-line:#3f3f46;--core-sub:#a1a1aa;--tag-bg:rgba(99,102,241,0.22);--tag-ink:#c7d2fe;--you-bg:rgba(99,102,241,0.12)}}
-text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif;font-size:13.5px;fill:var(--ink)}
-.h2{font-size:16px;font-weight:700}
-.s{font-size:12px;fill:var(--muted)}
-.r{font-size:13px}
-.l{font-size:12.5px;font-weight:600;fill:var(--accent)}
-.bg{fill:var(--bg)}
-.plug{fill:var(--card);stroke:var(--line);stroke-width:1.4}
-.item{fill:var(--item);stroke:var(--line)}
-.more{fill:none;stroke:var(--line);stroke-dasharray:4 4}
-.dot{fill:var(--muted)}
-.core{fill:var(--core);stroke:var(--accent);stroke-width:2}
-.duty{fill:var(--core-duty);stroke:var(--core-line)}
-.chip{fill:var(--core-chip);stroke:var(--core-line);stroke-width:0.8}
-.tag{fill:var(--tag-bg);stroke:var(--accent);stroke-width:1}
-.ct{font-size:20px;font-weight:700;fill:var(--core-ink)}
-.cs{font-size:11.5px;fill:var(--core-sub)}
-.cn{font-size:14px;font-weight:600;fill:var(--core-ink)}
-.cd{font-size:11.5px;fill:var(--core-sub)}
-.tn{font-size:12px;font-weight:700;fill:var(--tag-ink)}
-.td{font-size:11.5px;fill:var(--core-ink)}
-.you{fill:var(--you-bg);stroke:var(--accent);stroke-width:2}
-.you-t{font-size:19px;font-weight:700;fill:var(--accent)}
-.you-s{font-size:12.5px;font-weight:600;fill:var(--ink)}
-.badge{fill:var(--accent)}
-.n{font-size:12px;font-weight:700;fill:#fff}
-.conn{fill:none;stroke:var(--accent);stroke-width:2;marker-end:url(#a)}
-.both{fill:none;stroke:var(--accent);stroke-width:1.8;marker-start:url(#a);marker-end:url(#a)}
-.pill{fill:var(--you-bg);stroke:var(--accent);stroke-width:1.4}
-.pill-t{font-size:12.5px;font-weight:600;fill:var(--accent)}
-</style>
-<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--accent)"/></marker>
-</defs>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="620" viewBox="0 0 1120 620" role="img" aria-labelledby="arch-zh-title arch-zh-desc">
+  <title id="arch-zh-title">a2a-hub v2.0 系统架构</title>
+  <desc id="arch-zh-desc">零依赖自托管多 Agent 编排中台架构：左侧机主控制端与云端/桌面总管经 MCP OAuth 2.1 与 REST 接入中台，中央单文件 SQLite WAL 核心驱动 A2A 八态状态机与安全边界，右侧电脑节点与独立 Agent 纯出站 40s 长轮询执行。</desc>
+  <defs>
+    <style>
+      svg {
+        --bg-start: #ffffff;
+        --bg-end: #f6f5ff;
+        --border: rgba(79, 70, 229, 0.16);
+        --grid: rgba(79, 70, 229, 0.055);
+        --glow: rgba(109, 91, 255, 0.12);
+        --divider: rgba(79, 70, 229, 0.12);
 
-<rect class="bg" x="0" y="0" width="960" height="640" rx="16"/>
+        --ink: #09090b;
+        --ink-2: #27272a;
+        --muted: #52525b;
+        --subtle: #71717a;
 
-<!-- 顶部主张 -->
-<rect class="pill" x="220" y="14" width="520" height="30" rx="15"/>
-<text x="480" y="34" class="pill-t" text-anchor="middle">单一总线零外置依赖：Node 24 SQLite WAL 落库，40s 长轮询毫秒唤醒</text>
+        --card-bg: #ffffff;
+        --card-border: #e4e4e7;
+        --row-bg: #f8f8fb;
+        --row-border: #ececf2;
 
-<!-- 左：发起方 -->
-<rect class="plug" x="22" y="64" width="174" height="346" rx="14"/>
-<text x="38" y="95" class="h2">发起方</text>
-<text x="38" y="115" class="s">派单 · 追派 · 审批</text>
-<rect class="item" x="36" y="136" width="146" height="44" rx="8"/>
-<text x="109" y="156" class="r" text-anchor="middle">Web 控制台 / ah CLI</text>
-<text x="109" y="172" class="s" text-anchor="middle">HttpOnly Cookie · Token</text>
-<rect class="item" x="36" y="190" width="146" height="44" rx="8"/>
-<text x="109" y="210" class="r" text-anchor="middle">云端 Leader Agent</text>
-<text x="109" y="226" class="s" text-anchor="middle">Muse / AutoClaw 扇出</text>
-<rect class="item" x="36" y="244" width="146" height="44" rx="8"/>
-<text x="109" y="264" class="r" text-anchor="middle">定时巡检 · 手动触发</text>
-<text x="109" y="280" class="s" text-anchor="middle">schedules + run=true</text>
-<rect class="more" x="36" y="302" width="146" height="86" rx="8"/>
-<text x="109" y="330" class="s" text-anchor="middle">POST /api/v1/tasks</text>
-<text x="109" y="350" class="s" text-anchor="middle">to: [agentA, agentB]</text>
-<text x="109" y="370" class="s" text-anchor="middle">自动关联 context_id</text>
+        --indigo: #4f46e5;
+        --indigo-bright: #6d5bff;
+        --indigo-soft: rgba(79, 70, 229, 0.08);
+        --indigo-border: rgba(79, 70, 229, 0.24);
+        --indigo-text: #4338ca;
 
-<!-- 1: 建单 -->
-<path class="conn" d="M196 226H242"/>
-<circle class="badge" cx="219" cy="203" r="12"/>
-<text x="219" y="207.5" class="n" text-anchor="middle">1</text>
-<text x="219" y="246" class="l" text-anchor="middle">建单</text>
+        --core-bg: #fcfcff;
+        --core-border: #6d5bff;
+        --core-mod-bg: #ffffff;
+        --core-mod-border: rgba(79, 70, 229, 0.18);
 
-<!-- 中：Hub SQLite WAL + HTTP 网关 -->
-<rect class="core" x="246" y="64" width="424" height="346" rx="20"/>
-<text x="266" y="96" class="ct">SQLite WAL + HTTP 网关</text>
-<text x="650" y="95" class="cs" text-anchor="end">唯一事实来源</text>
+        --emerald: #059669;
+        --emerald-soft: rgba(5, 150, 105, 0.09);
+        --emerald-border: rgba(5, 150, 105, 0.26);
+        --emerald-text: #047857;
 
-<rect class="duty" x="264" y="110" width="388" height="48" rx="9"/>
-<text x="458" y="131" class="cn" text-anchor="middle">BEGIN IMMEDIATE 单事务提交，commit 后再唤醒长轮询</text>
-<text x="458" y="149" class="cd" text-anchor="middle">seq 单调事件流 + 幂等去重 + 陈旧任务自动回收 (STALE_MIN=20)</text>
+        --amber: #d97706;
+        --amber-soft: rgba(217, 119, 6, 0.09);
+        --amber-border: rgba(217, 119, 6, 0.30);
+        --amber-text: #b45309;
 
-<rect class="chip" x="264" y="168" width="388" height="34" rx="8"/>
-<rect class="tag" x="272" y="173" width="122" height="24" rx="5"/>
-<text x="333" y="189" class="tn" text-anchor="middle">devices &amp; agents</text>
-<text x="406" y="189" class="td">电脑宿主、Worker 能力与云端 Agent 名片</text>
+        --chip-bg: #f4f4f8;
+        --chip-border: #e2e2ea;
+        --chip-text: #27272a;
 
-<rect class="chip" x="264" y="208" width="388" height="34" rx="8"/>
-<rect class="tag" x="272" y="213" width="122" height="24" rx="5"/>
-<text x="333" y="229" class="tn" text-anchor="middle">tasks (A2A 8 态)</text>
-<text x="406" y="229" class="td">认领租约、retry_count、context_id 线程</text>
+        --lane-pill-bg: #ffffff;
+      }
 
-<rect class="chip" x="264" y="248" width="388" height="34" rx="8"/>
-<rect class="tag" x="272" y="253" width="122" height="24" rx="5"/>
-<text x="333" y="269" class="tn" text-anchor="middle">messages</text>
-<text x="406" y="269" class="td">只追加时间线（追问 / 签名审批 / 回执）</text>
+      @media (prefers-color-scheme: dark) {
+        svg {
+          --bg-start: #0c0c10;
+          --bg-end: #12111d;
+          --border: rgba(129, 140, 248, 0.22);
+          --grid: rgba(129, 140, 248, 0.065);
+          --glow: rgba(109, 91, 255, 0.20);
+          --divider: rgba(129, 140, 248, 0.14);
 
-<rect class="chip" x="264" y="288" width="388" height="34" rx="8"/>
-<rect class="tag" x="272" y="293" width="122" height="24" rx="5"/>
-<text x="333" y="309" class="tn" text-anchor="middle">schedules</text>
-<text x="406" y="309" class="td">定时心跳自报、超时判定与历史执行追踪</text>
+          --ink: #fafafa;
+          --ink-2: #e4e4e7;
+          --muted: #a1a1aa;
+          --subtle: #8b8b96;
 
-<rect class="chip" x="264" y="328" width="388" height="34" rx="8"/>
-<rect class="tag" x="272" y="333" width="122" height="24" rx="5"/>
-<text x="333" y="349" class="tn" text-anchor="middle">files &amp; blobs</text>
-<text x="406" y="349" class="td">SHA256 附件中转与产物（7 天自动过期清理）</text>
+          --card-bg: #14141b;
+          --card-border: #272733;
+          --row-bg: #1b1b25;
+          --row-border: #2a2a38;
 
-<rect class="chip" x="264" y="368" width="388" height="30" rx="8"/>
-<text x="458" y="387" class="cd" text-anchor="middle">指令数据分离：拒绝一切含 command / cwd / env 的任务控制键</text>
+          --indigo: #818cf8;
+          --indigo-bright: #8b7dff;
+          --indigo-soft: rgba(129, 140, 248, 0.13);
+          --indigo-border: rgba(129, 140, 248, 0.30);
+          --indigo-text: #c7d2fe;
 
-<!-- 2 & 3: 认领与回写 -->
-<path class="conn" d="M670 190H712"/>
-<circle class="badge" cx="691" cy="167" r="12"/>
-<text x="691" y="171.5" class="n" text-anchor="middle">2</text>
-<text x="691" y="210" class="l" text-anchor="middle">唤醒</text>
+          --core-bg: #151424;
+          --core-border: #818cf8;
+          --core-mod-bg: #1c1b2e;
+          --core-mod-border: rgba(129, 140, 248, 0.24);
 
-<path class="conn" d="M712 268H670"/>
-<circle class="badge" cx="691" cy="245" r="12"/>
-<text x="691" y="249.5" class="n" text-anchor="middle">3</text>
-<text x="691" y="288" class="l" text-anchor="middle">回执</text>
+          --emerald: #34d399;
+          --emerald-soft: rgba(52, 211, 153, 0.12);
+          --emerald-border: rgba(52, 211, 153, 0.30);
+          --emerald-text: #6ee7b7;
 
-<!-- 右：执行节点 -->
-<rect class="plug" x="716" y="64" width="222" height="346" rx="14"/>
-<text x="732" y="95" class="h2">执行侧（零入站）</text>
-<text x="732" y="115" class="s">纯出站拉单、干完回写</text>
-<rect class="item" x="730" y="136" width="194" height="44" rx="8"/>
-<text x="827" y="156" class="r" text-anchor="middle">电脑节点 DeviceDaemon</text>
-<text x="827" y="172" class="s" text-anchor="middle">27+ CLI · 并发池 ≤ 4</text>
-<rect class="item" x="730" y="190" width="194" height="44" rx="8"/>
-<text x="827" y="210" class="r" text-anchor="middle">本地 workers.json</text>
-<text x="827" y="226" class="s" text-anchor="middle">锁定真实命令、cwd 与策略</text>
-<rect class="item" x="730" y="244" width="194" height="44" rx="8"/>
-<text x="827" y="264" class="r" text-anchor="middle">独立 Agent（ah daemon）</text>
-<text x="827" y="280" class="s" text-anchor="middle">容器 / 脚本长连接或 inbox</text>
-<rect class="item" x="730" y="298" width="194" height="44" rx="8"/>
-<text x="827" y="318" class="r" text-anchor="middle">云端 Bot / 工作流</text>
-<text x="827" y="334" class="s" text-anchor="middle">11 套模板 · 轮询 / Webhook</text>
-<text x="827" y="376" class="s" text-anchor="middle">同 context_id 自动续接 Session</text>
+          --amber: #fbbf24;
+          --amber-soft: rgba(251, 191, 36, 0.11);
+          --amber-border: rgba(251, 191, 36, 0.32);
+          --amber-text: #fde68a;
 
-<!-- 4: 待批 / 结果 / 告警 -->
-<path class="conn" d="M458 410V462"/>
-<circle class="badge" cx="458" cy="436" r="12"/>
-<text x="458" y="440.5" class="n" text-anchor="middle">4</text>
-<text x="478" y="441" class="l">审批 · 结果 · 告警</text>
+          --chip-bg: #1e1e2a;
+          --chip-border: #313144;
+          --chip-text: #e4e4e7;
 
-<!-- 下：hub 与机主 -->
-<rect class="you" x="22" y="466" width="174" height="104" rx="22"/>
-<text x="109" y="510" class="you-t" text-anchor="middle">机主 Owner</text>
-<text x="109" y="534" class="you-s" text-anchor="middle">签字放行 · 全局可控</text>
+          --lane-pill-bg: #14141d;
+        }
+      }
 
-<path class="both" d="M196 518H242"/>
-<circle class="badge" cx="219" cy="492" r="12"/>
-<text x="219" y="496.5" class="n" text-anchor="middle">5</text>
-<text x="219" y="542" class="l" text-anchor="middle">签名</text>
+      text {
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+        fill: var(--ink);
+      }
+      .mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+      .title { font-size: 20px; font-weight: 800; letter-spacing: -0.02em; }
+      .header-sub { font-size: 12px; font-weight: 500; fill: var(--muted); }
+      .col-label { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; fill: var(--muted); }
+      .card-title { font-size: 14px; font-weight: 700; }
+      .card-sub { font-size: 11px; font-weight: 500; fill: var(--muted); }
+      .row-title { font-size: 11.5px; font-weight: 650; fill: var(--ink); }
+      .row-sub { font-size: 10px; font-weight: 500; fill: var(--muted); }
+      .pill-t { font-size: 10px; font-weight: 600; }
+      .chip-t { font-size: 10.5px; font-weight: 600; fill: var(--chip-text); }
+      .core-title { font-size: 17px; font-weight: 800; letter-spacing: -0.01em; }
+      .sec-title { font-size: 11px; font-weight: 800; letter-spacing: 0.04em; fill: var(--amber-text); }
+      .sec-line { font-size: 10.5px; font-weight: 550; fill: var(--ink-2); }
+      .lane-t { font-size: 10px; font-weight: 700; }
+      .lane-sub { font-size: 9.5px; font-weight: 550; fill: var(--muted); }
+      .c-indigo { fill: var(--indigo-text); }
+      .c-emerald { fill: var(--emerald-text); }
+      .c-amber { fill: var(--amber-text); }
+    </style>
 
-<rect class="plug" x="246" y="466" width="692" height="104" rx="14"/>
-<text x="266" y="494" class="h2">Hub 控制与安全底座</text>
-<text x="436" y="494" class="s">Web 控制台（深浅主题）、Ed25519 私钥签名与实时通道推送</text>
-<rect class="item" x="266" y="512" width="158" height="36" rx="8"/>
-<text x="345" y="535" class="r" text-anchor="middle">Ed25519 审批验签</text>
-<rect class="item" x="434" y="512" width="158" height="36" rx="8"/>
-<text x="513" y="535" class="r" text-anchor="middle">Thread 线程聚合</text>
-<rect class="item" x="602" y="512" width="158" height="36" rx="8"/>
-<text x="681" y="535" class="r" text-anchor="middle">20 分钟陈旧回收</text>
-<rect class="item" x="770" y="512" width="158" height="36" rx="8"/>
-<text x="849" y="535" class="r" text-anchor="middle">飞书 / Bark / Telegram</text>
+    <linearGradient id="canvas-bg" x1="0" y1="0" x2="1120" y2="620" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="var(--bg-start)"/>
+      <stop offset="1" stop-color="var(--bg-end)"/>
+    </linearGradient>
+    <radialGradient id="core-glow" cx="50%" cy="54%" r="36%">
+      <stop offset="0" stop-color="var(--glow)"/>
+      <stop offset="1" stop-color="transparent"/>
+    </radialGradient>
+    <linearGradient id="ah-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6D5BFF"/>
+      <stop offset="1" stop-color="#3B2FD0"/>
+    </linearGradient>
+    <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="var(--grid)"/>
+    </pattern>
+    <clipPath id="outer-clip">
+      <rect x="1" y="1" width="1118" height="618" rx="18"/>
+    </clipPath>
+    <clipPath id="clip-c1a"><rect x="24" y="110" width="274" height="212" rx="14"/></clipPath>
+    <clipPath id="clip-c1b"><rect x="24" y="342" width="274" height="248" rx="14"/></clipPath>
+    <clipPath id="clip-c3a"><rect x="822" y="110" width="274" height="286" rx="14"/></clipPath>
+    <clipPath id="clip-c3b"><rect x="822" y="416" width="274" height="174" rx="14"/></clipPath>
 
-<text x="480" y="608" class="s" text-anchor="middle">所有边缘设备与独立 Agent 均只出站请求 Hub；无第三方 npm 依赖，单 SQLite WAL 即开即用。</text>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0 1 L9 5 L0 9 Z" fill="var(--indigo)"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0 1 L9 5 L0 9 Z" fill="var(--emerald)"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0 1 L9 5 L0 9 Z" fill="var(--amber)"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas background -->
+  <g clip-path="url(#outer-clip)">
+    <rect x="1" y="1" width="1118" height="618" fill="url(#canvas-bg)"/>
+    <rect x="1" y="1" width="1118" height="618" fill="url(#dot-grid)"/>
+    <rect x="1" y="1" width="1118" height="618" fill="url(#core-glow)"/>
+  </g>
+  <rect x="1" y="1" width="1118" height="618" rx="18" fill="none" stroke="var(--border)" stroke-width="1.2"/>
+
+  <!-- Header -->
+  <g transform="translate(24, 18)">
+    <!-- Brand icon (32x32) -->
+    <g transform="scale(0.5)">
+      <rect width="64" height="64" rx="15" fill="url(#ah-bg)"/>
+      <g stroke="#fff" stroke-width="3.6" stroke-linecap="round" opacity="0.65">
+        <path d="M32 32 L17.5 19.5"/>
+        <path d="M32 32 L46.5 19.5"/>
+        <path d="M32 32 L32 49"/>
+      </g>
+      <circle cx="17" cy="19" r="6" fill="#fff"/>
+      <circle cx="47" cy="19" r="6" fill="#fff"/>
+      <circle cx="32" cy="49.5" r="6" fill="#fff"/>
+      <circle cx="32" cy="32" r="8.5" fill="#fff"/>
+      <circle cx="32" cy="32" r="3.6" fill="#4F46E5"/>
+    </g>
+    <text x="44" y="16" class="title">a2a-hub v2.0 系统架构</text>
+    <text x="44" y="33" class="header-sub">云端总管规划调度 · 本机 CLI 并发执行 · 高危动作仅机主放行</text>
+  </g>
+
+  <!-- Header pills (right-aligned) -->
+  <g transform="translate(716, 22)">
+    <rect x="0" y="0" width="84" height="24" rx="12" fill="var(--indigo-soft)" stroke="var(--indigo-border)" stroke-width="1"/>
+    <text x="42" y="15.5" text-anchor="middle" class="mono pill-t c-indigo">Node >= 24</text>
+
+    <rect x="92" y="0" width="84" height="24" rx="12" fill="var(--indigo-soft)" stroke="var(--indigo-border)" stroke-width="1"/>
+    <text x="134" y="15.5" text-anchor="middle" class="pill-t c-indigo">零运行依赖</text>
+
+    <rect x="184" y="0" width="90" height="24" rx="12" fill="var(--indigo-soft)" stroke="var(--indigo-border)" stroke-width="1"/>
+    <text x="229" y="15.5" text-anchor="middle" class="mono pill-t c-indigo">SQLite WAL</text>
+
+    <rect x="282" y="0" width="98" height="24" rx="12" fill="var(--emerald-soft)" stroke="var(--emerald-border)" stroke-width="1"/>
+    <text x="331" y="15.5" text-anchor="middle" class="pill-t c-emerald">零入站端口</text>
+  </g>
+
+  <line x1="24" y1="68" x2="1096" y2="68" stroke="var(--divider)" stroke-width="1"/>
+
+  <!-- Column headers -->
+  <text x="24" y="96" class="col-label">控制与编排层</text>
+  <text x="560" y="96" text-anchor="middle" class="col-label c-indigo">A2A-HUB 核心 · 自托管</text>
+  <text x="822" y="96" class="col-label c-emerald">执行集群 · 纯出站连接</text>
+
+  <!-- ===================================================================== -->
+  <!-- LEFT COLUMN: 控制与编排层 (x: 24..298, w: 274)                         -->
+  <!-- ===================================================================== -->
+
+  <!-- Card 1A: 机主控制端 (y: 110..322, h: 212) -->
+  <g>
+    <rect x="24" y="110" width="274" height="212" rx="14" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.3"/>
+    <rect x="24" y="110" width="274" height="4" fill="var(--amber)" opacity="0.88" clip-path="url(#clip-c1a)"/>
+
+    <text x="38" y="138" class="card-title">机主控制端</text>
+    <rect x="232" y="122" width="52" height="20" rx="10" fill="var(--amber-soft)" stroke="var(--amber-border)" stroke-width="1"/>
+    <text x="258" y="135.5" text-anchor="middle" class="mono pill-t c-amber">owner</text>
+    <text x="38" y="155" class="card-sub">全局运维管控与高危审批放行</text>
+
+    <!-- Row 1 -->
+    <rect x="38" y="166" width="246" height="42" rx="9" fill="var(--row-bg)" stroke="var(--row-border)" stroke-width="1"/>
+    <text x="50" y="184" class="row-title">零构建 Web 控制台 &amp; ah CLI</text>
+    <text x="50" y="199" class="row-sub">亮暗主题自适应 · HttpOnly Cookie 鉴权</text>
+
+    <!-- Row 2 -->
+    <rect x="38" y="216" width="246" height="42" rx="9" fill="var(--amber-soft)" stroke="var(--amber-border)" stroke-width="1"/>
+    <text x="50" y="234" class="row-title c-amber">机主专属审批放行</text>
+    <text x="50" y="249" class="mono row-sub c-amber">auth-required · from_node = "owner"</text>
+
+    <!-- Row 3 -->
+    <rect x="38" y="266" width="246" height="42" rx="9" fill="var(--row-bg)" stroke="var(--row-border)" stroke-width="1"/>
+    <text x="50" y="284" class="row-title">多渠道实时通知与审批</text>
+    <text x="50" y="299" class="row-sub">飞书卡片 · Bark · Telegram · Webhook</text>
+  </g>
+
+  <!-- Card 1B: 云端与桌面总管 (y: 342..590, h: 248) -->
+  <g>
+    <rect x="24" y="342" width="274" height="248" rx="14" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.3"/>
+    <rect x="24" y="342" width="274" height="4" fill="var(--indigo-bright)" opacity="0.92" clip-path="url(#clip-c1b)"/>
+
+    <text x="38" y="370" class="card-title">云端与桌面总管</text>
+    <rect x="220" y="354" width="64" height="20" rx="10" fill="var(--indigo-soft)" stroke="var(--indigo-border)" stroke-width="1"/>
+    <text x="252" y="367.5" text-anchor="middle" class="mono pill-t c-indigo">MCP/HTTP</text>
+
+    <!-- Endpoint bar -->
+    <rect x="38" y="382" width="246" height="26" rx="7" fill="var(--row-bg)" stroke="var(--row-border)" stroke-width="1"/>
+    <text x="161" y="399" text-anchor="middle" class="mono pill-t c-indigo">Streamable HTTP · /api/v1/mcp</text>
+
+    <!-- OAuth highlight -->
+    <rect x="38" y="416" width="246" height="44" rx="9" fill="var(--indigo-soft)" stroke="var(--indigo-border)" stroke-width="1"/>
+    <text x="50" y="434" class="row-title c-indigo">OAuth 2.1 + PKCE · 19 个 MCP 工具</text>
+    <text x="50" y="449" class="row-sub">按角色分级过滤 · 出门 outputSchema 校验</text>
+
+    <!-- 2x3 Leader client chips -->
+    <g transform="translate(38, 472)">
+      <rect x="0" y="0" width="118" height="28" rx="8" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="59" y="18" text-anchor="middle" class="chip-t">Claude Code</text>
+
+      <rect x="128" y="0" width="118" height="28" rx="8" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="187" y="18" text-anchor="middle" class="chip-t">Cursor</text>
+
+      <rect x="0" y="36" width="118" height="28" rx="8" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="59" y="54" text-anchor="middle" class="chip-t">Gemini</text>
+
+      <rect x="128" y="36" width="118" height="28" rx="8" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="187" y="54" text-anchor="middle" class="chip-t">AutoClaw</text>
+
+      <rect x="0" y="72" width="118" height="28" rx="8" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="59" y="90" text-anchor="middle" class="chip-t">Grok Bot</text>
+
+      <rect x="128" y="72" width="118" height="28" rx="8" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="187" y="90" text-anchor="middle" class="chip-t">Amazon Quick</text>
+    </g>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- CENTER COLUMN: a2a-hub 核心 (x: 402..718, w: 316, y: 110..590)        -->
+  <!-- ===================================================================== -->
+  <g>
+    <rect x="402" y="110" width="316" height="480" rx="16" fill="var(--core-bg)" stroke="var(--core-border)" stroke-width="2"/>
+
+    <!-- Core Header -->
+    <text x="560" y="140" text-anchor="middle" class="core-title">a2a-hub 核心中台</text>
+    <text x="560" y="158" text-anchor="middle" class="card-sub">本机 · Tailscale · Docker · Railway</text>
+
+    <!-- Core runtime badges -->
+    <g transform="translate(418, 168)">
+      <rect x="0" y="0" width="76" height="22" rx="11" fill="var(--indigo-soft)" stroke="var(--indigo-border)" stroke-width="1"/>
+      <text x="38" y="14.5" text-anchor="middle" class="mono pill-t c-indigo">Node >= 24</text>
+
+      <rect x="82" y="0" width="66" height="22" rx="11" fill="var(--indigo-soft)" stroke="var(--indigo-border)" stroke-width="1"/>
+      <text x="115" y="14.5" text-anchor="middle" class="pill-t c-indigo">零依赖</text>
+
+      <rect x="154" y="0" width="130" height="22" rx="11" fill="var(--indigo-soft)" stroke="var(--indigo-border)" stroke-width="1"/>
+      <text x="219" y="14.5" text-anchor="middle" class="mono pill-t c-indigo">SQLite WAL · 14表</text>
+    </g>
+
+    <line x1="418" y1="202" x2="702" y2="202" stroke="var(--divider)" stroke-width="1"/>
+
+    <!-- Module 1: A2A 八态任务引擎 -->
+    <rect x="416" y="214" width="288" height="58" rx="10" fill="var(--core-mod-bg)" stroke="var(--core-mod-border)" stroke-width="1.1"/>
+    <text x="428" y="233" class="row-title">A2A 八态任务引擎</text>
+    <text x="428" y="249" class="mono row-sub">submitted · working · input / auth-required</text>
+    <text x="428" y="263" class="mono row-sub">completed · failed · canceled · rejected</text>
+
+    <!-- Module 2: 多轮上下文与协作流 -->
+    <rect x="416" y="282" width="288" height="50" rx="10" fill="var(--core-mod-bg)" stroke="var(--core-mod-border)" stroke-width="1.1"/>
+    <text x="428" y="301" class="row-title">多轮线程与 DAG 协作流</text>
+    <text x="428" y="319" class="row-sub"><tspan class="mono">context_id</tspan> 上下文续接 · 多节点并发扇出</text>
+
+    <!-- Module 3: Hub / Edge 双模式定时 -->
+    <rect x="416" y="342" width="288" height="50" rx="10" fill="var(--core-mod-bg)" stroke="var(--core-mod-border)" stroke-width="1.1"/>
+    <text x="428" y="361" class="row-title">Hub / Edge 双模式定时调度</text>
+    <text x="428" y="379" class="row-sub">中台零 Token 定时派发 · 外部脚本打卡告警</text>
+
+    <!-- Module 4: 附件中转与独立水位 -->
+    <rect x="416" y="402" width="288" height="50" rx="10" fill="var(--core-mod-bg)" stroke="var(--core-mod-border)" stroke-width="1.1"/>
+    <text x="428" y="421" class="row-title">附件中转与多总管独立水位</text>
+    <text x="428" y="439" class="row-sub"><tspan class="mono">hub://files/&lt;id&gt;</tspan> 附件链路 · FTS5 全文检索</text>
+
+    <!-- Security Boundary Callout Bar -->
+    <rect x="416" y="464" width="288" height="112" rx="11" fill="var(--amber-soft)" stroke="var(--amber-border)" stroke-width="1.3"/>
+    <!-- Shield icon -->
+    <path d="M432 477 L439 480 V486 C439 490.5 435.8 494 432 495.5 C428.2 494 425 490.5 425 486 V480 Z" fill="none" stroke="var(--amber-text)" stroke-width="1.5" stroke-linejoin="round"/>
+    <text x="446" y="490" class="sec-title">安全边界护栏</text>
+
+    <circle cx="431" cy="511" r="2.5" fill="var(--amber)"/>
+    <text x="440" y="515" class="sec-line">拒收 <tspan class="mono">command</tspan>/<tspan class="mono">cwd</tspan>/<tspan class="mono">env</tspan> 控制键 (400)</text>
+
+    <circle cx="431" cy="534" r="2.5" fill="var(--amber)"/>
+    <text x="440" y="538" class="sec-line"><tspan class="mono">workspace_root</tspan> + <tspan class="mono">realpath</tspan> 白名单防逃逸</text>
+
+    <circle cx="431" cy="557" r="2.5" fill="var(--amber)"/>
+    <text x="440" y="561" class="sec-line">高危 <tspan class="mono">auth-required</tspan> 仅机主本人放行</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- RIGHT COLUMN: 执行集群 (x: 822..1096, w: 274)                          -->
+  <!-- ===================================================================== -->
+
+  <!-- Card 3A: 你的电脑节点 (DeviceDaemon) (y: 110..396, h: 286) -->
+  <g>
+    <rect x="822" y="110" width="274" height="286" rx="14" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.3"/>
+    <rect x="822" y="110" width="274" height="4" fill="var(--emerald)" opacity="0.88" clip-path="url(#clip-c3a)"/>
+
+    <text x="836" y="138" class="card-title">你的电脑节点</text>
+    <rect x="990" y="122" width="92" height="20" rx="10" fill="var(--emerald-soft)" stroke="var(--emerald-border)" stroke-width="1"/>
+    <text x="1036" y="135.5" text-anchor="middle" class="mono pill-t c-emerald">DeviceDaemon</text>
+    <text x="836" y="155" class="card-sub">macOS · Linux · Windows</text>
+
+    <!-- Auto-discover callout -->
+    <rect x="836" y="166" width="246" height="42" rx="9" fill="var(--emerald-soft)" stroke="var(--emerald-border)" stroke-width="1"/>
+    <text x="848" y="184" class="row-title c-emerald">自动发现 27+ 本机 CLI</text>
+    <text x="848" y="199" class="row-sub">本地 workers.json 配置 · 无需开放入站端口</text>
+
+    <!-- 3x3 Local CLI chips -->
+    <g transform="translate(836, 218)">
+      <rect x="0" y="0" width="84" height="25" rx="7" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="42" y="16" text-anchor="middle" class="chip-t">Claude Code</text>
+
+      <rect x="90" y="0" width="74" height="25" rx="7" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="127" y="16" text-anchor="middle" class="chip-t">Codex</text>
+
+      <rect x="170" y="0" width="76" height="25" rx="7" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="208" y="16" text-anchor="middle" class="chip-t">Cursor</text>
+
+      <rect x="0" y="31" width="84" height="25" rx="7" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="42" y="47" text-anchor="middle" class="chip-t">OpenCode</text>
+
+      <rect x="90" y="31" width="74" height="25" rx="7" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="127" y="47" text-anchor="middle" class="chip-t">T3 Code</text>
+
+      <rect x="170" y="31" width="76" height="25" rx="7" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="208" y="47" text-anchor="middle" class="chip-t">Qwen</text>
+
+      <rect x="0" y="62" width="84" height="25" rx="7" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="42" y="78" text-anchor="middle" class="chip-t">Kimi</text>
+
+      <rect x="90" y="62" width="74" height="25" rx="7" fill="var(--chip-bg)" stroke="var(--chip-border)" stroke-width="1"/>
+      <text x="127" y="78" text-anchor="middle" class="chip-t">Aider</text>
+
+      <rect x="170" y="62" width="76" height="25" rx="7" fill="var(--emerald-soft)" stroke="var(--emerald-border)" stroke-width="1"/>
+      <text x="208" y="78" text-anchor="middle" class="pill-t c-emerald">+19 款</text>
+    </g>
+
+    <!-- Pool & Serial Lock box -->
+    <rect x="836" y="318" width="246" height="64" rx="9" fill="var(--row-bg)" stroke="var(--row-border)" stroke-width="1"/>
+    <text x="848" y="337" class="row-title">真并发执行池（默认 <tspan class="mono">&lt;= 4</tspan>）</text>
+    <text x="848" y="354" class="row-sub">同 <tspan class="mono">(context_id, worker_key)</tspan></text>
+    <text x="848" y="370" class="row-sub">串行会话锁 &amp; <tspan class="mono">--resume</tspan> 断点续接</text>
+  </g>
+
+  <!-- Card 3B: 独立与云端 Agent (y: 416..590, h: 174) -->
+  <g>
+    <rect x="822" y="416" width="274" height="174" rx="14" fill="var(--card-bg)" stroke="var(--card-border)" stroke-width="1.3"/>
+    <rect x="822" y="416" width="274" height="4" fill="var(--emerald)" opacity="0.72" clip-path="url(#clip-c3b)"/>
+
+    <text x="836" y="444" class="card-title">独立与云端 Agent</text>
+    <text x="836" y="462" class="card-sub">14 套单轨内置平台预设</text>
+
+    <!-- 7 MCP + 7 HTTP/CLI stat boxes -->
+    <rect x="836" y="474" width="118" height="36" rx="8" fill="var(--indigo-soft)" stroke="var(--indigo-border)" stroke-width="1"/>
+    <text x="895" y="496" text-anchor="middle" class="pill-t c-indigo">7 套纯 MCP</text>
+
+    <rect x="964" y="474" width="118" height="36" rx="8" fill="var(--emerald-soft)" stroke="var(--emerald-border)" stroke-width="1"/>
+    <text x="1023" y="496" text-anchor="middle" class="pill-t c-emerald">7 套 HTTP/CLI</text>
+
+    <!-- Transport info -->
+    <rect x="836" y="520" width="246" height="56" rx="9" fill="var(--row-bg)" stroke="var(--row-border)" stroke-width="1"/>
+    <text x="848" y="540" class="row-title">40s 纯出站 HTTP 长轮询</text>
+    <text x="848" y="558" class="row-sub">或 HMAC-SHA256 签名 Webhook 门铃</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- CONNECTORS & LABELS                                                   -->
+  <!-- ===================================================================== -->
+
+  <!-- 1. 机主审批闸门 (Left 1A <-> Core, y=216) -->
+  <g>
+    <line x1="305" y1="216" x2="395" y2="216" stroke="var(--amber)" stroke-width="2" marker-start="url(#arrow-amber)" marker-end="url(#arrow-amber)"/>
+    <rect x="303" y="168" width="94" height="34" rx="8" fill="var(--lane-pill-bg)" stroke="var(--amber-border)" stroke-width="1.1"/>
+    <text x="350" y="182" text-anchor="middle" class="lane-t c-amber">机主审批</text>
+    <text x="350" y="195" text-anchor="middle" class="lane-t c-amber">放行通道</text>
+    <text x="350" y="234" text-anchor="middle" class="lane-sub">控制台 · CLI · 飞书</text>
+  </g>
+
+  <!-- 2. MCP OAuth 2.1 / REST (Left 1B -> Core, y=466) -->
+  <g>
+    <line x1="298" y1="466" x2="395" y2="466" stroke="var(--indigo)" stroke-width="2" marker-end="url(#arrow-indigo)"/>
+    <rect x="303" y="418" width="94" height="34" rx="8" fill="var(--lane-pill-bg)" stroke="var(--indigo-border)" stroke-width="1.1"/>
+    <text x="350" y="432" text-anchor="middle" class="lane-t c-indigo">MCP OAuth 2.1</text>
+    <text x="350" y="445" text-anchor="middle" class="lane-t c-indigo">/ REST</text>
+    <text x="350" y="484" text-anchor="middle" class="lane-sub">派单与状态巡检</text>
+  </g>
+
+  <!-- 3. 40s 纯出站长轮询 (Right 3A -> Core, y=252) -->
+  <g>
+    <line x1="822" y1="252" x2="725" y2="252" stroke="var(--emerald)" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+    <rect x="723" y="204" width="94" height="34" rx="8" fill="var(--lane-pill-bg)" stroke="var(--emerald-border)" stroke-width="1.1"/>
+    <text x="770" y="218" text-anchor="middle" class="lane-t c-emerald">40s 纯出站</text>
+    <text x="770" y="231" text-anchor="middle" class="lane-t c-emerald">HTTP 长轮询</text>
+    <text x="770" y="270" text-anchor="middle" class="lane-sub">零入站端口</text>
+  </g>
+
+  <!-- 4. 独立 Agent 出站长轮询 / Webhook (Right 3B <-> Core, y=502) -->
+  <g>
+    <line x1="822" y1="496" x2="725" y2="496" stroke="var(--emerald)" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+    <line x1="718" y1="510" x2="815" y2="510" stroke="var(--indigo)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-indigo)"/>
+    <rect x="723" y="448" width="94" height="34" rx="8" fill="var(--lane-pill-bg)" stroke="var(--emerald-border)" stroke-width="1.1"/>
+    <text x="770" y="462" text-anchor="middle" class="lane-t c-emerald">40s 长轮询</text>
+    <text x="770" y="475" text-anchor="middle" class="lane-t c-indigo">或 Webhook</text>
+    <text x="770" y="528" text-anchor="middle" class="lane-sub">纯出站 / 推送</text>
+  </g>
 </svg>

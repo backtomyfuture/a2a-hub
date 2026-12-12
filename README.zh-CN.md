@@ -115,7 +115,7 @@ claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
 ## 系统架构
 
 <div align="center">
-  <img src="docs/images/topology.svg" alt="a2a-hub 多节点与多 Agent 编排拓扑" width="100%" />
+  <img src="docs/images/architecture-zh.svg" alt="a2a-hub v2.0 系统架构" width="100%" />
 </div>
 
 单文件 SQLite WAL（14 张核心表 + FTS5 全文检索）、`BEGIN IMMEDIATE` 事务驱动的 A2A 标准八态机（`submitted` / `working` / `input-required` / `auth-required` / `completed` / `failed` / `canceled` / `rejected`）以及纯出站 40s 长轮询。完整分层见 [`docs/architecture.md`](docs/architecture.md)，权威协议见 [`docs/standard.md`](docs/standard.md)。
