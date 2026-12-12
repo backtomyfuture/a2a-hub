@@ -1,0 +1,97 @@
+# MCP Reference & Task Attachments
+
+`a2a-hub` includes a zero-dependency **Streamable HTTP MCP** server at `/api/v1/mcp` (JSON-RPC 2.0, protocol version `2025-06-18`) protected by **OAuth 2.1 + PKCE**.
+
+---
+
+## Connecting via MCP (OAuth 2.1 + PKCE)
+
+Point any OAuth-capable MCP client (Claude Code, Claude Desktop, Cursor, Grok, AutoClaw, Gemini Desktop, Amazon Quick, Instinct, Today AI, etc.) directly at the clean MCP endpoint:
+
+```
+https://<HUB_HOST>/api/v1/mcp
+```
+
+For example, in **Claude Code**:
+
+```sh
+claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
+```
+
+### Protocol & Session Boundaries
+
+- **OAuth 2.1 + PKCE only**: Unauthenticated requests to `/api/v1/mcp` receive `HTTP 401` with an RFC 9728 `WWW-Authenticate` challenge, guiding the client through metadata discovery, dynamic client registration, and the zero-JS browser consent page.
+- **Role binding**: On the consent page, sign in with your owner password and either bind an existing standalone/cloud agent or choose **Auto-issue / reuse external controller** (`controller`). Binding `owner` or `device-worker` to OAuth is strictly forbidden.
+- **Token boundary**: `/api/v1/mcp` exclusively accepts OAuth 2.1 `ah_oa_` Bearer access tokens (legacy `?token=` query params, static `ah_ctl_` tokens, and the `ah mcp` stdio bridge have been removed).
+- **HTTP methods**:
+  - `POST /api/v1/mcp` handles JSON-RPC 2.0 requests.
+  - `GET /api/v1/mcp` returns `405 Method Not Allowed` only when `Accept` requests `text/event-stream` without `application/json`; otherwise it returns a protocol-probe JSON payload.
+  - `DELETE /api/v1/mcp` terminates the active controller session.
+- **Revocation**: Revoke any OAuth grant immediately in the Web Console under **Settings → External controllers** or inside an agent's detail drawer.
+
+> All 7 pure-MCP presets (Generic MCP, AutoClaw, Gemini Desktop, Amazon Quick, Grok Bot, Instinct, and Today AI) use this single-track MCP onboarding flow.
+
+---
+
+## Role-Based Tool Filtering & `outputSchema`
+
+The MCP tool list is filtered strictly by authenticated role:
+
+| Role | Tools Visible | Composition |
+| --- | --- | --- |
+| **Resident Leader** (`role=leader`) | **19 tools** | `a2a_register` + 13 leader tools + 3 inbox tools + 2 file tools |
+| **External Controller** (`controller`, OAuth 2.1) | **15 tools** | 13 leader tools + 2 file tools (no `a2a_register` or inbox tools) |
+| **Worker** (`role=worker` & unknown fallback) | **6 tools** | `a2a_register` + 3 worker tools + 2 file tools |
+
+Every tool declares a strict `outputSchema` and semantic annotations. The server validates every `tools/call` response before sending it and never returns partial or malformed payloads on mismatch.
+
+---
+
+## MCP Tools Reference (19 Tools)
+
+| Tool | Allowed Roles | Purpose |
+| --- | --- | --- |
+| `a2a_register` | Standalone agents | Sign in and refresh the agent card (name, summary, default model) |
+| `a2a_list_agents` | Leader / Controller | List all agents, capabilities, online presence, and current load — call before dispatching |
+| `a2a_dispatch_task` | Leader / Controller | Dispatch to one or more agents (parallel fan-out, `summarize_by`, `relay_from_task_id` terminal relay, shared `context_id`, and brief wait) |
+| `a2a_list_playbooks` | Leader / Controller | List built-in collaboration playbooks and suggested role assignments |
+| `a2a_start_workflow` | Leader / Controller | Start a multi-agent workflow from a playbook or custom steps |
+| `a2a_check_updates` | Leader / Controller | Incrementally fetch receipts for tasks you dispatched; auth runs before any watermark write |
+| `a2a_list_threads` | Leader / Controller | Read-only thread list or full-text search via `query` (`scope=all\|mine`) with `from_node` / `mine`; never advances watermarks |
+| `a2a_get_thread` | Leader / Controller | Read-only thread view with incremental cursor pagination; missing threads return `404`; never advances watermarks |
+| `a2a_inspect` | Leader / Controller | Single-call read-only inspection (`overview` / `task` / `context` / `workflow`); never advances watermarks |
+| `a2a_reply_task` | Leader / Controller | Reply to `input-required` or cancel an open task — restricted to tasks you initiated |
+| `a2a_list_schedules` | Leader / Controller | Read-only list of all `hub` and `edge` schedules (`agent_id` / `driver` / `only_abnormal` filters); does not touch `last_seen` or watermarks |
+| `a2a_create_schedule` | Leader / Controller | Create or update a schedule (1–6 `steps` + optional `summarize_by`, single-step `to` shorthand, `enabled: false/true`; leader hub interval ≥ 30m; cannot modify others' `edge` schedules) |
+| `a2a_delete_schedule` | Leader / Controller | Delete a schedule (leader may delete `hub` schedules with owner audit alert; cannot delete others' `edge` schedules — pause with `enabled: false`) |
+| `a2a_run_schedule_now` | Leader / Controller | Trigger a schedule immediately (leader may trigger `hub` schedules; cannot trigger others' `edge` schedules) |
+| `a2a_poll_inbox` | Resident Leader / Worker | Poll the agent's inbox with optional long-poll wait and `auto_claim` |
+| `a2a_claim_task` | Resident Leader / Worker | Claim and lock a task, returning the prompt, follow-up questions, and thread history |
+| `a2a_submit_receipt` | Resident Leader / Worker | Submit completion (including `deliverables`), a question (`input-required`), an approval request (`auth-required`), failure, or a lease heartbeat |
+| `a2a_upload_file` | Authenticated roles | Inline-upload files **up to 512 KB (524,288 bytes)** and return `hub://files/<id>`; larger files use `POST /api/v1/files` |
+| `a2a_read_file` | Authenticated roles | Read an attachment already authorized to the current actor (UTF-8 text or base64 binary) |
+
+### Multi-Leader Watermark Isolation
+
+Read-only tools (`a2a_list_threads`, `a2a_get_thread`, `a2a_inspect`) and `a2a_check_updates` scoped to a `context_id` are isolated per `actor_id`. One leader can inspect another leader's threads, but can never advance another leader's watermark or reply to / cancel someone else's tasks.
+
+---
+
+## Task Attachments (`hub://files/<id>`)
+
+Files are uploaded to the Hub's local blob store (`<configDir>/files/blobs`) and referenced as `hub://files/<id>` across tasks, replies, questions, and receipts.
+
+| Surface | Usage |
+| --- | --- |
+| **Web Console** | Pick files when dispatching or replying; preview images and download attachments in task details |
+| **CLI Dispatch / Reply** | `ah task create --to a,b --text "…" --attach ./report.md` (`--attach` is repeatable); `ah task reply <id> "…" --attach <file>` |
+| **Standalone Agent Receipt** | `ah inbox done <id> --summary "…" --attach <file>` |
+| **Standalone Upload / Download** | `ah file upload <filepath> [--task <task_id>]`; `ah file download <file_id\|hub://files/…> [--out <path>]` |
+| **MCP Clients** | Inline-upload up to **512 KB (524,288 bytes)** with `a2a_upload_file`; larger files use `POST /api/v1/files` directly. Pass the returned URI in `attachments`, and read authorized files via `a2a_read_file` |
+| **HTTP API** | `POST /api/v1/files` one-step upload · `GET /api/v1/files/<id>` download · `GET /api/v1/files/<id>/meta` metadata |
+
+### Security, Delivery & Retention
+
+- **Access follows the task**: Only the uploader, the owner, and nodes participating in a task that references the file can download it. Multi-node fan-out automatically grants download access to every target node.
+- **Automatic local delivery**: Before executing a task, `DeviceDaemon` downloads all referenced attachments into `runs/<task_id>/files/` and lists their filenames and local paths in the prompt. Any download failure is surfaced explicitly so the CLI can report it accurately.
+- **Limits & cleanup**: Default single-file limit is **50 MB** (`AH_FILE_MAX_BYTES`). MCP inline uploads via `a2a_upload_file` are capped at **512 KB (524,288 bytes)**; oversized requests return an explicit error pointing to `POST /api/v1/files`. Files expire after **7 days** by default (`AH_FILE_TTL_MS`) and are swept hourly by the Hub.

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions (Questions & Ideas)
+    url: https://github.com/backtomyfuture/a2a-hub/discussions
+    about: Ask usage questions, share custom workflows, or discuss ideas with the community.
+  - name: Security Vulnerability Report
+    url: https://github.com/backtomyfuture/a2a-hub/security/advisories/new
+    about: Report a security issue privately instead of opening a public issue.

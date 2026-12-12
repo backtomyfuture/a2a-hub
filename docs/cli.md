@@ -1,0 +1,76 @@
+# CLI Reference (`ah`)
+
+The `ah` CLI runs in three modes — `hub` (full control plane + optional local worker pool), `device` (remote execution host), and `agent` (standalone long-lived agent).
+
+Default configuration directory: `~/.a2a-hub` (override with `--config <dir>` or `AH_HOME`).
+
+---
+
+## Command Quick Reference
+
+| Category | Command | Description |
+| --- | --- | --- |
+| **Deploy & Expose** | `ah up [--listen …] [--service]` | Initialize a standalone SQLite Hub and start it (add `--service` for OS autostart) |
+| | `ah join <url> [--device <id>] [--service]` | Attach this computer to an existing Hub and auto-discover local CLIs |
+| | `ah expose [tailscale\|cf <url>\|status\|off] [--auto-token]` | Expose a local Hub via Tailscale Funnel 443 or run a Cloudflare WAF probe |
+| | `ah service [--ensure \| --remove]` | Install, self-heal, or remove the user-level background service (LaunchAgent / systemd / Windows Scheduled Task) |
+| **Workers & Diagnostics** | `ah workers <list \| scan \| add \| remove>` | List, incrementally scan 27+ local CLIs (`--probe-models`), add, or remove local workers |
+| | `ah doctor` | Read-only health check of config, `0600` permissions, keys, SQLite WAL, and reachability |
+| | `ah agents [list \| pause <id> \| resume <id>]` | Inspect the online agent catalog or pause/resume an agent |
+| | `ah update [--check]` | Pull the latest code, refresh built-in Skills, and hot-restart the background service |
+| **Tasks & Workflows** | `ah task <create \| list \| show \| reply \| cancel \| stop>` | Dispatch tasks (fan-out, `context_id` continuation, `--model`, `--thinking`, `--workspace`, `--attach`), inspect, reply, or stop |
+| | `ah workflow <list \| start \| show \| confirm \| reject>` | Manage multi-agent playbook and DAG workflows |
+| **Schedules** | `ah schedule <run <id> [--every 6d] -- <cmd...> \| ok \| fail \| noop \| list>` | Wrap a local script with zero-token reporting, report an external edge run, or list schedules |
+| **Owner Approvals** | `ah present [list \| approve <id> \| deny <id> \| reply <id>]` | Owner CLI for approving/denying `auth-required` tasks and answering `input-required` questions |
+| **Standalone Inbox** | `ah inbox <check \| list \| pop \| show \| claim \| done \| fail \| ask \| auth \| updates>` | Headless inbox interface for standalone CLI agents without a persistent daemon |
+| **Attachments** | `ah file <upload <path> \| download <id\|uri> [--out <path>]>` | Upload or download `hub://files/<id>` task attachments |
+
+---
+
+## Common Workflows
+
+### Expose a Home Hub over Public HTTPS
+
+**Tailscale Funnel** (requires Tailscale signed in):
+
+```sh
+ah expose tailscale --auto-token   # Enable Funnel 443 HTTPS + ensure a strong AH_API_TOKEN
+ah expose status                   # Inspect public URL and run an end-to-end health probe
+ah expose off                      # Disable public exposure
+```
+
+**Cloudflare Tunnel**:
+
+```sh
+ah expose cf https://hub.yourdomain.com --auto-token
+```
+
+> If the probe detects a Cloudflare challenge page, disable **Bot Fight Mode** or add a WAF Custom Rule to **Skip** `/api/v1/*` and `/.well-known/*`.
+
+### Wrap a Local Cron Script (Zero Tokens)
+
+Report any existing local shell script or cron job into the Hub's **Schedules** dashboard without invoking an LLM:
+
+```sh
+ah schedule run nightly-backup --every 1d -- ./scripts/backup.sh
+```
+
+Or report directly from an external cloud bot over HTTP:
+
+```sh
+curl -X POST https://<HUB_HOST>/api/v1/schedules/daily-job/runs \
+  -H "Authorization: Bearer <AGENT_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Daily Health Check","every":"1d","summary":"All systems nominal"}'
+```
+
+---
+
+## 2×2 Built-in Agent Skills Matrix
+
+Installing or updating `ah` automatically syncs four role-scoped Agent Skills into `~/.agents/skills/`:
+
+| Role \ Transport | Local `ah` CLI Installed | Pure HTTP (No CLI) |
+| --- | --- | --- |
+| **Controller / Leader** (inspect, dispatch, follow up) | [`skills/ah/SKILL.md`](../skills/ah/SKILL.md) | [`skills/a2a-leader/SKILL.md`](../skills/a2a-leader/SKILL.md) |
+| **Worker** (claim, ask, request auth, submit receipt) | [`skills/ah-inbox/SKILL.md`](../skills/ah-inbox/SKILL.md) | [`skills/a2a-worker/SKILL.md`](../skills/a2a-worker/SKILL.md) |

@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="og-title og-desc">
+  <title id="og-title">a2a-hub — Self-hosted multi-agent orchestration hub</title>
+  <desc id="og-desc">Zero Deps, SQLite, 27+ CLIs, MCP OAuth 2.1, Owner Approval</desc>
+  <defs>
+    <linearGradient id="og-bg" x1="0" y1="0" x2="1280" y2="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#09090d"/>
+      <stop offset="0.55" stop-color="#0e0e18"/>
+      <stop offset="1" stop-color="#141126"/>
+    </linearGradient>
+    <radialGradient id="og-glow-1" cx="18%" cy="30%" r="55%">
+      <stop offset="0" stop-color="#6D5BFF" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#6D5BFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="og-glow-2" cx="85%" cy="78%" r="48%">
+      <stop offset="0" stop-color="#3B2FD0" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#3B2FD0" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ah-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6D5BFF"/>
+      <stop offset="1" stop-color="#3B2FD0"/>
+    </linearGradient>
+    <linearGradient id="accent-line" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#6D5BFF"/>
+      <stop offset="0.6" stop-color="#818cf8"/>
+      <stop offset="1" stop-color="#3B2FD0" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="og-grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <circle cx="18" cy="18" r="1.2" fill="#818cf8" fill-opacity="0.14"/>
+    </pattern>
+    <style>
+      .t-brand {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        font-size: 76px;
+        font-weight: 800;
+        letter-spacing: -0.035em;
+        fill: #fafafa;
+      }
+      .t-sub {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        font-size: 28px;
+        font-weight: 500;
+        letter-spacing: -0.01em;
+        fill: #a1a1aa;
+      }
+      .t-pill {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 18px;
+        font-weight: 600;
+        fill: #e0e7ff;
+      }
+      .t-foot {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 19px;
+        font-weight: 500;
+        fill: #71717a;
+      }
+      .t-node {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 13px;
+        font-weight: 600;
+        fill: #c7d2fe;
+      }
+      .t-node-sub {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font-size: 11.5px;
+        fill: #8b8b94;
+      }
+    </style>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1280" height="640" fill="url(#og-bg)"/>
+  <rect width="1280" height="640" fill="url(#og-grid)"/>
+  <rect width="1280" height="640" fill="url(#og-glow-1)"/>
+  <rect width="1280" height="640" fill="url(#og-glow-2)"/>
+
+  <!-- Subtle outer frame -->
+  <rect x="28" y="28" width="1224" height="584" rx="24" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1.5"/>
+
+  <!-- Top accent bar -->
+  <rect x="84" y="80" width="220" height="4" rx="2" fill="url(#accent-line)"/>
+
+  <!-- Brand Mark + Title -->
+  <g transform="translate(84, 126) scale(1.75)">
+    <rect width="64" height="64" rx="15" fill="url(#ah-bg)"/>
+    <g stroke="#fff" stroke-width="3.4" stroke-linecap="round" opacity="0.62">
+      <path d="M32 32 L17.5 19.5"/>
+      <path d="M32 32 L46.5 19.5"/>
+      <path d="M32 32 L32 49"/>
+    </g>
+    <circle cx="17" cy="19" r="6" fill="#fff"/>
+    <circle cx="47" cy="19" r="6" fill="#fff"/>
+    <circle cx="32" cy="49.5" r="6" fill="#fff"/>
+    <circle cx="32" cy="32" r="8.5" fill="#fff"/>
+    <circle cx="32" cy="32" r="3.6" fill="#4F46E5"/>
+  </g>
+
+  <text x="224" y="205" class="t-brand">a2a-hub</text>
+  <text x="84" y="294" class="t-sub">Zero-dependency, self-hosted multi-agent orchestration hub</text>
+  <text x="84" y="336" class="t-sub" fill-opacity="0.78">Cloud leaders dispatch. Local CLIs execute. You approve critical steps.</text>
+
+  <!-- Value-prop pills -->
+  <g transform="translate(84, 412)">
+    <rect x="0" y="0" width="134" height="44" rx="22" fill="#6D5BFF" fill-opacity="0.16" stroke="#818cf8" stroke-opacity="0.42" stroke-width="1.2"/>
+    <text x="67" y="28" text-anchor="middle" class="t-pill">Zero Deps</text>
+
+    <rect x="148" y="0" width="106" height="44" rx="22" fill="#6D5BFF" fill-opacity="0.16" stroke="#818cf8" stroke-opacity="0.42" stroke-width="1.2"/>
+    <text x="201" y="28" text-anchor="middle" class="t-pill">SQLite</text>
+
+    <rect x="268" y="0" width="124" height="44" rx="22" fill="#6D5BFF" fill-opacity="0.16" stroke="#818cf8" stroke-opacity="0.42" stroke-width="1.2"/>
+    <text x="330" y="28" text-anchor="middle" class="t-pill">27+ CLIs</text>
+
+    <rect x="406" y="0" width="184" height="44" rx="22" fill="#6D5BFF" fill-opacity="0.16" stroke="#818cf8" stroke-opacity="0.42" stroke-width="1.2"/>
+    <text x="498" y="28" text-anchor="middle" class="t-pill">MCP OAuth 2.1</text>
+
+    <rect x="604" y="0" width="194" height="44" rx="22" fill="#10b981" fill-opacity="0.15" stroke="#34d399" stroke-opacity="0.45" stroke-width="1.2"/>
+    <text x="701" y="28" text-anchor="middle" class="t-pill" style="fill:#a7f3d0">Owner Approval</text>
+  </g>
+
+  <!-- Right-side topology graphic -->
+  <g transform="translate(946, 128)">
+    <!-- Connector lines -->
+    <g stroke="#6366f1" stroke-opacity="0.45" stroke-width="2" fill="none" stroke-dasharray="5 5">
+      <path d="M126 116 L126 54"/>
+      <path d="M126 184 L58 242"/>
+      <path d="M126 184 L194 242"/>
+    </g>
+
+    <!-- Leader pill -->
+    <rect x="38" y="0" width="176" height="54" rx="12" fill="#181822" stroke="#6366f1" stroke-opacity="0.5" stroke-width="1.4"/>
+    <circle cx="58" cy="27" r="5" fill="#34d399"/>
+    <text x="72" y="24" class="t-node">Cloud Leader</text>
+    <text x="72" y="40" class="t-node-sub">MCP · OAuth 2.1</text>
+
+    <!-- Hub center -->
+    <rect x="24" y="116" width="204" height="68" rx="14" fill="url(#ah-bg)" stroke="#a5b4fc" stroke-opacity="0.5" stroke-width="1.5"/>
+    <text x="126" y="146" text-anchor="middle" style="font-family:-apple-system,sans-serif;font-size:17px;font-weight:700;fill:#ffffff">a2a-hub Gateway</text>
+    <text x="126" y="167" text-anchor="middle" style="font-family:ui-monospace,monospace;font-size:12px;fill:#e0e7ff">SQLite WAL · 8-State A2A</text>
+
+    <!-- Worker 1 -->
+    <rect x="-12" y="242" width="136" height="58" rx="12" fill="#181822" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1.2"/>
+    <circle cx="6" cy="264" r="4.5" fill="#818cf8"/>
+    <text x="18" y="268" class="t-node">MacBook Pro</text>
+    <text x="18" y="286" class="t-node-sub">Claude · Codex</text>
+
+    <!-- Worker 2 -->
+    <rect x="136" y="242" width="136" height="58" rx="12" fill="#181822" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1.2"/>
+    <circle cx="154" cy="264" r="4.5" fill="#818cf8"/>
+    <text x="166" y="268" class="t-node">Ubuntu Node</text>
+    <text x="166" y="286" class="t-node-sub">Outbound Poll</text>
+  </g>
+
+  <!-- Footer -->
+  <line x1="84" y1="534" x2="1196" y2="534" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1"/>
+  <text x="84" y="572" class="t-foot">github.com/backtomyfuture/a2a-hub</text>
+  <text x="1196" y="572" text-anchor="end" class="t-foot">Node.js &gt;= 24 · MIT License</text>
+</svg>

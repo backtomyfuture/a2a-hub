@@ -101,7 +101,7 @@ if (!fs.existsSync(agentsPath)) {
 // --- 4. README Presets badge ---
 const expected = DEFAULT_AGENT_TEMPLATES.length;
 const badgeRe = /Cloud(?:%20| )Templates-(\d+)(?:%20| )Presets/gi;
-for (const rel of ["README.md", "README.en.md"]) {
+for (const rel of ["README.md", "README.zh-CN.md"]) {
   const text = fs.readFileSync(path.join(root, rel), "utf8");
   const matches = [...text.matchAll(badgeRe)];
   if (matches.length === 0) {

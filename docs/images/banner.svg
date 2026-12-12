@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="200" viewBox="0 0 840 200" role="img" aria-labelledby="banner-title banner-desc">
+  <title id="banner-title">a2a-hub</title>
+  <desc id="banner-desc">Zero-dependency, self-hosted multi-agent orchestration hub</desc>
+  <defs>
+    <style>
+      svg {
+        --bg-start: #ffffff;
+        --bg-end: #f6f5ff;
+        --border: rgba(79, 70, 229, 0.16);
+        --grid: rgba(79, 70, 229, 0.06);
+        --glow: rgba(109, 91, 255, 0.14);
+        --title: #09090b;
+        --subtitle: #52525b;
+        --pill-bg: rgba(79, 70, 229, 0.08);
+        --pill-border: rgba(79, 70, 229, 0.18);
+        --pill-text: #4338ca;
+        --spoke: rgba(79, 70, 229, 0.14);
+      }
+      @media (prefers-color-scheme: dark) {
+        svg {
+          --bg-start: #0c0c10;
+          --bg-end: #12111d;
+          --border: rgba(129, 140, 248, 0.22);
+          --grid: rgba(129, 140, 248, 0.07);
+          --glow: rgba(109, 91, 255, 0.24);
+          --title: #fafafa;
+          --subtitle: #a1a1aa;
+          --pill-bg: rgba(129, 140, 248, 0.12);
+          --pill-border: rgba(129, 140, 248, 0.26);
+          --pill-text: #c7d2fe;
+          --spoke: rgba(129, 140, 248, 0.16);
+        }
+      }
+      .title {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        font-size: 46px;
+        font-weight: 800;
+        letter-spacing: -0.03em;
+        fill: var(--title);
+      }
+      .subtitle {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        font-size: 16.5px;
+        font-weight: 500;
+        letter-spacing: -0.005em;
+        fill: var(--subtitle);
+      }
+      .pill-text {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11.5px;
+        font-weight: 600;
+        fill: var(--pill-text);
+      }
+    </style>
+    <linearGradient id="card-bg" x1="0" y1="0" x2="840" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="var(--bg-start)"/>
+      <stop offset="1" stop-color="var(--bg-end)"/>
+    </linearGradient>
+    <radialGradient id="ambient-glow" cx="22%" cy="50%" r="55%">
+      <stop offset="0" stop-color="var(--glow)"/>
+      <stop offset="1" stop-color="transparent"/>
+    </radialGradient>
+    <linearGradient id="ah-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6D5BFF"/>
+      <stop offset="1" stop-color="#3B2FD0"/>
+    </linearGradient>
+    <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="var(--grid)"/>
+    </pattern>
+    <clipPath id="card-clip">
+      <rect x="1" y="1" width="838" height="198" rx="18"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#card-clip)">
+    <rect x="1" y="1" width="838" height="198" rx="18" fill="url(#card-bg)"/>
+    <rect x="1" y="1" width="838" height="198" fill="url(#dot-grid)"/>
+    <rect x="1" y="1" width="838" height="198" fill="url(#ambient-glow)"/>
+
+    <!-- Subtle decorative constellation on right -->
+    <g stroke="var(--spoke)" stroke-width="1.4" fill="none" opacity="0.85">
+      <path d="M726 98 L774 56"/>
+      <path d="M726 98 L792 108"/>
+      <path d="M726 98 L762 148"/>
+      <path d="M726 98 L684 64"/>
+      <circle cx="726" cy="98" r="10" fill="var(--pill-bg)"/>
+      <circle cx="774" cy="56" r="5" fill="var(--pill-bg)"/>
+      <circle cx="792" cy="108" r="5" fill="var(--pill-bg)"/>
+      <circle cx="762" cy="148" r="5" fill="var(--pill-bg)"/>
+      <circle cx="684" cy="64" r="4" fill="var(--pill-bg)"/>
+    </g>
+  </g>
+
+  <rect x="1" y="1" width="838" height="198" rx="18" fill="none" stroke="var(--border)" stroke-width="1.2"/>
+
+  <!-- Brand icon (exact favicon.svg geometry scaled to 84x84) -->
+  <g transform="translate(68, 58) scale(1.3125)">
+    <rect width="64" height="64" rx="15" fill="url(#ah-bg)"/>
+    <g stroke="#fff" stroke-width="3.4" stroke-linecap="round" opacity="0.62">
+      <path d="M32 32 L17.5 19.5"/>
+      <path d="M32 32 L46.5 19.5"/>
+      <path d="M32 32 L32 49"/>
+    </g>
+    <circle cx="17" cy="19" r="6" fill="#fff"/>
+    <circle cx="47" cy="19" r="6" fill="#fff"/>
+    <circle cx="32" cy="49.5" r="6" fill="#fff"/>
+    <circle cx="32" cy="32" r="8.5" fill="#fff"/>
+    <circle cx="32" cy="32" r="3.6" fill="#4F46E5"/>
+  </g>
+
+  <!-- Title & subtitle -->
+  <text x="178" y="95" class="title">a2a-hub</text>
+  <text x="180" y="125" class="subtitle">Zero-dependency, self-hosted multi-agent orchestration hub</text>
+
+  <!-- Minimal capability pills -->
+  <g transform="translate(180, 141)">
+    <rect x="0" y="0" width="90" height="24" rx="12" fill="var(--pill-bg)" stroke="var(--pill-border)" stroke-width="1"/>
+    <text x="45" y="15.5" text-anchor="middle" class="pill-text">Zero Deps</text>
+
+    <rect x="98" y="0" width="102" height="24" rx="12" fill="var(--pill-bg)" stroke="var(--pill-border)" stroke-width="1"/>
+    <text x="149" y="15.5" text-anchor="middle" class="pill-text">SQLite WAL</text>
+
+    <rect x="208" y="0" width="84" height="24" rx="12" fill="var(--pill-bg)" stroke="var(--pill-border)" stroke-width="1"/>
+    <text x="250" y="15.5" text-anchor="middle" class="pill-text">27+ CLIs</text>
+
+    <rect x="300" y="0" width="122" height="24" rx="12" fill="var(--pill-bg)" stroke="var(--pill-border)" stroke-width="1"/>
+    <text x="361" y="15.5" text-anchor="middle" class="pill-text">MCP OAuth 2.1</text>
+  </g>
+</svg>
