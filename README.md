@@ -115,7 +115,7 @@ Sign in on the OAuth 2.1 consent page with your owner password and choose **Auto
 ## Architecture
 
 <div align="center">
-  <img src="docs/images/architecture-en.svg" alt="a2a-hub v2.0 Architecture" width="100%" />
+  <img src="docs/images/topology-en.svg" alt="a2a-hub v2.0 Architecture &amp; Topology" width="100%" />
 </div>
 
 Single SQLite WAL database (14 tables + FTS5), `BEGIN IMMEDIATE` state transitions across the A2A 8-state lifecycle (`submitted`, `working`, `input-required`, `auth-required`, `completed`, `failed`, `canceled`, `rejected`), and outbound-only 40s HTTP long-polling. See [`docs/architecture.md`](docs/architecture.md) for the full design and [`docs/standard.md`](docs/standard.md) for the normative A2A spec.

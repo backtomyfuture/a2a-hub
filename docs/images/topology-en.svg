@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 640" role="img" aria-labelledby="t">
+<title id="t">a2a-hub v2.0 Multi-Node &amp; Multi-Agent Orchestration Topology</title>
+<defs>
+<style>
+svg{--bg:#faf9f5;--ink:#1d1c19;--muted:#6e6b64;--line:#d6d3cb;--card:#fff;--item:#f4f2ec;--accent:#4f46e5;--core:#111113;--core-ink:#fafafa;--core-chip:#1b1b1f;--core-line:#2e2e36;--core-sub:#a1a1aa;--tag-bg:rgba(99,102,241,0.18);--tag-ink:#a5b4fc;--hi-bg:#eef2ff}
+@media (prefers-color-scheme:dark){svg{--bg:#09090b;--ink:#f4f4f5;--muted:#8b8b94;--line:#27272a;--card:#111113;--item:#18181b;--accent:#818cf8;--core:#18181b;--core-ink:#fafafa;--core-chip:#27272a;--core-line:#3f3f46;--core-sub:#a1a1aa;--tag-bg:rgba(99,102,241,0.2);--tag-ink:#c7d2fe;--hi-bg:rgba(99,102,241,0.12)}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif;font-size:13px;fill:var(--ink)}
+.bg{fill:var(--bg)}
+.h2{font-size:15px;font-weight:700}
+.s{font-size:11.5px;fill:var(--muted)}
+.l{font-size:12px;font-weight:600;fill:var(--accent)}
+.core{fill:var(--core);stroke:var(--accent);stroke-width:2}
+.ct{font-size:19px;font-weight:700;fill:var(--core-ink)}
+.cs{font-size:12px;fill:var(--core-sub)}
+.chip{fill:var(--core-chip);stroke:var(--core-line);stroke-width:1}
+.cn{font-size:12px;font-weight:600;fill:var(--core-ink)}
+.plug{fill:var(--card);stroke:var(--line);stroke-width:1.4}
+.plug-hi{fill:var(--card);stroke:var(--accent);stroke-width:1.6}
+.item{fill:var(--item);stroke:var(--line);stroke-width:1.1}
+.you{fill:var(--hi-bg);stroke:var(--accent);stroke-width:1.4}
+.sn{font-size:14px;font-weight:700}
+.sd{font-size:11.5px;fill:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:11px;fill:var(--accent);font-weight:600}
+.tag{fill:var(--tag-bg);stroke:var(--accent);stroke-width:1}
+.tn{font-size:11px;font-weight:600;fill:var(--accent)}
+.flow{fill:none;stroke:var(--muted);stroke-width:1.5;marker-end:url(#b)}
+.dash-flow{fill:none;stroke:var(--accent);stroke-width:1.6;stroke-dasharray:5 4;marker-end:url(#a)}
+.div-line{stroke:var(--line);stroke-width:1;stroke-dasharray:4 4}
+</style>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--accent)"/></marker>
+<marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--muted)"/></marker>
+</defs>
+
+<rect class="bg" x="0" y="0" width="960" height="640" rx="16"/>
+
+<!-- Left layer rail -->
+<text x="52" y="64" class="h2" text-anchor="middle">Hub</text>
+<text x="52" y="82" class="s" text-anchor="middle">Control Plane</text>
+<path class="div-line" d="M96 138H942"/>
+
+<text x="52" y="192" class="h2" text-anchor="middle">Nodes</text>
+<text x="52" y="210" class="s" text-anchor="middle">Local / Cloud</text>
+<path class="div-line" d="M96 254H942"/>
+
+<text x="52" y="362" class="h2" text-anchor="middle">Workers</text>
+<text x="52" y="380" class="l" text-anchor="middle">Capability Pool</text>
+<path class="div-line" d="M96 492H942"/>
+
+<text x="52" y="544" class="h2" text-anchor="middle">Context</text>
+<text x="52" y="562" class="s" text-anchor="middle">Resume · Ops</text>
+
+<!-- 1. Hub Layer -->
+<rect class="core" x="150" y="24" width="760" height="94" rx="16"/>
+<text x="530" y="52" class="ct" text-anchor="middle">a2a-hub v2.0 Multi-Agent Orchestration Hub</text>
+<text x="530" y="72" class="cs" text-anchor="middle">Local Host (Tailscale / Cloudflare) or 24/7 Cloud (Docker / Railway Official) · MCP OAuth 2.1 (19 Tools)</text>
+<rect class="chip" x="174" y="84" width="166" height="24" rx="6"/>
+<text x="257" y="100" class="cn" text-anchor="middle">SQLite WAL Single DB</text>
+<rect class="chip" x="352" y="84" width="176" height="24" rx="6"/>
+<text x="440" y="100" class="cn" text-anchor="middle">40s Long-Poll + Webhook</text>
+<rect class="chip" x="540" y="84" width="166" height="24" rx="6"/>
+<text x="623" y="100" class="cn" text-anchor="middle">Owner-Only Approval Gate</text>
+<rect class="chip" x="718" y="84" width="172" height="24" rx="6"/>
+<text x="804" y="100" class="cn" text-anchor="middle">Zero-Build Web Console</text>
+
+<!-- Hub to 4 Nodes connectors -->
+<path class="flow" style="marker-end:none" d="M530 118V138"/>
+<path class="flow" d="M530 138H206Q198 138 198 146V158"/>
+<path class="flow" d="M530 138H418Q410 138 410 146V158"/>
+<path class="flow" d="M530 138H618Q626 138 626 146V158"/>
+<path class="dash-flow" d="M530 138H826Q834 138 834 146V158"/>
+
+<!-- 2. Node Layer (4 nodes) -->
+<rect class="plug-hi" x="108" y="162" width="194" height="74" rx="12"/>
+<text x="205" y="188" class="sn" text-anchor="middle">Mac mini (Local Host)</text>
+<text x="205" y="207" class="sd" text-anchor="middle">Built-in DeviceDaemon · max 4</text>
+<text x="205" y="224" class="mono" text-anchor="middle">ah up --service</text>
+
+<rect class="plug" x="318" y="162" width="194" height="74" rx="12"/>
+<text x="415" y="188" class="sn" text-anchor="middle">Linux / GPU Workstation</text>
+<text x="415" y="207" class="sd" text-anchor="middle">Outbound Poll · 0 Inbound Ports</text>
+<text x="415" y="224" class="mono" text-anchor="middle">install.sh --join</text>
+
+<rect class="plug" x="528" y="162" width="194" height="74" rx="12"/>
+<text x="625" y="188" class="sn" text-anchor="middle">Windows / Work PC</text>
+<text x="625" y="207" class="sd" text-anchor="middle">Auto Node 24 + ah Service</text>
+<text x="625" y="224" class="mono" text-anchor="middle">install.ps1 (AH_JOIN)</text>
+
+<rect class="plug-hi" x="738" y="162" width="194" height="74" rx="12"/>
+<text x="835" y="188" class="sn" style="font-size:13px" text-anchor="middle">Cloud / Standalone Agents</text>
+<text x="835" y="207" class="sd" text-anchor="middle">14 Presets (7 MCP + 7 HTTP)</text>
+<text x="835" y="224" class="mono" text-anchor="middle">MCP OAuth 2.1 (19 Tools)</text>
+
+<!-- Node to Worker connectors -->
+<path class="flow" d="M205 236V272"/>
+<path class="flow" d="M415 236V272"/>
+<path class="flow" d="M625 236V272"/>
+<path class="dash-flow" d="M835 236V272"/>
+
+<!-- 3. Worker Cards -->
+<!-- Mac mini Workers -->
+<rect class="plug" x="108" y="276" width="194" height="198" rx="12"/>
+<text x="205" y="298" class="l" text-anchor="middle">Local CLI Workers</text>
+<rect class="item" x="120" y="310" width="170" height="32" rx="7"/>
+<text x="205" y="330" class="sn" style="font-size:12.5px" text-anchor="middle">Claude Code · Codex CLI</text>
+<rect class="item" x="120" y="348" width="170" height="32" rx="7"/>
+<text x="205" y="368" class="sn" style="font-size:12.5px" text-anchor="middle">Amp · Droid · Agy · Grok</text>
+<rect class="item" x="120" y="386" width="170" height="32" rx="7"/>
+<text x="205" y="406" class="sn" style="font-size:11.2px" text-anchor="middle">Cursor · T3 Code · OpenCode</text>
+<rect class="tag" x="120" y="428" width="170" height="32" rx="7"/>
+<text x="205" y="448" class="tn" text-anchor="middle">Auto --resume per context_id</text>
+
+<!-- Linux Workers -->
+<rect class="plug" x="318" y="276" width="194" height="198" rx="12"/>
+<text x="415" y="298" class="l" text-anchor="middle">Remote Workstation CLIs</text>
+<rect class="item" x="330" y="310" width="170" height="32" rx="7"/>
+<text x="415" y="330" class="sn" style="font-size:12.5px" text-anchor="middle">Qwen Code · Kimi CLI</text>
+<rect class="item" x="330" y="348" width="170" height="32" rx="7"/>
+<text x="415" y="368" class="sn" style="font-size:12.5px" text-anchor="middle">Cline · Kilo · OpenHands</text>
+<rect class="item" x="330" y="386" width="170" height="32" rx="7"/>
+<text x="415" y="406" class="sn" style="font-size:12.5px" text-anchor="middle">Aider · Goose · Crush · Pi</text>
+<rect class="tag" x="330" y="428" width="170" height="32" rx="7"/>
+<text x="415" y="448" class="tn" text-anchor="middle">27+ CLIs Auto-Discovered</text>
+
+<!-- Windows Workers -->
+<rect class="plug" x="528" y="276" width="194" height="198" rx="12"/>
+<text x="625" y="298" class="l" text-anchor="middle">Work PC &amp; Custom Scripts</text>
+<rect class="item" x="540" y="310" width="170" height="32" rx="7"/>
+<text x="625" y="330" class="sn" style="font-size:12.5px" text-anchor="middle">Copilot · Gemini · Kiro CLI</text>
+<rect class="item" x="540" y="348" width="170" height="32" rx="7"/>
+<text x="625" y="368" class="sn" style="font-size:11.2px" text-anchor="middle">Auggie · Devin · Vibe · iFlow</text>
+<rect class="item" x="540" y="386" width="170" height="32" rx="7"/>
+<text x="625" y="406" class="sn" style="font-size:12.5px" text-anchor="middle">Build / Test / Ops Scripts</text>
+<rect class="tag" x="540" y="428" width="170" height="32" rx="7"/>
+<text x="625" y="448" class="tn" style="font-size:10.5px" text-anchor="middle">Command &amp; Workspace Guard</text>
+
+<!-- Cloud / Leader Workers -->
+<rect class="plug-hi" x="738" y="276" width="194" height="198" rx="12"/>
+<text x="835" y="298" class="l" text-anchor="middle">Leader &amp; Cloud Ecosystem</text>
+<rect class="you" x="750" y="310" width="170" height="44" rx="7"/>
+<text x="835" y="329" class="sn" style="font-size:12.5px" text-anchor="middle">AutoClaw / Muse (Leader)</text>
+<text x="835" y="346" class="s" text-anchor="middle">to: [...] Fan-Out + Watermark</text>
+<rect class="item" x="750" y="362" width="170" height="32" rx="7"/>
+<text x="835" y="382" class="sn" style="font-size:10.6px" text-anchor="middle">Claude Code · Cursor · Gemini</text>
+<rect class="item" x="750" y="400" width="170" height="32" rx="7"/>
+<text x="835" y="420" class="sn" style="font-size:11px" text-anchor="middle">Grok · Quick · Doubao · Qwen</text>
+<rect class="tag" x="750" y="438" width="170" height="24" rx="6"/>
+<text x="835" y="454" class="tn" style="font-size:10.5px" text-anchor="middle">14 Presets (7 MCP + 7 HTTP)</text>
+
+<!-- 4. Bottom Context & 2x2 Skills Summary -->
+<rect class="item" x="108" y="510" width="268" height="96" rx="10"/>
+<text x="242" y="535" class="sn" text-anchor="middle">Unified Context_ID Threads</text>
+<text x="242" y="556" class="s" text-anchor="middle">Parallel fan-out subtasks merge into one thread</text>
+<text x="242" y="574" class="s" text-anchor="middle">Follow-ups inject history + resume CLI sessions</text>
+<text x="242" y="592" class="mono" text-anchor="middle">(context_id, worker_key) serial lock</text>
+
+<rect class="item" x="392" y="510" width="268" height="96" rx="10"/>
+<text x="526" y="535" class="sn" text-anchor="middle">2×2 Standard Agent Skills</text>
+<text x="526" y="556" class="s" text-anchor="middle">Local CLI control: skills/ah (ah workers scan)</text>
+<text x="526" y="574" class="s" text-anchor="middle">Headless daemon inbox: skills/ah-inbox</text>
+<text x="526" y="592" class="s" text-anchor="middle">HTTP cloud agents: a2a-leader / a2a-worker</text>
+
+<rect class="item" x="676" y="510" width="256" height="96" rx="10"/>
+<text x="804" y="535" class="sn" text-anchor="middle">Scheduled Checks &amp; Alerts</text>
+<text x="804" y="556" class="s" text-anchor="middle">Hub cron workflows &amp; agent heartbeats</text>
+<text x="804" y="574" class="s" text-anchor="middle">Recent run bars link straight to threads</text>
+<text x="804" y="592" class="s" text-anchor="middle">Feishu / Bark / Telegram / Webhook alerts</text>
+</svg>

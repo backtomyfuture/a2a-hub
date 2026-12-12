@@ -52,13 +52,13 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto
 <!-- 1. Hub 层 -->
 <rect class="core" x="150" y="24" width="760" height="94" rx="16"/>
 <text x="530" y="52" class="ct" text-anchor="middle">a2a-hub v2.0 个人编排中台</text>
-<text x="530" y="72" class="cs" text-anchor="middle">Mac mini 本机 (Tailscale / Cloudflare) 或 7×24 云主机 (Railway / Render / Fly.io / Zeabur / Docker)</text>
+<text x="530" y="72" class="cs" text-anchor="middle">Mac mini 本机 (Tailscale / Cloudflare) 或 7×24 云主机 (Docker / Railway 官方维护) · MCP OAuth 2.1 (19 工具)</text>
 <rect class="chip" x="174" y="84" width="166" height="24" rx="6"/>
 <text x="257" y="100" class="cn" text-anchor="middle">SQLite WAL 单文件库</text>
 <rect class="chip" x="352" y="84" width="176" height="24" rx="6"/>
 <text x="440" y="100" class="cn" text-anchor="middle">40s 出站长轮询 + Webhook</text>
 <rect class="chip" x="540" y="84" width="166" height="24" rx="6"/>
-<text x="623" y="100" class="cn" text-anchor="middle">Ed25519 私钥签名审批</text>
+<text x="623" y="100" class="cn" text-anchor="middle">机主专属审批放行</text>
 <rect class="chip" x="718" y="84" width="172" height="24" rx="6"/>
 <text x="804" y="100" class="cn" text-anchor="middle">零构建深浅主题 Web 控制台</text>
 
@@ -87,8 +87,8 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto
 
 <rect class="plug-hi" x="738" y="162" width="194" height="74" rx="12"/>
 <text x="835" y="188" class="sn" text-anchor="middle">独立 / 云端 Agent</text>
-<text x="835" y="207" class="sd" text-anchor="middle">11 套模板 · 含 Leader 协调</text>
-<text x="835" y="224" class="mono" text-anchor="middle">Poll / Longpoll / Webhook</text>
+<text x="835" y="207" class="sd" text-anchor="middle">14 套单轨模板 (7 MCP + 7 HTTP)</text>
+<text x="835" y="224" class="mono" text-anchor="middle">MCP OAuth 2.1 (19 工具)</text>
 
 <!-- Node 到 Worker 连线 -->
 <path class="flow" d="M205 236V272"/>
@@ -105,7 +105,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto
 <rect class="item" x="120" y="348" width="170" height="32" rx="7"/>
 <text x="205" y="368" class="sn" style="font-size:12.5px" text-anchor="middle">Amp · Droid · Agy · Grok</text>
 <rect class="item" x="120" y="386" width="170" height="32" rx="7"/>
-<text x="205" y="406" class="sn" style="font-size:12.5px" text-anchor="middle">Cursor · CodeBuddy · OpenCode</text>
+<text x="205" y="406" class="sn" style="font-size:11.2px" text-anchor="middle">Cursor · T3 Code · OpenCode</text>
 <rect class="tag" x="120" y="428" width="170" height="32" rx="7"/>
 <text x="205" y="448" class="tn" text-anchor="middle">同 context_id 自动 --resume</text>
 
@@ -127,24 +127,24 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto
 <rect class="item" x="540" y="310" width="170" height="32" rx="7"/>
 <text x="625" y="330" class="sn" style="font-size:12.5px" text-anchor="middle">Copilot · Gemini · Kiro CLI</text>
 <rect class="item" x="540" y="348" width="170" height="32" rx="7"/>
-<text x="625" y="368" class="sn" style="font-size:12.5px" text-anchor="middle">Auggie · Devin · Vibe · iFlow</text>
+<text x="625" y="368" class="sn" style="font-size:11.2px" text-anchor="middle">Auggie · Devin · Vibe · iFlow</text>
 <rect class="item" x="540" y="386" width="170" height="32" rx="7"/>
 <text x="625" y="406" class="sn" style="font-size:12.5px" text-anchor="middle">本地构建 / 测试 / 运维脚本</text>
 <rect class="tag" x="540" y="428" width="170" height="32" rx="7"/>
-<text x="625" y="448" class="tn" text-anchor="middle">本地 workers.json 指令隔离</text>
+<text x="625" y="448" class="tn" text-anchor="middle">指令隔离 · workspace 白名单</text>
 
 <!-- Cloud / Leader Workers -->
 <rect class="plug-hi" x="738" y="276" width="194" height="198" rx="12"/>
 <text x="835" y="298" class="l" text-anchor="middle">Leader 与云端生态</text>
 <rect class="you" x="750" y="310" width="170" height="44" rx="7"/>
-<text x="835" y="329" class="sn" style="font-size:12.5px" text-anchor="middle">Muse / AutoClaw (Leader)</text>
+<text x="835" y="329" class="sn" style="font-size:12.5px" text-anchor="middle">AutoClaw / Muse (Leader)</text>
 <text x="835" y="346" class="s" text-anchor="middle">to: [...] 并发扇出 + 增量消费</text>
 <rect class="item" x="750" y="362" width="170" height="32" rx="7"/>
-<text x="835" y="382" class="sn" style="font-size:12.5px" text-anchor="middle">Grok Bot · Manus · Kimi</text>
+<text x="835" y="382" class="sn" style="font-size:10.6px" text-anchor="middle">Claude Code · Cursor · Gemini</text>
 <rect class="item" x="750" y="400" width="170" height="32" rx="7"/>
-<text x="835" y="420" class="sn" style="font-size:12.5px" text-anchor="middle">Coze · Dify · n8n · 飞书 · 豆包</text>
+<text x="835" y="420" class="sn" style="font-size:10px" text-anchor="middle">Grok · Amazon Quick · 豆包 · 千问</text>
 <rect class="tag" x="750" y="438" width="170" height="24" rx="6"/>
-<text x="835" y="454" class="tn" text-anchor="middle">11 套预设生成自包含提示词</text>
+<text x="835" y="454" class="tn" style="font-size:10.5px" text-anchor="middle">14 套单轨模板 (7 MCP + 7 HTTP)</text>
 
 <!-- 4. 底部 Context 与 2x2 Skill 总结 -->
 <rect class="item" x="108" y="510" width="268" height="96" rx="10"/>
