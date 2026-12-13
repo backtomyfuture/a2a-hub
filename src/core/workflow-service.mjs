@@ -9,9 +9,16 @@
 import { randomId } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { actorCanReadTask, actorCanSeeTask, isSelfIdentifiedSender } from "./access.mjs";
-import { assertAgentAcceptsDispatch, resolveEffectiveDispatchConfig } from "./capabilities.mjs";
 import { controlKeysIn } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
+import {
+  ACTIVE_WORKFLOW_STATUSES,
+  assertBudgetWithinLimit,
+  cascadeCancelTasks,
+  syncScheduleRunHead,
+  TERMINAL_STATES,
+  validateTargetsBatch,
+} from "./run-runtime.mjs";
 import {
   attachmentDisplayName,
   buildHandoffPackage,
@@ -37,14 +44,12 @@ import {
   computeIdempotencyHash,
   readIdempotencyWithHash,
   saveIdempotencyWithHash,
-  TERMINAL_STATES,
 } from "./task-service.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 import { validateGitBaseRef, validateWorkspaceIsolation, validateWorkspaceName } from "./workspace.mjs";
 
 const MAX_STEP_ROUNDS = 5;
-export const ACTIVE_WORKFLOW_STATUSES = new Set(["running", "waiting_confirm", "paused_error"]);
-export { resolveEffectiveFlowAction };
+export { ACTIVE_WORKFLOW_STATUSES, resolveEffectiveFlowAction };
 
 export class WorkflowService {
   constructor(store, taskService, { fileStore = null } = {}) {
@@ -74,51 +79,17 @@ export class WorkflowService {
     );
   }
 
-  _isLatestScheduleWorkflowRun(run) {
-    const sid = String(run?.schedule_id || "").trim();
-    if (!sid) return false;
-    if (this.store?.db) {
-      const head = this.store.db
-        .prepare("SELECT id FROM workflow_runs WHERE schedule_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
-        .get(sid);
-      return !head || head.id === run.id;
-    }
-    if (typeof this.store.listRecentScheduleWorkflowRuns === "function") {
-      const head = this.store.listRecentScheduleWorkflowRuns([sid], 1)[0];
-      return !head || head.id === run.id;
-    }
-    return true;
-  }
-
   _syncScheduleActivity(run, status, now = Date.now(), { taskId = null } = {}) {
-    if (!run?.schedule_id || typeof this.store.recordScheduleTaskActivity !== "function") return;
-    // 只允许最新一轮定时协作流更新 schedule 头部状态；重试或收口已被新轮次取代的旧轮次时，不得覆盖当前结果。
-    if (!this._isLatestScheduleWorkflowRun(run)) return;
-    const durationMs = run.created_at ? Math.max(0, Number(now) - Number(run.created_at)) : undefined;
-    if (status === "completed") {
-      this.store.recordScheduleTaskActivity("__hub__", run.schedule_id, {
-        ...(taskId ? { taskId } : {}),
-        outcome: "completed",
-        durationMs,
-        clearAlert: true,
-        contextId: run.context_id,
-        now,
-      });
-    } else if (status === "paused_error" || status === "canceled") {
-      this.store.recordScheduleTaskActivity("__hub__", run.schedule_id, {
-        ...(taskId ? { taskId } : {}),
-        outcome: "failed",
-        contextId: run.context_id,
-        now,
-      });
-    } else if (status === "waiting_confirm" || status === "running") {
-      this.store.recordScheduleTaskActivity("__hub__", run.schedule_id, {
-        ...(taskId ? { taskId } : {}),
-        outcome: null,
-        contextId: run.context_id,
-        now,
-      });
-    }
+    if (!run?.schedule_id) return false;
+    return syncScheduleRunHead(this.store, {
+      scheduleId: run.schedule_id,
+      runId: run.id,
+      createdAt: run.created_at || 0,
+      contextId: run.context_id,
+      taskId,
+      status,
+      now,
+    });
   }
 
   _hasActiveWorkflowInContext(contextId, { excludeRunId = null } = {}) {
@@ -131,37 +102,23 @@ export class WorkflowService {
     );
   }
 
-  _validateTargets(agentIds, { model = "", thinkingLevel = "", workspace = "", stepLabel = "", overrideSource = "step" } = {}) {
-    const ids = [
-      ...new Set(
-        (Array.isArray(agentIds) ? agentIds : [agentIds]).map((x) => String(x || "").trim()).filter(Boolean)
-      ),
-    ];
+  _validateTargets(
+    agentIds,
+    { model = "", thinkingLevel = "", workspace = "", stepLabel = "", overrideSource = "step", actor = null, fromNode = "owner" } = {}
+  ) {
     const stepPrefix = stepLabel ? `${stepLabel} · ` : "";
-    if (!ids.length) {
-      throw makeHttpError(`${stepPrefix}每个步骤至少需要指定 1 位执行 Agent`, 400, "missing_step_agents");
-    }
-    for (const id of ids) {
-      const ag = this.store.getAgent(id);
-      if (!ag) throw makeHttpError(`${stepPrefix}目标 Agent 不存在: ${id}`, 404, "agent_not_found");
-      if (ag.kind === "controller") throw makeHttpError(`${stepPrefix}控制端不可作为执行 Agent: ${ag.name || id}`, 400, "controller_cannot_receive_tasks");
-      if (!ag.enabled) throw makeHttpError(`${stepPrefix}目标 Agent 已暂停: ${ag.name || id}`, 409, "agent_paused");
-      if (ag.device_id) {
-        const dev = this.store.getDevice(ag.device_id);
-        if (dev && !dev.enabled) {
-          throw makeHttpError(`${stepPrefix}目标设备已暂停: ${dev.name || dev.id}`, 409, "device_paused");
-        }
-      }
-      const resolved = resolveEffectiveDispatchConfig(ag, { model, thinkingLevel, overrideSource });
-      assertAgentAcceptsDispatch(ag, {
-        model: resolved.effective_model,
-        thinkingLevel: resolved.effective_thinking,
-        workspace,
-        stepLabel,
-        modelSource: resolved.model_source,
-      });
-    }
-    return ids;
+    return validateTargetsBatch(this.store, agentIds, {
+      model,
+      thinkingLevel,
+      workspace,
+      stepLabel,
+      overrideSource,
+      actor,
+      fromNode,
+      emptyErrorCode: "missing_step_agents",
+      emptyErrorMessage: `${stepPrefix}每个步骤至少需要指定 1 位执行 Agent`,
+      controllerErrorMessage: `${stepPrefix}控制端不可作为执行 Agent`,
+    });
   }
 
   _agentDisplayName(agentId) {
@@ -251,6 +208,19 @@ export class WorkflowService {
     return Array.isArray(run?.steps) && run.steps.some((s) => Array.isArray(s?.depends_on));
   }
 
+  // 线性流程统一视为链式 DAG 特例（step[i] 隐式依赖 step[i-1]），不改写持久化 steps JSON。
+  _getEffectiveStepDeps(run, stepIndex) {
+    const steps = Array.isArray(run?.steps) ? run.steps : [];
+    const idx = Math.trunc(Number(stepIndex));
+    if (idx < 0 || idx >= steps.length) return [];
+    if (this._isDagRun(run)) {
+      return Array.isArray(steps[idx]?.depends_on) ? steps[idx].depends_on : [];
+    }
+    if (idx === 0) return [];
+    const prevKey = steps[idx - 1]?.key;
+    return prevKey ? [prevKey] : [];
+  }
+
   _validateDagSteps(activeSteps) {
     const stepIndexByKey = new Map();
     for (let i = 0; i < activeSteps.length; i++) {
@@ -295,13 +265,19 @@ export class WorkflowService {
     }
   }
 
-  _hasDagDependents(run, stepKey) {
-    if (!stepKey || !Array.isArray(run?.steps)) return false;
-    return run.steps.some((s) => Array.isArray(s?.depends_on) && s.depends_on.includes(stepKey));
+  _hasDependents(run, stepIndex) {
+    const steps = Array.isArray(run?.steps) ? run.steps : [];
+    const stepKey = steps[stepIndex]?.key;
+    if (!stepKey) return false;
+    for (let i = 0; i < steps.length; i++) {
+      if (i === stepIndex) continue;
+      if (this._getEffectiveStepDeps(run, i).includes(stepKey)) return true;
+    }
+    return false;
   }
 
-  _collectDagUpstreamIndices(run, step) {
-    const deps = Array.isArray(step?.depends_on) ? step.depends_on : [];
+  _collectUpstreamIndices(run, stepIndex) {
+    const deps = this._getEffectiveStepDeps(run, stepIndex);
     if (!deps.length) return [];
     const depSet = new Set(deps);
     const indices = [];
@@ -312,21 +288,20 @@ export class WorkflowService {
     return indices;
   }
 
-  _collectTransitiveUpstreamIndices(run, step) {
+  _collectTransitiveUpstreamIndices(run, stepIndex) {
     const steps = Array.isArray(run?.steps) ? run.steps : [];
     const indexByKey = new Map();
     for (let i = 0; i < steps.length; i++) {
       if (steps[i]?.key) indexByKey.set(steps[i].key, i);
     }
     const visited = new Set();
-    const queue = [...(Array.isArray(step?.depends_on) ? step.depends_on : [])];
+    const queue = [...this._getEffectiveStepDeps(run, stepIndex)];
     while (queue.length > 0) {
       const depKey = queue.shift();
       const idx = indexByKey.get(depKey);
       if (idx === undefined || visited.has(idx)) continue;
       visited.add(idx);
-      const parentDeps = Array.isArray(steps[idx]?.depends_on) ? steps[idx].depends_on : [];
-      for (const pk of parentDeps) {
+      for (const pk of this._getEffectiveStepDeps(run, idx)) {
         queue.push(pk);
       }
     }
@@ -387,14 +362,10 @@ export class WorkflowService {
     const MAX_L1_SECTION_CHARS = 6000;
     const steps = Array.isArray(run?.steps) ? run.steps : [];
     const stepStates = Array.isArray(run?.step_states) ? run.step_states : [];
-    const allUpstreamIndices = isDag
-      ? this._collectTransitiveUpstreamIndices(run, step)
-      : Array.from({ length: Math.max(0, stepIndex) }, (_, i) => i);
+    const allUpstreamIndices = this._collectTransitiveUpstreamIndices(run, stepIndex);
     if (!allUpstreamIndices.length) return "";
 
-    const directUpstreamSet = isDag
-      ? new Set(this._collectDagUpstreamIndices(run, step))
-      : new Set(stepIndex > 0 ? [stepIndex - 1] : []);
+    const directUpstreamSet = new Set(this._collectUpstreamIndices(run, stepIndex));
     const currentConfirmNote = String(confirmNote || "").trim();
     const blocks = [];
     let usedChars = 0;
@@ -500,21 +471,22 @@ export class WorkflowService {
     return `【前置已确认决策与关键背景（L1）】\n${blocks.join("\n")}`;
   }
 
-  _collectTransitiveDownstreamIndices(run, rootStepKey) {
+  _collectTransitiveDownstreamIndices(run, rootStepIndex) {
     const steps = Array.isArray(run?.steps) ? run.steps : [];
     const downstream = new Set();
-    if (!rootStepKey) return downstream;
-    const queue = [rootStepKey];
-    const visitedKeys = new Set([rootStepKey]);
+    const rootKey = steps[rootStepIndex]?.key;
+    if (!rootKey) return downstream;
+    const queue = [rootKey];
+    const visitedKeys = new Set([rootKey]);
     while (queue.length > 0) {
       const curKey = queue.shift();
       for (let i = 0; i < steps.length; i++) {
-        const st = steps[i];
-        if (Array.isArray(st?.depends_on) && st.depends_on.includes(curKey)) {
+        if (this._getEffectiveStepDeps(run, i).includes(curKey)) {
           downstream.add(i);
-          if (st.key && !visitedKeys.has(st.key)) {
-            visitedKeys.add(st.key);
-            queue.push(st.key);
+          const stKey = steps[i]?.key;
+          if (stKey && !visitedKeys.has(stKey)) {
+            visitedKeys.add(stKey);
+            queue.push(stKey);
           }
         }
       }
@@ -522,7 +494,7 @@ export class WorkflowService {
     return downstream;
   }
 
-  _validateStepOrBranchesTargets(step, stepLabel = "") {
+  _validateStepOrBranchesTargets(step, stepLabel = "", { actor = null, fromNode = "owner" } = {}) {
     if (Array.isArray(step?.branches) && step.branches.length > 0) {
       const branchAgents = [];
       for (const br of step.branches) {
@@ -532,6 +504,8 @@ export class WorkflowService {
           thinkingLevel: br.thinking_level || "",
           workspace: br.workspace || "",
           stepLabel: `${stepLabel} · ${brLabel}`,
+          actor,
+          fromNode,
         });
         if (!branchAgents.includes(br.agent)) branchAgents.push(br.agent);
       }
@@ -542,6 +516,8 @@ export class WorkflowService {
       thinkingLevel: step.thinking_level || "",
       workspace: step.workspace || "",
       stepLabel,
+      actor,
+      fromNode,
     });
   }
 
@@ -656,13 +632,9 @@ export class WorkflowService {
       }
     };
 
-    if (isDag) {
-      const upstreamIndices = this._collectDagUpstreamIndices(run, step);
-      for (const upIdx of upstreamIndices) {
-        appendUpstreamFromState(run.step_states?.[upIdx], upIdx + 1, "上游步骤");
-      }
-    } else if (stepIndex > 0) {
-      appendUpstreamFromState(run.step_states?.[stepIndex - 1], stepIndex, "上一步");
+    const upstreamIndices = this._collectUpstreamIndices(run, stepIndex);
+    for (const upIdx of upstreamIndices) {
+      appendUpstreamFromState(run.step_states?.[upIdx], upIdx + 1, isDag ? "上游步骤" : "上一步");
     }
 
     if (Array.isArray(reviewTasks) && reviewTasks.length) {
@@ -699,7 +671,7 @@ export class WorkflowService {
       sections.push(`> 注意：以下历史附件已过期无法附带：${[...new Set(expiredNames)].join("、")}`);
     }
 
-    const hasDownstream = isDag ? this._hasDagDependents(run, step?.key) : stepIndex < totalSteps - 1;
+    const hasDownstream = this._hasDependents(run, stepIndex);
     if (step?.gate_rule && hasDownstream) {
       const gr = step.gate_rule;
       const targetDesc =
@@ -748,7 +720,11 @@ export class WorkflowService {
         const step = freshRun.steps?.[stepIndex];
         if (!step) throw makeHttpError(`步骤索引越界: ${stepIndex}`, 400, "invalid_step_index");
 
-        const targets = this._validateStepOrBranchesTargets(step, `第 ${stepIndex + 1} 步（${step.name}）`);
+        const actor = this._stepActorFromRun(freshRun);
+        const targets = this._validateStepOrBranchesTargets(step, `第 ${stepIndex + 1} 步（${step.name}）`, {
+          actor,
+          fromNode: freshRun.from_node || "owner",
+        });
         const { inputText, attachments, trustedFileIds, createdFileIds } = this._buildStepInput(freshRun, stepIndex, {
           confirmNote,
           feedback,
@@ -770,7 +746,6 @@ export class WorkflowService {
         const stepTitlePrefix = freshRun.title ? `${freshRun.title} · ` : "";
         const roundSuffix = nextRound > 1 ? ` (第${nextRound}轮)` : "";
         const shouldTouchSchedule = touchScheduleRunAt !== undefined ? Boolean(touchScheduleRunAt) : stepIndex === 0;
-        const actor = this._stepActorFromRun(freshRun);
 
         let dispatchedTasks = [];
         if (Array.isArray(step.branches) && step.branches.length > 0) {
@@ -1044,7 +1019,10 @@ export class WorkflowService {
       // 整轮起点 Fail-Closed 全步预检：在步骤落库前校验每一步（含执行步、异构分支与收尾步），任一步不合法立即报错
       for (let idx = 0; idx < activeSteps.length; idx++) {
         const st = activeSteps[idx];
-        const validTargets = this._validateStepOrBranchesTargets(st, `第 ${idx + 1} 步（${st.name}）`);
+        const validTargets = this._validateStepOrBranchesTargets(st, `第 ${idx + 1} 步（${st.name}）`, {
+          actor,
+          fromNode,
+        });
         st.agents = validTargets;
         st.mode = validTargets.length > 1 || (Array.isArray(st.branches) && st.branches.length > 1) ? "parallel" : st.mode;
       }
@@ -1113,21 +1091,14 @@ export class WorkflowService {
 
       let latestRun = created;
       let dispatchedTasks = [];
-      if (isDag) {
-        const rootIndices = [];
-        for (let i = 0; i < activeSteps.length; i++) {
-          const deps = activeSteps[i].depends_on;
-          if (!Array.isArray(deps) || deps.length === 0) rootIndices.push(i);
-        }
-        for (let rIdx = 0; rIdx < rootIndices.length; rIdx++) {
-          const res = this._dispatchStep(latestRun, rootIndices[rIdx], { touchScheduleRunAt: rIdx === 0 });
-          latestRun = res.run;
-          dispatchedTasks.push(...res.tasks);
-        }
-      } else {
-        const first = this._dispatchStep(created, 0);
-        latestRun = first.run;
-        dispatchedTasks = first.tasks;
+      const rootIndices = [];
+      for (let i = 0; i < activeSteps.length; i++) {
+        if (this._getEffectiveStepDeps(created, i).length === 0) rootIndices.push(i);
+      }
+      for (let rIdx = 0; rIdx < rootIndices.length; rIdx++) {
+        const res = this._dispatchStep(latestRun, rootIndices[rIdx], { touchScheduleRunAt: rIdx === 0 });
+        latestRun = res.run;
+        dispatchedTasks.push(...res.tasks);
       }
 
       const seq = this.store.nextSeq();
@@ -1366,12 +1337,16 @@ export class WorkflowService {
           model: String(model || "").trim(),
           thinkingLevel: normThinking,
           workspace: normWorkspace,
+          actor,
+          fromNode,
           ...(sumIdPreview ? { stepLabel: "第 1 步（多方并行接力）", overrideSource: "step" } : { overrideSource: "dispatch" }),
         });
         if (sumIdPreview) {
           this._validateTargets([sumIdPreview], {
             model: effSumModel,
             thinkingLevel: normSumThinking,
+            actor,
+            fromNode,
             stepLabel: "第 2 步（综合汇总结论）",
             overrideSource: "step",
           });
@@ -1556,16 +1531,16 @@ export class WorkflowService {
     }
   }
 
-  _completeDagRun(run, stepStates, { now = Date.now(), earlyStopped = false } = {}) {
+  _completeRun(run, stepStates, { now = Date.now(), earlyStopped = false } = {}) {
     const steps = Array.isArray(run.steps) ? run.steps : [];
     const completedIndices = [];
     for (let i = 0; i < stepStates.length; i++) {
       if (stepStates[i]?.status === "completed") completedIndices.push(i);
     }
-    // 终态汇总结论取「无任何已完成下游依赖」的末端已完成步骤（通常为 DAG 汇合点或早停节点）
+    // 终态汇总结论取「无任何已完成下游依赖」的末端已完成步骤（通常为 DAG 汇合点、线性末步或早停节点）
     const hasCompletedDependent = new Set();
     for (const i of completedIndices) {
-      for (const depKey of steps[i]?.depends_on || []) {
+      for (const depKey of this._getEffectiveStepDeps(run, i)) {
         hasCompletedDependent.add(depKey);
       }
     }
@@ -1694,71 +1669,37 @@ export class WorkflowService {
       completed_at: now,
     };
 
-    if (isDag) {
-      const downstream = this._collectTransitiveDownstreamIndices(run, stepDef?.key);
-      for (const i of downstream) {
-        if (stepStates[i]?.status === "pending") {
-          stepStates[i] = {
-            ...stepStates[i],
-            status: "skipped",
-            skipped_by_gate: true,
-            skipped_by_step_key: String(stepDef?.key || ""),
-            skip_reason: skipReason,
-            error: "",
-            completed_at: now,
-          };
-        }
+    const downstream = this._collectTransitiveDownstreamIndices(run, stepIdx);
+    for (const i of downstream) {
+      if (stepStates[i]?.status === "pending") {
+        stepStates[i] = {
+          ...stepStates[i],
+          status: "skipped",
+          skipped_by_gate: true,
+          skipped_by_step_key: String(stepDef?.key || ""),
+          skip_reason: skipReason,
+          error: "",
+          completed_at: now,
+        };
       }
-      if (stepStates.every((s) => s.status === "completed" || s.status === "skipped")) {
-        return this._completeDagRun(run, stepStates, { now, earlyStopped: true });
-      }
-      const derived = this._deriveDagRunState(stepStates, run.error_message);
-      const updated = this.store.updateWorkflowRun(run.id, {
-        status: derived.status,
-        current_step_index: derived.currentStepIndex,
-        step_states: stepStates,
-        error_message: derived.errorMessage,
-      });
-      if (updated && derived.status !== run.status) {
-        this._syncScheduleActivity(updated, derived.status, now);
-      }
-      if (derived.status === "running" && updated) {
-        return this._advanceDagOrComplete(updated);
-      }
-      return { run: updated, tasks: [] };
     }
-
-    for (let i = stepIdx + 1; i < totalSteps; i++) {
-      stepStates[i] = {
-        ...stepStates[i],
-        status: "skipped",
-        skipped_by_gate: true,
-        skipped_by_step_key: String(stepDef?.key || ""),
-        skip_reason: skipReason,
-        error: "",
-        completed_at: now,
-      };
+    if (stepStates.every((s) => s.status === "completed" || s.status === "skipped")) {
+      return this._completeRun(run, stepStates, { now, earlyStopped: true });
     }
-    const finished = this.store.updateWorkflowRun(run.id, {
-      status: "completed",
+    const derived = this._deriveDagRunState(stepStates, run.error_message);
+    const updated = this.store.updateWorkflowRun(run.id, {
+      status: derived.status,
+      current_step_index: derived.currentStepIndex,
       step_states: stepStates,
-      final_summary: stepSummary,
-      error_message: null,
-      completed_at: now,
+      error_message: derived.errorMessage,
     });
-    this._syncScheduleActivity(finished, "completed", now);
-    const seq = this.store.nextSeq();
-    this.store.emitChange({
-      type: "workflow.completed",
-      seq,
-      runId: finished.id,
-      contextId: finished.context_id,
-      fromNode: finished.from_node,
-      title: finished.title,
-      summary: stepSummary.slice(0, 240),
-      early_stopped: true,
-    });
-    return { run: finished, tasks: [] };
+    if (updated && derived.status !== run.status) {
+      this._syncScheduleActivity(updated, derived.status, now);
+    }
+    if (derived.status === "running" && updated) {
+      return this._advanceOrComplete(updated);
+    }
+    return { run: updated, tasks: [] };
   }
 
   _pauseRunWithError(
@@ -1805,34 +1746,14 @@ export class WorkflowService {
     return paused;
   }
 
-  _advanceDagOrComplete(run, { confirmNote = "" } = {}) {
+  _advanceOrComplete(run, { confirmNote = "" } = {}) {
     let curRun = this.store.getWorkflowRun(run.id) || run;
+    const isDag = this._isDagRun(curRun);
     const steps = curRun.steps || [];
     const stepStates = [...(curRun.step_states || [])];
 
     if (stepStates.every((s) => s.status === "completed" || s.status === "skipped")) {
-      return this._completeDagRun(curRun, stepStates);
-    }
-
-    const pausedIdx = stepStates.findIndex((s) => s.status === "paused_error");
-    if (pausedIdx >= 0) {
-      const errMsg = stepStates[pausedIdx]?.error || curRun.error_message || "步骤执行异常";
-      const paused = this.store.updateWorkflowRun(curRun.id, {
-        status: "paused_error",
-        current_step_index: pausedIdx,
-        error_message: errMsg,
-      });
-      return { run: paused, tasks: [] };
-    }
-
-    const waitIdx = stepStates.findIndex((s) => s.status === "waiting_confirm");
-    if (waitIdx >= 0) {
-      const waiting = this.store.updateWorkflowRun(curRun.id, {
-        status: "waiting_confirm",
-        current_step_index: waitIdx,
-        error_message: null,
-      });
-      return { run: waiting, tasks: [] };
+      return this._completeRun(curRun, stepStates);
     }
 
     const statusByKey = new Map();
@@ -1843,7 +1764,7 @@ export class WorkflowService {
     const readyIndices = [];
     for (let i = 0; i < steps.length; i++) {
       if (stepStates[i]?.status !== "pending") continue;
-      const deps = Array.isArray(steps[i]?.depends_on) ? steps[i].depends_on : [];
+      const deps = this._getEffectiveStepDeps(curRun, i);
       if (deps.every((k) => statusByKey.get(k) === "completed")) {
         readyIndices.push(i);
       }
@@ -1856,6 +1777,7 @@ export class WorkflowService {
         curRun = res.run;
         dispatchedTasks.push(...res.tasks);
       } catch (err) {
+        // 下一步目标 Agent 中途被暂停/删除或交接文件缺失时，绝不回滚上一步完成态，而是优雅停在 paused_error 等待处理
         const errMsg = err?.message || String(err);
         const paused = this._pauseRunWithError(curRun, nextIdx, errMsg, {
           currentStepIndex: nextIdx,
@@ -1865,62 +1787,32 @@ export class WorkflowService {
       }
     }
 
-    const latest = this.store.getWorkflowRun(curRun.id) || curRun;
+    let latest = this.store.getWorkflowRun(curRun.id) || curRun;
+    if (isDag && ACTIVE_WORKFLOW_STATUSES.has(latest.status)) {
+      if ((latest.step_states || []).every((s) => s?.status === "completed" || s?.status === "skipped")) {
+        return this._completeRun(latest, latest.step_states);
+      }
+      const derived = this._deriveDagRunState(latest.step_states, latest.error_message);
+      if (
+        derived.status !== latest.status ||
+        derived.currentStepIndex !== latest.current_step_index ||
+        (derived.errorMessage ?? null) !== (latest.error_message ?? null)
+      ) {
+        const prevStatus = latest.status;
+        latest = this.store.updateWorkflowRun(latest.id, {
+          status: derived.status,
+          current_step_index: derived.currentStepIndex,
+          error_message: derived.errorMessage,
+        });
+        if (latest && derived.status !== prevStatus) {
+          this._syncScheduleActivity(latest, derived.status);
+        }
+      }
+    }
     return { run: latest, tasks: dispatchedTasks };
   }
 
-  _advanceOrComplete(run, { confirmNote = "" } = {}) {
-    if (this._isDagRun(run)) {
-      return this._advanceDagOrComplete(run, { confirmNote });
-    }
-    const nextIdx = Number(run.current_step_index ?? 0) + 1;
-    const steps = run.steps || [];
-    if (nextIdx >= steps.length) {
-      const curIdx = Number(run.current_step_index ?? 0);
-      const lastState = run.step_states?.[curIdx];
-      const lastTasks = (lastState?.task_ids || []).map((id) => this.store.getTask(id)).filter(Boolean);
-      let finalSummary = this._formatTasksOutput(lastTasks, { maxPerTask: 16000 }) || lastState?.summary || "";
-      if (Array.isArray(lastState?.skipped_failed) && lastState.skipped_failed.length) {
-        const skippedList = lastState.skipped_failed
-          .map((x) => `${x.name || this._agentDisplayName(x.agent_id)} (${x.agent_id})`)
-          .join("、");
-        finalSummary = `${finalSummary}\n\n> 注：本步存在跳过未完成的节点（${skippedList}）。`.trim();
-      }
-      const now = Date.now();
-      const finished = this.store.updateWorkflowRun(run.id, {
-        status: "completed",
-        final_summary: finalSummary,
-        error_message: null,
-        completed_at: now,
-      });
-      this._syncScheduleActivity(finished, "completed", now);
-      const seq = this.store.nextSeq();
-      this.store.emitChange({
-        type: "workflow.completed",
-        seq,
-        runId: finished.id,
-        contextId: finished.context_id,
-        fromNode: finished.from_node,
-        title: finished.title,
-        summary: finalSummary.slice(0, 240),
-      });
-      return { run: finished, tasks: [] };
-    }
-
-    try {
-      return this._dispatchStep(run, nextIdx, { confirmNote });
-    } catch (err) {
-      // 下一步目标 Agent 中途被暂停/删除或交接文件缺失时，绝不回滚上一步的完成态，而是优雅停在 paused_error 等待处理
-      const errMsg = err?.message || String(err);
-      const paused = this._pauseRunWithError(run, nextIdx, errMsg, {
-        currentStepIndex: nextIdx,
-        stepNameFallback: steps[nextIdx]?.name || `第 ${nextIdx + 1} 步`,
-      });
-      return { run: paused, tasks: [] };
-    }
-  }
-
-  handleTaskHook(eventType, payload) {
+  handleTaskHook(eventType, payload, { rethrow = false } = {}) {
     try {
       if (eventType === "task.retried") {
         this.onTaskRetried(payload);
@@ -1928,6 +1820,7 @@ export class WorkflowService {
       }
       this.onTaskStateChanged(eventType, payload);
     } catch (err) {
+      if (rethrow) throw err;
       // 兜底：绝不向 TaskService 提交外抛出未捕获异常；尽量把对应 run 置为 paused_error 便于机主处理
       const task = eventType === "task.retried" ? payload?.oldTask || payload?.newTask : payload;
       if (task?.run_id) {
@@ -2013,7 +1906,7 @@ export class WorkflowService {
             const derived = this._deriveDagRunState(fresh.step_states, fresh.error_message);
             if (derived.status === fresh.status) return false;
             if (derived.status === "completed") {
-              this._completeDagRun(fresh, fresh.step_states);
+              this._completeRun(fresh, fresh.step_states);
               return true;
             }
             const nextRun = this.store.updateWorkflowRun(fresh.id, {
@@ -2022,7 +1915,7 @@ export class WorkflowService {
               error_message: derived.errorMessage,
             });
             if (nextRun && derived.status === "running") {
-              this._advanceDagOrComplete(nextRun);
+              this._advanceOrComplete(nextRun);
             }
             return true;
           });
@@ -2129,8 +2022,7 @@ export class WorkflowService {
 
       const stepSummary = this._formatTasksOutput(stepTasks, { maxPerTask: 16000 });
       const stepDef = run.steps?.[stepIdx];
-      const totalSteps = Array.isArray(run.steps) ? run.steps.length : 0;
-      const hasDownstream = isDag ? this._hasDagDependents(run, stepDef?.key) : stepIdx < totalSteps - 1;
+      const hasDownstream = this._hasDependents(run, stepIdx);
       const now = Date.now();
       let stepFlowAction = "";
       let gateRuleResult = null;
@@ -2257,35 +2149,57 @@ export class WorkflowService {
     });
   }
 
-  confirmStep(runId, { note = "" } = {}) {
+  confirmStep(runId, { note = "", stepIndex = null } = {}) {
     return this.store.transaction(() => {
       const run = this.store.getWorkflowRun(runId);
       if (!run) throw makeHttpError("协作流程不存在", 404, "workflow_not_found");
-      if (run.status !== "waiting_confirm") {
+      if (!ACTIVE_WORKFLOW_STATUSES.has(run.status)) {
         throw makeHttpError(`当前状态 (${run.status}) 无需确认`, 409, "invalid_state");
       }
       const isDag = this._isDagRun(run);
+      if (!isDag && run.status !== "waiting_confirm") {
+        throw makeHttpError(`当前状态 (${run.status}) 无需确认`, 409, "invalid_state");
+      }
       const stepStates = [...(run.step_states || [])];
-      let stepIdx = Number(run.current_step_index ?? 0);
-      if (isDag && stepStates[stepIdx]?.status !== "waiting_confirm") {
-        const found = stepStates.findIndex((s) => s.status === "waiting_confirm");
-        if (found >= 0) stepIdx = found;
+      let stepIdx;
+      const hasExplicitStep = stepIndex !== null && stepIndex !== undefined && stepIndex !== "";
+      if (hasExplicitStep) {
+        const isStrictIntNum = typeof stepIndex === "number" && Number.isInteger(stepIndex);
+        const isStrictDigitStr = typeof stepIndex === "string" && /^\d+$/.test(stepIndex.trim());
+        const parsed = isStrictIntNum ? stepIndex : (isStrictDigitStr ? Number(stepIndex.trim()) : NaN);
+        if (!Number.isInteger(parsed) || parsed < 0 || parsed >= stepStates.length) {
+          throw makeHttpError("确认的步骤序号无效", 400, "invalid_step_index");
+        }
+        stepIdx = parsed;
+      } else {
+        stepIdx = Number(run.current_step_index ?? 0);
+        if (isDag && stepStates[stepIdx]?.status !== "waiting_confirm") {
+          const found = stepStates.findIndex((s) => s?.status === "waiting_confirm");
+          if (found >= 0) stepIdx = found;
+          else if (run.status !== "waiting_confirm") {
+            throw makeHttpError(`当前状态 (${run.status}) 无需确认`, 409, "invalid_state");
+          }
+        }
       }
       if (stepStates[stepIdx]?.status !== "waiting_confirm") {
         throw makeHttpError(`第 ${stepIdx + 1} 步当前状态异常 (${stepStates[stepIdx]?.status})，不可确认通过`, 409, "invalid_step_state");
       }
+      const cleanNote = String(note || "").trim();
       stepStates[stepIdx] = {
         ...stepStates[stepIdx],
         status: "completed",
-        confirm_note: String(note || "").trim(),
+        confirm_note: cleanNote,
         completed_at: stepStates[stepIdx].completed_at || Date.now(),
       };
+      // DAG 下严禁硬编码 status="running"，交由 _advanceOrComplete 统一推导权威聚合状态，避免踩踏并发 waiting_confirm/paused_error
       const updated = this.store.updateWorkflowRun(run.id, {
         step_states: stepStates,
-        ...(isDag ? { status: "running" } : {}),
-        error_message: null,
+        ...(!isDag ? { error_message: null } : {}),
       });
-      const res = this._advanceOrComplete(updated, { confirmNote: String(note || "").trim() });
+      const res = this._advanceOrComplete(updated, { confirmNote: cleanNote });
+      if (res.run && res.run.status !== run.status && res.run.status !== "completed" && res.run.status !== "running") {
+        this._syncScheduleActivity(res.run, res.run.status);
+      }
       const seq = this.store.nextSeq();
       this.store.emitChange({
         type: "workflow.confirmed",
@@ -2331,12 +2245,14 @@ export class WorkflowService {
       }
 
       const curRound = Number(run.step_states?.[targetIdx]?.round || 0);
-      if (!force && curRound >= MAX_STEP_ROUNDS) {
-        throw makeHttpError(
-          `第 ${targetIdx + 1} 步已连续执行 ${curRound} 轮（达到上限 ${MAX_STEP_ROUNDS}），请先调整方案或传 force=true 强制继续`,
-          409,
-          "max_rounds_exceeded"
-        );
+      if (!force) {
+        assertBudgetWithinLimit({
+          current: curRound,
+          limit: MAX_STEP_ROUNDS,
+          allowEqual: false,
+          code: "max_rounds_exceeded",
+          message: `第 ${targetIdx + 1} 步已连续执行 ${curRound} 轮（达到上限 ${MAX_STEP_ROUNDS}），请先调整方案或传 force=true 强制继续`,
+        });
       }
 
       // 收集当前停驻步骤中已经完成的产出/审查结论，一并交给返工步骤（同一步返工也带上本步上一轮产出）
@@ -2351,12 +2267,15 @@ export class WorkflowService {
         : [];
 
       const steps = [...(run.steps || [])];
+      const actor = this._stepActorFromRun(run);
       if (Array.isArray(agentsOverride) && agentsOverride.length) {
         const overriddenStep = steps[targetIdx] || {};
         const validAgents = this._validateTargets(agentsOverride, {
           model: String(overriddenStep.model || "").trim(),
           thinkingLevel: overriddenStep.thinking_level || "",
           workspace: overriddenStep.workspace || "",
+          actor,
+          fromNode: run.from_node || "owner",
         });
         const nextStep = {
           ...steps[targetIdx],
@@ -2368,9 +2287,7 @@ export class WorkflowService {
       }
 
       const stepStates = [...(run.step_states || [])];
-      const resetIndices = isDag
-        ? this._collectTransitiveDownstreamIndices(run, steps[targetIdx]?.key)
-        : new Set(Array.from({ length: Math.max(0, stepStates.length - targetIdx - 1) }, (_, k) => targetIdx + 1 + k));
+      const resetIndices = this._collectTransitiveDownstreamIndices(run, targetIdx);
       const allResetSet = new Set([targetIdx, ...resetIndices]);
       // DAG 下若下游步骤是被另一条未被打回分支的早退/门控跳过的，不得因当前分支打回而错误复活该下游步骤
       const keptStoppedDownstream = new Set();
@@ -2378,15 +2295,19 @@ export class WorkflowService {
         for (let k = 0; k < stepStates.length; k++) {
           if (allResetSet.has(k)) continue;
           if (stepStates[k]?.status === "completed" && stepStates[k]?.flow_action === "stop") {
-            for (const dIdx of this._collectTransitiveDownstreamIndices(run, steps[k]?.key)) {
+            for (const dIdx of this._collectTransitiveDownstreamIndices(run, k)) {
               keptStoppedDownstream.add(dIdx);
             }
           }
         }
       }
+      const tasksToCancel = [...(Array.isArray(stepStates[targetIdx]?.task_ids) ? stepStates[targetIdx].task_ids : [])];
       for (const i of resetIndices) {
         if (isDag && stepStates[i]?.status === "skipped" && keptStoppedDownstream.has(i)) {
           continue;
+        }
+        if (Array.isArray(stepStates[i]?.task_ids) && stepStates[i].task_ids.length) {
+          tasksToCancel.push(...stepStates[i].task_ids);
         }
         const cleaned = { ...stepStates[i] };
         delete cleaned.skipped_by_gate;
@@ -2414,6 +2335,13 @@ export class WorkflowService {
         final_summary: "",
         error_message: null,
       });
+      // 先重置 step_states 再级联取消下游在途任务，彻底清理僵尸任务且避免旧任务晚到回执污染新轮次
+      if (tasksToCancel.length > 0) {
+        cascadeCancelTasks(this.taskService, tasksToCancel, {
+          fromNode: run.from_node || "owner",
+          reason: "协作步骤已退回重做",
+        });
+      }
 
       const fb = String(feedback || "").trim() || "请根据审核反馈进行修改并完善。";
       const dispatched = this._dispatchStep(nextRun, targetIdx, { feedback: fb, reviewTasks });
@@ -2537,8 +2465,7 @@ export class WorkflowService {
         ),
       }));
 
-      const totalSteps = Array.isArray(run.steps) ? run.steps.length : 0;
-      const hasDownstream = isDag ? this._hasDagDependents(run, run.steps?.[stepIdx]?.key) : stepIdx < totalSteps - 1;
+      const hasDownstream = this._hasDependents(run, stepIdx);
       const stopTasks = hasDownstream
         ? completedTasks.filter((t) => resolveEffectiveFlowAction(t) === "stop")
         : [];
@@ -2570,10 +2497,12 @@ export class WorkflowService {
       };
       const updated = this.store.updateWorkflowRun(run.id, {
         step_states: stepStates,
-        ...(isDag ? { status: "running" } : {}),
-        error_message: null,
+        ...(!isDag ? { error_message: null } : {}),
       });
       const res = this._advanceOrComplete(updated, { confirmNote: cleanSkipNote });
+      if (res.run && res.run.status !== run.status && res.run.status !== "completed" && res.run.status !== "running") {
+        this._syncScheduleActivity(res.run, res.run.status);
+      }
       return { workflow_run: res.run, tasks: res.tasks };
     });
   }
@@ -2626,9 +2555,10 @@ export class WorkflowService {
       });
       this._syncScheduleActivity(canceled, "canceled");
 
-      for (const t of activeById.values()) {
-        this.taskService.cancel(t.id, { fromNode, reason: reason || "协作流程已终止" });
-      }
+      cascadeCancelTasks(this.taskService, [...activeById.keys()], {
+        fromNode,
+        reason: reason || "协作流程已终止",
+      });
 
       const seq = this.store.nextSeq();
       this.store.emitChange({
@@ -2639,6 +2569,74 @@ export class WorkflowService {
         fromNode: canceled.from_node,
       });
       return { workflow_run: canceled };
+    });
+  }
+
+  // 收口指定定时条目的所有 paused_error 协作流程，并级联取消其可能残留的活跃在途分支任务。
+  cancelPausedScheduleRuns(scheduleId, { now = Date.now() } = {}) {
+    const sid = String(scheduleId || "").trim();
+    if (!sid) return { canceledCount: 0, canceledRunIds: [], canceledTaskIds: [] };
+    return this.store.transaction(() => {
+      const pausedRuns = this.store.db
+        ? this.store.db
+            .prepare("SELECT id FROM workflow_runs WHERE schedule_id = ? AND status = 'paused_error'")
+            .all(sid)
+            .map((r) => this.store.getWorkflowRun(r.id))
+            .filter(Boolean)
+        : [];
+      const canceledRunIds = [];
+      const canceledTaskIds = [];
+      for (const run of pausedRuns) {
+        const activeIds = new Set();
+        for (const st of run.step_states || []) {
+          for (const tid of st?.task_ids || []) {
+            if (tid) activeIds.add(tid);
+          }
+        }
+        for (const t of this.store.listTasks({ run_id: run.id, limit: 500 })) {
+          if (!TERMINAL_STATES.has(t.state)) activeIds.add(t.id);
+        }
+
+        const nextStepStates = (run.step_states || []).map((st) => {
+          if (st && (st.status === "paused_error" || st.status === "running" || st.status === "waiting_confirm")) {
+            return {
+              ...st,
+              status: "canceled",
+              completed_at: st.completed_at || now,
+            };
+          }
+          return st;
+        });
+
+        const canceled = this.store.updateWorkflowRun(run.id, {
+          status: "canceled",
+          step_states: nextStepStates,
+          completed_at: run.completed_at || now,
+        });
+        if (!canceled) continue;
+        canceledRunIds.push(canceled.id);
+
+        const { canceledIds } = cascadeCancelTasks(this.taskService, [...activeIds], {
+          fromNode: "owner",
+          reason: "定时异常已确认收口",
+          now,
+        });
+        canceledTaskIds.push(...canceledIds);
+
+        const seq = this.store.nextSeq();
+        this.store.emitChange({
+          type: "workflow.canceled",
+          seq,
+          runId: canceled.id,
+          contextId: canceled.context_id,
+          fromNode: canceled.from_node,
+        });
+      }
+      return {
+        canceledCount: canceledRunIds.length,
+        canceledRunIds,
+        canceledTaskIds,
+      };
     });
   }
 }

@@ -7,8 +7,8 @@ import { actorCanAccessFile, actorCanControlTaskAsSender } from "./access.mjs";
 import { randomId, serializeMessage, serializeTask, serializeTaskSummary } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
-import { assertAgentAcceptsDispatch, resolveEffectiveDispatchConfig } from "./capabilities.mjs";
 import { makeHttpError } from "./errors.mjs";
+import { assertTargetDispatchable } from "./run-runtime.mjs";
 import {
   COORDINATOR_ORIGIN,
   COORDINATOR_ROOT_SOURCE,
@@ -151,6 +151,8 @@ export class TaskService {
     this.store = store;
     this.defaultLeaseSec = defaultLeaseSec;
     this.workflowHook = workflowHook;
+    this._beforeCommitTransitionHook = null;
+    this._transitionListeners = new Set();
     this.coordinatorService = new CoordinatorService(store, this, { fileStore, broker });
   }
 
@@ -160,6 +162,60 @@ export class TaskService {
 
   setWorkflowHook(hook) {
     this.workflowHook = hook;
+  }
+
+  setBeforeCommitTransitionHook(fn) {
+    this._beforeCommitTransitionHook = typeof fn === "function" ? fn : null;
+  }
+
+  addTransitionListener(fn) {
+    if (typeof fn !== "function") return () => {};
+    this._transitionListeners.add(fn);
+    return () => this.removeTransitionListener(fn);
+  }
+
+  removeTransitionListener(fn) {
+    this._transitionListeners.delete(fn);
+  }
+
+  _emitTaskTransitionInTx(eventType, payload, { now = Date.now(), isBlocked = false } = {}) {
+    let beforeCommitFailed = false;
+    if (typeof this._beforeCommitTransitionHook === "function") {
+      try {
+        // 用嵌套 SAVEPOINT 隔离 Outbox 写入异常，确保任何编排层钩子故障绝不回滚已提交的外部任务结果
+        this.store.transaction(() => {
+          this._beforeCommitTransitionHook(eventType, payload, { now });
+        });
+      } catch {
+        beforeCommitFailed = true;
+        try {
+          if (isBlocked) {
+            this.coordinatorService?.handleTaskBlockedInTx?.(payload, { now });
+          } else if (eventType !== "task.retried") {
+            this.coordinatorService?.handleTaskTerminalInTx?.(payload, { now });
+          }
+        } catch {}
+      }
+    } else if (isBlocked) {
+      this.coordinatorService?.handleTaskBlockedInTx?.(payload, { now });
+    } else if (eventType !== "task.retried") {
+      this.coordinatorService?.handleTaskTerminalInTx?.(payload, { now });
+    }
+
+    this.store.afterCommit(() => {
+      if (!isBlocked && typeof this.workflowHook === "function") {
+        try {
+          this.workflowHook(eventType, payload);
+        } catch {}
+      }
+      if (this._transitionListeners.size > 0) {
+        for (const listener of [...this._transitionListeners]) {
+          try {
+            listener(eventType, payload, { now, beforeCommitFailed });
+          } catch {}
+        }
+      }
+    });
   }
 
   _resolveAttachments(rawAttachments, { actor = null, fromNode = "owner", trustedFileIds = null } = {}) {
@@ -607,42 +663,13 @@ export class TaskService {
 
       const created = [];
       for (const targetId of targets) {
-        const agent = this.store.getAgent(targetId);
-        if (!agent) {
-          throw makeHttpError(`目标 Agent 不存在: ${targetId}`, 404, "agent_not_found");
-        }
-        if (agent.kind === "controller") {
-          throw makeHttpError(`控制端不可接收任务: ${agent.name || targetId}`, 400, "controller_cannot_receive_tasks");
-        }
-        if (!agent.enabled) {
-          throw makeHttpError(`目标 Agent 已暂停: ${agent.name || targetId}`, 409, "agent_paused");
-        }
-        const cmdError = String(agent.metadata?.command_error || "").trim().slice(0, 240);
-        if (cmdError) {
-          const isOwner = actor ? actor.kind === "owner" : String(fromNode) === "owner";
-          const detail = isOwner ? cmdError : "本地启动命令配置异常，请联系机主在所属电脑运行 ah doctor 检查修复";
-          throw makeHttpError(
-            `目标 Agent 配置异常，无法执行任务（${agent.name || targetId}）：${detail}`,
-            400,
-            "agent_command_invalid"
-          );
-        }
-        if (agent.device_id) {
-          const dev = this.store.getDevice(agent.device_id);
-          if (dev && !dev.enabled) {
-            throw makeHttpError(`目标设备已暂停: ${dev.name || dev.id}`, 409, "device_paused");
-          }
-        }
-        const resolved = resolveEffectiveDispatchConfig(agent, {
+        const { agent, resolved } = assertTargetDispatchable(this.store, targetId, {
           model,
           thinkingLevel: normThinking,
-          overrideSource: "dispatch",
-        });
-        assertAgentAcceptsDispatch(agent, {
-          model: resolved.effective_model,
-          thinkingLevel: resolved.effective_thinking,
           workspace: normWorkspace,
-          modelSource: resolved.model_source,
+          overrideSource: "dispatch",
+          actor,
+          fromNode,
         });
 
         const taskId = randomId("tsk");
@@ -1170,7 +1197,7 @@ export class TaskService {
         ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
       });
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
-      this.coordinatorService?.handleTaskBlockedInTx?.(detail, { now });
+      this._emitTaskTransitionInTx("task.input_required", detail, { now, isBlocked: true });
       return detail;
     });
   }
@@ -1248,7 +1275,7 @@ export class TaskService {
         ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
       });
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
-      this.coordinatorService?.handleTaskBlockedInTx?.(detail, { now });
+      this._emitTaskTransitionInTx("task.auth_required", detail, { now, isBlocked: true });
       return detail;
     });
   }
@@ -1476,12 +1503,7 @@ export class TaskService {
       });
 
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
-      this.coordinatorService.handleTaskTerminalInTx(detail, { now });
-      this.store.afterCommit(() => {
-        try {
-          this.workflowHook?.("task.completed", detail);
-        } catch {}
-      });
+      this._emitTaskTransitionInTx("task.completed", detail, { now });
       return detail;
     });
     if (txResult?.__schemaFailure) {
@@ -1786,12 +1808,7 @@ export class TaskService {
         ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
       });
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
-      this.coordinatorService.handleTaskTerminalInTx(detail, { now });
-      this.store.afterCommit(() => {
-        try {
-          this.workflowHook?.("task.failed", detail);
-        } catch {}
-      });
+      this._emitTaskTransitionInTx("task.failed", detail, { now });
       return detail;
     });
   }
@@ -2049,12 +2066,7 @@ export class TaskService {
 
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
       if (normalized === "rejected") {
-        this.coordinatorService.handleTaskTerminalInTx(detail, { now });
-        this.store.afterCommit(() => {
-          try {
-            this.workflowHook?.("task.rejected", detail);
-          } catch {}
-        });
+        this._emitTaskTransitionInTx("task.rejected", detail, { now });
       }
       return detail;
     });
@@ -2099,12 +2111,7 @@ export class TaskService {
         messageId: msg.id,
       });
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
-      this.coordinatorService.handleTaskTerminalInTx(detail, { now });
-      this.store.afterCommit(() => {
-        try {
-          this.workflowHook?.("task.canceled", detail);
-        } catch {}
-      });
+      this._emitTaskTransitionInTx("task.canceled", detail, { now });
       return detail;
     });
   }
@@ -2304,11 +2311,7 @@ export class TaskService {
 
       if (dispatched.tasks[0]) {
         const retriedNewTask = dispatched.tasks[0];
-        this.store.afterCommit(() => {
-          try {
-            this.workflowHook?.("task.retried", { oldTask: task, newTask: retriedNewTask });
-          } catch {}
-        });
+        this._emitTaskTransitionInTx("task.retried", { oldTask: task, newTask: retriedNewTask }, { now });
       }
 
       return {

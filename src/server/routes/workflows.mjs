@@ -162,7 +162,12 @@ export async function handleWorkflowRoutes(ctx) {
     }
     if (!requireOwner(res, actor)) return true;
     if (action === "confirm") {
-      const resConfirm = workflowService.confirmStep(runId, { note: body.note || "" });
+      const resConfirm = workflowService.confirmStep(runId, {
+        note: body.note || "",
+        ...(body.step_index !== undefined || body.stepIndex !== undefined
+          ? { stepIndex: body.step_index ?? body.stepIndex }
+          : {}),
+      });
       return sendJson(res, 200, { ok: true, ...resConfirm });
     }
     if (action === "send-back") {
