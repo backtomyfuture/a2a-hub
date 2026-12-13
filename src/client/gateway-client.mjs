@@ -214,8 +214,12 @@ export class GatewayClient {
 
   // ---- Agent 接口 ----
 
-  listAgents() {
-    return this.get("/api/v1/agents");
+  listAgents({ enabled = false, online = false } = {}) {
+    const qs = new URLSearchParams();
+    if (enabled) qs.set("enabled", "1");
+    if (online) qs.set("online", "1");
+    const query = qs.toString();
+    return this.get(query ? `/api/v1/agents?${query}` : "/api/v1/agents");
   }
 
   registerAgent(payload, opts = {}) {

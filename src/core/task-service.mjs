@@ -27,6 +27,7 @@ import {
   normalizeReceiptTransfer,
   validateReceiptDataAgainstSchema,
 } from "./receipt-schema.mjs";
+import { classifyTaskCategory } from "./telemetry.mjs";
 import {
   collectTaskDeliverables,
   evaluateReceiptQuality,
@@ -705,6 +706,12 @@ export class TaskService {
             totalSubtasks: 0,
             maxSubtasks: coordConfig.max_subtasks,
             allowedAgents: coordConfig.allowed_agents,
+            taskCategory: classifyTaskCategory({
+              title: taskTitle,
+              input_text: finalInputText,
+              params: finalParams,
+              workspace: normWorkspace,
+            }),
             now,
           });
         } else if (subtaskCtx) {
