@@ -15,9 +15,9 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `aider` | Aider | `aider` | `--yes --no-auto-commits --message` |
 | `goose` | Goose | `goose` | `run --text` |
 | `amp` | Amp CLI | `amp` | `--dangerously-allow-all --stream-json -x`，支持 `threads continue` 续接 |
-| `droid` | Factory Droid | `droid` | `exec --output-format json --auto high`，支持 `-s {session}` 续接 |
-| `agy` | Antigravity CLI | `agy` | `--output-format json --dangerously-skip-permissions -p`，支持 `--conversation` |
-| `grok` | Grok CLI | `grok` | `--output-format json --always-approve -p`，支持 `-r {session}` 续接 |
+| `droid` | Factory Droid | `droid` | `exec --output-format stream-json --auto high`，支持 `-s {session}` 续接 |
+| `agy` | Antigravity CLI | `agy` | `--output-format stream-json --dangerously-skip-permissions -p`，支持 `--conversation` |
+| `grok` | Grok CLI | `grok` | `--output-format stream-json --always-approve -p`，支持 `-r {session}` 续接 |
 | `cursor` | Cursor Agent | `cursor-agent` | `-p --output-format json --force`，支持 `--resume` 续接 |
 | `codebuddy` | CodeBuddy Code | `codebuddy` / `cbc` | `-p --output-format json -y`，兼容数组事件流与 `-r` 续接 |
 | `copilot` | GitHub Copilot CLI | `copilot` | `-p {prompt} --allow-all --silent` |
@@ -29,7 +29,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `auggie` | Augment Auggie | `auggie` | `--print`，支持 `--resume` |
 | `vibe` | Mistral Vibe | `vibe` | `-p {prompt} --auto-approve --output json`，支持 `--resume` |
 | `crush` | Charm Crush | `crush` | `crush run {prompt}` |
-| `pi` | Pi Coding Agent | `pi` | `-p --mode json` |
+| `pi` | Pi Coding Agent | `pi` | `-p --mode json`，支持 `--session-id {session}` 续接 |
 | `devin` | Devin CLI | `devin` | `--permission-mode dangerous --respect-workspace-trust false -p` |
 | `openhands` | OpenHands CLI | `openhands` | `--headless --json -t` |
 | `iflow` | iFlow CLI | `iflow` | `-p {prompt} --yolo` |

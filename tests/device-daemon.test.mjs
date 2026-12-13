@@ -217,9 +217,9 @@ test("CLI Auto-Discovery: >=26 种 CLI 唯一性、坏软链跳过、多别名�
     // shellQuote 在 win32 用双引号、在 POSIX 用单引号，断言跟随生产实现。
     const quotedHello = `-p ${shellQuote("hello")}`;
     const agyCmd = renderWorkerCommand({ worker: agyWorker, prompt: "hello" });
-    assert.ok(agyCmd.includes("--output-format json"));
+    assert.ok(agyCmd.includes("--output-format stream-json"));
     assert.ok(agyCmd.endsWith(quotedHello), `agy 命令应以 ${quotedHello} 结尾，实际: ${agyCmd}`);
-    assert.ok(agyCmd.indexOf("--output-format json") < agyCmd.indexOf(quotedHello));
+    assert.ok(agyCmd.indexOf("--output-format stream-json") < agyCmd.indexOf(quotedHello));
 
     const agyResumeCmd = renderWorkerCommand({ worker: agyWorker, prompt: "hello", sessionId: "conv_1" });
     assert.ok(agyResumeCmd.includes(`--conversation ${shellQuote("conv_1")}`));

@@ -36,7 +36,7 @@ import {
   isNonEmptyCapabilityCard,
 } from "../core/capability-card.mjs";
 import { readT3CapabilityCard } from "../core/cli-catalog.mjs";
-import { extractStructuredReceiptFromText, validateReceiptDataAgainstSchema } from "../core/receipt-schema.mjs";
+import { extractStructuredReceiptFromText, normalizeReceiptSchema, validateReceiptDataAgainstSchema } from "../core/receipt-schema.mjs";
 import {
   buildNeedsInputPrompt,
   buildWorkerThinkingCommand,
@@ -86,6 +86,149 @@ const DEFAULT_RISK_PATTERNS = [
 const DEFAULT_MODEL_PROBE_INTERVAL_MS = 6 * 3600 * 1000;
 const DEFAULT_CONFIG_WATCH_INTERVAL_MS = 5000;
 const PROBE_DEGRADE_FAILURE_THRESHOLD = 3;
+const DEFAULT_PROBE_BACKOFF_SCHEDULE_MS = [
+  10 * 60_000,
+  30 * 60_000,
+  2 * 3600_000,
+  6 * 3600_000,
+  24 * 3600_000,
+];
+const DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS = 60_000;
+const RECOVERY_RING_MAX_BYTES = 64 * 1024;
+const GIT_STATUS_TIMEOUT_MS = 2000;
+const GIT_STATUS_MAX_LINES = 50;
+
+function createBoundedTextRing(maxBytes = RECOVERY_RING_MAX_BYTES) {
+  const chunks = [];
+  let totalBytes = 0;
+  return {
+    push(line) {
+      if (line === undefined || line === null) return;
+      const s = String(line);
+      if (!s) return;
+      const chunk = s.endsWith("\n") ? s : `${s}\n`;
+      const b = Buffer.byteLength(chunk, "utf8");
+      if (b >= maxBytes) {
+        chunks.length = 0;
+        const buf = Buffer.from(chunk, "utf8");
+        const sliced = buf.subarray(buf.byteLength - maxBytes).toString("utf8");
+        chunks.push(sliced);
+        totalBytes = Buffer.byteLength(sliced, "utf8");
+        return;
+      }
+      chunks.push(chunk);
+      totalBytes += b;
+      while (totalBytes > maxBytes && chunks.length > 1) {
+        const dropped = chunks.shift();
+        totalBytes -= Buffer.byteLength(dropped, "utf8");
+      }
+    },
+    clear() {
+      chunks.length = 0;
+      totalBytes = 0;
+    },
+    byteLength() {
+      return totalBytes;
+    },
+    text() {
+      return chunks.join("");
+    },
+  };
+}
+
+function findNearestGitDir(startDir, fsImpl = fs) {
+  let cur = String(startDir || "").trim();
+  if (!cur) return "";
+  try {
+    cur = path.resolve(cur);
+  } catch {
+    return "";
+  }
+  for (let i = 0; i < 64; i++) {
+    try {
+      if (fsImpl.existsSync(path.join(cur, ".git"))) return cur;
+    } catch {
+      return "";
+    }
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) break;
+    cur = parent;
+  }
+  return "";
+}
+
+const ALLOWED_HUB_DELIVERABLE_TYPES = new Set(["pr", "doc", "link", "commit", "artifact"]);
+const SAFE_HUB_DELIVERABLE_URL_RE = /^https?:\/\/[^\s<>"'`]+$/i;
+
+// 仅向 Hub 透传合法 http(s):// 外部链接交付物，防止不可信 CLI 文本借自动提取宣称任意 hub://files/<id>
+function filterSafeHubDeliverables(rawDeliverables) {
+  if (!Array.isArray(rawDeliverables)) return [];
+  return rawDeliverables
+    .filter((d) => d?.url && SAFE_HUB_DELIVERABLE_URL_RE.test(d.url))
+    .map((d) => ({
+      type: ALLOWED_HUB_DELIVERABLE_TYPES.has(d.kind) ? d.kind : "link",
+      title: d.title,
+      url: d.url,
+    }));
+}
+
+// 按 UTF-8 字节上限截取尾部摘要，并跳过被腰斩的 UTF-8 续字节（0x80..0xBF），避免出现 U+FFFD 乱码
+function sliceTailUtf8(text, maxBytes) {
+  const s = String(text || "");
+  if (!s || maxBytes <= 0) return "";
+  const buf = Buffer.from(s, "utf8");
+  if (buf.byteLength <= maxBytes) return s;
+  let start = buf.byteLength - maxBytes;
+  while (start < buf.byteLength && (buf[start] & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return buf.subarray(start).toString("utf8");
+}
+
+function parseGitShortLines(stdout) {
+  return String(stdout || "")
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter(Boolean);
+}
+
+async function collectReadonlyGitStatus(cwd, { execFileFn = execFile, fsImpl = fs, env = process.env } = {}) {
+  if (!cwd || !findNearestGitDir(cwd, fsImpl)) {
+    return { changes: [], status: "not_git" };
+  }
+  return await new Promise((resolve) => {
+    try {
+      execFileFn(
+        "git",
+        ["-c", "core.fsmonitor=false", "status", "--short"],
+        {
+          cwd,
+          env: { ...process.env, ...(env && typeof env === "object" ? env : {}), GIT_OPTIONAL_LOCKS: "0" },
+          timeout: GIT_STATUS_TIMEOUT_MS,
+          maxBuffer: 64 * 1024,
+          windowsHide: true,
+        },
+        (err, stdout) => {
+          const allLines = parseGitShortLines(stdout);
+          const capped = allLines.slice(0, GIT_STATUS_MAX_LINES);
+          if (err) {
+            if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+              return resolve({ changes: capped, status: "truncated" });
+            }
+            if (err.killed || err.signal === "SIGTERM" || err.code === "ETIMEDOUT") {
+              return resolve({ changes: capped, status: "timeout" });
+            }
+            return resolve({ changes: capped, status: "error" });
+          }
+          const status = allLines.length > GIT_STATUS_MAX_LINES ? "truncated" : "ok";
+          resolve({ changes: capped, status });
+        }
+      );
+    } catch {
+      resolve({ changes: [], status: "error" });
+    }
+  });
+}
 const T3_THREAD_NOT_FOUND_RE = /\bthread\b[^\n]*not\s+found/i;
 // 仅匹配明确的 CLI 会话缺失报错，避免命中业务代码或回答正文中的普通 "invalid session" / "session expired"
 const STALE_SESSION_RE = /(?:no conversation found(?:\s+with\s+session\s+id)?|session(?:\s+id)?\s+['"`]?[A-Za-z0-9._:-]+['"`]?\s+(?:not\s+found|does\s+not\s+exist)|conversation\s+['"`]?[A-Za-z0-9._:-]+['"`]?\s+not\s+found|failed\s+to\s+(?:resume|load)\s+session|unknown\s+session\s+id)/i;
@@ -282,9 +425,12 @@ export class DeviceDaemon {
     modelProbeIntervalMs = DEFAULT_MODEL_PROBE_INTERVAL_MS,
     configWatchIntervalMs = DEFAULT_CONFIG_WATCH_INTERVAL_MS,
     probeDegradeThreshold = PROBE_DEGRADE_FAILURE_THRESHOLD,
+    probeBackoffScheduleMs = DEFAULT_PROBE_BACKOFF_SCHEDULE_MS,
+    reconnectSyncMinIntervalMs = DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS,
     probeModelsFn = probeCliModelCatalog,
     inspectT3ThreadFn = undefined,
     ensureT3ProjectFn = undefined,
+    collectGitChangesFn = undefined,
     homeDir = os.homedir(),
     env = process.env,
     platform = process.platform,
@@ -325,7 +471,17 @@ export class DeviceDaemon {
     const rawWatchMs = Number(configWatchIntervalMs);
     this.configWatchIntervalMs = Number.isFinite(rawWatchMs) && rawWatchMs > 0 ? rawWatchMs : 0;
     this.probeDegradeThreshold = Math.max(Math.trunc(Number(probeDegradeThreshold) || PROBE_DEGRADE_FAILURE_THRESHOLD), 1);
+    this.probeBackoffScheduleMs =
+      Array.isArray(probeBackoffScheduleMs) && probeBackoffScheduleMs.length > 0
+        ? probeBackoffScheduleMs.map((ms) => Math.max(0, Number(ms) || 0))
+        : [...DEFAULT_PROBE_BACKOFF_SCHEDULE_MS];
+    const rawReconnectMinMs = Number(reconnectSyncMinIntervalMs);
+    this.reconnectSyncMinIntervalMs =
+      reconnectSyncMinIntervalMs !== undefined && Number.isFinite(rawReconnectMinMs) && rawReconnectMinMs >= 0
+        ? rawReconnectMinMs
+        : DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS;
     this.probeModelsFn = typeof probeModelsFn === "function" ? probeModelsFn : probeCliModelCatalog;
+    this.collectGitChangesFn = typeof collectGitChangesFn === "function" ? collectGitChangesFn : null;
     this.inspectT3ThreadFn =
       inspectT3ThreadFn !== undefined
         ? inspectT3ThreadFn
@@ -367,7 +523,9 @@ export class DeviceDaemon {
     this._probedCapabilities = new Map();
     this._capabilityCards = new Map();
     this._probeFailCounts = new Map();
+    this._probeNextAllowedAt = new Map();
     this._probeDegradedKeys = new Set();
+    this._lastSyncSuccessAt = 0;
     this._activeTasks = new Map(); // taskId -> Promise
     this._taskControlHooks = new Map(); // taskId -> { deliverSteers, abortRemote, getSeenSteerIds }
     this._activeContextKeys = new Set(); // `${context_id}::${to_agent_id}`
@@ -420,7 +578,7 @@ export class DeviceDaemon {
       return pruneLocalArtifacts(this.configDir, {
         activeTaskIds: activeIds,
         activeContextIds,
-        ...(canPruneDirs ? {} : { runsMaxAgeDays: 0, sessionsMaxAgeDays: 0 }),
+        ...(canPruneDirs ? {} : { runsMaxAgeDays: 0, sessionsMaxAgeDays: 0, activeTasksMaxAgeDays: 0 }),
         nowMs,
       });
     } catch {
@@ -468,13 +626,20 @@ export class DeviceDaemon {
     const nextCliMap = new Map();
     const nextWsMap = new Map();
     const fsImpl = this.fsImpl || fs;
+    const statCache = new Map();
+    const getStatSig = (p) => {
+      if (statCache.has(p)) return statCache.get(p);
+      const sig = this._statSig(p);
+      statCache.set(p, sig);
+      return sig;
+    };
     for (const w of this.workers) {
       if (!w || !w.key) continue;
       const wPaths = getCliConfigPathsForWorker(w, this.homeDir, this.env);
       const wSigs = [];
       for (const p of [...new Set(wPaths)].sort()) {
         paths.add(p);
-        wSigs.push(this._statSig(p));
+        wSigs.push(getStatSig(p));
       }
       nextCliMap.set(w.key, wSigs.join("|"));
 
@@ -486,7 +651,7 @@ export class DeviceDaemon {
         fsImpl,
         ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
       });
-      nextWsMap.set(w.key, wsRoot ? this._statSig(wsRoot) : "none");
+      nextWsMap.set(w.key, wsRoot ? getStatSig(wsRoot) : "none");
     }
 
     const changedCliKeys = [];
@@ -511,7 +676,7 @@ export class DeviceDaemon {
     this._lastChangedCliWorkerKeys = [...new Set(changedCliKeys)];
     this._lastChangedWorkspaceOnly = this._lastChangedCliWorkerKeys.length === 0 && wsChanged;
 
-    const allParts = [...paths].sort().map((p) => this._statSig(p));
+    const allParts = [...paths].sort().map((p) => getStatSig(p));
     for (const [k, sig] of [...nextWsMap.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
       allParts.push(`ws:${k}=${sig}`);
     }
@@ -725,7 +890,15 @@ export class DeviceDaemon {
       { signal: this._pollAbort.signal }
     );
     this._lastSyncedPayloadJson = nextJson;
+    this._lastSyncSuccessAt = Date.now();
     return res;
+  }
+
+  _shouldSyncOnReconnect(pollErrCount = 0) {
+    if (this._pendingConfigSync) return true;
+    if (pollErrCount >= 2) return true;
+    if (Date.now() - this._lastSyncSuccessAt >= this.reconnectSyncMinIntervalMs) return true;
+    return false;
   }
 
   async _flushLocalConfigChanges({ awaitSync = true } = {}) {
@@ -795,10 +968,15 @@ export class DeviceDaemon {
     for (const k of this._probeFailCounts.keys()) {
       if (!activeKeys.has(k)) this._probeFailCounts.delete(k);
     }
+    for (const k of this._probeNextAllowedAt.keys()) {
+      if (!activeKeys.has(k)) this._probeNextAllowedAt.delete(k);
+    }
     for (const k of this._probeDegradedKeys) {
       if (!activeKeys.has(k)) this._probeDegradedKeys.delete(k);
     }
 
+    const bypassBackoff = Boolean(forceSync || reason === "remote");
+    const isPeriodicProbe = reason === "periodic";
     const filterSet = Array.isArray(workerKeys) && workerKeys.length > 0 ? new Set(workerKeys) : null;
     const targets = this.workers.filter(
       (w) =>
@@ -816,6 +994,7 @@ export class DeviceDaemon {
             if (isNonEmptyCapabilityCard(card)) {
               this._capabilityCards.set(w.key, card);
               this._probeFailCounts.delete(w.key);
+              this._probeNextAllowedAt.delete(w.key);
               this._probeDegradedKeys.delete(w.key);
             }
           } catch {
@@ -824,6 +1003,10 @@ export class DeviceDaemon {
           return;
         }
         if (!spec.modelsCommand?.length) return;
+        const nextAllowedAt = this._probeNextAllowedAt.get(w.key) || 0;
+        if (isPeriodicProbe && !bypassBackoff && Date.now() < nextAllowedAt) {
+          return;
+        }
         const cmdBin = extractBinFromCommand(w.command);
         const binPath =
           (cmdBin && fs.existsSync(cmdBin) ? cmdBin : "") ||
@@ -847,15 +1030,22 @@ export class DeviceDaemon {
           if (isNonEmptyCapabilityCard(card)) this._capabilityCards.set(w.key, card);
           this._probedCapabilities.set(w.key, normalized);
           this._probeFailCounts.delete(w.key);
+          this._probeNextAllowedAt.delete(w.key);
           this._probeDegradedKeys.delete(w.key);
           return;
         }
-        // 探测失败不删上一张卡，也不把空目录同步上去。
+        // 探测失败不删上一张卡，也不把空目录同步上去；周期探测按指数退避收敛刷屏。
         const fails = (this._probeFailCounts.get(w.key) || 0) + 1;
         this._probeFailCounts.set(w.key, fails);
-        if (fails >= this.probeDegradeThreshold) {
+        const schedule = this.probeBackoffScheduleMs;
+        const delayMs = schedule[Math.min(fails - 1, schedule.length - 1)] || 0;
+        if (delayMs > 0) {
+          this._probeNextAllowedAt.set(w.key, Date.now() + delayMs);
+        }
+        if (fails >= this.probeDegradeThreshold && !this._probeDegradedKeys.has(w.key)) {
+          this._probeDegradedKeys.add(w.key);
           this.logger.warn?.(
-            `[device-daemon] Worker「${w.key}」连续 ${fails} 次探测模型目录失败，保留上一张成功的能力卡`
+            `[device-daemon] Worker「${w.key}」连续 ${fails} 次探测模型目录失败，保留上一张成功的能力卡（周期探测已进入指数退避）`
           );
         }
       })
@@ -1139,13 +1329,30 @@ export class DeviceDaemon {
 
     const liveProgress = { stage: "running", detail: "", updated_at: Date.now() };
     let streamedSessionId = "";
+    const streamedOutputRing = createBoundedTextRing(RECOVERY_RING_MAX_BYTES);
+    const recentStages = [];
+    let sawToolExecution = false;
     const updateLiveProgress = (prog) => {
       if (!prog || typeof prog !== "object") return;
-      if (prog.stage) liveProgress.stage = String(prog.stage);
-      if (prog.detail !== undefined) liveProgress.detail = String(prog.detail);
-      liveProgress.updated_at = Date.now();
+      const now = Date.now();
+      const stage = prog.stage ? String(prog.stage) : liveProgress.stage;
+      const detail = prog.detail !== undefined ? String(prog.detail) : liveProgress.detail;
+      if (stage === "tool_use" || stage === "tool_result") {
+        sawToolExecution = true;
+      }
+      if (prog.stage) liveProgress.stage = stage;
+      if (prog.detail !== undefined) liveProgress.detail = detail;
+      liveProgress.updated_at = now;
+      const prev = recentStages[recentStages.length - 1];
+      if (prev && prev.stage === stage && prev.detail === detail) {
+        prev.at = now;
+      } else {
+        recentStages.push({ at: now, stage, detail });
+        if (recentStages.length > 10) recentStages.shift();
+      }
     };
     const handleStdoutLine = (line) => {
+      streamedOutputRing.push(line);
       const hint = extractStreamProgressHint(line);
       if (!hint) return;
       if (hint.sessionId) streamedSessionId = hint.sessionId;
@@ -1245,6 +1452,7 @@ export class DeviceDaemon {
       if (runDir) markHubReceipt({ configDir: this.configDir, taskId: task.id, runDir });
     };
     const runWorkerProcess = async (execCmd, useArgPrompt, stdinBody, curRunDir, resumeSessionId = "", runSignal = hb.signal) => {
+      streamedOutputRing.clear();
       const taskEnv = {
         AH_AGENT_ID: task.to_agent_id,
         AH_DEVICE_ID: this.deviceId,
@@ -1382,6 +1590,39 @@ export class DeviceDaemon {
         }
         t3ProjectEnsured = true;
       }
+      const rawReceiptSchema =
+        task.params?.receipt_schema && typeof task.params.receipt_schema === "object" && !Array.isArray(task.params.receipt_schema)
+          ? task.params.receipt_schema
+          : null;
+      let normalizedReceiptSchema = null;
+      let schemaFilePath = "";
+      let schemaJsonStr = "";
+      if (rawReceiptSchema) {
+        try {
+          normalizedReceiptSchema = normalizeReceiptSchema(rawReceiptSchema);
+        } catch (err) {
+          // 非法 receipt_schema 不向 CLI 原生注入，交由 Hub 终审统一校验报错
+          normalizedReceiptSchema = null;
+          this.logger.warn?.(
+            `[device-daemon] 任务 ${task.id} 的 receipt_schema 校验失败，已跳过 CLI 原生 schema 注入: ${err?.message || String(err)}`
+          );
+        }
+        if (normalizedReceiptSchema && runDir) {
+          schemaFilePath = path.join(runDir, "receipt-schema.json");
+          schemaJsonStr = JSON.stringify(normalizedReceiptSchema);
+          try {
+            fs.writeFileSync(schemaFilePath, JSON.stringify(normalizedReceiptSchema, null, 2), { mode: 0o600 });
+            try { fs.chmodSync(schemaFilePath, 0o600); } catch {}
+          } catch {
+            schemaFilePath = "";
+          }
+        }
+      }
+      const logSchemaSkip = (reason, detail = {}) => {
+        this.logger.warn?.(
+          `[device-daemon] 任务 ${task.id}（Worker ${worker.key}）跳过 CLI 原生 schema 注入 (${reason}${detail.byteLen ? `, ${detail.byteLen}B` : ""})，将依赖 Hub 终审校验`
+        );
+      };
       const planned = buildWorkerThinkingCommand({
         worker: workerForRender,
         model: requestedModel,
@@ -1399,6 +1640,10 @@ export class DeviceDaemon {
         homeDir: this.homeDir,
         env: this.env,
         workspaceDir: effectiveWorkspaceDir,
+        schemaFile: schemaFilePath,
+        schemaJson: schemaJsonStr,
+        receiptSchema: normalizedReceiptSchema,
+        onSchemaSkip: logSchemaSkip,
       });
       let effectivePrevSessionId = canResume ? prevSess.session_id : "";
       attemptAbort = new AbortController();
@@ -1453,6 +1698,10 @@ export class DeviceDaemon {
             homeDir: this.homeDir,
             env: this.env,
             workspaceDir: effectiveWorkspaceDir,
+            schemaFile: schemaFilePath,
+            schemaJson: schemaJsonStr,
+            receiptSchema: normalizedReceiptSchema,
+            onSchemaSkip: logSchemaSkip,
           });
           steeredVia = "restart";
           attemptAbort = new AbortController();
@@ -1531,6 +1780,10 @@ export class DeviceDaemon {
               homeDir: this.homeDir,
               env: this.env,
               workspaceDir: effectiveWorkspaceDir,
+              schemaFile: schemaFilePath,
+              schemaJson: schemaJsonStr,
+              receiptSchema: normalizedReceiptSchema,
+              onSchemaSkip: logSchemaSkip,
             });
             attemptAbort = new AbortController();
             res = await runWorkerProcess(
@@ -1613,7 +1866,8 @@ export class DeviceDaemon {
       }
       if (res.code === 0 && !finalParsed.isError && !finalIsNeedsInput) {
         let threadInfo = null;
-        if (isT3 && finalActiveSessionId && typeof this.inspectT3ThreadFn === "function") {
+        const hasCompleteT3Meta = Boolean(finalParsed.threadLink && finalParsed.actualModel && finalParsed.status);
+        if (isT3 && finalActiveSessionId && !hasCompleteT3Meta && typeof this.inspectT3ThreadFn === "function") {
           try {
             threadInfo = await this.inspectT3ThreadFn(worker, finalActiveSessionId, { signal: hb.signal });
           } catch {
@@ -1627,6 +1881,8 @@ export class DeviceDaemon {
 
         let text = finalParsed.text || "(执行完成，无输出文本)";
         const initialTextForDeliverables = text;
+        const t3ThreadLink = isT3 ? (finalParsed.threadLink || threadInfo?.link || "") : "";
+        const t3ThreadStatus = isT3 ? (threadInfo?.status || finalParsed.status || "") : "";
         const buildWorkerMeta = () => ({
           worker_key: worker.key,
           session_id: finalActiveSessionId,
@@ -1637,8 +1893,8 @@ export class DeviceDaemon {
           ...(requestedWorkspace ? { workspace: requestedWorkspace } : {}),
           ...(steeredVia ? { steered_via: steeredVia } : {}),
           ...worktreeReceiptFields(),
-          ...(threadInfo?.link ? { thread_link: threadInfo.link } : {}),
-          ...(threadInfo?.status ? { thread_status: threadInfo.status } : {}),
+          ...(t3ThreadLink ? { thread_link: t3ThreadLink } : {}),
+          ...(t3ThreadStatus ? { thread_status: t3ThreadStatus } : {}),
         });
         latestTextForCatch = text;
         latestWorkerMetaForCatch = buildWorkerMeta();
@@ -1705,6 +1961,10 @@ export class DeviceDaemon {
               homeDir: this.homeDir,
               env: this.env,
               workspaceDir: effectiveWorkspaceDir,
+              schemaFile: schemaFilePath,
+              schemaJson: schemaJsonStr,
+              receiptSchema: normalizedReceiptSchema,
+              onSchemaSkip: logSchemaSkip,
             });
             attemptAbort = new AbortController();
             const repairRes = await runWorkerProcess(
@@ -1776,17 +2036,7 @@ export class DeviceDaemon {
 
         const deliverableSourceText =
           text === initialTextForDeliverables ? text : `${initialTextForDeliverables}\n${text}`;
-        const extractedDeliverables = extractDeliverables(deliverableSourceText);
-        // 仅向 Hub 透传合法 http(s):// 外部链接交付物，防止不可信 CLI 文本借自动提取宣称任意 hub://files/<id>
-        const ALLOWED_HUB_DELIVERABLE_TYPES = new Set(["pr", "doc", "link", "commit", "artifact"]);
-        const SAFE_HUB_DELIVERABLE_URL_RE = /^https?:\/\/[^\s<>"'`]+$/i;
-        const deliverables = extractedDeliverables
-          .filter((d) => d?.url && SAFE_HUB_DELIVERABLE_URL_RE.test(d.url))
-          .map((d) => ({
-            type: ALLOWED_HUB_DELIVERABLE_TYPES.has(d.kind) ? d.kind : "link",
-            title: d.title,
-            url: d.url,
-          }));
+        const deliverables = filterSafeHubDeliverables(extractDeliverables(deliverableSourceText));
 
         submittingReceipt = true;
         targetReceiptState = "completed";
@@ -1839,10 +2089,19 @@ export class DeviceDaemon {
         // 仅在 ask() 真正落库后保留 worktree，避免瞬断未送达时泄漏 worktree
         keepWorktreeForInput = true;
       } else {
+        const ringText = streamedOutputRing.text();
+        if (!String(res.stdout || "").trim() && ringText) {
+          res = { ...res, stdout: ringText };
+          saveTaskRunLogs(runDir, res);
+          finalParsed = parseCliOutput(res.stdout, res.stderr, { outputMode });
+          const recoveredSessionId = finalParsed.sessionId || streamedSessionId || "";
+          if (recoveredSessionId) finalActiveSessionId = recoveredSessionId;
+        }
         let threadInfo = null;
-        if (isT3 && activeSessionId && typeof this.inspectT3ThreadFn === "function") {
+        const hasCompleteT3FailMeta = Boolean(finalParsed.threadLink && finalParsed.actualModel && finalParsed.status);
+        if (isT3 && finalActiveSessionId && !hasCompleteT3FailMeta && typeof this.inspectT3ThreadFn === "function") {
           try {
-            threadInfo = await this.inspectT3ThreadFn(worker, activeSessionId, { signal: hb.signal });
+            threadInfo = await this.inspectT3ThreadFn(worker, finalActiveSessionId, { signal: hb.signal });
           } catch {
             threadInfo = null;
           }
@@ -1853,8 +2112,70 @@ export class DeviceDaemon {
           rememberReceipt();
           return;
         }
+
+        let gitStatusResult = { changes: [], status: "not_git" };
+        try {
+          if (this.collectGitChangesFn) {
+            const rawGit = await this.collectGitChangesFn(execCwd);
+            if (Array.isArray(rawGit)) {
+              gitStatusResult = {
+                changes: rawGit.slice(0, GIT_STATUS_MAX_LINES),
+                status: rawGit.length > GIT_STATUS_MAX_LINES ? "truncated" : "ok",
+              };
+            } else if (rawGit && typeof rawGit === "object") {
+              const ch = Array.isArray(rawGit.changes) ? rawGit.changes.slice(0, GIT_STATUS_MAX_LINES) : [];
+              gitStatusResult = {
+                changes: ch,
+                status: String(rawGit.status || "ok"),
+              };
+            }
+          } else {
+            gitStatusResult = await collectReadonlyGitStatus(execCwd, { fsImpl: this.fsImpl, env: this.env });
+          }
+        } catch {
+          gitStatusResult = { changes: [], status: "error" };
+        }
+        const gitShortChanges = gitStatusResult.changes;
+        // 结构化流/JSON 若仅产生控制/错误事件而无助手正文，绝不回退原始 JSONL（避免回传用户提示词与工具输出噪声）
+        const partialText = String(
+          finalParsed.hasExtractedText
+            ? (finalParsed.isError ? "" : finalParsed.text)
+            : (!finalParsed.structured ? (finalParsed.text || ringText || res.stdout || "") : "")
+        ).trim();
+        const partialOutputBytes = Buffer.byteLength(partialText, "utf8");
+        const partialDeliverables = filterSafeHubDeliverables(extractDeliverables(partialText));
+        const fullCheckpoint = {
+          version: 1,
+          task_id: task.id,
+          worker_key: worker.key,
+          reason: res.timedOut ? "timeout" : (res.signal ? `signal_${res.signal}` : `exit_${res.code}`),
+          captured_at: Date.now(),
+          session_id: finalActiveSessionId || "",
+          session_resumable: Boolean(finalActiveSessionId && effectiveResumeCmd && requestedIsolation !== "worktree"),
+          last_stage: liveProgress.stage || "",
+          last_detail: liveProgress.detail || "",
+          recent_stages: recentStages.slice(-10),
+          partial_output_bytes: partialOutputBytes,
+          partial_output_excerpt: sliceTailUtf8(partialText, 4000),
+          deliverables_so_far: partialDeliverables,
+          workspace_changes: gitShortChanges.slice(0, GIT_STATUS_MAX_LINES),
+          workspace_changes_status: gitStatusResult.status,
+          side_effects_unconfirmed: true,
+        };
+        if (runDir) {
+          try {
+            const cpPath = path.join(runDir, "checkpoint.json");
+            fs.writeFileSync(cpPath, JSON.stringify(fullCheckpoint, null, 2), { mode: 0o600 });
+            try { fs.chmodSync(cpPath, 0o600); } catch {}
+          } catch {}
+        }
+        const compactCheckpoint = {
+          ...fullCheckpoint,
+          partial_output_excerpt: sliceTailUtf8(partialText, 2000),
+        };
+
         await releaseWorktreeOnce();
-        let errMsg = formatCliFailure(parsed, res.stderr, res.code, {
+        let errMsg = formatCliFailure(finalParsed, res.stderr, res.code, {
           signal: res.signal,
           timedOut: Boolean(res.timedOut),
         });
@@ -1868,13 +2189,29 @@ export class DeviceDaemon {
               : `${errMsg.slice(0, Math.max(0, budget))}…\n${stopHint}`;
           }
         }
-        const retryable = isTransientCliFailure({
-          parsed,
-          stderr: res.stderr,
-          code: res.code,
-          signal: res.signal,
-          timedOut: Boolean(res.timedOut),
-        });
+        // 已执行工具调用、存在工作区变更（含截断/超时无法确认清洁）或已产出部分助手正文时，
+        // 严禁按瞬态网络错误自动重跑，避免重复触发外部副作用。
+        const hadToolExecution =
+          sawToolExecution ||
+          recentStages.some((s) => s?.stage === "tool_use" || s?.stage === "tool_result");
+        const hasWorkspaceMutationOrUnknown =
+          gitShortChanges.length > 0 ||
+          gitStatusResult.status === "truncated" ||
+          gitStatusResult.status === "timeout" ||
+          gitStatusResult.status === "error";
+        const hasPotentialSideEffects =
+          hadToolExecution || hasWorkspaceMutationOrUnknown || partialOutputBytes > 0;
+        const retryable = hasPotentialSideEffects
+          ? false
+          : isTransientCliFailure({
+              parsed: finalParsed,
+              stderr: res.stderr,
+              code: res.code,
+              signal: res.signal,
+              timedOut: Boolean(res.timedOut),
+            });
+        const failT3Link = isT3 ? (finalParsed.threadLink || threadInfo?.link || "") : "";
+        const failT3Status = isT3 ? (threadInfo?.status || finalParsed.status || "") : "";
         submittingReceipt = true;
         targetReceiptState = "failed";
         await this.client.fail(task.id, {
@@ -1885,9 +2222,10 @@ export class DeviceDaemon {
             signal: res.signal,
             ...(requestedWorkspace ? { workspace: requestedWorkspace } : {}),
             ...worktreeReceiptFields(),
-            ...(activeSessionId ? { session_id: activeSessionId } : {}),
-            ...(threadInfo?.link ? { thread_link: threadInfo.link } : {}),
-            ...(threadInfo?.status ? { thread_status: threadInfo.status } : {}),
+            ...(finalActiveSessionId ? { session_id: finalActiveSessionId } : {}),
+            ...(failT3Link ? { thread_link: failT3Link } : {}),
+            ...(failT3Status ? { thread_status: failT3Status } : {}),
+            recovery_checkpoint: compactCheckpoint,
           },
           signal: this._taskAbort?.signal || null,
           ...claimTokenOpt,
@@ -2273,7 +2611,9 @@ export class DeviceDaemon {
         // 并发槽位已满时不重复领单，切换至 control_only 长轮询，兼顾毫秒级取消/纠偏触达与 slot 释放即时回切 full
         if (this._activeTasks.size >= this.maxConcurrent) {
           if (hadPollDisconnect) {
-            await this.syncNow();
+            if (this._shouldSyncOnReconnect(pollErrCount)) {
+              await this.syncNow();
+            }
             hadPollDisconnect = false;
           }
           await this._flushLocalConfigChanges({ awaitSync: false });
@@ -2334,7 +2674,9 @@ export class DeviceDaemon {
         }
         idleControlStreak = 0;
         if (hadPollDisconnect) {
-          await this.syncNow();
+          if (this._shouldSyncOnReconnect(pollErrCount)) {
+            await this.syncNow();
+          }
           hadPollDisconnect = false;
         }
         const started = await this.runOnce();

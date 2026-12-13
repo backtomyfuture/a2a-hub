@@ -357,15 +357,27 @@ export async function prepareTaskRunDir(
             continue;
           }
 
-          const buf = await client.downloadFile(fileId, { signal });
-          usedNames.add(fname);
-          fs.writeFileSync(dest, buf, { mode: 0o600 });
+          let fileSize = 0;
+          if (typeof client?.downloadFileToPath === "function") {
+            const dlRes = await client.downloadFileToPath(fileId, dest, { signal });
+            usedNames.add(fname);
+            if (dlRes && Number.isFinite(Number(dlRes.size))) {
+              fileSize = Number(dlRes.size);
+            } else {
+              try { fileSize = fs.statSync(dest).size; } catch { fileSize = 0; }
+            }
+          } else {
+            const buf = await client.downloadFile(fileId, { signal });
+            usedNames.add(fname);
+            fs.writeFileSync(dest, buf, { mode: 0o600 });
+            fileSize = buf.byteLength;
+          }
           downloaded.push({
             id: fileId,
             uri,
             name: displayName,
             mime: (typeof att === "object" && att?.mime) || "",
-            size: buf.byteLength,
+            size: fileSize,
             local_path: dest,
           });
         } catch (err) {

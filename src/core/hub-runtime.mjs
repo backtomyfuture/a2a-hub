@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ApprovalLinkService, resolveApprovalSettings } from "./approval-links.mjs";
-import { actorCanAccessFile, actorCanOperateTaskAsWorker, actorCanSeeTask } from "./access.mjs";
+import { actorCanAccessFile, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "./access.mjs";
 import { isNonEmptyCapabilityCard } from "./capability-card.mjs";
 import { loadOrCreateServerSecret } from "./server-secret.mjs";
 import { LongPollBroker, collectDeviceControlSignals, normalizePollIdList } from "./broker.mjs";
@@ -530,6 +530,18 @@ export function createInProcessDeviceClient({
       return { ok: true, tasks: store.listTasks(filter) };
     },
 
+    async getTask(taskId) {
+      const existing = store.getTask(taskId);
+      if (!existing) throw makeHttpLikeError(404, "任务不存在", "not_found");
+      if (!actorCanReadTask(deviceActor, existing, store)) {
+        throw makeHttpLikeError(403, "无权查看该任务", "forbidden");
+      }
+      const detail = typeof taskService?.getTaskDetail === "function"
+        ? taskService.getTaskDetail(taskId, { includeContextHistory: true })
+        : null;
+      return { ok: true, task: detail || existing };
+    },
+
     async downloadFile(fileId, { signal = null } = {}) {
       if (signal?.aborted) throw makeAbortError();
       if (!fileStore) throw makeHttpLikeError(500, "FileStore 未就绪", "no_file_store");
@@ -549,7 +561,44 @@ export function createInProcessDeviceClient({
       return read.buffer;
     },
 
-    async uploadFile({ buffer, name = "file.bin", mime = "application/octet-stream", taskId = null } = {}) {
+    async downloadFileToPath(fileId, destPath, { signal = null } = {}) {
+      if (signal?.aborted) throw makeAbortError();
+      if (!fileStore) throw makeHttpLikeError(500, "FileStore 未就绪", "no_file_store");
+      if (!destPath || typeof destPath !== "string") {
+        throw makeHttpLikeError(400, "缺少目标文件路径", "invalid_dest_path");
+      }
+      const meta = store.getFileMeta(fileId);
+      if (!meta) throw makeHttpLikeError(404, "文件不存在或已过期", "not_found");
+      if (!actorCanAccessFile(deviceActor, meta, store)) {
+        throw makeHttpLikeError(403, "无权下载该文件", "forbidden");
+      }
+      await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+      const bp = typeof fileStore.getBlobPath === "function" ? fileStore.getBlobPath(fileId) : null;
+      const srcPath = typeof bp === "string" ? bp : bp?.filePath;
+      if (srcPath) {
+        try {
+          await fs.promises.copyFile(srcPath, destPath, fs.constants.COPYFILE_FICLONE);
+        } catch (err) {
+          // 跨文件系统或不支持 reflink/CoW 时自动回退普通拷贝；严禁硬链接污染 Hub 原始 blob
+          if (["ENOSYS", "EXDEV", "ENOTSUP", "EOPNOTSUPP", "EINVAL"].includes(err?.code)) {
+            await fs.promises.copyFile(srcPath, destPath);
+          } else {
+            throw err;
+          }
+        }
+        try {
+          await fs.promises.chmod(destPath, 0o600);
+        } catch {}
+        const st = await fs.promises.stat(destPath).catch(() => null);
+        return { ok: true, path: destPath, size: st?.size ?? meta.size };
+      }
+      const read = fileStore.readBuffer(fileId);
+      if (!read) throw makeHttpLikeError(404, "文件不存在或已过期", "not_found");
+      await fs.promises.writeFile(destPath, read.buffer, { mode: 0o600 });
+      return { ok: true, path: destPath, size: read.buffer.byteLength };
+    },
+
+    async uploadFile({ buffer, filePath = "", stream = null, name = "file.bin", mime = "application/octet-stream", taskId = null } = {}) {
       if (!fileStore) throw makeHttpLikeError(500, "FileStore 未就绪", "no_file_store");
       if (taskId) {
         const targetTask = store.getTask(taskId);
@@ -558,13 +607,46 @@ export function createInProcessDeviceClient({
           throw makeHttpLikeError(403, "无权向该任务上传附件", "forbidden");
         }
       }
-      const meta = fileStore.put({
-        buffer,
-        name: name || "file.bin",
-        mime: mime || "application/octet-stream",
-        ownerNode: deviceId,
-        taskId,
-      });
+      const effectiveName = name || (filePath ? path.basename(String(filePath)) : "file.bin") || "file.bin";
+      const effectiveMime = mime || "application/octet-stream";
+      let meta;
+      if (stream || filePath) {
+        const readable = stream || fs.createReadStream(String(filePath));
+        try {
+          if (typeof fileStore.putFromStream === "function") {
+            meta = await fileStore.putFromStream(readable, {
+              name: effectiveName,
+              mime: effectiveMime,
+              ownerNode: deviceId,
+              taskId,
+            });
+          } else {
+            const chunks = [];
+            for await (const c of readable) {
+              chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+            }
+            meta = fileStore.put({
+              buffer: Buffer.concat(chunks),
+              name: effectiveName,
+              mime: effectiveMime,
+              ownerNode: deviceId,
+              taskId,
+            });
+          }
+        } finally {
+          if (!stream && readable && typeof readable.destroy === "function") {
+            try { readable.destroy(); } catch {}
+          }
+        }
+      } else {
+        meta = fileStore.put({
+          buffer,
+          name: effectiveName,
+          mime: effectiveMime,
+          ownerNode: deviceId,
+          taskId,
+        });
+      }
       const downloadPath = `/api/v1/files/${meta.id}`;
       const baseUrl = typeof hubUrlResolver === "function" ? String(hubUrlResolver() || "").replace(/\/+$/, "") : "";
       return {
