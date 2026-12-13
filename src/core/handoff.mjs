@@ -129,6 +129,7 @@ export function commitPreparedHandoff(
       ? fileStore.commitStagedBlob(prepared.staged, { taskId: prepared.sourceTaskId })
       : prepared.staged;
   prepared.committed = true;
+  prepared.committedFileId = meta?.id || null;
   if (Array.isArray(createdFileIds)) createdFileIds.push(meta.id);
   if (trustedIds instanceof Set) trustedIds.add(meta.id);
   return buildHubAttachmentRef(meta);
@@ -137,7 +138,18 @@ export function commitPreparedHandoff(
 export function discardPreparedHandoffs(fileStore, preparedList = []) {
   if (!fileStore || typeof fileStore.discardStagedBlob !== "function") return;
   for (const item of Array.isArray(preparedList) ? preparedList : []) {
-    if (item?.staged && !item.committed) {
+    if (!item?.staged) continue;
+    if (!item.committed) {
+      fileStore.discardStagedBlob(item.staged);
+      continue;
+    }
+    // 若内层 SAVEPOINT 已提交但外层事务随后回滚，数据库记录已撤销，需兜底清理磁盘孤儿 Blob
+    if (
+      item.committedFileId &&
+      fileStore.store &&
+      typeof fileStore.store.getFileMeta === "function" &&
+      !fileStore.store.getFileMeta(item.committedFileId)
+    ) {
       fileStore.discardStagedBlob(item.staged);
     }
   }

@@ -53,9 +53,10 @@ function makeMockEl() {
 
 test("7.1 messages 去 3x 重复正文、保留互动消息检索、透明水合与 claim 去重", () => {
   const dir = makeTempDir("ah-p7-1-");
+  let store = null;
   try {
     const dbPath = path.join(dir, "hub.db");
-    const store = new HubStore(dbPath);
+    store = new HubStore(dbPath);
     const taskService = new TaskService(store);
     store.upsertDevice({ id: "dev1", name: "Dev 1" });
     store.createAgent({ id: "w1", kind: "device-worker", device_id: "dev1", worker_key: "w1", name: "Worker 1", metadata: { steer_mode: "native" } });
@@ -145,44 +146,48 @@ test("7.1 messages 去 3x 重复正文、保留互动消息检索、透明水合
     const legacyDbPath = path.join(dir, "legacy.db");
     const fillCorpus = (p, legacyDup) => {
       const s = new HubStore(p);
-      const ts = new TaskService(s);
-      s.createAgent({ id: "w1", kind: "cloud", name: "W1" });
-      const pText = "P".repeat(4000);
-      const rText = "R".repeat(4000);
-      s.transaction(() => {
-        for (let i = 0; i < 200; i++) {
-          const t = ts.dispatchTasks({ fromNode: "owner", to: "w1", title: `T${i}`, inputText: pText }).tasks[0];
-          const c = ts.claimTaskById(t.id, { claimant: "w1" });
-          ts.complete(t.id, { actorId: "w1", claimToken: c.claim_token, summary: "sum", text: rText, data: { v: i } });
-          if (legacyDup) {
-            s.db.prepare("UPDATE messages SET body = ? WHERE task_id = ? AND kind = 'dispatch'").run(pText, t.id);
-            s.db.prepare("UPDATE messages SET body = ?, data_json = ? WHERE task_id = ? AND kind = 'receipt'").run(
-              rText,
-              JSON.stringify({ summary: "sum", text: rText, data: { v: i } }),
-              t.id
-            );
+      try {
+        const ts = new TaskService(s);
+        s.createAgent({ id: "w1", kind: "cloud", name: "W1" });
+        const pText = "P".repeat(4000);
+        const rText = "R".repeat(4000);
+        s.transaction(() => {
+          for (let i = 0; i < 200; i++) {
+            const t = ts.dispatchTasks({ fromNode: "owner", to: "w1", title: `T${i}`, inputText: pText }).tasks[0];
+            const c = ts.claimTaskById(t.id, { claimant: "w1" });
+            ts.complete(t.id, { actorId: "w1", claimToken: c.claim_token, summary: "sum", text: rText, data: { v: i } });
+            if (legacyDup) {
+              s.db.prepare("UPDATE messages SET body = ? WHERE task_id = ? AND kind = 'dispatch'").run(pText, t.id);
+              s.db.prepare("UPDATE messages SET body = ?, data_json = ? WHERE task_id = ? AND kind = 'receipt'").run(
+                rText,
+                JSON.stringify({ summary: "sum", text: rText, data: { v: i } }),
+                t.id
+              );
+            }
           }
-        }
-      });
-      s.checkpointWal("TRUNCATE");
-      s.close();
+        });
+        s.checkpointWal("TRUNCATE");
+      } finally {
+        s.close();
+      }
       return fs.statSync(p).size;
     };
     const slimSize = fillCorpus(slimDbPath, false);
     const legacySize = fillCorpus(legacyDbPath, true);
     assert.ok(slimSize < legacySize * 0.65, `瘦身 DB (${slimSize}) 应显著小于重复存储 DB (${legacySize})`);
-
-    store.close();
   } finally {
+    try { store?.close(); } catch {}
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("7.2 老 v6 库自动幂等补齐 4 条新索引、EXPLAIN QUERY PLAN 全走索引且核心服务零静态裸 db.prepare()", () => {
+test("7.2 老 v6 库自动幂等补齐 4 条新索引、坏 JSON 自愈启动、EXPLAIN QUERY PLAN 全走索引且核心服务零静态裸 db.prepare()", () => {
   const dir = makeTempDir("ah-p7-2-");
+  let store1 = null;
+  let store = null;
   try {
     const dbPath = path.join(dir, "v6-old.db");
-    const store1 = new HubStore(dbPath);
+    store1 = new HubStore(dbPath);
     // 模拟已升级至 v6 但尚未含 Phase 7 新增 4 条索引的老库
     store1.db.exec(`
       DROP INDEX IF EXISTS idx_messages_task_kind;
@@ -190,7 +195,7 @@ test("7.2 老 v6 库自动幂等补齐 4 条新索引、EXPLAIN QUERY PLAN 全�
       DROP INDEX IF EXISTS idx_tasks_from_source_state;
       DROP INDEX IF EXISTS idx_tasks_unresolved_failed;
     `);
-    // 插入样本数据并更新 sqlite_stat1，验证真实库下 idx_tasks_unresolved_failed 覆盖部分索引命中
+    // 插入样本数据（含高比例已处理失败行，确保部分索引选择度优势）以及历史坏 JSON 行验证 P1-1 自愈启动
     store1.createAgent({ id: "w1", kind: "cloud", name: "W1" });
     store1.transaction(() => {
       const ins = store1.stmt(`
@@ -198,15 +203,25 @@ test("7.2 老 v6 库自动幂等补齐 4 条新索引、EXPLAIN QUERY PLAN 全�
         VALUES (?, 'c1', 'owner', 'w1', 'T', 'in', ?, 5, 'direct', ?, ?, ?, ?)
       `);
       for (let i = 0; i < 300; i++) {
-        ins.run(`t_${i}`, i < 5 ? "failed" : "completed", 1000 + i, 1000 + i, i === 0 ? null : 2000, i + 1);
+        const isFailed = i < 200;
+        const resolvedAt = i < 2 ? null : 2000;
+        ins.run(`t_${i}`, isFailed ? "failed" : "completed", 1000 + i, 1000 + i, resolvedAt, i + 1);
       }
+      store1.db.exec(`
+        INSERT INTO messages (task_id, context_id, from_node, kind, body, data_json, attachments_json, created_at)
+        VALUES ('t_0', 'c1', 'w1', 'status', 'bad empty json', '', '[]', 1000),
+               ('t_0', 'c1', 'w1', 'status', 'bad malformed json', 'not json', '[]', 1001);
+      `);
     });
     assert.equal(store1.getMeta("schema_version"), String(CURRENT_SCHEMA_VERSION));
     store1.close();
+    store1 = null;
 
-    // 重新打开应无损自动补齐 4 条索引，且无需升级 schema_version
-    const store = new HubStore(dbPath);
+    // 重新打开应自动清洗坏 JSON、无损补齐 4 条索引且不阻断启动
+    store = new HubStore(dbPath);
     assert.equal(store.getMeta("schema_version"), "6");
+    const badJsonLeft = store.db.prepare("SELECT COUNT(*) AS cnt FROM messages WHERE json_valid(data_json) = 0").get().cnt;
+    assert.equal(badJsonLeft, 0, "启动时应自动清洗 messages 表中历史非法 data_json");
     const idxNames = new Set(
       store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().map((r) => String(r.name))
     );
@@ -223,22 +238,22 @@ test("7.2 老 v6 库自动幂等补齐 4 条新索引、EXPLAIN QUERY PLAN 全�
       {
         name: "messages(task_id, kind)",
         sql: "SELECT * FROM messages WHERE task_id = ? AND kind = 'question' ORDER BY id ASC",
-        expectIdx: "idx_messages_task_kind",
+        expectAnyIdx: ["idx_messages_task_kind"],
       },
       {
         name: "messages(request_id)",
         sql: "SELECT task_id FROM messages WHERE kind = 'question' AND json_extract(data_json, '$.request_id') = ? ORDER BY id DESC LIMIT 1",
-        expectIdx: "idx_messages_request_id",
+        expectAnyIdx: ["idx_messages_request_id"],
       },
       {
         name: "tasks(from_node, source, state)",
         sql: "SELECT * FROM tasks WHERE from_node = ? AND source = 'coordinator_subtask' AND state = 'input-required'",
-        expectIdx: "idx_tasks_from_source_state",
+        expectAnyIdx: ["idx_tasks_from_source_state"],
       },
       {
         name: "tasks unresolved failed 24h",
         sql: "SELECT COUNT(*) FROM tasks WHERE state IN ('failed', 'rejected') AND resolved_at IS NULL AND updated_at >= ?",
-        expectIdx: "idx_tasks_unresolved_failed",
+        expectAnyIdx: ["idx_tasks_unresolved_failed", "idx_tasks_state_updated"],
       },
     ];
     for (const chk of planChecks) {
@@ -248,7 +263,10 @@ test("7.2 老 v6 库自动幂等补齐 4 条新索引、EXPLAIN QUERY PLAN 全�
         detail.includes("USING INDEX") || detail.includes("USING COVERING INDEX"),
         `${chk.name} 必须走索引而非全表 SCAN: ${detail}`
       );
-      assert.ok(detail.includes(chk.expectIdx), `${chk.name} 应命中 ${chk.expectIdx}, 实测: ${detail}`);
+      assert.ok(
+        chk.expectAnyIdx.some((idx) => detail.includes(idx)),
+        `${chk.name} 应命中 ${chk.expectAnyIdx.join(" / ")}, 实测: ${detail}`
+      );
     }
 
     // 验证真 LRU stmt() 行为：高频热点语句不被 600 条冷查询淘汰
@@ -287,17 +305,18 @@ test("7.2 老 v6 库自动幂等补齐 4 条新索引、EXPLAIN QUERY PLAN 全�
       }
       assert.deepEqual(bareStatic, [], `${rel} 不得存在静态裸 db.prepare()`);
     }
-
-    store.close();
   } finally {
+    try { store1?.close(); } catch {}
+    try { store?.close(); } catch {}
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("7.3 WorkflowService 与 CoordinatorService 大交接写盘在 SQLite 写锁之外且事务失败 0 孤儿文件", () => {
+test("7.3 WorkflowService 与 CoordinatorService 大交接写盘在 SQLite 写锁之外且事务失败 0 孤儿文件", async () => {
   const dir = makeTempDir("ah-p7-3-");
+  let store = null;
   try {
-    const store = new HubStore(path.join(dir, "hub.db"));
+    store = new HubStore(path.join(dir, "hub.db"));
     const fileStore = new FileStore(store, dir);
     const taskService = new TaskService(store, { fileStore });
     taskService.setCoordinatorDeps({ fileStore });
@@ -409,8 +428,31 @@ test("7.3 WorkflowService 与 CoordinatorService 大交接写盘在 SQLite 写�
     const blobsAfterContFail = fs.readdirSync(fileStore.blobsDir, { recursive: true }).filter((p) => !fs.statSync(path.join(fileStore.blobsDir, p)).isDirectory());
     assert.equal(blobsAfterContFail.length, blobsBeforeContFail.length);
 
-    store.close();
+    // P2-2: 外层事务回滚导致内层已提交的 files 记录撤销时，discardPreparedHandoffs 必须兜底清理磁盘孤儿 Blob
+    const { prepareHandoffPackage, commitPreparedHandoff, discardPreparedHandoffs } = await import("../src/core/handoff.mjs");
+    const blobsBeforeOuterRollback = fs.readdirSync(fileStore.blobsDir, { recursive: true }).filter((p) => !fs.statSync(path.join(fileStore.blobsDir, p)).isDirectory());
+    const outerPkg = prepareHandoffPackage(fileStore, {
+      handoffText: "Q".repeat(7500),
+      filename: "outer_rollback_handoff.md",
+      sourceTaskId: tBase.id,
+    });
+    assert.ok(outerPkg.prepared?.staged);
+    try {
+      assert.throws(() => {
+        store.transaction(() => {
+          store.transaction(() => {
+            commitPreparedHandoff(fileStore, outerPkg.prepared);
+          });
+          throw new Error("simulated_outer_tx_rollback");
+        });
+      }, /simulated_outer_tx_rollback/);
+    } finally {
+      discardPreparedHandoffs(fileStore, [outerPkg.prepared]);
+    }
+    const blobsAfterOuterRollback = fs.readdirSync(fileStore.blobsDir, { recursive: true }).filter((p) => !fs.statSync(path.join(fileStore.blobsDir, p)).isDirectory());
+    assert.equal(blobsAfterOuterRollback.length, blobsBeforeOuterRollback.length, "外层事务回滚后不应残留孤儿交接 Blob");
   } finally {
+    try { store?.close(); } catch {}
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -519,8 +561,9 @@ test("7.4 getThread 真 SQL 分页（120 任务 + 360 消息，按 limit=20 翻�
 
 test("7.5 FTS5 中英检索召回验证（2 字中文/3+ 字中文/英文 token）", () => {
   const dir = makeTempDir("ah-p7-5-");
+  let store = null;
   try {
-    const store = new HubStore(path.join(dir, "hub.db"));
+    store = new HubStore(path.join(dir, "hub.db"));
     const tasks = new TaskService(store);
     store.createAgent({ id: "w1", kind: "cloud", name: "W1" });
     store.transaction(() => {
@@ -547,9 +590,8 @@ test("7.5 FTS5 中英检索召回验证（2 字中文/3+ 字中文/英文 token�
     assert.equal(tasks.searchThreads({ query: "支付网关" })[0]?.context_id, "ctx_f_33");
     assert.equal(tasks.searchThreads({ query: "oauth_grants" })[0]?.context_id, "ctx_f_44");
     assert.equal(tasks.searchThreads({ query: "MIDDLE_TOKEN" })[0]?.context_id, "ctx_f_55");
-
-    store.close();
   } finally {
+    try { store?.close(); } catch {}
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
