@@ -31,6 +31,7 @@ import {
   assertCapabilityDispatch,
 } from "../../core/capability-card.mjs";
 import { shellQuote } from "../../core/receipt.mjs";
+import { collectDeviceControlSignals, normalizePollIdList } from "../../core/broker.mjs";
 import { MAX_ROOT_PATH_LEN, WORKSPACE_ROOT_MODES } from "../../core/workspace-edit.mjs";
 import { buildDeviceJoinCommands } from "../../templates/index.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
@@ -660,6 +661,9 @@ export async function handleDeviceRoutes(ctx) {
     const since = Number(url.searchParams.get("since") || 0);
     const rawTimeout = url.searchParams.get("timeout");
     const timeout = rawTimeout === null || rawTimeout === "" ? 30 : Math.max(0, Number(rawTimeout) || 0);
+    const pollMode = url.searchParams.get("mode") === "control_only" ? "control_only" : "full";
+    const activeTaskIds = normalizePollIdList(url.searchParams.get("active_task_ids") || "", 64);
+    const seenSteerIds = normalizePollIdList(url.searchParams.get("seen_steer_ids") || "", 128);
     const pendingRefresh = broker.consumeDeviceRefresh(devId);
     // 机主在控制台勾选的可信工作区（只含 name）；设备在本机校验并落盘，路径不经过 Hub
     const pendingApply = broker.consumeWorkspaceApply(devId);
@@ -672,31 +676,49 @@ export async function handleDeviceRoutes(ctx) {
         : {}),
       ...(applyList.length ? { workspace_apply: applyList } : {}),
     });
+    const controlSignalFields = (signals) => ({
+      ...(signals?.canceled_task_ids?.length ? { canceled_task_ids: signals.canceled_task_ids } : {}),
+      ...(signals?.pending_steers?.length ? { pending_steers: signals.pending_steers } : {}),
+    });
+    const hasControlSignalWake = (signals) =>
+      Boolean(signals?.canceled_task_ids?.length || signals?.pending_steers?.length);
+
     if (!dev.enabled) {
-      if (timeout <= 0 || pendingRefresh || pendingApply.length > 0) {
+      const pausedAgents = store.listAgents({ device_id: devId });
+      const pausedAllIds = pausedAgents.map((a) => a.id);
+      const signalsNow = collectDeviceControlSignals({
+        store,
+        deviceId: devId,
+        agentIds: pausedAllIds,
+        activeTaskIds,
+        seenSteerIds,
+      });
+      const hasSignalsNow = hasControlSignalWake(signalsNow);
+      if (timeout <= 0 || pendingRefresh || pendingApply.length > 0 || hasSignalsNow) {
         return sendJson(res, 200, {
           ok: true,
           seq: broker.currentSeq(),
-          woke: Boolean(pendingRefresh) || pendingApply.length > 0,
+          woke: Boolean(pendingRefresh) || pendingApply.length > 0 || hasSignalsNow,
+          ...(pollMode === "control_only" ? { mode: "control_only" } : {}),
           paused: true,
           pending_count: 0,
           tasks: [],
           ...refreshFields(pendingRefresh, pendingApply),
+          ...controlSignalFields(signalsNow),
         });
       }
       // 暂停状态下仍保持长轮询挂起（最长 15s），避免守护进程收到 200 后毫秒级空转打满 CPU/连接数
-      const pausedAgents = store.listAgents({ device_id: devId });
       const acPaused = new AbortController();
       const onAbortPaused = () => acPaused.abort();
       req.once("close", onAbortPaused);
       let pausedWait;
       try {
         pausedWait = await broker.waitForChange({
-          scope: "device",
-          sinceSeq: broker.currentSeq(),
+          scope: pollMode === "control_only" ? "device_control" : "device",
+          sinceSeq: pollMode === "control_only" ? (since > 0 ? since : broker.currentSeq()) : broker.currentSeq(),
           timeoutSec: Math.min(timeout, 15),
           deviceId: dev.id,
-          agentIds: pausedAgents.map((a) => a.id),
+          agentIds: pausedAllIds,
           signal: acPaused.signal,
         });
       } finally {
@@ -707,47 +729,119 @@ export async function handleDeviceRoutes(ctx) {
       const freshDev = store.getDevice(devId);
       const refreshAfterPause = broker.consumeDeviceRefresh(devId);
       const applyAfterPause = broker.consumeWorkspaceApply(devId);
-      if (!freshDev || !freshDev.enabled) {
+      const pausedAgentsAfter = store.listAgents({ device_id: devId });
+      const signalsAfterPause = collectDeviceControlSignals({
+        store,
+        deviceId: devId,
+        agentIds: pausedAgentsAfter.map((a) => a.id),
+        activeTaskIds,
+        seenSteerIds,
+      });
+      if (!freshDev || !freshDev.enabled || pollMode === "control_only") {
         return sendJson(res, 200, {
           ok: true,
           seq: pausedWait.seq || broker.currentSeq(),
-          woke: Boolean(refreshAfterPause) || applyAfterPause.length > 0,
-          paused: true,
+          woke: Boolean(refreshAfterPause) || applyAfterPause.length > 0 || hasControlSignalWake(signalsAfterPause),
+          ...(pollMode === "control_only" ? { mode: "control_only" } : {}),
+          paused: !freshDev || !freshDev.enabled,
           pending_count: 0,
           tasks: [],
           ...refreshFields(refreshAfterPause, applyAfterPause),
+          ...controlSignalFields(signalsAfterPause),
         });
       }
-      const resumedAgents = store.listAgents({ device_id: devId });
-      const resumedEnabledIds = resumedAgents.filter((a) => a.enabled).map((a) => a.id);
+      const resumedEnabledIds = pausedAgentsAfter.filter((a) => a.enabled).map((a) => a.id);
       const resumedTasks = resumedEnabledIds.length
         ? store.listTasks({ to_agent_ids: resumedEnabledIds, state: "submitted", order: "asc", limit: 50 })
         : [];
       return sendJson(res, 200, {
         ok: true,
         seq: pausedWait.seq || broker.currentSeq(),
-        woke: resumedTasks.length > 0 || Boolean(refreshAfterPause) || applyAfterPause.length > 0,
+        woke: resumedTasks.length > 0 || Boolean(refreshAfterPause) || applyAfterPause.length > 0 || hasControlSignalWake(signalsAfterPause),
         paused: false,
         pending_count: resumedTasks.length,
         tasks: resumedTasks,
         ...refreshFields(refreshAfterPause, applyAfterPause),
+        ...controlSignalFields(signalsAfterPause),
       });
     }
-    const devAgents = store.listAgents({ device_id: devId });
-    const enabledIds = devAgents.filter((a) => a.enabled).map((a) => a.id);
-    const allIds = devAgents.map((a) => a.id);
 
+    const devAgents = store.listAgents({ device_id: devId });
+    const allIds = devAgents.map((a) => a.id);
+    const signalsNow = collectDeviceControlSignals({
+      store,
+      deviceId: devId,
+      agentIds: allIds,
+      activeTaskIds,
+      seenSteerIds,
+    });
+    const hasSignalsNow = hasControlSignalWake(signalsNow);
+
+    if (pollMode === "control_only") {
+      if (pendingRefresh || pendingApply.length > 0 || hasSignalsNow || timeout <= 0) {
+        return sendJson(res, 200, {
+          ok: true,
+          seq: broker.currentSeq(),
+          woke: Boolean(pendingRefresh) || pendingApply.length > 0 || hasSignalsNow,
+          mode: "control_only",
+          pending_count: 0,
+          tasks: [],
+          ...refreshFields(pendingRefresh, pendingApply),
+          ...controlSignalFields(signalsNow),
+        });
+      }
+      const acControl = new AbortController();
+      const onAbortControl = () => acControl.abort();
+      req.once("close", onAbortControl);
+      let controlWait;
+      try {
+        controlWait = await broker.waitForChange({
+          scope: "device_control",
+          sinceSeq: since > 0 ? since : broker.currentSeq(),
+          timeoutSec: timeout,
+          deviceId: devId,
+          agentIds: allIds,
+          signal: acControl.signal,
+        });
+      } finally {
+        req.off("close", onAbortControl);
+      }
+      if (controlWait.aborted || acControl.signal.aborted || res.destroyed || res.writableEnded) return true;
+      store.touchDeviceSeen(devId);
+      const refreshAfter = broker.consumeDeviceRefresh(devId);
+      const applyAfter = broker.consumeWorkspaceApply(devId);
+      const devAgentsAfter = store.listAgents({ device_id: devId });
+      const signalsAfter = collectDeviceControlSignals({
+        store,
+        deviceId: devId,
+        agentIds: devAgentsAfter.map((a) => a.id),
+        activeTaskIds,
+        seenSteerIds,
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        ...controlWait,
+        mode: "control_only",
+        pending_count: 0,
+        tasks: [],
+        ...refreshFields(refreshAfter, applyAfter),
+        ...controlSignalFields(signalsAfter),
+      });
+    }
+
+    const enabledIds = devAgents.filter((a) => a.enabled).map((a) => a.id);
     const pendingNow = enabledIds.length
       ? store.listTasks({ to_agent_ids: enabledIds, state: "submitted", order: "asc", limit: 50 })
       : [];
-    if (pendingNow.length > 0 || pendingRefresh || pendingApply.length > 0 || timeout <= 0) {
+    if (pendingNow.length > 0 || pendingRefresh || pendingApply.length > 0 || hasSignalsNow || timeout <= 0) {
       return sendJson(res, 200, {
         ok: true,
         seq: broker.currentSeq(),
-        woke: pendingNow.length > 0 || Boolean(pendingRefresh) || pendingApply.length > 0,
+        woke: pendingNow.length > 0 || Boolean(pendingRefresh) || pendingApply.length > 0 || hasSignalsNow,
         pending_count: pendingNow.length,
         tasks: pendingNow,
         ...refreshFields(pendingRefresh, pendingApply),
+        ...controlSignalFields(signalsNow),
       });
     }
 
@@ -776,12 +870,20 @@ export async function handleDeviceRoutes(ctx) {
     const tasksAfter = enabledAfter.length
       ? store.listTasks({ to_agent_ids: enabledAfter, state: "submitted", order: "asc", limit: 50 })
       : [];
+    const signalsAfter = collectDeviceControlSignals({
+      store,
+      deviceId: devId,
+      agentIds: devAgentsAfter.map((a) => a.id),
+      activeTaskIds,
+      seenSteerIds,
+    });
     return sendJson(res, 200, {
       ok: true,
       ...waitRes,
       pending_count: tasksAfter.length,
       tasks: tasksAfter,
       ...refreshFields(refreshAfter, applyAfter),
+      ...controlSignalFields(signalsAfter),
     });
   }
   return false;

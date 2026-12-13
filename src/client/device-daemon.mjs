@@ -369,6 +369,7 @@ export class DeviceDaemon {
     this._probeFailCounts = new Map();
     this._probeDegradedKeys = new Set();
     this._activeTasks = new Map(); // taskId -> Promise
+    this._taskControlHooks = new Map(); // taskId -> { deliverSteers, abortRemote, getSeenSteerIds }
     this._activeContextKeys = new Set(); // `${context_id}::${to_agent_id}`
     this._contextTail = new Map(); // `${context_id}::${worker_key}` -> Promise
     this._slotWaiters = new Set();
@@ -1127,6 +1128,8 @@ export class DeviceDaemon {
       ...(effectiveResumeCmd ? { resume_command: effectiveResumeCmd } : {}),
     });
     const seenSteerIds = new Set();
+    // 记录因超上限或无续跑能力而本机无法消费的 steer_id：不上报 ack（不谎称已执行），但随 poll seen_steer_ids 上报防止 0ms 空转
+    const suppressedSteerIds = new Set();
     const pendingAckSteerIds = [];
     const pendingRestartSteers = [];
     const appliedSteerTexts = [];
@@ -1164,6 +1167,54 @@ export class DeviceDaemon {
         });
       },
     };
+    const applySteers = (steers, { flushAck = false } = {}) => {
+      if (!Array.isArray(steers) || steers.length === 0) return false;
+      let handledAny = false;
+      for (const s of steers) {
+        const sid = String(s?.steer_id || "").trim();
+        const stext = String(s?.text || "").trim();
+        if (!sid || !stext || seenSteerIds.has(sid) || suppressedSteerIds.has(sid)) continue;
+        // 仅在真正投递到 stdin 或进入 restart 队列后才登记 seen/ack；无法消费的 steer 登记 suppressed 防长轮询空转
+        if (workerSteerMode === "native") {
+          const delivered = Boolean(this.warmPool?.steerActiveTask?.(task.id, { steerId: sid, text: stext })?.delivered);
+          if (delivered) {
+            seenSteerIds.add(sid);
+            pendingAckSteerIds.push(sid);
+            appliedSteerTexts.push(stext);
+            steeredVia = "native";
+            handledAny = true;
+            continue;
+          }
+          if (effectiveResumeCmd && steerRestartCount < 5) {
+            seenSteerIds.add(sid);
+            pendingRestartSteers.push({ steer_id: sid, text: stext });
+            attemptAbort?.abort(new Error("steer_restart"));
+            handledAny = true;
+          } else {
+            suppressedSteerIds.add(sid);
+            handledAny = true;
+          }
+        } else if (workerSteerMode === "restart") {
+          // restart 分档仅在未超上限时中止当前尝试，保持 hb.signal 与 claim_token 租约存活并续跑
+          if (steerRestartCount < 5) {
+            seenSteerIds.add(sid);
+            pendingRestartSteers.push({ steer_id: sid, text: stext });
+            attemptAbort?.abort(new Error("steer_restart"));
+            handledAny = true;
+          } else {
+            suppressedSteerIds.add(sid);
+            handledAny = true;
+          }
+        } else {
+          suppressedSteerIds.add(sid);
+          handledAny = true;
+        }
+      }
+      if (flushAck && pendingAckSteerIds.length > 0 && !hb.isAborted()) {
+        void hb.flush?.();
+      }
+      return handledAny;
+    };
     const hb = startTaskHeartbeat({
       client: hbClient,
       taskId: task.id,
@@ -1171,35 +1222,21 @@ export class DeviceDaemon {
       claimToken,
       intervalMs: this.heartbeatIntervalMs,
       baseSignal: this._taskAbort.signal,
-      onSteers: (steers) => {
-        for (const s of steers) {
-          const sid = String(s?.steer_id || "").trim();
-          const stext = String(s?.text || "").trim();
-          if (!sid || !stext || seenSteerIds.has(sid)) continue;
-          // 仅在真正投递到 stdin 或进入 restart 队列后才登记 seen/ack，避免未送达即被本地集合吞掉
-          if (workerSteerMode === "native") {
-            const delivered = Boolean(this.warmPool?.steerActiveTask?.(task.id, { steerId: sid, text: stext })?.delivered);
-            if (delivered) {
-              seenSteerIds.add(sid);
-              pendingAckSteerIds.push(sid);
-              appliedSteerTexts.push(stext);
-              steeredVia = "native";
-              continue;
-            }
-            if (effectiveResumeCmd && steerRestartCount < 5) {
-              seenSteerIds.add(sid);
-              pendingRestartSteers.push({ steer_id: sid, text: stext });
-              attemptAbort?.abort(new Error("steer_restart"));
-            }
-          } else if (workerSteerMode === "restart") {
-            // restart 分档仅在未超上限时中止当前尝试，保持 hb.signal 与 claim_token 租约存活并续跑
-            if (steerRestartCount < 5) {
-              seenSteerIds.add(sid);
-              pendingRestartSteers.push({ steer_id: sid, text: stext });
-              attemptAbort?.abort(new Error("steer_restart"));
-            }
-          }
-        }
+      onSteers: (steers) => applySteers(steers, { flushAck: false }),
+    });
+    const unregisterControlHook = () => {
+      this._taskControlHooks.delete(task.id);
+    };
+    this._taskControlHooks.set(task.id, {
+      deliverSteers: (steers) => applySteers(steers, { flushAck: true }),
+      abortRemote: (reason) => {
+        unregisterControlHook();
+        hb.abort(reason);
+      },
+      // 优先上报最新（尾部）的 steer_id，避免长运行 native 任务超过 128 条后旧 ID 挤占配额导致新 ID 反复重报
+      getSeenSteerIds: () => {
+        const merged = [...seenSteerIds, ...suppressedSteerIds];
+        return merged.length > 128 ? merged.slice(-128) : merged;
       },
     });
     let runDir = "";
@@ -1307,6 +1344,7 @@ export class DeviceDaemon {
           this.logger.warn?.(
             `[device-daemon] 任务 ${task.id}（Worker ${worker.key}）创建 git worktree 失败 [${err?.code || "worktree_error"}]: ${err?.message || String(err)}`
           );
+          unregisterControlHook();
           hb.settle();
           if (!hb.isAborted()) {
             await this.client.fail(task.id, {
@@ -1375,7 +1413,7 @@ export class DeviceDaemon {
       saveTaskRunLogs(runDir, res);
 
       // restart 分档纠偏循环：保持同一任务与 claim_token 租约，以纠偏指令作为下一轮 prompt 续跑（最多 5 次防止死循环）
-      const originalPromptText = promptText;
+      let originalPromptText = promptText;
       const drainPendingRestartSteers = async () => {
         let ran = false;
         while (!hb.isAborted() && pendingRestartSteers.length > 0 && steerRestartCount < 5) {
@@ -1384,6 +1422,8 @@ export class DeviceDaemon {
             pendingAckSteerIds.push(s.steer_id);
             appliedSteerTexts.push(s.text);
           }
+          // 触发 restart 续跑后立刻非阻塞 ack，避免在 60s 心跳盲区内服务端残留未确认 pending_steers
+          if (pendingAckSteerIds.length > 0) void hb.flush?.();
           steerRestartCount += 1;
           ran = true;
           const activeSess = parseCliOutput(res.stdout, res.stderr, { outputMode }).sessionId || streamedSessionId || effectivePrevSessionId;
@@ -1449,6 +1489,7 @@ export class DeviceDaemon {
             );
             this.sessionStore.delete(task.context_id, worker.key);
             effectivePrevSessionId = "";
+            streamedSessionId = "";
             if (effectiveWorkspaceDir && !t3ProjectEnsured && typeof this.ensureT3ProjectFn === "function") {
               if (!this._ensuredT3Projects.has(effectiveWorkspaceDir)) {
                 const ensureRes = await this.ensureT3ProjectFn(worker, effectiveWorkspaceDir, { signal: hb.signal });
@@ -1467,6 +1508,7 @@ export class DeviceDaemon {
             });
             runDir = freshRun.runDir;
             promptPath = freshRun.promptPath;
+            originalPromptText = freshRun.promptText;
             promptText = appliedSteerTexts.length
               ? `${freshRun.promptText}\n\n### 运行中纠偏指令\n${appliedSteerTexts.map((t) => `- ${t}`).join("\n")}`
               : freshRun.promptText;
@@ -1490,7 +1532,15 @@ export class DeviceDaemon {
               env: this.env,
               workspaceDir: effectiveWorkspaceDir,
             });
-            res = await runWorkerProcess(freshCmd, freshUsesPromptArg, promptText, runDir, "");
+            attemptAbort = new AbortController();
+            res = await runWorkerProcess(
+              freshCmd,
+              freshUsesPromptArg,
+              promptText,
+              runDir,
+              "",
+              AbortSignal.any([hb.signal, attemptAbort.signal])
+            );
             saveTaskRunLogs(runDir, res);
             if (isT3 && effectiveWorkspaceDir && T3_PROJECT_NOT_MATCHED_RE.test(`${res.stdout || ""}\n${res.stderr || ""}`)) {
               this._ensuredT3Projects.delete(effectiveWorkspaceDir);
@@ -1500,36 +1550,46 @@ export class DeviceDaemon {
       }
 
       if (hb.isAborted()) {
+        unregisterControlHook();
         hb.settle();
         rememberReceipt();
         return;
       }
+      const computeIsNeedsInput = (runRes, parsedOut) =>
+        (runRes.code === 2 || runRes.code === 0) &&
+        (Boolean(parsedOut.needsInput) || (runRes.code === 2 && T3_WAITING_STDERR_RE.test(String(runRes.stderr || ""))));
+      const saveHealthySession = (sessionId, runRes, parsedOut, needsInputFlag) => {
+        // 仅在执行成功或进入合法追问挂起态且非临时 worktree 时保存会话，防止失败运行或临时目录污染健康会话
+        if (
+          requestedIsolation !== "worktree" &&
+          sessionId &&
+          !parsedOut.isError &&
+          (runRes.code === 0 || needsInputFlag)
+        ) {
+          const seqNums = [Number(task.changed_seq || 0)];
+          const histIds = [];
+          for (const h of Array.isArray(task.context_history) ? task.context_history : []) {
+            if (h?.changed_seq !== undefined) seqNums.push(Number(h.changed_seq || 0));
+            if (h?.task_id) histIds.push(h.task_id);
+          }
+          const maxKnownSeq = Math.max(0, ...seqNums.filter((n) => Number.isFinite(n) && n > 0));
+          this.sessionStore.save(task.context_id, worker.key, {
+            sessionId,
+            taskId: task.id,
+            model: requestedModel,
+            workspace: requestedWorkspace,
+            workspaceDir: resolvedWorkspaceDir,
+            lastSeenSeq: maxKnownSeq,
+            seenTaskIds: histIds,
+          });
+        }
+      };
+
       const parsed = parseCliOutput(res.stdout, res.stderr, { outputMode });
       const resolvedSessionId = parsed.sessionId || streamedSessionId || "";
       const activeSessionId = resolvedSessionId || effectivePrevSessionId || "";
-      const isNeedsInput =
-        (res.code === 2 || res.code === 0) &&
-        (parsed.needsInput || (res.code === 2 && T3_WAITING_STDERR_RE.test(String(res.stderr || ""))));
-
-      // 仅在执行成功或进入合法追问挂起态且非临时 worktree 时保存会话，防止失败运行或临时目录污染健康会话
-      if (requestedIsolation !== "worktree" && resolvedSessionId && !parsed.isError && (res.code === 0 || isNeedsInput)) {
-        const seqNums = [Number(task.changed_seq || 0)];
-        const histIds = [];
-        for (const h of Array.isArray(task.context_history) ? task.context_history : []) {
-          if (h?.changed_seq !== undefined) seqNums.push(Number(h.changed_seq || 0));
-          if (h?.task_id) histIds.push(h.task_id);
-        }
-        const maxKnownSeq = Math.max(0, ...seqNums.filter((n) => Number.isFinite(n) && n > 0));
-        this.sessionStore.save(task.context_id, worker.key, {
-          sessionId: resolvedSessionId,
-          taskId: task.id,
-          model: requestedModel,
-          workspace: requestedWorkspace,
-          workspaceDir: resolvedWorkspaceDir,
-          lastSeenSeq: maxKnownSeq,
-          seenTaskIds: histIds,
-        });
-      }
+      const isNeedsInput = computeIsNeedsInput(res, parsed);
+      saveHealthySession(resolvedSessionId, res, parsed, isNeedsInput);
 
       // 收尾前再排空一次在途到达的 restart 纠偏，避免进程刚结束时到达的 steer 被漏掉
       let finalParsed = parsed;
@@ -1539,9 +1599,17 @@ export class DeviceDaemon {
         const ranLateSteer = await drainPendingRestartSteers();
         if (ranLateSteer) {
           finalParsed = parseCliOutput(res.stdout, res.stderr, { outputMode });
-          finalActiveSessionId = finalParsed.sessionId || streamedSessionId || effectivePrevSessionId || activeSessionId;
-          finalIsNeedsInput = Boolean(finalParsed.needsInput);
+          const lateResolvedSessionId = finalParsed.sessionId || streamedSessionId || "";
+          finalActiveSessionId = lateResolvedSessionId || effectivePrevSessionId || activeSessionId;
+          finalIsNeedsInput = computeIsNeedsInput(res, finalParsed);
+          saveHealthySession(finalActiveSessionId, res, finalParsed, finalIsNeedsInput);
         }
+      }
+      if (hb.isAborted()) {
+        unregisterControlHook();
+        hb.settle();
+        rememberReceipt();
+        return;
       }
       if (res.code === 0 && !finalParsed.isError && !finalIsNeedsInput) {
         let threadInfo = null;
@@ -1678,6 +1746,7 @@ export class DeviceDaemon {
         }
 
         // 在回传最终结果前锁定并停止心跳，防止在途 409 心跳回调与正常收尾竞态
+        unregisterControlHook();
         hb.settle();
         if (hb.isAborted()) {
           rememberReceipt();
@@ -1744,6 +1813,7 @@ export class DeviceDaemon {
         if (pendingAckSteerIds.length > 0 && !hb.isAborted()) {
           await hbClient.heartbeat(task.id, { claimToken, leaseSec: taskLivenessLeaseSec() }).catch(() => {});
         }
+        unregisterControlHook();
         hb.settle();
         if (hb.isAborted()) {
           rememberReceipt();
@@ -1777,6 +1847,7 @@ export class DeviceDaemon {
             threadInfo = null;
           }
         }
+        unregisterControlHook();
         hb.settle();
         if (hb.isAborted()) {
           rememberReceipt();
@@ -1824,6 +1895,7 @@ export class DeviceDaemon {
       }
       rememberReceipt();
     } catch (err) {
+      unregisterControlHook();
       hb.settle();
       const receiptSignal = this._taskAbort?.signal || null;
       if (hb.isAborted() || receiptSignal?.aborted) {
@@ -1886,6 +1958,7 @@ export class DeviceDaemon {
         rememberReceipt();
       } catch { /* 回执没交上，留给短租约回收 */ }
     } finally {
+      unregisterControlHook();
       if (!keepWorktreeForInput) {
         try { await releaseWorktreeOnce(); } catch {}
       }
@@ -2018,38 +2091,121 @@ export class DeviceDaemon {
     return false;
   }
 
+  _collectPollControlParams() {
+    const activeTaskIds = [...this._taskControlHooks.keys()].slice(0, 64);
+    const seenSet = new Set();
+    for (const hook of this._taskControlHooks.values()) {
+      if (typeof hook?.getSeenSteerIds !== "function") continue;
+      const list = hook.getSeenSteerIds();
+      // 倒序采集最新 steer_id，确保活跃未 ack 的新 ID 始终位于前 128 位内
+      for (let i = list.length - 1; i >= 0; i--) {
+        const sid = list[i];
+        if (sid) seenSet.add(sid);
+        if (seenSet.size >= 128) break;
+      }
+      if (seenSet.size >= 128) break;
+    }
+    return {
+      activeTaskIds,
+      seenSteerIds: [...seenSet],
+    };
+  }
+
+  async _applyControlSignals(pollRes) {
+    if (!pollRes || typeof pollRes !== "object") {
+      return { progressed: false, hasSignals: false };
+    }
+    if (pollRes.seq) this._seq = Math.max(this._seq, Number(pollRes.seq));
+    let progressed = false;
+    let hasSignals = false;
+    // 远端刷新改为后台异步触发，优先立刻认领本轮任务或响应在途控制，防止探测超时阻塞心跳
+    if (pollRes.refresh_capabilities) {
+      hasSignals = true;
+      progressed = true;
+      const workerKey = typeof pollRes.refresh_worker_key === "string"
+        ? pollRes.refresh_worker_key.trim()
+        : String(pollRes.refresh_capabilities?.worker_key || "").trim();
+      void this.refreshCapabilities({
+        reason: "remote",
+        forceSync: true,
+        workerKey,
+      }).catch((err) => {
+        this.logger.warn?.(`[device-daemon] 远端刷新能力失败: ${err?.message || err}`);
+      });
+    }
+    if (Array.isArray(pollRes.workspace_apply) && pollRes.workspace_apply.length > 0) {
+      hasSignals = true;
+      progressed = true;
+      await this._applyWorkspaceRequests(pollRes.workspace_apply);
+    }
+    if (Array.isArray(pollRes.canceled_task_ids) && pollRes.canceled_task_ids.length > 0) {
+      hasSignals = true;
+      for (const rawTid of pollRes.canceled_task_ids) {
+        const tid = String(rawTid || "").trim();
+        if (!tid) continue;
+        const hook = this._taskControlHooks.get(tid);
+        if (hook) {
+          progressed = true;
+          try { hook.abortRemote(`长轮询收到任务取消/状态变更 (${tid})`); } catch {}
+        }
+      }
+    }
+    if (Array.isArray(pollRes.pending_steers) && pollRes.pending_steers.length > 0) {
+      hasSignals = true;
+      for (const item of pollRes.pending_steers) {
+        const tid = String(item?.task_id || "").trim();
+        const steers = Array.isArray(item?.steers) ? item.steers : [];
+        if (!tid || steers.length === 0) continue;
+        const hook = this._taskControlHooks.get(tid);
+        if (hook) {
+          try {
+            if (hook.deliverSteers(steers)) progressed = true;
+          } catch {}
+        }
+      }
+    }
+    return { progressed, hasSignals };
+  }
+
   async runOnce() {
     if (this._warnedCommandErrors.size > 0 && this._hasCommandErrorChanged()) {
       this._pendingConfigSync = true;
       this._pendingConfigForceSync = true;
     }
     await this._flushLocalConfigChanges();
+    const { activeTaskIds, seenSteerIds } = this._collectPollControlParams();
+    const pollStartedAt = Date.now();
     const pollRes = await this.client.pollDevice(this.deviceId, {
       since: this._seq,
       timeout: this.pollTimeoutSec,
+      mode: "full",
+      activeTaskIds,
+      seenSteerIds,
       signal: this._pollAbort.signal,
     });
-    if (pollRes?.seq) this._seq = Math.max(this._seq, Number(pollRes.seq));
-    // 远端刷新改为后台异步触发，优先立刻认领本轮任务，防止探测超时阻塞任务领取与心跳
-    if (pollRes?.refresh_capabilities) {
-      void this.refreshCapabilities({
-        reason: "remote",
-        forceSync: true,
-        workerKey: pollRes.refresh_worker_key || "",
-      }).catch((err) => {
-        this.logger.warn?.(`[device-daemon] 远端刷新能力失败: ${err?.message || err}`);
-      });
-    }
-    if (Array.isArray(pollRes?.workspace_apply) && pollRes.workspace_apply.length) {
-      await this._applyWorkspaceRequests(pollRes.workspace_apply);
-    }
+    const pollDurationMs = Date.now() - pollStartedAt;
+    const applied = await this._applyControlSignals(pollRes);
     if (pollRes?.paused) {
-      this._lastPollState = { paused: true, candidateCount: 0, started: 0 };
+      this._lastPollState = {
+        paused: true,
+        candidateCount: 0,
+        started: 0,
+        controlProgressed: applied.progressed,
+        hadSignals: applied.hasSignals,
+        pollDurationMs,
+      };
       return 0;
     }
     const candidates = Array.isArray(pollRes?.tasks) ? pollRes.tasks : [];
     const started = await this.drainPendingTasks(candidates);
-    this._lastPollState = { paused: false, candidateCount: candidates.length, started };
+    this._lastPollState = {
+      paused: false,
+      candidateCount: candidates.length,
+      started,
+      controlProgressed: applied.progressed,
+      hadSignals: applied.hasSignals,
+      pollDurationMs,
+    };
     return started;
   }
 
@@ -2111,26 +2267,72 @@ export class DeviceDaemon {
     let pollErrCount = 0;
     let hadPollDisconnect = false;
     let skipStreak = 0;
+    let idleControlStreak = 0;
     while (this._running) {
       try {
-        // 并发槽位已满时不重复领单避免 0ms 自旋，但最多挂起 45s 即做一次轻量保活（timeout=0）刷新设备在线时间与远端刷新信令
+        // 并发槽位已满时不重复领单，切换至 control_only 长轮询，兼顾毫秒级取消/纠偏触达与 slot 释放即时回切 full
         if (this._activeTasks.size >= this.maxConcurrent) {
-          await this._waitForSlotFree(45_000);
-          if (this._running && !this._pollAbort.signal.aborted && this._activeTasks.size >= this.maxConcurrent) {
-            await this._flushLocalConfigChanges({ awaitSync: false });
-            const keepaliveRes = await this.client.pollDevice(this.deviceId, {
-              since: this._seq,
-              timeout: 0,
-              signal: this._pollAbort.signal,
-            });
-            if (keepaliveRes?.seq) this._seq = Math.max(this._seq, Number(keepaliveRes.seq));
-            if (keepaliveRes?.refresh_capabilities) {
-              const targetKey = String(keepaliveRes.refresh_capabilities.worker_key || "").trim();
-              void this.refreshCapabilities({ workerKey: targetKey, force: true, reason: "remote" }).catch(() => {});
+          if (hadPollDisconnect) {
+            await this.syncNow();
+            hadPollDisconnect = false;
+          }
+          await this._flushLocalConfigChanges({ awaitSync: false });
+          const slotFreeAbort = new AbortController();
+          const onSlotFree = () => slotFreeAbort.abort();
+          this._slotWaiters.add(onSlotFree);
+          try {
+            if (this._activeTasks.size < this.maxConcurrent) {
+              continue;
             }
+            const { activeTaskIds, seenSteerIds } = this._collectPollControlParams();
+            const startedAt = Date.now();
+            const controlRes = await this.client.pollDevice(this.deviceId, {
+              since: this._seq,
+              timeout: this.pollTimeoutSec,
+              mode: "control_only",
+              activeTaskIds,
+              seenSteerIds,
+              signal: AbortSignal.any([this._pollAbort.signal, slotFreeAbort.signal]),
+            });
+            pollErrCount = 0;
+            const elapsedMs = Date.now() - startedAt;
+            const applied = await this._applyControlSignals(controlRes);
+            // 通用防空转保险：无论新旧 Hub、设备暂停或遇到无法消费的信令，只要极短时间内返回且未产生任何进展就走退避等待
+            if (
+              !applied.progressed &&
+              elapsedMs < 500 &&
+              this._running &&
+              !this._pollAbort.signal.aborted &&
+              !slotFreeAbort.signal.aborted &&
+              this._activeTasks.size >= this.maxConcurrent
+            ) {
+              if (controlRes?.mode !== "control_only") {
+                idleControlStreak = 0;
+                await this._waitForSlotFree(Math.min(45_000, Math.max(1000, (Number(this.pollTimeoutSec) || 35) * 1000)));
+              } else if (controlRes?.paused) {
+                idleControlStreak = 0;
+                await this._waitForSlotFree(2000);
+              } else {
+                idleControlStreak = Math.min(idleControlStreak + 1, 4);
+                const waitMs = Math.min(2000, 250 * Math.pow(2, idleControlStreak - 1));
+                await this._waitForSlotFree(waitMs);
+              }
+            } else {
+              idleControlStreak = 0;
+            }
+          } catch (err) {
+            if (slotFreeAbort.signal.aborted && !this._pollAbort.signal.aborted) {
+              pollErrCount = 0;
+              idleControlStreak = 0;
+              continue;
+            }
+            throw err;
+          } finally {
+            this._slotWaiters.delete(onSlotFree);
           }
           continue;
         }
+        idleControlStreak = 0;
         if (hadPollDisconnect) {
           await this.syncNow();
           hadPollDisconnect = false;
@@ -2140,11 +2342,53 @@ export class DeviceDaemon {
         if (this._lastPollState.paused) {
           skipStreak = 0;
           await sleepAbortable(2000, this._pollAbort.signal);
-        } else if (this._lastPollState.candidateCount > 0 && started === 0) {
+        } else if (
+          started === 0 &&
+          !this._lastPollState.controlProgressed &&
+          (this._lastPollState.candidateCount > 0 ||
+            (this._lastPollState.hadSignals && Number(this._lastPollState.pollDurationMs || 0) < 500))
+        ) {
           skipStreak = Math.min(skipStreak + 1, 4);
           const base = Math.min(2000, 250 * Math.pow(2, skipStreak - 1));
           const waitMs = Math.round(base * (0.8 + Math.random() * 0.4));
-          await this._waitForSlotFree(waitMs);
+          if (this._activeTasks.size > 0) {
+            const partialSlotAbort = new AbortController();
+            const onPartialSlotFree = () => partialSlotAbort.abort();
+            this._slotWaiters.add(onPartialSlotFree);
+            const delayTimer = setTimeout(() => partialSlotAbort.abort(), waitMs);
+            if (typeof delayTimer.unref === "function") delayTimer.unref();
+            const partialStartAt = Date.now();
+            try {
+              const { activeTaskIds, seenSteerIds } = this._collectPollControlParams();
+              const controlRes = await this.client.pollDevice(this.deviceId, {
+                since: this._seq,
+                timeout: Math.max(1, Math.ceil(waitMs / 1000)),
+                mode: "control_only",
+                activeTaskIds,
+                seenSteerIds,
+                signal: AbortSignal.any([this._pollAbort.signal, partialSlotAbort.signal]),
+              });
+              await this._applyControlSignals(controlRes);
+              const remainingMs = waitMs - (Date.now() - partialStartAt);
+              if (
+                remainingMs > 20 &&
+                !partialSlotAbort.signal.aborted &&
+                !this._pollAbort.signal.aborted &&
+                this._activeTasks.size > 0
+              ) {
+                await this._waitForSlotFree(remainingMs);
+              }
+            } catch (err) {
+              if (!(partialSlotAbort.signal.aborted && !this._pollAbort.signal.aborted)) {
+                throw err;
+              }
+            } finally {
+              clearTimeout(delayTimer);
+              this._slotWaiters.delete(onPartialSlotFree);
+            }
+          } else {
+            await this._waitForSlotFree(waitMs);
+          }
         } else {
           skipStreak = 0;
         }

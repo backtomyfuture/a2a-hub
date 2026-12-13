@@ -224,8 +224,9 @@ test("3. DeviceDaemon paused/saturated 不自旋、同上下文串行延后认�
     await pausedLoop;
     assert.ok(pausedPolls >= 1 && pausedPolls < 3, `paused=true 300ms 内 poll 次数应 < 3，实际 ${pausedPolls}`);
 
-    // 3b) maxConcurrent=1 饱和期间不打 /poll，且同 context 排队任务在活跃任务结束前不触发 claimTask
-    let satPolls = 0;
+    // 3b) maxConcurrent=1 饱和期间切换为挂起的 control_only 长轮询（不发起 full 领单、不自旋），且同 context 排队任务在活跃任务结束前不触发 claimTask
+    let satFullPolls = 0;
+    let satControlPolls = 0;
     const claimedIds = [];
     const completedPayloads = [];
     let releaseFirstTask = null;
@@ -251,14 +252,19 @@ test("3. DeviceDaemon paused/saturated 不自旋、同上下文串行延后认�
       manageLocalRetention: false,
       client: {
         async syncDevice() { return { ok: true }; },
-        async pollDevice(_devId, { signal }) {
-          satPolls += 1;
+        async pollDevice(_devId, { mode = "full", signal } = {}) {
+          if (mode === "control_only") {
+            satControlPolls += 1;
+            await sleepAbortable(2000, signal);
+            return { ok: true, seq: satFullPolls + satControlPolls, mode: "control_only", tasks: [] };
+          }
+          satFullPolls += 1;
           const pending = queueTasks.filter((t) => submittedSet.has(t.id));
           if (pending.length > 0) {
-            return { ok: true, seq: satPolls, tasks: pending };
+            return { ok: true, seq: satFullPolls + satControlPolls, tasks: pending };
           }
           await sleepAbortable(2000, signal);
-          return { ok: true, seq: satPolls, tasks: [] };
+          return { ok: true, seq: satFullPolls + satControlPolls, tasks: [] };
         },
         async claimTask(id) {
           claimedIds.push(id);
@@ -285,8 +291,8 @@ test("3. DeviceDaemon paused/saturated 不自旋、同上下文串行延后认�
     const satLoop = satDaemon.start();
     await firstStarted;
     await sleepAbortable(220);
-    const pollsWhileSaturated = satPolls;
-    assert.equal(pollsWhileSaturated, 1, `饱和期间应挂起不轮询，实际 poll=${pollsWhileSaturated}`);
+    assert.equal(satFullPolls, 1, `饱和期间应停止 full 领单轮询，实际 fullPolls=${satFullPolls}`);
+    assert.equal(satControlPolls, 1, `饱和期间应仅挂起 1 次 control_only 长轮询而不自旋，实际 controlPolls=${satControlPolls}`);
     assert.deepEqual(claimedIds, ["tsk_1"], "同上下文第 2 条任务在第 1 条完成前绝不得提前 claim");
 
     // 放行 tsk_1，守护进程应立即唤醒并认领执行 tsk_2（且保留各自的 claim_token）

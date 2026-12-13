@@ -298,7 +298,14 @@ export async function handleTaskRoutes(ctx) {
           actor,
           requireClaimTokenOnRetry: true,
         });
-        return sendJson(res, 200, { ok: true, task, pending_steers: task.pending_steers || [] });
+        const slimTask = {
+          id: task.id,
+          state: task.state,
+          lease_until: task.lease_until,
+          updated_at: task.updated_at,
+          progress: task.progress,
+        };
+        return sendJson(res, 200, { ok: true, task: slimTask, pending_steers: task.pending_steers || [] });
       }
       if (action === "complete") {
         const task = taskService.complete(taskId, {
