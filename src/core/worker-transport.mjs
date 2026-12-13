@@ -73,10 +73,12 @@ export function extractStreamProgressHint(line) {
     const stage = String(obj.stage || "running").trim().slice(0, 40) || "running";
     const detail = String(obj.detail || obj.message || stage).trim().slice(0, 120);
     progress = { stage, detail };
-  } else if (obj.type === "system" && obj.subtype === "init") {
+  } else if ((obj.type === "system" && obj.subtype === "init") || obj.type === "session") {
     progress = { stage: "init", detail: "session initialized" };
   } else if (obj.type === "thread.started") {
     progress = { stage: "init", detail: "thread started" };
+  } else if (obj.type === "agent_start" || obj.type === "turn_start") {
+    progress = { stage: "running", detail: "turn started" };
   } else if (obj.type === "content_block_start" && obj.content_block && typeof obj.content_block === "object") {
     const cb = obj.content_block;
     if (cb.type === "tool_use") {
@@ -86,13 +88,53 @@ export function extractStreamProgressHint(line) {
     } else if (cb.type === "text") {
       progress = { stage: "responding", detail: "responding" };
     }
-  } else if (obj.type === "tool_use" || obj.type === "tool_call") {
-    const name = String(obj.name || obj.tool || obj.tool_name || "tool").trim().slice(0, 60);
+  } else if (obj.type === "content_block_delta" && obj.delta && typeof obj.delta === "object") {
+    if (obj.delta.type === "thinking_delta") {
+      progress = { stage: "thinking", detail: "thinking" };
+    } else if (obj.delta.type === "input_json_delta") {
+      progress = { stage: "tool_use", detail: "tool input" };
+    } else if (obj.delta.type === "text_delta" || typeof obj.delta.text === "string") {
+      progress = { stage: "responding", detail: "responding" };
+    }
+  } else if (obj.type === "response_delta" || obj.type === "delta") {
+    if (typeof (obj.text ?? obj.delta) === "string" && String(obj.text ?? obj.delta).trim()) {
+      progress = { stage: "responding", detail: "responding" };
+    }
+  } else if (obj.type === "message_update" && obj.assistantMessageEvent && typeof obj.assistantMessageEvent === "object") {
+    const ame = obj.assistantMessageEvent;
+    if (ame.type === "toolcall_start" || ame.type === "toolcall_end") {
+      const tName = String(ame.toolCall?.name || "tool").trim().slice(0, 60);
+      progress = { stage: "tool_use", detail: `tool: ${tName}` };
+    } else if (ame.type === "thinking_delta" || ame.type === "thinking_start") {
+      progress = { stage: "thinking", detail: "thinking" };
+    } else if (ame.type === "text_delta" || ame.type === "text_start") {
+      progress = { stage: "responding", detail: "responding" };
+    }
+  } else if (obj.type === "tool_use" || obj.type === "tool_call" || obj.type === "tool_execution_start") {
+    const name = String(obj.toolName || obj.name || obj.tool || obj.tool_name || obj.function?.name || "tool").trim().slice(0, 60);
     progress = { stage: "tool_use", detail: `tool: ${name}` };
+  } else if (obj.type === "tool_result" || obj.type === "tool_execution_end") {
+    const name = String(obj.toolName || obj.name || obj.tool || obj.tool_name || "").trim().slice(0, 60);
+    progress = { stage: "tool_result", detail: name ? `tool done: ${name}` : "tool done" };
   } else if (obj.type === "thinking") {
     progress = { stage: "thinking", detail: "thinking" };
-  } else if (obj.type === "assistant" || obj.type === "message") {
-    progress = extractContentHint(obj.message?.content ?? obj.content);
+  } else if (
+    obj.type === "assistant" ||
+    obj.type === "message" ||
+    obj.type === "message_start" ||
+    obj.type === "message_end"
+  ) {
+    const role = String(obj.role || obj.message?.role || "").trim().toLowerCase();
+    if (role !== "user") {
+      if (obj.message?.stopReason === "error") {
+        const errMsg = String(obj.message?.errorMessage || "error").trim().slice(0, 120);
+        progress = { stage: "error", detail: errMsg || "error" };
+      } else {
+        progress =
+          extractContentHint(obj.message?.content ?? obj.content) ||
+          (typeof obj.text === "string" && obj.text.trim() ? { stage: "responding", detail: "responding" } : null);
+      }
+    }
   } else if ((obj.type === "item.started" || obj.type === "item.completed") && obj.item && typeof obj.item === "object") {
     const it = obj.item;
     if (it.type === "command_execution") {
@@ -104,8 +146,11 @@ export function extractStreamProgressHint(line) {
     } else if (it.type === "agent_message") {
       progress = { stage: "responding", detail: "responding" };
     }
-  } else if (obj.type === "result") {
+  } else if (obj.type === "result" || obj.type === "completion" || obj.type === "run_result") {
     progress = { stage: obj.is_error ? "error" : "completed", detail: obj.is_error ? "error" : "done" };
+  } else if (obj.type === "error") {
+    const errRaw = typeof obj.error === "string" ? obj.error : (obj.error?.message || obj.message || "error");
+    progress = { stage: "error", detail: String(errRaw || "error").trim().slice(0, 120) };
   }
 
   if (!sessionId && !progress) return null;

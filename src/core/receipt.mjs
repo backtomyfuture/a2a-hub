@@ -61,6 +61,69 @@ export function buildWorkerThinkingCommand({ worker, model = "", thinkingLevel =
   return { args: built.args, effectiveLevel: built.effectiveLevel };
 }
 
+const MAX_INLINE_SCHEMA_BYTES = 8192;
+const MAX_WIN32_INLINE_SCHEMA_BYTES = 2048;
+// Windows 上 splitCommandLine 会折叠成对反斜杠且 .cmd 经 cmd.exe 解析时会误解释管道/重定向/变量展开，
+// 含上述字符的 inline JSON Schema 直接跳过 CLI 原生注入，保留 Hub 终审校验兜底。
+const WIN32_UNSAFE_INLINE_SCHEMA_RE = /[\\&|^<>%!\r\n]/;
+
+function escapeRegExpStr(s) {
+  return String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildWorkerSchemaArgs({
+  worker,
+  useResume = false,
+  rawTpl = "",
+  schemaFile = "",
+  schemaJson = "",
+  receiptSchema = null,
+  platform = process.platform,
+  onSkip = null,
+} = {}) {
+  const schemaSpec =
+    worker?.schema_flag ||
+    worker?.schemaFlag ||
+    findCliSpec(worker?.platform)?.schemaFlag ||
+    findCliSpec(worker?.key)?.schemaFlag ||
+    null;
+  if (!schemaSpec || !schemaSpec.flag) return "";
+  if (schemaSpec.newThreadOnly && useResume) return "";
+
+  const flag = String(schemaSpec.flag).trim();
+  if (!flag) return "";
+  const manualRe = new RegExp(`(?:^|\\s)(?:--json-schema|--output-schema|${escapeRegExpStr(flag)})(?:=|\\s|$)`);
+  if (manualRe.test(String(rawTpl || ""))) return "";
+
+  if (schemaSpec.mode === "file") {
+    const fileVal = String(schemaFile || "").trim();
+    if (!fileVal) return "";
+    return `${flag} ${shellQuote(fileVal, platform)}`;
+  }
+
+  let jsonVal = "";
+  if (typeof schemaJson === "string") {
+    jsonVal = schemaJson.trim();
+  } else if (schemaJson && typeof schemaJson === "object" && !Array.isArray(schemaJson)) {
+    jsonVal = JSON.stringify(schemaJson);
+  }
+  if (!jsonVal && receiptSchema && typeof receiptSchema === "object" && !Array.isArray(receiptSchema)) {
+    jsonVal = JSON.stringify(receiptSchema);
+  }
+  if (!jsonVal) return "";
+  const maxBytes = platform === "win32" ? MAX_WIN32_INLINE_SCHEMA_BYTES : MAX_INLINE_SCHEMA_BYTES;
+  const byteLen = Buffer.byteLength(jsonVal, "utf8");
+  if (byteLen > maxBytes) {
+    onSkip?.("schema_too_large", { byteLen, maxBytes, platform });
+    return "";
+  }
+  if (platform === "win32" && WIN32_UNSAFE_INLINE_SCHEMA_RE.test(jsonVal)) {
+    onSkip?.("win32_unsafe_chars", { byteLen, platform });
+    return "";
+  }
+  return `${flag} ${shellQuote(jsonVal, platform)}`;
+}
+
 // 用单遍占位符替换已知模板变量，绝不使用任意代码求值，同时兼容无 {thinking_args} 的旧模板。
 export function renderWorkerCommand({
   worker,
@@ -72,6 +135,11 @@ export function renderWorkerCommand({
   homeDir,
   env,
   workspaceDir = "",
+  schemaFile = "",
+  schemaJson = "",
+  receiptSchema = null,
+  platform = process.platform,
+  onSchemaSkip = null,
 }) {
   const useResume = Boolean(sessionId && worker.resume_command);
   const tpl = useResume ? worker.resume_command : worker.command;
@@ -154,6 +222,36 @@ export function renderWorkerCommand({
     }
   }
 
+  const schemaArgs = buildWorkerSchemaArgs({
+    worker,
+    useResume,
+    rawTpl,
+    schemaFile,
+    schemaJson,
+    receiptSchema,
+    platform,
+    onSkip: onSchemaSkip,
+  });
+  if (schemaArgs && !rawTpl.includes("{schema_args}")) {
+    const doubleDashPromptRe = /((?:^|\s)--\s+\{prompt(?:_file)?\})/;
+    const promptFlagRe = /((?:^|\s)(?:-[A-Za-z]|--[A-Za-z0-9-]+)\s+\{prompt(?:_file)?\})/;
+    if (doubleDashPromptRe.test(rawTpl)) {
+      rawTpl = rawTpl.replace(doubleDashPromptRe, " {schema_args}$1");
+    } else if (promptFlagRe.test(rawTpl)) {
+      rawTpl = rawTpl.replace(promptFlagRe, " {schema_args}$1");
+    } else if (rawTpl.includes("{prompt}")) {
+      rawTpl = rawTpl.replace("{prompt}", "{schema_args} {prompt}");
+    } else if (rawTpl.includes("{prompt_file}")) {
+      rawTpl = rawTpl.replace("{prompt_file}", "{schema_args} {prompt_file}");
+    } else if (/(?:^|\s)\{cwd\}\s+-\s*$/.test(rawTpl)) {
+      rawTpl = rawTpl.replace(/((?:^|\s)\{cwd\}\s+-\s*)$/, " {schema_args}$1");
+    } else if (/(?:^|\s)-\s*$/.test(rawTpl)) {
+      rawTpl = rawTpl.replace(/((?:^|\s)-\s*)$/, " {schema_args}$1");
+    } else {
+      rawTpl = `${rawTpl} {schema_args}`;
+    }
+  }
+
   const explicitWorkspaceDir = String(workspaceDir || "").trim();
   const rawCwd = String(worker.cwd || "").trim();
   const effectiveRawCwd = isT3 && (!rawCwd || rawCwd === "~") ? "~/.t3/scratch" : rawCwd;
@@ -168,17 +266,18 @@ export function renderWorkerCommand({
       : process.cwd();
 
   const replacements = new Map([
-    ["{prompt}", shellQuote(prompt)],
-    ["{prompt_file}", shellQuote(promptFile)],
-    ["{session}", shellQuote(sessionId)],
+    ["{prompt}", shellQuote(prompt, platform)],
+    ["{prompt_file}", shellQuote(promptFile, platform)],
+    ["{session}", shellQuote(sessionId, platform)],
     ["{model_args}", modelSlotValue],
     ["{thinking_args}", thinkingArgs],
-    ["{model}", shellQuote(effectiveModel)],
-    ["{cwd}", shellQuote(resolvedCwd)],
+    ["{schema_args}", schemaArgs],
+    ["{model}", shellQuote(effectiveModel, platform)],
+    ["{cwd}", shellQuote(resolvedCwd, platform)],
   ]);
 
   // 按已知占位符切分模板：只对非替换值的纯模板片段折叠多余空白，完整保留 {prompt} 等替换值内的换行与缩进。
-  const tokenRe = /\{(?:prompt|prompt_file|session|model_args|thinking_args|model|cwd)\}/g;
+  const tokenRe = /\{(?:prompt|prompt_file|session|model_args|thinking_args|schema_args|model|cwd)\}/g;
   const parts = [];
   let lastIdx = 0;
   for (const match of rawTpl.matchAll(tokenRe)) {
@@ -262,7 +361,14 @@ function pickSessionId(obj) {
 
 function pickModel(obj) {
   if (!obj || typeof obj !== "object") return "";
+  const t3Provider = String(obj.providerInstanceId || "").trim();
+  const t3Model = typeof obj.model === "string" ? obj.model.trim() : "";
+  if (t3Provider && t3Model) {
+    return t3Model.includes("/") ? t3Model : `${t3Provider}/${t3Model}`;
+  }
   const candidates = [
+    obj.actual_model,
+    obj.actualModel,
     obj.model,
     obj.message?.model,
     obj.item?.model,
@@ -280,6 +386,23 @@ function pickModel(obj) {
     if (keys.length > 1) {
       keys.sort((a, b) => Number(obj.modelUsage[b]?.costUSD || 0) - Number(obj.modelUsage[a]?.costUSD || 0));
       return keys[0];
+    }
+  }
+  return "";
+}
+
+function pickThreadLink(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  const candidates = [
+    obj.threadLink,
+    obj.thread_link,
+    obj.link,
+    obj.thread?.link,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string") {
+      const trimmed = c.trim();
+      if (/^https?:\/\/[^\s<>"'`]+$/i.test(trimmed)) return trimmed;
     }
   }
   return "";
@@ -325,10 +448,25 @@ export function mergeUsageRecord(prevUsage, nextUsageObj, totalCostUsd, { sumCos
 function parseEventList(events, raw) {
   let sessionId = "";
   let actualModel = "";
+  let threadLink = "";
   let finalResultText = "";
   const messageChunks = [];
+  const deltaChunks = [];
   let lastUsage = null;
   let isError = false;
+
+  const NON_TEXT_EVENT_TYPES = new Set([
+    "step_start",
+    "system",
+    "thinking",
+    "user",
+    "tool_call",
+    "tool_use",
+    "tool_result",
+    "tool_execution_start",
+    "tool_execution_end",
+    "progress",
+  ]);
 
   for (const ev of events) {
     if (!ev || typeof ev !== "object") continue;
@@ -342,21 +480,37 @@ function parseEventList(events, raw) {
     if (evModel) {
       actualModel = evModel;
     }
+    const evLink = pickThreadLink(ev);
+    if (evLink) {
+      threadLink = evLink;
+    }
 
-    // 终态 result 明确声明 is_error: false 时，清除流中间曾出现的可恢复错误标记
-    if (ev.type === "result" && ev.is_error === false) {
+    // 终态 result/completion 明确声明 is_error: false 时，清除流中间曾出现的可恢复错误标记
+    if ((ev.type === "result" || ev.type === "completion") && ev.is_error === false) {
       isError = false;
-    } else if (ev.is_error === true || ev.subtype === "failure" || ev.subtype === "error" || ev.type === "error") {
+    } else if (
+      ev.is_error === true ||
+      ev.subtype === "failure" ||
+      ev.subtype === "error" ||
+      ev.type === "error" ||
+      (ev.type === "message_end" && ev.message?.role === "assistant" && ev.message?.stopReason === "error")
+    ) {
       isError = true;
     }
 
+    const resultPayload =
+      ev.type === "result"
+        ? (ev.result !== undefined ? ev.result : (ev.response !== undefined ? ev.response : ev.output))
+        : undefined;
     const resultExtracted =
-      ev.type === "result" && ev.result !== undefined
-        ? (extractContentText(ev.result) || (typeof ev.result === "string" ? ev.result : JSON.stringify(ev.result)))
+      ev.type === "result" && resultPayload !== undefined
+        ? (extractContentText(resultPayload) || (typeof resultPayload === "string" ? resultPayload : JSON.stringify(resultPayload)))
         : "";
-    if (ev.type === "result" && ev.result !== undefined && !(ev.is_error === true && !String(resultExtracted).trim())) {
+    if (ev.type === "result" && resultPayload !== undefined && !(ev.is_error === true && !String(resultExtracted).trim())) {
       // 终态 result 字段已汇总最终答复，避免与前序 assistant 分片重复拼接
       finalResultText = resultExtracted;
+    } else if (ev.type === "completion" && (typeof ev.finalText === "string" || typeof ev.result === "string" || typeof ev.text === "string")) {
+      finalResultText = String(ev.finalText ?? ev.result ?? ev.text ?? "");
     } else if (ev.type === "run_result" && typeof ev.text === "string") {
       finalResultText = ev.text;
     } else if (ev.type === "error" || (ev.type === "result" && ev.is_error === true)) {
@@ -364,36 +518,71 @@ function parseEventList(events, raw) {
       const errCand = ev.error ?? ev.message ?? ev.text;
       const errTxt = errCand !== undefined ? (extractContentText(errCand) || (typeof errCand === "string" ? errCand : JSON.stringify(errCand))) : "";
       if (errTxt) finalResultText = errTxt;
-    } else if (ev.type === "message" && ev.role === "assistant" && ev.content !== undefined) {
-      const chunk = extractContentText(ev.content);
+    } else if (ev.type === "message" && ev.role === "assistant" && (ev.content !== undefined || typeof ev.text === "string")) {
+      const chunk = ev.content !== undefined ? extractContentText(ev.content) : String(ev.text || "");
       if (chunk) messageChunks.push(chunk);
     } else if (ev.type === "item.completed" && ev.item?.type === "agent_message" && ev.item?.text) {
       messageChunks.push(String(ev.item.text));
-    } else if (ev.type === "text" && ev.part?.text) {
-      messageChunks.push(String(ev.part.text));
+    } else if (ev.type === "text" && (ev.part?.text || typeof ev.content === "string" || typeof ev.text === "string")) {
+      const chunk = ev.part?.text || ev.content || ev.text;
+      if (chunk) messageChunks.push(String(chunk));
     } else if (ev.type === "assistant" && ev.message?.content !== undefined) {
       const chunk = extractContentText(ev.message.content);
       if (chunk) messageChunks.push(chunk);
-    } else if (ev.type === "message_end" && ev.message?.role === "assistant" && ev.message?.content !== undefined) {
-      const chunk = extractContentText(ev.message.content);
-      if (chunk) messageChunks.push(chunk);
-    } else if (typeof ev.result === "string") {
+    } else if (ev.type === "message_end" && ev.message?.role === "assistant") {
+      if (ev.message?.content !== undefined) {
+        const chunk = extractContentText(ev.message.content);
+        if (chunk) messageChunks.push(chunk);
+      }
+      if (ev.message?.stopReason === "error" && ev.message?.errorMessage && !finalResultText) {
+        finalResultText = String(ev.message.errorMessage);
+      }
+    } else if (ev.type === "content_block_delta" && ev.delta?.type === "text_delta" && typeof ev.delta?.text === "string") {
+      deltaChunks.push(ev.delta.text);
+    } else if (
+      ev.type === "message_update" &&
+      ev.assistantMessageEvent?.type === "text_delta" &&
+      typeof ev.assistantMessageEvent?.delta === "string"
+    ) {
+      deltaChunks.push(ev.assistantMessageEvent.delta);
+    } else if ((ev.type === "response_delta" || ev.type === "delta") && typeof (ev.text ?? ev.delta) === "string") {
+      deltaChunks.push(String(ev.text ?? ev.delta));
+    } else if (
+      typeof ev.result === "string" &&
+      !NON_TEXT_EVENT_TYPES.has(ev.type) &&
+      ev.role !== "user" &&
+      ev.role !== "tool" &&
+      ev.message?.role !== "user" &&
+      ev.message?.role !== "tool"
+    ) {
       messageChunks.push(ev.result);
-    } else if (typeof ev.text === "string" && !["step_start", "system", "thinking"].includes(ev.type)) {
+    } else if (
+      typeof ev.text === "string" &&
+      !NON_TEXT_EVENT_TYPES.has(ev.type) &&
+      ev.role !== "user" &&
+      ev.role !== "tool" &&
+      ev.message?.role !== "user" &&
+      ev.message?.role !== "tool"
+    ) {
       messageChunks.push(ev.text);
     }
 
-    if (ev.usage || ev.total_cost_usd !== undefined) {
-      lastUsage = mergeUsageRecord(lastUsage, ev.usage, ev.total_cost_usd);
+    const evUsage = ev.usage || (ev.type === "message_end" ? ev.message?.usage : null);
+    if (evUsage || ev.total_cost_usd !== undefined) {
+      lastUsage = mergeUsageRecord(lastUsage, evUsage, ev.total_cost_usd);
     }
   }
 
-  const extractedText = finalResultText.trim() || messageChunks.join("\n").trim();
+  const extractedText =
+    finalResultText.trim() ||
+    messageChunks.join("\n").trim() ||
+    deltaChunks.join("").trim();
   const hasExtractedText = Boolean(extractedText);
   return {
     text: extractedText || raw,
     sessionId,
     actualModel,
+    threadLink,
     usage: lastUsage,
     structured: events,
     isError,
@@ -680,7 +869,7 @@ function extractLastJsonObjectBlock(
 }
 
 function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting) {
-  const statusStr = String(parsedJson.status || "").trim().toLowerCase();
+  const statusStr = String(parsedJson.status || parsedJson.thread?.status || "").trim().toLowerCase();
   // 实测 T3 Code v0.1.15 等待输入时 JSON 输出 status: "waiting"（同时兼容未来可能的 "needs_input"）。
   const needsInput = statusStr === "waiting" || statusStr === "needs_input";
   const isCancelled = statusStr === "cancelled" || statusStr === "canceled" || statusStr === "interrupted";
@@ -736,11 +925,13 @@ function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting) {
     : (sawEmptyStringCandidate && !needsInput && !isCancelled ? "" : raw);
   const sessionId = pickSessionId(parsedJson) || (needsInput ? stderrThreadId : "");
   const actualModel = pickModel(parsedJson);
+  const threadLink = pickThreadLink(parsedJson);
   const usage = mergeUsageRecord(null, parsedJson.usage, parsedJson.total_cost_usd);
   return {
     text,
     sessionId,
     actualModel,
+    threadLink,
     usage,
     structured: parsedJson,
     isError,
@@ -769,6 +960,7 @@ export function parseCliOutput(stdout, stderrOrOpts = "", maybeOpts = {}) {
       text: stderrText,
       sessionId: stderrThreadId,
       actualModel: "",
+      threadLink: "",
       usage: null,
       structured: null,
       isError: false,
@@ -784,6 +976,7 @@ export function parseCliOutput(stdout, stderrOrOpts = "", maybeOpts = {}) {
       text: raw,
       sessionId: stderrThreadId,
       actualModel: "",
+      threadLink: "",
       usage: null,
       structured: null,
       isError: false,
@@ -851,6 +1044,7 @@ export function parseCliOutput(stdout, stderrOrOpts = "", maybeOpts = {}) {
     text: raw,
     sessionId: stderrThreadId,
     actualModel: "",
+    threadLink: "",
     usage: null,
     structured: null,
     isError: false,
