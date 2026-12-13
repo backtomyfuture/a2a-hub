@@ -377,6 +377,16 @@ export class HubStore {
     }
   }
 
+  deleteMeta(key) {
+    const res = this.stmt("DELETE FROM meta WHERE key = ?").run(String(key));
+    return Number(res?.changes || 0) > 0;
+  }
+
+  listMetaByPrefix(prefix) {
+    const escaped = String(prefix || "").replace(/([\\_%])/g, "\\$1");
+    return this.stmt("SELECT key, value FROM meta WHERE key LIKE ? ESCAPE '\\'").all(`${escaped}%`);
+  }
+
   syncSeq() {
     const raw = this.getMeta("seq", "0");
     this._seq = Number(raw) || 0;

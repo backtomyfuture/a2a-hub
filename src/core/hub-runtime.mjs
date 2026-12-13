@@ -34,6 +34,7 @@ import { HubHealthMonitor } from "./hub-health.mjs";
 import { ExternalNotifier } from "./notifier.mjs";
 import { ensureBuiltinPlaybooks } from "./playbooks.mjs";
 import { pruneLocalArtifacts } from "./retention.mjs";
+import { RunRuntime } from "./run-runtime.mjs";
 import { ScheduleService } from "./schedules.mjs";
 import { TaskService } from "./task-service.mjs";
 import { CapabilityTelemetry } from "./telemetry.mjs";
@@ -715,11 +716,33 @@ export async function startHubRuntime({
   const taskService = new TaskService(store);
   taskService.setCoordinatorDeps({ fileStore, broker });
   const workflowService = new WorkflowService(store, taskService, { fileStore });
-  taskService.setWorkflowHook((ev, payload) => workflowService.handleTaskHook(ev, payload));
+  const runRuntime = new RunRuntime({
+    store,
+    taskService,
+    workflowService,
+    coordinatorService: taskService.coordinatorService,
+    logger,
+  });
+  taskService.setBeforeCommitTransitionHook((ev, payload, ctx) =>
+    runRuntime.recordPendingAdvanceInTx(ev, payload, ctx)
+  );
+  taskService.addTransitionListener((ev, payload, ctx) =>
+    runRuntime.handleTransitionAfterCommit(ev, payload, ctx)
+  );
+  try {
+    runRuntime.reconcilePendingAdvances();
+  } catch (err) {
+    logger?.error?.(`[a2a-hub] pending_advance startup reconcile failed: ${err?.message || err}`);
+  }
   try {
     workflowService.reconcileRunningRuns();
   } catch (err) {
     logger?.error?.(`[a2a-hub] workflow startup reconcile failed: ${err?.message || err}`);
+  }
+  try {
+    runRuntime.reconcilePendingAdvances();
+  } catch (err) {
+    logger?.error?.(`[a2a-hub] pending_advance post-reconcile failed: ${err?.message || err}`);
   }
   const webhooks = new WebhookDispatcher(store, { hubUrlResolver: resolvePublicUrl });
   // 审批相关开关在控制台可改（写 app.env），每次使用时重读，无需重启
@@ -791,6 +814,7 @@ export async function startHubRuntime({
     store,
     taskService,
     workflowService,
+    runRuntime,
     broker,
     controllerPresence,
     oauthService,
@@ -865,6 +889,11 @@ export async function startHubRuntime({
       logger?.error?.(`[a2a-hub] expireApprovals failed: ${err?.message || err}`);
     }
     try {
+      runRuntime.reconcilePendingAdvances();
+    } catch (err) {
+      logger?.error?.(`[a2a-hub] pending_advance reconcile failed: ${err?.message || err}`);
+    }
+    try {
       workflowService.reconcileRunningRuns();
     } catch (err) {
       logger?.error?.(`[a2a-hub] workflow reconcile failed: ${err?.message || err}`);
@@ -901,6 +930,9 @@ export async function startHubRuntime({
   };
 
   const maintenanceTimer = setInterval(() => {
+    try {
+      runRuntime.reconcilePendingAdvances();
+    } catch {}
     try {
       store.pruneIdempotency();
       store.pruneUnusedOAuthClients();
@@ -987,6 +1019,7 @@ export async function startHubRuntime({
     store,
     taskService,
     workflowService,
+    runRuntime,
     broker,
     controllerPresence,
     oauthService,
