@@ -1,6 +1,8 @@
-// Agent 实证能力遥测（CapabilityTelemetry）：基于最近 50 条终态任务的滑动窗口统计
+// Agent 实证能力遥测（CapabilityTelemetry）：基于「任务类别 × Worker × 模型」三维滑动窗口统计
 // 实时计算接单延迟 (pickup p50)、执行耗时 (exec p50/p95)、成功率、有效回执率与连续失败退化状态，
-// 供 Playbook 推荐、Coordinator 路由与 MCP/Web 控制台展示使用。
+// 供 Playbook 推荐、Coordinator 路由、CLI 与 Web 控制台展示使用。
+
+import { evaluateReceiptQuality } from "./task-present.mjs";
 
 const DEFAULT_WINDOW_SIZE = 50;
 const DEGRADED_FAILURE_STREAK = 3;
@@ -10,23 +12,139 @@ const TERMINAL_OUTCOME_STATES = new Set(["completed", "failed"]);
 const FAILURE_OUTCOME_STATES = new Set(["failed"]);
 const MAX_SEEN_TASK_IDS = 2000;
 
-function hasNonEmptyReceipt(taskOrRow) {
-  if (!taskOrRow || taskOrRow.state !== "completed") return false;
-  let receipt = taskOrRow.receipt;
-  if (!receipt && typeof taskOrRow.receipt_json === "string" && taskOrRow.receipt_json.trim()) {
+export const VALID_TASK_CATEGORIES = ["coding", "research", "review", "browser", "quick", "general"];
+const VALID_TASK_CATEGORY_SET = new Set(VALID_TASK_CATEGORIES);
+
+export const STEP_KEY_CATEGORY_MAP = {
+  plan: "coding",
+  code: "coding",
+  ui: "coding",
+  verify: "review",
+  review: "review",
+  perspectives: "review",
+  compare: "review",
+  gather: "research",
+  synthesize: "research",
+  research: "research",
+};
+
+const UPSTREAM_SECTION_RE =
+  /\n(?:###\s*(?:上游|前序|历史|汇总|背景|前情|交付物|上下文)|【(?:上游步骤|上一步|检查\s*\/\s*验收环节反馈|退回修改意见|机主确认补充说明|已确认决策|确定性门控条件|前序|历史上下文)[^】]*】)/;
+const EXPLICIT_BROWSER_ACTION_RE =
+  /(?:网页自动化|网页操作|页面截图|网页截图|打开网页|填表|点击按钮|浏览器操作|爬虫|\b(?:ego-browser|tabbit|scrape|crawler|webpage)\b)/i;
+const BROWSER_TOOL_RE = /(?:浏览器|\b(?:browser|playwright|puppeteer|chromium|selenium)\b)/i;
+const STRONG_CODING_VERB_RE =
+  /(?:修复|实现|重构|调试|编写代码|写代码|单测|单元测试|\b(?:fix|implement|refactor|debug|patch|flake|build)\b)/i;
+const EXPLICIT_REVIEW_RE =
+  /(?:代码审查|独立审查|独立复审|对抗审查|方案评审|多视角评审|安全审计|审查|评审|复审|验收|挑刺|审计|\b(?:code\s+review|pr\s+review|review|audit|critique|perspectives)\b)/i;
+const CODING_RE =
+  /(?:代码|编码|开发|实现|修复|重构|调试|单测|单元测试|编译|构建|脚本|函数|接口|\b(?:bug|fix|implement|refactor|debug|code|coding|programming|typescript|javascript|python|rust|golang|git|commit|patch|sql|api|cli|test|tests|npm|pytest)\b)/i;
+const SOFT_REVIEW_RE = /(?:复核|代码检查|安全检查|\b(?:verify|verification|inspect)\b)/i;
+const RESEARCH_RE =
+  /(?:调研|研究|检索|搜集|资料|报告|分析|综述|总结|汇总|对比调研|文献|竞品|\b(?:research|investigate|survey|analyze|analysis|synthesize|gather|report|benchmark|literature)\b)/i;
+const QUICK_RE =
+  /(?:查询|查一下|检查|状态|健康|翻译|简报|通知|提醒|你好|\b(?:ping|health|status|check|translate|lookup|count|list|echo|hello|hi)\b)/i;
+
+function parseParamsSafe(taskOrRow) {
+  if (taskOrRow?.params && typeof taskOrRow.params === "object" && !Array.isArray(taskOrRow.params)) {
+    return taskOrRow.params;
+  }
+  if (typeof taskOrRow?.params_json === "string" && taskOrRow.params_json.trim()) {
     try {
-      receipt = JSON.parse(taskOrRow.receipt_json);
+      const parsed = JSON.parse(taskOrRow.params_json);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
     } catch {
-      receipt = null;
+      return {};
     }
   }
+  return {};
+}
+
+function parseReceiptSafe(taskOrRow) {
+  if (taskOrRow?.receipt && typeof taskOrRow.receipt === "object") {
+    return taskOrRow.receipt;
+  }
+  if (typeof taskOrRow?.receipt_json === "string" && taskOrRow.receipt_json.trim()) {
+    try {
+      const parsed = JSON.parse(taskOrRow.receipt_json);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function extractClassificationHead(title, inputText) {
+  const t = String(title || "").trim();
+  const rawInput = String(inputText || "").trim();
+  // 仅截取上游上下文注入之前的指令前缀（上限 600 字），防止工作流前序长文本劫持当前步分类
+  const cutIdx = rawInput.search(UPSTREAM_SECTION_RE);
+  const cleanInput = (cutIdx >= 0 ? rawInput.slice(0, cutIdx) : rawInput).slice(0, 600);
+  return {
+    title: t,
+    headText: t && cleanInput ? `${t}\n${cleanInput}` : (t || cleanInput),
+    headLen: t.length + cleanInput.length,
+  };
+}
+
+// 轻量确定性任务分类器（零 LLM、零新表）：
+// 1) 显式 params.task_category / params.category
+// 2) step_key 语义映射
+// 3) 仅基于标题与指令前缀的有界关键词及结构信号（避免上游注入文本、URL 或模糊词误分类）
+// 4) 兜底 general
+export function classifyTaskCategory(taskOrRow) {
+  if (!taskOrRow || typeof taskOrRow !== "object") return "general";
+  const params = parseParamsSafe(taskOrRow);
+
+  const explicit = String(params.task_category ?? params.category ?? "").trim().toLowerCase();
+  if (explicit && VALID_TASK_CATEGORY_SET.has(explicit)) {
+    return explicit;
+  }
+
+  const stepKey = String(taskOrRow.step_key ?? params.step_key ?? params._step_key ?? "").trim().toLowerCase();
+  if (stepKey && STEP_KEY_CATEGORY_MAP[stepKey]) {
+    return STEP_KEY_CATEGORY_MAP[stepKey];
+  }
+
+  const { headText, headLen } = extractClassificationHead(taskOrRow.title, taskOrRow.input_text);
+  const workspace = String(taskOrRow.workspace || "").trim();
+  const isolation = String(params.isolation || "").trim().toLowerCase();
+
+  if (isolation === "worktree") return "coding";
+  if (EXPLICIT_BROWSER_ACTION_RE.test(headText)) return "browser";
+  const hasExplicitReview = EXPLICIT_REVIEW_RE.test(headText);
+  const hasStrongCoding = STRONG_CODING_VERB_RE.test(headText);
+  if (hasExplicitReview && !hasStrongCoding) return "review";
+  if (BROWSER_TOOL_RE.test(headText) && !hasStrongCoding && !hasExplicitReview) return "browser";
+  if (CODING_RE.test(headText)) return "coding";
+  if (SOFT_REVIEW_RE.test(headText)) return "review";
+  if (RESEARCH_RE.test(headText)) return "research";
+  if (workspace) return "coding";
+  if (headLen > 0 && headLen < 120 && QUICK_RE.test(headText)) return "quick";
+  return "general";
+}
+
+function extractTaskModel(taskOrRow) {
+  const direct = String(taskOrRow?.model || "").trim();
+  if (direct) return direct;
+  const receipt = parseReceiptSafe(taskOrRow);
+  if (receipt && typeof receipt === "object") {
+    const fromMeta = typeof receipt.meta?.actual_model === "string" ? receipt.meta.actual_model.trim() : "";
+    if (fromMeta) return fromMeta;
+    const fromData = typeof receipt.data?.actual_model === "string" ? receipt.data.actual_model.trim() : "";
+    if (fromData) return fromData;
+  }
+  return "";
+}
+
+function hasNonEmptyReceipt(taskOrRow) {
+  if (!taskOrRow || taskOrRow.state !== "completed") return false;
+  const receipt = parseReceiptSafe(taskOrRow);
   if (!receipt || typeof receipt !== "object") return false;
-  if (typeof receipt.text === "string" && receipt.text.trim()) return true;
-  if (typeof receipt.summary === "string" && receipt.summary.trim()) return true;
   if (Array.isArray(receipt.artifacts) && receipt.artifacts.length > 0) return true;
-  if (Array.isArray(receipt.deliverables) && receipt.deliverables.length > 0) return true;
-  if (Array.isArray(receipt.attachments) && receipt.attachments.length > 0) return true;
-  return false;
+  const params = parseParamsSafe(taskOrRow);
+  return evaluateReceiptQuality({ ...taskOrRow, receipt, params }) !== "empty";
 }
 
 function toSample(taskOrRow) {
@@ -119,13 +237,106 @@ function summarizeSamples(samples) {
   };
 }
 
+// 目标级效率汇总纯函数（零新表）：从已有 tasks 与 workflowRuns 计算任务浪费率、门控跳过步数、墙钟耗时、费用与人工介入数。
+export function computeGoalEfficiencyMetrics({ tasks = [], workflowRuns = [] } = {}) {
+  const taskList = Array.isArray(tasks) ? tasks.filter(Boolean) : [];
+  const runList = Array.isArray(workflowRuns) ? workflowRuns.filter(Boolean) : [];
+
+  let completedTasks = 0;
+  let failedTasks = 0;
+  let wastedTasks = 0;
+  let totalCostUsd = 0;
+  let humanInterventions = 0;
+  let minCreatedAt = null;
+  let maxEndedAt = null;
+
+  const trackTime = (created, ended) => {
+    const c = Number(created);
+    if (Number.isFinite(c) && c > 0) {
+      minCreatedAt = minCreatedAt === null ? c : Math.min(minCreatedAt, c);
+    }
+    const e = Number(ended);
+    if (Number.isFinite(e) && e > 0) {
+      maxEndedAt = maxEndedAt === null ? e : Math.max(maxEndedAt, e);
+    }
+  };
+
+  for (const t of taskList) {
+    const st = String(t.state || "");
+    if (st === "completed") completedTasks += 1;
+    if (st === "failed") failedTasks += 1;
+    if (st === "failed" || st === "canceled" || st === "rejected" || (st === "completed" && !hasNonEmptyReceipt(t))) {
+      wastedTasks += 1;
+    }
+
+    const receipt = parseReceiptSafe(t);
+    const rawCost =
+      receipt?.meta?.cost_usd ??
+      receipt?.cost_usd ??
+      receipt?.usage?.cost_usd ??
+      0;
+    const costNum = Number(rawCost);
+    if (Number.isFinite(costNum) && costNum > 0) {
+      totalCostUsd += costNum;
+    }
+
+    const hadBlockedMsg =
+      Array.isArray(t.messages) &&
+      t.messages.some((m) => ["input-required", "auth-required", "question", "auth_request"].includes(m?.kind));
+    if (st === "input-required" || st === "auth-required" || hadBlockedMsg) {
+      humanInterventions += 1;
+    }
+
+    trackTime(t.created_at, t.completed_at ?? t.updated_at);
+  }
+
+  let skippedStepsByGate = 0;
+  for (const r of runList) {
+    trackTime(r.created_at, r.completed_at ?? r.updated_at);
+    const stepStates = Array.isArray(r.step_states) ? r.step_states : [];
+    for (const ss of stepStates) {
+      if (!ss || ss.status !== "skipped") continue;
+      // 优先只信精确标记 skipped_by_gate === true；对旧版本落盘的历史 run（字段缺失）仅匹配系统确定性早退文案
+      const reasonStr = String(ss.skip_reason || "");
+      const isGateSkip =
+        ss.skipped_by_gate === true ||
+        (ss.skipped_by_gate === undefined &&
+          (reasonStr.includes("判定无需继续") || reasonStr.includes("确定性门控")));
+      if (isGateSkip) skippedStepsByGate += 1;
+    }
+  }
+
+  const totalTasks = taskList.length;
+  const redundantCallRatio = totalTasks > 0 ? Number((wastedTasks / totalTasks).toFixed(4)) : 0;
+  const wallClockMs =
+    minCreatedAt !== null && maxEndedAt !== null && maxEndedAt >= minCreatedAt
+      ? Math.round(maxEndedAt - minCreatedAt)
+      : 0;
+
+  return {
+    total_tasks: totalTasks,
+    completed_tasks: completedTasks,
+    failed_tasks: failedTasks,
+    wasted_tasks: wastedTasks,
+    redundant_call_ratio: redundantCallRatio,
+    skipped_steps_by_gate: skippedStepsByGate,
+    wall_clock_ms: wallClockMs,
+    total_cost_usd: Math.round(totalCostUsd * 1e6) / 1e6,
+    human_interventions: humanInterventions,
+  };
+}
+
 export class CapabilityTelemetry {
   constructor({ windowSize = DEFAULT_WINDOW_SIZE } = {}) {
     this.windowSize = Math.max(5, Math.trunc(Number(windowSize) || DEFAULT_WINDOW_SIZE));
     this._agentWindows = new Map(); // agent_id -> Sample[]（按时间从旧到新）
     this._modelWindows = new Map(); // `${agent_id}::${model}` -> Sample[]
+    this._categoryWindows = new Map(); // `${agent_id}::cat::${category}` -> Sample[]
+    this._categoryModelWindows = new Map(); // `${agent_id}::cat::${category}::${model}` -> Sample[]
     this._agentCache = new Map(); // agent_id -> summary
     this._modelCache = new Map(); // `${agent_id}::${model}` -> summary
+    this._categoryCache = new Map(); // `${agent_id}::cat::${category}` -> summary
+    this._categoryModelCache = new Map(); // `${agent_id}::cat::${category}::${model}` -> summary
     this._seenTaskIds = new Set();
   }
 
@@ -149,18 +360,49 @@ export class CapabilityTelemetry {
     cache.delete(key);
   }
 
-  // 启动期单次查询近 1000 条终态任务预热滑动窗口（按时间正序回放，确保连续失败计数精确反映最新连败）。
+  _recordSample(rowOrTask) {
+    const sample = toSample(rowOrTask);
+    const agentId = String(rowOrTask.to_agent_id);
+    const model = extractTaskModel(rowOrTask);
+    const category = classifyTaskCategory(rowOrTask);
+
+    this._pushToWindow(this._agentWindows, this._agentCache, agentId, sample);
+    if (model) {
+      this._pushToWindow(this._modelWindows, this._modelCache, `${agentId}::${model}`, sample);
+    }
+    this._pushToWindow(this._categoryWindows, this._categoryCache, `${agentId}::cat::${category}`, sample);
+    if (model) {
+      this._pushToWindow(
+        this._categoryModelWindows,
+        this._categoryModelCache,
+        `${agentId}::cat::${category}::${model}`,
+        sample
+      );
+    }
+  }
+
+  // 启动期单次查询近 1000 条终态任务预热三维滑动窗口（按时间正序回放，确保连续失败计数精确反映最新连败）。
   warmup(store) {
     this._agentWindows.clear();
     this._modelWindows.clear();
+    this._categoryWindows.clear();
+    this._categoryModelWindows.clear();
     this._agentCache.clear();
     this._modelCache.clear();
+    this._categoryCache.clear();
+    this._categoryModelCache.clear();
     this._seenTaskIds.clear();
 
     if (!store?.db) return 0;
+    let stepKeyCol = "";
+    try {
+      const cols = new Set(store.db.prepare("PRAGMA table_info(tasks)").all().map((c) => c.name));
+      if (cols.has("step_key")) stepKeyCol = ", step_key";
+    } catch {}
+
     const rows = store.db
       .prepare(
-        "SELECT id, to_agent_id, model, state, created_at, claimed_at, completed_at, receipt_json FROM tasks WHERE state IN ('completed', 'failed') ORDER BY updated_at DESC LIMIT 1000"
+        `SELECT id, to_agent_id, model, state, title, input_text, params_json, workspace${stepKeyCol}, created_at, claimed_at, completed_at, receipt_json FROM tasks WHERE state IN ('completed', 'failed') ORDER BY updated_at DESC LIMIT 1000`
       )
       .all();
 
@@ -169,13 +411,7 @@ export class CapabilityTelemetry {
       const row = rows[i];
       if (!row?.to_agent_id || !TERMINAL_OUTCOME_STATES.has(row.state)) continue;
       if (row.id) this._seenTaskIds.add(String(row.id));
-      const sample = toSample(row);
-      const agentId = String(row.to_agent_id);
-      this._pushToWindow(this._agentWindows, this._agentCache, agentId, sample);
-      const model = String(row.model || "").trim();
-      if (model) {
-        this._pushToWindow(this._modelWindows, this._modelCache, `${agentId}::${model}`, sample);
-      }
+      this._recordSample(row);
     }
     return rows.length;
   }
@@ -192,13 +428,7 @@ export class CapabilityTelemetry {
       }
     }
 
-    const sample = toSample(task);
-    const agentId = String(task.to_agent_id);
-    this._pushToWindow(this._agentWindows, this._agentCache, agentId, sample);
-    const model = String(task.model || "").trim();
-    if (model) {
-      this._pushToWindow(this._modelWindows, this._modelCache, `${agentId}::${model}`, sample);
-    }
+    this._recordSample(task);
     return true;
   }
 
@@ -224,5 +454,74 @@ export class CapabilityTelemetry {
       this._modelCache.set(key, cached);
     }
     return { ...cached };
+  }
+
+  getCategoryTelemetry(agentId, category) {
+    const aid = String(agentId || "").trim();
+    const cat = String(category || "").trim().toLowerCase();
+    if (!aid || !cat) return summarizeSamples(null);
+    const key = `${aid}::cat::${cat}`;
+    let cached = this._categoryCache.get(key);
+    if (!cached) {
+      cached = summarizeSamples(this._categoryWindows.get(key) || []);
+      this._categoryCache.set(key, cached);
+    }
+    return { ...cached };
+  }
+
+  getCategoryModelTelemetry(agentId, category, model) {
+    const aid = String(agentId || "").trim();
+    const cat = String(category || "").trim().toLowerCase();
+    const m = String(model || "").trim();
+    if (!aid || !cat || !m) return summarizeSamples(null);
+    const key = `${aid}::cat::${cat}::${m}`;
+    let cached = this._categoryModelCache.get(key);
+    if (!cached) {
+      cached = summarizeSamples(this._categoryModelWindows.get(key) || []);
+      this._categoryModelCache.set(key, cached);
+    }
+    return { ...cached };
+  }
+
+  getAgentCategoryBreakdown(agentId) {
+    const aid = String(agentId || "").trim();
+    if (!aid) return {};
+    const out = {};
+    for (const cat of VALID_TASK_CATEGORIES) {
+      const sum = this.getCategoryTelemetry(aid, cat);
+      if (sum.sample_count > 0) {
+        out[cat] = sum;
+      }
+    }
+    return out;
+  }
+
+  // 严格分层回退选路查询：category_model (n>=minSamples) -> category (n>=minSamples) -> model (n>=minSamples) -> agent
+  resolveRoutingTelemetry(agentId, { category = "", model = "", minSamples = 3 } = {}) {
+    const aid = String(agentId || "").trim();
+    const cat = String(category || "").trim().toLowerCase();
+    const m = String(model || "").trim();
+    const minN = Math.max(1, Math.trunc(Number(minSamples) || 3));
+
+    if (aid && cat && m) {
+      const cm = this.getCategoryModelTelemetry(aid, cat, m);
+      if (cm.sample_count >= minN) {
+        return { ...cm, scope: "category_model", category: cat, model: m };
+      }
+    }
+    if (aid && cat) {
+      const c = this.getCategoryTelemetry(aid, cat);
+      if (c.sample_count >= minN) {
+        return { ...c, scope: "category", category: cat, model: m };
+      }
+    }
+    if (aid && m) {
+      const mod = this.getModelTelemetry(aid, m);
+      if (mod.sample_count >= minN) {
+        return { ...mod, scope: "model", category: cat, model: m };
+      }
+    }
+    const ag = this.getAgentTelemetry(aid);
+    return { ...ag, scope: "agent", category: cat, model: m };
   }
 }

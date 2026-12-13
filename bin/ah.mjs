@@ -7,7 +7,12 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { parseSimpleFlags } from "../src/cli/flags.mjs";
+import {
+  CLIENT_REQUEST_COMMANDS,
+  OFFLINE_COMMANDS,
+  parseSimpleFlags,
+  shouldReexecWithProxy,
+} from "../src/cli/flags.mjs";
 
 const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 let _cachedVersion = "";
@@ -23,19 +28,39 @@ function readPackageVersion() {
   return _cachedVersion;
 }
 
+function formatTelemetryDuration(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return "-";
+  if (n < 1000) return `${Math.round(n)}ms`;
+  const sec = n / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const min = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `${min}m${rem}s`;
+}
+
+// 与真实客户端共用 readLiveHubUrl 解析目标地址，确保绝不会因多源分歧误跳远端 Hub 的代理重拉起。
+async function resolveTargetHubUrlForProxy(configDir, flags = {}) {
+  if (typeof flags.hub === "string" && flags.hub.trim()) {
+    return flags.hub.trim();
+  }
+  try {
+    const { readLiveHubUrl } = await import("../src/core/config.mjs");
+    return String(readLiveHubUrl(configDir) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
 // 若环境配置了 HTTP(S)_PROXY 且尚未启用 NODE_USE_ENV_PROXY=1，自动原地重启使内置 fetch 生效。
-// 仅对确实需要走网络/启动守护进程的子命令触发，避免离线命令（--version / --help / workers / service）双进程冷启动。
-function maybeReexecWithProxy() {
-  if (process.env.NODE_USE_ENV_PROXY === "1" || process.env.__AH_PROXY_REEXEC === "1") return;
-  const hasProxy = Boolean(
-    process.env.HTTPS_PROXY ||
-    process.env.https_proxy ||
-    process.env.HTTP_PROXY ||
-    process.env.http_proxy ||
-    process.env.ALL_PROXY ||
-    process.env.all_proxy
-  );
-  if (!hasProxy) return;
+// 仅对需要走代理/启动守护进程的子命令触发，避免离线命令与本地回环客户端请求双进程冷启动。
+async function maybeReexecWithProxy({ cmd, flags, configDir } = {}) {
+  // 无代理环境或已重拉起时零额外导入立即返回
+  if (!shouldReexecWithProxy({ cmd, hubUrl: "", env: process.env })) return;
+  if (CLIENT_REQUEST_COMMANDS.has(cmd)) {
+    const hubUrl = await resolveTargetHubUrlForProxy(configDir, flags);
+    if (!shouldReexecWithProxy({ cmd, hubUrl, env: process.env })) return;
+  }
   const res = spawnSync(process.execPath, process.argv.slice(1), {
     stdio: "inherit",
     windowsHide: true,
@@ -114,7 +139,8 @@ const HELP_COMMANDS = {
       安装、检查或卸载开机自启后台服务`,
   doctor: `  ah doctor [--config <dir>]
       只读自检配置、权限、本地 CLI 与 Hub 连通性`,
-  agents: `  ah agents [list | pause <id> | resume <id>]`,
+  agents: `  ah agents [list [--json] [--enabled] [--online] [--category <coding|research|review|browser|quick|general>] | pause <id> | resume <id>]
+      说明：--category 仅切换文本输出中优先展示的类别遥测统计，不过滤 Agent 列表`,
   workers: `  ah workers <list | scan [--probe-models] | add | remove> [...]
       管理本机 workers.json 可执行 Worker 列表（查看、增量扫描新 CLI、新增、移除）`,
   task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
@@ -264,7 +290,7 @@ async function runDaemon({ configDir, flags = {} }) {
   }
 }
 
-const OFFLINE_COMMANDS = new Set(["workers", "service", "mcp"]);
+const VALID_CLI_CATEGORIES = new Set(["coding", "research", "review", "browser", "quick", "general"]);
 
 async function main() {
   const argv = process.argv.slice(2);
@@ -281,15 +307,15 @@ async function main() {
     return 0;
   }
 
-  if (!OFFLINE_COMMANDS.has(cmd)) {
-    maybeReexecWithProxy();
-  }
-
   const configDir = flags.config
     ? path.resolve(String(flags.config))
     : (process.env.AH_HOME && process.env.AH_HOME.trim()
         ? path.resolve(process.env.AH_HOME.trim())
         : path.join(os.homedir(), ".a2a-hub"));
+
+  if (!OFFLINE_COMMANDS.has(cmd)) {
+    await maybeReexecWithProxy({ cmd, flags, configDir });
+  }
   const appDir = APP_DIR;
 
   if (cmd === "up") {
@@ -447,11 +473,72 @@ async function main() {
       token: resolveClientToken(configDir, { explicitToken: flags.token, prefer: "auto" }),
     });
     if (sub === "list") {
-      const r = await client.listAgents();
-      for (const a of r.agents || []) {
+      let category = "";
+      if (flags.category !== undefined) {
+        if (flags.category === true || !String(flags.category).trim()) {
+          throw new Error("--category 需要指定类别 (coding/research/review/browser/quick/general)");
+        }
+        category = String(flags.category).trim().toLowerCase();
+        if (!VALID_CLI_CATEGORIES.has(category)) {
+          throw new Error(`未知 --category "${flags.category}"（可选: coding/research/review/browser/quick/general）`);
+        }
+      }
+      const r = await client.listAgents({
+        enabled: Boolean(flags.enabled),
+        online: Boolean(flags.online),
+      });
+      const agents = Array.isArray(r?.agents) ? r.agents : [];
+      if (flags.json) {
+        console.log(JSON.stringify({ ok: true, count: agents.length, agents }, null, 2));
+        return 0;
+      }
+      for (const a of agents) {
         const status = !a.enabled ? "PAUSED" : a.command_error ? "ERROR" : a.online ? "ONLINE" : "OFFLINE";
         const errSuffix = a.command_error ? `  [异常: ${a.command_error}]` : "";
-        console.log(`${a.id.padEnd(28)} ${status.padEnd(8)} ${a.role.padEnd(7)} ${a.name} — ${a.summary}${errSuffix}`);
+        console.log(`${String(a.id || "").padEnd(28)} ${status.padEnd(8)} ${String(a.role || "").padEnd(7)} ${a.name} — ${a.summary || ""}${errSuffix}`);
+
+        const details = [];
+        const modelStr = a.default_model || (a.detected_model ? `${a.detected_model}(终端默认)` : "终端默认");
+        details.push(`模型: ${modelStr}`);
+        const thinkLevels = Array.isArray(a.thinking_levels) ? a.thinking_levels.filter(Boolean) : [];
+        if (thinkLevels.length || a.default_thinking) {
+          const thinkDesc = [a.default_thinking ? `默认=${a.default_thinking}` : "", thinkLevels.join("/")]
+            .filter(Boolean)
+            .join(" ");
+          details.push(`思考: ${thinkDesc}`);
+        }
+        const ws = Array.isArray(a.workspaces) ? a.workspaces.filter(Boolean) : [];
+        if (ws.length) {
+          const shownWs = ws.slice(0, 6).join(", ");
+          const moreWs = ws.length > 6 ? ` 等共${ws.length}个` : ` (共${ws.length}个)`;
+          details.push(`工作区: ${shownWs}${moreWs}`);
+        }
+        const qDepth = Number(a.queue_depth || 0);
+        const dl = a.device_load;
+        if (dl && typeof dl === "object") {
+          details.push(`队列: ${qDepth} (设备并发 ${Number(dl.active || 0)}/${Number(dl.max_concurrent || 0)})`);
+        } else if (qDepth > 0) {
+          details.push(`队列: ${qDepth}`);
+        }
+        const catTel = category ? a.telemetry?.by_category?.[category] : null;
+        const useCatTel = Boolean(catTel && catTel.sample_count > 0);
+        const activeTel = useCatTel ? catTel : a.telemetry;
+        if (activeTel && activeTel.sample_count > 0) {
+          const scopeTag = useCatTel ? `实测[${category}]` : "实测";
+          const ratePct = Math.round(Number(activeTel.success_rate ?? 1) * 100);
+          const p50Str = activeTel.exec_p50_ms != null ? formatTelemetryDuration(activeTel.exec_p50_ms) : "-";
+          const degStr = activeTel.health_status === "degraded" ? " ⚠️ degraded" : "";
+          details.push(`${scopeTag}: 成功率${ratePct}%/p50=${p50Str} (n=${activeTel.sample_count})${degStr}`);
+        }
+        const blocking = Array.isArray(a.constraints)
+          ? a.constraints.filter((c) => c && c.severity === "blocking").map((c) => c.message || c.code).filter(Boolean)
+          : [];
+        if (blocking.length) {
+          details.push(`⚠️ 阻断约束: ${blocking.join("；")}`);
+        }
+        if (details.length) {
+          console.log(`  ${details.join(" | ")}`);
+        }
       }
       return 0;
     }

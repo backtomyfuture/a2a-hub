@@ -14,7 +14,7 @@ import {
   normalizeCoordinatorConfig,
 } from "./coordinator-service.mjs";
 import { makeHttpError } from "./errors.mjs";
-import { normalizePlaybookSteps } from "./playbooks.mjs";
+import { normalizeGateRule, normalizePlaybookSteps } from "./playbooks.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 import { validateWorkspaceName } from "./workspace.mjs";
 import {
@@ -84,7 +84,7 @@ function canonicalCheckTarget(chk, params = {}) {
   );
 }
 
-const HUB_STEP_ALLOWED_KEYS = new Set(["name", "agents", "instruction", "gate", "model", "thinking_level", "workspace"]);
+const HUB_STEP_ALLOWED_KEYS = new Set(["name", "agents", "instruction", "gate", "gate_rule", "model", "thinking_level", "workspace"]);
 export const DEPRECATED_HUB_TEMPLATE_KEYS = new Set([
   "mode",
   "playbook_id",
@@ -208,6 +208,7 @@ export class ScheduleService {
       is_summarize: st.key === "summarize",
       agents: [...st.agents],
       gate: Boolean(st.gate),
+      ...(st.gate_rule ? { gate_rule: st.gate_rule } : {}),
       configured_model: st.model || "",
       configured_thinking: st.thinking_level || "",
       targets: st.agents.map((aid) => {
@@ -322,6 +323,7 @@ export class ScheduleService {
           confirm_after: false,
           optional: false,
           gate: Boolean(st?.gate),
+          ...(st?.gate_rule ? { gate_rule: normalizeGateRule(st.gate_rule) } : {}),
           model: String(st?.model || "").trim(),
           thinking_level: normalizeThinkingLevel(st?.thinking_level ?? "", { strict: false }),
           ...(st?.workspace ? { workspace: String(st.workspace).trim() } : {}),
@@ -1217,11 +1219,15 @@ export class ScheduleService {
         const stepWorkspace = raw.workspace !== undefined && raw.workspace !== null
           ? validateWorkspaceName(assertOptionalString(raw.workspace, `第 ${idx + 1} 步工作区`, "invalid_workspace"))
           : "";
+        const stepGateRule = raw.gate_rule !== undefined && raw.gate_rule !== null
+          ? normalizeGateRule(raw.gate_rule)
+          : null;
         return {
           name: stepName,
           agents: dedupAgents,
           instruction: stepInstr,
           ...(raw.gate === true ? { gate: true } : {}),
+          ...(stepGateRule ? { gate_rule: stepGateRule } : {}),
           ...(stepModel ? { model: stepModel } : {}),
           ...(stepThinking ? { thinking_level: stepThinking } : {}),
           ...(stepWorkspace ? { workspace: stepWorkspace } : {}),
@@ -1253,6 +1259,7 @@ export class ScheduleService {
       agents: [...ns.default_agents],
       instruction: ns.instruction,
       ...(ns.gate ? { gate: true } : {}),
+      ...(ns.gate_rule ? { gate_rule: ns.gate_rule } : {}),
       ...(ns.model ? { model: ns.model } : {}),
       ...(ns.thinking_level ? { thinking_level: ns.thinking_level } : {}),
       ...(ns.workspace ? { workspace: ns.workspace } : {}),

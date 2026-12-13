@@ -9,7 +9,7 @@ import { GatewayClient } from "./gateway-client.mjs";
 import { parseSimpleFlags } from "../cli/flags.mjs";
 import { loadConfigJson, readLiveHubUrl, resolveClientToken } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
-import { normalizeFlowAction } from "../core/task-service.mjs";
+import { normalizeFlowAction } from "../core/task-present.mjs";
 import { extractHubFileId, guessMimeByFilename } from "../store/files.mjs";
 
 export async function uploadLocalAttachments(client, rawAttach, { taskId = null } = {}) {

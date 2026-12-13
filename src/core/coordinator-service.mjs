@@ -34,6 +34,7 @@ import {
   resolveEffectiveFlowAction,
 } from "./task-present.mjs";
 import { isThinkingEmbeddedInModel, normalizeThinkingLevel } from "./thinking.mjs";
+import { classifyTaskCategory } from "./telemetry.mjs";
 import { DEFAULT_AGENT_TEMPLATES, resolveTemplateConnectMode } from "../templates/index.mjs";
 
 export { HANDOFF_INLINE_LIMIT, HANDOFF_PREVIEW_LEN, HANDOFF_TTL_MS };
@@ -593,12 +594,36 @@ export class CoordinatorService {
     return Boolean(agent?.last_seen_at && now - Number(agent.last_seen_at) < 90_000);
   }
 
-  _listAvailableSubAgents({ coordinatorAgentId, allowedAgents = null, now = Date.now() } = {}) {
+  _listAvailableSubAgents({ coordinatorAgentId, allowedAgents = null, taskCategory = "", now = Date.now() } = {}) {
     const agents = this.store.listAgents({ enabled: true });
     const devices = this.store.listDevices();
     const devMap = new Map(devices.map((d) => [d.id, d]));
     const allowedSet = Array.isArray(allowedAgents) && allowedAgents.length ? new Set(allowedAgents) : null;
     const telEngine = this.store?._telemetry || null;
+
+    const queueMap = new Map();
+    const workingAgentSet = new Set();
+    try {
+      const qRows = this._stmt(
+        "SELECT to_agent_id, state, COUNT(*) AS cnt FROM tasks WHERE state IN ('submitted', 'working') GROUP BY to_agent_id, state"
+      ).all();
+      for (const r of qRows) {
+        const aid = String(r.to_agent_id || "");
+        if (!aid) continue;
+        const cnt = Number(r.cnt || 0);
+        queueMap.set(aid, (queueMap.get(aid) || 0) + cnt);
+        if (r.state === "working" && cnt > 0) {
+          workingAgentSet.add(aid);
+        }
+      }
+    } catch {}
+
+    const activeCountByDevice = new Map();
+    for (const ag of agents) {
+      if (ag?.device_id && workingAgentSet.has(ag.id)) {
+        activeCountByDevice.set(ag.device_id, (activeCountByDevice.get(ag.device_id) || 0) + 1);
+      }
+    }
 
     return agents
       .filter((a) => {
@@ -613,6 +638,7 @@ export class CoordinatorService {
         return true;
       })
       .map((a) => {
+        const dev = a.device_id ? devMap.get(a.device_id) : null;
         const models = resolveAgentAvailableModels(a)
           .map((m) => sanitizeSingleLine(m, 80))
           .filter(Boolean);
@@ -650,6 +676,20 @@ export class CoordinatorService {
         const supportsResume = Boolean(cliSpec?.resumeCommand);
         const rawTel = telEngine && typeof telEngine.getAgentTelemetry === "function" ? telEngine.getAgentTelemetry(a.id) : null;
         const agentTelemetry = rawTel && rawTel.sample_count >= 2 ? rawTel : null;
+        const effectiveModelHint = String(a.default_model || a.detected_model || "").trim();
+        const rawRoutedTel =
+          telEngine && typeof telEngine.resolveRoutingTelemetry === "function"
+            ? telEngine.resolveRoutingTelemetry(a.id, {
+                category: taskCategory,
+                model: effectiveModelHint,
+                minSamples: 3,
+              })
+            : rawTel;
+        const routingTelemetry = rawRoutedTel && rawRoutedTel.sample_count >= 2 ? rawRoutedTel : null;
+        const queueDepth = Number(queueMap.get(a.id) || 0);
+        const deviceLoad = dev
+          ? { active: activeCountByDevice.get(dev.id) || 0, max_concurrent: Number(dev.max_concurrent || 4) }
+          : null;
         return {
           id: a.id,
           name: sanitizeSingleLine(a.name || a.id, 40) || a.id,
@@ -664,7 +704,10 @@ export class CoordinatorService {
           tools,
           blocking_constraints: blockingConstraints,
           supports_resume: supportsResume,
+          queue_depth: queueDepth,
+          device_load: deviceLoad,
           telemetry: agentTelemetry,
+          routing_telemetry: routingTelemetry,
           models,
           model_catalog: modelCatalog,
         };
@@ -860,6 +903,7 @@ export class CoordinatorService {
     maxSubtasks,
     allowedAgents = null,
     hadInitialAttachments = false,
+    taskCategory = "",
     now = Date.now(),
   }) {
     const remainingSubtasks = Math.max(0, Number(maxSubtasks) - Number(totalSubtasks || 0));
@@ -891,6 +935,7 @@ export class CoordinatorService {
     const availableAgents = this._listAvailableSubAgents({
       coordinatorAgentId,
       allowedAgents,
+      taskCategory,
       now,
     });
 
@@ -912,7 +957,17 @@ export class CoordinatorService {
           const defStr = a.default_model || (a.detected_model ? `跟随终端(${a.detected_model})` : "跟随终端默认");
           const thinkPart = a.default_thinking ? `/${a.default_thinking}` : "";
           const blockPart = a.blocking_constraints?.length ? ` | ⚠️ 阻断: ${a.blocking_constraints[0]}` : "";
-          lines.push(`  * \`${a.id}\` (${statusStr}, 默认: ${defStr}${thinkPart}${blockPart})`);
+          const loadPart =
+            a.queue_depth > 0 || (a.device_load && a.device_load.active > 0)
+              ? ` | 队列: ${a.queue_depth}${a.device_load ? ` (并发 ${a.device_load.active}/${a.device_load.max_concurrent})` : ""}`
+              : "";
+          const dispTel = a.routing_telemetry || a.telemetry;
+          const isCatTel = dispTel && (dispTel.scope === "category" || dispTel.scope === "category_model") && dispTel.category;
+          const degPart =
+            dispTel?.health_status === "degraded"
+              ? ` | ⚠️ ${isCatTel ? `[${dispTel.category}] ` : ""}degraded`
+              : "";
+          lines.push(`  * \`${a.id}\` (${statusStr}, 默认: ${defStr}${thinkPart}${loadPart}${degPart}${blockPart})`);
         }
       } else {
         lines.push("- 可调度节点：暂无可用其他 Agent，请直接输出结论并 complete。");
@@ -1020,11 +1075,20 @@ export class CoordinatorService {
         if (a.supports_resume) {
           capParts.push("支持续聊");
         }
-        if (a.telemetry && a.telemetry.sample_count >= 2) {
-          const ratePct = Math.round(Number(a.telemetry.success_rate ?? 1) * 100);
-          const p50Str = a.telemetry.exec_p50_ms != null ? formatDurationText(a.telemetry.exec_p50_ms) : "-";
-          const degradedPart = a.telemetry.health_status === "degraded" ? " ⚠️ degraded" : "";
-          capParts.push(`实测: 成功率${ratePct}%/p50=${p50Str} (n=${a.telemetry.sample_count})${degradedPart}`);
+        if (a.queue_depth > 0 || (a.device_load && a.device_load.active > 0)) {
+          const loadStr = a.device_load ? ` (并发 ${a.device_load.active}/${a.device_load.max_concurrent})` : "";
+          capParts.push(`队列: ${Number(a.queue_depth || 0)}${loadStr}`);
+        }
+        const displayTel = a.routing_telemetry || a.telemetry;
+        if (displayTel && displayTel.sample_count >= 2) {
+          const isCatScoped =
+            (displayTel.scope === "category" || displayTel.scope === "category_model") && displayTel.category;
+          const scopeLabel = isCatScoped ? `实测[${displayTel.category}]` : "实测";
+          const ratePct = Math.round(Number(displayTel.success_rate ?? 1) * 100);
+          const p50Str = displayTel.exec_p50_ms != null ? formatDurationText(displayTel.exec_p50_ms) : "-";
+          const p95Str = displayTel.exec_p95_ms != null ? formatDurationText(displayTel.exec_p95_ms) : "-";
+          const degradedPart = displayTel.health_status === "degraded" ? " ⚠️ degraded" : "";
+          capParts.push(`${scopeLabel}: 成功率${ratePct}%/p50=${p50Str}/p95=${p95Str} (n=${displayTel.sample_count})${degradedPart}`);
         }
         if (a.blocking_constraints?.length) {
           capParts.push(`⚠️ 阻断约束(暂勿派单): ${a.blocking_constraints.join("；")}`);
@@ -2096,6 +2160,7 @@ export class CoordinatorService {
             : rawPrevNote;
         const prevNoteSection = prevLeaderNote ? `【你上一轮的进度记录】\n${prevLeaderNote}` : "";
 
+        const chainCategory = classifyTaskCategory(freshRoot);
         const guideText = this.buildRoundGuidance({
           taskId: nextTaskId,
           contextId: freshRoot.context_id,
@@ -2106,6 +2171,7 @@ export class CoordinatorService {
           maxSubtasks,
           allowedAgents,
           hadInitialAttachments: Array.isArray(freshRoot.attachments) && freshRoot.attachments.length > 0,
+          taskCategory: chainCategory,
           now,
         });
         const bodyBeforeGuide = [
@@ -2979,6 +3045,7 @@ export class CoordinatorService {
           },
         };
 
+        const chainCategory = classifyTaskCategory(freshRoot);
         const guideText = this.buildRoundGuidance({
           taskId: nextTaskId,
           contextId: freshRoot.context_id,
@@ -2989,6 +3056,7 @@ export class CoordinatorService {
           maxSubtasks: nextMaxSubtasks,
           allowedAgents,
           hadInitialAttachments: Array.isArray(freshRoot.attachments) && freshRoot.attachments.length > 0,
+          taskCategory: chainCategory,
           now,
         });
         const bodyBeforeGuide = [

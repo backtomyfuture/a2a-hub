@@ -27,7 +27,7 @@ import {
   normalizeFlowAction,
   resolveEffectiveFlowAction,
 } from "./task-present.mjs";
-import { normalizePlaybookSteps } from "./playbooks.mjs";
+import { evaluateGateRule, normalizePlaybookSteps } from "./playbooks.mjs";
 import {
   formatReceiptTransferLines,
   normalizeReceiptSchema,
@@ -700,7 +700,23 @@ export class WorkflowService {
     }
 
     const hasDownstream = isDag ? this._hasDagDependents(run, step?.key) : stepIndex < totalSteps - 1;
-    if (step?.gate === true && hasDownstream) {
+    if (step?.gate_rule && hasDownstream) {
+      const gr = step.gate_rule;
+      const targetDesc =
+        gr.source === "text"
+          ? "回执正文 `text`"
+          : `回执结构化数据 \`receipt.data${gr.field ? `.${gr.field}` : ""}\``;
+      const expectedPart = gr.value !== undefined ? ` \`${JSON.stringify(gr.value)}\`` : "";
+      sections.push(
+        [
+          "【确定性门控条件】",
+          `- 中台将自动依据 ${targetDesc}（判定: \`${gr.op}\`${expectedPart}）决定是否触发后续步骤，请如实填报对应字段。`,
+          ...(step.gate === true
+            ? ["- 如需显式提前结束，仍可提交 `flow_action=\"stop\"`（或 `[A2A_FLOW: STOP]`）；满足门控时将自动放行，无需手写 `[A2A_FLOW: CONTINUE]`。"]
+            : []),
+        ].join("\n")
+      );
+    } else if (step?.gate === true && hasDownstream) {
       sections.push(
         [
           "【检查关卡 · 必须明确给出流向判定】",
@@ -766,12 +782,17 @@ export class WorkflowService {
             const branchTitle = `${stepTitlePrefix}${step.name} · ${branchLabel}${roundSuffix}`;
             const brTimeout = br.timeout_sec !== undefined ? br.timeout_sec : step.timeout_sec;
             const brRetries = br.max_retries !== undefined ? br.max_retries : step.max_retries;
+            const brBaseParams = br.params || step.params || {};
+            const brParams =
+              step.key && !Object.prototype.hasOwnProperty.call(brBaseParams, "step_key")
+                ? { ...brBaseParams, step_key: step.key }
+                : brBaseParams;
             const dispatched = this.taskService.dispatchTasks({
               fromNode: freshRun.from_node || "owner",
               to: [br.agent],
               title: branchTitle,
               inputText: branchInput,
-              params: br.params || step.params || {},
+              params: brParams,
               attachments,
               actor,
               trustedFileIds,
@@ -792,12 +813,17 @@ export class WorkflowService {
           }
         } else {
           const stepTitle = `${stepTitlePrefix}${step.name}${roundSuffix}`;
+          const stepBaseParams = step.params || {};
+          const stepParams =
+            step.key && !Object.prototype.hasOwnProperty.call(stepBaseParams, "step_key")
+              ? { ...stepBaseParams, step_key: step.key }
+              : stepBaseParams;
           const dispatched = this.taskService.dispatchTasks({
             fromNode: freshRun.from_node || "owner",
             to: targets,
             title: stepTitle,
             inputText,
-            params: step.params || {},
+            params: stepParams,
             attachments,
             actor,
             trustedFileIds,
@@ -820,8 +846,12 @@ export class WorkflowService {
         const newIds = dispatchedTasks.map((t) => t.id);
         const prevAll = Array.isArray(curState.all_task_ids) ? curState.all_task_ids : [];
         const now = Date.now();
+        const cleanedCurState = { ...curState };
+        delete cleanedCurState.gate_rule_result;
+        delete cleanedCurState.skipped_by_gate;
+        delete cleanedCurState.skipped_by_step_key;
         stepStates[stepIndex] = {
-          ...curState,
+          ...cleanedCurState,
           status: "running",
           round: nextRound,
           task_ids: newIds,
@@ -1618,32 +1648,46 @@ export class WorkflowService {
     };
   }
 
-  _completeEarlyStop(run, stepIdx, stepStates, stopTasks, stepSummary, { skippedFailed = null, now = Date.now() } = {}) {
+  _completeEarlyStop(
+    run,
+    stepIdx,
+    stepStates,
+    stopTasks,
+    stepSummary,
+    { skippedFailed = null, gateRuleResult = null, earlyStopReason = "", now = Date.now() } = {}
+  ) {
     const totalSteps = Array.isArray(run.steps) ? run.steps.length : 0;
     const isDag = this._isDagRun(run);
     const stepDef = run.steps?.[stepIdx];
     const curState = stepStates[stepIdx] || {};
-    const reason = stopTasks
-      .map((t) =>
-        String(t.receipt?.summary || t.receipt?.text || "")
-          .replace(/(?:^|\n)\s*\**`?\[A2A_FLOW:\s*(?:CONTINUE|STOP)\]`?\**\s*(?=\n|$)/gi, "")
-          .replace(/\s+/g, " ")
-          .trim()
-      )
-      .filter(Boolean)
-      .join("；")
-      .slice(0, 200);
+    const reason = earlyStopReason
+      ? String(earlyStopReason).trim().slice(0, 200)
+      : stopTasks
+          .map((t) =>
+            String(t.receipt?.summary || t.receipt?.text || "")
+              .replace(/(?:^|\n)\s*\**`?\[A2A_FLOW:\s*(?:CONTINUE|STOP)\]`?\**\s*(?=\n|$)/gi, "")
+              .replace(/\s+/g, " ")
+              .trim()
+          )
+          .filter(Boolean)
+          .join("；")
+          .slice(0, 200);
     const stepLabel = stepDef?.name || curState.name || `第 ${stepIdx + 1} 步`;
-    const skipReason = (reason
-      ? `第 ${stepIdx + 1} 步「${stepLabel}」判定无需继续：${reason}`
-      : `第 ${stepIdx + 1} 步「${stepLabel}」判定无需继续`
+    const skipReason = (earlyStopReason
+      ? `第 ${stepIdx + 1} 步「${stepLabel}」${reason}`
+      : reason
+        ? `第 ${stepIdx + 1} 步「${stepLabel}」判定无需继续：${reason}`
+        : `第 ${stepIdx + 1} 步「${stepLabel}」判定无需继续`
     ).slice(0, 240);
 
+    const cleanedStopState = { ...curState };
+    delete cleanedStopState.gate_rule_result;
     stepStates[stepIdx] = {
-      ...curState,
+      ...cleanedStopState,
       status: "completed",
       flow_action: "stop",
       gate_blocked: false,
+      ...(gateRuleResult ? { gate_rule_result: gateRuleResult } : {}),
       ...(Array.isArray(skippedFailed) ? { skipped_failed: skippedFailed } : {}),
       summary: stepSummary,
       error: "",
@@ -1657,6 +1701,8 @@ export class WorkflowService {
           stepStates[i] = {
             ...stepStates[i],
             status: "skipped",
+            skipped_by_gate: true,
+            skipped_by_step_key: String(stepDef?.key || ""),
             skip_reason: skipReason,
             error: "",
             completed_at: now,
@@ -1686,6 +1732,8 @@ export class WorkflowService {
       stepStates[i] = {
         ...stepStates[i],
         status: "skipped",
+        skipped_by_gate: true,
+        skipped_by_step_key: String(stepDef?.key || ""),
         skip_reason: skipReason,
         error: "",
         completed_at: now,
@@ -2085,6 +2133,7 @@ export class WorkflowService {
       const hasDownstream = isDag ? this._hasDagDependents(run, stepDef?.key) : stepIdx < totalSteps - 1;
       const now = Date.now();
       let stepFlowAction = "";
+      let gateRuleResult = null;
 
       if (hasDownstream) {
         const actions = stepTasks.map((t) => ({ task: t, action: resolveEffectiveFlowAction(t) }));
@@ -2101,21 +2150,56 @@ export class WorkflowService {
           return;
         }
 
-        if (stepDef?.gate === true && actions.some((a) => a.action !== "continue")) {
-          const missingNames = actions
-            .filter((a) => a.action !== "continue")
-            .map((a) => this._agentDisplayName(a.task.to_agent_id));
-          const stepLabel = stepDef.name || curState.name || `第 ${stepIdx + 1} 步`;
-          const errMsg = `第 ${stepIdx + 1} 步「${stepLabel}」检查关卡未收到明确放行/停止判定 flow_action（${missingNames.join("、")}），已拦截后续步骤以防误执行`;
-          this._pauseRunWithError(run, stepIdx, errMsg, {
-            stepPatch: { gate_blocked: true, summary: stepSummary, completed_at: now },
-            stepNameFallback: curState.name,
-          });
-          return;
-        }
-
-        if (actions.every((a) => a.action === "continue")) {
+        if (stepDef?.gate_rule) {
+          const gateEval = evaluateGateRule(stepDef.gate_rule, stepTasks);
+          gateRuleResult = gateEval;
+          if (!gateEval.passed) {
+            if (gateEval.on_false === "pause") {
+              const stepLabel = stepDef.name || curState.name || `第 ${stepIdx + 1} 步`;
+              const errMsg = `第 ${stepIdx + 1} 步「${stepLabel}」确定性门控未通过（${gateEval.reason}），已暂停等待介入`;
+              this._pauseRunWithError(run, stepIdx, errMsg, {
+                stepPatch: {
+                  gate_blocked: true,
+                  gate_rule_result: gateEval,
+                  summary: stepSummary,
+                  completed_at: now,
+                },
+                stepNameFallback: curState.name,
+              });
+              return;
+            }
+            this._completeEarlyStop(
+              run,
+              stepIdx,
+              stepStates,
+              [],
+              stepSummary,
+              {
+                now,
+                gateRuleResult: gateEval,
+                earlyStopReason: `确定性门控未触发后续步骤（${gateEval.reason}）`,
+              }
+            );
+            return;
+          }
           stepFlowAction = "continue";
+        } else {
+          if (stepDef?.gate === true && actions.some((a) => a.action !== "continue")) {
+            const missingNames = actions
+              .filter((a) => a.action !== "continue")
+              .map((a) => this._agentDisplayName(a.task.to_agent_id));
+            const stepLabel = stepDef.name || curState.name || `第 ${stepIdx + 1} 步`;
+            const errMsg = `第 ${stepIdx + 1} 步「${stepLabel}」检查关卡未收到明确放行/停止判定 flow_action（${missingNames.join("、")}），已拦截后续步骤以防误执行`;
+            this._pauseRunWithError(run, stepIdx, errMsg, {
+              stepPatch: { gate_blocked: true, summary: stepSummary, completed_at: now },
+              stepNameFallback: curState.name,
+            });
+            return;
+          }
+
+          if (actions.every((a) => a.action === "continue")) {
+            stepFlowAction = "continue";
+          }
         }
       }
 
@@ -2124,6 +2208,7 @@ export class WorkflowService {
           ...curState,
           status: "waiting_confirm",
           gate_blocked: false,
+          ...(gateRuleResult ? { gate_rule_result: gateRuleResult } : {}),
           ...(stepFlowAction ? { flow_action: stepFlowAction } : {}),
           summary: stepSummary,
           error: "",
@@ -2156,6 +2241,7 @@ export class WorkflowService {
         ...curState,
         status: "completed",
         gate_blocked: false,
+        ...(gateRuleResult ? { gate_rule_result: gateRuleResult } : {}),
         ...(stepFlowAction ? { flow_action: stepFlowAction } : {}),
         summary: stepSummary,
         error: "",
@@ -2285,9 +2371,29 @@ export class WorkflowService {
       const resetIndices = isDag
         ? this._collectTransitiveDownstreamIndices(run, steps[targetIdx]?.key)
         : new Set(Array.from({ length: Math.max(0, stepStates.length - targetIdx - 1) }, (_, k) => targetIdx + 1 + k));
+      const allResetSet = new Set([targetIdx, ...resetIndices]);
+      // DAG 下若下游步骤是被另一条未被打回分支的早退/门控跳过的，不得因当前分支打回而错误复活该下游步骤
+      const keptStoppedDownstream = new Set();
+      if (isDag) {
+        for (let k = 0; k < stepStates.length; k++) {
+          if (allResetSet.has(k)) continue;
+          if (stepStates[k]?.status === "completed" && stepStates[k]?.flow_action === "stop") {
+            for (const dIdx of this._collectTransitiveDownstreamIndices(run, steps[k]?.key)) {
+              keptStoppedDownstream.add(dIdx);
+            }
+          }
+        }
+      }
       for (const i of resetIndices) {
+        if (isDag && stepStates[i]?.status === "skipped" && keptStoppedDownstream.has(i)) {
+          continue;
+        }
+        const cleaned = { ...stepStates[i] };
+        delete cleaned.skipped_by_gate;
+        delete cleaned.skipped_by_step_key;
+        delete cleaned.gate_rule_result;
         stepStates[i] = {
-          ...stepStates[i],
+          ...cleaned,
           status: "pending",
           task_ids: [],
           skipped_failed: [],
@@ -2450,8 +2556,10 @@ export class WorkflowService {
       }
 
       const cleanSkipNote = String(note || "").trim();
+      const cleanedSkipState = { ...curState };
+      delete cleanedSkipState.gate_rule_result;
       stepStates[stepIdx] = {
-        ...curState,
+        ...cleanedSkipState,
         status: "completed",
         gate_blocked: false,
         summary: completedSummary || curState?.summary || "(已跳过失败步骤继续)",

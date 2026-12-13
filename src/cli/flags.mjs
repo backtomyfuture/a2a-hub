@@ -20,6 +20,8 @@ const BOOLEAN_FLAGS = new Set([
   "no-device",
   "pop",
   "json",
+  "enabled",
+  "online",
   "check",
   "new",
   "advance",
@@ -67,4 +69,51 @@ export function parseSimpleFlags(argv) {
     }
   }
   return out;
+}
+
+export const OFFLINE_COMMANDS = new Set(["workers", "service", "mcp"]);
+export const CLIENT_REQUEST_COMMANDS = new Set([
+  "agents",
+  "task",
+  "workflow",
+  "flow",
+  "inbox",
+  "present",
+  "schedule",
+  "file",
+  "doctor",
+]);
+
+// 识别本地回环 Hub URL（127.0.0.1 / localhost / ::1 / [::1]），跳过不必要的代理重拉起冷启动。
+export function isLoopbackHubUrl(rawUrl) {
+  const raw = String(rawUrl || "").trim();
+  if (!raw) return false;
+  let host = "";
+  try {
+    const withProto = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw) ? raw : `http://${raw}`;
+    host = new URL(withProto).hostname.toLowerCase();
+  } catch {
+    host = raw.toLowerCase();
+  }
+  const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  return bare === "127.0.0.1" || bare === "localhost" || bare === "::1";
+}
+
+export function shouldReexecWithProxy({ cmd = "", hubUrl = "", env = process.env } = {}) {
+  if (!env || env.NODE_USE_ENV_PROXY === "1" || env.__AH_PROXY_REEXEC === "1") return false;
+  const hasProxy = Boolean(
+    env.HTTPS_PROXY ||
+    env.https_proxy ||
+    env.HTTP_PROXY ||
+    env.http_proxy ||
+    env.ALL_PROXY ||
+    env.all_proxy
+  );
+  if (!hasProxy) return false;
+  const c = String(cmd || "").trim();
+  if (!c || OFFLINE_COMMANDS.has(c)) return false;
+  if (CLIENT_REQUEST_COMMANDS.has(c) && isLoopbackHubUrl(hubUrl)) {
+    return false;
+  }
+  return true;
 }

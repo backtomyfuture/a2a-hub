@@ -62,6 +62,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
   );
 
   const activeCountByDevice = new Map();
+  const queueMap = getAgentQueueDepthMap(store);
   const devices = devicesRaw.map((d) => {
     const devAgents = agentsByDevice.get(d.id) || [];
     let activeCount = 0;
@@ -98,7 +99,17 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     const commandError = String(a.metadata?.command_error || "").trim();
     const modelMeta = resolveAgentModelMeta(a);
     const rawTel = telEngine && typeof telEngine.getAgentTelemetry === "function" ? telEngine.getAgentTelemetry(a.id) : null;
-    const agentTelemetry = rawTel && rawTel.sample_count > 0 ? rawTel : null;
+    const byCategory =
+      rawTel && rawTel.sample_count > 0 && typeof telEngine.getAgentCategoryBreakdown === "function"
+        ? telEngine.getAgentCategoryBreakdown(a.id)
+        : null;
+    const agentTelemetry =
+      rawTel && rawTel.sample_count > 0
+        ? {
+            ...rawTel,
+            ...(byCategory && Object.keys(byCategory).length > 0 ? { by_category: byCategory } : {}),
+          }
+        : null;
     const deviceLoad = dev
       ? { active: activeCountByDevice.get(dev.id) || 0, max_concurrent: Number(dev.max_concurrent || 4) }
       : null;
@@ -106,6 +117,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       ...a,
       ...modelMeta,
       active_task_id: activeTaskByAgent.get(a.id) ?? null,
+      queue_depth: Number(queueMap.get(a.id) || 0),
       supports_resume: Boolean(cliSpec?.resumeCommand),
       steer_mode: resolveWorkerSteerMode(localCfg ? { ...a, ...localCfg } : a),
       device_load: deviceLoad,
@@ -352,7 +364,17 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       ? { active: activeCountByDevice.get(dev.id) || 0, max_concurrent: Number(dev.max_concurrent || 4) }
       : null;
     const rawTel = telEngine && typeof telEngine.getAgentTelemetry === "function" ? telEngine.getAgentTelemetry(a.id) : null;
-    const agentTelemetry = rawTel && rawTel.sample_count > 0 ? rawTel : null;
+    const byCategory =
+      rawTel && rawTel.sample_count > 0 && typeof telEngine.getAgentCategoryBreakdown === "function"
+        ? telEngine.getAgentCategoryBreakdown(a.id)
+        : null;
+    const agentTelemetry =
+      rawTel && rawTel.sample_count > 0
+        ? {
+            ...rawTel,
+            ...(byCategory && Object.keys(byCategory).length > 0 ? { by_category: byCategory } : {}),
+          }
+        : null;
     const base = {
       id: a.id,
       kind: a.kind,
