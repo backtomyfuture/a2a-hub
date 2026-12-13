@@ -10,10 +10,19 @@ const DEVICE_WAKE_EVENT_TYPES = new Set([
   "task.resumed",
   "task.requeued",
   "task.canceled",
+  "task.steered",
   "device.updated",
   "device.refresh_requested",
   "agent.updated",
   "agent.created",
+]);
+
+const DEVICE_CONTROL_EVENT_TYPES = new Set([
+  "task.steered",
+  "task.canceled",
+  "device.refresh_requested",
+  "device.workspace_apply_requested",
+  "device.updated",
 ]);
 
 const DEVICE_SUPPRESS_EVENT_TYPES = new Set([
@@ -40,6 +49,84 @@ function isDeviceWakeEvent(event) {
   return true;
 }
 
+export function isDeviceControlEvent(event) {
+  const t = String(event?.type || "");
+  return Boolean(t) && DEVICE_CONTROL_EVENT_TYPES.has(t);
+}
+
+export function normalizePollIdList(raw, maxLen = 64, maxItemLen = 128) {
+  const arr = Array.isArray(raw) || raw instanceof Set
+    ? [...raw]
+    : typeof raw === "string"
+      ? raw.split(",")
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    const s = String(item || "").trim();
+    if (!s || s.length > maxItemLen || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+    if (out.length >= maxLen) break;
+  }
+  return out;
+}
+
+// 采集单设备在途任务的控制信令（取消/状态偏离 + 未投递 steer），供 HTTP 与同进程 poll 复用。
+// 仅检查设备当前显式上报的 activeTaskIds（且严格归属本设备 agentIds），避免扫描孤儿 working 任务触发 0ms 空转或 O(200) 全扫。
+export function collectDeviceControlSignals({
+  store,
+  deviceId = "",
+  agentIds = null,
+  activeTaskIds = [],
+  seenSteerIds = [],
+} = {}) {
+  const activeIds = normalizePollIdList(activeTaskIds, 64);
+  if (!store || activeIds.length === 0) {
+    return { canceled_task_ids: [], pending_steers: [] };
+  }
+  const allowedAgentSet = new Set(
+    (Array.isArray(agentIds) || agentIds instanceof Set
+      ? [...agentIds]
+      : deviceId && store
+        ? store.listAgents({ device_id: deviceId }).map((a) => a.id)
+        : [])
+      .map((id) => String(id || "").trim())
+      .filter(Boolean)
+  );
+  if (allowedAgentSet.size === 0) {
+    return { canceled_task_ids: [], pending_steers: [] };
+  }
+
+  const seenSteerSet = new Set(normalizePollIdList(seenSteerIds, 128));
+  const canceledTaskIds = [];
+  const pendingSteers = [];
+
+  for (const tid of activeIds) {
+    const task = store.getTask(tid);
+    // 严格越权边界：只检查属于本设备 Agent 的任务，绝不暴露其他设备任务状态
+    if (!task || !allowedAgentSet.has(task.to_agent_id)) continue;
+    if (task.state !== "working") {
+      canceledTaskIds.push(task.id);
+      continue;
+    }
+    const rawSteers = Array.isArray(task?.progress?.pending_steers) ? task.progress.pending_steers : [];
+    if (rawSteers.length === 0) continue;
+    const unseen = rawSteers.filter((s) => {
+      const sid = String(s?.steer_id || "").trim();
+      return Boolean(sid) && !seenSteerSet.has(sid);
+    });
+    if (unseen.length > 0) {
+      pendingSteers.push({ task_id: task.id, steers: unseen });
+    }
+  }
+
+  return {
+    canceled_task_ids: canceledTaskIds,
+    pending_steers: pendingSteers,
+  };
+}
+
 export class LongPollBroker {
   constructor(store) {
     this.store = store;
@@ -60,6 +147,8 @@ export class LongPollBroker {
     // 作用域最新相关 seq，避免无关事件导致设备/Agent 长轮询立即假唤醒
     this._deviceSeq = new Map();
     this._agentDeviceWakeSeq = new Map();
+    this._deviceControlSeq = new Map();
+    this._agentControlSeq = new Map();
     this._agentSeq = new Map();
     // deviceId -> { requested_at, worker_key }（跨机一键刷新能力信号，复用长轮询零新连接）
     this._pendingDeviceRefresh = new Map();
@@ -143,6 +232,12 @@ export class LongPollBroker {
       if (event.agentId && waiter.agentIds?.has(event.agentId)) return true;
       return false;
     }
+    if (waiter.scope === "device_control") {
+      if (!isDeviceControlEvent(event)) return false;
+      if (event.deviceId && event.deviceId === waiter.deviceId) return true;
+      if (event.agentId && waiter.agentIds?.has(event.agentId)) return true;
+      return false;
+    }
     if (waiter.scope === "agent") {
       if (event.agentId && event.agentId === waiter.agentId) return true;
       if (event.fromNode && event.fromNode === waiter.agentId) return true;
@@ -166,6 +261,17 @@ export class LongPollBroker {
           this._agentDeviceWakeSeq.set(
             event.agentId,
             Math.max(this._agentDeviceWakeSeq.get(event.agentId) || 0, effectiveSeq)
+          );
+        }
+      }
+      if (isDeviceControlEvent(event)) {
+        if (event.deviceId) {
+          this._deviceControlSeq.set(event.deviceId, Math.max(this._deviceControlSeq.get(event.deviceId) || 0, effectiveSeq));
+        }
+        if (event.agentId) {
+          this._agentControlSeq.set(
+            event.agentId,
+            Math.max(this._agentControlSeq.get(event.agentId) || 0, effectiveSeq)
           );
         }
       }
@@ -207,7 +313,7 @@ export class LongPollBroker {
     };
     this._pendingDeviceRefresh.set(id, req);
     for (const waiter of [...this._waiters]) {
-      if (waiter.scope === "device" && waiter.deviceId === id) {
+      if ((waiter.scope === "device" || waiter.scope === "device_control") && waiter.deviceId === id) {
         waiter.resolve({
           woke: true,
           seq: this.currentSeq(),
@@ -238,7 +344,7 @@ export class LongPollBroker {
       requested_at: now,
     });
     for (const waiter of [...this._waiters]) {
-      if (waiter.scope === "device" && waiter.deviceId === id) {
+      if ((waiter.scope === "device" || waiter.scope === "device_control") && waiter.deviceId === id) {
         waiter.resolve({
           woke: true,
           seq: this.currentSeq(),
@@ -273,7 +379,19 @@ export class LongPollBroker {
     const agentIdSet = agentIds ? new Set(agentIds) : null;
 
     let shouldWakeImmediate = false;
-    if (curSeq > since) {
+    if (scope === "device_control") {
+      // 控制轮询的初始态已由前置数据库快照判定；since === 0 时绝不因历史 curSeq > 0 假唤醒
+      if (since > 0 && curSeq > since) {
+        let scopeSeq = deviceId ? (this._deviceControlSeq.get(deviceId) || 0) : 0;
+        if (agentIdSet) {
+          for (const aid of agentIdSet) {
+            const aSeq = this._agentControlSeq.get(aid) || 0;
+            if (aSeq > scopeSeq) scopeSeq = aSeq;
+          }
+        }
+        shouldWakeImmediate = scopeSeq > since;
+      }
+    } else if (curSeq > since) {
       if (scope === "all" || scope === "web" || since === 0 || since < this._initSeq) {
         shouldWakeImmediate = true;
       } else if (scope === "device") {

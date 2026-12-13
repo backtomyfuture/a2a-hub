@@ -77,30 +77,34 @@ export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = unde
     execAbort.abort(reason ? new Error(reason) : undefined);
   };
   const beat = () => {
-    if (settled || cancelled || signal.aborted) return;
+    if (settled || cancelled || signal.aborted) return Promise.resolve();
     try {
-      Promise.resolve(client.heartbeat(taskId, { progress: { stage: "running" }, leaseSec, signal, ...(claimToken ? { claimToken } : {}) }))
+      return Promise.resolve(client.heartbeat(taskId, { progress: { stage: "running" }, leaseSec, signal, ...(claimToken ? { claimToken } : {}) }))
         .then((res) => {
           const s = res?.task?.state;
           if (s && REMOTE_TERMINAL_STATES.has(s)) {
             abort(`任务已在服务端变为 ${s}`);
-            return;
+            return res;
           }
           const steers = res?.pending_steers ?? res?.task?.pending_steers;
           if (Array.isArray(steers) && steers.length > 0 && typeof onSteers === "function") {
             try { onSteers(steers); } catch {}
           }
+          return res;
         })
         .catch((err) => {
           if (isClaimConflictError(err) || err?.status === 404 || err?.code === "task_not_found") {
             abort(`心跳收到服务端终态响应 (${err?.status || err?.code})`);
           }
         });
-    } catch { /* 心跳发送异常不打断任务 */ }
+    } catch {
+      /* 心跳发送异常不打断任务 */
+      return Promise.resolve();
+    }
   };
   hbTimer = setInterval(beat, intervalMs);
   if (typeof hbTimer.unref === "function") hbTimer.unref();
-  return { signal, isAborted: () => cancelled, settle: stop, stop };
+  return { signal, isAborted: () => cancelled, settle: stop, stop, abort, flush: beat };
 }
 
 export function collectAnswersSinceLastQuestion(messages) {

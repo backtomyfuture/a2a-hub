@@ -193,8 +193,19 @@ export class GatewayClient {
     }, opts);
   }
 
-  pollDevice(deviceId, { since = 0, timeout = 35, signal = null } = {}) {
+  pollDevice(deviceId, { since = 0, timeout = 35, mode = "full", activeTaskIds = [], seenSteerIds = [], signal = null } = {}) {
     const qs = new URLSearchParams({ since: String(since), timeout: String(timeout) });
+    if (mode && mode !== "full") {
+      qs.set("mode", String(mode));
+    }
+    if (Array.isArray(activeTaskIds) && activeTaskIds.length > 0) {
+      const cleanActive = activeTaskIds.slice(0, 64).map((id) => String(id || "").trim()).filter(Boolean);
+      if (cleanActive.length > 0) qs.set("active_task_ids", cleanActive.join(","));
+    }
+    if (Array.isArray(seenSteerIds) && seenSteerIds.length > 0) {
+      const cleanSteers = seenSteerIds.slice(0, 128).map((id) => String(id || "").trim()).filter(Boolean);
+      if (cleanSteers.length > 0) qs.set("seen_steer_ids", cleanSteers.join(","));
+    }
     return this.get(`/api/v1/devices/${encodeURIComponent(deviceId)}/poll?${qs}`, {
       timeoutMs: (timeout + 15) * 1000,
       signal,
