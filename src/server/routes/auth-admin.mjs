@@ -42,7 +42,7 @@ export async function handleAuthAdminRoutes(ctx) {
     );
     const digest = crypto.createHash("sha1").update(canonical).digest("hex").slice(0, 16);
     const etag = `W/"state-${snap.seq}-${digest}"`;
-    return sendJson(res, 200, payload, {}, { req, etag });
+    return sendJson(res, 200, payload, { "Cache-Control": "private, no-cache" }, { req, etag });
   }
 
   if (method === "GET" && pathname === "/api/v1/events") {

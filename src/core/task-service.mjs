@@ -32,12 +32,13 @@ import {
   collectTaskDeliverables,
   evaluateReceiptQuality,
   evaluateReceiptSchemaValidation,
+  hydrateTaskMessages,
   normalizeDeliverables,
   normalizeFlowAction,
   normalizeStructuredConfirmFields,
 } from "./task-present.mjs";
 
-export { normalizeFlowAction };
+export { hydrateTaskMessages, normalizeFlowAction };
 
 export const MAX_STEERS_PER_TASK = 5;
 
@@ -274,6 +275,12 @@ export class TaskService {
     return typeof this.store.stmt === "function" ? this.store.stmt(sql) : this.store.db.prepare(sql);
   }
 
+  _stmtForIn(sql, argCount = 0) {
+    if (typeof this.store.stmtForIn === "function") return this.store.stmtForIn(sql, argCount);
+    if (Number(argCount) <= 16) return this._stmt(sql);
+    return this.store.db.prepare(sql);
+  }
+
   _isCrossContextFile(fileId, targetContextId, allowFileIds = null) {
     if (!fileId || !targetContextId) return false;
     if (allowFileIds instanceof Set && allowFileIds.has(fileId)) return false;
@@ -348,12 +355,13 @@ export class TaskService {
       seq
     );
 
+    // dispatch 正文已存入 tasks.input_text 与 tasks_fts；messages 只存轻量事件引用，读取侧按需水合，避免 2x 存储与 FTS 索引放大。
     const dispatchMsg = this.store.appendMessage({
       task_id: taskId,
       context_id: String(contextId),
       from_node: String(fromNode),
       kind: "dispatch",
-      body: String(inputText || "") || String(title || ""),
+      body: "",
       data: {
         title: String(title || ""),
         model: String(model || ""),
@@ -361,6 +369,7 @@ export class TaskService {
         ...(workspace ? { workspace: String(workspace) } : {}),
         params: params || {},
         to_agent_id: agent.id,
+        _body_ref: "task.input_text",
       },
       attachments: attachments || [],
       created_at: now,
@@ -460,12 +469,8 @@ export class TaskService {
       Object.prototype.hasOwnProperty.call(options, "includeContextHistory") &&
       options.includeContextHistory === true &&
       !compactForClaim;
-    // claim 响应中消除与 task.input_text 完全重复的 dispatch 消息正文拷贝（DB 原记录与 GET /api/v1/tasks/:id 不受影响）
-    const messages = compactForClaim && task.input_text
-      ? rawMessages.map((m) =>
-          m.kind === "dispatch" && m.body === task.input_text ? { ...m, body: "" } : m
-        )
-      : rawMessages;
+    // 透明水合瘦身存储的 dispatch/receipt 消息；claim 响应中仍保持 dispatch.body === "" 去重。
+    const messages = hydrateTaskMessages(task, rawMessages, { stripDispatchBody: compactForClaim });
     // 负责人轮次、协作子任务与已内嵌上一步产出的 workflow/relay 任务已各自持有完整上下文，
     // 跳过全线程 context_history 避免重复灌入与交叉污染（未显式传 includeContextHistory=true 时跳过，claim 始终精简）。
     const skipContextHistory =
@@ -1161,7 +1166,7 @@ export class TaskService {
       const requestId = randomId("qreq");
       const askProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
       delete askProgress.pending_steers;
-      this.store.db.prepare(`
+      this._stmt(`
         UPDATE tasks SET state = 'input-required', progress_json = ?, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(JSON.stringify(askProgress), now, seq, task.id);
 
@@ -1238,7 +1243,7 @@ export class TaskService {
       const now = Date.now();
       const seq = this.store.nextSeq();
       const requestId = randomId("req");
-      this.store.db.prepare(`
+      this._stmt(`
         UPDATE tasks SET state = 'auth-required', lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(now, seq, task.id);
 
@@ -1285,8 +1290,9 @@ export class TaskService {
     const ids = [task.id, task.parent_task_id].filter(Boolean).map(String);
     if (!ids.length) return false;
     const placeholders = ids.map(() => "?").join(",");
-    const row = this.store.db.prepare(
-      `SELECT 1 FROM schedules WHERE id = ? AND last_task_id IN (${placeholders}) LIMIT 1`
+    const row = this._stmtForIn(
+      `SELECT 1 FROM schedules WHERE id = ? AND last_task_id IN (${placeholders}) LIMIT 1`,
+      ids.length
     ).get(String(scheduleId), ...ids);
     return Boolean(row);
   }
@@ -1329,7 +1335,7 @@ export class TaskService {
               checked_at: now,
             },
           };
-          this.store.db.prepare(`
+          this._stmt(`
             UPDATE tasks
             SET progress_json = ?, updated_at = ?, changed_seq = ?
             WHERE id = ?
@@ -1412,7 +1418,7 @@ export class TaskService {
       const cleanedProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
       delete cleanedProgress.receipt_schema_validation;
       delete cleanedProgress.pending_steers;
-      this.store.db.prepare(`
+      this._stmt(`
         UPDATE tasks
         SET state = 'completed', receipt_json = ?, progress_json = ?, error_message = NULL, lease_until = NULL, claim_token = NULL,
             completed_at = ?, updated_at = ?, changed_seq = ?
@@ -1432,7 +1438,7 @@ export class TaskService {
         extraResolveArgs.push(String(task.run_id), Number(task.step_index));
       }
       const resolveGuardSql = extraResolveGuards.length ? `AND ${extraResolveGuards.join(" AND ")}` : "";
-      this.store.db.prepare(`
+      this._stmt(`
         UPDATE tasks
         SET resolved_at = ?
         WHERE context_id = ? AND id != ? AND created_at < ?
@@ -1465,13 +1471,17 @@ export class TaskService {
       }
 
       const ag = this.store.getAgent(task.to_agent_id);
+      // 回执正文与完整 JSON 已存入 tasks.receipt_json；messages 仅存轻量引用与短摘要，避免 3x~4x 重复存储。
       const msg = this.store.appendMessage({
         task_id: task.id,
         context_id: task.context_id,
         from_node: String(actorId || task.to_agent_id),
         kind: "receipt",
-        body: receipt.text || receipt.summary,
-        data: receipt,
+        body: "",
+        data: {
+          _body_ref: "task.receipt",
+          summary: String(receipt.summary || "").slice(0, 240),
+        },
         attachments: normalizedAttachments,
         created_at: now,
       });
@@ -1549,7 +1559,7 @@ export class TaskService {
       baseReceipt.deliverables = merged;
       const now = Date.now();
       const seq = this.store.nextSeq();
-      this.store.db.prepare(
+      this._stmt(
         "UPDATE tasks SET receipt_json = ?, updated_at = ?, changed_seq = ? WHERE id = ?"
       ).run(JSON.stringify(baseReceipt), now, seq, task.id);
 
@@ -1632,7 +1642,7 @@ export class TaskService {
           };
       const errText = isFail ? String(error || summary || "schedule_execution_failed") : null;
 
-      this.store.db.prepare(`
+      this._stmt(`
         INSERT INTO tasks (
           id, context_id, parent_task_id, from_node, to_agent_id, title, input_text,
           params_json, attachments_json, model, thinking_level, state, priority, source, schedule_id,
@@ -1667,8 +1677,10 @@ export class TaskService {
         context_id: finalContextId,
         from_node: agent.id,
         kind: isFail ? "error" : "receipt",
-        body: isFail ? errText : (receipt.text || receipt.summary),
-        data: isFail ? (data && typeof data === "object" ? data : {}) : receipt,
+        body: isFail ? errText : "",
+        data: isFail
+          ? (data && typeof data === "object" ? data : {})
+          : { _body_ref: "task.receipt", summary: String(receipt.summary || "").slice(0, 240) },
         attachments: normalizedAttachments,
         created_at: now,
       });
@@ -1730,7 +1742,7 @@ export class TaskService {
 
       if (canRetry) {
         const nextRetry = Number(task.retry_count) + 1;
-        this.store.db.prepare(`
+        this._stmt(`
           UPDATE tasks
           SET state = 'submitted', retry_count = ?, error_message = ?, claimed_by = NULL,
               claimed_at = NULL, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ?
@@ -1762,7 +1774,7 @@ export class TaskService {
         return this.getTaskDetail(task.id, { includeContextHistory: false });
       }
 
-      this.store.db.prepare(`
+      this._stmt(`
         UPDATE tasks
         SET state = 'failed', error_message = ?, lease_until = NULL, claim_token = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
         WHERE id = ?
@@ -1868,7 +1880,7 @@ export class TaskService {
       const needsReauth = !isOwner && (ag?.approval_policy === "always" || hadAuthRequest);
       const nextState = needsReauth ? "auth-required" : "submitted";
 
-      this.store.db.prepare(`
+      this._stmt(`
         UPDATE tasks
         SET state = ?, claimed_by = NULL, claimed_at = NULL, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ?
         WHERE id = ?
@@ -2014,13 +2026,13 @@ export class TaskService {
       const ag = this.store.getAgent(task.to_agent_id);
 
       if (normalized === "approved") {
-        this.store.db.prepare(`
+        this._stmt(`
           UPDATE tasks
           SET state = 'submitted', claimed_by = NULL, claimed_at = NULL, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ?
           WHERE id = ?
         `).run(now, seq, task.id);
       } else {
-        this.store.db.prepare(`
+        this._stmt(`
           UPDATE tasks
           SET state = 'rejected', error_message = ?, lease_until = NULL, claim_token = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
           WHERE id = ?
@@ -2083,7 +2095,7 @@ export class TaskService {
       const seq = this.store.nextSeq();
       const ag = this.store.getAgent(task.to_agent_id);
 
-      this.store.db.prepare(`
+      this._stmt(`
         UPDATE tasks
         SET state = 'canceled', error_message = ?, lease_until = NULL, claim_token = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
         WHERE id = ?
@@ -2128,11 +2140,11 @@ export class TaskService {
       if (task.resolved_at) {
         return { task, already_resolved: true };
       }
-      this.store.db.prepare("UPDATE tasks SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL")
+      this._stmt("UPDATE tasks SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL")
         .run(now, task.id);
       // 属于协作流或负责人异步协作的定时任务由各自引擎统一收口写入状态，避免子任务完成中途抢写
       if (task.schedule_id && !task.run_id && !isCoordinatorTask(task) && !isCoordinatorSubtask(task)) {
-        this.store.db.prepare(`
+        this._stmt(`
           UPDATE schedules
           SET last_outcome = NULL, updated_at = ?
           WHERE id = ? AND last_task_id = ? AND last_outcome = 'failed'
@@ -2168,23 +2180,23 @@ export class TaskService {
         args.push(safeSince);
       }
       const where = clauses.join(" AND ");
-      const matchedRows = this.store.db.prepare(`SELECT id FROM tasks WHERE ${where}`).all(...args);
+      const matchedRows = this._stmt(`SELECT id FROM tasks WHERE ${where}`).all(...args);
       const matchedIds = matchedRows.map((r) => String(r.id));
       if (!matchedIds.length) {
         return { resolved_count: 0 };
       }
 
       const placeholders = matchedIds.map(() => "?").join(",");
-      const res = this.store.db.prepare(`UPDATE tasks SET resolved_at = ? WHERE id IN (${placeholders})`)
+      const res = this._stmtForIn(`UPDATE tasks SET resolved_at = ? WHERE id IN (${placeholders})`, matchedIds.length)
         .run(now, ...matchedIds);
       const resolvedCount = Number(res.changes || 0);
       if (resolvedCount > 0) {
         // 仅清理 last_task_id 落入本次消红集合的定时条目，避免跨线程/跨时间窗误清无关定时状态
-        this.store.db.prepare(`
+        this._stmtForIn(`
           UPDATE schedules
           SET last_outcome = NULL, updated_at = ?
           WHERE last_outcome = 'failed' AND last_task_id IN (${placeholders})
-        `).run(now, ...matchedIds);
+        `, matchedIds.length).run(now, ...matchedIds);
         const seq = this.store.nextSeq();
         this.store.emitChange({
           type: "task.resolved",
@@ -2297,11 +2309,11 @@ export class TaskService {
       });
 
       if (FAILED_STATES.has(task.state) && !task.resolved_at) {
-        this.store.db.prepare("UPDATE tasks SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL")
+        this._stmt("UPDATE tasks SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL")
           .run(now, task.id);
         // 属于协作流的定时任务由 WorkflowService._syncScheduleActivity 统一收口写入状态
         if (task.schedule_id && !task.run_id) {
-          this.store.db.prepare(`
+          this._stmt(`
             UPDATE schedules
             SET last_outcome = NULL, updated_at = ?
             WHERE id = ? AND last_task_id = ? AND last_outcome = 'failed'
@@ -2334,14 +2346,14 @@ export class TaskService {
       }
       this.coordinatorService.assertTaskDeletableInTx(task);
       const now = Date.now();
-      this.store.db.prepare(`
+      this._stmt(`
         UPDATE schedules
         SET last_task_id = NULL,
             last_outcome = CASE WHEN last_outcome = 'failed' THEN NULL ELSE last_outcome END,
             updated_at = ?
         WHERE last_task_id = ?
       `).run(now, task.id);
-      this.store.db.prepare("DELETE FROM tasks WHERE id = ?").run(task.id);
+      this._stmt("DELETE FROM tasks WHERE id = ?").run(task.id);
 
       const seq = this.store.nextSeq();
       this.store.emitChange({
@@ -2358,7 +2370,7 @@ export class TaskService {
     const cid = String(contextId || "").trim();
     if (!cid) throw makeHttpError("缺少 context_id", 400, "missing_context_id");
     return this.store.transaction(() => {
-      const rows = this.store.db.prepare("SELECT id, state FROM tasks WHERE context_id = ?").all(cid);
+      const rows = this._stmt("SELECT id, state FROM tasks WHERE context_id = ?").all(cid);
       if (!rows.length) throw makeHttpError("Thread 不存在", 404, "thread_not_found");
       const active = rows.find((r) => !TERMINAL_STATES.has(r.state));
       if (active) {
@@ -2370,7 +2382,7 @@ export class TaskService {
       if (activeRun) {
         throw makeHttpError("该记录关联的协作流程尚未结束，请先终止或完成后再删除", 409, "active_workflow_forbidden");
       }
-      const activeCoord = this.store.db.prepare(`
+      const activeCoord = this._stmt(`
         SELECT id FROM tasks
         WHERE context_id = ?
           AND source = 'coordinator'
@@ -2384,16 +2396,16 @@ export class TaskService {
         throw makeHttpError("该记录关联的负责人异步协作尚未结束，请先停止协作后再删除", 409, "active_coordinator_forbidden");
       }
       const now = Date.now();
-      this.store.db.prepare(`
+      this._stmt(`
         UPDATE schedules
         SET last_task_id = NULL,
             last_outcome = CASE WHEN last_outcome = 'failed' THEN NULL ELSE last_outcome END,
             updated_at = ?
         WHERE last_task_id IN (SELECT id FROM tasks WHERE context_id = ?)
       `).run(now, cid);
-      this.store.db.prepare("UPDATE schedules SET pinned_context_id = NULL, updated_at = ? WHERE pinned_context_id = ?").run(now, cid);
+      this._stmt("UPDATE schedules SET pinned_context_id = NULL, updated_at = ? WHERE pinned_context_id = ?").run(now, cid);
       this.store.deleteWorkflowRunsByContext(cid);
-      this.store.db.prepare("DELETE FROM tasks WHERE context_id = ?").run(cid);
+      this._stmt("DELETE FROM tasks WHERE context_id = ?").run(cid);
 
       const seq = this.store.nextSeq();
       this.store.emitChange({
@@ -2409,7 +2421,7 @@ export class TaskService {
   // 仅无租约的 working 任务才用 STALE_MIN 兜底。
   reclaimStale(now = Date.now()) {
     const staleCutoff = now - STALE_MIN * 60_000;
-    const staleRows = this.store.db.prepare(`
+    const staleRows = this._stmt(`
       SELECT * FROM tasks
       WHERE state = 'working' AND (
         (lease_until IS NOT NULL AND lease_until < ?)
@@ -2430,7 +2442,7 @@ export class TaskService {
               : Number(cur.updated_at) < staleCutoff;
           if (!isExpired) return null;
           if ((cur.claimed_at ?? null) !== (row.claimed_at ?? null)) return null;
-          const curClaimToken = this.store.db.prepare("SELECT claim_token FROM tasks WHERE id = ?").get(row.id)?.claim_token ?? null;
+          const curClaimToken = this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(row.id)?.claim_token ?? null;
           if ((curClaimToken ?? null) !== (row.claim_token ?? null)) return null;
 
           // Issue #157：结构化回执校验失败且租约已过期时，严禁重入队重跑业务（防重复副作用），也绝不停在 working 僵死，
@@ -2473,7 +2485,7 @@ export class TaskService {
     const minutes = Number(timeoutMin);
     if (!Number.isFinite(minutes) || minutes <= 0) return [];
     const cutoff = now - minutes * 60_000;
-    const rows = this.store.db.prepare(
+    const rows = this._stmt(
       "SELECT id FROM tasks WHERE state = 'auth-required' AND updated_at < ?"
     ).all(cutoff);
     const expired = [];
@@ -2515,7 +2527,7 @@ export class TaskService {
 
     const filterNoise = !includeWorking && !full;
     const filterCoordSubtasks = !full;
-    const rows = this.store.db.prepare(`
+    const rows = this._stmt(`
       SELECT * FROM tasks
       WHERE from_node = ? AND changed_seq > ?
       ${filterNoise ? "AND (state NOT IN ('submitted', 'working') OR (state = 'submitted' AND retry_count > 0))" : ""}
@@ -2529,12 +2541,12 @@ export class TaskService {
     if (rows.length > 0) {
       const taskIds = rows.map((r) => r.id);
       const placeholders = taskIds.map(() => "?").join(",");
-      const msgRows = this.store.db.prepare(`
+      const msgRows = this._stmtForIn(`
         SELECT m.* FROM messages m
         INNER JOIN (
           SELECT task_id, MAX(id) AS max_id FROM messages WHERE task_id IN (${placeholders}) GROUP BY task_id
         ) lm ON lm.task_id = m.task_id AND lm.max_id = m.id
-      `).all(...taskIds);
+      `, taskIds.length).all(...taskIds);
       for (const mr of msgRows) {
         latestMsgByTask.set(mr.task_id, serializeMessage(mr));
       }
@@ -2549,11 +2561,12 @@ export class TaskService {
       const receiptQuality = evaluateReceiptQuality(task);
       const deliverables = collectTaskDeliverables(task);
       if (full) {
+        const hydratedLatest = latestMsg ? hydrateTaskMessages(task, [latestMsg])[0] : null;
         return {
           ...task,
           receipt_quality: receiptQuality,
           deliverables,
-          latest_message: latestMsg,
+          latest_message: hydratedLatest,
         };
       }
 
@@ -2658,8 +2671,9 @@ export class TaskService {
     const ctxIds = [...new Set(updates.map((u) => u.context_id).filter(Boolean))];
     if (ctxIds.length > 0) {
       const ctxPlaceholders = ctxIds.map(() => "?").join(",");
-      const statRows = this.store.db.prepare(
-        `SELECT context_id, state, COUNT(*) AS cnt FROM tasks WHERE context_id IN (${ctxPlaceholders}) GROUP BY context_id, state`
+      const statRows = this._stmtForIn(
+        `SELECT context_id, state, COUNT(*) AS cnt FROM tasks WHERE context_id IN (${ctxPlaceholders}) GROUP BY context_id, state`,
+        ctxIds.length
       ).all(...ctxIds);
       const byCtx = new Map();
       for (const cid of ctxIds) byCtx.set(cid, { context_id: cid, total: 0, states: {} });
@@ -2685,7 +2699,7 @@ export class TaskService {
 
     // Issue #154：为负责人单独汇总当前挂起中的子任务提问（pending_requests）；
     // 审批类（auth-required）严禁进入 pending_requests，仍归机主专属审批通道。
-    const pendingReqRows = this.store.db.prepare(`
+    const pendingReqRows = this._stmt(`
       SELECT * FROM tasks
       WHERE from_node = ? AND source = 'coordinator_subtask' AND state = 'input-required'
       ORDER BY updated_at ASC
@@ -2695,14 +2709,14 @@ export class TaskService {
     if (pendingReqRows.length > 0) {
       const prTaskIds = pendingReqRows.map((r) => r.id);
       const prPlaceholders = prTaskIds.map(() => "?").join(",");
-      const qMsgRows = this.store.db.prepare(`
+      const qMsgRows = this._stmtForIn(`
         SELECT m.* FROM messages m
         INNER JOIN (
           SELECT task_id, MAX(id) AS max_id FROM messages
           WHERE kind = 'question' AND task_id IN (${prPlaceholders})
           GROUP BY task_id
         ) lm ON lm.task_id = m.task_id AND lm.max_id = m.id
-      `).all(...prTaskIds);
+      `, prTaskIds.length).all(...prTaskIds);
       const qByTask = new Map();
       for (const mr of qMsgRows) qByTask.set(mr.task_id, serializeMessage(mr));
       for (const r of pendingReqRows) {
@@ -2747,7 +2761,7 @@ export class TaskService {
     if (!agent) return null;
     const pendingTasks = this.store.listTasks({ to_agent_id: agent.id, state: "submitted", limit: 20 });
     const watermark = this.store.getWatermark(agent.id);
-    const leaderUpdatesRow = this.store.db.prepare(`
+    const leaderUpdatesRow = this._stmt(`
       SELECT COUNT(*) AS cnt FROM tasks
       WHERE from_node = ? AND changed_seq > ?
         AND (state NOT IN ('submitted', 'working') OR (state = 'submitted' AND retry_count > 0))
@@ -2867,8 +2881,9 @@ export class TaskService {
          error_message, retry_count, max_retries, timeout_sec, claimed_by, claimed_at, lease_until,
          created_at, updated_at, completed_at, resolved_at, changed_seq`
       : "*";
-    const taskRows = this.store.db.prepare(
-      `SELECT ${summaryCols} FROM tasks WHERE ${taskClauses.join(" AND ")} ORDER BY updated_at DESC, created_at DESC`
+    const taskRows = this._stmtForIn(
+      `SELECT ${summaryCols} FROM tasks WHERE ${taskClauses.join(" AND ")} ORDER BY updated_at DESC, created_at DESC`,
+      candidateCtxIds.length
     ).all(...taskArgs);
 
     const tasks = taskRows.map((r) => (includeFullTasks ? serializeTask(r) : serializeTaskSummary(r)));
@@ -2938,11 +2953,12 @@ export class TaskService {
     if (groups.size > 0) {
       if (!includeFullTasks) {
         const now = Date.now();
-        const linkRows = this.store.db.prepare(
+        const linkRows = this._stmtForIn(
           `SELECT fl.task_id, fl.context_id, fl.file_id
            FROM file_links fl
            JOIN files f ON f.id = fl.file_id
-           WHERE fl.context_id IN (${ctxPlaceholders}) AND (f.expires_at IS NULL OR f.expires_at > ?)`
+           WHERE fl.context_id IN (${ctxPlaceholders}) AND (f.expires_at IS NULL OR f.expires_at > ?)`,
+          candidateCtxIds.length
         ).all(...candidateCtxIds, now);
         for (const row of linkRows) {
           if (!visibleTaskIds.has(row.task_id)) continue;
@@ -2950,8 +2966,9 @@ export class TaskService {
           if (g && row.file_id) g._attKeys.add(String(row.file_id));
         }
       }
-      const answerRows = this.store.db.prepare(
-        `SELECT task_id, context_id, attachments_json FROM messages WHERE context_id IN (${ctxPlaceholders}) AND kind = 'answer' AND attachments_json != '[]'`
+      const answerRows = this._stmtForIn(
+        `SELECT task_id, context_id, attachments_json FROM messages WHERE context_id IN (${ctxPlaceholders}) AND kind = 'answer' AND attachments_json != '[]'`,
+        candidateCtxIds.length
       ).all(...candidateCtxIds);
       for (const row of answerRows) {
         if (!visibleTaskIds.has(row.task_id)) continue;
@@ -2972,7 +2989,7 @@ export class TaskService {
     if ((visibleTo || stateFilter) && groups.size > 0) {
       const ids = [...groups.keys()];
       const placeholders = ids.map(() => "?").join(",");
-      const originRows = this.store.db.prepare(`
+      const originRows = this._stmtForIn(`
         SELECT context_id, from_node, title
         FROM (
           SELECT context_id, from_node, title,
@@ -2981,7 +2998,7 @@ export class TaskService {
           WHERE context_id IN (${placeholders})
         )
         WHERE rn = 1
-      `).all(...ids);
+      `, ids.length).all(...ids);
       for (const row of originRows) {
         const g = groups.get(row.context_id);
         if (g) {
@@ -3013,7 +3030,7 @@ export class TaskService {
     if (groups.size > 0) {
       const ctxIds = [...groups.keys()];
       const placeholders = ctxIds.map(() => "?").join(",");
-      const coordRows = this.store.db.prepare(`
+      const coordRows = this._stmtForIn(`
         SELECT id, context_id, to_agent_id, params_json, created_at
         FROM tasks
         WHERE context_id IN (${placeholders})
@@ -3025,7 +3042,7 @@ export class TaskService {
           CASE WHEN json_extract(params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks') THEN 0 ELSE 1 END ASC,
           created_at DESC,
           rowid DESC
-      `).all(...ctxIds, COORDINATOR_ORIGIN);
+      `, ctxIds.length).all(...ctxIds, COORDINATOR_ORIGIN);
       for (const r of coordRows) {
         if (coordByCtx.has(r.context_id)) continue;
         try {
@@ -3093,6 +3110,9 @@ export class TaskService {
 
   _buildFtsSearchExpr(q) {
     // 仅对纯 ASCII 词/前缀使用 unicode61 FTS5 快速路径；CJK 子串与特殊符号直接走 SQL LIKE 保全精度。
+    // Phase 7.5 实测（10k 任务 + 50k 消息）：trigram 使 FTS 索引占 DB 比从 37.2% 膨胀至 64.3%（+84%），
+    // 且 2 字中文（周报/登录/鉴权）直接 MATCH 召回率为 0%；保持 unicode61 + Phase 7.1 瘦身后 LIKE 兜底兼顾 100% 召回与 14-17ms p95。
+    if (!/^[\x20-\x7E]+$/.test(q)) return null;
     if (!/^[\x20-\x7E]+$/.test(q)) return null;
     const parts = q.split(/\s+/).filter(Boolean);
     if (!parts.length) return null;
@@ -3227,12 +3247,12 @@ export class TaskService {
     // 批量查命中消息正文与候选线程任务，消除循环内逐线程 listTasks / listMessages 的 N+1 查询。
     const ctxPlaceholders = ctxList.map(() => "?").join(",");
     const matchedMsgsByTask = new Map();
-    const hitMsgRows = this._stmt(`
+    const hitMsgRows = this._stmtForIn(`
       SELECT task_id, body
       FROM messages
       WHERE context_id IN (${ctxPlaceholders}) AND body LIKE ? ESCAPE '\\'
       ORDER BY created_at ASC
-    `).all(...ctxList, likePat);
+    `, ctxList.length).all(...ctxList, likePat);
     for (const row of hitMsgRows) {
       const tid = String(row.task_id || "");
       if (tid && !matchedMsgsByTask.has(tid)) {
@@ -3240,11 +3260,11 @@ export class TaskService {
       }
     }
 
-    const allTaskRows = this._stmt(`
+    const allTaskRows = this._stmtForIn(`
       SELECT * FROM tasks
       WHERE context_id IN (${ctxPlaceholders})
       ORDER BY created_at ASC, rowid ASC
-    `).all(...ctxList);
+    `, ctxList.length).all(...ctxList);
     const tasksByCtx = new Map();
     for (const row of allTaskRows) {
       const t = serializeTask(row);
@@ -3349,46 +3369,109 @@ export class TaskService {
     return results.slice(0, safeLimit).map(({ _tier, ...item }) => item);
   }
 
-  getThread(contextId) {
-    // 按 created_at DESC, rowid DESC 取最新 1000 条再反转为严格时间升序：
-    // 常规线程（<=1000 条）与全量升序完全一致，超长滚动线程绝不漏掉最新任务与最新协作链。
-    const latestRows = this._stmt(
-      "SELECT * FROM tasks WHERE context_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1000"
-    ).all(String(contextId));
-    if (!latestRows.length) return null;
-    const tasks = latestRows.reverse().map(serializeTask);
+  getThread(contextId, opts = {}) {
+    const cid = String(contextId || "").trim();
+    if (!cid) return null;
 
-    // 单次批量拉取整条线程消息并按 task_id 分组，消除 100+ 任务线程下的 N+1 listMessages 查询。
-    const msgsByTask = new Map();
-    const allMsgs = typeof this.store.listMessagesByContext === "function"
-      ? this.store.listMessagesByContext(contextId)
-      : this._stmt("SELECT * FROM messages WHERE context_id = ? ORDER BY id ASC")
-          .all(String(contextId))
-          .map((r) => serializeMessage(r));
-    for (const m of allMsgs) {
-      let arr = msgsByTask.get(m.task_id);
-      if (!arr) {
-        arr = [];
-        msgsByTask.set(m.task_id, arr);
-      }
-      arr.push(m);
+    const rawLimit = opts?.limit;
+    const safeLimit =
+      rawLimit !== undefined && rawLimit !== null && rawLimit !== "" && Number.isFinite(Number(rawLimit))
+        ? Math.min(Math.max(Math.trunc(Number(rawLimit)), 1), 1000)
+        : 1000;
+    const rawBeforeCreated = opts?.beforeCreatedAt ?? opts?.before_created_at;
+    const hasBeforeCreated =
+      rawBeforeCreated !== undefined && rawBeforeCreated !== null && rawBeforeCreated !== "" && Number.isFinite(Number(rawBeforeCreated));
+    const beforeCreated = hasBeforeCreated ? Math.trunc(Number(rawBeforeCreated)) : null;
+    const rawBeforeRowid = opts?.beforeRowid ?? opts?.before_rowid;
+    const hasBeforeRowid =
+      rawBeforeRowid !== undefined && rawBeforeRowid !== null && rawBeforeRowid !== "" && Number.isFinite(Number(rawBeforeRowid));
+    const beforeRowid = hasBeforeRowid ? Math.trunc(Number(rawBeforeRowid)) : null;
+    const rawOffset = opts?.offset;
+    const safeOffset =
+      !hasBeforeCreated && rawOffset !== undefined && rawOffset !== null && rawOffset !== "" && Number.isFinite(Number(rawOffset))
+        ? Math.max(0, Math.trunc(Number(rawOffset)))
+        : 0;
+
+    const totalTasks = Number(
+      this._stmt("SELECT COUNT(*) AS cnt FROM tasks WHERE context_id = ?").get(cid)?.cnt || 0
+    );
+    if (totalTasks === 0) return null;
+
+    let rawRows;
+    if (hasBeforeCreated && hasBeforeRowid) {
+      rawRows = this._stmt(
+        "SELECT rowid AS _rowid, * FROM tasks WHERE context_id = ? AND (created_at < ? OR (created_at = ? AND rowid < ?)) ORDER BY created_at DESC, rowid DESC LIMIT ?"
+      ).all(cid, beforeCreated, beforeCreated, beforeRowid, safeLimit + 1);
+    } else if (hasBeforeCreated) {
+      rawRows = this._stmt(
+        "SELECT rowid AS _rowid, * FROM tasks WHERE context_id = ? AND created_at < ? ORDER BY created_at DESC, rowid DESC LIMIT ?"
+      ).all(cid, beforeCreated, safeLimit + 1);
+    } else if (safeOffset > 0) {
+      rawRows = this._stmt(
+        "SELECT rowid AS _rowid, * FROM tasks WHERE context_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
+      ).all(cid, safeLimit + 1, safeOffset);
+    } else {
+      rawRows = this._stmt(
+        "SELECT rowid AS _rowid, * FROM tasks WHERE context_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?"
+      ).all(cid, safeLimit + 1);
     }
 
-    const enriched = tasks.map((t) => ({
-      ...t,
-      receipt_quality: evaluateReceiptQuality(t),
-      deliverables: collectTaskDeliverables(t),
-      messages: msgsByTask.get(t.id) || [],
-    }));
-    const firstRow = tasks.length >= 1000
+    const hasMore = rawRows.length > safeLimit;
+    const pageRowsDesc = hasMore ? rawRows.slice(0, safeLimit) : rawRows;
+    const pageRowsAsc = pageRowsDesc.reverse();
+    const tasks = pageRowsAsc.map(serializeTask);
+
+    // 严格按当前页 taskIds 批量拉取消息（消除超长线程全量拉取 context_id 消息的内存压力），并做 7.1 透明水合。
+    const msgsByTask = new Map();
+    if (tasks.length > 0) {
+      const taskIds = tasks.map((t) => t.id);
+      let allMsgs = [];
+      if (typeof this.store.listMessagesByTaskIds === "function") {
+        allMsgs = this.store.listMessagesByTaskIds(taskIds);
+      } else {
+        for (let i = 0; i < taskIds.length; i += 200) {
+          const slice = taskIds.slice(i, i + 200);
+          const ph = slice.map(() => "?").join(",");
+          const msgRows = this._stmtForIn(`SELECT * FROM messages WHERE task_id IN (${ph}) ORDER BY id ASC`, slice.length).all(...slice);
+          for (const mr of msgRows) allMsgs.push(serializeMessage(mr));
+        }
+      }
+      for (const m of allMsgs) {
+        let arr = msgsByTask.get(m.task_id);
+        if (!arr) {
+          arr = [];
+          msgsByTask.set(m.task_id, arr);
+        }
+        arr.push(m);
+      }
+    }
+
+    const enriched = tasks.map((t) => {
+      const schemaVal = evaluateReceiptSchemaValidation(t);
+      return {
+        ...t,
+        receipt_quality: evaluateReceiptQuality(t),
+        ...(schemaVal ? { receipt_schema_validation: schemaVal } : {}),
+        deliverables: collectTaskDeliverables(t),
+        messages: hydrateTaskMessages(t, msgsByTask.get(t.id) || []),
+      };
+    });
+
+    const isPaginatedSlice = hasMore || totalTasks > enriched.length || enriched.length === 0;
+    const firstRow = isPaginatedSlice
       ? this._stmt(
           "SELECT title, input_text, from_node FROM tasks WHERE context_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 1"
-        ).get(String(contextId))
+        ).get(cid)
       : null;
-    const agents = [...new Set(enriched.map((t) => t.to_agent_id))];
-    const updatedAt = enriched.reduce((m, t) => Math.max(m, t.updated_at), 0);
+    const agents = isPaginatedSlice
+      ? this._stmt("SELECT DISTINCT to_agent_id FROM tasks WHERE context_id = ?").all(cid).map((r) => String(r.to_agent_id))
+      : [...new Set(enriched.map((t) => t.to_agent_id))];
+    const updatedAt = isPaginatedSlice
+      ? Number(this._stmt("SELECT MAX(updated_at) AS max_u FROM tasks WHERE context_id = ?").get(cid)?.max_u || 0)
+      : enriched.reduce((m, t) => Math.max(m, t.updated_at), 0);
+
     const workflowRuns = typeof this.store.listWorkflowRunsByContext === "function"
-      ? this.store.listWorkflowRunsByContext(contextId)
+      ? this.store.listWorkflowRunsByContext(cid)
       : [];
     // 直接从已查回的 workflowRuns 派生最新活跃/最近一条流程，省去冗余的第二次 getLatestWorkflowRunByContext 查询。
     const activeWfStatuses = new Set(["running", "waiting_confirm", "paused_error"]);
@@ -3402,10 +3485,11 @@ export class TaskService {
           return Number(b.created_at || 0) - Number(a.created_at || 0);
         })[0]
       : null;
-    // 若线程超过 1000 条，额外按服务端协作标识补齐全部协作任务（避免更早活跃链根任务落出 1000 条窗口）
+
+    // 若线程未包含全部任务，额外按服务端协作标识补齐全部协作任务（避免更早活跃链根任务落出分页窗口）
     let coordInputTasks = enriched;
-    if (tasks.length >= 1000) {
-      const allCoordTasks = this.coordinatorService.listAllCoordinatorTasksForContext(contextId);
+    if (isPaginatedSlice) {
+      const allCoordTasks = this.coordinatorService.listAllCoordinatorTasksForContext(cid);
       if (allCoordTasks.length) {
         const byId = new Map(enriched.map((t) => [t.id, t]));
         for (const ct of allCoordTasks) {
@@ -3416,12 +3500,22 @@ export class TaskService {
     }
     const { coordinator, coordinators } = summarizeThreadCoordinators(coordInputTasks);
     return {
-      context_id: String(contextId),
-      title: (firstRow?.title || firstRow?.input_text?.slice(0, 80)) || (enriched[0].title || enriched[0].input_text.slice(0, 80)),
-      from_node: firstRow?.from_node || enriched[0].from_node,
+      context_id: cid,
+      title:
+        (firstRow?.title || firstRow?.input_text?.slice(0, 80)) ||
+        (enriched[0] ? (enriched[0].title || enriched[0].input_text.slice(0, 80)) : cid),
+      from_node: firstRow?.from_node || enriched[0]?.from_node || "",
       agents,
       updated_at: updatedAt,
       tasks: enriched,
+      pagination: {
+        total_tasks: totalTasks,
+        returned_tasks: enriched.length,
+        limit: safeLimit,
+        has_more: hasMore,
+        next_before_created_at: hasMore && pageRowsAsc[0] ? Number(pageRowsAsc[0].created_at) : null,
+        next_before_rowid: hasMore && pageRowsAsc[0] ? Number(pageRowsAsc[0]._rowid) : null,
+      },
       workflow_run: workflowRun,
       workflow_runs: workflowRuns,
       ...(coordinators.length ? { coordinator, coordinators } : {}),

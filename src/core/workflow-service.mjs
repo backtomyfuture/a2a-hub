@@ -24,8 +24,12 @@ import {
   buildHandoffPackage,
   cleanupCreatedHandoffFiles,
   collectValidTaskAttachments,
+  commitPreparedHandoff,
+  discardPreparedHandoffs,
+  HANDOFF_INLINE_LIMIT,
   isHandoffFilename,
   mergeUniqueAttachments,
+  prepareHandoffPackage,
 } from "./handoff.mjs";
 import {
   collectTaskDeliverables,
@@ -194,6 +198,10 @@ export class WorkflowService {
     return parts.join("\n\n");
   }
 
+  _stmt(sql) {
+    return typeof this.store.stmt === "function" ? this.store.stmt(sql) : this.store.db.prepare(sql);
+  }
+
   _buildHandoffPackage({ handoffText, filename, contextId, sourceTaskId = null, trustedIds = null }) {
     void contextId;
     return buildHandoffPackage(this.fileStore, {
@@ -202,6 +210,69 @@ export class WorkflowService {
       sourceTaskId,
       trustedIds,
     });
+  }
+
+  // 在进入 SQLite 事务写锁之前预先准备大交接附件的磁盘写入与 SHA-256，避免写锁期间执行同步 fs.writeFileSync。
+  _preStageStepHandoffs(run, stepIndices = [], { reviewTasks = [] } = {}) {
+    const byStep = new Map();
+    const list = [];
+    if (!this.fileStore || !run || this.store._txDepth > 0) {
+      return { byStep, list };
+    }
+    const indices = [...new Set((Array.isArray(stepIndices) ? stepIndices : []).filter((x) => Number.isInteger(x) && x >= 0))];
+    if (!indices.length) return { byStep, list };
+
+    for (const stepIdx of indices) {
+      const stepMap = new Map();
+      const upstreamIndices = this._collectUpstreamIndices(run, stepIdx);
+      for (const upIdx of upstreamIndices) {
+        const upState = run.step_states?.[upIdx];
+        if (!upState || !Array.isArray(upState.task_ids) || !upState.task_ids.length) continue;
+        const prevTasks = upState.task_ids.map((id) => this.store.getTask(id)).filter(Boolean);
+        const prevOutput = this._formatTasksOutput(prevTasks, { maxPerTask: 20000 });
+        if (prevOutput && prevOutput.length > HANDOFF_INLINE_LIMIT) {
+          const pkg = prepareHandoffPackage(this.fileStore, {
+            handoffText: prevOutput,
+            filename: `step_${upIdx + 1}_handoff.md`,
+            sourceTaskId: prevTasks[0]?.id || null,
+          });
+          if (pkg.prepared) list.push(pkg.prepared);
+          stepMap.set(`up:${upIdx}`, { handoffText: prevOutput, pkg });
+        }
+      }
+      if (Array.isArray(reviewTasks) && reviewTasks.length) {
+        const reviewOutput = this._formatTasksOutput(reviewTasks, { maxPerTask: 12000 });
+        if (reviewOutput && reviewOutput.length > HANDOFF_INLINE_LIMIT) {
+          const pkg = prepareHandoffPackage(this.fileStore, {
+            handoffText: reviewOutput,
+            filename: `review_feedback_${Date.now().toString(36)}.md`,
+            sourceTaskId: reviewTasks[0]?.id || null,
+          });
+          if (pkg.prepared) list.push(pkg.prepared);
+          stepMap.set("review", { handoffText: reviewOutput, pkg });
+        }
+      }
+      if (stepMap.size > 0) byStep.set(stepIdx, stepMap);
+    }
+    return { byStep, list };
+  }
+
+  _collectReadyIndicesAfterComplete(run, completedStepIdx = null) {
+    if (!run || !Array.isArray(run.steps)) return [];
+    const steps = run.steps;
+    const stepStates = [...(run.step_states || [])];
+    const statusByKey = new Map();
+    for (let i = 0; i < steps.length; i++) {
+      statusByKey.set(steps[i]?.key, i === completedStepIdx ? "completed" : stepStates[i]?.status);
+    }
+    const ready = [];
+    for (let i = 0; i < steps.length; i++) {
+      if (i === completedStepIdx) continue;
+      if (stepStates[i]?.status !== "pending") continue;
+      const deps = this._getEffectiveStepDeps(run, i);
+      if (deps.every((k) => statusByKey.get(k) === "completed")) ready.push(i);
+    }
+    return ready;
   }
 
   _isDagRun(run) {
@@ -521,7 +592,7 @@ export class WorkflowService {
     });
   }
 
-  _buildStepInput(run, stepIndex, { confirmNote = "", feedback = "", reviewTasks = [] } = {}) {
+  _buildStepInput(run, stepIndex, { confirmNote = "", feedback = "", reviewTasks = [], preStaged = null } = {}) {
     const steps = run.steps || [];
     const step = steps[stepIndex];
     const totalSteps = steps.length;
@@ -618,14 +689,29 @@ export class WorkflowService {
         extraAttachments.push(...attRes.valid);
 
         if (prevOutput) {
-          const pkg = this._buildHandoffPackage({
-            handoffText: prevOutput,
-            filename: `step_${filenameNum}_handoff.md`,
-            contextId: run.context_id,
-            sourceTaskId: prevTasks[0]?.id || null,
-            trustedIds: trustedFileIds,
-          });
-          if (pkg.createdFileId) createdFileIds.push(pkg.createdFileId);
+          const pre = preStaged?.get(`up:${filenameNum - 1}`);
+          let pkg;
+          if (pre && pre.handoffText === prevOutput && pre.pkg) {
+            const committedAtt = pre.pkg.prepared
+              ? commitPreparedHandoff(this.fileStore, pre.pkg.prepared, {
+                  trustedIds: trustedFileIds,
+                  createdFileIds,
+                })
+              : pre.pkg.extraAttachment;
+            pkg = {
+              inlineText: pre.pkg.inlineText,
+              extraAttachment: committedAtt,
+            };
+          } else {
+            pkg = this._buildHandoffPackage({
+              handoffText: prevOutput,
+              filename: `step_${filenameNum}_handoff.md`,
+              contextId: run.context_id,
+              sourceTaskId: prevTasks[0]?.id || null,
+              trustedIds: trustedFileIds,
+            });
+            if (pkg.createdFileId) createdFileIds.push(pkg.createdFileId);
+          }
           if (pkg.extraAttachment) extraAttachments.push(pkg.extraAttachment);
           sections.push(`【${labelPrefix}（${upState.name}）完整产出】\n${pkg.inlineText}`);
         }
@@ -654,14 +740,29 @@ export class WorkflowService {
       for (const id of revAttRes.trustedIds) trustedFileIds.add(id);
       extraAttachments.push(...revAttRes.valid);
       if (reviewOutput) {
-        const pkg = this._buildHandoffPackage({
-          handoffText: reviewOutput,
-          filename: `review_feedback_${Date.now().toString(36)}.md`,
-          contextId: run.context_id,
-          sourceTaskId: reviewTasks[0]?.id || null,
-          trustedIds: trustedFileIds,
-        });
-        if (pkg.createdFileId) createdFileIds.push(pkg.createdFileId);
+        const preRev = preStaged?.get("review");
+        let pkg;
+        if (preRev && preRev.handoffText === reviewOutput && preRev.pkg) {
+          const committedAtt = preRev.pkg.prepared
+            ? commitPreparedHandoff(this.fileStore, preRev.pkg.prepared, {
+                trustedIds: trustedFileIds,
+                createdFileIds,
+              })
+            : preRev.pkg.extraAttachment;
+          pkg = {
+            inlineText: preRev.pkg.inlineText,
+            extraAttachment: committedAtt,
+          };
+        } else {
+          pkg = this._buildHandoffPackage({
+            handoffText: reviewOutput,
+            filename: `review_feedback_${Date.now().toString(36)}.md`,
+            contextId: run.context_id,
+            sourceTaskId: reviewTasks[0]?.id || null,
+            trustedIds: trustedFileIds,
+          });
+          if (pkg.createdFileId) createdFileIds.push(pkg.createdFileId);
+        }
         if (pkg.extraAttachment) extraAttachments.push(pkg.extraAttachment);
         sections.push(`【检查 / 验收环节反馈详情】\n${pkg.inlineText}`);
       }
@@ -711,7 +812,7 @@ export class WorkflowService {
     };
   }
 
-  _dispatchStep(run, stepIndex, { confirmNote = "", feedback = "", reviewTasks = [], touchScheduleRunAt = undefined } = {}) {
+  _dispatchStep(run, stepIndex, { confirmNote = "", feedback = "", reviewTasks = [], touchScheduleRunAt = undefined, preStaged = null } = {}) {
     const createdHandoffIds = [];
 
     try {
@@ -729,6 +830,7 @@ export class WorkflowService {
           confirmNote,
           feedback,
           reviewTasks,
+          preStaged,
         });
         createdHandoffIds.push(...createdFileIds);
 
@@ -1314,6 +1416,27 @@ export class WorkflowService {
     const rawSumThinking = summarizeThinkingLevel !== "" ? summarizeThinkingLevel : summarize_thinking_level;
     const normSumThinking = normalizeThinkingLevel(rawSumThinking, { strict: true });
     let createdHandoffId = null;
+    let preRelay = null;
+    if (this.fileStore && this.store._txDepth === 0) {
+      const peekSrc = this.store.getTask(taskId);
+      if (peekSrc && actorCanReadTask(actor, peekSrc, this.store) && TERMINAL_STATES.has(peekSrc.state)) {
+        const peekOutput = this._formatTaskHandoffBody(peekSrc, {
+          maxPerTask: 16000,
+          preferTransfer: true,
+          fallbackError: true,
+        });
+        if (peekOutput && peekOutput.length > HANDOFF_INLINE_LIMIT) {
+          preRelay = {
+            handoffText: peekOutput,
+            pkg: prepareHandoffPackage(this.fileStore, {
+              handoffText: peekOutput,
+              filename: `handoff_${peekSrc.id}.md`,
+              sourceTaskId: peekSrc.id,
+            }),
+          };
+        }
+      }
+    }
     try {
       return this.store.transaction(() => {
         const srcTask = this.store.getTask(taskId);
@@ -1368,14 +1491,30 @@ export class WorkflowService {
           preferTransfer: true,
           fallbackError: true,
         });
-        const pkg = this._buildHandoffPackage({
-          handoffText: srcOutput,
-          filename: `handoff_${srcTask.id}.md`,
-          contextId: srcTask.context_id,
-          sourceTaskId: srcTask.id,
-          trustedIds: trustedFileIds,
-        });
-        createdHandoffId = pkg.createdFileId || null;
+        let pkg;
+        if (preRelay && preRelay.handoffText === srcOutput && preRelay.pkg) {
+          const createdIds = [];
+          const committedAtt = preRelay.pkg.prepared
+            ? commitPreparedHandoff(this.fileStore, preRelay.pkg.prepared, {
+                trustedIds: trustedFileIds,
+                createdFileIds: createdIds,
+              })
+            : preRelay.pkg.extraAttachment;
+          createdHandoffId = createdIds[0] || null;
+          pkg = {
+            inlineText: preRelay.pkg.inlineText,
+            extraAttachment: committedAtt,
+          };
+        } else {
+          pkg = this._buildHandoffPackage({
+            handoffText: srcOutput,
+            filename: `handoff_${srcTask.id}.md`,
+            contextId: srcTask.context_id,
+            sourceTaskId: srcTask.id,
+            trustedIds: trustedFileIds,
+          });
+          createdHandoffId = pkg.createdFileId || null;
+        }
 
         const mergedAtts = mergeUniqueAttachments(this.store, [
           srcAtts,
@@ -1523,11 +1662,16 @@ export class WorkflowService {
         };
       });
     } catch (err) {
-      // 事务回滚时一并清理本次新建的接力交接 .md，防止磁盘遗留孤儿文件
+      // 事务回滚时清理本次新建的接力交接 .md，防止数据库与磁盘遗留孤儿文件
       if (createdHandoffId) {
         cleanupCreatedHandoffFiles(this.fileStore, [createdHandoffId]);
       }
       throw err;
+    } finally {
+      // 无论事务成功未复用（内容变化）还是抛错回滚，一律释放未被提交的 staged Blob
+      if (preRelay?.pkg?.prepared) {
+        discardPreparedHandoffs(this.fileStore, [preRelay.pkg.prepared]);
+      }
     }
   }
 
@@ -1746,7 +1890,7 @@ export class WorkflowService {
     return paused;
   }
 
-  _advanceOrComplete(run, { confirmNote = "" } = {}) {
+  _advanceOrComplete(run, { confirmNote = "", preStagedByStep = null } = {}) {
     let curRun = this.store.getWorkflowRun(run.id) || run;
     const isDag = this._isDagRun(curRun);
     const steps = curRun.steps || [];
@@ -1773,7 +1917,11 @@ export class WorkflowService {
     const dispatchedTasks = [];
     for (const nextIdx of readyIndices) {
       try {
-        const res = this._dispatchStep(curRun, nextIdx, { confirmNote, touchScheduleRunAt: false });
+        const res = this._dispatchStep(curRun, nextIdx, {
+          confirmNote,
+          touchScheduleRunAt: false,
+          preStaged: preStagedByStep?.get(nextIdx) || null,
+        });
         curRun = res.run;
         dispatchedTasks.push(...res.tasks);
       } catch (err) {
@@ -1900,26 +2048,40 @@ export class WorkflowService {
         }
         // DAG 状态自愈兜底：若步骤表已无对应阻塞状态但 run.status 仍滞留，按权威聚合状态推导并推进
         if (isDag) {
-          const repaired = this.store.transaction(() => {
-            const fresh = this.store.getWorkflowRun(run.id);
-            if (!fresh || !ACTIVE_WORKFLOW_STATUSES.has(fresh.status)) return false;
-            const derived = this._deriveDagRunState(fresh.step_states, fresh.error_message);
-            if (derived.status === fresh.status) return false;
-            if (derived.status === "completed") {
-              this._completeRun(fresh, fresh.step_states);
+          let dagPreStaged = { byStep: new Map(), list: [] };
+          if (this.fileStore && this.store._txDepth === 0) {
+            const peekRun = this.store.getWorkflowRun(run.id);
+            if (peekRun && ACTIVE_WORKFLOW_STATUSES.has(peekRun.status)) {
+              const peekDerived = this._deriveDagRunState(peekRun.step_states, peekRun.error_message);
+              if (peekDerived.status === "running") {
+                dagPreStaged = this._preStageStepHandoffs(peekRun, this._collectReadyIndicesAfterComplete(peekRun, null));
+              }
+            }
+          }
+          try {
+            const repaired = this.store.transaction(() => {
+              const fresh = this.store.getWorkflowRun(run.id);
+              if (!fresh || !ACTIVE_WORKFLOW_STATUSES.has(fresh.status)) return false;
+              const derived = this._deriveDagRunState(fresh.step_states, fresh.error_message);
+              if (derived.status === fresh.status) return false;
+              if (derived.status === "completed") {
+                this._completeRun(fresh, fresh.step_states);
+                return true;
+              }
+              const nextRun = this.store.updateWorkflowRun(fresh.id, {
+                status: derived.status,
+                current_step_index: derived.currentStepIndex,
+                error_message: derived.errorMessage,
+              });
+              if (nextRun && derived.status === "running") {
+                this._advanceOrComplete(nextRun, { preStagedByStep: dagPreStaged.byStep });
+              }
               return true;
-            }
-            const nextRun = this.store.updateWorkflowRun(fresh.id, {
-              status: derived.status,
-              current_step_index: derived.currentStepIndex,
-              error_message: derived.errorMessage,
             });
-            if (nextRun && derived.status === "running") {
-              this._advanceOrComplete(nextRun);
-            }
-            return true;
-          });
-          if (repaired) advanced++;
+            if (repaired) advanced++;
+          } finally {
+            discardPreparedHandoffs(this.fileStore, dagPreStaged.list);
+          }
         }
       } catch {}
     }
@@ -1977,7 +2139,41 @@ export class WorkflowService {
 
   onTaskStateChanged(_eventType, task) {
     if (!task?.run_id) return;
-    this.store.transaction(() => {
+    let preStaged = { byStep: new Map(), list: [] };
+    if (this.fileStore && this.store._txDepth === 0) {
+      const peekRun = this.store.getWorkflowRun(task.run_id);
+      if (peekRun && (this._isDagRun(peekRun) ? ACTIVE_WORKFLOW_STATUSES.has(peekRun.status) : peekRun.status === "running")) {
+        const peekIsDag = this._isDagRun(peekRun);
+        const peekIdx = peekIsDag ? Number(task.step_index) : Number(peekRun.current_step_index ?? 0);
+        const peekCurState = Number.isInteger(peekIdx) && peekIdx >= 0 ? peekRun.step_states?.[peekIdx] : null;
+        if (
+          peekCurState &&
+          (!peekIsDag || peekCurState.status === "running") &&
+          Array.isArray(peekCurState.task_ids) &&
+          peekCurState.task_ids.includes(task.id) &&
+          !peekRun.steps?.[peekIdx]?.confirm_after
+        ) {
+          const peekTasks = peekCurState.task_ids.map((id) => this.store.getTask(id)).filter(Boolean);
+          if (
+            peekTasks.length === peekCurState.task_ids.length &&
+            peekTasks.length > 0 &&
+            peekTasks.every((t) => TERMINAL_STATES.has(t.state)) &&
+            !peekTasks.some((t) => this._isFailedStepTask(t))
+          ) {
+            const readyIndices = this._collectReadyIndicesAfterComplete(peekRun, peekIdx);
+            if (readyIndices.length > 0) {
+              // 模拟当前步的产出以便下游步骤在锁外完成大交接写盘
+              const peekStepSummary = this._formatTasksOutput(peekTasks, { maxPerTask: 16000 });
+              const simStates = [...(peekRun.step_states || [])];
+              simStates[peekIdx] = { ...peekCurState, status: "completed", summary: peekStepSummary };
+              preStaged = this._preStageStepHandoffs({ ...peekRun, step_states: simStates }, readyIndices);
+            }
+          }
+        }
+      }
+    }
+    try {
+      this.store.transaction(() => {
       const run = this.store.getWorkflowRun(task.run_id);
       if (!run) return;
       const isDag = this._isDagRun(run);
@@ -2144,13 +2340,40 @@ export class WorkflowService {
         ...(isDag && run.status !== "running" ? {} : { error_message: null }),
       });
       if (!isDag || updatedRun.status === "running") {
-        this._advanceOrComplete(updatedRun);
+        this._advanceOrComplete(updatedRun, { preStagedByStep: preStaged.byStep });
       }
     });
+    } finally {
+      discardPreparedHandoffs(this.fileStore, preStaged.list);
+    }
   }
 
   confirmStep(runId, { note = "", stepIndex = null } = {}) {
-    return this.store.transaction(() => {
+    let preStaged = { byStep: new Map(), list: [] };
+    if (this.fileStore && this.store._txDepth === 0) {
+      const peekRun = this.store.getWorkflowRun(runId);
+      if (peekRun && ACTIVE_WORKFLOW_STATUSES.has(peekRun.status)) {
+        const peekIsDag = this._isDagRun(peekRun);
+        let peekIdx = Number(peekRun.current_step_index ?? 0);
+        if (stepIndex !== null && stepIndex !== undefined && stepIndex !== "") {
+          const parsed = Math.trunc(Number(stepIndex));
+          if (Number.isInteger(parsed) && parsed >= 0 && parsed < (peekRun.step_states?.length || 0)) {
+            peekIdx = parsed;
+          }
+        } else if (peekIsDag && peekRun.step_states?.[peekIdx]?.status !== "waiting_confirm") {
+          const found = (peekRun.step_states || []).findIndex((s) => s?.status === "waiting_confirm");
+          if (found >= 0) peekIdx = found;
+        }
+        if (peekRun.step_states?.[peekIdx]?.status === "waiting_confirm") {
+          const readyIndices = this._collectReadyIndicesAfterComplete(peekRun, peekIdx);
+          if (readyIndices.length > 0) {
+            preStaged = this._preStageStepHandoffs(peekRun, readyIndices);
+          }
+        }
+      }
+    }
+    try {
+      return this.store.transaction(() => {
       const run = this.store.getWorkflowRun(runId);
       if (!run) throw makeHttpError("协作流程不存在", 404, "workflow_not_found");
       if (!ACTIVE_WORKFLOW_STATUSES.has(run.status)) {
@@ -2196,7 +2419,7 @@ export class WorkflowService {
         step_states: stepStates,
         ...(!isDag ? { error_message: null } : {}),
       });
-      const res = this._advanceOrComplete(updated, { confirmNote: cleanNote });
+      const res = this._advanceOrComplete(updated, { confirmNote: cleanNote, preStagedByStep: preStaged.byStep });
       if (res.run && res.run.status !== run.status && res.run.status !== "completed" && res.run.status !== "running") {
         this._syncScheduleActivity(res.run, res.run.status);
       }
@@ -2210,10 +2433,32 @@ export class WorkflowService {
       });
       return { workflow_run: res.run, tasks: res.tasks };
     });
+    } finally {
+      discardPreparedHandoffs(this.fileStore, preStaged.list);
+    }
   }
 
   sendBackStep(runId, { targetStepIndex = 0, feedback = "", agentsOverride = null, force = false } = {}) {
-    return this.store.transaction(() => {
+    let preStaged = { byStep: new Map(), list: [] };
+    if (this.fileStore && this.store._txDepth === 0) {
+      const peekRun = this.store.getWorkflowRun(runId);
+      const peekTarget = Math.trunc(Number(targetStepIndex));
+      if (peekRun && ["waiting_confirm", "paused_error", "completed"].includes(peekRun.status) && Number.isInteger(peekTarget) && peekTarget >= 0 && peekTarget < (peekRun.steps?.length || 0)) {
+        const peekIsDag = this._isDagRun(peekRun);
+        let peekCurIdx = Number(peekRun.current_step_index ?? 0);
+        if (peekIsDag && !["waiting_confirm", "paused_error"].includes(peekRun.step_states?.[peekCurIdx]?.status)) {
+          const activeWait = (peekRun.step_states || []).findIndex((s) => s?.status === "waiting_confirm" || s?.status === "paused_error");
+          if (activeWait >= 0) peekCurIdx = activeWait;
+        }
+        const peekCurState = peekRun.step_states?.[peekCurIdx];
+        const peekRevTasks = Array.isArray(peekCurState?.task_ids)
+          ? peekCurState.task_ids.map((id) => this.store.getTask(id)).filter((t) => t && t.state === "completed")
+          : [];
+        preStaged = this._preStageStepHandoffs(peekRun, [peekTarget], { reviewTasks: peekRevTasks });
+      }
+    }
+    try {
+      return this.store.transaction(() => {
       const run = this.store.getWorkflowRun(runId);
       if (!run) throw makeHttpError("协作流程不存在", 404, "workflow_not_found");
       if (!["waiting_confirm", "paused_error", "completed"].includes(run.status)) {
@@ -2344,7 +2589,11 @@ export class WorkflowService {
       }
 
       const fb = String(feedback || "").trim() || "请根据审核反馈进行修改并完善。";
-      const dispatched = this._dispatchStep(nextRun, targetIdx, { feedback: fb, reviewTasks });
+      const dispatched = this._dispatchStep(nextRun, targetIdx, {
+        feedback: fb,
+        reviewTasks,
+        preStaged: preStaged.byStep.get(targetIdx) || null,
+      });
       const seq = this.store.nextSeq();
       this.store.emitChange({
         type: "workflow.sent_back",
@@ -2355,10 +2604,27 @@ export class WorkflowService {
       });
       return { workflow_run: dispatched.run, tasks: dispatched.tasks };
     });
+    } finally {
+      discardPreparedHandoffs(this.fileStore, preStaged.list);
+    }
   }
 
   retryStep(runId) {
-    const res = this.store.transaction(() => {
+    let preStaged = { byStep: new Map(), list: [] };
+    if (this.fileStore && this.store._txDepth === 0) {
+      const peekRun = this.store.getWorkflowRun(runId);
+      if (peekRun && peekRun.status === "paused_error") {
+        const peekIsDag = this._isDagRun(peekRun);
+        const peekIndices = peekIsDag
+          ? (peekRun.step_states || []).map((st, idx) => (st?.status === "paused_error" ? idx : -1)).filter((idx) => idx >= 0)
+          : [Number(peekRun.current_step_index ?? 0)];
+        if (!peekIndices.length) peekIndices.push(Number(peekRun.current_step_index ?? 0));
+        preStaged = this._preStageStepHandoffs(peekRun, peekIndices);
+      }
+    }
+    let res;
+    try {
+      res = this.store.transaction(() => {
       const run = this.store.getWorkflowRun(runId);
       if (!run) throw makeHttpError("协作流程不存在", 404, "workflow_not_found");
       if (run.status !== "paused_error") {
@@ -2380,7 +2646,7 @@ export class WorkflowService {
       for (const stepIdx of pausedIndices) {
         const curState = latestRun.step_states?.[stepIdx];
         if (!curState || !Array.isArray(curState.task_ids) || curState.task_ids.length === 0) {
-          const dispatched = this._dispatchStep(latestRun, stepIdx);
+          const dispatched = this._dispatchStep(latestRun, stepIdx, { preStaged: preStaged.byStep.get(stepIdx) || null });
           latestRun = dispatched.run;
           newTasks.push(...dispatched.tasks);
           continue;
@@ -2389,7 +2655,7 @@ export class WorkflowService {
         const failed = stepTasks.filter((t) => this._isFailedStepTask(t));
         if (!failed.length) {
           if (stepTasks.length < curState.task_ids.length || curState.gate_blocked === true) {
-            const dispatched = this._dispatchStep(latestRun, stepIdx);
+            const dispatched = this._dispatchStep(latestRun, stepIdx, { preStaged: preStaged.byStep.get(stepIdx) || null });
             latestRun = dispatched.run;
             newTasks.push(...dispatched.tasks);
             continue;
@@ -2409,6 +2675,9 @@ export class WorkflowService {
         readAfterCommit,
       };
     });
+    } finally {
+      discardPreparedHandoffs(this.fileStore, preStaged.list);
+    }
     // taskService.retryTask 通过 afterCommit 触发 onTaskRetried，事务提交后再读一次以确保返回最新的 running 状态与 task_ids。
     return {
       workflow_run: res.readAfterCommit ? this.store.getWorkflowRun(runId) : res.workflow_run,
@@ -2417,7 +2686,24 @@ export class WorkflowService {
   }
 
   skipFailedAndContinue(runId, { note = "", force = false } = {}) {
-    return this.store.transaction(() => {
+    let preStaged = { byStep: new Map(), list: [] };
+    if (this.fileStore && this.store._txDepth === 0) {
+      const peekRun = this.store.getWorkflowRun(runId);
+      if (peekRun && peekRun.status === "paused_error") {
+        const peekIsDag = this._isDagRun(peekRun);
+        let peekIdx = Number(peekRun.current_step_index ?? 0);
+        if (peekIsDag && peekRun.step_states?.[peekIdx]?.status !== "paused_error") {
+          const found = (peekRun.step_states || []).findIndex((s) => s.status === "paused_error");
+          if (found >= 0) peekIdx = found;
+        }
+        const readyIndices = this._collectReadyIndicesAfterComplete(peekRun, peekIdx);
+        if (readyIndices.length > 0) {
+          preStaged = this._preStageStepHandoffs(peekRun, readyIndices);
+        }
+      }
+    }
+    try {
+      return this.store.transaction(() => {
       const run = this.store.getWorkflowRun(runId);
       if (!run) throw makeHttpError("协作流程不存在", 404, "workflow_not_found");
       if (run.status !== "paused_error") {
@@ -2450,7 +2736,7 @@ export class WorkflowService {
         if (t.state === "failed" || t.state === "rejected") {
           if (!t.resolved_at) this.taskService.resolveTask(t.id, { now });
         } else if (t.state === "canceled" && !t.resolved_at) {
-          this.store.db.prepare("UPDATE tasks SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL").run(now, t.id);
+          this._stmt("UPDATE tasks SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL").run(now, t.id);
         }
       }
 
@@ -2499,12 +2785,15 @@ export class WorkflowService {
         step_states: stepStates,
         ...(!isDag ? { error_message: null } : {}),
       });
-      const res = this._advanceOrComplete(updated, { confirmNote: cleanSkipNote });
+      const res = this._advanceOrComplete(updated, { confirmNote: cleanSkipNote, preStagedByStep: preStaged.byStep });
       if (res.run && res.run.status !== run.status && res.run.status !== "completed" && res.run.status !== "running") {
         this._syncScheduleActivity(res.run, res.run.status);
       }
       return { workflow_run: res.run, tasks: res.tasks };
     });
+    } finally {
+      discardPreparedHandoffs(this.fileStore, preStaged.list);
+    }
   }
 
   cancelRun(runId, { fromNode = "owner", reason = "" } = {}) {
@@ -2578,8 +2867,7 @@ export class WorkflowService {
     if (!sid) return { canceledCount: 0, canceledRunIds: [], canceledTaskIds: [] };
     return this.store.transaction(() => {
       const pausedRuns = this.store.db
-        ? this.store.db
-            .prepare("SELECT id FROM workflow_runs WHERE schedule_id = ? AND status = 'paused_error'")
+        ? this._stmt("SELECT id FROM workflow_runs WHERE schedule_id = ? AND status = 'paused_error'")
             .all(sid)
             .map((r) => this.store.getWorkflowRun(r.id))
             .filter(Boolean)

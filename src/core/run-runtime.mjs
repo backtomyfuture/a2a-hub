@@ -625,33 +625,31 @@ export class RunRuntime {
     const task = this.store.getTask(record.task_id) || (contextPayload?.payload?.id === record.task_id ? contextPayload.payload : null);
     if (!task) return;
     const now = Number(contextPayload?.now || Date.now());
-    this.store.transaction(() => {
-      // 若子任务先于未落盘的轮次终态进入对账，先补跑已终态但未消费的轮次任务
-      if (isCoordSubtask(task)) {
-        const rootId = String(task.params?._coord_subtask?.root_task_id || "");
-        const rootTask = rootId ? this.store.getTask(rootId) : null;
-        const rc = rootTask?.params?.coordinator;
-        if (rootTask && isCoordRoundTask(rootTask) && rc && !rc.stopped && rc.status === "running") {
-          const latestRoundId = String(rc.latest_round_task_id || rootTask.id);
-          const latestRoundTask = latestRoundId === rootTask.id ? rootTask : this.store.getTask(latestRoundId);
-          if (
-            latestRoundTask &&
-            isCoordRoundTask(latestRoundTask) &&
-            TERMINAL_STATES.has(latestRoundTask.state) &&
-            !latestRoundTask.params?.coordinator?.wakeup_task_id
-          ) {
-            coordSvc.handleTaskTerminalInTx(latestRoundTask, { now, rethrowUnexpected: true });
-          }
+    // 编排规划与大交接预写盘在锁外执行；各状态写操作在 CoordinatorService 内部各自开启细粒度事务。
+    if (isCoordSubtask(task)) {
+      const rootId = String(task.params?._coord_subtask?.root_task_id || "");
+      const rootTask = rootId ? this.store.getTask(rootId) : null;
+      const rc = rootTask?.params?.coordinator;
+      if (rootTask && isCoordRoundTask(rootTask) && rc && !rc.stopped && rc.status === "running") {
+        const latestRoundId = String(rc.latest_round_task_id || rootTask.id);
+        const latestRoundTask = latestRoundId === rootTask.id ? rootTask : this.store.getTask(latestRoundId);
+        if (
+          latestRoundTask &&
+          isCoordRoundTask(latestRoundTask) &&
+          TERMINAL_STATES.has(latestRoundTask.state) &&
+          !latestRoundTask.params?.coordinator?.wakeup_task_id
+        ) {
+          coordSvc.handleTaskTerminalInTx(latestRoundTask, { now, rethrowUnexpected: true });
         }
       }
-      if (record.event_type === "task.input_required" || record.event_type === "task.auth_required" || BLOCKED_STATES.has(task.state)) {
-        coordSvc.handleTaskBlockedInTx(task, { now, rethrowUnexpected: true });
-        return;
-      }
-      if (TERMINAL_STATES.has(task.state)) {
-        coordSvc.handleTaskTerminalInTx(task, { now, rethrowUnexpected: true });
-      }
-    });
+    }
+    if (record.event_type === "task.input_required" || record.event_type === "task.auth_required" || BLOCKED_STATES.has(task.state)) {
+      coordSvc.handleTaskBlockedInTx(task, { now, rethrowUnexpected: true });
+      return;
+    }
+    if (TERMINAL_STATES.has(task.state)) {
+      coordSvc.handleTaskTerminalInTx(task, { now, rethrowUnexpected: true });
+    }
   }
 
   _pauseWorkflowImmediatelyFor4xx(runId, taskId, errMsg) {

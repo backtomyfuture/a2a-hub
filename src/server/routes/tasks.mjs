@@ -1,5 +1,6 @@
 // 任务派单、认领、状态迁移、审批、线程只读与终态接力。
 
+import { isLeaderLikeActor } from "../../core/access.mjs";
 import { controlKeysIn } from "../../core/config.mjs";
 import { isCoordinatorRequested, RESERVED_INTERNAL_TASK_SOURCES } from "../../core/coordinator-service.mjs";
 import { buildDispatchWarnings } from "../../core/hub-health.mjs";
@@ -538,10 +539,27 @@ export async function handleTaskRoutes(ctx) {
   m = /^\/api\/v1\/threads\/([A-Za-z0-9._-]+)$/.exec(pathname);
   if (m) {
     if (method === "GET") {
-      const thread = taskService.getThread(m[1]);
+      const thread = taskService.getThread(m[1], {
+        limit: url.searchParams.get("limit"),
+        beforeCreatedAt: url.searchParams.get("before_created_at") ?? url.searchParams.get("beforeCreatedAt"),
+        beforeRowid: url.searchParams.get("before_rowid") ?? url.searchParams.get("beforeRowid"),
+        offset: url.searchParams.get("offset"),
+      });
       if (!thread) return sendError(res, 404, "Thread 不存在", "not_found");
       if (actor.kind !== "owner") {
-        const visible = thread.tasks.some((t) => actorCanReadTask(actor, t, store));
+        let visible =
+          isLeaderLikeActor(actor) ||
+          thread.tasks.some((t) => actorCanReadTask(actor, t, store));
+        if (!visible) {
+          if (actor.kind === "device") {
+            const devAgentIds = store.listAgents({ device_id: actor.id }).map((a) => a.id);
+            visible =
+              devAgentIds.length > 0 &&
+              store.listTasks({ context_id: m[1], visible_to_any: devAgentIds, limit: 1 }).length > 0;
+          } else {
+            visible = store.listTasks({ context_id: m[1], visible_to: actor.id, limit: 1 }).length > 0;
+          }
+        }
         if (!visible) return sendError(res, 403, "无权查看该 Thread", "forbidden");
       }
       return sendJson(res, 200, { ok: true, thread: presentThreadForReader(thread, actor) });

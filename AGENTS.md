@@ -6,9 +6,9 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 ## 目录与职责
 
 - `bin/ah.mjs`：CLI 分发 `up | join | setup | daemon | expose | service | doctor | update | agents | workers | task | workflow | schedule | file | present | inbox`（自动检测代理并重拉起 `NODE_USE_ENV_PROXY=1`，维护 `daemon.lock`）。
-- `src/store/db.mjs`：持久化入口，保持全部既有导出兼容。实现拆在 `src/store/schema.mjs`（14 张核心表 + `tasks_fts`/`messages_fts` FTS5 全文虚表 DDL、索引与版本迁移至 v6）、`src/store/serialize.mjs`（实体序列化与 Token / SQL 辅助）和 `src/store/hub-store.mjs`（`HubStore` 门面：内置 `node:sqlite` `DatabaseSync` + WAL + 语句缓存 + `BEGIN IMMEDIATE` / 嵌套 `SAVEPOINT` 与提交后 `afterCommit`）。14 张表为：`meta`、`devices`、`agents`（含 `kind='controller'` 控制端）、`tasks`、`playbooks`、`workflow_runs`、`messages`、`schedules`、`idempotency`、`watermarks`、`files`、`file_links`、`oauth_clients`、`oauth_grants`。
-- `src/store/files.mjs`：`FileStore` 与 `FileRetentionService`，共享 `hub.db` 的 `files` / `file_links` 表，并在 `<configDir>/files/blobs` 落地中转文件。
-- `src/core/errors.mjs` / `src/core/access.mjs` / `src/core/task-present.mjs`：公共 HTTP 错误构造函数（`makeHttpError`）、角色与任务/文件权限判定纯函数，以及任务/线程/协作流脱敏序列化出口（彻底解除业务核心层 `src/core/` 对 `src/server/`、`src/core/mcp/` 与 `src/web/` 的反向依赖；仅 `src/core/hub-runtime.mjs` 作为进程装配入口引用 `src/server/http-server.mjs`）。
+- `src/store/db.mjs`：持久化入口，保持全部既有导出兼容。实现拆在 `src/store/schema.mjs`（14 张核心表 + `tasks_fts`/`messages_fts` FTS5 全文虚表 DDL、含 Phase 7 高频索引与版本迁移至 v6）、`src/store/serialize.mjs`（实体序列化与 Token / SQL 辅助）和 `src/store/hub-store.mjs`（`HubStore` 门面：内置 `node:sqlite` `DatabaseSync` + WAL + LRU `stmt()`/`stmtForIn()` 语句缓存 + `BEGIN IMMEDIATE` / 嵌套 `SAVEPOINT` 与提交后 `afterCommit`）。14 张表为：`meta`、`devices`、`agents`（含 `kind='controller'` 控制端）、`tasks`、`playbooks`、`workflow_runs`、`messages`、`schedules`、`idempotency`、`watermarks`、`files`、`file_links`、`oauth_clients`、`oauth_grants`。
+- `src/store/files.mjs`：`FileStore` 与 `FileRetentionService`，共享 `hub.db` 的 `files` / `file_links` 表，支持锁外 `stageBlob()` + 锁内 `commitStagedBlob()` / `discardStagedBlob()` 避免大交接写盘阻塞 SQLite 写锁，并在 `<configDir>/files/blobs` 落地中转文件。
+- `src/core/errors.mjs` / `src/core/access.mjs` / `src/core/task-present.mjs`：公共 HTTP 错误构造函数（`makeHttpError`）、角色与任务/文件权限判定纯函数，以及任务/线程/协作流脱敏序列化出口与 `hydrateTaskMessages` 读取侧按需水合（彻底解除业务核心层 `src/core/` 对 `src/server/`、`src/core/mcp/` 与 `src/web/` 的反向依赖；仅 `src/core/hub-runtime.mjs` 作为进程装配入口引用 `src/server/http-server.mjs`）。
 - `src/core/config.mjs`：加载 `config.json`、`workers.json`、`app.env`；自动发现本机 CLI（目录见 `src/core/cli-catalog.mjs` 的 27 种 `KNOWN_CLIS`）与默认模型；强制递归校验 `EXEC_CONTROL_KEYS`（含 `repair_command` / `allow_schema_repair`），并通过 `resolveWorkerSchemaRepairConfig` 收口本地只读格式整理策略（默认关闭全权限 `resume_command` 重跑）。
 - `src/core/workspace.mjs`：任务级工作区根目录解析（本地 `workspace_root` 或三平台系统「文稿」目录缓存）、白名单一级子目录扫描、T3 Worker 可信文件夹白名单（`~/.t3/trusted-folders.json` / `$T3CODE_HOME/trusted-folders.json` 的 schema/别名/重名/`path` 校验、fail-closed 与五态语义）、执行端无缓存 `lstat`/`realpath` 防路径穿越与符号链接逃逸校验，以及工作区读写锁（`WorkspaceLockManager`）与可选临时 Git Worktree 隔离。
 - `src/core/workspace-edit.mjs`：控制台设置「工作区根目录」：`workspace_state` 状态快照（根目录模式 `default | custom | disabled`、解析后的路径、下拉建议、T3 可信清单覆盖标记）、设备本机改写 `workers.json` 的 `workspace_root`（`applyWorkspaceRoot`：绝对路径或 `~/`、禁止 `..`/环境变量/符号链接，并拒绝文件系统根与用户主目录本身，校验失败不写盘）与 `AH_REMOTE_WORKSPACE_EDIT` 开关解析。Hub 经 `POST /api/v1/devices/:id/workers/:key/workspace-root`（仅机主）把 `{ mode, path }` 放入带 TTL 的内存信令，设备下次 `poll` 取走并回传结果；远端设备默认关闭、内嵌本机 Hub 设备默认开启。
@@ -33,10 +33,10 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 - `src/core/oauth.mjs` / `src/server/routes/oauth.mjs`：零依赖 MCP OAuth 2.1 + PKCE（元数据发现、动态客户端注册、零 JS 同意页授权、滚动刷新令牌与撤销）；始终启用，绝不绑定 `owner` 或 `device-worker`。
 - `src/client/`：`GatewayClient`、`DeviceDaemon`（支持 `maxConcurrent` 真并发池 + 同 `(context_id, worker_key)` 串行锁）、`AgentDaemon` 与 `inbox`/`present`/`schedule` CLI 实现。
 - `src/cli/`：`flags.mjs`、`setup.mjs`、`doctor.mjs`、`expose.mjs`（Tailscale Funnel 与 Cloudflare WAF Bot 探针）、`service.mjs`（macOS LaunchAgent / Linux systemd + `--ensure` / Windows schtasks）、`self-restart.mjs`、`update.mjs`。后四者属于自启/自更新冻结区，非必要不顺手改。
-- `src/web/`：零构建原生 HTML + CSS + Browser ESM Web 控制台。主导航是 `首页概览`、`Agent 与电脑`、`任务记录`、`定时任务`；右上角是 `设置` 与 `接入 Agent / 电脑`。明确区分「跟随终端默认」与「中台已指定」模型、支持本机/远端统一刷新模型目录、下线模型提醒，以及定时任务与多步协作的步级模型/思考等级与 `effective_steps` 来源可观测展示。
+- `src/web/`：零构建原生 HTML + CSS + Browser ESM Web 控制台（含 `src/web/live-sync.js` 视图感知 SSE 增量过滤与指数退避自动重连）。主导航是 `首页概览`、`Agent 与电脑`、`任务记录`、`定时任务`；右上角是 `设置` 与 `接入 Agent / 电脑`。明确区分「跟随终端默认」与「中台已指定」模型、支持本机/远端统一刷新模型目录、下线模型提醒，展示实时 `task.progress`、实证 `agent.telemetry`（含 `by_category` 与 `degraded`）、`receipt_schema_validation` 校验状态，以及定时任务与多步协作的步级模型/思考等级与 `effective_steps` 来源可观测展示。
 - `docs/ecosystem.md`：27 种本机 CLI 与 14 套云端/桌面单轨模板的完整清单。`docs/community-deploy/` 是 Fly.io / Render / Zeabur 的社区部署参考（不随 CI 验证）。
 - `skills/`：2×2 四类 Skill（`ah`、`ah-inbox`、`a2a-leader`、`a2a-worker`）。
-- `tests/`：内置 `node:test` 测试集。`scripts/check-docs.mjs`：文档与语法守门。`scripts/probe-clis.mjs`：零依赖只读本机 CLI 能力探针与 `~/.a2a-hub/runs` 基线汇总脚本。
+- `tests/`：内置 `node:test` 测试集。`scripts/check-docs.mjs`：文档与语法守门。`scripts/probe-clis.mjs`：零依赖只读本机 CLI 能力探针与 `~/.a2a-hub/runs` 基线汇总脚本。`scripts/bench-fts.mjs`：FTS5 `unicode61` vs `trigram` 与大库读写性能实测基准脚本。
 
 ## 命令
 

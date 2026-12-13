@@ -8,6 +8,7 @@ import { renderScheduleModal, resetScheduleModalState } from "./components/sched
 import { renderSettingsDrawer, resetSettingsCache } from "./components/settings-drawer.js";
 import { setState, store, subscribe } from "./state.js";
 import { uiIcon } from "./icons.js";
+import { classifySseRefresh, computeReconnectDelayMs } from "./live-sync.js";
 import { showToast } from "./utils.js";
 import { renderAgentsView } from "./views/agents.js";
 import { renderHomeView } from "./views/home.js";
@@ -51,16 +52,21 @@ themeBtn?.addEventListener("click", toggleTheme);
 window.matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener?.("change", syncThemeButton);
 
 let pollSeq = 0;
+let liveSyncGen = 0;
 let pollingStarted = false;
 let eventStreamHandle = null;
-let sseErrorCount = 0;
+let sseReconnectAttempt = 0;
+let sseReconnectTimer = null;
 let refreshTimer = null;
 let pendingThreadRefresh = false;
 let lastRenderedMainTab = "";
 let lastRenderedModalKey = "";
 let lastRenderedDrawerKey = "";
+const staleTabs = new Set();
 
 async function refreshState({ refreshThread = true } = {}) {
+  // 在发起请求前清空已跳过标记，防止请求在途期间新跳过的视图事件在返回后被误清空
+  staleTabs.clear();
   const data = await api.state();
   pollSeq = Math.max(pollSeq, Number(data.seq || 0));
   const shouldFetchThread = Boolean(refreshThread && store.selectedThreadId && store.activeTab === "threads");
@@ -82,8 +88,14 @@ function scheduleRefreshState({ refreshThread = false } = {}) {
 }
 
 function stopLiveSync() {
+  liveSyncGen += 1;
   pollingStarted = false;
-  sseErrorCount = 0;
+  sseReconnectAttempt = 0;
+  staleTabs.clear();
+  if (sseReconnectTimer) {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
   if (refreshTimer) {
     clearTimeout(refreshTimer);
     refreshTimer = null;
@@ -122,6 +134,10 @@ function renderAll() {
 
   if (tabChanged || (!editingInMain && !editingInSchedulePanel)) {
     lastRenderedMainTab = store.activeTab;
+    if (tabChanged && staleTabs.has(store.activeTab)) {
+      staleTabs.delete(store.activeTab);
+      scheduleRefreshState({ refreshThread: store.activeTab === "threads" });
+    }
     if (store.activeTab === "home") renderHomeView(mainEl, refreshState);
     else if (store.activeTab === "agents") renderAgentsView(mainEl, refreshState);
     else if (store.activeTab === "threads") renderThreadsView(mainEl, refreshState);
@@ -184,20 +200,20 @@ function renderAll() {
 
 subscribe(renderAll);
 
-async function startLongPollLoop() {
-  if (pollingStarted) return;
+async function startLongPollLoop(gen = liveSyncGen) {
+  if (pollingStarted || eventStreamHandle || gen !== liveSyncGen) return;
   pollingStarted = true;
-  while (pollingStarted) {
+  while (pollingStarted && gen === liveSyncGen && !eventStreamHandle) {
     try {
       const res = await api.poll(pollSeq, 30);
-      if (!pollingStarted) return;
+      if (!pollingStarted || gen !== liveSyncGen || eventStreamHandle) return;
       if (!store.pollConnected) setState({ pollConnected: true });
       if (res?.woke || Number(res?.seq || 0) > pollSeq) {
         pollSeq = Number(res.seq || pollSeq);
         await refreshState();
       }
     } catch (err) {
-      if (!pollingStarted) return;
+      if (!pollingStarted || gen !== liveSyncGen || eventStreamHandle) return;
       if (err?.status === 401) {
         loginOverlay.classList.remove("hidden");
         pollingStarted = false;
@@ -209,11 +225,31 @@ async function startLongPollLoop() {
   }
 }
 
-function startLiveSync() {
-  if (eventStreamHandle || pollingStarted) return;
+function scheduleSseReconnect(gen = liveSyncGen) {
+  if (sseReconnectTimer || eventStreamHandle || gen !== liveSyncGen) return;
+  const delayMs = computeReconnectDelayMs(sseReconnectAttempt);
+  sseReconnectAttempt += 1;
+  sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = null;
+    if (gen !== liveSyncGen || eventStreamHandle) return;
+    if (store.session?.auth_required && !store.session?.authenticated) return;
+    openEventStream();
+  }, delayMs);
+}
+
+function openEventStream() {
+  if (eventStreamHandle) return true;
+  const gen = liveSyncGen;
   const conn = api.connectEvents?.({
     onReady: (payload) => {
-      sseErrorCount = 0;
+      if (gen !== liveSyncGen) return;
+      sseReconnectAttempt = 0;
+      if (sseReconnectTimer) {
+        clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = null;
+      }
+      // SSE 恢复后立即停掉降级中的长轮询，防止双通道重复拉流
+      pollingStarted = false;
       const wasDisconnected = !store.pollConnected;
       if (wasDisconnected) setState({ pollConnected: true });
       const nextSeq = Number(payload?.seq || 0);
@@ -223,51 +259,86 @@ function startLiveSync() {
       }
     },
     onDelta: (payload) => {
-      sseErrorCount = 0;
+      if (gen !== liveSyncGen) return;
+      sseReconnectAttempt = 0;
       if (!store.pollConnected) setState({ pollConnected: true });
       const nextSeq = Number(payload?.seq || 0);
       if (nextSeq > pollSeq) pollSeq = nextSeq;
       const events = Array.isArray(payload?.events) ? payload.events : [];
-      const tid = store.selectedThreadId;
-      const matchesThread = Boolean(
-        tid &&
-        store.activeTab === "threads" &&
-        events.some((ev) => {
-          if (!ev) return false;
-          if (ev.contextId && ev.contextId === tid) return true;
-          if (!ev.contextId && ev.type === "task.resolved") return true;
-          return false;
-        })
-      );
-      scheduleRefreshState({ refreshThread: matchesThread });
-    },
-    onError: (_err, es) => {
-      setState({ pollConnected: false });
-      sseErrorCount += 1;
-      const isClosed = typeof EventSource === "function" && es?.readyState === EventSource.CLOSED;
-      if (isClosed || sseErrorCount >= 3) {
-        if (eventStreamHandle) {
-          eventStreamHandle.close();
-          eventStreamHandle = null;
-        }
-        void api.session().then((sess) => {
-          if (sess?.auth_required && !sess?.authenticated) {
-            loginOverlay.classList.remove("hidden");
-            return;
-          }
-          void startLongPollLoop();
-        }).catch(() => {
-          void startLongPollLoop();
-        });
+      const plan = classifySseRefresh({
+        events,
+        activeTab: store.activeTab,
+        selectedThreadId: store.selectedThreadId,
+        selectedAgentId: store.selectedAgentId,
+        selectedScheduleKey: store.selectedScheduleKey,
+        showSettingsDrawer: store.showSettingsDrawer,
+      });
+      if (!plan.shouldRefreshState && !plan.shouldRefreshThread) {
+        for (const tab of plan.skippedForTabs) staleTabs.add(tab);
+        return;
       }
+      scheduleRefreshState({ refreshThread: plan.shouldRefreshThread });
+    },
+    onError: () => {
+      if (gen !== liveSyncGen) return;
+      setState({ pollConnected: false });
+      if (eventStreamHandle) {
+        eventStreamHandle.close();
+        eventStreamHandle = null;
+      }
+      void api.session().then((sess) => {
+        if (gen !== liveSyncGen || eventStreamHandle) return;
+        if (sess?.auth_required && !sess?.authenticated) {
+          loginOverlay.classList.remove("hidden");
+          return;
+        }
+        scheduleSseReconnect(gen);
+        void startLongPollLoop(gen);
+      }).catch(() => {
+        if (gen !== liveSyncGen || eventStreamHandle) return;
+        scheduleSseReconnect(gen);
+        void startLongPollLoop(gen);
+      });
     },
   });
   if (conn) {
     eventStreamHandle = conn;
-  } else {
+    return true;
+  }
+  return false;
+}
+
+function startLiveSync() {
+  if (eventStreamHandle || pollingStarted) return;
+  if (!openEventStream()) {
     void startLongPollLoop();
   }
 }
+
+window.addEventListener("online", () => {
+  if (!store.state || (store.session?.auth_required && !store.session?.authenticated)) return;
+  if (sseReconnectTimer) {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
+  sseReconnectAttempt = 0;
+  if (!eventStreamHandle) openEventStream();
+  scheduleRefreshState({ refreshThread: store.activeTab === "threads" });
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  if (!store.state || (store.session?.auth_required && !store.session?.authenticated)) return;
+  if (!eventStreamHandle) {
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+    sseReconnectAttempt = 0;
+    openEventStream();
+  }
+  scheduleRefreshState({ refreshThread: store.activeTab === "threads" });
+});
 
 async function bootApp() {
   const qs = new URLSearchParams(location.search);

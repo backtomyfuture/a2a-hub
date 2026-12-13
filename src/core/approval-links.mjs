@@ -111,11 +111,13 @@ export class ApprovalLinkService {
 
   // 原子占用 nonce：并发的两次提交只有一次返回 true。
   consume(nonce, info = {}) {
-    const res = this.store.db.prepare(`
+    const sql = `
       INSERT INTO idempotency (scope, token_key, result_json, created_at)
       VALUES (?, ?, ?, ?)
       ON CONFLICT(scope, token_key) DO NOTHING
-    `).run(LINK_SCOPE, String(nonce), JSON.stringify({ used_at: Date.now(), ...info }), Date.now());
+    `;
+    const stmt = typeof this.store.stmt === "function" ? this.store.stmt(sql) : this.store.db.prepare(sql);
+    const res = stmt.run(LINK_SCOPE, String(nonce), JSON.stringify({ used_at: Date.now(), ...info }), Date.now());
     return res.changes > 0;
   }
 }

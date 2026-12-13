@@ -24,6 +24,7 @@ import {
   applyV6PerfIndexesAndFtsMigration,
   applyWorkflowRunMigrations,
   CURRENT_SCHEMA_VERSION,
+  ensurePhase7Indexes,
   SCHEMA_SQL,
 } from "./schema.mjs";
 import {
@@ -117,6 +118,7 @@ export class HubStore {
         throw err;
       }
     }
+    ensurePhase7Indexes(this.db);
     this._seq = Number(this.getMeta("seq", "0")) || 0;
     if (dbPath !== ":memory:") {
       try {
@@ -125,18 +127,27 @@ export class HubStore {
     }
   }
 
-  // 缓存 StatementSync，避免热点查询重复 SQL 解析与编译；设上限防止动态 IN 占位符无限增长内存。
+  // 缓存 StatementSync（真 LRU，容量 512），避免热点查询重复 SQL 解析与编译；设上限防止动态 IN 占位符无限增长内存。
   stmt(sql) {
-    let cached = this._stmtCache.get(sql);
-    if (!cached) {
-      cached = this.db.prepare(sql);
-      if (this._stmtCache.size >= 1024) {
-        const firstKey = this._stmtCache.keys().next().value;
-        if (firstKey !== undefined) this._stmtCache.delete(firstKey);
-      }
+    const cached = this._stmtCache.get(sql);
+    if (cached) {
+      this._stmtCache.delete(sql);
       this._stmtCache.set(sql, cached);
+      return cached;
     }
-    return cached;
+    const prepared = this.db.prepare(sql);
+    if (this._stmtCache.size >= 512) {
+      const firstKey = this._stmtCache.keys().next().value;
+      if (firstKey !== undefined) this._stmtCache.delete(firstKey);
+    }
+    this._stmtCache.set(sql, prepared);
+    return prepared;
+  }
+
+  // 对参数个数 <= 16 的短动态 IN (...) 查询复用 LRU 缓存；超长动态 IN 不污染热点语句缓存。
+  stmtForIn(sql, argCount = 0) {
+    if (Number(argCount) <= 16) return this.stmt(sql);
+    return this.db.prepare(sql);
   }
 
   _invalidateAuthCache() {
@@ -1502,11 +1513,13 @@ export class HubStore {
   listTasks(filter = {}) {
     const clauses = [];
     const args = [];
+    let maxInCount = 0;
     if (filter.to_agent_id) {
       clauses.push("to_agent_id = ?");
       args.push(String(filter.to_agent_id));
     }
     if (Array.isArray(filter.to_agent_ids) && filter.to_agent_ids.length) {
+      maxInCount = Math.max(maxInCount, filter.to_agent_ids.length);
       clauses.push(`to_agent_id IN (${filter.to_agent_ids.map(() => "?").join(",")})`);
       args.push(...filter.to_agent_ids.map(String));
     }
@@ -1535,6 +1548,7 @@ export class HubStore {
       args.push(String(filter.state));
     }
     if (Array.isArray(filter.states) && filter.states.length) {
+      maxInCount = Math.max(maxInCount, filter.states.length);
       clauses.push(`state IN (${filter.states.map(() => "?").join(",")})`);
       args.push(...filter.states.map(String));
     }
@@ -1547,6 +1561,7 @@ export class HubStore {
       args.push(String(filter.visible_to), String(filter.visible_to));
     }
     if (Array.isArray(filter.visible_to_any) && filter.visible_to_any.length) {
+      maxInCount = Math.max(maxInCount, filter.visible_to_any.length);
       const placeholders = filter.visible_to_any.map(() => "?").join(",");
       clauses.push(`(to_agent_id IN (${placeholders}) OR from_node IN (${placeholders}))`);
       const ids = filter.visible_to_any.map(String);
@@ -1561,7 +1576,7 @@ export class HubStore {
       ? `WITH picked AS MATERIALIZED (
            SELECT id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title,
                   model, thinking_level, workspace, state, priority, source, schedule_id,
-                  attachments_json, receipt_json, error_message, retry_count, max_retries, timeout_sec,
+                  attachments_json, progress_json, receipt_json, error_message, retry_count, max_retries, timeout_sec,
                   claimed_by, claimed_at, lease_until, created_at, updated_at, completed_at, resolved_at, changed_seq
            FROM tasks ${where} ${order} LIMIT ?
          )
@@ -1571,11 +1586,17 @@ export class HubStore {
                 CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
                 (receipt_json IS NOT NULL) AS has_receipt,
                 CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
+                CASE WHEN progress_json IS NOT NULL AND progress_json != '{}' AND json_valid(progress_json) THEN json_extract(progress_json, '$.stage') ELSE NULL END AS progress_stage,
+                CASE WHEN progress_json IS NOT NULL AND progress_json != '{}' AND json_valid(progress_json) THEN json_extract(progress_json, '$.detail') ELSE NULL END AS progress_detail,
+                CASE WHEN progress_json IS NOT NULL AND progress_json != '{}' AND json_valid(progress_json) THEN json_extract(progress_json, '$.message') ELSE NULL END AS progress_message,
+                CASE WHEN progress_json IS NOT NULL AND progress_json != '{}' AND json_valid(progress_json) THEN COALESCE(json_extract(progress_json, '$.pct'), json_extract(progress_json, '$.percent')) ELSE NULL END AS progress_pct,
+                CASE WHEN progress_json IS NOT NULL AND progress_json != '{}' AND json_valid(progress_json) THEN json_extract(progress_json, '$.receipt_schema_validation') ELSE NULL END AS progress_schema_validation_json,
+                CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.schema_validation') ELSE NULL END AS receipt_schema_validation_json,
                 error_message, retry_count, max_retries, timeout_sec, claimed_by, claimed_at, lease_until,
                 created_at, updated_at, completed_at, resolved_at, changed_seq
          FROM picked ${order}`
       : `SELECT * FROM tasks ${where} ${order} LIMIT ?`;
-    const rows = this.stmt(sql).all(...args, limit);
+    const rows = (maxInCount > 0 ? this.stmtForIn(sql, maxInCount) : this.stmt(sql)).all(...args, limit);
     return rows.map((r) => (filter.summaryOnly ? serializeTaskSummary(r) : serializeTask(r)));
   }
 
@@ -1594,6 +1615,25 @@ export class HubStore {
   listMessagesByContext(contextId) {
     const rows = this.stmt("SELECT * FROM messages WHERE context_id = ? ORDER BY id ASC").all(String(contextId));
     return rows.map((r) => serializeMessage(r));
+  }
+
+  // 按给定 taskId 列表分块（每批 200）批量查询消息，避免超长线程全量扫 context_id。
+  listMessagesByTaskIds(taskIds = [], { chunkSize = 200 } = {}) {
+    const ids = [...new Set((Array.isArray(taskIds) ? taskIds : []).map((x) => String(x || "").trim()).filter(Boolean))];
+    if (!ids.length) return [];
+    const safeChunk = Math.max(1, Math.min(Number(chunkSize || 200), 500));
+    const allRows = [];
+    for (let i = 0; i < ids.length; i += safeChunk) {
+      const slice = ids.slice(i, i + safeChunk);
+      const placeholders = slice.map(() => "?").join(",");
+      const sql = `SELECT * FROM messages WHERE task_id IN (${placeholders}) ORDER BY id ASC`;
+      const rows = this.stmtForIn(sql, slice.length).all(...slice);
+      for (const r of rows) allRows.push(r);
+    }
+    if (ids.length > safeChunk) {
+      allRows.sort((a, b) => Number(a.id) - Number(b.id));
+    }
+    return allRows.map((r) => serializeMessage(r));
   }
 
   appendMessage({ task_id, context_id, from_node, kind, body = "", data = {}, attachments = [], signature = null, created_at = Date.now() }) {

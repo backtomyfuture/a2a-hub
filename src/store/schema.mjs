@@ -252,6 +252,8 @@ CREATE INDEX IF NOT EXISTS idx_tasks_context ON tasks(context_id, created_at ASC
 CREATE INDEX IF NOT EXISTS idx_tasks_from_seq ON tasks(from_node, changed_seq);
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, lease_until);
 CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, id ASC);
+CREATE INDEX IF NOT EXISTS idx_messages_task_kind ON messages(task_id, kind, id ASC);
+CREATE INDEX IF NOT EXISTS idx_messages_request_id ON messages(json_extract(data_json, '$.request_id')) WHERE json_extract(data_json, '$.request_id') IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_ctx ON messages(context_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_files_expires ON files(expires_at);
 CREATE INDEX IF NOT EXISTS idx_files_sha_name ON files(sha256, name);
@@ -265,6 +267,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_schedule_recent ON tasks(schedule_id, creat
 CREATE INDEX IF NOT EXISTS idx_tasks_state_updated ON tasks(state, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_state_completed ON tasks(state, completed_at DESC) WHERE state = 'completed';
 CREATE INDEX IF NOT EXISTS idx_tasks_coord_source ON tasks(source, state) WHERE source IN ('coordinator', 'coordinator_wakeup');
+CREATE INDEX IF NOT EXISTS idx_tasks_from_source_state ON tasks(from_node, source, state);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_context ON workflow_runs(context_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_updated ON workflow_runs(updated_at DESC, created_at DESC);
@@ -664,6 +667,10 @@ export function applyV6PerfIndexesAndFtsMigration(db) {
     CREATE INDEX IF NOT EXISTS idx_tasks_state_updated ON tasks(state, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_tasks_state_completed ON tasks(state, completed_at DESC) WHERE state = 'completed';
     CREATE INDEX IF NOT EXISTS idx_tasks_coord_source ON tasks(source, state) WHERE source IN ('coordinator', 'coordinator_wakeup');
+    CREATE INDEX IF NOT EXISTS idx_messages_task_kind ON messages(task_id, kind, id ASC);
+    CREATE INDEX IF NOT EXISTS idx_messages_request_id ON messages(json_extract(data_json, '$.request_id')) WHERE json_extract(data_json, '$.request_id') IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_tasks_from_source_state ON tasks(from_node, source, state);
+    CREATE INDEX IF NOT EXISTS idx_tasks_unresolved_failed ON tasks(updated_at DESC) WHERE state IN ('failed', 'rejected') AND resolved_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_workflow_runs_updated ON workflow_runs(updated_at DESC, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency(created_at);
     CREATE INDEX IF NOT EXISTS idx_files_sha_name ON files(sha256, name);
@@ -767,4 +774,22 @@ export function applyV6PerfIndexesAndFtsMigration(db) {
   }
 
   db.exec("ANALYZE;");
+}
+
+// 供所有版本库（含既有 v6 库）在列迁移完成后幂等补齐依赖扩展列的索引，避免在 ALTER TABLE 之前因列不存在报错。
+export function ensurePhase7Indexes(db) {
+  const missingUnresolved = !db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_unresolved_failed'")
+    .get();
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_messages_task_kind ON messages(task_id, kind, id ASC);
+    CREATE INDEX IF NOT EXISTS idx_messages_request_id ON messages(json_extract(data_json, '$.request_id')) WHERE json_extract(data_json, '$.request_id') IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_tasks_from_source_state ON tasks(from_node, source, state);
+    CREATE INDEX IF NOT EXISTS idx_tasks_unresolved_failed ON tasks(updated_at DESC) WHERE state IN ('failed', 'rejected') AND resolved_at IS NULL;
+  `);
+  if (missingUnresolved) {
+    try {
+      db.exec("ANALYZE;");
+    } catch {}
+  }
 }

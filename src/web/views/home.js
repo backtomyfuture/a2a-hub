@@ -234,6 +234,16 @@ function renderTaskFeed(tasks, agentMap, emptyText, controllerMap = null) {
             ? Number(t.attachment_count)
             : (t.attachments?.length || 0) + (t.receipt?.attachments?.length || 0);
           const time = taskTimeCell(t, now);
+          const prog = t.state === "working" && t.progress && typeof t.progress === "object" ? t.progress : null;
+          const progText = prog ? [prog.stage, prog.detail || prog.message].filter(Boolean).map(String).join(" · ") : "";
+          const rawPct = prog ? (prog.pct ?? prog.percent) : null;
+          const progPct = rawPct !== null && rawPct !== undefined && Number.isFinite(Number(rawPct))
+            ? Math.max(0, Math.min(100, Math.round(Number(rawPct))))
+            : null;
+          const schemaVal = t.receipt_schema_validation || t.progress?.receipt_schema_validation || null;
+          const schemaFailBadge = schemaVal?.status === "failed"
+            ? `<span class="pill pill-danger" title="${escapeHtml((schemaVal.errors || []).join("; "))}">✗ schema校验失败</span>`
+            : "";
 
           return `
             <div class="task-feed-row ${isFailedTaskState(t.state) ? "is-err" : ""}" data-view-thread="${escapeHtml(t.context_id)}">
@@ -241,12 +251,21 @@ function renderTaskFeed(tasks, agentMap, emptyText, controllerMap = null) {
               <div class="task-feed-body">
                 <div class="task-feed-title">
                   <strong class="truncate">${escapeHtml(t.title)}</strong>
+                  ${schemaFailBadge}
                   ${attCount ? `<span class="attachment-tag" title="含 ${attCount} 个附件">📎 ${attCount}</span>` : ""}
                 </div>
                 <div class="task-feed-sub">
                   <span class="task-feed-target">${escapeHtml(agentLabel)}${escapeHtml(fromSuffix)}</span>
                   ${excerpt ? `<span class="task-excerpt ${isErr ? "is-err" : ""}">${escapeHtml(excerpt)}</span>` : ""}
                 </div>
+                ${
+                  progText
+                    ? `<div class="task-progress-row">
+                        <span class="task-progress-chip">${escapeHtml(progText)}${progPct !== null ? ` · ${progPct}%` : ""}</span>
+                        ${progPct !== null ? `<span class="task-progress-bar"><span style="width:${progPct}%"></span></span>` : ""}
+                      </div>`
+                    : ""
+                }
               </div>
               <span class="task-state is-${taskStatusDotClass(t.state).slice(3)}"><span class="status-dot ${taskStatusDotClass(t.state)}"></span>${escapeHtml(stateLabel(t.state))}</span>
               <span class="task-time" title="${escapeHtml(time.title)}">${escapeHtml(time.text)}</span>
@@ -427,8 +446,14 @@ export function renderHomeView(container, refreshFn) {
   const activeTasks = tasks.filter((t) => isActiveTaskState(t.state));
   const failedTasks = tasks.filter(isUnresolvedFailedTask);
 
-  const done24h = tasks.filter((t) => t.state === "completed" && Number(t.updated_at || t.created_at || 0) >= cutoff24h).length;
-  const fail24h = failedTasks.filter((t) => Number(t.updated_at || t.created_at || 0) >= cutoff24h).length;
+  const stats = s.task_stats && typeof s.task_stats === "object" ? s.task_stats : null;
+  const activeCount = stats ? Number(stats.active_count || 0) : activeTasks.length;
+  const done24h = stats
+    ? Number(stats.completed_24h || 0)
+    : tasks.filter((t) => t.state === "completed" && Number(t.completed_at || t.updated_at || t.created_at || 0) >= cutoff24h).length;
+  const fail24h = stats
+    ? Number(stats.failed_unresolved_24h || 0)
+    : failedTasks.filter((t) => Number(t.updated_at || t.created_at || 0) >= cutoff24h).length;
 
   const pausedDeviceIds = new Set(devices.filter((d) => d.enabled === false).map((d) => d.id));
   const countableDevices = devices.filter((d) => d.enabled !== false);
@@ -507,9 +532,9 @@ export function renderHomeView(container, refreshFn) {
       <div class="kpi-cell" id="kpi-tasks">
         <div class="kpi-cell-head">
           <span class="kpi-label-text">${uiIcon("activity", 13)} 任务进度</span>
-          <span class="status-dot ${activeTasks.length ? "is-run" : "is-idle"}"></span>
+          <span class="status-dot ${activeCount ? "is-run" : "is-idle"}"></span>
         </div>
-        <div class="kpi-num">${activeTasks.length} <span class="kpi-num-unit">进行中</span></div>
+        <div class="kpi-num">${activeCount} <span class="kpi-num-unit">进行中</span></div>
         <div class="kpi-meta">24h 完成 ${done24h}${fail24h ? ` · 未处理失败 ${fail24h}` : ""}</div>
       </div>
 

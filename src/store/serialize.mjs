@@ -163,6 +163,14 @@ export function serializeController(row, extra = {}) {
 
 export function serializeTask(row) {
   if (!row) return null;
+  const progress = parseJson(row.progress_json, {});
+  const receipt = row.receipt_json ? parseJson(row.receipt_json, null) : null;
+  const schemaValidation =
+    (receipt?.schema_validation && typeof receipt.schema_validation === "object" ? receipt.schema_validation : null) ||
+    (progress?.receipt_schema_validation && typeof progress.receipt_schema_validation === "object"
+      ? progress.receipt_schema_validation
+      : null) ||
+    null;
   return {
     id: row.id,
     context_id: row.context_id,
@@ -182,8 +190,9 @@ export function serializeTask(row) {
     priority: Number(row.priority ?? 5),
     source: row.source || "direct",
     schedule_id: row.schedule_id ?? null,
-    progress: parseJson(row.progress_json, {}),
-    receipt: row.receipt_json ? parseJson(row.receipt_json, null) : null,
+    progress,
+    receipt,
+    ...(schemaValidation ? { receipt_schema_validation: schemaValidation } : {}),
     error_message: row.error_message ?? null,
     retry_count: Number(row.retry_count ?? 0),
     max_retries: Number(row.max_retries ?? 2),
@@ -199,15 +208,33 @@ export function serializeTask(row) {
   };
 }
 
+function buildSafeProgressSummary(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  if (typeof raw.stage === "string" && raw.stage.trim()) out.stage = raw.stage.trim().slice(0, 120);
+  if (typeof raw.detail === "string" && raw.detail.trim()) out.detail = raw.detail.trim().slice(0, 240);
+  if (typeof raw.message === "string" && raw.message.trim()) out.message = raw.message.trim().slice(0, 240);
+  if (raw.pct !== null && raw.pct !== undefined && raw.pct !== "" && Number.isFinite(Number(raw.pct))) {
+    out.pct = Number(raw.pct);
+  }
+  if (raw.percent !== null && raw.percent !== undefined && raw.percent !== "" && Number.isFinite(Number(raw.percent))) {
+    out.percent = Number(raw.percent);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 export function serializeTaskSummary(row) {
   if (!row) return null;
   const hasReceipt = Boolean(row.has_receipt ?? row.receipt_json);
   let receipt = null;
+  let parsedReceipt = null;
   if (hasReceipt) {
-    const summary = row.receipt_summary !== undefined
-      ? String(row.receipt_summary || "")
-      : String(parseJson(row.receipt_json, null)?.summary || "");
-    receipt = { summary };
+    if (row.receipt_summary !== undefined) {
+      receipt = { summary: String(row.receipt_summary || "") };
+    } else {
+      parsedReceipt = parseJson(row.receipt_json, null);
+      receipt = { summary: String(parsedReceipt?.summary || "") };
+    }
   }
   const inputAttCount = row.input_attachment_count !== undefined
     ? Number(row.input_attachment_count || 0)
@@ -218,9 +245,41 @@ export function serializeTaskSummary(row) {
   const receiptAttCount = row.receipt_attachment_count !== undefined
     ? Number(row.receipt_attachment_count || 0)
     : (() => {
-        const rObj = parseJson(row.receipt_json, null);
+        const rObj = parsedReceipt ?? parseJson(row.receipt_json, null);
         return Array.isArray(rObj?.attachments) ? rObj.attachments.length : 0;
       })();
+
+  const parsedProgress = row.progress_json ? parseJson(row.progress_json, null) : null;
+  const safeProgress = buildSafeProgressSummary(
+    row.progress_stage !== undefined ||
+      row.progress_detail !== undefined ||
+      row.progress_message !== undefined ||
+      row.progress_pct !== undefined
+      ? {
+          stage: row.progress_stage,
+          detail: row.progress_detail,
+          message: row.progress_message,
+          pct: row.progress_pct,
+        }
+      : parsedProgress
+  );
+
+  const rawSchemaVal =
+    (row.receipt_schema_validation_json ? parseJson(row.receipt_schema_validation_json, null) : null) ||
+    (row.progress_schema_validation_json ? parseJson(row.progress_schema_validation_json, null) : null) ||
+    parsedReceipt?.schema_validation ||
+    parsedProgress?.receipt_schema_validation ||
+    null;
+  const schemaValidation =
+    rawSchemaVal && typeof rawSchemaVal === "object" && rawSchemaVal.status
+      ? {
+          status: String(rawSchemaVal.status),
+          ...(Array.isArray(rawSchemaVal.errors) && rawSchemaVal.errors.length
+            ? { errors: rawSchemaVal.errors.slice(0, 10).map((e) => String(e).slice(0, 200)) }
+            : {}),
+        }
+      : null;
+
   return {
     id: row.id,
     context_id: row.context_id,
@@ -238,7 +297,9 @@ export function serializeTaskSummary(row) {
     source: row.source || "direct",
     schedule_id: row.schedule_id ?? null,
     attachment_count: inputAttCount + receiptAttCount,
+    ...(safeProgress ? { progress: safeProgress } : {}),
     receipt,
+    ...(schemaValidation ? { receipt_schema_validation: schemaValidation } : {}),
     error_message: row.error_message ?? null,
     retry_count: Number(row.retry_count ?? 0),
     max_retries: Number(row.max_retries ?? 2),

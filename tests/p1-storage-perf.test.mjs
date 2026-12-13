@@ -135,14 +135,20 @@ test("P1-Storage: getThread 100 任务线程单次批量拉取消息且不重复
     });
 
     let listMessagesCalls = 0;
+    let listByTaskIdsCalls = 0;
     let listByCtxCalls = 0;
     let getLatestWfCalls = 0;
     const origListMsg = store.listMessages.bind(store);
+    const origListByTaskIds = store.listMessagesByTaskIds.bind(store);
     const origListByCtx = store.listMessagesByContext.bind(store);
     const origGetLatestWf = store.getLatestWorkflowRunByContext.bind(store);
     store.listMessages = (...args) => {
       listMessagesCalls += 1;
       return origListMsg(...args);
+    };
+    store.listMessagesByTaskIds = (...args) => {
+      listByTaskIdsCalls += 1;
+      return origListByTaskIds(...args);
     };
     store.listMessagesByContext = (...args) => {
       listByCtxCalls += 1;
@@ -156,7 +162,8 @@ test("P1-Storage: getThread 100 任务线程单次批量拉取消息且不重复
     const thread = tasks.getThread(ctxId);
     assert.equal(thread.tasks.length, 100);
     assert.equal(listMessagesCalls, 0, "getThread 不得逐任务 N+1 调用 listMessages");
-    assert.equal(listByCtxCalls, 1, "getThread 应仅执行 1 次 listMessagesByContext 批量查询");
+    assert.equal(listByCtxCalls, 0, "getThread 不再无上限全量查询 listMessagesByContext");
+    assert.equal(listByTaskIdsCalls, 1, "getThread 应仅执行 1 次 listMessagesByTaskIds 批量查询");
     assert.equal(getLatestWfCalls, 0, "getThread 应直接从 workflowRuns 派生 workflow_run");
     assert.equal(thread.workflow_run?.id, "wf_1");
     for (const t of thread.tasks) {
