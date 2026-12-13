@@ -57,6 +57,8 @@ export const EXEC_CONTROL_KEYS = new Set([
   "timeout",
   "timeout_sec",
   "resume_command",
+  "repair_command",
+  "allow_schema_repair",
   "approval_policy",
   "verify",
   "model_flag",
@@ -347,6 +349,40 @@ export function loadWorkersJsonCached(configDir) {
 
 export function loadWorkersJson(configDir) {
   return loadWorkersJsonCached(configDir);
+}
+
+// 解析本机 Worker 的结构化回执格式整理策略（仅认本地 workers.json，严禁任务参数覆写）：
+// 1) 优先使用专用的只读/无工具 repair_command（除非显式设置 allow_schema_repair: false）；
+// 2) 未配专用 repair_command 时默认关闭（mode="off"），避免重跑全权限 resume_command 导致重复副作用；
+// 3) 仅当机主在本地 workers.json 显式开启 allow_schema_repair: true 且非 approval_policy="always" 高危 Worker 时，
+//    允许按尽力而为方式用 resume_command 做最多 1 次格式整理。
+export function resolveWorkerSchemaRepairConfig(worker, { resumeTemplate = "" } = {}) {
+  if (!worker || typeof worker !== "object") {
+    return { mode: "off", template: "", requiresSession: false };
+  }
+  const allowRaw = worker.allow_schema_repair;
+  if (allowRaw === false) {
+    return { mode: "off", template: "", requiresSession: false };
+  }
+  const repairCmd = typeof worker.repair_command === "string" ? worker.repair_command.trim() : "";
+  if (repairCmd) {
+    return {
+      mode: "repair_command",
+      template: repairCmd,
+      requiresSession: repairCmd.includes("{session}"),
+    };
+  }
+  const approvalPolicy = String(worker.approval_policy || "").trim().toLowerCase();
+  const explicitOptIn = allowRaw === true && approvalPolicy !== "always";
+  const resumeCmd = String(resumeTemplate || worker.resume_command || "").trim();
+  if (explicitOptIn && resumeCmd) {
+    return {
+      mode: "resume_opt_in",
+      template: resumeCmd,
+      requiresSession: true,
+    };
+  }
+  return { mode: "off", template: "", requiresSession: false };
 }
 
 export function saveWorkersJson(configDir, workers) {

@@ -32,8 +32,11 @@ import {
   evaluateReceiptQuality,
   evaluateReceiptSchemaValidation,
   normalizeDeliverables,
+  normalizeFlowAction,
   normalizeStructuredConfirmFields,
 } from "./task-present.mjs";
+
+export { normalizeFlowAction };
 
 export const MAX_STEERS_PER_TASK = 5;
 
@@ -109,24 +112,6 @@ const ALLOWED_TRANSITIONS = {
 
 export function canTransition(from, to) {
   return Boolean(ALLOWED_TRANSITIONS[from]?.has(to));
-}
-
-// 统一归一化回执流向控制字段 flow_action，避免非法值被静默忽略。
-export function normalizeFlowAction(raw, { strict = true } = {}) {
-  if (raw === undefined || raw === null) return "";
-  if (typeof raw !== "string") {
-    if (strict) {
-      throw makeHttpError("无效的 flow_action（仅允许 continue 或 stop）", 400, "invalid_flow_action");
-    }
-    return "";
-  }
-  const v = raw.trim().toLowerCase();
-  if (!v) return "";
-  if (v === "continue" || v === "stop") return v;
-  if (strict) {
-    throw makeHttpError(`无效的 flow_action "${raw}"（仅允许 continue 或 stop）`, 400, "invalid_flow_action");
-  }
-  return "";
 }
 
 function encodeThreadCursor({ u, c }) {
@@ -868,11 +853,23 @@ export class TaskService {
     // 每次认领签发唯一轮次令牌（Fencing Token），防止租约回收重领后遭旧会话迟到心跳/回执覆盖。
     const claimToken = randomId("clm");
 
+    // 新一轮认领时清理旧一轮遗留的 schema 校验失败标记（例如曾 400 后转 ask -> reply 重领），避免后续无关租约过期误判。
+    let nextProgressJson = row.progress_json || "{}";
+    if (typeof row.progress_json === "string" && row.progress_json.includes("receipt_schema_validation")) {
+      try {
+        const parsedProgress = JSON.parse(row.progress_json);
+        if (parsedProgress && typeof parsedProgress === "object" && !Array.isArray(parsedProgress)) {
+          delete parsedProgress.receipt_schema_validation;
+          nextProgressJson = JSON.stringify(parsedProgress);
+        }
+      } catch {}
+    }
+
     const upd = this._stmt(`
       UPDATE tasks
-      SET state = 'working', claimed_by = ?, claimed_at = ?, lease_until = ?, claim_token = ?, updated_at = ?, changed_seq = ?
+      SET state = 'working', claimed_by = ?, claimed_at = ?, lease_until = ?, claim_token = ?, progress_json = ?, updated_at = ?, changed_seq = ?
       WHERE id = ? AND state = 'submitted'
-    `).run(String(claimant), now, leaseUntil, claimToken, now, seq, row.id);
+    `).run(String(claimant), now, leaseUntil, claimToken, nextProgressJson, now, seq, row.id);
     if (upd.changes === 0) {
       throw makeHttpError("任务已被其他执行者认领", 409, "claim_conflict");
     }
@@ -1260,7 +1257,7 @@ export class TaskService {
     return Boolean(row);
   }
 
-  complete(taskId, { actorId, claimToken = null, summary = "", text = "", artifacts = [], deliverables = [], data = {}, transfer = null, usage = null, attachments = [], flowAction, flow_action, actor = null, requireClaimTokenOnRetry = false } = {}) {
+  complete(taskId, { actorId, claimToken = null, summary = "", text = "", artifacts = [], deliverables = [], data = {}, meta = null, transfer = null, usage = null, attachments = [], flowAction, flow_action, actor = null, requireClaimTokenOnRetry = false } = {}) {
     const normalizedDeliverables = normalizeDeliverables(deliverables, { strict: true });
     const rawFlowAction = flowAction !== undefined ? flowAction : flow_action;
     const normFlowAction = normalizeFlowAction(rawFlowAction, { strict: true });
@@ -1340,6 +1337,28 @@ export class TaskService {
       const mergedDeliverables = existingDeliverables.length || normalizedDeliverables.length
         ? normalizeDeliverables([...existingDeliverables, ...normalizedDeliverables], { strict: false })
         : [];
+      let normalizedMeta = null;
+      if (meta !== undefined && meta !== null) {
+        if (typeof meta !== "object" || Array.isArray(meta)) {
+          throw makeHttpError("receipt.meta 必须是普通 JSON 对象", 400, "invalid_receipt_meta");
+        }
+        const metaKeys = Object.keys(meta);
+        if (metaKeys.length > 32) {
+          throw makeHttpError("receipt.meta 键数量超过上限（最多 32 个）", 400, "invalid_receipt_meta");
+        }
+        if (metaKeys.length > 0) {
+          let metaBytes = 0;
+          try {
+            metaBytes = Buffer.byteLength(JSON.stringify(meta), "utf8");
+          } catch {
+            throw makeHttpError("receipt.meta 无法序列化为 JSON", 400, "invalid_receipt_meta");
+          }
+          if (metaBytes > 4096) {
+            throw makeHttpError("receipt.meta 体积超过上限（最大 4096 字节）", 400, "invalid_receipt_meta");
+          }
+          normalizedMeta = meta;
+        }
+      }
       const receipt = {
         summary: String(summary || text || "").slice(0, 600),
         // 保留 summary 与 text 区分：仅传 summary 时 text 保持为空，便于回执质量识别 summary_only。
@@ -1350,6 +1369,7 @@ export class TaskService {
         ...(normFlowAction ? { flow_action: normFlowAction } : {}),
         ...(normTransfer ? { transfer: normTransfer } : {}),
         ...(schemaValidationMeta ? { schema_validation: schemaValidationMeta } : {}),
+        ...(normalizedMeta ? { meta: normalizedMeta } : {}),
         data: receiptData,
         usage: usage || null,
         completed_by: String(actorId || task.to_agent_id),
@@ -2394,8 +2414,6 @@ export class TaskService {
           // 事务内二次核对当前状态、租约是否仍过期及认领时间，防止扫描间隙刚续租或重认领被误杀
           const cur = this.store.getTask(row.id);
           if (!cur || cur.state !== "working") return null;
-          // Issue #149：结构化回执未通过 receipt_schema 校验而保持 working 的任务，不触发租约回收重跑以免重复执行副作用或耗尽重试
-          if (cur.progress?.receipt_schema_validation?.status === "failed") return null;
           const isExpired =
             cur.lease_until !== null && cur.lease_until !== undefined
               ? Number(cur.lease_until) < now
@@ -2404,6 +2422,24 @@ export class TaskService {
           if ((cur.claimed_at ?? null) !== (row.claimed_at ?? null)) return null;
           const curClaimToken = this.store.db.prepare("SELECT claim_token FROM tasks WHERE id = ?").get(row.id)?.claim_token ?? null;
           if ((curClaimToken ?? null) !== (row.claim_token ?? null)) return null;
+
+          // Issue #157：结构化回执校验失败且租约已过期时，严禁重入队重跑业务（防重复副作用），也绝不停在 working 僵死，
+          // 直接以 retryable=false 推进到明确终态 failed 并唤醒下游编排器/通知发起方。
+          if (cur.progress?.receipt_schema_validation?.status === "failed") {
+            const schemaErrors = Array.isArray(cur.progress.receipt_schema_validation.errors)
+              ? cur.progress.receipt_schema_validation.errors
+              : [];
+            const detailMsg = schemaErrors.length ? schemaErrors.join("; ") : "回执结构校验未通过且租约已过期";
+            return this.fail(cur.id, {
+              actorId: STALE_REAPER_ACTOR,
+              error: `receipt_schema_violation_lease_expired: ${detailMsg}`.slice(0, 2000),
+              retryable: false,
+              data: {
+                reason: "receipt_schema_violation_lease_expired",
+                schema_errors: schemaErrors,
+              },
+            });
+          }
 
           const canRetry = Number(cur.retry_count) < Number(cur.max_retries);
           return this.fail(cur.id, {

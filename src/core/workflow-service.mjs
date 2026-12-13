@@ -19,12 +19,16 @@ import {
   collectValidTaskAttachments,
   mergeUniqueAttachments,
 } from "./handoff.mjs";
-import { evaluateReceiptQuality, formatDeliverablesLine } from "./task-present.mjs";
+import {
+  evaluateReceiptQuality,
+  formatDeliverablesLine,
+  normalizeFlowAction,
+  resolveEffectiveFlowAction,
+} from "./task-present.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
 import { normalizeReceiptSchema } from "./receipt-schema.mjs";
 import {
   computeIdempotencyHash,
-  normalizeFlowAction,
   readIdempotencyWithHash,
   saveIdempotencyWithHash,
   TERMINAL_STATES,
@@ -34,33 +38,7 @@ import { validateGitBaseRef, validateWorkspaceIsolation, validateWorkspaceName }
 
 const MAX_STEP_ROUNDS = 5;
 export const ACTIVE_WORKFLOW_STATUSES = new Set(["running", "waiting_confirm", "paused_error"]);
-
-// 仅在编排判定时读取有效 flow_action：结构化字段优先，缺省时兼容纯文本 CLI 末行哨兵。
-export function resolveEffectiveFlowAction(task) {
-  const direct = normalizeFlowAction(task?.receipt?.flow_action, { strict: false });
-  if (direct) return direct;
-  const lines = String(task?.receipt?.text || "").split(/\r?\n/);
-  let lastLine = "";
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const trimmed = lines[i].trim();
-    if (trimmed) {
-      lastLine = trimmed;
-      break;
-    }
-  }
-  if (!lastLine) return "";
-  let cleaned = lastLine;
-  for (let i = 0; i < 4; i++) {
-    const next = cleaned
-      .replace(/^`+([\s\S]*?)`+$/, "$1")
-      .replace(/^\*\*([\s\S]*?)\*\*$/, "$1")
-      .trim();
-    if (next === cleaned) break;
-    cleaned = next;
-  }
-  const m = /^\[A2A_FLOW:\s*(CONTINUE|STOP)\]$/i.exec(cleaned);
-  return m ? m[1].toLowerCase() : "";
-}
+export { resolveEffectiveFlowAction };
 
 export class WorkflowService {
   constructor(store, taskService, { fileStore = null } = {}) {

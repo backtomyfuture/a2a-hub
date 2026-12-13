@@ -334,6 +334,8 @@ export function createInProcessDeviceClient({
           artifacts: payload.artifacts || [],
           deliverables: payload.deliverables || [],
           data: payload.data || {},
+          meta: payload.meta ?? null,
+          transfer: payload.transfer ?? null,
           usage: payload.usage || null,
           attachments: payload.attachments || [],
           flowAction: payload.flow_action !== undefined ? payload.flow_action : payload.flowAction,

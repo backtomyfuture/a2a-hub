@@ -304,6 +304,7 @@ export async function handleTaskRoutes(ctx) {
           artifacts: body.artifacts || [],
           deliverables: body.deliverables || [],
           data: body.data || {},
+          meta: body.meta ?? null,
           transfer: body.transfer ?? null,
           usage: body.usage || null,
           attachments: body.attachments || [],

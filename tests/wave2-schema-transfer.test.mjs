@@ -602,12 +602,13 @@ test("Review 回归: receipt_schema 严格校验(关键字/深度/数组根)、M
     assert.equal(tPassFinal.state, "completed", "CLI 输出合法 JSON 时 DeviceDaemon 应成功完成");
     assert.deepEqual(tPassFinal.receipt.data, { verdict: "pass", score: 98 });
 
-    // 4b. CLI 输出不合规文本 -> Hub 返回 400 receipt_schema_violation，DeviceDaemon 绝不调用 fail()，任务保持 working 且 retry_count=0
+    // 4b. Issue #157 回归：CLI 输出不合规文本且无 resume 能力 -> DeviceDaemon 立刻调用 fail(retryable: false) 落终态，0 僵尸且 retry_count=0
     nextCliOutput = "纯文本没有 JSON";
     const tBad = (await owner.dispatchTask({
       to: agentId,
       title: "CLI schema violation",
       input_text: "输出结构化 JSON",
+      max_retries: 2,
       receipt_schema: {
         type: "object",
         required: ["verdict"],
@@ -617,15 +618,39 @@ test("Review 回归: receipt_schema 严格校验(关键字/深度/数组根)、M
     const cBad = await devClient.claimTask(tBad.id);
     await daemon.executeTask(cBad.task);
     const tBadAfter = (await owner.getTask(tBad.id)).task;
-    assert.equal(tBadAfter.state, "working", "receipt_schema 校验失败时任务必须保持 working，不可被打成 failed");
+    assert.equal(tBadAfter.state, "failed", "Issue #157: DeviceDaemon 遇无法修复的 schema 违例应直接落 failed 终态");
     assert.equal(tBadAfter.retry_count, 0, "receipt_schema 校验失败不可消耗 retry_count");
-    assert.equal(tBadAfter.progress?.receipt_schema_validation?.status, "failed");
-    // P1-C 回归：即使推进时间超过 lease_until，reclaimStale 也不得回收重跑或增加 retry_count
+    assert.match(tBadAfter.error_message || "", /receipt_schema_violation/);
+
+    // 4c. Issue #157 回归：交互式 HTTP Worker 提交 400 后若失联超过租约，reclaimStale 以 retryable=false 直接转 failed（不重跑、retry_count=0）
+    const tHttpStale = (await owner.dispatchTask({
+      to: "worker-w2",
+      title: "HTTP schema stale",
+      input_text: "输出结构化 JSON",
+      max_retries: 2,
+      receipt_schema: {
+        type: "object",
+        required: ["verdict"],
+        properties: { verdict: { type: "string" } },
+      },
+    })).tasks[0];
+    const cHttpStale = await w1.claimTask(tHttpStale.id, { leaseSec: 5 });
+    await assert.rejects(
+      () => w1.complete(tHttpStale.id, {
+        summary: "bad",
+        text: "bad",
+        data: {},
+        claim_token: cHttpStale.task.claim_token,
+      }),
+      (e) => e.status === 400 && e.code === "receipt_schema_violation"
+    );
+    assert.equal((await owner.getTask(tHttpStale.id)).task.state, "working", "活跃租约内保持 working 允许修正重交");
     const reclaimed = rt.taskService.reclaimStale(Date.now() + 600_000);
-    assert.equal(reclaimed.some((t) => t.id === tBad.id), false);
-    const tBadAfterReclaim = (await owner.getTask(tBad.id)).task;
-    assert.equal(tBadAfterReclaim.state, "working");
-    assert.equal(tBadAfterReclaim.retry_count, 0);
+    assert.equal(reclaimed.some((t) => t.id === tHttpStale.id), true, "租约过期后应由 reclaimStale 收口");
+    const tHttpStaleAfter = (await owner.getTask(tHttpStale.id)).task;
+    assert.equal(tHttpStaleAfter.state, "failed");
+    assert.equal(tHttpStaleAfter.retry_count, 0, "严禁重跑业务或增加 retry_count");
+    assert.match(tHttpStaleAfter.error_message || "", /receipt_schema_violation_lease_expired/);
   } finally {
     await rt.stop();
   }
