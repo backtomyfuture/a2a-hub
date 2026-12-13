@@ -289,21 +289,35 @@ function isPlainJsonObject(val) {
   return Boolean(val && typeof val === "object" && !Array.isArray(val));
 }
 
-function mergeUsageRecord(prevUsage, nextUsageObj, totalCostUsd) {
+export function mergeUsageRecord(prevUsage, nextUsageObj, totalCostUsd, { sumCost = false } = {}) {
   const hasObj = isPlainJsonObject(nextUsageObj);
   if (!hasObj && totalCostUsd === undefined) return prevUsage;
   const out = prevUsage ? { ...prevUsage } : {};
   if (hasObj) {
     for (const [k, v] of Object.entries(nextUsageObj)) {
-      if (typeof v === "number" && Number.isFinite(v) && !/cost/i.test(k)) {
-        out[k] = (typeof out[k] === "number" && Number.isFinite(out[k]) ? out[k] : 0) + v;
+      if (typeof v === "number" && Number.isFinite(v)) {
+        const isCost = /cost/i.test(k);
+        if (!isCost) {
+          out[k] = (typeof out[k] === "number" && Number.isFinite(out[k]) ? out[k] : 0) + v;
+        } else if (sumCost) {
+          // 跨次独立运行（如主运行 + 格式整理运行）累加成本字段，避免第二次运行覆盖更贵的主运行成本
+          const prevVal = typeof out[k] === "number" && Number.isFinite(out[k]) ? out[k] : 0;
+          out[k] = Number((prevVal + v).toFixed(8));
+        } else {
+          out[k] = v;
+        }
       } else if (v !== undefined) {
         out[k] = v;
       }
     }
   }
   if (totalCostUsd !== undefined) {
-    out.total_cost_usd = totalCostUsd;
+    if (sumCost && typeof totalCostUsd === "number" && Number.isFinite(totalCostUsd) && !(hasObj && nextUsageObj.total_cost_usd !== undefined)) {
+      const prevVal = typeof out.total_cost_usd === "number" && Number.isFinite(out.total_cost_usd) ? out.total_cost_usd : 0;
+      out.total_cost_usd = Number((prevVal + totalCostUsd).toFixed(8));
+    } else {
+      out.total_cost_usd = totalCostUsd;
+    }
   }
   return out;
 }

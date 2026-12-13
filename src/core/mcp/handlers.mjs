@@ -1321,6 +1321,12 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     }
     const actorId = ctx.agentId;
     const claimToken = args.claim_token ?? null;
+    const hasDeclaredSchema = Boolean(existing.params?.receipt_schema && typeof existing.params.receipt_schema === "object");
+    const isScalarData =
+      args.data !== undefined && (args.data === null || typeof args.data !== "object");
+    if (isScalarData && !((status === "completed" || status === "complete") && hasDeclaredSchema)) {
+      throw makeToolError("未声明 receipt_schema 的任务 data 必须为对象", "invalid_params", 400);
+    }
 
     if (status === "completed" || status === "complete") {
       const summary = String(args.summary || args.text || "").trim();
@@ -1329,10 +1335,12 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       const hasDelivs = Array.isArray(args.deliverables) && args.deliverables.length > 0;
       const hasData = Array.isArray(args.data)
         ? args.data.length > 0
-        : Boolean(
-            args.data && typeof args.data === "object" &&
-            Object.values(args.data).some((v) => v !== undefined && v !== null && v !== "")
-          );
+        : hasDeclaredSchema && isScalarData
+          ? true
+          : Boolean(
+              args.data && typeof args.data === "object" &&
+              Object.values(args.data).some((v) => v !== undefined && v !== null && v !== "")
+            );
       const hasTransfer = normalizeReceiptTransfer(args.transfer, { strict: false }) !== null;
       if (!summary && !text && !hasAtts && !hasDelivs && !hasData && !hasTransfer) {
         throw makeToolError("status=completed 时请提供 summary 或 text", "missing_summary", 400);
@@ -1342,7 +1350,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         claimToken,
         summary: summary || text.slice(0, 200),
         text,
-        data: args.data !== null && typeof args.data === "object" ? args.data : {},
+        data: args.data !== undefined ? args.data : {},
         transfer: args.transfer ?? null,
         deliverables: Array.isArray(args.deliverables) ? args.deliverables : [],
         attachments: Array.isArray(args.attachments) ? args.attachments : [],

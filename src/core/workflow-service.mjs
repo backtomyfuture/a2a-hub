@@ -17,16 +17,22 @@ import {
   buildHandoffPackage,
   cleanupCreatedHandoffFiles,
   collectValidTaskAttachments,
+  isHandoffFilename,
   mergeUniqueAttachments,
 } from "./handoff.mjs";
 import {
+  collectTaskDeliverables,
   evaluateReceiptQuality,
   formatDeliverablesLine,
   normalizeFlowAction,
   resolveEffectiveFlowAction,
 } from "./task-present.mjs";
 import { normalizePlaybookSteps } from "./playbooks.mjs";
-import { normalizeReceiptSchema } from "./receipt-schema.mjs";
+import {
+  formatReceiptTransferLines,
+  normalizeReceiptSchema,
+  normalizeReceiptTransfer,
+} from "./receipt-schema.mjs";
 import {
   computeIdempotencyHash,
   readIdempotencyWithHash,
@@ -173,14 +179,54 @@ export class WorkflowService {
     });
   }
 
-  _formatTasksOutput(tasks, { maxPerTask = 16000 } = {}) {
+  _cleanSingleLine(value, maxLen = 400) {
+    const raw = String(value ?? "")
+      .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!raw) return "";
+    if (raw.length <= maxLen) return raw;
+    return `${raw.slice(0, maxLen)}…`;
+  }
+
+  _formatTaskHandoffBody(t, { maxPerTask = 16000, preferTransfer = true, fallbackError = false } = {}) {
+    if (!t) return "";
+    const transfer =
+      preferTransfer && t.state === "completed"
+        ? normalizeReceiptTransfer(t.receipt?.transfer, { strict: false })
+        : null;
+    if (transfer) {
+      const summaryLine = String(t.receipt?.summary || "").trim();
+      const transferLines = formatReceiptTransferLines(transfer, {
+        agentId: t.to_agent_id,
+        taskId: t.id,
+      });
+      const delivLine = formatDeliverablesLine(t);
+      const fullTextLen = String(t.receipt?.text || "").trim().length;
+      const parts = [];
+      if (summaryLine) parts.push(`摘要：${summaryLine}`);
+      parts.push(...transferLines);
+      if (delivLine) parts.push(delivLine);
+      if (fullTextLen > 0) {
+        parts.push(
+          `> 完整原文已存档（task_id: \`${t.id}\`，共 ${fullTextLen} 字），需要逐字细节时可按 task_id 回查。`
+        );
+      }
+      return parts.join("\n");
+    }
+    const raw = String(
+      t.receipt?.text || t.receipt?.summary || (fallbackError ? t.error_message : "") || ""
+    ).trim();
+    const text = raw.length > maxPerTask ? `${raw.slice(0, maxPerTask)}\n...(内容较长已节选)` : raw;
+    // 交付物（PR/文档链接）随正文交接，与 Coordinator 口径一致；仅交交付物的回执也不会丢失
+    return [text, formatDeliverablesLine(t)].filter(Boolean).join("\n");
+  }
+
+  _formatTasksOutput(tasks, { maxPerTask = 16000, preferTransfer = true } = {}) {
     const validTasks = tasks.filter((t) => t && t.state === "completed" && evaluateReceiptQuality(t) !== "empty");
     const parts = [];
     for (const t of validTasks) {
-      const raw = String(t.receipt?.text || t.receipt?.summary || "").trim();
-      const text = raw.length > maxPerTask ? `${raw.slice(0, maxPerTask)}\n...(内容较长已节选)` : raw;
-      // 交付物（PR/文档链接）随正文交接，与 Coordinator 口径一致；仅交交付物的回执也不会丢失
-      const body = [text, formatDeliverablesLine(t)].filter(Boolean).join("\n");
+      const body = this._formatTaskHandoffBody(t, { maxPerTask, preferTransfer });
       const label = this._agentDisplayName(t.to_agent_id);
       if (validTasks.length <= 1) {
         if (body) parts.push(body);
@@ -264,6 +310,194 @@ export class WorkflowService {
       if (depSet.has(steps[i]?.key)) indices.push(i);
     }
     return indices;
+  }
+
+  _collectTransitiveUpstreamIndices(run, step) {
+    const steps = Array.isArray(run?.steps) ? run.steps : [];
+    const indexByKey = new Map();
+    for (let i = 0; i < steps.length; i++) {
+      if (steps[i]?.key) indexByKey.set(steps[i].key, i);
+    }
+    const visited = new Set();
+    const queue = [...(Array.isArray(step?.depends_on) ? step.depends_on : [])];
+    while (queue.length > 0) {
+      const depKey = queue.shift();
+      const idx = indexByKey.get(depKey);
+      if (idx === undefined || visited.has(idx)) continue;
+      visited.add(idx);
+      const parentDeps = Array.isArray(steps[idx]?.depends_on) ? steps[idx].depends_on : [];
+      for (const pk of parentDeps) {
+        queue.push(pk);
+      }
+    }
+    return [...visited].sort((a, b) => a - b);
+  }
+
+  _findStepHandoffRefs(run, stepIndex, upTasks = [], { allowedInitFileIds = new Set() } = {}) {
+    const refs = [];
+    const seen = new Set();
+    const expectedHandoffName = `step_${stepIndex + 1}_handoff.md`;
+    const addValidatedAtt = (att, { requireHubOwner = false } = {}) => {
+      if (!att) return;
+      const fid = extractHubFileId(att);
+      if (!fid || seen.has(fid)) return;
+      const meta = this.store.getFileMeta(fid);
+      if (!meta) return;
+      if (requireHubOwner && meta.owner_node !== "hub") return;
+      const name = String(att.name || meta.name || "").trim();
+      if (!isHandoffFilename(name) && !/\.md$/i.test(name)) return;
+      seen.add(fid);
+      refs.push({ name: name || meta.name, uri: meta.uri || att.uri });
+    };
+
+    // 复用统一跨上下文附件过滤，严禁把其他 context_id 的回执附件名或 URI 泄露进下游 L1 prompt
+    if (upTasks.length > 0) {
+      const validUp = this._collectValidTaskAttachments(upTasks, {
+        contextId: run.context_id,
+        allowedInitFileIds,
+      });
+      for (const att of validUp.valid) {
+        addValidatedAtt(att, { requireHubOwner: false });
+      }
+    }
+
+    const stepTasks = [];
+    for (const st of run.step_states || []) {
+      for (const tid of st?.task_ids || []) {
+        const dt = this.store.getTask(tid);
+        if (dt) stepTasks.push(dt);
+      }
+    }
+    if (stepTasks.length > 0) {
+      const validStepAtts = this._collectValidTaskAttachments(stepTasks, {
+        contextId: run.context_id,
+        allowedInitFileIds,
+      });
+      for (const att of validStepAtts.valid) {
+        if (String(att?.name || "").trim() === expectedHandoffName) {
+          // 仅认中台落盘（owner_node="hub"）的自动交接文件，避免用户同名上传文件冒充步骤交接文件
+          addValidatedAtt(att, { requireHubOwner: true });
+        }
+      }
+    }
+    return refs;
+  }
+
+  _buildL1AncestorSection(run, stepIndex, { isDag, step, confirmNote = "", allowedInitFileIds = new Set() } = {}) {
+    const MAX_L1_SECTION_CHARS = 6000;
+    const steps = Array.isArray(run?.steps) ? run.steps : [];
+    const stepStates = Array.isArray(run?.step_states) ? run.step_states : [];
+    const allUpstreamIndices = isDag
+      ? this._collectTransitiveUpstreamIndices(run, step)
+      : Array.from({ length: Math.max(0, stepIndex) }, (_, i) => i);
+    if (!allUpstreamIndices.length) return "";
+
+    const directUpstreamSet = isDag
+      ? new Set(this._collectDagUpstreamIndices(run, step))
+      : new Set(stepIndex > 0 ? [stepIndex - 1] : []);
+    const currentConfirmNote = String(confirmNote || "").trim();
+    const blocks = [];
+    let usedChars = 0;
+
+    for (const upIdx of allUpstreamIndices) {
+      const upState = stepStates[upIdx];
+      const upStep = steps[upIdx];
+      if (!upState || upState.status !== "completed") continue;
+
+      const isDirect = directUpstreamSet.has(upIdx);
+      const stepLabel = upState.name || upStep?.name || `第 ${upIdx + 1} 步`;
+      const confirmTag = upStep?.confirm_after ? "（已人工确认）" : "（已完成）";
+      const noteText = String(upState.confirm_note || "").trim();
+      const includeNote = Boolean(noteText) && !(isDirect && noteText === currentConfirmNote);
+
+      if (isDirect) {
+        if (!includeNote) continue;
+        const block = [
+          `- 第 ${upIdx + 1} 步「${stepLabel}」${confirmTag}`,
+          `  - 机主确认批注：${this._cleanSingleLine(noteText, 600)}`,
+        ].join("\n");
+        blocks.push(block);
+        usedChars += block.length + 1;
+        continue;
+      }
+
+      const upTasks = (Array.isArray(upState.task_ids) ? upState.task_ids : [])
+        .map((id) => this.store.getTask(id))
+        .filter((t) => t && t.state === "completed" && evaluateReceiptQuality(t) !== "empty");
+
+      const lines = [`- 第 ${upIdx + 1} 步「${stepLabel}」${confirmTag}`];
+      if (includeNote) {
+        lines.push(`  - 机主确认批注：${this._cleanSingleLine(noteText, 600)}`);
+      }
+      const handoffRefs = this._findStepHandoffRefs(run, upIdx, upTasks, { allowedInitFileIds });
+
+      for (const t of upTasks) {
+        const agLabel = this._agentDisplayName(t.to_agent_id);
+        const taskHeader =
+          upTasks.length > 1
+            ? `  - 节点「${agLabel}」(${t.to_agent_id}) [task_id: ${t.id}]`
+            : `  - 关联任务 [task_id: ${t.id}]`;
+
+        // L1 总预算防膨胀：超出预算时优先保留机主 confirm_note 与 task_id 回查锚点，避免长 DAG 撑爆下游 prompt
+        const currentBlockLen = lines.reduce((sum, l) => sum + l.length + 1, 0);
+        if (usedChars + currentBlockLen >= MAX_L1_SECTION_CHARS) {
+          lines.push(`${taskHeader}（已达 L1 预算上限，按 task_id 回查原文）`);
+          continue;
+        }
+
+        const taskLines = [taskHeader];
+        const transfer = normalizeReceiptTransfer(t.receipt?.transfer, { strict: false });
+        const rawSummary = String(t.receipt?.summary || "").trim();
+        const rawText = String(t.receipt?.text || "").trim();
+        if (transfer) {
+          if (rawSummary) {
+            taskLines.push(`    - 摘要：${this._cleanSingleLine(rawSummary, 400)}`);
+          }
+          for (const [key, label] of [
+            ["decisions", "决策"],
+            ["conclusions", "结论"],
+            ["files", "改动文件"],
+          ]) {
+            const items = transfer[key];
+            if (Array.isArray(items) && items.length) {
+              taskLines.push(`    - ${label}：${items.map((x) => this._cleanSingleLine(x, 200)).join("；")}`);
+            }
+          }
+        } else {
+          const snippet = this._cleanSingleLine(rawSummary || rawText, 400);
+          if (snippet) {
+            taskLines.push(`    - 核心摘要：${snippet}`);
+          }
+        }
+        const delivs = collectTaskDeliverables(t);
+        if (delivs.length) {
+          const delivText = delivs
+            .map(
+              (d) =>
+                `${this._cleanSingleLine(d.title || d.type, 80).replace(/`/g, "")}(${this._cleanSingleLine(d.url, 300).replace(/`/g, "")})`
+            )
+            .join("、");
+          taskLines.push(`    - 关联交付：${delivText}`);
+        }
+        const candidateLen = taskLines.reduce((sum, l) => sum + l.length + 1, 0);
+        if (usedChars + currentBlockLen + candidateLen > MAX_L1_SECTION_CHARS && blocks.length > 0) {
+          lines.push(`${taskHeader}（已达 L1 预算上限，按 task_id 回查原文）`);
+        } else {
+          lines.push(...taskLines);
+        }
+      }
+      if (handoffRefs.length) {
+        lines.push(`  - 交接附件：${handoffRefs.map((r) => `${r.name} (${r.uri})`).join("、")}`);
+      }
+      if (lines.length > 1) {
+        const block = lines.join("\n");
+        blocks.push(block);
+        usedChars += block.length + 1;
+      }
+    }
+
+    if (!blocks.length) return "";
+    return `【前置已确认决策与关键背景（L1）】\n${blocks.join("\n")}`;
   }
 
   _collectTransitiveDownstreamIndices(run, rootStepKey) {
@@ -365,6 +599,13 @@ export class WorkflowService {
       }
       allowedInitFileIds.add(meta.id);
       baseAttachments.push(att);
+    }
+
+    const l1Section = isCleanSingleStep
+      ? ""
+      : this._buildL1AncestorSection(run, stepIndex, { isDag, step, confirmNote, allowedInitFileIds });
+    if (l1Section) {
+      sections.push(l1Section);
     }
 
     const extraAttachments = [];
@@ -585,13 +826,13 @@ export class WorkflowService {
           round: nextRound,
           task_ids: newIds,
           all_task_ids: [...prevAll, ...newIds],
-          ...(confirmNote ? { confirm_note: confirmNote } : {}),
-          ...(feedback ? { feedback } : {}),
           summary: "",
           skipped_failed: [],
           gate_blocked: false,
           flow_action: "",
           skip_reason: "",
+          confirm_note: "",
+          feedback: feedback || "",
           error: "",
           started_at: now,
           completed_at: null,
@@ -985,7 +1226,7 @@ export class WorkflowService {
         confirm_after: false,
         optional: false,
         ...(effSumModel ? { model: effSumModel } : {}),
-        thinking_level: normSumThinking || normThinking,
+        ...(normSumThinking ? { thinking_level: normSumThinking } : {}),
       },
     ];
 
@@ -1021,7 +1262,7 @@ export class WorkflowService {
       scheduleId,
       skipConfirm,
       priority,
-      thinkingLevel: normThinking,
+      thinkingLevel: "",
       timeoutSec,
       maxRetries,
       idempotencyScope: idemScope,
@@ -1039,6 +1280,10 @@ export class WorkflowService {
       instruction = "",
       summarizeBy = "",
       summarizePrompt = "",
+      summarizeModel = "",
+      summarize_model = "",
+      summarizeThinkingLevel = "",
+      summarize_thinking_level = "",
       attachments = [],
       actor = null,
       priority = 5,
@@ -1061,6 +1306,12 @@ export class WorkflowService {
     if (!isValidModelInput(model)) {
       throw makeHttpError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
     }
+    const effSumModel = String(summarizeModel || summarize_model || "").trim();
+    if (!isValidModelInput(effSumModel)) {
+      throw makeHttpError(`非法模型参数: ${String(effSumModel).slice(0, 40)}`, 400, "invalid_model");
+    }
+    const rawSumThinking = summarizeThinkingLevel !== "" ? summarizeThinkingLevel : summarize_thinking_level;
+    const normSumThinking = normalizeThinkingLevel(rawSumThinking, { strict: true });
     let createdHandoffId = null;
     try {
       return this.store.transaction(() => {
@@ -1089,7 +1340,8 @@ export class WorkflowService {
         });
         if (sumIdPreview) {
           this._validateTargets([sumIdPreview], {
-            thinkingLevel: normThinking,
+            model: effSumModel,
+            thinkingLevel: normSumThinking,
             stepLabel: "第 2 步（综合汇总结论）",
             overrideSource: "step",
           });
@@ -1106,12 +1358,11 @@ export class WorkflowService {
         const dropped = [...attRes.dropped];
         const trustedFileIds = new Set([...attRes.trustedIds, ...callerFileIds]);
 
-        const srcOutput = [
-          String(srcTask.receipt?.text || srcTask.receipt?.summary || srcTask.error_message || "").trim(),
-          formatDeliverablesLine(srcTask),
-        ]
-          .filter(Boolean)
-          .join("\n");
+        const srcOutput = this._formatTaskHandoffBody(srcTask, {
+          maxPerTask: 16000,
+          preferTransfer: true,
+          fallbackError: true,
+        });
         const pkg = this._buildHandoffPackage({
           handoffText: srcOutput,
           filename: `handoff_${srcTask.id}.md`,
@@ -1175,7 +1426,8 @@ export class WorkflowService {
               agents: [sumId],
               confirm_after: false,
               optional: false,
-              thinking_level: normThinking,
+              ...(effSumModel ? { model: effSumModel } : {}),
+              ...(normSumThinking ? { thinking_level: normSumThinking } : {}),
             },
           ];
           const safePriority = Math.min(Math.max(Number(priority || 5), 1), 10);
@@ -2042,6 +2294,8 @@ export class WorkflowService {
           gate_blocked: false,
           flow_action: "",
           skip_reason: "",
+          confirm_note: "",
+          feedback: "",
           error: "",
           summary: "",
           completed_at: null,
@@ -2195,12 +2449,14 @@ export class WorkflowService {
         return { workflow_run: res.run, tasks: res.tasks };
       }
 
+      const cleanSkipNote = String(note || "").trim();
       stepStates[stepIdx] = {
         ...curState,
         status: "completed",
         gate_blocked: false,
         summary: completedSummary || curState?.summary || "(已跳过失败步骤继续)",
         skipped_failed: skippedFailed,
+        ...(cleanSkipNote ? { confirm_note: cleanSkipNote } : {}),
         error: "",
         completed_at: now,
       };
@@ -2209,7 +2465,7 @@ export class WorkflowService {
         ...(isDag ? { status: "running" } : {}),
         error_message: null,
       });
-      const res = this._advanceOrComplete(updated, { confirmNote: String(note || "").trim() });
+      const res = this._advanceOrComplete(updated, { confirmNote: cleanSkipNote });
       return { workflow_run: res.run, tasks: res.tasks };
     });
   }

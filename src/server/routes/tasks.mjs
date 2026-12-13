@@ -229,6 +229,11 @@ export async function handleTaskRoutes(ctx) {
       instruction: body.instruction ?? body.input_text ?? body.text ?? body.prompt ?? "",
       summarizeBy: body.summarize_by || "",
       summarizePrompt: body.summarize_prompt || "",
+      summarizeModel: body.summarize_model || "",
+      summarizeThinkingLevel:
+        body.summarize_thinking_level !== undefined
+          ? body.summarize_thinking_level
+          : (body.summarizeThinkingLevel ?? ""),
       attachments: body.attachments || [],
       actor,
       priority: body.priority,
@@ -303,7 +308,7 @@ export async function handleTaskRoutes(ctx) {
           text: body.text || body.output || "",
           artifacts: body.artifacts || [],
           deliverables: body.deliverables || [],
-          data: body.data || {},
+          data: body.data !== undefined ? body.data : {},
           meta: body.meta ?? null,
           transfer: body.transfer ?? null,
           usage: body.usage || null,

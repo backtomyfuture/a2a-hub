@@ -43,6 +43,7 @@ import {
   extractDeliverables,
   formatCliFailure,
   isTransientCliFailure,
+  mergeUsageRecord,
   parseCliOutput,
   parseT3ThreadShowOutput,
   renderWorkerCommand,
@@ -1655,7 +1656,7 @@ export class DeviceDaemon {
                   ...finalParsed,
                   ...repairParsed,
                   actualModel: repairParsed.actualModel || finalParsed.actualModel,
-                  usage: repairParsed.usage || finalParsed.usage,
+                  usage: mergeUsageRecord(finalParsed.usage, repairParsed.usage, undefined, { sumCost: true }),
                 };
                 extracted = extractStructuredReceiptFromText(text, declaredReceiptSchema);
                 localCheck = validateReceiptDataAgainstSchema(
