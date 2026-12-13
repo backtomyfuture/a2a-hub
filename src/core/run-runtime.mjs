@@ -318,6 +318,7 @@ export class RunRuntime {
     this.logger = logger;
     this.maxPendingKeys = Math.max(10, Math.trunc(Number(maxPendingKeys) || DEFAULT_MAX_PENDING_ADVANCES));
     this.planners = new Map();
+    this._drainingKeys = new Set();
 
     this.registerPlanner("workflow", (record, contextPayload) => this._runWorkflowPlanner(record, contextPayload));
     this.registerPlanner("coordinator", (record, contextPayload) => this._runCoordinatorPlanner(record, contextPayload));
@@ -679,6 +680,24 @@ export class RunRuntime {
   }
 
   drainByKey(key, contextPayload = null) {
+    if (this._drainingKeys.has(key)) {
+      return { ok: true, skipped: "reentrant", key };
+    }
+    this._drainingKeys.add(key);
+    try {
+      let lastRes = { ok: true, skipped: true, reason: "already_drained", key };
+      for (let pass = 0; pass < 3; pass++) {
+        lastRes = this._drainByKeyOnce(key, pass === 0 ? contextPayload : null);
+        // 本轮全部成功但期间因嵌套变更追加了新事件时，有界继续排空（最多 3 轮），避免重入跳过后延迟到巡检
+        if (!lastRes.ok || !lastRes.remaining) break;
+      }
+      return lastRes;
+    } finally {
+      this._drainingKeys.delete(key);
+    }
+  }
+
+  _drainByKeyOnce(key, contextPayload = null) {
     const raw = this._getMeta(key);
     if (!raw) {
       return { ok: true, skipped: true, reason: "already_drained", key };

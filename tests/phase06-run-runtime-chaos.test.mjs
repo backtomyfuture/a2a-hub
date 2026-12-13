@@ -755,6 +755,48 @@ test("6.5 对抗审查回归（并行 DAG 多事件队列不丢事件、beforeCo
         `非法 stepIndex (${JSON.stringify(badIdx)}) 必须返回 400 invalid_step_index`
       );
     }
+
+    // 6) P2-1: drainByKey 同步重入保护（外层未删事件不被内层重复重放，且新事件在外层有界循环内继续排空）
+    const seenReentryEvents = [];
+    let nestedDrainResult = null;
+    const reentryKey = "pending_advance:reentry_test:ent_1";
+    rt.runRuntime.registerPlanner("reentry_test", (rec) => {
+      seenReentryEvents.push(rec.task_id);
+      if (rec.task_id === "ev_1") {
+        // 模拟规划器执行期间触发同实体新事件并同步重入 drainByKey
+        rt.store.setMeta(
+          reentryKey,
+          JSON.stringify({
+            kind: "reentry_test",
+            entity_id: "ent_1",
+            event_type: "task.canceled",
+            task_id: "ev_2",
+            events: [
+              { event_type: "task.completed", task_id: "ev_1", created_at: Date.now() },
+              { event_type: "task.canceled", task_id: "ev_2", created_at: Date.now() },
+            ],
+            attempts: 0,
+          })
+        );
+        nestedDrainResult = rt.runRuntime.drainByKey(reentryKey);
+      }
+    });
+    rt.store.setMeta(
+      reentryKey,
+      JSON.stringify({
+        kind: "reentry_test",
+        entity_id: "ent_1",
+        event_type: "task.completed",
+        task_id: "ev_1",
+        events: [{ event_type: "task.completed", task_id: "ev_1", created_at: Date.now() }],
+        attempts: 0,
+      })
+    );
+    const outerDrainResult = rt.runRuntime.drainByKey(reentryKey);
+    assert.equal(nestedDrainResult?.skipped, "reentrant", "同 key 同步重入必须跳过而不重复重放外层事件");
+    assert.equal(outerDrainResult.ok, true);
+    assert.deepEqual(seenReentryEvents, ["ev_1", "ev_2"], "外层有界循环应紧接着按序排空重入期间产生的新事件且不重复 ev_1");
+    assert.equal(rt.store.getMeta(reentryKey, null), null, "排空后 meta 记录应彻底清除");
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
