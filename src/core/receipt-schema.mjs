@@ -213,56 +213,195 @@ function tryParseJsonCandidate(raw) {
 
 const MAX_TAIL_SCAN_CHARS = 65536;
 const MAX_TAIL_CANDIDATES = 20;
+const MAX_BACKWARD_STEPS = 256 * 1024;
+const MAX_PARSE_ATTEMPTS = 200;
+const MAX_FORWARD_RETRIES = 16;
 
-// 单趟 O(n) 字符串感知括号配平扫描：仅扫尾部 64KB，按逆序收集所有可解析的顶层 JSON 片段，
-// 既消除病态输入下的 O(n^2) 阻塞，也避免尾随注释 [1] 或 {see above} 干扰真实 JSON 候选。
+function findFirstOpenIndex(s) {
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "{" || ch === "[") return i;
+  }
+  return -1;
+}
+
+// 从闭合点自后向前执行局部字符串感知括号配平：不依赖前文任何全局引号状态，彻底免疫正文孤立引号与 64KB 切片截断。
+function findBackwardBalancedStart(s, closeIdx, minOpenIdx, stepBudgetRef) {
+  const closeCh = s[closeIdx];
+  const stack = [closeCh];
+  let inString = false;
+  for (let i = closeIdx - 1; i >= minOpenIdx; i--) {
+    stepBudgetRef.steps += 1;
+    if (stepBudgetRef.steps > MAX_BACKWARD_STEPS) return -2;
+    const ch = s[i];
+    if (ch === '"') {
+      let bs = 0;
+      for (let k = i - 1; k >= minOpenIdx && s[k] === "\\"; k--) bs += 1;
+      if ((bs & 1) === 0) {
+        inString = !inString;
+      }
+      continue;
+    }
+    if (inString) continue;
+    if (ch === "}" || ch === "]") {
+      stack.push(ch);
+    } else if (ch === "{" || ch === "[") {
+      const want = ch === "{" ? "}" : "]";
+      if (stack[stack.length - 1] !== want) return -1;
+      stack.pop();
+      if (stack.length === 0) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+// 局部前向括号配平补充：绝不在 JSON 对象/数组之外维护全局 inString，遇到未闭合引号时从该引号后重试。
+function collectForwardBalancedSpans(s) {
+  const spans = [];
+  let scanFrom = 0;
+  let retries = 0;
+  while (scanFrom < s.length && retries <= MAX_FORWARD_RETRIES) {
+    const stack = [];
+    let inString = false;
+    let escaped = false;
+    let stringOpenIdx = -1;
+    for (let i = scanFrom; i < s.length; i++) {
+      const ch = s[i];
+      if (stack.length === 0) {
+        if (ch === "{" || ch === "[") {
+          stack.push({ ch, idx: i });
+        }
+        continue;
+      }
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+          stringOpenIdx = -1;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        stringOpenIdx = i;
+        continue;
+      }
+      if (ch === "{" || ch === "[") {
+        stack.push({ ch, idx: i });
+      } else if (ch === "}" || ch === "]") {
+        const want = ch === "}" ? "{" : "[";
+        if (stack[stack.length - 1].ch === want) {
+          const top = stack.pop();
+          spans.push([top.idx, i + 1]);
+        } else {
+          stack.length = 0;
+        }
+      }
+    }
+    if (inString && stringOpenIdx >= scanFrom) {
+      scanFrom = stringOpenIdx + 1;
+      retries += 1;
+    } else {
+      break;
+    }
+  }
+  return spans;
+}
+
+function looksPlausibleJsonSpan(s, start, end) {
+  if (end - start < 2) return false;
+  if (s[start] === "{") {
+    for (let k = start + 1; k < end; k++) {
+      const c = s.charCodeAt(k);
+      if (c === 32 || c === 9 || c === 10 || c === 13) continue;
+      return c === 34 || c === 125;
+    }
+    return false;
+  }
+  return true;
+}
+
+// 在尾部 64KB 内提取合法 JSON 候选（有界复杂度，防孤立引号反相、切片截断、嵌套内层误提与病态括号 O(n^2) 退化）。
 function extractJsonCandidatesFromTail(text) {
   const full = String(text || "");
   const s = full.length > MAX_TAIL_SCAN_CHARS ? full.slice(-MAX_TAIL_SCAN_CHARS) : full;
-  const spans = [];
-  const stack = [];
-  let inString = false;
-  let escaped = false;
+  const minOpenIdx = findFirstOpenIndex(s);
+  if (minOpenIdx < 0) return [];
 
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
+  const outEntries = [];
+  const seenSpans = new Set();
+  let parseAttempts = 0;
+
+  const isContainedInAccepted = (start, end) =>
+    outEntries.some((entry) => start >= entry.start && end <= entry.end);
+
+  const trySpan = (start, end) => {
+    if (outEntries.length >= MAX_TAIL_CANDIDATES || parseAttempts >= MAX_PARSE_ATTEMPTS) return false;
+    if (isContainedInAccepted(start, end)) return false;
+    const key = `${start}:${end}`;
+    if (seenSpans.has(key)) return false;
+    seenSpans.add(key);
+    if (!looksPlausibleJsonSpan(s, start, end)) return false;
+    parseAttempts += 1;
+    const parsed = tryParseJsonCandidate(s.slice(start, end));
+    if (parsed.ok) {
+      // 若新命中的更外层合法 JSON 包裹了早先落入的内层片段，剔除被包裹的内层，只保留顶层候选。
+      for (let idx = outEntries.length - 1; idx >= 0; idx--) {
+        if (outEntries[idx].start >= start && outEntries[idx].end <= end) {
+          outEntries.splice(idx, 1);
+        }
       }
-      continue;
+      outEntries.push({ start, end, value: parsed.value });
+      return true;
     }
-    if (ch === '"') {
-      inString = true;
-      continue;
+    return false;
+  };
+
+  const stepBudgetRef = { steps: 0 };
+  for (let i = s.length - 1; i > minOpenIdx && outEntries.length < MAX_TAIL_CANDIDATES && parseAttempts < MAX_PARSE_ATTEMPTS; i--) {
+    const ch = s[i];
+    if (ch !== "}" && ch !== "]") continue;
+    const start = findBackwardBalancedStart(s, i, minOpenIdx, stepBudgetRef);
+    if (start === -2) break;
+    if (start >= 0 && trySpan(start, i + 1)) {
+      // 外层 JSON 已成功解析，直接跳过其内部嵌套括号，杜绝把违规外层的内层子对象伪装成独立顶层候选。
+      i = start;
     }
-    if (ch === "{" || ch === "[") {
-      stack.push({ ch, idx: i });
-    } else if (ch === "}" || ch === "]") {
-      const want = ch === "}" ? "{" : "[";
-      if (stack.length > 0 && stack[stack.length - 1].ch === want) {
-        const top = stack.pop();
-        if (stack.length === 0) {
-          spans.push([top.idx, i + 1]);
+  }
+
+  if (outEntries.length < MAX_TAIL_CANDIDATES && parseAttempts < MAX_PARSE_ATTEMPTS) {
+    const forwardSpans = collectForwardBalancedSpans(s);
+    let blockedOuterStart = -1;
+    let consecutiveFailsInOuter = 0;
+    for (let i = forwardSpans.length - 1; i >= 0 && outEntries.length < MAX_TAIL_CANDIDATES && parseAttempts < MAX_PARSE_ATTEMPTS; i--) {
+      const [start, end] = forwardSpans[i];
+      if (isContainedInAccepted(start, end)) {
+        continue;
+      }
+      if (blockedOuterStart >= 0 && start >= blockedOuterStart && consecutiveFailsInOuter >= 16) {
+        continue;
+      }
+      const ok = trySpan(start, end);
+      if (!ok) {
+        if (blockedOuterStart < 0 || start < blockedOuterStart) {
+          blockedOuterStart = start;
+          consecutiveFailsInOuter = 1;
+        } else {
+          consecutiveFailsInOuter += 1;
         }
       } else {
-        // 遇到不配对闭合括号时重置栈，继续扫描后续独立片段
-        stack.length = 0;
+        blockedOuterStart = -1;
+        consecutiveFailsInOuter = 0;
       }
     }
   }
 
-  const out = [];
-  for (let i = spans.length - 1; i >= 0 && out.length < MAX_TAIL_CANDIDATES; i--) {
-    const [start, end] = spans[i];
-    const parsed = tryParseJsonCandidate(s.slice(start, end));
-    if (parsed.ok) out.push(parsed.value);
-  }
-  return out;
+  return outEntries.map((entry) => entry.value);
 }
 
 function unwrapStructuredCandidate(val, schema) {

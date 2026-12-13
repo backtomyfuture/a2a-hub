@@ -47,10 +47,14 @@ const SAFE_DELIVERABLE_URL_RE = /^(https?:\/\/[^\s<>"'`]+|hub:\/\/files\/[a-f0-9
 
 // 优先读取后端计算好的 deliverables，保留 minimal fallback 兼容离线单测 Mock。
 function passedThinkingText(task) {
+  const meta = task?.receipt?.meta;
   const data = task?.receipt?.data;
-  const hasPassed = data && Object.prototype.hasOwnProperty.call(data, "effective_thinking");
+  const hasMeta = meta && Object.prototype.hasOwnProperty.call(meta, "effective_thinking");
+  const hasData = data && Object.prototype.hasOwnProperty.call(data, "effective_thinking");
+  const hasPassed = hasMeta || hasData;
+  const raw = hasMeta ? meta.effective_thinking : hasData ? data.effective_thinking : task?.thinking_level;
   return {
-    text: hasPassed ? String(data.effective_thinking || "").trim() : String(task?.thinking_level || "").trim(),
+    text: String(raw || "").trim(),
     actual: hasPassed,
   };
 }
@@ -272,7 +276,7 @@ function renderParallelReconcileCards(detail, agentMap, enabledAgents, controlle
             : isSummaryOnly
               ? `<span class="pill pill-success">已完成</span><span class="pill">仅摘要</span>`
               : `<span class="pill ${stateTone(t.state)}">${escapeHtml(stateLabel(t.state))}</span>`;
-          const modelLabel = t.model || t.receipt?.data?.actual_model || "";
+          const modelLabel = t.model || t.receipt?.meta?.actual_model || t.receipt?.data?.actual_model || "";
           const conclusion = isEmpty
             ? "未提交有效正文或交付物，请复核或重试"
             : String(t.receipt?.summary || t.receipt?.text || t.error_message || "等待执行中...").trim();
@@ -289,7 +293,7 @@ function renderParallelReconcileCards(detail, agentMap, enabledAgents, controlle
                     ${badgeHtml}
                     ${modelLabel ? `<span class="chip chip-model">${escapeHtml(modelLabel)}</span>` : ""}
                     ${passedThinkingText(t).text ? `<span class="chip chip-thinking">${escapeHtml(passedThinkingText(t).text)}</span>` : ""}
-                    ${t.workspace || t.receipt?.data?.workspace ? `<span class="chip" title="工作区">${escapeHtml(t.workspace || t.receipt?.data?.workspace)}</span>` : ""}
+                    ${t.workspace || t.receipt?.meta?.workspace || t.receipt?.data?.workspace ? `<span class="chip" title="工作区">${escapeHtml(t.workspace || t.receipt?.meta?.workspace || t.receipt?.data?.workspace)}</span>` : ""}
                   </div>
                 </div>
               </div>
@@ -744,8 +748,8 @@ function renderCoordTreeNode(task, { agentMap, isRound = false, labelPrefix = ""
           ${
             task.model
               ? `<span class="chip chip-model">${escapeHtml(task.model)}</span>`
-              : task.receipt?.data?.actual_model
-                ? `<span class="chip chip-model chip-model-auto" title="工具实际使用模型">${escapeHtml(task.receipt.data.actual_model)}</span>`
+              : (task.receipt?.meta?.actual_model || task.receipt?.data?.actual_model)
+                ? `<span class="chip chip-model chip-model-auto" title="工具实际使用模型">${escapeHtml(task.receipt?.meta?.actual_model || task.receipt?.data?.actual_model)}</span>`
                 : ""
           }
           ${(() => {
@@ -1256,8 +1260,8 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
               ${
                 t.model
                   ? `<span class="chip chip-model">${escapeHtml(t.model)}</span>`
-                  : t.receipt?.data?.actual_model
-                    ? `<span class="chip chip-model chip-model-auto" title="工具实际使用模型">${escapeHtml(t.receipt.data.actual_model)}</span>`
+                  : (t.receipt?.meta?.actual_model || t.receipt?.data?.actual_model)
+                    ? `<span class="chip chip-model chip-model-auto" title="工具实际使用模型">${escapeHtml(t.receipt?.meta?.actual_model || t.receipt?.data?.actual_model)}</span>`
                     : ""
               }
               ${(() => {
@@ -1266,7 +1270,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
                   ? `<span class="chip chip-thinking" title="${passed.actual ? "实际传递的思考等级" : "思考等级"}">${escapeHtml(passed.text)}</span>`
                   : "";
               })()}
-              ${t.workspace || t.receipt?.data?.workspace ? `<span class="chip" title="工作区">${escapeHtml(t.workspace || t.receipt?.data?.workspace)}</span>` : ""}
+              ${t.workspace || t.receipt?.meta?.workspace || t.receipt?.data?.workspace ? `<span class="chip" title="工作区">${escapeHtml(t.workspace || t.receipt?.meta?.workspace || t.receipt?.data?.workspace)}</span>` : ""}
               ${taskAttCount ? `<span class="attachment-tag">📎 ${taskAttCount}</span>` : ""}
             </div>
             <div class="row" style="gap:6px;flex-shrink:0">

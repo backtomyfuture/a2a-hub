@@ -264,3 +264,48 @@ export function summarizeWorkflowRun(run) {
     final_summary: run.final_summary ? String(run.final_summary).slice(0, 800) : "",
   };
 }
+
+// 统一归一化回执流向控制字段 flow_action，避免非法值被静默忽略。
+export function normalizeFlowAction(raw, { strict = true } = {}) {
+  if (raw === undefined || raw === null) return "";
+  if (typeof raw !== "string") {
+    if (strict) {
+      throw makeHttpError("无效的 flow_action（仅允许 continue 或 stop）", 400, "invalid_flow_action");
+    }
+    return "";
+  }
+  const v = raw.trim().toLowerCase();
+  if (!v) return "";
+  if (v === "continue" || v === "stop") return v;
+  if (strict) {
+    throw makeHttpError(`无效的 flow_action "${raw}"（仅允许 continue 或 stop）`, 400, "invalid_flow_action");
+  }
+  return "";
+}
+
+// 仅在编排判定时读取有效 flow_action：结构化字段优先，缺省时兼容纯文本 CLI 末行哨兵。
+export function resolveEffectiveFlowAction(task) {
+  const direct = normalizeFlowAction(task?.receipt?.flow_action, { strict: false });
+  if (direct) return direct;
+  const lines = String(task?.receipt?.text || "").split(/\r?\n/);
+  let lastLine = "";
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i].trim();
+    if (trimmed) {
+      lastLine = trimmed;
+      break;
+    }
+  }
+  if (!lastLine) return "";
+  let cleaned = lastLine;
+  for (let i = 0; i < 4; i++) {
+    const next = cleaned
+      .replace(/^`+([\s\S]*?)`+$/, "$1")
+      .replace(/^\*\*([\s\S]*?)\*\*$/, "$1")
+      .trim();
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  const m = /^\[A2A_FLOW:\s*(CONTINUE|STOP)\]$/i.exec(cleaned);
+  return m ? m[1].toLowerCase() : "";
+}

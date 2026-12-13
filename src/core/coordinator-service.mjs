@@ -27,7 +27,12 @@ import {
   storeMarkdownAttachment,
 } from "./handoff.mjs";
 import { formatReceiptTransferLines, normalizeReceiptTransfer } from "./receipt-schema.mjs";
-import { collectTaskDeliverables, evaluateReceiptQuality, evaluateReceiptSchemaValidation } from "./task-present.mjs";
+import {
+  collectTaskDeliverables,
+  evaluateReceiptQuality,
+  evaluateReceiptSchemaValidation,
+  resolveEffectiveFlowAction,
+} from "./task-present.mjs";
 import { isThinkingEmbeddedInModel, normalizeThinkingLevel } from "./thinking.mjs";
 import { DEFAULT_AGENT_TEMPLATES, resolveTemplateConnectMode } from "../templates/index.mjs";
 
@@ -106,6 +111,7 @@ const COORD_INTERNAL_KEYS = [
   "external_data_file_id",
   "deadline_at",
   "pending_owner_notes",
+  "delivered_subtask_seqs",
   "reason",
   "unanswered_questions",
 ];
@@ -1454,6 +1460,30 @@ export class CoordinatorService {
     return rows.map(serializeTask).filter((t) => isCoordinatorSubtask(t));
   }
 
+  _listChainSubtasks(rootTaskId) {
+    const rid = String(rootTaskId || "").trim();
+    if (!rid) return [];
+    const rows = this._stmt(`
+      SELECT * FROM tasks
+      WHERE source = 'coordinator_subtask'
+        AND json_extract(params_json, '$._coord_subtask.root_task_id') = ?
+        AND json_extract(params_json, '$._coord_subtask._origin') = ?
+      ORDER BY created_at ASC, rowid ASC
+    `).all(rid, COORDINATOR_ORIGIN);
+    return rows.map(serializeTask).filter((t) => isCoordinatorSubtask(t));
+  }
+
+  _dedupeSubtasks(list = []) {
+    const seen = new Set();
+    const out = [];
+    for (const item of list) {
+      if (!item || !item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
+    }
+    return out;
+  }
+
   // 安全收集子任务合法附件：输入附件与回执附件对称执行跨 context_id 隔离，并严禁透传回执中的非 Hub 外部链接。
   _collectValidSubtaskAttachments(tasks = [], { contextId = "", allowedInitFileIds = new Set() } = {}) {
     const { valid, trustedIds } = collectValidTaskAttachments(this.store, tasks, {
@@ -1518,9 +1548,12 @@ export class CoordinatorService {
       const agName = this._agentDisplayName(c.to_agent_id);
       const dur = c.completed_at && c.created_at ? formatDurationText(c.completed_at - c.created_at) : "-";
       const reqModel = sanitizeSingleLine(c.model || "", 80);
-      const actModel = sanitizeSingleLine(c.receipt?.data?.actual_model || "", 80);
+      const actModel = sanitizeSingleLine(c.receipt?.meta?.actual_model || c.receipt?.data?.actual_model || "", 80);
       const modelStr = actModel && reqModel && actModel !== reqModel ? `${reqModel} (实际:${actModel})` : (actModel || reqModel);
-      const thinkStr = sanitizeSingleLine(c.receipt?.data?.effective_thinking || c.thinking_level || "", 24);
+      const thinkStr = sanitizeSingleLine(
+        c.receipt?.meta?.effective_thinking || c.receipt?.data?.effective_thinking || c.thinking_level || "",
+        24
+      );
       const modelPart = (modelStr || thinkStr)
         ? ` · 模型：${modelStr || "默认"}${thinkStr ? ` (${thinkStr})` : ""}`
         : "";
@@ -1942,6 +1975,7 @@ export class CoordinatorService {
     const rootCoord = rootTask?.params?.coordinator || {};
     if (parentCoord.wakeup_task_id) return null;
     if (rootCoord.stopped || !ACTIVE_COORDINATOR_STATUSES.has(rootCoord.status)) return null;
+    const batchChildren = this._dedupeSubtasks(Array.isArray(children) ? children : []);
 
     const createdFileIds = [];
     try {
@@ -1980,7 +2014,7 @@ export class CoordinatorService {
           const fid = extractHubFileId(att);
           if (fid && this.store.getFileMeta(fid)) allowedInitFileIds.add(fid);
         }
-        const attRes = this._collectValidSubtaskAttachments(children, {
+        const attRes = this._collectValidSubtaskAttachments(batchChildren, {
           contextId: freshRoot.context_id,
           allowedInitFileIds,
         });
@@ -1997,9 +2031,9 @@ export class CoordinatorService {
 
         const roundNo = Number(freshParentCoord.round || 1);
         let roundSummaryInline = "";
-        if (Array.isArray(children) && children.length > 0) {
+        if (batchChildren.length > 0) {
           const fenceNonce = crypto.randomBytes(4).toString("hex");
-          const { fullBody, compactBody, handoffBody } = this._buildRoundSummaryText(freshRoot, freshParent, children, {
+          const { fullBody, compactBody, handoffBody } = this._buildRoundSummaryText(freshRoot, freshParent, batchChildren, {
             fenceNonce,
             trustedIds,
             appendUniqueAttachment,
@@ -2126,6 +2160,22 @@ export class CoordinatorService {
           },
         });
         const latestRootReload = this.store.getTask(freshRoot.id);
+        const prevDeliveredSeqs =
+          latestRootReload.params?.coordinator?.delivered_subtask_seqs &&
+          typeof latestRootReload.params.coordinator.delivered_subtask_seqs === "object" &&
+          !Array.isArray(latestRootReload.params.coordinator.delivered_subtask_seqs)
+            ? latestRootReload.params.coordinator.delivered_subtask_seqs
+            : {};
+        const nextDeliveredSeqs = { ...prevDeliveredSeqs };
+        // 仅记录本次已实际交付给负责人的终态或阻塞态 (input-required / auth-required) 版本，未终态且未阻塞的兄弟不预标未来终态
+        for (const sub of batchChildren) {
+          if (TERMINAL_STATES.has(sub.state) || BLOCKED_STATES.has(sub.state)) {
+            const seqVal = Number(sub.changed_seq || 0);
+            if (Number.isFinite(seqVal) && seqVal > 0) {
+              nextDeliveredSeqs[sub.id] = Math.max(Number(nextDeliveredSeqs[sub.id] || 0), seqVal);
+            }
+          }
+        }
         this._updateTaskParamsJson(freshRoot.id, {
           ...(latestRootReload.params && typeof latestRootReload.params === "object" ? latestRootReload.params : {}),
           coordinator: {
@@ -2135,6 +2185,7 @@ export class CoordinatorService {
             current_round: nextRound,
             latest_round_task_id: nextTaskId,
             pending_owner_notes: [],
+            delivered_subtask_seqs: nextDeliveredSeqs,
           },
         });
 
@@ -2191,25 +2242,102 @@ export class CoordinatorService {
       if (rootCoord.stopped || !ACTIVE_COORDINATOR_STATUSES.has(rootCoord.status)) return;
 
       if (task.state === "completed") {
-        const children = this._listDirectSubtasks(task.id);
-        if (children.length === 0) {
-          // 若机主在本轮运行期间发送了中途补充指示且未达最大轮次，不静默吞掉，自动唤醒下一轮响应指示
+        const wakePolicy = String(rootCoord.wake_policy || coord.wake_policy || "all");
+        const flowAction = resolveEffectiveFlowAction(task);
+        const curRound = Number(coord.round || 1);
+        const maxRounds = Number(rootCoord.max_rounds || coord.max_rounds || DEFAULT_MAX_ROUNDS);
+        const deliveredSeqs =
+          rootCoord.delivered_subtask_seqs &&
+          typeof rootCoord.delivered_subtask_seqs === "object" &&
+          !Array.isArray(rootCoord.delivered_subtask_seqs)
+            ? rootCoord.delivered_subtask_seqs
+            : {};
+
+        const directChildren = this._listDirectSubtasks(task.id);
+        const chainSubtasks = this._listChainSubtasks(rootTask.id);
+        const crossRoundSubtasks = chainSubtasks.filter((c) => c.parent_task_id !== task.id);
+        const activeCrossRound = crossRoundSubtasks.filter((c) => !TERMINAL_STATES.has(c.state));
+        const undeliveredTerminalCrossRound = crossRoundSubtasks.filter(
+          (c) => TERMINAL_STATES.has(c.state) && Number(c.changed_seq || 0) > Number(deliveredSeqs[c.id] || 0)
+        );
+        const undeliveredCrossBlocker =
+          activeCrossRound.some(
+            (c) => BLOCKED_STATES.has(c.state) && Number(c.changed_seq || 0) > Number(deliveredSeqs[c.id] || 0)
+          ) || undeliveredTerminalCrossRound.some((c) => FAILED_OR_CANCELED_STATES.has(c.state));
+
+        // 判定负责人本轮是否显式推进了跨轮子任务（flow_action="continue" 或在本轮期间答复了某条跨轮子任务使其脱离旧提问）
+        let advancedCrossRound = flowAction === "continue";
+        if (!advancedCrossRound && crossRoundSubtasks.length > 0) {
+          const crossRoundIds = crossRoundSubtasks.map((c) => c.id);
+          const placeholders = crossRoundIds.map(() => "?").join(",");
+          const answeredRows = this._stmt(`
+            SELECT DISTINCT task_id FROM messages
+            WHERE task_id IN (${placeholders})
+              AND kind = 'answer'
+              AND created_at >= ?
+          `).all(...crossRoundIds, Number(task.created_at || 0));
+          const answeredIds = new Set(answeredRows.map((r) => String(r.task_id)));
+          advancedCrossRound = crossRoundSubtasks.some(
+            (c) =>
+              answeredIds.has(c.id) &&
+              (c.state !== "input-required" || Number(c.changed_seq || 0) > Number(deliveredSeqs[c.id] || 0))
+          );
+        }
+
+        if (directChildren.length === 0) {
+          // 若机主在本轮运行期间发送了中途补充指示且未达最大轮次，优先级高于静默结案/stop，不静默吞掉机主新指示
           const pendingNotes = (Array.isArray(rootCoord.pending_owner_notes) ? rootCoord.pending_owner_notes : [])
             .filter((n) => n && typeof n === "object" && String(n.body || "").trim());
-          const curRound = Number(coord.round || 1);
-          const maxRounds = Number(rootCoord.max_rounds || coord.max_rounds || DEFAULT_MAX_ROUNDS);
           if (pendingNotes.length > 0 && curRound < maxRounds && !coord.wakeup_task_id) {
-            this._triggerNextRoundInTx(rootTask, task, [], now);
+            const carryBatch =
+              flowAction !== "stop" && (advancedCrossRound || undeliveredCrossBlocker || undeliveredTerminalCrossRound.length > 0)
+                ? [...activeCrossRound, ...undeliveredTerminalCrossRound]
+                : [];
+            this._triggerNextRoundInTx(rootTask, task, carryBatch, now);
             return;
           }
-          const wakePolicyForClose = String(rootCoord.wake_policy || coord.wake_policy || "all");
+          if (flowAction !== "stop" && curRound < maxRounds) {
+            if (advancedCrossRound && activeCrossRound.length > 0) {
+              const shouldEarlyWakeCross =
+                !coord.wakeup_task_id &&
+                ((wakePolicy === "any_first" && undeliveredTerminalCrossRound.length > 0) ||
+                  (wakePolicy === "on_blocker" && undeliveredCrossBlocker));
+              if (shouldEarlyWakeCross) {
+                this._triggerNextRoundInTx(rootTask, task, [...activeCrossRound, ...undeliveredTerminalCrossRound], now);
+                return;
+              }
+              // 仅本轮完成、跨轮子任务仍在运行或刚被回复，绝不误杀，切为 waiting_subtasks 等待终态唤醒
+              this._updateTaskParamsJson(rootTask.id, {
+                ...rootTask.params,
+                coordinator: {
+                  ...rootCoord,
+                  status: "waiting_subtasks",
+                },
+              });
+              return;
+            }
+            if (advancedCrossRound && activeCrossRound.length === 0 && undeliveredTerminalCrossRound.length > 0 && !coord.wakeup_task_id) {
+              this._triggerNextRoundInTx(rootTask, task, undeliveredTerminalCrossRound, now);
+              return;
+            }
+            // 本轮未显式 continue/回复但存在本轮期间新到达的未交付跨轮阻塞（如二次提问、auth-required、新失败）
+            // 或非 any_first 策略下的新到达终态结果时，不直接结案取消，先交给下一轮负责人消费（需要立即中止可传 flow_action="stop"）。
+            const shouldRescueUndelivered =
+              !coord.wakeup_task_id &&
+              ((wakePolicy === "on_blocker" && undeliveredCrossBlocker) ||
+                (wakePolicy !== "any_first" && undeliveredTerminalCrossRound.length > 0));
+            if (shouldRescueUndelivered) {
+              this._triggerNextRoundInTx(rootTask, task, [...activeCrossRound, ...undeliveredTerminalCrossRound], now);
+              return;
+            }
+          }
           this._finalizeChainInTx(rootTask, {
             status: "completed",
             now,
             finalTaskId: task.id,
             scheduleTaskId: task.id,
             // 提前唤醒策略（on_blocker / any_first）下负责人直接闭环时，自动取消上一轮可能残留的在途子任务防止失控孤儿
-            ...(wakePolicyForClose !== "all"
+            ...(wakePolicy !== "all"
               ? {
                   cancelInFlight: true,
                   cancelFromNode: "hub",
@@ -2227,16 +2355,23 @@ export class CoordinatorService {
           return;
         }
 
-        const hasNonTerminal = children.some((c) => !TERMINAL_STATES.has(c.state));
+        const hasNonTerminal =
+          directChildren.some((c) => !TERMINAL_STATES.has(c.state)) || activeCrossRound.length > 0;
+        const mergedBatch = this._dedupeSubtasks([
+          ...directChildren,
+          ...activeCrossRound,
+          ...undeliveredTerminalCrossRound,
+        ]);
         if (hasNonTerminal) {
-          const wakePolicy = String(rootCoord.wake_policy || coord.wake_policy || "all");
           const shouldEarlyWake =
             !coord.wakeup_task_id &&
-            ((wakePolicy === "any_first" && children.some((c) => TERMINAL_STATES.has(c.state))) ||
+            ((wakePolicy === "any_first" &&
+              (directChildren.some((c) => TERMINAL_STATES.has(c.state)) || undeliveredTerminalCrossRound.length > 0)) ||
               (wakePolicy === "on_blocker" &&
-                children.some((c) => FAILED_OR_CANCELED_STATES.has(c.state) || c.state === "input-required")));
+                (directChildren.some((c) => FAILED_OR_CANCELED_STATES.has(c.state) || BLOCKED_STATES.has(c.state)) ||
+                  undeliveredCrossBlocker)));
           if (shouldEarlyWake) {
-            this._triggerNextRoundInTx(rootTask, task, children, now);
+            this._triggerNextRoundInTx(rootTask, task, mergedBatch, now);
             return;
           }
           this._updateTaskParamsJson(rootTask.id, {
@@ -2250,7 +2385,7 @@ export class CoordinatorService {
         }
 
         if (!coord.wakeup_task_id) {
-          this._triggerNextRoundInTx(rootTask, task, children, now);
+          this._triggerNextRoundInTx(rootTask, task, mergedBatch, now);
         }
         return;
       }
@@ -2290,58 +2425,88 @@ export class CoordinatorService {
       return;
     }
 
-    // 触发源 B：协作子任务到达终态
+    // 触发源 B：协作子任务到达终态（按整条链的状态与事件版本消费，兼容跨轮恢复与防重入）
     if (!isCoordinatorSubtask(task) || !task.parent_task_id) return;
     const parentTask = this.store.getTask(task.parent_task_id);
     if (!parentTask || !isCoordinatorTask(parentTask)) return;
-    if (parentTask.state !== "completed") return;
 
     const parentCoord = parentTask.params.coordinator;
-    if (parentCoord.wakeup_task_id) return;
-
     const rootId = String(parentCoord.root_task_id || parentTask.id);
     const rootTask = rootId === parentTask.id ? parentTask : this.store.getTask(rootId);
     if (!rootTask || !isCoordinatorTask(rootTask)) return;
     const rootCoord = rootTask.params.coordinator;
-    if (rootCoord.stopped || !ACTIVE_COORDINATOR_STATUSES.has(rootCoord.status)) return;
+    // 仅当链处于 waiting_subtasks 且最新已完成轮次尚未生成下一轮唤醒时才允许唤醒，防止活跃轮次期间重复唤醒
+    if (rootCoord.stopped || rootCoord.status !== "waiting_subtasks") return;
 
-    const children = this._listDirectSubtasks(parentTask.id);
-    if (!children.length) return;
+    const latestRoundId = String(rootCoord.latest_round_task_id || rootTask.id);
+    const latestRoundTask = latestRoundId === rootTask.id ? rootTask : this.store.getTask(latestRoundId);
+    if (!latestRoundTask || !isCoordinatorTask(latestRoundTask)) return;
+    if (latestRoundTask.state !== "completed" || latestRoundTask.params?.coordinator?.wakeup_task_id) return;
 
-    const wakePolicy = String(rootCoord.wake_policy || parentCoord.wake_policy || "all");
-    const allTerminal = children.every((c) => TERMINAL_STATES.has(c.state));
+    const chainSubtasks = this._listChainSubtasks(rootTask.id);
+    if (!chainSubtasks.length) return;
+
+    const deliveredSeqs =
+      rootCoord.delivered_subtask_seqs &&
+      typeof rootCoord.delivered_subtask_seqs === "object" &&
+      !Array.isArray(rootCoord.delivered_subtask_seqs)
+        ? rootCoord.delivered_subtask_seqs
+        : {};
+    const pendingBatch = chainSubtasks.filter(
+      (c) => !TERMINAL_STATES.has(c.state) || Number(c.changed_seq || 0) > Number(deliveredSeqs[c.id] || 0)
+    );
+
+    const wakePolicy = String(rootCoord.wake_policy || latestRoundTask.params?.coordinator?.wake_policy || "all");
+    const allTerminal = chainSubtasks.every((c) => TERMINAL_STATES.has(c.state));
+    const hasUndeliveredTerminal = pendingBatch.some(
+      (c) => TERMINAL_STATES.has(c.state) && Number(c.changed_seq || 0) > Number(deliveredSeqs[c.id] || 0)
+    );
+    const triggerUndelivered = Number(task.changed_seq || 0) > Number(deliveredSeqs[task.id] || 0);
     const shouldWake =
-      allTerminal ||
-      (wakePolicy === "any_first" && TERMINAL_STATES.has(task.state)) ||
-      (wakePolicy === "on_blocker" && FAILED_OR_CANCELED_STATES.has(task.state));
+      (allTerminal && hasUndeliveredTerminal) ||
+      (wakePolicy === "any_first" && TERMINAL_STATES.has(task.state) && triggerUndelivered) ||
+      (wakePolicy === "on_blocker" && FAILED_OR_CANCELED_STATES.has(task.state) && triggerUndelivered);
     if (!shouldWake) return;
 
-    this._triggerNextRoundInTx(rootTask, parentTask, children, now);
+    this._triggerNextRoundInTx(rootTask, latestRoundTask, pendingBatch, now);
   }
 
-  // 在 TaskService.ask() 事务内同步调用：当 wake_policy="on_blocker" 且子任务进入 input-required 时提前唤醒负责人。
+  // 在 TaskService.ask() / requestAuth() 事务内同步调用：当 wake_policy="on_blocker" 且子任务进入阻塞态时提前唤醒负责人。
   handleTaskBlockedInTx(task, { now = Date.now() } = {}) {
-    if (!task || task.state !== "input-required") return null;
+    if (!task || !BLOCKED_STATES.has(task.state)) return null;
     if (!isCoordinatorSubtask(task) || !task.parent_task_id) return null;
     const parentTask = this.store.getTask(task.parent_task_id);
     if (!parentTask || !isCoordinatorTask(parentTask)) return null;
-    if (parentTask.state !== "completed") return null;
 
     const parentCoord = parentTask.params.coordinator;
-    if (parentCoord.wakeup_task_id) return null;
-
     const rootId = String(parentCoord.root_task_id || parentTask.id);
     const rootTask = rootId === parentTask.id ? parentTask : this.store.getTask(rootId);
     if (!rootTask || !isCoordinatorTask(rootTask)) return null;
     const rootCoord = rootTask.params.coordinator;
-    if (rootCoord.stopped || !ACTIVE_COORDINATOR_STATUSES.has(rootCoord.status)) return null;
+    if (rootCoord.stopped || rootCoord.status !== "waiting_subtasks") return null;
 
-    const wakePolicy = String(rootCoord.wake_policy || parentCoord.wake_policy || "all");
+    const latestRoundId = String(rootCoord.latest_round_task_id || rootTask.id);
+    const latestRoundTask = latestRoundId === rootTask.id ? rootTask : this.store.getTask(latestRoundId);
+    if (!latestRoundTask || !isCoordinatorTask(latestRoundTask)) return null;
+    if (latestRoundTask.state !== "completed" || latestRoundTask.params?.coordinator?.wakeup_task_id) return null;
+
+    const wakePolicy = String(rootCoord.wake_policy || latestRoundTask.params?.coordinator?.wake_policy || "all");
     if (wakePolicy !== "on_blocker") return null;
 
-    const children = this._listDirectSubtasks(parentTask.id);
-    if (!children.length) return null;
-    return this._triggerNextRoundInTx(rootTask, parentTask, children, now);
+    const deliveredSeqs =
+      rootCoord.delivered_subtask_seqs &&
+      typeof rootCoord.delivered_subtask_seqs === "object" &&
+      !Array.isArray(rootCoord.delivered_subtask_seqs)
+        ? rootCoord.delivered_subtask_seqs
+        : {};
+    if (Number(task.changed_seq || 0) <= Number(deliveredSeqs[task.id] || 0)) return null;
+
+    const chainSubtasks = this._listChainSubtasks(rootTask.id);
+    if (!chainSubtasks.length) return null;
+    const pendingBatch = chainSubtasks.filter(
+      (c) => !TERMINAL_STATES.has(c.state) || Number(c.changed_seq || 0) > Number(deliveredSeqs[c.id] || 0)
+    );
+    return this._triggerNextRoundInTx(rootTask, latestRoundTask, pendingBatch, now);
   }
 
   // 巡检并回收超过总时限（deadline_at）的活跃协作链（随 reclaimStale 每分钟运行，防止 input-required 或离线子任务永久卡死定时）。

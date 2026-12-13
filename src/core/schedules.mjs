@@ -1074,10 +1074,12 @@ export class ScheduleService {
     }
   }
 
-  _validateScheduleSecurity(body, existing, actor, agentId = null) {
-    this.taskService?.coordinatorService?.assertAgentNotBoundByCoordinator(actor, {
-      actionLabel: "创建或修改定时任务",
-    });
+  _validateScheduleSecurity(body, existing, actor, agentId = null, { skipCoordinatorGuard = false } = {}) {
+    if (!skipCoordinatorGuard) {
+      this.taskService?.coordinatorService?.assertAgentNotBoundByCoordinator(actor, {
+        actionLabel: "创建或修改定时任务",
+      });
+    }
     const isOwner = this._isOwner(actor);
     const isLeader = this._isLeader(actor);
     const targetDriver =
@@ -1368,6 +1370,16 @@ export class ScheduleService {
   }
 
   upsertForAgent(agentId, scheduleId, body = {}, { actor = null, now = Date.now() } = {}) {
+    return this._upsertForAgentInternal(agentId, scheduleId, body, {
+      actor,
+      now,
+      skipCoordinatorGuard: false,
+    });
+  }
+
+  // 内部建档/更新实现：仅允许 recordEdgeRun 通过显式内部标志 skipCoordinatorGuard=true 跳过负责人轮次绑定拦截，
+  // 任何外部 HTTP/MCP 模板写入入口绝不开放该参数。
+  _upsertForAgentInternal(agentId, scheduleId, body = {}, { actor = null, now = Date.now(), skipCoordinatorGuard = false } = {}) {
     const existing = this.store.getSchedule(agentId, scheduleId);
     const isVirtualHub = agentId === HUB_SCHEDULE_OWNER;
     if (isVirtualHub) {
@@ -1382,7 +1394,7 @@ export class ScheduleService {
         throw makeHttpError(`Agent 不存在: ${agentId}`, 404, "not_found");
       }
     }
-    this._validateScheduleSecurity(body, existing, actor, agentId);
+    this._validateScheduleSecurity(body, existing, actor, agentId, { skipCoordinatorGuard });
 
     const driver = isVirtualHub
       ? "hub"
@@ -2167,9 +2179,17 @@ export class ScheduleService {
       const hasEvery = body.every !== undefined && body.every !== null && String(body.every).trim() !== "";
       const hasInterval = body.interval_min !== undefined && body.interval_min !== null && body.interval_min !== "";
 
+      let triggerableClamped = false;
       if (!sch) {
-        // 首次上报自动建档（默认 triggerable=false 纯观测不介入，context_mode='rolling' 避免碎片线程）
-        sch = this.upsertForAgent(
+        // 首次上报自动建档（默认 triggerable=false 纯观测不介入，context_mode='rolling' 避免碎片线程）；
+        // 若处于负责人活跃协作轮次内，强制 triggerable=false 防止借首次打卡开启反向触发绕过协作护栏。
+        const isBoundByCoordinator = Boolean(
+          actor &&
+          actor.kind !== "owner" &&
+          this.taskService?.coordinatorService?.listBoundCoordinatorRoundsForAgent?.(actor.id)?.length > 0
+        );
+        triggerableClamped = isBoundByCoordinator && Boolean(body.triggerable);
+        sch = this._upsertForAgentInternal(
           agentId,
           scheduleId,
           {
@@ -2181,13 +2201,13 @@ export class ScheduleService {
             ...(tzArg ? { timezone: tzArg } : {}),
             ...(body.grace_sec !== undefined ? { grace_sec: body.grace_sec } : {}),
             context_mode: body.context_mode === "per_run" ? "per_run" : "rolling",
-            triggerable: Boolean(body.triggerable),
+            triggerable: isBoundByCoordinator ? false : Boolean(body.triggerable),
           },
-          { actor, now }
+          { actor, now, skipCoordinatorGuard: true }
         ).schedule;
       } else if (nameArg || cronArg || tzArg || hasEvery || hasInterval || body.grace_sec !== undefined) {
         // 仅当显式传入非空的排期字段时才更新，防止普通 ok/fail 上报空串清空既有 cron 或重置时区
-        sch = this.upsertForAgent(
+        sch = this._upsertForAgentInternal(
           agentId,
           scheduleId,
           {
@@ -2198,7 +2218,7 @@ export class ScheduleService {
             ...(tzArg ? { timezone: tzArg } : {}),
             ...(body.grace_sec !== undefined ? { grace_sec: body.grace_sec } : {}),
           },
-          { actor, now }
+          { actor, now, skipCoordinatorGuard: true }
         ).schedule;
       }
 
@@ -2301,6 +2321,7 @@ export class ScheduleService {
         task,
         muted: !sch.enabled,
         muted_schedules: this.store.listMutedScheduleIds(agentId),
+        ...(triggerableClamped ? { triggerable_clamped: true } : {}),
       };
       if (idemKey) {
         this.store.saveIdempotency(idemScope, idemKey, resultPayload);

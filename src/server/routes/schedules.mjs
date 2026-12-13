@@ -182,6 +182,7 @@ export async function handleScheduleRoutes(ctx) {
       outcome: runRes.outcome,
       ...(runRes.task?.id ? { task_id: runRes.task.id } : {}),
       ...(runRes.muted ? { muted: true } : {}),
+      ...(runRes.triggerable_clamped ? { triggerable_clamped: true } : {}),
     });
   }
 
