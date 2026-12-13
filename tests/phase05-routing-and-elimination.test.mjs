@@ -685,11 +685,28 @@ test("5.3 确定性 DAG + gate_rule 消灭非必要 LLM 唤醒与安全/分支�
 
 test("5.4 对抗审查回归（远端代理必重拉起、data 回执与精准 gate 计数、负向门控 fail-closed、分类精度与 DAG 打回不复活门控分支）", async () => {
   // 1) P1-1: app.env AH_PUBLIC_URL 与 hub_runtime.json public_url 指向远端时，必须触发代理重拉起（命中 mock HTTP 代理）
+  // 兼容 Node 24（undici 对 http:// 代理目标发 HTTP CONNECT 隧道）与 Node 26（直接 forward proxy）两种模式。
   const proxyHits = [];
+  const activeSockets = new Set();
   const mockProxy = http.createServer((req, res) => {
-    proxyHits.push(req.url);
-    res.writeHead(200, { "Content-Type": "application/json" });
+    const targetUrl = String(req.url || "").startsWith("/")
+      ? `http://${req.headers.host || ""}${req.url}`
+      : String(req.url || "");
+    proxyHits.push(targetUrl);
+    res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
     res.end(JSON.stringify({ ok: true, agents: [] }));
+  });
+  mockProxy.on("connection", (socket) => {
+    activeSockets.add(socket);
+    socket.on("close", () => activeSockets.delete(socket));
+  });
+  mockProxy.on("connect", (req, socket, head) => {
+    activeSockets.add(socket);
+    socket.on("close", () => activeSockets.delete(socket));
+    proxyHits.push(String(req.url || ""));
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head && head.length > 0) socket.unshift(head);
+    mockProxy.emit("connection", socket);
   });
   await new Promise((resolve) => mockProxy.listen(0, "127.0.0.1", resolve));
   const proxyPort = mockProxy.address().port;
@@ -736,6 +753,9 @@ test("5.4 对抗审查回归（远端代理必重拉起、data 回执与精准 g
     assert.equal(JSON.parse(rtRun.stdout).ok, true);
     assert.ok(proxyHits.some((u) => u.includes("remote-rt.invalid:8787/api/v1/agents")), "hub_runtime.json public_url 指向远端时必须走代理重拉起");
   } finally {
+    for (const s of activeSockets) {
+      try { s.destroy(); } catch {}
+    }
     await new Promise((resolve) => mockProxy.close(resolve));
     fs.rmSync(tmpProxyRoot, { recursive: true, force: true });
   }
