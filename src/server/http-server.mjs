@@ -575,6 +575,8 @@ export function startHubHttpServer({
   // 长轮询hold最高 40s，Node HTTP requestTimeout 设充裕但不过长。
   server.requestTimeout = 90_000;
   server.keepAliveTimeout = 65_000;
+  // headersTimeout 须严格大于 keepAliveTimeout，避免与 Railway/Envoy 等上游代理长连接复用竞态触发 502。
+  server.headersTimeout = 66_000;
 
   return { server, listen, enrichStateSnapshot, issueLoopbackLoginCode: loopbackLogin.issue, controllerPresence: presence, oauthService: oaService };
 }
