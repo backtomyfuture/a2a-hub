@@ -60,7 +60,7 @@ import {
   resolveWorkspaceDir,
   WorkspaceLockManager,
 } from "../core/workspace.mjs";
-import { GatewayClient } from "./gateway-client.mjs";
+import { GatewayClient, isTransientGatewayError } from "./gateway-client.mjs";
 import {
   buildTaskPrompt,
   collectAnswersSinceLastQuestion,
@@ -1085,6 +1085,8 @@ export class DeviceDaemon {
     let wtReleased = false;
     let wtReleaseRes = null;
     let keepWorktreeForInput = false;
+    let submittingReceipt = false;
+    let targetReceiptState = "";
     const releaseWorktreeOnce = async () => {
       if (!wtInfo || wtReleased) return wtReleaseRes;
       wtReleased = true;
@@ -1595,6 +1597,8 @@ export class DeviceDaemon {
             ...(threadInfo?.status ? { thread_status: threadInfo.status } : {}),
           };
         }
+        submittingReceipt = true;
+        targetReceiptState = "completed";
         await this.client.complete(task.id, {
           summary: text.slice(0, 240),
           text,
@@ -1602,6 +1606,7 @@ export class DeviceDaemon {
           ...(extractedTransfer ? { transfer: extractedTransfer } : {}),
           usage: finalParsed.usage,
           data: completeData,
+          signal: this._taskAbort?.signal || null,
           ...claimTokenOpt,
         });
       } else if (finalIsNeedsInput && typeof this.client?.ask === "function") {
@@ -1621,8 +1626,8 @@ export class DeviceDaemon {
           rememberReceipt();
           return;
         }
-        // 追问挂起时保留 worktree，待机主/发起方回复后复用同一工作目录继续执行
-        keepWorktreeForInput = true;
+        submittingReceipt = true;
+        targetReceiptState = "input-required";
         await this.client.ask(task.id, {
           prompt: buildNeedsInputPrompt(finalParsed, { threadInfo, sessionId: finalActiveSessionId }),
           data: {
@@ -1635,8 +1640,11 @@ export class DeviceDaemon {
             code: res.code,
             status: finalParsed.status || "waiting",
           },
+          signal: this._taskAbort?.signal || null,
           ...claimTokenOpt,
         });
+        // 仅在 ask() 真正落库后保留 worktree，避免瞬断未送达时泄漏 worktree
+        keepWorktreeForInput = true;
       } else {
         let threadInfo = null;
         if (isT3 && activeSessionId && typeof this.inspectT3ThreadFn === "function") {
@@ -1673,6 +1681,8 @@ export class DeviceDaemon {
           signal: res.signal,
           timedOut: Boolean(res.timedOut),
         });
+        submittingReceipt = true;
+        targetReceiptState = "failed";
         await this.client.fail(task.id, {
           error: errMsg,
           retryable,
@@ -1685,17 +1695,30 @@ export class DeviceDaemon {
             ...(threadInfo?.link ? { thread_link: threadInfo.link } : {}),
             ...(threadInfo?.status ? { thread_status: threadInfo.status } : {}),
           },
+          signal: this._taskAbort?.signal || null,
           ...claimTokenOpt,
         });
       }
       rememberReceipt();
     } catch (err) {
       hb.settle();
-      if (hb.isAborted() || isClaimConflictError(err)) {
-        if (!hb.isAborted()) {
-          this.logger.warn?.(`[device-daemon] 丢弃过时任务回执 ${task.id}: ${err?.code || err?.message}`);
+      const receiptSignal = this._taskAbort?.signal || null;
+      if (hb.isAborted() || receiptSignal?.aborted) {
+        if (hb.isAborted()) rememberReceipt();
+        return;
+      }
+      if (isClaimConflictError(err)) {
+        this.logger.warn?.(`[device-daemon] 丢弃过时任务回执 ${task.id}: ${err?.code || err?.message}`);
+        if (submittingReceipt && targetReceiptState && typeof this.client?.getTask === "function") {
+          const latest = await this.client.getTask(task.id).catch(() => null);
+          const latestState = latest?.task?.state || "";
+          if (latestState === targetReceiptState) {
+            if (targetReceiptState === "input-required") keepWorktreeForInput = true;
+            rememberReceipt();
+          }
+        } else if (!submittingReceipt || err?.code !== "stale_claim") {
+          rememberReceipt();
         }
-        rememberReceipt();
         return;
       }
       const isSchemaViolation =
@@ -1708,12 +1731,18 @@ export class DeviceDaemon {
         rememberReceipt();
         return;
       }
+      if (submittingReceipt && (isTransientGatewayError(err, receiptSignal) || err?.name === "AbortError")) {
+        // 终态回执因网关 502/503/504、网络瞬断或单次超时未送达时，切勿反手调用 fail(retryable: false) 把已完成任务标成永久失败
+        this.logger.warn?.(`[device-daemon] 任务 ${task.id} 终态回执因网关瞬断未送达，不误标为 failed，等待租约回收: ${err?.message || err}`);
+        return;
+      }
       await releaseWorktreeOnce();
       try {
         await this.client.fail(task.id, {
           error: err?.message || String(err),
           retryable: false,
           ...(wtInfo ? { data: { worker_key: worker.key, ...worktreeReceiptFields() } } : {}),
+          signal: receiptSignal,
           ...claimTokenOpt,
         });
         rememberReceipt();

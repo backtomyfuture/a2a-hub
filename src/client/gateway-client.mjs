@@ -2,17 +2,103 @@
 
 import { BROWSER_USER_AGENT } from "../core/config.mjs";
 
+const DEFAULT_TRANSIENT_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
+const DEFAULT_HEARTBEAT_RETRY_DELAYS_MS = [500, 1500];
+const TRANSIENT_HTTP_STATUSES = new Set([502, 503, 504]);
+const TRANSIENT_NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "EPIPE",
+  "ETIMEDOUT",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ECONNABORTED",
+]);
+
 function withClaimToken(body, claimToken, claim_token) {
   const tok = claimToken ?? claim_token;
   return tok !== undefined && tok !== null && tok !== "" ? { ...body, claim_token: String(tok) } : body;
 }
 
+function isTransientNetworkCode(code) {
+  const s = String(code || "").trim().toUpperCase();
+  return Boolean(s) && (TRANSIENT_NETWORK_CODES.has(s) || s.startsWith("UND_ERR_"));
+}
+
+export function isTransientGatewayError(err, externalSignal = null) {
+  if (!err || externalSignal?.aborted) return false;
+  if (err?.name === "AbortError") return false;
+  const status = Number(err?.status);
+  if (Number.isFinite(status) && status > 0) {
+    return TRANSIENT_HTTP_STATUSES.has(status);
+  }
+  if (err instanceof TypeError && /fetch failed/i.test(String(err.message || ""))) {
+    return true;
+  }
+  return isTransientNetworkCode(err?.code) || isTransientNetworkCode(err?.cause?.code);
+}
+
+function sleepWithSignal(ms, signal = null) {
+  const waitMs = Math.max(0, Number(ms) || 0);
+  if (waitMs === 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new DOMException("The operation was aborted.", "AbortError"));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason || new DOMException("The operation was aborted.", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, waitMs);
+    if (typeof timer.unref === "function") timer.unref();
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
+
 export class GatewayClient {
-  constructor(baseUrl, { token = "", fetchFn = globalThis.fetch, defaultTimeoutMs = 20_000 } = {}) {
+  constructor(
+    baseUrl,
+    {
+      token = "",
+      fetchFn = globalThis.fetch,
+      defaultTimeoutMs = 20_000,
+      transientRetryDelaysMs = DEFAULT_TRANSIENT_RETRY_DELAYS_MS,
+      heartbeatRetryDelaysMs = DEFAULT_HEARTBEAT_RETRY_DELAYS_MS,
+    } = {}
+  ) {
     this.baseUrl = String(baseUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
     this.token = String(token || "").trim();
     this.fetchFn = fetchFn;
     this.defaultTimeoutMs = defaultTimeoutMs;
+    this.transientRetryDelaysMs = Array.isArray(transientRetryDelaysMs)
+      ? transientRetryDelaysMs
+      : DEFAULT_TRANSIENT_RETRY_DELAYS_MS;
+    this.heartbeatRetryDelaysMs = Array.isArray(heartbeatRetryDelaysMs)
+      ? heartbeatRetryDelaysMs
+      : DEFAULT_HEARTBEAT_RETRY_DELAYS_MS;
+  }
+
+  async requestWithTransientRetry(method, path, { retryDelaysMs = this.transientRetryDelaysMs, ...opts } = {}) {
+    const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : [];
+    let lastErr = null;
+    for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+      try {
+        return await this.request(method, path, opts);
+      } catch (err) {
+        lastErr = err;
+        if (attempt >= delays.length || !isTransientGatewayError(err, opts.signal)) {
+          throw err;
+        }
+        await sleepWithSignal(delays[attempt], opts.signal);
+      }
+    }
+    throw lastErr;
   }
 
   async request(method, path, { body = null, rawBuffer = null, headers = {}, timeoutMs, signal = null } = {}) {
@@ -218,43 +304,59 @@ export class GatewayClient {
     });
   }
 
-  heartbeat(taskId, { progress = {}, leaseSec, claimToken, claim_token, ackSteerIds, ack_steer_ids } = {}) {
+  heartbeat(taskId, { progress = {}, leaseSec, claimToken, claim_token, ackSteerIds, ack_steer_ids, signal = null } = {}) {
     const acks = Array.isArray(ackSteerIds) ? ackSteerIds : Array.isArray(ack_steer_ids) ? ack_steer_ids : [];
-    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/heartbeat`, withClaimToken({
-      progress,
-      ...(leaseSec !== undefined && leaseSec !== null && leaseSec !== "" ? { lease_sec: leaseSec } : {}),
-      ...(acks.length ? { ack_steer_ids: acks } : {}),
-    }, claimToken, claim_token));
+    return this.requestWithTransientRetry("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/heartbeat`, {
+      body: withClaimToken({
+        progress,
+        ...(leaseSec !== undefined && leaseSec !== null && leaseSec !== "" ? { lease_sec: leaseSec } : {}),
+        ...(acks.length ? { ack_steer_ids: acks } : {}),
+      }, claimToken, claim_token),
+      retryDelaysMs: this.heartbeatRetryDelaysMs,
+      signal,
+    });
   }
 
   complete(taskId, payload = {}) {
-    const { claimToken, claim_token, ...rest } = payload || {};
-    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/complete`, withClaimToken(rest, claimToken, claim_token));
+    const { claimToken, claim_token, signal = null, ...rest } = payload || {};
+    return this.requestWithTransientRetry("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/complete`, {
+      body: withClaimToken(rest, claimToken, claim_token),
+      signal,
+    });
   }
 
-  fail(taskId, { error = "execution_failed", retryable = false, data = {}, claimToken, claim_token } = {}) {
-    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/fail`, withClaimToken({
-      error,
-      retryable,
-      data,
-    }, claimToken, claim_token));
+  fail(taskId, { error = "execution_failed", retryable = false, data = {}, claimToken, claim_token, signal = null } = {}) {
+    return this.requestWithTransientRetry("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/fail`, {
+      body: withClaimToken({
+        error,
+        retryable,
+        data,
+      }, claimToken, claim_token),
+      signal,
+    });
   }
 
-  ask(taskId, { prompt, choices = [], data = {}, claimToken, claim_token } = {}) {
-    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/ask`, withClaimToken({
-      prompt,
-      choices,
-      data,
-    }, claimToken, claim_token));
+  ask(taskId, { prompt, choices = [], data = {}, claimToken, claim_token, signal = null } = {}) {
+    return this.requestWithTransientRetry("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/ask`, {
+      body: withClaimToken({
+        prompt,
+        choices,
+        data,
+      }, claimToken, claim_token),
+      signal,
+    });
   }
 
-  requestAuth(taskId, { reason, commandPreview = "", riskLevel = "high", data = {}, claimToken, claim_token } = {}) {
-    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/auth`, withClaimToken({
-      reason,
-      command_preview: commandPreview,
-      risk_level: riskLevel,
-      data,
-    }, claimToken, claim_token));
+  requestAuth(taskId, { reason, commandPreview = "", riskLevel = "high", data = {}, claimToken, claim_token, signal = null } = {}) {
+    return this.requestWithTransientRetry("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/auth`, {
+      body: withClaimToken({
+        reason,
+        command_preview: commandPreview,
+        risk_level: riskLevel,
+        data,
+      }, claimToken, claim_token),
+      signal,
+    });
   }
 
   replyTask(taskId, { body, data = {}, attachments = [], requestId = "", request_id = "", idempotencyKey = "" } = {}) {

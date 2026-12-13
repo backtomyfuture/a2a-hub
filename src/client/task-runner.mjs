@@ -79,7 +79,7 @@ export function startTaskHeartbeat({ client, taskId, leaseSec, claimToken = unde
   const beat = () => {
     if (settled || cancelled || signal.aborted) return;
     try {
-      Promise.resolve(client.heartbeat(taskId, { progress: { stage: "running" }, leaseSec, ...(claimToken ? { claimToken } : {}) }))
+      Promise.resolve(client.heartbeat(taskId, { progress: { stage: "running" }, leaseSec, signal, ...(claimToken ? { claimToken } : {}) }))
         .then((res) => {
           const s = res?.task?.state;
           if (s && REMOTE_TERMINAL_STATES.has(s)) {
