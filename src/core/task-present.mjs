@@ -250,6 +250,51 @@ export function collectTaskAttachments(task) {
   return [...input, ...receipt];
 }
 
+function stripInternalBodyRef(data) {
+  if (!data || typeof data !== "object" || !("_body_ref" in data)) return data;
+  const { _body_ref: _ignored, ...rest } = data;
+  return rest;
+}
+
+// 按需透明水合瘦身存储的 dispatch/receipt 事件引用，兼顾存量完整消息行与 claim 去重语义。
+export function hydrateTaskMessages(task, messages, { stripDispatchBody = false } = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  if (!list.length) return [];
+  const inputText = String(task?.input_text || "");
+  const receipt = task?.receipt && typeof task.receipt === "object" ? task.receipt : null;
+  const receiptBody = receipt ? String(receipt.text || receipt.summary || "") : "";
+
+  return list.map((m) => {
+    if (!m || typeof m !== "object") return m;
+    if (m.kind === "dispatch") {
+      const hasBodyRef = m.data?._body_ref === "task.input_text";
+      const cleanData = hasBodyRef ? stripInternalBodyRef(m.data) : m.data;
+      if (stripDispatchBody) {
+        if (hasBodyRef) {
+          return { ...m, body: "", data: cleanData };
+        }
+        if (inputText && m.body === inputText) {
+          return { ...m, body: "" };
+        }
+        return m;
+      }
+      if (hasBodyRef) {
+        return { ...m, body: m.body || inputText, data: cleanData };
+      }
+      return m;
+    }
+    if (m.kind === "receipt" && m.data?._body_ref === "task.receipt") {
+      const cleanData = stripInternalBodyRef(m.data);
+      return {
+        ...m,
+        body: m.body || receiptBody || String(m.data?.summary || ""),
+        data: receipt || cleanData,
+      };
+    }
+    return m;
+  });
+}
+
 export function summarizeWorkflowRun(run) {
   if (!run) return null;
   const steps = Array.isArray(run.steps) ? run.steps : [];

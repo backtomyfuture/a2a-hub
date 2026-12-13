@@ -32,6 +32,173 @@ function buildHubAttachmentRef(meta, rawAtt = null) {
   };
 }
 
+// 锁外预先将 .md 交接文本落盘到 staged Blob（或命中既有同 SHA-256 记录），不持有 SQLite 写锁。
+export function prepareMarkdownAttachment(
+  fileStore,
+  {
+    content,
+    filename,
+    sourceTaskId = null,
+    ttlMs = HANDOFF_TTL_MS,
+  } = {}
+) {
+  if (!fileStore) return null;
+  const buf = Buffer.from(String(content || ""), "utf8");
+  const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+  const existing =
+    typeof fileStore.findBySha256AndTask === "function"
+      ? fileStore.findBySha256AndTask({ sha256, name: filename, taskId: sourceTaskId })
+      : null;
+  if (existing) {
+    return {
+      sha256,
+      filename,
+      sourceTaskId,
+      staged: null,
+      existingMeta: existing,
+      attachment: buildHubAttachmentRef(existing),
+      committed: false,
+    };
+  }
+  const staged =
+    typeof fileStore.stageBlob === "function"
+      ? fileStore.stageBlob({
+          buffer: buf,
+          name: filename,
+          mime: "text/markdown",
+          ownerNode: "hub",
+          ttlMs,
+        })
+      : fileStore.put({
+          buffer: buf,
+          name: filename,
+          mime: "text/markdown",
+          ownerNode: "hub",
+          taskId: sourceTaskId,
+          ttlMs,
+        });
+  const isStaged = typeof fileStore.stageBlob === "function";
+  return {
+    sha256,
+    filename,
+    sourceTaskId,
+    staged: isStaged ? staged : null,
+    existingMeta: isStaged ? null : staged,
+    attachment: buildHubAttachmentRef(staged),
+    committed: !isStaged,
+  };
+}
+
+// 锁内将已准备好的 staged Blob 写入 SQLite files/file_links 元数据（零磁盘写盘）。
+export function commitPreparedHandoff(
+  fileStore,
+  prepared,
+  { trustedIds = null, createdFileIds = null } = {}
+) {
+  if (!fileStore || !prepared) return null;
+  if (prepared.existingMeta) {
+    if (trustedIds instanceof Set) trustedIds.add(prepared.existingMeta.id);
+    if (!prepared.committed && Array.isArray(createdFileIds) && prepared.staged === null && !prepared.reused) {
+      // existingMeta 本身已存在，不计入本次新建清理集合
+    }
+    return buildHubAttachmentRef(prepared.existingMeta);
+  }
+  if (!prepared.staged) return prepared.attachment || null;
+
+  const raceHit =
+    typeof fileStore.findBySha256AndTask === "function"
+      ? fileStore.findBySha256AndTask({
+          sha256: prepared.sha256,
+          name: prepared.filename,
+          taskId: prepared.sourceTaskId,
+        })
+      : null;
+  if (raceHit) {
+    if (typeof fileStore.discardStagedBlob === "function") {
+      fileStore.discardStagedBlob(prepared.staged);
+    }
+    prepared.committed = false;
+    prepared.staged = null;
+    prepared.existingMeta = raceHit;
+    if (trustedIds instanceof Set) trustedIds.add(raceHit.id);
+    return buildHubAttachmentRef(raceHit);
+  }
+
+  const meta =
+    typeof fileStore.commitStagedBlob === "function"
+      ? fileStore.commitStagedBlob(prepared.staged, { taskId: prepared.sourceTaskId })
+      : prepared.staged;
+  prepared.committed = true;
+  prepared.committedFileId = meta?.id || null;
+  if (Array.isArray(createdFileIds)) createdFileIds.push(meta.id);
+  if (trustedIds instanceof Set) trustedIds.add(meta.id);
+  return buildHubAttachmentRef(meta);
+}
+
+export function discardPreparedHandoffs(fileStore, preparedList = []) {
+  if (!fileStore || typeof fileStore.discardStagedBlob !== "function") return;
+  for (const item of Array.isArray(preparedList) ? preparedList : []) {
+    if (!item?.staged) continue;
+    if (!item.committed) {
+      fileStore.discardStagedBlob(item.staged);
+      continue;
+    }
+    // 若内层 SAVEPOINT 已提交但外层事务随后回滚，数据库记录已撤销，需兜底清理磁盘孤儿 Blob
+    if (
+      item.committedFileId &&
+      fileStore.store &&
+      typeof fileStore.store.getFileMeta === "function" &&
+      !fileStore.store.getFileMeta(item.committedFileId)
+    ) {
+      fileStore.discardStagedBlob(item.staged);
+    }
+  }
+}
+
+export function prepareHandoffPackage(
+  fileStore,
+  {
+    handoffText,
+    inlineCheckText = null,
+    filename,
+    roundNo = null,
+    sourceTaskId = null,
+    inlineLimit = HANDOFF_INLINE_LIMIT,
+    previewLen = HANDOFF_PREVIEW_LEN,
+    previewNotice = null,
+    compactText = null,
+  } = {}
+) {
+  const text = String(handoffText || "").trim();
+  const checkText =
+    inlineCheckText !== null && inlineCheckText !== undefined
+      ? String(inlineCheckText).trim()
+      : text;
+  if (!text) return { inlineText: "", extraAttachment: null, prepared: null };
+  if (checkText.length <= inlineLimit || !fileStore) {
+    return { inlineText: checkText, extraAttachment: null, prepared: null };
+  }
+  const prepared = prepareMarkdownAttachment(fileStore, {
+    content: text,
+    filename,
+    sourceTaskId,
+  });
+  const extraAttachment = prepared?.attachment || null;
+  const roundPrefix = roundNo ? `第 ${roundNo} 轮` : "";
+  const notice =
+    typeof previewNotice === "function"
+      ? previewNotice({ meta: extraAttachment, length: text.length, roundNo })
+      : roundNo
+        ? `> ${roundPrefix}完整汇总材料共 ${text.length} 字，已自动保存为附件「${extraAttachment.name}」(${extraAttachment.uri})，请按需读取该附件获取全部细节。`
+        : `> 完整交接材料共 ${text.length} 字，已自动保存为附件「${extraAttachment.name}」(${extraAttachment.uri})，请先读取该附件获取全部细节。`;
+  const bodyHead =
+    typeof compactText === "string" && compactText.trim()
+      ? compactText.trim()
+      : checkText.slice(0, previewLen);
+  const inlineText = `${bodyHead}\n\n${notice}`;
+  return { inlineText, extraAttachment, prepared };
+}
+
 // 按 SHA-256 幂等落盘或复用 .md 交接附件；仅当本次新建落盘时将 fileId 写入 createdFileIds 以便事务回滚清理。
 export function storeMarkdownAttachment(
   fileStore,

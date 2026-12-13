@@ -23,6 +23,74 @@ import {
 import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
 import { bindWorkspaceRoot, isWorkspaceRootAgent, renderWorkspaceRootSection } from "./workspace-root.js";
 
+const CATEGORY_LABELS = {
+  coding: "编程开发",
+  research: "调研分析",
+  review: "代码审查",
+  browser: "浏览器自动化",
+  quick: "快速问答",
+  general: "通用任务",
+};
+
+function fmtTelMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return "-";
+  if (n < 1000) return `${Math.round(n)}ms`;
+  const sec = n / 1000;
+  if (sec < 60) return `${sec >= 10 ? Math.round(sec) : sec.toFixed(1)}s`;
+  const min = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return rem ? `${min}m${rem}s` : `${min}m`;
+}
+
+function renderAgentTelemetrySection(agent) {
+  const tel = agent?.telemetry;
+  if (!tel || Number(tel.sample_count || 0) <= 0) return "";
+  const rate = tel.verified_rate ?? tel.success_rate;
+  const ratePct = rate !== null && rate !== undefined && Number.isFinite(Number(rate))
+    ? `${Math.round(Number(rate) * 100)}%`
+    : "-";
+  const isDegraded = tel.health_status === "degraded" || tel.degraded === true;
+  const byCat = tel.by_category && typeof tel.by_category === "object"
+    ? Object.entries(tel.by_category).filter(([, v]) => v && Number(v.sample_count || 0) > 0)
+    : [];
+
+  return `
+    <div class="stack-sm card telemetry-panel" style="padding:12px;margin-top:16px;background:var(--bg)">
+      <div class="row-between">
+        <h3 style="margin:0;font-size:13px">实证遥测表现</h3>
+        ${
+          isDegraded
+            ? `<span class="pill pill-danger">⚠ 性能降级（连续失败 ${Number(tel.consecutive_failures || 0)} 次）</span>`
+            : `<span class="pill pill-success">运行健康</span>`
+        }
+      </div>
+      <div class="telemetry-grid">
+        <div class="telemetry-stat"><span class="muted">样本数</span><strong>${Number(tel.sample_count)}</strong></div>
+        <div class="telemetry-stat"><span class="muted">一次通过率</span><strong>${ratePct}</strong></div>
+        <div class="telemetry-stat"><span class="muted">执行 p50 / p95</span><strong>${fmtTelMs(tel.exec_p50_ms)} / ${fmtTelMs(tel.exec_p95_ms)}</strong></div>
+        <div class="telemetry-stat"><span class="muted">接单 p50</span><strong>${fmtTelMs(tel.pickup_p50_ms)}</strong></div>
+      </div>
+      ${
+        byCat.length
+          ? `<div class="telemetry-cat-list">
+              ${byCat
+                .map(([cat, stats]) => {
+                  const catRate = stats.verified_rate ?? stats.success_rate;
+                  const catPct = catRate !== null && catRate !== undefined && Number.isFinite(Number(catRate))
+                    ? `${Math.round(Number(catRate) * 100)}%`
+                    : "-";
+                  const catLabel = CATEGORY_LABELS[cat] || cat;
+                  return `<span class="chip chip-telemetry">${escapeHtml(catLabel)} · ${Number(stats.sample_count)}次 · ${catPct} · p50 ${fmtTelMs(stats.exec_p50_ms)}</span>`;
+                })
+                .join("")}
+            </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
 // 长轮询刷新时只更新状态区文字，避免重建整个抽屉导致表单草稿、焦点与滚动位置丢失
 export function refreshAgentDrawerStatus(root) {
   const agent = store.selectedAgentId ? getAgentById(store.selectedAgentId) : null;
@@ -265,6 +333,8 @@ export function renderAgentDrawer(root, refreshFn) {
         </form>
 
         ${isWorkspaceRootAgent(agent) ? renderWorkspaceRootSection(agent) : ""}
+
+        ${renderAgentTelemetrySection(agent)}
 
         ${
           !isDeviceWorker

@@ -798,9 +798,9 @@ export async function startHubRuntime({
     });
   } else {
     // 禁用本机 DeviceDaemon 时，顺带清理旧版云端部署遗留的零 Worker 空壳本机设备
-    const ghostRow = store.db.prepare("SELECT id, token_hash, summary FROM devices WHERE id = ?").get(deviceId);
+    const ghostRow = store.stmt("SELECT id, token_hash, summary FROM devices WHERE id = ?").get(deviceId);
     if (ghostRow && !ghostRow.token_hash && ghostRow.summary === "Hub 本机运行设备") {
-      const agentCnt = store.db.prepare("SELECT COUNT(*) AS cnt FROM agents WHERE device_id = ?").get(deviceId);
+      const agentCnt = store.stmt("SELECT COUNT(*) AS cnt FROM agents WHERE device_id = ?").get(deviceId);
       if (Number(agentCnt?.cnt || 0) === 0) {
         store.deleteDevice(deviceId);
       }

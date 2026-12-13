@@ -125,7 +125,8 @@ export class FileStore {
     };
   }
 
-  put({ buffer, name = "file.bin", mime = "application/octet-stream", ownerNode = "", taskId = null, contextId = null, ttlMs } = {}) {
+  // 锁外写入磁盘 Blob 与计算 SHA-256，供长交接在 SQLite BEGIN IMMEDIATE 事务外落盘，不阻塞其他事务。
+  stageBlob({ buffer, name = "file.bin", mime = "application/octet-stream", ownerNode = "", ttlMs } = {}) {
     const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || "");
     if (buf.byteLength > this.maxFileBytes) {
       const err = new Error(`文件超出大小限制 (${this.maxFileBytes} bytes)`);
@@ -141,64 +142,96 @@ export class FileStore {
     const safeMime = String(mime || "application/octet-stream").slice(0, 120);
     const dest = this._blobPath(id);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    const tmp = `${dest}.tmp.${process.pid}.${Date.now()}`;
-    fs.writeFileSync(tmp, buf, { mode: 0o600 });
-    fs.renameSync(tmp, dest);
+    const tmp = `${dest}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
     try {
-      fs.chmodSync(dest, 0o600);
-    } catch {}
+      fs.writeFileSync(tmp, buf, { mode: 0o600 });
+      fs.renameSync(tmp, dest);
+      try {
+        fs.chmodSync(dest, 0o600);
+      } catch {}
+    } catch (err) {
+      try { fs.unlinkSync(tmp); } catch {}
+      throw err;
+    }
+    return {
+      id,
+      uri: `hub://files/${id}`,
+      name: safeName,
+      mime: safeMime,
+      size: buf.byteLength,
+      sha256,
+      ownerNode: String(ownerNode || ""),
+      createdAt: now,
+      expiresAt,
+      dest,
+    };
+  }
 
+  // 锁内仅执行轻量 SQLite 元数据落库；若落库失败则清理已落盘的 staged Blob。
+  commitStagedBlob(staged, { taskId = null, contextId = null } = {}) {
+    if (!staged || !staged.id) {
+      throw new Error("无效的 staged Blob");
+    }
     try {
       if (typeof this.store.createFileRecord === "function") {
         return this.store.createFileRecord({
-          id,
-          name: safeName,
-          mime: safeMime,
-          size: buf.byteLength,
-          sha256,
-          ownerNode,
+          id: staged.id,
+          name: staged.name,
+          mime: staged.mime,
+          size: staged.size,
+          sha256: staged.sha256,
+          ownerNode: staged.ownerNode,
           taskId,
           contextId,
-          createdAt: now,
-          expiresAt,
+          createdAt: staged.createdAt,
+          expiresAt: staged.expiresAt,
         });
       }
 
       this._stmt(`
         INSERT INTO files (id, name, mime, size, sha256, owner_node, created_at, expires_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, safeName, safeMime, buf.byteLength, sha256, String(ownerNode || ""), now, expiresAt);
+      `).run(staged.id, staged.name, staged.mime, staged.size, staged.sha256, String(staged.ownerNode || ""), staged.createdAt, staged.expiresAt);
 
       if (taskId && typeof this.store.getTask === "function" && typeof this.store.linkFileToTask === "function") {
         const linkedTask = this.store.getTask(String(taskId));
         if (linkedTask) {
           this.store.linkFileToTask({
-            fileId: id,
+            fileId: staged.id,
             taskId: linkedTask.id,
             contextId: contextId || linkedTask.context_id,
-            createdAt: now,
+            createdAt: staged.createdAt,
           });
         }
       }
 
       return {
-        id,
-        uri: `hub://files/${id}`,
-        name: safeName,
-        mime: safeMime,
-        size: buf.byteLength,
-        sha256,
-        owner_node: String(ownerNode || ""),
-        created_at: now,
-        expires_at: expiresAt,
+        id: staged.id,
+        uri: `hub://files/${staged.id}`,
+        name: staged.name,
+        mime: staged.mime,
+        size: staged.size,
+        sha256: staged.sha256,
+        owner_node: String(staged.ownerNode || ""),
+        created_at: staged.createdAt,
+        expires_at: staged.expiresAt,
       };
     } catch (err) {
-      // 元数据落库失败时清理已写入磁盘的 Blob，避免产生孤儿文件。
-      try {
-        fs.unlinkSync(dest);
-      } catch {}
+      this.discardStagedBlob(staged);
       throw err;
     }
+  }
+
+  discardStagedBlob(staged) {
+    if (!staged?.dest) return;
+    try {
+      fs.unlinkSync(staged.dest);
+    } catch {}
+  }
+
+  put({ buffer, name = "file.bin", mime = "application/octet-stream", ownerNode = "", taskId = null, contextId = null, ttlMs } = {}) {
+    const staged = this.stageBlob({ buffer, name, mime, ownerNode, ttlMs });
+    return this.commitStagedBlob(staged, { taskId, contextId });
   }
 
   // 流式上传：先增量计算 SHA-256 并落盘临时文件，仅在最终重命名完成后申请一次极短 SQLite 元数据写入锁。

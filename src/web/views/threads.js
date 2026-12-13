@@ -709,7 +709,7 @@ function renderCoordTreeNode(task, { agentMap, isRound = false, labelPrefix = ""
       : null;
   const durLabel = durMs !== null ? (task.completed_at ? formatDuration(durMs) : `已运行 ${formatDuration(durMs)}`) : "";
 
-  const schemaVal = task.receipt_schema_validation;
+  const schemaVal = task.receipt_schema_validation || task.progress?.receipt_schema_validation || null;
   const schemaBadgeHtml = schemaVal?.status === "failed"
     ? ` <span class="pill pill-danger" title="${escapeHtml((schemaVal.errors || []).join("; "))}">✗ schema校验失败</span>`
     : schemaVal?.status === "passed"
@@ -1245,6 +1245,18 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
             : isEmptyReceipt
               ? `<span class="pill pill-warning recon-empty-badge" title="任务虽已结束，但未提交有效正文、附件或交付物">⚠ 空回执 · 未验证</span>`
               : `<span class="pill ${stateTone(t.state)}">${stateLabel(t.state)}</span>`;
+          const schemaVal = t.receipt_schema_validation || t.progress?.receipt_schema_validation || null;
+          const schemaBadgeHtml = schemaVal?.status === "failed"
+            ? `<span class="pill pill-danger" title="${escapeHtml((schemaVal.errors || []).join("; "))}">✗ schema校验失败</span>`
+            : schemaVal?.status === "passed"
+              ? `<span class="pill pill-success">✓ schema已校验</span>`
+              : "";
+          const prog = t.state === "working" && t.progress && typeof t.progress === "object" ? t.progress : null;
+          const progText = prog ? [prog.stage, prog.detail || prog.message].filter(Boolean).map(String).join(" · ") : "";
+          const rawPct = prog ? (prog.pct ?? prog.percent) : null;
+          const progPct = rawPct !== null && rawPct !== undefined && Number.isFinite(Number(rawPct))
+            ? Math.max(0, Math.min(100, Math.round(Number(rawPct))))
+            : null;
           const stepLabel = t.step_index !== null && t.step_index !== undefined && wf?.steps?.[t.step_index]
             ? `<span class="tag-subtle">第 ${Number(t.step_index) + 1} 步 · ${escapeHtml(wf.steps[t.step_index].name)}</span>`
             : "";
@@ -1254,6 +1266,7 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
           <div class="row-between">
             <div class="row" style="flex-wrap:wrap">
               ${pillHtml}
+              ${schemaBadgeHtml}
               ${stepLabel}
               <strong>${escapeHtml(t.title)}</strong>
               <span class="thread-task-target" title="${escapeHtml(agentNameFromMap(agentMap, t.to_agent_id))}">${uiIcon("arrow-right", 12)}${agentAvatar(agentMap.get(t.to_agent_id) || { id: t.to_agent_id }, { size: "xs" })}<span>${escapeHtml(agentNameFromMap(agentMap, t.to_agent_id))}</span></span>
@@ -1305,6 +1318,14 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
 
           ${orphanAtts.length ? `<div style="margin-top:8px">${renderAttachmentsBar(orphanAtts)}</div>` : ""}
           ${delivs.length ? `<div style="margin-top:8px">${renderDeliverablesBar(delivs)}</div>` : ""}
+          ${
+            progText
+              ? `<div class="task-progress-row" style="margin-top:8px">
+                  <span class="task-progress-chip">${escapeHtml(progText)}${progPct !== null ? ` · ${progPct}%` : ""}</span>
+                  ${progPct !== null ? `<span class="task-progress-bar"><span style="width:${progPct}%"></span></span>` : ""}
+                </div>`
+              : ""
+          }
 
           <div class="msg-timeline">
             ${(t.messages || [])

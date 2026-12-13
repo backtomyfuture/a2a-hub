@@ -56,6 +56,17 @@ function renderLiveTaskBanner(live) {
   return `<div class="agent-running is-queued truncate"><span class="status-dot is-idle"></span>排队中：${escapeHtml(live.title)}${extra}</div>`;
 }
 
+function formatTelemetryDuration(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return "-";
+  if (n < 1000) return `${Math.round(n)}ms`;
+  const sec = n / 1000;
+  if (sec < 60) return `${sec >= 10 ? Math.round(sec) : sec.toFixed(1)}s`;
+  const min = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return rem ? `${min}m${rem}s` : `${min}m`;
+}
+
 export function renderAgentCard(agent, tasks = [], options = {}) {
   const compactInDevice = Boolean(options?.compactInDevice);
   const commandError = String(agent.command_error || agent.metadata?.command_error || "").trim();
@@ -86,8 +97,31 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
   const thinkingChipHtml = agent.default_thinking
     ? `<span class="chip chip-thinking" title="默认思考等级">${escapeHtml(agent.default_thinking)}</span>`
     : "";
-  const chipRowHtml = modelChipHtml || thinkingChipHtml
-    ? `<div class="chip-row">${modelChipHtml}${thinkingChipHtml}</div>`
+
+  const tel = agent.telemetry && Number(agent.telemetry.sample_count || 0) > 0 ? agent.telemetry : null;
+  const telRate = tel ? (tel.verified_rate ?? tel.success_rate) : null;
+  const telRatePct = telRate !== null && telRate !== undefined && Number.isFinite(Number(telRate))
+    ? Math.round(Number(telRate) * 100)
+    : null;
+  const isDegraded = Boolean(tel && (tel.health_status === "degraded" || tel.degraded === true));
+  const queueDepth = Number(agent.queue_depth || 0);
+  const telChipsHtml = [
+    telRatePct !== null
+      ? `<span class="chip chip-telemetry" title="近 ${Number(tel.sample_count)} 次实证有效通过率">通过率 ${telRatePct}%</span>`
+      : "",
+    tel && tel.exec_p50_ms !== null && tel.exec_p50_ms !== undefined
+      ? `<span class="chip chip-telemetry" title="执行耗时中位数 p50">p50 ${escapeHtml(formatTelemetryDuration(tel.exec_p50_ms))}</span>`
+      : "",
+    isDegraded
+      ? `<span class="chip pill-danger" title="连续失败 ${Number(tel.consecutive_failures || 0)} 次">⚠ 性能降级</span>`
+      : "",
+    queueDepth > 0
+      ? `<span class="chip chip-queue" title="当前排队待认领任务数">队列 ${queueDepth}</span>`
+      : "",
+  ].filter(Boolean).join("");
+
+  const chipRowHtml = modelChipHtml || thinkingChipHtml || telChipsHtml
+    ? `<div class="chip-row">${modelChipHtml}${thinkingChipHtml}${telChipsHtml}</div>`
     : "";
 
   return `

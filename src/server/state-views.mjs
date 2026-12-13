@@ -5,8 +5,19 @@ import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { suggestAgentsForPlaybook } from "../core/playbooks.mjs";
 import { readonlyFieldsFor } from "../core/device-sync-fields.mjs";
 import { getAgentQueueDepthMap } from "../core/hub-health.mjs";
+import { hydrateTaskMessages } from "../core/task-present.mjs";
 import { serializeOAuthGrantSummary } from "../store/db.mjs";
 import { parseJson, serializeMessage } from "../store/serialize.mjs";
+
+function _storeStmt(store, sql) {
+  return typeof store.stmt === "function" ? store.stmt(sql) : store.db.prepare(sql);
+}
+
+function _storeStmtForIn(store, sql, argCount = 0) {
+  if (typeof store.stmtForIn === "function") return store.stmtForIn(sql, argCount);
+  if (Number(argCount) <= 16) return _storeStmt(store, sql);
+  return store.db.prepare(sql);
+}
 
 function resolveAgentModelMeta(agent) {
   const detectedThinking = String(agent?.metadata?.detected_thinking || "").trim();
@@ -158,19 +169,67 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
 
   const tasks = store.listTasks({ limit: 300, summaryOnly: true });
   const threads = taskService.listThreads({ limit: 200, includeTasks: false });
+
+  // 全库精准 24h KPI 统计（走状态/部分覆盖索引，不受 300 条展示窗口截断影响）。
+  const cutoff24h = now - 86_400_000;
+  const activeStateRows = _storeStmt(
+    store,
+    "SELECT state, COUNT(*) AS cnt FROM tasks WHERE state IN ('submitted', 'working', 'input-required', 'auth-required') GROUP BY state"
+  ).all();
+  const activeMap = new Map(activeStateRows.map((r) => [r.state, Number(r.cnt || 0)]));
+  const runningCount = (activeMap.get("working") || 0) + (activeMap.get("submitted") || 0);
+  const activeCount = runningCount + (activeMap.get("input-required") || 0) + (activeMap.get("auth-required") || 0);
+  const completed24h = Number(
+    _storeStmt(
+      store,
+      `SELECT (
+        (SELECT COUNT(*) FROM tasks WHERE state = 'completed' AND completed_at >= ?) +
+        (SELECT COUNT(*) FROM tasks WHERE state = 'completed' AND completed_at IS NULL AND updated_at >= ?)
+      ) AS cnt`
+    ).get(cutoff24h, cutoff24h)?.cnt || 0
+  );
+  const failedUnresolved24h = Number(
+    _storeStmt(
+      store,
+      "SELECT COUNT(*) AS cnt FROM tasks WHERE state IN ('failed', 'rejected') AND resolved_at IS NULL AND updated_at >= ?"
+    ).get(cutoff24h)?.cnt || 0
+  );
+  const failedUnresolvedTotal = Number(
+    _storeStmt(
+      store,
+      "SELECT COUNT(*) AS cnt FROM tasks WHERE state IN ('failed', 'rejected') AND resolved_at IS NULL"
+    ).get()?.cnt || 0
+  );
+  const taskStats = {
+    active_count: activeCount,
+    running_count: runningCount,
+    completed_24h: completed24h,
+    failed_unresolved_24h: failedUnresolved24h,
+    failed_unresolved_total: failedUnresolvedTotal,
+  };
+
   const pendingActionTasks = tasks.filter((t) => t.state === "auth-required" || t.state === "input-required");
   let pendingActions = [];
   if (pendingActionTasks.length > 0) {
     const actionIds = pendingActionTasks.map((t) => t.id);
     const ph = actionIds.map(() => "?").join(",");
     const attByTaskId = new Map();
-    const attRows = store.db.prepare(`SELECT id, attachments_json FROM tasks WHERE id IN (${ph})`).all(...actionIds);
+    const hydrateSourceByTaskId = new Map();
+    const attRows = _storeStmtForIn(
+      store,
+      `SELECT id, attachments_json, input_text, receipt_json FROM tasks WHERE id IN (${ph})`,
+      actionIds.length
+    ).all(...actionIds);
     for (const r of attRows) {
       const parsed = parseJson(r.attachments_json, []);
       attByTaskId.set(r.id, Array.isArray(parsed) ? parsed : []);
+      hydrateSourceByTaskId.set(r.id, {
+        input_text: r.input_text || "",
+        receipt: r.receipt_json ? parseJson(r.receipt_json, null) : null,
+      });
     }
     const msgsByTaskId = new Map();
-    const msgRows = store.db.prepare(`SELECT * FROM messages WHERE task_id IN (${ph}) ORDER BY id ASC`).all(...actionIds);
+    const msgRows = _storeStmtForIn(store, `SELECT * FROM messages WHERE task_id IN (${ph}) ORDER BY id ASC`, actionIds.length).all(...actionIds);
     for (const r of msgRows) {
       const m = serializeMessage(r);
       let arr = msgsByTaskId.get(m.task_id);
@@ -180,11 +239,17 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       }
       arr.push(m);
     }
-    pendingActions = pendingActionTasks.map((t) => ({
-      ...t,
-      attachments: attByTaskId.get(t.id) || [],
-      messages: msgsByTaskId.get(t.id) || [],
-    }));
+    pendingActions = pendingActionTasks.map((t) => {
+      const src = hydrateSourceByTaskId.get(t.id);
+      const hydrateTask = src
+        ? { ...t, input_text: src.input_text, receipt: src.receipt ?? t.receipt }
+        : t;
+      return {
+        ...t,
+        attachments: attByTaskId.get(t.id) || [],
+        messages: hydrateTaskMessages(hydrateTask, msgsByTaskId.get(t.id) || []),
+      };
+    });
   }
   const scheduleList = schedules
     ? schedules.listWithStatus(null, now, { devices: devicesRaw, agents: agentsRaw })
@@ -231,7 +296,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
   const confirmTaskMap = new Map();
   if (confirmTaskIds.length) {
     const ph = confirmTaskIds.map(() => "?").join(",");
-    const rows = store.db.prepare(`SELECT * FROM tasks WHERE id IN (${ph})`).all(...confirmTaskIds);
+    const rows = _storeStmtForIn(store, `SELECT * FROM tasks WHERE id IN (${ph})`, confirmTaskIds.length).all(...confirmTaskIds);
     for (const row of rows) {
       const parsedReceipt = (() => {
         try {
@@ -321,6 +386,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     agents,
     controllers,
     tasks,
+    task_stats: taskStats,
     threads,
     pending_actions: pendingActions,
     playbooks,

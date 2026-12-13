@@ -2967,10 +2967,10 @@ export class ScheduleService {
         if (this.workflowService && typeof this.workflowService.cancelPausedScheduleRuns === "function") {
           this.workflowService.cancelPausedScheduleRuns(String(scheduleId), { now });
         } else {
-          const pausedRuns = this.store.db
-            .prepare("SELECT id, step_states_json FROM workflow_runs WHERE schedule_id = ? AND status = 'paused_error'")
-            .all(String(scheduleId));
-          const updatePausedRun = this.store.db.prepare(`
+          const pausedRuns = this._stmt(
+            "SELECT id, step_states_json FROM workflow_runs WHERE schedule_id = ? AND status = 'paused_error'"
+          ).all(String(scheduleId));
+          const updatePausedRun = this._stmt(`
             UPDATE workflow_runs
             SET status = 'canceled', step_states_json = ?, completed_at = COALESCE(completed_at, ?), updated_at = ?
             WHERE id = ?
@@ -2992,20 +2992,20 @@ export class ScheduleService {
             updatePausedRun.run(nextStepStates, now, now, r.id);
           }
         }
-        this.store.db.prepare(`
+        this._stmt(`
           UPDATE tasks
           SET resolved_at = ?
           WHERE schedule_id = ? AND state IN ('failed', 'rejected', 'canceled') AND resolved_at IS NULL
         `).run(now, String(scheduleId));
       } else if (lastTask?.context_id) {
-        this.store.db.prepare(`
+        this._stmt(`
           UPDATE tasks
           SET resolved_at = ?
           WHERE schedule_id = ? AND state IN ('failed', 'rejected', 'canceled') AND resolved_at IS NULL
             AND (to_agent_id = ? OR context_id = ?)
         `).run(now, String(scheduleId), String(agentId), String(lastTask.context_id));
       } else {
-        this.store.db.prepare(`
+        this._stmt(`
           UPDATE tasks
           SET resolved_at = ?
           WHERE to_agent_id = ? AND schedule_id = ? AND state IN ('failed', 'rejected', 'canceled') AND resolved_at IS NULL
