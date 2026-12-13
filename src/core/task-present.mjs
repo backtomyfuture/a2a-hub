@@ -20,8 +20,12 @@ const RECEIPT_META_DATA_KEYS = new Set([
   "workspace",
 ]);
 
-function hasMeaningfulReceiptData(data) {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+function hasMeaningfulReceiptData(data, { hasDeclaredSchema = false } = {}) {
+  if (hasDeclaredSchema && data !== undefined && (data === null || typeof data !== "object")) {
+    return true;
+  }
+  if (Array.isArray(data)) return data.length > 0;
+  if (!data || typeof data !== "object") return false;
   for (const [k, v] of Object.entries(data)) {
     if (RECEIPT_META_DATA_KEYS.has(k)) continue;
     if (v === undefined || v === null) continue;
@@ -121,7 +125,8 @@ export function evaluateReceiptQuality(task) {
   const text = String(receipt.text || "").trim();
   const hasAttachments = Array.isArray(receipt.attachments) && receipt.attachments.length > 0;
   const hasDeliverables = collectTaskDeliverables(task).length > 0;
-  const hasData = hasMeaningfulReceiptData(receipt.data);
+  const hasDeclaredSchema = Boolean(task.params?.receipt_schema && typeof task.params.receipt_schema === "object");
+  const hasData = hasMeaningfulReceiptData(receipt.data, { hasDeclaredSchema });
   const hasTransfer = Boolean(normalizeReceiptTransfer(receipt.transfer, { strict: false }));
   if (!summary && !text && !hasAttachments && !hasDeliverables && !hasData && !hasTransfer) return "empty";
   if (summary && !text && !hasAttachments && !hasDeliverables && !hasData && !hasTransfer) return "summary_only";

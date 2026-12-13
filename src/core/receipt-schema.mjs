@@ -200,10 +200,32 @@ export function validateReceiptDataAgainstSchema(schema, data) {
   };
 }
 
-function tryParseJsonCandidate(raw) {
+const SCALAR_SCHEMA_TYPES = new Set(["string", "number", "integer", "boolean", "null"]);
+
+function schemaAllowsScalarRoot(schema) {
+  if (!schema || typeof schema !== "object") return false;
+  if (schema.type !== undefined) {
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+    if (types.some((t) => SCALAR_SCHEMA_TYPES.has(t))) return true;
+  }
+  if (Object.prototype.hasOwnProperty.call(schema, "const")) {
+    if (schema.const === null || typeof schema.const !== "object") return true;
+  }
+  if (Array.isArray(schema.enum)) {
+    if (schema.enum.some((v) => v === null || typeof v !== "object")) return true;
+  }
+  for (const branchKey of ["oneOf", "anyOf"]) {
+    if (Array.isArray(schema[branchKey]) && schema[branchKey].some((sub) => schemaAllowsScalarRoot(sub))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function tryParseJsonCandidate(raw, { allowScalar = false } = {}) {
   const trimmed = String(raw || "").trim();
   if (!trimmed) return { ok: false };
-  if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) return { ok: false };
+  if (!allowScalar && !(trimmed.startsWith("{") || trimmed.startsWith("["))) return { ok: false };
   try {
     return { ok: true, value: JSON.parse(trimmed) };
   } catch {
@@ -409,12 +431,20 @@ function unwrapStructuredCandidate(val, schema) {
     const schemaExpectsData = Boolean(
       schema?.properties && Object.prototype.hasOwnProperty.call(schema.properties, "data")
     );
+    const schemaExpectsTransfer = Boolean(
+      schema?.properties && Object.prototype.hasOwnProperty.call(schema.properties, "transfer")
+    );
+    const parsedTransfer = normalizeReceiptTransfer(val.transfer, { strict: false });
     const directValid = schema ? validateReceiptDataAgainstSchema(schema, val).valid : false;
     const innerValid = schema ? validateReceiptDataAgainstSchema(schema, val.data).valid : true;
-    if (!directValid && (innerValid || !schemaExpectsData)) {
+    const isPureDataEnvelope = Object.keys(val).every((k) => k === "data" || k === "transfer");
+    if (
+      (!directValid && (innerValid || !schemaExpectsData)) ||
+      (directValid && !schemaExpectsData && !schemaExpectsTransfer && parsedTransfer && innerValid && isPureDataEnvelope)
+    ) {
       return {
         data: val.data,
-        transfer: normalizeReceiptTransfer(val.transfer, { strict: false }),
+        transfer: parsedTransfer,
       };
     }
   }
@@ -426,9 +456,8 @@ function unwrapStructuredCandidate(val, schema) {
     if (parsedTransfer && !schemaExpectsTransfer) {
       const rest = { ...val };
       delete rest.transfer;
-      const directValid = schema ? validateReceiptDataAgainstSchema(schema, val).valid : false;
       const restValid = schema ? validateReceiptDataAgainstSchema(schema, rest).valid : true;
-      if (!directValid && restValid) {
+      if (restValid) {
         return { data: rest, transfer: parsedTransfer };
       }
     }
@@ -441,8 +470,9 @@ export function extractStructuredReceiptFromText(text, schema = null) {
   const raw = String(text || "").trim();
   if (!raw) return { found: false, data: undefined, transfer: null };
 
+  const allowScalar = schemaAllowsScalarRoot(schema);
   const candidates = [];
-  const direct = tryParseJsonCandidate(raw);
+  const direct = tryParseJsonCandidate(raw, { allowScalar });
   if (direct.ok) candidates.push(direct.value);
 
   const fenceRe = /```(?:json)?\s*\r?\n([\s\S]*?)```/gi;
@@ -452,7 +482,7 @@ export function extractStructuredReceiptFromText(text, schema = null) {
     fencedMatches.push(m[1]);
   }
   for (let i = fencedMatches.length - 1; i >= 0; i--) {
-    const parsed = tryParseJsonCandidate(fencedMatches[i]);
+    const parsed = tryParseJsonCandidate(fencedMatches[i], { allowScalar });
     if (parsed.ok) candidates.push(parsed.value);
   }
 

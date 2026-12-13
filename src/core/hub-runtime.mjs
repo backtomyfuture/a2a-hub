@@ -333,7 +333,7 @@ export function createInProcessDeviceClient({
           text: payload.text || payload.output || "",
           artifacts: payload.artifacts || [],
           deliverables: payload.deliverables || [],
-          data: payload.data || {},
+          data: payload.data !== undefined ? payload.data : {},
           meta: payload.meta ?? null,
           transfer: payload.transfer ?? null,
           usage: payload.usage || null,

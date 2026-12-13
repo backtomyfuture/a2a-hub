@@ -147,13 +147,13 @@ test("Phase 2 Core (TaskService / Playbooks / WorkflowService / ScheduleService)
     assert.equal(psRes.tasks.length, 2);
     assert.ok(psRes.tasks.every((t) => t.thinking_level === "max"));
 
-    // 完成后测试汇总步继承 thinking_level（P1-2 回归），以及 relayFromTask（直接接力和 summarize_by）
+    // 完成后测试汇总步不再被 Step 0 的 thinking_level 串染（遵循 ag-sum 默认 low），以及 relayFromTask（直接接力和 summarize_by）
     for (const pt of psRes.tasks) {
       taskService.claimTaskById(pt.id, { claimant: pt.to_agent_id });
       taskService.complete(pt.id, { actorId: pt.to_agent_id, summary: "ok", text: "ok" });
     }
     const sumTask = store.listTasks({ run_id: psRes.workflow_run.id, step_index: 1 })[0];
-    assert.equal(sumTask.thinking_level, "max");
+    assert.equal(sumTask.thinking_level, "low");
     taskService.claimTaskById(sumTask.id, { claimant: "ag-sum" });
     taskService.complete(sumTask.id, { actorId: "ag-sum", summary: "sum ok", text: "sum ok" });
 
@@ -169,10 +169,10 @@ test("Phase 2 Core (TaskService / Playbooks / WorkflowService / ScheduleService)
       to: ["ag-think", "ag-plain"],
       summarizeBy: "ag-sum",
       instruction: "multi follow up",
-      thinkingLevel: "low",
+      thinkingLevel: "high",
       actor: { kind: "owner", id: "owner" },
     });
-    assert.ok(relayFanout.tasks.every((t) => t.thinking_level === "low"));
+    assert.ok(relayFanout.tasks.every((t) => t.thinking_level === "high"));
     for (const rt of relayFanout.tasks) {
       taskService.claimTaskById(rt.id, { claimant: rt.to_agent_id });
       taskService.complete(rt.id, { actorId: rt.to_agent_id, summary: "ok", text: "ok" });

@@ -97,8 +97,17 @@ function validateToolArguments(toolName, entry, rawArgs) {
   if (toolName === "a2a_inspect" && typeof checkArgs.view === "string" && !props.view?.enum?.includes(checkArgs.view)) {
     delete checkArgs.view;
   }
-  if (toolName === "a2a_submit_receipt" && typeof checkArgs.flow_action === "string" && !props.flow_action?.enum?.includes(checkArgs.flow_action)) {
-    delete checkArgs.flow_action;
+  if (toolName === "a2a_submit_receipt") {
+    if (typeof checkArgs.flow_action === "string" && !props.flow_action?.enum?.includes(checkArgs.flow_action)) {
+      delete checkArgs.flow_action;
+    }
+    // 标量根 receipt_schema 允许传入 boolean/number/string/null 作为 data，交由 handler 与 TaskService 按契约校验。
+    if (
+      Object.prototype.hasOwnProperty.call(checkArgs, "data") &&
+      (checkArgs.data === null || typeof checkArgs.data !== "object")
+    ) {
+      delete checkArgs.data;
+    }
   }
   if (toolName === "a2a_create_schedule") {
     if (checkArgs.timeout_sec !== undefined && typeof checkArgs.timeout_sec !== "number") {
