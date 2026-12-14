@@ -27,8 +27,36 @@ const SCALAR_VALUE_OPS = new Set(["eq", "ne", "contains", "not_contains"]);
 const VALID_GATE_MODES = new Set(["any", "all"]);
 const VALID_GATE_ON_FALSE = new Set(["stop", "pause"]);
 const GATE_RULE_ALLOWED_KEYS = new Set(["source", "field", "op", "value", "mode", "on_false"]);
+const NOTIFY_RULE_ALLOWED_KEYS = new Set(["source", "field", "op", "value", "mode", "message_field", "title"]);
 const FORBIDDEN_GATE_PATH_SEGMENTS = new Set(["__proto__", "prototype", "constructor"]);
 const MAX_GATE_PATH_DEPTH = 8;
+const MAX_NOTIFY_TITLE_LEN = 120;
+const MAX_NOTIFY_MESSAGE_LEN = 400;
+
+function validateSafeFieldPath(rawField, { ruleName = "gate_rule", fieldName = "field", errorCode = "invalid_gate_rule" } = {}) {
+  if (rawField === undefined || rawField === null) return "";
+  if (typeof rawField !== "string") {
+    throw makeHttpError(`${ruleName}.${fieldName} 必须是字符串路径`, 400, errorCode);
+  }
+  const field = rawField.trim();
+  if (!field) return "";
+  const segs = field.split(".");
+  if (segs.length > MAX_GATE_PATH_DEPTH) {
+    throw makeHttpError(`${ruleName}.${fieldName} 路径层级不能超过 ${MAX_GATE_PATH_DEPTH} 层`, 400, errorCode);
+  }
+  for (const seg of segs) {
+    if (!seg) {
+      throw makeHttpError(`${ruleName}.${fieldName} 包含空路径段: "${field}"`, 400, errorCode);
+    }
+    if (FORBIDDEN_GATE_PATH_SEGMENTS.has(seg) || FORBIDDEN_GATE_PATH_SEGMENTS.has(seg.toLowerCase())) {
+      throw makeHttpError(`${ruleName}.${fieldName} 禁止访问原型链属性: "${seg}"`, 400, errorCode);
+    }
+    if (!/^[A-Za-z0-9_-]+$/.test(seg)) {
+      throw makeHttpError(`${ruleName}.${fieldName} 路径段包含非法字符: "${seg}"`, 400, errorCode);
+    }
+  }
+  return field;
+}
 
 function isGateScalarValue(v) {
   if (v === null) return true;
@@ -52,30 +80,11 @@ export function normalizeGateRule(raw) {
     throw makeHttpError(`无效的 gate_rule.source "${raw.source}"（仅支持 data / text）`, 400, "invalid_gate_rule");
   }
 
-  let field = "";
-  if (raw.field !== undefined && raw.field !== null) {
-    if (typeof raw.field !== "string") {
-      throw makeHttpError("gate_rule.field 必须是字符串路径", 400, "invalid_gate_rule");
-    }
-    field = raw.field.trim();
-    if (field !== "") {
-      const segs = field.split(".");
-      if (segs.length > MAX_GATE_PATH_DEPTH) {
-        throw makeHttpError(`gate_rule.field 路径层级不能超过 ${MAX_GATE_PATH_DEPTH} 层`, 400, "invalid_gate_rule");
-      }
-      for (const seg of segs) {
-        if (!seg) {
-          throw makeHttpError(`gate_rule.field 包含空路径段: "${field}"`, 400, "invalid_gate_rule");
-        }
-        if (FORBIDDEN_GATE_PATH_SEGMENTS.has(seg) || FORBIDDEN_GATE_PATH_SEGMENTS.has(seg.toLowerCase())) {
-          throw makeHttpError(`gate_rule.field 禁止访问原型链属性: "${seg}"`, 400, "invalid_gate_rule");
-        }
-        if (!/^[A-Za-z0-9_-]+$/.test(seg)) {
-          throw makeHttpError(`gate_rule.field 路径段包含非法字符: "${seg}"`, 400, "invalid_gate_rule");
-        }
-      }
-    }
-  }
+  const field = validateSafeFieldPath(raw.field, {
+    ruleName: "gate_rule",
+    fieldName: "field",
+    errorCode: "invalid_gate_rule",
+  });
 
   const op = typeof raw.op === "string" ? raw.op.trim().toLowerCase() : "";
   if (!VALID_GATE_OPS.has(op)) {
@@ -124,7 +133,7 @@ export function normalizeGateRule(raw) {
   };
 }
 
-function resolveGateFieldValue(rootVal, field) {
+export function resolveGateFieldValue(rootVal, field) {
   if (!field) return rootVal;
   const segs = field.split(".");
   let cur = rootVal;
@@ -236,6 +245,98 @@ export function evaluateGateRule(rawRule, tasks = []) {
     matched_count: matchedCount,
     total_count: evaluations.length,
     reason,
+  };
+}
+
+// 声明式终态通知规则校验与规范化（复用 gate_rule 谓词，禁止 on_false）。
+export function normalizeNotifyRule(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw makeHttpError("notify_rule 必须是对象", 400, "invalid_notify_rule");
+  }
+  for (const k of Object.keys(raw)) {
+    if (!NOTIFY_RULE_ALLOWED_KEYS.has(k)) {
+      throw makeHttpError(`notify_rule 包含不支持的字段: ${k}`, 400, "invalid_notify_rule");
+    }
+  }
+  const messageField = validateSafeFieldPath(raw.message_field, {
+    ruleName: "notify_rule",
+    fieldName: "message_field",
+    errorCode: "invalid_notify_rule",
+  });
+  let title = "";
+  if (raw.title !== undefined && raw.title !== null) {
+    if (typeof raw.title !== "string") {
+      throw makeHttpError("notify_rule.title 必须是字符串", 400, "invalid_notify_rule");
+    }
+    title = raw.title.trim().slice(0, MAX_NOTIFY_TITLE_LEN);
+  }
+  const predInput = {
+    ...(raw.source !== undefined ? { source: raw.source } : {}),
+    ...(raw.field !== undefined ? { field: raw.field } : {}),
+    ...(raw.op !== undefined ? { op: raw.op } : {}),
+    ...(raw.value !== undefined ? { value: raw.value } : {}),
+    ...(raw.mode !== undefined ? { mode: raw.mode } : {}),
+  };
+  let pred;
+  try {
+    pred = normalizeGateRule(predInput);
+  } catch (err) {
+    const msg = String(err?.message || "notify_rule 配置无效").replace(/\bgate_rule\b/g, "notify_rule");
+    throw makeHttpError(msg, err?.statusCode || 400, "invalid_notify_rule");
+  }
+  return {
+    source: pred.source,
+    field: pred.field,
+    op: pred.op,
+    ...(Object.prototype.hasOwnProperty.call(pred, "value") ? { value: pred.value } : {}),
+    mode: pred.mode,
+    ...(messageField ? { message_field: messageField } : {}),
+    ...(title ? { title } : {}),
+  };
+}
+
+export function evaluateNotifyRule(rawRule, tasks = []) {
+  const rule = normalizeNotifyRule(rawRule);
+  const taskList = Array.isArray(tasks) ? tasks.filter(Boolean) : [];
+  const predRule = {
+    source: rule.source,
+    field: rule.field,
+    op: rule.op,
+    ...(Object.prototype.hasOwnProperty.call(rule, "value") ? { value: rule.value } : {}),
+    mode: rule.mode,
+  };
+  const gateEval = evaluateGateRule(predRule, taskList);
+
+  let message = "";
+  if (gateEval.passed && rule.message_field) {
+    const matchedTasks = taskList.filter((t) => {
+      const rootVal = rule.source === "text" ? (t?.receipt?.text ?? "") : (t?.receipt?.data ?? undefined);
+      return evalGatePredicate(resolveGateFieldValue(rootVal, rule.field), rule.op, rule.value);
+    });
+    const ordered = [...matchedTasks, ...taskList.filter((t) => !matchedTasks.includes(t))];
+    for (const t of ordered) {
+      const val = resolveGateFieldValue(t?.receipt?.data, rule.message_field);
+      if (typeof val === "string") {
+        const s = val.trim();
+        if (s) {
+          message = s.slice(0, MAX_NOTIFY_MESSAGE_LEN);
+          break;
+        }
+      } else if ((typeof val === "number" && Number.isFinite(val)) || typeof val === "boolean") {
+        message = String(val).trim().slice(0, MAX_NOTIFY_MESSAGE_LEN);
+        break;
+      }
+    }
+  }
+
+  return {
+    passed: gateEval.passed,
+    mode: gateEval.mode,
+    matched_count: gateEval.matched_count,
+    total: gateEval.total_count,
+    reason: gateEval.reason,
+    ...(message ? { message } : {}),
+    ...(rule.title ? { title: rule.title } : {}),
   };
 }
 

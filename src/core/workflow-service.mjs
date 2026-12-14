@@ -6,7 +6,7 @@
 // 4. 事后临时交棒（任意已完成任务一键交给下一位或多位继续）
 // 所有底层执行依然是 100% 标准 A2A 八态任务，流转本身 0 Token 消耗。
 
-import { randomId } from "../store/db.mjs";
+import { randomId, serializeSchedule } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { actorCanReadTask, actorCanSeeTask, isSelfIdentifiedSender } from "./access.mjs";
 import { controlKeysIn } from "./config.mjs";
@@ -38,7 +38,7 @@ import {
   normalizeFlowAction,
   resolveEffectiveFlowAction,
 } from "./task-present.mjs";
-import { evaluateGateRule, normalizePlaybookSteps } from "./playbooks.mjs";
+import { evaluateGateRule, evaluateNotifyRule, normalizePlaybookSteps } from "./playbooks.mjs";
 import {
   formatReceiptTransferLines,
   normalizeReceiptSchema,
@@ -1694,9 +1694,11 @@ export class WorkflowService {
     }
 
     const summaryParts = [];
+    const sinkTasks = [];
     for (const idx of sinkIndices) {
       const st = stepStates[idx];
       const tasks = (st?.task_ids || []).map((id) => this.store.getTask(id)).filter(Boolean);
+      sinkTasks.push(...tasks);
       let out = this._formatTasksOutput(tasks, { maxPerTask: 16000 }) || st?.summary || "";
       if (Array.isArray(st?.skipped_failed) && st.skipped_failed.length) {
         const skippedList = st.skipped_failed
@@ -1709,6 +1711,31 @@ export class WorkflowService {
       }
     }
     const finalSummary = summaryParts.join("\n\n");
+
+    let notifyExtra = {};
+    if (!earlyStopped && run.schedule_id && typeof this.store?.getSchedule === "function") {
+      let sch = this.store.getSchedule("__hub__", run.schedule_id);
+      if (!sch && typeof this.store?.stmt === "function") {
+        const row = this.store
+          .stmt("SELECT * FROM schedules WHERE id = ? AND driver = 'hub' ORDER BY updated_at DESC LIMIT 1")
+          .get(String(run.schedule_id));
+        sch = row ? serializeSchedule(row) : null;
+      }
+      const notifyRule = sch?.task_template?.notify_rule;
+      if (notifyRule) {
+        try {
+          const notifyEval = evaluateNotifyRule(notifyRule, sinkTasks);
+          if (notifyEval?.passed === true) {
+            notifyExtra = {
+              notify_matched: true,
+              notify_message: notifyEval.message || finalSummary.slice(0, 240),
+              ...(notifyEval.title ? { notify_title: notifyEval.title } : {}),
+              notify_rule_result: notifyEval,
+            };
+          }
+        } catch {}
+      }
+    }
 
     const finished = this.store.updateWorkflowRun(run.id, {
       status: "completed",
@@ -1728,6 +1755,7 @@ export class WorkflowService {
       title: finished.title,
       summary: finalSummary.slice(0, 240),
       ...(earlyStopped ? { early_stopped: true } : {}),
+      ...notifyExtra,
     });
     return { run: finished, tasks: [] };
   }

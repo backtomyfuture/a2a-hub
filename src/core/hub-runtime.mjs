@@ -765,7 +765,7 @@ export async function startHubRuntime({
     hubUrlResolver: resolvePublicUrl,
     logger,
   });
-  const schedules = new ScheduleService(store, taskService, { workflowService, envResolver: resolveEnv, logger });
+  const schedules = new ScheduleService(store, taskService, { workflowService, envResolver: resolveEnv, serverSecret, logger });
   const healthMonitor = new HubHealthMonitor({ store, broker, envResolver: resolveEnv });
 
   store.setChangeHook((event) => {
@@ -936,6 +936,7 @@ export async function startHubRuntime({
     try {
       store.pruneIdempotency();
       store.pruneUnusedOAuthClients();
+      schedules.pruneExpiredHookDedup?.();
       store.checkpointWal("TRUNCATE");
     } catch {}
     try {

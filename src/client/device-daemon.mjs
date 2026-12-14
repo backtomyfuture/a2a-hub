@@ -83,6 +83,8 @@ const DEFAULT_RISK_PATTERNS = [
   /\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=)\b/i,
 ];
 
+const VALID_WORKER_OUTPUT_MODES = new Set(["auto", "text", "json", "jsonl"]);
+
 const DEFAULT_MODEL_PROBE_INTERVAL_MS = 6 * 3600 * 1000;
 const DEFAULT_CONFIG_WATCH_INTERVAL_MS = 5000;
 const PROBE_DEGRADE_FAILURE_THRESHOLD = 3;
@@ -1240,7 +1242,10 @@ export class DeviceDaemon {
     const isT3 = isT3Worker(worker);
     const cliSpec = findCliSpec(worker.platform || worker.key);
     const specKey = String(cliSpec?.key || worker.platform || worker.key || "").trim().toLowerCase();
-    const outputMode = cliSpec?.outputMode || "auto";
+    const rawWorkerOutputMode = String(worker.output_mode || "").trim().toLowerCase();
+    const outputMode = VALID_WORKER_OUTPUT_MODES.has(rawWorkerOutputMode)
+      ? rawWorkerOutputMode
+      : (cliSpec?.outputMode || "auto");
     const executionHint = String(
       worker.prompt_hint || cliSpec?.promptHint || ""
     ).trim();

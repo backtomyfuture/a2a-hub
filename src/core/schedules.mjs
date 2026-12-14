@@ -14,7 +14,28 @@ import {
   normalizeCoordinatorConfig,
 } from "./coordinator-service.mjs";
 import { makeHttpError } from "./errors.mjs";
-import { normalizeGateRule, normalizePlaybookSteps } from "./playbooks.mjs";
+import { normalizeGateRule, normalizeNotifyRule, normalizePlaybookSteps } from "./playbooks.mjs";
+import { normalizeReceiptSchema } from "./receipt-schema.mjs";
+import {
+  deriveHookToken,
+  formatHookPayloadForPrompt,
+  generateHookTokenSalt,
+  HOOK_DEDUP_PREFIX,
+  hookDedupMetaKey,
+  hookDedupPrefixForSchedule,
+  isEventTriggerSchedule,
+  MAX_PENDING_HOOKS_PER_SCHEDULE,
+  normalizeEventTriggerConfig,
+  normalizeHookKey,
+  normalizeHookPayload,
+  PENDING_HOOK_PREFIX,
+  pendingHookMetaKey,
+  pendingHookPrefixForSchedule,
+  stripInternalTriggerFields,
+  verifyHookToken,
+} from "./event-hooks.mjs";
+
+export { isEventTriggerSchedule };
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 import { validateWorkspaceName } from "./workspace.mjs";
 import {
@@ -84,7 +105,17 @@ function canonicalCheckTarget(chk, params = {}) {
   );
 }
 
-const HUB_STEP_ALLOWED_KEYS = new Set(["name", "agents", "instruction", "gate", "gate_rule", "model", "thinking_level", "workspace"]);
+const HUB_STEP_ALLOWED_KEYS = new Set([
+  "name",
+  "agents",
+  "instruction",
+  "gate",
+  "gate_rule",
+  "model",
+  "thinking_level",
+  "workspace",
+  "receipt_schema",
+]);
 export const DEPRECATED_HUB_TEMPLATE_KEYS = new Set([
   "mode",
   "playbook_id",
@@ -96,6 +127,9 @@ export const DEPRECATED_HUB_TEMPLATE_KEYS = new Set([
 ]);
 const TOP_TEMPLATE_KEYS = new Set([
   "check",
+  "trigger",
+  "notify_rule",
+  "summarize_receipt_schema",
   "steps",
   "to",
   "summarize_by",
@@ -168,13 +202,14 @@ export function computeEdgeNextCronRunMs(parsedCron, now, timezone, { maxLeadMs 
 }
 
 export class ScheduleService {
-  constructor(store, taskService, { workflowService = null, envResolver = null, fetchFn = null, lookupFn = null, logger = console } = {}) {
+  constructor(store, taskService, { workflowService = null, envResolver = null, fetchFn = null, lookupFn = null, serverSecret = "", logger = console } = {}) {
     this.store = store;
     this.taskService = taskService;
     this.workflowService = workflowService;
     this.envResolver = envResolver;
     this.fetchFn = fetchFn;
     this.lookupFn = lookupFn;
+    this.serverSecret = String(serverSecret || "");
     this.logger = logger;
     this._inFlightChecks = new Set();
     this._abortControllers = new Set();
@@ -270,7 +305,9 @@ export class ScheduleService {
     if (!sch || typeof sch !== "object") return sch;
     const masked = {
       ...sch,
-      task_template: sch.task_template ? maskSecretParamsInTemplate(sch.task_template) : sch.task_template,
+      task_template: sch.task_template
+        ? stripInternalTriggerFields(maskSecretParamsInTemplate(sch.task_template))
+        : sch.task_template,
     };
     if (sch.driver === "hub") {
       const effective_steps = this._buildEffectiveStepsView(sch, agentsMap);
@@ -294,7 +331,7 @@ export class ScheduleService {
 
   // 单一展开函数：把中台定时模板展开为 WorkflowService.startRun 的标准 steps（1~6 个执行步 + 可选 1 个收尾步）。
   // 严禁将前置检查的 {secret:params.<key>} 密钥或内部去重集合 _seen_ids 透传进下游任务参数。
-  _resolveHubWorkflowSteps(sch) {
+  _resolveHubWorkflowSteps(sch, { extraParams = null } = {}) {
     const tpl = sch?.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
     const rawParams = tpl.params && typeof tpl.params === "object" && !Array.isArray(tpl.params) ? tpl.params : {};
     const secretKeys = tpl.check ? extractSecretParamKeys(tpl.check) : new Set();
@@ -303,6 +340,8 @@ export class ScheduleService {
       if (pk === "_seen_ids" || secretKeys.has(pk)) continue;
       safeParams[pk] = pv;
     }
+    const { receipt_schema: _omitLegacySumSchema, ...safeParamsForSum } = safeParams;
+    const runtimeParams = extraParams && typeof extraParams === "object" && !Array.isArray(extraParams) ? extraParams : null;
     const rawSteps = Array.isArray(tpl.steps) ? tpl.steps : [];
 
     const execSteps = rawSteps
@@ -314,6 +353,11 @@ export class ScheduleService {
           rawSteps.length === 1
             ? (agentsList.length > 1 ? "多方并行执行" : "执行任务")
             : `第 ${idx + 1} 步`;
+        const mergedParams = {
+          ...safeParams,
+          ...(runtimeParams || {}),
+          ...(st?.receipt_schema ? { receipt_schema: st.receipt_schema } : {}),
+        };
         return {
           key: `step-${idx + 1}`,
           name: String(st?.name || "").trim() || defaultName,
@@ -327,7 +371,7 @@ export class ScheduleService {
           model: String(st?.model || "").trim(),
           thinking_level: normalizeThinkingLevel(st?.thinking_level ?? "", { strict: false }),
           ...(st?.workspace ? { workspace: String(st.workspace).trim() } : {}),
-          ...(Object.keys(safeParams).length ? { params: safeParams } : {}),
+          ...(Object.keys(mergedParams).length ? { params: mergedParams } : {}),
         };
       })
       .filter(Boolean);
@@ -336,6 +380,11 @@ export class ScheduleService {
     const summarizePrompt = String(tpl.summarize_prompt || "").trim();
     const summarizeModel = String(tpl.summarize_model || "").trim();
     const summarizeThinking = normalizeThinkingLevel(tpl.summarize_thinking_level ?? "", { strict: false });
+    const sumMergedParams = {
+      ...safeParamsForSum,
+      ...(runtimeParams || {}),
+      ...(tpl.summarize_receipt_schema ? { receipt_schema: tpl.summarize_receipt_schema } : {}),
+    };
     const summarizeStep = summarizeBy
       ? {
           key: "summarize",
@@ -348,6 +397,7 @@ export class ScheduleService {
           gate: false,
           model: summarizeModel,
           thinking_level: summarizeThinking,
+          ...(Object.keys(sumMergedParams).length ? { params: sumMergedParams } : {}),
         }
       : null;
 
@@ -637,6 +687,7 @@ export class ScheduleService {
   // 外部任务预期完成时刻 = 下次排期起点 + 上次实测耗时（last_duration_ms），
   // 防止 08:00 开跑、耗时 20 分钟的重任务在次日 08:15 运行途中被误报「超时未报」。
   _resolveExpectedNextAt(sch) {
+    if (isEventTriggerSchedule(sch)) return null;
     let baseAt = null;
     if (sch.next_run_at) {
       baseAt = Number(sch.next_run_at);
@@ -745,8 +796,22 @@ export class ScheduleService {
       arr.push(wf);
     }
 
+    const pendingHooksCountByScheduleId = new Map();
+    if (typeof this.store?.listMetaByPrefix === "function") {
+      for (const row of this.store.listMetaByPrefix(PENDING_HOOK_PREFIX)) {
+        const rawKey = String(row?.key || "");
+        if (!rawKey.startsWith(PENDING_HOOK_PREFIX)) continue;
+        const rest = rawKey.slice(PENDING_HOOK_PREFIX.length);
+        const sep = rest.lastIndexOf(":");
+        if (sep <= 0) continue;
+        const sid = rest.slice(0, sep);
+        pendingHooksCountByScheduleId.set(sid, (pendingHooksCountByScheduleId.get(sid) || 0) + 1);
+      }
+    }
+
     return matched.map(({ sch, meta }) => {
       const isHub = sch.driver === "hub";
+      const isEvent = isEventTriggerSchedule(sch);
       const ag = agents.get(sch.agent_id);
       let controller = null;
       if (!ag && sch.agent_id !== HUB_SCHEDULE_OWNER && typeof this.store.getController === "function") {
@@ -806,17 +871,23 @@ export class ScheduleService {
           id: null,
           context_id: null,
           state: st,
-          source: isHub ? "hub_cron" : "edge_cron",
+          source: isEvent ? "hub_event" : isHub ? "hub_cron" : "edge_cron",
           title:
             st === "skipped_overlap"
               ? "上轮未结束，跳过重入"
               : st === "skipped_paused"
                 ? "目标已暂停，跳过本轮"
-                : isFailTick
-                  ? "定时派发失败"
-                  : st === "completed"
-                    ? sch.name
-                    : "静默打卡（无新动作）",
+                : st === "debounced_canceled"
+                  ? "防抖窗口内已取消"
+                  : st === "deduped"
+                    ? "去重/防抖跳过"
+                    : st === "dropped_overlap"
+                      ? "重叠等待超时丢弃"
+                      : isFailTick
+                        ? "定时派发失败"
+                        : st === "completed"
+                          ? sch.name
+                          : "静默打卡（无新动作）",
           summary: isFailTick ? "" : noteText,
           error_message: isFailTick ? noteText : "",
           created_at: Number(tk.at || 0),
@@ -833,7 +904,14 @@ export class ScheduleService {
       const mergedTimeline = mergedChronological.slice(-10);
       const substantiveNewestFirst = [...mergedChronological]
         .reverse()
-        .filter((x) => x.state !== "noop" && x.state !== "skipped_overlap" && x.state !== "skipped_paused");
+        .filter(
+          (x) =>
+            x.state !== "noop" &&
+            x.state !== "skipped_overlap" &&
+            x.state !== "skipped_paused" &&
+            x.state !== "debounced_canceled" &&
+            x.state !== "deduped"
+        );
 
       const lastRun = substantiveNewestFirst[0] || null;
       const latestTaskRun = taskRunsNewestFirst[0] || null;
@@ -903,7 +981,9 @@ export class ScheduleService {
           : ag ? Boolean(ag.enabled) : true;
 
       const { recent_ticks: _omitTicks, ...restSch } = sch;
-      const maskedTemplate = restSch.task_template ? maskSecretParamsInTemplate(restSch.task_template) : restSch.task_template;
+      const maskedTemplate = restSch.task_template
+        ? stripInternalTriggerFields(maskSecretParamsInTemplate(restSch.task_template))
+        : restSch.task_template;
       const resolveActorName = (actorId) => {
         const id = String(actorId || "owner").trim() || "owner";
         if (actorNameCache.has(id)) return actorNameCache.get(id);
@@ -955,6 +1035,8 @@ export class ScheduleService {
         success_rate: successRate,
         missed,
         health,
+        trigger_type: isEvent ? "event" : (isHub ? "cron" : "edge"),
+        pending_hooks_count: isEvent ? (pendingHooksCountByScheduleId.get(sch.id) || 0) : 0,
       };
     });
   }
@@ -1047,10 +1129,22 @@ export class ScheduleService {
       }
     }
     // 仅受控放行模板顶层标量 timeout_sec 与合法 receipt_schema，其余位置受 EXEC_CONTROL_KEYS 严格拦截。
-    const { timeout_sec: topTimeoutSec, receipt_schema: _ignoredTopSchema, ...rest } = obj;
+    const {
+      timeout_sec: topTimeoutSec,
+      receipt_schema: _ignoredTopSchema,
+      summarize_receipt_schema: _ignoredSumSchema,
+      ...rest
+    } = obj;
     if (rest.params && typeof rest.params === "object" && !Array.isArray(rest.params)) {
       const { receipt_schema: _ignoredInnerSchema, ...cleanRestParams } = rest.params;
       rest.params = cleanRestParams;
+    }
+    if (Array.isArray(rest.steps)) {
+      rest.steps = rest.steps.map((st) => {
+        if (!st || typeof st !== "object" || Array.isArray(st)) return st;
+        const { receipt_schema: _ignoredStepSchema, ...cleanStep } = st;
+        return cleanStep;
+      });
     }
     if (topTimeoutSec !== undefined && topTimeoutSec !== null && topTimeoutSec !== "") {
       const n = typeof topTimeoutSec === "object" ? NaN : Number(topTimeoutSec);
@@ -1084,6 +1178,19 @@ export class ScheduleService {
     }
     const isOwner = this._isOwner(actor);
     const isLeader = this._isLeader(actor);
+    const touchesEventTrigger =
+      isEventTriggerSchedule(existing) ||
+      (body.trigger !== undefined && body.trigger !== null) ||
+      Boolean(
+        body.task_template &&
+        typeof body.task_template === "object" &&
+        !Array.isArray(body.task_template) &&
+        body.task_template.trigger !== undefined &&
+        body.task_template.trigger !== null
+      );
+    if (touchesEventTrigger && !isOwner) {
+      throw makeHttpError("事件触发型自动化仅限机主创建、修改或删除", 403, "owner_required");
+    }
     const targetDriver =
       agentId === HUB_SCHEDULE_OWNER
         ? "hub"
@@ -1122,7 +1229,7 @@ export class ScheduleService {
     }
   }
 
-  _normalizeAndValidateHubTemplate(tpl, agentId) {
+  _normalizeAndValidateHubTemplate(tpl, agentId, { existingTemplate = null } = {}) {
     if (!tpl || typeof tpl !== "object" || Array.isArray(tpl)) {
       throw makeHttpError("中台定时任务模板 (task_template) 必须是对象", 400, "invalid_template");
     }
@@ -1185,7 +1292,8 @@ export class ScheduleService {
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
           throw makeHttpError(`第 ${idx + 1} 步配置无效`, 400, "invalid_step");
         }
-        const nestedForbidden = controlKeysIn(raw);
+        const { receipt_schema: rawStepSchema, ...stepForControl } = raw;
+        const nestedForbidden = controlKeysIn(stepForControl);
         if (nestedForbidden.length) {
           throw makeHttpError(`第 ${idx + 1} 步严禁包含执行控制字段: ${nestedForbidden.join(", ")}`, 400, "exec_control_key_forbidden");
         }
@@ -1222,6 +1330,9 @@ export class ScheduleService {
         const stepGateRule = raw.gate_rule !== undefined && raw.gate_rule !== null
           ? normalizeGateRule(raw.gate_rule)
           : null;
+        const stepReceiptSchema = rawStepSchema !== undefined && rawStepSchema !== null
+          ? normalizeReceiptSchema(rawStepSchema)
+          : null;
         return {
           name: stepName,
           agents: dedupAgents,
@@ -1231,6 +1342,7 @@ export class ScheduleService {
           ...(stepModel ? { model: stepModel } : {}),
           ...(stepThinking ? { thinking_level: stepThinking } : {}),
           ...(stepWorkspace ? { workspace: stepWorkspace } : {}),
+          ...(stepReceiptSchema ? { params: { receipt_schema: stepReceiptSchema } } : {}),
         };
       });
     } else {
@@ -1263,6 +1375,7 @@ export class ScheduleService {
       ...(ns.model ? { model: ns.model } : {}),
       ...(ns.thinking_level ? { thinking_level: ns.thinking_level } : {}),
       ...(ns.workspace ? { workspace: ns.workspace } : {}),
+      ...(ns.params?.receipt_schema ? { receipt_schema: ns.params.receipt_schema } : {}),
     }));
 
     const summarizeBy = assertOptionalString(tpl.summarize_by, "summarize_by");
@@ -1277,6 +1390,25 @@ export class ScheduleService {
       : "";
     const summarizeModel = summarizeBy ? rawSumModel : "";
     const summarizeThinking = summarizeBy ? rawSumThinking : "";
+    const summarizeReceiptSchema =
+      summarizeBy && tpl.summarize_receipt_schema !== undefined && tpl.summarize_receipt_schema !== null
+        ? normalizeReceiptSchema(tpl.summarize_receipt_schema)
+        : null;
+
+    if (safeParams && Object.prototype.hasOwnProperty.call(safeParams, "receipt_schema") && safeParams.receipt_schema !== undefined) {
+      if (canonicalSteps.length > 1 || Boolean(summarizeBy)) {
+        throw makeHttpError(
+          "多步或含收尾汇总的自动化模板禁止在顶层 params.receipt_schema 广播校验规则，请将 receipt_schema 配在具体步骤中",
+          400,
+          "step_receipt_schema_required"
+        );
+      }
+      const migratedSchema = normalizeReceiptSchema(safeParams.receipt_schema);
+      if (!canonicalSteps[0].receipt_schema) {
+        canonicalSteps[0].receipt_schema = migratedSchema;
+      }
+      delete safeParams.receipt_schema;
+    }
 
     // 保存时全步模型预检（Fail-Closed）：仅校验模型目录合法性，不带入临时 blocking 约束，
     // 避免目标 Agent 临时受限时误拦改名/改周期/暂停等与模型无关的编辑保存。
@@ -1343,8 +1475,79 @@ export class ScheduleService {
       tpl.check !== undefined && tpl.check !== null
         ? normalizeHttpCheckConfig(tpl.check, safeParams || {})
         : null;
+    const normalizedTrigger =
+      tpl.trigger !== undefined && tpl.trigger !== null
+        ? normalizeEventTriggerConfig(tpl.trigger, { existingTrigger: existingTemplate?.trigger || null })
+        : null;
+    if (normalizedTrigger && normalizedCheck) {
+      throw makeHttpError("事件触发器 trigger 与前置 HTTP 检查 check 不可同时配置", 400, "trigger_incompatible_with_check");
+    }
+    const normalizedNotifyRule =
+      tpl.notify_rule !== undefined && tpl.notify_rule !== null
+        ? normalizeNotifyRule(tpl.notify_rule)
+        : null;
 
-    // 外部数据源（如公开 GitHub Issue）属于不可信输入：与负责人异步协作联用时，必须显式限定白名单 Agent 防止注入越权扩散
+    const assertDataRuleSchemaCompat = (rule, stepAgents, stepSchema, label) => {
+      if (!rule || rule.source !== "data" || !rule.field) return;
+      const rootField = rule.field.split(".")[0];
+      if (!stepSchema) {
+        const hasDeviceWorker = (stepAgents || []).some(
+          (aid) => this.store.getAgent(aid)?.kind === "device-worker"
+        );
+        if (hasDeviceWorker) {
+          throw makeHttpError(
+            `${label} 使用了基于 receipt.data.${rootField} 的规则，但目标包含本地执行节点，必须显式配置包含 required:["${rootField}"] 的 receipt_schema（否则本地回执不会提取结构化数据）`,
+            400,
+            "device_worker_requires_receipt_schema"
+          );
+        }
+        return;
+      }
+      const types = Array.isArray(stepSchema.type) ? stepSchema.type : [stepSchema.type];
+      const req = Array.isArray(stepSchema.required) ? stepSchema.required : [];
+      if (!types.includes("object") || !req.includes(rootField)) {
+        throw makeHttpError(
+          `${label} 引用了 data.${rule.field}，但对应 receipt_schema 必须声明 type="object" 且在 required 中包含 "${rootField}"`,
+          400,
+          "rule_field_not_required_in_schema"
+        );
+      }
+    };
+
+    for (let i = 0; i < canonicalSteps.length; i++) {
+      const cs = canonicalSteps[i];
+      if (cs.gate_rule) {
+        assertDataRuleSchemaCompat(cs.gate_rule, cs.agents, cs.receipt_schema || null, `第 ${i + 1} 步（${cs.name}）的 gate_rule`);
+      }
+    }
+    if (normalizedNotifyRule) {
+      if (normalizedCoordinator) {
+        const coordStep = canonicalSteps[0];
+        assertDataRuleSchemaCompat(
+          normalizedNotifyRule,
+          coordStep?.agents || [],
+          coordStep?.receipt_schema || null,
+          "notify_rule（负责人协作）"
+        );
+      } else if (summarizeBy) {
+        assertDataRuleSchemaCompat(
+          normalizedNotifyRule,
+          [summarizeBy],
+          summarizeReceiptSchema,
+          "notify_rule（收尾汇总步）"
+        );
+      } else {
+        const lastStep = canonicalSteps[canonicalSteps.length - 1];
+        assertDataRuleSchemaCompat(
+          normalizedNotifyRule,
+          lastStep?.agents || [],
+          lastStep?.receipt_schema || null,
+          `notify_rule（第 ${canonicalSteps.length} 步 ${lastStep?.name || ""}）`
+        );
+      }
+    }
+
+    // 外部数据源（如公开 GitHub Issue / 入站事件）属于不可信输入：与负责人异步协作联用时，必须显式限定白名单 Agent 防止注入越权扩散
     if (normalizedCheck && normalizedCoordinator && (!Array.isArray(normalizedCoordinator.allowed_agents) || normalizedCoordinator.allowed_agents.length === 0)) {
       throw makeHttpError(
         "同时开启「执行前检查数据源」与「负责人异步协作」时，为防止外部不可信内容越权调度，请至少指定 1 位允许调用的白名单 Agent (coordinator.allowed_agents)",
@@ -1352,14 +1555,24 @@ export class ScheduleService {
         "coordinator_check_requires_allowed_agents"
       );
     }
+    if (normalizedTrigger && normalizedCoordinator && (!Array.isArray(normalizedCoordinator.allowed_agents) || normalizedCoordinator.allowed_agents.length === 0)) {
+      throw makeHttpError(
+        "同时开启「事件触发器」与「负责人异步协作」时，为防止外部载荷注入越权调度，请至少指定 1 位允许调用的白名单 Agent (coordinator.allowed_agents)",
+        400,
+        "coordinator_event_requires_allowed_agents"
+      );
+    }
 
     return {
       ...(normalizedCheck ? { check: normalizedCheck } : {}),
+      ...(normalizedTrigger ? { trigger: normalizedTrigger } : {}),
+      ...(normalizedNotifyRule ? { notify_rule: normalizedNotifyRule } : {}),
       steps: canonicalSteps,
       ...(summarizeBy ? { summarize_by: summarizeBy } : {}),
       ...(summarizeBy && summarizePrompt ? { summarize_prompt: summarizePrompt } : {}),
       ...(summarizeBy && summarizeModel ? { summarize_model: summarizeModel } : {}),
       ...(summarizeBy && summarizeThinking ? { summarize_thinking_level: summarizeThinking } : {}),
+      ...(summarizeBy && summarizeReceiptSchema ? { summarize_receipt_schema: summarizeReceiptSchema } : {}),
       ...(normalizedCoordinator ? { coordinator: normalizedCoordinator } : {}),
       ...(rawTitle ? { title: rawTitle } : {}),
       ...(rawInput ? { input_text: rawInput } : {}),
@@ -1408,9 +1621,35 @@ export class ScheduleService {
       : (body.driver !== undefined ? body.driver : existing?.driver) === "hub"
         ? "hub"
         : "edge";
-    const cronRaw = body.cron_expr !== undefined
-      ? String(body.cron_expr || "").trim()
-      : (existing?.cron_expr || "");
+    const hasExplicitTriggerProp = body && Object.prototype.hasOwnProperty.call(body, "trigger");
+    const hasTplTriggerProp =
+      body?.task_template &&
+      typeof body.task_template === "object" &&
+      !Array.isArray(body.task_template) &&
+      Object.prototype.hasOwnProperty.call(body.task_template, "trigger");
+    const isEventTrigger =
+      driver === "hub" &&
+      (hasExplicitTriggerProp
+        ? body.trigger !== null && body.trigger !== undefined
+        : hasTplTriggerProp
+          ? body.task_template.trigger !== null && body.task_template.trigger !== undefined
+          : isEventTriggerSchedule(existing));
+    const convertingEventToCron = Boolean(existing && isEventTriggerSchedule(existing) && driver === "hub" && !isEventTrigger);
+
+    if (isEventTrigger) {
+      const hasCronInput =
+        (body.cron_expr !== undefined && body.cron_expr !== null && String(body.cron_expr).trim() !== "") ||
+        (body.every !== undefined && body.every !== null && String(body.every).trim() !== "");
+      if (hasCronInput) {
+        throw makeHttpError("事件触发器不支持 cron_expr 或 every 周期配置", 400, "event_trigger_forbids_cron");
+      }
+    }
+
+    const cronRaw = isEventTrigger
+      ? ""
+      : body.cron_expr !== undefined
+        ? String(body.cron_expr || "").trim()
+        : (existing?.cron_expr || "");
     const parsedCron = cronRaw ? parseCronExpr(cronRaw) : null;
 
     const defaultTz = this._defaultTimezone();
@@ -1419,11 +1658,14 @@ export class ScheduleService {
       defaultTz
     );
 
-    const everyMin = body.every !== undefined ? parseEveryToMinutes(body.every) : null;
+    const everyMin = !isEventTrigger && body.every !== undefined ? parseEveryToMinutes(body.every) : null;
     const explicitIntervalProvided =
-      everyMin !== null || (body.interval_min !== undefined && body.interval_min !== null && body.interval_min !== "");
+      !isEventTrigger &&
+      (everyMin !== null || (body.interval_min !== undefined && body.interval_min !== null && body.interval_min !== ""));
     let intervalMin;
-    if (everyMin !== null) {
+    if (isEventTrigger) {
+      intervalMin = 60;
+    } else if (everyMin !== null) {
       intervalMin = everyMin;
     } else if (explicitIntervalProvided) {
       intervalMin = Math.max(1, Math.trunc(Number(body.interval_min) || 60));
@@ -1433,7 +1675,7 @@ export class ScheduleService {
       intervalMin = existing?.interval_min || 60;
     }
 
-    if (driver === "hub" && !parsedCron && !explicitIntervalProvided && !existing) {
+    if (driver === "hub" && !isEventTrigger && !parsedCron && !explicitIntervalProvided && (!existing || convertingEventToCron)) {
       throw makeHttpError("中台定时任务请填写有效的 5 段 Cron 表达式或周期（every / interval_min）", 400, "missing_schedule_time");
     }
 
@@ -1488,6 +1730,10 @@ export class ScheduleService {
           : existing?.task_template && typeof existing.task_template === "object" && !Array.isArray(existing.task_template)
             ? { ...existing.task_template }
             : {};
+      // 局部 PUT task_template 时未显式传 trigger（或传 undefined），默认继承既有事件触发器配置（防止静默退化为每小时 Cron）
+      if (isEventTrigger && !hasExplicitTriggerProp && !hasTplTriggerProp && existing?.task_template?.trigger) {
+        baseTpl.trigger = { ...existing.task_template.trigger };
+      }
       // 更新已有 Hub 定时时自动剥离老库残留的已废除顶层 model / thinking_level：
       // 1) 增量更新（未传 task_template）且未显式新传顶层字段时直接剥离；
       // 2) 整份 task_template 往返编辑时，若顶层字段与库中旧残留值完全一致也自动剥离，避免阻塞脚本/MCP 往返；
@@ -1533,6 +1779,9 @@ export class ScheduleService {
           if (k === "steps" || k === "to") continue;
           if (body[k] !== undefined) baseTpl[k] = body[k];
         }
+      }
+      if (!isEventTrigger && (hasExplicitTriggerProp || hasTplTriggerProp)) {
+        delete baseTpl.trigger;
       }
       // 密钥与去重历史治理：
       // 1) 仅对在新 check 中仍声明为 {secret:...} 的键，允许脱敏占位符 *** 还原存量密钥；
@@ -1586,7 +1835,9 @@ export class ScheduleService {
           delete baseTpl.params;
         }
       }
-      normalizedTemplate = this._normalizeAndValidateHubTemplate(baseTpl, agentId);
+      normalizedTemplate = this._normalizeAndValidateHubTemplate(baseTpl, agentId, {
+        existingTemplate: existing?.task_template || null,
+      });
     } else if (driver !== "hub" && body.task_template !== undefined) {
       normalizedTemplate =
         body.task_template && typeof body.task_template === "object"
@@ -1624,7 +1875,9 @@ export class ScheduleService {
     const scheduleAnchorChanged = timingChanged || explicitLastRun !== undefined;
 
     if (enabled) {
-      if (driver === "hub") {
+      if (isEventTrigger) {
+        nextRunAt = null;
+      } else if (driver === "hub") {
         if (!existing || resumedFromPaused || !existing.next_run_at || scheduleAnchorChanged) {
           nextRunAt = computeNextRunTimestamp({
             cronExpr: parsedCron,
@@ -1724,6 +1977,14 @@ export class ScheduleService {
         updated_by: actorAuditId,
         now,
       });
+      if (convertingEventToCron) {
+        for (const pRow of this.store.listMetaByPrefix(pendingHookPrefixForSchedule(scheduleId))) {
+          this.store.deleteMeta(pRow.key);
+        }
+        for (const dRow of this.store.listMetaByPrefix(hookDedupPrefixForSchedule(scheduleId))) {
+          this.store.deleteMeta(dRow.key);
+        }
+      }
       if (leaderAction) {
         this._emitLeaderChanged(actor, leaderAction, saved);
       }
@@ -1759,7 +2020,496 @@ export class ScheduleService {
       return { schedule: edgeRes.schedule, task: null };
     }
 
-    return { schedule: this._presentSchedule(this.store.getSchedule(agentId, scheduleId)), task: null };
+    const savedSchedule = this.store.getSchedule(agentId, scheduleId);
+    const hookAccess =
+      savedSchedule && isEventTriggerSchedule(savedSchedule) && this.serverSecret && this._isOwner(actor)
+        ? this._buildHookAccess(savedSchedule)
+        : null;
+    return {
+      schedule: this._presentSchedule(savedSchedule),
+      task: null,
+      ...(hookAccess ? { hook: hookAccess } : {}),
+    };
+  }
+
+  _buildHookAccess(sch) {
+    if (!this.serverSecret) {
+      throw makeHttpError("Hub 未配置 serverSecret，无法签发事件触发器令牌", 500, "missing_server_secret");
+    }
+    const trig = sch?.task_template?.trigger || {};
+    const keyVersion = Math.max(1, Math.trunc(Number(trig.key_version || 1)));
+    const tokenSalt = typeof trig.token_salt === "string" ? trig.token_salt : "";
+    const token = deriveHookToken(this.serverSecret, sch.id, keyVersion, tokenSalt);
+    return {
+      schedule_id: sch.id,
+      key_version: keyVersion,
+      path: `/api/v1/hooks/${encodeURIComponent(sch.id)}`,
+      token,
+    };
+  }
+
+  verifyHookAccess(scheduleId, token = "") {
+    const preSch = this._findHubSchedule(scheduleId);
+    if (!preSch || !isEventTriggerSchedule(preSch) || !this.serverSecret) return null;
+    const trig = preSch.task_template?.trigger || {};
+    const keyVer = Math.max(1, Math.trunc(Number(trig.key_version || 1)));
+    const tokenSalt = typeof trig.token_salt === "string" ? trig.token_salt : "";
+    if (!verifyHookToken(token, this.serverSecret, preSch.id, keyVer, tokenSalt)) return null;
+    return preSch;
+  }
+
+  getHookAccessInfo(scheduleId, { actor = null } = {}) {
+    if (!this._isOwner(actor)) {
+      throw makeHttpError("仅机主可查看或轮换事件触发器令牌", 403, "owner_required");
+    }
+    const existing = this._findHubSchedule(scheduleId);
+    if (!existing || !isEventTriggerSchedule(existing)) {
+      throw makeHttpError(`事件触发器不存在: ${scheduleId}`, 404, "not_found");
+    }
+    return this._buildHookAccess(existing);
+  }
+
+  rotateHookToken(scheduleId, { actor = null, now = Date.now() } = {}) {
+    if (!this._isOwner(actor)) {
+      throw makeHttpError("仅机主可查看或轮换事件触发器令牌", 403, "owner_required");
+    }
+    if (!this.serverSecret) {
+      throw makeHttpError("Hub 未配置 serverSecret，无法轮换事件触发器令牌", 500, "missing_server_secret");
+    }
+    return this.store.transaction(() => {
+      const existing = this._findHubSchedule(scheduleId);
+      if (!existing || !isEventTriggerSchedule(existing)) {
+        throw makeHttpError(`事件触发器不存在: ${scheduleId}`, 404, "not_found");
+      }
+      const prevVer = Math.max(1, Math.trunc(Number(existing.task_template?.trigger?.key_version || 1)));
+      const nextTrigger = {
+        ...existing.task_template.trigger,
+        key_version: prevVer + 1,
+        token_salt: generateHookTokenSalt(),
+      };
+      const nextTemplate = {
+        ...existing.task_template,
+        trigger: nextTrigger,
+      };
+      const updated = this.store.upsertSchedule(
+        {
+          id: existing.id,
+          agent_id: existing.agent_id,
+          task_template: nextTemplate,
+          updated_by: this._actorAuditId(actor),
+          now,
+        },
+        { eventType: "schedule.updated", includeActorScope: false }
+      );
+      return {
+        schedule: this._presentSchedule(updated),
+        hook: this._buildHookAccess(updated),
+      };
+    });
+  }
+
+  _filterUsableSteps(allSteps, agents, devices) {
+    const filteredSteps = [];
+    const pausedStepNames = [];
+    for (let i = 0; i < allSteps.length; i++) {
+      const st = allSteps[i];
+      const enabledArr = (st.agents || []).filter((id) => this._isAgentUsable(agents.get(id), devices));
+      if (enabledArr.length === 0) {
+        pausedStepNames.push(st.name || `第${i + 1}步`);
+      } else {
+        filteredSteps.push({
+          ...st,
+          agents: enabledArr,
+          mode: enabledArr.length > 1 ? "parallel" : "single",
+        });
+      }
+    }
+    return { filteredSteps, pausedStepNames };
+  }
+
+  _dispatchEventHookInTx(sch, { key, payload, receivedAt, now = Date.now() }) {
+    const agents = new Map(this.store.listAgents().map((a) => [a.id, a]));
+    const devices = new Map(this.store.listDevices().map((d) => [d.id, d]));
+    // 外部非可信事件载荷统一收敛到 params.hook_event，避免覆盖模板顶层保留键或机主静态 params
+    const hookRuntimeParams = {
+      hook_event: {
+        schedule_id: sch.id,
+        key,
+        received_at: receivedAt,
+        payload: payload && typeof payload === "object" ? payload : {},
+      },
+    };
+    const { allSteps } = this._resolveHubWorkflowSteps(sch, { extraParams: hookRuntimeParams });
+    const { filteredSteps, pausedStepNames } = this._filterUsableSteps(allSteps, agents, devices);
+    if (pausedStepNames.length > 0) {
+      const pausedSummary = `步骤「${pausedStepNames.join("、")}」所有执行 Agent 已暂停，本轮跳过`;
+      const prevTicks = Array.isArray(sch.recent_ticks) ? sch.recent_ticks : [];
+      const nextTicks = [...prevTicks, { at: now, outcome: "skipped_paused", duration_ms: 0, summary: pausedSummary }].slice(-20);
+      this.store.upsertSchedule(
+        { id: sch.id, agent_id: sch.agent_id, last_tick_at: now, recent_ticks: nextTicks, now },
+        { eventType: "schedule.ticked", includeActorScope: false }
+      );
+      return { skipped: true, reason: "target_paused" };
+    }
+    const externalCheckBlock = formatExternalCheckBlock(
+      formatHookPayloadForPrompt({ scheduleId: sch.id, key, payload, receivedAt })
+    );
+    const runRes = this.triggerNow(sch.agent_id, sch.id, {
+      fromNode: "hub:event",
+      source: "hub_event",
+      externalCheckBlock,
+      stepsOverride: filteredSteps,
+      extraParams: hookRuntimeParams,
+      advanceNextRunAt: null,
+      now,
+    });
+    const dedupSec = Number(sch.task_template?.trigger?.dedup_window_sec || 0);
+    if (dedupSec > 0) {
+      this.store.setMeta(
+        hookDedupMetaKey(sch.id, key),
+        JSON.stringify({ expires_at: now + dedupSec * 1000, fired_at: now })
+      );
+    }
+    return runRes;
+  }
+
+  receiveHookEvent(scheduleId, rawBody = {}, { token = "", now = Date.now() } = {}) {
+    const preSch = this._findHubSchedule(scheduleId);
+    if (!preSch || !isEventTriggerSchedule(preSch) || !this.serverSecret) {
+      throw makeHttpError("事件触发器不存在或令牌无效", 404, "hook_not_found");
+    }
+    const preTrig = preSch.task_template?.trigger || {};
+    const preKeyVer = Math.max(1, Math.trunc(Number(preTrig.key_version || 1)));
+    const preTokenSalt = typeof preTrig.token_salt === "string" ? preTrig.token_salt : "";
+    if (!verifyHookToken(token, this.serverSecret, preSch.id, preKeyVer, preTokenSalt)) {
+      throw makeHttpError("事件触发器不存在或令牌无效", 404, "hook_not_found");
+    }
+    if (rawBody !== undefined && rawBody !== null && (typeof rawBody !== "object" || Array.isArray(rawBody))) {
+      throw makeHttpError("hook 请求体必须是 JSON 对象", 400, "invalid_hook_payload");
+    }
+    if (!preSch.enabled) {
+      return { ok: true, status: "paused", schedule_id: preSch.id };
+    }
+
+    const triggerCfg = preSch.task_template.trigger;
+    const rawAction =
+      rawBody?.action === undefined || rawBody?.action === null || rawBody?.action === ""
+        ? "fire"
+        : rawBody.action;
+    if (typeof rawAction !== "string") {
+      throw makeHttpError("hook action 必须是字符串", 400, "invalid_hook_action");
+    }
+    const action = rawAction.trim().toLowerCase();
+    const allowedActions = Array.isArray(triggerCfg.allowed_actions) ? triggerCfg.allowed_actions : ["fire", "cancel"];
+    if (!allowedActions.includes(action)) {
+      throw makeHttpError(`该触发器不允许动作: ${action}`, 400, "invalid_hook_action");
+    }
+    const key = normalizeHookKey(rawBody?.key);
+    const payload = action === "fire" ? normalizeHookPayload(rawBody?.payload) : {};
+
+    return this.store.transaction(() => {
+      const sch = this._findHubSchedule(scheduleId);
+      if (!sch || !isEventTriggerSchedule(sch)) {
+        throw makeHttpError("事件触发器不存在或令牌无效", 404, "hook_not_found");
+      }
+      const inTrig = sch.task_template?.trigger || {};
+      const keyVer = Math.max(1, Math.trunc(Number(inTrig.key_version || 1)));
+      const inSalt = typeof inTrig.token_salt === "string" ? inTrig.token_salt : "";
+      if (!verifyHookToken(token, this.serverSecret, sch.id, keyVer, inSalt)) {
+        throw makeHttpError("事件触发器不存在或令牌无效", 404, "hook_not_found");
+      }
+      if (!sch.enabled) {
+        return { ok: true, status: "paused", schedule_id: sch.id };
+      }
+
+      const curTrigger = sch.task_template.trigger;
+      const prevTicks = Array.isArray(sch.recent_ticks) ? sch.recent_ticks : [];
+      const pendingKey = pendingHookMetaKey(sch.id, key);
+
+      if (action === "cancel") {
+        const deleted = this.store.deleteMeta(pendingKey);
+        if (!deleted) {
+          return { ok: true, status: "noop", action: "cancel", key, schedule_id: sch.id };
+        }
+        const nextTicks = [
+          ...prevTicks,
+          { at: now, outcome: "debounced_canceled", duration_ms: 0, summary: `防抖窗口内已取消 (key=${key})` },
+        ].slice(-20);
+        this.store.upsertSchedule(
+          { id: sch.id, agent_id: sch.agent_id, last_tick_at: now, recent_ticks: nextTicks, now },
+          { eventType: "schedule.ticked", includeActorScope: false }
+        );
+        return { ok: true, status: "canceled", action: "cancel", key, schedule_id: sch.id };
+      }
+
+      // action === "fire"
+      const dedupSec = Number(curTrigger.dedup_window_sec || 0);
+      if (dedupSec > 0) {
+        const dedupRaw = this.store.getMeta(hookDedupMetaKey(sch.id, key), null);
+        if (dedupRaw) {
+          let dedupRec = null;
+          try { dedupRec = JSON.parse(dedupRaw); } catch {}
+          if (dedupRec && Number(dedupRec.expires_at || 0) > now) {
+            const nextTicks = [
+              ...prevTicks,
+              { at: now, outcome: "deduped", duration_ms: 0, summary: `去重窗口内跳过 (key=${key})` },
+            ].slice(-20);
+            this.store.upsertSchedule(
+              { id: sch.id, agent_id: sch.agent_id, last_tick_at: now, recent_ticks: nextTicks, now },
+              { eventType: "schedule.ticked", includeActorScope: false }
+            );
+            return { ok: true, status: "deduped", key, schedule_id: sch.id };
+          }
+        }
+      }
+
+      const debounceSec = Number(curTrigger.debounce_sec || 0);
+      const debounceMode = curTrigger.debounce_mode === "sliding" ? "sliding" : "fixed";
+      const maxWaitSec = Number(curTrigger.max_wait_sec || 600);
+
+      if (debounceSec === 0) {
+        const activeRun = this._findActiveHubRun(sch.id);
+        if (activeRun) {
+          const existingRaw = this.store.getMeta(pendingKey, null);
+          if (!existingRaw) {
+            const pendingCount = this.store.listMetaByPrefix(pendingHookPrefixForSchedule(sch.id)).length;
+            if (pendingCount >= MAX_PENDING_HOOKS_PER_SCHEDULE) {
+              throw makeHttpError("当前触发器挂起防抖键数量已达上限", 429, "hook_pending_limit_exceeded");
+            }
+          }
+          const rec = {
+            schedule_id: sch.id,
+            key,
+            payload,
+            received_at: now,
+            fire_at: now,
+            expires_at: now + maxWaitSec * 1000,
+            updated_at: now,
+          };
+          this.store.setMeta(pendingKey, JSON.stringify(rec));
+          return { ok: true, status: "queued_overlap", key, schedule_id: sch.id };
+        }
+        const dispatchRes = this._dispatchEventHookInTx(sch, { key, payload, receivedAt: now, now });
+        if (dispatchRes?.skipped) {
+          return { ok: true, status: "paused_targets", reason: dispatchRes.reason, key, schedule_id: sch.id };
+        }
+        return {
+          ok: true,
+          status: "fired",
+          key,
+          schedule_id: sch.id,
+          context_id: dispatchRes.context_id,
+          task_ids: (dispatchRes.tasks || []).map((t) => t.id),
+          ...(dispatchRes.workflow_run ? { run_id: dispatchRes.workflow_run.id } : {}),
+        };
+      }
+
+      // debounceSec > 0
+      const existingRaw = this.store.getMeta(pendingKey, null);
+      let existingRec = null;
+      if (existingRaw) {
+        try { existingRec = JSON.parse(existingRaw); } catch {}
+      }
+      if (existingRec) {
+        if (debounceMode === "fixed") {
+          const nextTicks = [
+            ...prevTicks,
+            { at: now, outcome: "deduped", duration_ms: 0, summary: `防抖窗口内重复事件已合并 (key=${key})` },
+          ].slice(-20);
+          this.store.upsertSchedule(
+            { id: sch.id, agent_id: sch.agent_id, last_tick_at: now, recent_ticks: nextTicks, now },
+            { eventType: "schedule.ticked", includeActorScope: false }
+          );
+          return {
+            ok: true,
+            status: "deduped",
+            key,
+            fire_at: Number(existingRec.fire_at),
+            schedule_id: sch.id,
+          };
+        }
+        const firstReceivedAt = Number(existingRec.received_at || now);
+        // sliding 防抖受首次入队时刻 + max_wait_sec 封顶，防止连续高频事件无限饥饿永不触发
+        const maxCeilingAt = firstReceivedAt + Math.max(debounceSec, maxWaitSec) * 1000;
+        const fireAt = Math.min(now + debounceSec * 1000, maxCeilingAt);
+        const expiresAt = Math.max(Number(existingRec.expires_at || 0), fireAt + maxWaitSec * 1000);
+        this.store.setMeta(
+          pendingKey,
+          JSON.stringify({
+            schedule_id: sch.id,
+            key,
+            payload,
+            received_at: firstReceivedAt,
+            fire_at: fireAt,
+            expires_at: expiresAt,
+            attempts: Number(existingRec.attempts || 0),
+            updated_at: now,
+          })
+        );
+        return { ok: true, status: "scheduled", key, fire_at: fireAt, schedule_id: sch.id };
+      }
+
+      const pendingCount = this.store.listMetaByPrefix(pendingHookPrefixForSchedule(sch.id)).length;
+      if (pendingCount >= MAX_PENDING_HOOKS_PER_SCHEDULE) {
+        throw makeHttpError("当前触发器挂起防抖键数量已达上限", 429, "hook_pending_limit_exceeded");
+      }
+      const fireAt = now + debounceSec * 1000;
+      const expiresAt = fireAt + maxWaitSec * 1000;
+      this.store.setMeta(
+        pendingKey,
+        JSON.stringify({
+          schedule_id: sch.id,
+          key,
+          payload,
+          received_at: now,
+          fire_at: fireAt,
+          expires_at: expiresAt,
+          updated_at: now,
+        })
+      );
+      return { ok: true, status: "scheduled", key, fire_at: fireAt, schedule_id: sch.id };
+    });
+  }
+
+  _processDueEventHooks(now = Date.now(), { dispatched = [], skipped = [], failed = [] } = {}) {
+    const rows = typeof this.store?.listMetaByPrefix === "function"
+      ? this.store.listMetaByPrefix(PENDING_HOOK_PREFIX)
+      : [];
+    if (!rows.length) return;
+
+    for (const row of rows) {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(row.value);
+      } catch {}
+      if (!parsed || typeof parsed !== "object" || !parsed.schedule_id) {
+        try {
+          this._stmt("DELETE FROM meta WHERE key = ? AND value = ?").run(row.key, row.value);
+        } catch {}
+        continue;
+      }
+      if (Number(parsed.fire_at || 0) > now) continue;
+
+      this.store.transaction(() => {
+        const sch = this._findHubSchedule(parsed.schedule_id);
+        if (!sch || !isEventTriggerSchedule(sch)) {
+          this._stmt("DELETE FROM meta WHERE key = ? AND value = ?").run(row.key, row.value);
+          return;
+        }
+        if (!sch.enabled) {
+          const delPaused = this._stmt("DELETE FROM meta WHERE key = ? AND value = ?").run(row.key, row.value);
+          if (delPaused.changes > 0) {
+            const prevTicks = Array.isArray(sch.recent_ticks) ? sch.recent_ticks : [];
+            const nextTicks = [
+              ...prevTicks,
+              { at: now, outcome: "skipped_paused", duration_ms: 0, summary: `触发器已暂停，丢弃挂起事件 (key=${parsed.key || "default"})` },
+            ].slice(-20);
+            this.store.upsertSchedule(
+              { id: sch.id, agent_id: sch.agent_id, last_tick_at: now, recent_ticks: nextTicks, now },
+              { eventType: "schedule.ticked", includeActorScope: false }
+            );
+            skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "hook_paused", key: parsed.key || "default" });
+          }
+          return;
+        }
+
+        const activeRun = this._findActiveHubRun(sch.id);
+        if (activeRun) {
+          if (now <= Number(parsed.expires_at || 0)) {
+            skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "hook_overlap_deferred", key: parsed.key || "default" });
+            return;
+          }
+          const delExp = this._stmt("DELETE FROM meta WHERE key = ? AND value = ?").run(row.key, row.value);
+          if (delExp.changes > 0) {
+            const prevTicks = Array.isArray(sch.recent_ticks) ? sch.recent_ticks : [];
+            const nextTicks = [
+              ...prevTicks,
+              { at: now, outcome: "dropped_overlap", duration_ms: 0, summary: `等待上轮流程超时，已丢弃事件 (key=${parsed.key || "default"})` },
+            ].slice(-20);
+            this.store.upsertSchedule(
+              { id: sch.id, agent_id: sch.agent_id, last_tick_at: now, recent_ticks: nextTicks, now },
+              { eventType: "schedule.ticked", includeActorScope: false }
+            );
+            skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: "dropped_overlap", key: parsed.key || "default" });
+          }
+          return;
+        }
+
+        const delRes = this._stmt("DELETE FROM meta WHERE key = ? AND value = ?").run(row.key, row.value);
+        if (!delRes || delRes.changes !== 1) return;
+
+        const prevAttempts = Math.max(0, Math.trunc(Number(parsed.attempts || 0)));
+        try {
+          // 嵌套 SAVEPOINT：派发异常仅回滚任务建单，保留外层对 pending_hook 的原子认领，由 catch 明确决定退避重试或永久放弃
+          const runRes = this.store.transaction(() =>
+            this._dispatchEventHookInTx(sch, {
+              key: parsed.key || "default",
+              payload: parsed.payload && typeof parsed.payload === "object" ? parsed.payload : {},
+              receivedAt: Number(parsed.received_at || now),
+              now,
+            })
+          );
+          if (runRes?.skipped) {
+            skipped.push({ agent_id: sch.agent_id, id: sch.id, reason: runRes.reason || "target_paused", key: parsed.key || "default" });
+          } else {
+            dispatched.push({
+              agent_id: sch.agent_id,
+              id: sch.id,
+              context_id: runRes.context_id,
+              task_ids: (runRes.tasks || []).map((t) => t.id),
+              key: parsed.key || "default",
+            });
+          }
+        } catch (err) {
+          const statusCode = Number(err?.statusCode || 0);
+          const isTransient = !statusCode || statusCode >= 500;
+          const nextAttempts = prevAttempts + 1;
+          const retryDelaySec = 30;
+          const retryAt = now + retryDelaySec * 1000;
+          const canRetry = isTransient && nextAttempts < 3 && retryAt <= Number(parsed.expires_at || 0);
+          const originFireAt = Number(parsed.origin_fire_at || parsed.fire_at || now);
+          if (canRetry) {
+            this.store.setMeta(
+              row.key,
+              JSON.stringify({
+                ...parsed,
+                origin_fire_at: originFireAt,
+                attempts: nextAttempts,
+                fire_at: retryAt,
+                updated_at: now,
+              })
+            );
+          }
+          const agents = new Map(this.store.listAgents().map((a) => [a.id, a]));
+          this._recordHubDispatchFailure(sch, agents, {
+            dueAt: originFireAt,
+            nextFutureAt: null,
+            graceMs: 60_000,
+            err,
+            now,
+            failedOut: failed,
+            attemptOverride: nextAttempts,
+            forceExhausted: !canRetry,
+            retryDelaySec,
+          });
+        }
+      });
+    }
+  }
+
+  pruneExpiredHookDedup(now = Date.now()) {
+    const rows = typeof this.store?.listMetaByPrefix === "function"
+      ? this.store.listMetaByPrefix(HOOK_DEDUP_PREFIX)
+      : [];
+    let pruned = 0;
+    for (const row of rows) {
+      let parsed = null;
+      try { parsed = JSON.parse(row.value); } catch {}
+      if (!parsed || Number(parsed.expires_at || 0) <= now) {
+        if (this.store.deleteMeta(row.key)) pruned += 1;
+      }
+    }
+    return pruned;
   }
 
   _findHubSchedule(scheduleId) {
@@ -1810,6 +2560,9 @@ export class ScheduleService {
       if (this._findEdgeSchedule(scheduleId)) throw this._edgeSelfManagedError();
       throw makeHttpError(`中台定时条目不存在: ${scheduleId}`, 404, "not_found");
     }
+    if (isEventTriggerSchedule(existing) && !this._isOwner(opts.actor)) {
+      throw makeHttpError("事件触发型自动化仅限机主操作", 403, "owner_required");
+    }
     return this.triggerNow(existing.agent_id, existing.id, opts);
   }
 
@@ -1823,6 +2576,9 @@ export class ScheduleService {
     if (!existing) {
       if (this._findEdgeSchedule(scheduleId)) throw this._edgeSelfManagedError();
       throw makeHttpError(`中台定时条目不存在: ${scheduleId}`, 404, "not_found");
+    }
+    if (isEventTriggerSchedule(existing) && !this._isOwner(opts.actor)) {
+      throw makeHttpError("事件触发型自动化仅限机主操作", 403, "owner_required");
     }
     const tpl = existing.task_template && typeof existing.task_template === "object" ? existing.task_template : {};
     if (!tpl.check) {
@@ -1906,6 +2662,9 @@ export class ScheduleService {
       if (this._findEdgeSchedule(scheduleId)) throw this._edgeSelfManagedError();
       throw makeHttpError(`中台定时条目不存在: ${scheduleId}`, 404, "not_found");
     }
+    if (isEventTriggerSchedule(existing) && !this._isOwner(opts.actor)) {
+      throw makeHttpError("事件触发型自动化仅限机主操作", 403, "owner_required");
+    }
     return this.acknowledge(existing.agent_id, existing.id, opts);
   }
 
@@ -1929,6 +2688,7 @@ export class ScheduleService {
     contextId = "",
     idempotencyKey = "",
     stepsOverride = null,
+    extraParams = null,
     actor = null,
     advanceNextRunAt = null,
     recordDedupId = "",
@@ -2020,6 +2780,11 @@ export class ScheduleService {
             if (pk === "_seen_ids" || secretKeys.has(pk)) continue;
             safeParams[pk] = pv;
           }
+          const mergedCoordParams = {
+            ...safeParams,
+            ...(extraParams && typeof extraParams === "object" && !Array.isArray(extraParams) ? extraParams : {}),
+            ...(steps[0]?.params?.receipt_schema ? { receipt_schema: steps[0].params.receipt_schema } : {}),
+          };
           const stepInstr = String(steps[0]?.instruction || "").trim();
           // 必须先拼接可信用户指令，再后置不可信外部检查数据，并记录边界偏移供后续轮次精确拆分
           const baseForCoord = rawPromptInput || (stepInstr ? "" : promptText);
@@ -2035,7 +2800,7 @@ export class ScheduleService {
             to: [coordTarget],
             title: taskTitle,
             inputText: finalGoalText,
-            params: safeParams,
+            params: mergedCoordParams,
             model: stepModel,
             thinkingLevel: stepThinking,
             workspace: stepWorkspace,
@@ -2094,13 +2859,15 @@ export class ScheduleService {
       }
 
       const primaryTask = res.tasks[0] || null;
-      const nextRunPatch = advanceNextRunAt !== null
-        ? advanceNextRunAt
-        : sch.enabled && sch.cron_expr
-          ? nextCronRunMs(sch.cron_expr, now, sch.timezone || DEFAULT_TIMEZONE)
-          : sch.enabled
-            ? now + Math.max(sch.interval_min, 1) * 60_000
-            : null;
+      const nextRunPatch = isEventTriggerSchedule(sch)
+        ? null
+        : advanceNextRunAt !== null
+          ? advanceNextRunAt
+          : sch.enabled && sch.cron_expr
+            ? nextCronRunMs(sch.cron_expr, now, sch.timezone || DEFAULT_TIMEZONE)
+            : sch.enabled
+              ? now + Math.max(sch.interval_min, 1) * 60_000
+              : null;
 
       const nextTemplateForDedup =
         sch.driver === "hub" && recordDedupId
@@ -2337,7 +3104,21 @@ export class ScheduleService {
     });
   }
 
-  _recordHubDispatchFailure(sch, agents, { dueAt, nextFutureAt = null, graceMs = 60_000, err, now = Date.now(), failedOut = null } = {}) {
+  _recordHubDispatchFailure(
+    sch,
+    agents,
+    {
+      dueAt,
+      nextFutureAt = null,
+      graceMs = 60_000,
+      err,
+      now = Date.now(),
+      failedOut = null,
+      attemptOverride = null,
+      forceExhausted = false,
+      retryDelaySec = 30,
+    } = {}
+  ) {
     // 写入失败状态前确认条目仍在库中，避免异步挂起期间已删除的条目被 upsert 复活成残缺幽灵行
     const latestSch = this.store.getSchedule(sch.agent_id, sch.id);
     if (!latestSch) return;
@@ -2346,20 +3127,25 @@ export class ScheduleService {
     const lastTk = prevTicks.length ? prevTicks[prevTicks.length - 1] : null;
     const sameDue = Boolean(lastTk && lastTk.outcome === "failed" && Number(lastTk.due_at || 0) === Number(dueAt || 0));
 
-    if (sameDue && now - Number(lastTk.at || 0) < 60_000) {
+    if (attemptOverride === null && sameDue && now - Number(lastTk.at || 0) < 60_000) {
       return;
     }
 
-    const attempts = sameDue ? Number(lastTk.attempts || 1) + 1 : 1;
+    const attempts = attemptOverride !== null ? attemptOverride : (sameDue ? Number(lastTk.attempts || 1) + 1 : 1);
     const exhausted = Boolean(
+      forceExhausted ||
       attempts >= 3 ||
       (nextFutureAt !== null && nextFutureAt !== undefined && now >= nextFutureAt) ||
       (dueAt && (now - dueAt) > Math.max(graceMs, 300_000))
     );
 
-    const summary = exhausted
-      ? `派发失败(已重试${attempts}次，跳过本轮): ${reason}`
-      : `派发失败(第${attempts}次，待重试): ${reason}`;
+    const summary = isEventTriggerSchedule(latestSch)
+      ? exhausted
+        ? `事件派发失败(已放弃本条事件，共尝试${attempts}次): ${reason}`
+        : `事件派发失败(第${attempts}次，${retryDelaySec}秒后重试): ${reason}`
+      : exhausted
+        ? `派发失败(已重试${attempts}次，跳过本轮): ${reason}`
+        : `派发失败(第${attempts}次，待重试): ${reason}`;
     const tickEntry = {
       at: now,
       outcome: "failed",
@@ -2372,9 +3158,11 @@ export class ScheduleService {
       ? [...prevTicks.slice(0, -1), tickEntry].slice(-20)
       : [...prevTicks, tickEntry].slice(-20);
 
-    const nextRunPatch = exhausted && nextFutureAt !== null && nextFutureAt !== undefined
-      ? nextFutureAt
-      : (sch.next_run_at ?? (dueAt || null));
+    const nextRunPatch = isEventTriggerSchedule(latestSch)
+      ? null
+      : exhausted && nextFutureAt !== null && nextFutureAt !== undefined
+        ? nextFutureAt
+        : (sch.next_run_at ?? (dueAt || null));
 
     const ag = agents.get(sch.agent_id);
     this.logger?.error?.(
@@ -2426,6 +3214,7 @@ export class ScheduleService {
   }
 
   _initScheduleNextRun(sch, now = Date.now()) {
+    if (isEventTriggerSchedule(sch)) return false;
     if (sch.next_run_at) return false;
     const parsedCron = sch.cron_expr ? parseCronExpr(sch.cron_expr) : null;
     const initNext = computeNextRunTimestamp({
@@ -2522,21 +3311,7 @@ export class ScheduleService {
       return { ready: false, reason: "legacy_template_rebuild_required", dueAt, nextFutureAt, graceMs };
     }
 
-    const filteredSteps = [];
-    const pausedStepNames = [];
-    for (let i = 0; i < allSteps.length; i++) {
-      const st = allSteps[i];
-      const enabledArr = (st.agents || []).filter((id) => this._isAgentUsable(agents.get(id), devices));
-      if (enabledArr.length === 0) {
-        pausedStepNames.push(st.name || `第${i + 1}步`);
-      } else {
-        filteredSteps.push({
-          ...st,
-          agents: enabledArr,
-          mode: enabledArr.length > 1 ? "parallel" : "single",
-        });
-      }
-    }
+    const { filteredSteps, pausedStepNames } = this._filterUsableSteps(allSteps, agents, devices);
 
     if (pausedStepNames.length > 0) {
       const pausedSummary = `步骤「${pausedStepNames.join("、")}」所有执行 Agent 已暂停，本轮跳过`;
@@ -2640,7 +3415,7 @@ export class ScheduleService {
     `)
       .all(now)
       .map((r) => serializeSchedule(r))
-      .filter((sch) => !sch.task_template?.check);
+      .filter((sch) => !sch.task_template?.check && !isEventTriggerSchedule(sch));
 
     const edgeCandidates = this._stmt(`
       SELECT * FROM schedules
@@ -2656,6 +3431,8 @@ export class ScheduleService {
         const graceMs = this._effectiveGraceSec(sch) * 1000;
         return now > expectedAt + graceMs;
       });
+
+    this._processDueEventHooks(now, { dispatched, skipped, failed });
 
     if (!hubCandidates.length && !edgeCandidates.length) {
       return { dispatched, skipped, failed, missed_alerts: missedAlerts };
@@ -2768,7 +3545,7 @@ export class ScheduleService {
       `)
         .all(scanNow)
         .map((r) => serializeSchedule(r))
-        .filter((sch) => Boolean(sch.task_template?.check));
+        .filter((sch) => Boolean(sch.task_template?.check) && !isEventTriggerSchedule(sch));
 
       if (!dueSeeds.length) {
         return { dispatched, noop, skipped, failed };
@@ -2948,6 +3725,9 @@ export class ScheduleService {
       const sch = this.store.getSchedule(agentId, scheduleId);
       if (!sch) throw makeHttpError(`定时条目不存在: ${scheduleId}`, 404, "not_found");
       if (actor && !this._isOwner(actor)) {
+        if (isEventTriggerSchedule(sch)) {
+          throw makeHttpError("事件触发型自动化仅限机主操作", 403, "owner_required");
+        }
         if (sch.driver === "hub") {
           this._assertHubActor(actor, "仅机主或总管 Agent (Leader) 可消除中台定时告警");
         } else {
@@ -3076,6 +3856,9 @@ export class ScheduleService {
       if (!existing) return false;
       const isOwner = this._isOwner(actor);
       const isLeader = this._isLeader(actor);
+      if (isEventTriggerSchedule(existing) && !isOwner) {
+        throw makeHttpError("事件触发型自动化仅限机主创建、修改或删除", 403, "owner_required");
+      }
       if (existing.driver === "hub") {
         if (!isOwner && !isLeader) {
           throw makeHttpError("仅机主或总管 Agent (Leader) 可删除中台派发 (driver=hub) 的定时任务", 403, "owner_or_leader_required");
@@ -3084,6 +3867,14 @@ export class ScheduleService {
         this._assertEdgeWriteAllowed(agentId, actor);
       }
       const deleted = this.store.deleteSchedule(agentId, scheduleId);
+      if (deleted && existing.driver === "hub") {
+        for (const pRow of this.store.listMetaByPrefix(pendingHookPrefixForSchedule(scheduleId))) {
+          this.store.deleteMeta(pRow.key);
+        }
+        for (const dRow of this.store.listMetaByPrefix(hookDedupPrefixForSchedule(scheduleId))) {
+          this.store.deleteMeta(dRow.key);
+        }
+      }
       if (deleted && existing.driver === "hub" && isLeader) {
         this._emitLeaderChanged(actor, "deleted", existing);
       }

@@ -147,7 +147,7 @@ const HELP_COMMANDS = {
       创建/接力任务支持 [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
   workflow: `  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
       查看协作模板、发起横纵多步协作、确认卡点或打回修改（别名 ah flow）`,
-  schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list>`,
+  schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
   present: `  ah present [list | approve <id> | deny <id> | reply <id> <text>]`,
   inbox: `  ah inbox <check | list | pop | show | claim | heartbeat | complete | done | fail | ask | auth | updates> [...]`,

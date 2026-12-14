@@ -4,7 +4,7 @@
 // 所有状态持久化在既有的 tasks.params_json 与 source / parent_task_id / context_id / schedule_id 中，零新表、零静态流改动。
 
 import crypto from "node:crypto";
-import { randomId, serializeTask } from "../store/db.mjs";
+import { randomId, serializeSchedule, serializeTask } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { actorCanControlTaskAsSender } from "./access.mjs";
 import {
@@ -42,6 +42,7 @@ import {
   resolveEffectiveFlowAction,
 } from "./task-present.mjs";
 import { isThinkingEmbeddedInModel, normalizeThinkingLevel } from "./thinking.mjs";
+import { evaluateNotifyRule } from "./playbooks.mjs";
 import { classifyTaskCategory } from "./telemetry.mjs";
 import { DEFAULT_AGENT_TEMPLATES, resolveTemplateConnectMode } from "../templates/index.mjs";
 
@@ -86,6 +87,7 @@ export const RESERVED_INTERNAL_TASK_SOURCES = new Set([
   COORDINATOR_SUBTASK_SOURCE,
   "workflow",
   "hub_cron",
+  "hub_event",
 ]);
 
 export const ACTIVE_COORDINATOR_STATUSES = new Set(["running", "waiting_subtasks"]);
@@ -1462,10 +1464,34 @@ export class CoordinatorService {
 
     if (eventType) {
       let summaryText = "";
+      let notifyExtra = {};
       if (status === "completed") {
         const ftId = finalTaskId || freshRoot.id;
         const ft = ftId === freshRoot.id ? freshRoot : this.store.getTask(ftId);
         summaryText = String(ft?.receipt?.summary || ft?.receipt?.text || "").trim().slice(0, 240);
+        if (eventType === "coordinator.completed" && freshRoot.schedule_id && typeof this.store?.getSchedule === "function") {
+          let sch = this.store.getSchedule("__hub__", freshRoot.schedule_id);
+          if (!sch && typeof this.store?.stmt === "function") {
+            const row = this.store
+              .stmt("SELECT * FROM schedules WHERE id = ? AND driver = 'hub' ORDER BY updated_at DESC LIMIT 1")
+              .get(String(freshRoot.schedule_id));
+            sch = row ? serializeSchedule(row) : null;
+          }
+          const notifyRule = sch?.task_template?.notify_rule;
+          if (notifyRule) {
+            try {
+              const notifyEval = evaluateNotifyRule(notifyRule, ft ? [ft] : []);
+              if (notifyEval?.passed === true) {
+                notifyExtra = {
+                  notify_matched: true,
+                  notify_message: notifyEval.message || summaryText,
+                  ...(notifyEval.title ? { notify_title: notifyEval.title } : {}),
+                  notify_rule_result: notifyEval,
+                };
+              }
+            } catch {}
+          }
+        }
       } else if (status === "failed") {
         summaryText = String(errorMessage || "负责人协作异常中止").trim().slice(0, 240);
       }
@@ -1482,6 +1508,7 @@ export class CoordinatorService {
         totalSubtasks: Number(freshCoord.total_subtasks || 0),
         ...(summaryText ? { summary: summaryText } : {}),
         ...eventExtra,
+        ...notifyExtra,
       });
     }
 
