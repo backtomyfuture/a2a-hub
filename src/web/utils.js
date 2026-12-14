@@ -210,12 +210,50 @@ export function showToast(msg, isError = false) {
 }
 
 export async function copyText(text, label = "已复制") {
-  try {
-    await navigator.clipboard.writeText(String(text || ""));
-    showToast(label);
-  } catch {
-    showToast("复制失败，请手动选中复制", true);
+  const str = String(text ?? "");
+  if (globalThis.navigator?.clipboard?.writeText) {
+    try {
+      await globalThis.navigator.clipboard.writeText(str);
+      showToast(label);
+      return true;
+    } catch {
+      // 局域网 http 访问时 navigator.clipboard 可能因非安全上下文抛错，降级到 textarea + execCommand
+    }
   }
+  const doc = globalThis.document;
+  if (doc && typeof doc.createElement === "function" && typeof doc.execCommand === "function" && doc.body) {
+    let ta = null;
+    try {
+      ta = doc.createElement("textarea");
+      ta.value = str;
+      ta.setAttribute?.("readonly", "");
+      if (ta.style) {
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.left = "-9999px";
+        ta.style.opacity = "0";
+      }
+      doc.body.appendChild(ta);
+      ta.focus?.();
+      ta.select?.();
+      ta.setSelectionRange?.(0, str.length);
+      if (doc.execCommand("copy")) {
+        showToast(label);
+        return true;
+      }
+    } catch {
+    } finally {
+      try {
+        ta?.remove?.();
+      } catch {
+        try {
+          if (ta && doc.body?.removeChild) doc.body.removeChild(ta);
+        } catch {}
+      }
+    }
+  }
+  showToast("复制失败，请手动选中复制", true);
+  return false;
 }
 
 /**

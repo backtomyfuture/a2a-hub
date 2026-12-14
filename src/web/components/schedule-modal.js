@@ -17,12 +17,14 @@ import {
   renderHubAdvancedDetails,
   renderHubCheckSection,
   renderHubCoordinatorSection,
+  renderHubNotifyRuleSection,
   renderHubStepsEditor,
   renderHubSummarizeSection,
   renderHumanTimePicker,
   resolveScheduleCoordinatorEligibility,
   slugifyScheduleId,
 } from "./schedule-form.js";
+import { primeScheduleHookCache } from "./schedule-drawer.js";
 
 let modalDraft = null;
 let edgeDraft = {
@@ -93,7 +95,7 @@ export function renderScheduleModal(root, refreshFn) {
           <form id="sch-modal-hub-form" class="stack-md">
             <div class="sch-wizard-step">
               <div class="sch-wizard-title"><span class="sch-step-num">1</span> 什么时候运行？</div>
-              <div data-sch-time-slot>${renderHumanTimePicker(draft)}</div>
+              <div data-sch-time-slot>${renderHumanTimePicker(draft, { isCreate: true })}</div>
               <div data-sch-check-slot style="margin-top:10px">${renderHubCheckSection(draft)}</div>
             </div>
 
@@ -117,9 +119,10 @@ export function renderScheduleModal(root, refreshFn) {
               <div data-sch-coordinator-slot style="margin-top:10px">${renderHubCoordinatorSection(draft, agents)}</div>
             </div>
 
-            <div class="sch-wizard-step ${draft.coordinator?.enabled && resolveScheduleCoordinatorEligibility(draft, agents).eligible ? "hidden" : ""}" data-sch-summarize-step style="border-bottom:none;padding-bottom:2px">
+            <div class="sch-wizard-step" data-sch-summarize-step style="border-bottom:none;padding-bottom:2px">
               <div class="sch-wizard-title"><span class="sch-step-num">4</span> 收尾与通知（可选）</div>
               ${renderHubSummarizeSection(draft, agents)}
+              <div data-sch-notify-slot style="margin-top:10px">${renderHubNotifyRuleSection(draft)}</div>
             </div>
 
             ${renderHubAdvancedDetails(draft, { isCreate: true })}
@@ -131,7 +134,7 @@ export function renderScheduleModal(root, refreshFn) {
               </label>
               <div class="row">
                 <button type="button" class="btn btn-secondary" id="sch-modal-cancel">取消</button>
-                <button type="submit" class="btn btn-primary" ${agents.length ? "" : "disabled"}>开启定时任务</button>
+                <button type="submit" class="btn btn-primary" data-sch-submit-btn ${agents.length ? "" : "disabled"}>${draft.triggerMode === "event" ? "创建事件触发器" : "开启定时任务"}</button>
               </div>
             </div>
           </form>
@@ -142,13 +145,38 @@ export function renderScheduleModal(root, refreshFn) {
     bindBackdropClose(root.querySelector("[data-modal-backdrop]"), closeModal);
     root.querySelector("#sch-modal-close")?.addEventListener("click", closeModal);
     root.querySelector("#sch-modal-cancel")?.addEventListener("click", closeModal);
-    bindHubFormEvents(root, draft, { agents, devices, playbooks });
+    bindHubFormEvents(root, draft, { agents, devices, playbooks, isCreate: true });
 
     root.querySelector("#sch-modal-hub-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
         const payload = buildHubSchedulePayload(draft, { isCreate: true });
-        await api.createSchedule(payload);
+        const res = await api.createSchedule(payload);
+        if (res?.hook?.token && res?.schedule?.id) {
+          primeScheduleHookCache(res.schedule.id, res.hook);
+          closeModal();
+          showToast("事件触发器已创建，请在右侧复制 Webhook 地址与令牌");
+          try {
+            await refreshFn();
+          } catch (refreshErr) {
+            const curSchedules = Array.isArray(store.state?.schedules) ? store.state.schedules : [];
+            const agentKey = res.schedule.agent_id || "__hub__";
+            if (!curSchedules.some((s) => s.id === res.schedule.id && (s.agent_id || "__hub__") === agentKey)) {
+              setState({
+                state: {
+                  ...(store.state || {}),
+                  schedules: [res.schedule, ...curSchedules],
+                },
+              });
+            }
+            showToast(`触发器已创建，但刷新列表失败：${refreshErr?.message || "请稍后刷新"}`, true);
+          }
+          setState({
+            selectedScheduleKey: `${res.schedule.agent_id || "__hub__"}:::${res.schedule.id}`,
+            scheduleDrawerTab: "hook",
+          });
+          return;
+        }
         closeModal();
         showToast(payload.run ? "定时任务已开启并开始试跑" : "定时任务已开启");
         await refreshFn();

@@ -235,6 +235,10 @@ export function cronToHumanState(cronExpr = "", intervalMin = 60) {
 
 export function formatHumanSchedule(sch) {
   if (!sch || typeof sch !== "object") return "未设排期";
+  if (sch.trigger_type === "event" || sch.task_template?.trigger?.type === "event") {
+    const deb = Number(sch.task_template?.trigger?.debounce_sec || 0);
+    return deb > 0 ? `事件触发 · 防抖 ${deb}s` : "事件触发 · 即时";
+  }
   const st = cronToHumanState(sch.cron_expr || "", sch.interval_min || 60);
   const hhmm = `${pad2(st.hour)}:${pad2(st.minute)}`;
 

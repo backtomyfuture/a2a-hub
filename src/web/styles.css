@@ -1901,6 +1901,16 @@ button.home-onboarding-action:hover {
   min-width: 108px;
 }
 .sch-overdue { color: var(--danger); font-weight: 600; }
+.sch-pending-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--primary);
+  background: var(--primary-soft, rgba(59, 130, 246, 0.12));
+}
 .sch-row-actions {
   display: inline-flex;
   align-items: center;
