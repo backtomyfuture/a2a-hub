@@ -157,25 +157,45 @@ export function extractStreamProgressHint(line) {
   return { sessionId, progress };
 }
 
-function killEntryProcess(child, sig = "SIGTERM") {
-  if (!child?.pid) return;
-  if (process.platform === "win32") {
+export function killEntryProcess(
+  child,
+  sig = "SIGTERM",
+  { exited = false, platform = process.platform, execFileFn = execFile } = {}
+) {
+  if (!child?.pid) return false;
+  const alreadyExited = Boolean(exited || child.exitCode !== null || child.signalCode !== null);
+  if (platform === "win32") {
+    // Windows 无 POSIX 进程组且 PID 复用积极；主进程已退出后不再按旧 PID 调 taskkill，
+    // 避免清不掉孙进程还误杀新复用同 PID 的无关进程树（与 proc.mjs 守卫对齐）。
+    if (alreadyExited) return false;
     try {
-      execFile(
+      execFileFn(
         "taskkill",
         ["/pid", String(child.pid), "/T", "/F"],
         { windowsHide: true, timeout: 4000 },
-        () => {}
+        (err) => {
+          if (err) {
+            try { child.kill(sig); } catch {}
+          }
+        }
       );
+      return true;
     } catch {
       try { child.kill(sig); } catch {}
+      return true;
     }
-    return;
   }
   try {
     process.kill(-child.pid, sig);
+    return true;
   } catch {
-    try { child.kill(sig); } catch {}
+    if (!alreadyExited) {
+      try {
+        child.kill(sig);
+        return true;
+      } catch {}
+    }
+    return false;
   }
 }
 
@@ -257,12 +277,11 @@ function buildWarmCommandString({ protocol, worker, model = "", thinkingLevel = 
       finalArgs.push(mf, model);
     }
     if (thinkingLevel) {
-      try {
-        const built = buildWorkerThinkingCommand({ worker, model, thinkingLevel, resume: false });
-        if (built.args) {
-          for (const p of splitCommandLine(built.args)) finalArgs.push(p);
-        }
-      } catch {}
+      // 严格透传思考等级校验异常，绝不静默吞掉不受支持的模型/档位配置
+      const built = buildWorkerThinkingCommand({ worker, model, thinkingLevel, resume: false });
+      if (built.args) {
+        for (const p of splitCommandLine(built.args)) finalArgs.push(p);
+      }
     }
     if (sessionId) {
       finalArgs.push("--resume", sessionId);
@@ -353,20 +372,37 @@ export class WarmWorkerPool {
     }
 
     try { child.stdin?.end(); } catch {}
-    killEntryProcess(child, "SIGTERM");
-    const forceTimer = setTimeout(() => {
-      if (!entry.exited) {
-        killEntryProcess(child, "SIGKILL");
-        for (const s of [child.stdin, child.stdout, child.stderr]) {
-          try { s?.destroy(); } catch {}
+    if (!entry.exited) {
+      killEntryProcess(child, "SIGTERM", { exited: entry.exited });
+      const forceTimer = setTimeout(() => {
+        if (!entry.exited) {
+          killEntryProcess(child, "SIGKILL", { exited: entry.exited });
+          for (const s of [child.stdin, child.stdout, child.stderr]) {
+            try { s?.destroy(); } catch {}
+          }
         }
-      }
-    }, ENTRY_KILL_GRACE_MS);
-    if (typeof forceTimer.unref === "function") forceTimer.unref();
-    entry.forceTimer = forceTimer;
+      }, ENTRY_KILL_GRACE_MS);
+      if (typeof forceTimer.unref === "function") forceTimer.unref();
+      entry.forceTimer = forceTimer;
+    }
   }
 
-  _spawnEntry({ poolKey, protocol, command, cwd, extraEnv }) {
+  // 按 (workerKey, contextId) 精准驱逐绑定上下文的有状态热进程（供 stale_session 重建会话时同步清理）。
+  evictByContext(workerKey, contextId, reason = "stale_session") {
+    const cleanWorkerKey = String(workerKey || "").trim();
+    const cleanContextId = String(contextId || "").trim();
+    if (!cleanWorkerKey || !cleanContextId) return 0;
+    let evicted = 0;
+    for (const [key, entry] of [...this._entries.entries()]) {
+      if (entry.workerKey === cleanWorkerKey && entry.contextId === cleanContextId) {
+        this._evictEntry(key, reason);
+        evicted += 1;
+      }
+    }
+    return evicted;
+  }
+
+  _spawnEntry({ poolKey, protocol, workerKey = "", contextId = "", command, cwd, extraEnv }) {
     // 持久化热进程会在多轮任务间复用，严禁把首单的任务级临时环境变量（AH_TASK_ID/AH_CONTEXT_ID/AH_RUN_DIR）固化进子进程 env。
     const persistentExtraEnv = extraEnv && typeof extraEnv === "object" ? { ...extraEnv } : {};
     delete persistentExtraEnv.AH_TASK_ID;
@@ -392,6 +428,8 @@ export class WarmWorkerPool {
     const entry = {
       poolKey,
       protocol,
+      workerKey: String(workerKey || "").trim(),
+      contextId: String(contextId || "").trim(),
       child,
       pid: child.pid,
       active: false,
@@ -561,6 +599,8 @@ export class WarmWorkerPool {
           stdout: turnStdoutLines.join("\n"),
           stderr: entry.stderrTail.join("\n"),
           reason: "aborted",
+          warm: true,
+          protocol,
         });
       };
 
@@ -654,6 +694,7 @@ export class WarmWorkerPool {
               stdout: JSON.stringify(normalizedOut),
               stderr: isError ? errStr : entry.stderrTail.join("\n"),
               warm: true,
+              protocol,
             });
             return;
           }
@@ -677,6 +718,7 @@ export class WarmWorkerPool {
                 stdout: turnStdoutLines.join("\n"),
                 stderr: entry.stderrTail.join("\n"),
                 warm: true,
+                protocol,
               });
             }
           }
@@ -692,6 +734,8 @@ export class WarmWorkerPool {
               pid: entry.pid,
               stdout: turnStdoutLines.join("\n"),
               stderr: entry.stderrTail.join("\n"),
+              warm: true,
+              protocol,
             });
             return;
           }
@@ -704,6 +748,8 @@ export class WarmWorkerPool {
               pid: entry.pid,
               stdout: turnStdoutLines.join("\n"),
               stderr: entry.stderrTail.join("\n") || "timed out",
+              warm: true,
+              protocol,
             });
             return;
           }
@@ -725,6 +771,7 @@ export class WarmWorkerPool {
             stdout: turnStdoutLines.join("\n"),
             stderr: entry.stderrTail.join("\n") || reason || "warm_worker_failed",
             warm: true,
+            protocol,
           });
         },
       };
@@ -743,6 +790,8 @@ export class WarmWorkerPool {
           stdout: turnStdoutLines.join("\n"),
           stderr: entry.stderrTail.join("\n") || "timed out",
           reason: "timeout",
+          warm: true,
+          protocol,
         });
       }, timeoutMs);
       if (typeof timer.unref === "function") timer.unref();
@@ -789,6 +838,9 @@ export class WarmWorkerPool {
     env = null,
     homeDir = os.homedir(),
     signal = null,
+    receiptSchema = null,
+    schemaFile = "",
+    schemaJson = "",
     onProgress = null,
     onSpawn = null,
     onStdoutLine = null,
@@ -805,13 +857,39 @@ export class WarmWorkerPool {
       return { fallbackToCold: true, reason: "unsupported_warm_protocol" };
     }
 
+    // 临时 git worktree 会在任务结束后立刻删除目录，禁止进入常驻热池以免产生占用待删 cwd 的僵尸进程或锁目录冲突。
+    const isWorktreeIsolation =
+      String(task?.params?.isolation || "").trim().toLowerCase() === "worktree" ||
+      Boolean(env?.AH_WORKTREE_PATH);
+    if (isWorktreeIsolation) {
+      return { fallbackToCold: true, reason: "worktree_isolation_requires_cold" };
+    }
+
+    // 声明 receipt_schema 的任务走冷启动路径以透传原生 --json-schema/--output-schema 约束，避免热池静默绕过 Schema；
+    // 其中 receiptSchema/schemaFile/schemaJson 面向直接调用方兜底，DeviceDaemon 亦通过 task.params.receipt_schema 双重保护。
+    const hasReceiptSchema = Boolean(
+      (task?.params?.receipt_schema && typeof task.params.receipt_schema === "object" && !Array.isArray(task.params.receipt_schema)) ||
+      (receiptSchema && typeof receiptSchema === "object" && !Array.isArray(receiptSchema)) ||
+      String(schemaFile || "").trim() ||
+      String(schemaJson || "").trim()
+    );
+    if (hasReceiptSchema) {
+      return { fallbackToCold: true, reason: "receipt_schema_requires_cold" };
+    }
+
+    // claude-stream-json 同进程保留对话上下文，必须具备非空 context_id 才允许进池复用，杜绝空上下文串台。
+    const effContextId = String(task?.context_id || "").trim();
+    if (protocol === "claude-stream-json" && !effContextId) {
+      return { fallbackToCold: true, reason: "missing_context_id_for_stateful_warm" };
+    }
+
     const effCwd = cwd || os.homedir();
     const effModel = String(model || "").trim();
     const effThinking = String(thinkingLevel || "").trim();
     const effCmdTag = String(worker?.warm_command || worker?.command || "").trim();
     const poolKey =
       protocol === "claude-stream-json"
-        ? `${worker.key}::${task?.context_id || ""}::${effCwd}::${effModel}::${effThinking}::${effCmdTag}`
+        ? `${worker.key}::${effContextId}::${effCwd}::${effModel}::${effThinking}::${effCmdTag}`
         : `${worker.key}::${effCwd}::${effModel}::${effThinking}::${effCmdTag}`;
 
     let entry = this._entries.get(poolKey);
@@ -821,12 +899,7 @@ export class WarmWorkerPool {
     }
 
     if (!entry) {
-      if (this._entries.size >= this.maxWarmWorkers) {
-        const evicted = this._evictLruIdle();
-        if (!evicted) {
-          return { fallbackToCold: true, reason: "warm_pool_saturated" };
-        }
-      }
+      // 先构建启动命令再执行满池 LRU 驱逐，避免无效思考等级抛错或空命令白白驱逐无辜空闲热进程。
       const cmd = buildWarmCommandString({
         protocol,
         worker,
@@ -840,7 +913,21 @@ export class WarmWorkerPool {
       if (!cmd) {
         return { fallbackToCold: true, reason: "empty_warm_command" };
       }
-      const spawned = this._spawnEntry({ poolKey, protocol, command: cmd, cwd: effCwd, extraEnv: env });
+      if (this._entries.size >= this.maxWarmWorkers) {
+        const evicted = this._evictLruIdle();
+        if (!evicted) {
+          return { fallbackToCold: true, reason: "warm_pool_saturated" };
+        }
+      }
+      const spawned = this._spawnEntry({
+        poolKey,
+        protocol,
+        workerKey: worker?.key || "",
+        contextId: protocol === "claude-stream-json" ? effContextId : "",
+        command: cmd,
+        cwd: effCwd,
+        extraEnv: env,
+      });
       if (spawned.error || !spawned.entry) {
         return { fallbackToCold: true, reason: `spawn_failed: ${spawned.error?.message || "unknown"}` };
       }
@@ -927,7 +1014,7 @@ export class WarmWorkerPool {
           entry.child.once("close", done);
           this._terminateEntryChild(entry, "stop_all");
           const t = setTimeout(() => {
-            if (!entry.exited) killEntryProcess(entry.child, "SIGKILL");
+            if (!entry.exited) killEntryProcess(entry.child, "SIGKILL", { exited: entry.exited });
             resolve();
           }, ENTRY_KILL_GRACE_MS + 300);
           if (typeof t.unref === "function") t.unref();

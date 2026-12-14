@@ -12,7 +12,7 @@ import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { BUILTIN_PLAYBOOKS, suggestAgentsForPlaybook } from "../src/core/playbooks.mjs";
 import { buildSpawnSpec, createLineStreamer, runDetachedCommand } from "../src/core/proc.mjs";
 import { CapabilityTelemetry } from "../src/core/telemetry.mjs";
-import { extractStreamProgressHint, WarmWorkerPool } from "../src/core/worker-transport.mjs";
+import { extractStreamProgressHint, killEntryProcess, WarmWorkerPool } from "../src/core/worker-transport.mjs";
 import {
   acquireGitWorktree,
   releaseGitWorktree,
@@ -843,5 +843,410 @@ rl.on("line", (line) => {
   } finally {
     await pool.stopAll();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 8A: WarmWorkerPool 单元加固（worktree/receipt_schema/空 context_id 禁入池、thinkingLevel 异常透传、evictByContext 与 exited 守卫）", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-p8a-unit-"));
+  const claudeMock = path.join(tmpDir, "mock-claude.mjs");
+  fs.writeFileSync(
+    claudeMock,
+    `import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "sess_" + process.pid }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "sess_" + process.pid, result: "ok:" + process.pid }) + "\\n");
+});
+`
+  );
+
+  const pool = new WarmWorkerPool({ maxWarmWorkers: 2, idleTtlMs: 30_000, logger: { log() {}, warn() {}, error() {} } });
+  const worker = {
+    key: "claude",
+    platform: "claude-code",
+    warm_protocol: "claude-stream-json",
+    command: `"${process.execPath}" "${claudeMock}" -p --output-format json {prompt}`,
+    model_catalog: [{ id: "embed-only-model", options: { thinking_embedded: true } }],
+  };
+
+  try {
+    // 1. P0-1: receipt_schema 必须回退冷执行，不得进热池
+    const rSchemaParam = await pool.execute({
+      worker,
+      prompt: "hello",
+      task: { id: "t_s1", context_id: "ctx_s1", params: { receipt_schema: { type: "object", properties: { ok: { type: "boolean" } } } } },
+      cwd: tmpDir,
+    });
+    assert.equal(rSchemaParam.fallbackToCold, true);
+    assert.equal(rSchemaParam.reason, "receipt_schema_requires_cold");
+    assert.equal(pool.stats().size, 0);
+
+    const rSchemaArg = await pool.execute({
+      worker,
+      prompt: "hello",
+      task: { id: "t_s2", context_id: "ctx_s2" },
+      schemaJson: '{"type":"object"}',
+      cwd: tmpDir,
+    });
+    assert.equal(rSchemaArg.fallbackToCold, true);
+    assert.equal(rSchemaArg.reason, "receipt_schema_requires_cold");
+    assert.equal(pool.stats().size, 0);
+
+    // 2. P0-2: worktree 隔离（params.isolation 或 AH_WORKTREE_PATH）必须回退冷执行，不得进热池
+    const rWtParam = await pool.execute({
+      worker,
+      prompt: "hello",
+      task: { id: "t_wt1", context_id: "ctx_wt1", params: { isolation: "worktree" } },
+      cwd: tmpDir,
+    });
+    assert.equal(rWtParam.fallbackToCold, true);
+    assert.equal(rWtParam.reason, "worktree_isolation_requires_cold");
+    assert.equal(pool.stats().size, 0);
+
+    const rWtEnv = await pool.execute({
+      worker,
+      prompt: "hello",
+      task: { id: "t_wt2", context_id: "ctx_wt2" },
+      env: { AH_WORKTREE_PATH: path.join(tmpDir, "wt") },
+      cwd: tmpDir,
+    });
+    assert.equal(rWtEnv.fallbackToCold, true);
+    assert.equal(rWtEnv.reason, "worktree_isolation_requires_cold");
+    assert.equal(pool.stats().size, 0);
+
+    // 3. P1-3a: claude-stream-json 空 context_id 必须回退冷执行，禁止空上下文撞池串台
+    const rEmptyCtx = await pool.execute({
+      worker,
+      prompt: "hello",
+      task: { id: "t_empty", context_id: "   " },
+      cwd: tmpDir,
+    });
+    assert.equal(rEmptyCtx.fallbackToCold, true);
+    assert.equal(rEmptyCtx.reason, "missing_context_id_for_stateful_warm");
+    assert.equal(pool.stats().size, 0);
+
+    // 4. P1-2: 不受支持的思考等级配置必须抛出 thinking_not_supported，绝不静默丢弃
+    await assert.rejects(
+      () =>
+        pool.execute({
+          worker,
+          prompt: "hello",
+          task: { id: "t_think", context_id: "ctx_think" },
+          model: "embed-only-model",
+          thinkingLevel: "high",
+          cwd: tmpDir,
+        }),
+      (err) => err?.code === "thinking_not_supported" && err?.statusCode === 400
+    );
+    assert.equal(pool.stats().size, 0);
+
+    // 5. P1-3b: evictByContext 仅精准驱逐匹配 (workerKey, contextId) 的条目并终止进程
+    const rA = await pool.execute({
+      worker,
+      prompt: "hi A",
+      task: { id: "t_a1", context_id: "ctx_A" },
+      cwd: tmpDir,
+    });
+    const rB = await pool.execute({
+      worker,
+      prompt: "hi B",
+      task: { id: "t_b1", context_id: "ctx_B" },
+      cwd: tmpDir,
+    });
+    assert.equal(rA.warm, true);
+    assert.equal(rA.protocol, "claude-stream-json");
+    assert.equal(rB.warm, true);
+    assert.equal(pool.stats().size, 2);
+
+    assert.equal(pool.evictByContext("claude", "ctx_A", "stale_session"), 1);
+    assert.equal(pool.stats().size, 1, "仅应驱逐 ctx_A，保留 ctx_B");
+    assert.equal(await waitUntilDead(rA.pid), true, "被驱逐的热进程应退出");
+    assert.equal(pool.evictByContext("claude", "", "stale_session"), 0, "空 context_id 不得误驱逐任何条目");
+
+    // 5b. P3-1: 满池状态下若新请求因无效 thinkingLevel 抛错，不得误驱逐无辜空闲热进程
+    const rC = await pool.execute({
+      worker,
+      prompt: "hi C",
+      task: { id: "t_c1", context_id: "ctx_C" },
+      cwd: tmpDir,
+    });
+    assert.equal(pool.stats().size, 2);
+    await assert.rejects(
+      () =>
+        pool.execute({
+          worker,
+          prompt: "bad think on full pool",
+          task: { id: "t_bad_full", context_id: "ctx_bad_full" },
+          model: "embed-only-model",
+          thinkingLevel: "high",
+          cwd: tmpDir,
+        }),
+      (err) => err?.code === "thinking_not_supported"
+    );
+    assert.equal(pool.stats().size, 2, "命令构建失败不得误驱逐满池中的既有空闲条目");
+    const rBAgain = await pool.execute({
+      worker,
+      prompt: "hi B2",
+      task: { id: "t_b2", context_id: "ctx_B" },
+      cwd: tmpDir,
+    });
+    assert.equal(rBAgain.pid, rB.pid, "既有空闲热进程 ctx_B 应原样保留未受波及");
+    assert.ok(rC.pid > 0);
+
+    // 6. P2-1: 已退出条目调用 _terminateEntryChild 与 win32 killEntryProcess 均不得挂定时器或误调 taskkill
+    let killCalled = false;
+    const fakeExitedEntry = {
+      terminated: false,
+      exited: true,
+      child: {
+        pid: 999999,
+        exitCode: 0,
+        signalCode: null,
+        stdin: { end() {} },
+        kill() {
+          killCalled = true;
+        },
+      },
+      currentTurn: null,
+      forceTimer: null,
+    };
+    pool._terminateEntryChild(fakeExitedEntry, "test_exited");
+    assert.equal(fakeExitedEntry.forceTimer, null, "已退出进程不应再注册 SIGKILL 定时器");
+    assert.equal(killCalled, false);
+
+    const taskkillCalls = [];
+    const stubExecFile = (file, args) => {
+      taskkillCalls.push({ file, args });
+    };
+    assert.equal(
+      killEntryProcess(
+        { pid: 42424, exitCode: 0, signalCode: null, kill() {} },
+        "SIGTERM",
+        { exited: false, platform: "win32", execFileFn: stubExecFile }
+      ),
+      false,
+      "win32 exitCode 非 null 时必须跳过 taskkill"
+    );
+    assert.equal(
+      killEntryProcess(
+        { pid: 42425, exitCode: null, signalCode: "SIGTERM", kill() {} },
+        "SIGTERM",
+        { exited: false, platform: "win32", execFileFn: stubExecFile }
+      ),
+      false,
+      "win32 signalCode 非 null 时必须跳过 taskkill"
+    );
+    assert.equal(
+      killEntryProcess(
+        { pid: 42426, exitCode: null, signalCode: null, kill() {} },
+        "SIGTERM",
+        { exited: true, platform: "win32", execFileFn: stubExecFile }
+      ),
+      false,
+      "win32 exited=true 时必须跳过 taskkill"
+    );
+    assert.equal(taskkillCalls.length, 0);
+    assert.equal(
+      killEntryProcess(
+        { pid: 42427, exitCode: null, signalCode: null, kill() {} },
+        "SIGTERM",
+        { exited: false, platform: "win32", execFileFn: stubExecFile }
+      ),
+      true,
+      "win32 存活子进程应按整树调用 taskkill"
+    );
+    assert.deepEqual(taskkillCalls, [{ file: "taskkill", args: ["/pid", "42427", "/T", "/F"] }]);
+  } finally {
+    await pool.stopAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test("Phase 8A: DeviceDaemon 端到端集成（schema/worktree 绕过热池、claude 热流强制 jsonl 解析不丢 assistant 帧、stale_session 驱逐热池重跑）", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-p8a-e2e-"));
+  const repoDir = path.join(tmpDir, "repo");
+  const cfgDir = path.join(tmpDir, "cfg");
+  const cliLogPath = path.join(tmpDir, "cli-invocations.jsonl");
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(cfgDir, { recursive: true });
+
+  // 初始化真实临时 Git 仓库，验证 worktree 隔离任务走冷执行且目录回收零僵尸进程
+  execFileSync("git", ["init", "-q"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir, stdio: "ignore" });
+  fs.writeFileSync(path.join(repoDir, "README.md"), "hello\n");
+  execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+
+  const mockClaude = path.join(tmpDir, "claude-dual.mjs");
+  fs.writeFileSync(
+    mockClaude,
+    `import fs from "node:fs";
+import readline from "node:readline";
+const logPath = ${JSON.stringify(cliLogPath)};
+const args = process.argv.slice(2);
+const isWarm = args.includes("--input-format") && args.includes("stream-json");
+const resumeIdx = args.indexOf("--resume");
+const resumeId = resumeIdx >= 0 ? args[resumeIdx + 1] : "";
+const schemaIdx = args.indexOf("--json-schema");
+const hasSchema = schemaIdx >= 0;
+fs.appendFileSync(logPath, JSON.stringify({ pid: process.pid, isWarm, cwd: process.cwd(), hasSchema, resumeId, args }) + "\\n");
+
+if (!isWarm) {
+  let out = { type: "result", subtype: "success", is_error: false, session_id: "cold_" + process.pid, result: hasSchema ? JSON.stringify({ status: "ok", mode: "cold_schema" }) : "cold_ok:" + process.cwd() };
+  process.stdout.write(JSON.stringify(out) + "\\n");
+  process.exit(0);
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  if (resumeId === "sess_stale_dead") {
+    process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: resumeId }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: "No conversation found with session ID: sess_stale_dead" }] },
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "result", subtype: "error", is_error: true, session_id: resumeId, result: "" }) + "\\n");
+    return;
+  }
+  const sid = "warm_" + process.pid;
+  process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: sid }) + "\\n");
+  process.stdout.write(JSON.stringify({
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text: "前序assistant帧正文:" + process.pid }] },
+  }) + "\\n");
+  // 故意让末行 result 为空串，验证 DeviceDaemon 必须以 outputMode="jsonl" 解析以保留前序 assistant 帧
+  process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: sid, result: "" }) + "\\n");
+});
+`
+  );
+
+  saveWorkersJson(cfgDir, [
+    {
+      key: "claude",
+      platform: "claude-code",
+      enabled: true,
+      cwd: repoDir,
+      warm_protocol: "claude-stream-json",
+      command: `"${process.execPath}" "${mockClaude}" -p --output-format json {prompt}`,
+      resume_command: `"${process.execPath}" "${mockClaude}" -p --output-format json --resume {session} {prompt}`,
+      timeout_sec: 30,
+    },
+  ]);
+
+  const rt = await startHubRuntime({
+    configDir: cfgDir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "tok_p8a" },
+    withDeviceDaemon: false,
+  });
+
+  const { device: dev, token: devToken } = rt.store.upsertDevice({ id: "dev-p8a", name: "Dev P8A", issueToken: true });
+  const daemon = new DeviceDaemon({
+    configDir: cfgDir,
+    hubUrl: rt.url,
+    deviceId: dev.id,
+    token: devToken,
+    homeDir: tmpDir,
+    logger: { log() {}, warn() {}, error() {}, debug() {} },
+  });
+
+  try {
+    await daemon.syncNow();
+    const agentId = `${dev.id}--claude`;
+    const readInvocations = () =>
+      fs.existsSync(cliLogPath)
+        ? fs.readFileSync(cliLogPath, "utf8").trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l))
+        : [];
+
+    // 1. P0-1: 声明 receipt_schema 的任务必须跳过热池，走冷启动透传 --json-schema
+    const tSchema = rt.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: agentId,
+      title: "Schema 任务",
+      inputText: "return schema json",
+      params: {
+        receipt_schema: {
+          type: "object",
+          required: ["status", "mode"],
+          properties: { status: { type: "string" }, mode: { type: "string" } },
+        },
+      },
+    }).tasks[0];
+    const cSchema = rt.taskService.claimTaskById(tSchema.id, { claimant: agentId });
+    await daemon.executeTask(cSchema);
+    const doneSchema = rt.taskService.getTaskDetail(tSchema.id);
+    assert.equal(doneSchema.state, "completed");
+    assert.deepEqual(doneSchema.receipt?.data, { status: "ok", mode: "cold_schema" });
+    assert.equal(daemon.warmPool.stats().size, 0, "receipt_schema 任务不得在热池中创建常驻进程");
+    const inv1 = readInvocations();
+    assert.equal(inv1.at(-1).isWarm, false);
+    assert.equal(inv1.at(-1).hasSchema, true, "冷启动应原生透传 --json-schema");
+
+    // 2. P0-2: isolation="worktree" 必须跳过热池，任务结束后 worktree 干净删除且热池仍为 0
+    const tWt = rt.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: agentId,
+      title: "Worktree 任务",
+      inputText: "work in isolated worktree",
+      params: { isolation: "worktree" },
+    }).tasks[0];
+    const cWt = rt.taskService.claimTaskById(tWt.id, { claimant: agentId });
+    await daemon.executeTask(cWt);
+    const doneWt = rt.taskService.getTaskDetail(tWt.id);
+    assert.equal(doneWt.state, "completed");
+    assert.equal(daemon.warmPool.stats().size, 0, "worktree 任务不得在热池中留存僵尸进程");
+    const inv2 = readInvocations();
+    assert.equal(inv2.at(-1).isWarm, false);
+    const wtCwdNorm = path.resolve(inv2.at(-1).cwd).toLowerCase();
+    assert.notEqual(wtCwdNorm, path.resolve(repoDir).toLowerCase());
+    assert.notEqual(wtCwdNorm, path.resolve(fs.realpathSync(repoDir)).toLowerCase());
+    assert.equal(fs.existsSync(inv2.at(-1).cwd), false, "临时 worktree 目录应在任务完成后无锁冲突删除");
+
+    // 3. P1-1: 常规 claude-stream-json 热池任务末行 result="" 时，必须走 jsonl 解析保留前序 assistant 帧正文
+    const ctxWarm = "ctx_p8a_warm_jsonl";
+    const tWarm = rt.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: agentId,
+      contextId: ctxWarm,
+      title: "热流 JSONL 解析任务",
+      inputText: "run warm",
+    }).tasks[0];
+    const cWarm = rt.taskService.claimTaskById(tWarm.id, { claimant: agentId });
+    await daemon.executeTask(cWarm);
+    const doneWarm = rt.taskService.getTaskDetail(tWarm.id);
+    assert.equal(doneWarm.state, "completed");
+    assert.match(doneWarm.receipt?.text || "", /^前序assistant帧正文:\d+$/, "热流必须走 jsonl 保留前序 assistant 帧正文");
+    assert.equal(daemon.warmPool.stats().size, 1);
+
+    // 4. P1-3: stale_session 触发时，必须同步驱逐热池中旧进程并在全新进程上重建成功
+    const ctxStale = "ctx_p8a_stale";
+    daemon.sessionStore.save(ctxStale, "claude", { sessionId: "sess_stale_dead", taskId: "prev_t" });
+    const tStale = rt.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: agentId,
+      contextId: ctxStale,
+      title: "过期会话重建任务",
+      inputText: "recover stale session",
+    }).tasks[0];
+    const cStale = rt.taskService.claimTaskById(tStale.id, { claimant: agentId });
+    await daemon.executeTask(cStale);
+    const doneStale = rt.taskService.getTaskDetail(tStale.id);
+    assert.equal(doneStale.state, "completed", "stale_session 清理并驱逐热池后应重试成功");
+    assert.match(doneStale.receipt?.text || "", /^前序assistant帧正文:\d+$/);
+    const invAll = readInvocations();
+    const staleWarmInvs = invAll.filter((x) => x.isWarm && x.resumeId === "sess_stale_dead");
+    const freshWarmInv = invAll.at(-1);
+    assert.equal(staleWarmInvs.length, 1, "首次尝试应命中带旧 resume 的热进程");
+    assert.equal(freshWarmInv.isWarm, true);
+    assert.equal(freshWarmInv.resumeId, "", "重建重试应使用无 --resume 的全新热进程");
+    assert.notEqual(freshWarmInv.pid, staleWarmInvs[0].pid, "旧热进程必须被 evictByContext 驱逐换新 PID");
+    assert.equal(await waitUntilDead(staleWarmInvs[0].pid), true, "被驱逐的过期热进程应已终止");
+  } finally {
+    await daemon.stop({ graceMs: 0 });
+    await rt.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
