@@ -178,6 +178,33 @@ function buildContextTimeline(thread) {
   return events;
 }
 
+function withMcpFullHookUrl(hook, ctx) {
+  if (!hook || typeof hook !== "object") return hook;
+  const base = typeof ctx.hubUrlResolver === "function" ? String(ctx.hubUrlResolver() || "").replace(/\/+$/, "") : "";
+  return {
+    ...hook,
+    ...(base ? { url: `${base}${hook.path}` } : {}),
+  };
+}
+
+function inspectScheduleHookView(ctx, args) {
+  assertSchedulesReady(ctx);
+  const scheduleId = String(args.schedule_id || args.id || "").trim();
+  if (!scheduleId) {
+    throw makeToolError("请提供 schedule_id（或 id）", "missing_schedule_id", 400);
+  }
+  if (!SCHEDULE_ID_RE.test(scheduleId)) {
+    throw makeToolError("schedule_id 仅允许字母、数字、点、下划线和短横线", "invalid_schedule_id", 400);
+  }
+  const hook = ctx.schedules.getHookAccessInfo(scheduleId, { actor: ctx.rawActor });
+  return {
+    ok: true,
+    view: "schedule_hook",
+    schedule_id: hook.schedule_id,
+    hook: withMcpFullHookUrl(hook, ctx),
+  };
+}
+
 function inspectOverview(ctx) {
   const brief = buildHubBrief({
     store: ctx.store,
@@ -967,7 +994,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     if (view === "task") return inspectTaskView(ctx, args);
     if (view === "context") return inspectContextView(ctx, args);
     if (view === "workflow") return inspectWorkflowView(ctx, args);
-    throw makeToolError("view 只能是 overview、task、context 或 workflow", "invalid_view", 400);
+    if (view === "schedule_hook") return inspectScheduleHookView(ctx, args);
+    throw makeToolError("view 只能是 overview、task、context、workflow 或 schedule_hook", "invalid_view", 400);
   }
 
   if (toolName === "a2a_check_updates") {
@@ -1457,6 +1485,30 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       throw makeToolError("driver 只能是 hub 或 edge", "invalid_driver", 400);
     }
 
+    if (args.rotate_hook_token === true) {
+      const scheduleId = resolveScheduleId(args);
+      if (requestedDriver === "edge" || (rawAgentId && rawAgentId !== HUB_SCHEDULE_OWNER)) {
+        throw makeToolError("仅中台派发 (driver=hub) 的事件触发器支持轮换令牌", "invalid_arguments", 400);
+      }
+      const allowedRotateKeys = new Set(["schedule_id", "rotate_hook_token", "driver", "agent_id"]);
+      const extraKeys = Object.keys(args).filter((k) => !allowedRotateKeys.has(k) && args[k] !== undefined);
+      if (extraKeys.length) {
+        throw makeToolError("rotate_hook_token=true 仅用于轮换令牌，请勿同时混传其他修改字段", "invalid_arguments", 400);
+      }
+      const rotated = ctx.schedules.rotateHookToken(scheduleId, { actor: ctx.rawActor });
+      const savedId = rotated.schedule.id;
+      const savedAgentId = rotated.schedule.agent_id;
+      const enriched =
+        (ctx.schedules.listWithStatus(savedAgentId) || []).find(
+          (s) => s.id === savedId && s.agent_id === savedAgentId
+        ) || rotated.schedule;
+      return {
+        ok: true,
+        schedule: enriched,
+        hook: withMcpFullHookUrl(rotated.hook, ctx),
+      };
+    }
+
     const existingExact = rawAgentId && rawScheduleId ? store.getSchedule(rawAgentId, rawScheduleId) : null;
     const existingHub = rawScheduleId ? ctx.schedules._findHubSchedule(rawScheduleId) : null;
     const existingEdge = !existingExact && rawScheduleId ? ctx.schedules._findEdgeSchedule(rawScheduleId) : null;
@@ -1468,7 +1520,10 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       args.summarize_prompt !== undefined ||
       args.summarize_model !== undefined ||
       args.summarize_thinking_level !== undefined ||
-      args.coordinator !== undefined;
+      args.coordinator !== undefined ||
+      args.trigger !== undefined ||
+      args.notify_rule !== undefined ||
+      args.summarize_receipt_schema !== undefined;
 
     let isHubFlow = false;
     let targetAgentId = rawAgentId;
@@ -1511,6 +1566,18 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
 
     const topControlCheck = { ...args };
     delete topControlCheck.timeout_sec;
+    delete topControlCheck.summarize_receipt_schema;
+    if (topControlCheck.params && typeof topControlCheck.params === "object" && !Array.isArray(topControlCheck.params)) {
+      const { receipt_schema: _ignoredParamSchema, ...cleanParams } = topControlCheck.params;
+      topControlCheck.params = cleanParams;
+    }
+    if (Array.isArray(topControlCheck.steps)) {
+      topControlCheck.steps = topControlCheck.steps.map((st) => {
+        if (!st || typeof st !== "object" || Array.isArray(st)) return st;
+        const { receipt_schema: _ignoredStepSchema, ...cleanStep } = st;
+        return cleanStep;
+      });
+    }
     const forbiddenTop = controlKeysIn(topControlCheck);
     if (forbiddenTop.length) {
       throw makeToolError(
@@ -1561,6 +1628,22 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         baseTpl.to = (Array.isArray(args.to) ? args.to : [args.to]).map((x) => String(x || "").trim()).filter(Boolean);
         delete baseTpl.steps;
       }
+      if (args.trigger === null) {
+        body.trigger = null;
+        delete baseTpl.trigger;
+      } else if (args.trigger !== undefined) {
+        baseTpl.trigger = args.trigger;
+      }
+      if (args.notify_rule === null) {
+        delete baseTpl.notify_rule;
+      } else if (args.notify_rule !== undefined) {
+        baseTpl.notify_rule = args.notify_rule;
+      }
+      if (args.summarize_receipt_schema === null) {
+        delete baseTpl.summarize_receipt_schema;
+      } else if (args.summarize_receipt_schema !== undefined) {
+        baseTpl.summarize_receipt_schema = args.summarize_receipt_schema;
+      }
       for (const k of SCHEDULE_TEMPLATE_KEYS) {
         if (args[k] === undefined) continue;
         if (k === "input_text" || k === "summarize_by" || k === "summarize_prompt" || k === "summarize_model" || k === "model" || k === "workspace") {
@@ -1597,6 +1680,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     return {
       ok: true,
       ...resSch,
+      ...(resSch.hook ? { hook: withMcpFullHookUrl(resSch.hook, ctx) } : {}),
       schedule: enriched,
     };
   }

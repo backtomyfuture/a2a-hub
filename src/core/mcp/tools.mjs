@@ -368,7 +368,7 @@ const LEADER_TOOLS = [
   },
   {
     name: "a2a_inspect",
-    description: "只读巡检(不写水位):overview|task|context|workflow",
+    description: "只读巡检(不写水位):overview|task|context|workflow|schedule_hook",
     annotations: {
       title: "高频只读巡检",
       readOnlyHint: true,
@@ -379,10 +379,11 @@ const LEADER_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        view: { type: "string", enum: ["overview", "task", "context", "workflow"], description: "视图" },
+        view: { type: "string", enum: ["overview", "task", "context", "workflow", "schedule_hook"], description: "视图" },
         task_id: { type: "string", description: "task必填" },
         context_id: { type: "string", description: "context必填" },
         run_id: { type: "string", description: "流程ID" },
+        schedule_id: { type: "string", description: "schedule_hook必填" },
         id: { type: "string", description: "简写ID" },
       },
       additionalProperties: false,
@@ -438,7 +439,7 @@ const LEADER_TOOLS = [
   },
   {
     name: "a2a_create_schedule",
-    description: "建/改定时(enabled:false停)。hub为1~6步steps/to+summarize_by;总管hub>=30m,禁改他人edge(403 edge_self_managed)",
+    description: "建/改定时或事件触发器(trigger,rotate_hook_token)。hub为1~6步steps/to+summarize_by;总管cron>=30m,禁改他人edge(403 edge_self_managed)",
     annotations: {
       title: "新建或更新定时任务",
       readOnlyHint: false,
@@ -459,6 +460,10 @@ const LEADER_TOOLS = [
         timezone: { type: "string", description: "时区" },
         grace_sec: { type: "number", description: "宽限秒" },
         summary: { type: "string", description: "说明" },
+        trigger: {
+          type: ["object", "null"],
+          description: '事件触发器(null转Cron):{type:"event",debounce_sec,debounce_mode,dedup_window_sec,max_wait_sec,allowed_actions}',
+        },
         steps: {
           type: "array",
           minItems: 1,
@@ -474,6 +479,8 @@ const LEADER_TOOLS = [
               model: { type: "string", description: "模型" },
               thinking_level: THINKING_LEVEL_PROP,
               workspace: WORKSPACE_PROP,
+              receipt_schema: { type: "object", description: "步Schema" },
+              gate_rule: { type: "object", description: "步门控" },
             },
             required: ["agents"],
             additionalProperties: false,
@@ -490,6 +497,14 @@ const LEADER_TOOLS = [
         summarize_prompt: { type: "string", description: "汇总指令" },
         summarize_model: { type: "string", description: "汇总模型" },
         summarize_thinking_level: THINKING_LEVEL_PROP,
+        summarize_receipt_schema: {
+          type: ["object", "null"],
+          description: "汇总回执Schema",
+        },
+        notify_rule: {
+          type: ["object", "null"],
+          description: '终态提醒(null清空):{source:"data"|"text",field,op,value,mode,title,message_field}',
+        },
         coordinator: COORDINATOR_SCHEMA_PROP,
         title: { type: "string", description: "标题" },
         input_text: { type: "string", description: "指令" },
@@ -504,6 +519,7 @@ const LEADER_TOOLS = [
         triggerable: { type: "boolean", description: "edge可触发" },
         enabled: { type: "boolean", description: "启用" },
         run_now: { type: "boolean", description: "立即运行" },
+        rotate_hook_token: { type: "boolean", description: "轮换事件令牌(需schedule_id)" },
       },
       additionalProperties: false,
     },

@@ -117,7 +117,8 @@ function validateToolArguments(toolName, entry, rawArgs) {
       checkArgs.steps = checkArgs.steps.map((st) => {
         if (!st || typeof st !== "object" || Array.isArray(st)) return st;
         const copy = { ...st };
-        for (const ck of controlKeysIn(copy)) delete copy[ck];
+        const { receipt_schema: _ignoredStepSchema, ...restForControl } = copy;
+        for (const ck of controlKeysIn(restForControl)) delete copy[ck];
         if (copy.gate !== undefined && typeof copy.gate !== "boolean") delete copy.gate;
         return copy;
       });

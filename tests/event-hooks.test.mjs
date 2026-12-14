@@ -17,6 +17,7 @@ import {
   verifyHookToken,
 } from "../src/core/event-hooks.mjs";
 import { makeHttpError } from "../src/core/errors.mjs";
+import { sanitizeAlertDetail } from "../src/core/notifier.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { hashToken } from "../src/store/db.mjs";
 import { createHookRouteHandler } from "../src/server/routes/hooks.mjs";
@@ -174,45 +175,344 @@ test("event hooks lifecycle, never missed, HTTP/MCP Leader read-only and owner-o
     assert.equal(mcpItem.hook_token, undefined);
     assert.equal(mcpItem.hook_url, undefined);
 
-    // Leader cannot view hook token, rotate, create/modify/delete/trigger/ack event hooks
-    await assert.rejects(() => muse.get("/api/v1/schedules/wifi-checkin/hook"), (e) => e.status === 403 && e.code === "owner_required");
-    await assert.rejects(() => muse.post("/api/v1/schedules/wifi-checkin/rotate-hook-token", {}), (e) => e.status === 403 && e.code === "owner_required");
+    // Leader can view hook token, rotate, create/modify/trigger/ack/delete event hooks (list endpoints stay secret-free)
+    const leaderHookView = await muse.get("/api/v1/schedules/wifi-checkin/hook");
+    assert.equal(leaderHookView.hook.token, created.hook.token);
+    assert.equal(leaderHookView.hook.url, created.hook.url);
+    assert.equal(leaderHookView.hook.key_version, 1);
+
+    const leaderRotated = await muse.post("/api/v1/schedules/wifi-checkin/rotate-hook-token", {});
+    assert.equal(leaderRotated.hook.key_version, 2);
+    assert.notEqual(leaderRotated.hook.token, created.hook.token);
+    const oldFireAfterLeaderRotate = await rawHttp(`${rt.url}/api/v1/hooks/wifi-checkin`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${created.hook.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "stale_check" }),
+    });
+    assert.equal(oldFireAfterLeaderRotate.status, 404);
+    const newFireAfterLeaderRotate = await rawHttp(`${rt.url}/api/v1/hooks/wifi-checkin`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${leaderRotated.hook.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "fresh_check" }),
+    });
+    assert.equal(newFireAfterLeaderRotate.status, 202);
+
+    const museCreated = await muse.post("/api/v1/schedules", {
+      id: "muse-hook",
+      name: "Muse Event",
+      task_template: { trigger: { type: "event", debounce_sec: 0 }, to: "worker-evt", input_text: "leader hook" },
+    });
+    assert.equal(museCreated.ok, true);
+    assert.ok(museCreated.hook?.token?.startsWith("ah_hk_"));
+    assert.equal(museCreated.schedule.created_by, "muse");
+
+    const museUpdated = await muse.put("/api/v1/schedules/wifi-checkin", {
+      name: "Muse 更新名称",
+      task_template: { trigger: { type: "event", debounce_sec: 10 }, to: "worker-evt", input_text: "updated by leader" },
+    });
+    assert.equal(museUpdated.schedule.name, "Muse 更新名称");
+    assert.equal(museUpdated.schedule.updated_by, "muse");
+    assert.equal(museUpdated.hook.token, leaderRotated.hook.token);
+
+    // Leader manual trigger, ack & delete on event triggers work; Edge with event trigger stays blocked
+    const museTrig = await muse.post("/api/v1/schedules/wifi-checkin/trigger", {});
+    assert.equal(museTrig.ok, true);
+    assert.equal(museTrig.tasks.length, 1);
+    assert.equal(museTrig.tasks[0].from_node, "muse");
+    await worker.claimTask(museTrig.tasks[0].id);
+    await worker.complete(museTrig.tasks[0].id, { summary: "muse trigger done" });
+    const museAck = await muse.post("/api/v1/schedules/wifi-checkin/ack", {});
+    assert.equal(museAck.ok, true);
     await assert.rejects(
       () =>
         muse.post("/api/v1/schedules", {
-          id: "muse-hook",
-          name: "Muse Event",
+          id: "bad-edge-hook",
+          agent_id: "worker-evt",
+          driver: "edge",
           task_template: { trigger: { type: "event" }, to: "worker-evt" },
         }),
-      (e) => e.status === 403 && e.code === "owner_required"
+      (e) => e.status === 403 && e.code === "forbidden"
     );
     await assert.rejects(
       () =>
-        muse.put("/api/v1/schedules/wifi-checkin", {
-          name: "篡改名称",
+        muse.post("/api/v1/schedules", {
+          id: "bad-own-edge-hook",
+          agent_id: "muse",
+          driver: "edge",
           task_template: { trigger: { type: "event" }, to: "worker-evt" },
         }),
-      (e) => e.status === 403 && e.code === "owner_required"
+      (e) => e.status === 400 && e.code === "event_trigger_requires_hub"
     );
-    await assert.rejects(() => muse.post("/api/v1/schedules/wifi-checkin/trigger", {}), (e) => e.status === 403 && e.code === "owner_required");
-    await assert.rejects(() => muse.post("/api/v1/schedules/wifi-checkin/ack", {}), (e) => e.status === 403 && e.code === "owner_required");
-    await assert.rejects(() => muse.del("/api/v1/schedules/wifi-checkin"), (e) => e.status === 403 && e.code === "owner_required");
 
-    // Worker and device are also forbidden
+    // Worker and device are STILL strictly forbidden on all event hook endpoints
     await assert.rejects(() => worker.get("/api/v1/schedules/wifi-checkin/hook"), (e) => e.status === 403);
     await assert.rejects(() => device.get("/api/v1/schedules/wifi-checkin/hook"), (e) => e.status === 403);
+    await assert.rejects(() => worker.post("/api/v1/schedules/wifi-checkin/rotate-hook-token", {}), (e) => e.status === 403);
+    await assert.rejects(() => device.post("/api/v1/schedules/wifi-checkin/rotate-hook-token", {}), (e) => e.status === 403);
     await assert.rejects(
       () => worker.post("/api/v1/schedules", { name: "x", task_template: { trigger: { type: "event" }, to: "worker-evt" } }),
       (e) => e.status === 403
     );
+    await assert.rejects(
+      () => worker.put("/api/v1/schedules/wifi-checkin", { name: "hijack", task_template: { trigger: { type: "event" }, to: "worker-evt" } }),
+      (e) => e.status === 403
+    );
+    await assert.rejects(() => worker.post("/api/v1/schedules/wifi-checkin/trigger", {}), (e) => e.status === 403);
+    await assert.rejects(() => worker.post("/api/v1/schedules/wifi-checkin/ack", {}), (e) => e.status === 403);
+    await assert.rejects(() => worker.del("/api/v1/schedules/wifi-checkin"), (e) => e.status === 403);
+    await assert.rejects(() => device.post("/api/v1/schedules/wifi-checkin/trigger", {}), (e) => e.status === 403);
+    await assert.rejects(() => device.del("/api/v1/schedules/wifi-checkin"), (e) => e.status === 403);
 
-    // Owner manual trigger & delete work cleanly
+    // Worker MCP does not expose a2a_inspect or a2a_create_schedule
+    const workerOAuthTok = issueTestOAuthToken(rt.store, "worker-evt");
+    const workerMcpList = await mcpCall(rt.url, workerOAuthTok, "tools/list", {});
+    assert.equal(workerMcpList.tools.some((t) => t.name === "a2a_inspect" || t.name === "a2a_create_schedule"), false);
+
+    // Leader deletes one and Owner triggers/deletes the other cleanly
+    await muse.del("/api/v1/schedules/muse-hook");
+    assert.equal(rt.store.getSchedule("__hub__", "muse-hook"), null);
     const trig = await owner.post("/api/v1/schedules/wifi-checkin/trigger", {});
     assert.equal(trig.ok, true);
     assert.equal(trig.tasks.length, 1);
 
-    await owner.del("/api/v1/schedules/wifi-checkin");
+    await muse.del("/api/v1/schedules/wifi-checkin");
     assert.equal(rt.store.getSchedule("__hub__", "wifi-checkin"), null);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Leader & Controller MCP event hook CRUD, schedule_hook read-only inspect, rotate_hook_token, audit alerts, and coordinator bound-round block", async () => {
+  const dir = makeTempDir("a2a-hook-mcp-rbac-");
+  const ownerToken = "ah_hook_mcp_owner";
+  const sentAlerts = [];
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    withDeviceDaemon: false,
+    env: {
+      AH_API_TOKEN: ownerToken,
+      AH_NOTIFY_ON: "action",
+      AH_BARK_URL: "https://bark.example.test/push",
+    },
+  });
+  rt.notifier.fetchFn = async (_url, init) => {
+    sentAlerts.push(JSON.parse(init.body));
+    return { ok: true, status: 200 };
+  };
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: ownerToken });
+    const museReg = await owner.post("/api/v1/agents", { id: "muse", name: "Muse", role: "leader", platform: "muse" });
+    const workerReg = await owner.post("/api/v1/agents", { id: "worker-mcp", name: "Worker MCP", role: "worker", platform: "generic-http" });
+    rt.store.createAgent({ id: "ctl-mcp", name: "Claude Code Ctl", kind: "controller", enabled: true });
+
+    const muse = new GatewayClient(rt.url, { token: museReg.token });
+    const worker = new GatewayClient(rt.url, { token: workerReg.token });
+    const museOAuthTok = issueTestOAuthToken(rt.store, "muse");
+    const ctlOAuthTok = issueTestOAuthToken(rt.store, "ctl-mcp");
+
+    // 1) Leader creates event trigger via MCP (bypasses 30m cron guardrail, returns hook, supports schema with command property & notify_rule)
+    const mcpCreated = await mcpCall(rt.url, museOAuthTok, "tools/call", {
+      name: "a2a_create_schedule",
+      arguments: {
+        schedule_id: "mcp-checkin",
+        name: "MCP 下班事件检查",
+        trigger: { type: "event", debounce_sec: 15, debounce_mode: "sliding", dedup_window_sec: 60, max_wait_sec: 120 },
+        steps: [
+          {
+            name: "检查打卡",
+            agents: ["worker-mcp"],
+            receipt_schema: {
+              type: "object",
+              required: ["need_checkin", "command"],
+              properties: { need_checkin: { type: "boolean" }, command: { type: "string" } },
+            },
+          },
+        ],
+        input_text: "检查企业微信打卡记录",
+        notify_rule: { source: "data", field: "need_checkin", op: "eq", value: true, mode: "any" },
+      },
+    });
+    assert.equal(mcpCreated.isError, false);
+    const tokV1 = mcpCreated.structuredContent.hook?.token;
+    assert.ok(tokV1?.startsWith("ah_hk_"));
+    assert.equal(mcpCreated.structuredContent.hook.key_version, 1);
+    assert.ok(mcpCreated.structuredContent.hook.url.endsWith("/api/v1/hooks/mcp-checkin"));
+    assert.equal(mcpCreated.structuredContent.schedule.trigger_type, "event");
+
+    // 2) Lists remain completely secret-free
+    const mcpList = await mcpCall(rt.url, ctlOAuthTok, "tools/call", { name: "a2a_list_schedules", arguments: {} });
+    const listed = mcpList.structuredContent.schedules.find((s) => s.id === "mcp-checkin");
+    assert.ok(listed);
+    assert.equal(listed.hook, undefined);
+    assert.equal(listed.hook_token, undefined);
+    assert.equal(listed.hook_url, undefined);
+    assert.equal(listed.task_template?.trigger?.token_salt, undefined);
+
+    // 3) Read-only a2a_inspect(view="schedule_hook") returns URL+token without advancing watermark or last_seen_at
+    const seenBefore = rt.store.getAgent("muse").last_seen_at;
+    const wmBefore = rt.store.getWatermark("muse");
+    const ctlWmBefore = rt.store.getWatermark("ctl-mcp");
+    const inspected = await mcpCall(rt.url, museOAuthTok, "tools/call", {
+      name: "a2a_inspect",
+      arguments: { view: "schedule_hook", schedule_id: "mcp-checkin" },
+    });
+    assert.equal(inspected.isError, false);
+    assert.equal(inspected.structuredContent.view, "schedule_hook");
+    assert.equal(inspected.structuredContent.hook.token, tokV1);
+    assert.equal(rt.store.getAgent("muse").last_seen_at, seenBefore, "schedule_hook 只读巡检不得更新 last_seen_at");
+    assert.equal(rt.store.getWatermark("muse"), wmBefore, "schedule_hook 只读巡检不得推进水位");
+
+    const ctlInspected = await mcpCall(rt.url, ctlOAuthTok, "tools/call", {
+      name: "a2a_inspect",
+      arguments: { view: "schedule_hook", schedule_id: "mcp-checkin" },
+    });
+    assert.equal(ctlInspected.isError, false);
+    assert.equal(ctlInspected.structuredContent.hook.token, tokV1);
+    assert.equal(rt.store.getWatermark("ctl-mcp"), ctlWmBefore);
+
+    // Missing schedule_id fails 400 missing_schedule_id
+    const missingHookId = await mcpCall(rt.url, ctlOAuthTok, "tools/call", {
+      name: "a2a_inspect",
+      arguments: { view: "schedule_hook" },
+    });
+    assert.equal(missingHookId.isError, true);
+    assert.equal(JSON.parse(missingHookId.content[0].text).error, "missing_schedule_id");
+
+    // 4) Controller rotates token via a2a_create_schedule(rotate_hook_token: true); mixed edit rejected
+    const mixedRot = await mcpCall(rt.url, ctlOAuthTok, "tools/call", {
+      name: "a2a_create_schedule",
+      arguments: { schedule_id: "mcp-checkin", rotate_hook_token: true, name: "不允许混传" },
+    });
+    assert.equal(mixedRot.isError, true);
+    assert.equal(JSON.parse(mixedRot.content[0].text).error, "invalid_arguments");
+
+    const ctlRotated = await mcpCall(rt.url, ctlOAuthTok, "tools/call", {
+      name: "a2a_create_schedule",
+      arguments: { schedule_id: "mcp-checkin", rotate_hook_token: true },
+    });
+    assert.equal(ctlRotated.isError, false);
+    const tokV2 = ctlRotated.structuredContent.hook?.token;
+    assert.ok(tokV2?.startsWith("ah_hk_"));
+    assert.notEqual(tokV2, tokV1);
+    assert.equal(ctlRotated.structuredContent.hook.key_version, 2);
+
+    const oldTokRes = await rawHttp(`${rt.url}/api/v1/hooks/mcp-checkin`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokV1}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "k1" }),
+    });
+    assert.equal(oldTokRes.status, 404);
+    const newTokRes = await rawHttp(`${rt.url}/api/v1/hooks/mcp-checkin`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokV2}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "k2" }),
+    });
+    assert.equal(newTokRes.status, 202);
+
+    // 5) Audit notifications fired for create & rotation and NEVER leak any ah_hk_* token
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(sentAlerts.some((a) => String(a.title || "").includes("总管新建了定时任务") && String(a.body || "").includes("事件触发")));
+    assert.ok(sentAlerts.some((a) => String(a.title || "").includes("总管轮换了事件触发器令牌") && String(a.body || "").includes("v2")));
+    for (const a of sentAlerts) {
+      const serialized = JSON.stringify(a);
+      assert.equal(serialized.includes("ah_hk_"), false, "审计通知绝不可泄露 ah_hk_* 令牌");
+      assert.equal(serialized.includes(tokV1), false);
+      assert.equal(serialized.includes(tokV2), false);
+    }
+
+    // 5b) Hyphenated base64url ah_* tokens must be fully redacted without leaving a suffix,
+    // and agent_id=<self>, driver="hub" create/update must return full hook.url
+    assert.equal(
+      sanitizeAlertDetail("err: ah_hk_abc-def_123-xyz and ah_oa_foo-bar-baz!"),
+      "err: ah_[REDACTED] and ah_[REDACTED]!"
+    );
+    const selfHubCreated = await muse.post("/api/v1/schedules", {
+      id: "self-hub-ev",
+      agent_id: "muse",
+      driver: "hub",
+      name: "tok ah_hk_abc-def_123-xyz",
+      task_template: { trigger: { type: "event", debounce_sec: 0 }, to: "worker-mcp" },
+    });
+    assert.equal(selfHubCreated.hook?.path, "/api/v1/hooks/self-hub-ev");
+    assert.ok(selfHubCreated.hook?.url?.startsWith("http://"), "agent_id=<self>, driver=hub 创建应返回完整 hook.url");
+    assert.ok(selfHubCreated.hook?.url?.endsWith("/api/v1/hooks/self-hub-ev"));
+    assert.ok(selfHubCreated.hook?.token?.startsWith("ah_hk_"));
+
+    const selfHubUpdated = await muse.put("/api/v1/schedules/self-hub-ev", {
+      agent_id: "muse",
+      driver: "hub",
+      name: "tok2 ah_hk_upd-987-xyz",
+      task_template: { trigger: { type: "event", debounce_sec: 5 }, to: "worker-mcp" },
+    });
+    assert.ok(selfHubUpdated.hook?.url?.startsWith("http://"), "agent_id=<self>, driver=hub 更新应返回完整 hook.url");
+
+    await new Promise((r) => setTimeout(r, 25));
+    const alertBlob = JSON.stringify(sentAlerts);
+    assert.equal(alertBlob.includes("abc-def"), false, "含连字符的 ah_ 令牌后缀绝不可泄露");
+    assert.equal(alertBlob.includes("123-xyz"), false);
+    assert.equal(alertBlob.includes("upd-987"), false);
+    assert.ok(alertBlob.includes("ah_[REDACTED]"));
+
+    const delSelfHub = await muse.del("/api/v1/schedules/self-hub-ev?agent_id=muse");
+    assert.equal(delSelfHub.ok, true);
+
+    // 6) Coordinator bound-round guardrail still blocks Leader create/rotate/ack while bound
+    const coordDispatch = await owner.post("/api/v1/tasks", {
+      to: "muse",
+      title: "Coordinator Guardrail Test",
+      input_text: "test bound guardrail",
+      coordinator: { enabled: true, max_rounds: 3, max_subtasks: 3, allowed_agents: ["worker-mcp"] },
+    });
+    const roundTaskId = coordDispatch.tasks[0].id;
+    const roundCtxId = coordDispatch.context_id;
+    await assert.rejects(
+      () => muse.post("/api/v1/schedules", { id: "blocked-ev", name: "Blocked", task_template: { trigger: { type: "event" }, to: "worker-mcp" } }),
+      (e) => e.status === 409 && e.code === "coordinator_active_round_bound"
+    );
+    await assert.rejects(
+      () => muse.post("/api/v1/schedules/mcp-checkin/rotate-hook-token", {}),
+      (e) => e.status === 409 && e.code === "coordinator_active_round_bound"
+    );
+    await assert.rejects(
+      () => muse.post("/api/v1/schedules/mcp-checkin/ack", {}),
+      (e) => e.status === 409 && e.code === "coordinator_active_round_bound"
+    );
+    const blockedMcpRotate = await mcpCall(rt.url, museOAuthTok, "tools/call", {
+      name: "a2a_create_schedule",
+      arguments: { schedule_id: "mcp-checkin", rotate_hook_token: true },
+    });
+    assert.equal(blockedMcpRotate.isError, true);
+    assert.equal(JSON.parse(blockedMcpRotate.content[0].text).error, "coordinator_active_round_bound");
+    await owner.post(`/api/v1/threads/${encodeURIComponent(roundCtxId)}/coordinator/stop`, { root_task_id: roundTaskId, reason: "test done" });
+
+    // 7) HTTP event -> cron too short fails 400, then MCP event -> cron conversion + delete
+    await assert.rejects(
+      () => muse.put("/api/v1/schedules/mcp-checkin", { trigger: null, every: "1m" }),
+      (e) => e.status === 400 && e.code === "leader_interval_too_short"
+    );
+    const toCron = await mcpCall(rt.url, ctlOAuthTok, "tools/call", {
+      name: "a2a_create_schedule",
+      arguments: { schedule_id: "mcp-checkin", trigger: null, every: "60m" },
+    });
+    assert.equal(toCron.isError, false);
+    assert.equal(toCron.structuredContent.schedule.trigger_type, "cron");
+    assert.equal(toCron.structuredContent.hook, undefined);
+
+    const hookMissingAfterConv = await mcpCall(rt.url, museOAuthTok, "tools/call", {
+      name: "a2a_inspect",
+      arguments: { view: "schedule_hook", schedule_id: "mcp-checkin" },
+    });
+    assert.equal(hookMissingAfterConv.isError, true);
+    assert.equal(JSON.parse(hookMissingAfterConv.content[0].text).error, "not_found");
+
+    const delMcp = await mcpCall(rt.url, museOAuthTok, "tools/call", {
+      name: "a2a_delete_schedule",
+      arguments: { schedule_id: "mcp-checkin" },
+    });
+    assert.equal(delMcp.isError, false);
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

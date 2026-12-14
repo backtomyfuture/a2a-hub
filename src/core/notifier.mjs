@@ -38,7 +38,7 @@ export function sanitizeAlertDetail(raw, maxLen = 160) {
   const redacted = String(raw || "")
     .replace(/\r\n?/g, "\n")
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
-    .replace(/\bah_[A-Za-z0-9_]+\b/g, "ah_[REDACTED]")
+    .replace(/\bah_[A-Za-z0-9_-]+/g, "ah_[REDACTED]")
     .replace(/([?&](?:token|access_token|api_key|key|secret|password)=)[^&\s]+/gi, "$1[REDACTED]")
     .replace(/((?:token|api_key|secret|password)\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
   const flat = stripMarkdownText(redacted);
@@ -206,10 +206,14 @@ export class ExternalNotifier {
         paused: "暂停了",
         resumed: "恢复了",
         deleted: "删除了",
+        rotated_hook_token: "轮换了事件令牌",
       };
       const verb = actionVerbMap[event.action] || "变更了";
       const base = typeof this.hubUrlResolver === "function" ? String(this.hubUrlResolver() || "").replace(/\/+$/, "") : "";
-      const title = `a2a-hub · 总管${verb}定时任务`;
+      const title =
+        event.action === "rotated_hook_token"
+          ? "a2a-hub · 总管轮换了事件触发器令牌"
+          : `a2a-hub · 总管${verb}定时任务`;
       const actorLabel = sanitizeAlertDetail(event.actorName || event.actorId || "-", 60);
       const schLabel = sanitizeAlertDetail(event.scheduleName || event.scheduleId || "-", 80);
       const descLabel = sanitizeAlertDetail(event.scheduleDesc || "-", 120);

@@ -106,7 +106,10 @@ Content-Type: application/json
   2. 不要把整件事直接派给自己当黑盒。
   3. 想让中台看得更细，就拆更多步（最多 6 步 + 可选收尾），而不是在自己那一步里偷偷派单。
   4. 中台定时触发的任务不会出现在 Leader 的更新拉取（`a2a_check_updates`）里；想巡检静默定时的结果，调用 `a2a_list_schedules` 或 `a2a_inspect`（`overview` / `workflow`）。
-- **删除与立即运行**：`DELETE /api/v1/schedules/<id>`（MCP：`a2a_delete_schedule`）与 `POST /api/v1/schedules/<id>/trigger`（MCP：`a2a_run_schedule_now`）。总管对中台定时的新建、修改、暂停、恢复与删除会实时推送通知告知机主，触发任务的 `from_node` 记为真实操作者。
-- **≥ 30 分钟防刷护栏**：为防止高频误触发耗尽额度，总管新建、修改排期或恢复启用中台定时时，最小相邻触发间隔必须不少于 **30 分钟**（含跨午夜与多时段 Cron 表达式相邻间隔校验，如 `*/5 * * * *`、`0,15,30,45 * * * *` 均会被 `400 leader_interval_too_short` 拒绝）；更高频定时请提醒机主在控制台设置。修改高频定时的名称或暂停（未改排期且未从暂停恢复）不受拦截。
+- **删除与立即运行**：`DELETE /api/v1/schedules/<id>`（MCP：`a2a_delete_schedule`）与 `POST /api/v1/schedules/<id>/trigger`（MCP：`a2a_run_schedule_now`）。总管对中台定时（含事件触发器与令牌轮换）的新建、修改、暂停、恢复、轮换与删除会实时推送审计通知告知机主（通知绝不包含 `ah_hk_*` 令牌），触发任务的 `from_node` 记为真实操作者。
+- **事件推送触发器与 Webhook 令牌管理**：机主与总管（Leader / 控制端）均可创建、修改、启用/暂停、立即触发、消红或删除 `driver="hub"` 事件触发器，并查看或轮换专用 `ah_hk_*` 令牌（`GET /api/v1/schedules` 与 `a2a_list_schedules` 列表响应始终脱敏不含令牌）：
+  - REST：创建/修改 `POST /api/v1/schedules` / `PUT /api/v1/schedules/<id>`（在 `task_template` 传 `trigger: { type: "event", debounce_sec, debounce_mode, dedup_window_sec, max_wait_sec, allowed_actions }`、步级 `receipt_schema` 与终态 `notify_rule`；响应返回 `hook`）、查看令牌 `GET /api/v1/schedules/<id>/hook`、轮换令牌 `POST /api/v1/schedules/<id>/rotate-hook-token`。
+  - MCP：使用 `a2a_create_schedule` 传入 `trigger`（`null` 可转回 Cron）、`notify_rule`、`summarize_receipt_schema` 或步骤内 `receipt_schema`/`gate_rule` 创建与修改并直接获取返回 `hook`；使用 `a2a_inspect(view="schedule_hook", schedule_id="<id>")` 只读查询完整 URL 与令牌（不写水位）；使用 `a2a_create_schedule({ schedule_id: "<id>", rotate_hook_token: true })` 轮换令牌。
+- **≥ 30 分钟防刷护栏**：为防止高频误触发耗尽额度，总管新建、修改排期或恢复启用中台 Cron 定时时，最小相邻触发间隔必须不少于 **30 分钟**（含跨午夜与多时段 Cron 表达式相邻间隔校验，如 `*/5 * * * *`、`0,15,30,45 * * * *` 均会被 `400 leader_interval_too_short` 拒绝；事件触发器跳过 Cron 间隔检查）；更高频 Cron 定时请提醒机主在控制台设置。修改高频定时的名称或暂停（未改排期且未从暂停恢复）不受拦截。
 - **Edge 自管定时只读铁律**：`driver = "edge"` 的外部自管定时仅能由对应 Agent 自行维护并统一通过 `/api/v1/schedules/<id>/runs` 上报打卡，**总管与中台不可直接修改、暂停、触发、消红或删除他人 Edge 定时**（调用会返回 `403 edge_self_managed`）。如需调整某 Agent 的自管定时，请调用 `a2a_dispatch_task`（或 `POST /api/v1/tasks`）派发任务给该 Agent，让它自行修改并重新上报。
 - 这组 MCP 工具只对 Leader / 控制端 / 机主可见，执行员的 `tools/list` 中不会出现。

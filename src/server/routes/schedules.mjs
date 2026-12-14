@@ -96,7 +96,7 @@ export async function handleScheduleRoutes(ctx) {
 
     if (targetAgentId) {
       if (!requireSelfOrOwner(res, actor, targetAgentId, "无权创建其他 Agent 的定时条目")) return true;
-      const resSch = schedules.upsertForAgent(targetAgentId, makeEdgeSlug(body), body, { actor });
+      const resSch = withFullHookUrl(schedules.upsertForAgent(targetAgentId, makeEdgeSlug(body), body, { actor }), ctx);
       return sendJson(res, 201, { ok: true, ...resSch });
     }
 
@@ -200,7 +200,7 @@ export async function handleScheduleRoutes(ctx) {
 
   m = /^\/api\/v1\/schedules\/([A-Za-z0-9._-]+)\/hook$/.exec(pathname);
   if (method === "GET" && m) {
-    if (!requireOwner(res, actor)) return true;
+    if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可查看事件触发器令牌", "owner_or_leader_required")) return true;
     const hook = schedules.getHookAccessInfo(decodeURIComponent(m[1]), { actor });
     const wrapped = withFullHookUrl({ hook }, ctx);
     return sendJson(res, 200, { ok: true, hook: wrapped.hook });
@@ -208,7 +208,7 @@ export async function handleScheduleRoutes(ctx) {
 
   m = /^\/api\/v1\/schedules\/([A-Za-z0-9._-]+)\/rotate-hook-token$/.exec(pathname);
   if (method === "POST" && m) {
-    if (!requireOwner(res, actor)) return true;
+    if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可轮换事件触发器令牌", "owner_or_leader_required")) return true;
     const rotated = withFullHookUrl(schedules.rotateHookToken(decodeURIComponent(m[1]), { actor }), ctx);
     return sendJson(res, 200, { ok: true, ...rotated });
   }
@@ -252,7 +252,7 @@ export async function handleScheduleRoutes(ctx) {
     if (targetAgentId) {
       if (!requireSelfOrOwner(res, actor, targetAgentId, "无权修改其他 Agent 的定时条目")) return true;
       if (method === "PUT") {
-        const resSch = schedules.upsertForAgent(targetAgentId, scheduleId, body, { actor });
+        const resSch = withFullHookUrl(schedules.upsertForAgent(targetAgentId, scheduleId, body, { actor }), ctx);
         return sendJson(res, 200, { ok: true, ...resSch });
       }
       const ok = schedules.deleteForAgent(targetAgentId, scheduleId, { actor });
