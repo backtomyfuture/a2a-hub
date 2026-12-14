@@ -811,7 +811,7 @@ function loadHookDetailAndUpdate(sch, root, refreshFn) {
       if (!hookPanel) return;
       hookPanel.innerHTML = renderHookTabHtml(curSch, null, {
         isTokenVisible: hookTokenVisible.has(curSch.id),
-        loadError: err?.message || "请求失败（仅机主可查看或轮换触发器令牌）",
+        loadError: err?.message || "请求失败（仅机主或总管可查看或轮换触发器令牌）",
       });
       bindHookPanelEvents(hookPanel, curSch, root, refreshFn);
     });

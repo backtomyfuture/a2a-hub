@@ -176,70 +176,7 @@
             ]
           },
           "effective_steps": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "additionalProperties": true,
-              "properties": {
-                "key": {
-                  "type": "string"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "is_summarize": {
-                  "type": "boolean"
-                },
-                "agents": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                },
-                "targets": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "properties": {
-                      "agent_id": {
-                        "type": "string"
-                      },
-                      "effective_model": {
-                        "type": "string"
-                      },
-                      "model_source": {
-                        "type": "string"
-                      },
-                      "effective_thinking": {
-                        "type": "string"
-                      },
-                      "thinking_source": {
-                        "type": "string"
-                      },
-                      "model_valid": {
-                        "type": "boolean"
-                      }
-                    },
-                    "required": [
-                      "agent_id",
-                      "effective_model",
-                      "model_source",
-                      "effective_thinking",
-                      "thinking_source",
-                      "model_valid"
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "key",
-                "name",
-                "is_summarize",
-                "agents",
-                "targets"
-              ]
-            }
+            "type": "array"
           },
           "has_invalid_model": {
             "type": "boolean"
@@ -250,6 +187,33 @@
         },
         "required": [
           "id"
+        ]
+      },
+      "hook": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "schedule_id": {
+            "type": "string"
+          },
+          "key_version": {
+            "type": "number"
+          },
+          "path": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schedule_id",
+          "key_version",
+          "path",
+          "token"
         ]
       },
       "task": {
@@ -586,7 +550,8 @@
           "overview",
           "task",
           "context",
-          "workflow"
+          "workflow",
+          "schedule_hook"
         ]
       },
       "summary": {
@@ -868,6 +833,36 @@
       "timeline": {
         "type": "array"
       },
+      "schedule_id": {
+        "type": "string"
+      },
+      "hook": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "schedule_id": {
+            "type": "string"
+          },
+          "key_version": {
+            "type": "number"
+          },
+          "path": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schedule_id",
+          "key_version",
+          "path",
+          "token"
+        ]
+      },
       "next_action_hint": {
         "type": "string"
       }
@@ -943,6 +938,19 @@
           "run",
           "workflow_run",
           "tasks"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "view": {
+            "const": "schedule_hook"
+          }
+        },
+        "required": [
+          "view",
+          "hook"
         ]
       }
     ]
@@ -1049,70 +1057,7 @@
               ]
             },
             "effective_steps": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "additionalProperties": true,
-                "properties": {
-                  "key": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "is_summarize": {
-                    "type": "boolean"
-                  },
-                  "agents": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  },
-                  "targets": {
-                    "type": "array",
-                    "items": {
-                      "type": "object",
-                      "additionalProperties": true,
-                      "properties": {
-                        "agent_id": {
-                          "type": "string"
-                        },
-                        "effective_model": {
-                          "type": "string"
-                        },
-                        "model_source": {
-                          "type": "string"
-                        },
-                        "effective_thinking": {
-                          "type": "string"
-                        },
-                        "thinking_source": {
-                          "type": "string"
-                        },
-                        "model_valid": {
-                          "type": "boolean"
-                        }
-                      },
-                      "required": [
-                        "agent_id",
-                        "effective_model",
-                        "model_source",
-                        "effective_thinking",
-                        "thinking_source",
-                        "model_valid"
-                      ]
-                    }
-                  }
-                },
-                "required": [
-                  "key",
-                  "name",
-                  "is_summarize",
-                  "agents",
-                  "targets"
-                ]
-              }
+              "type": "array"
             },
             "has_invalid_model": {
               "type": "boolean"
@@ -1469,70 +1414,7 @@
             ]
           },
           "effective_steps": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "additionalProperties": true,
-              "properties": {
-                "key": {
-                  "type": "string"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "is_summarize": {
-                  "type": "boolean"
-                },
-                "agents": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                },
-                "targets": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "properties": {
-                      "agent_id": {
-                        "type": "string"
-                      },
-                      "effective_model": {
-                        "type": "string"
-                      },
-                      "model_source": {
-                        "type": "string"
-                      },
-                      "effective_thinking": {
-                        "type": "string"
-                      },
-                      "thinking_source": {
-                        "type": "string"
-                      },
-                      "model_valid": {
-                        "type": "boolean"
-                      }
-                    },
-                    "required": [
-                      "agent_id",
-                      "effective_model",
-                      "model_source",
-                      "effective_thinking",
-                      "thinking_source",
-                      "model_valid"
-                    ]
-                  }
-                }
-              },
-              "required": [
-                "key",
-                "name",
-                "is_summarize",
-                "agents",
-                "targets"
-              ]
-            }
+            "type": "array"
           },
           "has_invalid_model": {
             "type": "boolean"

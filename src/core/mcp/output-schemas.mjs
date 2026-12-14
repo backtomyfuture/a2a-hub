@@ -55,33 +55,24 @@ const fileObject = objectOpen({
   size: { type: "number" },
 }, ["id", "uri", "name", "size"]);
 
-const effectiveStepTargetObject = objectOpen({
-  agent_id: { type: "string" },
-  effective_model: { type: "string" },
-  model_source: { type: "string" },
-  effective_thinking: { type: "string" },
-  thinking_source: { type: "string" },
-  model_valid: { type: "boolean" },
-}, ["agent_id", "effective_model", "model_source", "effective_thinking", "thinking_source", "model_valid"]);
-
-const effectiveStepObject = objectOpen({
-  key: { type: "string" },
-  name: { type: "string" },
-  is_summarize: { type: "boolean" },
-  agents: { type: "array", items: { type: "string" } },
-  targets: { type: "array", items: effectiveStepTargetObject },
-}, ["key", "name", "is_summarize", "agents", "targets"]);
-
 const scheduleObject = objectOpen({
   id: { type: "string" },
   agent_id: { type: "string" },
   enabled: { type: "boolean" },
   next_expected_at: numberOrNull,
   last_run: { type: ["object", "null"] },
-  effective_steps: { type: "array", items: effectiveStepObject },
+  effective_steps: { type: "array" },
   has_invalid_model: { type: "boolean" },
   legacy_top_level_ignored: { type: "boolean" },
 }, ["id"]);
+
+const hookAccessObject = objectOpen({
+  schedule_id: { type: "string" },
+  key_version: { type: "number" },
+  path: { type: "string" },
+  url: { type: "string" },
+  token: { type: "string" },
+}, ["schedule_id", "key_version", "path", "token"]);
 
 const workflowObject = objectOpen({
   id: { type: "string" },
@@ -182,7 +173,7 @@ export const MCP_OUTPUT_SCHEMAS = {
   a2a_inspect: {
     ...objectOpen({
       ok: { type: "boolean" },
-      view: { type: "string", enum: ["overview", "task", "context", "workflow"] },
+      view: { type: "string", enum: ["overview", "task", "context", "workflow", "schedule_hook"] },
       summary: { type: "string" },
       healthy: { type: "boolean" },
       counts: { type: "object" },
@@ -208,6 +199,8 @@ export const MCP_OUTPUT_SCHEMAS = {
       thread: threadObject,
       tasks: { type: "array", items: taskObject },
       timeline: { type: "array" },
+      schedule_id: { type: "string" },
+      hook: hookAccessObject,
       next_action_hint: { type: "string" },
     }, ["ok", "view"]),
     oneOf: [
@@ -215,6 +208,7 @@ export const MCP_OUTPUT_SCHEMAS = {
       objectOpen({ view: { const: "task" } }, ["view", "from_node", "mine", "state", "receipt_text", "attachments", "task"]),
       objectOpen({ view: { const: "context" } }, ["view", "thread", "tasks", "timeline"]),
       objectOpen({ view: { const: "workflow" } }, ["view", "run", "workflow_run", "tasks"]),
+      objectOpen({ view: { const: "schedule_hook" } }, ["view", "hook"]),
     ],
   },
 
@@ -233,6 +227,7 @@ export const MCP_OUTPUT_SCHEMAS = {
   a2a_create_schedule: objectOpen({
     ok: { type: "boolean" },
     schedule: scheduleObject,
+    hook: hookAccessObject,
     task: taskOrNull,
     tasks: { type: "array", items: taskObject },
     workflow_run: workflowObject,

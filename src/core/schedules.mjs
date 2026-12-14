@@ -1102,8 +1102,16 @@ export class ScheduleService {
 
   _emitLeaderChanged(actor, action, sch) {
     if (!this._isLeader(actor) || !sch) return;
-    const human = formatCronSummary(sch);
-    const scheduleDesc = sch.cron_expr && human !== sch.cron_expr ? `${human} (${sch.cron_expr})` : human;
+    let scheduleDesc;
+    if (isEventTriggerSchedule(sch)) {
+      const trig = sch.task_template?.trigger || {};
+      const deb = Math.max(0, Math.trunc(Number(trig.debounce_sec || 0)));
+      const ver = Math.max(1, Math.trunc(Number(trig.key_version || 1)));
+      scheduleDesc = deb > 0 ? `事件触发 · 防抖 ${deb}s (v${ver})` : `事件触发 · 即时 (v${ver})`;
+    } else {
+      const human = formatCronSummary(sch);
+      scheduleDesc = sch.cron_expr && human !== sch.cron_expr ? `${human} (${sch.cron_expr})` : human;
+    }
     this.store.emitChange({
       type: "schedule.leader_changed",
       seq: this.store.nextSeq(),
@@ -1188,8 +1196,8 @@ export class ScheduleService {
         body.task_template.trigger !== undefined &&
         body.task_template.trigger !== null
       );
-    if (touchesEventTrigger && !isOwner) {
-      throw makeHttpError("事件触发型自动化仅限机主创建、修改或删除", 403, "owner_required");
+    if (touchesEventTrigger && !isOwner && !isLeader) {
+      throw makeHttpError("事件触发型自动化仅限机主或总管 Agent (Leader) 创建、修改或删除", 403, "owner_or_leader_required");
     }
     const targetDriver =
       agentId === HUB_SCHEDULE_OWNER
@@ -1218,6 +1226,9 @@ export class ScheduleService {
       } else if (existing?.driver === "edge") {
         throw makeHttpError("外部自管定时不可直接转为中台派发定时", 403, this._isAgentLeader(actor) ? "edge_self_managed" : "forbidden");
       }
+    }
+    if (!isHubTarget && touchesEventTrigger) {
+      throw makeHttpError("仅中台派发 (driver=hub) 支持事件触发器", 400, "event_trigger_requires_hub");
     }
 
     if (body.task_template && typeof body.task_template === "object" && !Array.isArray(body.task_template)) {
@@ -1694,7 +1705,7 @@ export class ScheduleService {
     // ≥30 分钟防刷护栏：总管新建、排期发生实际变更或从暂停恢复启用时，校验最小相邻触发间隔。
     // 若修改机主高频定时的非排期字段（如改名、暂停，即使重传了相同排期字段），则跳过护栏不误拦。
     const isLeaderActor = this._isLeader(actor);
-    if (driver === "hub" && isLeaderActor && (!existing || timingChanged || resumedFromPaused)) {
+    if (driver === "hub" && !isEventTrigger && isLeaderActor && (!existing || timingChanged || resumedFromPaused)) {
       const effectiveMinInterval = parsedCron
         ? Math.min(
             minCronIntervalMin(parsedCron, now, timezone),
@@ -2022,7 +2033,7 @@ export class ScheduleService {
 
     const savedSchedule = this.store.getSchedule(agentId, scheduleId);
     const hookAccess =
-      savedSchedule && isEventTriggerSchedule(savedSchedule) && this.serverSecret && this._isOwner(actor)
+      savedSchedule && isEventTriggerSchedule(savedSchedule) && this.serverSecret && (this._isOwner(actor) || this._isLeader(actor))
         ? this._buildHookAccess(savedSchedule)
         : null;
     return {
@@ -2059,9 +2070,7 @@ export class ScheduleService {
   }
 
   getHookAccessInfo(scheduleId, { actor = null } = {}) {
-    if (!this._isOwner(actor)) {
-      throw makeHttpError("仅机主可查看或轮换事件触发器令牌", 403, "owner_required");
-    }
+    this._assertHubActor(actor, "仅机主或总管 Agent (Leader) 可查看事件触发器令牌");
     const existing = this._findHubSchedule(scheduleId);
     if (!existing || !isEventTriggerSchedule(existing)) {
       throw makeHttpError(`事件触发器不存在: ${scheduleId}`, 404, "not_found");
@@ -2070,9 +2079,10 @@ export class ScheduleService {
   }
 
   rotateHookToken(scheduleId, { actor = null, now = Date.now() } = {}) {
-    if (!this._isOwner(actor)) {
-      throw makeHttpError("仅机主可查看或轮换事件触发器令牌", 403, "owner_required");
-    }
+    this._assertHubActor(actor, "仅机主或总管 Agent (Leader) 可轮换事件触发器令牌");
+    this.taskService?.coordinatorService?.assertAgentNotBoundByCoordinator(actor, {
+      actionLabel: "轮换事件触发器令牌",
+    });
     if (!this.serverSecret) {
       throw makeHttpError("Hub 未配置 serverSecret，无法轮换事件触发器令牌", 500, "missing_server_secret");
     }
@@ -2101,6 +2111,9 @@ export class ScheduleService {
         },
         { eventType: "schedule.updated", includeActorScope: false }
       );
+      if (this._isLeader(actor)) {
+        this._emitLeaderChanged(actor, "rotated_hook_token", updated);
+      }
       return {
         schedule: this._presentSchedule(updated),
         hook: this._buildHookAccess(updated),
@@ -2560,9 +2573,6 @@ export class ScheduleService {
       if (this._findEdgeSchedule(scheduleId)) throw this._edgeSelfManagedError();
       throw makeHttpError(`中台定时条目不存在: ${scheduleId}`, 404, "not_found");
     }
-    if (isEventTriggerSchedule(existing) && !this._isOwner(opts.actor)) {
-      throw makeHttpError("事件触发型自动化仅限机主操作", 403, "owner_required");
-    }
     return this.triggerNow(existing.agent_id, existing.id, opts);
   }
 
@@ -2576,9 +2586,6 @@ export class ScheduleService {
     if (!existing) {
       if (this._findEdgeSchedule(scheduleId)) throw this._edgeSelfManagedError();
       throw makeHttpError(`中台定时条目不存在: ${scheduleId}`, 404, "not_found");
-    }
-    if (isEventTriggerSchedule(existing) && !this._isOwner(opts.actor)) {
-      throw makeHttpError("事件触发型自动化仅限机主操作", 403, "owner_required");
     }
     const tpl = existing.task_template && typeof existing.task_template === "object" ? existing.task_template : {};
     if (!tpl.check) {
@@ -2657,13 +2664,13 @@ export class ScheduleService {
 
   ackHubSchedule(scheduleId, opts = {}) {
     this._assertHubActor(opts.actor);
+    this.taskService?.coordinatorService?.assertAgentNotBoundByCoordinator(opts.actor, {
+      actionLabel: "消除中台定时告警",
+    });
     const existing = this._findHubSchedule(scheduleId);
     if (!existing) {
       if (this._findEdgeSchedule(scheduleId)) throw this._edgeSelfManagedError();
       throw makeHttpError(`中台定时条目不存在: ${scheduleId}`, 404, "not_found");
-    }
-    if (isEventTriggerSchedule(existing) && !this._isOwner(opts.actor)) {
-      throw makeHttpError("事件触发型自动化仅限机主操作", 403, "owner_required");
     }
     return this.acknowledge(existing.agent_id, existing.id, opts);
   }
@@ -3725,9 +3732,6 @@ export class ScheduleService {
       const sch = this.store.getSchedule(agentId, scheduleId);
       if (!sch) throw makeHttpError(`定时条目不存在: ${scheduleId}`, 404, "not_found");
       if (actor && !this._isOwner(actor)) {
-        if (isEventTriggerSchedule(sch)) {
-          throw makeHttpError("事件触发型自动化仅限机主操作", 403, "owner_required");
-        }
         if (sch.driver === "hub") {
           this._assertHubActor(actor, "仅机主或总管 Agent (Leader) 可消除中台定时告警");
         } else {
@@ -3856,9 +3860,6 @@ export class ScheduleService {
       if (!existing) return false;
       const isOwner = this._isOwner(actor);
       const isLeader = this._isLeader(actor);
-      if (isEventTriggerSchedule(existing) && !isOwner) {
-        throw makeHttpError("事件触发型自动化仅限机主创建、修改或删除", 403, "owner_required");
-      }
       if (existing.driver === "hub") {
         if (!isOwner && !isLeader) {
           throw makeHttpError("仅机主或总管 Agent (Leader) 可删除中台派发 (driver=hub) 的定时任务", 403, "owner_or_leader_required");
