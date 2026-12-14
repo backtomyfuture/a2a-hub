@@ -1451,6 +1451,12 @@ export class DeviceDaemon {
     const rememberReceipt = () => {
       if (runDir) markHubReceipt({ configDir: this.configDir, taskId: task.id, runDir });
     };
+    const rawReceiptSchema =
+      task.params?.receipt_schema && typeof task.params.receipt_schema === "object" && !Array.isArray(task.params.receipt_schema)
+        ? task.params.receipt_schema
+        : null;
+    const effectiveOutputModeFor = (runRes) =>
+      runRes?.warm && runRes?.protocol === "claude-stream-json" ? "jsonl" : outputMode;
     const runWorkerProcess = async (execCmd, useArgPrompt, stdinBody, curRunDir, resumeSessionId = "", runSignal = hb.signal) => {
       streamedOutputRing.clear();
       const taskEnv = {
@@ -1466,7 +1472,9 @@ export class DeviceDaemon {
       const warmProtocol = String(
         worker.warm_protocol || (worker.transport_mode === "ndjson-stdio" ? "ndjson-stdio" : "")
       ).trim();
-      if (warmProtocol && this.warmPool?.enabled && this.runner === runDetachedCommand) {
+      const bypassWarmForWorktree = requestedIsolation === "worktree" || Boolean(wtInfo);
+      const bypassWarmForSchema = Boolean(rawReceiptSchema);
+      if (warmProtocol && this.warmPool?.enabled && this.runner === runDetachedCommand && !bypassWarmForWorktree && !bypassWarmForSchema) {
         const warmRes = await this.warmPool.execute({
           worker: workerForRender,
           prompt: stdinBody,
@@ -1492,6 +1500,9 @@ export class DeviceDaemon {
           return warmRes;
         }
         this.logger.debug?.(`[device-daemon] 热池回退冷执行 (${worker.key}): ${warmRes.reason || "fallback"}`);
+      } else if (warmProtocol && this.warmPool?.enabled && (bypassWarmForWorktree || bypassWarmForSchema)) {
+        const skipReason = bypassWarmForWorktree ? "worktree_isolation" : "receipt_schema";
+        this.logger.debug?.(`[device-daemon] 跳过热池走冷执行 (${worker.key}): ${skipReason}`);
       }
       return await this.runner(
         execCmd,
@@ -1590,10 +1601,6 @@ export class DeviceDaemon {
         }
         t3ProjectEnsured = true;
       }
-      const rawReceiptSchema =
-        task.params?.receipt_schema && typeof task.params.receipt_schema === "object" && !Array.isArray(task.params.receipt_schema)
-          ? task.params.receipt_schema
-          : null;
       let normalizedReceiptSchema = null;
       let schemaFilePath = "";
       let schemaJsonStr = "";
@@ -1671,7 +1678,7 @@ export class DeviceDaemon {
           if (pendingAckSteerIds.length > 0) void hb.flush?.();
           steerRestartCount += 1;
           ran = true;
-          const activeSess = parseCliOutput(res.stdout, res.stderr, { outputMode }).sessionId || streamedSessionId || effectivePrevSessionId;
+          const activeSess = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) }).sessionId || streamedSessionId || effectivePrevSessionId;
           if (activeSess) effectivePrevSessionId = activeSess;
           const useResumeForSteer = Boolean(activeSess && effectiveResumeCmd);
           const steerBlock = [
@@ -1725,7 +1732,7 @@ export class DeviceDaemon {
       // 仅在进程非零退出或结构化解析明确报错时，才检查是否为过期会话并降级重建；绝不对 exit 0 正常成功输出触发重跑。
       // thread ... not found 仅匹配 thread 语义的 CLI（t3/codex/amp），避免误伤其他 CLI 的测试/代码文本。
       if (!hb.isAborted() && canResume && worker.command) {
-        const firstParsed = parseCliOutput(res.stdout, res.stderr, { outputMode });
+        const firstParsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
         const failedResume = res.code !== 0 || Boolean(firstParsed.isError);
         if (failedResume) {
           const errPool = `${firstParsed.isError ? firstParsed.text : ""}\n${res.stderr || ""}`;
@@ -1737,6 +1744,7 @@ export class DeviceDaemon {
               `[device-daemon] 会话 ${effectivePrevSessionId} 已失效，清除旧会话并新建线程重试任务 ${task.id}`
             );
             this.sessionStore.delete(task.context_id, worker.key);
+            this.warmPool?.evictByContext?.(worker.key, task.context_id, "stale_session");
             effectivePrevSessionId = "";
             streamedSessionId = "";
             if (effectiveWorkspaceDir && !t3ProjectEnsured && typeof this.ensureT3ProjectFn === "function") {
@@ -1838,7 +1846,7 @@ export class DeviceDaemon {
         }
       };
 
-      const parsed = parseCliOutput(res.stdout, res.stderr, { outputMode });
+      const parsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
       const resolvedSessionId = parsed.sessionId || streamedSessionId || "";
       const activeSessionId = resolvedSessionId || effectivePrevSessionId || "";
       const isNeedsInput = computeIsNeedsInput(res, parsed);
@@ -1851,7 +1859,7 @@ export class DeviceDaemon {
       if (!hb.isAborted() && pendingRestartSteers.length > 0 && steerRestartCount < 5) {
         const ranLateSteer = await drainPendingRestartSteers();
         if (ranLateSteer) {
-          finalParsed = parseCliOutput(res.stdout, res.stderr, { outputMode });
+          finalParsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
           const lateResolvedSessionId = finalParsed.sessionId || streamedSessionId || "";
           finalActiveSessionId = lateResolvedSessionId || effectivePrevSessionId || activeSessionId;
           finalIsNeedsInput = computeIsNeedsInput(res, finalParsed);
@@ -1899,10 +1907,7 @@ export class DeviceDaemon {
         latestTextForCatch = text;
         latestWorkerMetaForCatch = buildWorkerMeta();
 
-        const declaredReceiptSchema =
-          task.params?.receipt_schema && typeof task.params.receipt_schema === "object"
-            ? task.params.receipt_schema
-            : null;
+        const declaredReceiptSchema = rawReceiptSchema;
         let completeData;
         let extractedTransfer = null;
         let schemaPassed = true;
@@ -1977,7 +1982,7 @@ export class DeviceDaemon {
             );
             saveTaskRunLogs(runDir, repairRes);
             if (!hb.isAborted()) {
-              const repairParsed = parseCliOutput(repairRes.stdout, repairRes.stderr, { outputMode });
+              const repairParsed = parseCliOutput(repairRes.stdout, repairRes.stderr, { outputMode: effectiveOutputModeFor(repairRes) });
               if (repairRes.code === 0 && !repairParsed.isError && !repairParsed.needsInput && repairParsed.text) {
                 text = repairParsed.text;
                 finalParsed = {
@@ -2093,7 +2098,7 @@ export class DeviceDaemon {
         if (!String(res.stdout || "").trim() && ringText) {
           res = { ...res, stdout: ringText };
           saveTaskRunLogs(runDir, res);
-          finalParsed = parseCliOutput(res.stdout, res.stderr, { outputMode });
+          finalParsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
           const recoveredSessionId = finalParsed.sessionId || streamedSessionId || "";
           if (recoveredSessionId) finalActiveSessionId = recoveredSessionId;
         }
