@@ -222,6 +222,13 @@ export const api = {
       `/api/v1/schedules/${encodeURIComponent(scheduleId)}${agentId && agentId !== "__hub__" ? `?agent_id=${encodeURIComponent(agentId)}` : ""}`,
       { method: "DELETE" }
     ),
+  getScheduleHook: (scheduleId) =>
+    apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}/hook`),
+  rotateScheduleHookToken: (scheduleId) =>
+    apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}/rotate-hook-token`, {
+      method: "POST",
+      body: {},
+    }),
 
   getSettings: () => apiFetch("/api/v1/admin/settings"),
   listControllers: () => apiFetch("/api/v1/admin/controllers"),

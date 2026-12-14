@@ -4231,3 +4231,1031 @@ test("Coordinator Web UX 回归: 协议噪音默认折叠、过程树跳过与�
   assert.ok(customSchedHtml.includes('<details class="adv-details" open>'), "存在非默认配置时应自动展开护栏面板");
   assert.ok(customSchedHtml.includes("最多 10 轮 · 12 个子任务"), "自定义参数下护栏摘要应动态展示真实数值");
 });
+
+test("Web Console Event Hooks UI: formatHumanSchedule, 列表筛选与徽章, 表单编排/切换/校验, 弹窗创建跳转抽屉, 令牌显隐/轮换与防竞态", async () => {
+  const { setState, store } = await import("../src/web/state.js");
+  const { api } = await import("../src/web/api.js");
+  const { formatHumanSchedule } = await import("../src/web/cron-human.js");
+  const { renderSchedulesView } = await import("../src/web/views/schedules.js");
+  const {
+    bindHubFormEvents,
+    buildHubSchedulePayload,
+    createHubFormDraft,
+  } = await import("../src/web/components/schedule-form.js");
+  const { renderScheduleModal, resetScheduleModalState } = await import("../src/web/components/schedule-modal.js");
+  const {
+    clearScheduleDrawerCache,
+    refreshScheduleDrawerStatus,
+    renderScheduleDrawer,
+  } = await import("../src/web/components/schedule-drawer.js");
+
+  const origDoc = globalThis.document;
+  const origConfirm = globalThis.confirm;
+  const origCreateSchedule = api.createSchedule;
+  const origGetScheduleHook = api.getScheduleHook;
+  const origRotateScheduleHookToken = api.rotateScheduleHookToken;
+
+  globalThis.document = {
+    getElementById: () => null,
+    createElement: () => ({ className: "", textContent: "", style: {}, remove() {}, setAttribute() {}, focus() {}, select() {} }),
+    body: { appendChild() {} },
+    execCommand: () => true,
+  };
+
+  try {
+    // 1) formatHumanSchedule 处理事件触发（不再误回退为「每 1 小时」）
+    assert.equal(formatHumanSchedule({ driver: "hub", trigger_type: "event", task_template: { trigger: { type: "event", debounce_sec: 0 } } }), "事件触发 · 即时");
+    assert.equal(formatHumanSchedule({ driver: "hub", trigger_type: "event", task_template: { trigger: { type: "event", debounce_sec: 30 } } }), "事件触发 · 防抖 30s");
+
+    const agents = [
+      { id: "mac--wecom", name: "企微检查", kind: "device-worker", device_id: "mac", enabled: true, online: true },
+      { id: "muse", name: "Muse", kind: "cloud", platform: "muse", role: "leader", enabled: true, online: true },
+    ];
+    const devices = [{ id: "mac", name: "Mac mini", enabled: true, online: true }];
+    const eventSch = {
+      id: "checkin-evening",
+      agent_id: "__hub__",
+      name: "下班离开打卡检查",
+      driver: "hub",
+      cron_expr: "",
+      interval_min: 60,
+      timezone: "Asia/Shanghai",
+      trigger_type: "event",
+      pending_hooks_count: 2,
+      resolved_targets: ["mac--wecom"],
+      enabled: true,
+      health: "healthy",
+      recent_runs: [
+        { state: "debounced_canceled", created_at: Date.now() - 60_000, summary: "防抖窗口内已取消" },
+        { state: "dropped_overlap", created_at: Date.now() - 30_000, summary: "重叠超时" },
+        { state: "completed", created_at: Date.now() - 10_000, context_id: "ctx_ev_1", summary: "检查完成" },
+      ],
+      task_template: {
+        trigger: {
+          type: "event",
+          debounce_sec: 30,
+          debounce_mode: "fixed",
+          dedup_window_sec: 300,
+          max_wait_sec: 120,
+          allowed_actions: ["fire", "cancel"],
+          key_version: 2,
+        },
+        steps: [
+          {
+            agents: ["mac--wecom"],
+            workspace: "work-1",
+            receipt_schema: {
+              type: "object",
+              required: ["need_checkin", "reason"],
+              properties: { need_checkin: { type: "boolean" }, reason: { type: "string" } },
+            },
+          },
+        ],
+        notify_rule: {
+          source: "data",
+          field: "need_checkin",
+          op: "eq",
+          value: true,
+          mode: "any",
+          title: "⚠️ 打卡提醒",
+          message_field: "reason",
+        },
+        input_text: "检查今日下班打卡状态",
+      },
+    };
+    const cronSch = {
+      id: "daily-summary",
+      agent_id: "__hub__",
+      name: "每日汇总",
+      driver: "hub",
+      cron_expr: "0 9 * * *",
+      interval_min: 1440,
+      timezone: "Asia/Shanghai",
+      trigger_type: "cron",
+      resolved_targets: ["muse"],
+      enabled: true,
+      health: "healthy",
+      recent_runs: [],
+      task_template: { steps: [{ agents: ["muse"] }], input_text: "汇总" },
+    };
+
+    // 2) schedules.js 列表渲染（事件胶囊、挂起徽章、条件提醒标签、trajectory 标签）与筛选
+    setState({
+      scheduleFilter: "all",
+      scheduleGroupMode: "source",
+      scheduleSearch: "",
+      collapsedScheduleDeviceIds: [],
+      showScheduleModal: null,
+      selectedScheduleKey: null,
+      state: { hub_url: "https://hub.example.test", hub_timezone: "Asia/Shanghai", agents, devices, schedules: [eventSch, cronSch], playbooks: [] },
+    });
+    const listEl = mockContainer();
+    renderSchedulesView(listEl, async () => {});
+    assert.ok(listEl.innerHTML.includes('data-sch-filter="event"'), "应提供「事件触发」筛选芯片");
+    assert.ok(listEl.innerHTML.includes("事件触发 · 防抖 30s"));
+    assert.ok(listEl.innerHTML.includes("挂起 2 条") && listEl.innerHTML.includes("sch-pending-badge"));
+    assert.ok(listEl.innerHTML.includes("条件提醒"));
+    assert.ok(listEl.innerHTML.includes("防抖窗口内已取消") && listEl.innerHTML.includes("重叠等待超时丢弃"));
+    assert.equal(listEl.innerHTML.includes("每 1 小时"), false, "事件触发任务绝不能显示为「每 1 小时」");
+
+    setState({ scheduleFilter: "event" });
+    const filteredListEl = mockContainer();
+    renderSchedulesView(filteredListEl, async () => {});
+    assert.ok(filteredListEl.innerHTML.includes("checkin-evening"));
+    assert.equal(filteredListEl.innerHTML.includes("daily-summary"), false, "event 筛选应过滤掉普通 Cron 定时");
+
+    // 3) createHubFormDraft & buildHubSchedulePayload 往返与模式切换
+    setState({ scheduleFilter: "all" });
+    const createDraft = createHubFormDraft({ existing: null });
+    createDraft.triggerMode = "event";
+    createDraft.eventId = "morning-checkin";
+    createDraft.name = "早班检查";
+    createDraft.inputText = "检查上班打卡";
+    createDraft.eventTrigger = { debounceSec: "5", debounceMode: "fixed", dedupWindowSec: "300", maxWaitSec: "120", allowCancel: true };
+    createDraft.steps = [
+      {
+        name: "查企微",
+        agents: ["mac--wecom"],
+        instruction: "查状态",
+        gate: false,
+        model: "",
+        thinking_level: "",
+        workspace: "",
+        receiptSchemaText: JSON.stringify({ type: "object", required: ["need_checkin", "reason"] }),
+        gateRuleText: "",
+      },
+    ];
+    createDraft.notifyRule = {
+      enabled: true,
+      source: "data",
+      field: "need_checkin",
+      op: "eq",
+      valueText: "true",
+      mode: "any",
+      title: "⚠️ 忘打卡",
+      messageField: "reason",
+    };
+    createDraft.runAfterSave = true;
+
+    const eventPayload = buildHubSchedulePayload(createDraft, { isCreate: true });
+    assert.equal(eventPayload.id, "morning-checkin");
+    assert.equal(eventPayload.driver, "hub");
+    assert.equal(eventPayload.cron_expr, undefined);
+    assert.equal(eventPayload.every, undefined);
+    assert.equal(eventPayload.interval_min, undefined);
+    assert.equal(eventPayload.run, undefined, "事件触发器创建时不带 run: true");
+    assert.deepEqual(eventPayload.task_template.trigger, {
+      type: "event",
+      debounce_sec: 5,
+      debounce_mode: "fixed",
+      dedup_window_sec: 300,
+      max_wait_sec: 120,
+      allowed_actions: ["fire", "cancel"],
+    });
+    assert.deepEqual(eventPayload.task_template.notify_rule, {
+      source: "data",
+      field: "need_checkin",
+      op: "eq",
+      value: true,
+      mode: "any",
+      title: "⚠️ 忘打卡",
+      message_field: "reason",
+    });
+    assert.deepEqual(eventPayload.task_template.steps[0].receipt_schema, {
+      type: "object",
+      required: ["need_checkin", "reason"],
+    });
+
+    // 非法 receipt_schema JSON 应抛明确中文错误
+    createDraft.steps[0].receiptSchemaText = "{bad json";
+    assert.throws(() => buildHubSchedulePayload(createDraft, { isCreate: true }), /receipt_schema 不是合法 JSON/);
+    createDraft.steps[0].receiptSchemaText = JSON.stringify({ type: "object", required: ["need_checkin"] });
+
+    // Coordinator + Event Push 强制校验白名单
+    createDraft.steps = [{ name: "负责人", agents: ["muse"], instruction: "", gate: false, model: "", thinking_level: "", workspace: "", receiptSchemaText: "", gateRuleText: "" }];
+    createDraft.coordinator = { enabled: true, maxRounds: 8, maxSubtasks: 12, allowedAgents: [] };
+    assert.throws(() => buildHubSchedulePayload(createDraft, { isCreate: true }), /至少勾选 1 位允许总管调用的白名单 Agent/);
+    createDraft.coordinator.allowedAgents = ["mac--wecom"];
+    const coordEvPayload = buildHubSchedulePayload(createDraft, { isCreate: true });
+    assert.deepEqual(coordEvPayload.task_template.coordinator.allowed_agents, ["mac--wecom"]);
+
+    // 编辑既有事件触发器：回填保留 workspace/receipt_schema/notify_rule，且保存不带 cron 字段
+    const editEvDraft = createHubFormDraft({ existing: eventSch });
+    assert.equal(editEvDraft.triggerMode, "event");
+    assert.equal(editEvDraft.steps[0].workspace, "work-1");
+    assert.ok(editEvDraft.steps[0].receiptSchemaText.includes("need_checkin"));
+    assert.equal(editEvDraft.notifyRule.enabled, true);
+    const keepEvPayload = buildHubSchedulePayload(editEvDraft, { isCreate: false });
+    assert.equal(keepEvPayload.cron_expr, undefined);
+    assert.equal(keepEvPayload.task_template.steps[0].workspace, "work-1");
+    assert.equal(keepEvPayload.task_template.trigger.type, "event");
+
+    // 编辑将 event -> cron：必须发出 trigger: null 且补全周期字段
+    editEvDraft.triggerMode = "cron";
+    const evToCronPayload = buildHubSchedulePayload(editEvDraft, { isCreate: false });
+    assert.equal(evToCronPayload.trigger, null);
+    assert.equal(evToCronPayload.task_template.trigger, undefined);
+    assert.ok(evToCronPayload.cron_expr || evToCronPayload.every || evToCronPayload.interval_min);
+
+    // 编辑将 cron -> event：必须剥离 check 与 cron 字段
+    const cronDraft = createHubFormDraft({ existing: cronSch });
+    cronDraft.check.enabled = true;
+    cronDraft.triggerMode = "event";
+    const cronToEvPayload = buildHubSchedulePayload(cronDraft, { isCreate: false });
+    assert.equal(cronToEvPayload.cron_expr, undefined);
+    assert.equal(cronToEvPayload.task_template.check, undefined);
+    assert.equal(cronToEvPayload.task_template.trigger.type, "event");
+
+    // 4) schedule-modal 切换「事件推送 (Webhook)」关闭 runAfterSave 与 check，创建后缓存 hook 并自动打开抽屉 Webhook 接入页
+    function makeInteractiveHost() {
+      const listeners = new Map();
+      const slots = {
+        time: { innerHTML: "" },
+        check: { innerHTML: "" },
+        coord: { innerHTML: "" },
+        submitBtn: { textContent: "开启定时任务" },
+        runChk: { checked: true, disabled: false, addEventListener() {} },
+        notifySlot: { innerHTML: "" },
+        hookPanel: {
+          _html: "",
+          _btns: new Map(),
+          get innerHTML() { return this._html; },
+          set innerHTML(v) {
+            this._html = String(v ?? "");
+            this._btns = new Map();
+          },
+          querySelector(sel) {
+            if (sel === "#sch-hook-toggle-token" || sel === "#sch-hook-rotate-token" || sel === "#sch-hook-copy-token") {
+              if (!this._btns.has(sel)) {
+                this._btns.set(sel, {
+                  disabled: false,
+                  addEventListener: (ev, fn) => listeners.set(`panel:${sel}:${ev}`, fn),
+                });
+              }
+              return this._btns.get(sel);
+            }
+            return null;
+          },
+          querySelectorAll() { return []; },
+        },
+        pendingBadge: { textContent: "0 条挂起", className: "tag-subtle" },
+      };
+      let rawHtml = "";
+      return {
+        listeners,
+        slots,
+        get innerHTML() { return rawHtml; },
+        set innerHTML(v) { rawHtml = String(v ?? ""); },
+        querySelector(sel) {
+          if (sel === "[data-sch-time-slot]") return slots.time;
+          if (sel === "[data-sch-check-slot]") return slots.check;
+          if (sel === "[data-sch-coordinator-slot]") return slots.coord;
+          if (sel === "[data-sch-submit-btn]") return slots.submitBtn;
+          if (sel === "[data-sch-run-after]") return slots.runChk;
+          if (sel === "[data-sch-notify-slot]") return slots.notifySlot;
+          if (sel === "[data-sch-hook-panel]") return slots.hookPanel;
+          if (sel === "[data-sch-hook-pending]") return slots.pendingBadge;
+          if (sel === "#sch-modal-hub-form") return { addEventListener: (ev, fn) => listeners.set(`modal-form:${ev}`, fn) };
+          return null;
+        },
+        querySelectorAll(sel) {
+          if (sel === "[data-sch-trigger-mode]") {
+            return [
+              { getAttribute: () => "cron", addEventListener: (ev, fn) => listeners.set(`trig:cron:${ev}`, fn) },
+              { getAttribute: () => "event", addEventListener: (ev, fn) => listeners.set(`trig:event:${ev}`, fn) },
+            ];
+          }
+          return [];
+        },
+      };
+    }
+
+    resetScheduleModalState("hub");
+    const modalHost = makeInteractiveHost();
+    setState({ showScheduleModal: "hub", selectedScheduleKey: null });
+    renderScheduleModal(modalHost, async () => {});
+    assert.ok(modalHost.innerHTML.includes('data-sch-trigger-mode="event"'));
+    assert.ok(modalHost.innerHTML.includes('data-sch-notify-enabled'));
+
+    // 点击切换到 event 模式 -> runChk 应被禁用并取消勾选，submit 按钮文案切为「创建事件触发器」
+    modalHost.listeners.get("trig:event:click")?.();
+    assert.equal(modalHost.slots.runChk.checked, false);
+    assert.equal(modalHost.slots.runChk.disabled, true);
+    assert.equal(modalHost.slots.submitBtn.textContent, "创建事件触发器");
+    assert.ok(modalHost.slots.time.innerHTML.includes('data-sch-event-panel'));
+    assert.ok(modalHost.slots.check.innerHTML.includes('class="hidden"'));
+
+    // 模拟提交创建事件触发器：预热缓存并自动跳转 drawer 到 hook 标签
+    api.createSchedule = async () => ({
+      ok: true,
+      schedule: eventSch,
+      hook: {
+        schedule_id: "checkin-evening",
+        key_version: 2,
+        path: "/api/v1/hooks/checkin-evening",
+        url: "https://hub.example.test/api/v1/hooks/checkin-evening",
+        token: "ah_hk_secret_initial_token_value",
+      },
+    });
+    const evDraft = createHubFormDraft({ existing: null });
+    evDraft.triggerMode = "event";
+    evDraft.inputText = "测试检查";
+    evDraft.steps[0].agents = ["mac--wecom"];
+    // 验证通过 modal 宿主触发 submit 前先填入有效必填步骤后创建
+    const modalHost2 = makeInteractiveHost();
+    resetScheduleModalState("hub", { trigger: { type: "event", debounce_sec: 10 }, steps: [{ agents: ["mac--wecom"] }], input_text: "检查下班打卡" });
+    setState({ showScheduleModal: "hub", selectedScheduleKey: null });
+    renderScheduleModal(modalHost2, async () => {});
+    await modalHost2.listeners.get("modal-form:submit")({ preventDefault() {} });
+    assert.equal(store.showScheduleModal, null);
+    assert.equal(store.selectedScheduleKey, "__hub__:::checkin-evening");
+    assert.equal(store.scheduleDrawerTab, "hook");
+
+    // 5) 抽屉 Webhook 接入页：默认脱敏，点击显示才展示完整令牌，确认轮换立即刷新，以及并发 hookFetchSeq 防串扰
+    const drawerHost = makeInteractiveHost();
+    renderScheduleDrawer(drawerHost, async () => {});
+    assert.ok(drawerHost.innerHTML.includes('data-sch-drawer-tab="hook"'));
+    assert.ok(drawerHost.innerHTML.includes("ah_hk_••••••••••••"), "默认必须脱敏展示 Hook 令牌");
+    assert.equal(drawerHost.innerHTML.includes("ah_hk_secret_initial_token_value"), false, "隐藏状态下 DOM 不得包含明文令牌");
+
+    // 同步绑定事件并测试切换「显示令牌」与「轮换令牌」
+    const drawerHostSynced = makeInteractiveHost();
+    drawerHostSynced.slots.hookPanel.innerHTML = "";
+    // 清理缓存后通过 getScheduleHook 异步加载并测试竞态序号防护
+    clearScheduleDrawerCache();
+    let resolveFirstGet;
+    let resolveSecondGet;
+    let getCallIdx = 0;
+    api.getScheduleHook = () =>
+      new Promise((resolve) => {
+        getCallIdx += 1;
+        if (getCallIdx === 1) resolveFirstGet = resolve;
+        else resolveSecondGet = resolve;
+      });
+    const drawerRace = makeInteractiveHost();
+    renderScheduleDrawer(drawerRace, async () => {});
+    assert.ok(drawerRace.innerHTML.includes("正在加载 Webhook 地址与令牌"));
+    // 触发第 2 次加载（模拟切换/重刷），然后让第 1 次晚到返回：第 1 次响应必须被 hookFetchSeq 丢弃
+    renderScheduleDrawer(drawerRace, async () => {});
+    resolveFirstGet({ hook: { schedule_id: "checkin-evening", key_version: 1, url: "https://hub.example.test/api/v1/hooks/checkin-evening", token: "ah_hk_STALE_DO_NOT_SHOW" } });
+    await Promise.resolve();
+    assert.equal(drawerRace.slots.hookPanel.innerHTML.includes("版本 v1"), false, "过期 hookFetchSeq 响应不得覆盖最新抽屉面板");
+
+    resolveSecondGet({ hook: { schedule_id: "checkin-evening", key_version: 2, url: "https://hub.example.test/api/v1/hooks/checkin-evening", token: "ah_hk_FRESH_V2_TOKEN" } });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.ok(drawerRace.slots.hookPanel.innerHTML.includes("版本 v2"));
+    assert.equal(drawerRace.slots.hookPanel.innerHTML.includes("ah_hk_FRESH_V2_TOKEN"), false, "加载完默认仍脱敏");
+
+    // 点击「显示令牌」后明文可见
+    drawerRace.listeners.get("panel:#sch-hook-toggle-token:click")?.();
+    assert.ok(drawerRace.slots.hookPanel.innerHTML.includes("ah_hk_FRESH_V2_TOKEN"));
+    assert.ok(drawerRace.slots.hookPanel.innerHTML.includes("隐藏令牌"));
+
+    // 轮换令牌需要 confirm 确认后调用 rotateScheduleHookToken 并刷新为新令牌
+    globalThis.confirm = () => true;
+    let rotatedCalled = false;
+    api.rotateScheduleHookToken = async () => {
+      rotatedCalled = true;
+      return {
+        ok: true,
+        schedule: { ...eventSch, task_template: { ...eventSch.task_template, trigger: { ...eventSch.task_template.trigger, key_version: 3 } } },
+        hook: { schedule_id: "checkin-evening", key_version: 3, url: "https://hub.example.test/api/v1/hooks/checkin-evening", token: "ah_hk_ROTATED_V3_TOKEN" },
+      };
+    };
+    await drawerRace.listeners.get("panel:#sch-hook-rotate-token:click")?.();
+    assert.equal(rotatedCalled, true);
+    assert.ok(drawerRace.slots.hookPanel.innerHTML.includes("ah_hk_ROTATED_V3_TOKEN"));
+    assert.ok(drawerRace.slots.hookPanel.innerHTML.includes("版本 v3"));
+
+    // 长轮询状态刷新只就地更新挂起数，不破坏当前 Hook 面板
+    eventSch.pending_hooks_count = 5;
+    refreshScheduleDrawerStatus(drawerRace, async () => {});
+    assert.equal(drawerRace.slots.pendingBadge.textContent, "5 条挂起");
+    assert.equal(drawerRace.slots.pendingBadge.className, "sch-pending-badge");
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.confirm = origConfirm;
+    api.createSchedule = origCreateSchedule;
+    api.getScheduleHook = origGetScheduleHook;
+    api.rotateScheduleHookToken = origRotateScheduleHookToken;
+    clearScheduleDrawerCache();
+    setState({ showScheduleModal: null, selectedScheduleKey: null, scheduleDrawerTab: "run", scheduleFilter: "all", state: null });
+  }
+});
+
+test("Web Console Notify Rule & Trailing Gate: text 来源剥离旧 field、data 根值放行、标量/空白字符串类型无损往返与末步 gate_rule 保留", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const {
+    bindHubFormEvents,
+    buildHubSchedulePayload,
+    createHubFormDraft,
+    renderHubNotifyRuleSection,
+    renderHubStepsEditor,
+  } = await import("../src/web/components/schedule-form.js");
+
+  const origDoc = globalThis.document;
+  globalThis.document = { getElementById: () => null };
+
+  try {
+    const agents = [{ id: "mac--wecom", name: "企微", kind: "device-worker", device_id: "mac", enabled: true, online: true }];
+    setState({ state: { hub_timezone: "Asia/Shanghai", agents, devices: [], schedules: [], playbooks: [] } });
+
+    // 1) 从默认 data (field="need_checkin") 切换到 source="text" -> draft.field 清空且 payload 不得带 field
+    const switchDraft = createHubFormDraft({ existing: null });
+    switchDraft.inputText = "检查正文告警";
+    switchDraft.steps[0].agents = ["mac--wecom"];
+    switchDraft.notifyRule.enabled = true;
+    const listeners = new Map();
+    const notifySlot = { innerHTML: "" };
+    const formHost = {
+      innerHTML: "",
+      querySelector(sel) {
+        if (sel === "[data-sch-notify-slot]") return notifySlot;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === "[data-sch-notify-field]") {
+          return [
+            {
+              tagName: "SELECT",
+              getAttribute: () => "source",
+              addEventListener: (ev, fn) => listeners.set(`source:${ev}`, fn),
+            },
+          ];
+        }
+        return [];
+      },
+    };
+    bindHubFormEvents(formHost, switchDraft, { agents, devices: [], playbooks: [], isCreate: true });
+    listeners.get("source:change")?.({ target: { value: "text" } });
+    assert.equal(switchDraft.notifyRule.field, "", "切换为 receipt.text 后应清空残留 field");
+    switchDraft.notifyRule.op = "contains";
+    switchDraft.notifyRule.valueText = "ALERT";
+    const textPayload = buildHubSchedulePayload(switchDraft, { isCreate: true });
+    assert.deepEqual(textPayload.task_template.notify_rule, {
+      source: "text",
+      op: "contains",
+      value: "ALERT",
+      mode: "any",
+      message_field: "reason",
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(textPayload.task_template.notify_rule, "field"), false);
+
+    // 即使代码直接构造未触发 DOM 事件的脏草稿，buildHubSchedulePayload 在 text 下也不得写出 field
+    switchDraft.notifyRule.field = "need_checkin";
+    const cleanedPayload = buildHubSchedulePayload(switchDraft, { isCreate: true });
+    assert.equal(cleanedPayload.task_template.notify_rule.field, undefined);
+
+    // 2) source="data" 允许 field 留空（检查根值，如 op="truthy"）
+    const rootRuleDraft = createHubFormDraft({
+      existing: {
+        id: "root-rule",
+        name: "根值规则",
+        driver: "hub",
+        cron_expr: "0 9 * * *",
+        timezone: "Asia/Shanghai",
+        task_template: {
+          steps: [{ agents: ["mac--wecom"] }],
+          notify_rule: { source: "data", op: "truthy", mode: "any" },
+          input_text: "检查根值",
+        },
+      },
+    });
+    assert.ok(renderHubNotifyRuleSection(rootRuleDraft).includes("留空检查根值"));
+    const rootBuilt = buildHubSchedulePayload(rootRuleDraft, { isCreate: false });
+    assert.deepEqual(rootBuilt.task_template.notify_rule, {
+      source: "data",
+      op: "truthy",
+      mode: "any",
+    });
+
+    // 3) 标量类型 ("true" / "123" / 空白字符串 "  ") 往返不失真、不报错
+    for (const rawVal of ["true", "123", "  "]) {
+      const scalarExisting = {
+        id: "scalar-rt",
+        name: "标量保真",
+        driver: "hub",
+        cron_expr: "0 9 * * *",
+        timezone: "Asia/Shanghai",
+        task_template: {
+          steps: [{ agents: ["mac--wecom"] }],
+          notify_rule: { source: "data", field: "code", op: "eq", value: rawVal, mode: "any" },
+          input_text: "检查标量",
+        },
+      };
+      const untouchedDraft = createHubFormDraft({ existing: scalarExisting });
+      assert.equal(untouchedDraft.notifyRule.valueText, JSON.stringify(rawVal));
+      const untouchedBuilt = buildHubSchedulePayload(untouchedDraft, { isCreate: false });
+      assert.strictEqual(untouchedBuilt.task_template.notify_rule.value, rawVal, `未改动编辑应保留原始字符串 ${JSON.stringify(rawVal)}`);
+
+      // 即便用户重新编辑输入同等 JSON 字面量（或 contains 的纯空格），也必须保留字符串类型
+      untouchedDraft.notifyRule.valueTouched = true;
+      const touchedBuilt = buildHubSchedulePayload(untouchedDraft, { isCreate: false });
+      assert.strictEqual(touchedBuilt.task_template.notify_rule.value, rawVal, `编辑后也应保留字符串类型 ${JSON.stringify(rawVal)}`);
+    }
+
+    const wsContainsExisting = {
+      id: "ws-contains",
+      name: "空格包含",
+      driver: "hub",
+      cron_expr: "0 9 * * *",
+      timezone: "Asia/Shanghai",
+      task_template: {
+        steps: [{ agents: ["mac--wecom"] }],
+        notify_rule: { source: "text", op: "contains", value: "  ", mode: "any" },
+        input_text: "空格匹配",
+      },
+    };
+    const wsDraft = createHubFormDraft({ existing: wsContainsExisting });
+    wsDraft.notifyRule.valueTouched = true;
+    const wsBuilt = buildHubSchedulePayload(wsDraft, { isCreate: false });
+    assert.strictEqual(wsBuilt.task_template.notify_rule.value, "  ");
+
+    // 4) 末步且无收尾人时若已配置 gate_rule，渲染与保存均须保留而非静默丢弃
+    const trailingExisting = {
+      id: "trailing-gate",
+      name: "末步门控保留",
+      driver: "hub",
+      cron_expr: "0 9 * * *",
+      timezone: "Asia/Shanghai",
+      task_template: {
+        steps: [{ agents: ["mac--wecom"], gate_rule: { source: "data", field: "ok", op: "eq", value: false } }],
+        input_text: "单步门控",
+      },
+    };
+    const trailingDraft = createHubFormDraft({ existing: trailingExisting });
+    const stepsHtml = renderHubStepsEditor(trailingDraft, agents, [], []);
+    assert.ok(stepsHtml.includes('data-sch-step-gate-rule="0"'), "存在历史末步 gate_rule 时应渲染可见编辑框");
+    const trailingBuilt = buildHubSchedulePayload(trailingDraft, { isCreate: false });
+    assert.deepEqual(trailingBuilt.task_template.steps[0].gate_rule, { source: "data", field: "ok", op: "eq", value: false });
+  } finally {
+    globalThis.document = origDoc;
+    setState({ state: null });
+  }
+});
+
+test("Web Console Event Hook ID Collision: 新建同代号中台任务拦截覆盖，编辑放行且不误伤外部 Edge", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const { buildHubSchedulePayload, createHubFormDraft } = await import("../src/web/components/schedule-form.js");
+
+  const agents = [{ id: "mac--wecom", name: "企微", kind: "device-worker", device_id: "mac", enabled: true, online: true }];
+  setState({
+    state: {
+      hub_timezone: "Asia/Shanghai",
+      agents,
+      schedules: [
+        { id: "dup-1", agent_id: "__hub__", driver: "hub", name: "现有 Cron 任务" },
+        { id: "edge-1", agent_id: "mac--wecom", driver: "edge", name: "外部自管任务" },
+      ],
+    },
+  });
+
+  try {
+    const draft = createHubFormDraft({ existing: null });
+    draft.triggerMode = "event";
+    draft.inputText = "测试代号冲突";
+    draft.steps[0].agents = ["mac--wecom"];
+    draft.eventId = "dup-1";
+    assert.throws(() => buildHubSchedulePayload(draft, { isCreate: true }), /已存在同代号.*dup-1/);
+
+    // 编辑既有任务（isCreate: false）允许原 id 保存
+    const editBuilt = buildHubSchedulePayload(draft, { isCreate: false });
+    assert.equal(editBuilt.task_template.trigger.type, "event");
+
+    // 外部 Edge 同 id 不构成 Hub 覆盖冲突
+    draft.eventId = "edge-1";
+    const edgeBuilt = buildHubSchedulePayload(draft, { isCreate: true });
+    assert.equal(edgeBuilt.id, "edge-1");
+  } finally {
+    setState({ state: null });
+  }
+});
+
+test("Web Console Real HTTP Contract: 表单直出 Payload 对接真实 startHubRuntime 全往返零 400", async () => {
+  const { evaluateNotifyRule } = await import("../src/core/playbooks.mjs");
+  const { setState } = await import("../src/web/state.js");
+  const { buildHubSchedulePayload, createHubFormDraft } = await import("../src/web/components/schedule-form.js");
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-web-hook-e2e-"));
+  const ownerToken = "ah_web_hook_e2e_owner";
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: ownerToken },
+    withDeviceDaemon: false,
+  });
+
+  const apiCall = async (pathname, method = "GET", body = undefined) => {
+    const res = await fetch(`${rt.url}${pathname}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const json = await res.json().catch(() => ({}));
+    return { status: res.status, json };
+  };
+
+  try {
+    await apiCall("/api/v1/agents", "POST", { id: "worker-e2e", name: "Worker E2E", role: "worker", platform: "generic-http" });
+    await apiCall("/api/v1/agents", "POST", { id: "muse-e2e", name: "Muse E2E", role: "leader", platform: "muse" });
+
+    const agents = [
+      { id: "worker-e2e", name: "Worker E2E", kind: "cloud", role: "worker", enabled: true, online: true },
+      { id: "muse-e2e", name: "Muse E2E", kind: "cloud", role: "leader", enabled: true, online: true },
+    ];
+    setState({ state: { hub_timezone: "Asia/Shanghai", agents, schedules: [] } });
+
+    // 1) POST 创建事件触发器：含 receipt_schema、末步 gate_rule 与 text 来源 notify_rule（校验无隐藏 field 残留）
+    const createDraft = createHubFormDraft({ existing: null });
+    createDraft.triggerMode = "event";
+    createDraft.eventId = "e2e-checkin";
+    createDraft.name = "端到端打卡";
+    createDraft.inputText = "检查今日考勤打卡状态";
+    createDraft.eventTrigger = { debounceSec: "5", debounceMode: "fixed", dedupWindowSec: "60", maxWaitSec: "120", allowCancel: true };
+    createDraft.steps = [
+      {
+        name: "检查企微",
+        agents: ["worker-e2e"],
+        instruction: "返回打卡结果",
+        gate: false,
+        model: "",
+        thinking_level: "",
+        workspace: "",
+        receiptSchemaText: JSON.stringify({ type: "object", required: ["need_checkin", "code"], properties: { need_checkin: { type: "boolean" }, code: { type: "string" } } }),
+        gateRuleText: JSON.stringify({ source: "data", field: "need_checkin", op: "eq", value: true }),
+      },
+    ];
+    createDraft.notifyRule = {
+      enabled: true,
+      source: "text",
+      field: "stale_hidden_field",
+      op: "contains",
+      valueText: "ALERT",
+      mode: "any",
+      title: "⚠️ 打卡提醒",
+      messageField: "reason",
+    };
+    const created = await apiCall("/api/v1/schedules", "POST", buildHubSchedulePayload(createDraft, { isCreate: true }));
+    assert.equal(created.status, 201, `创建事件触发器应返回 201: ${JSON.stringify(created.json)}`);
+    assert.ok(created.json.hook?.token?.startsWith("ah_hk_"));
+    assert.equal(created.json.schedule.task_template.notify_rule.source, "text");
+    assert.equal(created.json.schedule.task_template.notify_rule.field, "");
+    const evalRes = evaluateNotifyRule(created.json.schedule.task_template.notify_rule, [
+      { receipt: { text: "ALERT: 尚未打卡", data: { reason: "企微无下班记录" } } },
+    ]);
+    assert.equal(evalRes.passed, true, "text 来源 notify_rule 不得因残留 field 失效");
+    assert.equal(evalRes.message, "企微无下班记录");
+
+    // 2) PUT 往返编辑：字符串数字 "123" 与末步 gate_rule 必须精确保真
+    const seededEdit = {
+      ...created.json.schedule,
+      task_template: {
+        ...created.json.schedule.task_template,
+        notify_rule: { source: "data", field: "code", op: "eq", value: "123", mode: "any" },
+      },
+    };
+    const editDraft = createHubFormDraft({ existing: seededEdit });
+    const updated1 = await apiCall("/api/v1/schedules/e2e-checkin", "PUT", buildHubSchedulePayload(editDraft, { isCreate: false }));
+    assert.equal(updated1.status, 200, `PUT 往返编辑应返回 200: ${JSON.stringify(updated1.json)}`);
+    assert.strictEqual(updated1.json.schedule.task_template.notify_rule.value, "123");
+    assert.deepEqual(updated1.json.schedule.task_template.steps[0].gate_rule, { source: "data", field: "need_checkin", op: "eq", value: true, mode: "any", on_false: "stop" });
+
+    // 3) PUT 往返编辑：source="data" 留空 field 根值判断
+    const rootEditDraft = createHubFormDraft({
+      existing: {
+        ...updated1.json.schedule,
+        task_template: {
+          ...updated1.json.schedule.task_template,
+          notify_rule: { source: "data", op: "truthy", mode: "any" },
+        },
+      },
+    });
+    const updated2 = await apiCall("/api/v1/schedules/e2e-checkin", "PUT", buildHubSchedulePayload(rootEditDraft, { isCreate: false }));
+    assert.equal(updated2.status, 200);
+    assert.equal(updated2.json.schedule.task_template.notify_rule.op, "truthy");
+    assert.equal(updated2.json.schedule.task_template.notify_rule.field, "");
+
+    // 4) event -> cron -> event 全往返，并用 GET /api/v1/schedules 验证 trigger_type 与前端列表一致
+    const toCronDraft = createHubFormDraft({ existing: updated2.json.schedule });
+    toCronDraft.triggerMode = "cron";
+    const cronRes = await apiCall("/api/v1/schedules/e2e-checkin", "PUT", buildHubSchedulePayload(toCronDraft, { isCreate: false }));
+    assert.equal(cronRes.status, 200);
+    assert.equal(cronRes.json.schedule.task_template.trigger, undefined);
+    assert.ok(cronRes.json.schedule.cron_expr);
+    const listAfterCron = await apiCall("/api/v1/schedules");
+    assert.equal(listAfterCron.json.schedules.find((s) => s.id === "e2e-checkin")?.trigger_type, "cron");
+    const deadHookRes = await fetch(`${rt.url}/api/v1/hooks/e2e-checkin`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${created.json.hook.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "fire" }),
+    });
+    assert.equal(deadHookRes.status, 404);
+
+    const toEvDraft = createHubFormDraft({ existing: cronRes.json.schedule });
+    toEvDraft.triggerMode = "event";
+    const evRes2 = await apiCall("/api/v1/schedules/e2e-checkin", "PUT", buildHubSchedulePayload(toEvDraft, { isCreate: false }));
+    assert.equal(evRes2.status, 200);
+    assert.equal(evRes2.json.schedule.task_template.trigger.type, "event");
+    assert.ok(evRes2.json.hook?.token?.startsWith("ah_hk_"));
+    const listAfterEv = await apiCall("/api/v1/schedules");
+    assert.equal(listAfterEv.json.schedules.find((s) => s.id === "e2e-checkin")?.trigger_type, "event");
+  } finally {
+    setState({ state: null });
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Web Console Hook Hygiene & Fallback: 切 Tab 重置显隐、空令牌报错、创建刷新失败兜底、外部删转清理与 copyText HTTP 降级", async () => {
+  const { setState, store } = await import("../src/web/state.js");
+  const { api } = await import("../src/web/api.js");
+  const { copyText } = await import("../src/web/utils.js");
+  const { renderScheduleModal, resetScheduleModalState } = await import("../src/web/components/schedule-modal.js");
+  const {
+    clearScheduleDrawerCache,
+    primeScheduleHookCache,
+    refreshScheduleDrawerStatus,
+    renderScheduleDrawer,
+  } = await import("../src/web/components/schedule-drawer.js");
+
+  const origDoc = globalThis.document;
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const origGetHook = api.getScheduleHook;
+  const origCreateSchedule = api.createSchedule;
+
+  let copiedValue = "";
+  let execCalls = 0;
+  const createdElements = [];
+  globalThis.document = {
+    getElementById: () => null,
+    createElement: (tag) => {
+      const el = { tagName: String(tag).toUpperCase(), value: "", className: "", textContent: "", style: {}, setAttribute() {}, focus() {}, select() { copiedValue = el.value; }, setSelectionRange() {}, remove() {} };
+      createdElements.push(el);
+      return el;
+    },
+    body: { appendChild() {}, removeChild() {} },
+    execCommand: (cmd) => {
+      if (cmd === "copy") {
+        execCalls += 1;
+        return true;
+      }
+      return false;
+    },
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        writeText: async () => {
+          throw new Error("NotAllowedError: insecure context");
+        },
+      },
+    },
+  });
+
+  try {
+    // 1) copyText 在局域网 HTTP 下 Clipboard API 拒收时必须降级 textarea + execCommand
+    const copiedOk = await copyText("ah_hk_http_fallback_999", "已复制");
+    assert.equal(copiedOk, true);
+    assert.equal(execCalls, 1);
+    assert.equal(copiedValue, "ah_hk_http_fallback_999");
+
+    // 2) 切 Tab 重置令牌明文可见状态
+    const evSch = {
+      id: "hygiene-1",
+      agent_id: "__hub__",
+      name: "卫检触发器",
+      driver: "hub",
+      cron_expr: "",
+      trigger_type: "event",
+      enabled: true,
+      health: "idle",
+      recent_runs: [],
+      task_template: { trigger: { type: "event", debounce_sec: 10, key_version: 1 }, steps: [{ agents: ["mac--wecom"] }], input_text: "检查" },
+    };
+    setState({
+      selectedScheduleKey: "__hub__:::hygiene-1",
+      scheduleDrawerTab: "hook",
+      state: { hub_url: "https://hub.example.test", agents: [], devices: [], schedules: [evSch], playbooks: [] },
+    });
+    primeScheduleHookCache("hygiene-1", { schedule_id: "hygiene-1", key_version: 1, url: "https://hub.example.test/api/v1/hooks/hygiene-1", token: "ah_hk_SECRET_NEVER_LEAK" });
+
+    const makeDrawerHost = () => {
+      const listeners = new Map();
+      const hookPanel = {
+        _html: "",
+        get innerHTML() { return this._html; },
+        set innerHTML(v) { this._html = String(v ?? ""); },
+        querySelector(sel) {
+          if (sel === "#sch-hook-toggle-token") return { addEventListener: (ev, fn) => listeners.set(`toggle:${ev}`, fn) };
+          return null;
+        },
+        querySelectorAll() { return []; },
+      };
+      let raw = "";
+      return {
+        listeners,
+        hookPanel,
+        get innerHTML() { return raw; },
+        set innerHTML(v) {
+          raw = String(v ?? "");
+          hookPanel._html = "";
+        },
+        querySelector(sel) {
+          if (sel === "[data-sch-hook-panel]" && raw.includes("data-sch-hook-panel")) return hookPanel;
+          return null;
+        },
+        querySelectorAll(sel) {
+          if (sel === "[data-sch-drawer-tab]") {
+            return ["run", "hook", "edit", "history"].map((tab) => ({
+              getAttribute: () => tab,
+              addEventListener: (ev, fn) => listeners.set(`tab:${tab}:${ev}`, fn),
+            }));
+          }
+          return [];
+        },
+      };
+    };
+
+    const host = makeDrawerHost();
+    renderScheduleDrawer(host, async () => {});
+    assert.equal(host.innerHTML.includes("ah_hk_SECRET_NEVER_LEAK"), false, "默认隐藏态不得含明文");
+    // 点击显示 -> 可见
+    host.listeners.get("toggle:click")?.();
+    assert.equal(host.hookPanel.innerHTML.includes("ah_hk_SECRET_NEVER_LEAK"), true);
+    // 切到 run 再切回 hook -> 必须恢复脱敏
+    host.listeners.get("tab:run:click")?.();
+    assert.equal(store.scheduleDrawerTab, "run");
+    setState({ scheduleDrawerTab: "hook" });
+    renderScheduleDrawer(host, async () => {});
+    assert.equal(host.innerHTML.includes("ah_hk_SECRET_NEVER_LEAK"), false, "离开 Hook 标签再回来必须恢复默认脱敏");
+
+    // 3) 服务端返回空 token 时不得永久卡在「正在加载」，须展示错误分支
+    clearScheduleDrawerCache();
+    api.getScheduleHook = async () => ({ ok: true, hook: { schedule_id: "hygiene-1", key_version: 1, url: "https://hub.example.test/api/v1/hooks/hygiene-1" } });
+    const errHost = makeDrawerHost();
+    renderScheduleDrawer(errHost, async () => {});
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(errHost.hookPanel.innerHTML.includes("服务端未返回有效 Webhook 令牌"));
+    assert.equal(errHost.hookPanel.innerHTML.includes("正在加载 Webhook 地址与令牌"), false);
+
+    // 4) Modal 创建事件触发器后 refreshFn 抛错：仍须合并到列表并打开 hook 抽屉，避免缓存白白孤立导致新令牌丢失
+    clearScheduleDrawerCache();
+    setState({
+      showScheduleModal: "hub",
+      selectedScheduleKey: null,
+      scheduleDrawerTab: "run",
+      state: { hub_url: "https://hub.example.test", agents: [{ id: "mac--wecom", name: "企微", kind: "device-worker", enabled: true, online: true }], devices: [], schedules: [], playbooks: [] },
+    });
+    api.createSchedule = async () => ({
+      ok: true,
+      schedule: evSch,
+      hook: { schedule_id: "hygiene-1", key_version: 1, url: "https://hub.example.test/api/v1/hooks/hygiene-1", token: "ah_hk_MODAL_REFRESH_FAIL" },
+    });
+    resetScheduleModalState("hub", { id: "hygiene-1", trigger: { type: "event", debounce_sec: 10 }, steps: [{ agents: ["mac--wecom"] }], input_text: "检查" });
+    let modalSubmitFn;
+    const modalHost = {
+      innerHTML: "",
+      querySelector(sel) {
+        if (sel === "#sch-modal-hub-form") return { addEventListener: (ev, fn) => { if (ev === "submit") modalSubmitFn = fn; } };
+        return null;
+      },
+      querySelectorAll: () => [],
+    };
+    renderScheduleModal(modalHost, async () => { throw new Error("刷新失败"); });
+    await modalSubmitFn({ preventDefault() {} });
+    assert.equal(store.showScheduleModal, null);
+    assert.equal(store.selectedScheduleKey, "__hub__:::hygiene-1");
+    assert.equal(store.scheduleDrawerTab, "hook");
+    renderScheduleDrawer(host, async () => {});
+    assert.ok(host.innerHTML.includes("ah_hk_••••••••••••"));
+    host.listeners.get("toggle:click")?.();
+    assert.ok(host.hookPanel.innerHTML.includes("ah_hk_MODAL_REFRESH_FAIL"));
+
+    // 5) 外部转为 cron 时，refreshScheduleDrawerStatus 切回 run 并清除残留明文 DOM
+    setState({
+      state: {
+        ...store.state,
+        schedules: [{ ...evSch, trigger_type: "cron", cron_expr: "0 9 * * *", task_template: { steps: [{ agents: ["mac--wecom"] }], input_text: "已转cron" } }],
+      },
+    });
+    refreshScheduleDrawerStatus(host, async () => {});
+    assert.equal(store.scheduleDrawerTab, "run");
+    assert.equal(host.innerHTML.includes("ah_hk_MODAL_REFRESH_FAIL"), false, "转为 Cron 后不得残留明文令牌 DOM");
+    assert.equal(host.hookPanel.innerHTML, "");
+
+    // 6) 外部删除后，refreshScheduleDrawerStatus 关闭抽屉并清空 DOM
+    refreshScheduleDrawerStatus(host, async () => {});
+    assert.equal(store.selectedScheduleKey, "__hub__:::hygiene-1");
+    setState({ state: { ...store.state, schedules: [] } });
+    refreshScheduleDrawerStatus(host, async () => {});
+    assert.equal(store.selectedScheduleKey, null);
+    assert.equal(host.innerHTML, "");
+  } finally {
+    globalThis.document = origDoc;
+    if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
+    else delete globalThis.navigator;
+    api.getScheduleHook = origGetHook;
+    api.createSchedule = origCreateSchedule;
+    clearScheduleDrawerCache();
+    setState({ showScheduleModal: null, selectedScheduleKey: null, scheduleDrawerTab: "run", state: null });
+  }
+});
+
+test("Web Console Hook Rotate Race: 慢 GET v1 晚到不得覆盖已轮换 v2，且 refreshFn 失败不丢新令牌", async () => {
+  const { setState } = await import("../src/web/state.js");
+  const { api } = await import("../src/web/api.js");
+  const { clearScheduleDrawerCache, renderScheduleDrawer } = await import("../src/web/components/schedule-drawer.js");
+
+  const origDoc = globalThis.document;
+  const origConfirm = globalThis.confirm;
+  const origGetHook = api.getScheduleHook;
+  const origRotate = api.rotateScheduleHookToken;
+
+  globalThis.document = { getElementById: () => null };
+  globalThis.confirm = () => true;
+
+  try {
+    clearScheduleDrawerCache();
+    const evSch = {
+      id: "race-1",
+      agent_id: "__hub__",
+      name: "竞态触发器",
+      driver: "hub",
+      cron_expr: "",
+      trigger_type: "event",
+      enabled: true,
+      health: "idle",
+      recent_runs: [],
+      task_template: { trigger: { type: "event", debounce_sec: 0, key_version: 1 }, steps: [{ agents: ["mac--wecom"] }], input_text: "检查" },
+    };
+    setState({
+      selectedScheduleKey: "__hub__:::race-1",
+      scheduleDrawerTab: "hook",
+      state: { hub_url: "https://hub.example.test", agents: [], devices: [], schedules: [evSch], playbooks: [] },
+    });
+
+    let getIdx = 0;
+    let resolveSlowGet2;
+    api.getScheduleHook = () => {
+      getIdx += 1;
+      if (getIdx === 1) {
+        return Promise.resolve({ hook: { schedule_id: "race-1", key_version: 1, url: "https://hub.example.test/api/v1/hooks/race-1", token: "ah_hk_INIT_V1" } });
+      }
+      return new Promise((r) => { resolveSlowGet2 = r; });
+    };
+    api.rotateScheduleHookToken = async () => ({
+      ok: true,
+      schedule: { ...evSch, task_template: { ...evSch.task_template, trigger: { type: "event", debounce_sec: 0, key_version: 2 } } },
+      hook: { schedule_id: "race-1", key_version: 2, url: "https://hub.example.test/api/v1/hooks/race-1", token: "ah_hk_ROTATED_V2" },
+    });
+
+    const listeners = new Map();
+    const hookPanel = {
+      _html: "",
+      get innerHTML() { return this._html; },
+      set innerHTML(v) { this._html = String(v ?? ""); },
+      querySelector(sel) {
+        if (sel === "#sch-hook-rotate-token") {
+          return { disabled: false, addEventListener: (ev, fn) => listeners.set(`rotate:${ev}`, fn) };
+        }
+        return null;
+      },
+      querySelectorAll() { return []; },
+    };
+    const host = {
+      innerHTML: "",
+      querySelector: (sel) => (sel === "[data-sch-hook-panel]" ? hookPanel : null),
+      querySelectorAll: () => [],
+    };
+
+    const failingRefresh = async () => {
+      throw new Error("模拟刷新列表网络超时");
+    };
+    renderScheduleDrawer(host, failingRefresh);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(listeners.has("rotate:click"), "第1次加载后应绑定轮换按钮");
+
+    // 模拟重开/重载触发第2次慢 GET（尚未返回），在其返回前点击轮换并让慢 GET v1 晚到
+    clearScheduleDrawerCache();
+    renderScheduleDrawer(host, failingRefresh);
+    const rotatePromise = listeners.get("rotate:click")();
+    await Promise.resolve();
+    resolveSlowGet2?.({ hook: { schedule_id: "race-1", key_version: 1, url: "https://hub.example.test/api/v1/hooks/race-1", token: "ah_hk_STALE_V1_DO_NOT_OVERWRITE" } });
+    await rotatePromise;
+
+    assert.ok(hookPanel.innerHTML.includes("ah_hk_ROTATED_V2"), "即使 refreshFn 失败也应立即展示轮换后的 v2 令牌");
+    assert.ok(hookPanel.innerHTML.includes("版本 v2"));
+    assert.equal(hookPanel.innerHTML.includes("ah_hk_STALE_V1_DO_NOT_OVERWRITE"), false, "晚到的 GET v1 绝不可覆盖已轮换的 v2");
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.confirm = origConfirm;
+    api.getScheduleHook = origGetHook;
+    api.rotateScheduleHookToken = origRotate;
+    clearScheduleDrawerCache();
+    setState({ selectedScheduleKey: null, scheduleDrawerTab: "run", state: null });
+  }
+});

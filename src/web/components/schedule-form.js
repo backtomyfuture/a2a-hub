@@ -95,12 +95,125 @@ export function buildEdgeQuickSnippets({ hubUrl, schId, schName, every }) {
   return { botPrompt, cliWrap };
 }
 
+export function isEventSchedule(sch) {
+  return Boolean(sch && sch.driver === "hub" && (sch.trigger_type === "event" || sch.task_template?.trigger?.type === "event"));
+}
+
+const NOTIFY_NUMERIC_OPS = new Set(["gt", "gte", "lt", "lte"]);
+const NOTIFY_UNARY_OPS = new Set(["truthy", "falsy", "non_empty"]);
+const NOTIFY_OP_OPTIONS = [
+  { id: "eq", label: "等于 (eq)" },
+  { id: "ne", label: "不等于 (ne)" },
+  { id: "truthy", label: "为真 (truthy)" },
+  { id: "falsy", label: "为假 (falsy)" },
+  { id: "non_empty", label: "非空 (non_empty)" },
+  { id: "contains", label: "包含文本 (contains)" },
+  { id: "not_contains", label: "不包含文本 (not_contains)" },
+  { id: "gt", label: "大于 (>)" },
+  { id: "gte", label: "大于等于 (>=)" },
+  { id: "lt", label: "小于 (<)" },
+  { id: "lte", label: "小于等于 (<=)" },
+];
+
+export function buildHookQuickSnippets({ hookUrl = "", hookToken = "", allowCancel = true, maskToken = true } = {}) {
+  const url = String(hookUrl || "").trim() || "<Hub Hook URL>";
+  const tokDisplay = maskToken || !hookToken ? "<你的 ah_hk_ 令牌>" : String(hookToken).trim();
+  const fireCurl = `curl -sS -X POST ${shellQuote(url)} -H 'Content-Type: application/json' -H ${shellQuote(`Authorization: Bearer ${tokDisplay}`)} -d '{"action":"fire","key":"default","payload":{}}'`;
+  const cancelCurl = allowCancel
+    ? `curl -sS -X POST ${shellQuote(url)} -H 'Content-Type: application/json' -H ${shellQuote(`Authorization: Bearer ${tokDisplay}`)} -d '{"action":"cancel","key":"default"}'`
+    : "";
+  const shortcutBody = JSON.stringify(
+    { action: "fire", key: "morning", payload: { shift: "morning" } },
+    null,
+    2
+  );
+  return { fireCurl, cancelCurl, shortcutBody };
+}
+
+function parseOptionalJsonObject(rawText, label) {
+  const s = String(rawText || "").trim();
+  if (!s) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(s);
+  } catch (err) {
+    throw new Error(`${label} 不是合法 JSON：${err.message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${label} 必须是 JSON 对象`);
+  }
+  return parsed;
+}
+
+function formatNotifyRuleValueText(val, op) {
+  if (val === undefined) return "";
+  if (op === "contains" || op === "not_contains") return String(val);
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (
+      !trimmed ||
+      trimmed !== val ||
+      trimmed === "true" ||
+      trimmed === "false" ||
+      trimmed === "null" ||
+      /^-?\d+(?:\.\d+)?$/.test(trimmed) ||
+      trimmed.startsWith('"') ||
+      trimmed.startsWith("'")
+    ) {
+      return JSON.stringify(val);
+    }
+    return val;
+  }
+  return String(val);
+}
+
+function parseNotifyRuleValue(rawText, op) {
+  const rawStr = rawText === undefined || rawText === null ? "" : String(rawText);
+  const trimmed = rawStr.trim();
+  if (NOTIFY_NUMERIC_OPS.has(op)) {
+    if (!trimmed) throw new Error(`notify_rule 条件 "${op}" 需要填写数字阈值`);
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) throw new Error(`notify_rule 条件 "${op}" 的阈值必须是有限数字`);
+    return n;
+  }
+  if (op === "contains" || op === "not_contains") {
+    if (!rawStr) throw new Error(`notify_rule 条件 "${op}" 需要填写匹配文本`);
+    return rawStr;
+  }
+  if (!trimmed) throw new Error(`notify_rule 条件 "${op}" 需要填写目标值`);
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (trimmed === "null") return null;
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") return parsed;
+    } catch {}
+    return trimmed.slice(1, -1);
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
 export function resolveHubTimezone() {
   return store.state?.hub_timezone || "Asia/Shanghai";
 }
 
 function makeEmptyStep() {
-  return { name: "", agents: [], instruction: "", gate: false, model: "", thinking_level: "" };
+  return {
+    name: "",
+    agents: [],
+    instruction: "",
+    gate: false,
+    model: "",
+    thinking_level: "",
+    workspace: "",
+    receiptSchemaText: "",
+    gateRuleText: "",
+  };
 }
 
 function normalizeDraftStep(raw) {
@@ -111,7 +224,19 @@ function normalizeDraftStep(raw) {
         .filter(Boolean)
     ),
   ];
-  // 保留后端已配置的步级 model / thinking_level（含并行步），避免打开编辑并保存时被前端静默抹掉
+  const receiptSchemaText =
+    raw?.receipt_schema && typeof raw.receipt_schema === "object" && !Array.isArray(raw.receipt_schema)
+      ? JSON.stringify(raw.receipt_schema, null, 2)
+      : typeof raw?.receiptSchemaText === "string"
+        ? raw.receiptSchemaText.trim()
+        : "";
+  const gateRuleText =
+    raw?.gate_rule && typeof raw.gate_rule === "object" && !Array.isArray(raw.gate_rule)
+      ? JSON.stringify(raw.gate_rule, null, 2)
+      : typeof raw?.gateRuleText === "string"
+        ? raw.gateRuleText.trim()
+        : "";
+  // 保留后端已配置的步级 model / thinking_level / workspace / receipt_schema / gate_rule，避免打开编辑并保存时被前端静默抹掉
   return {
     name: String(raw?.name || "").trim(),
     agents,
@@ -119,13 +244,26 @@ function normalizeDraftStep(raw) {
     gate: Boolean(raw?.gate),
     model: String(raw?.model || "").trim(),
     thinking_level: String(raw?.thinking_level || "").trim(),
+    workspace: String(raw?.workspace || "").trim(),
+    receiptSchemaText,
+    gateRuleText,
   };
 }
 
 export function createHubFormDraft({ existing = null, prefill = null } = {}) {
   const tpl = existing?.task_template && typeof existing.task_template === "object" ? existing.task_template : {};
   const defaultTz = resolveHubTimezone();
-  const human = existing
+  const existingTrig =
+    tpl.trigger && typeof tpl.trigger === "object" && !Array.isArray(tpl.trigger)
+      ? tpl.trigger
+      : prefill?.trigger && typeof prefill.trigger === "object" && !Array.isArray(prefill.trigger)
+        ? prefill.trigger
+        : null;
+  const triggerMode = existing
+    ? (isEventSchedule(existing) ? "event" : "cron")
+    : (existingTrig?.type === "event" ? "event" : "cron");
+  const isInitEvent = existing && triggerMode === "event";
+  const human = existing && !isInitEvent
     ? cronToHumanState(existing.cron_expr || "", existing.interval_min || 60)
     : cronToHumanState("0 9 * * *", 1440);
 
@@ -154,8 +292,8 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
   if (!steps.length) steps = [makeEmptyStep()];
 
   const timezone = existing?.timezone || defaultTz;
-  const initialCronCfg = existing ? humanToCron(human) : null;
-  const initialTiming = existing
+  const initialCronCfg = existing && !isInitEvent ? humanToCron(human) : null;
+  const initialTiming = existing && !isInitEvent
     ? {
         timezone,
         cron_expr: String(initialCronCfg?.cron_expr || ""),
@@ -237,9 +375,49 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     deadlineSec: Number.isInteger(Number(rawDeadlineSec)) && Number(rawDeadlineSec) > 0 ? Number(rawDeadlineSec) : null,
   };
 
+  const eventTrigger = {
+    debounceSec: existingTrig?.debounce_sec !== undefined ? String(existingTrig.debounce_sec) : "0",
+    debounceMode: existingTrig?.debounce_mode === "sliding" ? "sliding" : "fixed",
+    dedupWindowSec: existingTrig?.dedup_window_sec !== undefined ? String(existingTrig.dedup_window_sec) : "0",
+    maxWaitSec: existingTrig?.max_wait_sec !== undefined ? String(existingTrig.max_wait_sec) : "600",
+    allowCancel: Array.isArray(existingTrig?.allowed_actions) ? existingTrig.allowed_actions.includes("cancel") : true,
+  };
+
+  const rawNr = existing ? tpl.notify_rule : prefill?.notify_rule;
+  const nrObj = rawNr && typeof rawNr === "object" && !Array.isArray(rawNr) ? rawNr : null;
+  const hasNrInitialValue = Boolean(nrObj && Object.prototype.hasOwnProperty.call(nrObj, "value") && nrObj.value !== undefined);
+  const initialNrOp = String(nrObj?.op || "eq");
+  const initialNrSource = nrObj?.source === "text" ? "text" : "data";
+  const notifyRule = {
+    enabled: Boolean(nrObj),
+    source: initialNrSource,
+    field: initialNrSource === "text" ? "" : String(nrObj?.field || (nrObj ? "" : "need_checkin")),
+    op: initialNrOp,
+    initialOp: initialNrOp,
+    hasInitialValue: hasNrInitialValue,
+    valueRaw: hasNrInitialValue ? nrObj.value : undefined,
+    valueTouched: false,
+    valueText: hasNrInitialValue
+      ? formatNotifyRuleValueText(nrObj.value, initialNrOp)
+      : nrObj
+        ? ""
+        : "true",
+    mode: nrObj?.mode === "all" ? "all" : "any",
+    title: String(nrObj?.title || ""),
+    messageField: String(nrObj?.message_field || (nrObj ? "" : "reason")),
+  };
+  const summarizeReceiptSchemaText =
+    existing && tpl.summarize_receipt_schema && typeof tpl.summarize_receipt_schema === "object" && !Array.isArray(tpl.summarize_receipt_schema)
+      ? JSON.stringify(tpl.summarize_receipt_schema, null, 2)
+      : "";
+
   return {
     id: existing?.id || "",
+    eventId: existing?.id || String(prefill?.id || "").trim(),
     name: existing ? existing.name || "" : (prefill?.name || ""),
+    triggerMode,
+    _initialTriggerMode: triggerMode,
+    eventTrigger,
     timezone,
     human,
     _initialTiming: initialTiming,
@@ -253,13 +431,70 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     summarizeThinkingLevel: coordinator.enabled
       ? ""
       : (existing ? String(tpl.summarize_thinking_level || "") : String(prefill?.summarize_thinking_level || "")),
+    summarizeReceiptSchemaText: coordinator.enabled ? "" : summarizeReceiptSchemaText,
+    notifyRule,
     inputText: existing ? String(tpl.input_text || existing.summary || "") : String(prefill?.input_text || ""),
     timeoutSec: tpl.timeout_sec !== undefined && tpl.timeout_sec !== null ? String(tpl.timeout_sec) : "",
     runAfterSave: false,
   };
 }
 
-export function renderHumanTimePicker(draft, { prefix = "sch" } = {}) {
+export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false } = {}) {
+  const isEvent = draft.triggerMode === "event";
+  const trig = draft.eventTrigger || { debounceSec: "0", debounceMode: "fixed", dedupWindowSec: "0", maxWaitSec: "600", allowCancel: true };
+  const modeTabsHtml = `
+    <div class="seg-control" role="tablist" style="margin-bottom:10px">
+      <button type="button" class="seg-btn ${!isEvent ? "active" : ""}" data-sch-trigger-mode="cron">定时排期 (Cron)</button>
+      <button type="button" class="seg-btn ${isEvent ? "active" : ""}" data-sch-trigger-mode="event">事件推送 (Webhook)</button>
+    </div>
+  `;
+
+  if (isEvent) {
+    return `
+      <div class="sch-time-picker" data-time-picker="${escapeHtml(prefix)}" data-sch-event-panel>
+        ${modeTabsHtml}
+        <div class="stack-sm">
+          ${
+            isCreate
+              ? `<label class="field">
+                  <span>触发器英文代号（选填，留空自动生成；仅限字母、数字、. _ -）</span>
+                  <input type="text" data-sch-event-id class="mono" value="${escapeHtml(draft.eventId || "")}" placeholder="例如：checkin-evening" />
+                </label>`
+              : ""
+          }
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px">
+            <label class="field">
+              <span>防抖等待秒数 (0~1800)</span>
+              <input type="number" data-sch-trigger-field="debounceSec" min="0" max="1800" value="${escapeHtml(trig.debounceSec ?? "0")}" />
+            </label>
+            <label class="field">
+              <span>防抖策略</span>
+              <select data-sch-trigger-field="debounceMode">
+                <option value="fixed" ${trig.debounceMode !== "sliding" ? "selected" : ""}>固定窗口 (fixed)</option>
+                <option value="sliding" ${trig.debounceMode === "sliding" ? "selected" : ""}>滑动延后 (sliding)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>去重窗口秒数 (0~86400)</span>
+              <input type="number" data-sch-trigger-field="dedupWindowSec" min="0" max="86400" value="${escapeHtml(trig.dedupWindowSec ?? "0")}" />
+            </label>
+            <label class="field">
+              <span>最长等待秒数 (30~3600)</span>
+              <input type="number" data-sch-trigger-field="maxWaitSec" min="30" max="3600" value="${escapeHtml(trig.maxWaitSec ?? "600")}" />
+            </label>
+          </div>
+          <label class="row" style="gap:8px;cursor:pointer;font-size:12px">
+            <input type="checkbox" data-sch-trigger-allow-cancel ${trig.allowCancel !== false ? "checked" : ""} />
+            <span>允许外部请求传入 action="cancel" 撤销防抖等待中的事件</span>
+          </label>
+          <div class="muted" style="font-size:11px">
+            保存后将自动签发专属 Hook URL 与 <code class="mono">ah_hk_*</code> 令牌（供 iPhone 快捷指令 / 脚本 POST 调用）；不产生定时排期，也不会误报「超时未打卡」。
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   const h = draft.human;
   const showClock = h.freq === "daily" || h.freq === "weekdays" || h.freq === "weekly" || h.freq === "monthly";
   const cronCfg = humanToCron(h);
@@ -277,6 +512,7 @@ export function renderHumanTimePicker(draft, { prefix = "sch" } = {}) {
 
   return `
     <div class="sch-time-picker" data-time-picker="${escapeHtml(prefix)}">
+      ${modeTabsHtml}
       <div class="seg-control sch-freq-tabs" role="tablist">
         ${FREQ_OPTIONS.map(
           (f) => `<button type="button" class="seg-btn ${h.freq === f.id ? "active" : ""}" data-sch-freq="${f.id}">${f.label}</button>`
@@ -415,7 +651,7 @@ export function renderHubCoordinatorSection(draft, agents = []) {
     return `<div class="summarize-box hidden" data-sch-coordinator-box></div>`;
   }
   const c = draft.coordinator || { enabled: false, maxRounds: 8, maxSubtasks: 12, allowedAgents: [] };
-  const checkEnabled = Boolean(draft.check?.enabled);
+  const checkEnabled = Boolean(draft.check?.enabled || draft.triggerMode === "event");
   const subAgents = sortAgentsForDisplay(agents).filter(
     (a) => a.id !== leader.id && a.kind !== "controller" && (a.enabled || c.allowedAgents.includes(a.id))
   );
@@ -449,7 +685,7 @@ export function renderHubCoordinatorSection(draft, agents = []) {
             ${
               subAgents.length
                 ? `<div class="field">
-                    <span>${checkEnabled ? "允许总管调用的 Agent *（开启数据源检查时必选，防止外部内容越权调度）" : "限定总管可调用的 Agent（不勾选则允许调用全部已启用 Agent）"}</span>
+                    <span>${checkEnabled ? "允许总管调用的 Agent *（开启数据源检查或事件推送时必选，防止外部内容越权调度）" : "限定总管可调用的 Agent（不勾选则允许调用全部已启用 Agent）"}</span>
                     <div class="step-agent-pills">
                       ${subAgents
                         .map((a) => {
@@ -467,7 +703,7 @@ export function renderHubCoordinatorSection(draft, agents = []) {
                     </div>
                   </div>`
                 : checkEnabled
-                  ? `<div class="error-banner" style="font-size:12px">当前暂无其他可被调用的 Agent；同时开启数据源检查与负责人自主协作时，需要至少 1 位白名单 Agent。</div>`
+                  ? `<div class="error-banner" style="font-size:12px">当前暂无其他可被调用的 Agent；开启数据源检查或事件推送且启用负责人自主协作时，需要至少 1 位白名单 Agent。</div>`
                   : ""
             }
           </div>
@@ -510,6 +746,9 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
         ${steps
           .map((st, idx) => {
             const selectedSet = new Set(st.agents || []);
+            const hasNextStep = idx < steps.length - 1 || hasSummarize;
+            const showGateRule = hasNextStep || Boolean((st.gateRuleText || "").trim());
+            const hasStepAdv = Boolean((st.receiptSchemaText || "").trim() || (st.gateRuleText || "").trim());
             return `
               <div class="step-editor-card sch-step-card" data-sch-step-card="${idx}">
                 <div class="row-between" style="gap:8px;flex-wrap:wrap">
@@ -553,13 +792,30 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
                   placeholder="本步做什么（选填，留空沿用任务目标或上一步结果）"
                 />
                 ${
-                  idx < steps.length - 1 || hasSummarize
+                  hasNextStep
                     ? `<label class="row" style="font-size:12px;gap:6px;cursor:pointer;margin-top:2px">
                         <input type="checkbox" data-sch-step-gate="${idx}" ${st.gate ? "checked" : ""} />
                         <span class="muted">检查关卡（需明确放行才继续）</span>
                       </label>`
                     : ""
                 }
+                <details class="adv-details" style="margin-top:4px" ${hasStepAdv ? "open" : ""}>
+                  <summary style="font-size:12px">步骤契约与门控条件（可选 JSON：receipt_schema${showGateRule ? " / gate_rule" : ""}）</summary>
+                  <div class="stack-sm" style="margin-top:8px">
+                    <label class="field">
+                      <span>回执结构校验 receipt_schema（JSON 对象；本机脚本且启用 data 门控/提醒时必填）</span>
+                      <textarea class="mono" rows="3" data-sch-step-schema="${idx}" placeholder='{"type":"object","required":["need_checkin","reason"],"properties":{"need_checkin":{"type":"boolean"},"reason":{"type":"string"}}}'>${escapeHtml(st.receiptSchemaText || "")}</textarea>
+                    </label>
+                    ${
+                      showGateRule
+                        ? `<label class="field">
+                            <span>条件门控 gate_rule（JSON 对象，不满足则早退跳过后续步骤）</span>
+                            <textarea class="mono" rows="2" data-sch-step-gate-rule="${idx}" placeholder='{"source":"data","field":"need_checkin","op":"eq","value":true}'>${escapeHtml(st.gateRuleText || "")}</textarea>
+                          </label>`
+                        : ""
+                    }
+                  </div>
+                </details>
               </div>
             `;
           })
@@ -608,6 +864,9 @@ function renderCustomCheckParamsHtml(c) {
 }
 
 export function renderHubCheckSection(draft) {
+  if (draft.triggerMode === "event") {
+    return `<div class="hidden" data-sch-check-box></div>`;
+  }
   const c = draft.check || {
     enabled: false,
     mode: "github_issues",
@@ -758,6 +1017,87 @@ export function renderHubSummarizeSection(draft, agents) {
   `;
 }
 
+export function renderHubNotifyRuleSection(draft) {
+  const nr = draft.notifyRule || {
+    enabled: false,
+    source: "data",
+    field: "need_checkin",
+    op: "eq",
+    valueText: "true",
+    mode: "any",
+    title: "",
+    messageField: "reason",
+  };
+  const isTextSource = nr.source === "text";
+  const showValueInput = !NOTIFY_UNARY_OPS.has(nr.op || "eq");
+
+  return `
+    <div class="summarize-box" data-sch-notify-box>
+      <label class="row" style="gap:8px;cursor:pointer;font-size:12px;font-weight:600">
+        <input type="checkbox" data-sch-notify-enabled ${nr.enabled ? "checked" : ""} />
+        <span>按终态回执条件推送提醒（notify_rule）</span>
+      </label>
+      <div class="muted" style="font-size:11px;margin-top:2px">满足条件时，即使当前通知模式为 action 也会发送 Bark/飞书提醒；早退静默或设为 off 时不触发。</div>
+      ${
+        nr.enabled
+          ? `<div class="stack-sm" style="margin-top:10px" data-sch-notify-body>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">
+                <label class="field">
+                  <span>检查来源</span>
+                  <select data-sch-notify-field="source">
+                    <option value="data" ${!isTextSource ? "selected" : ""}>结构化回执 (receipt.data)</option>
+                    <option value="text" ${isTextSource ? "selected" : ""}>回执正文 (receipt.text)</option>
+                  </select>
+                </label>
+                ${
+                  !isTextSource
+                    ? `<label class="field">
+                        <span>字段路径（选填，留空检查根值）</span>
+                        <input type="text" class="mono" data-sch-notify-field="field" value="${escapeHtml(nr.field || "")}" placeholder="need_checkin" />
+                      </label>`
+                    : ""
+                }
+                <label class="field">
+                  <span>判断条件</span>
+                  <select data-sch-notify-field="op">
+                    ${NOTIFY_OP_OPTIONS.map(
+                      (o) => `<option value="${o.id}" ${nr.op === o.id ? "selected" : ""}>${escapeHtml(o.label)}</option>`
+                    ).join("")}
+                  </select>
+                </label>
+                ${
+                  showValueInput
+                    ? `<label class="field">
+                        <span>对比值</span>
+                        <input type="text" class="mono" data-sch-notify-field="valueText" value="${escapeHtml(nr.valueText ?? "")}" placeholder="true / 1 / 异常" />
+                      </label>`
+                    : ""
+                }
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px">
+                <label class="field">
+                  <span>多目标匹配模式</span>
+                  <select data-sch-notify-field="mode">
+                    <option value="any" ${nr.mode !== "all" ? "selected" : ""}>任一完成即提醒 (any)</option>
+                    <option value="all" ${nr.mode === "all" ? "selected" : ""}>全部完成均命中才提醒 (all)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>推送标题（选填）</span>
+                  <input type="text" data-sch-notify-field="title" value="${escapeHtml(nr.title || "")}" placeholder="例如：⚠️ 打卡提醒" />
+                </label>
+                <label class="field">
+                  <span>摘要取自 data 字段（选填）</span>
+                  <input type="text" class="mono" data-sch-notify-field="messageField" value="${escapeHtml(nr.messageField || "")}" placeholder="reason" />
+                </label>
+              </div>
+            </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
 export function renderHubAdvancedDetails(draft, { isCreate = false } = {}) {
   const hasAdv =
     Boolean(draft.timeoutSec) ||
@@ -779,7 +1119,7 @@ export function renderHubAdvancedDetails(draft, { isCreate = false } = {}) {
   `;
 }
 
-export function bindHubFormEvents(root, draft, { agents = [], devices = [], playbooks = [] } = {}) {
+export function bindHubFormEvents(root, draft, { agents = [], devices = [], playbooks = [], isCreate = false } = {}) {
   if (!root || typeof root.querySelector !== "function") return;
 
   const updatePreviewOnly = () => {
@@ -796,11 +1136,44 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
   const rerenderTimePicker = () => {
     const slot = root.querySelector("[data-sch-time-slot]");
     if (!slot) return;
-    slot.innerHTML = renderHumanTimePicker(draft);
+    slot.innerHTML = renderHumanTimePicker(draft, { isCreate });
     bindTimeEvents();
   };
 
   const bindTimeEvents = () => {
+    root.querySelectorAll("[data-sch-trigger-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMode = btn.getAttribute("data-sch-trigger-mode") === "event" ? "event" : "cron";
+        if (draft.triggerMode === nextMode) return;
+        draft.triggerMode = nextMode;
+        if (nextMode === "event" && draft.check) {
+          draft.check.enabled = false;
+        }
+        rerenderTimePicker();
+        rerenderCheckSection();
+        rerenderCoordinatorSection();
+        syncRunAfterToggle();
+        const submitBtn = root.querySelector("[data-sch-submit-btn]");
+        if (submitBtn) {
+          submitBtn.textContent = nextMode === "event" ? "创建事件触发器" : "开启定时任务";
+        }
+      });
+    });
+    root.querySelector("[data-sch-event-id]")?.addEventListener("input", (e) => {
+      draft.eventId = e.target.value;
+    });
+    root.querySelectorAll("[data-sch-trigger-field]").forEach((el) => {
+      const field = el.getAttribute("data-sch-trigger-field");
+      const evName = el.tagName === "SELECT" ? "change" : "input";
+      el.addEventListener(evName, (e) => {
+        if (!draft.eventTrigger) draft.eventTrigger = { debounceSec: "0", debounceMode: "fixed", dedupWindowSec: "0", maxWaitSec: "600", allowCancel: true };
+        draft.eventTrigger[field] = e.target.value;
+      });
+    });
+    root.querySelector("[data-sch-trigger-allow-cancel]")?.addEventListener("change", (e) => {
+      if (!draft.eventTrigger) draft.eventTrigger = { debounceSec: "0", debounceMode: "fixed", dedupWindowSec: "0", maxWaitSec: "600", allowCancel: true };
+      draft.eventTrigger.allowCancel = Boolean(e.target.checked);
+    });
     root.querySelectorAll("[data-sch-freq]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const nextFreq = btn.getAttribute("data-sch-freq");
@@ -866,6 +1239,14 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     root.querySelectorAll("[data-sch-step-gate]").forEach((el) => {
       const idx = Number(el.getAttribute("data-sch-step-gate"));
       if (draft.steps[idx]) draft.steps[idx].gate = Boolean(el.checked);
+    });
+    root.querySelectorAll("[data-sch-step-schema]").forEach((el) => {
+      const idx = Number(el.getAttribute("data-sch-step-schema"));
+      if (draft.steps[idx]) draft.steps[idx].receiptSchemaText = el.value;
+    });
+    root.querySelectorAll("[data-sch-step-gate-rule]").forEach((el) => {
+      const idx = Number(el.getAttribute("data-sch-step-gate-rule"));
+      if (draft.steps[idx]) draft.steps[idx].gateRuleText = el.value;
     });
     draft.steps.forEach((st, idx) => {
       if (!st) return;
@@ -958,9 +1339,8 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
   const syncCoordinatorUiVisibility = () => {
     const { eligible } = resolveScheduleCoordinatorEligibility(draft, agents);
     const coordOn = Boolean(draft.coordinator?.enabled && eligible);
-    // 仅隐藏收尾区，不清空 draft.summarizeBy / summarizePrompt，避免用户取消勾选后丢失原配置
+    // 仅隐藏收尾区（保留步骤 4 内的 notify_rule），不清空 draft.summarizeBy / summarizePrompt，避免用户取消勾选后丢失原配置
     root.querySelector("[data-sch-summarize-box]")?.classList?.toggle?.("hidden", coordOn);
-    root.querySelector("[data-sch-summarize-step]")?.classList?.toggle?.("hidden", coordOn);
     root.querySelector("[data-sch-add-step-row]")?.classList?.toggle?.("hidden", coordOn);
   };
 
@@ -1064,6 +1444,20 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       });
     });
 
+    root.querySelectorAll("[data-sch-step-schema]").forEach((el) => {
+      el.addEventListener("input", (e) => {
+        const idx = Number(el.getAttribute("data-sch-step-schema"));
+        if (draft.steps[idx]) draft.steps[idx].receiptSchemaText = e.target.value;
+      });
+    });
+
+    root.querySelectorAll("[data-sch-step-gate-rule]").forEach((el) => {
+      el.addEventListener("input", (e) => {
+        const idx = Number(el.getAttribute("data-sch-step-gate-rule"));
+        if (draft.steps[idx]) draft.steps[idx].gateRuleText = e.target.value;
+      });
+    });
+
     root.querySelectorAll("[data-sch-step-agent]").forEach((chk) => {
       chk.addEventListener("change", () => {
         const idx = Number(chk.getAttribute("data-sch-step-agent"));
@@ -1102,8 +1496,8 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
   const syncRunAfterToggle = () => {
     const runChk = root.querySelector("[data-sch-run-after]");
     if (!runChk) return;
-    const checkOn = Boolean(draft.check?.enabled);
-    if (checkOn) {
+    const disableRun = Boolean(draft.check?.enabled || draft.triggerMode === "event");
+    if (disableRun) {
       draft.runAfterSave = false;
       runChk.checked = false;
       runChk.disabled = true;
@@ -1179,11 +1573,73 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     bindCustomParamInputs();
   };
 
+  const rerenderNotifyRuleSection = () => {
+    const slot = root.querySelector("[data-sch-notify-slot]");
+    if (!slot) return;
+    slot.innerHTML = renderHubNotifyRuleSection(draft);
+    bindNotifyRuleEvents();
+  };
+
+  const bindNotifyRuleEvents = () => {
+    root.querySelector("[data-sch-notify-enabled]")?.addEventListener("change", (e) => {
+      if (!draft.notifyRule) {
+        draft.notifyRule = {
+          enabled: false,
+          source: "data",
+          field: "need_checkin",
+          op: "eq",
+          valueText: "true",
+          mode: "any",
+          title: "",
+          messageField: "reason",
+        };
+      }
+      draft.notifyRule.enabled = Boolean(e.target.checked);
+      rerenderNotifyRuleSection();
+    });
+    root.querySelectorAll("[data-sch-notify-field]").forEach((el) => {
+      const field = el.getAttribute("data-sch-notify-field");
+      const evName = el.tagName === "SELECT" ? "change" : "input";
+      el.addEventListener(evName, (e) => {
+        if (!draft.notifyRule) {
+          draft.notifyRule = {
+            enabled: true,
+            source: "data",
+            field: "",
+            op: "eq",
+            initialOp: "eq",
+            hasInitialValue: false,
+            valueRaw: undefined,
+            valueTouched: false,
+            valueText: "",
+            mode: "any",
+            title: "",
+            messageField: "",
+          };
+        }
+        draft.notifyRule[field] = e.target.value;
+        if (field === "valueText") {
+          draft.notifyRule.valueTouched = true;
+        }
+        if (field === "source" && e.target.value === "text") {
+          draft.notifyRule.field = "";
+        }
+        if (field === "op" && e.target.value !== draft.notifyRule.initialOp) {
+          draft.notifyRule.valueTouched = true;
+        }
+        if (field === "source" || field === "op") {
+          rerenderNotifyRuleSection();
+        }
+      });
+    });
+  };
+
   bindTimeEvents();
   bindStepsEvents();
   bindCoordinatorEvents();
   syncCoordinatorUiVisibility();
   bindCheckEvents();
+  bindNotifyRuleEvents();
   bindSummarizeModelEvents();
   syncRunAfterToggle();
 
@@ -1229,9 +1685,50 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
 export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   const inputText = String(draft.inputText || "").trim();
   if (!inputText) throw new Error("请填写具体要执行的任务目标");
-  const cronCfg = humanToCron(draft.human);
-  if (!cronCfg.cron_expr && !cronCfg.every && !cronCfg.interval_min) {
-    throw new Error("请填写有效的执行周期或 Cron 表达式");
+  const isEvent = draft.triggerMode === "event";
+  let cronCfg = null;
+  let eventTriggerCfg = null;
+  let customEventId = "";
+
+  if (isEvent) {
+    if (isCreate) {
+      customEventId = String(draft.eventId || "").trim();
+      if (customEventId && !/^[A-Za-z0-9._-]+$/.test(customEventId)) {
+        throw new Error("事件触发器代号仅允许字母、数字、点、下划线和连字符");
+      }
+      if (
+        customEventId &&
+        (store.state?.schedules || []).some((s) => s && s.driver === "hub" && String(s.id || "") === customEventId)
+      ) {
+        throw new Error(`已存在同代号的中台任务「${customEventId}」，请更换触发器英文代号或直接编辑原任务`);
+      }
+    }
+    const trig = draft.eventTrigger || {};
+    const deb = Number(trig.debounceSec ?? 0);
+    if (!Number.isInteger(deb) || deb < 0 || deb > 1800) {
+      throw new Error("防抖等待秒数必须是 0 到 1800 之间的整数");
+    }
+    const dedup = Number(trig.dedupWindowSec ?? 0);
+    if (!Number.isInteger(dedup) || dedup < 0 || dedup > 86400) {
+      throw new Error("去重窗口秒数必须是 0 到 86400 之间的整数");
+    }
+    const maxWait = Number(trig.maxWaitSec ?? 600);
+    if (!Number.isInteger(maxWait) || maxWait < 30 || maxWait > 3600) {
+      throw new Error("最长等待秒数必须是 30 到 3600 之间的整数");
+    }
+    eventTriggerCfg = {
+      type: "event",
+      debounce_sec: deb,
+      debounce_mode: trig.debounceMode === "sliding" ? "sliding" : "fixed",
+      dedup_window_sec: dedup,
+      max_wait_sec: maxWait,
+      allowed_actions: trig.allowCancel === false ? ["fire"] : ["fire", "cancel"],
+    };
+  } else {
+    cronCfg = humanToCron(draft.human);
+    if (!cronCfg.cron_expr && !cronCfg.every && !cronCfg.interval_min) {
+      throw new Error("请填写有效的执行周期或 Cron 表达式");
+    }
   }
 
   const rawSteps = Array.isArray(draft.steps) ? draft.steps : [];
@@ -1263,12 +1760,18 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     const stepThinking = isSingle
       ? resolveAllowedStepThinking(stepAgents[0], stepModel, st?.thinking_level)
       : String(st?.thinking_level || "").trim();
+    const stepWorkspace = String(st?.workspace || "").trim();
+    const stepReceiptSchema = parseOptionalJsonObject(st?.receiptSchemaText, `第 ${idx + 1} 步 receipt_schema`);
+    const stepGateRule = parseOptionalJsonObject(st?.gateRuleText, `第 ${idx + 1} 步 gate_rule`);
     return {
       ...(stepName ? { name: stepName } : {}),
       agents: stepAgents,
       ...(stepInstr ? { instruction: stepInstr } : {}),
       ...(stepModel ? { model: stepModel } : {}),
       ...(stepThinking ? { thinking_level: stepThinking } : {}),
+      ...(stepWorkspace ? { workspace: stepWorkspace } : {}),
+      ...(stepReceiptSchema ? { receipt_schema: stepReceiptSchema } : {}),
+      ...(stepGateRule ? { gate_rule: stepGateRule } : {}),
       ...(st?.gate === true && hasNextStep ? { gate: true } : {}),
     };
   });
@@ -1277,10 +1780,11 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     throw new Error("启用负责人异步协作时，仅支持 1 个步骤且仅选择 1 位负责人 Agent");
   }
 
-  const name = String(draft.name || "").trim() || inputText.replace(/\s+/g, " ").slice(0, 22) || "定时任务";
+  const name = String(draft.name || "").trim() || inputText.replace(/\s+/g, " ").slice(0, 22) || (isEvent ? "事件触发任务" : "定时任务");
   const sumPrompt = String(draft.summarizePrompt || "").trim();
   const sumModel = sumBy ? String(draft.summarizeModel || "").trim() : "";
   const sumThinking = sumBy ? resolveAllowedStepThinking(sumBy, sumModel, draft.summarizeThinkingLevel) : "";
+  const sumSchema = sumBy ? parseOptionalJsonObject(draft.summarizeReceiptSchemaText, "收尾步骤 summarize_receipt_schema") : null;
   // 先剥离原前置检查占用的 params 键，保留 MCP/用户自定义的非 check 参数；再按当前模式回填
   const baseParams =
     draft._preservedTemplateFields?.params && typeof draft._preservedTemplateFields.params === "object"
@@ -1288,6 +1792,9 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
       : {};
   for (const staleKey of Array.isArray(draft.check?._initialCheckParamKeys) ? draft.check._initialCheckParamKeys : []) {
     delete baseParams[staleKey];
+  }
+  if (cleanSteps.length > 1 || sumBy) {
+    delete baseParams.receipt_schema;
   }
   const preservedCopy =
     draft._preservedTemplateFields && typeof draft._preservedTemplateFields === "object"
@@ -1298,13 +1805,40 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   const taskTemplate = {
     ...preservedCopy,
     steps: cleanSteps,
+    ...(isEvent ? { trigger: eventTriggerCfg } : {}),
     ...(sumBy ? { summarize_by: sumBy } : {}),
     ...(sumBy && sumPrompt ? { summarize_prompt: sumPrompt } : {}),
     ...(sumBy && sumModel ? { summarize_model: sumModel } : {}),
     ...(sumBy && sumThinking ? { summarize_thinking_level: sumThinking } : {}),
-    title: `[定时] ${name}`,
+    ...(sumBy && sumSchema ? { summarize_receipt_schema: sumSchema } : {}),
+    title: `${isEvent ? "[事件]" : "[定时]"} ${name}`,
     input_text: inputText,
   };
+  if (draft.notifyRule?.enabled) {
+    const nr = draft.notifyRule;
+    const source = nr.source === "text" ? "text" : "data";
+    const field = source === "data" ? String(nr.field || "").trim() : "";
+    const op = String(nr.op || "eq").trim().toLowerCase();
+    const msgField = String(nr.messageField || "").trim();
+    const title = String(nr.title || "").trim();
+    const builtRule = {
+      source,
+      ...(field ? { field } : {}),
+      op,
+      mode: nr.mode === "all" ? "all" : "any",
+      ...(title ? { title } : {}),
+      ...(msgField ? { message_field: msgField } : {}),
+    };
+    if (!NOTIFY_UNARY_OPS.has(op)) {
+      builtRule.value =
+        !nr.valueTouched && nr.hasInitialValue && op === nr.initialOp
+          ? nr.valueRaw
+          : parseNotifyRuleValue(nr.valueText, op);
+    }
+    taskTemplate.notify_rule = builtRule;
+  } else {
+    delete taskTemplate.notify_rule;
+  }
   if (coordEnabled) {
     const leaderId = cleanSteps[0].agents[0];
     const rawRounds = draft.coordinator.maxRounds;
@@ -1318,8 +1852,12 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
       throw new Error("累计子任务上限必须是 1 到 50 之间的整数");
     }
     const allowedAgents = [...new Set((draft.coordinator.allowedAgents || []).map(String).filter((id) => id && id !== leaderId))];
-    if (draft.check?.enabled && !allowedAgents.length) {
-      throw new Error("同时开启「执行前检查数据源」与「负责人自主拆解协作」时，请至少勾选 1 位允许总管调用的 Agent");
+    if ((draft.check?.enabled || isEvent) && !allowedAgents.length) {
+      throw new Error(
+        isEvent
+          ? "同时开启「事件推送触发」与「负责人自主拆解协作」时，请至少勾选 1 位允许总管调用的白名单 Agent"
+          : "同时开启「执行前检查数据源」与「负责人自主拆解协作」时，请至少勾选 1 位允许总管调用的 Agent"
+      );
     }
     const preservedDeadlineSec =
       Number.isInteger(Number(draft.coordinator.deadlineSec)) && Number(draft.coordinator.deadlineSec) >= 60
@@ -1336,7 +1874,7 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     delete taskTemplate.coordinator;
   }
 
-  if (draft.check?.enabled) {
+  if (!isEvent && draft.check?.enabled) {
     const c = draft.check;
     if (c.mode !== "custom") {
       const repo = String(c.ghRepo || "").trim();
@@ -1443,9 +1981,22 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   }
 
   const tz = String(draft.timezone || resolveHubTimezone()).trim() || resolveHubTimezone();
+  if (isEvent) {
+    return {
+      ...(customEventId ? { id: customEventId } : {}),
+      name,
+      driver: "hub",
+      timezone: tz,
+      summary: inputText.slice(0, 140),
+      task_template: taskTemplate,
+    };
+  }
+
+  const convertingFromEvent = !isCreate && draft._initialTriggerMode === "event";
   const init = !isCreate && draft._initialTiming ? draft._initialTiming : null;
-  // 编辑既有 Hub 定时时，仅当用户实际修改了排期或时区控件才提交对应字段，防止改名/暂停机主高频定时被误拦。
+  // 编辑既有 Hub 定时时，仅当用户实际修改了排期或时区控件才提交对应字段，防止改名/暂停机主高频定时被误拦；由事件转回 Cron 时必传周期。
   const timingModified =
+    convertingFromEvent ||
     !init ||
     tz !== init.timezone ||
     String(cronCfg.cron_expr || "") !== init.cron_expr ||
@@ -1455,6 +2006,7 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   return {
     name,
     driver: "hub",
+    ...(convertingFromEvent ? { trigger: null } : {}),
     ...(timingModified
       ? {
           timezone: tz,

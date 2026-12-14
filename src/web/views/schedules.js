@@ -1,5 +1,5 @@
 import { api } from "../api.js";
-import { buildEdgeQuickSnippets, slugifyScheduleId } from "../components/schedule-form.js";
+import { buildEdgeQuickSnippets, isEventSchedule, slugifyScheduleId } from "../components/schedule-form.js";
 import { resetScheduleModalState } from "../components/schedule-modal.js";
 import { formatHumanSchedule } from "../cron-human.js";
 import { agentAvatar, deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
@@ -23,6 +23,7 @@ const SCHEDULE_FILTERS = [
   { id: "all", label: "全部" },
   { id: "abnormal", label: "异常" },
   { id: "hub", label: "中台编排" },
+  { id: "event", label: "事件触发" },
   { id: "edge", label: "外部自管" },
   { id: "paused", label: "已暂停" },
 ];
@@ -48,9 +49,17 @@ function scheduleDotClass(sch) {
 function runBarClass(state) {
   if (state === "completed") return "is-ok";
   if (state === "failed" || state === "rejected" || state === "canceled") return "is-fail";
-  if (state === "input-required" || state === "auth-required") return "is-warn";
+  if (state === "input-required" || state === "auth-required" || state === "dropped_overlap") return "is-warn";
   if (state === "working" || state === "submitted") return "is-run";
-  if (state === "noop" || state === "skipped_overlap" || state === "skipped_paused") return "is-noop";
+  if (
+    state === "noop" ||
+    state === "skipped_overlap" ||
+    state === "skipped_paused" ||
+    state === "debounced_canceled" ||
+    state === "deduped"
+  ) {
+    return "is-noop";
+  }
   return "is-empty";
 }
 
@@ -58,6 +67,9 @@ function runStateLabel(state) {
   if (state === "noop") return "本次无新事（已打卡）";
   if (state === "skipped_overlap") return "上轮未完跳过";
   if (state === "skipped_paused") return "目标暂停跳过";
+  if (state === "debounced_canceled") return "防抖窗口内已取消";
+  if (state === "deduped") return "去重跳过";
+  if (state === "dropped_overlap") return "重叠等待超时丢弃";
   return stateLabel(state);
 }
 
@@ -87,6 +99,12 @@ function renderSparkline(sch) {
 function renderNextWindow(sch) {
   if (!sch.enabled) {
     return `<span class="muted">${sch.driver === "edge" ? "已静默" : "已暂停"}</span>`;
+  }
+  if (isEventSchedule(sch)) {
+    const pending = Math.max(0, Number(sch.pending_hooks_count || 0));
+    return pending > 0
+      ? `<span class="sch-pending-badge">挂起 ${pending} 条</span>`
+      : `<span class="muted">等待事件推送</span>`;
   }
   if (sch.missed) {
     const overMin = Math.max(1, Math.round((sch.overdue_ms || 0) / 60_000));
@@ -192,36 +210,41 @@ function renderAvatarChain(sch, agentMap) {
 function renderStepChip(sch) {
   if (sch.driver !== "hub") return "";
   const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
+  const notifyBadge = tpl.notify_rule ? `<span class="tag-subtle">条件提醒</span>` : "";
   if (tpl.coordinator?.enabled) {
-    return `<span class="chip chip-hub">负责人协作</span>`;
+    return `<span class="chip chip-hub">负责人协作</span>${notifyBadge}`;
   }
   const stepsCount = Number(
     sch.steps_count ?? (Array.isArray(tpl.steps) && tpl.steps.length ? tpl.steps.length : 1)
   );
   const hasSum = Boolean(sch.summarize_by || tpl.summarize_by);
   if (stepsCount > 1 && hasSum) {
-    return `<span class="chip chip-hub">${stepsCount} 步 + 收尾</span>`;
+    return `<span class="chip chip-hub">${stepsCount} 步 + 收尾</span>${notifyBadge}`;
   }
   if (stepsCount > 1) {
-    return `<span class="chip chip-hub">${stepsCount} 步</span>`;
+    return `<span class="chip chip-hub">${stepsCount} 步</span>${notifyBadge}`;
   }
   if (hasSum) {
-    return `<span class="chip chip-hub">1 步 + 收尾</span>`;
+    return `<span class="chip chip-hub">1 步 + 收尾</span>${notifyBadge}`;
   }
   const firstAgents = Array.isArray(tpl.steps?.[0]?.agents)
     ? tpl.steps[0].agents.length
     : (Array.isArray(sch.resolved_targets) ? sch.resolved_targets.length : 0);
-  if (firstAgents > 1) return `<span class="chip chip-hub">并行 ×${firstAgents}</span>`;
-  return "";
+  if (firstAgents > 1) return `<span class="chip chip-hub">并行 ×${firstAgents}</span>${notifyBadge}`;
+  return notifyBadge;
 }
 
 function renderScheduleRow(sch, agentMap, { showDriverTag = false } = {}) {
   const key = `${sch.agent_id}:::${sch.id}`;
   const isEdge = sch.driver !== "hub";
+  const isEvent = isEventSchedule(sch);
+  const trig = sch.task_template?.trigger || {};
   const canTrigger = !isEdge || Boolean(sch.triggerable);
   const lastRun = sch.last_run;
   const isErr = sch.health === "failing" || sch.health === "missed" || sch.health === "attention";
-  const rawPeriodTip = `${sch.cron_expr || formatInterval(sch.interval_min)} · ${sch.timezone || "Asia/Shanghai"}`;
+  const rawPeriodTip = isEvent
+    ? `Webhook 事件推送 · 防抖 ${Number(trig.debounce_sec || 0)}s (${trig.debounce_mode === "sliding" ? "滑动" : "固定"}) · 去重 ${Number(trig.dedup_window_sec || 0)}s · 最长等待 ${Number(trig.max_wait_sec || 600)}s`
+    : `${sch.cron_expr || formatInterval(sch.interval_min)} · ${sch.timezone || "Asia/Shanghai"}`;
   const humanLabel = formatHumanSchedule(sch);
   const errSnippet = lastRun?.error_message || (sch.missed ? `已超过预期窗口未收到打卡` : "");
   const normalSummary = sch.summary || stripMarkdown(lastRun?.summary || "");
@@ -287,7 +310,7 @@ function renderScheduleRow(sch, agentMap, { showDriverTag = false } = {}) {
       <div class="sch-row-right">
         <div class="sch-row-timing">
           <span>上次 ${escapeHtml(lastAtText)}</span>
-          <span>下次 ${renderNextWindow(sch)}</span>
+          <span>${isEvent ? "状态" : "下次"} ${renderNextWindow(sch)}</span>
         </div>
         ${renderSparkline(sch)}
         <div class="sch-row-actions">
@@ -315,6 +338,7 @@ function matchesScheduleFilter(sch, filter, rawQuery, agentMap) {
   if (filter === "abnormal" && !isAbnormal(sch)) return false;
   if (filter === "healthy" && sch.health !== "healthy" && sch.health !== "running") return false;
   if (filter === "hub" && sch.driver !== "hub") return false;
+  if (filter === "event" && !isEventSchedule(sch)) return false;
   if (filter === "edge" && sch.driver === "hub") return false;
   if (filter === "paused" && sch.health !== "paused") return false;
   const query = String(rawQuery || "").trim().toLowerCase();
@@ -381,7 +405,7 @@ function renderSchedulesBySource(filtered, agents, devices, agentMap, collapsedS
           <div class="row" style="gap:8px">
             <span class="avatar avatar-sm avatar-glyph">${uiIcon("clock", 13)}</span>
             <strong style="font-size:14px">中台定时编排</strong>
-            <span class="muted" style="font-size:12px">由中台到点主动派发（支持 1~6 步协作流与可选收尾汇总）</span>
+            <span class="muted" style="font-size:12px">由中台到点主动派发或响应 Webhook 事件推送（支持 1~6 步协作流、条件提醒与可选收尾汇总）</span>
           </div>
           <div class="row" style="gap:8px">
             ${hubAbnormal ? `<span class="pill pill-danger">${hubAbnormal} 项异常</span>` : `<span class="pill pill-success">正常</span>`}

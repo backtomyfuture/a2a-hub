@@ -22,22 +22,34 @@ import { resetDispatchModalState } from "./dispatch-modal.js";
 import {
   bindHubFormEvents,
   buildEdgeQuickSnippets,
+  buildHookQuickSnippets,
   buildHubSchedulePayload,
   createHubFormDraft,
   EDGE_EVERY_PRESETS,
+  isEventSchedule,
   renderHubAdvancedDetails,
   renderHubCheckSection,
   renderHubCoordinatorSection,
+  renderHubNotifyRuleSection,
   renderHubStepsEditor,
   renderHubSummarizeSection,
   renderHumanTimePicker,
 } from "./schedule-form.js";
 import { bindWorkflowActionEvents, renderWorkflowActionControls } from "./workflow-actions.js";
 
-// 按 schedule.id 缓存编辑草稿（切换标签不丢输入）；按 run_id 缓存本轮详情（防闪屏）
+// 按 schedule.id 缓存编辑草稿（切换标签不丢输入）；按 run_id 缓存本轮详情；按 schedule.id 缓存 Webhook 接入信息
 const hubEditDraftCache = new Map();
 const wfDetailCache = new Map();
+const hookInfoCache = new Map();
+const hookTokenVisible = new Set();
 let runFetchSeq = 0;
+let hookFetchSeq = 0;
+
+export function primeScheduleHookCache(scheduleId, hook) {
+  if (scheduleId && hook && typeof hook === "object") {
+    hookInfoCache.set(String(scheduleId), hook);
+  }
+}
 
 export function clearScheduleEditDraft(scheduleId = null) {
   if (scheduleId) hubEditDraftCache.delete(String(scheduleId));
@@ -47,6 +59,8 @@ export function clearScheduleEditDraft(scheduleId = null) {
 export function clearScheduleDrawerCache() {
   hubEditDraftCache.clear();
   wfDetailCache.clear();
+  hookInfoCache.clear();
+  hookTokenVisible.clear();
 }
 
 export function getScheduleEditDraftSnapshot(scheduleId) {
@@ -63,7 +77,10 @@ function findSelectedSchedule() {
 
 function resolveDrawerActiveTab(sch) {
   const cur = store.scheduleDrawerTab;
-  if (sch?.driver === "hub") return ["run", "edit", "history"].includes(cur) ? cur : "run";
+  if (sch?.driver === "hub") {
+    const valid = isEventSchedule(sch) ? ["run", "hook", "edit", "history"] : ["run", "edit", "history"];
+    return valid.includes(cur) ? cur : "run";
+  }
   return ["edit", "history", "checkin"].includes(cur) ? cur : "edit";
 }
 
@@ -95,13 +112,16 @@ function runStateText(state) {
   if (state === "noop") return "静默打卡";
   if (state === "skipped_overlap") return "跳过重入";
   if (state === "skipped_paused") return "目标暂停跳过";
+  if (state === "debounced_canceled") return "防抖窗口内已取消";
+  if (state === "deduped") return "去重跳过";
+  if (state === "dropped_overlap") return "重叠等待超时丢弃";
   return stateLabel(state);
 }
 
 function runDotClass(state) {
   if (state === "completed") return "is-ok";
   if (state === "failed" || state === "rejected" || state === "canceled") return "is-fail";
-  if (state === "input-required" || state === "auth-required") return "is-warn";
+  if (state === "input-required" || state === "auth-required" || state === "dropped_overlap") return "is-warn";
   if (state === "working" || state === "submitted") return "is-run";
   return "is-idle";
 }
@@ -549,10 +569,280 @@ function loadRunDetailAndUpdate(sch, root, refreshFn) {
     });
 }
 
+function resolveHookFullUrl(hookInfo, sch) {
+  if (hookInfo?.url) return String(hookInfo.url);
+  const pathPart = hookInfo?.path || `/api/v1/hooks/${encodeURIComponent(sch?.id || "")}`;
+  const base = String(store.state?.hub_url || globalThis.location?.origin || "").replace(/\/+$/, "");
+  return base ? `${base}${pathPart}` : pathPart;
+}
+
+function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = "" } = {}) {
+  const trig = sch?.task_template?.trigger || {};
+  const debounceSec = Number(trig.debounce_sec || 0);
+  const debounceMode = trig.debounce_mode === "sliding" ? "滑动延后 (sliding)" : "固定窗口 (fixed)";
+  const dedupSec = Number(trig.dedup_window_sec || 0);
+  const maxWaitSec = Number(trig.max_wait_sec || 600);
+  const allowedActions = Array.isArray(trig.allowed_actions) ? trig.allowed_actions : ["fire", "cancel"];
+  const allowCancel = allowedActions.includes("cancel");
+  const pendingCount = Math.max(0, Number(sch?.pending_hooks_count || 0));
+  const keyVersion = hookInfo?.key_version ?? trig.key_version ?? 1;
+
+  const summaryCard = `
+    <div class="card stack-sm" style="padding:12px;background:var(--bg)">
+      <div class="row-between" style="gap:8px;flex-wrap:wrap">
+        <strong style="font-size:13px">Webhook 事件触发参数</strong>
+        <div class="row" style="gap:6px">
+          <span class="tag-subtle">版本 v${escapeHtml(String(keyVersion))}</span>
+          <span class="${pendingCount > 0 ? "sch-pending-badge" : "tag-subtle"}" data-sch-hook-pending>${pendingCount} 条挂起</span>
+        </div>
+      </div>
+      <div class="muted" style="font-size:12px">
+        防抖：${debounceSec}s（${debounceMode}） · 去重窗口：${dedupSec}s · 最长等待：${maxWaitSec}s · 动作：${escapeHtml(allowedActions.join(" / "))}
+      </div>
+    </div>
+  `;
+
+  if (loadError) {
+    return `
+      <div class="stack-md">
+        ${summaryCard}
+        <div class="error-banner row-between" style="gap:8px;flex-wrap:wrap">
+          <span>加载 Webhook 令牌失败：${escapeHtml(loadError)}</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-reload-btn">重试加载</button>
+        </div>
+      </div>
+    `;
+  }
+
+  if (!hookInfo) {
+    return `
+      <div class="stack-md">
+        ${summaryCard}
+        <div class="muted" style="padding:16px">正在加载 Webhook 地址与令牌...</div>
+      </div>
+    `;
+  }
+
+  const hookUrl = resolveHookFullUrl(hookInfo, sch);
+  const hookToken = String(hookInfo.token || "");
+  const displayToken = isTokenVisible ? hookToken : "ah_hk_••••••••••••";
+  const snippets = buildHookQuickSnippets({
+    hookUrl,
+    hookToken,
+    allowCancel,
+    maskToken: !isTokenVisible,
+  });
+
+  return `
+    <div class="stack-md">
+      ${summaryCard}
+      <div class="card stack-sm" style="padding:12px;background:var(--bg)">
+        <div class="row-between" style="gap:8px;flex-wrap:wrap">
+          <strong style="font-size:12px">触发地址 (POST)</strong>
+          <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-url">复制 URL</button>
+        </div>
+        <div class="code-box mono" id="sch-hook-url-box" style="word-break:break-all">${escapeHtml(hookUrl)}</div>
+
+        <div class="row-between" style="gap:8px;flex-wrap:wrap;margin-top:6px">
+          <strong style="font-size:12px">专用 HMAC 令牌 (ah_hk_*)</strong>
+          <div class="row" style="gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn btn-ghost btn-sm" id="sch-hook-toggle-token">${isTokenVisible ? "隐藏令牌" : "显示令牌"}</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-token">复制令牌</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-rotate-token">轮换令牌</button>
+          </div>
+        </div>
+        <div class="code-box mono" id="sch-hook-token-box" style="word-break:break-all">${escapeHtml(displayToken)}</div>
+        <div class="muted" style="font-size:11px">请通过 <code class="mono">Authorization: Bearer ...</code> 或 <code class="mono">X-AH-Hook-Token</code> 请求头发送，勿将令牌放进 URL 查询参数；该令牌仅可触发当前任务，无法访问其他 API。</div>
+      </div>
+
+      <div class="stack-sm">
+        <div class="row-between" style="gap:8px;flex-wrap:wrap">
+          <strong style="font-size:12px">方式 A：curl 触发示例（fire）</strong>
+          <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-fire">复制触发命令</button>
+        </div>
+        <div class="code-box" id="sch-hook-fire-curl">${escapeHtml(snippets.fireCurl)}</div>
+      </div>
+
+      ${
+        allowCancel && snippets.cancelCurl
+          ? `<div class="stack-sm">
+              <div class="row-between" style="gap:8px;flex-wrap:wrap">
+                <strong style="font-size:12px">防抖窗内撤销示例（cancel）</strong>
+                <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-cancel">复制撤销命令</button>
+              </div>
+              <div class="code-box" id="sch-hook-cancel-curl">${escapeHtml(snippets.cancelCurl)}</div>
+            </div>`
+          : ""
+      }
+
+      <div class="stack-sm" style="background:var(--surface-2);padding:12px;border-radius:10px">
+        <strong style="font-size:12px">方式 B：iPhone / Mac 快捷指令（获取 URL 内容）</strong>
+        <div class="muted" style="font-size:11px">
+          方法选 <code class="mono">POST</code>；头部添加 <code class="mono">Authorization: Bearer &lt;令牌&gt;</code> 与 <code class="mono">Content-Type: application/json</code>；请求体如下（注意 <code class="mono">key</code> 仅允许字母、数字、<code class="mono">.</code> <code class="mono">_</code> <code class="mono">-</code>，不可含 <code class="mono">=</code>）：
+        </div>
+        <div class="code-box mono" style="max-height:110px">${escapeHtml(snippets.shortcutBody)}</div>
+      </div>
+    </div>
+  `;
+}
+
+function bindHookPanelEvents(hookPanel, sch, root, refreshFn) {
+  if (!hookPanel || typeof hookPanel.querySelector !== "function") return;
+  const cachedInfo = hookInfoCache.get(sch.id) || null;
+  const hookUrl = resolveHookFullUrl(cachedInfo, sch);
+  const hookToken = String(cachedInfo?.token || "");
+  const trig = sch?.task_template?.trigger || {};
+  const allowCancel = Array.isArray(trig.allowed_actions) ? trig.allowed_actions.includes("cancel") : true;
+
+  hookPanel.querySelector("#sch-hook-reload-btn")?.addEventListener("click", () => {
+    hookPanel.innerHTML = renderHookTabHtml(sch, null, { isTokenVisible: hookTokenVisible.has(sch.id) });
+    void loadHookDetailAndUpdate(sch, root, refreshFn);
+  });
+  hookPanel.querySelector("#sch-hook-copy-url")?.addEventListener("click", () => {
+    void copyText(hookUrl, "已复制 Hook URL");
+  });
+  hookPanel.querySelector("#sch-hook-copy-token")?.addEventListener("click", () => {
+    if (!hookToken) {
+      showToast("令牌尚未加载完成，请稍后重试", true);
+      return;
+    }
+    void copyText(hookToken, "已复制 Hook Token");
+  });
+  hookPanel.querySelector("#sch-hook-toggle-token")?.addEventListener("click", () => {
+    if (hookTokenVisible.has(sch.id)) hookTokenVisible.delete(sch.id);
+    else hookTokenVisible.add(sch.id);
+    const info = hookInfoCache.get(sch.id) || null;
+    hookPanel.innerHTML = renderHookTabHtml(sch, info, { isTokenVisible: hookTokenVisible.has(sch.id) });
+    bindHookPanelEvents(hookPanel, sch, root, refreshFn);
+  });
+  hookPanel.querySelector("#sch-hook-copy-fire")?.addEventListener("click", () => {
+    if (!hookToken) {
+      showToast("令牌尚未加载完成，请稍后重试", true);
+      return;
+    }
+    const s = buildHookQuickSnippets({ hookUrl, hookToken, allowCancel, maskToken: false });
+    void copyText(s.fireCurl, "已复制触发命令");
+  });
+  hookPanel.querySelector("#sch-hook-copy-cancel")?.addEventListener("click", () => {
+    if (!hookToken) {
+      showToast("令牌尚未加载完成，请稍后重试", true);
+      return;
+    }
+    const s = buildHookQuickSnippets({ hookUrl, hookToken, allowCancel, maskToken: false });
+    void copyText(s.cancelCurl, "已复制撤销命令");
+  });
+  const rotateBtn = hookPanel.querySelector("#sch-hook-rotate-token");
+  rotateBtn?.addEventListener("click", async () => {
+    if (rotateBtn.disabled) return;
+    if (!confirm(`确认轮换「${sch.name}」的 Webhook 令牌吗？轮换后旧 ah_hk_ 令牌将立即失效。`)) return;
+    rotateBtn.disabled = true;
+    const targetSchKey = `${sch.agent_id}:::${sch.id}`;
+    const rotateSeq = ++hookFetchSeq;
+    let rotated = false;
+    try {
+      const res = await api.rotateScheduleHookToken(sch.id);
+      if (store.selectedScheduleKey !== targetSchKey) return;
+      hookFetchSeq = Math.max(hookFetchSeq, rotateSeq) + 1;
+      if (res?.hook) hookInfoCache.set(sch.id, res.hook);
+      hookTokenVisible.add(sch.id);
+      rotated = true;
+      showToast("Webhook 令牌已轮换，旧令牌已立即失效");
+      const immediateSch = findSelectedSchedule() || res?.schedule || sch;
+      if (resolveDrawerActiveTab(immediateSch) === "hook") {
+        hookPanel.innerHTML = renderHookTabHtml(immediateSch, hookInfoCache.get(sch.id) || res?.hook || null, {
+          isTokenVisible: hookTokenVisible.has(sch.id),
+        });
+        bindHookPanelEvents(hookPanel, immediateSch, root, refreshFn);
+      }
+      try {
+        await refreshFn();
+      } catch (refreshErr) {
+        showToast(`令牌已轮换，但刷新列表失败：${refreshErr?.message || "请手动刷新"}`, true);
+        return;
+      }
+      const curSch = findSelectedSchedule() || res?.schedule || sch;
+      if (store.selectedScheduleKey === targetSchKey && resolveDrawerActiveTab(curSch) === "hook") {
+        const latestPanel = root.querySelector("[data-sch-hook-panel]") || hookPanel;
+        latestPanel.innerHTML = renderHookTabHtml(curSch, hookInfoCache.get(sch.id) || res?.hook || null, {
+          isTokenVisible: hookTokenVisible.has(sch.id),
+        });
+        bindHookPanelEvents(latestPanel, curSch, root, refreshFn);
+      }
+    } catch (err) {
+      if (!rotated) showToast(err.message, true);
+    } finally {
+      rotateBtn.disabled = false;
+    }
+  });
+}
+
+function loadHookDetailAndUpdate(sch, root, refreshFn) {
+  if (!sch || typeof api.getScheduleHook !== "function") return Promise.resolve();
+  const seq = ++hookFetchSeq;
+  const targetSchKey = `${sch.agent_id}:::${sch.id}`;
+  return api
+    .getScheduleHook(sch.id)
+    .then((res) => {
+      if (seq !== hookFetchSeq || store.selectedScheduleKey !== targetSchKey) return;
+      const curSch = findSelectedSchedule();
+      if (!curSch || resolveDrawerActiveTab(curSch) !== "hook") return;
+      const hookPanel = root.querySelector("[data-sch-hook-panel]");
+      if (!hookPanel) return;
+      const info = res?.hook || res;
+      if (!info || !info.token) {
+        hookPanel.innerHTML = renderHookTabHtml(curSch, null, {
+          isTokenVisible: hookTokenVisible.has(curSch.id),
+          loadError: "服务端未返回有效 Webhook 令牌，请点击重试或检查权限",
+        });
+        bindHookPanelEvents(hookPanel, curSch, root, refreshFn);
+        return;
+      }
+      hookInfoCache.set(sch.id, info);
+      hookPanel.innerHTML = renderHookTabHtml(curSch, info, {
+        isTokenVisible: hookTokenVisible.has(curSch.id),
+      });
+      bindHookPanelEvents(hookPanel, curSch, root, refreshFn);
+    })
+    .catch((err) => {
+      if (seq !== hookFetchSeq || store.selectedScheduleKey !== targetSchKey) return;
+      const curSch = findSelectedSchedule();
+      if (!curSch || resolveDrawerActiveTab(curSch) !== "hook") return;
+      const hookPanel = root.querySelector("[data-sch-hook-panel]");
+      if (!hookPanel) return;
+      hookPanel.innerHTML = renderHookTabHtml(curSch, null, {
+        isTokenVisible: hookTokenVisible.has(curSch.id),
+        loadError: err?.message || "请求失败（仅机主可查看或轮换触发器令牌）",
+      });
+      bindHookPanelEvents(hookPanel, curSch, root, refreshFn);
+    });
+}
+
 // 长轮询刷新时只更新头部状态、「本轮过程」与「执行历史」，绝不重建「编辑设置」表单
 export function refreshScheduleDrawerStatus(root, refreshFn = () => {}) {
+  if (!root || !store.selectedScheduleKey) return;
   const sch = findSelectedSchedule();
-  if (!sch || !root) return;
+  if (!sch) {
+    const key = String(store.selectedScheduleKey || "");
+    const sepIdx = key.indexOf(":::");
+    const schId = sepIdx === -1 ? "" : key.slice(sepIdx + 3);
+    if (schId) {
+      clearScheduleEditDraft(schId);
+      hookInfoCache.delete(schId);
+      hookTokenVisible.delete(schId);
+    }
+    root.innerHTML = "";
+    setState({ selectedScheduleKey: null });
+    return;
+  }
+  if (store.scheduleDrawerTab === "hook" && !isEventSchedule(sch)) {
+    hookInfoCache.delete(sch.id);
+    hookTokenVisible.delete(sch.id);
+    setState({ scheduleDrawerTab: "run" });
+    if (root.querySelector?.("[data-sch-hook-panel]")) {
+      renderScheduleDrawer(root, refreshFn);
+    }
+    return;
+  }
   const hi = healthInfo(sch);
   const dot = root.querySelector("[data-sch-drawer-status-dot]");
   if (dot) dot.className = `status-dot ${hi.dot}`;
@@ -565,7 +855,14 @@ export function refreshScheduleDrawerStatus(root, refreshFn = () => {}) {
   if (histCount) histCount.textContent = String((sch.recent_runs || []).length);
 
   const activeTab = resolveDrawerActiveTab(sch);
-  if (activeTab === "history") {
+  if (activeTab === "hook" && isEventSchedule(sch)) {
+    const pendingEl = root.querySelector("[data-sch-hook-pending]");
+    if (pendingEl) {
+      const pending = Math.max(0, Number(sch.pending_hooks_count || 0));
+      pendingEl.textContent = `${pending} 条挂起`;
+      pendingEl.className = pending > 0 ? "sch-pending-badge" : "tag-subtle";
+    }
+  } else if (activeTab === "history") {
     const histBox = root.querySelector("[data-sch-history-list]");
     if (histBox) {
       histBox.innerHTML = renderHistoryHtml(sch);
@@ -596,10 +893,11 @@ export function renderScheduleDrawer(root, refreshFn) {
   const playbooks = store.state?.playbooks || [];
   const agentMap = new Map(agents.map((a) => [a.id, a]));
   const isHub = sch.driver === "hub";
+  const isEvent = isEventSchedule(sch);
   const canTrigger = isHub || Boolean(sch.triggerable);
   const activeTab = resolveDrawerActiveTab(sch);
   const hi = healthInfo(sch);
-  const sourceLabel = isHub ? "中台编排" : `外部自管 · ${sch.agent_device_name || agentMap.get(sch.agent_id)?.name || sch.agent_id}`;
+  const sourceLabel = isHub ? (isEvent ? "中台编排 · Webhook 事件" : "中台编排") : `外部自管 · ${sch.agent_device_name || agentMap.get(sch.agent_id)?.name || sch.agent_id}`;
 
   const createdBy = sch.created_by || "owner";
   const updatedBy = sch.updated_by || "owner";
@@ -618,6 +916,7 @@ export function renderScheduleDrawer(root, refreshFn) {
     }
   }
 
+  const cachedHookInfo = isEvent ? (hookInfoCache.get(sch.id) || null) : null;
   const latestRunId = isHub && !shouldShowCoordinatorRunTab(sch) ? findLatestRunId(sch) : null;
   const cachedWfDetail = latestRunId ? wfDetailCache.get(latestRunId) || null : null;
 
@@ -630,6 +929,7 @@ export function renderScheduleDrawer(root, refreshFn) {
 
   const closeDrawer = () => {
     clearScheduleEditDraft(sch.id);
+    hookTokenVisible.delete(sch.id);
     setState({ selectedScheduleKey: null });
   };
 
@@ -658,6 +958,7 @@ export function renderScheduleDrawer(root, refreshFn) {
           ${
             isHub
               ? `<button type="button" class="seg-btn ${activeTab === "run" ? "active" : ""}" data-sch-drawer-tab="run">本轮过程</button>
+                 ${isEvent ? `<button type="button" class="seg-btn ${activeTab === "hook" ? "active" : ""}" data-sch-drawer-tab="hook">Webhook 接入</button>` : ""}
                  <button type="button" class="seg-btn ${activeTab === "edit" ? "active" : ""}" data-sch-drawer-tab="edit">编辑设置</button>
                  <button type="button" class="seg-btn ${activeTab === "history" ? "active" : ""}" data-sch-drawer-tab="history">执行历史 (<span data-sch-history-count>${(sch.recent_runs || []).length}</span>)</button>`
               : `<button type="button" class="seg-btn ${activeTab === "edit" ? "active" : ""}" data-sch-drawer-tab="edit">编辑设置</button>
@@ -669,6 +970,8 @@ export function renderScheduleDrawer(root, refreshFn) {
         ${
           activeTab === "run" && isHub
             ? `<div data-sch-run-panel>${renderRunTabHtml(sch, cachedWfDetail, agentMap)}</div>`
+            : activeTab === "hook" && isEvent
+              ? `<div data-sch-hook-panel>${renderHookTabHtml(sch, cachedHookInfo, { isTokenVisible: hookTokenVisible.has(sch.id) })}</div>`
             : activeTab === "edit"
               ? isHub
                 ? `<form id="sch-drawer-hub-form" class="stack-md" data-sch-edit-panel>
@@ -683,8 +986,8 @@ export function renderScheduleDrawer(root, refreshFn) {
                         : ""
                     }
                     <div class="field">
-                      <span>运行周期</span>
-                      <div data-sch-time-slot>${renderHumanTimePicker(draft)}</div>
+                      <span>运行周期 / 触发方式</span>
+                      <div data-sch-time-slot>${renderHumanTimePicker(draft, { isCreate: false })}</div>
                     </div>
                     <div data-sch-check-slot>${renderHubCheckSection(draft)}</div>
                     <label class="field">
@@ -701,6 +1004,7 @@ export function renderScheduleDrawer(root, refreshFn) {
                       <div data-sch-coordinator-slot style="margin-top:10px">${renderHubCoordinatorSection(draft, agents)}</div>
                     </div>
                     ${renderHubSummarizeSection(draft, agents)}
+                    <div data-sch-notify-slot>${renderHubNotifyRuleSection(draft)}</div>
                     ${renderHubAdvancedDetails(draft, { isCreate: false })}
                     <div class="row-between" style="padding-top:4px">
                       <span class="muted" style="font-size:11px">修改执行人或时间不会丢失历史记录</span>
@@ -756,7 +1060,11 @@ export function renderScheduleDrawer(root, refreshFn) {
   bindBackdropClose(root.querySelector("[data-drawer-backdrop]"), closeDrawer);
   root.querySelector("#sch-drawer-close")?.addEventListener("click", closeDrawer);
   root.querySelectorAll("[data-sch-drawer-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => setState({ scheduleDrawerTab: btn.getAttribute("data-sch-drawer-tab") }));
+    btn.addEventListener("click", () => {
+      const nextTab = btn.getAttribute("data-sch-drawer-tab");
+      if (nextTab !== "hook") hookTokenVisible.delete(sch.id);
+      setState({ scheduleDrawerTab: nextTab });
+    });
   });
 
   const drawerRunBtn = root.querySelector("#sch-drawer-run");
@@ -781,6 +1089,8 @@ export function renderScheduleDrawer(root, refreshFn) {
     try {
       await api.deleteSchedule(sch.id, isHub ? null : sch.agent_id);
       clearScheduleEditDraft(sch.id);
+      hookInfoCache.delete(sch.id);
+      hookTokenVisible.delete(sch.id);
       setState({ selectedScheduleKey: null });
       showToast("已移除");
       await refreshFn();
@@ -799,12 +1109,28 @@ export function renderScheduleDrawer(root, refreshFn) {
     if (latestRunId) void loadRunDetailAndUpdate(sch, root, refreshFn);
   }
 
+  if (activeTab === "hook" && isEvent) {
+    const hookPanel = root.querySelector("[data-sch-hook-panel]");
+    if (hookPanel) bindHookPanelEvents(hookPanel, sch, root, refreshFn);
+    const cachedKeyVer = cachedHookInfo?.key_version ?? null;
+    const curKeyVer = sch.task_template?.trigger?.key_version ?? null;
+    if (!cachedHookInfo || (curKeyVer !== null && cachedKeyVer !== null && Number(cachedKeyVer) !== Number(curKeyVer))) {
+      void loadHookDetailAndUpdate(sch, root, refreshFn);
+    }
+  }
+
   if (activeTab === "edit" && isHub && draft) {
-    bindHubFormEvents(root, draft, { agents, devices, playbooks });
+    bindHubFormEvents(root, draft, { agents, devices, playbooks, isCreate: false });
     root.querySelector("#sch-drawer-hub-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        await api.upsertSchedule(sch.id, buildHubSchedulePayload(draft, { isCreate: false }));
+        const saveRes = await api.upsertSchedule(sch.id, buildHubSchedulePayload(draft, { isCreate: false }));
+        if (saveRes?.hook) {
+          hookInfoCache.set(sch.id, saveRes.hook);
+        } else if (saveRes?.schedule && !isEventSchedule(saveRes.schedule)) {
+          hookInfoCache.delete(sch.id);
+          hookTokenVisible.delete(sch.id);
+        }
         clearScheduleEditDraft(sch.id);
         showToast("定时设置已保存");
         await refreshFn();
