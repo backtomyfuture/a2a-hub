@@ -261,12 +261,20 @@ export class ExternalNotifier {
       // 检查关卡主动早退属正常静默结束，即使 AH_NOTIFY_ON=all 也不打扰机主
       if (event.early_stopped === true) return;
       const mode = String(this.env.AH_NOTIFY_ON || "action").toLowerCase();
-      if (mode !== "all") return;
+      if (mode === "off" || mode === "none") return;
+      const forced = event.notify_matched === true;
+      if (mode !== "all" && !forced) return;
       const dedupeKey = `workflow.completed:${event.runId || ""}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
-      const title = "a2a-hub · 多步协作已完成";
-      const detail = sanitizeAlertDetail(event.summary || event.title || event.runId, 160);
-      const body = `协作: ${event.title || event.runId || "-"}\n结论: ${detail}`;
+      const customTitle = forced && event.notify_title ? sanitizeAlertDetail(event.notify_title, 80) : "";
+      const title = forced
+        ? (customTitle || `a2a-hub · ${sanitizeAlertDetail(event.title || "自动化提醒", 60)}`)
+        : "a2a-hub · 多步协作已完成";
+      const rawDetail = forced
+        ? (event.notify_message || event.summary || event.title || event.runId)
+        : (event.summary || event.title || event.runId);
+      const detail = sanitizeAlertDetail(rawDetail, forced ? 240 : 160);
+      const body = forced ? detail : `协作: ${event.title || event.runId || "-"}\n结论: ${detail}`;
       const link = this._deepLink(event);
       this._dispatchAlert({ title, body, link, event });
       return;
@@ -286,15 +294,25 @@ export class ExternalNotifier {
     }
     if (event.type === "coordinator.completed") {
       const mode = String(this.env.AH_NOTIFY_ON || "action").toLowerCase();
-      if (mode !== "all") return;
+      if (mode === "off" || mode === "none") return;
+      const forced = event.notify_matched === true;
+      if (mode !== "all" && !forced) return;
       const dedupeKey = `coordinator.completed:${event.rootTaskId || ""}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
-      const title = "a2a-hub · 负责人协作已完成";
+      const customTitle = forced && event.notify_title ? sanitizeAlertDetail(event.notify_title, 80) : "";
+      const title = forced
+        ? (customTitle || `a2a-hub · ${sanitizeAlertDetail(event.title || "自动化提醒", 60)}`)
+        : "a2a-hub · 负责人协作已完成";
       const coordLabel = sanitizeAlertDetail(event.title || event.rootTaskId || "-", 80);
       const agentLabel = sanitizeAlertDetail(event.agentName || event.agentId || "-", 60);
-      const detail = sanitizeAlertDetail(event.summary || event.title || event.rootTaskId, 160);
+      const rawDetail = forced
+        ? (event.notify_message || event.summary || event.title || event.rootTaskId)
+        : (event.summary || event.title || event.rootTaskId);
+      const detail = sanitizeAlertDetail(rawDetail, forced ? 240 : 160);
       const roundLabel = Number(event.round || 1);
-      const body = `协作: ${coordLabel}\n负责人: ${agentLabel}\n轮次: 共 ${roundLabel} 轮\n结论: ${detail}`;
+      const body = forced
+        ? detail
+        : `协作: ${coordLabel}\n负责人: ${agentLabel}\n轮次: 共 ${roundLabel} 轮\n结论: ${detail}`;
       const link = this._deepLink({ ...event, taskId: event.taskId || event.finalTaskId || event.rootTaskId });
       this._dispatchAlert({ title, body, link, event });
       return;

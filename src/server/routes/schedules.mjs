@@ -33,6 +33,18 @@ function formatEdgeMutedIds(list, agentId) {
     .map((s) => s.id);
 }
 
+function withFullHookUrl(resSch, ctx) {
+  if (!resSch?.hook) return resSch;
+  const base = String(ctx.getHubUrl?.() || "").replace(/\/+$/, "");
+  return {
+    ...resSch,
+    hook: {
+      ...resSch.hook,
+      ...(base ? { url: `${base}${resSch.hook.path}` } : {}),
+    },
+  };
+}
+
 export async function handleScheduleRoutes(ctx) {
   const { req, res, url, method, pathname, actor, store, schedules } = ctx;
   let m;
@@ -89,7 +101,7 @@ export async function handleScheduleRoutes(ctx) {
     }
 
     if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可创建中台定时任务")) return true;
-    const resSch = schedules.upsertHubSchedule(body.id || "", body, { actor });
+    const resSch = withFullHookUrl(schedules.upsertHubSchedule(body.id || "", body, { actor }), ctx);
     return sendJson(res, 201, { ok: true, ...resSch });
   }
 
@@ -186,6 +198,21 @@ export async function handleScheduleRoutes(ctx) {
     });
   }
 
+  m = /^\/api\/v1\/schedules\/([A-Za-z0-9._-]+)\/hook$/.exec(pathname);
+  if (method === "GET" && m) {
+    if (!requireOwner(res, actor)) return true;
+    const hook = schedules.getHookAccessInfo(decodeURIComponent(m[1]), { actor });
+    const wrapped = withFullHookUrl({ hook }, ctx);
+    return sendJson(res, 200, { ok: true, hook: wrapped.hook });
+  }
+
+  m = /^\/api\/v1\/schedules\/([A-Za-z0-9._-]+)\/rotate-hook-token$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (!requireOwner(res, actor)) return true;
+    const rotated = withFullHookUrl(schedules.rotateHookToken(decodeURIComponent(m[1]), { actor }), ctx);
+    return sendJson(res, 200, { ok: true, ...rotated });
+  }
+
   m = /^\/api\/v1\/schedules\/([A-Za-z0-9._-]+)$/.exec(pathname);
   if (m && (method === "PUT" || method === "DELETE")) {
     const scheduleId = m[1];
@@ -235,7 +262,7 @@ export async function handleScheduleRoutes(ctx) {
 
     if (!requireOwnerOrLeader(res, actor, "仅机主或总管 Agent (Leader) 可修改或删除中台定时任务")) return true;
     if (method === "PUT") {
-      const resSch = schedules.upsertHubSchedule(scheduleId, body, { actor });
+      const resSch = withFullHookUrl(schedules.upsertHubSchedule(scheduleId, body, { actor }), ctx);
       return sendJson(res, 200, { ok: true, ...resSch });
     }
     const ok = schedules.deleteHubSchedule(scheduleId, { actor });

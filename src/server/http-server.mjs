@@ -45,6 +45,7 @@ import { handleDeviceRoutes } from "./routes/devices.mjs";
 import { handleAgentRoutes } from "./routes/agents.mjs";
 import { handleTaskRoutes } from "./routes/tasks.mjs";
 import { handleFileRoutes } from "./routes/files.mjs";
+import { createHookRouteHandler } from "./routes/hooks.mjs";
 import { handleOAuthRoutes } from "./routes/oauth.mjs";
 import {
   LOOPBACK_LOGIN_QUERY,
@@ -116,6 +117,7 @@ export function startHubHttpServer({
     serverSecret,
   });
   const loopbackLogin = createLoopbackLoginIssuer();
+  const handleHookRoutes = createHookRouteHandler();
   const getHubUrl = () => {
     if (typeof hubUrlResolver === "function") return String(hubUrlResolver() || "");
     const addr = server.address();
@@ -194,6 +196,7 @@ export function startHubHttpServer({
     }
 
     if (await handlePublicAuthRoutes(ctxBase)) return;
+    if (await handleHookRoutes(ctxBase)) return;
 
     // ---- 2. 全局鉴权与防冒充校验 ----
     const actor = resolveRequestActor(req, {

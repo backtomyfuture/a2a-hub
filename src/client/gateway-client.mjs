@@ -285,6 +285,32 @@ export class GatewayClient {
     );
   }
 
+  upsertHubSchedule(scheduleId, payload = {}) {
+    const body =
+      payload && typeof payload === "object" && !Array.isArray(payload)
+        ? { ...payload, driver: "hub" }
+        : { driver: "hub" };
+    return this.put(`/api/v1/schedules/${encodeURIComponent(scheduleId)}`, body);
+  }
+
+  getScheduleHook(scheduleId) {
+    return this.get(`/api/v1/schedules/${encodeURIComponent(scheduleId)}/hook`);
+  }
+
+  rotateScheduleHookToken(scheduleId) {
+    return this.post(`/api/v1/schedules/${encodeURIComponent(scheduleId)}/rotate-hook-token`, {});
+  }
+
+  fireEventHook(scheduleId, hookToken, body = {}) {
+    // 构造独立客户端避免 this.token（owner/agent 身份）覆盖外部 Hook Bearer 令牌。
+    const hookClient = new GatewayClient(this.baseUrl, {
+      token: String(hookToken || ""),
+      fetchFn: this.fetchFn,
+      defaultTimeoutMs: this.defaultTimeoutMs,
+    });
+    return hookClient.post(`/api/v1/hooks/${encodeURIComponent(scheduleId)}`, body);
+  }
+
   // ---- Task 接口 ----
 
   listTasks(params = {}) {

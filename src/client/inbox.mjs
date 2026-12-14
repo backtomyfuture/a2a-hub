@@ -149,22 +149,8 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
   if (sub === "complete" || sub === "done") {
     const taskId = pos[0];
     if (!taskId) throw new Error("用法: ah inbox done <task_id> [--summary ...] [--text ...] [--data <json|@file>] [--transfer <json|@file>] [--attach <file>] [--flow-action <continue|stop>]");
-    const parseJsonOrFileFlag = (flagName) => {
-      const raw = flags[flagName];
-      if (raw === undefined) return undefined;
-      if (raw === true || !String(raw).trim()) throw new Error(`--${flagName} 需要指定 JSON 字符串或 @文件路径`);
-      const spec = String(raw).trim();
-      const text = spec.startsWith("@")
-        ? fs.readFileSync(path.resolve(spec.slice(1).trim()), "utf8")
-        : spec;
-      try {
-        return JSON.parse(text);
-      } catch (err) {
-        throw new Error(`--${flagName} 不是合法 JSON: ${err.message}`);
-      }
-    };
-    const dataObj = parseJsonOrFileFlag("data");
-    const transferObj = parseJsonOrFileFlag("transfer");
+    const dataObj = parseJsonOrFileFlag(flags, "data");
+    const transferObj = parseJsonOrFileFlag(flags, "transfer");
     const rawFlowAction = flags["flow-action"] !== undefined ? flags["flow-action"] : flags.flow_action;
     const flowAction = rawFlowAction !== undefined ? normalizeFlowAction(rawFlowAction, { strict: true }) : "";
     const attachments = await uploadLocalAttachments(client, flags.attach, { taskId });
@@ -227,6 +213,34 @@ export async function runInboxCommand(args, { configDir, io = console } = {}) {
   }
 
   throw new Error(`未知 inbox 子命令: ${sub}`);
+}
+
+function parseJsonOrFileFlag(flags, flagName) {
+  const raw = flags[flagName];
+  if (raw === undefined) return undefined;
+  if (raw === true || !String(raw).trim()) throw new Error(`--${flagName} 需要指定 JSON 字符串或 @文件路径`);
+  const spec = String(raw).trim();
+  const text = spec.startsWith("@")
+    ? fs.readFileSync(path.resolve(spec.slice(1).trim()), "utf8")
+    : spec;
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    throw new Error(`--${flagName} 不是合法 JSON: ${err.message}`);
+  }
+}
+
+function parseOptionalNonNegIntFlag(flags, flagName) {
+  const raw = flags[flagName];
+  if (raw === undefined) return undefined;
+  if (raw === true || String(raw).trim() === "") {
+    throw new Error(`--${flagName} 需要指定非负整数`);
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0 || Math.floor(num) !== num) {
+    throw new Error(`--${flagName} 必须是非负整数（收到 ${raw}）`);
+  }
+  return num;
 }
 
 export async function runPresentCommand(args, { configDir, io = console } = {}) {
@@ -307,7 +321,12 @@ export async function runScheduleCommand(args, { configDir, io = console, spawnF
       return 0;
     }
     for (const s of r.schedules || []) {
-      const expr = s.cron_expr ? `${s.cron_expr} (${s.timezone || DEFAULT_TIMEZONE})` : `every ${s.interval_min}m`;
+      const expr =
+        s.trigger_type === "event"
+          ? `event (debounce ${s.task_template?.trigger?.debounce_sec || 0}s, pending ${s.pending_hooks_count || 0})`
+          : s.cron_expr
+            ? `${s.cron_expr} (${s.timezone || DEFAULT_TIMEZONE})`
+            : `every ${s.interval_min}m`;
       io.log(
         `${s.agent_id}/${s.id}  [${(s.driver || "edge").padEnd(4)} | ${(s.health || "idle").padEnd(8)}]  ${expr}  | ${s.name}`
       );
@@ -423,5 +442,172 @@ export async function runScheduleCommand(args, { configDir, io = console, spawnF
     return 0;
   }
 
-  throw new Error(`未知 schedule 子命令: ${sub}（支持 list | run | ok | fail | noop）`);
+  if (sub === "hook") {
+    const hookPos = flags._.slice(1);
+    const action = String(hookPos[0] || "").trim().toLowerCase();
+    const id = String(hookPos[1] || flags.id || "").trim();
+    if (!action || !id) {
+      throw new Error(
+        "用法: ah schedule hook <create|token|rotate|fire|cancel> <id> [选项]"
+      );
+    }
+
+    if (action === "create") {
+      const stepsObj = parseJsonOrFileFlag(flags, "steps");
+      const schemaObj = parseJsonOrFileFlag(flags, "schema");
+      const gateRuleObj = parseJsonOrFileFlag(flags, "gate-rule") ?? parseJsonOrFileFlag(flags, "gate_rule");
+      const notifyRuleObj = parseJsonOrFileFlag(flags, "notify-rule") ?? parseJsonOrFileFlag(flags, "notify_rule");
+
+      const rawTo = Array.isArray(flags.to)
+        ? flags.to
+        : flags.to !== undefined && flags.to !== true
+          ? [flags.to]
+          : [];
+      const toList = [
+        ...new Set(
+          rawTo
+            .flatMap((v) => String(v || "").split(","))
+            .map((s) => s.trim())
+            .filter(Boolean)
+        ),
+      ];
+
+      if (!stepsObj && !toList.length) {
+        throw new Error("请指定 --to <agent[,agent2]> 或 --steps <json|@file>");
+      }
+      if (stepsObj !== undefined && (!Array.isArray(stepsObj) || !stepsObj.length)) {
+        throw new Error("--steps 必须是非空 JSON 数组");
+      }
+      if (stepsObj && (schemaObj !== undefined || gateRuleObj !== undefined)) {
+        throw new Error("传入 --steps 时请将 receipt_schema 与 gate_rule 直接写进对应步骤中");
+      }
+
+      const debounceSec = parseOptionalNonNegIntFlag(flags, "debounce");
+      const debounceModeRaw = flags["debounce-mode"] ?? flags.debounce_mode;
+      const dedupSec = parseOptionalNonNegIntFlag(flags, "dedup");
+      const maxWaitSec =
+        flags["max-wait"] !== undefined
+          ? parseOptionalNonNegIntFlag(flags, "max-wait")
+          : parseOptionalNonNegIntFlag(flags, "max_wait");
+
+      const trigger = {
+        type: "event",
+        ...(debounceSec !== undefined ? { debounce_sec: debounceSec } : {}),
+        ...(debounceModeRaw !== undefined ? { debounce_mode: String(debounceModeRaw).trim() } : {}),
+        ...(dedupSec !== undefined ? { dedup_window_sec: dedupSec } : {}),
+        ...(maxWaitSec !== undefined ? { max_wait_sec: maxWaitSec } : {}),
+      };
+
+      const nameText = typeof flags.name === "string" && flags.name.trim() ? flags.name.trim() : id;
+      const titleText = typeof flags.title === "string" && flags.title.trim() ? flags.title.trim() : nameText;
+      const inputText = typeof flags.text === "string" ? flags.text : "";
+
+      const taskTemplate = {
+        trigger,
+        title: titleText,
+        ...(inputText ? { input_text: inputText } : {}),
+        ...(notifyRuleObj !== undefined ? { notify_rule: notifyRuleObj } : {}),
+        ...(stepsObj
+          ? { steps: stepsObj }
+          : gateRuleObj !== undefined
+            ? {
+                steps: [
+                  {
+                    agents: toList,
+                    ...(schemaObj !== undefined ? { receipt_schema: schemaObj } : {}),
+                    gate_rule: gateRuleObj,
+                  },
+                ],
+              }
+            : {
+                to: toList.length === 1 ? toList[0] : toList,
+                ...(schemaObj !== undefined ? { params: { receipt_schema: schemaObj } } : {}),
+              }),
+      };
+
+      const r = await client.upsertHubSchedule(id, {
+        driver: "hub",
+        name: nameText,
+        enabled: flags.disabled ? false : true,
+        task_template: taskTemplate,
+      });
+      const createdHook = r?.hook || {};
+      const createdUrl = createdHook.url || createdHook.path || r?.hook_url || "";
+      const createdTok = createdHook.token || r?.hook_token || "";
+      if (flags.json) {
+        io.log(JSON.stringify(r, null, 2));
+      } else {
+        io.log(`已创建事件触发规则: ${r.schedule?.id || id}`);
+        if (createdUrl) io.log(`Hook URL: ${createdUrl}`);
+        if (createdTok) io.log(`Hook Token: ${createdTok}`);
+      }
+      return 0;
+    }
+
+    if (action === "token") {
+      const r = await client.getScheduleHook(id);
+      const h = r?.hook || {};
+      const hookUrl = h.url || h.path || r?.hook_url || "";
+      const hookTok = h.token || r?.hook_token || "";
+      const keyVer = h.key_version ?? r?.key_version ?? 1;
+      if (flags.json) {
+        io.log(JSON.stringify(r, null, 2));
+      } else {
+        io.log(`Schedule: ${h.schedule_id || r?.schedule_id || id} (key_version=${keyVer})`);
+        if (hookUrl) io.log(`Hook URL: ${hookUrl}`);
+        if (hookTok) io.log(`Hook Token: ${hookTok}`);
+      }
+      return 0;
+    }
+
+    if (action === "rotate") {
+      const r = await client.rotateScheduleHookToken(id);
+      const h = r?.hook || {};
+      const hookUrl = h.url || h.path || r?.hook_url || "";
+      const hookTok = h.token || r?.hook_token || "";
+      const keyVer = h.key_version ?? r?.key_version ?? "";
+      if (flags.json) {
+        io.log(JSON.stringify(r, null, 2));
+      } else {
+        io.log(`已轮换 Hook Token: ${id} (key_version=${keyVer})`);
+        if (hookUrl) io.log(`Hook URL: ${hookUrl}`);
+        if (hookTok) io.log(`Hook Token: ${hookTok}`);
+      }
+      return 0;
+    }
+
+    if (action === "fire" || action === "cancel") {
+      const explicitToken =
+        typeof flags["hook-token"] === "string"
+          ? flags["hook-token"].trim()
+          : typeof flags.hook_token === "string"
+            ? flags.hook_token.trim()
+            : "";
+      let hookToken = explicitToken;
+      if (!hookToken) {
+        const info = await client.getScheduleHook(id);
+        hookToken = String(info?.hook?.token || info?.hook_token || "").trim();
+      }
+      if (!hookToken) {
+        throw new Error(`未能获取 ${id} 的 hook_token（可传入 --hook-token）`);
+      }
+      const payloadObj = parseJsonOrFileFlag(flags, "payload");
+      if (payloadObj !== undefined && (!payloadObj || typeof payloadObj !== "object" || Array.isArray(payloadObj))) {
+        throw new Error("--payload 必须是 JSON 对象");
+      }
+      const key = typeof flags.key === "string" ? flags.key.trim() : "";
+      const body = {
+        action,
+        ...(key ? { key } : {}),
+        ...(payloadObj !== undefined ? { payload: payloadObj } : {}),
+      };
+      const r = await client.fireEventHook(id, hookToken, body);
+      io.log(JSON.stringify(r, null, 2));
+      return 0;
+    }
+
+    throw new Error(`未知 hook 子命令: ${action}（支持 create | token | rotate | fire | cancel）`);
+  }
+
+  throw new Error(`未知 schedule 子命令: ${sub}（支持 list | run | ok | fail | noop | hook）`);
 }
