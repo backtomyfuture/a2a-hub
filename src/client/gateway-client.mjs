@@ -56,7 +56,7 @@ function sleepWithSignal(ms, signal = null) {
       signal?.removeEventListener?.("abort", onAbort);
       resolve();
     }, waitMs);
-    if (typeof timer.unref === "function") timer.unref();
+    // 重试退避等待必须保持 ref，避免 CLI 或守护进程在 502 退避等待期间因事件循环无其他活跃句柄而静默退出丢回执。
     signal?.addEventListener?.("abort", onAbort, { once: true });
   });
 }

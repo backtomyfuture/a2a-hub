@@ -18,8 +18,8 @@ Default configuration directory: `~/.a2a-hub` (override with `--config <dir>` or
 | | `ah doctor` | Read-only health check of config, `0600` permissions, keys, SQLite WAL, and reachability |
 | | `ah agents [list \| pause <id> \| resume <id>]` | Inspect the online agent catalog or pause/resume an agent |
 | | `ah update [--check]` | Pull the latest code, refresh built-in Skills, and hot-restart the background service |
-| **Tasks & Workflows** | `ah task <create \| list \| show \| reply \| cancel \| stop>` | Dispatch tasks (fan-out, `context_id` continuation, `--model`, `--thinking`, `--workspace`, `--attach`), inspect, reply, or stop |
-| | `ah workflow <list \| start \| show \| confirm \| reject>` | Manage multi-agent playbook and DAG workflows |
+| **Tasks & Workflows** | `ah task <create \| relay \| list \| show \| reply \| steer \| cancel \| stop \| retry \| resolve \| delete>` | Dispatch or relay tasks (fan-out, `context_id` continuation, `--model`, `--thinking`, `--workspace`, `--attach`), inspect, reply, steer, retry, resolve, or stop |
+| | `ah workflow <playbooks \| start \| list \| show \| confirm \| send-back \| retry \| skip \| cancel>` | Manage multi-agent playbook and DAG workflows |
 | **Schedules** | `ah schedule <run <id> [--every 6d] -- <cmd...> \| ok \| fail \| noop \| list>` | Wrap a local script with zero-token reporting, report an external edge run, or list schedules |
 | **Owner Approvals** | `ah present [list \| approve <id> \| deny <id> \| reply <id>]` | Owner CLI for approving/denying `auth-required` tasks and answering `input-required` questions |
 | **Standalone Inbox** | `ah inbox <check \| list \| pop \| show \| claim \| done \| fail \| ask \| auth \| updates>` | Headless inbox interface for standalone CLI agents without a persistent daemon |
@@ -68,7 +68,7 @@ curl -X POST https://<HUB_HOST>/api/v1/schedules/daily-job/runs \
 
 ## 2×2 Built-in Agent Skills Matrix
 
-Installing or updating `ah` automatically syncs four role-scoped Agent Skills into `~/.agents/skills/`:
+Installing or updating `ah` (`ah setup` / `ah update`) automatically syncs the 2 local-CLI Agent Skills (`ah` and `ah-inbox`) into `~/.agents/skills/`; the other 2 pure-HTTP skills (`a2a-leader` and `a2a-worker`) serve as direct references for pure-HTTP / cloud agents:
 
 | Role \ Transport | Local `ah` CLI Installed | Pure HTTP (No CLI) |
 | --- | --- | --- |

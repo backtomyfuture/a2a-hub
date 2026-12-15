@@ -431,10 +431,7 @@ export function renderResultStep(res) {
   const isAgent = res.kind === "agent";
   const connectMode = res.connectMode || (res.mcpOnboarding ? "mcp" : "http");
   const isMcpMode = Boolean(isAgent && res.mcpOnboarding && connectMode !== "http");
-  const tokenCaption =
-    isMcpMode && res.authStyle === "oauth"
-      ? "专属连接密码（仅本次显示；如客户端支持网页登录可忽略此密码，仅手动配置时使用）"
-      : "专属连接密码（仅本次显示，妥善发给对应 Agent）";
+  const tokenCaption = "专属连接密码（仅本次显示，妥善发给对应 Agent）";
   const activeCmd = isDevice ? (res.joinCommands[selectedJoinPlatform] || res.copyText) : res.copyText;
   const platLabels = [
     { id: "unix", label: "Mac / Linux 一键安装接入" },

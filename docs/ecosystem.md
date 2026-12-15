@@ -36,7 +36,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `qoder` | Qoder CLI | `qodercli` / `qoder` | `-p {prompt} --output-format json --yolo` |
 | `t3` | T3 Code | `t3` | `thread start --wait --json --generate-title {model_args} {thinking_args} {cwd} -`（stdin `-` 传参，默认工作区 `~/.t3/scratch`），支持 `<provider>/<model>`、思考等级、`thread send` 续接与 `input-required` 原生追问 |
 
-新装 CLI 后执行 `ah workers scan`（加 `--force` 可刷新同名内置命令模板，加 `--probe-models` 可探测 CLI 可用模型列表），或在控制台「Agent 与电脑」里扫描本机 / 抽屉内点击「探测模型」。
+新装 CLI 后执行 `ah workers scan`（加 `--force` 可刷新同名内置命令模板，加 `--probe-models` 可探测 CLI 可用模型列表），或在控制台「Agent 与电脑」里点击「扫描本机工具」/「刷新模型」（抽屉内也可点击「刷新模型」）。
 
 - **T3 Code（`t3`）本地多 Agent 编排节点**：通过 `-` 从 stdin 读入任务提示词（彻底规避 Windows `cmd.exe` 多行截断、长度上限与引号转义隐患），通过 `{cwd}` 绑定工作区目录（默认 `~/.t3/scratch`，若设置了环境变量 `T3CODE_HOME` 则优先使用 `$T3CODE_HOME/scratch`；要为特定仓库建专属 T3 Worker，只需在 `workers.json` 或控制台「工作目录」填该仓库路径即可；新装 T3 Code 首次使用前需在 T3 中打开一次对应工作区或执行 `t3 project add <目录>`）。
   - **可信文件夹白名单（`~/.t3/trusted-folders.json`）**：支持通过 `~/.t3/trusted-folders.json`（或 `$T3CODE_HOME/trusted-folders.json`）声明跨父目录、带自定义别名的可信工作区白名单（`{"version":1,"folders":[{"name":"...","path":"..."}]}`）。文件存在即接管 T3 工作区清单并忽略 `workspace_root`，5 秒热感知变更并支持 `ah doctor` 诊断；若文件损坏或条目全被过滤则 fail-closed 暴露空清单，文件不存在时平滑回退 `workspace_root`。

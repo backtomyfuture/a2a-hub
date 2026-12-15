@@ -3113,7 +3113,6 @@ export class TaskService {
     // Phase 7.5 实测（10k 任务 + 50k 消息）：trigram 使 FTS 索引占 DB 比从 37.2% 膨胀至 64.3%（+84%），
     // 且 2 字中文（周报/登录/鉴权）直接 MATCH 召回率为 0%；保持 unicode61 + Phase 7.1 瘦身后 LIKE 兜底兼顾 100% 召回与 14-17ms p95。
     if (!/^[\x20-\x7E]+$/.test(q)) return null;
-    if (!/^[\x20-\x7E]+$/.test(q)) return null;
     const parts = q.split(/\s+/).filter(Boolean);
     if (!parts.length) return null;
     if (!parts.every((p) => /^[A-Za-z0-9_.\-:]+$/.test(p) && /[A-Za-z0-9]{2,}/.test(p))) {

@@ -192,6 +192,30 @@ ${groups}
 `;
 }
 
+const DAEMON_LOG_TS_RE = /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\]/;
+
+function formatDaemonLogArgs(args) {
+  // 避免重复拼接已有 ISO 时间戳前缀的日志行，确保后台服务日志每行都有时间与 PID 定位。
+  const prefix = `[${new Date().toISOString()}] [pid=${process.pid}]`;
+  if (args.length > 0 && typeof args[0] === "string" && DAEMON_LOG_TS_RE.test(args[0])) {
+    return args;
+  }
+  if (args.length > 0 && typeof args[0] === "string") {
+    return [`${prefix} ${args[0]}`, ...args.slice(1)];
+  }
+  return [prefix, ...args];
+}
+
+function createDaemonLogger(base = console) {
+  return {
+    log: (...args) => (base.log || console.log)(...formatDaemonLogArgs(args)),
+    info: (...args) => (base.info || base.log || console.log)(...formatDaemonLogArgs(args)),
+    warn: (...args) => (base.warn || base.error || console.warn)(...formatDaemonLogArgs(args)),
+    error: (...args) => (base.error || console.error)(...formatDaemonLogArgs(args)),
+    debug: (...args) => (base.debug || base.log || console.log)(...formatDaemonLogArgs(args)),
+  };
+}
+
 async function runDaemon({ configDir, flags = {} }) {
   const {
     DAEMON_VERSION,
@@ -206,25 +230,31 @@ async function runDaemon({ configDir, flags = {} }) {
   const cfg = loadConfigJson(configDir);
   const mode = cfg.mode || "hub";
   const releaseLock = acquireDaemonLock(configDir);
+  const logger = createDaemonLogger();
 
   let cleanupFn = null;
   let shuttingDown = false;
-  const onSignal = async () => {
+  const onSignal = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    const sigName = String(signal || "SIGNAL");
+    logger.info(`收到退出信号 ${sigName}，正在停止守护进程 (mode=${mode})...`);
     // 强兜底超时（小于 Windows 5s 关机强杀阈值），防止在途请求拖慢关机或遗留 daemon.lock。
     const forceExitTimer = setTimeout(() => {
+      logger.warn(`守护进程停止超时，强制退出 (mode=${mode}, signal=${sigName})`);
       releaseLock();
       process.exit(0);
     }, 4000);
     if (typeof forceExitTimer.unref === "function") forceExitTimer.unref();
     try {
       if (cleanupFn) await cleanupFn();
-    } catch {
+    } catch (err) {
       /* 退出清理异常不影响立即收口 */
+      logger.warn(`守护进程停止清理异常: ${err?.message || err}`);
     } finally {
       clearTimeout(forceExitTimer);
       releaseLock();
+      logger.info(`守护进程已退出 (mode=${mode}, signal=${sigName})`);
       process.exit(0);
     }
   };
@@ -243,9 +273,10 @@ async function runDaemon({ configDir, flags = {} }) {
         configDir,
         listen: flags.listen || "",
         withDeviceDaemon: !noDevice,
+        logger,
       });
       cleanupFn = rt.stop;
-      console.log(`✓ a2a-hub v${DAEMON_VERSION} 已启动`);
+      logger.info(`✓ a2a-hub v${DAEMON_VERSION} 已启动`);
       console.log(`  本地地址: ${rt.url}`);
       const tok = loadOwnerToken(configDir);
       console.log(`  Web 控制台: ${String(rt.publicUrl || rt.url).replace(/\/+$/, "")}/`);
@@ -264,10 +295,12 @@ async function runDaemon({ configDir, flags = {} }) {
         hubUrl: cfg.hubUrl,
         token: resolveClientToken(configDir, { prefer: "device" }),
         maxConcurrent: cfg.maxConcurrent || 4,
+        logger,
       });
       cleanupFn = () => daemon.stop();
-      console.log(`✓ 设备节点 ${daemon.deviceId} 已连接 -> ${daemon.hubUrl}`);
+      logger.info(`正在启动设备节点 ${daemon.deviceId} (v${DAEMON_VERSION}) -> ${daemon.hubUrl}`);
       await daemon.start();
+      logger.info(`设备节点 ${daemon.deviceId} 守护循环已退出`);
     } else if (mode === "agent") {
       const { AgentDaemon } = await import("../src/client/agent-daemon.mjs");
       const daemon = new AgentDaemon({
@@ -277,14 +310,17 @@ async function runDaemon({ configDir, flags = {} }) {
         token: resolveClientToken(configDir, { prefer: "agent" }),
         command: cfg.command,
         cwd: cfg.cwd,
+        logger,
       });
       cleanupFn = () => daemon.stop();
-      console.log(`✓ Agent 节点 ${daemon.agentId} 已连接 -> ${daemon.hubUrl}`);
+      logger.info(`正在启动 Agent 节点 ${daemon.agentId} (v${DAEMON_VERSION}) -> ${daemon.hubUrl}`);
       await daemon.start();
+      logger.info(`Agent 节点 ${daemon.agentId} 守护循环已退出`);
     } else {
       throw new Error(`未知运行模式 mode=${mode}`);
     }
   } catch (err) {
+    logger.error(`守护进程异常退出 (mode=${mode}): ${err?.message || err}`);
     releaseLock();
     throw err;
   }

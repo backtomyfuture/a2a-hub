@@ -6,7 +6,7 @@
 - `workers.json`：本机自动发现与自定义的可执行 CLI 列表（权限边界、工作目录 `cwd`、模型选项与 `--resume` 模板完全由本文件决定，任务参数不可覆盖）。
   - **默认模型留空语义**：`default_model` 留空（`""`）表示**跟随工具自身默认模型**；若扫描或探测到工具配置中的默认模型，会写入 `detected_model` 并仅作展示/候选提示，不强行覆盖命令行参数。
   - **思考等级与模型探测**：支持 `default_thinking`（留空跟随默认，或 `off` / `low` / `medium` / `high` / `max`）与 `thinking_levels`（各 CLI 支持的独立思考档位，不支持的工具会自动忽略思考参数）。REST 与 CLI 入口额外宽容接收 `minimal`（归一为 `low`）与 `xhigh`（归一为 `max`）；MCP 工具严格采用标准 5 档枚举。
-  - **CLI 常用参数**：`ah workers scan --probe-models` 扫描并按需探测各 CLI 可用模型列表；`ah workers add --model <m> --thinking <level>` 配置默认模型与默认思考等级；`ah task create` / `ah task relay` 支持 `--model <m>`、`--thinking <level>` 与 `--workspace <name>` 覆盖单次任务参数。
+  - **CLI 常用参数**：`ah workers scan --probe-models` 扫描并按需探测各 CLI 可用模型列表；默认模型与默认思考等级统一在 Web 控制台节点详情抽屉中配置（不再通过 `ah workers add --model --thinking` 写入本地 `workers.json`）；`ah task create` / `ah task relay` 支持 `--model <m>`、`--thinking <level>` 与 `--workspace <name>` 覆盖单次任务参数。
   - **任务级工作区（`workspace_root` + `workspace`）**：本地 `workers.json` 支持可选字段 `workspace_root`（未配置时默认取系统「文稿」目录：macOS `~/Documents`、Windows 经注册表 `Personal` / PowerShell `MyDocuments` 解析兼容 OneDrive 重定向、Linux 读取 `user-dirs.dirs` / `xdg-user-dir DOCUMENTS` 并回退 `~/Documents`；显式设为 `""` 或目录不存在则关闭该能力）。DeviceDaemon 同步时会把根目录下一级非隐藏子目录名列表上报为 `workspaces`，派单时传 `workspace: "<子目录名>"` 即可在目标目录中执行（T3 Worker 若目录尚未登记会自动执行 `t3 project add`；切换工作区自动隔离 CLI 会话；执行端继续经 `realpath` 防符号链接逃逸，且 `EXEC_CONTROL_KEYS` 仍严格禁止 `cwd`/`workdir`）。
   - **在控制台设置根目录（机主专属）**：节点详情抽屉的「工作区根目录」下拉可选「系统默认 / 自定义目录… / 关闭工作区」；自定义时直接输入绝对路径或 `~/` 开头的路径（也可从下拉建议里选，例如 `/Users/you/Downloads/agent-icons`）。保存后 Hub 把 `{mode, path}` 转交设备，由设备守护在本机校验（绝对路径或 `~/`、禁止 `..` 与环境变量、末端不得为符号链接，并拒绝文件系统根与用户主目录本身）后写入该 Worker 的 `workspace_root`（默认＝删除该字段，关闭＝写 `""`），结果与新的可选文件夹随下一次同步显示。变更会写入 Hub 与设备日志，并推送机主通知。**远端设备默认关闭**，需在该电脑配置目录的 `app.env` 加入 `AH_REMOTE_WORKSPACE_EDIT=1` 并重启；**内嵌的本机 Hub 设备默认开启**，可用 `AH_REMOTE_WORKSPACE_EDIT=0` 关闭。T3 Worker 若存在 `trusted-folders.json`，该清单优先于 `workspace_root`，控制台会显示提示并禁用设置，需先在该电脑处理清单文件。
   - **T3 Worker 可信文件夹白名单（`~/.t3/trusted-folders.json`）**：对于 T3 Worker（`platform === "t3"` 或 `key === "t3"`），若本机存在 `~/.t3/trusted-folders.json`（设置了环境变量 `T3CODE_HOME` 时为 `$T3CODE_HOME/trusted-folders.json`），a2a-hub 将**优先以该清单为准并忽略 `workspace_root`（含 `""`）**；仅当文件不存在时才回退上述 `workspace_root` 模式。非 T3 CLI Worker 始终只读 `workspace_root`，不受影响。
@@ -18,7 +18,7 @@
   - `AH_TELEGRAM_BOT_TOKEN` + `AH_TELEGRAM_CHAT_ID`
   - `AH_NOTIFY_WEBHOOK`
   - `AH_NOTIFY_ON=action|all`
-- 审批渠道（`app.env` 或控制台「设置 → 审批渠道」，改后无需重启）：
+- 审批渠道（`app.env` 或控制台「设置 → 快捷确认方式」，改后无需重启）：
   - `AH_APPROVAL_LINKS=1`：通知里附带一次性审批链接
   - `AH_APPROVAL_LINK_TTL_MIN`：链接有效期，默认 30，上限 1440
   - `AH_APPROVAL_TIMEOUT_MIN`：审批超时自动拒绝，默认 1440，`0` 关闭
@@ -37,7 +37,7 @@
 - **Windows 一行启动或挂载（`ah.cmd` PATH 行为）**：
   - `$env:AH_HUB="1"; irm https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.ps1 | iex`
   - `install.ps1` 生成的 `%USERPROFILE%\.a2a-hub\bin\ah.cmd` 会优先检测并使用系统 `PATH` 中版本 `>= 24` 的 `node`（便于未来升级系统 Node 26+ 时自动切换），仅当未命中或版本低于 24 时回退到脚本安装的 `%USERPROFILE%\.local\node-v24\node.exe`。
-- **增量发现本机 27 种 CLI**：新装 CLI 工具后执行 `ah workers scan`（加 `--force` 可刷新同名内置命令模板）或在控制台点击设备行的「扫描 CLI」。
+- **增量发现本机 27 种 CLI**：新装 CLI 工具后执行 `ah workers scan`（加 `--force` 可刷新同名内置命令模板）或在控制台点击设备行的「扫描本机工具」。
 
 ## 容器与 PaaS 云端部署（Docker / Railway）
 
@@ -94,4 +94,4 @@ Railway 读取 [`.railway/railway.ts`](../.railway/railway.ts)（Infrastructure 
 3. 在 `app.env` 或控制台填写 `AH_FEISHU_APP_ID`、`AH_FEISHU_APP_SECRET`、`AH_FEISHU_APPROVERS`（审批人 `open_id`，逗号分隔；也接受 `user_id` / `union_id`）。审批人需要在应用的可用范围内，才能收到私聊卡片。可选 `AH_FEISHU_CHAT_ID`，把卡片同时发到某个群（机器人需在群里），群里只有白名单用户的点击有效。
 4. 国际版 Lark 设置 `AH_FEISHU_DOMAIN=https://open.larksuite.com`。
 
-控制台「审批渠道」会显示长连接状态（已连接、重连中、异常）和最近一次错误。
+控制台「设置 → 快捷确认方式」会显示长连接状态（已连接、重连中、异常）和最近一次错误。

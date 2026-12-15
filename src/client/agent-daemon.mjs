@@ -35,7 +35,8 @@ export class AgentDaemon {
     this.configDir = configDir;
     const cfg = loadConfigJson(configDir);
     this.agentId = agentId || cfg.agentId || "";
-    this.hubUrl = String(hubUrl || cfg.hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
+    // 外部注入自定义 client 且未显式给出 hubUrl/baseUrl 时留空，避免“已连接”日志误拼本机默认地址
+    this.hubUrl = String(hubUrl || cfg.hubUrl || client?.baseUrl || (client ? "" : "http://127.0.0.1:8787")).replace(/\/+$/, "");
     this.token = resolveClientToken(configDir, { explicitToken: token, prefer: "agent" });
     this.command = command || cfg.command || "";
     this.cwd = cwd || cfg.cwd || os.homedir();
@@ -319,11 +320,23 @@ export class AgentDaemon {
     this._running = true;
     let delayIdx = 0;
     let needRegister = true;
+    let hasConnected = false;
+    let hadDisconnect = false;
     while (this._running) {
       try {
         if (needRegister) {
           await this.registerOnline();
           needRegister = false;
+          if (!hasConnected) {
+            // 仅在首次上线注册真正成功后输出“已连接”，避免 Hub 不可达时误导
+            hasConnected = true;
+            hadDisconnect = false;
+            const targetSuffix = this.hubUrl ? ` -> ${this.hubUrl}` : "";
+            (this.logger.info || this.logger.log)?.(`✓ Agent 节点 ${this.agentId} 已连接${targetSuffix}`);
+          } else if (hadDisconnect) {
+            hadDisconnect = false;
+            (this.logger.info || this.logger.log)?.(`[agent-daemon] Agent 节点 ${this.agentId} 连接已恢复`);
+          }
         }
         await this.runOnce();
         delayIdx = 0;
@@ -332,6 +345,7 @@ export class AgentDaemon {
         }
       } catch (err) {
         if (!this._running || this._pollAbort.signal.aborted) break;
+        hadDisconnect = true;
         const waitMs = this.reconnectDelaysMs[Math.min(delayIdx, this.reconnectDelaysMs.length - 1)] || 3000;
         delayIdx = Math.min(delayIdx + 1, this.reconnectDelaysMs.length - 1);
         needRegister = true;
@@ -350,18 +364,18 @@ export class AgentDaemon {
     let timedOut = false;
     if (!Number.isFinite(graceMs) || graceMs <= 0) {
       this._taskAbort.abort();
-      await Promise.race([pending.catch(() => {}), sleepAbortable(500)]);
+      await Promise.race([pending.catch(() => {}), sleepAbortable(500, null, { unref: true })]);
       return;
     }
     await Promise.race([
       pending.catch(() => {}),
-      sleepAbortable(graceMs).then(() => {
+      sleepAbortable(graceMs, null, { unref: true }).then(() => {
         timedOut = true;
       }),
     ]);
     if (timedOut && this._activeTaskPromise) {
       this._taskAbort.abort();
-      await Promise.race([pending.catch(() => {}), sleepAbortable(500)]);
+      await Promise.race([pending.catch(() => {}), sleepAbortable(500, null, { unref: true })]);
     }
   }
 }
