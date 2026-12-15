@@ -1287,6 +1287,12 @@ export class HubStore {
         if (hasIncomingMeta && !Object.prototype.hasOwnProperty.call(w.metadata, "command_error")) {
           delete meta.command_error;
         }
+        // 快照未包含脚本元数据键时同步清除，避免 script <-> agent 切换或删减 args_schema 后永久残留。
+        for (const k of ["worker_kind", "args_schema", "output_mode"]) {
+          if (hasIncomingMeta && !Object.prototype.hasOwnProperty.call(w.metadata, k)) {
+            delete meta[k];
+          }
+        }
         if (meta.command_error !== undefined) {
           const cleanErr = sanitizeCommandError(meta.command_error);
           if (cleanErr) meta.command_error = cleanErr;

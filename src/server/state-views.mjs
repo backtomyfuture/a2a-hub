@@ -46,6 +46,19 @@ function resolveAgentThinkingView(agent, _localSpec = null) {
   return { thinking_levels: storedLevels, thinking_supported: storedLevels.length > 0 };
 }
 
+function buildScriptMetaFields(a) {
+  const isScript = a?.metadata?.worker_kind === "script";
+  return {
+    worker_kind: isScript ? "script" : "agent",
+    ...(isScript && a?.metadata?.args_schema && typeof a.metadata.args_schema === "object"
+      ? { args_schema: a.metadata.args_schema }
+      : {}),
+    ...(isScript && a?.metadata?.output_mode
+      ? { output_mode: a.metadata.output_mode }
+      : {}),
+  };
+}
+
 export function enrichStateSnapshot(deps, now = Date.now()) {
   const {
     store, broker, configDir, hubDeviceId, taskService, schedules,
@@ -133,6 +146,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       steer_mode: resolveWorkerSteerMode(localCfg ? { ...a, ...localCfg } : a),
       device_load: deviceLoad,
       telemetry: agentTelemetry,
+      ...buildScriptMetaFields(a),
       thinking_levels: thinkingView.thinking_levels,
       thinking_supported: thinkingView.thinking_supported,
       device_name: dev?.name || "",
@@ -441,9 +455,11 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
             ...(byCategory && Object.keys(byCategory).length > 0 ? { by_category: byCategory } : {}),
           }
         : null;
+    const scriptMetaFields = buildScriptMetaFields(a);
     const base = {
       id: a.id,
       kind: a.kind,
+      ...scriptMetaFields,
       device_id: a.device_id,
       device_name: dev?.name || "",
       worker_key: a.worker_key,
@@ -483,6 +499,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
     if (actor.kind === "owner") {
       return {
         ...a,
+        ...scriptMetaFields,
         ...modelMeta,
         active_task_id: activeTaskId,
         thinking_levels: thinkingView.thinking_levels,

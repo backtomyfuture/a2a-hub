@@ -1486,6 +1486,7 @@ export class CoordinatorService {
                   notify_matched: true,
                   notify_message: notifyEval.message || summaryText,
                   ...(notifyEval.title ? { notify_title: notifyEval.title } : {}),
+                  ...(notifyEval.bark ? { notify_bark: notifyEval.bark } : {}),
                   notify_rule_result: notifyEval,
                 };
               }

@@ -105,7 +105,7 @@ export class ExternalNotifier {
     };
   }
 
-  async sendAlert({ title, body, link = "", approvalUrl = "", event = {} } = {}) {
+  async sendAlert({ title, body, link = "", approvalUrl = "", bark = null, event = {} } = {}) {
     const e = this.env;
     const tasks = [];
     const textLines = [body];
@@ -131,10 +131,14 @@ export class ExternalNotifier {
         const url = v.url.replace(/\/+$/, "");
         // 手机上点通知直接打开审批确认页
         const tapUrl = approvalUrl || link;
+        const barkExtras = bark && typeof bark === "object" && !Array.isArray(bark) ? bark : {};
         tasks.push(this._postJson(url, {
           title,
           body: fullText,
           ...(tapUrl ? { url: tapUrl } : {}),
+          ...(typeof barkExtras.sound === "string" && barkExtras.sound ? { sound: barkExtras.sound } : {}),
+          ...(typeof barkExtras.level === "string" && barkExtras.level ? { level: barkExtras.level } : {}),
+          ...(barkExtras.call === true || barkExtras.call === "1" || barkExtras.call === 1 ? { call: "1" } : {}),
         }));
       } else {
         this.logger?.warn?.(`[notifier] 已跳过非法 AH_BARK_URL: ${v.error || "invalid_url"}`);
@@ -280,7 +284,7 @@ export class ExternalNotifier {
       const detail = sanitizeAlertDetail(rawDetail, forced ? 240 : 160);
       const body = forced ? detail : `协作: ${event.title || event.runId || "-"}\n结论: ${detail}`;
       const link = this._deepLink(event);
-      this._dispatchAlert({ title, body, link, event });
+      this._dispatchAlert({ title, body, link, ...(forced && event.notify_bark ? { bark: event.notify_bark } : {}), event });
       return;
     }
     if (event.type === "coordinator.failed" || event.type === "coordinator.wakeup_failed") {
@@ -318,7 +322,7 @@ export class ExternalNotifier {
         ? detail
         : `协作: ${coordLabel}\n负责人: ${agentLabel}\n轮次: 共 ${roundLabel} 轮\n结论: ${detail}`;
       const link = this._deepLink({ ...event, taskId: event.taskId || event.finalTaskId || event.rootTaskId });
-      this._dispatchAlert({ title, body, link, event });
+      this._dispatchAlert({ title, body, link, ...(forced && event.notify_bark ? { bark: event.notify_bark } : {}), event });
       return;
     }
     if (event.type === "coordinator.stopped") {

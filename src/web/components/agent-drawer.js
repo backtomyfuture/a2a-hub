@@ -12,6 +12,7 @@ import {
   formatRelativeTime,
   formatTelemetryDuration,
   isModelInAgentCatalog,
+  isScriptAgent,
   normalizeModelPickerEntries,
   renderModelPicker,
   renderThinkingSelect,
@@ -117,6 +118,10 @@ export function renderAgentDrawer(root, refreshFn) {
 
   const tasks = (store.state?.tasks || []).filter((t) => t.to_agent_id === agent.id).slice(0, 8);
   const isDeviceWorker = agent.kind === "device-worker";
+  const isScript = isScriptAgent(agent);
+  const scriptArgEntries = isScript && agent.args_schema && typeof agent.args_schema === "object"
+    ? Object.entries(agent.args_schema)
+    : [];
   // 远端 device-worker 的设备同步字段由服务端下发 readonly_fields，前端只按其声明式禁用。
   const readonlyFields = new Set(Array.isArray(agent.readonly_fields) ? agent.readonly_fields : []);
   const ro = (field) => (readonlyFields.has(field) ? "disabled" : "");
@@ -137,7 +142,7 @@ export function renderAgentDrawer(root, refreshFn) {
   const agentConstraints = Array.isArray(agent.constraints) ? agent.constraints.filter((c) => c && c.message) : [];
   const modelEmptyLabel = agentDefaultModelOptionLabel(agent, { forDrawer: true });
   const thinkingEmptyLabel = agent.default_thinking ? `跟随默认（${agent.default_thinking}）` : "跟随默认";
-  const canProbeModels = Boolean(agent.can_refresh_models || isDeviceWorker);
+  const canProbeModels = !isScript && Boolean(agent.can_refresh_models || isDeviceWorker);
   const curThinking = String(agent.default_thinking || "").trim();
   // 仅当服务端明确标记不支持（thinking_supported === false），或离线单测未提供该标志且为空列表时才禁用。
   const thinkingUnsupported = Boolean(
@@ -215,13 +220,20 @@ export function renderAgentDrawer(root, refreshFn) {
             <input type="text" name="note" value="${escapeHtml(agent.note || "")}" placeholder="例如：高费用模型慎用 / 仅工作时间运行" />
           </label>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-            <label class="field">
-              <span>角色分工</span>
-              <select name="role" ${ro("role")}>
-                <option value="worker" ${agent.role === "worker" ? "selected" : ""}>执行 Agent（专注干活）</option>
-                <option value="leader" ${agent.role === "leader" ? "selected" : ""}>总管 Agent（可给别人派活）</option>
-              </select>
-            </label>
+            ${
+              isScript
+                ? `<div class="field">
+                    <span class="muted" style="font-size:12px">运行类型</span>
+                    <div style="padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);font-size:13px">快捷命令（固定脚本 · 零 Token）</div>
+                  </div>`
+                : `<label class="field">
+                    <span>角色分工</span>
+                    <select name="role" ${ro("role")}>
+                      <option value="worker" ${agent.role === "worker" ? "selected" : ""}>执行 Agent（专注干活）</option>
+                      <option value="leader" ${agent.role === "leader" ? "selected" : ""}>总管 Agent（可给别人派活）</option>
+                    </select>
+                  </label>`
+            }
             <label class="field">
               <span>安全确认策略</span>
               <select name="approval_policy" ${ro("approval_policy")}>
@@ -231,41 +243,65 @@ export function renderAgentDrawer(root, refreshFn) {
               </select>
             </label>
           </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-            <div class="field">
-              <div class="row-between" style="gap:6px">
-                <label for="${modelOptions.length ? "drawer-default-model-select" : "drawer-default-model"}" style="font-weight:550;color:var(--muted);font-size:12px">默认模型</label>
-                ${
-                  canProbeModels
-                    ? `<button type="button" class="btn btn-ghost btn-sm" id="drawer-probe-models" style="padding:1px 6px;font-size:11px;height:auto">刷新模型</button>`
-                    : ""
-                }
-              </div>
-              <div id="drawer-default-model-box">
-                ${renderModelPicker({
-                  selectId: "drawer-default-model-select",
-                  inputId: "drawer-default-model",
-                  inputName: "default_model",
-                  value: configuredModel,
-                  options: modelOptions,
-                  emptyLabel: modelEmptyLabel,
-                })}
-              </div>
-              <div id="drawer-default-model-invalid" class="error-banner ${initialInvalidMsg ? "" : "hidden"}" style="font-size:11px;padding:6px 8px;margin-top:6px">
-                ${escapeHtml(initialInvalidMsg)}
-              </div>
-            </div>
-            <div id="drawer-default-thinking-box" class="field ${thinkingState.visible ? "" : "hidden"}">
-              <label for="drawer-default-thinking" style="font-weight:550;color:var(--muted);font-size:12px">默认思考等级</label>
-              ${renderThinkingSelect({
-                selectId: "drawer-default-thinking",
-                name: "default_thinking",
-                value: curThinking,
-                state: thinkingState,
-                emptyLabel: thinkingEmptyLabel,
-              })}
-            </div>
-          </div>
+          ${
+            isScript
+              ? `<div class="stack-sm card" style="padding:10px 12px;background:var(--bg)">
+                  <div class="row-between">
+                    <strong style="font-size:12px">允许的参数白名单（args_schema）</strong>
+                    <span class="muted mono" style="font-size:11px">输出: ${escapeHtml(agent.output_mode || agent.metadata?.output_mode || "json")}</span>
+                  </div>
+                  ${
+                    scriptArgEntries.length
+                      ? `<div class="stack-sm">${scriptArgEntries
+                          .map(([k, spec]) => {
+                            const extra = [
+                              spec?.type || "string",
+                              spec?.required ? "必填" : "可选",
+                              Array.isArray(spec?.enum) ? `可选值: ${spec.enum.join("/")}` : "",
+                              spec?.default !== undefined ? `默认: ${spec.default}` : "",
+                            ].filter(Boolean).join(" · ");
+                            return `<div style="font-size:12px"><span class="mono" style="font-weight:600">${escapeHtml(k)}</span> <span class="muted">(${escapeHtml(extra)})</span>${spec?.description ? `<div class="muted" style="font-size:11px">${escapeHtml(spec.description)}</div>` : ""}</div>`;
+                          })
+                          .join("")}</div>`
+                      : `<div class="muted" style="font-size:12px">无参数（点运行直接执行）。如需传参，请在所属电脑 workers.json 配置 args_schema 白名单。</div>`
+                  }
+                </div>`
+              : `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                  <div class="field">
+                    <div class="row-between" style="gap:6px">
+                      <label for="${modelOptions.length ? "drawer-default-model-select" : "drawer-default-model"}" style="font-weight:550;color:var(--muted);font-size:12px">默认模型</label>
+                      ${
+                        canProbeModels
+                          ? `<button type="button" class="btn btn-ghost btn-sm" id="drawer-probe-models" style="padding:1px 6px;font-size:11px;height:auto">刷新模型</button>`
+                          : ""
+                      }
+                    </div>
+                    <div id="drawer-default-model-box">
+                      ${renderModelPicker({
+                        selectId: "drawer-default-model-select",
+                        inputId: "drawer-default-model",
+                        inputName: "default_model",
+                        value: configuredModel,
+                        options: modelOptions,
+                        emptyLabel: modelEmptyLabel,
+                      })}
+                    </div>
+                    <div id="drawer-default-model-invalid" class="error-banner ${initialInvalidMsg ? "" : "hidden"}" style="font-size:11px;padding:6px 8px;margin-top:6px">
+                      ${escapeHtml(initialInvalidMsg)}
+                    </div>
+                  </div>
+                  <div id="drawer-default-thinking-box" class="field ${thinkingState.visible ? "" : "hidden"}">
+                    <label for="drawer-default-thinking" style="font-weight:550;color:var(--muted);font-size:12px">默认思考等级</label>
+                    ${renderThinkingSelect({
+                      selectId: "drawer-default-thinking",
+                      name: "default_thinking",
+                      value: curThinking,
+                      state: thinkingState,
+                      emptyLabel: thinkingEmptyLabel,
+                    })}
+                  </div>
+                </div>`
+          }
 
           <details class="adv-details">
             <summary>高级连接与运行设置</summary>
@@ -520,16 +556,20 @@ export function renderAgentDrawer(root, refreshFn) {
       name: String(fd.get("name") || "").trim(),
       summary: String(fd.get("summary") || "").trim(),
       note: String(fd.get("note") || "").trim(),
-      role: String(fd.get("role") || "worker"),
       approval_policy: String(fd.get("approval_policy") || "never"),
-      default_model: submittedModel,
-      // 当工具本身不支持思考等级时不得覆写清空；若工具支持但未选模型或模型不支持，则跟随清空。
-      ...(!thinkingUnsupported
+      ...(!isScript
         ? {
-            default_thinking:
-              submitThinkingState.visible && submitThinkingState.supported
-                ? String(fd.get("default_thinking") ?? "").trim()
-                : "",
+            role: String(fd.get("role") || "worker"),
+            default_model: submittedModel,
+            // 当工具本身不支持思考等级时不得覆写清空；若工具支持但未选模型或模型不支持，则跟随清空。
+            ...(!thinkingUnsupported
+              ? {
+                  default_thinking:
+                    submitThinkingState.visible && submitThinkingState.supported
+                      ? String(fd.get("default_thinking") ?? "").trim()
+                      : "",
+                }
+              : {}),
           }
         : {}),
     };
@@ -543,7 +583,7 @@ export function renderAgentDrawer(root, refreshFn) {
     } else if (agent.is_local_worker) {
       patch.cwd = String(fd.get("cwd") || "").trim();
       patch.command = String(fd.get("command") || "").trim();
-      patch.resume_command = String(fd.get("resume_command") || "").trim();
+      if (!isScript) patch.resume_command = String(fd.get("resume_command") || "").trim();
     }
     try {
       await api.updateAgent(agent.id, patch);

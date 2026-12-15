@@ -3,9 +3,20 @@ import { setState, store } from "../state.js";
 import { bindBackdropClose, copyText, escapeHtml, showToast } from "../utils.js";
 
 let remoteCliCommand = "";
+let workerKindDraft = "agent";
 
-export function resetAddWorkerModalState() {
+export function resetAddWorkerModalState(initialKind = "agent") {
   remoteCliCommand = "";
+  workerKindDraft = initialKind === "script" ? "script" : "agent";
+}
+
+function slugFromName(raw) {
+  const s = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return s || "";
 }
 
 export function renderAddWorkerModal(root, refreshFn) {
@@ -18,15 +29,20 @@ export function renderAddWorkerModal(root, refreshFn) {
   const device = (store.state?.devices || []).find((d) => d.id === deviceId);
   const presets = store.workerPresets || [];
   const isLocal = Boolean(device?.is_local);
+  const isScript = workerKindDraft === "script";
 
   root.innerHTML = `
     <div class="modal-backdrop" data-worker-modal-backdrop>
       <div class="modal-card">
         <div class="row-between" style="margin-bottom:14px">
           <div>
-            <h2 style="margin:0;font-size:18px">为「${escapeHtml(device?.name || deviceId)}」添加 Worker</h2>
+            <h2 style="margin:0;font-size:18px">为「${escapeHtml(device?.name || deviceId)}」添加${isScript ? "快捷命令" : " AI 工具"}</h2>
             <div class="muted" style="font-size:12px">
-              ${isLocal ? "本机设备：保存后立即写入 workers.json 并上线为可调度卡片。" : "远端电脑：安全边界禁止远程写执行命令，将为你生成一条本地命令行指令。"}
+              ${
+                isScript
+                  ? (isLocal ? "本机固定脚本（零 Token 直跑）：保存后写入 workers.json 并立即上线。" : "远端电脑的快捷命令请在对应电脑的 ~/.a2a-hub/workers.json 中配置 kind: \"script\"。")
+                  : (isLocal ? "本机设备：保存后立即写入 workers.json 并上线为可调度卡片。" : "远端电脑：安全边界禁止远程写执行命令，将为你生成一条本地命令行指令。")
+              }
             </div>
           </div>
           <button class="btn btn-ghost btn-sm" id="worker-modal-close">关闭</button>
@@ -46,76 +62,142 @@ export function renderAddWorkerModal(root, refreshFn) {
           </div>
         `
             : `
+          <div class="row" style="gap:6px;margin-bottom:12px">
+            <button type="button" class="btn btn-sm ${!isScript ? "btn-primary" : "btn-secondary"}" data-worker-kind-tab="agent">AI 工具</button>
+            <button type="button" class="btn btn-sm ${isScript ? "btn-primary" : "btn-secondary"}" data-worker-kind-tab="script">快捷命令（固定脚本 · 零 Token）</button>
+          </div>
           <form id="form-add-worker" class="stack-md">
-            <label class="field">
-              <span>选择内置工具预设（选好后会自动填好命令）</span>
-              <select id="select-worker-preset">
-                <option value="">自定义命令 / 脚本（自行填写启动指令）</option>
-                ${presets
-                  .map(
-                    (p) => `
-                  <option value="${escapeHtml(p.key)}">
-                    ${escapeHtml(p.name)}${p.installed ? "（本机已检测到）" : ""}
-                  </option>
-                `
-                  )
-                  .join("")}
-              </select>
-            </label>
-
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            ${
+              isScript
+                ? `
               <label class="field">
-                <span>工具名称 *</span>
-                <input type="text" name="name" placeholder="例如：前端专用 Claude / 构建脚本" required />
+                <span>命令名称 *</span>
+                <input type="text" name="name" placeholder="例如：查企业微信打卡 / 发 Bark 提醒" required />
               </label>
-              <label class="field">
-                <span>简短英文代号 *</span>
-                <input type="text" name="key" placeholder="如 claude-web（同电脑内不重名）" required />
-              </label>
-            </div>
 
-            <label class="field">
-              <span>擅长做什么（直接显示在卡片上）</span>
-              <textarea name="summary" rows="2" placeholder="用大白话说明它负责哪个目录、项目或特长..."></textarea>
-            </label>
-
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
               <label class="field">
-                <span>启动命令 *</span>
-                <input type="text" name="command" placeholder="例如：claude -p --dangerously-skip-permissions {model_args} {prompt}" required />
+                <span>要运行的脚本或命令（禁用 shell 管道） *</span>
+                <input type="text" name="command" placeholder="例如：/opt/homebrew/bin/uv run ~/.agents/skills/wecom-checkin/scripts/check_attendance.py" required />
               </label>
+
               <label class="field">
-                <span>安全确认策略</span>
+                <span>执行前要不要问我</span>
                 <select name="approval_policy">
-                  <option value="never">直接执行（不额外确认）</option>
-                  <option value="risk">敏感操作先问我</option>
+                  <option value="never">直接执行（推荐用于只读查询/通知）</option>
+                  <option value="risk">敏感参数先问我</option>
                   <option value="always">每次执行前都问我</option>
                 </select>
               </label>
-            </div>
 
-            <details class="adv-details">
-              <summary>高级运行选项（工作目录 / 继续对话命令）</summary>
-              <div class="stack-md">
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+              <details class="adv-details">
+                <summary>高级选项（输出格式 / 代号 / 工作目录 / 说明）</summary>
+                <div class="stack-md">
+                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                    <label class="field">
+                      <span>英文代号（留空按名称生成）</span>
+                      <input type="text" name="key" placeholder="如 wecom-checkin" />
+                    </label>
+                    <label class="field">
+                      <span>输出格式</span>
+                      <select name="output_mode">
+                        <option value="json">JSON 对象（严格校验，保留完整结构）</option>
+                        <option value="text">纯文本</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="muted" style="font-size:11px">如需白名单传参（args_schema），请在所属电脑 ~/.a2a-hub/workers.json 中配置。</div>
                   <label class="field">
-                    <span>工作目录</span>
-                    <input type="text" name="cwd" value="~" placeholder="/Users/.../repo" />
+                    <span>用途说明（给 Muse 或你自己看）</span>
+                    <textarea name="summary" rows="2" placeholder="用大白话说明它干什么、返回什么..."></textarea>
                   </label>
-                  <label class="field">
-                    <span>继续对话命令（可选）</span>
-                    <input type="text" name="resume_command" placeholder="含 {session} 占位符" />
-                  </label>
+                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                    <label class="field">
+                      <span>工作目录</span>
+                      <input type="text" name="cwd" value="~" placeholder="/Users/..." />
+                    </label>
+                    <label class="field">
+                      <span>超时秒数</span>
+                      <input type="number" name="timeout_sec" min="10" max="3600" value="120" />
+                    </label>
+                  </div>
                 </div>
-                <div class="muted" style="font-size:12px">${
-                  isLocal
-                    ? "默认模型与思考等级由中台统一管理，上线采集能力卡后可在 Agent 详情抽屉中配置。"
-                    : "默认模型与思考等级由中台统一管理，远端 Worker 上线后可在 Agent 详情抽屉中配置。"
-                }</div>
+              </details>
+              <input type="hidden" name="model_flag" value="" />
+              <input type="hidden" name="resume_command" value="" />
+              <input type="hidden" name="platform" value="script" />
+            `
+                : `
+              <label class="field">
+                <span>选择内置工具预设（选好后会自动填好命令）</span>
+                <select id="select-worker-preset">
+                  <option value="">自定义命令 / 脚本（自行填写启动指令）</option>
+                  ${presets
+                    .map(
+                      (p) => `
+                    <option value="${escapeHtml(p.key)}">
+                      ${escapeHtml(p.name)}${p.installed ? "（本机已检测到）" : ""}
+                    </option>
+                  `
+                    )
+                    .join("")}
+                </select>
+              </label>
+
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                <label class="field">
+                  <span>工具名称 *</span>
+                  <input type="text" name="name" placeholder="例如：前端专用 Claude / 构建脚本" required />
+                </label>
+                <label class="field">
+                  <span>简短英文代号 *</span>
+                  <input type="text" name="key" placeholder="如 claude-web（同电脑内不重名）" required />
+                </label>
               </div>
-            </details>
-            <input type="hidden" name="model_flag" value="" />
-            <input type="hidden" name="platform" value="cli" />
+
+              <label class="field">
+                <span>擅长做什么（直接显示在卡片上）</span>
+                <textarea name="summary" rows="2" placeholder="用大白话说明它负责哪个目录、项目或特长..."></textarea>
+              </label>
+
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                <label class="field">
+                  <span>启动命令 *</span>
+                  <input type="text" name="command" placeholder="例如：claude -p --dangerously-skip-permissions {model_args} {prompt}" required />
+                </label>
+                <label class="field">
+                  <span>安全确认策略</span>
+                  <select name="approval_policy">
+                    <option value="never">直接执行（不额外确认）</option>
+                    <option value="risk">敏感操作先问我</option>
+                    <option value="always">每次执行前都问我</option>
+                  </select>
+                </label>
+              </div>
+
+              <details class="adv-details">
+                <summary>高级运行选项（工作目录 / 继续对话命令）</summary>
+                <div class="stack-md">
+                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                    <label class="field">
+                      <span>工作目录</span>
+                      <input type="text" name="cwd" value="~" placeholder="/Users/.../repo" />
+                    </label>
+                    <label class="field">
+                      <span>继续对话命令（可选）</span>
+                      <input type="text" name="resume_command" placeholder="含 {session} 占位符" />
+                    </label>
+                  </div>
+                  <div class="muted" style="font-size:12px">${
+                    isLocal
+                      ? "默认模型与思考等级由中台统一管理，上线采集能力卡后可在 Agent 详情抽屉中配置。"
+                      : "默认模型与思考等级由中台统一管理，远端 Worker 上线后可在 Agent 详情抽屉中配置。"
+                  }</div>
+                </div>
+              </details>
+              <input type="hidden" name="model_flag" value="" />
+              <input type="hidden" name="platform" value="cli" />
+            `
+            }
 
             <div class="row-between">
               <span class="muted" style="font-size:12px">生成后标识形如 <span class="mono">${escapeHtml(deviceId)}--&lt;代号&gt;</span></span>
@@ -130,6 +212,7 @@ export function renderAddWorkerModal(root, refreshFn) {
 
   const closeModal = () => {
     remoteCliCommand = "";
+    workerKindDraft = "agent";
     setState({ showAddWorkerDeviceId: null });
   };
 
@@ -137,7 +220,13 @@ export function renderAddWorkerModal(root, refreshFn) {
   root.querySelector("#worker-modal-close")?.addEventListener("click", closeModal);
   root.querySelector("#btn-close-worker-cli")?.addEventListener("click", closeModal);
   root.querySelector("#btn-copy-worker-cli")?.addEventListener("click", () => {
-    copyText(remoteCliCommand, "已复制 Worker 添加命令");
+    copyText(remoteCliCommand, `已复制${isScript ? "快捷命令" : " Worker "}添加命令`);
+  });
+  root.querySelectorAll("[data-worker-kind-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      workerKindDraft = btn.getAttribute("data-worker-kind-tab") === "script" ? "script" : "agent";
+      renderAddWorkerModal(root, refreshFn);
+    });
   });
 
   const formEl = root.querySelector("#form-add-worker");
@@ -161,20 +250,27 @@ export function renderAddWorkerModal(root, refreshFn) {
   formEl.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const name = String(fd.get("name") || "").trim();
+    const rawKey = String(fd.get("key") || "").trim();
+    const key = rawKey || slugFromName(name) || `cmd-${Date.now().toString(36)}`;
     try {
-      const res = await api.addDeviceWorker(deviceId, {
-        key: String(fd.get("key") || "").trim(),
-        name: String(fd.get("name") || "").trim(),
+      const payload = {
+        key,
+        name,
+        ...(isScript ? { kind: "script" } : {}),
         command: String(fd.get("command") || "").trim(),
-        resume_command: String(fd.get("resume_command") || "").trim(),
+        resume_command: isScript ? "" : String(fd.get("resume_command") || "").trim(),
         cwd: String(fd.get("cwd") || "").trim() || "~",
         summary: String(fd.get("summary") || "").trim(),
-        model_flag: String(fd.get("model_flag") || "").trim(),
-        platform: String(fd.get("platform") || "cli").trim(),
+        model_flag: isScript ? "" : String(fd.get("model_flag") || "").trim(),
+        platform: isScript ? "script" : String(fd.get("platform") || "cli").trim(),
         approval_policy: String(fd.get("approval_policy") || "never"),
-      });
+        ...(isScript ? { output_mode: String(fd.get("output_mode") || "json") } : {}),
+        ...(isScript && fd.get("timeout_sec") ? { timeout_sec: Number(fd.get("timeout_sec")) } : {}),
+      };
+      const res = await api.addDeviceWorker(deviceId, payload);
       if (res.local) {
-        showToast("Worker 已保存到本机并立即上线");
+        showToast(isScript ? "快捷命令已保存到本机并立即上线" : "Worker 已保存到本机并立即上线");
         closeModal();
         await refreshFn();
       } else {

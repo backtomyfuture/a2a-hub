@@ -30,7 +30,8 @@ import {
 } from "../core/config.mjs";
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { extractLastAuthRequest, isTaskApproved } from "../core/server-secret.mjs";
-import { buildProcEnv, resolveNodeCmdShim, runDetachedCommand, splitCommandLine } from "../core/proc.mjs";
+import { buildProcEnv, resolveNodeCmdShim, runDetachedArgv, runDetachedCommand, splitCommandLine } from "../core/proc.mjs";
+import { isScriptWorker, normalizeScriptOutputMode, parseScriptOutput, resolveScriptCommandSpec } from "../core/script-worker.mjs";
 import {
   capabilityCardFromProbe,
   isNonEmptyCapabilityCard,
@@ -420,6 +421,7 @@ export class DeviceDaemon {
     client = null,
     maxConcurrent = undefined,
     runner = runDetachedCommand,
+    argvRunner = runDetachedArgv,
     validateWorker = undefined,
     pollTimeoutSec = 35,
     heartbeatIntervalMs = undefined,
@@ -460,6 +462,7 @@ export class DeviceDaemon {
     // 未显式传参时优先以本机 config.json 为唯一权威，缺失则回落默认 4
     this.maxConcurrent = Math.max(Number(maxConcurrent ?? cfg.maxConcurrent ?? 4) || 4, 1);
     this.runner = runner;
+    this.argvRunner = argvRunner;
     // 默认对真实运行器启用本地命令可执行性校验；单测注入 mock runner 时可通过 validateWorker 显式开启。
     this.validateWorker = validateWorker !== undefined
       ? validateWorker
@@ -985,6 +988,7 @@ export class DeviceDaemon {
       (w) =>
         w &&
         w.key &&
+        !isScriptWorker(w) &&
         (filterSet ? filterSet.has(w.key) : (!workerKey || w.key === workerKey))
     );
     await Promise.allSettled(
@@ -1142,6 +1146,223 @@ export class DeviceDaemon {
     });
   }
 
+  async _executeScriptTask(task, worker, { claimToken, claimTokenOpt } = {}) {
+    const requestedWorkspace = String(task.workspace || "").trim();
+    let resolvedWorkspaceDir = "";
+    if (requestedWorkspace) {
+      try {
+        resolvedWorkspaceDir = resolveWorkspaceDir(worker, requestedWorkspace, {
+          homeDir: this.homeDir,
+          env: this.env,
+          platform: this.platform,
+          fsImpl: this.fsImpl,
+          ...(this.execFileSyncFn ? { execFileSyncFn: this.execFileSyncFn } : {}),
+        });
+      } catch (err) {
+        await this.client.fail(task.id, {
+          error: err?.message || String(err),
+          retryable: false,
+          data: { worker_key: worker.key, worker_kind: "script", workspace: requestedWorkspace },
+          ...claimTokenOpt,
+        });
+        return;
+      }
+    }
+
+    let cmdSpec;
+    try {
+      cmdSpec = resolveScriptCommandSpec(worker, task.params?.inputs, {
+        homeDir: this.homeDir,
+        platform: this.platform,
+      });
+    } catch (err) {
+      await this.client.fail(task.id, {
+        error: err?.message || String(err),
+        retryable: false,
+        data: { worker_key: worker.key, worker_kind: "script", error_code: err?.code || "invalid_script_input" },
+        ...claimTokenOpt,
+      });
+      return;
+    }
+
+    const rawTaskTimeout = Number(task.timeout_sec);
+    const hasExplicitTaskTimeout = Boolean(task.params?._timeout_explicit);
+    const timeoutSec = clampTimeoutSec(
+      hasExplicitTaskTimeout && Number.isFinite(rawTaskTimeout) && rawTaskTimeout > 0
+        ? rawTaskTimeout
+        : (worker.timeout_sec || rawTaskTimeout || 120)
+    );
+    const expandedCwd = worker.cwd
+      ? expandWorkerCwdPath(worker.cwd, { homeDir: this.homeDir, specKey: "" })
+      : "";
+    const execCwd = resolvedWorkspaceDir || (expandedCwd && fs.existsSync(expandedCwd) ? expandedCwd : os.homedir());
+    const outputMode = normalizeScriptOutputMode(worker.output_mode);
+    const rawReceiptSchema =
+      task.params?.receipt_schema && typeof task.params.receipt_schema === "object" && !Array.isArray(task.params.receipt_schema)
+        ? task.params.receipt_schema
+        : null;
+
+    const hb = startTaskHeartbeat({
+      client: this.client,
+      taskId: task.id,
+      leaseSec: taskLivenessLeaseSec(),
+      claimToken,
+      intervalMs: this.heartbeatIntervalMs,
+      baseSignal: this._taskAbort.signal,
+    });
+    const unregisterControlHook = () => {
+      this._taskControlHooks.delete(task.id);
+    };
+    this._taskControlHooks.set(task.id, {
+      deliverSteers: () => false,
+      abortRemote: (reason) => {
+        unregisterControlHook();
+        hb.abort(reason);
+      },
+      getSeenSteerIds: () => [],
+    });
+
+    const runDir = path.join(this.configDir, "runs", task.id);
+    const rememberReceipt = () => {
+      if (runDir) markHubReceipt({ configDir: this.configDir, taskId: task.id, runDir });
+    };
+    const buildMeta = () => ({
+      worker_key: worker.key,
+      worker_kind: "script",
+      ...(requestedWorkspace ? { workspace: requestedWorkspace } : {}),
+    });
+    let submittingReceipt = false;
+
+    try {
+      fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+      try {
+        fs.writeFileSync(
+          path.join(runDir, "input.json"),
+          JSON.stringify({
+            id: task.id,
+            context_id: task.context_id,
+            to_agent_id: task.to_agent_id,
+            worker_key: worker.key,
+            worker_kind: "script",
+            title: task.title || "",
+            inputs: cmdSpec.normalizedInputs,
+            timeout_sec: timeoutSec,
+          }, null, 2),
+          { mode: 0o600 }
+        );
+      } catch {}
+
+      const taskEnv = {
+        AH_AGENT_ID: task.to_agent_id,
+        AH_DEVICE_ID: this.deviceId,
+        AH_WORKER_KEY: worker.key,
+        AH_TASK_ID: task.id,
+        AH_CONTEXT_ID: task.context_id,
+        AH_RUN_DIR: runDir,
+        ...(requestedWorkspace ? { AH_WORKSPACE: requestedWorkspace } : {}),
+      };
+      const res = await this.argvRunner(cmdSpec.file, cmdSpec.args, null, timeoutSec, execCwd, taskEnv, {
+        signal: hb.signal,
+        onSpawn: (child) => {
+          recordActiveWorker({ configDir: this.configDir, taskId: task.id, runDir, pid: child?.pid });
+        },
+      });
+      saveTaskRunLogs(runDir, res);
+      unregisterControlHook();
+      hb.settle();
+      if (hb.isAborted()) {
+        rememberReceipt();
+        return;
+      }
+
+      const workerMeta = buildMeta();
+      const parsed = parseScriptOutput(res.stdout, res.stderr, res.code, { outputMode });
+      if (res.timedOut) {
+        submittingReceipt = true;
+        await this.client.fail(task.id, {
+          error: `快捷命令执行超时（${timeoutSec}s）`,
+          retryable: false,
+          data: { ...workerMeta, timed_out: true },
+          signal: this._taskAbort?.signal || null,
+          ...claimTokenOpt,
+        });
+        rememberReceipt();
+        return;
+      }
+      if (parsed.isError) {
+        submittingReceipt = true;
+        await this.client.fail(task.id, {
+          error: parsed.errorMessage || "快捷命令执行失败",
+          retryable: false,
+          data: {
+            ...workerMeta,
+            code: res.code,
+            ...(parsed.hasJson ? { raw_data: parsed.rawJson } : {}),
+          },
+          signal: this._taskAbort?.signal || null,
+          ...claimTokenOpt,
+        });
+        rememberReceipt();
+        return;
+      }
+
+      let completeData = parsed.hasJson ? parsed.rawJson : workerMeta;
+      let completeMeta = parsed.hasJson ? workerMeta : undefined;
+      if (rawReceiptSchema) {
+        const candidate = parsed.hasJson
+          ? { found: true, data: parsed.rawJson, transfer: null }
+          : extractStructuredReceiptFromText(parsed.text, rawReceiptSchema);
+        const check = validateReceiptDataAgainstSchema(rawReceiptSchema, candidate.found ? candidate.data : {});
+        if (!check.valid) {
+          submittingReceipt = true;
+          await this.client.fail(task.id, {
+            error: `receipt_schema_violation: ${(check.errors || ["receipt_schema_validation_failed"]).join("; ")}`.slice(0, 2000),
+            retryable: false,
+            data: { ...workerMeta, schema_errors: check.errors || [], partial_text: parsed.text.slice(0, 4000) },
+            signal: this._taskAbort?.signal || null,
+            ...claimTokenOpt,
+          });
+          rememberReceipt();
+          return;
+        }
+        completeData = candidate.data;
+        completeMeta = workerMeta;
+      }
+
+      submittingReceipt = true;
+      await this.client.complete(task.id, {
+        summary: parsed.summary || "(执行完成)",
+        text: parsed.text,
+        usage: null,
+        data: completeData,
+        ...(completeMeta ? { meta: completeMeta } : {}),
+        signal: this._taskAbort?.signal || null,
+        ...claimTokenOpt,
+      });
+      rememberReceipt();
+    } catch (err) {
+      unregisterControlHook();
+      hb.settle();
+      const receiptSignal = this._taskAbort?.signal || null;
+      if (submittingReceipt && (isTransientGatewayError(err, receiptSignal) || err?.name === "AbortError")) {
+        this.logger.warn?.(`[device-daemon] 快捷命令 ${task.id} 终态回执因网关瞬断未送达，不误标为 failed，等待租约回收: ${err?.message || err}`);
+        return;
+      }
+      if (!hb.isAborted()) {
+        try {
+          await this.client.fail(task.id, {
+            error: String(err?.message || err).slice(0, 2000),
+            retryable: false,
+            data: buildMeta(),
+            signal: receiptSignal,
+            ...claimTokenOpt,
+          });
+        } catch {}
+        rememberReceipt();
+      }
+    }
+  }
+
   async executeTask(task) {
     const claimToken = task.claim_token || undefined;
     const claimTokenOpt = claimToken ? { claimToken } : {};
@@ -1177,7 +1398,9 @@ export class DeviceDaemon {
       lastApprovedDecisionIdx = verdict.approvedIndex;
     }
 
-    if (worker.approval_policy === "risk") {
+    // 快捷命令仅接受本地 args_schema 白名单参数且禁用 shell，跳过针对自然语言 Prompt 的高危正则扫描以免误触审批；
+    // approval_policy === "always" 仍照常走机主审批放行。
+    if (!isScriptWorker(worker) && worker.approval_policy === "risk") {
       // 独立检查未覆盖在已批准签名之后的新增文本：
       // 1) 首次未审批时扫描原始指令与全部追问补答；
       // 2) 曾经审批过但后续（如机主或发起方补答）又追加了新的高危指令时，也必须重新发起审批。
@@ -1195,6 +1418,11 @@ export class DeviceDaemon {
         });
         return;
       }
+    }
+
+    if (isScriptWorker(worker)) {
+      await this._executeScriptTask(task, worker, { claimToken, claimTokenOpt });
+      return;
     }
 
     // SSOT 边界：执行端只认 Hub 下发的 task.model 与 task.thinking_level，绝不私自回退本地 worker.default_model / default_thinking

@@ -3,6 +3,7 @@
 
 import { assertCapabilityDispatch, reconcileOwnerDefaults, unionThinkingIds } from "./capability-card.mjs";
 import { makeHttpError } from "./errors.mjs";
+import { isScriptWorker } from "./script-worker.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 import { validateWorkspaceName } from "./workspace.mjs";
 
@@ -214,6 +215,17 @@ export function validateAgentModelDispatch(agent, { model = "", thinkingLevel = 
   const effectiveSource = modelSource || resolved.model_source;
   if (effectiveModel && !isValidModelInput(effectiveModel)) {
     throw makeHttpError(`非法模型参数: ${effectiveModel.slice(0, 40)}`, 400, "invalid_model");
+  }
+  if (isScriptWorker(agent)) {
+    if (effectiveModel || resolved.effective_thinking) {
+      const stepPrefix = stepLabel ? `${stepLabel} · ` : "";
+      throw makeHttpError(
+        `${stepPrefix}快捷命令「${agent.name || agent.id}」(${agent.id}) 不使用 LLM 模型或思考等级，请留空 model / thinking_level`,
+        400,
+        "script_does_not_accept_model"
+      );
+    }
+    return;
   }
   if (agent.kind === "device-worker") {
     assertCapabilityDispatch(agent, {

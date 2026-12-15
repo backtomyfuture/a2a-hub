@@ -13,6 +13,7 @@ import {
   escapeHtml,
   isEligibleCoordinatorAgent,
   isModelInAgentCatalog,
+  isScriptAgent,
   normalizeModelPickerEntries,
   parseCoordinatorGuardrails,
   renderAgentModelThinkingPair,
@@ -193,6 +194,65 @@ function renderQuickThinkingField(singleAgent, activeModel) {
   };
 }
 
+function renderQuickScriptInputsBox(singleAgent) {
+  if (!isScriptAgent(singleAgent)) return { isScript: false, html: "" };
+  const schema = singleAgent.args_schema && typeof singleAgent.args_schema === "object" ? singleAgent.args_schema : {};
+  const entries = Object.entries(schema);
+  if (!entries.length) {
+    return {
+      isScript: true,
+      html: `<div class="card" style="padding:10px 12px;background:var(--bg);font-size:12px">此快捷命令无需参数，零 Token 直跑；点击「立即运行」即可执行。</div>`,
+    };
+  }
+  return {
+    isScript: true,
+    html: `<div class="card stack-sm" style="padding:12px;background:var(--bg)">
+      <div style="font-size:12px;font-weight:600">快捷命令参数（按白名单校验 · 零 shell 传参）</div>
+      ${entries
+        .map(([name, spec]) => {
+          const fieldName = `script_input__${name}`;
+          const label = spec?.description ? `${name} — ${spec.description}` : name;
+          const reqMark = spec?.required ? " *" : "";
+          const reqAttr = spec?.required ? "required" : "";
+          if (spec?.type === "boolean") {
+            const checked = spec?.default === true ? "checked" : "";
+            return `<label class="row" style="gap:8px;font-size:13px">
+              <input type="checkbox" name="${escapeHtml(fieldName)}" value="1" ${checked} />
+              <span>${escapeHtml(label)}</span>
+            </label>`;
+          }
+          if (Array.isArray(spec?.enum) && spec.enum.length > 0) {
+            return `<label class="field">
+              <span>${escapeHtml(label)}${reqMark}</span>
+              <select name="${escapeHtml(fieldName)}" ${reqAttr}>
+                ${!spec?.required ? `<option value="">（不指定）</option>` : ""}
+                ${spec.enum
+                  .map(
+                    (opt) =>
+                      `<option value="${escapeHtml(String(opt))}" ${spec?.default === opt ? "selected" : ""}>${escapeHtml(String(opt))}</option>`
+                  )
+                  .join("")}
+              </select>
+            </label>`;
+          }
+          const isNum = spec?.type === "integer" || spec?.type === "number";
+          const defVal = spec?.default !== undefined ? String(spec.default) : "";
+          return `<label class="field">
+            <span>${escapeHtml(label)}${reqMark}</span>
+            <input
+              type="${isNum ? "number" : "text"}"
+              name="${escapeHtml(fieldName)}"
+              value="${escapeHtml(defVal)}"
+              ${isNum && spec?.type === "integer" ? 'step="1"' : ""}
+              ${reqAttr}
+            />
+          </label>`;
+        })
+        .join("")}
+    </div>`,
+  };
+}
+
 function renderQuickModelThinkingRow(agents, selectedTargets) {
   const selectedIds = [...selectedTargets];
   const selectedCount = selectedIds.length;
@@ -204,6 +264,9 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
         <div class="muted dispatch-multi-model-hint">多选时各 Agent 使用各自默认模型与思考等级</div>
       </div>
     `;
+  }
+  if (isScriptAgent(singleAgent)) {
+    return "";
   }
 
   const isSingleDevice = singleAgent?.kind === "device-worker";
@@ -327,6 +390,9 @@ function renderQuickModeBody(agents, groups, preselect, contextId) {
   const selectedTargets = draftQuickTargets || preselect;
   const defaultSum = draftSummarizeBy || "";
   const checkedCount = selectedTargets.size;
+  const selectedIds = [...selectedTargets];
+  const singleAgent = selectedIds.length === 1 ? agents.find((a) => a.id === selectedIds[0]) || null : null;
+  const scriptBox = renderQuickScriptInputsBox(singleAgent);
   const coordBox = renderQuickCoordinatorBoxContent(agents, selectedTargets);
   const wsField = renderQuickWorkspaceField(agents, selectedTargets);
 
@@ -394,9 +460,13 @@ function renderQuickModeBody(agents, groups, preselect, contextId) {
       ${coordBox.html}
     </div>
 
-    <label class="field">
+    <div id="dispatch-script-inputs-box" class="${scriptBox.isScript ? "" : "hidden"}">
+      ${scriptBox.html}
+    </div>
+
+    <label id="dispatch-input-text-field" class="field ${scriptBox.isScript ? "hidden" : ""}">
       <span>要做什么 *</span>
-      <textarea name="input_text" rows="4" placeholder="描述你想让 Agent 完成的目标和要求..." required>${escapeHtml(draftGoal)}</textarea>
+      <textarea name="input_text" rows="4" placeholder="描述你想让 Agent 完成的目标和要求..." ${scriptBox.isScript ? "" : "required"}>${escapeHtml(draftGoal)}</textarea>
     </label>
 
     <div id="dispatch-quick-opts" class="dispatch-quick-opts">
@@ -431,7 +501,7 @@ function renderQuickModeBody(agents, groups, preselect, contextId) {
 
     <div class="row-between">
       <span class="muted" style="font-size:12px">选 1 位直接执行；选多位时可让总管 Agent 自动汇总结论。</span>
-      <button type="submit" id="dispatch-submit-btn" class="btn btn-primary" ${agents.length ? "" : "disabled"}>立即发送</button>
+      <button type="submit" id="dispatch-submit-btn" class="btn btn-primary" ${agents.length ? "" : "disabled"}>${scriptBox.isScript ? "立即运行" : "立即发送"}</button>
     </div>
   `;
 }
@@ -935,6 +1005,22 @@ export function renderDispatchModal(root, refreshFn) {
     const thinkingEl = root.querySelector("#dispatch-thinking-select");
     if (thinkingEl && !thinkingEl.disabled) draftThinkingLevel = thinkingEl.value;
 
+    const singleAfter = checked === 1 ? agents.find((a) => a.id === checkedIds[0]) || null : null;
+    const scriptBoxAfter = renderQuickScriptInputsBox(singleAfter);
+    const scriptEl = root.querySelector("#dispatch-script-inputs-box");
+    if (scriptEl) {
+      scriptEl.classList.toggle("hidden", !scriptBoxAfter.isScript);
+      scriptEl.innerHTML = scriptBoxAfter.html;
+    }
+    const textFieldEl = root.querySelector("#dispatch-input-text-field");
+    if (textFieldEl) {
+      textFieldEl.classList.toggle("hidden", scriptBoxAfter.isScript);
+      const ta = textFieldEl.querySelector("textarea");
+      if (ta) ta.required = !scriptBoxAfter.isScript;
+    }
+    const submitBtnEl = root.querySelector("#dispatch-submit-btn");
+    if (submitBtnEl) submitBtnEl.textContent = scriptBoxAfter.isScript ? "立即运行" : "立即发送";
+
     const optsBox = root.querySelector("#dispatch-quick-opts");
     if (optsBox) {
       optsBox.innerHTML = renderQuickModelThinkingRow(agents, draftQuickTargets);
@@ -1135,20 +1221,50 @@ export function renderDispatchModal(root, refreshFn) {
         const uploadedAttachments = await uploadAllPending();
         if (submitBtn) submitBtn.textContent = "正在发送...";
 
-        const summarizeBy = targets.length >= 2 ? String(fd.get("summarize_by") || "").trim() : "";
+        const isSingleScript = isScriptAgent(singleTarget);
+        const summarizeBy = !isSingleScript && targets.length >= 2 ? String(fd.get("summarize_by") || "").trim() : "";
         const summarizePrompt = summarizeBy ? String(fd.get("summarize_prompt") || "").trim() : "";
-        const modelVal = targets.length === 1 ? String(fd.get("model") || "").trim() : "";
+        const modelVal = !isSingleScript && targets.length === 1 ? String(fd.get("model") || "").trim() : "";
         const activeTargetModel = modelVal || (singleTarget ? effectiveAgentModel(singleTarget) : "");
-        const thinkingVal = targets.length === 1 && activeTargetModel ? String(fd.get("thinking_level") || "").trim() : "";
+        const thinkingVal = !isSingleScript && targets.length === 1 && activeTargetModel ? String(fd.get("thinking_level") || "").trim() : "";
         const workspaceVal = String(fd.get("workspace") || "").trim();
+        let scriptInputsPayload = undefined;
+        if (isSingleScript && singleTarget.args_schema && typeof singleTarget.args_schema === "object") {
+          const parsedInputs = {};
+          for (const [name, spec] of Object.entries(singleTarget.args_schema)) {
+            const rawVal = fd.get(`script_input__${name}`);
+            if (spec?.type === "boolean") {
+              const checked = rawVal === "1";
+              // 未勾选且无 default=true 时不显式发送 false，避免多余覆盖。
+              if (checked) parsedInputs[name] = true;
+              else if (spec?.default === true) parsedInputs[name] = false;
+              continue;
+            }
+            const str = rawVal === null || rawVal === undefined ? "" : String(rawVal);
+            if (str === "") continue;
+            if (spec?.type === "integer" || spec?.type === "number") {
+              const n = Number(str);
+              if (!Number.isFinite(n) || (spec.type === "integer" && !Number.isInteger(n))) {
+                showToast(`参数「${name}」必须是${spec.type === "integer" ? "整数" : "数字"}`, true);
+                if (submitBtn) submitBtn.disabled = false;
+                return;
+              }
+              parsedInputs[name] = n;
+            } else {
+              parsedInputs[name] = str;
+            }
+          }
+          if (Object.keys(parsedInputs).length > 0) scriptInputsPayload = parsedInputs;
+        }
         const res = await api.dispatchTask({
           to: targets,
-          title: String(fd.get("title") || "").trim(),
+          title: String(fd.get("title") || "").trim() || (isSingleScript ? `运行 ${singleTarget.name || singleTarget.id}` : ""),
           input_text: String(fd.get("input_text") || "").trim(),
           context_id: String(fd.get("context_id") || "").trim() || undefined,
           ...(modelVal ? { model: modelVal } : {}),
           ...(thinkingVal ? { thinking_level: thinkingVal } : {}),
           ...(workspaceVal ? { workspace: workspaceVal } : {}),
+          ...(scriptInputsPayload ? { params: { inputs: scriptInputsPayload } } : {}),
           priority: Number(fd.get("priority") || 5),
           ...(summarizeBy ? { summarize_by: summarizeBy } : {}),
           ...(summarizePrompt ? { summarize_prompt: summarizePrompt } : {}),

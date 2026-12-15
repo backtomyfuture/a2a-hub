@@ -1790,6 +1790,7 @@ export class WorkflowService {
               notify_matched: true,
               notify_message: notifyEval.message || finalSummary.slice(0, 240),
               ...(notifyEval.title ? { notify_title: notifyEval.title } : {}),
+              ...(notifyEval.bark ? { notify_bark: notifyEval.bark } : {}),
               notify_rule_result: notifyEval,
             };
           }

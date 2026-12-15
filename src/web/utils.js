@@ -3,6 +3,14 @@ import { escapeHtml, renderMarkdown } from "./markdown.js";
 
 export { escapeHtml };
 
+export function isScriptAgent(agent) {
+  return Boolean(
+    agent &&
+      (agent.worker_kind === "script" ||
+        agent.metadata?.worker_kind === "script")
+  );
+}
+
 export function formatTelemetryDuration(ms) {
   const n = Number(ms);
   if (!Number.isFinite(n) || n < 0) return "-";

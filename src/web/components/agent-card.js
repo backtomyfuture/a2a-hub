@@ -5,6 +5,7 @@ import {
   escapeHtml,
   formatRelativeTime,
   formatTelemetryDuration,
+  isScriptAgent,
   stateLabel,
 } from "../utils.js";
 
@@ -65,24 +66,31 @@ function renderLiveTaskBanner(live) {
 
 export function renderAgentCard(agent, tasks = [], options = {}) {
   const compactInDevice = Boolean(options?.compactInDevice);
+  const isScript = isScriptAgent(agent);
   const commandError = String(agent.command_error || agent.metadata?.command_error || "").trim();
   const statusText = !agent.enabled ? "已暂停" : commandError ? "配置异常" : agent.online ? "在线" : "离线";
-  const roleBadge = agent.role === "leader"
-    ? `<span class="pill pill-primary">总管 Agent</span>`
-    : `<span class="pill">执行 Agent</span>`;
+  const roleBadge = isScript
+    ? `<span class="pill pill-primary">快捷命令</span>`
+    : agent.role === "leader"
+      ? `<span class="pill pill-primary">总管 Agent</span>`
+      : `<span class="pill">执行 Agent</span>`;
 
   const subId = compactInDevice ? (agent.worker_key || agent.id) : agent.id;
   const needsApproval = Boolean(agent.approval_policy && agent.approval_policy !== "never");
   const footMeta = compactInDevice ? (needsApproval ? "执行前需确认" : "") : agentSourceLabel(agent);
   const footTitle = [statusText, commandError, footMeta, formatRelativeTime(agent.last_seen_at)].filter(Boolean).join(" · ");
 
-  const summary = agent.summary || "还没写擅长什么 — 点这里补充说明";
+  const summary = agent.summary || (isScript ? "固定脚本快捷命令 — 点这里补充说明" : "还没写擅长什么 — 点这里补充说明");
 
   const live = getAgentLiveTaskSummary(agent, tasks);
 
-  const modelInfo = agentDisplayModelInfo(agent);
-  const modelChipHtml =
-    modelInfo.source === "configured" && modelInfo.invalid
+  const argKeys = isScript && agent.args_schema && typeof agent.args_schema === "object"
+    ? Object.keys(agent.args_schema)
+    : [];
+  const modelInfo = isScript ? { source: "none", model: "", invalid: false } : agentDisplayModelInfo(agent);
+  const modelChipHtml = isScript
+    ? `<span class="chip chip-telemetry" title="${argKeys.length ? escapeHtml(`可传参数：${argKeys.join(", ")}`) : "无需传参"}">${argKeys.length ? `参数 ${argKeys.length}` : "无参"}</span>`
+    : modelInfo.source === "configured" && modelInfo.invalid
       ? `<span class="chip pill-danger" title="当前中台配置的默认模型不在最新可用目录中，请点开重选">⚠ ${escapeHtml(modelInfo.model)}（已下线）</span>`
       : modelInfo.source === "configured"
         ? `<span class="chip chip-model">${escapeHtml(modelInfo.model)}</span>`
@@ -90,7 +98,7 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
           ? `<span class="chip chip-model is-detected" title="跟随终端自身默认模型">默认 · ${escapeHtml(modelInfo.model)}</span>`
           : "";
 
-  const thinkingChipHtml = agent.default_thinking
+  const thinkingChipHtml = !isScript && agent.default_thinking
     ? `<span class="chip chip-thinking" title="默认思考等级">${escapeHtml(agent.default_thinking)}</span>`
     : "";
 
@@ -153,7 +161,7 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
           data-quick-dispatch="${escapeHtml(agent.id)}"
           ${agent.enabled && !commandError ? "" : "disabled"}
         >
-          ${uiIcon("send", 12)} 派任务
+          ${uiIcon("send", 12)} ${isScript ? "运行" : "派任务"}
         </button>
       </div>
     </article>

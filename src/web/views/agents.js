@@ -4,7 +4,7 @@ import { resetAddModalState } from "../components/add-modal.js";
 import { resetAddWorkerModalState } from "../components/add-worker-modal.js";
 import { deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
 import { setState, store } from "../state.js";
-import { copyText, escapeHtml, formatRelativeTime, onlineFractionLabel, showToast, sortAgentsForDisplay, sortDevicesForDisplay } from "../utils.js";
+import { copyText, escapeHtml, formatRelativeTime, isScriptAgent, onlineFractionLabel, showToast, sortAgentsForDisplay, sortDevicesForDisplay } from "../utils.js";
 
 function agentIsPaused(agent, pausedDeviceIds) {
   return agent.enabled === false || pausedDeviceIds.has(agent.device_id);
@@ -99,7 +99,8 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
         </div>
 
         <div class="row device-node-actions">
-          <button type="button" class="btn btn-sm btn-primary" data-dev-add-worker="${escapeHtml(d.id)}">${uiIcon("plus", 12)} 添加本地工具</button>
+          <button type="button" class="btn btn-sm btn-primary" data-dev-add-worker="${escapeHtml(d.id)}" data-add-kind="agent">${uiIcon("plus", 12)} 添加本地工具</button>
+          <button type="button" class="btn btn-sm btn-secondary" data-dev-add-worker="${escapeHtml(d.id)}" data-add-kind="script">${uiIcon("plus", 12)} 添加快捷命令</button>
           <button type="button" class="btn btn-sm btn-secondary" data-dev-scan-workers="${escapeHtml(d.id)}">${uiIcon("scan", 12)} 扫描本机工具</button>
           <button type="button" class="btn btn-sm btn-secondary" data-dev-refresh-models="${escapeHtml(d.id)}" title="刷新该电脑上各工具的可用模型与默认配置">${uiIcon("retry", 12)} 刷新模型</button>
           <button type="button" class="btn btn-sm btn-secondary" data-dev-toggle="${escapeHtml(d.id)}" data-dev-enabled="${d.enabled ? "1" : "0"}">
@@ -113,15 +114,35 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
       ${
         isCollapsed
           ? ""
-          : `<div class="device-node-body">
-              ${
-                matchedWorkers.length
-                  ? `<div class="device-worker-grid">${matchedWorkers
-                      .map((a) => renderAgentCard(a, tasks, { compactInDevice: true }))
-                      .join("")}</div>`
-                  : `<div class="device-empty-note muted">${escapeHtml(deviceEmptyNote(allDevWorkers, filterId))}</div>`
+          : (() => {
+              const aiWorkers = matchedWorkers.filter((a) => !isScriptAgent(a));
+              const scriptWorkers = matchedWorkers.filter((a) => isScriptAgent(a));
+              if (!matchedWorkers.length) {
+                return `<div class="device-node-body"><div class="device-empty-note muted">${escapeHtml(deviceEmptyNote(allDevWorkers, filterId))}</div></div>`;
               }
-            </div>`
+              return `<div class="device-node-body stack-md">
+                ${
+                  aiWorkers.length
+                    ? `<div class="stack-sm">
+                        ${scriptWorkers.length ? `<div class="muted" style="font-size:12px;font-weight:600">AI 工具 (${aiWorkers.length})</div>` : ""}
+                        <div class="device-worker-grid">${aiWorkers
+                          .map((a) => renderAgentCard(a, tasks, { compactInDevice: true }))
+                          .join("")}</div>
+                      </div>`
+                    : ""
+                }
+                ${
+                  scriptWorkers.length
+                    ? `<div class="stack-sm">
+                        <div class="muted" style="font-size:12px;font-weight:600">快捷命令（固定脚本 · 零 Token） (${scriptWorkers.length})</div>
+                        <div class="device-worker-grid">${scriptWorkers
+                          .map((a) => renderAgentCard(a, tasks, { compactInDevice: true }))
+                          .join("")}</div>
+                      </div>`
+                    : ""
+                }
+              </div>`;
+            })()
       }
     </section>
   `;
@@ -314,7 +335,8 @@ function bindAgentListEvents(listRoot, refreshFn) {
   listRoot.querySelectorAll("[data-dev-add-worker]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
-      resetAddWorkerModalState();
+      const kind = btn.getAttribute("data-add-kind") === "script" ? "script" : "agent";
+      resetAddWorkerModalState(kind);
       setState({ showAddWorkerDeviceId: btn.getAttribute("data-dev-add-worker") });
     });
   });

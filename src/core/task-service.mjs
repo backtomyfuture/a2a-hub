@@ -9,6 +9,7 @@ import { extractHubFileId } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
 import { assertTargetDispatchable } from "./run-runtime.mjs";
+import { isScriptWorker, validateScriptInputs } from "./script-worker.mjs";
 import {
   COORDINATOR_ORIGIN,
   COORDINATOR_ROOT_SOURCE,
@@ -666,6 +667,13 @@ export class TaskService {
         ? Math.min(Math.max(Math.trunc(rawMaxRetries), 0), 5)
         : defaultRetries;
 
+      // 多目标混发时拒绝共用一份 inputs，避免不同脚本互相校验失败或污染 AI Agent 任务参数。
+      if (cleanBaseParams.inputs !== undefined && targets.length > 1) {
+        const hasScriptTarget = targets.some((id) => isScriptWorker(this.store.getAgent(id)));
+        if (hasScriptTarget) {
+          throw makeHttpError("快捷命令传参 (params.inputs) 仅支持单目标派发", 400, "script_inputs_single_target_only");
+        }
+      }
       const created = [];
       for (const targetId of targets) {
         const { agent, resolved } = assertTargetDispatchable(this.store, targetId, {
@@ -694,6 +702,13 @@ export class TaskService {
         else delete finalParams.base_ref;
         if (normReceiptSchema) finalParams.receipt_schema = normReceiptSchema;
         else delete finalParams.receipt_schema;
+        if (isScriptWorker(agent)) {
+          const { normalizedInputs } = validateScriptInputs(cleanBaseParams.inputs, agent.metadata?.args_schema, {
+            label: agent.name || agent.id,
+          });
+          if (Object.keys(normalizedInputs).length > 0) finalParams.inputs = normalizedInputs;
+          else delete finalParams.inputs;
+        }
         if (coordConfig) {
           const deadlineSec = Number(coordConfig.deadline_sec || DEFAULT_COORDINATOR_DEADLINE_SEC);
           const validExtOffset =

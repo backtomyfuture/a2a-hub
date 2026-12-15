@@ -646,16 +646,8 @@ export function buildSpawnSpec(
   };
 }
 
-// 独立进程组执行。
-// 1) 主进程正常退出但孙进程仍占着 stdio 管道时，短排空后向同组发 SIGTERM -> SIGKILL 并拆掉 stdio，
-//    按主进程真实退出码收口，避免 close 永远不触发导致任务永挂 working（Issue #110）。
-// 2) 超时或外部中止先向整组发 SIGTERM，宽限后再 SIGKILL，并拆掉 stdio。
-export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv = null, opts = null) {
+function runSpawnSpec(spec, stdinText, timeoutSec, env, opts = null) {
   return new Promise((resolve, reject) => {
-    const env = buildProcEnv(
-      extraEnv && typeof extraEnv === "object" ? { ...process.env, ...extraEnv } : process.env,
-      process.platform
-    );
     const sec = Number(timeoutSec);
     const ms = Math.min(2_147_483_647, Math.max(0, Number.isFinite(sec) ? sec : 0) * 1000);
     const drainGraceMs = opts?.exitDrainGraceMs != null && Number.isFinite(Number(opts.exitDrainGraceMs))
@@ -669,12 +661,6 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
       resolve({ code: null, signal: "SIGTERM", stdout: "", stderr: "" });
       return;
     }
-    const spec = buildSpawnSpec(command, {
-      cwd: cwd || os.homedir(),
-      env,
-      platform: process.platform,
-      directPosix: opts?.directPosix !== false,
-    });
     let p;
     try {
       p = spec.args === null ? spawn(spec.file, spec.options) : spawn(spec.file, spec.args, spec.options);
@@ -808,4 +794,57 @@ export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv
       if (e?.code !== "EPIPE") finish(reject, e);
     }
   });
+}
+
+// 独立进程组执行（命令字符串版）。
+// 1) 主进程正常退出但孙进程仍占着 stdio 管道时，短排空后向同组发 SIGTERM -> SIGKILL 并拆掉 stdio，
+//    按主进程真实退出码收口，避免 close 永远不触发导致任务永挂 working（Issue #110）。
+// 2) 超时或外部中止先向整组发 SIGTERM，宽限后再 SIGKILL，并拆掉 stdio。
+export function runDetachedCommand(command, stdinText, timeoutSec, cwd, extraEnv = null, opts = null) {
+  const env = buildProcEnv(
+    extraEnv && typeof extraEnv === "object" ? { ...process.env, ...extraEnv } : process.env,
+    process.platform
+  );
+  const spec = buildSpawnSpec(command, {
+    cwd: cwd || os.homedir(),
+    env,
+    platform: process.platform,
+    directPosix: opts?.directPosix !== false,
+  });
+  return runSpawnSpec(spec, stdinText, timeoutSec, env, opts);
+}
+
+// 独立进程组零 shell 参数数组直跑（供 kind="script" 固定脚本与白名单参数安全调用）。
+// 任何平台均严禁经 shell 拼接。
+export function runDetachedArgv(file, args = [], stdinText = null, timeoutSec = 60, cwd = os.homedir(), extraEnv = null, opts = null) {
+  const env = buildProcEnv(
+    extraEnv && typeof extraEnv === "object" ? { ...process.env, ...extraEnv } : process.env,
+    process.platform
+  );
+  const isWin = process.platform === "win32";
+  const bin = String(file || "").trim();
+  const safeArgs = Array.isArray(args) ? args.map((a) => String(a)) : [];
+  if (isWin && /\.(?:bat|cmd)$/i.test(bin)) {
+    return Promise.reject(
+      new Error(`固定脚本安全直跑不支持 .bat/.cmd（${bin}）；请改用可执行 .exe 或直接调用 node/python 解释器`)
+    );
+  }
+  return runSpawnSpec(
+    {
+      file: bin,
+      args: safeArgs,
+      options: {
+        shell: false,
+        cwd: cwd || os.homedir(),
+        env,
+        detached: !isWin,
+        ...(isWin ? { windowsHide: true } : {}),
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    },
+    stdinText,
+    timeoutSec,
+    env,
+    opts
+  );
 }

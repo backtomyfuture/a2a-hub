@@ -406,6 +406,7 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     mode: nrObj?.mode === "all" ? "all" : "any",
     title: String(nrObj?.title || ""),
     messageField: String(nrObj?.message_field || (nrObj ? "" : "reason")),
+    bark: nrObj?.bark && typeof nrObj.bark === "object" && !Array.isArray(nrObj.bark) ? { ...nrObj.bark } : null,
   };
   const summarizeReceiptSchemaText =
     existing && tpl.summarize_receipt_schema && typeof tpl.summarize_receipt_schema === "object" && !Array.isArray(tpl.summarize_receipt_schema)
@@ -804,7 +805,7 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
                   <summary style="font-size:12px">步骤契约与门控条件（可选 JSON：receipt_schema${showGateRule ? " / gate_rule" : ""}）</summary>
                   <div class="stack-sm" style="margin-top:8px">
                     <label class="field">
-                      <span>回执结构校验 receipt_schema（JSON 对象；本机脚本且启用 data 门控/提醒时必填）</span>
+                      <span>回执结构校验 receipt_schema（JSON 对象；AI 工具启用 data 门控/提醒时必填，快捷命令可留空）</span>
                       <textarea class="mono" rows="3" data-sch-step-schema="${idx}" placeholder='{"type":"object","required":["need_checkin","reason"],"properties":{"need_checkin":{"type":"boolean"},"reason":{"type":"string"}}}'>${escapeHtml(st.receiptSchemaText || "")}</textarea>
                     </label>
                     ${
@@ -1829,6 +1830,7 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
       mode: nr.mode === "all" ? "all" : "any",
       ...(title ? { title } : {}),
       ...(msgField ? { message_field: msgField } : {}),
+      ...(nr.bark && typeof nr.bark === "object" && Object.keys(nr.bark).length > 0 ? { bark: nr.bark } : {}),
     };
     if (!NOTIFY_UNARY_OPS.has(op)) {
       builtRule.value =
