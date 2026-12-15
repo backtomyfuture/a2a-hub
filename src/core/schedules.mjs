@@ -16,6 +16,7 @@ import {
 import { makeHttpError } from "./errors.mjs";
 import { normalizeGateRule, normalizeNotifyRule, normalizePlaybookSteps } from "./playbooks.mjs";
 import { normalizeReceiptSchema } from "./receipt-schema.mjs";
+import { isScriptWorker, validateScriptInputs } from "./script-worker.mjs";
 import {
   deriveHookToken,
   formatHookPayloadForPrompt,
@@ -115,6 +116,7 @@ const HUB_STEP_ALLOWED_KEYS = new Set([
   "thinking_level",
   "workspace",
   "receipt_schema",
+  "inputs",
 ]);
 export const DEPRECATED_HUB_TEMPLATE_KEYS = new Set([
   "mode",
@@ -147,6 +149,7 @@ const TOP_TEMPLATE_KEYS = new Set([
   "max_retries",
   "priority",
   "params",
+  "inputs",
   ...DEPRECATED_HUB_TEMPLATE_KEYS,
 ]);
 
@@ -215,6 +218,34 @@ export class ScheduleService {
     this._abortControllers = new Set();
     this._tickAsyncRunning = false;
     this._stopped = false;
+  }
+
+  _normalizeStepScriptInputs(rawInputs, agents, label = "") {
+    const prefix = label ? `${label} ` : "";
+    let stepInputs = null;
+    if (rawInputs !== undefined && rawInputs !== null) {
+      if (typeof rawInputs !== "object" || Array.isArray(rawInputs)) {
+        throw makeHttpError(`${prefix}inputs 必须是 JSON 对象`, 400, "invalid_script_input");
+      }
+      const forbiddenInputs = controlKeysIn(rawInputs);
+      if (forbiddenInputs.length) {
+        throw makeHttpError(`${prefix}inputs 严禁包含执行控制字段: ${forbiddenInputs.join(", ")}`, 400, "exec_control_key_forbidden");
+      }
+      stepInputs = rawInputs;
+    }
+    const scriptAgents = (agents || []).map((aid) => this.store.getAgent(aid)).filter((ag) => ag && isScriptWorker(ag));
+    if (stepInputs !== null && agents.length > 1 && scriptAgents.length > 0) {
+      throw makeHttpError(`${prefix}快捷命令传参 (inputs) 仅支持单目标步骤`, 400, "script_inputs_single_target_only");
+    }
+    for (const ag of scriptAgents) {
+      const { normalizedInputs } = validateScriptInputs(stepInputs, ag.metadata?.args_schema, {
+        label: `${prefix}${ag.name || ag.id}`,
+      });
+      if (agents.length === 1) {
+        stepInputs = Object.keys(normalizedInputs).length > 0 ? normalizedInputs : null;
+      }
+    }
+    return stepInputs;
   }
 
   _stmt(sql) {
@@ -356,6 +387,7 @@ export class ScheduleService {
         const mergedParams = {
           ...safeParams,
           ...(runtimeParams || {}),
+          ...(st?.inputs && typeof st.inputs === "object" && !Array.isArray(st.inputs) ? { inputs: st.inputs } : {}),
           ...(st?.receipt_schema ? { receipt_schema: st.receipt_schema } : {}),
         };
         return {
@@ -1344,6 +1376,7 @@ export class ScheduleService {
         const stepReceiptSchema = rawStepSchema !== undefined && rawStepSchema !== null
           ? normalizeReceiptSchema(rawStepSchema)
           : null;
+        const stepInputs = this._normalizeStepScriptInputs(raw.inputs, dedupAgents, `第 ${idx + 1} 步`);
         return {
           name: stepName,
           agents: dedupAgents,
@@ -1353,7 +1386,8 @@ export class ScheduleService {
           ...(stepModel ? { model: stepModel } : {}),
           ...(stepThinking ? { thinking_level: stepThinking } : {}),
           ...(stepWorkspace ? { workspace: stepWorkspace } : {}),
-          ...(stepReceiptSchema ? { params: { receipt_schema: stepReceiptSchema } } : {}),
+          ...(stepInputs ? { inputs: stepInputs } : {}),
+          ...(stepReceiptSchema ? { params: { receipt_schema: stepReceiptSchema, ...(stepInputs ? { inputs: stepInputs } : {}) } } : (stepInputs ? { params: { inputs: stepInputs } } : {})),
         };
       });
     } else {
@@ -1367,6 +1401,7 @@ export class ScheduleService {
         throw makeHttpError("请至少选择 1 位执行 Agent 或配置 1 个执行步骤", 400, "missing_target");
       }
       checkAgentsExist(toList);
+      const singleInputs = this._normalizeStepScriptInputs(tpl.inputs, toList, "");
       preSteps = [{
         name: toList.length > 1 ? "多方并行执行" : "执行任务",
         agents: toList,
@@ -1374,6 +1409,7 @@ export class ScheduleService {
         ...(topModel ? { model: topModel } : {}),
         ...(topThinking ? { thinking_level: topThinking } : {}),
         ...(topWorkspace ? { workspace: topWorkspace } : {}),
+        ...(singleInputs ? { params: { inputs: singleInputs } } : {}),
       }];
     }
 
@@ -1386,6 +1422,7 @@ export class ScheduleService {
       ...(ns.model ? { model: ns.model } : {}),
       ...(ns.thinking_level ? { thinking_level: ns.thinking_level } : {}),
       ...(ns.workspace ? { workspace: ns.workspace } : {}),
+      ...(ns.params?.inputs ? { inputs: ns.params.inputs } : {}),
       ...(ns.params?.receipt_schema ? { receipt_schema: ns.params.receipt_schema } : {}),
     }));
 
@@ -1502,9 +1539,21 @@ export class ScheduleService {
       if (!rule || rule.source !== "data" || !rule.field) return;
       const rootField = rule.field.split(".")[0];
       if (!stepSchema) {
-        const hasDeviceWorker = (stepAgents || []).some(
-          (aid) => this.store.getAgent(aid)?.kind === "device-worker"
-        );
+        const agentObjs = (stepAgents || []).map((aid) => this.store.getAgent(aid)).filter(Boolean);
+        const allScripts = agentObjs.length > 0 && agentObjs.every((ag) => isScriptWorker(ag));
+        const hasDeviceWorker = agentObjs.some((ag) => ag.kind === "device-worker");
+        if (allScripts) {
+          // 仅严格 JSON 模式的快捷命令可免 receipt_schema 挂载 data 规则，杜绝纯文本或脏前缀输出导致告警静默漏报。
+          const nonJsonScript = agentObjs.find((ag) => String(ag.metadata?.output_mode || "json").toLowerCase() !== "json");
+          if (nonJsonScript) {
+            throw makeHttpError(
+              `${label} 使用了基于 receipt.data.${rootField} 的规则，但快捷命令「${nonJsonScript.name || nonJsonScript.id}」为 text 输出模式；请改为 json 模式或改用 source="text"`,
+              400,
+              "script_text_incompatible_with_data_rule"
+            );
+          }
+          return;
+        }
         if (hasDeviceWorker) {
           throw makeHttpError(
             `${label} 使用了基于 receipt.data.${rootField} 的规则，但目标包含本地执行节点，必须显式配置包含 required:["${rootField}"] 的 receipt_schema（否则本地回执不会提取结构化数据）`,

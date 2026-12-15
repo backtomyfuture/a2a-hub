@@ -27,7 +27,44 @@ const SCALAR_VALUE_OPS = new Set(["eq", "ne", "contains", "not_contains"]);
 const VALID_GATE_MODES = new Set(["any", "all"]);
 const VALID_GATE_ON_FALSE = new Set(["stop", "pause"]);
 const GATE_RULE_ALLOWED_KEYS = new Set(["source", "field", "op", "value", "mode", "on_false"]);
-const NOTIFY_RULE_ALLOWED_KEYS = new Set(["source", "field", "op", "value", "mode", "message_field", "title"]);
+const NOTIFY_RULE_ALLOWED_KEYS = new Set(["source", "field", "op", "value", "mode", "message_field", "title", "bark"]);
+const BARK_ALLOWED_KEYS = new Set(["sound", "level", "call"]);
+const BARK_LEVELS = new Set(["active", "timeSensitive", "passive", "critical"]);
+const BARK_SOUND_RE = /^[A-Za-z0-9._-]{1,48}$/;
+
+export function normalizeBarkOptions(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw makeHttpError("notify_rule.bark 必须是对象", 400, "invalid_notify_rule");
+  }
+  for (const k of Object.keys(raw)) {
+    if (!BARK_ALLOWED_KEYS.has(k)) {
+      throw makeHttpError(`notify_rule.bark 包含不支持的字段: ${k}（仅支持 sound / level / call）`, 400, "invalid_notify_rule");
+    }
+  }
+  const out = {};
+  if (raw.sound !== undefined && raw.sound !== null && raw.sound !== "") {
+    const sound = String(raw.sound).trim();
+    if (!BARK_SOUND_RE.test(sound)) {
+      throw makeHttpError("notify_rule.bark.sound 仅允许 1..48 位字母、数字、点、下划线与连字符", 400, "invalid_notify_rule");
+    }
+    out.sound = sound;
+  }
+  if (raw.level !== undefined && raw.level !== null && raw.level !== "") {
+    const level = String(raw.level).trim();
+    if (!BARK_LEVELS.has(level)) {
+      throw makeHttpError("notify_rule.bark.level 仅支持 active / timeSensitive / passive / critical", 400, "invalid_notify_rule");
+    }
+    out.level = level;
+  }
+  if (raw.call !== undefined && raw.call !== null) {
+    if (typeof raw.call !== "boolean") {
+      throw makeHttpError("notify_rule.bark.call 必须是布尔值", 400, "invalid_notify_rule");
+    }
+    if (raw.call) out.call = true;
+  }
+  return Object.keys(out).length ? out : null;
+}
 const FORBIDDEN_GATE_PATH_SEGMENTS = new Set(["__proto__", "prototype", "constructor"]);
 const MAX_GATE_PATH_DEPTH = 8;
 const MAX_NOTIFY_TITLE_LEN = 120;
@@ -284,6 +321,7 @@ export function normalizeNotifyRule(raw) {
     const msg = String(err?.message || "notify_rule 配置无效").replace(/\bgate_rule\b/g, "notify_rule");
     throw makeHttpError(msg, err?.statusCode || 400, "invalid_notify_rule");
   }
+  const bark = normalizeBarkOptions(raw.bark);
   return {
     source: pred.source,
     field: pred.field,
@@ -292,6 +330,7 @@ export function normalizeNotifyRule(raw) {
     mode: pred.mode,
     ...(messageField ? { message_field: messageField } : {}),
     ...(title ? { title } : {}),
+    ...(bark ? { bark } : {}),
   };
 }
 
@@ -337,6 +376,7 @@ export function evaluateNotifyRule(rawRule, tasks = []) {
     reason: gateEval.reason,
     ...(message ? { message } : {}),
     ...(rule.title ? { title: rule.title } : {}),
+    ...(rule.bark ? { bark: rule.bark } : {}),
   };
 }
 

@@ -18,6 +18,7 @@ import {
 } from "./thinking.mjs";
 import { buildWorkspaceState, sanitizeWorkspaceEditMeta } from "./workspace-edit.mjs";
 import { listWorkspacesForWorker, normalizeWorkspacesList, resolveT3TrustedFoldersPath } from "./workspace.mjs";
+import { isScriptWorker, normalizeScriptOutputMode, parseScriptBaseCommand, summarizeArgsSchemaForSync } from "./script-worker.mjs";
 
 function readJsonIfExists(filePath, fallback = null) {
   try {
@@ -731,8 +732,22 @@ export function validateWorkerCommand(
   worker,
   { env = process.env, homeDir = os.homedir(), platform = process.platform, fsImpl = fs, whichFn = null } = {}
 ) {
-  const rawParts = splitCommandLine(worker?.command || "");
   const isWin = platform === "win32";
+  if (isScriptWorker(worker)) {
+    try {
+      parseScriptBaseCommand(worker?.command, { homeDir, platform });
+    } catch (err) {
+      return {
+        ok: false,
+        blocking: true,
+        code: err?.code || "invalid_script_command",
+        bin: "",
+        reason: err?.message || "快捷命令语法无效",
+        suggestedBin: "",
+      };
+    }
+  }
+  const rawParts = splitCommandLine(worker?.command || "");
   const pApi = isWin ? path.win32 : path.posix;
 
   let headIdx = 0;
@@ -1795,28 +1810,43 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     trustedFoldersResult = null,
     workspaceEdit = undefined,
   } = opts || {};
-  const spec = findCliSpec(worker.platform || worker.key);
+  const scriptMode = isScriptWorker(worker);
+  const spec = scriptMode ? null : findCliSpec(worker.platform || worker.key);
 
   let card = null;
-  if (isNonEmptyCapabilityCard(capabilityCard)) {
-    card = {
-      detected_model: String(capabilityCard.detected_model || "").trim(),
-      models: Array.isArray(capabilityCard.models) ? capabilityCard.models : [],
-    };
-  } else if (!omitCapabilityCard && spec && spec.key !== "t3" && !spec.modelsCommand?.length) {
-    card = capabilityCardFromFiles(spec, homeDir, env);
+  if (!scriptMode) {
+    if (isNonEmptyCapabilityCard(capabilityCard)) {
+      card = {
+        detected_model: String(capabilityCard.detected_model || "").trim(),
+        models: Array.isArray(capabilityCard.models) ? capabilityCard.models : [],
+      };
+    } else if (!omitCapabilityCard && spec && spec.key !== "t3" && !spec.modelsCommand?.length) {
+      card = capabilityCardFromFiles(spec, homeDir, env);
+    }
   }
 
   const baseMeta = worker.metadata && typeof worker.metadata === "object" ? { ...worker.metadata } : {};
   delete baseMeta.detected_thinking;
-  baseMeta.steer_mode = resolveWorkerSteerMode(worker);
+  if (scriptMode) {
+    baseMeta.worker_kind = "script";
+    baseMeta.steer_mode = "none";
+    const pubSchema = summarizeArgsSchemaForSync(worker.args_schema);
+    if (pubSchema && Object.keys(pubSchema).length > 0) baseMeta.args_schema = pubSchema;
+    else delete baseMeta.args_schema;
+    baseMeta.output_mode = normalizeScriptOutputMode(worker.output_mode);
+  } else {
+    delete baseMeta.worker_kind;
+    delete baseMeta.args_schema;
+    delete baseMeta.output_mode;
+    baseMeta.steer_mode = resolveWorkerSteerMode(worker);
+  }
   if (commandError !== undefined) {
     const cleanErr = sanitizeCommandError(commandError);
     if (cleanErr) baseMeta.command_error = cleanErr;
     else delete baseMeta.command_error;
   }
 
-  const includeCard = isNonEmptyCapabilityCard(card);
+  const includeCard = !scriptMode && isNonEmptyCapabilityCard(card);
   const catalog = includeCard ? card.models : [];
   const safeWorkspaces = Array.isArray(workspaces)
     ? normalizeWorkspacesList(workspaces)
@@ -1841,14 +1871,17 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
   return {
     key: worker.key,
     name: worker.name || worker.key,
-    role: worker.role || "worker",
-    platform: worker.platform || "cli",
+    role: scriptMode ? "worker" : (worker.role || "worker"),
+    platform: scriptMode ? "script" : (worker.platform || "cli"),
     summary: worker.summary || "",
     tools: Array.isArray(worker.tools) ? worker.tools : [],
     workspaces: safeWorkspaces,
     metadata: baseMeta,
     approval_policy: worker.approval_policy || "never",
     enabled: worker.enabled !== false,
+    ...(scriptMode
+      ? { models: [], thinking_levels: [] }
+      : {}),
     ...(includeCard
       ? {
           capability_card_included: true,

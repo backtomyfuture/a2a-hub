@@ -28,6 +28,7 @@ import {
 } from "../../core/capability-card.mjs";
 import { pollDeviceState, resolveDeviceSyncWorkers } from "../../core/device-sync.mjs";
 import { shellQuote } from "../../core/receipt.mjs";
+import { normalizeScriptOutputMode, normalizeWorkerKind, parseScriptBaseCommand, VALID_SCRIPT_OUTPUT_MODES } from "../../core/script-worker.mjs";
 import { MAX_ROOT_PATH_LEN, WORKSPACE_ROOT_MODES } from "../../core/workspace-edit.mjs";
 import { buildDeviceJoinCommands } from "../../templates/index.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
@@ -449,37 +450,61 @@ export async function handleDeviceRoutes(ctx) {
       return sendError(res, 400, `非法模型参数: ${String(body.detected_model).slice(0, 40)}`, "invalid_model");
     }
 
-    const defaultThinking = normalizeThinkingLevel(body.default_thinking ?? "", { strict: true });
-    const platform = String(body.platform || "cli").trim() || "cli";
-    const spec = findCliSpec(platform) || findCliSpec(key);
+    const workerKind = normalizeWorkerKind(body.kind ?? body.worker_kind ?? "");
+    const isScript = workerKind === "script";
+    const isLocalHub = Boolean(hubDeviceId && devId === hubDeviceId);
+    if (isScript && !isLocalHub) {
+      return sendError(
+        res,
+        400,
+        "远端电脑的快捷命令请在对应电脑的 ~/.a2a-hub/workers.json 中配置 kind: \"script\"（支持可选 args_schema 与 output_mode: json|text）",
+        "remote_script_edit_workers_json"
+      );
+    }
+    const rawOutMode = String(body.output_mode || "").trim().toLowerCase();
+    if (rawOutMode && !VALID_SCRIPT_OUTPUT_MODES.has(rawOutMode)) {
+      return sendError(res, 400, "output_mode 仅支持 json / text", "invalid_output_mode");
+    }
+    const outputMode = isScript ? normalizeScriptOutputMode(rawOutMode) : "";
+    if (isScript) {
+      try {
+        parseScriptBaseCommand(command, { homeDir: os.homedir(), platform: process.platform });
+      } catch (err) {
+        return sendError(res, err.statusCode || 400, err.message, err.code || "invalid_script_command");
+      }
+    }
+    const defaultThinking = isScript ? "" : normalizeThinkingLevel(body.default_thinking ?? "", { strict: true });
+    const platform = isScript ? "script" : (String(body.platform || "cli").trim() || "cli");
+    const spec = isScript ? null : (findCliSpec(platform) || findCliSpec(key));
     const thinkingLevels =
-      body.thinking_levels !== undefined
+      !isScript && body.thinking_levels !== undefined
         ? normalizeThinkingLevelsList(body.thinking_levels)
         : [];
-    const isLocalHub = Boolean(hubDeviceId && devId === hubDeviceId);
-    const detectedModel =
-      body.detected_model !== undefined
+    const detectedModel = isScript
+      ? ""
+      : body.detected_model !== undefined
         ? String(body.detected_model || "").trim()
         : (isLocalHub && spec ? detectDefaultModel(spec.key) : "");
 
-    const explicitDefaultModel = String(body.default_model || "").trim();
+    const explicitDefaultModel = isScript ? "" : String(body.default_model || "").trim();
     const workerObj = {
       key,
       name,
-      role: body.role === "leader" ? "leader" : "worker",
+      ...(isScript ? { kind: "script", output_mode: outputMode } : {}),
+      role: isScript ? "worker" : (body.role === "leader" ? "leader" : "worker"),
       platform,
       summary: String(body.summary || "").trim(),
       tools: Array.isArray(body.tools) ? body.tools.map((s) => String(s).trim()).filter(Boolean) : [],
-      models: Array.isArray(body.models) ? body.models.map((s) => String(s).trim()).filter(Boolean) : [],
+      models: isScript ? [] : (Array.isArray(body.models) ? body.models.map((s) => String(s).trim()).filter(Boolean) : []),
       default_model: explicitDefaultModel,
       detected_model: detectedModel,
       default_thinking: defaultThinking,
       thinking_levels: thinkingLevels,
-      model_flag: String(body.model_flag || "").trim(),
+      model_flag: isScript ? "" : String(body.model_flag || "").trim(),
       command,
-      resume_command: String(body.resume_command || "").trim(),
+      resume_command: isScript ? "" : String(body.resume_command || "").trim(),
       cwd: String(body.cwd || "").trim() || "~",
-      timeout_sec: Math.min(Math.max(Number(body.timeout_sec || 600) || 600, 10), 3600),
+      timeout_sec: Math.min(Math.max(Number(body.timeout_sec || (isScript ? 120 : 600)) || (isScript ? 120 : 600), 10), 3600),
       approval_policy: ["never", "always", "risk"].includes(body.approval_policy) ? body.approval_policy : "never",
       enabled: true,
     };
