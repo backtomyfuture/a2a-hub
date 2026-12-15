@@ -393,7 +393,8 @@ function renderCollapsibleDeviceSection(id, title, deviceObj, items, agentMap, c
 }
 
 function renderSchedulesBySource(filtered, agents, devices, agentMap, collapsedSet) {
-  const hubItems = filtered.filter((s) => s.driver === "hub");
+  const hubItems = filtered.filter((s) => s.driver === "hub" && !isEventSchedule(s));
+  const eventItems = filtered.filter((s) => s.driver === "hub" && isEventSchedule(s));
   const edgeItems = filtered.filter((s) => s.driver !== "hub");
   const sections = [];
 
@@ -405,7 +406,7 @@ function renderSchedulesBySource(filtered, agents, devices, agentMap, collapsedS
           <div class="row" style="gap:8px">
             <span class="avatar avatar-sm avatar-glyph">${uiIcon("clock", 13)}</span>
             <strong style="font-size:14px">中台定时编排</strong>
-            <span class="muted" style="font-size:12px">由中台到点主动派发或响应 Webhook 事件推送（支持 1~6 步协作流、条件提醒与可选收尾汇总）</span>
+            <span class="muted" style="font-size:12px">由中台到点主动派发（支持 1~6 步协作流、条件提醒与可选收尾汇总）</span>
           </div>
           <div class="row" style="gap:8px">
             ${hubAbnormal ? `<span class="pill pill-danger">${hubAbnormal} 项异常</span>` : `<span class="pill pill-success">正常</span>`}
@@ -414,6 +415,32 @@ function renderSchedulesBySource(filtered, agents, devices, agentMap, collapsedS
         </header>
         <div class="schedule-group-body">
           ${hubItems.map((sch) => renderScheduleRow(sch, agentMap, { showDriverTag: false })).join("")}
+        </div>
+      </section>
+    `);
+  }
+
+  if (eventItems.length) {
+    const eventAbnormal = eventItems.filter(isAbnormal).length;
+    const eventPending = eventItems.reduce((sum, x) => sum + Math.max(0, Number(x.pending_hooks_count || 0)), 0);
+    // 仅在多条事件任务时于头部汇总挂起数，避免单条时与行内徽章重复
+    const showHeaderPending = eventItems.length > 1 && eventPending > 0;
+    sections.push(`
+      <section class="card schedule-group sch-event-section" style="padding:0;overflow:hidden">
+        <header class="schedule-group-head sch-event-head row-between">
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <span class="avatar avatar-sm avatar-glyph">${uiIcon("zap", 13)}</span>
+            <strong style="font-size:13px">事件触发</strong>
+            <span class="muted" style="font-size:12px">由外部 Webhook 推送按需触发（防抖 / 去重 / 条件提醒）</span>
+          </div>
+          <div class="row" style="gap:8px">
+            ${showHeaderPending ? `<span class="sch-pending-badge">挂起 ${eventPending} 条</span>` : ""}
+            ${eventAbnormal ? `<span class="pill pill-danger">${eventAbnormal} 项异常</span>` : `<span class="pill pill-success">正常</span>`}
+            <span class="muted" style="font-size:12px">${eventItems.length} 项</span>
+          </div>
+        </header>
+        <div class="schedule-group-body">
+          ${eventItems.map((sch) => renderScheduleRow(sch, agentMap, { showDriverTag: false })).join("")}
         </div>
       </section>
     `);

@@ -4357,10 +4357,35 @@ test("Web Console Event Hooks UI: formatHumanSchedule, 列表筛选与徽章, �
     assert.ok(listEl.innerHTML.includes("条件提醒"));
     assert.ok(listEl.innerHTML.includes("防抖窗口内已取消") && listEl.innerHTML.includes("重叠等待超时丢弃"));
     assert.equal(listEl.innerHTML.includes("每 1 小时"), false, "事件触发任务绝不能显示为「每 1 小时」");
+    const hubSectionStart = listEl.innerHTML.indexOf("sch-hub-section");
+    const eventSectionStart = listEl.innerHTML.indexOf("sch-event-section");
+    assert.ok(hubSectionStart >= 0 && eventSectionStart > hubSectionStart, "按触发源视图应将事件触发拆到中台定时之后的独立小面板");
+    const hubSectionHtml = listEl.innerHTML.slice(hubSectionStart, eventSectionStart);
+    const eventSectionHtml = listEl.innerHTML.slice(eventSectionStart);
+    assert.ok(hubSectionHtml.includes("daily-summary") && !hubSectionHtml.includes("checkin-evening"), "中台定时面板不应混入事件触发任务");
+    assert.equal(hubSectionHtml.includes("Webhook 事件推送"), false, "中台定时副文案不应再把事件触发混入其中");
+    assert.ok(eventSectionHtml.includes("checkin-evening") && !eventSectionHtml.includes("daily-summary"), "事件触发小面板应仅包含事件触发任务");
+    const singleEventHead = eventSectionHtml.match(/<header[^>]*sch-event-head[^>]*>[\s\S]*?<\/header>/)?.[0] || "";
+    assert.ok(singleEventHead, "事件触发小面板应渲染独立 header");
+    assert.equal(singleEventHead.includes("挂起"), false, "仅 1 条事件任务时头部不应重复展示挂起徽章");
 
-    setState({ scheduleFilter: "event" });
+    const eventSch2 = { ...eventSch, id: "checkin-morning", name: "上班打卡检查", pending_hooks_count: 3 };
+    setState({ state: { hub_url: "https://hub.example.test", hub_timezone: "Asia/Shanghai", agents, devices, schedules: [eventSch, eventSch2, cronSch], playbooks: [] } });
+    const multiEventListEl = mockContainer();
+    renderSchedulesView(multiEventListEl, async () => {});
+    const multiEventSection = multiEventListEl.innerHTML.slice(multiEventListEl.innerHTML.indexOf("sch-event-section"));
+    const multiEventHead = multiEventSection.match(/<header[^>]*sch-event-head[^>]*>[\s\S]*?<\/header>/)?.[0] || "";
+    assert.ok(multiEventHead.includes("挂起 5 条"), "多条事件任务时 header 内应汇总挂起总数 (2 + 3 = 5)");
+    assert.ok(multiEventHead.includes("2 项"), "header 应展示事件任务总数");
+
+    setState({
+      scheduleFilter: "event",
+      state: { hub_url: "https://hub.example.test", hub_timezone: "Asia/Shanghai", agents, devices, schedules: [eventSch, cronSch], playbooks: [] },
+    });
     const filteredListEl = mockContainer();
     renderSchedulesView(filteredListEl, async () => {});
+    assert.ok(filteredListEl.innerHTML.includes("sch-event-section"));
+    assert.equal(filteredListEl.innerHTML.includes("sch-hub-section"), false, "仅筛选事件触发时不应渲染中台定时面板");
     assert.ok(filteredListEl.innerHTML.includes("checkin-evening"));
     assert.equal(filteredListEl.innerHTML.includes("daily-summary"), false, "event 筛选应过滤掉普通 Cron 定时");
 
