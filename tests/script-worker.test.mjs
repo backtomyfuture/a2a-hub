@@ -103,7 +103,7 @@ test("script-worker: slim args_schema, Hub/local parity, EXEC_CONTROL_KEYS & ReD
     (err) => err.code === "unknown_script_input"
   );
   assert.throws(
-    () => resolveScriptCommandSpec({ key: "s", kind: "script", command: "echo ok | cat" }, {}),
+    () => resolveScriptCommandSpec({ key: "s", kind: "script", command: "echo ok | cat" }, {}, { platform: "darwin" }),
     (err) => err.code === "script_shell_meta_forbidden"
   );
   assert.deepEqual(
@@ -237,7 +237,7 @@ process.stdout.write(JSON.stringify({ checked: true, shift, checkin_time: "08:15
   try {
     await daemon.refreshCapabilities({ reason: "manual", forceSync: true });
     assert.equal(probeCalled, 0);
-    assert.equal(validateWorkerCommand({ kind: "script", command: "uv run x.py | cat" }).blocking, true);
+    assert.equal(validateWorkerCommand({ kind: "script", command: "uv run x.py | cat" }, { platform: "darwin" }).code, "script_shell_meta_forbidden");
 
     // P2-3 回归：approval_policy="risk" 不再对白名单 inputs 值误触审批
     await daemon.executeTask({
