@@ -1,0 +1,56 @@
+name: issue-ai-todo-hook
+
+on:
+  issues:
+    types: [opened, reopened, labeled]
+
+permissions: {}
+
+jobs:
+  fire-hub-hook:
+    if: >-
+      (github.event.action == 'labeled' && github.event.label.name == 'ai-todo') ||
+      (github.event.action != 'labeled' && contains(github.event.issue.labels.*.name, 'ai-todo'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Fire a2a-hub hook for ai-todo issues
+        env:
+          AH_HOOK_URL: ${{ secrets.AH_HOOK_URL }}
+          AH_HOOK_TOKEN: ${{ secrets.AH_HOOK_TOKEN }}
+        run: |
+          set -euo pipefail
+          hook_url="$(printf '%s' "${AH_HOOK_URL:-}" | tr -d '[:space:]')"
+          hook_token="$(printf '%s' "${AH_HOOK_TOKEN:-}" | tr -d '\r\n')"
+          if [ -z "$hook_url" ] || [ -z "$hook_token" ]; then
+            echo "AH_HOOK_URL or AH_HOOK_TOKEN not set, skip"
+            exit 0
+          fi
+
+          payload_file="$(mktemp)"
+          trap 'rm -f "$payload_file"' EXIT
+
+          jq -c '{
+            action: "fire",
+            key: ("issue-" + (.issue.number | tostring)),
+            payload: {
+              repo: (.repository.full_name // ""),
+              number: .issue.number,
+              title: ((.issue.title // "")[0:300]),
+              author: (.issue.user.login // ""),
+              html_url: (.issue.html_url // ""),
+              body: ((.issue.body // "")[0:3000]),
+              body_truncated: (((.issue.body // "") | length) > 3000),
+              labels: [(.issue.labels // [])[].name],
+              state: (.issue.state // ""),
+              gh_action: (.action // "")
+            }
+          }' "$GITHUB_EVENT_PATH" > "$payload_file"
+
+          curl -sS --fail-with-body --max-time 20 --retry 2 --retry-delay 2 --retry-all-errors \
+            -X POST \
+            -H "Authorization: Bearer $hook_token" \
+            -H "Content-Type: application/json" \
+            --data-binary "@$payload_file" \
+            "$hook_url"
+          printf '\n'
