@@ -138,6 +138,7 @@ Single SQLite WAL database (14 tables + FTS5), `BEGIN IMMEDIATE` state transitio
 | Document | Description |
 | --- | --- |
 | [`docs/architecture.md`](docs/architecture.md) | System layering, 14 SQLite tables, 40s long-poll, multi-leader isolation |
+| [`docs/boundaries.md`](docs/boundaries.md) | Architectural boundaries, complexity rules, 6 admission questions & Phase 1 audits |
 | [`docs/mcp.md`](docs/mcp.md) | 19 MCP tools, OAuth 2.1 + PKCE boundaries, `hub://files/<id>` attachments |
 | [`docs/cli.md`](docs/cli.md) | Complete `ah` CLI quick reference, Tailscale/Cloudflare expose, 2×2 Skills |
 | [`docs/ecosystem.md`](docs/ecosystem.md) | All 27+ local CLIs and 14 cloud/desktop single-track presets |

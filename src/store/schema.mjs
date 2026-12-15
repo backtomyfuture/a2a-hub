@@ -358,7 +358,7 @@ export function applyTaskMigrations(db) {
     db.exec("ALTER TABLE tasks ADD COLUMN workspace TEXT NOT NULL DEFAULT ''");
   }
   db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, step_index, created_at ASC)");
-  db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_schedule_only ON tasks(schedule_id, created_at DESC)");
+  // 定时任务查询统一由 SCHEMA_SQL 中的部分索引 idx_tasks_schedule_recent (WHERE schedule_id IS NOT NULL) 覆盖，避免全表冗余索引写放大
 }
 
 export function applyWorkflowRunMigrations(db) {
