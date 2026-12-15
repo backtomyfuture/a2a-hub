@@ -5,6 +5,7 @@
 // 3. HubHealthMonitor：定期检测孤儿 submitted 积压（按目标节点聚合、避让离线设备与长周期轮询节点）、设备离线、Leader 失联，每轮异常只告警一次，恢复后自动重置。
 
 import { sanitizeAlertDetail } from "./notifier.mjs";
+import { isScriptWorker } from "./script-worker.mjs";
 
 const DEFAULT_ORPHAN_MIN = 30;
 const DEFAULT_OFFLINE_GRACE_MIN = 15;
@@ -62,6 +63,36 @@ export function buildDispatchWarnings({ tasks = [], store, broker, now = Date.no
     for (const c of constraints) {
       if (!c || c.severity === "blocking" || !c.message) continue;
       warnings.push(`${agentId} 限制提醒：${c.message}`);
+    }
+    // 快捷命令只读取 params.inputs，不解析自然语言 input_text；调用方错传时给非阻断提示以免静默漏参
+    if (isScriptWorker(ag)) {
+      const schema =
+        ag.metadata?.args_schema && typeof ag.metadata.args_schema === "object"
+          ? ag.metadata.args_schema
+          : ag.args_schema && typeof ag.args_schema === "object"
+            ? ag.args_schema
+            : null;
+      const schemaKeys = schema ? Object.keys(schema) : [];
+      const hasInputText = Boolean(String(t?.input_text || "").trim());
+      const rawInputs = t?.params?.inputs;
+      const hasInputs = Boolean(
+        rawInputs && typeof rawInputs === "object" && !Array.isArray(rawInputs) && Object.keys(rawInputs).length > 0
+      );
+      if (schemaKeys.length > 0 && hasInputText && !hasInputs) {
+        warnings.push(
+          `[script_input_text_ignored] ${agentId} 是快捷命令，只读取 inputs 结构化参数而不会解析自然语言 input_text；允许的参数：${schemaKeys.join(", ")}`
+        );
+      }
+    } else {
+      const rawInputs = t?.params?.inputs;
+      const hasInputs = Boolean(
+        rawInputs && typeof rawInputs === "object" && !Array.isArray(rawInputs) && Object.keys(rawInputs).length > 0
+      );
+      if (hasInputs) {
+        warnings.push(
+          `[non_script_inputs_ignored] ${agentId} 是普通 AI Agent，不会按快捷命令解析 inputs 参数，请将具体要求写入 input_text`
+        );
+      }
     }
   }
   return warnings;

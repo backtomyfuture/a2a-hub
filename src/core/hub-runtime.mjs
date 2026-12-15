@@ -253,7 +253,7 @@ export function createInProcessDeviceClient({
       return { ok: true, task };
     },
 
-    async requestAuth(taskId, { reason, commandPreview = "", riskLevel = "high", data = {}, claimToken, claim_token } = {}) {
+    async requestAuth(taskId, { reason, commandPreview = "", actionSummary = "", riskLevel = "high", data = {}, claimToken, claim_token } = {}) {
       const existing = assertTaskOperable(taskId);
       const task = wrapServiceCall(() =>
         taskService.requestAuth(taskId, {
@@ -261,6 +261,7 @@ export function createInProcessDeviceClient({
           claimToken: claimToken ?? claim_token ?? null,
           reason: reason || "",
           commandPreview,
+          actionSummary,
           riskLevel,
           data,
           actor: deviceActor,

@@ -114,6 +114,7 @@ const SCHEDULE_TEMPLATE_KEYS = [
   "timeout_sec",
   "max_retries",
   "params",
+  "inputs",
 ];
 
 function assertSchedulesReady(ctx) {
@@ -633,6 +634,21 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         throw makeToolError("使用 summarize_by 自动汇总至少需要 2 位执行 Agent", "summarize_requires_multiple_targets", 400);
       }
 
+      if (args.params !== undefined && (args.params === null || typeof args.params !== "object" || Array.isArray(args.params))) {
+        throw makeToolError("params 必须是 JSON 对象", "invalid_params", 400);
+      }
+      const dispatchParams = args.params && typeof args.params === "object" ? { ...args.params } : {};
+      if (dispatchParams.inputs !== undefined && (dispatchParams.inputs === null || typeof dispatchParams.inputs !== "object" || Array.isArray(dispatchParams.inputs))) {
+        throw makeToolError("params.inputs 必须是 JSON 对象", "invalid_script_input", 400);
+      }
+      if (args.inputs !== undefined) {
+        if (args.inputs === null || typeof args.inputs !== "object" || Array.isArray(args.inputs)) {
+          throw makeToolError("inputs 必须是 JSON 对象", "invalid_script_input", 400);
+        }
+        const baseInputs = dispatchParams.inputs && typeof dispatchParams.inputs === "object" ? dispatchParams.inputs : {};
+        dispatchParams.inputs = { ...baseInputs, ...args.inputs };
+      }
+
       if (ctx.workflowService && summarizeBy && uniqTo.length >= 2) {
         dispatched = ctx.workflowService.startParallelSummarize({
           fromNode,
@@ -643,7 +659,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           summarizeThinkingLevel: args.summarize_thinking_level ?? "",
           title: args.title || "",
           inputText: args.input_text ?? args.prompt ?? "",
-          params: args.params || {},
+          params: dispatchParams,
           attachments: Array.isArray(args.attachments) ? args.attachments : [],
           actor: ctx.rawActor,
           contextId: args.context_id || "",
@@ -675,8 +691,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           workspace: args.workspace ?? "",
           isolation: args.isolation ?? "",
           baseRef: args.base_ref ?? "",
-          receiptSchema: args.receipt_schema ?? args.params?.receipt_schema ?? null,
-          params: args.params || {},
+          receiptSchema: args.receipt_schema ?? dispatchParams.receipt_schema ?? null,
+          params: dispatchParams,
           attachments: Array.isArray(args.attachments) ? args.attachments : [],
           actor: ctx.rawActor,
           ...(args.timeout_sec !== undefined ? { timeoutSec: args.timeout_sec } : {}),
@@ -1489,7 +1505,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       args.coordinator !== undefined ||
       args.trigger !== undefined ||
       args.notify_rule !== undefined ||
-      args.summarize_receipt_schema !== undefined;
+      args.summarize_receipt_schema !== undefined ||
+      args.inputs !== undefined;
 
     let isHubFlow = false;
     let targetAgentId = rawAgentId;
@@ -1612,7 +1629,29 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       }
       for (const k of SCHEDULE_TEMPLATE_KEYS) {
         if (args[k] === undefined) continue;
-        if (k === "input_text" || k === "summarize_by" || k === "summarize_prompt" || k === "summarize_model" || k === "model" || k === "workspace") {
+        if (k === "inputs") {
+          if (args.steps !== undefined) {
+            throw makeToolError(
+              "传入 steps 时请将快捷命令参数写在对应步骤的 steps[].inputs 中，不要同时传顶层 inputs",
+              "ambiguous_inputs_target",
+              400
+            );
+          }
+          if (args.to === undefined && Array.isArray(baseTpl.steps) && baseTpl.steps.length > 1) {
+            throw makeToolError(
+              "多步定时任务不支持仅传顶层 inputs，请通过 steps[].inputs 显式指定目标步骤参数",
+              "ambiguous_inputs_target",
+              400
+            );
+          }
+          if (args.to === undefined && Array.isArray(baseTpl.steps) && baseTpl.steps.length === 1) {
+            // 增量只改 inputs 时同步落入已规范化的单步 steps[0]，避免被旧步骤遮蔽
+            baseTpl.steps = [{ ...baseTpl.steps[0], inputs: args[k] }];
+            delete baseTpl.inputs;
+          } else {
+            baseTpl.inputs = args[k];
+          }
+        } else if (k === "input_text" || k === "summarize_by" || k === "summarize_prompt" || k === "summarize_model" || k === "model" || k === "workspace") {
           baseTpl[k] = String(args[k] ?? "").trim();
         } else {
           baseTpl[k] = args[k];

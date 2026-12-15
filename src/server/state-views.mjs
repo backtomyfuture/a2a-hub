@@ -6,6 +6,7 @@ import { suggestAgentsForPlaybook } from "../core/playbooks.mjs";
 import { readonlyFieldsFor } from "../core/device-sync-fields.mjs";
 import { getAgentQueueDepthMap } from "../core/hub-health.mjs";
 import { hydrateTaskMessages } from "../core/task-present.mjs";
+import { isScriptWorker, normalizeScriptApprovalPolicy } from "../core/script-worker.mjs";
 import { serializeOAuthGrantSummary } from "../store/db.mjs";
 import { parseJson, serializeMessage } from "../store/serialize.mjs";
 
@@ -139,6 +140,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       : null;
     return {
       ...a,
+      ...(isScriptWorker(a) ? { approval_policy: normalizeScriptApprovalPolicy(a.approval_policy) } : {}),
       ...modelMeta,
       active_task_id: activeTaskByAgent.get(a.id) ?? null,
       queue_depth: Number(queueMap.get(a.id) || 0),
@@ -456,6 +458,48 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
           }
         : null;
     const scriptMetaFields = buildScriptMetaFields(a);
+    const isScript = isScriptWorker(a);
+    if (isScript) {
+      const cmdErr = actor.kind === "owner" ? rawCommandError : publicCommandError;
+      const scriptWorkspaces = Array.isArray(a.workspaces) ? a.workspaces.filter(Boolean) : [];
+      const scriptEntry = {
+        id: a.id,
+        kind: a.kind,
+        ...scriptMetaFields,
+        device_id: a.device_id,
+        device_name: dev?.name || "",
+        worker_key: a.worker_key,
+        name: a.name,
+        role: a.role,
+        platform: a.platform,
+        summary: a.summary,
+        approval_policy: normalizeScriptApprovalPolicy(a.approval_policy),
+        tools: a.tools,
+        ...(scriptWorkspaces.length ? { workspaces: scriptWorkspaces } : {}),
+        constraints: Array.isArray(a.constraints) ? a.constraints : [],
+        readonly_fields: readonlyFieldsFor(a, hubDeviceId),
+        device_load,
+        telemetry: agentTelemetry,
+        transport: a.transport,
+        enabled: a.enabled,
+        online,
+        ...(cmdErr ? { command_error: cmdErr } : {}),
+        queue_depth,
+        active_task_id: activeTaskId,
+        last_seen_at: a.last_seen_at,
+        created_at: a.created_at,
+      };
+      if (actor.kind === "owner") {
+        return {
+          ...scriptEntry,
+          note: a.note || "",
+          poll_interval_min: a.poll_interval_min,
+          metadata: a.metadata || {},
+          updated_at: a.updated_at,
+        };
+      }
+      return scriptEntry;
+    }
     const base = {
       id: a.id,
       kind: a.kind,

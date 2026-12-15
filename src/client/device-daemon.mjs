@@ -31,7 +31,14 @@ import {
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { extractLastAuthRequest, isTaskApproved } from "../core/server-secret.mjs";
 import { buildProcEnv, resolveNodeCmdShim, runDetachedArgv, runDetachedCommand, splitCommandLine } from "../core/proc.mjs";
-import { isScriptWorker, normalizeScriptOutputMode, parseScriptOutput, resolveScriptCommandSpec } from "../core/script-worker.mjs";
+import {
+  formatScriptInputsPreview,
+  isScriptWorker,
+  normalizeScriptOutputMode,
+  parseScriptOutput,
+  resolveScriptCommandSpec,
+  scriptRequiresApproval,
+} from "../core/script-worker.mjs";
 import {
   capabilityCardFromProbe,
   isNonEmptyCapabilityCard,
@@ -1376,16 +1383,43 @@ export class DeviceDaemon {
       return;
     }
 
-    // 校验高危审批或预检放行
+    // 校验高危审批或预检放行（快捷命令不再支持 risk 正则扫描，存量 risk 统一按 always 安全收紧）
+    const isScript = isScriptWorker(worker);
+    const policyAlways = isScript ? scriptRequiresApproval(worker) : worker.approval_policy === "always";
     const authReq = extractLastAuthRequest(task);
-    const needApproval = worker.approval_policy === "always" || Boolean(authReq);
+    const needApproval = policyAlways || Boolean(authReq);
     let lastApprovedDecisionIdx = -1;
 
     if (needApproval) {
       if (!authReq) {
+        const scriptInputs =
+          isScript && task.params?.inputs && typeof task.params.inputs === "object" && !Array.isArray(task.params.inputs)
+            ? task.params.inputs
+            : {};
+        const inputsPreview = isScript ? formatScriptInputsPreview(scriptInputs, { maxLen: 280 }) : "";
+        const reason = isScript
+          ? `快捷命令「${worker.name || worker.key}」要求机主确认后执行${inputsPreview ? `（参数：${inputsPreview}）` : "（无额外参数）"}`
+          : `本地 Worker「${worker.name || worker.key}」要求机主确认后执行`;
+        const commandPreview = isScript
+          ? (inputsPreview ? `参数: ${inputsPreview}` : `快捷命令: ${worker.name || worker.key}（无额外参数）`)
+          : "";
+        const actionSummary = isScript
+          ? (inputsPreview ? `快捷命令「${worker.name || worker.key}」参数：${inputsPreview}` : `快捷命令「${worker.name || worker.key}」（无额外参数）`)
+          : "";
         await this.client.requestAuth(task.id, {
-          reason: `本地 Worker「${worker.name || worker.key}」要求机主确认后执行`,
+          reason,
+          ...(commandPreview ? { commandPreview: commandPreview.slice(0, 300) } : {}),
+          ...(actionSummary ? { actionSummary: actionSummary.slice(0, 300) } : {}),
           riskLevel: "preflight",
+          ...(isScript
+            ? {
+                data: {
+                  worker_kind: "script",
+                  inputs: scriptInputs,
+                  ...(actionSummary ? { action_summary: actionSummary.slice(0, 300) } : {}),
+                },
+              }
+            : {}),
           ...claimTokenOpt,
         });
         return;
@@ -1398,9 +1432,8 @@ export class DeviceDaemon {
       lastApprovedDecisionIdx = verdict.approvedIndex;
     }
 
-    // 快捷命令仅接受本地 args_schema 白名单参数且禁用 shell，跳过针对自然语言 Prompt 的高危正则扫描以免误触审批；
-    // approval_policy === "always" 仍照常走机主审批放行。
-    if (!isScriptWorker(worker) && worker.approval_policy === "risk") {
+    // 快捷命令仅支持 never / always 二元硬开关，绝不运行针对自然语言 Prompt 的高危正则扫描。
+    if (!isScript && worker.approval_policy === "risk") {
       // 独立检查未覆盖在已批准签名之后的新增文本：
       // 1) 首次未审批时扫描原始指令与全部追问补答；
       // 2) 曾经审批过但后续（如机主或发起方补答）又追加了新的高危指令时，也必须重新发起审批。
@@ -1420,7 +1453,7 @@ export class DeviceDaemon {
       }
     }
 
-    if (isScriptWorker(worker)) {
+    if (isScript) {
       await this._executeScriptTask(task, worker, { claimToken, claimTokenOpt });
       return;
     }

@@ -28,7 +28,13 @@ import {
 } from "../../core/capability-card.mjs";
 import { pollDeviceState, resolveDeviceSyncWorkers } from "../../core/device-sync.mjs";
 import { shellQuote } from "../../core/receipt.mjs";
-import { normalizeScriptOutputMode, normalizeWorkerKind, parseScriptBaseCommand, VALID_SCRIPT_OUTPUT_MODES } from "../../core/script-worker.mjs";
+import {
+  normalizeScriptApprovalPolicy,
+  normalizeScriptOutputMode,
+  normalizeWorkerKind,
+  parseScriptBaseCommand,
+  VALID_SCRIPT_OUTPUT_MODES,
+} from "../../core/script-worker.mjs";
 import { MAX_ROOT_PATH_LEN, WORKSPACE_ROOT_MODES } from "../../core/workspace-edit.mjs";
 import { buildDeviceJoinCommands } from "../../templates/index.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
@@ -473,6 +479,16 @@ export async function handleDeviceRoutes(ctx) {
         return sendError(res, err.statusCode || 400, err.message, err.code || "invalid_script_command");
       }
     }
+    let approvalPolicy = "never";
+    if (isScript) {
+      try {
+        approvalPolicy = normalizeScriptApprovalPolicy(body.approval_policy, { strict: true, allowEmpty: true });
+      } catch (err) {
+        return sendError(res, err.statusCode || 400, err.message, err.code || "invalid_approval_policy");
+      }
+    } else {
+      approvalPolicy = ["never", "always", "risk"].includes(body.approval_policy) ? body.approval_policy : "never";
+    }
     const defaultThinking = isScript ? "" : normalizeThinkingLevel(body.default_thinking ?? "", { strict: true });
     const platform = isScript ? "script" : (String(body.platform || "cli").trim() || "cli");
     const spec = isScript ? null : (findCliSpec(platform) || findCliSpec(key));
@@ -505,7 +521,7 @@ export async function handleDeviceRoutes(ctx) {
       resume_command: isScript ? "" : String(body.resume_command || "").trim(),
       cwd: String(body.cwd || "").trim() || "~",
       timeout_sec: Math.min(Math.max(Number(body.timeout_sec || (isScript ? 120 : 600)) || (isScript ? 120 : 600), 10), 3600),
-      approval_policy: ["never", "always", "risk"].includes(body.approval_policy) ? body.approval_policy : "never",
+      approval_policy: approvalPolicy,
       enabled: true,
     };
 

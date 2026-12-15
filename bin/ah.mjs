@@ -142,9 +142,9 @@ const HELP_COMMANDS = {
   agents: `  ah agents [list [--json] [--enabled] [--online] [--category <coding|research|review|browser|quick|general>] | pause <id> | resume <id>]
       说明：--category 仅切换文本输出中优先展示的类别遥测统计，不过滤 Agent 列表`,
   workers: `  ah workers <list | scan [--probe-models] | add | remove> [...]
-      管理本机 workers.json 可执行 Worker 列表（查看、增量扫描新 CLI、新增、移除）`,
+      管理本机 workers.json 可执行 Worker 列表（支持 --kind script [--output-mode json|text] [--args-schema <json|@file>] [--approval never|always] [--test [--test-inputs <json|@file>]]）`,
   task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
-      创建/接力任务支持 [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
+      创建/接力任务支持 [--inputs <json|@file>] [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
   workflow: `  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
       查看协作模板、发起横纵多步协作、确认卡点或打回修改（别名 ah flow）`,
   schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
@@ -500,9 +500,10 @@ async function main() {
   }
 
   if (cmd === "agents") {
-    const [{ readLiveHubUrl, resolveClientToken }, { GatewayClient }] = await Promise.all([
+    const [{ readLiveHubUrl, resolveClientToken }, { GatewayClient }, { formatAgentCliLines }] = await Promise.all([
       import("../src/core/config.mjs"),
       import("../src/client/gateway-client.mjs"),
+      import("../src/cli/workers.mjs"),
     ]);
     const sub = flags._[1] || "list";
     const client = new GatewayClient(flags.hub || readLiveHubUrl(configDir), {
@@ -529,51 +530,8 @@ async function main() {
         return 0;
       }
       for (const a of agents) {
-        const status = !a.enabled ? "PAUSED" : a.command_error ? "ERROR" : a.online ? "ONLINE" : "OFFLINE";
-        const errSuffix = a.command_error ? `  [异常: ${a.command_error}]` : "";
-        console.log(`${String(a.id || "").padEnd(28)} ${status.padEnd(8)} ${String(a.role || "").padEnd(7)} ${a.name} — ${a.summary || ""}${errSuffix}`);
-
-        const details = [];
-        const modelStr = a.default_model || (a.detected_model ? `${a.detected_model}(终端默认)` : "终端默认");
-        details.push(`模型: ${modelStr}`);
-        const thinkLevels = Array.isArray(a.thinking_levels) ? a.thinking_levels.filter(Boolean) : [];
-        if (thinkLevels.length || a.default_thinking) {
-          const thinkDesc = [a.default_thinking ? `默认=${a.default_thinking}` : "", thinkLevels.join("/")]
-            .filter(Boolean)
-            .join(" ");
-          details.push(`思考: ${thinkDesc}`);
-        }
-        const ws = Array.isArray(a.workspaces) ? a.workspaces.filter(Boolean) : [];
-        if (ws.length) {
-          const shownWs = ws.slice(0, 6).join(", ");
-          const moreWs = ws.length > 6 ? ` 等共${ws.length}个` : ` (共${ws.length}个)`;
-          details.push(`工作区: ${shownWs}${moreWs}`);
-        }
-        const qDepth = Number(a.queue_depth || 0);
-        const dl = a.device_load;
-        if (dl && typeof dl === "object") {
-          details.push(`队列: ${qDepth} (设备并发 ${Number(dl.active || 0)}/${Number(dl.max_concurrent || 0)})`);
-        } else if (qDepth > 0) {
-          details.push(`队列: ${qDepth}`);
-        }
-        const catTel = category ? a.telemetry?.by_category?.[category] : null;
-        const useCatTel = Boolean(catTel && catTel.sample_count > 0);
-        const activeTel = useCatTel ? catTel : a.telemetry;
-        if (activeTel && activeTel.sample_count > 0) {
-          const scopeTag = useCatTel ? `实测[${category}]` : "实测";
-          const ratePct = Math.round(Number(activeTel.success_rate ?? 1) * 100);
-          const p50Str = activeTel.exec_p50_ms != null ? formatTelemetryDuration(activeTel.exec_p50_ms) : "-";
-          const degStr = activeTel.health_status === "degraded" ? " ⚠️ degraded" : "";
-          details.push(`${scopeTag}: 成功率${ratePct}%/p50=${p50Str} (n=${activeTel.sample_count})${degStr}`);
-        }
-        const blocking = Array.isArray(a.constraints)
-          ? a.constraints.filter((c) => c && c.severity === "blocking").map((c) => c.message || c.code).filter(Boolean)
-          : [];
-        if (blocking.length) {
-          details.push(`⚠️ 阻断约束: ${blocking.join("；")}`);
-        }
-        if (details.length) {
-          console.log(`  ${details.join(" | ")}`);
+        for (const line of formatAgentCliLines(a, { category, formatDuration: formatTelemetryDuration })) {
+          console.log(line);
         }
       }
       return 0;
@@ -590,22 +548,24 @@ async function main() {
   }
 
   if (cmd === "workers") {
-    const [cfgMod, thinkMod] = await Promise.all([
+    const [cfgMod, workerCliMod] = await Promise.all([
       import("../src/core/config.mjs"),
-      import("../src/core/thinking.mjs"),
+      import("../src/cli/workers.mjs"),
     ]);
     const {
-      detectDefaultModel,
-      detectDefaultThinking,
       discoverLocalWorkers,
       findCliSpec,
       loadWorkersJson,
       mergeDiscoveredWorkers,
       probeCliModelCatalog,
-      sanitizeSlug,
       saveWorkersJson,
     } = cfgMod;
-    const { isValidModelInput, normalizeThinkingLevel } = thinkMod;
+    const {
+      findReferencedScriptsUnderConfigDir,
+      formatWorkerListLine,
+      prepareAddWorkerEntry,
+      runScriptWorkerDryTest,
+    } = workerCliMod;
     const sub = flags._[1] || "list";
     const workers = loadWorkersJson(configDir);
     if (sub === "list") {
@@ -614,7 +574,7 @@ async function main() {
         return 0;
       }
       for (const w of workers) {
-        console.log(`${String(w.key || "").padEnd(18)} ${(w.name || "").padEnd(18)} ${w.command || ""}`);
+        console.log(formatWorkerListLine(w));
       }
       return 0;
     }
@@ -679,60 +639,32 @@ async function main() {
       return 0;
     }
     if (sub === "add") {
-      const name = String(flags.name || flags.key || "").trim();
-      const command = String(flags.command || "").trim();
-      const key = sanitizeSlug(flags.key || name, "");
-      if (!key || !name || !command) {
-        throw new Error("用法: ah workers add --key <id> --name <名称> --command <执行命令> [--cwd <dir>] [--summary <定位>]");
+      const prepared = prepareAddWorkerEntry(flags, { cwd: process.cwd() });
+      const { entry, kind, runTest, testInputs, explicitCwd, requestedModel, requestedThinking } = prepared;
+      if (kind === "script" && runTest) {
+        const testRes = await runScriptWorkerDryTest(entry, testInputs, { explicitCwd });
+        console.log(`✓ 试跑校验通过 (${entry.output_mode}): ${testRes.parsed.summary || "(OK)"}`);
       }
-      if (flags.thinking === true) {
-        throw new Error("--thinking 需要指定思考等级 (off/low/medium/high/max)");
+      const idx = workers.findIndex((w) => w && w.key === entry.key);
+      if (idx >= 0) {
+        // 切换/更新为快捷命令时彻底替换旧 AI 字段；反向从快捷命令切回普通 AI Worker 时同样剥离旧脚本字段
+        if (kind === "script") {
+          workers[idx] = entry;
+        } else {
+          const {
+            kind: _oldKind,
+            output_mode: _oldOutputMode,
+            args_schema: _oldArgsSchema,
+            ...restPrev
+          } = workers[idx] || {};
+          workers[idx] = { ...restPrev, ...entry };
+        }
+      } else {
+        workers.push(entry);
       }
-      const requestedThinking = flags.thinking !== undefined
-        ? normalizeThinkingLevel(flags.thinking, { strict: true })
-        : "";
-      const requestedModel = flags.model !== undefined && flags.model !== true ? String(flags.model).trim() : "";
-      if (!isValidModelInput(requestedModel)) {
-        throw new Error(`非法模型参数: ${requestedModel.slice(0, 40)}`);
-      }
-      const platform = String(flags.platform || "cli");
-      const spec = findCliSpec(platform) || findCliSpec(key);
-      const detectedModel = spec ? detectDefaultModel(spec.key) : "";
-      const detectedThinking = spec ? detectDefaultThinking(spec.key) : "";
-      const cleanModels = [
-        ...new Set(
-          [detectedModel, ...(spec?.defaultModels || [])]
-            .map((m) => String(m || "").trim())
-            .filter(Boolean)
-        ),
-      ];
-      // SSOT 边界：workers.json 不再持久化 default_model / default_thinking，统一由中台 agents 表维护
-      const next = {
-        key,
-        name,
-        role: flags.role === "leader" ? "leader" : "worker",
-        platform,
-        summary: String(flags.summary || ""),
-        tools: [],
-        models: cleanModels,
-        default_model: "",
-        detected_model: detectedModel,
-        default_thinking: "",
-        detected_thinking: detectedThinking,
-        thinking_levels: Array.isArray(spec?.thinking?.levels) ? [...spec.thinking.levels] : [],
-        model_flag: String(flags["model-flag"] || ""),
-        command,
-        resume_command: String(flags.resume || ""),
-        cwd: String(flags.cwd || process.cwd()),
-        timeout_sec: Number(flags.timeout || 600) || 600,
-        approval_policy: ["never", "always", "risk"].includes(flags.approval) ? flags.approval : "never",
-        enabled: true,
-      };
-      const idx = workers.findIndex((w) => w && w.key === key);
-      if (idx >= 0) workers[idx] = { ...workers[idx], ...next };
-      else workers.push(next);
       saveWorkersJson(configDir, workers);
-      console.log(`✓ 已写入本机 Worker: ${key}（守护进程将在下次轮询自动同步）`);
+      const label = kind === "script" ? "快捷命令 (script)" : "本机 Worker";
+      console.log(`✓ 已写入${label}: ${entry.key}（守护进程将在下次轮询自动同步）`);
       if (requestedModel || requestedThinking) {
         console.warn(
           "提示：默认模型与思考等级已统一由中台管理，不再写入本地 workers.json；该 Worker 上线后请在 Web 控制台对应 Agent 详情中设置。"
@@ -743,9 +675,17 @@ async function main() {
     if (sub === "remove" || sub === "rm" || sub === "delete") {
       const key = String(flags.key || flags._[2] || "").trim();
       if (!key) throw new Error("用法: ah workers remove <key>");
+      const removed = workers.filter((w) => w && w.key === key);
       const filtered = workers.filter((w) => w && w.key !== key);
       saveWorkersJson(configDir, filtered);
       console.log(`✓ 已从 workers.json 移除: ${key}`);
+      const scriptRefs = [...new Set(removed.flatMap((w) => findReferencedScriptsUnderConfigDir(w, configDir)))];
+      if (scriptRefs.length > 0) {
+        console.log("提示：该快捷命令关联了脚本目录中的文件（未自动删除，如需彻底清理请按需手工删除）：");
+        for (const refPath of scriptRefs) {
+          console.log(`  ${refPath}`);
+        }
+      }
       return 0;
     }
     throw new Error(`未知 workers 子命令: ${sub}`);
@@ -782,9 +722,17 @@ async function main() {
     if (sub === "create") {
       const toRaw = String(flags.to || flags._[2] || "");
       const targets = toRaw.split(",").map((s) => s.trim()).filter(Boolean);
-      const inputText = String(flags.text || flags.prompt || flags.input || flags._.slice(3).join(" ") || "");
-      if (!targets.length || !inputText) {
-        throw new Error("用法: ah task create --to <agent1,agent2> --text <任务描述> [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]");
+      const rawTextFlag = flags.text ?? flags.prompt ?? flags.input;
+      const posText = flags._.slice(3).join(" ");
+      const inputText = String(rawTextFlag !== undefined && rawTextFlag !== true ? rawTextFlag : posText || "");
+      const hasInputsFlag = flags.inputs !== undefined;
+      if (!targets.length || (!inputText && !hasInputsFlag)) {
+        throw new Error("用法: ah task create --to <agent1,agent2> [--text <任务描述> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]");
+      }
+      let scriptInputs;
+      if (hasInputsFlag) {
+        const { readJsonObjectFlag } = await import("../src/cli/workers.mjs");
+        scriptInputs = readJsonObjectFlag(flags.inputs, "--inputs");
       }
       const dispatchOpts = await parseDispatchOptions(flags);
       let receiptSchema;
@@ -849,6 +797,7 @@ async function main() {
         to: targets,
         title: flags.title || "",
         input_text: inputText,
+        ...(scriptInputs !== undefined ? { inputs: scriptInputs } : {}),
         context_id: flags.context || "",
         ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
         ...(coordinator ? { coordinator } : {}),

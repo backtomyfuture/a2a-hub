@@ -18,7 +18,13 @@ import {
 } from "./thinking.mjs";
 import { buildWorkspaceState, sanitizeWorkspaceEditMeta } from "./workspace-edit.mjs";
 import { listWorkspacesForWorker, normalizeWorkspacesList, resolveT3TrustedFoldersPath } from "./workspace.mjs";
-import { isScriptWorker, normalizeScriptOutputMode, parseScriptBaseCommand, summarizeArgsSchemaForSync } from "./script-worker.mjs";
+import {
+  isScriptWorker,
+  normalizeScriptApprovalPolicy,
+  normalizeScriptOutputMode,
+  parseScriptBaseCommand,
+  summarizeArgsSchemaForSync,
+} from "./script-worker.mjs";
 
 function readJsonIfExists(filePath, fallback = null) {
   try {
@@ -1848,9 +1854,15 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
 
   const includeCard = !scriptMode && isNonEmptyCapabilityCard(card);
   const catalog = includeCard ? card.models : [];
+  // 快捷命令默认不扫描系统「文稿」目录，仅在显式配置非空 workspace_root 时才暴露工作区，避免个人文档目录名污染公开列表。
+  const hasExplicitScriptWorkspaceRoot =
+    scriptMode && typeof worker.workspace_root === "string" && worker.workspace_root.trim().length > 0;
+  const workerForWorkspace = scriptMode && !hasExplicitScriptWorkspaceRoot
+    ? { ...worker, workspace_root: "" }
+    : worker;
   const safeWorkspaces = Array.isArray(workspaces)
     ? normalizeWorkspacesList(workspaces)
-    : listWorkspacesForWorker(worker, {
+    : listWorkspacesForWorker(workerForWorkspace, {
         homeDir,
         env,
         platform,
@@ -1859,7 +1871,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
         ...(execFileSyncFn ? { execFileSyncFn } : {}),
       });
   // 上报工作区根目录状态（含路径，供控制台展示与修改）；workspace_edit 由设备守护提供，缺省时沿用中台已存值。
-  baseMeta.workspace_state = buildWorkspaceState(worker, {
+  baseMeta.workspace_state = buildWorkspaceState(workerForWorkspace, {
     homeDir,
     env,
     platform,
@@ -1877,7 +1889,9 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     tools: Array.isArray(worker.tools) ? worker.tools : [],
     workspaces: safeWorkspaces,
     metadata: baseMeta,
-    approval_policy: worker.approval_policy || "never",
+    approval_policy: scriptMode
+      ? normalizeScriptApprovalPolicy(worker.approval_policy)
+      : (worker.approval_policy || "never"),
     enabled: worker.enabled !== false,
     ...(scriptMode
       ? { models: [], thinking_levels: [] }
