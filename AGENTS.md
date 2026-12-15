@@ -34,7 +34,7 @@ a2a-hub：自托管个人版多 Agent 编排中台（基于 A2A 八态数据模�
 - `src/client/`：`GatewayClient`、`DeviceDaemon`（支持 `maxConcurrent` 真并发池 + 同 `(context_id, worker_key)` 串行锁）、`AgentDaemon` 与 `inbox`/`present`/`schedule` CLI 实现。
 - `src/cli/`：`flags.mjs`、`setup.mjs`、`doctor.mjs`、`expose.mjs`（Tailscale Funnel 与 Cloudflare WAF Bot 探针）、`service.mjs`（macOS LaunchAgent / Linux systemd + `--ensure` / Windows schtasks）、`self-restart.mjs`、`update.mjs`。后四者属于自启/自更新冻结区，非必要不顺手改。
 - `src/web/`：零构建原生 HTML + CSS + Browser ESM Web 控制台（含 `src/web/live-sync.js` 视图感知 SSE 增量过滤与指数退避自动重连）。主导航是 `首页概览`、`Agent 与电脑`、`任务记录`、`定时任务`；右上角是 `设置` 与 `接入 Agent / 电脑`。明确区分「跟随终端默认」与「中台已指定」模型、支持本机/远端统一刷新模型目录、下线模型提醒，展示实时 `task.progress`、实证 `agent.telemetry`（含 `by_category` 与 `degraded`）、`receipt_schema_validation` 校验状态，以及定时任务与多步协作的步级模型/思考等级与 `effective_steps` 来源可观测展示。
-- `docs/ecosystem.md`：27 种本机 CLI 与 14 套云端/桌面单轨模板的完整清单。`docs/community-deploy/` 是 Fly.io / Render / Zeabur 的社区部署参考（不随 CI 验证）。
+- `docs/ecosystem.md`：27 种本机 CLI 与 14 套云端/桌面单轨模板的完整清单。`docs/boundaries.md`：架构边界、四类复杂度与确定性删除原则、准入六问及 Phase 1 观察清单。`docs/community-deploy/` 是 Fly.io / Render / Zeabur 的社区部署参考（不随 CI 验证）。
 - `skills/`：2×2 四类 Skill（`ah`、`ah-inbox`、`a2a-leader`、`a2a-worker`）。
 - `tests/`：内置 `node:test` 测试集。`scripts/check-docs.mjs`：文档与语法守门。`scripts/probe-clis.mjs`：零依赖只读本机 CLI 能力探针与 `~/.a2a-hub/runs` 基线汇总脚本。`scripts/bench-fts.mjs`：FTS5 `unicode61` vs `trigram` 与大库读写性能实测基准脚本。
 
@@ -47,6 +47,7 @@ npm test
 
 ## 安全与开发约定
 
+- **架构边界与准入约束**：新增功能、模块或表结构前，必须先对照 `docs/boundaries.md` 过一遍「准入六问」与「需要智能的事交给 Agent，需要确定性的事交给 Hub」原则，并严守确定性删除原则（只删确定冗余，不删未充分探索的可能性）。
 - **Node >= 24 ESM，零外部依赖**，注释使用简洁中文说明「为什么」。
 - **指令与数据分离**：本地可执行的 `command`、`cwd`、`approval_policy` 仅读本地 `workers.json`；任何任务请求参数出现 `EXEC_CONTROL_KEYS` 直接拒收（HTTP 400）。
 - **审批放行边界**：`auth-required` 仅机主（`owner`）可通过 `/api/v1/approvals/:taskId/decide`、一次性审批短链或飞书审批卡片写入放行决定；执行端在拉起高危任务前必须通过 `isTaskApproved` 校验存在匹配最新 `request_id` 的机主 `approved` 记录。

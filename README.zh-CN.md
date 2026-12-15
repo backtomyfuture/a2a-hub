@@ -138,6 +138,7 @@ claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
 | 文档 | 内容 |
 | --- | --- |
 | [`docs/architecture.md`](docs/architecture.md) | 架构分层、14 张 SQLite 表、40s 长轮询与多 Leader 边界 |
+| [`docs/boundaries.md`](docs/boundaries.md) | 架构边界与演进宪章、四类复杂度、准入六问与 Phase 1 实证结论 |
 | [`docs/mcp.md`](docs/mcp.md) | 19 个 MCP 工具速查、OAuth 2.1 边界与 `hub://files/<id>` 附件规范 |
 | [`docs/cli.md`](docs/cli.md) | 完整 `ah` CLI 命令速查、公网暴露与 2×2 内置 Skill 矩阵 |
 | [`docs/ecosystem.md`](docs/ecosystem.md) | 27+ 本机 CLI 与 14 套云端 / 桌面单轨模板完整清单 |
