@@ -1386,10 +1386,12 @@ test("script-worker QA regressions: @~/ paths, script->agent overwrite, SKILL.md
 
   try {
     // 1) expandHomePath / readJsonObjectFlag("@~/...") / findReferencedScriptsUnderConfigDir with ~/ and custom homeDir
-    assert.equal(expandHomePath("~/a/b.json", { homeDir: fakeHome, platform: "darwin" }), path.join(fakeHome, "a/b.json"));
+    assert.equal(expandHomePath("~/a/b.json", { homeDir: fakeHome }), path.join(fakeHome, "a", "b.json"));
+    assert.equal(expandHomePath("~/a/b.json", { homeDir: "/tmp/demo-home", platform: "darwin" }), "/tmp/demo-home/a/b.json");
+    assert.equal(expandHomePath("~/a/b.json", { homeDir: "C:\\Users\\demo", platform: "win32" }), "C:\\Users\\demo\\a\\b.json");
     const tildeSchemaPath = path.join(fakeHome, "my-schema.json");
     fs.writeFileSync(tildeSchemaPath, JSON.stringify({ date: { type: "string", flag: "--date" } }), "utf8");
-    const loadedFromTilde = readJsonObjectFlag("@~/my-schema.json", "--args-schema", { homeDir: fakeHome, platform: "darwin" });
+    const loadedFromTilde = readJsonObjectFlag("@~/my-schema.json", "--args-schema", { homeDir: fakeHome });
     assert.equal(loadedFromTilde.date.flag, "--date");
 
     const sampleScript = path.join(scriptsDir, "check-sample.mjs");
@@ -1404,7 +1406,7 @@ test("script-worker QA regressions: @~/ paths, script->agent overwrite, SKILL.md
     const refsTilde = findReferencedScriptsUnderConfigDir(
       { key: "s", kind: "script", command: "node ~/.a2a-hub/scripts/check-sample.mjs" },
       cfgDir,
-      { homeDir: fakeHome, platform: "darwin" }
+      { homeDir: fakeHome }
     );
     assert.equal(refsTilde.length, 1);
     assert.equal(fs.realpathSync(refsTilde[0]), fs.realpathSync(sampleScript));
@@ -1412,7 +1414,7 @@ test("script-worker QA regressions: @~/ paths, script->agent overwrite, SKILL.md
     const refsSpace = findReferencedScriptsUnderConfigDir(
       { key: "s2", kind: "script", command: `node "~/.a2a-hub/scripts/my check.mjs"` },
       cfgDir,
-      { homeDir: fakeHome, platform: "darwin" }
+      { homeDir: fakeHome }
     );
     assert.equal(refsSpace.length, 1);
     assert.equal(fs.realpathSync(refsSpace[0]), fs.realpathSync(spaceScript));
@@ -1426,8 +1428,8 @@ test("script-worker QA regressions: @~/ paths, script->agent overwrite, SKILL.md
 
     // 3) 默认快捷命令不扫描 ~/Documents 暴露无关工作区；显式配置 workspace_root 时照常生效
     const defaultScriptSync = enrichWorkerSyncEntry(
-      { key: "s-no-ws", kind: "script", name: "NoWS", command: `node ${sampleScript}`, output_mode: "json" },
-      { homeDir: fakeHome, platform: "darwin" }
+      { key: "s-no-ws", kind: "script", name: "NoWS", command: `"${process.execPath}" "${sampleScript}"`, output_mode: "json" },
+      { homeDir: fakeHome }
     );
     assert.deepEqual(defaultScriptSync.workspaces, []);
     const customWsRoot = path.join(dir, "proj-root");
@@ -1437,33 +1439,30 @@ test("script-worker QA regressions: @~/ paths, script->agent overwrite, SKILL.md
         key: "s-with-ws",
         kind: "script",
         name: "WithWS",
-        command: `node ${sampleScript}`,
+        command: `"${process.execPath}" "${sampleScript}"`,
         output_mode: "json",
         workspace_root: customWsRoot,
       },
-      { homeDir: fakeHome, platform: "darwin" }
+      { homeDir: fakeHome }
     );
     assert.deepEqual(explicitScriptSync.workspaces, ["repo-a"]);
 
     // 4) skills/ah/SKILL.md 第 7 节标准示例命令在真实 --test 下可直接跑通落盘
+    const fakeHomeEnv = { HOME: fakeHome, USERPROFILE: fakeHome };
     const ahSkillMd = fs.readFileSync(path.resolve("skills/ah/SKILL.md"), "utf8");
-    const cmdBlockMatch = ahSkillMd.match(/### 7\.[\s\S]*?```sh\n([\s\S]*?)```/);
+    const cmdBlockMatch = ahSkillMd.match(/### 7\.[\s\S]*?```sh\r?\n([\s\S]*?)```/);
     assert.ok(cmdBlockMatch, "skills/ah/SKILL.md 第 7 节应包含可执行 sh 示例块");
     const joinedCmd = cmdBlockMatch[1].replace(/\\\r?\n/g, " ").trim();
     const skillArgv = joinedCmd
       .replace(/^ah\s+/, "")
       .match(/(?:'[^']*'|"[^"]*"|\S+)/g)
       .map((t) => ((t.startsWith("'") && t.endsWith("'")) || (t.startsWith('"') && t.endsWith('"'))) ? t.slice(1, -1) : t);
-    const skillRun = await runAh(["--config", cfgDir, ...skillArgv], {
-      env: { ...process.env, HOME: fakeHome },
-    });
+    const skillRun = await runAh(["--config", cfgDir, ...skillArgv], { env: fakeHomeEnv });
     assert.equal(skillRun.status, 0, `SKILL.md 示例应可直接运行成功，实际 stderr=${skillRun.stderr}, stdout=${skillRun.stdout}`);
     assert.match(skillRun.stdout, /试跑校验通过/);
 
     // 5) 反向覆盖 script -> agent 彻底清除 kind / output_mode / args_schema，且 remove ~/.a2a-hub/scripts/ 触发清理提示但不删文件
-    const remDry = await runAh(["--config", cfgDir, "workers", "remove", "check-sample"], {
-      env: { ...process.env, HOME: fakeHome },
-    });
+    const remDry = await runAh(["--config", cfgDir, "workers", "remove", "check-sample"], { env: fakeHomeEnv });
     assert.equal(remDry.status, 0, remDry.stderr);
     assert.match(remDry.stdout, /关联了脚本目录中的文件/);
     assert.ok(fs.existsSync(sampleScript), "workers remove 绝不得删除用户脚本文件");
@@ -1476,11 +1475,11 @@ test("script-worker QA regressions: @~/ paths, script->agent overwrite, SKILL.md
         "--kind", "script",
         "--key", "flip-worker",
         "--name", "Flip",
-        "--command", `node ${sampleScript}`,
+        "--command", `"${process.execPath}" "${sampleScript}"`,
         "--args-schema", "@~/my-schema.json",
         "--test",
       ],
-      { env: { ...process.env, HOME: fakeHome } }
+      { env: fakeHomeEnv }
     );
     assert.equal(addScriptAgain.status, 0, addScriptAgain.stderr);
     assert.equal(loadWorkersJson(cfgDir).find((w) => w.key === "flip-worker")?.kind, "script");
@@ -1494,7 +1493,7 @@ test("script-worker QA regressions: @~/ paths, script->agent overwrite, SKILL.md
         "--command", "echo hi",
         "--approval", "risk",
       ],
-      { env: { ...process.env, HOME: fakeHome } }
+      { env: fakeHomeEnv }
     );
     assert.equal(flipToAgent.status, 0, flipToAgent.stderr);
     const flipped = loadWorkersJson(cfgDir).find((w) => w.key === "flip-worker");
@@ -1553,13 +1552,13 @@ test("script-worker QA regressions: @~/ paths, script->agent overwrite, SKILL.md
                 key: "sc1",
                 kind: "script",
                 name: "脚本1",
-                command: `node ${sampleScript}`,
+                command: `"${process.execPath}" "${sampleScript}"`,
                 output_mode: "json",
                 args_schema: { date: { type: "string", flag: "--date" } },
                 approval_policy: "never",
                 enabled: true,
               },
-              { homeDir: fakeHome, platform: "darwin" }
+              { homeDir: fakeHome }
             ),
             enrichWorkerSyncEntry(
               {
@@ -1569,7 +1568,7 @@ test("script-worker QA regressions: @~/ paths, script->agent overwrite, SKILL.md
                 command: "echo ai",
                 enabled: true,
               },
-              { homeDir: fakeHome, platform: "darwin" }
+              { homeDir: fakeHome }
             ),
           ],
         },
