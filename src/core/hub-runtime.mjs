@@ -7,20 +7,16 @@ import os from "node:os";
 import path from "node:path";
 import { ApprovalLinkService, resolveApprovalSettings } from "./approval-links.mjs";
 import { actorCanAccessFile, actorCanOperateTaskAsWorker, actorCanReadTask, actorCanSeeTask } from "./access.mjs";
-import { isNonEmptyCapabilityCard } from "./capability-card.mjs";
 import { loadOrCreateServerSecret } from "./server-secret.mjs";
-import { LongPollBroker, collectDeviceControlSignals, normalizePollIdList } from "./broker.mjs";
+import { LongPollBroker } from "./broker.mjs";
 import { ControllerPresence } from "./controller-presence.mjs";
+import { pollDeviceState, resolveDeviceSyncWorkers } from "./device-sync.mjs";
 import { OAuthService } from "./oauth.mjs";
 import {
   DAEMON_VERSION,
-  enrichWorkerSyncEntry,
   inferCloudPublicUrl,
-  isT3TrustedFoldersPresent,
-  isT3Worker,
   loadAppEnvCached,
   loadConfigJsonCached,
-  loadWorkersJsonCached,
   readEnvFileCached,
   resolveClientTokenCached,
   resolveListenAddr,
@@ -108,55 +104,12 @@ export function createInProcessDeviceClient({
         throw makeHttpLikeError(403, "无权同步其他设备", "forbidden");
       }
       const isLocalHubDevice = Boolean(hubDeviceId && devId === hubDeviceId);
-      let resolvedWorkers;
-      if (isLocalHubDevice) {
-        // 与 HTTP /sync 保持完全一致的安全边界：本机 Hub 设备严格只信磁盘 workers.json 与 T3 trusted-folders
-        const incomingByKey = new Map(
-          (Array.isArray(workers) ? workers : [])
-            .filter((w) => w && typeof w === "object" && String(w.key || "").trim())
-            .map((w) => [String(w.key).trim(), w])
-        );
-        const diskWorkers = loadWorkersJsonCached(configDir);
-        const hasAnyT3 = diskWorkers.some((w) => isT3Worker(w));
-        const t3TrustedPresent = hasAnyT3 ? isT3TrustedFoldersPresent({ env }) : false;
-        resolvedWorkers = diskWorkers.map((diskW) => {
-          const inc = incomingByKey.get(String(diskW?.key || "").trim());
-          const incomingErr = inc?.metadata?.command_error;
-          const errOpt = incomingErr !== undefined ? { commandError: incomingErr } : {};
-          const t3HasTrusted = isT3Worker(diskW) && t3TrustedPresent;
-          const diskWsDisabled =
-            diskW &&
-            Object.prototype.hasOwnProperty.call(diskW, "workspace_root") &&
-            String(diskW.workspace_root ?? "").trim() === "";
-          const wsOpt = t3HasTrusted
-            ? {}
-            : diskWsDisabled
-              ? { workspaces: [] }
-              : Array.isArray(inc?.workspaces)
-                ? { workspaces: inc.workspaces }
-                : {};
-          // 远程修改开关与最近一次修改结果只是展示数据（授权在设备本机守护），照单转入；其余字段仍只信磁盘。
-          const editOpt = inc?.metadata?.workspace_edit ? { workspaceEdit: inc.metadata.workspace_edit } : {};
-          if (
-            inc?.capability_card_included &&
-            isNonEmptyCapabilityCard({ detected_model: inc.detected_model, models: inc.model_catalog })
-          ) {
-            return enrichWorkerSyncEntry(diskW, {
-              env,
-              ...errOpt,
-              ...wsOpt,
-              ...editOpt,
-              capabilityCard: {
-                detected_model: String(inc.detected_model || "").trim(),
-                models: Array.isArray(inc.model_catalog) ? inc.model_catalog : [],
-              },
-            });
-          }
-          return enrichWorkerSyncEntry(diskW, { env, ...errOpt, ...wsOpt, ...editOpt, omitCapabilityCard: true });
-        });
-      } else {
-        resolvedWorkers = Array.isArray(workers) ? workers : [];
-      }
+      const resolvedWorkers = resolveDeviceSyncWorkers({
+        isLocalHubDevice,
+        incomingWorkers: workers,
+        configDir,
+        env,
+      });
       const synced = store.syncDeviceWorkers(devId, resolvedWorkers, {
         platform: deviceMeta.platform,
         os_info: deviceMeta.os_info,
@@ -182,213 +135,20 @@ export function createInProcessDeviceClient({
       if (devId !== deviceId) {
         throw makeHttpLikeError(403, "无权轮询其他设备", "forbidden");
       }
-      const dev = store.getDevice(devId);
-      if (!dev) throw makeHttpLikeError(404, "设备不存在", "not_found");
-      store.touchDeviceSeen(devId);
-      const pollMode = mode === "control_only" ? "control_only" : "full";
-      const activeIdsList = normalizePollIdList(
-        Array.isArray(activeTaskIds) && activeTaskIds.length ? activeTaskIds : active_task_ids,
-        64
-      );
-      const seenSteerList = normalizePollIdList(
-        Array.isArray(seenSteerIds) && seenSteerIds.length ? seenSteerIds : seen_steer_ids,
-        128
-      );
-      const pendingRefresh = broker.consumeDeviceRefresh(devId);
-      const pendingApply = broker.consumeWorkspaceApply(devId);
-      const refreshFields = (reqObj, applyList = []) => ({
-        ...(reqObj
-          ? {
-              refresh_capabilities: true,
-              ...(reqObj.worker_key ? { refresh_worker_key: reqObj.worker_key } : {}),
-            }
-          : {}),
-        ...(applyList.length ? { workspace_apply: applyList } : {}),
-      });
-      const controlSignalFields = (signals) => ({
-        ...(signals?.canceled_task_ids?.length ? { canceled_task_ids: signals.canceled_task_ids } : {}),
-        ...(signals?.pending_steers?.length ? { pending_steers: signals.pending_steers } : {}),
-      });
-      const hasControlSignalWake = (signals) =>
-        Boolean(signals?.canceled_task_ids?.length || signals?.pending_steers?.length);
-
-      if (!dev.enabled) {
-        const pausedAgents = store.listAgents({ device_id: devId });
-        const pausedAllIds = pausedAgents.map((a) => a.id);
-        const signalsNow = collectDeviceControlSignals({
-          store,
-          deviceId: devId,
-          agentIds: pausedAllIds,
-          activeTaskIds: activeIdsList,
-          seenSteerIds: seenSteerList,
-        });
-        const hasSignalsNow = hasControlSignalWake(signalsNow);
-        if (timeout <= 0 || pendingRefresh || pendingApply.length > 0 || hasSignalsNow) {
-          return {
-            ok: true,
-            seq: broker.currentSeq(),
-            woke: Boolean(pendingRefresh) || pendingApply.length > 0 || hasSignalsNow,
-            ...(pollMode === "control_only" ? { mode: "control_only" } : {}),
-            paused: true,
-            pending_count: 0,
-            tasks: [],
-            ...refreshFields(pendingRefresh, pendingApply),
-            ...controlSignalFields(signalsNow),
-          };
-        }
-        const pausedWait = await broker.waitForChange({
-          scope: pollMode === "control_only" ? "device_control" : "device",
-          sinceSeq: pollMode === "control_only" ? (since > 0 ? since : broker.currentSeq()) : broker.currentSeq(),
-          timeoutSec: Math.min(timeout, 15),
-          deviceId: dev.id,
-          agentIds: pausedAllIds,
-          signal,
-        });
-        if (pausedWait.aborted || signal?.aborted) throw makeAbortError();
-        store.touchDeviceSeen(devId);
-        const freshDev = store.getDevice(devId);
-        const refreshAfterPause = broker.consumeDeviceRefresh(devId);
-        const applyAfterPause = broker.consumeWorkspaceApply(devId);
-        const pausedAgentsAfter = store.listAgents({ device_id: devId });
-        const signalsAfterPause = collectDeviceControlSignals({
-          store,
-          deviceId: devId,
-          agentIds: pausedAgentsAfter.map((a) => a.id),
-          activeTaskIds: activeIdsList,
-          seenSteerIds: seenSteerList,
-        });
-        if (!freshDev || !freshDev.enabled || pollMode === "control_only") {
-          return {
-            ok: true,
-            seq: pausedWait.seq || broker.currentSeq(),
-            woke: Boolean(refreshAfterPause) || applyAfterPause.length > 0 || hasControlSignalWake(signalsAfterPause),
-            ...(pollMode === "control_only" ? { mode: "control_only" } : {}),
-            paused: !freshDev || !freshDev.enabled,
-            pending_count: 0,
-            tasks: [],
-            ...refreshFields(refreshAfterPause, applyAfterPause),
-            ...controlSignalFields(signalsAfterPause),
-          };
-        }
-        const resumedEnabledIds = pausedAgentsAfter.filter((a) => a.enabled).map((a) => a.id);
-        const resumedTasks = resumedEnabledIds.length
-          ? store.listTasks({ to_agent_ids: resumedEnabledIds, state: "submitted", order: "asc", limit: 50 })
-          : [];
-        return {
-          ok: true,
-          seq: pausedWait.seq || broker.currentSeq(),
-          woke: resumedTasks.length > 0 || Boolean(refreshAfterPause) || applyAfterPause.length > 0 || hasControlSignalWake(signalsAfterPause),
-          paused: false,
-          pending_count: resumedTasks.length,
-          tasks: resumedTasks,
-          ...refreshFields(refreshAfterPause, applyAfterPause),
-          ...controlSignalFields(signalsAfterPause),
-        };
-      }
-
-      const devAgents = store.listAgents({ device_id: devId });
-      const allIds = devAgents.map((a) => a.id);
-      const signalsNow = collectDeviceControlSignals({
+      const res = await pollDeviceState({
         store,
+        broker,
         deviceId: devId,
-        agentIds: allIds,
-        activeTaskIds: activeIdsList,
-        seenSteerIds: seenSteerList,
-      });
-      const hasSignalsNow = hasControlSignalWake(signalsNow);
-
-      if (pollMode === "control_only") {
-        if (pendingRefresh || pendingApply.length > 0 || hasSignalsNow || timeout <= 0) {
-          return {
-            ok: true,
-            seq: broker.currentSeq(),
-            woke: Boolean(pendingRefresh) || pendingApply.length > 0 || hasSignalsNow,
-            mode: "control_only",
-            pending_count: 0,
-            tasks: [],
-            ...refreshFields(pendingRefresh, pendingApply),
-            ...controlSignalFields(signalsNow),
-          };
-        }
-        const controlWait = await broker.waitForChange({
-          scope: "device_control",
-          sinceSeq: since > 0 ? since : broker.currentSeq(),
-          timeoutSec: timeout,
-          deviceId: devId,
-          agentIds: allIds,
-          signal,
-        });
-        if (controlWait.aborted || signal?.aborted) throw makeAbortError();
-        store.touchDeviceSeen(devId);
-        const refreshAfter = broker.consumeDeviceRefresh(devId);
-        const applyAfter = broker.consumeWorkspaceApply(devId);
-        const devAgentsAfter = store.listAgents({ device_id: devId });
-        const signalsAfter = collectDeviceControlSignals({
-          store,
-          deviceId: devId,
-          agentIds: devAgentsAfter.map((a) => a.id),
-          activeTaskIds: activeIdsList,
-          seenSteerIds: seenSteerList,
-        });
-        return {
-          ok: true,
-          ...controlWait,
-          mode: "control_only",
-          pending_count: 0,
-          tasks: [],
-          ...refreshFields(refreshAfter, applyAfter),
-          ...controlSignalFields(signalsAfter),
-        };
-      }
-
-      const enabledIds = devAgents.filter((a) => a.enabled).map((a) => a.id);
-      const pendingNow = enabledIds.length
-        ? store.listTasks({ to_agent_ids: enabledIds, state: "submitted", order: "asc", limit: 50 })
-        : [];
-      if (pendingNow.length > 0 || pendingRefresh || pendingApply.length > 0 || hasSignalsNow || timeout <= 0) {
-        return {
-          ok: true,
-          seq: broker.currentSeq(),
-          woke: pendingNow.length > 0 || Boolean(pendingRefresh) || pendingApply.length > 0 || hasSignalsNow,
-          pending_count: pendingNow.length,
-          tasks: pendingNow,
-          ...refreshFields(pendingRefresh, pendingApply),
-          ...controlSignalFields(signalsNow),
-        };
-      }
-
-      const waitRes = await broker.waitForChange({
-        scope: "device",
-        sinceSeq: Number(since || 0),
-        timeoutSec: timeout,
-        deviceId: devId,
-        agentIds: allIds,
+        since,
+        timeout,
+        mode,
+        activeTaskIds: Array.isArray(activeTaskIds) && activeTaskIds.length ? activeTaskIds : active_task_ids,
+        seenSteerIds: Array.isArray(seenSteerIds) && seenSteerIds.length ? seenSteerIds : seen_steer_ids,
         signal,
       });
-      if (waitRes.aborted || signal?.aborted) throw makeAbortError();
-      store.touchDeviceSeen(devId);
-      const refreshAfter = broker.consumeDeviceRefresh(devId);
-      const applyAfter = broker.consumeWorkspaceApply(devId);
-      const devAgentsAfter = store.listAgents({ device_id: devId });
-      const enabledAfter = devAgentsAfter.filter((a) => a.enabled).map((a) => a.id);
-      const tasksAfter = enabledAfter.length
-        ? store.listTasks({ to_agent_ids: enabledAfter, state: "submitted", order: "asc", limit: 50 })
-        : [];
-      const signalsAfter = collectDeviceControlSignals({
-        store,
-        deviceId: devId,
-        agentIds: devAgentsAfter.map((a) => a.id),
-        activeTaskIds: activeIdsList,
-        seenSteerIds: seenSteerList,
-      });
-      return {
-        ok: true,
-        ...waitRes,
-        pending_count: tasksAfter.length,
-        tasks: tasksAfter,
-        ...refreshFields(refreshAfter, applyAfter),
-        ...controlSignalFields(signalsAfter),
-      };
+      if (res.status === "not_found") throw makeHttpLikeError(404, "设备不存在", "not_found");
+      if (res.status === "aborted") throw makeAbortError();
+      return res.payload;
     },
 
     async claimTask(taskId, { leaseSec } = {}) {

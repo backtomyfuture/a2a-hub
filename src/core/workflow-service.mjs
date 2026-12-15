@@ -1227,6 +1227,89 @@ export class WorkflowService {
     });
   }
 
+  // 统一校验并归一化并行+汇总派单（startParallelSummarize 与 relayFromTask 共用）。
+  _parseSummarizeDispatchOptions({
+    model = "",
+    thinkingLevel = "",
+    thinking_level = "",
+    workspace = "",
+    summarizeModel = "",
+    summarize_model = "",
+    summarizeThinkingLevel = "",
+    summarize_thinking_level = "",
+  } = {}) {
+    const normThinking = normalizeThinkingLevel(
+      thinkingLevel !== "" ? thinkingLevel : thinking_level,
+      { strict: true }
+    );
+    const normWorkspace = validateWorkspaceName(workspace);
+    const cleanModel = String(model || "").trim();
+    if (!isValidModelInput(model)) {
+      throw makeHttpError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
+    }
+    const effSumModel = String(summarizeModel || summarize_model || "").trim();
+    if (!isValidModelInput(effSumModel)) {
+      throw makeHttpError(`非法模型参数: ${String(effSumModel).slice(0, 40)}`, 400, "invalid_model");
+    }
+    const rawSumThinking = summarizeThinkingLevel !== "" ? summarizeThinkingLevel : summarize_thinking_level;
+    const normSumThinking = normalizeThinkingLevel(rawSumThinking, { strict: true });
+    return {
+      model: cleanModel,
+      normThinking,
+      normWorkspace,
+      effSumModel,
+      normSumThinking,
+    };
+  }
+
+  // 构造「并行/单点执行 + 综合汇总结论」两步清单（startParallelSummarize 与 relayFromTask 共用）。
+  _buildSummarizeSteps({
+    targets,
+    step0Name,
+    step0Mode,
+    step0Instruction,
+    step0Model = "",
+    step0Thinking = "",
+    step0Workspace = "",
+    step0Params = null,
+    summarizeBy,
+    summarizePrompt = "",
+    defaultSummarizePrompt,
+    summarizeModel = "",
+    summarizeThinking = "",
+  }) {
+    const sumInstr = String(summarizePrompt || "").trim() || defaultSummarizePrompt;
+    return {
+      sumInstr,
+      steps: [
+        {
+          key: "parallel",
+          name: step0Name,
+          mode: step0Mode,
+          instruction: step0Instruction,
+          agents: targets,
+          confirm_after: false,
+          optional: false,
+          model: step0Model,
+          thinking_level: step0Thinking,
+          ...(step0Workspace ? { workspace: step0Workspace } : {}),
+          ...(step0Params && Object.keys(step0Params).length ? { params: step0Params } : {}),
+        },
+        {
+          key: "summarize",
+          name: "综合汇总结论",
+          mode: "single",
+          instruction: sumInstr,
+          agents: [summarizeBy],
+          confirm_after: false,
+          optional: false,
+          ...(summarizeModel ? { model: summarizeModel } : {}),
+          ...(summarizeThinking ? { thinking_level: summarizeThinking } : {}),
+        },
+      ],
+    };
+  }
+
   startParallelSummarize({
     fromNode = "owner",
     to,
@@ -1265,20 +1348,22 @@ export class WorkflowService {
     if (!targets.length) throw makeHttpError("请至少指定 1 位执行 Agent", 400, "missing_target");
     if (!sumId) throw makeHttpError("请指定负责综合汇总的 Agent (summarize_by)", 400, "missing_summarizer");
 
-    const normThinking = normalizeThinkingLevel(
-      thinkingLevel !== "" ? thinkingLevel : thinking_level,
-      { strict: true }
-    );
-    const normWorkspace = validateWorkspaceName(workspace);
-    if (!isValidModelInput(model)) {
-      throw makeHttpError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
-    }
-    const effSumModel = String(summarizeModel || summarize_model || "").trim();
-    if (!isValidModelInput(effSumModel)) {
-      throw makeHttpError(`非法模型参数: ${String(effSumModel).slice(0, 40)}`, 400, "invalid_model");
-    }
-    const rawSumThinking = summarizeThinkingLevel !== "" ? summarizeThinkingLevel : summarize_thinking_level;
-    const normSumThinking = normalizeThinkingLevel(rawSumThinking, { strict: true });
+    const {
+      model: cleanModel,
+      normThinking,
+      normWorkspace,
+      effSumModel,
+      normSumThinking,
+    } = this._parseSummarizeDispatchOptions({
+      model,
+      thinkingLevel,
+      thinking_level,
+      workspace,
+      summarizeModel,
+      summarize_model,
+      summarizeThinkingLevel,
+      summarize_thinking_level,
+    });
 
     const safeParams = params && typeof params === "object" && !Array.isArray(params) ? params : {};
     const normIsolation = validateWorkspaceIsolation(isolation !== "" ? isolation : safeParams.isolation);
@@ -1302,36 +1387,22 @@ export class WorkflowService {
     };
 
     const goal = String(inputText || "").trim() || String(title || "").trim();
-    const sumInstr =
-      String(summarizePrompt || "").trim() ||
-      "请汇总上一步所有 Agent 的调研/执行结果与附件，进行对比去重与交叉核对，输出一份条理清晰的最终结论。";
-
-    const steps = [
-      {
-        key: "parallel",
-        name: targets.length > 1 ? "多方并行执行" : "执行任务",
-        mode: targets.length > 1 ? "parallel" : "single",
-        instruction: goal,
-        agents: targets,
-        confirm_after: false,
-        optional: false,
-        model: String(model || "").trim(),
-        thinking_level: normThinking,
-        ...(normWorkspace ? { workspace: normWorkspace } : {}),
-        ...(Object.keys(step0Params).length ? { params: step0Params } : {}),
-      },
-      {
-        key: "summarize",
-        name: "综合汇总结论",
-        mode: "single",
-        instruction: sumInstr,
-        agents: [sumId],
-        confirm_after: false,
-        optional: false,
-        ...(effSumModel ? { model: effSumModel } : {}),
-        ...(normSumThinking ? { thinking_level: normSumThinking } : {}),
-      },
-    ];
+    const { sumInstr, steps } = this._buildSummarizeSteps({
+      targets,
+      step0Name: targets.length > 1 ? "多方并行执行" : "执行任务",
+      step0Mode: targets.length > 1 ? "parallel" : "single",
+      step0Instruction: goal,
+      step0Model: cleanModel,
+      step0Thinking: normThinking,
+      step0Workspace: normWorkspace,
+      step0Params,
+      summarizeBy: sumId,
+      summarizePrompt,
+      defaultSummarizePrompt:
+        "请汇总上一步所有 Agent 的调研/执行结果与附件，进行对比去重与交叉核对，输出一份条理清晰的最终结论。",
+      summarizeModel: effSumModel,
+      summarizeThinking: normSumThinking,
+    });
 
     const cleanIdemKey = String(idempotencyKey || "").trim();
     const idemScope = cleanIdemKey ? `summarize:${fromNode}` : "";
@@ -1348,7 +1419,7 @@ export class WorkflowService {
           attachments: Array.isArray(attachments) ? attachments : [],
           contextId: String(contextId || "").trim(),
           priority: Number(priority || 5),
-          model: String(model || "").trim(),
+          model: cleanModel,
           thinking: normThinking,
           workspace: normWorkspace,
         })
@@ -1401,20 +1472,22 @@ export class WorkflowService {
     if (!actor) {
       throw makeHttpError("缺少调用身份上下文，禁止越权接力", 403, "forbidden");
     }
-    const normThinking = normalizeThinkingLevel(
-      thinkingLevel !== "" ? thinkingLevel : thinking_level,
-      { strict: true }
-    );
-    const normWorkspace = validateWorkspaceName(workspace);
-    if (!isValidModelInput(model)) {
-      throw makeHttpError(`非法模型参数: ${String(model).slice(0, 40)}`, 400, "invalid_model");
-    }
-    const effSumModel = String(summarizeModel || summarize_model || "").trim();
-    if (!isValidModelInput(effSumModel)) {
-      throw makeHttpError(`非法模型参数: ${String(effSumModel).slice(0, 40)}`, 400, "invalid_model");
-    }
-    const rawSumThinking = summarizeThinkingLevel !== "" ? summarizeThinkingLevel : summarize_thinking_level;
-    const normSumThinking = normalizeThinkingLevel(rawSumThinking, { strict: true });
+    const {
+      model: cleanModel,
+      normThinking,
+      normWorkspace,
+      effSumModel,
+      normSumThinking,
+    } = this._parseSummarizeDispatchOptions({
+      model,
+      thinkingLevel,
+      thinking_level,
+      workspace,
+      summarizeModel,
+      summarize_model,
+      summarizeThinkingLevel,
+      summarize_thinking_level,
+    });
     let createdHandoffId = null;
     let preRelay = null;
     if (this.fileStore && this.store._txDepth === 0) {
@@ -1457,7 +1530,7 @@ export class WorkflowService {
 
         const sumIdPreview = String(summarizeBy || "").trim();
         const targets = this._validateTargets(to, {
-          model: String(model || "").trim(),
+          model: cleanModel,
           thinkingLevel: normThinking,
           workspace: normWorkspace,
           actor,
@@ -1547,33 +1620,20 @@ export class WorkflowService {
             throw makeHttpError("使用 summarize_by 自动汇总至少需要 2 位执行 Agent", 400, "summarize_requires_multiple_targets");
           }
           // 多人接力 + 自动汇总时直接建 run 并复用已通过权鉴的附件集合
-          const sumSteps = [
-            {
-              key: "parallel",
-              name: "多方并行接力",
-              mode: "parallel",
-              instruction: combinedInput,
-              agents: targets,
-              confirm_after: false,
-              optional: false,
-              model: String(model || "").trim(),
-              thinking_level: normThinking,
-              ...(normWorkspace ? { workspace: normWorkspace } : {}),
-            },
-            {
-              key: "summarize",
-              name: "综合汇总结论",
-              mode: "single",
-              instruction:
-                String(summarizePrompt || "").trim() ||
-                "请汇总上一步所有 Agent 的接力结果与附件，对比去重并给出最终结论。",
-              agents: [sumId],
-              confirm_after: false,
-              optional: false,
-              ...(effSumModel ? { model: effSumModel } : {}),
-              ...(normSumThinking ? { thinking_level: normSumThinking } : {}),
-            },
-          ];
+          const { steps: sumSteps } = this._buildSummarizeSteps({
+            targets,
+            step0Name: "多方并行接力",
+            step0Mode: "parallel",
+            step0Instruction: combinedInput,
+            step0Model: cleanModel,
+            step0Thinking: normThinking,
+            step0Workspace: normWorkspace,
+            summarizeBy: sumId,
+            summarizePrompt,
+            defaultSummarizePrompt: "请汇总上一步所有 Agent 的接力结果与附件，对比去重并给出最终结论。",
+            summarizeModel: effSumModel,
+            summarizeThinking: normSumThinking,
+          });
           const safePriority = Math.min(Math.max(Number(priority || 5), 1), 10);
           const now = Date.now();
           const runId = randomId("wf");
@@ -2824,6 +2884,69 @@ export class WorkflowService {
     }
   }
 
+  // 在现有事务内取消单条协作流：回收未终结任务、更新 step_states/run 状态并发送 workflow.canceled 事件。
+  _cancelRunRecordInTx(
+    run,
+    {
+      fromNode = "owner",
+      cancelReason = "协作流程已终止",
+      stepStates,
+      errorMessage = undefined,
+      completedAt = Date.now(),
+      now = undefined,
+      syncSchedule = false,
+      collectAllSteps = false,
+      filterStepActive = false,
+    } = {}
+  ) {
+    const activeSet = new Set();
+    const curIdx = Number(run.current_step_index ?? 0);
+    const collectIds = collectAllSteps
+      ? (run.step_states || []).flatMap((st) => (Array.isArray(st?.task_ids) ? st.task_ids : []))
+      : (Array.isArray(run.step_states?.[curIdx]?.task_ids) ? run.step_states[curIdx].task_ids : []);
+    for (const id of collectIds) {
+      if (!id) continue;
+      if (filterStepActive) {
+        const t = this.store.getTask(id);
+        if (t && !TERMINAL_STATES.has(t.state)) activeSet.add(t.id);
+      } else {
+        activeSet.add(id);
+      }
+    }
+    for (const t of this.store.listTasks({ run_id: run.id, limit: 500 })) {
+      if (!TERMINAL_STATES.has(t.state)) activeSet.add(t.id);
+    }
+
+    // 先更新 workflow_run 状态，防止 task.cancel 触发的钩子误将流程标为 paused_error
+    const canceled = this.store.updateWorkflowRun(run.id, {
+      status: "canceled",
+      step_states: stepStates,
+      ...(errorMessage !== undefined ? { error_message: errorMessage } : {}),
+      completed_at: completedAt,
+    });
+    if (!canceled) return { canceled: null, canceledIds: [] };
+
+    if (syncSchedule) {
+      this._syncScheduleActivity(canceled, "canceled");
+    }
+
+    const { canceledIds } = cascadeCancelTasks(this.taskService, [...activeSet], {
+      fromNode,
+      reason: cancelReason,
+      ...(now !== undefined ? { now } : {}),
+    });
+
+    const seq = this.store.nextSeq();
+    this.store.emitChange({
+      type: "workflow.canceled",
+      seq,
+      runId: canceled.id,
+      contextId: canceled.context_id,
+      fromNode: canceled.from_node,
+    });
+    return { canceled, canceledIds };
+  }
+
   cancelRun(runId, { fromNode = "owner", reason = "" } = {}) {
     return this.store.transaction(() => {
       const run = this.store.getWorkflowRun(runId);
@@ -2833,19 +2956,6 @@ export class WorkflowService {
       }
       const isDag = this._isDagRun(run);
       const curIdx = Number(run.current_step_index ?? 0);
-      const activeById = new Map();
-      const collectIds = isDag
-        ? (run.step_states || []).flatMap((st) => (Array.isArray(st?.task_ids) ? st.task_ids : []))
-        : (Array.isArray(run.step_states?.[curIdx]?.task_ids) ? run.step_states[curIdx].task_ids : []);
-      for (const id of collectIds) {
-        const t = this.store.getTask(id);
-        if (t && !TERMINAL_STATES.has(t.state)) activeById.set(t.id, t);
-      }
-      for (const t of this.store.listTasks({ run_id: run.id, limit: 500 })) {
-        if (!TERMINAL_STATES.has(t.state)) activeById.set(t.id, t);
-      }
-
-      // 先更新 workflow_run 状态，防止 task.cancel 触发的钩子误将流程标为 paused_error
       const stepStates = [...(run.step_states || [])];
       if (isDag) {
         for (let i = 0; i < stepStates.length; i++) {
@@ -2864,26 +2974,15 @@ export class WorkflowService {
           error: String(reason || "已终止"),
         };
       }
-      const canceled = this.store.updateWorkflowRun(run.id, {
-        status: "canceled",
-        step_states: stepStates,
-        error_message: String(reason || "已终止"),
-        completed_at: Date.now(),
-      });
-      this._syncScheduleActivity(canceled, "canceled");
-
-      cascadeCancelTasks(this.taskService, [...activeById.keys()], {
+      const { canceled } = this._cancelRunRecordInTx(run, {
         fromNode,
-        reason: reason || "协作流程已终止",
-      });
-
-      const seq = this.store.nextSeq();
-      this.store.emitChange({
-        type: "workflow.canceled",
-        seq,
-        runId: canceled.id,
-        contextId: canceled.context_id,
-        fromNode: canceled.from_node,
+        cancelReason: reason || "协作流程已终止",
+        stepStates,
+        errorMessage: String(reason || "已终止"),
+        completedAt: Date.now(),
+        syncSchedule: true,
+        collectAllSteps: isDag,
+        filterStepActive: true,
       });
       return { workflow_run: canceled };
     });
@@ -2903,16 +3002,6 @@ export class WorkflowService {
       const canceledRunIds = [];
       const canceledTaskIds = [];
       for (const run of pausedRuns) {
-        const activeIds = new Set();
-        for (const st of run.step_states || []) {
-          for (const tid of st?.task_ids || []) {
-            if (tid) activeIds.add(tid);
-          }
-        }
-        for (const t of this.store.listTasks({ run_id: run.id, limit: 500 })) {
-          if (!TERMINAL_STATES.has(t.state)) activeIds.add(t.id);
-        }
-
         const nextStepStates = (run.step_states || []).map((st) => {
           if (st && (st.status === "paused_error" || st.status === "running" || st.status === "waiting_confirm")) {
             return {
@@ -2924,29 +3013,19 @@ export class WorkflowService {
           return st;
         });
 
-        const canceled = this.store.updateWorkflowRun(run.id, {
-          status: "canceled",
-          step_states: nextStepStates,
-          completed_at: run.completed_at || now,
+        const { canceled, canceledIds } = this._cancelRunRecordInTx(run, {
+          fromNode: "owner",
+          cancelReason: "定时异常已确认收口",
+          stepStates: nextStepStates,
+          completedAt: run.completed_at || now,
+          now,
+          syncSchedule: false,
+          collectAllSteps: true,
+          filterStepActive: false,
         });
         if (!canceled) continue;
         canceledRunIds.push(canceled.id);
-
-        const { canceledIds } = cascadeCancelTasks(this.taskService, [...activeIds], {
-          fromNode: "owner",
-          reason: "定时异常已确认收口",
-          now,
-        });
         canceledTaskIds.push(...canceledIds);
-
-        const seq = this.store.nextSeq();
-        this.store.emitChange({
-          type: "workflow.canceled",
-          seq,
-          runId: canceled.id,
-          contextId: canceled.context_id,
-          fromNode: canceled.from_node,
-        });
       }
       return {
         canceledCount: canceledRunIds.length,

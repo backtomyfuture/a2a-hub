@@ -2104,16 +2104,6 @@ export class HubStore {
     return this.stmt(sql).all(...ids, safeLimit);
   }
 
-  hasActiveScheduleSiblingTask(scheduleId, contextId) {
-    const row = this.stmt(`
-      SELECT id, state FROM tasks
-      WHERE schedule_id = ? AND context_id = ? AND source IN ('hub_cron', 'workflow')
-        AND state IN ('submitted', 'working', 'input-required', 'auth-required')
-      LIMIT 1
-    `).get(String(scheduleId), String(contextId));
-    return row || null;
-  }
-
   hasActiveScheduleWorkflowRun(scheduleId, contextId = null) {
     const sid = String(scheduleId || "").trim();
     if (!sid) return null;

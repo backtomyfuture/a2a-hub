@@ -700,8 +700,7 @@ function renderCoordTreeNode(task, { agentMap, isRound = false, labelPrefix = ""
   const receiptQuality = evaluateReceiptQualityClient(task);
   const isEmptyReceipt = task.state === "completed" && receiptQuality === "empty";
   const isTerminal = TERMINAL_STATES.has(task.state);
-  // 负责人轮次与协作子任务均由负责人状态机统一驱动，不提供单点重试死按钮
-  const canRetry = false;
+  // 负责人轮次与协作子任务均由负责人状态机统一驱动，不提供单点重试。
   const durMs = task.completed_at && task.created_at
     ? Math.max(0, Number(task.completed_at) - Number(task.created_at))
     : task.state === "working" && (task.claimed_at || task.created_at)
@@ -771,7 +770,6 @@ function renderCoordTreeNode(task, { agentMap, isRound = false, labelPrefix = ""
                   : `<button type="button" class="btn btn-danger btn-sm" data-cancel-task="${escapeHtml(task.id)}">取消</button>`)
               : ""
           }
-          ${canRetry ? `<button type="button" class="btn btn-secondary btn-sm" data-retry-task="${escapeHtml(task.id)}">${uiIcon("retry", 12)} 重试</button>` : ""}
         </div>
       </div>
       ${previewText ? `<div class="${task.error_message || isEmptyReceipt ? "schedule-snippet is-err" : "muted"}" style="font-size:12px;margin-top:6px;white-space:normal">${escapeHtml(previewText)}</div>` : ""}

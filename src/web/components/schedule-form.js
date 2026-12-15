@@ -13,6 +13,7 @@ import {
   effectiveAgentModel,
   escapeHtml,
   isEligibleCoordinatorAgent,
+  parseCoordinatorGuardrails,
   renderAgentModelThinkingPair,
   resolveThinkingControlState,
   showToast,
@@ -1841,17 +1842,12 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   }
   if (coordEnabled) {
     const leaderId = cleanSteps[0].agents[0];
-    const rawRounds = draft.coordinator.maxRounds;
-    const rawSubtasks = draft.coordinator.maxSubtasks;
-    const maxRounds = rawRounds === undefined || rawRounds === null || String(rawRounds).trim() === "" ? 8 : Number(rawRounds);
-    const maxSubtasks = rawSubtasks === undefined || rawSubtasks === null || String(rawSubtasks).trim() === "" ? 12 : Number(rawSubtasks);
-    if (!Number.isInteger(maxRounds) || maxRounds < 2 || maxRounds > 20) {
-      throw new Error("最多自动唤醒轮次必须是 2 到 20 之间的整数");
-    }
-    if (!Number.isInteger(maxSubtasks) || maxSubtasks < 1 || maxSubtasks > 50) {
-      throw new Error("累计子任务上限必须是 1 到 50 之间的整数");
-    }
-    const allowedAgents = [...new Set((draft.coordinator.allowedAgents || []).map(String).filter((id) => id && id !== leaderId))];
+    const { maxRounds, maxSubtasks, allowedAgents } = parseCoordinatorGuardrails({
+      rawRounds: draft.coordinator.maxRounds,
+      rawSubtasks: draft.coordinator.maxSubtasks,
+      allowedAgents: draft.coordinator.allowedAgents,
+      leaderId,
+    });
     if ((draft.check?.enabled || isEvent) && !allowedAgents.length) {
       throw new Error(
         isEvent

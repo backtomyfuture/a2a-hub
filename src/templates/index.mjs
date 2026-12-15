@@ -23,9 +23,8 @@ import {
   buildAgentMcpOnboarding as buildMcpOnboardingBase,
   buildAgentMcpPrompt as buildMcpPromptBase,
   buildDeviceJoinCommands,
-  buildGenericLongpollPrompt,
-  buildGenericWebhookPrompt,
-  buildScheduledPrompt,
+  buildGenericHttpPrompt,
+  defaultHttpIntro,
   fillPromptPlaceholders,
 } from "./shared.mjs";
 
@@ -215,16 +214,9 @@ export function buildAgentOnboardingPrompt({ hubUrl, agent, token, template, mod
   const transport = agent.transport || tpl.transport || "poll";
   const platformId = tpl?.id || agent.platform || "generic";
 
-  const defaultIntroFallback =
-    transport === "longpoll"
-      ? `你是常驻运行的 HTTP Agent，进程保持在线，向中台 ${baseUrl} 发起出站长轮询取任务，不开监听端口。下面是完整流程，不需要下载或运行任何脚本。`
-      : transport === "webhook"
-        ? `你是由中台 Webhook 门铃唤醒的 HTTP Agent，节点 ${agent.id}，Hub ${baseUrl}。门铃只提醒、不含指令正文，收到后回 Hub 拉详情。`
-        : `我是 ${baseUrl} 这个任务中台的机主，服务是我自己部署的（a2a-hub）。请你以节点 ${agent.id} 的身份，每 ${pollMin} 分钟按下面流程检查一次，有分配给你的任务就替我完成并回报。下面是完整说明，不需要下载或运行任何脚本。`;
-
   const intro = tpl?.intro
     ? fillPromptPlaceholders(tpl.intro, promptCtx)
-    : defaultIntroFallback;
+    : defaultHttpIntro({ baseUrl, agent, pollMin, transport });
 
   const customBuilder = PLATFORM_BUILDERS.get(platformId);
   if (customBuilder) {
@@ -232,20 +224,7 @@ export function buildAgentOnboardingPrompt({ hubUrl, agent, token, template, mod
     if (customOut) return customOut;
   }
 
-  if (transport === "longpoll") {
-    return buildGenericLongpollPrompt({ baseUrl, agent, token, tpl, pollMin, intro });
-  }
-  if (transport === "webhook") {
-    return buildGenericWebhookPrompt({ baseUrl, agent, token, tpl, pollMin, intro });
-  }
-  return buildScheduledPrompt({
-    baseUrl,
-    agent,
-    token,
-    tpl,
-    pollMin,
-    intro,
-  });
+  return buildGenericHttpPrompt({ baseUrl, agent, token, tpl, pollMin, intro, transport });
 }
 
 export { buildDeviceJoinCommands };

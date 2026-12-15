@@ -167,6 +167,39 @@ export class FileStore {
     };
   }
 
+  // 兼容未实现 createFileRecord 的自定义 store 兜底落库路径。
+  _insertFileFallback({ id, name, mime, size, sha256, ownerNode, taskId, contextId, createdAt, expiresAt }) {
+    const cleanOwner = String(ownerNode || "");
+    this._stmt(`
+      INSERT INTO files (id, name, mime, size, sha256, owner_node, created_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, name, mime, size, sha256, cleanOwner, createdAt, expiresAt);
+
+    if (taskId && typeof this.store.getTask === "function" && typeof this.store.linkFileToTask === "function") {
+      const linkedTask = this.store.getTask(String(taskId));
+      if (linkedTask) {
+        this.store.linkFileToTask({
+          fileId: id,
+          taskId: linkedTask.id,
+          contextId: contextId || linkedTask.context_id,
+          createdAt,
+        });
+      }
+    }
+
+    return {
+      id,
+      uri: `hub://files/${id}`,
+      name,
+      mime,
+      size,
+      sha256,
+      owner_node: cleanOwner,
+      created_at: createdAt,
+      expires_at: expiresAt,
+    };
+  }
+
   // 锁内仅执行轻量 SQLite 元数据落库；若落库失败则清理已落盘的 staged Blob。
   commitStagedBlob(staged, { taskId = null, contextId = null } = {}) {
     if (!staged || !staged.id) {
@@ -187,35 +220,18 @@ export class FileStore {
           expiresAt: staged.expiresAt,
         });
       }
-
-      this._stmt(`
-        INSERT INTO files (id, name, mime, size, sha256, owner_node, created_at, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(staged.id, staged.name, staged.mime, staged.size, staged.sha256, String(staged.ownerNode || ""), staged.createdAt, staged.expiresAt);
-
-      if (taskId && typeof this.store.getTask === "function" && typeof this.store.linkFileToTask === "function") {
-        const linkedTask = this.store.getTask(String(taskId));
-        if (linkedTask) {
-          this.store.linkFileToTask({
-            fileId: staged.id,
-            taskId: linkedTask.id,
-            contextId: contextId || linkedTask.context_id,
-            createdAt: staged.createdAt,
-          });
-        }
-      }
-
-      return {
+      return this._insertFileFallback({
         id: staged.id,
-        uri: `hub://files/${staged.id}`,
         name: staged.name,
         mime: staged.mime,
         size: staged.size,
         sha256: staged.sha256,
-        owner_node: String(staged.ownerNode || ""),
-        created_at: staged.createdAt,
-        expires_at: staged.expiresAt,
-      };
+        ownerNode: staged.ownerNode,
+        taskId,
+        contextId,
+        createdAt: staged.createdAt,
+        expiresAt: staged.expiresAt,
+      });
     } catch (err) {
       this.discardStagedBlob(staged);
       throw err;
@@ -324,32 +340,18 @@ export class FileStore {
           expiresAt,
         });
       }
-      this._stmt(`
-        INSERT INTO files (id, name, mime, size, sha256, owner_node, created_at, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, safeName, safeMime, size, sha256, String(ownerNode || ""), now, expiresAt);
-      if (taskId && typeof this.store.getTask === "function" && typeof this.store.linkFileToTask === "function") {
-        const linkedTask = this.store.getTask(String(taskId));
-        if (linkedTask) {
-          this.store.linkFileToTask({
-            fileId: id,
-            taskId: linkedTask.id,
-            contextId: contextId || linkedTask.context_id,
-            createdAt: now,
-          });
-        }
-      }
-      return {
+      return this._insertFileFallback({
         id,
-        uri: `hub://files/${id}`,
         name: safeName,
         mime: safeMime,
         size,
         sha256,
-        owner_node: String(ownerNode || ""),
-        created_at: now,
-        expires_at: expiresAt,
-      };
+        ownerNode,
+        taskId,
+        contextId,
+        createdAt: now,
+        expiresAt,
+      });
     } catch (err) {
       try {
         await fs.promises.unlink(dest);

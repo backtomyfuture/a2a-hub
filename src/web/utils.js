@@ -1,13 +1,32 @@
 import { api } from "./api.js";
-import { renderMarkdown } from "./markdown.js";
+import { escapeHtml, renderMarkdown } from "./markdown.js";
 
-export function escapeHtml(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+export { escapeHtml };
+
+export function formatTelemetryDuration(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return "-";
+  if (n < 1000) return `${Math.round(n)}ms`;
+  const sec = n / 1000;
+  if (sec < 60) return `${sec >= 10 ? Math.round(sec) : sec.toFixed(1)}s`;
+  const min = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return rem ? `${min}m${rem}s` : `${min}m`;
+}
+
+export function parseCoordinatorGuardrails({ rawRounds, rawSubtasks, allowedAgents = [], leaderId = "" } = {}) {
+  const roundsText = rawRounds === undefined || rawRounds === null ? "" : String(rawRounds).trim();
+  const subtasksText = rawSubtasks === undefined || rawSubtasks === null ? "" : String(rawSubtasks).trim();
+  const maxRounds = roundsText === "" ? 8 : Number(roundsText);
+  const maxSubtasks = subtasksText === "" ? 12 : Number(subtasksText);
+  if (!Number.isInteger(maxRounds) || maxRounds < 2 || maxRounds > 20) {
+    throw new Error("最多自动唤醒轮次必须是 2 到 20 之间的整数");
+  }
+  if (!Number.isInteger(maxSubtasks) || maxSubtasks < 1 || maxSubtasks > 50) {
+    throw new Error("累计子任务上限必须是 1 到 50 之间的整数");
+  }
+  const cleanAllowed = [...new Set((allowedAgents || []).map(String).filter((id) => id && id !== leaderId))];
+  return { maxRounds, maxSubtasks, allowedAgents: cleanAllowed };
 }
 
 export function formatRelativeTime(ms) {
