@@ -29,6 +29,49 @@ function touchActorSeen(store, ctx, id = ctx.agentId) {
   store.touchAgentSeen(id);
 }
 
+// 公共长等待循环：统一管理截止时间、外部 AbortSignal 联动与 5 秒切片进度回调。
+async function waitForBrokerCondition({ broker, agentId, waitSec, signal, onProgress, evaluate, onWake }) {
+  const deadline = Date.now() + waitSec * 1000;
+  const hasProgress = typeof onProgress === "function";
+  let lastWaitSeq = broker.currentSeq();
+  const deadlineAc = new AbortController();
+  const onExtAbort = () => deadlineAc.abort();
+  if (signal) {
+    if (signal.aborted) deadlineAc.abort();
+    else signal.addEventListener("abort", onExtAbort, { once: true });
+  }
+  const deadlineTimer = setTimeout(() => deadlineAc.abort(), waitSec * 1000);
+  if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
+
+  try {
+    let stateInfo = evaluate();
+    if (hasProgress) {
+      onProgress({ progress: stateInfo.progress, total: stateInfo.total, message: stateInfo.message });
+    }
+    while (!stateInfo.settled && Date.now() < deadline && !signal?.aborted) {
+      const remainSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
+      const sliceSec = hasProgress ? Math.min(remainSec, 5) : remainSec;
+      const waitRes = await broker.waitForChange({
+        scope: "agent",
+        sinceSeq: lastWaitSeq,
+        timeoutSec: sliceSec,
+        agentId,
+        signal: deadlineAc.signal,
+      });
+      lastWaitSeq = Math.max(lastWaitSeq, Number(waitRes?.seq || 0), broker.currentSeq());
+      onWake();
+      stateInfo = evaluate();
+      if (hasProgress) {
+        onProgress({ progress: stateInfo.progress, total: stateInfo.total, message: stateInfo.message });
+      }
+      if (waitRes?.aborted || deadlineAc.signal.aborted || Date.now() >= deadline) break;
+    }
+  } finally {
+    clearTimeout(deadlineTimer);
+    if (signal) signal.removeEventListener("abort", onExtAbort);
+  }
+}
+
 function withFromNodeName(payload, store) {
   if (!payload || typeof payload !== "object" || typeof store?.resolveActorName !== "function") return payload;
   const nameOf = (id) => store.resolveActorName(id);
@@ -647,19 +690,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const maxWait = Number(ctx.maxWaitSec) > 0 ? Number(ctx.maxWaitSec) : MAX_MCP_WAIT_SEC;
     const waitSec = clampWaitSec(args.wait_sec, maxWait);
     if (waitSec > 0 && broker) {
-      const deadline = Date.now() + waitSec * 1000;
       const taskIds = (dispatched.tasks || []).map((t) => t.id);
       const wfId = dispatched.workflow_run?.id || "";
-      const hasProgress = typeof ctx.onProgress === "function";
-      let lastWaitSeq = broker.currentSeq();
-      const deadlineAc = new AbortController();
-      const onExtAbort = () => deadlineAc.abort();
-      if (signal) {
-        if (signal.aborted) deadlineAc.abort();
-        else signal.addEventListener("abort", onExtAbort, { once: true });
-      }
-      const deadlineTimer = setTimeout(() => deadlineAc.abort(), waitSec * 1000);
-      if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
 
       const computeProgress = () => {
         if (wfId) {
@@ -694,33 +726,15 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         };
       };
 
-      try {
-        let stateInfo = computeProgress();
-        if (hasProgress) {
-          ctx.onProgress({ progress: stateInfo.progress, total: stateInfo.total, message: stateInfo.message });
-        }
-        while (!stateInfo.settled && Date.now() < deadline && !signal?.aborted) {
-          const remainSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
-          const sliceSec = hasProgress ? Math.min(remainSec, 5) : remainSec;
-          const waitRes = await broker.waitForChange({
-            scope: "agent",
-            sinceSeq: lastWaitSeq,
-            timeoutSec: sliceSec,
-            agentId: fromNode,
-            signal: deadlineAc.signal,
-          });
-          lastWaitSeq = Math.max(lastWaitSeq, Number(waitRes?.seq || 0), broker.currentSeq());
-          touchActorSeen(store, ctx, fromNode);
-          stateInfo = computeProgress();
-          if (hasProgress) {
-            ctx.onProgress({ progress: stateInfo.progress, total: stateInfo.total, message: stateInfo.message });
-          }
-          if (waitRes?.aborted || deadlineAc.signal.aborted || Date.now() >= deadline) break;
-        }
-      } finally {
-        clearTimeout(deadlineTimer);
-        if (signal) signal.removeEventListener("abort", onExtAbort);
-      }
+      await waitForBrokerCondition({
+        broker,
+        agentId: fromNode,
+        waitSec,
+        signal,
+        onProgress: ctx.onProgress,
+        evaluate: computeProgress,
+        onWake: () => touchActorSeen(store, ctx, fromNode),
+      });
 
       const sourceTasks = wfId
         ? store.listTasks({ run_id: wfId, order: "asc", limit: 200 })
@@ -1029,47 +1043,23 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const maxWait = Number(ctx.maxWaitSec) > 0 ? Number(ctx.maxWaitSec) : MAX_MCP_WAIT_SEC;
     const waitSec = clampWaitSec(args.wait_sec, maxWait);
     if (resUpd.updates.length === 0 && waitSec > 0 && broker) {
-      const deadline = Date.now() + waitSec * 1000;
-      const hasProgress = typeof ctx.onProgress === "function";
-      let lastWaitSeq = broker.currentSeq();
-      const deadlineAc = new AbortController();
-      const onExtAbort = () => deadlineAc.abort();
-      if (signal) {
-        if (signal.aborted) deadlineAc.abort();
-        else signal.addEventListener("abort", onExtAbort, { once: true });
-      }
-      const deadlineTimer = setTimeout(() => deadlineAc.abort(), waitSec * 1000);
-      if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
-      try {
-        if (hasProgress) {
-          ctx.onProgress({ progress: 0, total: 1, message: "等待任务增量回执..." });
-        }
-        while (resUpd.updates.length === 0 && Date.now() < deadline && !signal?.aborted) {
-          const remainingSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
-          const sliceSec = hasProgress ? Math.min(remainingSec, 5) : remainingSec;
-          const waitRes = await broker.waitForChange({
-            scope: "agent",
-            sinceSeq: lastWaitSeq,
-            timeoutSec: sliceSec,
-            agentId: leaderId,
-            signal: deadlineAc.signal,
-          });
-          lastWaitSeq = Math.max(lastWaitSeq, Number(waitRes?.seq || 0), broker.currentSeq());
+      await waitForBrokerCondition({
+        broker,
+        agentId: leaderId,
+        waitSec,
+        signal,
+        onProgress: ctx.onProgress,
+        evaluate: () => ({
+          settled: resUpd.updates.length > 0,
+          progress: resUpd.updates.length > 0 ? 1 : 0,
+          total: 1,
+          message: resUpd.updates.length > 0 ? `收到 ${resUpd.updates.length} 条回执` : "等待任务增量回执...",
+        }),
+        onWake: () => {
           touchActorSeen(store, ctx, leaderId);
           resUpd = taskService.getLeaderUpdates(leaderId, { ...updOpts, ackSeq: null });
-          if (hasProgress) {
-            ctx.onProgress({
-              progress: resUpd.updates.length > 0 ? 1 : 0,
-              total: 1,
-              message: resUpd.updates.length > 0 ? `收到 ${resUpd.updates.length} 条回执` : "等待任务增量回执...",
-            });
-          }
-          if (waitRes?.aborted || deadlineAc.signal.aborted || Date.now() >= deadline) break;
-        }
-      } finally {
-        clearTimeout(deadlineTimer);
-        if (signal) signal.removeEventListener("abort", onExtAbort);
-      }
+        },
+      });
     }
 
     const out = { ok: true, ...resUpd };
@@ -1242,47 +1232,23 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     const maxWait = Number(ctx.maxWaitSec) > 0 ? Number(ctx.maxWaitSec) : MAX_MCP_WAIT_SEC;
     const waitSec = clampWaitSec(args.wait_sec, maxWait);
     if (checked.pending_count === 0 && !checked.paused && waitSec > 0 && broker) {
-      const deadline = Date.now() + waitSec * 1000;
-      const hasProgress = typeof ctx.onProgress === "function";
-      let lastWaitSeq = broker.currentSeq();
-      const deadlineAc = new AbortController();
-      const onExtAbort = () => deadlineAc.abort();
-      if (signal) {
-        if (signal.aborted) deadlineAc.abort();
-        else signal.addEventListener("abort", onExtAbort, { once: true });
-      }
-      const deadlineTimer = setTimeout(() => deadlineAc.abort(), waitSec * 1000);
-      if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
-      try {
-        if (hasProgress) {
-          ctx.onProgress({ progress: 0, total: 1, message: "等待收件箱新任务..." });
-        }
-        while (checked.pending_count === 0 && !checked.paused && Date.now() < deadline && !signal?.aborted) {
-          const remainingSec = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
-          const sliceSec = hasProgress ? Math.min(remainingSec, 5) : remainingSec;
-          const waitRes = await broker.waitForChange({
-            scope: "agent",
-            sinceSeq: lastWaitSeq,
-            timeoutSec: sliceSec,
-            agentId: targetId,
-            signal: deadlineAc.signal,
-          });
-          lastWaitSeq = Math.max(lastWaitSeq, Number(waitRes?.seq || 0), broker.currentSeq());
+      await waitForBrokerCondition({
+        broker,
+        agentId: targetId,
+        waitSec,
+        signal,
+        onProgress: ctx.onProgress,
+        evaluate: () => ({
+          settled: checked.pending_count > 0 || Boolean(checked.paused),
+          progress: checked.pending_count > 0 ? 1 : 0,
+          total: 1,
+          message: checked.pending_count > 0 ? `收到 ${checked.pending_count} 条待办` : "等待收件箱新任务...",
+        }),
+        onWake: () => {
           store.touchAgentSeen(targetId);
           checked = taskService.checkAgentInbox(targetId);
-          if (hasProgress) {
-            ctx.onProgress({
-              progress: checked.pending_count > 0 ? 1 : 0,
-              total: 1,
-              message: checked.pending_count > 0 ? `收到 ${checked.pending_count} 条待办` : "等待收件箱新任务...",
-            });
-          }
-          if (waitRes?.aborted || deadlineAc.signal.aborted || Date.now() >= deadline) break;
-        }
-      } finally {
-        clearTimeout(deadlineTimer);
-        if (signal) signal.removeEventListener("abort", onExtAbort);
-      }
+        },
+      });
     }
 
     if (args.auto_claim && checked.tasks?.length > 0) {

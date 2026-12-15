@@ -2,7 +2,7 @@
 // 安全原则：先过滤危险协议、全部普通文本与属性严格 HTML 转义、禁止原始 HTML 注入；
 // 专为多 Agent 回复设计，保留标识符中的下划线（如 AH_API_TOKEN、to_agent_id）不被误判为斜体。
 
-function escapeHtml(str) {
+export function escapeHtml(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")

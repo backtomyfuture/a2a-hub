@@ -14,6 +14,7 @@ import {
   isEligibleCoordinatorAgent,
   isModelInAgentCatalog,
   normalizeModelPickerEntries,
+  parseCoordinatorGuardrails,
   renderAgentModelThinkingPair,
   renderModelPicker,
   renderThinkingSelect,
@@ -1111,24 +1112,23 @@ export function renderDispatchModal(root, refreshFn) {
         const singleTarget = targets.length === 1 ? agents.find((a) => a.id === targets[0]) || null : null;
         let coordinatorPayload;
         if (targets.length === 1 && isEligibleCoordinatorAgent(singleTarget) && fd.get("coordinator_enabled") === "1") {
-          const rawRounds = String(fd.get("coordinator_max_rounds") ?? "").trim();
-          const rawSubtasks = String(fd.get("coordinator_max_subtasks") ?? "").trim();
-          const maxRounds = rawRounds === "" ? 8 : Number(rawRounds);
-          const maxSubtasks = rawSubtasks === "" ? 12 : Number(rawSubtasks);
-          if (!Number.isInteger(maxRounds) || maxRounds < 2 || maxRounds > 20) {
-            showToast("最多自动唤醒轮次必须是 2 到 20 之间的整数", true);
+          let guardrails;
+          try {
+            guardrails = parseCoordinatorGuardrails({
+              rawRounds: fd.get("coordinator_max_rounds"),
+              rawSubtasks: fd.get("coordinator_max_subtasks"),
+              allowedAgents: fd.getAll("coordinator_allowed_agents"),
+              leaderId: singleTarget.id,
+            });
+          } catch (err) {
+            showToast(err.message, true);
             return;
           }
-          if (!Number.isInteger(maxSubtasks) || maxSubtasks < 1 || maxSubtasks > 50) {
-            showToast("累计子任务上限必须是 1 到 50 之间的整数", true);
-            return;
-          }
-          const allowedAgents = fd.getAll("coordinator_allowed_agents").map(String).filter((id) => id && id !== singleTarget.id);
           coordinatorPayload = {
             enabled: true,
-            max_rounds: maxRounds,
-            max_subtasks: maxSubtasks,
-            ...(allowedAgents.length ? { allowed_agents: [...new Set(allowedAgents)] } : {}),
+            max_rounds: guardrails.maxRounds,
+            max_subtasks: guardrails.maxSubtasks,
+            ...(guardrails.allowedAgents.length ? { allowed_agents: guardrails.allowedAgents } : {}),
           };
         }
         if (submitBtn) submitBtn.disabled = true;

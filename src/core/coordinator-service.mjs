@@ -2135,6 +2135,123 @@ export class CoordinatorService {
     return goalCombined ? `【原始协作目标】\n${goalCombined}` : "";
   }
 
+  // 从根任务初始附件与指定任务列表收集合法附件，并返回去重追加辅助器（_triggerNextRoundInTx 与 continueCoordinator 共用）。
+  _collectRoundAttachmentsState(freshRoot, sourceTasks) {
+    const allowedInitFileIds = new Set();
+    for (const att of freshRoot.attachments || []) {
+      const fid = extractHubFileId(att);
+      if (fid && this.store.getFileMeta(fid)) allowedInitFileIds.add(fid);
+    }
+    const attRes = this._collectValidSubtaskAttachments(sourceTasks, {
+      contextId: freshRoot.context_id,
+      allowedInitFileIds,
+    });
+    const trustedIds = new Set(attRes.trustedIds);
+    const nextAttachments = [...attRes.valid];
+    const attachedHubIds = new Set(nextAttachments.map((a) => extractHubFileId(a)).filter(Boolean));
+    const appendUniqueAttachment = (att) => {
+      if (!att) return;
+      const fid = extractHubFileId(att);
+      if (fid && attachedHubIds.has(fid)) return;
+      if (fid) attachedHubIds.add(fid);
+      nextAttachments.push(att);
+    };
+    return { trustedIds, nextAttachments, appendUniqueAttachment };
+  }
+
+  // 在单事务内构造并落库下一轮唤醒任务，并回写上一轮的 wakeup_task_id。
+  _createNextRoundTaskInTx({
+    freshRoot,
+    prevRoundTask,
+    leaderAgent,
+    resolvedDispatch,
+    nextRound,
+    maxRounds,
+    maxSubtasks,
+    totalSubtasks,
+    allowedAgents,
+    wakePolicy,
+    bodySections,
+    nextAttachments,
+    trustedIds,
+    now,
+  }) {
+    const nextTaskId = randomId("tsk");
+    const cleanBaseParams = stripUntrustedCoordinatorParams(freshRoot.params);
+    const nextTaskParams = {
+      ...cleanBaseParams,
+      coordinator: {
+        _origin: COORDINATOR_ORIGIN,
+        enabled: true,
+        root_task_id: freshRoot.id,
+        prev_round_task_id: prevRoundTask.id,
+        round: nextRound,
+        max_rounds: maxRounds,
+        max_subtasks: maxSubtasks,
+        allowed_agents: allowedAgents,
+        wake_policy: wakePolicy,
+        wakeup_task_id: null,
+      },
+    };
+
+    const chainCategory = classifyTaskCategory(freshRoot);
+    const guideText = this.buildRoundGuidance({
+      taskId: nextTaskId,
+      contextId: freshRoot.context_id,
+      coordinatorAgentId: leaderAgent.id,
+      round: nextRound,
+      maxRounds,
+      totalSubtasks,
+      maxSubtasks,
+      allowedAgents,
+      hadInitialAttachments: Array.isArray(freshRoot.attachments) && freshRoot.attachments.length > 0,
+      taskCategory: chainCategory,
+      now,
+    });
+    const bodyBeforeGuide = bodySections.filter(Boolean).join("\n\n");
+    // 为第 2..N 轮唤醒任务写入不可伪造的 guide_offset，避免伪造分隔符干扰指引剥离
+    nextTaskParams.coordinator.guide_offset = bodyBeforeGuide.length;
+    const nextInputText = bodyBeforeGuide ? `${bodyBeforeGuide}${guideText}` : guideText.trimStart();
+
+    const baseTitle = String(freshRoot.title || "").replace(/^\[第\d+轮\]\s*/, "").trim();
+    const nextTitle = `[第${nextRound}轮] ${baseTitle || freshRoot.context_id}`.slice(0, 140);
+
+    const createdTask = this.taskService._createTaskRecordInTx({
+      taskId: nextTaskId,
+      contextId: freshRoot.context_id,
+      parentTaskId: null,
+      runId: null,
+      stepIndex: null,
+      fromNode: String(freshRoot.from_node || "owner"),
+      agent: leaderAgent,
+      title: nextTitle,
+      inputText: nextInputText,
+      params: nextTaskParams,
+      attachments: nextAttachments,
+      fileIds: [...trustedIds],
+      model: resolvedDispatch.effective_model,
+      thinkingLevel: resolvedDispatch.effective_thinking,
+      priority: Number(freshRoot.priority || 5),
+      source: COORDINATOR_WAKEUP_SOURCE,
+      scheduleId: freshRoot.schedule_id ? String(freshRoot.schedule_id) : null,
+      maxRetries: Number(freshRoot.max_retries ?? 0),
+      timeoutSec: Number(freshRoot.timeout_sec || 600),
+      coordinatorSubtask: false,
+      now,
+    });
+
+    const prevCoord = prevRoundTask.params?.coordinator || {};
+    this._updateTaskParamsJson(prevRoundTask.id, {
+      ...(prevRoundTask.params && typeof prevRoundTask.params === "object" ? prevRoundTask.params : {}),
+      coordinator: {
+        ...prevCoord,
+        wakeup_task_id: nextTaskId,
+      },
+    });
+
+    return { nextTaskId, createdTask };
+  }
+
   // 在单事务（嵌套 SAVEPOINT + try/catch）内通过 TaskService._createTaskRecordInTx 统一落库唤醒任务；
   // 即使唤醒失败（如负责人中途被暂停/删除），绝不回滚刚终态的子任务，而是将协作链置为 failed 并清理孤儿磁盘文件。
   _triggerNextRoundInTx(rootTask, parentRoundTask, children, now = Date.now(), { rethrowUnexpected = false } = {}) {
@@ -2181,25 +2298,10 @@ export class CoordinatorService {
         });
 
         // 从 rootTask 的初始附件及本轮子任务提取合法附件与 trustedIds
-        const allowedInitFileIds = new Set();
-        for (const att of freshRoot.attachments || []) {
-          const fid = extractHubFileId(att);
-          if (fid && this.store.getFileMeta(fid)) allowedInitFileIds.add(fid);
-        }
-        const attRes = this._collectValidSubtaskAttachments(batchChildren, {
-          contextId: freshRoot.context_id,
-          allowedInitFileIds,
-        });
-        const trustedIds = new Set(attRes.trustedIds);
-        const nextAttachments = [...attRes.valid];
-        const attachedHubIds = new Set(nextAttachments.map((a) => extractHubFileId(a)).filter(Boolean));
-        const appendUniqueAttachment = (att) => {
-          if (!att) return;
-          const fid = extractHubFileId(att);
-          if (fid && attachedHubIds.has(fid)) return;
-          if (fid) attachedHubIds.add(fid);
-          nextAttachments.push(att);
-        };
+        const { trustedIds, nextAttachments, appendUniqueAttachment } = this._collectRoundAttachmentsState(
+          freshRoot,
+          batchChildren
+        );
 
         const roundNo = Number(freshParentCoord.round || 1);
         let roundSummaryInline = "";
@@ -2251,25 +2353,7 @@ export class CoordinatorService {
           roundSummaryInline = `【第 ${roundNo} 轮无子任务】上一轮尚未派出子任务，因机主中途补充了新指示而自动唤醒进入第 ${nextRound} 轮，请优先响应上方「机主中途补充指示」。`;
         }
 
-        const nextTaskId = randomId("tsk");
-        const cleanBaseParams = stripUntrustedCoordinatorParams(freshRoot.params);
         const wakePolicy = String(freshRootCoord.wake_policy || freshParentCoord.wake_policy || "all");
-        const nextTaskParams = {
-          ...cleanBaseParams,
-          coordinator: {
-            _origin: COORDINATOR_ORIGIN,
-            enabled: true,
-            root_task_id: freshRoot.id,
-            prev_round_task_id: freshParent.id,
-            round: nextRound,
-            max_rounds: maxRounds,
-            max_subtasks: maxSubtasks,
-            allowed_agents: allowedAgents,
-            wake_policy: wakePolicy,
-            wakeup_task_id: null,
-          },
-        };
-
         const goalSection = this._prepareGoalAndExtInline({
           freshRoot,
           trustedIds,
@@ -2290,70 +2374,28 @@ export class CoordinatorService {
             : rawPrevNote;
         const prevNoteSection = prevLeaderNote ? `【你上一轮的进度记录】\n${prevLeaderNote}` : "";
 
-        const chainCategory = classifyTaskCategory(freshRoot);
-        const guideText = this.buildRoundGuidance({
-          taskId: nextTaskId,
-          contextId: freshRoot.context_id,
-          coordinatorAgentId: leaderAgent.id,
-          round: nextRound,
-          maxRounds,
-          totalSubtasks: Number(freshRootCoord.total_subtasks || 0),
-          maxSubtasks,
-          allowedAgents,
-          hadInitialAttachments: Array.isArray(freshRoot.attachments) && freshRoot.attachments.length > 0,
-          taskCategory: chainCategory,
-          now,
-        });
-        const bodyBeforeGuide = [
-          goalSection,
-          ownerNotesSection,
-          priorLedger,
-          prevNoteSection,
-          roundSummaryInline,
-        ]
-          .filter(Boolean)
-          .join("\n\n");
-        // 为第 2..N 轮唤醒任务同样写入不可伪造的 guide_offset，避免伪造分隔符干扰指引剥离
-        nextTaskParams.coordinator.guide_offset = bodyBeforeGuide.length;
-        const nextInputText = bodyBeforeGuide ? `${bodyBeforeGuide}${guideText}` : guideText.trimStart();
-
-        const baseTitle = String(freshRoot.title || "").replace(/^\[第\d+轮\]\s*/, "").trim();
-        const nextTitle = `[第${nextRound}轮] ${baseTitle || freshRoot.context_id}`.slice(0, 140);
-        const chosenModel = resolvedDispatch.effective_model;
-        const chosenThinking = resolvedDispatch.effective_thinking;
-
         // 与首轮完全共用 TaskService._createTaskRecordInTx 落库、审批（always/require_approval）、附件授权与事件派发路径
-        const createdTask = this.taskService._createTaskRecordInTx({
-          taskId: nextTaskId,
-          contextId: freshRoot.context_id,
-          parentTaskId: null,
-          runId: null,
-          stepIndex: null,
-          fromNode: String(freshRoot.from_node || "owner"),
-          agent: leaderAgent,
-          title: nextTitle,
-          inputText: nextInputText,
-          params: nextTaskParams,
-          attachments: nextAttachments,
-          fileIds: [...trustedIds],
-          model: chosenModel,
-          thinkingLevel: chosenThinking,
-          priority: Number(freshRoot.priority || 5),
-          source: COORDINATOR_WAKEUP_SOURCE,
-          scheduleId: freshRoot.schedule_id ? String(freshRoot.schedule_id) : null,
-          maxRetries: Number(freshRoot.max_retries ?? 0),
-          timeoutSec: Number(freshRoot.timeout_sec || 600),
-          coordinatorSubtask: false,
+        const { nextTaskId, createdTask } = this._createNextRoundTaskInTx({
+          freshRoot,
+          prevRoundTask: freshParent,
+          leaderAgent,
+          resolvedDispatch,
+          nextRound,
+          maxRounds,
+          maxSubtasks,
+          totalSubtasks: Number(freshRootCoord.total_subtasks || 0),
+          allowedAgents,
+          wakePolicy,
+          bodySections: [
+            goalSection,
+            ownerNotesSection,
+            priorLedger,
+            prevNoteSection,
+            roundSummaryInline,
+          ],
+          nextAttachments,
+          trustedIds,
           now,
-        });
-
-        // 回写上一轮次任务 wakeup_task_id 与根任务链状态（同时消费清空 pending_owner_notes）
-        this._updateTaskParamsJson(freshParent.id, {
-          ...(freshParent.params && typeof freshParent.params === "object" ? freshParent.params : {}),
-          coordinator: {
-            ...freshParentCoord,
-            wakeup_task_id: nextTaskId,
-          },
         });
         const latestRootReload = this.store.getTask(freshRoot.id);
         const prevDeliveredSeqs =
@@ -3116,31 +3158,16 @@ export class CoordinatorService {
           ? [...freshRootCoord.allowed_agents]
           : null;
 
-        const allowedInitFileIds = new Set();
-        for (const att of freshRoot.attachments || []) {
-          const fid = extractHubFileId(att);
-          if (fid && this.store.getFileMeta(fid)) allowedInitFileIds.add(fid);
-        }
         // 仅直接携带初始任务与最近一轮（含其直属子任务）的合法附件，避免长链续跑一次灌入全部历史轮次附件；
         // 更早轮次的关键 .md 产出已通过【历史轮次速览】URI 索引且保持同上下文可访问。
         const prevDirectSubtasks = this._listDirectSubtasks(prevRoundTask.id);
         const recentAttTasks = freshRoot.id === prevRoundTask.id
           ? [freshRoot, ...prevDirectSubtasks]
           : [freshRoot, prevRoundTask, ...prevDirectSubtasks];
-        const attRes = this._collectValidSubtaskAttachments(recentAttTasks, {
-          contextId: freshRoot.context_id,
-          allowedInitFileIds,
-        });
-        const trustedIds = new Set(attRes.trustedIds);
-        const nextAttachments = [...attRes.valid];
-        const attachedHubIds = new Set(nextAttachments.map((a) => extractHubFileId(a)).filter(Boolean));
-        const appendUniqueAttachment = (att) => {
-          if (!att) return;
-          const fid = extractHubFileId(att);
-          if (fid && attachedHubIds.has(fid)) return;
-          if (fid) attachedHubIds.add(fid);
-          nextAttachments.push(att);
-        };
+        const { trustedIds, nextAttachments, appendUniqueAttachment } = this._collectRoundAttachmentsState(
+          freshRoot,
+          recentAttTasks
+        );
 
         const goalSection = this._prepareGoalAndExtInline({
           freshRoot,
@@ -3177,84 +3204,27 @@ export class CoordinatorService {
         ];
         const continueSection = continueLines.join("\n");
 
-        const nextTaskId = randomId("tsk");
-        const cleanBaseParams = stripUntrustedCoordinatorParams(freshRoot.params);
         const wakePolicy = String(freshRootCoord.wake_policy || "all");
-        const nextTaskParams = {
-          ...cleanBaseParams,
-          coordinator: {
-            _origin: COORDINATOR_ORIGIN,
-            enabled: true,
-            root_task_id: freshRoot.id,
-            prev_round_task_id: prevRoundTask.id,
-            round: nextRound,
-            max_rounds: nextMaxRounds,
-            max_subtasks: nextMaxSubtasks,
-            allowed_agents: allowedAgents,
-            wake_policy: wakePolicy,
-            wakeup_task_id: null,
-          },
-        };
-
-        const chainCategory = classifyTaskCategory(freshRoot);
-        const guideText = this.buildRoundGuidance({
-          taskId: nextTaskId,
-          contextId: freshRoot.context_id,
-          coordinatorAgentId: leaderAgent.id,
-          round: nextRound,
+        const { nextTaskId, createdTask } = this._createNextRoundTaskInTx({
+          freshRoot,
+          prevRoundTask,
+          leaderAgent,
+          resolvedDispatch,
+          nextRound,
           maxRounds: nextMaxRounds,
-          totalSubtasks: actualTotalSubtasks,
           maxSubtasks: nextMaxSubtasks,
+          totalSubtasks: actualTotalSubtasks,
           allowedAgents,
-          hadInitialAttachments: Array.isArray(freshRoot.attachments) && freshRoot.attachments.length > 0,
-          taskCategory: chainCategory,
+          wakePolicy,
+          bodySections: [
+            goalSection,
+            priorLedger,
+            prevConclusionSection,
+            continueSection,
+          ],
+          nextAttachments,
+          trustedIds,
           now,
-        });
-        const bodyBeforeGuide = [
-          goalSection,
-          priorLedger,
-          prevConclusionSection,
-          continueSection,
-        ]
-          .filter(Boolean)
-          .join("\n\n");
-        nextTaskParams.coordinator.guide_offset = bodyBeforeGuide.length;
-        const nextInputText = bodyBeforeGuide ? `${bodyBeforeGuide}${guideText}` : guideText.trimStart();
-
-        const baseTitle = String(freshRoot.title || "").replace(/^\[第\d+轮\]\s*/, "").trim();
-        const nextTitle = `[第${nextRound}轮] ${baseTitle || freshRoot.context_id}`.slice(0, 140);
-
-        const createdTask = this.taskService._createTaskRecordInTx({
-          taskId: nextTaskId,
-          contextId: freshRoot.context_id,
-          parentTaskId: null,
-          runId: null,
-          stepIndex: null,
-          fromNode: String(freshRoot.from_node || "owner"),
-          agent: leaderAgent,
-          title: nextTitle,
-          inputText: nextInputText,
-          params: nextTaskParams,
-          attachments: nextAttachments,
-          fileIds: [...trustedIds],
-          model: resolvedDispatch.effective_model,
-          thinkingLevel: resolvedDispatch.effective_thinking,
-          priority: Number(freshRoot.priority || 5),
-          source: COORDINATOR_WAKEUP_SOURCE,
-          scheduleId: freshRoot.schedule_id ? String(freshRoot.schedule_id) : null,
-          maxRetries: Number(freshRoot.max_retries ?? 0),
-          timeoutSec: Number(freshRoot.timeout_sec || 600),
-          coordinatorSubtask: false,
-          now,
-        });
-
-        const prevCoord = prevRoundTask.params?.coordinator || {};
-        this._updateTaskParamsJson(prevRoundTask.id, {
-          ...(prevRoundTask.params && typeof prevRoundTask.params === "object" ? prevRoundTask.params : {}),
-          coordinator: {
-            ...prevCoord,
-            wakeup_task_id: nextTaskId,
-          },
         });
 
         const latestRootReload = this.store.getTask(freshRoot.id);

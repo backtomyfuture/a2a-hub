@@ -8,6 +8,7 @@ import { execFile, spawn } from "node:child_process";
 import { expandCommandHomeTokens, findCliSpec, resolveSpecBinary } from "./cli-catalog.mjs";
 import { buildProcEnv, buildSpawnSpec, createLineStreamer, formatSpawnError, splitCommandLine } from "./proc.mjs";
 import { buildWorkerThinkingCommand } from "./receipt.mjs";
+import { shellQuote } from "./thinking.mjs";
 
 const REAPER_CAP_MS = 30_000;
 const ENTRY_KILL_GRACE_MS = 800;
@@ -199,14 +200,6 @@ export function killEntryProcess(
   }
 }
 
-function shellEscapeArg(val) {
-  const s = String(val ?? "");
-  if (process.platform === "win32") {
-    return `"${s.replace(/(\\*)"/g, (_, bs) => `${bs}${bs}\\"`).replace(/(\\+)$/, "$1$1")}"`;
-  }
-  return `'${s.replace(/'/g, "'\\''")}'`;
-}
-
 // 从 worker 命令模板提取安全的基础可执行文件与透传旗标，构造持久化进程启动命令。
 function buildWarmCommandString({ protocol, worker, model = "", thinkingLevel = "", sessionId = "", cwd = "", homeDir = os.homedir(), env = process.env }) {
   const rawTpl = String(worker?.warm_command || worker?.command || "").trim();
@@ -221,15 +214,15 @@ function buildWarmCommandString({ protocol, worker, model = "", thinkingLevel = 
   if (expandedTpl.includes("{bin}")) {
     const resolvedBin = (spec && resolveSpecBinary(spec)) || spec?.bin || worker?.key || "";
     if (!resolvedBin) return "";
-    expandedTpl = expandedTpl.replace(/\{bin\}/g, () => shellEscapeArg(resolvedBin));
+    expandedTpl = expandedTpl.replace(/\{bin\}/g, () => shellQuote(resolvedBin));
   }
 
   if (protocol === "ndjson-stdio") {
     // 剥离一次性运行占位符；保留 {model}/{cwd}（如模板显式使用了它们）。
     return expandedTpl
       .replace(/\{prompt_file\}|\{prompt\}|\{session\}|\{model_args\}|\{thinking_args\}/g, "")
-      .replace(/\{model\}/g, () => (model ? shellEscapeArg(model) : ""))
-      .replace(/\{cwd\}/g, () => (cwd ? shellEscapeArg(cwd) : ""))
+      .replace(/\{model\}/g, () => (model ? shellQuote(model) : ""))
+      .replace(/\{cwd\}/g, () => (cwd ? shellQuote(cwd) : ""))
       .replace(/\s{2,}/g, " ")
       .trim();
   }
@@ -286,7 +279,7 @@ function buildWarmCommandString({ protocol, worker, model = "", thinkingLevel = 
     if (sessionId) {
       finalArgs.push("--resume", sessionId);
     }
-    return finalArgs.map((a) => shellEscapeArg(a)).join(" ");
+    return finalArgs.map((a) => shellQuote(a)).join(" ");
   }
 
   return "";

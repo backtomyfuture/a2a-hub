@@ -914,69 +914,6 @@ const T3_THINKING_OPTION_KEYS = [
   "thinking",
 ];
 
-// 从 ~/.t3/caches/<provider>.json 实时解析指定模型的思考选项描述符（键名、类型、支持值列表）。
-// found=true && key="" 表示该模型已命中缓存且确认不支持任何思考选项（不应传 --option）；
-// found=false 表示本地无缓存或未命中该模型，交由调用方按 provider 兜底。
-export function resolveT3ModelThinkingOption(
-  provider,
-  model,
-  { homeDir = os.homedir(), env = process.env } = {}
-) {
-  const cleanProv = String(provider || "").trim();
-  const cleanModel = String(model || "").trim();
-  const notFound = { found: false, key: "", type: "", values: [] };
-  if (!cleanProv || !cleanModel || /[/\\]/.test(cleanProv) || cleanProv.includes("..")) {
-    return notFound;
-  }
-  const cachesDir = resolveT3CachesDir(homeDir, env);
-  let cache = readJsonIfExists(path.join(cachesDir, `${cleanProv}.json`), null);
-  if (!cache || typeof cache !== "object") {
-    try {
-      if (fs.existsSync(cachesDir)) {
-        for (const file of fs.readdirSync(cachesDir)) {
-          if (!file.endsWith(".json")) continue;
-          const cand = readJsonIfExists(path.join(cachesDir, file), null);
-          if (cand && typeof cand === "object" && String(cand.instanceId || "").trim() === cleanProv) {
-            cache = cand;
-            break;
-          }
-        }
-      }
-    } catch {
-      return notFound;
-    }
-  }
-  if (!cache || !Array.isArray(cache.models)) return notFound;
-
-  const entry = cache.models.find(
-    (item) => item && typeof item === "object" && String(item.slug || item.id || "").trim() === cleanModel
-  );
-  if (!entry) return notFound;
-
-  const descriptors = Array.isArray(entry.capabilities?.optionDescriptors)
-    ? entry.capabilities.optionDescriptors
-    : [];
-  let matched = null;
-  for (const keyName of T3_THINKING_OPTION_KEYS) {
-    const target = keyName.toLowerCase();
-    matched = descriptors.find(
-      (d) => d && typeof d === "object" && String(d.id || "").trim().toLowerCase() === target
-    );
-    if (matched) break;
-  }
-  if (!matched) {
-    return { found: true, key: "", type: "", values: [] };
-  }
-  const key = String(matched.id || "").trim();
-  const type = String(matched.type || "select").trim().toLowerCase() || "select";
-  const values = Array.isArray(matched.options)
-    ? matched.options
-        .map((o) => (typeof o === "string" ? o : String(o?.id || "")).trim())
-        .filter(Boolean)
-    : [];
-  return { found: true, key, type, values };
-}
-
 export function expandWorkerCwdPath(
   rawPath,
   { homeDir = os.homedir(), platform = process.platform, env = process.env, specKey = "" } = {}

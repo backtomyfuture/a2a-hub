@@ -10,6 +10,7 @@ import {
   copyText,
   escapeHtml,
   formatRelativeTime,
+  formatTelemetryDuration,
   isModelInAgentCatalog,
   normalizeModelPickerEntries,
   renderModelPicker,
@@ -31,17 +32,6 @@ const CATEGORY_LABELS = {
   quick: "快速问答",
   general: "通用任务",
 };
-
-function fmtTelMs(ms) {
-  const n = Number(ms);
-  if (!Number.isFinite(n) || n < 0) return "-";
-  if (n < 1000) return `${Math.round(n)}ms`;
-  const sec = n / 1000;
-  if (sec < 60) return `${sec >= 10 ? Math.round(sec) : sec.toFixed(1)}s`;
-  const min = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
-  return rem ? `${min}m${rem}s` : `${min}m`;
-}
 
 function renderAgentTelemetrySection(agent) {
   const tel = agent?.telemetry;
@@ -68,8 +58,8 @@ function renderAgentTelemetrySection(agent) {
       <div class="telemetry-grid">
         <div class="telemetry-stat"><span class="muted">样本数</span><strong>${Number(tel.sample_count)}</strong></div>
         <div class="telemetry-stat"><span class="muted">一次通过率</span><strong>${ratePct}</strong></div>
-        <div class="telemetry-stat"><span class="muted">执行 p50 / p95</span><strong>${fmtTelMs(tel.exec_p50_ms)} / ${fmtTelMs(tel.exec_p95_ms)}</strong></div>
-        <div class="telemetry-stat"><span class="muted">接单 p50</span><strong>${fmtTelMs(tel.pickup_p50_ms)}</strong></div>
+        <div class="telemetry-stat"><span class="muted">执行 p50 / p95</span><strong>${formatTelemetryDuration(tel.exec_p50_ms)} / ${formatTelemetryDuration(tel.exec_p95_ms)}</strong></div>
+        <div class="telemetry-stat"><span class="muted">接单 p50</span><strong>${formatTelemetryDuration(tel.pickup_p50_ms)}</strong></div>
       </div>
       ${
         byCat.length
@@ -81,7 +71,7 @@ function renderAgentTelemetrySection(agent) {
                     ? `${Math.round(Number(catRate) * 100)}%`
                     : "-";
                   const catLabel = CATEGORY_LABELS[cat] || cat;
-                  return `<span class="chip chip-telemetry">${escapeHtml(catLabel)} · ${Number(stats.sample_count)}次 · ${catPct} · p50 ${fmtTelMs(stats.exec_p50_ms)}</span>`;
+                  return `<span class="chip chip-telemetry">${escapeHtml(catLabel)} · ${Number(stats.sample_count)}次 · ${catPct} · p50 ${formatTelemetryDuration(stats.exec_p50_ms)}</span>`;
                 })
                 .join("")}
             </div>`

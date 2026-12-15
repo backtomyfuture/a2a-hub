@@ -1,5 +1,12 @@
 import { agentAvatar, agentStatusOf, uiIcon } from "../icons.js";
-import { agentDisplayModelInfo, agentSourceLabel, escapeHtml, formatRelativeTime, stateLabel } from "../utils.js";
+import {
+  agentDisplayModelInfo,
+  agentSourceLabel,
+  escapeHtml,
+  formatRelativeTime,
+  formatTelemetryDuration,
+  stateLabel,
+} from "../utils.js";
 
 const LIVE_STATE_PRIORITY = {
   working: 0,
@@ -54,17 +61,6 @@ function renderLiveTaskBanner(live) {
     return `<div class="agent-running is-warn truncate"><span class="status-dot is-warn"></span>${escapeHtml(stateLabel(live.state))}：${escapeHtml(live.title)}${extra}</div>`;
   }
   return `<div class="agent-running is-queued truncate"><span class="status-dot is-idle"></span>排队中：${escapeHtml(live.title)}${extra}</div>`;
-}
-
-function formatTelemetryDuration(ms) {
-  const n = Number(ms);
-  if (!Number.isFinite(n) || n < 0) return "-";
-  if (n < 1000) return `${Math.round(n)}ms`;
-  const sec = n / 1000;
-  if (sec < 60) return `${sec >= 10 ? Math.round(sec) : sec.toFixed(1)}s`;
-  const min = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
-  return rem ? `${min}m${rem}s` : `${min}m`;
 }
 
 export function renderAgentCard(agent, tasks = [], options = {}) {
