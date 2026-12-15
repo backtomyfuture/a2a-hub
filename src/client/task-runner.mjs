@@ -37,7 +37,7 @@ export function collectTaskAttachments(task) {
   return deduped;
 }
 
-export function sleepAbortable(ms, signal) {
+export function sleepAbortable(ms, signal, { unref = false } = {}) {
   if (!ms || ms <= 0 || signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
     const onAbort = () => {
@@ -48,7 +48,9 @@ export function sleepAbortable(ms, signal) {
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
-    if (typeof timer.unref === "function") timer.unref();
+    // 默认保持 ref，避免守护进程在退避重试/暂停等待且无其他活跃句柄时被 Node 静默以退出码 0 终止；
+    // 调用 stop() 时会通过 signal.abort() 立刻 clearTimeout 放行，仅 stop() 自身竞态兜底显式传 unref=true。
+    if (unref && typeof timer.unref === "function") timer.unref();
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }

@@ -777,21 +777,6 @@ export function applyV6PerfIndexesAndFtsMigration(db) {
 // 供所有版本库（含既有 v6 库）在列迁移完成后幂等补齐依赖扩展列或 JSON 表达式的索引。
 // 建 JSON 表达式索引前先清洗历史坏 JSON 行，且每条索引独立容错，确保绝不阻断 Hub 启动。
 export function ensurePhase7Indexes(db) {
-  const missingAny = !db
-    .prepare(
-      "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_unresolved_failed'"
-    )
-    .get() ||
-    !db
-      .prepare(
-        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_request_id'"
-      )
-      .get();
-
-  try {
-    db.exec("UPDATE messages SET data_json = '{}' WHERE json_valid(data_json) = 0;");
-  } catch {}
-
   const stmts = [
     ["idx_messages_task_kind", "CREATE INDEX IF NOT EXISTS idx_messages_task_kind ON messages(task_id, kind, id ASC);"],
     [
@@ -805,7 +790,25 @@ export function ensurePhase7Indexes(db) {
     ],
   ];
 
-  for (const [name, sql] of stmts) {
+  const existing = new Set(
+    db
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (${stmts.map(() => "?").join(", ")})`
+      )
+      .all(...stmts.map(([name]) => name))
+      .map((r) => r.name)
+  );
+  const missing = stmts.filter(([name]) => !existing.has(name));
+  // 四条索引均已存在时直接返回，避免每次冷启动都对 messages 做全表 json_valid 扫描与 ANALYZE。
+  if (missing.length === 0) return;
+
+  if (missing.some(([name]) => name === "idx_messages_request_id")) {
+    try {
+      db.exec("UPDATE messages SET data_json = '{}' WHERE json_valid(data_json) = 0;");
+    } catch {}
+  }
+
+  for (const [name, sql] of missing) {
     try {
       db.exec(sql);
     } catch (err) {
@@ -815,9 +818,7 @@ export function ensurePhase7Indexes(db) {
     }
   }
 
-  if (missingAny) {
-    try {
-      db.exec("ANALYZE;");
-    } catch {}
-  }
+  try {
+    db.exec("ANALYZE;");
+  } catch {}
 }

@@ -27,7 +27,7 @@ claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
   - `POST /api/v1/mcp` handles JSON-RPC 2.0 requests.
   - `GET /api/v1/mcp` returns `405 Method Not Allowed` only when `Accept` requests `text/event-stream` without `application/json`; otherwise it returns a protocol-probe JSON payload.
   - `DELETE /api/v1/mcp` terminates the active controller session.
-- **Revocation**: Revoke any OAuth grant immediately in the Web Console under **Settings → External controllers** or inside an agent's detail drawer.
+- **Revocation**: Revoke any OAuth grant immediately in the Web Console under **Settings → MCP Access (已授权的客户端)** or inside an agent's detail drawer.
 
 > All 7 pure-MCP presets (Generic MCP, AutoClaw, Gemini Desktop, Amazon Quick, Grok Bot, Instinct, and Today AI) use this single-track MCP onboarding flow.
 

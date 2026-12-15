@@ -2,7 +2,7 @@
 # a2a-hub 一行安装与部署（无需事先 git clone / 安装 Node）：
 #   1) 全新 Mac / Linux 一键安装并启动独立 Hub：
 #      curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --hub
-#   2) 全新电脑一键安装并接入已有 Hub（自动装 Node 24 + ah + 探测 26 种 CLI + 后台自启）：
+#   2) 全新电脑一键安装并接入已有 Hub（自动装 Node 24 + ah + 探测 27 种 CLI + 后台自启）：
 #      curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh -s -- --join "http://<token>@<hub-ip>:8787" --device mac-mini
 #   3) 仅安装命令行工具（不立即配置）：
 #      curl -fsSL https://raw.githubusercontent.com/backtomyfuture/a2a-hub/main/install.sh | sh

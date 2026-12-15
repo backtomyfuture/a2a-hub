@@ -453,7 +453,8 @@ export class DeviceDaemon {
     this.execFileSyncFn = execFileSyncFn;
     const cfg = loadConfigJson(configDir);
     this.deviceId = sanitizeSlug(deviceId || cfg.deviceId || os.hostname(), "device");
-    this.hubUrl = String(hubUrl || cfg.hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
+    // 外部注入自定义 client 且未显式给出 hubUrl/baseUrl 时留空，避免“已连接”日志误拼本机默认地址
+    this.hubUrl = String(hubUrl || cfg.hubUrl || client?.baseUrl || (client ? "" : "http://127.0.0.1:8787")).replace(/\/+$/, "");
     this.token = resolveClientToken(configDir, { explicitToken: token, prefer: "device" });
     this.client = client || new GatewayClient(this.hubUrl, { token: this.token });
     // 未显式传参时优先以本机 config.json 为唯一权威，缺失则回落默认 4
@@ -2340,8 +2341,8 @@ export class DeviceDaemon {
       this._slotWaiters.add(done);
       this._pollAbort.signal.addEventListener("abort", done, { once: true });
       if (maxWaitMs > 0) {
+        // 保持 ref，防止无在途子任务时（如跳过待办退避）事件循环空转静默退出；stop() 会通过 _pollAbort 立刻 clearTimeout。
         timer = setTimeout(done, maxWaitMs);
-        if (typeof timer.unref === "function") timer.unref();
       }
     });
   }
@@ -2570,9 +2571,11 @@ export class DeviceDaemon {
 
     // 启动期等待 Hub 就绪并完成首次名片同步（带指数退避与抖动，不因暂时连不上而崩溃退出）
     let syncErrCount = 0;
+    let initialSynced = false;
     while (this._running) {
       try {
         await this.syncNow();
+        initialSynced = true;
         break;
       } catch (err) {
         if (!this._running || this._pollAbort.signal.aborted) break;
@@ -2581,6 +2584,12 @@ export class DeviceDaemon {
         this.logger.warn?.(`[device-daemon] 同步失败，${waitMs}ms 后重试: ${err?.message || err}`);
         await sleepAbortable(waitMs, this._pollAbort.signal);
       }
+    }
+
+    if (this._running && initialSynced) {
+      // 仅在首次 syncNow 真正成功后才输出“已连接”，避免 Hub 不可达时制造假在线假象
+      const targetSuffix = this.hubUrl ? ` -> ${this.hubUrl}` : "";
+      (this.logger.info || this.logger.log)?.(`✓ 设备节点 ${this.deviceId} 已连接${targetSuffix}`);
     }
 
     if (this._running) {
@@ -2620,11 +2629,10 @@ export class DeviceDaemon {
       try {
         // 并发槽位已满时不重复领单，切换至 control_only 长轮询，兼顾毫秒级取消/纠偏触达与 slot 释放即时回切 full
         if (this._activeTasks.size >= this.maxConcurrent) {
-          if (hadPollDisconnect) {
-            if (this._shouldSyncOnReconnect(pollErrCount)) {
-              await this.syncNow();
-            }
+          if (hadPollDisconnect && this._shouldSyncOnReconnect(pollErrCount)) {
+            await this.syncNow();
             hadPollDisconnect = false;
+            (this.logger.info || this.logger.log)?.(`[device-daemon] 设备节点 ${this.deviceId} 连接已恢复`);
           }
           await this._flushLocalConfigChanges({ awaitSync: false });
           const slotFreeAbort = new AbortController();
@@ -2645,6 +2653,10 @@ export class DeviceDaemon {
               signal: AbortSignal.any([this._pollAbort.signal, slotFreeAbort.signal]),
             });
             pollErrCount = 0;
+            if (hadPollDisconnect) {
+              hadPollDisconnect = false;
+              (this.logger.info || this.logger.log)?.(`[device-daemon] 设备节点 ${this.deviceId} 连接已恢复`);
+            }
             const elapsedMs = Date.now() - startedAt;
             const applied = await this._applyControlSignals(controlRes);
             // 通用防空转保险：无论新旧 Hub、设备暂停或遇到无法消费的信令，只要极短时间内返回且未产生任何进展就走退避等待
@@ -2683,14 +2695,17 @@ export class DeviceDaemon {
           continue;
         }
         idleControlStreak = 0;
-        if (hadPollDisconnect) {
-          if (this._shouldSyncOnReconnect(pollErrCount)) {
-            await this.syncNow();
-          }
+        if (hadPollDisconnect && this._shouldSyncOnReconnect(pollErrCount)) {
+          await this.syncNow();
           hadPollDisconnect = false;
+          (this.logger.info || this.logger.log)?.(`[device-daemon] 设备节点 ${this.deviceId} 连接已恢复`);
         }
         const started = await this.runOnce();
         pollErrCount = 0;
+        if (hadPollDisconnect) {
+          hadPollDisconnect = false;
+          (this.logger.info || this.logger.log)?.(`[device-daemon] 设备节点 ${this.deviceId} 连接已恢复`);
+        }
         if (this._lastPollState.paused) {
           skipStreak = 0;
           await sleepAbortable(2000, this._pollAbort.signal);
@@ -2781,7 +2796,7 @@ export class DeviceDaemon {
     const allDone = Promise.allSettled(pending);
     if (!Number.isFinite(graceMs) || graceMs <= 0) {
       this._taskAbort.abort();
-      await Promise.race([allDone, sleepAbortable(500)]);
+      await Promise.race([allDone, sleepAbortable(500, null, { unref: true })]);
       await this.warmPool?.stopAll?.();
       return;
     }
@@ -2789,13 +2804,13 @@ export class DeviceDaemon {
     let timedOut = false;
     await Promise.race([
       allDone,
-      sleepAbortable(graceMs).then(() => {
+      sleepAbortable(graceMs, null, { unref: true }).then(() => {
         timedOut = true;
       }),
     ]);
     if (timedOut && this._activeTasks.size > 0) {
       this._taskAbort.abort();
-      await Promise.race([allDone, sleepAbortable(500)]);
+      await Promise.race([allDone, sleepAbortable(500, null, { unref: true })]);
     }
     await this.warmPool?.stopAll?.();
   }

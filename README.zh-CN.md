@@ -107,7 +107,7 @@ claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
 
 ### 3. 挂载电脑并派发任务
 
-- **挂载其他电脑**：在控制台 **「接入 Agent / 电脑」 → 「挂载一台电脑」** 生成一条零前置融合命令（或直接运行 `ah join <Hub 地址>`）。
+- **挂载其他电脑**：在控制台 **「接入 Agent / 电脑」 → 「连接一台电脑」** 生成一条零前置融合命令（或直接运行 `ah join <Hub 地址>`）。
 - **说一句话派单**：在控制台、`ah task create`，或让 Claude Code / Cursor 调用 `a2a_dispatch_task`，向本机 Codex、Claude Code 与云端 Agent 并行扇出任务。
 
 ---
