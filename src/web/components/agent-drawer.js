@@ -126,8 +126,14 @@ export function renderAgentDrawer(root, refreshFn) {
   const readonlyFields = new Set(Array.isArray(agent.readonly_fields) ? agent.readonly_fields : []);
   const ro = (field) => (readonlyFields.has(field) ? "disabled" : "");
   const syncHint = readonlyFields.size
-    ? `<div class="muted" style="font-size:12px;padding:6px 8px;background:var(--bg);border-radius:6px">带锁定的字段由 ${escapeHtml(agent.device_name || "所属电脑")} 上的 workers.json 管理，请在该电脑上修改，中台仅可编辑备注、默认模型与思考等级。</div>`
+    ? `<div class="muted" style="font-size:12px;padding:6px 8px;background:var(--bg);border-radius:6px">${
+        isScript
+          ? `该快捷命令运行在「${escapeHtml(agent.device_name || "所属电脑")}」上，需在该电脑由本机 AI 助手或 ah workers 命令修改，中台仅可编辑私人备注。`
+          : `带锁定的字段由 ${escapeHtml(agent.device_name || "所属电脑")} 上的 workers.json 管理，请在该电脑上修改，中台仅可编辑备注、默认模型与思考等级。`
+      }</div>`
     : "";
+  const scriptApprovalEffective = isScript && agent.approval_policy === "risk" ? "always" : agent.approval_policy;
+  const drawerScriptAiGuide = `请帮我修改${agent.is_local_worker ? "本机" : `电脑「${agent.device_name || agent.device_id || "对应电脑"}」`}的快捷命令「${agent.worker_key || agent.name}」（如需加参数或裁剪返回字段，可在 ~/.a2a-hub/scripts/ 维护薄脚本，并用 ah workers add --kind script --key ${agent.worker_key || "<key>"} ... --test 试跑校验后保存）。`;
   const oauthGrants = !isDeviceWorker && Array.isArray(agent.oauth_grants) ? agent.oauth_grants : [];
   const tplMeta = !isDeviceWorker ? (store.templates || []).find((t) => t.id === agent.platform) : null;
   const isMcpTemplate = tplMeta?.connect_mode === "mcp";
@@ -236,11 +242,18 @@ export function renderAgentDrawer(root, refreshFn) {
             }
             <label class="field">
               <span>安全确认策略</span>
-              <select name="approval_policy" ${ro("approval_policy")}>
-                <option value="never" ${agent.approval_policy === "never" ? "selected" : ""}>直接执行（不额外确认）</option>
-                <option value="risk" ${agent.approval_policy === "risk" ? "selected" : ""}>敏感操作先问我</option>
-                <option value="always" ${agent.approval_policy === "always" ? "selected" : ""}>每次执行前都问我</option>
-              </select>
+              ${
+                isScript
+                  ? `<select name="approval_policy" ${ro("approval_policy")}>
+                      <option value="never" ${scriptApprovalEffective === "never" ? "selected" : ""}>直接执行（推荐用于只读查询/通知）</option>
+                      <option value="always" ${scriptApprovalEffective === "always" ? "selected" : ""}>每次执行前都问我（推荐用于修改/重启/发送等写操作）</option>
+                    </select>`
+                  : `<select name="approval_policy" ${ro("approval_policy")}>
+                      <option value="never" ${agent.approval_policy === "never" ? "selected" : ""}>直接执行（不额外确认）</option>
+                      <option value="risk" ${agent.approval_policy === "risk" ? "selected" : ""}>敏感操作先问我</option>
+                      <option value="always" ${agent.approval_policy === "always" ? "selected" : ""}>每次执行前都问我</option>
+                    </select>`
+              }
             </label>
           </div>
           ${
@@ -263,8 +276,12 @@ export function renderAgentDrawer(root, refreshFn) {
                             return `<div style="font-size:12px"><span class="mono" style="font-weight:600">${escapeHtml(k)}</span> <span class="muted">(${escapeHtml(extra)})</span>${spec?.description ? `<div class="muted" style="font-size:11px">${escapeHtml(spec.description)}</div>` : ""}</div>`;
                           })
                           .join("")}</div>`
-                      : `<div class="muted" style="font-size:12px">无参数（点运行直接执行）。如需传参，请在所属电脑 workers.json 配置 args_schema 白名单。</div>`
+                      : `<div class="muted" style="font-size:12px">无参数（点运行直接执行）。如需补充或调整输入参数，可复制下方引导语让本机 AI 助手帮你配置。</div>`
                   }
+                  <div class="row-between" style="gap:8px;margin-top:6px;padding-top:8px;border-top:1px solid var(--border)">
+                    <span class="muted" style="font-size:11px">不懂命令行？复制这句话让本机 AI 助手帮你建/改参数</span>
+                    <button type="button" class="btn btn-secondary btn-sm" id="drawer-copy-script-ai-guide">复制引导语</button>
+                  </div>
                 </div>`
               : `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
                   <div class="field">
@@ -436,6 +453,9 @@ export function renderAgentDrawer(root, refreshFn) {
     setState({ selectedAgentId: null });
   });
   root.querySelector("#drawer-close-btn")?.addEventListener("click", () => setState({ selectedAgentId: null }));
+  root.querySelector("#drawer-copy-script-ai-guide")?.addEventListener("click", () => {
+    copyText(drawerScriptAiGuide, "已复制本机 AI 引导语，发给本机 AI 助手即可");
+  });
 
   root.querySelector("#drawer-toggle-enabled")?.addEventListener("click", async () => {
     try {

@@ -388,11 +388,12 @@ export class GatewayClient {
     });
   }
 
-  requestAuth(taskId, { reason, commandPreview = "", riskLevel = "high", data = {}, claimToken, claim_token, signal = null } = {}) {
+  requestAuth(taskId, { reason, commandPreview = "", actionSummary = "", riskLevel = "high", data = {}, claimToken, claim_token, signal = null } = {}) {
     return this.requestWithTransientRetry("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/auth`, {
       body: withClaimToken({
         reason,
         command_preview: commandPreview,
+        ...(actionSummary ? { action_summary: actionSummary } : {}),
         risk_level: riskLevel,
         data,
       }, claimToken, claim_token),

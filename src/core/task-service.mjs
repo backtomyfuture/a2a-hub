@@ -9,7 +9,12 @@ import { extractHubFileId } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
 import { assertTargetDispatchable } from "./run-runtime.mjs";
-import { isScriptWorker, validateScriptInputs } from "./script-worker.mjs";
+import {
+  formatScriptInputsPreview,
+  isScriptWorker,
+  scriptRequiresApproval,
+  validateScriptInputs,
+} from "./script-worker.mjs";
 import {
   COORDINATOR_ORIGIN,
   COORDINATOR_ROOT_SOURCE,
@@ -318,7 +323,11 @@ export class TaskService {
     coordinatorSubtask = false,
     now = Date.now(),
   }) {
-    const requirePreflight = agent.approval_policy === "always" || Boolean(params?.require_approval);
+    const isScript = isScriptWorker(agent);
+    const isPolicyAlways = isScript
+      ? scriptRequiresApproval(agent)
+      : agent.approval_policy === "always";
+    const requirePreflight = isPolicyAlways || Boolean(params?.require_approval);
     const initialState = requirePreflight ? "auth-required" : "submitted";
     const seq = this.store.nextSeq();
 
@@ -385,22 +394,53 @@ export class TaskService {
       });
     }
 
+    let authReasonSummary = requirePreflight ? "执行前需机主签名确认" : undefined;
     if (requirePreflight) {
       const authRequestId = randomId("req");
-      const isPolicyAlways = agent.approval_policy === "always";
+      const scriptInputs = isScript && params?.inputs && typeof params.inputs === "object" && !Array.isArray(params.inputs)
+        ? params.inputs
+        : {};
+      const inputsPreview = isScript ? formatScriptInputsPreview(scriptInputs, { maxLen: 280 }) : "";
+      const scriptActionSummary = isScript
+        ? (inputsPreview
+            ? `快捷命令「${agent.name}」参数：${inputsPreview}`
+            : `快捷命令「${agent.name}」（无额外参数）`)
+        : "";
+      const scriptCommandPreview = isScript
+        ? (inputsPreview
+            ? `参数: ${inputsPreview}`
+            : `快捷命令: ${agent.name}（无额外参数）`)
+        : "";
+      if (isScript && inputsPreview) {
+        authReasonSummary = `执行前需机主签名确认（参数：${inputsPreview.slice(0, 120)}）`;
+      }
       this.store.appendMessage({
         task_id: taskId,
         context_id: String(contextId),
         from_node: "hub",
         kind: "auth_request",
-        body: isPolicyAlways
-          ? `Agent「${agent.name}」配置为执行前需机主审批`
-          : `该任务要求执行前需机主审批（require_approval）`,
+        body: isScript
+          ? (isPolicyAlways
+              ? `快捷命令「${agent.name}」配置为执行前需机主审批${inputsPreview ? `（参数：${inputsPreview}）` : "（无额外参数）"}`
+              : `该快捷命令任务要求执行前需机主审批${inputsPreview ? `（参数：${inputsPreview}）` : "（无额外参数）"}`)
+          : (isPolicyAlways
+              ? `Agent「${agent.name}」配置为执行前需机主审批`
+              : `该任务要求执行前需机主审批（require_approval）`),
         data: {
           request_id: authRequestId,
-          reason: isPolicyAlways ? "预检审批策略（approval_policy=always）" : "任务显式要求执行前审批（require_approval）",
+          reason: isPolicyAlways
+            ? (isScript ? `快捷命令「${agent.name}」配置为每次执行前确认（approval_policy=always）` : "预检审批策略（approval_policy=always）")
+            : "任务显式要求执行前审批（require_approval）",
           risk_level: "preflight",
           title: String(title || ""),
+          ...(isScript
+            ? {
+                worker_kind: "script",
+                inputs: scriptInputs,
+                action_summary: scriptActionSummary.slice(0, 300),
+                command_preview: scriptCommandPreview.slice(0, 300),
+              }
+            : {}),
         },
         created_at: now,
       });
@@ -417,7 +457,7 @@ export class TaskService {
       deviceId: agent.device_id ?? null,
       state: initialState,
       title: String(title || ""),
-      reason: requirePreflight ? "执行前需机主签名确认" : undefined,
+      reason: authReasonSummary,
       messageId: dispatchMsg.id,
       ...(coordinatorSubtask ? { coordinatorSubtask: true } : {}),
     });
@@ -1892,7 +1932,7 @@ export class TaskService {
       const hadAuthRequest = prevMsgs.some((m) => m.kind === "auth_request");
       // 安全边界：任务若已走过机主审批或目标策略为 always，非机主（如 Leader）补答可能注入新指令，
       // 必须作废旧审批并重新生成新 request_id 交由机主确认，防止复用旧审批决定绕过审批。
-      const needsReauth = !isOwner && (ag?.approval_policy === "always" || hadAuthRequest);
+      const needsReauth = !isOwner && (ag?.approval_policy === "always" || scriptRequiresApproval(ag) || hadAuthRequest);
       const nextState = needsReauth ? "auth-required" : "submitted";
 
       this._stmt(`

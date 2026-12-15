@@ -30,6 +30,8 @@ export function renderAddWorkerModal(root, refreshFn) {
   const presets = store.workerPresets || [];
   const isLocal = Boolean(device?.is_local);
   const isScript = workerKindDraft === "script";
+  const scriptGuideTarget = isLocal ? "本机" : `电脑「${device?.name || deviceId}」`;
+  const scriptAiGuidePrompt = `请帮我在${scriptGuideTarget}把「<描述你要自动化的操作或脚本>」接入 a2a-hub 快捷命令：1) 如需裁剪敏感字段或限制条数，先在 ~/.a2a-hub/scripts/ 写薄包装脚本；2) 用 ah workers add --kind script ... --test 试跑校验通过后再写入配置；3) 只读查询设 --approval never，写操作/外发提醒设 --approval always。`;
 
   root.innerHTML = `
     <div class="modal-backdrop" data-worker-modal-backdrop>
@@ -40,7 +42,7 @@ export function renderAddWorkerModal(root, refreshFn) {
             <div class="muted" style="font-size:12px">
               ${
                 isScript
-                  ? (isLocal ? "本机固定脚本（零 Token 直跑）：保存后写入 workers.json 并立即上线。" : "远端电脑的快捷命令请在对应电脑的 ~/.a2a-hub/workers.json 中配置 kind: \"script\"。")
+                  ? (isLocal ? "把常用命令行动作做成零 Token 快捷卡片，保存后即可随时一键运行。" : "远端电脑的快捷命令建议复制下方引导语让本机 AI 助手帮你建好并试跑。")
                   : (isLocal ? "本机设备：保存后立即写入 workers.json 并上线为可调度卡片。" : "远端电脑：安全边界禁止远程写执行命令，将为你生成一条本地命令行指令。")
               }
             </div>
@@ -70,6 +72,15 @@ export function renderAddWorkerModal(root, refreshFn) {
             ${
               isScript
                 ? `
+              <div class="card stack-sm" style="padding:10px 12px;background:var(--bg)">
+                <div class="row-between" style="gap:8px">
+                  <strong style="font-size:12px">不懂命令行？复制这句话让本机 AI 助手帮你建</strong>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-script-ai-guide">复制引导语</button>
+                </div>
+                <div class="muted" style="font-size:11px">可自动编写薄脚本、设置参数并试跑验通，不用自己研究配置格式；也可以直接在下方表单手动填写。</div>
+                <div class="code-box" style="font-size:11px;user-select:all">${escapeHtml(scriptAiGuidePrompt)}</div>
+              </div>
+
               <label class="field">
                 <span>命令名称 *</span>
                 <input type="text" name="name" placeholder="例如：查企业微信打卡 / 发 Bark 提醒" required />
@@ -77,15 +88,14 @@ export function renderAddWorkerModal(root, refreshFn) {
 
               <label class="field">
                 <span>要运行的脚本或命令（禁用 shell 管道） *</span>
-                <input type="text" name="command" placeholder="例如：/opt/homebrew/bin/uv run ~/.agents/skills/wecom-checkin/scripts/check_attendance.py" required />
+                <input type="text" name="command" placeholder="例如：/opt/homebrew/bin/uv run ~/.a2a-hub/scripts/checkin.py" required />
               </label>
 
               <label class="field">
                 <span>执行前要不要问我</span>
                 <select name="approval_policy">
                   <option value="never">直接执行（推荐用于只读查询/通知）</option>
-                  <option value="risk">敏感参数先问我</option>
-                  <option value="always">每次执行前都问我</option>
+                  <option value="always">每次执行前都问我（推荐用于修改/重启/发送等写操作）</option>
                 </select>
               </label>
 
@@ -105,7 +115,7 @@ export function renderAddWorkerModal(root, refreshFn) {
                       </select>
                     </label>
                   </div>
-                  <div class="muted" style="font-size:11px">如需白名单传参（args_schema），请在所属电脑 ~/.a2a-hub/workers.json 中配置。</div>
+                  <div class="muted" style="font-size:11px">如需配置输入参数（args_schema）与自动试跑校验，推荐直接复制上方引导语交给本机 AI 助手完成。</div>
                   <label class="field">
                     <span>用途说明（给 Muse 或你自己看）</span>
                     <textarea name="summary" rows="2" placeholder="用大白话说明它干什么、返回什么..."></textarea>
@@ -221,6 +231,9 @@ export function renderAddWorkerModal(root, refreshFn) {
   root.querySelector("#btn-close-worker-cli")?.addEventListener("click", closeModal);
   root.querySelector("#btn-copy-worker-cli")?.addEventListener("click", () => {
     copyText(remoteCliCommand, `已复制${isScript ? "快捷命令" : " Worker "}添加命令`);
+  });
+  root.querySelector("#btn-copy-script-ai-guide")?.addEventListener("click", () => {
+    copyText(scriptAiGuidePrompt, "已复制本机 AI 引导语，发给本机 AI 助手即可");
   });
   root.querySelectorAll("[data-worker-kind-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {

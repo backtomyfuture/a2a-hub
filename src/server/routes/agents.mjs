@@ -11,6 +11,7 @@ import {
 } from "../../templates/index.mjs";
 import { assertCapabilityDispatch } from "../../core/capability-card.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
+import { isScriptWorker, normalizeScriptApprovalPolicy } from "../../core/script-worker.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
 import { changedDeviceSyncedFields, DEVICE_SYNCED_FIELDS, isRemoteDeviceWorker } from "../../core/device-sync-fields.mjs";
 import {
@@ -274,6 +275,16 @@ export async function handleAgentRoutes(ctx) {
       if (!existing) return sendError(res, 404, "Agent 不存在", "not_found");
       if (existing.kind === "controller") {
         return sendError(res, 400, "控制端请通过撤销授权接口管理，不可修改配置", "controller_forbidden");
+      }
+      if (isScriptWorker(existing) && patch.approval_policy !== undefined) {
+        try {
+          patch.approval_policy = normalizeScriptApprovalPolicy(patch.approval_policy, {
+            strict: true,
+            allowEmpty: false,
+          });
+        } catch (err) {
+          return sendError(res, err.statusCode || 400, err.message, err.code || "invalid_approval_policy");
+        }
       }
       if (existing.kind === "device-worker" && (patch.default_model !== undefined || patch.default_thinking !== undefined)) {
         const nextModel = patch.default_model !== undefined ? patch.default_model : String(existing.default_model || "");

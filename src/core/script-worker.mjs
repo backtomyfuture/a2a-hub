@@ -12,6 +12,7 @@ import { makeHttpError } from "./errors.mjs";
 import { parseDirectPosixCommand, splitCommandLine } from "./proc.mjs";
 
 export const VALID_SCRIPT_OUTPUT_MODES = new Set(["json", "text"]);
+export const VALID_SCRIPT_APPROVAL_POLICIES = new Set(["never", "always"]);
 
 const MAX_ARGS_SCHEMA_KEYS = 20;
 const MAX_STRING_LEN = 4000;
@@ -41,6 +42,10 @@ function expandHomePrefix(token, homeDir, isWin) {
     return (isWin ? path.win32 : path.posix).join(base, s.slice(2));
   }
   return s;
+}
+
+export function expandHomePath(token, { homeDir = os.homedir(), platform = process.platform } = {}) {
+  return expandHomePrefix(token, homeDir, platform === "win32");
 }
 
 // 仅展开未加引号的独立 ~ 或 ~/... token，绝不改写单/双引号字符串内的文本（如 python3 -c "print('a ~/b')"）。
@@ -99,6 +104,77 @@ export function isScriptWorker(workerOrAgent) {
 
 export function normalizeScriptOutputMode(raw) {
   return String(raw || "").trim().toLowerCase() === "text" ? "text" : "json";
+}
+
+// 快捷命令审批二元硬开关：仅支持 never（直接执行）与 always（每次执行前确认）；
+// 存量配置若写了失效的 risk 或其他未知值，非严格模式下安全收紧为 always，绝不静默放行。
+export function normalizeScriptApprovalPolicy(raw, { strict = false, allowEmpty = true } = {}) {
+  if (raw === undefined || raw === null) {
+    if (allowEmpty) return "never";
+    throw makeHttpError(
+      "快捷命令仅支持直接执行（never）或每次执行前确认（always）",
+      400,
+      "invalid_approval_policy"
+    );
+  }
+  if (typeof raw !== "string") {
+    if (strict) {
+      throw makeHttpError(
+        "快捷命令审批策略 approval_policy 必须是字符串（never 或 always）",
+        400,
+        "invalid_approval_policy"
+      );
+    }
+    return "always";
+  }
+  const val = raw.trim().toLowerCase();
+  if (!val) {
+    if (allowEmpty) return "never";
+    throw makeHttpError(
+      "快捷命令仅支持直接执行（never）或每次执行前确认（always）",
+      400,
+      "invalid_approval_policy"
+    );
+  }
+  if (val === "never" || val === "always") return val;
+  if (strict) {
+    throw makeHttpError(
+      "快捷命令仅支持直接执行（never）或每次执行前确认（always），不支持 risk 或其他策略",
+      400,
+      "invalid_approval_policy"
+    );
+  }
+  return "always";
+}
+
+export function scriptRequiresApproval(workerOrAgent) {
+  if (!isScriptWorker(workerOrAgent)) return false;
+  return normalizeScriptApprovalPolicy(workerOrAgent?.approval_policy) === "always";
+}
+
+// 格式化安全可读的审批参数预览：仅展示参数名与值（单值限长 + 总长截断），绝不暴露本机绝对脚本路径或 CLI flag。
+export function formatScriptInputsPreview(rawInputs, { maxLen = 280 } = {}) {
+  if (!isPlainObject(rawInputs)) return "";
+  const entries = Object.entries(rawInputs).filter(([k, v]) => !FORBIDDEN_PARAM_NAMES.has(k) && v !== undefined);
+  if (!entries.length) return "";
+  const limit = Number.isFinite(Number(maxLen)) && Number(maxLen) >= 24 ? Math.trunc(Number(maxLen)) : 280;
+  const perValueLimit = entries.length > 1 ? Math.max(36, Math.min(96, Math.floor(limit / entries.length))) : Math.max(48, limit - 24);
+  const parts = [];
+  for (const [k, v] of entries) {
+    let valText;
+    if (typeof v === "string") {
+      const flat = v.replace(/[\r\n\t]+/g, " ").trim();
+      const clipped = flat.length > perValueLimit ? `${flat.slice(0, perValueLimit - 1)}…` : flat;
+      valText = JSON.stringify(clipped);
+    } else {
+      const rawJson = JSON.stringify(v);
+      valText = rawJson.length > perValueLimit ? `${rawJson.slice(0, perValueLimit - 1)}…` : rawJson;
+    }
+    parts.push(`${k}=${valText}`);
+  }
+  const joined = parts.join(", ");
+  if (joined.length <= limit) return joined;
+  return `${joined.slice(0, Math.max(0, limit - 1))}…`;
 }
 
 export function normalizeArgsSchema(raw) {

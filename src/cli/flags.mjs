@@ -30,6 +30,7 @@ const BOOLEAN_FLAGS = new Set([
   "retryable",
   "probe-models",
   "coordinator",
+  "test",
 ]);
 
 const REPEATABLE_FLAGS = new Set(["attach"]);

@@ -100,14 +100,27 @@ export async function handleTaskRoutes(ctx) {
       return sendError(res, 400, "指定 summarize_by 自动汇总时，请至少选择 2 位执行 Agent", "summarize_requires_multiple_targets");
     }
     const idempotencyKey = String(body.client_token || body.idempotency_key || req.headers["idempotency-key"] || "").trim();
+    if (body.params !== undefined && body.params !== null && (typeof body.params !== "object" || Array.isArray(body.params))) {
+      return sendError(res, 400, "params 必须是 JSON 对象", "invalid_params");
+    }
+    const mergedParams = body.params && typeof body.params === "object" ? { ...body.params } : {};
+    if (mergedParams.inputs !== undefined && (mergedParams.inputs === null || typeof mergedParams.inputs !== "object" || Array.isArray(mergedParams.inputs))) {
+      return sendError(res, 400, "params.inputs 必须是 JSON 对象", "invalid_script_input");
+    }
+    // 兼容顶层 body.inputs，与 MCP 保持一致（拒绝 null / 非对象），合并进 params.inputs 统一校验并受 EXEC_CONTROL_KEYS 拦截
+    if (body.inputs !== undefined) {
+      if (body.inputs === null || typeof body.inputs !== "object" || Array.isArray(body.inputs)) {
+        return sendError(res, 400, "inputs 必须是 JSON 对象", "invalid_script_input");
+      }
+      const baseInputs = mergedParams.inputs && typeof mergedParams.inputs === "object" ? mergedParams.inputs : {};
+      mergedParams.inputs = { ...baseInputs, ...body.inputs };
+    }
     if (workflowService && summarizeBy && toList.length >= 2) {
-      const paramsForControlCheck = body.params && typeof body.params === "object" && !Array.isArray(body.params)
-        ? (() => {
-            const copy = { ...body.params };
-            delete copy.receipt_schema;
-            return copy;
-          })()
-        : (body.params || {});
+      const paramsForControlCheck = (() => {
+        const copy = { ...mergedParams };
+        delete copy.receipt_schema;
+        return copy;
+      })();
       const forbidden = controlKeysIn(paramsForControlCheck);
       if (forbidden.length) {
         return sendError(res, 400, `任务参数严禁包含执行控制字段: ${forbidden.join(", ")}`, "exec_control_key_forbidden");
@@ -124,7 +137,7 @@ export async function handleTaskRoutes(ctx) {
             : (body.summarizeThinkingLevel ?? ""),
         title: body.title || "",
         inputText: body.input_text ?? body.prompt ?? body.input ?? "",
-        params: body.params || {},
+        params: mergedParams,
         attachments: body.attachments || [],
         actor,
         contextId: body.context_id || "",
@@ -146,7 +159,7 @@ export async function handleTaskRoutes(ctx) {
       to: rawTo,
       title: body.title || "",
       inputText: body.input_text ?? body.prompt ?? body.input ?? "",
-      params: body.params || {},
+      params: mergedParams,
       attachments: body.attachments || [],
       actor,
       model: body.model || "",

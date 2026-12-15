@@ -13,6 +13,7 @@ import {
   normalizeRuntimeModes,
 } from "../core/capabilities.mjs";
 import { normalizeThinkingLevel, normalizeThinkingLevelsList } from "../core/thinking.mjs";
+import { isScriptWorker, normalizeScriptApprovalPolicy } from "../core/script-worker.mjs";
 import { normalizeWorkspacesList } from "../core/workspace.mjs";
 import { FILE_ID_RE, extractHubFileId } from "./files.mjs";
 import {
@@ -1341,7 +1342,10 @@ export class HubStore {
             ? cardFields.thinking_levels
             : parseJson(prev.thinking_levels_json, []);
           const wWorkspaces = Array.isArray(w.workspaces) ? normalizeWorkspacesList(w.workspaces) : [];
-          const wApproval = sqlStr(w.approval_policy || prev.approval_policy || "never");
+          const wIsScript = isScriptWorker({ kind: w.kind, worker_kind: meta.worker_kind, metadata: meta });
+          const wApproval = wIsScript
+            ? normalizeScriptApprovalPolicy(w.approval_policy || prev.approval_policy)
+            : sqlStr(w.approval_policy || prev.approval_policy || "never");
           const rowChanged =
             wName !== prev.name ||
             wRole !== prev.role ||
@@ -1423,6 +1427,10 @@ export class HubStore {
           const insThinkingLevels = cardFields ? cardFields.thinking_levels : [];
           const insWorkspaces = normalizeWorkspacesList(w.workspaces);
           const insDetectedModel = cardFields ? cardFields.detected_model : "";
+          const insIsScript = isScriptWorker({ kind: w.kind, worker_kind: meta.worker_kind, metadata: meta });
+          const insApproval = insIsScript
+            ? normalizeScriptApprovalPolicy(w.approval_policy)
+            : sqlStr(w.approval_policy || "never");
           this.stmt(`
             INSERT INTO agents (
               id, kind, device_id, worker_key, name, role, platform, summary, note,
@@ -1453,7 +1461,7 @@ export class HubStore {
             "",
             JSON.stringify(insThinkingLevels),
             JSON.stringify(insWorkspaces),
-            sqlStr(w.approval_policy || "never"),
+            insApproval,
             nextTransport,
             sqlInt(dev.poll_interval_min, 5),
             JSON.stringify(meta),
