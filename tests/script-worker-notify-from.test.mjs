@@ -126,7 +126,6 @@ test("P0-1: single notify_rule, title_field fallback, op=always, bark group/volu
     },
   ]);
   assert.equal(evalMissing.passed, true);
-  assert.equal(evalMissing.matched_rule_index, 0);
   assert.equal(evalMissing.title, "⚠️ 忘记打上班卡了！");
   assert.equal(evalMissing.message, "2026-12-16 尚未检测到上班打卡记录");
   assert.strictEqual(evalMissing.bark.volume, 0);
@@ -147,7 +146,7 @@ test("P0-1: single notify_rule, title_field fallback, op=always, bark group/volu
   assert.equal(evalFallback.message, "其他状态");
   assert.equal(evaluateNotifyRule(alwaysRule, []).passed, false);
 
-  // 多分支数组已收口：新建/修改显式拒收并引导改用 notify_mode="receipt"；老库遗留数组只读评估平滑取首条兼容
+  // 多分支数组已收口：新建/修改显式拒收并引导改用 notify_mode="receipt"；老库遗留数组只读评估平滑取首个合法对象并标记截断
   assert.throws(
     () => normalizeNotifyRule([{ op: "always" }]),
     (err) => err.code === "invalid_notify_rule" && /receipt/.test(err.message)
@@ -158,6 +157,21 @@ test("P0-1: single notify_rule, title_field fallback, op=always, bark group/volu
   ]);
   assert.equal(legacyArrayEval.passed, true);
   assert.equal(legacyArrayEval.title, "老库首条命中");
+  assert.equal(legacyArrayEval.legacy_array_truncated, true);
+  assert.match(legacyArrayEval.reason, /\[legacy_array_truncated\]/);
+
+  // 老库脏数组兼容：[null, valid] 跳过脏项取首个合法对象；[] / [null] / ["x"] 平滑不抛错
+  const legacyDirtyEval = evaluateNotifyRule([null, "bad", singleNorm], [
+    { receipt: { data: { status: "missing", notify_title: "跳过脏项命中", notify_body: "ok" } } },
+  ]);
+  assert.equal(legacyDirtyEval.passed, true);
+  assert.equal(legacyDirtyEval.title, "跳过脏项命中");
+  assert.equal(extractNotifyBarkGroup([null, singleNorm]), "打卡");
+  for (const emptyLegacy of [[], [null], ["x"]]) {
+    const emptyEval = evaluateNotifyRule(emptyLegacy, [{ receipt: { data: { status: "missing" } } }]);
+    assert.equal(emptyEval.passed, false);
+    assert.equal(emptyEval.reason, "legacy_array_empty");
+  }
 
   // gate_rule 严禁接受 op: "always" 及非法字段校验
   assert.throws(() => normalizeGateRule({ source: "data", op: "always" }), (err) => err.code === "invalid_gate_rule");

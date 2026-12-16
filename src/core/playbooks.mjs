@@ -569,11 +569,33 @@ export function normalizeNotifyRule(raw) {
   return normalizeSingleNotifyRule(raw);
 }
 
+// 统一读取侧老库多分支数组兼容提取器：跳过 null / 非对象脏项，返回首个合法条件对象及截断标记（绝不抛异常）。
+export function pickLegacyNotifyRule(rawRule) {
+  if (!Array.isArray(rawRule)) {
+    const obj = rawRule && typeof rawRule === "object" ? rawRule : null;
+    return { rule: obj, fromLegacyArray: false, truncated: false, totalCount: obj ? 1 : 0 };
+  }
+  let first = null;
+  let validCount = 0;
+  for (const item of rawRule) {
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      if (!first) first = item;
+      validCount += 1;
+    }
+  }
+  return {
+    rule: first,
+    fromLegacyArray: true,
+    truncated: validCount > 1,
+    totalCount: rawRule.length,
+  };
+}
+
 // 只读容错辅助：提取合法非空 bark.group（兼容老库遗留单对象或数组，供 paused_error 分组继承，绝不抛异常）。
 export function extractNotifyBarkGroup(rawRule) {
   try {
     if (!rawRule) return "";
-    const first = Array.isArray(rawRule) ? rawRule[0] : rawRule;
+    const first = pickLegacyNotifyRule(rawRule).rule;
     const g = first?.bark?.group;
     if (typeof g !== "string" || BARK_CONTROL_CHARS_RE.test(g)) return "";
     const trimmed = g.trim();
@@ -657,15 +679,28 @@ function evaluateSingleNotifyRule(rule, taskList) {
 }
 
 export function evaluateNotifyRule(rawRule, tasks = []) {
-  // 对老库遗留的旧数组规则在读取侧平滑取首条兼容，新建/修改由 normalizeNotifyRule 严格收口为单条对象
-  const effectiveRaw = Array.isArray(rawRule) ? rawRule[0] : rawRule;
-  const normalized = normalizeSingleNotifyRule(effectiveRaw);
+  // 对老库遗留的旧数组规则在读取侧平滑取首个合法对象兼容，新建/修改由 normalizeNotifyRule 严格收口为单条对象
+  const picked = pickLegacyNotifyRule(rawRule);
   const taskList = Array.isArray(tasks) ? tasks.filter(Boolean) : [];
+  if (picked.fromLegacyArray && !picked.rule) {
+    return {
+      passed: false,
+      mode: "any",
+      matched_count: 0,
+      total: taskList.length,
+      reason: "legacy_array_empty",
+    };
+  }
+  const normalized = normalizeSingleNotifyRule(picked.rule);
   const single = evaluateSingleNotifyRule(normalized, taskList);
-  return {
-    ...single,
-    matched_rule_index: single.passed ? 0 : null,
-  };
+  if (picked.truncated) {
+    return {
+      ...single,
+      reason: `${single.reason} [legacy_array_truncated]`,
+      legacy_array_truncated: true,
+    };
+  }
+  return single;
 }
 
 // 严格校验可信本地 Script Worker 身份：
@@ -847,7 +882,6 @@ export function evaluateScheduleNotification({
       mode,
       matched: false,
       source: mode,
-      branch_index: null,
       urgency: "none",
       capped_urgency: false,
       title: "",
@@ -864,7 +898,6 @@ export function evaluateScheduleNotification({
       mode: "errors_only",
       matched: false,
       source: "errors_only",
-      branch_index: null,
       urgency: null,
       capped_urgency: false,
       title: "",
@@ -884,7 +917,6 @@ export function evaluateScheduleNotification({
         mode: "receipt",
         matched: true,
         source: "receipt",
-        branch_index: null,
         urgency: recEval.urgency,
         capped_urgency: recEval.capped_urgency,
         title: recEval.title,
@@ -907,7 +939,6 @@ export function evaluateScheduleNotification({
       mode: "receipt",
       matched: false,
       source: "receipt",
-      branch_index: null,
       urgency: recEval.urgency || "none",
       capped_urgency: recEval.capped_urgency,
       title: recEval.title,
@@ -928,19 +959,20 @@ export function evaluateScheduleNotification({
           mode: "rule",
           matched: true,
           source: "rule",
-          branch_index: notifyEval.matched_rule_index ?? 0,
           urgency: null,
           capped_urgency: false,
           title: notifyEval.title || "",
           body: bodyText,
           bark: notifyEval.bark || null,
           reason: notifyEval.reason || "matched",
+          ...(notifyEval.legacy_array_truncated ? { legacy_array_truncated: true } : {}),
           suppressed: false,
           notifyExtra: {
             notify_matched: true,
             notify_message: bodyText,
             ...(notifyEval.title ? { notify_title: notifyEval.title } : {}),
             ...(notifyEval.bark ? { notify_bark: notifyEval.bark } : {}),
+            ...(notifyEval.legacy_array_truncated ? { legacy_array_truncated: true } : {}),
             notify_rule_result: notifyEval,
           },
         };
@@ -949,15 +981,15 @@ export function evaluateScheduleNotification({
         mode: "rule",
         matched: false,
         source: "rule",
-        branch_index: null,
         urgency: null,
         capped_urgency: false,
         title: "",
         body: "",
         bark: null,
         reason: notifyEval?.reason || "not_matched",
+        ...(notifyEval?.legacy_array_truncated ? { legacy_array_truncated: true } : {}),
         suppressed: false,
-        notifyExtra: {},
+        notifyExtra: notifyEval?.legacy_array_truncated ? { legacy_array_truncated: true } : {},
       };
     } catch (err) {
       const msg = `[notify_rule] 终态通知规则求值异常: ${err?.message || err}`;
@@ -967,7 +999,6 @@ export function evaluateScheduleNotification({
         mode: "rule",
         matched: false,
         source: "rule",
-        branch_index: null,
         urgency: null,
         capped_urgency: false,
         title: "",
@@ -984,7 +1015,6 @@ export function evaluateScheduleNotification({
     mode: "errors_only",
     matched: false,
     source: "errors_only",
-    branch_index: null,
     urgency: null,
     capped_urgency: false,
     title: "",

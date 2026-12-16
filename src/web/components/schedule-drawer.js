@@ -216,16 +216,12 @@ function formatNotifyDeliveryBadge(delivery) {
 
 export function renderNotifyAuditCardHtml(sch, run) {
   if (!sch || sch.driver === "edge") return "";
-  const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
-  const mode = String(
-    run?.notify_audit?.mode ||
-      tpl.notify_mode ||
-      (tpl.notify_rule ? "rule" : "errors_only")
-  );
-  const modeLabel =
-    mode === "receipt" ? "按脚本回执自动提醒" : mode === "rule" ? "自定义条件规则" : "仅出错提醒";
   const audit = run?.notify_audit && typeof run.notify_audit === "object" ? run.notify_audit : null;
   if (!audit) return "";
+  const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
+  const mode = String(audit.mode || tpl.notify_mode || (tpl.notify_rule ? "rule" : "errors_only"));
+  const modeLabel =
+    mode === "receipt" ? "按脚本回执自动提醒" : mode === "rule" ? "单条条件规则" : "仅出错提醒";
   const delivery = audit.delivery && typeof audit.delivery === "object" ? audit.delivery : null;
   const channels = Array.isArray(delivery?.channels) ? delivery.channels : [];
   const badge = formatNotifyDeliveryBadge(delivery);

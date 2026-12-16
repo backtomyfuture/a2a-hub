@@ -14,7 +14,13 @@ import {
   normalizeCoordinatorConfig,
 } from "./coordinator-service.mjs";
 import { makeHttpError } from "./errors.mjs";
-import { normalizeGateRule, normalizeNotifyRule, normalizePlaybookSteps, VALID_NOTIFY_MODES } from "./playbooks.mjs";
+import {
+  normalizeGateRule,
+  normalizeNotifyRule,
+  normalizePlaybookSteps,
+  pickLegacyNotifyRule,
+  VALID_NOTIFY_MODES,
+} from "./playbooks.mjs";
 import { normalizeReceiptSchema } from "./receipt-schema.mjs";
 import {
   hasAnyScriptInputFromBinding,
@@ -1895,6 +1901,29 @@ export class ScheduleService {
           (body.notify_mode === "receipt" || body.notify_mode === "errors_only")
         ) {
           delete baseTpl.notify_rule;
+        }
+      }
+      // 升级兼容：若既有 Hub 定时在老库中残留 PR #182 的多分支 notify_rule[] 数组，
+      // 当本次更新未显式改写 notify_rule（增量更新其他字段，或整份 task_template 往返且数组与库中旧值一致）时，
+      // 自动折叠为首个合法对象（全空/全非法则清除），避免改指令或改标题被 400 invalid_notify_rule 拦截；
+      // 新建或显式写入新数组仍由 normalizeNotifyRule 严格 400 拒收。
+      if (existing?.driver === "hub" && Array.isArray(baseTpl.notify_rule) && body.notify_rule === undefined) {
+        const storedLegacyArr = Array.isArray(existing?.task_template?.notify_rule)
+          ? existing.task_template.notify_rule
+          : null;
+        const isUntouchedLegacyArr =
+          body.task_template === undefined ||
+          (storedLegacyArr !== null && JSON.stringify(baseTpl.notify_rule) === JSON.stringify(storedLegacyArr));
+        if (isUntouchedLegacyArr) {
+          const picked = pickLegacyNotifyRule(baseTpl.notify_rule);
+          if (picked.rule) {
+            baseTpl.notify_rule = picked.rule;
+          } else {
+            delete baseTpl.notify_rule;
+            if (String(baseTpl.notify_mode || "").trim().toLowerCase() === "rule") {
+              delete baseTpl.notify_mode;
+            }
+          }
         }
       }
       if (!isEventTrigger && (hasExplicitTriggerProp || hasTplTriggerProp)) {

@@ -2572,16 +2572,6 @@ export class HubStore {
     });
   }
 
-  updateWorkflowRunNotifyAudit(runId, audit) {
-    return this.transaction(() => {
-      const existing = this.stmt("SELECT id FROM workflow_runs WHERE id = ?").get(String(runId));
-      if (!existing) return null;
-      const json = audit !== undefined && audit !== null ? JSON.stringify(audit) : null;
-      this.stmt("UPDATE workflow_runs SET notify_audit_json = ? WHERE id = ?").run(json, String(runId));
-      return this.getWorkflowRun(runId);
-    });
-  }
-
   patchWorkflowRunNotifyAudit(runId, patch = {}, { expectedEventSeq = null, requireExisting = false } = {}) {
     return this.transaction(() => {
       const row = this.stmt("SELECT notify_audit_json FROM workflow_runs WHERE id = ?").get(String(runId));

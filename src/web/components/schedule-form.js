@@ -498,9 +498,13 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
   };
 
   const rawNrInput = existing ? tpl.notify_rule : prefill?.notify_rule;
-  // 老库若遗留历史数组规则，仅读取首条平滑回显；新保存统一收口为单条条件对象或改用 receipt 模式
+  // 老库若遗留历史数组规则，仅读取首个合法对象平滑回显并标记截断提醒；新保存统一收口为单条条件对象或改用 receipt 模式
+  const legacyValidNrList = Array.isArray(rawNrInput)
+    ? rawNrInput.filter((x) => x && typeof x === "object" && !Array.isArray(x))
+    : [];
+  const legacyNotifyArrayTruncated = legacyValidNrList.length > 1;
   const rawNr = Array.isArray(rawNrInput)
-    ? rawNrInput.find((x) => x && typeof x === "object" && !Array.isArray(x)) || null
+    ? legacyValidNrList[0] || null
     : rawNrInput && typeof rawNrInput === "object"
       ? rawNrInput
       : null;
@@ -542,6 +546,7 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     summarizeReceiptSchemaText: coordinator.enabled ? "" : summarizeReceiptSchemaText,
     notifyMode,
     notifyRule,
+    legacyNotifyArrayTruncated,
     inputText: existing ? String(tpl.input_text || existing.summary || "") : String(prefill?.input_text || ""),
     timeoutSec: tpl.timeout_sec !== undefined && tpl.timeout_sec !== null ? String(tpl.timeout_sec) : "",
     runAfterSave: false,
@@ -1208,6 +1213,11 @@ export function renderHubNotifyRuleSection(draft) {
           : notifyMode === "receipt"
             ? `<div class="muted" style="font-size:11px">推荐配合 Script Worker：直接读取回执中的 <span class="mono">receipt.data.notify</span>（urgency / title / body / group）跨渠道推送，无需手写规则；多分支分级提醒请使用本模式。</div>`
             : `<div class="muted" style="font-size:11px">满足以下单条条件时推送机主；早退静默或全局静音时不触发。</div>`
+      }
+      ${
+        notifyMode === "rule" && draft?.legacyNotifyArrayTruncated
+          ? `<div class="muted" style="font-size:11px;margin-top:4px;color:var(--warn,#b45309)" data-sch-legacy-notify-warn>检测到旧版多分支通知规则，当前仅保留首条；保存后其余分支不会保留，多分支提醒请改用「按脚本回执自动提醒」。</div>`
+          : ""
       }
       ${
         enabled

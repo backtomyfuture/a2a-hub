@@ -531,7 +531,9 @@ export async function startHubRuntime({
             requireExisting: true,
           }
         );
-      } catch {}
+      } catch (err) {
+        logger?.warn?.(`[notifier] 写回 notify_audit 失败: ${err?.message || err}`);
+      }
     },
     logger,
   });

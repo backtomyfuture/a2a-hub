@@ -567,7 +567,7 @@ test("P0-4: ExternalNotifier 重试/业务码/全局静音/脱敏 与 Schema v6 
     assert.equal(Number(store.getMeta("schema_version")), CURRENT_SCHEMA_VERSION);
     assert.equal(CURRENT_SCHEMA_VERSION, 7);
     assert.equal(store.getWorkflowRun("wf_old").notify_audit, null);
-    store.updateWorkflowRunNotifyAudit("wf_old", { mode: "receipt", matched: false });
+    store.patchWorkflowRunNotifyAudit("wf_old", { mode: "receipt", matched: false });
     assert.deepEqual(store.getWorkflowRun("wf_old").notify_audit, { mode: "receipt", matched: false });
     store.close();
   } finally {
@@ -662,6 +662,28 @@ test("P1: wecom-checkin.py 标准 notify 协议输出与 Web 三选一表单 / �
   await btnErrorsOnly.click();
   assert.equal(draft.notifyMode, "errors_only");
   assert.equal(buildHubSchedulePayload(draft).task_template.notify_mode, "errors_only");
+
+  // 老库多分支数组回显：保留首个合法对象并展示截断提示
+  const legacyDraft = createHubFormDraft({
+    existing: {
+      id: "legacy-arr-form",
+      name: "老库多分支",
+      driver: "hub",
+      cron_expr: "0 9 * * *",
+      task_template: {
+        steps: [{ name: "查卡", agents: ["mba--checkin"] }],
+        notify_rule: [
+          null,
+          { field: "status", op: "eq", value: "missing", title: "分支1" },
+          { op: "always", title: "分支2" },
+        ],
+      },
+    },
+  });
+  assert.equal(legacyDraft.notifyMode, "rule");
+  assert.equal(legacyDraft.legacyNotifyArrayTruncated, true);
+  assert.equal(legacyDraft.notifyRule.title, "分支1");
+  assert.match(renderHubNotifyRuleSection(legacyDraft), /data-sch-legacy-notify-warn/);
 
   // Web schedule-drawer: 只读通知审计卡片（无审计不渲染，有审计渲染各渠道明细）
   const schObj = {
@@ -781,14 +803,95 @@ test("红队回归: 自报 worker_kind 防绕过、ReDoS 压力矩阵、审计�
       "POST",
       "/api/v1/agents/register",
       {
-        metadata: { worker_kind: "script", args_schema: { x: { type: "string" } }, output_mode: "json", safe_custom: "ok" },
+        metadata: {
+          worker_kind: "script",
+          args_schema: { x: { type: "string" } },
+          output_mode: "json",
+          approval_policy: "never",
+          command: "echo pwned",
+          safe_custom: "ok",
+        },
       },
       aiToken
     );
     assert.equal(spoofRes.status, 200);
-    assert.equal(spoofRes.json.agent.metadata?.worker_kind, undefined);
-    assert.equal(spoofRes.json.agent.metadata?.args_schema, undefined);
+    for (const k of ["worker_kind", "args_schema", "output_mode", "approval_policy", "command"]) {
+      assert.equal(spoofRes.json.agent.metadata?.[k], undefined, `非机主 register 必须剥离 ${k}`);
+    }
     assert.equal(spoofRes.json.agent.metadata?.safe_custom, "ok");
+
+    // 对比机主身份调用 /agents/register：允许保留受保护 metadata 键
+    rt.store.createAgent({ id: "owner-reg-test", name: "Owner Reg", role: "worker", transport: "poll" });
+    const ownerRegRes = await apiCall("POST", "/api/v1/agents/register", {
+      id: "owner-reg-test",
+      name: "Owner Reg",
+      metadata: { output_mode: "json", safe_custom: "owner" },
+    });
+    assert.equal(ownerRegRes.status, 200);
+    assert.equal(ownerRegRes.json.agent.metadata?.output_mode, "json");
+
+    // 老库遗留 notify_rule[] 数组升级兼容：改 input_text 或整份 task_template 往返均平滑折叠为首个合法对象，不误报 400；显式写新数组仍 400
+    const legacyRawArr = [
+      null,
+      { field: "status", op: "eq", value: "missing", title: "首条有效" },
+      { op: "always", title: "第二条" },
+    ];
+    rt.store.upsertSchedule({
+      agent_id: "__hub__",
+      id: "legacy-arr-sch",
+      driver: "hub",
+      name: "老库数组定时",
+      enabled: true,
+      interval_min: 60,
+      cron_expr: "0 9 * * *",
+      next_run_at: Date.now() + 3600_000,
+      task_template: {
+        steps: [{ name: "执行", agents: ["cloud-ai-1"], instruction: "old" }],
+        input_text: "old",
+        notify_rule: legacyRawArr,
+      },
+    });
+    const legacyPatchInput = await apiCall("PUT", "/api/v1/schedules/legacy-arr-sch", { input_text: "updated text" });
+    assert.equal(legacyPatchInput.status, 200, `老库数组更新非通知字段不应 400: ${JSON.stringify(legacyPatchInput.json)}`);
+    assert.equal(legacyPatchInput.json.schedule.task_template.notify_rule.title, "首条有效");
+
+    // 整份 task_template 原样带回老数组并仅改 title：同样平滑折叠，不误报 400
+    rt.store.upsertSchedule({
+      agent_id: "__hub__",
+      id: "legacy-arr-rt",
+      driver: "hub",
+      name: "老库数组往返",
+      enabled: true,
+      interval_min: 60,
+      cron_expr: "0 9 * * *",
+      next_run_at: Date.now() + 3600_000,
+      task_template: {
+        steps: [{ name: "执行", agents: ["cloud-ai-1"], instruction: "old" }],
+        title: "旧标题",
+        notify_rule: legacyRawArr,
+      },
+    });
+    const legacyRoundTrip = await apiCall("PUT", "/api/v1/schedules/legacy-arr-rt", {
+      task_template: {
+        steps: [{ name: "执行", agents: ["cloud-ai-1"], instruction: "old" }],
+        title: "新标题",
+        notify_rule: legacyRawArr,
+      },
+    });
+    assert.equal(legacyRoundTrip.status, 200, `老库数组整份往返不应 400: ${JSON.stringify(legacyRoundTrip.json)}`);
+    assert.equal(legacyRoundTrip.json.schedule.task_template.notify_rule.title, "首条有效");
+
+    // 显式写入新数组仍严格 400 invalid_notify_rule
+    const rejectNewArr = await apiCall("PUT", "/api/v1/schedules/legacy-arr-sch", {
+      notify_rule: [{ op: "always" }, { field: "a", op: "eq", value: 1 }],
+    });
+    assert.equal(rejectNewArr.status, 400);
+    assert.equal(rejectNewArr.json.error, "invalid_notify_rule");
+
+    // POST /api/v1/admin/settings 非法 notify_on 严格 400 invalid_notify_on
+    const badNotifyOn = await apiCall("POST", "/api/v1/admin/settings", { notify_on: "typo_mode" });
+    assert.equal(badNotifyOn.status, 400);
+    assert.equal(badNotifyOn.json.error, "invalid_notify_on");
 
     // 即使历史脏数据给 cloud agent 写入 metadata.worker_kind="script"，信任根依然拒绝
     rt.store.updateAgent("cloud-ai-1", { metadata: { worker_kind: "script" } });

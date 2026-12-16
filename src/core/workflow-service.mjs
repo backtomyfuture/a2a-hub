@@ -1920,12 +1920,12 @@ export class WorkflowService {
         evaluated_at: now,
         matched: Boolean(notifyEval.matched),
         source: notifyEval.source,
-        branch_index: notifyEval.branch_index ?? null,
         urgency: notifyEval.urgency ?? null,
         capped_urgency: Boolean(notifyEval.capped_urgency),
         title: notifyEval.title || "",
         body_preview: notifyEval.matched ? sanitizeAlertDetail(notifyEval.body || finalSummary, 160) : "",
         reason: notifyEval.reason || "",
+        ...(notifyEval.legacy_array_truncated ? { legacy_array_truncated: true } : {}),
         delivery: notifyEval.matched
           ? { status: "pending", event_type: "workflow.completed", event_seq: seq }
           : { status: "skipped", reason: notifyEval.reason || "not_matched", finished_at: now },
@@ -2095,7 +2095,6 @@ export class WorkflowService {
           evaluated_at: now,
           matched: true,
           source: "paused_error",
-          branch_index: null,
           urgency: "high",
           capped_urgency: false,
           title: "a2a-hub · 协作步骤出错暂停",

@@ -223,10 +223,21 @@ export async function handleAuthAdminRoutes(ctx) {
     if (body.telegram_chat_id !== undefined) updates.AH_TELEGRAM_CHAT_ID = String(body.telegram_chat_id || "").trim();
     if (body.notify_webhook !== undefined) updates.AH_NOTIFY_WEBHOOK = String(body.notify_webhook || "").trim();
     if (body.notify_on !== undefined) {
-      const mode = String(body.notify_on || "").trim().toLowerCase();
-      updates.AH_NOTIFY_ON = ["all", "action", "off", "none", "false", "0", "disabled", "no"].includes(mode)
-        ? (mode === "all" || mode === "action" ? mode : "off")
-        : "action";
+      const mode = String(body.notify_on ?? "").trim().toLowerCase();
+      if (!mode) {
+        updates.AH_NOTIFY_ON = "action";
+      } else if (mode === "all" || mode === "action") {
+        updates.AH_NOTIFY_ON = mode;
+      } else if (["off", "none", "false", "0", "disabled", "no"].includes(mode)) {
+        updates.AH_NOTIFY_ON = "off";
+      } else {
+        return sendError(
+          res,
+          400,
+          `无效的 notify_on "${String(body.notify_on).slice(0, 40)}"（仅支持 action / all / off）`,
+          "invalid_notify_on"
+        );
+      }
     }
     if (body.public_url !== undefined) updates.AH_PUBLIC_URL = String(body.public_url || "").trim().replace(/\/+$/, "");
     if (body.approval_links !== undefined) updates.AH_APPROVAL_LINKS = body.approval_links ? "1" : "0";
