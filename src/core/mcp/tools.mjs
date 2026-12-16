@@ -504,8 +504,9 @@ const LEADER_TOOLS = [
           description: "汇总回执Schema",
         },
         notify_rule: {
-          type: ["object", "null"],
-          description: '终态提醒(null清空):{source:"data"|"text",field,op,value,mode,title,message_field}',
+          type: ["object", "array", "null"],
+          description:
+            '终态提醒(单对象或1~6条数组,null清空):[{source:"data"|"text",field,op,value,mode,title,title_field,message_field,bark:{level,sound,call,group,volume}}];op支持always兜底',
         },
         coordinator: COORDINATOR_SCHEMA_PROP,
         title: { type: "string", description: "标题" },

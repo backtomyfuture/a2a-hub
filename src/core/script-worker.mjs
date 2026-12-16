@@ -7,8 +7,9 @@
 
 import os from "node:os";
 import path from "node:path";
-import { EXEC_CONTROL_KEYS } from "./config.mjs";
+import { EXEC_CONTROL_KEYS, controlKeysIn } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
+import { resolveGateFieldValue, validateSafeFieldPath } from "./playbooks.mjs";
 import { parseDirectPosixCommand, splitCommandLine } from "./proc.mjs";
 
 export const VALID_SCRIPT_OUTPUT_MODES = new Set(["json", "text"]);
@@ -297,7 +298,113 @@ export function summarizeArgsSchemaForSync(raw) {
 }
 
 // 校验参数取值（Hub 侧与本机侧完全一致：不再依赖剥离后的 flag 字段）。
-export function validateScriptInputs(rawInputs, rawArgsSchema, { label = "" } = {}) {
+// 当 allowFromRefs=true 时（仅限协作/定时保存与启动期预检），允许单键对象 { "$from": "..." } 通过静态语法校验。
+export function isScriptInputFromBinding(val) {
+  return isPlainObject(val) && Object.prototype.hasOwnProperty.call(val, "$from");
+}
+
+export function hasAnyScriptInputFromBinding(rawInputs) {
+  if (!isPlainObject(rawInputs)) return false;
+  return Object.values(rawInputs).some((v) => isPlainObject(v));
+}
+
+export function parseScriptInputFromRef(rawBinding, { paramName = "", label = "" } = {}) {
+  const prefix = label ? `${label} · ` : "";
+  if (!isPlainObject(rawBinding)) {
+    throw makeHttpError(`${prefix}参数「${paramName}」引用必须是对象 { "$from": "..." }`, 400, "invalid_script_input");
+  }
+  const keys = Object.keys(rawBinding);
+  if (keys.length !== 1 || keys[0] !== "$from") {
+    throw makeHttpError(
+      `${prefix}参数「${paramName}」引用对象仅允许唯一键 "$from"（禁止额外字段或静默 default）`,
+      400,
+      "invalid_script_input"
+    );
+  }
+  const rawVal = rawBinding.$from;
+  if (typeof rawVal !== "string" || !rawVal.trim()) {
+    throw makeHttpError(`${prefix}参数「${paramName}」$from 必须是非空字符串路径`, 400, "invalid_script_input");
+  }
+  const rawRef = rawVal.trim();
+
+  if (rawRef.startsWith("trigger.payload.")) {
+    const rawField = rawRef.slice("trigger.payload.".length);
+    if (!rawField || rawField !== rawField.trim()) {
+      throw makeHttpError(`${prefix}参数「${paramName}」$from 缺少有效的 trigger.payload 字段路径`, 400, "invalid_script_input");
+    }
+    const cleanPath = validateSafeFieldPath(rawField, {
+      ruleName: "inputs.$from",
+      fieldName: paramName || "$from",
+      errorCode: "invalid_script_input",
+    });
+    if (!cleanPath) {
+      throw makeHttpError(`${prefix}参数「${paramName}」$from 路径不能为空`, 400, "invalid_script_input");
+    }
+    return { kind: "trigger_payload", raw: `trigger.payload.${cleanPath}`, path: cleanPath };
+  }
+
+  if (rawRef.startsWith("steps.")) {
+    const rest = rawRef.slice("steps.".length);
+    const dotIdx = rest.indexOf(".");
+    if (dotIdx <= 0) {
+      throw makeHttpError(
+        `${prefix}参数「${paramName}」$from 引用格式无效: "${rawRef}"（期望 steps.<idx|key>.data.<path>）`,
+        400,
+        "invalid_script_input"
+      );
+    }
+    const stepRef = rest.slice(0, dotIdx);
+    if (
+      !stepRef ||
+      stepRef.startsWith("-") ||
+      FORBIDDEN_PARAM_NAMES.has(stepRef) ||
+      FORBIDDEN_PARAM_NAMES.has(stepRef.toLowerCase()) ||
+      !/^(?:0|[1-9]\d*|[A-Za-z0-9_][A-Za-z0-9_-]{0,63})$/.test(stepRef)
+    ) {
+      throw makeHttpError(`${prefix}参数「${paramName}」$from 步骤标识无效: "${stepRef}"`, 400, "invalid_script_input");
+    }
+    const afterStep = rest.slice(dotIdx + 1);
+    let rawField = "";
+    let aliasMode = false;
+    if (afterStep.startsWith("receipt.data.")) {
+      rawField = afterStep.slice("receipt.data.".length);
+      aliasMode = true;
+    } else if (afterStep.startsWith("data.")) {
+      rawField = afterStep.slice("data.".length);
+    } else {
+      throw makeHttpError(
+        `${prefix}参数「${paramName}」$from 引用格式无效: "${rawRef}"（仅支持 steps.<idx|key>.data.<path>）`,
+        400,
+        "invalid_script_input"
+      );
+    }
+    if (!rawField || rawField !== rawField.trim()) {
+      throw makeHttpError(`${prefix}参数「${paramName}」$from 缺少有效的步骤数据字段路径`, 400, "invalid_script_input");
+    }
+    const cleanPath = validateSafeFieldPath(rawField, {
+      ruleName: "inputs.$from",
+      fieldName: paramName || "$from",
+      errorCode: "invalid_script_input",
+    });
+    if (!cleanPath) {
+      throw makeHttpError(`${prefix}参数「${paramName}」$from 路径不能为空`, 400, "invalid_script_input");
+    }
+    return {
+      kind: "step_data",
+      raw: `steps.${stepRef}.${aliasMode ? "receipt.data" : "data"}.${cleanPath}`,
+      stepRef,
+      path: cleanPath,
+    };
+  }
+
+  throw makeHttpError(
+    `${prefix}参数「${paramName}」$from 引用根不受支持: "${rawRef}"（仅支持 trigger.payload.<path> 与 steps.<idx|key>.data.<path>）`,
+    400,
+    "invalid_script_input"
+  );
+}
+
+export function validateScriptInputs(rawInputs, rawArgsSchema, { label = "", allowFromRefs = false } = {}) {
   const prefix = label ? `${label} · ` : "";
   const schema = rawArgsSchema && isPlainObject(rawArgsSchema) ? rawArgsSchema : {};
   const schemaKeys = Object.keys(schema).filter((k) => !FORBIDDEN_PARAM_NAMES.has(k));
@@ -314,6 +421,7 @@ export function validateScriptInputs(rawInputs, rawArgsSchema, { label = "" } = 
   }
 
   const normalizedInputs = {};
+  const fromRefs = [];
   for (const name of schemaKeys) {
     const spec = schema[name];
     if (!isPlainObject(spec)) continue;
@@ -321,33 +429,361 @@ export function validateScriptInputs(rawInputs, rawArgsSchema, { label = "" } = 
     const hasOwn = Object.prototype.hasOwnProperty.call(inputObj, name) && inputObj[name] !== undefined;
     const val = hasOwn ? inputObj[name] : spec.default;
 
+    if (allowFromRefs && hasOwn && isPlainObject(inputObj[name])) {
+      const parsedRef = parseScriptInputFromRef(inputObj[name], { paramName: name, label });
+      normalizedInputs[name] = { $from: parsedRef.raw };
+      fromRefs.push({ paramName: name, spec, ref: parsedRef });
+      continue;
+    }
+
     if (val === undefined || val === null) {
       if (spec.required) {
-        throw makeHttpError(`${prefix}缺少必填参数「${name}」`, 400, "missing_script_input");
+        const err = makeHttpError(`${prefix}缺少必填参数「${name}」`, 400, "missing_script_input");
+        err.paramName = name;
+        throw err;
       }
       continue;
     }
     if (!matchesParamType(val, type)) {
-      throw makeHttpError(`${prefix}参数「${name}」类型错误（期望 ${type}）`, 400, "invalid_script_input");
+      const err = makeHttpError(`${prefix}参数「${name}」类型错误（期望 ${type}）`, 400, "invalid_script_input");
+      err.paramName = name;
+      throw err;
     }
     if (type === "string") {
       if (val.includes("\0")) {
-        throw makeHttpError(`${prefix}参数「${name}」禁止包含空字节`, 400, "invalid_script_input");
+        const err = makeHttpError(`${prefix}参数「${name}」禁止包含空字节`, 400, "invalid_script_input");
+        err.paramName = name;
+        throw err;
       }
       if (val.length > MAX_STRING_LEN) {
-        throw makeHttpError(`${prefix}参数「${name}」长度超过上限 ${MAX_STRING_LEN}`, 400, "invalid_script_input");
+        const err = makeHttpError(`${prefix}参数「${name}」长度超过上限 ${MAX_STRING_LEN}`, 400, "invalid_script_input");
+        err.paramName = name;
+        throw err;
       }
     }
     if (Array.isArray(spec.enum) && !spec.enum.includes(val)) {
-      throw makeHttpError(
+      const err = makeHttpError(
         `${prefix}参数「${name}」取值不在白名单内（可选：${spec.enum.join(", ")}）`,
         400,
         "invalid_script_input"
       );
+      err.paramName = name;
+      throw err;
     }
     normalizedInputs[name] = val;
   }
-  return { normalizedInputs, schema };
+  return { normalizedInputs, schema, fromRefs };
+}
+
+function describeNonScalarType(val) {
+  if (val === undefined) return "undefined（缺失）";
+  if (val === null) return "null";
+  if (Array.isArray(val)) return "array";
+  if (typeof val === "number" && !Number.isFinite(val)) return String(val);
+  return typeof val;
+}
+
+function isStrictScalarInputValue(val) {
+  if (typeof val === "string" || typeof val === "boolean") return true;
+  if (typeof val === "number") return Number.isFinite(val);
+  return false;
+}
+
+// 保存期与启动期静态预检（Fail-Fast）：校验 $from 引用根、上游拓扑可达性、单目标性与上游结构化输出能力。
+export function validateWorkflowStepScriptInputRefs({
+  steps = [],
+  store = null,
+  triggerType = "manual",
+  hasHookEvent = false,
+  getTransitiveUpstreamIndices = null,
+} = {}) {
+  const stepList = Array.isArray(steps) ? steps : [];
+  const stepIndexByKey = new Map();
+  for (let i = 0; i < stepList.length; i++) {
+    const k = stepList[i]?.key;
+    if (k) stepIndexByKey.set(String(k), i);
+  }
+
+  for (let i = 0; i < stepList.length; i++) {
+    const st = stepList[i];
+    const rawInputs = st?.inputs !== undefined ? st.inputs : st?.params?.inputs;
+    if (rawInputs === undefined || rawInputs === null) continue;
+    if (!isPlainObject(rawInputs)) {
+      throw makeHttpError(`第 ${i + 1} 步 inputs 必须是 JSON 对象`, 400, "invalid_script_input");
+    }
+    const forbidden = controlKeysIn(rawInputs);
+    if (forbidden.length) {
+      throw makeHttpError(`第 ${i + 1} 步 inputs 严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
+    }
+
+    const agentsList = Array.isArray(st?.agents) ? st.agents : [];
+    const hasBranches = Array.isArray(st?.branches) && st.branches.length > 0;
+    const agentObjs = store ? agentsList.map((aid) => store.getAgent(aid)).filter(Boolean) : [];
+    const scriptAgents = agentObjs.filter((ag) => isScriptWorker(ag));
+    const hasBindingLike = hasAnyScriptInputFromBinding(rawInputs);
+
+    if ((agentsList.length > 1 || hasBranches) && (scriptAgents.length > 0 || hasBindingLike)) {
+      throw makeHttpError(`第 ${i + 1} 步快捷命令传参 (inputs) 仅支持单目标步骤`, 400, "script_inputs_single_target_only");
+    }
+    if (agentsList.length !== 1) continue;
+
+    const targetAgent = store ? store.getAgent(agentsList[0]) : null;
+    if (!targetAgent || !isScriptWorker(targetAgent)) {
+      if (hasBindingLike) {
+        throw makeHttpError(`第 ${i + 1} 步目标不是快捷命令，不支持 $from 动态参数绑定`, 400, "invalid_script_input");
+      }
+      continue;
+    }
+
+    const { fromRefs } = validateScriptInputs(rawInputs, targetAgent.metadata?.args_schema, {
+      label: `第 ${i + 1} 步（${st?.name || ""}）· ${targetAgent.name || targetAgent.id}`,
+      allowFromRefs: true,
+    });
+    if (!fromRefs.length) continue;
+
+    const upstreamSet = new Set(
+      typeof getTransitiveUpstreamIndices === "function"
+        ? getTransitiveUpstreamIndices(i)
+        : Array.from({ length: i }, (_, k) => k)
+    );
+
+    for (const { paramName, ref } of fromRefs) {
+      if (ref.kind === "trigger_payload") {
+        if (triggerType !== "event" && !hasHookEvent) {
+          throw makeHttpError(
+            `第 ${i + 1} 步参数「${paramName}」引用 ${ref.raw} 仅允许用于事件触发器 (trigger.type="event")`,
+            400,
+            "invalid_script_input_ref"
+          );
+        }
+        continue;
+      }
+
+      if (ref.kind === "step_data") {
+        const targetIdx = /^(?:0|[1-9]\d*)$/.test(ref.stepRef)
+          ? Number(ref.stepRef)
+          : (stepIndexByKey.has(ref.stepRef) ? stepIndexByKey.get(ref.stepRef) : -1);
+        if (!Number.isInteger(targetIdx) || targetIdx < 0 || targetIdx >= stepList.length) {
+          throw makeHttpError(
+            `第 ${i + 1} 步参数「${paramName}」引用的步骤 "${ref.stepRef}" 不存在`,
+            400,
+            "invalid_script_input_ref"
+          );
+        }
+        if (targetIdx === i || !upstreamSet.has(targetIdx)) {
+          throw makeHttpError(
+            `第 ${i + 1} 步参数「${paramName}」引用的步骤「${stepList[targetIdx]?.name || ref.stepRef}」不是当前步骤的上游依赖（禁止自引用、前向引用或无关并行分支引用）`,
+            400,
+            "invalid_script_input_ref"
+          );
+        }
+        const upStep = stepList[targetIdx];
+        const upAgents = Array.isArray(upStep?.agents) ? upStep.agents : [];
+        const upBranches = Array.isArray(upStep?.branches) && upStep.branches.length > 0;
+        if (upBranches || upAgents.length !== 1) {
+          throw makeHttpError(
+            `第 ${i + 1} 步参数「${paramName}」引用的上游步骤「${upStep?.name || ref.stepRef}」不是单目标步骤，无法确定唯一数据源`,
+            400,
+            "invalid_script_input_ref"
+          );
+        }
+        const upSchema = upStep?.receipt_schema || upStep?.params?.receipt_schema || null;
+        const upAgent = store ? store.getAgent(upAgents[0]) : null;
+        const rootField = ref.path.split(".")[0];
+        if (!upSchema) {
+          if (upAgent && isScriptWorker(upAgent)) {
+            if (String(upAgent.metadata?.output_mode || "json").toLowerCase() !== "json") {
+              throw makeHttpError(
+                `第 ${i + 1} 步参数「${paramName}」引用了 ${ref.raw}，但上游快捷命令「${upAgent.name || upAgent.id}」为 text 输出模式，请改为 json 模式`,
+                400,
+                "script_text_incompatible_with_data_rule"
+              );
+            }
+          } else if (!upAgent || upAgent.kind === "device-worker") {
+            throw makeHttpError(
+              `第 ${i + 1} 步参数「${paramName}」引用了 ${ref.raw}，但上游本地执行节点必须显式配置包含 required:["${rootField}"] 的 receipt_schema`,
+              400,
+              "device_worker_requires_receipt_schema"
+            );
+          }
+        } else {
+          const types = Array.isArray(upSchema.type) ? upSchema.type : [upSchema.type];
+          const req = Array.isArray(upSchema.required) ? upSchema.required : [];
+          if (!types.includes("object") || !req.includes(rootField)) {
+            throw makeHttpError(
+              `第 ${i + 1} 步参数「${paramName}」引用了 ${ref.raw}，但上游 receipt_schema 必须声明 type="object" 且在 required 中包含 "${rootField}"`,
+              400,
+              "rule_field_not_required_in_schema"
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+function makeScriptRuntimeInputError(err) {
+  if (err && typeof err === "object") {
+    err.isScriptInputRuntimeError = true;
+  }
+  return err;
+}
+
+// 运行期一次性解析 $from 标量绑定（Fail-Closed：缺失、非标量或未过目标 args_schema 一律确定性失败）。
+export function resolveScriptInputsAtRuntime({
+  rawInputs,
+  targetAgent,
+  stepIndex = 0,
+  stepName = "",
+  steps = [],
+  stepStates = [],
+  hookPayload = undefined,
+  getTaskFn = null,
+  upstreamIndices = [],
+} = {}) {
+  if (rawInputs === undefined || rawInputs === null) {
+    return { resolvedInputs: rawInputs, resolvedInputRefs: null };
+  }
+  if (!isPlainObject(rawInputs)) {
+    throw makeScriptRuntimeInputError(
+      makeHttpError(`第 ${stepIndex + 1} 步（${stepName}）inputs 必须是 JSON 对象`, 400, "invalid_script_input")
+    );
+  }
+  const hasBindingLike = hasAnyScriptInputFromBinding(rawInputs);
+  if (!hasBindingLike) {
+    return { resolvedInputs: rawInputs, resolvedInputRefs: null };
+  }
+  if (!targetAgent || !isScriptWorker(targetAgent)) {
+    throw makeScriptRuntimeInputError(
+      makeHttpError(`第 ${stepIndex + 1} 步（${stepName}）目标不是快捷命令，无法解析 $from 参数`, 400, "invalid_script_input")
+    );
+  }
+
+  const upstreamSet = new Set(Array.isArray(upstreamIndices) ? upstreamIndices : []);
+  const stepIndexByKey = new Map();
+  for (let i = 0; i < steps.length; i++) {
+    if (steps[i]?.key) stepIndexByKey.set(String(steps[i].key), i);
+  }
+
+  const resolvedObj = {};
+  const resolvedInputRefs = {};
+  const stepLabel = `第 ${stepIndex + 1} 步（${stepName || steps[stepIndex]?.name || ""}）`;
+
+  for (const [paramName, rawVal] of Object.entries(rawInputs)) {
+    if (FORBIDDEN_PARAM_NAMES.has(paramName)) continue;
+    if (!isPlainObject(rawVal)) {
+      resolvedObj[paramName] = rawVal;
+      continue;
+    }
+
+    let ref;
+    try {
+      ref = parseScriptInputFromRef(rawVal, { paramName, label: stepLabel });
+    } catch (err) {
+      throw makeScriptRuntimeInputError(err);
+    }
+
+    let actualVal;
+    let sourceTaskId = "";
+    if (ref.kind === "trigger_payload") {
+      if (!hookPayload || typeof hookPayload !== "object") {
+        throw makeScriptRuntimeInputError(
+          makeHttpError(
+            `${stepLabel} 参数「${paramName}」引用 ${ref.raw} 失败：缺少事件触发载荷 trigger.payload`,
+            400,
+            "script_input_ref_missing"
+          )
+        );
+      }
+      actualVal = resolveGateFieldValue(hookPayload, ref.path);
+    } else if (ref.kind === "step_data") {
+      const upIdx = /^(?:0|[1-9]\d*)$/.test(ref.stepRef)
+        ? Number(ref.stepRef)
+        : (stepIndexByKey.has(ref.stepRef) ? stepIndexByKey.get(ref.stepRef) : -1);
+      if (!Number.isInteger(upIdx) || upIdx < 0 || upIdx >= steps.length || upIdx === stepIndex || !upstreamSet.has(upIdx)) {
+        throw makeScriptRuntimeInputError(
+          makeHttpError(
+            `${stepLabel} 参数「${paramName}」引用 ${ref.raw} 失败：上游步骤 "${ref.stepRef}" 无效或不可达`,
+            400,
+            "script_input_ref_unavailable"
+          )
+        );
+      }
+      const upState = stepStates[upIdx];
+      if (!upState || upState.status !== "completed") {
+        throw makeScriptRuntimeInputError(
+          makeHttpError(
+            `${stepLabel} 参数「${paramName}」引用 ${ref.raw} 失败：上游步骤未处于完成态（当前：${upState?.status || "unknown"}）`,
+            400,
+            "script_input_ref_unavailable"
+          )
+        );
+      }
+      const taskIds = Array.isArray(upState.task_ids) ? upState.task_ids : [];
+      const completedTasks = typeof getTaskFn === "function"
+        ? taskIds.map((id) => getTaskFn(id)).filter((t) => t && t.state === "completed")
+        : [];
+      if (completedTasks.length !== 1) {
+        throw makeScriptRuntimeInputError(
+          makeHttpError(
+            `${stepLabel} 参数「${paramName}」引用 ${ref.raw} 失败：上游步骤须有且仅有 1 个已完成任务（实际 ${completedTasks.length} 个）`,
+            400,
+            "script_input_ref_unavailable"
+          )
+        );
+      }
+      const upTask = completedTasks[0];
+      sourceTaskId = upTask.id || "";
+      const upData = upTask?.receipt?.data;
+      if (!upData || typeof upData !== "object") {
+        throw makeScriptRuntimeInputError(
+          makeHttpError(
+            `${stepLabel} 参数「${paramName}」引用 ${ref.raw} 失败：上游任务 ${upTask.id} 未返回结构化 receipt.data`,
+            400,
+            "script_input_ref_missing"
+          )
+        );
+      }
+      actualVal = resolveGateFieldValue(upData, ref.path);
+    }
+
+    if (!isStrictScalarInputValue(actualVal)) {
+      throw makeScriptRuntimeInputError(
+        makeHttpError(
+          `${stepLabel} 参数「${paramName}」引用 ${ref.raw} 返回 ${describeNonScalarType(actualVal)}，快捷命令参数仅支持标量（string/number/boolean）`,
+          400,
+          "invalid_script_input_ref_value"
+        )
+      );
+    }
+
+    resolvedObj[paramName] = actualVal;
+    resolvedInputRefs[paramName] = {
+      from: ref.raw,
+      value: actualVal,
+      ...(sourceTaskId ? { source_task_id: sourceTaskId } : {}),
+    };
+  }
+
+  try {
+    const { normalizedInputs } = validateScriptInputs(resolvedObj, targetAgent.metadata?.args_schema, {
+      label: `${stepLabel} · ${targetAgent.name || targetAgent.id}`,
+      allowFromRefs: false,
+    });
+    return {
+      resolvedInputs: normalizedInputs,
+      resolvedInputRefs: Object.keys(resolvedInputRefs).length ? resolvedInputRefs : null,
+    };
+  } catch (err) {
+    const pName = err?.paramName || (/参数「([^」]+)」/.exec(String(err?.message || ""))?.[1] || "");
+    const refMeta = pName && Object.prototype.hasOwnProperty.call(resolvedInputRefs, pName)
+      ? resolvedInputRefs[pName]
+      : null;
+    if (refMeta?.from && err && typeof err.message === "string" && !err.message.includes("$from:")) {
+      err.message = `${err.message}（来源 $from: ${refMeta.from}）`;
+    }
+    throw makeScriptRuntimeInputError(err);
+  }
 }
 
 export function buildScriptArgvFromInputs(rawInputs, rawArgsSchema, { label = "" } = {}) {

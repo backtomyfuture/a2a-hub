@@ -27,10 +27,23 @@ const SCALAR_VALUE_OPS = new Set(["eq", "ne", "contains", "not_contains"]);
 const VALID_GATE_MODES = new Set(["any", "all"]);
 const VALID_GATE_ON_FALSE = new Set(["stop", "pause"]);
 const GATE_RULE_ALLOWED_KEYS = new Set(["source", "field", "op", "value", "mode", "on_false"]);
-const NOTIFY_RULE_ALLOWED_KEYS = new Set(["source", "field", "op", "value", "mode", "message_field", "title", "bark"]);
-const BARK_ALLOWED_KEYS = new Set(["sound", "level", "call"]);
+const NOTIFY_RULE_ALLOWED_KEYS = new Set([
+  "source",
+  "field",
+  "op",
+  "value",
+  "mode",
+  "message_field",
+  "title_field",
+  "title",
+  "bark",
+]);
+const BARK_ALLOWED_KEYS = new Set(["sound", "level", "call", "group", "volume"]);
 const BARK_LEVELS = new Set(["active", "timeSensitive", "passive", "critical"]);
 const BARK_SOUND_RE = /^[A-Za-z0-9._-]{1,48}$/;
+export const BARK_CONTROL_CHARS_RE = /[\r\n\u0000-\u001f\u007f\u0080-\u009f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
+export const MAX_NOTIFY_BARK_GROUP_LEN = 48;
+export const MAX_NOTIFY_RULES = 6;
 
 export function normalizeBarkOptions(raw) {
   if (raw === undefined || raw === null) return null;
@@ -39,7 +52,11 @@ export function normalizeBarkOptions(raw) {
   }
   for (const k of Object.keys(raw)) {
     if (!BARK_ALLOWED_KEYS.has(k)) {
-      throw makeHttpError(`notify_rule.bark 包含不支持的字段: ${k}（仅支持 sound / level / call）`, 400, "invalid_notify_rule");
+      throw makeHttpError(
+        `notify_rule.bark 包含不支持的字段: ${k}（仅支持 sound / level / call / group / volume）`,
+        400,
+        "invalid_notify_rule"
+      );
     }
   }
   const out = {};
@@ -63,14 +80,33 @@ export function normalizeBarkOptions(raw) {
     }
     if (raw.call) out.call = true;
   }
+  if (raw.group !== undefined && raw.group !== null) {
+    if (typeof raw.group !== "string") {
+      throw makeHttpError("notify_rule.bark.group 必须是字符串", 400, "invalid_notify_rule");
+    }
+    if (BARK_CONTROL_CHARS_RE.test(raw.group)) {
+      throw makeHttpError("notify_rule.bark.group 禁止包含换行或控制字符", 400, "invalid_notify_rule");
+    }
+    const group = raw.group.trim();
+    if (group.length > MAX_NOTIFY_BARK_GROUP_LEN) {
+      throw makeHttpError(`notify_rule.bark.group 长度不能超过 ${MAX_NOTIFY_BARK_GROUP_LEN} 个字符`, 400, "invalid_notify_rule");
+    }
+    if (group) out.group = group;
+  }
+  if (raw.volume !== undefined && raw.volume !== null) {
+    if (typeof raw.volume !== "number" || !Number.isFinite(raw.volume) || !Number.isInteger(raw.volume) || raw.volume < 0 || raw.volume > 10) {
+      throw makeHttpError("notify_rule.bark.volume 必须是 0..10 之间的整数", 400, "invalid_notify_rule");
+    }
+    out.volume = raw.volume;
+  }
   return Object.keys(out).length ? out : null;
 }
 const FORBIDDEN_GATE_PATH_SEGMENTS = new Set(["__proto__", "prototype", "constructor"]);
 const MAX_GATE_PATH_DEPTH = 8;
-const MAX_NOTIFY_TITLE_LEN = 120;
+export const MAX_NOTIFY_TITLE_LEN = 120;
 const MAX_NOTIFY_MESSAGE_LEN = 400;
 
-function validateSafeFieldPath(rawField, { ruleName = "gate_rule", fieldName = "field", errorCode = "invalid_gate_rule" } = {}) {
+export function validateSafeFieldPath(rawField, { ruleName = "gate_rule", fieldName = "field", errorCode = "invalid_gate_rule" } = {}) {
   if (rawField === undefined || rawField === null) return "";
   if (typeof rawField !== "string") {
     throw makeHttpError(`${ruleName}.${fieldName} 必须是字符串路径`, 400, errorCode);
@@ -285,8 +321,8 @@ export function evaluateGateRule(rawRule, tasks = []) {
   };
 }
 
-// 声明式终态通知规则校验与规范化（复用 gate_rule 谓词，禁止 on_false）。
-export function normalizeNotifyRule(raw) {
+// 声明式终态通知规则校验与规范化（复用 gate_rule 谓词，额外支持无条件兜底 op="always"，禁止 on_false）。
+function normalizeSingleNotifyRule(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw makeHttpError("notify_rule 必须是对象", 400, "invalid_notify_rule");
   }
@@ -300,6 +336,11 @@ export function normalizeNotifyRule(raw) {
     fieldName: "message_field",
     errorCode: "invalid_notify_rule",
   });
+  const titleField = validateSafeFieldPath(raw.title_field, {
+    ruleName: "notify_rule",
+    fieldName: "title_field",
+    errorCode: "invalid_notify_rule",
+  });
   let title = "";
   if (raw.title !== undefined && raw.title !== null) {
     if (typeof raw.title !== "string") {
@@ -307,19 +348,43 @@ export function normalizeNotifyRule(raw) {
     }
     title = raw.title.trim().slice(0, MAX_NOTIFY_TITLE_LEN);
   }
-  const predInput = {
-    ...(raw.source !== undefined ? { source: raw.source } : {}),
-    ...(raw.field !== undefined ? { field: raw.field } : {}),
-    ...(raw.op !== undefined ? { op: raw.op } : {}),
-    ...(raw.value !== undefined ? { value: raw.value } : {}),
-    ...(raw.mode !== undefined ? { mode: raw.mode } : {}),
-  };
+
+  const rawOp = typeof raw.op === "string" ? raw.op.trim().toLowerCase() : "";
   let pred;
-  try {
-    pred = normalizeGateRule(predInput);
-  } catch (err) {
-    const msg = String(err?.message || "notify_rule 配置无效").replace(/\bgate_rule\b/g, "notify_rule");
-    throw makeHttpError(msg, err?.statusCode || 400, "invalid_notify_rule");
+  if (rawOp === "always") {
+    const source = raw.source !== undefined ? String(raw.source || "").trim().toLowerCase() : "data";
+    if (!VALID_GATE_SOURCES.has(source)) {
+      throw makeHttpError(`无效的 notify_rule.source "${raw.source}"（仅支持 data / text）`, 400, "invalid_notify_rule");
+    }
+    if (raw.field !== undefined && raw.field !== null && raw.field !== "") {
+      validateSafeFieldPath(raw.field, {
+        ruleName: "notify_rule",
+        fieldName: "field",
+        errorCode: "invalid_notify_rule",
+      });
+    }
+    if (raw.value !== undefined && !isGateScalarValue(raw.value)) {
+      throw makeHttpError("notify_rule.value 仅支持标量值", 400, "invalid_notify_rule");
+    }
+    const mode = raw.mode !== undefined ? String(raw.mode || "").trim().toLowerCase() : "any";
+    if (!VALID_GATE_MODES.has(mode)) {
+      throw makeHttpError(`无效的 notify_rule.mode "${raw.mode}"（仅支持 any / all）`, 400, "invalid_notify_rule");
+    }
+    pred = { source, field: "", op: "always", mode };
+  } else {
+    const predInput = {
+      ...(raw.source !== undefined ? { source: raw.source } : {}),
+      ...(raw.field !== undefined ? { field: raw.field } : {}),
+      ...(raw.op !== undefined ? { op: raw.op } : {}),
+      ...(raw.value !== undefined ? { value: raw.value } : {}),
+      ...(raw.mode !== undefined ? { mode: raw.mode } : {}),
+    };
+    try {
+      pred = normalizeGateRule(predInput);
+    } catch (err) {
+      const msg = String(err?.message || "notify_rule 配置无效").replace(/\bgate_rule\b/g, "notify_rule");
+      throw makeHttpError(msg, err?.statusCode || 400, "invalid_notify_rule");
+    }
   }
   const bark = normalizeBarkOptions(raw.bark);
   return {
@@ -329,14 +394,86 @@ export function normalizeNotifyRule(raw) {
     ...(Object.prototype.hasOwnProperty.call(pred, "value") ? { value: pred.value } : {}),
     mode: pred.mode,
     ...(messageField ? { message_field: messageField } : {}),
+    ...(titleField ? { title_field: titleField } : {}),
     ...(title ? { title } : {}),
     ...(bark ? { bark } : {}),
   };
 }
 
-export function evaluateNotifyRule(rawRule, tasks = []) {
-  const rule = normalizeNotifyRule(rawRule);
-  const taskList = Array.isArray(tasks) ? tasks.filter(Boolean) : [];
+export function normalizeNotifyRule(raw) {
+  if (Array.isArray(raw)) {
+    if (raw.length === 0 || raw.length > MAX_NOTIFY_RULES) {
+      throw makeHttpError(`notify_rule 数组长度必须是 1..${MAX_NOTIFY_RULES}`, 400, "invalid_notify_rule");
+    }
+    return raw.map((item, idx) => {
+      try {
+        return normalizeSingleNotifyRule(item);
+      } catch (err) {
+        const msg = String(err?.message || "配置无效");
+        throw makeHttpError(`notify_rule[${idx}]: ${msg}`, err?.statusCode || 400, "invalid_notify_rule");
+      }
+    });
+  }
+  if (!raw || typeof raw !== "object") {
+    throw makeHttpError("notify_rule 必须是对象或规则数组", 400, "invalid_notify_rule");
+  }
+  return normalizeSingleNotifyRule(raw);
+}
+
+// 只读容错辅助：从单对象或规则数组中提取首个合法非空 bark.group（供 paused_error 分组继承，绝不抛异常）。
+export function extractNotifyBarkGroup(rawRule) {
+  try {
+    if (!rawRule) return "";
+    const list = Array.isArray(rawRule) ? rawRule : [rawRule];
+    for (const item of list) {
+      const g = item?.bark?.group;
+      if (typeof g !== "string" || BARK_CONTROL_CHARS_RE.test(g)) continue;
+      const trimmed = g.trim();
+      if (trimmed && trimmed.length <= MAX_NOTIFY_BARK_GROUP_LEN) {
+        return trimmed;
+      }
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
+function extractReceiptScalarText(orderedTasks, fieldPath, maxLen) {
+  if (!fieldPath) return "";
+  for (const t of orderedTasks) {
+    const val = resolveGateFieldValue(t?.receipt?.data, fieldPath);
+    if (typeof val === "string") {
+      const s = val.trim();
+      if (s) return s.slice(0, maxLen);
+    } else if ((typeof val === "number" && Number.isFinite(val)) || typeof val === "boolean") {
+      return String(val).trim().slice(0, maxLen);
+    }
+  }
+  return "";
+}
+
+function evaluateSingleNotifyRule(rule, taskList) {
+  if (rule.op === "always") {
+    const passed = taskList.length > 0;
+    const matchedCount = taskList.length;
+    const reason = `${rule.source} always (${rule.mode}, ${matchedCount}/${taskList.length})`;
+    const matchedTasks = passed ? taskList : [];
+    const message = passed ? extractReceiptScalarText(matchedTasks, rule.message_field, MAX_NOTIFY_MESSAGE_LEN) : "";
+    const dynamicTitle = passed ? extractReceiptScalarText(matchedTasks, rule.title_field, MAX_NOTIFY_TITLE_LEN) : "";
+    const finalTitle = passed ? (dynamicTitle || rule.title || "") : (rule.title || "");
+    return {
+      passed,
+      mode: rule.mode,
+      matched_count: matchedCount,
+      total: taskList.length,
+      reason,
+      ...(message ? { message } : {}),
+      ...(finalTitle ? { title: finalTitle } : {}),
+      ...(rule.bark ? { bark: rule.bark } : {}),
+    };
+  }
+
   const predRule = {
     source: rule.source,
     field: rule.field,
@@ -347,26 +484,21 @@ export function evaluateNotifyRule(rawRule, tasks = []) {
   const gateEval = evaluateGateRule(predRule, taskList);
 
   let message = "";
-  if (gateEval.passed && rule.message_field) {
+  let dynamicTitle = "";
+  if (gateEval.passed && (rule.message_field || rule.title_field)) {
     const matchedTasks = taskList.filter((t) => {
       const rootVal = rule.source === "text" ? (t?.receipt?.text ?? "") : (t?.receipt?.data ?? undefined);
       return evalGatePredicate(resolveGateFieldValue(rootVal, rule.field), rule.op, rule.value);
     });
     const ordered = [...matchedTasks, ...taskList.filter((t) => !matchedTasks.includes(t))];
-    for (const t of ordered) {
-      const val = resolveGateFieldValue(t?.receipt?.data, rule.message_field);
-      if (typeof val === "string") {
-        const s = val.trim();
-        if (s) {
-          message = s.slice(0, MAX_NOTIFY_MESSAGE_LEN);
-          break;
-        }
-      } else if ((typeof val === "number" && Number.isFinite(val)) || typeof val === "boolean") {
-        message = String(val).trim().slice(0, MAX_NOTIFY_MESSAGE_LEN);
-        break;
-      }
+    if (rule.message_field) {
+      message = extractReceiptScalarText(ordered, rule.message_field, MAX_NOTIFY_MESSAGE_LEN);
+    }
+    if (rule.title_field) {
+      dynamicTitle = extractReceiptScalarText(ordered, rule.title_field, MAX_NOTIFY_TITLE_LEN);
     }
   }
+  const finalTitle = gateEval.passed ? (dynamicTitle || rule.title || "") : (rule.title || "");
 
   return {
     passed: gateEval.passed,
@@ -375,8 +507,40 @@ export function evaluateNotifyRule(rawRule, tasks = []) {
     total: gateEval.total_count,
     reason: gateEval.reason,
     ...(message ? { message } : {}),
-    ...(rule.title ? { title: rule.title } : {}),
+    ...(finalTitle ? { title: finalTitle } : {}),
     ...(rule.bark ? { bark: rule.bark } : {}),
+  };
+}
+
+export function evaluateNotifyRule(rawRule, tasks = []) {
+  const normalized = normalizeNotifyRule(rawRule);
+  const taskList = Array.isArray(tasks) ? tasks.filter(Boolean) : [];
+  if (!Array.isArray(normalized)) {
+    const single = evaluateSingleNotifyRule(normalized, taskList);
+    return {
+      ...single,
+      matched_rule_index: single.passed ? 0 : null,
+    };
+  }
+
+  const reasons = [];
+  for (let i = 0; i < normalized.length; i++) {
+    const res = evaluateSingleNotifyRule(normalized[i], taskList);
+    if (res.passed) {
+      return {
+        ...res,
+        matched_rule_index: i,
+      };
+    }
+    reasons.push(`[${i}] ${res.reason}`);
+  }
+  return {
+    passed: false,
+    matched_rule_index: null,
+    mode: normalized[0]?.mode || "any",
+    matched_count: 0,
+    total: taskList.length,
+    reason: reasons.join(" | "),
   };
 }
 
@@ -671,7 +835,22 @@ export function normalizePlaybookSteps(rawSteps) {
         ? "parallel"
         : "single";
 
-    const rawParams = raw.params && typeof raw.params === "object" && !Array.isArray(raw.params) ? raw.params : null;
+    let rawParams = raw.params && typeof raw.params === "object" && !Array.isArray(raw.params) ? { ...raw.params } : null;
+    if (raw.inputs !== undefined && raw.inputs !== null) {
+      if (typeof raw.inputs !== "object" || Array.isArray(raw.inputs)) {
+        throw makeHttpError(`第 ${idx + 1} 步 inputs 必须是 JSON 对象`, 400, "invalid_script_input");
+      }
+      const forbiddenInputs = controlKeysIn(raw.inputs);
+      if (forbiddenInputs.length) {
+        throw makeHttpError(
+          `第 ${idx + 1} 步 inputs 严禁包含执行控制字段: ${forbiddenInputs.join(", ")}`,
+          400,
+          "exec_control_key_forbidden"
+        );
+      }
+      if (!rawParams) rawParams = {};
+      if (rawParams.inputs === undefined) rawParams.inputs = raw.inputs;
+    }
     if (rawParams) {
       const { receipt_schema: _ignoredReceiptSchema, ...paramsForControl } = rawParams;
       const forbidden = controlKeysIn(paramsForControl);

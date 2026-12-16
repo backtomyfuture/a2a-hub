@@ -84,7 +84,11 @@ export function createHookRouteHandler({ rateLimiter = null, unauthRateLimiter =
     }
 
     const result = schedules.receiveHookEvent(verified.id, body, { token });
-    const httpStatus = ACCEPTED_STATUSES.has(result?.status) ? 202 : 200;
+    const httpStatus = result?.status === "paused_error"
+      ? 422
+      : ACCEPTED_STATUSES.has(result?.status)
+        ? 202
+        : 200;
     return sendJson(res, httpStatus, result);
   };
 }

@@ -4,7 +4,7 @@
 // 所有状态持久化在既有的 tasks.params_json 与 source / parent_task_id / context_id / schedule_id 中，零新表、零静态流改动。
 
 import crypto from "node:crypto";
-import { randomId, serializeSchedule, serializeTask } from "../store/db.mjs";
+import { randomId, serializeTask } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { actorCanControlTaskAsSender } from "./access.mjs";
 import {
@@ -15,6 +15,7 @@ import {
   assertBudgetWithinLimit,
   assertTargetDispatchable,
   cascadeCancelTasks,
+  findHubScheduleById,
   syncScheduleRunHead,
 } from "./run-runtime.mjs";
 import { thinkingValueIds } from "./capability-card.mjs";
@@ -1470,13 +1471,7 @@ export class CoordinatorService {
         const ft = ftId === freshRoot.id ? freshRoot : this.store.getTask(ftId);
         summaryText = String(ft?.receipt?.summary || ft?.receipt?.text || "").trim().slice(0, 240);
         if (eventType === "coordinator.completed" && freshRoot.schedule_id && typeof this.store?.getSchedule === "function") {
-          let sch = this.store.getSchedule("__hub__", freshRoot.schedule_id);
-          if (!sch && typeof this.store?.stmt === "function") {
-            const row = this.store
-              .stmt("SELECT * FROM schedules WHERE id = ? AND driver = 'hub' ORDER BY updated_at DESC LIMIT 1")
-              .get(String(freshRoot.schedule_id));
-            sch = row ? serializeSchedule(row) : null;
-          }
+          const sch = findHubScheduleById(this.store, freshRoot.schedule_id);
           const notifyRule = sch?.task_template?.notify_rule;
           if (notifyRule) {
             try {
@@ -1490,7 +1485,11 @@ export class CoordinatorService {
                   notify_rule_result: notifyEval,
                 };
               }
-            } catch {}
+            } catch (err) {
+              const msg = `[notify_rule] 终态通知规则求值异常: ${err?.message || err}`;
+              if (typeof this.logger?.warn === "function") this.logger.warn(msg);
+              else console.warn(msg);
+            }
           }
         }
       } else if (status === "failed") {

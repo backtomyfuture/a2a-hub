@@ -3,6 +3,7 @@
 
 import { validateWebhookUrl } from "./webhooks.mjs";
 import { BROWSER_USER_AGENT } from "./config.mjs";
+import { BARK_CONTROL_CHARS_RE, MAX_NOTIFY_BARK_GROUP_LEN, MAX_NOTIFY_TITLE_LEN } from "./playbooks.mjs";
 
 const COORD_TASK_SOURCES = new Set(["coordinator", "coordinator_wakeup", "coordinator_subtask"]);
 
@@ -132,6 +133,17 @@ export class ExternalNotifier {
         // 手机上点通知直接打开审批确认页
         const tapUrl = approvalUrl || link;
         const barkExtras = bark && typeof bark === "object" && !Array.isArray(bark) ? bark : {};
+        const groupVal =
+          typeof barkExtras.group === "string" && !BARK_CONTROL_CHARS_RE.test(barkExtras.group)
+            ? barkExtras.group.trim()
+            : "";
+        const validGroup = groupVal && groupVal.length <= MAX_NOTIFY_BARK_GROUP_LEN ? groupVal : "";
+        const hasVolume =
+          typeof barkExtras.volume === "number" &&
+          Number.isFinite(barkExtras.volume) &&
+          Number.isInteger(barkExtras.volume) &&
+          barkExtras.volume >= 0 &&
+          barkExtras.volume <= 10;
         tasks.push(this._postJson(url, {
           title,
           body: fullText,
@@ -139,6 +151,8 @@ export class ExternalNotifier {
           ...(typeof barkExtras.sound === "string" && barkExtras.sound ? { sound: barkExtras.sound } : {}),
           ...(typeof barkExtras.level === "string" && barkExtras.level ? { level: barkExtras.level } : {}),
           ...(barkExtras.call === true || barkExtras.call === "1" || barkExtras.call === 1 ? { call: "1" } : {}),
+          ...(validGroup ? { group: validGroup } : {}),
+          ...(hasVolume ? { volume: barkExtras.volume } : {}),
         }));
       } else {
         this.logger?.warn?.(`[notifier] 已跳过非法 AH_BARK_URL: ${v.error || "invalid_url"}`);
@@ -262,7 +276,13 @@ export class ExternalNotifier {
       const detail = sanitizeAlertDetail(event.error || "某一步执行失败", 160);
       const body = `协作: ${event.title || event.runId || "-"}\n步骤: ${event.stepName || `第 ${(event.stepIndex ?? 0) + 1} 步`}\n原因: ${detail}`;
       const link = this._deepLink(event);
-      this._dispatchAlert({ title, body, link, event });
+      const errGroupRaw = event.notify_bark?.group;
+      const errGroup =
+        typeof errGroupRaw === "string" && !BARK_CONTROL_CHARS_RE.test(errGroupRaw)
+          ? errGroupRaw.trim()
+          : "";
+      const errBark = errGroup && errGroup.length <= MAX_NOTIFY_BARK_GROUP_LEN ? { group: errGroup } : null;
+      this._dispatchAlert({ title, body, link, ...(errBark ? { bark: errBark } : {}), event });
       return;
     }
     if (event.type === "workflow.completed") {
@@ -274,7 +294,7 @@ export class ExternalNotifier {
       if (mode !== "all" && !forced) return;
       const dedupeKey = `workflow.completed:${event.runId || ""}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
-      const customTitle = forced && event.notify_title ? sanitizeAlertDetail(event.notify_title, 80) : "";
+      const customTitle = forced && event.notify_title ? sanitizeAlertDetail(event.notify_title, MAX_NOTIFY_TITLE_LEN) : "";
       const title = forced
         ? (customTitle || `a2a-hub · ${sanitizeAlertDetail(event.title || "自动化提醒", 60)}`)
         : "a2a-hub · 多步协作已完成";
@@ -307,7 +327,7 @@ export class ExternalNotifier {
       if (mode !== "all" && !forced) return;
       const dedupeKey = `coordinator.completed:${event.rootTaskId || ""}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
-      const customTitle = forced && event.notify_title ? sanitizeAlertDetail(event.notify_title, 80) : "";
+      const customTitle = forced && event.notify_title ? sanitizeAlertDetail(event.notify_title, MAX_NOTIFY_TITLE_LEN) : "";
       const title = forced
         ? (customTitle || `a2a-hub · ${sanitizeAlertDetail(event.title || "自动化提醒", 60)}`)
         : "a2a-hub · 负责人协作已完成";
