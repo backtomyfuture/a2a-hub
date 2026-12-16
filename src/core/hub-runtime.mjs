@@ -490,21 +490,6 @@ export async function startHubRuntime({
   taskService.addTransitionListener((ev, payload, ctx) =>
     runRuntime.handleTransitionAfterCommit(ev, payload, ctx)
   );
-  try {
-    runRuntime.reconcilePendingAdvances();
-  } catch (err) {
-    logger?.error?.(`[a2a-hub] pending_advance startup reconcile failed: ${err?.message || err}`);
-  }
-  try {
-    workflowService.reconcileRunningRuns();
-  } catch (err) {
-    logger?.error?.(`[a2a-hub] workflow startup reconcile failed: ${err?.message || err}`);
-  }
-  try {
-    runRuntime.reconcilePendingAdvances();
-  } catch (err) {
-    logger?.error?.(`[a2a-hub] pending_advance post-reconcile failed: ${err?.message || err}`);
-  }
   const webhooks = new WebhookDispatcher(store, { hubUrlResolver: resolvePublicUrl });
   // 审批相关开关在控制台可改（写 app.env），每次使用时重读，无需重启
   const resolveEnv = () => loadAppEnvCached(configDir, env);
@@ -515,8 +500,41 @@ export async function startHubRuntime({
     envResolver: resolveEnv,
   });
   const notifier = new ExternalNotifier(appEnv, {
+    configDir,
+    processEnv: env,
     hubUrlResolver: resolvePublicUrl,
     approvalLinkResolver: (event) => (approvalLinks.isEnabled() ? approvalLinks.issueForTask(event.taskId)?.url || "" : ""),
+    onDeliverySettled: ({ event, status, reason, error, notifyOn, result }) => {
+      // 仅对 workflow 自身终态/出错暂停事件回写审计，严禁 task.auth_required 等子任务事件污染或覆盖 workflow_runs.notify_audit
+      if (!event?.runId || (event.type !== "workflow.completed" && event.type !== "workflow.paused_error")) {
+        return;
+      }
+      try {
+        store.patchWorkflowRunNotifyAudit(
+          event.runId,
+          {
+            delivery: {
+              status: status || "sent",
+              event_type: event.type,
+              ...(Number.isFinite(Number(event.seq)) ? { event_seq: Number(event.seq) } : {}),
+              notify_on: notifyOn || "action",
+              sent: Number(result?.sent || 0),
+              total: Number(result?.total || 0),
+              channels: Array.isArray(result?.channels) ? result.channels : [],
+              finished_at: Date.now(),
+              ...(reason ? { reason } : {}),
+              ...(error ? { error } : {}),
+            },
+          },
+          {
+            expectedEventSeq: Number.isFinite(Number(event.seq)) ? Number(event.seq) : null,
+            requireExisting: true,
+          }
+        );
+      } catch (err) {
+        logger?.warn?.(`[notifier] 写回 notify_audit 失败: ${err?.message || err}`);
+      }
+    },
     logger,
   });
   const feishuApproval = new FeishuApprovalChannel({
@@ -544,6 +562,23 @@ export async function startHubRuntime({
     notifier.handleEvent(event);
     feishuApproval.handleEvent(event);
   });
+
+  // 启动对账必须在 changeHook 与 notifier 就绪后执行，确保补偿完成的协作流不丢失外部推送
+  try {
+    runRuntime.reconcilePendingAdvances();
+  } catch (err) {
+    logger?.error?.(`[a2a-hub] pending_advance startup reconcile failed: ${err?.message || err}`);
+  }
+  try {
+    workflowService.reconcileRunningRuns();
+  } catch (err) {
+    logger?.error?.(`[a2a-hub] workflow startup reconcile failed: ${err?.message || err}`);
+  }
+  try {
+    runRuntime.reconcilePendingAdvances();
+  } catch (err) {
+    logger?.error?.(`[a2a-hub] pending_advance post-reconcile failed: ${err?.message || err}`);
+  }
 
   const deviceId = sanitizeSlug(cfg.deviceId || os.hostname(), "hub-local");
   if (enableDeviceDaemon) {
@@ -592,6 +627,7 @@ export async function startHubRuntime({
     listen: addr.listen,
     hubUrlResolver: resolvePublicUrl,
     env: appEnv,
+    processEnv: env,
   });
 
   await new Promise((resolve, reject) => {

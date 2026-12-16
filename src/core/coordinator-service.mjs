@@ -43,7 +43,7 @@ import {
   resolveEffectiveFlowAction,
 } from "./task-present.mjs";
 import { isThinkingEmbeddedInModel, normalizeThinkingLevel } from "./thinking.mjs";
-import { evaluateNotifyRule } from "./playbooks.mjs";
+import { evaluateScheduleNotification } from "./playbooks.mjs";
 import { classifyTaskCategory } from "./telemetry.mjs";
 import { DEFAULT_AGENT_TEMPLATES, resolveTemplateConnectMode } from "../templates/index.mjs";
 
@@ -1472,25 +1472,15 @@ export class CoordinatorService {
         summaryText = String(ft?.receipt?.summary || ft?.receipt?.text || "").trim().slice(0, 240);
         if (eventType === "coordinator.completed" && freshRoot.schedule_id && typeof this.store?.getSchedule === "function") {
           const sch = findHubScheduleById(this.store, freshRoot.schedule_id);
-          const notifyRule = sch?.task_template?.notify_rule;
-          if (notifyRule) {
-            try {
-              const notifyEval = evaluateNotifyRule(notifyRule, ft ? [ft] : []);
-              if (notifyEval?.passed === true) {
-                notifyExtra = {
-                  notify_matched: true,
-                  notify_message: notifyEval.message || summaryText,
-                  ...(notifyEval.title ? { notify_title: notifyEval.title } : {}),
-                  ...(notifyEval.bark ? { notify_bark: notifyEval.bark } : {}),
-                  notify_rule_result: notifyEval,
-                };
-              }
-            } catch (err) {
-              const msg = `[notify_rule] 终态通知规则求值异常: ${err?.message || err}`;
-              if (typeof this.logger?.warn === "function") this.logger.warn(msg);
-              else console.warn(msg);
-            }
-          }
+          const notifyEval = evaluateScheduleNotification({
+            schedule: sch,
+            sinkTasks: ft ? [ft] : [],
+            finalSummary: summaryText,
+            earlyStopped: false,
+            store: this.store,
+            logger: this.logger,
+          });
+          notifyExtra = notifyEval.notifyExtra || {};
         }
       } else if (status === "failed") {
         summaryText = String(errorMessage || "负责人协作异常中止").trim().slice(0, 240);

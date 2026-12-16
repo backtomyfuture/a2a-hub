@@ -4,10 +4,16 @@ import { escapeHtml, renderMarkdown } from "./markdown.js";
 export { escapeHtml };
 
 export function isScriptAgent(agent) {
+  if (!agent || typeof agent !== "object") return false;
+  const kind = String(agent.kind || "").trim().toLowerCase();
+  if (kind === "script") return true;
+  // 云端/独立 Agent 与控制端绝不展示为快捷命令，防止脏 metadata 误导前端视图
+  if (kind === "cloud" || kind === "independent" || kind === "controller" || kind === "agent") {
+    return false;
+  }
   return Boolean(
-    agent &&
-      (agent.worker_kind === "script" ||
-        agent.metadata?.worker_kind === "script")
+    agent.worker_kind === "script" ||
+      agent.metadata?.worker_kind === "script"
   );
 }
 

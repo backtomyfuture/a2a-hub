@@ -255,6 +255,9 @@ function inspectOverview(ctx) {
     broker: ctx.broker,
     schedules: ctx.schedules || null,
     hubUrlResolver: ctx.hubUrlResolver,
+    notifier: ctx.notifier || null,
+    configDir: ctx.configDir || null,
+    processEnv: ctx.processEnv || null,
   });
   const actorId = readerActorId(ctx);
   const activeTasks = listReadableTasks(ctx, { states: INSPECT_ACTIVE_STATES, limit: 50 })
@@ -268,6 +271,9 @@ function inspectOverview(ctx) {
     view: "overview",
     summary: brief.summary,
     healthy: brief.healthy,
+    notify_on: brief.notify_on,
+    notify_muted: brief.notify_muted,
+    notify_on_source: brief.notify_on_source,
     counts: brief.counts,
     attention_items: brief.attention_items,
     checked_at: brief.checked_at,
@@ -1504,6 +1510,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       args.summarize_thinking_level !== undefined ||
       args.coordinator !== undefined ||
       args.trigger !== undefined ||
+      args.notify_mode !== undefined ||
       args.notify_rule !== undefined ||
       args.summarize_receipt_schema !== undefined ||
       args.inputs !== undefined;
@@ -1617,10 +1624,18 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       } else if (args.trigger !== undefined) {
         baseTpl.trigger = args.trigger;
       }
+      if (args.notify_mode === null) {
+        delete baseTpl.notify_mode;
+      } else if (args.notify_mode !== undefined) {
+        baseTpl.notify_mode = args.notify_mode;
+      }
       if (args.notify_rule === null) {
         delete baseTpl.notify_rule;
       } else if (args.notify_rule !== undefined) {
         baseTpl.notify_rule = args.notify_rule;
+      } else if (args.notify_mode === "receipt" || args.notify_mode === "errors_only") {
+        // 增量切换通知模式且未传入 notify_rule 时清理旧规则，避免模式冲突误报
+        delete baseTpl.notify_rule;
       }
       if (args.summarize_receipt_schema === null) {
         delete baseTpl.summarize_receipt_schema;

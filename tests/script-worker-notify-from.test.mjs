@@ -93,14 +93,16 @@ function makeMockDomElement(attrs = {}) {
   };
 }
 
-test("P0-1: multi-branch notify_rule, title_field fallback, op=always, bark group/volume, and paused_error group inheritance", async () => {
-  // 1) 单对象向下兼容
+test("P0-1: single notify_rule, title_field fallback, op=always, bark group/volume, array rejection & paused_error group inheritance", async () => {
+  // 1) 单条规则规范化（含 title_field / op=always / bark group & volume=0）
   const singleNorm = normalizeNotifyRule({
     source: "data",
-    field: "checked",
+    field: "status",
     op: "eq",
-    value: false,
-    title: "未打卡",
+    value: "missing",
+    title_field: "notify_title",
+    title: "⚠️ 静态未打卡标题",
+    message_field: "notify_body",
     bark: { level: "critical", sound: "alarm", call: true, group: " 打卡 ", volume: 0 },
   });
   assert.equal(Array.isArray(singleNorm), false);
@@ -112,43 +114,7 @@ test("P0-1: multi-branch notify_rule, title_field fallback, op=always, bark grou
     volume: 0,
   });
 
-  // 2) 多分支数组（3 条：missing / checked / always 兜底），首条命中即短路
-  const multiRules = normalizeNotifyRule([
-    {
-      source: "data",
-      field: "status",
-      op: "eq",
-      value: "missing",
-      title_field: "notify_title",
-      title: "⚠️ 静态未打卡标题",
-      message_field: "notify_body",
-      bark: { level: "critical", sound: "alarm", call: true, group: "打卡", volume: 8 },
-    },
-    {
-      source: "data",
-      field: "status",
-      op: "eq",
-      value: "checked",
-      title_field: "notify_title",
-      title: "✅ 静态已打卡标题",
-      message_field: "notify_body",
-      bark: { level: "active", group: "打卡", volume: 0 },
-    },
-    {
-      op: "always",
-      title_field: "notify_title",
-      title: "ℹ️ 默认兜底",
-      message_field: "summary",
-      bark: { level: "passive", group: "打卡" },
-    },
-  ]);
-  assert.equal(Array.isArray(multiRules), true);
-  assert.equal(multiRules.length, 3);
-  assert.equal(multiRules[2].source, "data");
-  assert.equal(multiRules[2].field, "");
-  assert.equal(multiRules[2].op, "always");
-
-  const evalMissing = evaluateNotifyRule(multiRules, [
+  const evalMissing = evaluateNotifyRule(singleNorm, [
     {
       receipt: {
         data: {
@@ -160,86 +126,65 @@ test("P0-1: multi-branch notify_rule, title_field fallback, op=always, bark grou
     },
   ]);
   assert.equal(evalMissing.passed, true);
-  assert.equal(evalMissing.matched_rule_index, 0);
   assert.equal(evalMissing.title, "⚠️ 忘记打上班卡了！");
   assert.equal(evalMissing.message, "2026-12-16 尚未检测到上班打卡记录");
-  assert.deepEqual(evalMissing.bark, { level: "critical", sound: "alarm", call: true, group: "打卡", volume: 8 });
+  assert.strictEqual(evalMissing.bark.volume, 0);
 
-  // title_field 缺失/空白/非标量（对象/数组/null）时自动回退静态 title；volume=0 保留
-  const evalCheckedFallbackTitle = evaluateNotifyRule(multiRules, [
-    {
-      receipt: {
-        data: {
-          status: "checked",
-          notify_title: { nested: "bad" },
-          notify_body: "已打上班卡（08:15:50）",
-        },
-      },
-    },
+  // title_field 非标量时回退静态 title；op=always 在 0 tasks 时不命中
+  const alwaysRule = normalizeNotifyRule({
+    op: "always",
+    title_field: "notify_title",
+    title: "ℹ️ 默认兜底",
+    message_field: "summary",
+    bark: { level: "active", group: "打卡", volume: 0 },
+  });
+  const evalFallback = evaluateNotifyRule(alwaysRule, [
+    { receipt: { data: { notify_title: { nested: "bad" }, summary: "其他状态" } } },
   ]);
-  assert.equal(evalCheckedFallbackTitle.passed, true);
-  assert.equal(evalCheckedFallbackTitle.matched_rule_index, 1);
-  assert.equal(evalCheckedFallbackTitle.title, "✅ 静态已打卡标题");
-  assert.strictEqual(evalCheckedFallbackTitle.bark.volume, 0);
+  assert.equal(evalFallback.passed, true);
+  assert.equal(evalFallback.title, "ℹ️ 默认兜底");
+  assert.equal(evalFallback.message, "其他状态");
+  assert.equal(evaluateNotifyRule(alwaysRule, []).passed, false);
 
-  // 第 3 条 always 兜底命中；0 tasks 时不命中
-  const evalAlways = evaluateNotifyRule(multiRules, [
-    { receipt: { data: { status: "other", notify_title: "   ", summary: "其他状态" } } },
-  ]);
-  assert.equal(evalAlways.passed, true);
-  assert.equal(evalAlways.matched_rule_index, 2);
-  assert.equal(evalAlways.title, "ℹ️ 默认兜底");
-  assert.equal(evalAlways.message, "其他状态");
-  assert.equal(evaluateNotifyRule(multiRules, []).passed, false);
-  assert.equal(evaluateNotifyRule(multiRules, []).matched_rule_index, null);
-
-  // 未命中返回 passed: false 且 matched_rule_index: null
-  const noFallback = multiRules.slice(0, 2);
-  const evalNonWorkday = evaluateNotifyRule(noFallback, [{ receipt: { data: { status: "non_workday" } } }]);
-  assert.equal(evalNonWorkday.passed, false);
-  assert.equal(evalNonWorkday.matched_rule_index, null);
-
-  // gate_rule 严禁接受 op: "always"
+  // 多分支数组已收口：新建/修改显式拒收并引导改用 notify_mode="receipt"；老库遗留数组只读评估平滑取首个合法对象并标记截断
   assert.throws(
-    () => normalizeGateRule({ source: "data", op: "always" }),
-    (err) => err.code === "invalid_gate_rule"
+    () => normalizeNotifyRule([{ op: "always" }]),
+    (err) => err.code === "invalid_notify_rule" && /receipt/.test(err.message)
   );
-
-  // 边界与非法校验（含分支下标报错）
   assert.throws(() => normalizeNotifyRule([]), (err) => err.code === "invalid_notify_rule");
-  assert.throws(
-    () => normalizeNotifyRule(Array.from({ length: 7 }, () => ({ op: "always" }))),
-    (err) => err.code === "invalid_notify_rule"
-  );
-  assert.throws(
-    () => normalizeNotifyRule([{ op: "always" }, { op: "always", bark: { group: "bad\nline" } }]),
-    (err) => err.code === "invalid_notify_rule" && /notify_rule\[1\]/.test(err.message)
-  );
-  assert.throws(
-    () => normalizeNotifyRule({ op: "always", bark: { group: "a".repeat(49) } }),
-    (err) => err.code === "invalid_notify_rule"
-  );
-  for (const badVol of [-1, 11, 1.5, "5", true, NaN]) {
-    assert.throws(
-      () => normalizeNotifyRule({ op: "always", bark: { volume: badVol } }),
-      (err) => err.code === "invalid_notify_rule"
-    );
+  const legacyArrayEval = evaluateNotifyRule([singleNorm, alwaysRule], [
+    { receipt: { data: { status: "missing", notify_title: "老库首条命中", notify_body: "ok" } } },
+  ]);
+  assert.equal(legacyArrayEval.passed, true);
+  assert.equal(legacyArrayEval.title, "老库首条命中");
+  assert.equal(legacyArrayEval.legacy_array_truncated, true);
+  assert.match(legacyArrayEval.reason, /\[legacy_array_truncated\]/);
+
+  // 老库脏数组兼容：[null, valid] 跳过脏项取首个合法对象；[] / [null] / ["x"] 平滑不抛错
+  const legacyDirtyEval = evaluateNotifyRule([null, "bad", singleNorm], [
+    { receipt: { data: { status: "missing", notify_title: "跳过脏项命中", notify_body: "ok" } } },
+  ]);
+  assert.equal(legacyDirtyEval.passed, true);
+  assert.equal(legacyDirtyEval.title, "跳过脏项命中");
+  assert.equal(extractNotifyBarkGroup([null, singleNorm]), "打卡");
+  for (const emptyLegacy of [[], [null], ["x"]]) {
+    const emptyEval = evaluateNotifyRule(emptyLegacy, [{ receipt: { data: { status: "missing" } } }]);
+    assert.equal(emptyEval.passed, false);
+    assert.equal(emptyEval.reason, "legacy_array_empty");
   }
-  assert.throws(
-    () => normalizeNotifyRule({ op: "always", title_field: "__proto__.x" }),
-    (err) => err.code === "invalid_notify_rule"
-  );
-  assert.throws(
-    () => normalizeNotifyRule({ op: "always", title_field: "a.b.c.d.e.f.g.h.i" }),
-    (err) => err.code === "invalid_notify_rule"
-  );
-  assert.throws(
-    () => normalizeNotifyRule({ op: "always", value: { bad: 1 } }),
-    (err) => err.code === "invalid_notify_rule"
-  );
+
+  // gate_rule 严禁接受 op: "always" 及非法字段校验
+  assert.throws(() => normalizeGateRule({ source: "data", op: "always" }), (err) => err.code === "invalid_gate_rule");
+  assert.throws(() => normalizeNotifyRule({ op: "always", bark: { group: "a".repeat(49) } }), (err) => err.code === "invalid_notify_rule");
+  for (const badVol of [-1, 11, 1.5, "5", true, NaN]) {
+    assert.throws(() => normalizeNotifyRule({ op: "always", bark: { volume: badVol } }), (err) => err.code === "invalid_notify_rule");
+  }
+  assert.throws(() => normalizeNotifyRule({ op: "always", title_field: "__proto__.x" }), (err) => err.code === "invalid_notify_rule");
+  assert.throws(() => normalizeNotifyRule({ op: "always", title_field: "a.b.c.d.e.f.g.h.i" }), (err) => err.code === "invalid_notify_rule");
+  assert.throws(() => normalizeNotifyRule({ op: "always", value: { bad: 1 } }), (err) => err.code === "invalid_notify_rule");
 
   // extractNotifyBarkGroup 容错不抛异常
-  assert.equal(extractNotifyBarkGroup(multiRules), "打卡");
+  assert.equal(extractNotifyBarkGroup(singleNorm), "打卡");
   assert.equal(extractNotifyBarkGroup({ bark: { group: "坏\n组" } }), "");
   assert.equal(extractNotifyBarkGroup(null), "");
 
@@ -265,19 +210,9 @@ test("P0-1: multi-branch notify_rule, title_field fallback, op=always, bark grou
     notify_bark: evalMissing.bark,
   });
   notifier.handleEvent({
-    type: "workflow.completed",
+    type: "workflow.paused_error",
     seq: 2,
     runId: "wf_2",
-    title: "早班打卡",
-    notify_matched: true,
-    notify_title: evalCheckedFallbackTitle.title,
-    notify_message: evalCheckedFallbackTitle.message,
-    notify_bark: evalCheckedFallbackTitle.bark,
-  });
-  notifier.handleEvent({
-    type: "workflow.paused_error",
-    seq: 3,
-    runId: "wf_3",
     stepIndex: 0,
     stepName: "查卡",
     title: "早班打卡",
@@ -285,21 +220,14 @@ test("P0-1: multi-branch notify_rule, title_field fallback, op=always, bark grou
     notify_bark: { group: "打卡", level: "critical", call: true, sound: "alarm", volume: 10 },
   });
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(barkPosts.length, 3);
+  assert.equal(barkPosts.length, 2);
   assert.equal(barkPosts[0].group, "打卡");
   assert.equal(barkPosts[0].level, "critical");
-  assert.equal(barkPosts[0].sound, "alarm");
   assert.equal(barkPosts[0].call, "1");
-  assert.equal(barkPosts[0].volume, 8);
+  assert.strictEqual(barkPosts[0].volume, 0);
   assert.equal(barkPosts[1].group, "打卡");
-  assert.equal(barkPosts[1].level, "active");
+  assert.equal(barkPosts[1].level, undefined);
   assert.equal(barkPosts[1].call, undefined);
-  assert.strictEqual(barkPosts[1].volume, 0);
-  assert.equal(barkPosts[2].group, "打卡");
-  assert.equal(barkPosts[2].level, undefined);
-  assert.equal(barkPosts[2].call, undefined);
-  assert.equal(barkPosts[2].sound, undefined);
-  assert.equal(barkPosts[2].volume, undefined);
 });
 
 test("P0-2: examples/scripts/wecom-checkin.py normalizes morning/evening/all/non_workday and fails closed on errors", async () => {
@@ -445,7 +373,7 @@ with open(os.environ["MOCK_JSON_PATH"], "r", encoding="utf-8") as f:
   }
 });
 
-test("P0-3: Web schedule-form preserves steps[].inputs & $from, renders script controls, multi-branch notify_rule & Bark UI", async () => {
+test("P0-3: Web schedule-form preserves steps[].inputs & $from, renders script controls, single notify_rule & receipt mode UI", async () => {
   const scriptAg = {
     id: "mba--wecom-checkin",
     name: "企微打卡",
@@ -465,7 +393,7 @@ test("P0-3: Web schedule-form preserves steps[].inputs & $from, renders script c
   setState({ state: { hub_timezone: "Asia/Shanghai", agents: [scriptAg, aiAg], devices: [], schedules: [], playbooks: [] } });
 
   try {
-    // 1) 编辑既有模板：steps[].inputs（含静态与 $from）与多分支 notify_rule 无损往返
+    // 1) 编辑既有模板：steps[].inputs（含静态与 $from）与单条 notify_rule 无损往返
     const existing = {
       id: "checkin-unified",
       name: "统一打卡提醒",
@@ -486,34 +414,24 @@ test("P0-3: Web schedule-form preserves steps[].inputs & $from, renders script c
             inputs: { target: "prod", retry: 2 },
           },
         ],
-        notify_rule: [
-          {
-            source: "data",
-            field: "status",
-            op: "eq",
-            value: "missing",
-            title_field: "notify_title",
-            title: "⚠️ 未打卡",
-            message_field: "notify_body",
-            bark: { level: "critical", sound: "alarm", call: true, group: "打卡", volume: 9 },
-          },
-          {
-            op: "always",
-            title_field: "notify_title",
-            message_field: "notify_body",
-            bark: { level: "active", group: "打卡", volume: 0 },
-          },
-        ],
+        notify_rule: {
+          source: "data",
+          field: "status",
+          op: "eq",
+          value: "missing",
+          title_field: "notify_title",
+          title: "⚠️ 未打卡",
+          message_field: "notify_body",
+          bark: { level: "critical", sound: "alarm", call: true, group: "打卡", volume: 9 },
+        },
       },
     };
 
     const draft = createHubFormDraft({ existing });
     assert.deepEqual(draft.steps[0].inputs, { shift: { $from: "trigger.payload.shift" }, workday_only: true });
     assert.deepEqual(draft.steps[1].inputs, { target: "prod", retry: 2 });
-    assert.equal(draft.notifyRules.length, 2);
+    assert.equal(draft.notifyMode, "rule");
     assert.equal(draft.notifyRule.enabled, true);
-    assert.equal(draft.notifyRules[1].op, "always");
-    assert.equal(draft.notifyRules[1].bark.volume, "0");
 
     const stepsHtml = renderHubStepsEditor(draft, [scriptAg, aiAg], [], []);
     assert.ok(stepsHtml.includes("trigger.payload.shift"), "应渲染 $from 动态绑定输入");
@@ -523,25 +441,21 @@ test("P0-3: Web schedule-form preserves steps[].inputs & $from, renders script c
     assert.ok(stepsHtml.includes("已保留 2 个快捷命令参数"), "离线/未在列表的 Script 步骤应保留 inputs 提示");
 
     const notifyHtml = renderHubNotifyRuleSection(draft);
-    assert.ok(notifyHtml.includes("通知分支 #1") && notifyHtml.includes("通知分支 #2"));
+    assert.ok(notifyHtml.includes('data-sch-notify-mode="receipt"'));
     assert.ok(notifyHtml.includes('data-sch-notify-bark="group"'));
     assert.ok(notifyHtml.includes('data-sch-notify-bark="volume"'));
-    assert.ok(notifyHtml.includes('data-sch-notify-field="titleField"'));
 
     const payload = buildHubSchedulePayload(draft, { isCreate: false });
     assert.deepEqual(payload.task_template.steps[0].inputs, { shift: { $from: "trigger.payload.shift" }, workday_only: true });
     assert.deepEqual(payload.task_template.steps[1].inputs, { target: "prod", retry: 2 });
-    assert.equal(Array.isArray(payload.task_template.notify_rule), true);
-    assert.equal(payload.task_template.notify_rule.length, 2);
-    assert.deepEqual(payload.task_template.notify_rule[0].bark, {
+    assert.equal(payload.task_template.notify_mode, "rule");
+    assert.deepEqual(payload.task_template.notify_rule.bark, {
       level: "critical",
       sound: "alarm",
       call: true,
       group: "打卡",
       volume: 9,
     });
-    assert.equal(payload.task_template.notify_rule[1].op, "always");
-    assert.strictEqual(payload.task_template.notify_rule[1].bark.volume, 0);
 
     // 2) 旧版单步 tpl.inputs 回填 + 全 Script 步骤可留空 input_text + 汇总默认标签
     const legacyDraft = createHubFormDraft({
@@ -565,36 +479,6 @@ test("P0-3: Web schedule-form preserves steps[].inputs & $from, renders script c
     const scriptOnlyPayload = buildHubSchedulePayload(legacyDraft, { isCreate: false });
     assert.equal(scriptOnlyPayload.task_template.input_text, "早班查卡");
     assert.deepEqual(scriptOnlyPayload.task_template.steps[0].inputs, { shift: "morning", workday_only: true });
-
-    // 3) 多分支交互：添加分支、删除分支后退回单对象序列化
-    let addBtn = makeMockDomElement({ tagName: "BUTTON" });
-    let removeBtn = makeMockDomElement({ tagName: "BUTTON", "data-sch-notify-remove": "1" });
-    const notifySlot = {};
-    Object.defineProperty(notifySlot, "innerHTML", {
-      get: () => "",
-      set: () => {
-        // 模拟真实 DOM innerHTML 重绘，生成新元素实例避免旧元素重复挂载事件
-        addBtn = makeMockDomElement({ tagName: "BUTTON" });
-        removeBtn = makeMockDomElement({ tagName: "BUTTON", "data-sch-notify-remove": "1" });
-      },
-    });
-    const mockRoot = {
-      querySelector: (sel) => {
-        if (sel === "[data-sch-notify-slot]") return notifySlot;
-        if (sel === "[data-sch-notify-add]") return addBtn;
-        return null;
-      },
-      querySelectorAll: (sel) => (sel === "[data-sch-notify-remove]" ? [removeBtn] : []),
-    };
-    bindHubFormEvents(mockRoot, draft, { agents: [scriptAg, aiAg], devices: [], playbooks: [] });
-    await addBtn.dispatch("click");
-    assert.equal(draft.notifyRules.length, 3);
-    await removeBtn.dispatch("click");
-    assert.equal(draft.notifyRules.length, 2);
-    draft.notifyRules.splice(1, 1);
-    const singleAgainPayload = buildHubSchedulePayload(draft, { isCreate: false });
-    assert.equal(Array.isArray(singleAgainPayload.task_template.notify_rule), false);
-    assert.equal(singleAgainPayload.task_template.notify_rule.op, "eq");
   } finally {
     setState({ state: null });
   }
@@ -907,7 +791,7 @@ console.log(JSON.stringify({
       (err) => err.code === "invalid_script_input_ref"
     );
 
-    // 3) 正向端到端：event hook -> script (Step 0) -> script (Step 1) + 多分支 notify_rule
+    // 3) 正向端到端：event hook -> script (Step 0) -> script (Step 1) + 单条 notify_rule
     const relaySch = await apiCall("POST", "/api/v1/schedules", {
       id: "e2e-relay-hook",
       name: "事件触发跨脚本标量接力",
@@ -928,22 +812,15 @@ console.log(JSON.stringify({
             },
           },
         ],
-        notify_rule: [
-          {
-            source: "data",
-            field: "status",
-            op: "eq",
-            value: "missing",
-            title_field: "notify_title",
-            message_field: "notify_body",
-            bark: { level: "critical", sound: "alarm", call: true, group: "打卡", volume: 10 },
-          },
-          {
-            op: "always",
-            title: "兜底",
-            bark: { level: "active", group: "打卡" },
-          },
-        ],
+        notify_rule: {
+          source: "data",
+          field: "status",
+          op: "eq",
+          value: "missing",
+          title_field: "notify_title",
+          message_field: "notify_body",
+          bark: { level: "critical", sound: "alarm", call: true, group: "打卡", volume: 10 },
+        },
       },
     });
     assert.equal(relaySch.status, 201, JSON.stringify(relaySch.json));
@@ -1104,7 +981,7 @@ console.log(JSON.stringify({
     const appWfDone = (await apiCall("GET", `/api/v1/workflows/runs/${approvalRun.workflow_run.id}`)).json;
     assert.equal(appWfDone.run.status, "completed");
 
-    // 6) MCP a2a_create_schedule 支持多分支 notify_rule 数组与 $from 绑定
+    // 6) MCP a2a_create_schedule 支持单条 notify_rule 对象与 $from 绑定
     const leaderReg = await apiCall("POST", "/api/v1/agents", {
       id: "qa-leader",
       name: "Leader",
@@ -1141,18 +1018,15 @@ console.log(JSON.stringify({
             trigger: { type: "event", debounce_sec: 0 },
             to: "mba--sc-producer",
             inputs: { shift: { $from: "trigger.payload.shift" } },
-            notify_rule: [
-              {
-                source: "data",
-                field: "status",
-                op: "eq",
-                value: "checked",
-                title_field: "notify_title",
-                message_field: "notify_body",
-                bark: { level: "active", group: "打卡", volume: 0 },
-              },
-              { op: "always", title: "兜底", bark: { group: "打卡" } },
-            ],
+            notify_rule: {
+              source: "data",
+              field: "status",
+              op: "eq",
+              value: "checked",
+              title_field: "notify_title",
+              message_field: "notify_body",
+              bark: { level: "active", group: "打卡", volume: 0 },
+            },
           },
         },
       },
@@ -1161,7 +1035,7 @@ console.log(JSON.stringify({
     assert.equal(Boolean(mcpRes.result?.isError), false, JSON.stringify(mcpRes));
     const mcpSch = mcpRes.result.structuredContent.schedule;
     assert.deepEqual(mcpSch.task_template.steps[0].inputs, { shift: { $from: "trigger.payload.shift" } });
-    assert.equal(mcpSch.task_template.notify_rule.length, 2);
+    assert.equal(mcpSch.task_template.notify_rule.op, "eq");
 
     // 7) P1-2 & P1-3 & P2-2 & P2-10: dedup_window_sec > 0 下 Step 0 $from 失败不写去重窗、记录 recent_ticks、返回 422、取消后同 key 修正载荷立即成功派发
     const dedupRelaySch = await apiCall("POST", "/api/v1/schedules", {

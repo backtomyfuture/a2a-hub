@@ -62,7 +62,7 @@ Every tool declares a strict `outputSchema` and semantic annotations. The server
 | `a2a_inspect` | Leader / Controller | Single-call read-only inspection (`overview` / `task` / `context` / `workflow`); never advances watermarks |
 | `a2a_reply_task` | Leader / Controller | Reply to `input-required` or cancel an open task — restricted to tasks you initiated |
 | `a2a_list_schedules` | Leader / Controller | Read-only list of all `hub` and `edge` schedules (`agent_id` / `driver` / `only_abnormal` filters); does not touch `last_seen` or watermarks |
-| `a2a_create_schedule` | Leader / Controller | Create or update a schedule (1–6 `steps` + optional `summarize_by`, single-step `to`/`inputs` shorthand, `enabled: false/true`; leader hub interval ≥ 30m; cannot modify others' `edge` schedules) |
+| `a2a_create_schedule` | Leader / Controller | Create or update a schedule (1–6 `steps` + optional `summarize_by`, single-step `to`/`inputs` shorthand, `notify_mode` (`errors_only`\|`receipt`\|`rule`), `enabled: false/true`; leader hub interval ≥ 30m; cannot modify others' `edge` schedules) |
 | `a2a_delete_schedule` | Leader / Controller | Delete a schedule (leader may delete `hub` schedules with owner audit alert; cannot delete others' `edge` schedules — pause with `enabled: false`) |
 | `a2a_run_schedule_now` | Leader / Controller | Trigger a schedule immediately (leader may trigger `hub` schedules; cannot trigger others' `edge` schedules) |
 | `a2a_poll_inbox` | Resident Leader / Worker | Poll the agent's inbox with optional long-poll wait and `auto_claim` |

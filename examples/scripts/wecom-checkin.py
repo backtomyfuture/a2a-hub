@@ -4,9 +4,9 @@
 用途：
 - 作为 a2a-hub Script Worker（建议部署到 ~/.a2a-hub/scripts/wecom-checkin.py），
   调用上游 check_attendance.py 获取原始企业微信打卡 JSON，并归约输出扁平业务状态字段
-  （status / checked / shift / checkin_time / notify_title / notify_body / summary），
+  （status / checked / shift / checkin_time / notify_title / notify_body / summary）及标准语义通知对象 notify，
   同时完整保留原始字段（query_start / query_end / total_records / records / workday / skipped 等）。
-- 配合 Hub 多分支 notify_rule 与标量 $from 实现 0 LLM 闭环打卡提醒。
+- 配合 Hub 定时任务 notify_mode: "receipt" 实现 0 LLM、0 规则配置的闭环打卡提醒。
 """
 
 import argparse
@@ -155,6 +155,7 @@ def reduce_checkin_result(
             reason = _extract_workday_reason(workday) or _extract_upstream_summary(
                 data, f"{query_date} 非工作日，无需打卡。"
             )
+            notify_title = f"🏖️ {query_date} 非工作日"
             out.update(
                 {
                     "status": "non_workday",
@@ -165,15 +166,22 @@ def reduce_checkin_result(
                     "evening_checked": None,
                     "morning_checkin_time": None,
                     "evening_checkin_time": None,
-                    "notify_title": f"🏖️ {query_date} 非工作日",
+                    "notify_title": notify_title,
                     "notify_body": reason,
                     "summary": reason,
+                    "notify": {
+                        "urgency": "none",
+                        "title": notify_title,
+                        "body": reason,
+                        "group": "打卡",
+                    },
                 }
             )
         else:
             reason = _extract_workday_reason(workday) or _extract_upstream_summary(
                 data, f"{query_date} 是工作日。"
             )
+            notify_title = f"📅 {query_date} 工作日"
             out.update(
                 {
                     "status": "workday",
@@ -184,9 +192,15 @@ def reduce_checkin_result(
                     "evening_checked": None,
                     "morning_checkin_time": None,
                     "evening_checkin_time": None,
-                    "notify_title": f"📅 {query_date} 工作日",
+                    "notify_title": notify_title,
                     "notify_body": reason,
                     "summary": reason,
+                    "notify": {
+                        "urgency": "low",
+                        "title": notify_title,
+                        "body": reason,
+                        "group": "打卡",
+                    },
                 }
             )
         return out
@@ -196,6 +210,7 @@ def reduce_checkin_result(
         reason = _extract_workday_reason(workday) or _extract_upstream_summary(
             data, f"{query_date} 非工作日，无需打卡。"
         )
+        notify_title = f"🏖️ {query_date} 非工作日"
         out.update(
             {
                 "status": "non_workday",
@@ -206,9 +221,15 @@ def reduce_checkin_result(
                 "evening_checked": False,
                 "morning_checkin_time": None,
                 "evening_checkin_time": None,
-                "notify_title": f"🏖️ {query_date} 非工作日",
+                "notify_title": notify_title,
                 "notify_body": reason,
                 "summary": reason,
+                "notify": {
+                    "urgency": "none",
+                    "title": notify_title,
+                    "body": reason,
+                    "group": "打卡",
+                },
             }
         )
         return out
@@ -288,6 +309,12 @@ def reduce_checkin_result(
             "notify_title": notify_title,
             "notify_body": notify_body,
             "summary": summary,
+            "notify": {
+                "urgency": "normal" if checked else "urgent",
+                "title": notify_title,
+                "body": notify_body,
+                "group": "打卡",
+            },
         }
     )
     return out

@@ -39,11 +39,10 @@ const NOTIFY_RULE_ALLOWED_KEYS = new Set([
   "bark",
 ]);
 const BARK_ALLOWED_KEYS = new Set(["sound", "level", "call", "group", "volume"]);
-const BARK_LEVELS = new Set(["active", "timeSensitive", "passive", "critical"]);
-const BARK_SOUND_RE = /^[A-Za-z0-9._-]{1,48}$/;
+export const BARK_LEVELS = new Set(["active", "timeSensitive", "passive", "critical"]);
+export const BARK_SOUND_RE = /^[A-Za-z0-9._-]{1,48}$/;
 export const BARK_CONTROL_CHARS_RE = /[\r\n\u0000-\u001f\u007f\u0080-\u009f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
 export const MAX_NOTIFY_BARK_GROUP_LEN = 48;
-export const MAX_NOTIFY_RULES = 6;
 
 export function normalizeBarkOptions(raw) {
   if (raw === undefined || raw === null) return null;
@@ -105,6 +104,162 @@ const FORBIDDEN_GATE_PATH_SEGMENTS = new Set(["__proto__", "prototype", "constru
 const MAX_GATE_PATH_DEPTH = 8;
 export const MAX_NOTIFY_TITLE_LEN = 120;
 const MAX_NOTIFY_MESSAGE_LEN = 400;
+export const VALID_NOTIFY_MODES = new Set(["errors_only", "receipt", "rule"]);
+export const VALID_NOTIFY_URGENCIES = new Set(["none", "low", "normal", "high", "urgent"]);
+const URGENCY_RANK = { none: 0, low: 1, normal: 2, high: 3, urgent: 4 };
+
+// 线性时间 O(n) 剥离 Markdown 链接 [text](url) 与图片 ![alt](url)，
+// 消除嵌套括号量词造成的灾难性回溯 ReDoS，同时支持 URL 内单层成对括号（如 Wikipedia 链接）。
+function stripMarkdownLinksLinear(input) {
+  const len = input.length;
+  if (!input.includes("[")) return input;
+  let out = "";
+  let i = 0;
+  // 记录“已确认到该行尾均无 `]`”的位置边界，使 `[`×N 同行缺失 `]` 严格退化为 O(n) 而非 O(n²)
+  let noCloseBracketUntil = -1;
+  while (i < len) {
+    const isImg = input[i] === "!" && i + 1 < len && input[i + 1] === "[";
+    if (!isImg && input[i] !== "[") {
+      out += input[i];
+      i += 1;
+      continue;
+    }
+    const labelStart = isImg ? i + 2 : i + 1;
+    if (labelStart < noCloseBracketUntil) {
+      out += input[i];
+      i += 1;
+      continue;
+    }
+    let labelEnd = -1;
+    let lineEnd = len;
+    for (let j = labelStart; j < len; j += 1) {
+      const ch = input[j];
+      if (ch === "\n") {
+        lineEnd = j;
+        break;
+      }
+      if (ch === "]") {
+        labelEnd = j;
+        break;
+      }
+    }
+    if (labelEnd < 0) {
+      noCloseBracketUntil = lineEnd;
+      out += input[i];
+      i += 1;
+      continue;
+    }
+    if ((!isImg && labelEnd === labelStart) || labelEnd + 1 >= len || input[labelEnd + 1] !== "(") {
+      out += input[i];
+      i += 1;
+      continue;
+    }
+    let k = labelEnd + 2;
+    let parenDepth = 0;
+    let urlEnd = -1;
+    let hasUrlChar = false;
+    while (k < len) {
+      const ch = input[k];
+      if (ch === "\n" || ch === " " || ch === "\t" || ch === "\r") break;
+      if (ch === "(") {
+        if (parenDepth >= 2) break;
+        parenDepth += 1;
+        hasUrlChar = true;
+      } else if (ch === ")") {
+        if (parenDepth === 0) {
+          urlEnd = k;
+          break;
+        }
+        parenDepth -= 1;
+        hasUrlChar = true;
+      } else {
+        hasUrlChar = true;
+      }
+      k += 1;
+    }
+    if (urlEnd >= 0 && hasUrlChar) {
+      out += input.slice(labelStart, labelEnd);
+      i = urlEnd + 1;
+    } else {
+      out += input[i];
+      i += 1;
+    }
+  }
+  return out;
+}
+
+// 线性时间 O(n) 剥离行内反引号 `code` / ``code``，避免 (`+)([^\n]*?)\1 在连续反引号上产生回溯。
+function stripInlineBackticksLinear(input) {
+  if (!input.includes("`")) return input;
+  const len = input.length;
+  let out = "";
+  let i = 0;
+  while (i < len) {
+    if (input[i] !== "`") {
+      out += input[i];
+      i += 1;
+      continue;
+    }
+    let ticks = 0;
+    while (i + ticks < len && input[i + ticks] === "`") ticks += 1;
+    const delim = "`".repeat(ticks);
+    const nl = input.indexOf("\n", i + ticks);
+    const searchEnd = nl >= 0 ? nl : len;
+    const closeIdx = input.indexOf(delim, i + ticks);
+    if (closeIdx >= 0 && closeIdx < searchEnd && input[closeIdx + ticks] !== "`") {
+      out += input.slice(i + ticks, closeIdx);
+      i = closeIdx + ticks;
+    } else {
+      out += delim;
+      i += ticks;
+    }
+  }
+  return out;
+}
+
+// 纯文本去 Markdown（内置于 core，不反向依赖 web/markdown.js），保护标识符下划线不被剥离。
+// 行级规则一律使用 [ \t] 而非 \s，禁止跨行回溯造成 ReDoS。
+export function stripMarkdownText(raw) {
+  let s = String(raw ?? "").replace(/\r\n?/g, "\n").replace(/\u0000/g, "");
+  if (!s.trim()) return "";
+  s = s.replace(/^ {0,3}(?:`{3,}|~{3,})[^\n]*$/gm, " ");
+  s = s.replace(/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/gm, " ");
+  s = s.replace(/^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$/gm, " ");
+  s = s.replace(/^ {0,3}#{1,6}[ \t]+/gm, "");
+  s = s.replace(/^ {0,3}>[ \t]?/gm, "");
+  s = s.replace(/^ {0,6}[-*+][ \t]+\[[ xX]\][ \t]+/gm, "");
+  s = s.replace(/^ {0,6}(?:[-*+]|\d{1,9}[.)])[ \t]+/gm, "");
+  s = s.replace(/\|/g, " ");
+  s = stripMarkdownLinksLinear(s);
+  s = stripInlineBackticksLinear(s);
+  s = s.replace(/(?<!\*)\*\*\*(?![ \t\n*])([^*\n]+?)(?<![ \t\n*])\*\*\*(?!\*)/g, "$1");
+  s = s.replace(/(?<!\*)\*\*(?![ \t\n*])([^*\n]+?)(?<![ \t\n*])\*\*(?!\*)/g, "$1");
+  s = s.replace(/(?<![A-Za-z0-9_])__(?![ \t\n_])([^_\n]+?)(?<![ \t\n_])__(?![A-Za-z0-9_])/g, (m, inner) =>
+    /^[a-z][a-z0-9]*$/.test(inner) ? m : inner
+  );
+  s = s.replace(/~~(?![ \t\n~])([^~\n]+?)(?<![ \t\n~])~~/g, "$1");
+  s = s.replace(/(?<!\*)\*(?![ \t\n*])([^*\n]+?)(?<![ \t\n*])\*(?!\*)/g, "$1");
+  s = s.replace(/(?<![A-Za-z0-9_])_(?![ \t\n_])([^_\n]+?)(?<![ \t\n_])_(?![A-Za-z0-9_])/g, "$1");
+  return s.replace(/\s+/g, " ").trim();
+}
+
+// 推送外部通知前先做预截断（防大载荷拖慢事件循环）与凭据脱敏，再清理 Markdown 格式符号、压平单行并截断，
+// 防止 stderr 中的 Token 外发到飞书/Telegram，也避免手机推送露出裸 ** / ### / | 符号。
+export function sanitizeAlertDetail(raw, maxLen = 160) {
+  const limit = Number.isFinite(Number(maxLen)) && Number(maxLen) > 0 ? Math.trunc(Number(maxLen)) : 160;
+  const rawStr = String(raw ?? "");
+  const preCap = Math.max(limit * 8, 2048);
+  const bounded = rawStr.length > preCap ? rawStr.slice(0, preCap) : rawStr;
+  const redacted = bounded
+    .replace(/\r\n?/g, "\n")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/\bah_[A-Za-z0-9_-]+/g, "ah_[REDACTED]")
+    .replace(/([?&](?:token|access_token|api_key|key|secret|password)=)[^&\s]+/gi, "$1[REDACTED]")
+    .replace(/((?:token|api_key|secret|password)\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
+  const flat = stripMarkdownText(redacted);
+  if (flat.length <= limit) return flat;
+  return `${flat.slice(0, limit)}…`;
+}
 
 export function validateSafeFieldPath(rawField, { ruleName = "gate_rule", fieldName = "field", errorCode = "invalid_gate_rule" } = {}) {
   if (rawField === undefined || rawField === null) return "";
@@ -402,38 +557,49 @@ function normalizeSingleNotifyRule(raw) {
 
 export function normalizeNotifyRule(raw) {
   if (Array.isArray(raw)) {
-    if (raw.length === 0 || raw.length > MAX_NOTIFY_RULES) {
-      throw makeHttpError(`notify_rule 数组长度必须是 1..${MAX_NOTIFY_RULES}`, 400, "invalid_notify_rule");
-    }
-    return raw.map((item, idx) => {
-      try {
-        return normalizeSingleNotifyRule(item);
-      } catch (err) {
-        const msg = String(err?.message || "配置无效");
-        throw makeHttpError(`notify_rule[${idx}]: ${msg}`, err?.statusCode || 400, "invalid_notify_rule");
-      }
-    });
+    throw makeHttpError(
+      'notify_rule 仅支持单条条件对象；多分支分级提醒请改用 notify_mode: "receipt"，由脚本回执输出 receipt.data.notify',
+      400,
+      "invalid_notify_rule"
+    );
   }
   if (!raw || typeof raw !== "object") {
-    throw makeHttpError("notify_rule 必须是对象或规则数组", 400, "invalid_notify_rule");
+    throw makeHttpError("notify_rule 必须是对象", 400, "invalid_notify_rule");
   }
   return normalizeSingleNotifyRule(raw);
 }
 
-// 只读容错辅助：从单对象或规则数组中提取首个合法非空 bark.group（供 paused_error 分组继承，绝不抛异常）。
+// 统一读取侧老库多分支数组兼容提取器：跳过 null / 非对象脏项，返回首个合法条件对象及截断标记（绝不抛异常）。
+export function pickLegacyNotifyRule(rawRule) {
+  if (!Array.isArray(rawRule)) {
+    const obj = rawRule && typeof rawRule === "object" ? rawRule : null;
+    return { rule: obj, fromLegacyArray: false, truncated: false, totalCount: obj ? 1 : 0 };
+  }
+  let first = null;
+  let validCount = 0;
+  for (const item of rawRule) {
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      if (!first) first = item;
+      validCount += 1;
+    }
+  }
+  return {
+    rule: first,
+    fromLegacyArray: true,
+    truncated: validCount > 1,
+    totalCount: rawRule.length,
+  };
+}
+
+// 只读容错辅助：提取合法非空 bark.group（兼容老库遗留单对象或数组，供 paused_error 分组继承，绝不抛异常）。
 export function extractNotifyBarkGroup(rawRule) {
   try {
     if (!rawRule) return "";
-    const list = Array.isArray(rawRule) ? rawRule : [rawRule];
-    for (const item of list) {
-      const g = item?.bark?.group;
-      if (typeof g !== "string" || BARK_CONTROL_CHARS_RE.test(g)) continue;
-      const trimmed = g.trim();
-      if (trimmed && trimmed.length <= MAX_NOTIFY_BARK_GROUP_LEN) {
-        return trimmed;
-      }
-    }
-    return "";
+    const first = pickLegacyNotifyRule(rawRule).rule;
+    const g = first?.bark?.group;
+    if (typeof g !== "string" || BARK_CONTROL_CHARS_RE.test(g)) return "";
+    const trimmed = g.trim();
+    return trimmed && trimmed.length <= MAX_NOTIFY_BARK_GROUP_LEN ? trimmed : "";
   } catch {
     return "";
   }
@@ -513,34 +679,350 @@ function evaluateSingleNotifyRule(rule, taskList) {
 }
 
 export function evaluateNotifyRule(rawRule, tasks = []) {
-  const normalized = normalizeNotifyRule(rawRule);
+  // 对老库遗留的旧数组规则在读取侧平滑取首个合法对象兼容，新建/修改由 normalizeNotifyRule 严格收口为单条对象
+  const picked = pickLegacyNotifyRule(rawRule);
   const taskList = Array.isArray(tasks) ? tasks.filter(Boolean) : [];
-  if (!Array.isArray(normalized)) {
-    const single = evaluateSingleNotifyRule(normalized, taskList);
+  if (picked.fromLegacyArray && !picked.rule) {
+    return {
+      passed: false,
+      mode: "any",
+      matched_count: 0,
+      total: taskList.length,
+      reason: "legacy_array_empty",
+    };
+  }
+  const normalized = normalizeSingleNotifyRule(picked.rule);
+  const single = evaluateSingleNotifyRule(normalized, taskList);
+  if (picked.truncated) {
     return {
       ...single,
-      matched_rule_index: single.passed ? 0 : null,
+      reason: `${single.reason} [legacy_array_truncated]`,
+      legacy_array_truncated: true,
+    };
+  }
+  return single;
+}
+
+// 严格校验可信本地 Script Worker 身份：
+// 仅信任经设备 workers.json 同步落库的 device-worker（且挂靠真实 device_id），或直接标记为 kind="script" 的本地定义；
+// 绝不允许独立/云端 AI Agent 通过自写 metadata.worker_kind="script" 绕过 urgent 封顶。
+function isScriptAgentRecord(ag) {
+  if (!ag || typeof ag !== "object") return false;
+  const kind = String(ag.kind || "").trim().toLowerCase();
+  if (kind === "script") return true;
+  if (kind === "device-worker" && String(ag.device_id || "").trim()) {
+    return (
+      String(ag.worker_kind || "").trim().toLowerCase() === "script" ||
+      String(ag.metadata?.worker_kind || "").trim().toLowerCase() === "script"
+    );
+  }
+  return false;
+}
+
+// 容错提取并校验 receipt.data.notify.bark：非法字段静默忽略不拖垮整个 run；
+// 非 script Agent 试图通过 level="critical" / call=true 提权时强制剥离 critical/call/sound/volume 并标记越权。
+export function sanitizeReceiptBarkOptions(rawBark, { allowUrgent = false } = {}) {
+  const input = rawBark && typeof rawBark === "object" && !Array.isArray(rawBark) ? rawBark : null;
+  if (!input) return { bark: null, escalatedByBark: false };
+  const out = {};
+  let escalatedByBark = false;
+
+  if (typeof input.group === "string" && !BARK_CONTROL_CHARS_RE.test(input.group)) {
+    const g = input.group.trim();
+    if (g && g.length <= MAX_NOTIFY_BARK_GROUP_LEN) {
+      out.group = g;
+    }
+  }
+  const rawLevel = typeof input.level === "string" ? input.level.trim() : "";
+  const rawCall = input.call === true || input.call === "1" || input.call === 1;
+  if (!allowUrgent && (rawLevel === "critical" || rawCall)) {
+    escalatedByBark = true;
+  }
+
+  if (rawLevel && BARK_LEVELS.has(rawLevel)) {
+    if (allowUrgent || rawLevel !== "critical") {
+      out.level = rawLevel;
+    }
+  }
+  if (allowUrgent) {
+    if (rawCall) out.call = true;
+    if (typeof input.sound === "string") {
+      const s = input.sound.trim();
+      if (BARK_SOUND_RE.test(s)) out.sound = s;
+    }
+    if (typeof input.volume === "number" && Number.isFinite(input.volume) && Number.isInteger(input.volume) && input.volume >= 0 && input.volume <= 10) {
+      out.volume = input.volume;
+    }
+  }
+  return {
+    bark: Object.keys(out).length ? out : null,
+    escalatedByBark,
+  };
+}
+
+export function resolveScheduleNotifyMode(tpl) {
+  if (!tpl || typeof tpl !== "object") return "errors_only";
+  const raw = typeof tpl.notify_mode === "string" ? tpl.notify_mode.trim().toLowerCase() : "";
+  if (VALID_NOTIFY_MODES.has(raw)) return raw;
+  if (tpl.notify_rule !== undefined && tpl.notify_rule !== null) return "rule";
+  return "errors_only";
+}
+
+// 评估脚本/任务回执中的语义化通知协议 receipt.data.notify：
+// 仅 script Worker 允许 urgent（critical/call/sound/volume），非 script 一律安全封顶至 high 并审计标记 capped_urgency。
+export function evaluateReceiptNotify(tasks = [], { store = null } = {}) {
+  const taskList = Array.isArray(tasks) ? tasks.filter(Boolean) : [];
+  let best = null;
+
+  for (const t of taskList) {
+    const rawNotify = t?.receipt?.data?.notify;
+    if (!rawNotify || typeof rawNotify !== "object" || Array.isArray(rawNotify)) continue;
+
+    const ag =
+      store && typeof store.getAgent === "function" && t.to_agent_id
+        ? store.getAgent(t.to_agent_id)
+        : (t._agent && typeof t._agent === "object" ? t._agent : null);
+    const allowUrgent = isScriptAgentRecord(ag);
+
+    const rawUrgency = typeof rawNotify.urgency === "string" ? rawNotify.urgency.trim().toLowerCase() : "";
+    const title =
+      typeof rawNotify.title === "string" || typeof rawNotify.title === "number"
+        ? sanitizeAlertDetail(rawNotify.title, MAX_NOTIFY_TITLE_LEN)
+        : "";
+    const body =
+      typeof rawNotify.body === "string" || typeof rawNotify.body === "number"
+        ? sanitizeAlertDetail(rawNotify.body, MAX_NOTIFY_MESSAGE_LEN)
+        : "";
+
+    let urgency;
+    if (VALID_NOTIFY_URGENCIES.has(rawUrgency)) {
+      urgency = rawUrgency;
+    } else if (rawUrgency || title || body) {
+      urgency = "normal";
+    } else {
+      urgency = "none";
+    }
+
+    const rawBark =
+      rawNotify.bark && typeof rawNotify.bark === "object" && !Array.isArray(rawNotify.bark)
+        ? { ...rawNotify.bark }
+        : {};
+    if (typeof rawNotify.group === "string" && rawBark.group === undefined) {
+      rawBark.group = rawNotify.group;
+    }
+    const { bark, escalatedByBark } = sanitizeReceiptBarkOptions(rawBark, { allowUrgent });
+
+    let cappedUrgency = false;
+    if (!allowUrgent && (urgency === "urgent" || escalatedByBark)) {
+      urgency = "high";
+      cappedUrgency = true;
+    }
+
+    const rank = URGENCY_RANK[urgency] ?? 0;
+    if (!best || rank > best.rank) {
+      best = { rank, urgency, cappedUrgency, title, body, bark, taskId: t.id || "" };
+    }
+  }
+
+  if (!best) {
+    return {
+      matched: false,
+      passed: false,
+      source: "receipt",
+      urgency: "none",
+      capped_urgency: false,
+      title: "",
+      body: "",
+      bark: null,
+      reason: "no_receipt_notify",
     };
   }
 
-  const reasons = [];
-  for (let i = 0; i < normalized.length; i++) {
-    const res = evaluateSingleNotifyRule(normalized[i], taskList);
-    if (res.passed) {
+  if (best.urgency === "none") {
+    return {
+      matched: false,
+      passed: false,
+      source: "receipt",
+      urgency: "none",
+      capped_urgency: best.cappedUrgency,
+      title: best.title,
+      body: best.body,
+      bark: best.bark,
+      reason: "urgency=none",
+    };
+  }
+
+  return {
+    matched: true,
+    passed: true,
+    source: "receipt",
+    urgency: best.urgency,
+    capped_urgency: best.cappedUrgency,
+    title: best.title,
+    body: best.body,
+    bark: best.bark,
+    reason: best.cappedUrgency
+      ? `receipt.notify(${best.urgency}, capped_from_urgent)`
+      : `receipt.notify(${best.urgency})`,
+  };
+}
+
+// 统一终态通知评估入口（供 WorkflowService._completeRun 与 CoordinatorService 共用，保持单引擎一致性）。
+export function evaluateScheduleNotification({
+  schedule = null,
+  sinkTasks = [],
+  finalSummary = "",
+  earlyStopped = false,
+  store = null,
+  logger = null,
+} = {}) {
+  const mode = schedule ? resolveScheduleNotifyMode(schedule.task_template) : "errors_only";
+  if (earlyStopped) {
+    return {
+      mode,
+      matched: false,
+      source: mode,
+      urgency: "none",
+      capped_urgency: false,
+      title: "",
+      body: "",
+      bark: null,
+      reason: "early_stopped",
+      suppressed: true,
+      notifyExtra: {},
+    };
+  }
+
+  if (!schedule) {
+    return {
+      mode: "errors_only",
+      matched: false,
+      source: "errors_only",
+      urgency: null,
+      capped_urgency: false,
+      title: "",
+      body: "",
+      bark: null,
+      reason: "no_schedule",
+      suppressed: false,
+      notifyExtra: {},
+    };
+  }
+
+  if (mode === "receipt") {
+    const recEval = evaluateReceiptNotify(sinkTasks, { store });
+    if (recEval.matched) {
+      const bodyText = recEval.body || sanitizeAlertDetail(finalSummary, 240);
       return {
-        ...res,
-        matched_rule_index: i,
+        mode: "receipt",
+        matched: true,
+        source: "receipt",
+        urgency: recEval.urgency,
+        capped_urgency: recEval.capped_urgency,
+        title: recEval.title,
+        body: bodyText,
+        bark: recEval.bark,
+        reason: recEval.reason,
+        suppressed: false,
+        notifyExtra: {
+          notify_matched: true,
+          notify_urgency: recEval.urgency,
+          notify_capped_urgency: recEval.capped_urgency,
+          notify_message: bodyText,
+          ...(recEval.title ? { notify_title: recEval.title } : {}),
+          ...(recEval.bark ? { notify_bark: recEval.bark } : {}),
+          notify_receipt_result: recEval,
+        },
       };
     }
-    reasons.push(`[${i}] ${res.reason}`);
+    return {
+      mode: "receipt",
+      matched: false,
+      source: "receipt",
+      urgency: recEval.urgency || "none",
+      capped_urgency: recEval.capped_urgency,
+      title: recEval.title,
+      body: recEval.body,
+      bark: recEval.bark,
+      reason: recEval.reason,
+      suppressed: recEval.urgency === "none" && recEval.reason === "urgency=none",
+      notifyExtra: recEval.urgency === "none" && recEval.reason === "urgency=none" ? { notify_suppressed: true } : {},
+    };
   }
+
+  if (mode === "rule" && schedule?.task_template?.notify_rule) {
+    try {
+      const notifyEval = evaluateNotifyRule(schedule.task_template.notify_rule, sinkTasks);
+      if (notifyEval?.passed === true) {
+        const bodyText = notifyEval.message || sanitizeAlertDetail(finalSummary, 240);
+        return {
+          mode: "rule",
+          matched: true,
+          source: "rule",
+          urgency: null,
+          capped_urgency: false,
+          title: notifyEval.title || "",
+          body: bodyText,
+          bark: notifyEval.bark || null,
+          reason: notifyEval.reason || "matched",
+          ...(notifyEval.legacy_array_truncated ? { legacy_array_truncated: true } : {}),
+          suppressed: false,
+          notifyExtra: {
+            notify_matched: true,
+            notify_message: bodyText,
+            ...(notifyEval.title ? { notify_title: notifyEval.title } : {}),
+            ...(notifyEval.bark ? { notify_bark: notifyEval.bark } : {}),
+            ...(notifyEval.legacy_array_truncated ? { legacy_array_truncated: true } : {}),
+            notify_rule_result: notifyEval,
+          },
+        };
+      }
+      return {
+        mode: "rule",
+        matched: false,
+        source: "rule",
+        urgency: null,
+        capped_urgency: false,
+        title: "",
+        body: "",
+        bark: null,
+        reason: notifyEval?.reason || "not_matched",
+        ...(notifyEval?.legacy_array_truncated ? { legacy_array_truncated: true } : {}),
+        suppressed: false,
+        notifyExtra: notifyEval?.legacy_array_truncated ? { legacy_array_truncated: true } : {},
+      };
+    } catch (err) {
+      const msg = `[notify_rule] 终态通知规则求值异常: ${err?.message || err}`;
+      if (typeof logger?.warn === "function") logger.warn(msg);
+      else console.warn(msg);
+      return {
+        mode: "rule",
+        matched: false,
+        source: "rule",
+        urgency: null,
+        capped_urgency: false,
+        title: "",
+        body: "",
+        bark: null,
+        reason: msg,
+        suppressed: false,
+        notifyExtra: {},
+      };
+    }
+  }
+
   return {
-    passed: false,
-    matched_rule_index: null,
-    mode: normalized[0]?.mode || "any",
-    matched_count: 0,
-    total: taskList.length,
-    reason: reasons.join(" | "),
+    mode: "errors_only",
+    matched: false,
+    source: "errors_only",
+    urgency: null,
+    capped_urgency: false,
+    title: "",
+    body: "",
+    bark: null,
+    reason: "errors_only",
+    suppressed: false,
+    notifyExtra: {},
   };
 }
 

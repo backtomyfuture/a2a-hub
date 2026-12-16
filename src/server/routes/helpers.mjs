@@ -216,6 +216,7 @@ export async function readJsonBody(req) {
     if (!parsed || typeof parsed !== "object") {
       const err = new Error("请求体必须是 JSON 对象");
       err.statusCode = 400;
+      err.code = "invalid_body";
       throw err;
     }
     return parsed;
@@ -223,6 +224,7 @@ export async function readJsonBody(req) {
     if (err.statusCode) throw err;
     const parseErr = new Error("JSON 解析失败");
     parseErr.statusCode = 400;
+    parseErr.code = "invalid_json";
     throw parseErr;
   }
 }

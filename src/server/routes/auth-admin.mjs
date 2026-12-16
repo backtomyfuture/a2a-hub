@@ -4,6 +4,8 @@ import crypto from "node:crypto";
 import { loadAppEnv, writeLockedAppEnvVars } from "../../core/config.mjs";
 import { resolveApprovalSettings } from "../../core/approval-links.mjs";
 import { buildHubBrief } from "../../core/hub-health.mjs";
+import { resolveNotifyOnState, sanitizeAlertDetail } from "../../core/notifier.mjs";
+import { MAX_NOTIFY_TITLE_LEN, VALID_NOTIFY_URGENCIES, normalizeBarkOptions } from "../../core/playbooks.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
 import {
   etagMatches,
@@ -28,7 +30,19 @@ export async function handleAuthAdminRoutes(ctx) {
   if (method === "GET" && pathname === "/api/v1/status/brief") {
     if (!requireOwnerOrLeader(res, actor, "仅机主或 Leader Agent 可查看中台健康简报")) return true;
     if (actor.kind === "agent") store.touchAgentSeen(actor.id);
-    return sendJson(res, 200, buildHubBrief({ store, broker, schedules, hubUrlResolver: getHubUrl }));
+    return sendJson(
+      res,
+      200,
+      buildHubBrief({
+        store,
+        broker,
+        schedules,
+        hubUrlResolver: getHubUrl,
+        notifier,
+        configDir,
+        processEnv: ctx.processEnv,
+      })
+    );
   }
 
   if (method === "GET" && pathname === "/api/v1/state") {
@@ -160,6 +174,9 @@ export async function handleAuthAdminRoutes(ctx) {
   if (method === "GET" && pathname === "/api/v1/admin/settings") {
     if (!requireOwner(res, actor)) return true;
     const appEnv = loadAppEnv(configDir);
+    const notifyStatus = notifier && typeof notifier.getNotifyStatus === "function"
+      ? notifier.getNotifyStatus()
+      : resolveNotifyOnState({ env: appEnv, configDir, processEnv: ctx.processEnv });
     return sendJson(res, 200, {
       ok: true,
       hub_url: getHubUrl(),
@@ -170,7 +187,11 @@ export async function handleAuthAdminRoutes(ctx) {
         telegram_bot_token_set: Boolean(appEnv.AH_TELEGRAM_BOT_TOKEN),
         telegram_chat_id: appEnv.AH_TELEGRAM_CHAT_ID || "",
         notify_webhook: appEnv.AH_NOTIFY_WEBHOOK || "",
-        notify_on: appEnv.AH_NOTIFY_ON || "action",
+        notify_on: notifyStatus.notify_on,
+        notify_muted: notifyStatus.notify_muted,
+        notify_on_source: notifyStatus.notify_on_source,
+        notify_on_invalid: Boolean(notifyStatus.notify_on_invalid),
+        ...(notifyStatus.notify_on_invalid && notifyStatus.notify_on_raw ? { notify_on_raw: notifyStatus.notify_on_raw } : {}),
       },
       approval: (() => {
         const a = resolveApprovalSettings(appEnv);
@@ -201,7 +222,23 @@ export async function handleAuthAdminRoutes(ctx) {
     }
     if (body.telegram_chat_id !== undefined) updates.AH_TELEGRAM_CHAT_ID = String(body.telegram_chat_id || "").trim();
     if (body.notify_webhook !== undefined) updates.AH_NOTIFY_WEBHOOK = String(body.notify_webhook || "").trim();
-    if (body.notify_on !== undefined) updates.AH_NOTIFY_ON = body.notify_on === "all" ? "all" : "action";
+    if (body.notify_on !== undefined) {
+      const mode = String(body.notify_on ?? "").trim().toLowerCase();
+      if (!mode) {
+        updates.AH_NOTIFY_ON = "action";
+      } else if (mode === "all" || mode === "action") {
+        updates.AH_NOTIFY_ON = mode;
+      } else if (["off", "none", "false", "0", "disabled", "no"].includes(mode)) {
+        updates.AH_NOTIFY_ON = "off";
+      } else {
+        return sendError(
+          res,
+          400,
+          `无效的 notify_on "${String(body.notify_on).slice(0, 40)}"（仅支持 action / all / off）`,
+          "invalid_notify_on"
+        );
+      }
+    }
     if (body.public_url !== undefined) updates.AH_PUBLIC_URL = String(body.public_url || "").trim().replace(/\/+$/, "");
     if (body.approval_links !== undefined) updates.AH_APPROVAL_LINKS = body.approval_links ? "1" : "0";
     if (body.approval_link_ttl_min !== undefined) {
@@ -235,12 +272,50 @@ export async function handleAuthAdminRoutes(ctx) {
   if (method === "POST" && pathname === "/api/v1/admin/notifier-test") {
     if (!requireOwner(res, actor)) return true;
     if (!notifier) return sendError(res, 400, "Notifier 未初始化", "no_notifier");
+    const body = await readJsonBody(req);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return sendError(res, 400, "请求体必须是 JSON 对象", "invalid_body");
+    }
+    if (body.title !== undefined && body.title !== null && typeof body.title !== "string") {
+      return sendError(res, 400, "title 必须是字符串", "invalid_body");
+    }
+    if (body.body !== undefined && body.body !== null && typeof body.body !== "string") {
+      return sendError(res, 400, "body 必须是字符串", "invalid_body");
+    }
+    if (body.urgency !== undefined && body.urgency !== null && typeof body.urgency !== "string") {
+      return sendError(res, 400, "urgency 必须是字符串", "invalid_body");
+    }
+    const rawUrgency = typeof body.urgency === "string" ? body.urgency.trim().toLowerCase() : "";
+    const urgency = VALID_NOTIFY_URGENCIES.has(rawUrgency) && rawUrgency !== "none" ? rawUrgency : null;
+    const title = typeof body.title === "string" && body.title.trim()
+      ? sanitizeAlertDetail(body.title, MAX_NOTIFY_TITLE_LEN)
+      : "a2a-hub · 通知测试";
+    const msgBody = typeof body.body === "string" && body.body.trim()
+      ? sanitizeAlertDetail(body.body, 240)
+      : "如果你收到这条消息，说明机主推送通道配置成功。";
+    const bark = body.bark !== undefined && body.bark !== null ? normalizeBarkOptions(body.bark) : null;
     const r = await notifier.sendAlert({
-      title: "a2a-hub · 通知测试",
-      body: "如果你收到这条消息，说明机主推送通道配置成功。",
+      title,
+      body: msgBody,
       link: getHubUrl(),
+      ...(bark ? { bark } : {}),
+      ...(urgency ? { urgency } : {}),
     });
-    return sendJson(res, 200, { ok: true, result: r });
+    const notifyStatus = typeof notifier.getNotifyStatus === "function"
+      ? notifier.getNotifyStatus()
+      : { notify_on: "action", notify_muted: false, notify_on_source: "default", notify_on_invalid: false };
+    return sendJson(res, 200, {
+      ok: true,
+      result: r,
+      channels: r.channels || [],
+      notify_on: notifyStatus.notify_on,
+      notify_muted: notifyStatus.notify_muted,
+      notify_on_source: notifyStatus.notify_on_source,
+      notify_on_invalid: Boolean(notifyStatus.notify_on_invalid),
+      ...(notifyStatus.notify_muted
+        ? { warning: `当前全局通知处于关闭状态 (AH_NOTIFY_ON=${notifyStatus.notify_on})，测试推送仍会执行，但正式自动通知将被静音。` }
+        : {}),
+    });
   }
   return false;
 }

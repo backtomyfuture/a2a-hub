@@ -356,6 +356,7 @@ export function serializeWorkflowRun(row) {
     step_states: parseJson(row.step_states_json, []),
     final_summary: row.final_summary || "",
     error_message: row.error_message ?? null,
+    notify_audit: row.notify_audit_json ? parseJson(row.notify_audit_json, null) : null,
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
     completed_at: row.completed_at ?? null,

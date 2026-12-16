@@ -503,10 +503,15 @@ const LEADER_TOOLS = [
           type: ["object", "null"],
           description: "汇总回执Schema",
         },
+        notify_mode: {
+          type: ["string", "null"],
+          enum: ["errors_only", "receipt", "rule", null],
+          description: "终态通知模式: errors_only|receipt(脚本回执分级提醒)|rule(单条条件)",
+        },
         notify_rule: {
-          type: ["object", "array", "null"],
+          type: ["object", "null"],
           description:
-            '终态提醒(单对象或1~6条数组,null清空):[{source:"data"|"text",field,op,value,mode,title,title_field,message_field,bark:{level,sound,call,group,volume}}];op支持always兜底',
+            '单条终态条件(null清空):{source:"data"|"text",field,op,value,mode,title,title_field,message_field,bark:{level,sound,call,group,volume}};多分支提醒请用notify_mode="receipt"',
         },
         coordinator: COORDINATOR_SCHEMA_PROP,
         title: { type: "string", description: "标题" },

@@ -14,7 +14,13 @@ import {
   normalizeCoordinatorConfig,
 } from "./coordinator-service.mjs";
 import { makeHttpError } from "./errors.mjs";
-import { normalizeGateRule, normalizeNotifyRule, normalizePlaybookSteps } from "./playbooks.mjs";
+import {
+  normalizeGateRule,
+  normalizeNotifyRule,
+  normalizePlaybookSteps,
+  pickLegacyNotifyRule,
+  VALID_NOTIFY_MODES,
+} from "./playbooks.mjs";
 import { normalizeReceiptSchema } from "./receipt-schema.mjs";
 import {
   hasAnyScriptInputFromBinding,
@@ -135,6 +141,7 @@ export const DEPRECATED_HUB_TEMPLATE_KEYS = new Set([
 const TOP_TEMPLATE_KEYS = new Set([
   "check",
   "trigger",
+  "notify_mode",
   "notify_rule",
   "summarize_receipt_schema",
   "steps",
@@ -600,6 +607,7 @@ export class ScheduleService {
         workflow_status: wfRun.status,
         workflow_step: workflowStep,
         targets_summary: targetsSummary,
+        ...(wfRun.notify_audit ? { notify_audit: wfRun.notify_audit } : {}),
       });
     }
 
@@ -1539,10 +1547,29 @@ export class ScheduleService {
     if (normalizedTrigger && normalizedCheck) {
       throw makeHttpError("事件触发器 trigger 与前置 HTTP 检查 check 不可同时配置", 400, "trigger_incompatible_with_check");
     }
-    const normalizedNotifyRule =
-      tpl.notify_rule !== undefined && tpl.notify_rule !== null
-        ? normalizeNotifyRule(tpl.notify_rule)
-        : null;
+    const rawNotifyMode = tpl.notify_mode !== undefined && tpl.notify_mode !== null
+      ? (typeof tpl.notify_mode === "string" ? tpl.notify_mode.trim().toLowerCase() : "__invalid__")
+      : "";
+    if (rawNotifyMode && !VALID_NOTIFY_MODES.has(rawNotifyMode)) {
+      throw makeHttpError(
+        `无效的 notify_mode "${tpl.notify_mode}"（仅支持 errors_only / receipt / rule）`,
+        400,
+        "invalid_notify_mode"
+      );
+    }
+    const hasRawNotifyRule = tpl.notify_rule !== undefined && tpl.notify_rule !== null;
+    if (rawNotifyMode === "rule" && !hasRawNotifyRule) {
+      throw makeHttpError('notify_mode="rule" 时必须提供 notify_rule', 400, "missing_notify_rule");
+    }
+    if ((rawNotifyMode === "receipt" || rawNotifyMode === "errors_only") && hasRawNotifyRule) {
+      throw makeHttpError(
+        `notify_mode="${rawNotifyMode}" 与 notify_rule 互斥，请移除 notify_rule 或改用 notify_mode="rule"`,
+        400,
+        "notify_mode_conflict"
+      );
+    }
+    const normalizedNotifyMode = rawNotifyMode || (hasRawNotifyRule ? "rule" : "errors_only");
+    const normalizedNotifyRule = hasRawNotifyRule ? normalizeNotifyRule(tpl.notify_rule) : null;
 
     // P1 标量 $from 动态入参保存期静态预检（Fail-Fast）
     const canonicalStepsWithKeys = canonicalSteps.map((cs, idx) => ({
@@ -1652,6 +1679,7 @@ export class ScheduleService {
     return {
       ...(normalizedCheck ? { check: normalizedCheck } : {}),
       ...(normalizedTrigger ? { trigger: normalizedTrigger } : {}),
+      notify_mode: normalizedNotifyMode,
       ...(normalizedNotifyRule ? { notify_rule: normalizedNotifyRule } : {}),
       steps: canonicalSteps,
       ...(summarizeBy ? { summarize_by: summarizeBy } : {}),
@@ -1864,6 +1892,38 @@ export class ScheduleService {
         for (const k of TOP_TEMPLATE_KEYS) {
           if (k === "steps" || k === "to") continue;
           if (body[k] !== undefined) baseTpl[k] = body[k];
+        }
+        if (body.notify_rule === null) delete baseTpl.notify_rule;
+        if (body.notify_mode === null) delete baseTpl.notify_mode;
+        if (
+          body.task_template === undefined &&
+          body.notify_rule === undefined &&
+          (body.notify_mode === "receipt" || body.notify_mode === "errors_only")
+        ) {
+          delete baseTpl.notify_rule;
+        }
+      }
+      // 升级兼容：若既有 Hub 定时在老库中残留 PR #182 的多分支 notify_rule[] 数组，
+      // 当本次更新未显式改写 notify_rule（增量更新其他字段，或整份 task_template 往返且数组与库中旧值一致）时，
+      // 自动折叠为首个合法对象（全空/全非法则清除），避免改指令或改标题被 400 invalid_notify_rule 拦截；
+      // 新建或显式写入新数组仍由 normalizeNotifyRule 严格 400 拒收。
+      if (existing?.driver === "hub" && Array.isArray(baseTpl.notify_rule) && body.notify_rule === undefined) {
+        const storedLegacyArr = Array.isArray(existing?.task_template?.notify_rule)
+          ? existing.task_template.notify_rule
+          : null;
+        const isUntouchedLegacyArr =
+          body.task_template === undefined ||
+          (storedLegacyArr !== null && JSON.stringify(baseTpl.notify_rule) === JSON.stringify(storedLegacyArr));
+        if (isUntouchedLegacyArr) {
+          const picked = pickLegacyNotifyRule(baseTpl.notify_rule);
+          if (picked.rule) {
+            baseTpl.notify_rule = picked.rule;
+          } else {
+            delete baseTpl.notify_rule;
+            if (String(baseTpl.notify_mode || "").trim().toLowerCase() === "rule") {
+              delete baseTpl.notify_mode;
+            }
+          }
         }
       }
       if (!isEventTrigger && (hasExplicitTriggerProp || hasTplTriggerProp)) {

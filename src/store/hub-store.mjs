@@ -1537,7 +1537,10 @@ export class HubStore {
       clauses.push(`to_agent_id IN (${filter.to_agent_ids.map(() => "?").join(",")})`);
       args.push(...filter.to_agent_ids.map(String));
     }
-    if (filter.from_node) {
+    if (filter.from_node && filter.include_schedule_runs) {
+      clauses.push("(from_node = ? OR schedule_id IS NOT NULL)");
+      args.push(String(filter.from_node));
+    } else if (filter.from_node) {
       clauses.push("from_node = ?");
       args.push(String(filter.from_node));
     }
@@ -2385,8 +2388,8 @@ export class HubStore {
         INSERT INTO workflow_runs (
           id, context_id, schedule_id, playbook_id, playbook_name, from_node, title, goal_text,
           attachments_json, status, current_step_index, steps_json, step_states_json,
-          final_summary, error_message, created_at, updated_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          final_summary, error_message, notify_audit_json, created_at, updated_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         String(input.context_id),
@@ -2403,6 +2406,7 @@ export class HubStore {
         JSON.stringify(Array.isArray(input.step_states) ? input.step_states : []),
         sqlStr(input.final_summary || ""),
         input.error_message !== undefined && input.error_message !== null ? String(input.error_message) : null,
+        input.notify_audit !== undefined && input.notify_audit !== null ? JSON.stringify(input.notify_audit) : null,
         now,
         now,
         input.completed_at !== undefined && input.completed_at !== null ? sqlInt(input.completed_at) : null
@@ -2504,7 +2508,10 @@ export class HubStore {
       clauses.push(`status IN (${filter.states.map(() => "?").join(",")})`);
       args.push(...filter.states.map(String));
     }
-    if (filter.from_node) {
+    if (filter.from_node && filter.include_schedule_runs) {
+      clauses.push("(from_node = ? OR schedule_id IS NOT NULL)");
+      args.push(String(filter.from_node));
+    } else if (filter.from_node) {
       clauses.push("from_node = ?");
       args.push(String(filter.from_node));
     }
@@ -2537,6 +2544,9 @@ export class HubStore {
       const nextError = patch.error_message !== undefined
         ? (patch.error_message === null ? null : String(patch.error_message))
         : existing.error_message;
+      const nextNotifyAuditJson = patch.notify_audit !== undefined
+        ? (patch.notify_audit === null ? null : JSON.stringify(patch.notify_audit))
+        : existing.notify_audit_json;
       const nextCompletedAt = patch.completed_at !== undefined
         ? (patch.completed_at === null ? null : sqlInt(patch.completed_at))
         : existing.completed_at;
@@ -2544,7 +2554,7 @@ export class HubStore {
       this.stmt(`
         UPDATE workflow_runs SET
           status = ?, current_step_index = ?, steps_json = ?, step_states_json = ?,
-          final_summary = ?, error_message = ?, updated_at = ?, completed_at = ?
+          final_summary = ?, error_message = ?, notify_audit_json = ?, updated_at = ?, completed_at = ?
         WHERE id = ?
       `).run(
         nextStatus,
@@ -2553,11 +2563,40 @@ export class HubStore {
         JSON.stringify(nextStepStates),
         nextFinalSummary,
         nextError,
+        nextNotifyAuditJson,
         now,
         nextCompletedAt,
         String(id)
       );
       return this.getWorkflowRun(id);
+    });
+  }
+
+  patchWorkflowRunNotifyAudit(runId, patch = {}, { expectedEventSeq = null, requireExisting = false } = {}) {
+    return this.transaction(() => {
+      const row = this.stmt("SELECT notify_audit_json FROM workflow_runs WHERE id = ?").get(String(runId));
+      if (!row) return null;
+      if (requireExisting && !row.notify_audit_json) return null;
+      const cur = row.notify_audit_json ? parseJson(row.notify_audit_json, {}) : {};
+      const base = cur && typeof cur === "object" && !Array.isArray(cur) ? cur : {};
+      // 防止慢速异步投递回调滞后覆盖后续更新轮次（如重试后重新完成的审计）
+      if (
+        expectedEventSeq !== null &&
+        expectedEventSeq !== undefined &&
+        Number.isFinite(Number(base.event_seq)) &&
+        Number(base.event_seq) > Number(expectedEventSeq)
+      ) {
+        return this.getWorkflowRun(runId);
+      }
+      const next = {
+        ...base,
+        ...(patch && typeof patch === "object" && !Array.isArray(patch) ? patch : {}),
+      };
+      this.stmt("UPDATE workflow_runs SET notify_audit_json = ? WHERE id = ?").run(
+        JSON.stringify(next),
+        String(runId)
+      );
+      return this.getWorkflowRun(runId);
     });
   }
 

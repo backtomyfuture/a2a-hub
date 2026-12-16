@@ -39,7 +39,15 @@ import {
   normalizeFlowAction,
   resolveEffectiveFlowAction,
 } from "./task-present.mjs";
-import { evaluateGateRule, evaluateNotifyRule, extractNotifyBarkGroup, normalizePlaybookSteps } from "./playbooks.mjs";
+import {
+  evaluateGateRule,
+  evaluateNotifyRule,
+  evaluateScheduleNotification,
+  extractNotifyBarkGroup,
+  normalizePlaybookSteps,
+  resolveScheduleNotifyMode,
+  sanitizeAlertDetail,
+} from "./playbooks.mjs";
 import {
   formatReceiptTransferLines,
   normalizeReceiptSchema,
@@ -72,8 +80,8 @@ export class WorkflowService {
   _stepActorFromRun(run) {
     const from = String(run?.from_node || "owner").trim();
     if (!from || from === "owner") return { kind: "owner", id: "owner" };
-    // 中台定时调度触发的协作流仅在内部续派/重试时具有系统级调度身份，严禁用于任何 HTTP/MCP 入口鉴权
-    if (from === "hub:cron") return { kind: "owner", id: "hub:cron" };
+    // 中台定时/事件触发的协作流仅在内部续派/重试时具有系统级调度身份，严禁用于任何 HTTP/MCP 入口鉴权
+    if (from === "hub:cron" || from === "hub:event") return { kind: "owner", id: from };
     // 按 Store 中登记的真实角色还原发起身份，避免非 Leader 发起方被误抬权限
     const ag = this.store.getAgent(from);
     if (ag) return { kind: "agent", id: from, role: ag.role || "worker" };
@@ -1851,6 +1859,10 @@ export class WorkflowService {
   }
 
   _completeRun(run, stepStates, { now = Date.now(), earlyStopped = false } = {}) {
+    // 幂等防重入守卫：若协作流已处于 completed 终态（如重启连续对账），绝不二次结算或重复发送外部推送
+    if (!run || run.status === "completed") {
+      return { run, tasks: [] };
+    }
     const steps = Array.isArray(run.steps) ? run.steps : [];
     const completedIndices = [];
     for (let i = 0; i < stepStates.length; i++) {
@@ -1887,28 +1899,37 @@ export class WorkflowService {
     }
     const finalSummary = summaryParts.join("\n\n");
 
+    const seq = this.store.nextSeq();
     let notifyExtra = {};
-    if (!earlyStopped && run.schedule_id) {
+    let notifyAudit = null;
+    if (run.schedule_id) {
       const sch = findHubScheduleById(this.store, run.schedule_id);
-      const notifyRule = sch?.task_template?.notify_rule;
-      if (notifyRule) {
-        try {
-          const notifyEval = evaluateNotifyRule(notifyRule, sinkTasks);
-          if (notifyEval?.passed === true) {
-            notifyExtra = {
-              notify_matched: true,
-              notify_message: notifyEval.message || finalSummary.slice(0, 240),
-              ...(notifyEval.title ? { notify_title: notifyEval.title } : {}),
-              ...(notifyEval.bark ? { notify_bark: notifyEval.bark } : {}),
-              notify_rule_result: notifyEval,
-            };
-          }
-        } catch (err) {
-          const msg = `[notify_rule] 终态通知规则求值异常: ${err?.message || err}`;
-          if (typeof this.logger?.warn === "function") this.logger.warn(msg);
-          else console.warn(msg);
-        }
-      }
+      const notifyEval = evaluateScheduleNotification({
+        schedule: sch,
+        sinkTasks,
+        finalSummary,
+        earlyStopped,
+        store: this.store,
+        logger: this.logger,
+      });
+      notifyExtra = notifyEval.notifyExtra || {};
+      notifyAudit = {
+        mode: notifyEval.mode,
+        event_type: "workflow.completed",
+        event_seq: seq,
+        evaluated_at: now,
+        matched: Boolean(notifyEval.matched),
+        source: notifyEval.source,
+        urgency: notifyEval.urgency ?? null,
+        capped_urgency: Boolean(notifyEval.capped_urgency),
+        title: notifyEval.title || "",
+        body_preview: notifyEval.matched ? sanitizeAlertDetail(notifyEval.body || finalSummary, 160) : "",
+        reason: notifyEval.reason || "",
+        ...(notifyEval.legacy_array_truncated ? { legacy_array_truncated: true } : {}),
+        delivery: notifyEval.matched
+          ? { status: "pending", event_type: "workflow.completed", event_seq: seq }
+          : { status: "skipped", reason: notifyEval.reason || "not_matched", finished_at: now },
+      };
     }
 
     const finished = this.store.updateWorkflowRun(run.id, {
@@ -1916,10 +1937,10 @@ export class WorkflowService {
       step_states: stepStates,
       final_summary: finalSummary,
       error_message: null,
+      ...(notifyAudit ? { notify_audit: notifyAudit } : {}),
       completed_at: now,
     });
     this._syncScheduleActivity(finished, "completed", now);
-    const seq = this.store.nextSeq();
     this.store.emitChange({
       type: "workflow.completed",
       seq,
@@ -2063,6 +2084,25 @@ export class WorkflowService {
         ...stepPatch,
       };
     }
+    const now = Date.now();
+    const seq = this.store.nextSeq();
+    const errSch = run.schedule_id ? findHubScheduleById(this.store, run.schedule_id) : null;
+    const pausedNotifyAudit = errSch
+      ? {
+          mode: resolveScheduleNotifyMode(errSch.task_template),
+          event_type: "workflow.paused_error",
+          event_seq: seq,
+          evaluated_at: now,
+          matched: true,
+          source: "paused_error",
+          urgency: "high",
+          capped_urgency: false,
+          title: "a2a-hub · 协作步骤出错暂停",
+          body_preview: sanitizeAlertDetail(errMsg, 160),
+          reason: "workflow.paused_error",
+          delivery: { status: "pending", event_type: "workflow.paused_error", event_seq: seq },
+        }
+      : undefined;
     // 在 DAG 与线性模式中，paused_error 均具有最高优先级，确保即使另有步骤处于 waiting_confirm 也能立即告警并允许重试/跳过
     const nextCurrentIdx = currentStepIndex !== undefined ? currentStepIndex : stepIdx;
     const paused = this.store.updateWorkflowRun(run.id, {
@@ -2070,12 +2110,12 @@ export class WorkflowService {
       current_step_index: nextCurrentIdx,
       step_states: stepStates,
       error_message: errMsg,
+      ...(pausedNotifyAudit ? { notify_audit: pausedNotifyAudit } : {}),
+      now,
     });
     if (!paused) return null;
-    this._syncScheduleActivity(paused, "paused_error");
-    const errSch = paused.schedule_id ? findHubScheduleById(this.store, paused.schedule_id) : null;
+    this._syncScheduleActivity(paused, "paused_error", now);
     const errGroup = errSch ? extractNotifyBarkGroup(errSch?.task_template?.notify_rule) : "";
-    const seq = this.store.nextSeq();
     this.store.emitChange({
       type: "workflow.paused_error",
       seq,

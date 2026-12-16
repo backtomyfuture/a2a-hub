@@ -234,5 +234,5 @@ export const api = {
   listControllers: () => apiFetch("/api/v1/admin/controllers"),
   revokeController: (id) => apiFetch(`/api/v1/admin/controllers/${encodeURIComponent(id)}/revoke`, { method: "POST", body: {} }),
   saveSettings: (payload) => apiFetch("/api/v1/admin/settings", { method: "POST", body: payload }),
-  testNotifier: () => apiFetch("/api/v1/admin/notifier-test", { method: "POST", body: {} }),
+  testNotifier: (payload = {}) => apiFetch("/api/v1/admin/notifier-test", { method: "POST", body: payload || {} }),
 };
