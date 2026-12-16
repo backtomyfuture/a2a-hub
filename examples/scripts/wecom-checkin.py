@@ -32,7 +32,18 @@ def _truncate_detail(text: object, limit: int = MAX_ERR_DETAIL_LEN) -> str:
     return s[: limit - 3] + "..."
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def fail_json(message: str, code: int = 1) -> None:
+    _configure_utf8_stdio()
     print(json.dumps({"error": _truncate_detail(message or "未知错误", MAX_ERR_DETAIL_LEN)}, ensure_ascii=False))
     sys.exit(code)
 
@@ -283,6 +294,7 @@ def reduce_checkin_result(
 
 
 def main() -> None:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="企业微信打卡状态薄封装查询")
     parser.add_argument("--shift", choices=["morning", "evening", "all"], default="all", help="班次：morning | evening | all")
     parser.add_argument("--date", help="查询指定日期 (YYYY-MM-DD)")
@@ -310,7 +322,17 @@ def main() -> None:
         cmd.append("--check-workday-only")
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, shell=False, timeout=90)
+        sub_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=sub_env,
+            shell=False,
+            timeout=90,
+        )
     except subprocess.TimeoutExpired:
         fail_json("调用上游打卡脚本超时")
     except OSError as exc:
