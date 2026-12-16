@@ -6,7 +6,7 @@
 // 4. 事后临时交棒（任意已完成任务一键交给下一位或多位继续）
 // 所有底层执行依然是 100% 标准 A2A 八态任务，流转本身 0 Token 消耗。
 
-import { randomId, serializeSchedule } from "../store/db.mjs";
+import { randomId } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { actorCanReadTask, actorCanSeeTask, isSelfIdentifiedSender } from "./access.mjs";
 import { controlKeysIn } from "./config.mjs";
@@ -15,6 +15,7 @@ import {
   ACTIVE_WORKFLOW_STATUSES,
   assertBudgetWithinLimit,
   cascadeCancelTasks,
+  findHubScheduleById,
   syncScheduleRunHead,
   TERMINAL_STATES,
   validateTargetsBatch,
@@ -38,12 +39,18 @@ import {
   normalizeFlowAction,
   resolveEffectiveFlowAction,
 } from "./task-present.mjs";
-import { evaluateGateRule, evaluateNotifyRule, normalizePlaybookSteps } from "./playbooks.mjs";
+import { evaluateGateRule, evaluateNotifyRule, extractNotifyBarkGroup, normalizePlaybookSteps } from "./playbooks.mjs";
 import {
   formatReceiptTransferLines,
   normalizeReceiptSchema,
   normalizeReceiptTransfer,
 } from "./receipt-schema.mjs";
+import {
+  hasAnyScriptInputFromBinding,
+  isScriptWorker,
+  resolveScriptInputsAtRuntime,
+  validateWorkflowStepScriptInputRefs,
+} from "./script-worker.mjs";
 import {
   computeIdempotencyHash,
   readIdempotencyWithHash,
@@ -849,6 +856,48 @@ export class WorkflowService {
         const roundSuffix = nextRound > 1 ? ` (第${nextRound}轮)` : "";
         const shouldTouchSchedule = touchScheduleRunAt !== undefined ? Boolean(touchScheduleRunAt) : stepIndex === 0;
 
+        let stepRuntimeInputs = undefined;
+        let resolvedInputRefs = null;
+        if (!Array.isArray(step.branches) || step.branches.length === 0) {
+          const rawInputs = step.params?.inputs;
+          if (rawInputs !== undefined) {
+            if (targets.length === 1) {
+              const targetAg = this.store.getAgent(targets[0]);
+              if (targetAg && isScriptWorker(targetAg)) {
+                const resInputs = resolveScriptInputsAtRuntime({
+                  rawInputs,
+                  targetAgent: targetAg,
+                  stepIndex,
+                  stepName: step.name,
+                  steps: freshRun.steps || [],
+                  stepStates: freshRun.step_states || [],
+                  hookPayload: step.params?.hook_event?.payload,
+                  getTaskFn: (tid) => this.store.getTask(tid),
+                  upstreamIndices: this._collectTransitiveUpstreamIndices(freshRun, stepIndex),
+                });
+                stepRuntimeInputs = resInputs.resolvedInputs;
+                resolvedInputRefs = resInputs.resolvedInputRefs;
+              } else if (hasAnyScriptInputFromBinding(rawInputs)) {
+                const err = makeHttpError(
+                  `第 ${stepIndex + 1} 步（${step.name}）目标不是快捷命令，无法解析 $from 参数`,
+                  400,
+                  "invalid_script_input"
+                );
+                err.isScriptInputRuntimeError = true;
+                throw err;
+              }
+            } else if (hasAnyScriptInputFromBinding(rawInputs)) {
+              const err = makeHttpError(
+                `第 ${stepIndex + 1} 步（${step.name}）快捷命令 $from 参数仅支持单目标步骤`,
+                400,
+                "script_inputs_single_target_only"
+              );
+              err.isScriptInputRuntimeError = true;
+              throw err;
+            }
+          }
+        }
+
         let dispatchedTasks = [];
         if (Array.isArray(step.branches) && step.branches.length > 0) {
           for (let bIdx = 0; bIdx < step.branches.length; bIdx++) {
@@ -891,10 +940,14 @@ export class WorkflowService {
         } else {
           const stepTitle = `${stepTitlePrefix}${step.name}${roundSuffix}`;
           const stepBaseParams = step.params || {};
-          const stepParams =
-            step.key && !Object.prototype.hasOwnProperty.call(stepBaseParams, "step_key")
-              ? { ...stepBaseParams, step_key: step.key }
+          const withResolvedInputs =
+            stepRuntimeInputs !== undefined
+              ? { ...stepBaseParams, inputs: stepRuntimeInputs }
               : stepBaseParams;
+          const stepParams =
+            step.key && !Object.prototype.hasOwnProperty.call(withResolvedInputs, "step_key")
+              ? { ...withResolvedInputs, step_key: step.key }
+              : withResolvedInputs;
           const dispatched = this.taskService.dispatchTasks({
             fromNode: freshRun.from_node || "owner",
             to: targets,
@@ -927,6 +980,7 @@ export class WorkflowService {
         delete cleanedCurState.gate_rule_result;
         delete cleanedCurState.skipped_by_gate;
         delete cleanedCurState.skipped_by_step_key;
+        delete cleanedCurState.resolved_input_refs;
         stepStates[stepIndex] = {
           ...cleanedCurState,
           status: "running",
@@ -941,6 +995,7 @@ export class WorkflowService {
           confirm_note: "",
           feedback: feedback || "",
           error: "",
+          ...(resolvedInputRefs ? { resolved_input_refs: resolvedInputRefs } : {}),
           started_at: now,
           completed_at: null,
         };
@@ -1050,7 +1105,7 @@ export class WorkflowService {
         }
         const rawAgentsList = Array.isArray(rawAgents) ? rawAgents : rawAgents ? [rawAgents] : [];
         const dedupAgents = [...new Set(rawAgentsList.map((x) => String(x || "").trim()).filter(Boolean))];
-        const effTimeoutSec = st.timeout_sec !== undefined ? st.timeout_sec : timeoutSec;
+        const effTimeoutSec = st.timeout_sec;
         const effMaxRetries = st.max_retries !== undefined ? st.max_retries : maxRetries;
         const overrideInstr = instructionOverrides?.[st.key] ?? instructionOverrides?.[String(i)];
         const effInstruction =
@@ -1113,6 +1168,39 @@ export class WorkflowService {
         throw makeHttpError("请至少保留 1 个待执行的协作步骤", 400, "no_active_steps");
       }
 
+      // 混合工作流中，若模板仅在顶层设了 timeoutSec（如 LLM 900s）而未在纯 Script 步骤显式设 timeout_sec，
+      // 不应将该 LLM 超时广播覆盖到本地 Script Worker 自身的 timeout_sec。
+      const isStepPureScript = (stItem) => {
+        if (Array.isArray(stItem?.branches) && stItem.branches.length > 0) {
+          return stItem.branches.every((br) => isScriptWorker(this.store.getAgent(br.agent)));
+        }
+        const ags = Array.isArray(stItem?.agents) ? stItem.agents : [];
+        return ags.length > 0 && ags.every((aid) => isScriptWorker(this.store.getAgent(aid)));
+      };
+      const hasNonScriptStep = activeSteps.some((stItem) => !isStepPureScript(stItem));
+      if (timeoutSec !== undefined) {
+        for (const stItem of activeSteps) {
+          const pureScript = isStepPureScript(stItem);
+          if (stItem.timeout_sec === undefined && !(hasNonScriptStep && pureScript)) {
+            stItem.timeout_sec = timeoutSec;
+          }
+          if (Array.isArray(stItem.branches)) {
+            for (const br of stItem.branches) {
+              const brIsScript = isScriptWorker(this.store.getAgent(br.agent));
+              const brInherit =
+                stItem.timeout_sec !== undefined
+                  ? stItem.timeout_sec
+                  : !(hasNonScriptStep && brIsScript)
+                    ? timeoutSec
+                    : undefined;
+              if (br.timeout_sec === undefined && brInherit !== undefined) {
+                br.timeout_sec = brInherit;
+              }
+            }
+          }
+        }
+      }
+
       const isDag = activeSteps.some((st) => Array.isArray(st.depends_on));
       if (isDag) {
         this._validateDagSteps(activeSteps);
@@ -1128,6 +1216,17 @@ export class WorkflowService {
         st.agents = validTargets;
         st.mode = validTargets.length > 1 || (Array.isArray(st.branches) && st.branches.length > 1) ? "parallel" : st.mode;
       }
+
+      const schForRun = scheduleId ? findHubScheduleById(this.store, scheduleId) : null;
+      const triggerTypeForRun = schForRun?.task_template?.trigger?.type === "event" ? "event" : "manual";
+      const hasHookEventForRun = activeSteps.some((st) => Boolean(st?.params?.hook_event));
+      validateWorkflowStepScriptInputRefs({
+        steps: activeSteps,
+        store: this.store,
+        triggerType: triggerTypeForRun,
+        hasHookEvent: hasHookEventForRun,
+        getTransitiveUpstreamIndices: (stepIdx) => this._collectTransitiveUpstreamIndices({ steps: activeSteps }, stepIdx),
+      });
 
       const reqContextId = String(contextId || "").trim();
       if (reqContextId) {
@@ -1198,22 +1297,38 @@ export class WorkflowService {
         if (this._getEffectiveStepDeps(created, i).length === 0) rootIndices.push(i);
       }
       for (let rIdx = 0; rIdx < rootIndices.length; rIdx++) {
-        const res = this._dispatchStep(latestRun, rootIndices[rIdx], { touchScheduleRunAt: rIdx === 0 });
-        latestRun = res.run;
-        dispatchedTasks.push(...res.tasks);
+        const rootIdx = rootIndices[rIdx];
+        try {
+          const res = this._dispatchStep(latestRun, rootIdx, { touchScheduleRunAt: rIdx === 0 });
+          latestRun = res.run;
+          dispatchedTasks.push(...res.tasks);
+        } catch (err) {
+          if (err?.isScriptInputRuntimeError) {
+            const errMsg = err?.message || String(err);
+            const paused = this._pauseRunWithError(latestRun, rootIdx, errMsg, {
+              currentStepIndex: rootIdx,
+              stepNameFallback: activeSteps[rootIdx]?.name || `第 ${rootIdx + 1} 步`,
+            });
+            if (paused) latestRun = paused;
+            break;
+          }
+          throw err;
+        }
       }
 
-      const seq = this.store.nextSeq();
-      this.store.emitChange({
-        type: "workflow.started",
-        seq,
-        runId: latestRun.id,
-        contextId: latestRun.context_id,
-        fromNode: latestRun.from_node,
-        title: latestRun.title,
-        playbookId: latestRun.playbook_id,
-        playbookName: latestRun.playbook_name,
-      });
+      if (latestRun.status !== "paused_error") {
+        const seq = this.store.nextSeq();
+        this.store.emitChange({
+          type: "workflow.started",
+          seq,
+          runId: latestRun.id,
+          contextId: latestRun.context_id,
+          fromNode: latestRun.from_node,
+          title: latestRun.title,
+          playbookId: latestRun.playbook_id,
+          playbookName: latestRun.playbook_name,
+        });
+      }
 
       const out = {
         workflow_run: latestRun,
@@ -1773,14 +1888,8 @@ export class WorkflowService {
     const finalSummary = summaryParts.join("\n\n");
 
     let notifyExtra = {};
-    if (!earlyStopped && run.schedule_id && typeof this.store?.getSchedule === "function") {
-      let sch = this.store.getSchedule("__hub__", run.schedule_id);
-      if (!sch && typeof this.store?.stmt === "function") {
-        const row = this.store
-          .stmt("SELECT * FROM schedules WHERE id = ? AND driver = 'hub' ORDER BY updated_at DESC LIMIT 1")
-          .get(String(run.schedule_id));
-        sch = row ? serializeSchedule(row) : null;
-      }
+    if (!earlyStopped && run.schedule_id) {
+      const sch = findHubScheduleById(this.store, run.schedule_id);
       const notifyRule = sch?.task_template?.notify_rule;
       if (notifyRule) {
         try {
@@ -1794,7 +1903,11 @@ export class WorkflowService {
               notify_rule_result: notifyEval,
             };
           }
-        } catch {}
+        } catch (err) {
+          const msg = `[notify_rule] 终态通知规则求值异常: ${err?.message || err}`;
+          if (typeof this.logger?.warn === "function") this.logger.warn(msg);
+          else console.warn(msg);
+        }
       }
     }
 
@@ -1960,6 +2073,8 @@ export class WorkflowService {
     });
     if (!paused) return null;
     this._syncScheduleActivity(paused, "paused_error");
+    const errSch = paused.schedule_id ? findHubScheduleById(this.store, paused.schedule_id) : null;
+    const errGroup = errSch ? extractNotifyBarkGroup(errSch?.task_template?.notify_rule) : "";
     const seq = this.store.nextSeq();
     this.store.emitChange({
       type: "workflow.paused_error",
@@ -1975,6 +2090,7 @@ export class WorkflowService {
         `第 ${stepIdx + 1} 步`,
       title: paused.title,
       error: errMsg,
+      ...(errGroup ? { notify_bark: { group: errGroup } } : {}),
     });
     return paused;
   }

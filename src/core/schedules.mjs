@@ -16,7 +16,12 @@ import {
 import { makeHttpError } from "./errors.mjs";
 import { normalizeGateRule, normalizeNotifyRule, normalizePlaybookSteps } from "./playbooks.mjs";
 import { normalizeReceiptSchema } from "./receipt-schema.mjs";
-import { isScriptWorker, validateScriptInputs } from "./script-worker.mjs";
+import {
+  hasAnyScriptInputFromBinding,
+  isScriptWorker,
+  validateScriptInputs,
+  validateWorkflowStepScriptInputRefs,
+} from "./script-worker.mjs";
 import {
   deriveHookToken,
   formatHookPayloadForPrompt,
@@ -237,9 +242,13 @@ export class ScheduleService {
     if (stepInputs !== null && agents.length > 1 && scriptAgents.length > 0) {
       throw makeHttpError(`${prefix}快捷命令传参 (inputs) 仅支持单目标步骤`, 400, "script_inputs_single_target_only");
     }
+    if (stepInputs !== null && scriptAgents.length === 0 && hasAnyScriptInputFromBinding(stepInputs)) {
+      throw makeHttpError(`${prefix}目标不是快捷命令，不支持 $from 动态参数绑定`, 400, "invalid_script_input");
+    }
     for (const ag of scriptAgents) {
       const { normalizedInputs } = validateScriptInputs(stepInputs, ag.metadata?.args_schema, {
         label: `${prefix}${ag.name || ag.id}`,
+        allowFromRefs: true,
       });
       if (agents.length === 1) {
         stepInputs = Object.keys(normalizedInputs).length > 0 ? normalizedInputs : null;
@@ -1535,42 +1544,59 @@ export class ScheduleService {
         ? normalizeNotifyRule(tpl.notify_rule)
         : null;
 
-    const assertDataRuleSchemaCompat = (rule, stepAgents, stepSchema, label) => {
-      if (!rule || rule.source !== "data" || !rule.field) return;
-      const rootField = rule.field.split(".")[0];
-      if (!stepSchema) {
-        const agentObjs = (stepAgents || []).map((aid) => this.store.getAgent(aid)).filter(Boolean);
-        const allScripts = agentObjs.length > 0 && agentObjs.every((ag) => isScriptWorker(ag));
-        const hasDeviceWorker = agentObjs.some((ag) => ag.kind === "device-worker");
-        if (allScripts) {
-          // 仅严格 JSON 模式的快捷命令可免 receipt_schema 挂载 data 规则，杜绝纯文本或脏前缀输出导致告警静默漏报。
-          const nonJsonScript = agentObjs.find((ag) => String(ag.metadata?.output_mode || "json").toLowerCase() !== "json");
-          if (nonJsonScript) {
+    // P1 标量 $from 动态入参保存期静态预检（Fail-Fast）
+    const canonicalStepsWithKeys = canonicalSteps.map((cs, idx) => ({
+      ...cs,
+      key: `step-${idx + 1}`,
+    }));
+    validateWorkflowStepScriptInputRefs({
+      steps: canonicalStepsWithKeys,
+      store: this.store,
+      triggerType: normalizedTrigger?.type === "event" ? "event" : "cron",
+    });
+
+    const assertDataRuleSchemaCompat = (ruleOrRules, stepAgents, stepSchema, label) => {
+      const rules = Array.isArray(ruleOrRules) ? ruleOrRules : ruleOrRules ? [ruleOrRules] : [];
+      const isArr = Array.isArray(ruleOrRules);
+      for (let idx = 0; idx < rules.length; idx++) {
+        const rule = rules[idx];
+        if (!rule || rule.op === "always" || rule.source !== "data" || !rule.field) continue;
+        const ruleLabel = isArr ? `${label}[${idx}]` : label;
+        const rootField = rule.field.split(".")[0];
+        if (!stepSchema) {
+          const agentObjs = (stepAgents || []).map((aid) => this.store.getAgent(aid)).filter(Boolean);
+          const allScripts = agentObjs.length > 0 && agentObjs.every((ag) => isScriptWorker(ag));
+          const hasDeviceWorker = agentObjs.some((ag) => ag.kind === "device-worker");
+          if (allScripts) {
+            // 仅严格 JSON 模式的快捷命令可免 receipt_schema 挂载 data 规则，杜绝纯文本或脏前缀输出导致告警静默漏报。
+            const nonJsonScript = agentObjs.find((ag) => String(ag.metadata?.output_mode || "json").toLowerCase() !== "json");
+            if (nonJsonScript) {
+              throw makeHttpError(
+                `${ruleLabel} 使用了基于 receipt.data.${rootField} 的规则，但快捷命令「${nonJsonScript.name || nonJsonScript.id}」为 text 输出模式；请改为 json 模式或改用 source="text"`,
+                400,
+                "script_text_incompatible_with_data_rule"
+              );
+            }
+            continue;
+          }
+          if (hasDeviceWorker) {
             throw makeHttpError(
-              `${label} 使用了基于 receipt.data.${rootField} 的规则，但快捷命令「${nonJsonScript.name || nonJsonScript.id}」为 text 输出模式；请改为 json 模式或改用 source="text"`,
+              `${ruleLabel} 使用了基于 receipt.data.${rootField} 的规则，但目标包含本地执行节点，必须显式配置包含 required:["${rootField}"] 的 receipt_schema（否则本地回执不会提取结构化数据）`,
               400,
-              "script_text_incompatible_with_data_rule"
+              "device_worker_requires_receipt_schema"
             );
           }
-          return;
+          continue;
         }
-        if (hasDeviceWorker) {
+        const types = Array.isArray(stepSchema.type) ? stepSchema.type : [stepSchema.type];
+        const req = Array.isArray(stepSchema.required) ? stepSchema.required : [];
+        if (!types.includes("object") || !req.includes(rootField)) {
           throw makeHttpError(
-            `${label} 使用了基于 receipt.data.${rootField} 的规则，但目标包含本地执行节点，必须显式配置包含 required:["${rootField}"] 的 receipt_schema（否则本地回执不会提取结构化数据）`,
+            `${ruleLabel} 引用了 data.${rule.field}，但对应 receipt_schema 必须声明 type="object" 且在 required 中包含 "${rootField}"`,
             400,
-            "device_worker_requires_receipt_schema"
+            "rule_field_not_required_in_schema"
           );
         }
-        return;
-      }
-      const types = Array.isArray(stepSchema.type) ? stepSchema.type : [stepSchema.type];
-      const req = Array.isArray(stepSchema.required) ? stepSchema.required : [];
-      if (!types.includes("object") || !req.includes(rootField)) {
-        throw makeHttpError(
-          `${label} 引用了 data.${rule.field}，但对应 receipt_schema 必须声明 type="object" 且在 required 中包含 "${rootField}"`,
-          400,
-          "rule_field_not_required_in_schema"
-        );
       }
     };
 
@@ -2225,6 +2251,23 @@ export class ScheduleService {
       advanceNextRunAt: null,
       now,
     });
+    const isStep0PausedError =
+      runRes?.workflow_run?.status === "paused_error" &&
+      (!Array.isArray(runRes?.tasks) || runRes.tasks.length === 0);
+    if (isStep0PausedError) {
+      const freshSch = this._findHubSchedule(sch.id) || sch;
+      const prevTicks = Array.isArray(freshSch.recent_ticks) ? freshSch.recent_ticks : [];
+      const errSummary = String(runRes.workflow_run?.error_message || "步骤参数解析失败").trim().slice(0, 160);
+      const nextTicks = [
+        ...prevTicks,
+        { at: now, outcome: "failed", duration_ms: 0, summary: errSummary },
+      ].slice(-20);
+      this.store.upsertSchedule(
+        { id: sch.id, agent_id: sch.agent_id, last_tick_at: now, last_outcome: "failed", recent_ticks: nextTicks, now },
+        { eventType: "schedule.ticked", includeActorScope: false }
+      );
+      return runRes;
+    }
     const dedupSec = Number(sch.task_template?.trigger?.dedup_window_sec || 0);
     if (dedupSec > 0) {
       this.store.setMeta(
@@ -2355,14 +2398,32 @@ export class ScheduleService {
         if (dispatchRes?.skipped) {
           return { ok: true, status: "paused_targets", reason: dispatchRes.reason, key, schedule_id: sch.id };
         }
+        if (
+          dispatchRes?.workflow_run?.status === "paused_error" &&
+          (!Array.isArray(dispatchRes?.tasks) || dispatchRes.tasks.length === 0)
+        ) {
+          return {
+            ok: false,
+            status: "paused_error",
+            error: dispatchRes.workflow_run.error_message || "步骤参数解析失败",
+            key,
+            schedule_id: sch.id,
+            context_id: dispatchRes.context_id,
+            tasks: [],
+            task_ids: [],
+            run_id: dispatchRes.workflow_run.id,
+            workflow_run: dispatchRes.workflow_run,
+          };
+        }
         return {
           ok: true,
           status: "fired",
           key,
           schedule_id: sch.id,
           context_id: dispatchRes.context_id,
+          tasks: dispatchRes.tasks || [],
           task_ids: (dispatchRes.tasks || []).map((t) => t.id),
-          ...(dispatchRes.workflow_run ? { run_id: dispatchRes.workflow_run.id } : {}),
+          ...(dispatchRes.workflow_run ? { run_id: dispatchRes.workflow_run.id, workflow_run: dispatchRes.workflow_run } : {}),
         };
       }
 
@@ -2944,7 +3005,7 @@ export class ScheduleService {
           pinned_context_id: sch.context_mode === "rolling" ? finalContextId : null,
           last_tick_at: now,
           last_run_at: now,
-          last_outcome: null,
+          last_outcome: res.workflow_run?.status === "paused_error" ? "failed" : null,
           last_task_id: primaryTask?.id ?? sch.last_task_id,
           next_run_at: nextRunPatch,
           alerted_missed_at: null,

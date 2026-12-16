@@ -13,8 +13,10 @@ import {
   effectiveAgentModel,
   escapeHtml,
   isEligibleCoordinatorAgent,
+  isScriptAgent,
   parseCoordinatorGuardrails,
   renderAgentModelThinkingPair,
+  renderScriptInputsFields,
   resolveThinkingControlState,
   showToast,
   sortAgentsForDisplay,
@@ -101,7 +103,8 @@ export function isEventSchedule(sch) {
 }
 
 const NOTIFY_NUMERIC_OPS = new Set(["gt", "gte", "lt", "lte"]);
-const NOTIFY_UNARY_OPS = new Set(["truthy", "falsy", "non_empty"]);
+const NOTIFY_UNARY_OPS = new Set(["truthy", "falsy", "non_empty", "always"]);
+const MAX_NOTIFY_RULES = 6;
 const NOTIFY_OP_OPTIONS = [
   { id: "eq", label: "等于 (eq)" },
   { id: "ne", label: "不等于 (ne)" },
@@ -114,6 +117,14 @@ const NOTIFY_OP_OPTIONS = [
   { id: "gte", label: "大于等于 (>=)" },
   { id: "lt", label: "小于 (<)" },
   { id: "lte", label: "小于等于 (<=)" },
+  { id: "always", label: "始终匹配兜底 (always)" },
+];
+const BARK_LEVEL_OPTIONS = [
+  { id: "", label: "默认 (跟随设备)" },
+  { id: "active", label: "普通通知 (active)" },
+  { id: "timeSensitive", label: "专注突破 (timeSensitive)" },
+  { id: "passive", label: "静默收纳 (passive)" },
+  { id: "critical", label: "强提醒响铃 (critical)" },
 ];
 
 export function buildHookQuickSnippets({ hookUrl = "", hookToken = "", allowCancel = true, maskToken = true } = {}) {
@@ -203,6 +214,130 @@ export function resolveHubTimezone() {
   return store.state?.hub_timezone || "Asia/Shanghai";
 }
 
+function cloneInputsPreservingBindings(rawInputs) {
+  if (!rawInputs || typeof rawInputs !== "object" || Array.isArray(rawInputs)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(rawInputs)) {
+    if (k === "__proto__" || k === "prototype" || k === "constructor" || v === undefined) continue;
+    if (v && typeof v === "object" && !Array.isArray(v) && Object.prototype.hasOwnProperty.call(v, "$from")) {
+      out[k] = { $from: String(v.$from ?? "") };
+    } else if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+      out[k] = v;
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function makeDefaultNotifyBranch({ isInitial = false } = {}) {
+  return {
+    source: "data",
+    field: isInitial ? "need_checkin" : "",
+    op: "eq",
+    initialOp: "eq",
+    hasInitialValue: false,
+    valueRaw: undefined,
+    valueTouched: false,
+    valueText: isInitial ? "true" : "",
+    mode: "any",
+    title: "",
+    titleField: "",
+    messageField: isInitial ? "reason" : "",
+    bark: { level: "", sound: "", call: false, group: "", volume: "" },
+  };
+}
+
+function normalizeNotifyBranchDraft(nrObj) {
+  if (!nrObj || typeof nrObj !== "object" || Array.isArray(nrObj)) {
+    return makeDefaultNotifyBranch({ isInitial: false });
+  }
+  const isBranchDraft =
+    Object.prototype.hasOwnProperty.call(nrObj, "valueText") ||
+    Object.prototype.hasOwnProperty.call(nrObj, "messageField") ||
+    Object.prototype.hasOwnProperty.call(nrObj, "titleField");
+  const initialOp = String(nrObj.op || "eq").trim().toLowerCase() || "eq";
+  const initialSource = nrObj.source === "text" ? "text" : "data";
+  const hasInitialValue = isBranchDraft
+    ? Boolean(nrObj.hasInitialValue)
+    : Object.prototype.hasOwnProperty.call(nrObj, "value") && nrObj.value !== undefined;
+  const rawBark = nrObj.bark && typeof nrObj.bark === "object" && !Array.isArray(nrObj.bark) ? nrObj.bark : {};
+  const volRaw = rawBark.volume;
+  const volStr = volRaw !== undefined && volRaw !== null && volRaw !== "" ? String(volRaw) : "";
+  return {
+    source: initialSource,
+    field: initialSource === "text" || initialOp === "always" ? "" : String(nrObj.field || ""),
+    op: initialOp,
+    initialOp: String(nrObj.initialOp || initialOp),
+    hasInitialValue,
+    valueRaw: isBranchDraft ? nrObj.valueRaw : (hasInitialValue ? nrObj.value : undefined),
+    valueTouched: Boolean(nrObj.valueTouched),
+    valueText: isBranchDraft
+      ? String(nrObj.valueText ?? "")
+      : hasInitialValue
+        ? formatNotifyRuleValueText(nrObj.value, initialOp)
+        : "",
+    mode: nrObj.mode === "all" ? "all" : "any",
+    title: String(nrObj.title || ""),
+    titleField: isBranchDraft ? String(nrObj.titleField || "") : String(nrObj.title_field || ""),
+    messageField: isBranchDraft ? String(nrObj.messageField || "") : String(nrObj.message_field || ""),
+    bark: {
+      level: String(rawBark.level || ""),
+      sound: String(rawBark.sound || ""),
+      call: Boolean(rawBark.call),
+      group: String(rawBark.group || ""),
+      volume: volStr,
+    },
+  };
+}
+
+function syncNotifyBranch0Enabled(draft) {
+  if (!Array.isArray(draft.notifyRules) || !draft.notifyRules.length) {
+    draft.notifyRules = [makeDefaultNotifyBranch({ isInitial: true })];
+  }
+  const b0 = draft.notifyRules[0];
+  if (b0 && typeof b0 === "object") {
+    Object.defineProperty(b0, "enabled", {
+      configurable: true,
+      enumerable: true,
+      get: () => Boolean(draft._notifyEnabled),
+      set: (v) => {
+        draft._notifyEnabled = Boolean(v);
+      },
+    });
+  }
+  return b0;
+}
+
+// 兼容既有单对象 draft.notifyRule 读写与多分支 draft.notifyRules 数组编辑，双向同步零破坏。
+function attachNotifyRuleCompatibility(draft) {
+  syncNotifyBranch0Enabled(draft);
+  Object.defineProperty(draft, "notifyRule", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return syncNotifyBranch0Enabled(draft);
+    },
+    set(val) {
+      if (!val || typeof val !== "object") {
+        draft._notifyEnabled = false;
+        draft.notifyRules = [makeDefaultNotifyBranch({ isInitial: true })];
+        syncNotifyBranch0Enabled(draft);
+        return;
+      }
+      if (Array.isArray(val)) {
+        draft._notifyEnabled = val.length > 0;
+        draft.notifyRules = val.length
+          ? val.slice(0, MAX_NOTIFY_RULES).map(normalizeNotifyBranchDraft)
+          : [makeDefaultNotifyBranch({ isInitial: true })];
+        syncNotifyBranch0Enabled(draft);
+        return;
+      }
+      draft._notifyEnabled = Object.prototype.hasOwnProperty.call(val, "enabled") ? Boolean(val.enabled) : true;
+      draft.notifyRules = [normalizeNotifyBranchDraft(val)];
+      syncNotifyBranch0Enabled(draft);
+    },
+  });
+}
+
 function makeEmptyStep() {
   return {
     name: "",
@@ -212,6 +347,9 @@ function makeEmptyStep() {
     model: "",
     thinking_level: "",
     workspace: "",
+    inputs: null,
+    _explicitEmptyInputKeys: [],
+    _inputsOwnerAgent: "",
     receiptSchemaText: "",
     gateRuleText: "",
   };
@@ -237,7 +375,15 @@ function normalizeDraftStep(raw) {
       : typeof raw?.gateRuleText === "string"
         ? raw.gateRuleText.trim()
         : "";
-  // 保留后端已配置的步级 model / thinking_level / workspace / receipt_schema / gate_rule，避免打开编辑并保存时被前端静默抹掉
+  const inputs = cloneInputsPreservingBindings(raw?.inputs);
+  const explicitEmptyInputKeys = [];
+  if (raw?.inputs && typeof raw.inputs === "object" && !Array.isArray(raw.inputs)) {
+    for (const [k, v] of Object.entries(raw.inputs)) {
+      if (k === "__proto__" || k === "prototype" || k === "constructor") continue;
+      if (v === "") explicitEmptyInputKeys.push(k);
+    }
+  }
+  // 保留后端已配置的步级 model / thinking_level / workspace / inputs / receipt_schema / gate_rule，避免打开编辑并保存时被前端静默抹掉
   return {
     name: String(raw?.name || "").trim(),
     agents,
@@ -246,6 +392,9 @@ function normalizeDraftStep(raw) {
     model: String(raw?.model || "").trim(),
     thinking_level: String(raw?.thinking_level || "").trim(),
     workspace: String(raw?.workspace || "").trim(),
+    inputs,
+    _explicitEmptyInputKeys: explicitEmptyInputKeys,
+    _inputsOwnerAgent: agents.length === 1 ? agents[0] : "",
     receiptSchemaText,
     gateRuleText,
   };
@@ -281,13 +430,25 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
           : existing.agent_id && existing.agent_id !== "__hub__"
             ? [existing.agent_id]
             : [];
-      if (legacyTargets.length) steps = [normalizeDraftStep({ agents: legacyTargets })];
+      if (legacyTargets.length) {
+        steps = [
+          normalizeDraftStep({
+            agents: legacyTargets,
+            ...(tpl.inputs && typeof tpl.inputs === "object" && !Array.isArray(tpl.inputs) ? { inputs: tpl.inputs } : {}),
+          }),
+        ];
+      }
     }
   } else if (prefill) {
     if (Array.isArray(prefill.steps) && prefill.steps.length) {
       steps = prefill.steps.slice(0, MAX_HUB_SCHEDULE_STEPS).map(normalizeDraftStep);
     } else if (Array.isArray(prefill.to) && prefill.to.length) {
-      steps = [normalizeDraftStep({ agents: prefill.to })];
+      steps = [
+        normalizeDraftStep({
+          agents: prefill.to,
+          ...(prefill.inputs && typeof prefill.inputs === "object" && !Array.isArray(prefill.inputs) ? { inputs: prefill.inputs } : {}),
+        }),
+      ];
     }
   }
   if (!steps.length) steps = [makeEmptyStep()];
@@ -385,35 +546,21 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
   };
 
   const rawNr = existing ? tpl.notify_rule : prefill?.notify_rule;
-  const nrObj = rawNr && typeof rawNr === "object" && !Array.isArray(rawNr) ? rawNr : null;
-  const hasNrInitialValue = Boolean(nrObj && Object.prototype.hasOwnProperty.call(nrObj, "value") && nrObj.value !== undefined);
-  const initialNrOp = String(nrObj?.op || "eq");
-  const initialNrSource = nrObj?.source === "text" ? "text" : "data";
-  const notifyRule = {
-    enabled: Boolean(nrObj),
-    source: initialNrSource,
-    field: initialNrSource === "text" ? "" : String(nrObj?.field || (nrObj ? "" : "need_checkin")),
-    op: initialNrOp,
-    initialOp: initialNrOp,
-    hasInitialValue: hasNrInitialValue,
-    valueRaw: hasNrInitialValue ? nrObj.value : undefined,
-    valueTouched: false,
-    valueText: hasNrInitialValue
-      ? formatNotifyRuleValueText(nrObj.value, initialNrOp)
-      : nrObj
-        ? ""
-        : "true",
-    mode: nrObj?.mode === "all" ? "all" : "any",
-    title: String(nrObj?.title || ""),
-    messageField: String(nrObj?.message_field || (nrObj ? "" : "reason")),
-    bark: nrObj?.bark && typeof nrObj.bark === "object" && !Array.isArray(nrObj.bark) ? { ...nrObj.bark } : null,
-  };
+  const rawNrList = Array.isArray(rawNr)
+    ? rawNr.filter((x) => x && typeof x === "object" && !Array.isArray(x)).slice(0, MAX_NOTIFY_RULES)
+    : rawNr && typeof rawNr === "object"
+      ? [rawNr]
+      : [];
+  const notifyEnabled = rawNrList.length > 0;
+  const notifyRules = notifyEnabled
+    ? rawNrList.map(normalizeNotifyBranchDraft)
+    : [makeDefaultNotifyBranch({ isInitial: true })];
   const summarizeReceiptSchemaText =
     existing && tpl.summarize_receipt_schema && typeof tpl.summarize_receipt_schema === "object" && !Array.isArray(tpl.summarize_receipt_schema)
       ? JSON.stringify(tpl.summarize_receipt_schema, null, 2)
       : "";
 
-  return {
+  const draft = {
     id: existing?.id || "",
     eventId: existing?.id || String(prefill?.id || "").trim(),
     name: existing ? existing.name || "" : (prefill?.name || ""),
@@ -434,11 +581,14 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
       ? ""
       : (existing ? String(tpl.summarize_thinking_level || "") : String(prefill?.summarize_thinking_level || "")),
     summarizeReceiptSchemaText: coordinator.enabled ? "" : summarizeReceiptSchemaText,
-    notifyRule,
+    _notifyEnabled: notifyEnabled,
+    notifyRules,
     inputText: existing ? String(tpl.input_text || existing.summary || "") : String(prefill?.input_text || ""),
     timeoutSec: tpl.timeout_sec !== undefined && tpl.timeout_sec !== null ? String(tpl.timeout_sec) : "",
     runAfterSave: false,
   };
+  attachNotifyRuleCompatibility(draft);
+  return draft;
 }
 
 export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false } = {}) {
@@ -584,6 +734,36 @@ export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false 
   `;
 }
 
+export function areAllStepsPureScript(draft, agentMap) {
+  const steps = Array.isArray(draft?.steps) ? draft.steps : [];
+  if (!steps.length) return false;
+  return steps.every((st) => {
+    const ags = Array.isArray(st?.agents) ? st.agents.filter(Boolean) : [];
+    if (ags.length !== 1) return false;
+    const ag = agentMap instanceof Map ? agentMap.get(ags[0]) : null;
+    return isScriptAgent(ag);
+  });
+}
+
+function renderStepScriptInputsHtml(idx, st, agentMap) {
+  const stepAgents = Array.isArray(st?.agents) ? st.agents : [];
+  if (stepAgents.length !== 1) return "";
+  const targetAgent = agentMap.get(stepAgents[0]) || null;
+  if (!targetAgent) {
+    const preservedKeys = st?.inputs && typeof st.inputs === "object" ? Object.keys(st.inputs) : [];
+    if (!preservedKeys.length) return "";
+    return `<div class="muted" style="font-size:11px;padding:6px 8px;background:var(--bg);border-radius:6px">已保留 ${preservedKeys.length} 个快捷命令参数（${escapeHtml(preservedKeys.join(", "))}；对应节点暂离线或未在列表中，保存时将原样保留）</div>`;
+  }
+  if (!isScriptAgent(targetAgent)) return "";
+  const rendered = renderScriptInputsFields(targetAgent, st?.inputs || {}, {
+    namePrefix: `step_${idx}_input__`,
+    stepIndex: idx,
+    allowFromBinding: true,
+    emptyText: "此快捷命令无需参数，零 Token 直跑。",
+  });
+  return rendered.html;
+}
+
 function renderStepModelThinkingHtml(idx, st, agentMap) {
   const stepAgents = Array.isArray(st?.agents) ? st.agents : [];
   if (stepAgents.length >= 2) {
@@ -602,6 +782,7 @@ function renderStepModelThinkingHtml(idx, st, agentMap) {
   }
   if (stepAgents.length !== 1) return "";
   const targetAgent = agentMap.get(stepAgents[0]) || null;
+  if (isScriptAgent(targetAgent)) return "";
   return renderAgentModelThinkingPair({
     agent: targetAgent,
     modelValue: st?.model || "",
@@ -748,6 +929,8 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
         ${steps
           .map((st, idx) => {
             const selectedSet = new Set(st.agents || []);
+            const singleSelectedAg = selectedSet.size === 1 ? agentMap.get([...selectedSet][0]) || null : null;
+            const isSingleScript = isScriptAgent(singleSelectedAg);
             const hasNextStep = idx < steps.length - 1 || hasSummarize;
             const showGateRule = hasNextStep || Boolean((st.gateRuleText || "").trim());
             const hasStepAdv = Boolean((st.receiptSchemaText || "").trim() || (st.gateRuleText || "").trim());
@@ -787,8 +970,13 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
                   ${renderStepModelThinkingHtml(idx, st, agentMap)}
                 </div>
 
+                <div data-sch-step-inputs-slot="${idx}">
+                  ${renderStepScriptInputsHtml(idx, st, agentMap)}
+                </div>
+
                 <input
                   type="text"
+                  class="${isSingleScript ? "hidden" : ""}"
                   data-sch-step-instr="${idx}"
                   value="${escapeHtml(st.instruction || "")}"
                   placeholder="本步做什么（选填，留空沿用任务目标或上一步结果）"
@@ -983,7 +1171,12 @@ export function renderHubSummarizeSection(draft, agents) {
   const selectableAgents = sortAgentsForDisplay(agents).filter(
     (a) => a.enabled || (draft.summarizeBy && a.id === draft.summarizeBy)
   );
+  const allAgentsMap = new Map((agents || []).map((a) => [a.id, a]));
   const agentMap = new Map(selectableAgents.map((a) => [a.id, a]));
+  const allPureScript = areAllStepsPureScript(draft, allAgentsMap);
+  const noneLabel = allPureScript
+    ? "无需收尾（由下方通知规则自动提醒）"
+    : "无需收尾（静默完成，仅出错提醒）";
   return `
     <div class="summarize-box sch-summarize-box ${coordOn ? "hidden" : ""}" data-sch-summarize-box>
       <div style="font-size:12px;font-weight:600">收尾与通知（可选）</div>
@@ -992,7 +1185,7 @@ export function renderHubSummarizeSection(draft, agents) {
         <label class="field">
           <span>收尾 Agent</span>
           <select name="summarize_by" data-sch-summarize-by>
-            <option value="" ${!draft.summarizeBy ? "selected" : ""}>无需收尾（静默完成，仅出错提醒）</option>
+            <option value="" ${!draft.summarizeBy ? "selected" : ""}>${noneLabel}</option>
             ${selectableAgents
               .map(
                 (a) =>
@@ -1020,78 +1213,143 @@ export function renderHubSummarizeSection(draft, agents) {
 }
 
 export function renderHubNotifyRuleSection(draft) {
-  const nr = draft.notifyRule || {
-    enabled: false,
-    source: "data",
-    field: "need_checkin",
-    op: "eq",
-    valueText: "true",
-    mode: "any",
-    title: "",
-    messageField: "reason",
-  };
-  const isTextSource = nr.source === "text";
-  const showValueInput = !NOTIFY_UNARY_OPS.has(nr.op || "eq");
+  const enabled = Boolean(draft?._notifyEnabled ?? draft?.notifyRule?.enabled);
+  const branches =
+    Array.isArray(draft?.notifyRules) && draft.notifyRules.length > 0
+      ? draft.notifyRules
+      : [normalizeNotifyBranchDraft(draft?.notifyRule || makeDefaultNotifyBranch({ isInitial: true }))];
+  const atLimit = branches.length >= MAX_NOTIFY_RULES;
 
   return `
     <div class="summarize-box" data-sch-notify-box>
       <label class="row" style="gap:8px;cursor:pointer;font-size:12px;font-weight:600">
-        <input type="checkbox" data-sch-notify-enabled ${nr.enabled ? "checked" : ""} />
+        <input type="checkbox" data-sch-notify-enabled ${enabled ? "checked" : ""} />
         <span>按终态回执条件推送提醒（notify_rule）</span>
       </label>
-      <div class="muted" style="font-size:11px;margin-top:2px">满足条件时，即使当前通知模式为 action 也会发送 Bark/飞书提醒；早退静默或设为 off 时不触发。</div>
+      <div class="muted" style="font-size:11px;margin-top:2px">按顺序匹配最多 ${MAX_NOTIFY_RULES} 条分支（首条命中即发送 Bark/飞书提醒）；早退静默或设为 off 时不触发。</div>
       ${
-        nr.enabled
+        enabled
           ? `<div class="stack-sm" style="margin-top:10px" data-sch-notify-body>
-              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">
-                <label class="field">
-                  <span>检查来源</span>
-                  <select data-sch-notify-field="source">
-                    <option value="data" ${!isTextSource ? "selected" : ""}>结构化回执 (receipt.data)</option>
-                    <option value="text" ${isTextSource ? "selected" : ""}>回执正文 (receipt.text)</option>
-                  </select>
-                </label>
-                ${
-                  !isTextSource
-                    ? `<label class="field">
-                        <span>字段路径（选填，留空检查根值）</span>
-                        <input type="text" class="mono" data-sch-notify-field="field" value="${escapeHtml(nr.field || "")}" placeholder="need_checkin" />
-                      </label>`
-                    : ""
-                }
-                <label class="field">
-                  <span>判断条件</span>
-                  <select data-sch-notify-field="op">
-                    ${NOTIFY_OP_OPTIONS.map(
-                      (o) => `<option value="${o.id}" ${nr.op === o.id ? "selected" : ""}>${escapeHtml(o.label)}</option>`
-                    ).join("")}
-                  </select>
-                </label>
-                ${
-                  showValueInput
-                    ? `<label class="field">
-                        <span>对比值</span>
-                        <input type="text" class="mono" data-sch-notify-field="valueText" value="${escapeHtml(nr.valueText ?? "")}" placeholder="true / 1 / 异常" />
-                      </label>`
-                    : ""
-                }
-              </div>
-              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px">
-                <label class="field">
-                  <span>多目标匹配模式</span>
-                  <select data-sch-notify-field="mode">
-                    <option value="any" ${nr.mode !== "all" ? "selected" : ""}>任一完成即提醒 (any)</option>
-                    <option value="all" ${nr.mode === "all" ? "selected" : ""}>全部完成均命中才提醒 (all)</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>推送标题（选填）</span>
-                  <input type="text" data-sch-notify-field="title" value="${escapeHtml(nr.title || "")}" placeholder="例如：⚠️ 打卡提醒" />
-                </label>
-                <label class="field">
-                  <span>摘要取自 data 字段（选填）</span>
-                  <input type="text" class="mono" data-sch-notify-field="messageField" value="${escapeHtml(nr.messageField || "")}" placeholder="reason" />
-                </label>
+              ${branches
+                .map((nr, i) => {
+                  const isTextSource = nr.source === "text";
+                  const opVal = String(nr.op || "eq");
+                  const isAlways = opVal === "always";
+                  const showFieldInput = !isTextSource && !isAlways;
+                  const showValueInput = !NOTIFY_UNARY_OPS.has(opVal);
+                  const bk = nr.bark && typeof nr.bark === "object" ? nr.bark : {};
+                  const barkLevel = String(bk.level || "");
+                  const barkSound = String(bk.sound || "");
+                  const barkCall = Boolean(bk.call);
+                  const barkGroup = String(bk.group || "");
+                  const barkVolume = bk.volume !== undefined && bk.volume !== null ? String(bk.volume) : "";
+                  const hasBarkAdv = Boolean(barkSound || barkGroup || barkVolume !== "");
+                  return `
+                    <div class="card stack-sm" style="padding:10px 12px;background:var(--bg)" data-sch-notify-branch="${i}">
+                      <div class="row-between" style="gap:8px;flex-wrap:wrap">
+                        <span class="pill" style="font-size:11px">通知分支 #${i + 1}</span>
+                        <div class="row" style="gap:4px">
+                          ${
+                            branches.length > 1
+                              ? `<button type="button" class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px" data-sch-notify-move-up="${i}" ${i === 0 ? "disabled" : ""}>上移</button>
+                                 <button type="button" class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px" data-sch-notify-move-down="${i}" ${i === branches.length - 1 ? "disabled" : ""}>下移</button>
+                                 <button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" style="padding:1px 6px;font-size:11px" data-sch-notify-remove="${i}">删除</button>`
+                              : ""
+                          }
+                        </div>
+                      </div>
+                      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
+                        <label class="field">
+                          <span>检查来源</span>
+                          <select data-sch-notify-field="source" data-sch-notify-index="${i}">
+                            <option value="data" ${!isTextSource ? "selected" : ""}>结构化回执 (receipt.data)</option>
+                            <option value="text" ${isTextSource ? "selected" : ""}>回执正文 (receipt.text)</option>
+                          </select>
+                        </label>
+                        ${
+                          showFieldInput
+                            ? `<label class="field">
+                                <span>字段路径（选填，留空检查根值）</span>
+                                <input type="text" class="mono" data-sch-notify-field="field" data-sch-notify-index="${i}" value="${escapeHtml(nr.field || "")}" placeholder="need_checkin" />
+                              </label>`
+                            : ""
+                        }
+                        <label class="field">
+                          <span>判断条件</span>
+                          <select data-sch-notify-field="op" data-sch-notify-index="${i}">
+                            ${NOTIFY_OP_OPTIONS.map(
+                              (o) => `<option value="${o.id}" ${opVal === o.id ? "selected" : ""}>${escapeHtml(o.label)}</option>`
+                            ).join("")}
+                          </select>
+                        </label>
+                        ${
+                          showValueInput
+                            ? `<label class="field">
+                                <span>对比值</span>
+                                <input type="text" class="mono" data-sch-notify-field="valueText" data-sch-notify-index="${i}" value="${escapeHtml(nr.valueText ?? "")}" placeholder="true / 1 / 异常" />
+                              </label>`
+                            : ""
+                        }
+                      </div>
+                      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px">
+                        <label class="field">
+                          <span>多目标匹配模式</span>
+                          <select data-sch-notify-field="mode" data-sch-notify-index="${i}">
+                            <option value="any" ${nr.mode !== "all" ? "selected" : ""}>任一完成即提醒 (any)</option>
+                            <option value="all" ${nr.mode === "all" ? "selected" : ""}>全部完成均命中才提醒 (all)</option>
+                          </select>
+                        </label>
+                        <label class="field">
+                          <span>动态标题字段 title_field（选填）</span>
+                          <input type="text" class="mono" data-sch-notify-field="titleField" data-sch-notify-index="${i}" value="${escapeHtml(nr.titleField || "")}" placeholder="notify_title" />
+                        </label>
+                        <label class="field">
+                          <span>静态标题兜底（选填）</span>
+                          <input type="text" data-sch-notify-field="title" data-sch-notify-index="${i}" value="${escapeHtml(nr.title || "")}" placeholder="例如：⚠️ 打卡提醒" />
+                        </label>
+                        <label class="field">
+                          <span>摘要取自 data 字段（选填）</span>
+                          <input type="text" class="mono" data-sch-notify-field="messageField" data-sch-notify-index="${i}" value="${escapeHtml(nr.messageField || "")}" placeholder="reason" />
+                        </label>
+                      </div>
+                      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;align-items:end">
+                        <label class="field">
+                          <span>Bark 提醒级别</span>
+                          <select data-sch-notify-bark="level" data-sch-notify-index="${i}">
+                            ${BARK_LEVEL_OPTIONS.map(
+                              (opt) => `<option value="${opt.id}" ${barkLevel === opt.id ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
+                            ).join("")}
+                          </select>
+                        </label>
+                        <label class="row" style="gap:6px;font-size:12px;cursor:pointer;padding-bottom:6px">
+                          <input type="checkbox" data-sch-notify-bark="call" data-sch-notify-index="${i}" ${barkCall ? "checked" : ""} />
+                          <span>持续响铃（电话级 call）</span>
+                        </label>
+                      </div>
+                      <details class="adv-details" ${hasBarkAdv ? "open" : ""}>
+                        <summary style="font-size:11px">Bark 分组 / 铃声 / 音量（可选）</summary>
+                        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:8px">
+                          <label class="field">
+                            <span>通知分组 (group)</span>
+                            <input type="text" data-sch-notify-bark="group" data-sch-notify-index="${i}" value="${escapeHtml(barkGroup)}" placeholder="例如：打卡" maxlength="48" />
+                          </label>
+                          <label class="field">
+                            <span>铃声 (sound)</span>
+                            <input type="text" class="mono" data-sch-notify-bark="sound" data-sch-notify-index="${i}" value="${escapeHtml(barkSound)}" placeholder="例如：alarm" maxlength="48" />
+                          </label>
+                          <label class="field">
+                            <span>音量 (0-10)</span>
+                            <input type="number" min="0" max="10" step="1" data-sch-notify-bark="volume" data-sch-notify-index="${i}" value="${escapeHtml(barkVolume)}" placeholder="默认" />
+                          </label>
+                        </div>
+                      </details>
+                    </div>
+                  `;
+                })
+                .join("")}
+              <div class="row-between" style="flex-wrap:wrap;gap:8px">
+                <button type="button" class="btn btn-secondary btn-sm" data-sch-notify-add ${atLimit ? "disabled" : ""}>+ 添加通知分支</button>
+                <span class="muted" style="font-size:11px">当前 ${branches.length}/${MAX_NOTIFY_RULES} 条分支</span>
               </div>
             </div>`
           : ""
@@ -1229,6 +1487,52 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
   const effectiveAgents = Array.isArray(agents) && agents.length ? agents : (store.state?.agents || []);
   const agentMap = new Map(effectiveAgents.map((a) => [a.id, a]));
 
+  const syncStepInputsFromDom = (idx) => {
+    const st = draft.steps[idx];
+    if (!st) return;
+    const els = root.querySelectorAll(`[data-sch-step-input="${idx}"]`);
+    if (!els || !els.length) return;
+    const singleAg = (st.agents || []).length === 1 ? agentMap.get(st.agents[0]) || null : null;
+    const schema = singleAg?.args_schema && typeof singleAg.args_schema === "object" ? singleAg.args_schema : {};
+    const nextInputs = st.inputs && typeof st.inputs === "object" && !Array.isArray(st.inputs) ? { ...st.inputs } : {};
+    els.forEach((el) => {
+      const pName = el.getAttribute("data-sch-input-name");
+      if (!pName) return;
+      const mode = el.getAttribute("data-sch-input-mode");
+      const pType = el.getAttribute("data-sch-input-type");
+      if (mode === "from") {
+        nextInputs[pName] = { $from: String(el.value ?? "").trim() };
+      } else if (pType === "boolean") {
+        if (el.checked) nextInputs[pName] = true;
+        else if (schema[pName]?.default === true) nextInputs[pName] = false;
+        else delete nextInputs[pName];
+      } else if (pType === "integer" || pType === "number") {
+        const raw = String(el.value ?? "").trim();
+        if (raw === "") delete nextInputs[pName];
+        else {
+          const n = Number(raw);
+          nextInputs[pName] = Number.isFinite(n) ? n : raw;
+        }
+      } else {
+        const raw = String(el.value ?? "");
+        const isExplicitEmpty = Array.isArray(st._explicitEmptyInputKeys) && st._explicitEmptyInputKeys.includes(pName);
+        if (raw === "") {
+          if (el.tagName !== "SELECT" && isExplicitEmpty) {
+            nextInputs[pName] = "";
+          } else {
+            delete nextInputs[pName];
+          }
+        } else {
+          nextInputs[pName] = raw;
+          if (isExplicitEmpty) {
+            st._explicitEmptyInputKeys = st._explicitEmptyInputKeys.filter((k) => k !== pName);
+          }
+        }
+      }
+    });
+    st.inputs = Object.keys(nextInputs).length ? nextInputs : null;
+  };
+
   const syncStepsFromDom = () => {
     root.querySelectorAll("[data-sch-step-name]").forEach((el) => {
       const idx = Number(el.getAttribute("data-sch-step-name"));
@@ -1256,6 +1560,64 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       if (mEl) st.model = String(mEl.value || "").trim();
       const tEl = root.querySelector(`#sch-step-${idx}-thinking`);
       if (tEl && !tEl.disabled) st.thinking_level = String(tEl.value || "").trim();
+      syncStepInputsFromDom(idx);
+    });
+  };
+
+  const syncGoalAndSummarizeForScript = () => {
+    const allScript = areAllStepsPureScript(draft, agentMap);
+    const goalEl = root.querySelector("[data-sch-goal-input]");
+    if (goalEl) goalEl.required = !allScript;
+    const sumSel = root.querySelector("[data-sch-summarize-by]");
+    const emptyOpt = sumSel?.querySelector?.('option[value=""]');
+    if (emptyOpt) {
+      emptyOpt.textContent = allScript
+        ? "无需收尾（由下方通知规则自动提醒）"
+        : "无需收尾（静默完成，仅出错提醒）";
+    }
+  };
+
+  const bindOneStepInputsEvents = (idx) => {
+    const st = draft.steps[idx];
+    if (!st) return;
+    root.querySelectorAll(`[data-sch-step-input="${idx}"]`).forEach((el) => {
+      const evName = el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input";
+      el.addEventListener(evName, () => {
+        syncStepInputsFromDom(idx);
+      });
+    });
+    root.querySelectorAll(`[data-sch-step-input-toggle-from^="${idx}:"]`).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        syncStepInputsFromDom(idx);
+        const token = String(btn.getAttribute("data-sch-step-input-toggle-from") || "");
+        const colonIdx = token.indexOf(":");
+        if (colonIdx < 0) return;
+        const pName = token.slice(colonIdx + 1);
+        const curStep = draft.steps[idx];
+        if (!curStep) return;
+        const singleAg = (curStep.agents || []).length === 1 ? agentMap.get(curStep.agents[0]) || null : null;
+        const spec = singleAg?.args_schema?.[pName];
+        const curInputs = curStep.inputs && typeof curStep.inputs === "object" && !Array.isArray(curStep.inputs)
+          ? { ...curStep.inputs }
+          : {};
+        const curVal = curInputs[pName];
+        const isCurrentlyFrom = Boolean(curVal && typeof curVal === "object" && !Array.isArray(curVal) && "$from" in curVal);
+        if (isCurrentlyFrom) {
+          if (spec?.default !== undefined) curInputs[pName] = spec.default;
+          else delete curInputs[pName];
+        } else {
+          curInputs[pName] = { $from: "" };
+        }
+        if (Array.isArray(curStep._explicitEmptyInputKeys)) {
+          curStep._explicitEmptyInputKeys = curStep._explicitEmptyInputKeys.filter((k) => k !== pName);
+        }
+        curStep.inputs = Object.keys(curInputs).length ? curInputs : null;
+        const inputsSlot = root.querySelector(`[data-sch-step-inputs-slot="${idx}"]`);
+        if (inputsSlot) {
+          inputsSlot.innerHTML = renderStepScriptInputsHtml(idx, curStep, agentMap);
+          bindOneStepInputsEvents(idx);
+        }
+      });
     });
   };
 
@@ -1385,6 +1747,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     bindStepsEvents();
     rerenderCoordinatorSection();
     syncCoordinatorUiVisibility();
+    syncGoalAndSummarizeForScript();
   };
 
   const bindStepsEvents = () => {
@@ -1463,17 +1826,36 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     root.querySelectorAll("[data-sch-step-agent]").forEach((chk) => {
       chk.addEventListener("change", () => {
         const idx = Number(chk.getAttribute("data-sch-step-agent"));
-        if (!draft.steps[idx]) return;
-        const prevAgents = [...(draft.steps[idx].agents || [])];
+        const st = draft.steps[idx];
+        if (!st) return;
+        const prevAgents = [...(st.agents || [])];
+        if (prevAgents.length === 1 && !st._inputsOwnerAgent) {
+          st._inputsOwnerAgent = prevAgents[0];
+        }
+        if (prevAgents.length === 1) {
+          syncStepInputsFromDom(idx);
+        }
         const checked = [];
         root.querySelectorAll(`[data-sch-step-agent="${idx}"]:checked`).forEach((el) => checked.push(el.value));
         const nextAgents = [...new Set(checked)];
-        draft.steps[idx].agents = nextAgents;
+        st.agents = nextAgents;
         // 切换目标 Agent 或切为多人并行时重置步级模型/思考等级，避免把单节点模型带入并行或异构节点。
         if (nextAgents.length !== 1 || (prevAgents.length === 1 && prevAgents[0] !== nextAgents[0])) {
-          draft.steps[idx].model = "";
-          draft.steps[idx].thinking_level = "";
+          st.model = "";
+          st.thinking_level = "";
         }
+        // 误触多选再取消回到原 Agent 时保留原 inputs；仅在最终切换为不同的单个 Agent 时才清理旧 inputs（最终多目标在保存时丢弃）。
+        if (nextAgents.length === 1) {
+          if (st._inputsOwnerAgent && st._inputsOwnerAgent !== nextAgents[0]) {
+            st.inputs = null;
+            st._explicitEmptyInputKeys = [];
+          }
+          st._inputsOwnerAgent = nextAgents[0];
+        }
+        const singleSelectedAg = nextAgents.length === 1 ? agentMap.get(nextAgents[0]) || null : null;
+        const isSingleScript = isScriptAgent(singleSelectedAg);
+        const instrEl = root.querySelector(`[data-sch-step-instr="${idx}"]`);
+        if (instrEl) instrEl.classList?.toggle?.("hidden", isSingleScript);
         const badgeEl = root.querySelector(`[data-sch-step-badge="${idx}"]`);
         if (badgeEl) badgeEl.classList?.toggle?.("pill-primary", nextAgents.length > 1);
         const hintEl = root.querySelector(`[data-sch-step-parallel-hint="${idx}"]`);
@@ -1486,13 +1868,22 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
           modelSlot.innerHTML = renderStepModelThinkingHtml(idx, draft.steps[idx], agentMap);
           bindOneStepModelEvents(idx);
         }
+        const inputsSlot = root.querySelector(`[data-sch-step-inputs-slot="${idx}"]`);
+        if (inputsSlot) {
+          inputsSlot.innerHTML = renderStepScriptInputsHtml(idx, draft.steps[idx], agentMap);
+          bindOneStepInputsEvents(idx);
+        }
         syncCoordinatorEligibilityInDraft({ notify: true });
         rerenderCoordinatorSection();
         syncCoordinatorUiVisibility();
+        syncGoalAndSummarizeForScript();
       });
     });
 
-    draft.steps.forEach((_, idx) => bindOneStepModelEvents(idx));
+    draft.steps.forEach((_, idx) => {
+      bindOneStepModelEvents(idx);
+      bindOneStepInputsEvents(idx);
+    });
   };
 
   const syncRunAfterToggle = () => {
@@ -1582,55 +1973,109 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     bindNotifyRuleEvents();
   };
 
+  const parseNotifyIndexAttr = (el) => {
+    const rawIdx = el?.getAttribute?.("data-sch-notify-index");
+    return rawIdx !== null && rawIdx !== undefined && /^\d+$/.test(String(rawIdx)) ? Number(rawIdx) : 0;
+  };
+
+  const ensureNotifyBranches = () => {
+    if (!Array.isArray(draft.notifyRules) || !draft.notifyRules.length) {
+      draft.notifyRules = [makeDefaultNotifyBranch({ isInitial: true })];
+    }
+    syncNotifyBranch0Enabled(draft);
+    return draft.notifyRules;
+  };
+
   const bindNotifyRuleEvents = () => {
     root.querySelector("[data-sch-notify-enabled]")?.addEventListener("change", (e) => {
-      if (!draft.notifyRule) {
-        draft.notifyRule = {
-          enabled: false,
-          source: "data",
-          field: "need_checkin",
-          op: "eq",
-          valueText: "true",
-          mode: "any",
-          title: "",
-          messageField: "reason",
-        };
-      }
-      draft.notifyRule.enabled = Boolean(e.target.checked);
+      ensureNotifyBranches();
+      draft._notifyEnabled = Boolean(e.target.checked);
       rerenderNotifyRuleSection();
+    });
+    root.querySelector("[data-sch-notify-add]")?.addEventListener("click", () => {
+      const branches = ensureNotifyBranches();
+      if (branches.length >= MAX_NOTIFY_RULES) return;
+      branches.push(makeDefaultNotifyBranch({ isInitial: false }));
+      syncNotifyBranch0Enabled(draft);
+      rerenderNotifyRuleSection();
+    });
+    root.querySelectorAll("[data-sch-notify-remove]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const branches = ensureNotifyBranches();
+        if (branches.length <= 1) return;
+        const idx = Number(btn.getAttribute("data-sch-notify-remove"));
+        if (Number.isInteger(idx) && idx >= 0 && idx < branches.length) {
+          branches.splice(idx, 1);
+          syncNotifyBranch0Enabled(draft);
+          rerenderNotifyRuleSection();
+        }
+      });
+    });
+    root.querySelectorAll("[data-sch-notify-move-up]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const branches = ensureNotifyBranches();
+        const idx = Number(btn.getAttribute("data-sch-notify-move-up"));
+        if (Number.isInteger(idx) && idx > 0 && idx < branches.length) {
+          const tmp = branches[idx - 1];
+          branches[idx - 1] = branches[idx];
+          branches[idx] = tmp;
+          syncNotifyBranch0Enabled(draft);
+          rerenderNotifyRuleSection();
+        }
+      });
+    });
+    root.querySelectorAll("[data-sch-notify-move-down]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const branches = ensureNotifyBranches();
+        const idx = Number(btn.getAttribute("data-sch-notify-move-down"));
+        if (Number.isInteger(idx) && idx >= 0 && idx + 1 < branches.length) {
+          const tmp = branches[idx + 1];
+          branches[idx + 1] = branches[idx];
+          branches[idx] = tmp;
+          syncNotifyBranch0Enabled(draft);
+          rerenderNotifyRuleSection();
+        }
+      });
     });
     root.querySelectorAll("[data-sch-notify-field]").forEach((el) => {
       const field = el.getAttribute("data-sch-notify-field");
       const evName = el.tagName === "SELECT" ? "change" : "input";
       el.addEventListener(evName, (e) => {
-        if (!draft.notifyRule) {
-          draft.notifyRule = {
-            enabled: true,
-            source: "data",
-            field: "",
-            op: "eq",
-            initialOp: "eq",
-            hasInitialValue: false,
-            valueRaw: undefined,
-            valueTouched: false,
-            valueText: "",
-            mode: "any",
-            title: "",
-            messageField: "",
-          };
-        }
-        draft.notifyRule[field] = e.target.value;
+        const branches = ensureNotifyBranches();
+        const bIdx = parseNotifyIndexAttr(el);
+        const branch = branches[bIdx] || branches[0];
+        if (!branch) return;
+        branch[field] = e.target.value;
         if (field === "valueText") {
-          draft.notifyRule.valueTouched = true;
+          branch.valueTouched = true;
         }
         if (field === "source" && e.target.value === "text") {
-          draft.notifyRule.field = "";
+          branch.field = "";
         }
-        if (field === "op" && e.target.value !== draft.notifyRule.initialOp) {
-          draft.notifyRule.valueTouched = true;
+        if (field === "op") {
+          if (e.target.value === "always") branch.field = "";
+          if (e.target.value !== branch.initialOp) branch.valueTouched = true;
         }
         if (field === "source" || field === "op") {
           rerenderNotifyRuleSection();
+        }
+      });
+    });
+    root.querySelectorAll("[data-sch-notify-bark]").forEach((el) => {
+      const barkKey = el.getAttribute("data-sch-notify-bark");
+      const evName = el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input";
+      el.addEventListener(evName, (e) => {
+        const branches = ensureNotifyBranches();
+        const bIdx = parseNotifyIndexAttr(el);
+        const branch = branches[bIdx] || branches[0];
+        if (!branch) return;
+        if (!branch.bark || typeof branch.bark !== "object") {
+          branch.bark = { level: "", sound: "", call: false, group: "", volume: "" };
+        }
+        if (barkKey === "call") {
+          branch.bark.call = Boolean(e.target.checked);
+        } else {
+          branch.bark[barkKey] = e.target.value;
         }
       });
     });
@@ -1640,6 +2085,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
   bindStepsEvents();
   bindCoordinatorEvents();
   syncCoordinatorUiVisibility();
+  syncGoalAndSummarizeForScript();
   bindCheckEvents();
   bindNotifyRuleEvents();
   bindSummarizeModelEvents();
@@ -1685,9 +2131,18 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
 }
 
 export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
-  const inputText = String(draft.inputText || "").trim();
-  if (!inputText) throw new Error("请填写具体要执行的任务目标");
+  const agentsMap = new Map((store.state?.agents || []).map((a) => [a.id, a]));
+  const rawStepsForGoal = Array.isArray(draft.steps) ? draft.steps : [];
+  const allStepsPureScript = areAllStepsPureScript({ steps: rawStepsForGoal }, agentsMap);
+  const rawInputText = String(draft.inputText || "").trim();
+  if (!rawInputText && !allStepsPureScript) {
+    throw new Error("请填写具体要执行的任务目标");
+  }
   const isEvent = draft.triggerMode === "event";
+  const inputText =
+    rawInputText ||
+    String(draft.name || "").trim() ||
+    (isEvent ? "事件触发快捷命令" : "定时快捷命令");
   let cronCfg = null;
   let eventTriggerCfg = null;
   let customEventId = "";
@@ -1737,7 +2192,6 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
   if (!rawSteps.length) throw new Error("请至少保留 1 个执行步骤");
   if (rawSteps.length > MAX_HUB_SCHEDULE_STEPS) throw new Error(`最多支持 ${MAX_HUB_SCHEDULE_STEPS} 个执行步骤`);
 
-  const agentsMap = new Map((store.state?.agents || []).map((a) => [a.id, a]));
   const resolveAllowedStepThinking = (agentId, stepModel, rawThinking) => {
     const lv = String(rawThinking || "").trim();
     if (!lv) return "";
@@ -1765,6 +2219,42 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     const stepWorkspace = String(st?.workspace || "").trim();
     const stepReceiptSchema = parseOptionalJsonObject(st?.receiptSchemaText, `第 ${idx + 1} 步 receipt_schema`);
     const stepGateRule = parseOptionalJsonObject(st?.gateRuleText, `第 ${idx + 1} 步 gate_rule`);
+    let stepInputs = null;
+    if (isSingle && st?.inputs && typeof st.inputs === "object" && !Array.isArray(st.inputs)) {
+      const cleanedInputs = {};
+      const singleAg = agentsMap.get(stepAgents[0]) || null;
+      const schema = singleAg?.args_schema && typeof singleAg.args_schema === "object" ? singleAg.args_schema : {};
+      for (const [pName, pVal] of Object.entries(st.inputs)) {
+        if (pName === "__proto__" || pName === "prototype" || pName === "constructor" || pVal === undefined) continue;
+        if (pVal && typeof pVal === "object" && !Array.isArray(pVal) && Object.prototype.hasOwnProperty.call(pVal, "$from")) {
+          const refStr = String(pVal.$from ?? "").trim();
+          if (!refStr) throw new Error(`第 ${idx + 1} 步参数「${pName}」$from 引用路径不能为空`);
+          cleanedInputs[pName] = { $from: refStr };
+          continue;
+        }
+        const spec = schema[pName];
+        if (spec && (spec.type === "integer" || spec.type === "number") && typeof pVal === "string") {
+          const trimmed = pVal.trim();
+          if (trimmed === "") continue;
+          const n = Number(trimmed);
+          if (!Number.isFinite(n) || (spec.type === "integer" && !Number.isInteger(n))) {
+            throw new Error(`第 ${idx + 1} 步参数「${pName}」必须是${spec.type === "integer" ? "整数" : "数字"}`);
+          }
+          cleanedInputs[pName] = n;
+          continue;
+        }
+        if (typeof pVal === "string" && pVal === "") {
+          if (Array.isArray(st._explicitEmptyInputKeys) && st._explicitEmptyInputKeys.includes(pName)) {
+            cleanedInputs[pName] = "";
+          }
+          continue;
+        }
+        if (typeof pVal === "string" || typeof pVal === "number" || typeof pVal === "boolean") {
+          cleanedInputs[pName] = pVal;
+        }
+      }
+      if (Object.keys(cleanedInputs).length > 0) stepInputs = cleanedInputs;
+    }
     return {
       ...(stepName ? { name: stepName } : {}),
       agents: stepAgents,
@@ -1772,6 +2262,7 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
       ...(stepModel ? { model: stepModel } : {}),
       ...(stepThinking ? { thinking_level: stepThinking } : {}),
       ...(stepWorkspace ? { workspace: stepWorkspace } : {}),
+      ...(stepInputs ? { inputs: stepInputs } : {}),
       ...(stepReceiptSchema ? { receipt_schema: stepReceiptSchema } : {}),
       ...(stepGateRule ? { gate_rule: stepGateRule } : {}),
       ...(st?.gate === true && hasNextStep ? { gate: true } : {}),
@@ -1816,29 +2307,55 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     title: `${isEvent ? "[事件]" : "[定时]"} ${name}`,
     input_text: inputText,
   };
-  if (draft.notifyRule?.enabled) {
-    const nr = draft.notifyRule;
-    const source = nr.source === "text" ? "text" : "data";
-    const field = source === "data" ? String(nr.field || "").trim() : "";
-    const op = String(nr.op || "eq").trim().toLowerCase();
-    const msgField = String(nr.messageField || "").trim();
-    const title = String(nr.title || "").trim();
-    const builtRule = {
-      source,
-      ...(field ? { field } : {}),
-      op,
-      mode: nr.mode === "all" ? "all" : "any",
-      ...(title ? { title } : {}),
-      ...(msgField ? { message_field: msgField } : {}),
-      ...(nr.bark && typeof nr.bark === "object" && Object.keys(nr.bark).length > 0 ? { bark: nr.bark } : {}),
-    };
-    if (!NOTIFY_UNARY_OPS.has(op)) {
-      builtRule.value =
-        !nr.valueTouched && nr.hasInitialValue && op === nr.initialOp
-          ? nr.valueRaw
-          : parseNotifyRuleValue(nr.valueText, op);
-    }
-    taskTemplate.notify_rule = builtRule;
+  const notifyEnabled = Boolean(draft._notifyEnabled ?? draft.notifyRule?.enabled);
+  if (notifyEnabled) {
+    const rawBranches =
+      Array.isArray(draft.notifyRules) && draft.notifyRules.length > 0
+        ? draft.notifyRules.slice(0, MAX_NOTIFY_RULES)
+        : [draft.notifyRule];
+    const builtRules = rawBranches.map((nr) => {
+      const op = String(nr.op || "eq").trim().toLowerCase();
+      const source = nr.source === "text" ? "text" : "data";
+      const field = source === "data" && op !== "always" ? String(nr.field || "").trim() : "";
+      const titleField = String(nr.titleField || nr.title_field || "").trim();
+      const msgField = String(nr.messageField || nr.message_field || "").trim();
+      const title = String(nr.title || "").trim();
+      const rawBark = nr.bark && typeof nr.bark === "object" && !Array.isArray(nr.bark) ? nr.bark : {};
+      const barkOut = {};
+      const bLevel = String(rawBark.level || "").trim();
+      if (bLevel) barkOut.level = bLevel;
+      const bSound = String(rawBark.sound || "").trim();
+      if (bSound) barkOut.sound = bSound;
+      if (rawBark.call === true || rawBark.call === "1" || rawBark.call === 1) barkOut.call = true;
+      const bGroup = String(rawBark.group || "").trim();
+      if (bGroup) barkOut.group = bGroup;
+      const bVolRaw = rawBark.volume;
+      if (bVolRaw !== undefined && bVolRaw !== null && String(bVolRaw).trim() !== "") {
+        const vol = Number(bVolRaw);
+        if (!Number.isFinite(vol) || !Number.isInteger(vol) || vol < 0 || vol > 10) {
+          throw new Error("notify_rule.bark.volume 必须是 0 到 10 之间的整数");
+        }
+        barkOut.volume = vol;
+      }
+      const builtRule = {
+        source,
+        ...(field ? { field } : {}),
+        op,
+        mode: nr.mode === "all" ? "all" : "any",
+        ...(titleField ? { title_field: titleField } : {}),
+        ...(title ? { title } : {}),
+        ...(msgField ? { message_field: msgField } : {}),
+        ...(Object.keys(barkOut).length > 0 ? { bark: barkOut } : {}),
+      };
+      if (!NOTIFY_UNARY_OPS.has(op)) {
+        builtRule.value =
+          !nr.valueTouched && nr.hasInitialValue && op === nr.initialOp
+            ? nr.valueRaw
+            : parseNotifyRuleValue(nr.valueText, op);
+      }
+      return builtRule;
+    });
+    taskTemplate.notify_rule = builtRules.length === 1 ? builtRules[0] : builtRules;
   } else {
     delete taskTemplate.notify_rule;
   }

@@ -18,6 +18,7 @@ import {
   parseCoordinatorGuardrails,
   renderAgentModelThinkingPair,
   renderModelPicker,
+  renderScriptInputsFields,
   renderThinkingSelect,
   resolveThinkingControlState,
   thinkingChoiceId,
@@ -195,62 +196,7 @@ function renderQuickThinkingField(singleAgent, activeModel) {
 }
 
 function renderQuickScriptInputsBox(singleAgent) {
-  if (!isScriptAgent(singleAgent)) return { isScript: false, html: "" };
-  const schema = singleAgent.args_schema && typeof singleAgent.args_schema === "object" ? singleAgent.args_schema : {};
-  const entries = Object.entries(schema);
-  if (!entries.length) {
-    return {
-      isScript: true,
-      html: `<div class="card" style="padding:10px 12px;background:var(--bg);font-size:12px">此快捷命令无需参数，零 Token 直跑；点击「立即运行」即可执行。</div>`,
-    };
-  }
-  return {
-    isScript: true,
-    html: `<div class="card stack-sm" style="padding:12px;background:var(--bg)">
-      <div style="font-size:12px;font-weight:600">快捷命令参数（按白名单校验 · 零 shell 传参）</div>
-      ${entries
-        .map(([name, spec]) => {
-          const fieldName = `script_input__${name}`;
-          const label = spec?.description ? `${name} — ${spec.description}` : name;
-          const reqMark = spec?.required ? " *" : "";
-          const reqAttr = spec?.required ? "required" : "";
-          if (spec?.type === "boolean") {
-            const checked = spec?.default === true ? "checked" : "";
-            return `<label class="row" style="gap:8px;font-size:13px">
-              <input type="checkbox" name="${escapeHtml(fieldName)}" value="1" ${checked} />
-              <span>${escapeHtml(label)}</span>
-            </label>`;
-          }
-          if (Array.isArray(spec?.enum) && spec.enum.length > 0) {
-            return `<label class="field">
-              <span>${escapeHtml(label)}${reqMark}</span>
-              <select name="${escapeHtml(fieldName)}" ${reqAttr}>
-                ${!spec?.required ? `<option value="">（不指定）</option>` : ""}
-                ${spec.enum
-                  .map(
-                    (opt) =>
-                      `<option value="${escapeHtml(String(opt))}" ${spec?.default === opt ? "selected" : ""}>${escapeHtml(String(opt))}</option>`
-                  )
-                  .join("")}
-              </select>
-            </label>`;
-          }
-          const isNum = spec?.type === "integer" || spec?.type === "number";
-          const defVal = spec?.default !== undefined ? String(spec.default) : "";
-          return `<label class="field">
-            <span>${escapeHtml(label)}${reqMark}</span>
-            <input
-              type="${isNum ? "number" : "text"}"
-              name="${escapeHtml(fieldName)}"
-              value="${escapeHtml(defVal)}"
-              ${isNum && spec?.type === "integer" ? 'step="1"' : ""}
-              ${reqAttr}
-            />
-          </label>`;
-        })
-        .join("")}
-    </div>`,
-  };
+  return renderScriptInputsFields(singleAgent);
 }
 
 function renderQuickModelThinkingRow(agents, selectedTargets) {

@@ -9,6 +9,7 @@ import {
   showToast,
 } from "../utils.js";
 import {
+  areAllStepsPureScript,
   bindHubFormEvents,
   buildEdgeQuickSnippets,
   buildHubSchedulePayload,
@@ -80,6 +81,7 @@ export function renderScheduleModal(root, refreshFn) {
     }
     const draft = modalDraft;
     const hasPrefill = Boolean(store.scheduleModalPrefill);
+    const goalRequired = !areAllStepsPureScript(draft, new Map(agents.map((a) => [a.id, a])));
 
     root.innerHTML = `
       <div class="modal-backdrop" data-modal-backdrop>
@@ -104,7 +106,7 @@ export function renderScheduleModal(root, refreshFn) {
               <div class="stack-sm">
                 <label class="field">
                   <span>任务目标 *</span>
-                  <textarea name="input_text" data-sch-goal-input rows="3" placeholder="直接写任务内容，例如：每天检查仓库未合并 PR 与单测状态并汇总..." required>${escapeHtml(draft.inputText)}</textarea>
+                  <textarea name="input_text" data-sch-goal-input rows="3" placeholder="直接写任务内容，例如：每天检查仓库未合并 PR 与单测状态并汇总..." ${goalRequired ? "required" : ""}>${escapeHtml(draft.inputText)}</textarea>
                 </label>
                 <label class="field">
                   <span>任务名称（选填，留空自动截取目标前 22 字）</span>

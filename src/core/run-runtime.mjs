@@ -8,6 +8,7 @@
 
 import { assertAgentAcceptsDispatch, resolveEffectiveDispatchConfig } from "./capabilities.mjs";
 import { makeHttpError } from "./errors.mjs";
+import { serializeSchedule } from "../store/db.mjs";
 
 export const TERMINAL_STATES = new Set(["completed", "failed", "canceled", "rejected"]);
 export const BLOCKED_STATES = new Set(["input-required", "auth-required"]);
@@ -53,6 +54,23 @@ function safeParseJson(raw, fallback = null) {
 function storeStmt(store, sql) {
   if (typeof store?.stmt === "function") return store.stmt(sql);
   return store.db.prepare(sql);
+}
+
+// 统一按 schedule_id 查找 Hub 调度配置（供 WorkflowService 与 CoordinatorService 共享）。
+export function findHubScheduleById(store, scheduleId) {
+  if (!store || !scheduleId) return null;
+  const sid = String(scheduleId).trim();
+  if (!sid) return null;
+  const direct = typeof store.getSchedule === "function" ? store.getSchedule("__hub__", sid) : null;
+  if (direct && direct.driver === "hub") return direct;
+  if (typeof store.stmt === "function" || store.db) {
+    const row = storeStmt(
+      store,
+      "SELECT * FROM schedules WHERE id = ? AND driver = 'hub' ORDER BY updated_at DESC LIMIT 1"
+    ).get(sid);
+    return row ? serializeSchedule(row) : null;
+  }
+  return null;
 }
 
 // 统一目标派前校验（严格对齐 TaskService 校验顺序与脱敏边界）。

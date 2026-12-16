@@ -20,6 +20,7 @@ import {
 } from "../utils.js";
 import { resetDispatchModalState } from "./dispatch-modal.js";
 import {
+  areAllStepsPureScript,
   bindHubFormEvents,
   buildEdgeQuickSnippets,
   buildHookQuickSnippets,
@@ -992,7 +993,7 @@ export function renderScheduleDrawer(root, refreshFn) {
                     <div data-sch-check-slot>${renderHubCheckSection(draft)}</div>
                     <label class="field">
                       <span>任务目标 *</span>
-                      <textarea name="input_text" data-sch-goal-input rows="3" placeholder="写明执行目标与预期交付物..." required>${escapeHtml(draft.inputText)}</textarea>
+                      <textarea name="input_text" data-sch-goal-input rows="3" placeholder="写明执行目标与预期交付物..." ${areAllStepsPureScript(draft, agentMap) ? "" : "required"}>${escapeHtml(draft.inputText)}</textarea>
                     </label>
                     <label class="field">
                       <span>任务名称</span>
