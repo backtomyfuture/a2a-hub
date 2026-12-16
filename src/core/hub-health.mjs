@@ -4,7 +4,7 @@
 // 2. buildDispatchWarnings：派单成功时即时提醒离线目标或高排队深度，不破坏原子契约；
 // 3. HubHealthMonitor：定期检测孤儿 submitted 积压（按目标节点聚合、避让离线设备与长周期轮询节点）、设备离线、Leader 失联，每轮异常只告警一次，恢复后自动重置。
 
-import { sanitizeAlertDetail } from "./notifier.mjs";
+import { resolveNotifyOnState, sanitizeAlertDetail } from "./notifier.mjs";
 import { isScriptWorker } from "./script-worker.mjs";
 
 const DEFAULT_ORPHAN_MIN = 30;
@@ -98,7 +98,17 @@ export function buildDispatchWarnings({ tasks = [], store, broker, now = Date.no
   return warnings;
 }
 
-export function buildHubBrief({ store, broker, schedules = null, hubUrlResolver = null, now = Date.now() } = {}) {
+export function buildHubBrief({
+  store,
+  broker,
+  schedules = null,
+  hubUrlResolver = null,
+  notifier = null,
+  configDir = null,
+  env = null,
+  processEnv = null,
+  now = Date.now(),
+} = {}) {
   const devices = store.listDevices();
   const agents = store.listAgents();
   const devMap = new Map(devices.map((d) => [d.id, d]));
@@ -230,10 +240,23 @@ export function buildHubBrief({ store, broker, schedules = null, hubUrlResolver 
     ? `一切正常 · 设备在线 ${onlineDevices.length}/${enabledDevices.length}，助手在线 ${onlineAgents.length}/${enabledAgents.length}，定时 ${scheduleList.length} 项正常，近 24h 完成 ${completed24h} 单。`
     : `需关注：${issueParts.join("，")}；当前执行中 ${workingCount} / 排队 ${submittedCount}，近 24h 完成 ${completed24h} 单。`;
 
+  const notifyStatus = notifier && typeof notifier.getNotifyStatus === "function"
+    ? notifier.getNotifyStatus()
+    : resolveNotifyOnState({
+        env: env || {},
+        configDir,
+        processEnv: processEnv ?? (env ? null : process.env),
+      });
+
   return {
     ok: true,
     healthy,
     summary,
+    notify_on: notifyStatus.notify_on,
+    notify_muted: notifyStatus.notify_muted,
+    notify_on_source: notifyStatus.notify_on_source,
+    notify_on_invalid: Boolean(notifyStatus.notify_on_invalid),
+    ...(notifyStatus.notify_on_invalid && notifyStatus.notify_on_raw ? { notify_on_raw: notifyStatus.notify_on_raw } : {}),
     counts: {
       pending_approvals: pendingApprovalCount,
       pending_questions: pendingQuestionCount,

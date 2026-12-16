@@ -97,7 +97,18 @@ export function normalizeWorkerKind(raw) {
 
 export function isScriptWorker(workerOrAgent) {
   if (!workerOrAgent || typeof workerOrAgent !== "object") return false;
-  if (String(workerOrAgent.kind || "").trim().toLowerCase() === "script") return true;
+  const kind = String(workerOrAgent.kind || "").trim().toLowerCase();
+  if (kind === "script") return true;
+  if (kind) {
+    // 明确携带 kind 的 Hub Agent 记录，仅信任挂靠设备的 device-worker；禁止 cloud/independent/controller 借 metadata 冒充 script
+    if (kind !== "device-worker" || !String(workerOrAgent.device_id || "").trim()) {
+      return false;
+    }
+    return (
+      String(workerOrAgent.worker_kind || "").trim().toLowerCase() === "script" ||
+      String(workerOrAgent.metadata?.worker_kind || "").trim().toLowerCase() === "script"
+    );
+  }
   if (String(workerOrAgent.worker_kind || "").trim().toLowerCase() === "script") return true;
   if (String(workerOrAgent.metadata?.worker_kind || "").trim().toLowerCase() === "script") return true;
   return false;

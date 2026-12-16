@@ -203,6 +203,79 @@ function shouldShowCoordinatorRunTab(sch) {
   return false;
 }
 
+function formatNotifyDeliveryBadge(delivery) {
+  const st = String(delivery?.status || "pending");
+  if (st === "sent") return { tone: "ok", label: `已推送 (${Number(delivery.sent || 0)}/${Number(delivery.total || 0)})` };
+  if (st === "partial") return { tone: "warn", label: `部分成功 (${Number(delivery.sent || 0)}/${Number(delivery.total || 0)})` };
+  if (st === "failed") return { tone: "err", label: "推送失败" };
+  if (st === "muted") return { tone: "muted", label: "已静音 (AH_NOTIFY_ON)" };
+  if (st === "no_channels") return { tone: "warn", label: "未配置通知渠道" };
+  if (st === "skipped") return { tone: "muted", label: "未触发推送" };
+  return { tone: "muted", label: "待推送/未记录" };
+}
+
+export function renderNotifyAuditCardHtml(sch, run) {
+  if (!sch || sch.driver === "edge") return "";
+  const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
+  const mode = String(
+    run?.notify_audit?.mode ||
+      tpl.notify_mode ||
+      (tpl.notify_rule ? "rule" : "errors_only")
+  );
+  const modeLabel =
+    mode === "receipt" ? "按脚本回执自动提醒" : mode === "rule" ? "自定义条件规则" : "仅出错提醒";
+  const audit = run?.notify_audit && typeof run.notify_audit === "object" ? run.notify_audit : null;
+  if (!audit) return "";
+  const delivery = audit.delivery && typeof audit.delivery === "object" ? audit.delivery : null;
+  const channels = Array.isArray(delivery?.channels) ? delivery.channels : [];
+  const badge = formatNotifyDeliveryBadge(delivery);
+
+  return `
+    <div class="card stack-sm" style="padding:10px 12px;background:var(--bg)" data-sch-notify-audit-card>
+      <div class="row-between" style="gap:8px;flex-wrap:wrap">
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <strong style="font-size:12px">通知审计</strong>
+          <span class="tag-subtle">${escapeHtml(modeLabel)}</span>
+          <span class="tag-subtle" data-sch-notify-badge-tone="${escapeHtml(badge.tone)}">${escapeHtml(badge.label)}</span>
+        </div>
+      </div>
+      <div class="stack-sm" style="font-size:12px">
+        <div class="muted">
+          <strong>评估：</strong>${audit.matched ? "命中推送条件" : "未触发推送"}
+          ${audit.urgency ? ` · 紧急度 <span class="mono">${escapeHtml(audit.urgency)}</span>` : ""}
+          ${audit.capped_urgency ? ` <span class="tag-subtle">已防越权降级为 high</span>` : ""}
+          ${audit.reason ? ` · ${escapeHtml(audit.reason)}` : ""}
+        </div>
+        ${audit.title ? `<div><span class="muted">标题：</span>${escapeHtml(audit.title)}</div>` : ""}
+        ${audit.body_preview ? `<div class="muted" style="white-space:normal">${escapeHtml(audit.body_preview)}</div>` : ""}
+        ${
+          delivery
+            ? `<div class="muted">
+                <strong>投递：</strong>${escapeHtml(badge.label || delivery.status || "-")}
+                ${delivery.reason ? ` · ${escapeHtml(delivery.reason)}` : ""}
+                ${delivery.error ? ` · <span style="color:var(--err,#dc2626)">${escapeHtml(delivery.error)}</span>` : ""}
+              </div>`
+            : ""
+        }
+        ${
+          channels.length
+            ? `<div class="row" style="gap:6px;flex-wrap:wrap">
+                ${channels
+                  .map((c) => {
+                    const detail = c.ok
+                      ? `HTTP ${c.status || 200}${c.attempts > 1 ? ` · ${c.attempts}次` : ""}`
+                      : `${c.status ? `HTTP ${c.status}` : ""}${c.business_code != null ? ` code=${c.business_code}` : ""} ${c.error || "失败"}`;
+                    return `<span class="tag-subtle">${escapeHtml(c.channel)}: ${c.ok ? "成功" : "失败"} (${escapeHtml(detail.trim())})</span>`;
+                  })
+                  .join("")}
+              </div>`
+            : ""
+        }
+      </div>
+    </div>
+  `;
+}
+
 // 统一渲染「本轮过程」（未跑过时展示步骤预览+试跑按钮，有 run 时叠加各步实时状态、产出与就地操作栏）
 function renderRunTabHtml(sch, wfDetail, agentMap) {
   const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
@@ -389,6 +462,7 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
     <div class="stack-md">
       ${headerHtml}
       ${timelineHtml}
+      ${renderNotifyAuditCardHtml(sch, run)}
       ${run && (run.status === "paused_error" || run.status === "waiting_confirm") ? renderWorkflowActionControls(run, { prefix: "sch-wf" }) : ""}
     </div>
   `;
@@ -412,6 +486,7 @@ function renderHistoryHtml(sch) {
                   ${r.workflow_step?.total ? `<span class="tag-subtle">第 ${Number(r.workflow_step.index) + 1}/${r.workflow_step.total} 步${r.workflow_step.name ? ` · ${escapeHtml(r.workflow_step.name)}` : ""}</span>` : ""}
                 </div>
                 <div class="row" style="gap:8px">
+                  ${r.notify_audit?.delivery?.status ? `<span class="tag-subtle">${escapeHtml(formatNotifyDeliveryBadge(r.notify_audit.delivery).label)}</span>` : ""}
                   ${r.duration_ms != null ? `<span class="muted" style="font-size:11px">${escapeHtml(formatDuration(r.duration_ms))}</span>` : ""}
                   <span class="muted" style="font-size:11px">${escapeHtml(formatDateTime(r.created_at))}</span>
                 </div>

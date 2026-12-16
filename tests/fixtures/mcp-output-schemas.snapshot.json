@@ -560,6 +560,15 @@
       "healthy": {
         "type": "boolean"
       },
+      "notify_on": {
+        "type": "string"
+      },
+      "notify_muted": {
+        "type": "boolean"
+      },
+      "notify_on_source": {
+        "type": "string"
+      },
       "counts": {
         "type": "object"
       },

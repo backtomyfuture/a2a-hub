@@ -225,9 +225,19 @@ export function renderSettingsDrawer(root, refreshFn = null) {
             <label class="field">
               <span>触发条件</span>
               <select name="notify_on">
-                <option value="action" ${n.notify_on !== "all" ? "selected" : ""}>仅在需要介入或失败时提醒（推荐）</option>
+                <option value="action" ${n.notify_on !== "all" && !n.notify_muted ? "selected" : ""}>仅在需要介入或失败时提醒（推荐）</option>
                 <option value="all" ${n.notify_on === "all" ? "selected" : ""}>任务完成时也发送提醒</option>
+                <option value="off" ${n.notify_muted ? "selected" : ""}>全局静音（off，暂不自动推送）</option>
               </select>
+              ${
+                n.notify_on_invalid
+                  ? `<div class="schedule-snippet is-err" style="font-size:11px;margin-top:4px;white-space:normal">⚠ 检测到无法识别的 AH_NOTIFY_ON=${escapeHtml(n.notify_on_raw || "")}（已自动回落为 action，请核对配置或重新保存）。</div>`
+                  : n.notify_muted
+                    ? `<div class="schedule-snippet is-err" style="font-size:11px;margin-top:4px;white-space:normal">⚠ 当前全局通知已静音（AH_NOTIFY_ON=${escapeHtml(n.notify_on || "off")}${n.notify_on_source === "process_env" ? "，由进程环境变量覆盖" : ""}），所有自动推送均已关闭。</div>`
+                    : n.notify_on_source === "process_env"
+                      ? `<div class="muted" style="font-size:11px;margin-top:4px">注：当前由进程环境变量 AH_NOTIFY_ON=${escapeHtml(n.notify_on || "action")} 覆盖生效。</div>`
+                      : ""
+              }
             </label>
             <label class="field">
               <span>飞书群机器人 Webhook</span>
@@ -328,6 +338,7 @@ export function renderSettingsDrawer(root, refreshFn = null) {
     try {
       const r = await api.testNotifier();
       if (r.result?.total === 0) showToast("尚未配置任何通知渠道", true);
+      else if (r.warning) showToast(`测试已发出 (${r.result?.sent || 0}/${r.result?.total || 0})，但当前全局静音`);
       else showToast(`测试消息已发送（成功 ${r.result?.sent || 0}/${r.result?.total || 0}）`);
     } catch (err) {
       showToast(err.message, true);

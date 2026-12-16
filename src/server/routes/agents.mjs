@@ -22,6 +22,17 @@ import {
   sendJson,
 } from "./helpers.mjs";
 
+const PROTECTED_SELF_METADATA_KEYS = new Set([
+  "worker_kind",
+  "args_schema",
+  "output_mode",
+  "approval_policy",
+  "command",
+  "__proto__",
+  "prototype",
+  "constructor",
+]);
+
 function buildOnboardingResponseFields({ hubUrl, agent, token, template }) {
   const connect_mode = resolveTemplateConnectMode(template);
   const onboarding_prompt = buildAgentOnboardingPrompt({
@@ -200,10 +211,19 @@ export async function handleAgentRoutes(ctx) {
     if (body.thinking_levels !== undefined) {
       patch.thinking_levels = normalizeThinkingLevelsList(body.thinking_levels);
     }
-    if ((body.metadata && typeof body.metadata === "object") || reportedDetectedThinking !== undefined) {
+    if ((body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)) || reportedDetectedThinking !== undefined) {
+      const incomingMeta =
+        body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata) ? body.metadata : {};
+      const safeIncomingMeta = {};
+      for (const [k, v] of Object.entries(incomingMeta)) {
+        // 安全边界：非机主 Agent 自行 register 时禁止注入/覆盖执行器身份与快捷命令控制字段（如 worker_kind="script"）
+        if (!isOwnerActor && PROTECTED_SELF_METADATA_KEYS.has(k)) continue;
+        if (k === "__proto__" || k === "prototype" || k === "constructor") continue;
+        safeIncomingMeta[k] = v;
+      }
       const nextMeta = {
         ...(existing.metadata || {}),
-        ...(body.metadata && typeof body.metadata === "object" ? body.metadata : {}),
+        ...safeIncomingMeta,
       };
       if (reportedDetectedThinking !== undefined) {
         if (reportedDetectedThinking) nextMeta.detected_thinking = reportedDetectedThinking;

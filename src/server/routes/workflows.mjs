@@ -92,10 +92,14 @@ export async function handleWorkflowRoutes(ctx) {
   if (pathname === "/api/v1/workflows/runs") {
     if (actor.kind === "device") return sendError(res, 403, "电脑宿主凭据不可访问协作流", "forbidden");
     if (method === "GET") {
+      const isLeaderOrController =
+        actor.kind === "controller" || (actor.kind === "agent" && actor.role === "leader");
       const runs = store.listWorkflowRuns({
         status: url.searchParams.get("status") || undefined,
         context_id: url.searchParams.get("context_id") || undefined,
+        schedule_id: url.searchParams.get("schedule_id") || undefined,
         from_node: isSelfIdentifiedSender(actor) ? actor.id : undefined,
+        include_schedule_runs: isLeaderOrController,
         limit: Number(url.searchParams.get("limit") || 60),
       });
       return sendJson(res, 200, { ok: true, runs });

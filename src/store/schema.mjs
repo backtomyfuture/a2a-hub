@@ -1,7 +1,7 @@
 // SQLite 建表 DDL、索引与版本迁移。
 // 表结构（14 张）在此维护；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
 
-export const CURRENT_SCHEMA_VERSION = 6;
+export const CURRENT_SCHEMA_VERSION = 7;
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
   step_states_json   TEXT NOT NULL DEFAULT '[]',
   final_summary      TEXT NOT NULL DEFAULT '',
   error_message      TEXT,
+  notify_audit_json  TEXT,
   created_at         INTEGER NOT NULL,
   updated_at         INTEGER NOT NULL,
   completed_at       INTEGER
@@ -367,6 +368,9 @@ export function applyWorkflowRunMigrations(db) {
   );
   if (!cols.has("schedule_id")) {
     db.exec("ALTER TABLE workflow_runs ADD COLUMN schedule_id TEXT");
+  }
+  if (!cols.has("notify_audit_json")) {
+    db.exec("ALTER TABLE workflow_runs ADD COLUMN notify_audit_json TEXT");
   }
   db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_runs_schedule ON workflow_runs(schedule_id, created_at DESC)");
 }

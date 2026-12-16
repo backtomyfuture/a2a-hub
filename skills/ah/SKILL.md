@@ -85,10 +85,10 @@ ah service [--ensure | --remove]
    - 参数能否收敛为扁平 `args_schema`（仅顶层 `string/number/boolean/enum`，不支持子命令路由、位置参数、条件必填或 shell 管道）？
    - 是否确定需要跳过 LLM 启动开销直接执行？
    （任一不满足，直接让普通 AI CLI Worker 执行即可，不要强行封装成快捷命令。）
-2. **薄脚本落盘约定与语义归一**：优先直接包装现成单条命令行（如 `/opt/homebrew/bin/uv run ~/.agents/skills/wecom-checkin/scripts/check_attendance.py --workday-only`，不要在 `--command` 里写 `{arg}` 占位符，可变参数统一通过 `--args-schema` 的 `flag` 拼接）；若原始工具需要裁剪敏感字段、限制返回条数、或用于定时/事件自动化，将薄包装脚本统一写到 `~/.a2a-hub/scripts/<key>.*`（例如 `.mjs` / `.py` / `.sh`）并自控条数与脱敏。
-   - **语义归一约定**：凡用于定时/事件自动化的薄封装脚本，优先直接输出扁平业务状态字段（例如 `status` / `notify_title` / `notify_body` / `summary`，同时可保留原明细字段供回查），配合 Hub 多分支 `notify_rule`（含 `title_field`、`bark.group`、`op: "always"`）与标量 `$from` 绑定实现 **0 LLM 闭环**，避免把原始大数组甩给下游 LLM 做 `if` 判断。仓库内可参考 [examples/scripts/wecom-checkin.py](../../examples/scripts/wecom-checkin.py)。
+2. **薄脚本落盘约定与语义化推送（推荐 `receipt.notify`）**：若原始工具需要裁剪敏感字段、限制返回条数、或用于定时/事件自动化，将薄包装脚本统一写到 `~/.a2a-hub/scripts/<key>.*`（例如 `.mjs` / `.py` / `.sh`）并自控条数与脱敏。
+   - **语义化推送协议（推荐）**：定时/事件脚本直接在 stdout JSON 顶层返回 `notify: { urgency: "none"|"low"|"normal"|"high"|"urgent", title, body, group? }`，配合定时任务的 `notify_mode: "receipt"` 即可跨 Bark / 飞书 / Telegram 自动推送，同时保留原有业务字段；仓库内可参考 [examples/scripts/wecom-checkin.py](../../examples/scripts/wecom-checkin.py)。
 3. **审批策略二选一**：只读查询或安全提醒使用 `--approval never`（直接执行）；涉及写操作、修改、重启、发送消息等副作用必须使用 `--approval always`（每次执行前弹窗/卡片确认并展示实际 `inputs`，不再使用 `risk`）。
-4. **先 `--test` 试跑验通再落盘**：
+4. **必须先 `--test` 试跑验通再落盘**：
 ```sh
 ah workers add --kind script \
   --key check-sample \

@@ -272,6 +272,7 @@ test("HubHealthMonitor & buildHubBrief 边界回归: >300任务全量统计、ne
       {
         fetchFn: async () => ({ ok: false, status: 503 }),
         logger: { warn: (msg) => warns.push(String(msg)) },
+        retryDelaysMs: [1, 1],
       }
     );
     failNotifier.handleEvent({

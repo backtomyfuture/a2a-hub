@@ -104,7 +104,6 @@ export function isEventSchedule(sch) {
 
 const NOTIFY_NUMERIC_OPS = new Set(["gt", "gte", "lt", "lte"]);
 const NOTIFY_UNARY_OPS = new Set(["truthy", "falsy", "non_empty", "always"]);
-const MAX_NOTIFY_RULES = 6;
 const NOTIFY_OP_OPTIONS = [
   { id: "eq", label: "等于 (eq)" },
   { id: "ne", label: "不等于 (ne)" },
@@ -228,57 +227,59 @@ function cloneInputsPreservingBindings(rawInputs) {
   return Object.keys(out).length ? out : null;
 }
 
-function makeDefaultNotifyBranch({ isInitial = false } = {}) {
+function makeDefaultNotifyRule({ enabled = false } = {}) {
   return {
+    enabled: Boolean(enabled),
     source: "data",
-    field: isInitial ? "need_checkin" : "",
+    field: "need_checkin",
     op: "eq",
     initialOp: "eq",
     hasInitialValue: false,
     valueRaw: undefined,
     valueTouched: false,
-    valueText: isInitial ? "true" : "",
+    valueText: "true",
     mode: "any",
     title: "",
     titleField: "",
-    messageField: isInitial ? "reason" : "",
+    messageField: "reason",
     bark: { level: "", sound: "", call: false, group: "", volume: "" },
   };
 }
 
-function normalizeNotifyBranchDraft(nrObj) {
+function normalizeNotifyRuleDraft(nrObj, { enabled = false } = {}) {
   if (!nrObj || typeof nrObj !== "object" || Array.isArray(nrObj)) {
-    return makeDefaultNotifyBranch({ isInitial: false });
+    return makeDefaultNotifyRule({ enabled });
   }
-  const isBranchDraft =
+  const isDraftObj =
     Object.prototype.hasOwnProperty.call(nrObj, "valueText") ||
     Object.prototype.hasOwnProperty.call(nrObj, "messageField") ||
     Object.prototype.hasOwnProperty.call(nrObj, "titleField");
   const initialOp = String(nrObj.op || "eq").trim().toLowerCase() || "eq";
   const initialSource = nrObj.source === "text" ? "text" : "data";
-  const hasInitialValue = isBranchDraft
+  const hasInitialValue = isDraftObj
     ? Boolean(nrObj.hasInitialValue)
     : Object.prototype.hasOwnProperty.call(nrObj, "value") && nrObj.value !== undefined;
   const rawBark = nrObj.bark && typeof nrObj.bark === "object" && !Array.isArray(nrObj.bark) ? nrObj.bark : {};
   const volRaw = rawBark.volume;
   const volStr = volRaw !== undefined && volRaw !== null && volRaw !== "" ? String(volRaw) : "";
   return {
+    enabled: Boolean(enabled),
     source: initialSource,
     field: initialSource === "text" || initialOp === "always" ? "" : String(nrObj.field || ""),
     op: initialOp,
     initialOp: String(nrObj.initialOp || initialOp),
     hasInitialValue,
-    valueRaw: isBranchDraft ? nrObj.valueRaw : (hasInitialValue ? nrObj.value : undefined),
+    valueRaw: isDraftObj ? nrObj.valueRaw : (hasInitialValue ? nrObj.value : undefined),
     valueTouched: Boolean(nrObj.valueTouched),
-    valueText: isBranchDraft
+    valueText: isDraftObj
       ? String(nrObj.valueText ?? "")
       : hasInitialValue
         ? formatNotifyRuleValueText(nrObj.value, initialOp)
         : "",
     mode: nrObj.mode === "all" ? "all" : "any",
     title: String(nrObj.title || ""),
-    titleField: isBranchDraft ? String(nrObj.titleField || "") : String(nrObj.title_field || ""),
-    messageField: isBranchDraft ? String(nrObj.messageField || "") : String(nrObj.message_field || ""),
+    titleField: isDraftObj ? String(nrObj.titleField || "") : String(nrObj.title_field || ""),
+    messageField: isDraftObj ? String(nrObj.messageField || "") : String(nrObj.message_field || ""),
     bark: {
       level: String(rawBark.level || ""),
       sound: String(rawBark.sound || ""),
@@ -287,55 +288,6 @@ function normalizeNotifyBranchDraft(nrObj) {
       volume: volStr,
     },
   };
-}
-
-function syncNotifyBranch0Enabled(draft) {
-  if (!Array.isArray(draft.notifyRules) || !draft.notifyRules.length) {
-    draft.notifyRules = [makeDefaultNotifyBranch({ isInitial: true })];
-  }
-  const b0 = draft.notifyRules[0];
-  if (b0 && typeof b0 === "object") {
-    Object.defineProperty(b0, "enabled", {
-      configurable: true,
-      enumerable: true,
-      get: () => Boolean(draft._notifyEnabled),
-      set: (v) => {
-        draft._notifyEnabled = Boolean(v);
-      },
-    });
-  }
-  return b0;
-}
-
-// 兼容既有单对象 draft.notifyRule 读写与多分支 draft.notifyRules 数组编辑，双向同步零破坏。
-function attachNotifyRuleCompatibility(draft) {
-  syncNotifyBranch0Enabled(draft);
-  Object.defineProperty(draft, "notifyRule", {
-    configurable: true,
-    enumerable: true,
-    get() {
-      return syncNotifyBranch0Enabled(draft);
-    },
-    set(val) {
-      if (!val || typeof val !== "object") {
-        draft._notifyEnabled = false;
-        draft.notifyRules = [makeDefaultNotifyBranch({ isInitial: true })];
-        syncNotifyBranch0Enabled(draft);
-        return;
-      }
-      if (Array.isArray(val)) {
-        draft._notifyEnabled = val.length > 0;
-        draft.notifyRules = val.length
-          ? val.slice(0, MAX_NOTIFY_RULES).map(normalizeNotifyBranchDraft)
-          : [makeDefaultNotifyBranch({ isInitial: true })];
-        syncNotifyBranch0Enabled(draft);
-        return;
-      }
-      draft._notifyEnabled = Object.prototype.hasOwnProperty.call(val, "enabled") ? Boolean(val.enabled) : true;
-      draft.notifyRules = [normalizeNotifyBranchDraft(val)];
-      syncNotifyBranch0Enabled(draft);
-    },
-  });
 }
 
 function makeEmptyStep() {
@@ -545,22 +497,29 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     allowCancel: Array.isArray(existingTrig?.allowed_actions) ? existingTrig.allowed_actions.includes("cancel") : true,
   };
 
-  const rawNr = existing ? tpl.notify_rule : prefill?.notify_rule;
-  const rawNrList = Array.isArray(rawNr)
-    ? rawNr.filter((x) => x && typeof x === "object" && !Array.isArray(x)).slice(0, MAX_NOTIFY_RULES)
-    : rawNr && typeof rawNr === "object"
-      ? [rawNr]
-      : [];
-  const notifyEnabled = rawNrList.length > 0;
-  const notifyRules = notifyEnabled
-    ? rawNrList.map(normalizeNotifyBranchDraft)
-    : [makeDefaultNotifyBranch({ isInitial: true })];
+  const rawNrInput = existing ? tpl.notify_rule : prefill?.notify_rule;
+  // 老库若遗留历史数组规则，仅读取首条平滑回显；新保存统一收口为单条条件对象或改用 receipt 模式
+  const rawNr = Array.isArray(rawNrInput)
+    ? rawNrInput.find((x) => x && typeof x === "object" && !Array.isArray(x)) || null
+    : rawNrInput && typeof rawNrInput === "object"
+      ? rawNrInput
+      : null;
+  const rawNotifyMode = String((existing ? tpl.notify_mode : prefill?.notify_mode) || "").trim().toLowerCase();
+  const notifyMode =
+    rawNotifyMode === "receipt" || rawNotifyMode === "rule" || rawNotifyMode === "errors_only"
+      ? rawNotifyMode
+      : rawNr
+        ? "rule"
+        : "errors_only";
+  const notifyRule = rawNr
+    ? normalizeNotifyRuleDraft(rawNr, { enabled: notifyMode === "rule" })
+    : makeDefaultNotifyRule({ enabled: notifyMode === "rule" });
   const summarizeReceiptSchemaText =
     existing && tpl.summarize_receipt_schema && typeof tpl.summarize_receipt_schema === "object" && !Array.isArray(tpl.summarize_receipt_schema)
       ? JSON.stringify(tpl.summarize_receipt_schema, null, 2)
       : "";
 
-  const draft = {
+  return {
     id: existing?.id || "",
     eventId: existing?.id || String(prefill?.id || "").trim(),
     name: existing ? existing.name || "" : (prefill?.name || ""),
@@ -581,14 +540,12 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
       ? ""
       : (existing ? String(tpl.summarize_thinking_level || "") : String(prefill?.summarize_thinking_level || "")),
     summarizeReceiptSchemaText: coordinator.enabled ? "" : summarizeReceiptSchemaText,
-    _notifyEnabled: notifyEnabled,
-    notifyRules,
+    notifyMode,
+    notifyRule,
     inputText: existing ? String(tpl.input_text || existing.summary || "") : String(prefill?.input_text || ""),
     timeoutSec: tpl.timeout_sec !== undefined && tpl.timeout_sec !== null ? String(tpl.timeout_sec) : "",
     runAfterSave: false,
   };
-  attachNotifyRuleCompatibility(draft);
-  return draft;
 }
 
 export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false } = {}) {
@@ -1213,144 +1170,127 @@ export function renderHubSummarizeSection(draft, agents) {
 }
 
 export function renderHubNotifyRuleSection(draft) {
-  const enabled = Boolean(draft?._notifyEnabled ?? draft?.notifyRule?.enabled);
-  const branches =
-    Array.isArray(draft?.notifyRules) && draft.notifyRules.length > 0
-      ? draft.notifyRules
-      : [normalizeNotifyBranchDraft(draft?.notifyRule || makeDefaultNotifyBranch({ isInitial: true }))];
-  const atLimit = branches.length >= MAX_NOTIFY_RULES;
+  const notifyMode =
+    draft?.notifyMode === "receipt" || draft?.notifyMode === "rule" || draft?.notifyMode === "errors_only"
+      ? (draft.notifyMode === "errors_only" && draft?.notifyRule?.enabled ? "rule" : draft.notifyMode)
+      : draft?.notifyRule?.enabled
+        ? "rule"
+        : "errors_only";
+  const enabled = notifyMode === "rule";
+  const nr = draft?.notifyRule || makeDefaultNotifyRule({ enabled });
+  const isTextSource = nr.source === "text";
+  const opVal = String(nr.op || "eq");
+  const isAlways = opVal === "always";
+  const showFieldInput = !isTextSource && !isAlways;
+  const showValueInput = !NOTIFY_UNARY_OPS.has(opVal);
+  const bk = nr.bark && typeof nr.bark === "object" ? nr.bark : {};
+  const barkLevel = String(bk.level || "");
+  const barkSound = String(bk.sound || "");
+  const barkCall = Boolean(bk.call);
+  const barkGroup = String(bk.group || "");
+  const barkVolume = bk.volume !== undefined && bk.volume !== null ? String(bk.volume) : "";
+  const hasBarkAdv = Boolean(barkSound || barkGroup || barkVolume !== "");
 
   return `
     <div class="summarize-box" data-sch-notify-box>
-      <label class="row" style="gap:8px;cursor:pointer;font-size:12px;font-weight:600">
-        <input type="checkbox" data-sch-notify-enabled ${enabled ? "checked" : ""} />
-        <span>按终态回执条件推送提醒（notify_rule）</span>
-      </label>
-      <div class="muted" style="font-size:11px;margin-top:2px">按顺序匹配最多 ${MAX_NOTIFY_RULES} 条分支（首条命中即发送 Bark/飞书提醒）；早退静默或设为 off 时不触发。</div>
+      <div class="row-between" style="gap:8px;flex-wrap:wrap;margin-bottom:6px">
+        <span style="font-size:12px;font-weight:600">完成推送策略</span>
+        <input type="checkbox" class="hidden" data-sch-notify-enabled ${enabled ? "checked" : ""} aria-hidden="true" tabindex="-1" />
+      </div>
+      <div class="seg-control" role="tablist" style="margin-bottom:6px">
+        <button type="button" class="seg-btn ${notifyMode === "errors_only" ? "active" : ""}" data-sch-notify-mode="errors_only">仅出错提醒</button>
+        <button type="button" class="seg-btn ${notifyMode === "receipt" ? "active" : ""}" data-sch-notify-mode="receipt">按脚本回执自动提醒</button>
+        <button type="button" class="seg-btn ${notifyMode === "rule" ? "active" : ""}" data-sch-notify-mode="rule">单条条件规则</button>
+      </div>
+      ${
+        notifyMode === "errors_only"
+          ? `<div class="muted" style="font-size:11px">仅在执行出错或异常暂停时通知机主，正常完成保持静默。</div>`
+          : notifyMode === "receipt"
+            ? `<div class="muted" style="font-size:11px">推荐配合 Script Worker：直接读取回执中的 <span class="mono">receipt.data.notify</span>（urgency / title / body / group）跨渠道推送，无需手写规则；多分支分级提醒请使用本模式。</div>`
+            : `<div class="muted" style="font-size:11px">满足以下单条条件时推送机主；早退静默或全局静音时不触发。</div>`
+      }
       ${
         enabled
           ? `<div class="stack-sm" style="margin-top:10px" data-sch-notify-body>
-              ${branches
-                .map((nr, i) => {
-                  const isTextSource = nr.source === "text";
-                  const opVal = String(nr.op || "eq");
-                  const isAlways = opVal === "always";
-                  const showFieldInput = !isTextSource && !isAlways;
-                  const showValueInput = !NOTIFY_UNARY_OPS.has(opVal);
-                  const bk = nr.bark && typeof nr.bark === "object" ? nr.bark : {};
-                  const barkLevel = String(bk.level || "");
-                  const barkSound = String(bk.sound || "");
-                  const barkCall = Boolean(bk.call);
-                  const barkGroup = String(bk.group || "");
-                  const barkVolume = bk.volume !== undefined && bk.volume !== null ? String(bk.volume) : "";
-                  const hasBarkAdv = Boolean(barkSound || barkGroup || barkVolume !== "");
-                  return `
-                    <div class="card stack-sm" style="padding:10px 12px;background:var(--bg)" data-sch-notify-branch="${i}">
-                      <div class="row-between" style="gap:8px;flex-wrap:wrap">
-                        <span class="pill" style="font-size:11px">通知分支 #${i + 1}</span>
-                        <div class="row" style="gap:4px">
-                          ${
-                            branches.length > 1
-                              ? `<button type="button" class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px" data-sch-notify-move-up="${i}" ${i === 0 ? "disabled" : ""}>上移</button>
-                                 <button type="button" class="btn btn-ghost btn-sm" style="padding:1px 6px;font-size:11px" data-sch-notify-move-down="${i}" ${i === branches.length - 1 ? "disabled" : ""}>下移</button>
-                                 <button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" style="padding:1px 6px;font-size:11px" data-sch-notify-remove="${i}">删除</button>`
-                              : ""
-                          }
-                        </div>
-                      </div>
-                      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
-                        <label class="field">
-                          <span>检查来源</span>
-                          <select data-sch-notify-field="source" data-sch-notify-index="${i}">
-                            <option value="data" ${!isTextSource ? "selected" : ""}>结构化回执 (receipt.data)</option>
-                            <option value="text" ${isTextSource ? "selected" : ""}>回执正文 (receipt.text)</option>
-                          </select>
-                        </label>
-                        ${
-                          showFieldInput
-                            ? `<label class="field">
-                                <span>字段路径（选填，留空检查根值）</span>
-                                <input type="text" class="mono" data-sch-notify-field="field" data-sch-notify-index="${i}" value="${escapeHtml(nr.field || "")}" placeholder="need_checkin" />
-                              </label>`
-                            : ""
-                        }
-                        <label class="field">
-                          <span>判断条件</span>
-                          <select data-sch-notify-field="op" data-sch-notify-index="${i}">
-                            ${NOTIFY_OP_OPTIONS.map(
-                              (o) => `<option value="${o.id}" ${opVal === o.id ? "selected" : ""}>${escapeHtml(o.label)}</option>`
-                            ).join("")}
-                          </select>
-                        </label>
-                        ${
-                          showValueInput
-                            ? `<label class="field">
-                                <span>对比值</span>
-                                <input type="text" class="mono" data-sch-notify-field="valueText" data-sch-notify-index="${i}" value="${escapeHtml(nr.valueText ?? "")}" placeholder="true / 1 / 异常" />
-                              </label>`
-                            : ""
-                        }
-                      </div>
-                      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px">
-                        <label class="field">
-                          <span>多目标匹配模式</span>
-                          <select data-sch-notify-field="mode" data-sch-notify-index="${i}">
-                            <option value="any" ${nr.mode !== "all" ? "selected" : ""}>任一完成即提醒 (any)</option>
-                            <option value="all" ${nr.mode === "all" ? "selected" : ""}>全部完成均命中才提醒 (all)</option>
-                          </select>
-                        </label>
-                        <label class="field">
-                          <span>动态标题字段 title_field（选填）</span>
-                          <input type="text" class="mono" data-sch-notify-field="titleField" data-sch-notify-index="${i}" value="${escapeHtml(nr.titleField || "")}" placeholder="notify_title" />
-                        </label>
-                        <label class="field">
-                          <span>静态标题兜底（选填）</span>
-                          <input type="text" data-sch-notify-field="title" data-sch-notify-index="${i}" value="${escapeHtml(nr.title || "")}" placeholder="例如：⚠️ 打卡提醒" />
-                        </label>
-                        <label class="field">
-                          <span>摘要取自 data 字段（选填）</span>
-                          <input type="text" class="mono" data-sch-notify-field="messageField" data-sch-notify-index="${i}" value="${escapeHtml(nr.messageField || "")}" placeholder="reason" />
-                        </label>
-                      </div>
-                      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;align-items:end">
-                        <label class="field">
-                          <span>Bark 提醒级别</span>
-                          <select data-sch-notify-bark="level" data-sch-notify-index="${i}">
-                            ${BARK_LEVEL_OPTIONS.map(
-                              (opt) => `<option value="${opt.id}" ${barkLevel === opt.id ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
-                            ).join("")}
-                          </select>
-                        </label>
-                        <label class="row" style="gap:6px;font-size:12px;cursor:pointer;padding-bottom:6px">
-                          <input type="checkbox" data-sch-notify-bark="call" data-sch-notify-index="${i}" ${barkCall ? "checked" : ""} />
-                          <span>持续响铃（电话级 call）</span>
-                        </label>
-                      </div>
-                      <details class="adv-details" ${hasBarkAdv ? "open" : ""}>
-                        <summary style="font-size:11px">Bark 分组 / 铃声 / 音量（可选）</summary>
-                        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:8px">
-                          <label class="field">
-                            <span>通知分组 (group)</span>
-                            <input type="text" data-sch-notify-bark="group" data-sch-notify-index="${i}" value="${escapeHtml(barkGroup)}" placeholder="例如：打卡" maxlength="48" />
-                          </label>
-                          <label class="field">
-                            <span>铃声 (sound)</span>
-                            <input type="text" class="mono" data-sch-notify-bark="sound" data-sch-notify-index="${i}" value="${escapeHtml(barkSound)}" placeholder="例如：alarm" maxlength="48" />
-                          </label>
-                          <label class="field">
-                            <span>音量 (0-10)</span>
-                            <input type="number" min="0" max="10" step="1" data-sch-notify-bark="volume" data-sch-notify-index="${i}" value="${escapeHtml(barkVolume)}" placeholder="默认" />
-                          </label>
-                        </div>
-                      </details>
-                    </div>
-                  `;
-                })
-                .join("")}
-              <div class="row-between" style="flex-wrap:wrap;gap:8px">
-                <button type="button" class="btn btn-secondary btn-sm" data-sch-notify-add ${atLimit ? "disabled" : ""}>+ 添加通知分支</button>
-                <span class="muted" style="font-size:11px">当前 ${branches.length}/${MAX_NOTIFY_RULES} 条分支</span>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
+                <label class="field">
+                  <span>检查来源</span>
+                  <select data-sch-notify-field="source">
+                    <option value="data" ${!isTextSource ? "selected" : ""}>结构化回执 (receipt.data)</option>
+                    <option value="text" ${isTextSource ? "selected" : ""}>回执正文 (receipt.text)</option>
+                  </select>
+                </label>
+                ${
+                  showFieldInput
+                    ? `<label class="field">
+                        <span>字段路径（选填，留空检查根值）</span>
+                        <input type="text" class="mono" data-sch-notify-field="field" value="${escapeHtml(nr.field || "")}" placeholder="need_checkin" />
+                      </label>`
+                    : ""
+                }
+                <label class="field">
+                  <span>判断条件</span>
+                  <select data-sch-notify-field="op">
+                    ${NOTIFY_OP_OPTIONS.map(
+                      (o) => `<option value="${o.id}" ${opVal === o.id ? "selected" : ""}>${escapeHtml(o.label)}</option>`
+                    ).join("")}
+                  </select>
+                </label>
+                ${
+                  showValueInput
+                    ? `<label class="field">
+                        <span>对比值</span>
+                        <input type="text" class="mono" data-sch-notify-field="valueText" value="${escapeHtml(nr.valueText ?? "")}" placeholder="true / 1 / 异常" />
+                      </label>`
+                    : ""
+                }
               </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px">
+                <label class="field">
+                  <span>多目标匹配模式</span>
+                  <select data-sch-notify-field="mode">
+                    <option value="any" ${nr.mode !== "all" ? "selected" : ""}>任一完成即提醒 (any)</option>
+                    <option value="all" ${nr.mode === "all" ? "selected" : ""}>全部完成均命中才提醒 (all)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>推送标题（选填）</span>
+                  <input type="text" data-sch-notify-field="title" value="${escapeHtml(nr.title || "")}" placeholder="例如：⚠️ 打卡提醒" />
+                </label>
+                <label class="field">
+                  <span>摘要取自 data 字段（选填）</span>
+                  <input type="text" class="mono" data-sch-notify-field="messageField" value="${escapeHtml(nr.messageField || "")}" placeholder="reason" />
+                </label>
+              </div>
+              <details class="adv-details" ${barkLevel || barkCall || hasBarkAdv ? "open" : ""}>
+                <summary style="font-size:11px">Bark 提醒参数（可选）</summary>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:8px;align-items:end">
+                  <label class="field">
+                    <span>提醒级别</span>
+                    <select data-sch-notify-bark="level">
+                      ${BARK_LEVEL_OPTIONS.map(
+                        (opt) => `<option value="${opt.id}" ${barkLevel === opt.id ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
+                      ).join("")}
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>通知分组 (group)</span>
+                    <input type="text" data-sch-notify-bark="group" value="${escapeHtml(barkGroup)}" placeholder="例如：打卡" maxlength="48" />
+                  </label>
+                  <label class="field">
+                    <span>铃声 (sound)</span>
+                    <input type="text" class="mono" data-sch-notify-bark="sound" value="${escapeHtml(barkSound)}" placeholder="例如：alarm" maxlength="48" />
+                  </label>
+                  <label class="field">
+                    <span>音量 (0-10)</span>
+                    <input type="number" min="0" max="10" step="1" data-sch-notify-bark="volume" value="${escapeHtml(barkVolume)}" placeholder="默认" />
+                  </label>
+                  <label class="row" style="gap:6px;font-size:12px;cursor:pointer;padding-bottom:6px">
+                    <input type="checkbox" data-sch-notify-bark="call" ${barkCall ? "checked" : ""} />
+                    <span>持续响铃 (call)</span>
+                  </label>
+                </div>
+              </details>
             </div>`
           : ""
       }
@@ -1973,88 +1913,41 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     bindNotifyRuleEvents();
   };
 
-  const parseNotifyIndexAttr = (el) => {
-    const rawIdx = el?.getAttribute?.("data-sch-notify-index");
-    return rawIdx !== null && rawIdx !== undefined && /^\d+$/.test(String(rawIdx)) ? Number(rawIdx) : 0;
-  };
-
-  const ensureNotifyBranches = () => {
-    if (!Array.isArray(draft.notifyRules) || !draft.notifyRules.length) {
-      draft.notifyRules = [makeDefaultNotifyBranch({ isInitial: true })];
+  const ensureNotifyRule = () => {
+    if (!draft.notifyRule || typeof draft.notifyRule !== "object") {
+      draft.notifyRule = makeDefaultNotifyRule({ enabled: draft.notifyMode === "rule" });
     }
-    syncNotifyBranch0Enabled(draft);
-    return draft.notifyRules;
+    return draft.notifyRule;
   };
 
   const bindNotifyRuleEvents = () => {
+    root.querySelectorAll("[data-sch-notify-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = String(btn.getAttribute("data-sch-notify-mode") || "errors_only");
+        const nr = ensureNotifyRule();
+        draft.notifyMode = mode === "receipt" || mode === "rule" ? mode : "errors_only";
+        nr.enabled = draft.notifyMode === "rule";
+        rerenderNotifyRuleSection();
+      });
+    });
     root.querySelector("[data-sch-notify-enabled]")?.addEventListener("change", (e) => {
-      ensureNotifyBranches();
-      draft._notifyEnabled = Boolean(e.target.checked);
+      const nr = ensureNotifyRule();
+      const on = Boolean(e.target.checked);
+      nr.enabled = on;
+      draft.notifyMode = on ? "rule" : "errors_only";
       rerenderNotifyRuleSection();
-    });
-    root.querySelector("[data-sch-notify-add]")?.addEventListener("click", () => {
-      const branches = ensureNotifyBranches();
-      if (branches.length >= MAX_NOTIFY_RULES) return;
-      branches.push(makeDefaultNotifyBranch({ isInitial: false }));
-      syncNotifyBranch0Enabled(draft);
-      rerenderNotifyRuleSection();
-    });
-    root.querySelectorAll("[data-sch-notify-remove]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const branches = ensureNotifyBranches();
-        if (branches.length <= 1) return;
-        const idx = Number(btn.getAttribute("data-sch-notify-remove"));
-        if (Number.isInteger(idx) && idx >= 0 && idx < branches.length) {
-          branches.splice(idx, 1);
-          syncNotifyBranch0Enabled(draft);
-          rerenderNotifyRuleSection();
-        }
-      });
-    });
-    root.querySelectorAll("[data-sch-notify-move-up]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const branches = ensureNotifyBranches();
-        const idx = Number(btn.getAttribute("data-sch-notify-move-up"));
-        if (Number.isInteger(idx) && idx > 0 && idx < branches.length) {
-          const tmp = branches[idx - 1];
-          branches[idx - 1] = branches[idx];
-          branches[idx] = tmp;
-          syncNotifyBranch0Enabled(draft);
-          rerenderNotifyRuleSection();
-        }
-      });
-    });
-    root.querySelectorAll("[data-sch-notify-move-down]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const branches = ensureNotifyBranches();
-        const idx = Number(btn.getAttribute("data-sch-notify-move-down"));
-        if (Number.isInteger(idx) && idx >= 0 && idx + 1 < branches.length) {
-          const tmp = branches[idx + 1];
-          branches[idx + 1] = branches[idx];
-          branches[idx] = tmp;
-          syncNotifyBranch0Enabled(draft);
-          rerenderNotifyRuleSection();
-        }
-      });
     });
     root.querySelectorAll("[data-sch-notify-field]").forEach((el) => {
       const field = el.getAttribute("data-sch-notify-field");
       const evName = el.tagName === "SELECT" ? "change" : "input";
       el.addEventListener(evName, (e) => {
-        const branches = ensureNotifyBranches();
-        const bIdx = parseNotifyIndexAttr(el);
-        const branch = branches[bIdx] || branches[0];
-        if (!branch) return;
-        branch[field] = e.target.value;
-        if (field === "valueText") {
-          branch.valueTouched = true;
-        }
-        if (field === "source" && e.target.value === "text") {
-          branch.field = "";
-        }
+        const nr = ensureNotifyRule();
+        nr[field] = e.target.value;
+        if (field === "valueText") nr.valueTouched = true;
+        if (field === "source" && e.target.value === "text") nr.field = "";
         if (field === "op") {
-          if (e.target.value === "always") branch.field = "";
-          if (e.target.value !== branch.initialOp) branch.valueTouched = true;
+          if (e.target.value === "always") nr.field = "";
+          if (e.target.value !== nr.initialOp) nr.valueTouched = true;
         }
         if (field === "source" || field === "op") {
           rerenderNotifyRuleSection();
@@ -2065,18 +1958,12 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       const barkKey = el.getAttribute("data-sch-notify-bark");
       const evName = el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input";
       el.addEventListener(evName, (e) => {
-        const branches = ensureNotifyBranches();
-        const bIdx = parseNotifyIndexAttr(el);
-        const branch = branches[bIdx] || branches[0];
-        if (!branch) return;
-        if (!branch.bark || typeof branch.bark !== "object") {
-          branch.bark = { level: "", sound: "", call: false, group: "", volume: "" };
+        const nr = ensureNotifyRule();
+        if (!nr.bark || typeof nr.bark !== "object") {
+          nr.bark = { level: "", sound: "", call: false, group: "", volume: "" };
         }
-        if (barkKey === "call") {
-          branch.bark.call = Boolean(e.target.checked);
-        } else {
-          branch.bark[barkKey] = e.target.value;
-        }
+        if (barkKey === "call") nr.bark.call = Boolean(e.target.checked);
+        else nr.bark[barkKey] = e.target.value;
       });
     });
   };
@@ -2307,55 +2194,55 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     title: `${isEvent ? "[事件]" : "[定时]"} ${name}`,
     input_text: inputText,
   };
-  const notifyEnabled = Boolean(draft._notifyEnabled ?? draft.notifyRule?.enabled);
-  if (notifyEnabled) {
-    const rawBranches =
-      Array.isArray(draft.notifyRules) && draft.notifyRules.length > 0
-        ? draft.notifyRules.slice(0, MAX_NOTIFY_RULES)
-        : [draft.notifyRule];
-    const builtRules = rawBranches.map((nr) => {
-      const op = String(nr.op || "eq").trim().toLowerCase();
-      const source = nr.source === "text" ? "text" : "data";
-      const field = source === "data" && op !== "always" ? String(nr.field || "").trim() : "";
-      const titleField = String(nr.titleField || nr.title_field || "").trim();
-      const msgField = String(nr.messageField || nr.message_field || "").trim();
-      const title = String(nr.title || "").trim();
-      const rawBark = nr.bark && typeof nr.bark === "object" && !Array.isArray(nr.bark) ? nr.bark : {};
-      const barkOut = {};
-      const bLevel = String(rawBark.level || "").trim();
-      if (bLevel) barkOut.level = bLevel;
-      const bSound = String(rawBark.sound || "").trim();
-      if (bSound) barkOut.sound = bSound;
-      if (rawBark.call === true || rawBark.call === "1" || rawBark.call === 1) barkOut.call = true;
-      const bGroup = String(rawBark.group || "").trim();
-      if (bGroup) barkOut.group = bGroup;
-      const bVolRaw = rawBark.volume;
-      if (bVolRaw !== undefined && bVolRaw !== null && String(bVolRaw).trim() !== "") {
-        const vol = Number(bVolRaw);
-        if (!Number.isFinite(vol) || !Number.isInteger(vol) || vol < 0 || vol > 10) {
-          throw new Error("notify_rule.bark.volume 必须是 0 到 10 之间的整数");
-        }
-        barkOut.volume = vol;
+  const notifyMode =
+    draft.notifyMode === "receipt" || draft.notifyMode === "rule" || draft.notifyMode === "errors_only"
+      ? (draft.notifyMode === "errors_only" && draft.notifyRule?.enabled ? "rule" : draft.notifyMode)
+      : draft.notifyRule?.enabled
+        ? "rule"
+        : "errors_only";
+  taskTemplate.notify_mode = notifyMode;
+  if (notifyMode === "rule") {
+    const nr = draft.notifyRule || makeDefaultNotifyRule({ enabled: true });
+    const op = String(nr.op || "eq").trim().toLowerCase();
+    const source = nr.source === "text" ? "text" : "data";
+    const field = source === "data" && op !== "always" ? String(nr.field || "").trim() : "";
+    const titleField = String(nr.titleField || nr.title_field || "").trim();
+    const msgField = String(nr.messageField || nr.message_field || "").trim();
+    const title = String(nr.title || "").trim();
+    const rawBark = nr.bark && typeof nr.bark === "object" && !Array.isArray(nr.bark) ? nr.bark : {};
+    const barkOut = {};
+    const bLevel = String(rawBark.level || "").trim();
+    if (bLevel) barkOut.level = bLevel;
+    const bSound = String(rawBark.sound || "").trim();
+    if (bSound) barkOut.sound = bSound;
+    if (rawBark.call === true || rawBark.call === "1" || rawBark.call === 1) barkOut.call = true;
+    const bGroup = String(rawBark.group || "").trim();
+    if (bGroup) barkOut.group = bGroup;
+    const bVolRaw = rawBark.volume;
+    if (bVolRaw !== undefined && bVolRaw !== null && String(bVolRaw).trim() !== "") {
+      const vol = Number(bVolRaw);
+      if (!Number.isFinite(vol) || !Number.isInteger(vol) || vol < 0 || vol > 10) {
+        throw new Error("notify_rule.bark.volume 必须是 0 到 10 之间的整数");
       }
-      const builtRule = {
-        source,
-        ...(field ? { field } : {}),
-        op,
-        mode: nr.mode === "all" ? "all" : "any",
-        ...(titleField ? { title_field: titleField } : {}),
-        ...(title ? { title } : {}),
-        ...(msgField ? { message_field: msgField } : {}),
-        ...(Object.keys(barkOut).length > 0 ? { bark: barkOut } : {}),
-      };
-      if (!NOTIFY_UNARY_OPS.has(op)) {
-        builtRule.value =
-          !nr.valueTouched && nr.hasInitialValue && op === nr.initialOp
-            ? nr.valueRaw
-            : parseNotifyRuleValue(nr.valueText, op);
-      }
-      return builtRule;
-    });
-    taskTemplate.notify_rule = builtRules.length === 1 ? builtRules[0] : builtRules;
+      barkOut.volume = vol;
+    }
+    const builtRule = {
+      source,
+      ...(field ? { field } : {}),
+      op,
+      mode: nr.mode === "all" ? "all" : "any",
+      ...(titleField ? { title_field: titleField } : {}),
+      ...(title ? { title } : {}),
+      ...(msgField ? { message_field: msgField } : {}),
+      ...(Object.keys(barkOut).length > 0 ? { bark: barkOut } : {}),
+    };
+    if (!NOTIFY_UNARY_OPS.has(op)) {
+      builtRule.value =
+        !nr.valueTouched && nr.hasInitialValue && op === nr.initialOp
+          ? nr.valueRaw
+          : parseNotifyRuleValue(nr.valueText, op);
+    }
+    taskTemplate.notify_rule = builtRule;
   } else {
     delete taskTemplate.notify_rule;
   }

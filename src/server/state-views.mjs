@@ -48,7 +48,7 @@ function resolveAgentThinkingView(agent, _localSpec = null) {
 }
 
 function buildScriptMetaFields(a) {
-  const isScript = a?.metadata?.worker_kind === "script";
+  const isScript = isScriptWorker(a);
   return {
     worker_kind: isScript ? "script" : "agent",
     ...(isScript && a?.metadata?.args_schema && typeof a.metadata.args_schema === "object"
@@ -397,7 +397,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     hub_device_id: hubDeviceId,
     hub_timezone: schedules ? schedules.defaultTimezone() : DEFAULT_TIMEZONE,
     auth_required: Boolean(getOwnerToken()),
-    notifier: notifier ? notifier.configuredChannels() : {},
+    notifier: notifier ? notifier.configuredChannels() : { notify_on: "action", notify_muted: false, notify_on_source: "default" },
     devices,
     agents,
     controllers,

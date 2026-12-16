@@ -108,6 +108,7 @@ export function startHubHttpServer({
   oauthService = null,
   telemetry = null,
   env = process.env,
+  processEnv = process.env,
 } = {}) {
   const getOwnerToken = () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
   const presence = controllerPresence || new ControllerPresence();
@@ -137,6 +138,7 @@ export function startHubHttpServer({
     getOwnerToken,
     notifier,
     telemetry,
+    processEnv,
   };
   const enrichStateSnapshot = (now, resolvedOwnerToken) =>
     enrichStateSnapshotView(
@@ -176,6 +178,7 @@ export function startHubHttpServer({
       controllerPresence: presence,
       oauthService: oaService,
       env,
+      processEnv,
     };
 
     if (pathname === "/api/v1/mcp") {
@@ -409,6 +412,9 @@ export function startHubHttpServer({
               broker,
               fileStore,
               schedules,
+              notifier,
+              configDir,
+              processEnv,
               hubUrlResolver: getHubUrl,
               formatAgentsPublicList,
               maxWaitSec: MAX_MCP_SSE_WAIT_SEC,
@@ -456,6 +462,9 @@ export function startHubHttpServer({
             broker,
             fileStore,
             schedules,
+            notifier,
+            configDir,
+            processEnv,
             hubUrlResolver: getHubUrl,
             formatAgentsPublicList,
             onClientInfo: (label) => {

@@ -165,3 +165,12 @@
 1. **是否固定单一、可一句话说清且高频复现？**（低频或开放式任务交给 AI CLI 更灵活，免维护成本。）
 2. **入参能否收敛为扁平的命名键值对 `args_schema`？**（凡需要多级子命令分支、动态结构或 shell 管道的，均不应硬塞为快捷命令。）
 3. **是否显著受益于零 LLM 启动的确定性执行？**（省去 CLI 模型思考延迟、固定输出结构或只读快查。）
+
+### Script Worker 与通知能力复杂度冻结声明
+
+对 Script Worker 传参、条件通知与跨渠道推送实行以下复杂度冻结约束：
+
+1. **禁止将 `$from` 扩展为表达式/函数 DSL**：`$from` 仅保留只读点/下标标量取值与前序分支校验，不引入算术运算、正则函数、条件三元式或脚本语言片段。
+2. **收口 `notify_rule` 为单条条件对象，多分支与跨渠道统一走 `receipt.notify`**：不再在 Hub 内维护多分支 `notify_rule[]` 数组引擎或继续叠加平台特化参数；多分支分级提醒与跨渠道通知统一收敛到脚本回执 `receipt.data.notify`（`urgency: "none" | "low" | "normal" | "high" | "urgent"`、`title`、`body`、`group` 及可选受控 `bark`），由 `ExternalNotifier.resolveUrgencyChannelOptions` 集中映射到各渠道格式，非 script Agent 产出 `urgent` 一律降级为 `high`。
+3. **单引擎与统一可观测边界**：定时/事件触发协作流的推送决策收口于 `WorkflowService._completeRun` / `_pauseRunWithError`（`Coordinator` 走同一 `evaluateScheduleNotification` 纯函数），绝不在 `RunRuntime` 等其他层复制第二套评估逻辑；所有评估结论与实际渠道 HTTP 状态统一持久化于 `workflow_runs.notify_audit_json`。
+4. **不在 Hub 内置脚本清单解析器或独立预览沙盒**：快捷命令接入继续保持「本机 AI 代配 + `ah workers add --kind script --test`」极简路径，不引入注释清单语法或冗余预览端点。

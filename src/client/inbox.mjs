@@ -457,6 +457,11 @@ export async function runScheduleCommand(args, { configDir, io = console, spawnF
       const schemaObj = parseJsonOrFileFlag(flags, "schema");
       const gateRuleObj = parseJsonOrFileFlag(flags, "gate-rule") ?? parseJsonOrFileFlag(flags, "gate_rule");
       const notifyRuleObj = parseJsonOrFileFlag(flags, "notify-rule") ?? parseJsonOrFileFlag(flags, "notify_rule");
+      const rawNotifyMode = flags["notify-mode"] ?? flags.notify_mode;
+      const notifyMode =
+        rawNotifyMode !== undefined && rawNotifyMode !== true && String(rawNotifyMode).trim() !== ""
+          ? String(rawNotifyMode).trim().toLowerCase()
+          : undefined;
 
       const rawTo = Array.isArray(flags.to)
         ? flags.to
@@ -506,6 +511,7 @@ export async function runScheduleCommand(args, { configDir, io = console, spawnF
         trigger,
         title: titleText,
         ...(inputText ? { input_text: inputText } : {}),
+        ...(notifyMode !== undefined ? { notify_mode: notifyMode } : {}),
         ...(notifyRuleObj !== undefined ? { notify_rule: notifyRuleObj } : {}),
         ...(stepsObj
           ? { steps: stepsObj }
