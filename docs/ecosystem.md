@@ -49,7 +49,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 ### 默认模型与 `thinking_level` 支持矩阵
 
 - **默认模型留空语义**：内置发现的 CLI 默认保持 `default_model: ""`（跟随工具自身配置与默认模型）；若本地配置文件探测到默认模型，则记录到 `detected_model` 供界面柔和展示（`自动 · <detected_model>`）与候选提示，不会强行附加 `-m/--model`。
-- **模型列表探测（`modelsCommand`）**：`opencode`（`models`）、`agy`（`models`）、`grok`（`models`）、`cursor`（`models`）、`pi`（`--list-models`）支持通过 `ah workers scan --probe-models` 或控制台「探测模型」按钮动态探测可用模型；`claude`、`codex`、`gemini` 附带常用预设候选。
+- **模型列表探测（`modelsCommand`）**：`opencode`（`models`）、`agy`（`models`）、`grok`（`models`）、`cursor`（`models`）、`pi`（`--list-models`）、企业版 `cli`（`--help` 里的当前账号模型 ID）支持通过 `ah workers scan --probe-models` 或控制台「探测模型」按钮动态探测可用模型；`claude`、`codex`、`gemini` 附带常用预设候选。企业版 `cli` 的思考档位与 T3 一样写在每个模型上：快照里的 `supportedEfforts` 优先，没有声明的模型用清单上的同一套档位。
 - **思考等级（`thinking_level`）支持矩阵**（统一使用 `off` / `low` / `medium` / `high` / `max` 原始档位名，留空跟随工具默认；不支持的 CLI 自动忽略不传参）：
 
 | CLI Key | 命令行参数形式 | 支持档位 | 映射说明 |
@@ -63,7 +63,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `agy` | `--effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
 | `grok` | `--reasoning-effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
 | `copilot` | `--effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
-| `cli` | `--effort <level>` | `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | 企业版 CodeBuddy 原词透传；留空则不传 `--effort` |
+| `cli` | `--effort <level>` | 按模型，原词为 `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | 企业版 CodeBuddy 原词透传；已声明档位的模型只用自己的档，未声明的用上面这一套；留空则不传 `--effort` |
 | `pi` | `--thinking <level>` | `off` / `low` / `medium` / `high` / `max` | 原值透传 |
 | `t3` | `--option effort=<level>` / `--option reasoningEffort=<level>` | `low` / `medium` / `high` / `max` | 仅首次 `thread start` 且显式传入 `<provider>/<model>` 时生效；Codex provider 用 `reasoningEffort`（`max`→`xhigh`），其余用 `effort`（`off`→`low`） |
 | 其余 16 种 CLI | 无独立思考参数 | `[]`（不支持） | 透传时自动忽略并正常执行 |
