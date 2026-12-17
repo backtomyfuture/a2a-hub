@@ -614,7 +614,7 @@ const SENSITIVE_KV_UNCLOSED_DQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=]
 const SENSITIVE_KV_UNCLOSED_SQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gim");
 const SENSITIVE_KV_BARE_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=]\\s*)([^\\s"',}]{8,})`, "gi");
 
-// 统一端侧敏感凭据脱敏（供 ah report 等端侧上报复用，避免各处维护重复正则）。
+// 统一端侧敏感凭据脱敏（供 ah report 与 T3 微脉搏摘要复用，避免各处维护重复正则）。
 export function redactSensitiveText(input) {
   return String(input || "")
     // 优先整块脱敏 PEM 私钥（含日志被截断导致的未闭合块），避免被后续规则漏掉正文
@@ -638,7 +638,40 @@ export function redactSensitiveText(input) {
     .replace(SENSITIVE_KV_BARE_RE, "$1$2[REDACTED]");
 }
 
-// 解析 `t3 thread show <threadId> --json --messages N` 输出，提取最近一条 assistant 文本、直达链接与待审批数。
+// 脱敏并规范化为单行短摘要（<= maxLen，默认 240），供 T3 微脉搏展示。
+export function sanitizePulseSummary(text, maxLen = 240) {
+  if (text === undefined || text === null) return "";
+  const limit = Number.isFinite(Number(maxLen)) ? Math.trunc(Number(maxLen)) : 240;
+  if (limit <= 0) return "";
+  const redacted = redactSensitiveText(String(text));
+  const singleLine = redacted.replace(/\s+/g, " ").trim();
+  if (!singleLine) return "";
+  if (singleLine.length <= limit) return singleLine;
+  if (limit === 1) return singleLine.slice(0, 1);
+  return `${singleLine.slice(0, limit - 1).trimEnd()}…`;
+}
+
+function parseOptionalNonNegativeInt(...candidates) {
+  for (const raw of candidates) {
+    if (typeof raw === "number") {
+      if (Number.isFinite(raw) && raw >= 0 && raw <= Number.MAX_SAFE_INTEGER) {
+        return Math.trunc(raw);
+      }
+      continue;
+    }
+    if (typeof raw === "string") {
+      const s = raw.trim();
+      if (!s || !/^\d+(?:\.\d+)?$/.test(s)) continue;
+      const n = Number(s);
+      if (Number.isFinite(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER) {
+        return Math.trunc(n);
+      }
+    }
+  }
+  return null;
+}
+
+// 解析 `t3 thread show <threadId> --json --messages N` 输出，提取最近一条 assistant 文本、直达链接、计数与待审批数。
 export function parseT3ThreadShowOutput(stdout) {
   const raw = String(stdout || "").trim();
   if (!raw) return null;
@@ -669,8 +702,11 @@ export function parseT3ThreadShowOutput(stdout) {
     providerInstanceId,
     model,
     actualModel,
-    pendingRequestCount: Math.max(0, Math.trunc(Number(thread.pendingRequestCount || 0) || 0)),
+    pendingRequestCount: parseOptionalNonNegativeInt(thread.pendingRequestCount) ?? 0,
     lastAssistantText,
+    itemCount: parseOptionalNonNegativeInt(thread.itemCount, thread.messageCount, parsed.itemCount, parsed.messageCount),
+    runCount: parseOptionalNonNegativeInt(thread.runCount, thread.turnCount, parsed.runCount, parsed.turnCount),
+    snippet: sanitizePulseSummary(lastAssistantText, 240),
   };
 }
 
@@ -687,7 +723,7 @@ function keepHeadAndTail(text, maxLen) {
 export function buildNeedsInputPrompt(parsed, { threadInfo = null, sessionId = "" } = {}) {
   const tid = String(sessionId || parsed?.sessionId || threadInfo?.threadId || "").trim();
   const link = String(threadInfo?.link || "").trim();
-  const pendingCount = Math.max(0, Math.trunc(Number(threadInfo?.pendingRequestCount || 0) || 0));
+  const pendingCount = parseOptionalNonNegativeInt(threadInfo?.pendingRequestCount) ?? 0;
   const ref = tid ? `T3 线程 \`${tid}\`` : "T3 Code 线程";
   const refWithLink = link ? `${ref}（${link}）` : ref;
 

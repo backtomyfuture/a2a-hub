@@ -2495,6 +2495,75 @@ button.home-onboarding-action:hover {
   background: var(--primary);
   border-radius: 999px;
 }
+.t3-pulse-row {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+}
+.t3-pulse-row.is-stale {
+  border-color: color-mix(in srgb, var(--warning) 40%, var(--border));
+}
+.t3-pulse-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.t3-pulse-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #18181b;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+.t3-pulse-status {
+  color: var(--text);
+  font-weight: 500;
+}
+.t3-pulse-metric,
+.t3-pulse-time,
+.t3-pulse-waiting,
+.t3-pulse-local {
+  color: var(--muted);
+}
+.t3-pulse-pending {
+  color: var(--warning);
+  background: var(--warning-soft);
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+}
+.t3-pulse-stale {
+  color: var(--warning);
+  font-size: 11px;
+}
+.t3-pulse-reach {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.t3-pulse-tid {
+  font-size: 11px;
+  color: var(--muted);
+}
+.t3-pulse-summary {
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
 .chip-telemetry {
   background: var(--surface-2);
   color: var(--muted);
