@@ -2019,8 +2019,13 @@ function renderActivityItem(item, agentMap) {
   const kindLabel = isFinding ? "关键发现" : isSystem ? "系统事件" : "常规进度";
   const kindTone = isFinding ? "pill-warning" : isSystem ? "pill-primary" : "";
   const cls = isFinding ? "is-finding" : isSystem ? "is-system" : "is-progress";
-  const actorId = item?.actor_id || item?.actor_agent_id || "";
-  const actor = actorId ? agentDisplayName(actorId, agentMap) : (isSystem ? "Hub 系统" : "未知成员");
+  const actorId = String(item?.actor_id || item?.actor_agent_id || "").trim();
+  const actorAgent = actorId && agentMap
+    ? (typeof agentMap.get === "function" ? agentMap.get(actorId) : agentMap[actorId])
+    : null;
+  const actor = isSystem && (!actorId || actorId === "system" || actorId === "hub")
+    ? "Hub 系统"
+    : (actorId ? agentDisplayName(actorAgent, actorId) : (isSystem ? "Hub 系统" : "未知成员"));
   const createdAtMs = parseActivityTimeMs(item?.created_at);
   const timeText = Number.isFinite(createdAtMs) ? formatRelativeTime(createdAtMs) : "";
   const exactTime = Number.isFinite(createdAtMs) ? formatDateTime(createdAtMs) : "";

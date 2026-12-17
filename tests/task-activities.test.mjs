@@ -15,6 +15,7 @@ import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { TaskService } from "../src/core/task-service.mjs";
 import { CURRENT_SCHEMA_VERSION, HubStore, hashToken } from "../src/store/db.mjs";
+import { agentDisplayName } from "../src/web/utils.js";
 
 const AH = path.resolve("bin/ah.mjs");
 const LOOPBACK = "127.0.0.1";
@@ -576,7 +577,7 @@ test("M1 缺陷回归：Web 渲染 / 链视图游标 / 非字符串 body / 证�
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;"),
-    agentDisplayName: (id, map) => map.get(id)?.name || id,
+    agentDisplayName,
     formatRelativeTime: (ms) => {
       assert.equal(typeof ms, "number", "formatRelativeTime 必须收到数值毫秒");
       assert.ok(Number.isFinite(ms), "formatRelativeTime 毫秒数必须有限");
@@ -590,7 +591,7 @@ test("M1 缺陷回归：Web 渲染 / 链视图游标 / 非字符串 body / 证�
   });
   vm.runInContext(`${snippet}\nthis.__exports = { isSafeHttpUrl, parseActivityTimeMs, renderActivityEvidence, renderActivityItem };`, ctx);
   const { renderActivityItem } = ctx.__exports;
-  const agentMap = new Map([["worker-alpha", { name: "Alpha 执行者" }]]);
+  const agentMap = new Map([["worker-alpha", { id: "worker-alpha", name: "Alpha 执行者" }]]);
   const safeHref = ["https", "://", "example.invalid", "/pr/188"].join("");
   const html = renderActivityItem(
     {
@@ -610,6 +611,21 @@ test("M1 缺陷回归：Web 渲染 / 链视图游标 / 非字符串 body / 证�
   );
   assert.ok(html.includes("Alpha 执行者"), "Web 应读取 actor_id 渲染真实执行人");
   assert.ok(!html.includes("未知成员"), "Web 不应退化为未知成员");
+  assert.ok(!html.includes("[object Map]"), "Web 不应把 Map 对象渲染为 [object Map]");
+  const sysHtml = renderActivityItem(
+    {
+      id: 2,
+      task_id: "task_demo",
+      actor_id: "system",
+      kind: "system",
+      source_type: "system",
+      body: "租约已回收",
+      created_at: "2026-12-17T03:44:58.000Z",
+    },
+    agentMap,
+  );
+  assert.ok(sysHtml.includes("Hub 系统"), "系统事件应显示 Hub 系统");
+  assert.ok(!sysHtml.includes("[object Map]"), "系统事件不应显示 [object Map]");
   assert.ok(html.includes("刚刚") && html.includes("2026-12-17T03:44:57.907Z"), "Web 应正确解析 ISO 时间");
   assert.ok(!html.includes("NaN") && !html.includes("Invalid Date"), "Web 时间不应出现 NaN 或 Invalid Date");
   assert.ok(html.includes(`href="${safeHref}"`), "Web 应将 {type:'link', ref} 渲染为可点击链接");
@@ -743,7 +759,7 @@ test("M1 缺陷回归：Web 渲染 / 链视图游标 / 非字符串 body / 证�
     try {
       const jwtSample = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
       const slackSample = "xoxb-1234567890-abcdef123456";
-      const rawMsg = `api_key: "supersecret123" {"password": "my-secret-pass"} token='abc12345xyz' ${slackSample} ${jwtSample}`;
+      const rawMsg = `api_key: "supersecret123" {"password": "it's-a-secret-pw"} password = "pa'ss-word-123" token: 'say "hi" secret-123' ${slackSample} ${jwtSample}`;
       await execFileAsync(process.execPath, [AH, "report", rawMsg], {
         encoding: "utf8",
         env: {
@@ -752,7 +768,7 @@ test("M1 缺陷回归：Web 渲染 / 链视图游标 / 非字符串 body / 证�
           AH_REPORT_TOKEN: "ah_rpt_dummy",
         },
       });
-      for (const secret of ["supersecret123", "my-secret-pass", "abc12345xyz", slackSample, jwtSample]) {
+      for (const secret of ["supersecret123", "it's-a-secret-pw", "pa'ss-word-123", 'say "hi" secret-123', slackSample, jwtSample]) {
         assert.ok(!capturedBody.includes(secret), `敏感值不应原样上报: ${secret}`);
       }
       assert.ok(capturedBody.includes("[REDACTED]"), "脱敏后应包含 [REDACTED]");
