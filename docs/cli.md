@@ -14,7 +14,7 @@ Default configuration directory: `~/.a2a-hub` (override with `--config <dir>` or
 | | `ah join <url> [--device <id>] [--service]` | Attach this computer to an existing Hub and auto-discover local CLIs |
 | | `ah expose [tailscale\|cf <url>\|status\|off] [--auto-token]` | Expose a local Hub via Tailscale Funnel 443 or run a Cloudflare WAF probe |
 | | `ah service [--ensure \| --remove]` | Install, self-heal, or remove the user-level background service (LaunchAgent / systemd / Windows Scheduled Task) |
-| **Workers & Diagnostics** | `ah workers <list \| scan \| add \| remove>` | List, incrementally scan 27+ local CLIs (`--probe-models`), add (`--kind script [--timeout 10..3600] [--test]` dry-run capped at `min(timeout, 30)s` for deterministic shortcuts), or remove local workers |
+| **Workers & Diagnostics** | `ah workers <list \| scan \| add \| remove>` | List, incrementally scan 28+ local CLIs (`--probe-models`), add (`--kind script [--timeout 10..3600] [--test]` dry-run capped at `min(timeout, 30)s` for deterministic shortcuts), or remove local workers |
 | | `ah doctor` | Read-only health check of config, `0600` permissions, keys, SQLite WAL, and reachability |
 | | `ah agents [list \| pause <id> \| resume <id>]` | Inspect the online agent catalog or pause/resume an agent |
 | | `ah update [--check]` | Pull the latest code, refresh built-in Skills, and hot-restart the background service |

@@ -1,4 +1,4 @@
-// 本机 CLI Agent 清单（27 种主流编码/终端 CLI）与自动发现/模型探测。
+// 本机 CLI Agent 清单（28 种主流编码/终端 CLI）与自动发现/模型探测。
 // 从 config.mjs 独立抽离，方便增改单个 CLI 参数而不污染核心配置读写逻辑。
 
 import { execFile } from "node:child_process";
@@ -269,6 +269,37 @@ export const KNOWN_CLIS = [
     approvalPolicy: "never",
     defaultModels: [],
     thinking: { mode: "none", levels: [] },
+  },
+  {
+    // 企业版 CodeBuddy 的可执行文件名是泛化的 cli，不能只凭名字登记。
+    key: "cli",
+    bin: "cli",
+    acceptBinary: "codebuddy-enterprise",
+    name: "CodeBuddy Code（企业版）",
+    platform: "codebuddy",
+    summary: "本机企业版 CodeBuddy Code（命令名为 cli）编程与多模型开发 CLI",
+    tools: ["bash", "files", "git"],
+    modelFlag: "--model",
+    outputMode: "json",
+    command: "{bin} -p --output-format json -y {model_args} {thinking_args} {prompt}",
+    resumeCommand: "{bin} -p --output-format json -y -r {session} {model_args} {thinking_args} {prompt}",
+    timeoutSec: 900,
+    approvalPolicy: "never",
+    defaultModels: [],
+    // 企业版帮助里的原词：minimal / low / medium / high / xhigh / max。空档表示不传 --effort。
+    thinking: {
+      mode: "flag",
+      flag: "--effort",
+      levels: ["minimal", "low", "medium", "high", "xhigh", "max"],
+      labels: {
+        minimal: "Minimal",
+        low: "Low",
+        medium: "Medium",
+        high: "High",
+        xhigh: "Extra High",
+        max: "Max",
+      },
+    },
   },
   {
     key: "copilot",
@@ -547,6 +578,69 @@ export function findCliSpec(platformOrKey) {
   );
 }
 
+// 未归类本机命令的历史占位平台名。它和目录 key `cli`（企业版 CodeBuddy）不是一回事。
+function isGenericCliPlatform(value) {
+  return String(value || "").trim().toLowerCase() === "cli";
+}
+
+// 普通 Worker 仍先认 platform（控制台图标、回执格式）。
+// 企业版命令名是泛化的 cli：Worker 的 key 或中台侧的 worker_key 命中，
+// 且 platform 不是占位名、并与该条目的 platform（codebuddy）一致时才认领。
+// 占位 platform "cli" 不能拿去匹配目录，否则自定义命令会去读 ~/.cli，还会带上 --effort。
+export function resolveWorkerCliSpec(worker) {
+  if (!worker || typeof worker !== "object") return null;
+  const platform = String(worker.platform || "").trim().toLowerCase();
+  const rawKey = String(worker.key || worker.worker_key || "").trim();
+  const byKey = findCliSpec(rawKey);
+  if (byKey?.acceptBinary) {
+    const specPlatform = String(byKey.platform || "").trim().toLowerCase();
+    if (platform && !isGenericCliPlatform(platform) && platform === specPlatform) return byKey;
+  } else if (byKey && (isGenericCliPlatform(platform) || !platform)) {
+    return byKey;
+  }
+  if (platform && !isGenericCliPlatform(platform)) {
+    const byPlatform = findCliSpec(platform);
+    if (byPlatform && !byPlatform.acceptBinary) return byPlatform;
+  }
+  if (byKey && !byKey.acceptBinary) return byKey;
+  return null;
+}
+
+function normalizeCliPath(value) {
+  return String(value || "").replace(/\\/g, "/").toLowerCase();
+}
+
+// `cli` 这个名字太泛。只有安装路径或文件头能证明是企业版 CodeBuddy 才接受。
+// Windows 全局安装是 cli.cmd 批处理包装，路径和文件头都可能是反斜杠，不能只认正斜杠。
+export function isCodeBuddyEnterpriseBinary(binPath, fsImpl = fs) {
+  try {
+    if (typeof fsImpl.statSync === "function") {
+      const stat = fsImpl.statSync(binPath);
+      // FIFO / 设备节点上读文件头可能一直阻塞，只接受普通文件。
+      if (stat && typeof stat.isFile === "function" && !stat.isFile()) return false;
+    }
+    const real = String(fsImpl.realpathSync(binPath) || "");
+    if (normalizeCliPath(real).includes("/@genie/agent-cli/")) return true;
+    const fd = fsImpl.openSync(binPath, "r");
+    try {
+      const buf = Buffer.alloc(8192);
+      const n = fsImpl.readSync(fd, buf, 0, buf.length, 0);
+      const head = buf.subarray(0, n).toString("utf8");
+      const normHead = head.replace(/\\/g, "/").toLowerCase();
+      return head.includes("CODEBUDDY") || normHead.includes("@genie/agent-cli");
+    } finally {
+      fsImpl.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function binaryAccepted(spec, binPath, fsImpl = fs) {
+  if (spec?.acceptBinary !== "codebuddy-enterprise") return true;
+  return isCodeBuddyEnterpriseBinary(binPath, fsImpl);
+}
+
 function getEnvPathValue(env = process.env, isWin = false) {
   if (!env || typeof env !== "object") return "";
   if (!isWin) return String(env.PATH || "");
@@ -719,12 +813,13 @@ export function whichBinary(
   return null;
 }
 
-export function resolveSpecBinary(spec, whichFn = whichBinary) {
+export function resolveSpecBinary(spec, whichFn = whichBinary, fsImpl = fs) {
   const candidates = Array.isArray(spec?.bins) && spec.bins.length ? spec.bins : [spec?.bin];
   for (const bin of candidates) {
     if (!bin) continue;
     const hit = whichFn(bin);
-    if (hit) return hit;
+    // 带 acceptBinary 的条目不能只凭命令名算「已安装」。
+    if (hit && binaryAccepted(spec, hit, fsImpl)) return hit;
   }
   return null;
 }
@@ -782,8 +877,8 @@ export function validateWorkerCommand(
   }
 
   if (rawHead === "{bin}") {
-    const spec = findCliSpec(worker?.platform || worker?.key);
-    const resolved = spec ? resolveSpecBinary(spec, effectiveWhich) : null;
+    const spec = resolveWorkerCliSpec(worker);
+    const resolved = spec ? resolveSpecBinary(spec, effectiveWhich, fsImpl) : null;
     if (resolved) return { ok: true, blocking: false, resolved };
     const expected = spec?.bin || "{bin}";
     return {
@@ -875,6 +970,8 @@ const JSON_MODEL_PATHS = {
   gemini: [".gemini", "settings.json"],
   qwen: [".qwen", "settings.json"],
   codebuddy: [".codebuddy", "settings.json"],
+  // 企业版把配置从 ~/.codebuddy 迁到了 ~/.cli（目录里有 .migrated-from-codebuddy）
+  cli: [".cli", "settings.json"],
   agy: [".agy", "settings.json"],
   iflow: [".iflow", "settings.json"],
   copilot: [".copilot", "config.json"],
@@ -955,8 +1052,7 @@ export function expandWorkerCwdPath(
 
 // 返回指定 Worker 依赖的本地 CLI 配置文件路径，供守护进程监听 mtime 变化即时重同步。
 export function getCliConfigPathsForWorker(worker, homeDir = os.homedir(), env = process.env) {
-  const needle = typeof worker === "string" ? worker : (worker?.platform || worker?.key || "");
-  const spec = findCliSpec(needle) || (worker?.key ? findCliSpec(worker.key) : null);
+  const spec = typeof worker === "string" ? findCliSpec(worker) : resolveWorkerCliSpec(worker);
   if (spec?.key === "t3") {
     return listT3WatchPaths(homeDir, env);
   }
@@ -1627,6 +1723,7 @@ export function discoverLocalWorkers({
   defaultCwd = os.homedir(),
   platform = process.platform,
   env = process.env,
+  fsImpl = fs,
 } = {}) {
   const effectiveWhich =
     whichFn === whichBinary
@@ -1634,8 +1731,8 @@ export function discoverLocalWorkers({
       : whichFn;
   const found = [];
   for (const spec of KNOWN_CLIS) {
-    const binPath = resolveSpecBinary(spec, effectiveWhich);
-    if (!binPath) continue;
+    const binPath = resolveSpecBinary(spec, effectiveWhich, fsImpl);
+    if (!binPath || !binaryAccepted(spec, binPath, fsImpl)) continue;
     const detectedModel = detectDefaultModel(spec.key, homeDir, env);
     const detectedThinking = detectDefaultThinking(spec.key, homeDir, env);
     const configuredModels = detectConfiguredModels(spec.key, homeDir, env);
@@ -1793,7 +1890,7 @@ export function resolveWorkerSteerMode(workerOrAgent) {
   if (resumeCmd) {
     return "restart";
   }
-  const spec = findCliSpec(workerOrAgent.platform || workerOrAgent.worker_key || workerOrAgent.key);
+  const spec = resolveWorkerCliSpec(workerOrAgent);
   if (spec && String(spec.resumeCommand || "").trim()) {
     return "restart";
   }
@@ -1817,7 +1914,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     workspaceEdit = undefined,
   } = opts || {};
   const scriptMode = isScriptWorker(worker);
-  const spec = scriptMode ? null : findCliSpec(worker.platform || worker.key);
+  const spec = scriptMode ? null : resolveWorkerCliSpec(worker);
 
   let card = null;
   if (!scriptMode) {

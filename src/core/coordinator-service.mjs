@@ -19,7 +19,7 @@ import {
   syncScheduleRunHead,
 } from "./run-runtime.mjs";
 import { thinkingValueIds } from "./capability-card.mjs";
-import { controlKeysIn, findCliSpec } from "./config.mjs";
+import { controlKeysIn, resolveWorkerCliSpec } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
 import {
   attachmentDisplayName,
@@ -683,7 +683,7 @@ export class CoordinatorService {
           .filter((c) => c.severity === "blocking")
           .map((c) => sanitizeSingleLine(c.code ? `[${c.code}] ${c.message}` : c.message, 100))
           .filter(Boolean);
-        const cliSpec = findCliSpec(platformKey);
+        const cliSpec = resolveWorkerCliSpec({ platform: a.platform, worker_key: a.worker_key });
         const supportsResume = Boolean(cliSpec?.resumeCommand);
         const rawTel = telEngine && typeof telEngine.getAgentTelemetry === "function" ? telEngine.getAgentTelemetry(a.id) : null;
         const agentTelemetry = rawTel && rawTel.sample_count >= 2 ? rawTel : null;

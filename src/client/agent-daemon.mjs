@@ -4,7 +4,8 @@
 import os from "node:os";
 import path from "node:path";
 import { isTaskApproved } from "../core/server-secret.mjs";
-import { clampTimeoutSec, findCliSpec, loadConfigJson, resolveClientToken, taskHeartbeatIntervalMs, taskLivenessLeaseSec } from "../core/config.mjs";
+import { isCodeBuddyEnterpriseBinary } from "../core/cli-catalog.mjs";
+import { clampTimeoutSec, findCliSpec, loadConfigJson, resolveClientToken, resolveWorkerCliSpec, taskHeartbeatIntervalMs, taskLivenessLeaseSec, whichBinary } from "../core/config.mjs";
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { runDetachedCommand } from "../core/proc.mjs";
 import { formatCliFailure, isTransientCliFailure, parseCliOutput, renderWorkerCommand } from "../core/receipt.mjs";
@@ -174,7 +175,16 @@ export class AgentDaemon {
     const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(this.command || ""));
     const cmdFirstTok = String(this.command || "").trim().replace(/^["']|["']$/g, "").split(/\s+/)[0] || "";
     const cmdBinBase = cmdFirstTok ? path.basename(cmdFirstTok).replace(/\.(?:exe|cmd|bat)$/i, "") : "";
-    const spec = findCliSpec(this.platform) || findCliSpec(this.agentId) || findCliSpec(cmdBinBase);
+    // 中台侧 Agent id 常带设备前缀（mac-1--cli）。platform=codebuddy 会先落到公开版，
+    // 只有命令本身能自证是企业版 cli 时才改用企业版目录，避免凭 id 后缀误认。
+    const namedSpec = resolveWorkerCliSpec({ platform: this.platform, key: this.agentId });
+    let spec = namedSpec;
+    if (cmdBinBase.toLowerCase() === "cli" && namedSpec?.key !== "cli") {
+      const binPath = path.isAbsolute(cmdFirstTok) ? cmdFirstTok : whichBinary(cmdFirstTok);
+      if (binPath && isCodeBuddyEnterpriseBinary(binPath)) spec = findCliSpec("cli");
+    } else if (!spec && cmdBinBase && cmdBinBase.toLowerCase() !== "cli") {
+      spec = findCliSpec(cmdBinBase);
+    }
     const outputMode = spec?.outputMode || "auto";
     const requestedModel = String(claimed.model || "").trim();
     const rawThinking = normalizeThinkingLevel(claimed.thinking_level || "");

@@ -131,9 +131,9 @@ test("thinking.mjs: 档位归一化、严格校验、模型防注入与参数构
 });
 
 test("cli-catalog.mjs & config.mjs: thinking 声明、default_model 留空、新配置探测与 probeCliModels", async () => {
-  assert.equal(KNOWN_CLIS.length, 27);
+  assert.equal(KNOWN_CLIS.length, 28);
 
-  const expectedThinkingKeys = ["claude", "codex", "opencode", "amp", "droid", "agy", "grok", "copilot", "pi", "aider", "t3"];
+  const expectedThinkingKeys = ["claude", "codex", "opencode", "amp", "droid", "agy", "grok", "copilot", "pi", "aider", "t3", "cli"];
   for (const spec of KNOWN_CLIS) {
     assert.equal(Object.prototype.hasOwnProperty.call(spec, "skills"), false, `${spec.key} 不应再包含 skills 字段`);
     assert.ok(Array.isArray(spec.tools) && spec.tools.length > 0, `${spec.key} 应保留非空 tools 数组`);

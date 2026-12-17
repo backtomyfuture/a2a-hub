@@ -7,7 +7,8 @@ import { runDoctor } from "../src/cli/doctor.mjs";
 import { DeviceDaemon } from "../src/client/device-daemon.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { collectAnswersSinceLastQuestion } from "../src/client/task-runner.mjs";
-import { readT3CapabilityCard } from "../src/core/cli-catalog.mjs";
+import { isCodeBuddyEnterpriseBinary, readT3CapabilityCard, resolveWorkerCliSpec } from "../src/core/cli-catalog.mjs";
+import { capabilityCardForWorker } from "../src/core/capability-card.mjs";
 import {
   KNOWN_CLIS,
   detectConfiguredModels,
@@ -16,10 +17,12 @@ import {
   discoverLocalWorkers,
   expandCliCommandTemplate,
   findCliSpec,
+  getCliConfigPathsForWorker,
   mergeDiscoveredWorkers,
   resolveSpecBinary,
   saveConfigJson,
   saveWorkersJson,
+  validateWorkerCommand,
   whichBinary,
 } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
@@ -249,6 +252,141 @@ test("CLI Auto-Discovery: >=26 种 CLI 唯一性、坏软链跳过、多别名�
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("企业版 CodeBuddy：泛名 cli 必须自证后才扫描，并读取 ~/.cli 默认模型", () => {
+  const spec = findCliSpec("cli");
+  assert.equal(spec?.acceptBinary, "codebuddy-enterprise");
+  assert.equal(spec?.platform, "codebuddy");
+  assert.equal(spec?.command, "{bin} -p --output-format json -y {model_args} {thinking_args} {prompt}");
+  assert.equal(spec?.resumeCommand, "{bin} -p --output-format json -y -r {session} {model_args} {thinking_args} {prompt}");
+  assert.equal(spec?.thinking?.flag, "--effort");
+  assert.deepEqual(spec?.thinking?.levels, ["minimal", "low", "medium", "high", "xhigh", "max"]);
+  assert.equal(findCliSpec("codebuddy")?.key, "codebuddy");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-cli-ent-"));
+  const homeDir = path.join(tmpDir, "home");
+  const okBin = path.join(tmpDir, "cli-ok");
+  const badBin = path.join(tmpDir, "cli-other");
+  try {
+    fs.mkdirSync(path.join(homeDir, ".cli"), { recursive: true });
+    fs.writeFileSync(path.join(homeDir, ".cli", "settings.json"), JSON.stringify({ model: "hy4-flash-free" }));
+    fs.writeFileSync(okBin, "#!/usr/bin/env node\n// CODEBUDDY enterprise\n", { mode: 0o755 });
+    fs.writeFileSync(badBin, "#!/bin/sh\necho other-cli\n", { mode: 0o755 });
+
+    const found = discoverLocalWorkers({
+      whichFn: (bin) => (bin === "cli" ? okBin : null),
+      homeDir,
+      defaultCwd: homeDir,
+    });
+    assert.deepEqual(found.map((w) => w.key), ["cli"]);
+    assert.equal(found[0].platform, "codebuddy");
+    assert.equal(found[0].default_model, "");
+    assert.equal(found[0].detected_model, "hy4-flash-free");
+    // Windows 短路径里的 ~ 会被 quoteCliPathToken 加上引号，不能用 startsWith(okBin)。
+    assert.equal(splitCommandLine(found[0].command)[0], okBin);
+    assert.ok(found[0].command.includes("-p --output-format json -y"));
+    assert.ok(found[0].command.includes("{thinking_args}"));
+    assert.ok(found[0].resume_command.includes("-r"));
+    assert.equal(found[0].thinking?.flag, "--effort");
+    const renderedMin = renderWorkerCommand({ worker: found[0], prompt: "hi", thinkingLevel: "minimal" });
+    assert.match(renderedMin, /--effort ['"]minimal['"]/);
+    const renderedEmpty = renderWorkerCommand({ worker: found[0], prompt: "hi", thinkingLevel: "" });
+    assert.equal(renderedEmpty.includes("--effort"), false);
+    const renderedResume = renderWorkerCommand({
+      worker: found[0],
+      prompt: "hi",
+      sessionId: "sess-1",
+      thinkingLevel: "xhigh",
+    });
+    assert.match(renderedResume, /--effort ['"]xhigh['"]/);
+    assert.match(renderedResume, /(^|\s)-r(\s|$)/);
+    assert.equal(
+      validateWorkerCommand(
+        { key: "cli", platform: "codebuddy", command: "{bin} -p {prompt}" },
+        { whichFn: () => badBin, homeDir, platform: "darwin" }
+      ).ok,
+      false
+    );
+    assert.equal(
+      validateWorkerCommand(
+        { key: "cli", platform: "codebuddy", command: "{bin} -p {prompt}" },
+        { whichFn: (name) => (name === "cli" ? okBin : null), homeDir, platform: "darwin" }
+      ).ok,
+      true
+    );
+
+    const card = capabilityCardForWorker(found[0], { homeDir });
+    assert.equal(card?.detected_model, "hy4-flash-free");
+    assert.deepEqual(card?.models?.map((m) => m.id), ["hy4-flash-free"]);
+    assert.deepEqual(
+      card?.models?.[0]?.thinking_values?.map((v) => v.id),
+      ["minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+    const watched = getCliConfigPathsForWorker(found[0], homeDir);
+    assert.equal(watched.length, 1);
+    assert.ok(watched[0].endsWith(`${path.sep}.cli${path.sep}settings.json`));
+
+    const missed = discoverLocalWorkers({
+      whichFn: (bin) => (bin === "cli" ? badBin : null),
+      homeDir,
+      defaultCwd: homeDir,
+    });
+    assert.deepEqual(missed.map((w) => w.key), []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("企业版 CodeBuddy：自证认路径分隔符，占位平台名 cli 不认领", () => {
+  function fakeFs({ real = "", head = "", isFile = true } = {}) {
+    return {
+      statSync() {
+        return { isFile: () => isFile };
+      },
+      realpathSync() {
+        return real;
+      },
+      openSync() {
+        return 3;
+      },
+      readSync(_fd, buf) {
+        const src = Buffer.from(head);
+        src.copy(buf);
+        return src.length;
+      },
+      closeSync() {},
+    };
+  }
+
+  assert.equal(
+    isCodeBuddyEnterpriseBinary("C:\\npm\\cli.cmd", fakeFs({
+      real: "C:\\npm\\node_modules\\@genie\\agent-cli\\bin\\cli.cmd",
+    })),
+    true
+  );
+  assert.equal(
+    isCodeBuddyEnterpriseBinary("/opt/cli", fakeFs({
+      real: "/opt/cli",
+      head: "%~dp0\\node_modules\\@genie\\agent-cli\\bin\\cli",
+    })),
+    true
+  );
+  assert.equal(
+    isCodeBuddyEnterpriseBinary("/opt/cli", fakeFs({ real: "/opt/other", head: "echo hi" })),
+    false
+  );
+  assert.equal(
+    isCodeBuddyEnterpriseBinary("/dev/fifo", fakeFs({ real: "/dev/fifo", isFile: false })),
+    false
+  );
+
+  assert.equal(resolveWorkerCliSpec({ key: "custom-sh", platform: "cli" }), null);
+  assert.equal(resolveWorkerCliSpec({ key: "cli", platform: "cli" }), null);
+  assert.equal(resolveWorkerCliSpec({ platform: "codebuddy", worker_key: "cli" })?.key, "cli");
+  assert.equal(resolveWorkerCliSpec({ key: "cli", platform: "codebuddy" })?.key, "cli");
+  assert.equal(resolveWorkerCliSpec({ platform: "codebuddy", worker_key: "codebuddy" })?.key, "codebuddy");
+  assert.equal(resolveWorkerCliSpec({ key: "claude", platform: "cli" })?.key, "claude");
 });
 
 test("DeviceDaemon: 真并发多 Worker 执行、同上下文 Session 续接与 Ed25519 审批验签", async () => {

@@ -3,7 +3,7 @@
 import {
   detectConfiguredModels,
   detectDefaultModel,
-  findCliSpec,
+  resolveWorkerCliSpec,
   readT3CapabilityCard,
 } from "./cli-catalog.mjs";
 import { makeHttpError } from "./errors.mjs";
@@ -109,7 +109,7 @@ export function capabilityCardFromFiles(spec, homeDir, env) {
 }
 
 export function capabilityCardForWorker(worker, { homeDir, env, probe = null } = {}) {
-  const spec = findCliSpec(worker?.platform || worker?.key);
+  const spec = resolveWorkerCliSpec(worker);
   if (!spec) return null;
   if (spec.key === "t3") return readT3CapabilityCard(homeDir, env);
   if (probe && (Array.isArray(probe.model_catalog) ? probe.model_catalog.length : Array.isArray(probe) && probe.length)) {

@@ -3,7 +3,7 @@
 import {
   expandCommandHomeTokens,
   expandWorkerCwdPath,
-  findCliSpec,
+  resolveWorkerCliSpec,
 } from "./cli-catalog.mjs";
 import { makeHttpError } from "./errors.mjs";
 import {
@@ -41,11 +41,8 @@ export function buildWorkerThinkingCommand({ worker, model = "", thinkingLevel =
   if (embedded) {
     throw makeHttpError(`模型「${modelId}」不接受单独的思考等级「${level}」`, 400, "thinking_not_supported");
   }
-  const thinkingSpec =
-    worker?.thinking ||
-    findCliSpec(worker?.platform)?.thinking ||
-    findCliSpec(worker?.key)?.thinking ||
-    null;
+  const cliSpec = resolveWorkerCliSpec(worker);
+  const thinkingSpec = worker?.thinking || cliSpec?.thinking || null;
   let t3OptionSpec = null;
   if (thinkingSpec?.mode === "t3-option") {
     const key = String(entry?.thinking_key || "").trim();
@@ -81,12 +78,8 @@ function buildWorkerSchemaArgs({
   platform = process.platform,
   onSkip = null,
 } = {}) {
-  const schemaSpec =
-    worker?.schema_flag ||
-    worker?.schemaFlag ||
-    findCliSpec(worker?.platform)?.schemaFlag ||
-    findCliSpec(worker?.key)?.schemaFlag ||
-    null;
+  const cliSpec = resolveWorkerCliSpec(worker);
+  const schemaSpec = worker?.schema_flag || worker?.schemaFlag || cliSpec?.schemaFlag || null;
   if (!schemaSpec || !schemaSpec.flag) return "";
   if (schemaSpec.newThreadOnly && useResume) return "";
 

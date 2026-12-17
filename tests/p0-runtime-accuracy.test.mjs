@@ -85,8 +85,8 @@ test("1. renderWorkerCommand 完整保留多行 Python/YAML 缩进、换行与�
   assert.deepEqual(roundTripped, ["tool.exe", trickyWinStr]);
 });
 
-test("2. KNOWN_CLIS outputMode 覆盖全量 27 CLI，纯文本 CLI 免疫 JSON 劫持，auto/json 安全提取且保留用量与错误详情", () => {
-  assert.equal(KNOWN_CLIS.length, 27);
+test("2. KNOWN_CLIS outputMode 覆盖全量 28 CLI，纯文本 CLI 免疫 JSON 劫持，auto/json 安全提取且保留用量与错误详情", () => {
+  assert.equal(KNOWN_CLIS.length, 28);
   for (const spec of KNOWN_CLIS) {
     assert.ok(
       ["json", "jsonl", "text"].includes(spec.outputMode),

@@ -5,7 +5,7 @@
 import crypto from "node:crypto";
 import os from "node:os";
 import { execFile, spawn } from "node:child_process";
-import { expandCommandHomeTokens, findCliSpec, resolveSpecBinary } from "./cli-catalog.mjs";
+import { expandCommandHomeTokens, resolveSpecBinary, resolveWorkerCliSpec } from "./cli-catalog.mjs";
 import { buildProcEnv, buildSpawnSpec, createLineStreamer, formatSpawnError, splitCommandLine } from "./proc.mjs";
 import { buildWorkerThinkingCommand } from "./receipt.mjs";
 import { shellQuote } from "./thinking.mjs";
@@ -205,7 +205,7 @@ function buildWarmCommandString({ protocol, worker, model = "", thinkingLevel = 
   const rawTpl = String(worker?.warm_command || worker?.command || "").trim();
   if (!rawTpl) return "";
 
-  const spec = findCliSpec(worker?.platform || worker?.key);
+  const spec = resolveWorkerCliSpec(worker);
   let expandedTpl = expandCommandHomeTokens(rawTpl, {
     homeDir,
     env,

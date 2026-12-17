@@ -165,12 +165,12 @@ test("Device Workers Management: worker-presets、本机 Worker 热增改删落�
     assert.ok(localDev, "本机 Device 应标记 is_local=true");
 
     const presetsRes = await owner.get("/api/v1/worker-presets");
-    assert.ok(Array.isArray(presetsRes.presets) && presetsRes.presets.length >= 27);
+    assert.ok(Array.isArray(presetsRes.presets) && presetsRes.presets.length >= 28);
     for (const preset of presetsRes.presets) {
       assert.equal(Object.prototype.hasOwnProperty.call(preset, "skills"), false, `worker-presets(${preset.key}) 不应包含 skills`);
       assert.ok(Array.isArray(preset.tools) && preset.tools.length > 0, `worker-presets(${preset.key}) 应保留 tools`);
     }
-    for (const k of ["amp", "droid", "agy", "grok", "cursor", "codebuddy", "copilot", "qwen", "kimi", "kiro", "cline", "kilo", "t3"]) {
+    for (const k of ["amp", "droid", "agy", "grok", "cursor", "codebuddy", "cli", "copilot", "qwen", "kimi", "kiro", "cline", "kilo", "t3"]) {
       assert.ok(presetsRes.presets.some((p) => p.key === k), `presets 应包含 ${k}`);
     }
     const t3Preset = presetsRes.presets.find((p) => p.key === "t3");

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="og-title og-desc">
   <title id="og-title">a2a-hub — Self-hosted multi-agent orchestration hub</title>
-  <desc id="og-desc">Zero Deps, SQLite, 27+ CLIs, MCP OAuth 2.1, Owner Approval</desc>
+  <desc id="og-desc">Zero Deps, SQLite, 28+ CLIs, MCP OAuth 2.1, Owner Approval</desc>
   <defs>
     <linearGradient id="og-bg" x1="0" y1="0" x2="1280" y2="640" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#09090d"/>
@@ -108,7 +108,7 @@
     <text x="201" y="28" text-anchor="middle" class="t-pill">SQLite</text>
 
     <rect x="268" y="0" width="124" height="44" rx="22" fill="#6D5BFF" fill-opacity="0.16" stroke="#818cf8" stroke-opacity="0.42" stroke-width="1.2"/>
-    <text x="330" y="28" text-anchor="middle" class="t-pill">27+ CLIs</text>
+    <text x="330" y="28" text-anchor="middle" class="t-pill">28+ CLIs</text>
 
     <rect x="406" y="0" width="184" height="44" rx="22" fill="#6D5BFF" fill-opacity="0.16" stroke="#818cf8" stroke-opacity="0.42" stroke-width="1.2"/>
     <text x="498" y="28" text-anchor="middle" class="t-pill">MCP OAuth 2.1</text>

@@ -1,10 +1,10 @@
 # a2a-hub 兼容生态
 
-这份清单是 README 里「27 种本机 CLI + 14 套云端 / 桌面模板」的完整明细。自动发现逻辑在 [`src/core/cli-catalog.mjs`](../src/core/cli-catalog.mjs)（`KNOWN_CLIS`），模板在 [`src/templates/`](../src/templates/)（由 [`src/templates/index.mjs`](../src/templates/index.mjs) 聚合）。
+这份清单是 README 里「28 种本机 CLI + 14 套云端 / 桌面模板」的完整明细。自动发现逻辑在 [`src/core/cli-catalog.mjs`](../src/core/cli-catalog.mjs)（`KNOWN_CLIS`），模板在 [`src/templates/`](../src/templates/)（由 [`src/templates/index.mjs`](../src/templates/index.mjs) 聚合）。
 
 Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把它登记为可调度的 Worker，或在控制台为云端 / 桌面 Agent 生成接入提示词。
 
-## 27 种自动发现的本机 CLI
+## 28 种自动发现的本机 CLI
 
 | CLI Key | 工具名称 | 可执行命令 / 别名 | 非交互免审批模式与能力特点 |
 | --- | --- | --- | --- |
@@ -20,6 +20,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `grok` | Grok CLI | `grok` | `--output-format stream-json --always-approve -p`，支持 `-r {session}` 续接 |
 | `cursor` | Cursor Agent | `cursor-agent` | `-p --output-format json --force`，支持 `--resume` 续接 |
 | `codebuddy` | CodeBuddy Code | `codebuddy` / `cbc` | `-p --output-format json -y`，兼容数组事件流与 `-r` 续接 |
+| `cli` | CodeBuddy Code（企业版） | `cli`（须确认为企业版 CodeBuddy） | 与 `codebuddy` 相同：`-p --output-format json -y`，`-r` 续接；另支持 `--effort`；默认模型读 `~/.cli/settings.json` |
 | `copilot` | GitHub Copilot CLI | `copilot` | `-p {prompt} --allow-all --silent` |
 | `qwen` | Qwen Code | `qwen` | `-p {prompt} --yolo --output-format json`，支持 `--resume` |
 | `kimi` | Kimi Code CLI | `kimi` | `-p {prompt} --output-format stream-json`，支持 `-S {session}` 续接 |
@@ -62,6 +63,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
 | `agy` | `--effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
 | `grok` | `--reasoning-effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
 | `copilot` | `--effort <level>` | `low` / `medium` / `high` / `max` | `off` 自动映射为 `low` |
+| `cli` | `--effort <level>` | `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | 企业版 CodeBuddy 原词透传；留空则不传 `--effort` |
 | `pi` | `--thinking <level>` | `off` / `low` / `medium` / `high` / `max` | 原值透传 |
 | `t3` | `--option effort=<level>` / `--option reasoningEffort=<level>` | `low` / `medium` / `high` / `max` | 仅首次 `thread start` 且显式传入 `<provider>/<model>` 时生效；Codex provider 用 `reasoningEffort`（`max`→`xhigh`），其余用 `effort`（`off`→`low`） |
 | 其余 16 种 CLI | 无独立思考参数 | `[]`（不支持） | 透传时自动忽略并正常执行 |
