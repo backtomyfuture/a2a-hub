@@ -915,6 +915,15 @@ export class RunRuntime {
       }
     }
 
+    const coordSvc = this.coordinatorService || this.taskService?.coordinatorService;
+    if (coordSvc && typeof coordSvc.reconcilePendingFindings === "function") {
+      try {
+        coordSvc.reconcilePendingFindings(now);
+      } catch (err) {
+        this.logger?.error?.(`[a2a-hub] pending_findings reconcile failed: ${err?.message || err}`);
+      }
+    }
+
     return {
       scanned: entries.length,
       advanced,

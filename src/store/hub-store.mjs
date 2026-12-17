@@ -1770,6 +1770,148 @@ export class HubStore {
     return rows.map((r) => serializeTaskActivity(r));
   }
 
+  getTaskActivityById(id) {
+    const numId = Math.trunc(Number(id));
+    if (!Number.isFinite(numId) || numId <= 0) return null;
+    const row = this.stmt("SELECT * FROM task_activities WHERE id = ?").get(numId);
+    return row ? serializeTaskActivity(row) : null;
+  }
+
+  listUnconsumedFindingActivities(rootTaskId, { limit = 100, upToId = null, subtaskOnly = false } = {}) {
+    const rootId = String(rootTaskId || "").trim();
+    if (!rootId) return [];
+    const args = [rootId];
+    const extraClauses = [];
+    if (subtaskOnly) {
+      extraClauses.push("t.source = 'coordinator_subtask'");
+    }
+    const maxId = upToId !== null && upToId !== undefined && upToId !== "" ? Math.trunc(Number(upToId)) : 0;
+    if (Number.isFinite(maxId) && maxId > 0) {
+      extraClauses.push("ta.id <= ?");
+      args.push(maxId);
+    }
+    const extraSql = extraClauses.length ? ` AND ${extraClauses.join(" AND ")}` : "";
+    const unbounded = limit === null || limit === 0;
+    let limitSql = "";
+    if (!unbounded) {
+      const safeLimit = Math.min(Math.max(sqlInt(limit, 100), 1), 10000);
+      limitSql = " LIMIT ?";
+      args.push(safeLimit);
+    }
+    const rows = this.stmt(`
+      SELECT ta.* FROM task_activities ta
+      JOIN tasks t ON t.id = ta.task_id
+      WHERE ta.root_task_id = ? AND ta.kind = 'finding' AND ta.consumed_by_turn_id IS NULL${extraSql}
+      ORDER BY ta.id ASC${limitSql}
+    `).all(...args);
+    return rows.map((r) => serializeTaskActivity(r));
+  }
+
+  listRootsWithUnconsumedFindings({
+    limit = 200,
+    afterCreatedAt = null,
+    afterRootId = null,
+    subtaskOnly = true,
+  } = {}) {
+    const args = [];
+    const sourceFilter = subtaskOnly ? "\n        AND t.source = 'coordinator_subtask'" : "";
+    const hasCursor =
+      typeof afterCreatedAt === "string" &&
+      typeof afterRootId === "string" &&
+      afterRootId !== "";
+    let havingSql = "";
+    if (hasCursor) {
+      havingSql = "\n      HAVING (MIN(ta.created_at) > ? OR (MIN(ta.created_at) = ? AND ta.root_task_id > ?))";
+      args.push(afterCreatedAt, afterCreatedAt, afterRootId);
+    }
+    const unbounded = limit === null || limit === 0;
+    let limitSql = "";
+    if (!unbounded) {
+      const safeLimit = Math.min(Math.max(sqlInt(limit, 200), 1), 2000);
+      limitSql = "\n      LIMIT ?";
+      args.push(safeLimit);
+    }
+    return this.stmt(`
+      SELECT ta.root_task_id, MIN(ta.created_at) AS earliest_created_at, COUNT(*) AS pending_count
+      FROM task_activities ta
+      JOIN tasks t ON t.id = ta.task_id
+      JOIN tasks rt ON rt.id = ta.root_task_id
+      WHERE ta.kind = 'finding'
+        AND ta.consumed_by_turn_id IS NULL${sourceFilter}
+        AND rt.source = 'coordinator'
+        AND json_extract(rt.params_json, '$.coordinator.enabled') = 1
+        AND json_extract(rt.params_json, '$.coordinator._origin') = 'hub:coordinator:v1'
+        AND COALESCE(json_extract(rt.params_json, '$.coordinator.stopped'), 0) != 1
+        AND json_extract(rt.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks')
+      GROUP BY ta.root_task_id${havingSql}
+      ORDER BY earliest_created_at ASC, ta.root_task_id ASC${limitSql}
+    `).all(...args).map((r) => ({
+      root_task_id: String(r.root_task_id),
+      earliest_created_at: String(r.earliest_created_at || ""),
+      pending_count: Number(r.pending_count || 0),
+    }));
+  }
+
+  markUnconsumedSubtaskFindingsConsumedUpTo({
+    rootTaskId,
+    upToId,
+    turnId,
+    consumedAt = new Date().toISOString(),
+  } = {}) {
+    const rid = String(rootTaskId || "").trim();
+    const tid = String(turnId || "").trim();
+    const maxId = Math.trunc(Number(upToId));
+    if (!rid || !tid || !Number.isFinite(maxId) || maxId <= 0) return 0;
+    const ts = typeof consumedAt === "string" && consumedAt.trim()
+      ? consumedAt.trim()
+      : new Date().toISOString();
+    // 仅消费截止点之前的业务子任务 finding，绝不误标 Leader 自身 Turn 或认领后新到的 finding
+    const res = this.stmt(`
+      UPDATE task_activities
+      SET consumed_by_turn_id = ?, consumed_at = ?
+      WHERE root_task_id = ?
+        AND kind = 'finding'
+        AND consumed_by_turn_id IS NULL
+        AND id <= ?
+        AND EXISTS (
+          SELECT 1 FROM tasks t
+          WHERE t.id = task_activities.task_id
+            AND t.source = 'coordinator_subtask'
+        )
+    `).run(tid, ts, rid, maxId);
+    return Number(res.changes || 0);
+  }
+
+  markActivitiesConsumed({ activityIds = [], turnId, consumedAt = new Date().toISOString() } = {}) {
+    const tid = String(turnId || "").trim();
+    if (!tid) return 0;
+    const ids = [
+      ...new Set(
+        (Array.isArray(activityIds) ? activityIds : [])
+          .map((x) => Math.trunc(Number(x)))
+          .filter((x) => Number.isFinite(x) && x > 0)
+      ),
+    ];
+    if (!ids.length) return 0;
+    const ts = typeof consumedAt === "string" && consumedAt.trim()
+      ? consumedAt.trim()
+      : new Date().toISOString();
+    let total = 0;
+    const chunkSize = 200;
+    for (let i = 0; i < ids.length; i += chunkSize) {
+      const slice = ids.slice(i, i + chunkSize);
+      const placeholders = slice.map(() => "?").join(",");
+      const res = this.stmtForIn(
+        `UPDATE task_activities
+         SET consumed_by_turn_id = ?, consumed_at = ?
+         WHERE consumed_by_turn_id IS NULL AND id IN (${placeholders})`,
+        slice.length
+      ).run(tid, ts, ...slice);
+      total += Number(res.changes || 0);
+    }
+    return total;
+  }
+
   // ---- Files & 多对多任务关联 ----
 
   getFileMeta(id, now = Date.now()) {

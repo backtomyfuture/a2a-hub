@@ -16,11 +16,14 @@ import {
   validateScriptInputs,
 } from "./script-worker.mjs";
 import {
+  ACTIVE_COORDINATOR_STATUSES,
   COORDINATOR_ORIGIN,
   COORDINATOR_ROOT_SOURCE,
+  COORDINATOR_ROUND_SOURCES,
   COORDINATOR_SUBTASK_SOURCE,
   CoordinatorService,
   DEFAULT_COORDINATOR_DEADLINE_SEC,
+  DEFAULT_MAX_PROACTIVE_WAKES,
   isCoordinatorRequested,
   isCoordinatorSubtask,
   isCoordinatorTask,
@@ -48,6 +51,7 @@ import {
 export { hydrateTaskMessages, normalizeFlowAction };
 
 export const MAX_STEERS_PER_TASK = 5;
+export const MAX_INSTRUCTIONS_PER_TASK = 20;
 export const MAX_ACTIVITY_BODY_CHARS = 2000;
 export const MAX_ACTIVITY_EVIDENCE_ITEMS = 10;
 
@@ -157,17 +161,17 @@ function buildSearchSnippet(text, queryLower, maxLen = 120) {
 }
 
 export class TaskService {
-  constructor(store, { defaultLeaseSec = DEFAULT_TASK_LEASE_SEC, workflowHook = null, fileStore = null, broker = null } = {}) {
+  constructor(store, { defaultLeaseSec = DEFAULT_TASK_LEASE_SEC, workflowHook = null, fileStore = null, broker = null, findingCoalesceMs } = {}) {
     this.store = store;
     this.defaultLeaseSec = defaultLeaseSec;
     this.workflowHook = workflowHook;
     this._beforeCommitTransitionHook = null;
     this._transitionListeners = new Set();
-    this.coordinatorService = new CoordinatorService(store, this, { fileStore, broker });
+    this.coordinatorService = new CoordinatorService(store, this, { fileStore, broker, findingCoalesceMs });
   }
 
-  setCoordinatorDeps({ fileStore = null, broker = null } = {}) {
-    this.coordinatorService.setDeps({ fileStore, broker });
+  setCoordinatorDeps({ fileStore = null, broker = null, findingCoalesceMs } = {}) {
+    this.coordinatorService.setDeps({ fileStore, broker, findingCoalesceMs });
   }
 
   setWorkflowHook(hook) {
@@ -568,6 +572,14 @@ export class TaskService {
     coordinator = null,
     coordinatorExternalDataOffset = null,
     summarizeBy = "",
+    claimToken = null,
+    claim_token = null,
+    parentClaimToken = null,
+    parent_claim_token = null,
+    triggeredByActivityId = null,
+    triggered_by_activity_id = null,
+    notifyOnComplete = undefined,
+    notify_on_complete = undefined,
   } = {}) {
     const targetsRaw = Array.isArray(to) ? to : to ? [to] : [];
     const targets = [...new Set(targetsRaw.map((x) => String(x || "").trim()).filter(Boolean))];
@@ -607,11 +619,18 @@ export class TaskService {
     const hasExplicitTimeout = timeoutSec !== undefined && timeoutSec !== null && timeoutSec !== "";
     const safeTimeout = clampTimeoutSec(timeoutSec);
     const hasExplicitMaxRetries = maxRetries !== undefined && maxRetries !== null && maxRetries !== "";
+    const effectiveParentClaimToken = claimToken ?? claim_token ?? parentClaimToken ?? parent_claim_token ?? null;
+    const effectiveTriggeredByActivityId = triggeredByActivityId ?? triggered_by_activity_id ?? null;
+    const rawNotifyOnComplete = notifyOnComplete !== undefined ? notifyOnComplete : notify_on_complete;
     const now = Date.now();
 
     return this.store.transaction(() => {
       const cleanBaseParams = stripUntrustedCoordinatorParams(params);
       delete cleanBaseParams._timeout_explicit;
+      if (rawNotifyOnComplete !== undefined) {
+        if (rawNotifyOnComplete === true) cleanBaseParams.notify_on_complete = true;
+        else if (rawNotifyOnComplete === false) delete cleanBaseParams.notify_on_complete;
+      }
       const rawParentTaskId = parentTaskId ? String(parentTaskId).trim() : "";
       const idemHash = idempotencyKey
         ? computeIdempotencyHash({
@@ -633,6 +652,9 @@ export class TaskService {
             parentTaskId: rawParentTaskId,
             coordinator: coordinator ?? null,
             summarizeBy: String(summarizeBy || ""),
+            ...(effectiveTriggeredByActivityId !== null && effectiveTriggeredByActivityId !== ""
+              ? { triggeredByActivityId: Number(effectiveTriggeredByActivityId) }
+              : {}),
           })
         : "";
       const cachedDispatch = readIdempotencyWithHash(this.store, scope, idempotencyKey, idemHash);
@@ -677,6 +699,8 @@ export class TaskService {
             fromNode,
             actor,
             contextId: reqContextId,
+            claimToken: effectiveParentClaimToken,
+            triggeredByActivityId: effectiveTriggeredByActivityId,
             now,
           })
         : null;
@@ -760,16 +784,22 @@ export class TaskService {
             coordinatorExternalDataOffset <= finalInputText.length
               ? coordinatorExternalDataOffset
               : null;
+          const maxProactiveWakes = Number(coordConfig.max_proactive_wakes ?? DEFAULT_MAX_PROACTIVE_WAKES);
           finalParams.coordinator = {
             _origin: COORDINATOR_ORIGIN,
             enabled: true,
             root_task_id: taskId,
             prev_round_task_id: null,
             round: 1,
+            business_round: 1,
+            wake_kind: "business",
+            proactive_wake_used: 0,
+            max_proactive_wakes: maxProactiveWakes,
             max_rounds: coordConfig.max_rounds,
             max_subtasks: coordConfig.max_subtasks,
             allowed_agents: coordConfig.allowed_agents,
             wake_policy: coordConfig.wake_policy || "all",
+            ...(coordConfig.wake_on_failure === true ? { wake_on_failure: true } : {}),
             deadline_sec: deadlineSec,
             deadline_at: now + deadlineSec * 1000,
             guide_offset: finalInputText.length,
@@ -792,6 +822,10 @@ export class TaskService {
             contextId: finalContextId,
             coordinatorAgentId: agent.id,
             round: 1,
+            businessRound: 1,
+            wakeKind: "business",
+            proactiveWakeUsed: 0,
+            maxProactiveWakes,
             maxRounds: coordConfig.max_rounds,
             totalSubtasks: 0,
             maxSubtasks: coordConfig.max_subtasks,
@@ -971,6 +1005,10 @@ export class TaskService {
       throw makeHttpError("任务已被其他执行者认领", 409, "claim_conflict");
     }
 
+    if (COORDINATOR_ROUND_SOURCES.has(row.source)) {
+      this.coordinatorService.onLeaderTurnClaimedInTx(row.id, { now });
+    }
+
     const ag = this.store.getAgent(row.to_agent_id);
     this.store.touchAgentSeen(row.to_agent_id, now, 0);
 
@@ -1002,7 +1040,7 @@ export class TaskService {
   // 认领归属与轮次令牌护栏：仅在 working 态校验；claim_token 不经公开读接口暴露，仅认领时下发给获胜方。
   // 升级兼容：v3 -> v4 迁移时已处于 working 且 claim_token=NULL 的存量任务，未传 claimToken 时跳过 claimed_by 校验；
   // 若任务已发生过回收或重试（retry_count > 0），对远端执行通道（HTTP/MCP）强制要求回传匹配的最新 claim_token，防止同 Agent 僵尸会话竞态覆盖。
-  _assertClaimOwnership(task, { actorId, claimToken, requireTokenOnRetry = false } = {}) {
+  _assertClaimOwnership(task, { actorId, claimToken, requireTokenOnRetry = false, requireTokenOnReclaim = false } = {}) {
     if (task.state !== "working") return;
     const storedToken = this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token ?? null;
     if (storedToken && task.claimed_by) {
@@ -1017,11 +1055,20 @@ export class TaskService {
     }
     const missingToken = claimToken === undefined || claimToken === null || claimToken === "";
     if (!missingToken) {
-      if (!storedToken || String(claimToken) !== String(storedToken)) {
+      if (typeof claimToken !== "string" || !storedToken || claimToken !== String(storedToken)) {
         throw makeHttpError("认领令牌已失效，任务可能已被回收并重新认领", 409, "stale_claim");
       }
-    } else if (requireTokenOnRetry && storedToken && Number(task.retry_count || 0) > 0) {
-      throw makeHttpError("任务已发生回收或重试，必须携带最新 claim_token 才能提交状态", 409, "stale_claim");
+    } else if (storedToken) {
+      let mustProvide = Boolean(requireTokenOnRetry && Number(task.retry_count || 0) > 0);
+      if (!mustProvide && requireTokenOnReclaim) {
+        const claimRow = this._stmt(
+          "SELECT COUNT(*) AS cnt FROM messages WHERE task_id = ? AND kind = 'status' AND body = 'claimed'"
+        ).get(task.id);
+        mustProvide = Number(claimRow?.cnt || 0) > 1;
+      }
+      if (mustProvide) {
+        throw makeHttpError("任务已发生回收、重试或重新认领，必须携带最新 claim_token 才能提交状态", 409, "stale_claim");
+      }
     }
   }
 
@@ -1040,12 +1087,14 @@ export class TaskService {
       const now = Date.now();
       const safeLease = this._resolveLeaseSec(leaseSec, task.timeout_sec);
       const leaseUntil = now + safeLease * 1000;
-      const { pending_steers: _ignoredPendingSteers, ...safeProgress } = progress && typeof progress === "object" ? progress : {};
+      const { pending_steers: _ignoredPendingSteers, pending_instructions: _ignoredPendingInsts, ...safeProgress } =
+        progress && typeof progress === "object" ? progress : {};
       const ackSet = new Set((Array.isArray(ackSteerIds) ? ackSteerIds : []).map((x) => String(x || "").trim()).filter(Boolean));
       const existingSteers = Array.isArray(task.progress?.pending_steers) ? task.progress.pending_steers : [];
       const remainingSteers = ackSet.size > 0
         ? existingSteers.filter((s) => !ackSet.has(String(s?.steer_id || "")))
         : existingSteers;
+      const existingInstructions = Array.isArray(task.progress?.pending_instructions) ? task.progress.pending_instructions : [];
       const mergedProgress = {
         ...(task.progress || {}),
         ...safeProgress,
@@ -1053,6 +1102,8 @@ export class TaskService {
       };
       if (remainingSteers.length > 0) mergedProgress.pending_steers = remainingSteers;
       else delete mergedProgress.pending_steers;
+      if (existingInstructions.length > 0) mergedProgress.pending_instructions = existingInstructions;
+      else delete mergedProgress.pending_instructions;
 
       this._stmt(`
         UPDATE tasks SET lease_until = ?, progress_json = ?, updated_at = ? WHERE id = ?
@@ -1183,7 +1234,7 @@ export class TaskService {
     return normalized;
   }
 
-  // 上报任务运行中的离散动态（M1：纯可观测性；绝不改任务状态、不续租、不推高 changed_seq/水位）。
+  // 上报任务运行中的离散动态（支持顺带下发与显式确认 pending_instructions，以及 finding 触发协作链合并评估）。
   reportActivity(taskId, {
     actorId,
     claimToken = null,
@@ -1193,6 +1244,8 @@ export class TaskService {
     evidence = [],
     dedupeKey = "",
     dedupe_key = "",
+    ackInstructionIds = [],
+    ack_instruction_ids = [],
     actor = null,
     requireClaimToken = true,
   } = {}) {
@@ -1218,6 +1271,10 @@ export class TaskService {
     if (cleanDedupe.length > 128) {
       throw makeHttpError("dedupe_key 长度不能超过 128 字符", 400, "invalid_dedupe_key");
     }
+    const rawAckIds = Array.isArray(ackInstructionIds) && ackInstructionIds.length
+      ? ackInstructionIds
+      : (Array.isArray(ack_instruction_ids) ? ack_instruction_ids : []);
+    const ackSet = new Set(rawAckIds.map((x) => String(x || "").trim()).filter(Boolean));
 
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
@@ -1231,9 +1288,13 @@ export class TaskService {
       }
 
       const storedToken = this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token ?? null;
-      const missingToken = claimToken === undefined || claimToken === null || String(claimToken).trim() === "";
+      const isNonStringToken = claimToken !== undefined && claimToken !== null && typeof claimToken !== "string";
+      if (isNonStringToken) {
+        throw makeHttpError("认领令牌格式非法，无权上报动态", 409, "stale_claim");
+      }
+      const missingToken = claimToken === undefined || claimToken === null || claimToken.trim() === "";
       if (requireClaimToken) {
-        if (!storedToken || missingToken || String(claimToken) !== String(storedToken)) {
+        if (!storedToken || missingToken || claimToken !== String(storedToken)) {
           throw makeHttpError("认领令牌缺失或已失效，无权上报动态", 409, "stale_claim");
         }
       } else {
@@ -1241,6 +1302,7 @@ export class TaskService {
           actorId: callerId,
           claimToken,
           requireTokenOnRetry: true,
+          requireTokenOnReclaim: true,
         });
       }
 
@@ -1258,10 +1320,48 @@ export class TaskService {
         dedupe_key: cleanDedupe,
       });
 
+      const prevProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
+      const existingInsts = Array.isArray(prevProgress.pending_instructions) ? prevProgress.pending_instructions : [];
+      let ackUpdated = false;
+      const nowAck = Date.now();
+      const nextInsts = existingInsts.map((item) => {
+        if (!item || typeof item !== "object") return item;
+        const iid = String(item.instruction_id || "").trim();
+        if (ackSet.size > 0 && iid && ackSet.has(iid) && item.status !== "acked") {
+          ackUpdated = true;
+          return { ...item, status: "acked", acked_at: nowAck };
+        }
+        return item;
+      });
+      if (ackUpdated) {
+        this._stmt("UPDATE tasks SET progress_json = ? WHERE id = ?").run(
+          JSON.stringify({ ...prevProgress, pending_instructions: nextInsts }),
+          task.id
+        );
+      }
+      const pendingInstructions = nextInsts.filter(
+        (item) => item && typeof item === "object" && item.status !== "acked"
+      );
+
+      if (!deduplicated && normKind === "finding" && isCoordinatorSubtask(task)) {
+        const rootTask = rootTaskId ? this.store.getTask(rootTaskId) : null;
+        const isActiveCoordChain = Boolean(
+          rootTask &&
+          isCoordinatorTask(rootTask) &&
+          !rootTask.params?.coordinator?.stopped &&
+          ACTIVE_COORDINATOR_STATUSES.has(rootTask.params?.coordinator?.status)
+        );
+        if (isActiveCoordChain) {
+          this.store.afterCommit(() => {
+            this.coordinatorService.scheduleFindingEvaluation(rootTaskId);
+          });
+        }
+      }
+
       return {
         activity: presentTaskActivity(activity),
         deduplicated,
-        pending_instructions: [],
+        pending_instructions: pendingInstructions,
       };
     });
   }
@@ -1464,6 +1564,154 @@ export class TaskService {
     });
   }
 
+  // 双向指示通道（与 steer 互斥去重，绝不双通道重复发送，绝不触发破坏性 restart）：
+  // - steer_mode === "native": 复用 steerTask 实时 stdin 注入，不写入 pending_instructions；
+  // - steer_mode === "restart" / "none"（含冷执行 CLI 与云端 MCP/HTTP Agent）: 写入 progress_json.pending_instructions 随 reportActivity 返回并需显式 ack。
+  sendTaskInstruction(taskId, { fromNode = "owner", text = "", actor = null, idempotencyKey = "" } = {}) {
+    const rawTrimmed = String(text || "").trim();
+    if (!rawTrimmed) {
+      throw makeHttpError("指示内容 text 不能为空", 400, "missing_text");
+    }
+    const cleanText = rawTrimmed.slice(0, 16000);
+    const idemKey = String(idempotencyKey || "").trim();
+    const idemScope = `instruct:${fromNode}:${taskId}`;
+    // 基于完整未截断原文计算幂等哈希，防止超过 16000 字时不同指令发生幂等碰撞串单
+    const idemHash = idemKey ? computeIdempotencyHash({ taskId: String(taskId), text: rawTrimmed }) : "";
+
+    return this.store.transaction(() => {
+      const cached = readIdempotencyWithHash(this.store, idemScope, idemKey, idemHash);
+      if (cached) return cached;
+
+      const task = this.store.getTask(taskId);
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
+      const effectiveActor =
+        actor || (String(fromNode) === "owner" ? { kind: "owner", id: "owner" } : { kind: "agent", id: String(fromNode) });
+      if (!actorCanControlTaskAsSender(effectiveActor, task)) {
+        throw makeHttpError("仅机主或任务发起方可向运行中任务发送指示", 403, "forbidden");
+      }
+      if (task.state !== "working") {
+        throw makeHttpError(`当前状态 ${task.state} 不可发送运行中指示（仅 working 状态支持）`, 409, "invalid_state");
+      }
+
+      const ag = this.store.getAgent(task.to_agent_id);
+      const prevMsgs = this.store.listMessages(task.id);
+      const isOwner = effectiveActor.kind === "owner";
+      if (!isOwner) {
+        const hadAuthRequest = prevMsgs.some((m) => m.kind === "auth_request");
+        const rootTaskId = task.params?._coord_subtask?.root_task_id || "";
+        const rootTask = rootTaskId ? this.store.getTask(rootTaskId) : null;
+        const requiresApproval = Boolean(
+          ag?.approval_policy === "always" ||
+          ag?.approval_policy === "risk" ||
+          task.params?.require_approval ||
+          rootTask?.params?.require_approval ||
+          hadAuthRequest
+        );
+        if (requiresApproval) {
+          throw makeHttpError("需审批任务仅允许机主发送运行中指示", 403, "steer_requires_owner");
+        }
+      }
+
+      const declaredSteerMode = String(ag?.metadata?.steer_mode || "").trim().toLowerCase();
+      const steerMode =
+        ag?.device_id && (declaredSteerMode === "native" || declaredSteerMode === "restart")
+          ? declaredSteerMode
+          : "none";
+
+      if (steerMode === "native") {
+        const steerRes = this.steerTask(taskId, { fromNode, text: cleanText, actor, idempotencyKey });
+        const res = {
+          ok: true,
+          channel: "native_steer",
+          instruction_id: steerRes.steer.steer_id,
+          steer: steerRes.steer,
+          steer_mode: "native",
+          task: steerRes.task,
+          ...(steerRes.idempotent ? { idempotent: true } : {}),
+        };
+        if (idemKey) {
+          saveIdempotencyWithHash(this.store, idemScope, idemKey, idemHash, res);
+        }
+        return res;
+      }
+
+      const prevInstCount = prevMsgs.filter((m) => m.kind === "instruction").length;
+      if (prevInstCount >= MAX_INSTRUCTIONS_PER_TASK) {
+        throw makeHttpError(`单任务运行中指示次数已达上限（${MAX_INSTRUCTIONS_PER_TASK} 次）`, 409, "instruction_limit_reached");
+      }
+
+      const now = Date.now();
+      const seq = this.store.nextSeq();
+      const instEntry = {
+        instruction_id: randomId("ins"),
+        text: cleanText,
+        from_node: String(fromNode),
+        status: "sent",
+        created_at: now,
+      };
+      const prevProgress = task.progress && typeof task.progress === "object" ? task.progress : {};
+      const prevInsts = Array.isArray(prevProgress.pending_instructions) ? prevProgress.pending_instructions : [];
+      const nextInsts = [...prevInsts, instEntry].slice(-50);
+      const nextProgress = {
+        ...prevProgress,
+        pending_instructions: nextInsts,
+        updated_at: now,
+      };
+      this._stmt("UPDATE tasks SET progress_json = ?, updated_at = ?, changed_seq = ? WHERE id = ?")
+        .run(JSON.stringify(nextProgress), now, seq, task.id);
+
+      const msg = this.store.appendMessage({
+        task_id: task.id,
+        context_id: task.context_id,
+        from_node: String(fromNode),
+        kind: "instruction",
+        body: cleanText,
+        data: {
+          instruction_id: instEntry.instruction_id,
+          channel: "report_piggyback",
+          created_at: now,
+        },
+        created_at: now,
+      });
+
+      this.store.emitChange({
+        type: "task.instruction_sent",
+        seq,
+        taskId: task.id,
+        contextId: task.context_id,
+        fromNode: String(fromNode),
+        agentId: task.to_agent_id,
+        deviceId: ag?.device_id ?? null,
+        state: task.state,
+        title: task.title,
+        instructionId: instEntry.instruction_id,
+        channel: "report_piggyback",
+        messageId: msg.id,
+      });
+
+      const hasPriorActivity = Boolean(
+        this._stmt("SELECT 1 FROM task_activities WHERE task_id = ? LIMIT 1").get(task.id)
+      );
+      const deliveryHint = hasPriorActivity
+        ? undefined
+        : "对方尚未上报过进度动态，指示已入队并将随其下次上报顺带送达；若该执行端不支持中途上报，指示可能无法在结束前生效";
+
+      const res = {
+        ok: true,
+        channel: "report_piggyback",
+        instruction_id: instEntry.instruction_id,
+        instruction: instEntry,
+        steer_mode: steerMode,
+        ...(deliveryHint ? { delivery_hint: deliveryHint } : {}),
+        task: this.getTaskDetail(task.id, { includeContextHistory: false }),
+      };
+      if (idemKey) {
+        saveIdempotencyWithHash(this.store, idemScope, idemKey, idemHash, res);
+      }
+      return res;
+    });
+  }
+
   ask(taskId, { actorId, claimToken = null, prompt, choices = [], actionSummary = "", diffPreview = "", options = [], data = {}, actor = null, requireClaimTokenOnRetry = false } = {}) {
     if (!String(prompt || "").trim()) {
       throw makeHttpError("追问内容 prompt 不能为空", 400, "missing_prompt");
@@ -1499,6 +1747,7 @@ export class TaskService {
       const requestId = randomId("qreq");
       const askProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
       delete askProgress.pending_steers;
+      delete askProgress.pending_instructions;
       this._stmt(`
         UPDATE tasks SET state = 'input-required', progress_json = ?, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
       `).run(JSON.stringify(askProgress), now, seq, task.id);
@@ -1576,9 +1825,12 @@ export class TaskService {
       const now = Date.now();
       const seq = this.store.nextSeq();
       const requestId = randomId("req");
+      const authProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
+      delete authProgress.pending_steers;
+      delete authProgress.pending_instructions;
       this._stmt(`
-        UPDATE tasks SET state = 'auth-required', lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
-      `).run(now, seq, task.id);
+        UPDATE tasks SET state = 'auth-required', progress_json = ?, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ? WHERE id = ?
+      `).run(JSON.stringify(authProgress), now, seq, task.id);
 
       const ag = this.store.getAgent(task.to_agent_id);
       const msg = this.store.appendMessage({
@@ -1751,6 +2003,7 @@ export class TaskService {
       const cleanedProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
       delete cleanedProgress.receipt_schema_validation;
       delete cleanedProgress.pending_steers;
+      delete cleanedProgress.pending_instructions;
       this._stmt(`
         UPDATE tasks
         SET state = 'completed', receipt_json = ?, progress_json = ?, error_message = NULL, lease_until = NULL, claim_token = NULL,
@@ -2073,14 +2326,39 @@ export class TaskService {
         Number(task.retry_count) < Number(task.max_retries);
       const ag = this.store.getAgent(task.to_agent_id);
 
+      const cleanedFailProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
+      delete cleanedFailProgress.pending_steers;
+      delete cleanedFailProgress.pending_instructions;
+
       if (canRetry) {
         const nextRetry = Number(task.retry_count) + 1;
-        this._stmt(`
-          UPDATE tasks
-          SET state = 'submitted', retry_count = ?, error_message = ?, claimed_by = NULL,
-              claimed_at = NULL, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ?
-          WHERE id = ?
-        `).run(nextRetry, errText, now, seq, task.id);
+        let nextParamsJson = null;
+        if (isCoordinatorTask(task) && task.params?.coordinator) {
+          const nextParams = {
+            ...task.params,
+            coordinator: {
+              ...task.params.coordinator,
+              claimed_activity_ids: [],
+              claimed_finding_max_id: 0,
+            },
+          };
+          nextParamsJson = JSON.stringify(nextParams);
+        }
+        if (nextParamsJson !== null) {
+          this._stmt(`
+            UPDATE tasks
+            SET state = 'submitted', retry_count = ?, error_message = ?, progress_json = ?, params_json = ?,
+                claimed_by = NULL, claimed_at = NULL, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ?
+            WHERE id = ?
+          `).run(nextRetry, errText, JSON.stringify(cleanedFailProgress), nextParamsJson, now, seq, task.id);
+        } else {
+          this._stmt(`
+            UPDATE tasks
+            SET state = 'submitted', retry_count = ?, error_message = ?, progress_json = ?,
+                claimed_by = NULL, claimed_at = NULL, lease_until = NULL, claim_token = NULL, updated_at = ?, changed_seq = ?
+            WHERE id = ?
+          `).run(nextRetry, errText, JSON.stringify(cleanedFailProgress), now, seq, task.id);
+        }
 
         const msg = this.store.appendMessage({
           task_id: task.id,
@@ -2109,9 +2387,9 @@ export class TaskService {
 
       this._stmt(`
         UPDATE tasks
-        SET state = 'failed', error_message = ?, lease_until = NULL, claim_token = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
+        SET state = 'failed', error_message = ?, progress_json = ?, lease_until = NULL, claim_token = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
         WHERE id = ?
-      `).run(errText, now, now, seq, task.id);
+      `).run(errText, JSON.stringify(cleanedFailProgress), now, now, seq, task.id);
 
       // 属于协作流或负责人异步协作的定时任务由各自引擎统一收口写入状态，避免子任务完成中途抢写
       if (task.schedule_id && !task.run_id && !isCoordinatorTask(task) && !isCoordinatorSubtask(task)) {
@@ -2428,11 +2706,14 @@ export class TaskService {
       const seq = this.store.nextSeq();
       const ag = this.store.getAgent(task.to_agent_id);
 
+      const cleanedCancelProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
+      delete cleanedCancelProgress.pending_steers;
+      delete cleanedCancelProgress.pending_instructions;
       this._stmt(`
         UPDATE tasks
-        SET state = 'canceled', error_message = ?, lease_until = NULL, claim_token = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
+        SET state = 'canceled', error_message = ?, progress_json = ?, lease_until = NULL, claim_token = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
         WHERE id = ?
-      `).run(String(reason || "canceled"), now, now, seq, task.id);
+      `).run(String(reason || "canceled"), JSON.stringify(cleanedCancelProgress), now, now, seq, task.id);
 
       const msg = this.store.appendMessage({
         task_id: task.id,

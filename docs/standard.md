@@ -21,7 +21,7 @@
 
 每条状态跃迁都会在 `messages` 表追加一条不可篡改的记录（`dispatch`、`status`、`question`、`answer`、`auth_request`、`auth_decision`、`receipt`、`error`、`retry`、`cancel`），任何正常流转接口均不得修改或删除历史消息。
 
-独立表 `task_activities`（Schema v8）用于记录执行中任务（`state = 'working'`）的细粒度工作动态与关键发现（`kind = 'progress' | 'finding' | 'system'`），严格与 `messages` 状态跃迁账本解耦：上报动态不会改写任务状态、不刷新租约、不推进 Leader `updates` 水位、不触发 `changed_seq` 或负责人唤醒。每条动态显式区分来源（`source_type: "system" | "agent_self_report"`），并映射到 A2A `TaskStatusUpdateEvent`（`state: "working", final: false`）语义。
+独立表 `task_activities`（Schema v8）用于记录执行中任务（`state = 'working'`）的细粒度工作动态与关键发现（`kind = 'progress' | 'finding' | 'system'`），严格与 `messages` 状态跃迁账本解耦：`progress` 上报不改写任务状态、不刷新租约、不推进 Leader `updates` 水位；而活跃负责人协作链子任务上报 `finding` 后，在事务提交后基于首条未消费 `finding.created_at` 调度 3～5 秒固定合并窗口（默认 `4000ms`），触发统一的 5 步无死锁中途唤醒评估与负责人双向指示通道（`pending_instructions`）。每条动态显式区分来源（`source_type: "system" | "agent_self_report"`），并映射到 A2A `TaskStatusUpdateEvent`（`state: "working", final: false`）语义。
 
 > 例外说明（机主清理终态废单 / 废线程）：仅当机主（`owner`）主动调用 `DELETE /api/v1/tasks/:id`（仅限终态任务）或 `DELETE /api/v1/threads/:contextId`（仅限不含活跃任务的线程）清理废单时，允许级联物理删除该任务 / 线程下的历史消息（`messages`）、工作动态（`task_activities`）与附件关联（`file_links`）。
 
@@ -70,7 +70,8 @@
   - `POST /api/v1/tasks/claim`（Device 跨启用 Worker 批量认领下一条）
   - `POST /api/v1/tasks/resolve-all`（严格限 `owner`，支持可选 `context_id` / `since_ms` 精确范围，批量将未处理的失败/已拒绝任务标为已处理以消红）
   - `POST /api/v1/tasks/:id/{claim,heartbeat,complete,fail,ask,auth,reply,cancel}`
-  - `POST /api/v1/tasks/:id/activities`、`GET /api/v1/tasks/:id/activities?scope=chain|task&after_id=<id>&limit=<n>`（工作动态上报与只读查询；写入严格校验 `task.state === 'working'`、`to_agent_id` 与有效 `claim_token`、`body <= 2000` 字、附件证据权限边界及 `dedupe_key` 幂等/内容冲突 `409`；查询按任务链 `root_task_id` 或单任务游标分页，绝不修改任务状态或推进水位）
+  - `POST /api/v1/tasks/:id/instructions`（向运行中任务下发双向指示：对 `native` 节点自动去重走实时 `steer`，对 `restart` / `none` 节点写入非破坏性的 `progress.pending_instructions` 随后续 `reportActivity` / `ah report` 响应体顺带送达）
+  - `POST /api/v1/tasks/:id/activities`、`GET /api/v1/tasks/:id/activities?scope=chain|task&after_id=<id>&limit=<n>`（工作动态上报与只读查询；写入严格校验 `task.state === 'working'`、`to_agent_id` 与有效 `claim_token`、`body <= 2000` 字、附件证据权限边界及 `dedupe_key` 幂等/内容冲突 `409`；支持通过 `ack_instruction_ids` 显式按 ID 确认待确认指示并将 `pending_instructions` 顺带返回给执行方；查询按任务链 `root_task_id` 或单任务游标分页，绝不修改任务状态或推进水位）
   - `POST /api/v1/tasks/:id/{resolve,retry}`、`DELETE /api/v1/tasks/:id`（严格限 `owner`；`resolve` 标为已处理、`retry` 由机主接管同线程重派并自动消红旧失败且报告过期剔除附件、`DELETE` 仅允许删除已结束的终态任务并级联清理其历史消息与工作动态）
   - `POST /api/v1/approvals/:taskId/decide`（**严格限 `owner`**，落库 `auth_decision` 消息强制锁定 `from_node = "owner"` 并绑定最新 `request_id`；注：曾触发过 `auth_request` 或策略为 `always` 的任务处于 `input-required` 时，非机主 `reply` 会作废旧审批并重开新 `request_id` 转回 `auth-required`，机主本人 `reply` 则直接恢复 `submitted`）
   - `GET /api/v1/threads`, `GET|DELETE /api/v1/threads/:contextId`（`DELETE` 严格限 `owner`，且仅允许删除不含活跃任务的线程）

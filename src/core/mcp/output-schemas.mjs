@@ -1,9 +1,9 @@
 // 与 executeMcpTool 实际返回对齐的 MCP outputSchema（20 个工具）。
 // 只描述契约，不改变字段名或业务语义；保留顶层必填字段与核心类型约束，精简嵌套树体积以降低 tools/list Token 开销。
 
+// JSON Schema 默认允许附加字段，省略冗余的 additionalProperties: true 以节省 tools/list wire 体积。
 const objectOpen = (properties = {}, required = []) => ({
   type: "object",
-  additionalProperties: true,
   properties,
   ...(required.length ? { required } : {}),
 });

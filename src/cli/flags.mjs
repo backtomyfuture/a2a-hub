@@ -34,7 +34,7 @@ const BOOLEAN_FLAGS = new Set([
   "finding",
 ]);
 
-const REPEATABLE_FLAGS = new Set(["attach"]);
+const REPEATABLE_FLAGS = new Set(["attach", "ack"]);
 
 export function parseSimpleFlags(argv) {
   const out = { _: [] };

@@ -19,7 +19,8 @@ const TRANSIENT_NETWORK_CODES = new Set([
 
 function withClaimToken(body, claimToken, claim_token) {
   const tok = claimToken ?? claim_token;
-  return tok !== undefined && tok !== null && tok !== "" ? { ...body, claim_token: String(tok) } : body;
+  // 原样透传 tok，避免把数组等非字符串隐式 String() 强转为合法令牌绕过服务端类型校验
+  return tok !== undefined && tok !== null && tok !== "" ? { ...body, claim_token: tok } : body;
 }
 
 function isTransientNetworkCode(code) {
@@ -359,11 +360,17 @@ export class GatewayClient {
   }
 
   reportActivity(taskId, payload = {}) {
-    const { claimToken, claim_token, signal = null, timeoutMs = 5000, ...rest } = payload || {};
+    const { claimToken, claim_token, ackInstructionIds, ack_instruction_ids, signal = null, timeoutMs = 5000, ...rest } = payload || {};
+    const body = { ...rest };
+    if (ackInstructionIds !== undefined && body.ack_instruction_ids === undefined) {
+      body.ack_instruction_ids = ackInstructionIds;
+    } else if (ack_instruction_ids !== undefined && body.ack_instruction_ids === undefined) {
+      body.ack_instruction_ids = ack_instruction_ids;
+    }
     // 单次短超时 POST，不走多秒瞬态重试，确保工作动态上报绝不拖慢或阻塞主任务执行。
     return this.post(
       `/api/v1/tasks/${encodeURIComponent(taskId)}/activities`,
-      withClaimToken(rest, claimToken, claim_token),
+      withClaimToken(body, claimToken, claim_token),
       { timeoutMs, signal }
     );
   }
@@ -436,6 +443,14 @@ export class GatewayClient {
 
   steerTask(taskId, { text = "", idempotencyKey = "" } = {}) {
     return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/steer`, {
+      text,
+    }, {
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {},
+    });
+  }
+
+  sendTaskInstruction(taskId, { text = "", idempotencyKey = "" } = {}) {
+    return this.post(`/api/v1/tasks/${encodeURIComponent(taskId)}/instructions`, {
       text,
     }, {
       headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {},

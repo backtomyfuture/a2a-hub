@@ -687,11 +687,13 @@ export class DeviceDaemon {
       if (typeof this.client?.reportActivity !== "function") {
         return writeJson(503, { ok: false, error: "unavailable", message: "当前客户端不支持工作动态上报" });
       }
+      const rawAck = payload.ack_instruction_ids ?? payload.ackInstructionIds;
       const result = await this.client.reportActivity(entry.taskId, {
         kind: payload.kind,
         body: payload.body,
         evidence: payload.evidence,
         dedupe_key: payload.dedupe_key,
+        ...(rawAck !== undefined ? { ack_instruction_ids: rawAck } : {}),
         claimToken: entry.claimToken,
       });
       return writeJson(200, { ok: true, ...result });

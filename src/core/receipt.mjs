@@ -605,6 +605,39 @@ function appendHintWithinLimit(baseMsg, hint, maxLen = 1000) {
   return `${cleanBase.slice(0, budget)}…\n${cleanHint}`;
 }
 
+// 敏感键名正则：支持常见带下划线/连字符前缀环境变量（如 AWS_SECRET_ACCESS_KEY / DB_PASSWORD / STRIPE_API_KEY），
+// 前缀段采用字符集互斥的分段写法避免 ReDoS 回溯，且不误伤 token_count / password_policy 等非凭据键。
+const SENSITIVE_KV_KEY_SRC = String.raw`(?<![A-Za-z0-9_-])(["']?(?:[A-Za-z0-9]{1,24}[_-]){0,6}(?:api[_-]?key|access[_-]?key|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization)["']?)`;
+const SENSITIVE_KV_DQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "gi");
+const SENSITIVE_KV_SQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "gi");
+const SENSITIVE_KV_UNCLOSED_DQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*\\\\?)$`, "gim");
+const SENSITIVE_KV_UNCLOSED_SQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gim");
+const SENSITIVE_KV_BARE_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=]\\s*)([^\\s"',}]{8,})`, "gi");
+
+// 统一端侧敏感凭据脱敏（供 ah report 等端侧上报复用，避免各处维护重复正则）。
+export function redactSensitiveText(input) {
+  return String(input || "")
+    // 优先整块脱敏 PEM 私钥（含日志被截断导致的未闭合块），避免被后续规则漏掉正文
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi, "[REDACTED]")
+    .replace(/\bah_(?:owner|dev|ag|tok|oa|or|rpt|hook|hk)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
+    .replace(/\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, "[REDACTED]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED]")
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
+    // URL Basic Auth 密码段（有界 scheme + 排除路径分隔符，避免 ReDoS 且不误伤 https://host:8080/path@tag）
+    .replace(/\b([a-z][a-z0-9+.-]{0,15}:\/\/[^:\s/@/?#]+:)([^@\s/?#"'<>]+)(@)/gi, "$1[REDACTED]$3")
+    .replace(/\b(Authorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)([^\s"',}]{8,})/gi, "$1[REDACTED]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, "Bearer [REDACTED]")
+    .replace(SENSITIVE_KV_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]"` : m))
+    .replace(SENSITIVE_KV_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]'` : m))
+    // 未闭合引号（日志被截断的常见形态）：仅匹配同行直到行尾都没有对应闭合引号的值，不跨过同行已闭合键
+    .replace(SENSITIVE_KV_UNCLOSED_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]` : m))
+    .replace(SENSITIVE_KV_UNCLOSED_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]` : m))
+    .replace(SENSITIVE_KV_BARE_RE, "$1$2[REDACTED]");
+}
+
 // 解析 `t3 thread show <threadId> --json --messages N` 输出，提取最近一条 assistant 文本、直达链接与待审批数。
 export function parseT3ThreadShowOutput(stdout) {
   const raw = String(stdout || "").trim();
