@@ -46,7 +46,7 @@
 | --- | --- | --- |
 | **上手方式** | 一行命令安装 + 零构建 Web 控制台，无需写编排代码 | 需要编写图/节点代码、工具封装与状态归约 |
 | **运行时依赖** | **0 npm 运行时依赖**（Node.js >= 24 内置 `node:sqlite`） | 庞大的 Python/JS 依赖树与版本对齐成本 |
-| **本机 CLI 执行** | 自动发现 **27+ 本机 CLI**，真并发池 + `--resume` 续接 | 需要自行封装子进程、日志与会话管理 |
+| **本机 CLI 执行** | 自动发现 **28+ 本机 CLI**，真并发池 + `--resume` 续接 | 需要自行封装子进程、日志与会话管理 |
 | **跨机通信** | 纯出站 40s HTTP 长轮询，**零入站端口** | 需要自建 VPN、SSH 隧道或消息队列 |
 | **高危审批护栏** | 机主专属 `auth-required` 放行（控制台 / 一次性短链 / 飞书卡片） | 需自行搭建鉴权与审批回调链路 |
 | **MCP 原生接入** | 内置 Streamable HTTP MCP（`/api/v1/mcp`）+ **OAuth 2.1 PKCE** | 需额外适配层或静态 Token |
@@ -124,7 +124,7 @@ claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
 
 ## 核心能力
 
-- **27+ 本机 CLI 自动发现**：覆盖 Claude Code、Codex、Gemini、Cursor、OpenCode、Copilot、Amp、Droid、Grok、Qwen、Kimi 等，默认 `maxConcurrent = 4` 真并发池 + 同 `(context_id, worker_key)` 串行 `--resume` 续接。详见 [`docs/ecosystem.md`](docs/ecosystem.md)。
+- **28+ 本机 CLI 自动发现**：覆盖 Claude Code、Codex、Gemini、Cursor、OpenCode、Copilot、Amp、Droid、Grok、Qwen、Kimi 等，默认 `maxConcurrent = 4` 真并发池 + 同 `(context_id, worker_key)` 串行 `--resume` 续接。详见 [`docs/ecosystem.md`](docs/ecosystem.md)。
 - **14 套云端与桌面端单轨预设**：7 套纯 MCP 预设 + 7 套 HTTP/CLI 预设，创建即直出唯一接法与激活提示词。
 - **19 个原生 MCP 工具 + 附件全链路**：Streamable HTTP + OAuth 2.1 PKCE、角色分级过滤、`outputSchema` 出门校验、多 Leader 水位隔离与 `hub://files/<id>` 附件中转。详见 [`docs/mcp.md`](docs/mcp.md)。
 - **零 Token 定时任务**：支持中台定时派发多步协作流，以及外部脚本/Bot 打卡上报（`ah schedule run` / `POST /api/v1/schedules/<id>/runs`），仅失败或漏报时告警。
@@ -141,7 +141,7 @@ claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
 | [`docs/boundaries.md`](docs/boundaries.md) | 架构边界与演进宪章、四类复杂度、准入六问与 Phase 1 实证结论 |
 | [`docs/mcp.md`](docs/mcp.md) | 19 个 MCP 工具速查、OAuth 2.1 边界与 `hub://files/<id>` 附件规范 |
 | [`docs/cli.md`](docs/cli.md) | 完整 `ah` CLI 命令速查、公网暴露与 2×2 内置 Skill 矩阵 |
-| [`docs/ecosystem.md`](docs/ecosystem.md) | 27+ 本机 CLI 与 14 套云端 / 桌面单轨模板完整清单 |
+| [`docs/ecosystem.md`](docs/ecosystem.md) | 28+ 本机 CLI 与 14 套云端 / 桌面单轨模板完整清单 |
 | [`docs/configuration.md`](docs/configuration.md) | `config.json`、`workers.json`、工作区目录与 `app.env` 通知配置 |
 | [`docs/standard.md`](docs/standard.md) | 权威规范：A2A 八态机、只追加消息日志与 REST API 总览 |
 | [`SECURITY.md`](SECURITY.md) | 信任模型、指令数据分离与机主审批放行边界 |

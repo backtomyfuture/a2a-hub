@@ -46,7 +46,7 @@
 | --- | --- | --- |
 | **Setup** | One-line install + Web Console — zero orchestration code | Write Python/TS graphs, tool wrappers, and state reducers |
 | **Runtime Dependencies** | **0 npm dependencies** (Node.js >= 24 + built-in `node:sqlite`) | Heavy SDK & dependency trees |
-| **Local CLI Execution** | Auto-discovers **27+ CLIs** with concurrency pool & `--resume` | Custom subprocess plumbing required |
+| **Local CLI Execution** | Auto-discovers **28+ CLIs** with concurrency pool & `--resume` | Custom subprocess plumbing required |
 | **Cross-Machine Networking** | Pure outbound 40s HTTP long-poll — **zero inbound ports** | Requires VPN, SSH tunnels, or custom brokers |
 | **Human-in-the-Loop Safety** | Owner-only `auth-required` gate (Console, one-time link, Feishu) | DIY approval endpoints and verification |
 | **MCP Integration** | Native Streamable HTTP MCP (`/api/v1/mcp`) + **OAuth 2.1 PKCE** | External adapters or static bearer tokens |
@@ -124,7 +124,7 @@ Single SQLite WAL database (14 tables + FTS5), `BEGIN IMMEDIATE` state transitio
 
 ## Core Capabilities
 
-- **27+ Auto-Discovered Local CLIs**: Claude Code, Codex, Gemini, Cursor, OpenCode, Copilot, Amp, Droid, Grok, Qwen, Kimi, and more with a real concurrency pool (`maxConcurrent = 4` default) and per-`(context_id, worker_key)` `--resume` serialization. See [`docs/ecosystem.md`](docs/ecosystem.md).
+- **28+ Auto-Discovered Local CLIs**: Claude Code, Codex, Gemini, Cursor, OpenCode, Copilot, Amp, Droid, Grok, Qwen, Kimi, and more with a real concurrency pool (`maxConcurrent = 4` default) and per-`(context_id, worker_key)` `--resume` serialization. See [`docs/ecosystem.md`](docs/ecosystem.md).
 - **14 Cloud & Desktop Presets**: 7 pure-MCP presets and 7 HTTP/CLI presets with single-track onboarding prompts.
 - **19 Native MCP Tools + Attachments**: Role-filtered Streamable HTTP MCP with OAuth 2.1 PKCE, strict `outputSchema` validation, multi-leader watermark isolation, and `hub://files/<id>` end-to-end file attachments. See [`docs/mcp.md`](docs/mcp.md).
 - **Zero-Token Scheduled Tasks**: Run recurring Hub-dispatched workflows or report external cron/bot runs (`ah schedule run` / `POST /api/v1/schedules/<id>/runs`) with failure/miss alerts.
@@ -141,7 +141,7 @@ Single SQLite WAL database (14 tables + FTS5), `BEGIN IMMEDIATE` state transitio
 | [`docs/boundaries.md`](docs/boundaries.md) | Architectural boundaries, complexity rules, 6 admission questions & Phase 1 audits |
 | [`docs/mcp.md`](docs/mcp.md) | 19 MCP tools, OAuth 2.1 + PKCE boundaries, `hub://files/<id>` attachments |
 | [`docs/cli.md`](docs/cli.md) | Complete `ah` CLI quick reference, Tailscale/Cloudflare expose, 2×2 Skills |
-| [`docs/ecosystem.md`](docs/ecosystem.md) | All 27+ local CLIs and 14 cloud/desktop single-track presets |
+| [`docs/ecosystem.md`](docs/ecosystem.md) | All 28+ local CLIs and 14 cloud/desktop single-track presets |
 | [`docs/configuration.md`](docs/configuration.md) | `config.json`, `workers.json`, workspace roots, `app.env` notifiers |
 | [`docs/standard.md`](docs/standard.md) | Normative A2A 8-state machine, append-only message log, REST API |
 | [`SECURITY.md`](SECURITY.md) | Threat model, command/data separation, owner-only approval gating |

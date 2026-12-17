@@ -583,16 +583,18 @@ function isGenericCliPlatform(value) {
   return String(value || "").trim().toLowerCase() === "cli";
 }
 
-// 普通 Worker 仍先认 platform（控制台图标、回执格式）。企业版命令名是泛化的 cli，
-// 只有 Worker 自己的 key 命中、且 platform 就是该条目的 platform（codebuddy）时才认领。
+// 普通 Worker 仍先认 platform（控制台图标、回执格式）。
+// 企业版命令名是泛化的 cli：Worker 的 key 或中台侧的 worker_key 命中，
+// 且 platform 不是占位名、并与该条目的 platform（codebuddy）一致时才认领。
 // 占位 platform "cli" 不能拿去匹配目录，否则自定义命令会去读 ~/.cli，还会带上 --effort。
 export function resolveWorkerCliSpec(worker) {
   if (!worker || typeof worker !== "object") return null;
   const platform = String(worker.platform || "").trim().toLowerCase();
-  const byKey = findCliSpec(worker.key);
+  const rawKey = String(worker.key || worker.worker_key || "").trim();
+  const byKey = findCliSpec(rawKey);
   if (byKey?.acceptBinary) {
     const specPlatform = String(byKey.platform || "").trim().toLowerCase();
-    if (platform === specPlatform) return byKey;
+    if (platform && !isGenericCliPlatform(platform) && platform === specPlatform) return byKey;
   } else if (byKey && (isGenericCliPlatform(platform) || !platform)) {
     return byKey;
   }
@@ -601,27 +603,31 @@ export function resolveWorkerCliSpec(worker) {
     if (byPlatform && !byPlatform.acceptBinary) return byPlatform;
   }
   if (byKey && !byKey.acceptBinary) return byKey;
-  // 占位平台不再回落到 worker_key：以前 findCliSpec("cli") 是空，不能因为新增目录项就变成企业版。
-  if (isGenericCliPlatform(platform)) return null;
-  const workerKey = String(worker.worker_key || "").trim().toLowerCase();
-  if (!workerKey || isGenericCliPlatform(workerKey)) return null;
-  const byWorkerKey = findCliSpec(worker.worker_key);
-  if (!byWorkerKey || byWorkerKey.acceptBinary) return null;
-  return byWorkerKey;
+  return null;
+}
+
+function normalizeCliPath(value) {
+  return String(value || "").replace(/\\/g, "/").toLowerCase();
 }
 
 // `cli` 这个名字太泛。只有安装路径或文件头能证明是企业版 CodeBuddy 才接受。
+// Windows 全局安装是 cli.cmd 批处理包装，路径和文件头都可能是反斜杠，不能只认正斜杠。
 export function isCodeBuddyEnterpriseBinary(binPath, fsImpl = fs) {
   try {
+    if (typeof fsImpl.statSync === "function") {
+      const stat = fsImpl.statSync(binPath);
+      // FIFO / 设备节点上读文件头可能一直阻塞，只接受普通文件。
+      if (stat && typeof stat.isFile === "function" && !stat.isFile()) return false;
+    }
     const real = String(fsImpl.realpathSync(binPath) || "");
-    const sep = real.includes("\\") ? "\\" : "/";
-    if (real.includes(`${sep}@genie${sep}agent-cli${sep}`)) return true;
+    if (normalizeCliPath(real).includes("/@genie/agent-cli/")) return true;
     const fd = fsImpl.openSync(binPath, "r");
     try {
       const buf = Buffer.alloc(8192);
       const n = fsImpl.readSync(fd, buf, 0, buf.length, 0);
       const head = buf.subarray(0, n).toString("utf8");
-      return head.includes("CODEBUDDY") || head.includes("@genie/agent-cli");
+      const normHead = head.replace(/\\/g, "/").toLowerCase();
+      return head.includes("CODEBUDDY") || normHead.includes("@genie/agent-cli");
     } finally {
       fsImpl.closeSync(fd);
     }
@@ -807,12 +813,13 @@ export function whichBinary(
   return null;
 }
 
-export function resolveSpecBinary(spec, whichFn = whichBinary) {
+export function resolveSpecBinary(spec, whichFn = whichBinary, fsImpl = fs) {
   const candidates = Array.isArray(spec?.bins) && spec.bins.length ? spec.bins : [spec?.bin];
   for (const bin of candidates) {
     if (!bin) continue;
     const hit = whichFn(bin);
-    if (hit) return hit;
+    // 带 acceptBinary 的条目不能只凭命令名算「已安装」。
+    if (hit && binaryAccepted(spec, hit, fsImpl)) return hit;
   }
   return null;
 }
@@ -871,7 +878,7 @@ export function validateWorkerCommand(
 
   if (rawHead === "{bin}") {
     const spec = resolveWorkerCliSpec(worker);
-    const resolved = spec ? resolveSpecBinary(spec, effectiveWhich) : null;
+    const resolved = spec ? resolveSpecBinary(spec, effectiveWhich, fsImpl) : null;
     if (resolved) return { ok: true, blocking: false, resolved };
     const expected = spec?.bin || "{bin}";
     return {
@@ -1724,7 +1731,7 @@ export function discoverLocalWorkers({
       : whichFn;
   const found = [];
   for (const spec of KNOWN_CLIS) {
-    const binPath = resolveSpecBinary(spec, effectiveWhich);
+    const binPath = resolveSpecBinary(spec, effectiveWhich, fsImpl);
     if (!binPath || !binaryAccepted(spec, binPath, fsImpl)) continue;
     const detectedModel = detectDefaultModel(spec.key, homeDir, env);
     const detectedThinking = detectDefaultThinking(spec.key, homeDir, env);
