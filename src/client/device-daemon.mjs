@@ -681,6 +681,9 @@ export class DeviceDaemon {
       } catch {
         return writeJson(400, { ok: false, error: "invalid_json", message: "请求体不是合法 JSON" });
       }
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+        return writeJson(400, { ok: false, error: "invalid_json", message: "请求体必须为 JSON 对象" });
+      }
       if (typeof this.client?.reportActivity !== "function") {
         return writeJson(503, { ok: false, error: "unavailable", message: "当前客户端不支持工作动态上报" });
       }

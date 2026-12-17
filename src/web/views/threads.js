@@ -1969,7 +1969,21 @@ async function ensureDetailActivities(detail, { force = false } = {}) {
 
 function isSafeHttpUrl(raw) {
   const s = String(raw || "").trim();
-  return /^https?:\/\/[^\s]+$/i.test(s);
+  if (!s || /[\u0000-\u001f\u007f]/.test(s)) return false;
+  try {
+    const u = new URL(s);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function parseActivityTimeMs(raw) {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : NaN;
+  const s = String(raw ?? "").trim();
+  if (!s) return NaN;
+  if (/^\d+$/.test(s)) return Number(s);
+  return Date.parse(s);
 }
 
 function renderActivityEvidence(evidence) {
@@ -1977,15 +1991,18 @@ function renderActivityEvidence(evidence) {
   const chips = evidence
     .map((ev) => {
       if (!ev || typeof ev !== "object") return "";
-      const type = String(ev.type || "").trim();
+      const type = String(ev.type || "").trim().toLowerCase();
       const label = String(ev.label || ev.file_id || ev.url || ev.ref || "").trim();
       if (!label) return "";
-      if (type === "file" && ev.file_id) {
-        const href = `/api/v1/files/${encodeURIComponent(String(ev.file_id))}`;
+      const fileId = ev.file_id
+        || (/^hub:\/\/files\/([A-Za-z0-9._-]+)$/.exec(String(ev.uri || ev.ref || "").trim())?.[1] ?? "");
+      if (type === "file" && fileId) {
+        const href = `/api/v1/files/${encodeURIComponent(String(fileId))}`;
         return `<a class="activity-evidence-chip" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">文件 · ${escapeHtml(label)}</a>`;
       }
-      if (type === "url" && isSafeHttpUrl(ev.url)) {
-        return `<a class="activity-evidence-chip" href="${escapeHtml(String(ev.url))}" target="_blank" rel="noopener noreferrer">链接 · ${escapeHtml(label)}</a>`;
+      const linkHref = String(ev.url || ev.ref || "").trim();
+      if ((type === "link" || type === "url") && isSafeHttpUrl(linkHref)) {
+        return `<a class="activity-evidence-chip" href="${escapeHtml(linkHref)}" target="_blank" rel="noopener noreferrer">链接 · ${escapeHtml(label)}</a>`;
       }
       const prefix = type === "commit" ? "提交" : type === "symbol" ? "符号" : type === "path" ? "路径" : "证据";
       return `<span class="activity-evidence-chip mono">${escapeHtml(prefix)} · ${escapeHtml(label)}</span>`;
@@ -2002,9 +2019,11 @@ function renderActivityItem(item, agentMap) {
   const kindLabel = isFinding ? "关键发现" : isSystem ? "系统事件" : "常规进度";
   const kindTone = isFinding ? "pill-warning" : isSystem ? "pill-primary" : "";
   const cls = isFinding ? "is-finding" : isSystem ? "is-system" : "is-progress";
-  const actor = item?.actor_agent_id ? agentDisplayName(item.actor_agent_id, agentMap) : (isSystem ? "Hub 系统" : "未知成员");
-  const timeText = item?.created_at ? formatRelativeTime(item.created_at) : "";
-  const exactTime = item?.created_at ? formatDateTime(item.created_at) : "";
+  const actorId = item?.actor_id || item?.actor_agent_id || "";
+  const actor = actorId ? agentDisplayName(actorId, agentMap) : (isSystem ? "Hub 系统" : "未知成员");
+  const createdAtMs = parseActivityTimeMs(item?.created_at);
+  const timeText = Number.isFinite(createdAtMs) ? formatRelativeTime(createdAtMs) : "";
+  const exactTime = Number.isFinite(createdAtMs) ? formatDateTime(createdAtMs) : "";
   return `
     <div class="activity-item ${cls}">
       <div class="activity-item-head">

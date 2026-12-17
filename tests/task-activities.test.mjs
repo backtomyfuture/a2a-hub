@@ -559,3 +559,245 @@ test("M1 DeviceDaemon Loopback + WarmWorkerPool 隔离 + ah report 客户端脱�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("M1 缺陷回归：Web 渲染 / 链视图游标 / 非字符串 body / 证据控制字符 / 带引号脱敏 / 代理 JSON null", async () => {
+  // 1-3) Web 渲染：actor_id、ISO created_at、{type:"link", ref:"https://..."} 链接与 file 证据
+  const vm = await import("node:vm");
+  const threadsSrc = fs.readFileSync(path.resolve(path.dirname(AH), "../src/web/views/threads.js"), "utf8");
+  const startIdx = threadsSrc.indexOf("function isSafeHttpUrl(");
+  const endIdx = threadsSrc.indexOf("function renderActivitiesSection(");
+  assert.ok(startIdx > 0 && endIdx > startIdx, "应能定位 threads.js 活动渲染函数");
+  const snippet = threadsSrc.slice(startIdx, endIdx);
+  const ctx = vm.createContext({
+    URL,
+    escapeHtml: (s) =>
+      String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;"),
+    agentDisplayName: (id, map) => map.get(id)?.name || id,
+    formatRelativeTime: (ms) => {
+      assert.equal(typeof ms, "number", "formatRelativeTime 必须收到数值毫秒");
+      assert.ok(Number.isFinite(ms), "formatRelativeTime 毫秒数必须有限");
+      return "刚刚";
+    },
+    formatDateTime: (ms) => {
+      assert.equal(typeof ms, "number", "formatDateTime 必须收到数值毫秒");
+      assert.ok(Number.isFinite(ms), "formatDateTime 毫秒数必须有限");
+      return new Date(ms).toISOString();
+    },
+  });
+  vm.runInContext(`${snippet}\nthis.__exports = { isSafeHttpUrl, parseActivityTimeMs, renderActivityEvidence, renderActivityItem };`, ctx);
+  const { renderActivityItem } = ctx.__exports;
+  const agentMap = new Map([["worker-alpha", { name: "Alpha 执行者" }]]);
+  const safeHref = ["https", "://", "example.invalid", "/pr/188"].join("");
+  const html = renderActivityItem(
+    {
+      id: 1,
+      task_id: "task_demo",
+      actor_id: "worker-alpha",
+      kind: "finding",
+      body: "发现根因",
+      created_at: "2026-12-17T03:44:57.907Z",
+      evidence: [
+        { type: "link", ref: safeHref, label: "PR #188" },
+        { type: "file", uri: "hub://files/file_abc", label: "log.txt" },
+        { type: "link", ref: "java\tscript:alert(1)", label: "bad" },
+      ],
+    },
+    agentMap,
+  );
+  assert.ok(html.includes("Alpha 执行者"), "Web 应读取 actor_id 渲染真实执行人");
+  assert.ok(!html.includes("未知成员"), "Web 不应退化为未知成员");
+  assert.ok(html.includes("刚刚") && html.includes("2026-12-17T03:44:57.907Z"), "Web 应正确解析 ISO 时间");
+  assert.ok(!html.includes("NaN") && !html.includes("Invalid Date"), "Web 时间不应出现 NaN 或 Invalid Date");
+  assert.ok(html.includes(`href="${safeHref}"`), "Web 应将 {type:'link', ref} 渲染为可点击链接");
+  assert.ok(html.includes('href="/api/v1/files/file_abc"'), "Web 应支持从 file.uri 解析文件链接");
+  assert.ok(!html.includes("javascript:"), "Web 不应对非法协议渲染链接");
+
+  // 4, 5, 7, 8) Hub + Loopback 代理回归
+  const dir = makeTmpDir("ah-m1-reg-");
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: `${LOOPBACK}:0`,
+    env: { AH_API_TOKEN: "m1_reg_owner" },
+    withDeviceDaemon: false,
+  });
+  let daemon = null;
+  try {
+    const owner = new GatewayClient(rt.url, { token: "m1_reg_owner" });
+    await owner.post("/api/v1/agents", { id: "reg-leader", name: "Reg Leader", role: "leader", platform: "generic-http" });
+    const regA = await owner.post("/api/v1/agents", { id: "reg-worker-a", name: "Reg Worker A", role: "worker", platform: "generic-http" });
+    const regB = await owner.post("/api/v1/agents", { id: "reg-worker-b", name: "Reg Worker B", role: "worker", platform: "generic-http" });
+    const clientA = new GatewayClient(rt.url, { token: regA.token });
+    const clientB = new GatewayClient(rt.url, { token: regB.token });
+
+    // 构建同一任务链：root -> childA (worker A), childB (worker B)
+    const rootTask = (await owner.post("/api/v1/tasks", { to: "reg-leader", title: "Root Chain", text: "root" })).tasks[0];
+    const childA = (
+      await owner.post("/api/v1/tasks", {
+        to: "reg-worker-a",
+        parent_task_id: rootTask.id,
+        context_id: rootTask.context_id,
+        title: "Child A",
+        text: "work A",
+      })
+    ).tasks[0];
+    const childB = (
+      await owner.post("/api/v1/tasks", {
+        to: "reg-worker-b",
+        parent_task_id: rootTask.id,
+        context_id: rootTask.context_id,
+        title: "Child B",
+        text: "work B",
+      })
+    ).tasks[0];
+
+    const claimA = await clientA.claimTask(childA.id);
+    const claimB = await clientB.claimTask(childB.id);
+    const tokenA = claimA.claim_token || claimA.task?.claim_token;
+    const tokenB = claimB.claim_token || claimB.task?.claim_token;
+
+    // 4) 链视图游标不卡死：A 先写 4 条，B 再写 2 条，B 以 limit=2 读链视图应直接拿到自己的 2 条
+    for (let i = 1; i <= 4; i++) {
+      await clientA.reportActivity(childA.id, {
+        claimToken: tokenA,
+        body: `A 进度 ${i}`,
+      });
+    }
+    for (let i = 1; i <= 2; i++) {
+      await clientB.reportActivity(childB.id, {
+        claimToken: tokenB,
+        body: `B 进度 ${i}`,
+      });
+    }
+    const page1 = await clientB.get(`/api/v1/tasks/${childB.id}/activities?scope=chain&limit=2`);
+    assert.equal(page1.activities.length, 2, "Worker B 应跳过 A 的 4 条不可读记录并读到自己的 2 条");
+    assert.deepEqual(
+      page1.activities.map((x) => x.body),
+      ["B 进度 1", "B 进度 2"],
+    );
+    assert.ok(page1.next_after_id > 0, "next_after_id 应前进");
+
+    // A 再追加 2 条不可读记录，B 从 page1.next_after_id 续读，游标仍应推进而不卡死
+    const a5 = await clientA.reportActivity(childA.id, {
+      claimToken: tokenA,
+      body: "A 进度 5",
+    });
+    const a6 = await clientA.reportActivity(childA.id, {
+      claimToken: tokenA,
+      body: "A 进度 6",
+    });
+    const page2 = await clientB.get(`/api/v1/tasks/${childB.id}/activities?scope=chain&limit=2&after_id=${page1.next_after_id}`);
+    assert.equal(page2.activities.length, 0);
+    assert.equal(page2.next_after_id, a6.activity.id, "末尾全为不可读记录时游标应推进到最新扫描位置");
+    assert.ok(a5.activity.id < a6.activity.id);
+
+    // 5) 非字符串 body 必须返回 400（禁止存成 "[object Object]"）
+    for (const badBody of [{ a: 1 }, [1, 2], 12345, true]) {
+      const r = await fetch(`${rt.url}/api/v1/tasks/${childB.id}/activities`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${regB.token}`,
+        },
+        body: JSON.stringify({ claim_token: tokenB, body: badBody }),
+      });
+      assert.equal(r.status, 400, `非字符串 body (${JSON.stringify(badBody)}) 应返回 400`);
+    }
+
+    // 7) 证据协议控制字符绕过 & 非 http/https 链接必须返回 400
+    const badFtp = ["ftp", "://", "example.invalid/a"].join("");
+    for (const badEv of [
+      [{ type: "link", ref: "java\tscript:alert(1)" }],
+      ["java\nscript:alert(1)"],
+      ["java\rscript:alert(1)"],
+      [{ type: "url", ref: badFtp }],
+    ]) {
+      const r = await fetch(`${rt.url}/api/v1/tasks/${childB.id}/activities`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${regB.token}`,
+        },
+        body: JSON.stringify({ claim_token: tokenB, body: "ev test", evidence: badEv }),
+      });
+      assert.equal(r.status, 400, `非法证据 (${JSON.stringify(badEv)}) 应返回 400`);
+    }
+
+    // 6) ah report 对带引号密钥、JWT、Slack 令牌脱敏
+    let capturedBody = "";
+    const capSrv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        capturedBody = parsed.body || "";
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise((r) => capSrv.listen(0, LOOPBACK, r));
+    const capPort = capSrv.address().port;
+    try {
+      const jwtSample = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+      const slackSample = "xoxb-1234567890-abcdef123456";
+      const rawMsg = `api_key: "supersecret123" {"password": "my-secret-pass"} token='abc12345xyz' ${slackSample} ${jwtSample}`;
+      await execFileAsync(process.execPath, [AH, "report", rawMsg], {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          AH_REPORT_URL: `http://${LOOPBACK}:${capPort}/report`,
+          AH_REPORT_TOKEN: "ah_rpt_dummy",
+        },
+      });
+      for (const secret of ["supersecret123", "my-secret-pass", "abc12345xyz", slackSample, jwtSample]) {
+        assert.ok(!capturedBody.includes(secret), `敏感值不应原样上报: ${secret}`);
+      }
+      assert.ok(capturedBody.includes("[REDACTED]"), "脱敏后应包含 [REDACTED]");
+    } finally {
+      await new Promise((r) => capSrv.close(r));
+    }
+
+    // 8) 本机代理收到 JSON null 或数组请求体返回 400 且不泄露内部错误栈
+    const daemonCfgDir = makeTmpDir("a2a-m1-reg-daemon-");
+    try {
+      daemon = new DeviceDaemon({
+        client: clientB,
+        configDir: daemonCfgDir,
+        deviceId: "reg-dev",
+        deviceName: "Reg Dev",
+        logger: { info() {}, warn() {}, error() {}, debug() {} },
+      });
+      const reportUrl = await daemon._ensureReportServer();
+      const reportToken = daemon._issueReportToken({
+        taskId: childB.id,
+        agentId: "reg-worker-b",
+        claimToken: tokenB,
+      });
+      for (const rawJson of ["null", "[1,2,3]", '"hello"', "123"]) {
+        const resp = await fetch(reportUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${reportToken}`,
+          },
+          body: rawJson,
+        });
+        const data = await resp.json();
+        assert.equal(resp.status, 400, `代理收到 ${rawJson} 应返回 400`);
+        assert.equal(data.error, "invalid_json");
+        assert.ok(!String(data.message || "").includes("Cannot read properties"), "不应泄露内部 TypeError 文案");
+      }
+      await daemon.stop({ graceMs: 200 });
+      daemon = null;
+    } finally {
+      fs.rmSync(daemonCfgDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (daemon) await daemon.stop({ graceMs: 100 });
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

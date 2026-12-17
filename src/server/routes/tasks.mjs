@@ -305,6 +305,9 @@ export async function handleTaskRoutes(ctx) {
         return sendError(res, 403, "无权以执行方上报任务动态", "forbidden");
       }
       const body = await readJsonBody(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return sendError(res, 400, "请求体必须为 JSON 对象", "invalid_json");
+      }
       const actorId = actor.kind === "device" || actor.kind === "owner" ? existing.to_agent_id : actor.id;
       const claimToken = body.claim_token ?? body.claimToken ?? null;
       const result = taskService.reportActivity(taskId, {

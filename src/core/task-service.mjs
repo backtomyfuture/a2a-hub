@@ -1114,7 +1114,8 @@ export class TaskService {
       if (fid) inputHubIdsOnTask.add(fid);
     }
 
-    const UNSAFE_SCHEME_RE = /^(?:javascript|data|vbscript):/i;
+    const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+    const UNSAFE_SCHEME_RE = /^(?:javascript|data|vbscript|file):/i;
     const normalized = [];
     for (const item of rawEvidence) {
       if (item === undefined || item === null) continue;
@@ -1153,11 +1154,26 @@ export class TaskService {
       const refStr = String(obj.url || obj.uri || obj.ref || obj.path || "").trim().slice(0, 400);
       const labelStr = String(obj.label || obj.title || obj.name || "").trim().slice(0, 200);
       if (!refStr && !labelStr) continue;
-      if (refStr && UNSAFE_SCHEME_RE.test(refStr)) {
+      if (refStr && CONTROL_CHAR_RE.test(refStr)) {
+        throw makeHttpError("evidence 包含非法控制字符", 400, "invalid_evidence");
+      }
+      const compactScheme = refStr.replace(/[\u0000-\u0020\u007f]+/g, "");
+      if (compactScheme && UNSAFE_SCHEME_RE.test(compactScheme)) {
         throw makeHttpError("evidence 包含不安全的链接协议", 400, "invalid_evidence");
       }
       const rawType = String(obj.type || "").trim().toLowerCase().slice(0, 32);
       const type = rawType || (/^https?:\/\//i.test(refStr) ? "link" : "ref");
+      if ((type === "link" || type === "url") && refStr) {
+        let parsedUrl = null;
+        try {
+          parsedUrl = new URL(refStr);
+        } catch {
+          parsedUrl = null;
+        }
+        if (!parsedUrl || (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:")) {
+          throw makeHttpError("链接类 evidence 仅允许 http/https 协议", 400, "invalid_evidence");
+        }
+      }
       normalized.push({
         type,
         ...(labelStr ? { label: labelStr } : {}),
@@ -1185,7 +1201,13 @@ export class TaskService {
       throw makeHttpError("kind 仅允许 progress 或 finding", 400, "invalid_activity_kind");
     }
     const rawBody = body !== undefined ? body : text;
-    const cleanBody = String(rawBody ?? "").trim();
+    if (rawBody === undefined || rawBody === null) {
+      throw makeHttpError("活动内容 body/text 不能为空", 400, "missing_body");
+    }
+    if (typeof rawBody !== "string") {
+      throw makeHttpError("活动内容 body/text 必须为字符串", 400, "invalid_body");
+    }
+    const cleanBody = rawBody.trim();
     if (!cleanBody) {
       throw makeHttpError("活动内容 body/text 不能为空", 400, "missing_body");
     }
@@ -1258,24 +1280,60 @@ export class TaskService {
     const safeAfterId = Math.max(0, Number.isFinite(Number(afterId)) ? Math.trunc(Number(afterId)) : 0);
     const safeLimit = Math.min(Math.max(Number.isFinite(Number(limit)) ? Math.trunc(Number(limit)) : 100, 1), 500);
 
-    let rows = cleanScope === "task"
-      ? this.store.listTaskActivities({ taskId: task.id, afterId: safeAfterId, limit: safeLimit })
-      : this.store.listTaskActivities({ rootTaskId, afterId: safeAfterId, limit: safeLimit });
+    const needsFilter = Boolean(
+      actor
+      && cleanScope === "chain"
+      && actor.kind !== "owner"
+      && actor.kind !== "controller"
+      && !(actor.kind === "agent" && actor.role === "leader"),
+    );
 
-    // 非全局只读角色（普通 Worker / Device）在 chain 视图下仅可看到其自身有权读取的任务动态。
-    if (actor && cleanScope === "chain" && actor.kind !== "owner" && actor.kind !== "controller" && !(actor.kind === "agent" && actor.role === "leader")) {
+    let rows = [];
+    let nextAfterId = safeAfterId;
+    if (!needsFilter) {
+      rows = cleanScope === "task"
+        ? this.store.listTaskActivities({ taskId: task.id, afterId: safeAfterId, limit: safeLimit })
+        : this.store.listTaskActivities({ rootTaskId, afterId: safeAfterId, limit: safeLimit });
+      nextAfterId = rows.length ? rows[rows.length - 1].id : safeAfterId;
+    } else {
+      // 非全局只读角色（普通 Worker / Device）在 chain 视图下需分批扫描并先过滤再截断，
+      // 避免首页全为无权读取的兄弟任务动态时 next_after_id 卡死。
       const cache = new Map([[task.id, true]]);
-      rows = rows.filter((act) => {
-        if (cache.has(act.task_id)) return cache.get(act.task_id);
-        const t = this.store.getTask(act.task_id);
-        const allowed = Boolean(t && actorCanReadTask(actor, t, this.store));
-        cache.set(act.task_id, allowed);
-        return allowed;
-      });
+      const batchSize = Math.min(Math.max(safeLimit * 2, 50), 500);
+      let rawCursor = safeAfterId;
+      let lastScannedId = safeAfterId;
+      let exhausted = false;
+      while (rows.length < safeLimit) {
+        const batch = this.store.listTaskActivities({ rootTaskId, afterId: rawCursor, limit: batchSize });
+        if (batch.length === 0) {
+          exhausted = true;
+          break;
+        }
+        for (const act of batch) {
+          lastScannedId = act.id;
+          let allowed = cache.get(act.task_id);
+          if (allowed === undefined) {
+            const t = this.store.getTask(act.task_id);
+            allowed = Boolean(t && actorCanReadTask(actor, t, this.store));
+            cache.set(act.task_id, allowed);
+          }
+          if (allowed) {
+            rows.push(act);
+            if (rows.length >= safeLimit) break;
+          }
+        }
+        rawCursor = batch[batch.length - 1].id;
+        if (batch.length < batchSize) {
+          exhausted = true;
+          break;
+        }
+      }
+      nextAfterId = rows.length >= safeLimit
+        ? rows[rows.length - 1].id
+        : (exhausted ? lastScannedId : (rows.length ? rows[rows.length - 1].id : lastScannedId));
     }
 
     const activities = rows.map((act) => presentTaskActivity(act));
-    const nextAfterId = activities.length ? activities[activities.length - 1].id : safeAfterId;
     return {
       task_id: task.id,
       root_task_id: rootTaskId,

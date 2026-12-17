@@ -1124,9 +1124,12 @@ async function main() {
         .replace(/\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
         .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, "[REDACTED]")
         .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED]")
+        .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[REDACTED]")
+        .replace(/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
         .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
         .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, "Bearer [REDACTED]")
-        .replace(/\b(api[_-]?key|secret|token|password)(\s*[:=]\s*)([^\s"']{8,})/gi, "$1$2[REDACTED]");
+        .replace(/(["']?(?:api[_-]?key|secret|token|password|access[_-]?token|auth[_-]?token)["']?\s*[:=]\s*)(["'])([^"']{4,})\2/gi, "$1$2[REDACTED]$2")
+        .replace(/\b(api[_-]?key|secret|token|password|access[_-]?token|auth[_-]?token)(\s*[:=]\s*)([^\s"',}]{8,})/gi, "$1$2[REDACTED]");
 
     const payload = {
       kind: flags.finding ? "finding" : "progress",
