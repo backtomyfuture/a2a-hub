@@ -359,3 +359,36 @@ export function resolveEffectiveFlowAction(task) {
   const m = /^\[A2A_FLOW:\s*(CONTINUE|STOP)\]$/i.exec(cleaned);
   return m ? m[1].toLowerCase() : "";
 }
+
+// 按 A2A TaskStatusUpdateEvent 语义投影任务动态，并显式区分系统事件与 Agent 自述。
+export function presentTaskActivity(activity) {
+  if (!activity || typeof activity !== "object") return activity;
+  const sourceType = activity.kind === "system" ? "system" : "agent_self_report";
+  return {
+    ...activity,
+    source_type: sourceType,
+    a2a_event: {
+      type: "TaskStatusUpdateEvent",
+      taskId: activity.task_id,
+      contextId: activity.context_id,
+      final: false,
+      status: {
+        state: "working",
+        timestamp: activity.created_at,
+        message: {
+          role: "agent",
+          parts: [{ type: "text", text: activity.body || "" }],
+        },
+      },
+      metadata: {
+        activity_id: activity.id,
+        root_task_id: activity.root_task_id,
+        actor_id: activity.actor_id,
+        kind: activity.kind,
+        source_type: sourceType,
+        ...(Array.isArray(activity.evidence) && activity.evidence.length ? { evidence: activity.evidence } : {}),
+        ...(activity.dedupe_key ? { dedupe_key: activity.dedupe_key } : {}),
+      },
+    },
+  };
+}

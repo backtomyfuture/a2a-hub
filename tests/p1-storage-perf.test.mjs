@@ -43,8 +43,8 @@ test("P1-Storage: v5 -> v6 迁移创建全部索引、清理 idx_file_links_file
     raw.close();
 
     const store = new HubStore(dbPath);
-    assert.equal(CURRENT_SCHEMA_VERSION, 7);
-    assert.equal(store.getMeta("schema_version"), "7");
+    assert.equal(CURRENT_SCHEMA_VERSION, 8);
+    assert.equal(store.getMeta("schema_version"), "8");
 
     const indexes = new Set(
       store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().map((r) => String(r.name))

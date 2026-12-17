@@ -3,7 +3,7 @@
 // 机主审批放行与 Leader 增量水位消费；全部状态变更都在单事务中完成。
 
 import crypto from "node:crypto";
-import { actorCanAccessFile, actorCanControlTaskAsSender } from "./access.mjs";
+import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanReadTask } from "./access.mjs";
 import { randomId, serializeMessage, serializeTask, serializeTaskSummary } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
@@ -42,11 +42,14 @@ import {
   normalizeDeliverables,
   normalizeFlowAction,
   normalizeStructuredConfirmFields,
+  presentTaskActivity,
 } from "./task-present.mjs";
 
 export { hydrateTaskMessages, normalizeFlowAction };
 
 export const MAX_STEERS_PER_TASK = 5;
+export const MAX_ACTIVITY_BODY_CHARS = 2000;
+export const MAX_ACTIVITY_EVIDENCE_ITEMS = 10;
 
 function canonicalizeForIdemHash(val) {
   if (val === null || val === undefined) return null;
@@ -1064,6 +1067,281 @@ export class TaskService {
         updated_at: now,
       };
     });
+  }
+
+  // 解析任务所属协作链根任务 ID：优先取服务端可信 coordinator/subtask 元数据，否则沿 parent_task_id 回溯。
+  resolveRootTaskId(task) {
+    if (!task) return "";
+    if (isCoordinatorTask(task) && task.params?.coordinator?.root_task_id) {
+      return String(task.params.coordinator.root_task_id);
+    }
+    if (isCoordinatorSubtask(task) && task.params?._coord_subtask?.root_task_id) {
+      return String(task.params._coord_subtask.root_task_id);
+    }
+    let cur = task;
+    const seen = new Set([cur.id]);
+    for (let i = 0; i < 16 && cur?.parent_task_id; i++) {
+      const parentId = String(cur.parent_task_id).trim();
+      if (!parentId || seen.has(parentId)) break;
+      seen.add(parentId);
+      const parent = this.store.getTask(parentId);
+      if (!parent) break;
+      if (isCoordinatorTask(parent) && parent.params?.coordinator?.root_task_id) {
+        return String(parent.params.coordinator.root_task_id);
+      }
+      if (isCoordinatorSubtask(parent) && parent.params?._coord_subtask?.root_task_id) {
+        return String(parent.params._coord_subtask.root_task_id);
+      }
+      cur = parent;
+    }
+    return String(cur?.id || task.id);
+  }
+
+  _normalizeActivityEvidence(rawEvidence, { task, actor = null, actorId = "" } = {}) {
+    if (rawEvidence === undefined || rawEvidence === null) return [];
+    if (!Array.isArray(rawEvidence)) {
+      throw makeHttpError("evidence 必须是数组", 400, "invalid_evidence");
+    }
+    if (rawEvidence.length > MAX_ACTIVITY_EVIDENCE_ITEMS) {
+      throw makeHttpError(`evidence 最多允许 ${MAX_ACTIVITY_EVIDENCE_ITEMS} 项`, 400, "invalid_evidence");
+    }
+    const effectiveActor =
+      actor || (String(actorId) === "owner" ? { kind: "owner", id: "owner" } : { kind: "agent", id: String(actorId || task.to_agent_id) });
+    const isOwner = effectiveActor.kind === "owner";
+    const inputHubIdsOnTask = new Set();
+    for (const att of task.attachments || []) {
+      const fid = extractHubFileId(att);
+      if (fid) inputHubIdsOnTask.add(fid);
+    }
+
+    const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+    const UNSAFE_SCHEME_RE = /^(?:javascript|data|vbscript|file):/i;
+    const normalized = [];
+    for (const item of rawEvidence) {
+      if (item === undefined || item === null) continue;
+      const obj = typeof item === "string"
+        ? { ref: item }
+        : (typeof item === "object" && !Array.isArray(item) ? item : null);
+      if (!obj) {
+        throw makeHttpError("evidence 项必须是字符串或对象", 400, "invalid_evidence");
+      }
+      const candidateFileInput =
+        obj.file_id || obj.id || obj.uri || obj.url || obj.ref || obj.path || "";
+      const fileId = extractHubFileId(item) || extractHubFileId(candidateFileInput);
+      if (fileId) {
+        const meta = this.store.getFileMeta(fileId);
+        if (!meta) {
+          throw makeHttpError(`证据引用的附件不存在或已过期: ${fileId}`, 404, "file_not_found");
+        }
+        if (!actorCanAccessFile(effectiveActor, meta, this.store)) {
+          throw makeHttpError(`无权在活动证据中引用该附件: ${fileId}`, 403, "file_forbidden");
+        }
+        if (!isOwner && this._isCrossContextFile(fileId, task.context_id, inputHubIdsOnTask)) {
+          throw makeHttpError(`禁止在活动证据中引用其他上下文的附件: ${fileId}`, 403, "file_forbidden");
+        }
+        const label = String(obj.label || obj.name || meta.name || "").trim().slice(0, 200);
+        normalized.push({
+          type: "file",
+          file_id: meta.id,
+          uri: `hub://files/${meta.id}`,
+          ...(label ? { label } : {}),
+          mime: meta.mime,
+          size: meta.size,
+        });
+        continue;
+      }
+
+      const refStr = String(obj.url || obj.uri || obj.ref || obj.path || "").trim().slice(0, 400);
+      const labelStr = String(obj.label || obj.title || obj.name || "").trim().slice(0, 200);
+      if (!refStr && !labelStr) continue;
+      if (refStr && CONTROL_CHAR_RE.test(refStr)) {
+        throw makeHttpError("evidence 包含非法控制字符", 400, "invalid_evidence");
+      }
+      const compactScheme = refStr.replace(/[\u0000-\u0020\u007f]+/g, "");
+      if (compactScheme && UNSAFE_SCHEME_RE.test(compactScheme)) {
+        throw makeHttpError("evidence 包含不安全的链接协议", 400, "invalid_evidence");
+      }
+      const rawType = String(obj.type || "").trim().toLowerCase().slice(0, 32);
+      const type = rawType || (/^https?:\/\//i.test(refStr) ? "link" : "ref");
+      if ((type === "link" || type === "url") && refStr) {
+        let parsedUrl = null;
+        try {
+          parsedUrl = new URL(refStr);
+        } catch {
+          parsedUrl = null;
+        }
+        if (!parsedUrl || (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:")) {
+          throw makeHttpError("链接类 evidence 仅允许 http/https 协议", 400, "invalid_evidence");
+        }
+      }
+      normalized.push({
+        type,
+        ...(labelStr ? { label: labelStr } : {}),
+        ...(refStr ? { ref: refStr } : {}),
+      });
+    }
+    return normalized;
+  }
+
+  // 上报任务运行中的离散动态（M1：纯可观测性；绝不改任务状态、不续租、不推高 changed_seq/水位）。
+  reportActivity(taskId, {
+    actorId,
+    claimToken = null,
+    kind = "progress",
+    body,
+    text,
+    evidence = [],
+    dedupeKey = "",
+    dedupe_key = "",
+    actor = null,
+    requireClaimToken = true,
+  } = {}) {
+    const normKind = String(kind || "progress").trim().toLowerCase();
+    if (normKind !== "progress" && normKind !== "finding") {
+      throw makeHttpError("kind 仅允许 progress 或 finding", 400, "invalid_activity_kind");
+    }
+    const rawBody = body !== undefined ? body : text;
+    if (rawBody === undefined || rawBody === null) {
+      throw makeHttpError("活动内容 body/text 不能为空", 400, "missing_body");
+    }
+    if (typeof rawBody !== "string") {
+      throw makeHttpError("活动内容 body/text 必须为字符串", 400, "invalid_body");
+    }
+    const cleanBody = rawBody.trim();
+    if (!cleanBody) {
+      throw makeHttpError("活动内容 body/text 不能为空", 400, "missing_body");
+    }
+    if (cleanBody.length > MAX_ACTIVITY_BODY_CHARS) {
+      throw makeHttpError(`活动内容长度不能超过 ${MAX_ACTIVITY_BODY_CHARS} 字符`, 400, "body_too_long");
+    }
+    const cleanDedupe = String(dedupeKey || dedupe_key || "").trim();
+    if (cleanDedupe.length > 128) {
+      throw makeHttpError("dedupe_key 长度不能超过 128 字符", 400, "invalid_dedupe_key");
+    }
+
+    return this.store.transaction(() => {
+      const task = this.store.getTask(taskId);
+      if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
+      if (task.state !== "working") {
+        throw makeHttpError(`任务当前状态为 ${task.state}，仅 working 状态允许上报动态`, 409, "invalid_state");
+      }
+      const callerId = String(actorId || "").trim();
+      if (!callerId || callerId !== String(task.to_agent_id)) {
+        throw makeHttpError("仅当前任务的执行 Agent 可上报动态", 403, "forbidden");
+      }
+
+      const storedToken = this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token ?? null;
+      const missingToken = claimToken === undefined || claimToken === null || String(claimToken).trim() === "";
+      if (requireClaimToken) {
+        if (!storedToken || missingToken || String(claimToken) !== String(storedToken)) {
+          throw makeHttpError("认领令牌缺失或已失效，无权上报动态", 409, "stale_claim");
+        }
+      } else {
+        this._assertClaimOwnership(task, {
+          actorId: callerId,
+          claimToken,
+          requireTokenOnRetry: true,
+        });
+      }
+
+      const normalizedEvidence = this._normalizeActivityEvidence(evidence, { task, actor, actorId: callerId });
+      const rootTaskId = this.resolveRootTaskId(task);
+      const { activity, deduplicated } = this.store.appendTaskActivity({
+        task_id: task.id,
+        root_task_id: rootTaskId,
+        context_id: task.context_id,
+        actor_id: callerId,
+        claim_token: String(claimToken || storedToken || ""),
+        kind: normKind,
+        body: cleanBody,
+        evidence: normalizedEvidence,
+        dedupe_key: cleanDedupe,
+      });
+
+      return {
+        activity: presentTaskActivity(activity),
+        deduplicated,
+        pending_instructions: [],
+      };
+    });
+  }
+
+  listTaskActivities(taskId, { scope = "chain", afterId = 0, limit = 100, actor = null } = {}) {
+    const task = this.store.getTask(taskId);
+    if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
+    if (actor && !actorCanReadTask(actor, task, this.store)) {
+      throw makeHttpError("无权查看该任务的活动动态", 403, "forbidden");
+    }
+    const cleanScope = String(scope || "chain").trim().toLowerCase();
+    if (cleanScope !== "chain" && cleanScope !== "task") {
+      throw makeHttpError("scope 仅允许 chain 或 task", 400, "invalid_scope");
+    }
+    const rootTaskId = this.resolveRootTaskId(task);
+    const safeAfterId = Math.max(0, Number.isFinite(Number(afterId)) ? Math.trunc(Number(afterId)) : 0);
+    const safeLimit = Math.min(Math.max(Number.isFinite(Number(limit)) ? Math.trunc(Number(limit)) : 100, 1), 500);
+
+    const needsFilter = Boolean(
+      actor
+      && cleanScope === "chain"
+      && actor.kind !== "owner"
+      && actor.kind !== "controller"
+      && !(actor.kind === "agent" && actor.role === "leader"),
+    );
+
+    let rows = [];
+    let nextAfterId = safeAfterId;
+    if (!needsFilter) {
+      rows = cleanScope === "task"
+        ? this.store.listTaskActivities({ taskId: task.id, afterId: safeAfterId, limit: safeLimit })
+        : this.store.listTaskActivities({ rootTaskId, afterId: safeAfterId, limit: safeLimit });
+      nextAfterId = rows.length ? rows[rows.length - 1].id : safeAfterId;
+    } else {
+      // 非全局只读角色（普通 Worker / Device）在 chain 视图下需分批扫描并先过滤再截断，
+      // 避免首页全为无权读取的兄弟任务动态时 next_after_id 卡死。
+      const cache = new Map([[task.id, true]]);
+      const batchSize = Math.min(Math.max(safeLimit * 2, 50), 500);
+      let rawCursor = safeAfterId;
+      let lastScannedId = safeAfterId;
+      let exhausted = false;
+      while (rows.length < safeLimit) {
+        const batch = this.store.listTaskActivities({ rootTaskId, afterId: rawCursor, limit: batchSize });
+        if (batch.length === 0) {
+          exhausted = true;
+          break;
+        }
+        for (const act of batch) {
+          lastScannedId = act.id;
+          let allowed = cache.get(act.task_id);
+          if (allowed === undefined) {
+            const t = this.store.getTask(act.task_id);
+            allowed = Boolean(t && actorCanReadTask(actor, t, this.store));
+            cache.set(act.task_id, allowed);
+          }
+          if (allowed) {
+            rows.push(act);
+            if (rows.length >= safeLimit) break;
+          }
+        }
+        rawCursor = batch[batch.length - 1].id;
+        if (batch.length < batchSize) {
+          exhausted = true;
+          break;
+        }
+      }
+      nextAfterId = rows.length >= safeLimit
+        ? rows[rows.length - 1].id
+        : (exhausted ? lastScannedId : (rows.length ? rows[rows.length - 1].id : lastScannedId));
+    }
+
+    const activities = rows.map((act) => presentTaskActivity(act));
+    return {
+      task_id: task.id,
+      root_task_id: rootTaskId,
+      scope: cleanScope,
+      after_id: safeAfterId,
+      next_after_id: nextAfterId,
+      activities,
+    };
   }
 
   // 运行中任务纠偏（Issue #151）：仅 working 态且目标 Worker 支持 native/restart steer 时放行；

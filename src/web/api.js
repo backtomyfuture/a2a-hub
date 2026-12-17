@@ -115,6 +115,13 @@ export const api = {
   },
   retryTask: (id, payload = {}) => apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}/retry`, { method: "POST", body: payload }),
   deleteTask: (id) => apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getTaskActivities: (id, { scope = "chain", afterId = 0, limit = 100 } = {}) => {
+    const qs = new URLSearchParams();
+    if (scope) qs.set("scope", String(scope));
+    if (Number(afterId) > 0) qs.set("after_id", String(Number(afterId)));
+    if (Number(limit) > 0) qs.set("limit", String(Number(limit)));
+    return apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}/activities?${qs.toString()}`);
+  },
   decideApproval: (id, decision, note = "") =>
     apiFetch(`/api/v1/approvals/${encodeURIComponent(id)}/decide`, { method: "POST", body: { decision, note } }),
 

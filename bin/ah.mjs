@@ -149,6 +149,8 @@ const HELP_COMMANDS = {
       查看协作模板、发起横纵多步协作、确认卡点或打回修改（别名 ah flow）`,
   schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
+  report: `  ah report [--finding] [--dedupe <key>] <text>
+      在任务执行中通过本机代理上报一条工作动态（仅在受控任务环境生效，失败不阻断主任务）`,
   present: `  ah present [list | approve <id> | deny <id> | reply <id> <text>]`,
   inbox: `  ah inbox <check | list | pop | show | claim | heartbeat | complete | done | fail | ask | auth | updates> [...]`,
   update: `  ah update [--check] [--skip-skill]`,
@@ -158,7 +160,7 @@ const DAILY_HELP_KEYS = ["up", "join", "update", "doctor", "service"];
 
 const HELP_GROUPS = [
   { title: "日常运维", keys: ["up", "join", "update", "doctor", "service", "setup", "daemon", "expose"] },
-  { title: "任务与协作", keys: ["task", "workflow", "present", "inbox", "agents", "workers"] },
+  { title: "任务与协作", keys: ["task", "workflow", "report", "present", "inbox", "agents", "workers"] },
   { title: "定时与文件", keys: ["schedule", "file"] },
 ];
 
@@ -181,7 +183,7 @@ function helpText({ all = false } = {}) {
     return `${header}
 ${DAILY_HELP_KEYS.map((key) => HELP_COMMANDS[key]).join("\n")}
 
-查看全部 16 个命令（含任务、协作流、定时与文件命令），请运行 \`ah --help --all\`。
+查看全部 17 个命令（含任务、协作流、定时与文件命令），请运行 \`ah --help --all\`。
 `;
   }
   const groups = HELP_GROUPS.map(
@@ -1091,6 +1093,81 @@ async function main() {
       return 0;
     }
     throw new Error("用法: ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>");
+  }
+
+  if (cmd === "report") {
+    const reportUrl = String(process.env.AH_REPORT_URL || "").trim();
+    const reportToken = String(process.env.AH_REPORT_TOKEN || "").trim();
+    const rawText = [flags.text, flags.body, ...flags._.slice(1)]
+      .map((item) => String(item ?? "").trim())
+      .filter(Boolean)
+      .join(" ")
+      .trim();
+
+    if (!reportUrl || !reportToken) {
+      console.error("ah report 警告: 当前未处于受控任务上报环境（缺少 AH_REPORT_URL / AH_REPORT_TOKEN），已跳过上报。");
+      return 0;
+    }
+    if (!rawText) {
+      console.error("ah report 警告: 动态内容不能为空，已跳过上报。");
+      return 0;
+    }
+    if (rawText.length > 2000) {
+      console.error(`ah report 警告: 动态内容超过 2000 字上限（当前 ${rawText.length} 字），已跳过上报。`);
+      return 0;
+    }
+
+    // 客户端发包前做基础密钥脱敏，避免误把凭据写入共享工作动态。
+    const redactReportSecrets = (input) =>
+      String(input || "")
+        .replace(/\bah_(?:owner|dev|ag|tok|oa|or|rpt|hook)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
+        .replace(/\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+        .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, "[REDACTED]")
+        .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED]")
+        .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[REDACTED]")
+        .replace(/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
+        .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
+        .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, "Bearer [REDACTED]")
+        .replace(/(["']?(?:api[_-]?key|secret|token|password|access[_-]?token|auth[_-]?token)["']?\s*[:=]\s*)"((?:\\.|[^"\\]){4,})"/gi, '$1"[REDACTED]"')
+        .replace(/(["']?(?:api[_-]?key|secret|token|password|access[_-]?token|auth[_-]?token)["']?\s*[:=]\s*)'((?:\\.|[^'\\]){4,})'/gi, "$1'[REDACTED]'")
+        // 未闭合引号（日志被截断的常见形态）：闭合的值已在上面被替换，这里只会命中同一行直到行尾都没有结尾引号的值
+        .replace(/(["']?(?:api[_-]?key|secret|token|password|access[_-]?token|auth[_-]?token)["']?\s*[:=]\s*)(["'])(?:\\.|(?!\2)[^\\\n]){4,}\\?$/gim, "$1$2[REDACTED]")
+        .replace(/\b(api[_-]?key|secret|token|password|access[_-]?token|auth[_-]?token)(\s*[:=]\s*)([^\s"',}]{8,})/gi, "$1$2[REDACTED]");
+
+    const payload = {
+      kind: flags.finding ? "finding" : "progress",
+      body: redactReportSecrets(rawText),
+      ...(flags.dedupe ? { dedupe_key: String(flags.dedupe).trim() } : {}),
+    };
+
+    try {
+      const resp = await fetch(reportUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${reportToken}`,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        console.error(`ah report 警告: 上报未成功 (${resp.status}${errData?.message ? ` ${errData.message}` : ""})，不阻断主任务。`);
+        return 0;
+      }
+      const data = await resp.json().catch(() => ({}));
+      if (flags.json) {
+        console.log(JSON.stringify(data, null, 2));
+      } else if (data?.deduplicated || data?.deduped) {
+        console.log("✓ 工作动态已幂等命中");
+      } else {
+        console.log(`✓ 已上报工作动态 (${payload.kind})`);
+      }
+    } catch (err) {
+      const msg = err?.name === "TimeoutError" ? "请求超时" : (err?.message || String(err));
+      console.error(`ah report 警告: 上报失败 (${msg})，不阻断主任务。`);
+    }
+    return 0;
   }
 
   if (cmd === "mcp") {

@@ -1390,6 +1390,73 @@
       "task"
     ]
   },
+  "a2a_report": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "activity_id": {
+        "type": "number"
+      },
+      "activity": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "number"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "root_task_id": {
+            "type": "string"
+          },
+          "context_id": {
+            "type": "string"
+          },
+          "actor_id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "source_type": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "task_id",
+          "root_task_id",
+          "kind",
+          "source_type",
+          "body",
+          "created_at"
+        ]
+      },
+      "deduplicated": {
+        "type": "boolean"
+      },
+      "pending_instructions": {
+        "type": "array"
+      }
+    },
+    "required": [
+      "ok",
+      "activity_id",
+      "activity",
+      "deduplicated",
+      "pending_instructions"
+    ]
+  },
   "a2a_run_schedule_now": {
     "type": "object",
     "additionalProperties": true,

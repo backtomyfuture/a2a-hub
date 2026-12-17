@@ -219,7 +219,7 @@ test("7.2 老 v6 库自动幂等补齐 4 条新索引、坏 JSON 自愈启动、
 
     // 重新打开应自动清洗坏 JSON、无损补齐 4 条索引且不阻断启动
     store = new HubStore(dbPath);
-    assert.equal(store.getMeta("schema_version"), "7");
+    assert.equal(store.getMeta("schema_version"), "8");
     const badJsonLeft = store.db.prepare("SELECT COUNT(*) AS cnt FROM messages WHERE json_valid(data_json) = 0").get().cnt;
     assert.equal(badJsonLeft, 0, "启动时应自动清洗 messages 表中历史非法 data_json");
     const idxNames = new Set(

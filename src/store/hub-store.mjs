@@ -43,6 +43,7 @@ import {
   serializePlaybook,
   serializeSchedule,
   serializeTask,
+  serializeTaskActivity,
   serializeTaskSummary,
   serializeWorkflowRun,
   sqlBool,
@@ -1670,6 +1671,103 @@ export class HubStore {
       sqlInt(created_at, Date.now())
     );
     return serializeMessage(res);
+  }
+
+  // ---- Task Activities（任务离散动态，v8 新增；绝不推高 tasks.changed_seq） ----
+
+  appendTaskActivity({
+    task_id,
+    root_task_id,
+    context_id,
+    actor_id,
+    claim_token = "",
+    kind,
+    body,
+    evidence = [],
+    dedupe_key = "",
+    created_at = new Date().toISOString(),
+  }) {
+    const tid = String(task_id || "").trim();
+    const rootId = String(root_task_id || tid).trim();
+    const cid = String(context_id || "").trim();
+    const actorId = String(actor_id || "").trim();
+    const normalizedKind = String(kind || "").trim();
+    if (!["progress", "finding", "system"].includes(normalizedKind)) {
+      const err = new Error(`不支持的活动类型: ${normalizedKind}`);
+      err.statusCode = 400;
+      err.code = "invalid_activity_kind";
+      throw err;
+    }
+    const bodyStr = String(body ?? "");
+    const evidenceList = Array.isArray(evidence) ? evidence : [];
+    const dedupeKey = String(dedupe_key || "").trim();
+    const createdAt = typeof created_at === "string" && created_at.trim()
+      ? created_at.trim()
+      : new Date(Number.isFinite(Number(created_at)) ? Number(created_at) : Date.now()).toISOString();
+
+    return this.transaction(() => {
+      if (dedupeKey) {
+        const existing = this.stmt(
+          "SELECT * FROM task_activities WHERE task_id = ? AND dedupe_key = ?"
+        ).get(tid, dedupeKey);
+        if (existing) {
+          const sameContent =
+            existing.kind === normalizedKind &&
+            existing.body === bodyStr &&
+            deepValuesEqual(parseJson(existing.evidence_json, []), evidenceList);
+          if (sameContent) {
+            return { activity: serializeTaskActivity(existing), deduplicated: true };
+          }
+          const err = new Error("dedupe_key 已被同任务的不同内容占用");
+          err.statusCode = 409;
+          err.code = "dedupe_conflict";
+          throw err;
+        }
+      }
+      const row = this.stmt(`
+        INSERT INTO task_activities (
+          task_id, root_task_id, context_id, actor_id, claim_token,
+          kind, body, evidence_json, dedupe_key, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        RETURNING *
+      `).get(
+        tid,
+        rootId,
+        cid,
+        actorId,
+        String(claim_token || ""),
+        normalizedKind,
+        bodyStr,
+        JSON.stringify(evidenceList),
+        dedupeKey,
+        createdAt
+      );
+      return { activity: serializeTaskActivity(row), deduplicated: false };
+    });
+  }
+
+  listTaskActivities({ rootTaskId = null, taskId = null, afterId = 0, limit = 100 } = {}) {
+    const clauses = [];
+    const args = [];
+    if (rootTaskId) {
+      clauses.push("root_task_id = ?");
+      args.push(String(rootTaskId).trim());
+    }
+    if (taskId) {
+      clauses.push("task_id = ?");
+      args.push(String(taskId).trim());
+    }
+    const cursor = Math.max(0, sqlInt(afterId, 0));
+    if (cursor > 0) {
+      clauses.push("id > ?");
+      args.push(cursor);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const safeLimit = Math.min(Math.max(sqlInt(limit, 100), 1), 500);
+    const rows = this.stmt(
+      `SELECT * FROM task_activities ${where} ORDER BY id ASC LIMIT ?`
+    ).all(...args, safeLimit);
+    return rows.map((r) => serializeTaskActivity(r));
   }
 
   // ---- Files & 多对多任务关联 ----

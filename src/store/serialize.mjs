@@ -379,6 +379,24 @@ export function serializeMessage(row) {
   };
 }
 
+export function serializeTaskActivity(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    task_id: row.task_id,
+    root_task_id: row.root_task_id,
+    context_id: row.context_id,
+    actor_id: row.actor_id,
+    kind: row.kind,
+    body: row.body || "",
+    evidence: parseJson(row.evidence_json, []),
+    dedupe_key: row.dedupe_key || "",
+    consumed_by_turn_id: row.consumed_by_turn_id ?? null,
+    consumed_at: row.consumed_at ?? null,
+    created_at: row.created_at,
+  };
+}
+
 export function serializeSchedule(row) {
   if (!row) return null;
   const driver = row.driver === "hub" ? "hub" : "edge";

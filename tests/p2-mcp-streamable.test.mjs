@@ -91,7 +91,8 @@ async function readSseFrames(resp, timeoutMs = 6000) {
 test("P2 MCP 瘦身、紧凑 JSON、输入校验（先拦截不副作用）与 output-guard committed_hint", async () => {
   const leaderToolsPayload = JSON.stringify({ tools: getMcpToolsForRole("leader") });
   const wireBytes = Buffer.byteLength(leaderToolsPayload);
-  assert.ok(wireBytes <= 36_300, `tools/list Leader 体积应 <= 36300 bytes (>=30% 缩减)，实际 ${wireBytes}`);
+  // 20 个工具（含 M1 新增 a2a_report）紧凑 wire 体积上限校验
+  assert.ok(wireBytes <= 38_500, `tools/list Leader 体积应 <= 38500 bytes，实际 ${wireBytes}`);
 
   // output-guard 拦截不合规写结果时附带最小安全 committed_hint
   const rejected = presentMcpToolResult(

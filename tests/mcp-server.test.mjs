@@ -166,6 +166,7 @@ test("MCP Server (Streamable HTTP & OAuth 2.1 Identity Binding): 按 OAuth 角�
       "a2a_poll_inbox",
       "a2a_claim_task",
       "a2a_submit_receipt",
+      "a2a_report",
       "a2a_upload_file",
       "a2a_read_file",
     ]);
@@ -201,6 +202,7 @@ test("MCP Server (Streamable HTTP & OAuth 2.1 Identity Binding): 按 OAuth 角�
       "a2a_poll_inbox",
       "a2a_claim_task",
       "a2a_submit_receipt",
+      "a2a_report",
       "a2a_upload_file",
       "a2a_read_file",
     ]);
@@ -1126,23 +1128,24 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
   }
 });
 
-test("MCP Server: 未知角色（executor / assistant / unknown）最小权限降级为 worker 6 工具，禁止越权调用 leader 工具", async () => {
+test("MCP Server: 未知角色（executor / assistant / unknown）最小权限降级为 worker 7 工具，禁止越权调用 leader 工具", async () => {
   const { getMcpToolsForRole, MCP_TOOL_REGISTRY } = await import("../src/core/mcp/tools.mjs");
-  assert.equal(MCP_TOOL_REGISTRY.length, 19);
+  assert.equal(MCP_TOOL_REGISTRY.length, 20);
   for (const role of ["executor", "assistant", "unknown", ""]) {
     const tools = getMcpToolsForRole(role);
-    assert.equal(tools.length, 6, `未知角色 ${role} 应安全降级为 worker 6 个工具`);
+    assert.equal(tools.length, 7, `未知角色 ${role} 应安全降级为 worker 7 个工具`);
     assert.ok(tools.some((t) => t.name === "a2a_poll_inbox"));
+    assert.ok(tools.some((t) => t.name === "a2a_report"));
     assert.equal(tools.some((t) => t.name === "a2a_inspect"), false);
     assert.equal(tools.some((t) => t.name === "a2a_dispatch_task"), false);
     assert.equal(tools.some((t) => t.name === "a2a_list_schedules"), false);
   }
-  assert.equal(getMcpToolsForRole("leader").length, 19);
+  assert.equal(getMcpToolsForRole("leader").length, 20);
   assert.equal(getMcpToolsForRole("controller").length, 15);
-  assert.equal(getMcpToolsForRole("worker").length, 6);
-  assert.equal(getMcpToolsForRole().length, 6, "无参调用应默认最小权限 worker 6 工具");
-  assert.equal(getMcpToolsForRole("all").length, 6, "role='all' 不再提权，仅返回 6 个 worker 工具");
-  assert.equal(getMcpToolsForRole("ALL").length, 6);
+  assert.equal(getMcpToolsForRole("worker").length, 7);
+  assert.equal(getMcpToolsForRole().length, 7, "无参调用应默认最小权限 worker 7 工具");
+  assert.equal(getMcpToolsForRole("all").length, 7, "role='all' 不再提权，仅返回 7 个 worker 工具");
+  assert.equal(getMcpToolsForRole("ALL").length, 7);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-role-"));
   const rt = await startHubRuntime({
@@ -1186,7 +1189,7 @@ test("MCP Server: 未知角色（executor / assistant / unknown）最小权限�
     const decisionMsg = rt.store.listMessages(authTaskId).reverse().find((m) => m.kind === "auth_decision");
     assert.equal(decisionMsg?.from_node, "owner", "decideApproval 落库消息必须强制锁定 from_node=owner");
 
-    // 历史库遗留非标角色通过直写 DB 模拟，OAuth 登录 MCP 时仍降级为 worker 6 工具
+    // 历史库遗留非标角色通过直写 DB 模拟，OAuth 登录 MCP 时仍降级为 worker 7 工具
     for (const role of ["executor", "assistant"]) {
       rt.store.createAgent({
         id: role,
@@ -1201,7 +1204,7 @@ test("MCP Server: 未知角色（executor / assistant / unknown）最小权限�
         method: "tools/list",
       });
       const names = (listed.result?.tools || []).map((t) => t.name);
-      assert.equal(names.length, 6, `${role} 的 tools/list 应降级返回 6 个 worker 工具`);
+      assert.equal(names.length, 7, `${role} 的 tools/list 应降级返回 7 个 worker 工具`);
       assert.ok(names.includes("a2a_poll_inbox"));
       assert.equal(names.includes("a2a_inspect"), false);
       assert.equal(names.includes("a2a_dispatch_task"), false);
@@ -1429,22 +1432,23 @@ test("MCP Server: 常驻 Leader 开放收件箱 3 工具自接单与防越权，
         params: { name, arguments: args },
       });
 
-    // 1) 常驻 Leader tools/list 可见全部 19 个工具（含收件箱 3 工具），且 a2a_poll_inbox 描述不再限定仅 Worker
+    // 1) 常驻 Leader tools/list 可见全部 20 个工具（含收件箱与上报工具），且 a2a_poll_inbox 描述不再限定仅 Worker
     const leaderList = await leaderClient.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
     const leaderTools = leaderList.result?.tools || [];
     const leaderNames = leaderTools.map((t) => t.name);
-    assert.equal(leaderNames.length, 19);
+    assert.equal(leaderNames.length, 20);
     assert.ok(leaderNames.includes("a2a_poll_inbox"));
     assert.ok(leaderNames.includes("a2a_claim_task"));
     assert.ok(leaderNames.includes("a2a_submit_receipt"));
+    assert.ok(leaderNames.includes("a2a_report"));
     const pollToolDesc = leaderTools.find((t) => t.name === "a2a_poll_inbox")?.description || "";
     assert.equal(pollToolDesc.includes("Worker Agent"), false, "a2a_poll_inbox 描述不应限定为仅 Worker");
 
-    // 2) 控制端仍只有 15 个工具，调用 a2a_register / 收件箱 3 工具均返回 403 forbidden
+    // 2) 控制端仍只有 15 个工具，调用 a2a_register / 收件箱与上报工具均返回 403 forbidden
     const ctlList = await ctlClient.post("/api/v1/mcp", { jsonrpc: "2.0", id: 2, method: "tools/list" });
     const ctlNames = (ctlList.result?.tools || []).map((t) => t.name);
     assert.equal(ctlNames.length, 15);
-    for (const forbiddenTool of ["a2a_register", "a2a_poll_inbox", "a2a_claim_task", "a2a_submit_receipt"]) {
+    for (const forbiddenTool of ["a2a_register", "a2a_poll_inbox", "a2a_claim_task", "a2a_submit_receipt", "a2a_report"]) {
       assert.equal(ctlNames.includes(forbiddenTool), false);
       const denied = await callMcp(ctlClient, 3, forbiddenTool, { task_id: "tsk_fake", status: "completed", summary: "x" });
       assert.equal(denied.result.isError, true, `controller 调用 ${forbiddenTool} 应失败`);

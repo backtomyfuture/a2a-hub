@@ -198,6 +198,23 @@ export function createInProcessDeviceClient({
       return { ok: true, task: slimTask, pending_steers: task.pending_steers || [] };
     },
 
+    async reportActivity(taskId, payload = {}) {
+      const existing = assertTaskOperable(taskId);
+      const res = wrapServiceCall(() =>
+        taskService.reportActivity(taskId, {
+          actorId: existing.to_agent_id,
+          claimToken: payload.claimToken ?? payload.claim_token ?? null,
+          kind: payload.kind || "progress",
+          body: payload.body !== undefined ? payload.body : payload.text,
+          evidence: payload.evidence || [],
+          dedupeKey: payload.dedupe_key ?? payload.dedupeKey ?? "",
+          actor: deviceActor,
+          requireClaimToken: true,
+        })
+      );
+      return { ok: true, ...res };
+    },
+
     async complete(taskId, payload = {}) {
       const existing = assertTaskOperable(taskId);
       const task = wrapServiceCall(() =>

@@ -31,6 +31,7 @@ const BOOLEAN_FLAGS = new Set([
   "probe-models",
   "coordinator",
   "test",
+  "finding",
 ]);
 
 const REPEATABLE_FLAGS = new Set(["attach"]);
@@ -72,7 +73,7 @@ export function parseSimpleFlags(argv) {
   return out;
 }
 
-export const OFFLINE_COMMANDS = new Set(["workers", "service", "mcp"]);
+export const OFFLINE_COMMANDS = new Set(["workers", "service", "mcp", "report"]);
 export const CLIENT_REQUEST_COMMANDS = new Set([
   "agents",
   "task",
