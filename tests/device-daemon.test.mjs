@@ -262,6 +262,7 @@ test("企业版 CodeBuddy：泛名 cli 必须自证后才扫描，并读取 ~/.c
   assert.equal(spec?.resumeCommand, "{bin} -p --output-format json -y -r {session} {model_args} {thinking_args} {prompt}");
   assert.equal(spec?.thinking?.flag, "--effort");
   assert.deepEqual(spec?.thinking?.levels, ["minimal", "low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(spec?.modelsCommand, ["--help"]);
   assert.equal(findCliSpec("codebuddy")?.key, "codebuddy");
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-cli-ent-"));
@@ -317,12 +318,7 @@ test("企业版 CodeBuddy：泛名 cli 必须自证后才扫描，并读取 ~/.c
     );
 
     const card = capabilityCardForWorker(found[0], { homeDir });
-    assert.equal(card?.detected_model, "hy4-flash-free");
-    assert.deepEqual(card?.models?.map((m) => m.id), ["hy4-flash-free"]);
-    assert.deepEqual(
-      card?.models?.[0]?.thinking_values?.map((v) => v.id),
-      ["minimal", "low", "medium", "high", "xhigh", "max"]
-    );
+    assert.equal(card, null, "企业版目录只来自 --help 探测；探测还没成功时不用单个默认模型冒充完整目录");
     const watched = getCliConfigPathsForWorker(found[0], homeDir);
     assert.equal(watched.length, 1);
     assert.ok(watched[0].endsWith(`${path.sep}.cli${path.sep}settings.json`));

@@ -1035,6 +1035,8 @@ export class DeviceDaemon {
             worker: w,
             signal: this._pollAbort.signal,
             env: this.env,
+            homeDir: this.homeDir,
+            fsImpl: this.fsImpl,
           });
           normalized = normalizeProbeResult(raw);
         } catch {

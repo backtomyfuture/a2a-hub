@@ -286,6 +286,10 @@ export const KNOWN_CLIS = [
     timeoutSec: 900,
     approvalPolicy: "never",
     defaultModels: [],
+    // 企业版没有 `models` 子命令。`--help` 里的 Currently supported 就是当前账号的模型 ID，
+    // 和 grok/agy 的 `models`、pi 的 `--list-models` 一样走同一套探测。思考档位再按 ID
+    // 从 ~/.cli/local_storage 产品快照补到目录项上，形式与 T3 缓存里的按模型档位相同。
+    modelsCommand: ["--help"],
     // 企业版帮助里的原词：minimal / low / medium / high / xhigh / max。空档表示不传 --effort。
     thinking: {
       mode: "flag",
@@ -1058,7 +1062,19 @@ export function getCliConfigPathsForWorker(worker, homeDir = os.homedir(), env =
   }
   const parts = spec ? CLI_CONFIG_PATH_PARTS[spec.key] : null;
   if (!parts) return [];
-  return [path.join(homeDir, ...parts)];
+  const paths = [path.join(homeDir, ...parts)];
+  // 企业版思考档位写在 local_storage 的产品快照里，文件名是内容哈希，按前缀监听即可。
+  if (spec?.key === "cli") {
+    const dir = path.join(homeDir, ".cli", "local_storage");
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (CODEBUDDY_SNAPSHOT_RE.test(name)) paths.push(path.join(dir, name));
+      }
+    } catch {
+      // 目录还没有时只监听 settings.json。
+    }
+  }
+  return paths;
 }
 
 // 仅解析 TOML 顶层键值，遇到首个 [section] 即停止，避免误读 [profiles.xxx] 等分段覆盖配置。
@@ -1459,6 +1475,10 @@ export function parseCliModelCatalogStdout(stdout, specOrKey = null) {
   if (!lines.length) {
     return { models: [], model_catalog: [], detected_model: "", authoritative: false };
   }
+  // 企业版帮助只有一行账号模型。先收这一行，避免后面的说明文字被通用规则收成模型名。
+  if (spec?.acceptBinary === "codebuddy-enterprise" || specKey === "cli") {
+    return parseCodebuddyEnterpriseHelpCatalog(lines.join("\n"));
+  }
 
   const catalog = [];
   const byId = new Map();
@@ -1643,6 +1663,189 @@ export function parseCliModelCatalogStdout(stdout, specOrKey = null) {
   };
 }
 
+// 企业版把账号产品配置缓存在 ~/.cli/local_storage/entry_<hash>.info，哈希会变，只认这个文件名形状。
+const CODEBUDDY_SNAPSHOT_RE = /^entry_[0-9a-f]+\.info$/i;
+const CODEBUDDY_SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024;
+
+function safeCodebuddyModelLabel(name, id) {
+  const s = String(name || "").replace(/\s+/g, " ").trim();
+  if (!s || s === id || s.length > 80) return "";
+  if (!/^[\p{L}\p{N} ._()+\-]{1,80}$/u.test(s)) return "";
+  return s;
+}
+
+function codebuddyModelArrayScore(arr) {
+  if (!Array.isArray(arr) || arr.length === 0) return 0;
+  let n = 0;
+  for (const item of arr) {
+    if (!item || typeof item !== "object" || typeof item.id !== "string" || !item.id.trim()) continue;
+    if (item.reasoning || typeof item.name === "string" || item.supportsReasoning != null || Array.isArray(item.tags)) {
+      n += 1;
+    }
+  }
+  return n > 0 ? n : 0;
+}
+
+// 只沿着「数组 / data / models」找账号模型表，避免把快照里的其它配置收进来。
+function extractCodebuddyModelArray(parsed) {
+  const candidates = [];
+  const consider = (node, ts, depth) => {
+    if (!node || typeof node !== "object" || depth > 5) return;
+    if (Array.isArray(node)) {
+      const score = codebuddyModelArrayScore(node);
+      if (score) {
+        candidates.push({ score, ts, models: node });
+        return;
+      }
+      for (const item of node) consider(item, ts, depth + 1);
+      return;
+    }
+    const nextTs = typeof node.ts === "number" && Number.isFinite(node.ts) ? node.ts : ts;
+    if (node.data) consider(node.data, nextTs, depth + 1);
+    if (Array.isArray(node.models)) {
+      const score = codebuddyModelArrayScore(node.models);
+      if (score) candidates.push({ score, ts: nextTs, models: node.models });
+    }
+  };
+  consider(parsed, 0, 0);
+  candidates.sort((a, b) => b.score - a.score || b.ts - a.ts);
+  return candidates[0] ? { ts: candidates[0].ts, models: candidates[0].models } : null;
+}
+
+// supportedEfforts 是精确档位；空数组表示没有多档。没有这份声明时才视为未知。
+function classifyCodebuddyReasoning(model) {
+  const reasoning = model?.reasoning && typeof model.reasoning === "object" && !Array.isArray(model.reasoning)
+    ? model.reasoning
+    : null;
+  if (reasoning && Array.isArray(reasoning.supportedEfforts)) {
+    const efforts = [];
+    const seen = new Set();
+    for (const raw of reasoning.supportedEfforts) {
+      const id = normalizeThinkingLevel(typeof raw === "string" ? raw : "", { strict: false });
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      efforts.push(id);
+    }
+    return { kind: "exact", efforts };
+  }
+  if (!reasoning || model.supportsReasoning === false) return { kind: "none", efforts: [] };
+  return { kind: "unknown", efforts: [] };
+}
+
+function readCodebuddyEnterpriseModelFacts(homeDir, fsImpl = fs) {
+  const facts = new Map();
+  const dir = path.join(String(homeDir || ""), ".cli", "local_storage");
+  let names = [];
+  try {
+    names = fsImpl.readdirSync(dir);
+  } catch {
+    return facts;
+  }
+  let best = null;
+  for (const name of names) {
+    if (typeof name !== "string" || !CODEBUDDY_SNAPSHOT_RE.test(name)) continue;
+    const full = path.join(dir, name);
+    let st;
+    try {
+      st = fsImpl.lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (!st?.isFile?.() || st.isSymbolicLink?.() || Number(st.size) > CODEBUDDY_SNAPSHOT_MAX_BYTES) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(fsImpl.readFileSync(full, "utf8"));
+    } catch {
+      continue;
+    }
+    const found = extractCodebuddyModelArray(parsed);
+    if (!found) continue;
+    const mtime = Number(st.mtimeMs) || 0;
+    if (!best || mtime > best.mtime || (mtime === best.mtime && found.ts > best.ts)) {
+      best = { mtime, ts: found.ts, models: found.models };
+    }
+  }
+  if (!best) return facts;
+  for (const model of best.models) {
+    const id = extractModelCandidate(model?.id);
+    if (!id || facts.has(id)) continue;
+    const label = safeCodebuddyModelLabel(model?.name, id);
+    facts.set(id, { label, ...classifyCodebuddyReasoning(model) });
+  }
+  return facts;
+}
+
+function codebuddyDeclaredThinkingValues(spec, efforts) {
+  const order = Array.isArray(spec?.thinking?.levels) && spec.thinking.levels.length
+    ? spec.thinking.levels.map((level) => String(level || "").trim()).filter(Boolean)
+    : ["minimal", "low", "medium", "high", "xhigh", "max"];
+  const labels = spec?.thinking?.labels && typeof spec.thinking.labels === "object" ? spec.thinking.labels : {};
+  const allow = new Set(efforts);
+  const values = [];
+  const seen = new Set();
+  const push = (id) => {
+    const norm = normalizeThinkingLevel(id, { strict: false });
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    const label = String(labels[norm] || "").trim();
+    values.push(label ? { id: norm, label } : { id: norm });
+  };
+  for (const id of order) {
+    if (allow.has(id)) push(id);
+  }
+  for (const id of efforts) {
+    if (!seen.has(id)) push(id);
+  }
+  return values;
+}
+
+// 只认帮助里 “Currently supported: (...)” 这一段。这是 CLI 自己向账号要到的模型 ID。
+function parseCodebuddyEnterpriseHelpCatalog(stdout) {
+  const empty = { models: [], model_catalog: [], detected_model: "", authoritative: false };
+  const text = String(stdout || "");
+  const re = /Currently supported:\s*\(([^)]*)\)/g;
+  let last = null;
+  let match;
+  while ((match = re.exec(text))) last = match;
+  if (!last) return empty;
+  const catalog = [];
+  const seen = new Set();
+  for (const part of last[1].split(",")) {
+    const id = extractModelCandidate(part);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    catalog.push({ id });
+    if (catalog.length >= 200) break;
+  }
+  if (!catalog.length) return empty;
+  return {
+    models: catalog.map((item) => item.id),
+    model_catalog: catalog,
+    detected_model: "",
+    authoritative: true,
+  };
+}
+
+// 模型 ID 已由共用探测拿到。这里只按 T3 的做法，把快照里该模型自己的档位写进目录项。
+// 快照没声明的模型留空，后面仍盖上清单里的同一套档位。
+function attachCodebuddyEnterpriseThinking(parsed, spec, homeDir, fsImpl) {
+  if (!parsed?.authoritative || !Array.isArray(parsed.model_catalog)) return parsed;
+  const facts = readCodebuddyEnterpriseModelFacts(homeDir, fsImpl);
+  for (const entry of parsed.model_catalog) {
+    const fact = facts.get(entry.id);
+    if (fact?.label && !entry.label) entry.label = fact.label;
+    if (!fact || fact.kind === "unknown") continue;
+    if (fact.kind === "exact" && fact.efforts.length) {
+      entry.thinking_values = codebuddyDeclaredThinkingValues(spec, fact.efforts);
+      continue;
+    }
+    entry.options = { ...(entry.options || {}), thinking: false };
+  }
+  const detected = detectDefaultModel(spec?.key || "cli", homeDir);
+  if (detected && parsed.models.includes(detected)) parsed.detected_model = detected;
+  return parsed;
+}
+
 // 默认 15s（上限 30s）：部分 CLI（如 agy models）需联网拉取目录，耗时常达 8~10s，4s 容易误超时。
 const DEFAULT_PROBE_MODELS_TIMEOUT_MS = 15000;
 const MAX_PROBE_MODELS_TIMEOUT_MS = 30000;
@@ -1651,7 +1854,14 @@ const MAX_PROBE_MODELS_TIMEOUT_MS = 30000;
 export async function probeCliModelCatalog(
   specOrKey,
   binPath = "",
-  { timeoutMs = DEFAULT_PROBE_MODELS_TIMEOUT_MS, execFileFn = null, signal = null, env = process.env } = {}
+  {
+    timeoutMs = DEFAULT_PROBE_MODELS_TIMEOUT_MS,
+    execFileFn = null,
+    signal = null,
+    env = process.env,
+    homeDir = "",
+    fsImpl = fs,
+  } = {}
 ) {
   const empty = { models: [], model_catalog: [], detected_model: "", authoritative: false };
   try {
@@ -1701,7 +1911,12 @@ export async function probeCliModelCatalog(
         }
       );
     });
-    return parseCliModelCatalogStdout(stdout, spec);
+    const parsed = parseCliModelCatalogStdout(stdout, spec);
+    if (spec.acceptBinary === "codebuddy-enterprise") {
+      const home = String(homeDir || "").trim() || os.homedir();
+      return attachCodebuddyEnterpriseThinking(parsed, spec, home, fsImpl || fs);
+    }
+    return parsed;
   } catch {
     return empty;
   }

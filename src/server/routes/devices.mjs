@@ -76,7 +76,14 @@ function saveWorkersJsonIfChanged(configDir, workers) {
 }
 
 // 并发探测本机 Worker 的实时模型目录与配置文件状态；只刷新能力快照，绝不修改 default_model / default_thinking。
-async function probeLocalWorkersCapabilities({ store, devId, workers, targetWorkerKey = "", env = process.env }) {
+async function probeLocalWorkersCapabilities({
+  store,
+  devId,
+  workers,
+  targetWorkerKey = "",
+  env = process.env,
+  homeDir = os.homedir(),
+}) {
   const list = Array.isArray(workers) ? workers : [];
   const entries = await Promise.all(
     list.map(async (w) => {
@@ -94,7 +101,7 @@ async function probeLocalWorkersCapabilities({ store, devId, workers, targetWork
         "";
       let probe = null;
       if (spec?.modelsCommand?.length && spec.key !== "t3") {
-        probe = await probeCliModelCatalog(spec, binPath);
+        probe = await probeCliModelCatalog(spec, binPath, { env, homeDir });
       }
       const card = capabilityCardForWorker(w, { probe });
       if (!isNonEmptyCapabilityCard(card)) {
