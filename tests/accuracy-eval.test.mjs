@@ -1,5 +1,5 @@
 // 准确性与对抗性评估测试集：
-// 覆盖命令构造与子进程 Prompt 保真、27 CLI 输出解析对抗矩阵、跨 Agent 上下文连续性，以及 MCP/模板/Skill 契约审计。
+// 覆盖命令构造与子进程 Prompt 保真、28 CLI 输出解析对抗矩阵、跨 Agent 上下文连续性，以及 MCP/模板/Skill 契约审计。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -172,9 +172,9 @@ test("1. Prompt 保真矩阵：多行缩进、Unicode/Emoji、引号反斜杠、
   }
 });
 
-test("2. 27-CLI 输出解析对抗矩阵：全量 outputMode 校验、零劫持、模型用量提取与瞬态错误判定", () => {
+test("2. 28-CLI 输出解析对抗矩阵：全量 outputMode 校验、零劫持、模型用量提取与瞬态错误判定", () => {
   const VALID_MODES = new Set(["json", "jsonl", "text", "auto"]);
-  assert.equal(KNOWN_CLIS.length, 27, "KNOWN_CLIS 应包含全量 27 个 CLI 规范");
+  assert.equal(KNOWN_CLIS.length, 28, "KNOWN_CLIS 应包含全量 28 个 CLI 规范");
 
   const adversarialEmbeddedJson = [
     "# 诊断输出",

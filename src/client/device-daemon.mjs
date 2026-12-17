@@ -13,6 +13,7 @@ import {
   enrichWorkerSyncEntry,
   expandWorkerCwdPath,
   findCliSpec,
+  resolveWorkerCliSpec,
   getCliConfigPathsForWorker,
   loadAppEnv,
   loadConfigJson,
@@ -814,7 +815,7 @@ export class DeviceDaemon {
             this._warnedCommandErrors.delete(w.key);
           }
         }
-        const spec = findCliSpec(w.platform || w.key);
+        const spec = resolveWorkerCliSpec(w);
         const card = this._capabilityCards.get(w.key);
         const wsOpts = {
           homeDir: this.homeDir,
@@ -1000,7 +1001,7 @@ export class DeviceDaemon {
     );
     await Promise.allSettled(
       targets.map(async (w) => {
-        const spec = findCliSpec(w.platform || w.key);
+        const spec = resolveWorkerCliSpec(w);
         if (!spec) return;
         if (spec.key === "t3") {
           try {
@@ -1502,7 +1503,7 @@ export class DeviceDaemon {
           (prevWorkspaceDir && resolvedWorkspaceDir && prevWorkspaceDir !== resolvedWorkspaceDir))
     );
     const isT3 = isT3Worker(worker);
-    const cliSpec = findCliSpec(worker.platform || worker.key);
+    const cliSpec = resolveWorkerCliSpec(worker);
     const specKey = String(cliSpec?.key || worker.platform || worker.key || "").trim().toLowerCase();
     const rawWorkerOutputMode = String(worker.output_mode || "").trim().toLowerCase();
     const outputMode = VALID_WORKER_OUTPUT_MODES.has(rawWorkerOutputMode)

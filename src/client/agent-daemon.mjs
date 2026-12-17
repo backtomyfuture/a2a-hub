@@ -4,7 +4,7 @@
 import os from "node:os";
 import path from "node:path";
 import { isTaskApproved } from "../core/server-secret.mjs";
-import { clampTimeoutSec, findCliSpec, loadConfigJson, resolveClientToken, taskHeartbeatIntervalMs, taskLivenessLeaseSec } from "../core/config.mjs";
+import { clampTimeoutSec, findCliSpec, loadConfigJson, resolveClientToken, resolveWorkerCliSpec, taskHeartbeatIntervalMs, taskLivenessLeaseSec } from "../core/config.mjs";
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { runDetachedCommand } from "../core/proc.mjs";
 import { formatCliFailure, isTransientCliFailure, parseCliOutput, renderWorkerCommand } from "../core/receipt.mjs";
@@ -174,7 +174,9 @@ export class AgentDaemon {
     const usesPromptArg = /\{prompt(?:_file)?\}/.test(String(this.command || ""));
     const cmdFirstTok = String(this.command || "").trim().replace(/^["']|["']$/g, "").split(/\s+/)[0] || "";
     const cmdBinBase = cmdFirstTok ? path.basename(cmdFirstTok).replace(/\.(?:exe|cmd|bat)$/i, "") : "";
-    const spec = findCliSpec(this.platform) || findCliSpec(this.agentId) || findCliSpec(cmdBinBase);
+    const spec =
+      resolveWorkerCliSpec({ platform: this.platform, key: this.agentId }) ||
+      findCliSpec(cmdBinBase && cmdBinBase.toLowerCase() !== "cli" ? cmdBinBase : "");
     const outputMode = spec?.outputMode || "auto";
     const requestedModel = String(claimed.model || "").trim();
     const rawThinking = normalizeThinkingLevel(claimed.thinking_level || "");

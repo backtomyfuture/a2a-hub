@@ -506,6 +506,7 @@ export {
   probeCliModelCatalog,
   probeCliModels,
   resolveSpecBinary,
+  resolveWorkerCliSpec,
   resolveT3SettingsPath,
   resolveWorkerSteerMode,
   sanitizeCommandError,

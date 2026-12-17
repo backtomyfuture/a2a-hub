@@ -554,8 +554,8 @@ async function main() {
     ]);
     const {
       discoverLocalWorkers,
-      findCliSpec,
       loadWorkersJson,
+      resolveWorkerCliSpec,
       mergeDiscoveredWorkers,
       probeCliModelCatalog,
       saveWorkersJson,
@@ -585,7 +585,7 @@ async function main() {
       if (probeModels && discovered.length > 0) {
         await Promise.all(
           discovered.map(async (w) => {
-            const spec = findCliSpec(w.platform || w.key);
+            const spec = resolveWorkerCliSpec(w);
             if (!spec?.modelsCommand?.length) return;
             const probeRes = await probeCliModelCatalog(spec);
             if (probeRes.authoritative && probeRes.models.length > 0) {

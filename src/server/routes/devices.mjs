@@ -12,8 +12,8 @@ import {
   detectDefaultThinking,
   discoverLocalWorkers,
   expandCliCommandTemplate,
-  findCliSpec,
   loadWorkersJson,
+  resolveWorkerCliSpec,
   mergeDiscoveredWorkers,
   probeCliModelCatalog,
   resolveSpecBinary,
@@ -85,7 +85,7 @@ async function probeLocalWorkersCapabilities({ store, devId, workers, targetWork
         return buildValidatedWorkerSyncEntry(w, { env, omitCapabilityCard: true });
       }
 
-      const spec = findCliSpec(w.platform || w.key);
+      const spec = resolveWorkerCliSpec(w);
       const cmdBin = extractBinFromCommand(w.command);
       const binPath =
         (cmdBin && fs.existsSync(cmdBin) ? cmdBin : "") ||
@@ -491,7 +491,7 @@ export async function handleDeviceRoutes(ctx) {
     }
     const defaultThinking = isScript ? "" : normalizeThinkingLevel(body.default_thinking ?? "", { strict: true });
     const platform = isScript ? "script" : (String(body.platform || "cli").trim() || "cli");
-    const spec = isScript ? null : (findCliSpec(platform) || findCliSpec(key));
+    const spec = isScript ? null : resolveWorkerCliSpec({ key, platform });
     const thinkingLevels =
       !isScript && body.thinking_levels !== undefined
         ? normalizeThinkingLevelsList(body.thinking_levels)

@@ -8,7 +8,7 @@ import {
   detectDefaultModel,
   detectDefaultThinking,
   expandWorkerCwdPath,
-  findCliSpec,
+  resolveWorkerCliSpec,
   sanitizeSlug,
 } from "../core/config.mjs";
 import { runDetachedArgv, splitCommandLine } from "../core/proc.mjs";
@@ -262,7 +262,7 @@ export function prepareAddWorkerEntry(flags, { cwd = process.cwd(), homeDir = os
     throw new Error(`非法模型参数: ${requestedModel.slice(0, 40)}`);
   }
   const platformName = String(flags.platform || "cli");
-  const spec = findCliSpec(platformName) || findCliSpec(key);
+  const spec = resolveWorkerCliSpec({ key, platform: platformName });
   const detectedModel = spec ? detectDefaultModel(spec.key) : "";
   const detectedThinking = spec ? detectDefaultThinking(spec.key) : "";
   const cleanModels = [

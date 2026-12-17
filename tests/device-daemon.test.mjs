@@ -8,6 +8,7 @@ import { DeviceDaemon } from "../src/client/device-daemon.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { collectAnswersSinceLastQuestion } from "../src/client/task-runner.mjs";
 import { readT3CapabilityCard } from "../src/core/cli-catalog.mjs";
+import { capabilityCardForWorker } from "../src/core/capability-card.mjs";
 import {
   KNOWN_CLIS,
   detectConfiguredModels,
@@ -16,6 +17,7 @@ import {
   discoverLocalWorkers,
   expandCliCommandTemplate,
   findCliSpec,
+  getCliConfigPathsForWorker,
   mergeDiscoveredWorkers,
   resolveSpecBinary,
   saveConfigJson,
@@ -246,6 +248,63 @@ test("CLI Auto-Discovery: >=26 种 CLI 唯一性、坏软链跳过、多别名�
     assert.deepEqual(m2.added.map((w) => w.key), ["agy", "kimi", "devin"]);
     assert.equal(m2.workers.find((w) => w.key === "amp").cwd, "/work");
     assert.ok(m2.workers.some((w) => w.key === "my-script"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("企业版 CodeBuddy：泛名 cli 必须自证后才扫描，并读取 ~/.cli 默认模型", () => {
+  const spec = findCliSpec("cli");
+  assert.equal(spec?.acceptBinary, "codebuddy-enterprise");
+  assert.equal(spec?.platform, "codebuddy");
+  assert.equal(spec?.command, "{bin} -p --output-format json -y {model_args} {thinking_args} {prompt}");
+  assert.equal(spec?.resumeCommand, "{bin} -p --output-format json -y -r {session} {model_args} {thinking_args} {prompt}");
+  assert.equal(spec?.thinking?.flag, "--effort");
+  assert.deepEqual(spec?.thinking?.levels, ["minimal", "low", "medium", "high", "xhigh", "max"]);
+  assert.equal(findCliSpec("codebuddy")?.key, "codebuddy");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-cli-ent-"));
+  const homeDir = path.join(tmpDir, "home");
+  const okBin = path.join(tmpDir, "cli-ok");
+  const badBin = path.join(tmpDir, "cli-other");
+  try {
+    fs.mkdirSync(path.join(homeDir, ".cli"), { recursive: true });
+    fs.writeFileSync(path.join(homeDir, ".cli", "settings.json"), JSON.stringify({ model: "hy4-flash-free" }));
+    fs.writeFileSync(okBin, "#!/usr/bin/env node\n// CODEBUDDY enterprise\n", { mode: 0o755 });
+    fs.writeFileSync(badBin, "#!/bin/sh\necho other-cli\n", { mode: 0o755 });
+
+    const found = discoverLocalWorkers({
+      whichFn: (bin) => (bin === "cli" ? okBin : null),
+      homeDir,
+      defaultCwd: homeDir,
+    });
+    assert.deepEqual(found.map((w) => w.key), ["cli"]);
+    assert.equal(found[0].platform, "codebuddy");
+    assert.equal(found[0].default_model, "");
+    assert.equal(found[0].detected_model, "hy4-flash-free");
+    assert.ok(found[0].command.startsWith(okBin));
+    assert.ok(found[0].command.includes("-p --output-format json -y"));
+    assert.ok(found[0].command.includes("{thinking_args}"));
+    assert.ok(found[0].resume_command.includes("-r"));
+    assert.equal(found[0].thinking?.flag, "--effort");
+
+    const card = capabilityCardForWorker(found[0], { homeDir });
+    assert.equal(card?.detected_model, "hy4-flash-free");
+    assert.deepEqual(card?.models?.map((m) => m.id), ["hy4-flash-free"]);
+    assert.deepEqual(
+      card?.models?.[0]?.thinking_values?.map((v) => v.id),
+      ["minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+    const watched = getCliConfigPathsForWorker(found[0], homeDir);
+    assert.equal(watched.length, 1);
+    assert.ok(watched[0].endsWith(`${path.sep}.cli${path.sep}settings.json`));
+
+    const missed = discoverLocalWorkers({
+      whichFn: (bin) => (bin === "cli" ? badBin : null),
+      homeDir,
+      defaultCwd: homeDir,
+    });
+    assert.deepEqual(missed.map((w) => w.key), []);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

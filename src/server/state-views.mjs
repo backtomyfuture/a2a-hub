@@ -1,6 +1,6 @@
 // 控制台状态快照与 Agent 公开列表视图（供 HTTP 与 MCP 共用）。
 
-import { DAEMON_VERSION, findCliSpec, loadWorkersJsonCached, resolveWorkerSteerMode } from "../core/config.mjs";
+import { DAEMON_VERSION, loadWorkersJsonCached, resolveWorkerCliSpec, resolveWorkerSteerMode } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
 import { suggestAgentsForPlaybook } from "../core/playbooks.mjs";
 import { readonlyFieldsFor } from "../core/device-sync-fields.mjs";
@@ -118,8 +118,8 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     const dev = a.device_id ? devMap.get(a.device_id) : null;
     const isLocalWorker = Boolean(hubDeviceId && a.kind === "device-worker" && a.device_id === hubDeviceId);
     const localCfg = isLocalWorker ? localWorkerMap.get(a.worker_key) : null;
-    const cliSpec = findCliSpec(a.platform || a.worker_key);
-    const localSpec = localCfg ? findCliSpec(localCfg.platform || localCfg.key) : null;
+    const cliSpec = resolveWorkerCliSpec({ platform: a.platform, worker_key: a.worker_key });
+    const localSpec = localCfg ? resolveWorkerCliSpec(localCfg) : null;
     const thinkingView = resolveAgentThinkingView(a, localSpec);
     const commandError = String(a.metadata?.command_error || "").trim();
     const modelMeta = resolveAgentModelMeta(a);
@@ -439,7 +439,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
     const activeTaskId = activeTaskByAgent.get(a.id) ?? null;
     const thinkingView = resolveAgentThinkingView(a);
     const modelMeta = resolveAgentModelMeta(a);
-    const cliSpec = findCliSpec(a.platform || a.worker_key);
+    const cliSpec = resolveWorkerCliSpec({ platform: a.platform, worker_key: a.worker_key });
     const supports_resume = Boolean(cliSpec?.resumeCommand);
     const steer_mode = resolveWorkerSteerMode(a);
     const device_load = dev
