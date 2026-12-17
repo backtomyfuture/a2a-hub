@@ -18,6 +18,7 @@ export {
   serializePlaybook,
   serializeSchedule,
   serializeTask,
+  serializeTaskActivity,
   serializeTaskSummary,
   serializeWorkflowRun,
   tokenPrefix,

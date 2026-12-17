@@ -129,7 +129,7 @@ test("P0/P1 E2E: workflows/runs 定时可见隔离、hub:event actor、receipt.n
   };
 
   try {
-    assert.equal(MCP_TOOL_REGISTRY.length, 19, "禁止新增 MCP 工具");
+    assert.equal(MCP_TOOL_REGISTRY.length, 20, "MCP 工具总数应为 20（含 M1 a2a_report）");
 
     const { token: leaderToken } = rt.store.createAgent({
       id: "leader-1",
@@ -565,7 +565,7 @@ test("P0-4: ExternalNotifier 重试/业务码/全局静音/脱敏 与 Schema v6 
 
     const store = new HubStore(dbPath);
     assert.equal(Number(store.getMeta("schema_version")), CURRENT_SCHEMA_VERSION);
-    assert.equal(CURRENT_SCHEMA_VERSION, 7);
+    assert.equal(CURRENT_SCHEMA_VERSION, 8);
     assert.equal(store.getWorkflowRun("wf_old").notify_audit, null);
     store.patchWorkflowRunNotifyAudit("wf_old", { mode: "receipt", matched: false });
     assert.deepEqual(store.getWorkflowRun("wf_old").notify_audit, { mode: "receipt", matched: false });

@@ -39,15 +39,15 @@ The MCP tool list is filtered strictly by authenticated role:
 
 | Role | Tools Visible | Composition |
 | --- | --- | --- |
-| **Resident Leader** (`role=leader`) | **19 tools** | `a2a_register` + 13 leader tools + 3 inbox tools + 2 file tools |
-| **External Controller** (`controller`, OAuth 2.1) | **15 tools** | 13 leader tools + 2 file tools (no `a2a_register` or inbox tools) |
-| **Worker** (`role=worker` & unknown fallback) | **6 tools** | `a2a_register` + 3 worker tools + 2 file tools |
+| **Resident Leader** (`role=leader`) | **20 tools** | `a2a_register` + 13 leader tools + 4 worker/inbox tools + 2 file tools |
+| **External Controller** (`controller`, OAuth 2.1) | **15 tools** | 13 leader tools + 2 file tools (no `a2a_register` or inbox/report tools) |
+| **Worker** (`role=worker` & unknown fallback) | **7 tools** | `a2a_register` + 4 worker tools + 2 file tools |
 
 Every tool declares a strict `outputSchema` and semantic annotations. The server validates every `tools/call` response before sending it and never returns partial or malformed payloads on mismatch.
 
 ---
 
-## MCP Tools Reference (19 Tools)
+## MCP Tools Reference (20 Tools)
 
 | Tool | Allowed Roles | Purpose |
 | --- | --- | --- |
@@ -68,6 +68,7 @@ Every tool declares a strict `outputSchema` and semantic annotations. The server
 | `a2a_poll_inbox` | Resident Leader / Worker | Poll the agent's inbox with optional long-poll wait and `auto_claim` |
 | `a2a_claim_task` | Resident Leader / Worker | Claim and lock a task, returning the prompt, follow-up questions, and thread history |
 | `a2a_submit_receipt` | Resident Leader / Worker | Submit completion (including `deliverables`), a question (`input-required`), an approval request (`auth-required`), failure, or a lease heartbeat |
+| `a2a_report` | Resident Leader / Worker | Report an in-progress activity (`progress` or `finding`, ≤ 2000 chars) with optional evidence and `dedupe_key` while the task is `working`; never mutates task state, lease, or watermarks |
 | `a2a_upload_file` | Authenticated roles | Inline-upload files **up to 512 KB (524,288 bytes)** and return `hub://files/<id>`; larger files use `POST /api/v1/files` |
 | `a2a_read_file` | Authenticated roles | Read an attachment already authorized to the current actor (UTF-8 text or base64 binary) |
 

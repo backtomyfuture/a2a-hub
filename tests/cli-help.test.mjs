@@ -24,6 +24,7 @@ const ADVANCED = [
   "workers",
   "task",
   "workflow",
+  "report",
   "schedule",
   "file",
   "present",
@@ -36,7 +37,7 @@ test("ah --help 默认只突出 5 个日常命令，并提示 --all", () => {
   const shortVariants = [runHelp(["--help"]), runHelp(["-h"]), runHelp(["help"]), runHelp([])];
   for (const out of shortVariants) {
     assert.match(out, /a2a-hub v2\.0\.0/);
-    assert.match(out, /查看全部 16 个命令（含任务、协作流、定时与文件命令），请运行 `ah --help --all`/);
+    assert.match(out, /查看全部 17 个命令（含任务、协作流、定时与文件命令），请运行 `ah --help --all`/);
     for (const cmd of DAILY) {
       assert.equal(hasCommandUsage(out, cmd), true, `默认帮助应列出日常命令 ah ${cmd}`);
     }
@@ -47,7 +48,7 @@ test("ah --help 默认只突出 5 个日常命令，并提示 --all", () => {
   }
 });
 
-test("ah --help --all / -h --all / help --all 列出分组后的全部 16 个命令", () => {
+test("ah --help --all / -h --all / help --all 列出分组后的全部 17 个命令", () => {
   const fullVariants = [runHelp(["--help", "--all"]), runHelp(["-h", "--all"]), runHelp(["help", "--all"])];
   for (const out of fullVariants) {
     for (const title of HELP_GROUPS) {
@@ -57,7 +58,7 @@ test("ah --help --all / -h --all / help --all 列出分组后的全部 16 个命
       assert.equal(hasCommandUsage(out, cmd), true, `完整帮助应列出 ah ${cmd}`);
     }
     assert.match(out, /--max-concurrent/, "详细帮助应包含 --max-concurrent 极客参数说明");
-    assert.equal(ALL_COMMANDS.length, 16);
+    assert.equal(ALL_COMMANDS.length, 17);
   }
 });
 

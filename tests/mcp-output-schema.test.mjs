@@ -142,11 +142,12 @@ test("MCP outputSchema：tools/list 全量覆盖且真实调用通过出门校�
 
     const listed = await mcpLeader.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
     const tools = listed.result?.tools || [];
-    assert.equal(tools.length, 19);
+    assert.equal(tools.length, 20);
     const names = tools.map((t) => t.name);
     assert.ok(names.includes("a2a_inspect"));
     assert.ok(names.includes("a2a_list_threads"));
     assert.ok(names.includes("a2a_list_schedules"));
+    assert.ok(names.includes("a2a_report"));
     assert.ok(names.includes("a2a_upload_file"));
     assert.equal(names.includes("a2a_prepare_upload"), false);
     assert.equal(names.includes("a2a_hub_status"), false);

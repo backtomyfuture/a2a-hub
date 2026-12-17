@@ -692,6 +692,50 @@ const WORKER_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "a2a_report",
+    description: "上报运行中任务进展或关键发现(不改状态/不续租)",
+    annotations: {
+      title: "上报任务运行中动态",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        task_id: { type: "string", description: "任务ID" },
+        claim_token: { type: "string", description: "认领token" },
+        kind: { type: "string", enum: ["progress", "finding"], description: "类型(progress|finding)" },
+        text: { type: "string", description: "动态正文(<=2000字符)" },
+        dedupe_key: { type: "string", description: "幂等去重键" },
+        evidence: {
+          type: "array",
+          description: "证据列表(hub://files/<id>、https链接或结构化对象)",
+          items: {
+            oneOf: [
+              { type: "string" },
+              {
+                type: "object",
+                properties: {
+                  type: { type: "string" },
+                  uri: { type: "string" },
+                  url: { type: "string" },
+                  file_id: { type: "string" },
+                  label: { type: "string" },
+                  name: { type: "string" },
+                  path: { type: "string" },
+                },
+              },
+            ],
+          },
+        },
+      },
+      required: ["task_id", "text"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 // access:
@@ -726,7 +770,7 @@ export function getMcpToolsForRole(role = "worker") {
       .map((entry) => entry.tool);
   }
   if (raw === "leader") {
-    // 常驻总管需要同时接收机主直派与 summarize_by 汇总单，开放全部 19 个工具。
+    // 常驻总管需要同时接收机主直派与 summarize_by 汇总单，开放全部 20 个工具。
     return MCP_TOOL_REGISTRY.map((entry) => entry.tool);
   }
   // 默认及未知/非法角色一律按最小权限 "worker" 兜底，严禁提权。

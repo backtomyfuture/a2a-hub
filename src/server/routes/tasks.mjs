@@ -281,6 +281,46 @@ export async function handleTaskRoutes(ctx) {
     return sendJson(res, 201, { ok: true, ...result });
   }
 
+  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/activities$/.exec(pathname);
+  if (m) {
+    const taskId = m[1];
+    if (method === "GET") {
+      if (actor.kind === "anonymous") return sendError(res, 401, "未认证", "unauthorized");
+      const scope = url.searchParams.get("scope") || "chain";
+      const afterId = url.searchParams.get("after_id") ?? url.searchParams.get("afterId") ?? 0;
+      const limit = url.searchParams.get("limit") ?? 100;
+      const result = taskService.listTaskActivities(taskId, {
+        scope,
+        afterId,
+        limit,
+        actor,
+      });
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+    if (method === "POST") {
+      if (actor.kind === "anonymous") return sendError(res, 401, "未认证", "unauthorized");
+      const existing = store.getTask(taskId);
+      if (!existing) return sendError(res, 404, "任务不存在", "not_found");
+      if (!actorCanOperateTaskAsWorker(actor, existing, store)) {
+        return sendError(res, 403, "无权以执行方上报任务动态", "forbidden");
+      }
+      const body = await readJsonBody(req);
+      const actorId = actor.kind === "device" || actor.kind === "owner" ? existing.to_agent_id : actor.id;
+      const claimToken = body.claim_token ?? body.claimToken ?? null;
+      const result = taskService.reportActivity(taskId, {
+        actorId,
+        claimToken,
+        kind: body.kind || "progress",
+        body: body.body !== undefined ? body.body : body.text,
+        evidence: body.evidence || [],
+        dedupeKey: body.dedupe_key ?? body.dedupeKey ?? "",
+        actor,
+        requireClaimToken: true,
+      });
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+  }
+
   m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/(claim|heartbeat|complete|fail|ask|auth|reply|steer|cancel)$/.exec(pathname);
   if (method === "POST" && m) {
     const [, taskId, action] = m;

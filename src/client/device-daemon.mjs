@@ -5,7 +5,9 @@
 // 3. 本地 workers.json 变动自动同步到 Hub，且高危/预检任务执行前校验机主审批放行状态。
 
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -559,10 +561,145 @@ export class DeviceDaemon {
     this._pendingConfigForceSync = false;
     this._pendingConfigProbeReason = "";
     this._pendingConfigWorkerKeys = new Set();
+    // 单实例本机 Loopback 上报代理：仅向冷执行 CLI 子进程下发降权短效 token，绝不暴露 claim_token。
+    this._reportServer = null;
+    this._reportUrl = "";
+    this._reportServerPromise = null;
+    this._reportTokens = new Map(); // reportToken -> { taskId, agentId, claimToken, expiresAt }
   }
 
   getActiveTaskIds() {
     return [...this._activeTasks.keys()];
+  }
+
+  async _ensureReportServer() {
+    if (this._reportUrl && this._reportServer?.listening) return this._reportUrl;
+    if (this._reportServerPromise) return await this._reportServerPromise;
+    const loopbackHost = "127.0.0.1";
+    this._reportServerPromise = new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        void this._handleReportHttp(req, res);
+      });
+      server.once("error", (err) => {
+        this.logger.warn?.(`[device-daemon] 启动本机工作动态代理失败（已降级跳过）: ${err?.message || err}`);
+        try { server.close(); } catch {}
+        this._reportServer = null;
+        this._reportUrl = "";
+        this._reportServerPromise = null;
+        resolve("");
+      });
+      server.listen(0, loopbackHost, () => {
+        server.unref?.();
+        const addr = server.address();
+        const port = addr && typeof addr === "object" ? addr.port : 0;
+        this._reportServer = server;
+        this._reportUrl = port ? `http://${loopbackHost}:${port}/report` : "";
+        this._reportServerPromise = null;
+        resolve(this._reportUrl);
+      });
+    });
+    return await this._reportServerPromise;
+  }
+
+  async _closeReportServer() {
+    this._reportTokens.clear();
+    const server = this._reportServer;
+    this._reportServer = null;
+    this._reportUrl = "";
+    this._reportServerPromise = null;
+    if (!server) return;
+    await new Promise((resolve) => {
+      try {
+        server.close(() => resolve());
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  _issueReportToken({ taskId, agentId, claimToken, ttlMs = 300_000 } = {}) {
+    const token = `ah_rpt_${crypto.randomBytes(24).toString("base64url")}`;
+    this._reportTokens.set(token, {
+      taskId: String(taskId || ""),
+      agentId: String(agentId || ""),
+      claimToken: claimToken ? String(claimToken) : undefined,
+      expiresAt: Date.now() + Math.max(30_000, Number(ttlMs) || 300_000),
+    });
+    return token;
+  }
+
+  _revokeReportToken(token) {
+    if (token) this._reportTokens.delete(token);
+  }
+
+  async _handleReportHttp(req, res) {
+    const writeJson = (status, body) => {
+      if (res.writableEnded) return;
+      const buf = Buffer.from(JSON.stringify(body), "utf8");
+      res.writeHead(status, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": String(buf.length),
+        "Cache-Control": "no-store",
+      });
+      res.end(buf);
+    };
+    try {
+      const rawPath = String(req.url || "/").split("?")[0];
+      if (rawPath !== "/report") {
+        return writeJson(404, { ok: false, error: "not_found", message: "仅支持 POST /report" });
+      }
+      if (req.method !== "POST") {
+        return writeJson(405, { ok: false, error: "method_not_allowed", message: "仅支持 POST /report" });
+      }
+      const authHeader = String(req.headers.authorization || "");
+      const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      const reportToken = bearer || String(req.headers["x-report-token"] || "").trim();
+      const entry = reportToken ? this._reportTokens.get(reportToken) : null;
+      if (!entry || Date.now() > entry.expiresAt) {
+        if (entry) this._reportTokens.delete(reportToken);
+        return writeJson(401, { ok: false, error: "unauthorized", message: "无效或已过期的上报凭据" });
+      }
+      const MAX_BYTES = 64 * 1024;
+      const chunks = [];
+      let total = 0;
+      let tooLarge = false;
+      for await (const chunk of req) {
+        total += chunk.length;
+        if (total > MAX_BYTES) {
+          tooLarge = true;
+          break;
+        }
+        chunks.push(chunk);
+      }
+      if (tooLarge) {
+        return writeJson(413, { ok: false, error: "payload_too_large", message: "上报请求体过大（上限 64 KiB）" });
+      }
+      let payload = {};
+      try {
+        const text = Buffer.concat(chunks).toString("utf8").trim();
+        payload = text ? JSON.parse(text) : {};
+      } catch {
+        return writeJson(400, { ok: false, error: "invalid_json", message: "请求体不是合法 JSON" });
+      }
+      if (typeof this.client?.reportActivity !== "function") {
+        return writeJson(503, { ok: false, error: "unavailable", message: "当前客户端不支持工作动态上报" });
+      }
+      const result = await this.client.reportActivity(entry.taskId, {
+        kind: payload.kind,
+        body: payload.body,
+        evidence: payload.evidence,
+        dedupe_key: payload.dedupe_key,
+        claimToken: entry.claimToken,
+      });
+      return writeJson(200, { ok: true, ...result });
+    } catch (err) {
+      const status = Number(err?.status) || 502;
+      return writeJson(status, {
+        ok: false,
+        error: err?.code || "report_failed",
+        message: err?.message || "工作动态上报失败",
+      });
+    }
   }
 
   async _pruneArtifacts({ nowMs = Date.now() } = {}) {
@@ -1035,6 +1172,8 @@ export class DeviceDaemon {
             worker: w,
             signal: this._pollAbort.signal,
             env: this.env,
+            homeDir: this.homeDir,
+            fsImpl: this.fsImpl,
           });
           normalized = normalizeProbeResult(raw);
         } catch {
@@ -1716,6 +1855,7 @@ export class DeviceDaemon {
     });
     let runDir = "";
     let releaseWorkspaceLock = null;
+    let reportToken = "";
     const rememberReceipt = () => {
       if (runDir) markHubReceipt({ configDir: this.configDir, taskId: task.id, runDir });
     };
@@ -1772,12 +1912,32 @@ export class DeviceDaemon {
         const skipReason = bypassWarmForWorktree ? "worktree_isolation" : "receipt_schema";
         this.logger.debug?.(`[device-daemon] 跳过热池走冷执行 (${worker.key}): ${skipReason}`);
       }
+      // 仅对冷执行 CLI 子进程注入本机降权上报环境变量；WarmWorkerPool 跨任务复用，绝不注入 AH_REPORT_TOKEN。
+      let coldTaskEnv = taskEnv;
+      if (typeof this.client?.reportActivity === "function") {
+        const reportUrl = await this._ensureReportServer();
+        if (reportUrl) {
+          if (!reportToken) {
+            reportToken = this._issueReportToken({
+              taskId: task.id,
+              agentId: task.to_agent_id,
+              claimToken,
+              ttlMs: Math.max((timeoutSec + 120) * 1000, 300_000),
+            });
+          }
+          coldTaskEnv = {
+            ...taskEnv,
+            AH_REPORT_URL: reportUrl,
+            AH_REPORT_TOKEN: reportToken,
+          };
+        }
+      }
       return await this.runner(
         execCmd,
         useArgPrompt ? null : stdinBody,
         timeoutSec,
         execCwd,
-        taskEnv,
+        coldTaskEnv,
         {
           signal: runSignal,
           onSpawn: (child) => {
@@ -2574,6 +2734,7 @@ export class DeviceDaemon {
         try { await releaseWorktreeOnce(); } catch {}
       }
       try { releaseWorkspaceLock?.(); } catch {}
+      if (reportToken) this._revokeReportToken(reportToken);
       hb.stop();
     }
   }
@@ -3052,6 +3213,7 @@ export class DeviceDaemon {
     const pending = [...this._activeTasks.values()];
     if (pending.length === 0) {
       await this.warmPool?.stopAll?.();
+      await this._closeReportServer();
       return;
     }
 
@@ -3060,6 +3222,7 @@ export class DeviceDaemon {
       this._taskAbort.abort();
       await Promise.race([allDone, sleepAbortable(500, null, { unref: true })]);
       await this.warmPool?.stopAll?.();
+      await this._closeReportServer();
       return;
     }
 
@@ -3075,5 +3238,6 @@ export class DeviceDaemon {
       await Promise.race([allDone, sleepAbortable(500, null, { unref: true })]);
     }
     await this.warmPool?.stopAll?.();
+    await this._closeReportServer();
   }
 }

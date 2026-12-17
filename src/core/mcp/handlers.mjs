@@ -1436,6 +1436,33 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     throw makeToolError(`不支持的 status 动作: ${status}`, "invalid_status", 400);
   }
 
+  if (toolName === "a2a_report") {
+    const taskId = String(args.task_id || "").trim();
+    if (!taskId) throw makeToolError("缺少 task_id", "missing_task_id", 400);
+    const existing = store.getTask(taskId);
+    if (!existing) throw makeToolError("任务不存在", "not_found", 404);
+    if (!actorCanOperateTaskAsWorker(ctx.rawActor, existing, store)) {
+      throw makeToolError("无权以执行方上报该任务动态", "forbidden", 403);
+    }
+    const res = taskService.reportActivity(taskId, {
+      actorId: ctx.agentId,
+      claimToken: args.claim_token ?? null,
+      kind: args.kind || "progress",
+      text: args.text ?? "",
+      evidence: Array.isArray(args.evidence) ? args.evidence : [],
+      dedupeKey: args.dedupe_key ?? "",
+      actor: ctx.rawActor,
+      requireClaimToken: false,
+    });
+    return {
+      ok: true,
+      activity_id: res.activity.id,
+      activity: res.activity,
+      deduplicated: res.deduplicated,
+      pending_instructions: res.pending_instructions,
+    };
+  }
+
   if (toolName === "a2a_list_schedules") {
     assertSchedulesReady(ctx);
     // 严格只读：不调用 touchActorSeen / touchAgentSeen，也不推进任何水位

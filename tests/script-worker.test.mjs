@@ -764,7 +764,7 @@ test("Public views slimming, MCP/HTTP/CLI inputs plumbing & script_input_text_ig
     };
 
     // MCP 工具总数保持 19 不变
-    assert.equal(MCP_TOOL_REGISTRY.length, 19);
+    assert.equal(MCP_TOOL_REGISTRY.length, 20);
 
     const devRes = await req("POST", "/api/v1/devices", { id: "mac-studio", name: "Mac Studio" });
     assert.equal(devRes.status, 201);

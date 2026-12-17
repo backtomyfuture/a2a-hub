@@ -415,11 +415,11 @@ test("4. MCP 协议、角色 ACL、Templates/Skills 契约审计与零依赖守�
   const workerTools = getMcpToolsForRole("worker");
   const unknownTools = getMcpToolsForRole("unknown-role");
 
-  assert.equal(leaderTools.length, 19);
+  assert.equal(leaderTools.length, 20);
   assert.equal(controllerTools.length, 15);
-  assert.equal(workerTools.length, 6);
-  assert.equal(unknownTools.length, 6, "未知角色应按 worker 最小权限兜底");
-  assert.equal(MCP_TOOL_REGISTRY.length, 19);
+  assert.equal(workerTools.length, 7);
+  assert.equal(unknownTools.length, 7, "未知角色应按 worker 最小权限兜底");
+  assert.equal(MCP_TOOL_REGISTRY.length, 20);
 
   for (const entry of MCP_TOOL_REGISTRY) {
     const tool = entry.tool;

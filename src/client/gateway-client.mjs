@@ -358,6 +358,27 @@ export class GatewayClient {
     });
   }
 
+  reportActivity(taskId, payload = {}) {
+    const { claimToken, claim_token, signal = null, timeoutMs = 5000, ...rest } = payload || {};
+    // 单次短超时 POST，不走多秒瞬态重试，确保工作动态上报绝不拖慢或阻塞主任务执行。
+    return this.post(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/activities`,
+      withClaimToken(rest, claimToken, claim_token),
+      { timeoutMs, signal }
+    );
+  }
+
+  listTaskActivities(taskId, { scope = "", afterId = 0, after_id = 0, limit = 0, signal = null } = {}) {
+    const qs = new URLSearchParams();
+    if (scope) qs.set("scope", String(scope));
+    const aid = Number(afterId || after_id || 0);
+    if (Number.isFinite(aid) && aid > 0) qs.set("after_id", String(Math.trunc(aid)));
+    const lim = Number(limit || 0);
+    if (Number.isFinite(lim) && lim > 0) qs.set("limit", String(Math.trunc(lim)));
+    const q = qs.toString();
+    return this.get(`/api/v1/tasks/${encodeURIComponent(taskId)}/activities${q ? `?${q}` : ""}`, { signal });
+  }
+
   complete(taskId, payload = {}) {
     const { claimToken, claim_token, signal = null, ...rest } = payload || {};
     return this.requestWithTransientRetry("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/complete`, {

@@ -42,6 +42,8 @@ const protocolRawMessageKeys = new Set();
 const openRelayTaskIds = new Set();
 const openReconcileSumKeys = new Set();
 const openCoordContinueRoots = new Set();
+const threadActivitiesCache = new Map(); // rootTaskId -> { items, loading, loadedAt, error }
+const expandedActivityProgressRoots = new Set();
 const PLAIN_MSG_KINDS = new Set(["status", "error"]);
 const SAFE_DELIVERABLE_URL_RE = /^(https?:\/\/[^\s<>"'`]+|hub:\/\/files\/[a-f0-9]{16,64}(?:\?[^#\s<>"'`]*)?)$/i;
 
@@ -671,6 +673,24 @@ export function renderThreadsView(container, refreshFn) {
     setState({});
   });
 
+  container.querySelectorAll("[data-toggle-activity-progress]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rootId = btn.getAttribute("data-toggle-activity-progress") || "";
+      if (!rootId) return;
+      if (expandedActivityProgressRoots.has(rootId)) expandedActivityProgressRoots.delete(rootId);
+      else expandedActivityProgressRoots.add(rootId);
+      setState({});
+    });
+  });
+
+  container.querySelector("[data-refresh-activities]")?.addEventListener("click", () => {
+    if (detail) void ensureDetailActivities(detail, { force: true });
+  });
+
+  if (detail && detail.context_id === activeContextId) {
+    void ensureDetailActivities(detail, { force: false });
+  }
+
   bindThreadActions(container, refreshFn);
 
   if (store.pendingScrollTaskId && detail && detail.context_id === activeContextId) {
@@ -1206,6 +1226,8 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
     ${renderWorkflowBanner(wf, detail.tasks, agentMap, detail.workflow_runs || [], controllerMap)}
 
     ${renderParallelReconcileCards(detail, agentMap, enabledAgents, controllerMap)}
+
+    ${renderActivitiesSection(detail, agentMap)}
 
     ${
       hidden > 0
@@ -1883,4 +1905,174 @@ function bindThreadActions(container, refreshFn) {
 
   bindMarkdownCopy(container);
   bindAttachmentPreview(container);
+}
+
+function collectDetailRootTaskIds(detail) {
+  const tasks = Array.isArray(detail?.tasks) ? detail.tasks : [];
+  const ordered = [];
+  const seen = new Set();
+  for (let i = tasks.length - 1; i >= 0; i -= 1) {
+    const t = tasks[i];
+    const rootId = String(t?.root_task_id || t?.id || "").trim();
+    if (!rootId || seen.has(rootId)) continue;
+    seen.add(rootId);
+    ordered.push(rootId);
+    if (ordered.length >= 5) break;
+  }
+  return ordered;
+}
+
+async function ensureDetailActivities(detail, { force = false } = {}) {
+  const rootIds = collectDetailRootTaskIds(detail);
+  if (rootIds.length === 0) return;
+  const now = Date.now();
+  const hasWorking = (detail?.tasks || []).some((t) => t.state === "working" || t.state === "submitted");
+  const ttlMs = hasWorking ? 3000 : 15_000;
+  let changed = false;
+
+  await Promise.all(
+    rootIds.map(async (rootId) => {
+      const prev = threadActivitiesCache.get(rootId);
+      if (prev?.loading) return;
+      if (!force && prev && now - (prev.loadedAt || 0) < ttlMs) return;
+      threadActivitiesCache.set(rootId, {
+        items: prev?.items || [],
+        loading: true,
+        loadedAt: prev?.loadedAt || 0,
+        error: "",
+      });
+      try {
+        const res = await api.getTaskActivities(rootId, { scope: "chain", limit: 100 });
+        threadActivitiesCache.set(rootId, {
+          items: Array.isArray(res?.activities) ? res.activities : [],
+          loading: false,
+          loadedAt: Date.now(),
+          error: "",
+        });
+        changed = true;
+      } catch (err) {
+        threadActivitiesCache.set(rootId, {
+          items: prev?.items || [],
+          loading: false,
+          loadedAt: Date.now(),
+          error: err?.message || "加载失败",
+        });
+        changed = true;
+      }
+    })
+  );
+
+  if (changed && store.selectedThreadId === detail.context_id) {
+    setState({});
+  }
+}
+
+function isSafeHttpUrl(raw) {
+  const s = String(raw || "").trim();
+  return /^https?:\/\/[^\s]+$/i.test(s);
+}
+
+function renderActivityEvidence(evidence) {
+  if (!Array.isArray(evidence) || evidence.length === 0) return "";
+  const chips = evidence
+    .map((ev) => {
+      if (!ev || typeof ev !== "object") return "";
+      const type = String(ev.type || "").trim();
+      const label = String(ev.label || ev.file_id || ev.url || ev.ref || "").trim();
+      if (!label) return "";
+      if (type === "file" && ev.file_id) {
+        const href = `/api/v1/files/${encodeURIComponent(String(ev.file_id))}`;
+        return `<a class="activity-evidence-chip" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">文件 · ${escapeHtml(label)}</a>`;
+      }
+      if (type === "url" && isSafeHttpUrl(ev.url)) {
+        return `<a class="activity-evidence-chip" href="${escapeHtml(String(ev.url))}" target="_blank" rel="noopener noreferrer">链接 · ${escapeHtml(label)}</a>`;
+      }
+      const prefix = type === "commit" ? "提交" : type === "symbol" ? "符号" : type === "path" ? "路径" : "证据";
+      return `<span class="activity-evidence-chip mono">${escapeHtml(prefix)} · ${escapeHtml(label)}</span>`;
+    })
+    .filter(Boolean);
+  if (chips.length === 0) return "";
+  return `<div class="activity-evidence-row">${chips.join("")}</div>`;
+}
+
+function renderActivityItem(item, agentMap) {
+  const kind = String(item?.kind || "progress");
+  const isFinding = kind === "finding";
+  const isSystem = kind === "system" || item?.source_type === "system";
+  const kindLabel = isFinding ? "关键发现" : isSystem ? "系统事件" : "常规进度";
+  const kindTone = isFinding ? "pill-warning" : isSystem ? "pill-primary" : "";
+  const cls = isFinding ? "is-finding" : isSystem ? "is-system" : "is-progress";
+  const actor = item?.actor_agent_id ? agentDisplayName(item.actor_agent_id, agentMap) : (isSystem ? "Hub 系统" : "未知成员");
+  const timeText = item?.created_at ? formatRelativeTime(item.created_at) : "";
+  const exactTime = item?.created_at ? formatDateTime(item.created_at) : "";
+  return `
+    <div class="activity-item ${cls}">
+      <div class="activity-item-head">
+        <span class="pill ${kindTone}">${escapeHtml(kindLabel)}</span>
+        <strong class="activity-actor">${escapeHtml(actor)}</strong>
+        <span class="mono muted">${escapeHtml(item?.task_id || "")}</span>
+        <span class="muted activity-time" title="${escapeHtml(exactTime)}">${escapeHtml(timeText)}</span>
+      </div>
+      <div class="activity-item-body">${escapeHtml(item?.body || "")}</div>
+      ${renderActivityEvidence(item?.evidence)}
+    </div>
+  `;
+}
+
+function renderActivitiesSection(detail, agentMap) {
+  const rootIds = collectDetailRootTaskIds(detail);
+  if (rootIds.length === 0) return "";
+
+  const groups = rootIds
+    .map((rootId) => {
+      const entry = threadActivitiesCache.get(rootId) || { items: [], loading: false, error: "" };
+      return { rootId, ...entry };
+    })
+    .filter((g) => g.items.length > 0 || g.error);
+
+  if (groups.length === 0) return "";
+
+  const totalCount = groups.reduce((acc, g) => acc + g.items.length, 0);
+  const bodyHtml = groups
+    .map((g) => {
+      const highlighted = g.items.filter((it) => it.kind === "finding" || it.kind === "system" || it.source_type === "system");
+      const progressItems = g.items.filter((it) => it.kind === "progress" && it.source_type !== "system");
+      const expanded = expandedActivityProgressRoots.has(g.rootId);
+      const rootHeader = groups.length > 1
+        ? `<div class="activity-group-head muted">任务链 <span class="mono">${escapeHtml(g.rootId)}</span>（${g.items.length} 条）</div>`
+        : "";
+      const errorHtml = g.error
+        ? `<div class="muted" style="font-size:12px">动态加载失败：${escapeHtml(g.error)}</div>`
+        : "";
+      const toggleBtn = progressItems.length > 0
+        ? `<button type="button" class="btn btn-ghost btn-sm activity-toggle-btn" data-toggle-activity-progress="${escapeHtml(g.rootId)}">
+            ${expanded ? `收起 ${progressItems.length} 条常规进度` : `展开 ${progressItems.length} 条常规进度`}
+          </button>`
+        : "";
+      return `
+        <div class="activity-group">
+          ${rootHeader}
+          ${errorHtml}
+          ${highlighted.map((it) => renderActivityItem(it, agentMap)).join("")}
+          ${toggleBtn}
+          ${expanded ? `<div class="activity-progress-list">${progressItems.map((it) => renderActivityItem(it, agentMap)).join("")}</div>` : ""}
+        </div>
+      `;
+    })
+    .join("");
+
+  return `
+    <section class="activity-section" aria-label="工作动态">
+      <div class="activity-section-head">
+        <div class="row" style="gap:6px">
+          <strong style="font-size:13px">工作动态</strong>
+          <span class="tag-subtle">${totalCount} 条</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-refresh-activities="1">刷新动态</button>
+      </div>
+      <div class="activity-list">
+        ${bodyHtml}
+      </div>
+    </section>
+  `;
 }

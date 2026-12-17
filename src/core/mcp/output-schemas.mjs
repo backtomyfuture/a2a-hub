@@ -1,4 +1,4 @@
-// 与 executeMcpTool 实际返回对齐的 MCP outputSchema（19 个工具）。
+// 与 executeMcpTool 实际返回对齐的 MCP outputSchema（20 个工具）。
 // 只描述契约，不改变字段名或业务语义；保留顶层必填字段与核心类型约束，精简嵌套树体积以降低 tools/list Token 开销。
 
 const objectOpen = (properties = {}, required = []) => ({
@@ -273,6 +273,24 @@ export const MCP_OUTPUT_SCHEMAS = {
     ok: { type: "boolean" },
     task: taskObject,
   }, ["ok", "task"]),
+
+  a2a_report: objectOpen({
+    ok: { type: "boolean" },
+    activity_id: { type: "number" },
+    activity: objectOpen({
+      id: { type: "number" },
+      task_id: { type: "string" },
+      root_task_id: { type: "string" },
+      context_id: { type: "string" },
+      actor_id: { type: "string" },
+      kind: { type: "string" },
+      source_type: { type: "string" },
+      body: { type: "string" },
+      created_at: { type: "string" },
+    }, ["id", "task_id", "root_task_id", "kind", "source_type", "body", "created_at"]),
+    deduplicated: { type: "boolean" },
+    pending_instructions: { type: "array" },
+  }, ["ok", "activity_id", "activity", "deduplicated", "pending_instructions"]),
 
   a2a_upload_file: objectOpen({
     ok: { type: "boolean" },

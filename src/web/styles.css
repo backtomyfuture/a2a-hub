@@ -2520,3 +2520,97 @@ button.home-onboarding-action:hover {
   gap: 6px;
   margin-top: 4px;
 }
+
+/* M1 工作动态时间线 */
+.activity-section {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+.activity-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.activity-list,
+.activity-group,
+.activity-progress-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.activity-group-head {
+  font-size: 12px;
+  margin-top: 4px;
+}
+.activity-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.activity-item.is-finding {
+  border-left: 3px solid var(--warning);
+  background: color-mix(in srgb, var(--warning-soft) 30%, var(--surface));
+}
+.activity-item.is-system {
+  border-left: 3px solid var(--primary);
+  background: color-mix(in srgb, var(--primary-soft) 25%, var(--surface));
+}
+.activity-item.is-progress {
+  opacity: 0.88;
+}
+.activity-item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.activity-actor {
+  font-size: 12px;
+  font-weight: 600;
+}
+.activity-time {
+  margin-left: auto;
+  font-size: 11px;
+}
+.activity-item-body {
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.activity-evidence-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.activity-evidence-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--primary);
+  font-size: 11px;
+  text-decoration: none;
+}
+a.activity-evidence-chip:hover {
+  border-color: var(--primary);
+  text-decoration: underline;
+}
+.activity-toggle-btn {
+  align-self: flex-start;
+  font-size: 12px;
+  color: var(--muted);
+}

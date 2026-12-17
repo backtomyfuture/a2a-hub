@@ -6,7 +6,11 @@
 
 ## [Unreleased]
 
+- **任务执行期工作动态底座（#185 M1）**：新增独立 `task_activities` 表（SQLite Schema v8，随终态任务/线程删除级联清理）与 `POST/GET /api/v1/tasks/:id/activities` 接口，支持执行中任务（`state = 'working'`）上报轻量进度（`progress`）与关键发现（`finding`），严格校验 `to_agent_id` + `claim_token`、2000 字正文上限、附件证据权限边界与 `dedupe_key` 幂等（同键异体返回 `409`），全程零编排状态机改动（不改任务状态、不刷新租约、不推进 Leader `updates` 水位或 `changed_seq`）。同步新增原生 MCP 工具 `a2a_report`（工具注册表扩充至 20 个，含 `outputSchema` 与快照测试）、`DeviceDaemon` 单实例本机 `127.0.0.1:0` 降权上报代理（仅向冷执行 CLI 注入短效 `AH_REPORT_URL`/`AH_REPORT_TOKEN`，绝不暴露 `claim_token` 且不注入 `WarmWorkerPool`，任务结束立即吊销）、`ah report [--finding] [--dedupe <key>] <text>` 客户端命令（发包前密钥脱敏、短超时失败不阻断主任务），以及 Web 控制台线程详情页「工作动态」时间线（按任务链聚合、XSS 安全纯文本渲染、常规进度默认折叠、关键发现与系统事件高亮）。
+
 - **本机扫描识别企业版 CodeBuddy（命令名 `cli`）**：按公开版 `codebuddy` 的非交互参数登记（`-p --output-format json -y`，`-r` 续接，`platform` 仍为 `codebuddy` 以复用图标与 JSON 回执），并透传 `--effort`（`minimal` / `low` / `medium` / `high` / `xhigh` / `max`，留空不传）。命令名过于泛化，只有安装路径含 `@genie/agent-cli`，或文件头含 `CODEBUDDY` / `@genie/agent-cli`（含 Windows 反斜杠路径）才进入扫描；默认模型读 `~/.cli/settings.json`，不传 `--model` 时跟随该配置。
+
+- **企业版 CodeBuddy 按账号探测模型，思考档位跟模型走**：`cli --help` 里的 `Currently supported` 是当前账号的模型 ID（`auto` 不进下拉框，跟随终端默认）。每个模型的思考档位取自 `~/.cli/local_storage` 产品快照的 `reasoning.supportedEfforts`；空档表示该模型不能选思考等级，未声明档位时不提供 `max`。探测失败保留上一张成功的能力卡。
 
 - **任务级指定工作区（#133）**：本地 `workers.json` 支持可选 `workspace_root`（默认自动解析三平台系统「文稿」目录：macOS `~/Documents`、Windows 注册表 `Personal` / PowerShell `MyDocuments` 兼容 OneDrive 重定向、Linux `user-dirs.dirs` / `xdg-user-dir DOCUMENTS` 并回退 `~/Documents`，结果缓存且可设 `""` 关闭）；`DeviceDaemon` 同步上报根目录下非隐藏一级子目录名列表 `workspaces`；任务新增一级字段 `workspace`（入库 `tasks.workspace`、Schema v5），Hub 创建/扇出/协作流/定时任务阶段严格校验白名单并返回 `HTTP 400 invalid_workspace`；执行端对 `workspace` 做字符与 `realpath` 防符号链接逃逸校验后同时用作 runner `cwd` 与命令模板 `{cwd}`，T3 Worker 首次进入未登记目录时自动 `t3 thread list` 探测并 `t3 project add`；`SessionStore` 记录 `workspace` 并在同 `context_id` 切换工作区时隔离旧会话，回执 `data` 回显 `workspace`；同步覆盖 `ah task create --workspace`、HTTP API、MCP `a2a_dispatch_task` / `a2a_start_workflow` / `a2a_create_schedule` 与 Web 控制台派单下拉框（无可用工作区时隐藏），`EXEC_CONTROL_KEYS` 仍严格拦截 `cwd`/`workdir`。
 

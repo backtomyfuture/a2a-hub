@@ -1,7 +1,7 @@
 // SQLite 建表 DDL、索引与版本迁移。
-// 表结构（14 张）在此维护；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
+// 表结构（15 张）在此维护；迁移逻辑从 HubStore 构造过程抽到此处，语义原样保留。
 
-export const CURRENT_SCHEMA_VERSION = 7;
+export const CURRENT_SCHEMA_VERSION = 8;
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -147,6 +147,22 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at        INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS task_activities (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  root_task_id        TEXT NOT NULL,
+  context_id          TEXT NOT NULL,
+  actor_id            TEXT NOT NULL,
+  claim_token         TEXT NOT NULL DEFAULT '',
+  kind                TEXT NOT NULL CHECK (kind IN ('progress', 'finding', 'system')),
+  body                TEXT NOT NULL,
+  evidence_json       TEXT NOT NULL DEFAULT '[]',
+  dedupe_key          TEXT NOT NULL DEFAULT '',
+  consumed_by_turn_id TEXT DEFAULT NULL,
+  consumed_at         TEXT DEFAULT NULL,
+  created_at          TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS schedules (
   id                  TEXT NOT NULL,
   agent_id            TEXT NOT NULL,
@@ -272,6 +288,10 @@ CREATE INDEX IF NOT EXISTS idx_workflow_runs_context ON workflow_runs(context_id
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_updated ON workflow_runs(updated_at DESC, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency(created_at);
+CREATE INDEX IF NOT EXISTS idx_activities_root_id ON task_activities(root_task_id, id);
+CREATE INDEX IF NOT EXISTS idx_activities_task_id ON task_activities(task_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_activities_task_dedupe
+  ON task_activities(task_id, dedupe_key) WHERE dedupe_key <> '';
 `;
 
 const SCHEDULE_MIGRATION_COLUMNS = [

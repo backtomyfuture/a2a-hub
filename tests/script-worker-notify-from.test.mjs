@@ -557,8 +557,8 @@ console.log(JSON.stringify({
   };
 
   try {
-    // MCP 工具总数严格保持 19 不变
-    assert.equal(MCP_TOOL_REGISTRY.length, 19);
+    // MCP 工具总数保持 20（含 M1 新增 a2a_report）
+    assert.equal(MCP_TOOL_REGISTRY.length, 20);
 
     const devRes = await apiCall("POST", "/api/v1/devices", { id: "mba", name: "MacBook Air" });
     assert.equal(devRes.status, 201);
