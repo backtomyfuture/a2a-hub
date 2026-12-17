@@ -1,4 +1,4 @@
-import { buildAhCliSetupParts } from "../shared.mjs";
+import { ahCliReportLine, buildAhCliSetupParts } from "../shared.mjs";
 
 export const meta = {
   id: "muse",
@@ -32,6 +32,7 @@ export function buildPrompt({ baseUrl, agent, token, intro, transport }) {
     "【日常】",
     "- ensure.sh 幂等：守护进程活着时它立刻退出；换机、重启、崩溃后由 hook 自动重建并拉起，不用你管。",
     `- 每次心跳或唤醒时本地取单（空就静默结束）：ah inbox --config ${home} --pop --json （记录返回的 claim_token），做完后按结果回执：done <task_id> [--claim-token <tok>] --summary "..." --text "..." / ask <task_id> [--claim-token <tok>] --prompt "<问题>" / fail <task_id> [--claim-token <tok>] --error "<原因>" [--retryable] / auth <task_id> [--claim-token <tok>] --reason "<原因>" [--risk high]（命令前缀均为 ah inbox --config ${home}）。`,
+    ahCliReportLine(),
     ...leaderLines,
     "- 需要机主批准的动作一律走 auth 后停下，绝不代批。",
     `- 附件收发：ah task create / task reply / inbox done 均支持 --attach <文件路径> 自动上传并授权；收到附件可用 ah file download --config ${home} <file_id> --out <路径> 读取。`,

@@ -58,6 +58,7 @@ import {
   parseCliOutput,
   parseT3ThreadShowOutput,
   renderWorkerCommand,
+  sanitizePulseSummary,
 } from "../core/receipt.mjs";
 import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
@@ -251,6 +252,8 @@ const T3_PROJECT_NOT_MATCHED_RE = /No T3 Code project matches/i;
 const T3_PROJECT_ALREADY_EXISTS_RE = /already\s+(?:exists|registered)/i;
 const T3_SAFE_THREAD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
 const T3_SHOW_TIMEOUT_MS = 5000;
+const T3_PULSE_DEFAULT_INTERVAL_MS = 15_000;
+const T3_PULSE_TIMEOUT_MS = Math.min(T3_SHOW_TIMEOUT_MS, 5000);
 
 function extractT3BaseDirFromCommand(command) {
   const parts = splitCommandLine(command || "");
@@ -363,17 +366,184 @@ export async function defaultEnsureT3Project(
   return { ok: true, added: true };
 }
 
-// 只读查询 T3 线程最近消息与待审批计数（用于 waiting/exit 2 时补齐提问内容，失败静默返回 null）。
-async function defaultInspectT3Thread(worker, threadId, { signal = null } = {}) {
+// 只读查询 T3 线程最近消息与待审批计数（用于 waiting/exit 2 补齐或旁路微脉搏采样，失败静默返回 null）。
+export async function defaultInspectT3Thread(worker, threadId, { signal = null, messages = 3 } = {}) {
   const tid = String(threadId || "").trim();
   // 严格校验 threadId：阻止以 "-" 开头伪装 CLI flag 以及 Windows cmd.exe 元字符注入。
   if (!tid || !T3_SAFE_THREAD_ID_RE.test(tid) || signal?.aborted) return null;
-  const res = await runT3Subcommand(worker, ["thread", "show", "--json", "--messages", "3", tid], {
+  const msgLimit = Math.max(1, Math.min(100, Math.trunc(Number(messages) || 3)));
+  const res = await runT3Subcommand(worker, ["thread", "show", "--json", "--messages", String(msgLimit), tid], {
     timeoutMs: T3_SHOW_TIMEOUT_MS,
     signal,
   });
-  if (res.missingBin || res.err) return null;
+  if (res.missingBin || res.aborted || res.err) return null;
   return parseT3ThreadShowOutput(res.stdout);
+}
+
+// T3 纯旁路微脉搏控制器：完全独立于心跳循环，串行非重入采样，失败静默降级保旧快照，绝不阻塞或打断主任务。
+function createT3PulseController({
+  intervalMs,
+  timeoutMs = T3_PULSE_TIMEOUT_MS,
+  deviceId,
+  worker,
+  inspectFn,
+  baseSignal = null,
+}) {
+  let currentThreadId = "";
+  let snapshot = {
+    thread_id: "",
+    source_device_id: deviceId,
+    updated_at: null,
+    stale: false,
+  };
+  let timer = null;
+  let stopped = false;
+  let probeEpoch = 0;
+  let activeProbeAbort = null;
+
+  const clearTimer = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const abortInFlight = () => {
+    if (activeProbeAbort) {
+      try { activeProbeAbort.abort(new Error("t3_pulse_aborted")); } catch {}
+      activeProbeAbort = null;
+    }
+  };
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    probeEpoch += 1;
+    clearTimer();
+    abortInFlight();
+    baseSignal?.removeEventListener("abort", stop);
+  };
+  if (baseSignal) {
+    if (baseSignal.aborted) stop();
+    else baseSignal.addEventListener("abort", stop, { once: true });
+  }
+
+  const schedule = (delayMs) => {
+    clearTimer();
+    if (stopped || !currentThreadId || typeof inspectFn !== "function" || baseSignal?.aborted) return;
+    timer = setTimeout(() => {
+      timer = null;
+      void runProbe();
+    }, Math.max(0, Number(delayMs) || 0));
+    if (typeof timer.unref === "function") timer.unref();
+  };
+
+  const runProbe = async () => {
+    if (stopped || activeProbeAbort || !currentThreadId || typeof inspectFn !== "function" || baseSignal?.aborted) return;
+    const tid = currentThreadId;
+    const epoch = probeEpoch;
+    const localAbort = new AbortController();
+    activeProbeAbort = localAbort;
+    const probeTimeout = setTimeout(() => {
+      try { localAbort.abort(new Error("t3_pulse_timeout")); } catch {}
+    }, timeoutMs);
+    if (typeof probeTimeout.unref === "function") probeTimeout.unref();
+    const probeSignal = baseSignal ? AbortSignal.any([baseSignal, localAbort.signal]) : localAbort.signal;
+
+    let info = null;
+    let failed = false;
+    try {
+      info = await inspectFn(worker, tid, { signal: probeSignal, messages: 1 });
+      if (!info || typeof info !== "object") failed = true;
+    } catch {
+      failed = true;
+    } finally {
+      clearTimeout(probeTimeout);
+      if (activeProbeAbort === localAbort) activeProbeAbort = null;
+    }
+
+    if (stopped || baseSignal?.aborted || epoch !== probeEpoch || tid !== currentThreadId) {
+      return;
+    }
+
+    const now = Date.now();
+    if (!failed && info) {
+      const parsePulseCount = (val) => {
+        if (typeof val === "number") {
+          return Number.isFinite(val) && val >= 0 && val <= Number.MAX_SAFE_INTEGER ? Math.trunc(val) : null;
+        }
+        if (typeof val === "string") {
+          const s = val.trim();
+          if (!s || !/^\d+(?:\.\d+)?$/.test(s)) return null;
+          const n = Number(s);
+          return Number.isFinite(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER ? Math.trunc(n) : null;
+        }
+        return null;
+      };
+      // 无论 snippet 来自默认解析器还是自定义采样器，一律过统一脱敏与 240 字截断护栏
+      const rawSummarySource = info.snippet !== undefined ? info.snippet : (info.lastAssistantText || "");
+      const summary = sanitizePulseSummary(rawSummarySource, 240);
+      snapshot = {
+        thread_id: tid,
+        thread_status: typeof info.status === "string" ? info.status.trim().slice(0, 64) : "",
+        thread_link: typeof info.link === "string" ? info.link.trim().slice(0, 512) : "",
+        item_count: parsePulseCount(info.itemCount),
+        run_count: parsePulseCount(info.runCount),
+        pending_request_count: parsePulseCount(info.pendingRequestCount) ?? 0,
+        summary,
+        updated_at: now,
+        stale: false,
+        source_device_id: deviceId,
+      };
+    } else {
+      snapshot = {
+        ...snapshot,
+        thread_id: tid,
+        source_device_id: deviceId,
+        stale: true,
+        last_probe_error_at: now,
+      };
+    }
+    schedule(intervalMs);
+  };
+
+  const activateThread = (rawId) => {
+    if (stopped) return false;
+    const tid = String(rawId || "").trim();
+    if (!tid || !T3_SAFE_THREAD_ID_RE.test(tid)) return false;
+    if (tid === currentThreadId) return false;
+    probeEpoch += 1;
+    clearTimer();
+    abortInFlight();
+    currentThreadId = tid;
+    snapshot = {
+      thread_id: tid,
+      source_device_id: deviceId,
+      updated_at: null,
+      stale: false,
+    };
+    schedule(0);
+    return true;
+  };
+
+  const resetThread = () => {
+    if (stopped) return;
+    probeEpoch += 1;
+    clearTimer();
+    abortInFlight();
+    currentThreadId = "";
+    snapshot = {
+      thread_id: "",
+      source_device_id: deviceId,
+      updated_at: null,
+      stale: false,
+    };
+  };
+
+  return {
+    activateThread,
+    resetThread,
+    getSnapshot: () => ({ ...snapshot }),
+    stop,
+  };
 }
 
 function extractBinFromCommand(command) {
@@ -443,6 +613,7 @@ export class DeviceDaemon {
     reconnectSyncMinIntervalMs = DEFAULT_RECONNECT_SYNC_MIN_INTERVAL_MS,
     probeModelsFn = probeCliModelCatalog,
     inspectT3ThreadFn = undefined,
+    t3PulseIntervalMs = undefined,
     ensureT3ProjectFn = undefined,
     collectGitChangesFn = undefined,
     homeDir = os.homedir(),
@@ -502,6 +673,8 @@ export class DeviceDaemon {
       inspectT3ThreadFn !== undefined
         ? inspectT3ThreadFn
         : (runner === runDetachedCommand ? defaultInspectT3Thread : null);
+    const rawT3PulseMs = t3PulseIntervalMs === undefined ? T3_PULSE_DEFAULT_INTERVAL_MS : Number(t3PulseIntervalMs);
+    this.t3PulseIntervalMs = Number.isFinite(rawT3PulseMs) && rawT3PulseMs > 0 ? rawT3PulseMs : 0;
     this.ensureT3ProjectFn =
       ensureT3ProjectFn !== undefined
         ? ensureT3ProjectFn
@@ -1744,6 +1917,7 @@ export class DeviceDaemon {
     const streamedOutputRing = createBoundedTextRing(RECOVERY_RING_MAX_BYTES);
     const recentStages = [];
     let sawToolExecution = false;
+    let t3Pulse = null;
     const updateLiveProgress = (prog) => {
       if (!prog || typeof prog !== "object") return;
       const now = Date.now();
@@ -1767,14 +1941,20 @@ export class DeviceDaemon {
       streamedOutputRing.push(line);
       const hint = extractStreamProgressHint(line);
       if (!hint) return;
-      if (hint.sessionId) streamedSessionId = hint.sessionId;
+      if (hint.sessionId) {
+        streamedSessionId = hint.sessionId;
+        t3Pulse?.activateThread(hint.sessionId);
+      }
       if (hint.progress) updateLiveProgress(hint.progress);
     };
     const hbClient = {
       heartbeat: (id, payload = {}) => {
-        const mergedProgress = liveProgress.detail
+        const pulseSnap = t3Pulse ? t3Pulse.getSnapshot() : null;
+        if (pulseSnap) liveProgress.t3_pulse = pulseSnap;
+        const baseProgress = liveProgress.detail
           ? { stage: liveProgress.stage || "running", detail: liveProgress.detail, updated_at: liveProgress.updated_at }
-          : (payload.progress || { stage: "running" });
+          : (payload.progress && typeof payload.progress === "object" ? payload.progress : { stage: "running" });
+        const mergedProgress = pulseSnap ? { ...baseProgress, t3_pulse: pulseSnap } : baseProgress;
         const acks = pendingAckSteerIds.splice(0, pendingAckSteerIds.length);
         return Promise.resolve(this.client.heartbeat(id, {
           ...payload,
@@ -2086,6 +2266,20 @@ export class DeviceDaemon {
         onSchemaSkip: logSchemaSkip,
       });
       let effectivePrevSessionId = canResume ? prevSess.session_id : "";
+      if (isT3 && this.t3PulseIntervalMs > 0) {
+        t3Pulse = createT3PulseController({
+          intervalMs: this.t3PulseIntervalMs,
+          timeoutMs: T3_PULSE_TIMEOUT_MS,
+          deviceId: this.deviceId,
+          worker,
+          inspectFn: this.inspectT3ThreadFn,
+          baseSignal: hb.signal,
+        });
+        if (canResume && effectivePrevSessionId) {
+          t3Pulse.activateThread(effectivePrevSessionId);
+        }
+        liveProgress.t3_pulse = t3Pulse.getSnapshot();
+      }
       attemptAbort = new AbortController();
       let res = await runWorkerProcess(
         cmd,
@@ -2144,6 +2338,9 @@ export class DeviceDaemon {
             onSchemaSkip: logSchemaSkip,
           });
           steeredVia = "restart";
+          if (useResumeForSteer && activeSess) {
+            t3Pulse?.activateThread(activeSess);
+          }
           attemptAbort = new AbortController();
           res = await runWorkerProcess(
             steerCmd,
@@ -2180,6 +2377,7 @@ export class DeviceDaemon {
             this.warmPool?.evictByContext?.(worker.key, task.context_id, "stale_session");
             effectivePrevSessionId = "";
             streamedSessionId = "";
+            t3Pulse?.resetThread();
             if (effectiveWorkspaceDir && !t3ProjectEnsured && typeof this.ensureT3ProjectFn === "function") {
               if (!this._ensuredT3Projects.has(effectiveWorkspaceDir)) {
                 const ensureRes = await this.ensureT3ProjectFn(worker, effectiveWorkspaceDir, { signal: hb.signal });
@@ -2444,6 +2642,7 @@ export class DeviceDaemon {
         }
 
         // 在回传最终结果前锁定并停止心跳，防止在途 409 心跳回调与正常收尾竞态
+        t3Pulse?.stop();
         unregisterControlHook();
         hb.settle();
         if (hb.isAborted()) {
@@ -2501,6 +2700,7 @@ export class DeviceDaemon {
         if (pendingAckSteerIds.length > 0 && !hb.isAborted()) {
           await hbClient.heartbeat(task.id, { claimToken, leaseSec: taskLivenessLeaseSec() }).catch(() => {});
         }
+        t3Pulse?.stop();
         unregisterControlHook();
         hb.settle();
         if (hb.isAborted()) {
@@ -2544,6 +2744,7 @@ export class DeviceDaemon {
             threadInfo = null;
           }
         }
+        t3Pulse?.stop();
         unregisterControlHook();
         hb.settle();
         if (hb.isAborted()) {
@@ -2734,6 +2935,7 @@ export class DeviceDaemon {
         rememberReceipt();
       } catch { /* 回执没交上，留给短租约回收 */ }
     } finally {
+      t3Pulse?.stop();
       unregisterControlHook();
       if (!keepWorktreeForInput) {
         try { await releaseWorktreeOnce(); } catch {}

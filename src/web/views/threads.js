@@ -47,6 +47,243 @@ const expandedActivityProgressRoots = new Set();
 const PLAIN_MSG_KINDS = new Set(["status", "error"]);
 const SAFE_DELIVERABLE_URL_RE = /^(https?:\/\/[^\s<>"'`]+|hub:\/\/files\/[a-f0-9]{16,64}(?:\?[^#\s<>"'`]*)?)$/i;
 
+function resolveAgentFromMap(agentMap, id) {
+  if (!id || !agentMap) return null;
+  if (typeof agentMap.get === "function") return agentMap.get(id) || null;
+  if (typeof agentMap === "object" && Object.prototype.hasOwnProperty.call(agentMap, id)) return agentMap[id] || null;
+  return null;
+}
+
+function parseSafeHttpUrl(raw) {
+  const rawStr = String(raw || "");
+  if (/[\u0000-\u001f\u007f]/.test(rawStr)) return null;
+  const s = rawStr.trim();
+  if (!s || /[\s<>"'`]/.test(s)) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    if (u.username || u.password) return null;
+    return u;
+  } catch {
+    return null;
+  }
+}
+
+function isLoopbackHostname(hostname) {
+  const h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!h) return false;
+  if (
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h === "0.0.0.0" ||
+    h === "::" ||
+    h === "0:0:0:0:0:0:0:0" ||
+    h === "::1" ||
+    h === "0:0:0:0:0:0:0:1"
+  ) {
+    return true;
+  }
+  if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(h)) return true;
+  if (/^::ffff:127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(h)) return true;
+  if (/^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(h)) return true;
+  if (h === "::ffff:0.0.0.0" || h === "::ffff:0:0") return true;
+  return false;
+}
+
+function parseStrictNonNegativeInt(raw) {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 && raw <= Number.MAX_SAFE_INTEGER ? Math.trunc(raw) : null;
+  }
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (!s || !/^\d+(?:\.\d+)?$/.test(s)) return null;
+    const n = Number(s);
+    return Number.isFinite(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER ? Math.trunc(n) : null;
+  }
+  return null;
+}
+
+function parseValidTimestampMs(raw) {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (!s) return null;
+    if (/^\d+$/.test(s)) {
+      const n = Number(s);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    }
+    const parsed = Date.parse(s);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+const T3_THREAD_STATUS_LABELS = {
+  running: "执行中",
+  in_progress: "执行中",
+  working: "执行中",
+  active: "执行中",
+  idle: "空闲",
+  ready: "空闲",
+  waiting: "等待输入",
+  waiting_input: "等待输入",
+  "input-required": "等待输入",
+  needs_input: "等待输入",
+  paused: "已暂停",
+  completed: "已完成",
+  done: "已完成",
+  finished: "已完成",
+  failed: "执行失败",
+  error: "执行失败",
+  canceled: "已取消",
+  cancelled: "已取消",
+  stopped: "已停止",
+};
+
+function formatT3ThreadStatus(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  return T3_THREAD_STATUS_LABELS[s.toLowerCase()] || s;
+}
+
+// 渲染 T3 Code 旁路微脉搏与跨设备线程可达性（严格覆盖非 T3、远程直达、本地可访、未获线程号、降级保旧快照 5 种状态）。
+export function renderTaskT3Pulse(task, agentMap = null, { pageHostname = undefined, localDeviceId = undefined } = {}) {
+  if (!task || typeof task !== "object") return "";
+  const agent = resolveAgentFromMap(agentMap, task.to_agent_id);
+  const agentPlatform = String(agent?.platform || "").trim().toLowerCase();
+  const agentWorkerKey = String(agent?.worker_key || "").trim().toLowerCase();
+  const isT3Agent = agentPlatform === "t3" || agentWorkerKey === "t3";
+
+  const pulse = task.progress?.t3_pulse && typeof task.progress.t3_pulse === "object" ? task.progress.t3_pulse : null;
+  const receiptMeta = task.receipt?.meta && typeof task.receipt.meta === "object" ? task.receipt.meta : null;
+  const receiptData = task.receipt?.data && typeof task.receipt.data === "object" ? task.receipt.data : null;
+
+  let questionData = null;
+  if (isT3Agent && task.state === "input-required" && Array.isArray(task.messages)) {
+    for (let i = task.messages.length - 1; i >= 0; i--) {
+      const m = task.messages[i];
+      if (m?.kind === "question" && m.data && typeof m.data === "object") {
+        questionData = m.data;
+        break;
+      }
+    }
+  }
+
+  const rawThreadLink = String(
+    receiptMeta?.thread_link || receiptData?.thread_link || pulse?.thread_link || questionData?.thread_link || ""
+  ).trim();
+  const threadStatus = String(
+    receiptMeta?.thread_status || receiptData?.thread_status || pulse?.thread_status || ""
+  ).trim();
+  const threadId = String(
+    pulse?.thread_id || receiptMeta?.session_id || receiptData?.session_id || questionData?.session_id || ""
+  ).trim();
+  const hasT3Meta = Boolean(pulse || rawThreadLink || threadStatus);
+
+  // 状态 1：非 T3 节点绝不渲染任何 T3 专属控件
+  if (!isT3Agent && !hasT3Meta) return "";
+
+  const isRunning = task.state === "working";
+  const isTerminal =
+    task.state === "completed" || task.state === "failed" || task.state === "canceled" || task.state === "rejected";
+
+  if (!pulse && !rawThreadLink && !threadStatus && !threadId && !isRunning) {
+    return "";
+  }
+
+  const parsedLink = parseSafeHttpUrl(rawThreadLink);
+  const curHost =
+    pageHostname !== undefined
+      ? String(pageHostname || "").trim()
+      : typeof globalThis.location?.hostname === "string"
+        ? globalThis.location.hostname
+        : "";
+  const resolvedLocalDeviceId =
+    localDeviceId !== undefined
+      ? String(localDeviceId || "").trim()
+      : String(
+          store.state?.hub_device_id || (store.state?.devices || []).find((d) => d?.is_local)?.id || ""
+        ).trim();
+  const execDeviceId = String(pulse?.source_device_id || agent?.device_id || "").trim();
+  let linkIsOpenable = false;
+  if (parsedLink) {
+    if (!isLoopbackHostname(parsedLink.hostname)) {
+      linkIsOpenable = true;
+    } else if (isLoopbackHostname(curHost)) {
+      if (agent?.is_local === true) {
+        linkIsOpenable = true;
+      } else if (agent?.is_local === false) {
+        linkIsOpenable = false;
+      } else if (resolvedLocalDeviceId) {
+        linkIsOpenable = Boolean(execDeviceId && execDeviceId === resolvedLocalDeviceId);
+      } else {
+        linkIsOpenable = !execDeviceId;
+      }
+    }
+  }
+  const openableHref = linkIsOpenable ? parsedLink.href : "";
+
+  const isWaitingThreadId = !threadId && !openableHref && !rawThreadLink && (isRunning || Boolean(pulse && pulse.thread_id === "" && !threadStatus));
+  const itemCount = parseStrictNonNegativeInt(pulse?.item_count);
+  const runCount = parseStrictNonNegativeInt(pulse?.run_count);
+  const pendingReqCount =
+    parseStrictNonNegativeInt(pulse?.pending_request_count) ??
+    parseStrictNonNegativeInt(questionData?.pending_request_count) ??
+    0;
+  const summaryText = typeof pulse?.summary === "string" ? pulse.summary.trim() : "";
+  const updatedAt = parseValidTimestampMs(pulse?.updated_at);
+  const isStale = Boolean(pulse?.stale === true && !isTerminal);
+
+  const metaParts = ['<span class="t3-pulse-badge">T3</span>'];
+  if (isWaitingThreadId) {
+    metaParts.push('<span class="t3-pulse-waiting">T3 执行中 · 尚未获取线程号（新线程将在完成后补展链接）</span>');
+  } else {
+    if (threadStatus) {
+      metaParts.push(`<span class="t3-pulse-status">状态：${escapeHtml(formatT3ThreadStatus(threadStatus))}</span>`);
+    }
+    if (itemCount !== null) {
+      metaParts.push(`<span class="t3-pulse-metric">消息 ${itemCount}</span>`);
+    }
+    if (runCount !== null) {
+      metaParts.push(`<span class="t3-pulse-metric">轮次 ${runCount}</span>`);
+    }
+    if (pendingReqCount > 0) {
+      metaParts.push(`<span class="t3-pulse-pending">T3 有待处理请求（${pendingReqCount} 项）</span>`);
+    }
+    if (updatedAt) {
+      metaParts.push(
+        `<span class="t3-pulse-time" title="${escapeHtml(formatDateTime(updatedAt))}">更新于 ${escapeHtml(formatRelativeTime(updatedAt))}</span>`
+      );
+    }
+    if (isStale) {
+      metaParts.push('<span class="t3-pulse-stale">进度暂未刷新，显示上次记录</span>');
+    }
+  }
+
+  let reachHtml = "";
+  if (!isWaitingThreadId) {
+    if (openableHref) {
+      reachHtml = `
+        <div class="t3-pulse-reach">
+          <a class="btn btn-sm btn-secondary t3-pulse-link" href="${escapeHtml(openableHref)}" target="_blank" rel="noopener noreferrer">查看 T3 现场</a>
+          ${threadId ? `<code class="mono t3-pulse-tid">${escapeHtml(threadId)}</code>` : ""}
+        </div>`;
+    } else if (threadId || rawThreadLink) {
+      const displayTid = threadId || "-";
+      const cmdTid = threadId || "<thread_id>";
+      reachHtml = `
+        <div class="t3-pulse-reach">
+          <span class="t3-pulse-local">仅执行设备本地可访 · 线程 <code class="mono">${escapeHtml(displayTid)}</code> · 请在执行设备打开 T3 Code 桌面端或运行 <code class="mono">t3 thread show ${escapeHtml(cmdTid)}</code></span>
+        </div>`;
+    }
+  }
+
+  const summaryHtml = summaryText ? `<div class="t3-pulse-summary">${escapeHtml(summaryText)}</div>` : "";
+  return `<div class="t3-pulse-row${isStale ? " is-stale" : ""}"><div class="t3-pulse-meta">${metaParts.join("")}</div>${reachHtml}${summaryHtml}</div>`;
+}
+
 // 优先读取后端计算好的 deliverables，保留 minimal fallback 兼容离线单测 Mock。
 function passedThinkingText(task) {
   const meta = task?.receipt?.meta;
@@ -1346,6 +1583,11 @@ function renderThreadDetail(detail, agentMap = new Map(), enabledAgents = [], co
                 </div>`
               : ""
           }
+          ${renderTaskT3Pulse(t, agentMap, {
+            localDeviceId: String(
+              store.state?.hub_device_id || (store.state?.devices || []).find((d) => d?.is_local)?.id || ""
+            ).trim(),
+          })}
 
           <div class="msg-timeline">
             ${(t.messages || [])
@@ -2012,7 +2254,7 @@ function renderActivityEvidence(evidence) {
   return `<div class="activity-evidence-row">${chips.join("")}</div>`;
 }
 
-function renderActivityItem(item, agentMap) {
+function renderActivityItem(item, agentMap, taskTitleMap = null) {
   const kind = String(item?.kind || "progress");
   const isFinding = kind === "finding";
   const isSystem = kind === "system" || item?.source_type === "system";
@@ -2026,15 +2268,23 @@ function renderActivityItem(item, agentMap) {
   const actor = isSystem && (!actorId || actorId === "system" || actorId === "hub")
     ? "Hub 系统"
     : (actorId ? agentDisplayName(actorAgent, actorId) : (isSystem ? "Hub 系统" : "未知成员"));
+  const taskId = String(item?.task_id || "").trim();
+  const rawTitle = taskId && taskTitleMap
+    ? (typeof taskTitleMap.get === "function" ? taskTitleMap.get(taskId) : taskTitleMap[taskId])
+    : "";
+  const taskTitle = String(rawTitle || "").trim();
+  const taskTitleChip = taskTitle
+    ? `<span class="muted truncate" style="max-width:220px" title="${escapeHtml(taskId ? `${taskTitle} (${taskId})` : taskTitle)}">${escapeHtml(taskTitle)}</span>`
+    : "";
   const createdAtMs = parseActivityTimeMs(item?.created_at);
   const timeText = Number.isFinite(createdAtMs) ? formatRelativeTime(createdAtMs) : "";
   const exactTime = Number.isFinite(createdAtMs) ? formatDateTime(createdAtMs) : "";
   return `
-    <div class="activity-item ${cls}">
+    <div class="activity-item ${cls}"${taskId ? ` data-task-id="${escapeHtml(taskId)}" title="任务 ${escapeHtml(taskId)}"` : ""}>
       <div class="activity-item-head">
         <span class="pill ${kindTone}">${escapeHtml(kindLabel)}</span>
         <strong class="activity-actor">${escapeHtml(actor)}</strong>
-        <span class="mono muted">${escapeHtml(item?.task_id || "")}</span>
+        ${taskTitleChip}
         <span class="muted activity-time" title="${escapeHtml(exactTime)}">${escapeHtml(timeText)}</span>
       </div>
       <div class="activity-item-body">${escapeHtml(item?.body || "")}</div>
@@ -2046,6 +2296,11 @@ function renderActivityItem(item, agentMap) {
 function renderActivitiesSection(detail, agentMap) {
   const rootIds = collectDetailRootTaskIds(detail);
   if (rootIds.length === 0) return "";
+
+  const taskTitleMap = new Map();
+  for (const t of Array.isArray(detail?.tasks) ? detail.tasks : []) {
+    if (t?.id && t?.title) taskTitleMap.set(t.id, String(t.title).trim());
+  }
 
   const groups = rootIds
     .map((rootId) => {
@@ -2062,8 +2317,9 @@ function renderActivitiesSection(detail, agentMap) {
       const highlighted = g.items.filter((it) => it.kind === "finding" || it.kind === "system" || it.source_type === "system");
       const progressItems = g.items.filter((it) => it.kind === "progress" && it.source_type !== "system");
       const expanded = expandedActivityProgressRoots.has(g.rootId);
+      const rootLabel = taskTitleMap.get(g.rootId) || g.rootId;
       const rootHeader = groups.length > 1
-        ? `<div class="activity-group-head muted">任务链 <span class="mono">${escapeHtml(g.rootId)}</span>（${g.items.length} 条）</div>`
+        ? `<div class="activity-group-head muted" title="${escapeHtml(g.rootId)}">任务链 ${escapeHtml(rootLabel)}（${g.items.length} 条）</div>`
         : "";
       const errorHtml = g.error
         ? `<div class="muted" style="font-size:12px">动态加载失败：${escapeHtml(g.error)}</div>`
@@ -2077,9 +2333,9 @@ function renderActivitiesSection(detail, agentMap) {
         <div class="activity-group">
           ${rootHeader}
           ${errorHtml}
-          ${highlighted.map((it) => renderActivityItem(it, agentMap)).join("")}
+          ${highlighted.map((it) => renderActivityItem(it, agentMap, taskTitleMap)).join("")}
           ${toggleBtn}
-          ${expanded ? `<div class="activity-progress-list">${progressItems.map((it) => renderActivityItem(it, agentMap)).join("")}</div>` : ""}
+          ${expanded ? `<div class="activity-progress-list">${progressItems.map((it) => renderActivityItem(it, agentMap, taskTitleMap)).join("")}</div>` : ""}
         </div>
       `;
     })

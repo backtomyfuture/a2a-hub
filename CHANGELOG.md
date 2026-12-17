@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+- **主力体验与生态扩展（#185 M3）**：
+  - **T3 Code 纯旁路微脉搏**：`src/core/receipt.mjs` 导出 `sanitizePulseSummary` 并共享与 `bin/ah.mjs` 一致的敏感凭据脱敏规则（覆盖 `Bearer`/`Authorization`、`sk-`/`ghp_`/`ah_ag_`/`ah_dev_`/`ah_owner_` 与闭合/未闭合引号 KV），扩展 `parseT3ThreadShowOutput` 解析 `itemCount`、`runCount` 与 `snippet`（绝不用 `--messages 1` 切片长度冒充全量计数）；`DeviceDaemon` 新增完全独立于心跳续租的只读旁路采样控制器（`t3 thread show --json --messages 1`，默认 `15_000ms` 串行非重入，对续接任务与运行期 stdout 捕获线程号自动激活，慢查询/异常静默降级保旧快照并标 `stale: true`，任务退出立即清理计时器与在途子进程），经心跳写入 `tasks.progress_json.t3_pulse` 且零写 `task_activities`；Web 控制台线程视图导出 `renderTaskT3Pulse` 严格覆盖非 T3 隐藏、远程直达链接（防危险协议）、跨设备 loopback 降级本机指引、未获线程号中性等待与故障保旧快照 5 种状态，并对 `pending_request_count > 0` 采用中性「T3 有待处理请求」文案。
+  - **云端 14 套模板补齐两档汇报指引与防滥报判据**：在 `src/templates/shared.mjs` 提炼 MCP（`a2a_report`）、`ah CLI`（`ah report`）与 HTTP REST（`/activities`）统一两档汇报与 `finding` 严格判据、`pending_instructions` 确认及「不改状态/不续租/不代批」边界，并同步接入 `autoclaw`、`gemini`、`amazon-quick`、`grok-bot`、`muse`、`xiaodou` 及全部定时/长轮询/Webhook HTTP 模板（严守 MCP 零 `curl`、零明文 Token 与现有契约）。
+  - **两项后续架构评估记录**：新增 [`docs/issue-185-m3-evaluation.md`](docs/issue-185-m3-evaluation.md)，对照 [`docs/boundaries.md`](docs/boundaries.md) 准入六问完成 `WarmWorkerPool`（`ndjson-stdio` vs `claude-stream-json`）逐任务动态绑定 `AH_REPORT_TOKEN` 与 T3 新线程运行期获取 `threadId` 三路径的实证评估与推荐结论，并同步 [`docs/standard.md`](docs/standard.md)。
+
 - **统一事件驱动中途调度与双向指示（#185 M2）**：
   - 强化协作链五条事务不变量（`I1` 单活跃未终结 Leader Turn 严格校验、`I2` 子任务派单 `claim_token` + `triggered_by_activity_id` 防陈旧/僵尸认领与因果追溯、`I3` 认领冻结 `claimed_activity_ids` 且仅在决策提交 `completed` 时标记 `consumed_by_turn_id`、`I4` 预算/白名单/审批单调/总时限/上下文全链继承、`I5` 终态与停链防迟到事件复活）。
   - 实现基于数据库持久化的 `finding` 固定合并窗口（默认 `4000ms` 随首条未消费 `finding.created_at` 计算，不重置到期时间）与重启恢复 `reconcilePendingFindings`，`submitted` 未认领 Turn 全员终结时原地合流升级为 `final` Turn 并退还 `proactive_wake_used` 且保留 `rendered_subtask_ids`。

@@ -1,4 +1,4 @@
-import { buildAhCliSetupParts } from "../shared.mjs";
+import { ahCliReportLine, buildAhCliSetupParts } from "../shared.mjs";
 
 export const meta = {
   id: "xiaodou",
@@ -48,6 +48,7 @@ export function buildPrompt({ baseUrl, agent, token, pollMin, intro, transport =
     `2. 刷新保活与查活：执行 ${home}/ensure.sh ，再运行 ah inbox --config ${home} check ；paused 为 true 或 work 不为 true 即静默结束本轮。`,
     `3. 逐条取单与处理：循环执行 ah inbox --config ${home} --pop --json 认领待办（每次只认领一条做完再取下一条，空则结束）；若含附件，用 ah file download --config ${home} <file_id|hub://files/...> --out "$HOME/.a2a-hub-${agent.id}/workspace/<task_id>/<文件名>" 下载到工作区。`,
     `4. 回执提交：成功执行 ah inbox --config ${home} done <task_id> --summary "<简短结论>" --text "<完整结果>" [--attach "<产物路径>"]；缺信息执行 ask --prompt "<问题>"；高危动作执行 auth --reason "<原因>" 后停下；失败执行 fail --error "<原因>"。`,
+    ahCliReportLine(),
     ...leaderLines,
   ].join("\n");
 }
