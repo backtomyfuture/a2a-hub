@@ -1,7 +1,6 @@
 {
   "a2a_check_updates": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
@@ -28,7 +27,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "id": {
               "type": "string"
@@ -60,7 +58,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "context_id": {
               "type": "string"
@@ -96,7 +93,6 @@
   },
   "a2a_claim_task": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
@@ -105,7 +101,6 @@
         "anyOf": [
           {
             "type": "object",
-            "additionalProperties": true,
             "properties": {
               "id": {
                 "type": "string"
@@ -145,14 +140,12 @@
   },
   "a2a_create_schedule": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
       },
       "schedule": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"
@@ -191,7 +184,6 @@
       },
       "hook": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "schedule_id": {
             "type": "string"
@@ -220,7 +212,6 @@
         "anyOf": [
           {
             "type": "object",
-            "additionalProperties": true,
             "properties": {
               "id": {
                 "type": "string"
@@ -256,7 +247,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "id": {
               "type": "string"
@@ -286,7 +276,6 @@
       },
       "workflow_run": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"
@@ -307,7 +296,6 @@
   },
   "a2a_delete_schedule": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
@@ -325,7 +313,6 @@
   },
   "a2a_dispatch_task": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
@@ -337,7 +324,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "id": {
               "type": "string"
@@ -367,7 +353,6 @@
       },
       "workflow_run": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"
@@ -407,14 +392,12 @@
   },
   "a2a_get_thread": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
       },
       "thread": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "context_id": {
             "type": "string"
@@ -426,7 +409,6 @@
             "type": "array",
             "items": {
               "type": "object",
-              "additionalProperties": true,
               "properties": {
                 "id": {
                   "type": "string"
@@ -463,7 +445,6 @@
       },
       "page": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "total_tasks": {
             "type": "number"
@@ -499,7 +480,6 @@
       },
       "item_chunk": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "task_id": {
             "type": "string"
@@ -539,7 +519,6 @@
   },
   "a2a_inspect": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
@@ -588,7 +567,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "id": {
               "type": "string"
@@ -611,7 +589,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "id": {
               "type": "string"
@@ -661,7 +638,6 @@
         "anyOf": [
           {
             "type": "object",
-            "additionalProperties": true,
             "properties": {
               "id": {
                 "type": "string"
@@ -681,7 +657,6 @@
       },
       "run": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"
@@ -696,7 +671,6 @@
       },
       "task": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"
@@ -730,7 +704,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "id": {
               "type": "string"
@@ -760,7 +733,6 @@
       },
       "thread": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "context_id": {
             "type": "string"
@@ -772,7 +744,6 @@
             "type": "array",
             "items": {
               "type": "object",
-              "additionalProperties": true,
               "properties": {
                 "id": {
                   "type": "string"
@@ -811,7 +782,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "id": {
               "type": "string"
@@ -847,7 +817,6 @@
       },
       "hook": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "schedule_id": {
             "type": "string"
@@ -883,7 +852,6 @@
     "oneOf": [
       {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "view": {
             "const": "overview"
@@ -903,7 +871,6 @@
       },
       {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "view": {
             "const": "task"
@@ -921,7 +888,6 @@
       },
       {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "view": {
             "const": "context"
@@ -936,7 +902,6 @@
       },
       {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "view": {
             "const": "workflow"
@@ -951,7 +916,6 @@
       },
       {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "view": {
             "const": "schedule_hook"
@@ -966,7 +930,6 @@
   },
   "a2a_list_agents": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
@@ -978,7 +941,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "id": {
               "type": "string"
@@ -998,7 +960,6 @@
   },
   "a2a_list_playbooks": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
@@ -1010,7 +971,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "id": {
               "type": "string"
@@ -1030,7 +990,6 @@
   },
   "a2a_list_schedules": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
@@ -1042,7 +1001,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "id": {
               "type": "string"
@@ -1095,7 +1053,6 @@
   },
   "a2a_list_threads": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
@@ -1113,7 +1070,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "context_id": {
               "type": "string"
@@ -1136,7 +1092,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "context_id": {
               "type": "string"
@@ -1166,7 +1121,6 @@
   },
   "a2a_poll_inbox": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
@@ -1199,7 +1153,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "id": {
               "type": "string"
@@ -1220,7 +1173,6 @@
       },
       "claimed_task": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"
@@ -1259,14 +1211,12 @@
   },
   "a2a_read_file": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
       },
       "file": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"
@@ -1315,7 +1265,6 @@
   },
   "a2a_register": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
@@ -1350,14 +1299,12 @@
   },
   "a2a_reply_task": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
       },
       "task": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"
@@ -1392,7 +1339,6 @@
   },
   "a2a_report": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
@@ -1402,7 +1348,6 @@
       },
       "activity": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "number"
@@ -1459,14 +1404,12 @@
   },
   "a2a_run_schedule_now": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
       },
       "schedule": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"
@@ -1510,7 +1453,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "id": {
               "type": "string"
@@ -1542,7 +1484,6 @@
         "anyOf": [
           {
             "type": "object",
-            "additionalProperties": true,
             "properties": {
               "id": {
                 "type": "string"
@@ -1576,7 +1517,6 @@
       },
       "workflow_run": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"
@@ -1597,14 +1537,12 @@
   },
   "a2a_start_workflow": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
       },
       "workflow_run": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"
@@ -1624,7 +1562,6 @@
         "type": "array",
         "items": {
           "type": "object",
-          "additionalProperties": true,
           "properties": {
             "id": {
               "type": "string"
@@ -1665,14 +1602,12 @@
   },
   "a2a_submit_receipt": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
       },
       "task": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"
@@ -1707,14 +1642,12 @@
   },
   "a2a_upload_file": {
     "type": "object",
-    "additionalProperties": true,
     "properties": {
       "ok": {
         "type": "boolean"
       },
       "file": {
         "type": "object",
-        "additionalProperties": true,
         "properties": {
           "id": {
             "type": "string"

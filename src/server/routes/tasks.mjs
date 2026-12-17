@@ -178,6 +178,9 @@ export async function handleTaskRoutes(ctx) {
       maxRetries: body.max_retries,
       coordinator: body.coordinator,
       summarizeBy,
+      claimToken: body.claim_token ?? body.claimToken ?? body.parent_claim_token ?? body.parentClaimToken ?? null,
+      triggeredByActivityId: body.triggered_by_activity_id ?? body.triggeredByActivityId ?? null,
+      notifyOnComplete: body.notify_on_complete !== undefined ? body.notify_on_complete : body.notifyOnComplete,
     });
     const warnings = buildDispatchWarnings({ tasks: result.tasks, store, broker });
     return sendJson(res, 201, {
@@ -317,11 +320,35 @@ export async function handleTaskRoutes(ctx) {
         body: body.body !== undefined ? body.body : body.text,
         evidence: body.evidence || [],
         dedupeKey: body.dedupe_key ?? body.dedupeKey ?? "",
+        ackInstructionIds: body.ack_instruction_ids ?? body.ackInstructionIds ?? [],
         actor,
         requireClaimToken: true,
       });
       return sendJson(res, 200, { ok: true, ...result });
     }
+  }
+
+  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/instructions$/.exec(pathname);
+  if (method === "POST" && m) {
+    const taskId = m[1];
+    const existing = store.getTask(taskId);
+    if (!existing) return sendError(res, 404, "任务不存在", "not_found");
+    if (!actorCanControlTaskAsSender(actor, existing)) {
+      return sendError(res, 403, "仅机主或任务发起方可向运行中任务发送指示", "forbidden");
+    }
+    const body = await readJsonBody(req);
+    const forbidden = controlKeysIn(body);
+    if (forbidden.length) {
+      return sendError(res, 400, `请求参数严禁包含执行控制字段: ${forbidden.join(", ")}`, "exec_control_key_forbidden");
+    }
+    const idempotencyKey = String(body.idempotency_key || body.client_token || req.headers["idempotency-key"] || "").trim();
+    const result = taskService.sendTaskInstruction(taskId, {
+      fromNode: actor.id,
+      text: body.text ?? body.note ?? body.body ?? "",
+      actor,
+      idempotencyKey,
+    });
+    return sendJson(res, 200, { ok: true, ...result });
   }
 
   m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/(claim|heartbeat|complete|fail|ask|auth|reply|steer|cancel)$/.exec(pathname);
@@ -453,12 +480,25 @@ export async function handleTaskRoutes(ctx) {
         return sendError(res, 400, `请求参数严禁包含执行控制字段: ${forbidden.join(", ")}`, "exec_control_key_forbidden");
       }
       const idempotencyKey = String(body.idempotency_key || body.client_token || req.headers["idempotency-key"] || "").trim();
-      const result = taskService.steerTask(taskId, {
-        fromNode: actor.id,
-        text: body.text ?? body.note ?? body.body ?? "",
-        actor,
-        idempotencyKey,
-      });
+      const rawNonDestructive =
+        body.non_destructive !== undefined ? body.non_destructive : body.nonDestructive;
+      if (rawNonDestructive !== undefined && typeof rawNonDestructive !== "boolean") {
+        return sendError(res, 400, "non_destructive 必须是布尔值", "invalid_param");
+      }
+      const nonDestructive = rawNonDestructive === true;
+      const result = nonDestructive
+        ? taskService.sendTaskInstruction(taskId, {
+            fromNode: actor.id,
+            text: body.text ?? body.note ?? body.body ?? "",
+            actor,
+            idempotencyKey,
+          })
+        : taskService.steerTask(taskId, {
+            fromNode: actor.id,
+            text: body.text ?? body.note ?? body.body ?? "",
+            actor,
+            idempotencyKey,
+          });
       return sendJson(res, 200, { ok: true, ...result });
     }
 

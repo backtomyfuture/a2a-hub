@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+- **统一事件驱动中途调度与双向指示（#185 M2）**：
+  - 强化协作链五条事务不变量（`I1` 单活跃未终结 Leader Turn 严格校验、`I2` 子任务派单 `claim_token` + `triggered_by_activity_id` 防陈旧/僵尸认领与因果追溯、`I3` 认领冻结 `claimed_activity_ids` 且仅在决策提交 `completed` 时标记 `consumed_by_turn_id`、`I4` 预算/白名单/审批单调/总时限/上下文全链继承、`I5` 终态与停链防迟到事件复活）。
+  - 实现基于数据库持久化的 `finding` 固定合并窗口（默认 `4000ms` 随首条未消费 `finding.created_at` 计算，不重置到期时间）与重启恢复 `reconcilePendingFindings`，`submitted` 未认领 Turn 全员终结时原地合流升级为 `final` Turn 并退还 `proactive_wake_used` 且保留 `rendered_subtask_ids`。
+  - 实现业务轮次 `business_round` 与提前唤醒预算 `proactive_wake_used`（默认上限 `max_proactive_wakes = 4`）双账本隔离、5 步无死锁推进决策、提前唤醒支持「克制不干预」直接 `complete` 或 `flow_action: "continue"` 保持在途子任务继续运行。
+  - 新增双向指示通道（`TaskService.sendTaskInstruction`、`POST /api/v1/tasks/:id/instructions`、MCP `a2a_reply_task(action="instruct")`）：`native` 节点互斥复用实时 `steer`，`restart`/`none` 节点走轻量非破坏性的 `progress_json.pending_instructions` 随 `reportActivity` / `a2a_report` / `ah report` 响应体顺带送达，需显式按 `ack_instruction_ids` / `--ack <id>` 确认；同步统一端侧脱敏函数 `redactSensitiveText` 覆盖 PEM 私钥、环境变量与 URL Basic Auth 凭据。
 - **任务执行期工作动态底座（#185 M1）**：新增独立 `task_activities` 表（SQLite Schema v8，随终态任务/线程删除级联清理）与 `POST/GET /api/v1/tasks/:id/activities` 接口，支持执行中任务（`state = 'working'`）上报轻量进度（`progress`）与关键发现（`finding`），严格校验 `to_agent_id` + `claim_token`、2000 字正文上限、附件证据权限边界与 `dedupe_key` 幂等（同键异体返回 `409`），全程零编排状态机改动（不改任务状态、不刷新租约、不推进 Leader `updates` 水位或 `changed_seq`）。同步新增原生 MCP 工具 `a2a_report`（工具注册表扩充至 20 个，含 `outputSchema` 与快照测试）、`DeviceDaemon` 单实例本机 `127.0.0.1:0` 降权上报代理（仅向冷执行 CLI 注入短效 `AH_REPORT_URL`/`AH_REPORT_TOKEN`，绝不暴露 `claim_token` 且不注入 `WarmWorkerPool`，任务结束立即吊销）、`ah report [--finding] [--dedupe <key>] <text>` 客户端命令（发包前密钥脱敏、短超时失败不阻断主任务），以及 Web 控制台线程详情页「工作动态」时间线（按任务链聚合、XSS 安全纯文本渲染、常规进度默认折叠、关键发现与系统事件高亮）。
 
 - **本机扫描识别企业版 CodeBuddy（命令名 `cli`）**：按公开版 `codebuddy` 的非交互参数登记（`-p --output-format json -y`，`-r` 续接，`platform` 仍为 `codebuddy` 以复用图标与 JSON 回执），并透传 `--effort`（`minimal` / `low` / `medium` / `high` / `xhigh` / `max`，留空不传）。命令名过于泛化，只有安装路径含 `@genie/agent-cli`，或文件头含 `CODEBUDDY` / `@genie/agent-cli`（含 Windows 反斜杠路径）才进入扫描；默认模型读 `~/.cli/settings.json`，不传 `--model` 时跟随该配置。

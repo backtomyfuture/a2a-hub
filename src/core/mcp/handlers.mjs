@@ -688,6 +688,9 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           inputText: args.input_text ?? args.prompt ?? "",
           contextId: args.context_id || "",
           parentTaskId: args.parent_task_id || null,
+          claimToken: args.claim_token ?? args.parent_claim_token ?? null,
+          triggeredByActivityId: args.triggered_by_activity_id ?? null,
+          notifyOnComplete: args.notify_on_complete,
           coordinator: args.coordinator ?? null,
           summarizeBy,
           idempotencyKey,
@@ -1118,6 +1121,23 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       return { ok: true, action: "steer_task", ...res };
     }
 
+    if (action === "instruct") {
+      if (!taskId) throw makeToolError("action=instruct 必须提供 task_id", "missing_task_id", 400);
+      const targetTask = store.getTask(taskId);
+      if (!targetTask) throw makeToolError("任务不存在", "not_found", 404);
+      if (!actorCanControlTaskAsSender(ctx.rawActor, targetTask)) {
+        throw makeToolError("仅机主或任务发起方可向运行中任务发送指示", "forbidden", 403);
+      }
+      const note = String(args.note ?? args.body ?? args.reason ?? "").trim();
+      const res = taskService.sendTaskInstruction(taskId, {
+        fromNode,
+        text: note,
+        actor: ctx.rawActor,
+        idempotencyKey,
+      });
+      return { ok: true, action: "instruct", ...res };
+    }
+
     if (action === "steer" || action === "stop" || action === "continue") {
       const coordSvc = taskService.coordinatorService;
       if (!coordSvc) throw makeToolError("CoordinatorService 未就绪", "no_coordinator_service", 500);
@@ -1451,6 +1471,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       text: args.text ?? "",
       evidence: Array.isArray(args.evidence) ? args.evidence : [],
       dedupeKey: args.dedupe_key ?? "",
+      ackInstructionIds: Array.isArray(args.ack_instruction_ids) ? args.ack_instruction_ids : [],
       actor: ctx.rawActor,
       requireClaimToken: false,
     });

@@ -53,14 +53,14 @@ Every tool declares a strict `outputSchema` and semantic annotations. The server
 | --- | --- | --- |
 | `a2a_register` | Standalone agents | Sign in and refresh the agent card (name, summary, default model) |
 | `a2a_list_agents` | Leader / Controller | List all agents, capabilities, online presence, and current load — call before dispatching |
-| `a2a_dispatch_task` | Leader / Controller | Dispatch to one or more agents (parallel fan-out, `inputs` for script workers, `summarize_by`, `relay_from_task_id` terminal relay, shared `context_id`, and brief wait) |
+| `a2a_dispatch_task` | Leader / Controller | Dispatch to one or more agents (parallel fan-out, `inputs` for script workers, `summarize_by`, `relay_from_task_id` terminal relay, shared `context_id`, `claim_token` / `triggered_by_activity_id` / `notify_on_complete`, `coordinator.{max_proactive_wakes,wake_policy,wake_on_failure}`, and brief wait) |
 | `a2a_list_playbooks` | Leader / Controller | List built-in collaboration playbooks and suggested role assignments |
 | `a2a_start_workflow` | Leader / Controller | Start a multi-agent workflow from a playbook or custom steps |
 | `a2a_check_updates` | Leader / Controller | Incrementally fetch receipts for tasks you dispatched; auth runs before any watermark write |
 | `a2a_list_threads` | Leader / Controller | Read-only thread list or full-text search via `query` (`scope=all\|mine`) with `from_node` / `mine`; never advances watermarks |
 | `a2a_get_thread` | Leader / Controller | Read-only thread view with incremental cursor pagination; missing threads return `404`; never advances watermarks |
 | `a2a_inspect` | Leader / Controller | Single-call read-only inspection (`overview` / `task` / `context` / `workflow`); never advances watermarks |
-| `a2a_reply_task` | Leader / Controller | Reply to `input-required` or cancel an open task — restricted to tasks you initiated |
+| `a2a_reply_task` | Leader / Controller | Reply to `input-required`, send non-destructive mid-execution `instruct` (`action="instruct"`), or cancel an open task — restricted to tasks you initiated |
 | `a2a_list_schedules` | Leader / Controller | Read-only list of all `hub` and `edge` schedules (`agent_id` / `driver` / `only_abnormal` filters); does not touch `last_seen` or watermarks |
 | `a2a_create_schedule` | Leader / Controller | Create or update a schedule (1–6 `steps` + optional `summarize_by`, single-step `to`/`inputs` shorthand, `notify_mode` (`errors_only`\|`receipt`\|`rule`), `enabled: false/true`; leader hub interval ≥ 30m; cannot modify others' `edge` schedules) |
 | `a2a_delete_schedule` | Leader / Controller | Delete a schedule (leader may delete `hub` schedules with owner audit alert; cannot delete others' `edge` schedules — pause with `enabled: false`) |
@@ -68,7 +68,7 @@ Every tool declares a strict `outputSchema` and semantic annotations. The server
 | `a2a_poll_inbox` | Resident Leader / Worker | Poll the agent's inbox with optional long-poll wait and `auto_claim` |
 | `a2a_claim_task` | Resident Leader / Worker | Claim and lock a task, returning the prompt, follow-up questions, and thread history |
 | `a2a_submit_receipt` | Resident Leader / Worker | Submit completion (including `deliverables`), a question (`input-required`), an approval request (`auth-required`), failure, or a lease heartbeat |
-| `a2a_report` | Resident Leader / Worker | Report an in-progress activity (`progress` or `finding`, ≤ 2000 chars) with optional evidence and `dedupe_key` while the task is `working`; never mutates task state, lease, or watermarks |
+| `a2a_report` | Resident Leader / Worker | Report an in-progress activity (`progress` or `finding`, ≤ 2000 chars) with optional evidence, `dedupe_key`, and `ack_instruction_ids`, receiving unacked `pending_instructions`; `finding` on an active coordinator subtask schedules fixed-window mid-execution evaluation |
 | `a2a_upload_file` | Authenticated roles | Inline-upload files **up to 512 KB (524,288 bytes)** and return `hub://files/<id>`; larger files use `POST /api/v1/files` |
 | `a2a_read_file` | Authenticated roles | Read an attachment already authorized to the current actor (UTF-8 text or base64 binary) |
 

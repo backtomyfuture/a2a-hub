@@ -208,6 +208,7 @@ export function createInProcessDeviceClient({
           body: payload.body !== undefined ? payload.body : payload.text,
           evidence: payload.evidence || [],
           dedupeKey: payload.dedupe_key ?? payload.dedupeKey ?? "",
+          ackInstructionIds: payload.ackInstructionIds ?? payload.ack_instruction_ids ?? [],
           actor: deviceActor,
           requireClaimToken: true,
         })
@@ -491,8 +492,13 @@ export async function startHubRuntime({
     );
   };
 
-  const taskService = new TaskService(store);
-  taskService.setCoordinatorDeps({ fileStore, broker });
+  const rawCoalesceMs = appEnv.AH_FINDING_COALESCE_MS ?? env?.AH_FINDING_COALESCE_MS;
+  const findingCoalesceMs =
+    rawCoalesceMs !== undefined && rawCoalesceMs !== null && String(rawCoalesceMs).trim() !== ""
+      ? Number(rawCoalesceMs)
+      : undefined;
+  const taskService = new TaskService(store, { findingCoalesceMs });
+  taskService.setCoordinatorDeps({ fileStore, broker, findingCoalesceMs });
   const workflowService = new WorkflowService(store, taskService, { fileStore });
   const runRuntime = new RunRuntime({
     store,
@@ -595,6 +601,11 @@ export async function startHubRuntime({
     runRuntime.reconcilePendingAdvances();
   } catch (err) {
     logger?.error?.(`[a2a-hub] pending_advance post-reconcile failed: ${err?.message || err}`);
+  }
+  try {
+    taskService.coordinatorService.reconcilePendingFindings();
+  } catch (err) {
+    logger?.error?.(`[a2a-hub] pending_findings startup reconcile failed: ${err?.message || err}`);
   }
 
   const deviceId = sanitizeSlug(cfg.deviceId || os.hostname(), "hub-local");
@@ -805,6 +816,7 @@ export async function startHubRuntime({
     clearInterval(staleTimer);
     clearInterval(maintenanceTimer);
     clearInterval(presenceTimer);
+    taskService.coordinatorService?.stop?.();
     schedules.abortInFlightChecks();
     fileRetention.stop();
     await feishuApproval.stop();
