@@ -1130,6 +1130,8 @@ async function main() {
         .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, "Bearer [REDACTED]")
         .replace(/(["']?(?:api[_-]?key|secret|token|password|access[_-]?token|auth[_-]?token)["']?\s*[:=]\s*)"((?:\\.|[^"\\]){4,})"/gi, '$1"[REDACTED]"')
         .replace(/(["']?(?:api[_-]?key|secret|token|password|access[_-]?token|auth[_-]?token)["']?\s*[:=]\s*)'((?:\\.|[^'\\]){4,})'/gi, "$1'[REDACTED]'")
+        // 未闭合引号（日志被截断的常见形态）：闭合的值已在上面被替换，这里只会命中同一行直到行尾都没有结尾引号的值
+        .replace(/(["']?(?:api[_-]?key|secret|token|password|access[_-]?token|auth[_-]?token)["']?\s*[:=]\s*)(["'])(?:\\.|(?!\2)[^\\\n]){4,}\\?$/gim, "$1$2[REDACTED]")
         .replace(/\b(api[_-]?key|secret|token|password|access[_-]?token|auth[_-]?token)(\s*[:=]\s*)([^\s"',}]{8,})/gi, "$1$2[REDACTED]");
 
     const payload = {
