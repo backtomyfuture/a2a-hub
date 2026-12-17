@@ -894,3 +894,97 @@ test("评审回归：重连不降级权威目录、连续失败降级、刷新�
     fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });
+
+test("企业版 cli：只认帮助里的账号模型，思考档位按快照逐模型变化", async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-cli-probe-"));
+  const storage = path.join(homeDir, ".cli", "local_storage");
+  try {
+    fs.mkdirSync(storage, { recursive: true });
+    fs.writeFileSync(path.join(homeDir, ".cli", "settings.json"), JSON.stringify({ model: "hy4-flash-free" }));
+    const stale = path.join(storage, "entry_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.info");
+    const fresh = path.join(storage, "entry_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.info");
+    fs.writeFileSync(stale, JSON.stringify([{
+      ts: 1,
+      data: { models: [{ id: "glm-5.2", name: "Old", reasoning: { supportedEfforts: ["low"] } }] },
+    }]));
+    fs.writeFileSync(fresh, JSON.stringify([{
+      ts: 2,
+      userId: "should-not-leak",
+      data: {
+        models: [
+          { id: "auto", name: "Auto", reasoning: { effort: "high" } },
+          { id: "hy4-flash-free", name: "Hy4 flash", supportsReasoning: true, reasoning: { effort: "high" }, apiKey: "should-not-leak" },
+          { id: "glm-5.2", name: "GLM 5.2", supportsReasoning: true, reasoning: { supportedEfforts: ["xhigh", "high"] } },
+          { id: "deepseek-v4.1-flash", name: "Deepseek", reasoning: { supportedEfforts: ["max", "low", "high"] } },
+          { id: "picture-model", name: "Picture", tags: ["text-to-image"] },
+          { id: "empty-effort", name: "Empty", reasoning: { supportedEfforts: [] } },
+        ],
+      },
+    }]));
+    const now = Date.now() / 1000;
+    fs.utimesSync(stale, now - 100, now - 100);
+    fs.utimesSync(fresh, now, now);
+
+    const help = [
+      "Usage: cli [options]",
+      "--model <model>  Model for the current session. Currently supported: (auto, hy4-flash-free, glm-5.2, deepseek-v4.1-flash, picture-model, empty-effort, not a model!)",
+      "--effort <level>  minimal, low, medium, high, xhigh, max",
+      "grok-4-should-not-appear",
+    ].join("\n");
+    const probed = await probeCliModelCatalog(findCliSpec("cli"), "/mock/cli", {
+      homeDir,
+      execFileFn: (bin, args, _opts, cb) => {
+        assert.equal(bin, "/mock/cli");
+        assert.deepEqual(args, ["--help"]);
+        cb(null, help);
+      },
+    });
+    assert.equal(probed.authoritative, true);
+    assert.equal(probed.detected_model, "hy4-flash-free");
+    assert.deepEqual(probed.models, [
+      "hy4-flash-free",
+      "glm-5.2",
+      "deepseek-v4.1-flash",
+      "picture-model",
+      "empty-effort",
+    ]);
+    assert.equal(JSON.stringify(probed).includes("should-not-leak"), false);
+    const byId = new Map(probed.model_catalog.map((item) => [item.id, item]));
+    assert.equal(byId.get("hy4-flash-free").label, "Hy4 flash");
+    assert.equal(byId.get("hy4-flash-free").thinking_values, undefined, "快照未声明档位时不单独写，交给清单上的同一套档位");
+    assert.deepEqual(byId.get("glm-5.2").thinking_values.map((v) => v.id), ["high", "xhigh"]);
+    assert.equal(byId.get("glm-5.2").label, "GLM 5.2");
+    assert.deepEqual(byId.get("deepseek-v4.1-flash").thinking_values.map((v) => v.id), ["low", "high", "max"]);
+    assert.equal(byId.get("picture-model").options.thinking, false);
+    assert.equal(byId.get("empty-effort").options.thinking, false);
+
+    const card = capabilityCardFromProbe(findCliSpec("cli"), probed);
+    assert.deepEqual(
+      card.models.find((m) => m.id === "hy4-flash-free").thinking_values.map((v) => v.id),
+      ["minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert.deepEqual(card.models.find((m) => m.id === "glm-5.2").thinking_values.map((v) => v.id), ["high", "xhigh"]);
+    assert.equal(card.models.find((m) => m.id === "empty-effort").thinking_values, undefined);
+    assert.equal(card.models.find((m) => m.id === "empty-effort").options.thinking, false);
+    assert.equal(card.detected_model, "hy4-flash-free");
+
+    const noise = await probeCliModelCatalog("cli", "/mock/cli", {
+      homeDir,
+      execFileFn: (_bin, _args, _opts, cb) => cb(null, "Usage: cli\n--model <model>  Model ID\ngrok-4\n"),
+    });
+    assert.equal(noise.authoritative, false);
+    assert.deepEqual(noise.models, []);
+
+    const failed = await probeCliModelCatalog("cli", "/mock/cli", {
+      homeDir,
+      execFileFn: (_bin, _args, _opts, cb) => cb(new Error("timeout")),
+    });
+    assert.equal(failed.authoritative, false);
+
+    const watched = getCliConfigPathsForWorker({ key: "cli", platform: "codebuddy" }, homeDir);
+    assert.ok(watched.some((p) => p.endsWith("settings.json")));
+    assert.ok(watched.some((p) => p.endsWith("entry_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.info")));
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});

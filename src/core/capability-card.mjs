@@ -53,12 +53,36 @@ export function specThinkingValues(spec) {
   return values.length ? values : undefined;
 }
 
+function explicitThinkingValues(raw) {
+  if (!Array.isArray(raw)) return [];
+  const values = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const id = normalizeThinkingLevel(typeof item === "string" ? item : item?.id, { strict: false });
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof item === "object" && item?.label != null
+      ? String(item.label).trim().slice(0, 80)
+      : "";
+    values.push(label ? { id, label } : { id });
+  }
+  return values;
+}
+
 function withStaticThinking(spec, id, extra = {}) {
-  const entry = { id, ...extra };
+  // 探测结果里显式给出的档位（含空数组）优先于清单上的静态档位，这样每个模型可以不一样。
+  const hasExplicit = Object.prototype.hasOwnProperty.call(extra, "thinking_values");
+  const { thinking_values: explicitRaw, ...rest } = extra;
+  const entry = { id, ...rest };
   if (isThinkingEmbeddedInModel(id, spec?.key || spec?.platform || "")) {
     return entry;
   }
   if (extra.options?.thinking === false || extra.options?.thinking_embedded === true) {
+    return entry;
+  }
+  if (hasExplicit) {
+    const values = explicitThinkingValues(explicitRaw);
+    if (values.length) entry.thinking_values = values;
     return entry;
   }
   const values = specThinkingValues(spec);
@@ -80,9 +104,11 @@ export function capabilityCardFromProbe(spec, probe) {
     seen.add(id);
     const label = typeof item === "object" && item?.label ? String(item.label).trim().slice(0, 120) : "";
     const options = typeof item === "object" && item?.options && typeof item.options === "object" ? item.options : null;
+    const hasThinking = typeof item === "object" && item !== null && Array.isArray(item.thinking_values);
     models.push(withStaticThinking(spec, id, {
       ...(label ? { label } : {}),
       ...(options ? { options } : {}),
+      ...(hasThinking ? { thinking_values: item.thinking_values } : {}),
     }));
   }
   const detected = String(probe?.detected_model || "").trim();
