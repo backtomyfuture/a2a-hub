@@ -13,6 +13,7 @@ import { assertCapabilityDispatch } from "../../core/capability-card.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { isScriptWorker, normalizeScriptApprovalPolicy } from "../../core/script-worker.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
+import { collectRegisteredFeishuTargets, normalizeWakeConfig } from "../../core/wake-channels.mjs";
 import { changedDeviceSyncedFields, DEVICE_SYNCED_FIELDS, isRemoteDeviceWorker } from "../../core/device-sync-fields.mjs";
 import {
   readJsonBody,
@@ -28,6 +29,7 @@ const PROTECTED_SELF_METADATA_KEYS = new Set([
   "output_mode",
   "approval_policy",
   "command",
+  "wake",
   "__proto__",
   "prototype",
   "constructor",
@@ -57,7 +59,7 @@ function buildOnboardingResponseFields({ hubUrl, agent, token, template }) {
 export async function handleAgentRoutes(ctx) {
   const {
     req, res, url, method, pathname, actor,
-    store, taskService, broker, webhooks, configDir, hubDeviceId, getHubUrl, formatAgentsPublicList,
+    store, taskService, broker, webhooks, wakeChannels, configDir, hubDeviceId, getHubUrl, formatAgentsPublicList,
   } = ctx;
   let m;
   if (method === "GET" && pathname === "/api/v1/templates") {
@@ -94,6 +96,18 @@ export async function handleAgentRoutes(ctx) {
       const chk = validateWebhookUrl(webhookUrl);
       if (!chk.ok) return sendError(res, 400, chk.error, "invalid_webhook_url");
     }
+    const rawWakeInput = body.wake !== undefined ? body.wake : body.metadata?.wake;
+    let initialMetadata = body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata) ? { ...body.metadata } : {};
+    if (rawWakeInput !== undefined) {
+      const wakeChk = normalizeWakeConfig(rawWakeInput, {
+        store,
+        webhookUrl,
+        allowedFeishuTargets: collectRegisteredFeishuTargets({ store, env: ctx.env || process.env }),
+      });
+      if (!wakeChk.ok) return sendError(res, 400, wakeChk.error, wakeChk.code || "invalid_wake_config");
+      if (wakeChk.value) initialMetadata.wake = wakeChk.value;
+      else delete initialMetadata.wake;
+    }
     if (body.default_model !== undefined && !isValidModelInput(body.default_model)) {
       return sendError(res, 400, `非法模型参数: ${String(body.default_model).slice(0, 40)}`, "invalid_model");
     }
@@ -128,6 +142,7 @@ export async function handleAgentRoutes(ctx) {
       webhook_url: webhookUrl,
       webhook_secret: String(body.webhook_secret || ""),
       webhook_header: String(body.webhook_header || tpl.webhook_header || "X-A2A-Signature"),
+      ...(Object.keys(initialMetadata).length > 0 ? { metadata: initialMetadata } : {}),
       enabled: body.enabled !== undefined ? Boolean(body.enabled) : true,
       issueToken: connectMode !== "mcp",
     });
@@ -234,6 +249,7 @@ export async function handleAgentRoutes(ctx) {
     const wasOnline = broker.isAgentOnline(existing);
     const updated = store.updateAgent(targetId, patch);
     store.touchAgentSeen(targetId, Date.now(), 0);
+    wakeChannels?.onAgentSeen?.(targetId);
     const mutedSchedules = store.listMutedScheduleIds(targetId);
     if (!wasOnline && updated.updated_at === existing.updated_at) {
       const seq = store.nextSeq();
@@ -280,6 +296,7 @@ export async function handleAgentRoutes(ctx) {
       }
       const patch = { ...body };
       delete patch.skills;
+      delete patch.wake;
       if (patch.default_model !== undefined) patch.default_model = String(patch.default_model ?? "").trim();
       if (patch.detected_model !== undefined) patch.detected_model = String(patch.detected_model ?? "").trim();
       if (patch.default_thinking !== undefined) {
@@ -293,6 +310,24 @@ export async function handleAgentRoutes(ctx) {
       }
       const existing = store.getAgent(agentId);
       if (!existing) return sendError(res, 404, "Agent 不存在", "not_found");
+      const hasWakePatch =
+        body.wake !== undefined ||
+        (body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata) && Object.prototype.hasOwnProperty.call(body.metadata, "wake"));
+      if (hasWakePatch) {
+        const rawWake = body.wake !== undefined ? body.wake : body.metadata.wake;
+        const effectiveWebhookUrl = patch.webhook_url !== undefined ? String(patch.webhook_url || "").trim() : String(existing.webhook_url || "").trim();
+        const wakeChk = normalizeWakeConfig(rawWake, {
+          store,
+          webhookUrl: effectiveWebhookUrl,
+          allowedFeishuTargets: collectRegisteredFeishuTargets({ store, env: ctx.env || process.env }),
+        });
+        if (!wakeChk.ok) return sendError(res, 400, wakeChk.error, wakeChk.code || "invalid_wake_config");
+        const incomingMeta = body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata) ? body.metadata : {};
+        const nextMeta = { ...(existing.metadata || {}), ...incomingMeta };
+        if (wakeChk.value) nextMeta.wake = wakeChk.value;
+        else delete nextMeta.wake;
+        patch.metadata = nextMeta;
+      }
       if (existing.kind === "controller") {
         return sendError(res, 400, "控制端请通过撤销授权接口管理，不可修改配置", "controller_forbidden");
       }
@@ -455,6 +490,16 @@ export async function handleAgentRoutes(ctx) {
     return sendJson(res, resTest.ok ? 200 : 400, { ok: resTest.ok, result: resTest });
   }
 
+  m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/wake-test$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (!requireOwner(res, actor)) return true;
+    const resTest =
+      wakeChannels && typeof wakeChannels.testAgentWake === "function"
+        ? await wakeChannels.testAgentWake(m[1])
+        : await webhooks.testAgentWebhook(m[1]);
+    return sendJson(res, resTest.ok ? 200 : 400, { ok: resTest.ok, result: resTest });
+  }
+
   m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/check$/.exec(pathname);
   if (method === "GET" && m) {
     const agentId = m[1];
@@ -462,6 +507,7 @@ export async function handleAgentRoutes(ctx) {
     const checked = taskService.checkAgentInbox(agentId);
     if (!checked) return sendError(res, 404, "Agent 不存在", "not_found");
     store.touchAgentSeen(agentId);
+    wakeChannels?.onAgentSeen?.(agentId);
     return sendJson(res, 200, checked);
   }
 
@@ -472,6 +518,7 @@ export async function handleAgentRoutes(ctx) {
     const ag = store.getAgent(agentId);
     if (!ag) return sendError(res, 404, "Agent 不存在", "not_found");
     store.touchAgentSeen(agentId);
+    wakeChannels?.onAgentSeen?.(agentId);
     const since = Number(url.searchParams.get("since") || 0);
     const rawTimeout = url.searchParams.get("timeout");
     const timeout = rawTimeout === null || rawTimeout === "" ? 30 : Math.max(0, Number(rawTimeout) || 0);
@@ -554,6 +601,7 @@ export async function handleAgentRoutes(ctx) {
     const full = url.searchParams.get("full") === "1" || url.searchParams.get("full") === "true";
     const includeWorking = url.searchParams.get("include_working") === "1" || url.searchParams.get("include_working") === "true";
     store.touchAgentSeen(agentId);
+    wakeChannels?.onAgentSeen?.(agentId);
     const resUpd = taskService.getLeaderUpdates(agentId, {
       sinceSeq: since,
       ackSeq: ack,

@@ -38,7 +38,7 @@ export function getAgentQueueDepthMap(store) {
   return map;
 }
 
-export function buildDispatchWarnings({ tasks = [], store, broker, now = Date.now() } = {}) {
+export function buildDispatchWarnings({ tasks = [], store, broker, wakeChannels = null, now = Date.now() } = {}) {
   if (!Array.isArray(tasks) || !tasks.length || !store || !broker) return [];
   const devMap = new Map(store.listDevices().map((d) => [d.id, d]));
   const queueMap = getAgentQueueDepthMap(store);
@@ -52,7 +52,11 @@ export function buildDispatchWarnings({ tasks = [], store, broker, now = Date.no
     const ag = store.getAgent(agentId);
     if (!ag) continue;
     const online = broker.isAgentOnline(ag, devMap, now);
-    if (!online) {
+    // 配有健康门铃唤醒通道的云端节点视为可达，派单时不误报离线告警
+    const reachable = typeof broker.isAgentReachable === "function"
+      ? broker.isAgentReachable(ag, devMap, now, wakeChannels)
+      : online;
+    if (!online && !reachable) {
       warnings.push(`${agentId} 当前离线（上次活跃：${formatAgo(ag.last_seen_at, now)}），任务已入队等待上线`);
     }
     const qDepth = Math.max(0, Number(queueMap.get(agentId) || 0) - 1);
@@ -102,6 +106,7 @@ export function buildHubBrief({
   store,
   broker,
   schedules = null,
+  wakeChannels = null,
   hubUrlResolver = null,
   notifier = null,
   configDir = null,
@@ -127,6 +132,11 @@ export function buildHubBrief({
 
   const enabledAgents = agents.filter((a) => a.enabled);
   const onlineAgents = enabledAgents.filter((a) => broker.isAgentOnline(a, devMap, now));
+  const reachableAgents = enabledAgents.filter((a) =>
+    typeof broker.isAgentReachable === "function"
+      ? broker.isAgentReachable(a, devMap, now, wakeChannels)
+      : broker.isAgentOnline(a, devMap, now)
+  );
 
   const _stmt = typeof store.stmt === "function" ? (sql) => store.stmt(sql) : (sql) => store.db.prepare(sql);
 
@@ -222,6 +232,20 @@ export function buildHubBrief({
       link: base ? `${base}/` : "",
     });
   }
+  const wakeSummary = wakeChannels && typeof wakeChannels.getHealthSummary === "function"
+    ? wakeChannels.getHealthSummary(now)
+    : null;
+  if (wakeSummary?.degraded_agents?.length) {
+    for (const d of wakeSummary.degraded_agents.slice(0, 5)) {
+      attentionItems.push({
+        kind: "wake.degraded",
+        agent_id: d.agent_id,
+        title: d.name || d.agent_id,
+        detail: d.last_error || "提醒通道异常",
+        link: base ? `${base}/` : "",
+      });
+    }
+  }
 
   const issueParts = [];
   if (pendingApprovalCount) issueParts.push(`待审批 ${pendingApprovalCount}`);
@@ -232,6 +256,9 @@ export function buildHubBrief({
   }
   if (offlineDevices.length) {
     issueParts.push(`离线设备 ${offlineDevices.length}（${offlineDevices.slice(0, 3).map((d) => d.name || d.id).join("、")}）`);
+  }
+  if (wakeSummary?.degraded > 0) {
+    issueParts.push(`提醒通道异常 ${wakeSummary.degraded}`);
   }
   if (failed24h) issueParts.push(`24h 失败 ${failed24h}`);
 
@@ -257,6 +284,7 @@ export function buildHubBrief({
     notify_on_source: notifyStatus.notify_on_source,
     notify_on_invalid: Boolean(notifyStatus.notify_on_invalid),
     ...(notifyStatus.notify_on_invalid && notifyStatus.notify_on_raw ? { notify_on_raw: notifyStatus.notify_on_raw } : {}),
+    ...(wakeSummary ? { wake_health: wakeSummary } : {}),
     counts: {
       pending_approvals: pendingApprovalCount,
       pending_questions: pendingQuestionCount,
@@ -267,7 +295,9 @@ export function buildHubBrief({
       devices_online: onlineDevices.length,
       devices_total: enabledDevices.length,
       agents_online: onlineAgents.length,
+      agents_reachable: reachableAgents.length,
       agents_total: enabledAgents.length,
+      wake_degraded: wakeSummary?.degraded || 0,
       schedules_abnormal: abnormalSchedules.length,
       schedules_total: scheduleList.length,
     },
@@ -277,9 +307,10 @@ export function buildHubBrief({
 }
 
 export class HubHealthMonitor {
-  constructor({ store, broker, envResolver = () => process.env } = {}) {
+  constructor({ store, broker, wakeChannels = null, envResolver = () => process.env } = {}) {
     this.store = store;
     this.broker = broker;
+    this.wakeChannels = wakeChannels;
     this.envResolver = envResolver;
     this._alertedOrphanAgents = new Set();
     this._alertedOfflineDevices = new Set();
@@ -421,8 +452,11 @@ export class HubHealthMonitor {
           this._alertedOfflineLeaders.delete(ag.id);
           continue;
         }
-        const online = this.broker.isAgentOnline(ag, devMap, now);
-        if (online) {
+        // 配有健康提醒通道的长周期 Leader 仍属可达，不误报失联
+        const reachable = typeof this.broker.isAgentReachable === "function"
+          ? this.broker.isAgentReachable(ag, devMap, now, this.wakeChannels)
+          : this.broker.isAgentOnline(ag, devMap, now);
+        if (reachable) {
           this._alertedOfflineLeaders.delete(ag.id);
           continue;
         }

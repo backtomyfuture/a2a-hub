@@ -158,7 +158,7 @@ function computeWorkerPresets() {
 }
 
 export async function handleDeviceRoutes(ctx) {
-  const { req, res, url, method, pathname, actor, store, broker, configDir, hubDeviceId, getHubUrl } = ctx;
+  const { req, res, url, method, pathname, actor, store, broker, wakeChannels, configDir, hubDeviceId, getHubUrl } = ctx;
   const routeEnv = ctx.env || process.env;
   let m;
   if (method === "GET" && pathname === "/api/v1/devices") {
@@ -643,10 +643,26 @@ export async function handleDeviceRoutes(ctx) {
       max_concurrent: clampMaxConcurrent(body.max_concurrent, undefined),
     });
     if (!synced) return sendError(res, 404, "设备不存在", "not_found");
+    if (body.capabilities && typeof broker.setDeviceCapabilities === "function") {
+      broker.setDeviceCapabilities(devId, body.capabilities);
+    }
     return sendJson(res, 200, {
       ok: true,
       ...synced,
     });
+  }
+
+  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/wake-results$/.exec(pathname);
+  if (method === "POST" && m) {
+    const devId = m[1];
+    if (actor.kind !== "owner" && (actor.kind !== "device" || actor.id !== devId)) {
+      return sendError(res, 403, "无权上报其他设备唤醒结果", "forbidden");
+    }
+    const body = await readJsonBody(req);
+    const rec = wakeChannels && typeof wakeChannels.recordDeviceWakeResult === "function"
+      ? wakeChannels.recordDeviceWakeResult(devId, body || {})
+      : { recorded: false };
+    return sendJson(res, 200, { ok: true, ...rec });
   }
 
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/poll$/.exec(pathname);

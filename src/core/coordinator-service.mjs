@@ -634,18 +634,20 @@ function clampFindingCoalesceMs(raw) {
 }
 
 export class CoordinatorService {
-  constructor(store, taskService, { fileStore = null, broker = null, findingCoalesceMs = DEFAULT_FINDING_COALESCE_MS } = {}) {
+  constructor(store, taskService, { fileStore = null, broker = null, wakeChannels = null, findingCoalesceMs = DEFAULT_FINDING_COALESCE_MS } = {}) {
     this.store = store;
     this.taskService = taskService;
     this.fileStore = fileStore;
     this.broker = broker;
+    this.wakeChannels = wakeChannels;
     this.findingCoalesceMs = clampFindingCoalesceMs(findingCoalesceMs);
     this._findingTimers = new Map();
   }
 
-  setDeps({ fileStore = null, broker = null, findingCoalesceMs } = {}) {
+  setDeps({ fileStore, broker, wakeChannels, findingCoalesceMs } = {}) {
     if (fileStore !== undefined) this.fileStore = fileStore;
     if (broker !== undefined) this.broker = broker;
+    if (wakeChannels !== undefined) this.wakeChannels = wakeChannels;
     if (findingCoalesceMs !== undefined) this.findingCoalesceMs = clampFindingCoalesceMs(findingCoalesceMs);
   }
 
@@ -706,6 +708,14 @@ export class CoordinatorService {
       return this.broker.isAgentOnline(agent, deviceMap, now);
     }
     return Boolean(agent?.last_seen_at && now - Number(agent.last_seen_at) < 90_000);
+  }
+
+  // 区分实时在线与可唤醒可达：允许长周期轮询但配有健康提醒通道的云端节点继续被 Coordinator 正常派单
+  _isAgentReachable(agent, deviceMap, now = Date.now()) {
+    if (this.broker && typeof this.broker.isAgentReachable === "function") {
+      return this.broker.isAgentReachable(agent, deviceMap, now, this.wakeChannels);
+    }
+    return this._isAgentOnline(agent, deviceMap, now);
   }
 
   _listAvailableSubAgents({ coordinatorAgentId, allowedAgents = null, taskCategory = "", now = Date.now() } = {}) {
@@ -809,6 +819,7 @@ export class CoordinatorService {
           name: sanitizeSingleLine(a.name || a.id, 40) || a.id,
           role: sanitizeSingleLine(a.role || "worker", 16) || "worker",
           online: this._isAgentOnline(a, devMap, now),
+          reachable: this._isAgentReachable(a, devMap, now),
           summary: sanitizeSingleLine(a.summary || "", 100),
           default_model: sanitizeSingleLine(a.default_model || "", 80),
           detected_model: sanitizeSingleLine(a.detected_model || "", 80),
@@ -1093,7 +1104,7 @@ export class CoordinatorService {
         const listAgentsCmd = isMcp ? "`a2a_list_agents`" : "`ah agents list`";
         lines.push(`- 可调度节点速查（完整模型列表见第 1 轮或 ${listAgentsCmd}）：`);
         for (const a of availableAgents) {
-          const statusStr = a.online ? "在线" : "离线";
+          const statusStr = a.online ? "在线" : a.reachable ? "可达(支持提醒唤醒)" : "离线";
           const defStr = a.default_model || (a.detected_model ? `跟随终端(${a.detected_model})` : "跟随终端默认");
           const thinkPart = a.default_thinking ? `/${a.default_thinking}` : "";
           const blockPart = a.blocking_constraints?.length ? ` | ⚠️ 阻断: ${a.blocking_constraints[0]}` : "";
@@ -1142,7 +1153,7 @@ export class CoordinatorService {
       lines.push("- 可调度节点清单（已启用）：");
       const MAX_GUIDANCE_MODELS = 16;
       for (const a of availableAgents) {
-        const statusStr = a.online ? "在线" : "离线";
+        const statusStr = a.online ? "在线" : a.reachable ? "可达(支持提醒唤醒)" : "离线";
         const capParts = [];
         let defStr = a.default_model || "跟随终端默认";
         if (!a.default_model && a.detected_model) defStr += ` (终端: ${a.detected_model})`;

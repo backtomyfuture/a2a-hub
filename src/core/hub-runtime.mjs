@@ -34,6 +34,7 @@ import { RunRuntime } from "./run-runtime.mjs";
 import { ScheduleService } from "./schedules.mjs";
 import { TaskService } from "./task-service.mjs";
 import { CapabilityTelemetry } from "./telemetry.mjs";
+import { WakeChannelScheduler } from "./wake-channels.mjs";
 import { WebhookDispatcher } from "./webhooks.mjs";
 import { WorkflowService } from "./workflow-service.mjs";
 import { DeviceDaemon } from "../client/device-daemon.mjs";
@@ -78,6 +79,7 @@ export function createInProcessDeviceClient({
   store,
   taskService,
   broker,
+  wakeChannels = null,
   fileStore,
   configDir,
   deviceId,
@@ -117,7 +119,21 @@ export function createInProcessDeviceClient({
         max_concurrent: clampMaxConcurrent(deviceMeta.max_concurrent, undefined),
       });
       if (!synced) throw makeHttpLikeError(404, "设备不存在", "not_found");
+      if (deviceMeta?.capabilities && typeof broker.setDeviceCapabilities === "function") {
+        broker.setDeviceCapabilities(devId, deviceMeta.capabilities);
+      }
       return { ok: true, ...synced };
+    },
+
+    async reportWakeResult(targetDeviceId, result = {}) {
+      const devId = String(targetDeviceId || deviceId);
+      if (devId !== deviceId) {
+        throw makeHttpLikeError(403, "无权上报其他设备唤醒结果", "forbidden");
+      }
+      if (wakeChannels && typeof wakeChannels.recordDeviceWakeResult === "function") {
+        return { ok: true, ...wakeChannels.recordDeviceWakeResult(devId, result) };
+      }
+      return { ok: true, recorded: false };
     },
 
     async pollDevice(targetDeviceId, {
@@ -498,7 +514,6 @@ export async function startHubRuntime({
       ? Number(rawCoalesceMs)
       : undefined;
   const taskService = new TaskService(store, { findingCoalesceMs });
-  taskService.setCoordinatorDeps({ fileStore, broker, findingCoalesceMs });
   const workflowService = new WorkflowService(store, taskService, { fileStore });
   const runRuntime = new RunRuntime({
     store,
@@ -516,6 +531,16 @@ export async function startHubRuntime({
   const webhooks = new WebhookDispatcher(store, { hubUrlResolver: resolvePublicUrl });
   // 审批相关开关在控制台可改（写 app.env），每次使用时重读，无需重启
   const resolveEnv = () => loadAppEnvCached(configDir, env);
+  // 门铃唤醒调度器接管运行期 webhook 与设备侧提醒，并复用防打扰状态机与双向唤醒
+  const wakeChannels = new WakeChannelScheduler({
+    store,
+    broker,
+    webhooks,
+    taskService,
+    envResolver: resolveEnv,
+    logger,
+  });
+  taskService.setCoordinatorDeps({ fileStore, broker, wakeChannels, findingCoalesceMs });
   const approvalLinks = new ApprovalLinkService({
     store,
     serverSecret,
@@ -568,7 +593,7 @@ export async function startHubRuntime({
     logger,
   });
   const schedules = new ScheduleService(store, taskService, { workflowService, envResolver: resolveEnv, serverSecret, logger });
-  const healthMonitor = new HubHealthMonitor({ store, broker, envResolver: resolveEnv });
+  const healthMonitor = new HubHealthMonitor({ store, broker, wakeChannels, envResolver: resolveEnv });
 
   store.setChangeHook((event) => {
     if (
@@ -581,7 +606,7 @@ export async function startHubRuntime({
       } catch {}
     }
     broker.publish(event);
-    webhooks.handleEvent(event);
+    wakeChannels.handleEvent(event);
     notifier.handleEvent(event);
     feishuApproval.handleEvent(event);
   });
@@ -644,6 +669,7 @@ export async function startHubRuntime({
     oauthService,
     fileStore,
     webhooks,
+    wakeChannels,
     notifier,
     schedules,
     healthMonitor,
@@ -728,6 +754,11 @@ export async function startHubRuntime({
     } catch (err) {
       logger?.error?.(`[a2a-hub] health monitor tick failed: ${err?.message || err}`);
     }
+    try {
+      wakeChannels.tick();
+    } catch (err) {
+      logger?.error?.(`[a2a-hub] wake channels tick failed: ${err?.message || err}`);
+    }
   }, 60_000);
   if (typeof staleTimer.unref === "function") staleTimer.unref();
 
@@ -784,6 +815,7 @@ export async function startHubRuntime({
           store,
           taskService,
           broker,
+          wakeChannels,
           fileStore,
           configDir,
           deviceId,
@@ -817,6 +849,7 @@ export async function startHubRuntime({
     clearInterval(maintenanceTimer);
     clearInterval(presenceTimer);
     taskService.coordinatorService?.stop?.();
+    wakeChannels.stop();
     schedules.abortInFlightChecks();
     fileRetention.stop();
     await feishuApproval.stop();
@@ -852,6 +885,7 @@ export async function startHubRuntime({
     oauthService,
     fileStore,
     webhooks,
+    wakeChannels,
     notifier,
     schedules,
     healthMonitor,

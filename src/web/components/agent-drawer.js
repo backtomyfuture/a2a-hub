@@ -320,27 +320,84 @@ export function renderAgentDrawer(root, refreshFn) {
                 </div>`
           }
 
-          <details class="adv-details">
-            <summary>高级连接与运行设置</summary>
+          <details class="adv-details" ${!isDeviceWorker && (agent.metadata?.wake?.enabled || agent.wake_health?.status === "degraded") ? "open" : ""}>
+            <summary>${!isDeviceWorker ? "新任务提醒与高级连接设置" : "高级连接与运行设置"}</summary>
             <div class="stack-md">
               ${
                 !isDeviceWorker
-                  ? `
+                  ? (() => {
+                      const curWake = agent.metadata?.wake && typeof agent.metadata.wake === "object" ? agent.metadata.wake : null;
+                      const hasWakeEnabled = Boolean(curWake?.enabled || agent.webhook_url);
+                      const wakeType = curWake?.enabled ? (curWake.type || "webhook") : agent.webhook_url ? "webhook" : "imessage";
+                      const devicesList = store.state?.devices || [];
+                      const macDevices = devicesList.filter((d) => d.platform === "darwin" || /darwin|mac/i.test(String(d.os_info || "")));
+                      const candidateDevices = macDevices.length ? macDevices : devicesList;
+                      const curVia = String(curWake?.via || (candidateDevices[0] ? `device:${candidateDevices[0].id}` : ""));
+                      const wakeHealth = agent.wake_health || null;
+                      return `
                 <label class="field">
-                  <span>新任务通知网址（Webhook URL，可选）</span>
-                  <input type="url" name="webhook_url" value="${escapeHtml(agent.webhook_url || "")}" placeholder="https://..." />
+                  <span>有新任务时怎么通知它</span>
+                  <select name="wake_mode" id="drawer-wake-mode">
+                    <option value="poll" ${!hasWakeEnabled ? "selected" : ""}>定时检查</option>
+                    <option value="wake" ${hasWakeEnabled ? "selected" : ""}>有任务时提醒它（推荐）</option>
+                  </select>
                 </label>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                <div id="drawer-wake-fields" class="stack-sm ${hasWakeEnabled ? "" : "hidden"}">
                   <label class="field">
-                    <span>签名密钥（留空保持不变）</span>
-                    <input type="password" name="webhook_secret" placeholder="${agent.webhook_has_secret ? "已设置 (" + escapeHtml(agent.webhook_secret_masked) + ")" : "未设置"}" />
+                    <span>提醒方式</span>
+                    <select name="wake_type" id="drawer-wake-type">
+                      <option value="imessage" ${wakeType === "imessage" ? "selected" : ""}>通过 Mac 信息 (iMessage) 提醒</option>
+                      <option value="webhook" ${wakeType === "webhook" ? "selected" : ""}>通过 Webhook 网址回调</option>
+                    </select>
                   </label>
-                  <label class="field">
-                    <span>安全校验请求头</span>
-                    <input type="text" name="webhook_header" value="${escapeHtml(agent.webhook_header || "X-A2A-Signature")}" />
-                  </label>
+                  <div id="drawer-wake-imessage-fields" class="stack-sm ${wakeType === "imessage" ? "" : "hidden"}">
+                    <label class="field">
+                      <span>由哪台 Mac 发送提醒</span>
+                      <select name="wake_via">
+                        ${
+                          candidateDevices.length
+                            ? candidateDevices
+                                .map((d) => {
+                                  const val = `device:${d.id}`;
+                                  const capReady = Boolean(d.capabilities?.imessage_wake_enabled);
+                                  const capLabel = capReady ? " · 已开启信息提醒" : " · 需在设备开启 AH_IMESSAGE_WAKE=1";
+                                  return `<option value="${escapeHtml(val)}" ${curVia === val ? "selected" : ""}>${escapeHtml(d.name || d.id)}${d.online ? "（在线" : "（离线"}${capLabel}）</option>`;
+                                })
+                                .join("")
+                            : `<option value="">暂无已连接的 Mac 设备</option>`
+                        }
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>接收提醒的联系人（Apple ID 邮箱或手机号）</span>
+                      <input type="text" name="wake_target" value="${escapeHtml(curWake?.target || "")}" placeholder="例如 +8613800138000 或 bot@icloud.com" />
+                    </label>
+                    <div class="muted" style="font-size:12px">仅发送简短提醒词，不含任务正文或附件；开启后可把定时检查间隔拉长到 60~240 分钟以节省 Token。</div>
+                  </div>
+                  <div id="drawer-wake-webhook-fields" class="stack-sm ${wakeType === "webhook" ? "" : "hidden"}">
+                    <label class="field">
+                      <span>新任务通知网址（Webhook URL）</span>
+                      <input type="url" name="webhook_url" value="${escapeHtml(agent.webhook_url || "")}" placeholder="https://..." />
+                    </label>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                      <label class="field">
+                        <span>签名密钥（留空保持不变）</span>
+                        <input type="password" name="webhook_secret" placeholder="${agent.webhook_has_secret ? "已设置 (" + escapeHtml(agent.webhook_secret_masked) + ")" : "未设置"}" />
+                      </label>
+                      <label class="field">
+                        <span>安全校验请求头</span>
+                        <input type="text" name="webhook_header" value="${escapeHtml(agent.webhook_header || "X-A2A-Signature")}" />
+                      </label>
+                    </div>
+                  </div>
+                  ${
+                    wakeHealth?.status === "degraded"
+                      ? `<div class="card" style="padding:8px 10px;background:var(--bg);font-size:12px;color:var(--warn, #b26a00)">⚠ 提醒通道异常：${escapeHtml(wakeHealth.last_error || "上次提醒未送达或超时未认领")}</div>`
+                      : ""
+                  }
                 </div>
-              `
+              `;
+                    })()
                   : agent.is_local_worker
                     ? `
                 <label class="field">
@@ -369,7 +426,7 @@ export function renderAgentDrawer(root, refreshFn) {
           <div class="row-between">
             <button type="submit" class="btn btn-primary">保存设置</button>
             <div class="row">
-              ${!isDeviceWorker && agent.webhook_url ? `<button type="button" class="btn btn-secondary btn-sm" id="drawer-test-webhook">测试通知连接</button>` : ""}
+              ${!isDeviceWorker && (agent.metadata?.wake?.enabled || agent.webhook_url) ? `<button type="button" class="btn btn-secondary btn-sm" id="drawer-test-wake">发一条测试提醒</button>` : ""}
               <button type="button" class="btn btn-danger btn-sm" id="drawer-delete-agent">删除</button>
             </div>
           </div>
@@ -596,10 +653,27 @@ export function renderAgentDrawer(root, refreshFn) {
     // 只读的同步字段不提交，避免远端 device-worker 因全量 payload 被服务端拒绝。
     for (const field of readonlyFields) delete patch[field];
     if (!isDeviceWorker) {
-      patch.webhook_url = String(fd.get("webhook_url") || "").trim();
-      patch.webhook_header = String(fd.get("webhook_header") || "X-A2A-Signature").trim();
-      const sec = String(fd.get("webhook_secret") || "");
-      if (sec) patch.webhook_secret = sec;
+      const wakeMode = String(fd.get("wake_mode") || "poll").trim();
+      const wakeType = String(fd.get("wake_type") || "imessage").trim();
+      if (wakeMode === "wake") {
+        if (wakeType === "imessage") {
+          patch.wake = {
+            enabled: true,
+            type: "imessage",
+            via: String(fd.get("wake_via") || "").trim(),
+            target: String(fd.get("wake_target") || "").trim(),
+          };
+        } else {
+          const whUrl = String(fd.get("webhook_url") || "").trim();
+          patch.webhook_url = whUrl;
+          patch.webhook_header = String(fd.get("webhook_header") || "X-A2A-Signature").trim();
+          const sec = String(fd.get("webhook_secret") || "");
+          if (sec) patch.webhook_secret = sec;
+          patch.wake = whUrl ? { enabled: true, type: "webhook" } : null;
+        }
+      } else {
+        patch.wake = null;
+      }
     } else if (agent.is_local_worker) {
       patch.cwd = String(fd.get("cwd") || "").trim();
       patch.command = String(fd.get("command") || "").trim();
@@ -615,12 +689,30 @@ export function renderAgentDrawer(root, refreshFn) {
     }
   });
 
-  root.querySelector("#drawer-test-webhook")?.addEventListener("click", async () => {
+  const syncDrawerWakeUi = () => {
+    const modeSel = root.querySelector("#drawer-wake-mode");
+    const typeSel = root.querySelector("#drawer-wake-type");
+    const wakeBox = root.querySelector("#drawer-wake-fields");
+    const imBox = root.querySelector("#drawer-wake-imessage-fields");
+    const whBox = root.querySelector("#drawer-wake-webhook-fields");
+    if (!modeSel || !wakeBox) return;
+    const isWake = modeSel.value === "wake";
+    wakeBox.classList.toggle("hidden", !isWake);
+    if (typeSel && imBox && whBox) {
+      imBox.classList.toggle("hidden", typeSel.value !== "imessage");
+      whBox.classList.toggle("hidden", typeSel.value !== "webhook");
+    }
+  };
+  root.querySelector("#drawer-wake-mode")?.addEventListener("change", syncDrawerWakeUi);
+  root.querySelector("#drawer-wake-type")?.addEventListener("change", syncDrawerWakeUi);
+
+  root.querySelector("#drawer-test-wake")?.addEventListener("click", async () => {
     try {
-      const res = await api.testWebhook(agent.id);
-      showToast(`Webhook 测试成功（HTTP ${res.result?.status || 200}，耗时 ${res.result?.latency_ms || 0}ms）`);
+      const res = await api.testWake(agent.id);
+      const ch = res.result?.channel === "imessage" ? "Mac 信息提醒" : "Webhook";
+      showToast(`${ch}测试提醒已送达（耗时 ${res.result?.latency_ms || 0}ms）`);
     } catch (err) {
-      showToast(`Webhook 测试失败：${err.message}`, true);
+      showToast(`测试提醒失败：${err.message}`, true);
     }
   });
 

@@ -12,7 +12,7 @@
   - **T3 Worker 可信文件夹白名单（`~/.t3/trusted-folders.json`）**：对于 T3 Worker（`platform === "t3"` 或 `key === "t3"`），若本机存在 `~/.t3/trusted-folders.json`（设置了环境变量 `T3CODE_HOME` 时为 `$T3CODE_HOME/trusted-folders.json`），a2a-hub 将**优先以该清单为准并忽略 `workspace_root`（含 `""`）**；仅当文件不存在时才回退上述 `workspace_root` 模式。非 T3 CLI Worker 始终只读 `workspace_root`，不受影响。
     - 格式要求（需保存为**无 BOM UTF-8**）：`{"version":1,"folders":[{"name":"my-repo","path":"~/code/my-repo"}]}`（允许跨父目录、自定义别名及忽略 UI 扩展字段；`folders: []` 表示显式关闭工作区暴露）。
     - 校验与安全边界：`name` 必填且复用工作区名称合法性校验，大小写不敏感重名时同名项全部跳过；`path` 只允许当前平台绝对路径或 `~/` 展开（禁止相对路径、`..` 与环境变量）；目标目录末端不得为符号链接，且每次执行无缓存重做 `lstat`+`realpath` 校验；文件损坏、不可读（如 `EACCES`/坏软链）、`version` 非法或非空清单全部条目被过滤为空时，均 **fail-closed 暴露空清单 `[]`（绝不回退 `workspace_root`）**，并在 `daemon` 日志与 `ah doctor` 输出 `[WARN]` 强告警。
-- `app.env`（`0600`）：机主 Token `AH_API_TOKEN`、公网基址 `AH_PUBLIC_URL`、默认定时时区 `AH_TIMEZONE`（默认固定为 `Asia/Shanghai`，不受宿主机或容器 `UTC` 时区影响）及外部告警推送环境变量：
+- `app.env`（`0600`）：机主 Token `AH_API_TOKEN`、公网基址 `AH_PUBLIC_URL`、默认定时时区 `AH_TIMEZONE`（默认固定为 `Asia/Shanghai`，不受宿主机或容器 `UTC` 时区影响）、Mac 本机信息提醒开关 `AH_IMESSAGE_WAKE=1`（默认关闭，仅在授权通过 Messages.app 发送云端助手任务提醒的 macOS 设备上显式开启）及外部告警推送环境变量：
   - `AH_FEISHU_WEBHOOK`
   - `AH_BARK_URL`
   - `AH_TELEGRAM_BOT_TOKEN` + `AH_TELEGRAM_CHAT_ID`

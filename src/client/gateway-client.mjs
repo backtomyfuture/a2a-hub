@@ -194,6 +194,10 @@ export class GatewayClient {
     }, opts);
   }
 
+  reportWakeResult(deviceId, result = {}, opts = {}) {
+    return this.post(`/api/v1/devices/${encodeURIComponent(deviceId)}/wake-results`, result, opts);
+  }
+
   pollDevice(deviceId, { since = 0, timeout = 35, mode = "full", activeTaskIds = [], seenSteerIds = [], signal = null } = {}) {
     const qs = new URLSearchParams({ since: String(since), timeout: String(timeout) });
     if (mode && mode !== "full") {
