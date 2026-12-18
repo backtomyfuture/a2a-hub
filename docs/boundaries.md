@@ -174,3 +174,5 @@
 2. **收口 `notify_rule` 为单条条件对象，多分支与跨渠道统一走 `receipt.notify`**：不再在 Hub 内维护多分支 `notify_rule[]` 数组引擎或继续叠加平台特化参数；多分支分级提醒与跨渠道通知统一收敛到脚本回执 `receipt.data.notify`（`urgency: "none" | "low" | "normal" | "high" | "urgent"`、`title`、`body`、`group` 及可选受控 `bark`），由 `ExternalNotifier.resolveUrgencyChannelOptions` 集中映射到各渠道格式，非 script Agent 产出 `urgent` 一律降级为 `high`。
 3. **单引擎与统一可观测边界**：定时/事件触发协作流的推送决策收口于 `WorkflowService._completeRun` / `_pauseRunWithError`（`Coordinator` 走同一 `evaluateScheduleNotification` 纯函数），绝不在 `RunRuntime` 等其他层复制第二套评估逻辑；所有评估结论与实际渠道 HTTP 状态统一持久化于 `workflow_runs.notify_audit_json`。
 4. **不在 Hub 内置脚本清单解析器或独立预览沙盒**：快捷命令接入继续保持「本机 AI 代配 + `ah workers add --kind script --test`」极简路径，不引入注释清单语法或冗余预览端点。
+
+> 脱敏边界补充（过程态 vs 终态）：过程态工作动态（`task_activities`）在入库、读回与唤醒拼装统一过 `redactSensitiveText`（`DeviceDaemon` 本机代理同步前置脱敏），仅作为防止凭据意外落盘/扩散的数据卫生兜底（非对抗恶意编码的安全边界）；终态产出（`complete` 回执、`receipt.data`、`input-required` 与 Script 输出）不做通用正则脱敏。

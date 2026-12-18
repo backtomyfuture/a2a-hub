@@ -35,6 +35,7 @@ import {
   prepareMarkdownAttachment,
   storeMarkdownAttachment,
 } from "./handoff.mjs";
+import { isExactHubFileUri, redactSensitiveText } from "./receipt.mjs";
 import { formatReceiptTransferLines, normalizeReceiptTransfer } from "./receipt-schema.mjs";
 import {
   collectTaskDeliverables,
@@ -2372,12 +2373,16 @@ export class CoordinatorService {
       if (Array.isArray(f.evidence)) {
         for (const ev of f.evidence) {
           if (!ev || typeof ev !== "object") continue;
-          const ref = sanitizeSingleLine(ev.uri || ev.url || ev.ref || "", 240);
-          const label = sanitizeSingleLine(ev.label || ev.name || ev.type || "ref", 60);
+          const rawEvRef = String(ev.uri || ev.url || ev.ref || "");
+          const safeEvRef = isExactHubFileUri(rawEvRef) ? rawEvRef : redactSensitiveText(rawEvRef);
+          const ref = escapeSubtaskFenceTags(sanitizeSingleLine(safeEvRef, 240));
+          const safeEvLabel = redactSensitiveText(ev.label || ev.name || ev.type || "ref");
+          const label = escapeSubtaskFenceTags(sanitizeSingleLine(safeEvLabel, 60));
           if (ref) evParts.push(`${label}(${ref})`);
         }
       }
-      const rawBody = String(f.body || "").trim();
+      // 先脱敏再按单条上限截断，确保唤醒正文、增量并入与超长附件在截断边界均无明文残留。
+      const rawBody = redactSensitiveText(String(f.body || "").trim());
       const boundedBody = perItemBodyLimit > 0 && rawBody.length > perItemBodyLimit
         ? `${rawBody.slice(0, perItemBodyLimit)}…`
         : rawBody;
@@ -2386,7 +2391,7 @@ export class CoordinatorService {
         escapeSubtaskFenceTags(boundedBody),
       ];
       if (evParts.length) {
-        innerLines.push(`证据：${escapeSubtaskFenceTags(evParts.join("、"))}`);
+        innerLines.push(`证据：${evParts.join("、")}`);
       }
       const block =
         `<untrusted-subtask-output nonce="${nonce}" activity_id="${fid}" task_id="${tid}">\n` +

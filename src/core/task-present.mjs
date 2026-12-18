@@ -1,6 +1,7 @@
 // 纯领域任务/线程/协作流展示与回执质量评估逻辑（供 TaskService、WorkflowService、HTTP 与 MCP 共用）。
 
 import { makeHttpError } from "./errors.mjs";
+import { redactActivityEvidence, redactSensitiveText } from "./receipt.mjs";
 import { normalizeReceiptTransfer } from "./receipt-schema.mjs";
 
 const ALLOWED_DELIVERABLE_TYPES = new Set(["pr", "doc", "link", "commit", "artifact"]);
@@ -364,8 +365,15 @@ export function resolveEffectiveFlowAction(task) {
 export function presentTaskActivity(activity) {
   if (!activity || typeof activity !== "object") return activity;
   const sourceType = activity.kind === "system" ? "system" : "agent_self_report";
+  // 读回侧再做幂等脱敏且不改入参，覆盖升级前已落库的历史明文记录。
+  const safeBody = typeof activity.body === "string" ? redactSensitiveText(activity.body) : activity.body;
+  const safeEvidence = Array.isArray(activity.evidence)
+    ? redactActivityEvidence(activity.evidence)
+    : activity.evidence;
   return {
     ...activity,
+    body: safeBody,
+    ...(Array.isArray(safeEvidence) ? { evidence: safeEvidence } : {}),
     source_type: sourceType,
     a2a_event: {
       type: "TaskStatusUpdateEvent",
@@ -377,7 +385,7 @@ export function presentTaskActivity(activity) {
         timestamp: activity.created_at,
         message: {
           role: "agent",
-          parts: [{ type: "text", text: activity.body || "" }],
+          parts: [{ type: "text", text: safeBody || "" }],
         },
       },
       metadata: {
@@ -386,7 +394,7 @@ export function presentTaskActivity(activity) {
         actor_id: activity.actor_id,
         kind: activity.kind,
         source_type: sourceType,
-        ...(Array.isArray(activity.evidence) && activity.evidence.length ? { evidence: activity.evidence } : {}),
+        ...(Array.isArray(safeEvidence) && safeEvidence.length ? { evidence: safeEvidence } : {}),
         ...(activity.dedupe_key ? { dedupe_key: activity.dedupe_key } : {}),
       },
     },
