@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+- **工作动态三层脱敏兜底与正则补洞（#192）**：
+  - `src/core/receipt.mjs` 补齐 `redactSensitiveText` 规则（PEM/PGP 私钥块、全部厂商/中台前缀改负向环视覆盖下划线紧邻形态并补 `ah_oc_`/`ah_login_`/`ASIA`/Stripe/Google/GitLab、URL Basic Auth 支持空用户名与密码含 `@` 且保护 `x-access-token:[REDACTED]@host` 不吞主机、`access[_-]?key(?:[_-]?id)?` 与全角冒号 `：`、裸值排除 `&`/`#` 保留查询串其他参数、以及支持中英文引号与限定 ASCII 凭据值的中文敏感键名规则），并导出严格小写匹配的 `isExactHubFileUri` 与递归浅拷贝 `redactActivityEvidence`。
+  - 落地三层脱敏兜底：`TaskService.reportActivity` / `_normalizeActivityEvidence` 在原文长度校验后、幂等比对与落库前先脱敏再截断（`evidence.type` 收口为白名单枚举、`evidence` 脱敏后二次校验 URL 合法性、不因 `[REDACTED]` 膨胀误拒 400，且在服务层兼容升级前存量明文行的同 `dedupe_key` 重试幂等不误报 409）；`CoordinatorService._buildFindingsSection` 与 `presentTaskActivity` 分别在唤醒拼装（含增量并入与超 6000 字 `.md` 附件）及读回侧幂等兜底覆盖存量脏库；`DeviceDaemon._handleReportHttp` 在转发 Hub 前对字符串 `body` 与数组 `evidence` 做本机前置脱敏（非对抗恶意编码的安全边界，不影响终态回执、`receipt.data` 与 Script 输出）。
+
 - **主力体验与生态扩展（#185 M3）**：
   - **T3 Code 纯旁路微脉搏**：`src/core/receipt.mjs` 导出 `sanitizePulseSummary` 并共享与 `bin/ah.mjs` 一致的敏感凭据脱敏规则（覆盖 `Bearer`/`Authorization`、`sk-`/`ghp_`/`ah_ag_`/`ah_dev_`/`ah_owner_` 与闭合/未闭合引号 KV），扩展 `parseT3ThreadShowOutput` 解析 `itemCount`、`runCount` 与 `snippet`（绝不用 `--messages 1` 切片长度冒充全量计数）；`DeviceDaemon` 新增完全独立于心跳续租的只读旁路采样控制器（`t3 thread show --json --messages 1`，默认 `15_000ms` 串行非重入，对续接任务与运行期 stdout 捕获线程号自动激活，慢查询/异常静默降级保旧快照并标 `stale: true`，任务退出立即清理计时器与在途子进程），经心跳写入 `tasks.progress_json.t3_pulse` 且零写 `task_activities`；Web 控制台线程视图导出 `renderTaskT3Pulse` 严格覆盖非 T3 隐藏、远程直达链接（防危险协议）、跨设备 loopback 降级本机指引、未获线程号中性等待与故障保旧快照 5 种状态，并对 `pending_request_count > 0` 采用中性「T3 有待处理请求」文案。
   - **云端 14 套模板补齐两档汇报指引与防滥报判据**：在 `src/templates/shared.mjs` 提炼 MCP（`a2a_report`）、`ah CLI`（`ah report`）与 HTTP REST（`/activities`）统一两档汇报与 `finding` 严格判据、`pending_instructions` 确认及「不改状态/不续租/不代批」边界，并同步接入 `autoclaw`、`gemini`、`amazon-quick`、`grok-bot`、`muse`、`xiaodou` 及全部定时/长轮询/Webhook HTTP 模板（严守 MCP 零 `curl`、零明文 Token 与现有契约）。

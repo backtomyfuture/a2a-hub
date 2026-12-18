@@ -605,37 +605,127 @@ function appendHintWithinLimit(baseMsg, hint, maxLen = 1000) {
   return `${cleanBase.slice(0, budget)}…\n${cleanHint}`;
 }
 
-// 敏感键名正则：支持常见带下划线/连字符前缀环境变量（如 AWS_SECRET_ACCESS_KEY / DB_PASSWORD / STRIPE_API_KEY），
-// 前缀段采用字符集互斥的分段写法避免 ReDoS 回溯，且不误伤 token_count / password_policy 等非凭据键。
-const SENSITIVE_KV_KEY_SRC = String.raw`(?<![A-Za-z0-9_-])(["']?(?:[A-Za-z0-9]{1,24}[_-]){0,6}(?:api[_-]?key|access[_-]?key|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization)["']?)`;
-const SENSITIVE_KV_DQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "gi");
-const SENSITIVE_KV_SQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "gi");
-const SENSITIVE_KV_UNCLOSED_DQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*\\\\?)$`, "gim");
-const SENSITIVE_KV_UNCLOSED_SQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gim");
-const SENSITIVE_KV_BARE_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=]\\s*)([^\\s"',}]{8,})`, "gi");
+// 敏感键名正则：支持常见带下划线/连字符前缀环境变量（如 AWS_SECRET_ACCESS_KEY / AWS_ACCESS_KEY_ID / DB_PASSWORD / STRIPE_API_KEY），
+// 前缀段采用字符集互斥的分段写法避免 ReDoS 回溯，且不误伤 token_count / password_policy / api_key_id 等非凭据键。
+const SENSITIVE_KV_KEY_INNER = String.raw`(?:[A-Za-z0-9]{1,24}[_-]){0,6}(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization)`;
+const SENSITIVE_KV_KEY_SRC = String.raw`(?<![A-Za-z0-9_-])(["']?${SENSITIVE_KV_KEY_INNER}["']?)`;
+const SENSITIVE_KV_DQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "gi");
+const SENSITIVE_KV_SQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "gi");
+const SENSITIVE_KV_UNCLOSED_DQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*\\\\?)$`, "gim");
+const SENSITIVE_KV_UNCLOSED_SQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gim");
+// URL 查询参数专用规则（紧邻 ? 或 &）：在 & / # 处停止，保留后续合法查询参数与锚点。
+const SENSITIVE_QUERY_KV_RE = new RegExp(`([?&])(${SENSITIVE_KV_KEY_INNER})(\\s*=\\s*)([^\\s"',}&#]{8,})`, "gi");
+// 非查询串裸值 KV：保留 # 与 & 在值内以免 password=Pa#ssw0rdLong / Passw0rd&extra123 漏脱敏；
+// 同时跳过前导 ?/&（由查询串规则处理）与紧随已脱敏 URL userinfo 的 `[REDACTED]@`（保护 @host/path 不被吞掉）。
+const SENSITIVE_KV_BARE_RE = new RegExp(`(?<![A-Za-z0-9_?&-])(["']?${SENSITIVE_KV_KEY_INNER}["']?)(\\s*[:=：]\\s*)(?!\\[REDACTED\\]@)([^\\s"',}]{8,})`, "gi");
 
-// 统一端侧敏感凭据脱敏（供 ah report 与 T3 微脉搏摘要复用，避免各处维护重复正则）。
+// 中文敏感键名规则：不加英文词边界以便紧邻中文正文生效；支持中英文引号（含空格与未闭合）及 ASCII 裸值，
+// 引号内限定为含字母数字的可打印 ASCII 凭据串并跳过 http(s) 链接，避免误伤常规中文自然语言说明。
+const SENSITIVE_ZH_KEY_SRC = String.raw`(["']?(?:数据库|登录|管理|接口|访问|鉴权|服务|用户|账号|账户)?(?:密码|口令|令牌|密钥)["']?)`;
+const SENSITIVE_ZH_DQ_RE = new RegExp(`${SENSITIVE_ZH_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "g");
+const SENSITIVE_ZH_SQ_RE = new RegExp(`${SENSITIVE_ZH_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "g");
+const SENSITIVE_ZH_CN_DQ_RE = new RegExp(`${SENSITIVE_ZH_KEY_SRC}(\\s*[:=：]\\s*)“([\\x20-\\x7e]*)”`, "g");
+const SENSITIVE_ZH_CN_CORNER_RE = new RegExp(`${SENSITIVE_ZH_KEY_SRC}(\\s*[:=：]\\s*)「([\\x20-\\x7e]*)」`, "g");
+const SENSITIVE_ZH_UNCLOSED_DQ_RE = new RegExp(`${SENSITIVE_ZH_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*\\\\?)$`, "gm");
+const SENSITIVE_ZH_UNCLOSED_SQ_RE = new RegExp(`${SENSITIVE_ZH_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gm");
+const SENSITIVE_ZH_UNCLOSED_CN_DQ_RE = new RegExp(`${SENSITIVE_ZH_KEY_SRC}(\\s*[:=：]\\s*)“([\\x20-\\x7e]*)$`, "gm");
+const SENSITIVE_ZH_UNCLOSED_CN_CORNER_RE = new RegExp(`${SENSITIVE_ZH_KEY_SRC}(\\s*[:=：]\\s*)「([\\x20-\\x7e]*)$`, "gm");
+const SENSITIVE_ZH_BARE_RE = new RegExp(`${SENSITIVE_ZH_KEY_SRC}(\\s*[:=：]\\s*)(?!\\[REDACTED\\]@)([A-Za-z0-9._~+/=!@$%^*#:-]{8,})`, "g");
+const ZH_QUOTED_SECRET_RE = /^[\x20-\x7e]{4,}$/;
+const HTTP_URL_PREFIX_RE = /^https?:\/\//i;
+const FILE_ID_EXACT_RE = /^[a-f0-9]{16,64}$/;
+// 与 src/store/files.mjs 的 FILE_ID_RE / parseHubFileUri 保持严格一致（仅认小写 scheme 与小写 hex ID）。
+const HUB_FILE_URI_EXACT_RE = /^hub:\/\/files\/[a-f0-9]{16,64}$/;
+
+function isZhQuotedSecret(val) {
+  const trimmed = String(val || "").trim();
+  return (
+    trimmed.length >= 4 &&
+    ZH_QUOTED_SECRET_RE.test(val) &&
+    /[A-Za-z0-9]/.test(trimmed) &&
+    !HTTP_URL_PREFIX_RE.test(trimmed)
+  );
+}
+
+export function isExactHubFileUri(value) {
+  return HUB_FILE_URI_EXACT_RE.test(String(value || "").trim());
+}
+
+// 端侧与 Hub 过程态动态/微脉搏共用的敏感凭据数据卫生兜底（非对抗恶意编码的加密边界）。
 export function redactSensitiveText(input) {
   return String(input || "")
-    // 优先整块脱敏 PEM 私钥（含日志被截断导致的未闭合块），避免被后续规则漏掉正文
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi, "[REDACTED]")
-    .replace(/\bah_(?:owner|dev|ag|tok|oa|or|rpt|hook|hk)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
-    .replace(/\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
-    .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, "[REDACTED]")
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED]")
-    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[REDACTED]")
-    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
-    // URL Basic Auth 密码段（有界 scheme + 排除路径分隔符，避免 ReDoS 且不误伤 https://host:8080/path@tag）
-    .replace(/\b([a-z][a-z0-9+.-]{0,15}:\/\/[^:\s/@/?#]+:)([^@\s/?#"'<>]+)(@)/gi, "$1[REDACTED]$3")
-    .replace(/\b(Authorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)([^\s"',}]{8,})/gi, "$1[REDACTED]")
+    // 优先整块脱敏 PEM/PGP 私钥（含日志被截断导致的未闭合块），避免被后续规则漏掉正文
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gi, "[REDACTED]")
+    // 厂商/中台前缀统一使用负向环视替代 \b，覆盖 export_ghp_... / key_sk-proj-... / token_ah_ag_... 等下划线紧邻前缀的场景
+    .replace(/(?<![A-Za-z0-9])ah_(?:owner|dev|ag|tok|oa|or|rpt|hook|hk|oc|login)_[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])[sr]k_(?:live|test)_[A-Za-z0-9]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, "[REDACTED]")
+    // URL Basic Auth 密码段：支持空用户名（redis://:pw@host）与密码含未编码 @（匹配至 authority 内最后一个 @），
+    // 有界 scheme + 排除路径分隔符避免 ReDoS 且不误伤 https://host:8080/path@tag
+    .replace(/\b([a-z][a-z0-9+.-]{0,15}:\/\/[^:\s/@?#"'<>]*:)([^\s/?#"'<>]+)(@[^@\s/?#"'<>]+)/gi, "$1[REDACTED]$3")
+    .replace(/\b(Authorization\s*[:=：]\s*(?:Bearer|Basic|Token)\s+)([^\s"',}]{8,})/gi, "$1[REDACTED]")
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, "Bearer [REDACTED]")
     .replace(SENSITIVE_KV_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]"` : m))
     .replace(SENSITIVE_KV_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]'` : m))
     // 未闭合引号（日志被截断的常见形态）：仅匹配同行直到行尾都没有对应闭合引号的值，不跨过同行已闭合键
     .replace(SENSITIVE_KV_UNCLOSED_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]` : m))
     .replace(SENSITIVE_KV_UNCLOSED_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]` : m))
-    .replace(SENSITIVE_KV_BARE_RE, "$1$2[REDACTED]");
+    .replace(SENSITIVE_QUERY_KV_RE, "$1$2$3[REDACTED]")
+    .replace(SENSITIVE_KV_BARE_RE, "$1$2[REDACTED]")
+    .replace(SENSITIVE_ZH_DQ_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}"[REDACTED]"` : m))
+    .replace(SENSITIVE_ZH_SQ_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}'[REDACTED]'` : m))
+    .replace(SENSITIVE_ZH_CN_DQ_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}“[REDACTED]”` : m))
+    .replace(SENSITIVE_ZH_CN_CORNER_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}「[REDACTED]」` : m))
+    .replace(SENSITIVE_ZH_UNCLOSED_DQ_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}"[REDACTED]` : m))
+    .replace(SENSITIVE_ZH_UNCLOSED_SQ_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}'[REDACTED]` : m))
+    .replace(SENSITIVE_ZH_UNCLOSED_CN_DQ_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}“[REDACTED]` : m))
+    .replace(SENSITIVE_ZH_UNCLOSED_CN_CORNER_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}「[REDACTED]` : m))
+    .replace(SENSITIVE_ZH_BARE_RE, (m, key, sep, val) => (HTTP_URL_PREFIX_RE.test(val) ? m : `${key}${sep}[REDACTED]`));
+}
+
+function redactEvidenceValue(val, key = "", depth = 0) {
+  if (typeof val === "string") {
+    if (key === "file_id" && FILE_ID_EXACT_RE.test(val)) return val;
+    if (isExactHubFileUri(val)) return val;
+    return redactSensitiveText(val);
+  }
+  if (!val || typeof val !== "object") return val;
+  // 达到递归深度上限时 fail-closed，避免深层嵌套对象原样放行明文。
+  if (depth >= 8) return "[REDACTED]";
+  if (Array.isArray(val)) {
+    return val.map((item) => redactEvidenceValue(item, "", depth + 1));
+  }
+  const next = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    next[k] = redactEvidenceValue(v, k, depth + 1);
+  }
+  return next;
+}
+
+// 校验活动正文长度上限：若上游客户端（ah report / DeviceDaemon 代理）已前置脱敏，
+// 允许因短凭据替换为 `[REDACTED]` 产生的受控膨胀（每处最多抵扣 9 字符，覆盖 1 字密码 -> 10 字占位），
+// 同时施加 2 倍硬上限防超大载荷进入正则。
+export function isActivityBodyWithinLimit(text, maxChars = 2000) {
+  const s = String(text ?? "");
+  const hardLimit = maxChars * 2;
+  if (s.length > hardLimit) return false;
+  if (s.length <= maxChars) return true;
+  const markerCount = (s.match(/\[REDACTED\]/g) || []).length;
+  return s.length - markerCount * 9 <= maxChars;
+}
+
+// 递归浅拷贝脱敏 activity evidence 中所有字符串字段（保留精确 file_id 与小写 hub://files/<id> 引用，不修改入参原对象）。
+export function redactActivityEvidence(evidence) {
+  if (!Array.isArray(evidence)) return evidence;
+  return evidence.map((item) => redactEvidenceValue(item, "", 0));
 }
 
 // 脱敏并规范化为单行短摘要（<= maxLen，默认 240），供 T3 微脉搏展示。

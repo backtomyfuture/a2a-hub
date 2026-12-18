@@ -31,6 +31,7 @@ import {
   stripUntrustedCoordinatorParams,
   summarizeThreadCoordinators,
 } from "./coordinator-service.mjs";
+import { isActivityBodyWithinLimit, redactActivityEvidence, redactSensitiveText } from "./receipt.mjs";
 import {
   normalizeReceiptSchema,
   normalizeReceiptTransfer,
@@ -54,6 +55,20 @@ export const MAX_STEERS_PER_TASK = 5;
 export const MAX_INSTRUCTIONS_PER_TASK = 20;
 export const MAX_ACTIVITY_BODY_CHARS = 2000;
 export const MAX_ACTIVITY_EVIDENCE_ITEMS = 10;
+// 严格收敛 evidence.type 为枚举白名单，堵住通过自由文本 type 字段带出短凭据的侧门。
+const ALLOWED_ACTIVITY_EVIDENCE_TYPES = new Set([
+  "link",
+  "url",
+  "file",
+  "ref",
+  "commit",
+  "symbol",
+  "path",
+  "doc",
+  "pr",
+  "artifact",
+  "note",
+]);
 
 function canonicalizeForIdemHash(val) {
   if (val === null || val === undefined) return null;
@@ -1190,7 +1205,8 @@ export class TaskService {
         if (!isOwner && this._isCrossContextFile(fileId, task.context_id, inputHubIdsOnTask)) {
           throw makeHttpError(`禁止在活动证据中引用其他上下文的附件: ${fileId}`, 403, "file_forbidden");
         }
-        const label = String(obj.label || obj.name || meta.name || "").trim().slice(0, 200);
+        const rawLabel = String(obj.label || obj.name || meta.name || "").slice(0, 1000);
+        const label = redactSensitiveText(rawLabel).trim().slice(0, 200);
         normalized.push({
           type: "file",
           file_id: meta.id,
@@ -1202,27 +1218,43 @@ export class TaskService {
         continue;
       }
 
-      const refStr = String(obj.url || obj.uri || obj.ref || obj.path || "").trim().slice(0, 400);
-      const labelStr = String(obj.label || obj.title || obj.name || "").trim().slice(0, 200);
-      if (!refStr && !labelStr) continue;
-      if (refStr && CONTROL_CHAR_RE.test(refStr)) {
+      const rawRef = String(obj.url || obj.uri || obj.ref || obj.path || "").slice(0, 2000).trim();
+      const rawLabel = String(obj.label || obj.title || obj.name || "").slice(0, 1000).trim();
+      if (!rawRef && !rawLabel) continue;
+      if (rawRef && CONTROL_CHAR_RE.test(rawRef)) {
         throw makeHttpError("evidence 包含非法控制字符", 400, "invalid_evidence");
       }
-      const compactScheme = refStr.replace(/[\u0000-\u0020\u007f]+/g, "");
+      const compactScheme = rawRef.replace(/[\u0000-\u0020\u007f]+/g, "");
       if (compactScheme && UNSAFE_SCHEME_RE.test(compactScheme)) {
         throw makeHttpError("evidence 包含不安全的链接协议", 400, "invalid_evidence");
       }
       const rawType = String(obj.type || "").trim().toLowerCase().slice(0, 32);
-      const type = rawType || (/^https?:\/\//i.test(refStr) ? "link" : "ref");
-      if ((type === "link" || type === "url") && refStr) {
+      const defaultType = /^https?:\/\//i.test(rawRef) ? "link" : "ref";
+      const type = ALLOWED_ACTIVITY_EVIDENCE_TYPES.has(rawType) ? rawType : defaultType;
+      if ((type === "link" || type === "url") && rawRef) {
         let parsedUrl = null;
         try {
-          parsedUrl = new URL(refStr);
+          parsedUrl = new URL(rawRef);
         } catch {
           parsedUrl = null;
         }
         if (!parsedUrl || (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:")) {
           throw makeHttpError("链接类 evidence 仅允许 http/https 协议", 400, "invalid_evidence");
+        }
+      }
+      // 先脱敏再截断，避免长文本或链接第 390 字处的令牌被截成半截明文残留。
+      const refStr = redactSensitiveText(rawRef).trim().slice(0, 400);
+      const labelStr = redactSensitiveText(rawLabel).trim().slice(0, 200);
+      if (!refStr && !labelStr) continue;
+      if ((type === "link" || type === "url") && refStr) {
+        let parsedSafeUrl = null;
+        try {
+          parsedSafeUrl = new URL(refStr);
+        } catch {
+          parsedSafeUrl = null;
+        }
+        if (!parsedSafeUrl || (parsedSafeUrl.protocol !== "http:" && parsedSafeUrl.protocol !== "https:")) {
+          throw makeHttpError("脱敏后的链接类 evidence 不是有效的 http/https 地址", 400, "invalid_evidence");
         }
       }
       normalized.push({
@@ -1264,9 +1296,11 @@ export class TaskService {
     if (!cleanBody) {
       throw makeHttpError("活动内容 body/text 不能为空", 400, "missing_body");
     }
-    if (cleanBody.length > MAX_ACTIVITY_BODY_CHARS) {
+    if (!isActivityBodyWithinLimit(cleanBody, MAX_ACTIVITY_BODY_CHARS)) {
       throw makeHttpError(`活动内容长度不能超过 ${MAX_ACTIVITY_BODY_CHARS} 字符`, 400, "body_too_long");
     }
+    // 长度校验完成后再脱敏，避免 [REDACTED] 膨胀误触发 400 或二次截断破坏闭合引号；dedupe_key 保持原文语义。
+    const safeBody = redactSensitiveText(cleanBody);
     const cleanDedupe = String(dedupeKey || dedupe_key || "").trim();
     if (cleanDedupe.length > 128) {
       throw makeHttpError("dedupe_key 长度不能超过 128 字符", 400, "invalid_dedupe_key");
@@ -1308,17 +1342,39 @@ export class TaskService {
 
       const normalizedEvidence = this._normalizeActivityEvidence(evidence, { task, actor, actorId: callerId });
       const rootTaskId = this.resolveRootTaskId(task);
-      const { activity, deduplicated } = this.store.appendTaskActivity({
-        task_id: task.id,
-        root_task_id: rootTaskId,
-        context_id: task.context_id,
-        actor_id: callerId,
-        claim_token: String(claimToken || storedToken || ""),
-        kind: normKind,
-        body: cleanBody,
-        evidence: normalizedEvidence,
-        dedupe_key: cleanDedupe,
-      });
+      let activity;
+      let deduplicated;
+      try {
+        ({ activity, deduplicated } = this.store.appendTaskActivity({
+          task_id: task.id,
+          root_task_id: rootTaskId,
+          context_id: task.context_id,
+          actor_id: callerId,
+          claim_token: String(claimToken || storedToken || ""),
+          kind: normKind,
+          body: safeBody,
+          evidence: normalizedEvidence,
+          dedupe_key: cleanDedupe,
+        }));
+      } catch (err) {
+        if (err?.code !== "dedupe_conflict" || !cleanDedupe) throw err;
+        // 兼容升级前已落库的存量明文动态：在不改 store 层的前提下将历史行按同一脱敏规则归一后重判幂等，
+        // 使跨越升级窗口的同 key 同原文重试命中 deduplicated:true，而非误报 409 dedupe_conflict。
+        const existingRow = this._stmt(
+          "SELECT id FROM task_activities WHERE task_id = ? AND dedupe_key = ?"
+        ).get(task.id, cleanDedupe);
+        const existingAct = existingRow ? this.store.getTaskActivityById(existingRow.id) : null;
+        if (!existingAct || existingAct.kind !== normKind) throw err;
+        const legacyBody = redactSensitiveText(existingAct.body);
+        const legacyEvidence = redactActivityEvidence(existingAct.evidence);
+        const sameLegacy =
+          legacyBody === safeBody &&
+          JSON.stringify(canonicalizeForIdemHash(legacyEvidence)) ===
+            JSON.stringify(canonicalizeForIdemHash(normalizedEvidence));
+        if (!sameLegacy) throw err;
+        activity = existingAct;
+        deduplicated = true;
+      }
 
       const prevProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
       const existingInsts = Array.isArray(prevProgress.pending_instructions) ? prevProgress.pending_instructions : [];
