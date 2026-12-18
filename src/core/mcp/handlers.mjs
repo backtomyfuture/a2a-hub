@@ -27,7 +27,6 @@ import { clampWaitSec, makeToolError } from "./util.mjs";
 function touchActorSeen(store, ctx, id = ctx.agentId) {
   if (!id || id === "owner" || ctx.actorKind === "controller") return;
   store.touchAgentSeen(id);
-  ctx.wakeChannels?.onAgentSeen?.(id);
 }
 
 // 公共长等待循环：统一管理截止时间、外部 AbortSignal 联动与 5 秒切片进度回调。
@@ -1040,6 +1039,9 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
   }
 
   if (toolName === "a2a_check_updates") {
+    if (ctx.agentId && ctx.agentId !== "owner" && ctx.actorKind !== "controller") {
+      ctx.wakeChannels?.onAgentSeen?.(ctx.agentId);
+    }
     // context_id 与 a2a_get_thread 用同一套只读校验，禁止无条件 getThread()。
     // 校验放在水位读写之前：无权时直接拒绝，不借这次调用推进任何 Leader 的水位。
     // 线程不存在时返回 thread: null，并且不确认、不推进调用者自己的水位，

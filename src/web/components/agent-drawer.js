@@ -669,10 +669,11 @@ export function renderAgentDrawer(root, refreshFn) {
           patch.webhook_header = String(fd.get("webhook_header") || "X-A2A-Signature").trim();
           const sec = String(fd.get("webhook_secret") || "");
           if (sec) patch.webhook_secret = sec;
-          patch.wake = whUrl ? { enabled: true, type: "webhook" } : null;
+          patch.wake = whUrl ? { enabled: true, type: "webhook" } : { enabled: false };
         }
       } else {
-        patch.wake = null;
+        // 显式写入 enabled:false，防止删掉 wake 后静默回退到旧版 webhook_url
+        patch.wake = { enabled: false };
       }
     } else if (agent.is_local_worker) {
       patch.cwd = String(fd.get("cwd") || "").trim();

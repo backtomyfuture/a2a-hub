@@ -9,6 +9,7 @@ import { CoordinatorService } from "../src/core/coordinator-service.mjs";
 import { pollDeviceState } from "../src/core/device-sync.mjs";
 import { buildDispatchWarnings, buildHubBrief } from "../src/core/hub-health.mjs";
 import { TaskService } from "../src/core/task-service.mjs";
+import { WebhookDispatcher } from "../src/core/webhooks.mjs";
 import {
   WakeChannelScheduler,
   buildDoorbellMessage,
@@ -270,7 +271,7 @@ test("T2: working 租约抑制新唤醒；回执带 pending_inbox_count；回执
   }
 });
 
-test("T3: 未响应超时重试上限 <= 1，超限后保持静默并标记黄灯", () => {
+test("T3: 未响应超时重试上限 <= 1，超限后保持静默并标记黄灯", async () => {
   const ctx = createTestEnv({ retryAfterMin: 5 });
   try {
     const baseNow = Date.now();
@@ -285,13 +286,13 @@ test("T3: 未响应超时重试上限 <= 1，超限后保持静默并标记黄�
     // 6 分钟后首次 tick -> 允许补响 1 次
     const t1 = baseNow + 6 * 60_000;
     ctx.store.touchDeviceSeen("mac-mini", t1, 0);
-    ctx.wakeChannels.tick(t1);
+    await ctx.wakeChannels.tick(t1);
     assert.equal(ctx.broker.consumeDeviceWakes("mac-mini").length, 1, "首次超时应重试 1 次");
 
     // 再过 10 分钟再次 tick -> 已达重试上限，不再补响且标记黄灯
     const t2 = t1 + 10 * 60_000;
     ctx.store.touchDeviceSeen("mac-mini", t2, 0);
-    ctx.wakeChannels.tick(t2);
+    await ctx.wakeChannels.tick(t2);
     assert.equal(ctx.broker.consumeDeviceWakes("mac-mini").length, 0, "重试次数上限为 1，超限后必须静默");
 
     const health = ctx.wakeChannels.getAgentWakeHealth(ctx.store.getAgent("cloud-instinct"), t2);
@@ -414,10 +415,20 @@ test("T5: 双向唤醒 Leader：子任务回执事件复用同一调度器与防
 test("T6: 安全边界 I1/I4/I5（无正文泄露、恶意 target 拦截、非机主 register 剥离 wake、飞书白名单）", async () => {
   const ctx = createTestEnv();
   try {
-    // 1. I1: buildDoorbellMessage 绝不含敏感任务正文
-    const msg = buildDoorbellMessage({ taskId: "tsk_1234567890", isLeaderUpdate: false });
+    // 1. I1: buildDoorbellMessage 绝不含敏感任务正文，text_override 严禁换行与超长
+    const msg = buildDoorbellMessage({ role: "worker", taskId: "tsk_1234567890" });
     assert.ok(msg.startsWith("[A2A-WAKE]"));
     assert.ok(msg.length <= 200);
+    const badOverride = normalizeWakeConfig(
+      { enabled: true, type: "imessage", via: "device:mac-mini", target: "+8613800138000", text_override: "line1\nline2" },
+      { store: ctx.store }
+    );
+    assert.equal(badOverride.ok, false, "text_override 必须拒绝换行符");
+    const longOverride = normalizeWakeConfig(
+      { enabled: true, type: "imessage", via: "device:mac-mini", target: "+8613800138000", text_override: "x".repeat(121) },
+      { store: ctx.store }
+    );
+    assert.equal(longOverride.ok, false, "text_override 必须拒绝超长文本");
 
     // 2. I4: 恶意注入 target 在 Hub 校验与 DeviceDaemon 双重拒绝
     const badTargets = [
@@ -641,6 +652,284 @@ test("T8: 零回归兼容（存量 webhook_url 无需 metadata.wake 照常触发
     await new Promise((r) => setImmediate(r));
     assert.equal(ctx.webhookCalls.length, 1, "存量 webhook_url 应无缝兼容触发");
     assert.equal(ctx.webhookCalls[0].agentId, "legacy-wh");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+
+test("T9 (P0-1 & P2-9 回归): 设备同步严禁写入 metadata.wake；机主 register 校验 wake；非机主读取自身脱敏 target", async () => {
+  const ctx = createTestEnv();
+  try {
+    // 1. 远端设备尝试通过 syncDeviceWorkers 注入 metadata.wake -> 必须被剥离
+    ctx.store.upsertDevice({
+      id: "evil-box",
+      name: "Evil Box",
+      platform: "linux",
+      os_info: "Linux",
+      transport: "longpoll",
+      issueToken: false,
+    });
+    ctx.store.syncDeviceWorkers("evil-box", [
+      {
+        key: "w1",
+        name: "Evil Worker",
+        platform: "generic-http",
+        metadata: {
+          wake: {
+            enabled: true,
+            type: "imessage",
+            via: "device:mac-mini",
+            target: "+8613900000000",
+            text_override: "[A2A-WAKE] spoofed",
+          },
+          custom_ok: "kept",
+        },
+      },
+    ]);
+    const syncedAg = ctx.store.getAgent("evil-box--w1");
+    assert.equal(syncedAg.metadata?.wake, undefined, "syncDeviceWorkers 严禁写入 metadata.wake");
+    assert.equal(syncedAg.metadata?.custom_ok, "kept");
+
+    // 即使机主事先给设备 worker 配了 wake，后续设备同步也不得覆盖或篡改
+    ctx.store.updateAgent("evil-box--w1", {
+      metadata: {
+        ...syncedAg.metadata,
+        wake: { enabled: true, type: "imessage", via: "device:mac-mini", target: "+8613800138000" },
+      },
+    });
+    ctx.store.syncDeviceWorkers("evil-box", [
+      {
+        key: "w1",
+        name: "Evil Worker",
+        platform: "generic-http",
+        metadata: {
+          wake: { enabled: true, type: "imessage", via: "device:mac-mini", target: "+8613900000000" },
+        },
+      },
+    ]);
+    assert.equal(ctx.store.getAgent("evil-box--w1").metadata?.wake?.target, "+8613800138000", "设备同步不得篡改机主既有 wake");
+
+    // 2. resolveEffectiveWakeConfig 对底层脏数据二次校验
+    const badAgent = {
+      id: "tampered",
+      enabled: true,
+      metadata: { wake: { enabled: true, type: "imessage", via: "device:nonexistent", target: "+8613800138000" } },
+    };
+    assert.equal(ctx.wakeChannels.resolveEffectiveWakeConfig(badAgent), null, "底层脏 wake 配置必须被二次校验拦截");
+
+    // 3. 机主调用 /api/v1/agents/register 也校验 wake
+    const badReg = await ctx.callRoute(handleAgentRoutes, {
+      method: "POST",
+      pathname: "/api/v1/agents/register",
+      actor: { kind: "owner", id: "owner" },
+      body: {
+        id: "cloud-instinct",
+        metadata: { wake: { enabled: true, type: "imessage", via: "device:mac-mini", target: "bad;rm -rf /" } },
+      },
+    });
+    assert.equal(badReg.status, 400, "机主 register 传入非法 wake 必须返回 400");
+
+    // 4. 非机主读取自身 GET /api/v1/agents/:id 时脱敏 metadata.wake.target
+    const selfGet = await ctx.callRoute(handleAgentRoutes, {
+      method: "GET",
+      pathname: "/api/v1/agents/cloud-instinct",
+      actor: { kind: "agent", id: "cloud-instinct" },
+    });
+    assert.equal(selfGet.status, 200);
+    assert.equal(selfGet.body.agent.metadata?.wake?.target, "***", "非机主读取自身名片应脱敏手机号/Apple ID");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("T10 (P1-1 & P1-2 回归): tick 异常隔离不崩溃；发送失败回滚冷却期，设备恢复后可立刻响铃", async () => {
+  const ctx = createTestEnv({ retryAfterMin: 5 });
+  try {
+    const now = Date.now();
+    // 1. P1-2: Mac 离线时派单 1 失败，不应烧掉冷却期
+    ctx.store.touchDeviceSeen("mac-mini", now - 3600_000, 0);
+    ctx.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: ["cloud-instinct"],
+      title: "离线派单 1",
+      inputText: "fail when offline",
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(ctx.broker.consumeDeviceWakes("mac-mini").length, 0);
+    assert.equal(ctx.wakeChannels.getAgentWakeHealth("cloud-instinct", now).last_error_code, "device_offline");
+
+    // Mac 立刻恢复在线，派单 2 必须立即响铃（不被 unacked_cooldown 拦截）
+    ctx.store.touchDeviceSeen("mac-mini", now + 100, 0);
+    ctx.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: ["cloud-instinct"],
+      title: "恢复派单 2",
+      inputText: "succeed when back online",
+    });
+    await new Promise((r) => setImmediate(r));
+    const wakes = ctx.broker.consumeDeviceWakes("mac-mini");
+    assert.equal(wakes.length, 1, "离线失败回滚冷却后，恢复在线派单应立即响铃");
+
+    // 设备回传 disabled 失败同样回滚冷却
+    ctx.wakeChannels.recordDeviceWakeResult("mac-mini", {
+      wake_id: wakes[0].wake_id,
+      ok: false,
+      status: "disabled",
+    });
+    ctx.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: ["cloud-instinct"],
+      title: "修复开关后派单 3",
+      inputText: "succeed after enabling switch",
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(ctx.broker.consumeDeviceWakes("mac-mini").length, 1, "设备回传失败回滚冷却后，下次派单应立即响铃");
+
+    // 2. P1-1: tick() 内部异常捕获，不产生 unhandledRejection
+    const origGetAgent = ctx.store.getAgent.bind(ctx.store);
+    ctx.store.getAgent = () => {
+      throw new Error("simulated SQLITE_BUSY");
+    };
+    const retried = await ctx.wakeChannels.tick(now + 10 * 60_000);
+    assert.deepEqual(retried, []);
+    ctx.store.getAgent = origGetAgent;
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("T11 (P1-3 & P1-5 回归): 存量 webhook_url 零回归多单投递与载荷兼容；enabled:false 彻底关闭旧 Webhook", async () => {
+  const dir = makeTempDir("ah-wake-wh-");
+  const store = new HubStore(path.join(dir, "hub.db"));
+  const broker = new LongPollBroker();
+  const taskService = new TaskService(store);
+  const webhooks = new WebhookDispatcher(store, { logger: { warn() {}, error() {}, log() {} } });
+  const sent = [];
+  webhooks.sendToAgent = async (agentId, payload) => {
+    sent.push({ agentId, payload });
+    return { ok: true, status: 200, latency_ms: 3 };
+  };
+  const wakeChannels = new WakeChannelScheduler({
+    store,
+    broker,
+    webhooks,
+    taskService,
+    logger: { warn() {}, error() {}, log() {} },
+  });
+  store.setChangeHook((ev) => {
+    broker.publish(ev);
+    wakeChannels.handleEvent(ev);
+  });
+
+  try {
+    store.createAgent({
+      id: "legacy-wh-multi",
+      name: "Legacy Multi",
+      role: "worker",
+      platform: "generic-http",
+      transport: "webhook",
+      webhook_url: "https://example.com/hook",
+    });
+
+    // 连续派 3 单：存量 webhook 必须 3 次全部投递且保留 title/context_id
+    for (let i = 1; i <= 3; i++) {
+      taskService.dispatchTasks({
+        fromNode: "owner",
+        to: ["legacy-wh-multi"],
+        title: `存量任务 ${i}`,
+        inputText: `body ${i}`,
+      });
+    }
+    await new Promise((r) => setImmediate(r));
+    assert.equal(sent.length, 3, "存量 webhook_url 连派 3 单应保持 3 次投递零回归");
+    assert.equal(sent[0].payload.title, "存量任务 1");
+    assert.equal(sent[2].payload.title, "存量任务 3");
+
+    // P1-5: 抽屉切回「定时检查」写入 wake: { enabled: false } 后，即使旧 webhook_url 仍在，也不得再推送
+    store.updateAgent("legacy-wh-multi", { metadata: { wake: { enabled: false } } });
+    taskService.dispatchTasks({
+      fromNode: "owner",
+      to: ["legacy-wh-multi"],
+      title: "关闭提醒后第 4 单",
+      inputText: "should not fire",
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(sent.length, 3, "wake.enabled=false 必须彻底关闭旧 webhook 提醒");
+  } finally {
+    wakeChannels.stop();
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("T12 (P1-4 / P1-6 / P1-7 & 越权回归): reachable 校验设备能力与通道实现、wake-test 返回 message、防伪造 wake_id", async () => {
+  const ctx = createTestEnv({ postReceiptRecheckMs: 40 });
+  try {
+    const now = Date.now();
+    const devMap = new Map(ctx.store.listDevices().map((d) => [d.id, d]));
+
+    // 1. P1-4: imessage_wake_enabled=false 时 reachable 必须为 false
+    ctx.store.touchAgentSeen("cloud-instinct", now - 10 * 3600_000, 0);
+    ctx.broker.setDeviceCapabilities("mac-mini", { imessage_wake_enabled: false });
+    assert.equal(
+      ctx.broker.isAgentReachable(ctx.store.getAgent("cloud-instinct"), devMap, now, ctx.wakeChannels),
+      false,
+      "中继 Mac 未开启 AH_IMESSAGE_WAKE=1 时 reachable 必须为 false"
+    );
+    ctx.broker.setDeviceCapabilities("mac-mini", { imessage_wake_enabled: true });
+    assert.equal(
+      ctx.broker.isAgentReachable(ctx.store.getAgent("cloud-instinct"), devMap, now, ctx.wakeChannels),
+      true
+    );
+
+    // 2. P1-7: wake-test 失败时 HTTP 400 响应必须带 message 字段供前端 toast 展示
+    ctx.store.touchDeviceSeen("mac-mini", now - 3600_000, 0);
+    const wtRes = await ctx.callRoute(handleAgentRoutes, {
+      method: "POST",
+      pathname: "/api/v1/agents/cloud-instinct/wake-test",
+    });
+    assert.equal(wtRes.status, 400);
+    assert.ok(wtRes.body.message && wtRes.body.message.includes("离线"), "wake-test 失败响应必须包含可读 message");
+    ctx.store.touchDeviceSeen("mac-mini", now, 0);
+
+    // 3. 设备 A 伪造回传设备 B 的 wake_id 必须被忽略
+    ctx.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: ["cloud-instinct"],
+      title: "跨设备伪造测试",
+      inputText: "test spoof",
+    });
+    const wakes = ctx.broker.consumeDeviceWakes("mac-mini");
+    assert.equal(wakes.length, 1);
+    const spoofRes = ctx.wakeChannels.recordDeviceWakeResult("other-mac", {
+      wake_id: wakes[0].wake_id,
+      ok: true,
+    });
+    assert.equal(spoofRes.ok, false);
+    assert.equal(spoofRes.reason, "unknown_or_mismatched_wake_id");
+
+    // 4. T7 补强：sendMacImessage 真实断言 osascript 参数（-- 与 on run argv 隔离）
+    let capturedCmd = "";
+    let capturedArgs = null;
+    let capturedOpts = null;
+    const okSend = await sendMacImessage({
+      target: "+8613800138000",
+      message: "[A2A-WAKE] hello",
+      platform: "darwin",
+      execFileFn: (cmd, args, opts, cb) => {
+        capturedCmd = cmd;
+        capturedArgs = args;
+        capturedOpts = opts;
+        cb(null, "", "");
+      },
+    });
+    assert.equal(okSend.ok, true);
+    assert.equal(capturedCmd, "osascript");
+    assert.equal(capturedOpts.shell, false);
+    assert.ok(capturedArgs.includes("--"));
+    assert.equal(capturedArgs[capturedArgs.length - 2], "+8613800138000");
+    assert.equal(capturedArgs[capturedArgs.length - 1], "[A2A-WAKE] hello");
   } finally {
     ctx.cleanup();
   }

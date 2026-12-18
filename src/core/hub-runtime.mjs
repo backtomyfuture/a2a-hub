@@ -754,11 +754,11 @@ export async function startHubRuntime({
     } catch (err) {
       logger?.error?.(`[a2a-hub] health monitor tick failed: ${err?.message || err}`);
     }
-    try {
-      wakeChannels.tick();
-    } catch (err) {
-      logger?.error?.(`[a2a-hub] wake channels tick failed: ${err?.message || err}`);
-    }
+    void Promise.resolve()
+      .then(() => wakeChannels.tick())
+      .catch((err) => {
+        logger?.error?.(`[a2a-hub] wake channels tick failed: ${err?.message || err}`);
+      });
   }, 60_000);
   if (typeof staleTimer.unref === "function") staleTimer.unref();
 

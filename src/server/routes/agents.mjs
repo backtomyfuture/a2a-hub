@@ -236,10 +236,29 @@ export async function handleAgentRoutes(ctx) {
         if (k === "__proto__" || k === "prototype" || k === "constructor") continue;
         safeIncomingMeta[k] = v;
       }
+      if (isOwnerActor && Object.prototype.hasOwnProperty.call(safeIncomingMeta, "wake")) {
+        const normWake = normalizeWakeConfig(safeIncomingMeta.wake, {
+          store,
+          webhookUrl: existing.webhook_url || "",
+          env: typeof envResolver === 'function' ? envResolver() : process.env,
+          allowedFeishuTargets: collectRegisteredFeishuTargets({ store, env: typeof envResolver === 'function' ? envResolver() : process.env }),
+        });
+        if (!normWake.ok) {
+          return sendError(res, 400, normWake.error, normWake.code || "invalid_wake_config");
+        }
+        if (normWake.value === null) {
+          delete safeIncomingMeta.wake;
+        } else {
+          safeIncomingMeta.wake = normWake.value;
+        }
+      }
       const nextMeta = {
         ...(existing.metadata || {}),
         ...safeIncomingMeta,
       };
+      if (isOwnerActor && Object.prototype.hasOwnProperty.call(incomingMeta, "wake") && (incomingMeta.wake === null || incomingMeta.wake === false)) {
+        delete nextMeta.wake;
+      }
       if (reportedDetectedThinking !== undefined) {
         if (reportedDetectedThinking) nextMeta.detected_thinking = reportedDetectedThinking;
         else delete nextMeta.detected_thinking;
@@ -273,9 +292,19 @@ export async function handleAgentRoutes(ctx) {
         actor.kind === "owner" && ag.kind !== "device-worker" && typeof store.listOAuthGrants === "function"
           ? store.listOAuthGrants({ actorKind: "agent", actorId: ag.id }).map(serializeOAuthGrantSummary)
           : undefined;
+      let safeAgent = ag;
+      if (actor.kind !== "owner" && ag.metadata?.wake && typeof ag.metadata.wake === "object" && ag.metadata.wake.target) {
+        safeAgent = {
+          ...ag,
+          metadata: {
+            ...ag.metadata,
+            wake: { ...ag.metadata.wake, target: "***" },
+          },
+        };
+      }
       return sendJson(res, 200, {
         ok: true,
-        agent: oauthGrants ? { ...ag, oauth_grants: oauthGrants } : ag,
+        agent: oauthGrants ? { ...safeAgent, oauth_grants: oauthGrants } : safeAgent,
       });
     }
     if (method === "PATCH") {
@@ -410,6 +439,7 @@ export async function handleAgentRoutes(ctx) {
       const ok = store.deleteAgent(agentId);
       if (!ok) return sendError(res, 404, "Agent 不存在", "not_found");
       ctx.oauthService?.clearGraceCacheForActor?.(agentId);
+      wakeChannels?.cleanupAgent?.(agentId);
       if (hubDeviceId && existing?.kind === "device-worker" && existing.device_id === hubDeviceId) {
         const workers = loadWorkersJson(configDir).filter((w) => w && w.key !== existing.worker_key);
         saveWorkersJson(configDir, workers);
@@ -497,7 +527,16 @@ export async function handleAgentRoutes(ctx) {
       wakeChannels && typeof wakeChannels.testAgentWake === "function"
         ? await wakeChannels.testAgentWake(m[1])
         : await webhooks.testAgentWebhook(m[1]);
-    return sendJson(res, resTest.ok ? 200 : 400, { ok: resTest.ok, result: resTest });
+    return sendJson(res, resTest.ok ? 200 : 400, {
+      ok: resTest.ok,
+      ...(resTest.ok
+        ? {}
+        : {
+            message: resTest.error || resTest.error_code || "提醒测试失败",
+            error_code: resTest.error_code || "wake_test_failed",
+          }),
+      result: resTest,
+    });
   }
 
   m = /^\/api\/v1\/agents\/([A-Za-z0-9._-]+)\/check$/.exec(pathname);

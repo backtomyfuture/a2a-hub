@@ -257,6 +257,7 @@ export class WakeChannelScheduler {
     if (!st) {
       st = {
         wake_sent_at: 0,
+        last_seen_ms: 0,
         unacked_retry_count: 0,
         last_trigger: "",
         last_status: "idle",
@@ -279,30 +280,25 @@ export class WakeChannelScheduler {
     const raw = agent.metadata?.wake;
     if (raw && typeof raw === "object" && !Array.isArray(raw)) {
       if (raw.enabled === false) return null;
-      const type = String(raw.type || "").trim().toLowerCase();
-      if (!VALID_WAKE_TYPES.has(type)) return null;
+      // I4/I5 二次校验：即使底层记录被异常写入，消费前仍强制经过 normalizeWakeConfig 白名单校验
+      const wh = typeof this.store?.getAgentWebhookSecret === "function"
+        ? this.store.getAgentWebhookSecret(agent.id)
+        : null;
+      const norm = normalizeWakeConfig(raw, {
+        store: this.store,
+        webhookUrl: wh?.url || "",
+      });
+      if (!norm.ok || !norm.value || !norm.value.enabled) return null;
       return {
-        enabled: true,
-        type,
-        via: String(raw.via || (type === "imessage" ? "" : "hub")).trim(),
-        target: String(raw.target || "").trim(),
-        retry_after_min: Math.max(1, Math.min(60, Number(raw.retry_after_min || DEFAULT_WAKE_RETRY_AFTER_MIN) || DEFAULT_WAKE_RETRY_AFTER_MIN)),
-        text_override: raw.text_override ? String(raw.text_override) : null,
-        subject_tag: raw.subject_tag ? String(raw.subject_tag) : "[A2A-WAKE]",
+        ...norm.value,
         legacy_webhook: false,
       };
     }
-    // I7 向后兼容：未配置 metadata.wake 但配置了旧版 webhook_url（或测试桩覆盖了 sendToAgent）的 Agent 自动纳入统一门铃体系
+    // I7 向后兼容：未配置 metadata.wake 但配置了旧版 webhook_url 的 Agent 自动纳入健康度与测试支持
     const wh = typeof this.store?.getAgentWebhookSecret === "function"
       ? this.store.getAgentWebhookSecret(agent.id)
       : null;
-    const hasCustomWebhookSender = Boolean(
-      this.webhooks &&
-      typeof this.webhooks.sendToAgent === "function" &&
-      this.webhooks.constructor?.prototype?.sendToAgent &&
-      this.webhooks.sendToAgent !== this.webhooks.constructor.prototype.sendToAgent
-    );
-    if ((wh && wh.url) || hasCustomWebhookSender) {
+    if (wh && wh.url) {
       return {
         enabled: true,
         type: "webhook",
@@ -344,15 +340,15 @@ export class WakeChannelScheduler {
     let lastError = st?.last_error || "";
     let lastErrorCode = st?.last_error_code || "";
 
-    // 若上次响铃后对方已重新活跃，自动清除 unacked_retry 黄色告警
-    const lastSeen = Number(ag.last_seen_at || 0);
+    // 若上次响铃后对方已重新活跃，自动清除 unacked_retry 黄色告警（结合内存 last_seen_ms 避免 10 秒节流窗口）
+    const lastSeen = Math.max(Number(ag.last_seen_at || 0), Number(st?.last_seen_ms || 0));
     if (st && st.wake_sent_at > 0 && lastSeen >= st.wake_sent_at && st.last_error_code === "unacked_retry") {
       health = "ok";
       lastError = "";
       lastErrorCode = "";
     }
 
-    // iMessage 通道额外检查宿主机 Mac 在线态与本地显式开启状态
+    // I6：按通道核验真实可达条件（iMessage 需设备在线且显式开启开关；Webhook 需有效 URL；未实现通道不可判可达）
     if (cfg.type === "imessage") {
       const devId = parseDeviceVia(cfg.via);
       const dev = devId ? (deviceMap?.get?.(devId) || this.store?.getDevice?.(devId)) : null;
@@ -363,6 +359,34 @@ export class WakeChannelScheduler {
           lastErrorCode = "device_offline";
           lastError = dev ? `中继 Mac 设备「${dev.name || dev.id}」当前离线` : `中继 Mac 设备 ${devId} 不存在`;
         }
+      } else {
+        const caps = typeof this.broker?.getDeviceCapabilities === "function"
+          ? this.broker.getDeviceCapabilities(devId)
+          : null;
+        if (caps?.imessage_wake_enabled !== true) {
+          health = "degraded";
+          if (!lastErrorCode) {
+            lastErrorCode = "disabled";
+            lastError = `中继 Mac 设备「${dev.name || dev.id}」未开启本地 iMessage 提醒开关（AH_IMESSAGE_WAKE=1）`;
+          }
+        }
+      }
+    } else if (cfg.type === "webhook") {
+      const wh = typeof this.store?.getAgentWebhookSecret === "function"
+        ? this.store.getAgentWebhookSecret(ag.id)
+        : null;
+      if (!wh || !wh.url) {
+        health = "degraded";
+        if (!lastErrorCode) {
+          lastErrorCode = "missing_webhook_url";
+          lastError = "未配置有效的 Webhook 推送地址";
+        }
+      }
+    } else {
+      health = "degraded";
+      if (!lastErrorCode) {
+        lastErrorCode = "channel_not_implemented";
+        lastError = `${cfg.type} 唤醒通道尚未启用`;
       }
     }
 
@@ -481,14 +505,15 @@ export class WakeChannelScheduler {
     return { hasWork: false, role: agent.role || "worker", pendingInbox: 0, pendingUpdates: 0 };
   }
 
-  // 当 Agent 主动拉取收件箱、认领任务或拉取更新时调用：重置未确认重试计数并取消 15 秒复查。
+  // 当 Agent 主动拉取收件箱、认领任务或拉取更新时调用：更新内存活跃时间戳、重置未确认重试计数并取消 15 秒复查。
   onAgentSeen(agentId, now = Date.now()) {
     const id = String(agentId || "").trim();
     if (!id) return;
     this.cancelPostReceiptRecheck(id);
     const st = this._states.get(id);
     if (!st) return;
-    if (st.wake_sent_at > 0 && now >= st.wake_sent_at) {
+    st.last_seen_ms = Math.max(Number(st.last_seen_ms || 0), Number(now || Date.now()));
+    if (st.wake_sent_at > 0 && st.last_seen_ms >= st.wake_sent_at) {
       st.unacked_retry_count = 0;
       if (st.last_error_code === "unacked_retry") {
         st.health = "ok";
@@ -497,6 +522,13 @@ export class WakeChannelScheduler {
         st.last_status = "ok";
       }
     }
+  }
+
+  cleanupAgent(agentId) {
+    const id = String(agentId || "").trim();
+    if (!id) return;
+    this.cancelPostReceiptRecheck(id);
+    this._states.delete(id);
   }
 
   cancelPostReceiptRecheck(agentId) {
@@ -508,7 +540,7 @@ export class WakeChannelScheduler {
     }
   }
 
-  // I3：提交终态回执后若收件箱仍有排队任务，延迟 15 秒复查；若期间已认领则取消，否则响铃一次。
+  // I3：提交终态回执后若收件箱仍有排队任务或 Leader 仍有未读回执更新，延迟 15 秒复查；若期间已认领/拉取则取消，否则响铃一次。
   schedulePostReceiptRecheck(agentId, { delayMs = this.postReceiptRecheckMs } = {}) {
     const id = String(agentId || "").trim();
     if (!id) return false;
@@ -516,7 +548,11 @@ export class WakeChannelScheduler {
     if (!agent || !agent.enabled) return false;
     const cfg = this.resolveEffectiveWakeConfig(agent);
     if (!cfg || !cfg.enabled) return false;
-    if (this.countPendingInbox(id) <= 0) {
+    if (cfg.legacy_webhook && typeof this.webhooks?.handleEvent === "function") {
+      return false;
+    }
+    const work = this._hasPendingWork(agent);
+    if (!work.hasWork) {
       this.cancelPostReceiptRecheck(id);
       return false;
     }
@@ -524,7 +560,10 @@ export class WakeChannelScheduler {
     const waitMs = Math.max(0, Number(delayMs ?? this.postReceiptRecheckMs));
     const timer = setTimeout(() => {
       this._recheckTimers.delete(id);
-      void this.evaluateAndWake(id, { trigger: "post_receipt" }).catch((err) => {
+      void this.evaluateAndWake(id, {
+        trigger: "post_receipt",
+        forLeaderUpdate: work.role === "leader",
+      }).catch((err) => {
         this.logger?.warn?.(`[wake-channels] post-receipt recheck failed (${id}): ${err?.message || err}`);
       });
     }, waitMs);
@@ -556,6 +595,10 @@ export class WakeChannelScheduler {
     if (!cfg || !cfg.enabled) {
       return { ok: false, skipped: true, reason: "wake_not_configured", error: "该 Agent 未启用唤醒提醒" };
     }
+    // I7 零回归：存量仅配 webhook_url 且未显式配置 metadata.wake 的 Agent，事件投递已完整委托给 WebhookDispatcher.handleEvent
+    if (!bypassGuards && cfg.legacy_webhook && typeof this.webhooks?.handleEvent === "function") {
+      return { ok: true, skipped: true, reason: "legacy_webhook_delegated" };
+    }
 
     const st = this._getState(id);
     let roleForMsg = forLeaderUpdate ? "leader" : "worker";
@@ -581,7 +624,7 @@ export class WakeChannelScheduler {
         cfg.type === "webhook" &&
         Boolean(event?.runId) &&
         ["workflow.completed", "workflow.confirm_required", "workflow.paused_error"].includes(event?.type);
-      const lastSeen = Number(agent.last_seen_at || 0);
+      const lastSeen = Math.max(Number(agent.last_seen_at || 0), Number(st.last_seen_ms || 0));
       if (st.wake_sent_at > 0 && lastSeen >= st.wake_sent_at) {
         st.unacked_retry_count = 0;
         if (st.last_error_code === "unacked_retry") {
@@ -604,7 +647,15 @@ export class WakeChannelScheduler {
       }
     }
 
-    // 在实际异步发送前同步记录状态，防并发连发 4 单瞬间击穿防骚扰（T1）
+    // 在实际异步发送前同步记录状态，防并发连发 4 单瞬间击穿防骚扰（T1）；同时保留快照以便发送失败时回滚冷却（P1-2）
+    const prevSnapshot = !bypassGuards
+      ? {
+          wake_sent_at: st.wake_sent_at,
+          last_trigger: st.last_trigger,
+          unacked_retry_count: st.unacked_retry_count,
+        }
+      : null;
+
     if (!bypassGuards) {
       st.wake_sent_at = now;
       st.last_trigger = isUnackedRetry ? "unacked_retry" : trigger;
@@ -624,11 +675,12 @@ export class WakeChannelScheduler {
       event,
       isTest: bypassGuards,
       isUnackedRetry,
+      prevSnapshot,
       now,
     });
   }
 
-  async _dispatchChannel(agent, cfg, { role = "worker", taskId = "", event = null, isTest = false, isUnackedRetry = false, now = Date.now() } = {}) {
+  async _dispatchChannel(agent, cfg, { role = "worker", taskId = "", event = null, isTest = false, isUnackedRetry = false, prevSnapshot = null, now = Date.now() } = {}) {
     const st = this._getState(agent.id);
     const message = buildDoorbellMessage({
       role,
@@ -639,7 +691,7 @@ export class WakeChannelScheduler {
 
     if (cfg.type === "webhook") {
       if (!this.webhooks) {
-        this._markFailure(st, "no_webhook_dispatcher", "Webhook 派发器未就绪", now);
+        this._markFailure(st, "no_webhook_dispatcher", "Webhook 派发器未就绪", now, { rollbackSnapshot: prevSnapshot });
         return { ok: false, channel: "webhook", error_code: "no_webhook_dispatcher", error: "Webhook 派发器未就绪" };
       }
       // 严守 I1：Webhook 门铃载荷仅含元事件与固定唤醒句，绝不塞入任务正文/附件/凭据；
@@ -679,7 +731,7 @@ export class WakeChannelScheduler {
         this._markSuccess(st, { latencyMs: res.latency_ms ?? null, isUnackedRetry, now });
       } else {
         const errCode = res.status >= 500 ? `http_${res.status}` : (res.reason || "webhook_failed");
-        this._markFailure(st, errCode, res.error || "Webhook 投递失败", now, { latencyMs: res.latency_ms ?? null });
+        this._markFailure(st, errCode, res.error || "Webhook 投递失败", now, { latencyMs: res.latency_ms ?? null, rollbackSnapshot: prevSnapshot });
       }
       return { ...res, channel: "webhook" };
     }
@@ -688,13 +740,13 @@ export class WakeChannelScheduler {
       const devId = parseDeviceVia(cfg.via);
       const targetCheck = validateImessageTarget(cfg.target);
       if (!targetCheck.ok) {
-        this._markFailure(st, targetCheck.code || "invalid_target", targetCheck.error, now);
+        this._markFailure(st, targetCheck.code || "invalid_target", targetCheck.error, now, { rollbackSnapshot: prevSnapshot });
         return { ok: false, channel: "imessage", error_code: "invalid_target", error: targetCheck.error };
       }
       const dev = this.store?.getDevice?.(devId);
       if (!dev || !dev.enabled || !this.broker?.isDeviceOnline?.(dev, now)) {
         const msg = dev ? `中继 Mac 设备「${dev.name || dev.id}」当前离线` : `中继 Mac 设备不存在: ${devId}`;
-        this._markFailure(st, "device_offline", msg, now);
+        this._markFailure(st, "device_offline", msg, now, { rollbackSnapshot: prevSnapshot });
         return { ok: false, channel: "imessage", error_code: "device_offline", error: msg };
       }
       const wakeId = `wk_${crypto.randomBytes(6).toString("hex")}`;
@@ -721,6 +773,7 @@ export class WakeChannelScheduler {
         deviceId: devId,
         createdAt: now,
         isUnackedRetry,
+        prevSnapshot,
         resolveTest,
       });
 
@@ -756,7 +809,7 @@ export class WakeChannelScheduler {
 
     // email / feishu 留作 PR 2 / PR 3 实机验证后开放真实投递，此处返回结构化未启用提示（仍遵守白名单校验）
     const unavailMsg = `${cfg.type} 唤醒通道尚未启用`;
-    this._markFailure(st, "channel_not_implemented", unavailMsg, now);
+    this._markFailure(st, "channel_not_implemented", unavailMsg, now, { rollbackSnapshot: prevSnapshot });
     return { ok: false, channel: cfg.type, error_code: "channel_not_implemented", error: unavailMsg };
   }
 
@@ -772,7 +825,13 @@ export class WakeChannelScheduler {
     }
   }
 
-  _markFailure(st, errorCode, errorMsg, now = Date.now(), { latencyMs = null } = {}) {
+  _markFailure(st, errorCode, errorMsg, now = Date.now(), { latencyMs = null, rollbackSnapshot = null } = {}) {
+    // P1-2：提醒实际未发出时回滚冷却时间戳与重试计数，避免一次离线/拒权烧掉后续恢复后的正常响铃
+    if (rollbackSnapshot) {
+      st.wake_sent_at = rollbackSnapshot.wake_sent_at;
+      st.last_trigger = rollbackSnapshot.last_trigger;
+      st.unacked_retry_count = rollbackSnapshot.unacked_retry_count;
+    }
     st.last_status = "failed";
     st.last_result_at = now;
     st.last_latency_ms = latencyMs;
@@ -810,7 +869,8 @@ export class WakeChannelScheduler {
           : errCode === "disabled"
             ? "Mac 设备未开启 iMessage 提醒开关（请在对应电脑 app.env 设置 AH_IMESSAGE_WAKE=1）"
             : String(result.error || `iMessage 发送失败 (${errCode})`);
-      this._markFailure(st, errCode, errText, now, { latencyMs });
+      const rollbackSnapshot = st.last_wake_id === wakeId ? entry.prevSnapshot : null;
+      this._markFailure(st, errCode, errText, now, { latencyMs, rollbackSnapshot });
       out = { ok: false, channel: "imessage", wake_id: wakeId, status: errCode, error_code: errCode, error: errText, latency_ms: latencyMs };
     }
 
@@ -829,9 +889,26 @@ export class WakeChannelScheduler {
     });
   }
 
-  // 订阅 store.setChangeHook 的总入口（覆盖 Worker 侧与 Leader 侧双向事件，替代直接调用 webhooks.handleEvent）。
+  // 订阅 store.setChangeHook 的总入口（覆盖 Worker 侧与 Leader 侧双向事件，同时对存量 webhook_url 零回归委托）。
   handleEvent(event) {
+    try {
+      this._handleEventInner(event);
+    } catch (err) {
+      this.logger?.warn?.(`[wake-channels] handleEvent failed: ${err?.message || err}`);
+    }
+  }
+
+  _handleEventInner(event) {
     if (!event || typeof event !== "object") return;
+
+    // I7 零回归：存量仅配 webhook_url 且无显式 metadata.wake 的 Agent 由 WebhookDispatcher 原样处理
+    if (typeof this.webhooks?.handleEvent === "function") {
+      try {
+        this.webhooks.handleEvent(event);
+      } catch (err) {
+        this.logger?.warn?.(`[wake-channels] legacy webhook delegate failed: ${err?.message || err}`);
+      }
+    }
 
     // 1) 工作流卡点/完成事件 -> 通知非 owner 发起方 Leader
     if (
@@ -908,27 +985,39 @@ export class WakeChannelScheduler {
   // 周期巡检：对已响铃但超过 retry_after_min 仍未响应且尚未重试的 Agent 执行一次补发（上限 1 次，标黄）。
   async tick(now = Date.now()) {
     const retried = [];
-    // 清理超期的 in-flight device wakes，防止内存泄漏
+    // 清理超期未回传结果的 in-flight device wakes，记失败并回滚冷却，避免永久停留在 pending
     for (const [wakeId, entry] of [...this._inFlightDeviceWakes.entries()]) {
       if (now - entry.createdAt > this.deviceWakeTtlMs * 2) {
         this._inFlightDeviceWakes.delete(wakeId);
+        try {
+          const st = this._states.get(entry.agentId);
+          if (st && st.last_wake_id === wakeId && st.last_status === "pending") {
+            // 仅记超时告警但不清零 wake_sent_at，确保后续仍按 retry_after_min 触发最多 1 次未响应补发
+            this._markFailure(st, "device_result_timeout", "中继 Mac 长时间未回传提醒执行结果", now);
+          }
+        } catch {}
       }
     }
     for (const [agentId, st] of [...this._states.entries()]) {
-      if (!st.wake_sent_at || st.unacked_retry_count > 0) continue;
-      const agent = this.store?.getAgent?.(agentId);
-      if (!agent || !agent.enabled) continue;
-      const cfg = this.resolveEffectiveWakeConfig(agent);
-      if (!cfg || !cfg.enabled) continue;
-      const lastSeen = Number(agent.last_seen_at || 0);
-      if (lastSeen >= st.wake_sent_at) {
-        st.unacked_retry_count = 0;
-        continue;
-      }
-      if (now - st.wake_sent_at < cfg.retry_after_min * 60_000) continue;
-      const res = await this.evaluateAndWake(agentId, { trigger: "unacked_retry", now });
-      if (res && !res.skipped) {
-        retried.push({ agent_id: agentId, result: res });
+      try {
+        if (!st.wake_sent_at || st.unacked_retry_count > 0) continue;
+        const agent = this.store?.getAgent?.(agentId);
+        if (!agent || !agent.enabled) continue;
+        const cfg = this.resolveEffectiveWakeConfig(agent);
+        if (!cfg || !cfg.enabled) continue;
+        if (cfg.legacy_webhook && typeof this.webhooks?.handleEvent === "function") continue;
+        const lastSeen = Math.max(Number(agent.last_seen_at || 0), Number(st.last_seen_ms || 0));
+        if (lastSeen >= st.wake_sent_at) {
+          st.unacked_retry_count = 0;
+          continue;
+        }
+        if (now - st.wake_sent_at < cfg.retry_after_min * 60_000) continue;
+        const res = await this.evaluateAndWake(agentId, { trigger: "unacked_retry", now });
+        if (res && !res.skipped) {
+          retried.push({ agent_id: agentId, result: res });
+        }
+      } catch (err) {
+        this.logger?.warn?.(`[wake-channels] tick failed for ${agentId}: ${err?.message || err}`);
       }
     }
     return retried;

@@ -244,6 +244,7 @@ export async function handleDeviceRoutes(ctx) {
     if (method === "DELETE") {
       const ok = store.deleteDevice(devId);
       if (!ok) return sendError(res, 404, "设备不存在", "not_found");
+      broker.deleteDeviceCapabilities?.(devId);
       return sendJson(res, 200, { ok: true });
     }
   }

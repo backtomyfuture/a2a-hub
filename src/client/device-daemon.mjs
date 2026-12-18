@@ -3264,9 +3264,18 @@ export class DeviceDaemon {
       const channel = String(item?.channel || "").trim().toLowerCase();
       const target = String(item?.target || "").trim();
       const message = String(item?.message || "").trim();
+      const remainingTtlMs = item?.remaining_ttl_ms !== undefined ? Number(item.remaining_ttl_ms) : null;
       const expiresAt = Number(item?.expires_at || 0);
+      const isExpired =
+        remainingTtlMs !== null && Number.isFinite(remainingTtlMs)
+          ? remainingTtlMs <= 0
+          : (expiresAt > 0 && Date.now() > expiresAt);
+      const localTargetsRaw = String(process.env.AH_IMESSAGE_WAKE_TARGETS || "").trim();
+      const localTargets = localTargetsRaw
+        ? new Set(localTargetsRaw.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean))
+        : null;
       let result;
-      if (expiresAt > 0 && Date.now() > expiresAt) {
+      if (isExpired) {
         result = { ok: false, error_code: "expired", error: "唤醒指令已过期" };
       } else if (channel !== "imessage") {
         result = { ok: false, error_code: "unsupported_channel", error: `不支持的设备唤醒通道: ${channel}` };
@@ -3275,6 +3284,18 @@ export class DeviceDaemon {
           ok: false,
           error_code: "disabled",
           error: "本机未开启 iMessage 提醒开关（请设置 AH_IMESSAGE_WAKE=1 后重启守护进程）",
+        };
+      } else if (!message.startsWith("[A2A-WAKE]")) {
+        result = {
+          ok: false,
+          error_code: "invalid_message_prefix",
+          error: "拒绝发送非门铃前缀消息（必须以 [A2A-WAKE] 开头）",
+        };
+      } else if (localTargets && localTargets.size > 0 && !localTargets.has(target)) {
+        result = {
+          ok: false,
+          error_code: "target_not_allowed",
+          error: "目标不在本机 AH_IMESSAGE_WAKE_TARGETS 白名单内",
         };
       } else {
         result = await this.imessageSenderFn({

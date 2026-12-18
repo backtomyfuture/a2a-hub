@@ -1285,7 +1285,15 @@ export class HubStore {
         // 始终保留既有 metadata 键再增量合并，避免仅上报 detected_thinking 时把其他字段清空；
         // 但若本次携带了 metadata 快照且未包含 command_error，则同步清除已修复的历史 command_error。
         const hasIncomingMeta = Boolean(w.metadata && typeof w.metadata === "object");
-        const meta = hasIncomingMeta ? { ...prevMeta, ...w.metadata } : { ...prevMeta };
+        const incomingMeta = hasIncomingMeta ? { ...w.metadata } : {};
+        // I4/I5 安全边界：设备同步载荷严禁写入或篡改仅机主可配的 metadata.wake
+        delete incomingMeta.wake;
+        const meta = hasIncomingMeta ? { ...prevMeta, ...incomingMeta } : { ...prevMeta };
+        if (prevMeta.wake !== undefined) {
+          meta.wake = prevMeta.wake;
+        } else {
+          delete meta.wake;
+        }
         if (hasIncomingMeta && !Object.prototype.hasOwnProperty.call(w.metadata, "command_error")) {
           delete meta.command_error;
         }

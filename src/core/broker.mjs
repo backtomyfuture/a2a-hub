@@ -233,11 +233,19 @@ export class LongPollBroker {
     const id = String(deviceId || "").trim();
     if (!id || !caps || typeof caps !== "object") return;
     const prev = this._deviceCapabilities.get(id) || {};
-    this._deviceCapabilities.set(id, {
-      ...prev,
-      ...caps,
-      updated_at: now,
-    });
+    // 安全边界：仅白名单记录已知设备能力字段，避免远端设备注入任意键进入状态快照
+    const next = { ...prev, updated_at: now };
+    if (Object.prototype.hasOwnProperty.call(caps, "imessage_wake_enabled")) {
+      next.imessage_wake_enabled = Boolean(caps.imessage_wake_enabled);
+    }
+    this._deviceCapabilities.set(id, next);
+  }
+
+  deleteDeviceCapabilities(deviceId) {
+    const id = String(deviceId || "").trim();
+    if (!id) return;
+    this._deviceCapabilities.delete(id);
+    this._pendingDeviceWakes.delete(id);
   }
 
   getDeviceCapabilities(deviceId) {
