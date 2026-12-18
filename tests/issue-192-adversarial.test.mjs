@@ -1054,18 +1054,85 @@ test("D8-a: complete / fail / ask 终态高保真——receipt.data / text / err
   }
 });
 
-test("D8-b: src/store/hub-store.mjs（及整个 src/store/）未被本次改动污染；改动文件集合符合声明范围", async () => {
-  const { stdout: storeDiff } = await execFileAsync("git", ["diff", "--name-only", "--", "src/store"], { cwd: ROOT });
-  assert.equal(storeDiff.trim(), "", `src/store 被修改: ${storeDiff}`);
-  const { stdout: all } = await execFileAsync("git", ["diff", "--name-only"], { cwd: ROOT });
-  const changedSrc = all.split("\n").filter((f) => f.startsWith("src/")).sort();
-  assert.deepEqual(changedSrc, [
-    "src/client/device-daemon.mjs",
-    "src/core/coordinator-service.mjs",
-    "src/core/receipt.mjs",
-    "src/core/task-present.mjs",
-    "src/core/task-service.mjs",
-  ]);
+test("D8-b: src/store/ 保持哑存储，零引用脱敏模块或 redact 函数（不依赖未提交工作区状态，提交与合入后均稳定成立）", () => {
+  const storeDir = path.join(ROOT, "src/store");
+  const storeFiles = fs.readdirSync(storeDir).filter((f) => f.endsWith(".mjs"));
+  assert.ok(storeFiles.includes("hub-store.mjs"));
+  for (const file of storeFiles) {
+    const content = fs.readFileSync(path.join(storeDir, file), "utf8");
+    assert.equal(/receipt\.mjs|redactSensitiveText|redactActivityEvidence|isExactHubFileUri/.test(content), false, `src/store/${file} 不应耦合脱敏逻辑`);
+  }
+});
+
+test("D9-a: 裸值含 # / & 的非查询串密码整体脱敏，同时 URL 查询串仍保留 &page=2#sec", () => {
+  for (const [input, secret] of [
+    ["password=Pa#ssw0rdLong", "Pa#ssw0rdLong"],
+    ["password=ab#cdefghijk", "ab#cdefghijk"],
+    ["password=Passw0rd&extra123", "extra123"],
+    ["密码: Abcd1234!@#", "Abcd1234!@#"],
+  ]) {
+    const out = redactSensitiveText(input);
+    assert.equal(out.includes(secret), false, `裸值密码未整体脱敏: ${input} => ${out}`);
+    assert.equal(out.includes("#"), false, `不应残留 #: ${input} => ${out}`);
+    assert.equal(redactSensitiveText(out), out, `应保持幂等: ${out}`);
+  }
+  const url = "https://example.com/list?access_token=qsecret12345678&page=2#sec";
+  const redactedUrl = redactSensitiveText(url);
+  assert.equal(redactedUrl, "https://example.com/list?access_token=[REDACTED]&page=2#sec");
+  assert.equal(redactSensitiveText(redactedUrl), redactedUrl);
+});
+
+test("D9-b: 真实 ah report 子进程与 loopback /report 发送 2000 字高密度短凭据不误拒 400，且 2001 字仍拒 400", async () => {
+  const env = await bootHub();
+  let daemon = null;
+  const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-i192adv-inflate-"));
+  try {
+    const chain = await startChain(env);
+    daemon = new DeviceDaemon({
+      configDir: devDir, deviceId: chain.devId, hubUrl: env.rt.url, token: chain.devToken,
+      client: new GatewayClient(env.rt.url, { token: chain.devToken }),
+    });
+    const url = await daemon._ensureReportServer();
+    const rtoken = daemon._issueReportToken({ taskId: chain.subId, agentId: chain.worker.id, claimToken: chain.subClaimToken });
+    const unit = 'a:password="abcd" ';
+    const body2000 = unit.repeat(Math.ceil(2000 / unit.length)).slice(0, 2000);
+    assert.equal(body2000.length, 2000);
+
+    // 1) 真实 ah report 子进程（内部先脱敏膨胀至 ~2749 字再 POST loopback）
+    const { stdout, stderr } = await execFileAsync(process.execPath, [path.join(ROOT, "bin/ah.mjs"), "report", "--dedupe", "cli-inflate", body2000], {
+      env: { ...process.env, AH_REPORT_URL: url, AH_REPORT_TOKEN: rtoken },
+    });
+    assert.equal(stderr.includes("400"), false, `ah report 不应误拒 400: ${stderr}`);
+    assert.match(stdout, /已上报工作动态/);
+
+    // 2) 直打 loopback /report 发送未脱敏 2000 字（由 DeviceDaemon 前置脱敏膨胀再发 Hub）
+    const lbOk = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${rtoken}` },
+      body: JSON.stringify({ kind: "progress", body: body2000, dedupe_key: "loop-inflate" }),
+    });
+    assert.equal(lbOk.status, 200, await lbOk.text());
+
+    // 3) 直打 loopback /report 发送 2001 字仍被拒 400 body_too_long
+    const lbTooLong = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${rtoken}` },
+      body: JSON.stringify({ kind: "progress", body: `${body2000}x`, dedupe_key: "loop-2001" }),
+    });
+    assert.equal(lbTooLong.status, 400);
+    assert.equal((await lbTooLong.json()).error, "body_too_long");
+
+    const rows = dbActivities(env, chain.subId);
+    assert.equal(rows.length, 2);
+    for (const r of rows) {
+      assert.equal(r.body.includes('"abcd"'), false);
+      assert.ok(r.body.length > 2000);
+    }
+  } finally {
+    await daemon?._closeReportServer();
+    fs.rmSync(devDir, { recursive: true, force: true });
+    await env.done();
+  }
 });
 
 test("D8-c: presentTaskActivity 读回幂等且不改入参；非字符串 body / 非数组 evidence / null 透传不崩", () => {

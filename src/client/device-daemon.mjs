@@ -53,6 +53,7 @@ import {
   buildWorkerThinkingCommand,
   extractDeliverables,
   formatCliFailure,
+  isActivityBodyWithinLimit,
   isTransientCliFailure,
   mergeUsageRecord,
   parseCliOutput,
@@ -862,7 +863,11 @@ export class DeviceDaemon {
       if (typeof this.client?.reportActivity !== "function") {
         return writeJson(503, { ok: false, error: "unavailable", message: "当前客户端不支持工作动态上报" });
       }
-      // 转发至 Hub 前先做本机脱敏（仅处理字符串 body 与数组 evidence），避免 Edge 子进程直连把明文送上公网。
+      // 转发至 Hub 前先按与服务端一致的规则校验原文长度（防超长明文外发且阻断 2001 字绕过），
+      // 再对字符串 body 与数组 evidence 做本机前置脱敏，避免 Edge 子进程直连把明文送上公网。
+      if (typeof payload.body === "string" && !isActivityBodyWithinLimit(payload.body.trim(), 2000)) {
+        return writeJson(400, { ok: false, error: "body_too_long", message: "活动内容长度不能超过 2000 字符" });
+      }
       const safeBody = typeof payload.body === "string" ? redactSensitiveText(payload.body) : payload.body;
       const safeEvidence = Array.isArray(payload.evidence) ? redactActivityEvidence(payload.evidence) : payload.evidence;
       const rawAck = payload.ack_instruction_ids ?? payload.ackInstructionIds;

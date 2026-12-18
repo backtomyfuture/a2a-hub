@@ -31,7 +31,7 @@ import {
   stripUntrustedCoordinatorParams,
   summarizeThreadCoordinators,
 } from "./coordinator-service.mjs";
-import { redactActivityEvidence, redactSensitiveText } from "./receipt.mjs";
+import { isActivityBodyWithinLimit, redactActivityEvidence, redactSensitiveText } from "./receipt.mjs";
 import {
   normalizeReceiptSchema,
   normalizeReceiptTransfer,
@@ -1296,7 +1296,7 @@ export class TaskService {
     if (!cleanBody) {
       throw makeHttpError("活动内容 body/text 不能为空", 400, "missing_body");
     }
-    if (cleanBody.length > MAX_ACTIVITY_BODY_CHARS) {
+    if (!isActivityBodyWithinLimit(cleanBody, MAX_ACTIVITY_BODY_CHARS)) {
       throw makeHttpError(`活动内容长度不能超过 ${MAX_ACTIVITY_BODY_CHARS} 字符`, 400, "body_too_long");
     }
     // 长度校验完成后再脱敏，避免 [REDACTED] 膨胀误触发 400 或二次截断破坏闭合引号；dedupe_key 保持原文语义。
