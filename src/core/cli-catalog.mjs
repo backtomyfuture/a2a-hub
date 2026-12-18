@@ -1282,15 +1282,18 @@ export function readT3CapabilityCard(homeDir = os.homedir(), env = process.env) 
   const s = readT3Settings(homeDir, env);
   const detected = formatT3ModelSelection(s?.defaultModelSelection);
   const disabledInstances = new Set();
+  // settings.json 里「存在且启用」的实例白名单：缓存模型只允许来自这里的实例。
+  // 用户删掉 provider 后实例键缺失，旧缓存不得再上报，否则派单进去才被 T3 拒绝（实证：两台机器残留 grok 缓存）。
+  const enabledInstances = new Set();
   if (s && typeof s === "object") {
-    if (Array.isArray(s.providerInstances)) {
-      for (const p of s.providerInstances) {
-        if (p && p.enabled === false && p.id) disabledInstances.add(String(p.id).trim());
-      }
-    } else if (s.providerInstances && typeof s.providerInstances === "object") {
-      for (const [instId, cfg] of Object.entries(s.providerInstances)) {
-        if (cfg && cfg.enabled === false) disabledInstances.add(String(instId || "").trim());
-      }
+    const instanceEntries = Array.isArray(s.providerInstances)
+      ? s.providerInstances.map((p) => [p?.id, p]).filter((p) => p && p[0])
+      : Object.entries(s.providerInstances || {});
+    for (const [instId, cfg] of instanceEntries) {
+      const id = String(instId || "").trim();
+      if (!id || /\s/.test(id)) continue;
+      if (cfg && cfg.enabled === false) disabledInstances.add(id);
+      else enabledInstances.add(id);
     }
   }
   const prefs = s && typeof s.providerModelPreferences === "object" && s.providerModelPreferences ? s.providerModelPreferences : {};
@@ -1319,7 +1322,8 @@ export function readT3CapabilityCard(homeDir = os.homedir(), env = process.env) 
         const instId = String(cache.instanceId || path.basename(file, ".json")).trim();
         if (!instId || /\s/.test(instId)) continue;
         cachedInsts.add(instId);
-        if (cache.enabled !== true || disabledInstances.has(instId)) continue;
+        // 实例在 settings.json 中缺失或未启用时，残留缓存一律不上报（enabledInstances 白名单收口）。
+        if (cache.enabled !== true || disabledInstances.has(instId) || !enabledInstances.has(instId)) continue;
         const status = String(cache.status || "").trim().toLowerCase();
         if (status !== "ready") {
           // 瞬态加载/初始化中（如 T3 正在重启）返回 null，避免残缺小卡覆盖上一张成功卡；
