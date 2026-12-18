@@ -12,6 +12,12 @@ import { renderWorkerCommand } from "../src/core/receipt.mjs";
 function writeT3GrokCache(homeDir, slugs) {
   const dir = path.join(homeDir, ".t3", "caches");
   fs.mkdirSync(dir, { recursive: true });
+  // 真实机器上有 grok 缓存就意味着实例曾登记过；按新判定补上启用实例登记，否则缓存模型不上报
+  fs.mkdirSync(path.join(homeDir, ".t3", "userdata"), { recursive: true });
+  fs.writeFileSync(
+    path.join(homeDir, ".t3", "userdata", "settings.json"),
+    JSON.stringify({ providerInstances: { grok: { enabled: true } } })
+  );
   fs.writeFileSync(path.join(dir, "grok.json"), JSON.stringify({
     instanceId: "grok",
     enabled: true,
