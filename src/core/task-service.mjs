@@ -39,6 +39,7 @@ import {
 } from "./receipt-schema.mjs";
 import { classifyTaskCategory } from "./telemetry.mjs";
 import {
+  annotateAttachmentsWithRole,
   collectTaskDeliverables,
   evaluateReceiptQuality,
   evaluateReceiptSchemaValidation,
@@ -3475,13 +3476,15 @@ export class TaskService {
     state = null,
     cursor = null,
     titleContains = "",
+    scheduledFilter = null,
   } = {}) {
     const stateFilter = String(state || "").trim();
     const titleNeedle = String(titleContains || "").trim().toLowerCase();
     const decodedCursor = cursor ? decodeThreadCursor(cursor) : null;
     const safeLimit = Math.min(Math.max(Number(limit || 60), 1), 300);
 
-    // 将游标与标题预过滤下推到 SQL，避免大库深分页漏线程或一次反序列化上万任务行。
+    // 将游标、标题与定时分池预过滤下推到 SQL，避免大库深分页漏线程或高频定时任务把手动线程挤出窗口。
+    const SCHED_PRED = "((t_s.schedule_id IS NOT NULL AND t_s.schedule_id != '') OR t_s.source IN ('hub_cron', 'edge_cron'))";
     const ctxClauses = [];
     const ctxArgs = [];
     if (agentId) {
@@ -3495,6 +3498,19 @@ export class TaskService {
     if (stateFilter) {
       ctxClauses.push("state = ?");
       ctxArgs.push(stateFilter);
+    }
+    if (scheduledFilter === "manual") {
+      ctxClauses.push(`NOT EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
+    } else if (scheduledFilter === "scheduled") {
+      ctxClauses.push(`EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
+    } else if (scheduledFilter === "scheduled_attention") {
+      ctxClauses.push(
+        `EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED}) AND (` +
+        `EXISTS (SELECT 1 FROM tasks t_a WHERE t_a.context_id = tasks.context_id AND (t_a.state IN ('submitted', 'working', 'input-required', 'auth-required') OR (t_a.state IN ('failed', 'rejected') AND t_a.resolved_at IS NULL))) ` +
+        `OR EXISTS (SELECT 1 FROM workflow_runs wr WHERE wr.context_id = tasks.context_id AND wr.status IN ('running', 'waiting_confirm', 'paused_error')) ` +
+        `OR EXISTS (SELECT 1 FROM tasks t_c WHERE t_c.context_id = tasks.context_id AND t_c.source = 'coordinator' AND json_extract(t_c.params_json, '$.coordinator.round') = 1 AND json_extract(t_c.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'failed'))` +
+        `)`
+      );
     }
     if (titleNeedle) {
       const titlePat = `%${escapeSqlLike(titleNeedle)}%`;
@@ -3582,6 +3598,8 @@ export class TaskService {
           pending_action_count: 0,
           unresolved_failed_count: 0,
           resolved_failed_count: 0,
+          is_scheduled: false,
+          _coordSubtaskUnresolvedFailed: 0,
           attachment_count: 0,
           _attKeys: new Set(),
           _fallbackAttCount: 0,
@@ -3590,6 +3608,9 @@ export class TaskService {
         groups.set(t.context_id, g);
       }
       g.task_count += 1;
+      if (t.schedule_id || t.source === "hub_cron" || t.source === "edge_cron") {
+        g.is_scheduled = true;
+      }
       // 线程标题取最早的任务，与 getThread 详情一致
       if (t.created_at <= g.created_at && t.title) {
         g.title = t.title;
@@ -3604,7 +3625,12 @@ export class TaskService {
       g.states[t.state] = (g.states[t.state] || 0) + 1;
       if (FAILED_STATES.has(t.state)) {
         if (t.resolved_at) g.resolved_failed_count += 1;
-        else g.unresolved_failed_count += 1;
+        else {
+          g.unresolved_failed_count += 1;
+          if (t.source === COORDINATOR_SUBTASK_SOURCE) {
+            g._coordSubtaskUnresolvedFailed += 1;
+          }
+        }
       }
       if (t.state === "input-required" || t.state === "auth-required") {
         g.pending_action_count += 1;
@@ -3735,12 +3761,22 @@ export class TaskService {
     let list = [...groups.values()]
       .map((g) => {
         const attachment_count = g._attKeys.size > 0 ? g._attKeys.size : g._fallbackAttCount;
+        const coordSubtaskFailed = g._coordSubtaskUnresolvedFailed || 0;
         delete g._attKeys;
         delete g._fallbackAttCount;
+        delete g._coordSubtaskUnresolvedFailed;
         const workflow = wfByCtx.get(g.context_id) || null;
         const coordinator = coordByCtx.get(g.context_id) || null;
+        // 负责人仍在协调或已成功收口时，已被其吸收的子任务失败不计入「需机主关注异常」红点。
+        const coordAbsorbsSubtaskFail = Boolean(
+          coordinator && (coordinator.status === "running" || coordinator.status === "waiting_subtasks" || coordinator.status === "completed")
+        );
+        const needs_attention_fail_count = coordAbsorbsSubtaskFail
+          ? Math.max(0, Number(g.unresolved_failed_count || 0) - coordSubtaskFailed)
+          : Number(g.unresolved_failed_count || 0);
         return {
           ...g,
+          needs_attention_fail_count,
           attachment_count,
           ...(workflow ? { workflow } : {}),
           ...(coordinator ? { coordinator } : {}),
@@ -4129,7 +4165,7 @@ export class TaskService {
     const isPaginatedSlice = hasMore || totalTasks > enriched.length || enriched.length === 0;
     const firstRow = isPaginatedSlice
       ? this._stmt(
-          "SELECT title, input_text, from_node FROM tasks WHERE context_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 1"
+          "SELECT id, title, input_text, from_node, created_at, attachments_json FROM tasks WHERE context_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 1"
         ).get(cid)
       : null;
     const agents = isPaginatedSlice
@@ -4168,18 +4204,120 @@ export class TaskService {
       }
     }
     const { coordinator, coordinators } = summarizeThreadCoordinators(coordInputTasks);
+
+    // 构造长线程稳定的原始需求对象，避免分页切片把中间任务误当成用户首条需求。
+    let originAttachmentsRaw = [];
+    if (firstRow) {
+      try {
+        const parsed = JSON.parse(firstRow.attachments_json || "[]");
+        if (Array.isArray(parsed)) originAttachmentsRaw = parsed;
+      } catch {}
+    } else if (enriched[0]) {
+      originAttachmentsRaw = Array.isArray(enriched[0].attachments) ? enriched[0].attachments : [];
+    }
+
+    // 批量查一次 files.owner_node，用于精准识别中台自动生成的内部交接文件（绝不误隐藏用户或 Agent 上传的同名 .md）。
+    const hubFileIds = new Set();
+    const collectFileIds = (list) => {
+      for (const att of Array.isArray(list) ? list : []) {
+        const fid = extractHubFileId(att);
+        if (fid) hubFileIds.add(fid);
+      }
+    };
+    collectFileIds(originAttachmentsRaw);
+    for (const t of enriched) {
+      collectFileIds(t.attachments);
+      collectFileIds(t.receipt?.attachments);
+      for (const msg of t.messages || []) collectFileIds(msg.attachments);
+    }
+    const ownerByFileId = new Map();
+    if (hubFileIds.size > 0) {
+      const ids = [...hubFileIds];
+      for (let i = 0; i < ids.length; i += 200) {
+        const slice = ids.slice(i, i + 200);
+        const ph = slice.map(() => "?").join(",");
+        const rows = this._stmtForIn(`SELECT id, owner_node FROM files WHERE id IN (${ph})`, slice.length).all(...slice);
+        for (const r of rows) ownerByFileId.set(String(r.id), String(r.owner_node || ""));
+      }
+    }
+
+    // 区分「最终交付物」与「成员过程产物」：编排线程仅把最终收口节点回执附件标为 deliverable，普通直派/扇出回执附件直接为 deliverable。
+    const finalDeliverableTaskIds = new Set();
+    if (coordinators.length > 0) {
+      for (const c of coordinators) {
+        if (c.final_task_id) finalDeliverableTaskIds.add(c.final_task_id);
+      }
+    }
+    if (workflowRun && Array.isArray(workflowRun.step_states) && workflowRun.step_states.length > 0) {
+      const lastStep = workflowRun.step_states[workflowRun.step_states.length - 1];
+      for (const tid of lastStep?.task_ids || []) finalDeliverableTaskIds.add(tid);
+    }
+    const hasOrchestration = coordinators.length > 0 || Boolean(workflowRun);
+
+    const annotatedTasks = enriched.map((t) => {
+      const isFinalTask = hasOrchestration ? finalDeliverableTaskIds.has(t.id) : true;
+      const nextAttachments = annotateAttachmentsWithRole(t.attachments, { ownerByFileId, source: "input" });
+      const nextReceipt = t.receipt && typeof t.receipt === "object"
+        ? {
+            ...t.receipt,
+            ...(Array.isArray(t.receipt.attachments)
+              ? {
+                  attachments: annotateAttachmentsWithRole(t.receipt.attachments, {
+                    ownerByFileId,
+                    source: "receipt",
+                    isFinalDeliverableTask: isFinalTask,
+                  }),
+                }
+              : {}),
+          }
+        : t.receipt;
+      const nextMessages = Array.isArray(t.messages)
+        ? t.messages.map((m) => (
+            Array.isArray(m.attachments) && m.attachments.length
+              ? {
+                  ...m,
+                  attachments: annotateAttachmentsWithRole(m.attachments, {
+                    ownerByFileId,
+                    source: m.kind === "receipt" ? "receipt" : "input",
+                    isFinalDeliverableTask: isFinalTask,
+                  }),
+                }
+              : m
+          ))
+        : t.messages;
+      return {
+        ...t,
+        attachments: nextAttachments,
+        receipt: nextReceipt,
+        messages: nextMessages,
+      };
+    });
+
+    const originTask = firstRow || enriched[0] || null;
+    const origin = originTask
+      ? {
+          task_id: originTask.id,
+          title: String(originTask.title || ""),
+          input_text: String(originTask.input_text || ""),
+          from_node: String(originTask.from_node || ""),
+          created_at: Number(originTask.created_at || 0),
+          attachments: annotateAttachmentsWithRole(originAttachmentsRaw, { ownerByFileId, source: "input" }),
+        }
+      : null;
+
     return {
       context_id: cid,
       title:
         (firstRow?.title || firstRow?.input_text?.slice(0, 80)) ||
         (enriched[0] ? (enriched[0].title || enriched[0].input_text.slice(0, 80)) : cid),
       from_node: firstRow?.from_node || enriched[0]?.from_node || "",
+      origin,
       agents,
       updated_at: updatedAt,
-      tasks: enriched,
+      tasks: annotatedTasks,
       pagination: {
         total_tasks: totalTasks,
-        returned_tasks: enriched.length,
+        returned_tasks: annotatedTasks.length,
         limit: safeLimit,
         has_more: hasMore,
         next_before_created_at: hasMore && pageRowsAsc[0] ? Number(pageRowsAsc[0].created_at) : null,

@@ -1029,21 +1029,21 @@ test("MCP / CLI / Web 控制台全链路集成与过程树渲染断言", async (
       querySelectorAll: () => [],
     };
     renderThreadsView(threadsEl, () => {});
-    assert.ok(threadListEl.innerHTML.includes("负责人 · 1/3轮"));
-    assert.ok(threadsEl.innerHTML.includes('class="coord-banner'));
-    assert.ok(threadsEl.innerHTML.includes('class="coord-tree"'));
+    assert.ok(threadsEl.innerHTML.includes("待你审批"));
+    assert.ok(threadsEl.innerHTML.includes("data-process-section"));
+    assert.ok(threadsEl.innerHTML.includes("tr-chain"));
     assert.ok(threadsEl.innerHTML.includes("停止协作"));
     assert.equal(
       (threadsEl.innerHTML.match(new RegExp(`data-decide-approve="${subId}"`, "g")) || []).length,
       1,
-      "审批按钮仅应在过程树内渲染 1 次，严禁在下方任务卡片重复挂载"
+      "审批按钮仅应在顶部待你处理区渲染 1 次，严禁重复挂载"
     );
     assert.equal(
       threadsEl.innerHTML.includes(`data-delete-task="${r1Id}"`),
       false,
       "活跃协作链中的轮次任务不应渲染删除按钮"
     );
-    assert.ok(threadsEl.innerHTML.includes(`data-scroll-task="${subId}"`));
+    assert.ok(threadsEl.innerHTML.includes(`data-task-id="${subId}"`));
 
     const prefill = extractSchedulePrefillFromThread(threadRes.thread);
     assert.equal(prefill.coordinator.enabled, true);
@@ -1617,7 +1617,7 @@ test("CoordinatorService (P1-6/P1-7 Web UI): 过程树与下方卡片不重复�
     renderThreadsView(threadsEl, () => {});
     // olderCoords 中的 Chain 1 活跃，因此应渲染对应 root 的停止按钮且隐藏删除整条线程按钮
     assert.ok(threadsEl.innerHTML.includes(`data-coord-root="${r1.id}"`), "更早的活跃链也必须显示停止协作按钮");
-    assert.equal(threadsEl.innerHTML.includes(`data-delete-thread="${ctxId}"`), false, "存在活跃链时不可显示删除线程按钮");
+    assert.ok(threadsEl.innerHTML.includes(`data-delete-thread="${ctxId}" disabled`), "存在活跃链时删除线程按钮必须禁用");
     assert.equal(threadsEl.innerHTML.includes(`data-retry-task="${subFail.id}"`), false, "协作子任务不应渲染无用的重试死按钮");
 
     // 停止 Chain 2，使 Chain 1 成为主过程树，验证 data-reply-form / data-reply-file-input 仅出现 1 次

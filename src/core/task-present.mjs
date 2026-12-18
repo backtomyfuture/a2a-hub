@@ -10,6 +10,40 @@ const HUB_FILE_DELIVERABLE_RE = /^hub:\/\/files\/([a-f0-9]{16,64})(?:\?[^#\s<>"'
 const GITHUB_PR_RE = /^https?:\/\/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)(?:[/?#]|$)/i;
 const GITLAB_MR_RE = /^https?:\/\/[^/\s]+\/(.+?)\/-\/merge_requests\/(\d+)(?:[/?#]|$)/i;
 
+// 严格匹配中台自动生成的交接/台账/发现汇总 .md 文件名；须配合 files.owner_node === "hub" 使用，
+// 避免把用户或 Agent 自行上传的同名业务 .md 误归类为内部交接文件。
+const INTERNAL_HANDOFF_FILENAME_RE =
+  /^(?:step_\d+_handoff\.md|handoff_[A-Za-z0-9_]+\.md|review_feedback_[a-z0-9]+\.md|r\d+_[A-Za-z0-9._-]+\.md|coord_round_\d+_handoff\.md|coord_(?:round_\d+_)?findings(?:_[A-Za-z0-9._-]+)?\.md|coord_goal\.md|coord_external_data\.md)$/i;
+
+export function isInternalHandoffFilename(name) {
+  const clean = String(name || "").trim();
+  if (!clean) return false;
+  return INTERNAL_HANDOFF_FILENAME_RE.test(clean);
+}
+
+// 只读派生附件语义角色（零迁移），供 Web 任务记录页按「用户附件 / 最终交付 / 成员过程产物 / 内部交接材料」分层展示。
+export function classifyAttachmentRole(att, { ownerNode = "", source = "input", isFinalDeliverableTask = false } = {}) {
+  const name = typeof att === "string" ? att.split("/").pop() || "" : String(att?.name || "");
+  if (String(ownerNode || "").trim() === "hub" && isInternalHandoffFilename(name)) {
+    return "internal_handoff";
+  }
+  if (source === "receipt") {
+    return isFinalDeliverableTask ? "deliverable" : "worker_artifact";
+  }
+  return "user_input";
+}
+
+export function annotateAttachmentsWithRole(list, { ownerByFileId = null, source = "input", isFinalDeliverableTask = false } = {}) {
+  if (!Array.isArray(list) || !list.length) return Array.isArray(list) ? list : [];
+  return list.map((att) => {
+    if (!att || typeof att !== "object") return att;
+    const fid = String(att.id || att.file_id || "").trim();
+    const ownerNode = fid && ownerByFileId instanceof Map ? (ownerByFileId.get(fid) || "") : "";
+    const role = classifyAttachmentRole(att, { ownerNode, source, isFinalDeliverableTask });
+    return { ...att, attachment_role: role };
+  });
+}
+
 // 执行器自动写入的运行元数据键，不代表业务回执产出，避免 CLI 空输出被误判为有效回执。
 const RECEIPT_META_DATA_KEYS = new Set([
   "worker_key",

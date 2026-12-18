@@ -455,8 +455,8 @@ test("模块 2 (#59 Phase 1) & 模块 5 (#65 Step 1): 回执质量、结构化�
     });
     const thRoot = mockContainer();
     renderThreadsView(thRoot, async () => {});
-    assert.ok(thRoot.innerHTML.includes("parallel-reconcile-card"), "应渲染并行结果对账卡");
-    assert.ok(thRoot.innerHTML.includes("并行结果对账（3 位 Agent · 2 份有效 · 1 份空回执/需复核）"));
+    assert.ok(thRoot.innerHTML.includes("tr-fanout-grid"), "应渲染并行成员答复网格");
+    assert.ok(thRoot.innerHTML.includes("成员答复（3 位独立意见）"));
     assert.ok(thRoot.innerHTML.includes("⚠ 空回执 · 未验证"), "空回执必须标橙色警告徽章");
     assert.ok(thRoot.innerHTML.includes("交给总管汇总 →"));
     assert.ok(thRoot.innerHTML.includes("PR #88"));
@@ -994,7 +994,9 @@ test("三方对抗评审回归: 审批字段防覆写、协作流空回执拦截
     setState({ state: stNow, selectedThreadId: fanout.context_id, selectedThreadDetail: fanDetail });
     const threadRoot = mockContainer();
     renderThreadsView(threadRoot, async () => {});
-    assert.ok(threadRoot.innerHTML.includes("并行结果对账（2 位 Agent · 2 份有效 · 0 份空回执/需复核）"));
+    assert.ok(threadRoot.innerHTML.includes("tr-fanout-grid"), "应渲染并行成员答复网格");
+    assert.ok(threadRoot.innerHTML.includes("成员答复（2 位独立意见）"));
+    assert.equal((threadRoot.innerHTML.match(/tr-opinion-card/g) || []).length, 2, "重试历史应按成员折叠为 2 张意见卡");
     assert.ok(threadRoot.innerHTML.includes("交给总管汇总 →"), "重试任务不应误判为已汇总而藏起汇总按钮");
     setState({ state: null, selectedThreadId: null, selectedThreadDetail: null });
 

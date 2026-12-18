@@ -27,6 +27,12 @@ export const store = {
   threadSearch: "",
   threadPage: 1,
   threadTaskVisible: {},
+  threadScheduledExpanded: false,
+  threadRawLogMode: {},
+  threadExpandedNodes: {},
+  threadExpandedChains: {},
+  threadExpandedReply: {},
+  threadExpandedRequirement: {},
   pendingScrollTaskId: "",
   showAddModal: null, // null | 'agent' | 'device'
   showAddWorkerDeviceId: null,

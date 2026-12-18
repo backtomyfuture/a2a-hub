@@ -184,7 +184,119 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
   }));
 
   const tasks = store.listTasks({ limit: 300, summaryOnly: true });
-  const threads = taskService.listThreads({ limit: 200, includeTasks: false });
+  // 查询层分池 200 条快照：按手动线程、活跃/待处理/异常定时线程、常规已完成定时线程分层取数，
+  // 即使定时任务超过 300 条也绝不把手动协作记录冲出主视图窗口；同时用全库 SQL 精确统计今日定时成功数。
+  const THREAD_SNAPSHOT_CAP = 200;
+  const isThreadActiveOrAbnormal = (th) => {
+    const st = th.states || {};
+    const hasActive = Boolean(
+      (st.working || 0) + (st.submitted || 0) > 0 ||
+      (th.workflow && th.workflow.status === "running") ||
+      (th.coordinator && ["running", "waiting_subtasks"].includes(th.coordinator.status))
+    );
+    const hasPending = Boolean(
+      Number(th.pending_action_count || 0) > 0 ||
+      th.workflow?.status === "waiting_confirm"
+    );
+    const attentionFails = Number(
+      th.needs_attention_fail_count !== undefined ? th.needs_attention_fail_count : (th.unresolved_failed_count || 0)
+    );
+    const hasAbnormal = Boolean(
+      attentionFails > 0 ||
+      th.workflow?.status === "paused_error" ||
+      (th.coordinator && th.coordinator.status === "failed")
+    );
+    return { hasActive, hasPending, hasAbnormal };
+  };
+
+  const manualThreads = taskService.listThreads({
+    limit: THREAD_SNAPSHOT_CAP,
+    includeTasks: false,
+    scheduledFilter: "manual",
+  });
+  const scheduledAttentionRaw = taskService.listThreads({
+    limit: 100,
+    includeTasks: false,
+    scheduledFilter: "scheduled_attention",
+  });
+
+  const priorityMap = new Map();
+  for (const th of manualThreads) {
+    priorityMap.set(th.context_id, th);
+  }
+  let scheduledAbnormalCount = 0;
+  for (const th of scheduledAttentionRaw) {
+    const { hasActive, hasPending, hasAbnormal } = isThreadActiveOrAbnormal(th);
+    if (hasActive || hasPending || hasAbnormal) {
+      if (!priorityMap.has(th.context_id)) priorityMap.set(th.context_id, th);
+      if (hasPending || hasAbnormal) scheduledAbnormalCount += 1;
+    }
+  }
+  const priorityThreads = [...priorityMap.values()]
+    .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0))
+    .slice(0, THREAD_SNAPSHOT_CAP);
+
+  const remainingSlots = Math.max(0, THREAD_SNAPSHOT_CAP - priorityThreads.length);
+  const routineScheduledThreads = [];
+  if (remainingSlots > 0) {
+    const schedCandidates = taskService.listThreads({
+      limit: Math.min(300, remainingSlots + scheduledAttentionRaw.length),
+      includeTasks: false,
+      scheduledFilter: "scheduled",
+    });
+    const pickedIds = new Set(priorityThreads.map((t) => t.context_id));
+    for (const th of schedCandidates) {
+      if (pickedIds.has(th.context_id)) continue;
+      routineScheduledThreads.push(th);
+      if (routineScheduledThreads.length >= remainingSlots) break;
+    }
+  }
+
+  const threads = [...priorityThreads, ...routineScheduledThreads].sort(
+    (a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0)
+  );
+
+  const todayStart = new Date(now);
+  todayStart.setHours(0, 0, 0, 0);
+  const todayStartMs = todayStart.getTime();
+  const scheduledTodayOkCount = Number(
+    _storeStmt(
+      store,
+      `SELECT COUNT(*) AS cnt FROM (
+        SELECT t.context_id, MAX(t.updated_at) AS max_u
+        FROM tasks t
+        WHERE EXISTS (
+          SELECT 1 FROM tasks t_s
+          WHERE t_s.context_id = t.context_id
+            AND ((t_s.schedule_id IS NOT NULL AND t_s.schedule_id != '') OR t_s.source IN ('hub_cron', 'edge_cron'))
+        )
+          AND NOT EXISTS (
+            SELECT 1 FROM tasks t_a
+            WHERE t_a.context_id = t.context_id
+              AND (t_a.state IN ('submitted', 'working', 'input-required', 'auth-required')
+                OR (t_a.state IN ('failed', 'rejected') AND t_a.resolved_at IS NULL))
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM workflow_runs wr
+            WHERE wr.context_id = t.context_id
+              AND wr.status IN ('running', 'waiting_confirm', 'paused_error')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM tasks t_c
+            WHERE t_c.context_id = t.context_id
+              AND t_c.source = 'coordinator'
+              AND json_extract(t_c.params_json, '$.coordinator.round') = 1
+              AND json_extract(t_c.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'failed')
+          )
+        GROUP BY t.context_id
+        HAVING max_u >= ?
+      )`
+    ).get(todayStartMs)?.cnt || 0
+  );
+  const scheduledSummary = {
+    today_ok_count: scheduledTodayOkCount,
+    abnormal_count: scheduledAbnormalCount,
+  };
 
   // 全库精准 24h KPI 统计（走状态/部分覆盖索引，不受 300 条展示窗口截断影响）。
   const cutoff24h = now - 86_400_000;
@@ -408,6 +520,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     playbooks,
     workflow_runs: workflowRuns,
     pending_confirms: pendingConfirms,
+    scheduled_summary: scheduledSummary,
     schedules: scheduleList,
   };
 }
