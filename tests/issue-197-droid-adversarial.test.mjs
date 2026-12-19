@@ -24,7 +24,9 @@ import {
   authorizeT3Mcp,
   getValidT3McpCredential,
   inspectT3McpStatus,
+  mintT3PairingCode,
   readLiveT3RuntimeState,
+  revokeT3PairingCode,
   writeT3McpCredential,
 } from "../src/core/t3-mcp-auth.mjs";
 import { T3McpClient, T3McpTransport, buildT3McpModelSelection } from "../src/core/t3-mcp-transport.mjs";
@@ -1157,4 +1159,183 @@ test("[BUG P1][e2e] 401 降级窗口内到达的 steer：被转成 T3 CLI cold r
     await env.done();
     await mock.close();
   }
+});
+
+// ===========================================================================
+// 7. Issue #202 无头配对安全红线对抗测试
+// ===========================================================================
+
+test("[OK][Issue #202] --no-browser (authMode=headless) 失败即退出，不触发浏览器/回调，且错误与堆栈不含配对码或原始响应体", async () => {
+  const PAIR_SECRET = "t3_pair_SECRET_NEVER_LEAK_999";
+  const RAW_BODY_SECRET = "upstream_raw_body_LEAK_999_" + PAIR_SECRET;
+  const { homeDir, configDir } = authEnv();
+  let authUrlCalled = false;
+  let fallbackCalled = false;
+  const revoked = [];
+  const tokenBodies = [];
+  const baseFetch = oauthFetchStub({ tokenBodies });
+  const fetchImpl = async (url, opts) => {
+    if (String(url).endsWith("/oauth/mcp/decision")) {
+      return new Response(RAW_BODY_SECRET, { status: 403, headers: { "content-type": "text/plain" } });
+    }
+    return baseFetch(url, opts);
+  };
+  const err = await authorizeT3Mcp({
+    configDir,
+    homeDir,
+    env: {},
+    authMode: "headless",
+    openBrowser: false,
+    timeoutMs: 5000,
+    fetchImpl,
+    mintPairingCodeFn: async () => ({ id: "pair_hl_1", credential: PAIR_SECRET }),
+    revokePairingCodeFn: async (id) => { revoked.push(id); },
+    onFallback: () => { fallbackCalled = true; },
+    onAuthUrl: () => { authUrlCalled = true; },
+  }).catch((e) => e);
+  assert.ok(err instanceof Error);
+  assert.equal(authUrlCalled, false, "headless 失败绝不能触发 onAuthUrl");
+  assert.equal(fallbackCalled, false, "headless 失败绝不能触发 onFallback");
+  assert.equal(tokenBodies.length, 0, "headless 失败绝不能换取 token");
+  assert.deepEqual(revoked, ["pair_hl_1"]);
+  const dumped = util.inspect(err, { depth: 5 }) + String(err.stack) + String(err.message);
+  assert.equal(dumped.includes(PAIR_SECRET), false, "异常对象/堆栈泄露了配对码");
+  assert.equal(dumped.includes("upstream_raw_body_LEAK_999"), false, "异常对象/堆栈泄露了原始 HTTP 响应体");
+
+  // decision 请求抛出携带配对码的异常时，sanitizeSecretReason 必须将配对码脱敏为 [REDACTED]
+  const decisionThrowFetch = async (url, opts) => {
+    if (String(url).endsWith("/oauth/mcp/decision")) {
+      throw new Error("decision network error with " + PAIR_SECRET);
+    }
+    return baseFetch(url, opts);
+  };
+  const redactedErr = await authorizeT3Mcp({
+    configDir,
+    homeDir,
+    env: {},
+    authMode: "headless",
+    openBrowser: false,
+    timeoutMs: 5000,
+    fetchImpl: decisionThrowFetch,
+    mintPairingCodeFn: async () => ({ id: "pair_hl_2", credential: PAIR_SECRET }),
+    revokePairingCodeFn: async () => {},
+  }).catch((e) => e);
+  assert.ok(redactedErr instanceof Error);
+  assert.ok(redactedErr.message.includes("[REDACTED]"), "应触发 sanitizeSecretReason 脱敏为 [REDACTED]");
+  assert.equal((util.inspect(redactedErr, { depth: 5 }) + String(redactedErr.stack) + String(redactedErr.message)).includes(PAIR_SECRET), false);
+});
+
+test("[OK][Issue #202] redirectTo 篡改防御：伪造 state / 篡改 origin 或 path / 携带 error / 缺 code 一律拒绝且不换取 token", async () => {
+  const cases = [
+    { name: "forged_state", build: (auth) => `${auth.redirect_uri}?code=evil_code&state=forged_state` },
+    { name: "tampered_origin", build: (auth) => `http://evil.example.invalid/callback?code=evil_code&state=${encodeURIComponent(auth.state)}` },
+    { name: "tampered_path", build: (auth) => `${new URL(auth.redirect_uri).origin}/other?code=evil_code&state=${encodeURIComponent(auth.state)}` },
+    { name: "error_param", build: (auth) => `${auth.redirect_uri}?error=access_denied&state=${encodeURIComponent(auth.state)}` },
+    { name: "missing_code", build: (auth) => `${auth.redirect_uri}?state=${encodeURIComponent(auth.state)}` },
+    { name: "unparseable_url", build: () => "://not-a-valid-url" },
+  ];
+  for (const tc of cases) {
+    const { homeDir, configDir } = authEnv();
+    const tokenBodies = [];
+    const revoked = [];
+    const baseFetch = oauthFetchStub({ tokenBodies });
+    const fetchImpl = async (url, opts) => {
+      if (String(url).endsWith("/oauth/mcp/decision")) {
+        const body = JSON.parse(opts.body || "{}");
+        return new Response(JSON.stringify({ redirectTo: tc.build(body.authorization) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return baseFetch(url, opts);
+    };
+    await assert.rejects(
+      () =>
+        authorizeT3Mcp({
+          configDir,
+          homeDir,
+          env: {},
+          authMode: "headless",
+          openBrowser: false,
+          timeoutMs: 5000,
+          fetchImpl,
+          mintPairingCodeFn: async () => ({ id: `pair_${tc.name}`, credential: `cred_${tc.name}` }),
+          revokePairingCodeFn: async (id) => { revoked.push(id); },
+        }),
+      /自动配对失败/,
+      tc.name
+    );
+    assert.equal(tokenBodies.length, 0, `${tc.name} 绝不能换取 token`);
+    assert.deepEqual(revoked, [`pair_${tc.name}`], `${tc.name} 应撤销未消费配对码`);
+  }
+});
+
+test("[OK][Issue #202] 回环与同源校验不可绕过：服务离线或元数据非同源时直接硬失败，绝不签发配对码或回退", async () => {
+  // 1) 服务离线
+  const offlineHome = mkTmp("ah-adv-off-h-");
+  const offlineCfg = mkTmp("ah-adv-off-c-");
+  let mintCalled = false;
+  let fallbackCalled = false;
+  await assert.rejects(
+    () =>
+      authorizeT3Mcp({
+        configDir: offlineCfg,
+        homeDir: offlineHome,
+        env: {},
+        authMode: "auto",
+        openBrowser: false,
+        mintPairingCodeFn: async () => { mintCalled = true; return { id: "x", credential: "y" }; },
+        onFallback: () => { fallbackCalled = true; },
+      }),
+    /未发现正在运行的 T3 Code 服务/
+  );
+  assert.equal(mintCalled, false);
+  assert.equal(fallbackCalled, false);
+
+  // 2) 元数据 token_endpoint 指向外部域
+  const { homeDir, configDir } = authEnv();
+  await assert.rejects(
+    () =>
+      authorizeT3Mcp({
+        configDir,
+        homeDir,
+        env: {},
+        authMode: "auto",
+        openBrowser: false,
+        fetchImpl: oauthFetchStub({ meta: { token_endpoint: "http://evil.example.invalid/token" } }),
+        mintPairingCodeFn: async () => { mintCalled = true; return { id: "x", credential: "y" }; },
+        onFallback: () => { fallbackCalled = true; },
+      }),
+    /不属于本机 T3 服务/
+  );
+  assert.equal(mintCalled, false);
+  assert.equal(fallbackCalled, false);
+});
+
+test("[OK][Issue #202] 零 shell 执行：baseDir 含空格与 shell 元字符时仍以 shell:false 参数数组直传", async () => {
+  const trickyBase = path.join(mkTmp("ah-adv-sh-"), "dir with space; $(echo pwned)");
+  const seen = [];
+  const fakeSpawn = (file, args, options) => {
+    seen.push({ file, args, options });
+    const listeners = {};
+    const stdoutListeners = {};
+    const child = {
+      stdout: { on: (ev, fn) => { stdoutListeners[ev] = fn; } },
+      stderr: { on: () => {} },
+      on: (ev, fn) => { listeners[ev] = fn; },
+      kill: () => {},
+    };
+    queueMicrotask(() => {
+      stdoutListeners.data?.(Buffer.from(JSON.stringify({ id: "p_sh", credential: "c_sh" })));
+      listeners.close?.(0);
+    });
+    return child;
+  };
+  await mintT3PairingCode({ baseDir: trickyBase, platform: "darwin", spawnFn: fakeSpawn });
+  await revokeT3PairingCode("p_sh", { baseDir: trickyBase, platform: "darwin", spawnFn: fakeSpawn });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].options.shell, false);
+  assert.equal(seen[1].options.shell, false);
+  assert.equal(seen[0].args[4], path.resolve(trickyBase));
+  assert.equal(seen[1].args[5], path.resolve(trickyBase));
 });

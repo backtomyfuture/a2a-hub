@@ -28,6 +28,7 @@ import { isValidModelInput, normalizeThinkingLevel } from "../core/thinking.mjs"
 import {
   authorizeT3Mcp,
   inspectT3McpStatus,
+  normalizeT3McpAccess,
   revokeT3Mcp,
 } from "../core/t3-mcp-auth.mjs";
 
@@ -443,6 +444,19 @@ function formatExpiry(expiresAt) {
   }
 }
 
+const T3_WORKERS_AUTH_USAGE =
+  "用法: ah workers auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]";
+
+function formatManualPairingHint(baseDir) {
+  const rawDir = String(baseDir || "").trim() || "~/.t3";
+  const quotedDir = /\s/.test(rawDir) ? `"${rawDir}"` : rawDir;
+  return (
+    `若页面要求配对码，可在本机执行：\n` +
+    `  t3 auth pairing create --base-dir ${quotedDir} --ttl 5m --label a2a-hub --json\n` +
+    `（仅本机 127.0.0.1 回环生效，无需开启 Tailscale 或 T3 Connect）`
+  );
+}
+
 export async function runT3WorkersAuth({
   configDir,
   flags = {},
@@ -452,11 +466,25 @@ export async function runT3WorkersAuth({
   openBrowser = true,
   timeoutMs = 300_000,
   io = console,
+  onAuthUrl = null,
+  mintPairingCodeFn = null,
+  revokePairingCodeFn = null,
 } = {}) {
   const target = String(flags._?.[2] || flags._?.[3] || "").trim().toLowerCase();
   if (target && target !== "t3") {
-    throw new Error("用法: ah workers auth t3 [--worker <key>] [--status | --revoke]");
+    throw new Error(T3_WORKERS_AUTH_USAGE);
   }
+  const forceBrowser = Boolean(flags.browser);
+  const noBrowser = Boolean(flags["no-browser"]);
+  if (forceBrowser && noBrowser) {
+    throw new Error("--browser 与 --no-browser 不能同时使用");
+  }
+  if (flags.access === true) {
+    throw new Error("--access 需要指定权限档位（可选: full-access | auto | approval-required）");
+  }
+  const access = normalizeT3McpAccess(flags.access);
+  const authMode = forceBrowser ? "browser" : noBrowser ? "headless" : "auto";
+
   // 与 daemon/doctor 同源：按 workers.json 里 T3 Worker 的命令（含自定义 --base-dir）定位实例。
   let workers = [];
   try {
@@ -487,8 +515,14 @@ export async function runT3WorkersAuth({
     io.log("✓ 已撤销本机 T3 MCP 授权并删除本地凭据");
     return 0;
   }
-  io.log("即将打开浏览器，请在 T3 授权页批准 a2a-hub 访问本机 MCP。");
-  io.log("若页面要求配对，请按提示运行 t3 pair 填入一次配对码。");
+  if (authMode === "browser") {
+    io.log("即将打开浏览器，请在 T3 授权页批准 a2a-hub 访问本机 MCP。");
+    io.log(formatManualPairingHint(status.base_dir));
+  } else if (authMode === "headless") {
+    io.log(`正在执行本机免浏览器自动配对 T3 MCP（权限档位: ${access}，仅走 127.0.0.1 回环）...`);
+  } else {
+    io.log(`正在尝试本机免浏览器自动配对 T3 MCP（权限档位: ${access}，仅走 127.0.0.1 回环）...`);
+  }
   const result = await authorizeT3Mcp({
     configDir,
     homeDir,
@@ -497,11 +531,21 @@ export async function runT3WorkersAuth({
     fetchImpl,
     openBrowser,
     timeoutMs,
+    authMode,
+    access,
+    mintPairingCodeFn,
+    revokePairingCodeFn,
+    onFallback: (reason) => {
+      io.log(`! 本机自动配对未完成（${reason}），已回退到浏览器授权。`);
+      io.log(formatManualPairingHint(status.base_dir));
+    },
     onAuthUrl: (url) => {
       io.log(`请在浏览器完成授权:\n  ${url}`);
+      if (typeof onAuthUrl === "function") onAuthUrl(url);
     },
   });
-  io.log(`✓ T3 MCP 授权成功，到期时间 ${formatExpiry(result.expires_at)}`);
+  const modeDesc = result.method === "headless" ? `免浏览器自动配对，权限=${result.access || access}` : "浏览器授权";
+  io.log(`✓ T3 MCP 授权成功（${modeDesc}），到期时间 ${formatExpiry(result.expires_at)}`);
   io.log("  运行中的守护进程将在数秒内自动同步 steer_mode=native，无需重启。");
   return 0;
 }

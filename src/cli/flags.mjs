@@ -32,6 +32,9 @@ const BOOLEAN_FLAGS = new Set([
   "coordinator",
   "test",
   "finding",
+  "browser",
+  "no-browser",
+  "revoke",
 ]);
 
 const REPEATABLE_FLAGS = new Set(["attach", "ack"]);

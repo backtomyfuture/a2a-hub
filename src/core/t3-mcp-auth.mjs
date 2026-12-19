@@ -7,13 +7,37 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { splitCommandLine } from "./proc.mjs";
+import { whichBinary } from "./config.mjs";
+import {
+  buildProcEnv,
+  findWinSibling,
+  isWinSpawnableExt,
+  resolveNodeCmdShim,
+  splitCommandLine,
+} from "./proc.mjs";
 
 export const T3_MCP_AUTH_FILENAME = "t3-mcp-auth.json";
 export const T3_MCP_AUTH_VERSION = 2;
 export const T3_MCP_TOKEN_SKEW_MS = 60_000;
 export const T3_MCP_DEFAULT_EXPIRES_IN_SEC = 2_592_000;
+export const T3_MCP_ACCESS_LEVELS = new Set(["full-access", "auto", "approval-required"]);
+const T3_MCP_AUTH_MODES = new Set(["browser", "auto", "headless"]);
+const T3_PAIRING_CLI_TIMEOUT_MS = 15_000;
+const T3_PAIRING_MAX_OUTPUT_BYTES = 128 * 1024;
 const AUTH_FILE_MODE = 0o600;
+
+export function normalizeT3McpAccess(raw) {
+  if (raw === undefined || raw === null) return "full-access";
+  if (typeof raw !== "string") {
+    throw new Error(`非法 --access 参数（仅支持: ${[...T3_MCP_ACCESS_LEVELS].join(" | ")}）`);
+  }
+  const value = raw.trim().toLowerCase();
+  if (!value) return "full-access";
+  if (!T3_MCP_ACCESS_LEVELS.has(value)) {
+    throw new Error(`不支持的 T3 MCP 权限档位 "${value}"（仅支持: ${[...T3_MCP_ACCESS_LEVELS].join(" | ")}）`);
+  }
+  return value;
+}
 
 function expandHomePath(raw, homeDir) {
   const s = String(raw || "").trim();
@@ -409,6 +433,231 @@ function closeServer(server) {
   });
 }
 
+// 解析本机 t3 CLI 入口：优先沿用 worker.command 首 token，回退 "t3"；Windows 兼容 .cmd Node shim 零壳直跑。
+export function resolveT3CliBinary({
+  worker = null,
+  command = "",
+  env = process.env,
+  platform = process.platform,
+  fsImpl = fs,
+  execPath = process.execPath,
+  whichFn = whichBinary,
+} = {}) {
+  const parts = splitCommandLine(command || worker?.command || "");
+  let bin = String(parts[0] || "").trim() || "t3";
+  const procEnv = buildProcEnv(env, platform);
+  if (platform === "win32") {
+    const hasDirSep = bin.includes("\\") || bin.includes("/");
+    if (!hasDirSep && !isWinSpawnableExt(bin, procEnv) && typeof whichFn === "function") {
+      try {
+        const hit = whichFn(bin, { env: procEnv });
+        if (hit) bin = hit;
+      } catch {}
+    } else if (hasDirSep && !isWinSpawnableExt(bin, procEnv)) {
+      const sib = findWinSibling(bin, { env: procEnv, fsImpl });
+      if (sib) bin = sib;
+    }
+    if (/\.(?:bat|cmd)$/i.test(bin)) {
+      const shim = resolveNodeCmdShim(bin, { fsImpl, execPath });
+      if (shim) {
+        return {
+          file: shim.node,
+          prefixArgs: [...shim.args],
+          binary: bin,
+          env: procEnv,
+        };
+      }
+    }
+  }
+  return {
+    file: bin,
+    prefixArgs: [],
+    binary: bin,
+    env: procEnv,
+  };
+}
+
+// 严禁 shell 拼接：所有 t3 子进程调用均按参数数组 shell:false 直传，确保 --base-dir 含空格或特殊字符安全。
+function runT3CliArgv(file, args, { env = process.env, timeoutMs = T3_PAIRING_CLI_TIMEOUT_MS, spawnFn = spawn } = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnFn(file, args, {
+        shell: false,
+        env,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      resolve({ code: null, timedOut: false, stdout: "", spawnError: err });
+      return;
+    }
+    const chunks = [];
+    let collectedBytes = 0;
+    let settled = false;
+    let timedOut = false;
+    let timer = null;
+    let killTimer = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolve(result);
+    };
+    child.stdout?.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const remain = T3_PAIRING_MAX_OUTPUT_BYTES - collectedBytes;
+      if (remain > 0) {
+        chunks.push(buf.length > remain ? buf.subarray(0, remain) : buf);
+        collectedBytes += Math.min(buf.length, remain);
+      }
+    });
+    // 消费 stderr 防止管道写满阻塞，但不拼入错误对象避免凭据外泄。
+    child.stderr?.on("data", () => {});
+    child.on("error", (err) => finish({ code: null, timedOut, stdout: "", spawnError: err }));
+    child.on("close", (code) =>
+      finish({
+        code,
+        timedOut,
+        stdout: Buffer.concat(chunks).toString("utf8"),
+        spawnError: null,
+      })
+    );
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+      // 兜底防止子进程忽略 SIGTERM 导致挂死：1500ms 后强杀并收尾。
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        finish({ code: null, timedOut: true, stdout: "", spawnError: null });
+      }, 1500);
+      if (typeof killTimer.unref === "function") killTimer.unref();
+    }, Math.max(1000, Number(timeoutMs) || T3_PAIRING_CLI_TIMEOUT_MS));
+    if (typeof timer.unref === "function") timer.unref();
+  });
+}
+
+export async function mintT3PairingCode({
+  baseDir = "",
+  worker = null,
+  command = "",
+  homeDir = os.homedir(),
+  env = process.env,
+  platform = process.platform,
+  fsImpl = fs,
+  execPath = process.execPath,
+  whichFn = whichBinary,
+  timeoutMs = T3_PAIRING_CLI_TIMEOUT_MS,
+  spawnFn = spawn,
+} = {}) {
+  const resolvedBaseDir = resolveT3BaseDir({ worker, command, baseDir, homeDir, env });
+  const resolvedBin = resolveT3CliBinary({ worker, command, env, platform, fsImpl, execPath, whichFn });
+  const cliArgs = [
+    ...resolvedBin.prefixArgs,
+    "auth",
+    "pairing",
+    "create",
+    "--base-dir",
+    resolvedBaseDir,
+    "--ttl",
+    "5m",
+    "--label",
+    "a2a-hub",
+    "--json",
+  ];
+  const res = await runT3CliArgv(resolvedBin.file, cliArgs, {
+    env: resolvedBin.env,
+    timeoutMs,
+    spawnFn,
+  });
+  if (res.spawnError) {
+    throw new Error(`无法执行本机 T3 CLI 签发配对码（${res.spawnError.code || "spawn_error"}）`);
+  }
+  if (res.timedOut) {
+    throw new Error("执行 t3 auth pairing create 超时");
+  }
+  if (res.code !== 0) {
+    throw new Error(`t3 auth pairing create 执行失败（退出码 ${res.code ?? "unknown"}）`);
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(String(res.stdout || "").trim());
+  } catch {
+    throw new Error("t3 auth pairing create 返回非 JSON 输出");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("t3 auth pairing create 返回结构无效");
+  }
+  const id = typeof parsed.id === "string" ? parsed.id.trim() : "";
+  const credential = typeof parsed.credential === "string" ? parsed.credential.trim() : "";
+  if (!credential) {
+    throw new Error("t3 auth pairing create 未返回有效配对码");
+  }
+  return {
+    id,
+    credential,
+    base_dir: resolvedBaseDir,
+  };
+}
+
+export async function revokeT3PairingCode(
+  id,
+  {
+    baseDir = "",
+    worker = null,
+    command = "",
+    homeDir = os.homedir(),
+    env = process.env,
+    platform = process.platform,
+    fsImpl = fs,
+    execPath = process.execPath,
+    whichFn = whichBinary,
+    timeoutMs = T3_PAIRING_CLI_TIMEOUT_MS,
+    spawnFn = spawn,
+  } = {}
+) {
+  const cleanId = typeof id === "string" ? id.trim() : "";
+  if (!cleanId) return { ok: false, skipped: true };
+  try {
+    const resolvedBaseDir = resolveT3BaseDir({ worker, command, baseDir, homeDir, env });
+    const resolvedBin = resolveT3CliBinary({ worker, command, env, platform, fsImpl, execPath, whichFn });
+    const cliArgs = [
+      ...resolvedBin.prefixArgs,
+      "auth",
+      "pairing",
+      "revoke",
+      cleanId,
+      "--base-dir",
+      resolvedBaseDir,
+    ];
+    const res = await runT3CliArgv(resolvedBin.file, cliArgs, {
+      env: resolvedBin.env,
+      timeoutMs,
+      spawnFn,
+    });
+    return { ok: !res.spawnError && !res.timedOut && res.code === 0 };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function sanitizeSecretReason(err, secrets = []) {
+  let msg = String(err?.message || err || "本机自动配对失败").replace(/[\r\n]+/g, " ").trim();
+  for (const sec of secrets) {
+    const s = typeof sec === "string" ? sec.trim() : "";
+    if (s && msg.includes(s)) {
+      msg = msg.split(s).join("[REDACTED]");
+    }
+  }
+  if (!msg) msg = "本机自动配对失败";
+  return msg.slice(0, 200);
+}
+
 export async function authorizeT3Mcp({
   configDir,
   baseDir = "",
@@ -422,7 +671,17 @@ export async function authorizeT3Mcp({
   timeoutMs = 300_000,
   fsImpl = fs,
   isAliveFn = isProcessAlive,
+  authMode = "browser",
+  access = "full-access",
+  onFallback = null,
+  mintPairingCodeFn = null,
+  revokePairingCodeFn = null,
 } = {}) {
+  const normalizedMode = String(authMode || "browser").trim().toLowerCase();
+  if (!T3_MCP_AUTH_MODES.has(normalizedMode)) {
+    throw new Error(`不支持的 T3 授权模式 "${normalizedMode}"（仅支持: browser | auto | headless）`);
+  }
+  const normalizedAccess = normalizeT3McpAccess(access);
   if (typeof fetchImpl !== "function") {
     throw new Error("当前环境缺少 fetch，无法发起 T3 MCP 授权");
   }
@@ -505,77 +764,188 @@ export async function authorizeT3Mcp({
     const state = randomBase64Url(32);
     const codeVerifier = randomBase64Url(32);
     const codeChallenge = sha256Base64Url(codeVerifier);
-    const authUrl = new URL(authorizationEndpoint);
-    authUrl.searchParams.set("response_type", "code");
-    authUrl.searchParams.set("client_id", clientId);
-    authUrl.searchParams.set("redirect_uri", redirectUri);
-    authUrl.searchParams.set("state", state);
-    authUrl.searchParams.set("code_challenge", codeChallenge);
-    authUrl.searchParams.set("code_challenge_method", "S256");
-    authUrl.searchParams.set("resource", advertisedResource);
 
-    const callback = await new Promise((resolve, reject) => {
-      timeoutTimer = setTimeout(() => {
-        reject(new Error("等待 T3 授权超时，请重新执行 ah workers auth t3"));
-      }, Math.max(5_000, Number(timeoutMs) || 300_000));
-      if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
+    let authCode = "";
+    let authMethod = "browser";
+    let grantedAccess;
 
-      server.on("request", (req, res) => {
-        try {
-          const reqUrl = new URL(req.url || "/", redirectUri);
-          if (reqUrl.pathname !== "/callback") {
-            res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-            res.end("Not Found");
-            return;
-          }
-          const err = String(reqUrl.searchParams.get("error") || "").trim();
-          const errDesc = String(reqUrl.searchParams.get("error_description") || "").trim();
-          const gotState = String(reqUrl.searchParams.get("state") || "");
-          const code = String(reqUrl.searchParams.get("code") || "").trim();
-          // 先校验 state：任意本机网页都能请求回环端口，state 不对的请求只拒绝、不终止本次授权。
-          if (gotState !== state) {
-            res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-            res.end(htmlPage("授权校验失败", "回调 state 不匹配，已忽略此请求。"));
-            return;
-          }
-          if (err) {
-            res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-            res.end(htmlPage("授权未完成", `T3 返回错误：${err}${errDesc ? `（${errDesc}）` : ""}。可关闭此页面后重试。`));
-            resolve({ ok: false, error: err, error_description: errDesc });
-            return;
-          }
-          if (!code) {
-            res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-            res.end(htmlPage("授权失败", "回调缺少授权码。请关闭页面后重试。"));
-            resolve({ ok: false, error: "missing_code" });
-            return;
-          }
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(htmlPage("授权成功", "a2a-hub 已完成本机 T3 MCP 授权，可以关闭此页面。"));
-          resolve({ ok: true, code });
-        } catch (e) {
-          try {
-            res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-            res.end("callback error");
-          } catch {}
-          reject(e);
+    if (normalizedMode === "auto" || normalizedMode === "headless") {
+      let pairingId = "";
+      let pairingCredential = "";
+      let shouldRevokePairing = false;
+      try {
+        const mintFn = typeof mintPairingCodeFn === "function" ? mintPairingCodeFn : mintT3PairingCode;
+        const minted = await mintFn({
+          baseDir: runtime.base_dir,
+          worker,
+          command,
+          homeDir,
+          env,
+        });
+        pairingId = typeof minted?.id === "string" ? minted.id.trim() : "";
+        pairingCredential = typeof minted?.credential === "string" ? minted.credential.trim() : "";
+        if (!pairingCredential) {
+          throw new Error("本机 T3 配对码签发未返回有效凭据");
         }
+        shouldRevokePairing = Boolean(pairingId);
+
+        const decisionUrl = new URL("/oauth/mcp/decision", runtime.origin).toString();
+        const decisionRes = await fetchJson(fetchImpl, decisionUrl, {
+          method: "POST",
+          redirect: "manual",
+          signal: AbortSignal.timeout(15_000),
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify({
+            authorization: {
+              response_type: "code",
+              client_id: clientId,
+              redirect_uri: redirectUri,
+              code_challenge: codeChallenge,
+              code_challenge_method: "S256",
+              state,
+              resource: advertisedResource,
+            },
+            decision: {
+              _tag: "pairing-code",
+              access: normalizedAccess,
+              code: pairingCredential,
+            },
+          }),
+        });
+        if (decisionRes.resp.status !== 200) {
+          throw new Error(`T3 本机无头审批失败（HTTP ${decisionRes.resp.status}）`);
+        }
+        const redirectTo = typeof decisionRes.json?.redirectTo === "string" ? decisionRes.json.redirectTo.trim() : "";
+        if (!redirectTo) {
+          throw new Error("T3 本机无头审批响应缺少 redirectTo");
+        }
+        let parsedRedirect;
+        try {
+          parsedRedirect = new URL(redirectTo);
+        } catch {
+          throw new Error("T3 本机无头审批返回的 redirectTo 格式非法");
+        }
+        if (`${parsedRedirect.origin}${parsedRedirect.pathname}` !== redirectUri) {
+          throw new Error("T3 本机无头审批返回的 redirectTo 与本机回调地址不匹配");
+        }
+        if (parsedRedirect.searchParams.get("state") !== state) {
+          throw new Error("T3 本机无头审批返回的 state 校验失败");
+        }
+        const decisionErr = String(parsedRedirect.searchParams.get("error") || "").trim();
+        if (decisionErr) {
+          throw new Error(`T3 本机无头审批返回错误（${decisionErr.slice(0, 64)}）`);
+        }
+        const code = String(parsedRedirect.searchParams.get("code") || "").trim();
+        if (!code) {
+          throw new Error("T3 本机无头审批响应缺少授权码");
+        }
+        shouldRevokePairing = false;
+        authCode = code;
+        authMethod = "headless";
+        grantedAccess = normalizedAccess;
+      } catch (headlessErr) {
+        if (shouldRevokePairing && pairingId) {
+          const revokeFn = typeof revokePairingCodeFn === "function" ? revokePairingCodeFn : revokeT3PairingCode;
+          try {
+            await revokeFn(pairingId, {
+              baseDir: runtime.base_dir,
+              worker,
+              command,
+              homeDir,
+              env,
+            });
+          } catch {
+            // best-effort 清理未消费配对码，不覆盖主错误。
+          }
+        }
+        const safeReason = sanitizeSecretReason(headlessErr, [pairingCredential, codeVerifier, authCode]);
+        if (normalizedMode === "headless") {
+          throw new Error(`T3 本机免浏览器自动配对失败：${safeReason}`);
+        }
+        if (typeof onFallback === "function") {
+          onFallback(safeReason);
+        }
+      }
+    }
+
+    if (!authCode) {
+      const authUrl = new URL(authorizationEndpoint);
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set("client_id", clientId);
+      authUrl.searchParams.set("redirect_uri", redirectUri);
+      authUrl.searchParams.set("state", state);
+      authUrl.searchParams.set("code_challenge", codeChallenge);
+      authUrl.searchParams.set("code_challenge_method", "S256");
+      authUrl.searchParams.set("resource", advertisedResource);
+
+      const callback = await new Promise((resolve, reject) => {
+        timeoutTimer = setTimeout(() => {
+          reject(new Error("等待 T3 授权超时，请重新执行 ah workers auth t3"));
+        }, Math.max(5_000, Number(timeoutMs) || 300_000));
+        if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
+
+        server.on("request", (req, res) => {
+          try {
+            const reqUrl = new URL(req.url || "/", redirectUri);
+            if (reqUrl.pathname !== "/callback") {
+              res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+              res.end("Not Found");
+              return;
+            }
+            const err = String(reqUrl.searchParams.get("error") || "").trim();
+            const errDesc = String(reqUrl.searchParams.get("error_description") || "").trim();
+            const gotState = String(reqUrl.searchParams.get("state") || "");
+            const code = String(reqUrl.searchParams.get("code") || "").trim();
+            // 先校验 state：任意本机网页都能请求回环端口，state 不对的请求只拒绝、不终止本次授权。
+            if (gotState !== state) {
+              res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(htmlPage("授权校验失败", "回调 state 不匹配，已忽略此请求。"));
+              return;
+            }
+            if (err) {
+              res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(htmlPage("授权未完成", `T3 返回错误：${err}${errDesc ? `（${errDesc}）` : ""}。可关闭此页面后重试。`));
+              resolve({ ok: false, error: err, error_description: errDesc });
+              return;
+            }
+            if (!code) {
+              res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(htmlPage("授权失败", "回调缺少授权码。请关闭页面后重试。"));
+              resolve({ ok: false, error: "missing_code" });
+              return;
+            }
+            res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(htmlPage("授权成功", "a2a-hub 已完成本机 T3 MCP 授权，可以关闭此页面。"));
+            resolve({ ok: true, code });
+          } catch (e) {
+            try {
+              res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+              res.end("callback error");
+            } catch {}
+            reject(e);
+          }
+        });
+
+        if (typeof onAuthUrl === "function") onAuthUrl(authUrl.toString());
+        if (openBrowser) defaultOpenBrowser(authUrl.toString());
       });
 
-      if (typeof onAuthUrl === "function") onAuthUrl(authUrl.toString());
-      if (openBrowser) defaultOpenBrowser(authUrl.toString());
-    });
-
-    if (!callback.ok) {
-      throw new Error(
-        `T3 授权被拒绝：${callback.error.slice(0, 200)}${callback.error_description ? ` (${callback.error_description.slice(0, 200)})` : ""}`
-      );
+      if (!callback.ok) {
+        throw new Error(
+          `T3 授权被拒绝：${callback.error.slice(0, 200)}${callback.error_description ? ` (${callback.error_description.slice(0, 200)})` : ""}`
+        );
+      }
+      authCode = callback.code;
+      authMethod = "browser";
     }
 
     // T3 token 端点契约要求 form-urlencoded，发 JSON 会失败。
     const form = new URLSearchParams({
       grant_type: "authorization_code",
-      code: callback.code,
+      code: authCode,
       redirect_uri: redirectUri,
       client_id: clientId,
       code_verifier: codeVerifier,
@@ -610,6 +980,8 @@ export async function authorizeT3Mcp({
     );
     return {
       ok: true,
+      method: authMethod,
+      ...(authMethod === "headless" ? { access: grantedAccess } : {}),
       expires_at: saved.expires_at,
       scope: saved.scope,
       origin,
