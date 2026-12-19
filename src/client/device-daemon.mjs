@@ -34,7 +34,7 @@ import {
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { extractLastAuthRequest, isTaskApproved } from "../core/server-secret.mjs";
 import { buildProcEnv, resolveNodeCmdShim, runDetachedArgv, runDetachedCommand, splitCommandLine } from "../core/proc.mjs";
-import { validateImessageTarget } from "../core/wake-channels.mjs";
+import { parseImessageWakeTargets, validateImessageTarget } from "../core/wake-channels.mjs";
 import {
   formatScriptInputsPreview,
   isScriptWorker,
@@ -775,11 +775,9 @@ export class DeviceDaemon {
     // 是否接受控制台远程修改本机工作区根目录：AH_REMOTE_WORKSPACE_EDIT 显式开关优先，否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭）。
     const mergedEnv = { ...loadAppEnv(configDir), ...this.env };
     this.remoteWorkspaceEdit = resolveRemoteWorkspaceEdit(mergedEnv, allowRemoteWorkspaceEdit === true);
-    this.imessageWakeEnabled =
-      imessageWakeEnabled !== undefined
-        ? Boolean(imessageWakeEnabled)
-        : resolveImessageWakeEnabled(mergedEnv, false);
+    this._imessageWakeEnabledOverride = imessageWakeEnabled;
     this.imessageSenderFn = typeof imessageSenderFn === "function" ? imessageSenderFn : sendMacImessage;
+    this._refreshImessageWakeState();
     this._lastWorkspaceApply = new Map(); // workerKey -> 最近一次远程修改结果（只含 name 与原因码）
 
     this.sessionStore = new SessionStore(configDir);
@@ -1298,7 +1296,31 @@ export class DeviceDaemon {
     await this.syncNow();
   }
 
+  _mergedRuntimeEnv() {
+    // 开关与白名单必须同一时机从 app.env + 进程 env 读取，避免一边生效一边漏读。
+    return { ...(this.configDir ? loadAppEnv(this.configDir) : {}), ...this.env };
+  }
+
+  _refreshImessageWakeState() {
+    const mergedEnv = this._mergedRuntimeEnv();
+    this.imessageWakeEnabled =
+      this._imessageWakeEnabledOverride !== undefined
+        ? Boolean(this._imessageWakeEnabledOverride)
+        : resolveImessageWakeEnabled(mergedEnv, false);
+    this.imessageWakeTargets = parseImessageWakeTargets(mergedEnv.AH_IMESSAGE_WAKE_TARGETS);
+    // 开启开关但白名单为空时视为未就绪，防止远程任意号码触发本机 Messages。
+    this.imessageWakeReady = Boolean(
+      this.imessageWakeEnabled && this.platform === "darwin" && this.imessageWakeTargets.length > 0
+    );
+  }
+
+  _reportImessageWake() {
+    this._refreshImessageWakeState();
+    return Boolean(this.imessageWakeReady);
+  }
+
   async syncNow({ onlyIfChanged = false } = {}) {
+    this._refreshImessageWakeState();
     this._loadWorkersIfChanged();
     this._cliConfigSignature = this._computeCliConfigSignature();
     const payload = this._buildSyncPayload();
@@ -1308,7 +1330,7 @@ export class DeviceDaemon {
       transport: "longpoll",
       max_concurrent: this.maxConcurrent,
       capabilities: {
-        imessage_wake_enabled: Boolean(this.imessageWakeEnabled && this.platform === "darwin"),
+        imessage_wake_enabled: this._reportImessageWake(),
       },
     };
     const nextJson = JSON.stringify({ payload, deviceMeta });
@@ -3270,15 +3292,12 @@ export class DeviceDaemon {
         remainingTtlMs !== null && Number.isFinite(remainingTtlMs)
           ? remainingTtlMs <= 0
           : (expiresAt > 0 && Date.now() > expiresAt);
-      const mergedEnv = { ...(this.configDir ? loadAppEnv(this.configDir) : {}), ...this.env };
-      const localTargetsRaw = String(mergedEnv.AH_IMESSAGE_WAKE_TARGETS || "").trim();
+      this._refreshImessageWakeState();
       const normalizeWakeTarget = (val) => {
         const s = String(val || "").trim();
         return s.includes("@") ? s.toLowerCase() : s;
       };
-      const localTargets = localTargetsRaw
-        ? new Set(localTargetsRaw.split(/[\s,;]+/).map(normalizeWakeTarget).filter(Boolean))
-        : null;
+      const localTargets = new Set(this.imessageWakeTargets.map(normalizeWakeTarget).filter(Boolean));
       let result;
       if (isExpired) {
         result = { ok: false, error_code: "expired", error: "唤醒指令已过期" };
@@ -3290,13 +3309,19 @@ export class DeviceDaemon {
           error_code: "disabled",
           error: "本机未开启 iMessage 提醒开关（请设置 AH_IMESSAGE_WAKE=1 后重启守护进程）",
         };
+      } else if (localTargets.size === 0) {
+        result = {
+          ok: false,
+          error_code: "targets_not_configured",
+          error: "已开启 iMessage 提醒，但还没有填写允许接收的联系人。请在本机配置目录的 app.env 写入 AH_IMESSAGE_WAKE_TARGETS（E.164 手机号或 Apple ID 邮箱，多个用逗号分隔），然后重启守护进程",
+        };
       } else if (!message.startsWith("[A2A-WAKE]")) {
         result = {
           ok: false,
           error_code: "invalid_message_prefix",
           error: "拒绝发送非门铃前缀消息（必须以 [A2A-WAKE] 开头）",
         };
-      } else if (localTargets && localTargets.size > 0 && !localTargets.has(normalizeWakeTarget(target))) {
+      } else if (!localTargets.has(normalizeWakeTarget(target))) {
         result = {
           ok: false,
           error_code: "target_not_allowed",
@@ -3342,7 +3367,7 @@ export class DeviceDaemon {
       mode: "full",
       activeTaskIds,
       seenSteerIds,
-      imessageWake: Boolean(this.imessageWakeEnabled && this.platform === "darwin"),
+      imessageWake: this._reportImessageWake(),
       signal: this._pollAbort.signal,
     });
     const pollDurationMs = Date.now() - pollStartedAt;
@@ -3463,7 +3488,7 @@ export class DeviceDaemon {
               mode: "control_only",
               activeTaskIds,
               seenSteerIds,
-              imessageWake: Boolean(this.imessageWakeEnabled && this.platform === "darwin"),
+              imessageWake: this._reportImessageWake(),
               signal: AbortSignal.any([this._pollAbort.signal, slotFreeAbort.signal]),
             });
             pollErrCount = 0;
@@ -3547,7 +3572,7 @@ export class DeviceDaemon {
                 mode: "control_only",
                 activeTaskIds,
                 seenSteerIds,
-                imessageWake: Boolean(this.imessageWakeEnabled && this.platform === "darwin"),
+                imessageWake: this._reportImessageWake(),
                 signal: AbortSignal.any([this._pollAbort.signal, partialSlotAbort.signal]),
               });
               await this._applyControlSignals(controlRes);

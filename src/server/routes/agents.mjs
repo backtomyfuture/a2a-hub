@@ -13,7 +13,7 @@ import { assertCapabilityDispatch } from "../../core/capability-card.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
 import { isScriptWorker, normalizeScriptApprovalPolicy } from "../../core/script-worker.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
-import { collectRegisteredFeishuTargets, normalizeWakeConfig } from "../../core/wake-channels.mjs";
+import { normalizeWakeConfig } from "../../core/wake-channels.mjs";
 import { changedDeviceSyncedFields, DEVICE_SYNCED_FIELDS, isRemoteDeviceWorker } from "../../core/device-sync-fields.mjs";
 import {
   readJsonBody,
@@ -61,7 +61,6 @@ export async function handleAgentRoutes(ctx) {
     req, res, url, method, pathname, actor,
     store, taskService, broker, webhooks, wakeChannels, configDir, hubDeviceId, getHubUrl, formatAgentsPublicList,
   } = ctx;
-  const routeEnv = typeof ctx.envResolver === "function" ? ctx.envResolver() : (ctx.env || process.env);
   let m;
   if (method === "GET" && pathname === "/api/v1/templates") {
     if (!requireOwner(res, actor)) return true;
@@ -103,8 +102,6 @@ export async function handleAgentRoutes(ctx) {
       const wakeChk = normalizeWakeConfig(rawWakeInput, {
         store,
         webhookUrl,
-        env: routeEnv,
-        allowedFeishuTargets: collectRegisteredFeishuTargets({ store, env: routeEnv }),
       });
       if (!wakeChk.ok) return sendError(res, 400, wakeChk.error, wakeChk.code || "invalid_wake_config");
       if (wakeChk.value) initialMetadata.wake = wakeChk.value;
@@ -242,8 +239,6 @@ export async function handleAgentRoutes(ctx) {
         const normWake = normalizeWakeConfig(safeIncomingMeta.wake, {
           store,
           webhookUrl: existing.webhook_url || "",
-          env: routeEnv,
-          allowedFeishuTargets: collectRegisteredFeishuTargets({ store, env: routeEnv }),
         });
         if (!normWake.ok) {
           return sendError(res, 400, normWake.error, normWake.code || "invalid_wake_config");
@@ -350,8 +345,6 @@ export async function handleAgentRoutes(ctx) {
         const wakeChk = normalizeWakeConfig(rawWake, {
           store,
           webhookUrl: effectiveWebhookUrl,
-          env: routeEnv,
-          allowedFeishuTargets: collectRegisteredFeishuTargets({ store, env: routeEnv }),
         });
         if (!wakeChk.ok) return sendError(res, 400, wakeChk.error, wakeChk.code || "invalid_wake_config");
         const incomingMeta = body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata) ? body.metadata : {};
@@ -536,6 +529,7 @@ export async function handleAgentRoutes(ctx) {
         ? {}
         : {
             message: resTest.error || resTest.error_code || "提醒测试失败",
+            error: resTest.error_code || "wake_test_failed",
             error_code: resTest.error_code || "wake_test_failed",
           }),
       result: resTest,

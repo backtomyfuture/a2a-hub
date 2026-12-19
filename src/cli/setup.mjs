@@ -22,6 +22,7 @@ import {
   saveWorkersJson,
   writeLockedAppEnvVars,
 } from "../core/config.mjs";
+import { validateImessageTarget } from "../core/wake-channels.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const APP_ROOT = path.resolve(__dirname, "..", "..");
@@ -290,6 +291,39 @@ async function askPrompt(rl, text, defaultVal = "") {
   });
 }
 
+export async function maybeConfigureImessageWake({ configDir, rl, io = console, platform = process.platform } = {}) {
+  if (platform !== "darwin") return false;
+  const yn = String(await askPrompt(rl, "是否允许这台 Mac 代发 iMessage 任务提醒？(y/N)", "N")).trim().toLowerCase();
+  if (yn !== "y" && yn !== "yes") return false;
+  let targets = [];
+  while (targets.length === 0) {
+    const raw = await askPrompt(rl, "请输入允许接收提醒的联系人（E.164 手机号或 Apple ID 邮箱，多个用逗号分隔）", "");
+    const parts = String(raw || "").split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
+    const invalid = [];
+    const okTargets = [];
+    for (const part of parts) {
+      const chk = validateImessageTarget(part);
+      if (!chk.ok) invalid.push(part);
+      else okTargets.push(chk.target);
+    }
+    if (invalid.length) {
+      io.log(`  这些联系人格式不对，请改成 +8613800138000 或 name@icloud.com：${invalid.join(", ")}`);
+      continue;
+    }
+    if (okTargets.length === 0) {
+      io.log("  至少填写一个允许接收提醒的手机号或 Apple ID 邮箱。");
+      continue;
+    }
+    targets = okTargets;
+  }
+  writeLockedAppEnvVars(configDir, {
+    AH_IMESSAGE_WAKE: "1",
+    AH_IMESSAGE_WAKE_TARGETS: targets.join(","),
+  });
+  io.log("  已开启本机 iMessage 提醒，并写入允许接收的联系人。首次发送时 macOS 可能弹出「信息」自动化授权，请点允许。");
+  return true;
+}
+
 export async function runInteractiveSetup({ configDir, flags = {}, io = console } = {}) {
   const modeFlag = flags.mode || (flags.role === "hub" ? "hub" : flags.role === "node" ? "device" : "");
   if (flags.yes || modeFlag) {
@@ -362,11 +396,15 @@ export async function runInteractiveSetup({ configDir, flags = {}, io = console 
     if (choice === "2") {
       const url = await askPrompt(rl, "请输入 Hub 挂载地址（可包含 token，如 http://<token>@<ip>:8787）", "");
       const devId = await askPrompt(rl, "本机设备名称/ID", sanitizeSlug(os.hostname()));
-      return runDeviceJoin({ configDir, joinUrl: url, deviceId: devId, maxConcurrent, io });
+      const joined = await runDeviceJoin({ configDir, joinUrl: url, deviceId: devId, maxConcurrent, io });
+      await maybeConfigureImessageWake({ configDir, rl, io });
+      return joined;
     }
     const listen = await askPrompt(rl, "Hub HTTP 监听地址", "0.0.0.0:8787");
     const devId = await askPrompt(rl, "本机设备 ID", sanitizeSlug(os.hostname()));
-    return runHubSetup({ configDir, listen, deviceId: devId, maxConcurrent, io });
+    const hub = await runHubSetup({ configDir, listen, deviceId: devId, maxConcurrent, io });
+    await maybeConfigureImessageWake({ configDir, rl, io });
+    return hub;
   } finally {
     rl.close();
   }

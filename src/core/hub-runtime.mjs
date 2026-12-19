@@ -535,7 +535,7 @@ export async function startHubRuntime({
   const webhooks = new WebhookDispatcher(store, { hubUrlResolver: resolvePublicUrl });
   // 审批相关开关在控制台可改（写 app.env），每次使用时重读，无需重启
   const resolveEnv = () => loadAppEnvCached(configDir, env);
-  // 门铃唤醒调度器接管运行期 webhook 与设备侧提醒，并复用防打扰状态机与双向唤醒
+  // 聊天类门铃（iMessage）与 Webhook 投递分路：Webhook 保持原样回调，互不接管。
   const wakeChannels = new WakeChannelScheduler({
     store,
     broker,
@@ -610,6 +610,7 @@ export async function startHubRuntime({
       } catch {}
     }
     broker.publish(event);
+    webhooks.handleEvent(event);
     wakeChannels.handleEvent(event);
     notifier.handleEvent(event);
     feishuApproval.handleEvent(event);

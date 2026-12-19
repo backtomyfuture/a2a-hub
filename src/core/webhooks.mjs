@@ -133,20 +133,12 @@ export class WebhookDispatcher {
   handleEvent(event) {
     if (!event) return;
     const hasCustomSender = this.sendToAgent !== WebhookDispatcher.prototype.sendToAgent;
-    const hasExplicitWake = (agentId) => {
-      const ag = typeof this.store?.getAgent === "function" ? this.store.getAgent(agentId) : null;
-      const rawWake = ag?.metadata?.wake;
-      return Boolean(rawWake && typeof rawWake === "object" && !Array.isArray(rawWake));
-    };
-
     if (
       event.runId &&
       event.fromNode &&
       event.fromNode !== "owner" &&
       ["workflow.completed", "workflow.confirm_required", "workflow.paused_error"].includes(event.type)
     ) {
-      // 若机主显式配置了 metadata.wake（含 enabled:false 显式关闭），交由 WakeChannelScheduler 统一接管
-      if (hasExplicitWake(event.fromNode)) return;
       // 先确认发起方确实配置了 Webhook，再读取 Hub URL，避免无 Webhook 节点高频触发配置读取。
       if (!hasCustomSender) {
         const cfg = this.store.getAgentWebhookSecret(event.fromNode);
@@ -197,12 +189,12 @@ export class WebhookDispatcher {
 
     if (targets.length === 0) return;
 
-    const configuredTargets = targets.filter((item) => {
-      if (hasExplicitWake(item.targetId)) return false;
-      if (hasCustomSender) return true;
-      const cfg = this.store.getAgentWebhookSecret(item.targetId);
-      return Boolean(cfg && cfg.url);
-    });
+    const configuredTargets = hasCustomSender
+      ? targets
+      : targets.filter((item) => {
+          const cfg = this.store.getAgentWebhookSecret(item.targetId);
+          return Boolean(cfg && cfg.url);
+        });
     if (configuredTargets.length === 0) return;
 
     const hubUrl = this._hubBaseUrl();

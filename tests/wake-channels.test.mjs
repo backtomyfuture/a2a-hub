@@ -24,6 +24,9 @@ import { handleTaskRoutes } from "../src/server/routes/tasks.mjs";
 import { HubStore } from "../src/store/db.mjs";
 import { renderAgentDrawer } from "../src/web/components/agent-drawer.js";
 import { setState } from "../src/web/state.js";
+import { maybeConfigureImessageWake } from "../src/cli/setup.mjs";
+import { runDoctor } from "../src/cli/doctor.mjs";
+import { loadAppEnv } from "../src/core/config.mjs";
 
 function makeTempDir(prefix = "ah-wake-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -69,15 +72,14 @@ function createTestEnv({ postReceiptRecheckMs = 60, retryAfterMin = 5 } = {}) {
   const broker = new LongPollBroker();
   const taskService = new TaskService(store);
   const webhookCalls = [];
-  const fakeWebhooks = {
-    async sendToAgent(agentId, payload) {
-      webhookCalls.push({ agentId, event: payload?.event, payload });
-      return { ok: true, status: 200, latency_ms: 5 };
-    },
-    async testAgentWebhook(agentId) {
-      webhookCalls.push({ agentId, event: "webhook.test" });
-      return { ok: true, status: 200, latency_ms: 5 };
-    },
+  const fakeWebhooks = new WebhookDispatcher(store);
+  fakeWebhooks.sendToAgent = async (agentId, payload) => {
+    webhookCalls.push({ agentId, event: payload?.event, payload });
+    return { ok: true, status: 200, latency_ms: 5 };
+  };
+  fakeWebhooks.testAgentWebhook = async (agentId) => {
+    webhookCalls.push({ agentId, event: "webhook.test" });
+    return { ok: true, status: 200, latency_ms: 5 };
   };
   const wakeChannels = new WakeChannelScheduler({
     store,
@@ -90,6 +92,7 @@ function createTestEnv({ postReceiptRecheckMs = 60, retryAfterMin = 5 } = {}) {
   taskService.setCoordinatorDeps({ broker, wakeChannels });
   store.setChangeHook((ev) => {
     broker.publish(ev);
+    fakeWebhooks.handleEvent(ev);
     wakeChannels.handleEvent(ev);
   });
 
@@ -153,6 +156,7 @@ function createTestEnv({ postReceiptRecheckMs = 60, retryAfterMin = 5 } = {}) {
     broker,
     taskService,
     wakeChannels,
+    webhooks: fakeWebhooks,
     webhookCalls,
     agent,
     callRoute,
@@ -164,7 +168,7 @@ function createTestEnv({ postReceiptRecheckMs = 60, retryAfterMin = 5 } = {}) {
   };
 }
 
-test("T1: 1 秒内连发 4 任务只响 1 次；未认领期间静默；poll 后重置并恢复触发", async () => {
+test("连发多单只响一次门铃，未认领期间保持静默，poll 后恢复触发", async () => {
   const ctx = createTestEnv();
   try {
     for (let i = 1; i <= 4; i += 1) {
@@ -206,7 +210,7 @@ test("T1: 1 秒内连发 4 任务只响 1 次；未认领期间静默；poll 后
   }
 });
 
-test("T2: working 租约抑制新唤醒；回执带 pending_inbox_count；回执后延迟复查（已认领取消 / 未认领补响 1 次）", async () => {
+test("working 租约抑制新唤醒，回执带 pending_inbox_count，延迟复查按是否已认领决定是否补响", async () => {
   const ctx = createTestEnv({ postReceiptRecheckMs: 50 });
   try {
     const d1 = ctx.taskService.dispatchTasks({
@@ -274,7 +278,7 @@ test("T2: working 租约抑制新唤醒；回执带 pending_inbox_count；回执
   }
 });
 
-test("T3: 未响应超时重试上限 <= 1，超限后保持静默并标记黄灯", async () => {
+test("未响应超时只补发一次，超限后保持静默并标记黄灯", async () => {
   const ctx = createTestEnv({ retryAfterMin: 5 });
   try {
     const baseNow = Date.now();
@@ -315,7 +319,7 @@ test("T3: 未响应超时重试上限 <= 1，超限后保持静默并标记黄�
   }
 });
 
-test("T4: 可达性与在线态解耦：长周期轮询但门铃健康时 reachable=true 且 last_seen_at 保持真实", () => {
+test("长周期轮询但 iMessage 门铃健康时 reachable 为 true，且 last_seen_at 保持真实", () => {
   const ctx = createTestEnv();
   try {
     const now = Date.now();
@@ -351,7 +355,7 @@ test("T4: 可达性与在线态解耦：长周期轮询但门铃健康时 reacha
   }
 });
 
-test("T5: 双向唤醒 Leader：子任务回执事件复用同一调度器与防打扰状态机唤醒 Leader", () => {
+test("子任务回执会唤醒配置了 iMessage 的 Leader，并合并连续提醒", () => {
   const ctx = createTestEnv();
   try {
     ctx.store.createAgent({
@@ -415,25 +419,24 @@ test("T5: 双向唤醒 Leader：子任务回执事件复用同一调度器与防
   }
 });
 
-test("T6: 安全边界 I1/I4/I5（无正文泄露、恶意 target 拦截、非机主 register 剥离 wake、飞书白名单）", async () => {
+test("门铃固定话术不含正文，恶意 target 被拒绝，非机主 register 不能写入 wake", async () => {
   const ctx = createTestEnv();
   try {
-    // 1. I1: buildDoorbellMessage 绝不含敏感任务正文，text_override 严禁换行与超长
     const msg = buildDoorbellMessage({ role: "worker", taskId: "tsk_1234567890" });
     assert.ok(msg.startsWith("[A2A-WAKE]"));
     assert.ok(msg.length <= 200);
-    const badOverride = normalizeWakeConfig(
-      { enabled: true, type: "imessage", via: "device:mac-mini", target: "+8613800138000", text_override: "line1\nline2" },
+    const ignoredOverride = normalizeWakeConfig(
+      { enabled: true, type: "imessage", via: "device:mac-mini", target: "+8613800138000", text_override: "自定义正文" },
       { store: ctx.store }
     );
-    assert.equal(badOverride.ok, false, "text_override 必须拒绝换行符");
-    const longOverride = normalizeWakeConfig(
-      { enabled: true, type: "imessage", via: "device:mac-mini", target: "+8613800138000", text_override: "x".repeat(121) },
-      { store: ctx.store }
-    );
-    assert.equal(longOverride.ok, false, "text_override 必须拒绝超长文本");
+    assert.equal(ignoredOverride.ok, true, "门铃只用固定话术，自定义 text_override 应被忽略");
+    assert.equal(ignoredOverride.value.text_override, undefined);
 
-    // 2. I4: 恶意注入 target 在 Hub 校验与 DeviceDaemon 双重拒绝
+    const emailType = normalizeWakeConfig({ enabled: true, type: "email", target: "bot@icloud.com" });
+    assert.equal(emailType.ok, false, "未实现的 email 通道不得通过校验");
+    const feishuType = normalizeWakeConfig({ enabled: true, type: "feishu", target: "oc_owner_123" });
+    assert.equal(feishuType.ok, false, "未实现的 feishu 通道不得通过校验");
+
     const badTargets = [
       '"+86138" && rm -rf /',
       "a@b.com\ntell application \"Terminal\"",
@@ -456,21 +459,7 @@ test("T6: 安全边界 I1/I4/I5（无正文泄露、恶意 target 拦截、非�
       assert.equal(execCalled, false, "非法 target 绝不能触发 osascript");
     }
 
-    // 3. I5: 飞书未登记 target 被拒绝，已登记 target 放行
-    const feishuReject = normalizeWakeConfig(
-      { enabled: true, type: "feishu", target: "oc_stranger_999" },
-      { allowedFeishuTargets: new Set(["oc_owner_123"]) }
-    );
-    assert.equal(feishuReject.ok, false);
-    assert.equal(feishuReject.code, "wake_target_not_whitelisted");
-
-    const feishuAllow = normalizeWakeConfig(
-      { enabled: true, type: "feishu", target: "oc_owner_123" },
-      { allowedFeishuTargets: new Set(["oc_owner_123"]) }
-    );
-    assert.equal(feishuAllow.ok, true);
-
-    // 4. I4: 非机主通过 POST /api/v1/agents/register 尝试注入/篡改 metadata.wake 必须被静默剥离
+    // 非机主通过 POST /api/v1/agents/register 尝试注入/篡改 metadata.wake 必须被静默剥离
     const createRes = await ctx.callRoute(handleAgentRoutes, {
       method: "POST",
       pathname: "/api/v1/agents",
@@ -504,7 +493,7 @@ test("T6: 安全边界 I1/I4/I5（无正文泄露、恶意 target 拦截、非�
   }
 });
 
-test("T7: 故障隔离（设备离线 / macOS 拒权不阻塞派单）与手动 wake-test 绕过冷却与 working 抑制", async () => {
+test("设备离线或 macOS 拒权不阻塞派单，手动测试提醒可绕过冷却与 working 抑制", async () => {
   const ctx = createTestEnv();
   try {
     ctx.store.upsertDevice({
@@ -624,7 +613,7 @@ test("T7: 故障隔离（设备离线 / macOS 拒权不阻塞派单）与手动 
   }
 });
 
-test("T8: 零回归兼容（存量 webhook_url 无需 metadata.wake 照常触发）、零外部依赖与零新 SQLite 表", async () => {
+test("存量 webhook_url 无需 metadata.wake 仍由 WebhookDispatcher 投递，且零外部依赖、零新表", async () => {
   // 1. 零外部 npm 依赖检查
   const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8"));
   assert.deepEqual(pkg.dependencies || {}, {}, "package.json dependencies 必须保持为空");
@@ -661,7 +650,7 @@ test("T8: 零回归兼容（存量 webhook_url 无需 metadata.wake 照常触发
 });
 
 
-test("T9 (P0-1 & P2-9 回归): 设备同步严禁写入 metadata.wake；机主 register 校验 wake；非机主读取自身脱敏 target", async () => {
+test("设备同步不能写入 metadata.wake，机主 register 会校验 wake，非机主读取自身时脱敏 target", async () => {
   const ctx = createTestEnv();
   try {
     // 1. 远端设备尝试通过 syncDeviceWorkers 注入 metadata.wake -> 必须被剥离
@@ -684,7 +673,6 @@ test("T9 (P0-1 & P2-9 回归): 设备同步严禁写入 metadata.wake；机主 r
             type: "imessage",
             via: "device:mac-mini",
             target: "+8613900000000",
-            text_override: "[A2A-WAKE] spoofed",
           },
           custom_ok: "kept",
         },
@@ -746,7 +734,7 @@ test("T9 (P0-1 & P2-9 回归): 设备同步严禁写入 metadata.wake；机主 r
   }
 });
 
-test("T10 (P1-1 & P1-2 回归): tick 异常隔离不崩溃；发送失败回滚冷却期，设备恢复后可立刻响铃", async () => {
+test("发送失败会回滚冷却期，设备恢复后可立刻响铃，tick 异常不会拖垮调度器", async () => {
   const ctx = createTestEnv({ retryAfterMin: 5 });
   try {
     const now = Date.now();
@@ -802,7 +790,7 @@ test("T10 (P1-1 & P1-2 回归): tick 异常隔离不崩溃；发送失败回滚�
   }
 });
 
-test("T11 (P1-3 & P1-5 回归): 存量 webhook_url 零回归多单投递与载荷兼容；enabled:false 彻底关闭旧 Webhook", async () => {
+test("存量 webhook_url 多单仍逐条投递完整载荷，wake 配置不会接管或关闭 Webhook", async () => {
   const dir = makeTempDir("ah-wake-wh-");
   const store = new HubStore(path.join(dir, "hub.db"));
   const broker = new LongPollBroker();
@@ -822,6 +810,7 @@ test("T11 (P1-3 & P1-5 回归): 存量 webhook_url 零回归多单投递与载�
   });
   store.setChangeHook((ev) => {
     broker.publish(ev);
+    webhooks.handleEvent(ev);
     wakeChannels.handleEvent(ev);
   });
 
@@ -849,16 +838,17 @@ test("T11 (P1-3 & P1-5 回归): 存量 webhook_url 零回归多单投递与载�
     assert.equal(sent[0].payload.title, "存量任务 1");
     assert.equal(sent[2].payload.title, "存量任务 3");
 
-    // P1-5: 抽屉切回「定时检查」写入 wake: { enabled: false } 后，即使旧 webhook_url 仍在，也不得再推送
+    // Webhook 与聊天门铃分路：即使写入 wake.enabled=false，webhook_url 仍按原路径投递
     store.updateAgent("legacy-wh-multi", { metadata: { wake: { enabled: false } } });
     taskService.dispatchTasks({
       fromNode: "owner",
       to: ["legacy-wh-multi"],
-      title: "关闭提醒后第 4 单",
-      inputText: "should not fire",
+      title: "关闭聊天提醒后第 4 单",
+      inputText: "webhook still fires",
     });
     await new Promise((r) => setImmediate(r));
-    assert.equal(sent.length, 3, "wake.enabled=false 必须彻底关闭旧 webhook 提醒");
+    assert.equal(sent.length, 4, "关闭 iMessage wake 不得拦截原有 webhook_url 投递");
+    assert.equal(sent[3].payload.title, "关闭聊天提醒后第 4 单");
   } finally {
     wakeChannels.stop();
     store.close();
@@ -866,7 +856,7 @@ test("T11 (P1-3 & P1-5 回归): 存量 webhook_url 零回归多单投递与载�
   }
 });
 
-test("T12 (P1-4 / P1-6 / P1-7 & 越权回归): reachable 校验设备能力与通道实现、wake-test 返回 message、防伪造 wake_id", async () => {
+test("reachable 要求中继 Mac 已开启提醒，wake-test 失败返回可读 message，并拒绝伪造 wake_id", async () => {
   const ctx = createTestEnv({ postReceiptRecheckMs: 40 });
   try {
     const now = Date.now();
@@ -938,7 +928,7 @@ test("T12 (P1-4 / P1-6 / P1-7 & 越权回归): reachable 校验设备能力与�
   }
 });
 
-test("T13 (P0-2 回归): Hub 重启清空能力快照后，仅通过 pollDevice / pollDeviceState 随行参数恢复 imessage_wake_enabled 与 reachable=true", async () => {
+test("Hub 重启清空能力快照后，设备 poll 随行上报可恢复 imessage_wake_enabled 与 reachable", async () => {
   const ctx = createTestEnv();
   try {
     const now = Date.now();
@@ -997,7 +987,7 @@ test("T13 (P0-2 回归): Hub 重启清空能力快照后，仅通过 pollDevice 
   }
 });
 
-test("T14 (P0-1 回归): tick() unacked_retry 补发遇离线或 macos_permission_denied 失败时不回滚重试计数，杜绝 60s 重试风暴", async () => {
+test("超时补发失败时不回滚重试计数，避免后续 tick 反复补发", async () => {
   // 场景 A：超时补发时设备离线失败
   const ctxA = createTestEnv({ retryAfterMin: 5 });
   try {
@@ -1071,7 +1061,7 @@ test("T14 (P0-1 回归): tick() unacked_retry 补发遇离线或 macos_permissio
   }
 });
 
-test("T15 (P1-2 回归): consumeDeviceWakes 附带正整数 remaining_ttl_ms，DeviceDaemon 跨机时钟偏差不误判 expired", async () => {
+test("consumeDeviceWakes 附带 remaining_ttl_ms，跨机时钟偏差不会把未过期提醒误判为 expired", async () => {
   const ctx = createTestEnv();
   try {
     ctx.broker.requestDeviceWake(
@@ -1098,7 +1088,7 @@ test("T15 (P1-2 回归): consumeDeviceWakes 附带正整数 remaining_ttl_ms，D
       hubUrl: "http://127.0.0.1:8787",
       platform: "darwin",
       imessageWakeEnabled: true,
-      env: {},
+      env: { AH_IMESSAGE_WAKE_TARGETS: "+8613800138000" },
       imessageSenderFn: async (opts) => {
         sentCalls.push(opts);
         return { ok: true };
@@ -1131,7 +1121,7 @@ test("T15 (P1-2 回归): consumeDeviceWakes 附带正整数 remaining_ttl_ms，D
   }
 });
 
-test("T16 (P1-1 & P1-3 回归): app.env 白名单读取（含邮箱大小写不敏感）、envResolver 飞书白名单与 agent-drawer 渲染/保存回归", async () => {
+test("app.env 白名单对邮箱大小写不敏感，抽屉保存 Webhook 时只改 webhook_url 不写 wake", async () => {
   const ctx = createTestEnv();
   try {
     // 1. P1-3: DeviceDaemon 从 app.env 读取 AH_IMESSAGE_WAKE_TARGETS 且邮箱大小写不敏感匹配
@@ -1184,66 +1174,7 @@ test("T16 (P1-1 & P1-3 回归): app.env 白名单读取（含邮箱大小写不�
     assert.equal(reported[1].ok, false);
     assert.equal(reported[1].error_code, "target_not_allowed");
 
-    // 2. P1-3: WakeChannelScheduler 通过 envResolver 识别飞书白名单，且 /agents/register 也复用 envResolver
-    const dynamicEnv = { AH_FEISHU_WAKE_ALLOWLIST: "oc_feishu_from_app_env" };
-    const schedWithEnv = new WakeChannelScheduler({
-      store: ctx.store,
-      broker: ctx.broker,
-      webhooks: { async sendToAgent() { return { ok: true }; } },
-      taskService: ctx.taskService,
-      envResolver: () => dynamicEnv,
-      logger: { warn() {}, error() {}, log() {} },
-    });
-    const allowedFeishuAgent = {
-      id: "feishu-ok",
-      enabled: true,
-      metadata: { wake: { enabled: true, type: "feishu", target: "oc_feishu_from_app_env" } },
-    };
-    const deniedFeishuAgent = {
-      id: "feishu-bad",
-      enabled: true,
-      metadata: { wake: { enabled: true, type: "feishu", target: "oc_feishu_stranger" } },
-    };
-    assert.equal(schedWithEnv.resolveEffectiveWakeConfig(allowedFeishuAgent)?.target, "oc_feishu_from_app_env");
-    assert.equal(schedWithEnv.resolveEffectiveWakeConfig(deniedFeishuAgent), null);
-    schedWithEnv.stop();
-
-    const runAgentRouteWithEnvResolver = async (method, pathname, body) => {
-      const req = makeMockReq(method, pathname, body);
-      const res = makeMockRes();
-      const url = new URL(`http://127.0.0.1:8787${pathname}`);
-      await handleAgentRoutes({
-        req,
-        res,
-        url,
-        method,
-        pathname: url.pathname,
-        actor: { kind: "owner", id: "owner" },
-        store: ctx.store,
-        taskService: ctx.taskService,
-        broker: ctx.broker,
-        wakeChannels: ctx.wakeChannels,
-        configDir: ctx.dir,
-        hubDeviceId: "",
-        getHubUrl: () => "http://127.0.0.1:8787",
-        formatAgentsPublicList: () => [],
-        env: {},
-        envResolver: () => dynamicEnv,
-      });
-      return { status: res.statusCode, body: res.json() };
-    };
-    const regAllowed = await runAgentRouteWithEnvResolver("POST", "/api/v1/agents/register", {
-      id: "cloud-instinct",
-      metadata: { wake: { enabled: true, type: "feishu", target: "oc_feishu_from_app_env" } },
-    });
-    assert.equal(regAllowed.status, 200, "/agents/register 必须通过 envResolver 识别 app.env 飞书白名单");
-    const regDenied = await runAgentRouteWithEnvResolver("POST", "/api/v1/agents/register", {
-      id: "cloud-instinct",
-      metadata: { wake: { enabled: true, type: "feishu", target: "oc_feishu_stranger" } },
-    });
-    assert.equal(regDenied.status, 400, "不在 envResolver 白名单内的飞书目标必须被拒绝");
-
-    // 3. P1-1: agent-drawer 渲染不回弹 & 编辑存量 legacy_webhook 节点无关字段时不写入 patch.wake
+    // 存量 webhook 节点抽屉：提醒开关只表示 iMessage，Webhook URL 单独编辑且不写 wake.type=webhook
     const prevFetch = globalThis.fetch;
     const prevDocument = globalThis.document;
     const prevFormData = globalThis.FormData;
@@ -1308,8 +1239,11 @@ test("T16 (P1-1 & P1-3 回归): app.env 白名单读取（含邮箱大小写不�
         false,
         "wake.enabled=false 时不应显示测试提醒按钮"
       );
+      assert.ok(
+        rootDisabled.innerHTML.includes('id="drawer-test-webhook"'),
+        "仅配置 webhook_url 时应保留测试通知连接按钮"
+      );
 
-      // 3b: 无显式 metadata.wake 的存量 webhook 节点编辑无关字段保存时，不得新增 patch.wake 破坏 legacy_webhook
       const legacyWebhookAgent = {
         id: "legacy-pure",
         name: "Legacy Pure",
@@ -1334,9 +1268,10 @@ test("T16 (P1-1 & P1-3 回归): app.env 白名单读取（含邮箱大小写不�
       };
       renderAgentDrawer(rootLegacy, async () => {});
       assert.ok(
-        rootLegacy.innerHTML.includes('<option value="wake" selected>有任务时提醒它（推荐）</option>'),
-        "无显式 metadata.wake 的存量 webhook 节点仍应展示为提醒开启"
+        rootLegacy.innerHTML.includes('<option value="poll" selected>定时检查</option>'),
+        "仅配置 webhook_url 的节点不应被展示成已开启 iMessage 提醒"
       );
+      assert.ok(rootLegacy.innerHTML.includes('name="webhook_url"'), "Webhook URL 应作为独立连接字段直接编辑");
       globalThis.FormData = class {
         constructor() {
           this.map = new Map([
@@ -1347,8 +1282,7 @@ test("T16 (P1-1 & P1-3 回归): app.env 白名单读取（含邮箱大小写不�
             ["approval_policy", "never"],
             ["default_model", ""],
             ["default_thinking", ""],
-            ["wake_mode", "wake"],
-            ["wake_type", "webhook"],
+            ["wake_mode", "poll"],
             ["webhook_url", "https://example.com/hook"],
             ["webhook_header", "X-A2A-Signature"],
             ["webhook_secret", ""],
@@ -1360,11 +1294,8 @@ test("T16 (P1-1 & P1-3 回归): app.env 白名单读取（含邮箱大小写不�
       assert.equal(patchCalls.length, 1);
       assert.equal(patchCalls[0].method, "PATCH");
       assert.equal(patchCalls[0].body.note, "仅修改私人备注");
-      assert.equal(
-        Object.prototype.hasOwnProperty.call(patchCalls[0].body, "wake"),
-        false,
-        "编辑存量 legacy_webhook 节点无关字段时严禁写入 patch.wake"
-      );
+      assert.equal(patchCalls[0].body.webhook_url, "https://example.com/hook");
+      assert.notEqual(patchCalls[0].body.wake?.type, "webhook", "保存 Webhook URL 时不得写入 wake.type=webhook");
     } finally {
       globalThis.fetch = prevFetch;
       globalThis.document = prevDocument;
@@ -1372,5 +1303,197 @@ test("T16 (P1-1 & P1-3 回归): app.env 白名单读取（含邮箱大小写不�
     }
   } finally {
     ctx.cleanup();
+  }
+});
+
+test("仅配置 webhook_url 的离线 Agent，reachable 必须等于 online", () => {
+  const ctx = createTestEnv();
+  try {
+    ctx.store.createAgent({
+      id: "legacy-wh-reach",
+      name: "Legacy Reach",
+      role: "worker",
+      platform: "generic-http",
+      transport: "webhook",
+      poll_interval_min: 30,
+      webhook_url: "https://example.com/hook",
+    });
+    const now = Date.now();
+    ctx.store.touchAgentSeen("legacy-wh-reach", now - 10 * 3600_000, 0);
+    const ag = ctx.store.getAgent("legacy-wh-reach");
+    const devMap = new Map(ctx.store.listDevices().map((d) => [d.id, d]));
+    const online = ctx.broker.isAgentOnline(ag, devMap, now);
+    assert.equal(online, false);
+    assert.equal(
+      ctx.broker.isAgentReachable(ag, devMap, now, ctx.wakeChannels),
+      online,
+      "仅有 webhook_url 的老节点不得因门铃被判为可派单"
+    );
+    assert.equal(ctx.wakeChannels.isAgentWakeReachable(ag, devMap, now), false);
+
+    ctx.store.touchAgentSeen("legacy-wh-reach", now, 0);
+    const agOnline = ctx.store.getAgent("legacy-wh-reach");
+    assert.equal(ctx.broker.isAgentOnline(agOnline, devMap, now), true);
+    assert.equal(ctx.broker.isAgentReachable(agOnline, devMap, now, ctx.wakeChannels), true);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("连续 3 次自动门铃未在 retry_after_min 内被应答后判为 unresponsive 且 reachable=false，应答后清零", async () => {
+  const ctx = createTestEnv({ retryAfterMin: 5 });
+  try {
+    const baseNow = Date.now();
+    ctx.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: ["cloud-instinct"],
+      title: "无人应答任务",
+      inputText: "unresponsive check",
+    });
+    assert.equal(ctx.broker.consumeDeviceWakes("mac-mini").length, 1);
+
+    const t1 = baseNow + 6 * 60_000;
+    ctx.store.touchDeviceSeen("mac-mini", t1, 0);
+    await ctx.wakeChannels.tick(t1);
+    assert.equal(ctx.broker.consumeDeviceWakes("mac-mini").length, 1, "首次超时应补发 1 次");
+
+    const t2 = t1 + 6 * 60_000;
+    ctx.store.touchDeviceSeen("mac-mini", t2, 0);
+    await ctx.wakeChannels.tick(t2);
+    const healthMid = ctx.wakeChannels.getAgentWakeHealth(ctx.store.getAgent("cloud-instinct"), t2);
+    assert.notEqual(healthMid.last_error_code, "unresponsive", "未满 3 次未应答前不应判 unresponsive");
+
+    const t3 = t1 + 12 * 60_000;
+    ctx.store.touchDeviceSeen("mac-mini", t3, 0);
+    ctx.store.touchAgentSeen("cloud-instinct", baseNow - 10 * 3600_000, 0);
+    await ctx.wakeChannels.tick(t3);
+    const health = ctx.wakeChannels.getAgentWakeHealth(ctx.store.getAgent("cloud-instinct"), t3);
+    assert.equal(health.last_error_code, "unresponsive");
+    assert.equal(health.status, "degraded");
+    const ag = ctx.store.getAgent("cloud-instinct");
+    const devMap = new Map(ctx.store.listDevices().map((d) => [d.id, d]));
+    assert.equal(ctx.broker.isAgentOnline(ag, devMap, t3), false);
+    assert.equal(ctx.broker.isAgentReachable(ag, devMap, t3, ctx.wakeChannels), false);
+
+    ctx.wakeChannels.onAgentSeen("cloud-instinct", t3 + 10);
+    const recovered = ctx.wakeChannels.getAgentWakeHealth(ctx.store.getAgent("cloud-instinct"), t3 + 10);
+    assert.equal(recovered.last_error_code, "");
+    assert.equal(recovered.reachable, true);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("开启 AH_IMESSAGE_WAKE 但白名单为空时上报未就绪，wake 结果返回 targets_not_configured", async () => {
+  const ctx = createTestEnv();
+  try {
+    const reported = [];
+    const daemon = new DeviceDaemon({
+      configDir: ctx.dir,
+      deviceId: "mac-mini",
+      hubUrl: "http://127.0.0.1:8787",
+      platform: "darwin",
+      imessageWakeEnabled: true,
+      env: { AH_IMESSAGE_WAKE: "1" },
+      imessageSenderFn: async () => ({ ok: true }),
+      client: {
+        async reportWakeResult(_id, res) {
+          reported.push(res);
+        },
+      },
+      logger: { warn() {}, error() {}, log() {} },
+    });
+    assert.equal(daemon.imessageWakeReady, false);
+    await daemon._handlePendingWakes([
+      {
+        wake_id: "wk_no_targets",
+        agent_id: "cloud-instinct",
+        channel: "imessage",
+        target: "+8613800138000",
+        message: "[A2A-WAKE] need targets",
+        remaining_ttl_ms: 60_000,
+      },
+    ]);
+    assert.equal(reported.length, 1);
+    assert.equal(reported[0].ok, false);
+    assert.equal(reported[0].error_code, "targets_not_configured");
+    assert.ok(String(reported[0].error || "").includes("AH_IMESSAGE_WAKE_TARGETS"));
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("仅配置 webhook_url 的 Agent 可用 wake-test 走 sendToAgent 发送测试载荷", async () => {
+  const ctx = createTestEnv();
+  try {
+    ctx.store.createAgent({
+      id: "legacy-wh-test",
+      name: "Legacy Test",
+      role: "worker",
+      platform: "generic-http",
+      transport: "webhook",
+      webhook_url: "https://example.com/hook",
+    });
+    const res = await ctx.callRoute(handleAgentRoutes, {
+      method: "POST",
+      pathname: "/api/v1/agents/legacy-wh-test/wake-test",
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.result.channel, "webhook");
+    assert.equal(ctx.webhookCalls.at(-1)?.event, "wake.test");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("ah setup 在 macOS 交互同意后写入 iMessage 开关与白名单，非 darwin 跳过", async () => {
+  const dir = makeTempDir("ah-wake-setup-");
+  try {
+    const answers = ["y", "+8613800138000, Bot@iCloud.com"];
+    const rl = {
+      question(_q, cb) {
+        cb(answers.shift() || "");
+      },
+    };
+    const logs = [];
+    const wrote = await maybeConfigureImessageWake({
+      configDir: dir,
+      rl,
+      io: { log: (msg) => logs.push(String(msg)) },
+      platform: "darwin",
+    });
+    assert.equal(wrote, true);
+    const env = loadAppEnv(dir);
+    assert.equal(env.AH_IMESSAGE_WAKE, "1");
+    assert.ok(String(env.AH_IMESSAGE_WAKE_TARGETS).includes("+8613800138000"));
+
+    const skipped = await maybeConfigureImessageWake({
+      configDir: dir,
+      rl: { question(_q, cb) { cb("y"); } },
+      io: { log() {} },
+      platform: "linux",
+    });
+    assert.equal(skipped, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ah doctor 只读检查 iMessage 开关与白名单是否配对", async () => {
+  const dir = makeTempDir("ah-wake-doctor-");
+  try {
+    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ mode: "device", deviceId: "mac-mini" }));
+    fs.writeFileSync(path.join(dir, "app.env"), "AH_IMESSAGE_WAKE=1\n", { mode: 0o600 });
+    const logs = [];
+    await runDoctor({
+      configDir: dir,
+      platform: "darwin",
+      io: { log: (msg) => logs.push(String(msg)) },
+      fetchFn: async () => ({ ok: false, status: 599, json: async () => ({}) }),
+      env: {},
+    });
+    assert.ok(logs.some((line) => line.includes("AH_IMESSAGE_WAKE_TARGETS") && line.includes("WARN")));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
