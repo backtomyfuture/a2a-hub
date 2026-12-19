@@ -719,7 +719,6 @@ async function bootDaemon({ inspectT3ThreadFn, runner, t3PulseIntervalMs = 20 })
     command: "mock-t3 thread start --wait --json /tmp/ws -",
     resume_command: "mock-t3 thread send --wait --json {session} -",
     approval_policy: "never",
-    steer_mode: "restart",
   }]);
   await daemon.syncNow();
   return {
@@ -829,56 +828,41 @@ test("KIMI-T3-1 双 T3 任务微脉搏/AH_REPORT_TOKEN/pending_instructions 全�
   }
 });
 
-test("KIMI-T3-2 restart steer 不双开微脉搏、不停 hb 生命周期且完成后清理", async () => {
+test("KIMI-T3-2 未启用原生通道的 T3 默认 steer_mode=none 且拒绝运行中纠偏", async () => {
   let runnerAttempts = 0;
-  let probes = 0;
-  let activeProbes = 0;
-  let maxActiveProbes = 0;
-  let firstRunEnv = null;
-  let probesAtRestart = 0;
   const env = await bootDaemon({
-    inspectT3ThreadFn: async (_worker, _threadId, opts = {}) => {
-      probes += 1;
-      const isPulse = opts.messages === 1;
-      if (isPulse) {
-        activeProbes += 1;
-        maxActiveProbes = Math.max(maxActiveProbes, activeProbes);
-      }
-      await sleep(2);
-      if (isPulse) activeProbes -= 1;
-      return { status: "running", link: "http://127.0.0.1:3773/thr_restart", itemCount: probes, runCount: 1, pendingRequestCount: 0, snippet: `probe-${probes}` };
-    },
-    runner: async (_cmd, _stdin, _timeout, _cwd, runEnv, hooks = {}) => {
+    inspectT3ThreadFn: async () => ({
+      status: "running",
+      link: "http://127.0.0.1:3773/thr_restart",
+      itemCount: 1,
+      runCount: 1,
+      pendingRequestCount: 0,
+      snippet: "pulse",
+    }),
+    runner: async (_cmd, _stdin, _timeout, _cwd, _runEnv, hooks = {}) => {
       runnerAttempts += 1;
-      firstRunEnv ||= runEnv;
-      if (runnerAttempts === 1) {
-        await new Promise((resolve) => {
-          const timer = setTimeout(resolve, 800);
-          hooks.signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
-        });
-      } else {
-        await sleep(160);
-      }
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 400);
+        hooks.signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
       return { code: 0, stdout: JSON.stringify({ threadId: "thr_restart", status: "completed", reply: `attempt-${runnerAttempts}` }), stderr: "" };
     },
   });
   try {
-    env.daemon.sessionStore.save("ctx_restart", "t3", { sessionId: "thr_restart", taskId: "old" });
-    const task = (await env.owner.dispatchTask({ to: "mac-kimi--t3", context_id: "ctx_restart", input_text: "restart pulse" })).tasks[0];
+    const agents = await env.owner.listAgents();
+    const t3 = (agents.agents || []).find((a) => a.id === "mac-kimi--t3" || a.worker_key === "t3");
+    assert.equal(t3?.steer_mode, "none");
+    const task = (await env.owner.dispatchTask({ to: "mac-kimi--t3", context_id: "ctx_restart", input_text: "no native steer" })).tasks[0];
     await env.daemon.runOnce();
-    await waitFor(() => firstRunEnv && probes > 0, { label: "initial pulse" });
-    const steered = await env.owner.post(`/api/v1/tasks/${task.id}/steer`, { text: "restart now" });
-    assert.equal(steered.ok, true);
-    probesAtRestart = probes;
+    await waitFor(() => runnerAttempts > 0, { label: "t3 cli runner started" });
+    await assert.rejects(
+      () => env.owner.post(`/api/v1/tasks/${task.id}/steer`, { text: "restart now" }),
+      (e) => e.status === 400 && e.code === "steer_not_supported"
+    );
     await Promise.all([...env.daemon._activeTasks.values()]);
     const done = env.rt.store.getTask(task.id);
     assert.equal(done.state, "completed");
-    assert.equal(runnerAttempts, 2);
-    assert.ok(probes > probesAtRestart, "restart 后微脉搏必须继续采样");
-    assert.equal(maxActiveProbes, 1, "同一任务不得双开采样");
-    const end = probes;
-    await sleep(80);
-    assert.equal(probes, end, "complete 后必须停止 timer");
+    assert.equal(runnerAttempts, 1, "拒绝 steer 后不得新开第二个 T3 CLI 线程");
   } finally {
     await env.done();
   }

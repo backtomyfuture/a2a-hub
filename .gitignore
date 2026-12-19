@@ -30,5 +30,6 @@ schedules.json
 agent_templates.json
 retry_state.json
 approval_key.pem
+t3-mcp-auth.json
 runs/
 references/

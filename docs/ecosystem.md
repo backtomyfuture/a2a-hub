@@ -43,7 +43,7 @@ Hub 不依赖这些外部工具本身；只在本机已安装对应 CLI 时把�
   - **可信文件夹白名单（`~/.t3/trusted-folders.json`）**：支持通过 `~/.t3/trusted-folders.json`（或 `$T3CODE_HOME/trusted-folders.json`）声明跨父目录、带自定义别名的可信工作区白名单（`{"version":1,"folders":[{"name":"...","path":"..."}]}`）。文件存在即接管 T3 工作区清单并忽略 `workspace_root`，5 秒热感知变更并支持 `ah doctor` 诊断；若文件损坏或条目全被过滤则 fail-closed 暴露空清单，文件不存在时平滑回退 `workspace_root`。
   - **模型与思考等级**：支持通过 `<provider>/<model>`（如 `grok/grok-4.7`、`claude/claude-sonnet-4-6`）自动拆分为 `--provider <id> --model <slug>`，并自动读取 `~/.t3/userdata/settings.json` 中的非密钥默认模型与可见模型候选；仅在显式传入 `<provider>/<model>` 时按 provider 映射附加 `--option effort=<level>`（Codex 映射为 `--option reasoningEffort=<level>`），未指定模型时自动忽略思考等级以兼容 T3 CLI 约束（`t3 thread send` 续聊时不传模型与思考参数）。
   - **等待输入、状态回执与续聊**：当 `t3` 以 `exit 2` 且 `status: "waiting"`（或 stderr 提示 waiting for an answer）暂停时，`DeviceDaemon` 会只读拉取该线程最新回复与链接并转为原生 A2A `input-required` 状态；普通文字追问可直接在控制台 / 通知 / Leader 回复后经 `t3 thread send` 续接同一线程，但 **T3 内部命令/文件/选项审批卡片无法仅靠文本消息放行，需打开 T3 Code 桌面端处理**。任务完成或失败时也会尽力从 `t3 thread show --json` 补齐 `thread_link`、`thread_status` 与 `actual_model` 写入回执。
-  - **旧线程失效自愈与超时边界**：若用户在 T3 Code 删掉了历史线程导致续接返回 `Thread ... was not found`，守护进程会自动清除过期本地会话并新建线程重试一次；但因 `t3` CLI 暂无 `thread interrupt` 子命令，在 Hub 取消或任务超时仅终止本地 `t3` 客户端进程，T3 后台线程可能仍在运行，必要时请在 T3 Code 桌面端停止。
+  - **旧线程失效自愈与超时边界**：若用户在 T3 Code 删掉了历史线程导致续接返回 `Thread ... was not found`，守护进程会自动清除过期本地会话并新建线程重试一次。未授权本机 T3 MCP 时，`t3` 仅作为薄客户端，`steer_mode` 为 `none`（Hub 会以 `400 steer_not_supported` 拒绝运行中纠偏）；取消或超时只能结束本地 CLI 进程，后台 thread 可能仍在运行。执行 `ah workers auth t3` 完成本机 OAuth 后，守护进程改走 T3 MCP 原生通道，支持同 thread 纠偏、`instruct` 实时送达，以及取消/超时真正 `interrupt` 后台线程。
   - **防环说明**：节点在执行身份中自动注入 `promptHint` 防环边界（属于提示词级软约束），提醒内部线程勿反向通过 `ah` / MCP 回派中台。
 
 ### 默认模型与 `thinking_level` 支持矩阵

@@ -145,7 +145,10 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       active_task_id: activeTaskByAgent.get(a.id) ?? null,
       queue_depth: Number(queueMap.get(a.id) || 0),
       supports_resume: Boolean(cliSpec?.resumeCommand),
-      steer_mode: resolveWorkerSteerMode(localCfg ? { ...a, ...localCfg } : a),
+      // 非设备托管节点没有本机 steer 消费通道，与 task-service 鉴权口径一致固定为 none。
+      steer_mode: a.device_id
+        ? resolveWorkerSteerMode(localCfg ? { ...a, ...localCfg } : a)
+        : "none",
       device_load: deviceLoad,
       telemetry: agentTelemetry,
       ...buildScriptMetaFields(a),
@@ -565,7 +568,8 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
     const modelMeta = resolveAgentModelMeta(a);
     const cliSpec = resolveWorkerCliSpec({ platform: a.platform, worker_key: a.worker_key });
     const supports_resume = Boolean(cliSpec?.resumeCommand);
-    const steer_mode = resolveWorkerSteerMode(a);
+    // 非设备托管节点即使声明了 resume / metadata.steer_mode 也不得对外表现为可运行中纠偏。
+    const steer_mode = a.device_id ? resolveWorkerSteerMode(a) : "none";
     const device_load = dev
       ? { active: activeCountByDevice.get(dev.id) || 0, max_concurrent: Number(dev.max_concurrent || 4) }
       : null;

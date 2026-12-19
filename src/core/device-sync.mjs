@@ -9,6 +9,7 @@ import {
   isT3Worker,
   loadWorkersJsonCached,
 } from "./config.mjs";
+import { inspectT3McpStatus } from "./t3-mcp-auth.mjs";
 
 // 解析设备 sync 应落库的 Worker 列表；本机 Hub 设备严格只信磁盘 workers.json，远端设备直接采用上报清单。
 export function resolveDeviceSyncWorkers({
@@ -49,6 +50,10 @@ export function resolveDeviceSyncWorkers({
           : {};
     // 远程修改开关与最近一次修改结果只是展示数据（授权在设备本机守护），照单转入；其余字段仍只信磁盘。
     const editOpt = inc?.metadata?.workspace_edit ? { workspaceEdit: inc.metadata.workspace_edit } : {};
+    // 本机 Hub 同步会按磁盘 workers.json 重算 metadata；T3 必须带上实时 MCP 就绪态，否则会把 native 盖回 none。
+    const t3Opt = isT3Worker(diskW)
+      ? { t3McpStatus: inspectT3McpStatus({ configDir, env, worker: diskW }) }
+      : {};
     if (
       inc?.capability_card_included &&
       isNonEmptyCapabilityCard({ detected_model: inc.detected_model, models: inc.model_catalog })
@@ -58,13 +63,14 @@ export function resolveDeviceSyncWorkers({
         ...errOpt,
         ...wsOpt,
         ...editOpt,
+        ...t3Opt,
         capabilityCard: {
           detected_model: String(inc.detected_model || "").trim(),
           models: Array.isArray(inc.model_catalog) ? inc.model_catalog : [],
         },
       });
     }
-    return enrichWorkerSyncEntry(diskW, { env, ...errOpt, ...wsOpt, ...editOpt, omitCapabilityCard: true });
+    return enrichWorkerSyncEntry(diskW, { env, ...errOpt, ...wsOpt, ...editOpt, ...t3Opt, omitCapabilityCard: true });
   });
 }
 

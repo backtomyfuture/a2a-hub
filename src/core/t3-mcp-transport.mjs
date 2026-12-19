@@ -1,0 +1,918 @@
+// 零依赖 T3 Streamable HTTP MCP 客户端与任务执行器。
+// 仅由 DeviceDaemon 按固定工具名调用，绝不把 T3 内部工具列表暴露给大模型。
+
+import fs from "node:fs";
+import path from "node:path";
+import { normalizeThinkingLevel, parseT3ModelSelection } from "./thinking.mjs";
+import {
+  getValidT3McpCredential,
+  readLiveT3RuntimeState,
+} from "./t3-mcp-auth.mjs";
+
+export const T3_MCP_PROTOCOL_VERSION = "2025-06-18";
+export const T3_MCP_WAIT_SLICE_MS = 15_000;
+// 单次 wait RPC 在切片之外允许的最大额外等待；T3 挂起不应答时靠它把控制权交回总超时。
+const T3_MCP_WAIT_RPC_GRACE_MS = 5_000;
+const T3_MCP_RESTART_POLL_MS = 50;
+// 这些错误说明继续发 restart 也不会成功或不安全，steer 失败时不得回退 restart。
+const STEER_NO_FALLBACK_CODES = new Set([
+  "t3_mcp_unauthorized",
+  "t3_mcp_server_offline",
+  "t3_mcp_tool_forbidden",
+  "thread_not_found",
+  "ABORT_ERR",
+  "AbortError",
+]);
+const BOOLEAN_OFF_LEVELS = new Set(["off", "none", "false", "disabled", "no", "0"]);
+const T3_MCP_TOOLS = new Set([
+  "t3_project_list",
+  "t3_project_create",
+  "t3_thread_launch",
+  "t3_thread_send",
+  "t3_thread_wait",
+  "t3_thread_interrupt",
+  "t3_thread_read",
+  "t3_pending_request",
+]);
+
+function makeError(message, code, extra = {}) {
+  const err = new Error(message);
+  err.code = code;
+  Object.assign(err, extra);
+  return err;
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const t = setTimeout(done, ms);
+    function done() {
+      clearTimeout(t);
+      signal?.removeEventListener?.("abort", done);
+      resolve();
+    }
+    signal?.addEventListener?.("abort", done, { once: true });
+  });
+}
+
+function headerGet(headers, name) {
+  if (!headers) return "";
+  if (typeof headers.get === "function") return String(headers.get(name) || "");
+  const want = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (String(k).toLowerCase() === want) return String(v || "");
+  }
+  return "";
+}
+
+function parseSseJsonRpc(text, wantId) {
+  const lines = String(text || "").split(/\r?\n/);
+  let matched = null;
+  let last = null;
+  for (const line of lines) {
+    if (!line.startsWith("data:")) continue;
+    const raw = line.slice(5).trim();
+    if (!raw || raw === "[DONE]") continue;
+    try {
+      const obj = JSON.parse(raw);
+      last = obj;
+      if (wantId !== undefined && obj && obj.id === wantId) matched = obj;
+    } catch {}
+  }
+  return matched || last;
+}
+
+function unwrapToolResult(rpc) {
+  if (!rpc || typeof rpc !== "object") {
+    throw makeError("T3 MCP 返回空响应", "t3_mcp_empty");
+  }
+  if (rpc.error) {
+    const msg = String(rpc.error.message || rpc.error.code || "t3_mcp_rpc_error");
+    const dataCode = String(rpc.error.data?.code || rpc.error.code || "").trim();
+    throw makeError(msg, dataCode || "t3_mcp_rpc_error", { rpcError: rpc.error });
+  }
+  const result = rpc.result;
+  if (!result || typeof result !== "object") return result;
+  if (result.isError) {
+    const text = Array.isArray(result.content)
+      ? result.content.map((c) => c?.text || "").join("\n")
+      : "";
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {}
+    const code = String(parsed?.code || parsed?.error || "t3_mcp_tool_error");
+    throw makeError(String(parsed?.message || text || "T3 MCP 工具调用失败"), code, { toolResult: result });
+  }
+  if (result.structuredContent && typeof result.structuredContent === "object") {
+    return result.structuredContent;
+  }
+  if (Array.isArray(result.content)) {
+    const text = result.content.map((c) => (c && c.type === "text" ? c.text : "")).join("\n").trim();
+    if (text) {
+      try {
+        return JSON.parse(text);
+      } catch {
+        return { text };
+      }
+    }
+  }
+  return result;
+}
+
+function extractToolErrorCode(err) {
+  const code = String(err?.code || "").trim();
+  if (code) return code;
+  const msg = String(err?.message || "");
+  if (/thread_not_found/i.test(msg)) return "thread_not_found";
+  if (/thread_not_sendable/i.test(msg)) return "thread_not_sendable";
+  return "";
+}
+
+function titleFromPrompt(promptText) {
+  const first = String(promptText || "").trim().split(/\r?\n/, 1)[0] || "a2a-hub task";
+  return first.slice(0, 80) || "a2a-hub task";
+}
+
+function realpathSafe(target, fsImpl) {
+  try {
+    return fsImpl.realpathSync(target);
+  } catch {
+    return path.resolve(String(target || ""));
+  }
+}
+
+export function buildT3McpModelSelection({
+  requestedModel = "",
+  thinkingLevel = "",
+  modelCatalog = [],
+} = {}) {
+  // 与 CLI 路径（buildWorkerThinkingCommand）保持同一失败语义：显式参数无法落地时报错，不静默回落默认值。
+  const modelId = String(requestedModel || "").trim();
+  const level = normalizeThinkingLevel(thinkingLevel, { strict: false });
+  const parsed = parseT3ModelSelection(modelId);
+  if (parsed && !parsed.valid) {
+    throw makeError(
+      `T3 Code 模型需使用 <provider>/<model> 格式（例如 grok/grok-4.7），当前值: ${modelId.slice(0, 40)}`,
+      "invalid_model",
+      { status: 400, statusCode: 400 }
+    );
+  }
+  const options = [];
+  if (level) {
+    const entry = Array.isArray(modelCatalog) && modelId
+      ? modelCatalog.find((m) => m && m.id === modelId) || null
+      : null;
+    const key = String(entry?.thinking_key || "").trim();
+    if (!key) {
+      throw makeError(
+        `能力卡没有给出模型「${modelId}」的思考参数名，无法传递「${level}」`,
+        "thinking_not_supported",
+        { status: 400, statusCode: 400 }
+      );
+    }
+    if (String(entry?.thinking_type || "").trim().toLowerCase() === "boolean") {
+      options.push({ id: key, value: !BOOLEAN_OFF_LEVELS.has(level.toLowerCase()) });
+    } else {
+      options.push({ id: key, value: level });
+    }
+  }
+  if (!parsed) return null;
+  return {
+    instanceId: parsed.provider,
+    model: parsed.model,
+    ...(options.length ? { options } : {}),
+  };
+}
+
+export class T3McpClient {
+  constructor({
+    configDir,
+    homeDir,
+    env = process.env,
+    worker = null,
+    fetchImpl = globalThis.fetch,
+    fsImpl = fs,
+    isAliveFn,
+    nowFn = () => Date.now(),
+  } = {}) {
+    this.configDir = configDir;
+    this.homeDir = homeDir;
+    this.env = env;
+    this.worker = worker;
+    this.fetchImpl = fetchImpl;
+    this.fsImpl = fsImpl;
+    this.isAliveFn = isAliveFn;
+    this.nowFn = nowFn;
+    this.sessionId = "";
+    this.origin = "";
+    this.nextRpcId = 1;
+    this.initialized = false;
+  }
+
+  currentRuntime() {
+    const runtime = readLiveT3RuntimeState({
+      worker: this.worker,
+      homeDir: this.homeDir,
+      env: this.env,
+      fsImpl: this.fsImpl,
+      ...(this.isAliveFn ? { isAliveFn: this.isAliveFn } : {}),
+    });
+    if (!runtime) {
+      throw makeError("T3 Code 服务未运行或 server-runtime.json 不可用", "t3_mcp_server_offline");
+    }
+    return runtime;
+  }
+
+  currentCredential() {
+    const cred = getValidT3McpCredential(this.configDir, {
+      worker: this.worker,
+      homeDir: this.homeDir,
+      env: this.env,
+      now: this.nowFn(),
+      fsImpl: this.fsImpl,
+    });
+    if (!cred) {
+      throw makeError("T3 MCP 凭据无效或已过期", "t3_mcp_unauthorized");
+    }
+    return cred;
+  }
+
+  resetSession() {
+    this.sessionId = "";
+    this.initialized = false;
+  }
+
+  async rawPost(origin, token, body, { signal } = {}) {
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    };
+    if (this.sessionId) {
+      headers["mcp-session-id"] = this.sessionId;
+      headers["mcp-protocol-version"] = T3_MCP_PROTOCOL_VERSION;
+    }
+    // 严禁携带 Origin：T3 McpHttpServer 见 Origin 直接 403。
+    const resp = await this.fetchImpl(`${origin}/mcp`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
+    });
+    return resp;
+  }
+
+  async parseRpcResponse(resp, wantId) {
+    if (resp.status === 401) {
+      throw makeError("T3 MCP 凭据被拒绝", "t3_mcp_unauthorized", { status: 401 });
+    }
+    const sid = headerGet(resp.headers, "mcp-session-id");
+    if (sid) this.sessionId = sid;
+    const ctype = headerGet(resp.headers, "content-type").toLowerCase();
+    const text = await resp.text();
+    if (resp.status === 404 || /invalid.?session|session.?not.?found/i.test(text)) {
+      throw makeError("T3 MCP session 失效", "t3_mcp_session_invalid", { status: resp.status });
+    }
+    if (!resp.ok) {
+      // 不保留响应体：上游可能回显 Authorization，错误对象会进日志与回执。
+      throw makeError(`T3 MCP HTTP ${resp.status}`, "t3_mcp_http_error", { status: resp.status });
+    }
+    if (!text) return null;
+    if (ctype.includes("text/event-stream")) {
+      return parseSseJsonRpc(text, wantId);
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      return parseSseJsonRpc(text, wantId);
+    }
+  }
+
+  async initialize({ signal } = {}) {
+    const runtime = this.currentRuntime();
+    const cred = this.currentCredential();
+    this.origin = runtime.origin;
+    this.resetSession();
+    const id = this.nextRpcId++;
+    const resp = await this.rawPost(
+      runtime.origin,
+      cred.access_token,
+      {
+        jsonrpc: "2.0",
+        id,
+        method: "initialize",
+        params: {
+          protocolVersion: T3_MCP_PROTOCOL_VERSION,
+          capabilities: {},
+          clientInfo: { name: "a2a-hub", version: "2.0.0" },
+        },
+      },
+      { signal }
+    );
+    await this.parseRpcResponse(resp, id);
+    const note = await this.rawPost(
+      runtime.origin,
+      cred.access_token,
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { signal }
+    );
+    if (note.status === 401) {
+      throw makeError("T3 MCP 凭据被拒绝", "t3_mcp_unauthorized", { status: 401 });
+    }
+    this.initialized = true;
+  }
+
+  async ensureSession({ signal } = {}) {
+    const runtime = this.currentRuntime();
+    if (!this.initialized || runtime.origin !== this.origin) {
+      await this.initialize({ signal });
+    }
+    return runtime;
+  }
+
+  async rpc(method, params, { signal, retry = true } = {}) {
+    await this.ensureSession({ signal });
+    const cred = this.currentCredential();
+    const runtime = this.currentRuntime();
+    if (runtime.origin !== this.origin) {
+      this.resetSession();
+      await this.initialize({ signal });
+    }
+    const id = this.nextRpcId++;
+    try {
+      const resp = await this.rawPost(
+        this.origin,
+        cred.access_token,
+        { jsonrpc: "2.0", id, method, params },
+        { signal }
+      );
+      return await this.parseRpcResponse(resp, id);
+    } catch (err) {
+      if (retry && (err?.code === "t3_mcp_session_invalid" || err?.code === "t3_mcp_server_offline")) {
+        this.resetSession();
+        await this.initialize({ signal });
+        return await this.rpc(method, params, { signal, retry: false });
+      }
+      throw err;
+    }
+  }
+
+  async callTool(name, args = {}, { signal, retry = true } = {}) {
+    if (!T3_MCP_TOOLS.has(name)) {
+      throw makeError(`拒绝调用未授权的 T3 工具: ${name}`, "t3_mcp_tool_forbidden");
+    }
+    const rpc = await this.rpc("tools/call", { name, arguments: args }, { signal, retry });
+    return unwrapToolResult(rpc);
+  }
+}
+
+// 带 runId 的条目只取本轮；不带 runId 的老格式条目照常接受。
+function inRun(item, runId) {
+  if (!runId) return true;
+  const itemRun = String(item?.runId || item?.run_id || "").trim();
+  return !itemRun || itemRun === runId;
+}
+
+function lastAssistantText(readRes, runId = "") {
+  const items = Array.isArray(readRes?.items) ? readRes.items : [];
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (!inRun(item, runId)) continue;
+    const type = String(item?.type || "").toLowerCase();
+    if (type === "assistant_message" || type === "assistant" || String(item?.role || "").toLowerCase() === "assistant") {
+      const text = String(item?.text || item?.content || "").trim();
+      if (text) return text;
+    }
+  }
+  const messages = Array.isArray(readRes?.messages) ? readRes.messages : [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!inRun(m, runId)) continue;
+    if (String(m?.role || "").toLowerCase() === "assistant") {
+      const text = String(m?.text || m?.content || "").trim();
+      if (text) return text;
+    }
+  }
+  return "";
+}
+
+function lastErrorText(readRes, runId = "") {
+  const items = Array.isArray(readRes?.items) ? readRes.items : [];
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (!inRun(item, runId)) continue;
+    if (String(item?.type || "").toLowerCase() === "error") {
+      const text = String(item?.text || item?.content || "").trim();
+      if (text) return text;
+    }
+  }
+  return "";
+}
+
+export class T3McpTransport {
+  constructor(opts = {}) {
+    this.client = opts.client || new T3McpClient(opts);
+    this.fsImpl = opts.fsImpl || fs;
+    this.activeThreadId = "";
+    this.currentRunId = "";
+    this._restartsInFlight = 0;
+    this.launched = false;
+    this.finished = false;
+    this.interruptReason = "";
+    this._interrupts = new Map();
+    this.followUpRunIds = [];
+    this.waitAbort = new AbortController();
+    this.followWakes = true;
+  }
+
+  // 计数而非布尔：并发两次 restart 时，先完成的一次不能把仍在途的另一次标记清掉。
+  get steerRestartInFlight() {
+    return this._restartsInFlight > 0;
+  }
+
+  set steerRestartInFlight(v) {
+    this._restartsInFlight = v ? Math.max(1, this._restartsInFlight) : 0;
+  }
+
+  abortWait(reason) {
+    try {
+      this.waitAbort.abort(reason ? new Error(String(reason)) : undefined);
+    } catch {}
+  }
+
+  async resolveProject(targetDir, { signal } = {}) {
+    const want = realpathSafe(targetDir, this.fsImpl);
+    const projects = [];
+    let cursor = 0;
+    for (let i = 0; i < 50; i += 1) {
+      const page = await this.client.callTool(
+        "t3_project_list",
+        { cursor, limit: 100 },
+        { signal }
+      );
+      const list = Array.isArray(page?.projects) ? page.projects : [];
+      projects.push(...list);
+      if (page?.nextCursor === null || page?.nextCursor === undefined) break;
+      cursor = page.nextCursor;
+    }
+    let best = null;
+    let bestLen = -1;
+    for (const proj of projects) {
+      const root = String(proj?.workspaceRoot || proj?.workspace_root || "").trim();
+      if (!root) continue;
+      const realRoot = realpathSafe(root, this.fsImpl);
+      if (want === realRoot || want.startsWith(realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep)) {
+        if (realRoot.length > bestLen) {
+          best = proj;
+          bestLen = realRoot.length;
+        }
+      }
+    }
+    if (best) return best;
+    try {
+      const created = await this.client.callTool(
+        "t3_project_create",
+        {
+          title: path.basename(want) || "workspace",
+          workspaceRoot: targetDir,
+          createWorkspaceRootIfMissing: false,
+        },
+        { signal }
+      );
+      if (created?.id || created?.projectId) {
+        return { id: created.id || created.projectId, workspaceRoot: created.workspaceRoot || targetDir, ...created };
+      }
+    } catch (err) {
+      const again = await this.client.callTool("t3_project_list", { cursor: 0, limit: 100 }, { signal });
+      const list = Array.isArray(again?.projects) ? again.projects : [];
+      const hit = list.find((p) => realpathSafe(p?.workspaceRoot || "", this.fsImpl) === want);
+      if (hit) return hit;
+      throw err;
+    }
+    throw makeError(`无法解析 T3 项目: ${targetDir}`, "t3_project_unresolved");
+  }
+
+  async readPulse(threadId, { signal } = {}) {
+    const readRes = await this.client.callTool(
+      "t3_thread_read",
+      { threadId, limit: 1, runLimit: 1 },
+      { signal }
+    );
+    const thread = readRes?.thread && typeof readRes.thread === "object" ? readRes.thread : {};
+    return {
+      status: String(thread.status || "").trim(),
+      link: String(thread.link || "").trim(),
+      itemCount: thread.itemCount,
+      runCount: thread.runCount,
+      pendingRequestCount: thread.pendingRequestCount,
+      snippet: lastAssistantText(readRes),
+      lastAssistantText: lastAssistantText(readRes),
+      thread,
+      raw: readRes,
+    };
+  }
+
+  async answerPendingQuestion(threadId, answerText, { signal } = {}) {
+    const listed = await this.client.callTool(
+      "t3_pending_request",
+      { action: "list", threadId },
+      { signal }
+    );
+    const ids = Array.isArray(listed?.requestIds) ? listed.requestIds : [];
+    if (ids.length !== 1) return null;
+    const requestId = ids[0];
+    const detail = await this.client.callTool(
+      "t3_pending_request",
+      { action: "read", threadId, requestId },
+      { signal }
+    );
+    const questions = Array.isArray(detail?.questions) ? detail.questions : [];
+    if (questions.length !== 1) return null;
+    const qid = questions[0]?.id;
+    if (!qid) return null;
+    await this.client.callTool(
+      "t3_pending_request",
+      {
+        action: "respond",
+        threadId,
+        requestId,
+        answers: { [qid]: String(answerText || "") },
+      },
+      { signal }
+    );
+    const pulse = await this.readPulse(threadId, { signal });
+    return pulse.thread?.activeRunId || pulse.thread?.latestRunId || "";
+  }
+
+  async waitForRun({
+    threadId,
+    timeoutMs,
+    signal,
+    onPulseSnapshot,
+  }) {
+    const started = Date.now();
+    const combined = () => (signal ? AbortSignal.any([this.waitAbort.signal, signal]) : this.waitAbort.signal);
+    const remaining = () => (timeoutMs > 0 ? timeoutMs - (Date.now() - started) : Number.POSITIVE_INFINITY);
+    const ABORTED = Symbol("aborted");
+    const waitCall = async (args) => {
+      const rem = remaining();
+      const budget = Number.isFinite(rem)
+        ? Math.min(args.timeoutMs + T3_MCP_WAIT_RPC_GRACE_MS, Math.max(1, rem) + 1000)
+        : args.timeoutMs + T3_MCP_WAIT_RPC_GRACE_MS;
+      const outer = combined();
+      const deadline = AbortSignal.timeout(Math.max(1, Math.floor(budget)));
+      try {
+        return await this.client.callTool("t3_thread_wait", args, { signal: AbortSignal.any([outer, deadline]) });
+      } catch (err) {
+        if (outer.aborted) throw ABORTED;
+        // T3 不应答时把这一片当作超时，交回外层总超时与 pending 检查。
+        if (deadline.aborted) return { timedOut: true, status: "running", rpcTimedOut: true };
+        throw err;
+      }
+    };
+    const hasPendingRequest = async () => {
+      const pulse = await this.readPulse(threadId, {
+        signal: AbortSignal.any([combined(), AbortSignal.timeout(15_000)]),
+      }).catch(() => null);
+      if (pulse && typeof onPulseSnapshot === "function") onPulseSnapshot(pulse);
+      return Number(pulse?.pendingRequestCount || pulse?.thread?.pendingRequestCount || 0) > 0;
+    };
+    const needsInput = (extra = {}) => ({ needsInput: true, status: "waiting", runId: this.currentRunId, ...extra });
+
+    let settling = false;
+    let completedRun = null;
+    try {
+      while (true) {
+        if (combined().aborted) return { aborted: true, status: "interrupted" };
+        if (remaining() <= 0) return { timedOut: true, status: "timeout" };
+        const slice = Math.max(1, Math.min(T3_MCP_WAIT_SLICE_MS, remaining()));
+
+        if (settling) {
+          const settled = await waitCall({
+            threadId,
+            runId: this.currentRunId,
+            timeoutMs: slice,
+            untilDelegatedWorkSettled: true,
+          });
+          if (settled?.timedOut) {
+            // 子 Agent 唤醒期间也可能出现待回答请求，必须每片检查，否则会拖到总超时。
+            if (await hasPendingRequest()) return needsInput();
+            continue;
+          }
+          const output = settled?.output !== undefined ? settled.output : completedRun?.output;
+          return {
+            ...settled,
+            ...(output !== undefined ? { output } : {}),
+            status: String(settled?.resultRun?.status || settled?.status || "completed"),
+          };
+        }
+
+        const waitedRunId = this.currentRunId;
+        let waited = await waitCall({ threadId, runId: waitedRunId, timeoutMs: slice });
+        if (waited?.timedOut) {
+          if (!(await hasPendingRequest())) continue;
+          const confirm = await waitCall({ threadId, runId: this.currentRunId, timeoutMs: 1 });
+          if (confirm?.timedOut) return needsInput();
+          waited = confirm;
+        }
+        // steer 期间 currentRunId 已换到新 run：旧 run 的任何终态都不是本任务结果。
+        if (this.currentRunId !== waitedRunId) continue;
+        const status = String(waited?.status || "").trim().toLowerCase();
+        if (status === "interrupted" || status === "cancelled" || status === "canceled") {
+          if (this.steerRestartInFlight) {
+            // 服务端 restart 正在切换 run，退避等待新 runId，避免对旧 run 0ms 空转。
+            await sleepAbortable(T3_MCP_RESTART_POLL_MS, combined());
+            continue;
+          }
+          return waited;
+        }
+        if (status === "completed") {
+          if (this.followUpRunIds.length > 0) {
+            // 排队的纠偏消息会在本轮后作为新 run 执行，继续等它，避免任务结束后留下无人认领的 turn。
+            this.currentRunId = this.followUpRunIds.shift();
+            continue;
+          }
+          if (this.followWakes) {
+            completedRun = waited;
+            settling = true;
+            continue;
+          }
+          return waited;
+        }
+        if (status === "waiting" || status === "needs_input") {
+          return needsInput({ output: waited?.output });
+        }
+        return waited;
+      }
+    } catch (err) {
+      if (err === ABORTED || combined().aborted) return { aborted: true, status: "interrupted" };
+      throw err;
+    }
+  }
+
+  async executeTask({
+    task,
+    promptText,
+    workspaceDir,
+    requestedModel = "",
+    thinkingLevel = "",
+    modelCatalog = [],
+    outputSchema = null,
+    canResume = false,
+    resumeAfterQuestion = false,
+    sessionId = "",
+    timeoutSec = 3600,
+    signal = null,
+    onSessionId = null,
+    onPulseSnapshot = null,
+    attemptNonce = "",
+  } = {}) {
+    this.waitAbort = new AbortController();
+    this.launched = false;
+    this.finished = false;
+    this.followWakes = true;
+    this.followUpRunIds = [];
+    this.currentRunId = "";
+    const timeoutMs = Math.max(1, Number(timeoutSec) || 3600) * 1000;
+    const clientRequestBase = `${task?.id || "task"}-${attemptNonce || Date.now()}`;
+    let threadId = canResume ? String(sessionId || "").trim() : "";
+
+    try {
+      if (canResume && threadId) {
+        this.activeThreadId = threadId;
+        if (typeof onSessionId === "function") onSessionId(threadId);
+        try {
+          if (resumeAfterQuestion) {
+            const answeredRun = await this.answerPendingQuestion(threadId, promptText, { signal });
+            if (answeredRun !== null) this.launched = true;
+            if (answeredRun) this.currentRunId = answeredRun;
+          }
+          if (!this.currentRunId) {
+            const sent = await this.client.callTool(
+              "t3_thread_send",
+              {
+                threadId,
+                message: promptText,
+                mode: "queue",
+                ...(outputSchema ? { outputSchema } : {}),
+                clientRequestId: `ah-send-${clientRequestBase}`,
+              },
+              { signal }
+            );
+            // 消息已投递：之后任何失败都不得回退 CLI 重发，否则同一任务会执行两次。
+            this.launched = true;
+            this.currentRunId = sent?.runId || "";
+          }
+        } catch (err) {
+          if (extractToolErrorCode(err) === "thread_not_found") {
+            throw makeError("T3 线程不存在", "thread_not_found", { cause: err });
+          }
+          throw err;
+        }
+      } else {
+        // 先在本地校验模型与思考参数，失败时不产生任何远端副作用。
+        const modelSelection = buildT3McpModelSelection({
+          requestedModel,
+          thinkingLevel,
+          modelCatalog,
+        });
+        const project = await this.resolveProject(workspaceDir, { signal });
+        const launched = await this.client.callTool(
+          "t3_thread_launch",
+          {
+            projectId: project.id || project.projectId,
+            title: titleFromPrompt(promptText),
+            generateTitle: true,
+            message: promptText,
+            ...(modelSelection ? { modelSelection } : {}),
+            ...(outputSchema ? { outputSchema } : {}),
+            clientRequestId: `ah-launch-${clientRequestBase}`,
+          },
+          { signal }
+        );
+        threadId = String(launched?.threadId || "").trim();
+        this.currentRunId = String(launched?.runId || "").trim();
+        this.activeThreadId = threadId;
+        this.launched = true;
+        if (!threadId) {
+          throw makeError("t3_thread_launch 未返回 threadId", "t3_mcp_launch_failed");
+        }
+        if (typeof onSessionId === "function") onSessionId(threadId);
+      }
+
+      // 取消可能早于 launch/send 返回到达：此时才拿到 threadId，必须补发中断，避免孤儿运行。
+      if (this.interruptReason) {
+        await this.interrupt(this.interruptReason);
+      }
+
+      const waited = await this.waitForRun({
+        threadId,
+        timeoutMs,
+        signal,
+        onPulseSnapshot,
+      });
+
+      if (waited?.timedOut) {
+        await this.interrupt("timeout");
+        return {
+          code: null,
+          timedOut: true,
+          stdout: "",
+          stderr: "timeout",
+          sessionId: threadId,
+          launched: this.launched,
+        };
+      }
+      if (waited?.aborted) {
+        await this.interrupt(this.interruptReason || "aborted");
+        return {
+          code: null,
+          signal: "SIGTERM",
+          stdout: "",
+          stderr: "aborted",
+          sessionId: threadId,
+          launched: this.launched,
+        };
+      }
+
+      const finalRunId = String(this.currentRunId || waited?.runId || "");
+      const readRes = await this.client.callTool(
+        "t3_thread_read",
+        { threadId, view: "messages", limit: 100, maxCharsPerItem: 20000, runLimit: 1 },
+        { signal: AbortSignal.timeout(15_000) }
+      ).catch(() => null);
+      const thread = readRes?.thread || {};
+      const reply = lastAssistantText(readRes, finalRunId);
+      const errText = lastErrorText(readRes, finalRunId);
+      const status = waited?.needsInput ? "waiting" : String(waited?.status || thread.status || "").trim();
+      const actualModel =
+        thread.providerInstanceId && thread.model
+          ? `${thread.providerInstanceId}/${thread.model}`
+          : String(thread.model || "");
+      const payload = {
+        threadId,
+        runId: finalRunId,
+        status,
+        reply: reply || undefined,
+        error: status !== "completed" && status !== "waiting" ? errText || undefined : undefined,
+        threadLink: thread.link || "",
+        actualModel,
+        providerInstanceId: thread.providerInstanceId || "",
+        model: thread.model || "",
+        ...(waited?.output !== undefined ? { output: waited.output } : {}),
+      };
+      const needsInput = Boolean(waited?.needsInput) || status === "waiting";
+      const failed = !needsInput && status && status !== "completed";
+      return {
+        code: needsInput ? 2 : failed ? 1 : 0,
+        stdout: JSON.stringify(payload),
+        stderr: needsInput ? "waiting for an answer" : failed ? String(errText || status) : "",
+        sessionId: threadId,
+        needsInput,
+        launched: this.launched,
+        threadLink: payload.threadLink,
+        actualModel,
+        status,
+      };
+    } catch (err) {
+      // 已在 T3 侧产生运行的任务异常退出时尽力中断，避免本地释放工作区后 T3 仍在改文件。
+      if (this.launched && this.activeThreadId) {
+        await this.interrupt(`a2a-hub transport error: ${String(err?.code || "error").slice(0, 80)}`);
+      }
+      throw err;
+    } finally {
+      this.finished = true;
+    }
+  }
+
+  async steer(text, { steerId } = {}) {
+    // 任务结束后迟到的纠偏不得再发：对空闲 thread 发 steer/restart 都会拉起无人认领的新 turn。
+    if (this.finished) return { delivered: false, reason: "task_finished" };
+    if (this.interruptReason) return { delivered: false, reason: "interrupted" };
+    const threadId = this.activeThreadId;
+    if (!threadId) return { delivered: false, reason: "no_active_thread" };
+    const sid = String(steerId || Date.now());
+    const message = String(text || "");
+    try {
+      const steered = await this.client.callTool("t3_thread_send", {
+        threadId,
+        message,
+        mode: "steer",
+        clientRequestId: `ah-steer-${sid}`,
+      });
+      const delivery = String(steered?.delivery || "");
+      const runId = String(steered?.runId || "").trim();
+      if (delivery === "steered") {
+        return { delivered: true, via: "native", delivery, read: steered.read };
+      }
+      // 服务端已接收消息（排队到下一轮或开新 run），再发 restart 会重复投递。
+      if (delivery === "queued") {
+        if (runId && runId !== this.currentRunId && !this.followUpRunIds.includes(runId)) this.followUpRunIds.push(runId);
+        return { delivered: true, via: "queued", delivery, ...(runId ? { runId } : {}) };
+      }
+      if (delivery === "started" || delivery === "restarted") {
+        if (runId) this.currentRunId = runId;
+        return { delivered: true, via: delivery === "restarted" ? "restart" : "queued", delivery, ...(runId ? { runId } : {}) };
+      }
+      return { delivered: false, reason: delivery || "steer_unconfirmed" };
+    } catch (err) {
+      const code = extractToolErrorCode(err) || String(err?.name || "");
+      if (STEER_NO_FALLBACK_CODES.has(code)) return { delivered: false, reason: code };
+      // 其余拒绝（如 provider 不支持 mid-turn steer）回退同一 thread 的服务端 restart。
+    }
+    if (this.finished || this.interruptReason) return { delivered: false, reason: "task_finished" };
+    this._restartsInFlight += 1;
+    try {
+      const restarted = await this.client.callTool("t3_thread_send", {
+        threadId,
+        message,
+        mode: "restart",
+        clientRequestId: `ah-steer-rst-${sid}`,
+      });
+      const delivery = String(restarted?.delivery || "");
+      const nextRunId = String(restarted?.runId || "").trim();
+      if (nextRunId && (delivery === "restarted" || delivery === "started" || !delivery)) {
+        this.currentRunId = nextRunId;
+        return { delivered: true, via: "restart", runId: nextRunId, delivery };
+      }
+      return { delivered: false, reason: delivery || "restart_failed" };
+    } catch (err) {
+      return { delivered: false, reason: extractToolErrorCode(err) || "restart_failed" };
+    } finally {
+      this._restartsInFlight = Math.max(0, this._restartsInFlight - 1);
+    }
+  }
+
+  // 幂等：取消路径（远端取消、hb 中止、finally 收尾）可能并发调用，同一 thread 只发一次。
+  async interrupt(reason) {
+    if (!this.interruptReason) this.interruptReason = String(reason || "canceled by a2a-hub");
+    this.abortWait(reason);
+    const threadId = this.activeThreadId;
+    if (!threadId) return;
+    const existing = this._interrupts.get(threadId);
+    if (existing) return await existing;
+    const pending = (async () => {
+      try {
+        await this.client.callTool(
+          "t3_thread_interrupt",
+          {
+            threadId,
+            stop: true,
+            reason: String(reason || "canceled by a2a-hub").slice(0, 500),
+            clientRequestId: `ah-stop-${threadId}-${Date.now()}`,
+          },
+          { signal: AbortSignal.timeout(5000), retry: true }
+        );
+      } catch {
+        // 中断失败不阻断本地收尾，避免取消路径被远端抖动卡住。
+      }
+    })();
+    this._interrupts.set(threadId, pending);
+    return await pending;
+  }
+}
+
+export function createT3McpTransport(opts) {
+  return new T3McpTransport(opts);
+}

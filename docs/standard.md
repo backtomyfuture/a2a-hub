@@ -23,7 +23,7 @@
 
 独立表 `task_activities`（Schema v8）用于记录执行中任务（`state = 'working'`）的细粒度工作动态与关键发现（`kind = 'progress' | 'finding' | 'system'`），严格与 `messages` 状态跃迁账本解耦：`progress` 上报不改写任务状态、不刷新租约、不推进 Leader `updates` 水位；而活跃负责人协作链子任务上报 `finding` 后，在事务提交后基于首条未消费 `finding.created_at` 调度 3～5 秒固定合并窗口（默认 `4000ms`），触发统一的 5 步无死锁中途唤醒评估与负责人双向指示通道（`pending_instructions`）。每条动态显式区分来源（`source_type: "system" | "agent_self_report"`），并映射到 A2A `TaskStatusUpdateEvent`（`state: "working", final: false`）语义。
 
-针对本机 T3 Code（`t3`）执行节点的运行期可观测性，`DeviceDaemon` 采用独立于心跳循环的只读旁路微脉搏（`t3 thread show --json --messages 1`，默认 15 秒串行非重入采样），将最新脱敏快照写入既有 `tasks.progress_json.t3_pulse` 随心跳上报，绝不写入 `task_activities` 历史表且采样异常时静默保留上次成功快照（`stale: true`）；Web 控制台结合 `pageHostname` 与环回地址判定跨设备链接可达性，对本地仅可访线程展示本机打开指引，对 `pending_request_count > 0` 展示中性「T3 有待处理请求」提示，并严守 `t3 thread start/send --wait --json` 为唯一权威终态判定（两项后续评估见 [docs/issue-185-m3-evaluation.md](issue-185-m3-evaluation.md)）。
+针对本机 T3 Code（`t3`）执行节点的运行期可观测性，`DeviceDaemon` 采用独立于心跳循环的只读旁路微脉搏（默认 15 秒串行非重入采样：CLI 模式走 `t3 thread show --json --messages 1`，已授权原生通道时复用 MCP `t3_thread_read`），将最新脱敏快照写入既有 `tasks.progress_json.t3_pulse` 随心跳上报，绝不写入 `task_activities` 历史表且采样异常时静默保留上次成功快照（`stale: true`）；Web 控制台结合 `pageHostname` 与环回地址判定跨设备链接可达性，对本地仅可访线程展示本机打开指引，对 `pending_request_count > 0` 展示中性「T3 有待处理请求」提示。未启用本机 T3 MCP 时，CLI 模式 `steer_mode=none`，运行中纠偏由 API 显式拒绝；启用 `ah workers auth t3` 后改走同 thread 的 MCP `steer`/`interrupt`，并以 `t3_thread_wait` 作为权威终态判定（CLI 薄客户端路径仍以 `t3 thread start/send --wait --json` 为准，评估见 [docs/issue-185-m3-evaluation.md](issue-185-m3-evaluation.md)）。
 
 > 例外说明（机主清理终态废单 / 废线程）：仅当机主（`owner`）主动调用 `DELETE /api/v1/tasks/:id`（仅限终态任务）或 `DELETE /api/v1/threads/:contextId`（仅限不含活跃任务的线程）清理废单时，允许级联物理删除该任务 / 线程下的历史消息（`messages`）、工作动态（`task_activities`）与附件关联（`file_links`）。
 

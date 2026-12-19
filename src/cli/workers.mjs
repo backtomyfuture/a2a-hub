@@ -8,6 +8,8 @@ import {
   detectDefaultModel,
   detectDefaultThinking,
   expandWorkerCwdPath,
+  isT3Worker,
+  loadWorkersJson,
   resolveWorkerCliSpec,
   sanitizeSlug,
 } from "../core/config.mjs";
@@ -23,6 +25,11 @@ import {
   resolveScriptCommandSpec,
 } from "../core/script-worker.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "../core/thinking.mjs";
+import {
+  authorizeT3Mcp,
+  inspectT3McpStatus,
+  revokeT3Mcp,
+} from "../core/t3-mcp-auth.mjs";
 
 export function readJsonObjectFlag(rawVal, flagName, { homeDir = os.homedir(), platform = process.platform } = {}) {
   if (rawVal === true || !String(rawVal ?? "").trim()) {
@@ -424,4 +431,77 @@ export function findReferencedScriptsUnderConfigDir(
     }
   }
   return found;
+}
+
+function formatExpiry(expiresAt) {
+  const n = Number(expiresAt);
+  if (!Number.isFinite(n) || n <= 0) return "-";
+  try {
+    return new Date(n).toISOString();
+  } catch {
+    return String(n);
+  }
+}
+
+export async function runT3WorkersAuth({
+  configDir,
+  flags = {},
+  homeDir = os.homedir(),
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+  openBrowser = true,
+  timeoutMs = 300_000,
+  io = console,
+} = {}) {
+  const target = String(flags._?.[2] || flags._?.[3] || "").trim().toLowerCase();
+  if (target && target !== "t3") {
+    throw new Error("用法: ah workers auth t3 [--worker <key>] [--status | --revoke]");
+  }
+  // 与 daemon/doctor 同源：按 workers.json 里 T3 Worker 的命令（含自定义 --base-dir）定位实例。
+  let workers = [];
+  try {
+    workers = loadWorkersJson(configDir);
+  } catch {
+    workers = [];
+  }
+  const t3Workers = (Array.isArray(workers) ? workers : []).filter((w) => w && isT3Worker(w));
+  const wantKey = typeof flags.worker === "string" ? flags.worker.trim() : "";
+  const worker = wantKey
+    ? t3Workers.find((w) => w.key === wantKey) || null
+    : t3Workers.find((w) => w.enabled !== false) || t3Workers[0] || null;
+  if (wantKey && !worker) {
+    throw new Error(`workers.json 中没有名为 ${wantKey} 的 T3 Worker`);
+  }
+  const status = inspectT3McpStatus({ configDir, homeDir, env, worker });
+  if (flags.status) {
+    io.log(`T3 MCP 授权状态: ${status.ready ? "已启用原生控制" : "未就绪"}`);
+    io.log(`  原因: ${status.reason || "-"}`);
+    io.log(`  凭据: ${status.has_credential ? "已保存" : "无"}`);
+    io.log(`  到期: ${formatExpiry(status.expires_at)}`);
+    io.log(`  T3 Server: ${status.server_online ? `在线 (${status.origin || "-"})` : "离线"}`);
+    io.log(`  baseDir: ${status.base_dir}`);
+    return status.ready ? 0 : 1;
+  }
+  if (flags.revoke) {
+    await revokeT3Mcp({ configDir, homeDir, env, worker, fetchImpl });
+    io.log("✓ 已撤销本机 T3 MCP 授权并删除本地凭据");
+    return 0;
+  }
+  io.log("即将打开浏览器，请在 T3 授权页批准 a2a-hub 访问本机 MCP。");
+  io.log("若页面要求配对，请按提示运行 t3 pair 填入一次配对码。");
+  const result = await authorizeT3Mcp({
+    configDir,
+    homeDir,
+    env,
+    worker,
+    fetchImpl,
+    openBrowser,
+    timeoutMs,
+    onAuthUrl: (url) => {
+      io.log(`请在浏览器完成授权:\n  ${url}`);
+    },
+  });
+  io.log(`✓ T3 MCP 授权成功，到期时间 ${formatExpiry(result.expires_at)}`);
+  io.log("  运行中的守护进程将在数秒内自动同步 steer_mode=native，无需重启。");
+  return 0;
 }

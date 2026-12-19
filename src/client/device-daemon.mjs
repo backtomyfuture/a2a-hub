@@ -47,6 +47,14 @@ import {
   isNonEmptyCapabilityCard,
 } from "../core/capability-card.mjs";
 import { readT3CapabilityCard } from "../core/cli-catalog.mjs";
+import {
+  inspectT3McpStatus,
+  invalidateT3McpCredential,
+  resolveT3BaseDir,
+  t3McpAuthPath,
+  t3ServerRuntimePath,
+} from "../core/t3-mcp-auth.mjs";
+import { createT3McpTransport } from "../core/t3-mcp-transport.mjs";
 import { extractStructuredReceiptFromText, normalizeReceiptSchema, validateReceiptDataAgainstSchema } from "../core/receipt-schema.mjs";
 import {
   buildNeedsInputPrompt,
@@ -629,6 +637,8 @@ export class DeviceDaemon {
     warmPool = null,
     maxWarmWorkers = 4,
     warmIdleTtlMs = 5 * 60_000,
+    fetchImpl = globalThis.fetch,
+    t3McpTransportFactory = createT3McpTransport,
     logger = console,
   } = {}) {
     this.configDir = configDir;
@@ -683,6 +693,9 @@ export class DeviceDaemon {
         ? ensureT3ProjectFn
         : (runner === runDetachedCommand ? defaultEnsureT3Project : null);
     this.manageLocalRetention = Boolean(manageLocalRetention);
+    this.fetchImpl = typeof fetchImpl === "function" ? fetchImpl : globalThis.fetch;
+    this.t3McpTransportFactory =
+      typeof t3McpTransportFactory === "function" ? t3McpTransportFactory : createT3McpTransport;
     this.logger = logger;
     // 是否接受控制台远程修改本机工作区根目录：AH_REMOTE_WORKSPACE_EDIT 显式开关优先，否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭）。
     this.remoteWorkspaceEdit = resolveRemoteWorkspaceEdit(
@@ -742,6 +755,28 @@ export class DeviceDaemon {
     this._reportUrl = "";
     this._reportServerPromise = null;
     this._reportTokens = new Map(); // reportToken -> { taskId, agentId, claimToken, expiresAt }
+    this._t3McpForcedInvalid = false;
+  }
+
+  _inspectT3Mcp(worker = null) {
+    return inspectT3McpStatus({
+      configDir: this.configDir,
+      homeDir: this.homeDir,
+      env: this.env,
+      worker,
+      fsImpl: this.fsImpl,
+    });
+  }
+
+  _markT3McpUnauthorized(worker = null) {
+    this._t3McpForcedInvalid = true;
+    try {
+      // 只作废被拒实例的凭据；无法确定实例时作废全部，宁可降级也不误报 native。
+      const baseDir = worker
+        ? resolveT3BaseDir({ worker, homeDir: this.homeDir, env: this.env })
+        : "";
+      invalidateT3McpCredential(this.configDir, { fsImpl: this.fsImpl, baseDir });
+    } catch {}
   }
 
   getActiveTaskIds() {
@@ -1019,6 +1054,17 @@ export class DeviceDaemon {
     for (const [k, sig] of [...nextWsMap.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
       allParts.push(`ws:${k}=${sig}`);
     }
+    // 授权/撤销与 T3 端口切换必须在 5 秒巡检内热同步 steer_mode，无需重启 daemon。
+    allParts.push(`t3mcp-auth=${getStatSig(t3McpAuthPath(this.configDir))}`);
+    const t3Workers = this.workers.filter((w) => w && isT3Worker(w));
+    for (const w of t3Workers) {
+      const baseDir = resolveT3BaseDir({
+        worker: w,
+        homeDir: this.homeDir,
+        env: this.env,
+      });
+      allParts.push(`t3mcp-rt:${w.key}=${getStatSig(t3ServerRuntimePath(baseDir))}`);
+    }
     return allParts.join("|");
   }
 
@@ -1151,11 +1197,21 @@ export class DeviceDaemon {
           ...(t3TrustedResult && isT3Worker(w) ? { trustedFoldersResult: t3TrustedResult } : {}),
           workspaceEdit: { remote_edit: this.remoteWorkspaceEdit, applied: this._lastWorkspaceApply.get(w.key) },
         };
+        const t3McpStatus = isT3Worker(w)
+          ? (() => {
+              const st = this._inspectT3Mcp(w);
+              if (this._t3McpForcedInvalid) {
+                return { ...st, ready: false, reason: st.reason || "expired" };
+              }
+              return st;
+            })()
+          : null;
         if (isNonEmptyCapabilityCard(card)) {
           return enrichWorkerSyncEntry(w, {
             ...wsOpts,
             commandError,
             capabilityCard: card,
+            ...(t3McpStatus ? { t3McpStatus } : {}),
           });
         }
         // 探测还没成功，或这一次失败：不带能力卡，中台保留上一张成功的卡。
@@ -1164,9 +1220,14 @@ export class DeviceDaemon {
             ...wsOpts,
             commandError,
             omitCapabilityCard: true,
+            ...(t3McpStatus ? { t3McpStatus } : {}),
           });
         }
-        return enrichWorkerSyncEntry(w, { ...wsOpts, commandError });
+        return enrichWorkerSyncEntry(w, {
+          ...wsOpts,
+          commandError,
+          ...(t3McpStatus ? { t3McpStatus } : {}),
+        });
       });
   }
 
@@ -1210,6 +1271,10 @@ export class DeviceDaemon {
   async syncNow({ onlyIfChanged = false } = {}) {
     this._loadWorkersIfChanged();
     this._cliConfigSignature = this._computeCliConfigSignature();
+    if (this._t3McpForcedInvalid) {
+      const live = this.workers.some((w) => isT3Worker(w) && this._inspectT3Mcp(w).ready);
+      if (live) this._t3McpForcedInvalid = false;
+    }
     const payload = this._buildSyncPayload();
     const deviceMeta = {
       platform: os.platform(),
@@ -1908,9 +1973,12 @@ export class DeviceDaemon {
     // 租约只表示守护进程还活着，和任务超时分开。超时仍由 runner 到点杀进程。
     // 提前在附件下载前开启心跳，避免大文件下载超过 120s 触发误回收。
     const effectiveResumeCmd = worker.resume_command || cliSpec?.resumeCommand || "";
-    const workerSteerMode = resolveWorkerSteerMode({
+    const t3McpStatus = isT3 ? this._inspectT3Mcp(worker) : null;
+    const t3McpReady = Boolean(isT3 && t3McpStatus?.ready && !this._t3McpForcedInvalid);
+    let workerSteerMode = resolveWorkerSteerMode({
       ...worker,
       ...(effectiveResumeCmd ? { resume_command: effectiveResumeCmd } : {}),
+      ...(t3McpReady ? { t3_mcp_ready: true, native_transport: "t3-mcp" } : {}),
     });
     const seenSteerIds = new Set();
     // 记录因超上限或无续跑能力而本机无法消费的 steer_id：不上报 ack（不谎称已执行），但随 poll seen_steer_ids 上报防止 0ms 空转
@@ -1921,6 +1989,26 @@ export class DeviceDaemon {
     let steerRestartCount = 0;
     let steeredVia = "";
     let attemptAbort = null;
+    let t3Transport = null;
+    let usedT3Mcp = false;
+    let steerDrainOpen = true;
+    const inflightSteerIds = new Set();
+    const nativeSteerQueue = [];
+    let nativeSteerDraining = false;
+    const activeExec = {
+      steer: async (text, { steerId } = {}) => {
+        if (t3Transport) return await t3Transport.steer(text, { steerId });
+        const warm = this.warmPool?.steerActiveTask?.(task.id, { steerId, text });
+        return {
+          delivered: Boolean(warm?.delivered),
+          ...(warm?.delivered ? { via: "native" } : {}),
+          ...(warm?.reason ? { reason: warm.reason } : {}),
+        };
+      },
+      interrupt: async (reason) => {
+        if (t3Transport) await t3Transport.interrupt(reason);
+      },
+    };
 
     const liveProgress = { stage: "running", detail: "", updated_at: Date.now() };
     let streamedSessionId = "";
@@ -1976,33 +2064,64 @@ export class DeviceDaemon {
         });
       },
     };
+    const drainNativeSteers = async () => {
+      if (nativeSteerDraining) return;
+      nativeSteerDraining = true;
+      try {
+        while (nativeSteerQueue.length > 0) {
+          const item = nativeSteerQueue[0];
+          if (steerDrainOpen && t3McpReady && workerSteerMode === "native" && !t3Transport?.activeThreadId && !hb.isAborted()) {
+            await sleepAbortable(40, hb.signal);
+            if (steerDrainOpen && t3McpReady && workerSteerMode === "native" && !t3Transport?.activeThreadId && !hb.isAborted()) continue;
+          }
+          nativeSteerQueue.shift();
+          const sid = item.steer_id;
+          const stext = item.text;
+          let deliveredRes = { delivered: false, reason: "steer_failed" };
+          try {
+            deliveredRes = await activeExec.steer(stext, { steerId: sid });
+          } catch (err) {
+            deliveredRes = { delivered: false, reason: err?.code || err?.message || "steer_failed" };
+          }
+          inflightSteerIds.delete(sid);
+          if (deliveredRes?.reason === "t3_mcp_unauthorized") {
+            this._markT3McpUnauthorized(worker);
+            void this.syncNow().catch(() => {});
+          }
+          if (deliveredRes?.delivered) {
+            seenSteerIds.add(sid);
+            pendingAckSteerIds.push(sid);
+            appliedSteerTexts.push(stext);
+            steeredVia = deliveredRes.via || "native";
+            if (!hb.isAborted()) void hb.flush?.();
+            continue;
+          }
+          // 本任务按 T3 MCP 原生通道启动过（含 401 降级回 CLI 的情形）就不得把纠偏转成 CLI 冷重跑，避免再开第二个 thread。
+          if (!t3McpReady && effectiveResumeCmd && steerRestartCount < 5) {
+            seenSteerIds.add(sid);
+            pendingRestartSteers.push({ steer_id: sid, text: stext });
+            attemptAbort?.abort(new Error("steer_restart"));
+          } else {
+            suppressedSteerIds.add(sid);
+          }
+        }
+      } finally {
+        nativeSteerDraining = false;
+        if (nativeSteerQueue.length > 0) void drainNativeSteers();
+      }
+    };
     const applySteers = (steers, { flushAck = false } = {}) => {
       if (!Array.isArray(steers) || steers.length === 0) return false;
       let handledAny = false;
       for (const s of steers) {
         const sid = String(s?.steer_id || "").trim();
         const stext = String(s?.text || "").trim();
-        if (!sid || !stext || seenSteerIds.has(sid) || suppressedSteerIds.has(sid)) continue;
-        // 仅在真正投递到 stdin 或进入 restart 队列后才登记 seen/ack；无法消费的 steer 登记 suppressed 防长轮询空转
+        if (!sid || !stext || seenSteerIds.has(sid) || suppressedSteerIds.has(sid) || inflightSteerIds.has(sid)) continue;
+        // 仅在真正投递成功后才登记 seen/ack；无法消费的 steer 登记 suppressed 防长轮询空转
         if (workerSteerMode === "native") {
-          const delivered = Boolean(this.warmPool?.steerActiveTask?.(task.id, { steerId: sid, text: stext })?.delivered);
-          if (delivered) {
-            seenSteerIds.add(sid);
-            pendingAckSteerIds.push(sid);
-            appliedSteerTexts.push(stext);
-            steeredVia = "native";
-            handledAny = true;
-            continue;
-          }
-          if (effectiveResumeCmd && steerRestartCount < 5) {
-            seenSteerIds.add(sid);
-            pendingRestartSteers.push({ steer_id: sid, text: stext });
-            attemptAbort?.abort(new Error("steer_restart"));
-            handledAny = true;
-          } else {
-            suppressedSteerIds.add(sid);
-            handledAny = true;
-          }
+          inflightSteerIds.add(sid);
+          nativeSteerQueue.push({ steer_id: sid, text: stext });
+          handledAny = true;
         } else if (workerSteerMode === "restart") {
           // restart 分档仅在未超上限时中止当前尝试，保持 hb.signal 与 claim_token 租约存活并续跑
           if (steerRestartCount < 5) {
@@ -2018,6 +2137,9 @@ export class DeviceDaemon {
           suppressedSteerIds.add(sid);
           handledAny = true;
         }
+      }
+      if (workerSteerMode === "native" && nativeSteerQueue.length > 0) {
+        void drainNativeSteers();
       }
       if (flushAck && pendingAckSteerIds.length > 0 && !hb.isAborted()) {
         void hb.flush?.();
@@ -2041,6 +2163,7 @@ export class DeviceDaemon {
       abortRemote: (reason) => {
         unregisterControlHook();
         hb.abort(reason);
+        void activeExec.interrupt(reason || "canceled");
       },
       // 优先上报最新（尾部）的 steer_id，避免长运行 native 任务超过 128 条后旧 ID 挤占配额导致新 ID 反复重报
       getSeenSteerIds: () => {
@@ -2276,13 +2399,21 @@ export class DeviceDaemon {
         onSchemaSkip: logSchemaSkip,
       });
       let effectivePrevSessionId = canResume ? prevSess.session_id : "";
+      const mcpInspectFn = async (_w, threadId, opts = {}) => {
+        if (!t3Transport) return null;
+        try {
+          return await t3Transport.readPulse(threadId, { signal: opts.signal });
+        } catch {
+          return null;
+        }
+      };
       if (isT3 && this.t3PulseIntervalMs > 0) {
         t3Pulse = createT3PulseController({
           intervalMs: this.t3PulseIntervalMs,
           timeoutMs: T3_PULSE_TIMEOUT_MS,
           deviceId: this.deviceId,
           worker,
-          inspectFn: this.inspectT3ThreadFn,
+          inspectFn: t3McpReady ? mcpInspectFn : this.inspectT3ThreadFn,
           baseSignal: hb.signal,
         });
         if (canResume && effectivePrevSessionId) {
@@ -2291,14 +2422,93 @@ export class DeviceDaemon {
         liveProgress.t3_pulse = t3Pulse.getSnapshot();
       }
       attemptAbort = new AbortController();
-      let res = await runWorkerProcess(
-        cmd,
-        usesPromptArg,
-        promptText,
-        runDir,
-        effectivePrevSessionId,
-        AbortSignal.any([hb.signal, attemptAbort.signal])
-      );
+      const runSignal = AbortSignal.any([hb.signal, attemptAbort.signal]);
+      const onAbortInterrupt = () => {
+        void activeExec.interrupt(hb.signal.reason?.message || "canceled");
+      };
+      if (!hb.signal.aborted) hb.signal.addEventListener("abort", onAbortInterrupt, { once: true });
+      else onAbortInterrupt();
+
+      const runT3McpOnce = async ({ resume, resumeQuestion, sessId, prompt }) => {
+        t3Transport = this.t3McpTransportFactory({
+          configDir: this.configDir,
+          homeDir: this.homeDir,
+          env: this.env,
+          worker,
+          fetchImpl: this.fetchImpl,
+          fsImpl: this.fsImpl,
+        });
+        usedT3Mcp = true;
+        return await t3Transport.executeTask({
+          task,
+          promptText: prompt,
+          workspaceDir: effectiveWorkspaceDir || execCwd,
+          requestedModel,
+          thinkingLevel: rawThinking,
+          modelCatalog: Array.isArray(workerForRender.model_catalog) ? workerForRender.model_catalog : [],
+          outputSchema: normalizedReceiptSchema,
+          canResume: resume,
+          resumeAfterQuestion: resumeQuestion,
+          sessionId: sessId,
+          timeoutSec,
+          signal: runSignal,
+          onSessionId: (tid) => {
+            streamedSessionId = tid;
+            t3Pulse?.activateThread(tid);
+          },
+          onPulseSnapshot: (pulse) => {
+            if (!pulse) return;
+            t3Pulse?.activateThread(pulse.thread?.threadId || streamedSessionId);
+          },
+          attemptNonce: `${Date.now()}`,
+        });
+      };
+
+      let res;
+      if (t3McpReady) {
+        try {
+          res = await runT3McpOnce({
+            resume: canResume,
+            resumeQuestion: resumeAfterQuestion,
+            sessId: effectivePrevSessionId,
+            prompt: promptText,
+          });
+        } catch (err) {
+          if (err?.code === "t3_mcp_unauthorized" && !t3Transport?.launched) {
+            this._markT3McpUnauthorized(worker);
+            this.logger.warn?.(`[device-daemon] 任务 ${task.id} 的 T3 MCP 凭据失效，已降级 steer_mode=none 并回退 CLI`);
+            void this.syncNow().catch(() => {});
+            usedT3Mcp = false;
+            t3Transport = null;
+            workerSteerMode = "none";
+            res = await runWorkerProcess(
+              cmd,
+              usesPromptArg,
+              promptText,
+              runDir,
+              effectivePrevSessionId,
+              runSignal
+            );
+          } else if (err?.code === "thread_not_found") {
+            res = { code: 1, stdout: "", stderr: "thread_not_found", sessionId: effectivePrevSessionId };
+          } else {
+            if (err?.code === "t3_mcp_unauthorized") {
+              this._markT3McpUnauthorized(worker);
+              void this.syncNow().catch(() => {});
+            }
+            throw err;
+          }
+        }
+      } else {
+        res = await runWorkerProcess(
+          cmd,
+          usesPromptArg,
+          promptText,
+          runDir,
+          effectivePrevSessionId,
+          runSignal
+        );
+      }
       saveTaskRunLogs(runDir, res);
 
       // restart 分档纠偏循环：保持同一任务与 claim_token 租约，以纠偏指令作为下一轮 prompt 续跑（最多 5 次防止死循环）
@@ -2347,7 +2557,7 @@ export class DeviceDaemon {
             receiptSchema: normalizedReceiptSchema,
             onSchemaSkip: logSchemaSkip,
           });
-          steeredVia = "restart";
+          steeredVia = useResumeForSteer ? "restart" : "cold_restart";
           if (useResumeForSteer && activeSess) {
             t3Pulse?.activateThread(activeSess);
           }
@@ -2365,6 +2575,14 @@ export class DeviceDaemon {
         return ran;
       };
       await drainPendingRestartSteers();
+      const waitNativeSteersIdle = async () => {
+        const deadline = Date.now() + 5000;
+        while ((nativeSteerDraining || nativeSteerQueue.length > 0) && Date.now() < deadline && !hb.isAborted()) {
+          await drainNativeSteers();
+          if (nativeSteerDraining || nativeSteerQueue.length > 0) await sleepAbortable(15, hb.signal);
+        }
+      };
+      await waitNativeSteersIdle();
       if (isT3 && effectiveWorkspaceDir && T3_PROJECT_NOT_MATCHED_RE.test(`${res.stdout || ""}\n${res.stderr || ""}`)) {
         this._ensuredT3Projects.delete(effectiveWorkspaceDir);
       }
@@ -2435,14 +2653,23 @@ export class DeviceDaemon {
               onSchemaSkip: logSchemaSkip,
             });
             attemptAbort = new AbortController();
-            res = await runWorkerProcess(
-              freshCmd,
-              freshUsesPromptArg,
-              promptText,
-              runDir,
-              "",
-              AbortSignal.any([hb.signal, attemptAbort.signal])
-            );
+            if (usedT3Mcp) {
+              res = await runT3McpOnce({
+                resume: false,
+                resumeQuestion: false,
+                sessId: "",
+                prompt: promptText,
+              });
+            } else {
+              res = await runWorkerProcess(
+                freshCmd,
+                freshUsesPromptArg,
+                promptText,
+                runDir,
+                "",
+                AbortSignal.any([hb.signal, attemptAbort.signal])
+              );
+            }
             saveTaskRunLogs(runDir, res);
             if (isT3 && effectiveWorkspaceDir && T3_PROJECT_NOT_MATCHED_RE.test(`${res.stdout || ""}\n${res.stderr || ""}`)) {
               this._ensuredT3Projects.delete(effectiveWorkspaceDir);
@@ -2497,6 +2724,7 @@ export class DeviceDaemon {
       let finalParsed = parsed;
       let finalActiveSessionId = activeSessionId;
       let finalIsNeedsInput = isNeedsInput;
+      await waitNativeSteersIdle();
       if (!hb.isAborted() && pendingRestartSteers.length > 0 && steerRestartCount < 5) {
         const ranLateSteer = await drainPendingRestartSteers();
         if (ranLateSteer) {
@@ -2828,7 +3056,7 @@ export class DeviceDaemon {
           signal: res.signal,
           timedOut: Boolean(res.timedOut),
         });
-        if (isT3 && (res.code === null || res.signal === "SIGTERM" || res.signal === "SIGKILL")) {
+        if (!usedT3Mcp && isT3 && (res.code === null || res.signal === "SIGTERM" || res.signal === "SIGKILL")) {
           const stopHint =
             "提示：超时或取消仅终止了本地 t3 CLI 进程，T3 Code 后台线程可能仍在运行，如需彻底停止请在 T3 Code 桌面端中止该线程。";
           if (!errMsg.includes(stopHint)) {
@@ -2945,9 +3173,13 @@ export class DeviceDaemon {
         rememberReceipt();
       } catch { /* 回执没交上，留给短租约回收 */ }
     } finally {
+      steerDrainOpen = false;
       t3Pulse?.stop();
       unregisterControlHook();
       if (!keepWorktreeForInput) {
+        try {
+          if (hb.isAborted()) await activeExec.interrupt("canceled");
+        } catch {}
         try { await releaseWorktreeOnce(); } catch {}
       }
       try { releaseWorkspaceLock?.(); } catch {}
