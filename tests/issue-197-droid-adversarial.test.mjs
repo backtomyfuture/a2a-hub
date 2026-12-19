@@ -737,8 +737,9 @@ const BOOL_CATALOG = [{ id: "x/y", thinking_key: "thinking", thinking_type: "boo
 
 function cliOptionValue(catalog, model, level) {
   const built = buildWorkerThinkingCommand({ worker: { platform: "t3", key: "t3", model_catalog: catalog }, model, thinkingLevel: level });
-  const m = /--option '[^=]+=(.*)'$/.exec(built.args);
-  return m ? m[1] : null;
+  // shellQuote 在 Windows 用双引号，POSIX 用单引号
+  const m = /--option (['"])[^=]+=(.*)\1$/.exec(built.args);
+  return m ? m[2] : null;
 }
 
 test("[OK] thinking 映射与 CLI 逐字一致（select）：low/medium/high/xhigh/max/off/带空白，均不做 max->xhigh、off->low 翻译", () => {
@@ -926,7 +927,8 @@ test("[OK] daemon 签名：授权文件变化（401 失效 -> 重新授权）会
 
 function loadDrawerRenderer() {
   const src = fs.readFileSync(path.join(ROOT, "src/web/components/agent-drawer.js"), "utf8");
-  const m = src.match(/function renderT3NativeControlSection[\s\S]*?\n}\n/);
+  // Windows 检出可能是 CRLF
+  const m = src.match(/function renderT3NativeControlSection[\s\S]*?\r?\n}\r?\n/);
   assert.ok(m, "未找到 renderT3NativeControlSection");
   return new Function("escapeHtml", m[0] + "\nreturn renderT3NativeControlSection;")(escapeHtml);
 }
