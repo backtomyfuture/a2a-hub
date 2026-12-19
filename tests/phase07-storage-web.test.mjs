@@ -891,8 +891,12 @@ test("7.7 Web live-sync 视图感知 SSE 过滤、指数退避重连及前端 24
     const threadsRoot = makeMockEl();
     renderThreadsView(threadsRoot, async () => {});
     assert.ok(threadsRoot.innerHTML.includes("✗ schema校验失败"));
-    assert.ok(threadsRoot.innerHTML.includes("✓ schema已校验"));
+    assert.ok(!threadsRoot.innerHTML.includes("✓ schema已校验"), "Depth 1 节点行不应展示正常态 schema 已校验芯片");
     assert.ok(threadsRoot.innerHTML.includes("单测验证中 · 3/5 通过 · 60%"));
+    setState({ threadExpandedNodes: { ctx_1: ["tsk_done_ok"] } });
+    renderThreadsView(threadsRoot, async () => {});
+    assert.ok(threadsRoot.innerHTML.includes("✓ schema已校验"), "Depth 2 展开节点后应展示 schema 已校验芯片");
+    setState({ threadExpandedNodes: {} });
   } finally {
     setState({
       state: prevState,

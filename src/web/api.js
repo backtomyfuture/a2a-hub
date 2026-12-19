@@ -164,7 +164,22 @@ export const api = {
     return await resp.text();
   },
 
-  getThread: (contextId) => apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}`),
+  getThread: (contextId, opts = {}) => {
+    const qs = new URLSearchParams();
+    if (opts?.limit !== undefined && opts.limit !== null && opts.limit !== "") {
+      qs.set("limit", String(opts.limit));
+    }
+    const beforeCreated = opts?.before_created_at ?? opts?.beforeCreatedAt;
+    if (beforeCreated !== undefined && beforeCreated !== null && beforeCreated !== "") {
+      qs.set("before_created_at", String(beforeCreated));
+    }
+    const beforeRowid = opts?.before_rowid ?? opts?.beforeRowid;
+    if (beforeRowid !== undefined && beforeRowid !== null && beforeRowid !== "") {
+      qs.set("before_rowid", String(beforeRowid));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}${suffix}`);
+  },
   searchThreads: (q, opts = {}) => {
     const qs = new URLSearchParams({ q: String(q || "") });
     if (opts.scope) qs.set("scope", String(opts.scope));

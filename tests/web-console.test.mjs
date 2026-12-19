@@ -890,11 +890,16 @@ test("Web Console 失败闭环 UI: 已消红失败退出红标，未处理失败
     querySelectorAll: () => [],
   };
   renderThreadsView(threadsEl, async () => {});
-  assert.ok(threadListEl.innerHTML.includes("ctx_open"));
-  assert.ok(!threadListEl.innerHTML.includes("ctx_done"), "已消红线程不得出现在「有失败」筛选下");
+  const sidebarHtml = sliceBetween(threadsEl.innerHTML, "<aside", "</aside>");
+  assert.ok(sidebarHtml.includes("ctx_open"));
+  assert.ok(!sidebarHtml.includes("ctx_done"), "已消红线程不得出现在「有失败」筛选下");
   assert.ok(threadsEl.innerHTML.includes("失败 · 已处理"));
   assert.ok(threadsEl.innerHTML.includes('data-delete-thread="ctx_done"'));
-  assert.ok(threadsEl.innerHTML.includes('data-delete-task="tsk_fail_done"'));
+  assert.ok(!threadsEl.innerHTML.includes('data-delete-task="tsk_fail_done"'), "Depth 1 节点行不应展示终态单任务删除按钮");
+  setState({ threadExpandedNodes: { ctx_done: ["tsk_fail_done"] } });
+  renderThreadsView(threadsEl, async () => {});
+  assert.ok(threadsEl.innerHTML.includes('data-delete-task="tsk_fail_done"'), "Depth 2 展开节点后应展示终态单任务删除按钮");
+  setState({ threadExpandedNodes: {} });
 
   // 3) 定时页：failing 显示「忽略异常」、missed 显示「忽略并顺延」、正常条目不显示
   const schEl = makeMockContainer();
@@ -1124,13 +1129,14 @@ test("Web Console Markdown: 零依赖渲染、防 XSS、保留标识符下划线
     },
     querySelectorAll: () => [],
   };
+  setState({ threadExpandedNodes: { ctx_md: ["tsk_done"] } });
   renderThreadsView(threadsEl, async () => {});
   assert.ok(threadsEl.innerHTML.includes('<h3 class="md-h md-h3">结果</h3>'));
   assert.ok(threadsEl.innerHTML.includes("<strong>核心改动</strong>"));
-  assert.ok(threadsEl.innerHTML.includes('data-toggle-msg-raw="m2"'));
-  assert.ok(threadsEl.innerHTML.includes('data-copy-msg="m2"'));
   assert.ok(threadsEl.innerHTML.includes("**raw_err** at line 1"), "error 消息应保持纯文本原貌");
-  assert.ok(!threadsEl.innerHTML.includes('data-toggle-msg-raw="m1"'), "status 消息不应带原文切换");
+  assert.ok(!threadsEl.innerHTML.includes("<strong>raw_err</strong>"), "error 消息不应按 Markdown 渲染");
+  assert.ok(!threadsEl.innerHTML.includes(">claimed<"), "纯 status 噪声不应干扰主视图");
+  setState({ threadExpandedNodes: {} });
 
   const schEl = makeMock();
   renderSchedulesView(schEl, async () => {});
@@ -1288,9 +1294,9 @@ test("Web Console Workflows & Friendly Copy: 人工拍板卡、横纵步骤条�
     querySelectorAll: () => [],
   };
   renderThreadsView(threadsEl, async () => {});
-  assert.ok(threadsEl.innerHTML.includes("wf-banner") && threadsEl.innerHTML.includes("wf-stepper"), "记录详情页应渲染协作步骤进度条");
-  assert.ok(threadsEl.innerHTML.includes("wf-final-card") && threadsEl.innerHTML.includes("最终总结"), "完成态协作应突出显示最终总结卡");
-  assert.ok(threadsEl.innerHTML.includes('data-toggle-relay="tsk_wf_1"'), "已完成任务应提供接力给下一位入口");
+  assert.ok(threadsEl.innerHTML.includes("tr-process-section") && threadsEl.innerHTML.includes("tr-stage"), "记录详情页应渲染协作步骤进度");
+  assert.ok(threadsEl.innerHTML.includes("tr-result-section") && threadsEl.innerHTML.includes("最终总结"), "完成态协作应突出显示最终总结区");
+  assert.ok(threadsEl.innerHTML.includes("data-thread-relay-latest"), "已完成线程应提供继续派单/接力入口");
   assert.ok(!threadsEl.innerHTML.includes("<script>xss</script>"), "Markdown 与标题均不得输出未转义脚本");
 
   // 最后一步等待确认时应显示「确认完成」，高危审批卡片应展示专属签名安全提示
@@ -1733,7 +1739,7 @@ test("任务记录: 本机工具带上电脑名，云端 Agent 只显示名字",
     querySelectorAll: () => [],
   };
   renderThreadsView(threadsEl, async () => {});
-  assert.ok(threadListEl.innerHTML.includes("MacBook Air · Grok CLI"));
+  assert.ok(sliceBetween(threadsEl.innerHTML, "<aside", "</aside>").includes("MacBook Air · Grok CLI"));
   assert.ok(threadsEl.innerHTML.includes("MacBook Air · Grok CLI"));
   assert.ok(threadsEl.innerHTML.includes("Muse 总管"));
   assert.ok(!threadsEl.innerHTML.includes("MacBook Air · Muse"));
@@ -2292,10 +2298,10 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
   };
   renderThreadsView(threadsEl, async () => {});
   assert.ok(threadsEl.innerHTML.includes("发起人：我的 Cursor"), "线程详情发起人应显示控制端可读名称");
-  assert.ok(threadsEl.innerHTML.includes("<strong>我的 Cursor</strong>"), "消息气泡应显示控制端可读名称");
   assert.ok(!threadsEl.innerHTML.includes("ctl_cursor_1"), "线程详情不应裸露发起人 ctl_ ID");
-  assert.ok(threadListEl.innerHTML.includes("ctx_ctl_1"), "搜索 Cursor 应匹配到对应控制端发起的线程");
-  assert.ok(!threadListEl.innerHTML.includes("ctx_ctl_2"), "搜索 Cursor 不应命中其他控制端线程");
+  const ctlSidebarHtml = sliceBetween(threadsEl.innerHTML, "<aside", "</aside>");
+  assert.ok(ctlSidebarHtml.includes("ctx_ctl_1"), "搜索 Cursor 应匹配到对应控制端发起的线程");
+  assert.ok(!ctlSidebarHtml.includes("ctx_ctl_2"), "搜索 Cursor 不应命中其他控制端线程");
 
   // 2) renderAgentDrawer：独立 Agent 展示 OAuth 授权连接并可一键断开，device-worker 不展示
   const origDoc = globalThis.document;
@@ -4163,10 +4169,14 @@ test("Coordinator Web UX 回归: 协议噪音默认折叠、过程树跳过与�
     selectedThreadDetail: activeDetail,
   });
   renderThreadsView(threadsContainer, () => {});
-  assert.ok(threadsContainer.innerHTML.includes('data-toggle-msg-protocol="msg_1"'), "可信轮次 dispatch 应提供协议原文切换按钮");
+  assert.ok(threadsContainer.innerHTML.includes("data-toggle-raw-log"), "应提供原始执行日志切换入口");
   assert.equal(threadsContainer.innerHTML.includes("仅供内部协议"), false, "默认视图应折叠协议指引噪音");
   assert.ok(threadsContainer.innerHTML.includes("跳过此节点"), "过程树运行中协作子任务按钮文案应为「跳过此节点」");
-  assert.ok(threadsContainer.innerHTML.includes("chip-retry") && threadsContainer.innerHTML.includes("重试×2"), "过程树应展示重试次数芯片");
+  assert.ok(!threadsContainer.innerHTML.includes("chip-retry"), "Depth 1 节点行不应展示重试次数工程芯片");
+  setState({ threadExpandedNodes: { ctx_ux_1: ["tsk_sub_1"] } });
+  renderThreadsView(threadsContainer, () => {});
+  assert.ok(threadsContainer.innerHTML.includes("chip-retry") && threadsContainer.innerHTML.includes("重试×2"), "Depth 2 展开节点后应展示重试次数芯片");
+  setState({ threadExpandedNodes: {} });
   assert.ok(threadsContainer.innerHTML.includes('data-coord-steer-form="ctx_ux_1"'), "活跃链应渲染给总管捎句话输入条");
   assert.equal(threadsContainer.innerHTML.includes("<img src=x"), false, "待下轮生效的补充指示必须转义防 XSS");
   assert.ok(threadsContainer.innerHTML.includes("&lt;img src=x onerror=alert(1)&gt;优先安全"));

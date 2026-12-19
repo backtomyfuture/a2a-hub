@@ -563,34 +563,7 @@ test("M1 DeviceDaemon Loopback + WarmWorkerPool 隔离 + ah report 客户端脱�
 
 test("M1 缺陷回归：Web 渲染 / 链视图游标 / 非字符串 body / 证据控制字符 / 带引号脱敏 / 代理 JSON null", async () => {
   // 1-3) Web 渲染：actor_id、ISO created_at、{type:"link", ref:"https://..."} 链接与 file 证据
-  const vm = await import("node:vm");
-  const threadsSrc = fs.readFileSync(path.resolve(path.dirname(AH), "../src/web/views/threads.js"), "utf8");
-  const startIdx = threadsSrc.indexOf("function isSafeHttpUrl(");
-  const endIdx = threadsSrc.indexOf("function renderActivitiesSection(");
-  assert.ok(startIdx > 0 && endIdx > startIdx, "应能定位 threads.js 活动渲染函数");
-  const snippet = threadsSrc.slice(startIdx, endIdx);
-  const ctx = vm.createContext({
-    URL,
-    escapeHtml: (s) =>
-      String(s ?? "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;"),
-    agentDisplayName,
-    formatRelativeTime: (ms) => {
-      assert.equal(typeof ms, "number", "formatRelativeTime 必须收到数值毫秒");
-      assert.ok(Number.isFinite(ms), "formatRelativeTime 毫秒数必须有限");
-      return "刚刚";
-    },
-    formatDateTime: (ms) => {
-      assert.equal(typeof ms, "number", "formatDateTime 必须收到数值毫秒");
-      assert.ok(Number.isFinite(ms), "formatDateTime 毫秒数必须有限");
-      return new Date(ms).toISOString();
-    },
-  });
-  vm.runInContext(`${snippet}\nthis.__exports = { isSafeHttpUrl, parseActivityTimeMs, renderActivityEvidence, renderActivityItem };`, ctx);
-  const { renderActivityItem } = ctx.__exports;
+  const { renderActivityItem } = await import("../src/web/views/threads.js");
   const agentMap = new Map([["worker-alpha", { id: "worker-alpha", name: "Alpha 执行者" }]]);
   const safeHref = ["https", "://", "example.invalid", "/pr/188"].join("");
   const html = renderActivityItem(
@@ -626,7 +599,7 @@ test("M1 缺陷回归：Web 渲染 / 链视图游标 / 非字符串 body / 证�
   );
   assert.ok(sysHtml.includes("Hub 系统"), "系统事件应显示 Hub 系统");
   assert.ok(!sysHtml.includes("[object Map]"), "系统事件不应显示 [object Map]");
-  assert.ok(html.includes("刚刚") && html.includes("2026-12-17T03:44:57.907Z"), "Web 应正确解析 ISO 时间");
+  assert.ok(html.includes('title="') && /\d{2}:\d{2}:\d{2}/.test(html), "Web 应正确解析 ISO 时间");
   assert.ok(!html.includes("NaN") && !html.includes("Invalid Date"), "Web 时间不应出现 NaN 或 Invalid Date");
   assert.ok(html.includes(`href="${safeHref}"`), "Web 应将 {type:'link', ref} 渲染为可点击链接");
   assert.ok(html.includes('href="/api/v1/files/file_abc"'), "Web 应支持从 file.uri 解析文件链接");
