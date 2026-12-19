@@ -3506,7 +3506,15 @@ export class TaskService {
     } else if (scheduledFilter === "scheduled_attention") {
       ctxClauses.push(
         `EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED}) AND (` +
-        `EXISTS (SELECT 1 FROM tasks t_a WHERE t_a.context_id = tasks.context_id AND (t_a.state IN ('submitted', 'working', 'input-required', 'auth-required') OR (t_a.state IN ('failed', 'rejected') AND t_a.resolved_at IS NULL))) ` +
+        `EXISTS (SELECT 1 FROM tasks t_a WHERE t_a.context_id = tasks.context_id AND (` +
+        `t_a.state IN ('submitted', 'working', 'input-required', 'auth-required') OR (` +
+        `t_a.state IN ('failed', 'rejected') AND t_a.resolved_at IS NULL AND NOT (` +
+        `t_a.source = 'coordinator_subtask' AND EXISTS (` +
+        `SELECT 1 FROM tasks t_ca WHERE t_ca.context_id = t_a.context_id AND t_ca.source = 'coordinator' ` +
+        `AND json_extract(t_ca.params_json, '$.coordinator.enabled') = 1 ` +
+        `AND json_extract(t_ca.params_json, '$.coordinator.round') = 1 ` +
+        `AND json_extract(t_ca.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'completed')` +
+        `))))) ` +
         `OR EXISTS (SELECT 1 FROM workflow_runs wr WHERE wr.context_id = tasks.context_id AND wr.status IN ('running', 'waiting_confirm', 'paused_error')) ` +
         `OR EXISTS (SELECT 1 FROM tasks t_c WHERE t_c.context_id = tasks.context_id AND t_c.source = 'coordinator' AND json_extract(t_c.params_json, '$.coordinator.round') = 1 AND json_extract(t_c.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'failed'))` +
         `)`
@@ -4000,11 +4008,25 @@ export class TaskService {
       const states = {};
       let pendingActionCount = 0;
       let unresolvedFailedCount = 0;
+      let coordSubtaskUnresolvedFailed = 0;
       for (const t of readableTasks) {
         states[t.state] = (states[t.state] || 0) + 1;
         if (t.state === "input-required" || t.state === "auth-required") pendingActionCount += 1;
-        if (FAILED_STATES.has(t.state) && !t.resolved_at) unresolvedFailedCount += 1;
+        if (FAILED_STATES.has(t.state) && !t.resolved_at) {
+          unresolvedFailedCount += 1;
+          if (t.source === COORDINATOR_SUBTASK_SOURCE) coordSubtaskUnresolvedFailed += 1;
+        }
       }
+      const coordAbsorbsSubtaskFail = allTasks.some(
+        (t) =>
+          t.source === COORDINATOR_ROOT_SOURCE &&
+          t.params?.coordinator?.enabled &&
+          Number(t.params?.coordinator?.round || 1) === 1 &&
+          ["running", "waiting_subtasks", "completed"].includes(t.params?.coordinator?.status)
+      );
+      const needsAttentionFailCount = coordAbsorbsSubtaskFail
+        ? Math.max(0, unresolvedFailedCount - coordSubtaskUnresolvedFailed)
+        : unresolvedFailedCount;
 
       let matchTier = 0;
       let matchIn = "body";
@@ -4059,6 +4081,7 @@ export class TaskService {
           states,
           pending_action_count: pendingActionCount,
           unresolved_failed_count: unresolvedFailedCount,
+          needs_attention_fail_count: needsAttentionFailCount,
           _tier: matchTier,
         });
       }

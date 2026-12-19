@@ -107,12 +107,13 @@ export function isCoordinatorSubtaskVM(task) {
   return task?.source === "coordinator_subtask" || Boolean(task?.params?._coord_subtask?.root_task_id);
 }
 
-export function isZeroActionProactiveTurn(task, { directSubtaskCount = 0, finalTaskIds = null } = {}) {
+export function isZeroActionProactiveTurn(task, { directSubtaskCount = 0, sentInstructionCount = 0, finalTaskIds = null } = {}) {
   if (!isCoordinatorTaskVM(task)) return false;
   const c = task.params?.coordinator || {};
   if (c.wake_kind !== "proactive" && c.wake_reason !== "proactive") return false;
-  if (!TERMINAL_STATES.has(task.state)) return false;
+  if (task.state !== "completed") return false;
   if (directSubtaskCount > 0) return false;
+  if (sentInstructionCount > 0) return false;
   if (finalTaskIds && finalTaskIds.has(task.id)) return false;
   return true;
 }
@@ -157,9 +158,12 @@ function formatTaskProgressText(progress) {
   if (!progress || typeof progress !== "object") return "";
   const parts = [];
   if (progress.stage && String(progress.stage).trim()) parts.push(String(progress.stage).trim());
-  if (progress.detail && String(progress.detail).trim()) parts.push(String(progress.detail).trim());
-  if (typeof progress.pct === "number" && Number.isFinite(progress.pct)) {
-    parts.push(`${Math.round(progress.pct)}%`);
+  const detailText = String(progress.detail || progress.message || "").trim();
+  if (detailText) parts.push(detailText);
+  const rawPct = progress.pct ?? progress.percent;
+  if (typeof rawPct === "number" && Number.isFinite(rawPct)) {
+    const clamped = Math.max(0, Math.min(100, Math.round(rawPct)));
+    parts.push(`${clamped}%`);
   }
   return parts.join(" · ");
 }
@@ -471,7 +475,21 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
   ];
 
   const recentActivities = isActive ? taskActs.slice(-3) : [];
-  const t3Info = task.progress?.t3_thread || task.receipt?.meta?.t3_thread || null;
+  const t3Pulse = task.progress?.t3_pulse && typeof task.progress.t3_pulse === "object" ? task.progress.t3_pulse : null;
+  const receiptMeta = task.receipt?.meta && typeof task.receipt.meta === "object" ? task.receipt.meta : null;
+  const receiptData = task.receipt?.data && typeof task.receipt.data === "object" ? task.receipt.data : null;
+  const t3ThreadLink = String(receiptMeta?.thread_link || receiptData?.thread_link || t3Pulse?.thread_link || "").trim();
+  const t3ThreadId = String(t3Pulse?.thread_id || receiptMeta?.session_id || receiptData?.session_id || "").trim();
+  const t3SourceDeviceId = String(t3Pulse?.source_device_id || "").trim();
+  const t3ThreadStatus = String(receiptMeta?.thread_status || receiptData?.thread_status || t3Pulse?.thread_status || "").trim();
+  const t3Info = (t3Pulse || t3ThreadLink || t3ThreadStatus)
+    ? {
+        thread_link: t3ThreadLink,
+        thread_id: t3ThreadId,
+        source_device_id: t3SourceDeviceId,
+        thread_status: t3ThreadStatus,
+      }
+    : null;
 
   return {
     task,
@@ -485,8 +503,8 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     isCoordinatorSubtask: isCoordinatorSubtaskVM(task),
     resolvedAt: task.resolved_at || null,
     receiptQuality: quality,
-    actualModel: String(task.receipt?.data?.actual_model || "").trim(),
-    schemaValidation: task.receipt_schema_validation || null,
+    actualModel: String(receiptMeta?.actual_model || receiptData?.actual_model || "").trim(),
+    schemaValidation: task.receipt_schema_validation || task.progress?.receipt_schema_validation || null,
     progressText,
     title: task.title || cleanInput.slice(0, 60) || task.id,
     shortResult,
@@ -763,7 +781,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     const isFinalRound = Boolean(
       activeCoordinator &&
         Number(activeCoordinator.max_rounds || 0) > 0 &&
-        Number(activeCoordinator.current_round || 0) >= Number(activeCoordinator.max_rounds || 0)
+        Number(activeCoordinator.business_round ?? activeCoordinator.current_round ?? 0) >= Number(activeCoordinator.max_rounds || 0)
     );
 
     liveProgress = {
@@ -926,17 +944,41 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
         subtasksByParentRound.get(pid).push(sub);
       }
 
+      const countSentInstructionsForTurn = (rt) => {
+        const rtStart = Number(rt.created_at || 0);
+        const rtEnd = Number(rt.completed_at || rt.updated_at || 0) || Infinity;
+        let count = 0;
+        for (const sub of allSubtasks) {
+          for (const m of Array.isArray(sub.messages) ? sub.messages : []) {
+            if (!m || m.kind !== "instruction") continue;
+            const srcTid = m.data?.source_task_id || m.data?.coordinator_task_id || m.data?.from_task_id || "";
+            if (srcTid && srcTid === rt.id) {
+              count += 1;
+              continue;
+            }
+            const fromMatch = !m.from_node || m.from_node === rt.to_agent_id || m.from_node === coord.agent_id;
+            const mTime = Number(m.created_at || 0);
+            if (fromMatch && mTime > 0 && mTime >= rtStart && mTime <= rtEnd) {
+              count += 1;
+            }
+          }
+        }
+        return count;
+      };
+
       const stages = [];
       let stageOrder = 0;
       for (const rt of roundTasks) {
         const directSubs = subtasksByParentRound.get(rt.id) || [];
-        if (isZeroActionProactiveTurn(rt, { directSubtaskCount: directSubs.length, finalTaskIds })) {
+        const rawDirectSubtaskCount = allSubtasks.filter((s) => s.parent_task_id === rt.id).length;
+        const sentInstructionCount = countSentInstructionsForTurn(rt);
+        if (isZeroActionProactiveTurn(rt, { directSubtaskCount: rawDirectSubtaskCount, sentInstructionCount, finalTaskIds })) {
           hiddenProactiveCount += 1;
           continue;
         }
         stageOrder += 1;
         const isFinalRound = coord.final_task_id === rt.id;
-        const stageKind = directSubs.length > 0
+        const stageKind = (directSubs.length > 0 || rawDirectSubtaskCount > 0)
           ? "dispatch"
           : (isFinalRound ? "summary" : "coord_step");
         const stageLabel =

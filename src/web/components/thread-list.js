@@ -1,6 +1,6 @@
 // 左侧任务记录列表组件：4 个筛选 Tab、极简双行卡片、全库搜索高亮与定时记录折叠栏。
 
-import { escapeHtml, formatRelativeTime } from "../utils.js";
+import { agentDisplayName, escapeHtml, formatRelativeTime } from "../utils.js";
 
 function highlightText(text, query) {
   const src = String(text || "");
@@ -70,6 +70,172 @@ function renderListCard(item, { selectedId = "", searchQuery = "", snippet = "",
   `;
 }
 
+// 仅渲染列表结果区内部 HTML，供搜索输入与后端结果返回时局部更新，绝不销毁重建搜索框 DOM（保护中文 IME 组词）。
+export function renderThreadListBody({
+  listModel,
+  selectedThreadId = "",
+  searchQuery = "",
+  searchState = null,
+  scheduledExpanded = false,
+  page = 1,
+  pageSize = 30,
+  agentMap = null,
+} = {}) {
+  const { visibleItems, routineScheduled, scheduledBar, filter } = listModel;
+  const trimmedQuery = String(searchQuery || "").trim();
+  const isSearching = Boolean(trimmedQuery);
+
+  if (isSearching) {
+    const backendMatchesQuery = searchState && String(searchState.query || "").trim() === trimmedQuery;
+    if (backendMatchesQuery && searchState.loading) {
+      return `<div class="tl-empty muted">正在全库检索「${escapeHtml(trimmedQuery)}」…</div>`;
+    }
+    if (backendMatchesQuery && searchState.error) {
+      return `<div class="tl-empty muted">检索失败：${escapeHtml(searchState.error)}</div>`;
+    }
+    if (backendMatchesQuery && Array.isArray(searchState.results)) {
+      const hits = searchState.results;
+      if (!hits.length) {
+        return `<div class="tl-empty muted">未找到包含「${escapeHtml(trimmedQuery)}」的协作记录</div>`;
+      }
+      return hits
+        .map((hit) => {
+          const agents = Array.isArray(hit.agents) ? hit.agents : [];
+          const visibleAgents = agents.slice(0, 3).map((id) => ({
+            id,
+            name: agentDisplayName(agentMap?.get?.(id), id),
+          }));
+          const attentionFailCount = Number(
+            hit.needs_attention_fail_count !== undefined && hit.needs_attention_fail_count !== null
+              ? hit.needs_attention_fail_count
+              : (hit.unresolved_failed_count || 0)
+          );
+          const fakeItem = {
+            context_id: hit.context_id,
+            title: hit.title || hit.context_id,
+            updated_at: hit.updated_at,
+            statusDotTone:
+              Number(hit.pending_action_count || 0) > 0
+                ? "amber"
+                : attentionFailCount > 0
+                  ? "red"
+                  : (hit.states?.working || hit.states?.submitted)
+                    ? "blue"
+                    : "green",
+            subtitle:
+              hit.match_in === "title"
+                ? "标题命中"
+                : hit.match_in === "task"
+                  ? "子任务命中"
+                  : "正文命中",
+            visibleAgents,
+            extraAgentCount: Math.max(0, agents.length - 3),
+          };
+          return renderListCard(fakeItem, {
+            selectedId: selectedThreadId,
+            searchQuery: trimmedQuery,
+            snippet: hit.snippet || "",
+            matchedTaskId: hit.matched_task_id || "",
+          });
+        })
+        .join("");
+    }
+    // 后端全库搜索尚未返回或同步渲染时，先按本地已加载线程即时过滤，避免闪出「未找到」。
+    const qLower = trimmedQuery.toLowerCase();
+    const seen = new Set();
+    const pool = [];
+    for (const item of [...visibleItems, ...routineScheduled]) {
+      if (!item || seen.has(item.context_id)) continue;
+      seen.add(item.context_id);
+      pool.push(item);
+    }
+    const localHits = pool.filter((item) => {
+      const hay = [
+        item.title,
+        item.context_id,
+        item.fromName,
+        ...(item.visibleAgents || []).map((a) => a.name),
+        ...(item.agents || []),
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(qLower);
+    });
+    if (!localHits.length) {
+      return `<div class="tl-empty muted">未找到包含「${escapeHtml(trimmedQuery)}」的协作记录</div>`;
+    }
+    return localHits
+      .map((item) => renderListCard(item, { selectedId: selectedThreadId, searchQuery: trimmedQuery }))
+      .join("");
+  }
+
+  let bodyHtml = "";
+  const total = visibleItems.length;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(Math.max(1, Number(page || 1)), totalPages);
+  const start = (safePage - 1) * pageSize;
+  const paged = visibleItems.slice(start, start + pageSize);
+
+  if (!paged.length) {
+    const emptyLabel =
+      filter === "active"
+        ? "当前没有进行中的协作"
+        : filter === "pending"
+          ? "当前没有待你处理的事项"
+          : filter === "abnormal"
+            ? "当前没有需要关注的异常"
+            : "暂无任务记录";
+    bodyHtml = `<div class="tl-empty muted">${emptyLabel}</div>`;
+  } else {
+    bodyHtml = paged
+      .map((item) => renderListCard(item, { selectedId: selectedThreadId }))
+      .join("");
+    if (totalPages > 1) {
+      bodyHtml += `
+        <div class="tl-pager">
+          <button type="button" class="btn btn-ghost btn-sm" data-thread-page="${safePage - 1}" ${safePage <= 1 ? "disabled" : ""}>上一页</button>
+          <span class="muted" style="font-size:12px">${safePage} / ${totalPages}</span>
+          <button type="button" class="btn btn-ghost btn-sm" data-thread-page="${safePage + 1}" ${safePage >= totalPages ? "disabled" : ""}>下一页</button>
+        </div>
+      `;
+    }
+  }
+
+  if (scheduledBar?.show) {
+    const summaryText =
+      scheduledBar.todayOkCount > 0
+        ? `自动定时记录（今日 ${scheduledBar.todayOkCount} 次正常运行）`
+        : `自动定时记录（${scheduledBar.routineCount} 条常规记录）`;
+    bodyHtml += `
+      <div class="tl-scheduled-fold">
+        <div class="tl-scheduled-bar">
+          <button type="button" class="tl-scheduled-toggle" data-toggle-scheduled-fold>
+            <span>${scheduledExpanded ? "▾" : "▸"}</span>
+            <span class="truncate">${escapeHtml(summaryText)}</span>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm tl-scheduled-jump" data-jump-schedules>定时页</button>
+        </div>
+        ${
+          scheduledExpanded
+            ? `<div class="tl-scheduled-list">
+                ${
+                  routineScheduled.length
+                    ? routineScheduled
+                        .slice(0, 30)
+                        .map((item) => renderListCard(item, { selectedId: selectedThreadId }))
+                        .join("")
+                    : `<div class="tl-empty muted" style="padding:10px 8px">暂无已折叠的常规记录</div>`
+                }
+              </div>`
+            : ""
+        }
+      </div>
+    `;
+  }
+  return bodyHtml;
+}
+
 export function renderThreadListSidebar({
   listModel,
   selectedThreadId = "",
@@ -80,7 +246,7 @@ export function renderThreadListSidebar({
   pageSize = 30,
   agentMap = null,
 } = {}) {
-  const { counts, visibleItems, routineScheduled, scheduledBar, filter } = listModel;
+  const { counts, filter } = listModel;
   const tabs = [
     { key: "all", label: "全部", count: counts.all },
     { key: "active", label: "进行中", count: counts.active },
@@ -90,151 +256,16 @@ export function renderThreadListSidebar({
 
   const trimmedQuery = String(searchQuery || "").trim();
   const isSearching = Boolean(trimmedQuery);
-  let bodyHtml = "";
-
-  if (isSearching) {
-    const backendMatchesQuery = searchState && String(searchState.query || "").trim() === trimmedQuery;
-    if (backendMatchesQuery && searchState.loading) {
-      bodyHtml = `<div class="tl-empty muted">正在全库检索「${escapeHtml(trimmedQuery)}」…</div>`;
-    } else if (backendMatchesQuery && searchState.error) {
-      bodyHtml = `<div class="tl-empty muted">检索失败：${escapeHtml(searchState.error)}</div>`;
-    } else if (backendMatchesQuery && Array.isArray(searchState.results)) {
-      const hits = searchState.results;
-      if (!hits.length) {
-        bodyHtml = `<div class="tl-empty muted">未找到包含「${escapeHtml(trimmedQuery)}」的协作记录</div>`;
-      } else {
-        bodyHtml = hits
-          .map((hit) => {
-            const agents = Array.isArray(hit.agents) ? hit.agents : [];
-            const visibleAgents = agents.slice(0, 3).map((id) => ({
-              id,
-              name: agentMap?.get?.(id)?.name || id,
-            }));
-            const fakeItem = {
-              context_id: hit.context_id,
-              title: hit.title || hit.context_id,
-              updated_at: hit.updated_at,
-              statusDotTone:
-                Number(hit.pending_action_count || 0) > 0
-                  ? "amber"
-                  : Number(hit.unresolved_failed_count || 0) > 0
-                    ? "red"
-                    : (hit.states?.working || hit.states?.submitted)
-                      ? "blue"
-                      : "green",
-              subtitle:
-                hit.match_in === "title"
-                  ? "标题命中"
-                  : hit.match_in === "task"
-                    ? "子任务命中"
-                    : "正文命中",
-              visibleAgents,
-              extraAgentCount: Math.max(0, agents.length - 3),
-            };
-            return renderListCard(fakeItem, {
-              selectedId: selectedThreadId,
-              searchQuery: trimmedQuery,
-              snippet: hit.snippet || "",
-              matchedTaskId: hit.matched_task_id || "",
-            });
-          })
-          .join("");
-      }
-    } else {
-      // 后端全库搜索尚未返回或同步渲染时，先按本地已加载线程即时过滤，避免闪出「未找到」。
-      const qLower = trimmedQuery.toLowerCase();
-      const seen = new Set();
-      const pool = [];
-      for (const item of [...visibleItems, ...routineScheduled]) {
-        if (!item || seen.has(item.context_id)) continue;
-        seen.add(item.context_id);
-        pool.push(item);
-      }
-      const localHits = pool.filter((item) => {
-        const hay = [
-          item.title,
-          item.context_id,
-          item.fromName,
-          ...(item.visibleAgents || []).map((a) => a.name),
-          ...(item.agents || []),
-        ]
-          .filter(Boolean)
-          .join(" ")
-          .toLowerCase();
-        return hay.includes(qLower);
-      });
-      if (!localHits.length) {
-        bodyHtml = `<div class="tl-empty muted">未找到包含「${escapeHtml(trimmedQuery)}」的协作记录</div>`;
-      } else {
-        bodyHtml = localHits
-          .map((item) => renderListCard(item, { selectedId: selectedThreadId, searchQuery: trimmedQuery }))
-          .join("");
-      }
-    }
-  } else {
-    const total = visibleItems.length;
-    const totalPages = Math.max(1, Math.ceil(total / pageSize));
-    const safePage = Math.min(Math.max(1, Number(page || 1)), totalPages);
-    const start = (safePage - 1) * pageSize;
-    const paged = visibleItems.slice(start, start + pageSize);
-
-    if (!paged.length) {
-      const emptyLabel =
-        filter === "active"
-          ? "当前没有进行中的协作"
-          : filter === "pending"
-            ? "当前没有待你处理的事项"
-            : filter === "abnormal"
-              ? "当前没有需要关注的异常"
-              : "暂无任务记录";
-      bodyHtml = `<div class="tl-empty muted">${emptyLabel}</div>`;
-    } else {
-      bodyHtml = paged
-        .map((item) => renderListCard(item, { selectedId: selectedThreadId }))
-        .join("");
-      if (totalPages > 1) {
-        bodyHtml += `
-          <div class="tl-pager">
-            <button type="button" class="btn btn-ghost btn-sm" data-thread-page="${safePage - 1}" ${safePage <= 1 ? "disabled" : ""}>上一页</button>
-            <span class="muted" style="font-size:12px">${safePage} / ${totalPages}</span>
-            <button type="button" class="btn btn-ghost btn-sm" data-thread-page="${safePage + 1}" ${safePage >= totalPages ? "disabled" : ""}>下一页</button>
-          </div>
-        `;
-      }
-    }
-
-    if (scheduledBar?.show) {
-      const summaryText =
-        scheduledBar.todayOkCount > 0
-          ? `自动定时记录（今日 ${scheduledBar.todayOkCount} 次正常运行）`
-          : `自动定时记录（${scheduledBar.routineCount} 条常规记录）`;
-      bodyHtml += `
-        <div class="tl-scheduled-fold">
-          <div class="tl-scheduled-bar">
-            <button type="button" class="tl-scheduled-toggle" data-toggle-scheduled-fold>
-              <span>${scheduledExpanded ? "▾" : "▸"}</span>
-              <span class="truncate">${escapeHtml(summaryText)}</span>
-            </button>
-            <button type="button" class="btn btn-ghost btn-sm tl-scheduled-jump" data-jump-schedules>定时页</button>
-          </div>
-          ${
-            scheduledExpanded
-              ? `<div class="tl-scheduled-list">
-                  ${
-                    routineScheduled.length
-                      ? routineScheduled
-                          .slice(0, 30)
-                          .map((item) => renderListCard(item, { selectedId: selectedThreadId }))
-                          .join("")
-                      : `<div class="tl-empty muted" style="padding:10px 8px">暂无已折叠的常规记录</div>`
-                  }
-                </div>`
-              : ""
-          }
-        </div>
-      `;
-    }
-  }
+  const bodyHtml = renderThreadListBody({
+    listModel,
+    selectedThreadId,
+    searchQuery,
+    searchState,
+    scheduledExpanded,
+    page,
+    pageSize,
+    agentMap,
+  });
 
   return `
     <div class="tl-sidebar">
@@ -247,11 +278,7 @@ export function renderThreadListSidebar({
           placeholder="搜索任务标题、正文或成员…"
           aria-label="搜索任务记录"
         />
-        ${
-          isSearching
-            ? `<button type="button" class="btn btn-ghost btn-sm tl-search-clear" data-clear-thread-search title="清空搜索">×</button>`
-            : ""
-        }
+        <button type="button" class="btn btn-ghost btn-sm tl-search-clear${isSearching ? "" : " hidden"}" data-clear-thread-search title="清空搜索">×</button>
       </div>
       <div class="tl-tabs" role="tablist">
         ${tabs

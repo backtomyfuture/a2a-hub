@@ -10,7 +10,7 @@ import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { parseT3ThreadShowOutput, redactSensitiveText, sanitizePulseSummary } from "../src/core/receipt.mjs";
 import { DEFAULT_AGENT_TEMPLATES, buildAgentOnboardingPrompt, resolveTemplateConnectMode } from "../src/templates/index.mjs";
 import { setState } from "../src/web/state.js";
-import { renderTaskT3Pulse, renderThreadsView } from "../src/web/views/threads.js";
+import { renderActivityItem, renderTaskT3Pulse, renderThreadsView } from "../src/web/views/threads.js";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -676,19 +676,7 @@ test("M3 评审回归 P1-4 & P2-2: 下划线环境变量与 URL 凭据脱敏、R
   }
 
   // 3) P2-2: 工作动态区优先展示任务标题、弱化裸 task_id 噪音
-  const vm = await import("node:vm");
-  const threadsSrc = fs.readFileSync(path.resolve("src/web/views/threads.js"), "utf8");
-  const startIdx = threadsSrc.indexOf("function isSafeHttpUrl(");
-  const endIdx = threadsSrc.indexOf("function renderActivitiesSection(");
-  const ctx = vm.createContext({
-    URL,
-    escapeHtml: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
-    agentDisplayName: (ag, id) => ag?.name || id,
-    formatRelativeTime: () => "刚刚",
-    formatDateTime: () => "2026-12-17",
-  });
-  vm.runInContext(`${threadsSrc.slice(startIdx, endIdx)}\nthis.__exports = { renderActivityItem };`, ctx);
-  const actHtml = ctx.__exports.renderActivityItem(
+  const actHtml = renderActivityItem(
     { id: 1, task_id: "tsk_raw_noise_99", actor_id: "dev--t3", kind: "finding", body: "找到瓶颈", created_at: "2026-12-17T00:00:00Z" },
     agentMap,
     new Map([["tsk_raw_noise_99", "排查登录慢问题"]])

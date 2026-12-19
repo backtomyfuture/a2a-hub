@@ -5,34 +5,28 @@
 import { renderMarkdown } from "../markdown.js";
 import {
   actorDisplayName,
+  agentDisplayName,
   escapeHtml,
   formatDateTime,
   formatDuration,
   formatRelativeTime,
+  isLoopbackHostname,
   messageKindLabel,
+  parseSafeHttpUrl,
   renderAttachmentsBar,
+  sortAgentsForDisplay,
   stateLabel,
   stateTone,
 } from "../utils.js";
-
-function parseSafeHttpUrl(raw) {
-  const s = String(raw || "").trim();
-  if (!/^https?:\/\//i.test(s)) return "";
-  try {
-    const u = new URL(s);
-    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
-    return u.toString();
-  } catch {
-    return "";
-  }
-}
+import { renderTaskAuthControls, renderTaskReplyForm } from "./task-actions.js";
+import { renderWorkflowActionControls } from "./workflow-actions.js";
 
 // 除 http(s) 外恢复 hub://files/<id> 交付物为可下载链接，其余协议仍降级为纯文本
 function resolveDeliverableHref(raw) {
   const s = String(raw || "").trim();
   const m = /^hub:\/\/files\/([a-zA-Z0-9_-]+)(?:\?[^#\s<>"'`]*)?$/i.exec(s);
   if (m) return `/api/v1/files/${encodeURIComponent(m[1])}`;
-  return parseSafeHttpUrl(s);
+  return parseSafeHttpUrl(s)?.href || "";
 }
 
 function renderDeliverablesChips(deliverables = []) {
@@ -139,18 +133,15 @@ function renderRequirement(vm, { expanded = false } = {}) {
   `;
 }
 
-// 顶部「待你处理」区：唯一表单 DOM 承载点（auth-required / input-required / workflow confirm / 异常处置）
-function renderActionZone(vm, { agentMap = null, controllerMap = null, replyDrafts = null } = {}) {
+// 顶部「待你处理」区：唯一表单 DOM 承载点（复用共享 workflow-actions / task-actions 组件）
+function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFilesMap = null } = {}) {
   if (!vm.actionItems.length) return "";
   const cards = vm.actionItems
     .map((item) => {
       if (item.kind === "auth") {
         const t = item.task;
         const lastAuth = [...(t.messages || [])].reverse().find((m) => m.kind === "auth_request");
-        const reason = lastAuth?.data?.reason || lastAuth?.body || "执行前需机主确认";
-        const actionSummary = lastAuth?.data?.action_summary || "";
-        const cmdPreview = lastAuth?.data?.command_preview || "";
-        const diffPreview = lastAuth?.data?.diff_preview || "";
+        const reason = String(lastAuth?.data?.reason || lastAuth?.body || "").trim();
         const agName = actorDisplayName(t.to_agent_id, agentMap, controllerMap);
         return `
           <div class="tr-action-card is-auth" data-action-task-id="${escapeHtml(t.id)}">
@@ -159,17 +150,8 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyDraf
               <strong>${escapeHtml(agName)}</strong>
               <span class="muted truncate">${escapeHtml(t.title || "")}</span>
             </div>
-            <div class="tr-action-body">
-              <div>${escapeHtml(reason)}</div>
-              ${actionSummary ? `<div class="tr-action-summary">${escapeHtml(actionSummary)}</div>` : ""}
-              ${cmdPreview ? `<pre class="code-box tr-action-pre">${escapeHtml(cmdPreview)}</pre>` : ""}
-              ${diffPreview ? `<pre class="code-box tr-action-pre">${escapeHtml(diffPreview)}</pre>` : ""}
-            </div>
-            <div class="tr-action-controls">
-              <input type="text" class="tr-action-note" data-decide-note="${escapeHtml(t.id)}" placeholder="审批备注（可选）" />
-              <button type="button" class="btn btn-primary btn-sm" data-decide-approve="${escapeHtml(t.id)}">批准继续</button>
-              <button type="button" class="btn btn-danger btn-sm" data-decide-deny="${escapeHtml(t.id)}">拒绝</button>
-            </div>
+            ${reason ? `<div class="tr-action-body">${escapeHtml(reason)}</div>` : ""}
+            ${renderTaskAuthControls(t, { compact: false, notePlaceholder: "审批备注（可选）..." })}
           </div>
         `;
       }
@@ -177,14 +159,8 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyDraf
       if (item.kind === "input") {
         const t = item.task;
         const lastQ = [...(t.messages || [])].reverse().find((m) => m.kind === "question");
-        const promptText = lastQ?.body || "需要你补充信息";
-        const actionSummary = lastQ?.data?.action_summary || "";
-        const diffPreview = lastQ?.data?.diff_preview || "";
-        const options = Array.isArray(lastQ?.data?.options) && lastQ.data.options.length
-          ? lastQ.data.options
-          : (Array.isArray(lastQ?.data?.choices) ? lastQ.data.choices.map((c) => ({ label: c, value: c })) : []);
+        const promptText = String(lastQ?.body || "需要你补充信息");
         const agName = actorDisplayName(t.to_agent_id, agentMap, controllerMap);
-        const draftVal = replyDrafts?.get?.(t.id) || "";
         return `
           <div class="tr-action-card is-input" data-action-task-id="${escapeHtml(t.id)}">
             <div class="tr-action-head">
@@ -192,34 +168,13 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyDraf
               <strong>${escapeHtml(agName)}</strong>
               <span class="muted truncate">${escapeHtml(t.title || "")}</span>
             </div>
-            <div class="tr-action-body">
-              <div class="md-content">${renderMarkdown(promptText)}</div>
-              ${actionSummary ? `<div class="tr-action-summary">${escapeHtml(actionSummary)}</div>` : ""}
-              ${diffPreview ? `<pre class="code-box tr-action-pre">${escapeHtml(diffPreview)}</pre>` : ""}
-              ${
-                options.length
-                  ? `<div class="tr-quick-choices">
-                      ${options
-                        .map(
-                          (opt) =>
-                            `<button type="button" class="btn btn-secondary btn-sm" data-quick-reply-task="${escapeHtml(t.id)}" data-quick-reply-value="${escapeHtml(opt.value || opt.label)}" title="${escapeHtml(opt.description || "")}">${escapeHtml(opt.label)}</button>`
-                        )
-                        .join("")}
-                    </div>`
-                  : ""
-              }
-            </div>
-            <form class="tr-reply-form" data-reply-form="${escapeHtml(t.id)}">
-              <textarea name="body" rows="2" placeholder="输入回复内容…">${escapeHtml(draftVal)}</textarea>
-              <div class="tr-reply-footer">
-                <label class="btn btn-ghost btn-sm tr-file-btn">
-                  📎 附带文件
-                  <input type="file" multiple data-reply-file-input="${escapeHtml(t.id)}" style="display:none" />
-                </label>
-                <span class="muted" data-reply-file-status="${escapeHtml(t.id)}" style="font-size:12px"></span>
-                <button type="submit" class="btn btn-primary btn-sm" style="margin-left:auto">发送回复</button>
-              </div>
-            </form>
+            <div class="tr-action-body md-content">${renderMarkdown(promptText)}</div>
+            ${renderTaskReplyForm(t, {
+              filesMap: replyFilesMap,
+              showCancel: false,
+              placeholder: "输入补充说明...",
+              submitHtml: "发送回复",
+            })}
           </div>
         `;
       }
@@ -237,29 +192,22 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyDraf
               <span class="muted">第 ${curIdx + 1}/${(run.steps || []).length} 步 · ${escapeHtml(curStep?.name || "")}</span>
             </div>
             ${curState?.summary ? `<div class="tr-action-body md-content">${renderMarkdown(String(curState.summary).slice(0, 1200))}</div>` : ""}
-            <div class="tr-action-controls">
-              <input type="text" class="tr-action-note" data-wf-confirm-note="${escapeHtml(run.id)}" placeholder="补充意见（可选）" />
-              <button type="button" class="btn btn-primary btn-sm" data-wf-confirm="${escapeHtml(run.id)}">确认进入下一步</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-wf-sendback="${escapeHtml(run.id)}">退回修改</button>
-            </div>
+            ${renderWorkflowActionControls(run, { prefix: "wf" })}
           </div>
         `;
       }
 
       if (item.kind === "workflow_error") {
         const run = item.run;
+        const curIdx = Number(run.current_step_index || 0);
+        const isGateBlocked = Boolean(run.step_states?.[curIdx]?.gate_blocked);
         return `
           <div class="tr-action-card is-error" data-action-run-id="${escapeHtml(run.id)}">
             <div class="tr-action-head">
-              <span class="pill pill-danger">流程受阻</span>
+              <span class="pill pill-danger">${isGateBlocked ? "检查关卡待放行" : "流程受阻"}</span>
               <strong>${escapeHtml(run.playbook_name || "协作流程")}</strong>
             </div>
-            <div class="tr-action-body">${escapeHtml(run.error_message || "当前步骤执行失败")}</div>
-            <div class="tr-action-controls">
-              <button type="button" class="btn btn-primary btn-sm" data-wf-retry="${escapeHtml(run.id)}">重试失败项</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-wf-skip="${escapeHtml(run.id)}">跳过继续</button>
-              <button type="button" class="btn btn-danger btn-sm" data-wf-cancel="${escapeHtml(run.id)}">终止流程</button>
-            </div>
+            ${renderWorkflowActionControls(run, { prefix: "wf" })}
           </div>
         `;
       }
@@ -371,6 +319,47 @@ function renderContinueForm(vm, { continueOpen = false, continueDraft = "" } = {
   `;
 }
 
+// 简洁内联接力面板：基于最新有效终态任务调用真实 api.relayTask，完整保留原任务附件与服务端交接打包
+function renderRelayInlineBox(vm, { relaySourceTaskId = "", agents = [], agentMap = null, controllerMap = null } = {}) {
+  if (!relaySourceTaskId) return "";
+  const sourceTask = (vm.rawTasks || []).find((t) => t.id === relaySourceTaskId) || null;
+  if (!sourceTask) return "";
+  const candidates = sortAgentsForDisplay((agents || []).filter((a) => a && a.enabled && a.kind !== "controller"));
+  const sourceAgentName = actorDisplayName(sourceTask.to_agent_id, agentMap, controllerMap);
+  return `
+    <section class="tr-section">
+      <form class="relay-inline-box stack-sm" data-thread-relay-form="${escapeHtml(relaySourceTaskId)}">
+        <div class="row-between">
+          <strong style="font-size:13px">接力给下一位成员</strong>
+          <span class="muted" style="font-size:12px">源任务：${escapeHtml(sourceAgentName)} · ${escapeHtml(sourceTask.title || sourceTask.id)}</span>
+        </div>
+        <div class="muted" style="font-size:11.5px">将由中台完整打包上一棒回执与附件，原样移交给所选成员（支持多选并行接力）。</div>
+        ${
+          candidates.length
+            ? `<div class="step-agent-pills">
+                ${candidates
+                  .map(
+                    (ag) => `
+                      <label class="step-agent-pill">
+                        <input type="checkbox" name="relay_to" value="${escapeHtml(ag.id)}" />
+                        <span>${escapeHtml(agentDisplayName(ag, ag.id))}</span>
+                      </label>
+                    `
+                  )
+                  .join("")}
+              </div>`
+            : `<div class="muted" style="font-size:12px">暂无可用成员</div>`
+        }
+        <textarea name="instruction" rows="2" placeholder="给下一位成员的补充要求（可选）…"></textarea>
+        <div class="row" style="justify-content:flex-end;gap:8px">
+          <button type="button" class="btn btn-ghost btn-sm" data-thread-relay-cancel>取消</button>
+          <button type="submit" class="btn btn-primary btn-sm" ${candidates.length ? "" : "disabled"}>确认接力</button>
+        </div>
+      </form>
+    </section>
+  `;
+}
+
 function renderResultSection(vm, { replyExpanded = false } = {}) {
   const res = vm.resultSection;
   if (!res) return "";
@@ -467,36 +456,59 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
 
 function renderTerminalT3Link(node, { pageHostname = "", localDeviceId = "", agentMap = null } = {}) {
   const t3 = node.t3Info;
-  if (!t3 || !t3.thread_id) return "";
-  const ag = agentMap?.get?.(node.agentId);
-  const rawUrl = String(t3.web_url || "").trim();
-  let safeHref = parseSafeHttpUrl(rawUrl);
-  // 遵循 T3 回环地址降级保护：远端访问时绝不暴露 127.0.0.1 / localhost 死链
-  if (safeHref) {
-    try {
-      const u = new URL(safeHref);
-      const isLoopback = u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1";
-      const pageIsLocal = !pageHostname || pageHostname === "127.0.0.1" || pageHostname === "localhost" || pageHostname === "::1";
-      const sameDevice = !localDeviceId || !ag?.device_id || ag.device_id === localDeviceId;
-      if (isLoopback && (!pageIsLocal || !sameDevice)) safeHref = "";
-    } catch {
-      safeHref = "";
+  if (!t3 || !t3.thread_link) return "";
+  const parsed = parseSafeHttpUrl(t3.thread_link);
+  if (!parsed) return "";
+  const ag = agentMap instanceof Map ? agentMap.get(node.agentId) : agentMap?.[node.agentId];
+  const execDeviceId = String(t3.source_device_id || ag?.device_id || "").trim();
+  // 复用完整回环安全校验：非本机访问或跨设备任务时绝不暴露回环死链
+  if (isLoopbackHostname(parsed.hostname)) {
+    if (!isLoopbackHostname(pageHostname)) return "";
+    if (ag?.is_local === false) return "";
+    if (ag?.is_local !== true) {
+      if (localDeviceId) {
+        if (!execDeviceId || execDeviceId !== localDeviceId) return "";
+      } else if (execDeviceId) {
+        return "";
+      }
     }
   }
-  if (!safeHref) return "";
-  return `<a class="tr-t3-link" href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer" data-stop-prop>打开 T3 线程 ↗</a>`;
+  return `<a class="tr-t3-link" href="${escapeHtml(parsed.href)}" target="_blank" rel="noopener noreferrer" data-stop-prop>打开 T3 线程 ↗</a>`;
 }
 
-// Depth 2：节点内联详情（剥离协议后的任务指令、该节点时间线、完整回执、业务附件，次级折叠运行信息与内部交接）
-function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderActivityItemFn = null } = {}) {
+function renderEngineeringChips(node) {
+  const modelChipHtml = node.runtimeInfo.model
+    ? `<span class="chip chip-model">${escapeHtml(node.runtimeInfo.model)}</span>`
+    : (node.actualModel ? `<span class="chip chip-model chip-model-auto" title="工具实际使用模型">${escapeHtml(node.actualModel)}</span>` : "");
+  const thinkingChipHtml = node.runtimeInfo.thinkingLevel
+    ? `<span class="chip chip-thinking" title="思考等级">${escapeHtml(node.runtimeInfo.thinkingLevel)}</span>`
+    : "";
+  const schemaChipHtml = node.schemaValidation?.status === "passed"
+    ? `<span class="chip chip-schema is-pass">✓ schema已校验</span>`
+    : (node.schemaValidation?.status === "failed"
+        ? `<span class="chip chip-schema is-fail" title="${escapeHtml((node.schemaValidation.errors || []).join("; "))}">✗ schema校验失败</span>`
+        : "");
+  const retryChipHtml = node.runtimeInfo.retryCount > 0
+    ? `<span class="chip chip-retry">重试×${node.runtimeInfo.retryCount}</span>`
+    : "";
+  return `${modelChipHtml}${thinkingChipHtml}${schemaChipHtml}${retryChipHtml}`;
+}
+
+// Depth 2：节点内联详情（剥离协议后的任务指令、该节点时间线、完整回执、业务附件，次级折叠运行信息、工程芯片与内部交接）
+function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderActivityItemFn = null, threadIsActive = false } = {}) {
   const runtimeParts = [
     node.runtimeInfo.model ? `模型：${node.runtimeInfo.model}` : "",
+    !node.runtimeInfo.model && node.actualModel ? `实际模型：${node.actualModel}` : "",
     node.runtimeInfo.thinkingLevel ? `思考档：${node.runtimeInfo.thinkingLevel}` : "",
     node.runtimeInfo.workspace ? `工作区：${node.runtimeInfo.workspace}` : "",
     node.runtimeInfo.retryCount > 0 ? `重试：${node.runtimeInfo.retryCount}/${node.runtimeInfo.maxRetries}` : "",
     node.runtimeInfo.createdAt ? `开始：${formatDateTime(node.runtimeInfo.createdAt)}` : "",
     node.runtimeInfo.completedAt ? `结束：${formatDateTime(node.runtimeInfo.completedAt)}` : "",
   ].filter(Boolean);
+  const engChipsHtml = renderEngineeringChips(node);
+  const deleteTaskBtnHtml = node.isTerminal && !threadIsActive
+    ? `<button type="button" class="btn btn-ghost btn-sm" data-delete-task="${escapeHtml(node.taskId)}" data-stop-prop title="删除此条任务记录">删除此任务</button>`
+    : "";
 
   const timelineHtml = node.timeline.length
     ? `<div class="tr-node-timeline">
@@ -548,10 +560,12 @@ function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderA
       ${node.businessAttachments.length ? `<div class="tr-detail-block"><div class="tr-detail-label">业务附件</div>${renderAttachmentsBar(node.businessAttachments)}</div>` : ""}
       <div class="tr-detail-subfolds">
         ${
-          runtimeParts.length
+          runtimeParts.length || engChipsHtml || deleteTaskBtnHtml
             ? `<details class="tr-subfold">
                 <summary>运行信息</summary>
-                <div class="tr-runtime-grid muted">${runtimeParts.map((p) => `<span>${escapeHtml(p)}</span>`).join("")}</div>
+                ${engChipsHtml ? `<div class="chip-row" style="margin-bottom:6px">${engChipsHtml}</div>` : ""}
+                ${runtimeParts.length ? `<div class="tr-runtime-grid muted">${runtimeParts.map((p) => `<span>${escapeHtml(p)}</span>`).join("")}</div>` : ""}
+                ${deleteTaskBtnHtml ? `<div class="row" style="justify-content:flex-end;margin-top:8px">${deleteTaskBtnHtml}</div>` : ""}
               </details>`
             : ""
         }
@@ -578,6 +592,7 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
     renderActivityItemFn = null,
     pageHostname = "",
     localDeviceId = "",
+    threadIsActive = false,
   } = ctx;
   const isExpanded = expandedNodeIds.has(node.taskId);
   const isSearchHit = highlightTaskId && highlightTaskId === node.taskId;
@@ -612,28 +627,15 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
       </div>`
     : "";
 
-  const modelChipHtml = node.runtimeInfo.model
-    ? `<span class="chip chip-model">${escapeHtml(node.runtimeInfo.model)}</span>`
-    : (node.actualModel ? `<span class="chip chip-model chip-model-auto" title="工具实际使用模型">${escapeHtml(node.actualModel)}</span>` : "");
-  const thinkingChipHtml = node.runtimeInfo.thinkingLevel
-    ? `<span class="chip chip-thinking" title="思考等级">${escapeHtml(node.runtimeInfo.thinkingLevel)}</span>`
-    : "";
-  const schemaChipHtml = node.schemaValidation?.status === "passed"
-    ? `<span class="chip chip-schema is-pass">✓ schema已校验</span>`
-    : (node.schemaValidation?.status === "failed"
-        ? `<span class="chip chip-schema is-fail" title="${escapeHtml((node.schemaValidation.errors || []).join("; "))}">✗ schema校验失败</span>`
-        : "");
-  const retryChipHtml = node.runtimeInfo.retryCount > 0
-    ? `<span class="chip chip-retry">重试×${node.runtimeInfo.retryCount}</span>`
+  // Depth 1 降噪：节点行仅保留异常警示（如 schema 校验失败），正常态工程芯片与删除按钮收纳在 Depth 2 / Depth 3
+  const schemaFailChipHtml = node.schemaValidation?.status === "failed"
+    ? `<span class="chip chip-schema is-fail" title="${escapeHtml((node.schemaValidation.errors || []).join("; "))}">✗ schema校验失败</span>`
     : "";
   const pillText = (node.state === "failed" || node.state === "rejected") && node.resolvedAt
     ? "失败 · 已处理"
     : stateLabel(node.state);
   const skipSubtaskBtnHtml = node.isActive && node.isCoordinatorSubtask
     ? `<button type="button" class="btn btn-ghost btn-sm" data-cancel-task="${escapeHtml(node.taskId)}" data-stop-prop>跳过此节点</button>`
-    : "";
-  const deleteTaskBtnHtml = node.isTerminal && !ctx.threadIsActive
-    ? `<button type="button" class="btn btn-ghost btn-sm" data-delete-task="${escapeHtml(node.taskId)}" data-stop-prop title="删除此条任务记录">删除</button>`
     : "";
 
   return `
@@ -647,17 +649,16 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
         <span class="tr-node-agent">${escapeHtml(node.agentName)}</span>
         ${node.roleLabel ? `<span class="tr-node-role">${escapeHtml(node.roleLabel)}</span>` : ""}
         <span class="pill ${stateTone(node.state)}">${escapeHtml(pillText)}</span>
-        ${modelChipHtml}${thinkingChipHtml}${schemaChipHtml}${retryChipHtml}
+        ${schemaFailChipHtml}
         ${node.title && node.title !== node.shortResult && node.title !== node.taskId ? `<span class="tr-node-title truncate">${escapeHtml(node.title)}</span>` : ""}
         <span class="tr-node-summary truncate">${escapeHtml(node.shortResult)}</span>
         ${terminalT3Html}
         ${skipSubtaskBtnHtml}
-        ${deleteTaskBtnHtml}
         ${node.durationMs !== null ? `<span class="tr-node-dur muted">${escapeHtml(formatDuration(node.durationMs))}</span>` : ""}
       </div>
       ${inlineActivitiesHtml}
       ${activeT3Html ? `<div class="tr-node-t3">${activeT3Html}</div>` : ""}
-      ${isExpanded ? renderNodeDetail(node, { agentMap, controllerMap, renderActivityItemFn }) : ""}
+      ${isExpanded ? renderNodeDetail(node, { agentMap, controllerMap, renderActivityItemFn, threadIsActive }) : ""}
       ${followUpsHtml}
     </div>
   `;
@@ -775,6 +776,20 @@ function renderRawExecutionLog(vm, ctx) {
               ? renderTaskT3PulseFn(t, agentMap, { pageHostname, localDeviceId })
               : "";
             const allAtts = [...(t.attachments || []), ...(t.receipt?.attachments || [])];
+            const actualModel = String(t.receipt?.meta?.actual_model || t.receipt?.data?.actual_model || "").trim();
+            const thinkingLevel = t.thinking_level || String(t.receipt?.data?.effective_thinking || "").trim();
+            const schemaVal = t.receipt_schema_validation || t.progress?.receipt_schema_validation || null;
+            const modelChip = t.model
+              ? `<span class="chip chip-model">${escapeHtml(t.model)}</span>`
+              : (actualModel ? `<span class="chip chip-model chip-model-auto">${escapeHtml(actualModel)}</span>` : "");
+            const thinkingChip = thinkingLevel ? `<span class="chip chip-thinking">${escapeHtml(thinkingLevel)}</span>` : "";
+            const schemaChip = schemaVal?.status === "passed"
+              ? `<span class="chip chip-schema is-pass">✓ schema已校验</span>`
+              : (schemaVal?.status === "failed" ? `<span class="chip chip-schema is-fail">✗ schema校验失败</span>` : "");
+            const isTerminal = ["completed", "failed", "canceled", "rejected"].includes(t.state);
+            const delBtn = isTerminal && !vm.header.isActive
+              ? `<button type="button" class="btn btn-ghost btn-sm" data-delete-task="${escapeHtml(t.id)}" title="删除此条任务记录">删除</button>`
+              : "";
             return `
               <article class="tr-raw-card${isSearchHit ? " is-search-hit" : ""}" data-task-id="${escapeHtml(t.id)}">
                 <div class="tr-raw-card-head">
@@ -782,8 +797,10 @@ function renderRawExecutionLog(vm, ctx) {
                   <strong>${escapeHtml(agName)}</strong>
                   <span class="pill ${stateTone(t.state)}">${escapeHtml(stateLabel(t.state))}</span>
                   <span class="tag-subtle">${escapeHtml(t.source || "direct")}</span>
-                  ${t.retry_count > 0 ? `<span class="tag-subtle">重试×${t.retry_count}</span>` : ""}
+                  ${modelChip}${thinkingChip}${schemaChip}
+                  ${t.retry_count > 0 ? `<span class="chip chip-retry">重试×${t.retry_count}</span>` : ""}
                   <span class="muted" style="margin-left:auto;font-size:11px">${escapeHtml(formatDateTime(t.created_at))}</span>
+                  ${delBtn}
                 </div>
                 ${
                   isActionPinned
@@ -837,7 +854,9 @@ export function renderThreadDetailView(vm, ctx = {}) {
     continueOpen = false,
     continueDraft = "",
     steerDraft = "",
-    replyDrafts = null,
+    replyFilesMap = null,
+    relaySourceTaskId = "",
+    agents = [],
     agentMap = null,
     controllerMap = null,
   } = ctx;
@@ -845,8 +864,9 @@ export function renderThreadDetailView(vm, ctx = {}) {
   return `
     <div class="tr-detail-shell" data-thread-detail="${escapeHtml(vm.header.contextId)}">
       ${renderHeader(vm, { rawLogMode, menuOpen })}
-      ${renderActionZone(vm, { agentMap, controllerMap, replyDrafts })}
+      ${renderActionZone(vm, { agentMap, controllerMap, replyFilesMap })}
       ${renderContinueForm(vm, { continueOpen, continueDraft })}
+      ${renderRelayInlineBox(vm, { relaySourceTaskId, agents, agentMap, controllerMap })}
       ${
         rawLogMode
           ? renderRawExecutionLog(vm, ctx)

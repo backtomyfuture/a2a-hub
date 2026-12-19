@@ -2362,8 +2362,12 @@ test("PR #112 优化回归 3 (P1-1/P2): 角色感知隔离、claim 去重、收�
       selectedThreadDetail: thLatest,
     });
     renderThreadsView(container, () => {});
-    assert.ok(container.innerHTML.includes("chip-thinking"), "过程树与任务卡应对 receipt.data.effective_thinking 展示思考等级芯片");
+    assert.ok(!container.innerHTML.includes("chip-thinking"), "Depth 1 节点行不应展示思考等级工程芯片");
+    setState({ threadExpandedNodes: { [ctxId]: [subB.id] } });
+    renderThreadsView(container, () => {});
+    assert.ok(container.innerHTML.includes("chip-thinking"), "Depth 2 展开节点后应对 receipt.data.effective_thinking 展示思考等级芯片");
     assert.ok(container.innerHTML.includes(">medium</span>"));
+    setState({ threadExpandedNodes: {} });
   } finally {
     await rt.stop();
   }

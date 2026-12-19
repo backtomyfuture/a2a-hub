@@ -3,6 +3,42 @@ import { escapeHtml, renderMarkdown } from "./markdown.js";
 
 export { escapeHtml };
 
+export function parseSafeHttpUrl(raw) {
+  const rawStr = String(raw || "");
+  if (/[\u0000-\u001f\u007f]/.test(rawStr)) return null;
+  const s = rawStr.trim();
+  if (!s || /[\s<>"'`]/.test(s)) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    if (u.username || u.password) return null;
+    return u;
+  } catch {
+    return null;
+  }
+}
+
+export function isLoopbackHostname(hostname) {
+  const h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!h) return false;
+  if (
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h === "0.0.0.0" ||
+    h === "::" ||
+    h === "0:0:0:0:0:0:0:0" ||
+    h === "::1" ||
+    h === "0:0:0:0:0:0:0:1"
+  ) {
+    return true;
+  }
+  if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(h)) return true;
+  if (/^::ffff:127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(h)) return true;
+  if (/^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(h)) return true;
+  if (h === "::ffff:0.0.0.0" || h === "::ffff:0:0") return true;
+  return false;
+}
+
 export function isScriptAgent(agent) {
   if (!agent || typeof agent !== "object") return false;
   const kind = String(agent.kind || "").trim().toLowerCase();

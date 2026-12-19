@@ -274,7 +274,18 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
             SELECT 1 FROM tasks t_a
             WHERE t_a.context_id = t.context_id
               AND (t_a.state IN ('submitted', 'working', 'input-required', 'auth-required')
-                OR (t_a.state IN ('failed', 'rejected') AND t_a.resolved_at IS NULL))
+                OR (t_a.state IN ('failed', 'rejected') AND t_a.resolved_at IS NULL
+                  AND NOT (
+                    t_a.source = 'coordinator_subtask'
+                    AND EXISTS (
+                      SELECT 1 FROM tasks t_ca
+                      WHERE t_ca.context_id = t_a.context_id
+                        AND t_ca.source = 'coordinator'
+                        AND json_extract(t_ca.params_json, '$.coordinator.enabled') = 1
+                        AND json_extract(t_ca.params_json, '$.coordinator.round') = 1
+                        AND json_extract(t_ca.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'completed')
+                    )
+                  )))
           )
           AND NOT EXISTS (
             SELECT 1 FROM workflow_runs wr

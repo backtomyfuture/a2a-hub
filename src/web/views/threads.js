@@ -2,8 +2,10 @@
 
 import { api } from "../api.js";
 import { resetScheduleModalState } from "../components/schedule-modal.js";
-import { renderThreadListSidebar } from "../components/thread-list.js";
+import { bindTaskActionEvents } from "../components/task-actions.js";
+import { renderThreadListBody, renderThreadListSidebar } from "../components/thread-list.js";
 import { renderThreadDetailView } from "../components/thread-process.js";
+import { bindWorkflowActionEvents } from "../components/workflow-actions.js";
 import { setState, store } from "../state.js";
 import {
   buildThreadListModel,
@@ -12,7 +14,6 @@ import {
   stripProtocolNoise,
 } from "../thread-view-model.js";
 import {
-  actorDisplayName,
   agentDisplayName,
   bindAttachmentPreview,
   bindMarkdownCopy,
@@ -21,6 +22,8 @@ import {
   escapeHtml,
   formatDateTime,
   formatRelativeTime,
+  isLoopbackHostname,
+  parseSafeHttpUrl,
   showToast,
 } from "../utils.js";
 
@@ -28,15 +31,20 @@ let loadingContextId = "";
 let loadingOlderContextId = "";
 let searchTimer = null;
 let searchReqSeq = 0;
+let isSearchComposing = false;
 let backendSearchState = { query: "", loading: false, error: "", results: null };
 let openMenuContextId = "";
-const replyPendingFiles = new Map(); // taskId -> uploaded file descriptors
-const replyDrafts = new Map(); // taskId -> textarea draft
+let openRelayContextId = "";
+let openRelayTaskId = "";
+const replyPendingFiles = new Map(); // taskId -> File[]（提交时统一上传）
+const replyDrafts = new Map(); // taskId -> reply input draft
 const steerDrafts = new Map(); // rootTaskId -> steer input draft
 const continueDrafts = new Map(); // rootTaskId -> continue textarea draft
 const openCoordContinueRoots = new Set();
 const threadActivitiesCache = new Map(); // rootTaskId -> { items, loading, loadedAt, error }
 const searchPageExhausted = new Set(); // `${contextId}:${taskId}`
+const searchPageAttempts = new Map(); // `${contextId}:${taskId}` -> number
+const MAX_SEARCH_AUTO_PAGES = 5;
 const THREAD_LIST_PAGE_SIZE = 30;
 
 function resolveAgentFromMap(agentMap, id) {
@@ -46,41 +54,7 @@ function resolveAgentFromMap(agentMap, id) {
   return null;
 }
 
-function parseSafeHttpUrl(raw) {
-  const rawStr = String(raw || "");
-  if (/[\u0000-\u001f\u007f]/.test(rawStr)) return null;
-  const s = rawStr.trim();
-  if (!s || /[\s<>"'`]/.test(s)) return null;
-  try {
-    const u = new URL(s);
-    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
-    if (u.username || u.password) return null;
-    return u;
-  } catch {
-    return null;
-  }
-}
 
-function isLoopbackHostname(hostname) {
-  const h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-  if (!h) return false;
-  if (
-    h === "localhost" ||
-    h.endsWith(".localhost") ||
-    h === "0.0.0.0" ||
-    h === "::" ||
-    h === "0:0:0:0:0:0:0:0" ||
-    h === "::1" ||
-    h === "0:0:0:0:0:0:0:1"
-  ) {
-    return true;
-  }
-  if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(h)) return true;
-  if (/^::ffff:127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(h)) return true;
-  if (/^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(h)) return true;
-  if (h === "::ffff:0.0.0.0" || h === "::ffff:0:0") return true;
-  return false;
-}
 
 function parseStrictNonNegativeInt(raw) {
   if (typeof raw === "number") {
@@ -520,8 +494,8 @@ function captureInteractionSnapshot(container) {
 
   container.querySelectorAll("[data-reply-form]").forEach((form) => {
     const tid = form.getAttribute("data-reply-form");
-    const ta = form.querySelector('textarea[name="body"]');
-    if (tid && ta) replyDrafts.set(tid, ta.value);
+    const field = form.querySelector('input[name="reply"], textarea[name="body"]');
+    if (tid && field) replyDrafts.set(tid, field.value);
   });
   container.querySelectorAll("[data-coord-steer-form]").forEach((form) => {
     const rootId = form.getAttribute("data-coord-root") || form.getAttribute("data-coord-steer-form");
@@ -543,7 +517,7 @@ function captureInteractionSnapshot(container) {
       focusSpec = { selector: "[data-thread-search]", selStart, selEnd };
     } else if (ae.closest?.("[data-reply-form]")) {
       const tid = ae.closest("[data-reply-form]").getAttribute("data-reply-form");
-      if (tid) focusSpec = { selector: `[data-reply-form="${CSS.escape(tid)}"] textarea[name="body"]`, selStart, selEnd };
+      if (tid) focusSpec = { selector: `[data-reply-form="${CSS.escape(tid)}"] input[name="reply"], [data-reply-form="${CSS.escape(tid)}"] textarea[name="body"]`, selStart, selEnd };
     } else if (ae.closest?.("[data-coord-steer-form]")) {
       const rootId = ae.closest("[data-coord-steer-form]").getAttribute("data-coord-steer-form");
       if (rootId) focusSpec = { selector: `[data-coord-steer-form="${CSS.escape(rootId)}"] input[name="note"]`, selStart, selEnd };
@@ -556,6 +530,13 @@ function captureInteractionSnapshot(container) {
 }
 
 function restoreInteractionSnapshot(container, snap) {
+  container.querySelectorAll("[data-reply-form]").forEach((form) => {
+    const tid = form.getAttribute("data-reply-form");
+    const field = form.querySelector('input[name="reply"], textarea[name="body"]');
+    if (tid && field && replyDrafts.has(tid) && !field.value) {
+      field.value = replyDrafts.get(tid);
+    }
+  });
   if (!snap) return;
   const sidebarEl = container.querySelector("[data-thread-list-scroll]");
   if (sidebarEl && snap.sidebarScroll !== null) sidebarEl.scrollTop = snap.sidebarScroll;
@@ -648,6 +629,9 @@ export function renderThreadsView(container, refreshFn) {
       continueDraft: latestCoordRootId ? (continueDrafts.get(latestCoordRootId) || "") : "",
       steerDraft: activeCoordRootId ? (steerDrafts.get(activeCoordRootId) || "") : "",
       replyDrafts,
+      replyFilesMap: replyPendingFiles,
+      relaySourceTaskId: openRelayContextId === activeContextId ? openRelayTaskId : "",
+      agents: s.agents || [],
       expandedNodeIds,
       expandedChainIds,
       highlightTaskId: store.pendingScrollTaskId || "",
@@ -702,12 +686,15 @@ function handlePendingSearchScroll(container, detail, vm) {
 
   if (!inLoaded) {
     const exhaustKey = `${cid}:${targetTid}`;
-    if (detail.pagination?.has_more && !searchPageExhausted.has(exhaustKey)) {
+    const attempts = searchPageAttempts.get(exhaustKey) || 0;
+    if (detail.pagination?.has_more && !searchPageExhausted.has(exhaustKey) && attempts < MAX_SEARCH_AUTO_PAGES) {
+      searchPageAttempts.set(exhaustKey, attempts + 1);
       void loadOlderTasks(cid).then((loadedMore) => {
         if (!loadedMore) searchPageExhausted.add(exhaustKey);
       });
       return;
     }
+    searchPageExhausted.add(exhaustKey);
     store.pendingScrollTaskId = "";
     return;
   }
@@ -741,10 +728,83 @@ function handlePendingSearchScroll(container, detail, vm) {
   }
 }
 
+function bindSidebarListBodyEvents(scopeEl) {
+  if (!scopeEl) return;
+  scopeEl.querySelectorAll("[data-select-thread]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const cid = el.getAttribute("data-select-thread");
+      if (!cid) return;
+      const matchedTaskId = el.getAttribute("data-select-task") || "";
+      openMenuContextId = "";
+      openRelayContextId = "";
+      openRelayTaskId = "";
+      store.pendingScrollTaskId = matchedTaskId;
+      if (store.selectedThreadId === cid && store.selectedThreadDetail?.context_id === cid) {
+        setState({});
+      } else {
+        setState({ selectedThreadId: cid, selectedThreadDetail: null });
+      }
+    });
+  });
+
+  scopeEl.querySelectorAll("[data-thread-page]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = Number(btn.getAttribute("data-thread-page") || 1);
+      if (Number.isFinite(p) && p >= 1) setState({ threadPage: p });
+    });
+  });
+
+  scopeEl.querySelector("[data-toggle-scheduled-fold]")?.addEventListener("click", () => {
+    setState({ threadScheduledExpanded: !store.threadScheduledExpanded });
+  });
+
+  scopeEl.querySelector("[data-jump-schedules]")?.addEventListener("click", () => {
+    setState({ activeTab: "schedules" });
+  });
+}
+
+// 局部刷新左侧列表区，绝不销毁重建 <input data-thread-search>，避免打断中文 IME 组字。
+function refreshSidebarBodyOnly(container) {
+  const scrollEl = container.querySelector("[data-thread-list-scroll]");
+  const s = store.state;
+  if (!scrollEl || !s) return;
+  const threads = Array.isArray(s.threads) ? s.threads : [];
+  const agentMap = new Map((s.agents || []).map((a) => [a.id, a]));
+  const controllerMap = buildControllerMap(s);
+  const normalizedFilter = store.threadFilter === "failed" ? "abnormal" : (store.threadFilter || "all");
+  const listModel = buildThreadListModel(threads, {
+    filter: normalizedFilter,
+    scheduledSummary: s.scheduled_summary || null,
+    agentMap,
+    controllerMap,
+  });
+  const fallbackFirst =
+    listModel.visibleItems[0]?.context_id ||
+    listModel.routineScheduled[0]?.context_id ||
+    threads[0]?.context_id ||
+    "";
+  const activeContextId = store.selectedThreadId || fallbackFirst;
+  const searchQuery = String(store.threadSearch || "");
+  scrollEl.innerHTML = renderThreadListBody({
+    listModel,
+    selectedThreadId: activeContextId,
+    searchQuery,
+    searchState: backendSearchState,
+    scheduledExpanded: Boolean(store.threadScheduledExpanded),
+    page: store.threadPage || 1,
+    pageSize: THREAD_LIST_PAGE_SIZE,
+    agentMap,
+    controllerMap,
+  });
+  const clearBtn = container.querySelector("[data-clear-thread-search]");
+  clearBtn?.classList?.toggle("hidden", !searchQuery.trim());
+  bindSidebarListBodyEvents(scrollEl);
+}
+
 function bindSidebarEvents(container) {
   const searchInput = container.querySelector("[data-thread-search]");
-  searchInput?.addEventListener("input", (e) => {
-    const val = String(e.target.value || "");
+  const applySearchValue = (rawVal) => {
+    const val = String(rawVal || "");
     store.threadSearch = val;
     store.threadPage = 1;
     const trimmed = val.trim();
@@ -755,11 +815,11 @@ function bindSidebarEvents(container) {
     if (!trimmed) {
       searchReqSeq += 1;
       backendSearchState = { query: "", loading: false, error: "", results: null };
-      setState({});
+      refreshSidebarBodyOnly(container);
       return;
     }
     backendSearchState = { query: trimmed, loading: true, error: "", results: null };
-    setState({});
+    refreshSidebarBodyOnly(container);
     const seq = ++searchReqSeq;
     searchTimer = setTimeout(() => {
       searchTimer = null;
@@ -774,7 +834,7 @@ function bindSidebarEvents(container) {
             error: "",
             results: Array.isArray(res?.results) ? res.results : [],
           };
-          setState({});
+          refreshSidebarBodyOnly(container);
         })
         .catch((err) => {
           if (seq !== searchReqSeq) return;
@@ -784,9 +844,21 @@ function bindSidebarEvents(container) {
             error: err?.message || "请求失败",
             results: [],
           };
-          setState({});
+          refreshSidebarBodyOnly(container);
         });
     }, 250);
+  };
+
+  searchInput?.addEventListener("compositionstart", () => {
+    isSearchComposing = true;
+  });
+  searchInput?.addEventListener("compositionend", (e) => {
+    isSearchComposing = false;
+    applySearchValue(e.target?.value ?? searchInput.value);
+  });
+  searchInput?.addEventListener("input", (e) => {
+    if (isSearchComposing || e.isComposing) return;
+    applySearchValue(e.target?.value ?? searchInput.value);
   });
 
   container.querySelector("[data-clear-thread-search]")?.addEventListener("click", () => {
@@ -795,8 +867,15 @@ function bindSidebarEvents(container) {
       searchTimer = null;
     }
     searchReqSeq += 1;
+    isSearchComposing = false;
     backendSearchState = { query: "", loading: false, error: "", results: null };
-    setState({ threadSearch: "", threadPage: 1 });
+    store.threadSearch = "";
+    store.threadPage = 1;
+    if (searchInput) {
+      searchInput.value = "";
+      searchInput.focus?.();
+    }
+    refreshSidebarBodyOnly(container);
   });
 
   container.querySelectorAll("[data-thread-filter]").forEach((btn) => {
@@ -805,35 +884,7 @@ function bindSidebarEvents(container) {
     });
   });
 
-  container.querySelectorAll("[data-select-thread]").forEach((el) => {
-    el.addEventListener("click", () => {
-      const cid = el.getAttribute("data-select-thread");
-      if (!cid) return;
-      const matchedTaskId = el.getAttribute("data-select-task") || "";
-      openMenuContextId = "";
-      store.pendingScrollTaskId = matchedTaskId;
-      if (store.selectedThreadId === cid && store.selectedThreadDetail?.context_id === cid) {
-        setState({});
-      } else {
-        setState({ selectedThreadId: cid, selectedThreadDetail: null });
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-thread-page]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const p = Number(btn.getAttribute("data-thread-page") || 1);
-      if (Number.isFinite(p) && p >= 1) setState({ threadPage: p });
-    });
-  });
-
-  container.querySelector("[data-toggle-scheduled-fold]")?.addEventListener("click", () => {
-    setState({ threadScheduledExpanded: !store.threadScheduledExpanded });
-  });
-
-  container.querySelector("[data-jump-schedules]")?.addEventListener("click", () => {
-    setState({ activeTab: "schedules" });
-  });
+  bindSidebarListBodyEvents(container.querySelector("[data-thread-list-scroll]") || container);
 }
 
 function bindDetailEvents(container, detail, vm, refreshFn) {
@@ -842,9 +893,20 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
     try {
       const r = await api.getThread(cid);
       if (store.selectedThreadId === cid) {
+        // 清理已离开 input-required 状态的回复草稿
+        const inputTaskIds = new Set(
+          (r.thread?.tasks || []).filter((t) => t.state === "input-required").map((t) => t.id)
+        );
+        for (const k of [...replyDrafts.keys()]) {
+          if (!inputTaskIds.has(k)) replyDrafts.delete(k);
+        }
         setState({ selectedThreadDetail: r.thread });
       }
-    } catch {}
+    } catch (err) {
+      if (err?.status === 404 || /404|not\s*found|不存在/i.test(String(err?.message || ""))) {
+        setState({ selectedThreadId: null, selectedThreadDetail: null });
+      }
+    }
     await refreshFn?.();
   };
 
@@ -876,21 +938,48 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
     });
   });
 
+  // 接力给下一位：基于最新有效终态任务打开内联接力选择，提交时调用真实 api.relayTask
   container.querySelector("[data-thread-relay-latest]")?.addEventListener("click", () => {
     openMenuContextId = "";
-    const latestDone = [...(detail.tasks || [])]
-      .reverse()
-      .find((t) => t.state === "completed" && String(t.receipt?.text || t.receipt?.summary || "").trim());
-    const prefill = latestDone
-      ? `请基于上一棒结果继续推进：\n\n${String(latestDone.receipt?.text || latestDone.receipt?.summary || "").trim().slice(0, 3000)}`
-      : "";
-    setState({
-      showDispatchModal: true,
-      dispatchMode: "quick",
-      dispatchContextId: cid,
-      dispatchPreselect: Array.isArray(detail.agents) ? [...detail.agents] : [],
-      ...(prefill ? { dispatchGoalPrefill: prefill } : {}),
-    });
+    const tasks = Array.isArray(detail.tasks) ? detail.tasks : [];
+    const latestTerminal =
+      [...tasks].reverse().find((t) => t.state === "completed") ||
+      [...tasks].reverse().find((t) => t.state === "failed" || t.state === "canceled" || t.state === "rejected");
+    if (!latestTerminal) {
+      showToast("当前记录暂无可接力的终态任务", true);
+      return;
+    }
+    openRelayContextId = cid;
+    openRelayTaskId = latestTerminal.id;
+    setState({});
+  });
+
+  container.querySelector("[data-thread-relay-cancel]")?.addEventListener("click", () => {
+    openRelayContextId = "";
+    openRelayTaskId = "";
+    setState({});
+  });
+
+  container.querySelector("[data-thread-relay-form]")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const sourceTaskId = form.getAttribute("data-thread-relay-form") || "";
+    const to = Array.from(form.querySelectorAll('input[name="relay_to"]:checked')).map((el) => el.value).filter(Boolean);
+    const instruction = String(form.querySelector('textarea[name="instruction"]')?.value || "").trim();
+    if (!sourceTaskId) return;
+    if (!to.length) {
+      showToast("请至少选择一位接力成员", true);
+      return;
+    }
+    try {
+      await api.relayTask(sourceTaskId, { to, instruction });
+      openRelayContextId = "";
+      openRelayTaskId = "";
+      showToast("已接力给下一位成员");
+      await reloadThreadAndState();
+    } catch (err) {
+      showToast(err?.message || "接力失败", true);
+    }
   });
 
   container.querySelector("[data-thread-make-schedule]")?.addEventListener("click", () => {
@@ -952,195 +1041,21 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
     });
   });
 
-  // 顶部「待你处理」：审批批准 / 拒绝
-  container.querySelectorAll("[data-decide-approve]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const tid = btn.getAttribute("data-decide-approve");
-      const note = container.querySelector(`[data-decide-note="${CSS.escape(tid)}"]`)?.value?.trim() || "";
-      try {
-        await api.decideApproval(tid, "approve", note);
-        showToast("已批准继续执行");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err?.message || "审批失败", true);
-      }
+  // 顶部「待你处理」复用共享交互组件（审批/追问/快捷选项/附件队列/重试消红 + 工作流确认/退回/跳过/终止）
+  const actionZoneEl = container.querySelector("[data-action-zone]");
+  if (actionZoneEl) {
+    bindTaskActionEvents(actionZoneEl, {
+      reloadFn: reloadThreadAndState,
+      filesMap: replyPendingFiles,
+      cancelMessage: "在任务记录页取消任务",
+      denyDefaultNote: "拒绝",
     });
-  });
-
-  container.querySelectorAll("[data-decide-deny]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const tid = btn.getAttribute("data-decide-deny");
-      const note = container.querySelector(`[data-decide-note="${CSS.escape(tid)}"]`)?.value?.trim() || "拒绝";
-      try {
-        await api.decideApproval(tid, "deny", note);
-        showToast("已拒绝该请求");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err?.message || "操作失败", true);
-      }
-    });
-  });
-
-  // 顶部「待你处理」：快捷回复选项
-  container.querySelectorAll("[data-quick-reply-task]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const tid = btn.getAttribute("data-quick-reply-task");
-      const val = btn.getAttribute("data-quick-reply-value") || "";
-      if (!tid || !val) return;
-      try {
-        await api.replyTask(tid, val);
-        replyDrafts.delete(tid);
-        showToast("已发送回复");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err?.message || "发送回复失败", true);
-      }
-    });
-  });
-
-  // 顶部「待你处理」：回复附件上传与表单提交
-  container.querySelectorAll("[data-reply-file-input]").forEach((inp) => {
-    inp.addEventListener("change", async () => {
-      const tid = inp.getAttribute("data-reply-file-input");
-      const files = Array.from(inp.files || []);
-      if (!tid || !files.length) return;
-      const statusEl = container.querySelector(`[data-reply-file-status="${CSS.escape(tid)}"]`);
-      if (statusEl) statusEl.textContent = `正在上传 ${files.length} 个文件…`;
-      const existing = replyPendingFiles.get(tid) || [];
-      try {
-        for (const f of files) {
-          const uploaded = await api.uploadFile(f, { taskId: tid });
-          if (uploaded?.file) existing.push(uploaded.file);
-        }
-        replyPendingFiles.set(tid, existing);
-        if (statusEl) statusEl.textContent = `已附带 ${existing.length} 个文件`;
-      } catch (err) {
-        showToast(err?.message || "文件上传失败", true);
-        if (statusEl) statusEl.textContent = existing.length ? `已附带 ${existing.length} 个文件` : "";
-      } finally {
-        inp.value = "";
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-reply-form]").forEach((form) => {
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const tid = form.getAttribute("data-reply-form");
-      const ta = form.querySelector('textarea[name="body"]');
-      const body = String(ta?.value || "").trim();
-      const atts = replyPendingFiles.get(tid) || [];
-      if (!body && !atts.length) {
-        showToast("请输入回复内容或附带文件", true);
-        return;
-      }
-      try {
-        await api.replyTask(tid, body || "（见附件）", atts);
-        replyDrafts.delete(tid);
-        replyPendingFiles.delete(tid);
-        showToast("已发送回复");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err?.message || "回复失败", true);
-      }
-    });
-  });
-
-  // Workflow 控制按钮
-  container.querySelectorAll("[data-wf-confirm]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const runId = btn.getAttribute("data-wf-confirm");
-      const note = container.querySelector(`[data-wf-confirm-note="${CSS.escape(runId)}"]`)?.value?.trim() || "";
-      try {
-        await api.confirmWorkflow(runId, note);
-        showToast("已确认进入下一步");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err?.message || "确认失败", true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-wf-sendback]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const runId = btn.getAttribute("data-wf-sendback");
-      const note = container.querySelector(`[data-wf-confirm-note="${CSS.escape(runId)}"]`)?.value?.trim() || "";
-      try {
-        await api.sendBackWorkflow(runId, { note });
-        showToast("已退回修改");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err?.message || "退回失败", true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-wf-retry]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const runId = btn.getAttribute("data-wf-retry");
-      try {
-        await api.retryWorkflow(runId);
-        showToast("已重试失败步骤");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err?.message || "重试失败", true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-wf-skip]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const runId = btn.getAttribute("data-wf-skip");
-      if (!confirm("确认跳过当前受阻步骤并继续流程吗？")) return;
-      try {
-        await api.skipWorkflow(runId, { note: "在任务记录页跳过受阻步骤" });
-        showToast("已跳过当前步骤");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err?.message || "跳过失败", true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-wf-cancel]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const runId = btn.getAttribute("data-wf-cancel");
-      if (!confirm("确认终止当前协作流程吗？")) return;
-      try {
-        await api.cancelWorkflow(runId, "在任务记录页终止流程");
-        showToast("已终止协作流程");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err?.message || "终止失败", true);
-      }
-    });
-  });
-
-  // 失败任务重试 / 标为已处理
-  container.querySelectorAll("[data-retry-task]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const tid = btn.getAttribute("data-retry-task");
-      try {
-        await api.retryTask(tid);
-        showToast("已发起重试");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err?.message || "重试失败", true);
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-resolve-task]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const tid = btn.getAttribute("data-resolve-task");
-      try {
-        await api.resolveTask(tid);
-        showToast("已标为已处理");
-        await reloadThreadAndState();
-      } catch (err) {
-        showToast(err?.message || "标记失败", true);
-      }
-    });
+  }
+  const detailShellEl = container.querySelector("[data-thread-detail]") || container;
+  bindWorkflowActionEvents(detailShellEl, {
+    prefix: "wf",
+    reloadFn: reloadThreadAndState,
+    cancelSource: "任务记录页",
   });
 
   // Coordinator 停止 / 补充要求 / 继续推进
@@ -1179,11 +1094,14 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
     });
   });
 
+  // 过程节点行中的「跳过此节点」（排除已在 actionZoneEl 绑定的按钮，并增加二次确认防误触）
   container.querySelectorAll("[data-cancel-task]").forEach((btn) => {
+    if (actionZoneEl && actionZoneEl.contains(btn)) return;
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
       const tid = btn.getAttribute("data-cancel-task");
       if (!tid) return;
+      if (!confirm("确认跳过此节点吗？将取消该成员当前执行中的任务。")) return;
       try {
         await api.cancelTask(tid, "在任务记录页跳过该节点");
         showToast("已跳过此节点");
@@ -1200,9 +1118,15 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
       const tid = btn.getAttribute("data-delete-task");
       if (!tid) return;
       if (!confirm("确认删除这条任务记录吗？")) return;
+      const isLastTask = (detail.tasks || []).length <= 1 && !detail.pagination?.has_more;
       try {
         await api.deleteTask(tid);
         showToast("任务记录已删除");
+        if (isLastTask) {
+          setState({ selectedThreadId: null, selectedThreadDetail: null });
+          await refreshFn?.();
+          return;
+        }
         await reloadThreadAndState();
       } catch (err) {
         showToast(err?.message || "删除任务失败", true);
@@ -1309,7 +1233,7 @@ function parseActivityTimeMs(raw) {
   return Date.parse(s);
 }
 
-function renderActivityEvidence(evidence) {
+export function renderActivityEvidence(evidence) {
   if (!Array.isArray(evidence) || evidence.length === 0) return "";
   const chips = evidence
     .map((ev) => {
@@ -1335,7 +1259,7 @@ function renderActivityEvidence(evidence) {
   return `<div class="activity-evidence-row">${chips.join("")}</div>`;
 }
 
-function renderActivityItem(item, agentMap, taskTitleMap = null) {
+export function renderActivityItem(item, agentMap, taskTitleMap = null) {
   const kind = String(item?.kind || "progress");
   const isFinding = kind === "finding";
   const isSystem = kind === "system" || item?.source_type === "system";

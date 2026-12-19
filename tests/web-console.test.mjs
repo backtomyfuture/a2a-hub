@@ -895,7 +895,11 @@ test("Web Console 失败闭环 UI: 已消红失败退出红标，未处理失败
   assert.ok(!sidebarHtml.includes("ctx_done"), "已消红线程不得出现在「有失败」筛选下");
   assert.ok(threadsEl.innerHTML.includes("失败 · 已处理"));
   assert.ok(threadsEl.innerHTML.includes('data-delete-thread="ctx_done"'));
-  assert.ok(threadsEl.innerHTML.includes('data-delete-task="tsk_fail_done"'));
+  assert.ok(!threadsEl.innerHTML.includes('data-delete-task="tsk_fail_done"'), "Depth 1 节点行不应展示终态单任务删除按钮");
+  setState({ threadExpandedNodes: { ctx_done: ["tsk_fail_done"] } });
+  renderThreadsView(threadsEl, async () => {});
+  assert.ok(threadsEl.innerHTML.includes('data-delete-task="tsk_fail_done"'), "Depth 2 展开节点后应展示终态单任务删除按钮");
+  setState({ threadExpandedNodes: {} });
 
   // 3) 定时页：failing 显示「忽略异常」、missed 显示「忽略并顺延」、正常条目不显示
   const schEl = makeMockContainer();
@@ -4168,7 +4172,11 @@ test("Coordinator Web UX 回归: 协议噪音默认折叠、过程树跳过与�
   assert.ok(threadsContainer.innerHTML.includes("data-toggle-raw-log"), "应提供原始执行日志切换入口");
   assert.equal(threadsContainer.innerHTML.includes("仅供内部协议"), false, "默认视图应折叠协议指引噪音");
   assert.ok(threadsContainer.innerHTML.includes("跳过此节点"), "过程树运行中协作子任务按钮文案应为「跳过此节点」");
-  assert.ok(threadsContainer.innerHTML.includes("chip-retry") && threadsContainer.innerHTML.includes("重试×2"), "过程树应展示重试次数芯片");
+  assert.ok(!threadsContainer.innerHTML.includes("chip-retry"), "Depth 1 节点行不应展示重试次数工程芯片");
+  setState({ threadExpandedNodes: { ctx_ux_1: ["tsk_sub_1"] } });
+  renderThreadsView(threadsContainer, () => {});
+  assert.ok(threadsContainer.innerHTML.includes("chip-retry") && threadsContainer.innerHTML.includes("重试×2"), "Depth 2 展开节点后应展示重试次数芯片");
+  setState({ threadExpandedNodes: {} });
   assert.ok(threadsContainer.innerHTML.includes('data-coord-steer-form="ctx_ux_1"'), "活跃链应渲染给总管捎句话输入条");
   assert.equal(threadsContainer.innerHTML.includes("<img src=x"), false, "待下轮生效的补充指示必须转义防 XSS");
   assert.ok(threadsContainer.innerHTML.includes("&lt;img src=x onerror=alert(1)&gt;优先安全"));

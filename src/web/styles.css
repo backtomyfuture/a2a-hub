@@ -2980,6 +2980,7 @@ a.activity-evidence-chip:hover {
 .tr-status-badge.is-blue { background: var(--primary-soft); color: var(--primary); }
 .tr-status-badge.is-amber { background: var(--warning-soft); color: var(--warning); }
 .tr-status-badge.is-red { background: var(--danger-soft); color: var(--danger); }
+.tr-status-badge.is-teal { background: light-dark(rgba(13, 148, 136, 0.12), rgba(45, 212, 191, 0.14)); color: light-dark(#0f766e, #2dd4bf); }
 .tr-header-meta {
   margin-top: 5px;
   font-size: 12px;

@@ -776,6 +776,14 @@ test("Phase 3 Web: threads 视图徽章与 styles.css 样式", () => {
     querySelector: (sel) => (sel === "#thread-list" || sel === "#thread-pager" ? mockContainer() : null),
     querySelectorAll: () => [],
   };
+  // P1-1: Depth 1 折叠态应保持降噪（不暴露正常态工程模型/思考芯片）
+  setState({ threadExpandedNodes: {} });
+  renderThreadsView(thEl, async () => {});
+  assert.equal(thEl.innerHTML.includes("chip-model-auto"), false);
+  assert.equal(thEl.innerHTML.includes("chip-thinking"), false);
+
+  // 展开节点至 Depth 2 后，工程芯片完整展示在「运行信息」内
+  setState({ threadExpandedNodes: { ctx_m: ["t_auto", "t_explicit"] } });
   renderThreadsView(thEl, async () => {});
   assert.ok(thEl.innerHTML.includes('<span class="chip chip-model chip-model-auto" title="工具实际使用模型">claude-sonnet-4-6</span>'));
   assert.ok(thEl.innerHTML.includes('<span class="chip chip-thinking" title="思考等级">high</span>'));

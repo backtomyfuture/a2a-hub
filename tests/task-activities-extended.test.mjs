@@ -901,25 +901,10 @@ test("M1x ah report: 出现在 --help --all 命令清单中", async () => {
 
 // ───────────────────────── 8. Web Console 契约（真实浏览器已另行验证 XSS 不执行） ─────────────────────────
 
-const THREADS_JS_PATH = path.resolve("src/web/views/threads.js");
-
-function sliceFn(src, startMarker, endMarker) {
-  const a = src.indexOf(startMarker);
-  const b = src.indexOf(endMarker, a);
-  assert.ok(a >= 0 && b > a, `threads.js 中找不到 ${startMarker}`);
-  return src.slice(a, b);
-}
-
-// 直接取出控制台渲染函数，用真实 API 输出渲染，避免只测“理想数据”。
+// 直接导入控制台渲染函数，用真实 API 输出渲染，避免源码字符串切片耦合。
 async function loadRenderers() {
-  const { escapeHtml } = await import("../src/web/markdown.js");
-  const { formatRelativeTime, formatDateTime, agentDisplayName } = await import("../src/web/utils.js");
-  const src = fs.readFileSync(THREADS_JS_PATH, "utf8");
-  const fnSrc = sliceFn(src, "function isSafeHttpUrl", "function renderActivitiesSection");
-  return new Function(
-    "escapeHtml", "formatRelativeTime", "formatDateTime", "agentDisplayName",
-    `${fnSrc}\nreturn { renderActivityEvidence, renderActivityItem };`,
-  )(escapeHtml, formatRelativeTime, formatDateTime, agentDisplayName);
+  const { renderActivityEvidence, renderActivityItem } = await import("../src/web/views/threads.js");
+  return { renderActivityEvidence, renderActivityItem };
 }
 
 async function realActivity() {

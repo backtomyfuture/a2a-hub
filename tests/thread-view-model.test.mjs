@@ -678,3 +678,442 @@ test("回归校验: paused_error/waiting_confirm 诚实状态、stripProtocolNoi
   assert.equal(vmFanoutPartial.resultSection.canSummarize, true);
   assert.equal(vmFanoutPartial.resultSection.opinions.length, 3);
 });
+
+test("PR #200 回归: 终态 T3 链接读取真实字段与非本机回环安全降级", () => {
+  const HTTP = "http:" + "//";
+  const HTTPS = "https:" + "//";
+  const agentMap = new Map([["w-1", { id: "w-1", name: "代码手", role: "worker", online: true }]]);
+
+  const loopbackUrls = [
+    `${HTTP}127.0.0.2:3773/t3_1`,
+    `${HTTP}0.0.0.0:3773/t3_2`,
+    `${HTTP}[::ffff:127.0.0.1]:3773/t3_3`,
+    `${HTTP}localhost.:3773/t3_4`,
+    `${HTTP}user:pass@127.0.0.1:3773/t3_5`,
+  ];
+  const remoteUrl = `${HTTPS}t3.example.invalid/sessions/s_remote`;
+
+  const detail = {
+    context_id: "ctx_t3_links",
+    title: "T3 终态链接测试",
+    tasks: [
+      ...loopbackUrls.map((url, idx) => ({
+        id: `t_lb_${idx}`,
+        to_agent_id: "w-1",
+        state: "completed",
+        created_at: 1000 + idx * 100,
+        completed_at: 1050 + idx * 100,
+        progress: { t3_pulse: { thread_id: `t3_${idx + 1}`, thread_link: url } },
+        receipt: { summary: `完成 ${idx}` },
+      })),
+      {
+        id: "t_remote",
+        to_agent_id: "w-1",
+        state: "completed",
+        created_at: 3000,
+        completed_at: 3500,
+        receipt: { summary: "远程完成", meta: { thread_link: remoteUrl, session_id: "s_remote" } },
+      },
+    ],
+  };
+
+  const vm = buildThreadViewModel(detail, { agentMap });
+  const nodes = vm.processModel.chains[0].stages[0].workerNodes;
+  assert.equal(nodes[0].t3Info?.thread_link, loopbackUrls[0]);
+  assert.equal(nodes[0].t3Info?.thread_id, "t3_1");
+  const remoteNode = nodes.find((n) => n.taskId === "t_remote");
+  assert.equal(remoteNode?.t3Info?.thread_link, remoteUrl);
+  assert.equal(remoteNode?.t3Info?.thread_id, "s_remote");
+
+  const agentMapLocal = new Map([["w-1", { id: "w-1", name: "代码手", role: "worker", online: true, is_local: true }]]);
+  // 远端浏览器访问时：所有回环地址均安全降级隐藏，仅非回环远程地址保留 <a>
+  const htmlRemote = renderThreadDetailView(vm, {
+    agentMap: agentMapLocal,
+    pageHostname: "hub.example.invalid",
+    expandedNodeIds: new Set(),
+    expandedChainIds: new Set(),
+  });
+  for (const lbUrl of loopbackUrls) {
+    assert.ok(!htmlRemote.includes(`href="${lbUrl}"`), `远端访问不应渲染回环链接: ${lbUrl}`);
+  }
+  assert.ok(htmlRemote.includes(`href="${remoteUrl}"`), "非回环远程 T3 链接应保留可点击跳转");
+
+  // 本机浏览器访问时：标准回环地址可正常点击，但含 userinfo 的 URL 仍被 parseSafeHttpUrl 拦截
+  const htmlLocal = renderThreadDetailView(vm, {
+    agentMap: agentMapLocal,
+    pageHostname: "localhost",
+    expandedNodeIds: new Set(),
+    expandedChainIds: new Set(),
+  });
+  assert.ok(htmlLocal.includes(`href="${loopbackUrls[0]}"`), "本机访问应保留回环 T3 直达链接");
+  assert.ok(!htmlLocal.includes("user:pass@"), "含 userinfo 的回环 URL 即使本机访问也必须拦截");
+});
+
+test("PR #200 回归: M2 proactive 追派（含 triggered_by_activity_id）、failed 崩溃与发过 instruction 均不被误隐藏", () => {
+  const agentMap = new Map([
+    ["leader-1", { id: "leader-1", name: "总管", role: "leader", online: true }],
+    ["w-1", { id: "w-1", name: "代码手", role: "worker", online: true }],
+    ["w-2", { id: "w-2", name: "审查手", role: "worker", online: true }],
+  ]);
+
+  const detail = {
+    context_id: "ctx_m2_proactive",
+    title: "M2 中途研判回归",
+    coordinator: {
+      root_task_id: "t_r1",
+      agent_id: "leader-1",
+      status: "completed",
+      current_round: 6,
+      business_round: 2,
+      max_rounds: 6,
+      final_task_id: "t_r6",
+      rounds: [
+        { round: 1, task_id: "t_r1", subtask_ids: ["t_s1"] },
+        { round: 2, task_id: "t_r2_dispatch", subtask_ids: ["t_s_nested"] },
+        { round: 3, task_id: "t_r3_failed", subtask_ids: [] },
+        { round: 4, task_id: "t_r4_instruct", subtask_ids: [] },
+        { round: 5, task_id: "t_r5_true_noop", subtask_ids: [] },
+        { round: 6, task_id: "t_r6", subtask_ids: [] },
+      ],
+    },
+    tasks: [
+      {
+        id: "t_r1",
+        to_agent_id: "leader-1",
+        state: "completed",
+        source: "coordinator",
+        created_at: 1000,
+        completed_at: 1500,
+        params: { coordinator: { enabled: true, _origin: "hub:coordinator:v1", root_task_id: "t_r1", round: 1 } },
+        receipt: { summary: "派发初始任务" },
+      },
+      {
+        id: "t_s1",
+        parent_task_id: "t_r1",
+        to_agent_id: "w-1",
+        state: "completed",
+        source: "coordinator_subtask",
+        created_at: 1600,
+        completed_at: 9000,
+        params: { _coord_subtask: { _origin: "hub:coordinator:v1", root_task_id: "t_r1", round: 1 } },
+        messages: [
+          {
+            kind: "instruction",
+            from_node: "leader-1",
+            body: "请补充边界测试",
+            created_at: 5200,
+          },
+        ],
+        receipt: { summary: "主任务完成" },
+      },
+      {
+        id: "t_r2_dispatch",
+        to_agent_id: "leader-1",
+        state: "completed",
+        source: "coordinator_wakeup",
+        created_at: 2000,
+        completed_at: 2500,
+        params: {
+          coordinator: {
+            enabled: true,
+            _origin: "hub:coordinator:v1",
+            root_task_id: "t_r1",
+            round: 2,
+            wake_reason: "proactive",
+          },
+        },
+        receipt: { summary: "根据发现追派复核子任务" },
+      },
+      {
+        id: "t_s_nested",
+        parent_task_id: "t_r2_dispatch",
+        to_agent_id: "w-2",
+        state: "completed",
+        source: "coordinator_subtask",
+        created_at: 2600,
+        completed_at: 3000,
+        params: {
+          _coord_subtask: { _origin: "hub:coordinator:v1", root_task_id: "t_r1", round: 2 },
+          triggered_by_activity_id: 501,
+        },
+        receipt: { summary: "复核完成" },
+      },
+      {
+        id: "t_r3_failed",
+        to_agent_id: "leader-1",
+        state: "failed",
+        error_message: "LLM 超时",
+        source: "coordinator_wakeup",
+        created_at: 3500,
+        completed_at: 3900,
+        params: {
+          coordinator: {
+            enabled: true,
+            _origin: "hub:coordinator:v1",
+            root_task_id: "t_r1",
+            round: 3,
+            wake_reason: "proactive",
+          },
+        },
+      },
+      {
+        id: "t_r4_instruct",
+        to_agent_id: "leader-1",
+        state: "completed",
+        source: "coordinator_wakeup",
+        created_at: 5000,
+        completed_at: 5500,
+        params: {
+          coordinator: {
+            enabled: true,
+            _origin: "hub:coordinator:v1",
+            root_task_id: "t_r1",
+            round: 4,
+            wake_reason: "proactive",
+          },
+        },
+        receipt: { summary: "已向代码手下发补充指示" },
+      },
+      {
+        id: "t_r5_true_noop",
+        to_agent_id: "leader-1",
+        state: "completed",
+        source: "coordinator_wakeup",
+        created_at: 6000,
+        completed_at: 6100,
+        params: {
+          coordinator: {
+            enabled: true,
+            _origin: "hub:coordinator:v1",
+            root_task_id: "t_r1",
+            round: 5,
+            wake_reason: "proactive",
+          },
+        },
+        receipt: { summary: "无新动作" },
+      },
+      {
+        id: "t_r6",
+        to_agent_id: "leader-1",
+        state: "completed",
+        source: "coordinator_wakeup",
+        created_at: 9100,
+        completed_at: 9500,
+        params: { coordinator: { enabled: true, _origin: "hub:coordinator:v1", root_task_id: "t_r1", round: 6 } },
+        receipt: { summary: "全部完成", text: "最终交付结论" },
+      },
+    ],
+  };
+
+  assert.equal(isZeroActionProactiveTurn(detail.tasks[4], { directSubtaskCount: 0 }), false, "failed 状态 proactive 不得隐藏");
+  assert.equal(isZeroActionProactiveTurn(detail.tasks[5], { directSubtaskCount: 0, sentInstructionCount: 1 }), false, "发过 instruction 的 proactive 不得隐藏");
+
+  const vm = buildThreadViewModel(detail, {
+    agentMap,
+    activities: [
+      { id: 501, task_id: "t_s1", actor_id: "w-1", kind: "finding", body: "发现竞态问题", created_at: 1900 },
+    ],
+  });
+
+  // 仅有 t_r5_true_noop 这一轮真正零动作被隐藏
+  assert.equal(vm.processModel.hiddenProactiveCount, 1);
+  const stageLeaderIds = vm.processModel.chains[0].stages.map((s) => s.leaderNode?.taskId).filter(Boolean);
+  assert.ok(stageLeaderIds.includes("t_r2_dispatch"), "追派带 triggered_by_activity_id 子任务的 proactive 必须保留");
+  assert.ok(stageLeaderIds.includes("t_r3_failed"), "failed 的 proactive 必须保留");
+  assert.ok(stageLeaderIds.includes("t_r4_instruct"), "发送过 instruction 的 proactive 必须保留");
+  assert.ok(!stageLeaderIds.includes("t_r5_true_noop"), "真正零动作的 completed proactive 应隐藏");
+});
+
+test("PR #200 回归: M2 双账本 business_round < max_rounds <= current_round 时仍允许补充要求", () => {
+  const agentMap = new Map([
+    ["leader-1", { id: "leader-1", name: "总管", role: "leader", online: true }],
+    ["w-1", { id: "w-1", name: "代码手", role: "worker", online: true }],
+  ]);
+
+  const makeDetail = (businessRound, currentRound, maxRounds) => ({
+    context_id: "ctx_dual_ledger",
+    title: "双账本测试",
+    coordinator: {
+      root_task_id: "t_root",
+      agent_id: "leader-1",
+      status: "waiting_subtasks",
+      business_round: businessRound,
+      current_round: currentRound,
+      max_rounds: maxRounds,
+    },
+    tasks: [
+      {
+        id: "t_root",
+        to_agent_id: "leader-1",
+        state: "completed",
+        source: "coordinator",
+        created_at: 1000,
+        completed_at: 1500,
+        params: { coordinator: { enabled: true, root_task_id: "t_root", round: 1 } },
+      },
+      {
+        id: "t_sub",
+        parent_task_id: "t_root",
+        to_agent_id: "w-1",
+        state: "working",
+        source: "coordinator_subtask",
+        created_at: 1600,
+        params: { _coord_subtask: { root_task_id: "t_root", round: 1 } },
+      },
+    ],
+  });
+
+  // 提前唤醒把 current_round 推到了 max_rounds(5)，但 business_round 仅为 2 -> 仍可补充要求
+  const vmCanSteer = buildThreadViewModel(makeDetail(2, 5, 5), { agentMap });
+  assert.equal(vmCanSteer.liveProgress?.isFinalRound, false);
+  const htmlCanSteer = renderThreadDetailView(vmCanSteer, {
+    agentMap,
+    steerOpen: true,
+    expandedNodeIds: new Set(),
+    expandedChainIds: new Set(),
+  });
+  assert.ok(htmlCanSteer.includes('data-coord-steer-form="ctx_dual_ledger"') && htmlCanSteer.includes('data-coord-root="t_root"'), "business_round 未达上限时应允许补充要求");
+
+  // business_round 真正达到 max_rounds -> 锁定补充要求
+  const vmFinal = buildThreadViewModel(makeDetail(5, 5, 5), { agentMap });
+  assert.equal(vmFinal.liveProgress?.isFinalRound, true);
+});
+
+test("PR #200 回归: 定时协作吸收子任务失败后正确计入 scheduled_summary.today_ok_count 且不落入 scheduled_attention", () => {
+  const dir = makeTmpDir("ah-issue196-sched-absorb-");
+  const dbPath = path.join(dir, "hub.db");
+  const store = new HubStore(dbPath);
+  const fileStore = new FileStore(store, dir);
+  const taskSvc = new TaskService(store, { fileStore });
+
+  try {
+    store.createAgent({ id: "leader-1", name: "Leader", role: "leader" });
+    store.createAgent({ id: "worker-1", name: "Worker", role: "worker" });
+    const now = Date.now();
+
+    const schedRoot = taskSvc.dispatchTasks({
+      fromNode: "hub",
+      to: ["leader-1"],
+      contextId: "ctx_sched_coord_ok",
+      title: "定时协作巡检",
+      inputText: "巡检",
+      source: "coordinator",
+      scheduleId: "sch_daily_1",
+      params: {
+        coordinator: {
+          enabled: true,
+          _origin: "hub:coordinator:v1",
+          root_task_id: "placeholder",
+          round: 1,
+          status: "completed",
+        },
+      },
+    }).tasks[0];
+    store.db
+      .prepare("UPDATE tasks SET state = 'completed', completed_at = ?, updated_at = ?, params_json = ? WHERE id = ?")
+      .run(
+        now,
+        now,
+        JSON.stringify({
+          coordinator: {
+            enabled: true,
+            _origin: "hub:coordinator:v1",
+            root_task_id: schedRoot.id,
+            round: 1,
+            status: "completed",
+          },
+        }),
+        schedRoot.id
+      );
+
+    const schedSubFail = taskSvc.dispatchTasks({
+      fromNode: "leader-1",
+      to: ["worker-1"],
+      contextId: "ctx_sched_coord_ok",
+      title: "子任务临时失败",
+      inputText: "子检查",
+      source: "coordinator_subtask",
+      params: { _coord_subtask: { _origin: "hub:coordinator:v1", root_task_id: schedRoot.id, round: 1 } },
+    }).tasks[0];
+    store.db
+      .prepare("UPDATE tasks SET state = 'failed', completed_at = ?, updated_at = ? WHERE id = ?")
+      .run(now, now, schedSubFail.id);
+
+    // 1) scheduled_attention 队列不应包含已被总管吸收的定时协作
+    const attnPage = taskSvc.listThreadsPage({ scheduledFilter: "scheduled_attention", limit: 50 });
+    assert.equal(attnPage.threads.some((t) => t.context_id === "ctx_sched_coord_ok"), false);
+
+    // 2) listThreadsPage 的 needs_attention_fail_count 为 0
+    const allPage = taskSvc.listThreadsPage({ limit: 50 });
+    const row = allPage.threads.find((t) => t.context_id === "ctx_sched_coord_ok");
+    assert.ok(row);
+    assert.equal(row.needs_attention_fail_count, 0);
+
+    // 3) enrichStateSnapshot.scheduled_summary.today_ok_count 正确计入 +1
+    const snapshot = enrichStateSnapshot({
+      store,
+      broker: {
+        currentSeq: () => 1,
+        isDeviceOnline: () => true,
+        isDeviceConnected: () => true,
+        isAgentOnline: () => true,
+        isAgentConnected: () => true,
+      },
+      configDir: dir,
+      hubDeviceId: "",
+      taskService: taskSvc,
+      schedules: null,
+      getHubUrl: () => "",
+      getOwnerToken: () => "",
+      notifier: null,
+    });
+    assert.equal(snapshot.scheduled_summary.today_ok_count, 1);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PR #200 回归: receipt.meta.actual_model / progress.receipt_schema_validation / progress.message / progress.percent 兼容与 clamp", () => {
+  const agentMap = new Map([["w-1", { id: "w-1", name: "执行者", role: "worker", online: true }]]);
+  const detail = {
+    context_id: "ctx_meta_compat",
+    title: "元数据兼容测试",
+    tasks: [
+      {
+        id: "t_meta_1",
+        to_agent_id: "w-1",
+        state: "completed",
+        created_at: 1000,
+        completed_at: 2000,
+        receipt: { summary: "完成", meta: { actual_model: "claude-opus-4-6" } },
+        progress: { receipt_schema_validation: { valid: true } },
+      },
+      {
+        id: "t_prog_hi",
+        to_agent_id: "w-1",
+        state: "working",
+        created_at: 2100,
+        progress: { message: "正在构建镜像", percent: 150 },
+      },
+      {
+        id: "t_prog_lo",
+        to_agent_id: "w-1",
+        state: "working",
+        created_at: 2200,
+        progress: { message: "初始化环境", percent: -15 },
+      },
+    ],
+  };
+
+  const vm = buildThreadViewModel(detail, { agentMap });
+  const nodes = vm.processModel.chains[0].stages[0].workerNodes;
+  const nMeta = nodes.find((n) => n.taskId === "t_meta_1");
+  const nHi = nodes.find((n) => n.taskId === "t_prog_hi");
+  const nLo = nodes.find((n) => n.taskId === "t_prog_lo");
+
+  assert.equal(nMeta?.actualModel, "claude-opus-4-6");
+  assert.equal(nMeta?.schemaValidation?.valid, true);
+  assert.ok(nHi?.progressText?.includes("正在构建镜像") && nHi?.progressText?.includes("100%"), `percent>100 应 clamp 为 100%: ${nHi?.progressText}`);
+  assert.ok(nLo?.progressText?.includes("初始化环境") && nLo?.progressText?.includes("0%"), `percent<0 应 clamp 为 0%: ${nLo?.progressText}`);
+});
