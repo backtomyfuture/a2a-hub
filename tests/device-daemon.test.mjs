@@ -1662,7 +1662,8 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
     });
     assert.ok(promptKeptTilde.includes("~/.ssh/config"), "renderWorkerCommand 绝不得展开用户输入 {prompt} 中的 ~/");
 
-    // 4b) detectDefaultModel / detectDefaultThinking / detectConfiguredModels 读取 T3 settings.json（排除 hiddenModels 与禁用 provider）
+    // 4b) detectDefaultModel / detectDefaultThinking / detectConfiguredModels 读取 T3 配置：
+    // 仅有 settings.json 而无就绪缓存时 detectConfiguredModels 返回空列表；补上就绪缓存后按 hiddenModels/modelOrder 与启用状态收口
     const t3CfgHome = path.join(tmpDir, "t3-settings-home");
     fs.mkdirSync(path.join(t3CfgHome, "userdata"), { recursive: true });
     fs.writeFileSync(
@@ -1692,6 +1693,28 @@ test("T3 Code Discovery & Template Expansion: whichBinary / expandCliCommandTemp
     );
     assert.equal(detectDefaultModel("t3", tmpDir, { T3CODE_HOME: t3CfgHome }), "claudeAgent/claude-opus-4-6");
     assert.equal(detectDefaultThinking("t3", tmpDir, { T3CODE_HOME: t3CfgHome }), "high");
+    assert.deepEqual(detectConfiguredModels("t3", tmpDir, { T3CODE_HOME: t3CfgHome }), []);
+    fs.mkdirSync(path.join(t3CfgHome, "caches"), { recursive: true });
+    fs.writeFileSync(
+      path.join(t3CfgHome, "caches", "claudeAgent.json"),
+      JSON.stringify({
+        instanceId: "claudeAgent",
+        enabled: true,
+        status: "ready",
+        models: [{ slug: "claude-sonnet-4-6" }, { slug: "claude-opus-4-6" }, { slug: "claude-hidden" }],
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(t3CfgHome, "caches", "disabledProv.json"),
+      JSON.stringify({
+        instanceId: "disabledProv",
+        enabled: true,
+        status: "ready",
+        models: [{ slug: "should-not-appear" }],
+      }),
+      "utf8"
+    );
     assert.deepEqual(detectConfiguredModels("t3", tmpDir, { T3CODE_HOME: t3CfgHome }), [
       "claudeAgent/claude-opus-4-6",
       "claudeAgent/claude-sonnet-4-6",

@@ -1279,13 +1279,11 @@ function t3ThinkingFromDescriptors(descriptors) {
   return { thinking_key: key, thinking_type: "select", thinking_values: values };
 }
 
-// T3 能力卡只来自已就绪缓存。模型 ID 固定为 provider/model，思考原词用选项 id。
+// T3 能力卡只来自已就绪缓存（单轨真相源）。模型 ID 固定为 provider/model，思考原词用选项 id。
 export function readT3CapabilityCard(homeDir = os.homedir(), env = process.env) {
   const s = readT3Settings(homeDir, env);
-  const detected = formatT3ModelSelection(s?.defaultModelSelection);
-  const disabledInstances = new Set();
   // settings.json 里「存在且启用」的实例白名单：缓存模型只允许来自这里的实例。
-  // 用户删掉 provider 后实例键缺失，旧缓存不得再上报，否则派单进去才被 T3 拒绝（实证：两台机器残留 grok 缓存）。
+  // 用户删掉或禁用 provider 后，旧缓存不得再上报，否则派单进去才被 T3 拒绝。
   const enabledInstances = new Set();
   if (s && typeof s === "object") {
     const instanceEntries = Array.isArray(s.providerInstances)
@@ -1294,13 +1292,15 @@ export function readT3CapabilityCard(homeDir = os.homedir(), env = process.env) 
     for (const [instId, cfg] of instanceEntries) {
       const id = String(instId || "").trim();
       if (!id || /\s/.test(id)) continue;
-      if (cfg && cfg.enabled === false) disabledInstances.add(id);
+      if (cfg && cfg.enabled === false) enabledInstances.delete(id);
       else enabledInstances.add(id);
     }
   }
+  // providerModelPreferences 仅负责已就绪缓存模型的隐藏与排序，绝不作为独立模型来源补报。
   const prefs = s && typeof s.providerModelPreferences === "object" && s.providerModelPreferences ? s.providerModelPreferences : {};
   const models = [];
   const seen = new Set();
+  const instAliases = new Map();
   const pushModel = (instId, slug, item) => {
     const id = sanitizeDetectedModel(`${instId}/${slug}`);
     if (!id || seen.has(id)) return;
@@ -1313,7 +1313,6 @@ export function readT3CapabilityCard(homeDir = os.homedir(), env = process.env) 
       ...(thinking || {}),
     });
   };
-  const cachedInsts = new Set();
   const cachesDir = resolveT3CachesDir(homeDir, env);
   try {
     if (fs.existsSync(cachesDir)) {
@@ -1323,12 +1322,11 @@ export function readT3CapabilityCard(homeDir = os.homedir(), env = process.env) 
         if (!cache || typeof cache !== "object") continue;
         const instId = String(cache.instanceId || path.basename(file, ".json")).trim();
         if (!instId || /\s/.test(instId)) continue;
-        cachedInsts.add(instId);
-        // 实例在 settings.json 中缺失或未启用时，残留缓存一律不上报（enabledInstances 白名单收口）。
-        if (cache.enabled !== true || disabledInstances.has(instId) || !enabledInstances.has(instId)) continue;
+        // 唯一准入门：实例必须在 settings.json 白名单内且缓存自身 enabled===true。
+        if (cache.enabled !== true || !enabledInstances.has(instId)) continue;
         const status = String(cache.status || "").trim().toLowerCase();
         if (status !== "ready") {
-          // 瞬态加载/初始化中（如 T3 正在重启）返回 null，避免残缺小卡覆盖上一张成功卡；
+          // S3 瞬态保护：加载/初始化中（如 T3 正在重启）返回 null，避免残缺小卡覆盖上一张成功卡；
           // 长期报错/不可用的单个 provider 则跳过，不拖死其余已就绪的 provider。
           if (!status || /^(?:init|initializing|loading|starting|connecting|pending|refreshing|probing)$/.test(status)) {
             return null;
@@ -1336,36 +1334,58 @@ export function readT3CapabilityCard(homeDir = os.homedir(), env = process.env) 
           continue;
         }
         const pref = prefs[instId];
-        const hidden = new Set(Array.isArray(pref?.hiddenModels) ? pref.hiddenModels.map((m) => String(m || "").trim()) : []);
-        const bySlug = new Map();
+        const hidden = new Set(
+          Array.isArray(pref?.hiddenModels)
+            ? pref.hiddenModels.map((m) => String(m ?? "").trim()).filter(Boolean)
+            : []
+        );
+        const byCanonical = new Map();
+        let aliasToCanonical = instAliases.get(instId);
+        if (!aliasToCanonical) {
+          aliasToCanonical = new Map();
+          instAliases.set(instId, aliasToCanonical);
+        }
         for (const item of Array.isArray(cache.models) ? cache.models : []) {
-          const slug = String(item?.slug || item?.id || "").trim();
-          if (!slug || hidden.has(slug) || bySlug.has(slug)) continue;
-          bySlug.set(slug, item);
+          const rawSlug = String(item?.slug ?? "").trim();
+          const rawId = String(item?.id ?? "").trim();
+          const canonical = rawSlug || rawId;
+          if (!canonical) continue;
+          if (hidden.has(rawSlug) || hidden.has(rawId)) continue;
+          if (byCanonical.has(canonical)) continue;
+          byCanonical.set(canonical, item);
+          if (rawSlug) aliasToCanonical.set(rawSlug, canonical);
+          if (rawId && !aliasToCanonical.has(rawId)) aliasToCanonical.set(rawId, canonical);
         }
         const ordered = Array.isArray(pref?.modelOrder) ? pref.modelOrder : [];
         const emitted = new Set();
         for (const raw of ordered) {
-          const slug = String(raw || "").trim();
-          if (!slug || !bySlug.has(slug)) continue;
-          pushModel(instId, slug, bySlug.get(slug));
-          emitted.add(slug);
+          const trimmed = String(raw ?? "").trim();
+          if (!trimmed) continue;
+          const canonical = aliasToCanonical.get(trimmed) || trimmed;
+          if (!byCanonical.has(canonical) || emitted.has(canonical)) continue;
+          pushModel(instId, canonical, byCanonical.get(canonical));
+          emitted.add(canonical);
         }
-        for (const [slug, item] of bySlug) {
-          if (emitted.has(slug)) continue;
-          pushModel(instId, slug, item);
+        for (const [canonical, item] of byCanonical) {
+          if (emitted.has(canonical)) continue;
+          pushModel(instId, canonical, item);
         }
       }
     }
   } catch {}
-  for (const [instId, pref] of Object.entries(prefs)) {
-    const cleanInst = String(instId || "").trim();
-    if (!cleanInst || /\s/.test(cleanInst) || cachedInsts.has(cleanInst) || disabledInstances.has(cleanInst)) continue;
-    const hidden = new Set(Array.isArray(pref?.hiddenModels) ? pref.hiddenModels.map((m) => String(m || "").trim()) : []);
-    for (const raw of Array.isArray(pref?.modelOrder) ? pref.modelOrder : []) {
-      const slug = String(raw || "").trim();
-      if (!slug || hidden.has(slug)) continue;
-      pushModel(cleanInst, slug, null);
+  // detected_model 严格与最终就绪模型列表求交（含 slug/id 别名归一），避免幽灵默认模型撑起空卡。
+  let detected = "";
+  const sel = s?.defaultModelSelection;
+  if (sel && typeof sel === "object") {
+    const provider = String(sel.instanceId || sel.providerInstanceId || sel.provider || "").trim();
+    const rawModel = String(sel.model ?? "").trim();
+    if (provider && rawModel && !/\s/.test(provider)) {
+      const instAlias = instAliases.get(provider);
+      const canonicalModel = instAlias?.get(rawModel) || rawModel;
+      const candidate = sanitizeDetectedModel(`${provider}/${canonicalModel}`);
+      if (candidate && seen.has(candidate)) {
+        detected = candidate;
+      }
     }
   }
   return { detected_model: detected, models };
