@@ -14,9 +14,16 @@ import { enrichWorkerSyncEntry, resolveWorkerSteerMode } from "../src/core/cli-c
 import { saveWorkersJson } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { runDoctor } from "../src/cli/doctor.mjs";
+import { parseSimpleFlags } from "../src/cli/flags.mjs";
+import { runT3WorkersAuth } from "../src/cli/workers.mjs";
 import {
+  T3_MCP_ACCESS_LEVELS,
   authorizeT3Mcp,
   inspectT3McpStatus,
+  mintT3PairingCode,
+  normalizeT3McpAccess,
+  resolveT3CliBinary,
+  revokeT3PairingCode,
   writeT3McpCredential,
 } from "../src/core/t3-mcp-auth.mjs";
 import { T3McpTransport, buildT3McpModelSelection } from "../src/core/t3-mcp-transport.mjs";
@@ -57,6 +64,7 @@ function startMockT3(opts = {}) {
   const state = {
     origin: "",
     requests: [],
+    decisions: [],
     launches: 0,
     sends: [],
     interrupts: [],
@@ -110,6 +118,16 @@ function startMockT3(opts = {}) {
       assert.equal(body.client_name, "a2a-hub");
       assert.equal(body.token_endpoint_auth_method, "none");
       return json(res, 201, { client_id: "cli_test_1" });
+    }
+    if (req.method === "POST" && url.pathname === "/oauth/mcp/decision") {
+      const body = JSON.parse(rec.body || "{}");
+      state.decisions.push({ headers: { ...req.headers }, body });
+      if (typeof opts.decisionHandler === "function") {
+        return opts.decisionHandler(req, res, body, state);
+      }
+      const auth = body.authorization || {};
+      const redirectTo = `${auth.redirect_uri}?code=headless_code_1&state=${encodeURIComponent(auth.state || "")}`;
+      return json(res, 200, { redirectTo });
     }
     if (req.method === "POST" && url.pathname === "/oauth/mcp/token") {
       assert.equal(String(req.headers["content-type"] || "").includes("application/x-www-form-urlencoded"), true);
@@ -780,7 +798,301 @@ test("ah doctor 对未授权 T3 给出 auth 提示且不打印 token", async () 
   }
 });
 
-test("CLI help 包含 workers auth t3", async () => {
+test("CLI help 包含 workers auth t3 与 headless 参数", async () => {
   const { stdout } = await execFileAsync(process.execPath, [path.join(ROOT, "bin/ah.mjs"), "--help", "--all"]);
   assert.ok(stdout.includes("auth t3"));
+  assert.ok(stdout.includes("--access"));
+  assert.ok(stdout.includes("--no-browser"));
+});
+
+test("Issue #202: Headless 正常全链路（不调 onAuthUrl、请求体与无 Origin 校验、0600 落盘、method=headless）", async () => {
+  const mock = await startMockT3();
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-t3-hl-home-"));
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-t3-hl-cfg-"));
+  writeRuntime(homeDir, mock.state.origin, mock.state.port);
+  try {
+    let onAuthUrlCalled = false;
+    let fallbackCalled = false;
+    let revokeCalled = false;
+    const result = await authorizeT3Mcp({
+      configDir,
+      homeDir,
+      env: {},
+      authMode: "auto",
+      access: "auto",
+      openBrowser: false,
+      timeoutMs: 10_000,
+      mintPairingCodeFn: async () => ({ id: "pair_ok_1", credential: "PAIR_CRED_SECRET_1" }),
+      revokePairingCodeFn: async () => { revokeCalled = true; },
+      onFallback: () => { fallbackCalled = true; },
+      onAuthUrl: () => { onAuthUrlCalled = true; },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.method, "headless");
+    assert.equal(result.access, "auto");
+    assert.equal(onAuthUrlCalled, false);
+    assert.equal(fallbackCalled, false);
+    assert.equal(revokeCalled, false);
+
+    assert.equal(mock.state.decisions.length, 1);
+    const dec = mock.state.decisions[0];
+    assert.equal(dec.headers.origin, undefined);
+    assert.equal(dec.headers.cookie, undefined);
+    assert.equal(dec.headers.authorization, undefined);
+    assert.equal(String(dec.headers["content-type"] || "").includes("application/json"), true);
+    assert.equal(String(dec.headers.accept || "").includes("application/json"), true);
+    assert.equal(dec.body.authorization.response_type, "code");
+    assert.equal(dec.body.authorization.client_id, "cli_test_1");
+    assert.equal(dec.body.authorization.code_challenge_method, "S256");
+    assert.equal(dec.body.authorization.resource, `${mock.state.origin}/mcp`);
+    assert.equal(dec.body.decision._tag, "pairing-code");
+    assert.equal(dec.body.decision.access, "auto");
+    assert.equal(dec.body.decision.code, "PAIR_CRED_SECRET_1");
+
+    const tokenReq = mock.state.requests.find((r) => r.path === "/oauth/mcp/token");
+    assert.ok(tokenReq);
+    const form = new URLSearchParams(tokenReq.body);
+    assert.equal(form.get("code"), "headless_code_1");
+    const expectedChallenge = crypto.createHash("sha256").update(form.get("code_verifier")).digest("base64url");
+    assert.equal(dec.body.authorization.code_challenge, expectedChallenge);
+
+    const authPath = path.join(configDir, "t3-mcp-auth.json");
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(authPath).mode & 0o777, 0o600);
+    }
+    const saved = JSON.parse(fs.readFileSync(authPath, "utf8"));
+    assert.equal(saved.version, 2);
+    assert.equal(Object.values(saved.credentials)[0].access_token, "tok_live_secret_abc");
+  } finally {
+    await mock.close();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(configDir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #202: workers.json 自定义 --base-dir（含空格）精确透传至 t3 auth pairing create 且 shell:false", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ah-t3-space-"));
+  const customBase = path.join(root, "my t3 base");
+  fs.mkdirSync(customBase, { recursive: true });
+  const calls = [];
+  const fakeSpawn = (file, args, options) => {
+    calls.push({ file, args, options });
+    const listeners = {};
+    const stdoutListeners = {};
+    const child = {
+      stdout: { on: (ev, fn) => { stdoutListeners[ev] = fn; } },
+      stderr: { on: () => {} },
+      on: (ev, fn) => { listeners[ev] = fn; },
+      kill: () => {},
+    };
+    queueMicrotask(() => {
+      stdoutListeners.data?.(Buffer.from(JSON.stringify({ id: "pair_42", credential: "cred_xyz" })));
+      listeners.close?.(0);
+    });
+    return child;
+  };
+  try {
+    const worker = { key: "t3", platform: "t3", command: `/custom/bin/t3 thread start --base-dir "${customBase}" --wait --json -` };
+    assert.equal(resolveT3CliBinary({ worker, platform: "darwin" }).file, "/custom/bin/t3");
+    assert.equal(resolveT3CliBinary({ command: "/override/t3 up", worker, platform: "darwin" }).file, "/override/t3");
+    assert.equal(resolveT3CliBinary({ platform: "darwin" }).file, "t3");
+
+    const minted = await mintT3PairingCode({ worker, platform: "darwin", spawnFn: fakeSpawn });
+    assert.equal(minted.id, "pair_42");
+    assert.equal(minted.credential, "cred_xyz");
+    assert.equal(minted.base_dir, path.resolve(customBase));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].file, "/custom/bin/t3");
+    assert.equal(calls[0].options.shell, false);
+    assert.deepEqual(calls[0].args, [
+      "auth",
+      "pairing",
+      "create",
+      "--base-dir",
+      path.resolve(customBase),
+      "--ttl",
+      "5m",
+      "--label",
+      "a2a-hub",
+      "--json",
+    ]);
+
+    const rev = await revokeT3PairingCode("pair_42", { worker, platform: "darwin", spawnFn: fakeSpawn });
+    assert.equal(rev.ok, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].options.shell, false);
+    assert.deepEqual(calls[1].args, ["auth", "pairing", "revoke", "pair_42", "--base-dir", path.resolve(customBase)]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Issue #202: authMode=auto 在 mint 失败及 /oauth/mcp/decision 返回 404/403/500 时回退浏览器并 revoke 配对码", async () => {
+  // 1) mintPairingCodeFn 失败
+  {
+    const mock = await startMockT3();
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-t3-fb-mint-h-"));
+    const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-t3-fb-mint-c-"));
+    writeRuntime(homeDir, mock.state.origin, mock.state.port);
+    try {
+      const fallbacks = [];
+      const result = await authorizeT3Mcp({
+        configDir,
+        homeDir,
+        env: {},
+        authMode: "auto",
+        openBrowser: false,
+        timeoutMs: 10_000,
+        mintPairingCodeFn: async () => {
+          throw new Error("t3 CLI 未找到");
+        },
+        onFallback: (reason) => fallbacks.push(reason),
+        onAuthUrl: async (authUrl) => {
+          const u = new URL(authUrl);
+          await fetch(`${u.searchParams.get("redirect_uri")}?code=browser_code_mint&state=${encodeURIComponent(u.searchParams.get("state"))}`);
+        },
+      });
+      assert.equal(result.ok, true);
+      assert.equal(result.method, "browser");
+      assert.equal("access" in result, false);
+      assert.equal(fallbacks.length, 1);
+      assert.equal(mock.state.requests.filter((r) => r.path === "/oauth/mcp/register").length, 1);
+    } finally {
+      await mock.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+      fs.rmSync(configDir, { recursive: true, force: true });
+    }
+  }
+
+  // 2) /oauth/mcp/decision 返回 404 / 403 / 500：复用同一套 clientId/redirectUri/state 且调用 revokePairingCodeFn(id)
+  for (const status of [404, 403, 500]) {
+    const rawSecretBody = `raw_error_body_${status}_LEAK_CHECK`;
+    const mock = await startMockT3({
+      decisionHandler: (_req, res) => {
+        res.writeHead(status, { "Content-Type": "text/plain" });
+        res.end(rawSecretBody);
+      },
+    });
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), `ah-t3-fb-${status}-h-`));
+    const configDir = fs.mkdtempSync(path.join(os.tmpdir(), `ah-t3-fb-${status}-c-`));
+    writeRuntime(homeDir, mock.state.origin, mock.state.port);
+    try {
+      const revoked = [];
+      const fallbacks = [];
+      let browserUrl = null;
+      const result = await authorizeT3Mcp({
+        configDir,
+        homeDir,
+        env: {},
+        authMode: "auto",
+        openBrowser: false,
+        timeoutMs: 10_000,
+        mintPairingCodeFn: async () => ({ id: `pair_${status}`, credential: `CRED_SECRET_${status}` }),
+        revokePairingCodeFn: async (id) => { revoked.push(id); },
+        onFallback: (reason) => fallbacks.push(reason),
+        onAuthUrl: async (authUrl) => {
+          browserUrl = new URL(authUrl);
+          await fetch(
+            `${browserUrl.searchParams.get("redirect_uri")}?code=browser_code_${status}&state=${encodeURIComponent(browserUrl.searchParams.get("state"))}`
+          );
+        },
+      });
+      assert.equal(result.ok, true);
+      assert.equal(result.method, "browser");
+      assert.deepEqual(revoked, [`pair_${status}`], `HTTP ${status} 必须撤销未消费配对码`);
+      assert.equal(fallbacks.length, 1);
+      assert.equal(fallbacks[0].includes(rawSecretBody), false, "onFallback 不得包含原始响应体");
+      assert.equal(fallbacks[0].includes(`CRED_SECRET_${status}`), false, "onFallback 不得包含配对码");
+      // 确认浏览器回退复用了同一套 register/clientId/redirectUri/state
+      assert.equal(mock.state.requests.filter((r) => r.path === "/oauth/mcp/register").length, 1);
+      const decAuth = mock.state.decisions[0].body.authorization;
+      assert.equal(browserUrl.searchParams.get("client_id"), decAuth.client_id);
+      assert.equal(browserUrl.searchParams.get("redirect_uri"), decAuth.redirect_uri);
+      assert.equal(browserUrl.searchParams.get("state"), decAuth.state);
+      assert.equal(browserUrl.searchParams.get("code_challenge"), decAuth.code_challenge);
+    } finally {
+      await mock.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+      fs.rmSync(configDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("Issue #202: --access 白名单、--browser/--no-browser 互斥与 flag 解析不吞位置参数", async () => {
+  assert.deepEqual([...T3_MCP_ACCESS_LEVELS], ["full-access", "auto", "approval-required"]);
+  assert.equal(normalizeT3McpAccess(undefined), "full-access");
+  assert.equal(normalizeT3McpAccess(""), "full-access");
+  assert.equal(normalizeT3McpAccess("auto"), "auto");
+  assert.equal(normalizeT3McpAccess("APPROVAL-REQUIRED"), "approval-required");
+  assert.throws(() => normalizeT3McpAccess("read-only"), /不支持的 T3 MCP 权限档位/);
+  assert.throws(() => normalizeT3McpAccess("admin"), /不支持的 T3 MCP 权限档位/);
+
+  const parsed1 = parseSimpleFlags(["workers", "auth", "--no-browser", "t3"]);
+  assert.equal(parsed1["no-browser"], true);
+  assert.deepEqual(parsed1._, ["workers", "auth", "t3"]);
+  const parsed2 = parseSimpleFlags(["workers", "auth", "--browser", "t3"]);
+  assert.equal(parsed2.browser, true);
+  assert.deepEqual(parsed2._, ["workers", "auth", "t3"]);
+
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-t3-flags-"));
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-t3-flags-h-"));
+  try {
+    await assert.rejects(
+      () => runT3WorkersAuth({ configDir, homeDir, env: {}, flags: { browser: true, "no-browser": true, _: ["workers", "auth", "t3"] } }),
+      /--browser 与 --no-browser 不能同时使用/
+    );
+    await assert.rejects(
+      () => runT3WorkersAuth({ configDir, homeDir, env: {}, flags: { access: "read-only", _: ["workers", "auth", "t3"] } }),
+      /read-only/
+    );
+    await assert.rejects(
+      () => runT3WorkersAuth({ configDir, homeDir, env: {}, flags: { access: true, _: ["workers", "auth", "t3"] } }),
+      /--access 需要指定权限档位/
+    );
+  } finally {
+    fs.rmSync(configDir, { recursive: true, force: true });
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #202: CLI 文案回归（移除 t3 pair，改为 t3 auth pairing create 并说明仅本机回环）", async () => {
+  const mock = await startMockT3({
+    decisionHandler: (_req, res) => {
+      res.writeHead(404);
+      res.end("not found");
+    },
+  });
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-t3-msg-h-"));
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-t3-msg-c-"));
+  writeRuntime(homeDir, mock.state.origin, mock.state.port);
+  try {
+    const logs = [];
+    await runT3WorkersAuth({
+      configDir,
+      homeDir,
+      env: {},
+      openBrowser: false,
+      timeoutMs: 10_000,
+      flags: { _: ["workers", "auth", "t3"] },
+      io: { log: (m) => logs.push(String(m)) },
+      mintPairingCodeFn: async () => ({ id: "pair_msg", credential: "PAIR_MSG_SECRET" }),
+      revokePairingCodeFn: async () => {},
+      onAuthUrl: async (authUrl) => {
+        const u = new URL(authUrl);
+        await fetch(`${u.searchParams.get("redirect_uri")}?code=cb_ok&state=${encodeURIComponent(u.searchParams.get("state"))}`);
+      },
+    });
+    const output = logs.join("\n");
+    assert.equal(output.includes("t3 pair"), false, "不得再输出误导文案 t3 pair");
+    assert.ok(output.includes("t3 auth pairing create --base-dir"), output);
+    assert.ok(output.includes("127.0.0.1"), output);
+    assert.ok(output.includes("Tailscale"), output);
+    assert.ok(output.includes("T3 Connect"), output);
+    assert.equal(output.includes("PAIR_MSG_SECRET"), false);
+    assert.equal(output.includes("tok_live_secret_abc"), false);
+  } finally {
+    await mock.close();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(configDir, { recursive: true, force: true });
+  }
 });
