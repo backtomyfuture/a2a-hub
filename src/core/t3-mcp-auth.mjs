@@ -497,10 +497,12 @@ function runT3CliArgv(file, args, { env = process.env, timeoutMs = T3_PAIRING_CL
     let settled = false;
     let timedOut = false;
     let timer = null;
+    let killTimer = null;
     const finish = (result) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       resolve(result);
     };
     child.stdout?.on("data", (chunk) => {
@@ -527,6 +529,14 @@ function runT3CliArgv(file, args, { env = process.env, timeoutMs = T3_PAIRING_CL
       try {
         child.kill("SIGTERM");
       } catch {}
+      // 兜底防止子进程忽略 SIGTERM 导致挂死：1500ms 后强杀并收尾。
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        finish({ code: null, timedOut: true, stdout: "", spawnError: null });
+      }, 1500);
+      if (typeof killTimer.unref === "function") killTimer.unref();
     }, Math.max(1000, Number(timeoutMs) || T3_PAIRING_CLI_TIMEOUT_MS));
     if (typeof timer.unref === "function") timer.unref();
   });
@@ -783,6 +793,7 @@ export async function authorizeT3Mcp({
         const decisionRes = await fetchJson(fetchImpl, decisionUrl, {
           method: "POST",
           redirect: "manual",
+          signal: AbortSignal.timeout(15_000),
           headers: {
             "Content-Type": "application/json",
             Accept: "application/json",

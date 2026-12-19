@@ -1202,20 +1202,27 @@ test("[OK][Issue #202] --no-browser (authMode=headless) 失败即退出，不触
   assert.equal(dumped.includes(PAIR_SECRET), false, "异常对象/堆栈泄露了配对码");
   assert.equal(dumped.includes("upstream_raw_body_LEAK_999"), false, "异常对象/堆栈泄露了原始 HTTP 响应体");
 
-  // mintPairingCodeFn 抛出的异常携带配对码时也必须脱敏
-  const mintErr = await authorizeT3Mcp({
+  // decision 请求抛出携带配对码的异常时，sanitizeSecretReason 必须将配对码脱敏为 [REDACTED]
+  const decisionThrowFetch = async (url, opts) => {
+    if (String(url).endsWith("/oauth/mcp/decision")) {
+      throw new Error("decision network error with " + PAIR_SECRET);
+    }
+    return baseFetch(url, opts);
+  };
+  const redactedErr = await authorizeT3Mcp({
     configDir,
     homeDir,
     env: {},
     authMode: "headless",
     openBrowser: false,
     timeoutMs: 5000,
-    fetchImpl: baseFetch,
+    fetchImpl: decisionThrowFetch,
     mintPairingCodeFn: async () => ({ id: "pair_hl_2", credential: PAIR_SECRET }),
     revokePairingCodeFn: async () => {},
   }).catch((e) => e);
-  assert.ok(mintErr instanceof Error);
-  assert.equal((util.inspect(mintErr, { depth: 5 }) + String(mintErr.stack)).includes(PAIR_SECRET), false);
+  assert.ok(redactedErr instanceof Error);
+  assert.ok(redactedErr.message.includes("[REDACTED]"), "应触发 sanitizeSecretReason 脱敏为 [REDACTED]");
+  assert.equal((util.inspect(redactedErr, { depth: 5 }) + String(redactedErr.stack) + String(redactedErr.message)).includes(PAIR_SECRET), false);
 });
 
 test("[OK][Issue #202] redirectTo 篡改防御：伪造 state / 篡改 origin 或 path / 携带 error / 缺 code 一律拒绝且不换取 token", async () => {
