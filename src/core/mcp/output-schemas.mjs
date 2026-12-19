@@ -272,6 +272,7 @@ export const MCP_OUTPUT_SCHEMAS = {
   a2a_submit_receipt: objectOpen({
     ok: { type: "boolean" },
     task: taskObject,
+    pending_inbox_count: { type: "number" },
   }, ["ok", "task"]),
 
   a2a_report: objectOpen({

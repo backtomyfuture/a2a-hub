@@ -1633,6 +1633,9 @@
           "context_id",
           "state"
         ]
+      },
+      "pending_inbox_count": {
+        "type": "number"
       }
     },
     "required": [

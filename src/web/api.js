@@ -91,6 +91,7 @@ export const api = {
     }),
   agentOnboarding: (id) => apiFetch(`/api/v1/agents/${encodeURIComponent(id)}/onboarding`),
   testWebhook: (id) => apiFetch(`/api/v1/agents/${encodeURIComponent(id)}/webhook-test`, { method: "POST", body: {} }),
+  testWake: (id) => apiFetch(`/api/v1/agents/${encodeURIComponent(id)}/wake-test`, { method: "POST", body: {} }),
 
   dispatchTask: (payload) => apiFetch("/api/v1/tasks", { method: "POST", body: payload }),
   replyTask: (id, bodyText, attachments = []) =>

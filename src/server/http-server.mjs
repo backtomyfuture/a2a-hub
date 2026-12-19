@@ -96,6 +96,7 @@ export function startHubHttpServer({
   broker,
   fileStore,
   webhooks,
+  wakeChannels = null,
   notifier,
   schedules,
   approvalLinks = null,
@@ -109,6 +110,7 @@ export function startHubHttpServer({
   telemetry = null,
   env = process.env,
   processEnv = process.env,
+  envResolver = null,
 } = {}) {
   const getOwnerToken = () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
   const presence = controllerPresence || new ControllerPresence();
@@ -130,6 +132,7 @@ export function startHubHttpServer({
   const viewDeps = {
     store,
     broker,
+    wakeChannels,
     configDir,
     hubDeviceId,
     taskService,
@@ -164,6 +167,7 @@ export function startHubHttpServer({
       broker,
       fileStore,
       webhooks,
+      wakeChannels,
       notifier,
       schedules,
       serverSecret,
@@ -179,6 +183,7 @@ export function startHubHttpServer({
       oauthService: oaService,
       env,
       processEnv,
+      envResolver,
     };
 
     if (pathname === "/api/v1/mcp") {
@@ -410,6 +415,7 @@ export function startHubHttpServer({
               taskService,
               workflowService,
               broker,
+              wakeChannels,
               fileStore,
               schedules,
               notifier,
@@ -460,6 +466,7 @@ export function startHubHttpServer({
             taskService,
             workflowService,
             broker,
+            wakeChannels,
             fileStore,
             schedules,
             notifier,

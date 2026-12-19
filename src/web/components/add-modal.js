@@ -149,6 +149,7 @@ export function renderAddModal(root, refreshFn) {
     const idInput = formEl.querySelector('input[name="id"]');
     const summaryInput = formEl.querySelector('textarea[name="summary"]');
     const webhookBox = formEl.querySelector("#agent-webhook-fields");
+    const imessageBox = formEl.querySelector("#agent-imessage-fields");
     const webhookUrlInput = formEl.querySelector('input[name="webhook_url"]');
     const webhookSecretInput = formEl.querySelector('input[name="webhook_secret"]');
     const webhookSecretLabel = formEl.querySelector("#agent-webhook-secret-label");
@@ -156,7 +157,9 @@ export function renderAddModal(root, refreshFn) {
 
     const syncWebhookVisibility = (tpl = templates.find((t) => t.id === selectedTemplateId) || activeTpl) => {
       const isWh = transportSelect?.value === "webhook";
+      const isIm = transportSelect?.value === "wake_imessage";
       if (webhookBox) webhookBox.classList.toggle("hidden", !isWh);
+      if (imessageBox) imessageBox.classList.toggle("hidden", !isIm);
       if (webhookUrlInput) {
         // 允许先留空创建拿提示词（例如 Grok Bot 需先用提示词建 routine 再回填 POST to），服务端已支持空 URL。
         webhookUrlInput.required = false;
@@ -187,10 +190,16 @@ export function renderAddModal(root, refreshFn) {
       return `已套用「${tpl.name}」推荐设置：${roleTxt} · ${transTxt} · ${connectHint}。`;
     };
 
+    let autoAdjustedPollForWake = false;
+    pollInput?.addEventListener("input", () => {
+      autoAdjustedPollForWake = false;
+    });
+
     tplSelect?.addEventListener("change", () => {
       const prevTpl = templates.find((t) => t.id === selectedTemplateId) || templates[0];
       selectedTemplateId = tplSelect.value;
       const nextTpl = templates.find((t) => t.id === selectedTemplateId) || templates[0];
+      autoAdjustedPollForWake = false;
 
       if (roleSelect) roleSelect.value = nextTpl.role || "worker";
       if (transportSelect) transportSelect.value = nextTpl.transport || "poll";
@@ -215,6 +224,17 @@ export function renderAddModal(root, refreshFn) {
 
     transportSelect?.addEventListener("change", () => {
       syncWebhookVisibility();
+      const curTpl = templates.find((t) => t.id === selectedTemplateId) || activeTpl;
+      if (transportSelect.value === "wake_imessage") {
+        const curMin = Number(pollInput?.value || 0);
+        if (pollInput && (!Number.isFinite(curMin) || curMin < 60)) {
+          pollInput.value = "120";
+          autoAdjustedPollForWake = true;
+        }
+      } else if (transportSelect.value === "poll" && autoAdjustedPollForWake && pollInput) {
+        pollInput.value = String(curTpl?.poll_interval_min || 5);
+        autoAdjustedPollForWake = false;
+      }
       if (transportSelect.value === "webhook") {
         const details = formEl.querySelector("details.adv-details");
         if (details) details.open = true;
@@ -228,17 +248,28 @@ export function renderAddModal(root, refreshFn) {
       const curTpl = templates.find((t) => t.id === selectedTemplateId) || activeTpl;
       const chosenTransport = String(fd.get("transport") || curTpl.transport);
       try {
+        const isImessageWake = chosenTransport === "wake_imessage";
+        const actualTransport = isImessageWake ? "poll" : chosenTransport;
+        const wakePayload = isImessageWake
+          ? {
+              enabled: true,
+              type: "imessage",
+              via: String(fd.get("wake_via") || "").trim(),
+              target: String(fd.get("wake_target") || "").trim(),
+            }
+          : undefined;
         const res = await api.createAgent({
           platform: selectedTemplateId,
           name: String(fd.get("name") || "").trim(),
           id: String(fd.get("id") || "").trim() || undefined,
           role: String(fd.get("role") || curTpl.role),
-          transport: chosenTransport,
+          transport: actualTransport,
           poll_interval_min: Number(fd.get("poll_interval_min") || curTpl.poll_interval_min || 5),
           summary: String(fd.get("summary") || "").trim(),
           webhook_url: String(fd.get("webhook_url") || "").trim(),
           webhook_secret: String(fd.get("webhook_secret") || "").trim(),
-          ...(chosenTransport === "webhook" && curTpl.webhook_header
+          ...(wakePayload ? { wake: wakePayload } : {}),
+          ...(actualTransport === "webhook" && curTpl.webhook_header
             ? { webhook_header: curTpl.webhook_header }
             : {}),
         });
@@ -353,17 +384,48 @@ function renderAgentForm(templates, activeTpl) {
             </select>
           </label>
           <label class="field">
-            <span>新任务接收方式</span>
+            <span>有新任务时怎么通知它</span>
             <select name="transport">
-              <option value="poll" ${activeTpl.transport === "poll" ? "selected" : ""}>定时来领任务</option>
+              <option value="poll" ${activeTpl.transport === "poll" ? "selected" : ""}>定时检查</option>
+              <option value="wake_imessage">有任务时提醒它（Mac 信息 · 推荐）</option>
+              <option value="webhook" ${activeTpl.transport === "webhook" ? "selected" : ""}>有任务时提醒它（Webhook 网址）</option>
               <option value="longpoll" ${activeTpl.transport === "longpoll" ? "selected" : ""}>实时保持在线</option>
-              <option value="webhook" ${activeTpl.transport === "webhook" ? "selected" : ""}>有任务时主动通知它</option>
             </select>
           </label>
           <label class="field">
-            <span>检查频率 / 在线时长 (分钟)</span>
-            <input type="number" name="poll_interval_min" min="1" max="120" value="${Number(activeTpl.poll_interval_min || 5)}" />
+            <span>检查频率 / 兜底巡检 (分钟)</span>
+            <input type="number" name="poll_interval_min" min="1" max="1440" value="${Number(activeTpl.poll_interval_min || 5)}" />
           </label>
+        </div>
+        <div id="agent-imessage-fields" class="hidden" style="margin-top:10px">
+          <div style="display:grid;grid-template-columns:1fr 1fr;align-items:end;gap:10px">
+            <label class="field">
+              <span>由哪台 Mac 发送提醒</span>
+              <select name="wake_via">
+                ${
+                  (() => {
+                    const devicesList = store.state?.devices || [];
+                    const macDevices = devicesList.filter((d) => d.platform === "darwin" || /darwin|mac/i.test(String(d.os_info || "")));
+                    const candidateDevices = macDevices.length ? macDevices : devicesList;
+                    return candidateDevices.length
+                      ? candidateDevices
+                          .map((d) => {
+                            const capReady = Boolean(d.capabilities?.imessage_wake_enabled);
+                            const capLabel = capReady ? " · 已开启信息提醒" : " · 需在设备开启 AH_IMESSAGE_WAKE=1";
+                            return `<option value="${escapeHtml(`device:${d.id}`)}">${escapeHtml(d.name || d.id)}${d.online ? "（在线" : "（离线"}${capLabel}）</option>`;
+                          })
+                          .join("")
+                      : `<option value="">暂无已连接的 Mac 设备</option>`;
+                  })()
+                }
+              </select>
+            </label>
+            <label class="field">
+              <span>接收提醒的联系人（Apple ID / 手机号）</span>
+              <input type="text" name="wake_target" placeholder="例如 +8613800138000 或 bot@icloud.com" />
+            </label>
+          </div>
+          <div class="muted" style="font-size:12px;margin-top:6px">只发简短提醒词，不含任务正文；需在对应 Mac 上开启 AH_IMESSAGE_WAKE=1。</div>
         </div>
         <div id="agent-webhook-fields" class="${activeTpl.transport === "webhook" ? "" : "hidden"}" style="margin-top:10px">
           <div style="display:grid;grid-template-columns:1fr 1fr;align-items:end;gap:10px">
@@ -376,7 +438,7 @@ function renderAgentForm(templates, activeTpl) {
               <input type="text" name="webhook_secret" placeholder="${escapeHtml(activeTpl.webhook_key_placeholder || "secret")}" />
             </label>
           </div>
-          <div class="muted" style="font-size:12px;margin-top:6px">可先留空创建，把激活提示词发给对方拿到 POST to / key 后，再到「助手详情 → 高级连接与运行设置」里补填。</div>
+          <div class="muted" style="font-size:12px;margin-top:6px">可先留空创建，把激活提示词发给对方拿到 POST to / key 后，再到「助手详情 → 新任务提醒与高级连接设置」里补填。</div>
         </div>
       </details>
 

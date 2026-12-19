@@ -22,7 +22,7 @@ const SSE_PING_MS = 25_000;
 export async function handleAuthAdminRoutes(ctx) {
   const {
     req, res, url, method, pathname, actor,
-    store, broker, notifier, schedules,
+    store, broker, wakeChannels, notifier, schedules,
     feishuApproval,
     configDir, getHubUrl, curOwnerToken,
     enrichStateSnapshot,
@@ -37,6 +37,7 @@ export async function handleAuthAdminRoutes(ctx) {
         store,
         broker,
         schedules,
+        wakeChannels,
         hubUrlResolver: getHubUrl,
         notifier,
         configDir,

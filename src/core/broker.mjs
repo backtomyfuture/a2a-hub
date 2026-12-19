@@ -13,6 +13,7 @@ const DEVICE_WAKE_EVENT_TYPES = new Set([
   "task.steered",
   "device.updated",
   "device.refresh_requested",
+  "device.wake_requested",
   "agent.updated",
   "agent.created",
 ]);
@@ -22,6 +23,7 @@ const DEVICE_CONTROL_EVENT_TYPES = new Set([
   "task.canceled",
   "device.refresh_requested",
   "device.workspace_apply_requested",
+  "device.wake_requested",
   "device.updated",
 ]);
 
@@ -154,6 +156,10 @@ export class LongPollBroker {
     this._pendingDeviceRefresh = new Map();
     // `${deviceId}\u0000${workerKey}` -> 待设备落盘的工作区根目录修改（{ mode, path }；内存级、短 TTL，Hub 重启即丢弃，控制台会显示未确认）
     this._pendingWorkspaceApply = new Map();
+    // deviceId -> Array<WakeSignal>（Mac iMessage 门铃内存控制信令，零新 SSE、短 TTL）
+    this._pendingDeviceWakes = new Map();
+    // deviceId -> { imessage_wake_enabled?: boolean, updated_at: number }（设备内存能力快照，零新表）
+    this._deviceCapabilities = new Map();
   }
 
   currentSeq() {
@@ -210,6 +216,41 @@ export class LongPollBroker {
     const pollMin = Number(agent.poll_interval_min || defaultMin) || defaultMin;
     const windowMs = pollMin * 60_000 * 1.5;
     return now - Number(agent.last_seen_at) <= windowMs;
+  }
+
+  // I6：可达性（reachable）与在线（online）解耦；即使超过轮询窗口，只要已配置且健康的门铃通道即视为可派单可达。
+  isAgentReachable(agent, deviceMap = new Map(), now = Date.now(), wakeChannels = null) {
+    if (!agent || !agent.enabled) return false;
+    if (String(agent.metadata?.command_error || "").trim()) return false;
+    if (this.isAgentOnline(agent, deviceMap, now)) return true;
+    if (wakeChannels && typeof wakeChannels.isAgentWakeReachable === "function") {
+      return Boolean(wakeChannels.isAgentWakeReachable(agent, deviceMap, now));
+    }
+    return false;
+  }
+
+  setDeviceCapabilities(deviceId, caps = {}, now = Date.now()) {
+    const id = String(deviceId || "").trim();
+    if (!id || !caps || typeof caps !== "object") return;
+    const prev = this._deviceCapabilities.get(id) || {};
+    // 安全边界：仅白名单记录已知设备能力字段，避免远端设备注入任意键进入状态快照
+    const next = { ...prev, updated_at: now };
+    if (Object.prototype.hasOwnProperty.call(caps, "imessage_wake_enabled")) {
+      next.imessage_wake_enabled = Boolean(caps.imessage_wake_enabled);
+    }
+    this._deviceCapabilities.set(id, next);
+  }
+
+  deleteDeviceCapabilities(deviceId) {
+    const id = String(deviceId || "").trim();
+    if (!id) return;
+    this._deviceCapabilities.delete(id);
+    this._pendingDeviceWakes.delete(id);
+  }
+
+  getDeviceCapabilities(deviceId) {
+    const id = String(deviceId || "").trim();
+    return id ? (this._deviceCapabilities.get(id) || null) : null;
   }
 
   subscribe(listener) {
@@ -363,6 +404,45 @@ export class LongPollBroker {
       if (now - req.requested_at <= WORKSPACE_APPLY_TTL_MS) out.push(req);
     }
     return out;
+  }
+
+  // 内存级设备门铃信令队列（复用设备既有长轮询，不新增 SSE，短 TTL 自动丢弃过期信令）。
+  requestDeviceWake(deviceId, wakeSignal, { now = Date.now(), ttlMs = 120_000 } = {}) {
+    const id = String(deviceId || "").trim();
+    if (!id || !wakeSignal || typeof wakeSignal !== "object") return null;
+    const item = {
+      ...wakeSignal,
+      expires_at: Number(wakeSignal.expires_at || (now + Math.max(5_000, Number(ttlMs) || 120_000))),
+      requested_at: now,
+    };
+    const list = (this._pendingDeviceWakes.get(id) || []).filter((x) => Number(x.expires_at || 0) > now);
+    list.push(item);
+    // 防异常积压，仅保留最新 32 条未过期门铃
+    this._pendingDeviceWakes.set(id, list.slice(-32));
+    for (const waiter of [...this._waiters]) {
+      if ((waiter.scope === "device" || waiter.scope === "device_control") && waiter.deviceId === id) {
+        waiter.resolve({
+          woke: true,
+          seq: this.currentSeq(),
+          event: { type: "device.wake_requested", deviceId: id, wakeId: item.wake_id },
+        });
+      }
+    }
+    return item;
+  }
+
+  consumeDeviceWakes(deviceId, { now = Date.now() } = {}) {
+    const id = String(deviceId || "").trim();
+    if (!id) return [];
+    const list = this._pendingDeviceWakes.get(id);
+    if (!list || !list.length) return [];
+    this._pendingDeviceWakes.delete(id);
+    return list
+      .filter((x) => Number(x.expires_at || 0) > now)
+      .map((x) => ({
+        ...x,
+        remaining_ttl_ms: Math.max(0, Number(x.expires_at) - now),
+      }));
   }
 
   waitForChange({

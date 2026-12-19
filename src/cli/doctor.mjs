@@ -8,6 +8,7 @@ import path from "node:path";
 import {
   BROWSER_USER_AGENT,
   isT3Worker,
+  loadAppEnv,
   loadConfigJson,
   loadOwnerToken,
   loadT3TrustedFolders,
@@ -23,6 +24,8 @@ import { inspectInstalledService, resolveStableNodeExec, sameExecPath } from "..
 import { buildProcEnv, resolveNodeCmdShim, splitCommandLine } from "../core/proc.mjs";
 import { readServerSecret } from "../core/server-secret.mjs";
 import { readDaemonLockState } from "../core/daemon-lock.mjs";
+import { parseImessageWakeTargets } from "../core/wake-channels.mjs";
+import { resolveImessageWakeEnabled } from "../client/device-daemon.mjs";
 
 const T3_VALUE_FLAGS = new Set([
   "--base-dir",
@@ -202,6 +205,19 @@ export async function runDoctor({
       else push("WARN", `建议限制 hub.db 权限为 0600 (${dbPath})`);
     } else {
       push("INFO", "hub.db 尚未创建（将在首次启动 Hub 后初始化）");
+    }
+  }
+
+  if (platform === "darwin" && (mode === "hub" || mode === "device")) {
+    const mergedEnv = { ...loadAppEnv(configDir), ...env };
+    const wakeOn = resolveImessageWakeEnabled(mergedEnv, false);
+    const targets = parseImessageWakeTargets(mergedEnv.AH_IMESSAGE_WAKE_TARGETS);
+    if (!wakeOn) {
+      push("INFO", "本机 iMessage 任务提醒未开启（如需让这台 Mac 代发提醒，可在 ah setup 中打开，或在 app.env 设置 AH_IMESSAGE_WAKE=1）");
+    } else if (targets.length === 0) {
+      push("WARN", "已开启 AH_IMESSAGE_WAKE=1，但 AH_IMESSAGE_WAKE_TARGETS 为空；请填写允许接收提醒的手机号或 Apple ID 邮箱，否则本机不会代发");
+    } else {
+      push("OK", `本机 iMessage 任务提醒已开启，允许接收 ${targets.length} 个联系人`);
     }
   }
 

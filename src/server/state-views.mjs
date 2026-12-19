@@ -62,7 +62,7 @@ function buildScriptMetaFields(a) {
 
 export function enrichStateSnapshot(deps, now = Date.now()) {
   const {
-    store, broker, configDir, hubDeviceId, taskService, schedules,
+    store, broker, wakeChannels = null, configDir, hubDeviceId, taskService, schedules,
     getHubUrl, getOwnerToken, notifier, telemetry = null,
   } = deps;
   const telEngine = telemetry || store?._telemetry || null;
@@ -95,11 +95,13 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       if (activeTaskByAgent.has(a.id)) activeCount += 1;
     }
     activeCountByDevice.set(d.id, activeCount);
+    const deviceCaps = typeof broker.getDeviceCapabilities === "function" ? broker.getDeviceCapabilities(d.id) : null;
     return {
       ...d,
       is_local: Boolean(hubDeviceId && d.id === hubDeviceId),
       online: broker.isDeviceOnline(d, now),
       connected: broker.isDeviceConnected(d.id),
+      ...(deviceCaps ? { capabilities: deviceCaps } : {}),
       worker_count: devAgents.length,
       active_count: activeCount,
     };
@@ -176,6 +178,8 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
           }
         : {}),
       online: broker.isAgentOnline(a, devMap, now),
+      reachable: typeof broker.isAgentReachable === "function" ? broker.isAgentReachable(a, devMap, now, wakeChannels) : broker.isAgentOnline(a, devMap, now),
+      ...(wakeChannels && typeof wakeChannels.getAgentWakeHealth === "function" ? { wake_health: wakeChannels.getAgentWakeHealth(a, now) } : {}),
       connected: a.kind === "device-worker" && a.device_id ? broker.isDeviceConnected(a.device_id) : broker.isAgentConnected(a.id),
     };
   });
@@ -540,7 +544,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
 }
 
 export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
-  const { store, broker, hubDeviceId, telemetry = null } = deps;
+  const { store, broker, wakeChannels = null, hubDeviceId, telemetry = null } = deps;
   const telEngine = telemetry || store?._telemetry || null;
   const opts = typeof optsOrNow === "object" && optsOrNow !== null ? optsOrNow : { now: optsOrNow };
   const now = Number(opts.now || Date.now());
@@ -560,6 +564,8 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
   const list = agentsRaw.map((a) => {
     const dev = a.device_id ? devMap.get(a.device_id) : null;
     const online = broker.isAgentOnline(a, devMap, now);
+    const reachable = typeof broker.isAgentReachable === "function" ? broker.isAgentReachable(a, devMap, now, wakeChannels) : online;
+    const wakeHealth = wakeChannels && typeof wakeChannels.getAgentWakeHealth === "function" ? wakeChannels.getAgentWakeHealth(a, now) : null;
     const rawCommandError = String(a.metadata?.command_error || "").trim().slice(0, 240);
     const publicCommandError = rawCommandError ? "本地启动命令配置异常，请机主在所属电脑运行 ah doctor 检查修复" : "";
     const queue_depth = Number(queueMap.get(a.id) || 0);
@@ -611,6 +617,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
         transport: a.transport,
         enabled: a.enabled,
         online,
+        reachable,
         ...(cmdErr ? { command_error: cmdErr } : {}),
         queue_depth,
         active_task_id: activeTaskId,
@@ -661,6 +668,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       transport: a.transport,
       enabled: a.enabled,
       online,
+      reachable,
       ...(publicCommandError ? { command_error: publicCommandError } : {}),
       queue_depth,
       active_task_id: activeTaskId,
@@ -682,6 +690,8 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
         telemetry: agentTelemetry,
         device_name: dev?.name || "",
         online,
+        reachable,
+        ...(wakeHealth ? { wake_health: wakeHealth } : {}),
         readonly_fields: readonlyFieldsFor(a, hubDeviceId),
         ...(rawCommandError ? { command_error: rawCommandError } : {}),
         queue_depth,

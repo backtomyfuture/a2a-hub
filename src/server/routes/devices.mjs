@@ -167,7 +167,7 @@ function computeWorkerPresets() {
 }
 
 export async function handleDeviceRoutes(ctx) {
-  const { req, res, url, method, pathname, actor, store, broker, configDir, hubDeviceId, getHubUrl } = ctx;
+  const { req, res, url, method, pathname, actor, store, broker, wakeChannels, configDir, hubDeviceId, getHubUrl } = ctx;
   const routeEnv = ctx.env || process.env;
   let m;
   if (method === "GET" && pathname === "/api/v1/devices") {
@@ -253,6 +253,7 @@ export async function handleDeviceRoutes(ctx) {
     if (method === "DELETE") {
       const ok = store.deleteDevice(devId);
       if (!ok) return sendError(res, 404, "设备不存在", "not_found");
+      broker.deleteDeviceCapabilities?.(devId);
       return sendJson(res, 200, { ok: true });
     }
   }
@@ -652,10 +653,26 @@ export async function handleDeviceRoutes(ctx) {
       max_concurrent: clampMaxConcurrent(body.max_concurrent, undefined),
     });
     if (!synced) return sendError(res, 404, "设备不存在", "not_found");
+    if (body.capabilities && typeof broker.setDeviceCapabilities === "function") {
+      broker.setDeviceCapabilities(devId, body.capabilities);
+    }
     return sendJson(res, 200, {
       ok: true,
       ...synced,
     });
+  }
+
+  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/wake-results$/.exec(pathname);
+  if (method === "POST" && m) {
+    const devId = m[1];
+    if (actor.kind !== "owner" && (actor.kind !== "device" || actor.id !== devId)) {
+      return sendError(res, 403, "无权上报其他设备唤醒结果", "forbidden");
+    }
+    const body = await readJsonBody(req);
+    const rec = wakeChannels && typeof wakeChannels.recordDeviceWakeResult === "function"
+      ? wakeChannels.recordDeviceWakeResult(devId, body || {})
+      : { recorded: false };
+    return sendJson(res, 200, { ok: true, ...rec });
   }
 
   m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/poll$/.exec(pathname);
@@ -670,6 +687,13 @@ export async function handleDeviceRoutes(ctx) {
     const pollMode = url.searchParams.get("mode") === "control_only" ? "control_only" : "full";
     const activeTaskIds = url.searchParams.get("active_task_ids") || "";
     const seenSteerIds = url.searchParams.get("seen_steer_ids") || "";
+    const rawImessageWake = url.searchParams.get("imessage_wake");
+    const imessageWake =
+      rawImessageWake === "1" || rawImessageWake === "true"
+        ? true
+        : rawImessageWake === "0" || rawImessageWake === "false"
+          ? false
+          : undefined;
 
     const ac = new AbortController();
     const onAbort = () => ac.abort();
@@ -685,6 +709,7 @@ export async function handleDeviceRoutes(ctx) {
         mode: pollMode,
         activeTaskIds,
         seenSteerIds,
+        imessageWake,
         signal: ac.signal,
       });
     } finally {

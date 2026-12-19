@@ -254,6 +254,7 @@ function inspectOverview(ctx) {
     store: ctx.store,
     broker: ctx.broker,
     schedules: ctx.schedules || null,
+    wakeChannels: ctx.wakeChannels || null,
     hubUrlResolver: ctx.hubUrlResolver,
     notifier: ctx.notifier || null,
     configDir: ctx.configDir || null,
@@ -710,7 +711,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       }
     }
 
-    const warnings = buildDispatchWarnings({ tasks: dispatched.tasks, store, broker });
+    const warnings = buildDispatchWarnings({ tasks: dispatched.tasks, store, broker, wakeChannels: ctx.wakeChannels || null });
 
     const maxWait = Number(ctx.maxWaitSec) > 0 ? Number(ctx.maxWaitSec) : MAX_MCP_WAIT_SEC;
     const waitSec = clampWaitSec(args.wait_sec, maxWait);
@@ -1038,6 +1039,9 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
   }
 
   if (toolName === "a2a_check_updates") {
+    if (ctx.agentId && ctx.agentId !== "owner" && ctx.actorKind !== "controller") {
+      ctx.wakeChannels?.onAgentSeen?.(ctx.agentId);
+    }
     // context_id 与 a2a_get_thread 用同一套只读校验，禁止无条件 getThread()。
     // 校验放在水位读写之前：无权时直接拒绝，不借这次调用推进任何 Leader 的水位。
     // 线程不存在时返回 thread: null，并且不确认、不推进调用者自己的水位，
@@ -1268,6 +1272,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     }
 
     store.touchAgentSeen(targetId);
+    ctx.wakeChannels?.onAgentSeen?.(targetId);
     let checked = taskService.checkAgentInbox(targetId);
     if (!checked) throw makeToolError(`Agent (${targetId}) 不存在`, "not_found", 404);
 
@@ -1288,6 +1293,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         }),
         onWake: () => {
           store.touchAgentSeen(targetId);
+          ctx.wakeChannels?.onAgentSeen?.(targetId);
           checked = taskService.checkAgentInbox(targetId);
         },
       });
@@ -1320,7 +1326,10 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
   if (toolName === "a2a_claim_task") {
     const taskId = String(args.task_id || "").trim();
     const targetId = ctx.agentId;
-    if (targetId) store.touchAgentSeen(targetId);
+    if (targetId) {
+      store.touchAgentSeen(targetId);
+      ctx.wakeChannels?.onAgentSeen?.(targetId);
+    }
 
     if (taskId) {
       const existing = store.getTask(taskId);
@@ -1394,7 +1403,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         actor: ctx.rawActor,
         requireClaimTokenOnRetry: true,
       });
-      return { ok: true, task };
+      const pendingInboxCount = taskService.checkAgentInbox(actorId)?.pending_count ?? 0;
+      return { ok: true, task, pending_inbox_count: pendingInboxCount };
     }
 
     if (status === "input-required" || status === "ask") {
@@ -1409,7 +1419,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         actor: ctx.rawActor,
         requireClaimTokenOnRetry: true,
       });
-      return { ok: true, task };
+      const pendingInboxCount = taskService.checkAgentInbox(actorId)?.pending_count ?? 0;
+      return { ok: true, task, pending_inbox_count: pendingInboxCount };
     }
 
     if (status === "auth-required" || status === "auth") {
@@ -1425,7 +1436,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         actor: ctx.rawActor,
         requireClaimTokenOnRetry: true,
       });
-      return { ok: true, task };
+      const pendingInboxCount = taskService.checkAgentInbox(actorId)?.pending_count ?? 0;
+      return { ok: true, task, pending_inbox_count: pendingInboxCount };
     }
 
     if (status === "failed" || status === "fail") {
@@ -1438,7 +1450,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         actor: ctx.rawActor,
         requireClaimTokenOnRetry: true,
       });
-      return { ok: true, task };
+      const pendingInboxCount = taskService.checkAgentInbox(actorId)?.pending_count ?? 0;
+      return { ok: true, task, pending_inbox_count: pendingInboxCount };
     }
 
     if (status === "heartbeat") {

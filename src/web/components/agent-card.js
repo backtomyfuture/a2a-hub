@@ -68,7 +68,16 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
   const compactInDevice = Boolean(options?.compactInDevice);
   const isScript = isScriptAgent(agent);
   const commandError = String(agent.command_error || agent.metadata?.command_error || "").trim();
-  const statusText = !agent.enabled ? "已暂停" : commandError ? "配置异常" : agent.online ? "在线" : "离线";
+  const wakeDegraded = agent.wake_health?.status === "degraded";
+  const statusText = !agent.enabled
+    ? "已暂停"
+    : commandError
+      ? "配置异常"
+      : agent.online
+        ? "在线"
+        : agent.reachable
+          ? "可随时提醒"
+          : "离线";
   const roleBadge = isScript
     ? `<span class="pill pill-primary">快捷命令</span>`
     : agent.role === "leader"
@@ -118,6 +127,9 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
       : "",
     isDegraded
       ? `<span class="chip pill-danger" title="连续失败 ${Number(tel.consecutive_failures || 0)} 次">⚠ 性能降级</span>`
+      : "",
+    wakeDegraded
+      ? `<span class="chip pill-warn" title="${escapeHtml(agent.wake_health?.last_error || "提醒通道异常")}">⚠ 提醒异常</span>`
       : "",
     queueDepth > 0
       ? `<span class="chip chip-queue" title="当前排队待认领任务数">队列 ${queueDepth}</span>`

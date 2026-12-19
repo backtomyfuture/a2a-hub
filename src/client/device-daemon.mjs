@@ -34,6 +34,7 @@ import {
 import { markHubReceipt, recordActiveWorker } from "../core/active-task.mjs";
 import { extractLastAuthRequest, isTaskApproved } from "../core/server-secret.mjs";
 import { buildProcEnv, resolveNodeCmdShim, runDetachedArgv, runDetachedCommand, splitCommandLine } from "../core/proc.mjs";
+import { parseImessageWakeTargets, validateImessageTarget } from "../core/wake-channels.mjs";
 import {
   formatScriptInputsPreview,
   isScriptWorker,
@@ -603,6 +604,91 @@ function normalizeProbeResult(raw) {
   return { models: [], model_catalog: [], detected_model: "", authoritative: false };
 }
 
+const IMESSAGE_APPLESCRIPT = [
+  "on run argv",
+  "  set targetHandle to item 1 of argv",
+  "  set msgText to item 2 of argv",
+  "  tell application \"Messages\"",
+  "    set targetService to 1st account whose service type = iMessage",
+  "    set targetBuddy to participant targetHandle of targetService",
+  "    send msgText to targetBuddy",
+  "  end tell",
+  "end run",
+].join("\n");
+
+// 本机 Mac iMessage 提醒必须显式开启（默认关闭），防止未授权设备被远程触发系统自动化
+export function resolveImessageWakeEnabled(env = {}, defaultValue = false) {
+  const raw = String(env?.AH_IMESSAGE_WAKE ?? "").trim().toLowerCase();
+  if (!raw) return Boolean(defaultValue);
+  if (raw === "1" || raw === "true" || raw === "yes" || raw === "on") return true;
+  if (raw === "0" || raw === "false" || raw === "no" || raw === "off") return false;
+  return Boolean(defaultValue);
+}
+
+// 通过 osascript argv 参数安全发送 iMessage（严禁 shell 拼接，并双重校验目标白名单）
+export async function sendMacImessage({
+  target,
+  message,
+  execFileFn = execFile,
+  timeoutMs = 15_000,
+  platform = process.platform,
+} = {}) {
+  const chk = validateImessageTarget(target);
+  if (!chk.ok) {
+    return { ok: false, error_code: "invalid_target", error: chk.error };
+  }
+  if (platform !== "darwin") {
+    return { ok: false, error_code: "unsupported_platform", error: "仅 macOS 设备支持通过 Messages.app 发送 iMessage 提醒" };
+  }
+  const cleanMsg = String(message || "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 280);
+  if (!cleanMsg) {
+    return { ok: false, error_code: "empty_message", error: "提醒内容不能为空" };
+  }
+  return await new Promise((resolve) => {
+    try {
+      execFileFn(
+        "osascript",
+        ["-e", IMESSAGE_APPLESCRIPT, "--", chk.target, cleanMsg],
+        { shell: false, timeout: Math.max(1000, Number(timeoutMs) || 15_000) },
+        (err, _stdout, stderr) => {
+          if (!err) {
+            resolve({ ok: true });
+            return;
+          }
+          const detail = String(stderr || err.message || "").trim();
+          if (
+            detail.includes("-1743") ||
+            /not authorized to send apple events/i.test(detail) ||
+            /errAEEventNotPermitted/i.test(detail)
+          ) {
+            resolve({
+              ok: false,
+              error_code: "macos_permission_denied",
+              error: "macOS 未授权 Automation 控制 Messages.app，请在 系统设置 → 隐私与安全性 → 自动化 中放行",
+            });
+            return;
+          }
+          if (err.killed || err.code === "ETIMEDOUT") {
+            resolve({ ok: false, error_code: "timeout", error: "发送 iMessage 提醒超时" });
+            return;
+          }
+          resolve({
+            ok: false,
+            error_code: "send_failed",
+            error: (detail || "发送 iMessage 提醒失败").slice(0, 240),
+          });
+        }
+      );
+    } catch (err) {
+      resolve({
+        ok: false,
+        error_code: "send_failed",
+        error: String(err?.message || err || "发送 iMessage 提醒失败").slice(0, 240),
+      });
+    }
+  });
+}
+
 export class DeviceDaemon {
   constructor({
     configDir,
@@ -634,6 +720,8 @@ export class DeviceDaemon {
     execFileSyncFn = undefined,
     manageLocalRetention = true,
     allowRemoteWorkspaceEdit = undefined,
+    imessageWakeEnabled = undefined,
+    imessageSenderFn = sendMacImessage,
     warmPool = null,
     maxWarmWorkers = 4,
     warmIdleTtlMs = 5 * 60_000,
@@ -698,10 +786,11 @@ export class DeviceDaemon {
       typeof t3McpTransportFactory === "function" ? t3McpTransportFactory : createT3McpTransport;
     this.logger = logger;
     // 是否接受控制台远程修改本机工作区根目录：AH_REMOTE_WORKSPACE_EDIT 显式开关优先，否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭）。
-    this.remoteWorkspaceEdit = resolveRemoteWorkspaceEdit(
-      { ...loadAppEnv(configDir), ...this.env },
-      allowRemoteWorkspaceEdit === true
-    );
+    const mergedEnv = { ...loadAppEnv(configDir), ...this.env };
+    this.remoteWorkspaceEdit = resolveRemoteWorkspaceEdit(mergedEnv, allowRemoteWorkspaceEdit === true);
+    this._imessageWakeEnabledOverride = imessageWakeEnabled;
+    this.imessageSenderFn = typeof imessageSenderFn === "function" ? imessageSenderFn : sendMacImessage;
+    this._refreshImessageWakeState();
     this._lastWorkspaceApply = new Map(); // workerKey -> 最近一次远程修改结果（只含 name 与原因码）
 
     this.sessionStore = new SessionStore(configDir);
@@ -1268,7 +1357,31 @@ export class DeviceDaemon {
     await this.syncNow();
   }
 
+  _mergedRuntimeEnv() {
+    // 开关与白名单必须同一时机从 app.env + 进程 env 读取，避免一边生效一边漏读。
+    return { ...(this.configDir ? loadAppEnv(this.configDir) : {}), ...this.env };
+  }
+
+  _refreshImessageWakeState() {
+    const mergedEnv = this._mergedRuntimeEnv();
+    this.imessageWakeEnabled =
+      this._imessageWakeEnabledOverride !== undefined
+        ? Boolean(this._imessageWakeEnabledOverride)
+        : resolveImessageWakeEnabled(mergedEnv, false);
+    this.imessageWakeTargets = parseImessageWakeTargets(mergedEnv.AH_IMESSAGE_WAKE_TARGETS);
+    // 开启开关但白名单为空时视为未就绪，防止远程任意号码触发本机 Messages。
+    this.imessageWakeReady = Boolean(
+      this.imessageWakeEnabled && this.platform === "darwin" && this.imessageWakeTargets.length > 0
+    );
+  }
+
+  _reportImessageWake() {
+    this._refreshImessageWakeState();
+    return Boolean(this.imessageWakeReady);
+  }
+
   async syncNow({ onlyIfChanged = false } = {}) {
+    this._refreshImessageWakeState();
     this._loadWorkersIfChanged();
     this._cliConfigSignature = this._computeCliConfigSignature();
     if (this._t3McpForcedInvalid) {
@@ -1281,6 +1394,9 @@ export class DeviceDaemon {
       os_info: `${os.type()} ${os.release()} (${os.arch()})`,
       transport: "longpoll",
       max_concurrent: this.maxConcurrent,
+      capabilities: {
+        imessage_wake_enabled: this._reportImessageWake(),
+      },
     };
     const nextJson = JSON.stringify({ payload, deviceMeta });
     if (onlyIfChanged && nextJson === this._lastSyncedPayloadJson) {
@@ -3385,7 +3501,88 @@ export class DeviceDaemon {
         }
       }
     }
+    if (Array.isArray(pollRes.pending_wakes) && pollRes.pending_wakes.length > 0) {
+      hasSignals = true;
+      progressed = true;
+      void this._handlePendingWakes(pollRes.pending_wakes).catch((err) => {
+        this.logger.warn?.(`[device-daemon] 执行门铃提醒异常: ${err?.message || err}`);
+      });
+    }
     return { progressed, hasSignals };
+  }
+
+  async _handlePendingWakes(wakes = []) {
+    for (const item of wakes) {
+      const wakeId = String(item?.wake_id || "").trim();
+      const agentId = String(item?.agent_id || "").trim();
+      const channel = String(item?.channel || "").trim().toLowerCase();
+      const target = String(item?.target || "").trim();
+      const message = String(item?.message || "").trim();
+      const remainingTtlMs = item?.remaining_ttl_ms !== undefined ? Number(item.remaining_ttl_ms) : null;
+      const expiresAt = Number(item?.expires_at || 0);
+      const isExpired =
+        remainingTtlMs !== null && Number.isFinite(remainingTtlMs)
+          ? remainingTtlMs <= 0
+          : (expiresAt > 0 && Date.now() > expiresAt);
+      this._refreshImessageWakeState();
+      const normalizeWakeTarget = (val) => {
+        const s = String(val || "").trim();
+        return s.includes("@") ? s.toLowerCase() : s;
+      };
+      const localTargets = new Set(this.imessageWakeTargets.map(normalizeWakeTarget).filter(Boolean));
+      let result;
+      if (isExpired) {
+        result = { ok: false, error_code: "expired", error: "唤醒指令已过期" };
+      } else if (channel !== "imessage") {
+        result = { ok: false, error_code: "unsupported_channel", error: `不支持的设备唤醒通道: ${channel}` };
+      } else if (!this.imessageWakeEnabled) {
+        result = {
+          ok: false,
+          error_code: "disabled",
+          error: "本机未开启 iMessage 提醒开关（请设置 AH_IMESSAGE_WAKE=1 后重启守护进程）",
+        };
+      } else if (localTargets.size === 0) {
+        result = {
+          ok: false,
+          error_code: "targets_not_configured",
+          error: "已开启 iMessage 提醒，但还没有填写允许接收的联系人。请在本机配置目录的 app.env 写入 AH_IMESSAGE_WAKE_TARGETS（E.164 手机号或 Apple ID 邮箱，多个用逗号分隔），然后重启守护进程",
+        };
+      } else if (!message.startsWith("[A2A-WAKE]")) {
+        result = {
+          ok: false,
+          error_code: "invalid_message_prefix",
+          error: "拒绝发送非门铃前缀消息（必须以 [A2A-WAKE] 开头）",
+        };
+      } else if (!localTargets.has(normalizeWakeTarget(target))) {
+        result = {
+          ok: false,
+          error_code: "target_not_allowed",
+          error: "目标不在本机 AH_IMESSAGE_WAKE_TARGETS 白名单内",
+        };
+      } else {
+        result = await this.imessageSenderFn({
+          target,
+          message,
+          platform: this.platform,
+        });
+      }
+      if (!result.ok) {
+        this.logger.warn?.(`[device-daemon] 门铃提醒失败 (${agentId || wakeId}): ${result.error_code || ""} ${result.error || ""}`);
+      }
+      if (typeof this.client?.reportWakeResult === "function") {
+        try {
+          await this.client.reportWakeResult(this.deviceId, {
+            wake_id: wakeId,
+            agent_id: agentId,
+            ok: Boolean(result.ok),
+            error_code: result.error_code || "",
+            error: result.error || "",
+          });
+        } catch (err) {
+          this.logger.warn?.(`[device-daemon] 回报门铃结果失败: ${err?.message || err}`);
+        }
+      }
+    }
   }
 
   async runOnce() {
@@ -3402,6 +3599,7 @@ export class DeviceDaemon {
       mode: "full",
       activeTaskIds,
       seenSteerIds,
+      imessageWake: this._reportImessageWake(),
       signal: this._pollAbort.signal,
     });
     const pollDurationMs = Date.now() - pollStartedAt;
@@ -3522,6 +3720,7 @@ export class DeviceDaemon {
               mode: "control_only",
               activeTaskIds,
               seenSteerIds,
+              imessageWake: this._reportImessageWake(),
               signal: AbortSignal.any([this._pollAbort.signal, slotFreeAbort.signal]),
             });
             pollErrCount = 0;
@@ -3605,6 +3804,7 @@ export class DeviceDaemon {
                 mode: "control_only",
                 activeTaskIds,
                 seenSteerIds,
+                imessageWake: this._reportImessageWake(),
                 signal: AbortSignal.any([this._pollAbort.signal, partialSlotAbort.signal]),
               });
               await this._applyControlSignals(controlRes);

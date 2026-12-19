@@ -43,7 +43,7 @@ function sendClaimResponse(res, taskService, { taskId = null, claimant, agentIds
 }
 
 export async function handleTaskRoutes(ctx) {
-  const { req, res, url, method, pathname, actor, store, taskService, workflowService, broker } = ctx;
+  const { req, res, url, method, pathname, actor, store, taskService, workflowService, broker, wakeChannels } = ctx;
   let m;
   if (method === "GET" && pathname === "/api/v1/tasks") {
     const statesRaw = String(url.searchParams.get("states") || "").trim();
@@ -182,7 +182,7 @@ export async function handleTaskRoutes(ctx) {
       triggeredByActivityId: body.triggered_by_activity_id ?? body.triggeredByActivityId ?? null,
       notifyOnComplete: body.notify_on_complete !== undefined ? body.notify_on_complete : body.notifyOnComplete,
     });
-    const warnings = buildDispatchWarnings({ tasks: result.tasks, store, broker });
+    const warnings = buildDispatchWarnings({ tasks: result.tasks, store, broker, wakeChannels });
     return sendJson(res, 201, {
       ok: true,
       ...result,
@@ -408,7 +408,8 @@ export async function handleTaskRoutes(ctx) {
           actor,
           requireClaimTokenOnRetry: true,
         });
-        return sendJson(res, 200, { ok: true, task });
+        const pendingInboxCount = taskService.checkAgentInbox(actorId)?.pending_count ?? 0;
+        return sendJson(res, 200, { ok: true, task, pending_inbox_count: pendingInboxCount });
       }
       if (action === "fail") {
         const task = taskService.fail(taskId, {
@@ -420,7 +421,8 @@ export async function handleTaskRoutes(ctx) {
           actor,
           requireClaimTokenOnRetry: true,
         });
-        return sendJson(res, 200, { ok: true, task });
+        const pendingInboxCount = taskService.checkAgentInbox(actorId)?.pending_count ?? 0;
+        return sendJson(res, 200, { ok: true, task, pending_inbox_count: pendingInboxCount });
       }
       if (action === "ask") {
         const task = taskService.ask(taskId, {
@@ -435,7 +437,8 @@ export async function handleTaskRoutes(ctx) {
           actor,
           requireClaimTokenOnRetry: true,
         });
-        return sendJson(res, 200, { ok: true, task });
+        const pendingInboxCount = taskService.checkAgentInbox(actorId)?.pending_count ?? 0;
+        return sendJson(res, 200, { ok: true, task, pending_inbox_count: pendingInboxCount });
       }
       if (action === "auth") {
         const task = taskService.requestAuth(taskId, {
@@ -450,7 +453,8 @@ export async function handleTaskRoutes(ctx) {
           actor,
           requireClaimTokenOnRetry: true,
         });
-        return sendJson(res, 200, { ok: true, task });
+        const pendingInboxCount = taskService.checkAgentInbox(actorId)?.pending_count ?? 0;
+        return sendJson(res, 200, { ok: true, task, pending_inbox_count: pendingInboxCount });
       }
     }
 

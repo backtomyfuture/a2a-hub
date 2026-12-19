@@ -34,6 +34,7 @@ import { RunRuntime } from "./run-runtime.mjs";
 import { ScheduleService } from "./schedules.mjs";
 import { TaskService } from "./task-service.mjs";
 import { CapabilityTelemetry } from "./telemetry.mjs";
+import { WakeChannelScheduler } from "./wake-channels.mjs";
 import { WebhookDispatcher } from "./webhooks.mjs";
 import { WorkflowService } from "./workflow-service.mjs";
 import { DeviceDaemon } from "../client/device-daemon.mjs";
@@ -78,6 +79,7 @@ export function createInProcessDeviceClient({
   store,
   taskService,
   broker,
+  wakeChannels = null,
   fileStore,
   configDir,
   deviceId,
@@ -117,7 +119,21 @@ export function createInProcessDeviceClient({
         max_concurrent: clampMaxConcurrent(deviceMeta.max_concurrent, undefined),
       });
       if (!synced) throw makeHttpLikeError(404, "设备不存在", "not_found");
+      if (deviceMeta?.capabilities && typeof broker.setDeviceCapabilities === "function") {
+        broker.setDeviceCapabilities(devId, deviceMeta.capabilities);
+      }
       return { ok: true, ...synced };
+    },
+
+    async reportWakeResult(targetDeviceId, result = {}) {
+      const devId = String(targetDeviceId || deviceId);
+      if (devId !== deviceId) {
+        throw makeHttpLikeError(403, "无权上报其他设备唤醒结果", "forbidden");
+      }
+      if (wakeChannels && typeof wakeChannels.recordDeviceWakeResult === "function") {
+        return { ok: true, ...wakeChannels.recordDeviceWakeResult(devId, result) };
+      }
+      return { ok: true, recorded: false };
     },
 
     async pollDevice(targetDeviceId, {
@@ -128,6 +144,8 @@ export function createInProcessDeviceClient({
       active_task_ids = [],
       seenSteerIds = [],
       seen_steer_ids = [],
+      imessageWake = undefined,
+      imessage_wake = undefined,
       signal = null,
     } = {}) {
       if (signal?.aborted) throw makeAbortError();
@@ -135,6 +153,7 @@ export function createInProcessDeviceClient({
       if (devId !== deviceId) {
         throw makeHttpLikeError(403, "无权轮询其他设备", "forbidden");
       }
+      const resolvedImessageWake = imessageWake !== undefined ? imessageWake : imessage_wake;
       const res = await pollDeviceState({
         store,
         broker,
@@ -144,6 +163,7 @@ export function createInProcessDeviceClient({
         mode,
         activeTaskIds: Array.isArray(activeTaskIds) && activeTaskIds.length ? activeTaskIds : active_task_ids,
         seenSteerIds: Array.isArray(seenSteerIds) && seenSteerIds.length ? seenSteerIds : seen_steer_ids,
+        imessageWake: typeof resolvedImessageWake === "boolean" ? resolvedImessageWake : undefined,
         signal,
       });
       if (res.status === "not_found") throw makeHttpLikeError(404, "设备不存在", "not_found");
@@ -498,7 +518,6 @@ export async function startHubRuntime({
       ? Number(rawCoalesceMs)
       : undefined;
   const taskService = new TaskService(store, { findingCoalesceMs });
-  taskService.setCoordinatorDeps({ fileStore, broker, findingCoalesceMs });
   const workflowService = new WorkflowService(store, taskService, { fileStore });
   const runRuntime = new RunRuntime({
     store,
@@ -516,6 +535,16 @@ export async function startHubRuntime({
   const webhooks = new WebhookDispatcher(store, { hubUrlResolver: resolvePublicUrl });
   // 审批相关开关在控制台可改（写 app.env），每次使用时重读，无需重启
   const resolveEnv = () => loadAppEnvCached(configDir, env);
+  // 聊天类门铃（iMessage）与 Webhook 投递分路：Webhook 保持原样回调，互不接管。
+  const wakeChannels = new WakeChannelScheduler({
+    store,
+    broker,
+    webhooks,
+    taskService,
+    envResolver: resolveEnv,
+    logger,
+  });
+  taskService.setCoordinatorDeps({ fileStore, broker, wakeChannels, findingCoalesceMs });
   const approvalLinks = new ApprovalLinkService({
     store,
     serverSecret,
@@ -568,7 +597,7 @@ export async function startHubRuntime({
     logger,
   });
   const schedules = new ScheduleService(store, taskService, { workflowService, envResolver: resolveEnv, serverSecret, logger });
-  const healthMonitor = new HubHealthMonitor({ store, broker, envResolver: resolveEnv });
+  const healthMonitor = new HubHealthMonitor({ store, broker, wakeChannels, envResolver: resolveEnv });
 
   store.setChangeHook((event) => {
     if (
@@ -582,6 +611,7 @@ export async function startHubRuntime({
     }
     broker.publish(event);
     webhooks.handleEvent(event);
+    wakeChannels.handleEvent(event);
     notifier.handleEvent(event);
     feishuApproval.handleEvent(event);
   });
@@ -644,6 +674,7 @@ export async function startHubRuntime({
     oauthService,
     fileStore,
     webhooks,
+    wakeChannels,
     notifier,
     schedules,
     healthMonitor,
@@ -656,6 +687,7 @@ export async function startHubRuntime({
     hubUrlResolver: resolvePublicUrl,
     env: appEnv,
     processEnv: env,
+    envResolver: resolveEnv,
   });
 
   await new Promise((resolve, reject) => {
@@ -728,6 +760,11 @@ export async function startHubRuntime({
     } catch (err) {
       logger?.error?.(`[a2a-hub] health monitor tick failed: ${err?.message || err}`);
     }
+    void Promise.resolve()
+      .then(() => wakeChannels.tick())
+      .catch((err) => {
+        logger?.error?.(`[a2a-hub] wake channels tick failed: ${err?.message || err}`);
+      });
   }, 60_000);
   if (typeof staleTimer.unref === "function") staleTimer.unref();
 
@@ -784,6 +821,7 @@ export async function startHubRuntime({
           store,
           taskService,
           broker,
+          wakeChannels,
           fileStore,
           configDir,
           deviceId,
@@ -817,6 +855,7 @@ export async function startHubRuntime({
     clearInterval(maintenanceTimer);
     clearInterval(presenceTimer);
     taskService.coordinatorService?.stop?.();
+    wakeChannels.stop();
     schedules.abortInFlightChecks();
     fileRetention.stop();
     await feishuApproval.stop();
@@ -852,6 +891,7 @@ export async function startHubRuntime({
     oauthService,
     fileStore,
     webhooks,
+    wakeChannels,
     notifier,
     schedules,
     healthMonitor,
