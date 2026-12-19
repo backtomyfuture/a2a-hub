@@ -34,6 +34,32 @@ const CATEGORY_LABELS = {
   general: "通用任务",
 };
 
+function renderT3NativeControlSection(agent) {
+  const isT3 = String(agent?.platform || "").toLowerCase() === "t3" || String(agent?.worker_key || "").toLowerCase() === "t3";
+  if (!isT3) return "";
+  const ctl = agent?.metadata?.t3_native_control && typeof agent.metadata.t3_native_control === "object"
+    ? agent.metadata.t3_native_control
+    : null;
+  const enabled = Boolean(ctl?.enabled) || agent?.steer_mode === "native";
+  if (enabled) {
+    const exp = Number(ctl?.expires_at);
+    // Date 合法上限为 8.64e15，越界时 toISOString 会抛 RangeError 把整个抽屉渲染打崩。
+    const expText = Number.isFinite(exp) && exp > 0 && exp <= 8.64e15 ? new Date(exp).toISOString().slice(0, 10) : "";
+    return `<div class="stack-sm card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg)">
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <span class="pill pill-primary">原生控制已启用</span>
+        ${expText ? `<span class="muted" style="font-size:12px">到期 ${escapeHtml(expText)}</span>` : ""}
+      </div>
+    </div>`;
+  }
+  return `<div class="stack-sm card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg)">
+    <div class="row" style="gap:8px;flex-wrap:wrap">
+      <span class="pill">基础 CLI 模式</span>
+      <span class="muted" style="font-size:12px">未启用运行中纠偏。在该电脑执行 <span class="mono">ah workers auth t3</span></span>
+    </div>
+  </div>`;
+}
+
 function renderAgentTelemetrySection(agent) {
   const tel = agent?.telemetry;
   if (!tel || Number(tel.sample_count || 0) <= 0) return "";
@@ -194,6 +220,8 @@ export function renderAgentDrawer(root, refreshFn) {
               </div>`
             : ""
         }
+
+        ${renderT3NativeControlSection(agent)}
 
         ${
           agentConstraints.length

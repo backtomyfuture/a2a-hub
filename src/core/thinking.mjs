@@ -5,6 +5,7 @@ const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const THINKING_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
 const EMBEDDED_THINKING_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/i;
 const EMBEDDED_THINKING_PLATFORMS = new Set(["agy", "antigravity"]);
+const BOOLEAN_THINKING_OFF = new Set(["off", "none", "false", "disabled", "no", "0"]);
 
 // 判断模型 ID 是否已内嵌思考档位后缀（例如 agy 的 gemini-4-hydrogen-medium），避免与外部 --effort 冲突。
 export function isThinkingEmbeddedInModel(model, platformOrKey = "") {
@@ -112,9 +113,11 @@ export function buildThinkingArgs(thinkingSpec, level, { t3OptionSpec = null } =
       return { args: "", effectiveLevel: "", supported: false };
     }
     if (t3OptionSpec.type === "boolean") {
+      // 布尔型思考开关：off 类原词必须下发 false，不能被反转成开启。
+      const on = !BOOLEAN_THINKING_OFF.has(norm.toLowerCase());
       return {
-        args: `--option ${shellQuote(`${optKey}=true`)}`,
-        effectiveLevel: "true",
+        args: `--option ${shellQuote(`${optKey}=${on}`)}`,
+        effectiveLevel: String(on),
         supported: true,
       };
     }

@@ -562,6 +562,8 @@ export const KNOWN_CLIS = [
     approvalPolicy: "never",
     defaultModels: [],
     thinking: { mode: "t3-option" },
+    // CLI 薄客户端杀进程停不掉后台 thread；仅本机 T3 MCP 原生通道就绪后才动态升格为 native。
+    steerMode: "none",
     promptHint:
       "你是受 a2a-hub 调度的本地多 Agent 编排执行节点；请在 T3 Code 内部自行拆解并用本地子 Agent 完成任务后直接输出最终结果，切勿通过 a2a-hub / ah CLI / MCP 反向派单给中台或其他节点（尤其不得派给自己），以免形成调度循环。",
   },
@@ -2081,17 +2083,32 @@ export function mergeDiscoveredWorkers(
   return { workers, added, updated, repaired };
 }
 
+const STEER_MODES = new Set(["native", "restart", "none"]);
+
+function normalizeSteerMode(raw) {
+  const mode = String(raw || "").trim().toLowerCase();
+  return STEER_MODES.has(mode) ? mode : "";
+}
+
+function isT3WorkerLike(workerOrAgent) {
+  if (!workerOrAgent || typeof workerOrAgent !== "object") return false;
+  const spec = resolveWorkerCliSpec(workerOrAgent);
+  if (spec?.key === "t3") return true;
+  const platform = String(workerOrAgent.platform || "").trim().toLowerCase();
+  const key = String(workerOrAgent.key || workerOrAgent.worker_key || "").trim().toLowerCase();
+  return platform === "t3" || key === "t3";
+}
+
 // 按能力分档解析 Worker 运行中 steer 能力：
-// - native：支持持久化热流协议（ndjson-stdio / claude-stream-json），可直接向运行中进程注入纠偏帧；
-// - restart：支持 resume_command，可中断当前执行并在同一会话上以纠偏内容续跑；
-// - none：不支持会话续跑或热流，API 须显式拒绝而非静默吞掉。
+// - native：热流协议或已就绪的 T3 MCP 原生通道，可向运行中执行注入纠偏；
+// - restart：本地进程型 CLI 可中断当前执行并在同一会话上以纠偏内容续跑；
+// - none：薄客户端或无续跑能力，API 须显式拒绝而非静默吞掉。
+// 注意：resume_command 只表示多轮续聊，不能单独推导 restart（T3 CLI 即属此类）。
 export function resolveWorkerSteerMode(workerOrAgent) {
   if (!workerOrAgent || typeof workerOrAgent !== "object") return "none";
   const meta = workerOrAgent.metadata && typeof workerOrAgent.metadata === "object" ? workerOrAgent.metadata : {};
-  const explicit = String(workerOrAgent.steer_mode ?? meta.steer_mode ?? "").trim().toLowerCase();
-  if (explicit === "native" || explicit === "restart" || explicit === "none") {
-    return explicit;
-  }
+  const explicit = normalizeSteerMode(workerOrAgent.steer_mode ?? meta.steer_mode);
+  if (explicit) return explicit;
   const proto = String(
     workerOrAgent.warm_protocol ??
     workerOrAgent.transport_mode ??
@@ -2099,21 +2116,41 @@ export function resolveWorkerSteerMode(workerOrAgent) {
     meta.transport_mode ??
     ""
   ).trim().toLowerCase();
+  const nativeTransport = String(
+    workerOrAgent.native_transport ?? meta.native_transport ?? ""
+  ).trim().toLowerCase();
   if (
     proto === "claude-stream-json" ||
-    (proto === "ndjson-stdio" && Boolean(workerOrAgent.native_steer ?? meta.native_steer))
+    (proto === "ndjson-stdio" && Boolean(workerOrAgent.native_steer ?? meta.native_steer)) ||
+    // T3 MCP 就绪标记只对 T3 节点有效，防止元数据把其他节点伪造成 native。
+    (isT3WorkerLike(workerOrAgent) &&
+      (Boolean(workerOrAgent.t3_mcp_ready ?? meta.t3_mcp_ready) || nativeTransport === "t3-mcp"))
   ) {
     return "native";
   }
+  const spec = resolveWorkerCliSpec(workerOrAgent);
+  const specMode = normalizeSteerMode(spec?.steerMode);
+  // 必须先于 resume_command 判定，避免 T3 因带续聊模板被误标为 restart。
+  if (specMode) return specMode;
   const resumeCmd = String(workerOrAgent.resume_command ?? meta.resume_command ?? "").trim();
   if (resumeCmd) {
     return "restart";
   }
-  const spec = resolveWorkerCliSpec(workerOrAgent);
   if (spec && String(spec.resumeCommand || "").trim()) {
     return "restart";
   }
   return "none";
+}
+
+function resolveT3NativeControlMeta(t3McpStatus) {
+  const ready = Boolean(t3McpStatus?.ready);
+  const expiresAt = Number(t3McpStatus?.expires_at);
+  const reason = String(t3McpStatus?.reason || "").trim();
+  return {
+    enabled: ready,
+    ...(ready && Number.isFinite(expiresAt) && expiresAt > 0 ? { expires_at: expiresAt } : {}),
+    ...(!ready && reason ? { reason } : {}),
+  };
 }
 
 // 始终实时探测本地 CLI 配置文件并返回同步载荷；绝不携带 default_model / default_thinking，守住中台 SSOT 单向边界。
@@ -2131,6 +2168,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     workspaces = undefined,
     trustedFoldersResult = null,
     workspaceEdit = undefined,
+    t3McpStatus = null,
   } = opts || {};
   const scriptMode = isScriptWorker(worker);
   const spec = scriptMode ? null : resolveWorkerCliSpec(worker);
@@ -2160,7 +2198,18 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     delete baseMeta.worker_kind;
     delete baseMeta.args_schema;
     delete baseMeta.output_mode;
-    baseMeta.steer_mode = resolveWorkerSteerMode(worker);
+    if (isT3WorkerLike(worker)) {
+      const explicitSteer = normalizeSteerMode(worker.steer_mode);
+      const ready = Boolean(t3McpStatus?.ready);
+      // 用户在 workers.json 写死 steer_mode 时尊重覆盖；否则按本机 MCP 就绪态动态升降。
+      baseMeta.steer_mode = explicitSteer || (ready ? "native" : "none");
+      baseMeta.t3_native_control = resolveT3NativeControlMeta(t3McpStatus);
+      delete baseMeta.t3_mcp_ready;
+      delete baseMeta.access_token;
+    } else {
+      delete baseMeta.t3_native_control;
+      baseMeta.steer_mode = resolveWorkerSteerMode(worker);
+    }
   }
   if (commandError !== undefined) {
     const cleanErr = sanitizeCommandError(commandError);

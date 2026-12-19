@@ -18,6 +18,7 @@ import {
   validateWorkerCommand,
   whichBinary,
 } from "../core/config.mjs";
+import { inspectT3McpStatus } from "../core/t3-mcp-auth.mjs";
 import { inspectInstalledService, resolveStableNodeExec, sameExecPath } from "../core/node-runtime.mjs";
 import { buildProcEnv, resolveNodeCmdShim, splitCommandLine } from "../core/proc.mjs";
 import { readServerSecret } from "../core/server-secret.mjs";
@@ -263,6 +264,29 @@ export async function runDoctor({
     }
 
     const enabledT3Workers = enabledWorkers.filter(isT3Worker);
+    if (enabledT3Workers.length > 0) {
+      const mcpStatus = inspectT3McpStatus({
+        configDir,
+        homeDir,
+        env,
+        worker: enabledT3Workers[0],
+        fsImpl,
+      });
+      if (mcpStatus.ready) {
+        const remainMs = Number(mcpStatus.expires_at) - Date.now();
+        const remainDays = remainMs / 86_400_000;
+        push("OK", `T3 原生控制已启用，凭据剩余约 ${Math.max(0, remainDays).toFixed(1)} 天`);
+        if (remainDays < 3) {
+          push("WARN", "T3 MCP 授权将在 3 天内到期，请重新执行 ah workers auth t3 续期");
+        }
+      } else if (mcpStatus.reason === "expired" || mcpStatus.expired) {
+        push("WARN", "T3 MCP 授权已过期，请重新运行 ah workers auth t3 以恢复运行中纠偏与中止");
+      } else if (mcpStatus.reason === "server_offline") {
+        push("WARN", "T3 MCP 已授权但本机 T3 Code 服务当前离线，steer_mode 将保持 none");
+      } else {
+        push("INFO", "当前为 CLI 基础模式，不支持运行中纠偏/中止；执行 ah workers auth t3 可开启原生控制");
+      }
+    }
     if (enabledT3Workers.length > 0) {
       const trustedRes = loadT3TrustedFolders({ homeDir, env, platform, fsImpl });
       if (trustedRes.status === "absent") {

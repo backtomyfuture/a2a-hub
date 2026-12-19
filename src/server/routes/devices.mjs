@@ -19,7 +19,9 @@ import {
   resolveSpecBinary,
   sanitizeSlug,
   saveWorkersJson,
+  isT3Worker,
 } from "../../core/config.mjs";
+import { inspectT3McpStatus } from "../../core/t3-mcp-auth.mjs";
 import { capabilityFieldsFromSync } from "../../core/capabilities.mjs";
 import {
   capabilityCardForWorker,
@@ -76,6 +78,11 @@ function saveWorkersJsonIfChanged(configDir, workers) {
 }
 
 // 并发探测本机 Worker 的实时模型目录与配置文件状态；只刷新能力快照，绝不修改 default_model / default_thinking。
+function t3McpSyncOpt(worker, { configDir, env, homeDir } = {}) {
+  if (!isT3Worker(worker) || !configDir) return {};
+  return { t3McpStatus: inspectT3McpStatus({ configDir, env, homeDir, worker }) };
+}
+
 async function probeLocalWorkersCapabilities({
   store,
   devId,
@@ -83,13 +90,15 @@ async function probeLocalWorkersCapabilities({
   targetWorkerKey = "",
   env = process.env,
   homeDir = os.homedir(),
+  configDir = "",
 }) {
   const list = Array.isArray(workers) ? workers : [];
   const entries = await Promise.all(
     list.map(async (w) => {
       if (!w || !w.key) return null;
+      const t3Opt = t3McpSyncOpt(w, { configDir, env, homeDir });
       if (targetWorkerKey && w.key !== targetWorkerKey) {
-        return buildValidatedWorkerSyncEntry(w, { env, omitCapabilityCard: true });
+        return buildValidatedWorkerSyncEntry(w, { env, omitCapabilityCard: true, ...t3Opt });
       }
 
       const spec = resolveWorkerCliSpec(w);
@@ -105,9 +114,9 @@ async function probeLocalWorkersCapabilities({
       }
       const card = capabilityCardForWorker(w, { probe });
       if (!isNonEmptyCapabilityCard(card)) {
-        return buildValidatedWorkerSyncEntry(w, { env, omitCapabilityCard: true });
+        return buildValidatedWorkerSyncEntry(w, { env, omitCapabilityCard: true, ...t3Opt });
       }
-      return buildValidatedWorkerSyncEntry(w, { env, capabilityCard: card });
+      return buildValidatedWorkerSyncEntry(w, { env, capabilityCard: card, ...t3Opt });
     })
   );
   return entries.filter(Boolean);
@@ -289,7 +298,7 @@ export async function handleDeviceRoutes(ctx) {
       const existing = loadWorkersJson(configDir);
       const merged = mergeDiscoveredWorkers(existing, discovered, { force: Boolean(body.force), repairBroken: true });
       // 本机扫描后同步刷新已有 Worker 的实时能力（不覆盖中台 default_model / default_thinking）
-      const syncEntries = await probeLocalWorkersCapabilities({ store, devId, workers: merged.workers, env: routeEnv });
+      const syncEntries = await probeLocalWorkersCapabilities({ store, devId, workers: merged.workers, env: routeEnv, configDir });
       if (merged.added.length || merged.updated.length || merged.repaired.length || syncEntries.length || !fs.existsSync(path.join(configDir, "workers.json"))) {
         saveWorkersJsonIfChanged(configDir, merged.workers);
       }
@@ -327,7 +336,7 @@ export async function handleDeviceRoutes(ctx) {
       if (workerKey && !workers.some((w) => w && w.key === workerKey)) {
         return sendError(res, 404, `Worker 不存在: ${workerKey}`, "worker_not_found");
       }
-      const syncEntries = await probeLocalWorkersCapabilities({ store, devId, workers, targetWorkerKey: workerKey, env: routeEnv });
+      const syncEntries = await probeLocalWorkersCapabilities({ store, devId, workers, targetWorkerKey: workerKey, env: routeEnv, configDir });
       if (workers.length > 0 || fs.existsSync(path.join(configDir, "workers.json"))) {
         saveWorkersJsonIfChanged(configDir, workers);
       }
@@ -423,7 +432,7 @@ export async function handleDeviceRoutes(ctx) {
     const idx = workers.findIndex((w) => w && w.key === workerKey);
     if (idx < 0) return sendError(res, 404, `Worker 不存在: ${workerKey}`, "worker_not_found");
 
-    const syncEntries = await probeLocalWorkersCapabilities({ store, devId, workers, targetWorkerKey: workerKey, env: routeEnv });
+    const syncEntries = await probeLocalWorkersCapabilities({ store, devId, workers, targetWorkerKey: workerKey, env: routeEnv, configDir });
     saveWorkersJsonIfChanged(configDir, workers);
     store.syncDeviceWorkers(devId, syncEntries, {});
     const targetEntry = syncEntries.find((e) => e.key === workerKey);
@@ -543,7 +552,7 @@ export async function handleDeviceRoutes(ctx) {
       // 先在内存中校验新同步卡片与默认模型/思考等级，失败时严禁写 workers.json 或 hub.db
       if (explicitDefaultModel || defaultThinking) {
         const existingAgent = store.getAgent(`${devId}--${key}`);
-        const previewEntry = buildValidatedWorkerSyncEntry(localWorkerDisk, { env: routeEnv });
+        const previewEntry = buildValidatedWorkerSyncEntry(localWorkerDisk, { env: routeEnv, ...t3McpSyncOpt(localWorkerDisk, { configDir, env: routeEnv }) });
         const cardFields = capabilityFieldsFromSync(previewEntry, {
           platform: localWorkerDisk.platform,
           key,
@@ -573,7 +582,7 @@ export async function handleDeviceRoutes(ctx) {
       saveWorkersJson(configDir, workers);
       let synced = store.syncDeviceWorkers(
         devId,
-        workers.map((w) => buildValidatedWorkerSyncEntry(w, { env: routeEnv })),
+        workers.map((w) => buildValidatedWorkerSyncEntry(w, { env: routeEnv, ...t3McpSyncOpt(w, { configDir, env: routeEnv }) })),
         {}
       );
       if (explicitDefaultModel || defaultThinking) {

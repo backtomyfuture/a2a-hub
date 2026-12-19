@@ -141,8 +141,8 @@ const HELP_COMMANDS = {
       只读自检配置、权限、本地 CLI 与 Hub 连通性`,
   agents: `  ah agents [list [--json] [--enabled] [--online] [--category <coding|research|review|browser|quick|general>] | pause <id> | resume <id>]
       说明：--category 仅切换文本输出中优先展示的类别遥测统计，不过滤 Agent 列表`,
-  workers: `  ah workers <list | scan [--probe-models] | add | remove> [...]
-      管理本机 workers.json 可执行 Worker 列表（支持 --kind script [--output-mode json|text] [--args-schema <json|@file>] [--approval never|always] [--test [--test-inputs <json|@file>]]）`,
+  workers: `  ah workers <list | scan [--probe-models] | add | remove | auth t3 [--status | --revoke]> [...]
+      管理本机 workers.json 可执行 Worker 列表（支持 --kind script [--output-mode json|text] [--args-schema <json|@file>] [--approval never|always] [--test [--test-inputs <json|@file>]]）；auth t3 用于本机 T3 MCP 一键授权/查看/撤销`,
   task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
       创建/接力任务支持 [--inputs <json|@file>] [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
   workflow: `  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
@@ -567,6 +567,7 @@ async function main() {
       formatWorkerListLine,
       prepareAddWorkerEntry,
       runScriptWorkerDryTest,
+      runT3WorkersAuth,
     } = workerCliMod;
     const sub = flags._[1] || "list";
     const workers = loadWorkersJson(configDir);
@@ -673,6 +674,11 @@ async function main() {
         );
       }
       return 0;
+    }
+    if (sub === "auth") {
+      const target = String(flags._[2] || "").trim().toLowerCase();
+      if (target !== "t3") throw new Error("用法: ah workers auth t3 [--worker <key>] [--status | --revoke]");
+      return await runT3WorkersAuth({ configDir, flags });
     }
     if (sub === "remove" || sub === "rm" || sub === "delete") {
       const key = String(flags.key || flags._[2] || "").trim();
