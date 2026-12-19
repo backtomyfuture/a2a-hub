@@ -18,9 +18,12 @@ import {
 } from "../src/core/wake-channels.mjs";
 import { DeviceDaemon, resolveImessageWakeEnabled, sendMacImessage } from "../src/client/device-daemon.mjs";
 import { handleAgentRoutes } from "../src/server/routes/agents.mjs";
+import { createInProcessDeviceClient } from "../src/core/hub-runtime.mjs";
 import { handleDeviceRoutes } from "../src/server/routes/devices.mjs";
 import { handleTaskRoutes } from "../src/server/routes/tasks.mjs";
 import { HubStore } from "../src/store/db.mjs";
+import { renderAgentDrawer } from "../src/web/components/agent-drawer.js";
+import { setState } from "../src/web/state.js";
 
 function makeTempDir(prefix = "ah-wake-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -930,6 +933,443 @@ test("T12 (P1-4 / P1-6 / P1-7 & 越权回归): reachable 校验设备能力与�
     assert.ok(capturedArgs.includes("--"));
     assert.equal(capturedArgs[capturedArgs.length - 2], "+8613800138000");
     assert.equal(capturedArgs[capturedArgs.length - 1], "[A2A-WAKE] hello");
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("T13 (P0-2 回归): Hub 重启清空能力快照后，仅通过 pollDevice / pollDeviceState 随行参数恢复 imessage_wake_enabled 与 reachable=true", async () => {
+  const ctx = createTestEnv();
+  try {
+    const now = Date.now();
+    ctx.store.touchAgentSeen("cloud-instinct", now - 10 * 3600_000, 0);
+    const ag = ctx.store.getAgent("cloud-instinct");
+    const devMap = new Map(ctx.store.listDevices().map((d) => [d.id, d]));
+
+    // 模拟 Hub 重启清空内存能力 Map（不调用 syncDeviceWorkers）
+    ctx.broker._deviceCapabilities.clear();
+    assert.equal(Boolean(ctx.broker.getDeviceCapabilities("mac-mini")?.imessage_wake_enabled), false);
+    assert.equal(
+      ctx.broker.isAgentReachable(ag, devMap, now, ctx.wakeChannels),
+      false,
+      "Hub 重启后尚未收到轮询前 reachable 应为 false"
+    );
+
+    // 路径 A：远端 Mac 通过 HTTP GET /api/v1/devices/:id/poll?imessage_wake=1 随行上报
+    const pollHttpRes = await ctx.callRoute(handleDeviceRoutes, {
+      method: "GET",
+      pathname: "/api/v1/devices/mac-mini/poll?imessage_wake=1&timeout=0&mode=control_only",
+      actor: { kind: "device", id: "mac-mini" },
+    });
+    assert.equal(pollHttpRes.status, 200);
+    assert.equal(ctx.broker.getDeviceCapabilities("mac-mini").imessage_wake_enabled, true);
+    assert.equal(
+      ctx.broker.isAgentReachable(ag, new Map(ctx.store.listDevices().map((d) => [d.id, d])), Date.now(), ctx.wakeChannels),
+      true,
+      "HTTP 长轮询随行上报后应自动恢复 reachable=true"
+    );
+
+    // 路径 B：同进程 createInProcessDeviceClient.pollDevice 透传 imessageWake
+    ctx.broker._deviceCapabilities.clear();
+    assert.equal(Boolean(ctx.broker.getDeviceCapabilities("mac-mini")?.imessage_wake_enabled), false);
+    const inProcClient = createInProcessDeviceClient({
+      store: ctx.store,
+      taskService: ctx.taskService,
+      broker: ctx.broker,
+      wakeChannels: ctx.wakeChannels,
+      configDir: ctx.dir,
+      deviceId: "mac-mini",
+    });
+    await inProcClient.pollDevice("mac-mini", {
+      since: 0,
+      timeout: 0,
+      mode: "control_only",
+      imessageWake: true,
+    });
+    assert.equal(ctx.broker.getDeviceCapabilities("mac-mini").imessage_wake_enabled, true);
+    assert.equal(
+      ctx.broker.isAgentReachable(ag, new Map(ctx.store.listDevices().map((d) => [d.id, d])), Date.now(), ctx.wakeChannels),
+      true,
+      "同进程 pollDevice 随行上报后应自动恢复 reachable=true"
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("T14 (P0-1 回归): tick() unacked_retry 补发遇离线或 macos_permission_denied 失败时不回滚重试计数，杜绝 60s 重试风暴", async () => {
+  // 场景 A：超时补发时设备离线失败
+  const ctxA = createTestEnv({ retryAfterMin: 5 });
+  try {
+    const baseNow = Date.now();
+    ctxA.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: ["cloud-instinct"],
+      title: "离线补发失败测试",
+      inputText: "retry offline test",
+    });
+    assert.equal(ctxA.broker.consumeDeviceWakes("mac-mini").length, 1, "首次门铃应成功");
+
+    // 6 分钟后设备离线，tick() 唯一一次补发失败
+    const t1 = baseNow + 6 * 60_000;
+    ctxA.store.touchDeviceSeen("mac-mini", t1 - 3600_000, 0);
+    await ctxA.wakeChannels.tick(t1);
+    assert.equal(ctxA.broker.consumeDeviceWakes("mac-mini").length, 0);
+
+    // 即使随后设备恢复在线并多次推进时间调用 tick()，也不得再次循环补发
+    for (let step = 1; step <= 3; step += 1) {
+      const tn = t1 + step * 6 * 60_000;
+      ctxA.store.touchDeviceSeen("mac-mini", tn, 0);
+      await ctxA.wakeChannels.tick(tn);
+      assert.equal(ctxA.broker.consumeDeviceWakes("mac-mini").length, 0, `第 ${step} 次后续 tick 不得重复补发`);
+    }
+    const healthA = ctxA.wakeChannels.getAgentWakeHealth(ctxA.store.getAgent("cloud-instinct"), t1 + 18 * 60_000);
+    assert.equal(healthA.unacked_retry_count, 1, "unacked_retry_count 必须保留为 1");
+    assert.equal(healthA.status, "degraded", "健康态必须保持 degraded 标黄");
+  } finally {
+    ctxA.cleanup();
+  }
+
+  // 场景 B：超时补发已入队但设备异步回传 macos_permission_denied
+  const ctxB = createTestEnv({ retryAfterMin: 5 });
+  try {
+    const baseNow = Date.now();
+    ctxB.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: ["cloud-instinct"],
+      title: "拒权补发失败测试",
+      inputText: "retry perm denied test",
+    });
+    assert.equal(ctxB.broker.consumeDeviceWakes("mac-mini").length, 1, "首次门铃应成功");
+
+    const t1 = baseNow + 6 * 60_000;
+    ctxB.store.touchDeviceSeen("mac-mini", t1, 0);
+    await ctxB.wakeChannels.tick(t1);
+    const retryWakes = ctxB.broker.consumeDeviceWakes("mac-mini");
+    assert.equal(retryWakes.length, 1, "首次超时应下发唯一一次补发");
+
+    ctxB.wakeChannels.recordDeviceWakeResult("mac-mini", {
+      wake_id: retryWakes[0].wake_id,
+      agent_id: "cloud-instinct",
+      ok: false,
+      error_code: "macos_permission_denied",
+      error: "Not authorized to send Apple events to Messages",
+    });
+
+    // 后续多次推进时间调用 tick() 必须保持静默
+    for (let step = 1; step <= 3; step += 1) {
+      const tn = t1 + step * 6 * 60_000;
+      ctxB.store.touchDeviceSeen("mac-mini", tn, 0);
+      await ctxB.wakeChannels.tick(tn);
+      assert.equal(ctxB.broker.consumeDeviceWakes("mac-mini").length, 0, `拒权后第 ${step} 次 tick 不得重复补发`);
+    }
+    const healthB = ctxB.wakeChannels.getAgentWakeHealth(ctxB.store.getAgent("cloud-instinct"), t1 + 18 * 60_000);
+    assert.equal(healthB.unacked_retry_count, 1, "拒权失败后 unacked_retry_count 必须保留为 1");
+    assert.equal(healthB.status, "degraded", "拒权失败后健康态必须保持 degraded");
+  } finally {
+    ctxB.cleanup();
+  }
+});
+
+test("T15 (P1-2 回归): consumeDeviceWakes 附带正整数 remaining_ttl_ms，DeviceDaemon 跨机时钟偏差不误判 expired", async () => {
+  const ctx = createTestEnv();
+  try {
+    ctx.broker.requestDeviceWake(
+      "mac-mini",
+      {
+        wake_id: "wk_ttl_check",
+        agent_id: "cloud-instinct",
+        channel: "imessage",
+        target: "+8613800138000",
+        message: "[A2A-WAKE] clock skew check",
+      },
+      { ttlMs: 120_000 }
+    );
+    const wakes = ctx.broker.consumeDeviceWakes("mac-mini");
+    assert.equal(wakes.length, 1);
+    assert.equal(typeof wakes[0].remaining_ttl_ms, "number");
+    assert.ok(Number.isInteger(wakes[0].remaining_ttl_ms) && wakes[0].remaining_ttl_ms > 0, "应附带正整数 remaining_ttl_ms");
+
+    const sentCalls = [];
+    const reported = [];
+    const daemon = new DeviceDaemon({
+      configDir: ctx.dir,
+      deviceId: "mac-mini",
+      hubUrl: "http://127.0.0.1:8787",
+      platform: "darwin",
+      imessageWakeEnabled: true,
+      env: {},
+      imessageSenderFn: async (opts) => {
+        sentCalls.push(opts);
+        return { ok: true };
+      },
+      client: {
+        async reportWakeResult(_id, res) {
+          reported.push(res);
+        },
+      },
+      logger: { warn() {}, error() {}, log() {} },
+    });
+
+    // 模拟本机时钟比 Hub 快 5 分钟：expires_at 早于本机 Date.now()，但 remaining_ttl_ms > 0
+    await daemon._handlePendingWakes([
+      {
+        wake_id: "wk_skew_1",
+        agent_id: "cloud-instinct",
+        channel: "imessage",
+        target: "+8613800138000",
+        message: "[A2A-WAKE] skew ok",
+        expires_at: Date.now() - 300_000,
+        remaining_ttl_ms: 90_000,
+      },
+    ]);
+    assert.equal(sentCalls.length, 1, "remaining_ttl_ms > 0 时应正常发送而非误判 expired");
+    assert.equal(reported.length, 1);
+    assert.equal(reported[0].ok, true);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("T16 (P1-1 & P1-3 回归): app.env 白名单读取（含邮箱大小写不敏感）、envResolver 飞书白名单与 agent-drawer 渲染/保存回归", async () => {
+  const ctx = createTestEnv();
+  try {
+    // 1. P1-3: DeviceDaemon 从 app.env 读取 AH_IMESSAGE_WAKE_TARGETS 且邮箱大小写不敏感匹配
+    fs.writeFileSync(
+      path.join(ctx.dir, "app.env"),
+      "AH_IMESSAGE_WAKE_TARGETS=Bot@iCloud.com,+8613800138000\n",
+      { mode: 0o600 }
+    );
+    const sentTargets = [];
+    const reported = [];
+    const daemon = new DeviceDaemon({
+      configDir: ctx.dir,
+      deviceId: "mac-mini",
+      hubUrl: "http://127.0.0.1:8787",
+      platform: "darwin",
+      imessageWakeEnabled: true,
+      env: {},
+      imessageSenderFn: async ({ target }) => {
+        sentTargets.push(target);
+        return { ok: true };
+      },
+      client: {
+        async reportWakeResult(_id, res) {
+          reported.push(res);
+        },
+      },
+      logger: { warn() {}, error() {}, log() {} },
+    });
+    await daemon._handlePendingWakes([
+      {
+        wake_id: "wk_allow_email",
+        agent_id: "cloud-instinct",
+        channel: "imessage",
+        target: "bot@icloud.com",
+        message: "[A2A-WAKE] case-insensitive ok",
+        remaining_ttl_ms: 60_000,
+      },
+      {
+        wake_id: "wk_deny_email",
+        agent_id: "cloud-instinct",
+        channel: "imessage",
+        target: "stranger@icloud.com",
+        message: "[A2A-WAKE] should reject",
+        remaining_ttl_ms: 60_000,
+      },
+    ]);
+    assert.deepEqual(sentTargets, ["bot@icloud.com"], "app.env 白名单应对邮箱大小写不敏感放行，并拒绝白名单外目标");
+    assert.equal(reported.length, 2);
+    assert.equal(reported[0].ok, true);
+    assert.equal(reported[1].ok, false);
+    assert.equal(reported[1].error_code, "target_not_allowed");
+
+    // 2. P1-3: WakeChannelScheduler 通过 envResolver 识别飞书白名单，且 /agents/register 也复用 envResolver
+    const dynamicEnv = { AH_FEISHU_WAKE_ALLOWLIST: "oc_feishu_from_app_env" };
+    const schedWithEnv = new WakeChannelScheduler({
+      store: ctx.store,
+      broker: ctx.broker,
+      webhooks: { async sendToAgent() { return { ok: true }; } },
+      taskService: ctx.taskService,
+      envResolver: () => dynamicEnv,
+      logger: { warn() {}, error() {}, log() {} },
+    });
+    const allowedFeishuAgent = {
+      id: "feishu-ok",
+      enabled: true,
+      metadata: { wake: { enabled: true, type: "feishu", target: "oc_feishu_from_app_env" } },
+    };
+    const deniedFeishuAgent = {
+      id: "feishu-bad",
+      enabled: true,
+      metadata: { wake: { enabled: true, type: "feishu", target: "oc_feishu_stranger" } },
+    };
+    assert.equal(schedWithEnv.resolveEffectiveWakeConfig(allowedFeishuAgent)?.target, "oc_feishu_from_app_env");
+    assert.equal(schedWithEnv.resolveEffectiveWakeConfig(deniedFeishuAgent), null);
+    schedWithEnv.stop();
+
+    const runAgentRouteWithEnvResolver = async (method, pathname, body) => {
+      const req = makeMockReq(method, pathname, body);
+      const res = makeMockRes();
+      const url = new URL(`http://127.0.0.1:8787${pathname}`);
+      await handleAgentRoutes({
+        req,
+        res,
+        url,
+        method,
+        pathname: url.pathname,
+        actor: { kind: "owner", id: "owner" },
+        store: ctx.store,
+        taskService: ctx.taskService,
+        broker: ctx.broker,
+        wakeChannels: ctx.wakeChannels,
+        configDir: ctx.dir,
+        hubDeviceId: "",
+        getHubUrl: () => "http://127.0.0.1:8787",
+        formatAgentsPublicList: () => [],
+        env: {},
+        envResolver: () => dynamicEnv,
+      });
+      return { status: res.statusCode, body: res.json() };
+    };
+    const regAllowed = await runAgentRouteWithEnvResolver("POST", "/api/v1/agents/register", {
+      id: "cloud-instinct",
+      metadata: { wake: { enabled: true, type: "feishu", target: "oc_feishu_from_app_env" } },
+    });
+    assert.equal(regAllowed.status, 200, "/agents/register 必须通过 envResolver 识别 app.env 飞书白名单");
+    const regDenied = await runAgentRouteWithEnvResolver("POST", "/api/v1/agents/register", {
+      id: "cloud-instinct",
+      metadata: { wake: { enabled: true, type: "feishu", target: "oc_feishu_stranger" } },
+    });
+    assert.equal(regDenied.status, 400, "不在 envResolver 白名单内的飞书目标必须被拒绝");
+
+    // 3. P1-1: agent-drawer 渲染不回弹 & 编辑存量 legacy_webhook 节点无关字段时不写入 patch.wake
+    const prevFetch = globalThis.fetch;
+    const prevDocument = globalThis.document;
+    const prevFormData = globalThis.FormData;
+    const patchCalls = [];
+    const makeEl = () => {
+      const listeners = new Map();
+      return {
+        value: "",
+        disabled: false,
+        innerHTML: "",
+        textContent: "",
+        classList: { toggle() {}, add() {}, remove() {} },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        async dispatch(type, ev = {}) {
+          const snapshot = [...(listeners.get(type) || [])];
+          for (const fn of snapshot) {
+            await fn({ target: this, currentTarget: this, preventDefault() {}, ...ev });
+          }
+        },
+      };
+    };
+    globalThis.document = {
+      getElementById: () => null,
+      querySelector: () => null,
+      createElement: () => makeEl(),
+      body: { appendChild() {} },
+    };
+    globalThis.fetch = async (url, opts = {}) => {
+      patchCalls.push({ url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+
+    try {
+      // 3a: 已有 webhook_url 且显式 wake: { enabled: false } -> 打开抽屉应停留在「定时检查」而非回弹开启
+      const disabledWakeAgent = {
+        id: "legacy-disabled",
+        name: "Legacy Disabled",
+        kind: "agent",
+        role: "worker",
+        platform: "generic-http",
+        enabled: true,
+        online: false,
+        webhook_url: "https://example.com/hook",
+        webhook_header: "X-A2A-Signature",
+        metadata: { wake: { enabled: false } },
+      };
+      setState({
+        selectedAgentId: "legacy-disabled",
+        state: { agents: [disabledWakeAgent], devices: [], tasks: [] },
+      });
+      const rootDisabled = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
+      renderAgentDrawer(rootDisabled, async () => {});
+      assert.ok(
+        rootDisabled.innerHTML.includes('<option value="poll" selected>定时检查</option>'),
+        "wake.enabled=false 时不得因存在 webhook_url 回弹到开启提醒"
+      );
+      assert.equal(
+        rootDisabled.innerHTML.includes('id="drawer-test-wake"'),
+        false,
+        "wake.enabled=false 时不应显示测试提醒按钮"
+      );
+
+      // 3b: 无显式 metadata.wake 的存量 webhook 节点编辑无关字段保存时，不得新增 patch.wake 破坏 legacy_webhook
+      const legacyWebhookAgent = {
+        id: "legacy-pure",
+        name: "Legacy Pure",
+        kind: "agent",
+        role: "worker",
+        platform: "generic-http",
+        enabled: true,
+        online: true,
+        webhook_url: "https://example.com/hook",
+        webhook_header: "X-A2A-Signature",
+        metadata: {},
+      };
+      setState({
+        selectedAgentId: "legacy-pure",
+        state: { agents: [legacyWebhookAgent], devices: [], tasks: [] },
+      });
+      const formEl = makeEl();
+      const rootLegacy = {
+        innerHTML: "",
+        querySelector: (sel) => (sel === "#drawer-agent-form" ? formEl : null),
+        querySelectorAll: () => [],
+      };
+      renderAgentDrawer(rootLegacy, async () => {});
+      assert.ok(
+        rootLegacy.innerHTML.includes('<option value="wake" selected>有任务时提醒它（推荐）</option>'),
+        "无显式 metadata.wake 的存量 webhook 节点仍应展示为提醒开启"
+      );
+      globalThis.FormData = class {
+        constructor() {
+          this.map = new Map([
+            ["name", "Legacy Pure"],
+            ["summary", ""],
+            ["note", "仅修改私人备注"],
+            ["role", "worker"],
+            ["approval_policy", "never"],
+            ["default_model", ""],
+            ["default_thinking", ""],
+            ["wake_mode", "wake"],
+            ["wake_type", "webhook"],
+            ["webhook_url", "https://example.com/hook"],
+            ["webhook_header", "X-A2A-Signature"],
+            ["webhook_secret", ""],
+          ]);
+        }
+        get(k) { return this.map.get(k) ?? null; }
+      };
+      await formEl.dispatch("submit");
+      assert.equal(patchCalls.length, 1);
+      assert.equal(patchCalls[0].method, "PATCH");
+      assert.equal(patchCalls[0].body.note, "仅修改私人备注");
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(patchCalls[0].body, "wake"),
+        false,
+        "编辑存量 legacy_webhook 节点无关字段时严禁写入 patch.wake"
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+      globalThis.document = prevDocument;
+      globalThis.FormData = prevFormData;
+    }
   } finally {
     ctx.cleanup();
   }

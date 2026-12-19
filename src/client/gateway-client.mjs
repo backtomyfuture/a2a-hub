@@ -198,7 +198,7 @@ export class GatewayClient {
     return this.post(`/api/v1/devices/${encodeURIComponent(deviceId)}/wake-results`, result, opts);
   }
 
-  pollDevice(deviceId, { since = 0, timeout = 35, mode = "full", activeTaskIds = [], seenSteerIds = [], signal = null } = {}) {
+  pollDevice(deviceId, { since = 0, timeout = 35, mode = "full", activeTaskIds = [], seenSteerIds = [], imessageWake = undefined, signal = null } = {}) {
     const qs = new URLSearchParams({ since: String(since), timeout: String(timeout) });
     if (mode && mode !== "full") {
       qs.set("mode", String(mode));
@@ -210,6 +210,9 @@ export class GatewayClient {
     if (Array.isArray(seenSteerIds) && seenSteerIds.length > 0) {
       const cleanSteers = seenSteerIds.slice(0, 128).map((id) => String(id || "").trim()).filter(Boolean);
       if (cleanSteers.length > 0) qs.set("seen_steer_ids", cleanSteers.join(","));
+    }
+    if (imessageWake !== undefined && imessageWake !== null) {
+      qs.set("imessage_wake", imessageWake ? "1" : "0");
     }
     return this.get(`/api/v1/devices/${encodeURIComponent(deviceId)}/poll?${qs}`, {
       timeoutMs: (timeout + 15) * 1000,

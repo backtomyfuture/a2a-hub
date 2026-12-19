@@ -61,6 +61,7 @@ export async function handleAgentRoutes(ctx) {
     req, res, url, method, pathname, actor,
     store, taskService, broker, webhooks, wakeChannels, configDir, hubDeviceId, getHubUrl, formatAgentsPublicList,
   } = ctx;
+  const routeEnv = typeof ctx.envResolver === "function" ? ctx.envResolver() : (ctx.env || process.env);
   let m;
   if (method === "GET" && pathname === "/api/v1/templates") {
     if (!requireOwner(res, actor)) return true;
@@ -102,7 +103,8 @@ export async function handleAgentRoutes(ctx) {
       const wakeChk = normalizeWakeConfig(rawWakeInput, {
         store,
         webhookUrl,
-        allowedFeishuTargets: collectRegisteredFeishuTargets({ store, env: ctx.env || process.env }),
+        env: routeEnv,
+        allowedFeishuTargets: collectRegisteredFeishuTargets({ store, env: routeEnv }),
       });
       if (!wakeChk.ok) return sendError(res, 400, wakeChk.error, wakeChk.code || "invalid_wake_config");
       if (wakeChk.value) initialMetadata.wake = wakeChk.value;
@@ -240,8 +242,8 @@ export async function handleAgentRoutes(ctx) {
         const normWake = normalizeWakeConfig(safeIncomingMeta.wake, {
           store,
           webhookUrl: existing.webhook_url || "",
-          env: typeof envResolver === 'function' ? envResolver() : process.env,
-          allowedFeishuTargets: collectRegisteredFeishuTargets({ store, env: typeof envResolver === 'function' ? envResolver() : process.env }),
+          env: routeEnv,
+          allowedFeishuTargets: collectRegisteredFeishuTargets({ store, env: routeEnv }),
         });
         if (!normWake.ok) {
           return sendError(res, 400, normWake.error, normWake.code || "invalid_wake_config");
@@ -348,7 +350,8 @@ export async function handleAgentRoutes(ctx) {
         const wakeChk = normalizeWakeConfig(rawWake, {
           store,
           webhookUrl: effectiveWebhookUrl,
-          allowedFeishuTargets: collectRegisteredFeishuTargets({ store, env: ctx.env || process.env }),
+          env: routeEnv,
+          allowedFeishuTargets: collectRegisteredFeishuTargets({ store, env: routeEnv }),
         });
         if (!wakeChk.ok) return sendError(res, 400, wakeChk.error, wakeChk.code || "invalid_wake_config");
         const incomingMeta = body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata) ? body.metadata : {};

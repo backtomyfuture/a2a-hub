@@ -11,7 +11,7 @@ export const VALID_WAKE_TYPES = new Set(["imessage", "webhook", "email", "feishu
 export const DEFAULT_WAKE_RETRY_AFTER_MIN = 5;
 export const DEFAULT_POST_RECEIPT_RECHECK_MS = 15_000;
 export const DEFAULT_DEVICE_WAKE_TTL_MS = 120_000;
-export const DEFAULT_WAKE_TEST_WAIT_MS = 10_000;
+export const DEFAULT_WAKE_TEST_WAIT_MS = 18_000;
 
 // 严格白名单正则：杜绝引号、反斜杠、换行、控制字符与任意 Shell 元字符。
 const E164_PHONE_RE = /^\+[1-9]\d{6,14}$/;
@@ -287,6 +287,7 @@ export class WakeChannelScheduler {
       const norm = normalizeWakeConfig(raw, {
         store: this.store,
         webhookUrl: wh?.url || "",
+        env: typeof this.envResolver === "function" ? this.envResolver() : process.env,
       });
       if (!norm.ok || !norm.value || !norm.value.enabled) return null;
       return {
@@ -647,8 +648,9 @@ export class WakeChannelScheduler {
       }
     }
 
-    // 在实际异步发送前同步记录状态，防并发连发 4 单瞬间击穿防骚扰（T1）；同时保留快照以便发送失败时回滚冷却（P1-2）
-    const prevSnapshot = !bypassGuards
+    // 在实际异步发送前同步记录状态，防并发连发 4 单瞬间击穿防骚扰（T1）；
+    // 仅首次自动唤醒保留回滚快照，未应答补发（isUnackedRetry）失败时严禁回滚重试计数，消除每 60s 重试风暴
+    const prevSnapshot = !bypassGuards && !isUnackedRetry
       ? {
           wake_sent_at: st.wake_sent_at,
           last_trigger: st.last_trigger,

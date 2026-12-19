@@ -327,7 +327,7 @@ export function renderAgentDrawer(root, refreshFn) {
                 !isDeviceWorker
                   ? (() => {
                       const curWake = agent.metadata?.wake && typeof agent.metadata.wake === "object" ? agent.metadata.wake : null;
-                      const hasWakeEnabled = Boolean(curWake?.enabled || agent.webhook_url);
+                      const hasWakeEnabled = curWake ? Boolean(curWake.enabled) : Boolean(agent.webhook_url);
                       const wakeType = curWake?.enabled ? (curWake.type || "webhook") : agent.webhook_url ? "webhook" : "imessage";
                       const devicesList = store.state?.devices || [];
                       const macDevices = devicesList.filter((d) => d.platform === "darwin" || /darwin|mac/i.test(String(d.os_info || "")));
@@ -426,7 +426,7 @@ export function renderAgentDrawer(root, refreshFn) {
           <div class="row-between">
             <button type="submit" class="btn btn-primary">保存设置</button>
             <div class="row">
-              ${!isDeviceWorker && (agent.metadata?.wake?.enabled || agent.webhook_url) ? `<button type="button" class="btn btn-secondary btn-sm" id="drawer-test-wake">发一条测试提醒</button>` : ""}
+              ${!isDeviceWorker && (agent.metadata?.wake ? Boolean(agent.metadata.wake.enabled) : Boolean(agent.webhook_url)) ? `<button type="button" class="btn btn-secondary btn-sm" id="drawer-test-wake">发一条测试提醒</button>` : ""}
               <button type="button" class="btn btn-danger btn-sm" id="drawer-delete-agent">删除</button>
             </div>
           </div>
@@ -653,6 +653,7 @@ export function renderAgentDrawer(root, refreshFn) {
     // 只读的同步字段不提交，避免远端 device-worker 因全量 payload 被服务端拒绝。
     for (const field of readonlyFields) delete patch[field];
     if (!isDeviceWorker) {
+      const curWake = agent.metadata?.wake && typeof agent.metadata.wake === "object" ? agent.metadata.wake : null;
       const wakeMode = String(fd.get("wake_mode") || "poll").trim();
       const wakeType = String(fd.get("wake_type") || "imessage").trim();
       if (wakeMode === "wake") {
@@ -669,7 +670,10 @@ export function renderAgentDrawer(root, refreshFn) {
           patch.webhook_header = String(fd.get("webhook_header") || "X-A2A-Signature").trim();
           const sec = String(fd.get("webhook_secret") || "");
           if (sec) patch.webhook_secret = sec;
-          patch.wake = whUrl ? { enabled: true, type: "webhook" } : { enabled: false };
+          // 存量仅配 webhook_url 且无显式 metadata.wake 的节点，保持 legacy_webhook 契约不变
+          if (curWake !== null) {
+            patch.wake = whUrl ? { enabled: true, type: "webhook" } : { enabled: false };
+          }
         }
       } else {
         // 显式写入 enabled:false，防止删掉 wake 后静默回退到旧版 webhook_url

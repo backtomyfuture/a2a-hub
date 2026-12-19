@@ -144,6 +144,8 @@ export function createInProcessDeviceClient({
       active_task_ids = [],
       seenSteerIds = [],
       seen_steer_ids = [],
+      imessageWake = undefined,
+      imessage_wake = undefined,
       signal = null,
     } = {}) {
       if (signal?.aborted) throw makeAbortError();
@@ -151,6 +153,7 @@ export function createInProcessDeviceClient({
       if (devId !== deviceId) {
         throw makeHttpLikeError(403, "无权轮询其他设备", "forbidden");
       }
+      const resolvedImessageWake = imessageWake !== undefined ? imessageWake : imessage_wake;
       const res = await pollDeviceState({
         store,
         broker,
@@ -160,6 +163,7 @@ export function createInProcessDeviceClient({
         mode,
         activeTaskIds: Array.isArray(activeTaskIds) && activeTaskIds.length ? activeTaskIds : active_task_ids,
         seenSteerIds: Array.isArray(seenSteerIds) && seenSteerIds.length ? seenSteerIds : seen_steer_ids,
+        imessageWake: typeof resolvedImessageWake === "boolean" ? resolvedImessageWake : undefined,
         signal,
       });
       if (res.status === "not_found") throw makeHttpLikeError(404, "设备不存在", "not_found");
@@ -682,6 +686,7 @@ export async function startHubRuntime({
     hubUrlResolver: resolvePublicUrl,
     env: appEnv,
     processEnv: env,
+    envResolver: resolveEnv,
   });
 
   await new Promise((resolve, reject) => {

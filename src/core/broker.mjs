@@ -437,7 +437,12 @@ export class LongPollBroker {
     const list = this._pendingDeviceWakes.get(id);
     if (!list || !list.length) return [];
     this._pendingDeviceWakes.delete(id);
-    return list.filter((x) => Number(x.expires_at || 0) > now);
+    return list
+      .filter((x) => Number(x.expires_at || 0) > now)
+      .map((x) => ({
+        ...x,
+        remaining_ttl_ms: Math.max(0, Number(x.expires_at) - now),
+      }));
   }
 
   waitForChange({

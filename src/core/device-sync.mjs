@@ -103,12 +103,16 @@ export async function pollDeviceState({
   mode = "full",
   activeTaskIds = [],
   seenSteerIds = [],
+  imessageWake = undefined,
   signal = null,
 } = {}) {
   const dev = store.getDevice(deviceId);
   if (!dev) return { status: "not_found" };
 
   store.touchDeviceSeen(deviceId);
+  if (typeof imessageWake === "boolean" && typeof broker?.setDeviceCapabilities === "function") {
+    broker.setDeviceCapabilities(deviceId, { imessage_wake_enabled: imessageWake });
+  }
   const pollMode = mode === "control_only" ? "control_only" : "full";
   const activeIdsList = normalizePollIdList(activeTaskIds, 64);
   const seenSteerList = normalizePollIdList(seenSteerIds, 128);

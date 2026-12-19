@@ -190,10 +190,16 @@ export function renderAddModal(root, refreshFn) {
       return `已套用「${tpl.name}」推荐设置：${roleTxt} · ${transTxt} · ${connectHint}。`;
     };
 
+    let autoAdjustedPollForWake = false;
+    pollInput?.addEventListener("input", () => {
+      autoAdjustedPollForWake = false;
+    });
+
     tplSelect?.addEventListener("change", () => {
       const prevTpl = templates.find((t) => t.id === selectedTemplateId) || templates[0];
       selectedTemplateId = tplSelect.value;
       const nextTpl = templates.find((t) => t.id === selectedTemplateId) || templates[0];
+      autoAdjustedPollForWake = false;
 
       if (roleSelect) roleSelect.value = nextTpl.role || "worker";
       if (transportSelect) transportSelect.value = nextTpl.transport || "poll";
@@ -218,6 +224,17 @@ export function renderAddModal(root, refreshFn) {
 
     transportSelect?.addEventListener("change", () => {
       syncWebhookVisibility();
+      const curTpl = templates.find((t) => t.id === selectedTemplateId) || activeTpl;
+      if (transportSelect.value === "wake_imessage") {
+        const curMin = Number(pollInput?.value || 0);
+        if (pollInput && (!Number.isFinite(curMin) || curMin < 60)) {
+          pollInput.value = "120";
+          autoAdjustedPollForWake = true;
+        }
+      } else if (transportSelect.value === "poll" && autoAdjustedPollForWake && pollInput) {
+        pollInput.value = String(curTpl?.poll_interval_min || 5);
+        autoAdjustedPollForWake = false;
+      }
       if (transportSelect.value === "webhook") {
         const details = formEl.querySelector("details.adv-details");
         if (details) details.open = true;
@@ -392,7 +409,11 @@ function renderAgentForm(templates, activeTpl) {
                     const candidateDevices = macDevices.length ? macDevices : devicesList;
                     return candidateDevices.length
                       ? candidateDevices
-                          .map((d) => `<option value="${escapeHtml(`device:${d.id}`)}">${escapeHtml(d.name || d.id)}${d.online ? "（在线）" : "（离线）"}</option>`)
+                          .map((d) => {
+                            const capReady = Boolean(d.capabilities?.imessage_wake_enabled);
+                            const capLabel = capReady ? " · 已开启信息提醒" : " · 需在设备开启 AH_IMESSAGE_WAKE=1";
+                            return `<option value="${escapeHtml(`device:${d.id}`)}">${escapeHtml(d.name || d.id)}${d.online ? "（在线" : "（离线"}${capLabel}）</option>`;
+                          })
                           .join("")
                       : `<option value="">暂无已连接的 Mac 设备</option>`;
                   })()

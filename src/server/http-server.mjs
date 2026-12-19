@@ -110,6 +110,7 @@ export function startHubHttpServer({
   telemetry = null,
   env = process.env,
   processEnv = process.env,
+  envResolver = null,
 } = {}) {
   const getOwnerToken = () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
   const presence = controllerPresence || new ControllerPresence();
@@ -182,6 +183,7 @@ export function startHubHttpServer({
       oauthService: oaService,
       env,
       processEnv,
+      envResolver,
     };
 
     if (pathname === "/api/v1/mcp") {

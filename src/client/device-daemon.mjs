@@ -3270,9 +3270,14 @@ export class DeviceDaemon {
         remainingTtlMs !== null && Number.isFinite(remainingTtlMs)
           ? remainingTtlMs <= 0
           : (expiresAt > 0 && Date.now() > expiresAt);
-      const localTargetsRaw = String(process.env.AH_IMESSAGE_WAKE_TARGETS || "").trim();
+      const mergedEnv = { ...(this.configDir ? loadAppEnv(this.configDir) : {}), ...this.env };
+      const localTargetsRaw = String(mergedEnv.AH_IMESSAGE_WAKE_TARGETS || "").trim();
+      const normalizeWakeTarget = (val) => {
+        const s = String(val || "").trim();
+        return s.includes("@") ? s.toLowerCase() : s;
+      };
       const localTargets = localTargetsRaw
-        ? new Set(localTargetsRaw.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean))
+        ? new Set(localTargetsRaw.split(/[\s,;]+/).map(normalizeWakeTarget).filter(Boolean))
         : null;
       let result;
       if (isExpired) {
@@ -3291,7 +3296,7 @@ export class DeviceDaemon {
           error_code: "invalid_message_prefix",
           error: "拒绝发送非门铃前缀消息（必须以 [A2A-WAKE] 开头）",
         };
-      } else if (localTargets && localTargets.size > 0 && !localTargets.has(target)) {
+      } else if (localTargets && localTargets.size > 0 && !localTargets.has(normalizeWakeTarget(target))) {
         result = {
           ok: false,
           error_code: "target_not_allowed",
@@ -3337,6 +3342,7 @@ export class DeviceDaemon {
       mode: "full",
       activeTaskIds,
       seenSteerIds,
+      imessageWake: Boolean(this.imessageWakeEnabled && this.platform === "darwin"),
       signal: this._pollAbort.signal,
     });
     const pollDurationMs = Date.now() - pollStartedAt;
@@ -3457,6 +3463,7 @@ export class DeviceDaemon {
               mode: "control_only",
               activeTaskIds,
               seenSteerIds,
+              imessageWake: Boolean(this.imessageWakeEnabled && this.platform === "darwin"),
               signal: AbortSignal.any([this._pollAbort.signal, slotFreeAbort.signal]),
             });
             pollErrCount = 0;
@@ -3540,6 +3547,7 @@ export class DeviceDaemon {
                 mode: "control_only",
                 activeTaskIds,
                 seenSteerIds,
+                imessageWake: Boolean(this.imessageWakeEnabled && this.platform === "darwin"),
                 signal: AbortSignal.any([this._pollAbort.signal, partialSlotAbort.signal]),
               });
               await this._applyControlSignals(controlRes);

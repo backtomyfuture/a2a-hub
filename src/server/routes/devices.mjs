@@ -678,6 +678,13 @@ export async function handleDeviceRoutes(ctx) {
     const pollMode = url.searchParams.get("mode") === "control_only" ? "control_only" : "full";
     const activeTaskIds = url.searchParams.get("active_task_ids") || "";
     const seenSteerIds = url.searchParams.get("seen_steer_ids") || "";
+    const rawImessageWake = url.searchParams.get("imessage_wake");
+    const imessageWake =
+      rawImessageWake === "1" || rawImessageWake === "true"
+        ? true
+        : rawImessageWake === "0" || rawImessageWake === "false"
+          ? false
+          : undefined;
 
     const ac = new AbortController();
     const onAbort = () => ac.abort();
@@ -693,6 +700,7 @@ export async function handleDeviceRoutes(ctx) {
         mode: pollMode,
         activeTaskIds,
         seenSteerIds,
+        imessageWake,
         signal: ac.signal,
       });
     } finally {
