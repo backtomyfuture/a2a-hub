@@ -421,21 +421,32 @@ test("Suite C-9: readNodeAppEnvState 检测进程环境变量覆写；describeNo
       AH_PUBLIC_URL: "https://disk.example.com",
     });
 
+    const barkSecretUrl = "https://bark.example.test/SUPER_SECRET_BARK_KEY";
+    const feishuWebhook = "https://webhook.example.test/hook/SUPER_SECRET_HOOK";
+    writeLockedAppEnvVars(dir, {
+      AH_BARK_URL: barkSecretUrl,
+      AH_FEISHU_WEBHOOK: feishuWebhook,
+    });
+
     const procEnv = {
       PATH: "/usr/bin:/bin",
+      AH_HOME: dir,
+      AH_INSTALL_SKIP_FETCH: "1",
       AH_API_TOKEN: procSecret,
       AH_IMESSAGE_WAKE: "0",
+      AH_REMOTE_DEVICE_SETTINGS: "0",
     };
 
     const state = readNodeAppEnvState(dir, { processEnv: procEnv });
     assert.equal(state.diskEnv.AH_IMESSAGE_WAKE, "1");
     assert.equal(state.mergedEnv.AH_IMESSAGE_WAKE, "0");
     assert.equal(state.mergedEnv.AH_PUBLIC_URL, "https://disk.example.com");
-    assert.deepEqual(state.overrides, ["AH_API_TOKEN", "AH_IMESSAGE_WAKE"]);
+    // AH_HOME / AH_INSTALL_SKIP_FETCH 为目录选择器与安装开关，不得误报为覆写 app.env
+    assert.deepEqual(state.overrides, ["AH_API_TOKEN", "AH_IMESSAGE_WAKE", "AH_REMOTE_DEVICE_SETTINGS"]);
 
     const desc = describeNodeEnvKeys(
       dir,
-      ["AH_API_TOKEN", "AH_IMESSAGE_WAKE", "AH_PUBLIC_URL", "AH_TIMEZONE"],
+      ["AH_API_TOKEN", "AH_BARK_URL", "AH_FEISHU_WEBHOOK", "AH_IMESSAGE_WAKE", "AH_PUBLIC_URL", "AH_TIMEZONE"],
       { processEnv: procEnv }
     );
     assert.equal(desc.AH_API_TOKEN.configured, true);
@@ -443,6 +454,10 @@ test("Suite C-9: readNodeAppEnvState 检测进程环境变量覆写；describeNo
     assert.equal(desc.AH_API_TOKEN.value, null);
     assert.equal(desc.AH_API_TOKEN.source, "env");
     assert.equal(desc.AH_API_TOKEN.overridden_by_env, true);
+    assert.equal(desc.AH_BARK_URL.sensitive, true);
+    assert.equal(desc.AH_BARK_URL.value, null);
+    assert.equal(desc.AH_FEISHU_WEBHOOK.sensitive, true);
+    assert.equal(desc.AH_FEISHU_WEBHOOK.value, null);
 
     assert.equal(desc.AH_IMESSAGE_WAKE.value, "0");
     assert.equal(desc.AH_IMESSAGE_WAKE.source, "env");
@@ -460,6 +475,12 @@ test("Suite C-9: readNodeAppEnvState 检测进程环境变量覆写；describeNo
     const serialized = JSON.stringify(desc);
     assert.equal(serialized.includes(diskSecret), false, "脱敏视图序列化不得含磁盘明文密钥");
     assert.equal(serialized.includes(procSecret), false, "脱敏视图序列化不得含进程明文密钥");
+    assert.equal(serialized.includes(barkSecretUrl), false, "脱敏视图序列化不得含 Bark 密钥 URL");
+    assert.equal(serialized.includes(feishuWebhook), false, "脱敏视图序列化不得含 Webhook 密钥 URL");
+
+    // 修改旧别名 AH_REMOTE_WORKSPACE_EDIT 时，若进程级规范键 AH_REMOTE_DEVICE_SETTINGS 已设置，必须检出覆写
+    const aliasPatch = patchNodeAppEnv(dir, { AH_REMOTE_WORKSPACE_EDIT: "1" }, { source: "local", processEnv: procEnv });
+    assert.deepEqual(aliasPatch.overridden_by_env, ["AH_REMOTE_WORKSPACE_EDIT"]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -632,7 +653,9 @@ test("Suite E-13: 独立 DeviceDaemon 不重启热加载 AH_IMESSAGE_WAKE / TARG
     const sent = [];
     const wakeReports = [];
     const syncedMetas = [];
-    const daemon = new DeviceDaemon({
+    // 拆分为 darwin 实例测 macOS iMessage 热加载 + process.platform 实例测工作区根路径热加载，
+    // 避免 Windows CI 上宿主机盘符路径（C:\...）与硬编码 darwin POSIX 规则冲突。
+    const imessageDaemon = new DeviceDaemon({
       configDir: cfgDir,
       deviceId: "mac-hot",
       hubUrl: "http://127.0.0.1:8787",
@@ -656,13 +679,28 @@ test("Suite E-13: 独立 DeviceDaemon 不重启热加载 AH_IMESSAGE_WAKE / TARG
       },
       logger: { info() {}, warn() {}, error() {}, log() {} },
     });
+    const wsDaemon = new DeviceDaemon({
+      configDir: cfgDir,
+      deviceId: "host-hot",
+      hubUrl: "http://127.0.0.1:8787",
+      homeDir: home,
+      platform: process.platform,
+      env: {},
+      allowRemoteWorkspaceEdit: false,
+      client: {
+        async syncDevice() {
+          return { ok: true };
+        },
+      },
+      logger: { info() {}, warn() {}, error() {}, log() {} },
+    });
 
     // 初始均关闭
-    assert.equal(daemon.imessageWakeReady, false);
-    assert.equal(daemon.remoteWorkspaceEdit, false);
+    assert.equal(imessageDaemon.imessageWakeReady, false);
+    assert.equal(wsDaemon.remoteWorkspaceEdit, false);
 
     // 1) 未开启时收到 wake 与 workspace_apply 均拒绝
-    await daemon._handlePendingWakes([
+    await imessageDaemon._handlePendingWakes([
       {
         wake_id: "wk_1",
         agent_id: "cloud-a",
@@ -674,10 +712,10 @@ test("Suite E-13: 独立 DeviceDaemon 不重启热加载 AH_IMESSAGE_WAKE / TARG
     ]);
     assert.equal(wakeReports.at(-1)?.error_code, "disabled");
 
-    await daemon._applyWorkspaceRequests([
+    await wsDaemon._applyWorkspaceRequests([
       { request_id: "req_1", worker_key: "claude", root: { mode: "custom", path: targetDir }, operator: "owner" },
     ]);
-    assert.equal(daemon._lastWorkspaceApply.get("claude")?.code, "remote_edit_disabled");
+    assert.equal(wsDaemon._lastWorkspaceApply.get("claude")?.code, "remote_edit_disabled");
 
     // 2) 运行期改写 app.env，不重启 daemon
     patchNodeAppEnv(
@@ -691,17 +729,19 @@ test("Suite E-13: 独立 DeviceDaemon 不重启热加载 AH_IMESSAGE_WAKE / TARG
     );
 
     // _refreshAppEnvState 感知变化并置 _pendingConfigSync = true
-    assert.equal(daemon._refreshAppEnvState(), true);
-    assert.equal(daemon._pendingConfigSync, true);
-    assert.equal(daemon.imessageWakeReady, true);
-    assert.equal(daemon.remoteWorkspaceEdit, true);
+    assert.equal(imessageDaemon._refreshAppEnvState(), true);
+    assert.equal(imessageDaemon._pendingConfigSync, true);
+    assert.equal(imessageDaemon.imessageWakeReady, true);
+    assert.equal(wsDaemon._refreshAppEnvState(), true);
+    assert.equal(wsDaemon._pendingConfigSync, true);
+    assert.equal(wsDaemon.remoteWorkspaceEdit, true);
 
-    await daemon._flushLocalConfigChanges();
-    assert.equal(daemon._pendingConfigSync, false);
+    await imessageDaemon._flushLocalConfigChanges();
+    assert.equal(imessageDaemon._pendingConfigSync, false);
     assert.equal(syncedMetas.at(-1)?.capabilities?.imessage_wake_enabled, true);
 
     // _handlePendingWakes 与 _applyWorkspaceRequests 立即按新磁盘值放行
-    await daemon._handlePendingWakes([
+    await imessageDaemon._handlePendingWakes([
       {
         wake_id: "wk_2",
         agent_id: "cloud-a",
@@ -715,10 +755,10 @@ test("Suite E-13: 独立 DeviceDaemon 不重启热加载 AH_IMESSAGE_WAKE / TARG
     assert.equal(sent.length, 1);
     assert.equal(sent[0].target, "bot@icloud.com");
 
-    await daemon._applyWorkspaceRequests([
+    await wsDaemon._applyWorkspaceRequests([
       { request_id: "req_2", worker_key: "claude", root: { mode: "custom", path: targetDir }, operator: "owner" },
     ]);
-    assert.equal(daemon._lastWorkspaceApply.get("claude")?.ok, true);
+    assert.equal(wsDaemon._lastWorkspaceApply.get("claude")?.ok, true);
     assert.equal(loadWorkersJson(cfgDir)[0].workspace_root, targetDir);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -870,6 +910,25 @@ test("Suite F-16: maybeConfigureImessageWake 与 runDoctor 联动通过，进程
     assert.ok(combined.includes("AH_API_TOKEN"));
     assert.ok(combined.includes("AH_REMOTE_DEVICE_SETTINGS"));
     assert.equal(combined.includes(secretVal), false, "doctor 输出严禁泄露任何明文密钥");
+
+    // hub + noDevice（纯控制面 Hub）不应输出无关的远程设备设置开关提示
+    const hubNoDevDir = makeTempDir("ah-nc-f16-hub-");
+    try {
+      saveConfigJson(hubNoDevDir, { mode: "hub", noDevice: true });
+      const hubLogs = [];
+      await runDoctor({
+        configDir: hubNoDevDir,
+        platform: "linux",
+        env: { AH_HOME: hubNoDevDir },
+        io: { log: (m) => hubLogs.push(String(m)) },
+        fetchFn: async () => ({ ok: false, status: 599, json: async () => ({}) }),
+      });
+      const hubText = hubLogs.join("\n");
+      assert.equal(hubText.includes("远程设备设置开关"), false, "纯控制面 Hub 不应输出远程设备设置开关");
+      assert.equal(hubText.includes("进程环境变量正在覆写"), false, "仅设 AH_HOME 时不应误报覆写");
+    } finally {
+      fs.rmSync(hubNoDevDir, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

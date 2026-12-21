@@ -82,7 +82,11 @@ for (const [key, spec] of Object.entries(NODE_ENV_FIELD_SPECS)) {
   }
 }
 
-const SENSITIVE_KEY_FALLBACK_RE = /(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY)$/i;
+// 兜底敏感键识别：除显式登记的 sensitive 字段外，同时覆盖含密钥的推送 Webhook / Bark URL / API Key / Cookie 键。
+const SENSITIVE_KEY_FALLBACK_RE = /(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|WEBHOOK|BARK_URL|API_KEY|COOKIE)$/i;
+
+// 非 app.env 配置类的进程运行控制变量（如配置目录选择器与安装器开关），不应误报为“覆写 app.env”。
+const NON_APP_ENV_KEYS = new Set(["AH_HOME", "AH_INSTALL_SKIP_FETCH"]);
 
 function makeNodeConfigError(message, code) {
   const err = new Error(message);
@@ -201,9 +205,10 @@ export function readNodeAppEnvState(configDir, { processEnv = process.env } = {}
       if (v === undefined) continue;
       mergedEnv[k] = v;
       if (
-        Object.prototype.hasOwnProperty.call(diskEnv, k) ||
-        KNOWN_NODE_ENV_KEYS.has(k) ||
-        k.startsWith("AH_")
+        !NON_APP_ENV_KEYS.has(k) &&
+        (Object.prototype.hasOwnProperty.call(diskEnv, k) ||
+          KNOWN_NODE_ENV_KEYS.has(k) ||
+          k.startsWith("AH_"))
       ) {
         overrideSet.add(k);
       }
@@ -389,7 +394,12 @@ export function patchNodeAppEnv(
     else restartKeys.push(k);
   }
   const requestedKeys = Object.keys(normalizedUpdates);
-  const overriddenByEnv = requestedKeys.filter((k) => overrideSet.has(k));
+  // 若修改的是历史别名键（如 AH_REMOTE_WORKSPACE_EDIT），进程级规范键（AH_REMOTE_DEVICE_SETTINGS）同样会优先生效，需一并提示覆写。
+  const overriddenByEnv = requestedKeys.filter((k) => {
+    if (overrideSet.has(k)) return true;
+    const canonical = ALIAS_TO_CANONICAL_KEY.get(k);
+    return Boolean(canonical && overrideSet.has(canonical));
+  });
   const restartRequired = restartKeys.length > 0;
   const hotReloadable =
     changedKeys.length > 0

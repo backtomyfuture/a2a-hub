@@ -14,6 +14,7 @@ import {
   loadWorkersJson,
   readJsonIfExists,
   readLiveHubUrl,
+  resolveNoDeviceSetting,
   resolveT3SettingsPath,
   validateWorkerCommand,
   whichBinary,
@@ -221,7 +222,9 @@ export async function runDoctor({
     }
   }
 
-  if (mode === "hub" || mode === "device") {
+  const hasLocalDevice =
+    mode === "device" || (mode === "hub" && !resolveNoDeviceSetting({ env: mergedEnv, cfg }));
+  if (hasLocalDevice) {
     const remoteSettings = resolveRemoteDeviceSettingsWithSource(mergedEnv, mode === "hub");
     if (remoteSettings.enabled) {
       const srcDesc = remoteSettings.source === "default" ? "本机 Hub 默认开启" : `来源: ${remoteSettings.source}`;
