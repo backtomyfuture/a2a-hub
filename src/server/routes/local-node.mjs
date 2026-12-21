@@ -213,6 +213,7 @@ function listLocalWorkersPayload({ configDir, env, homeDir }) {
         name: String(w.name || key),
         preset: String(w.preset || w.platform || ""),
         command: String(w.command || ""),
+        resume_command: String(w.resume_command || ""),
         description: String(w.summary || w.description || ""),
         cwd: String(w.cwd || ""),
         timeout_sec: w.timeout_sec ?? null,
@@ -271,10 +272,16 @@ function listT3AuthItems({ configDir, env, homeDir }) {
   return { items, default_base_dir: defaultBaseDir };
 }
 
-function buildManualT3PairingCmd(baseDir, access = "full-access") {
-  const safeBase = String(baseDir || "").trim();
-  const baseFlag = safeBase ? ` --base-dir "${safeBase.replace(/"/g, '\\"')}"` : "";
-  return `ah workers auth t3 --access ${access}${baseFlag}`;
+function buildManualT3PairingCmd({ workerKey = "", access = "full-access" } = {}) {
+  const safeWorker = String(workerKey || "").trim();
+  const workerFlag = safeWorker ? ` --worker ${safeWorker}` : "";
+  return `ah workers auth t3${workerFlag} --access ${access} --browser`;
+}
+
+function buildManualT3CliPairingCmd(baseDir) {
+  const safeBase = String(baseDir || "").trim() || "~/.t3";
+  const quoted = /\s/.test(safeBase) ? `"${safeBase.replace(/"/g, '\\"')}"` : safeBase;
+  return `t3 auth pairing create --base-dir ${quoted} --ttl 5m --label a2a-hub --json`;
 }
 
 export async function handleLocalNodeRoutes(ctx, opts = {}) {
@@ -374,7 +381,17 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
 
     const rawMax = body.max_concurrent !== undefined ? body.max_concurrent : body.maxConcurrent;
     if (rawMax !== undefined && rawMax !== null && rawMax !== "") {
-      const parsedMax = parseMaxConcurrent(rawMax);
+      let parsedMax;
+      try {
+        parsedMax = parseMaxConcurrent(rawMax);
+      } catch (err) {
+        return sendError(
+          res,
+          400,
+          redactLocalNodeText(err?.message || "max_concurrent 必须是 1~32 之间的正整数"),
+          "invalid_max_concurrent"
+        );
+      }
       if (!parsedMax || !Number.isInteger(parsedMax) || parsedMax < 1) {
         return sendError(res, 400, "max_concurrent 必须是 1~32 之间的正整数", "invalid_max_concurrent");
       }
@@ -502,7 +519,8 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
     return sendJson(res, 200, {
       ok: true,
       added: merged?.added || [],
-      skipped: merged?.skipped || [],
+      updated: merged?.updated || [],
+      repaired: merged?.repaired || [],
       discovered_count: Array.isArray(discovered) ? discovered.length : Object.keys(discovered || {}).length,
       restart_required: true,
       ...listLocalWorkersPayload({ configDir, env: processEnv, homeDir }),
@@ -548,10 +566,20 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
         return sendError(
           res,
           400,
-          "script 类型 Worker 不支持 approval_policy=risk（请改用 auto 或 always）",
+          "script 类型 Worker 不支持 approval_policy=risk（请改用 never 或 always）",
           "invalid_approval_policy"
         );
       }
+
+      // 编辑已有 agent Worker 时若请求未传 resume_command，保留既有值防止静默丢失。
+      const existingWorker = kind === "agent"
+        ? loadWorkersJson(configDir).find((w) => w && w.key === workerKey) || null
+        : null;
+      const resolvedResume = body.resume_command !== undefined
+        ? String(body.resume_command)
+        : existingWorker?.resume_command
+          ? String(existingWorker.resume_command)
+          : undefined;
 
       const flags = {
         key: workerKey,
@@ -566,6 +594,7 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
         ...(body.timeout_sec !== undefined && body.timeout_sec !== "" ? { timeout: String(body.timeout_sec) } : {}),
         ...(approvalPolicy ? { approval: approvalPolicy } : {}),
         ...(body.model !== undefined && kind === "agent" ? { model: String(body.model) } : {}),
+        ...(resolvedResume !== undefined && kind === "agent" ? { resume: resolvedResume } : {}),
         ...(body.output_mode !== undefined && kind === "script" ? { "output-mode": String(body.output_mode) } : {}),
         ...(body.args_schema !== undefined && body.args_schema !== null && kind === "script"
           ? { "args-schema": typeof body.args_schema === "string" ? body.args_schema : JSON.stringify(body.args_schema) }
@@ -704,9 +733,11 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
         message: safeReason,
         reason: safeReason,
         mode,
+        worker_key: workerKey,
         base_dir: baseDir,
         fallback_available: mode === "headless",
-        manual_pairing_cmd: buildManualT3PairingCmd(baseDir, access),
+        manual_pairing_cmd: buildManualT3PairingCmd({ workerKey, access }),
+        manual_t3_cli_cmd: buildManualT3CliPairingCmd(baseDir),
       });
     } finally {
       t3AuthInFlight.delete(lockKey);
@@ -799,7 +830,7 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
       return sendError(res, 400, targetCheck.error || "请先填写有效的手机号或 Apple ID 邮箱", "invalid_imessage_target");
     }
     const message = buildDoorbellMessage({ isTest: true });
-    const result = await sendMacImessageFn(targetCheck.target, message, { platform });
+    const result = await sendMacImessageFn({ target: targetCheck.target, message, platform });
     if (result?.ok) {
       return sendJson(res, 200, {
         ok: true,

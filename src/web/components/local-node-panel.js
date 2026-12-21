@@ -116,14 +116,23 @@ export function mountLocalNodePanel(container, {
     const lock = c.daemon_lock || {};
     const svc = c.service || {};
     const dis = effectiveReadOnly ? "disabled" : "";
+    const lockText = lock.status === "running"
+      ? `运行中 (PID ${esc(lock.pid)})`
+      : lock.status === "stale"
+        ? "已停止（残留锁）"
+        : "未运行";
+    const svcDetail = svc.label || svc.unit || "";
+    const svcText = svc.installed
+      ? (svc.kind ? `${esc(svc.kind)}${svcDetail ? ` (${esc(svcDetail)})` : ""}` : esc(svcDetail || "已安装"))
+      : "未安装";
     return `
       <div class="ln-card">
         <h4>节点连接与重连</h4>
         <div class="ln-meta-grid">
           <div><span class="ln-label">节点模式</span><strong>${esc(c.mode || mode)}</strong></div>
           <div><span class="ln-label">凭据状态</span><strong>${c.has_token ? "已配置（0600 app.env）" : "未配置"}</strong></div>
-          <div><span class="ln-label">Daemon 锁</span><strong>${lock.alive ? `运行中 (PID ${esc(lock.pid)})` : "未运行"}</strong></div>
-          <div><span class="ln-label">自启动服务</span><strong>${svc.installed ? (svc.label || svc.unit || "已安装") : "未安装"}</strong></div>
+          <div><span class="ln-label">Daemon 锁</span><strong>${lockText}</strong></div>
+          <div><span class="ln-label">自启动服务</span><strong>${svcText}</strong></div>
         </div>
         <form id="ln-conn-form" class="ln-form">
           <label>Hub 地址（支持粘贴 <code>http://&lt;token&gt;@host:port</code>）
@@ -137,7 +146,7 @@ export function mountLocalNodePanel(container, {
               <input name="device_id" type="text" value="${esc(c.device_id || "")}" ${dis}>
             </label>
             <label>最大并发 (1~32)
-              <input name="max_concurrent" type="number" min="1" max="32" value="${esc(c.max_concurrent || 2)}" ${dis}>
+              <input name="max_concurrent" type="number" min="1" max="32" value="${esc(c.max_concurrent || 4)}" ${dis}>
             </label>
           </div>
           <div class="ln-actions">
@@ -160,12 +169,16 @@ export function mountLocalNodePanel(container, {
         </div>
         ${checks.length ? `
           <ul class="ln-check-list">
-            ${checks.map((ck) => `
-              <li class="ln-check ln-check-${esc(ck.status || "info")}">
-                <strong>[${esc(ck.status || "info")}] ${esc(ck.name || ck.id || "")}</strong>
+            ${checks.map((ck) => {
+              const level = String(ck.level || ck.status || "INFO");
+              const category = String(ck.category || ck.name || ck.id || "");
+              return `
+              <li class="ln-check ln-check-${esc(level.toLowerCase())}">
+                <strong>[${esc(level)}] ${esc(category)}</strong>
                 <span>${esc(ck.message || ck.detail || "")}</span>
               </li>
-            `).join("")}
+            `;
+            }).join("")}
           </ul>
         ` : `<p class="ln-muted">点击上方按钮在离线或断网状态下执行本机环境体检。</p>`}
       </div>
@@ -227,9 +240,9 @@ export function mountLocalNodePanel(container, {
             <label>审批策略
               <select name="approval_policy" ${dis}>
                 <option value="">默认</option>
-                <option value="auto">auto</option>
+                <option value="never">never（直接执行）</option>
                 <option value="risk">risk（仅 agent）</option>
-                <option value="always">always</option>
+                <option value="always">always（每次确认）</option>
               </select>
             </label>
           </div>
@@ -272,8 +285,9 @@ export function mountLocalNodePanel(container, {
           <div class="ln-callout warn">
             <div><strong>无头配对未完成：</strong>${esc(state.t3Fallback.reason)}</div>
             <div>手动命令：<code>${esc(state.t3Fallback.manual_pairing_cmd)}</code></div>
+            ${state.t3Fallback.manual_t3_cli_cmd ? `<div>配对码命令：<code>${esc(state.t3Fallback.manual_t3_cli_cmd)}</code></div>` : ""}
             ${state.t3Fallback.fallback_available ? `
-              <button type="button" id="ln-t3-browser-fallback" class="btn" data-base="${esc(state.t3Fallback.base_dir)}" ${dis}>使用本机浏览器授权回退</button>
+              <button type="button" id="ln-t3-browser-fallback" class="btn" data-key="${esc(state.t3Fallback.worker_key || "")}" data-base="${esc(state.t3Fallback.base_dir)}" ${dis}>使用本机浏览器授权回退</button>
             ` : ""}
           </div>
         ` : ""}
@@ -379,7 +393,7 @@ export function mountLocalNodePanel(container, {
               hub_url: String(fd.get("hub_url") || "").trim(),
               token: String(fd.get("token") || "").trim(),
               device_id: String(fd.get("device_id") || "").trim(),
-              max_concurrent: Number(fd.get("max_concurrent") || 2),
+              max_concurrent: Number(fd.get("max_concurrent") || 4),
             },
           });
           state.connection = res.connection || state.connection;
@@ -449,7 +463,7 @@ export function mountLocalNodePanel(container, {
         try {
           const res = await reqJson("/workers/scan", { method: "POST", body: {} });
           state.workers = res.workers || [];
-          setFlash("ok", `扫描完成：新增 ${(res.added || []).length} 个，跳过 ${(res.skipped || []).length} 个`);
+          setFlash("ok", `扫描完成：新增 ${(res.added || []).length} 个，更新 ${(res.updated || []).length} 个，修复 ${(res.repaired || []).length} 个`);
           if (typeof onChanged === "function") onChanged("workers");
         } catch (err) {
           setFlash("err", err.message || "扫描失败");
@@ -540,7 +554,11 @@ export function mountLocalNodePanel(container, {
         try {
           await reqJson("/t3-auth/pair", {
             method: "POST",
-            body: { base_dir: t3BrowserBtn.dataset.base || "", mode: "browser" },
+            body: {
+              worker_key: t3BrowserBtn.dataset.key || "",
+              base_dir: t3BrowserBtn.dataset.base || "",
+              mode: "browser",
+            },
           });
           state.t3Fallback = null;
           const t3Res = await reqJson("/t3-auth");

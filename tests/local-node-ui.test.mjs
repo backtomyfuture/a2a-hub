@@ -15,7 +15,7 @@ import {
   assertLoopbackBindHost,
   startLocalControlServer,
 } from "../src/client/local-control-server.mjs";
-import { loadAppEnv, loadConfigJson, saveConfigJson, writeLockedAppEnvVars } from "../src/core/config.mjs";
+import { loadAppEnv, loadConfigJson, loadWorkersJson, saveConfigJson, writeLockedAppEnvVars } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import {
   checkStrictLocalControlRequest,
@@ -23,6 +23,7 @@ import {
   isStrictLocalControlRequest,
   verifySameOriginCsrf,
 } from "../src/server/loopback-login.mjs";
+import { mountLocalNodePanel } from "../src/web/components/local-node-panel.js";
 
 const AH_BIN = path.resolve("bin/ah.mjs");
 
@@ -402,6 +403,87 @@ test("Suite B-6: Hub 宿主机在线时 ah ui 同机合流直达 /#local-node，
       },
     });
     assert.equal(proxied.status, 403);
+
+    // Hub 合流接口 /api/v1/local-node/* 端到端校验：凭一次性码换 ah_session Cookie + CSRF 读写成功
+    const loginU = new URL(res.url);
+    const loginResp = await rawHttpRequest({
+      port: hubPort,
+      method: "GET",
+      path: `${loginU.pathname}${loginU.search}`,
+      headers: { Host: `127.0.0.1:${hubPort}` },
+    });
+    assert.equal(loginResp.status, 302);
+    assert.equal(loginResp.headers.location, "/#local-node");
+    const hubSetCookie = Array.isArray(loginResp.headers["set-cookie"])
+      ? loginResp.headers["set-cookie"][0]
+      : String(loginResp.headers["set-cookie"] || "");
+    const hubCookie = hubSetCookie.split(";")[0];
+    assert.match(hubCookie, /^ah_session=/);
+
+    const hubSes = await rawHttpRequest({
+      port: hubPort,
+      method: "GET",
+      path: "/api/v1/local-node/session",
+      headers: { Host: `127.0.0.1:${hubPort}`, Cookie: hubCookie },
+    });
+    assert.equal(hubSes.status, 200);
+    assert.ok(hubSes.json?.csrf_token, "Hub /api/v1/local-node/session 应返回 csrf_token");
+
+    const hubConnWrite = await rawHttpRequest({
+      port: hubPort,
+      method: "POST",
+      path: "/api/v1/local-node/connection",
+      headers: {
+        Host: `127.0.0.1:${hubPort}`,
+        Cookie: hubCookie,
+        Origin: `http://127.0.0.1:${hubPort}`,
+        "Sec-Fetch-Site": "same-origin",
+        "X-AH-Local-CSRF": hubSes.json.csrf_token,
+        "Content-Type": "application/json",
+      },
+      body: { device_id: "hub-host-mac", max_concurrent: 5 },
+    });
+    assert.equal(hubConnWrite.status, 200);
+    assert.equal(hubConnWrite.json?.connection?.device_id, "hub-host-mac");
+
+    // 即便持有效机主 Cookie，一旦携带 X-Forwarded-For 或非回环 Host 访问 /api/v1/local-node/* 仍返回 403
+    const hubProxied = await rawHttpRequest({
+      port: hubPort,
+      method: "GET",
+      path: "/api/v1/local-node/connection",
+      headers: {
+        Host: `127.0.0.1:${hubPort}`,
+        Cookie: hubCookie,
+        "X-Forwarded-For": "203.0.113.10",
+      },
+    });
+    assert.equal(hubProxied.status, 403);
+
+    const hubEvilHost = await rawHttpRequest({
+      port: hubPort,
+      method: "GET",
+      path: "/api/v1/local-node/connection",
+      headers: {
+        Host: `hub.public.example:${hubPort}`,
+        Cookie: hubCookie,
+      },
+    });
+    assert.equal(hubEvilHost.status, 403);
+
+    // 仅通过进程 env 提供 AH_API_TOKEN（无 app.env）时，ah ui 仍应命中同机合流而非另起第二端口
+    fs.rmSync(path.join(hubDir, "app.env"), { force: true });
+    const envRes = await runLocalUi({
+      configDir: hubDir,
+      flags: { "no-open": true },
+      env: { AH_API_TOKEN: ownerToken },
+      platform: "darwin",
+      log: () => {},
+      startServerFn: async () => {
+        throw new Error("通过 env 提供 AH_API_TOKEN 时也应同机合流");
+      },
+      waitForSignal: false,
+    });
+    assert.equal(envRes.mode, "hub-converged");
   } finally {
     await hub.stop();
     fs.rmSync(hubDir, { recursive: true, force: true });
@@ -521,6 +603,19 @@ test("Suite C-9: 连接与重连支持 token@url 原子落盘 0600 app.env，响
     assert.equal(loadAppEnv(cfgDir).AH_API_TOKEN, secretToken);
     assert.equal(loadConfigJson(cfgDir).deviceToken, undefined);
 
+    // 非法 max_concurrent 必须返回 400 invalid_max_concurrent 而非 500
+    for (const badMax of [0, 33, "abc"]) {
+      const badRes = await rawHttpRequest({
+        port: rt.port,
+        method: "POST",
+        path: "/local-api/v1/connection",
+        headers: writeHeaders,
+        body: { max_concurrent: badMax },
+      });
+      assert.equal(badRes.status, 400, `max_concurrent=${badMax} 必须返回 400`);
+      assert.equal(badRes.json?.error, "invalid_max_concurrent");
+    }
+
     const testRes = await rawHttpRequest({
       port: rt.port,
       method: "POST",
@@ -558,7 +653,10 @@ test("Suite C-10: 离线 doctor 与脱敏 daemon.log 读取（上限 500 行且�
     localNodeOpts: {
       collectDoctorReportFn: async () => ({
         ok: true,
-        checks: [{ id: "cfg", status: "ok", message: `checked AH_API_TOKEN=${secret1}` }],
+        checks: [
+          { level: "OK", category: "config", message: `checked AH_API_TOKEN=${secret1}` },
+          { level: "WARN", category: "network", message: "Hub 暂时不可达" },
+        ],
       }),
     },
   });
@@ -630,7 +728,7 @@ test("Suite C-11: 本机 Workers 表单 — 拒绝 shell 注入与 script risk�
     assert.equal(injRes.status, 400);
     assert.equal(injRes.json?.error, "shell_injection_forbidden");
 
-    // 2. 拒绝 script 设置 approval_policy=risk
+    // 2. 拒绝 script 设置 approval_policy=risk，报错文案引导 never 或 always
     const riskRes = await rawHttpRequest({
       port: rt.port,
       method: "PUT",
@@ -640,6 +738,7 @@ test("Suite C-11: 本机 Workers 表单 — 拒绝 shell 注入与 script risk�
     });
     assert.equal(riskRes.status, 400);
     assert.equal(riskRes.json?.error, "invalid_approval_policy");
+    assert.match(riskRes.json?.message || "", /never/);
 
     // 3. script dry_test 失败时不写盘
     const failDry = await rawHttpRequest({
@@ -647,25 +746,57 @@ test("Suite C-11: 本机 Workers 表单 — 拒绝 shell 注入与 script risk�
       method: "PUT",
       path: "/local-api/v1/workers/my-script",
       headers: writeHeaders,
-      body: { kind: "script", command: `node ${scriptFile}`, dry_test: true },
+      body: { kind: "script", command: `node ${scriptFile}`, approval_policy: "never", dry_test: true },
     });
     assert.equal(failDry.status, 400);
     assert.equal(failDry.json?.error, "script_dry_test_failed");
     assert.equal(fs.existsSync(path.join(cfgDir, "workers.json")), false, "试跑失败绝不可写盘");
 
-    // 4. script dry_test 通过后写入
+    // 4. script approval_policy=never 且 dry_test 通过后写入
     dryTestShouldPass = true;
     const passDry = await rawHttpRequest({
       port: rt.port,
       method: "PUT",
       path: "/local-api/v1/workers/my-script",
       headers: writeHeaders,
-      body: { kind: "script", command: `node ${scriptFile}`, dry_test: true },
+      body: { kind: "script", command: `node ${scriptFile}`, approval_policy: "never", dry_test: true },
     });
     assert.equal(passDry.status, 200);
     assert.equal(passDry.json?.ok, true);
+    assert.equal(passDry.json?.worker?.approval_policy, "never");
 
-    // 5. 删除时返回 referenced_scripts 且不删除脚本文件
+    // 5. 编辑自定义 agent Worker 时透传并保留 resume_command
+    const addAgent = await rawHttpRequest({
+      port: rt.port,
+      method: "PUT",
+      path: "/local-api/v1/workers/my-claude",
+      headers: writeHeaders,
+      body: {
+        kind: "agent",
+        command: "claude -p {prompt}",
+        resume_command: "claude -r {session} -p {prompt}",
+        approval_policy: "never",
+      },
+    });
+    assert.equal(addAgent.status, 200);
+    assert.equal(addAgent.json?.worker?.resume_command, "claude -r {session} -p {prompt}");
+
+    const editAgent = await rawHttpRequest({
+      port: rt.port,
+      method: "PUT",
+      path: "/local-api/v1/workers/my-claude",
+      headers: writeHeaders,
+      body: {
+        kind: "agent",
+        command: "claude -p {prompt}",
+        description: "updated desc",
+      },
+    });
+    assert.equal(editAgent.status, 200);
+    const persistedAgent = loadWorkersJson(cfgDir).find((w) => w.key === "my-claude");
+    assert.equal(persistedAgent?.resume_command, "claude -r {session} -p {prompt}", "未传 resume_command 时必须保留既有值");
+
+    // 6. 删除时返回 referenced_scripts 且不删除脚本文件
     const delRes = await rawHttpRequest({
       port: rt.port,
       method: "DELETE",
@@ -673,6 +804,7 @@ test("Suite C-11: 本机 Workers 表单 — 拒绝 shell 注入与 script risk�
       headers: writeHeaders,
     });
     assert.equal(delRes.status, 200);
+    assert.ok(Array.isArray(delRes.json?.referenced_scripts) && delRes.json.referenced_scripts.length === 1);
     assert.equal(fs.existsSync(scriptFile), true, "删除 Worker 绝不可删除脚本文件");
   } finally {
     await rt.close();
@@ -712,18 +844,22 @@ test("Suite C-12: macOS iMessage 本机配置与 -1743 引导（非 darwin 返�
     fs.rmSync(linuxDir, { recursive: true, force: true });
   }
 
-  // darwin 平台保存配置 & -1743 引导
+  // darwin 平台保存配置 & -1743 引导，同时断言 sendMacImessage 单对象入参契约
   const macDir = makeTempConfigDir("ah-im-mac-");
+  let receivedImessageOpts = null;
   const rtMac = await startLocalControlServer({
     configDir: macDir,
     port: 0,
     localNodeOpts: {
       platform: "darwin",
-      sendMacImessageFn: async () => ({
-        ok: false,
-        error_code: "macos_permission_denied",
-        error: "execution error: Not authorized to send Apple events to Messages. (-1743)",
-      }),
+      sendMacImessageFn: async (opts) => {
+        receivedImessageOpts = opts;
+        return {
+          ok: false,
+          error_code: "macos_permission_denied",
+          error: "execution error: Not authorized to send Apple events to Messages. (-1743)",
+        };
+      },
     },
   });
   try {
@@ -757,6 +893,10 @@ test("Suite C-12: macOS iMessage 本机配置与 -1743 引导（非 darwin 返�
     assert.equal(testIm.json?.ok, false);
     assert.equal(testIm.json?.error_code, "macos_permission_denied");
     assert.ok(Array.isArray(testIm.json?.guidance) && testIm.json.guidance.length >= 2);
+    assert.equal(typeof receivedImessageOpts, "object", "sendMacImessage 必须接收单对象参数");
+    assert.equal(receivedImessageOpts?.target, "+8613800138000");
+    assert.equal(receivedImessageOpts?.platform, "darwin");
+    assert.ok(typeof receivedImessageOpts?.message === "string" && receivedImessageOpts.message.length > 0);
   } finally {
     await rtMac.close();
     fs.rmSync(macDir, { recursive: true, force: true });
@@ -810,7 +950,7 @@ test("Suite D-13: T3 配对按 base_dir 单飞锁（409 auth_in_progress）、�
       method: "POST",
       path: "/local-api/v1/t3-auth/pair",
       headers: writeHeaders,
-      body: { base_dir: t3Base },
+      body: { worker_key: "t3-custom", base_dir: t3Base },
     });
     // 等待事件循环让第一个请求进入 authorizeT3McpFn
     await new Promise((r) => setTimeout(r, 30));
@@ -820,17 +960,19 @@ test("Suite D-13: T3 配对按 base_dir 单飞锁（409 auth_in_progress）、�
       method: "POST",
       path: "/local-api/v1/t3-auth/pair",
       headers: writeHeaders,
-      body: { base_dir: t3Base },
+      body: { worker_key: "t3-custom", base_dir: t3Base },
     });
     assert.equal(req2.status, 409);
     assert.equal(req2.json?.error, "auth_in_progress");
 
-    // 释放第一个请求，校验无头失败脱敏与 fallback_available
+    // 释放第一个请求，校验无头失败脱敏、fallback_available 与手动命令不含非法 --base-dir
     releaseFirst();
     const req1 = await req1Promise;
     assert.equal(req1.status, 502);
     assert.equal(req1.json?.fallback_available, true);
-    assert.match(req1.json?.manual_pairing_cmd || "", /ah workers auth t3/);
+    assert.equal(req1.json?.manual_pairing_cmd, "ah workers auth t3 --worker t3-custom --access full-access --browser");
+    assert.equal(String(req1.json?.manual_pairing_cmd || "").includes("--base-dir"), false);
+    assert.match(req1.json?.manual_t3_cli_cmd || "", /t3 auth pairing create --base-dir/);
     assert.equal(req1.text.includes("pair_leak_secret_999"), false, "错误回退文案绝不可泄露 pairingCredential");
     assert.equal(req1.text.includes("tok_leak_888"), false, "错误回退文案绝不可泄露 access_token");
 
@@ -859,5 +1001,157 @@ test("Suite D-13: T3 配对按 base_dir 单飞锁（409 auth_in_progress）、�
   } finally {
     await rt.close();
     fs.rmSync(cfgDir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// Suite E: 共享前端面板 local-node-panel.js 渲染回归（1 项）
+// ============================================================================
+
+function createPanelContainerStub() {
+  const listenersBySelector = new Map();
+  const container = {
+    _html: "",
+    get innerHTML() {
+      return this._html;
+    },
+    set innerHTML(val) {
+      this._html = String(val || "");
+      listenersBySelector.clear();
+    },
+    querySelectorAll(sel) {
+      if (sel === ".ln-tab") {
+        const matches = [...this._html.matchAll(/data-tab="([^"]+)"/g)];
+        return matches.map((m) => ({
+          dataset: { tab: m[1] },
+          addEventListener(ev, fn) {
+            if (ev === "click") listenersBySelector.set(`tab:${m[1]}`, fn);
+          },
+        }));
+      }
+      return [];
+    },
+    querySelector(sel) {
+      if (sel === "#ln-run-doctor" && this._html.includes('id="ln-run-doctor"')) {
+        return {
+          addEventListener(ev, fn) {
+            if (ev === "click") listenersBySelector.set("#ln-run-doctor", fn);
+          },
+        };
+      }
+      return null;
+    },
+    async clickTab(tabName) {
+      const fn = listenersBySelector.get(`tab:${tabName}`);
+      assert.ok(fn, `未找到 Tab 按钮: ${tabName}`);
+      await fn();
+    },
+    async clickSelector(sel) {
+      const fn = listenersBySelector.get(sel);
+      assert.ok(fn, `未找到按钮: ${sel}`);
+      await fn();
+    },
+  };
+  return container;
+}
+
+test("Suite E-14: local-node-panel.js 4 区块渲染、Daemon/Doctor 字段契约、非 darwin 隐藏 iMessage 与非回环只读态", async () => {
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+
+  async function mountWithEnv({ hostname = "127.0.0.1", platform = "darwin", lockStatus = "running" } = {}) {
+    globalThis.window = { location: { hostname } };
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      let payload = { ok: true };
+      if (u.endsWith("/session")) {
+        payload = { ok: true, mode: "device", csrf_token: "csrf_test_1", platform, read_only: false };
+      } else if (u.endsWith("/connection")) {
+        payload = {
+          ok: true,
+          connection: {
+            mode: "device",
+            hub_url: "http://127.0.0.1:8787",
+            device_id: "mac-mini",
+            max_concurrent: 0,
+            has_token: true,
+            platform,
+            daemon_lock: { status: lockStatus, pid: 4242, exists: lockStatus !== "missing" },
+            service: { installed: true, kind: "launchd", label: "com.a2ahub.device" },
+            imessage: { supported: platform === "darwin", enabled: true, targets: ["+8613800138000"] },
+          },
+        };
+      } else if (u.endsWith("/workers")) {
+        payload = { ok: true, workers: [{ key: "claude", kind: "agent", command: "claude -p {prompt}" }], presets: [] };
+      } else if (u.endsWith("/t3-auth")) {
+        payload = { ok: true, items: [{ worker_key: "t3", name: "T3 Code", base_dir: "/tmp/.t3", ready: false, server_online: true }] };
+      } else if (u.endsWith("/doctor")) {
+        payload = {
+          ok: true,
+          report: {
+            ok: false,
+            checks: [
+              { level: "OK", category: "config", message: "config.json 正常" },
+              { level: "WARN", category: "network", message: "Hub 暂时不可达" },
+              { level: "FAIL", category: "worker", message: "未找到可执行命令" },
+            ],
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(payload),
+      };
+    };
+
+    const container = createPanelContainerStub();
+    const handle = mountLocalNodePanel(container, { apiBase: "/api/v1/local-node" });
+    await handle.refresh();
+    return { container, handle };
+  }
+
+  try {
+    // 1. 回环 + macOS（running 锁、launchd 服务、默认并发 4、Doctor 真实 level/category、Workers never 策略、iMessage 卡片）
+    const { container, handle } = await mountWithEnv({ hostname: "127.0.0.1", platform: "darwin", lockStatus: "running" });
+    assert.match(container.innerHTML, /运行中 \(PID 4242\)/);
+    assert.match(container.innerHTML, /launchd \(com\.a2ahub\.device\)/);
+    assert.match(container.innerHTML, /name="max_concurrent"[^>]*value="4"/);
+
+    // 切到 Doctor Tab 并点击运行 Doctor
+    await container.clickTab("doctor");
+    await container.clickSelector("#ln-run-doctor");
+    assert.match(container.innerHTML, /\[FAIL\] worker/);
+    assert.match(container.innerHTML, /\[WARN\] network/);
+    assert.match(container.innerHTML, /\[OK\] config/);
+    assert.equal(container.innerHTML.includes("[info]"), false, "不得降级为 [info]");
+
+    // 切到 Workers Tab：审批策略必须包含 never/risk/always 且不含 auto
+    await container.clickTab("workers");
+    assert.match(container.innerHTML, /<option value="never">/);
+    assert.match(container.innerHTML, /<option value="risk">/);
+    assert.match(container.innerHTML, /<option value="always">/);
+    assert.equal(container.innerHTML.includes('<option value="auto">'), false, "不得出现不存在的 auto 审批策略");
+
+    // 切到 Auth Tab：darwin 展示 iMessage 卡片
+    await container.clickTab("auth");
+    assert.match(container.innerHTML, /macOS iMessage 本机提醒引导/);
+    handle.destroy();
+
+    // 2. 陈旧锁（stale）与非 darwin（linux）隐藏 iMessage 卡片
+    const linuxCase = await mountWithEnv({ hostname: "localhost", platform: "linux", lockStatus: "stale" });
+    assert.match(linuxCase.container.innerHTML, /已停止（残留锁）/);
+    await linuxCase.container.clickTab("auth");
+    assert.equal(linuxCase.container.innerHTML.includes("macOS iMessage 本机提醒引导"), false, "非 darwin 不应展示 iMessage 卡片");
+    linuxCase.handle.destroy();
+
+    // 3. 非回环域名访问自动进入只读禁用态
+    const remoteCase = await mountWithEnv({ hostname: "hub.public.example", platform: "darwin" });
+    assert.match(remoteCase.container.innerHTML, /只读提示/);
+    assert.match(remoteCase.container.innerHTML, /<button type="submit" class="btn primary" disabled>/);
+    remoteCase.handle.destroy();
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.fetch = prevFetch;
   }
 });

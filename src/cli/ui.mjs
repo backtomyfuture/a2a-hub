@@ -76,7 +76,7 @@ export async function runLocalUi({
   const cfg = loadConfigJson(configDir) || {};
   if (cfg.mode === "hub" && typeof fetchImpl === "function") {
     const localHubUrl = resolveLocalHubProbeUrl(configDir, cfg);
-    const ownerToken = loadOwnerToken(configDir);
+    const ownerToken = loadOwnerToken(configDir, env);
     if (localHubUrl && isLoopbackHubUrl(localHubUrl) && ownerToken) {
       try {
         const health = await fetchImpl(`${localHubUrl}/api/v1/health`, {
