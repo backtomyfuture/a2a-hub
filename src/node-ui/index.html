@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>a2a-hub · 本机节点管理 (ah ui)</title>
+  <link rel="icon" type="image/png" href="/favicon-32.png">
+  <link rel="stylesheet" href="/styles.css">
+  <style>
+    body { margin: 0; padding: 24px 16px; max-width: 860px; margin-inline: auto; }
+    .node-ui-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
+    .node-ui-header h1 { margin: 0; font-size: 20px; }
+    .node-ui-sub { font-size: 12px; opacity: 0.72; }
+  </style>
+</head>
+<body>
+  <header class="node-ui-header">
+    <div>
+      <h1>a2a-hub · 本机节点管理</h1>
+      <div id="node-ui-subtitle" class="node-ui-sub">仅限本机回环访问 · 覆盖连接、体检/日志、本机 Workers 与 T3/Mac 授权</div>
+    </div>
+  </header>
+  <main id="node-ui-root">正在初始化本机管理会话…</main>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

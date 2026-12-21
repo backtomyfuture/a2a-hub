@@ -7,10 +7,11 @@ import { renderDispatchModal, resetDispatchModalState } from "./components/dispa
 import { clearScheduleDrawerCache, refreshScheduleDrawerStatus, renderScheduleDrawer } from "./components/schedule-drawer.js";
 import { renderScheduleModal, resetScheduleModalState } from "./components/schedule-modal.js";
 import { renderSettingsDrawer, resetSettingsCache } from "./components/settings-drawer.js";
+import { mountLocalNodePanel } from "./components/local-node-panel.js";
 import { setState, store, subscribe } from "./state.js";
 import { uiIcon } from "./icons.js";
 import { classifySseRefresh, computeReconnectDelayMs } from "./live-sync.js";
-import { showToast } from "./utils.js";
+import { bindBackdropClose, showToast } from "./utils.js";
 import { renderAgentsView } from "./views/agents.js";
 import { renderHomeView } from "./views/home.js";
 import { isSchedulePanelOpen, renderSchedulesView } from "./views/schedules.js";
@@ -145,15 +146,17 @@ function renderAll() {
     else if (store.activeTab === "schedules") renderSchedulesView(mainEl, refreshState);
   }
 
-  const nextDrawerKey = store.showSettingsDrawer
-    ? "settings"
-    : store.selectedScheduleKey
-      ? `schedule:${store.selectedScheduleKey}:${store.scheduleDrawerTab || "run"}`
-      : store.selectedDeviceId
-        ? `device:${store.selectedDeviceId}`
-        : store.selectedAgentId
-          ? `agent:${store.selectedAgentId}`
-          : "";
+  const nextDrawerKey = store.showLocalNodeDrawer
+    ? "local-node"
+    : store.showSettingsDrawer
+      ? "settings"
+      : store.selectedScheduleKey
+        ? `schedule:${store.selectedScheduleKey}:${store.scheduleDrawerTab || "run"}`
+        : store.selectedDeviceId
+          ? `device:${store.selectedDeviceId}`
+          : store.selectedAgentId
+            ? `agent:${store.selectedAgentId}`
+            : "";
   if (!nextDrawerKey) {
     if (lastRenderedDrawerKey === "settings") resetSettingsCache();
     if (lastRenderedDrawerKey.startsWith("schedule:")) clearScheduleDrawerCache();
@@ -173,7 +176,35 @@ function renderAll() {
       }
     }
     lastRenderedDrawerKey = nextDrawerKey;
-    if (store.showSettingsDrawer) renderSettingsDrawer(drawerRoot, refreshState);
+    if (store.showLocalNodeDrawer) {
+      drawerRoot.innerHTML = `
+        <div class="drawer-backdrop" data-local-node-backdrop>
+          <aside class="drawer-panel" style="max-width:760px;width:94vw">
+            <div class="row-between" style="margin-bottom:14px">
+              <div>
+                <h2 style="margin:0;font-size:18px">本机节点管理（Hub 同机合流）</h2>
+                <div class="muted" style="font-size:12px">仅限本机回环地址可写 · 覆盖连接、离线体检/日志、本机 Workers 与 T3/iMessage 授权</div>
+              </div>
+              <button class="btn btn-ghost btn-sm" id="local-node-drawer-close" type="button">关闭</button>
+            </div>
+            <div id="local-node-drawer-body"></div>
+          </aside>
+        </div>
+      `;
+      const closeLocalNode = () => {
+        if (location.hash === "#local-node") {
+          history.replaceState(null, "", location.pathname + location.search);
+        }
+        setState({ showLocalNodeDrawer: false });
+      };
+      bindBackdropClose(drawerRoot.querySelector("[data-local-node-backdrop]"), closeLocalNode);
+      drawerRoot.querySelector("#local-node-drawer-close")?.addEventListener("click", closeLocalNode);
+      mountLocalNodePanel(drawerRoot.querySelector("#local-node-drawer-body"), {
+        apiBase: "/api/v1/local-node",
+        mode: "hub",
+        onChanged: () => void refreshState(),
+      });
+    } else if (store.showSettingsDrawer) renderSettingsDrawer(drawerRoot, refreshState);
     else if (store.selectedScheduleKey) renderScheduleDrawer(drawerRoot, refreshState);
     else if (store.selectedDeviceId) renderDeviceDrawer(drawerRoot, refreshState);
     else renderAgentDrawer(drawerRoot, refreshState);
@@ -349,12 +380,29 @@ document.addEventListener("visibilitychange", () => {
   scheduleRefreshState({ refreshThread: store.activeTab === "threads" });
 });
 
+function syncHashDrawer() {
+  if (location.hash === "#local-node") {
+    setState({
+      showLocalNodeDrawer: true,
+      showSettingsDrawer: false,
+      selectedAgentId: null,
+      selectedDeviceId: null,
+      selectedScheduleKey: null,
+    });
+  }
+}
+
+window.addEventListener("hashchange", syncHashDrawer);
+
 async function bootApp() {
   const qs = new URLSearchParams(location.search);
   const deepThread = qs.get("thread");
   if (deepThread) {
     store.activeTab = "threads";
     store.selectedThreadId = deepThread;
+  }
+  if (location.hash === "#local-node") {
+    store.showLocalNodeDrawer = true;
   }
 
   const sess = await api.session();
@@ -446,8 +494,11 @@ window.addEventListener("keydown", (e) => {
         dispatchContextId: "",
         dispatchGoalPrefill: "",
       });
-    } else if (store.showSettingsDrawer || store.selectedAgentId || store.selectedDeviceId || store.selectedScheduleKey) {
-      setState({ showSettingsDrawer: false, selectedAgentId: null, selectedDeviceId: null, selectedScheduleKey: null });
+    } else if (store.showLocalNodeDrawer || store.showSettingsDrawer || store.selectedAgentId || store.selectedDeviceId || store.selectedScheduleKey) {
+      if (store.showLocalNodeDrawer && location.hash === "#local-node") {
+        history.replaceState(null, "", location.pathname + location.search);
+      }
+      setState({ showLocalNodeDrawer: false, showSettingsDrawer: false, selectedAgentId: null, selectedDeviceId: null, selectedScheduleKey: null });
     }
   }
 });

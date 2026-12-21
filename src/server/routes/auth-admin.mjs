@@ -7,6 +7,7 @@ import { buildHubBrief } from "../../core/hub-health.mjs";
 import { resolveNotifyOnState, sanitizeAlertDetail } from "../../core/notifier.mjs";
 import { MAX_NOTIFY_TITLE_LEN, VALID_NOTIFY_URGENCIES, normalizeBarkOptions } from "../../core/playbooks.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
+import { checkStrictLocalControlRequest } from "../loopback-login.mjs";
 import {
   etagMatches,
   readJsonBody,
@@ -26,7 +27,29 @@ export async function handleAuthAdminRoutes(ctx) {
     feishuApproval,
     configDir, getHubUrl, curOwnerToken,
     enrichStateSnapshot,
+    issueLoopbackLoginCode, getListeningPort,
   } = ctx;
+
+  // 本机回环 + 机主专用：供同机 ah ui 换取一次性登录码直达 /#local-node，禁止经代理或非回环调用。
+  if (method === "POST" && pathname === "/api/v1/auth/loopback-login-code") {
+    if (!requireOwner(res, actor, "仅机主可签发本机一次性登录码")) return true;
+    const port = typeof getListeningPort === "function" ? getListeningPort() : null;
+    const check = checkStrictLocalControlRequest(req, port);
+    if (!check.ok) {
+      return sendError(res, 403, check.error || "仅允许本机回环直连签发登录码", check.reason || "local_control_forbidden");
+    }
+    if (typeof issueLoopbackLoginCode !== "function") {
+      return sendError(res, 500, "本机登录码签发器未初始化", "loopback_login_unavailable");
+    }
+    const issued = issueLoopbackLoginCode();
+    return sendJson(res, 200, {
+      ok: true,
+      code: issued.code,
+      expires_at: issued.expiresAt,
+      ttl_ms: issued.ttlMs,
+    });
+  }
+
   if (method === "GET" && pathname === "/api/v1/status/brief") {
     if (!requireOwnerOrLeader(res, actor, "仅机主或 Leader Agent 可查看中台健康简报")) return true;
     if (actor.kind === "agent") store.touchAgentSeen(actor.id);

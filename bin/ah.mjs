@@ -139,6 +139,8 @@ const HELP_COMMANDS = {
       安装、检查或卸载开机自启后台服务`,
   doctor: `  ah doctor [--config <dir>]
       只读自检配置、权限、本地 CLI 与 Hub 连通性`,
+  ui: `  ah ui [--port <port>] [--no-open] [--config <dir>]
+      打开本机节点管理界面（Hub 同机在线时直达控制台 /#local-node；纯节点或离线时启动 127.0.0.1 精简回环服务）`,
   agents: `  ah agents [list [--json] [--enabled] [--online] [--category <coding|research|review|browser|quick|general>] | pause <id> | resume <id>]
       说明：--category 仅切换文本输出中优先展示的类别遥测统计，不过滤 Agent 列表`,
   workers: `  ah workers <list | scan [--probe-models] | add | remove | auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]> [...]
@@ -159,7 +161,7 @@ const HELP_COMMANDS = {
 const DAILY_HELP_KEYS = ["up", "join", "update", "doctor", "service"];
 
 const HELP_GROUPS = [
-  { title: "日常运维", keys: ["up", "join", "update", "doctor", "service", "setup", "daemon", "expose"] },
+  { title: "日常运维", keys: ["up", "join", "update", "doctor", "service", "ui", "setup", "daemon", "expose"] },
   { title: "任务与协作", keys: ["task", "workflow", "report", "present", "inbox", "agents", "workers"] },
   { title: "定时与文件", keys: ["schedule", "file"] },
 ];
@@ -183,7 +185,7 @@ function helpText({ all = false } = {}) {
     return `${header}
 ${DAILY_HELP_KEYS.map((key) => HELP_COMMANDS[key]).join("\n")}
 
-查看全部 17 个命令（含任务、协作流、定时与文件命令），请运行 \`ah --help --all\`。
+查看全部 18 个命令（含本机节点管理、任务、协作流、定时与文件命令），请运行 \`ah --help --all\`。
 `;
   }
   const groups = HELP_GROUPS.map(
@@ -475,6 +477,12 @@ async function main() {
   if (cmd === "doctor") {
     const { runDoctor } = await import("../src/cli/doctor.mjs");
     return await runDoctor({ configDir });
+  }
+
+  if (cmd === "ui") {
+    const { runLocalUi } = await import("../src/cli/ui.mjs");
+    await runLocalUi({ configDir, flags });
+    return 0;
   }
 
   if (cmd === "update") {

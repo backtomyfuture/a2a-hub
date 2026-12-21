@@ -18,9 +18,11 @@ import {
 } from "../core/controller-presence.mjs";
 import { OAuthService, resolveOAuthOrigin } from "../core/oauth.mjs";
 import {
+  SESSION_COOKIE_NAME,
   buildSetSessionCookieHeader,
   checkSpoofedHeader,
   createSessionCookieValue,
+  parseCookies,
   resolveRequestActor,
 } from "./auth.mjs";
 import { handleApprovalLinkRequest } from "./approval-page.mjs";
@@ -47,10 +49,17 @@ import { handleTaskRoutes } from "./routes/tasks.mjs";
 import { handleFileRoutes } from "./routes/files.mjs";
 import { createHookRouteHandler } from "./routes/hooks.mjs";
 import { handleOAuthRoutes } from "./routes/oauth.mjs";
+import { handleLocalNodeRoutes } from "./routes/local-node.mjs";
 import {
   LOOPBACK_LOGIN_QUERY,
+  checkStrictLocalControlRequest,
   createLoopbackLoginIssuer,
+  deriveLocalCsrfToken,
+  verifySameOriginCsrf,
 } from "./loopback-login.mjs";
+
+const LOCAL_NODE_WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const ALLOWED_LOGIN_NEXT = new Map([["local-node", "/#local-node"]]);
 
 function isOAuthPath(pathname) {
   return (
@@ -111,6 +120,7 @@ export function startHubHttpServer({
   env = process.env,
   processEnv = process.env,
   envResolver = null,
+  localNodeOpts = null,
 } = {}) {
   const getOwnerToken = () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
   const presence = controllerPresence || new ControllerPresence();
@@ -121,11 +131,17 @@ export function startHubHttpServer({
   });
   const loopbackLogin = createLoopbackLoginIssuer();
   const handleHookRoutes = createHookRouteHandler();
+  const getListeningPort = () => {
+    const addr = server.address();
+    if (typeof addr === "object" && addr && Number.isInteger(addr.port) && addr.port > 0) {
+      return addr.port;
+    }
+    const m = /:(\d+)$/.exec(String(listen || ""));
+    return m ? Number(m[1]) : 8787;
+  };
   const getHubUrl = () => {
     if (typeof hubUrlResolver === "function") return String(hubUrlResolver() || "");
-    const addr = server.address();
-    const port = typeof addr === "object" && addr ? addr.port : 8787;
-    return `http://127.0.0.1:${port}`;
+    return `http://127.0.0.1:${getListeningPort()}`;
   };
 
 
@@ -184,6 +200,8 @@ export function startHubHttpServer({
       env,
       processEnv,
       envResolver,
+      issueLoopbackLoginCode: loopbackLogin.issue,
+      getListeningPort,
     };
 
     if (pathname === "/api/v1/mcp") {
@@ -497,6 +515,34 @@ export function startHubHttpServer({
     }
 
 
+    if (pathname === "/api/v1/local-node" || pathname.startsWith("/api/v1/local-node/")) {
+      if (actor.kind !== "owner") {
+        return sendError(res, 403, "仅机主可访问本机节点管理接口", "owner_only");
+      }
+      const localCheck = checkStrictLocalControlRequest(req, getListeningPort());
+      if (!localCheck.ok) {
+        return sendError(res, 403, localCheck.error, localCheck.reason || "local_control_forbidden");
+      }
+      const cookies = parseCookies(req);
+      const sessionKey = cookies[SESSION_COOKIE_NAME] || curOwnerToken || "owner";
+      const csrfToken = deriveLocalCsrfToken(serverSecret || curOwnerToken || "ah-local", sessionKey);
+      if (LOCAL_NODE_WRITE_METHODS.has(method)) {
+        const csrfCheck = verifySameOriginCsrf(req, {
+          expectedOrigin: localCheck.origin,
+          expectedCsrfToken: csrfToken,
+        });
+        if (!csrfCheck.ok) {
+          return sendError(res, 403, csrfCheck.error, csrfCheck.reason || "csrf_forbidden");
+        }
+      }
+      if (await handleLocalNodeRoutes(ctx, {
+        prefix: "/api/v1/local-node",
+        mode: "hub",
+        getCsrfToken: () => csrfToken,
+        ...(localNodeOpts || {}),
+      })) return;
+    }
+
     if (await handleAuthAdminRoutes(ctx)) return;
     if (await handleControllerRoutes(ctx)) return;
     if (await handleWorkflowRoutes(ctx)) return;
@@ -515,7 +561,7 @@ export function startHubHttpServer({
       const url = new URL(req.url || "/", "http://127.0.0.1");
       const pathname = url.pathname;
 
-      // 本机一次性登录码（?login=）：核验后种入 HttpOnly 会话 Cookie，302 到干净的 /。
+      // 本机一次性登录码（?login=）：核验后种入 HttpOnly 会话 Cookie，302 到干净的 /（白名单 next 仅放行 local-node）。
       if ((req.method || "GET") === "GET" && pathname === "/") {
         const loginCode = url.searchParams.get(LOOPBACK_LOGIN_QUERY);
         if (loginCode) {
@@ -524,8 +570,10 @@ export function startHubHttpServer({
             const consumed = loopbackLogin.consume(loginCode, req);
             if (consumed.ok) {
               const cookieVal = createSessionCookieValue(curOwnerToken, serverSecret);
+              const nextRaw = String(url.searchParams.get("next") || "").trim();
+              const targetLocation = ALLOWED_LOGIN_NEXT.get(nextRaw) || "/";
               res.writeHead(302, {
-                Location: "/",
+                Location: targetLocation,
                 "Set-Cookie": buildSetSessionCookieHeader(req, cookieVal),
                 "Cache-Control": "no-store",
               });
