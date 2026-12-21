@@ -295,7 +295,7 @@ export class WakeChannelScheduler {
         health = "degraded";
         if (!lastErrorCode) {
           lastErrorCode = "disabled";
-          lastError = `中继 Mac 设备「${dev.name || dev.id}」未开启本地 iMessage 提醒开关（AH_IMESSAGE_WAKE=1）`;
+          lastError = `中继 Mac 设备「${dev.name || dev.id}」未开启本地 iMessage 提醒开关（可在控制台「设备设置」开启，或在 app.env 设置 AH_IMESSAGE_WAKE=1）`;
         }
       }
     }
@@ -685,7 +685,7 @@ export class WakeChannelScheduler {
       return { ok: false, ignored: true, reason: "unknown_or_mismatched_wake_id" };
     }
     this._inFlightDeviceWakes.delete(wakeId);
-    const st = this._getState(entry.agentId);
+    const st = entry.agentId ? this._getState(entry.agentId) : null;
     const rawStatus = String(result.status || "").trim().toLowerCase();
     const isOk = rawStatus ? rawStatus === "ok" : Boolean(result.ok);
     const status = rawStatus || (isOk ? "ok" : String(result.error_code || "imessage_failed").trim().toLowerCase());
@@ -693,7 +693,7 @@ export class WakeChannelScheduler {
 
     let out;
     if (isOk) {
-      this._markSuccess(st, { latencyMs, isUnackedRetry: entry.isUnackedRetry, now });
+      if (st) this._markSuccess(st, { latencyMs, isUnackedRetry: entry.isUnackedRetry, now });
       out = { ok: true, channel: "imessage", wake_id: wakeId, status: "ok", latency_ms: latencyMs };
     } else {
       const errCode = status || "imessage_failed";
@@ -701,14 +701,16 @@ export class WakeChannelScheduler {
         errCode === "macos_permission_denied"
           ? "macOS 未授予「信息 (Messages)」自动化权限，请在系统设置 → 隐私与安全性 → 自动化 中勾选允许"
           : errCode === "disabled"
-            ? "Mac 设备未开启 iMessage 提醒开关（请在对应电脑 app.env 设置 AH_IMESSAGE_WAKE=1）"
+            ? "Mac 设备未开启 iMessage 提醒开关（可在控制台「设备设置」开启，或在对应电脑 app.env 设置 AH_IMESSAGE_WAKE=1）"
             : errCode === "targets_not_configured"
-              ? "这台 Mac 已打开提醒开关，但还没有填写允许接收的联系人。请在该电脑配置目录的 app.env 写入 AH_IMESSAGE_WAKE_TARGETS（手机号或 Apple ID 邮箱），然后重启守护进程"
+              ? "这台 Mac 已打开提醒开关，但还没有填写允许接收的联系人。请在控制台「设备设置」添加白名单，或在该电脑配置目录的 app.env 写入 AH_IMESSAGE_WAKE_TARGETS（手机号或 Apple ID 邮箱）"
               : errCode === "target_not_allowed"
-                ? "该联系人不在这台 Mac 的允许名单内。请把号码或邮箱加入 AH_IMESSAGE_WAKE_TARGETS 后重启守护进程"
+                ? "该联系人不在这台 Mac 的允许名单内。请在控制台「设备设置」加入白名单，或把号码或邮箱加入 AH_IMESSAGE_WAKE_TARGETS"
                 : String(result.error || `iMessage 发送失败 (${errCode})`);
-      const rollbackSnapshot = st.last_wake_id === wakeId ? entry.prevSnapshot : null;
-      this._markFailure(st, errCode, errText, now, { latencyMs, rollbackSnapshot });
+      if (st) {
+        const rollbackSnapshot = st.last_wake_id === wakeId ? entry.prevSnapshot : null;
+        this._markFailure(st, errCode, errText, now, { latencyMs, rollbackSnapshot });
+      }
       out = { ok: false, channel: "imessage", wake_id: wakeId, status: errCode, error_code: errCode, error: errText, latency_ms: latencyMs };
     }
 
@@ -746,6 +748,66 @@ export class WakeChannelScheduler {
       return { ...res, channel: "webhook" };
     }
     return { ok: false, skipped: true, reason: "wake_not_configured", error: "该 Agent 未启用唤醒提醒", error_code: "wake_not_configured" };
+  }
+
+  // 设备级 iMessage 连通性测试（控制台「设备设置」直测，不绑定任何 Agent 且不污染 Agent 唤醒健康态）。
+  async testDeviceImessageWake(deviceId, target, { now = Date.now() } = {}) {
+    const devId = String(deviceId || "").trim();
+    if (!devId) return { ok: false, channel: "imessage", error_code: "invalid_device", error: "设备 ID 不能为空" };
+    const targetCheck = validateImessageTarget(target);
+    if (!targetCheck.ok) {
+      return { ok: false, channel: "imessage", error_code: targetCheck.code || "invalid_target", error: targetCheck.error };
+    }
+    const dev = this.store?.getDevice?.(devId);
+    if (!dev) return { ok: false, channel: "imessage", error_code: "device_not_found", error: "设备不存在" };
+    if (!dev.enabled || !this.broker?.isDeviceOnline?.(dev, now)) {
+      return { ok: false, channel: "imessage", error_code: "device_offline", error: `中继 Mac 设备「${dev.name || dev.id}」当前离线` };
+    }
+
+    const wakeId = `wk_${crypto.randomBytes(6).toString("hex")}`;
+    const message = buildDoorbellMessage({ isTest: true });
+    const signalPayload = {
+      wake_id: wakeId,
+      channel: "imessage",
+      agent_id: "",
+      target: targetCheck.target,
+      message,
+      expires_at: now + this.deviceWakeTtlMs,
+    };
+
+    let resolveTest = null;
+    const testPromise = new Promise((resolve) => {
+      resolveTest = resolve;
+    });
+    this._inFlightDeviceWakes.set(wakeId, {
+      agentId: null,
+      deviceId: devId,
+      createdAt: now,
+      isUnackedRetry: false,
+      prevSnapshot: null,
+      resolveTest,
+    });
+
+    this.broker.requestDeviceWake(devId, signalPayload, { now, ttlMs: this.deviceWakeTtlMs });
+
+    return await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const entry = this._inFlightDeviceWakes.get(wakeId);
+        if (entry) entry.resolveTest = null;
+        resolve({
+          ok: false,
+          channel: "imessage",
+          wake_id: wakeId,
+          error_code: "timeout",
+          error: "等待 Mac 执行 iMessage 测试提醒超时，请检查设备是否在线并已开启本地提醒开关",
+        });
+      }, this.testWaitMs);
+      if (typeof timer.unref === "function") timer.unref();
+      testPromise.then((res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+    });
   }
 
   // 只处理聊天类门铃事件；Webhook 由 hub-runtime 并行调用 WebhookDispatcher.handleEvent。
@@ -833,7 +895,7 @@ export class WakeChannelScheduler {
       if (now - entry.createdAt > this.deviceWakeTtlMs * 2) {
         this._inFlightDeviceWakes.delete(wakeId);
         try {
-          const st = this._states.get(entry.agentId);
+          const st = entry.agentId ? this._states.get(entry.agentId) : null;
           if (st && st.last_wake_id === wakeId && st.last_status === "pending") {
             this._markFailure(st, "device_result_timeout", "中继 Mac 长时间未回传提醒执行结果", now);
           }

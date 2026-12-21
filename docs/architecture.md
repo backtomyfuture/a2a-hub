@@ -70,3 +70,11 @@ HTTP 网关在 `src/server/http-server.mjs` 负责鉴权注入、Accept 矩阵�
 - 只读可见与发起方控制分开：Leader 可以看全局线程；回复、取消仍要求机主或 `from_node === actor.id`。
 - 终态接力生成的新任务 `from_node` 是当前调用者；源任务状态、源发起人、源水位保持不变。线程级 `from_node` 始终是该线程最早的发起人。
 - 他人发起的 `workflow_run` 在只读线程视图里只保留进度摘要（状态、步数、当前步名称、截断结论）。完整目标与步骤只有发起方、中台定时（仅限 Leader/控制端只读）和机主能看；`a2a_inspect(view="workflow")` 对他人非定时流程继续拒绝。
+
+## 远程设备设置与脱敏自检通道（零新表、双层守门）
+
+- **内存信令与无状态自愈**：设备能力快照、`settings_apply`、`doctor` 触发/报告及 `workspace-root` 信令均存放在 `LongPollBroker` 内存 Map（带 TTL），不新增 SQLite 表；当 Hub 重启导致在线设备能力快照为空时，`pollDeviceState` 自动下发 `sync_requested: true` 触发设备补同步。
+- **双层安全守门（防 Hub 失陷穿透）**：
+  1. Hub 侧 `POST /api/v1/devices/:id/settings`、`POST /api/v1/devices/:id/imessage-test`、`GET/POST /api/v1/devices/:id/doctor` 强制 `requireOwner`；设备回传 `settings-results` / `doctor-report` 严格校验 `actor.kind === "owner" || (actor.kind === "device" && actor.id === devId)` 防跨设备冒充；下发设置记日志并异步触发机主审计通知。
+  2. 设备侧 `DeviceDaemon` 执行任何远程设置前先刷新 `app.env` 校验 `AH_REMOTE_DEVICE_SETTINGS`（兼容 `AH_REMOTE_WORKSPACE_EDIT`，内嵌 Hub 默认开、远端默认关），并对载荷做二次白名单校验；`app.env` 写入强制走 `patchNodeAppEnv(..., { source: "remote" })`，`workers.json` 仅允许改已有 Worker 的 `enabled` / `workspace_root`，严禁新增/删除或触碰 `EXEC_CONTROL_KEYS`。
+- **隐私隔离与双重脱敏**：`imessage_config.targets` 与 `doctor` 检查明细仅限机主独占的 `enrichStateSnapshot` 和 `GET /api/v1/devices/:id/doctor` 返回，绝不进入 `formatAgentsPublicList`、MCP 工具或非机主接口；`doctor` 报告在设备端采集与 Hub 接收时各做一次凭据脱敏与长度/条数裁剪（240 字符 / 50 条）。

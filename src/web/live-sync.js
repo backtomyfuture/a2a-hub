@@ -18,6 +18,7 @@ export function classifySseRefresh({
   activeTab = "home",
   selectedThreadId = "",
   selectedAgentId = "",
+  selectedDeviceId = "",
   selectedScheduleKey = "",
   showSettingsDrawer = false,
 } = {}) {
@@ -43,14 +44,14 @@ export function classifySseRefresh({
         skippedTabs.add("home");
       }
     } else if (type === "agent.heartbeat") {
-      if (activeTab === "home" || activeTab === "agents" || Boolean(selectedAgentId)) {
+      if (activeTab === "home" || activeTab === "agents" || Boolean(selectedAgentId) || Boolean(selectedDeviceId)) {
         shouldRefreshState = true;
       } else {
         skippedTabs.add("agents");
         skippedTabs.add("home");
       }
     } else if (type.startsWith("agent.") || type.startsWith("device.")) {
-      if (activeTab !== "schedules" || Boolean(selectedAgentId) || Boolean(showSettingsDrawer)) {
+      if (activeTab !== "schedules" || Boolean(selectedAgentId) || Boolean(selectedDeviceId) || Boolean(showSettingsDrawer)) {
         shouldRefreshState = true;
       } else {
         skippedTabs.add("agents");

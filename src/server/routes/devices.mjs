@@ -28,6 +28,11 @@ import {
   isNonEmptyCapabilityCard,
   assertCapabilityDispatch,
 } from "../../core/capability-card.mjs";
+import {
+  sanitizeDoctorReport,
+  sanitizeSettingsApplyResult,
+  validateRemoteDeviceSettingsPatch,
+} from "../../core/device-settings.mjs";
 import { pollDeviceState, resolveDeviceSyncWorkers } from "../../core/device-sync.mjs";
 import { shellQuote } from "../../core/receipt.mjs";
 import {
@@ -37,6 +42,7 @@ import {
   parseScriptBaseCommand,
   VALID_SCRIPT_OUTPUT_MODES,
 } from "../../core/script-worker.mjs";
+import { validateImessageTarget } from "../../core/wake-channels.mjs";
 import { MAX_ROOT_PATH_LEN, WORKSPACE_ROOT_MODES } from "../../core/workspace-edit.mjs";
 import { buildDeviceJoinCommands } from "../../templates/index.mjs";
 import { isValidModelInput, normalizeThinkingLevel, normalizeThinkingLevelsList } from "../../core/thinking.mjs";
@@ -653,12 +659,169 @@ export async function handleDeviceRoutes(ctx) {
       max_concurrent: clampMaxConcurrent(body.max_concurrent, undefined),
     });
     if (!synced) return sendError(res, 404, "设备不存在", "not_found");
-    if (body.capabilities && typeof broker.setDeviceCapabilities === "function") {
-      broker.setDeviceCapabilities(devId, body.capabilities);
+    if (typeof broker.setDeviceCapabilities === "function") {
+      broker.setDeviceCapabilities(
+        devId,
+        body.capabilities && typeof body.capabilities === "object" ? body.capabilities : {}
+      );
     }
     return sendJson(res, 200, {
       ok: true,
       ...synced,
+    });
+  }
+
+  // 机主在控制台下发远程设备设置（iMessage 开关/白名单、已有 Worker 启停）：
+  // 安全边界：强制 requireOwner，且仅转发白名单字段；设备侧执行前还会二次核验本地开关与载荷。
+  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/settings$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (!requireOwner(res, actor)) return true;
+    const devId = m[1];
+    const dev = store.getDevice(devId);
+    if (!dev) return sendError(res, 404, "设备不存在", "not_found");
+    const body = await readJsonBody(req);
+    const validated = validateRemoteDeviceSettingsPatch(body);
+    if (!validated.ok) {
+      return sendError(res, 400, validated.error, validated.code || "invalid_settings_patch");
+    }
+    if (validated.patch.worker_enabled) {
+      const wk = validated.patch.worker_enabled.worker_key;
+      const agent = store.getAgent(`${devId}--${wk}`);
+      if (!agent || agent.device_id !== devId) {
+        return sendError(res, 404, `Worker 不存在: ${wk}`, "worker_not_found");
+      }
+    }
+    const caps = broker.getDeviceCapabilities?.(devId) || null;
+    if (caps?.remote_settings_enabled !== true) {
+      return sendError(
+        res,
+        403,
+        "该电脑未开启远程设备设置开关：请在该电脑配置目录的 app.env 加入 AH_REMOTE_DEVICE_SETTINGS=1（无需重启，下轮巡检即生效）",
+        "remote_settings_disabled"
+      );
+    }
+    if (!broker.isDeviceOnline(dev)) {
+      return sendError(res, 409, "设备当前离线，修改未提交，请设备上线后重试", "device_offline");
+    }
+    const requestId = crypto.randomUUID();
+    broker.requestDeviceSettingsApply(devId, { requestId, patch: validated.patch, operator: actor.kind });
+    const changedFields = [];
+    if (validated.patch.imessage) {
+      const parts = [];
+      if (validated.patch.imessage.enabled !== undefined) parts.push(`enabled=${validated.patch.imessage.enabled}`);
+      if (validated.patch.imessage.targets !== undefined) parts.push(`targets_count=${validated.patch.imessage.targets.length}`);
+      changedFields.push(`imessage(${parts.join(",")})`);
+    }
+    if (validated.patch.worker_enabled) {
+      changedFields.push(`worker_enabled(${validated.patch.worker_enabled.worker_key}=${validated.patch.worker_enabled.enabled})`);
+    }
+    console.log(`[a2a-hub] 机主下发远程设备设置 device=${devId} request=${requestId} changes=${changedFields.join("; ")}`);
+    void ctx.notifier
+      ?.sendAlert?.({
+        title: "a2a-hub · 机主修改了设备设置",
+        body: `设备: ${dev.name || devId}\n变更: ${changedFields.join("；")}`,
+      })
+      .catch(() => {});
+    return sendJson(res, 202, { ok: true, pending: true, request_id: requestId });
+  }
+
+  // 设备回传远程设置执行结果：严格校验调用方身份防跨设备冒充。
+  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/settings-results$/.exec(pathname);
+  if (method === "POST" && m) {
+    const devId = m[1];
+    if (actor.kind !== "owner" && (actor.kind !== "device" || actor.id !== devId)) {
+      return sendError(res, 403, "无权上报其他设备设置结果", "forbidden");
+    }
+    if (!store.getDevice(devId)) return sendError(res, 404, "设备不存在", "not_found");
+    const body = await readJsonBody(req);
+    const sanitized = sanitizeSettingsApplyResult(body || {});
+    broker.setDeviceSettingsResult?.(devId, sanitized);
+    const seq = store.nextSeq();
+    broker.publish({
+      type: "device.settings_applied",
+      seq,
+      deviceId: devId,
+      requestId: sanitized.request_id,
+      ok: sanitized.ok,
+      code: sanitized.code,
+    });
+    return sendJson(res, 200, { ok: true, result: sanitized });
+  }
+
+  // 机主在控制台测试某台 Mac 设备的 iMessage 通道连通性（强制 requireOwner）。
+  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/imessage-test$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (!requireOwner(res, actor)) return true;
+    const devId = m[1];
+    const dev = store.getDevice(devId);
+    if (!dev) return sendError(res, 404, "设备不存在", "not_found");
+    const body = await readJsonBody(req);
+    const caps = broker.getDeviceCapabilities?.(devId) || null;
+    const target = String(body.target || "").trim() || String(caps?.imessage_config?.targets?.[0] || "").trim();
+    const targetCheck = validateImessageTarget(target);
+    if (!targetCheck.ok) {
+      return sendError(res, 400, targetCheck.error, targetCheck.code || "invalid_wake_target");
+    }
+    if (!wakeChannels || typeof wakeChannels.testDeviceImessageWake !== "function") {
+      return sendError(res, 503, "当前 Hub 未启用提醒调度器", "wake_scheduler_unavailable");
+    }
+    const result = await wakeChannels.testDeviceImessageWake(devId, targetCheck.target);
+    return sendJson(res, 200, { ok: Boolean(result?.ok), ...result });
+  }
+
+  // 机主触发设备即时刷新脱敏 doctor 自检报告（强制 requireOwner）或查看明细（仅机主可见）。
+  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/doctor$/.exec(pathname);
+  if (m) {
+    if (!requireOwner(res, actor)) return true;
+    const devId = m[1];
+    const dev = store.getDevice(devId);
+    if (!dev) return sendError(res, 404, "设备不存在", "not_found");
+    if (method === "GET") {
+      const report = broker.getDeviceDoctorReport?.(devId) || null;
+      return sendJson(res, 200, {
+        ok: true,
+        device_id: devId,
+        online: broker.isDeviceOnline(dev),
+        report,
+      });
+    }
+    if (method === "POST") {
+      if (!broker.isDeviceOnline(dev)) {
+        return sendError(res, 409, "设备当前离线，无法触发自检，请设备上线后重试", "device_offline");
+      }
+      const requestId = crypto.randomUUID();
+      broker.requestDeviceDoctor?.(devId, { requestId, operator: actor.kind });
+      return sendJson(res, 202, { ok: true, pending: true, request_id: requestId });
+    }
+  }
+
+  // 设备上报脱敏 doctor 自检报告：严格校验身份，Hub 侧再次脱敏截断后存入内存 Map。
+  m = /^\/api\/v1\/devices\/([A-Za-z0-9._-]+)\/doctor-report$/.exec(pathname);
+  if (method === "POST" && m) {
+    const devId = m[1];
+    if (actor.kind !== "owner" && (actor.kind !== "device" || actor.id !== devId)) {
+      return sendError(res, 403, "无权上报其他设备自检报告", "forbidden");
+    }
+    if (!store.getDevice(devId)) return sendError(res, 404, "设备不存在", "not_found");
+    const body = await readJsonBody(req);
+    const sanitized = sanitizeDoctorReport(body || {});
+    broker.setDeviceDoctorReport?.(devId, sanitized);
+    const seq = store.nextSeq();
+    broker.publish({
+      type: "device.doctor_reported",
+      seq,
+      deviceId: devId,
+      requestId: sanitized.request_id,
+      summary: sanitized.summary,
+    });
+    return sendJson(res, 200, {
+      ok: true,
+      report: {
+        generated_at: sanitized.generated_at,
+        reported_at: sanitized.reported_at,
+        request_id: sanitized.request_id,
+        summary: sanitized.summary,
+      },
     });
   }
 

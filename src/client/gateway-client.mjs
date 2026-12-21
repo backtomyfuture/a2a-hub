@@ -198,6 +198,14 @@ export class GatewayClient {
     return this.post(`/api/v1/devices/${encodeURIComponent(deviceId)}/wake-results`, result, opts);
   }
 
+  reportSettingsResult(deviceId, result = {}, opts = {}) {
+    return this.post(`/api/v1/devices/${encodeURIComponent(deviceId)}/settings-results`, result, opts);
+  }
+
+  reportDoctorReport(deviceId, report = {}, opts = {}) {
+    return this.post(`/api/v1/devices/${encodeURIComponent(deviceId)}/doctor-report`, report, opts);
+  }
+
   pollDevice(deviceId, { since = 0, timeout = 35, mode = "full", activeTaskIds = [], seenSteerIds = [], imessageWake = undefined, signal = null } = {}) {
     const qs = new URLSearchParams({ since: String(since), timeout: String(timeout) });
     if (mode && mode !== "full") {
