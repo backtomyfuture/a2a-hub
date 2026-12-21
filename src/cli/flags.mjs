@@ -34,6 +34,7 @@ const BOOLEAN_FLAGS = new Set([
   "finding",
   "browser",
   "no-browser",
+  "no-open",
   "revoke",
 ]);
 
@@ -76,7 +77,7 @@ export function parseSimpleFlags(argv) {
   return out;
 }
 
-export const OFFLINE_COMMANDS = new Set(["workers", "service", "mcp", "report"]);
+export const OFFLINE_COMMANDS = new Set(["workers", "service", "mcp", "report", "ui"]);
 export const CLIENT_REQUEST_COMMANDS = new Set([
   "agents",
   "task",

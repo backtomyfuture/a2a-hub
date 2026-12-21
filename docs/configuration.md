@@ -71,7 +71,14 @@ Railway 读取 [`.railway/railway.ts`](../.railway/railway.ts)（Infrastructure 
 
 ## 浏览器登录与会话安全
 
-控制台登录支持通过前端登录框提交机主口令（`POST /api/v1/auth/login`）或使用 Hub 启动日志打印的本机回环一次性登录链接（`?login=ah_login_...`），核验通过后服务端下发 `HttpOnly; SameSite=Lax` 的 HMAC 签名会话 Cookie（`ah_session`），并通过 `302 Location: /` 剥离地址栏一次性码。API 仅接受 `Authorization: Bearer` 请求头或会话 Cookie，不接受 `?token=` 查询参数。
+控制台登录支持通过前端登录框提交机主口令（`POST /api/v1/auth/login`）或使用 Hub 启动日志打印的本机回环一次性登录链接（`?login=ah_login_...`），核验通过后服务端下发 `HttpOnly; SameSite=Lax` 的 HMAC 签名会话 Cookie（`ah_session`），并通过 `302 Location: /` 剥离地址栏一次性码（仅白名单 `next=local-node` 可跳转至 `/#local-node`，防 Open Redirect）。API 仅接受 `Authorization: Bearer` 请求头或会话 Cookie，不接受 `?token=` 查询参数。
+
+### 精简版 `ah ui` 本机节点管理面（回环独占 & Hub 同机合流）
+
+- 在 **Hub 宿主机**运行 `ah ui` 时，若本机回环 Hub 正在运行且机主 Token 可读，会调用仅回环机主可访问的 `POST /api/v1/auth/loopback-login-code` 换取一次性登录码并直达 Hub 控制台 `/#local-node`，**不另起第二个本地端口**。
+- 在 **纯远端 `device` 节点**或本机 Hub 离线时，`ah ui` 启动仅绑定 `127.0.0.1` 的精简回环控制服务（显式拒绝 `--host` 参数），打印 5 分钟一次性登录链接（`HttpOnly; SameSite=Strict` 内存会话 Cookie）；SSH/无头环境自动输出 `ssh -L` 端口转发提示。
+- 面板严格克制在本机独占 4 项：①连接与重连（`hubUrl`/`token`/`deviceId`/`maxConcurrent`、`daemon.lock`、服务摘要与连通测试）；②离线 `doctor` 与脱敏 `daemon.log` 查看；③本机 `workers.json` 表单（含 `agent`/`script` 试跑校验与关联脚本保留提示）；④T3 本机原生 MCP 单飞锁配对（默认无头模式，失败给出脱敏原因与浏览器回退）与 macOS iMessage `-1743` 权限引导。
+- 所有本机高权接口（`/api/v1/local-node/*` 与 `/local-api/v1/*`）强制四重回环防跨站守卫：真实 TCP 回环 + 非空精确回环 `Host`/端口（防 DNS Rebinding）+ 拒绝代理转发头 + 写接口同源 `Origin`/`Sec-Fetch-Site` 与 `X-AH-Local-CSRF` 常量时间比对。
 
 ## 审批渠道
 

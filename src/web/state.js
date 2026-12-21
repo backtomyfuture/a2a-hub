@@ -22,6 +22,7 @@ export const store = {
   selectedAgentId: null,
   selectedDeviceId: null,
   showSettingsDrawer: false,
+  showLocalNodeDrawer: false,
   selectedThreadId: null,
   selectedThreadDetail: null,
   threadFilter: "all",

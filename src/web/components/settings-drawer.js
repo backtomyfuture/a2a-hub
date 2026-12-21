@@ -212,6 +212,16 @@ export function renderSettingsDrawer(root, refreshFn = null) {
 
         ${renderMcpOutletSection(s)}
 
+        <section class="card" style="background:var(--bg);margin-bottom:16px">
+          <div class="row-between" style="gap:10px">
+            <div>
+              <h3 class="section-title" style="font-size:14px;margin:0 0 4px">本机节点管理（ah ui）</h3>
+              <p class="muted" style="margin:0;font-size:12px">配置本机连接、离线 Doctor/日志、本机 Workers 与 T3/iMessage 授权（仅本机回环可写）。</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-open-local-node" style="flex-shrink:0">打开本机面板</button>
+          </div>
+        </section>
+
         <form id="settings-form">
         <section class="card" style="background:var(--bg);margin-bottom:16px">
           <h3 class="section-title" style="font-size:14px;margin-bottom:6px">手机 / 飞书实时提醒</h3>
@@ -332,6 +342,9 @@ export function renderSettingsDrawer(root, refreshFn = null) {
   });
   root.querySelector("#settings-drawer-close")?.addEventListener("click", () => {
     setState({ showSettingsDrawer: false });
+  });
+  root.querySelector("#btn-open-local-node")?.addEventListener("click", () => {
+    setState({ showSettingsDrawer: false, showLocalNodeDrawer: true });
   });
 
   root.querySelector("#btn-test-notifier")?.addEventListener("click", async () => {
