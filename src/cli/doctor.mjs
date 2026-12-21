@@ -8,24 +8,28 @@ import path from "node:path";
 import {
   BROWSER_USER_AGENT,
   isT3Worker,
-  loadAppEnv,
   loadConfigJson,
   loadOwnerToken,
   loadT3TrustedFolders,
   loadWorkersJson,
   readJsonIfExists,
   readLiveHubUrl,
+  resolveNoDeviceSetting,
   resolveT3SettingsPath,
   validateWorkerCommand,
   whichBinary,
 } from "../core/config.mjs";
 import { inspectT3McpStatus } from "../core/t3-mcp-auth.mjs";
+import {
+  readNodeAppEnvState,
+  resolveImessageWakeEnabled,
+  resolveRemoteDeviceSettingsWithSource,
+} from "../core/node-config.mjs";
 import { inspectInstalledService, resolveStableNodeExec, sameExecPath } from "../core/node-runtime.mjs";
 import { buildProcEnv, resolveNodeCmdShim, splitCommandLine } from "../core/proc.mjs";
 import { readServerSecret } from "../core/server-secret.mjs";
 import { readDaemonLockState } from "../core/daemon-lock.mjs";
 import { parseImessageWakeTargets } from "../core/wake-channels.mjs";
-import { resolveImessageWakeEnabled } from "../client/device-daemon.mjs";
 
 const T3_VALUE_FLAGS = new Set([
   "--base-dir",
@@ -187,7 +191,17 @@ export async function runDoctor({
     else push("WARN", `app.env 权限过宽，建议执行 chmod 600 ${envPath}`);
   }
 
-  const token = loadOwnerToken(configDir);
+  const envState = readNodeAppEnvState(configDir, { processEnv: env });
+  const mergedEnv = envState.mergedEnv;
+  if (envState.overrides.length > 0) {
+    // 仅打印被进程环境变量覆写的键名，严禁打印任何明文值或密钥。
+    push(
+      "INFO",
+      `进程环境变量正在覆写本机配置键（优先于 app.env，修改 app.env 不会覆盖）: ${envState.overrides.join(", ")}`
+    );
+  }
+
+  const token = loadOwnerToken(configDir, env);
   if (!token) {
     push("WARN", "未配置 AH_API_TOKEN（启动 Hub 时将自动生成机主口令）");
   } else {
@@ -208,8 +222,23 @@ export async function runDoctor({
     }
   }
 
+  const hasLocalDevice =
+    mode === "device" || (mode === "hub" && !resolveNoDeviceSetting({ env: mergedEnv, cfg }));
+  if (hasLocalDevice) {
+    const remoteSettings = resolveRemoteDeviceSettingsWithSource(mergedEnv, mode === "hub");
+    if (remoteSettings.enabled) {
+      const srcDesc = remoteSettings.source === "default" ? "本机 Hub 默认开启" : `来源: ${remoteSettings.source}`;
+      push("INFO", `远程设备设置开关已开启（${srcDesc}）`);
+    } else {
+      const srcDesc =
+        remoteSettings.source === "default"
+          ? "远端设备默认关闭，可在 app.env 设置 AH_REMOTE_DEVICE_SETTINGS=1 热开启"
+          : `来源: ${remoteSettings.source}`;
+      push("INFO", `远程设备设置开关未开启（${srcDesc}）`);
+    }
+  }
+
   if (platform === "darwin" && (mode === "hub" || mode === "device")) {
-    const mergedEnv = { ...loadAppEnv(configDir), ...env };
     const wakeOn = resolveImessageWakeEnabled(mergedEnv, false);
     const targets = parseImessageWakeTargets(mergedEnv.AH_IMESSAGE_WAKE_TARGETS);
     if (!wakeOn) {

@@ -17,10 +17,10 @@ import {
   findCliSpec,
   resolveWorkerCliSpec,
   getCliConfigPathsForWorker,
-  loadAppEnv,
   loadConfigJson,
   loadWorkersJson,
   probeCliModelCatalog,
+  readEnvFileCached,
   resolveClientToken,
   resolveSpecBinary,
   resolveWorkerSchemaRepairConfig,
@@ -76,7 +76,8 @@ import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
 import { normalizeThinkingLevel } from "../core/thinking.mjs";
 import { extractStreamProgressHint, WarmWorkerPool } from "../core/worker-transport.mjs";
-import { applyWorkspaceRoot, resolveRemoteWorkspaceEdit } from "../core/workspace-edit.mjs";
+import { applyWorkspaceRoot } from "../core/workspace-edit.mjs";
+import { resolveImessageWakeEnabled, resolveRemoteDeviceSettings } from "../core/node-config.mjs";
 import {
   acquireGitWorktree,
   isT3Worker,
@@ -616,14 +617,8 @@ const IMESSAGE_APPLESCRIPT = [
   "end run",
 ].join("\n");
 
-// 本机 Mac iMessage 提醒必须显式开启（默认关闭），防止未授权设备被远程触发系统自动化
-export function resolveImessageWakeEnabled(env = {}, defaultValue = false) {
-  const raw = String(env?.AH_IMESSAGE_WAKE ?? "").trim().toLowerCase();
-  if (!raw) return Boolean(defaultValue);
-  if (raw === "1" || raw === "true" || raw === "yes" || raw === "on") return true;
-  if (raw === "0" || raw === "false" || raw === "no" || raw === "off") return false;
-  return Boolean(defaultValue);
-}
+// 保留重导出以兼容既有测试；唯一权威实现位于 src/core/node-config.mjs。
+export { resolveImessageWakeEnabled };
 
 // 通过 osascript argv 参数安全发送 iMessage（严禁 shell 拼接，并双重校验目标白名单）
 export async function sendMacImessage({
@@ -785,12 +780,13 @@ export class DeviceDaemon {
     this.t3McpTransportFactory =
       typeof t3McpTransportFactory === "function" ? t3McpTransportFactory : createT3McpTransport;
     this.logger = logger;
-    // 是否接受控制台远程修改本机工作区根目录：AH_REMOTE_WORKSPACE_EDIT 显式开关优先，否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭）。
-    const mergedEnv = { ...loadAppEnv(configDir), ...this.env };
-    this.remoteWorkspaceEdit = resolveRemoteWorkspaceEdit(mergedEnv, allowRemoteWorkspaceEdit === true);
+    // 是否接受控制台远程修改本机设置/工作区根目录：AH_REMOTE_DEVICE_SETTINGS（兼容旧键 AH_REMOTE_WORKSPACE_EDIT）显式开关优先，
+    // 否则取参数默认（内嵌本机 Hub 设备传 true，远端设备默认关闭），并随 app.env 热刷新。
+    this._allowRemoteWorkspaceEditDefault = allowRemoteWorkspaceEdit === true;
     this._imessageWakeEnabledOverride = imessageWakeEnabled;
     this.imessageSenderFn = typeof imessageSenderFn === "function" ? imessageSenderFn : sendMacImessage;
-    this._refreshImessageWakeState();
+    this._appEnvInitialized = false;
+    this._refreshAppEnvState();
     this._lastWorkspaceApply = new Map(); // workerKey -> 最近一次远程修改结果（只含 name 与原因码）
 
     this.sessionStore = new SessionStore(configDir);
@@ -1320,8 +1316,9 @@ export class DeviceDaemon {
       });
   }
 
-  // 处理控制台下发的工作区根目录修改：先查本机开关，再由 applyWorkspaceRoot 校验并写 workers.json，结果随下一次同步回传。
+  // 处理控制台下发的工作区根目录修改：先热刷新本机开关，再由 applyWorkspaceRoot 校验并写 workers.json，结果随下一次同步回传。
   async _applyWorkspaceRequests(requests) {
+    this._refreshAppEnvState();
     for (const req of requests) {
       const workerKey = String(req?.worker_key || "");
       const root = req?.root || {};
@@ -1358,12 +1355,28 @@ export class DeviceDaemon {
   }
 
   _mergedRuntimeEnv() {
-    // 开关与白名单必须同一时机从 app.env + 进程 env 读取，避免一边生效一边漏读。
-    return { ...(this.configDir ? loadAppEnv(this.configDir) : {}), ...this.env };
+    // 仅合并磁盘 app.env（stat 缓存实时感知改盘）与外部注入的 this.env，
+    // 绝不经由 loadAppEnv() 混入全局 process.env，避免启动期快照或全局环境遮蔽 app.env 热更新。
+    const diskEnv = this.configDir ? readEnvFileCached(path.join(this.configDir, "app.env")) : {};
+    const out = { ...diskEnv };
+    if (this.env && typeof this.env === "object") {
+      for (const k of Object.keys(this.env)) {
+        const v = this.env[k];
+        if (v !== undefined) out[k] = v;
+      }
+    }
+    return out;
   }
 
-  _refreshImessageWakeState() {
+  // 热加载 app.env 中的运行期偏好开关（iMessage 提醒/白名单与远程设置开关），变更时置 _pendingConfigSync 触发能力重同步。
+  _refreshAppEnvState() {
+    const prevImessageEnabled = this.imessageWakeEnabled;
+    const prevImessageReady = this.imessageWakeReady;
+    const prevTargetsSig = Array.isArray(this.imessageWakeTargets) ? this.imessageWakeTargets.join(",") : "";
+    const prevRemoteEdit = this.remoteWorkspaceEdit;
+
     const mergedEnv = this._mergedRuntimeEnv();
+    this.remoteWorkspaceEdit = resolveRemoteDeviceSettings(mergedEnv, this._allowRemoteWorkspaceEditDefault);
     this.imessageWakeEnabled =
       this._imessageWakeEnabledOverride !== undefined
         ? Boolean(this._imessageWakeEnabledOverride)
@@ -1373,15 +1386,32 @@ export class DeviceDaemon {
     this.imessageWakeReady = Boolean(
       this.imessageWakeEnabled && this.platform === "darwin" && this.imessageWakeTargets.length > 0
     );
+
+    const nextTargetsSig = this.imessageWakeTargets.join(",");
+    const changed =
+      this._appEnvInitialized === true &&
+      (prevImessageEnabled !== this.imessageWakeEnabled ||
+        prevImessageReady !== this.imessageWakeReady ||
+        prevTargetsSig !== nextTargetsSig ||
+        prevRemoteEdit !== this.remoteWorkspaceEdit);
+    this._appEnvInitialized = true;
+    if (changed) {
+      this._pendingConfigSync = true;
+    }
+    return changed;
+  }
+
+  _refreshImessageWakeState() {
+    return this._refreshAppEnvState();
   }
 
   _reportImessageWake() {
-    this._refreshImessageWakeState();
+    this._refreshAppEnvState();
     return Boolean(this.imessageWakeReady);
   }
 
   async syncNow({ onlyIfChanged = false } = {}) {
-    this._refreshImessageWakeState();
+    this._refreshAppEnvState();
     this._loadWorkersIfChanged();
     this._cliConfigSignature = this._computeCliConfigSignature();
     if (this._t3McpForcedInvalid) {
@@ -1422,6 +1452,7 @@ export class DeviceDaemon {
   }
 
   async _flushLocalConfigChanges({ awaitSync = true } = {}) {
+    this._refreshAppEnvState();
     const workersChanged = this._loadWorkersIfChanged();
     const cliConfigChanged = this._hasCliConfigChanged();
     if (workersChanged) {

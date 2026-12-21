@@ -10,9 +10,11 @@ import {
   expandWorkerCwdPath,
   isT3Worker,
   loadWorkersJson,
+  mergeDiscoveredWorkers,
   resolveWorkerCliSpec,
   sanitizeSlug,
 } from "../core/config.mjs";
+import { mutateWorkersJson } from "../core/node-config.mjs";
 import { runDetachedArgv, splitCommandLine } from "../core/proc.mjs";
 import {
   expandHomePath,
@@ -373,6 +375,93 @@ export async function runScriptWorkerDryTest(
       /* 忽略临时目录清理异常 */
     }
   }
+}
+
+// 统一经由 node-config.mjs 的 mutateWorkersJson 原子更新 workers.json（供 ah workers scan / add / remove 复用）。
+export function applyScannedWorkers(
+  configDir,
+  discovered,
+  { force = false, probeModels = false, probedMap = null, fsImpl = fs } = {}
+) {
+  let merged = null;
+  let modelsUpdated = false;
+  mutateWorkersJson(
+    configDir,
+    (workers) => {
+      merged = mergeDiscoveredWorkers(workers, discovered, { force, repairBroken: true });
+      modelsUpdated = false;
+      if (probeModels && probedMap && probedMap.size > 0) {
+        for (const w of merged.workers) {
+          const probeRes = probedMap.get(w.key);
+          if (!probeRes) continue;
+          const nextModels = [...probeRes.models];
+          const prevModels = Array.isArray(w.models) ? w.models : [];
+          if (nextModels.length !== prevModels.length || nextModels.some((m, i) => m !== prevModels[i])) {
+            w.models = nextModels;
+            modelsUpdated = true;
+          }
+          if (!w.detected_model && probeRes.detected_model) {
+            w.detected_model = probeRes.detected_model;
+          }
+        }
+      }
+      const needsWrite =
+        merged.added.length > 0 ||
+        merged.updated.length > 0 ||
+        merged.repaired.length > 0 ||
+        modelsUpdated ||
+        !fsImpl.existsSync(path.join(configDir, "workers.json"));
+      if (!needsWrite) {
+        return { abort: true };
+      }
+      return { workers: merged.workers, forceWrite: true };
+    },
+    { fsImpl }
+  );
+  return { merged, modelsUpdated };
+}
+
+export function upsertWorkerEntry(configDir, entry, { kind = "agent", fsImpl = fs } = {}) {
+  return mutateWorkersJson(
+    configDir,
+    (workers) => {
+      const idx = workers.findIndex((w) => w && w.key === entry.key);
+      if (idx >= 0) {
+        // 切换/更新为快捷命令时彻底替换旧 AI 字段；反向从快捷命令切回普通 AI Worker 时同样剥离旧脚本字段
+        if (kind === "script") {
+          workers[idx] = entry;
+        } else {
+          const {
+            kind: _oldKind,
+            output_mode: _oldOutputMode,
+            args_schema: _oldArgsSchema,
+            ...restPrev
+          } = workers[idx] || {};
+          workers[idx] = { ...restPrev, ...entry };
+        }
+      } else {
+        workers.push(entry);
+      }
+      return workers;
+    },
+    { fsImpl }
+  );
+}
+
+export function removeWorkerEntry(configDir, key, { fsImpl = fs } = {}) {
+  let removed = [];
+  mutateWorkersJson(
+    configDir,
+    (workers) => {
+      removed = workers.filter((w) => w && w.key === key);
+      if (removed.length === 0) {
+        return { abort: true };
+      }
+      return workers.filter((w) => w && w.key !== key);
+    },
+    { fsImpl }
+  );
+  return { removed };
 }
 
 export function findReferencedScriptsUnderConfigDir(

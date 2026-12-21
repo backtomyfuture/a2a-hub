@@ -241,14 +241,78 @@ export function readJsonIfExists(filePath, fallback = null) {
   }
 }
 
-export function writeJsonAtomic(filePath, data, mode = 0o600) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode });
-  fs.renameSync(tmp, filePath);
+export const ENV_KEY_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+function makeConfigError(message, code) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+// 防软链覆盖写：检查目标文件本身及直接父目录是否为符号链接，防止原子 rename 绕过目录边界改写外部文件。
+function assertSafeAtomicTarget(filePath, fsImpl = fs) {
+  const parentDir = path.dirname(filePath);
   try {
-    fs.chmodSync(filePath, mode);
-  } catch {}
+    const parentStat = fsImpl.lstatSync(parentDir);
+    if (parentStat.isSymbolicLink()) {
+      throw makeConfigError(`拒绝通过符号链接目录写入配置文件: ${parentDir}`, "symlink_target_forbidden");
+    }
+  } catch (err) {
+    if (err?.code === "symlink_target_forbidden") throw err;
+    if (err?.code !== "ENOENT") throw err;
+  }
+
+  try {
+    const targetStat = fsImpl.lstatSync(filePath);
+    if (targetStat.isSymbolicLink()) {
+      throw makeConfigError(`拒绝向符号链接目标写入配置文件: ${filePath}`, "symlink_target_forbidden");
+    }
+    if (targetStat.isDirectory()) {
+      throw makeConfigError(`目标路径是目录而非文件: ${filePath}`, "EISDIR");
+    }
+  } catch (err) {
+    if (err?.code === "symlink_target_forbidden" || err?.code === "EISDIR") throw err;
+    if (err?.code !== "ENOENT") throw err;
+  }
+}
+
+// 统一原子写文件内核：拒绝软链 -> 同目录唯一临时文件(flag: "wx") -> 非 Windows 显式 chmod -> rename 原子替换 -> 异常必清理临时文件。
+function writeFileAtomic(filePath, content, { mode = 0o600, fsImpl = fs } = {}) {
+  const resolved = path.resolve(filePath);
+  assertSafeAtomicTarget(resolved, fsImpl);
+  fsImpl.mkdirSync(path.dirname(resolved), { recursive: true });
+  assertSafeAtomicTarget(resolved, fsImpl);
+  const tmp = `${resolved}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}`;
+  let renamed = false;
+  let existedBefore = false;
+  try {
+    fsImpl.writeFileSync(tmp, content, { encoding: "utf8", mode, flag: "wx" });
+    if (process.platform !== "win32") {
+      // 显式 chmod 消除进程 umask 与既有 0644 目标文件的权限影响，保证 rename 后文件严格满足权限要求。
+      fsImpl.chmodSync(tmp, mode);
+    }
+    assertSafeAtomicTarget(resolved, fsImpl);
+    fsImpl.renameSync(tmp, resolved);
+    renamed = true;
+  } catch (err) {
+    if (err?.code === "EEXIST") existedBefore = true;
+    throw err;
+  } finally {
+    if (!renamed && !existedBefore) {
+      try {
+        fsImpl.unlinkSync(tmp);
+      } catch {}
+    }
+  }
+}
+
+export function writeJsonAtomic(filePath, data, mode = 0o600, opts = {}) {
+  const fsImpl = opts?.fsImpl || fs;
+  const serialized = JSON.stringify(data, null, 2);
+  if (serialized === undefined) {
+    throw makeConfigError("无法将空值序列化为 JSON", "invalid_json_data");
+  }
+  writeFileAtomic(filePath, `${serialized}\n`, { mode, fsImpl });
 }
 
 export function readEnvFile(envPath) {
@@ -267,27 +331,83 @@ function formatEnvValue(val) {
   return JSON.stringify(s);
 }
 
-export function writeLockedAppEnvVars(configDir, updates = {}) {
-  const envPath = path.join(configDir, "app.env");
-  fs.mkdirSync(configDir, { recursive: true });
-  const cur = readEnvFile(envPath);
-  for (const [k, v] of Object.entries(updates)) {
-    if (v === undefined || v === null) {
-      delete cur[k];
-    } else {
-      cur[k] = String(v);
+export function writeLockedAppEnvVars(configDir, updates = {}, opts = {}) {
+  const fsImpl = opts?.fsImpl || fs;
+  if (!updates || typeof updates !== "object" || Array.isArray(updates)) {
+    throw makeConfigError("updates 必须是键值对象", "invalid_updates");
+  }
+  const updateEntries = Object.entries(updates);
+  for (const [k, v] of updateEntries) {
+    if (!ENV_KEY_RE.test(k)) {
+      throw makeConfigError(`非法的环境变量键名: ${k}`, "invalid_env_key");
+    }
+    if (v !== undefined && v !== null) {
+      const str = String(v);
+      if (/[\r\n\0]/.test(str)) {
+        throw makeConfigError(`环境变量 ${k} 的值不能包含换行符或空字符`, "invalid_env_value");
+      }
     }
   }
-  const lines = [
-    "# a2a-hub 运行时密钥与通知配置（0600 仅机主可读，勿提交到版本库）",
-    ...Object.entries(cur).map(([k, v]) => `${k}=${formatEnvValue(v)}`),
-  ];
-  const tmp = `${envPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
-  fs.writeFileSync(tmp, lines.join("\n") + "\n", { mode: 0o600 });
-  fs.renameSync(tmp, envPath);
+
+  const envPath = path.join(configDir, "app.env");
+  const resolvedEnvPath = path.resolve(envPath);
+  assertSafeAtomicTarget(resolvedEnvPath, fsImpl);
+
+  let hasExisting = false;
+  let existingRaw = "";
   try {
-    fs.chmodSync(envPath, 0o600);
-  } catch {}
+    existingRaw = fsImpl.readFileSync(resolvedEnvPath, "utf8");
+    hasExisting = true;
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+
+  const updateMap = new Map(updateEntries);
+  const writtenKeys = new Set();
+  const lines = [];
+
+  if (hasExisting) {
+    // 原位保留既有注释、空行与未修改键顺序，避免配置编辑破坏机主手工维护的 app.env 排版。
+    let normalizedRaw = existingRaw.replace(/\r\n/g, "\n");
+    if (normalizedRaw.endsWith("\n")) normalizedRaw = normalizedRaw.slice(0, -1);
+    const rawLines = normalizedRaw.length > 0 ? normalizedRaw.split("\n") : [];
+    for (const line of rawLines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) {
+        lines.push(line);
+        continue;
+      }
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) {
+        lines.push(line);
+        continue;
+      }
+      const key = trimmed.slice(0, eq).trim();
+      if (!updateMap.has(key)) {
+        lines.push(line);
+        continue;
+      }
+      const nextVal = updateMap.get(key);
+      if (nextVal === undefined || nextVal === null) {
+        writtenKeys.add(key);
+        continue;
+      }
+      if (!writtenKeys.has(key)) {
+        lines.push(`${key}=${formatEnvValue(nextVal)}`);
+        writtenKeys.add(key);
+      }
+    }
+  } else {
+    lines.push("# a2a-hub 运行时密钥与通知配置（0600 仅机主可读，勿提交到版本库）");
+  }
+
+  for (const [k, v] of updateEntries) {
+    if (writtenKeys.has(k) || v === undefined || v === null) continue;
+    lines.push(`${k}=${formatEnvValue(v)}`);
+    writtenKeys.add(k);
+  }
+
+  writeFileAtomic(resolvedEnvPath, `${lines.join("\n")}\n`, { mode: 0o600, fsImpl });
   invalidateConfigCache(configDir);
   return envPath;
 }
