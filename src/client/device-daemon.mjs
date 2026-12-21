@@ -1399,6 +1399,8 @@ export class DeviceDaemon {
             };
           } else {
             const overriddenKeys = [];
+            const changedKeys = [];
+            let restartRequired = false;
             const appliedParts = [];
             if (validated.patch.imessage) {
               const updates = {};
@@ -1413,14 +1415,19 @@ export class DeviceDaemon {
                 processEnv: this.env,
                 fsImpl: this.fsImpl,
               });
-              if (Array.isArray(envRes?.overridden) && envRes.overridden.length > 0) {
-                overriddenKeys.push(...envRes.overridden);
+              if (Array.isArray(envRes?.overridden_by_env) && envRes.overridden_by_env.length > 0) {
+                overriddenKeys.push(...envRes.overridden_by_env);
               }
+              if (Array.isArray(envRes?.changed_keys) && envRes.changed_keys.length > 0) {
+                changedKeys.push(...envRes.changed_keys);
+              }
+              if (envRes?.restart_required) restartRequired = true;
               appliedParts.push("imessage");
             }
             if (validated.patch.worker_enabled) {
               const { worker_key: wk, enabled } = validated.patch.worker_enabled;
               let missing = false;
+              let workerChanged = false;
               mutateWorkersJson(
                 this.configDir,
                 (workers) => {
@@ -1429,7 +1436,11 @@ export class DeviceDaemon {
                     missing = true;
                     return { abort: true };
                   }
-                  target.enabled = Boolean(enabled);
+                  const nextEnabled = Boolean(enabled);
+                  if ((target.enabled !== false) !== nextEnabled) {
+                    workerChanged = true;
+                  }
+                  target.enabled = nextEnabled;
                   return workers;
                 },
                 { fsImpl: this.fsImpl }
@@ -1445,6 +1456,7 @@ export class DeviceDaemon {
                 };
               } else {
                 this._workersMtime = null;
+                if (workerChanged) changedKeys.push(`worker_enabled:${wk}`);
                 appliedParts.push(`worker_enabled(${wk}=${enabled})`);
               }
             }
@@ -1459,7 +1471,8 @@ export class DeviceDaemon {
                     ? `设置已写入 app.env，但以下键被进程环境变量覆写：${overriddenKeys.join(", ")}`
                     : "设置已生效",
                 operator,
-                overridden_keys: overriddenKeys,
+                changed_keys: [...new Set(changedKeys)],
+                restart_required: restartRequired,
               };
               this.logger.info?.(
                 `[device-daemon] 控制台(${operator})更新了本机设置 (${appliedParts.join(", ")}) request=${requestId}`

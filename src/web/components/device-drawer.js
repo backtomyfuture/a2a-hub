@@ -67,7 +67,7 @@ function renderDoctorBody(report, { loading = false, error = "" } = {}) {
   }
   const summary = report.summary || { ok: 0, info: 0, warn: 0, fail: 0 };
   const checks = Array.isArray(report.checks) ? report.checks : [];
-  const reportedWhen = report.reported_at || report.generated_at;
+  const reportedWhen = report.checked_at || report.reported_at || report.generated_at;
   return `
     <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:8px">
       <span class="pill pill-success">正常 ${Number(summary.ok || 0)}</span>
@@ -272,10 +272,11 @@ export function renderDeviceDrawer(root, refreshFn) {
         if (statusEl) statusEl.innerHTML = formatSettingsApplyStatus(latest);
         showToast(latest.ok ? "设备设置已生效" : `设置未生效：${SETTINGS_ERROR_TEXT[latest.code] || latest.message || latest.code}`, !latest.ok);
         renderDeviceDrawer(root, refreshFn);
-        return;
+        return true;
       }
     }
     if (statusEl) statusEl.textContent = "已下发，设备暂未确认（可稍后刷新查看）。";
+    return false;
   };
 
   root.querySelector("#device-imessage-form")?.addEventListener("submit", async (e) => {
@@ -285,13 +286,15 @@ export function renderDeviceDrawer(root, refreshFn) {
     const enabled = Boolean(root.querySelector("#device-imessage-enabled")?.checked);
     const targets = parseTargetsInput(root.querySelector("#device-imessage-targets")?.value || "");
     if (saveBtn) saveBtn.disabled = true;
+    let confirmed = false;
     try {
       const res = await api.updateDeviceSettings(dev.id, { imessage: { enabled, targets } });
       if (statusEl) statusEl.textContent = "已下发设置，等待设备确认…";
-      await waitForSettingsResult(res.request_id, statusEl);
+      confirmed = await waitForSettingsResult(res.request_id, statusEl);
     } catch (err) {
       showToast(err.message || "下发设置失败", true);
-      if (saveBtn) saveBtn.disabled = !canSubmitRemote;
+    } finally {
+      if (!confirmed && saveBtn) saveBtn.disabled = !canSubmitRemote;
     }
   });
 
@@ -321,15 +324,17 @@ export function renderDeviceDrawer(root, refreshFn) {
       if (!workerKey) return;
       btn.disabled = true;
       const statusEl = root.querySelector("#device-settings-apply-status");
+      let confirmed = false;
       try {
         const res = await api.updateDeviceSettings(dev.id, {
           worker_enabled: { worker_key: workerKey, enabled: nextEnabled },
         });
         if (statusEl) statusEl.textContent = `已下发 Worker「${workerKey}」${nextEnabled ? "启用" : "停用"}指令，等待设备确认…`;
-        await waitForSettingsResult(res.request_id, statusEl);
+        confirmed = await waitForSettingsResult(res.request_id, statusEl);
       } catch (err) {
         showToast(err.message || "下发 Worker 开关失败", true);
-        btn.disabled = !canSubmitRemote;
+      } finally {
+        if (!confirmed) btn.disabled = !canSubmitRemote;
       }
     });
   });

@@ -115,8 +115,8 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       ...(doctorReport
         ? {
             doctor: {
-              generated_at: doctorReport.generated_at,
-              reported_at: doctorReport.reported_at,
+              checked_at: doctorReport.checked_at,
+              platform: doctorReport.platform,
               request_id: doctorReport.request_id || "",
               summary: doctorReport.summary,
             },

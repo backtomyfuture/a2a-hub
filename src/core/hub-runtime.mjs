@@ -144,6 +144,15 @@ export function createInProcessDeviceClient({
       const saved = typeof broker.setDeviceSettingsResult === "function"
         ? broker.setDeviceSettingsResult(devId, result)
         : null;
+      if (saved && typeof broker.consumeConfirmedWorkerEnabled === "function") {
+        const confirmed = broker.consumeConfirmedWorkerEnabled(devId, saved.request_id, { ok: saved.ok });
+        if (confirmed) {
+          const agentId = `${devId}--${confirmed.worker_key}`;
+          if (store.getAgent(agentId)) {
+            store.updateAgent(agentId, { enabled: confirmed.enabled });
+          }
+        }
+      }
       broker.publish({ type: "device.settings_applied", seq: store.nextSeq(), deviceId: devId });
       return { ok: true, result: saved };
     },

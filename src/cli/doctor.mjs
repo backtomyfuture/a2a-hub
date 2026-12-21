@@ -489,11 +489,12 @@ export async function collectDoctorReport({
   });
   const sanitized = sanitizeDoctorReport(
     {
-      generated_at: now,
+      checked_at: now,
+      platform,
       request_id: requestId,
       checks: rawChecks.map((c) => ({ level: c.level, message: c.msg })),
     },
-    now
+    { requestId, now }
   );
   return {
     ok: sanitized.summary.fail === 0,

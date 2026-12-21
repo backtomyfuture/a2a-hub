@@ -736,6 +736,15 @@ export async function handleDeviceRoutes(ctx) {
     const body = await readJsonBody(req);
     const sanitized = sanitizeSettingsApplyResult(body || {});
     broker.setDeviceSettingsResult?.(devId, sanitized);
+    if (sanitized && typeof broker.consumeConfirmedWorkerEnabled === "function") {
+      const confirmed = broker.consumeConfirmedWorkerEnabled(devId, sanitized.request_id, { ok: sanitized.ok });
+      if (confirmed) {
+        const agentId = `${devId}--${confirmed.worker_key}`;
+        if (store.getAgent(agentId)) {
+          store.updateAgent(agentId, { enabled: confirmed.enabled });
+        }
+      }
+    }
     const seq = store.nextSeq();
     broker.publish({
       type: "device.settings_applied",
@@ -766,7 +775,18 @@ export async function handleDeviceRoutes(ctx) {
       return sendError(res, 503, "当前 Hub 未启用提醒调度器", "wake_scheduler_unavailable");
     }
     const result = await wakeChannels.testDeviceImessageWake(devId, targetCheck.target);
-    return sendJson(res, 200, { ok: Boolean(result?.ok), ...result });
+    const ok = Boolean(result?.ok);
+    return sendJson(res, ok ? 200 : 400, {
+      ok,
+      ...(ok
+        ? {}
+        : {
+            message: result?.error || result?.error_code || "测试提醒失败",
+            error: result?.error_code || "imessage_test_failed",
+            error_code: result?.error_code || "imessage_test_failed",
+          }),
+      result,
+    });
   }
 
   // 机主触发设备即时刷新脱敏 doctor 自检报告（强制 requireOwner）或查看明细（仅机主可见）。
@@ -817,8 +837,8 @@ export async function handleDeviceRoutes(ctx) {
     return sendJson(res, 200, {
       ok: true,
       report: {
-        generated_at: sanitized.generated_at,
-        reported_at: sanitized.reported_at,
+        checked_at: sanitized.checked_at,
+        platform: sanitized.platform,
         request_id: sanitized.request_id,
         summary: sanitized.summary,
       },

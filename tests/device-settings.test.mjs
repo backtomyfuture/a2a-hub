@@ -358,6 +358,7 @@ test("Suite C1: 内嵌 Hub 设备默认开启远程设置，闭环写入 app.env
     const workers = loadWorkersJson(tmp);
     assert.equal(workers.find((w) => w.key === "claude")?.enabled, false);
     assert.equal(workers.find((w) => w.key === "claude")?.command, "claude -p {prompt}", "command 保持原样未被篡改");
+    assert.equal(rt.store.getAgent("local-hub-c1--claude")?.enabled, false, "Hub agents.enabled 应随确认回执同步停用");
   } finally {
     await rt.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -434,6 +435,12 @@ test("Suite C2: 远端设备默认关闭对抗绕过 Hub 强塞信令；热开�
     assert.equal(res?.ok, true);
     assert.equal(loadAppEnv(devDir).AH_IMESSAGE_WAKE, "1");
     assert.equal(loadWorkersJson(devDir)[0].enabled, false);
+    assert.equal(rt.store.getAgent("remote-c2--claude")?.enabled, false, "远端确认回执后 Hub agents.enabled 应同步停用");
+
+    // 防冒充：设备自行上报未签发 request_id 的 ok=true 回执，绝不能把已暂停的 Agent 改回启用
+    const devClient = new GatewayClient(rt.url, { token: dev.token });
+    await devClient.post("/api/v1/devices/remote-c2/settings-results", { request_id: "forged-req-id", ok: true });
+    assert.equal(rt.store.getAgent("remote-c2--claude")?.enabled, false, "未签发回执不得修改 Hub agents.enabled");
   } finally {
     await rt.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -496,9 +503,11 @@ test("Suite D1: collectDoctorReport 脱敏采集并通过 POST/GET /doctor 闭�
   saveConfigJson(devDir, { mode: "device", deviceId: "dev-d1", hubUrl: "http://127.0.0.1:8787" });
   saveWorkersJson(devDir, []);
 
-  // 直接验证 collectDoctorReport 返回脱敏结构
+  // 直接验证 collectDoctorReport 返回脱敏结构与非空 checked_at/platform
   const directReport = await collectDoctorReport({ configDir: devDir, requestId: "direct-1", env: {} });
   assert.equal(directReport.request_id, "direct-1");
+  assert.ok(Number(directReport.checked_at) > 0, "collectDoctorReport 必须填充 checked_at");
+  assert.equal(directReport.platform, process.platform, "collectDoctorReport 必须透传 platform");
   assert.ok(Array.isArray(directReport.checks));
   assert.ok(directReport.checks.length > 0);
   assert.ok(directReport.checks.length <= MAX_DOCTOR_CHECKS);
@@ -521,6 +530,8 @@ test("Suite D1: collectDoctorReport 脱敏采集并通过 POST/GET /doctor 闭�
       collectDoctorReportFn: async ({ requestId }) => ({
         ok: true,
         request_id: requestId,
+        checked_at: Date.now(),
+        platform: "darwin",
         checks: [{ level: "ok", message: "daemon doctor ok" }],
         summary: { ok: 1, info: 0, warn: 0, fail: 0 },
       }),
@@ -536,6 +547,11 @@ test("Suite D1: collectDoctorReport 脱敏采集并通过 POST/GET /doctor 闭�
       if (got.report?.request_id === trigger.request_id) {
         assert.equal(got.report.checks[0].message, "daemon doctor ok");
         assert.equal(got.report.summary.ok, 1);
+        assert.ok(Number(got.report.checked_at) > 0, "/doctor 必须返回非空 checked_at");
+        assert.equal(got.report.platform, "darwin");
+        const ownerState = await owner.get("/api/v1/state");
+        const devView = ownerState.devices.find((d) => d.id === "dev-d1");
+        assert.ok(Number(devView?.doctor?.checked_at) > 0, "/state 中 device.doctor 必须含 checked_at");
         return;
       }
       await new Promise((r) => setTimeout(r, 30));
@@ -708,4 +724,109 @@ test("Suite E2: agent-drawer.js 渲染打开设备设置入口，wake-channels �
   const health = scheduler.getAgentWakeHealth(store.state.agents[0]);
   assert.ok(health.last_error.includes("设备设置"));
   assert.ok(health.last_error.includes("AH_IMESSAGE_WAKE"));
+});
+
+test("Suite B5: /imessage-test 失败返回 HTTP 400 与可读错误，成功返回 HTTP 200 与嵌套 result.latency_ms", async () => {
+  const tmp = makeTempDir();
+  const rt = await startHubRuntime({
+    configDir: tmp,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "owner_tok_b5" },
+    withDeviceDaemon: false,
+  });
+  try {
+    const owner = new GatewayClient(rt.url, { token: "owner_tok_b5" });
+    await owner.post("/api/v1/devices", { id: "mac-b5", name: "Mac B5" });
+
+    // 1) 失败路径：未开启或权限不足 -> 必须返回 HTTP 400 + 可读 message + error_code + result
+    rt.wakeChannels.testDeviceImessageWake = async () => ({
+      ok: false,
+      error_code: "macos_permission_denied",
+      error: "macOS 未授权 Automation 控制 Messages.app",
+      latency_ms: 42,
+    });
+    await assert.rejects(
+      () => owner.post("/api/v1/devices/mac-b5/imessage-test", { target: "+8613800138000" }),
+      (e) =>
+        e.status === 400 &&
+        e.code === "macos_permission_denied" &&
+        String(e.message || "").includes("Automation") &&
+        e.payload?.result?.error_code === "macos_permission_denied"
+    );
+
+    // 2) 成功路径：HTTP 200 + ok: true + result.latency_ms
+    rt.wakeChannels.testDeviceImessageWake = async () => ({
+      ok: true,
+      latency_ms: 87,
+    });
+    const okRes = await owner.post("/api/v1/devices/mac-b5/imessage-test", { target: "+8613800138000" });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.result?.latency_ms, 87);
+  } finally {
+    await rt.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Suite C4: 进程环境变量覆写 app.env 时回传 env_overridden/changed_keys/restart_required，且自上报事件不自噪唤醒设备", async () => {
+  const tmp = makeTempDir();
+  const hubDir = path.join(tmp, "hub");
+  const devDir = path.join(tmp, "dev");
+  fs.mkdirSync(hubDir, { recursive: true });
+  fs.mkdirSync(devDir, { recursive: true });
+  saveWorkersJson(devDir, []);
+  writeLockedAppEnvVars(devDir, { AH_REMOTE_DEVICE_SETTINGS: "1" });
+
+  const rt = await startHubRuntime({
+    configDir: hubDir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "owner_tok_c4" },
+    withDeviceDaemon: false,
+  });
+  try {
+    const owner = new GatewayClient(rt.url, { token: "owner_tok_c4" });
+    const dev = await owner.post("/api/v1/devices", { id: "remote-c4", name: "Remote C4" });
+    const daemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "remote-c4",
+      hubUrl: rt.url,
+      token: dev.token,
+      // 模拟进程环境变量覆写 AH_IMESSAGE_WAKE
+      env: { AH_IMESSAGE_WAKE: "0" },
+      runner: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+    });
+    await daemon.syncNow();
+
+    const accepted = await owner.post("/api/v1/devices/remote-c4/settings", {
+      imessage: { enabled: true, targets: ["+8613800138009"] },
+    });
+    await daemon.runOnce();
+    const applied = rt.broker.getDeviceSettingsResult("remote-c4");
+    assert.equal(applied?.request_id, accepted.request_id);
+    assert.equal(applied?.ok, true);
+    assert.equal(applied?.code, "env_overridden");
+    assert.ok(String(applied?.message || "").includes("AH_IMESSAGE_WAKE"));
+    assert.ok(Array.isArray(applied?.changed_keys) && applied.changed_keys.includes("AH_IMESSAGE_WAKE"));
+    assert.equal(applied?.restart_required, false);
+
+    // P2: device.settings_applied 与 device.doctor_reported 不应唤醒同设备长轮询
+    const baseSeq = rt.broker.currentSeq();
+    const ac = new AbortController();
+    let wokeEarly = false;
+    const waitP = rt.broker
+      .waitForChange({ scope: "device", sinceSeq: baseSeq, timeoutSec: 5, deviceId: "remote-c4", signal: ac.signal })
+      .then((r) => {
+        if (r?.woke) wokeEarly = true;
+        return r;
+      });
+    rt.broker.publish({ type: "device.settings_applied", seq: rt.store.nextSeq(), deviceId: "remote-c4" });
+    rt.broker.publish({ type: "device.doctor_reported", seq: rt.store.nextSeq(), deviceId: "remote-c4" });
+    await new Promise((r) => setTimeout(r, 30));
+    ac.abort();
+    await waitP;
+    assert.equal(wokeEarly, false, "自上报事件不应触发设备长轮询假唤醒");
+  } finally {
+    await rt.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

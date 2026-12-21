@@ -191,7 +191,7 @@ export function sanitizeDoctorReport(
   }
 
   const rawReqId = String(requestId || src.request_id || "").trim().slice(0, 128);
-  const rawCheckedAt = Number(src.checked_at);
+  const rawCheckedAt = Number(src.checked_at ?? src.reported_at ?? src.generated_at);
   const checkedAt = Number.isFinite(rawCheckedAt) && rawCheckedAt > 0 ? Math.trunc(rawCheckedAt) : now;
   const rawPlatform = String(src.platform || "").trim().slice(0, 32);
 
