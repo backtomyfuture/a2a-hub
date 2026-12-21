@@ -22,7 +22,7 @@ import {
   saveWorkersJson,
   writeLockedAppEnvVars,
 } from "../core/config.mjs";
-import { validateImessageTarget } from "../core/wake-channels.mjs";
+import { normalizeImessageWakeTargetsInput, patchNodeAppEnv } from "../core/node-config.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const APP_ROOT = path.resolve(__dirname, "..", "..");
@@ -298,28 +298,25 @@ export async function maybeConfigureImessageWake({ configDir, rl, io = console, 
   let targets = [];
   while (targets.length === 0) {
     const raw = await askPrompt(rl, "请输入允许接收提醒的联系人（E.164 手机号或 Apple ID 邮箱，多个用逗号分隔）", "");
-    const parts = String(raw || "").split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
-    const invalid = [];
-    const okTargets = [];
-    for (const part of parts) {
-      const chk = validateImessageTarget(part);
-      if (!chk.ok) invalid.push(part);
-      else okTargets.push(chk.target);
-    }
-    if (invalid.length) {
-      io.log(`  这些联系人格式不对，请改成 +8613800138000 或 name@icloud.com：${invalid.join(", ")}`);
+    const normalized = normalizeImessageWakeTargetsInput(raw);
+    if (!normalized.ok) {
+      io.log(`  这些联系人格式不对，请改成 +8613800138000 或 name@icloud.com：${normalized.invalid.join(", ")}`);
       continue;
     }
-    if (okTargets.length === 0) {
+    if (normalized.targets.length === 0) {
       io.log("  至少填写一个允许接收提醒的手机号或 Apple ID 邮箱。");
       continue;
     }
-    targets = okTargets;
+    targets = normalized.targets;
   }
-  writeLockedAppEnvVars(configDir, {
-    AH_IMESSAGE_WAKE: "1",
-    AH_IMESSAGE_WAKE_TARGETS: targets.join(","),
-  });
+  patchNodeAppEnv(
+    configDir,
+    {
+      AH_IMESSAGE_WAKE: "1",
+      AH_IMESSAGE_WAKE_TARGETS: targets.join(","),
+    },
+    { source: "local" }
+  );
   io.log("  已开启本机 iMessage 提醒，并写入允许接收的联系人。首次发送时 macOS 可能弹出「信息」自动化授权，请点允许。");
   return true;
 }

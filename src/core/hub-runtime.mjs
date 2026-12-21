@@ -827,7 +827,8 @@ export async function startHubRuntime({
           deviceId,
           hubDeviceId: deviceId,
           hubUrlResolver: resolvePublicUrl,
-          env: appEnv,
+          // 传入原始外部 env 而非启动期合并 app.env 的快照，防止旧磁盘值永久遮蔽运行期热更新。
+          env,
         })
       : new GatewayClient(localUrl, { token: getToken() });
     deviceDaemon = new DeviceDaemon({
@@ -839,9 +840,10 @@ export async function startHubRuntime({
       maxConcurrent: Number(cfg.maxConcurrent || 4) || 4,
       // 由 HubRuntime 统一持有本机 configDir 的清理定时器并注入完整活跃任务/线程保护集，避免与内嵌 DeviceDaemon 重复清理。
       manageLocalRetention: false,
-      // 本机 Hub 设备默认允许控制台勾选可信工作区（可用 AH_REMOTE_WORKSPACE_EDIT=0 关闭）；远端设备默认关闭。
+      // 本机 Hub 设备默认允许控制台远程调整工作区/本机设置（可用 AH_REMOTE_DEVICE_SETTINGS=0 或旧键 AH_REMOTE_WORKSPACE_EDIT=0 关闭）；远端设备默认关闭。
       allowRemoteWorkspaceEdit: true,
-      env: appEnv,
+      // 必须传入原始外部 env 而非 appEnv 快照，确保 DeviceDaemon 运行期可热加载磁盘 app.env 变更。
+      env,
       logger,
     });
     deviceLoopPromise = deviceDaemon.start().catch((err) => {

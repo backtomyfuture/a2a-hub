@@ -1,11 +1,11 @@
 // 控制台设置「工作区根目录」：状态快照（上报）与设备本机落盘（改写 workers.json 的 workspace_root）。
-// 安全边界：改动只在设备本机执行，开关 AH_REMOTE_WORKSPACE_EDIT 由设备本机决定；
+// 安全边界：改动只在设备本机执行，开关 AH_REMOTE_DEVICE_SETTINGS（兼容旧键 AH_REMOTE_WORKSPACE_EDIT）由设备本机决定；
 // 路径沿用可信清单的同一套校验（绝对路径或 ~/、禁止 ..、环境变量与符号链接），并额外拒绝文件系统根与用户主目录本身。
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadWorkersJson, saveWorkersJson } from "./config.mjs";
+import { mutateWorkersJson, resolveRemoteDeviceSettings } from "./node-config.mjs";
 import {
   isT3Worker,
   loadT3TrustedFolders,
@@ -44,12 +44,9 @@ function message(code) {
   return WORKSPACE_EDIT_ERROR_MESSAGES[code] || code;
 }
 
-// 远程修改开关：环境变量 AH_REMOTE_WORKSPACE_EDIT 显式开/关，否则取 defaultValue（本机 Hub 设备传 true，远端设备默认 false）。
+// 远程修改开关：统一走 node-config.mjs 解析（AH_REMOTE_DEVICE_SETTINGS 优先于旧键 AH_REMOTE_WORKSPACE_EDIT），否则取 defaultValue。
 export function resolveRemoteWorkspaceEdit(env = process.env, defaultValue = false) {
-  const v = String(env?.AH_REMOTE_WORKSPACE_EDIT ?? "").trim().toLowerCase();
-  if (["1", "true", "on", "yes"].includes(v)) return true;
-  if (["0", "false", "off", "no"].includes(v)) return false;
-  return Boolean(defaultValue);
+  return resolveRemoteDeviceSettings(env, defaultValue);
 }
 
 function hasOwnRoot(worker) {
@@ -147,7 +144,7 @@ function validateCustomRoot(rawPath, { homeDir, platform, fsImpl }) {
 }
 
 // 把请求写进 workers.json 里指定 Worker 的 workspace_root：default 删除字段，disabled 写 ""，custom 写校验后的绝对路径。
-// 读-改-写发生在这一次调用内，校验失败不写盘（全有或全无）。
+// 读-改-写统一经由 mutateWorkersJson 原子执行，校验失败返回 { abort: true } 零写盘（全有或全无）。
 export function applyWorkspaceRoot(configDir, workerKey, req, opts = {}) {
   const homeDir = opts.homeDir ?? os.homedir();
   const fsImpl = opts.fsImpl || fs;
@@ -155,35 +152,56 @@ export function applyWorkspaceRoot(configDir, workerKey, req, opts = {}) {
   const mode = req?.mode;
   if (!WORKSPACE_ROOT_MODES.includes(mode)) return fail("invalid_request");
 
-  const workers = loadWorkersJson(configDir);
-  const worker = workers.find((w) => w && w.key === workerKey && w.enabled !== false);
-  if (!worker) return fail("worker_not_found");
-  if (isT3Worker(worker) && loadT3TrustedFolders({ homeDir, env: opts.env, platform, fsImpl }).active) {
-    return fail("t3_trusted_override");
-  }
-
-  let next;
-  if (mode === "custom") {
-    const rawPath = typeof req.path === "string" ? req.path : "";
-    if (!rawPath.trim()) return fail("missing_path");
-    if (rawPath.length > MAX_ROOT_PATH_LEN) return fail("invalid_path");
-    const v = validateCustomRoot(rawPath.trim(), { homeDir, platform, fsImpl });
-    if (!v.ok) return v;
-    next = v.configuredPath;
-  } else if (mode === "disabled") {
-    next = "";
-  }
-
-  const before = hasOwnRoot(worker) ? String(worker.workspace_root) : undefined;
-  if (mode === "default" ? before === undefined : before === next) {
-    return { ok: true, changed: false, mode, path: next ?? "" };
-  }
-  if (mode === "default") delete worker.workspace_root;
-  else worker.workspace_root = next;
+  let outcome = null;
   try {
-    saveWorkersJson(configDir, workers);
+    mutateWorkersJson(
+      configDir,
+      (workers) => {
+        const worker = workers.find((w) => w && w.key === workerKey && w.enabled !== false);
+        if (!worker) {
+          outcome = fail("worker_not_found");
+          return { abort: true };
+        }
+        if (isT3Worker(worker) && loadT3TrustedFolders({ homeDir, env: opts.env, platform, fsImpl }).active) {
+          outcome = fail("t3_trusted_override");
+          return { abort: true };
+        }
+
+        let next;
+        if (mode === "custom") {
+          const rawPath = typeof req.path === "string" ? req.path : "";
+          if (!rawPath.trim()) {
+            outcome = fail("missing_path");
+            return { abort: true };
+          }
+          if (rawPath.length > MAX_ROOT_PATH_LEN) {
+            outcome = fail("invalid_path");
+            return { abort: true };
+          }
+          const v = validateCustomRoot(rawPath.trim(), { homeDir, platform, fsImpl });
+          if (!v.ok) {
+            outcome = v;
+            return { abort: true };
+          }
+          next = v.configuredPath;
+        } else if (mode === "disabled") {
+          next = "";
+        }
+
+        const before = hasOwnRoot(worker) ? String(worker.workspace_root) : undefined;
+        if (mode === "default" ? before === undefined : before === next) {
+          outcome = { ok: true, changed: false, mode, path: next ?? "" };
+          return { abort: true };
+        }
+        if (mode === "default") delete worker.workspace_root;
+        else worker.workspace_root = next;
+        outcome = { ok: true, changed: true, mode, path: next ?? "" };
+        return workers;
+      },
+      { fsImpl }
+    );
   } catch (err) {
     return fail("write_failed", String(err?.code || err?.message || err));
   }
-  return { ok: true, changed: true, mode, path: next ?? "" };
+  return outcome || fail("write_failed");
 }

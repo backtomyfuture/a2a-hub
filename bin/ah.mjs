@@ -558,20 +558,21 @@ async function main() {
       discoverLocalWorkers,
       loadWorkersJson,
       resolveWorkerCliSpec,
-      mergeDiscoveredWorkers,
       probeCliModelCatalog,
-      saveWorkersJson,
     } = cfgMod;
     const {
+      applyScannedWorkers,
       findReferencedScriptsUnderConfigDir,
       formatWorkerListLine,
       prepareAddWorkerEntry,
+      removeWorkerEntry,
       runScriptWorkerDryTest,
       runT3WorkersAuth,
+      upsertWorkerEntry,
     } = workerCliMod;
     const sub = flags._[1] || "list";
-    const workers = loadWorkersJson(configDir);
     if (sub === "list") {
+      const workers = loadWorkersJson(configDir);
       if (!workers.length) {
         console.log("workers.json 暂无已配置的本机 Worker。");
         return 0;
@@ -602,26 +603,11 @@ async function main() {
         );
       }
       const force = Boolean(flags.force);
-      const merged = mergeDiscoveredWorkers(workers, discovered, { force, repairBroken: true });
-      let modelsUpdated = false;
-      if (probeModels && probedMap.size > 0) {
-        for (const w of merged.workers) {
-          const probeRes = probedMap.get(w.key);
-          if (!probeRes) continue;
-          const nextModels = [...probeRes.models];
-          const prevModels = Array.isArray(w.models) ? w.models : [];
-          if (nextModels.length !== prevModels.length || nextModels.some((m, i) => m !== prevModels[i])) {
-            w.models = nextModels;
-            modelsUpdated = true;
-          }
-          if (!w.detected_model && probeRes.detected_model) {
-            w.detected_model = probeRes.detected_model;
-          }
-        }
-      }
-      if (merged.added.length || merged.updated.length || merged.repaired.length || modelsUpdated || !fs.existsSync(path.join(configDir, "workers.json"))) {
-        saveWorkersJson(configDir, merged.workers);
-      }
+      const { merged, modelsUpdated } = applyScannedWorkers(configDir, discovered, {
+        force,
+        probeModels,
+        probedMap,
+      });
       if (!discovered.length) {
         console.log("未在本机 PATH 或常见安装目录中检测到已受支持的 CLI Agent。");
         return 0;
@@ -648,24 +634,7 @@ async function main() {
         const testRes = await runScriptWorkerDryTest(entry, testInputs, { explicitCwd });
         console.log(`✓ 试跑校验通过 (${entry.output_mode}): ${testRes.parsed.summary || "(OK)"}`);
       }
-      const idx = workers.findIndex((w) => w && w.key === entry.key);
-      if (idx >= 0) {
-        // 切换/更新为快捷命令时彻底替换旧 AI 字段；反向从快捷命令切回普通 AI Worker 时同样剥离旧脚本字段
-        if (kind === "script") {
-          workers[idx] = entry;
-        } else {
-          const {
-            kind: _oldKind,
-            output_mode: _oldOutputMode,
-            args_schema: _oldArgsSchema,
-            ...restPrev
-          } = workers[idx] || {};
-          workers[idx] = { ...restPrev, ...entry };
-        }
-      } else {
-        workers.push(entry);
-      }
-      saveWorkersJson(configDir, workers);
+      upsertWorkerEntry(configDir, entry, { kind });
       const label = kind === "script" ? "快捷命令 (script)" : "本机 Worker";
       console.log(`✓ 已写入${label}: ${entry.key}（守护进程将在下次轮询自动同步）`);
       if (requestedModel || requestedThinking) {
@@ -685,9 +654,7 @@ async function main() {
     if (sub === "remove" || sub === "rm" || sub === "delete") {
       const key = String(flags.key || flags._[2] || "").trim();
       if (!key) throw new Error("用法: ah workers remove <key>");
-      const removed = workers.filter((w) => w && w.key === key);
-      const filtered = workers.filter((w) => w && w.key !== key);
-      saveWorkersJson(configDir, filtered);
+      const { removed } = removeWorkerEntry(configDir, key);
       console.log(`✓ 已从 workers.json 移除: ${key}`);
       const scriptRefs = [...new Set(removed.flatMap((w) => findReferencedScriptsUnderConfigDir(w, configDir)))];
       if (scriptRefs.length > 0) {
