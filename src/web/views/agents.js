@@ -65,6 +65,13 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
   const capBadge = (d.active_count || 0) > 0
     ? `<span class="pill pill-primary">处理中 ${d.active_count} 个</span>`
     : "";
+  const docSummary = d.doctor?.summary;
+  const docBadge =
+    docSummary && Number(docSummary.fail || 0) > 0
+      ? `<span class="pill pill-danger">自检异常 ${Number(docSummary.fail)}</span>`
+      : docSummary && Number(docSummary.warn || 0) > 0
+        ? `<span class="pill pill-warning">自检告警 ${Number(docSummary.warn)}</span>`
+        : "";
 
   return `
     <section class="device-node-card ${isFocused ? "is-focused" : ""}" data-device-card="${escapeHtml(d.id)}">
@@ -85,6 +92,7 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
               <span class="muted mono">${escapeHtml(d.id)}</span>
               ${onlineLabel ? `<span class="pill">${escapeHtml(onlineLabel)}</span>` : ""}
               ${capBadge}
+              ${docBadge}
               ${
                 (hasQuery || isFiltered) && matchedWorkers.length !== allDevWorkers.length
                   ? `<span class="pill pill-primary">匹配 ${matchedWorkers.length}</span>`
@@ -99,6 +107,7 @@ function renderDeviceNodeSection(d, allDevWorkers, matchedWorkers, tasks, option
         </div>
 
         <div class="row device-node-actions">
+          <button type="button" class="btn btn-sm btn-secondary" data-dev-settings="${escapeHtml(d.id)}" title="管理该电脑的 iMessage 提醒、Worker 启停与健康自检">${uiIcon("settings", 12)} 设备设置</button>
           <button type="button" class="btn btn-sm btn-primary" data-dev-add-worker="${escapeHtml(d.id)}" data-add-kind="agent">${uiIcon("plus", 12)} 添加本地工具</button>
           <button type="button" class="btn btn-sm btn-secondary" data-dev-add-worker="${escapeHtml(d.id)}" data-add-kind="script">${uiIcon("plus", 12)} 添加快捷命令</button>
           <button type="button" class="btn btn-sm btn-secondary" data-dev-scan-workers="${escapeHtml(d.id)}">${uiIcon("scan", 12)} 扫描本机工具</button>
@@ -329,6 +338,18 @@ function bindAgentListEvents(listRoot, refreshFn) {
         e.preventDefault();
         toggleOneDevice(el.getAttribute("data-toggle-device-collapse"));
       }
+    });
+  });
+
+  listRoot.querySelectorAll("[data-dev-settings]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setState({
+        selectedDeviceId: btn.getAttribute("data-dev-settings"),
+        selectedAgentId: null,
+        showSettingsDrawer: false,
+        selectedScheduleKey: null,
+      });
     });
   });
 

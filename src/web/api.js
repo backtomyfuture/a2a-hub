@@ -79,6 +79,17 @@ export const api = {
       `/api/v1/devices/${encodeURIComponent(deviceId)}/workers/${encodeURIComponent(workerKey)}/probe-models`,
       { method: "POST", body: {} }
     ),
+  updateDeviceSettings: (deviceId, patch) =>
+    apiFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/settings`, { method: "POST", body: patch }),
+  testDeviceImessage: (deviceId, target = "") =>
+    apiFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/imessage-test`, {
+      method: "POST",
+      body: target ? { target } : {},
+    }),
+  getDeviceDoctor: (deviceId) =>
+    apiFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/doctor`),
+  refreshDeviceDoctor: (deviceId) =>
+    apiFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/doctor`, { method: "POST", body: {} }),
 
   createAgent: (payload) => apiFetch("/api/v1/agents", { method: "POST", body: payload }),
   updateAgent: (id, patch) => apiFetch(`/api/v1/agents/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),

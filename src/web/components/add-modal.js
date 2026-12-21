@@ -411,7 +411,7 @@ function renderAgentForm(templates, activeTpl) {
                       ? candidateDevices
                           .map((d) => {
                             const capReady = Boolean(d.capabilities?.imessage_wake_enabled);
-                            const capLabel = capReady ? " · 已开启信息提醒" : " · 需在设备开启 AH_IMESSAGE_WAKE=1";
+                            const capLabel = capReady ? " · 已开启信息提醒" : " · 可在控制台「设备设置」开启（AH_IMESSAGE_WAKE=1）";
                             return `<option value="${escapeHtml(`device:${d.id}`)}">${escapeHtml(d.name || d.id)}${d.online ? "（在线" : "（离线"}${capLabel}）</option>`;
                           })
                           .join("")
@@ -425,7 +425,7 @@ function renderAgentForm(templates, activeTpl) {
               <input type="text" name="wake_target" placeholder="例如 +8613800138000 或 bot@icloud.com" />
             </label>
           </div>
-          <div class="muted" style="font-size:12px;margin-top:6px">只发简短提醒词，不含任务正文；需在对应 Mac 上开启 AH_IMESSAGE_WAKE=1。</div>
+          <div class="muted" style="font-size:12px;margin-top:6px">只发简短提醒词，不含任务正文；可在该电脑的「设备设置」开启信息提醒并维护联系人白名单（对应 <span class="mono">AH_IMESSAGE_WAKE=1</span>）。</div>
         </div>
         <div id="agent-webhook-fields" class="${activeTpl.transport === "webhook" ? "" : "hidden"}" style="margin-top:10px">
           <div style="display:grid;grid-template-columns:1fr 1fr;align-items:end;gap:10px">

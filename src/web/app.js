@@ -2,6 +2,7 @@ import { api } from "./api.js";
 import { renderAddModal, resetAddModalState } from "./components/add-modal.js";
 import { renderAddWorkerModal } from "./components/add-worker-modal.js";
 import { refreshAgentDrawerStatus, renderAgentDrawer } from "./components/agent-drawer.js";
+import { clearDeviceDrawerCache, refreshDeviceDrawerStatus, renderDeviceDrawer } from "./components/device-drawer.js";
 import { renderDispatchModal, resetDispatchModalState } from "./components/dispatch-modal.js";
 import { clearScheduleDrawerCache, refreshScheduleDrawerStatus, renderScheduleDrawer } from "./components/schedule-drawer.js";
 import { renderScheduleModal, resetScheduleModalState } from "./components/schedule-modal.js";
@@ -148,16 +149,20 @@ function renderAll() {
     ? "settings"
     : store.selectedScheduleKey
       ? `schedule:${store.selectedScheduleKey}:${store.scheduleDrawerTab || "run"}`
-      : store.selectedAgentId
-        ? `agent:${store.selectedAgentId}`
-        : "";
+      : store.selectedDeviceId
+        ? `device:${store.selectedDeviceId}`
+        : store.selectedAgentId
+          ? `agent:${store.selectedAgentId}`
+          : "";
   if (!nextDrawerKey) {
     if (lastRenderedDrawerKey === "settings") resetSettingsCache();
     if (lastRenderedDrawerKey.startsWith("schedule:")) clearScheduleDrawerCache();
+    if (lastRenderedDrawerKey.startsWith("device:")) clearDeviceDrawerCache();
     lastRenderedDrawerKey = "";
     drawerRoot.innerHTML = "";
   } else if (nextDrawerKey !== lastRenderedDrawerKey) {
     if (lastRenderedDrawerKey === "settings") resetSettingsCache();
+    if (lastRenderedDrawerKey.startsWith("device:")) clearDeviceDrawerCache();
     if (lastRenderedDrawerKey.startsWith("schedule:")) {
       const prevSchKey = lastRenderedDrawerKey.split(":").slice(1, -1).join(":");
       const nextSchKey = nextDrawerKey.startsWith("schedule:")
@@ -170,9 +175,12 @@ function renderAll() {
     lastRenderedDrawerKey = nextDrawerKey;
     if (store.showSettingsDrawer) renderSettingsDrawer(drawerRoot, refreshState);
     else if (store.selectedScheduleKey) renderScheduleDrawer(drawerRoot, refreshState);
+    else if (store.selectedDeviceId) renderDeviceDrawer(drawerRoot, refreshState);
     else renderAgentDrawer(drawerRoot, refreshState);
   } else if (store.selectedScheduleKey && !store.showSettingsDrawer) {
     refreshScheduleDrawerStatus(drawerRoot, refreshState);
+  } else if (store.selectedDeviceId && !store.showSettingsDrawer) {
+    refreshDeviceDrawerStatus(drawerRoot);
   } else if (store.selectedAgentId && !store.showSettingsDrawer) {
     refreshAgentDrawerStatus(drawerRoot);
   }
@@ -270,6 +278,7 @@ function openEventStream() {
         activeTab: store.activeTab,
         selectedThreadId: store.selectedThreadId,
         selectedAgentId: store.selectedAgentId,
+        selectedDeviceId: store.selectedDeviceId,
         selectedScheduleKey: store.selectedScheduleKey,
         showSettingsDrawer: store.showSettingsDrawer,
       });
@@ -377,7 +386,7 @@ document.querySelectorAll(".nav-tab").forEach((btn) => {
 });
 
 document.getElementById("btn-open-settings")?.addEventListener("click", () => {
-  setState({ showSettingsDrawer: true, selectedAgentId: null });
+  setState({ showSettingsDrawer: true, selectedAgentId: null, selectedDeviceId: null });
 });
 
 document.getElementById("btn-open-add")?.addEventListener("click", () => {
@@ -437,8 +446,8 @@ window.addEventListener("keydown", (e) => {
         dispatchContextId: "",
         dispatchGoalPrefill: "",
       });
-    } else if (store.showSettingsDrawer || store.selectedAgentId || store.selectedScheduleKey) {
-      setState({ showSettingsDrawer: false, selectedAgentId: null, selectedScheduleKey: null });
+    } else if (store.showSettingsDrawer || store.selectedAgentId || store.selectedDeviceId || store.selectedScheduleKey) {
+      setState({ showSettingsDrawer: false, selectedAgentId: null, selectedDeviceId: null, selectedScheduleKey: null });
     }
   }
 });

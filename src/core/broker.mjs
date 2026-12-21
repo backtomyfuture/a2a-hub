@@ -2,8 +2,16 @@
 // 维护单调事件流（上限 40 秒 hold，防止 Cloudflare/Nginx 60 秒断连），
 // 并依据活跃连接与名片轮询间隔 × 1.5 动态计算 Agent 与电脑设备的在线状态。
 
+import {
+  sanitizeDeviceCapabilities,
+  sanitizeDoctorReport,
+  sanitizeSettingsApplyResult,
+} from "./device-settings.mjs";
+
 export const MAX_LONGPOLL_SEC = 40;
 const WORKSPACE_APPLY_TTL_MS = 10 * 60 * 1000;
+const DEVICE_SETTINGS_APPLY_TTL_MS = 10 * 60 * 1000;
+const DEVICE_DOCTOR_REQUEST_TTL_MS = 10 * 60 * 1000;
 
 const DEVICE_WAKE_EVENT_TYPES = new Set([
   "task.created",
@@ -14,6 +22,8 @@ const DEVICE_WAKE_EVENT_TYPES = new Set([
   "device.updated",
   "device.refresh_requested",
   "device.wake_requested",
+  "device.settings_apply_requested",
+  "device.doctor_requested",
   "agent.updated",
   "agent.created",
 ]);
@@ -23,6 +33,8 @@ const DEVICE_CONTROL_EVENT_TYPES = new Set([
   "task.canceled",
   "device.refresh_requested",
   "device.workspace_apply_requested",
+  "device.settings_apply_requested",
+  "device.doctor_requested",
   "device.wake_requested",
   "device.updated",
 ]);
@@ -40,6 +52,8 @@ const DEVICE_SUPPRESS_EVENT_TYPES = new Set([
   "thread.deleted",
   "device.synced",
   "device.deleted",
+  "device.settings_applied",
+  "device.doctor_reported",
   "agent.deleted",
 ]);
 
@@ -158,7 +172,17 @@ export class LongPollBroker {
     this._pendingWorkspaceApply = new Map();
     // deviceId -> Array<WakeSignal>（Mac iMessage 门铃内存控制信令，零新 SSE、短 TTL）
     this._pendingDeviceWakes = new Map();
-    // deviceId -> { imessage_wake_enabled?: boolean, updated_at: number }（设备内存能力快照，零新表）
+    // deviceId -> Array<SettingsApplySignal>（控制台远程设备设置内存信令队列，短 TTL，零新表）
+    this._pendingDeviceSettingsApply = new Map();
+    // `${deviceId}\u0000${requestId}` -> { worker_key, enabled, expires_at }（仅记录机主签发的待确认 Worker 启停请求，防被控设备自行恢复已暂停 Agent）
+    this._pendingWorkerEnabledByRequest = new Map();
+    // deviceId -> { request_id, requested_at }（控制台触发设备 doctor 自检的一次性内存信令）
+    this._pendingDeviceDoctor = new Map();
+    // deviceId -> 脱敏后的最近一次设备 doctor 自检报告（仅内存，仅机主可读）
+    this._deviceDoctorReports = new Map();
+    // deviceId -> 最近一次远程设备设置应用回执（仅内存）
+    this._deviceSettingsResults = new Map();
+    // deviceId -> 经白名单清洗的设备内存能力快照（零新表；Hub 重启后为空，由 poll 触发 sync_requested 补同步）
     this._deviceCapabilities = new Map();
   }
 
@@ -234,9 +258,10 @@ export class LongPollBroker {
     if (!id || !caps || typeof caps !== "object") return;
     const prev = this._deviceCapabilities.get(id) || {};
     // 安全边界：仅白名单记录已知设备能力字段，避免远端设备注入任意键进入状态快照
-    const next = { ...prev, updated_at: now };
-    if (Object.prototype.hasOwnProperty.call(caps, "imessage_wake_enabled")) {
-      next.imessage_wake_enabled = Boolean(caps.imessage_wake_enabled);
+    const sanitized = sanitizeDeviceCapabilities(caps, now);
+    const next = { ...prev, ...sanitized, updated_at: now };
+    if (Object.prototype.hasOwnProperty.call(sanitized, "settings_apply") && sanitized.settings_apply) {
+      this._deviceSettingsResults.set(id, sanitized.settings_apply);
     }
     this._deviceCapabilities.set(id, next);
   }
@@ -246,11 +271,51 @@ export class LongPollBroker {
     if (!id) return;
     this._deviceCapabilities.delete(id);
     this._pendingDeviceWakes.delete(id);
+    this._pendingDeviceSettingsApply.delete(id);
+    const reqPrefix = `${id}\u0000`;
+    for (const k of [...this._pendingWorkerEnabledByRequest.keys()]) {
+      if (k.startsWith(reqPrefix)) this._pendingWorkerEnabledByRequest.delete(k);
+    }
+    this._pendingDeviceDoctor.delete(id);
+    this._deviceDoctorReports.delete(id);
+    this._deviceSettingsResults.delete(id);
   }
 
   getDeviceCapabilities(deviceId) {
     const id = String(deviceId || "").trim();
     return id ? (this._deviceCapabilities.get(id) || null) : null;
+  }
+
+  setDeviceSettingsResult(deviceId, result, now = Date.now()) {
+    const id = String(deviceId || "").trim();
+    if (!id) return null;
+    const sanitized = sanitizeSettingsApplyResult(result, now);
+    if (!sanitized) return null;
+    this._deviceSettingsResults.set(id, sanitized);
+    const prev = this._deviceCapabilities.get(id);
+    if (prev) {
+      this._deviceCapabilities.set(id, { ...prev, settings_apply: sanitized, updated_at: now });
+    }
+    return sanitized;
+  }
+
+  getDeviceSettingsResult(deviceId) {
+    const id = String(deviceId || "").trim();
+    return id ? (this._deviceSettingsResults.get(id) || null) : null;
+  }
+
+  setDeviceDoctorReport(deviceId, report, now = Date.now()) {
+    const id = String(deviceId || "").trim();
+    if (!id) return null;
+    // Hub 接收侧二次脱敏与限长，防止异常或被控设备上报未脱敏凭据或超长列表
+    const sanitized = sanitizeDoctorReport(report, { now });
+    this._deviceDoctorReports.set(id, sanitized);
+    return sanitized;
+  }
+
+  getDeviceDoctorReport(deviceId) {
+    const id = String(deviceId || "").trim();
+    return id ? (this._deviceDoctorReports.get(id) || null) : null;
   }
 
   subscribe(listener) {
@@ -404,6 +469,97 @@ export class LongPollBroker {
       if (now - req.requested_at <= WORKSPACE_APPLY_TTL_MS) out.push(req);
     }
     return out;
+  }
+
+  // 内存级远程设备设置信令队列（复用设备既有长轮询，短 TTL 自动丢弃过期请求）。
+  requestDeviceSettingsApply(deviceId, { requestId, patch, operator = "owner", now = Date.now(), ttlMs = DEVICE_SETTINGS_APPLY_TTL_MS } = {}) {
+    const id = String(deviceId || "").trim();
+    if (!id || !patch || typeof patch !== "object") return null;
+    const item = {
+      request_id: String(requestId || "").trim(),
+      patch,
+      operator: String(operator || "owner"),
+      requested_at: now,
+      expires_at: now + Math.max(5_000, Number(ttlMs) || DEVICE_SETTINGS_APPLY_TTL_MS),
+    };
+    const list = (this._pendingDeviceSettingsApply.get(id) || []).filter((x) => Number(x.expires_at || 0) > now);
+    list.push(item);
+    this._pendingDeviceSettingsApply.set(id, list.slice(-16));
+    if (item.request_id && patch.worker_enabled && typeof patch.worker_enabled.enabled === "boolean" && patch.worker_enabled.worker_key) {
+      for (const [k, v] of [...this._pendingWorkerEnabledByRequest.entries()]) {
+        if (Number(v?.expires_at || 0) <= now) this._pendingWorkerEnabledByRequest.delete(k);
+      }
+      this._pendingWorkerEnabledByRequest.set(`${id}\u0000${item.request_id}`, {
+        worker_key: String(patch.worker_enabled.worker_key),
+        enabled: Boolean(patch.worker_enabled.enabled),
+        expires_at: item.expires_at,
+      });
+    }
+    for (const waiter of [...this._waiters]) {
+      if ((waiter.scope === "device" || waiter.scope === "device_control") && waiter.deviceId === id) {
+        waiter.resolve({
+          woke: true,
+          seq: this.currentSeq(),
+          event: { type: "device.settings_apply_requested", deviceId: id, requestId: item.request_id },
+        });
+      }
+    }
+    return item;
+  }
+
+  consumeDeviceSettingsApply(deviceId, { now = Date.now() } = {}) {
+    const id = String(deviceId || "").trim();
+    if (!id) return [];
+    const list = this._pendingDeviceSettingsApply.get(id);
+    if (!list || !list.length) return [];
+    this._pendingDeviceSettingsApply.delete(id);
+    return list.filter((x) => Number(x.expires_at || 0) > now);
+  }
+
+  // 仅当设备回传与机主签发 requestId 匹配且 ok=true 的确认回执时消费并返回目标 worker_enabled，
+  // 用于 Hub 侧同步落库 agents.enabled；未签发或已过期的 requestId 一律返回 null，防被控设备擅自篡改启用态。
+  consumeConfirmedWorkerEnabled(deviceId, requestId, { ok = false, now = Date.now() } = {}) {
+    const id = String(deviceId || "").trim();
+    const reqId = String(requestId || "").trim();
+    if (!id || !reqId) return null;
+    const key = `${id}\u0000${reqId}`;
+    const entry = this._pendingWorkerEnabledByRequest.get(key) || null;
+    if (!entry) return null;
+    this._pendingWorkerEnabledByRequest.delete(key);
+    if (!ok || Number(entry.expires_at || 0) <= now) return null;
+    return { worker_key: entry.worker_key, enabled: entry.enabled };
+  }
+
+  // 内存级远程触发设备 doctor 自检信令（合并同设备重复请求）。
+  requestDeviceDoctor(deviceId, { requestId = "", now = Date.now(), ttlMs = DEVICE_DOCTOR_REQUEST_TTL_MS } = {}) {
+    const id = String(deviceId || "").trim();
+    if (!id) return null;
+    const req = {
+      request_id: String(requestId || "").trim(),
+      requested_at: now,
+      expires_at: now + Math.max(5_000, Number(ttlMs) || DEVICE_DOCTOR_REQUEST_TTL_MS),
+    };
+    this._pendingDeviceDoctor.set(id, req);
+    for (const waiter of [...this._waiters]) {
+      if ((waiter.scope === "device" || waiter.scope === "device_control") && waiter.deviceId === id) {
+        waiter.resolve({
+          woke: true,
+          seq: this.currentSeq(),
+          event: { type: "device.doctor_requested", deviceId: id, requestId: req.request_id },
+        });
+      }
+    }
+    return req;
+  }
+
+  consumeDeviceDoctor(deviceId, { now = Date.now() } = {}) {
+    const id = String(deviceId || "").trim();
+    if (!id) return null;
+    const req = this._pendingDeviceDoctor.get(id) || null;
+    if (!req) return null;
+    this._pendingDeviceDoctor.delete(id);
+    if (Number(req.expires_at || 0) <= now) return null;
+    return req;
   }
 
   // 内存级设备门铃信令队列（复用设备既有长轮询，不新增 SSE，短 TTL 自动丢弃过期信令）。

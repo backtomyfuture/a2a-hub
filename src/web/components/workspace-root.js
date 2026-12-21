@@ -63,7 +63,7 @@ export function renderWorkspaceRootSection(agent) {
       ${overridden ? `<div class="muted" style="font-size:12px;margin-bottom:8px">${escapeHtml(TRUSTED_TEXT[state.trusted_override] || TRUSTED_TEXT.fail_closed)}</div>` : ""}
       ${
         !remoteEdit
-          ? `<div class="muted" style="font-size:12px;margin-bottom:8px">要在这里修改，请在该电脑配置目录的 app.env 里加入 <span class="mono">AH_REMOTE_WORKSPACE_EDIT=1</span> 并重启 ah（本机 Hub 设备默认已开启）。</div>`
+          ? `<div class="muted" style="font-size:12px;margin-bottom:8px">要在这里修改，请在该电脑配置目录的 app.env 里加入 <span class="mono">AH_REMOTE_DEVICE_SETTINGS=1</span>（兼容旧键 <span class="mono">AH_REMOTE_WORKSPACE_EDIT=1</span>），保存后无需重启（本机 Hub 设备默认已开启）。</div>`
           : ""
       }
       <div class="stack-sm">

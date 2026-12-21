@@ -95,13 +95,33 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       if (activeTaskByAgent.has(a.id)) activeCount += 1;
     }
     activeCountByDevice.set(d.id, activeCount);
-    const deviceCaps = typeof broker.getDeviceCapabilities === "function" ? broker.getDeviceCapabilities(d.id) : null;
+    // 安全边界：capabilities（含 imessage_config.targets）与 doctor 摘要仅附在机主独占的 /state 快照中，
+    // 绝不进入 formatAgentsPublicList 或任何非机主/MCP 公开接口。
+    const rawCaps = typeof broker.getDeviceCapabilities === "function" ? broker.getDeviceCapabilities(d.id) : null;
+    const settingsResult = typeof broker.getDeviceSettingsResult === "function" ? broker.getDeviceSettingsResult(d.id) : null;
+    const deviceCaps = rawCaps || settingsResult
+      ? {
+          ...(rawCaps || {}),
+          ...(settingsResult ? { settings_apply: settingsResult } : {}),
+        }
+      : null;
+    const doctorReport = typeof broker.getDeviceDoctorReport === "function" ? broker.getDeviceDoctorReport(d.id) : null;
     return {
       ...d,
       is_local: Boolean(hubDeviceId && d.id === hubDeviceId),
       online: broker.isDeviceOnline(d, now),
       connected: broker.isDeviceConnected(d.id),
       ...(deviceCaps ? { capabilities: deviceCaps } : {}),
+      ...(doctorReport
+        ? {
+            doctor: {
+              checked_at: doctorReport.checked_at,
+              platform: doctorReport.platform,
+              request_id: doctorReport.request_id || "",
+              summary: doctorReport.summary,
+            },
+          }
+        : {}),
       worker_count: devAgents.length,
       active_count: activeCount,
     };

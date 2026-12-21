@@ -372,14 +372,14 @@ export function renderAgentDrawer(root, refreshFn) {
                 <div id="drawer-wake-fields" class="stack-sm ${hasWakeEnabled ? "" : "hidden"}">
                   <label class="field">
                     <span>由哪台 Mac 发送提醒</span>
-                    <select name="wake_via">
+                    <select name="wake_via" id="drawer-wake-via">
                       ${
                         candidateDevices.length
                           ? candidateDevices
                               .map((d) => {
                                 const val = `device:${d.id}`;
                                 const capReady = Boolean(d.capabilities?.imessage_wake_enabled);
-                                const capLabel = capReady ? " · 已开启信息提醒" : " · 需在设备开启 AH_IMESSAGE_WAKE=1";
+                                const capLabel = capReady ? " · 已开启信息提醒" : " · 可在控制台「设备设置」开启（AH_IMESSAGE_WAKE=1）";
                                 return `<option value="${escapeHtml(val)}" ${curVia === val ? "selected" : ""}>${escapeHtml(d.name || d.id)}${d.online ? "（在线" : "（离线"}${capLabel}）</option>`;
                               })
                               .join("")
@@ -387,6 +387,14 @@ export function renderAgentDrawer(root, refreshFn) {
                       }
                     </select>
                   </label>
+                  ${
+                    candidateDevices.length
+                      ? `<div class="row-between" style="gap:8px">
+                          <span class="muted" style="font-size:11px">可在对应设备的「设备设置」中开关信息提醒并维护联系人白名单</span>
+                          <button type="button" class="btn btn-ghost btn-sm" id="drawer-open-wake-device" style="padding:1px 6px;font-size:11px;height:auto">打开该 Mac 的设备设置</button>
+                        </div>`
+                      : ""
+                  }
                   <label class="field">
                     <span>接收提醒的联系人（Apple ID 邮箱或手机号）</span>
                     <input type="text" name="wake_target" value="${escapeHtml(curWake?.type === "imessage" ? curWake?.target || "" : "")}" placeholder="例如 +8613800138000 或 bot@icloud.com" />
@@ -707,17 +715,23 @@ export function renderAgentDrawer(root, refreshFn) {
     wakeBox.classList.toggle("hidden", modeSel.value !== "wake");
   };
   root.querySelector("#drawer-wake-mode")?.addEventListener("change", syncDrawerWakeUi);
+  root.querySelector("#drawer-open-wake-device")?.addEventListener("click", () => {
+    const viaVal = String(root.querySelector("#drawer-wake-via")?.value || "").trim();
+    const devId = viaVal.startsWith("device:") ? viaVal.slice("device:".length).trim() : "";
+    if (!devId) return;
+    setState({ selectedDeviceId: devId, selectedAgentId: null, showSettingsDrawer: false, selectedScheduleKey: null });
+  });
 
   const wakeTestHint = (err) => {
     const code = String(err?.code || err?.error_code || "").trim();
     if (code === "disabled") {
-      return "这台 Mac 还没打开信息提醒。请在该电脑配置目录的 app.env 设置 AH_IMESSAGE_WAKE=1，并填写允许接收的联系人，然后重启守护进程。";
+      return "这台 Mac 还没打开信息提醒。可在控制台「设备设置」开启，或在 app.env 设置 AH_IMESSAGE_WAKE=1 并填写允许接收的联系人。";
     }
     if (code === "targets_not_configured") {
-      return "这台 Mac 已打开提醒，但还没填写允许接收的联系人。请在 app.env 写入 AH_IMESSAGE_WAKE_TARGETS（手机号或 Apple ID 邮箱），然后重启守护进程。";
+      return "这台 Mac 已打开提醒，但还没填写允许接收的联系人。可在控制台「设备设置」补充白名单，或在 app.env 写入 AH_IMESSAGE_WAKE_TARGETS（手机号或 Apple ID 邮箱）。";
     }
     if (code === "target_not_allowed") {
-      return "这个联系人不在该 Mac 的允许名单里。请把它加入 AH_IMESSAGE_WAKE_TARGETS 后再试。";
+      return "这个联系人不在该 Mac 的允许名单里。可在控制台「设备设置」或 app.env 的 AH_IMESSAGE_WAKE_TARGETS 中加入后再试。";
     }
     if (code === "macos_permission_denied") {
       return "macOS 还没允许控制「信息」。请打开系统设置 → 隐私与安全性 → 自动化，勾选允许后重试。";

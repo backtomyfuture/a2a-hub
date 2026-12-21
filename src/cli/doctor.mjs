@@ -29,6 +29,7 @@ import { inspectInstalledService, resolveStableNodeExec, sameExecPath } from "..
 import { buildProcEnv, resolveNodeCmdShim, splitCommandLine } from "../core/proc.mjs";
 import { readServerSecret } from "../core/server-secret.mjs";
 import { readDaemonLockState } from "../core/daemon-lock.mjs";
+import { sanitizeDoctorReport } from "../core/device-settings.mjs";
 import { parseImessageWakeTargets } from "../core/wake-channels.mjs";
 
 const T3_VALUE_FLAGS = new Set([
@@ -160,17 +161,17 @@ function isMode0600(filePath) {
   }
 }
 
-export async function runDoctor({
+async function collectRawDoctorChecks({
   configDir,
   fetchFn = globalThis.fetch,
   whichFn = whichBinary,
   probeT3Fn = undefined,
-  io = console,
   env = process.env,
   homeDir = os.homedir(),
   platform = process.platform,
   fsImpl = fs,
   systemUnitDir = "/etc/systemd/system",
+  skipHubProbe = false,
 } = {}) {
   const checks = [];
   const push = (level, msg) => checks.push({ level, msg });
@@ -435,24 +436,96 @@ export async function runDoctor({
     }
   }
 
-  const rt = readJsonIfExists(path.join(configDir, "hub_runtime.json"), null);
-  const checkUrl = mode === "hub" ? (rt?.url || readLiveHubUrl(configDir)) : cfg.hubUrl;
-  if (checkUrl) {
-    try {
-      const resp = await fetchFn(`${checkUrl.replace(/\/+$/, "")}/api/v1/health`, {
-        headers: { "User-Agent": BROWSER_USER_AGENT, Accept: "application/json" },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        push("OK", `Hub 健康探针可达: ${checkUrl} (v${data.version || "?"}, seq=${data.seq ?? "?"})`);
-      } else {
-        push("WARN", `Hub 探针返回 HTTP ${resp.status}: ${checkUrl}`);
+  if (!skipHubProbe) {
+    const rt = readJsonIfExists(path.join(configDir, "hub_runtime.json"), null);
+    const checkUrl = mode === "hub" ? (rt?.url || readLiveHubUrl(configDir)) : cfg.hubUrl;
+    if (checkUrl) {
+      try {
+        const resp = await fetchFn(`${checkUrl.replace(/\/+$/, "")}/api/v1/health`, {
+          headers: { "User-Agent": BROWSER_USER_AGENT, Accept: "application/json" },
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          push("OK", `Hub 健康探针可达: ${checkUrl} (v${data.version || "?"}, seq=${data.seq ?? "?"})`);
+        } else {
+          push("WARN", `Hub 探针返回 HTTP ${resp.status}: ${checkUrl}`);
+        }
+      } catch (err) {
+        push("WARN", `Hub 暂不可达 (${checkUrl}): ${err?.message || err}`);
       }
-    } catch (err) {
-      push("WARN", `Hub 暂不可达 (${checkUrl}): ${err?.message || err}`);
     }
   }
 
+  return checks;
+}
+
+// 供设备守护进程上报的结构化只读自检报告：上报前先做一次凭据脱敏与条数/长度截断，
+// Hub 入内存前还会再次脱敏（双层脱敏防任何意外泄漏）。
+export async function collectDoctorReport({
+  configDir,
+  fetchFn = globalThis.fetch,
+  whichFn = whichBinary,
+  probeT3Fn = undefined,
+  env = process.env,
+  homeDir = os.homedir(),
+  platform = process.platform,
+  fsImpl = fs,
+  systemUnitDir = "/etc/systemd/system",
+  skipHubProbe = false,
+  requestId = "",
+  now = Date.now(),
+} = {}) {
+  const rawChecks = await collectRawDoctorChecks({
+    configDir,
+    fetchFn,
+    whichFn,
+    probeT3Fn,
+    env,
+    homeDir,
+    platform,
+    fsImpl,
+    systemUnitDir,
+    skipHubProbe,
+  });
+  const sanitized = sanitizeDoctorReport(
+    {
+      checked_at: now,
+      platform,
+      request_id: requestId,
+      checks: rawChecks.map((c) => ({ level: c.level, message: c.msg })),
+    },
+    { requestId, now }
+  );
+  return {
+    ok: sanitized.summary.fail === 0,
+    ...sanitized,
+  };
+}
+
+export async function runDoctor({
+  configDir,
+  fetchFn = globalThis.fetch,
+  whichFn = whichBinary,
+  probeT3Fn = undefined,
+  io = console,
+  env = process.env,
+  homeDir = os.homedir(),
+  platform = process.platform,
+  fsImpl = fs,
+  systemUnitDir = "/etc/systemd/system",
+} = {}) {
+  const checks = await collectRawDoctorChecks({
+    configDir,
+    fetchFn,
+    whichFn,
+    probeT3Fn,
+    env,
+    homeDir,
+    platform,
+    fsImpl,
+    systemUnitDir,
+    skipHubProbe: false,
+  });
   let hasFail = false;
   for (const c of checks) {
     if (c.level === "FAIL") hasFail = true;

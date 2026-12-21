@@ -136,6 +136,39 @@ export function createInProcessDeviceClient({
       return { ok: true, recorded: false };
     },
 
+    async reportSettingsResult(targetDeviceId, result = {}) {
+      const devId = String(targetDeviceId || deviceId);
+      if (devId !== deviceId) {
+        throw makeHttpLikeError(403, "无权上报其他设备设置结果", "forbidden");
+      }
+      const saved = typeof broker.setDeviceSettingsResult === "function"
+        ? broker.setDeviceSettingsResult(devId, result)
+        : null;
+      if (saved && typeof broker.consumeConfirmedWorkerEnabled === "function") {
+        const confirmed = broker.consumeConfirmedWorkerEnabled(devId, saved.request_id, { ok: saved.ok });
+        if (confirmed) {
+          const agentId = `${devId}--${confirmed.worker_key}`;
+          if (store.getAgent(agentId)) {
+            store.updateAgent(agentId, { enabled: confirmed.enabled });
+          }
+        }
+      }
+      broker.publish({ type: "device.settings_applied", seq: store.nextSeq(), deviceId: devId });
+      return { ok: true, result: saved };
+    },
+
+    async reportDoctorReport(targetDeviceId, report = {}) {
+      const devId = String(targetDeviceId || deviceId);
+      if (devId !== deviceId) {
+        throw makeHttpLikeError(403, "无权上报其他设备诊断报告", "forbidden");
+      }
+      const saved = typeof broker.setDeviceDoctorReport === "function"
+        ? broker.setDeviceDoctorReport(devId, report)
+        : null;
+      broker.publish({ type: "device.doctor_reported", seq: store.nextSeq(), deviceId: devId });
+      return { ok: true, report: saved };
+    },
+
     async pollDevice(targetDeviceId, {
       since = 0,
       timeout = 35,

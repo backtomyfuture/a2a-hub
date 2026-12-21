@@ -20,6 +20,7 @@ export const store = {
   showScheduleModal: null, // null | 'hub' | 'edge'
   scheduleModalPrefill: null,
   selectedAgentId: null,
+  selectedDeviceId: null,
   showSettingsDrawer: false,
   selectedThreadId: null,
   selectedThreadDetail: null,
@@ -57,4 +58,8 @@ export function setState(patch) {
 
 export function getAgentById(id) {
   return (store.state?.agents || []).find((a) => a.id === id) || null;
+}
+
+export function getDeviceById(id) {
+  return (store.state?.devices || []).find((d) => d.id === id) || null;
 }

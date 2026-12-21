@@ -76,8 +76,16 @@ import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
 import { normalizeThinkingLevel } from "../core/thinking.mjs";
 import { extractStreamProgressHint, WarmWorkerPool } from "../core/worker-transport.mjs";
+import { collectDoctorReport } from "../cli/doctor.mjs";
+import { sanitizeDoctorReport, validateRemoteDeviceSettingsPatch } from "../core/device-settings.mjs";
 import { applyWorkspaceRoot } from "../core/workspace-edit.mjs";
-import { resolveImessageWakeEnabled, resolveRemoteDeviceSettings } from "../core/node-config.mjs";
+import {
+  mutateWorkersJson,
+  patchNodeAppEnv,
+  readNodeAppEnvState,
+  resolveImessageWakeEnabled,
+  resolveRemoteDeviceSettingsWithSource,
+} from "../core/node-config.mjs";
 import {
   acquireGitWorktree,
   isT3Worker,
@@ -717,6 +725,7 @@ export class DeviceDaemon {
     allowRemoteWorkspaceEdit = undefined,
     imessageWakeEnabled = undefined,
     imessageSenderFn = sendMacImessage,
+    collectDoctorReportFn = undefined,
     warmPool = null,
     maxWarmWorkers = 4,
     warmIdleTtlMs = 5 * 60_000,
@@ -785,9 +794,12 @@ export class DeviceDaemon {
     this._allowRemoteWorkspaceEditDefault = allowRemoteWorkspaceEdit === true;
     this._imessageWakeEnabledOverride = imessageWakeEnabled;
     this.imessageSenderFn = typeof imessageSenderFn === "function" ? imessageSenderFn : sendMacImessage;
+    this.collectDoctorReportFn = typeof collectDoctorReportFn === "function" ? collectDoctorReportFn : collectDoctorReport;
     this._appEnvInitialized = false;
     this._refreshAppEnvState();
     this._lastWorkspaceApply = new Map(); // workerKey -> 最近一次远程修改结果（只含 name 与原因码）
+    this._lastSettingsApply = null;
+    this._doctorInFlight = null;
 
     this.sessionStore = new SessionStore(configDir);
     this.warmPool = warmPool || new WarmWorkerPool({
@@ -1354,6 +1366,178 @@ export class DeviceDaemon {
     await this.syncNow();
   }
 
+  // 处理控制台下发的远程设备设置（iMessage 开关/白名单、已有 Worker 启停）：
+  // 第二层安全守门（防 Hub 失陷穿透）：执行前必须先热刷新 app.env 校验本机 remoteWorkspaceEdit，
+  // 二次白名单校验载荷，app.env 写入严格走 patchNodeAppEnv(source: "remote")，
+  // workers.json 仅允许修改已有 Worker 的 enabled 字段，绝不新增/删除或触碰 EXEC_CONTROL_KEYS。
+  async _applyDeviceSettingsRequests(requests) {
+    this._refreshAppEnvState();
+    for (const req of requests) {
+      const requestId = String(req?.request_id || "").trim();
+      const operator = String(req?.operator || "owner");
+      let result;
+      try {
+        if (!this.remoteWorkspaceEdit) {
+          result = {
+            request_id: requestId,
+            at: Date.now(),
+            ok: false,
+            code: "remote_settings_disabled",
+            message: "本机未开启远程设备设置开关（AH_REMOTE_DEVICE_SETTINGS）",
+            operator,
+          };
+        } else {
+          const validated = validateRemoteDeviceSettingsPatch(req?.patch);
+          if (!validated.ok) {
+            result = {
+              request_id: requestId,
+              at: Date.now(),
+              ok: false,
+              code: validated.code || "invalid_settings_patch",
+              message: validated.error || "非法的远程设置载荷",
+              operator,
+            };
+          } else {
+            const overriddenKeys = [];
+            const changedKeys = [];
+            let restartRequired = false;
+            const appliedParts = [];
+            if (validated.patch.imessage) {
+              const updates = {};
+              if (validated.patch.imessage.enabled !== undefined) {
+                updates.AH_IMESSAGE_WAKE = validated.patch.imessage.enabled ? "1" : "0";
+              }
+              if (validated.patch.imessage.targets !== undefined) {
+                updates.AH_IMESSAGE_WAKE_TARGETS = validated.patch.imessage.targets.join(",");
+              }
+              const envRes = patchNodeAppEnv(this.configDir, updates, {
+                source: "remote",
+                processEnv: this.env,
+                fsImpl: this.fsImpl,
+              });
+              if (Array.isArray(envRes?.overridden_by_env) && envRes.overridden_by_env.length > 0) {
+                overriddenKeys.push(...envRes.overridden_by_env);
+              }
+              if (Array.isArray(envRes?.changed_keys) && envRes.changed_keys.length > 0) {
+                changedKeys.push(...envRes.changed_keys);
+              }
+              if (envRes?.restart_required) restartRequired = true;
+              appliedParts.push("imessage");
+            }
+            if (validated.patch.worker_enabled) {
+              const { worker_key: wk, enabled } = validated.patch.worker_enabled;
+              let missing = false;
+              let workerChanged = false;
+              mutateWorkersJson(
+                this.configDir,
+                (workers) => {
+                  const target = workers.find((w) => w && w.key === wk);
+                  if (!target) {
+                    missing = true;
+                    return { abort: true };
+                  }
+                  const nextEnabled = Boolean(enabled);
+                  if ((target.enabled !== false) !== nextEnabled) {
+                    workerChanged = true;
+                  }
+                  target.enabled = nextEnabled;
+                  return workers;
+                },
+                { fsImpl: this.fsImpl }
+              );
+              if (missing) {
+                result = {
+                  request_id: requestId,
+                  at: Date.now(),
+                  ok: false,
+                  code: "worker_not_found",
+                  message: `该电脑上找不到 Worker: ${wk}`,
+                  operator,
+                };
+              } else {
+                this._workersMtime = null;
+                if (workerChanged) changedKeys.push(`worker_enabled:${wk}`);
+                appliedParts.push(`worker_enabled(${wk}=${enabled})`);
+              }
+            }
+            if (!result) {
+              result = {
+                request_id: requestId,
+                at: Date.now(),
+                ok: true,
+                code: overriddenKeys.length > 0 ? "env_overridden" : "",
+                message:
+                  overriddenKeys.length > 0
+                    ? `设置已写入 app.env，但以下键被进程环境变量覆写：${overriddenKeys.join(", ")}`
+                    : "设置已生效",
+                operator,
+                changed_keys: [...new Set(changedKeys)],
+                restart_required: restartRequired,
+              };
+              this.logger.info?.(
+                `[device-daemon] 控制台(${operator})更新了本机设置 (${appliedParts.join(", ")}) request=${requestId}`
+              );
+            }
+          }
+        }
+      } catch (err) {
+        result = {
+          request_id: requestId,
+          at: Date.now(),
+          ok: false,
+          code: String(err?.code || "apply_failed"),
+          message: String(err?.message || err || "应用远程设置失败").slice(0, 240),
+          operator,
+        };
+      }
+      if (!result.ok) {
+        this.logger.warn?.(
+          `[device-daemon] 控制台(${operator})远程设置被拒绝或失败: ${result.code} ${result.message} request=${requestId}`
+        );
+      }
+      this._lastSettingsApply = result;
+      if (typeof this.client?.reportSettingsResult === "function") {
+        try {
+          await this.client.reportSettingsResult(this.deviceId, result);
+        } catch (err) {
+          this.logger.warn?.(`[device-daemon] 回报远程设置结果失败: ${err?.message || err}`);
+        }
+      }
+    }
+    this._refreshAppEnvState();
+    await this.syncNow();
+  }
+
+  // 收集本机只读 doctor 自检报告并脱敏上报给 Hub（单飞去重，避免并发重复探测）。
+  async _runAndReportDoctor({ requestId = "" } = {}) {
+    if (this._doctorInFlight) return await this._doctorInFlight;
+    const run = (async () => {
+      try {
+        const raw = await this.collectDoctorReportFn({
+          configDir: this.configDir,
+          env: this.env,
+          homeDir: this.homeDir,
+          platform: this.platform,
+          fsImpl: this.fsImpl,
+          skipHubProbe: true,
+          requestId,
+        });
+        const sanitized = sanitizeDoctorReport({ ...(raw || {}), request_id: requestId });
+        if (typeof this.client?.reportDoctorReport === "function") {
+          await this.client.reportDoctorReport(this.deviceId, sanitized);
+        }
+        return sanitized;
+      } catch (err) {
+        this.logger.warn?.(`[device-daemon] 上报本机自检报告失败: ${err?.message || err}`);
+        return null;
+      }
+    })().finally(() => {
+      if (this._doctorInFlight === run) this._doctorInFlight = null;
+    });
+    this._doctorInFlight = run;
+    return await run;
+  }
+
   _mergedRuntimeEnv() {
     // 仅合并磁盘 app.env（stat 缓存实时感知改盘）与外部注入的 this.env，
     // 绝不经由 loadAppEnv() 混入全局 process.env，避免启动期快照或全局环境遮蔽 app.env 热更新。
@@ -1374,9 +1558,19 @@ export class DeviceDaemon {
     const prevImessageReady = this.imessageWakeReady;
     const prevTargetsSig = Array.isArray(this.imessageWakeTargets) ? this.imessageWakeTargets.join(",") : "";
     const prevRemoteEdit = this.remoteWorkspaceEdit;
+    const prevRemoteSource = this.remoteSettingsSource || "";
+    const prevOverridesSig = Array.isArray(this.imessageOverriddenByEnv) ? this.imessageOverriddenByEnv.join(",") : "";
 
-    const mergedEnv = this._mergedRuntimeEnv();
-    this.remoteWorkspaceEdit = resolveRemoteDeviceSettings(mergedEnv, this._allowRemoteWorkspaceEditDefault);
+    const envState = this.configDir
+      ? readNodeAppEnvState(this.configDir, { processEnv: this.env, fsImpl: this.fsImpl })
+      : { mergedEnv: this._mergedRuntimeEnv(), overrides: [] };
+    const mergedEnv = envState.mergedEnv || this._mergedRuntimeEnv();
+    const remoteRes = resolveRemoteDeviceSettingsWithSource(mergedEnv, this._allowRemoteWorkspaceEditDefault);
+    this.remoteWorkspaceEdit = Boolean(remoteRes.enabled);
+    this.remoteSettingsSource = remoteRes.source || "default";
+    this.imessageOverriddenByEnv = (Array.isArray(envState.overrides) ? envState.overrides : []).filter(
+      (k) => k === "AH_IMESSAGE_WAKE" || k === "AH_IMESSAGE_WAKE_TARGETS"
+    );
     this.imessageWakeEnabled =
       this._imessageWakeEnabledOverride !== undefined
         ? Boolean(this._imessageWakeEnabledOverride)
@@ -1388,12 +1582,15 @@ export class DeviceDaemon {
     );
 
     const nextTargetsSig = this.imessageWakeTargets.join(",");
+    const nextOverridesSig = this.imessageOverriddenByEnv.join(",");
     const changed =
       this._appEnvInitialized === true &&
       (prevImessageEnabled !== this.imessageWakeEnabled ||
         prevImessageReady !== this.imessageWakeReady ||
         prevTargetsSig !== nextTargetsSig ||
-        prevRemoteEdit !== this.remoteWorkspaceEdit);
+        prevRemoteEdit !== this.remoteWorkspaceEdit ||
+        prevRemoteSource !== this.remoteSettingsSource ||
+        prevOverridesSig !== nextOverridesSig);
     this._appEnvInitialized = true;
     if (changed) {
       this._pendingConfigSync = true;
@@ -1426,6 +1623,16 @@ export class DeviceDaemon {
       max_concurrent: this.maxConcurrent,
       capabilities: {
         imessage_wake_enabled: this._reportImessageWake(),
+        remote_settings_enabled: Boolean(this.remoteWorkspaceEdit),
+        remote_settings_source: this.remoteSettingsSource || "default",
+        imessage_config: {
+          supported: this.platform === "darwin",
+          enabled: Boolean(this.imessageWakeEnabled),
+          ready: Boolean(this.imessageWakeReady),
+          targets: Array.isArray(this.imessageWakeTargets) ? [...this.imessageWakeTargets] : [],
+          overridden_by_env: Array.isArray(this.imessageOverriddenByEnv) ? [...this.imessageOverriddenByEnv] : [],
+        },
+        ...(this._lastSettingsApply ? { settings_apply: this._lastSettingsApply } : {}),
       },
     };
     const nextJson = JSON.stringify({ payload, deviceMeta });
@@ -3501,10 +3708,31 @@ export class DeviceDaemon {
         this.logger.warn?.(`[device-daemon] 远端刷新能力失败: ${err?.message || err}`);
       });
     }
+    if (pollRes.sync_requested) {
+      hasSignals = true;
+      progressed = true;
+      try {
+        await this.syncNow();
+      } catch (err) {
+        this.logger.warn?.(`[device-daemon] 响应 Hub 补同步请求失败: ${err?.message || err}`);
+      }
+    }
     if (Array.isArray(pollRes.workspace_apply) && pollRes.workspace_apply.length > 0) {
       hasSignals = true;
       progressed = true;
       await this._applyWorkspaceRequests(pollRes.workspace_apply);
+    }
+    if (Array.isArray(pollRes.device_settings_apply) && pollRes.device_settings_apply.length > 0) {
+      hasSignals = true;
+      progressed = true;
+      await this._applyDeviceSettingsRequests(pollRes.device_settings_apply);
+    }
+    if (pollRes.doctor_refresh) {
+      hasSignals = true;
+      progressed = true;
+      void this._runAndReportDoctor({
+        requestId: String(pollRes.doctor_refresh?.request_id || ""),
+      }).catch(() => {});
     }
     if (Array.isArray(pollRes.canceled_task_ids) && pollRes.canceled_task_ids.length > 0) {
       hasSignals = true;
@@ -3694,8 +3922,9 @@ export class DeviceDaemon {
     }
 
     if (this._running) {
-      // 首次快速上线后异步非阻塞探测模型目录，避免阻塞长轮询启动
+      // 首次快速上线后异步非阻塞探测模型目录与上报脱敏自检，避免阻塞长轮询启动
       void this.refreshCapabilities({ reason: "startup" }).catch(() => {});
+      void this._runAndReportDoctor({ requestId: "startup" }).catch(() => {});
       if (this.modelProbeIntervalMs > 0) {
         if (this._modelProbeTimer) clearInterval(this._modelProbeTimer);
         this._modelProbeTimer = setInterval(() => {
