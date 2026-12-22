@@ -143,7 +143,7 @@ export function renderMcpEventsStatusCard(agent) {
     healthy: "实时提醒已连接（MCP Events）",
     verified: "实时提醒已连接，等待首次接单验证",
     awaiting_response: "已发出实时提醒，等待对方检查收件箱",
-    degraded: "实时提醒异常，定时检查仍可用",
+    degraded: "实时提醒异常，低频兜底仍可用",
     paused: "节点已暂停，实时提醒已静音",
     expired: "实时提醒已过期，请在客户端重新订阅",
     revoked: "授权已撤销，实时提醒已停止",
@@ -161,6 +161,80 @@ export function renderMcpEventsStatusCard(agent) {
     <div style="font-weight:600;color:${tone}">${escapeHtml(statusLabelMap[evh.status] || "实时提醒状态")}${evh.active_count > 1 ? `（${Number(evh.active_count)} 条订阅）` : ""}</div>
     ${evh.last_error ? `<div class="muted" style="margin-top:4px">${escapeHtml(evh.last_error)}</div>` : `<div class="muted" style="margin-top:4px">由客户端通过 MCP 协议自动维护，无需手动填写回调地址或密钥${escapeHtml(expText)}</div>`}
   </div>`;
+}
+
+// 统一归口独立/云端 Agent 的新任务提醒状态与折叠标题摘要，消除 MCP Events 与高级提醒设置割裂感。
+export function resolveAgentNotifySectionState(agent, { isMcpTemplate = false, mcpEventsPreferred = false } = {}) {
+  const curWake = agent?.metadata?.wake && typeof agent.metadata.wake === "object" ? agent.metadata.wake : null;
+  const hasImessageWake = Boolean(curWake?.enabled && (curWake.type || "imessage") === "imessage");
+  const hasWebhook = Boolean(String(agent?.webhook_url || "").trim());
+  const evh = agent?.mcp_events_health && typeof agent.mcp_events_health === "object" ? agent.mcp_events_health : null;
+  const hasMcpEventsActive = Boolean(evh?.enabled);
+  const hasMcpEventsNotice = Boolean(evh?.status && evh.status !== "none");
+  const showMcpEventsOption = Boolean(hasMcpEventsNotice || isMcpTemplate || mcpEventsPreferred);
+  const wakeHealth = agent?.wake_health || null;
+
+  let mode = "poll";
+  if (hasImessageWake) mode = "wake";
+  else if (hasMcpEventsActive || (mcpEventsPreferred && !hasWebhook)) mode = "mcp_events";
+
+  const showWebhookFields = Boolean(hasWebhook || mode !== "mcp_events");
+
+  let summaryBadge = "定时检查";
+  let summaryTone = "var(--muted)";
+  if (hasMcpEventsActive) {
+    if (evh.status === "degraded") {
+      summaryBadge = "MCP Events 异常";
+      summaryTone = "var(--warn, #b26a00)";
+    } else if (evh.status === "paused") {
+      summaryBadge = "MCP Events 已静音";
+      summaryTone = "var(--muted)";
+    } else if (evh.status === "awaiting_response") {
+      summaryBadge = "MCP Events 等待认领";
+      summaryTone = "var(--ok, #16a34a)";
+    } else {
+      summaryBadge = "MCP Events 实时提醒已连接";
+      summaryTone = "var(--ok, #16a34a)";
+    }
+  } else if (hasImessageWake) {
+    summaryBadge = wakeHealth?.status === "degraded" ? "Mac 信息提醒异常" : "Mac 信息提醒";
+    summaryTone = wakeHealth?.status === "degraded" ? "var(--warn, #b26a00)" : "var(--ok, #16a34a)";
+  } else if (hasWebhook) {
+    summaryBadge = "Webhook 提醒";
+    summaryTone = "var(--muted)";
+  } else if (evh?.status === "expired") {
+    summaryBadge = "MCP Events 已过期";
+    summaryTone = "var(--warn, #b26a00)";
+  } else if (evh?.status === "revoked") {
+    summaryBadge = "MCP Events 已停止";
+    summaryTone = "var(--muted)";
+  } else if (mcpEventsPreferred) {
+    summaryBadge = "MCP Events（待订阅）";
+    summaryTone = "var(--muted)";
+  }
+
+  const defaultOpen = Boolean(
+    hasImessageWake ||
+      wakeHealth?.status === "degraded" ||
+      evh?.status === "degraded" ||
+      evh?.status === "expired"
+  );
+
+  return {
+    curWake,
+    hasImessageWake,
+    hasWebhook,
+    evh,
+    hasMcpEventsActive,
+    hasMcpEventsNotice,
+    showMcpEventsOption,
+    wakeHealth,
+    mode,
+    showWebhookFields,
+    summaryBadge,
+    summaryTone,
+    defaultOpen,
+  };
 }
 
 export function renderAgentDrawer(root, refreshFn) {
@@ -192,6 +266,12 @@ export function renderAgentDrawer(root, refreshFn) {
   const tplMeta = !isDeviceWorker ? (store.templates || []).find((t) => t.id === agent.platform) : null;
   const isMcpTemplate = tplMeta?.connect_mode === "mcp";
   const showOAuthSection = !isDeviceWorker && (oauthGrants.length > 0 || isMcpTemplate);
+  const notifyState = !isDeviceWorker
+    ? resolveAgentNotifySectionState(agent, {
+        isMcpTemplate,
+        mcpEventsPreferred: agent.platform === "chatgpt-dot",
+      })
+    : null;
   const parentDev = isDeviceWorker
     ? (store.state?.devices || []).find((d) => d.id === agent.device_id)
     : null;
@@ -376,30 +456,59 @@ export function renderAgentDrawer(root, refreshFn) {
                 </div>`
           }
 
-          ${renderMcpEventsStatusCard(agent)}
-
-          <details class="adv-details" ${!isDeviceWorker && (agent.metadata?.wake?.enabled || agent.wake_health?.status === "degraded") ? "open" : ""}>
-            <summary>${!isDeviceWorker ? "新任务提醒与高级连接设置" : "高级连接与运行设置"}</summary>
+          <details class="adv-details" ${!isDeviceWorker && notifyState?.defaultOpen ? "open" : ""}>
+            <summary>${
+              !isDeviceWorker
+                ? `新任务提醒与高级连接设置<span data-notify-summary-badge style="font-weight:500;margin-left:8px;font-size:12px;color:${notifyState.summaryTone}">· ${escapeHtml(notifyState.summaryBadge)}</span>`
+                : "高级连接与运行设置"
+            }</summary>
             <div class="stack-md">
               ${
                 !isDeviceWorker
                   ? (() => {
-                      const curWake = agent.metadata?.wake && typeof agent.metadata.wake === "object" ? agent.metadata.wake : null;
-                      const hasWakeEnabled = Boolean(curWake?.enabled && (curWake.type || "imessage") === "imessage");
+                      const {
+                        curWake,
+                        hasMcpEventsNotice,
+                        showMcpEventsOption,
+                        showWebhookFields,
+                        wakeHealth,
+                        mode: initialNotifyMode,
+                      } = notifyState;
                       const devicesList = store.state?.devices || [];
                       const macDevices = devicesList.filter((d) => d.platform === "darwin" || /darwin|mac/i.test(String(d.os_info || "")));
                       const candidateDevices = macDevices.length ? macDevices : devicesList;
                       const curVia = String(curWake?.via || (candidateDevices[0] ? `device:${candidateDevices[0].id}` : ""));
-                      const wakeHealth = agent.wake_health || null;
+                      const mcpEventsCardHtml = renderMcpEventsStatusCard(agent);
                       return `
                 <label class="field">
                   <span>有新任务时怎么通知它</span>
                   <select name="wake_mode" id="drawer-wake-mode">
-                    <option value="poll" ${!hasWakeEnabled ? "selected" : ""}>定时检查</option>
-                    <option value="wake" ${hasWakeEnabled ? "selected" : ""}>有任务时提醒它（推荐）</option>
+                    ${
+                      showMcpEventsOption
+                        ? `<option value="mcp_events" ${initialNotifyMode === "mcp_events" ? "selected" : ""}>MCP Events 实时提醒（客户端自动维护）</option>`
+                        : ""
+                    }
+                    <option value="poll" ${initialNotifyMode === "poll" ? "selected" : ""}>定时检查</option>
+                    <option value="wake" ${initialNotifyMode === "wake" ? "selected" : ""}>Mac 信息提醒（iMessage 唤醒）</option>
                   </select>
                 </label>
-                <div id="drawer-wake-fields" class="stack-sm ${hasWakeEnabled ? "" : "hidden"}">
+                ${
+                  showMcpEventsOption
+                    ? `<div id="drawer-mcp-events-fields" class="stack-sm ${initialNotifyMode === "mcp_events" ? "" : "hidden"}">
+                        ${
+                          mcpEventsCardHtml ||
+                          `<div class="card" data-mcp-events-status="pending" style="padding:10px 12px;background:var(--bg);font-size:12px">
+                            <div style="font-weight:600;color:var(--muted)">等待客户端自动订阅（MCP Events）</div>
+                            <div class="muted" style="margin-top:4px">把下方接入说明发给支持 MCP Events 的客户端（如 ChatGPT Dot），自动订阅 <span class="mono">inbox.task_ready</span> 后即秒级唤醒，无需手动填写回调地址或密钥。</div>
+                          </div>`
+                        }
+                      </div>`
+                    : ""
+                }
+                <div id="drawer-poll-fields" class="stack-sm ${initialNotifyMode === "poll" && hasMcpEventsNotice ? "" : "hidden"}">
+                  ${hasMcpEventsNotice ? mcpEventsCardHtml : ""}
+                </div>
+                <div id="drawer-wake-fields" class="stack-sm ${initialNotifyMode === "wake" ? "" : "hidden"}">
                   <label class="field">
                     <span>由哪台 Mac 发送提醒</span>
                     <select name="wake_via" id="drawer-wake-via">
@@ -436,19 +545,21 @@ export function renderAgentDrawer(root, refreshFn) {
                       : ""
                   }
                 </div>
-                <label class="field">
-                  <span>新任务通知网址（Webhook URL，可选）</span>
-                  <input type="url" name="webhook_url" value="${escapeHtml(agent.webhook_url || "")}" placeholder="https://..." />
-                </label>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                <div id="drawer-webhook-fields" class="stack-sm ${showWebhookFields ? "" : "hidden"}">
                   <label class="field">
-                    <span>签名密钥（留空保持不变）</span>
-                    <input type="password" name="webhook_secret" placeholder="${agent.webhook_has_secret ? "已设置 (" + escapeHtml(agent.webhook_secret_masked) + ")" : "未设置"}" />
+                    <span>新任务通知网址（Webhook URL，可选）</span>
+                    <input type="url" name="webhook_url" value="${escapeHtml(agent.webhook_url || "")}" placeholder="https://..." />
                   </label>
-                  <label class="field">
-                    <span>安全校验请求头</span>
-                    <input type="text" name="webhook_header" value="${escapeHtml(agent.webhook_header || "X-A2A-Signature")}" />
-                  </label>
+                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                    <label class="field">
+                      <span>签名密钥（留空保持不变）</span>
+                      <input type="password" name="webhook_secret" placeholder="${agent.webhook_has_secret ? "已设置 (" + escapeHtml(agent.webhook_secret_masked) + ")" : "未设置"}" />
+                    </label>
+                    <label class="field">
+                      <span>安全校验请求头</span>
+                      <input type="text" name="webhook_header" value="${escapeHtml(agent.webhook_header || "X-A2A-Signature")}" />
+                    </label>
+                  </div>
                 </div>
               `;
                     })()
@@ -740,9 +851,13 @@ export function renderAgentDrawer(root, refreshFn) {
 
   const syncDrawerWakeUi = () => {
     const modeSel = root.querySelector("#drawer-wake-mode");
-    const wakeBox = root.querySelector("#drawer-wake-fields");
-    if (!modeSel || !wakeBox) return;
-    wakeBox.classList.toggle("hidden", modeSel.value !== "wake");
+    if (!modeSel) return;
+    const modeVal = String(modeSel.value || "poll");
+    const hasWhVal = Boolean(String(root.querySelector('input[name="webhook_url"]')?.value || "").trim());
+    root.querySelector("#drawer-mcp-events-fields")?.classList.toggle("hidden", modeVal !== "mcp_events");
+    root.querySelector("#drawer-poll-fields")?.classList.toggle("hidden", !(modeVal === "poll" && notifyState?.hasMcpEventsNotice));
+    root.querySelector("#drawer-wake-fields")?.classList.toggle("hidden", modeVal !== "wake");
+    root.querySelector("#drawer-webhook-fields")?.classList.toggle("hidden", modeVal === "mcp_events" && !hasWhVal);
   };
   root.querySelector("#drawer-wake-mode")?.addEventListener("change", syncDrawerWakeUi);
   root.querySelector("#drawer-open-wake-device")?.addEventListener("click", () => {

@@ -3,6 +3,9 @@ import { setState, store } from "../state.js";
 import { bindBackdropClose, copyText, escapeHtml, showToast } from "../utils.js";
 import { bindAgentOnboardingEvents, renderAgentOnboardingSection } from "./onboarding-box.js";
 
+const MCP_EVENTS_TEMPLATE_IDS = new Set(["chatgpt-dot"]);
+const isMcpEventsPreferredTpl = (tpl) => MCP_EVENTS_TEMPLATE_IDS.has(String(tpl?.id || ""));
+
 let modalTab = "agent";
 let selectedTemplateId = "generic";
 let selectedJoinPlatform = "unix";
@@ -150,16 +153,22 @@ export function renderAddModal(root, refreshFn) {
     const summaryInput = formEl.querySelector('textarea[name="summary"]');
     const webhookBox = formEl.querySelector("#agent-webhook-fields");
     const imessageBox = formEl.querySelector("#agent-imessage-fields");
+    const mcpEventsBox = formEl.querySelector("#agent-mcp-events-fields");
     const webhookUrlInput = formEl.querySelector('input[name="webhook_url"]');
     const webhookSecretInput = formEl.querySelector('input[name="webhook_secret"]');
     const webhookSecretLabel = formEl.querySelector("#agent-webhook-secret-label");
     const hintEl = formEl.querySelector("#tpl-preset-hint");
 
+    const defaultTransportValueForTpl = (tpl) =>
+      isMcpEventsPreferredTpl(tpl) ? "mcp_events" : (tpl?.transport || "poll");
+
     const syncWebhookVisibility = (tpl = templates.find((t) => t.id === selectedTemplateId) || activeTpl) => {
       const isWh = transportSelect?.value === "webhook";
       const isIm = transportSelect?.value === "wake_imessage";
+      const isEv = transportSelect?.value === "mcp_events";
       if (webhookBox) webhookBox.classList.toggle("hidden", !isWh);
       if (imessageBox) imessageBox.classList.toggle("hidden", !isIm);
+      if (mcpEventsBox) mcpEventsBox.classList.toggle("hidden", !isEv);
       if (webhookUrlInput) {
         // 允许先留空创建拿提示词（例如 Grok Bot 需先用提示词建 routine 再回填 POST to），服务端已支持空 URL。
         webhookUrlInput.required = false;
@@ -202,7 +211,7 @@ export function renderAddModal(root, refreshFn) {
       autoAdjustedPollForWake = false;
 
       if (roleSelect) roleSelect.value = nextTpl.role || "worker";
-      if (transportSelect) transportSelect.value = nextTpl.transport || "poll";
+      if (transportSelect) transportSelect.value = defaultTransportValueForTpl(nextTpl);
       if (pollInput) pollInput.value = String(nextTpl.poll_interval_min || 5);
 
       if (nameInput && (!nameInput.value.trim() || nameInput.value.trim() === (prevTpl.default_name || ""))) {
@@ -231,6 +240,12 @@ export function renderAddModal(root, refreshFn) {
           pollInput.value = "120";
           autoAdjustedPollForWake = true;
         }
+      } else if (transportSelect.value === "mcp_events") {
+        const curMin = Number(pollInput?.value || 0);
+        if (pollInput && (!Number.isFinite(curMin) || curMin < 60)) {
+          pollInput.value = "60";
+          autoAdjustedPollForWake = true;
+        }
       } else if (transportSelect.value === "poll" && autoAdjustedPollForWake && pollInput) {
         pollInput.value = String(curTpl?.poll_interval_min || 5);
         autoAdjustedPollForWake = false;
@@ -249,7 +264,8 @@ export function renderAddModal(root, refreshFn) {
       const chosenTransport = String(fd.get("transport") || curTpl.transport);
       try {
         const isImessageWake = chosenTransport === "wake_imessage";
-        const actualTransport = isImessageWake ? "poll" : chosenTransport;
+        const isMcpEventsMode = chosenTransport === "mcp_events";
+        const actualTransport = isImessageWake || isMcpEventsMode ? "poll" : chosenTransport;
         const wakePayload = isImessageWake
           ? {
               enabled: true,
@@ -332,11 +348,14 @@ export function renderAddModal(root, refreshFn) {
 
 function renderAgentForm(templates, activeTpl) {
   const roleTxt = activeTpl.role === "leader" ? "总管 Agent" : "执行 Agent";
-  const transTxt = activeTpl.transport === "webhook"
-    ? "有任务时自动通知"
-    : activeTpl.transport === "longpoll"
-      ? "实时在线等待"
-      : `每 ${activeTpl.poll_interval_min || 5} 分钟检查一次`;
+  const isEvTpl = isMcpEventsPreferredTpl(activeTpl);
+  const transTxt = isEvTpl
+    ? `MCP Events 实时提醒（每 ${activeTpl.poll_interval_min || 60} 分钟低频保活兜底）`
+    : activeTpl.transport === "webhook"
+      ? "有任务时自动通知"
+      : activeTpl.transport === "longpoll"
+        ? "实时在线等待"
+        : `每 ${activeTpl.poll_interval_min || 5} 分钟检查一次`;
   const hint =
     activeTpl.hint ||
     `已套用「${activeTpl.name}」推荐设置：${roleTxt} · ${transTxt} · ${activeTpl.connect_mode === "mcp" ? "MCP 原生直连" : "HTTP / CLI 提示词接入"}。`;
@@ -386,16 +405,20 @@ function renderAgentForm(templates, activeTpl) {
           <label class="field">
             <span>有新任务时怎么通知它</span>
             <select name="transport">
-              <option value="poll" ${activeTpl.transport === "poll" ? "selected" : ""}>定时检查</option>
-              <option value="wake_imessage">有任务时提醒它（Mac 信息 · 推荐）</option>
-              <option value="webhook" ${activeTpl.transport === "webhook" ? "selected" : ""}>有任务时提醒它（Webhook 网址）</option>
+              <option value="mcp_events" ${isEvTpl ? "selected" : ""}>MCP Events 实时事件（客户端自动订阅 · 推荐）</option>
+              <option value="poll" ${!isEvTpl && activeTpl.transport === "poll" ? "selected" : ""}>定时检查</option>
+              <option value="wake_imessage">Mac 信息提醒（iMessage 唤醒）</option>
+              <option value="webhook" ${activeTpl.transport === "webhook" ? "selected" : ""}>自定义 Webhook 网址提醒</option>
               <option value="longpoll" ${activeTpl.transport === "longpoll" ? "selected" : ""}>实时保持在线</option>
             </select>
           </label>
           <label class="field">
-            <span>检查频率 / 兜底巡检 (分钟)</span>
+            <span>检查频率 / 兜底自检 (分钟)</span>
             <input type="number" name="poll_interval_min" min="1" max="1440" value="${Number(activeTpl.poll_interval_min || 5)}" />
           </label>
+        </div>
+        <div id="agent-mcp-events-fields" class="${isEvTpl ? "" : "hidden"}" style="margin-top:10px">
+          <div class="muted" style="font-size:12px">创建后把接入提示词发给支持 MCP Events 的客户端（如 ChatGPT Dot），即可自动订阅 <span class="mono">inbox.task_ready</span> 秒级接单，无需手动填回调网址或密钥；低频定时仅作事件保活与漏单兜底。</div>
         </div>
         <div id="agent-imessage-fields" class="hidden" style="margin-top:10px">
           <div style="display:grid;grid-template-columns:1fr 1fr;align-items:end;gap:10px">

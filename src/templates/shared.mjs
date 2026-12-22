@@ -351,7 +351,7 @@ export function buildAgentMcpPrompt({
           ? `- **常驻长轮询待命（推荐）**：请持续循环调用 \`a2a_poll_inbox({ "wait_sec": 25, "auto_claim": true })\` 驻留接单（空闲挂起不消耗 Token 且自动刷新在线心跳）；若当前客户端不支持常驻后台循环，**请改为配置每 ${pollMin} 分钟一次的定时巡检**调用 \`a2a_poll_inbox({ "auto_claim": true })\`（不要传 \`wait_sec\`，无待办仅回复 \`NO_TASKS\` 并**静默结束，不要报空**）。`
           : transport === "webhook"
             ? `- **Webhook 唤醒 + 兜底轮询**：收到外部通知后调用 \`a2a_claim_task\` 认领处理，同时请配置每 ${pollMin} 分钟一次的定时兜底巡检调用 \`a2a_poll_inbox({ "auto_claim": true })\`（不要传 \`wait_sec\`，无待办**静默结束，不要报空**）。`
-            : `- **必须建立定时轮询（核心步骤）**：请配置每 ${pollMin} 分钟一次的定时巡检，并将完整执行流程写入定时任务指令：① 调用 \`a2a_poll_inbox({ "auto_claim": true })\`（不要传 \`wait_sec\`，避免在定时会话里长时间挂起）检查待办并刷新在线心跳；② 无待办时仅回复 \`NO_TASKS\` 并**静默结束，不要报空**；③ 认领到任务后按第 3 节处理并调 \`a2a_submit_receipt\` 回执，若 \`pending_count > 1\` 继续循环处理直到清空（单次最多处理 5 条）。`,
+            : `- **实时事件优先 / 定时巡检兜底（核心步骤）**：若当前客户端支持 MCP Events，优先订阅 \`inbox.task_ready\` 事件实现秒级接单，并配 1 条每 60 分钟低频定时任务核查订阅存活并顺手兜底扫单；若不支持事件触发，则配置每 ${pollMin} 分钟一次的定时巡检：① 调用 \`a2a_poll_inbox({ "auto_claim": true })\`（不要传 \`wait_sec\`）检查待办；② 无待办时仅回复 \`NO_TASKS\` 并**静默结束，不要报空**；③ 仅返回非空 \`claimed_task\` 时按第 3 节处理并携带 \`claimed_task.claim_token\` 调 \`a2a_submit_receipt\` 回执，若 \`pending_inbox_count > 0\`（或 \`pending_count > 0\`）继续循环处理直到清空（单次最多处理 5 条）。`,
         "- **能力限制如实告知**：若当前客户端不支持定时器或后台持续循环，请在回复中明确告知机主。",
       ];
 
@@ -397,7 +397,7 @@ export function buildAgentMcpPrompt({
     ? section4
     : [
         "## 4. 接入完成回报",
-        "完成 `a2a_register` 签到并落实第 2 步轮询/待命方式后再回复机主，汇报：①签到结果、②实际采用的轮询机制与频率（如客户端不支持定时或后台循环请如实说明）。",
+        "完成 `a2a_register` 签到并落实第 2 步接单/待命方式后再回复机主，汇报：①签到结果、②实际采用的接单方式（如已订阅 `inbox.task_ready` 实时事件或定时轮询频率；若客户端均不支持请如实说明）。",
       ];
   const closingBlocks = sec4.length ? ["", ...sec4] : [];
 
