@@ -1,9 +1,16 @@
-// MCP JSON-RPC 2.0 协议分发（initialize / ping / tools/list / tools/call / resources/list / resources/read）。
+// MCP JSON-RPC 2.0 协议分发（initialize / ping / tools/* / resources/* / events/*）。
 
 import { actorCanAccessFile } from "../access.mjs";
 import { controlKeysIn, DAEMON_VERSION } from "../config.mjs";
 import { suggestAgentsForPlaybook } from "../playbooks.mjs";
 import { extractHubFileId } from "../../store/files.mjs";
+import {
+  actorCanSubscribeInboxEvent,
+  handleEventsList,
+  handleEventsSubscribe,
+  handleEventsUnsubscribe,
+  negotiateLegacyProtocolVersion,
+} from "./events.mjs";
 import { MCP_PROTOCOL_VERSION, assertMcpToolAccess, findMcpToolEntry, getMcpToolsForRole } from "./tools.mjs";
 import { executeMcpTool } from "./handlers.mjs";
 import { validateJsonSchema } from "./json-schema.mjs";
@@ -346,22 +353,22 @@ async function handleSingleRpc(msg, ctx) {
     if (clientLabel && typeof ctx.onClientInfo === "function") {
       ctx.onClientInfo(clientLabel);
     }
-    const clientProto = msg.params?.protocolVersion;
-    const protocolVersion = typeof clientProto === "string" && clientProto.trim()
-      ? clientProto.trim()
-      : MCP_PROTOCOL_VERSION;
+    const protocolVersion = negotiateLegacyProtocolVersion(msg.params?.protocolVersion);
     const identityHint = ctx.actorKind === "controller"
       ? `当前会话已通过 OAuth 授权绑定控制端「${ctx.agentId}」，调用工具无需传入 Token 或 URL。`
       : `当前会话已通过 OAuth 授权绑定 Agent「${ctx.agentId}」（角色: ${ctx.role}），调用工具无需传入 Token 或 URL。`;
+    const capabilities = {
+      tools: { listChanged: false },
+      resources: { subscribe: false, listChanged: false },
+      // 首版仅向拥有收件箱权限的独立/云端 Agent 宣告 events 能力，控制端暂不暴露空事件入口。
+      ...(actorCanSubscribeInboxEvent(ctx) ? { events: {} } : {}),
+    };
     return {
       jsonrpc: "2.0",
       id: msg.id ?? null,
       result: {
         protocolVersion,
-        capabilities: {
-          tools: { listChanged: false },
-          resources: { subscribe: false, listChanged: false },
-        },
+        capabilities,
         serverInfo: {
           name: "a2a-hub",
           version: DAEMON_VERSION,
@@ -398,6 +405,18 @@ async function handleSingleRpc(msg, ctx) {
 
   if (method === "resources/read") {
     return handleResourcesRead(msg, ctx);
+  }
+
+  if (method === "events/list") {
+    return handleEventsList(msg, ctx);
+  }
+
+  if (method === "events/subscribe") {
+    return await handleEventsSubscribe(msg, ctx);
+  }
+
+  if (method === "events/unsubscribe") {
+    return await handleEventsUnsubscribe(msg, ctx);
   }
 
   if (method === "tools/call") {

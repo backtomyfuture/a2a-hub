@@ -35,6 +35,7 @@ import { ScheduleService } from "./schedules.mjs";
 import { TaskService } from "./task-service.mjs";
 import { CapabilityTelemetry } from "./telemetry.mjs";
 import { WakeChannelScheduler } from "./wake-channels.mjs";
+import { McpEventService } from "./mcp-events.mjs";
 import { WebhookDispatcher } from "./webhooks.mjs";
 import { WorkflowService } from "./workflow-service.mjs";
 import { DeviceDaemon } from "../client/device-daemon.mjs";
@@ -577,6 +578,16 @@ export async function startHubRuntime({
     envResolver: resolveEnv,
     logger,
   });
+  const mcpEvents = new McpEventService({
+    store,
+    serverSecret,
+    hubUrlResolver: resolvePublicUrl,
+    envResolver: resolveEnv,
+    logger,
+  });
+  broker.registerReachabilityProvider((agent, _deviceMap, now) =>
+    mcpEvents.isAgentEventReachable(agent, now)
+  );
   taskService.setCoordinatorDeps({ fileStore, broker, wakeChannels, findingCoalesceMs });
   const approvalLinks = new ApprovalLinkService({
     store,
@@ -645,6 +656,7 @@ export async function startHubRuntime({
     broker.publish(event);
     webhooks.handleEvent(event);
     wakeChannels.handleEvent(event);
+    mcpEvents.handleEvent(event);
     notifier.handleEvent(event);
     feishuApproval.handleEvent(event);
   });
@@ -669,6 +681,11 @@ export async function startHubRuntime({
     taskService.coordinatorService.reconcilePendingFindings();
   } catch (err) {
     logger?.error?.(`[a2a-hub] pending_findings startup reconcile failed: ${err?.message || err}`);
+  }
+  try {
+    mcpEvents.reconcileOnStartup();
+  } catch (err) {
+    logger?.error?.(`[a2a-hub] mcp_events startup reconcile failed: ${err?.message || err}`);
   }
 
   const deviceId = sanitizeSlug(cfg.deviceId || os.hostname(), "hub-local");
@@ -708,6 +725,7 @@ export async function startHubRuntime({
     fileStore,
     webhooks,
     wakeChannels,
+    mcpEvents,
     notifier,
     schedules,
     healthMonitor,
@@ -721,6 +739,7 @@ export async function startHubRuntime({
     env: appEnv,
     processEnv: env,
     envResolver: resolveEnv,
+    logger,
   });
 
   await new Promise((resolve, reject) => {
@@ -798,6 +817,11 @@ export async function startHubRuntime({
       .catch((err) => {
         logger?.error?.(`[a2a-hub] wake channels tick failed: ${err?.message || err}`);
       });
+    try {
+      mcpEvents.tick();
+    } catch (err) {
+      logger?.error?.(`[a2a-hub] mcp events tick failed: ${err?.message || err}`);
+    }
   }, 60_000);
   if (typeof staleTimer.unref === "function") staleTimer.unref();
 
@@ -891,6 +915,7 @@ export async function startHubRuntime({
     clearInterval(presenceTimer);
     taskService.coordinatorService?.stop?.();
     wakeChannels.stop();
+    mcpEvents.stop();
     schedules.abortInFlightChecks();
     fileRetention.stop();
     await feishuApproval.stop();
@@ -927,6 +952,7 @@ export async function startHubRuntime({
     fileStore,
     webhooks,
     wakeChannels,
+    mcpEvents,
     notifier,
     schedules,
     healthMonitor,

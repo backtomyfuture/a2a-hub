@@ -87,7 +87,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto
 
 <rect class="plug-hi" x="738" y="162" width="194" height="74" rx="12"/>
 <text x="835" y="188" class="sn" style="font-size:13px" text-anchor="middle">Cloud / Standalone Agents</text>
-<text x="835" y="207" class="sd" text-anchor="middle">14 Presets (7 MCP + 7 HTTP)</text>
+<text x="835" y="207" class="sd" text-anchor="middle">15 Presets (8 MCP + 7 HTTP)</text>
 <text x="835" y="224" class="mono" text-anchor="middle">MCP OAuth 2.1 (19 Tools)</text>
 
 <!-- Node to Worker connectors -->
@@ -144,7 +144,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto
 <rect class="item" x="750" y="400" width="170" height="32" rx="7"/>
 <text x="835" y="420" class="sn" style="font-size:11px" text-anchor="middle">Grok · Quick · Doubao · Qwen</text>
 <rect class="tag" x="750" y="438" width="170" height="24" rx="6"/>
-<text x="835" y="454" class="tn" style="font-size:10.5px" text-anchor="middle">14 Presets (7 MCP + 7 HTTP)</text>
+<text x="835" y="454" class="tn" style="font-size:10.5px" text-anchor="middle">15 Presets (8 MCP + 7 HTTP)</text>
 
 <!-- 4. Bottom Context & 2x2 Skills Summary -->
 <rect class="item" x="108" y="510" width="268" height="96" rx="10"/>

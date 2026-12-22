@@ -87,7 +87,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto
 
 <rect class="plug-hi" x="738" y="162" width="194" height="74" rx="12"/>
 <text x="835" y="188" class="sn" text-anchor="middle">独立 / 云端 Agent</text>
-<text x="835" y="207" class="sd" text-anchor="middle">14 套单轨模板 (7 MCP + 7 HTTP)</text>
+<text x="835" y="207" class="sd" text-anchor="middle">15 套单轨模板 (8 MCP + 7 HTTP)</text>
 <text x="835" y="224" class="mono" text-anchor="middle">MCP OAuth 2.1 (19 工具)</text>
 
 <!-- Node 到 Worker 连线 -->
@@ -144,7 +144,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto
 <rect class="item" x="750" y="400" width="170" height="32" rx="7"/>
 <text x="835" y="420" class="sn" style="font-size:10px" text-anchor="middle">Grok · Amazon Quick · 豆包 · 千问</text>
 <rect class="tag" x="750" y="438" width="170" height="24" rx="6"/>
-<text x="835" y="454" class="tn" style="font-size:10.5px" text-anchor="middle">14 套单轨模板 (7 MCP + 7 HTTP)</text>
+<text x="835" y="454" class="tn" style="font-size:10.5px" text-anchor="middle">15 套单轨模板 (8 MCP + 7 HTTP)</text>
 
 <!-- 4. 底部 Context 与 2x2 Skill 总结 -->
 <rect class="item" x="108" y="510" width="268" height="96" rx="10"/>

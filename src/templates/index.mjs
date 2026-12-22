@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import * as amazonQuick from "./platforms/amazon-quick.mjs";
 import * as autoclaw from "./platforms/autoclaw.mjs";
+import * as chatgptDot from "./platforms/chatgpt-dot.mjs";
 import * as doubao from "./platforms/doubao.mjs";
 import * as gemini from "./platforms/gemini.mjs";
 import * as generic from "./platforms/generic.mjs";
@@ -37,6 +38,7 @@ const PLATFORM_MODULES = [
   grokBot,
   instinct,
   today,
+  chatgptDot,
   workbuddy,
   doubao,
   xiaodou,

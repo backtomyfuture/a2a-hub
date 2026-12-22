@@ -69,6 +69,7 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
   const isScript = isScriptAgent(agent);
   const commandError = String(agent.command_error || agent.metadata?.command_error || "").trim();
   const wakeDegraded = agent.wake_health?.status === "degraded";
+  const mcpEventsDegraded = agent.mcp_events_health?.status === "degraded";
   const statusText = !agent.enabled
     ? "已暂停"
     : commandError
@@ -130,6 +131,9 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
       : "",
     wakeDegraded
       ? `<span class="chip pill-warn" title="${escapeHtml(agent.wake_health?.last_error || "提醒通道异常")}">⚠ 提醒异常</span>`
+      : "",
+    mcpEventsDegraded
+      ? `<span class="chip pill-warn" title="${escapeHtml(agent.mcp_events_health?.last_error || "实时事件提醒异常，定时兜底仍可用")}">⚠ 实时提醒异常</span>`
       : "",
     queueDepth > 0
       ? `<span class="chip chip-queue" title="当前排队待认领任务数">队列 ${queueDepth}</span>`

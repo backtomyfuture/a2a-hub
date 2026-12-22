@@ -252,11 +252,12 @@ test("Web Console UI & Templates: 14 套单轨平台模板、增量合并与专�
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "grok-bot" && t.transport === "webhook" && t.connect_mode === "mcp"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "instinct" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 5 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "today" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 15 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
+  assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "chatgpt-dot" && t.role === "worker" && t.transport === "poll" && t.poll_interval_min === 10 && t.connect_mode === "mcp" && t.mcp_auth_style === "oauth"));
   assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === "generic-http" && t.role === "worker" && t.connect_mode === "http"));
-  for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"]) {
+  for (const id of ["generic", "muse", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today", "chatgpt-dot", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"]) {
     assert.ok(DEFAULT_AGENT_TEMPLATES.some((t) => t.id === id), `DEFAULT_AGENT_TEMPLATES 缺少 ${id}`);
   }
-  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 14, "应包含 14 套单轨模板");
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 15, "应包含 15 套单轨模板");
   for (const removedId of [
     "coze",
     "dify",

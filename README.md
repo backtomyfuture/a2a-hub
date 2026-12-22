@@ -12,7 +12,7 @@
   <a href="https://github.com/backtomyfuture/a2a-hub/releases"><img src="https://img.shields.io/github/v/release/backtomyfuture/a2a-hub?include_prereleases&sort=semver" alt="GitHub Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933.svg" alt="Node.js >= 24" />
-  <img src="https://img.shields.io/badge/Cloud%20Templates-14%20Presets-0ea5e9.svg" alt="14 Cloud Templates" />
+  <img src="https://img.shields.io/badge/Cloud%20Templates-15%20Presets-0ea5e9.svg" alt="15 Cloud Templates" />
 </p>
 
 <p>
@@ -125,7 +125,7 @@ Single SQLite WAL database (14 tables + FTS5), `BEGIN IMMEDIATE` state transitio
 ## Core Capabilities
 
 - **28+ Auto-Discovered Local CLIs**: Claude Code, Codex, Gemini, Cursor, OpenCode, Copilot, Amp, Droid, Grok, Qwen, Kimi, and more with a real concurrency pool (`maxConcurrent = 4` default) and per-`(context_id, worker_key)` `--resume` serialization. See [`docs/ecosystem.md`](docs/ecosystem.md).
-- **14 Cloud & Desktop Presets**: 7 pure-MCP presets and 7 HTTP/CLI presets with single-track onboarding prompts.
+- **15 Cloud & Desktop Presets**: 8 pure-MCP presets and 7 HTTP/CLI presets with single-track onboarding prompts.
 - **19 Native MCP Tools + Attachments**: Role-filtered Streamable HTTP MCP with OAuth 2.1 PKCE, strict `outputSchema` validation, multi-leader watermark isolation, and `hub://files/<id>` end-to-end file attachments. See [`docs/mcp.md`](docs/mcp.md).
 - **Zero-Token Scheduled Tasks**: Run recurring Hub-dispatched workflows or report external cron/bot runs (`ah schedule run` / `POST /api/v1/schedules/<id>/runs`) with failure/miss alerts.
 - **Strict Security Boundaries**: Command/data separation rejects `command`/`cwd`/`env` injection (`HTTP 400`); workspace sandboxing enforces `realpath` containment; `auth-required` tasks require verified owner approval before execution. See [`SECURITY.md`](SECURITY.md).
@@ -141,7 +141,7 @@ Single SQLite WAL database (14 tables + FTS5), `BEGIN IMMEDIATE` state transitio
 | [`docs/boundaries.md`](docs/boundaries.md) | Architectural boundaries, complexity rules, 6 admission questions & Phase 1 audits |
 | [`docs/mcp.md`](docs/mcp.md) | 19 MCP tools, OAuth 2.1 + PKCE boundaries, `hub://files/<id>` attachments |
 | [`docs/cli.md`](docs/cli.md) | Complete `ah` CLI quick reference, Tailscale/Cloudflare expose, 2×2 Skills |
-| [`docs/ecosystem.md`](docs/ecosystem.md) | All 28+ local CLIs and 14 cloud/desktop single-track presets |
+| [`docs/ecosystem.md`](docs/ecosystem.md) | All 28+ local CLIs and 15 cloud/desktop single-track presets |
 | [`docs/configuration.md`](docs/configuration.md) | `config.json`, `workers.json`, workspace roots, `app.env` notifiers |
 | [`docs/standard.md`](docs/standard.md) | Normative A2A 8-state machine, append-only message log, REST API |
 | [`SECURITY.md`](SECURITY.md) | Threat model, command/data separation, owner-only approval gating |

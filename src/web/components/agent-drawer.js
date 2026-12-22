@@ -135,6 +135,34 @@ function resolveDrawerModelInvalidMessage(agent, modelVal) {
   return "";
 }
 
+export function renderMcpEventsStatusCard(agent) {
+  if (!agent || agent.kind === "device-worker") return "";
+  const evh = agent.mcp_events_health;
+  if (!evh || !evh.status || evh.status === "none") return "";
+  const statusLabelMap = {
+    healthy: "实时提醒已连接（MCP Events）",
+    verified: "实时提醒已连接，等待首次接单验证",
+    awaiting_response: "已发出实时提醒，等待对方检查收件箱",
+    degraded: "实时提醒异常，定时检查仍可用",
+    paused: "节点已暂停，实时提醒已静音",
+    expired: "实时提醒已过期，请在客户端重新订阅",
+    revoked: "授权已撤销，实时提醒已停止",
+  };
+  const tone =
+    evh.status === "healthy" || evh.status === "verified" || evh.status === "awaiting_response"
+      ? "var(--ok, #16a34a)"
+      : evh.status === "degraded" || evh.status === "expired"
+        ? "var(--warn, #b26a00)"
+        : "var(--muted)";
+  const expText = evh.expires_at
+    ? ` · 有效期至 ${new Date(evh.expires_at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}`
+    : "";
+  return `<div class="card" data-mcp-events-status="${escapeHtml(evh.status)}" style="padding:10px 12px;background:var(--bg);font-size:12px">
+    <div style="font-weight:600;color:${tone}">${escapeHtml(statusLabelMap[evh.status] || "实时提醒状态")}${evh.active_count > 1 ? `（${Number(evh.active_count)} 条订阅）` : ""}</div>
+    ${evh.last_error ? `<div class="muted" style="margin-top:4px">${escapeHtml(evh.last_error)}</div>` : `<div class="muted" style="margin-top:4px">由客户端通过 MCP 协议自动维护，无需手动填写回调地址或密钥${escapeHtml(expText)}</div>`}
+  </div>`;
+}
+
 export function renderAgentDrawer(root, refreshFn) {
   const agent = store.selectedAgentId ? getAgentById(store.selectedAgentId) : null;
   if (!agent) {
@@ -347,6 +375,8 @@ export function renderAgentDrawer(root, refreshFn) {
                   </div>
                 </div>`
           }
+
+          ${renderMcpEventsStatusCard(agent)}
 
           <details class="adv-details" ${!isDeviceWorker && (agent.metadata?.wake?.enabled || agent.wake_health?.status === "degraded") ? "open" : ""}>
             <summary>${!isDeviceWorker ? "新任务提醒与高级连接设置" : "高级连接与运行设置"}</summary>

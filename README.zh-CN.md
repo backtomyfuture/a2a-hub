@@ -12,7 +12,7 @@
   <a href="https://github.com/backtomyfuture/a2a-hub/releases"><img src="https://img.shields.io/github/v/release/backtomyfuture/a2a-hub?include_prereleases&sort=semver" alt="GitHub Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933.svg" alt="Node.js >= 24" />
-  <img src="https://img.shields.io/badge/Cloud%20Templates-14%20Presets-0ea5e9.svg" alt="14 Cloud Templates" />
+  <img src="https://img.shields.io/badge/Cloud%20Templates-15%20Presets-0ea5e9.svg" alt="15 Cloud Templates" />
 </p>
 
 <p>
@@ -125,7 +125,7 @@ claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
 ## 核心能力
 
 - **28+ 本机 CLI 自动发现**：覆盖 Claude Code、Codex、Gemini、Cursor、OpenCode、Copilot、Amp、Droid、Grok、Qwen、Kimi 等，默认 `maxConcurrent = 4` 真并发池 + 同 `(context_id, worker_key)` 串行 `--resume` 续接。详见 [`docs/ecosystem.md`](docs/ecosystem.md)。
-- **14 套云端与桌面端单轨预设**：7 套纯 MCP 预设 + 7 套 HTTP/CLI 预设，创建即直出唯一接法与激活提示词。
+- **15 套云端与桌面端单轨预设**：8 套纯 MCP 预设 + 7 套 HTTP/CLI 预设，创建即直出唯一接法与激活提示词。
 - **19 个原生 MCP 工具 + 附件全链路**：Streamable HTTP + OAuth 2.1 PKCE、角色分级过滤、`outputSchema` 出门校验、多 Leader 水位隔离与 `hub://files/<id>` 附件中转。详见 [`docs/mcp.md`](docs/mcp.md)。
 - **零 Token 定时任务**：支持中台定时派发多步协作流，以及外部脚本/Bot 打卡上报（`ah schedule run` / `POST /api/v1/schedules/<id>/runs`），仅失败或漏报时告警。
 - **严格安全边界**：指令与数据彻底分离（请求夹带 `command`/`cwd`/`env` 直接返回 `HTTP 400`）；工作区白名单 `realpath` 防逃逸；高危 `auth-required` 仅机主本人可放行。详见 [`SECURITY.md`](SECURITY.md)。
@@ -141,7 +141,7 @@ claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
 | [`docs/boundaries.md`](docs/boundaries.md) | 架构边界与演进宪章、四类复杂度、准入六问与 Phase 1 实证结论 |
 | [`docs/mcp.md`](docs/mcp.md) | 19 个 MCP 工具速查、OAuth 2.1 边界与 `hub://files/<id>` 附件规范 |
 | [`docs/cli.md`](docs/cli.md) | 完整 `ah` CLI 命令速查、公网暴露与 2×2 内置 Skill 矩阵 |
-| [`docs/ecosystem.md`](docs/ecosystem.md) | 28+ 本机 CLI 与 14 套云端 / 桌面单轨模板完整清单 |
+| [`docs/ecosystem.md`](docs/ecosystem.md) | 28+ 本机 CLI 与 15 套云端 / 桌面单轨模板完整清单 |
 | [`docs/configuration.md`](docs/configuration.md) | `config.json`、`workers.json`、工作区目录与 `app.env` 通知配置 |
 | [`docs/standard.md`](docs/standard.md) | 权威规范：A2A 八态机、只追加消息日志与 REST API 总览 |
 | [`SECURITY.md`](SECURITY.md) | 信任模型、指令数据分离与机主审批放行边界 |
