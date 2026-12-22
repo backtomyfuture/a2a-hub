@@ -164,7 +164,8 @@ export function findTemplate(configDir, platformId) {
   );
 }
 
-export function buildAgentMcpPrompt({ agent, template }) {
+export function buildAgentMcpPrompt({ hubUrl = "", agent, template }) {
+  const baseUrl = hubUrl ? String(hubUrl).replace(/\/+$/, "") : "";
   const tpl = template || findTemplate("", agent?.platform);
   if (String(tpl?.prompt || "").trim()) {
     const pollMin = Number(agent?.poll_interval_min || tpl?.poll_interval_min || 5) || 5;
@@ -179,16 +180,17 @@ export function buildAgentMcpPrompt({ agent, template }) {
   const platformId = tpl?.id || agent?.platform || "generic";
   const customMcpBuilder = PLATFORM_MCP_BUILDERS.get(platformId);
   if (customMcpBuilder) {
-    const customOut = customMcpBuilder({ agent, template: tpl });
+    const customOut = customMcpBuilder({ hubUrl: baseUrl, agent, template: tpl });
     if (customOut) return customOut;
   }
-  return buildMcpPromptBase({ agent, template: tpl, defaultTemplate: DEFAULT_AGENT_TEMPLATES[0] });
+  return buildMcpPromptBase({ hubUrl: baseUrl, agent, template: tpl, defaultTemplate: DEFAULT_AGENT_TEMPLATES[0] });
 }
 
 export function buildAgentMcpOnboarding({ hubUrl, agent, token, template }) {
+  const baseUrl = String(hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
   const tpl = template || findTemplate("", agent.platform);
-  const mcpPrompt = buildAgentMcpPrompt({ agent, template: tpl });
-  return buildMcpOnboardingBase({ hubUrl, agent, token, template: tpl, mcpPrompt });
+  const mcpPrompt = buildAgentMcpPrompt({ hubUrl: baseUrl, agent, template: tpl });
+  return buildMcpOnboardingBase({ hubUrl: baseUrl, agent, token, template: tpl, mcpPrompt });
 }
 
 export function buildAgentOnboardingPrompt({ hubUrl, agent, token, template, mode = "" }) {
@@ -210,7 +212,7 @@ export function buildAgentOnboardingPrompt({ hubUrl, agent, token, template, mod
   }
 
   if (effectiveMode === "mcp") {
-    return buildAgentMcpPrompt({ agent, template: tpl });
+    return buildAgentMcpPrompt({ hubUrl: baseUrl, agent, template: tpl });
   }
 
   const transport = agent.transport || tpl.transport || "poll";

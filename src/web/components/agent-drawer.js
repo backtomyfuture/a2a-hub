@@ -499,7 +499,7 @@ export function renderAgentDrawer(root, refreshFn) {
                           mcpEventsCardHtml ||
                           `<div class="card" data-mcp-events-status="pending" style="padding:10px 12px;background:var(--bg);font-size:12px">
                             <div style="font-weight:600;color:var(--muted)">等待客户端自动订阅（MCP Events）</div>
-                            <div class="muted" style="margin-top:4px">把下方接入说明发给支持 MCP Events 的客户端（如 ChatGPT Dot），自动订阅 <span class="mono">inbox.task_ready</span> 后即秒级唤醒，无需手动填写回调地址或密钥。</div>
+                            <div class="muted" style="margin-top:4px">把下方接入说明发给支持 MCP Events 的客户端（如 ChatGPT Dot），自动订阅 <span class="mono">inbox.task_ready</span> 后即实时唤醒，无需手动填写回调地址或密钥。</div>
                           </div>`
                         }
                       </div>`

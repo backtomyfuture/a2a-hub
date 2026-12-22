@@ -21,6 +21,7 @@ export function renderAgentOnboardingSection({
   token = "",
   mcpOnboarding = null,
   connectMode = "",
+  platform = "",
   role = "worker",
   showTokenBanner = false,
   compact = false,
@@ -29,6 +30,10 @@ export function renderAgentOnboardingSection({
   const activePrompt = isMcp ? (mcpOnboarding.mcp_prompt || promptText) : promptText;
   const cleanMcpUrl = isMcp ? String(mcpOnboarding?.mcp_url || "").trim() : "";
   const isLeader = role === "leader";
+  const isDot = String(platform || "").trim().toLowerCase() === "chatgpt-dot";
+  const mcpTip = isDot
+    ? "首次接入请按需授权中台工具。已接入的 ChatGPT Dot 可重新复制本提示词发给它，原位更新现有规则而无需重复创建。"
+    : "首次接入请按需授权中台工具。";
 
   const leaderWarningHtml = isLeader
     ? `<div class="adv-callout" data-claude-mcp-warning>
@@ -54,6 +59,11 @@ export function renderAgentOnboardingSection({
     <div class="field">
       <span>${isMcp ? "步骤 2：把下面激活提示词发给助手：" : "把下面整段提示词发给目标助手即可完成接入："}</span>
       <div class="code-box" data-onboarding-prompt-box>${escapeHtml(activePrompt)}</div>
+      ${
+        isMcp
+          ? `<div class="muted" style="font-size:12px">${mcpTip}</div>`
+          : ""
+      }
     </div>
   `;
 }
