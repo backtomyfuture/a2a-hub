@@ -3180,6 +3180,7 @@ export class HubStore {
       this._dirtyOAuthGrants.delete(existing.id);
       this._seenGrantCache.delete(existing.id);
       this._invalidateAuthCache();
+      this.emitChange({ type: "oauth.grant_revoked", grantId: existing.id, actorId: existing.actor_id });
       return this.getOAuthGrant(existing.id);
     });
   }
@@ -3201,6 +3202,7 @@ export class HubStore {
     `).run(ts, ts, String(actorId));
     if (Number(res.changes || 0) > 0) {
       this._invalidateAuthCache();
+      this.emitChange({ type: "oauth.actor_grants_revoked", actorId: String(actorId) });
     }
     return Number(res.changes || 0);
   }

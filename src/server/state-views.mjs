@@ -62,7 +62,7 @@ function buildScriptMetaFields(a) {
 
 export function enrichStateSnapshot(deps, now = Date.now()) {
   const {
-    store, broker, wakeChannels = null, configDir, hubDeviceId, taskService, schedules,
+    store, broker, wakeChannels = null, mcpEvents = null, configDir, hubDeviceId, taskService, schedules,
     getHubUrl, getOwnerToken, notifier, telemetry = null,
   } = deps;
   const telEngine = telemetry || store?._telemetry || null;
@@ -200,6 +200,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       online: broker.isAgentOnline(a, devMap, now),
       reachable: typeof broker.isAgentReachable === "function" ? broker.isAgentReachable(a, devMap, now, wakeChannels) : broker.isAgentOnline(a, devMap, now),
       ...(wakeChannels && typeof wakeChannels.getAgentWakeHealth === "function" ? { wake_health: wakeChannels.getAgentWakeHealth(a, now) } : {}),
+      ...(mcpEvents && typeof mcpEvents.getAgentEventsHealth === "function" ? { mcp_events_health: mcpEvents.getAgentEventsHealth(a, now) } : {}),
       connected: a.kind === "device-worker" && a.device_id ? broker.isDeviceConnected(a.device_id) : broker.isAgentConnected(a.id),
     };
   });
@@ -564,7 +565,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
 }
 
 export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
-  const { store, broker, wakeChannels = null, hubDeviceId, telemetry = null } = deps;
+  const { store, broker, wakeChannels = null, mcpEvents = null, hubDeviceId, telemetry = null } = deps;
   const telEngine = telemetry || store?._telemetry || null;
   const opts = typeof optsOrNow === "object" && optsOrNow !== null ? optsOrNow : { now: optsOrNow };
   const now = Number(opts.now || Date.now());
@@ -586,6 +587,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
     const online = broker.isAgentOnline(a, devMap, now);
     const reachable = typeof broker.isAgentReachable === "function" ? broker.isAgentReachable(a, devMap, now, wakeChannels) : online;
     const wakeHealth = wakeChannels && typeof wakeChannels.getAgentWakeHealth === "function" ? wakeChannels.getAgentWakeHealth(a, now) : null;
+    const mcpEventsHealth = mcpEvents && typeof mcpEvents.getAgentEventsHealth === "function" ? mcpEvents.getAgentEventsHealth(a, now) : null;
     const rawCommandError = String(a.metadata?.command_error || "").trim().slice(0, 240);
     const publicCommandError = rawCommandError ? "本地启动命令配置异常，请机主在所属电脑运行 ah doctor 检查修复" : "";
     const queue_depth = Number(queueMap.get(a.id) || 0);
@@ -712,6 +714,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
         online,
         reachable,
         ...(wakeHealth ? { wake_health: wakeHealth } : {}),
+        ...(mcpEventsHealth ? { mcp_events_health: mcpEventsHealth } : {}),
         readonly_fields: readonlyFieldsFor(a, hubDeviceId),
         ...(rawCommandError ? { command_error: rawCommandError } : {}),
         queue_depth,

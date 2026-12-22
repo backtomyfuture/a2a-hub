@@ -998,8 +998,8 @@ test("KIMI-WEB-2 跨设备安全降级与畸形计数/时间/HTML 渲染边界",
   assert.deepEqual(problems, []);
 });
 
-test("KIMI-TEMPLATE-1 14 模板双角色字段/端点、MCP 字节预算、零依赖与 Schema/表零扩张", () => {
-  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 14);
+test("KIMI-TEMPLATE-1 15 模板双角色字段/端点、MCP 字节预算、零依赖与 Schema/表零扩张", () => {
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 15);
   const reportTool = MCP_TOOL_REGISTRY.find((entry) => entry.tool.name === "a2a_report")?.tool;
   const replyTool = MCP_TOOL_REGISTRY.find((entry) => entry.tool.name === "a2a_reply_task")?.tool;
   assert.ok(reportTool.inputSchema.properties.claim_token);

@@ -58,6 +58,7 @@ const CLOUD_BRANDS = {
   todayai: "todayai",
   "today-ai": "todayai",
   instinct: "instinct",
+  "chatgpt-dot": "codex",
   cue: "cue",
 };
 

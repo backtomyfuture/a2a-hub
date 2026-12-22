@@ -548,8 +548,8 @@ test("M3 Web Console renderTaskT3Pulse: 5 种状态、安全协议校验、跨�
   assert.ok(container.innerHTML.includes("测试渲染接入"));
 });
 
-test("M3 Cloud Templates: 全部 14 套模板含两档汇报指引与防滥报判据，且严守全部既有契约", () => {
-  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 14);
+test("M3 Cloud Templates: 全部 15 套模板含两档汇报指引与防滥报判据，且严守全部既有契约", () => {
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 15);
 
   for (const tpl of DEFAULT_AGENT_TEMPLATES) {
     const mode = resolveTemplateConnectMode(tpl);

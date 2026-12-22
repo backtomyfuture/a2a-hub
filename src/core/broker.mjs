@@ -55,6 +55,8 @@ const DEVICE_SUPPRESS_EVENT_TYPES = new Set([
   "device.settings_applied",
   "device.doctor_reported",
   "agent.deleted",
+  "oauth.grant_revoked",
+  "oauth.actor_grants_revoked",
 ]);
 
 function isDeviceWakeEvent(event) {
@@ -184,6 +186,16 @@ export class LongPollBroker {
     this._deviceSettingsResults = new Map();
     // deviceId -> 经白名单清洗的设备内存能力快照（零新表；Hub 重启后为空，由 poll 触发 sync_requested 补同步）
     this._deviceCapabilities = new Map();
+    // 额外的只读可达性判定器（如 MCP Events 实时订阅健康），避免各调用方重复透传模块实例
+    this._reachabilityProviders = new Set();
+  }
+
+  registerReachabilityProvider(fn) {
+    if (typeof fn !== "function") return () => {};
+    this._reachabilityProviders.add(fn);
+    return () => {
+      this._reachabilityProviders.delete(fn);
+    };
   }
 
   currentSeq() {
@@ -242,13 +254,18 @@ export class LongPollBroker {
     return now - Number(agent.last_seen_at) <= windowMs;
   }
 
-  // I6：可达性（reachable）与在线（online）解耦；即使超过轮询窗口，只要已配置且健康的门铃通道即视为可派单可达。
+  // I6：可达性（reachable）与在线（online）解耦；即使超过轮询窗口，只要已配置且健康的门铃或实时事件订阅即视为可派单可达。
   isAgentReachable(agent, deviceMap = new Map(), now = Date.now(), wakeChannels = null) {
     if (!agent || !agent.enabled) return false;
     if (String(agent.metadata?.command_error || "").trim()) return false;
     if (this.isAgentOnline(agent, deviceMap, now)) return true;
     if (wakeChannels && typeof wakeChannels.isAgentWakeReachable === "function") {
-      return Boolean(wakeChannels.isAgentWakeReachable(agent, deviceMap, now));
+      if (wakeChannels.isAgentWakeReachable(agent, deviceMap, now)) return true;
+    }
+    for (const provider of this._reachabilityProviders) {
+      try {
+        if (provider(agent, deviceMap, now)) return true;
+      } catch {}
     }
     return false;
   }

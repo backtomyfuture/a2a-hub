@@ -29,7 +29,7 @@ claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
   - `DELETE /api/v1/mcp` terminates the active controller session.
 - **Revocation**: Revoke any OAuth grant immediately in the Web Console under **Settings → MCP Access (已授权的客户端)** or inside an agent's detail drawer.
 
-> All 7 pure-MCP presets (Generic MCP, AutoClaw, Gemini Desktop, Amazon Quick, Grok Bot, Instinct, and Today AI) use this single-track MCP onboarding flow.
+> All 8 pure-MCP presets (Generic MCP, ChatGPT Dots, AutoClaw, Gemini Desktop, Amazon Quick, Grok Bot, Instinct, and Today AI) use this single-track MCP onboarding flow.
 
 ---
 

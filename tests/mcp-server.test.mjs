@@ -549,9 +549,9 @@ test("MCP Server (Streamable HTTP & OAuth 2.1 Identity Binding): 按 OAuth 角�
   }
 });
 
-test("Templates Single-Track Connect: 7 套纯 MCP 模板 + 7 套 HTTP/CLI 模板单轨契约与平台专属 MCP 提示词", () => {
-  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 14);
-  for (const mcpId of ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today"]) {
+test("Templates Single-Track Connect: 8 套纯 MCP 模板 + 7 套 HTTP/CLI 模板单轨契约与平台专属 MCP 提示词", () => {
+  assert.equal(DEFAULT_AGENT_TEMPLATES.length, 15);
+  for (const mcpId of ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today", "chatgpt-dot"]) {
     const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === mcpId);
     assert.ok(tpl, `模板应包含 ${mcpId}`);
     assert.equal(tpl.connect_mode, "mcp", `${mcpId} 应声明 connect_mode=mcp`);

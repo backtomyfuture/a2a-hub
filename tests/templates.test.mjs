@@ -12,14 +12,14 @@ import {
   resolveTemplateConnectMode,
 } from "../src/templates/index.mjs";
 
-const MCP_TEMPLATE_IDS = ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today"];
+const MCP_TEMPLATE_IDS = ["generic", "autoclaw", "gemini", "amazon-quick", "grok-bot", "instinct", "today", "chatgpt-dot"];
 const HTTP_TEMPLATE_IDS = ["muse", "workbuddy", "doubao", "xiaodou", "lingguang", "qwen", "generic-http"];
 
-test("Template Library: 14 套单轨模板契约、7 套纯 MCP 与 7 套 HTTP/CLI 各自唯一路径", () => {
+test("Template Library: 15 套单轨模板契约、8 套纯 MCP 与 7 套 HTTP/CLI 各自唯一路径", () => {
   const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-tpl-clean-"));
   try {
     const loaded = loadAgentTemplates(emptyDir);
-    assert.equal(loaded.length, 14);
+    assert.equal(loaded.length, 15);
     assert.equal(loaded.length, DEFAULT_AGENT_TEMPLATES.length);
     assert.equal(loaded[0].id, "generic");
     assert.equal(loaded[loaded.length - 1].id, "generic-http");
@@ -32,7 +32,7 @@ test("Template Library: 14 套单轨模板契约、7 套纯 MCP 与 7 套 HTTP/C
     assert.deepEqual(
       loaded.filter((t) => t.connect_mode === "mcp").map((t) => t.id),
       MCP_TEMPLATE_IDS,
-      "7 套纯 MCP 模板应准确声明 connect_mode=mcp"
+      "8 套纯 MCP 模板应准确声明 connect_mode=mcp"
     );
     assert.deepEqual(
       loaded.filter((t) => t.connect_mode === "http").map((t) => t.id),

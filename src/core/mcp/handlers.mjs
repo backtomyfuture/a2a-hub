@@ -1275,6 +1275,8 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     ctx.wakeChannels?.onAgentSeen?.(targetId);
     let checked = taskService.checkAgentInbox(targetId);
     if (!checked) throw makeToolError(`Agent (${targetId}) 不存在`, "not_found", 404);
+    const callerGrantId = ctx.rawActor?.oauthGrantId || "";
+    ctx.mcpEvents?.onAgentInboxConsumed?.(targetId, { grantId: callerGrantId });
 
     const maxWait = Number(ctx.maxWaitSec) > 0 ? Number(ctx.maxWaitSec) : MAX_MCP_WAIT_SEC;
     const waitSec = clampWaitSec(args.wait_sec, maxWait);
@@ -1295,6 +1297,9 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
           store.touchAgentSeen(targetId);
           ctx.wakeChannels?.onAgentSeen?.(targetId);
           checked = taskService.checkAgentInbox(targetId);
+          if (checked) {
+            ctx.mcpEvents?.onAgentInboxConsumed?.(targetId, { grantId: callerGrantId });
+          }
         },
       });
     }
@@ -1304,6 +1309,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         const claimed = taskService.claimTaskById(checked.tasks[0].id, {
           claimant: targetId,
           allowedAgentIds: [targetId],
+          grantId: callerGrantId,
         });
         const refreshed = taskService.checkAgentInbox(targetId);
         checked = {
@@ -1326,6 +1332,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
   if (toolName === "a2a_claim_task") {
     const taskId = String(args.task_id || "").trim();
     const targetId = ctx.agentId;
+    const callerGrantId = ctx.rawActor?.oauthGrantId || "";
     if (targetId) {
       store.touchAgentSeen(targetId);
       ctx.wakeChannels?.onAgentSeen?.(targetId);
@@ -1341,7 +1348,11 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         claimant: targetId,
         allowedAgentIds: [targetId],
         leaseSec: args.lease_sec,
+        grantId: callerGrantId,
       });
+      if (targetId) {
+        ctx.mcpEvents?.onAgentInboxConsumed?.(targetId, { grantId: callerGrantId });
+      }
       return { ok: true, task };
     }
 
@@ -1349,7 +1360,11 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       agentIds: [targetId],
       claimant: targetId,
       leaseSec: args.lease_sec,
+      grantId: callerGrantId,
     });
+    if (targetId && task) {
+      ctx.mcpEvents?.onAgentInboxConsumed?.(targetId, { grantId: callerGrantId });
+    }
     return { ok: true, task };
   }
 

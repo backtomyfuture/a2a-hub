@@ -928,7 +928,7 @@ export class TaskService {
 
   // 服务层契约：TaskService 属于无鉴权领域状态机，agentIds 与 claimant 必须由上层 HTTP / MCP 网关
   // 从已验签令牌派生后注入，严禁将客户端自报的 agent_ids 或 claimant 未经收窄直接透传至此。
-  claimNext({ agentIds, claimant, leaseSec } = {}) {
+  claimNext({ agentIds, claimant, leaseSec, grantId = "" } = {}) {
     const ids = [...new Set((Array.isArray(agentIds) ? agentIds : [agentIds]).map((x) => String(x || "").trim()).filter(Boolean))];
     if (!ids.length) return null;
 
@@ -965,13 +965,13 @@ export class TaskService {
     return this.store.transaction(() => {
       const candidate = this._stmt(selectSql).get(...ids);
       if (!candidate) return null;
-      return this._claimRow(candidate, { claimant: claimant || candidate.to_agent_id, leaseSec });
+      return this._claimRow(candidate, { claimant: claimant || candidate.to_agent_id, leaseSec, grantId });
     });
   }
 
   // 服务层契约：TaskService 属于无鉴权领域状态机，allowedAgentIds 与 claimant 必须由上层 HTTP / MCP 网关
   // 从已验签令牌派生后注入，严禁将客户端自报字段直接透传至服务层跳过归属校验。
-  claimTaskById(taskId, { claimant, allowedAgentIds = null, leaseSec } = {}) {
+  claimTaskById(taskId, { claimant, allowedAgentIds = null, leaseSec, grantId = "" } = {}) {
     return this.store.transaction(() => {
       const row = this._stmt("SELECT * FROM tasks WHERE id = ?").get(String(taskId));
       if (!row) throw makeHttpError("任务不存在", 404, "task_not_found");
@@ -988,11 +988,11 @@ export class TaskService {
       if (row.state !== "submitted") {
         throw makeHttpError(`任务当前状态为 ${row.state}，不可认领`, 409, "invalid_state");
       }
-      return this._claimRow(row, { claimant: claimant || row.to_agent_id, leaseSec });
+      return this._claimRow(row, { claimant: claimant || row.to_agent_id, leaseSec, grantId });
     });
   }
 
-  _claimRow(row, { claimant, leaseSec }) {
+  _claimRow(row, { claimant, leaseSec, grantId = "" }) {
     const now = Date.now();
     const safeLease = this._resolveLeaseSec(leaseSec, row.timeout_sec);
     const leaseUntil = now + safeLease * 1000;
@@ -1048,6 +1048,7 @@ export class TaskService {
       deviceId: ag?.device_id ?? null,
       state: "working",
       title: row.title,
+      ...(grantId ? { grantId: String(grantId) } : {}),
     });
 
     return { ...this.getTaskDetail(row.id, { includeContextHistory: true, compactForClaim: true }), claim_token: claimToken };

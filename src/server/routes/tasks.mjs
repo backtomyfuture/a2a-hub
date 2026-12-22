@@ -35,10 +35,10 @@ function resolveClaimTargetIds(actor, store, body = {}, { forQueue = false } = {
     : null;
 }
 
-function sendClaimResponse(res, taskService, { taskId = null, claimant, agentIds, leaseSec } = {}) {
+function sendClaimResponse(res, taskService, { taskId = null, claimant, agentIds, leaseSec, grantId = "" } = {}) {
   const task = taskId
-    ? taskService.claimTaskById(taskId, { claimant, allowedAgentIds: agentIds, leaseSec })
-    : taskService.claimNext({ agentIds: agentIds || [], claimant, leaseSec });
+    ? taskService.claimTaskById(taskId, { claimant, allowedAgentIds: agentIds, leaseSec, grantId })
+    : taskService.claimNext({ agentIds: agentIds || [], claimant, leaseSec, grantId });
   return sendJson(res, 200, { ok: true, task });
 }
 
@@ -200,6 +200,7 @@ export async function handleTaskRoutes(ctx) {
       claimant: actor.kind === "device" ? "" : actor.id,
       agentIds: resolveClaimTargetIds(actor, store, body, { forQueue: true }),
       leaseSec: body.lease_sec,
+      grantId: actor.oauthGrantId || "",
     });
   }
 
@@ -370,6 +371,7 @@ export async function handleTaskRoutes(ctx) {
           claimant: actorId,
           agentIds: resolveClaimTargetIds(actor, store, body, { forQueue: false }),
           leaseSec: body.lease_sec,
+          grantId: actor.oauthGrantId || "",
         });
       }
       if (action === "heartbeat") {

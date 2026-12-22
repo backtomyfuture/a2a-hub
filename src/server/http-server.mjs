@@ -10,6 +10,11 @@ import {
   MCP_PROTOCOL_VERSION,
   handleMcpRpcMessage,
 } from "../core/mcp-server.mjs";
+import {
+  buildMcpProbeEntry,
+  emitMcpProbeLog,
+  isMcpEventsProbeEnabled,
+} from "../core/mcp/events.mjs";
 import { MAX_MCP_SSE_WAIT_SEC } from "../core/mcp/tools.mjs";
 import {
   ControllerPresence,
@@ -106,6 +111,7 @@ export function startHubHttpServer({
   fileStore,
   webhooks,
   wakeChannels = null,
+  mcpEvents = null,
   notifier,
   schedules,
   approvalLinks = null,
@@ -121,6 +127,7 @@ export function startHubHttpServer({
   processEnv = process.env,
   envResolver = null,
   localNodeOpts = null,
+  logger = console,
 } = {}) {
   const getOwnerToken = () => (typeof ownerToken === "function" ? ownerToken() : String(ownerToken || ""));
   const presence = controllerPresence || new ControllerPresence();
@@ -143,12 +150,26 @@ export function startHubHttpServer({
     if (typeof hubUrlResolver === "function") return String(hubUrlResolver() || "");
     return `http://127.0.0.1:${getListeningPort()}`;
   };
+  const maybeLogMcpProbe = ({ req, rpcPayload = null, rpcRes = null, httpStatus = 200, startedAt = 0, mcpCtx = null }) => {
+    const activeEnv = typeof envResolver === "function" ? (envResolver() || env || processEnv) : (env || processEnv);
+    if (!isMcpEventsProbeEnabled(activeEnv)) return;
+    const entry = buildMcpProbeEntry({
+      req,
+      rpcPayload,
+      rpcRes,
+      httpStatus,
+      durationMs: startedAt > 0 ? Date.now() - startedAt : 0,
+      mcpCtx,
+    });
+    emitMcpProbeLog(entry, logger);
+  };
 
 
   const viewDeps = {
     store,
     broker,
     wakeChannels,
+    mcpEvents,
     configDir,
     hubDeviceId,
     taskService,
@@ -211,7 +232,7 @@ export function startHubHttpServer({
         res.writeHead(204, {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, Mcp-Protocol-Version, X-A2A-Node, X-A2A-Mcp-Transport, X-A2A-Mcp-Session",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name, X-A2A-Node, X-A2A-Mcp-Transport, X-A2A-Mcp-Session",
           "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
           "Access-Control-Max-Age": "600",
           "Cache-Control": "no-store",
@@ -291,12 +312,14 @@ export function startHubHttpServer({
       };
 
       if (method === "GET") {
+        const startedAt = Date.now();
         const accept = String(req.headers.accept || "").toLowerCase();
         // 无状态网关不提供下行 SSE。仅当 Accept 只要 text/event-stream、不含
         // application/json 时返回 405，避免纯 SSE 客户端重连。
         // Accept 含 application/json（含 `application/json, text/event-stream`）、
         // 纯 application/json 或空 Accept 时返回协议探测 JSON。
         if (accept.includes("text/event-stream") && !accept.includes("application/json")) {
+          maybeLogMcpProbe({ req, httpStatus: 405, startedAt, mcpCtx });
           res.writeHead(405, {
             Allow: "POST, DELETE",
             "Cache-Control": "no-store",
@@ -305,6 +328,7 @@ export function startHubHttpServer({
           return;
         }
         touchControllerPresence();
+        maybeLogMcpProbe({ req, httpStatus: 200, startedAt, mcpCtx });
         return sendJson(res, 200, {
           ok: true,
           protocol: "mcp",
@@ -319,6 +343,7 @@ export function startHubHttpServer({
       }
 
       if (method === "DELETE") {
+        const startedAt = Date.now();
         if (mcpCtx.actorKind === "controller") {
           presence.end({
             controllerId: mcpCtx.agentId,
@@ -326,6 +351,7 @@ export function startHubHttpServer({
             transport: readMcpTransportHint(req),
           });
         }
+        maybeLogMcpProbe({ req, httpStatus: 200, startedAt, mcpCtx });
         return sendJson(res, 200, { ok: true });
       }
 
@@ -339,17 +365,20 @@ export function startHubHttpServer({
       }
 
       if (method === "POST") {
+        const startedAt = Date.now();
         const buf = await readRawBody(req, MAX_JSON_BODY_BYTES);
         const raw = buf.toString("utf8").trim();
         let rpcPayload;
         try {
           rpcPayload = raw ? JSON.parse(raw) : null;
         } catch {
-          return sendJson(res, 200, {
+          const parseErrRes = {
             jsonrpc: "2.0",
             id: null,
             error: { code: -32700, message: "Parse error" },
-          });
+          };
+          maybeLogMcpProbe({ req, rpcRes: parseErrRes, httpStatus: 200, startedAt, mcpCtx });
+          return sendJson(res, 200, parseErrRes);
         }
         const acceptHeader = String(req.headers.accept || "").toLowerCase();
         const isSingleToolsCall =
@@ -434,11 +463,13 @@ export function startHubHttpServer({
               workflowService,
               broker,
               wakeChannels,
+              mcpEvents,
               fileStore,
               schedules,
               notifier,
               configDir,
               processEnv,
+              logger,
               hubUrlResolver: getHubUrl,
               formatAgentsPublicList,
               maxWaitSec: MAX_MCP_SSE_WAIT_SEC,
@@ -451,6 +482,7 @@ export function startHubHttpServer({
             if (!isJsonRpcProtocolError(rpcRes)) {
               touchControllerPresence(clientLabel);
             }
+            maybeLogMcpProbe({ req, rpcPayload, rpcRes, httpStatus: 200, startedAt, mcpCtx });
             if (!ac.signal.aborted && !res.destroyed && !res.writableEnded) {
               if (rpcRes !== null) writeSseFrame(rpcRes);
               res.end();
@@ -485,11 +517,13 @@ export function startHubHttpServer({
             workflowService,
             broker,
             wakeChannels,
+            mcpEvents,
             fileStore,
             schedules,
             notifier,
             configDir,
             processEnv,
+            logger,
             hubUrlResolver: getHubUrl,
             formatAgentsPublicList,
             onClientInfo: (label) => {
@@ -506,10 +540,12 @@ export function startHubHttpServer({
         }
         if (ac.signal.aborted || res.destroyed || res.writableEnded) return;
         if (rpcRes === null) {
+          maybeLogMcpProbe({ req, rpcPayload, rpcRes: null, httpStatus: 202, startedAt, mcpCtx });
           res.writeHead(202, { "Cache-Control": "no-store" });
           res.end();
           return;
         }
+        maybeLogMcpProbe({ req, rpcPayload, rpcRes, httpStatus: 200, startedAt, mcpCtx });
         return sendJson(res, 200, rpcRes);
       }
     }
