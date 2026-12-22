@@ -418,7 +418,7 @@ function renderAgentForm(templates, activeTpl) {
           </label>
         </div>
         <div id="agent-mcp-events-fields" class="${isEvTpl ? "" : "hidden"}" style="margin-top:10px">
-          <div class="muted" style="font-size:12px">创建后把接入提示词发给支持 MCP Events 的客户端（如 ChatGPT Dot），即可自动订阅 <span class="mono">inbox.task_ready</span> 秒级接单，无需手动填回调网址或密钥；低频定时仅作事件保活与漏单兜底。</div>
+          <div class="muted" style="font-size:12px">创建后把接入提示词发给支持 MCP Events 的客户端（如 ChatGPT Dot），即可自动订阅 <span class="mono">inbox.task_ready</span> 实时接单，无需手动填回调网址或密钥；低频定时仅作事件保活与漏单兜底。</div>
         </div>
         <div id="agent-imessage-fields" class="hidden" style="margin-top:10px">
           <div style="display:grid;grid-template-columns:1fr 1fr;align-items:end;gap:10px">

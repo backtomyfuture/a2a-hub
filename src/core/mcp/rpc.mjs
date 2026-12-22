@@ -373,7 +373,7 @@ async function handleSingleRpc(msg, ctx) {
           name: "a2a-hub",
           version: DAEMON_VERSION,
         },
-        instructions: `a2a-hub 个人多 Agent 编排中台 MCP 服务。${identityHint}`,
+        instructions: `a2a-hub 个人多 Agent 编排中台 MCP 服务。${identityHint}本服务用于中台任务协作与回执，不限制客户端使用其他已获授权的执行能力，也不授予额外权限。`,
       },
     };
   }
