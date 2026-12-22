@@ -23,7 +23,12 @@ import { formatAgentsPublicList } from "../src/server/state-views.mjs";
 import { HubStore, hashToken } from "../src/store/db.mjs";
 import { buildAgentMcpOnboarding, buildAgentOnboardingPrompt, DEFAULT_AGENT_TEMPLATES } from "../src/templates/index.mjs";
 import { renderAgentCard } from "../src/web/components/agent-card.js";
-import { renderMcpEventsStatusCard } from "../src/web/components/agent-drawer.js";
+import {
+  renderAgentDrawer,
+  renderMcpEventsStatusCard,
+  resolveAgentNotifySectionState,
+} from "../src/web/components/agent-drawer.js";
+import { setState } from "../src/web/state.js";
 
 function makeWhsec(bytes = 32) {
   return `whsec_${crypto.randomBytes(bytes).toString("base64")}`;
@@ -588,11 +593,11 @@ test("McpEventService 完整端到端: Challenge、AES-GCM 加密持久化、合
   }
 });
 
-test("chatgpt-dot 模板契约: 单轨 MCP、双任务拆分、strict claimed_task + claim_token 与 pending_count > 0", () => {
+test("chatgpt-dot 与 generic MCP 模板契约: 精简围绕 MCP Events 保活兜底、零重复、strict claimed_task + claim_token", () => {
   const tpl = DEFAULT_AGENT_TEMPLATES.find((t) => t.id === "chatgpt-dot");
   assert.ok(tpl);
   assert.equal(tpl.connect_mode, "mcp");
-  assert.equal(tpl.poll_interval_min, 10);
+  assert.equal(tpl.poll_interval_min, 60);
 
   const onboarding = buildAgentMcpOnboarding({
     hubUrl: "https://ahub.up.railway.app",
@@ -604,18 +609,87 @@ test("chatgpt-dot 模板契约: 单轨 MCP、双任务拆分、strict claimed_ta
 
   const prompt = buildAgentOnboardingPrompt({
     hubUrl: "https://ahub.up.railway.app",
-    agent: { id: "dot", name: "ChatGPT Dot", role: "worker", platform: "chatgpt-dot", poll_interval_min: 10 },
+    agent: { id: "dot", name: "ChatGPT Dot", role: "worker", platform: "chatgpt-dot", poll_interval_min: 60 },
     token: "ah_ag_never_leak",
   });
   assert.equal(prompt.includes("ah_ag_never_leak"), false);
   assert.equal(/\bcurl\b/i.test(prompt), false);
   assert.ok(prompt.includes("inbox.task_ready"));
+  assert.ok(prompt.includes("60 分钟"));
+  assert.ok(prompt.includes("事件保活与漏单兜底"));
   assert.ok(prompt.includes("claimed_task"));
   assert.ok(prompt.includes("claim_token"));
   assert.ok(prompt.includes("pending_inbox_count > 0"));
   assert.ok(prompt.includes("pending_count > 0"));
   assert.equal(prompt.includes("pending_count > 1"), false, "新模板不得沿用 pending_count > 1 陷阱");
+  assert.equal(prompt.includes("【云端环境安全边界】"), false, "精简后不应在末尾重复粘贴第二遍安全边界");
+  assert.equal(prompt.includes("轮询机制与频率"), false, "第 4 节回报应围绕 MCP Events 而非旧轮询文案");
   assert.ok(prompt.includes("NO_TASKS"));
+
+  // 通用 MCP 模板也应同步优先推荐 MCP Events 并修复 pending_count > 1
+  const genericPrompt = buildAgentOnboardingPrompt({
+    hubUrl: "https://ahub.up.railway.app",
+    agent: { id: "gen-dot", name: "Generic Dot", role: "worker", platform: "generic", poll_interval_min: 5 },
+    token: "ah_ag_never_leak",
+  });
+  assert.ok(genericPrompt.includes("inbox.task_ready"));
+  assert.ok(genericPrompt.includes("pending_inbox_count > 0"));
+  assert.equal(genericPrompt.includes("pending_count > 1"), false);
+});
+
+test("控制台抽屉合并新任务提醒与 MCP Events: 同类归口、隐藏无关 Webhook 表单、异常自动展开", () => {
+  const dotHealthy = {
+    id: "dot-ui",
+    kind: "cloud",
+    name: "ChatGPT Dot",
+    role: "worker",
+    platform: "chatgpt-dot",
+    enabled: true,
+    online: false,
+    reachable: true,
+    webhook_url: "",
+    metadata: {},
+    mcp_events_health: { status: "healthy", enabled: true, active_count: 1, expires_at: Date.now() + 86400_000 },
+  };
+  const stHealthy = resolveAgentNotifySectionState(dotHealthy, { isMcpTemplate: true, mcpEventsPreferred: true });
+  assert.equal(stHealthy.mode, "mcp_events");
+  assert.equal(stHealthy.summaryBadge, "MCP Events 实时提醒已连接");
+  assert.equal(stHealthy.defaultOpen, false);
+
+  setState({
+    selectedAgentId: "dot-ui",
+    templates: DEFAULT_AGENT_TEMPLATES,
+    state: { agents: [dotHealthy], devices: [], tasks: [] },
+  });
+  const drawerRoot = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
+  renderAgentDrawer(drawerRoot, async () => {});
+  const html = drawerRoot.innerHTML;
+  const detailsIdx = html.indexOf('<details class="adv-details"');
+  const cardIdx = html.indexOf('data-mcp-events-status="healthy"');
+  assert.ok(detailsIdx > 0 && cardIdx > detailsIdx, "MCP Events 状态卡片应合并在「新任务提醒与高级连接设置」折叠区内，不再单独浮在上方");
+  assert.ok(html.includes("· MCP Events 实时提醒已连接"), "折叠标题应直接展示当前生效提醒方式");
+  assert.ok(html.includes('<option value="mcp_events" selected>'), "已连接 MCP Events 时下拉框应默认选中 MCP Events 而非定时检查");
+  assert.ok(html.includes('id="drawer-mcp-events-fields" class="stack-sm "') || html.includes('id="drawer-mcp-events-fields" class="stack-sm"'));
+  assert.ok(html.includes('id="drawer-webhook-fields" class="stack-sm hidden"'), "非 Webhook 模式应隐藏空的 Webhook 输入框");
+  assert.ok(html.includes('id="drawer-wake-fields" class="stack-sm hidden"'), "非 Mac 信息模式应隐藏 Mac 提醒输入框");
+
+  // 异常态应自动展开折叠区并标红/橙提示
+  const stDegraded = resolveAgentNotifySectionState(
+    { ...dotHealthy, mcp_events_health: { status: "degraded", enabled: true, last_error: "回调超时" } },
+    { isMcpTemplate: true, mcpEventsPreferred: true }
+  );
+  assert.equal(stDegraded.defaultOpen, true);
+  assert.equal(stDegraded.summaryBadge, "MCP Events 异常");
+
+  // 已配置手动 Webhook 的 Agent 保持 poll 选中且展示 Webhook 输入区（兼容既有 wake-channels 契约）
+  const stWebhook = resolveAgentNotifySectionState(
+    { ...dotHealthy, platform: "grok-bot", webhook_url: "https://hook.example/a", mcp_events_health: { status: "none", enabled: false } },
+    { isMcpTemplate: true, mcpEventsPreferred: false }
+  );
+  assert.equal(stWebhook.mode, "poll");
+  assert.equal(stWebhook.showWebhookFields, true);
+  assert.equal(stWebhook.summaryBadge, "Webhook 提醒");
+  setState({ selectedAgentId: null });
 });
 
 test("safe-https 严格出站边界回归: 无效代理拒绝降级直连(P0-1)、DNS 总超时与主动取消(P1-7)、超大 413 响应保留状态码(P1-8)与代理 TLS 校验", async (t) => {
