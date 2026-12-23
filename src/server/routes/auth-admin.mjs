@@ -8,6 +8,7 @@ import { resolveNotifyOnState, sanitizeAlertDetail } from "../../core/notifier.m
 import { MAX_NOTIFY_TITLE_LEN, VALID_NOTIFY_URGENCIES, normalizeBarkOptions } from "../../core/playbooks.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
 import { checkStrictLocalControlRequest } from "../loopback-login.mjs";
+import { queryStatePendingPage } from "../state-views.mjs";
 import {
   etagMatches,
   readJsonBody,
@@ -81,6 +82,22 @@ export async function handleAuthAdminRoutes(ctx) {
     const digest = crypto.createHash("sha1").update(canonical).digest("hex").slice(0, 16);
     const etag = `W/"state-${snap.seq}-${digest}"`;
     return sendJson(res, 200, payload, { "Cache-Control": "private, no-cache" }, { req, etag });
+  }
+
+  if (method === "GET" && pathname === "/api/v1/state/pending") {
+    if (!requireOwner(res, actor)) return true;
+    const limit = Number(url.searchParams.get("limit") || 50);
+    if (!Number.isSafeInteger(limit) || limit < 1) return sendError(res, 400, "limit 必须为正整数", "invalid_limit");
+    const result = queryStatePendingPage(store, {
+      kind: url.searchParams.get("kind") || "",
+      state: url.searchParams.get("state") || "",
+      limit,
+      cursor: url.searchParams.get("cursor") || null,
+    });
+    if (!result) {
+      return sendError(res, 400, "kind 仅支持 actions、confirms 或 unresolved_failed", "invalid_kind");
+    }
+    return sendJson(res, 200, { ok: true, ...result }, { "Cache-Control": "private, no-cache" });
   }
 
   if (method === "GET" && pathname === "/api/v1/events") {

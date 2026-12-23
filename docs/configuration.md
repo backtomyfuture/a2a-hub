@@ -20,7 +20,7 @@
   - `AH_NOTIFY_WEBHOOK`
   - `AH_NOTIFY_ON=action|all`
   - **热加载与进程环境变量优先级**：修改 `app.env` 中的 `AH_IMESSAGE_WAKE`、`AH_IMESSAGE_WAKE_TARGETS` 与 `AH_REMOTE_DEVICE_SETTINGS`（含旧键 `AH_REMOTE_WORKSPACE_EDIT`）后，运行中的 `DeviceDaemon`（含内嵌 Hub 本机设备）将在数秒内自动热加载并同步能力，**无需重启守护进程**；`AH_API_TOKEN`、`AH_PUBLIC_URL`、`AH_TIMEZONE`、`AH_NO_DEVICE` 仍需重启生效。若启动进程时显式注入了同名外部环境变量，进程级环境变量始终优先于 `app.env`（`ah doctor` 会仅列出被覆写的键名提示，不泄露任何密钥）。
-- **控制台「设备设置」与脱敏健康自检（机主专属）**：在控制台「Agent 与电脑」点击设备卡片的「设备设置」，可远程管理该设备的 iMessage 提醒开关与联系人白名单（`AH_IMESSAGE_WAKE` / `AH_IMESSAGE_WAKE_TARGETS`）、启停已有本机 Worker（绝不新增/删除或触碰 `EXEC_CONTROL_KEYS`）、发送设备级 iMessage 测试提醒，以及查看/触发双重脱敏后的 `doctor` 健康自检报告（设备端与中台均自动清除 `ah_*`/`Bearer`/`sk-*` 等凭据模式，单条限长 240 字符、最多 50 条）。`imessage_config.targets` 与 `doctor` 检查明细仅限机主独占的控制台状态与 `/api/v1/devices/:id/doctor` 可见，绝不泄露给 Agent 或 MCP 工具；每次远程修改均写日志并异步推送机主审计通知。
+- **控制台「设备设置」与脱敏健康自检（机主专属）**：在控制台「助手与电脑」点击设备卡片的「设备设置」，可远程管理该设备的 iMessage 提醒开关与联系人白名单（`AH_IMESSAGE_WAKE` / `AH_IMESSAGE_WAKE_TARGETS`）、启停已有本机 Worker（绝不新增/删除或触碰 `EXEC_CONTROL_KEYS`）、发送设备级 iMessage 测试提醒，以及查看/触发双重脱敏后的 `doctor` 健康自检报告（设备端与中台均自动清除 `ah_*`/`Bearer`/`sk-*` 等凭据模式，单条限长 240 字符、最多 50 条）。`imessage_config.targets` 与 `doctor` 检查明细仅限机主独占的控制台状态与 `/api/v1/devices/:id/doctor` 可见，绝不泄露给 Agent 或 MCP 工具；每次远程修改均写日志并异步推送机主审计通知。
 - 交互式 `ah setup` 在 macOS 上会询问是否允许这台 Mac 代发 iMessage 提醒；同意后需填写允许接收的联系人。`ah doctor` 只读检查开关是否打开、白名单是否为空。云端助手要用 Mac 信息提醒时，在控制台为该 Agent 显式配置 iMessage 门铃；仅填写 `webhook_url` 的节点仍走原来的 Webhook 回调，离线时不会因此变成可派单。
 - 审批渠道（`app.env` 或控制台「设置 → 快捷确认方式」，改后无需重启）：
   - `AH_APPROVAL_LINKS=1`：通知里附带一次性审批链接

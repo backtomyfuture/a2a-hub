@@ -11,6 +11,10 @@ const GLOBAL_BADGE_EVENT_TYPES = new Set([
   "task.failed",
   "task.canceled",
   "task.rejected",
+  "task.orphan_submitted",
+  "schedule.missed",
+  "schedule.failed",
+  "schedule.hook_dropped",
 ]);
 
 export function classifySseRefresh({

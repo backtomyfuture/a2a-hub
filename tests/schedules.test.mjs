@@ -1302,7 +1302,6 @@ test("target validation, edge period shrink safety, per-schedule window query, i
 
     setState({
       scheduleFilter: "all",
-      scheduleGroupMode: "source",
       scheduleSearch: "",
       showScheduleModal: "hub",
       selectedScheduleKey: null,
@@ -1364,11 +1363,9 @@ test("target validation, edge period shrink safety, per-schedule window query, i
 
     const homeContainer = makeRichMockContainer();
     renderHomeView(homeContainer, async () => {});
-    assert.ok(homeContainer.innerHTML.includes('2 <span class="kpi-num-unit">项</span>'), "没有异常时首页定时显示总项数，running 也算在里面");
-    assert.ok(homeContainer.innerHTML.includes("1 运行中"));
-    assert.equal(homeContainer.innerHTML.includes("1/2"), false, "running 不应让定时总数看起来少了一项");
-    assert.equal(homeContainer.innerHTML.includes("待首报"), false, "仅 noop 打卡（有 last_tick_at）不应显示待首报");
-    assert.ok(homeContainer.innerHTML.includes("30秒前") || homeContainer.innerHTML.includes("刚刚"));
+    assert.match(homeContainer.innerHTML, /自动化/);
+    assert.doesNotMatch(homeContainer.innerHTML, /kpi-num-unit|1\/2|待首报|需关注异常/);
+    assert.doesNotMatch(schContainer.innerHTML, /待首报/, "已有上报记录的空转任务不能显示为待首报");
   } finally {
     await rt.stop();
     fs.rmSync(hubDir, { recursive: true, force: true });

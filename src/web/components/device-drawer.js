@@ -2,8 +2,9 @@
 // - 管理对应设备的远程设置（iMessage 唤醒开关与联系人白名单、已有 Worker 启停）
 // - 展示脱敏后的本机 Doctor 健康自检结果并触发重新自检
 // 安全边界：前端仅下发 imessage / worker_enabled 白名单字段，绝不暴露或编辑自定义 Worker 的 EXEC_CONTROL_KEYS。
+import { resolveDeviceConnectionStatus } from "../agent-view-model.js";
 import { api } from "../api.js";
-import { deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
+import { deviceAvatar, uiIcon } from "../icons.js";
 import { getDeviceById, setState, store } from "../state.js";
 import { bindBackdropClose, escapeHtml, formatRelativeTime, showToast } from "../utils.js";
 
@@ -102,7 +103,10 @@ export function refreshDeviceDrawerStatus(root) {
   if (statusEl) {
     const cap = dev.capabilities && typeof dev.capabilities === "object" ? dev.capabilities : {};
     const remoteEnabled = cap.remote_settings_enabled === true;
-    statusEl.textContent = `${dev.online ? "在线" : "离线"} · 最近活跃 ${formatRelativeTime(dev.last_seen_at)} · ${
+    const devWorkers = (store.state?.agents || []).filter((a) => a.kind === "device-worker" && a.device_id === dev.id);
+    const devConn = resolveDeviceConnectionStatus(dev, devWorkers);
+    const seenPart = devConn.needsOnboarding ? "尚未上线" : `最近活跃 ${formatRelativeTime(dev.last_seen_at)}`;
+    statusEl.textContent = `${devConn.label} · ${seenPart} · ${
       remoteEnabled ? "已开启远程设备设置" : "未开启远程设备设置"
     }`;
   }
@@ -128,6 +132,7 @@ export function renderDeviceDrawer(root, refreshFn) {
   const imTargets = Array.isArray(imCfg?.targets) ? imCfg.targets : [];
   const overriddenByEnv = Array.isArray(imCfg?.overridden_by_env) ? imCfg.overridden_by_env : [];
   const devWorkers = (store.state?.agents || []).filter((a) => a.kind === "device-worker" && a.device_id === dev.id);
+  const devConn = resolveDeviceConnectionStatus(dev, devWorkers);
   const cachedDoctor = cachedDoctorByDevice.get(dev.id) || null;
 
   root.innerHTML = `
@@ -135,7 +140,7 @@ export function renderDeviceDrawer(root, refreshFn) {
       <aside class="drawer-panel">
         <div class="row-between" style="margin-bottom:14px">
           <div class="row" style="min-width:0;gap:12px">
-            ${deviceAvatar(dev, { size: "xl", status: deviceStatusOf(dev) })}
+            ${deviceAvatar(dev, { size: "xl", status: devConn.avatarStatus, title: devConn.label })}
             <div style="min-width:0">
               <div class="row" style="gap:6px;flex-wrap:wrap">
                 <h2 style="margin:0;font-size:18px" class="truncate">${escapeHtml(dev.name || dev.id)}</h2>
@@ -147,14 +152,25 @@ export function renderDeviceDrawer(root, refreshFn) {
           <button type="button" class="btn btn-ghost btn-sm" id="device-drawer-close">关闭</button>
         </div>
 
-        <div class="row-between card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg)">
+        <div class="row-between card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg);gap:8px;flex-wrap:wrap">
           <div style="font-size:12px" data-device-drawer-status>
-            ${dev.online ? "在线" : "离线"} · 最近活跃 ${formatRelativeTime(dev.last_seen_at)} · ${
+            ${escapeHtml(devConn.label)} · ${devConn.needsOnboarding ? "尚未上线" : `最近活跃 ${formatRelativeTime(dev.last_seen_at)}`} · ${
               remoteEnabled ? "已开启远程设备设置" : "未开启远程设备设置"
             }
           </div>
           <span class="pill ${remoteEnabled ? "pill-success" : ""}">${remoteEnabled ? "可远程配置" : "仅本机只读"}</span>
         </div>
+
+        ${
+          devConn.needsOnboarding
+            ? `<div class="device-connect-guide is-first-connect" style="margin-bottom:14px">
+                <div class="device-connect-guide-text">
+                  <div class="device-connect-guide-title">${uiIcon("link", 13)} <span>这台电脑尚未首次连接</span></div>
+                  <div class="muted" style="font-size:12px">在列表页点击「获取连接命令」并在目标电脑运行后，这里将自动同步在线状态与自检报告。</div>
+                </div>
+              </div>`
+            : ""
+        }
 
         ${
           !remoteEnabled

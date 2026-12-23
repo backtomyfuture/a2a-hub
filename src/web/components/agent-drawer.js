@@ -1,6 +1,8 @@
+import { resolveAgentAvailability } from "../agent-view-model.js";
 import { api } from "../api.js";
 import { agentAvatar } from "../icons.js";
 import { getAgentById, setState, store } from "../state.js";
+import { redactSensitiveDisplayText, resolveTaskFailureInfo } from "../thread-view-model.js";
 import {
   agentConfiguredModel,
   agentDefaultModelOptionLabel,
@@ -114,11 +116,22 @@ export function refreshAgentDrawerStatus(root) {
   const agent = store.selectedAgentId ? getAgentById(store.selectedAgentId) : null;
   const box = root.querySelector("[data-drawer-status]");
   if (!agent || !box) return;
+  const avail = resolveAgentAvailability(agent, {
+    devices: store.state?.devices || [],
+    tasks: store.state?.tasks || [],
+  });
   const title = box.querySelector("div > div:first-child");
   const meta = box.querySelector("div > div:nth-child(2)");
   const btn = box.querySelector("#drawer-toggle-enabled");
-  if (title) title.textContent = agent.enabled ? "当前已启用接单" : "当前已暂停接单";
-  if (meta) meta.textContent = `最后活跃：${formatRelativeTime(agent.last_seen_at)} · ${agent.online ? "在线" : "离线"}`;
+  if (title) title.textContent = avail.isPaused ? (agent.enabled ? "所属电脑已暂停接单" : "当前已暂停接单") : "当前已启用接单";
+  if (meta) {
+    const parts = [
+      `最后活跃：${formatRelativeTime(agent.last_seen_at)}`,
+      avail.label,
+      avail.canDispatch && !avail.canStartNow && avail.waitReason ? avail.waitReason : "",
+    ].filter(Boolean);
+    meta.textContent = parts.join(" · ");
+  }
   if (btn) {
     btn.textContent = agent.enabled ? "暂停 Agent" : "恢复启用";
     btn.className = `btn btn-sm ${agent.enabled ? "btn-secondary" : "btn-primary"}`;
@@ -276,6 +289,16 @@ export function renderAgentDrawer(root, refreshFn) {
   const parentDev = isDeviceWorker
     ? (store.state?.devices || []).find((d) => d.id === agent.device_id)
     : null;
+  const avail = resolveAgentAvailability(agent, {
+    device: parentDev,
+    devices: store.state?.devices || [],
+    tasks: store.state?.tasks || [],
+  });
+  const drawerStatusMeta = [
+    `最后活跃：${formatRelativeTime(agent.last_seen_at)}`,
+    avail.label,
+    avail.canDispatch && !avail.canStartNow && avail.waitReason ? avail.waitReason : "",
+  ].filter(Boolean).join(" · ");
   // 严格区分中台显式配置与终端探测默认值：未配置时表单值为空，避免打开保存静默锁死终端默认模型。
   const configuredModel = agentConfiguredModel(agent);
   const detectedModel = String(agent.detected_model || "").trim();
@@ -313,8 +336,8 @@ export function renderAgentDrawer(root, refreshFn) {
 
         <div class="row-between card" style="padding:10px 14px;margin-bottom:14px" data-drawer-status>
           <div>
-            <div style="font-weight:600">${agent.enabled ? "当前已启用接单" : "当前已暂停接单"}</div>
-            <div class="muted" style="font-size:12px">最后活跃：${formatRelativeTime(agent.last_seen_at)} · ${agent.command_error || agent.metadata?.command_error ? "配置异常" : agent.online ? "在线" : "离线"}</div>
+            <div style="font-weight:600">${avail.isPaused ? (agent.enabled ? "所属电脑已暂停接单" : "当前已暂停接单") : "当前已启用接单"}</div>
+            <div class="muted" style="font-size:12px">${escapeHtml(drawerStatusMeta)}</div>
           </div>
           <button class="btn btn-sm ${agent.enabled ? "btn-secondary" : "btn-primary"}" id="drawer-toggle-enabled">
             ${agent.enabled ? "暂停 Agent" : "恢复启用"}
@@ -332,23 +355,44 @@ export function renderAgentDrawer(root, refreshFn) {
 
         ${renderT3NativeControlSection(agent)}
 
-        ${
-          Array.isArray(agent.provider_cooldowns) && agent.provider_cooldowns.length
-            ? `<div class="stack-sm card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg)">
+        ${(() => {
+          const rawCooldowns = Array.isArray(agent.provider_cooldowns) ? agent.provider_cooldowns : [];
+          const items = rawCooldowns
+            .map((cd) => {
+              if (!cd || typeof cd !== "object") return null;
+              const isAuth = String(cd.error_class || "").trim().toLowerCase() === "auth_expired";
+              const isEstimated = Boolean(cd.estimated);
+              // 中台内部估算退避时间不得写成服务方额度恢复承诺，auth_expired 亦无自动恢复时间。
+              const safeCd = isEstimated || isAuth ? { ...cd, reset_at: null } : cd;
+              const label = formatCooldownLabel(safeCd);
+              if (!label) return null;
+              const rawReason = String(cd.reason || "").trim();
+              const safeReason = rawReason ? redactSensitiveDisplayText(rawReason) : "";
+              const title = isAuth
+                ? `${label}（需在本机重新登录或授权）`
+                : isEstimated
+                  ? `${label}（未提供服务方恢复时间，当前为中台暂缓重试，不代表额度已恢复）`
+                  : safeCd.reset_at
+                    ? (safeReason || label)
+                    : `${label}（未提供服务方恢复时间）`;
+              return { label, title, isAuth, isEstimated, hasExplicitReset: !isAuth && !isEstimated && Boolean(safeCd.reset_at) };
+            })
+            .filter(Boolean);
+          if (!items.length) return "";
+          const hasUnknownReset = items.some((it) => !it.isAuth && !it.hasExplicitReset);
+          return `<div class="stack-sm card" data-agent-cooldown-panel style="padding:10px 12px;margin-bottom:14px;background:var(--bg)">
                 <div style="font-weight:600;font-size:12px">提供方冷却与授权提醒</div>
                 <div class="row" style="gap:6px;flex-wrap:wrap">
-                  ${agent.provider_cooldowns
-                    .map((cd) => {
-                      const label = formatCooldownLabel(cd);
-                      const isAuth = cd?.error_class === "auth_expired";
-                      return `<span class="pill ${isAuth ? "pill-danger" : "pill-warning"}" title="${escapeHtml(cd?.reason || label)}">⏳ ${escapeHtml(label)}</span>`;
-                    })
+                  ${items
+                    .map(
+                      (it) =>
+                        `<span class="pill ${it.isAuth ? "pill-danger" : "pill-warning"}" title="${escapeHtml(it.title)}">⏳ ${escapeHtml(it.label)}</span>`
+                    )
                     .join("")}
                 </div>
-                <div class="muted" style="font-size:11px">仅对应提供方处于冷却/需重登状态，多模型节点上的其他提供方仍可正常派单。</div>
-              </div>`
-            : ""
-        }
+                <div class="muted" style="font-size:11px">仅对应渠道受限；如该助手还有其他可用模型或渠道，仍可正常使用。${hasUnknownReset ? "未标明恢复时间的渠道暂无法确认恢复时间，仅由中台暂缓重试。" : ""}</div>
+              </div>`;
+        })()}
 
         ${
           agentConstraints.length
@@ -380,7 +424,7 @@ export function renderAgentDrawer(root, refreshFn) {
             <span>私人备注（仅自己可见）</span>
             <input type="text" name="note" value="${escapeHtml(agent.note || "")}" placeholder="例如：高费用模型慎用 / 仅工作时间运行" />
           </label>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" class="drawer-grid-2">
             ${
               isScript
                 ? `<div class="field">
@@ -438,7 +482,7 @@ export function renderAgentDrawer(root, refreshFn) {
                     <button type="button" class="btn btn-secondary btn-sm" id="drawer-copy-script-ai-guide">复制引导语</button>
                   </div>
                 </div>`
-              : `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+              : `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" class="drawer-grid-2">
                   <div class="field">
                     <div class="row-between" style="gap:6px">
                       <label for="${modelOptions.length ? "drawer-default-model-select" : "drawer-default-model"}" style="font-weight:550;color:var(--muted);font-size:12px">默认模型</label>
@@ -569,7 +613,7 @@ export function renderAgentDrawer(root, refreshFn) {
                     <span>新任务通知网址（Webhook URL，可选）</span>
                     <input type="url" name="webhook_url" value="${escapeHtml(agent.webhook_url || "")}" placeholder="https://..." />
                   </label>
-                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px" class="drawer-grid-2">
                     <label class="field">
                       <span>签名密钥（留空保持不变）</span>
                       <input type="password" name="webhook_secret" placeholder="${agent.webhook_has_secret ? "已设置 (" + escapeHtml(agent.webhook_secret_masked) + ")" : "未设置"}" />
@@ -673,11 +717,22 @@ export function renderAgentDrawer(root, refreshFn) {
                 .map(
                   (t) => {
                     const isResolvedFail = (t.state === "failed" || t.state === "rejected") && Boolean(t.resolved_at);
+                    const failInfo = !isResolvedFail && t.state === "failed" ? resolveTaskFailureInfo(t) : null;
+                    const pillCls = isResolvedFail
+                      ? ""
+                      : failInfo?.isCapacityBlocked
+                        ? "pill-warning"
+                        : stateTone(t.state);
+                    const pillLabel = isResolvedFail
+                      ? `${stateLabel(t.state)} · 已处理`
+                      : failInfo?.isCapacityBlocked || failInfo?.isAuthExpired
+                        ? failInfo.label
+                        : stateLabel(t.state);
                     return `
               <div class="card" style="padding:10px 12px;cursor:pointer" data-jump-thread="${escapeHtml(t.context_id)}">
                 <div class="row-between">
                   <span class="truncate" style="font-weight:550">${escapeHtml(t.title)}</span>
-                  <span class="pill ${isResolvedFail ? "" : stateTone(t.state)}">${stateLabel(t.state)}${isResolvedFail ? " · 已处理" : ""}</span>
+                  <span class="pill ${pillCls}">${escapeHtml(pillLabel)}</span>
                 </div>
                 <div class="muted" style="font-size:11px;margin-top:3px">${formatRelativeTime(t.updated_at)} · <span class="mono">${escapeHtml(t.id)}</span></div>
               </div>

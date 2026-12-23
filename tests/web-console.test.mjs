@@ -94,6 +94,8 @@ test("Web Console: 静态资源托管完整性、登录鉴权与 /api/v1/state �
     }
     const tabValues = [...homeHtml.matchAll(/data-tab=["']([^"']+)["']/g)].map((m) => m[1]);
     assert.deepEqual(tabValues, ["home", "agents", "threads", "schedules"]);
+    const tabLabels = [...homeHtml.matchAll(/data-tab="[^"]+">\s*([^<]+)/g)].map((m) => m[1].trim());
+    assert.deepEqual(tabLabels, ["首页", "助手与电脑", "任务记录", "自动化"]);
     const bootScript = [...homeHtml.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)]
       .map((m) => m[1])
       .find((src) => src.includes("ah_theme"));
@@ -190,7 +192,7 @@ test("Agent Card: 正面显著展示能力定位 Summary（不被机主备注掩
   assert.ok(!html.includes("<script>"), "必须转义名称中的 HTML 标签");
   assert.equal(html.includes("#coding"), false, "Agent 卡片不得渲染 #skill 标签芯片");
   assert.equal(html.includes("#tool:bash"), false, "Agent 卡片不得因移除 skills 而露出 #tool:* 芯片");
-  assert.ok(html.includes("claude-sonnet-4-5"), "模型芯片应正常展示");
+  assert.doesNotMatch(html, /claude-sonnet-4-5|chip-model/);
 
   const compactHtml = renderAgentCard(
     {
@@ -212,9 +214,9 @@ test("Agent Card: 正面显著展示能力定位 Summary（不被机主备注掩
     { compactInDevice: true }
   );
   assert.ok(compactHtml.includes("is-in-device"));
-  assert.ok(compactHtml.includes(">claude<"), "设备内紧凑卡片副标题应展示短 worker_key");
+  assert.doesNotMatch(compactHtml, />claude</, "紧凑卡片不重复显示英文代号");
   assert.ok(!compactHtml.includes("Mac mini · 本机 CLI"), "设备分组内卡片不应重复显示设备名");
-  assert.ok(compactHtml.includes("执行前需确认"));
+  assert.match(compactHtml, /终端编程/);
 });
 
 test("Web Console DOM Safety: 非 document 对象禁止调用 getElementById", () => {
@@ -845,7 +847,6 @@ test("Web Console 失败闭环 UI: 已消红失败退出红标，未处理失败
 
   setState({
     state: baseState,
-    homeTaskFilter: "failed",
     threadFilter: "failed",
     selectedThreadId: "ctx_done",
     selectedThreadDetail: {
@@ -868,14 +869,14 @@ test("Web Console 失败闭环 UI: 已消红失败退出红标，未处理失败
     },
   });
 
-  // 1) 首页：只展示未处理失败，带重试/已处理/全部已处理按钮；待回复卡片带取消按钮
+  // 1) 首页：只展示未处理失败，带重试/已处理按钮；待回复卡片带取消按钮
   const homeEl = makeMockContainer();
   renderHomeView(homeEl, async () => {});
   assert.ok(homeEl.innerHTML.includes("tsk_fail_open"));
   assert.ok(!homeEl.innerHTML.includes("tsk_fail_done"), "已消红的失败不得留在首页失败看板");
   assert.ok(homeEl.innerHTML.includes('data-retry-task="tsk_fail_open"'));
   assert.ok(homeEl.innerHTML.includes('data-resolve-task="tsk_fail_open"'));
-  assert.ok(homeEl.innerHTML.includes('id="home-resolve-all-failed"'));
+  assert.doesNotMatch(homeEl.innerHTML, /home-resolve-all-failed/, "首页只处理明确的单项，避免误清其它协作");
   assert.ok(homeEl.innerHTML.includes('data-cancel-task="tsk_ask"'), "首页待回复卡片应支持取消");
 
   // 2) 线程页：已消红线程不再计入「有失败」红标，且详情里展示「失败 · 已处理」与删除线程按钮
@@ -908,7 +909,7 @@ test("Web Console 失败闭环 UI: 已消红失败退出红标，未处理失败
   assert.ok(schEl.innerHTML.includes('data-sch-ack="a1:::sch_fail"') && schEl.innerHTML.includes("忽略异常"));
   assert.ok(schEl.innerHTML.includes('data-sch-ack="a1:::sch_missed"') && schEl.innerHTML.includes("忽略并顺延"));
   assert.ok(!schEl.innerHTML.includes('data-sch-ack="a1:::sch_ok"'));
-  assert.ok(homeEl.innerHTML.includes("未处理失败"), "首页 24h 指标文案应明确标示为未处理失败");
+  assert.doesNotMatch(homeEl.innerHTML, /kpi-strip|24h 完成/);
   assert.ok(!homeEl.innerHTML.includes("home-throughput-details"), "概览页不再渲染可折叠的近 24 小时图");
 });
 
@@ -1087,7 +1088,6 @@ test("Web Console Markdown: 零依赖渲染、防 XSS、保留标识符下划线
         },
       ],
     },
-    homeTaskFilter: "done",
     threadFilter: "all",
     selectedThreadId: "ctx_md",
     selectedThreadDetail: {
@@ -1116,8 +1116,8 @@ test("Web Console Markdown: 零依赖渲染、防 XSS、保留标识符下划线
   const makeMock = () => ({ innerHTML: "", querySelector: () => null, querySelectorAll: () => [] });
   const homeEl = makeMock();
   renderHomeView(homeEl, async () => {});
-  assert.ok(homeEl.innerHTML.includes("action-prompt md-content") && homeEl.innerHTML.includes("<strong>环境 A</strong>"));
-  assert.ok(homeEl.innerHTML.includes("完成 已生成 总结 并核对 3 项"), "首页任务单行摘要应彻底去除 Markdown 符号");
+  assert.ok(homeEl.innerHTML.includes("hm-todo-body md-content") && homeEl.innerHTML.includes("<strong>环境 A</strong>"));
+  assert.doesNotMatch(homeEl.innerHTML, /已生成 \[总结|\*\*3 项\*\*|home-done-section/, "同一委托等待回复时，不重复展示已完成的子任务");
 
   const threadListEl = { innerHTML: "", querySelectorAll: () => [], scrollIntoView: () => {} };
   const threadPagerEl = { innerHTML: "", querySelectorAll: () => [] };
@@ -1230,7 +1230,6 @@ test("Web Console Workflows & Friendly Copy: 人工拍板卡、横纵步骤条�
         },
       ],
     },
-    homeTaskFilter: "all",
     threadFilter: "all",
     selectedThreadId: "ctx_wf_1",
     selectedThreadDetail: {
@@ -1279,7 +1278,7 @@ test("Web Console Workflows & Friendly Copy: 人工拍板卡、横纵步骤条�
   assert.ok(homeEl.innerHTML.includes("确认通过，进入下一步"));
   assert.ok(homeEl.innerHTML.includes('data-wf-confirm-note="wf_confirm_1"'));
   assert.ok(homeEl.innerHTML.includes('data-wf-back-note="wf_confirm_1"'), "确认备注与退回意见必须拆分独立输入框");
-  assert.ok(homeEl.innerHTML.includes("playbook-quick-bar"), "首页应展示场景模板快捷入口");
+  assert.doesNotMatch(homeEl.innerHTML, /playbook-quick-bar|data-quick-playbook/);
   assert.ok(!homeEl.innerHTML.includes("<script>alert(1)</script>"), "首页确认卡标题必须转义 XSS");
   assert.ok(!homeEl.innerHTML.includes("<img src=x onerror=alert(1)>"), "步骤名必须转义 XSS");
 
@@ -1455,7 +1454,7 @@ test("Web Console: 已暂停的 Agent 和电脑只出现在「暂停」，全部
   setState({ agentFilter: "device" });
   const deviceEl = mock();
   renderAgentsView(deviceEl, async () => {});
-  assert.ok(deviceEl.innerHTML.includes("电脑里的工具 (1)"));
+  assert.doesNotMatch(deviceEl.innerHTML, /电脑里的工具|data-filter="device"|data-filter="cloud"/);
   assert.ok(deviceEl.innerHTML.includes('data-open-agent="mac--grok"'));
   assert.ok(!deviceEl.innerHTML.includes('data-open-agent="mac--claude"'));
   assert.ok(!deviceEl.innerHTML.includes('data-device-card="nuc"'));
@@ -1489,7 +1488,7 @@ test("Web Console: 已暂停的 Agent 和电脑只出现在「暂停」，全部
   setState({ agentSearch: "zzzz-not-here" });
   const missEl = mock();
   renderAgentsView(missEl, async () => {});
-  assert.ok(missEl.innerHTML.includes("当前筛选下暂无匹配的 Agent 或电脑。"));
+  assert.ok(missEl.innerHTML.includes("当前筛选下暂无匹配的助手或电脑。"));
   assert.ok(!missEl.innerHTML.includes("已暂停的"));
 
   function sliceFrom(html, marker) {
@@ -1529,43 +1528,11 @@ test("Web Console: 已暂停的 Agent 和电脑只出现在「暂停」，全部
   });
   const homeEl = mock();
   renderHomeView(homeEl, async () => {});
-  function sliceHost(html, id) {
-    const marker = `class="host-row" data-focus-device="${id}"`;
-    const chunk = sliceFrom(html, marker);
-    const nextFocus = chunk.indexOf('class="host-row"', marker.length);
-    return nextFocus === -1 ? chunk : chunk.slice(0, nextFocus);
-  }
-  const homeMac = sliceHost(homeEl.innerHTML, "mac");
-  const homeIdle = sliceHost(homeEl.innerHTML, "idle-box");
-  const homeNuc = sliceHost(homeEl.innerHTML, "nuc");
-  const cloudChunk = sliceFrom(homeEl.innerHTML, 'id="home-goto-cloud"');
-  const cloudEnd = cloudChunk.indexOf("</section>");
-  const homeCloud = cloudEnd === -1 ? cloudChunk : cloudChunk.slice(0, cloudEnd);
-  assert.ok(homeMac.includes(">1/1<"), "电脑右侧和云端一样显示在线人数");
-  assert.ok(homeMac.includes("在线"));
-  assert.ok(homeMac.includes("1 个"));
-  assert.ok(homeMac.includes('title="Grok"'));
-  assert.ok(!homeMac.includes('title="Claude"'));
-  assert.ok(!homeMac.includes("1/2") && !homeMac.includes("2/2") && !homeMac.includes("0/4"));
-  assert.ok(!homeMac.includes("mini-meter"));
-  assert.ok(homeIdle.includes("已暂停"));
-  assert.ok(!homeIdle.includes("在线"));
-  assert.ok(!homeIdle.includes('title="Kimi"'));
-  assert.ok(homeNuc.includes("已暂停"));
-  assert.ok(!homeNuc.includes("在线"));
-  assert.ok(homeCloud.includes("1/1"));
-  assert.ok(homeCloud.includes("1 个"));
-  assert.ok(homeCloud.includes('title="云端在岗"'));
-  assert.ok(!homeCloud.includes("1/2") && !homeCloud.includes("2/2"));
-  assert.ok(!homeCloud.includes('title="云端暂停"'));
-  assert.ok(homeEl.innerHTML.includes("1/2 <span class=\"kpi-num-unit\">台电脑在线</span>"));
-  assert.ok(homeEl.innerHTML.includes("Agent 2/2"));
-  assert.ok(!homeEl.innerHTML.includes("2/3"));
-  assert.ok(!homeEl.innerHTML.includes("Agent 3/"));
-  assert.ok(!homeEl.innerHTML.includes("mini-meter"));
+  assert.doesNotMatch(homeEl.innerHTML, /host-row|home-goto-cloud|kpi-nodes|mini-meter/);
+  assert.doesNotMatch(homeEl.innerHTML, /云端暂停|电脑离线|台电脑在线/);
 });
 
-test("首页定时任务：没有异常时显示项数，暂停和待运行不写成报错比例", async () => {
+test("首页自动化：暂停与待运行不告警，没有本轮任务的漏报仍须可见", async () => {
   const { setState } = await import("../src/web/state.js");
   const { renderHomeView } = await import("../src/web/views/home.js");
   const mock = () => ({ innerHTML: "", querySelector: () => null, querySelectorAll: () => [] });
@@ -1578,14 +1545,6 @@ test("首页定时任务：没有异常时显示项数，暂停和待运行不�
     health,
     recent_runs: [],
   });
-  function scheduleKpi(html) {
-    const start = html.indexOf('id="kpi-schedules"');
-    assert.ok(start >= 0);
-    const chunk = html.slice(start);
-    const end = chunk.indexOf("</section>");
-    return end === -1 ? chunk : chunk.slice(0, end);
-  }
-
   setState({
     state: {
       agents: [],
@@ -1602,11 +1561,8 @@ test("首页定时任务：没有异常时显示项数，暂停和待运行不�
   });
   const mixed = mock();
   renderHomeView(mixed, async () => {});
-  const mixedKpi = scheduleKpi(mixed.innerHTML);
-  assert.ok(mixedKpi.includes('5 <span class="kpi-num-unit">项</span>'));
-  assert.ok(mixedKpi.includes("1 运行中 · 1 已暂停 · 1 待运行"));
-  assert.ok(!mixedKpi.includes("3/5") && !mixedKpi.includes("4/5") && !mixedKpi.includes("/5"));
-  assert.ok(!mixedKpi.includes("异常"));
+  assert.doesNotMatch(mixed.innerHTML, /kpi-schedules|[0-9]\/5|需关注异常|超时未收到/);
+  assert.match(mixed.innerHTML, /自动化/);
 
   setState({
     state: {
@@ -1618,25 +1574,23 @@ test("首页定时任务：没有异常时显示项数，暂停和待运行不�
   });
   const ok = mock();
   renderHomeView(ok, async () => {});
-  const okKpi = scheduleKpi(ok.innerHTML);
-  assert.ok(okKpi.includes('2 <span class="kpi-num-unit">项</span>'));
-  assert.ok(okKpi.includes("全部正常"));
-  assert.ok(!okKpi.includes("2/2"));
+  assert.match(ok.innerHTML, /自动化/);
+  assert.doesNotMatch(ok.innerHTML, /2\/2|需关注异常/);
 
   setState({
     state: {
       agents: [],
       devices: [],
       tasks: [],
-      schedules: [sch("f", "failing"), sch("m", "missed"), sch("h", "healthy")],
+      schedules: [sch("晨间汇报", "failing"), sch("晚间采集", "missed"), sch("h", "healthy")],
     },
   });
   const bad = mock();
   renderHomeView(bad, async () => {});
-  const badKpi = scheduleKpi(bad.innerHTML);
-  assert.ok(badKpi.includes('2 <span class="kpi-num-unit">异常</span>'));
-  assert.ok(badKpi.includes("共 3 项"));
-  assert.ok(!badKpi.includes("1/3") && !badKpi.includes("2/3"));
+  assert.doesNotMatch(bad.innerHTML, /kpi-schedules|[12]\/3/);
+  assert.match(bad.innerHTML, /晚间采集/);
+  assert.match(bad.innerHTML, /晨间汇报/);
+  assert.doesNotMatch(bad.innerHTML, /一切正常/);
 });
 
 test("任务记录: 本机工具带上电脑名，云端 Agent 只显示名字", async () => {
@@ -1663,7 +1617,6 @@ test("任务记录: 本机工具带上电脑名，云端 Agent 只显示名字",
   store.threadFilter = "all";
   store.threadSearch = "";
   store.threadPage = 1;
-  store.homeTaskFilter = "done";
   setState({
     selectedThreadId: "ctx_upd",
     selectedThreadDetail: {
@@ -1750,7 +1703,7 @@ test("任务记录: 本机工具带上电脑名，云端 Agent 只显示名字",
   assert.ok(homeEl.innerHTML.includes("MacBook Air · Grok CLI"));
 });
 
-test("Web Console: 无任务时展示 3 步回执引导，有任务后不再打扰看板", async () => {
+test("Web Console: 首次接入只给下一步，完成有效交付后结束引导", async () => {
   const { setState } = await import("../src/web/state.js");
   const { renderHomeView } = await import("../src/web/views/home.js");
   const el = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
@@ -1770,9 +1723,8 @@ test("Web Console: 无任务时展示 3 步回执引导，有任务后不再打�
   renderHomeView(el, async () => {});
   assert.ok(el.innerHTML.includes('id="home-onboarding"'));
   assert.ok(el.innerHTML.includes('data-onboarding="fresh"'));
-  assert.ok(el.innerHTML.includes("接入第一个总管或电脑"));
-  assert.ok(el.innerHTML.includes("用自然语言发起第一条任务"));
-  assert.ok(el.innerHTML.includes("在这里看回执、追问或一键审批"));
+  assert.match(el.innerHTML, /接入第一个助手或电脑/);
+  assert.doesNotMatch(el.innerHTML, /id="home-onboarding-form"/);
   assert.ok(el.innerHTML.includes('id="home-onboarding-add"'));
 
   setState({
@@ -1789,8 +1741,8 @@ test("Web Console: 无任务时展示 3 步回执引导，有任务后不再打�
   });
   renderHomeView(el, async () => {});
   assert.ok(el.innerHTML.includes('data-onboarding="ready"'), "已接入但尚无任务时，引导应高亮派任务");
-  assert.ok(el.innerHTML.includes("home-onboarding-step is-current"));
-  assert.ok(el.innerHTML.includes("现在就可以说一句要做的事"));
+  assert.match(el.innerHTML, /id="home-onboarding-form"/);
+  assert.match(el.innerHTML, /发送一条测试任务/);
 
   setState({
     state: {
@@ -1799,6 +1751,7 @@ test("Web Console: 无任务时展示 3 步回执引导，有任务后不再打�
       tasks: [
         {
           id: "tsk_first",
+          receipt: { summary: "验证完成" },
           title: "第一条任务",
           state: "completed",
           to_agent_id: "muse",
@@ -1817,7 +1770,7 @@ test("Web Console: 无任务时展示 3 步回执引导，有任务后不再打�
   });
   renderHomeView(el, async () => {});
   assert.equal(el.innerHTML.includes("home-onboarding"), false, "已有任务后不得再展示新手引导");
-  assert.ok(el.innerHTML.includes("kpi-strip"));
+  assert.doesNotMatch(el.innerHTML, /kpi-strip/);
 });
 
 
@@ -1843,6 +1796,7 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   const tasks = [
     {
       id: "tsk_attach",
+      context_id: "ctx_attach",
       title: "带附件的任务",
       state: "working",
       from_node: "muse",
@@ -1857,30 +1811,31 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   setState({
     agentFilter: "all",
     agentSearch: "",
-    homeTaskFilter: "running",
-    state: { agents, devices, tasks, threads: [], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] },
+    state: {
+      agents, devices, tasks,
+      threads: [{ context_id: "ctx_attach", title: tasks[0].title, states: { working: 1 }, attachment_count: 1, agents: ["mac--grok"], updated_at: now }],
+      pending_actions: [], pending_confirms: [], schedules: [], playbooks: [],
+    },
   });
   const homeEl = mockContainer();
   renderHomeView(homeEl, async () => {});
   const homeIds = collectHtmlIds(homeEl.innerHTML);
   assert.equal(homeIds.has("home-add-btn"), false, "概览页不得再包含重复的接入按钮");
   assert.equal(homeIds.has("home-dispatch-btn"), false, "概览页不得再包含重复的派发按钮");
-  assert.equal(homeEl.innerHTML.includes("home-onboarding"), false, "已有任务后不得展示新手引导");
+  assert.match(homeEl.innerHTML, /data-onboarding-phase="waiting_result"/);
   assert.equal(homeEl.innerHTML.includes("all-clear-bar"), false, "有任务时不得渲染占位大绿条");
   assert.equal(homeIds.has("home-throughput-details"), false, "近 24 小时折叠图已从概览页移除");
-  assert.ok(homeEl.innerHTML.includes('class="kpi-strip"'), "概览应渲染 KPI 条");
-  assert.ok(homeEl.innerHTML.includes("定时任务"));
-  assert.ok(homeEl.innerHTML.includes("近 24 小时") || homeEl.innerHTML.includes("24h"));
-  assert.ok(homeEl.innerHTML.includes("class=\"seg-control\"") || homeEl.innerHTML.includes("seg-control"));
-  assert.ok(homeEl.innerHTML.includes("task-excerpt") || homeEl.innerHTML.includes("带附件的任务"));
-  assert.ok(homeEl.innerHTML.includes("attachment-tag") && homeEl.innerHTML.includes("带附件的任务"), "执行看板应对带附件任务显示附件标记");
+  assert.doesNotMatch(homeEl.innerHTML, /kpi-strip|home-anomaly-strip|home-goto-cloud|data-quick-playbook/);
+  assert.match(homeEl.innerHTML, /带附件的任务/);
+  assert.match(homeEl.innerHTML, /ctx_attach/);
+  assert.doesNotMatch(homeEl.innerHTML, /近 24 小时|24h|台电脑在线/);
 
   const emptyHome = mockContainer();
   setState({ state: { agents: [], devices: [], tasks: [], threads: [], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] } });
   renderHomeView(emptyHome, async () => {});
   assert.ok(emptyHome.innerHTML.includes('id="home-onboarding"'));
   assert.ok(emptyHome.innerHTML.includes('id="home-onboarding-add"'));
-  assert.ok(emptyHome.innerHTML.includes('id="home-onboarding-dispatch"') || emptyHome.innerHTML.includes("home-onboarding-dispatch"));
+  assert.doesNotMatch(emptyHome.innerHTML, /id="home-onboarding-dispatch"/);
   assert.equal(emptyHome.innerHTML.includes("可用 Agent 能力总览"), false);
   assert.equal(emptyHome.innerHTML.includes("all-clear-bar"), false);
 
@@ -2084,7 +2039,7 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   assert.ok(schListEl.innerHTML.includes('id="btn-open-hub-modal"'));
   assert.ok(schListEl.innerHTML.includes('id="btn-open-edge-modal"'));
 
-  // 验证首页定时小卡片对 __hub__ 渲染友好目标名而非 __hub__，且线程详情页展示「设为定时」并正确提取 prefill
+  // 首页摘要不泄露内部 ID，自动化页按名称显示，线程详情保留创建入口。
   const hubHomeEl = mockContainer();
   setState({
     state: {
@@ -2111,9 +2066,11 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
     },
   });
   renderHomeView(hubHomeEl, async () => {});
-  assert.ok(hubHomeEl.innerHTML.includes("跨端联合日报"));
-  assert.ok(hubHomeEl.innerHTML.includes("Muse"), "首页小卡片应显示参与 Agent 名称");
-  assert.equal(hubHomeEl.innerHTML.includes("__hub__"), false, "首页小卡片严禁直接露出 __hub__");
+  assert.match(hubHomeEl.innerHTML, /自动化/);
+  assert.doesNotMatch(hubHomeEl.innerHTML, /__hub__/);
+  const hubListEl = mockContainer();
+  renderSchedulesView(hubListEl, async () => {});
+  assert.match(hubListEl.innerHTML, /跨端联合日报/);
 
   const sampleThread = {
     context_id: "ctx_tpl_test",
@@ -2208,7 +2165,6 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
   assert.equal(actorDisplayName("ctl_cursor_1", agentMap), "ctl_cursor_1", "兼容旧版 2 参数调用");
 
   setState({
-    homeTaskFilter: "running",
     threadFilter: "all",
     threadSearch: "Cursor",
     threadPage: 1,
@@ -2767,7 +2723,7 @@ test("Agents REST API 单轨契约：MCP 模板返回 mcp_onboarding，HTTP 模�
   }
 });
 
-test("Web Console: 连接电脑表单去并发配置降噪、卡片忙碌胶囊、首页 KPI 与远端抽屉去分母", async () => {
+test("Web Console: 连接电脑表单去并发配置降噪、卡片忙碌胶囊、首页不重复设备统计与远端抽屉去分母", async () => {
   const { api } = await import("../src/web/api.js");
   const { setState } = await import("../src/web/state.js");
   const { renderAddModal, resetAddModalState } = await import("../src/web/components/add-modal.js");
@@ -2858,94 +2814,19 @@ test("Web Console: 连接电脑表单去并发配置降噪、卡片忙碌胶囊�
   assert.ok(busyChunk.includes("处理中 2 个"), "忙碌电脑卡片应显示「处理中 N 个」");
   assert.equal(busyChunk.includes("处理中 2/4"), false, "忙碌电脑卡片不得带 /max_concurrent 分母");
 
-  // 3) 首页 KPI：移除「同时执行」，副文案按无 Agent / 全暂停 / 在线清晰展示
-  const kpiHomeEl = mockContainer();
-  setState({
-    homeTaskFilter: "running",
-    state: {
-      devices: busyDevices,
-      agents: [],
-      tasks: [],
-      pending_actions: [],
-      pending_confirms: [],
-      schedules: [],
-      playbooks: [],
-    },
-  });
-  renderHomeView(kpiHomeEl, async () => {});
-  const kpiNone = sliceBetween(kpiHomeEl.innerHTML, 'id="kpi-nodes"', 'id="kpi-schedules"');
-  assert.equal(kpiNone.includes("同时执行"), false);
-  assert.ok(kpiNone.includes("暂未接入 Agent"));
-
-  setState({
-    state: {
-      devices: busyDevices,
-      agents: [{ id: "dev-idle--claude", name: "Claude", kind: "device-worker", device_id: "dev-idle", enabled: false, online: false }],
-      tasks: [],
-      pending_actions: [],
-      pending_confirms: [],
-      schedules: [],
-      playbooks: [],
-    },
-  });
-  renderHomeView(kpiHomeEl, async () => {});
-  const kpiPaused = sliceBetween(kpiHomeEl.innerHTML, 'id="kpi-nodes"', 'id="kpi-schedules"');
-  assert.equal(kpiPaused.includes("同时执行"), false);
-  assert.ok(kpiPaused.includes("Agent 已暂停"));
-
-  setState({
-    state: {
-      devices: busyDevices,
-      agents: [
-        { id: "dev-idle--claude", name: "Claude", kind: "device-worker", device_id: "dev-idle", enabled: true, online: true },
-        { id: "dev-busy--codex", name: "Codex", kind: "device-worker", device_id: "dev-busy", enabled: true, online: false },
-      ],
-      tasks: [],
-      pending_actions: [],
-      pending_confirms: [],
-      schedules: [],
-      playbooks: [],
-    },
-  });
-  renderHomeView(kpiHomeEl, async () => {});
-  const kpiOnline = sliceBetween(kpiHomeEl.innerHTML, 'id="kpi-nodes"', 'id="kpi-schedules"');
-  assert.equal(kpiOnline.includes("同时执行"), false);
-  assert.ok(kpiOnline.includes("Agent 1/2 在线"));
-
-  // 3b) 0 台电脑 + 1 个独立云端 Agent / 全部离线组合状态
-  setState({
-    state: {
-      devices: [],
-      agents: [{ id: "muse", name: "Muse", kind: "cloud", enabled: true, online: true }],
-      tasks: [],
-      pending_actions: [],
-      pending_confirms: [],
-      schedules: [],
-      playbooks: [],
-    },
-  });
-  renderHomeView(kpiHomeEl, async () => {});
-  const kpiNoDev = sliceBetween(kpiHomeEl.innerHTML, 'id="kpi-nodes"', 'id="kpi-schedules"');
-  assert.equal(kpiNoDev.includes("同时执行"), false);
-  assert.ok(kpiNoDev.includes("0/0"));
-  assert.ok(kpiNoDev.includes("Agent 1/1 在线"));
-
-  setState({
-    state: {
-      devices: [{ id: "dev-off", name: "离线电脑", enabled: true, online: false, max_concurrent: 4, active_count: 0 }],
-      agents: [{ id: "dev-off--claude", name: "Claude", kind: "device-worker", device_id: "dev-off", enabled: true, online: false }],
-      tasks: [],
-      pending_actions: [],
-      pending_confirms: [],
-      schedules: [],
-      playbooks: [],
-    },
-  });
-  renderHomeView(kpiHomeEl, async () => {});
-  const kpiAllOffline = sliceBetween(kpiHomeEl.innerHTML, 'id="kpi-nodes"', 'id="kpi-schedules"');
-  assert.equal(kpiAllOffline.includes("同时执行"), false);
-  assert.ok(kpiAllOffline.includes("0/1"));
-  assert.ok(kpiAllOffline.includes("Agent 0/1 在线"));
+  // 3) 在线数只在助手与电脑页解释，首页不因闲置电脑暂停或离线报错。
+  for (const [devices, agents] of [
+    [busyDevices, []],
+    [busyDevices, devWorkers.map((agent) => ({ ...agent, enabled: false }))],
+    [busyDevices, devWorkers],
+    [[], []],
+    [busyDevices.map((device) => ({ ...device, online: false })), devWorkers],
+  ]) {
+    const home = mockContainer();
+    setState({ state: { devices, agents, tasks: [], threads: [], pending_actions: [], pending_confirms: [], schedules: [], playbooks: [] } });
+    renderHomeView(home, async () => {});
+    assert.doesNotMatch(home.innerHTML, /kpi-nodes|台电脑在线|同时执行|电脑离线|home-anomaly-strip/);
+  }
 
   // 4) 远端工具抽屉：只读提示不含「最多同时」
   const remoteWorker = {
@@ -4004,8 +3885,7 @@ test("Issue #117 Web 回归: 卡片不渲染 #skill/#tool 芯片、列表与派�
   assert.equal(cardWithTags.includes("#git"), false);
   assert.equal(cardWithTags.includes("#tool:bash"), false);
   assert.equal(cardWithTags.includes("+1"), false);
-  assert.ok(cardWithTags.includes("claude-opus-4-6"));
-  assert.ok(cardWithTags.includes("chip-thinking"));
+  assert.doesNotMatch(cardWithTags, /claude-opus-4-6|chip-thinking/);
 
   const cardNoModelNoThink = renderAgentCard({
     id: "bare-card",

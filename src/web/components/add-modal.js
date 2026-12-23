@@ -139,6 +139,10 @@ export function renderAddModal(root, refreshFn) {
       createdResult = null;
       setState({ showAddModal: null, activeTab: "agents" });
     });
+    root.querySelector("#btn-skip-add")?.addEventListener("click", () => {
+      createdResult = null;
+      setState({ showAddModal: null });
+    });
     return;
   }
 
@@ -295,7 +299,7 @@ export function renderAddModal(root, refreshFn) {
         const createdWebhookUrl = String(fd.get("webhook_url") || "").trim();
         createdResult = {
           kind: "agent",
-          title: `Agent「${res.agent.name}」已创建并立即激活`,
+          title: `助手「${res.agent.name}」已添加，等待首次连通`,
           token: res.token,
           copyLabel: createdMode === "mcp" ? "复制激活提示词" : "复制发给对方的接入提示词",
           copyText: res.onboarding_prompt,
@@ -390,7 +394,7 @@ function renderAgentForm(templates, activeTpl) {
 
       <details class="adv-details" ${activeTpl.id === "generic-http" || activeTpl.transport === "webhook" ? "open" : ""}>
         <summary>高级连接设置（已按模板自动填好）</summary>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px">
+        <div class="dispatch-grid-2" style="margin-top:8px">
           <label class="field">
             <span>英文代号（可留空自动生成）</span>
             <input type="text" name="id" value="${escapeHtml(activeTpl.default_id || "")}" placeholder="如 muse-leader" />
@@ -421,7 +425,7 @@ function renderAgentForm(templates, activeTpl) {
           <div class="muted" style="font-size:12px">创建后把接入提示词发给支持 MCP Events 的客户端（如 ChatGPT Dot），即可自动订阅 <span class="mono">inbox.task_ready</span> 实时接单，无需手动填回调网址或密钥；低频定时仅作事件保活与漏单兜底。</div>
         </div>
         <div id="agent-imessage-fields" class="hidden" style="margin-top:10px">
-          <div style="display:grid;grid-template-columns:1fr 1fr;align-items:end;gap:10px">
+          <div class="dispatch-grid-2" style="align-items:end">
             <label class="field">
               <span>由哪台 Mac 发送提醒</span>
               <select name="wake_via">
@@ -451,7 +455,7 @@ function renderAgentForm(templates, activeTpl) {
           <div class="muted" style="font-size:12px;margin-top:6px">只发简短提醒词，不含任务正文；可在该电脑的「设备设置」开启信息提醒并维护联系人白名单（对应 <span class="mono">AH_IMESSAGE_WAKE=1</span>）。</div>
         </div>
         <div id="agent-webhook-fields" class="${activeTpl.transport === "webhook" ? "" : "hidden"}" style="margin-top:10px">
-          <div style="display:grid;grid-template-columns:1fr 1fr;align-items:end;gap:10px">
+          <div class="dispatch-grid-2" style="align-items:end">
             <label class="field">
               <span>通知接收网址（Webhook URL，可先留空）</span>
               <input type="url" name="webhook_url" placeholder="${escapeHtml(activeTpl.webhook_url_placeholder || "https://...（可先留空，稍后在详情补填）")}" />
@@ -527,6 +531,13 @@ export function renderResultStep(res) {
   return `
     <div class="stack-md">
       <div class="pill pill-success">${escapeHtml(res.title)}</div>
+      <div class="add-step-strip" data-add-stage-strip>
+        <span class="add-step-item is-done">1. ${isDevice ? "凭据已生成" : "已添加"}</span>
+        <span class="add-step-sep">→</span>
+        <span class="add-step-item is-current">2. 待首次连通</span>
+        <span class="add-step-sep">→</span>
+        <span class="add-step-item">3. ${isDevice ? "发现工具后接单" : "发测试任务验证"}</span>
+      </div>
       ${
         res.webhookPending
           ? `<div class="muted card" style="padding:8px 12px;font-size:12px;background:var(--bg)">提示：尚未填写 Webhook 门铃地址。先把下方说明发给对方拿到 POST to / key，再点开该助手详情的「高级连接与运行设置」补填即可启用即时唤醒（补填前可先靠定时兜底接单）。</div>`
@@ -575,9 +586,12 @@ export function renderResultStep(res) {
             </div>
           `
       }
-      <div class="row-between">
+      <div class="row-between" style="flex-wrap:wrap;gap:8px">
         <button type="button" class="btn btn-primary" id="btn-copy-created">${escapeHtml(isMcpMode ? "复制激活提示词" : res.copyLabel)}</button>
-        <button type="button" class="btn btn-secondary" id="btn-finish-add">完成</button>
+        <div class="row" style="gap:8px">
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-skip-add">先跳过</button>
+          <button type="button" class="btn btn-secondary" id="btn-finish-add">去助手与电脑查看</button>
+        </div>
       </div>
     </div>
   `;

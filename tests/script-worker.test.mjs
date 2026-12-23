@@ -426,7 +426,7 @@ test("Hub integration: P0-1 metadata cleanup, remote guard, batch inputs guard, 
     const cardHtml = renderAgentCard(ag1, [], { compactInDevice: true });
     assert.match(cardHtml, /快捷命令/);
     assert.match(cardHtml, /运行/);
-    assert.match(cardHtml, /参数 2/);
+    assert.doesNotMatch(cardHtml, /参数 2/);
 
     // 拒绝控制键覆写、拒绝 model、拒绝非法参数、拒绝多目标混用 inputs（P2-2）
     assert.equal(

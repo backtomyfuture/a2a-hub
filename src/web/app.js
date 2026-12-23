@@ -9,11 +9,19 @@ import { renderScheduleModal, resetScheduleModalState } from "./components/sched
 import { renderSettingsDrawer, resetSettingsCache } from "./components/settings-drawer.js";
 import { mountLocalNodePanel } from "./components/local-node-panel.js";
 import { setState, store, subscribe } from "./state.js";
+import { computeHomeBadgeInfo } from "./home-view-model.js";
 import { uiIcon } from "./icons.js";
 import { classifySseRefresh, computeReconnectDelayMs } from "./live-sync.js";
 import { bindBackdropClose, showToast } from "./utils.js";
 import { renderAgentsView } from "./views/agents.js";
-import { renderHomeView } from "./views/home.js";
+import {
+  clearHomeTransientState,
+  renderHomeView,
+  resetHomePagingCache,
+  restoreHomeScrollPosition,
+  saveHomeScrollPosition,
+  updateHomeSyncBanner,
+} from "./views/home.js";
 import { isSchedulePanelOpen, renderSchedulesView } from "./views/schedules.js";
 import { renderThreadsView } from "./views/threads.js";
 
@@ -67,15 +75,23 @@ let lastRenderedDrawerKey = "";
 const staleTabs = new Set();
 
 async function refreshState({ refreshThread = true } = {}) {
+  const wasDisconnected = !store.pollConnected;
   // 在发起请求前清空已跳过标记，防止请求在途期间新跳过的视图事件在返回后被误清空
   staleTabs.clear();
   const data = await api.state();
   pollSeq = Math.max(pollSeq, Number(data.seq || 0));
+  if (wasDisconnected) resetHomePagingCache();
   const shouldFetchThread = Boolean(refreshThread && store.selectedThreadId && store.activeTab === "threads");
   const nextThreadDetail = shouldFetchThread
     ? await api.getThread(store.selectedThreadId).then((r) => r.thread).catch(() => null)
     : store.selectedThreadDetail;
-  setState({ state: data, selectedThreadDetail: nextThreadDetail });
+  setState({
+    state: data,
+    selectedThreadDetail: nextThreadDetail,
+    hasSyncedOnce: true,
+    lastSyncedAt: Date.now(),
+    pollConnected: true,
+  });
 }
 
 function scheduleRefreshState({ refreshThread = false } = {}) {
@@ -115,9 +131,16 @@ function renderAll() {
     btn.classList.toggle("active", btn.getAttribute("data-tab") === store.activeTab);
   });
 
-  const actionCount = (store.state?.pending_actions?.length || 0) + (store.state?.pending_confirms?.length || 0);
-  actionBadge.textContent = String(actionCount);
-  actionBadge.classList.toggle("hidden", actionCount === 0);
+  const badge = store.state
+    ? computeHomeBadgeInfo(store.state, {
+        pollConnected: store.pollConnected,
+        hasSyncedOnce: store.hasSyncedOnce !== false,
+        lastSyncedAt: store.lastSyncedAt || 0,
+      })
+    : { count: 0, text: "", title: "" };
+  actionBadge.textContent = badge.text || String(badge.count || 0);
+  actionBadge.title = badge.title || "";
+  actionBadge.classList.toggle("hidden", badge.count === 0);
 
   if (store.pollConnected) {
     livePill.innerHTML = `<span class="dot dot-online"></span><span class="btn-label">实时同步</span>`;
@@ -134,16 +157,25 @@ function renderAll() {
   const tabChanged = store.activeTab !== lastRenderedMainTab;
   const editingInSchedulePanel = store.activeTab === "schedules" && isSchedulePanelOpen() && !tabChanged;
 
+  if (tabChanged && lastRenderedMainTab === "home") {
+    saveHomeScrollPosition();
+  }
+
   if (tabChanged || (!editingInMain && !editingInSchedulePanel)) {
     lastRenderedMainTab = store.activeTab;
     if (tabChanged && staleTabs.has(store.activeTab)) {
       staleTabs.delete(store.activeTab);
       scheduleRefreshState({ refreshThread: store.activeTab === "threads" });
     }
-    if (store.activeTab === "home") renderHomeView(mainEl, refreshState);
-    else if (store.activeTab === "agents") renderAgentsView(mainEl, refreshState);
+    if (store.activeTab === "home") {
+      renderHomeView(mainEl, refreshState);
+      if (tabChanged) restoreHomeScrollPosition();
+    } else if (store.activeTab === "agents") renderAgentsView(mainEl, refreshState);
     else if (store.activeTab === "threads") renderThreadsView(mainEl, refreshState);
     else if (store.activeTab === "schedules") renderSchedulesView(mainEl, refreshState);
+  } else if (editingInMain && store.activeTab === "home") {
+    // 正在首页输入时原地更新断线/截断横幅和按钮禁用态，不重建输入框打断 IME。
+    updateHomeSyncBanner(mainEl);
   }
 
   const nextDrawerKey = store.showLocalNodeDrawer
@@ -246,16 +278,23 @@ async function startLongPollLoop(gen = liveSyncGen) {
     try {
       const res = await api.poll(pollSeq, 30);
       if (!pollingStarted || gen !== liveSyncGen || eventStreamHandle) return;
-      if (!store.pollConnected) setState({ pollConnected: true });
-      if (res?.woke || Number(res?.seq || 0) > pollSeq) {
-        pollSeq = Number(res.seq || pollSeq);
+      const wasDisconnected = !store.pollConnected;
+      if (wasDisconnected) {
+        resetHomePagingCache();
+        setState({ pollConnected: true });
+      }
+      // 恢复连接后无条件重新核对一次状态（即便 seq 未变，在线态或审批状态也可能已过期）
+      if (wasDisconnected || res?.woke || Number(res?.seq || 0) > pollSeq) {
+        pollSeq = Math.max(pollSeq, Number(res?.seq || 0));
         await refreshState();
       }
     } catch (err) {
       if (!pollingStarted || gen !== liveSyncGen || eventStreamHandle) return;
       if (err?.status === 401) {
+        stopLiveSync();
+        clearHomeTransientState();
+        setState({ state: null, hasSyncedOnce: false, lastSyncedAt: 0 });
         loginOverlay.classList.remove("hidden");
-        pollingStarted = false;
         return;
       }
       setState({ pollConnected: false });
@@ -290,12 +329,14 @@ function openEventStream() {
       // SSE 恢复后立即停掉降级中的长轮询，防止双通道重复拉流
       pollingStarted = false;
       const wasDisconnected = !store.pollConnected;
-      if (wasDisconnected) setState({ pollConnected: true });
-      const nextSeq = Number(payload?.seq || 0);
-      if (nextSeq > pollSeq) {
-        pollSeq = nextSeq;
-        if (wasDisconnected) scheduleRefreshState({ refreshThread: true });
+      if (wasDisconnected) {
+        resetHomePagingCache();
+        setState({ pollConnected: true });
       }
+      const nextSeq = Number(payload?.seq || 0);
+      if (nextSeq > pollSeq) pollSeq = nextSeq;
+      // 重连恢复后无论 seq 是否变化均自动核对，防止漏掉仅依赖时间/内存态的变化或过期审批
+      if (wasDisconnected) scheduleRefreshState({ refreshThread: true });
     },
     onDelta: (payload) => {
       if (gen !== liveSyncGen) return;
@@ -329,6 +370,9 @@ function openEventStream() {
       void api.session().then((sess) => {
         if (gen !== liveSyncGen || eventStreamHandle) return;
         if (sess?.auth_required && !sess?.authenticated) {
+          stopLiveSync();
+          clearHomeTransientState();
+          setState({ state: null, hasSyncedOnce: false, lastSyncedAt: 0 });
           loginOverlay.classList.remove("hidden");
           return;
         }
@@ -461,6 +505,7 @@ loginForm?.addEventListener("submit", async (e) => {
   const token = document.getElementById("login-token-input")?.value?.trim();
   try {
     await api.login(token);
+    clearHomeTransientState();
     await bootApp();
     showToast("登录成功");
   } catch (err) {
@@ -472,7 +517,8 @@ loginForm?.addEventListener("submit", async (e) => {
 logoutBtn?.addEventListener("click", async () => {
   await api.logout().catch(() => {});
   stopLiveSync();
-  setState({ state: null });
+  clearHomeTransientState();
+  setState({ state: null, hasSyncedOnce: false, lastSyncedAt: 0 });
   await bootApp();
 });
 
