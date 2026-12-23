@@ -374,6 +374,14 @@ function inRun(item, runId) {
   return !itemRun || itemRun === runId;
 }
 
+function extractErrorText(val) {
+  if (typeof val === "string") return val.trim();
+  if (val && typeof val === "object") {
+    return String(val.message || val.text || val.error || "").trim();
+  }
+  return "";
+}
+
 function lastAssistantText(readRes, runId = "") {
   const items = Array.isArray(readRes?.items) ? readRes.items : [];
   for (let i = items.length - 1; i >= 0; i -= 1) {
@@ -589,23 +597,64 @@ export class T3McpTransport {
         const slice = Math.max(1, Math.min(T3_MCP_WAIT_SLICE_MS, remaining()));
 
         if (settling) {
+          const waitedRunId = this.currentRunId;
           const settled = await waitCall({
             threadId,
-            runId: this.currentRunId,
+            runId: waitedRunId,
             timeoutMs: slice,
             untilDelegatedWorkSettled: true,
           });
+          // 等待期间 currentRunId 被 restart 切走：忽略旧 run 的超时或结算结果，回到新 run 继续等。
+          if (this.currentRunId !== waitedRunId) {
+            settling = false;
+            completedRun = null;
+            continue;
+          }
           if (settled?.timedOut) {
             // 子 Agent 唤醒期间也可能出现待回答请求，必须每片检查，否则会拖到总超时。
             if (await hasPendingRequest()) return needsInput();
             continue;
           }
-          const output = settled?.output !== undefined ? settled.output : completedRun?.output;
-          return {
+          const resultRun = settled?.resultRun && typeof settled.resultRun === "object" ? settled.resultRun : null;
+          const topRunId = String(settled?.runId || "").trim();
+          const finalRunId = String(resultRun?.runId || topRunId || waitedRunId || "").trim();
+          const status = String(resultRun?.status || settled?.status || "completed").trim();
+          const statusLower = status.toLowerCase();
+          const isCompleted = statusLower === "completed";
+          const sameRun = !finalRunId || !waitedRunId || finalRunId === waitedRunId;
+          if (finalRunId) this.currentRunId = finalRunId;
+          if (statusLower === "waiting" || statusLower === "needs_input") {
+            return needsInput({
+              ...(finalRunId ? { runId: finalRunId } : {}),
+              ...(resultRun?.output !== undefined ? { output: resultRun.output } : {}),
+            });
+          }
+          // T3 0.1.17 的 settle 顶层 runId 仍是原轮，但 output 是整个任务的权威结果；仅失败时不带旧输出。
+          const output = isCompleted
+            ? resultRun?.output !== undefined
+              ? resultRun.output
+              : settled?.output !== undefined
+                ? settled.output
+                : sameRun
+                  ? completedRun?.output
+                  : undefined
+            : undefined;
+          const topMatchesResultRun = topRunId ? topRunId === finalRunId : sameRun;
+          const error = resultRun?.error !== undefined
+            ? resultRun.error
+            : topMatchesResultRun
+              ? settled?.error
+              : undefined;
+          const ret = {
             ...settled,
-            ...(output !== undefined ? { output } : {}),
-            status: String(settled?.resultRun?.status || settled?.status || "completed"),
+            ...(finalRunId ? { runId: finalRunId } : {}),
+            status,
           };
+          if (output !== undefined) ret.output = output;
+          else delete ret.output;
+          if (error !== undefined) ret.error = error;
+          else delete ret.error;
+          return ret;
         }
 
         const waitedRunId = this.currentRunId;
@@ -776,7 +825,7 @@ export class T3McpTransport {
         };
       }
 
-      const finalRunId = String(this.currentRunId || waited?.runId || "");
+      const finalRunId = String(waited?.resultRun?.runId || waited?.runId || this.currentRunId || "").trim();
       const readRes = await this.client.callTool(
         "t3_thread_read",
         { threadId, view: "messages", limit: 100, maxCharsPerItem: 20000, runLimit: 1 },
@@ -784,7 +833,10 @@ export class T3McpTransport {
       ).catch(() => null);
       const thread = readRes?.thread || {};
       const reply = lastAssistantText(readRes, finalRunId);
-      const errText = lastErrorText(readRes, finalRunId);
+      const errText =
+        lastErrorText(readRes, finalRunId) ||
+        extractErrorText(waited?.resultRun?.error) ||
+        extractErrorText(waited?.error);
       const status = waited?.needsInput ? "waiting" : String(waited?.status || thread.status || "").trim();
       const actualModel =
         thread.providerInstanceId && thread.model
