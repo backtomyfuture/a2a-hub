@@ -4,6 +4,9 @@
 
 import { clampTimeoutSec, controlKeysIn, sanitizeSlug } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
+import { sliceCodePoints } from "./event-hooks.mjs";
+import { extractDeliverables } from "./receipt.mjs";
+import { collectTaskDeliverables, formatDeliverablesLine } from "./task-present.mjs";
 import { STEP_KEY_CATEGORY_MAP, VALID_TASK_CATEGORIES } from "./telemetry.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
 import { validateWorkspaceName } from "./workspace.mjs";
@@ -104,7 +107,7 @@ const FORBIDDEN_GATE_PATH_SEGMENTS = new Set(["__proto__", "prototype", "constru
 const MAX_GATE_PATH_DEPTH = 8;
 export const MAX_NOTIFY_TITLE_LEN = 120;
 const MAX_NOTIFY_MESSAGE_LEN = 400;
-export const VALID_NOTIFY_MODES = new Set(["errors_only", "receipt", "rule"]);
+export const VALID_NOTIFY_MODES = new Set(["errors_only", "always", "receipt", "rule"]);
 export const VALID_NOTIFY_URGENCIES = new Set(["none", "low", "normal", "high", "urgent"]);
 const URGENCY_RANK = { none: 0, low: 1, normal: 2, high: 3, urgent: 4 };
 
@@ -243,22 +246,26 @@ export function stripMarkdownText(raw) {
   return s.replace(/\s+/g, " ").trim();
 }
 
-// 推送外部通知前先做预截断（防大载荷拖慢事件循环）与凭据脱敏，再清理 Markdown 格式符号、压平单行并截断，
-// 防止 stderr 中的 Token 外发到飞书/Telegram，也避免手机推送露出裸 ** / ### / | 符号。
+// 推送外部通知前先做预截断（防大载荷拖慢事件循环）与凭据脱敏，再清理 Markdown 格式符号、压平单行并按码点截断，
+// 防止 stderr/摘要中的 Token 或 URL 凭据外发到飞书/Telegram，也避免手机推送露出裸 ** / ### / | 符号或半个 emoji。
 export function sanitizeAlertDetail(raw, maxLen = 160) {
   const limit = Number.isFinite(Number(maxLen)) && Number(maxLen) > 0 ? Math.trunc(Number(maxLen)) : 160;
   const rawStr = String(raw ?? "");
   const preCap = Math.max(limit * 8, 2048);
-  const bounded = rawStr.length > preCap ? rawStr.slice(0, preCap) : rawStr;
+  const bounded = rawStr.length > preCap ? sliceCodePoints(rawStr, preCap) : rawStr;
   const redacted = bounded
     .replace(/\r\n?/g, "\n")
+    .replace(/(https?:\/\/)[^/\s?#]+@/gi, "$1[REDACTED]@")
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
     .replace(/\bah_[A-Za-z0-9_-]+/g, "ah_[REDACTED]")
-    .replace(/([?&](?:token|access_token|api_key|key|secret|password)=)[^&\s]+/gi, "$1[REDACTED]")
-    .replace(/((?:token|api_key|secret|password)\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
+    .replace(
+      /([?&;](?:token|access_token|refresh_token|api_key|apikey|key|secret|client_secret|password|pwd|sig|signature|x-amz-signature|x-amz-security-token|auth|authorization|jwt)=)[^&\s;#]+/gi,
+      "$1[REDACTED]"
+    )
+    .replace(/((?:token|api_key|secret|password|pwd)\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
   const flat = stripMarkdownText(redacted);
-  if (flat.length <= limit) return flat;
-  return `${flat.slice(0, limit)}…`;
+  if (Array.from(flat).length <= limit) return flat;
+  return `${sliceCodePoints(flat, limit)}…`;
 }
 
 export function validateSafeFieldPath(rawField, { ruleName = "gate_rule", fieldName = "field", errorCode = "invalid_gate_rule" } = {}) {
@@ -867,10 +874,52 @@ export function evaluateReceiptNotify(tasks = [], { store = null } = {}) {
   };
 }
 
+const SENSITIVE_URL_PARAM_RE =
+  /(?:^|[_-])(?:token|secret|sig|signature|auth|authorization|key|apikey|pass|passwd|password|pwd|cred|credential|jwt|session|cookie)(?:$|[_-])|token|secret|signature|password|credential|apikey/i;
+const SENSITIVE_URL_VAL_RE =
+  /^(?:ah_[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]+|sk-[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|bearer\s+)/i;
+const SENSITIVE_URL_EMBEDDED_RE =
+  /(?:(?:^|[?&;#])(?:token|access_token|refresh_token|secret|client_secret|sig|signature|x-amz-signature|x-amz-security-token|auth|authorization|key|api_key|apikey|pass|passwd|password|pwd|cred|credential|jwt|session)\s*=|https?:\/\/[^/\s?#]+@|(?:ah_|gh[pousr]_|github_pat_|glpat-|AIza[A-Za-z0-9_-]{16}|xox[baprs]-|sk-)[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/i;
+
+// 严格按 WHATWG URL 清洗外发通知交付物链接：剥离 userinfo 凭据、删除敏感 query/fragment（含分号参数与嵌套凭据），超长整条放弃以免截成死链。
+export function sanitizeDeliverableUrl(raw, maxLen = 240) {
+  const cleaned = String(raw ?? "")
+    .replace(/[\r\n\t\u0000-\u001f\u007f\u0080-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]+/g, "")
+    .trim();
+  if (!cleaned) return "";
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    return "";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  parsed.username = "";
+  parsed.password = "";
+  for (const [k, v] of [...parsed.searchParams.entries()]) {
+    const valStr = String(v || "").trim();
+    // 对含分号分隔参数（如 ?a=1;token=x）或嵌套 URL 凭据（如 ?next=https://u:p@...）一并剔除
+    if (
+      SENSITIVE_URL_PARAM_RE.test(k) ||
+      SENSITIVE_URL_VAL_RE.test(valStr) ||
+      SENSITIVE_URL_EMBEDDED_RE.test(valStr)
+    ) {
+      parsed.searchParams.delete(k);
+    }
+  }
+  if (parsed.hash && SENSITIVE_URL_EMBEDDED_RE.test(parsed.hash)) {
+    parsed.hash = "";
+  }
+  const out = parsed.toString();
+  if (out.length > maxLen) return "";
+  return out;
+}
+
 // 统一终态通知评估入口（供 WorkflowService._completeRun 与 CoordinatorService 共用，保持单引擎一致性）。
 export function evaluateScheduleNotification({
   schedule = null,
   sinkTasks = [],
+  allTasks = null,
   finalSummary = "",
   earlyStopped = false,
   store = null,
@@ -906,6 +955,106 @@ export function evaluateScheduleNotification({
       reason: "no_schedule",
       suppressed: false,
       notifyExtra: {},
+    };
+  }
+
+  if (mode === "always") {
+    const primaryTasks = Array.isArray(sinkTasks) ? sinkTasks.filter(Boolean) : [];
+    const candidateTasks = [];
+    const seenTaskIds = new Set();
+    const pushTasks = (list) => {
+      for (const t of Array.isArray(list) ? list : []) {
+        if (!t) continue;
+        if (t.id) {
+          if (seenTaskIds.has(t.id)) continue;
+          seenTaskIds.add(t.id);
+        }
+        candidateTasks.push(t);
+      }
+    };
+    pushTasks(primaryTasks);
+    pushTasks(allTasks);
+
+    // 仅剥离中台 WorkflowService._formatTaskHandoffBody 自动拼接的精确「交付物：...」行，保留 Agent 正文自写的交付物说明
+    const autoDelivLines = new Set(primaryTasks.map((t) => formatDeliverablesLine(t)).filter(Boolean));
+    const summaryWithoutAutoDeliv = String(finalSummary || "")
+      .split(/\r?\n/)
+      .filter((line) => !autoDelivLines.has(line.trim()))
+      .join("\n");
+    const rawSummary = sanitizeAlertDetail(summaryWithoutAutoDeliv, 240);
+
+    const safeDelivs = [];
+    const seenUrls = new Set();
+    const pushDeliverable = (d) => {
+      if (safeDelivs.length >= 2) return;
+      const cleanUrl = sanitizeDeliverableUrl(d?.url, 240);
+      if (!cleanUrl || seenUrls.has(cleanUrl)) return;
+      seenUrls.add(cleanUrl);
+      const label = sanitizeAlertDetail(d?.title || d?.type || d?.kind || "链接", 40) || "链接";
+      safeDelivs.push({ label, url: cleanUrl });
+    };
+    // 优先取显式结构化 deliverables（末端任务优先，其次整轮/整链任务），不足 2 条再从正文提取标准 PR/Issue/Commit 交付物链接
+    for (const t of candidateTasks) {
+      for (const d of collectTaskDeliverables(t)) {
+        pushDeliverable(d);
+        if (safeDelivs.length >= 2) break;
+      }
+      if (safeDelivs.length >= 2) break;
+    }
+    if (safeDelivs.length < 2) {
+      for (const t of candidateTasks) {
+        const textPool = [t?.receipt?.text, t?.receipt?.summary].filter(Boolean).join("\n");
+        if (!textPool) continue;
+        for (const d of extractDeliverables(textPool)) {
+          pushDeliverable(d);
+          if (safeDelivs.length >= 2) break;
+        }
+        if (safeDelivs.length >= 2) break;
+      }
+    }
+
+    const MAX_ALWAYS_BODY = 360;
+    let summaryPart = rawSummary || (safeDelivs.length ? "" : "任务已完成（无摘要正文）");
+    const chosenDelivs = [];
+    const buildDelivBlock = (items) =>
+      items.length ? `交付物:\n${items.map((d) => `- ${d.label}: ${d.url}`).join("\n")}` : "";
+
+    // 整条装不下则省略该条链接，绝不从 URL 中间截断成死链
+    for (const d of safeDelivs) {
+      const nextItems = [...chosenDelivs, d];
+      const nextDelivBlock = buildDelivBlock(nextItems);
+      if (nextDelivBlock.length > MAX_ALWAYS_BODY) continue;
+      const joined = [summaryPart, nextDelivBlock].filter(Boolean).join("\n");
+      if (joined.length <= MAX_ALWAYS_BODY) {
+        chosenDelivs.push(d);
+        continue;
+      }
+      const availForSummary = MAX_ALWAYS_BODY - nextDelivBlock.length - 1;
+      if (!summaryPart || availForSummary >= 61) {
+        if (summaryPart) summaryPart = sanitizeAlertDetail(summaryWithoutAutoDeliv, availForSummary - 1);
+        chosenDelivs.push(d);
+      }
+    }
+
+    const delivBlock = buildDelivBlock(chosenDelivs);
+    const bodyText = [summaryPart, delivBlock].filter(Boolean).join("\n") || "任务已完成（无摘要正文）";
+    return {
+      mode: "always",
+      matched: true,
+      source: "always",
+      urgency: "normal",
+      capped_urgency: false,
+      title: "",
+      body: bodyText,
+      bark: null,
+      reason: "always",
+      suppressed: false,
+      notifyExtra: {
+        notify_matched: true,
+        notify_urgency: "normal",
+        notify_message: summaryPart,
+        ...(chosenDelivs.length ? { notify_deliverables: chosenDelivs } : {}),
+      },
     };
   }
 

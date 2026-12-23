@@ -210,7 +210,11 @@ function renderAvatarChain(sch, agentMap) {
 function renderStepChip(sch) {
   if (sch.driver !== "hub") return "";
   const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
-  const notifyBadge = tpl.notify_rule ? `<span class="tag-subtle">条件提醒</span>` : "";
+  const notifyBadge = tpl.notify_rule
+    ? `<span class="tag-subtle">条件提醒</span>`
+    : tpl.notify_mode === "always"
+      ? `<span class="tag-subtle">每次提醒</span>`
+      : "";
   if (tpl.coordinator?.enabled) {
     return `<span class="chip chip-hub">负责人协作</span>${notifyBadge}`;
   }
@@ -243,7 +247,7 @@ function renderScheduleRow(sch, agentMap, { showDriverTag = false } = {}) {
   const lastRun = sch.last_run;
   const isErr = sch.health === "failing" || sch.health === "missed" || sch.health === "attention";
   const rawPeriodTip = isEvent
-    ? `Webhook 事件推送 · 防抖 ${Number(trig.debounce_sec || 0)}s (${trig.debounce_mode === "sliding" ? "滑动" : "固定"}) · 去重 ${Number(trig.dedup_window_sec || 0)}s · 最长等待 ${Number(trig.max_wait_sec || 600)}s`
+    ? `Webhook 事件推送 · 防抖 ${Number(trig.debounce_sec || 0)}s (${trig.debounce_mode === "sliding" ? "滑动" : "固定"}) · 去重 ${Number(trig.dedup_window_sec || 0)}s · 最长等待 ${Number(trig.max_wait_sec || 3600)}s`
     : `${sch.cron_expr || formatInterval(sch.interval_min)} · ${sch.timezone || "Asia/Shanghai"}`;
   const humanLabel = formatHumanSchedule(sch);
   const errSnippet = lastRun?.error_message || (sch.missed ? `已超过预期窗口未收到打卡` : "");

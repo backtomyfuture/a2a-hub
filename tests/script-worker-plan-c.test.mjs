@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,7 +17,7 @@ import {
   resolveUrgencyChannelOptions,
   sanitizeChannelError,
 } from "../src/core/notifier.mjs";
-import { normalizeNotifyRule, sanitizeAlertDetail } from "../src/core/playbooks.mjs";
+import { evaluateScheduleNotification, normalizeNotifyRule, sanitizeAlertDetail, sanitizeDeliverableUrl } from "../src/core/playbooks.mjs";
 import { isScriptWorker } from "../src/core/script-worker.mjs";
 import { TaskService } from "../src/core/task-service.mjs";
 import { WorkflowService } from "../src/core/workflow-service.mjs";
@@ -976,6 +977,373 @@ test("红队回归: 自报 worker_kind 防绕过、ReDoS 压力矩阵、审计�
     assert.equal((await badJsonRes.json()).error, "invalid_json");
   } finally {
     await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("notify_mode always: deliverables, workflow/coord, early_stop silent, conflict/PATCH, MCP, and Web UI", async () => {
+  // 1) Web form & drawer checks
+  const alwaysDraft = createHubFormDraft({
+    prefill: {
+      name: "PR 闭环提醒",
+      input_text: "完成 PR",
+      trigger: { type: "event" },
+      steps: [{ name: "开发", agents: ["mba--dev"] }],
+      notify_mode: "always",
+    },
+  });
+  assert.equal(alwaysDraft.notifyMode, "always");
+  assert.equal(alwaysDraft.eventTrigger.maxWaitSec, "3600");
+  const alwaysHtml = renderHubNotifyRuleSection(alwaysDraft);
+  assert.match(alwaysHtml, /data-sch-notify-mode="always"/);
+  assert.match(alwaysHtml, /每次完成都提醒/);
+  const alwaysPayload = buildHubSchedulePayload(alwaysDraft);
+  assert.equal(alwaysPayload.task_template.notify_mode, "always");
+  assert.equal(alwaysPayload.task_template.notify_rule, undefined);
+  assert.equal(alwaysPayload.task_template.trigger.max_wait_sec, 3600);
+
+  // maxWaitSec=86400 allowed, 86401 rejected
+  alwaysDraft.eventTrigger.maxWaitSec = "86400";
+  assert.equal(buildHubSchedulePayload(alwaysDraft).task_template.trigger.max_wait_sec, 86400);
+  alwaysDraft.eventTrigger.maxWaitSec = "86401";
+  assert.throws(() => buildHubSchedulePayload(alwaysDraft), /86400/);
+
+  const auditHtml = renderNotifyAuditCardHtml(
+    { id: "s1", driver: "hub", task_template: { notify_mode: "always" } },
+    { notify_audit: { mode: "always", matched: true, source: "always", urgency: "normal", reason: "always", delivery: { status: "sent" } } }
+  );
+  assert.match(auditHtml, /每次完成都提醒/);
+
+  // 2) Full runtime tests: workflow, early_stop, coordinator + deliverables, conflict, PATCH clear, MCP
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-always-notify-"));
+  const ownerToken = "ah_always_owner";
+  const sentAlerts = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith("https://notify.always.test/")) {
+      sentAlerts.push(JSON.parse(init.body));
+      return { ok: true, status: 200, text: async () => "ok" };
+    }
+    return origFetch(url, init);
+  };
+
+  let rt = null;
+  try {
+    rt = await startHubRuntime({
+      configDir: dir,
+      listen: "127.0.0.1:0",
+      withDeviceDaemon: false,
+      env: { AH_API_TOKEN: ownerToken, AH_NOTIFY_WEBHOOK: "https://notify.always.test/hook", AH_NOTIFY_ON: "action" },
+    });
+    const owner = {
+      async req(method, p, body) {
+        const res = await origFetch(`${rt.url}${p}`, {
+          method,
+          headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+        return { status: res.status, json: await res.json() };
+      },
+    };
+    const wReg = await owner.req("POST", "/api/v1/agents", { id: "w-always", name: "Worker Always", role: "worker", platform: "generic-http" });
+    const lReg = await owner.req("POST", "/api/v1/agents", { id: "leader-always", name: "Leader Always", role: "leader", platform: "muse" });
+    assert.ok(wReg.status >= 200 && wReg.status < 300);
+    assert.ok(lReg.status >= 200 && lReg.status < 300);
+
+    // 互斥校验：always + notify_rule -> 400 notify_mode_conflict
+    const conflictRes = await owner.req("POST", "/api/v1/schedules", {
+      id: "always-conflict",
+      name: "Conflict",
+      cron_expr: "0 9 * * *",
+      task_template: { to: "w-always", notify_mode: "always", notify_rule: { op: "always" } },
+    });
+    assert.equal(conflictRes.status, 400);
+    assert.equal(conflictRes.json.error, "notify_mode_conflict");
+
+    // PATCH 从 rule 切换到 always 且不传 notify_rule -> 自动清除旧规则
+    const ruleSch = await owner.req("POST", "/api/v1/schedules", {
+      id: "rule-to-always",
+      name: "Rule to Always",
+      cron_expr: "0 9 * * *",
+      task_template: { to: "w-always", notify_mode: "rule", notify_rule: { source: "text", op: "contains", value: "ok" } },
+    });
+    assert.ok(ruleSch.status >= 200 && ruleSch.status < 300);
+    const patched = await owner.req("PUT", "/api/v1/schedules/rule-to-always", { notify_mode: "always" });
+    assert.equal(patched.status, 200);
+    assert.equal(patched.json.schedule.task_template.notify_mode, "always");
+    assert.equal(patched.json.schedule.task_template.notify_rule, undefined);
+
+    // Workflow 正常完成 -> 推送并附带 http/https deliverables，忽略 hub://files/ 与非法 URL，且写入 notify_audit
+    const wfSch = await owner.req("POST", "/api/v1/schedules", {
+      id: "wf-always",
+      name: "WF Always",
+      cron_expr: "0 9 * * *",
+      task_template: {
+        steps: [
+          { name: "关卡", agents: ["w-always"], gate: true, instruction: "检查" },
+          { name: "执行", agents: ["w-always"], instruction: "交付" },
+        ],
+        notify_mode: "always",
+      },
+    });
+    assert.ok(wfSch.status >= 200 && wfSch.status < 300);
+    const wfRun1 = rt.schedules.triggerHubSchedule("wf-always", { actor: { kind: "owner", id: "owner" } });
+    const tStep0 = wfRun1.tasks[0];
+    rt.taskService.claimTaskById(tStep0.id, { claimant: "w-always" });
+    rt.taskService.complete(tStep0.id, { actorId: "w-always", summary: "ok", flowAction: "continue" });
+    const tStep1 = rt.store.listTasks({ context_id: wfRun1.context_id }).find((t) => t.id !== tStep0.id);
+    rt.taskService.claimTaskById(tStep1.id, { claimant: "w-always" });
+    rt.taskService.complete(tStep1.id, {
+      actorId: "w-always",
+      summary: "已完成修复并提交 PR",
+      deliverables: [
+        { type: "pr", title: "PR #180 修复", url: "https://github.com/org/repo/pull/180" },
+        { type: "artifact", title: "内部交接", url: "hub://files/0123456789abcdef0123" },
+        { type: "link", title: "文档", url: "https://example.com/doc" },
+        { type: "link", title: "第三条超上限", url: "https://example.com/doc3" },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(sentAlerts.length, 1);
+    assert.match(sentAlerts[0].body, /已完成修复并提交 PR/);
+    assert.match(sentAlerts[0].body, /https:\/\/github\.com\/org\/repo\/pull\/180/);
+    assert.match(sentAlerts[0].body, /https:\/\/example\.com\/doc/);
+    assert.doesNotMatch(sentAlerts[0].body, /hub:\/\/files\//);
+    assert.doesNotMatch(sentAlerts[0].body, /doc3/);
+    const wfAudit = rt.store.getWorkflowRun(wfRun1.workflow_run.id).notify_audit;
+    assert.equal(wfAudit.mode, "always");
+    assert.equal(wfAudit.matched, true);
+    assert.equal(wfAudit.source, "always");
+    assert.equal(wfAudit.urgency, "normal");
+    assert.equal(wfAudit.delivery.status, "sent");
+
+    // Workflow 早退静默 -> 不推送
+    const wfRun2 = rt.schedules.triggerHubSchedule("wf-always", { actor: { kind: "owner", id: "owner" } });
+    const tEarly = wfRun2.tasks[0];
+    rt.taskService.claimTaskById(tEarly.id, { claimant: "w-always" });
+    rt.taskService.complete(tEarly.id, { actorId: "w-always", summary: "无需处理", flowAction: "stop" });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sentAlerts.length, 1, "early_stopped 即使在 always 模式下也不得推送");
+    const earlyAudit = rt.store.getWorkflowRun(wfRun2.workflow_run.id).notify_audit;
+    assert.equal(earlyAudit.matched, false);
+    assert.equal(earlyAudit.reason, "early_stopped");
+
+    // Coordinator 正常完成 -> 推送并附带 deliverables
+    const coordSch = await owner.req("POST", "/api/v1/schedules", {
+      id: "coord-always",
+      name: "Coord Always",
+      cron_expr: "0 9 * * *",
+      task_template: {
+        steps: [{ name: "负责人", agents: ["leader-always"], instruction: "协作处理" }],
+        coordinator: { enabled: true, allowed_agents: ["w-always"] },
+        notify_mode: "always",
+      },
+    });
+    assert.ok(coordSch.status >= 200 && coordSch.status < 300);
+    const cRun = rt.schedules.triggerHubSchedule("coord-always", { actor: { kind: "owner", id: "owner" } });
+    const cRoot = cRun.tasks[0];
+    rt.taskService.claimTaskById(cRoot.id, { claimant: "leader-always" });
+    rt.taskService.complete(cRoot.id, {
+      actorId: "leader-always",
+      summary: "负责人已完成验收",
+      deliverables: [{ type: "pr", title: "PR #190", url: "https://github.com/org/repo/pull/190" }],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sentAlerts.length, 2);
+    assert.match(sentAlerts[1].body, /负责人已完成验收/);
+    assert.match(sentAlerts[1].body, /https:\/\/github\.com\/org\/repo\/pull\/190/);
+
+    // MCP a2a_create_schedule 支持 notify_mode: "always"
+    const oauthClient = rt.store.createOAuthClient({
+      clientName: "Always Notify MCP Test",
+      redirectUris: ["http://127.0.0.1:41998/callback"],
+    });
+    const mcpToken = `ah_oa_${crypto.randomBytes(24).toString("base64url")}`;
+    const mcpRefresh = `ah_or_${crypto.randomBytes(24).toString("base64url")}`;
+    const grantNow = Date.now();
+    rt.store.createOAuthGrant({
+      clientId: oauthClient.client_id,
+      clientName: "Always Notify MCP Test",
+      actorId: "leader-always",
+      accessTokenHash: hashToken(mcpToken),
+      accessTokenExpiresAt: grantNow + 3600_000,
+      refreshTokenHash: hashToken(mcpRefresh),
+      refreshTokenExpiresAt: grantNow + 86400_000,
+      now: grantNow,
+    });
+    const mcpRes = await origFetch(`${rt.url}/api/v1/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${mcpToken}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "a2a_create_schedule",
+          arguments: {
+            schedule_id: "mcp-always",
+            name: "MCP Always",
+            cron_expr: "0 10 * * *",
+            to: "w-always",
+            notify_mode: "always",
+          },
+        },
+      }),
+    });
+    assert.equal(mcpRes.status, 200);
+    const mcpBody = await mcpRes.json();
+    assert.equal(mcpBody.error, undefined);
+    assert.equal(Boolean(mcpBody.result.isError), false);
+    assert.equal(rt.store.getSchedule("__hub__", "mcp-always").task_template.notify_mode, "always");
+
+    // 3) Adversarial regressions for notify_mode=always:
+    //    - URL userinfo & sensitive query/fragment stripping
+    //    - 2nd link never swallowed, Markdown path /_next_/ preserved, >240 URL omitted whole
+    //    - Multi-step workflow & Coordinator subtask deliverables + long-text PR extraction + empty summary fallback
+    //    - Agent self-written "交付物：" line preserved; PUT " ALWAYS " clears old notify_rule
+    assert.equal(sanitizeDeliverableUrl("https://bob:s3cr3t@host.example.com/path/to/pr"), "https://host.example.com/path/to/pr");
+    assert.equal(
+      sanitizeDeliverableUrl(
+        "https://ci.example.com/a/_next_/b?token=t1&job=7&auth=a1&sig=s1&x-amz-signature=amz&client_secret=cs&refresh_token=rt&X-Amz-Security-Token=st&pwd=p1&g=AIzaSy12345678901234567890&gl=glpat-abcdef&sl=xoxb-123-456&j=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sigval&semi=1;token=x&next=https://u:p@evil.com/#/reset?pwd=2#access_token=frag"
+      ),
+      "https://ci.example.com/a/_next_/b?job=7"
+    );
+    assert.equal(sanitizeDeliverableUrl(`https://example.com/${"x".repeat(260)}`), "", "超长 URL 必须整条省略而非截成死链");
+
+    // sanitizeAlertDetail: 按码点截断防半 emoji + 正文内 URL userinfo & sig/auth 脱敏
+    const emojiAlert = sanitizeAlertDetail(`a${"😀".repeat(600)}`, 240);
+    assert.ok(!/[\uD800-\uDFFF]/.test(emojiAlert.replace(/😀/g, "")), "sanitizeAlertDetail 截断不得留下半个 UTF-16 代理对");
+    const urlProseAlert = sanitizeAlertDetail("访问 https://deploy:pw123@internal.example/x?sig=SIGVALUE&auth=AUTHVAL&ok=1 完成", 240);
+    assert.doesNotMatch(urlProseAlert, /pw123|SIGVALUE|AUTHVAL|deploy:/);
+    assert.match(urlProseAlert, /internal\.example\/x/);
+
+    const evAlwaysSec = evaluateScheduleNotification({
+      schedule: { id: "s-sec", driver: "hub", task_template: { notify_mode: "always" } },
+      sinkTasks: [
+        {
+          id: "t-sec",
+          receipt: {
+            summary: "处理完毕\n交付物：手工备注链接",
+            deliverables: [
+              { type: "link", title: "Fix secret: mypass", url: "https://ci.example.com/a/_next_/b?token=secret123&job=7" },
+              { type: "pr", title: "PR #180", url: "https://github.com/o/r/pull/180" },
+            ],
+          },
+        },
+      ],
+      finalSummary: "处理完毕\n交付物：手工备注链接",
+    });
+    assert.match(evAlwaysSec.body, /手工备注链接/, "Agent 正文自写的交付物行不得被误删");
+    assert.doesNotMatch(evAlwaysSec.body, /secret123|mypass/);
+    assert.equal(evAlwaysSec.notifyExtra.notify_deliverables.length, 2);
+    assert.equal(evAlwaysSec.notifyExtra.notify_deliverables[0].url, "https://ci.example.com/a/_next_/b?job=7");
+    assert.equal(evAlwaysSec.notifyExtra.notify_deliverables[1].url, "https://github.com/o/r/pull/180");
+
+    // 通过真实 ExternalNotifier 校验外发正文：不吞第二条链接、不破坏 /_next_/、保留换行
+    const secAlertsBefore = sentAlerts.length;
+    rt.notifier.handleEvent({
+      type: "workflow.completed",
+      seq: rt.store.nextSeq(),
+      runId: "run_sec_1",
+      contextId: "ctx_sec_1",
+      title: "安全测试",
+      summary: "done",
+      ...evAlwaysSec.notifyExtra,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sentAlerts.length, secAlertsBefore + 1);
+    const secSentBody = sentAlerts.at(-1).body;
+    assert.ok(secSentBody.includes("https://ci.example.com/a/_next_/b?job=7"), "带 _next_ 的 URL 不得被 Markdown 清洗改坏");
+    assert.ok(secSentBody.includes("https://github.com/o/r/pull/180"), "第二条链接绝不得被第一条脱敏吞掉");
+    assert.ok(secSentBody.includes("\n交付物:\n"), "外发通知应保留交付物段落换行");
+    assert.doesNotMatch(secSentBody, /secret123|mypass/);
+
+    // 空摘要且无交付物 -> 给出清晰兜底文案
+    const evEmpty = evaluateScheduleNotification({
+      schedule: { id: "s-empty", driver: "hub", task_template: { notify_mode: "always" } },
+      sinkTasks: [{ id: "t-e", receipt: { summary: "", text: "" } }],
+      finalSummary: "",
+    });
+    assert.match(evEmpty.body, /任务已完成/);
+
+    // 两步流：Step 1 产出 PR，Step 2 仅评审通过 -> 外发通知仍包含 Step 1 的 PR 链接
+    const twoStepSch = await owner.req("POST", "/api/v1/schedules", {
+      id: "wf-two-step-always",
+      name: "Dev to Review",
+      cron_expr: "0 9 * * *",
+      task_template: {
+        steps: [
+          { name: "开发", agents: ["w-always"], instruction: "写代码开 PR" },
+          { name: "评审", agents: ["w-always"], instruction: "独立审查" },
+        ],
+        notify_mode: "always",
+      },
+    });
+    assert.ok(twoStepSch.status >= 200 && twoStepSch.status < 300);
+    const twoAlertsBefore = sentAlerts.length;
+    const twoRun = rt.schedules.triggerHubSchedule("wf-two-step-always", { actor: { kind: "owner", id: "owner" } });
+    const devTask = twoRun.tasks[0];
+    rt.taskService.claimTaskById(devTask.id, { claimant: "w-always" });
+    rt.taskService.complete(devTask.id, {
+      actorId: "w-always",
+      summary: "已开 PR",
+      deliverables: [{ type: "pr", title: "PR #215", url: "https://github.com/org/repo/pull/215" }],
+    });
+    const revTask = rt.store.listTasks({ context_id: twoRun.context_id }).find((t) => t.id !== devTask.id);
+    rt.taskService.claimTaskById(revTask.id, { claimant: "w-always" });
+    rt.taskService.complete(revTask.id, { actorId: "w-always", summary: "评审通过" });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sentAlerts.length, twoAlertsBefore + 1);
+    assert.ok(sentAlerts.at(-1).body.includes("https://github.com/org/repo/pull/215"), "非末端步骤的 PR 交付物应在 always 通知中保留");
+
+    // Coordinator 子任务产出 PR、最终轮仅写“验收通过” -> 通知仍带子任务 PR 链接
+    const coordSubAlertsBefore = sentAlerts.length;
+    const cSubRun = rt.schedules.triggerHubSchedule("coord-always", { actor: { kind: "owner", id: "owner" } });
+    const cSubRoot = cSubRun.tasks[0];
+    rt.taskService.claimTaskById(cSubRoot.id, { claimant: "leader-always" });
+    const subDispatched = rt.taskService.dispatchTasks({
+      fromNode: "leader-always",
+      to: ["w-always"],
+      title: "编码开 PR",
+      inputText: "实现功能",
+      contextId: cSubRun.context_id,
+      parentTaskId: cSubRoot.id,
+      actor: { kind: "agent", id: "leader-always", role: "leader" },
+    });
+    rt.taskService.complete(cSubRoot.id, { actorId: "leader-always", summary: "已派编码子任务" });
+    const subTask = subDispatched.tasks[0];
+    rt.taskService.claimTaskById(subTask.id, { claimant: "w-always" });
+    rt.taskService.complete(subTask.id, {
+      actorId: "w-always",
+      summary: "编码完成",
+      deliverables: [{ type: "pr", title: "PR #216", url: "https://github.com/org/repo/pull/216" }],
+    });
+    const r2Task = rt.store
+      .listTasks({ context_id: cSubRun.context_id })
+      .find((t) => t.source === "coordinator_wakeup");
+    assert.ok(r2Task);
+    rt.taskService.claimTaskById(r2Task.id, { claimant: "leader-always" });
+    rt.taskService.complete(r2Task.id, { actorId: "leader-always", summary: "验收通过" });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sentAlerts.length, coordSubAlertsBefore + 1);
+    assert.ok(sentAlerts.at(-1).body.includes("https://github.com/org/repo/pull/216"), "Coordinator 子任务产出的 PR 链接应在终态通知中保留");
+
+    // REST 顶层传带空白/大写的 " ALWAYS " 也能清理旧 notify_rule
+    const ruleSch2 = await owner.req("POST", "/api/v1/schedules", {
+      id: "rule-to-always-case",
+      name: "Rule Case",
+      cron_expr: "0 9 * * *",
+      task_template: { to: "w-always", notify_mode: "rule", notify_rule: { source: "text", op: "contains", value: "ok" } },
+    });
+    assert.ok(ruleSch2.status >= 200 && ruleSch2.status < 300);
+    const patchedCase = await owner.req("PUT", "/api/v1/schedules/rule-to-always-case", { notify_mode: " ALWAYS " });
+    assert.equal(patchedCase.status, 200);
+    assert.equal(patchedCase.json.schedule.task_template.notify_mode, "always");
+    assert.equal(patchedCase.json.schedule.task_template.notify_rule, undefined);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (rt) await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

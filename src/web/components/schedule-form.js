@@ -493,7 +493,7 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     debounceSec: existingTrig?.debounce_sec !== undefined ? String(existingTrig.debounce_sec) : "0",
     debounceMode: existingTrig?.debounce_mode === "sliding" ? "sliding" : "fixed",
     dedupWindowSec: existingTrig?.dedup_window_sec !== undefined ? String(existingTrig.dedup_window_sec) : "0",
-    maxWaitSec: existingTrig?.max_wait_sec !== undefined ? String(existingTrig.max_wait_sec) : "600",
+    maxWaitSec: existingTrig?.max_wait_sec !== undefined ? String(existingTrig.max_wait_sec) : "3600",
     allowCancel: Array.isArray(existingTrig?.allowed_actions) ? existingTrig.allowed_actions.includes("cancel") : true,
   };
 
@@ -510,7 +510,7 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
       : null;
   const rawNotifyMode = String((existing ? tpl.notify_mode : prefill?.notify_mode) || "").trim().toLowerCase();
   const notifyMode =
-    rawNotifyMode === "receipt" || rawNotifyMode === "rule" || rawNotifyMode === "errors_only"
+    rawNotifyMode === "always" || rawNotifyMode === "receipt" || rawNotifyMode === "rule" || rawNotifyMode === "errors_only"
       ? rawNotifyMode
       : rawNr
         ? "rule"
@@ -555,7 +555,7 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
 
 export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false } = {}) {
   const isEvent = draft.triggerMode === "event";
-  const trig = draft.eventTrigger || { debounceSec: "0", debounceMode: "fixed", dedupWindowSec: "0", maxWaitSec: "600", allowCancel: true };
+  const trig = draft.eventTrigger || { debounceSec: "0", debounceMode: "fixed", dedupWindowSec: "0", maxWaitSec: "3600", allowCancel: true };
   const modeTabsHtml = `
     <div class="seg-control" role="tablist" style="margin-bottom:10px">
       <button type="button" class="seg-btn ${!isEvent ? "active" : ""}" data-sch-trigger-mode="cron">定时排期 (Cron)</button>
@@ -593,8 +593,8 @@ export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false 
               <input type="number" data-sch-trigger-field="dedupWindowSec" min="0" max="86400" value="${escapeHtml(trig.dedupWindowSec ?? "0")}" />
             </label>
             <label class="field">
-              <span>最长等待秒数 (30~3600)</span>
-              <input type="number" data-sch-trigger-field="maxWaitSec" min="30" max="3600" value="${escapeHtml(trig.maxWaitSec ?? "600")}" />
+              <span>最长等待秒数 (30~86400)</span>
+              <input type="number" data-sch-trigger-field="maxWaitSec" min="30" max="86400" value="${escapeHtml(trig.maxWaitSec ?? "3600")}" />
             </label>
           </div>
           <label class="row" style="gap:8px;cursor:pointer;font-size:12px">
@@ -1176,7 +1176,7 @@ export function renderHubSummarizeSection(draft, agents) {
 
 export function renderHubNotifyRuleSection(draft) {
   const notifyMode =
-    draft?.notifyMode === "receipt" || draft?.notifyMode === "rule" || draft?.notifyMode === "errors_only"
+    draft?.notifyMode === "always" || draft?.notifyMode === "receipt" || draft?.notifyMode === "rule" || draft?.notifyMode === "errors_only"
       ? (draft.notifyMode === "errors_only" && draft?.notifyRule?.enabled ? "rule" : draft.notifyMode)
       : draft?.notifyRule?.enabled
         ? "rule"
@@ -1204,15 +1204,18 @@ export function renderHubNotifyRuleSection(draft) {
       </div>
       <div class="seg-control" role="tablist" style="margin-bottom:6px">
         <button type="button" class="seg-btn ${notifyMode === "errors_only" ? "active" : ""}" data-sch-notify-mode="errors_only">仅出错提醒</button>
+        <button type="button" class="seg-btn ${notifyMode === "always" ? "active" : ""}" data-sch-notify-mode="always">每次完成都提醒</button>
         <button type="button" class="seg-btn ${notifyMode === "receipt" ? "active" : ""}" data-sch-notify-mode="receipt">按脚本回执自动提醒</button>
         <button type="button" class="seg-btn ${notifyMode === "rule" ? "active" : ""}" data-sch-notify-mode="rule">单条条件规则</button>
       </div>
       ${
         notifyMode === "errors_only"
           ? `<div class="muted" style="font-size:11px">仅在执行出错或异常暂停时通知机主，正常完成保持静默。</div>`
-          : notifyMode === "receipt"
-            ? `<div class="muted" style="font-size:11px">推荐配合 Script Worker：直接读取回执中的 <span class="mono">receipt.data.notify</span>（urgency / title / body / group）跨渠道推送，无需手写规则；多分支分级提醒请使用本模式。</div>`
-            : `<div class="muted" style="font-size:11px">满足以下单条条件时推送机主；早退静默或全局静音时不触发。</div>`
+          : notifyMode === "always"
+            ? `<div class="muted" style="font-size:11px">每次正常完成或出错都会通知机主并附带交付物链接；早退静默不打扰。</div>`
+            : notifyMode === "receipt"
+              ? `<div class="muted" style="font-size:11px">推荐配合 Script Worker：直接读取回执中的 <span class="mono">receipt.data.notify</span>（urgency / title / body / group）跨渠道推送，无需手写规则；多分支分级提醒请使用本模式。</div>`
+              : `<div class="muted" style="font-size:11px">满足以下单条条件时推送机主；早退静默或全局静音时不触发。</div>`
       }
       ${
         notifyMode === "rule" && draft?.legacyNotifyArrayTruncated
@@ -1376,12 +1379,12 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       const field = el.getAttribute("data-sch-trigger-field");
       const evName = el.tagName === "SELECT" ? "change" : "input";
       el.addEventListener(evName, (e) => {
-        if (!draft.eventTrigger) draft.eventTrigger = { debounceSec: "0", debounceMode: "fixed", dedupWindowSec: "0", maxWaitSec: "600", allowCancel: true };
+        if (!draft.eventTrigger) draft.eventTrigger = { debounceSec: "0", debounceMode: "fixed", dedupWindowSec: "0", maxWaitSec: "3600", allowCancel: true };
         draft.eventTrigger[field] = e.target.value;
       });
     });
     root.querySelector("[data-sch-trigger-allow-cancel]")?.addEventListener("change", (e) => {
-      if (!draft.eventTrigger) draft.eventTrigger = { debounceSec: "0", debounceMode: "fixed", dedupWindowSec: "0", maxWaitSec: "600", allowCancel: true };
+      if (!draft.eventTrigger) draft.eventTrigger = { debounceSec: "0", debounceMode: "fixed", dedupWindowSec: "0", maxWaitSec: "3600", allowCancel: true };
       draft.eventTrigger.allowCancel = Boolean(e.target.checked);
     });
     root.querySelectorAll("[data-sch-freq]").forEach((btn) => {
@@ -1935,7 +1938,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       btn.addEventListener("click", () => {
         const mode = String(btn.getAttribute("data-sch-notify-mode") || "errors_only");
         const nr = ensureNotifyRule();
-        draft.notifyMode = mode === "receipt" || mode === "rule" ? mode : "errors_only";
+        draft.notifyMode = mode === "always" || mode === "receipt" || mode === "rule" ? mode : "errors_only";
         nr.enabled = draft.notifyMode === "rule";
         rerenderNotifyRuleSection();
       });
@@ -2066,9 +2069,9 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     if (!Number.isInteger(dedup) || dedup < 0 || dedup > 86400) {
       throw new Error("去重窗口秒数必须是 0 到 86400 之间的整数");
     }
-    const maxWait = Number(trig.maxWaitSec ?? 600);
-    if (!Number.isInteger(maxWait) || maxWait < 30 || maxWait > 3600) {
-      throw new Error("最长等待秒数必须是 30 到 3600 之间的整数");
+    const maxWait = Number(trig.maxWaitSec ?? 3600);
+    if (!Number.isInteger(maxWait) || maxWait < 30 || maxWait > 86400) {
+      throw new Error("最长等待秒数必须是 30 到 86400 之间的整数");
     }
     eventTriggerCfg = {
       type: "event",
@@ -2205,7 +2208,7 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     input_text: inputText,
   };
   const notifyMode =
-    draft.notifyMode === "receipt" || draft.notifyMode === "rule" || draft.notifyMode === "errors_only"
+    draft.notifyMode === "always" || draft.notifyMode === "receipt" || draft.notifyMode === "rule" || draft.notifyMode === "errors_only"
       ? (draft.notifyMode === "errors_only" && draft.notifyRule?.enabled ? "rule" : draft.notifyMode)
       : draft.notifyRule?.enabled
         ? "rule"

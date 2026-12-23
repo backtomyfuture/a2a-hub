@@ -1688,9 +1688,12 @@ export class CoordinatorService {
         summaryText = String(ft?.receipt?.summary || ft?.receipt?.text || "").trim().slice(0, 240);
         if (eventType === "coordinator.completed" && freshRoot.schedule_id && typeof this.store?.getSchedule === "function") {
           const sch = findHubScheduleById(this.store, freshRoot.schedule_id);
+          const chainSubtasks = this._listChainSubtasks(freshRoot.id).reverse();
+          const allCoordTasks = [...(ft ? [ft] : []), ...chainSubtasks];
           const notifyEval = evaluateScheduleNotification({
             schedule: sch,
             sinkTasks: ft ? [ft] : [],
+            allTasks: allCoordTasks,
             finalSummary: summaryText,
             earlyStopped: false,
             store: this.store,
@@ -1705,6 +1708,7 @@ export class CoordinatorService {
         type: eventType,
         seq: this.store.nextSeq(),
         rootTaskId: freshRoot.id,
+        ...(freshRoot.schedule_id ? { scheduleId: freshRoot.schedule_id } : {}),
         taskId: finalTaskId || scheduleTaskId || freshRoot.id,
         contextId: freshRoot.context_id,
         agentId: freshRoot.to_agent_id,

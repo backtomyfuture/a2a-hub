@@ -659,6 +659,7 @@ export async function startHubRuntime({
     mcpEvents.handleEvent(event);
     notifier.handleEvent(event);
     feishuApproval.handleEvent(event);
+    schedules.handleRunTerminalEvent(event);
   });
 
   // 启动对账必须在 changeHook 与 notifier 就绪后执行，确保补偿完成的协作流不丢失外部推送

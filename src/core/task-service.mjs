@@ -8,6 +8,7 @@ import { randomId, serializeMessage, serializeTask, serializeTaskSummary } from 
 import { extractHubFileId } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
+import { trustedTaskTitle } from "./event-hooks.mjs";
 import { assertTargetDispatchable } from "./run-runtime.mjs";
 import {
   formatScriptInputsPreview,
@@ -510,7 +511,7 @@ export class TaskService {
         task_id: t.id,
         to_agent_id: t.to_agent_id,
         from_node: t.from_node,
-        title: t.title,
+        title: trustedTaskTitle(t),
         input_text: truncatedInput,
         state: t.state,
         summary: String(summary).slice(0, 2400),
