@@ -63,6 +63,7 @@ function renderListCard(item, { selectedId = "", searchQuery = "", snippet = "",
       <div class="tl-card-row2">
         <span class="${dotCls}"></span>
         <span class="tl-subtitle truncate">${escapeHtml(item.subtitle)}</span>
+        ${item.capacityBlockedBadge ? `<span class="pill pill-warning" style="font-size:10px;padding:1px 6px;flex-shrink:0">额度阻塞</span>` : ""}
         ${renderAvatarStack(item.visibleAgents, item.extraAgentCount)}
       </div>
       ${snippet ? `<div class="tl-snippet truncate">${highlightText(snippet, searchQuery)}</div>` : ""}
@@ -110,18 +111,26 @@ export function renderThreadListBody({
               ? hit.needs_attention_fail_count
               : (hit.unresolved_failed_count || 0)
           );
+          const capacityBlockedCount = Number(hit.capacity_blocked_count || 0);
+          const isOnlyCapBlocked =
+            Number(hit.pending_action_count || 0) === 0 &&
+            attentionFailCount === 0 &&
+            capacityBlockedCount > 0;
           const fakeItem = {
             context_id: hit.context_id,
             title: hit.title || hit.context_id,
             updated_at: hit.updated_at,
+            capacityBlockedBadge: isOnlyCapBlocked,
             statusDotTone:
               Number(hit.pending_action_count || 0) > 0
                 ? "amber"
                 : attentionFailCount > 0
                   ? "red"
-                  : (hit.states?.working || hit.states?.submitted)
-                    ? "blue"
-                    : "green",
+                  : isOnlyCapBlocked
+                    ? "amber"
+                    : (hit.states?.working || hit.states?.submitted)
+                      ? "blue"
+                      : "green",
             subtitle:
               hit.match_in === "title"
                 ? "标题命中"

@@ -140,6 +140,15 @@ export function formatAgentCliLines(a, { category = "", formatDuration = null } 
   if (blocking.length) {
     details.push(`⚠️ 阻断约束: ${blocking.join("；")}`);
   }
+  const cooldowns = Array.isArray(a.provider_cooldowns) ? a.provider_cooldowns : [];
+  if (cooldowns.length) {
+    const cdTexts = cooldowns
+      .map((cd) => cd?.reason || (cd?.provider ? `${cd.provider} 冷却中` : ""))
+      .filter(Boolean);
+    if (cdTexts.length) {
+      details.push(`⏳ 冷却: ${cdTexts.join("；")}`);
+    }
+  }
   if (details.length) {
     lines.push(`  ${details.join(" | ")}`);
   }

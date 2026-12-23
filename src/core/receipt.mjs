@@ -336,6 +336,33 @@ function extractContentText(content) {
   return "";
 }
 
+// 从字符串或错误对象递归提取干净的人话错误原文，避免把 { message: "..." } 直接序列化成裸 JSON。
+function extractErrorDetail(val, depth = 0) {
+  if (depth > 4 || val === undefined || val === null) return "";
+  if (typeof val === "string") return val.trim();
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => extractErrorDetail(item, depth + 1))
+      .filter(Boolean)
+      .join("\n")
+      .trim();
+  }
+  if (typeof val === "object") {
+    for (const key of ["message", "text", "detail", "reason", "error", "content"]) {
+      if (!Object.prototype.hasOwnProperty.call(val, key)) continue;
+      const nested = extractErrorDetail(val[key], depth + 1);
+      if (nested) return nested;
+    }
+    for (const key of ["code", "type", "status_text", "statusText"]) {
+      if (!Object.prototype.hasOwnProperty.call(val, key)) continue;
+      const v = val[key];
+      if (typeof v === "string" && v.trim()) return v.trim();
+      if (typeof v === "number" && Number.isFinite(v)) return String(v);
+    }
+  }
+  return "";
+}
+
 function pickSessionId(obj) {
   if (!obj || typeof obj !== "object") return "";
   return String(
@@ -443,6 +470,7 @@ function parseEventList(events, raw) {
   let actualModel = "";
   let threadLink = "";
   let finalResultText = "";
+  let itemErrorFallback = "";
   const messageChunks = [];
   const deltaChunks = [];
   let lastUsage = null;
@@ -486,6 +514,8 @@ function parseEventList(events, raw) {
       ev.subtype === "failure" ||
       ev.subtype === "error" ||
       ev.type === "error" ||
+      ev.type === "turn.failed" ||
+      ev.type === "response.failed" ||
       (ev.type === "message_end" && ev.message?.role === "assistant" && ev.message?.stopReason === "error")
     ) {
       isError = true;
@@ -506,11 +536,54 @@ function parseEventList(events, raw) {
       finalResultText = String(ev.finalText ?? ev.result ?? ev.text ?? "");
     } else if (ev.type === "run_result" && typeof ev.text === "string") {
       finalResultText = ev.text;
-    } else if (ev.type === "error" || (ev.type === "result" && ev.is_error === true)) {
-      // Amp/Claude 失败的 result 事件不带 result 字段或 result 为空串，原因只在 error 里；漏取会回退成整段原始 JSONL
-      const errCand = ev.error ?? ev.message ?? ev.text;
-      const errTxt = errCand !== undefined ? (extractContentText(errCand) || (typeof errCand === "string" ? errCand : JSON.stringify(errCand))) : "";
+    } else if (
+      ev.type === "error" ||
+      ev.type === "turn.failed" ||
+      ev.type === "response.failed" ||
+      (ev.type === "result" && ev.is_error === true)
+    ) {
+      // Amp/Claude/Codex/Responses 失败事件常把原因藏在 nested error/response.error 里；提取人话避免泄露裸 JSONL。
+      const errCandidates = [
+        ev.error,
+        ev.response?.error,
+        ev.item?.error,
+        ev.item?.message,
+        ev.item?.text,
+        ev.message,
+        ev.detail,
+        ev.reason,
+        ev.text,
+      ];
+      let errTxt = "";
+      for (const cand of errCandidates) {
+        if (cand === undefined || cand === null) continue;
+        const extracted = extractErrorDetail(cand) || extractContentText(cand);
+        if (extracted) {
+          errTxt = extracted;
+          break;
+        }
+      }
       if (errTxt) finalResultText = errTxt;
+    } else if (ev.type === "item.completed" && ev.item?.type === "error") {
+      // Codex 的 item.completed(type="error") 属于非致命告警，不置 isError、不覆盖助手正文，仅在无任何正文时作兜底。
+      const errCandidates = [
+        ev.item?.error,
+        ev.item?.message,
+        ev.item?.text,
+        ev.error,
+        ev.message,
+        ev.detail,
+        ev.reason,
+        ev.text,
+      ];
+      for (const cand of errCandidates) {
+        if (cand === undefined || cand === null) continue;
+        const extracted = extractErrorDetail(cand) || extractContentText(cand);
+        if (extracted) {
+          itemErrorFallback = extracted;
+          break;
+        }
+      }
     } else if (ev.type === "message" && ev.role === "assistant" && (ev.content !== undefined || typeof ev.text === "string")) {
       const chunk = ev.content !== undefined ? extractContentText(ev.content) : String(ev.text || "");
       if (chunk) messageChunks.push(chunk);
@@ -569,7 +642,8 @@ function parseEventList(events, raw) {
   const extractedText =
     finalResultText.trim() ||
     messageChunks.join("\n").trim() ||
-    deltaChunks.join("").trim();
+    deltaChunks.join("").trim() ||
+    itemErrorFallback.trim();
   const hasExtractedText = Boolean(extractedText);
   return {
     text: extractedText || raw,
@@ -607,7 +681,7 @@ function appendHintWithinLimit(baseMsg, hint, maxLen = 1000) {
 
 // 敏感键名正则：支持常见带下划线/连字符前缀环境变量（如 AWS_SECRET_ACCESS_KEY / AWS_ACCESS_KEY_ID / DB_PASSWORD / STRIPE_API_KEY），
 // 前缀段采用字符集互斥的分段写法避免 ReDoS 回溯，且不误伤 token_count / password_policy / api_key_id 等非凭据键。
-const SENSITIVE_KV_KEY_INNER = String.raw`(?:[A-Za-z0-9]{1,24}[_-]){0,6}(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization)`;
+const SENSITIVE_KV_KEY_INNER = String.raw`(?:[A-Za-z0-9]{1,24}[_-]){0,6}(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization|(?:set[_-])?cookie)`;
 const SENSITIVE_KV_KEY_SRC = String.raw`(?<![A-Za-z0-9_-])(["']?${SENSITIVE_KV_KEY_INNER}["']?)`;
 const SENSITIVE_KV_DQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "gi");
 const SENSITIVE_KV_SQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "gi");
@@ -615,6 +689,71 @@ const SENSITIVE_KV_UNCLOSED_DQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=�
 const SENSITIVE_KV_UNCLOSED_SQ_RE = new RegExp(`${SENSITIVE_KV_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gim");
 // URL 查询参数专用规则（紧邻 ? 或 &）：在 & / # 处停止，保留后续合法查询参数与锚点。
 const SENSITIVE_QUERY_KV_RE = new RegExp(`([?&])(${SENSITIVE_KV_KEY_INNER})(\\s*=\\s*)([^\\s"',}&#]{8,})`, "gi");
+// Cookie 数组形态（置于引号规则前）：覆盖 Node 错误对象、多行与值内含 `]` 的 `set-cookie: [...]`。
+const SENSITIVE_COOKIE_ARRAY_OPEN_RE =
+  /(?<![A-Za-z0-9_-])(["']?(?:set[_-])?cookie["']?)([ \t]*:[ \t]*)\[/gi;
+const MAX_COOKIE_ARRAY_SCAN_LEN = 8192;
+
+// 单遍线性扫描 Cookie 数组值（支持跨多行与引号/转义），消除回溯并保持幂等。
+function redactCookieArrays(text) {
+  if (!text || !text.includes("[")) return text;
+  SENSITIVE_COOKIE_ARRAY_OPEN_RE.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let m;
+  while ((m = SENSITIVE_COOKIE_ARRAY_OPEN_RE.exec(text)) !== null) {
+    const openBracketIdx = m.index + m[0].length - 1;
+    const scanStart = openBracketIdx + 1;
+    const scanLimit = Math.min(text.length, scanStart + MAX_COOKIE_ARRAY_SCAN_LEN);
+    let quote = "";
+    let esc = false;
+    let depth = 1;
+    let closeIdx = -1;
+    for (let i = scanStart; i < scanLimit; i += 1) {
+      const ch = text[i];
+      if (quote) {
+        if (esc) {
+          esc = false;
+        } else if (ch === "\\") {
+          esc = true;
+        } else if (ch === quote) {
+          quote = "";
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "[") {
+        depth += 1;
+      } else if (ch === "]") {
+        depth -= 1;
+        if (depth === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    const endIdx = closeIdx >= 0 ? closeIdx + 1 : scanLimit;
+    const inner = text.slice(scanStart, closeIdx >= 0 ? closeIdx : scanLimit);
+    const trimmed = inner.trim();
+    out += text.slice(cursor, openBracketIdx);
+    if (!trimmed || trimmed === "REDACTED" || trimmed === '"[REDACTED]"' || trimmed === "'[REDACTED]'") {
+      out += text.slice(openBracketIdx, endIdx);
+    } else {
+      out += '["[REDACTED]"]';
+    }
+    cursor = endIdx;
+    SENSITIVE_COOKIE_ARRAY_OPEN_RE.lastIndex = endIdx;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+// HTTP Cookie / Set-Cookie 头专用规则：统一单遍扫描至行尾并在回调内判定 `;`，彻底消除多段缺失 `;` 时的 O(n²) 回溯。
+const SENSITIVE_COOKIE_QUOTED_MULTI_RE =
+  /(?<![A-Za-z0-9_"'`-])((?:set[_-])?cookie)([ \t]*:[ \t]*)(?=["'])([^\r\n]+)/gi;
+const SENSITIVE_COOKIE_HEADER_RE =
+  /(?<![A-Za-z0-9_"'`-])((?:set[_-])?cookie)([ \t]*:[ \t]*)(?!["'{[\r\n]|\[REDACTED\])([^\r\n]+)/gi;
+const SENSITIVE_COOKIE_EQ_MULTI_RE =
+  /(?<![A-Za-z0-9_-])((?:set[_-])?cookie)([ \t]*=[ \t]*)(?!\[REDACTED\])([^\r\n]+)/gi;
 // 非查询串裸值 KV：保留 # 与 & 在值内以免 password=Pa#ssw0rdLong / Passw0rd&extra123 漏脱敏；
 // 同时跳过前导 ?/&（由查询串规则处理）与紧随已脱敏 URL userinfo 的 `[REDACTED]@`（保护 @host/path 不被吞掉）。
 const SENSITIVE_KV_BARE_RE = new RegExp(`(?<![A-Za-z0-9_?&-])(["']?${SENSITIVE_KV_KEY_INNER}["']?)(\\s*[:=：]\\s*)(?!\\[REDACTED\\]@)([^\\s"',}]{8,})`, "gi");
@@ -653,12 +792,13 @@ export function isExactHubFileUri(value) {
 
 // 端侧与 Hub 过程态动态/微脉搏共用的敏感凭据数据卫生兜底（非对抗恶意编码的加密边界）。
 export function redactSensitiveText(input) {
-  return String(input || "")
+  const step1 = String(input || "")
     // 优先整块脱敏 PEM/PGP 私钥（含日志被截断导致的未闭合块），避免被后续规则漏掉正文
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gi, "[REDACTED]")
     // 厂商/中台前缀统一使用负向环视替代 \b，覆盖 export_ghp_... / key_sk-proj-... / token_ah_ag_... 等下划线紧邻前缀的场景
     .replace(/(?<![A-Za-z0-9])ah_(?:owner|dev|ag|tok|oa|or|rpt|hook|hk|oc|login)_[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/(?<![A-Za-z0-9])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])xai-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/(?<![A-Za-z0-9])[sr]k_(?:live|test)_[A-Za-z0-9]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
@@ -671,14 +811,38 @@ export function redactSensitiveText(input) {
     // 有界 scheme + 排除路径分隔符避免 ReDoS 且不误伤 https://host:8080/path@tag
     .replace(/\b([a-z][a-z0-9+.-]{0,15}:\/\/[^:\s/@?#"'<>]*:)([^\s/?#"'<>]+)(@[^@\s/?#"'<>]+)/gi, "$1[REDACTED]$3")
     .replace(/\b(Authorization\s*[:=：]\s*(?:Bearer|Basic|Token)\s+)([^\s"',}]{8,})/gi, "$1[REDACTED]")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, "Bearer [REDACTED]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, "Bearer [REDACTED]");
+  return redactCookieArrays(step1)
+    .replace(SENSITIVE_COOKIE_QUOTED_MULTI_RE, (m, key, sep, val) =>
+      /^["'][^\r\n"']*["'][ \t]*;/.test(val) ? `${key}${sep}[REDACTED]` : m
+    )
+    .replace(SENSITIVE_COOKIE_HEADER_RE, (m, key, sep, val) => {
+      const trimmed = val.trim();
+      if (
+        trimmed.includes("=") ||
+        (!/\s/.test(trimmed) && trimmed.length >= 12 && /[0-9_~+/=-]/.test(trimmed))
+      ) {
+        return `${key}${sep}[REDACTED]`;
+      }
+      return m;
+    })
+    .replace(SENSITIVE_COOKIE_EQ_MULTI_RE, (m, key, sep, val) =>
+      val.includes(";") ? `${key}${sep}[REDACTED]` : m
+    )
     .replace(SENSITIVE_KV_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]"` : m))
     .replace(SENSITIVE_KV_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]'` : m))
     // 未闭合引号（日志被截断的常见形态）：仅匹配同行直到行尾都没有对应闭合引号的值，不跨过同行已闭合键
     .replace(SENSITIVE_KV_UNCLOSED_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]` : m))
     .replace(SENSITIVE_KV_UNCLOSED_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]` : m))
     .replace(SENSITIVE_QUERY_KV_RE, "$1$2$3[REDACTED]")
-    .replace(SENSITIVE_KV_BARE_RE, "$1$2[REDACTED]")
+    .replace(SENSITIVE_KV_BARE_RE, (m, key, sep, val) => {
+      const rawKey = key.replace(/^["']|["']$/g, "").toLowerCase();
+      const isCookieKey = rawKey === "cookie" || rawKey === "set-cookie" || rawKey === "set_cookie";
+      if (isCookieKey && !sep.includes("=") && /^[a-z]+$/.test(val)) {
+        return m;
+      }
+      return `${key}${sep}[REDACTED]`;
+    })
     .replace(SENSITIVE_ZH_DQ_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}"[REDACTED]"` : m))
     .replace(SENSITIVE_ZH_SQ_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}'[REDACTED]'` : m))
     .replace(SENSITIVE_ZH_CN_DQ_RE, (m, key, sep, val) => (isZhQuotedSecret(val) ? `${key}${sep}“[REDACTED]”` : m))
@@ -761,7 +925,49 @@ function parseOptionalNonNegativeInt(...candidates) {
   return null;
 }
 
-// 解析 `t3 thread show <threadId> --json --messages N` 输出，提取最近一条 assistant 文本、直达链接、计数与待审批数。
+function safeDecodeRunId(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+function runIdsMatch(a, b) {
+  const sa = String(a || "").trim();
+  const sb = String(b || "").trim();
+  if (!sa || !sb) return false;
+  return sa === sb || safeDecodeRunId(sa) === safeDecodeRunId(sb);
+}
+
+function isT3UserEntry(m) {
+  if (!m || typeof m !== "object") return false;
+  const role = String(m.role || "").trim().toLowerCase();
+  const type = String(m.type || "").trim().toLowerCase();
+  return role === "user" || type === "user" || type === "user_message";
+}
+
+// 仅截取最后一条 user 消息之后的本轮条目，并按 latestRunId/activeRunId 过滤显式不匹配的旧轮条目。
+function sliceT3CurrentTurn(entries, targetRunId = "") {
+  let lastUserIdx = -1;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (isT3UserEntry(entries[i])) {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  const tail = lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries;
+  if (!targetRunId) return tail;
+  return tail.filter((m) => {
+    if (!m || typeof m !== "object") return false;
+    const itemRun = String(m.runId || m.run_id || "").trim();
+    return !itemRun || runIdsMatch(itemRun, targetRunId);
+  });
+}
+
+// 解析 `t3 thread show <threadId> --json --messages N` 输出，提取最近一条 assistant 文本、错误/兜底文本、直达链接、计数与待审批数。
 export function parseT3ThreadShowOutput(stdout) {
   const raw = String(stdout || "").trim();
   if (!raw) return null;
@@ -769,9 +975,19 @@ export function parseT3ThreadShowOutput(stdout) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const thread = parsed.thread && typeof parsed.thread === "object" ? parsed.thread : {};
   const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+  const items = Array.isArray(parsed.items) ? parsed.items : [];
+  const targetRunId = String(thread.latestRunId || thread.activeRunId || "").trim();
+  const currentMessages = sliceT3CurrentTurn(messages, targetRunId);
+  const currentItems = sliceT3CurrentTurn(items, targetRunId);
+  const entries = [...currentItems, ...currentMessages];
+  const entryText = (m) =>
+    (extractErrorDetail(m?.text ?? m?.content ?? m?.message ?? m?.error) || extractContentText(m?.text ?? m?.content ?? "")).trim();
   let lastAssistantText = "";
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
+  let lastErrorText = "";
+  let lastSystemOrWarnText = "";
+  let lastAnyNonUserText = "";
+  for (let i = currentMessages.length - 1; i >= 0; i--) {
+    const m = currentMessages[i];
     if (!m || typeof m !== "object") continue;
     const role = String(m.role || "").trim().toLowerCase();
     if (role !== "assistant") continue;
@@ -781,6 +997,28 @@ export function parseT3ThreadShowOutput(stdout) {
       break;
     }
   }
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const m = entries[i];
+    if (!m || typeof m !== "object") continue;
+    const role = String(m.role || "").trim().toLowerCase();
+    const type = String(m.type || "").trim().toLowerCase();
+    const txt = entryText(m);
+    if (!txt) continue;
+    if (!lastErrorText && (type === "error" || role === "error")) {
+      lastErrorText = txt;
+    } else if (!lastSystemOrWarnText && (type === "system" || type === "warning" || role === "system" || role === "warning")) {
+      lastSystemOrWarnText = txt;
+    } else if (!lastAssistantText && (type === "assistant_message" || type === "assistant" || role === "assistant")) {
+      lastAssistantText = txt;
+    }
+    if (!lastAnyNonUserText && role !== "user" && type !== "user" && type !== "user_message") {
+      lastAnyNonUserText = txt;
+    }
+  }
+  if (!lastErrorText) {
+    lastErrorText = extractErrorDetail(thread.error) || extractErrorDetail(parsed.error) || "";
+  }
+  const lastFallbackText = lastErrorText || lastSystemOrWarnText || lastAssistantText || lastAnyNonUserText || "";
   const providerInstanceId = String(thread.providerInstanceId || "").trim();
   const model = String(thread.model || "").trim();
   const actualModel = providerInstanceId && model ? `${providerInstanceId}/${model}` : model;
@@ -794,6 +1032,8 @@ export function parseT3ThreadShowOutput(stdout) {
     actualModel,
     pendingRequestCount: parseOptionalNonNegativeInt(thread.pendingRequestCount) ?? 0,
     lastAssistantText,
+    lastErrorText,
+    lastFallbackText,
     itemCount: parseOptionalNonNegativeInt(thread.itemCount, thread.messageCount, parsed.itemCount, parsed.messageCount),
     runCount: parseOptionalNonNegativeInt(thread.runCount, thread.turnCount, parsed.runCount, parsed.turnCount),
     snippet: sanitizePulseSummary(lastAssistantText, 240),
@@ -888,7 +1128,7 @@ export function formatCliFailure(parsed, stderr = "", code = 1, { signal = null,
   let msg = "";
   if (isCancelledNoBody) {
     msg = "T3 Code 线程已被中断或取消。";
-  } else if (parsed?.isError && outText) {
+  } else if (parsed?.isError && parsed?.hasExtractedText && outText) {
     msg = outText;
     if (meaningfulErrLines.length > 0) {
       const errSnippet = meaningfulErrLines.join("\n").slice(0, 400);
@@ -896,8 +1136,17 @@ export function formatCliFailure(parsed, stderr = "", code = 1, { signal = null,
         msg = `${outText}\n${errSnippet}`;
       }
     }
-  } else if (parsed?.structured && outText) {
+  } else if (parsed?.structured && parsed?.hasExtractedText && outText) {
     msg = meaningfulErrLines.length === 0 ? outText : `${outText}\n${errText}`;
+  } else if (parsed?.structured && !parsed?.hasExtractedText) {
+    // 结构化输出未提取到任何正文/错误原文时，严禁把原始裸 JSON 当错误正文暴露；优先取有效 stderr，否则简洁兜底。
+    const exitFallback = formatExitFallback({ code, signal, timedOut });
+    const stderrBody = meaningfulErrLines.join("\n").trim() || errText;
+    if (timedOut && stderrBody) {
+      msg = `[${exitFallback}] ${stderrBody}`.trim();
+    } else {
+      msg = stderrBody || (timedOut || signal ? exitFallback : "执行失败（未返回具体错误详情）");
+    }
   } else {
     const exitFallback = formatExitFallback({ code, signal, timedOut });
     if (timedOut && (errText || outText)) {
@@ -1025,10 +1274,11 @@ function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting) {
   // 实测 T3 Code v0.1.15 等待输入时 JSON 输出 status: "waiting"（同时兼容未来可能的 "needs_input"）。
   const needsInput = statusStr === "waiting" || statusStr === "needs_input";
   const isCancelled = statusStr === "cancelled" || statusStr === "canceled" || statusStr === "interrupted";
-  const hasErrField =
-    typeof parsedJson.error === "string"
-      ? parsedJson.error.trim().length > 0
-      : Boolean(parsedJson.error);
+  const nestedErr = parsedJson.resultRun?.error ?? parsedJson.thread?.error;
+  const hasErrField = Boolean(
+    (typeof parsedJson.error === "string" ? parsedJson.error.trim().length > 0 : parsedJson.error) ||
+    (typeof nestedErr === "string" ? nestedErr.trim().length > 0 : nestedErr)
+  );
   const isError = Boolean(
     parsedJson.is_error ||
       parsedJson.subtype === "failure" ||
@@ -1051,6 +1301,7 @@ function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting) {
     "error",
   ];
   let candidate;
+  let candidateKey = "";
   let hasCandidate = false;
   let sawEmptyStringCandidate = false;
   for (const k of candidateKeys) {
@@ -1061,14 +1312,36 @@ function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting) {
       continue;
     }
     candidate = val;
+    candidateKey = k;
     hasCandidate = true;
     break;
   }
-  const extracted = hasCandidate ? extractContentText(candidate) : "";
-  const resolved = hasCandidate
-    ? (extracted || (typeof candidate === "string" ? candidate : JSON.stringify(candidate)))
-    : "";
-  const textStr = typeof resolved === "string" ? resolved : JSON.stringify(resolved);
+  let textStr = "";
+  if (hasCandidate) {
+    if (candidateKey === "error") {
+      textStr = extractErrorDetail(candidate);
+    } else {
+      const extracted = extractContentText(candidate);
+      const resolved = extracted || (typeof candidate === "string" ? candidate : JSON.stringify(candidate));
+      textStr = typeof resolved === "string" ? resolved : JSON.stringify(resolved);
+    }
+  }
+  if (isError && !textStr.trim()) {
+    for (const errCand of [
+      parsedJson.error,
+      parsedJson.resultRun?.error,
+      parsedJson.thread?.error,
+      parsedJson.detail,
+      parsedJson.reason,
+    ]) {
+      const detail = extractErrorDetail(errCand);
+      if (detail) {
+        textStr = detail;
+        hasCandidate = true;
+        break;
+      }
+    }
+  }
   const hasExtractedText = Boolean(hasCandidate && textStr.trim());
   // 兼容 Claude 等 CLI 最后一轮仅调用工具返回 result: "" 的原有语义：返回空串交给上层展示占位文案，
   // 绝不把含 session_id/usage 的整段原始 JSON 暴露成任务摘要；等待态/取消态/无正文键时则保留 raw。

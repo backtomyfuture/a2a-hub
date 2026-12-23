@@ -160,6 +160,10 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     const deviceLoad = dev
       ? { active: activeCountByDevice.get(dev.id) || 0, max_concurrent: Number(dev.max_concurrent || 4) }
       : null;
+    const providerCooldowns =
+      telEngine && typeof telEngine.getAgentProviderCooldowns === "function"
+        ? telEngine.getAgentProviderCooldowns(a.id, now)
+        : [];
     return {
       ...a,
       ...(isScriptWorker(a) ? { approval_policy: normalizeScriptApprovalPolicy(a.approval_policy) } : {}),
@@ -173,6 +177,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
         : "none",
       device_load: deviceLoad,
       telemetry: agentTelemetry,
+      provider_cooldowns: providerCooldowns,
       ...buildScriptMetaFields(a),
       thinking_levels: thinkingView.thinking_levels,
       thinking_supported: thinkingView.thinking_supported,
@@ -229,8 +234,10 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     const attentionFails = Number(
       th.needs_attention_fail_count !== undefined ? th.needs_attention_fail_count : (th.unresolved_failed_count || 0)
     );
+    const capacityBlocked = Number(th.capacity_blocked_count || 0);
     const hasAbnormal = Boolean(
       attentionFails > 0 ||
+      capacityBlocked > 0 ||
       th.workflow?.status === "paused_error" ||
       (th.coordinator && th.coordinator.status === "failed")
     );
@@ -613,6 +620,10 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
             ...(byCategory && Object.keys(byCategory).length > 0 ? { by_category: byCategory } : {}),
           }
         : null;
+    const providerCooldowns =
+      telEngine && typeof telEngine.getAgentProviderCooldowns === "function"
+        ? telEngine.getAgentProviderCooldowns(a.id, now)
+        : [];
     const scriptMetaFields = buildScriptMetaFields(a);
     const isScript = isScriptWorker(a);
     if (isScript) {
@@ -636,6 +647,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
         readonly_fields: readonlyFieldsFor(a, hubDeviceId),
         device_load,
         telemetry: agentTelemetry,
+        provider_cooldowns: providerCooldowns,
         transport: a.transport,
         enabled: a.enabled,
         online,
@@ -686,6 +698,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       steer_mode,
       device_load,
       telemetry: agentTelemetry,
+      provider_cooldowns: providerCooldowns,
       workspaces: Array.isArray(a.workspaces) ? a.workspaces : [],
       transport: a.transport,
       enabled: a.enabled,
@@ -710,6 +723,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
         steer_mode,
         device_load,
         telemetry: agentTelemetry,
+        provider_cooldowns: providerCooldowns,
         device_name: dev?.name || "",
         online,
         reachable,

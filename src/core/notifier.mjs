@@ -4,6 +4,7 @@
 import path from "node:path";
 import { validateWebhookUrl } from "./webhooks.mjs";
 import { BROWSER_USER_AGENT, readEnvFileCached } from "./config.mjs";
+import { isBareWrapperErrorText, normalizeFailureClass } from "./failure-classify.mjs";
 import {
   BARK_CONTROL_CHARS_RE,
   BARK_LEVELS,
@@ -873,8 +874,17 @@ export class ExternalNotifier {
       "task.failed": "任务执行失败",
       "task.completed": "任务已完成",
     };
-    const title = `a2a-hub · ${labelMap[event.type] || event.type}`;
-    const rawDetail = event.prompt || event.reason || event.error || event.summary || event.title || event.taskId;
+    let eventLabel = labelMap[event.type] || event.type;
+    let rawDetail = event.prompt || event.reason || event.error || event.summary || event.title || event.taskId;
+    if (event.type === "task.failed") {
+      const errClass = event.error_class ? normalizeFailureClass(event.error_class) : "";
+      if (errClass === "quota_exhausted") eventLabel = "任务额度阻塞";
+      else if (errClass === "rate_limited") eventLabel = "任务暂时限流";
+      else if (errClass === "auth_expired") eventLabel = "登录授权已过期";
+      const preferred = event.summary || event.error || event.title || event.taskId;
+      rawDetail = isBareWrapperErrorText(preferred) ? "执行失败（上游未返回具体错误详情）" : preferred;
+    }
+    const title = `a2a-hub · ${eventLabel}`;
     const detail = sanitizeAlertDetail(rawDetail, 160);
     const body = `Agent: ${event.agentId || "-"}\n任务: ${event.title || event.taskId}\n详情: ${detail}`;
     const link = this._deepLink(event);

@@ -56,6 +56,11 @@ import {
   t3ServerRuntimePath,
 } from "../core/t3-mcp-auth.mjs";
 import { createT3McpTransport } from "../core/t3-mcp-transport.mjs";
+import {
+  classifyFailure,
+  isBareWrapperErrorText,
+  NON_RETRYABLE_FAILURE_CLASSES,
+} from "../core/failure-classify.mjs";
 import { extractStructuredReceiptFromText, normalizeReceiptSchema, validateReceiptDataAgainstSchema } from "../core/receipt-schema.mjs";
 import {
   buildNeedsInputPrompt,
@@ -3328,7 +3333,13 @@ export class DeviceDaemon {
           if (recoveredSessionId) finalActiveSessionId = recoveredSessionId;
         }
         let threadInfo = null;
-        const hasCompleteT3FailMeta = Boolean(finalParsed.threadLink && finalParsed.actualModel && finalParsed.status);
+        // 即使已有元信息，只要 stdout 未提取出错误/回复原文，仍须回查 T3 线程拉取 lastErrorText / lastFallbackText。
+        const hasCompleteT3FailMeta = Boolean(
+          finalParsed.threadLink &&
+          finalParsed.actualModel &&
+          finalParsed.status &&
+          finalParsed.hasExtractedText
+        );
         if (isT3 && finalActiveSessionId && !hasCompleteT3FailMeta && typeof this.inspectT3ThreadFn === "function") {
           try {
             threadInfo = await this.inspectT3ThreadFn(worker, finalActiveSessionId, { signal: hb.signal });
@@ -3402,14 +3413,58 @@ export class DeviceDaemon {
         }
         const compactCheckpoint = {
           ...fullCheckpoint,
-          partial_output_excerpt: sliceTailUtf8(partialText, 2000),
+          partial_output_excerpt: redactSensitiveText(sliceTailUtf8(partialText, 2000)),
         };
 
         await releaseWorktreeOnce();
-        let errMsg = formatCliFailure(finalParsed, res.stderr, res.code, {
+        const formattedFailure = formatCliFailure(finalParsed, res.stderr, res.code, {
           signal: res.signal,
           timedOut: Boolean(res.timedOut),
         });
+        const t3ErrorText = isT3 ? String(threadInfo?.lastErrorText || "").trim() : "";
+        const t3FallbackError = isT3
+          ? String(threadInfo?.lastFallbackText || threadInfo?.lastAssistantText || "").trim()
+          : "";
+        const t3MsgFallback = t3ErrorText || t3FallbackError;
+        const parsedHumanText = finalParsed.hasExtractedText ? String(finalParsed.text || "").trim() : "";
+        const stderrClean = String(res.stderr || "").trim();
+        const rawErrorCandidates = [
+          finalParsed.isError && parsedHumanText ? parsedHumanText : "",
+          t3ErrorText,
+          stderrClean,
+          t3FallbackError,
+          parsedHumanText,
+          formattedFailure,
+        ].filter((s) => s && !isBareWrapperErrorText(s));
+        const rawErrorText = rawErrorCandidates[0] || "";
+        const localTz = (() => {
+          try {
+            return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+          } catch {
+            return "";
+          }
+        })();
+        const actualModelForFail = String(finalParsed.actualModel || threadInfo?.actualModel || "").trim();
+        const classified = classifyFailure({
+          error: rawErrorText || formattedFailure,
+          errorText: rawErrorText,
+          stderr: res.stderr,
+          actualModel: actualModelForFail,
+          model: requestedModel,
+          platform: worker.platform || worker.key || "",
+          timezone: localTz,
+          code: res.code,
+          signal: res.signal,
+          timedOut: Boolean(res.timedOut),
+        });
+        let errMsg =
+          classified.error_class === "quota_exhausted" ||
+          classified.error_class === "rate_limited" ||
+          classified.error_class === "auth_expired"
+            ? classified.error_message
+            : (t3MsgFallback && !finalParsed.hasExtractedText
+                ? redactSensitiveText(t3MsgFallback).slice(0, 1000)
+                : (isBareWrapperErrorText(formattedFailure) ? classified.error_message : redactSensitiveText(formattedFailure)));
         if (!usedT3Mcp && isT3 && (res.code === null || res.signal === "SIGTERM" || res.signal === "SIGKILL")) {
           const stopHint =
             "提示：超时或取消仅终止了本地 t3 CLI 进程，T3 Code 后台线程可能仍在运行，如需彻底停止请在 T3 Code 桌面端中止该线程。";
@@ -3430,17 +3485,20 @@ export class DeviceDaemon {
           gitStatusResult.status === "truncated" ||
           gitStatusResult.status === "timeout" ||
           gitStatusResult.status === "error";
+        // T3 CLI 不经 stdout 流式输出助手正文，须结合本轮线程快照（已按最后一条 user 隔离）防止对已开跑的轮次按瞬态网络错误重跑。
+        const hasT3CurrentTurnOutput = isT3 && Boolean(String(threadInfo?.lastAssistantText || "").trim());
         const hasPotentialSideEffects =
-          hadToolExecution || hasWorkspaceMutationOrUnknown || partialOutputBytes > 0;
-        const retryable = hasPotentialSideEffects
-          ? false
-          : isTransientCliFailure({
-              parsed: finalParsed,
-              stderr: res.stderr,
-              code: res.code,
-              signal: res.signal,
-              timedOut: Boolean(res.timedOut),
-            });
+          hadToolExecution || hasWorkspaceMutationOrUnknown || partialOutputBytes > 0 || hasT3CurrentTurnOutput;
+        const retryable =
+          hasPotentialSideEffects || NON_RETRYABLE_FAILURE_CLASSES.has(classified.error_class)
+            ? false
+            : isTransientCliFailure({
+                parsed: finalParsed,
+                stderr: res.stderr,
+                code: res.code,
+                signal: res.signal,
+                timedOut: Boolean(res.timedOut),
+              });
         const failT3Link = isT3 ? (finalParsed.threadLink || threadInfo?.link || "") : "";
         const failT3Status = isT3 ? (threadInfo?.status || finalParsed.status || "") : "";
         submittingReceipt = true;
@@ -3448,6 +3506,12 @@ export class DeviceDaemon {
         await this.client.fail(task.id, {
           error: errMsg,
           retryable,
+          error_class: classified.error_class,
+          error_text: classified.error_text,
+          reset_at: classified.reset_at,
+          error_provider: classified.error_provider,
+          actual_model: classified.actual_model,
+          timezone: localTz,
           data: {
             code: res.code,
             signal: res.signal,

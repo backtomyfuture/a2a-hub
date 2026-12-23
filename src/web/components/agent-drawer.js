@@ -9,6 +9,7 @@ import {
   bindModelPicker,
   copyText,
   escapeHtml,
+  formatCooldownLabel,
   formatRelativeTime,
   formatTelemetryDuration,
   isModelInAgentCatalog,
@@ -330,6 +331,24 @@ export function renderAgentDrawer(root, refreshFn) {
         }
 
         ${renderT3NativeControlSection(agent)}
+
+        ${
+          Array.isArray(agent.provider_cooldowns) && agent.provider_cooldowns.length
+            ? `<div class="stack-sm card" style="padding:10px 12px;margin-bottom:14px;background:var(--bg)">
+                <div style="font-weight:600;font-size:12px">提供方冷却与授权提醒</div>
+                <div class="row" style="gap:6px;flex-wrap:wrap">
+                  ${agent.provider_cooldowns
+                    .map((cd) => {
+                      const label = formatCooldownLabel(cd);
+                      const isAuth = cd?.error_class === "auth_expired";
+                      return `<span class="pill ${isAuth ? "pill-danger" : "pill-warning"}" title="${escapeHtml(cd?.reason || label)}">⏳ ${escapeHtml(label)}</span>`;
+                    })
+                    .join("")}
+                </div>
+                <div class="muted" style="font-size:11px">仅对应提供方处于冷却/需重登状态，多模型节点上的其他提供方仍可正常派单。</div>
+              </div>`
+            : ""
+        }
 
         ${
           agentConstraints.length

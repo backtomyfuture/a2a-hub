@@ -1194,3 +1194,76 @@ export function renderScriptInputsFields(
     </div>`,
   };
 }
+
+const FAILURE_LABELS_WEB = {
+  quota_exhausted: "额度阻塞",
+  rate_limited: "暂时限流",
+  auth_expired: "需重新登录",
+  provider_error: "服务暂不可用",
+  task_error: "执行失败",
+  unknown: "执行失败",
+};
+
+export function formatResetShort(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "";
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${min}`;
+}
+
+export function formatCooldownLabel(cd) {
+  if (!cd || typeof cd !== "object") return "";
+  const provider = String(cd.provider || "*").trim() || "*";
+  const cls = String(cd.error_class || "").trim().toLowerCase();
+  if (cls === "auth_expired") return `${provider} 登录已过期`;
+  const kind = cls === "rate_limited" ? "限流" : "额度";
+  const until = cd.reset_at ? formatResetShort(cd.reset_at) : "";
+  if (until) return `${provider} ${kind}冷却至 ${until}`;
+  return `${provider} ${kind}冷却中`;
+}
+
+// 读取任务结构化失败视图（优先 Hub 派生 failure，回退 receipt.meta，零构建浏览器纯辅助）。
+export function getTaskFailureInfo(task) {
+  if (!task || typeof task !== "object") return null;
+  const f = task.failure && typeof task.failure === "object" ? task.failure : null;
+  const meta = task.receipt?.meta && typeof task.receipt.meta === "object" ? task.receipt.meta : null;
+  const rawClass = String(f?.error_class || meta?.error_class || "").trim().toLowerCase();
+  const isFailed = task.state === "failed" || task.state === "rejected";
+  if (!rawClass && !isFailed) return null;
+  const errorClass = rawClass in FAILURE_LABELS_WEB ? rawClass : "unknown";
+  const errorProvider = String(f?.error_provider || meta?.error_provider || "").trim();
+  const resetAt = f?.reset_at || meta?.reset_at || null;
+  const errorText = String(f?.error_text ?? meta?.error_text ?? "").trim();
+  const label = String(f?.label || FAILURE_LABELS_WEB[errorClass] || "执行失败");
+  const isCapacityBlocked = errorClass === "quota_exhausted" || errorClass === "rate_limited";
+  const isAuthExpired = errorClass === "auth_expired";
+  let summary = String(f?.summary || "").trim();
+  if (!summary) {
+    const provPart = errorProvider ? `（${errorProvider}）` : "";
+    const resetPart = resetAt ? formatResetShort(resetAt) : "";
+    if (errorClass === "quota_exhausted") {
+      summary = `额度阻塞${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，请等待额度重置或切换其他模型"}`;
+    } else if (errorClass === "rate_limited") {
+      summary = `暂时限流${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，请稍后再试"}`;
+    } else if (errorClass === "auth_expired") {
+      summary = `登录已过期${provPart}，请在本机重新登录或授权`;
+    } else {
+      summary = String(task.error_message || (task.state === "rejected" ? "审批被拒绝" : "执行失败")).trim();
+    }
+  }
+  return {
+    error_class: errorClass,
+    error_provider: errorProvider,
+    reset_at: resetAt,
+    error_text: errorText,
+    label,
+    summary,
+    leader_hint: String(f?.leader_hint || "").trim(),
+    isCapacityBlocked,
+    isAuthExpired,
+  };
+}

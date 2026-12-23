@@ -3,6 +3,7 @@ import {
   agentDisplayModelInfo,
   agentSourceLabel,
   escapeHtml,
+  formatCooldownLabel,
   formatRelativeTime,
   formatTelemetryDuration,
   isScriptAgent,
@@ -119,6 +120,17 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
     : null;
   const isDegraded = Boolean(tel && (tel.health_status === "degraded" || tel.degraded === true));
   const queueDepth = Number(agent.queue_depth || 0);
+  const cooldowns = Array.isArray(agent.provider_cooldowns) ? agent.provider_cooldowns : [];
+  const cooldownChipsHtml = cooldowns
+    .slice(0, 3)
+    .map((cd) => {
+      const label = formatCooldownLabel(cd);
+      if (!label) return "";
+      const isAuth = cd?.error_class === "auth_expired";
+      return `<span class="chip ${isAuth ? "pill-danger" : "pill-warning"}" title="${escapeHtml(cd?.reason || label)}">⏳ ${escapeHtml(label)}</span>`;
+    })
+    .filter(Boolean)
+    .join("");
   const telChipsHtml = [
     telRatePct !== null
       ? `<span class="chip chip-telemetry" title="近 ${Number(tel.sample_count)} 次实证有效通过率">通过率 ${telRatePct}%</span>`
@@ -129,6 +141,7 @@ export function renderAgentCard(agent, tasks = [], options = {}) {
     isDegraded
       ? `<span class="chip pill-danger" title="连续失败 ${Number(tel.consecutive_failures || 0)} 次">⚠ 性能降级</span>`
       : "",
+    cooldownChipsHtml,
     wakeDegraded
       ? `<span class="chip pill-warn" title="${escapeHtml(agent.wake_health?.last_error || "提醒通道异常")}">⚠ 提醒异常</span>`
       : "",

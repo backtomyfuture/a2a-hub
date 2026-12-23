@@ -409,13 +409,58 @@ export class GatewayClient {
     });
   }
 
-  fail(taskId, { error = "execution_failed", retryable = false, data = {}, claimToken, claim_token, signal = null } = {}) {
+  fail(
+    taskId,
+    {
+      error = "execution_failed",
+      retryable = false,
+      error_class,
+      errorClass,
+      error_text,
+      errorText,
+      reset_at,
+      resetAt,
+      error_provider,
+      errorProvider,
+      actual_model,
+      actualModel,
+      timezone,
+      data = {},
+      claimToken,
+      claim_token,
+      signal = null,
+    } = {}
+  ) {
+    const body = {
+      error,
+      retryable,
+      data,
+    };
+    const effClass = error_class ?? errorClass;
+    const effText = error_text ?? errorText;
+    const effReset = reset_at ?? resetAt;
+    const effProvider = error_provider ?? errorProvider;
+    const effActualModel = actual_model ?? actualModel;
+    if (effClass !== undefined && effClass !== null && String(effClass).trim() !== "") {
+      body.error_class = String(effClass).trim();
+    }
+    if (effText !== undefined && effText !== null) {
+      body.error_text = String(effText);
+    }
+    if (effReset !== undefined && effReset !== null && String(effReset).trim() !== "") {
+      body.reset_at = String(effReset).trim();
+    }
+    if (effProvider !== undefined && effProvider !== null && String(effProvider).trim() !== "") {
+      body.error_provider = String(effProvider).trim();
+    }
+    if (effActualModel !== undefined && effActualModel !== null && String(effActualModel).trim() !== "") {
+      body.actual_model = String(effActualModel).trim();
+    }
+    if (timezone !== undefined && timezone !== null && String(timezone).trim() !== "") {
+      body.timezone = String(timezone).trim();
+    }
     return this.requestWithTransientRetry("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/fail`, {
-      body: withClaimToken({
-        error,
-        retryable,
-        data,
-      }, claimToken, claim_token),
+      body: withClaimToken(body, claimToken, claim_token),
       signal,
     });
   }

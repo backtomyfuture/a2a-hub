@@ -68,6 +68,20 @@ export function buildDispatchWarnings({ tasks = [], store, broker, wakeChannels 
       if (!c || c.severity === "blocking" || !c.message) continue;
       warnings.push(`${agentId} 限制提醒：${c.message}`);
     }
+    const telEngine = store?._telemetry || null;
+    if (telEngine && typeof telEngine.getProviderCooldown === "function") {
+      const cd = telEngine.getProviderCooldown(
+        agentId,
+        {
+          model: t?.model || ag.default_model || ag.detected_model || "",
+          platform: ag.platform || ag.worker_key || "",
+        },
+        now
+      );
+      if (cd) {
+        warnings.push(`${agentId} 提示：${cd.reason || `${cd.provider} 当前处于冷却中`}（不阻断派单，如有其他可用模型/节点可考虑切换）`);
+      }
+    }
     // 快捷命令只读取 params.inputs，不解析自然语言 input_text；调用方错传时给非阻断提示以免静默漏参
     if (isScriptWorker(ag)) {
       const schema =

@@ -20,6 +20,7 @@ import {
   collectTaskDeliverables,
   evaluateReceiptQuality,
   evaluateReceiptSchemaValidation,
+  presentTaskFailure,
 } from "./present.mjs";
 import { clampWaitSec, makeToolError } from "./util.mjs";
 
@@ -379,6 +380,7 @@ function inspectTaskView(ctx, args) {
   const actorId = readerActorId(ctx);
   const taggedRaw = tagTaskMine(detail, actorId);
   const tagged = deduplicateTaskMessages(taggedRaw);
+  const failure = tagged.failure || presentTaskFailure(tagged);
   const run = detail.run_id
     ? ctx.store.getWorkflowRun(detail.run_id)
     : (typeof ctx.store.getLatestWorkflowRunByContext === "function"
@@ -396,6 +398,7 @@ function inspectTaskView(ctx, args) {
     state: tagged.state,
     receipt_quality: evaluateReceiptQuality(tagged),
     ...(tagged.receipt_schema_validation ? { receipt_schema_validation: tagged.receipt_schema_validation } : {}),
+    ...(failure ? { failure, next_action_hint: failure.leader_hint } : {}),
     receipt_text: String(tagged.receipt?.text || tagged.receipt?.summary || ""),
     attachments: collectTaskAttachments(tagged),
     deliverables: collectTaskDeliverables(tagged),
@@ -1462,6 +1465,12 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         claimToken,
         error: errText,
         retryable: Boolean(args.retryable),
+        error_class: args.error_class,
+        error_text: args.error_text,
+        reset_at: args.reset_at,
+        error_provider: args.error_provider,
+        actual_model: args.actual_model,
+        timezone: args.timezone,
         actor: ctx.rawActor,
         requireClaimTokenOnRetry: true,
       });

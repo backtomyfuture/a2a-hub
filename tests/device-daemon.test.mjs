@@ -508,8 +508,12 @@ test("DeviceDaemon: 真并发多 Worker 执行、同上下文 Session 续接与 
     await Promise.all([...daemon._activeTasks.values()]);
     const droidFinal = (await owner.getTask(df.tasks[0].id)).task;
     assert.equal(droidFinal.state, "failed");
-    assert.ok(droidFinal.error_message.includes("402 usage limit reached"));
+    // Issue #218：402 usage limit 归类为 quota_exhausted，error_message 展示中文人话，脱敏原文落在 receipt.meta.error_text。
+    assert.equal(droidFinal.receipt?.meta?.error_class, "quota_exhausted");
+    assert.ok(droidFinal.error_message.includes("额度已用完"));
+    assert.ok(String(droidFinal.receipt?.meta?.error_text || "").includes("402 usage limit reached"));
     assert.equal(droidFinal.error_message.includes("Ignored hook"), false);
+    assert.equal(String(droidFinal.receipt?.meta?.error_text || "").includes("Ignored hook"), false);
   } finally {
     await rt.stop();
     fs.rmSync(hubDir, { recursive: true, force: true });

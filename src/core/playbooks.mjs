@@ -5,7 +5,8 @@
 import { clampTimeoutSec, controlKeysIn, sanitizeSlug } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
 import { sliceCodePoints } from "./event-hooks.mjs";
-import { extractDeliverables } from "./receipt.mjs";
+import { resolveModelProvider } from "./failure-classify.mjs";
+import { extractDeliverables, redactSensitiveText } from "./receipt.mjs";
 import { collectTaskDeliverables, formatDeliverablesLine } from "./task-present.mjs";
 import { STEP_KEY_CATEGORY_MAP, VALID_TASK_CATEGORIES } from "./telemetry.mjs";
 import { isValidModelInput, normalizeThinkingLevel } from "./thinking.mjs";
@@ -253,7 +254,9 @@ export function sanitizeAlertDetail(raw, maxLen = 160) {
   const rawStr = String(raw ?? "");
   const preCap = Math.max(limit * 8, 2048);
   const bounded = rawStr.length > preCap ? sliceCodePoints(rawStr, preCap) : rawStr;
-  const redacted = bounded
+  // 保留 ah_[REDACTED] 前缀约定（先于 redactSensitiveText 处理，避免 ah_* 被吞成裸 [REDACTED]），
+  // 再复用统一凭据脱敏内核覆盖 Bearer、sk-*/AIza*/ghp_*、Cookie/Set-Cookie、PEM 等，最后叠加 URL/查询串/Markdown 清理。
+  const redacted = redactSensitiveText(bounded.replace(/\bah_[A-Za-z0-9_-]+/g, "ah_[REDACTED]"))
     .replace(/\r\n?/g, "\n")
     .replace(/(https?:\/\/)[^/\s?#]+@/gi, "$1[REDACTED]@")
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
@@ -1607,6 +1610,17 @@ export function scoreAgentForStep(agent, step, usedVerifyAvoid = new Set(), { pl
     Array.isArray(agent?.constraints) && agent.constraints.some((c) => c && c.severity === "blocking");
   if (hasCommandError || hasBlockingConstraint) {
     score -= 200;
+  }
+
+  // 仅当目标步骤模型所属提供方（或通配 *）处于冷却态时降权；多模型节点的未冷却提供方零降权。
+  const cooldowns = Array.isArray(agent?.provider_cooldowns) ? agent.provider_cooldowns : [];
+  if (cooldowns.length > 0) {
+    const stepModel = String(step?.model || agent?.default_model || agent?.detected_model || "").trim();
+    const targetProvider = resolveModelProvider(stepModel, agent?.platform || agent?.worker_key || "");
+    const hit = cooldowns.find((cd) => cd && (cd.provider === targetProvider || cd.provider === "*"));
+    if (hit) {
+      score -= hit.error_class === "rate_limited" ? 60 : 90;
+    }
   }
 
   // 优先按步骤所属类别查询实证遥测（至少 3 条样本才生效，低样本严格保持原全局降权行为）

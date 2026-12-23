@@ -35,12 +35,14 @@ import {
   prepareMarkdownAttachment,
   storeMarkdownAttachment,
 } from "./handoff.mjs";
+import { formatCooldownSummary, NON_RETRYABLE_FAILURE_CLASSES } from "./failure-classify.mjs";
 import { isExactHubFileUri, redactSensitiveText } from "./receipt.mjs";
 import { formatReceiptTransferLines, normalizeReceiptTransfer } from "./receipt-schema.mjs";
 import {
   collectTaskDeliverables,
   evaluateReceiptQuality,
   evaluateReceiptSchemaValidation,
+  presentTaskFailure,
   resolveEffectiveFlowAction,
 } from "./task-present.mjs";
 import { isThinkingEmbeddedInModel, normalizeThinkingLevel } from "./thinking.mjs";
@@ -814,6 +816,10 @@ export class CoordinatorService {
         const deviceLoad = dev
           ? { active: activeCountByDevice.get(dev.id) || 0, max_concurrent: Number(dev.max_concurrent || 4) }
           : null;
+        const providerCooldowns =
+          telEngine && typeof telEngine.getAgentProviderCooldowns === "function"
+            ? telEngine.getAgentProviderCooldowns(a.id, now)
+            : [];
         return {
           id: a.id,
           name: sanitizeSingleLine(a.name || a.id, 40) || a.id,
@@ -833,6 +839,7 @@ export class CoordinatorService {
           device_load: deviceLoad,
           telemetry: agentTelemetry,
           routing_telemetry: routingTelemetry,
+          provider_cooldowns: providerCooldowns,
           models,
           model_catalog: modelCatalog,
         };
@@ -1118,7 +1125,12 @@ export class CoordinatorService {
             dispTel?.health_status === "degraded"
               ? ` | ⚠️ ${isCatTel ? `[${dispTel.category}] ` : ""}degraded`
               : "";
-          lines.push(`  * \`${a.id}\` (${statusStr}, 默认: ${defStr}${thinkPart}${loadPart}${degPart}${blockPart})`);
+          const cooldowns = Array.isArray(a.provider_cooldowns) ? a.provider_cooldowns : [];
+          const hasMultiModel = (Array.isArray(a.models) && a.models.length > 1) || (Array.isArray(a.model_catalog) && a.model_catalog.length > 1);
+          const cooldownPart = cooldowns.length
+            ? ` | ⏳ 冷却: ${cooldowns.map((cd) => sanitizeSingleLine(cd?.reason || formatCooldownSummary(cd), 80)).filter(Boolean).join("；")}${hasMultiModel && cooldowns.every((cd) => cd?.provider && cd.provider !== "*") ? "（其他模型仍可用）" : ""}`
+            : "";
+          lines.push(`  * \`${a.id}\` (${statusStr}, 默认: ${defStr}${thinkPart}${loadPart}${degPart}${cooldownPart}${blockPart})`);
         }
       } else {
         lines.push("- 可调度节点：暂无可用其他 Agent，请直接输出结论并 complete。");
@@ -1240,6 +1252,14 @@ export class CoordinatorService {
           const p95Str = displayTel.exec_p95_ms != null ? formatDurationText(displayTel.exec_p95_ms) : "-";
           const degradedPart = displayTel.health_status === "degraded" ? " ⚠️ degraded" : "";
           capParts.push(`${scopeLabel}: 成功率${ratePct}%/p50=${p50Str}/p95=${p95Str} (n=${displayTel.sample_count})${degradedPart}`);
+        }
+        const cooldowns = Array.isArray(a.provider_cooldowns) ? a.provider_cooldowns : [];
+        if (cooldowns.length) {
+          const hasMultiModel = (Array.isArray(a.models) && a.models.length > 1) || (Array.isArray(a.model_catalog) && a.model_catalog.length > 1);
+          const suffix = hasMultiModel && cooldowns.every((cd) => cd?.provider && cd.provider !== "*") ? "（其他模型仍可用）" : "";
+          capParts.push(
+            `⏳ 冷却: ${cooldowns.map((cd) => sanitizeSingleLine(cd?.reason || formatCooldownSummary(cd), 80)).filter(Boolean).join("；")}${suffix}`
+          );
         }
         if (a.blocking_constraints?.length) {
           capParts.push(`⚠️ 阻断约束(暂勿派单): ${a.blocking_constraints.join("；")}`);
@@ -1997,7 +2017,24 @@ export class CoordinatorService {
         handoffUntrustedLines.push(safeAuth);
         compactUntrustedLines.push(safeAuth);
       } else {
-        const err = String(c.error_message || c.state || "execution_failed").trim();
+        const failInfo = presentTaskFailure(c);
+        if (failInfo) {
+          // 围栏外仅输出 Hub 确定性分类/枚举与建议，不含下游不可信原文，防提示词注入。
+          const metaParts = [
+            `error_class=${failInfo.error_class}`,
+            failInfo.error_provider ? `error_provider=${sanitizeSingleLine(failInfo.error_provider, 64)}` : "",
+            failInfo.reset_at ? `reset_at=${sanitizeSingleLine(failInfo.reset_at, 40)}` : "",
+          ].filter(Boolean).join(", ");
+          const safeHeadSummary = NON_RETRYABLE_FAILURE_CLASSES.has(failInfo.error_class)
+            ? failInfo.summary
+            : failInfo.label;
+          const headLine = `⚠️ Hub 失败分类 (${c.state}) [${metaParts}]：${safeHeadSummary}`;
+          const hintLine = `建议：${failInfo.leader_hint}`;
+          lines.push(headLine, hintLine);
+          handoffLines.push(headLine, hintLine);
+          compactLines.push(headLine, hintLine);
+        }
+        const err = String(failInfo?.error_text || c.error_message || c.state || "execution_failed").trim();
         const rawErrLine = `❌ 执行未成功 (${c.state})：${err}`;
         const safeErr = escapeSubtaskFenceTags(rawErrLine);
         untrustedLines.push(safeErr);
