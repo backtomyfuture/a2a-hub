@@ -1,5 +1,5 @@
 import { api } from "../api.js";
-import { buildEdgeQuickSnippets, isEventSchedule, slugifyScheduleId } from "../components/schedule-form.js";
+import { buildEdgeQuickSnippets, formatEventTriggerSummary, isEventSchedule, slugifyScheduleId } from "../components/schedule-form.js";
 import { resetScheduleModalState } from "../components/schedule-modal.js";
 import { formatHumanSchedule } from "../cron-human.js";
 import { agentAvatar, deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
@@ -247,7 +247,7 @@ function renderScheduleRow(sch, agentMap, { showDriverTag = false } = {}) {
   const lastRun = sch.last_run;
   const isErr = sch.health === "failing" || sch.health === "missed" || sch.health === "attention";
   const rawPeriodTip = isEvent
-    ? `Webhook 事件推送 · 防抖 ${Number(trig.debounce_sec || 0)}s (${trig.debounce_mode === "sliding" ? "滑动" : "固定"}) · 去重 ${Number(trig.dedup_window_sec || 0)}s · 最长等待 ${Number(trig.max_wait_sec || 3600)}s`
+    ? `Webhook 事件推送 · ${formatEventTriggerSummary(trig)}`
     : `${sch.cron_expr || formatInterval(sch.interval_min)} · ${sch.timezone || "Asia/Shanghai"}`;
   const humanLabel = formatHumanSchedule(sch);
   const errSnippet = lastRun?.error_message || (sch.missed ? `已超过预期窗口未收到打卡` : "");

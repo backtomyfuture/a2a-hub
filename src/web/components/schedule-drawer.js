@@ -23,10 +23,12 @@ import {
   areAllStepsPureScript,
   bindHubFormEvents,
   buildEdgeQuickSnippets,
+  buildHookAiGuide,
   buildHookQuickSnippets,
   buildHubSchedulePayload,
   createHubFormDraft,
   EDGE_EVERY_PRESETS,
+  formatEventTriggerSummary,
   isEventSchedule,
   renderHubAdvancedDetails,
   renderHubCheckSection,
@@ -35,6 +37,7 @@ import {
   renderHubStepsEditor,
   renderHubSummarizeSection,
   renderHumanTimePicker,
+  revealEventTriggerValidationError,
 } from "./schedule-form.js";
 import { bindWorkflowActionEvents, renderWorkflowActionControls } from "./workflow-actions.js";
 
@@ -656,14 +659,12 @@ function resolveHookFullUrl(hookInfo, sch) {
 
 function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = "" } = {}) {
   const trig = sch?.task_template?.trigger || {};
-  const debounceSec = Number(trig.debounce_sec || 0);
-  const debounceMode = trig.debounce_mode === "sliding" ? "滑动延后 (sliding)" : "固定窗口 (fixed)";
-  const dedupSec = Number(trig.dedup_window_sec || 0);
-  const maxWaitSec = Number(trig.max_wait_sec || 3600);
   const allowedActions = Array.isArray(trig.allowed_actions) ? trig.allowed_actions : ["fire", "cancel"];
   const allowCancel = allowedActions.includes("cancel");
   const pendingCount = Math.max(0, Number(sch?.pending_hooks_count || 0));
   const keyVersion = hookInfo?.key_version ?? trig.key_version ?? 1;
+  const triggerSummaryText = formatEventTriggerSummary(trig);
+  const aiGuideText = buildHookAiGuide({ trigger: trig });
 
   const summaryCard = `
     <div class="card stack-sm" style="padding:12px;background:var(--bg)">
@@ -674,9 +675,23 @@ function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = 
           <span class="${pendingCount > 0 ? "sch-pending-badge" : "tag-subtle"}" data-sch-hook-pending>${pendingCount} 条挂起</span>
         </div>
       </div>
-      <div class="muted" style="font-size:12px">
-        防抖：${debounceSec}s（${debounceMode}） · 去重窗口：${dedupSec}s · 最长等待：${maxWaitSec}s · 动作：${escapeHtml(allowedActions.join(" / "))}
+      <div class="muted" style="font-size:12px" data-sch-hook-summary>
+        ${escapeHtml(triggerSummaryText)}
       </div>
+    </div>
+  `;
+
+  const aiGuideCard = `
+    <div class="stack-sm" style="background:var(--surface-2);padding:12px;border-radius:10px" data-sch-hook-ai-guide>
+      <div class="row-between" style="gap:8px;flex-wrap:wrap">
+        <strong style="font-size:12px">方式 C：复制给本机 AI 助手的接入说明</strong>
+        <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-copy-ai-guide">复制接入说明</button>
+      </div>
+      <div class="muted" style="font-size:11px">仅含安全占位与协议说明，永远不包含真实令牌（即使上方已显示）、真实地址、私密数据或任务提示词。</div>
+      <details class="adv-details" data-sch-hook-ai-guide-details>
+        <summary style="font-size:11px">查看接入说明内容</summary>
+        <div class="code-box" id="sch-hook-ai-guide-box" style="font-size:11px;user-select:all;margin-top:6px">${escapeHtml(aiGuideText)}</div>
+      </details>
     </div>
   `;
 
@@ -688,6 +703,7 @@ function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = 
           <span>加载 Webhook 令牌失败：${escapeHtml(loadError)}</span>
           <button type="button" class="btn btn-secondary btn-sm" id="sch-hook-reload-btn">重试加载</button>
         </div>
+        ${aiGuideCard}
       </div>
     `;
   }
@@ -760,6 +776,8 @@ function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = 
         </div>
         <div class="code-box mono" style="max-height:110px">${escapeHtml(snippets.shortcutBody)}</div>
       </div>
+
+      ${aiGuideCard}
     </div>
   `;
 }
@@ -808,6 +826,12 @@ function bindHookPanelEvents(hookPanel, sch, root, refreshFn) {
     }
     const s = buildHookQuickSnippets({ hookUrl, hookToken, allowCancel, maskToken: false });
     void copyText(s.cancelCurl, "已复制撤销命令");
+  });
+  hookPanel.querySelector("#sch-hook-copy-ai-guide")?.addEventListener("click", () => {
+    void copyText(
+      buildHookAiGuide({ trigger: trig }),
+      "已复制接入说明（仅含安全占位，不含令牌与提示词）"
+    );
   });
   const rotateBtn = hookPanel.querySelector("#sch-hook-rotate-token");
   rotateBtn?.addEventListener("click", async () => {
@@ -1214,6 +1238,7 @@ export function renderScheduleDrawer(root, refreshFn) {
         await refreshFn();
         renderScheduleDrawer(root, refreshFn);
       } catch (err) {
+        revealEventTriggerValidationError(root, draft);
         showToast(err.message, true);
       }
     });
