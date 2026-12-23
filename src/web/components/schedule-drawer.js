@@ -26,18 +26,19 @@ import {
   buildHookAiGuide,
   buildHookQuickSnippets,
   buildHubSchedulePayload,
+  clearHubFormError,
   createHubFormDraft,
   EDGE_EVERY_PRESETS,
   formatEventTriggerSummary,
   isEventSchedule,
-  renderHubAdvancedDetails,
-  renderHubCheckSection,
-  renderHubCoordinatorSection,
-  renderHubNotifyRuleSection,
-  renderHubStepsEditor,
-  renderHubSummarizeSection,
+  isScheduleNotifyDeliveryIssue,
+  renderHubAdvancedWorkspace,
+  renderHubNotifyQuickSection,
+  renderHubWhoSection,
   renderHumanTimePicker,
+  resolveNotifyDeliveryStatus,
   revealEventTriggerValidationError,
+  revealHubFormValidationError,
 } from "./schedule-form.js";
 import { bindWorkflowActionEvents, renderWorkflowActionControls } from "./workflow-actions.js";
 
@@ -103,17 +104,18 @@ function findLatestRunId(sch) {
 
 function healthInfo(sch) {
   const h = sch.health || "idle";
-  if (h === "paused") return { dot: "is-idle", pill: "pill", text: sch.driver === "edge" ? "已静默" : "已暂停" };
+  if (h === "paused") return { dot: "is-idle", pill: "pill", text: sch.driver === "edge" ? "已关闭逾期提醒" : "已暂停运行" };
   if (h === "running") return { dot: "is-run", pill: "pill pill-primary", text: "执行中" };
   if (h === "attention") return { dot: "is-warn", pill: "pill pill-warning", text: "待你介入" };
   if (h === "missed") return { dot: "is-fail", pill: "pill pill-danger", text: "超时未报" };
   if (h === "failing") return { dot: "is-fail", pill: "pill pill-danger", text: "上次失败" };
+  if (isScheduleNotifyDeliveryIssue(sch)) return { dot: "is-warn", pill: "pill pill-warning", text: "已完成，通知未送达" };
   if (h === "healthy") return { dot: "is-ok", pill: "pill pill-success", text: "正常" };
-  return { dot: "is-idle", pill: "pill", text: sch.driver === "hub" ? "待触发" : "待首报" };
+  return { dot: "is-idle", pill: "pill", text: sch.driver === "hub" ? (isEventSchedule(sch) ? "等待触发" : "待运行") : "待首报" };
 }
 
 function runStateText(state) {
-  if (state === "noop") return "静默打卡";
+  if (state === "noop") return "无新内容";
   if (state === "skipped_overlap") return "跳过重入";
   if (state === "skipped_paused") return "目标暂停跳过";
   if (state === "debounced_canceled") return "防抖窗口内已取消";
@@ -207,14 +209,8 @@ function shouldShowCoordinatorRunTab(sch) {
 }
 
 function formatNotifyDeliveryBadge(delivery) {
-  const st = String(delivery?.status || "pending");
-  if (st === "sent") return { tone: "ok", label: `已推送 (${Number(delivery.sent || 0)}/${Number(delivery.total || 0)})` };
-  if (st === "partial") return { tone: "warn", label: `部分成功 (${Number(delivery.sent || 0)}/${Number(delivery.total || 0)})` };
-  if (st === "failed") return { tone: "err", label: "推送失败" };
-  if (st === "muted") return { tone: "muted", label: "已静音 (AH_NOTIFY_ON)" };
-  if (st === "no_channels") return { tone: "warn", label: "未配置通知渠道" };
-  if (st === "skipped") return { tone: "muted", label: "未触发推送" };
-  return { tone: "muted", label: "待推送/未记录" };
+  const resolved = resolveNotifyDeliveryStatus(delivery);
+  return { tone: resolved.tone, label: resolved.label, isFailure: resolved.isFailure };
 }
 
 export function renderNotifyAuditCardHtml(sch, run) {
@@ -391,9 +387,25 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
   const legacyModelBannerHtml = sch.legacy_top_level_ignored
     ? `<div class="schedule-snippet is-err" style="white-space:normal;padding:8px 10px;border-radius:8px;background:var(--danger-soft,rgba(239,68,68,.08))">⚠ 检测到旧版顶层模型配置已废除，已拦截自动运行以防静默换模型；请点右上角「编辑」按步骤重新指定模型并保存。</div>`
     : "";
+  const runDelivery = run?.notify_audit?.delivery || sch.last_run?.notify_audit?.delivery || null;
+  const runDeliveryInfo = runDelivery ? resolveNotifyDeliveryStatus(runDelivery) : null;
+  const showNotifyFailedBanner = Boolean(
+    ((run && run.status === "completed") || (!run && sch.last_run?.state === "completed")) &&
+      runDeliveryInfo?.isFailure
+  );
+  const notifyFailedBannerHtml = showNotifyFailedBanner
+    ? `<div class="auto-notify-banner" role="status" data-sch-notify-failed-banner>
+        <div style="min-width:0;flex:1">
+          <strong>已完成，${escapeHtml(runDeliveryInfo.label)}</strong>
+          <div class="muted" style="font-size:12px;margin-top:2px">任务本身已执行成功，无需重跑；请检查通知渠道或直接查看结果。</div>
+        </div>
+        ${run?.context_id || sch.last_run?.context_id ? `<button type="button" class="btn btn-secondary btn-sm" data-sch-jump-thread="${escapeHtml(run?.context_id || sch.last_run?.context_id)}">查看结果 ${uiIcon("arrow-right", 12)}</button>` : ""}
+      </div>`
+    : "";
 
   const timelineHtml = `
     ${legacyModelBannerHtml}
+    ${notifyFailedBannerHtml}
     <div class="sch-run-timeline">
       ${steps
         .map((st, idx) => {
@@ -475,7 +487,7 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
 
 function renderHistoryHtml(sch) {
   const runs = [...(Array.isArray(sch.recent_runs) ? sch.recent_runs : [])].reverse();
-  if (!runs.length) return `<div class="empty-box" style="padding:20px">暂无执行或打卡历史记录</div>`;
+  if (!runs.length) return `<div class="empty-box" style="padding:20px">暂无运行或上报记录</div>`;
   return `
     <div class="stack-sm">
       ${runs
@@ -672,7 +684,7 @@ function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = 
         <strong style="font-size:13px">Webhook 事件触发参数</strong>
         <div class="row" style="gap:6px">
           <span class="tag-subtle">版本 v${escapeHtml(String(keyVersion))}</span>
-          <span class="${pendingCount > 0 ? "sch-pending-badge" : "tag-subtle"}" data-sch-hook-pending>${pendingCount} 条挂起</span>
+          <span class="${pendingCount > 0 ? "sch-pending-badge" : "tag-subtle"}" data-sch-hook-pending>${pendingCount} 条排队</span>
         </div>
       </div>
       <div class="muted" style="font-size:12px" data-sch-hook-summary>
@@ -953,6 +965,15 @@ export function refreshScheduleDrawerStatus(root, refreshFn = () => {}) {
     pill.className = hi.pill;
     pill.textContent = hi.text;
   }
+  const toggleBtn = root.querySelector("#sch-drawer-toggle-enabled");
+  if (toggleBtn) {
+    const isEdge = sch.driver !== "hub";
+    toggleBtn.textContent = sch.enabled ? (isEdge ? "关闭异常提醒" : "暂停运行") : (isEdge ? "恢复异常提醒" : "恢复运行");
+    toggleBtn.setAttribute?.("data-next-enabled", sch.enabled ? "0" : "1");
+    toggleBtn.title = isEdge
+      ? (sch.enabled ? "仅静默中台的逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知" : "恢复中台的逾期提醒；助手任务本身一直在执行，失败仍可能触发通知")
+      : (sch.enabled ? "暂停此中台任务的后续运行" : "恢复此中台任务的后续运行");
+  }
   const histCount = root.querySelector("[data-sch-history-count]");
   if (histCount) histCount.textContent = String((sch.recent_runs || []).length);
 
@@ -961,7 +982,7 @@ export function refreshScheduleDrawerStatus(root, refreshFn = () => {}) {
     const pendingEl = root.querySelector("[data-sch-hook-pending]");
     if (pendingEl) {
       const pending = Math.max(0, Number(sch.pending_hooks_count || 0));
-      pendingEl.textContent = `${pending} 条挂起`;
+      pendingEl.textContent = `${pending} 条排队`;
       pendingEl.className = pending > 0 ? "sch-pending-badge" : "tag-subtle";
     }
   } else if (activeTab === "history") {
@@ -999,14 +1020,21 @@ export function renderScheduleDrawer(root, refreshFn) {
   const canTrigger = isHub || Boolean(sch.triggerable);
   const activeTab = resolveDrawerActiveTab(sch);
   const hi = healthInfo(sch);
-  const sourceLabel = isHub ? (isEvent ? "中台编排 · Webhook 事件" : "中台编排") : `外部自管 · ${sch.agent_device_name || agentMap.get(sch.agent_id)?.name || sch.agent_id}`;
+  const sourceLabel = isHub
+    ? (isEvent ? "事件触发" : "按时间运行")
+    : `助手自己管理 · ${sch.agent_device_name || agentMap.get(sch.agent_id)?.name || sch.agent_id}`;
 
-  const createdBy = sch.created_by || "owner";
-  const updatedBy = sch.updated_by || "owner";
+  // 仅展示服务端实际提供的创建/修改归属，缺失时不补造历史归属
+  const rawCreatedBy = typeof sch.created_by === "string" ? sch.created_by.trim() : "";
+  const rawUpdatedBy = typeof sch.updated_by === "string" ? sch.updated_by.trim() : "";
+  const formatActorName = (id, nameHint) => {
+    if (id === "owner") return "机主";
+    return nameHint || agentMap.get(id)?.name || id;
+  };
   const auditParts = [];
-  if (isHub && createdBy !== "owner") auditParts.push(`由 ${sch.created_by_name || agentMap.get(createdBy)?.name || createdBy} 创建`);
-  if (isHub && updatedBy !== "owner" && (updatedBy !== createdBy || createdBy === "owner")) {
-    auditParts.push(`最近由 ${sch.updated_by_name || agentMap.get(updatedBy)?.name || updatedBy} 修改`);
+  if (rawCreatedBy) auditParts.push(`由 ${formatActorName(rawCreatedBy, sch.created_by_name)} 创建`);
+  if (rawUpdatedBy && rawUpdatedBy !== rawCreatedBy) {
+    auditParts.push(`最近由 ${formatActorName(rawUpdatedBy, sch.updated_by_name)} 修改`);
   }
 
   let draft = null;
@@ -1049,14 +1077,15 @@ export function renderScheduleDrawer(root, refreshFn) {
             <div class="muted" style="font-size:12px;margin-top:4px">${escapeHtml(sourceLabel)} · ${escapeHtml(formatHumanSchedule(sch))}</div>
             ${auditParts.length ? `<div class="muted" style="font-size:11px;margin-top:3px">${escapeHtml(auditParts.join(" · "))}</div>` : ""}
           </div>
-          <div class="row" style="gap:6px;flex-shrink:0">
+          <div class="auto-drawer-head-actions">
             ${canTrigger ? `<button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-run">${uiIcon("play", 12)} 立即运行</button>` : ""}
+            <button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-toggle-enabled" data-next-enabled="${sch.enabled ? "0" : "1"}" title="${escapeHtml(!isHub ? (sch.enabled ? "仅静默中台的逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知" : "恢复中台的逾期提醒；助手任务本身一直在执行，失败仍可能触发通知") : (sch.enabled ? "暂停此中台任务的后续运行" : "恢复此中台任务的后续运行"))}">${sch.enabled ? (!isHub ? "关闭异常提醒" : "暂停运行") : (!isHub ? "恢复异常提醒" : "恢复运行")}</button>
             <button type="button" class="btn btn-ghost btn-sm btn-icon btn-danger-ghost" id="sch-drawer-delete" title="移除定时" aria-label="移除定时">${uiIcon("trash", 14)}</button>
             <button type="button" class="btn btn-ghost btn-sm" id="sch-drawer-close">关闭</button>
           </div>
         </div>
 
-        <div class="seg-control" style="margin-bottom:14px">
+        <div class="seg-control auto-drawer-tabs" style="margin-bottom:14px">
           ${
             isHub
               ? `<button type="button" class="seg-btn ${activeTab === "run" ? "active" : ""}" data-sch-drawer-tab="run">本轮过程</button>
@@ -1065,7 +1094,7 @@ export function renderScheduleDrawer(root, refreshFn) {
                  <button type="button" class="seg-btn ${activeTab === "history" ? "active" : ""}" data-sch-drawer-tab="history">执行历史 (<span data-sch-history-count>${(sch.recent_runs || []).length}</span>)</button>`
               : `<button type="button" class="seg-btn ${activeTab === "edit" ? "active" : ""}" data-sch-drawer-tab="edit">编辑设置</button>
                  <button type="button" class="seg-btn ${activeTab === "history" ? "active" : ""}" data-sch-drawer-tab="history">执行历史 (<span data-sch-history-count>${(sch.recent_runs || []).length}</span>)</button>
-                 <button type="button" class="seg-btn ${activeTab === "checkin" ? "active" : ""}" data-sch-drawer-tab="checkin">打卡接入代码</button>`
+                 <button type="button" class="seg-btn ${activeTab === "checkin" ? "active" : ""}" data-sch-drawer-tab="checkin">接入上报</button>`
           }
         </div>
 
@@ -1076,41 +1105,44 @@ export function renderScheduleDrawer(root, refreshFn) {
               ? `<div data-sch-hook-panel>${renderHookTabHtml(sch, cachedHookInfo, { isTokenVisible: hookTokenVisible.has(sch.id) })}</div>`
             : activeTab === "edit"
               ? isHub
-                ? `<form id="sch-drawer-hub-form" class="stack-md" data-sch-edit-panel>
+                ? `<form id="sch-drawer-hub-form" class="stack-md" data-sch-edit-panel novalidate>
                     ${
                       sch.has_invalid_model
                         ? `<div class="error-banner" style="font-size:12px">检测到模型配置失效：${escapeHtml(
                             (Array.isArray(sch.effective_steps) ? sch.effective_steps : [])
                               .flatMap((st) => (Array.isArray(st.targets) ? st.targets : []))
                               .find((t) => t.model_valid === false && t.model_error)?.model_error ||
-                              "部分步骤配置的模型不在最新可用目录中，请在下方重新选择"
+                              "部分步骤配置的模型不在最新可用目录中，请在下方高级设置中重新选择"
                           )}</div>`
                         : ""
                     }
                     <div class="field">
-                      <span>运行周期 / 触发方式</span>
+                      <span>1. 什么时候</span>
                       <div data-sch-time-slot>${renderHumanTimePicker(draft, { isCreate: false })}</div>
                     </div>
-                    <div data-sch-check-slot>${renderHubCheckSection(draft)}</div>
-                    <label class="field">
-                      <span>任务目标 *</span>
-                      <textarea name="input_text" data-sch-goal-input rows="3" placeholder="写明执行目标与预期交付物..." ${areAllStepsPureScript(draft, agentMap) ? "" : "required"}>${escapeHtml(draft.inputText)}</textarea>
-                    </label>
-                    <label class="field">
-                      <span>任务名称</span>
-                      <input type="text" name="name" data-sch-name-input value="${escapeHtml(draft.name)}" placeholder="例如：每日代码巡检" />
-                    </label>
-                    <div class="field">
-                      <span>执行步骤</span>
-                      <div data-sch-steps-slot>${renderHubStepsEditor(draft, agents, devices, playbooks)}</div>
-                      <div data-sch-coordinator-slot style="margin-top:10px">${renderHubCoordinatorSection(draft, agents)}</div>
+                    <div class="stack-sm">
+                      <label class="field">
+                        <span>2. 做什么${areAllStepsPureScript(draft, agentMap) ? "（快捷命令可留空）" : " *"}</span>
+                        <textarea name="input_text" data-sch-goal-input rows="3" placeholder="写明执行目标与预期交付物..." ${areAllStepsPureScript(draft, agentMap) ? "" : "required"}>${escapeHtml(draft.inputText)}</textarea>
+                      </label>
+                      <label class="field">
+                        <span>任务名称</span>
+                        <input type="text" name="name" data-sch-name-input value="${escapeHtml(draft.name)}" placeholder="例如：每日代码巡检" />
+                      </label>
                     </div>
-                    ${renderHubSummarizeSection(draft, agents)}
-                    <div data-sch-notify-slot>${renderHubNotifyRuleSection(draft)}</div>
-                    ${renderHubAdvancedDetails(draft, { isCreate: false })}
-                    <div class="row-between" style="padding-top:4px">
-                      <span class="muted" style="font-size:11px">修改执行人或时间不会丢失历史记录</span>
-                      <button type="submit" class="btn btn-primary">保存修改</button>
+                    <div class="field">
+                      <span>3. 谁来做</span>
+                      <div data-sch-who-slot>${renderHubWhoSection(draft, agents, devices, playbooks)}</div>
+                    </div>
+                    <div class="field">
+                      <span>4. 何时提醒</span>
+                      <div data-sch-notify-quick-slot>${renderHubNotifyQuickSection(draft)}</div>
+                    </div>
+                    ${renderHubAdvancedWorkspace(draft, { agents, devices, playbooks, isCreate: false })}
+                    <div class="error-banner auto-form-error-banner hidden" role="alert" data-sch-form-error></div>
+                    <div class="row-between" style="padding-top:4px;flex-wrap:wrap;gap:8px">
+                      <span class="muted" style="font-size:11px">仅改名或调整时间不会覆盖既有步骤与规则</span>
+                      <button type="submit" class="btn btn-primary" data-sch-submit-btn>保存修改</button>
                     </div>
                   </form>`
                 : `<form id="sch-drawer-edge-form" class="stack-md" data-sch-edit-panel>
@@ -1137,14 +1169,14 @@ export function renderScheduleDrawer(root, refreshFn) {
                     <label class="field"><span>显示名称</span><input type="text" name="name" value="${escapeHtml(sch.name)}" required /></label>
                     <label class="field"><span>备注说明（选填）</span><input type="text" name="summary" value="${escapeHtml(sch.summary || "")}" placeholder="例如：每周自动续签开发证书" /></label>
                     <label class="field"><span>超时宽限期（秒，留空则按周期自动计算）</span><input type="number" name="grace_sec" min="0" max="86400" value="${sch.grace_sec ?? ""}" placeholder="自动（当前 ${escapeHtml(sch.effective_grace_sec ?? "-")} 秒）" /></label>
-                    <label class="row" style="font-size:13px;cursor:pointer"><input type="checkbox" name="enabled" value="1" ${sch.enabled ? "checked" : ""} /><span>启用超时与异常告警（取消勾选可临时静默）</span></label>
+                    <label class="row" style="font-size:13px;cursor:pointer;align-items:flex-start"><input type="checkbox" name="enabled" value="1" ${sch.enabled ? "checked" : ""} /><span>开启逾期提醒（关闭后仅静默逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知）</span></label>
                     <label class="row" style="font-size:13px;cursor:pointer"><input type="checkbox" name="triggerable" value="1" ${sch.triggerable ? "checked" : ""} /><span>显示「立即运行」按钮（仅当该助手同时监听中台新任务时勾选）</span></label>
                     <div style="text-align:right"><button type="submit" class="btn btn-primary">保存观测设置</button></div>
                   </form>`
               : activeTab === "history"
                 ? `<div data-sch-history-list>${renderHistoryHtml(sch)}</div>`
                 : `<div class="stack-md">
-                    <div class="muted" style="font-size:12px">让外部助手或本地脚本在每次执行完后调用一次中台打卡接口即可；成功/空转不刷屏对话线程，失败或超时未报时自动推送提醒。</div>
+                    <div class="muted" style="font-size:12px">让助手或脚本在每次运行后上报结果。未按时上报时，按你的提醒设置处理。</div>
                     <div class="stack-sm">
                       <div class="row-between"><strong style="font-size:12px">方式 A：Bot 提示词片段</strong><button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-copy-bot">复制提示词</button></div>
                       <div class="code-box" id="sch-drawer-bot-code">${escapeHtml(snippets.botPrompt)}</div>
@@ -1183,6 +1215,27 @@ export function renderScheduleDrawer(root, refreshFn) {
       showToast(err.message, true);
     } finally {
       drawerRunBtn.disabled = false;
+    }
+  });
+
+  const drawerToggleBtn = root.querySelector("#sch-drawer-toggle-enabled");
+  drawerToggleBtn?.addEventListener("click", async () => {
+    if (drawerToggleBtn.disabled) return;
+    const nextEnabled = drawerToggleBtn.getAttribute("data-next-enabled") === "1";
+    drawerToggleBtn.disabled = true;
+    try {
+      await api.upsertSchedule(sch.id, { enabled: nextEnabled }, isHub ? null : sch.agent_id);
+      showToast(
+        nextEnabled
+          ? (isHub ? `已恢复「${sch.name}」的运行` : `已恢复「${sch.name}」的逾期提醒`)
+          : (isHub ? `已暂停「${sch.name}」的运行` : `已关闭「${sch.name}」的逾期提醒（助手任务仍会继续执行，失败仍可能触发通知）`)
+      );
+      await refreshFn();
+      refreshScheduleDrawerStatus(root, refreshFn);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      drawerToggleBtn.disabled = false;
     }
   });
 
@@ -1225,6 +1278,7 @@ export function renderScheduleDrawer(root, refreshFn) {
     bindHubFormEvents(root, draft, { agents, devices, playbooks, isCreate: false });
     root.querySelector("#sch-drawer-hub-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
+      clearHubFormError(root);
       try {
         const saveRes = await api.upsertSchedule(sch.id, buildHubSchedulePayload(draft, { isCreate: false }));
         if (saveRes?.hook) {
@@ -1239,6 +1293,7 @@ export function renderScheduleDrawer(root, refreshFn) {
         renderScheduleDrawer(root, refreshFn);
       } catch (err) {
         revealEventTriggerValidationError(root, draft);
+        revealHubFormValidationError(root, draft, err);
         showToast(err.message, true);
       }
     });

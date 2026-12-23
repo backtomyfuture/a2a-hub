@@ -409,23 +409,29 @@ export function computePreviewNextRunMs(scheduleConfig = {}, timeZone = DEFAULT_
   return null;
 }
 
-export function previewNextRunText(scheduleConfig = {}, timeZone = DEFAULT_TZ, now = Date.now()) {
-  const nextMs = computePreviewNextRunMs(scheduleConfig, timeZone, now);
-  if (!nextMs) return "Cron 表达式格式有误";
+export function formatNextRunAtText(nextMs, timeZone = DEFAULT_TZ, now = Date.now()) {
+  const num = Number(nextMs);
+  if (!Number.isFinite(num) || num <= 0) return "";
   const tz = String(timeZone || DEFAULT_TZ).trim() || DEFAULT_TZ;
   const today = getPartsInTz(now, tz);
   const tomorrow = getPartsInTz(Number(now) + 86_400_000, tz);
-  const target = getPartsInTz(nextMs, tz);
+  const target = getPartsInTz(num, tz);
   const hhmm = `${pad2(target.hour)}:${pad2(target.minute)}`;
 
   if (target.year === today.year && target.month === today.month && target.day === today.day) {
-    return `下次触发：今天 ${hhmm}`;
+    return `今天 ${hhmm}`;
   }
   if (target.year === tomorrow.year && target.month === tomorrow.month && target.day === tomorrow.day) {
-    return `下次触发：明天 ${hhmm}`;
+    return `明天 ${hhmm}`;
   }
   if (target.year === today.year) {
-    return `下次触发：${target.month}月${target.day}日 ${hhmm}`;
+    return `${target.month}月${target.day}日 ${hhmm}`;
   }
-  return `下次触发：${target.year}年${target.month}月${target.day}日 ${hhmm}`;
+  return `${target.year}年${target.month}月${target.day}日 ${hhmm}`;
+}
+
+export function previewNextRunText(scheduleConfig = {}, timeZone = DEFAULT_TZ, now = Date.now()) {
+  const nextMs = computePreviewNextRunMs(scheduleConfig, timeZone, now);
+  if (!nextMs) return "Cron 表达式格式有误";
+  return `下次触发：${formatNextRunAtText(nextMs, timeZone, now)}`;
 }

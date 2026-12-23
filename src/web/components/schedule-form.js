@@ -102,6 +102,66 @@ export function isEventSchedule(sch) {
   return Boolean(sch && sch.driver === "hub" && (sch.trigger_type === "event" || sch.task_template?.trigger?.type === "event"));
 }
 
+// 统一通知投递状态解析（列表、抽屉与筛选共用，严禁把静音/未命中/无记录误判为推送失败）
+export function resolveNotifyDeliveryStatus(delivery) {
+  const st = String(delivery?.status || "").trim().toLowerCase();
+  if (st === "sent") {
+    return {
+      status: "sent",
+      tone: "ok",
+      label: `已送达 (${Number(delivery.sent || 0)}/${Number(delivery.total || 0)})`,
+      isFailure: false,
+    };
+  }
+  if (st === "partial") {
+    return {
+      status: "partial",
+      tone: "warn",
+      label: `部分送达 (${Number(delivery.sent || 0)}/${Number(delivery.total || 0)})`,
+      isFailure: true,
+    };
+  }
+  if (st === "failed") {
+    return {
+      status: "failed",
+      tone: "err",
+      label: "通知未送达",
+      isFailure: true,
+    };
+  }
+  if (st === "muted") {
+    return { status: "muted", tone: "muted", label: "已静音（主动关闭提醒）", isFailure: false };
+  }
+  if (st === "no_channels") {
+    return { status: "no_channels", tone: "warn", label: "未配置通知渠道", isFailure: false };
+  }
+  if (st === "skipped") {
+    return { status: "skipped", tone: "muted", label: "未命中提醒条件", isFailure: false };
+  }
+  return { status: st || "unknown", tone: "muted", label: "暂无投递记录", isFailure: false };
+}
+
+export function isScheduleNotifyDeliveryIssue(sch) {
+  if (!sch || sch.driver !== "hub") return false;
+  const lastRun = sch.last_run;
+  if (!lastRun || lastRun.state !== "completed") return false;
+  const delivery = lastRun.notify_audit?.delivery;
+  if (!delivery || typeof delivery !== "object") return false;
+  return resolveNotifyDeliveryStatus(delivery).isFailure;
+}
+
+export function formatNotifyRuleSummary(draft) {
+  const nr = draft?.notifyRule || {};
+  const source = nr.source === "text" ? "回执正文" : "receipt.data";
+  const op = String(nr.op || "eq").trim().toLowerCase();
+  const field = source === "回执正文" || op === "always" ? "" : String(nr.field || "").trim();
+  const target = field ? `${source}.${field}` : source;
+  if (op === "always") return "每次完成均匹配";
+  if (NOTIFY_UNARY_OPS.has(op)) return `${target} ${op}`;
+  const valText = String(nr.valueText ?? "").trim();
+  return valText ? `${target} ${op} ${valText}` : `${target} ${op}`;
+}
+
 const NOTIFY_NUMERIC_OPS = new Set(["gt", "gte", "lt", "lte"]);
 const NOTIFY_UNARY_OPS = new Set(["truthy", "falsy", "non_empty", "always"]);
 const NOTIFY_OP_OPTIONS = [
@@ -666,6 +726,15 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     _initialTriggerMode: triggerMode,
     eventTrigger,
     eventAdvOpen: false,
+    advOpen: false,
+    advSections: {
+      steps: false,
+      coordinator: false,
+      check: false,
+      summarize: false,
+      notify: false,
+      runtime: false,
+    },
     timezone,
     human,
     _initialTiming: initialTiming,
@@ -749,7 +818,7 @@ export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false 
             </div>
           </details>
           <div class="muted" style="font-size:11px">
-            保存后将自动签发专属 Hook URL 与 <code class="mono">ah_hk_*</code> 令牌（供 iPhone 快捷指令 / 脚本 POST 调用）；不产生定时排期，也不会误报「超时未打卡」。
+            保存后将自动签发专属 Hook URL 与 <code class="mono">ah_hk_*</code> 令牌（供 iPhone 快捷指令 / 脚本 POST 调用）；不产生定时排期，也不会误报「超时未收到结果」。
           </div>
         </div>
       </div>
@@ -759,7 +828,8 @@ export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false 
   const h = draft.human;
   const showClock = h.freq === "daily" || h.freq === "weekdays" || h.freq === "weekly" || h.freq === "monthly";
   const cronCfg = humanToCron(h);
-  const preview = previewNextRunText(cronCfg, draft.timezone || resolveHubTimezone());
+  const tz = String(draft.timezone || resolveHubTimezone()).trim() || resolveHubTimezone();
+  const preview = previewNextRunText(cronCfg, tz);
   const isInvalid = preview === "Cron 表达式格式有误";
 
   const hoursOpts = Array.from({ length: 24 }, (_, i) => {
@@ -837,7 +907,10 @@ export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false 
       <div class="sch-next-preview ${isInvalid ? "is-err" : ""}" data-sch-preview-text>
         ${uiIcon("clock", 13)}
         <span>${escapeHtml(preview)}</span>
-        ${cronCfg.cron_expr ? `<span class="mono muted" style="margin-left:auto;font-size:11px">${escapeHtml(cronCfg.cron_expr)}</span>` : ""}
+        <span class="auto-tz-meta">
+          <span class="auto-tz-badge mono" data-sch-preview-tz>${escapeHtml(tz)}</span>
+          ${cronCfg.cron_expr ? `<span class="mono muted">${escapeHtml(cronCfg.cron_expr)}</span>` : ""}
+        </span>
       </div>
     </div>
   `;
@@ -961,7 +1034,8 @@ export function renderHubCoordinatorSection(draft, agents = []) {
             ? "已启用默认护栏：最多 8 轮 · 12 个子任务，可直接发起"
             : `已启用安全护栏：最多 ${escapeHtml(c.maxRounds ?? 8)} 轮 · ${escapeHtml(c.maxSubtasks ?? 12)} 个子任务${allowedSet.size ? ` · 限定 ${allowedSet.size} 位 Agent` : checkEnabled ? " · 请在下方勾选允许调用的 Agent" : ""}`
         }</div>
-        <details class="adv-details" ${checkEnabled || Number(c.maxRounds ?? 8) !== 8 || Number(c.maxSubtasks ?? 12) !== 12 || allowedSet.size > 0 ? "open" : ""}>
+        <div data-sch-coord-adv-wrap>
+          <details class="adv-details" ${checkEnabled || Number(c.maxRounds ?? 8) !== 8 || Number(c.maxSubtasks ?? 12) !== 12 || allowedSet.size > 0 ? "open" : ""}>
           <summary>${checkEnabled ? "高级护栏与必填白名单（轮次上限 / 子任务上限 / 允许调用的 Agent）" : "高级护栏与白名单（轮次上限 / 子任务上限 / 限定可调用 Agent）"}</summary>
           <div class="stack-sm" style="margin-top:8px">
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
@@ -1000,6 +1074,7 @@ export function renderHubCoordinatorSection(draft, agents = []) {
             }
           </div>
         </details>
+        </div>
       </div>
     </div>
   `;
@@ -1098,7 +1173,7 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
                       </label>`
                     : ""
                 }
-                <details class="adv-details" style="margin-top:4px" ${hasStepAdv ? "open" : ""}>
+                <details class="adv-details" data-sch-step-adv="${idx}" style="margin-top:4px" ${hasStepAdv ? "open" : ""}>
                   <summary style="font-size:12px">步骤契约与门控条件（可选 JSON：receipt_schema${showGateRule ? " / gate_rule" : ""}）</summary>
                   <div class="stack-sm" style="margin-top:8px">
                     <label class="field">
@@ -1247,7 +1322,8 @@ export function renderHubCheckSection(draft) {
                         <span>注入字段（选填，逗号分隔，支持嵌套路径）</span>
                         <input type="text" class="mono" data-sch-check-field="injectFieldsText" value="${escapeHtml(c.injectFieldsText || "")}" placeholder="例如：title, url, state.name, description" />
                       </label>
-                      <details class="adv-details" ${hasCustomExtra ? "open" : ""}>
+                      <div data-sch-check-extra-adv-wrap>
+                        <details class="adv-details" ${hasCustomExtra ? "open" : ""}>
                         <summary>Headers 与 POST Body（可选 JSON）</summary>
                         <div class="stack-sm" style="margin-top:8px">
                           <label class="field">
@@ -1264,6 +1340,7 @@ export function renderHubCheckSection(draft) {
                           }
                         </div>
                       </details>
+                      </div>
                       <div data-sch-check-params-slot>${renderCustomCheckParamsHtml(c)}</div>
                     </div>`
               }
@@ -1317,17 +1394,255 @@ export function renderHubSummarizeSection(draft, agents) {
       <div class="sch-summarize-model-slot ${draft.summarizeBy ? "" : "hidden"}" data-sch-summarize-model-slot>
         ${renderSummarizeModelSlotHtml(draft, agentMap)}
       </div>
+      <details class="adv-details ${draft.summarizeBy ? "" : "hidden"}" data-sch-summarize-adv style="margin-top:4px" ${String(draft.summarizeReceiptSchemaText || "").trim() ? "open" : ""}>
+        <summary style="font-size:12px">汇总格式要求（可选 JSON：summarize_receipt_schema）</summary>
+        <div class="stack-sm" style="margin-top:6px">
+          <label class="field">
+            <span>汇总步骤回执结构校验 summarize_receipt_schema（JSON 对象）</span>
+            <textarea class="mono" rows="3" data-sch-summarize-schema placeholder='{"type":"object","required":["summary"]}'>${escapeHtml(draft.summarizeReceiptSchemaText || "")}</textarea>
+          </label>
+        </div>
+      </details>
     </div>
   `;
 }
 
-export function renderHubNotifyRuleSection(draft) {
+export function summarizeHubAdvancedConfig(draft, agents = []) {
+  const items = [];
+  const steps = Array.isArray(draft?.steps) ? draft.steps : [];
+  const defaultTz = resolveHubTimezone();
+  const agentMap = new Map((Array.isArray(agents) ? agents : []).map((a) => [a.id, a]));
+  const coordEligible = resolveScheduleCoordinatorEligibility(draft, agents).eligible;
+  const coordOn = Boolean(draft?.coordinator?.enabled && coordEligible);
+
+  if (steps.length > 1) items.push(`${steps.length} 个步骤`);
+  if (steps.some((st) => (Array.isArray(st?.agents) ? st.agents.filter(Boolean).length : 0) > 1)) {
+    items.push("并行执行");
+  }
+  const hasStepExtras = steps.some((st) => {
+    const singleAg = Array.isArray(st?.agents) && st.agents.length === 1 ? agentMap.get(st.agents[0]) || null : null;
+    const hasInstr = !isScriptAgent(singleAg) && Boolean(String(st?.instruction || "").trim());
+    return Boolean(String(st?.name || "").trim() || hasInstr || st?.gate || String(st?.workspace || "").trim());
+  });
+  if (hasStepExtras && steps.length <= 1) items.push("步骤细则");
+  if (steps.some((st) => Boolean(String(st?.receiptSchemaText || "").trim()))) items.push("格式校验");
+  if (steps.some((st) => Boolean(String(st?.gateRuleText || "").trim()))) items.push("条件门控");
+  if (
+    steps.some((st) => Boolean(String(st?.model || "").trim() || String(st?.thinking_level || "").trim())) ||
+    Boolean(draft?.summarizeBy && (String(draft?.summarizeModel || "").trim() || String(draft?.summarizeThinkingLevel || "").trim()))
+  ) {
+    items.push("指定模型");
+  }
+  if (coordOn) items.push("负责人协作");
+  if (draft?.triggerMode !== "event" && draft?.check?.enabled) items.push("数据源检查");
+  if (!coordOn && String(draft?.summarizeBy || "").trim()) items.push("收尾汇总");
+  if (!coordOn && String(draft?.summarizeBy || "").trim() && String(draft?.summarizeReceiptSchemaText || "").trim()) {
+    items.push("汇总格式校验");
+  }
   const notifyMode =
     draft?.notifyMode === "always" || draft?.notifyMode === "receipt" || draft?.notifyMode === "rule" || draft?.notifyMode === "errors_only"
       ? (draft.notifyMode === "errors_only" && draft?.notifyRule?.enabled ? "rule" : draft.notifyMode)
       : draft?.notifyRule?.enabled
         ? "rule"
         : "errors_only";
+  if (notifyMode === "rule") {
+    const bk = draft?.notifyRule?.bark || {};
+    const hasBark = Boolean(bk.level || bk.sound || bk.call || bk.group || (bk.volume !== undefined && bk.volume !== null && String(bk.volume).trim() !== ""));
+    items.push(hasBark ? "条件提醒（含 Bark）" : "条件提醒");
+  }
+  if (draft?.timezone && String(draft.timezone).trim() && String(draft.timezone).trim() !== defaultTz) {
+    items.push("自定义时区");
+  }
+  if (String(draft?.timeoutSec || "").trim()) items.push("自定义超时");
+
+  return {
+    items,
+    summaryText: items.length
+      ? `已启用：${items.join("、")}`
+      : "默认单步、仅出错提醒、无数据源检查（按需展开）",
+  };
+}
+
+// 问题 3「谁来做」：单步时直接渲染助手选择与快捷命令参数（必填项就地展示）；多步时仅展示摘要，避免重复 DOM 控件。
+export function renderHubWhoSection(draft, agents = [], _devices = [], playbooks = []) {
+  void _devices;
+  void playbooks;
+  const steps = Array.isArray(draft?.steps) && draft.steps.length ? draft.steps : [makeEmptyStep()];
+  const sortedAgents = sortAgentsForDisplay(agents);
+  const agentMap = new Map(sortedAgents.map((a) => [a.id, a]));
+
+  if (steps.length > 1) {
+    const names = steps.map((st, idx) => {
+      const ids = (Array.isArray(st?.agents) ? st.agents : []).map(String).filter(Boolean);
+      if (!ids.length) return `第 ${idx + 1} 步(未选)`;
+      return ids.map((id) => agentDisplayName(agentMap.get(id) || { id }, id)).join("+");
+    });
+    const sumBy = !draft?.coordinator?.enabled ? String(draft?.summarizeBy || "").trim() : "";
+    if (sumBy) names.push(`${agentDisplayName(agentMap.get(sumBy) || { id: sumBy }, sumBy)}(收尾)`);
+    return `
+      <div class="auto-who-summary" data-sch-who-multi>
+        <div style="min-width:0;flex:1">
+          <strong>当前已配置 ${steps.length} 个步骤</strong>
+          <div class="muted" style="font-size:12px;margin-top:2px;overflow-wrap:anywhere">${escapeHtml(names.join(" → "))}</div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" data-sch-open-adv="steps">调整步骤</button>
+      </div>
+    `;
+  }
+
+  const st = steps[0];
+  const selectedIds = Array.isArray(st?.agents) ? st.agents : [];
+  return `
+    <div class="stack-sm" data-sch-who-single>
+      ${renderAgentPills({
+        agents: sortedAgents,
+        selectedIds,
+        inputName: "step_0_agents",
+        dataAttr: "data-sch-step-agent",
+        dataValue: 0,
+        includeDisabledSelected: true,
+        showPausedSuffix: true,
+        emptyHtml: `<div class="error-banner">暂无可用的 Agent，请先接入或恢复 Agent。</div>`,
+      })}
+      <div class="tag-subtle ${selectedIds.length > 1 ? "" : "hidden"}" data-sch-step-parallel-hint="0" style="align-self:flex-start">
+        自动并行 ×${selectedIds.length}
+      </div>
+      <div data-sch-step-inputs-slot="0">
+        ${renderStepScriptInputsHtml(0, st, agentMap)}
+      </div>
+    </div>
+  `;
+}
+
+// 高级区「步骤与模型」：单步时只渲染第 1 步扩展项（零重复控件）；多步时渲染完整步骤编辑器。
+export function renderHubStepExtrasOrFullEditor(draft, agents = [], devices = [], playbooks = []) {
+  const steps = Array.isArray(draft?.steps) && draft.steps.length ? draft.steps : [makeEmptyStep()];
+  if (steps.length > 1) {
+    return renderHubStepsEditor(draft, agents, devices, playbooks);
+  }
+  const st = steps[0];
+  const sortedAgents = sortAgentsForDisplay(agents);
+  const agentMap = new Map(sortedAgents.map((a) => [a.id, a]));
+  const selectedSet = new Set(st.agents || []);
+  const singleSelectedAg = selectedSet.size === 1 ? agentMap.get([...selectedSet][0]) || null : null;
+  const isSingleScript = isScriptAgent(singleSelectedAg);
+  const { eligible: coordEligible } = resolveScheduleCoordinatorEligibility(draft, agents);
+  const coordOn = Boolean(draft?.coordinator?.enabled && coordEligible);
+  const hasSummarize = !coordOn && Boolean(String(draft?.summarizeBy || "").trim());
+  const showGateRule = hasSummarize || Boolean((st.gateRuleText || "").trim());
+  const hasStepAdv = Boolean((st.receiptSchemaText || "").trim() || (st.gateRuleText || "").trim());
+
+  return `
+    <div class="stack-sm" data-sch-steps-editor>
+      <div class="row-between" style="flex-wrap:wrap;gap:8px">
+        <span class="muted" style="font-size:12px">${coordOn ? "负责人异步协作模式（由第 1 步总管自行拆分）" : "当前为单步任务；如需多步协作、指定模型或校验回执格式可在此配置"}</span>
+        ${
+          !coordOn && Array.isArray(playbooks) && playbooks.length
+            ? `<select data-sch-import-playbook class="sch-import-select" title="从协作模板预填步骤">
+                <option value="">从协作模板导入步骤...</option>
+                ${playbooks
+                  .map(
+                    (pb) =>
+                      `<option value="${escapeHtml(pb.id)}">${escapeHtml(pb.icon || "✨")} ${escapeHtml(pb.name)} (${(pb.steps || []).length} 步)</option>`
+                  )
+                  .join("")}
+              </select>`
+            : ""
+        }
+      </div>
+
+      <label class="field">
+        <span>步骤名称（选填）</span>
+        <input type="text" data-sch-step-name="0" value="${escapeHtml(st.name || "")}" placeholder="例如：搜集资料" />
+      </label>
+
+      <div data-sch-step-model-slot="0">
+        ${renderStepModelThinkingHtml(0, st, agentMap)}
+      </div>
+
+      <label class="field ${isSingleScript ? "hidden" : ""}">
+        <span>补充指令（选填，留空直接使用上方任务目标）</span>
+        <input type="text" data-sch-step-instr="0" value="${escapeHtml(st.instruction || "")}" placeholder="本步额外说明（选填）" />
+      </label>
+
+      ${
+        hasSummarize
+          ? `<label class="row" style="font-size:12px;gap:6px;cursor:pointer">
+              <input type="checkbox" data-sch-step-gate="0" ${st.gate ? "checked" : ""} />
+              <span class="muted">检查关卡（需明确放行才进入收尾汇总）</span>
+            </label>`
+          : ""
+      }
+
+      <details class="adv-details" data-sch-step-adv="0" ${hasStepAdv ? "open" : ""}>
+        <summary style="font-size:12px">步骤契约与门控条件（可选 JSON：receipt_schema${showGateRule ? " / gate_rule" : ""}）</summary>
+        <div class="stack-sm" style="margin-top:8px">
+          <label class="field">
+            <span>回执结构校验 receipt_schema（JSON 对象；AI 工具启用 data 门控/提醒时必填，快捷命令可留空）</span>
+            <textarea class="mono" rows="3" data-sch-step-schema="0" placeholder='{"type":"object","required":["need_checkin","reason"],"properties":{"need_checkin":{"type":"boolean"},"reason":{"type":"string"}}}'>${escapeHtml(st.receiptSchemaText || "")}</textarea>
+          </label>
+          ${
+            showGateRule
+              ? `<label class="field">
+                  <span>条件门控 gate_rule（JSON 对象，不满足则早退跳过后续步骤）</span>
+                  <textarea class="mono" rows="2" data-sch-step-gate-rule="0" placeholder='{"source":"data","field":"need_checkin","op":"eq","value":true}'>${escapeHtml(st.gateRuleText || "")}</textarea>
+                </label>`
+              : ""
+          }
+        </div>
+      </details>
+
+      <div class="row-between ${coordOn ? "hidden" : ""}" style="flex-wrap:wrap;gap:8px;padding-top:2px" data-sch-add-step-row>
+        <button type="button" class="btn btn-secondary btn-sm" data-sch-add-step>+ 添加一步（升级为多步）</button>
+        <span class="muted" style="font-size:11px">当前 1/${MAX_HUB_SCHEDULE_STEPS} 步</span>
+      </div>
+    </div>
+  `;
+}
+
+function resolveEffectiveNotifyMode(draft) {
+  return draft?.notifyMode === "always" || draft?.notifyMode === "receipt" || draft?.notifyMode === "rule" || draft?.notifyMode === "errors_only"
+    ? (draft.notifyMode === "errors_only" && draft?.notifyRule?.enabled ? "rule" : draft.notifyMode)
+    : draft?.notifyRule?.enabled
+      ? "rule"
+      : "errors_only";
+}
+
+export function renderHubNotifyQuickSection(draft) {
+  const notifyMode = resolveEffectiveNotifyMode(draft);
+  const enabled = notifyMode === "rule";
+  return `
+    <div class="auto-notify-quick" data-sch-notify-quick-box>
+      <input type="checkbox" class="hidden" data-sch-notify-enabled ${enabled ? "checked" : ""} aria-hidden="true" tabindex="-1" />
+      <div class="seg-control" role="tablist" style="flex-wrap:wrap">
+        <button type="button" class="seg-btn ${notifyMode === "errors_only" ? "active" : ""}" data-sch-notify-mode="errors_only">仅出错提醒</button>
+        <button type="button" class="seg-btn ${notifyMode === "always" ? "active" : ""}" data-sch-notify-mode="always">每次完成都提醒</button>
+        <button type="button" class="seg-btn ${notifyMode === "receipt" ? "active" : ""}" data-sch-notify-mode="receipt">按回执自动提醒</button>
+        <button type="button" class="seg-btn ${notifyMode === "rule" ? "active" : ""}" data-sch-notify-mode="rule">条件提醒</button>
+      </div>
+      ${
+        notifyMode === "errors_only"
+          ? `<div class="muted" style="font-size:11px">仅在执行失败或异常暂停时通知你，正常完成保持静默。</div>`
+          : notifyMode === "always"
+            ? `<div class="muted" style="font-size:11px">每次正常完成或出错都会通知你并附带结果入口；早退静默不打扰。</div>`
+            : notifyMode === "receipt"
+              ? `<div class="muted" style="font-size:11px">读取回执中的 <span class="mono">receipt.data.notify</span> 决定是否推送及紧急度，适合快捷命令与多分支分级提醒。</div>`
+              : `<div class="auto-notify-rule-hint">
+                  <span style="min-width:0;flex:1;overflow-wrap:anywhere">已配置条件提醒：<strong class="mono">${escapeHtml(formatNotifyRuleSummary(draft))}</strong>（不会因改名被覆盖）</span>
+                  <button type="button" class="btn btn-secondary btn-sm" data-sch-open-adv="notify">调整条件</button>
+                </div>`
+      }
+      ${
+        notifyMode === "rule" && draft?.legacyNotifyArrayTruncated
+          ? `<div class="muted" style="font-size:11px;color:var(--warn,#b45309)" data-sch-legacy-notify-warn>检测到旧版多分支通知规则，当前仅保留首条；保存后其余分支不会保留，多分支提醒请改用「按回执自动提醒」。</div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+export function renderHubNotifyRuleDetails(draft) {
+  const notifyMode = resolveEffectiveNotifyMode(draft);
   const enabled = notifyMode === "rule";
   const nr = draft?.notifyRule || makeDefaultNotifyRule({ enabled });
   const isTextSource = nr.source === "text";
@@ -1343,117 +1658,352 @@ export function renderHubNotifyRuleSection(draft) {
   const barkVolume = bk.volume !== undefined && bk.volume !== null ? String(bk.volume) : "";
   const hasBarkAdv = Boolean(barkSound || barkGroup || barkVolume !== "");
 
+  if (!enabled) {
+    return `
+      <div class="row-between" style="gap:8px;flex-wrap:wrap">
+        <span class="muted" style="font-size:12px">当前为「${notifyMode === "always" ? "每次完成都提醒" : notifyMode === "receipt" ? "按回执自动提醒" : "仅出错提醒"}」，未启用单条条件规则。</span>
+        <button type="button" class="btn btn-secondary btn-sm" data-sch-notify-mode="rule">启用单条条件规则</button>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="stack-sm" data-sch-notify-body>
+      ${
+        draft?.legacyNotifyArrayTruncated
+          ? `<div class="muted" style="font-size:11px;color:var(--warn,#b45309)" data-sch-legacy-notify-warn>检测到旧版多分支通知规则，当前仅保留首条；保存后其余分支不会保留，多分支提醒请改用「按回执自动提醒」。</div>`
+          : ""
+      }
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
+        <label class="field">
+          <span>检查来源</span>
+          <select data-sch-notify-field="source">
+            <option value="data" ${!isTextSource ? "selected" : ""}>结构化回执 (receipt.data)</option>
+            <option value="text" ${isTextSource ? "selected" : ""}>回执正文 (receipt.text)</option>
+          </select>
+        </label>
+        ${
+          showFieldInput
+            ? `<label class="field">
+                <span>字段路径（选填，留空检查根值）</span>
+                <input type="text" class="mono" data-sch-notify-field="field" value="${escapeHtml(nr.field || "")}" placeholder="need_checkin" />
+              </label>`
+            : ""
+        }
+        <label class="field">
+          <span>判断条件</span>
+          <select data-sch-notify-field="op">
+            ${NOTIFY_OP_OPTIONS.map(
+              (o) => `<option value="${o.id}" ${opVal === o.id ? "selected" : ""}>${escapeHtml(o.label)}</option>`
+            ).join("")}
+          </select>
+        </label>
+        ${
+          showValueInput
+            ? `<label class="field">
+                <span>对比值</span>
+                <input type="text" class="mono" data-sch-notify-field="valueText" value="${escapeHtml(nr.valueText ?? "")}" placeholder="true / 1 / 异常" />
+              </label>`
+            : ""
+        }
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px">
+        <label class="field">
+          <span>多目标匹配模式</span>
+          <select data-sch-notify-field="mode">
+            <option value="any" ${nr.mode !== "all" ? "selected" : ""}>任一完成即提醒 (any)</option>
+            <option value="all" ${nr.mode === "all" ? "selected" : ""}>全部完成均命中才提醒 (all)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>推送标题（选填）</span>
+          <input type="text" data-sch-notify-field="title" value="${escapeHtml(nr.title || "")}" placeholder="例如：⚠️ 打卡提醒" />
+        </label>
+        <label class="field">
+          <span>摘要取自 data 字段（选填）</span>
+          <input type="text" class="mono" data-sch-notify-field="messageField" value="${escapeHtml(nr.messageField || "")}" placeholder="reason" />
+        </label>
+      </div>
+      <details class="adv-details" data-sch-notify-bark-adv ${barkLevel || barkCall || hasBarkAdv ? "open" : ""}>
+        <summary style="font-size:11px">Bark 提醒参数（可选）</summary>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:8px;align-items:end">
+          <label class="field">
+            <span>提醒级别</span>
+            <select data-sch-notify-bark="level">
+              ${BARK_LEVEL_OPTIONS.map(
+                (opt) => `<option value="${opt.id}" ${barkLevel === opt.id ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
+              ).join("")}
+            </select>
+          </label>
+          <label class="field">
+            <span>通知分组 (group)</span>
+            <input type="text" data-sch-notify-bark="group" value="${escapeHtml(barkGroup)}" placeholder="例如：打卡" maxlength="48" />
+          </label>
+          <label class="field">
+            <span>铃声 (sound)</span>
+            <input type="text" class="mono" data-sch-notify-bark="sound" value="${escapeHtml(barkSound)}" placeholder="例如：alarm" maxlength="48" />
+          </label>
+          <label class="field">
+            <span>音量 (0-10)</span>
+            <input type="number" min="0" max="10" step="1" data-sch-notify-bark="volume" value="${escapeHtml(barkVolume)}" placeholder="默认" />
+          </label>
+          <label class="row" style="gap:6px;font-size:12px;cursor:pointer;padding-bottom:6px">
+            <input type="checkbox" data-sch-notify-bark="call" ${barkCall ? "checked" : ""} />
+            <span>持续响铃 (call)</span>
+          </label>
+        </div>
+      </details>
+    </div>
+  `;
+}
+
+export function renderHubAdvancedWorkspace(draft, { agents = [], devices = [], playbooks = [], isCreate = false } = {}) {
+  const { summaryText } = summarizeHubAdvancedConfig(draft, agents);
+  const secs = draft?.advSections || {};
+  const isEvent = draft?.triggerMode === "event";
+  const { eligible: coordEligible } = resolveScheduleCoordinatorEligibility(draft, agents);
+  const coordOn = Boolean(draft?.coordinator?.enabled && coordEligible);
+  const notifyRuleOn = resolveEffectiveNotifyMode(draft) === "rule";
+  const stepsCount = Array.isArray(draft?.steps) ? draft.steps.length : 1;
+
+  return `
+    <details class="auto-adv-root" data-sch-adv-root ${draft?.advOpen ? "open" : ""}>
+      <summary>
+        <span>高级设置</span>
+        <span class="auto-adv-summary-text" data-sch-adv-summary>${escapeHtml(summaryText)}</span>
+      </summary>
+      <div class="auto-adv-body">
+        <details class="auto-adv-sub" data-sch-adv-section="steps" ${secs.steps ? "open" : ""}>
+          <summary>
+            <span>步骤、模型与格式要求</span>
+            <span class="muted" style="font-size:11px;font-weight:400">${stepsCount > 1 ? `${stepsCount} 个步骤` : "单步扩展 / 升级多步"}</span>
+          </summary>
+          <div class="auto-adv-sub-body" data-sch-steps-slot>
+            ${renderHubStepExtrasOrFullEditor(draft, agents, devices, playbooks)}
+          </div>
+        </details>
+
+        <details class="auto-adv-sub ${coordEligible ? "" : "hidden"}" data-sch-adv-section="coordinator" data-sch-coord-section ${secs.coordinator ? "open" : ""}>
+          <summary>
+            <span>负责人自主协作</span>
+            <span class="muted" style="font-size:11px;font-weight:400">${coordOn ? "已启用" : "按需开启"}</span>
+          </summary>
+          <div class="auto-adv-sub-body" data-sch-coordinator-slot>
+            ${renderHubCoordinatorSection(draft, agents)}
+          </div>
+        </details>
+
+        <details class="auto-adv-sub ${isEvent ? "hidden" : ""}" data-sch-adv-section="check" data-sch-check-section ${secs.check ? "open" : ""}>
+          <summary>
+            <span>数据源检查（执行前巡检）</span>
+            <span class="muted" style="font-size:11px;font-weight:400">${draft?.check?.enabled ? "已启用" : "未启用"}</span>
+          </summary>
+          <div class="auto-adv-sub-body" data-sch-check-slot>
+            ${renderHubCheckSection(draft)}
+          </div>
+        </details>
+
+        <details class="auto-adv-sub ${coordOn ? "hidden" : ""}" data-sch-adv-section="summarize" data-sch-summarize-section ${secs.summarize ? "open" : ""}>
+          <summary>
+            <span>收尾汇总与汇总格式</span>
+            <span class="muted" style="font-size:11px;font-weight:400">${!coordOn && draft?.summarizeBy ? "已启用" : "未启用"}</span>
+          </summary>
+          <div class="auto-adv-sub-body" data-sch-summarize-slot>
+            ${renderHubSummarizeSection(draft, agents)}
+          </div>
+        </details>
+
+        <details class="auto-adv-sub" data-sch-adv-section="notify" ${secs.notify ? "open" : ""}>
+          <summary>
+            <span>条件提醒规则与 Bark 参数</span>
+            <span class="muted" style="font-size:11px;font-weight:400">${notifyRuleOn ? "已启用" : "未启用"}</span>
+          </summary>
+          <div class="auto-adv-sub-body" data-sch-notify-details-slot>
+            ${renderHubNotifyRuleDetails(draft)}
+          </div>
+        </details>
+
+        <details class="auto-adv-sub" data-sch-adv-section="runtime" ${secs.runtime ? "open" : ""}>
+          <summary>
+            <span>时区与超时</span>
+            <span class="muted" style="font-size:11px;font-weight:400">${escapeHtml(draft?.timezone || resolveHubTimezone())}${draft?.timeoutSec ? ` · ${escapeHtml(draft.timeoutSec)}s` : ""}</span>
+          </summary>
+          <div class="auto-adv-sub-body">
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px">
+              <label class="field">
+                <span>时区</span>
+                <input type="text" name="timezone" data-sch-adv="timezone" value="${escapeHtml(draft.timezone)}" />
+              </label>
+              <label class="field">
+                <span>超时时间（秒，10~3600，留空用默认）</span>
+                <input type="number" name="timeout_sec" data-sch-adv="timeoutSec" min="10" max="3600" value="${escapeHtml(draft.timeoutSec)}" placeholder="默认 600" />
+              </label>
+            </div>
+          </div>
+        </details>
+      </div>
+    </details>
+  `;
+}
+
+export function locateHubFormError(rawErr, draft = null) {
+  const msg = String(rawErr?.message || rawErr || "").trim();
+  const stepsCount = Array.isArray(draft?.steps) ? draft.steps.length : 1;
+  const openSec = (sec, extraDetails = [], fieldSelector = "") => ({
+    message: msg,
+    openAdvRoot: true,
+    section: sec,
+    details: [`[data-sch-adv-section="${sec}"]`, ...extraDetails],
+    fieldSelector,
+  });
+
+  if (msg.includes("任务目标")) {
+    return { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: "[data-sch-goal-input]" };
+  }
+  if (msg.includes("事件触发器代号") || msg.includes("同代号的中台任务")) {
+    return { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: "[data-sch-event-id]" };
+  }
+  if (msg.includes("防抖等待秒数")) {
+    return { message: msg, openAdvRoot: false, section: "event", details: ["[data-sch-event-adv]"], fieldSelector: '[data-sch-trigger-field="debounceSec"]' };
+  }
+  if (msg.includes("去重窗口秒数")) {
+    return { message: msg, openAdvRoot: false, section: "event", details: ["[data-sch-event-adv]"], fieldSelector: '[data-sch-trigger-field="dedupWindowSec"]' };
+  }
+  if (msg.includes("最长等待秒数")) {
+    return { message: msg, openAdvRoot: false, section: "event", details: ["[data-sch-event-adv]"], fieldSelector: '[data-sch-trigger-field="maxWaitSec"]' };
+  }
+  if (msg.includes("Cron") || msg.includes("执行周期")) {
+    return { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: "[data-sch-raw-cron]" };
+  }
+  const stepSchemaM = /第\s*(\d+)\s*步\s*receipt_schema/.exec(msg);
+  if (stepSchemaM) {
+    const idx = Math.max(0, Number(stepSchemaM[1]) - 1);
+    return openSec("steps", [`[data-sch-step-adv="${idx}"]`], `[data-sch-step-schema="${idx}"]`);
+  }
+  const stepGateM = /第\s*(\d+)\s*步\s*gate_rule/.exec(msg);
+  if (stepGateM) {
+    const idx = Math.max(0, Number(stepGateM[1]) - 1);
+    return openSec("steps", [`[data-sch-step-adv="${idx}"]`], `[data-sch-step-gate-rule="${idx}"]`);
+  }
+  const stepParamM = /第\s*(\d+)\s*步参数「([^」]+)」/.exec(msg);
+  if (stepParamM) {
+    const idx = Math.max(0, Number(stepParamM[1]) - 1);
+    const paramName = stepParamM[2];
+    const inWho = idx === 0 && stepsCount <= 1;
+    return inWho
+      ? { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: `[data-sch-step-input="${idx}"][data-sch-input-name="${paramName}"]` }
+      : openSec("steps", [], `[data-sch-step-input="${idx}"][data-sch-input-name="${paramName}"]`);
+  }
+  const stepAgentM = /第\s*(\d+)\s*步请至少选择/.exec(msg);
+  if (stepAgentM) {
+    const idx = Math.max(0, Number(stepAgentM[1]) - 1);
+    return idx === 0 && stepsCount <= 1
+      ? { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: '[data-sch-step-agent="0"]' }
+      : openSec("steps", [], `[data-sch-step-agent="${idx}"]`);
+  }
+  if (msg.includes("执行步骤")) {
+    return openSec("steps", [], "[data-sch-add-step]");
+  }
+  if (msg.includes("summarize_receipt_schema")) {
+    return openSec("summarize", ["[data-sch-summarize-adv]"], "[data-sch-summarize-schema]");
+  }
+  if (msg.includes("notify_rule.bark.volume")) {
+    return openSec("notify", ["[data-sch-notify-bark-adv]"], '[data-sch-notify-bark="volume"]');
+  }
+  if (msg.includes("notify_rule")) {
+    return openSec("notify", [], '[data-sch-notify-field="valueText"]');
+  }
+  if (msg.includes("最多自动唤醒轮次")) {
+    return openSec("coordinator", ["[data-sch-coord-adv-wrap] details"], "[data-sch-coord-max-rounds]");
+  }
+  if (msg.includes("累计子任务上限")) {
+    return openSec("coordinator", ["[data-sch-coord-adv-wrap] details"], "[data-sch-coord-max-subtasks]");
+  }
+  if (msg.includes("负责人自主拆解协作") || msg.includes("白名单")) {
+    return openSec("coordinator", ["[data-sch-coord-adv-wrap] details"], "[data-sch-coord-allowed]");
+  }
+  if (msg.includes("GitHub 仓库名")) {
+    return openSec("check", [], '[data-sch-check-field="ghRepo"]');
+  }
+  if (msg.includes("https://")) {
+    return openSec("check", [], '[data-sch-check-field="url"]');
+  }
+  if (msg.includes("Headers")) {
+    return openSec("check", ["[data-sch-check-extra-adv-wrap] details"], '[data-sch-check-field="headersText"]');
+  }
+  if (msg.includes("POST Body")) {
+    return openSec("check", ["[data-sch-check-extra-adv-wrap] details"], '[data-sch-check-field="bodyText"]');
+  }
+  const checkParamM = /前置检查引用了参数\s*([A-Za-z0-9_.-]+)/.exec(msg);
+  if (checkParamM) {
+    return openSec("check", [], `[data-sch-check-param="${checkParamM[1]}"]`);
+  }
+  if (msg.includes("超时时间")) {
+    return openSec("runtime", [], '[data-sch-adv="timeoutSec"]');
+  }
+  return { message: msg, openAdvRoot: false, section: "", details: [], fieldSelector: "" };
+}
+
+function openDetailsEl(el) {
+  if (!el) return;
+  el.open = true;
+  el.setAttribute?.("open", "");
+}
+
+export function clearHubFormError(root) {
+  const box = root?.querySelector?.("[data-sch-form-error]");
+  if (!box) return;
+  box.textContent = "";
+  box.classList?.add?.("hidden");
+}
+
+export function revealHubFormValidationError(root, draft, rawErr) {
+  const loc = locateHubFormError(rawErr, draft);
+  if (!loc.message) return false;
+  if (loc.section === "event" && draft) {
+    draft.eventAdvOpen = true;
+  }
+  if (loc.openAdvRoot && draft) {
+    draft.advOpen = true;
+    openDetailsEl(root?.querySelector?.("[data-sch-adv-root]"));
+    if (loc.section && draft.advSections) {
+      draft.advSections[loc.section] = true;
+    }
+  }
+  for (const sel of loc.details || []) {
+    openDetailsEl(root?.querySelector?.(sel));
+  }
+  const formErrBox = root?.querySelector?.("[data-sch-form-error]");
+  if (formErrBox) {
+    formErrBox.textContent = loc.message;
+    formErrBox.classList?.remove?.("hidden");
+  }
+  if (loc.section === "event") {
+    const evErrBox = root?.querySelector?.("[data-sch-event-adv-error]");
+    if (evErrBox) {
+      evErrBox.textContent = loc.message;
+      evErrBox.classList?.remove?.("hidden");
+    }
+  }
+  let target = loc.fieldSelector ? root?.querySelector?.(loc.fieldSelector) : null;
+  if (!target && loc.fieldSelector === '[data-sch-notify-field="valueText"]') {
+    target = root?.querySelector?.('[data-sch-notify-field="op"]');
+  }
+  if (!target && loc.fieldSelector === "[data-sch-coord-allowed]") {
+    target = root?.querySelector?.("[data-sch-coord-max-rounds]");
+  }
+  target?.focus?.();
+  return true;
+}
+
+export function renderHubNotifyRuleSection(draft) {
   return `
     <div class="summarize-box" data-sch-notify-box>
       <div class="row-between" style="gap:8px;flex-wrap:wrap;margin-bottom:6px">
         <span style="font-size:12px;font-weight:600">完成推送策略</span>
-        <input type="checkbox" class="hidden" data-sch-notify-enabled ${enabled ? "checked" : ""} aria-hidden="true" tabindex="-1" />
       </div>
-      <div class="seg-control" role="tablist" style="margin-bottom:6px">
-        <button type="button" class="seg-btn ${notifyMode === "errors_only" ? "active" : ""}" data-sch-notify-mode="errors_only">仅出错提醒</button>
-        <button type="button" class="seg-btn ${notifyMode === "always" ? "active" : ""}" data-sch-notify-mode="always">每次完成都提醒</button>
-        <button type="button" class="seg-btn ${notifyMode === "receipt" ? "active" : ""}" data-sch-notify-mode="receipt">按脚本回执自动提醒</button>
-        <button type="button" class="seg-btn ${notifyMode === "rule" ? "active" : ""}" data-sch-notify-mode="rule">单条条件规则</button>
-      </div>
-      ${
-        notifyMode === "errors_only"
-          ? `<div class="muted" style="font-size:11px">仅在执行出错或异常暂停时通知机主，正常完成保持静默。</div>`
-          : notifyMode === "always"
-            ? `<div class="muted" style="font-size:11px">每次正常完成或出错都会通知机主并附带交付物链接；早退静默不打扰。</div>`
-            : notifyMode === "receipt"
-              ? `<div class="muted" style="font-size:11px">推荐配合 Script Worker：直接读取回执中的 <span class="mono">receipt.data.notify</span>（urgency / title / body / group）跨渠道推送，无需手写规则；多分支分级提醒请使用本模式。</div>`
-              : `<div class="muted" style="font-size:11px">满足以下单条条件时推送机主；早退静默或全局静音时不触发。</div>`
-      }
-      ${
-        notifyMode === "rule" && draft?.legacyNotifyArrayTruncated
-          ? `<div class="muted" style="font-size:11px;margin-top:4px;color:var(--warn,#b45309)" data-sch-legacy-notify-warn>检测到旧版多分支通知规则，当前仅保留首条；保存后其余分支不会保留，多分支提醒请改用「按脚本回执自动提醒」。</div>`
-          : ""
-      }
-      ${
-        enabled
-          ? `<div class="stack-sm" style="margin-top:10px" data-sch-notify-body>
-              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
-                <label class="field">
-                  <span>检查来源</span>
-                  <select data-sch-notify-field="source">
-                    <option value="data" ${!isTextSource ? "selected" : ""}>结构化回执 (receipt.data)</option>
-                    <option value="text" ${isTextSource ? "selected" : ""}>回执正文 (receipt.text)</option>
-                  </select>
-                </label>
-                ${
-                  showFieldInput
-                    ? `<label class="field">
-                        <span>字段路径（选填，留空检查根值）</span>
-                        <input type="text" class="mono" data-sch-notify-field="field" value="${escapeHtml(nr.field || "")}" placeholder="need_checkin" />
-                      </label>`
-                    : ""
-                }
-                <label class="field">
-                  <span>判断条件</span>
-                  <select data-sch-notify-field="op">
-                    ${NOTIFY_OP_OPTIONS.map(
-                      (o) => `<option value="${o.id}" ${opVal === o.id ? "selected" : ""}>${escapeHtml(o.label)}</option>`
-                    ).join("")}
-                  </select>
-                </label>
-                ${
-                  showValueInput
-                    ? `<label class="field">
-                        <span>对比值</span>
-                        <input type="text" class="mono" data-sch-notify-field="valueText" value="${escapeHtml(nr.valueText ?? "")}" placeholder="true / 1 / 异常" />
-                      </label>`
-                    : ""
-                }
-              </div>
-              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px">
-                <label class="field">
-                  <span>多目标匹配模式</span>
-                  <select data-sch-notify-field="mode">
-                    <option value="any" ${nr.mode !== "all" ? "selected" : ""}>任一完成即提醒 (any)</option>
-                    <option value="all" ${nr.mode === "all" ? "selected" : ""}>全部完成均命中才提醒 (all)</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>推送标题（选填）</span>
-                  <input type="text" data-sch-notify-field="title" value="${escapeHtml(nr.title || "")}" placeholder="例如：⚠️ 打卡提醒" />
-                </label>
-                <label class="field">
-                  <span>摘要取自 data 字段（选填）</span>
-                  <input type="text" class="mono" data-sch-notify-field="messageField" value="${escapeHtml(nr.messageField || "")}" placeholder="reason" />
-                </label>
-              </div>
-              <details class="adv-details" ${barkLevel || barkCall || hasBarkAdv ? "open" : ""}>
-                <summary style="font-size:11px">Bark 提醒参数（可选）</summary>
-                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:8px;align-items:end">
-                  <label class="field">
-                    <span>提醒级别</span>
-                    <select data-sch-notify-bark="level">
-                      ${BARK_LEVEL_OPTIONS.map(
-                        (opt) => `<option value="${opt.id}" ${barkLevel === opt.id ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
-                      ).join("")}
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>通知分组 (group)</span>
-                    <input type="text" data-sch-notify-bark="group" value="${escapeHtml(barkGroup)}" placeholder="例如：打卡" maxlength="48" />
-                  </label>
-                  <label class="field">
-                    <span>铃声 (sound)</span>
-                    <input type="text" class="mono" data-sch-notify-bark="sound" value="${escapeHtml(barkSound)}" placeholder="例如：alarm" maxlength="48" />
-                  </label>
-                  <label class="field">
-                    <span>音量 (0-10)</span>
-                    <input type="number" min="0" max="10" step="1" data-sch-notify-bark="volume" value="${escapeHtml(barkVolume)}" placeholder="默认" />
-                  </label>
-                  <label class="row" style="gap:6px;font-size:12px;cursor:pointer;padding-bottom:6px">
-                    <input type="checkbox" data-sch-notify-bark="call" ${barkCall ? "checked" : ""} />
-                    <span>持续响铃 (call)</span>
-                  </label>
-                </div>
-              </details>
-            </div>`
-          : ""
-      }
+      ${renderHubNotifyQuickSection(draft)}
+      ${resolveEffectiveNotifyMode(draft) === "rule" ? `<div style="margin-top:10px">${renderHubNotifyRuleDetails(draft)}</div>` : ""}
     </div>
   `;
 }
@@ -1486,11 +2036,78 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     const previewEl = root.querySelector("[data-sch-preview-text]");
     if (!previewEl) return;
     const cronCfg = humanToCron(draft.human);
-    const txt = previewNextRunText(cronCfg, draft.timezone || resolveHubTimezone());
+    const tz = String(draft.timezone || resolveHubTimezone()).trim() || resolveHubTimezone();
+    const txt = previewNextRunText(cronCfg, tz);
     previewEl.classList?.toggle?.("is-err", txt === "Cron 表达式格式有误");
-    previewEl.innerHTML = `${uiIcon("clock", 13)}<span>${escapeHtml(txt)}</span>${
-      cronCfg.cron_expr ? `<span class="mono muted" style="margin-left:auto;font-size:11px">${escapeHtml(cronCfg.cron_expr)}</span>` : ""
-    }`;
+    previewEl.innerHTML = `${uiIcon("clock", 13)}<span>${escapeHtml(txt)}</span><span class="auto-tz-meta"><span class="auto-tz-badge mono" data-sch-preview-tz>${escapeHtml(tz)}</span>${
+      cronCfg.cron_expr ? `<span class="mono muted">${escapeHtml(cronCfg.cron_expr)}</span>` : ""
+    }</span>`;
+  };
+
+  const syncAdvSummary = () => {
+    const sumEl = root.querySelector("[data-sch-adv-summary]");
+    if (sumEl) {
+      sumEl.textContent = summarizeHubAdvancedConfig(draft, effectiveAgents).summaryText;
+    }
+    const { eligible: coordEligible } = resolveScheduleCoordinatorEligibility(draft, effectiveAgents);
+    const coordOn = Boolean(draft?.coordinator?.enabled && coordEligible);
+    const coordSec = root.querySelector("[data-sch-coord-section]");
+    coordSec?.classList?.toggle?.("hidden", !coordEligible);
+    const checkSec = root.querySelector("[data-sch-check-section]");
+    checkSec?.classList?.toggle?.("hidden", draft?.triggerMode === "event");
+    const sumSec = root.querySelector("[data-sch-summarize-section]");
+    sumSec?.classList?.toggle?.("hidden", coordOn);
+    const rtSummary = root.querySelector('[data-sch-adv-section="runtime"] > summary .muted');
+    if (rtSummary) {
+      rtSummary.textContent = `${draft?.timezone || resolveHubTimezone()}${draft?.timeoutSec ? ` · ${draft.timeoutSec}s` : ""}`;
+    }
+    const stepsSummary = root.querySelector('[data-sch-adv-section="steps"] > summary .muted');
+    if (stepsSummary) {
+      const cnt = Array.isArray(draft?.steps) ? draft.steps.length : 1;
+      stepsSummary.textContent = cnt > 1 ? `${cnt} 个步骤` : "单步扩展 / 升级多步";
+    }
+    const checkSummary = root.querySelector('[data-sch-adv-section="check"] > summary .muted');
+    if (checkSummary) {
+      checkSummary.textContent = draft?.check?.enabled ? "已启用" : "未启用";
+    }
+    const coordSummary = root.querySelector('[data-sch-adv-section="coordinator"] > summary .muted');
+    if (coordSummary) {
+      coordSummary.textContent = coordOn ? "已启用" : "按需开启";
+    }
+    const sumSummary = root.querySelector('[data-sch-adv-section="summarize"] > summary .muted');
+    if (sumSummary) {
+      sumSummary.textContent = !coordOn && draft?.summarizeBy ? "已启用" : "未启用";
+    }
+    const notifySummary = root.querySelector('[data-sch-adv-section="notify"] > summary .muted');
+    if (notifySummary) {
+      notifySummary.textContent = resolveEffectiveNotifyMode(draft) === "rule" ? "已启用" : "未启用";
+    }
+  };
+
+  const openAdvSectionAndFocus = (sectionKey, focusSelector = "") => {
+    if (!draft.advSections || typeof draft.advSections !== "object") {
+      draft.advSections = { steps: false, coordinator: false, check: false, summarize: false, notify: false, runtime: false };
+    }
+    draft.advOpen = true;
+    openDetailsEl(root.querySelector("[data-sch-adv-root]"));
+    if (sectionKey) {
+      draft.advSections[sectionKey] = true;
+      const secEl = root.querySelector(`[data-sch-adv-section="${sectionKey}"]`);
+      openDetailsEl(secEl);
+      const focusTarget = focusSelector
+        ? root.querySelector(focusSelector)
+        : secEl?.querySelector?.("input:not([type='hidden']), select, textarea, button");
+      focusTarget?.focus?.();
+    }
+  };
+
+  const bindOpenAdvButtons = (scope = root) => {
+    scope?.querySelectorAll?.("[data-sch-open-adv]")?.forEach?.((btn) => {
+      btn.addEventListener("click", () => {
+        const sec = btn.getAttribute("data-sch-open-adv") || "";
+        openAdvSectionAndFocus(sec);
+      });
+    });
   };
 
   const rerenderTimePicker = () => {
@@ -1515,8 +2132,11 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
         syncRunAfterToggle();
         const submitBtn = root.querySelector("[data-sch-submit-btn]");
         if (submitBtn) {
-          submitBtn.textContent = nextMode === "event" ? "创建事件触发器" : "开启定时任务";
+          submitBtn.textContent = isCreate
+            ? (nextMode === "event" ? "创建事件触发器" : "开启定时任务")
+            : "保存修改";
         }
+        syncAdvSummary();
       });
     });
     root.querySelector("[data-sch-event-id]")?.addEventListener("input", (e) => {
@@ -1837,14 +2457,21 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       syncStepsFromDom();
       rerenderStepsEditor();
       syncCoordinatorUiVisibility();
+      syncAdvSummary();
     });
     root.querySelector("[data-sch-coord-max-rounds]")?.addEventListener("input", (e) => {
       if (!draft.coordinator) draft.coordinator = { enabled: true, maxRounds: 8, maxSubtasks: 12, allowedAgents: [] };
       draft.coordinator.maxRounds = e.target.value;
     });
+    root.querySelector("[data-sch-coord-max-rounds]")?.addEventListener("invalid", () => {
+      revealHubFormValidationError(root, draft, "最多自动唤醒轮次必须是 2 到 20 之间的整数");
+    });
     root.querySelector("[data-sch-coord-max-subtasks]")?.addEventListener("input", (e) => {
       if (!draft.coordinator) draft.coordinator = { enabled: true, maxRounds: 8, maxSubtasks: 12, allowedAgents: [] };
       draft.coordinator.maxSubtasks = e.target.value;
+    });
+    root.querySelector("[data-sch-coord-max-subtasks]")?.addEventListener("invalid", () => {
+      revealHubFormValidationError(root, draft, "累计子任务上限必须是 1 到 50 之间的整数");
     });
     root.querySelectorAll("[data-sch-coord-allowed]").forEach((chk) => {
       chk.addEventListener("change", () => {
@@ -1856,95 +2483,8 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     });
   };
 
-  const rerenderStepsEditor = () => {
-    syncCoordinatorEligibilityInDraft({ notify: true });
-    // 末步且无收尾人时门禁开关已隐藏，清掉残留勾选避免后续增步时意外复活
-    if (!String(draft.summarizeBy || "").trim() && Array.isArray(draft.steps) && draft.steps.length) {
-      draft.steps[draft.steps.length - 1].gate = false;
-    }
-    const slot = root.querySelector("[data-sch-steps-slot]");
-    if (!slot) return;
-    slot.innerHTML = renderHubStepsEditor(draft, effectiveAgents, devices, playbooks);
-    bindStepsEvents();
-    rerenderCoordinatorSection();
-    syncCoordinatorUiVisibility();
-    syncGoalAndSummarizeForScript();
-  };
-
-  const bindStepsEvents = () => {
-    root.querySelector("[data-sch-import-playbook]")?.addEventListener("change", (e) => {
-      const pbId = String(e.target?.value || "").trim();
-      const pb = pbId ? playbooks.find((p) => p.id === pbId) : null;
-      if (!pb || !Array.isArray(pb.steps) || !pb.steps.length) return;
-      const suggested = pickSuggestedStepAgents(pb);
-      draft.steps = pb.steps.slice(0, MAX_HUB_SCHEDULE_STEPS).map((st) =>
-        normalizeDraftStep({
-          name: st.name || "",
-          agents: Array.isArray(suggested[st.key]) && suggested[st.key].length ? suggested[st.key] : (st.default_agents || []),
-          instruction: st.instruction || "",
-          gate: Boolean(st.gate),
-          model: st.model || "",
-          thinking_level: st.thinking_level || "",
-        })
-      );
-      rerenderStepsEditor();
-    });
-
-    root.querySelector("[data-sch-add-step]")?.addEventListener("click", () => {
-      syncStepsFromDom();
-      if (draft.steps.length >= MAX_HUB_SCHEDULE_STEPS) return;
-      draft.steps.push(makeEmptyStep());
-      rerenderStepsEditor();
-    });
-
-    root.querySelectorAll("[data-sch-step-remove]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        syncStepsFromDom();
-        if (draft.steps.length <= 1) return;
-        const idx = Number(btn.getAttribute("data-sch-step-remove"));
-        if (Number.isInteger(idx) && idx >= 0 && idx < draft.steps.length) {
-          draft.steps.splice(idx, 1);
-          rerenderStepsEditor();
-        }
-      });
-    });
-
-    root.querySelectorAll("[data-sch-step-name]").forEach((inp) => {
-      inp.addEventListener("input", (e) => {
-        const idx = Number(inp.getAttribute("data-sch-step-name"));
-        if (draft.steps[idx]) draft.steps[idx].name = e.target.value;
-      });
-    });
-
-    root.querySelectorAll("[data-sch-step-instr]").forEach((inp) => {
-      inp.addEventListener("input", (e) => {
-        const idx = Number(inp.getAttribute("data-sch-step-instr"));
-        if (draft.steps[idx]) draft.steps[idx].instruction = e.target.value;
-      });
-    });
-
-    root.querySelectorAll("[data-sch-step-gate]").forEach((chk) => {
-      chk.addEventListener("change", () => {
-        const idx = Number(chk.getAttribute("data-sch-step-gate"));
-        if (draft.steps[idx]) draft.steps[idx].gate = Boolean(chk.checked);
-      });
-    });
-
-    root.querySelectorAll("[data-sch-step-schema]").forEach((el) => {
-      el.addEventListener("input", (e) => {
-        const idx = Number(el.getAttribute("data-sch-step-schema"));
-        if (draft.steps[idx]) draft.steps[idx].receiptSchemaText = e.target.value;
-      });
-    });
-
-    root.querySelectorAll("[data-sch-step-gate-rule]").forEach((el) => {
-      el.addEventListener("input", (e) => {
-        const idx = Number(el.getAttribute("data-sch-step-gate-rule"));
-        if (draft.steps[idx]) draft.steps[idx].gateRuleText = e.target.value;
-      });
-    });
-
-    root.querySelectorAll("[data-sch-step-agent]").forEach((chk) => {
+  const bindStepAgentChecks = (scope = root) => {
+    scope?.querySelectorAll?.("[data-sch-step-agent]")?.forEach?.((chk) => {
       chk.addEventListener("change", () => {
         const idx = Number(chk.getAttribute("data-sch-step-agent"));
         const st = draft.steps[idx];
@@ -1976,7 +2516,10 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
         const singleSelectedAg = nextAgents.length === 1 ? agentMap.get(nextAgents[0]) || null : null;
         const isSingleScript = isScriptAgent(singleSelectedAg);
         const instrEl = root.querySelector(`[data-sch-step-instr="${idx}"]`);
-        if (instrEl) instrEl.classList?.toggle?.("hidden", isSingleScript);
+        if (instrEl) {
+          instrEl.classList?.toggle?.("hidden", isSingleScript);
+          instrEl.closest?.("label")?.classList?.toggle?.("hidden", isSingleScript);
+        }
         const badgeEl = root.querySelector(`[data-sch-step-badge="${idx}"]`);
         if (badgeEl) badgeEl.classList?.toggle?.("pill-primary", nextAgents.length > 1);
         const hintEl = root.querySelector(`[data-sch-step-parallel-hint="${idx}"]`);
@@ -1998,12 +2541,153 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
         rerenderCoordinatorSection();
         syncCoordinatorUiVisibility();
         syncGoalAndSummarizeForScript();
+        syncAdvSummary();
+      });
+    });
+  };
+
+  const bindWhoSlotEvents = () => {
+    const whoSlot = root.querySelector("[data-sch-who-slot]");
+    if (!whoSlot) return;
+    bindOpenAdvButtons(whoSlot);
+    if ((draft.steps || []).length <= 1) {
+      bindStepAgentChecks(whoSlot);
+      bindOneStepInputsEvents(0);
+    }
+  };
+
+  const rerenderWhoSection = () => {
+    const whoSlot = root.querySelector("[data-sch-who-slot]");
+    if (!whoSlot) return;
+    whoSlot.innerHTML = renderHubWhoSection(draft, effectiveAgents, devices, playbooks);
+    bindWhoSlotEvents();
+  };
+
+  const rerenderStepsEditor = () => {
+    syncCoordinatorEligibilityInDraft({ notify: true });
+    // 末步且无收尾人时门禁开关已隐藏，清掉残留勾选避免后续增步时意外复活
+    if (!String(draft.summarizeBy || "").trim() && Array.isArray(draft.steps) && draft.steps.length) {
+      draft.steps[draft.steps.length - 1].gate = false;
+    }
+    const hasSplitWho = Boolean(root.querySelector("[data-sch-who-slot]"));
+    if (hasSplitWho) {
+      rerenderWhoSection();
+    }
+    const slot = root.querySelector("[data-sch-steps-slot]");
+    if (slot) {
+      slot.innerHTML = hasSplitWho
+        ? renderHubStepExtrasOrFullEditor(draft, effectiveAgents, devices, playbooks)
+        : renderHubStepsEditor(draft, effectiveAgents, devices, playbooks);
+      bindStepsEvents({ bindWhoInSteps: !hasSplitWho || draft.steps.length > 1 });
+    }
+    rerenderCoordinatorSection();
+    syncCoordinatorUiVisibility();
+    syncGoalAndSummarizeForScript();
+    syncAdvSummary();
+  };
+
+  const bindStepsEvents = ({ bindWhoInSteps = true } = {}) => {
+    const hasSplitWho = Boolean(root.querySelector("[data-sch-who-slot]"));
+    const stepScope = root.querySelector("[data-sch-steps-slot]") || root;
+
+    root.querySelector("[data-sch-import-playbook]")?.addEventListener("change", (e) => {
+      const pbId = String(e.target?.value || "").trim();
+      const pb = pbId ? playbooks.find((p) => p.id === pbId) : null;
+      if (!pb || !Array.isArray(pb.steps) || !pb.steps.length) return;
+      const suggested = pickSuggestedStepAgents(pb);
+      draft.steps = pb.steps.slice(0, MAX_HUB_SCHEDULE_STEPS).map((st) =>
+        normalizeDraftStep({
+          name: st.name || "",
+          agents: Array.isArray(suggested[st.key]) && suggested[st.key].length ? suggested[st.key] : (st.default_agents || []),
+          instruction: st.instruction || "",
+          gate: Boolean(st.gate),
+          model: st.model || "",
+          thinking_level: st.thinking_level || "",
+        })
+      );
+      if (draft.steps.length > 1) {
+        draft.advOpen = true;
+        if (draft.advSections) draft.advSections.steps = true;
+        openDetailsEl(root.querySelector("[data-sch-adv-root]"));
+        openDetailsEl(root.querySelector('[data-sch-adv-section="steps"]'));
+      }
+      rerenderStepsEditor();
+    });
+
+    root.querySelector("[data-sch-add-step]")?.addEventListener("click", () => {
+      syncStepsFromDom();
+      if (draft.steps.length >= MAX_HUB_SCHEDULE_STEPS) return;
+      draft.steps.push(makeEmptyStep());
+      if (draft.steps.length > 1) {
+        draft.advOpen = true;
+        if (draft.advSections) draft.advSections.steps = true;
+        openDetailsEl(root.querySelector("[data-sch-adv-root]"));
+        openDetailsEl(root.querySelector('[data-sch-adv-section="steps"]'));
+      }
+      rerenderStepsEditor();
+    });
+
+    root.querySelectorAll("[data-sch-step-remove]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        syncStepsFromDom();
+        if (draft.steps.length <= 1) return;
+        const idx = Number(btn.getAttribute("data-sch-step-remove"));
+        if (Number.isInteger(idx) && idx >= 0 && idx < draft.steps.length) {
+          draft.steps.splice(idx, 1);
+          rerenderStepsEditor();
+        }
       });
     });
 
+    root.querySelectorAll("[data-sch-step-name]").forEach((inp) => {
+      inp.addEventListener("input", (e) => {
+        const idx = Number(inp.getAttribute("data-sch-step-name"));
+        if (draft.steps[idx]) draft.steps[idx].name = e.target.value;
+        syncAdvSummary();
+      });
+    });
+
+    root.querySelectorAll("[data-sch-step-instr]").forEach((inp) => {
+      inp.addEventListener("input", (e) => {
+        const idx = Number(inp.getAttribute("data-sch-step-instr"));
+        if (draft.steps[idx]) draft.steps[idx].instruction = e.target.value;
+        syncAdvSummary();
+      });
+    });
+
+    root.querySelectorAll("[data-sch-step-gate]").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const idx = Number(chk.getAttribute("data-sch-step-gate"));
+        if (draft.steps[idx]) draft.steps[idx].gate = Boolean(chk.checked);
+        syncAdvSummary();
+      });
+    });
+
+    root.querySelectorAll("[data-sch-step-schema]").forEach((el) => {
+      el.addEventListener("input", (e) => {
+        const idx = Number(el.getAttribute("data-sch-step-schema"));
+        if (draft.steps[idx]) draft.steps[idx].receiptSchemaText = e.target.value;
+        syncAdvSummary();
+      });
+    });
+
+    root.querySelectorAll("[data-sch-step-gate-rule]").forEach((el) => {
+      el.addEventListener("input", (e) => {
+        const idx = Number(el.getAttribute("data-sch-step-gate-rule"));
+        if (draft.steps[idx]) draft.steps[idx].gateRuleText = e.target.value;
+        syncAdvSummary();
+      });
+    });
+
+    if (bindWhoInSteps) {
+      bindStepAgentChecks(stepScope);
+    }
+
     draft.steps.forEach((_, idx) => {
       bindOneStepModelEvents(idx);
-      bindOneStepInputsEvents(idx);
+      if (bindWhoInSteps || !(hasSplitWho && idx === 0 && draft.steps.length <= 1)) {
+        bindOneStepInputsEvents(idx);
+      }
     });
   };
 
@@ -2063,6 +2747,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       draft.check.enabled = Boolean(e.target.checked);
       rerenderCheckSection();
       rerenderCoordinatorSection();
+      syncAdvSummary();
     });
     root.querySelectorAll("[data-sch-check-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2087,11 +2772,30 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     bindCustomParamInputs();
   };
 
-  const rerenderNotifyRuleSection = () => {
+  const rerenderNotifyRuleSection = ({ openRuleEditor = false } = {}) => {
+    const quickSlot = root.querySelector("[data-sch-notify-quick-slot]");
+    const detailSlot = root.querySelector("[data-sch-notify-details-slot]");
+    if (quickSlot || detailSlot) {
+      if (quickSlot) {
+        quickSlot.innerHTML = renderHubNotifyQuickSection(draft);
+        bindNotifyRuleEvents(quickSlot);
+        bindOpenAdvButtons(quickSlot);
+      }
+      if (detailSlot) {
+        detailSlot.innerHTML = renderHubNotifyRuleDetails(draft);
+        bindNotifyRuleEvents(detailSlot);
+      }
+      syncAdvSummary();
+      if (openRuleEditor) {
+        openAdvSectionAndFocus("notify", '[data-sch-notify-field="source"]');
+      }
+      return;
+    }
     const slot = root.querySelector("[data-sch-notify-slot]");
     if (!slot) return;
     slot.innerHTML = renderHubNotifyRuleSection(draft);
-    bindNotifyRuleEvents();
+    bindNotifyRuleEvents(slot);
+    syncAdvSummary();
   };
 
   const ensureNotifyRule = () => {
@@ -2101,24 +2805,25 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     return draft.notifyRule;
   };
 
-  const bindNotifyRuleEvents = () => {
-    root.querySelectorAll("[data-sch-notify-mode]").forEach((btn) => {
+  const bindNotifyRuleEvents = (scope = root) => {
+    scope?.querySelectorAll?.("[data-sch-notify-mode]")?.forEach?.((btn) => {
       btn.addEventListener("click", () => {
         const mode = String(btn.getAttribute("data-sch-notify-mode") || "errors_only");
         const nr = ensureNotifyRule();
+        const prevMode = resolveEffectiveNotifyMode(draft);
         draft.notifyMode = mode === "always" || mode === "receipt" || mode === "rule" ? mode : "errors_only";
         nr.enabled = draft.notifyMode === "rule";
-        rerenderNotifyRuleSection();
+        rerenderNotifyRuleSection({ openRuleEditor: draft.notifyMode === "rule" && prevMode !== "rule" });
       });
     });
-    root.querySelector("[data-sch-notify-enabled]")?.addEventListener("change", (e) => {
+    scope?.querySelector?.("[data-sch-notify-enabled]")?.addEventListener("change", (e) => {
       const nr = ensureNotifyRule();
       const on = Boolean(e.target.checked);
       nr.enabled = on;
       draft.notifyMode = on ? "rule" : "errors_only";
-      rerenderNotifyRuleSection();
+      rerenderNotifyRuleSection({ openRuleEditor: on });
     });
-    root.querySelectorAll("[data-sch-notify-field]").forEach((el) => {
+    scope?.querySelectorAll?.("[data-sch-notify-field]")?.forEach?.((el) => {
       const field = el.getAttribute("data-sch-notify-field");
       const evName = el.tagName === "SELECT" ? "change" : "input";
       el.addEventListener(evName, (e) => {
@@ -2132,10 +2837,18 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
         }
         if (field === "source" || field === "op") {
           rerenderNotifyRuleSection();
+        } else {
+          const quickSlot = root.querySelector("[data-sch-notify-quick-slot]");
+          if (quickSlot) {
+            quickSlot.innerHTML = renderHubNotifyQuickSection(draft);
+            bindNotifyRuleEvents(quickSlot);
+            bindOpenAdvButtons(quickSlot);
+          }
+          syncAdvSummary();
         }
       });
     });
-    root.querySelectorAll("[data-sch-notify-bark]").forEach((el) => {
+    scope?.querySelectorAll?.("[data-sch-notify-bark]")?.forEach?.((el) => {
       const barkKey = el.getAttribute("data-sch-notify-bark");
       const evName = el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input";
       el.addEventListener(evName, (e) => {
@@ -2145,19 +2858,47 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
         }
         if (barkKey === "call") nr.bark.call = Boolean(e.target.checked);
         else nr.bark[barkKey] = e.target.value;
+        syncAdvSummary();
       });
+      if (barkKey === "volume") {
+        el.addEventListener("invalid", () => {
+          revealHubFormValidationError(root, draft, "notify_rule.bark.volume 必须是 0 到 10 之间的整数");
+        });
+      }
     });
   };
 
+  const hasSplitWhoInit = Boolean(root.querySelector("[data-sch-who-slot]"));
   bindTimeEvents();
-  bindStepsEvents();
+  bindWhoSlotEvents();
+  bindStepsEvents({ bindWhoInSteps: !hasSplitWhoInit || (draft.steps || []).length > 1 });
   bindCoordinatorEvents();
   syncCoordinatorUiVisibility();
   syncGoalAndSummarizeForScript();
   bindCheckEvents();
-  bindNotifyRuleEvents();
+  if (root.querySelector("[data-sch-notify-quick-slot]") || root.querySelector("[data-sch-notify-details-slot]")) {
+    bindNotifyRuleEvents(root.querySelector("[data-sch-notify-quick-slot]"));
+    bindNotifyRuleEvents(root.querySelector("[data-sch-notify-details-slot]"));
+  } else {
+    bindNotifyRuleEvents(root);
+  }
   bindSummarizeModelEvents();
+  bindOpenAdvButtons(root);
   syncRunAfterToggle();
+  syncAdvSummary();
+
+  const advRootEl = root.querySelector("[data-sch-adv-root]");
+  advRootEl?.addEventListener?.("toggle", () => {
+    draft.advOpen = Boolean(advRootEl.open);
+  });
+  root.querySelectorAll("[data-sch-adv-section]")?.forEach?.((secEl) => {
+    secEl.addEventListener?.("toggle", () => {
+      const secKey = secEl.getAttribute("data-sch-adv-section");
+      if (!secKey) return;
+      if (!draft.advSections || typeof draft.advSections !== "object") draft.advSections = {};
+      draft.advSections[secKey] = Boolean(secEl.open);
+    });
+  });
 
   root.querySelector("[data-sch-summarize-by]")?.addEventListener("change", (e) => {
     const prevSum = String(draft.summarizeBy || "").trim();
@@ -2167,6 +2908,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
       draft.summarizeThinkingLevel = "";
     }
     root.querySelector("[data-sch-summarize-prompt-wrap]")?.classList?.toggle?.("hidden", !draft.summarizeBy);
+    root.querySelector("[data-sch-summarize-adv]")?.classList?.toggle?.("hidden", !draft.summarizeBy);
     const sumSlot = root.querySelector("[data-sch-summarize-model-slot]");
     if (sumSlot) {
       sumSlot.classList?.toggle?.("hidden", !draft.summarizeBy);
@@ -2176,9 +2918,14 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     // 切换收尾人会改变最后一步是否存在后续步骤，同步刷新步骤门禁勾选框显示
     syncStepsFromDom();
     rerenderStepsEditor();
+    syncAdvSummary();
   });
   root.querySelector("[data-sch-summarize-prompt]")?.addEventListener("input", (e) => {
     draft.summarizePrompt = e.target.value;
+  });
+  root.querySelector("[data-sch-summarize-schema]")?.addEventListener("input", (e) => {
+    draft.summarizeReceiptSchemaText = e.target.value;
+    syncAdvSummary();
   });
   root.querySelector("[data-sch-name-input]")?.addEventListener("input", (e) => {
     draft.name = e.target.value;
@@ -2191,7 +2938,13 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     el.addEventListener(el.tagName === "SELECT" ? "change" : "input", (e) => {
       draft[field] = e.target.value;
       if (field === "timezone") updatePreviewOnly();
+      syncAdvSummary();
     });
+    if (field === "timeoutSec") {
+      el.addEventListener("invalid", () => {
+        revealHubFormValidationError(root, draft, "超时时间必须是 10 到 3600 之间的整数秒");
+      });
+    }
   });
   root.querySelector("[data-sch-run-after]")?.addEventListener("change", (e) => {
     draft.runAfterSave = Boolean(e.target.checked);
@@ -2271,7 +3024,14 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
     if (!ag) return lv;
     const activeModel = String(stepModel || "").trim() || effectiveAgentModel(ag);
     const tState = resolveThinkingControlState(ag, activeModel);
-    return tState.visible && tState.supported ? lv : "";
+    if (tState.visible && tState.supported) return lv;
+    // 内嵌思考档位模型（如 agy 的 *-medium）必须剥离，防止下发冲突参数
+    if (tState.embedded) return "";
+    // Agent 未上报模型目录且未显式声明该模型不支持思考时，保留已有值避免仅改名误清空 API 配置
+    const hasCatalog = Array.isArray(ag.model_catalog) && ag.model_catalog.length > 0;
+    const explicitPerModel = Boolean(activeModel && Array.isArray(ag.metadata?.model_thinking?.[activeModel]));
+    if (!hasCatalog && !explicitPerModel) return lv;
+    return "";
   };
 
   const coordEnabled = Boolean(draft.coordinator?.enabled);
@@ -2563,8 +3323,11 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
 
   const timeoutRaw = String(draft.timeoutSec || "").trim();
   if (timeoutRaw !== "") {
-    const t = Math.trunc(Number(timeoutRaw));
-    if (Number.isFinite(t) && t > 0) taskTemplate.timeout_sec = t;
+    const t = Number(timeoutRaw);
+    if (!Number.isInteger(t) || t < 10 || t > 3600) {
+      throw new Error("超时时间必须是 10 到 3600 之间的整数秒");
+    }
+    taskTemplate.timeout_sec = t;
   }
 
   const tz = String(draft.timezone || resolveHubTimezone()).trim() || resolveHubTimezone();

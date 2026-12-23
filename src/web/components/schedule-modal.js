@@ -13,16 +13,15 @@ import {
   bindHubFormEvents,
   buildEdgeQuickSnippets,
   buildHubSchedulePayload,
+  clearHubFormError,
   createHubFormDraft,
   EDGE_EVERY_PRESETS,
-  renderHubAdvancedDetails,
-  renderHubCheckSection,
-  renderHubCoordinatorSection,
-  renderHubNotifyRuleSection,
-  renderHubStepsEditor,
-  renderHubSummarizeSection,
+  renderHubAdvancedWorkspace,
+  renderHubNotifyQuickSection,
+  renderHubWhoSection,
   renderHumanTimePicker,
-  resolveScheduleCoordinatorEligibility,
+  revealEventTriggerValidationError,
+  revealHubFormValidationError,
   slugifyScheduleId,
 } from "./schedule-form.js";
 import { primeScheduleHookCache } from "./schedule-drawer.js";
@@ -88,46 +87,45 @@ export function renderScheduleModal(root, refreshFn) {
         <div class="modal-card sch-modal-card">
           <div class="row-between" style="margin-bottom:14px">
             <div class="row" style="gap:8px">
-              <h2 style="margin:0;font-size:18px">${uiIcon("clock", 18)} 新建定时任务</h2>
+              <h2 style="margin:0;font-size:18px">${uiIcon("clock", 18)} 新建自动化</h2>
               ${hasPrefill ? `<span class="pill pill-primary">已从任务记录预填</span>` : ""}
             </div>
             <button type="button" class="btn btn-ghost btn-sm" id="sch-modal-close">关闭</button>
           </div>
 
-          <form id="sch-modal-hub-form" class="stack-md">
+          <form id="sch-modal-hub-form" class="stack-md" novalidate>
             <div class="sch-wizard-step">
-              <div class="sch-wizard-title"><span class="sch-step-num">1</span> 什么时候运行？</div>
+              <div class="sch-wizard-title"><span class="sch-step-num">1</span> 什么时候</div>
               <div data-sch-time-slot>${renderHumanTimePicker(draft, { isCreate: true })}</div>
-              <div data-sch-check-slot style="margin-top:10px">${renderHubCheckSection(draft)}</div>
             </div>
 
             <div class="sch-wizard-step">
-              <div class="sch-wizard-title"><span class="sch-step-num">2</span> 任务目标与名称</div>
+              <div class="sch-wizard-title"><span class="sch-step-num">2</span> 做什么</div>
               <div class="stack-sm">
                 <label class="field">
-                  <span>任务目标 *</span>
-                  <textarea name="input_text" data-sch-goal-input rows="3" placeholder="直接写任务内容，例如：每天检查仓库未合并 PR 与单测状态并汇总..." ${goalRequired ? "required" : ""}>${escapeHtml(draft.inputText)}</textarea>
+                  <span>任务目标${goalRequired ? " *" : "（快捷命令可留空）"}</span>
+                  <textarea name="input_text" data-sch-goal-input rows="3" placeholder="直接写要完成的事情，例如：检查仓库未合并 PR 与单测状态并汇总..." ${goalRequired ? "required" : ""}>${escapeHtml(draft.inputText)}</textarea>
                 </label>
                 <label class="field">
-                  <span>任务名称（选填，留空自动截取目标前 22 字）</span>
+                  <span>任务名称（选填，留空自动取目标前 22 字）</span>
                   <input type="text" name="name" data-sch-name-input value="${escapeHtml(draft.name)}" placeholder="例如：每日代码巡检" />
                 </label>
               </div>
             </div>
 
             <div class="sch-wizard-step">
-              <div class="sch-wizard-title"><span class="sch-step-num">3</span> 执行步骤</div>
-              <div data-sch-steps-slot>${renderHubStepsEditor(draft, agents, devices, playbooks)}</div>
-              <div data-sch-coordinator-slot style="margin-top:10px">${renderHubCoordinatorSection(draft, agents)}</div>
+              <div class="sch-wizard-title"><span class="sch-step-num">3</span> 谁来做</div>
+              <div data-sch-who-slot>${renderHubWhoSection(draft, agents, devices, playbooks)}</div>
             </div>
 
-            <div class="sch-wizard-step" data-sch-summarize-step style="border-bottom:none;padding-bottom:2px">
-              <div class="sch-wizard-title"><span class="sch-step-num">4</span> 收尾与通知（可选）</div>
-              ${renderHubSummarizeSection(draft, agents)}
-              <div data-sch-notify-slot style="margin-top:10px">${renderHubNotifyRuleSection(draft)}</div>
+            <div class="sch-wizard-step" style="border-bottom:none;padding-bottom:2px">
+              <div class="sch-wizard-title"><span class="sch-step-num">4</span> 何时提醒</div>
+              <div data-sch-notify-quick-slot>${renderHubNotifyQuickSection(draft)}</div>
             </div>
 
-            ${renderHubAdvancedDetails(draft, { isCreate: true })}
+            ${renderHubAdvancedWorkspace(draft, { agents, devices, playbooks, isCreate: true })}
+
+            <div class="error-banner auto-form-error-banner hidden" role="alert" data-sch-form-error></div>
 
             <div class="row-between" style="flex-wrap:wrap;gap:10px;padding-top:4px">
               <label class="row" style="font-size:12px;cursor:pointer">
@@ -151,6 +149,7 @@ export function renderScheduleModal(root, refreshFn) {
 
     root.querySelector("#sch-modal-hub-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
+      clearHubFormError(root);
       try {
         const payload = buildHubSchedulePayload(draft, { isCreate: true });
         const res = await api.createSchedule(payload);
@@ -183,6 +182,8 @@ export function renderScheduleModal(root, refreshFn) {
         showToast(payload.run ? "定时任务已开启并开始试跑" : "定时任务已开启");
         await refreshFn();
       } catch (err) {
+        revealEventTriggerValidationError(root, draft);
+        revealHubFormValidationError(root, draft, err);
         showToast(err.message, true);
       }
     });
@@ -204,11 +205,11 @@ export function renderScheduleModal(root, refreshFn) {
     <div class="modal-backdrop" data-modal-backdrop>
       <div class="modal-card sch-modal-card">
         <div class="row-between" style="margin-bottom:10px">
-          <h2 style="margin:0;font-size:18px">${uiIcon("link", 18)} 接入外部自管定时打卡</h2>
+          <h2 style="margin:0;font-size:18px">${uiIcon("link", 18)} 接入助手上报</h2>
           <button type="button" class="btn btn-ghost btn-sm" id="sch-modal-close">关闭</button>
         </div>
         <div class="muted" style="font-size:12px;margin-bottom:14px">
-          适合自带定时能力的 Bot 或本机脚本：<strong>不用提前建表</strong>，只需让它在跑完后顺手调一次中台打卡接口，首次上报即自动建档监控。
+          适用于自行定时运行的助手或本机脚本。让它在运行结束后上报结果，首次上报时会自动创建记录。
         </div>
 
         <form id="sch-modal-edge-form" class="stack-md">
@@ -256,7 +257,7 @@ export function renderScheduleModal(root, refreshFn) {
             <div class="code-box" id="edge-modal-cli-box" style="max-height:70px">${escapeHtml(snippets.cliWrap)}</div>
           </div>
 
-          <div style="display:grid;grid-template-columns:1fr auto;gap:10px;align-items:end">
+          <div class="auto-edge-remark-row">
             <label class="field">
               <span>备注说明（可选）</span>
               <input type="text" name="summary" value="${escapeHtml(edgeDraft.summary)}" placeholder="例如：每天定时巡检并汇报异常" />
@@ -268,7 +269,7 @@ export function renderScheduleModal(root, refreshFn) {
           </div>
 
           <div class="row-between" style="flex-wrap:wrap;gap:10px">
-            <button type="button" class="btn btn-secondary" id="sch-modal-cancel">仅复制代码，稍后首次打卡建档</button>
+            <button type="button" class="btn btn-secondary" id="sch-modal-cancel">关闭，首次上报时自动建档</button>
             <button type="submit" class="btn btn-primary" ${externalFirst.length ? "" : "disabled"}>提前登记到监控列表</button>
           </div>
         </form>

@@ -12,7 +12,6 @@ export const store = {
   collapsedDeviceIds: [],
   focusDeviceId: "",
   scheduleFilter: "all",
-  scheduleGroupMode: "source", // 'source' | 'device'
   scheduleSearch: "",
   collapsedScheduleDeviceIds: [],
   selectedScheduleKey: null,

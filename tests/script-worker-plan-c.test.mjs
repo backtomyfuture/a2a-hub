@@ -719,7 +719,7 @@ test("P1: wecom-checkin.py 标准 notify 协议输出与 Web 三选一表单 / �
     },
   });
   assert.match(auditHtml, /通知审计/);
-  assert.match(auditHtml, /部分成功 \(1\/2\)/);
+  assert.match(auditHtml, /部分送达 \(1\/2\)/);
   assert.match(auditHtml, /bark: 失败 \(HTTP 200 code=400 bad key\)/);
 
   setState({
