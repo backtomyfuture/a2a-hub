@@ -2,55 +2,313 @@ name: issue-ai-todo-hook
 
 on:
   issues:
-    types: [opened, reopened, labeled]
+    types: [opened, reopened, labeled, unlabeled, closed]
 
 permissions: {}
 
 jobs:
   fire-hub-hook:
     if: >-
-      (github.event.action == 'labeled' && github.event.label.name == 'ai-todo') ||
-      (github.event.action != 'labeled' && contains(github.event.issue.labels.*.name, 'ai-todo'))
+      ((github.event.action == 'opened' || github.event.action == 'reopened') && github.event.issue.state == 'open' && contains(github.event.issue.labels.*.name, 'ai-todo')) ||
+      (github.event.action == 'labeled' && github.event.label.name == 'ai-todo' && github.event.issue.state == 'open') ||
+      (github.event.action == 'unlabeled' && github.event.label.name == 'ai-todo') ||
+      (github.event.action == 'closed' && contains(github.event.issue.labels.*.name, 'ai-todo'))
+    # 仅对命中 if 的相关事件生效，按 issue 分组且不中断在途请求，
+    # 用于降低 fire/cancel 退避重试时的跨动作干扰；GitHub 并发组仅保留 1 个待跑任务，不承诺绝对顺序。
+    concurrency:
+      group: issue-ai-todo-hook-${{ github.event.issue.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Fire a2a-hub hook for ai-todo issues
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Relay ai-todo issue event to a2a-hub hook
         env:
           AH_HOOK_URL: ${{ secrets.AH_HOOK_URL }}
           AH_HOOK_TOKEN: ${{ secrets.AH_HOOK_TOKEN }}
         run: |
-          set -euo pipefail
-          hook_url="$(printf '%s' "${AH_HOOK_URL:-}" | tr -d '[:space:]')"
-          hook_token="$(printf '%s' "${AH_HOOK_TOKEN:-}" | tr -d '\r\n')"
-          if [ -z "$hook_url" ] || [ -z "$hook_token" ]; then
-            echo "AH_HOOK_URL or AH_HOOK_TOKEN not set, skip"
-            exit 0
-          fi
+          node --input-type=module <<'AH_HOOK_SCRIPT'
+          import fs from "node:fs";
 
-          payload_file="$(mktemp)"
-          trap 'rm -f "$payload_file"' EXIT
+          const LABEL = "ai-todo";
+          const OK_STATUS = {
+            fire: {
+              202: ["fired", "scheduled", "queued_overlap"],
+              200: ["deduped", "paused", "paused_targets"],
+            },
+            cancel: {
+              200: ["canceled", "noop"],
+            },
+          };
+          const PAUSED_EFFECTS = {
+            fire: {
+              paused: "not dispatched: trigger is paused",
+              paused_targets: "not dispatched: target is paused",
+            },
+            cancel: {
+              paused: "cancel not applied: trigger is paused",
+            },
+          };
+          const CONNECT_CODES = new Set([
+            "ECONNREFUSED",
+            "ENOTFOUND",
+            "EAI_AGAIN",
+            "EHOSTUNREACH",
+            "ENETUNREACH",
+            "UND_ERR_CONNECT_TIMEOUT",
+          ]);
+          const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+          const isTodoLabel = (name) => name.toLowerCase() === LABEL;
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-          jq -c '{
-            action: "fire",
-            key: ("issue-" + (.issue.number | tostring)),
-            payload: {
-              repo: (.repository.full_name // ""),
-              number: .issue.number,
-              title: ((.issue.title // "")[0:300]),
-              author: (.issue.user.login // ""),
-              html_url: (.issue.html_url // ""),
-              body: ((.issue.body // "")[0:3000]),
-              body_truncated: (((.issue.body // "") | length) > 3000),
-              labels: [(.issue.labels // [])[].name],
-              state: (.issue.state // ""),
-              gh_action: (.action // "")
+          function sliceCp(v, n) {
+            const chars = Array.from(typeof v === "string" ? v : "");
+            return [chars.slice(0, n).join(""), chars.length > n];
+          }
+
+          function emit(
+            status,
+            { ok = false, warn = false, action = "", key = "", http = 0, attempts = 0, detail = "" } = {},
+          ) {
+            const msg = [
+              "a2a-hub hook:",
+              `status=${status}`,
+              action && `action=${action}`,
+              key && `key=${key}`,
+              http && `http=${http}`,
+              attempts && `attempts=${attempts}`,
+              detail && `(${detail})`,
+            ].filter(Boolean).join(" ");
+
+            if (!ok) {
+              console.error(`::error::${msg}`);
+            } else {
+              console.log(warn ? `::warning::${msg}` : msg);
             }
-          }' "$GITHUB_EVENT_PATH" > "$payload_file"
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              try {
+                fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `- ${msg}\n`, "utf8");
+              } catch {}
+            }
+            process.exitCode = ok ? 0 : 1;
+          }
 
-          curl -sS --fail-with-body --max-time 20 --retry 2 --retry-delay 2 --retry-all-errors \
-            -X POST \
-            -H "Authorization: Bearer $hook_token" \
-            -H "Content-Type: application/json" \
-            --data-binary "@$payload_file" \
-            "$hook_url"
-          printf '\n'
+          function buildBody(action, key, event, issue, labels) {
+            if (action === "cancel") {
+              return JSON.stringify({ action, key });
+            }
+            const [body, truncated] = sliceCp(issue.body, 3000);
+            const htmlUrl =
+              typeof issue.html_url === "string" && /^https?:\/\//i.test(issue.html_url)
+                ? sliceCp(issue.html_url, 500)[0]
+                : "";
+            const kept = labels.slice(0, 50).map((s) => sliceCp(s, 100)[0]);
+            const todoLabel = labels.find(isTodoLabel);
+            if (todoLabel && !kept.some(isTodoLabel)) {
+              kept[kept.length - 1] = sliceCp(todoLabel, 100)[0];
+            }
+            const payload = {
+              repo: sliceCp(event.repository?.full_name, 200)[0],
+              number: issue.number,
+              title: sliceCp(issue.title, 300)[0],
+              author: sliceCp(issue.user?.login, 100)[0],
+              html_url: htmlUrl,
+              body,
+              body_truncated: truncated,
+              labels: kept,
+              state: String(issue.state || "").toLowerCase(),
+              gh_action: event.action,
+            };
+            const chars = Array.from(payload.body);
+            while (chars.length && Buffer.byteLength(JSON.stringify(payload), "utf8") > 16384) {
+              chars.splice(Math.max(0, chars.length - 256));
+              payload.body = chars.join("");
+              payload.body_truncated = true;
+            }
+            return JSON.stringify({ action, key, payload });
+          }
+
+          async function readLimitedText(res) {
+            try {
+              const chunks = [];
+              let total = 0;
+              for await (const chunk of res.body || []) {
+                total += chunk.byteLength;
+                if (total > 65536) return null;
+                chunks.push(chunk);
+              }
+              return Buffer.concat(chunks, total).toString("utf8");
+            } catch {
+              return null;
+            }
+          }
+
+          async function main() {
+            let event;
+            try {
+              event = JSON.parse(fs.readFileSync(String(process.env.GITHUB_EVENT_PATH || ""), "utf8"));
+            } catch {
+              return emit("invalid_event");
+            }
+            if (!isObj(event)) return emit("invalid_event");
+
+            const gh = typeof event.action === "string" ? event.action.toLowerCase() : "";
+            const issue = isObj(event.issue) ? event.issue : {};
+            const labels = (Array.isArray(issue.labels) ? issue.labels : [])
+              .map((l) => (isObj(l) && typeof l.name === "string" ? l.name : ""))
+              .filter(Boolean);
+            const state = typeof issue.state === "string" ? issue.state.toLowerCase() : "";
+            const evLabel = isObj(event.label) && typeof event.label.name === "string" ? event.label.name : "";
+            // 与 GitHub Actions if 表达式保持一致，标签及动作匹配均忽略大小写。
+            const hasTodoLabel = labels.some(isTodoLabel);
+            const evIsTodo = isTodoLabel(evLabel);
+            const isFire =
+              ((gh === "opened" || gh === "reopened") && state === "open" && hasTodoLabel) ||
+              (gh === "labeled" && evIsTodo && state === "open");
+            const isCancel = (gh === "unlabeled" && evIsTodo) || (gh === "closed" && hasTodoLabel);
+            const action = isFire ? "fire" : isCancel ? "cancel" : "";
+            if (!action) return emit("ignored", { ok: true });
+            if (!Number.isSafeInteger(issue.number) || issue.number <= 0) {
+              return emit("invalid_issue_number", { action });
+            }
+
+            const key = `issue-${issue.number}`;
+            const rawUrl = String(process.env.AH_HOOK_URL ?? "").trim();
+            const token = String(process.env.AH_HOOK_TOKEN ?? "").trim();
+            if (!rawUrl && !token) {
+              return event.repository?.fork === true
+                ? emit("skipped_fork_unconfigured", { ok: true, action, key })
+                : emit("missing_config", { action, key });
+            }
+            if (!rawUrl || !token) {
+              return emit(!rawUrl ? "missing_url" : "missing_token", { action, key });
+            }
+            let parsed;
+            try {
+              parsed = new URL(rawUrl);
+            } catch {
+              return emit("invalid_url", { action, key });
+            }
+            const badUrl =
+              /[\s\u0000-\u001f\u007f]/.test(rawUrl) ||
+              parsed.protocol !== "https:" ||
+              parsed.username ||
+              parsed.password ||
+              parsed.search ||
+              parsed.hash;
+            if (badUrl) return emit("invalid_url", { action, key });
+            if (/[\s\u0000-\u001f\u007f]/.test(token) || !token.startsWith("ah_hk_") || token.length <= 6) {
+              return emit("invalid_token", { action, key });
+            }
+
+            const body = buildBody(action, key, event, issue, labels);
+            for (let attempt = 1; attempt <= 3; attempt += 1) {
+              let res;
+              try {
+                res = await fetch(parsed.toString(), {
+                  method: "POST",
+                  redirect: "manual",
+                  body,
+                  signal: AbortSignal.timeout(15_000),
+                  headers: {
+                    Authorization: `Bearer ${token}`,
+                    "Content-Type": "application/json",
+                    Accept: "application/json",
+                  },
+                });
+              } catch (err) {
+                const code = err?.cause?.code || err?.code || "";
+                const retryCancel =
+                  action === "cancel" &&
+                  (err?.name === "TimeoutError" ||
+                    err?.name === "AbortError" ||
+                    code === "ECONNRESET" ||
+                    code === "UND_ERR_SOCKET");
+                if ((CONNECT_CODES.has(code) || retryCancel) && attempt < 3) {
+                  await sleep(2000 * attempt);
+                  continue;
+                }
+                return emit(err?.name === "TimeoutError" ? "timeout" : "network_error", {
+                  action,
+                  key,
+                  attempts: attempt,
+                });
+              }
+
+              const text = await readLimitedText(res);
+              const contentType = res.headers.get("content-type") || "";
+              const isJson = /^application\/(?:[a-z0-9.+-]+\+)?json(?:\s*;|$)/i.test(contentType);
+              let data = null;
+              if (text && isJson) {
+                try {
+                  const p = JSON.parse(text);
+                  if (isObj(p)) data = p;
+                } catch {}
+              }
+
+              if (res.status >= 300 && res.status < 400) {
+                return emit("unexpected_redirect", { action, key, http: res.status, attempts: attempt });
+              }
+              if (res.status === 422 && data?.ok === false && data?.status === "paused_error") {
+                return emit("paused_error", { action, key, http: 422, attempts: attempt });
+              }
+              if (res.status >= 200 && res.status < 300) {
+                const status = typeof data?.status === "string" ? data.status : "";
+                const isPaused = status === "paused";
+                // Hub 仅在 paused 时省略 key；其余成功状态必须回传相同的 key。
+                const keyMismatch = isPaused
+                  ? Object.hasOwn(data, "key") && data.key !== key
+                  : data?.key !== key;
+                const detail = PAUSED_EFFECTS[action]?.[status] || "";
+
+                if (action === "cancel" && res.status === 200 && data?.ok === true && isPaused) {
+                  if (keyMismatch) {
+                    return emit("invalid_response", { action, key, http: res.status, attempts: attempt });
+                  }
+                  return emit("paused", {
+                    ok: false,
+                    action,
+                    key,
+                    http: res.status,
+                    attempts: attempt,
+                    detail,
+                  });
+                }
+
+                const allowed = OK_STATUS[action][res.status];
+                if (!allowed || data?.ok !== true || !allowed.includes(status) || keyMismatch) {
+                  return emit("invalid_response", { action, key, http: res.status, attempts: attempt });
+                }
+                return emit(status, {
+                  ok: true,
+                  warn: status === "paused" || status === "paused_targets",
+                  action,
+                  key,
+                  http: res.status,
+                  attempts: attempt,
+                  detail,
+                });
+              }
+
+              const retryAfterHeader = res.headers.get("retry-after") || "";
+              const retryAfter = /^\d{1,6}$/.test(retryAfterHeader)
+                ? Math.min(Math.max(1, Number(retryAfterHeader)) * 1000, 10_000)
+                : 0;
+              const retryHttp =
+                (res.status === 429 && data?.error !== "hook_pending_limit_exceeded") ||
+                res.status === 502 ||
+                res.status === 503 ||
+                (action === "cancel" && (res.status === 408 || res.status === 500 || res.status === 504));
+              if (retryHttp && attempt < 3) {
+                await sleep(retryAfter || 2000 * attempt);
+                continue;
+              }
+              return emit("http_error", { action, key, http: res.status, attempts: attempt });
+            }
+          }
+
+          main().catch(() => emit("unexpected_error"));
+          AH_HOOK_SCRIPT
