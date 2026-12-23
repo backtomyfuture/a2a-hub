@@ -126,6 +126,141 @@ const BARK_LEVEL_OPTIONS = [
   { id: "critical", label: "强提醒响铃 (critical)" },
 ];
 
+function formatHumanSeconds(rawSec) {
+  const total = Math.max(0, Math.trunc(Number(rawSec) || 0));
+  if (total < 60) return `${total} 秒`;
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const parts = [];
+  if (h > 0) parts.push(`${h} 小时`);
+  if (m > 0) parts.push(`${m} 分钟`);
+  if (s > 0) parts.push(`${s} 秒`);
+  if (m > 0 && s > 0) parts[parts.length - 2] = `${m} 分`;
+  return parts.join(" ");
+}
+
+function readEventTrigger(trig = {}) {
+  const src = trig && typeof trig === "object" ? trig : {};
+  return {
+    debounceRaw: src.debounceSec !== undefined ? src.debounceSec : (src.debounce_sec ?? 0),
+    debounceMode: (src.debounceMode !== undefined ? src.debounceMode : src.debounce_mode) === "sliding" ? "sliding" : "fixed",
+    dedupRaw: src.dedupWindowSec !== undefined ? src.dedupWindowSec : (src.dedup_window_sec ?? 0),
+    maxWaitRaw: src.maxWaitSec !== undefined ? src.maxWaitSec : (src.max_wait_sec ?? 3600),
+    allowCancel: typeof src.allowCancel === "boolean"
+      ? src.allowCancel
+      : Array.isArray(src.allowed_actions)
+        ? src.allowed_actions.includes("cancel")
+        : true,
+  };
+}
+
+function eventTriggerError(trig = {}) {
+  const t = readEventTrigger(trig);
+  const deb = Number(t.debounceRaw ?? 0);
+  if (!Number.isInteger(deb) || deb < 0 || deb > 1800) {
+    return { field: "debounceSec", message: "防抖等待秒数必须是 0 到 1800 之间的整数" };
+  }
+  const dedup = Number(t.dedupRaw ?? 0);
+  if (!Number.isInteger(dedup) || dedup < 0 || dedup > 86400) {
+    return { field: "dedupWindowSec", message: "去重窗口秒数必须是 0 到 86400 之间的整数" };
+  }
+  const maxWaitStr = t.maxWaitRaw === undefined || t.maxWaitRaw === null ? "3600" : String(t.maxWaitRaw).trim();
+  const maxWait = maxWaitStr === "" ? NaN : Number(maxWaitStr);
+  if (!Number.isInteger(maxWait) || maxWait < 30 || maxWait > 86400) {
+    return { field: "maxWaitSec", message: "最长等待秒数必须是 30 到 86400 之间的整数" };
+  }
+  return null;
+}
+
+export function formatEventTriggerSummary(trig = {}) {
+  const t = readEventTrigger(trig);
+  const deb = Number(t.debounceRaw ?? 0);
+  const dedup = Number(t.dedupRaw ?? 0);
+  const maxWaitStr = t.maxWaitRaw === undefined || t.maxWaitRaw === null ? "3600" : String(t.maxWaitRaw).trim();
+  const maxWait = maxWaitStr === "" ? NaN : Number(maxWaitStr);
+  const debOk = Number.isInteger(deb) && deb >= 0 && deb <= 1800;
+  const dedupOk = Number.isInteger(dedup) && dedup >= 0 && dedup <= 86400;
+  const maxWaitOk = Number.isInteger(maxWait) && maxWait >= 30 && maxWait <= 86400;
+
+  const parts = [
+    !debOk
+      ? "防抖待修正"
+      : deb === 0
+        ? "收到即跑"
+        : `等 ${formatHumanSeconds(deb)}后跑（${t.debounceMode === "sliding" ? "新事件重新计时" : "从首次收到计时"}）`,
+    !dedupOk
+      ? "去重待修正"
+      : dedup === 0
+        ? "不去重"
+        : `同 key ${formatHumanSeconds(dedup)}内去重`,
+  ];
+  if (!maxWaitOk) parts.push("最长等待待修正");
+  else if (debOk && (deb > 0 || maxWait !== 3600)) parts.push(`最多等 ${formatHumanSeconds(maxWait)}`);
+  parts.push(t.allowCancel ? "可撤回待派事件" : "不可撤回待派事件");
+  return parts.join(" · ");
+}
+
+const EVENT_TRIGGER_NUMERIC_FIELDS = new Set(["debounceSec", "dedupWindowSec", "maxWaitSec"]);
+
+function resolveDomEventTrigger(root, trig = {}) {
+  const src = trig && typeof trig === "object" ? trig : {};
+  let next = null;
+  for (const el of root?.querySelectorAll?.("[data-sch-trigger-field]") || []) {
+    if (!el?.validity?.badInput && el?.validity?.valid !== false) continue;
+    const field = el.getAttribute?.("data-sch-trigger-field") || "";
+    if (!EVENT_TRIGGER_NUMERIC_FIELDS.has(field)) continue;
+    if (!next) next = { ...src };
+    // 浏览器对 1e 等无效数字会清空 value 并置 badInput，用 NaN 标记避免误按 0 显示为「收到即跑」
+    next[field] = NaN;
+  }
+  return next || src;
+}
+
+// 折叠态下原生校验失败无法聚焦，须同步展开并露出错误提示
+export function revealEventTriggerValidationError(root, draft) {
+  if (!draft || draft.triggerMode !== "event") return false;
+  const err = eventTriggerError(resolveDomEventTrigger(root, draft.eventTrigger));
+  const errBox = root?.querySelector?.("[data-sch-event-adv-error]");
+  if (!err) {
+    if (errBox) {
+      errBox.textContent = "";
+      errBox.classList?.add?.("hidden");
+    }
+    return false;
+  }
+  draft.eventAdvOpen = true;
+  const detailsEl = root?.querySelector?.("[data-sch-event-adv]");
+  if (detailsEl) {
+    detailsEl.open = true;
+    detailsEl.setAttribute?.("open", "");
+  }
+  if (errBox) {
+    errBox.textContent = err.message;
+    errBox.classList?.remove?.("hidden");
+  }
+  root?.querySelector?.(`[data-sch-trigger-field="${err.field}"]`)?.focus?.();
+  return true;
+}
+
+// 只接收纯触发参数，从接口契约上杜绝真实令牌、私密地址与用户提示词进入接入说明
+export function buildHookAiGuide({ trigger = null } = {}) {
+  const { allowCancel } = readEventTrigger(trigger);
+  const lines = [
+    "请帮我在本机接入一个 a2a-hub Webhook 事件触发器（写脚本或配置触发端即可）：",
+    "1. 安全要求：不要索要、打印或硬编码真实 URL 与令牌，也不要提交到 Git；统一从环境变量 AH_HOOK_URL 和 AH_HOOK_TOKEN 读取（由我自行填入）。",
+    "2. 请求方式：POST <你的 Hook URL>（$AH_HOOK_URL），头带 Content-Type: application/json 与 Authorization: Bearer <你的 ah_hk_ 令牌>（也支持 X-AH-Hook-Token；禁止放进 URL 查询参数）。",
+    `3. 触发请求体：{"action":"fire","key":"default","payload":{}}（不同业务事件请使用独立 key，避免互相去重或误撤回；key 仅限 1~64 位字母/数字/. _ -，不可含 =；payload 为 ≤16 KB 的 JSON 对象，勿放密钥或执行控制字段）。`,
+  ];
+  if (allowCancel) {
+    lines.push(`4. 撤回待派事件：发 {"action":"cancel","key":"default"}（同一 key）。可撤回尚未派发的事件，包括防抖等待和排队中的事件。不能停止已派发任务。`);
+  }
+  lines.push(`${allowCancel ? 5 : 4}. 当前触发策略：${formatEventTriggerSummary(trigger)}。`);
+  lines.push(`${allowCancel ? 6 : 5}. curl 安全模板（测试发送前先请我确认）：`);
+  lines.push(`   curl -sS -X POST "$AH_HOOK_URL" -H 'Content-Type: application/json' -H "Authorization: Bearer $AH_HOOK_TOKEN" -d '{"action":"fire","key":"default","payload":{}}'`);
+  return lines.join("\n");
+}
+
 export function buildHookQuickSnippets({ hookUrl = "", hookToken = "", allowCancel = true, maskToken = true } = {}) {
   const url = String(hookUrl || "").trim() || "<Hub Hook URL>";
   const tokDisplay = maskToken || !hookToken ? "<你的 ah_hk_ 令牌>" : String(hookToken).trim();
@@ -530,6 +665,7 @@ export function createHubFormDraft({ existing = null, prefill = null } = {}) {
     triggerMode,
     _initialTriggerMode: triggerMode,
     eventTrigger,
+    eventAdvOpen: false,
     timezone,
     human,
     _initialTiming: initialTiming,
@@ -564,6 +700,9 @@ export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false 
   `;
 
   if (isEvent) {
+    const evErr = eventTriggerError(trig);
+    const summaryText = formatEventTriggerSummary(trig);
+    const advOpen = Boolean(draft.eventAdvOpen) || Boolean(evErr);
     return `
       <div class="sch-time-picker" data-time-picker="${escapeHtml(prefix)}" data-sch-event-panel>
         ${modeTabsHtml}
@@ -576,31 +715,39 @@ export function renderHumanTimePicker(draft, { prefix = "sch", isCreate = false 
                 </label>`
               : ""
           }
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px">
-            <label class="field">
-              <span>防抖等待秒数 (0~1800)</span>
-              <input type="number" data-sch-trigger-field="debounceSec" min="0" max="1800" value="${escapeHtml(trig.debounceSec ?? "0")}" />
-            </label>
-            <label class="field">
-              <span>防抖策略</span>
-              <select data-sch-trigger-field="debounceMode">
-                <option value="fixed" ${trig.debounceMode !== "sliding" ? "selected" : ""}>固定窗口 (fixed)</option>
-                <option value="sliding" ${trig.debounceMode === "sliding" ? "selected" : ""}>滑动延后 (sliding)</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>去重窗口秒数 (0~86400)</span>
-              <input type="number" data-sch-trigger-field="dedupWindowSec" min="0" max="86400" value="${escapeHtml(trig.dedupWindowSec ?? "0")}" />
-            </label>
-            <label class="field">
-              <span>最长等待秒数 (30~86400)</span>
-              <input type="number" data-sch-trigger-field="maxWaitSec" min="30" max="86400" value="${escapeHtml(trig.maxWaitSec ?? "3600")}" />
-            </label>
-          </div>
-          <label class="row" style="gap:8px;cursor:pointer;font-size:12px">
-            <input type="checkbox" data-sch-trigger-allow-cancel ${trig.allowCancel !== false ? "checked" : ""} />
-            <span>允许外部请求传入 action="cancel" 撤销防抖等待中的事件</span>
-          </label>
+          <details class="adv-details" data-sch-event-adv ${advOpen ? "open" : ""}>
+            <summary>
+              <span>高级触发设置：</span><span class="muted" style="font-weight:400" data-sch-event-adv-summary>${escapeHtml(summaryText)}</span>
+            </summary>
+            <div class="stack-sm" style="margin-top:8px">
+              <div class="error-banner ${evErr ? "" : "hidden"}" role="alert" data-sch-event-adv-error style="font-size:12px">${escapeHtml(evErr?.message || "")}</div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px">
+                <label class="field">
+                  <span>防抖等待秒数 (0~1800)</span>
+                  <input type="number" step="1" data-sch-trigger-field="debounceSec" min="0" max="1800" value="${escapeHtml(trig.debounceSec ?? "0")}" />
+                </label>
+                <label class="field">
+                  <span>防抖策略</span>
+                  <select data-sch-trigger-field="debounceMode">
+                    <option value="fixed" ${trig.debounceMode !== "sliding" ? "selected" : ""}>固定窗口（从首次收到计时）</option>
+                    <option value="sliding" ${trig.debounceMode === "sliding" ? "selected" : ""}>滑动延后（新事件重新计时）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>去重窗口秒数 (0~86400)</span>
+                  <input type="number" step="1" data-sch-trigger-field="dedupWindowSec" min="0" max="86400" value="${escapeHtml(trig.dedupWindowSec ?? "0")}" />
+                </label>
+                <label class="field">
+                  <span>最长等待秒数 (30~86400)</span>
+                  <input type="number" step="1" data-sch-trigger-field="maxWaitSec" min="30" max="86400" value="${escapeHtml(trig.maxWaitSec ?? "3600")}" />
+                </label>
+              </div>
+              <label class="row" style="gap:8px;cursor:pointer;font-size:12px">
+                <input type="checkbox" data-sch-trigger-allow-cancel ${trig.allowCancel !== false ? "checked" : ""} />
+                <span>允许外部请求传入 action="cancel" 撤回待派事件（可撤回尚未派发的事件，包括防抖等待和排队中的事件。不能停止已派发任务）</span>
+              </label>
+            </div>
+          </details>
           <div class="muted" style="font-size:11px">
             保存后将自动签发专属 Hook URL 与 <code class="mono">ah_hk_*</code> 令牌（供 iPhone 快捷指令 / 脚本 POST 调用）；不产生定时排期，也不会误报「超时未打卡」。
           </div>
@@ -1375,17 +1522,38 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     root.querySelector("[data-sch-event-id]")?.addEventListener("input", (e) => {
       draft.eventId = e.target.value;
     });
+    const syncEventSummary = () => {
+      const effectiveTrig = resolveDomEventTrigger(root, draft.eventTrigger);
+      const sumEl = root.querySelector("[data-sch-event-adv-summary]");
+      if (sumEl) sumEl.textContent = formatEventTriggerSummary(effectiveTrig);
+      const errBox = root.querySelector("[data-sch-event-adv-error]");
+      if (errBox) {
+        const err = eventTriggerError(effectiveTrig);
+        errBox.textContent = err?.message || "";
+        errBox.classList?.toggle?.("hidden", !err);
+      }
+    };
+    const eventAdvDetails = root.querySelector("[data-sch-event-adv]");
+    eventAdvDetails?.addEventListener?.("toggle", () => {
+      draft.eventAdvOpen = Boolean(eventAdvDetails.open);
+    });
     root.querySelectorAll("[data-sch-trigger-field]").forEach((el) => {
       const field = el.getAttribute("data-sch-trigger-field");
       const evName = el.tagName === "SELECT" ? "change" : "input";
       el.addEventListener(evName, (e) => {
         if (!draft.eventTrigger) draft.eventTrigger = { debounceSec: "0", debounceMode: "fixed", dedupWindowSec: "0", maxWaitSec: "3600", allowCancel: true };
         draft.eventTrigger[field] = e.target.value;
+        syncEventSummary();
+      });
+      // 折叠态下原生校验失败会触发 invalid 且无法聚焦；同步展开确保错误可见
+      el.addEventListener("invalid", () => {
+        revealEventTriggerValidationError(root, draft);
       });
     });
     root.querySelector("[data-sch-trigger-allow-cancel]")?.addEventListener("change", (e) => {
       if (!draft.eventTrigger) draft.eventTrigger = { debounceSec: "0", debounceMode: "fixed", dedupWindowSec: "0", maxWaitSec: "3600", allowCancel: true };
       draft.eventTrigger.allowCancel = Boolean(e.target.checked);
+      syncEventSummary();
     });
     root.querySelectorAll("[data-sch-freq]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2028,6 +2196,20 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
   root.querySelector("[data-sch-run-after]")?.addEventListener("change", (e) => {
     draft.runAfterSave = Boolean(e.target.checked);
   });
+
+  // 在原生校验或上层 submit 处理器之前展开有误的事件高级设置，防止折叠区内验证错误被吞掉
+  const hubForm =
+    root.querySelector("#sch-drawer-hub-form") ||
+    root.querySelector("#sch-modal-hub-form");
+  hubForm?.addEventListener?.("submit", () => {
+    revealEventTriggerValidationError(root, draft);
+  });
+  const submitBtn =
+    root.querySelector("[data-sch-submit-btn]") ||
+    hubForm?.querySelector?.('[type="submit"]');
+  submitBtn?.addEventListener?.("click", () => {
+    revealEventTriggerValidationError(root, draft);
+  });
 }
 
 export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
@@ -2060,26 +2242,16 @@ export function buildHubSchedulePayload(draft, { isCreate = false } = {}) {
         throw new Error(`已存在同代号的中台任务「${customEventId}」，请更换触发器英文代号或直接编辑原任务`);
       }
     }
-    const trig = draft.eventTrigger || {};
-    const deb = Number(trig.debounceSec ?? 0);
-    if (!Number.isInteger(deb) || deb < 0 || deb > 1800) {
-      throw new Error("防抖等待秒数必须是 0 到 1800 之间的整数");
-    }
-    const dedup = Number(trig.dedupWindowSec ?? 0);
-    if (!Number.isInteger(dedup) || dedup < 0 || dedup > 86400) {
-      throw new Error("去重窗口秒数必须是 0 到 86400 之间的整数");
-    }
-    const maxWait = Number(trig.maxWaitSec ?? 3600);
-    if (!Number.isInteger(maxWait) || maxWait < 30 || maxWait > 86400) {
-      throw new Error("最长等待秒数必须是 30 到 86400 之间的整数");
-    }
+    const evErr = eventTriggerError(draft.eventTrigger);
+    if (evErr) throw new Error(evErr.message);
+    const t = readEventTrigger(draft.eventTrigger);
     eventTriggerCfg = {
       type: "event",
-      debounce_sec: deb,
-      debounce_mode: trig.debounceMode === "sliding" ? "sliding" : "fixed",
-      dedup_window_sec: dedup,
-      max_wait_sec: maxWait,
-      allowed_actions: trig.allowCancel === false ? ["fire"] : ["fire", "cancel"],
+      debounce_sec: Number(t.debounceRaw ?? 0),
+      debounce_mode: t.debounceMode,
+      dedup_window_sec: Number(t.dedupRaw ?? 0),
+      max_wait_sec: t.maxWaitRaw === undefined || t.maxWaitRaw === null ? 3600 : Number(t.maxWaitRaw),
+      allowed_actions: t.allowCancel ? ["fire", "cancel"] : ["fire"],
     };
   } else {
     cronCfg = humanToCron(draft.human);
