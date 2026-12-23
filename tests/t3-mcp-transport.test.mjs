@@ -1096,3 +1096,247 @@ test("Issue #202: CLI 文案回归（移除 t3 pair，改为 t3 auth pairing cre
     fs.rmSync(configDir, { recursive: true, force: true });
   }
 });
+
+function createIssue217Transport(handlers = {}) {
+  const calls = [];
+  const client = {
+    async callTool(name, args = {}) {
+      calls.push({ name, args });
+      if (handlers[name]) return await handlers[name](args, calls);
+      if (name === "t3_project_list") return { projects: [{ id: "proj_1", workspaceRoot: "/tmp/ws-217" }], nextCursor: null };
+      if (name === "t3_thread_launch") return { threadId: "thr_217", runId: "run_1", projectId: args.projectId };
+      if (name === "t3_thread_interrupt") return { threadId: args.threadId, status: "interrupt_requested" };
+      if (name === "t3_pending_request") return { requestIds: [] };
+      throw new Error(`unexpected tool: ${name}`);
+    },
+  };
+  return { client, calls, transport: new T3McpTransport({ client }) };
+}
+
+function deferred() {
+  let resolve;
+  return { promise: new Promise((r) => { resolve = r; }), resolve };
+}
+
+const w217 = (extra = {}) => ({ threadId: "thr_217", runId: "run_1", status: "completed", timedOut: false, ...extra });
+const m217 = (type, text, runId) => ({ type, text, ...(runId ? { runId } : {}) });
+
+async function runIssue217Case({ id, wait1 = w217(), settled, items = [], threadStatus = "completed", outputSchema }) {
+  const { transport } = createIssue217Transport({
+    t3_thread_wait: async (args) => (args.untilDelegatedWorkSettled ? settled : wait1),
+    t3_thread_read: async () => ({
+      thread: { threadId: "thr_217", status: threadStatus, link: "http://127.0.0.1/thr_217", latestRunId: "run_2" },
+      items,
+    }),
+  });
+  const res = await transport.executeTask({
+    task: { id },
+    promptText: "create pr",
+    workspaceDir: "/tmp/ws-217",
+    ...(outputSchema ? { outputSchema } : {}),
+    timeoutSec: 5,
+  });
+  return { res, payload: JSON.parse(res.stdout), transport };
+}
+
+test("Issue #217: settle 真实返回结构、权威 output 优先级、失败不带旧输出、无 resultRun 兼容与 waiting 状态", async () => {
+  const cases = [
+    {
+      name: "t3_0_1_17_top_output_and_final_pr_reply",
+      wait1: w217(),
+      settled: w217({
+        output: { prUrl: "https://github.com/o/r/pull/217" },
+        resultRun: { runId: "run_2", status: "completed" },
+      }),
+      items: [
+        m217("assistant_message", "已派子Agent", "run_1"),
+        m217("assistant_message", "PR https://github.com/o/r/pull/217", "run_2"),
+      ],
+      outputSchema: { type: "object" },
+      expect: {
+        code: 0,
+        runId: "run_2",
+        status: "completed",
+        reply: "PR https://github.com/o/r/pull/217",
+        output: { prUrl: "https://github.com/o/r/pull/217" },
+      },
+    },
+    {
+      name: "result_run_output_overrides_top_output",
+      wait1: w217({ output: { stage: "delegated" } }),
+      settled: w217({
+        output: { prUrl: "https://github.com/o/r/pull/old" },
+        resultRun: { runId: "run_2", status: "completed", output: { prUrl: "https://github.com/o/r/pull/new" } },
+      }),
+      items: [m217("assistant_message", "首轮进度", "run_1"), m217("assistant_message", "最终 PR 已创建", "run_2")],
+      expect: { code: 0, runId: "run_2", status: "completed", reply: "最终 PR 已创建", output: { prUrl: "https://github.com/o/r/pull/new" } },
+    },
+    {
+      name: "switch_without_output_drops_old_completed_run_output",
+      wait1: w217({ output: { stage: "delegated" } }),
+      settled: w217({ resultRun: { runId: "run_2", status: "completed" } }),
+      items: [m217("assistant_message", "首轮进度", "run_1"), m217("assistant_message", "PR #9", "run_2")],
+      expect: { code: 0, runId: "run_2", status: "completed", reply: "PR #9", noOutput: true },
+    },
+    {
+      name: "switch_failed_drops_old_output_and_reads_final_error",
+      wait1: w217({ output: { stage: "run1" } }),
+      settled: w217({ output: { stage: "run1" }, error: "STALE_RUN1_ERR", resultRun: { runId: "run_2", status: "failed" } }),
+      items: [m217("assistant_message", "已派子Agent", "run_1"), m217("error", "boom", "run_2")],
+      threadStatus: "failed",
+      expect: { code: 1, runId: "run_2", status: "failed", reply: undefined, error: "boom", stderr: "boom", noOutput: true },
+    },
+    {
+      name: "switch_failed_prefers_result_run_error_over_top_error",
+      wait1: w217({ output: { stage: "delegated" } }),
+      settled: w217({ error: "STALE", output: { stale: true }, resultRun: { runId: "run_2", status: "failed", error: "PR creation failed" } }),
+      items: [m217("assistant_message", "首轮进度", "run_1"), m217("error", "首轮旧错误", "run_1")],
+      threadStatus: "failed",
+      expect: { code: 1, runId: "run_2", status: "failed", reply: undefined, error: "PR creation failed", stderr: "PR creation failed", noOutput: true },
+    },
+    {
+      name: "switch_failed_does_not_leak_top_error_from_old_run",
+      settled: w217({ status: "failed", error: "STALE FAILED", resultRun: { runId: "run_2", status: "failed" } }),
+      items: [m217("assistant_message", "首轮", "run_1")],
+      threadStatus: "failed",
+      expect: { code: 1, runId: "run_2", status: "failed", reply: undefined, error: undefined, stderr: "failed", noOutput: true },
+    },
+    {
+      name: "legacy_without_result_run_uses_completed_run_output",
+      wait1: w217({ output: { legacy: true } }),
+      settled: w217(),
+      items: [m217("assistant_message", "legacy reply")],
+      expect: { code: 0, runId: "run_1", status: "completed", reply: "legacy reply", output: { legacy: true } },
+    },
+    {
+      name: "legacy_assistant_message_without_run_id",
+      settled: w217({ resultRun: { runId: "run_2", status: "completed" } }),
+      items: [m217("assistant_message", "首轮进度", "run_1"), m217("assistant_message", "最终PR（无runId）")],
+      expect: { code: 0, runId: "run_2", status: "completed", reply: "最终PR（无runId）", noOutput: true },
+    },
+    {
+      name: "switch_needs_input",
+      settled: w217({ error: "STALE", resultRun: { runId: "run_2", status: "needs_input" } }),
+      items: [m217("assistant_message", "首轮进度", "run_1"), m217("assistant_message", "请确认目标分支", "run_2")],
+      threadStatus: "waiting",
+      expect: { code: 2, needsInput: true, runId: "run_2", status: "waiting", reply: "请确认目标分支", error: undefined, noOutput: true },
+    },
+  ];
+
+  for (const tc of cases) {
+    const { res, payload, transport } = await runIssue217Case({ id: `tsk_217_${tc.name}`, ...tc });
+    assert.equal(res.code, tc.expect.code, tc.name);
+    assert.equal(Boolean(res.needsInput), Boolean(tc.expect.needsInput), tc.name);
+    assert.equal(payload.runId, tc.expect.runId, tc.name);
+    assert.equal(transport.currentRunId, tc.expect.runId, tc.name);
+    assert.equal(payload.status, tc.expect.status, tc.name);
+    assert.equal(payload.reply, tc.expect.reply, tc.name);
+    if ("error" in tc.expect) assert.equal(payload.error, tc.expect.error, tc.name);
+    if ("stderr" in tc.expect) assert.equal(res.stderr, tc.expect.stderr, tc.name);
+    if (tc.expect.noOutput) assert.equal("output" in payload, false, tc.name);
+    else if ("output" in tc.expect) assert.deepEqual(payload.output, tc.expect.output, tc.name);
+  }
+});
+
+test("Issue #217: 保留原 settle 等待序列（queued 不在 settle 中切走）且 restart 切轮后忽略过时结果继续等", async () => {
+  // 1) settle 超时期间收到 queued 纠偏：继续 settle(run_1) 直到委派完成，不提前切到 run_q
+  {
+    const log = [];
+    let settleCalls = 0;
+    let childDone = false;
+    let transport;
+    ({ transport } = createIssue217Transport({
+      t3_thread_send: async (args) => ({ threadId: args.threadId, runId: "run_q", delivery: "queued" }),
+      t3_thread_wait: async (args) => {
+        log.push(`${args.untilDelegatedWorkSettled ? "settle" : "wait"}(${args.runId})`);
+        if (!args.untilDelegatedWorkSettled) return w217({ runId: args.runId });
+        settleCalls += 1;
+        if (settleCalls === 1) {
+          const s = await transport.steer("补充", { steerId: "q1" });
+          assert.equal(s.delivered, true);
+          assert.equal(s.via, "queued");
+          return w217({ timedOut: true });
+        }
+        childDone = true;
+        return w217({ output: { prUrl: "https://github.com/o/r/pull/9" }, resultRun: { runId: "run_3", status: "completed" } });
+      },
+      t3_thread_read: async () => ({
+        thread: { threadId: "thr_217", status: "completed" },
+        items: [
+          m217("assistant_message", "已派子Agent", "run_1"),
+          m217("assistant_message", "收到补充", "run_q"),
+          ...(childDone ? [m217("assistant_message", "PR #9", "run_3")] : []),
+        ],
+      }),
+    }));
+    const payload = JSON.parse((await transport.executeTask({ task: { id: "tsk_217_q_timeout" }, promptText: "p", workspaceDir: "/tmp/ws-217", timeoutSec: 5 })).stdout);
+    assert.equal(childDone, true);
+    assert.deepEqual(log, ["wait(run_1)", "settle(run_1)", "settle(run_1)"]);
+    assert.equal(payload.runId, "run_3");
+    assert.equal(payload.reply, "PR #9");
+    assert.deepEqual(payload.output, { prUrl: "https://github.com/o/r/pull/9" });
+  }
+
+  // 2) settle 返回 completed 时已有 queued：保持原序列，不在 settling 分支新增 queued 推进
+  {
+    const log = [];
+    let transport;
+    ({ transport } = createIssue217Transport({
+      t3_thread_send: async (args) => ({ threadId: args.threadId, runId: "run_q", delivery: "queued" }),
+      t3_thread_wait: async (args) => {
+        log.push(`${args.untilDelegatedWorkSettled ? "settle" : "wait"}(${args.runId})`);
+        if (!args.untilDelegatedWorkSettled) return w217({ runId: args.runId });
+        await transport.steer("补充", { steerId: "q2" });
+        return w217({ output: { pr: 9 }, resultRun: { runId: "run_2", status: "completed" } });
+      },
+      t3_thread_read: async () => ({
+        thread: { threadId: "thr_217", status: "completed" },
+        items: [m217("assistant_message", "PR #9", "run_2"), m217("assistant_message", "收到补充", "run_q")],
+      }),
+    }));
+    const payload = JSON.parse((await transport.executeTask({ task: { id: "tsk_217_q_done" }, promptText: "p", workspaceDir: "/tmp/ws-217", timeoutSec: 5 })).stdout);
+    assert.deepEqual(log, ["wait(run_1)", "settle(run_1)"]);
+    assert.equal(payload.runId, "run_2");
+    assert.equal(payload.reply, "PR #9");
+    assert.deepEqual(payload.output, { pr: 9 });
+  }
+
+  // 3) settling 期间发生 restart（分别覆盖 settle 返回完成与返回超时）：忽略旧 run_1 结果并继续等 run_s
+  for (const staleTimedOut of [false, true]) {
+    const entered = deferred();
+    const gate = deferred();
+    const log = [];
+    const { transport } = createIssue217Transport({
+      t3_thread_send: async (args) => {
+        if (args.mode === "steer") throw Object.assign(new Error("busy"), { code: "thread_not_sendable" });
+        return { threadId: args.threadId, runId: "run_s", delivery: "restarted" };
+      },
+      t3_thread_wait: async (args) => {
+        log.push(`${args.untilDelegatedWorkSettled ? "settle" : "wait"}(${args.runId})`);
+        if (args.runId === "run_1" && args.untilDelegatedWorkSettled) {
+          entered.resolve();
+          await gate.promise;
+          return staleTimedOut ? w217({ timedOut: true }) : w217({ resultRun: { runId: "run_2", status: "completed" } });
+        }
+        return w217({
+          runId: args.runId,
+          ...(args.untilDelegatedWorkSettled ? { resultRun: { runId: "run_s", status: "completed" } } : {}),
+        });
+      },
+      t3_thread_read: async () => ({
+        thread: { threadId: "thr_217", status: "completed" },
+        items: [m217("assistant_message", "旧PR", "run_2"), m217("assistant_message", "纠偏后PR", "run_s")],
+      }),
+    });
+    const runPromise = transport.executeTask({ task: { id: `tsk_217_rst_${staleTimedOut}` }, promptText: "p", workspaceDir: "/tmp/ws-217", timeoutSec: 5 });
+    await entered.promise;
+    const s = await transport.steer("改", { steerId: `r_${staleTimedOut}` });
+    assert.equal(s.delivered, true);
+    assert.equal(s.via, "restart");
+    gate.resolve();
+    const payload = JSON.parse((await runPromise).stdout);
+    assert.deepEqual(log, ["wait(run_1)", "settle(run_1)", "wait(run_s)", "settle(run_s)"]);
+    assert.equal(payload.runId, "run_s");
+    assert.equal(payload.reply, "纠偏后PR");
+  }
+});
