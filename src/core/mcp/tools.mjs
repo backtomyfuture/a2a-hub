@@ -511,8 +511,8 @@ const LEADER_TOOLS = [
         },
         notify_mode: {
           type: ["string", "null"],
-          enum: ["errors_only", "receipt", "rule", null],
-          description: "终态通知模式: errors_only|receipt(脚本回执分级提醒)|rule(单条条件)",
+          enum: ["errors_only", "always", "receipt", "rule", null],
+          description: "终态通知模式: errors_only|always(每次完成都提醒)|receipt(脚本回执分级提醒)|rule(单条条件)",
         },
         notify_rule: {
           type: ["object", "null"],

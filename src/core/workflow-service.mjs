@@ -11,6 +11,7 @@ import { extractHubFileId } from "../store/files.mjs";
 import { actorCanReadTask, actorCanSeeTask, isSelfIdentifiedSender } from "./access.mjs";
 import { controlKeysIn } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
+import { trustedTaskTitle } from "./event-hooks.mjs";
 import {
   ACTIVE_WORKFLOW_STATUSES,
   assertBudgetWithinLimit,
@@ -1719,9 +1720,10 @@ export class WorkflowService {
         ]);
 
         const srcAgentName = this._agentDisplayName(srcTask.to_agent_id);
+        const safeSrcTitle = trustedTaskTitle(srcTask) || srcTask.id;
         const instr = String(instruction || "").trim();
         const sections = [];
-        sections.push(`【接力来源】上一步由「${srcAgentName}」(${srcTask.to_agent_id}) 完成的任务「${srcTask.title || srcTask.id}」`);
+        sections.push(`【接力来源】上一步由「${srcAgentName}」(${srcTask.to_agent_id}) 完成的任务「${safeSrcTitle}」`);
         if (attRes.missingHandoffNames.length || attRes.expiredAttachmentNames.length) {
           const missingList = [...new Set([...attRes.missingHandoffNames, ...attRes.expiredAttachmentNames])];
           sections.push(`> 注意：源任务中的部分附件已过期或缺失（${missingList.join("、")}），未随本次接力下发。`);
@@ -1735,7 +1737,7 @@ export class WorkflowService {
           sections.push("【本步接力要求】\n请基于上一步产出继续处理并给出完整结果。");
         }
         const combinedInput = sections.join("\n\n");
-        const relayTitle = String(title || "").trim() || `接力：${srcTask.title || srcTask.id}`;
+        const relayTitle = String(title || "").trim() || `接力：${safeSrcTitle}`;
 
         const sumId = String(summarizeBy || "").trim();
         if (sumId) {
@@ -1904,9 +1906,16 @@ export class WorkflowService {
     let notifyAudit = null;
     if (run.schedule_id) {
       const sch = findHubScheduleById(this.store, run.schedule_id);
+      const allCompletedTasks = [];
+      for (let ci = completedIndices.length - 1; ci >= 0; ci -= 1) {
+        const st = stepStates[completedIndices[ci]];
+        const tasks = (st?.task_ids || []).map((id) => this.store.getTask(id)).filter(Boolean);
+        allCompletedTasks.push(...tasks);
+      }
       const notifyEval = evaluateScheduleNotification({
         schedule: sch,
         sinkTasks,
+        allTasks: allCompletedTasks,
         finalSummary,
         earlyStopped,
         store: this.store,
@@ -1945,6 +1954,7 @@ export class WorkflowService {
       type: "workflow.completed",
       seq,
       runId: finished.id,
+      ...(finished.schedule_id ? { scheduleId: finished.schedule_id } : {}),
       contextId: finished.context_id,
       fromNode: finished.from_node,
       title: finished.title,
@@ -2120,6 +2130,7 @@ export class WorkflowService {
       type: "workflow.paused_error",
       seq,
       runId: paused.id,
+      ...(paused.schedule_id ? { scheduleId: paused.schedule_id } : {}),
       contextId: paused.context_id,
       fromNode: paused.from_node,
       stepIndex: stepIdx,
@@ -3098,6 +3109,7 @@ export class WorkflowService {
       type: "workflow.canceled",
       seq,
       runId: canceled.id,
+      ...(canceled.schedule_id ? { scheduleId: canceled.schedule_id } : {}),
       contextId: canceled.context_id,
       fromNode: canceled.from_node,
     });

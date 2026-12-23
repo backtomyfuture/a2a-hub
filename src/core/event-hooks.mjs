@@ -16,8 +16,8 @@ export const MAX_PENDING_HOOKS_PER_SCHEDULE = 32;
 export const MAX_HOOK_DEBOUNCE_SEC = 1800;
 export const MAX_HOOK_DEDUP_SEC = 86400;
 export const MIN_HOOK_MAX_WAIT_SEC = 30;
-export const DEFAULT_HOOK_MAX_WAIT_SEC = 600;
-export const MAX_HOOK_MAX_WAIT_SEC = 3600;
+export const DEFAULT_HOOK_MAX_WAIT_SEC = 3600;
+export const MAX_HOOK_MAX_WAIT_SEC = 86400;
 
 const VALID_DEBOUNCE_MODES = new Set(["fixed", "sliding"]);
 const VALID_HOOK_ACTIONS = new Set(["fire", "cancel"]);
@@ -214,6 +214,84 @@ export function normalizeHookPayload(rawPayload) {
     throw makeHttpError(`hook payload 严禁包含执行控制字段: ${forbidden.join(", ")}`, 400, "exec_control_key_forbidden");
   }
   return JSON.parse(jsonStr);
+}
+
+export function sliceCodePoints(raw, maxLen) {
+  const s = String(raw ?? "");
+  const limit = Number.isInteger(maxLen) && maxLen > 0 ? maxLen : 0;
+  if (!limit) return "";
+  const chars = Array.from(s);
+  return chars.length <= limit ? s : chars.slice(0, limit).join("");
+}
+
+// 剥离事件触发任务标题中来自外部不可信 payload 的动态后缀，保留中台自身添加的前后缀（如 [第2轮]、· 步骤名），
+// 供提示词标题区、同线程历史区块与终态接力共用，防止外部标题绕过 <external-check-data> 围栏注入指令。
+export function trustedTaskTitle(task) {
+  const raw = String(task?.title || "");
+  const hookEvt = task?.params?.hook_event;
+  if (!hookEvt || typeof hookEvt !== "object" || !hookEvt.has_untrusted_title_hint) {
+    return raw;
+  }
+  const baseTitle = String(hookEvt.base_title || "").trim();
+  const enrichedTitle = String(hookEvt.enriched_title || "").trim();
+  if (enrichedTitle && raw.includes(enrichedTitle)) {
+    return raw.replace(enrichedTitle, baseTitle).trim();
+  }
+  return baseTitle;
+}
+
+export function extractHookEventTitleHint({ key, payload } = {}) {
+  const cleanLine = (raw) =>
+    String(raw ?? "")
+      .replace(/[\r\n\t\u0000-\u001f\u007f\u0080-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  let hint = "";
+  if (isPlainObject(payload)) {
+    const priorityKeys = ["title", "subject", "summary", "name"];
+    let text = "";
+    for (const k of priorityKeys) {
+      const val = payload[k];
+      if (typeof val === "string") {
+        const cleaned = cleanLine(val);
+        if (cleaned) {
+          text = cleaned;
+          break;
+        }
+      }
+    }
+    const rawNum = payload.number;
+    let num = NaN;
+    if (typeof rawNum === "number") {
+      num = rawNum;
+    } else if (typeof rawNum === "string") {
+      const trimmedNum = rawNum.trim();
+      // 限制长度 ≤ 15 位并校验安全整数，避免超大数字精度丢失或变成科学计数法（如 #1e+21）
+      if (/^\d{1,15}$/.test(trimmedNum)) {
+        num = Number(trimmedNum);
+      }
+    }
+    const numTag = Number.isSafeInteger(num) && num > 0 ? `#${num}` : "";
+    if (numTag && text) {
+      const startsWithNum = new RegExp(`^#${num}(?:$|[^0-9])`).test(text);
+      hint = startsWithNum ? text : `${numTag} ${text}`;
+    } else if (numTag) {
+      hint = numTag;
+    } else if (text) {
+      hint = text;
+    }
+  }
+
+  if (!hint) {
+    const cleanKey = cleanLine(key);
+    if (cleanKey && cleanKey !== "default") {
+      hint = cleanKey;
+    }
+  }
+
+  if (!hint) return "";
+  return sliceCodePoints(hint, 80).trim();
 }
 
 export function formatHookPayloadForPrompt({ scheduleId, key, payload, receivedAt = Date.now() } = {}) {

@@ -221,7 +221,13 @@ export function renderNotifyAuditCardHtml(sch, run) {
   const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
   const mode = String(audit.mode || tpl.notify_mode || (tpl.notify_rule ? "rule" : "errors_only"));
   const modeLabel =
-    mode === "receipt" ? "按脚本回执自动提醒" : mode === "rule" ? "单条条件规则" : "仅出错提醒";
+    mode === "always"
+      ? "每次完成都提醒"
+      : mode === "receipt"
+        ? "按脚本回执自动提醒"
+        : mode === "rule"
+          ? "单条条件规则"
+          : "仅出错提醒";
   const delivery = audit.delivery && typeof audit.delivery === "object" ? audit.delivery : null;
   const channels = Array.isArray(delivery?.channels) ? delivery.channels : [];
   const badge = formatNotifyDeliveryBadge(delivery);
@@ -653,7 +659,7 @@ function renderHookTabHtml(sch, hookInfo, { isTokenVisible = false, loadError = 
   const debounceSec = Number(trig.debounce_sec || 0);
   const debounceMode = trig.debounce_mode === "sliding" ? "滑动延后 (sliding)" : "固定窗口 (fixed)";
   const dedupSec = Number(trig.dedup_window_sec || 0);
-  const maxWaitSec = Number(trig.max_wait_sec || 600);
+  const maxWaitSec = Number(trig.max_wait_sec || 3600);
   const allowedActions = Array.isArray(trig.allowed_actions) ? trig.allowed_actions : ["fire", "cancel"];
   const allowCancel = allowedActions.includes("cancel");
   const pendingCount = Math.max(0, Number(sch?.pending_hooks_count || 0));

@@ -1709,9 +1709,13 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
         delete baseTpl.notify_rule;
       } else if (args.notify_rule !== undefined) {
         baseTpl.notify_rule = args.notify_rule;
-      } else if (args.notify_mode === "receipt" || args.notify_mode === "errors_only") {
-        // 增量切换通知模式且未传入 notify_rule 时清理旧规则，避免模式冲突误报
-        delete baseTpl.notify_rule;
+      } else {
+        const normMcpNotifyMode =
+          typeof args.notify_mode === "string" ? args.notify_mode.trim().toLowerCase() : "";
+        if (normMcpNotifyMode === "always" || normMcpNotifyMode === "receipt" || normMcpNotifyMode === "errors_only") {
+          // 增量切换通知模式且未传入 notify_rule 时清理旧规则，避免模式冲突误报
+          delete baseTpl.notify_rule;
+        }
       }
       if (args.summarize_receipt_schema === null) {
         delete baseTpl.summarize_receipt_schema;

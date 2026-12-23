@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { sanitizeSlug } from "../core/config.mjs";
+import { trustedTaskTitle } from "../core/event-hooks.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 
 export function collectTaskAttachments(task) {
@@ -216,7 +217,11 @@ export function buildTaskPrompt(
 
     const extraNotes = msgs.filter((m) => m.kind === "answer" || m.kind === "auth_decision");
     parts.push("### 当前任务目标");
-    if (task.title) parts.push(`标题：${task.title}`);
+    if (task.title) {
+      // 仅剔除外部事件动态标题后缀，保留中台自身前后缀（如 [第2轮]、· 步骤名），防提示词注入绕过 <external-check-data> 围栏
+      const safeTitle = trustedTaskTitle(task);
+      if (safeTitle) parts.push(`标题：${safeTitle}`);
+    }
     if (task.input_text) {
       parts.push(task.input_text);
     } else if (!task.title) {

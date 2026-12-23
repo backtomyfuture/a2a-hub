@@ -12,9 +12,26 @@ import {
   MAX_NOTIFY_TITLE_LEN,
   VALID_NOTIFY_URGENCIES,
   sanitizeAlertDetail,
+  sanitizeDeliverableUrl,
 } from "./playbooks.mjs";
 
 export { sanitizeAlertDetail };
+
+function formatNotificationDeliverables(rawList) {
+  if (!Array.isArray(rawList) || !rawList.length) return "";
+  const lines = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const cleanUrl = sanitizeDeliverableUrl(item.url, 240);
+    if (!cleanUrl || seen.has(cleanUrl)) continue;
+    seen.add(cleanUrl);
+    const label = sanitizeAlertDetail(item.label || item.title || item.type || "链接", 40) || "链接";
+    lines.push(`- ${label}: ${cleanUrl}`);
+    if (lines.length >= 2) break;
+  }
+  return lines.length ? `交付物:\n${lines.join("\n")}` : "";
+}
 
 const COORD_TASK_SOURCES = new Set(["coordinator", "coordinator_wakeup", "coordinator_subtask"]);
 const DEFAULT_RETRY_DELAYS_MS = [400, 1200];
@@ -685,6 +702,22 @@ export class ExternalNotifier {
       this._dispatchAlert({ title, body, link: base ? `${base}/` : "", event });
       return;
     }
+    if (event.type === "schedule.hook_dropped") {
+      const dedupeKey = `schedule.hook_dropped:${event.agentId || ""}:${event.scheduleId || ""}:${event.hookKey || "default"}:${event.seq || 0}`;
+      if (!this._remember(dedupeKey)) return;
+      const base = typeof this.hubUrlResolver === "function" ? String(this.hubUrlResolver() || "").replace(/\/+$/, "") : "";
+      const title = "a2a-hub · 事件触发排队超时已丢弃";
+      const schLabel = sanitizeAlertDetail(event.scheduleName || event.scheduleId || "-", 80);
+      const droppedCount = Number(event.droppedCount || 1);
+      const droppedKeys = Array.isArray(event.droppedKeys) && event.droppedKeys.length
+        ? event.droppedKeys.slice(0, 5).map((k) => sanitizeAlertDetail(k, 48)).join(", ")
+        : sanitizeAlertDetail(event.hookKey || "default", 64);
+      const keyLabel = droppedCount > 5 ? `${droppedKeys} 等共 ${droppedCount} 条` : droppedKeys;
+      const detail = sanitizeAlertDetail(event.reason || "等待上轮流程超时，已丢弃事件", 160);
+      const body = `触发器: ${schLabel}\n事件键: ${keyLabel}\n原因: ${detail}`;
+      this._dispatchAlert({ title, body, link: base ? `${base}/` : "", event });
+      return;
+    }
     if (event.type === "workflow.confirm_required") {
       const dedupeKey = `workflow.confirm_required:${event.runId || ""}:${event.stepIndex ?? 0}:${event.seq || 0}`;
       if (!this._remember(dedupeKey)) return;
@@ -722,11 +755,15 @@ export class ExternalNotifier {
       const title = forced
         ? (customTitle || `a2a-hub · ${sanitizeAlertDetail(event.title || "自动化提醒", 60)}`)
         : "a2a-hub · 多步协作已完成";
+      const delivBlock = forced ? formatNotificationDeliverables(event.notify_deliverables) : "";
       const rawDetail = forced
-        ? (event.notify_message || event.summary || event.title || event.runId)
+        ? (event.notify_message !== undefined
+            ? (event.notify_message || (delivBlock ? "" : (event.summary || event.title || event.runId)))
+            : (event.summary || event.title || event.runId))
         : (event.summary || event.title || event.runId);
-      const detail = sanitizeAlertDetail(rawDetail, forced ? 240 : 160);
-      const body = forced ? detail : `协作: ${event.title || event.runId || "-"}\n结论: ${detail}`;
+      const detail = rawDetail ? sanitizeAlertDetail(rawDetail, forced ? 240 : 160) : "";
+      const forcedBody = [detail, delivBlock].filter(Boolean).join("\n") || "任务已完成";
+      const body = forced ? forcedBody : `协作: ${event.title || event.runId || "-"}\n结论: ${detail}`;
       const link = this._deepLink(event);
       this._dispatchAlert({
         title,
@@ -763,13 +800,17 @@ export class ExternalNotifier {
         : "a2a-hub · 负责人协作已完成";
       const coordLabel = sanitizeAlertDetail(event.title || event.rootTaskId || "-", 80);
       const agentLabel = sanitizeAlertDetail(event.agentName || event.agentId || "-", 60);
+      const delivBlock = forced ? formatNotificationDeliverables(event.notify_deliverables) : "";
       const rawDetail = forced
-        ? (event.notify_message || event.summary || event.title || event.rootTaskId)
+        ? (event.notify_message !== undefined
+            ? (event.notify_message || (delivBlock ? "" : (event.summary || event.title || event.rootTaskId)))
+            : (event.summary || event.title || event.rootTaskId))
         : (event.summary || event.title || event.rootTaskId);
-      const detail = sanitizeAlertDetail(rawDetail, forced ? 240 : 160);
+      const detail = rawDetail ? sanitizeAlertDetail(rawDetail, forced ? 240 : 160) : "";
       const roundLabel = Number(event.round || 1);
+      const forcedBody = [detail, delivBlock].filter(Boolean).join("\n") || "任务已完成";
       const body = forced
-        ? detail
+        ? forcedBody
         : `协作: ${coordLabel}\n负责人: ${agentLabel}\n轮次: 共 ${roundLabel} 轮\n结论: ${detail}`;
       const link = this._deepLink({ ...event, taskId: event.taskId || event.finalTaskId || event.rootTaskId });
       this._dispatchAlert({
