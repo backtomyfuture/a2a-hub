@@ -367,17 +367,47 @@ export class T3McpClient {
   }
 }
 
+function safeDecodeRunId(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+// T3 MCP 部分接口可能返回 URL 编码的 runId（如 mcp%3Alaunch%3A...），比对时同时兼容原串与解码串。
+function runIdsMatch(a, b) {
+  const sa = String(a || "").trim();
+  const sb = String(b || "").trim();
+  if (!sa || !sb) return false;
+  return sa === sb || safeDecodeRunId(sa) === safeDecodeRunId(sb);
+}
+
 // 带 runId 的条目只取本轮；不带 runId 的老格式条目照常接受。
 function inRun(item, runId) {
   if (!runId) return true;
   const itemRun = String(item?.runId || item?.run_id || "").trim();
-  return !itemRun || itemRun === runId;
+  return !itemRun || runIdsMatch(itemRun, runId);
 }
 
-function extractErrorText(val) {
+function extractErrorText(val, depth = 0) {
+  if (depth > 4 || val === undefined || val === null) return "";
   if (typeof val === "string") return val.trim();
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => extractErrorText(item, depth + 1))
+      .filter(Boolean)
+      .join("\n")
+      .trim();
+  }
   if (val && typeof val === "object") {
-    return String(val.message || val.text || val.error || "").trim();
+    for (const key of ["message", "text", "detail", "reason", "error", "content"]) {
+      if (!Object.prototype.hasOwnProperty.call(val, key)) continue;
+      const nested = extractErrorText(val[key], depth + 1);
+      if (nested) return nested;
+    }
   }
   return "";
 }
@@ -389,7 +419,7 @@ function lastAssistantText(readRes, runId = "") {
     if (!inRun(item, runId)) continue;
     const type = String(item?.type || "").toLowerCase();
     if (type === "assistant_message" || type === "assistant" || String(item?.role || "").toLowerCase() === "assistant") {
-      const text = String(item?.text || item?.content || "").trim();
+      const text = extractErrorText(item?.text ?? item?.content);
       if (text) return text;
     }
   }
@@ -398,7 +428,7 @@ function lastAssistantText(readRes, runId = "") {
     const m = messages[i];
     if (!inRun(m, runId)) continue;
     if (String(m?.role || "").toLowerCase() === "assistant") {
-      const text = String(m?.text || m?.content || "").trim();
+      const text = extractErrorText(m?.text ?? m?.content);
       if (text) return text;
     }
   }
@@ -410,12 +440,53 @@ function lastErrorText(readRes, runId = "") {
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i];
     if (!inRun(item, runId)) continue;
-    if (String(item?.type || "").toLowerCase() === "error") {
-      const text = String(item?.text || item?.content || "").trim();
+    const type = String(item?.type || "").toLowerCase();
+    const role = String(item?.role || "").toLowerCase();
+    if (type === "error" || role === "error") {
+      const text = extractErrorText(item?.text ?? item?.content ?? item?.message ?? item?.error);
+      if (text) return text;
+    }
+  }
+  const messages = Array.isArray(readRes?.messages) ? readRes.messages : [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!inRun(m, runId)) continue;
+    const type = String(m?.type || "").toLowerCase();
+    const role = String(m?.role || "").toLowerCase();
+    if (type === "error" || role === "error") {
+      const text = extractErrorText(m?.text ?? m?.content ?? m?.message ?? m?.error);
       if (text) return text;
     }
   }
   return "";
+}
+
+// 失败兜底按 error > system/warning > assistant_message/assistant 优先级提取人话文本。
+function lastFallbackText(readRes, runId = "") {
+  const entries = [
+    ...(Array.isArray(readRes?.items) ? readRes.items : []),
+    ...(Array.isArray(readRes?.messages) ? readRes.messages : []),
+  ];
+  let errTxt = "";
+  let sysTxt = "";
+  let asstTxt = "";
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const item = entries[i];
+    if (!item || typeof item !== "object") continue;
+    if (!inRun(item, runId)) continue;
+    const type = String(item?.type || "").toLowerCase();
+    const role = String(item?.role || "").toLowerCase();
+    const text = extractErrorText(item?.text ?? item?.content ?? item?.message ?? item?.error);
+    if (!text) continue;
+    if (!errTxt && (type === "error" || role === "error")) {
+      errTxt = text;
+    } else if (!sysTxt && (type === "system" || type === "warning" || role === "system" || role === "warning")) {
+      sysTxt = text;
+    } else if (!asstTxt && (type === "assistant_message" || type === "assistant" || role === "assistant")) {
+      asstTxt = text;
+    }
+  }
+  return errTxt || sysTxt || asstTxt || "";
 }
 
 export class T3McpTransport {
@@ -621,7 +692,7 @@ export class T3McpTransport {
           const status = String(resultRun?.status || settled?.status || "completed").trim();
           const statusLower = status.toLowerCase();
           const isCompleted = statusLower === "completed";
-          const sameRun = !finalRunId || !waitedRunId || finalRunId === waitedRunId;
+          const sameRun = !finalRunId || !waitedRunId || runIdsMatch(finalRunId, waitedRunId);
           if (finalRunId) this.currentRunId = finalRunId;
           if (statusLower === "waiting" || statusLower === "needs_input") {
             return needsInput({
@@ -639,7 +710,7 @@ export class T3McpTransport {
                   ? completedRun?.output
                   : undefined
             : undefined;
-          const topMatchesResultRun = topRunId ? topRunId === finalRunId : sameRun;
+          const topMatchesResultRun = topRunId ? runIdsMatch(topRunId, finalRunId) : sameRun;
           const error = resultRun?.error !== undefined
             ? resultRun.error
             : topMatchesResultRun
@@ -833,11 +904,16 @@ export class T3McpTransport {
       ).catch(() => null);
       const thread = readRes?.thread || {};
       const reply = lastAssistantText(readRes, finalRunId);
+      const status = waited?.needsInput ? "waiting" : String(waited?.status || thread.status || "").trim();
+      const statusLower = status.toLowerCase();
+      const isNonCompletedFailure =
+        Boolean(statusLower) && statusLower !== "completed" && statusLower !== "waiting" && statusLower !== "needs_input";
+      // 失败态按优先级提取人话原文：本轮 error -> waited error -> 本轮 error/system/warning/assistant 兜底（严格尊重 runId 隔离，绝不误借旧轮正文/错误）。
       const errText =
         lastErrorText(readRes, finalRunId) ||
         extractErrorText(waited?.resultRun?.error) ||
-        extractErrorText(waited?.error);
-      const status = waited?.needsInput ? "waiting" : String(waited?.status || thread.status || "").trim();
+        extractErrorText(waited?.error) ||
+        (isNonCompletedFailure ? lastFallbackText(readRes, finalRunId) : "");
       const actualModel =
         thread.providerInstanceId && thread.model
           ? `${thread.providerInstanceId}/${thread.model}`
@@ -847,15 +923,15 @@ export class T3McpTransport {
         runId: finalRunId,
         status,
         reply: reply || undefined,
-        error: status !== "completed" && status !== "waiting" ? errText || undefined : undefined,
+        error: statusLower !== "completed" && statusLower !== "waiting" && statusLower !== "needs_input" ? errText || undefined : undefined,
         threadLink: thread.link || "",
         actualModel,
         providerInstanceId: thread.providerInstanceId || "",
         model: thread.model || "",
         ...(waited?.output !== undefined ? { output: waited.output } : {}),
       };
-      const needsInput = Boolean(waited?.needsInput) || status === "waiting";
-      const failed = !needsInput && status && status !== "completed";
+      const needsInput = Boolean(waited?.needsInput) || statusLower === "waiting" || statusLower === "needs_input";
+      const failed = !needsInput && Boolean(statusLower) && statusLower !== "completed";
       return {
         code: needsInput ? 2 : failed ? 1 : 0,
         stdout: JSON.stringify(payload),

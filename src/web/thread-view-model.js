@@ -168,6 +168,67 @@ function formatTaskProgressText(progress) {
   return parts.join(" · ");
 }
 
+const FAILURE_LABELS_VM = {
+  quota_exhausted: "额度阻塞",
+  rate_limited: "暂时限流",
+  auth_expired: "需重新登录",
+  provider_error: "服务暂不可用",
+  task_error: "执行失败",
+  unknown: "执行失败",
+};
+
+function formatResetShortVM(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "";
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${min}`;
+}
+
+// 保持 thread-view-model.js 零外部依赖（不引入 api.js），供 Node 单测直接导入验证。
+function resolveTaskFailureInfo(task) {
+  if (!task || typeof task !== "object") return null;
+  const f = task.failure && typeof task.failure === "object" ? task.failure : null;
+  const meta = task.receipt?.meta && typeof task.receipt.meta === "object" ? task.receipt.meta : null;
+  const rawClass = String(f?.error_class || meta?.error_class || "").trim().toLowerCase();
+  if (!rawClass && !FAILED_STATES.has(task.state)) return null;
+  const errorClass = rawClass in FAILURE_LABELS_VM ? rawClass : "unknown";
+  const errorProvider = String(f?.error_provider || meta?.error_provider || "").trim();
+  const resetAt = f?.reset_at || meta?.reset_at || null;
+  const errorText = String(f?.error_text ?? meta?.error_text ?? "").trim();
+  const label = String(f?.label || FAILURE_LABELS_VM[errorClass] || "执行失败");
+  const isCapacityBlocked = errorClass === "quota_exhausted" || errorClass === "rate_limited";
+  const isAuthExpired = errorClass === "auth_expired";
+  let summary = String(f?.summary || "").trim();
+  if (!summary) {
+    const provPart = errorProvider ? `（${errorProvider}）` : "";
+    const resetPart = resetAt ? formatResetShortVM(resetAt) : "";
+    if (errorClass === "quota_exhausted") {
+      summary = `额度阻塞${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，请等待额度重置或切换其他模型"}`;
+    } else if (errorClass === "rate_limited") {
+      summary = `暂时限流${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，请稍后再试"}`;
+    } else if (errorClass === "auth_expired") {
+      summary = `登录已过期${provPart}，请在本机重新登录或授权`;
+    } else {
+      summary = String(task.error_message || (task.state === "rejected" ? "审批被拒绝" : "执行失败")).trim();
+    }
+  }
+  return {
+    error_class: errorClass,
+    error_provider: errorProvider,
+    reset_at: resetAt,
+    error_text: errorText,
+    label,
+    summary,
+    leader_hint: String(f?.leader_hint || "").trim(),
+    isCapacityBlocked,
+    isAuthExpired,
+  };
+}
+
 function getAttentionFailCount(th) {
   if (th?.needs_attention_fail_count !== undefined && th?.needs_attention_fail_count !== null) {
     return Number(th.needs_attention_fail_count) || 0;
@@ -183,6 +244,8 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
   const activeTaskCount = workingCount + submittedCount;
   const pendingCount = Number(th?.pending_action_count || 0) + (th?.workflow?.status === "waiting_confirm" ? 1 : 0);
   const attentionFailCount = getAttentionFailCount(th);
+  const capacityBlockedCount = Number(th?.capacity_blocked_count || 0);
+  const authBlockedCount = Number(th?.auth_blocked_count || 0);
   const wfStatus = th?.workflow?.status || "";
   const coordStatus = th?.coordinator?.status || "";
   const isCoordActive = ACTIVE_COORD_STATUSES.has(coordStatus);
@@ -238,9 +301,15 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
       subtitle = "协作暂停 · 需处理异常";
     } else if (coordStatus === "failed") {
       subtitle = "协作未完成 · 需处理";
+    } else if (authBlockedCount > 0 && authBlockedCount === attentionFailCount) {
+      subtitle = `需重新登录${authBlockedCount > 1 ? `（${authBlockedCount} 项）` : ""}`;
     } else {
       subtitle = `执行异常${attentionFailCount > 1 ? `（${attentionFailCount} 项）` : ""}`;
     }
+  } else if (capacityBlockedCount > 0 && coordStatus !== "completed" && wfStatus !== "completed") {
+    overallStatus = "capacity_blocked";
+    statusDotTone = "amber";
+    subtitle = `额度阻塞${capacityBlockedCount > 1 ? `（${capacityBlockedCount} 项）` : ""}`;
   } else if (isStopped) {
     overallStatus = "stopped";
     statusDotTone = "gray";
@@ -279,6 +348,8 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
     isActive,
     pendingCount,
     attentionFailCount,
+    capacityBlockedCount,
+    authBlockedCount,
     raw: th,
   };
 }
@@ -442,11 +513,12 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
   const receiptText = getTaskReceiptText(task);
   const receiptSummary = String(task.receipt?.summary || "").trim();
   const progressText = formatTaskProgressText(task.progress);
+  const failureInfo = FAILED_STATES.has(task.state) ? resolveTaskFailureInfo(task) : null;
   const shortResult =
     task.state === "completed"
       ? (receiptSummary || receiptText.split(/\r?\n/)[0] || (quality === "empty" ? "无实质回执" : "已完成")).slice(0, 120)
       : FAILED_STATES.has(task.state)
-        ? String(task.error_message || (task.state === "rejected" ? "审批被拒绝" : "执行失败")).slice(0, 120)
+        ? String(failureInfo?.summary || task.error_message || (task.state === "rejected" ? "审批被拒绝" : "执行失败")).slice(0, 120)
         : task.state === "canceled"
           ? "已取消"
           : task.state === "auth-required"
@@ -502,6 +574,7 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     isTerminal,
     isCoordinatorSubtask: isCoordinatorSubtaskVM(task),
     resolvedAt: task.resolved_at || null,
+    failureInfo,
     receiptQuality: quality,
     actualModel: String(receiptMeta?.actual_model || receiptData?.actual_model || "").trim(),
     schemaValidation: task.receipt_schema_validation || task.progress?.receipt_schema_validation || null,
@@ -633,12 +706,14 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       // 已由 workflow_error 卡片统一承接
       continue;
     }
+    const failureInfo = isUnresolvedFail ? resolveTaskFailureInfo(t) : null;
     actionItems.push({
       kind: isUnresolvedFail ? "failed" : "empty_receipt",
       key: `${isUnresolvedFail ? "fail" : "empty"}:${t.id}`,
       taskId: t.id,
       task: t,
-      severity: isUnresolvedFail ? "error" : "warn",
+      ...(failureInfo ? { failureInfo } : {}),
+      severity: isUnresolvedFail ? (failureInfo?.isCapacityBlocked ? "warn" : "error") : "warn",
     });
   }
 
@@ -680,6 +755,10 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     overallStatus = "incomplete";
     overallStatusLabel = "未完成";
     overallStatusTone = "red";
+  } else if (actionItems.some((a) => a.kind === "failed" && a.failureInfo?.isCapacityBlocked)) {
+    overallStatus = "capacity_blocked";
+    overallStatusLabel = "额度阻塞";
+    overallStatusTone = "amber";
   } else if (latestCoordinator?.status === "stopped" || workflowRun?.status === "canceled" || (tasks.length > 0 && tasks.every((t) => t.state === "canceled"))) {
     overallStatus = "stopped";
     overallStatusLabel = "已停止";

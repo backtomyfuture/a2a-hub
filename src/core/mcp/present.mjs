@@ -8,6 +8,7 @@ export {
   evaluateReceiptSchemaValidation,
   normalizeDeliverables,
   normalizeStructuredConfirmFields,
+  presentTaskFailure,
   presentThreadForReader,
   summarizeWorkflowRun,
   tagTaskMine,

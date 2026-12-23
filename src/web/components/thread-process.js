@@ -10,6 +10,7 @@ import {
   formatDateTime,
   formatDuration,
   formatRelativeTime,
+  getTaskFailureInfo,
   isLoopbackHostname,
   messageKindLabel,
   parseSafeHttpUrl,
@@ -216,15 +217,33 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
         const t = item.task;
         const agName = actorDisplayName(t.to_agent_id, agentMap, controllerMap);
         const isEmpty = item.kind === "empty_receipt";
+        const failInfo = !isEmpty ? (item.failureInfo || getTaskFailureInfo(t)) : null;
+        const isCapBlocked = Boolean(failInfo?.isCapacityBlocked);
+        const isAuthExpired = Boolean(failInfo?.isAuthExpired);
+        const useWarnTone = isEmpty || isCapBlocked;
+        const pillLabel = isEmpty
+          ? "空回执"
+          : isCapBlocked
+            ? (failInfo.label || "额度阻塞")
+            : isAuthExpired
+              ? "需重新登录"
+              : "执行异常";
+        const bodyText = isEmpty
+          ? "成员标记完成但未返回正文、交付物或附件。"
+          : (failInfo?.summary || t.error_message || "任务执行失败");
+        const rawErrDetail = !isEmpty && failInfo?.error_text && failInfo.error_text !== bodyText
+          ? `<details class="tr-subfold" style="margin-top:6px"><summary>查看脱敏报错原文</summary><pre class="code-box tr-raw-pre">${escapeHtml(failInfo.error_text)}</pre></details>`
+          : "";
         return `
-          <div class="tr-action-card ${isEmpty ? "is-warn" : "is-error"}" data-action-task-id="${escapeHtml(t.id)}">
+          <div class="tr-action-card ${useWarnTone ? "is-warn" : "is-error"}" data-action-task-id="${escapeHtml(t.id)}">
             <div class="tr-action-head">
-              <span class="pill ${isEmpty ? "pill-warning" : "pill-danger"}">${isEmpty ? "空回执" : "执行异常"}</span>
+              <span class="pill ${useWarnTone ? "pill-warning" : "pill-danger"}">${escapeHtml(pillLabel)}</span>
               <strong>${escapeHtml(agName)}</strong>
               <span class="muted truncate">${escapeHtml(t.title || "")}</span>
             </div>
             <div class="tr-action-body">
-              ${escapeHtml(isEmpty ? "成员标记完成但未返回正文、交付物或附件。" : (t.error_message || "任务执行失败"))}
+              ${escapeHtml(bodyText)}
+              ${rawErrDetail}
             </div>
             <div class="tr-action-controls">
               <button type="button" class="btn btn-primary btn-sm" data-retry-task="${escapeHtml(t.id)}">重试</button>
@@ -549,6 +568,19 @@ function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderA
       }
       ${timelineHtml}
       ${
+        node.failureInfo
+          ? `<div class="tr-detail-block">
+              <div class="tr-detail-label">${escapeHtml(node.failureInfo.isCapacityBlocked ? "阻塞原因" : node.failureInfo.isAuthExpired ? "需处理认证" : "失败原因")}</div>
+              <div class="tr-action-body" style="margin:0">${escapeHtml(node.failureInfo.summary)}</div>
+              ${
+                node.failureInfo.error_text && node.failureInfo.error_text !== node.failureInfo.summary
+                  ? `<details class="tr-subfold" style="margin-top:6px"><summary>查看脱敏报错原文</summary><pre class="code-box tr-raw-pre">${escapeHtml(node.failureInfo.error_text)}</pre></details>`
+                  : ""
+              }
+            </div>`
+          : ""
+      }
+      ${
         receiptBody
           ? `<div class="tr-detail-block">
               <div class="tr-detail-label">完整答复</div>
@@ -631,9 +663,12 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
   const schemaFailChipHtml = node.schemaValidation?.status === "failed"
     ? `<span class="chip chip-schema is-fail" title="${escapeHtml((node.schemaValidation.errors || []).join("; "))}">✗ schema校验失败</span>`
     : "";
+  const pillTone = node.failureInfo?.isCapacityBlocked ? "pill-warning" : stateTone(node.state);
   const pillText = (node.state === "failed" || node.state === "rejected") && node.resolvedAt
     ? "失败 · 已处理"
-    : stateLabel(node.state);
+    : node.failureInfo?.isCapacityBlocked || node.failureInfo?.isAuthExpired
+      ? node.failureInfo.label
+      : stateLabel(node.state);
   const skipSubtaskBtnHtml = node.isActive && node.isCoordinatorSubtask
     ? `<button type="button" class="btn btn-ghost btn-sm" data-cancel-task="${escapeHtml(node.taskId)}" data-stop-prop>跳过此节点</button>`
     : "";
@@ -648,7 +683,7 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
         <span class="tr-node-caret">${isExpanded ? "▾" : "▸"}</span>
         <span class="tr-node-agent">${escapeHtml(node.agentName)}</span>
         ${node.roleLabel ? `<span class="tr-node-role">${escapeHtml(node.roleLabel)}</span>` : ""}
-        <span class="pill ${stateTone(node.state)}">${escapeHtml(pillText)}</span>
+        <span class="pill ${pillTone}">${escapeHtml(pillText)}</span>
         ${schemaFailChipHtml}
         ${node.title && node.title !== node.shortResult && node.title !== node.taskId ? `<span class="tr-node-title truncate">${escapeHtml(node.title)}</span>` : ""}
         <span class="tr-node-summary truncate">${escapeHtml(node.shortResult)}</span>
@@ -820,7 +855,16 @@ function renderRawExecutionLog(vm, ctx) {
                       </details>`
                     : ""
                 }
-                ${t.error_message ? `<div class="tr-raw-err">错误：${escapeHtml(t.error_message)}</div>` : ""}
+                ${(() => {
+                  const rawFailInfo = getTaskFailureInfo(t);
+                  if (!t.error_message && !rawFailInfo) return "";
+                  const msg = rawFailInfo?.summary || t.error_message || "";
+                  const cls = rawFailInfo?.isCapacityBlocked ? "pill-warning" : "tr-raw-err";
+                  const detail = rawFailInfo?.error_text && rawFailInfo.error_text !== msg
+                    ? `<details class="tr-subfold" style="margin-top:4px"><summary>脱敏报错原文</summary><pre class="code-box tr-raw-pre">${escapeHtml(rawFailInfo.error_text)}</pre></details>`
+                    : "";
+                  return `<div class="${rawFailInfo?.isCapacityBlocked ? "tr-action-body" : cls}">${rawFailInfo?.isCapacityBlocked ? `<span class="pill pill-warning" style="margin-right:6px">${escapeHtml(rawFailInfo.label)}</span>` : "错误："}${escapeHtml(msg)}${detail}</div>`;
+                })()}
                 ${allAtts.length ? renderAttachmentsBar(allAtts) : ""}
                 ${
                   Array.isArray(t.messages) && t.messages.length

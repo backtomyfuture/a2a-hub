@@ -650,7 +650,12 @@ export async function startHubRuntime({
     ) {
       try {
         const terminalTask = store.getTask(event.taskId);
-        if (terminalTask) telemetry.recordTaskOutcome(terminalTask);
+        if (terminalTask) {
+          const ag = store.getAgent(terminalTask.to_agent_id);
+          telemetry.recordTaskOutcome(terminalTask, {
+            agentPlatform: ag?.platform || ag?.worker_key || "",
+          });
+        }
       } catch {}
     }
     broker.publish(event);

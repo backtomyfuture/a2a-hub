@@ -235,6 +235,16 @@ export function serializeTaskSummary(row) {
       parsedReceipt = parseJson(row.receipt_json, null);
       receipt = { summary: String(parsedReceipt?.summary || "") };
     }
+    const errClass = String(row.receipt_error_class ?? parsedReceipt?.meta?.error_class ?? "").trim();
+    if (errClass) {
+      const errProvider = String(row.receipt_error_provider ?? parsedReceipt?.meta?.error_provider ?? "").trim();
+      const resetAt = String(row.receipt_reset_at ?? parsedReceipt?.meta?.reset_at ?? "").trim();
+      receipt.meta = {
+        error_class: errClass,
+        ...(errProvider ? { error_provider: errProvider } : {}),
+        ...(resetAt ? { reset_at: resetAt } : {}),
+      };
+    }
   }
   const inputAttCount = row.input_attachment_count !== undefined
     ? Number(row.input_attachment_count || 0)

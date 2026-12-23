@@ -2,6 +2,17 @@
 // 实时计算接单延迟 (pickup p50)、执行耗时 (exec p50/p95)、成功率、有效回执率与连续失败退化状态，
 // 供 Playbook 推荐、Coordinator 路由、CLI 与 Web 控制台展示使用。
 
+import {
+  COOLDOWN_FAILURE_CLASSES,
+  DEFAULT_QUOTA_COOLDOWN_MS,
+  DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+  extractErrorProvider,
+  formatCooldownSummary,
+  NO_DEGRADE_FAILURE_CLASSES,
+  normalizeFailureClass,
+  resolveModelProvider,
+  TELEMETRY_EXEMPT_FAILURE_CLASSES,
+} from "./failure-classify.mjs";
 import { evaluateReceiptQuality } from "./task-present.mjs";
 
 const DEFAULT_WINDOW_SIZE = 50;
@@ -11,6 +22,13 @@ const MAX_TELEMETRY_KEYS = 2048;
 const TERMINAL_OUTCOME_STATES = new Set(["completed", "failed"]);
 const FAILURE_OUTCOME_STATES = new Set(["failed"]);
 const MAX_SEEN_TASK_IDS = 2000;
+const COOLDOWN_REPLAY_WINDOW_MS = 24 * 60 * 60 * 1000;
+const CAPACITY_OR_AUTH_CLASSES = new Set(["quota_exhausted", "rate_limited", "auth_expired"]);
+const COOLDOWN_SEVERITY = {
+  rate_limited: 1,
+  quota_exhausted: 2,
+  auth_expired: 3,
+};
 
 export const VALID_TASK_CATEGORIES = ["coding", "research", "review", "browser", "quick", "general"];
 const VALID_TASK_CATEGORY_SET = new Set(VALID_TASK_CATEGORIES);
@@ -147,7 +165,25 @@ function hasNonEmptyReceipt(taskOrRow) {
   return evaluateReceiptQuality({ ...taskOrRow, receipt, params }) !== "empty";
 }
 
-function toSample(taskOrRow) {
+function extractFailureClass(taskOrRow) {
+  const receipt = parseReceiptSafe(taskOrRow);
+  const raw = receipt?.meta?.error_class;
+  if (!raw) return "unknown";
+  return normalizeFailureClass(raw);
+}
+
+function extractTaskProvider(taskOrRow, agentPlatform = "") {
+  const receipt = parseReceiptSafe(taskOrRow);
+  const resolved = extractErrorProvider({
+    errorProvider: receipt?.meta?.error_provider || "",
+    actualModel: receipt?.meta?.actual_model || receipt?.data?.actual_model || "",
+    model: taskOrRow?.model || "",
+    platform: agentPlatform || "",
+  });
+  return resolved || "*";
+}
+
+function toSample(taskOrRow, failureClass = "unknown") {
   const createdAt = Number(taskOrRow.created_at);
   const claimedAt = Number(taskOrRow.claimed_at);
   const completedAt = Number(taskOrRow.completed_at);
@@ -173,6 +209,7 @@ function toSample(taskOrRow) {
     pickupMs,
     execMs,
     verified: hasNonEmptyReceipt(taskOrRow),
+    noDegrade: String(taskOrRow.state || "") === "failed" && NO_DEGRADE_FAILURE_CLASSES.has(failureClass),
   };
 }
 
@@ -219,6 +256,8 @@ function summarizeSamples(samples) {
   let consecutiveFailures = 0;
   for (let i = samples.length - 1; i >= 0; i--) {
     if (FAILURE_OUTCOME_STATES.has(samples[i].state)) {
+      // 上游服务抖动（provider_error）保留样本但跳过连败计数，避免误标节点 degraded。
+      if (samples[i].noDegrade) continue;
       consecutiveFailures += 1;
     } else {
       break;
@@ -244,6 +283,8 @@ export function computeGoalEfficiencyMetrics({ tasks = [], workflowRuns = [] } =
 
   let completedTasks = 0;
   let failedTasks = 0;
+  let capacityBlockedTasks = 0;
+  let executionFailedTasks = 0;
   let wastedTasks = 0;
   let totalCostUsd = 0;
   let humanInterventions = 0;
@@ -264,7 +305,12 @@ export function computeGoalEfficiencyMetrics({ tasks = [], workflowRuns = [] } =
   for (const t of taskList) {
     const st = String(t.state || "");
     if (st === "completed") completedTasks += 1;
-    if (st === "failed") failedTasks += 1;
+    if (st === "failed") {
+      failedTasks += 1;
+      const errClass = extractFailureClass(t);
+      if (CAPACITY_OR_AUTH_CLASSES.has(errClass)) capacityBlockedTasks += 1;
+      else executionFailedTasks += 1;
+    }
     if (st === "failed" || st === "canceled" || st === "rejected" || (st === "completed" && !hasNonEmptyReceipt(t))) {
       wastedTasks += 1;
     }
@@ -317,6 +363,8 @@ export function computeGoalEfficiencyMetrics({ tasks = [], workflowRuns = [] } =
     total_tasks: totalTasks,
     completed_tasks: completedTasks,
     failed_tasks: failedTasks,
+    capacity_blocked_tasks: capacityBlockedTasks,
+    execution_failed_tasks: executionFailedTasks,
     wasted_tasks: wastedTasks,
     redundant_call_ratio: redundantCallRatio,
     skipped_steps_by_gate: skippedStepsByGate,
@@ -338,6 +386,140 @@ export class CapabilityTelemetry {
     this._categoryCache = new Map(); // `${agent_id}::cat::${category}` -> summary
     this._categoryModelCache = new Map(); // `${agent_id}::cat::${category}::${model}` -> summary
     this._seenTaskIds = new Set();
+    this._cooldowns = new Map(); // agent_id -> Map<provider, cooldownEntry>
+    this._agentPlatforms = new Map(); // agent_id -> platform/worker_key
+  }
+
+  _updateCooldown(rowOrTask, { agentPlatform = "", eventTs = Date.now() } = {}) {
+    const agentId = String(rowOrTask?.to_agent_id || "").trim();
+    if (!agentId) return;
+    if (agentPlatform) this._agentPlatforms.set(agentId, String(agentPlatform));
+    const effectivePlatform = agentPlatform || this._agentPlatforms.get(agentId) || "";
+    const provider = extractTaskProvider(rowOrTask, effectivePlatform);
+    const state = String(rowOrTask?.state || "");
+
+    if (state === "completed") {
+      const byProvider = this._cooldowns.get(agentId);
+      if (byProvider) {
+        // 仅允许时间上不早于冷却写入时刻的完成事件自愈清除，防止补挂交付物等乱序事件误清较新冷却。
+        for (const key of [provider, "*"]) {
+          const existing = byProvider.get(key);
+          if (existing && eventTs >= Number(existing.updated_at || 0)) {
+            byProvider.delete(key);
+          }
+        }
+        if (byProvider.size === 0) this._cooldowns.delete(agentId);
+      }
+      return;
+    }
+
+    if (state !== "failed") return;
+    let errClass = extractFailureClass(rowOrTask);
+    if (!COOLDOWN_FAILURE_CLASSES.has(errClass)) return;
+
+    const receipt = parseReceiptSafe(rowOrTask);
+    const rawResetMs = receipt?.meta?.reset_at ? Date.parse(String(receipt.meta.reset_at)) : NaN;
+    let resetAt = null;
+    let resetAtMs = null;
+    let estimated = false;
+    if (errClass === "auth_expired") {
+      resetAt = null;
+      resetAtMs = null;
+      estimated = false;
+    } else if (Number.isFinite(rawResetMs)) {
+      resetAt = new Date(rawResetMs).toISOString();
+      resetAtMs = rawResetMs;
+      estimated = false;
+    } else {
+      const ttl = errClass === "rate_limited" ? DEFAULT_RATE_LIMIT_COOLDOWN_MS : DEFAULT_QUOTA_COOLDOWN_MS;
+      resetAtMs = eventTs + ttl;
+      resetAt = new Date(resetAtMs).toISOString();
+      estimated = true;
+    }
+
+    let byProvider = this._cooldowns.get(agentId);
+    if (!byProvider) {
+      byProvider = new Map();
+      this._cooldowns.set(agentId, byProvider);
+    }
+    const prev = byProvider.get(provider);
+    if (prev) {
+      if (eventTs < Number(prev.updated_at || 0)) return;
+      const prevActive = prev.reset_at_ms === null || prev.reset_at_ms > eventTs;
+      if (prevActive) {
+        // auth_expired 优先级最高，不得被限流或额度冷却降级覆盖。
+        if (prev.error_class === "auth_expired" && errClass !== "auth_expired") {
+          return;
+        }
+        const prevRank = COOLDOWN_SEVERITY[prev.error_class] || 0;
+        const nextRank = COOLDOWN_SEVERITY[errClass] || 0;
+        if (prev.reset_at_ms !== null && resetAtMs !== null && prev.reset_at_ms > resetAtMs) {
+          resetAtMs = prev.reset_at_ms;
+          resetAt = new Date(resetAtMs).toISOString();
+          estimated = Boolean(prev.estimated);
+        }
+        if (prevRank > nextRank) {
+          errClass = prev.error_class;
+        }
+      }
+    }
+    const entry = {
+      provider,
+      error_class: errClass,
+      reset_at: resetAt,
+      reset_at_ms: resetAtMs,
+      estimated,
+      updated_at: eventTs,
+    };
+    entry.reason = formatCooldownSummary(entry);
+    byProvider.set(provider, entry);
+  }
+
+  _pruneExpiredCooldowns(agentId, now = Date.now()) {
+    const byProvider = this._cooldowns.get(agentId);
+    if (!byProvider) return null;
+    for (const [prov, entry] of byProvider.entries()) {
+      if (entry.reset_at_ms !== null && entry.reset_at_ms <= now) {
+        byProvider.delete(prov);
+      }
+    }
+    if (byProvider.size === 0) {
+      this._cooldowns.delete(agentId);
+      return null;
+    }
+    return byProvider;
+  }
+
+  _formatCooldownEntry(entry) {
+    return {
+      provider: entry.provider,
+      error_class: entry.error_class,
+      reset_at: entry.reset_at,
+      estimated: Boolean(entry.estimated),
+      reason: entry.reason,
+      updated_at: entry.updated_at,
+    };
+  }
+
+  getAgentProviderCooldowns(agentId, now = Date.now()) {
+    const aid = String(agentId || "").trim();
+    if (!aid) return [];
+    const byProvider = this._pruneExpiredCooldowns(aid, now);
+    if (!byProvider) return [];
+    return [...byProvider.values()]
+      .sort((a, b) => (a.provider < b.provider ? -1 : a.provider > b.provider ? 1 : 0))
+      .map((entry) => this._formatCooldownEntry(entry));
+  }
+
+  getProviderCooldown(agentId, { model = "", provider = "", platform = "" } = {}, now = Date.now()) {
+    const aid = String(agentId || "").trim();
+    if (!aid) return null;
+    const byProvider = this._pruneExpiredCooldowns(aid, now);
+    if (!byProvider) return null;
+    const effectivePlatform = platform || this._agentPlatforms.get(aid) || "";
+    const target = String(provider || "").trim().toLowerCase() || resolveModelProvider(model, effectivePlatform);
+    const hit = byProvider.get(target) || byProvider.get("*");
+    return hit ? this._formatCooldownEntry(hit) : null;
   }
 
   _pushToWindow(map, cache, key, sample) {
@@ -361,7 +543,12 @@ export class CapabilityTelemetry {
   }
 
   _recordSample(rowOrTask) {
-    const sample = toSample(rowOrTask);
+    const failureClass = String(rowOrTask?.state || "") === "failed" ? extractFailureClass(rowOrTask) : "unknown";
+    // 容量阻塞与鉴权过期不污染执行节点性能样本窗口。
+    if (String(rowOrTask?.state || "") === "failed" && TELEMETRY_EXEMPT_FAILURE_CLASSES.has(failureClass)) {
+      return false;
+    }
+    const sample = toSample(rowOrTask, failureClass);
     const agentId = String(rowOrTask.to_agent_id);
     const model = extractTaskModel(rowOrTask);
     const category = classifyTaskCategory(rowOrTask);
@@ -379,10 +566,11 @@ export class CapabilityTelemetry {
         sample
       );
     }
+    return true;
   }
 
-  // 启动期单次查询近 1000 条终态任务预热三维滑动窗口（按时间正序回放，确保连续失败计数精确反映最新连败）。
-  warmup(store) {
+  // 启动期单次查询近 1000 条终态任务预热三维滑动窗口与近 24h (agent, provider) 冷却态。
+  warmup(store, { now = Date.now() } = {}) {
     this._agentWindows.clear();
     this._modelWindows.clear();
     this._categoryWindows.clear();
@@ -392,8 +580,18 @@ export class CapabilityTelemetry {
     this._categoryCache.clear();
     this._categoryModelCache.clear();
     this._seenTaskIds.clear();
+    this._cooldowns.clear();
+    this._agentPlatforms.clear();
 
     if (!store?.db) return 0;
+    try {
+      const agents = store.db.prepare("SELECT id, platform, worker_key FROM agents").all();
+      for (const a of agents) {
+        if (!a?.id) continue;
+        this._agentPlatforms.set(String(a.id), String(a.platform || a.worker_key || ""));
+      }
+    } catch {}
+
     let stepKeyCol = "";
     try {
       const cols = new Set(store.db.prepare("PRAGMA table_info(tasks)").all().map((c) => c.name));
@@ -402,21 +600,32 @@ export class CapabilityTelemetry {
 
     const rows = store.db
       .prepare(
-        `SELECT id, to_agent_id, model, state, title, input_text, params_json, workspace${stepKeyCol}, created_at, claimed_at, completed_at, receipt_json FROM tasks WHERE state IN ('completed', 'failed') ORDER BY updated_at DESC LIMIT 1000`
+        `SELECT id, to_agent_id, model, state, title, input_text, params_json, workspace${stepKeyCol}, created_at, claimed_at, completed_at, updated_at, receipt_json FROM tasks WHERE state IN ('completed', 'failed') ORDER BY COALESCE(completed_at, updated_at) DESC LIMIT 1000`
       )
       .all();
 
-    // 查询按 updated_at DESC 返回（最新在前），倒序回放保证各窗口末尾为最新记录并填充去重集。
+    const cooldownCutoff = now - COOLDOWN_REPLAY_WINDOW_MS;
+    // 查询按完成时间倒序返回（最新在前），倒序回放保证各窗口末尾与冷却表均反映真实最新终态。
     for (let i = rows.length - 1; i >= 0; i--) {
       const row = rows[i];
       if (!row?.to_agent_id || !TERMINAL_OUTCOME_STATES.has(row.state)) continue;
       if (row.id) this._seenTaskIds.add(String(row.id));
+      const eventTs = Number(row.completed_at || row.updated_at || now);
+      if (Number.isFinite(eventTs) && eventTs >= cooldownCutoff) {
+        this._updateCooldown(row, {
+          agentPlatform: this._agentPlatforms.get(String(row.to_agent_id)) || "",
+          eventTs,
+        });
+      }
       this._recordSample(row);
+    }
+    for (const aid of [...this._cooldowns.keys()]) {
+      this._pruneExpiredCooldowns(aid, now);
     }
     return rows.length;
   }
 
-  recordTaskOutcome(task) {
+  recordTaskOutcome(task, { agentPlatform = "", now = Date.now() } = {}) {
     if (!task || !task.to_agent_id || !TERMINAL_OUTCOME_STATES.has(task.state)) return false;
     if (task.id) {
       const tid = String(task.id);
@@ -428,8 +637,9 @@ export class CapabilityTelemetry {
       }
     }
 
-    this._recordSample(task);
-    return true;
+    const eventTs = Number(task.completed_at || task.updated_at || now);
+    this._updateCooldown(task, { agentPlatform, eventTs });
+    return this._recordSample(task);
   }
 
   getAgentTelemetry(agentId) {

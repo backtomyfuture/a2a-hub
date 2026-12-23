@@ -1,8 +1,11 @@
 // 纯领域任务/线程/协作流展示与回执质量评估逻辑（供 TaskService、WorkflowService、HTTP 与 MCP 共用）。
 
 import { makeHttpError } from "./errors.mjs";
+import { presentTaskFailure } from "./failure-classify.mjs";
 import { redactActivityEvidence, redactSensitiveText } from "./receipt.mjs";
 import { normalizeReceiptTransfer } from "./receipt-schema.mjs";
+
+export { presentTaskFailure };
 
 const ALLOWED_DELIVERABLE_TYPES = new Set(["pr", "doc", "link", "commit", "artifact"]);
 const SAFE_DELIVERABLE_URL_RE = /^(https?:\/\/[^\s<>"'`]+|hub:\/\/files\/[a-f0-9]{16,64}(?:\?[^#\s<>"'`]*)?)$/i;
@@ -218,12 +221,14 @@ export function tagTaskMine(task, actorId) {
   if (!task || typeof task !== "object") return task;
   const fromNode = task.from_node || "";
   const schemaValidation = evaluateReceiptSchemaValidation(task);
+  const failure = presentTaskFailure(task);
   return {
     ...task,
     from_node: fromNode,
     mine: fromNode === actorId,
     receipt_quality: evaluateReceiptQuality(task),
     ...(schemaValidation ? { receipt_schema_validation: schemaValidation } : {}),
+    ...(failure ? { failure } : {}),
     deliverables: collectTaskDeliverables(task),
   };
 }

@@ -1048,7 +1048,9 @@ test("D8-a: complete / fail / ask 终态高保真——receipt.data / text / err
     await chain.workerC.fail(chain.subId, { error: probe, data: { k: probe }, claim_token: chain.subClaimToken });
     const t = env3.rt.store.getTask(chain.subId);
     assert.equal(t.state, "failed");
-    assert.ok(JSON.stringify(t).includes(GHP), "fail 终态应保持原文");
+    // Issue #218：fail 终态的 error_message 与 receipt.meta.error_text（含错误消息）必须脱敏，且绝不污染 receipt.data。
+    assert.equal(JSON.stringify(t).includes(GHP), false, "fail 终态不应泄露凭据明文");
+    assert.equal(t.receipt?.data, undefined, "fail 终态绝不向 receipt.data 写入系统失败字段");
   } finally {
     await env3.done();
   }

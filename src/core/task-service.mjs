@@ -32,6 +32,10 @@ import {
   stripUntrustedCoordinatorParams,
   summarizeThreadCoordinators,
 } from "./coordinator-service.mjs";
+import {
+  classifyFailure,
+  NON_RETRYABLE_FAILURE_CLASSES,
+} from "./failure-classify.mjs";
 import { isActivityBodyWithinLimit, redactActivityEvidence, redactSensitiveText } from "./receipt.mjs";
 import {
   normalizeReceiptSchema,
@@ -49,6 +53,7 @@ import {
   normalizeFlowAction,
   normalizeStructuredConfirmFields,
   presentTaskActivity,
+  presentTaskFailure,
 } from "./task-present.mjs";
 
 export { hydrateTaskMessages, normalizeFlowAction };
@@ -546,10 +551,12 @@ export class TaskService {
         ? this.buildContextHistory(task.context_id, task.id)
         : [];
     const schemaValidation = evaluateReceiptSchemaValidation(task);
+    const failure = presentTaskFailure(task);
     return {
       ...task,
       receipt_quality: evaluateReceiptQuality(task),
       ...(schemaValidation ? { receipt_schema_validation: schemaValidation } : {}),
+      ...(failure ? { failure } : {}),
       deliverables: collectTaskDeliverables(task),
       messages,
       context_history,
@@ -2357,7 +2364,29 @@ export class TaskService {
     });
   }
 
-  fail(taskId, { actorId, claimToken = null, error = "execution_failed", retryable = false, data = {}, actor = null, requireClaimTokenOnRetry = false } = {}) {
+  fail(
+    taskId,
+    {
+      actorId,
+      claimToken = null,
+      error = "execution_failed",
+      retryable = false,
+      error_class,
+      errorClass,
+      error_text,
+      errorText,
+      reset_at,
+      resetAt,
+      error_provider,
+      errorProvider,
+      actual_model,
+      actualModel,
+      timezone = "",
+      data = {},
+      actor = null,
+      requireClaimTokenOnRetry = false,
+    } = {}
+  ) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
@@ -2375,15 +2404,57 @@ export class TaskService {
       const msgFromNode = isReaper ? "hub-stale-reaper" : String(actorId || task.to_agent_id);
       const now = Date.now();
       const seq = this.store.nextSeq();
-      const errText = String(error || "execution_failed");
+      const ag = this.store.getAgent(task.to_agent_id);
+      const dataObj = data && typeof data === "object" && !Array.isArray(data) ? data : {};
+      const SENSITIVE_FAIL_KEY_RE =
+        /^(?:x-)?(?:api[_-]?key|auth(?:orization)?|token|access[_-]?token|refresh[_-]?token|session[_-]?token|secret|password|passwd|private[_-]?key|(?:set[_-])?cookie|credentials?)$/i;
+      // 递归脱敏失败附加数据中的明文凭据（敏感键向下传播，普通字符串先剥离 ANSI 再走文本脱敏），不修改调用方入参。
+      const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+      const redactFailValue = (val, key = "", depth = 0, insideSensitive = false) => {
+        const sensitive = insideSensitive || Boolean(key && SENSITIVE_FAIL_KEY_RE.test(String(key).trim()));
+        if (typeof val === "string") {
+          if (sensitive) return "[REDACTED]";
+          const normalized = val.includes("\x1b[") ? val.replace(ANSI_ESCAPE_RE, "") : val;
+          return redactSensitiveText(normalized);
+        }
+        if (!val || typeof val !== "object") return val;
+        if (depth >= 6) return "[REDACTED]";
+        if (Array.isArray(val)) {
+          return val.map((item) => redactFailValue(item, "", depth + 1, sensitive));
+        }
+        const out = {};
+        for (const [k, v] of Object.entries(val)) {
+          if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+          out[k] = redactFailValue(v, k, depth + 1, sensitive);
+        }
+        return out;
+      };
+      const safeData = redactFailValue(dataObj);
+      const failure = classifyFailure({
+        error: String(error || "execution_failed"),
+        errorText: error_text ?? errorText ?? dataObj.error_text ?? dataObj.errorText ?? "",
+        errorClass: error_class ?? errorClass ?? dataObj.error_class ?? dataObj.errorClass ?? "",
+        resetAt: reset_at ?? resetAt ?? dataObj.reset_at ?? dataObj.resetAt ?? "",
+        errorProvider: error_provider ?? errorProvider ?? dataObj.error_provider ?? dataObj.errorProvider ?? "",
+        actualModel: actual_model ?? actualModel ?? dataObj.actual_model ?? dataObj.actualModel ?? "",
+        model: task.model || "",
+        platform: ag?.platform || ag?.worker_key || "",
+        timezone: String(timezone || dataObj.timezone || "").trim(),
+        code: dataObj.code ?? null,
+        signal: dataObj.signal ?? null,
+        failedAt: now,
+      });
+      const errText = failure.error_message;
       // 负责人轮次一旦已派出子任务即产生了不可逆副作用，发生故障或租约过期时禁止自动重入队重跑（避免重复扇出与孤儿任务）
       const hasDispatchedCoordSubtasks =
         isCoordinatorTask(task) && this.coordinatorService._listDirectSubtasks(task.id).length > 0;
+      // 容量阻塞与鉴权过期属于非瞬态阻塞，即使调用方误传 retryable=true 也强拦截自动重试。
+      const effectiveRetryable =
+        Boolean(retryable) && !NON_RETRYABLE_FAILURE_CLASSES.has(failure.error_class);
       const canRetry =
-        Boolean(retryable) &&
+        effectiveRetryable &&
         !hasDispatchedCoordSubtasks &&
         Number(task.retry_count) < Number(task.max_retries);
-      const ag = this.store.getAgent(task.to_agent_id);
 
       const cleanedFailProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
       delete cleanedFailProgress.pending_steers;
@@ -2425,7 +2496,7 @@ export class TaskService {
           from_node: msgFromNode,
           kind: "retry",
           body: errText,
-          data: { retry_count: nextRetry, ...(data && typeof data === "object" ? data : {}) },
+          data: { retry_count: nextRetry, ...safeData },
           created_at: now,
         });
 
@@ -2444,11 +2515,37 @@ export class TaskService {
         return this.getTaskDetail(task.id, { includeContextHistory: false });
       }
 
+      // 失败结构化元信息仅写入 receipt.meta，绝不写入或篡改 receipt.data（保护 receipt_schema 与 gate_rule）。
+      const prevReceipt = task.receipt && typeof task.receipt === "object" && !Array.isArray(task.receipt)
+        ? task.receipt
+        : {};
+      const prevMeta = prevReceipt.meta && typeof prevReceipt.meta === "object" && !Array.isArray(prevReceipt.meta)
+        ? prevReceipt.meta
+        : {};
+      const nextMeta = {
+        ...prevMeta,
+        error_class: failure.error_class,
+        error_text: failure.error_text,
+        classified_by: failure.classified_by,
+        ...(failure.reset_at ? { reset_at: failure.reset_at } : {}),
+        ...(failure.error_provider ? { error_provider: failure.error_provider } : {}),
+        ...(failure.actual_model ? { actual_model: failure.actual_model } : {}),
+        ...(safeData.thread_link ? { thread_link: String(safeData.thread_link) } : {}),
+        ...(safeData.session_id ? { session_id: String(safeData.session_id) } : {}),
+        ...(safeData.thread_status ? { thread_status: String(safeData.thread_status) } : {}),
+      };
+      const nextReceipt = {
+        ...prevReceipt,
+        summary: failure.summary,
+        text: prevReceipt.text ?? "",
+        meta: nextMeta,
+      };
+
       this._stmt(`
         UPDATE tasks
-        SET state = 'failed', error_message = ?, progress_json = ?, lease_until = NULL, claim_token = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
+        SET state = 'failed', receipt_json = ?, error_message = ?, progress_json = ?, lease_until = NULL, claim_token = NULL, completed_at = ?, updated_at = ?, changed_seq = ?
         WHERE id = ?
-      `).run(errText, JSON.stringify(cleanedFailProgress), now, now, seq, task.id);
+      `).run(JSON.stringify(nextReceipt), errText, JSON.stringify(cleanedFailProgress), now, now, seq, task.id);
 
       // 属于协作流或负责人异步协作的定时任务由各自引擎统一收口写入状态，避免子任务完成中途抢写
       if (task.schedule_id && !task.run_id && !isCoordinatorTask(task) && !isCoordinatorSubtask(task)) {
@@ -2469,7 +2566,7 @@ export class TaskService {
         from_node: msgFromNode,
         kind: "error",
         body: errText,
-        data: data && typeof data === "object" ? data : {},
+        data: safeData,
         created_at: now,
       });
 
@@ -2486,6 +2583,12 @@ export class TaskService {
         state: "failed",
         title: task.title,
         error: errText,
+        error_class: failure.error_class,
+        error_provider: failure.error_provider,
+        reset_at: failure.reset_at,
+        classified_by: failure.classified_by,
+        summary: failure.summary,
+        error_text: failure.error_text,
         messageId: msg.id,
         ...(isCoordinatorSubtask(task) ? { coordinatorSubtask: true } : {}),
       });
@@ -3233,11 +3336,13 @@ export class TaskService {
       const latestMsg = latestMsgByTask.get(task.id) || null;
       const receiptQuality = evaluateReceiptQuality(task);
       const deliverables = collectTaskDeliverables(task);
+      const failure = presentTaskFailure(task);
       if (full) {
         const hydratedLatest = latestMsg ? hydrateTaskMessages(task, [latestMsg])[0] : null;
         return {
           ...task,
           receipt_quality: receiptQuality,
+          ...(failure ? { failure } : {}),
           deliverables,
           latest_message: hydratedLatest,
         };
@@ -3250,6 +3355,7 @@ export class TaskService {
         const rawText = String(task.receipt.text || "");
         const truncated = rawText.length > MAX_COMPACT_RECEIPT_CHARS;
         const hasData = task.receipt.data && typeof task.receipt.data === "object" && Object.keys(task.receipt.data).length > 0;
+        const hasMeta = task.receipt.meta && typeof task.receipt.meta === "object" && Object.keys(task.receipt.meta).length > 0;
         compactReceipt = {
           summary: task.receipt.summary || "",
           text: truncated ? `${rawText.slice(0, MAX_COMPACT_RECEIPT_CHARS)}…` : rawText,
@@ -3258,6 +3364,7 @@ export class TaskService {
           ...(Array.isArray(task.receipt.attachments) && task.receipt.attachments.length ? { attachments: task.receipt.attachments } : {}),
           ...(deliverables.length ? { deliverables } : {}),
           ...(hasData ? { data: task.receipt.data } : {}),
+          ...(hasMeta ? { meta: task.receipt.meta } : {}),
           ...(task.receipt.usage ? { usage: task.receipt.usage } : {}),
           ...(task.receipt.completed_by ? { completed_by: task.receipt.completed_by } : {}),
         };
@@ -3329,6 +3436,7 @@ export class TaskService {
         ...(Array.isArray(task.attachments) && task.attachments.length ? { attachments: task.attachments } : {}),
         ...(hasProgress ? { progress: task.progress } : {}),
         receipt: compactReceipt,
+        ...(failure ? { failure } : {}),
         error_message: task.error_message,
         retry_count: task.retry_count,
         created_at: task.created_at,
@@ -3574,6 +3682,9 @@ export class TaskService {
          CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
          (receipt_json IS NOT NULL) AS has_receipt,
          CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
+         CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.error_class') ELSE NULL END AS receipt_error_class,
+         CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.error_provider') ELSE NULL END AS receipt_error_provider,
+         CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.reset_at') ELSE NULL END AS receipt_reset_at,
          error_message, retry_count, max_retries, timeout_sec, claimed_by, claimed_at, lease_until,
          created_at, updated_at, completed_at, resolved_at, changed_seq`
       : "*";
@@ -3607,9 +3718,12 @@ export class TaskService {
           task_count: 0,
           pending_action_count: 0,
           unresolved_failed_count: 0,
+          capacity_blocked_count: 0,
+          auth_blocked_count: 0,
           resolved_failed_count: 0,
           is_scheduled: false,
           _coordSubtaskUnresolvedFailed: 0,
+          _coordSubtaskCapacityBlocked: 0,
           attachment_count: 0,
           _attKeys: new Set(),
           _fallbackAttCount: 0,
@@ -3637,8 +3751,13 @@ export class TaskService {
         if (t.resolved_at) g.resolved_failed_count += 1;
         else {
           g.unresolved_failed_count += 1;
+          const errClass = String(t.receipt?.meta?.error_class || "").trim().toLowerCase();
+          const isCapBlocked = errClass === "quota_exhausted" || errClass === "rate_limited";
+          if (isCapBlocked) g.capacity_blocked_count += 1;
+          else if (errClass === "auth_expired") g.auth_blocked_count += 1;
           if (t.source === COORDINATOR_SUBTASK_SOURCE) {
             g._coordSubtaskUnresolvedFailed += 1;
+            if (isCapBlocked) g._coordSubtaskCapacityBlocked += 1;
           }
         }
       }
@@ -3771,21 +3890,35 @@ export class TaskService {
     let list = [...groups.values()]
       .map((g) => {
         const attachment_count = g._attKeys.size > 0 ? g._attKeys.size : g._fallbackAttCount;
-        const coordSubtaskFailed = g._coordSubtaskUnresolvedFailed || 0;
+        const absorbedCoordCap = g._coordSubtaskCapacityBlocked || 0;
+        const coordSubtaskFailed = Math.max(
+          0,
+          (g._coordSubtaskUnresolvedFailed || 0) - absorbedCoordCap
+        );
         delete g._attKeys;
         delete g._fallbackAttCount;
         delete g._coordSubtaskUnresolvedFailed;
+        delete g._coordSubtaskCapacityBlocked;
         const workflow = wfByCtx.get(g.context_id) || null;
         const coordinator = coordByCtx.get(g.context_id) || null;
-        // 负责人仍在协调或已成功收口时，已被其吸收的子任务失败不计入「需机主关注异常」红点。
+        // 负责人仍在协调或已成功收口时，已被其吸收的子任务失败与容量阻塞均不计入线程级待关注提示。
         const coordAbsorbsSubtaskFail = Boolean(
           coordinator && (coordinator.status === "running" || coordinator.status === "waiting_subtasks" || coordinator.status === "completed")
         );
-        const needs_attention_fail_count = coordAbsorbsSubtaskFail
-          ? Math.max(0, Number(g.unresolved_failed_count || 0) - coordSubtaskFailed)
-          : Number(g.unresolved_failed_count || 0);
+        const rawCapacityBlockedCount = Number(g.capacity_blocked_count || 0);
+        const capacity_blocked_count = Math.max(
+          0,
+          rawCapacityBlockedCount - (coordAbsorbsSubtaskFail ? absorbedCoordCap : 0)
+        );
+        const needs_attention_fail_count = Math.max(
+          0,
+          Number(g.unresolved_failed_count || 0) -
+            rawCapacityBlockedCount -
+            (coordAbsorbsSubtaskFail ? coordSubtaskFailed : 0)
+        );
         return {
           ...g,
+          capacity_blocked_count,
           needs_attention_fail_count,
           attachment_count,
           ...(workflow ? { workflow } : {}),
@@ -4010,13 +4143,23 @@ export class TaskService {
       const states = {};
       let pendingActionCount = 0;
       let unresolvedFailedCount = 0;
+      let capacityBlockedCount = 0;
+      let authBlockedCount = 0;
       let coordSubtaskUnresolvedFailed = 0;
+      let coordSubtaskCapacityBlocked = 0;
       for (const t of readableTasks) {
         states[t.state] = (states[t.state] || 0) + 1;
         if (t.state === "input-required" || t.state === "auth-required") pendingActionCount += 1;
         if (FAILED_STATES.has(t.state) && !t.resolved_at) {
           unresolvedFailedCount += 1;
-          if (t.source === COORDINATOR_SUBTASK_SOURCE) coordSubtaskUnresolvedFailed += 1;
+          const errClass = String(t.receipt?.meta?.error_class || "").trim().toLowerCase();
+          const isCapBlocked = errClass === "quota_exhausted" || errClass === "rate_limited";
+          if (isCapBlocked) capacityBlockedCount += 1;
+          else if (errClass === "auth_expired") authBlockedCount += 1;
+          if (t.source === COORDINATOR_SUBTASK_SOURCE) {
+            coordSubtaskUnresolvedFailed += 1;
+            if (isCapBlocked) coordSubtaskCapacityBlocked += 1;
+          }
         }
       }
       const coordAbsorbsSubtaskFail = allTasks.some(
@@ -4026,9 +4169,15 @@ export class TaskService {
           Number(t.params?.coordinator?.round || 1) === 1 &&
           ["running", "waiting_subtasks", "completed"].includes(t.params?.coordinator?.status)
       );
-      const needsAttentionFailCount = coordAbsorbsSubtaskFail
-        ? Math.max(0, unresolvedFailedCount - coordSubtaskUnresolvedFailed)
-        : unresolvedFailedCount;
+      const nonCapCoordSubtaskFail = Math.max(0, coordSubtaskUnresolvedFailed - coordSubtaskCapacityBlocked);
+      const effectiveCapacityBlockedCount = Math.max(
+        0,
+        capacityBlockedCount - (coordAbsorbsSubtaskFail ? coordSubtaskCapacityBlocked : 0)
+      );
+      const needsAttentionFailCount = Math.max(
+        0,
+        unresolvedFailedCount - capacityBlockedCount - (coordAbsorbsSubtaskFail ? nonCapCoordSubtaskFail : 0)
+      );
 
       let matchTier = 0;
       let matchIn = "body";
@@ -4083,6 +4232,8 @@ export class TaskService {
           states,
           pending_action_count: pendingActionCount,
           unresolved_failed_count: unresolvedFailedCount,
+          capacity_blocked_count: effectiveCapacityBlockedCount,
+          auth_blocked_count: authBlockedCount,
           needs_attention_fail_count: needsAttentionFailCount,
           _tier: matchTier,
         });
