@@ -64,6 +64,7 @@ function renderListCard(item, { selectedId = "", searchQuery = "", snippet = "",
         <span class="${dotCls}"></span>
         <span class="tl-subtitle truncate">${escapeHtml(item.subtitle)}</span>
         ${item.capacityBlockedBadge ? `<span class="pill pill-warning" style="font-size:10px;padding:1px 6px;flex-shrink:0">额度阻塞</span>` : ""}
+        ${item.authBlockedBadge ? `<span class="pill pill-danger" style="font-size:10px;padding:1px 6px;flex-shrink:0">需重新登录</span>` : ""}
         ${renderAvatarStack(item.visibleAgents, item.extraAgentCount)}
       </div>
       ${snippet ? `<div class="tl-snippet truncate">${highlightText(snippet, searchQuery)}</div>` : ""}
@@ -101,7 +102,7 @@ export function renderThreadListBody({
       }
       return hits
         .map((hit) => {
-          const agents = Array.isArray(hit.agents) ? hit.agents : [];
+          const agents = [...new Set((Array.isArray(hit.agents) ? hit.agents : []).filter(Boolean))];
           const visibleAgents = agents.slice(0, 3).map((id) => ({
             id,
             name: agentDisplayName(agentMap?.get?.(id), id),
@@ -112,17 +113,27 @@ export function renderThreadListBody({
               : (hit.unresolved_failed_count || 0)
           );
           const capacityBlockedCount = Number(hit.capacity_blocked_count || 0);
+          const authBlockedCount = Number(hit.auth_blocked_count || 0);
+          const wfPending = hit.workflow?.status === "waiting_confirm" || hit.workflow?.status === "paused_error";
           const isOnlyCapBlocked =
+            !wfPending &&
             Number(hit.pending_action_count || 0) === 0 &&
             attentionFailCount === 0 &&
             capacityBlockedCount > 0;
+          const isOnlyAuthBlocked =
+            !wfPending &&
+            Number(hit.pending_action_count || 0) === 0 &&
+            attentionFailCount > 0 &&
+            authBlockedCount > 0 &&
+            authBlockedCount === attentionFailCount;
           const fakeItem = {
             context_id: hit.context_id,
             title: hit.title || hit.context_id,
             updated_at: hit.updated_at,
             capacityBlockedBadge: isOnlyCapBlocked,
+            authBlockedBadge: isOnlyAuthBlocked,
             statusDotTone:
-              Number(hit.pending_action_count || 0) > 0
+              (Number(hit.pending_action_count || 0) > 0 || wfPending)
                 ? "amber"
                 : attentionFailCount > 0
                   ? "red"
@@ -212,9 +223,10 @@ export function renderThreadListBody({
   }
 
   if (scheduledBar?.show) {
+    // 仅在服务端明确提供今日精确计数时展示「今日」，否则诚实显示已折叠的常规记录条数。
     const summaryText =
-      scheduledBar.todayOkCount > 0
-        ? `自动定时记录（今日 ${scheduledBar.todayOkCount} 次正常运行）`
+      scheduledBar.todayOkCount !== null && scheduledBar.todayOkCount !== undefined && scheduledBar.todayOkCount > 0
+        ? `自动定时记录（今日 ${scheduledBar.todayOkCount} 条正常记录）`
         : `自动定时记录（${scheduledBar.routineCount} 条常规记录）`;
     bodyHtml += `
       <div class="tl-scheduled-fold">
@@ -223,7 +235,7 @@ export function renderThreadListBody({
             <span>${scheduledExpanded ? "▾" : "▸"}</span>
             <span class="truncate">${escapeHtml(summaryText)}</span>
           </button>
-          <button type="button" class="btn btn-ghost btn-sm tl-scheduled-jump" data-jump-schedules>定时页</button>
+          <button type="button" class="btn btn-ghost btn-sm tl-scheduled-jump" data-jump-schedules>自动化</button>
         </div>
         ${
           scheduledExpanded
