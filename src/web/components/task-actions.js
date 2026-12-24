@@ -125,7 +125,7 @@ export function renderTaskReplyForm(
       ${renderStructuredConfirmBlock(task)}
       <form class="stack-sm" data-reply-form="${tid}">
         <div class="row" style="gap:8px">
-          <input type="text" name="reply" placeholder="${escapeHtml(placeholder)}" style="flex:1;min-width:0;height:34px" />
+          <input type="text" name="reply" placeholder="${escapeHtml(placeholder)}" />
           <input type="file" multiple class="hidden" data-reply-file-input="${tid}" />
           <button type="button" class="btn btn-sm btn-secondary" data-reply-file-btn="${tid}" style="white-space:nowrap;height:34px">📎 附件</button>
           ${showCancel ? `<button type="button" class="btn btn-sm btn-danger" data-cancel-task="${tid}" style="white-space:nowrap;height:34px">${uiIcon("x", 12)} 取消</button>` : ""}
@@ -135,6 +135,16 @@ export function renderTaskReplyForm(
       </form>
     </div>
   `;
+}
+
+async function runTaskActionLocked(btn, fn) {
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  try {
+    await fn();
+  } finally {
+    if (btn.isConnected !== false) btn.disabled = false;
+  }
 }
 
 // 统一绑定审批、快捷回复、带附件回复、取消、重试与消红事件。
@@ -154,17 +164,19 @@ export function bindTaskActionEvents(
   if (filesMap) bindTaskReplyFiles(container, filesMap);
 
   container.querySelectorAll("[data-quick-reply-task]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const id = btn.getAttribute("data-quick-reply-task");
       const val = btn.getAttribute("data-quick-reply-value") || "";
       if (!id || !val) return;
-      try {
-        await api.replyTask(id, val);
-        showToast("已提交快捷回复");
-        await reloadFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
+      void runTaskActionLocked(btn, async () => {
+        try {
+          await api.replyTask(id, val);
+          showToast("已提交快捷回复");
+          await reloadFn();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
     });
   });
 
@@ -172,6 +184,8 @@ export function bindTaskActionEvents(
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const id = form.getAttribute("data-reply-form");
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn?.disabled) return;
       const fd = new FormData(form);
       const text = String(fd.get("reply") ?? fd.get("body") ?? "").trim();
       const files = filesMap?.get(id) || [];
@@ -179,6 +193,7 @@ export function bindTaskActionEvents(
         showToast("请输入补充说明或附加文件", true);
         return;
       }
+      if (submitBtn) submitBtn.disabled = true;
       try {
         const uploaded = files.length ? await uploadFilesToAttachments(files, { taskId: id }) : [];
         await api.replyTask(id, text, uploaded);
@@ -187,87 +202,99 @@ export function bindTaskActionEvents(
         await reloadFn();
       } catch (err) {
         showToast(err.message, true);
+      } finally {
+        if (submitBtn && submitBtn.isConnected !== false) submitBtn.disabled = false;
       }
     });
   });
 
   container.querySelectorAll("[data-decide-approve]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const id = btn.getAttribute("data-decide-approve");
       const scope = btn.closest(".stack-sm") || container;
       const note = scope.querySelector(`[data-auth-note="${CSS.escape(id)}"]`)?.value || "";
-      try {
-        await api.decideApproval(id, "approve", note);
-        showToast("已签名批准执行");
-        await reloadFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
+      void runTaskActionLocked(btn, async () => {
+        try {
+          await api.decideApproval(id, "approve", note);
+          showToast("已签名批准执行");
+          await reloadFn();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
     });
   });
 
   container.querySelectorAll("[data-decide-deny]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const id = btn.getAttribute("data-decide-deny");
       const scope = btn.closest(".stack-sm") || container;
       const note = scope.querySelector(`[data-auth-note="${CSS.escape(id)}"]`)?.value || denyDefaultNote;
-      try {
-        await api.decideApproval(id, "deny", note);
-        showToast(denyDefaultNote === "拒绝执行" ? "已拒绝该任务" : "已拒绝");
-        await reloadFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
+      void runTaskActionLocked(btn, async () => {
+        try {
+          await api.decideApproval(id, "deny", note);
+          showToast(denyDefaultNote === "拒绝执行" ? "已拒绝该任务" : "已拒绝");
+          await reloadFn();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
     });
   });
 
   container.querySelectorAll("[data-cancel-task]").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
+    btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const id = btn.getAttribute("data-cancel-task");
       if (confirmActionCardCancel && btn.closest(".action-card") && !confirm("确认取消这个等待回复的任务吗？")) {
         return;
       }
-      try {
-        await api.cancelTask(id, cancelMessage);
-        showToast("任务已取消");
-        await reloadFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
+      void runTaskActionLocked(btn, async () => {
+        try {
+          await api.cancelTask(id, cancelMessage);
+          showToast("任务已取消");
+          await reloadFn();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
     });
   });
 
   container.querySelectorAll("[data-retry-task]").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
+    btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const id = btn.getAttribute("data-retry-task");
-      try {
-        const res = await api.retryTask(id);
-        const dropped = Number(res?.dropped_attachments || 0);
-        showToast(
-          dropped > 0
-            ? `已重新发起任务（原任务有 ${dropped} 个临时附件已过期未携带）`
-            : "已重新发起任务"
-        );
-        await reloadFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
+      void runTaskActionLocked(btn, async () => {
+        try {
+          const res = await api.retryTask(id);
+          const dropped = Number(res?.dropped_attachments || 0);
+          showToast(
+            dropped > 0
+              ? `已重新发起任务（原任务有 ${dropped} 个临时附件已过期未携带）`
+              : "已重新发起任务"
+          );
+          await reloadFn();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
     });
   });
 
   container.querySelectorAll("[data-resolve-task]").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
+    btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const id = btn.getAttribute("data-resolve-task");
-      try {
-        await api.resolveTask(id);
-        showToast(resolveToast);
-        await reloadFn();
-      } catch (err) {
-        showToast(err.message, true);
-      }
+      void runTaskActionLocked(btn, async () => {
+        try {
+          await api.resolveTask(id);
+          showToast(resolveToast);
+          await reloadFn();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
     });
   });
 }

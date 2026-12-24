@@ -223,6 +223,27 @@ function buildSafeProgressSummary(raw) {
   return Object.keys(out).length > 0 ? out : null;
 }
 
+// 快照与待办分页共享同一组摘要字段，避免跨页丢失失败分类或下发完整回执。
+export const TASK_SUMMARY_SELECT_COLS = `
+  id, context_id, parent_task_id, run_id, step_index, from_node, to_agent_id, title,
+  model, thinking_level, workspace, state, priority, source, schedule_id,
+  CASE WHEN attachments_json IS NOT NULL AND json_valid(attachments_json) AND json_type(attachments_json) = 'array' THEN json_array_length(attachments_json) ELSE 0 END AS input_attachment_count,
+  CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) AND json_type(json_extract(receipt_json, '$.attachments')) = 'array' THEN json_array_length(json_extract(receipt_json, '$.attachments')) ELSE 0 END AS receipt_attachment_count,
+  (receipt_json IS NOT NULL) AS has_receipt,
+  CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.summary') ELSE NULL END AS receipt_summary,
+  CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.error_class') ELSE NULL END AS receipt_error_class,
+  CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.error_provider') ELSE NULL END AS receipt_error_provider,
+  CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.meta.reset_at') ELSE NULL END AS receipt_reset_at,
+  CASE WHEN progress_json IS NOT NULL AND progress_json != '{}' AND json_valid(progress_json) THEN json_extract(progress_json, '$.stage') ELSE NULL END AS progress_stage,
+  CASE WHEN progress_json IS NOT NULL AND progress_json != '{}' AND json_valid(progress_json) THEN json_extract(progress_json, '$.detail') ELSE NULL END AS progress_detail,
+  CASE WHEN progress_json IS NOT NULL AND progress_json != '{}' AND json_valid(progress_json) THEN json_extract(progress_json, '$.message') ELSE NULL END AS progress_message,
+  CASE WHEN progress_json IS NOT NULL AND progress_json != '{}' AND json_valid(progress_json) THEN COALESCE(json_extract(progress_json, '$.pct'), json_extract(progress_json, '$.percent')) ELSE NULL END AS progress_pct,
+  CASE WHEN progress_json IS NOT NULL AND progress_json != '{}' AND json_valid(progress_json) THEN json_extract(progress_json, '$.receipt_schema_validation') ELSE NULL END AS progress_schema_validation_json,
+  CASE WHEN receipt_json IS NOT NULL AND json_valid(receipt_json) THEN json_extract(receipt_json, '$.schema_validation') ELSE NULL END AS receipt_schema_validation_json,
+  error_message, retry_count, max_retries, timeout_sec, claimed_by, claimed_at, lease_until,
+  created_at, updated_at, completed_at, resolved_at, changed_seq
+`;
+
 export function serializeTaskSummary(row) {
   if (!row) return null;
   const hasReceipt = Boolean(row.has_receipt ?? row.receipt_json);

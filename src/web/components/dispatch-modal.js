@@ -1,5 +1,9 @@
+import {
+  resolveAgentAvailability,
+  dispatchLeaderHint,
+} from "../agent-view-model.js";
 import { api } from "../api.js";
-import { agentAvatar, agentStatusOf, deviceAvatar, uiIcon } from "../icons.js";
+import { agentAvatar, deviceAvatar, uiIcon } from "../icons.js";
 import { setState, store } from "../state.js";
 import {
   agentConfiguredModel,
@@ -84,7 +88,8 @@ export function resetDispatchModalState() {
   ];
 }
 
-function renderDispatchOption(agent, preselect) {
+function renderDispatchOption(agent, preselect, { devices = [], tasks = [] } = {}) {
+  const avail = resolveAgentAvailability(agent, { devices, tasks });
   const searchBlob = [
     agent.name,
     agent.id,
@@ -95,43 +100,45 @@ function renderDispatchOption(agent, preselect) {
     agent.detected_model,
     agent.default_thinking,
     agent.summary,
+    avail.label,
   ]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
 
   const sub = agent.summary || agent.worker_key || agentSourceLabel(agent);
-  const constraints = Array.isArray(agent.constraints) ? agent.constraints.filter((c) => c && c.message) : [];
-  const hasBlocking = constraints.some((c) => c.severity === "blocking");
-  const constraintHtml = constraints.length
-    ? `<div class="row" style="gap:4px;flex-wrap:wrap;margin-top:4px">${constraints
-        .slice(0, 2)
-        .map(
-          (c) =>
-            `<span class="pill ${c.severity === "blocking" ? "pill-danger" : "pill-warning"}" style="font-size:10px;padding:1px 6px">${c.severity === "blocking" ? "受限不可派单：" : "提醒："}${escapeHtml(c.message)}</span>`
-        )
-        .join("")}</div>`
-    : "";
-
-  const cardModel = effectiveAgentModel(agent);
+  const blocked = !avail.canDispatch;
+  const checked = !blocked && preselect.has(agent.id);
+  const waitHint = avail.canDispatch && !avail.canStartNow && avail.waitReason ? avail.waitReason : "";
+  const statusToneClass = `is-${avail.tone}`;
+  const firstLimit = avail.primaryRestriction;
 
   return `
     <label
-      class="card dispatch-option"
+      class="card dispatch-option ${blocked ? "is-blocked" : ""}"
       data-dispatch-item
       data-search-text="${escapeHtml(searchBlob)}"
-      ${hasBlocking ? 'style="opacity:0.65;cursor:not-allowed"' : ""}
+      data-agent-status="${escapeHtml(avail.code)}"
     >
-      <input type="checkbox" name="targets" value="${escapeHtml(agent.id)}" ${!hasBlocking && preselect.has(agent.id) ? "checked" : ""} ${hasBlocking ? "disabled" : ""} style="margin-top:3px" />
+      <input type="checkbox" name="targets" value="${escapeHtml(agent.id)}" ${checked ? "checked" : ""} ${blocked ? "disabled" : ""} style="margin-top:3px" />
       <div style="min-width:0;flex:1">
-        <div class="row" style="gap:6px;flex-wrap:wrap">
-          ${agentAvatar(agent, { size: "sm", status: agentStatusOf(agent) })}
+        <div class="row" style="gap:6px;flex-wrap:wrap;align-items:center">
+          ${agentAvatar(agent, { size: "sm", status: avail.avatarStatus, title: avail.label })}
           <span style="font-weight:600;font-size:13px" class="truncate">${escapeHtml(agent.name)}</span>
-          ${cardModel ? `<span class="chip chip-model">${escapeHtml(cardModel)}</span>` : ""}
-          ${agent.default_thinking ? `<span class="chip chip-thinking" title="默认思考等级">${escapeHtml(agent.default_thinking)}</span>` : ""}
+          ${agent.role === "leader" ? `<span class="pill pill-primary" style="font-size:10px;padding:1px 6px">总管</span>` : ""}
+          ${isScriptAgent(agent) ? `<span class="pill" style="font-size:10px;padding:1px 6px">快捷命令</span>` : ""}
+        </div>
+        <div class="dispatch-option-status ${escapeHtml(statusToneClass)}">
+          ${uiIcon(avail.statusIcon, 11)}
+          <span>${escapeHtml(avail.label)}</span>
+          ${waitHint ? `<span class="muted">· ${escapeHtml(waitHint)}</span>` : ""}
         </div>
         <div class="muted truncate" style="font-size:11px;margin-top:2px">${escapeHtml(sub)}</div>
-        ${constraintHtml}
+        ${
+          firstLimit
+            ? `<div class="agent-limit-note ${firstLimit.severity === "danger" ? "is-danger" : "is-warning"} truncate" style="margin-top:3px;font-size:10.5px" title="${escapeHtml(firstLimit.title || firstLimit.text)}">${uiIcon("alert", 11)} <span>${firstLimit.kind === "constraint_blocking" ? "受限不可派单：" : ""}${escapeHtml(firstLimit.text)}</span></div>`
+            : ""
+        }
       </div>
     </label>
   `;
@@ -207,7 +214,7 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
   if (selectedCount >= 2) {
     return `
       <div class="field" style="grid-column:1 / -1">
-        <div class="muted dispatch-multi-model-hint">多选时各 Agent 使用各自默认模型与思考等级</div>
+        <div class="muted dispatch-multi-model-hint">多选时各助手使用各自默认模型与思考等级</div>
       </div>
     `;
   }
@@ -255,7 +262,7 @@ function renderQuickModelThinkingRow(agents, selectedTargets) {
 function renderAttachmentsDropzone() {
   return `
     <div class="field">
-      <span>附件材料（可选，会自动同步给参与执行的 Agent）</span>
+      <span>附件材料（可选，仅发送给你选中的接收方）</span>
       <div class="attachment-dropzone" id="dispatch-dropzone">
         <input type="file" id="dispatch-file-input" multiple class="hidden" />
         <div class="row-between" style="flex-wrap:wrap;gap:8px">
@@ -279,21 +286,27 @@ function renderQuickCoordinatorBoxContent(agents, selectedTargets) {
   return {
     eligible: true,
     html: `
-      <label class="row" style="gap:8px;cursor:pointer;font-size:12px;font-weight:600">
-        <input type="checkbox" name="coordinator_enabled" id="dispatch-coordinator-chk" value="1" ${draftCoordinatorEnabled ? "checked" : ""} />
-        <span>让总管自己拆分任务并等待结果</span>
-        <span class="muted" style="font-weight:400">（自主派发子任务，全部完成后自动汇总闭环）</span>
+      <label class="row" style="gap:8px;cursor:pointer;font-size:12px;font-weight:600;align-items:flex-start">
+        <input type="checkbox" name="coordinator_enabled" id="dispatch-coordinator-chk" value="1" ${draftCoordinatorEnabled ? "checked" : ""} style="margin-top:2px" />
+        <span>
+          <span>让总管自己拆分任务并等待结果</span>
+          <span class="muted dispatch-coord-explain">${
+            draftCoordinatorEnabled
+              ? "已开启自主分派：总管可向其他已启用助手派发子任务并共享附件，完成后自动汇总。"
+              : "未勾选时为直接交给它本人处理，不会自动拆分子任务或转交附件给其他助手。"
+          }</span>
+        </span>
       </label>
       <div id="dispatch-coordinator-opts" class="stack-sm ${draftCoordinatorEnabled ? "" : "hidden"}" style="padding-top:4px">
         <div class="muted" style="font-size:12px">${
           Number(draftCoordinatorMaxRounds || 8) === 8 && Number(draftCoordinatorMaxSubtasks || 12) === 12 && allowedSet.size === 0
             ? "已启用默认护栏：最多 8 轮 · 12 个子任务，可直接发起"
-            : `已启用安全护栏：最多 ${escapeHtml(draftCoordinatorMaxRounds || 8)} 轮 · ${escapeHtml(draftCoordinatorMaxSubtasks || 12)} 个子任务${allowedSet.size ? ` · 限定 ${allowedSet.size} 位 Agent` : ""}`
+            : `已启用安全护栏：最多 ${escapeHtml(draftCoordinatorMaxRounds || 8)} 轮 · ${escapeHtml(draftCoordinatorMaxSubtasks || 12)} 个子任务${allowedSet.size ? ` · 限定 ${allowedSet.size} 位助手` : ""}`
         }</div>
         <details class="adv-details" ${Number(draftCoordinatorMaxRounds || 8) !== 8 || Number(draftCoordinatorMaxSubtasks || 12) !== 12 || allowedSet.size > 0 ? "open" : ""}>
-          <summary>高级护栏与白名单（轮次上限 / 子任务上限 / 限定可调用 Agent）</summary>
+          <summary>高级护栏与白名单（轮次上限 / 子任务上限 / 限定可调用助手）</summary>
           <div class="stack-sm" style="margin-top:8px">
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <div class="dispatch-grid-2">
               <label class="field">
                 <span>最多自动唤醒轮次 (2-20)</span>
                 <input type="number" name="coordinator_max_rounds" id="dispatch-coord-max-rounds" min="2" max="20" value="${escapeHtml(draftCoordinatorMaxRounds)}" />
@@ -306,7 +319,7 @@ function renderQuickCoordinatorBoxContent(agents, selectedTargets) {
             ${
               subAgents.length
                 ? `<div class="field">
-                    <span>限定总管可调用的 Agent（不勾选则允许调用全部已启用 Agent）</span>
+                    <span>限定总管可调用的助手（不勾选则允许调用全部已启用助手）</span>
                     <div class="step-agent-pills">
                       ${subAgents
                         .map((a) => {
@@ -332,8 +345,7 @@ function renderQuickCoordinatorBoxContent(agents, selectedTargets) {
   };
 }
 
-function renderQuickModeBody(agents, groups, preselect, contextId) {
-  const selectedTargets = draftQuickTargets || preselect;
+function renderQuickModeBody(agents, groups, selectedTargets, contextId, { devices = [], tasks = [], leaderHint = "" } = {}) {
   const defaultSum = draftSummarizeBy || "";
   const checkedCount = selectedTargets.size;
   const selectedIds = [...selectedTargets];
@@ -341,20 +353,36 @@ function renderQuickModeBody(agents, groups, preselect, contextId) {
   const scriptBox = renderQuickScriptInputsBox(singleAgent);
   const coordBox = renderQuickCoordinatorBoxContent(agents, selectedTargets);
   const wsField = renderQuickWorkspaceField(agents, selectedTargets);
+  const hasAdvDraft = Boolean(draftModel.trim() || draftThinkingLevel.trim() || draftTitle.trim() || contextId);
+  const submitLabel = !agents.length
+    ? "立即发送"
+    : scriptBox.isScript
+      ? "立即运行"
+      : "立即发送";
 
   return `
+    <div id="dispatch-script-inputs-box" class="${scriptBox.isScript ? "" : "hidden"}">
+      ${scriptBox.html}
+    </div>
+
+    <label id="dispatch-input-text-field" class="field ${scriptBox.isScript ? "hidden" : ""}">
+      <span>目标说明 *</span>
+      <textarea name="input_text" rows="4" placeholder="写下你想完成的目标、要求或背景..." ${scriptBox.isScript ? "" : "required"}>${escapeHtml(draftGoal)}</textarea>
+    </label>
+
     <div class="field">
       <div class="row-between" style="flex-wrap:wrap;gap:8px">
-        <span>选择交给谁做（可多选，勾选多个时会同时并行执行）*</span>
+        <span>交给谁负责（可多选并行） *</span>
         ${
           agents.length > 4
-            ? `<input type="text" id="dispatch-agent-search" class="toolbar-search" style="max-width:240px" placeholder="搜索 Agent 名称、电脑或能力..." />`
+            ? `<input type="text" id="dispatch-agent-search" class="toolbar-search" style="max-width:240px" placeholder="搜索助手、电脑或状态..." />`
             : ""
         }
       </div>
+      ${leaderHint ? `<div class="dispatch-leader-hint" data-dispatch-leader-hint>${escapeHtml(leaderHint)}</div>` : ""}
       ${
         agents.length
-          ? `<div class="stack-sm" style="max-height:250px;overflow-y:auto;padding-right:2px">
+          ? `<div class="stack-sm dispatch-options-scroll">
               ${groups
                 .map(
                   (g) => `
@@ -365,32 +393,42 @@ function renderQuickModeBody(agents, groups, preselect, contextId) {
                     ${g.isLocal ? `<span class="pill pill-primary">本机</span>` : ""}
                     <span class="muted">(${g.items.length})</span>
                   </div>
-                  <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px">
-                    ${g.items.map((a) => renderDispatchOption(a, selectedTargets)).join("")}
+                  <div class="dispatch-options-grid">
+                    ${g.items.map((a) => renderDispatchOption(a, selectedTargets, { devices, tasks })).join("")}
                   </div>
                 </div>
               `
                 )
                 .join("")}
-              <div id="dispatch-search-empty" class="empty-box hidden" style="padding:16px">未找到匹配的 Agent</div>
+              <div id="dispatch-search-empty" class="empty-box hidden" style="padding:16px">未找到匹配的助手</div>
             </div>`
-          : `<div class="error-banner">暂无可用的 Agent，请先接入 Agent 或恢复暂停中的 Agent。</div>`
+          : `<div class="error-banner">暂无可用的助手，请先接入助手或恢复暂停中的助手。</div>`
       }
+    </div>
+
+    <div id="dispatch-workspace-box" class="field ${wsField.visible ? "" : "hidden"}">
+      ${wsField.html}
+    </div>
+
+    ${renderAttachmentsDropzone()}
+
+    <div id="dispatch-coordinator-box" class="summarize-box ${coordBox.eligible ? "" : "hidden"}">
+      ${coordBox.html}
     </div>
 
     <div id="dispatch-summarize-box" class="summarize-box ${checkedCount >= 2 ? "" : "hidden"}">
       <div class="row-between" style="flex-wrap:wrap;gap:8px">
-        <span style="font-size:12px;font-weight:600">✨ 已选 <span id="dispatch-selected-count">${checkedCount}</span> 位 Agent 同时做 — 全部完成后，是否自动汇总结论？</span>
+        <span style="font-size:12px;font-weight:600">已选 <span id="dispatch-selected-count">${checkedCount}</span> 位助手并行处理 — 完成后是否自动汇总？</span>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <div class="dispatch-grid-2">
         <label class="field">
           <span>由谁汇总成一份最终总结</span>
           <select name="summarize_by" id="dispatch-summarize-select">
-            <option value="" ${!defaultSum ? "selected" : ""}>各自单独回复，不需要自动汇总（默认）</option>
+            <option value="" ${!defaultSum ? "selected" : ""}>各自单独回复，不自动汇总（默认）</option>
             ${agents
               .map(
                 (a) =>
-                  `<option value="${escapeHtml(a.id)}" ${defaultSum === a.id ? "selected" : ""}>自动交给「${escapeHtml(agentDisplayName(a, a.id))}」汇总${a.role === "leader" ? "（推荐 · 总管）" : ""}</option>`
+                  `<option value="${escapeHtml(a.id)}" ${defaultSum === a.id ? "selected" : ""}>交给「${escapeHtml(agentDisplayName(a, a.id))}」汇总${a.role === "leader" ? "（总管）" : ""}</option>`
               )
               .join("")}
           </select>
@@ -402,37 +440,17 @@ function renderQuickModeBody(agents, groups, preselect, contextId) {
       </div>
     </div>
 
-    <div id="dispatch-coordinator-box" class="summarize-box ${coordBox.eligible ? "" : "hidden"}">
-      ${coordBox.html}
-    </div>
-
-    <div id="dispatch-script-inputs-box" class="${scriptBox.isScript ? "" : "hidden"}">
-      ${scriptBox.html}
-    </div>
-
-    <label id="dispatch-input-text-field" class="field ${scriptBox.isScript ? "hidden" : ""}">
-      <span>要做什么 *</span>
-      <textarea name="input_text" rows="4" placeholder="描述你想让 Agent 完成的目标和要求..." ${scriptBox.isScript ? "" : "required"}>${escapeHtml(draftGoal)}</textarea>
-    </label>
-
-    <div id="dispatch-quick-opts" class="dispatch-quick-opts">
-      ${renderQuickModelThinkingRow(agents, selectedTargets)}
-    </div>
-
-    <div id="dispatch-workspace-box" class="field ${wsField.visible ? "" : "hidden"}">
-      ${wsField.html}
-    </div>
-
-    ${renderAttachmentsDropzone()}
-
-    <details class="adv-details" ${contextId ? "open" : ""}>
-      <summary>更多设置（任务标题 / 关联记录编号 / 优先级）</summary>
-      <div class="stack-sm">
+    <details class="adv-details" id="dispatch-advanced-details" ${hasAdvDraft ? "open" : ""}>
+      <summary>高级选项（模型、思考等级、标题与优先级）</summary>
+      <div class="stack-sm" style="margin-top:8px">
+        <div id="dispatch-quick-opts" class="dispatch-quick-opts">
+          ${renderQuickModelThinkingRow(agents, selectedTargets)}
+        </div>
         <label class="field">
           <span>任务标题（可选，留空会自动截取正文）</span>
           <input type="text" name="title" value="${escapeHtml(draftTitle)}" placeholder="例如：帮我调研下周分享主题" />
         </label>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div class="dispatch-grid-2">
           <label class="field">
             <span>关联记录编号（留空新建）</span>
             <input type="text" name="context_id" value="${escapeHtml(contextId)}" placeholder="自动生成" />
@@ -445,14 +463,27 @@ function renderQuickModeBody(agents, groups, preselect, contextId) {
       </div>
     </details>
 
-    <div class="row-between">
-      <span class="muted" style="font-size:12px">选 1 位直接执行；选多位时可让总管 Agent 自动汇总结论。</span>
-      <button type="submit" id="dispatch-submit-btn" class="btn btn-primary" ${agents.length ? "" : "disabled"}>${scriptBox.isScript ? "立即运行" : "立即发送"}</button>
+    ${
+      !contextId
+        ? `<details class="adv-details dispatch-more-modes">
+            <summary>需要使用多步协作模板或自定义步骤？</summary>
+            <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:8px">
+              <button type="button" class="btn btn-sm btn-secondary" data-dispatch-mode="template">按场景模板协作</button>
+              <button type="button" class="btn btn-sm btn-secondary" data-dispatch-mode="custom">自定义多步协作</button>
+              <span class="muted" style="font-size:12px">切换时会保留已填写的目标、附件与选择。</span>
+            </div>
+          </details>`
+        : ""
+    }
+
+    <div class="row-between" style="flex-wrap:wrap;gap:8px">
+      <span class="muted" style="font-size:12px">直接发给 1 位时不会自动拆分；选多位时可按需指定汇总者。</span>
+      <button type="submit" id="dispatch-submit-btn" class="btn btn-primary" ${agents.length ? "" : "disabled"}>${submitLabel}</button>
     </div>
   `;
 }
 
-function renderTemplateModeBody(agents, playbooks) {
+function renderTemplateModeBody(agents, playbooks, { devices = [], tasks = [] } = {}) {
   if (!playbooks.length) {
     return `<div class="empty-box">暂无可用协作模板，请切换为「自定义多步协作」自己编排步骤。</div>`;
   }
@@ -498,7 +529,7 @@ function renderTemplateModeBody(agents, playbooks) {
     ${renderAttachmentsDropzone()}
 
     <div class="field">
-      <div class="row-between">
+      <div class="row-between" style="flex-wrap:wrap;gap:6px">
         <span>3. 检查每一步由谁负责（上一步结果会自动完整交给下一步）</span>
         ${
           activePb.builtin
@@ -542,6 +573,9 @@ function renderTemplateModeBody(agents, playbooks) {
                     ? `<div class="muted" style="font-size:12px">已跳过此步，将自动把上一步结果转给下一步。</div>`
                     : `${renderAgentPills({
                         agents,
+                        devices,
+                        tasks,
+                        showStatus: true,
                         selectedIds: tplStepAgents[st.key] || [],
                         dataAttr: "data-tpl-step-agent",
                         dataValue: st.key,
@@ -562,7 +596,7 @@ function renderTemplateModeBody(agents, playbooks) {
       <div class="row" style="flex-wrap:wrap;gap:12px">
         <label class="row" style="font-size:12px;cursor:pointer">
           <input type="checkbox" name="save_step_defaults" value="1" />
-          <span>记住这次的 Agent 分配到该模板，下次直接一键用</span>
+          <span>记住这次的助手分配到该模板，下次直接一键用</span>
         </label>
       </div>
       <button type="submit" id="dispatch-submit-btn" class="btn btn-primary" ${agents.length ? "" : "disabled"}>按模板开始协作</button>
@@ -591,7 +625,7 @@ function renderCustomStepModelHtml(idx, st, agentMap) {
   });
 }
 
-function renderCustomModeBody(agents) {
+function renderCustomModeBody(agents, { devices = [], tasks = [] } = {}) {
   const agentMap = new Map(agents.map((a) => [a.id, a]));
   return `
     <label class="field">
@@ -602,7 +636,7 @@ function renderCustomModeBody(agents) {
     ${renderAttachmentsDropzone()}
 
     <div class="field">
-      <div class="row-between">
+      <div class="row-between" style="flex-wrap:wrap;gap:6px">
         <span>2. 编排协作步骤（每步选 1 位串行接力，选多位并行处理）</span>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-add-custom-step">+ 添加下一步</button>
       </div>
@@ -631,6 +665,9 @@ function renderCustomModeBody(agents) {
                 </div>
                 ${renderAgentPills({
                   agents,
+                  devices,
+                  tasks,
+                  showStatus: true,
                   selectedIds: st.agents || [],
                   dataAttr: "data-custom-step-agent",
                   dataValue: idx,
@@ -672,35 +709,40 @@ export function renderDispatchModal(root, refreshFn) {
 
   const agents = sortAgentsForDisplay((store.state?.agents || []).filter((a) => a.enabled));
   const devices = store.state?.devices || [];
+  const tasks = store.state?.tasks || [];
   const playbooks = store.state?.playbooks || [];
   const groups = groupAgentsByDevice(agents, devices);
-  const preselect = new Set(store.dispatchPreselect || []);
+  const explicitPreselect = Array.isArray(store.dispatchPreselect)
+    ? store.dispatchPreselect.filter((id) => agents.some((a) => a.id === id))
+    : [];
   const contextId = store.dispatchContextId || "";
   const mode = contextId ? "quick" : (store.dispatchMode || "quick");
 
+  const selectedTargets = draftQuickTargets ?? new Set(explicitPreselect);
+  const leaderHint = !contextId && !selectedTargets.size ? dispatchLeaderHint(agents, { devices, tasks }) : "";
+
   const modeHints = {
-    quick: "适合交代给 1 位 Agent 处理，或同时派给多位并行后按需由总管汇总。",
-    template: "按预设成熟套路分步接力（如深度调研、软件开发、方案评审），关键节点停下等你确认。",
-    custom: "按你的需要自由增删协作步骤，上一步完整结果与附件会自动交给下一步。",
+    template: "按预设套路分步接力，关键节点可停下等你确认。",
+    custom: "按需要自由增删协作步骤，上一步完整结果与附件会自动交给下一步。",
   };
 
   root.innerHTML = `
     <div class="modal-backdrop" data-dispatch-backdrop>
-      <div class="modal-card" style="max-width:740px">
+      <div class="modal-card dispatch-modal-card">
         <div class="row-between" style="margin-bottom:12px">
           <h2 style="margin:0;font-size:18px">${contextId ? "在当前记录继续发一次任务" : "发起新任务"}</h2>
-          <button class="btn btn-ghost btn-sm" id="dispatch-close">关闭</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="dispatch-close">关闭</button>
         </div>
 
         ${
-          !contextId
+          !contextId && mode !== "quick"
             ? `<div class="stack-sm" style="margin-bottom:14px">
                 <div class="filter-bar">
-                  <button type="button" class="filter-chip ${mode === "quick" ? "active" : ""}" data-dispatch-mode="quick">直接发任务</button>
+                  <button type="button" class="filter-chip" data-dispatch-mode="quick">返回直接发任务</button>
                   <button type="button" class="filter-chip ${mode === "template" ? "active" : ""}" data-dispatch-mode="template">按场景模板协作</button>
                   <button type="button" class="filter-chip ${mode === "custom" ? "active" : ""}" data-dispatch-mode="custom">自定义多步协作</button>
                 </div>
-                <div class="muted" style="font-size:12px">${escapeHtml(modeHints[mode] || modeHints.quick)}</div>
+                <div class="muted" style="font-size:12px">${escapeHtml(modeHints[mode] || "")}</div>
               </div>`
             : ""
         }
@@ -708,10 +750,10 @@ export function renderDispatchModal(root, refreshFn) {
         <form id="dispatch-form" class="stack-md">
           ${
             mode === "template"
-              ? renderTemplateModeBody(agents, playbooks)
+              ? renderTemplateModeBody(agents, playbooks, { devices, tasks })
               : mode === "custom"
-                ? renderCustomModeBody(agents)
-                : renderQuickModeBody(agents, groups, preselect, contextId)
+                ? renderCustomModeBody(agents, { devices, tasks })
+                : renderQuickModeBody(agents, groups, selectedTargets, contextId, { devices, tasks, leaderHint })
           }
         </form>
       </div>
@@ -910,9 +952,15 @@ export function renderDispatchModal(root, refreshFn) {
   const bindQuickCoordinatorEvents = () => {
     const chk = root.querySelector("#dispatch-coordinator-chk");
     const opts = root.querySelector("#dispatch-coordinator-opts");
+    const explainEl = root.querySelector(".dispatch-coord-explain");
     chk?.addEventListener("change", () => {
       draftCoordinatorEnabled = Boolean(chk.checked);
       opts?.classList?.toggle("hidden", !draftCoordinatorEnabled);
+      if (explainEl) {
+        explainEl.textContent = draftCoordinatorEnabled
+          ? "已开启自主分派：总管可向其他已启用助手派发子任务并共享附件，完成后自动汇总。"
+          : "未勾选时为直接交给它本人处理，不会自动拆分子任务或转交附件给其他助手。";
+      }
     });
     root.querySelector("#dispatch-coord-max-rounds")?.addEventListener("input", (e) => {
       draftCoordinatorMaxRounds = e.target.value;
@@ -1138,7 +1186,7 @@ export function renderDispatchModal(root, refreshFn) {
       if (mode === "quick") {
         const targets = fd.getAll("targets").map(String).filter(Boolean);
         if (!targets.length) {
-          showToast("请至少勾选 1 位执行 Agent", true);
+          showToast("请至少勾选 1 位执行助手", true);
           return;
         }
         const singleTarget = targets.length === 1 ? agents.find((a) => a.id === targets[0]) || null : null;
@@ -1254,7 +1302,7 @@ export function renderDispatchModal(root, refreshFn) {
           if (tplSkippedSteps.has(st.key)) continue;
           const ags = (tplStepAgents[st.key] || []).filter(Boolean);
           if (!ags.length) {
-            showToast(`请为「${st.name}」至少选择 1 位执行 Agent`, true);
+            showToast(`请为「${st.name}」至少选择 1 位执行助手`, true);
             return;
           }
           activeSteps.push({
@@ -1339,7 +1387,7 @@ export function renderDispatchModal(root, refreshFn) {
         });
         for (const st of stepsPayload) {
           if (!st.agents.length) {
-            showToast(`请为「${st.name}」至少选择 1 位执行 Agent`, true);
+            showToast(`请为「${st.name}」至少选择 1 位执行助手`, true);
             return;
           }
         }

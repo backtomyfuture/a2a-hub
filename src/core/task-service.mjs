@@ -3595,6 +3595,18 @@ export class TaskService {
 
     // 将游标、标题与定时分池预过滤下推到 SQL，避免大库深分页漏线程或高频定时任务把手动线程挤出窗口。
     const SCHED_PRED = "((t_s.schedule_id IS NOT NULL AND t_s.schedule_id != '') OR t_s.source IN ('hub_cron', 'edge_cron'))";
+    const ATTENTION_PRED =
+      `EXISTS (SELECT 1 FROM tasks t_a WHERE t_a.context_id = tasks.context_id AND (` +
+      `t_a.state IN ('submitted', 'working', 'input-required', 'auth-required') OR (` +
+      `t_a.state IN ('failed', 'rejected') AND t_a.resolved_at IS NULL AND NOT (` +
+      `t_a.source = 'coordinator_subtask' AND EXISTS (` +
+      `SELECT 1 FROM tasks t_ca WHERE t_ca.context_id = t_a.context_id AND t_ca.source = 'coordinator' ` +
+      `AND json_extract(t_ca.params_json, '$.coordinator.enabled') = 1 ` +
+      `AND json_extract(t_ca.params_json, '$.coordinator.round') = 1 ` +
+      `AND json_extract(t_ca.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'completed')` +
+      `))))) ` +
+      `OR EXISTS (SELECT 1 FROM workflow_runs wr WHERE wr.context_id = tasks.context_id AND wr.status IN ('running', 'waiting_confirm', 'paused_error')) ` +
+      `OR EXISTS (SELECT 1 FROM tasks t_c WHERE t_c.context_id = tasks.context_id AND t_c.source = 'coordinator' AND json_extract(t_c.params_json, '$.coordinator.round') = 1 AND json_extract(t_c.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'failed'))`;
     const ctxClauses = [];
     const ctxArgs = [];
     if (agentId) {
@@ -3611,24 +3623,12 @@ export class TaskService {
     }
     if (scheduledFilter === "manual") {
       ctxClauses.push(`NOT EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
+    } else if (scheduledFilter === "manual_attention") {
+      ctxClauses.push(`NOT EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED}) AND (${ATTENTION_PRED})`);
     } else if (scheduledFilter === "scheduled") {
       ctxClauses.push(`EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
     } else if (scheduledFilter === "scheduled_attention") {
-      ctxClauses.push(
-        `EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED}) AND (` +
-        `EXISTS (SELECT 1 FROM tasks t_a WHERE t_a.context_id = tasks.context_id AND (` +
-        `t_a.state IN ('submitted', 'working', 'input-required', 'auth-required') OR (` +
-        `t_a.state IN ('failed', 'rejected') AND t_a.resolved_at IS NULL AND NOT (` +
-        `t_a.source = 'coordinator_subtask' AND EXISTS (` +
-        `SELECT 1 FROM tasks t_ca WHERE t_ca.context_id = t_a.context_id AND t_ca.source = 'coordinator' ` +
-        `AND json_extract(t_ca.params_json, '$.coordinator.enabled') = 1 ` +
-        `AND json_extract(t_ca.params_json, '$.coordinator.round') = 1 ` +
-        `AND json_extract(t_ca.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'completed')` +
-        `))))) ` +
-        `OR EXISTS (SELECT 1 FROM workflow_runs wr WHERE wr.context_id = tasks.context_id AND wr.status IN ('running', 'waiting_confirm', 'paused_error')) ` +
-        `OR EXISTS (SELECT 1 FROM tasks t_c WHERE t_c.context_id = tasks.context_id AND t_c.source = 'coordinator' AND json_extract(t_c.params_json, '$.coordinator.round') = 1 AND json_extract(t_c.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'failed'))` +
-        `)`
-      );
+      ctxClauses.push(`EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED}) AND (${ATTENTION_PRED})`);
     }
     if (titleNeedle) {
       const titlePat = `%${escapeSqlLike(titleNeedle)}%`;
@@ -3844,6 +3844,7 @@ export class TaskService {
             playbook_id: r.playbook_id ?? null,
             playbook_name: r.playbook_name || "",
             current_step_index: r.current_step_index,
+            is_dag: r.is_dag,
             total_steps: r.total_steps,
             current_step_name: r.current_step_name,
           });

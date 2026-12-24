@@ -8,7 +8,406 @@ import { getAgentQueueDepthMap } from "../core/hub-health.mjs";
 import { hydrateTaskMessages } from "../core/task-present.mjs";
 import { isScriptWorker, normalizeScriptApprovalPolicy } from "../core/script-worker.mjs";
 import { serializeOAuthGrantSummary } from "../store/db.mjs";
-import { parseJson, serializeMessage } from "../store/serialize.mjs";
+import { parseJson, serializeMessage, serializeTaskSummary, TASK_SUMMARY_SELECT_COLS, serializeWorkflowRun } from "../store/serialize.mjs";
+
+const THREAD_SNAPSHOT_CAP = 200;
+const PENDING_ACTION_PER_STATE_CAP = 100;
+const PENDING_CONFIRM_PER_STATE_CAP = 60;
+const ACTIVE_TASKS_CAP = 100;
+const ATTENTION_FAILED_CAP = 50;
+const PENDING_PAGE_MAX_LIMIT = 100;
+
+// 与 task-present.mjs / thread-view-model.js 对齐的有效回执 SQL 判定（用于 has_effective_completion 与首页 empty_receipt_count）。
+const EFFECTIVE_RECEIPT_SQL = `
+  (
+    tasks.receipt_json IS NOT NULL AND json_valid(tasks.receipt_json) AND (
+      TRIM(COALESCE(json_extract(tasks.receipt_json, '$.summary'), '')) != ''
+      OR TRIM(COALESCE(json_extract(tasks.receipt_json, '$.text'), '')) != ''
+      OR (json_type(tasks.receipt_json, '$.attachments') = 'array' AND json_array_length(json_extract(tasks.receipt_json, '$.attachments')) > 0)
+      OR (json_type(tasks.receipt_json, '$.deliverables') = 'array' AND json_array_length(json_extract(tasks.receipt_json, '$.deliverables')) > 0)
+      OR (json_type(tasks.receipt_json, '$.transfer') = 'object' AND (
+        TRIM(COALESCE(json_extract(tasks.receipt_json, '$.transfer.summary'), '')) != ''
+        OR (json_type(tasks.receipt_json, '$.transfer.artifacts') = 'array' AND json_array_length(json_extract(tasks.receipt_json, '$.transfer.artifacts')) > 0)
+        OR (json_type(tasks.receipt_json, '$.transfer.open_questions') = 'array' AND json_array_length(json_extract(tasks.receipt_json, '$.transfer.open_questions')) > 0)
+        OR (json_type(tasks.receipt_json, '$.transfer.data') = 'object' AND json_extract(tasks.receipt_json, '$.transfer.data') != '{}')
+      ))
+      OR (json_type(tasks.receipt_json, '$.data') = 'array' AND json_array_length(json_extract(tasks.receipt_json, '$.data')) > 0)
+      OR (json_type(tasks.receipt_json, '$.data') = 'object' AND EXISTS (
+        SELECT 1 FROM json_each(json_extract(tasks.receipt_json, '$.data')) AS je
+        WHERE je.key NOT IN ('worker_key', 'session_id', 'requested_model', 'actual_model', 'thinking_level', 'effective_thinking', 'workspace')
+          AND je.type != 'null'
+          AND NOT (je.type = 'text' AND TRIM(CAST(je.value AS TEXT)) = '')
+          AND NOT (je.type = 'array' AND json_array_length(je.value) = 0)
+          AND NOT (je.type = 'object' AND je.value = '{}')
+      ))
+      OR (
+        json_valid(tasks.params_json)
+        AND json_type(tasks.params_json, '$.receipt_schema') = 'object'
+        AND json_type(tasks.receipt_json, '$.data') IS NOT NULL
+        AND json_type(tasks.receipt_json, '$.data') NOT IN ('object', 'array')
+      )
+    )
+  )
+  OR EXISTS (SELECT 1 FROM messages m_rec WHERE m_rec.task_id = tasks.id AND m_rec.kind = 'receipt' AND TRIM(m_rec.body) != '')
+`;
+
+function _queryEmptyReceiptCountsByContext(store, contextIds = []) {
+  const counts = new Map();
+  const ids = [...new Set(contextIds.filter(Boolean).map(String))];
+  const CHUNK_SIZE = 100;
+  for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+    const slice = ids.slice(i, i + CHUNK_SIZE);
+    const ph = slice.map(() => "?").join(",");
+    const rows = _storeStmtForIn(
+      store,
+      `SELECT context_id, COUNT(*) AS cnt
+       FROM tasks
+       WHERE context_id IN (${ph})
+         AND state = 'completed'
+         AND COALESCE((${EFFECTIVE_RECEIPT_SQL}), 0) = 0
+         AND NOT (
+           source = 'coordinator'
+           AND json_valid(params_json)
+           AND COALESCE(json_extract(params_json, '$.coordinator.enabled'), 0) = 1
+           AND EXISTS (
+             SELECT 1 FROM tasks t_later
+             WHERE t_later.context_id = tasks.context_id
+               AND t_later.source = 'coordinator'
+               AND json_valid(t_later.params_json)
+               AND COALESCE(json_extract(t_later.params_json, '$.coordinator.root_task_id'), t_later.id)
+                 = COALESCE(json_extract(tasks.params_json, '$.coordinator.root_task_id'), tasks.id)
+               AND (
+                 t_later.created_at > tasks.created_at
+                 OR (t_later.created_at = tasks.created_at AND t_later.rowid > tasks.rowid)
+               )
+           )
+         )
+       GROUP BY context_id`,
+      slice.length
+    ).all(...slice);
+    for (const r of rows) {
+      counts.set(r.context_id, Number(r.cnt || 0));
+    }
+  }
+  return counts;
+}
+
+// 过滤掉已被运行中/已完成负责人链吸收的子任务失败，以及已由 paused_error 流程卡片承接的步骤失败，保持与任务记录页一致。
+const ATTENTION_FAILED_WHERE_SQL = `
+  state IN ('failed', 'rejected')
+  AND resolved_at IS NULL
+  AND NOT (
+    source = 'coordinator_subtask'
+    AND EXISTS (
+      SELECT 1 FROM tasks t_ca
+      WHERE json_valid(t_ca.params_json)
+        AND (
+          (json_valid(tasks.params_json)
+            AND json_extract(tasks.params_json, '$._coord_subtask.root_task_id') IS NOT NULL
+            AND t_ca.id = json_extract(tasks.params_json, '$._coord_subtask.root_task_id'))
+          OR ((NOT json_valid(tasks.params_json)
+            OR json_extract(tasks.params_json, '$._coord_subtask.root_task_id') IS NULL)
+            AND t_ca.context_id = tasks.context_id
+            AND t_ca.source = 'coordinator'
+            AND json_extract(t_ca.params_json, '$.coordinator.enabled') = 1
+            AND json_extract(t_ca.params_json, '$.coordinator.round') = 1)
+        )
+        AND json_extract(t_ca.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'completed')
+    )
+  )
+  AND NOT (
+    run_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM workflow_runs wr_pe
+      WHERE wr_pe.id = tasks.run_id
+        AND wr_pe.status = 'paused_error'
+    )
+  )
+`;
+
+function _encodePendingCursor(ts, id) {
+  if (!id || !Number.isFinite(Number(ts))) return null;
+  return Buffer.from(JSON.stringify({ t: Math.trunc(Number(ts)), i: String(id) }), "utf8").toString("base64url");
+}
+
+function _decodePendingCursor(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  try {
+    const obj = JSON.parse(Buffer.from(s, "base64url").toString("utf8"));
+    const t = Number(obj?.t);
+    const i = String(obj?.i || "").trim();
+    if (!Number.isFinite(t) || !i) return null;
+    return { t: Math.trunc(t), i };
+  } catch {
+    return null;
+  }
+}
+
+function _queryTaskSummaryRows(store, sql, args = []) {
+  return _storeStmt(store, sql).all(...args).map((r) => serializeTaskSummary(r));
+}
+
+function _queryPendingActionTasks(store, state, { limit = PENDING_ACTION_PER_STATE_CAP, cursor = null } = {}) {
+  const safeLimit = Math.min(Math.max(Math.trunc(Number(limit || PENDING_ACTION_PER_STATE_CAP)), 1), PENDING_PAGE_MAX_LIMIT);
+  const decoded = _decodePendingCursor(cursor);
+  const cursorClause = decoded ? "AND (created_at > ? OR (created_at = ? AND id > ?))" : "";
+  const args = decoded ? [String(state), decoded.t, decoded.t, decoded.i, safeLimit + 1] : [String(state), safeLimit + 1];
+  const rows = _queryTaskSummaryRows(
+    store,
+    `SELECT ${TASK_SUMMARY_SELECT_COLS} FROM tasks WHERE state = ? ${cursorClause} ORDER BY created_at ASC, id ASC LIMIT ?`,
+    args
+  );
+  const hasMore = rows.length > safeLimit;
+  const items = hasMore ? rows.slice(0, safeLimit) : rows;
+  const last = items[items.length - 1] || null;
+  return {
+    items,
+    hasMore,
+    nextCursor: hasMore && last ? _encodePendingCursor(last.created_at, last.id) : null,
+  };
+}
+
+function _hydratePendingActionTasks(store, pendingActionTasks = []) {
+  if (!pendingActionTasks.length) return [];
+  const CHUNK_SIZE = 100;
+  const attByTaskId = new Map();
+  const hydrateSourceByTaskId = new Map();
+  const msgsByTaskId = new Map();
+  for (let i = 0; i < pendingActionTasks.length; i += CHUNK_SIZE) {
+    const slice = pendingActionTasks.slice(i, i + CHUNK_SIZE);
+    const actionIds = slice.map((t) => t.id);
+    const ph = actionIds.map(() => "?").join(",");
+    const attRows = _storeStmtForIn(
+      store,
+      `SELECT id, attachments_json, input_text, receipt_json FROM tasks WHERE id IN (${ph})`,
+      actionIds.length
+    ).all(...actionIds);
+    for (const r of attRows) {
+      const parsed = parseJson(r.attachments_json, []);
+      attByTaskId.set(r.id, Array.isArray(parsed) ? parsed : []);
+      hydrateSourceByTaskId.set(r.id, {
+        input_text: r.input_text || "",
+        receipt: r.receipt_json ? parseJson(r.receipt_json, null) : null,
+      });
+    }
+    const msgRows = _storeStmtForIn(
+      store,
+      `SELECT * FROM messages WHERE task_id IN (${ph}) ORDER BY id ASC`,
+      actionIds.length
+    ).all(...actionIds);
+    for (const r of msgRows) {
+      const m = serializeMessage(r);
+      let arr = msgsByTaskId.get(m.task_id);
+      if (!arr) {
+        arr = [];
+        msgsByTaskId.set(m.task_id, arr);
+      }
+      arr.push(m);
+    }
+  }
+  return pendingActionTasks.map((t) => {
+    const src = hydrateSourceByTaskId.get(t.id);
+    const hydrateTask = src
+      ? { ...t, input_text: src.input_text, receipt: src.receipt ?? t.receipt }
+      : t;
+    return {
+      ...t,
+      attachments: attByTaskId.get(t.id) || [],
+      messages: hydrateTaskMessages(hydrateTask, msgsByTaskId.get(t.id) || []),
+    };
+  });
+}
+
+function _queryPendingConfirmRuns(store, status, { limit = PENDING_CONFIRM_PER_STATE_CAP, cursor = null } = {}) {
+  const safeLimit = Math.min(Math.max(Math.trunc(Number(limit || PENDING_CONFIRM_PER_STATE_CAP)), 1), PENDING_PAGE_MAX_LIMIT);
+  const decoded = _decodePendingCursor(cursor);
+  const cursorClause = decoded ? "AND (updated_at > ? OR (updated_at = ? AND id > ?))" : "";
+  const args = decoded ? [String(status), decoded.t, decoded.t, decoded.i, safeLimit + 1] : [String(status), safeLimit + 1];
+  const rows = _storeStmt(
+    store,
+    `SELECT * FROM workflow_runs WHERE status = ? ${cursorClause} ORDER BY updated_at ASC, id ASC LIMIT ?`
+  ).all(...args).map((r) => serializeWorkflowRun(r));
+  const hasMore = rows.length > safeLimit;
+  const items = hasMore ? rows.slice(0, safeLimit) : rows;
+  const last = items[items.length - 1] || null;
+  return {
+    items,
+    hasMore,
+    nextCursor: hasMore && last ? _encodePendingCursor(last.updated_at, last.id) : null,
+  };
+}
+
+function _hydratePendingConfirmRuns(store, confirmRuns = []) {
+  if (!confirmRuns.length) return [];
+  const confirmTaskIds = [
+    ...new Set(
+      confirmRuns.flatMap((r) => {
+        const curState = r.step_states?.[r.current_step_index];
+        return Array.isArray(curState?.task_ids) ? curState.task_ids : [];
+      })
+    ),
+  ];
+  const confirmTaskMap = new Map();
+  const CHUNK_SIZE = 100;
+  for (let i = 0; i < confirmTaskIds.length; i += CHUNK_SIZE) {
+    const slice = confirmTaskIds.slice(i, i + CHUNK_SIZE);
+    const ph = slice.map(() => "?").join(",");
+    const rows = _storeStmtForIn(store, `SELECT * FROM tasks WHERE id IN (${ph})`, slice.length).all(...slice);
+    for (const row of rows) {
+      const parsedReceipt = parseJson(row.receipt_json, null);
+      const parsedAtts = parseJson(row.attachments_json, []);
+      confirmTaskMap.set(row.id, {
+        id: row.id,
+        to_agent_id: row.to_agent_id,
+        state: row.state,
+        receipt: parsedReceipt,
+        error_message: row.error_message || null,
+        attachments: Array.isArray(parsedAtts) ? parsedAtts : [],
+      });
+    }
+  }
+
+  return confirmRuns.map((r) => {
+    const curIdx = Number(r.current_step_index ?? 0);
+    const curState = r.step_states?.[curIdx] || null;
+    const stepTasks = (curState?.task_ids || [])
+      .map((id) => confirmTaskMap.get(id))
+      .filter(Boolean)
+      .map((t) => {
+        const rawText = String(t.receipt?.text || "");
+        const truncatedText = rawText.length > 2400 ? rawText.slice(0, 2400) : rawText;
+        return {
+          id: t.id,
+          to_agent_id: t.to_agent_id,
+          state: t.state,
+          receipt: t.receipt
+            ? {
+                // 仅传递失败分类所需字段，完整技术证据保留在任务详情。
+                ...(t.receipt.meta?.error_class ? { meta: {
+                  error_class: t.receipt.meta.error_class,
+                  error_provider: t.receipt.meta.error_provider,
+                  reset_at: t.receipt.meta.reset_at,
+                  estimated: t.receipt.meta.estimated === true,
+                } } : {}),
+                summary: String(t.receipt.summary || "").slice(0, 600),
+                text: truncatedText,
+                ...(rawText.length > 2400 ? { text_truncated: true } : {}),
+                attachments: t.receipt.attachments || [],
+              }
+            : null,
+          error_message: t.error_message || null,
+          attachments: t.attachments || [],
+        };
+      });
+    return {
+      id: r.id,
+      context_id: r.context_id,
+      playbook_id: r.playbook_id ?? null,
+      playbook_name: r.playbook_name || "",
+      title: r.title,
+      status: r.status,
+      current_step_index: curIdx,
+      error_message: r.error_message || null,
+      updated_at: r.updated_at,
+      created_at: r.created_at,
+      is_dag: (r.steps || []).some((step) => Array.isArray(step?.depends_on)),
+      steps: (r.steps || []).map((s) => ({ key: s.key, name: s.name, mode: s.mode, agents: s.agents })),
+      step_states: (r.step_states || []).map((ss, idx) => ({
+        index: ss.index ?? idx,
+        key: ss.key,
+        name: ss.name,
+        status: ss.status,
+        round: ss.round || 0,
+        gate_blocked: Boolean(ss.gate_blocked),
+        task_ids: ss.task_ids || [],
+        error: ss.error || "",
+        ...(idx === curIdx && ss.summary ? { summary: String(ss.summary).slice(0, 2400) } : {}),
+      })),
+      step_tasks: stepTasks,
+    };
+  });
+}
+
+function _queryAttentionFailedTasks(store, { limit = ATTENTION_FAILED_CAP, cursor = null } = {}) {
+  const safeLimit = Math.min(Math.max(Math.trunc(Number(limit || ATTENTION_FAILED_CAP)), 1), PENDING_PAGE_MAX_LIMIT);
+  const decoded = _decodePendingCursor(cursor);
+  const cursorClause = decoded ? "AND (updated_at < ? OR (updated_at = ? AND id < ?))" : "";
+  const args = decoded ? [decoded.t, decoded.t, decoded.i, safeLimit + 1] : [safeLimit + 1];
+  const rows = _queryTaskSummaryRows(
+    store,
+    `SELECT ${TASK_SUMMARY_SELECT_COLS} FROM tasks WHERE ${ATTENTION_FAILED_WHERE_SQL} ${cursorClause} ORDER BY updated_at DESC, id DESC LIMIT ?`,
+    args
+  );
+  const hasMore = rows.length > safeLimit;
+  const items = hasMore ? rows.slice(0, safeLimit) : rows;
+  const last = items[items.length - 1] || null;
+  return {
+    items,
+    hasMore,
+    nextCursor: hasMore && last ? _encodePendingCursor(last.updated_at, last.id) : null,
+  };
+}
+
+function _queryActiveTasks(store, { limit = ACTIVE_TASKS_CAP } = {}) {
+  const safeLimit = Math.min(Math.max(Math.trunc(Number(limit || ACTIVE_TASKS_CAP)), 1), PENDING_PAGE_MAX_LIMIT);
+  return _queryTaskSummaryRows(
+    store,
+    `SELECT ${TASK_SUMMARY_SELECT_COLS} FROM tasks WHERE state IN ('working', 'submitted') ORDER BY updated_at DESC, id DESC LIMIT ?`,
+    [safeLimit]
+  );
+}
+
+// 机主只读有界分页接口：当首页待办超过快照窗口时按游标继续查看，不改权限、不改状态、不触水位。
+export function queryStatePendingPage(store, { kind = "", state = "", limit = 50, cursor = null } = {}) {
+  const normKind = String(kind || "").trim().toLowerCase();
+  const safeLimit = Math.min(Math.max(Math.trunc(Number(limit || 50)), 1), PENDING_PAGE_MAX_LIMIT);
+  if (normKind === "actions") {
+    const allowedState = state === "input-required" ? "input-required" : "auth-required";
+    const total = Number(
+      _storeStmt(store, "SELECT COUNT(*) AS cnt FROM tasks WHERE state = ?").get(allowedState)?.cnt || 0
+    );
+    const page = _queryPendingActionTasks(store, allowedState, { limit: safeLimit, cursor });
+    return {
+      kind: "actions",
+      state: allowedState,
+      items: _hydratePendingActionTasks(store, page.items),
+      total,
+      has_more: page.hasMore,
+      next_cursor: page.nextCursor,
+    };
+  }
+  if (normKind === "confirms") {
+    const allowedStatus = state === "paused_error" ? "paused_error" : "waiting_confirm";
+    const total = Number(
+      _storeStmt(store, "SELECT COUNT(*) AS cnt FROM workflow_runs WHERE status = ?").get(allowedStatus)?.cnt || 0
+    );
+    const page = _queryPendingConfirmRuns(store, allowedStatus, { limit: safeLimit, cursor });
+    return {
+      kind: "confirms",
+      state: allowedStatus,
+      items: _hydratePendingConfirmRuns(store, page.items),
+      total,
+      has_more: page.hasMore,
+      next_cursor: page.nextCursor,
+    };
+  }
+  if (normKind === "unresolved_failed") {
+    const total = Number(
+      _storeStmt(store, `SELECT COUNT(*) AS cnt FROM tasks WHERE ${ATTENTION_FAILED_WHERE_SQL}`).get()?.cnt || 0
+    );
+    const page = _queryAttentionFailedTasks(store, { limit: safeLimit, cursor });
+    return {
+      kind: "unresolved_failed",
+      state: "failed",
+      items: page.items,
+      total,
+      has_more: page.hasMore,
+      next_cursor: page.nextCursor,
+    };
+  }
+  return null;
+}
 
 function _storeStmt(store, sql) {
   return typeof store.stmt === "function" ? store.stmt(sql) : store.db.prepare(sql);
@@ -217,9 +616,8 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
   }));
 
   const tasks = store.listTasks({ limit: 300, summaryOnly: true });
-  // 查询层分池 200 条快照：按手动线程、活跃/待处理/异常定时线程、常规已完成定时线程分层取数，
-  // 即使定时任务超过 300 条也绝不把手动协作记录冲出主视图窗口；同时用全库 SQL 精确统计今日定时成功数。
-  const THREAD_SNAPSHOT_CAP = 200;
+  // 查询层分池 200 条快照：先拉取手动活跃/待办/异常线程，再补普通手动线程与定时线程，
+  // 即使历史任务或定时任务超过 200/300 条也绝不把待审批、进行中或异常协作冲出主视图窗口；同时用全库 SQL 精确统计完整性标记。
   const isThreadActiveOrAbnormal = (th) => {
     const st = th.states || {};
     const hasActive = Boolean(
@@ -244,23 +642,33 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     return { hasActive, hasPending, hasAbnormal };
   };
 
+  const manualAttentionThreads = taskService.listThreads({
+    limit: 100,
+    includeTasks: false,
+    scheduledFilter: "manual_attention",
+  });
   const manualThreads = taskService.listThreads({
     limit: THREAD_SNAPSHOT_CAP,
     includeTasks: false,
     scheduledFilter: "manual",
   });
   const scheduledAttentionRaw = taskService.listThreads({
-    limit: 100,
+    limit: 101,
     includeTasks: false,
     scheduledFilter: "scheduled_attention",
   });
+  const scheduledAttentionTruncated = scheduledAttentionRaw.length > 100;
+  const scheduledAttentionList = scheduledAttentionTruncated ? scheduledAttentionRaw.slice(0, 100) : scheduledAttentionRaw;
 
   const priorityMap = new Map();
-  for (const th of manualThreads) {
+  for (const th of manualAttentionThreads) {
     priorityMap.set(th.context_id, th);
   }
+  for (const th of manualThreads) {
+    if (!priorityMap.has(th.context_id)) priorityMap.set(th.context_id, th);
+  }
   let scheduledAbnormalCount = 0;
-  for (const th of scheduledAttentionRaw) {
+  for (const th of scheduledAttentionList) {
     const { hasActive, hasPending, hasAbnormal } = isThreadActiveOrAbnormal(th);
     if (hasActive || hasPending || hasAbnormal) {
       if (!priorityMap.has(th.context_id)) priorityMap.set(th.context_id, th);
@@ -268,14 +676,21 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     }
   }
   const priorityThreads = [...priorityMap.values()]
-    .sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0))
+    .sort((a, b) => {
+      const aUrgent = isThreadActiveOrAbnormal(a);
+      const bUrgent = isThreadActiveOrAbnormal(b);
+      const aRank = (aUrgent.hasPending ? 0 : aUrgent.hasActive ? 1 : aUrgent.hasAbnormal ? 2 : 3);
+      const bRank = (bUrgent.hasPending ? 0 : bUrgent.hasActive ? 1 : bUrgent.hasAbnormal ? 2 : 3);
+      if (aRank !== bRank) return aRank - bRank;
+      return Number(b.updated_at || 0) - Number(a.updated_at || 0);
+    })
     .slice(0, THREAD_SNAPSHOT_CAP);
 
   const remainingSlots = Math.max(0, THREAD_SNAPSHOT_CAP - priorityThreads.length);
   const routineScheduledThreads = [];
   if (remainingSlots > 0) {
     const schedCandidates = taskService.listThreads({
-      limit: Math.min(300, remainingSlots + scheduledAttentionRaw.length),
+      limit: Math.min(300, remainingSlots + scheduledAttentionList.length),
       includeTasks: false,
       scheduledFilter: "scheduled",
     });
@@ -287,9 +702,17 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     }
   }
 
-  const threads = [...priorityThreads, ...routineScheduledThreads].sort(
+  const rawThreads = [...priorityThreads, ...routineScheduledThreads].sort(
     (a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0)
   );
+  const emptyReceiptCountByCtx = _queryEmptyReceiptCountsByContext(
+    store,
+    rawThreads.map((th) => th.context_id)
+  );
+  const threads = rawThreads.map((th) => ({
+    ...th,
+    empty_receipt_count: emptyReceiptCountByCtx.get(th.context_id) || 0,
+  }));
 
   const todayStart = new Date(now);
   todayStart.setHours(0, 0, 0, 0);
@@ -342,6 +765,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
   const scheduledSummary = {
     today_ok_count: scheduledTodayOkCount,
     abnormal_count: scheduledAbnormalCount,
+    ...(scheduledAttentionTruncated ? { attention_truncated: true } : {}),
   };
 
   // 全库精准 24h KPI 统计（走状态/部分覆盖索引，不受 300 条展示窗口截断影响）。
@@ -351,8 +775,10 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     "SELECT state, COUNT(*) AS cnt FROM tasks WHERE state IN ('submitted', 'working', 'input-required', 'auth-required') GROUP BY state"
   ).all();
   const activeMap = new Map(activeStateRows.map((r) => [r.state, Number(r.cnt || 0)]));
+  const authTotal = activeMap.get("auth-required") || 0;
+  const inputTotal = activeMap.get("input-required") || 0;
   const runningCount = (activeMap.get("working") || 0) + (activeMap.get("submitted") || 0);
-  const activeCount = runningCount + (activeMap.get("input-required") || 0) + (activeMap.get("auth-required") || 0);
+  const activeCount = runningCount + authTotal + inputTotal;
   const completed24h = Number(
     _storeStmt(
       store,
@@ -382,49 +808,36 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     failed_unresolved_total: failedUnresolvedTotal,
   };
 
-  const pendingActionTasks = tasks.filter((t) => t.state === "auth-required" || t.state === "input-required");
-  let pendingActions = [];
-  if (pendingActionTasks.length > 0) {
-    const actionIds = pendingActionTasks.map((t) => t.id);
-    const ph = actionIds.map(() => "?").join(",");
-    const attByTaskId = new Map();
-    const hydrateSourceByTaskId = new Map();
-    const attRows = _storeStmtForIn(
+  // 独立按状态读取待审批与待回复，避免被最近 300 条已完成任务挤出窗口，且两类状态互不抢占配额。
+  const authPendingPage = _queryPendingActionTasks(store, "auth-required", { limit: PENDING_ACTION_PER_STATE_CAP });
+  const inputPendingPage = _queryPendingActionTasks(store, "input-required", { limit: PENDING_ACTION_PER_STATE_CAP });
+  const pendingActions = _hydratePendingActionTasks(store, [...authPendingPage.items, ...inputPendingPage.items]);
+
+  // 独立查询未过窗口的进行中与需关注异常任务（已排除负责人链吸收的子任务和 paused_error 步骤重复项）。
+  const activeTasks = _queryActiveTasks(store, { limit: ACTIVE_TASKS_CAP });
+  const attentionFailedTotal = Number(
+    _storeStmt(store, `SELECT COUNT(*) AS cnt FROM tasks WHERE ${ATTENTION_FAILED_WHERE_SQL}`).get()?.cnt || 0
+  );
+  const attentionFailedPage = _queryAttentionFailedTasks(store, { limit: ATTENTION_FAILED_CAP });
+
+  const totalTasksCount = Number(_storeStmt(store, "SELECT COUNT(*) AS cnt FROM tasks").get()?.cnt || 0);
+  const threadsTotalCount = Number(_storeStmt(store, "SELECT COUNT(DISTINCT context_id) AS cnt FROM tasks").get()?.cnt || 0);
+  const hasWorkflowHistory = Boolean(_storeStmt(store, "SELECT 1 FROM workflow_runs LIMIT 1").get());
+  const hasEffectiveCompletion = Boolean(
+    _storeStmt(
       store,
-      `SELECT id, attachments_json, input_text, receipt_json FROM tasks WHERE id IN (${ph})`,
-      actionIds.length
-    ).all(...actionIds);
-    for (const r of attRows) {
-      const parsed = parseJson(r.attachments_json, []);
-      attByTaskId.set(r.id, Array.isArray(parsed) ? parsed : []);
-      hydrateSourceByTaskId.set(r.id, {
-        input_text: r.input_text || "",
-        receipt: r.receipt_json ? parseJson(r.receipt_json, null) : null,
-      });
-    }
-    const msgsByTaskId = new Map();
-    const msgRows = _storeStmtForIn(store, `SELECT * FROM messages WHERE task_id IN (${ph}) ORDER BY id ASC`, actionIds.length).all(...actionIds);
-    for (const r of msgRows) {
-      const m = serializeMessage(r);
-      let arr = msgsByTaskId.get(m.task_id);
-      if (!arr) {
-        arr = [];
-        msgsByTaskId.set(m.task_id, arr);
-      }
-      arr.push(m);
-    }
-    pendingActions = pendingActionTasks.map((t) => {
-      const src = hydrateSourceByTaskId.get(t.id);
-      const hydrateTask = src
-        ? { ...t, input_text: src.input_text, receipt: src.receipt ?? t.receipt }
-        : t;
-      return {
-        ...t,
-        attachments: attByTaskId.get(t.id) || [],
-        messages: hydrateTaskMessages(hydrateTask, msgsByTaskId.get(t.id) || []),
-      };
-    });
-  }
+      `SELECT 1 FROM tasks
+       WHERE state = 'completed'
+         AND (${EFFECTIVE_RECEIPT_SQL})
+       LIMIT 1`
+    ).get()
+  );
+  const completedSampleCount = Number(
+    _storeStmt(store, "SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM tasks WHERE state = 'completed' LIMIT 2)").get()?.cnt || 0
+  );
+  const hasOlderHistory = Boolean(
+    _storeStmt(store, "SELECT 1 FROM tasks WHERE created_at < ? LIMIT 1").get(cutoff24h)
+  );
   const scheduleList = schedules
     ? schedules.listWithStatus(null, now, { devices: devicesRaw, agents: agentsRaw })
     : [];
@@ -447,6 +860,7 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
       title: r.title,
       status: r.status,
       current_step_index: curIdx,
+      is_dag: steps.some((step) => Array.isArray(step?.depends_on)),
       total_steps: steps.length,
       current_step_name: steps[curIdx]?.name || "",
       created_at: r.created_at,
@@ -454,99 +868,87 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     };
   });
 
-  // 独立按待确认/受阻状态查询，避免最近已完成的大量历史 run 把待处理卡片挤出前 60 条窗口
-  const confirmRuns =
-    typeof store.listWorkflowRuns === "function"
-      ? store.listWorkflowRuns({ states: ["waiting_confirm", "paused_error"], limit: 60 })
-      : [];
-  const confirmTaskIds = [
-    ...new Set(
-      confirmRuns.flatMap((r) => {
-        const curState = r.step_states?.[r.current_step_index];
-        return Array.isArray(curState?.task_ids) ? curState.task_ids : [];
-      })
-    ),
-  ];
-  const confirmTaskMap = new Map();
-  if (confirmTaskIds.length) {
-    const ph = confirmTaskIds.map(() => "?").join(",");
-    const rows = _storeStmtForIn(store, `SELECT * FROM tasks WHERE id IN (${ph})`, confirmTaskIds.length).all(...confirmTaskIds);
-    for (const row of rows) {
-      const parsedReceipt = (() => {
-        try {
-          return row.receipt_json ? JSON.parse(row.receipt_json) : null;
-        } catch {
-          return null;
-        }
-      })();
-      const parsedAtts = (() => {
-        try {
-          return JSON.parse(row.attachments_json || "[]");
-        } catch {
-          return [];
-        }
-      })();
-      confirmTaskMap.set(row.id, {
-        id: row.id,
-        to_agent_id: row.to_agent_id,
-        state: row.state,
-        receipt: parsedReceipt,
-        error_message: row.error_message || null,
-        attachments: Array.isArray(parsedAtts) ? parsedAtts : [],
-      });
-    }
-  }
+  // 独立按 waiting_confirm / paused_error 分池查询，避免 60+ 历史已完成 run 或报错 run 互相挤占窗口。
+  const wfPendingCountRows = _storeStmt(
+    store,
+    "SELECT status, COUNT(*) AS cnt FROM workflow_runs WHERE status IN ('waiting_confirm', 'paused_error') GROUP BY status"
+  ).all();
+  const wfPendingCountMap = new Map(wfPendingCountRows.map((r) => [r.status, Number(r.cnt || 0)]));
+  const waitingConfirmTotal = wfPendingCountMap.get("waiting_confirm") || 0;
+  const pausedErrorTotal = wfPendingCountMap.get("paused_error") || 0;
+  const waitingConfirmPage = _queryPendingConfirmRuns(store, "waiting_confirm", { limit: PENDING_CONFIRM_PER_STATE_CAP });
+  const pausedErrorPage = _queryPendingConfirmRuns(store, "paused_error", { limit: PENDING_CONFIRM_PER_STATE_CAP });
+  const pendingConfirms = _hydratePendingConfirmRuns(store, [...waitingConfirmPage.items, ...pausedErrorPage.items]);
 
-  const pendingConfirms = confirmRuns.map((r) => {
-    const curIdx = Number(r.current_step_index ?? 0);
-    const curState = r.step_states?.[curIdx] || null;
-    const stepTasks = (curState?.task_ids || [])
-      .map((id) => confirmTaskMap.get(id))
-      .filter(Boolean)
-      .map((t) => {
-        const rawText = String(t.receipt?.text || "");
-        const truncatedText = rawText.length > 2400 ? rawText.slice(0, 2400) : rawText;
-        return {
-          id: t.id,
-          to_agent_id: t.to_agent_id,
-          state: t.state,
-          receipt: t.receipt
-            ? {
-                summary: String(t.receipt.summary || "").slice(0, 600),
-                text: truncatedText,
-                ...(rawText.length > 2400 ? { text_truncated: true } : {}),
-                attachments: t.receipt.attachments || [],
-              }
-            : null,
-          error_message: t.error_message || null,
-          attachments: t.attachments || [],
-        };
-      });
-    return {
-      id: r.id,
-      context_id: r.context_id,
-      playbook_id: r.playbook_id ?? null,
-      playbook_name: r.playbook_name || "",
-      title: r.title,
-      status: r.status,
-      current_step_index: curIdx,
-      error_message: r.error_message || null,
-      updated_at: r.updated_at,
-      created_at: r.created_at,
-      steps: (r.steps || []).map((s) => ({ key: s.key, name: s.name, mode: s.mode, agents: s.agents })),
-      step_states: (r.step_states || []).map((ss, idx) => ({
-        index: ss.index ?? idx,
-        key: ss.key,
-        name: ss.name,
-        status: ss.status,
-        round: ss.round || 0,
-        task_ids: ss.task_ids || [],
-        error: ss.error || "",
-        ...(idx === curIdx && ss.summary ? { summary: String(ss.summary).slice(0, 2400) } : {}),
-      })),
-      step_tasks: stepTasks,
-    };
-  });
+  const pendingContextTotal = Number(
+    _storeStmt(
+      store,
+      `SELECT COUNT(*) AS cnt FROM (
+        SELECT context_id FROM tasks WHERE state IN ('auth-required', 'input-required')
+        UNION
+        SELECT context_id FROM workflow_runs WHERE status IN ('waiting_confirm', 'paused_error')
+      )`
+    ).get()?.cnt || 0
+  );
+
+  const stateCompleteness = {
+    tasks_window_limit: 300,
+    tasks_returned: tasks.length,
+    tasks_total: totalTasksCount,
+    tasks_truncated: totalTasksCount > tasks.length,
+    threads_window_limit: THREAD_SNAPSHOT_CAP,
+    threads_returned: threads.length,
+    threads_total: threadsTotalCount,
+    threads_truncated: threadsTotalCount > threads.length,
+    scheduled_attention_truncated: scheduledAttentionTruncated,
+    pending_actions: {
+      auth_total: authTotal,
+      auth_returned: authPendingPage.items.length,
+      auth_truncated: authPendingPage.hasMore || authTotal > authPendingPage.items.length,
+      auth_next_cursor: authPendingPage.nextCursor,
+      input_total: inputTotal,
+      input_returned: inputPendingPage.items.length,
+      input_truncated: inputPendingPage.hasMore || inputTotal > inputPendingPage.items.length,
+      input_next_cursor: inputPendingPage.nextCursor,
+      total: authTotal + inputTotal,
+      returned: pendingActions.length,
+      truncated: authTotal > authPendingPage.items.length || inputTotal > inputPendingPage.items.length,
+      per_state_limit: PENDING_ACTION_PER_STATE_CAP,
+    },
+    pending_confirms: {
+      waiting_confirm_total: waitingConfirmTotal,
+      waiting_confirm_returned: waitingConfirmPage.items.length,
+      waiting_confirm_truncated: waitingConfirmPage.hasMore || waitingConfirmTotal > waitingConfirmPage.items.length,
+      waiting_confirm_next_cursor: waitingConfirmPage.nextCursor,
+      paused_error_total: pausedErrorTotal,
+      paused_error_returned: pausedErrorPage.items.length,
+      paused_error_truncated: pausedErrorPage.hasMore || pausedErrorTotal > pausedErrorPage.items.length,
+      paused_error_next_cursor: pausedErrorPage.nextCursor,
+      total: waitingConfirmTotal + pausedErrorTotal,
+      returned: pendingConfirms.length,
+      truncated: waitingConfirmTotal > waitingConfirmPage.items.length || pausedErrorTotal > pausedErrorPage.items.length,
+      per_state_limit: PENDING_CONFIRM_PER_STATE_CAP,
+    },
+    active_tasks: {
+      total: runningCount,
+      returned: activeTasks.length,
+      truncated: runningCount > activeTasks.length,
+      limit: ACTIVE_TASKS_CAP,
+    },
+    attention_failed: {
+      total: attentionFailedTotal,
+      returned: attentionFailedPage.items.length,
+      truncated: attentionFailedPage.hasMore || attentionFailedTotal > attentionFailedPage.items.length,
+      next_cursor: attentionFailedPage.nextCursor,
+      limit: ATTENTION_FAILED_CAP,
+    },
+    pending_context_total: pendingContextTotal,
+    has_history: totalTasksCount > 0 || hasWorkflowHistory || scheduleList.length > 0,
+    has_effective_completion: hasEffectiveCompletion,
+    has_workflow_history: hasWorkflowHistory,
+    has_existing_usage: hasEffectiveCompletion || hasWorkflowHistory || completedSampleCount >= 2 || hasOlderHistory,
+    schedules_total: scheduleList.length,
+  };
 
   return {
     seq: broker.currentSeq(),
@@ -563,6 +965,9 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     task_stats: taskStats,
     threads,
     pending_actions: pendingActions,
+    active_tasks: activeTasks,
+    attention_failed_tasks: attentionFailedPage.items,
+    state_completeness: stateCompleteness,
     playbooks,
     workflow_runs: workflowRuns,
     pending_confirms: pendingConfirms,

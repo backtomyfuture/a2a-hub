@@ -6,7 +6,6 @@ export const store = {
   templates: [],
   workerPresets: [],
   activeTab: "home",
-  homeTaskFilter: "all",
   agentFilter: "all",
   agentSearch: "",
   collapsedDeviceIds: [],

@@ -1,10 +1,21 @@
+// 首页单列视图（PR 3/4 与 PR 7 首次引导）。
+// 取消四格统计卡、右栏、场景模板快捷条与重复离线异常条；
+// 顶部一句话总览 + 按需待办（按协作去重、保留独立审批与附件回复）+ 进行中（≤3）+ 最近完成（≤5）+ 自动化一行。
+
+import { getReliableWorkflowStepTotal, redactSensitiveDisplayText, resolveTaskFailureInfo } from "../thread-view-model.js";
 import { api } from "../api.js";
 import { resetAddModalState } from "../components/add-modal.js";
 import { resetDispatchModalState } from "../components/dispatch-modal.js";
-import { bindTaskActionEvents, renderTaskAuthControls, renderTaskReplyForm } from "../components/task-actions.js";
+import { bindTaskReplyFiles } from "../components/file-upload-list.js";
+import { renderTaskAuthControls, renderTaskReplyForm } from "../components/task-actions.js";
 import { bindWorkflowActionEvents, renderWorkflowActionControls } from "../components/workflow-actions.js";
-import { agentAvatar, agentStatusOf, deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
-import { renderMarkdown, stripMarkdown } from "../markdown.js";
+import {
+  DEFAULT_TEST_PROMPT,
+  buildHomeViewModel,
+  getTaskActionRequestId,
+} from "../home-view-model.js";
+import { agentAvatar, agentStatusOf, uiIcon } from "../icons.js";
+import { renderMarkdown } from "../markdown.js";
 import { setState, store } from "../state.js";
 import {
   actorDisplayName,
@@ -16,99 +27,657 @@ import {
   formatRelativeTime,
   renderAttachmentsBar,
   showToast,
-  agentsInOnlineCount,
-  onlineFractionLabel,
-  sortAgentsForDisplay,
-  sortDevicesForDisplay,
   stateLabel,
   stateTone,
+  uploadFilesToAttachments,
   workflowStatusLabel,
   workflowStatusTone,
 } from "../utils.js";
 
-const homeReplyPendingFiles = new Map();
+const ONBOARDING_SKIP_KEY = "ah_onboarding_skipped";
 
-function renderFirstReceiptGuide({ hasConnectedPeer }) {
-  const step1Class = hasConnectedPeer ? "is-done" : "is-current";
-  const step2Class = hasConnectedPeer ? "is-current" : "is-pending";
+const homeReplyPendingFiles = new Map(); // taskId -> File[]
+const homeReplyDrafts = new Map(); // taskId -> string
+const homeAuthNoteDrafts = new Map(); // taskId -> string
+const homeInFlightKeys = new Set(); // actionKey，跨重渲染防双击
+const homeOnboardingDraft = { targetId: "", prompt: DEFAULT_TEST_PROMPT, touched: false };
+
+let extraPendingActions = [];
+let extraPendingConfirms = [];
+let extraFailedTasks = [];
+let extraPagingState = {
+  gen: 0,
+  loading: false,
+  authCursor: null,
+  inputCursor: null,
+  confirmCursor: null,
+  pausedErrorCursor: null,
+  failedCursor: null,
+  cursorsSeededFromSeq: -1,
+};
+let lastHomeScrollY = 0;
+let lastObservedSeq = null;
+let lastObservedCompletenessKey = "";
+let lastObservedPollConnected = null;
+let onboardingSending = false;
+
+function readOnboardingSkipped() {
+  try {
+    return globalThis.localStorage?.getItem(ONBOARDING_SKIP_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeOnboardingSkipped(val) {
+  try {
+    if (val) globalThis.localStorage?.setItem(ONBOARDING_SKIP_KEY, "1");
+    else globalThis.localStorage?.removeItem(ONBOARDING_SKIP_KEY);
+  } catch {}
+}
+
+export function resetHomePagingCache(comp = null) {
+  extraPendingActions = [];
+  extraPendingConfirms = [];
+  extraFailedTasks = [];
+  extraPagingState = {
+    gen: extraPagingState.gen + 1,
+    loading: false,
+    authCursor: comp?.pending_actions?.auth_next_cursor || null,
+    inputCursor: comp?.pending_actions?.input_next_cursor || null,
+    confirmCursor: comp?.pending_confirms?.waiting_confirm_next_cursor || null,
+    pausedErrorCursor: comp?.pending_confirms?.paused_error_next_cursor || null,
+    failedCursor: comp?.attention_failed?.next_cursor || null,
+    cursorsSeededFromSeq: -1,
+  };
+  lastObservedSeq = null;
+  lastObservedCompletenessKey = "";
+  lastObservedPollConnected = null;
+}
+
+export function clearHomeTransientState() {
+  homeReplyPendingFiles.clear();
+  homeReplyDrafts.clear();
+  homeAuthNoteDrafts.clear();
+  homeInFlightKeys.clear();
+  homeOnboardingDraft.targetId = "";
+  homeOnboardingDraft.prompt = DEFAULT_TEST_PROMPT;
+  homeOnboardingDraft.touched = false;
+  resetHomePagingCache();
+  lastHomeScrollY = 0;
+  onboardingSending = false;
+}
+
+export function saveHomeScrollPosition() {
+  try {
+    if (typeof globalThis.window?.scrollY === "number") {
+      lastHomeScrollY = globalThis.window.scrollY;
+    }
+  } catch {}
+}
+
+export function restoreHomeScrollPosition() {
+  try {
+    if (lastHomeScrollY > 0 && typeof globalThis.window?.scrollTo === "function") {
+      globalThis.window.scrollTo({ top: lastHomeScrollY, behavior: "auto" });
+    }
+  } catch {}
+}
+
+function isStaleOrConflictError(err) {
+  const status = Number(err?.status || 0);
+  const code = String(err?.code || "").toLowerCase();
+  if (status === 404 || status === 409) return true;
+  return /invalid_state|stale_request|already_decided|not_pending|task_not_found|not_found/.test(code);
+}
+
+function buildCompletenessKey(comp) {
+  if (!comp || typeof comp !== "object") return "missing";
+  const pa = comp.pending_actions || {};
+  const pc = comp.pending_confirms || {};
+  const af = comp.attention_failed || {};
+  return [
+    pa.auth_total ?? "",
+    pa.auth_next_cursor ?? "",
+    pa.input_total ?? "",
+    pa.input_next_cursor ?? "",
+    pc.waiting_confirm_total ?? "",
+    pc.waiting_confirm_next_cursor ?? "",
+    pc.paused_error_total ?? "",
+    pc.paused_error_next_cursor ?? "",
+    af.total ?? "",
+    af.next_cursor ?? "",
+  ].join("|");
+}
+
+function seedPagingCursors(comp, seq) {
+  extraPagingState.authCursor = comp?.pending_actions?.auth_next_cursor || null;
+  extraPagingState.inputCursor = comp?.pending_actions?.input_next_cursor || null;
+  extraPagingState.confirmCursor = comp?.pending_confirms?.waiting_confirm_next_cursor || null;
+  extraPagingState.pausedErrorCursor = comp?.pending_confirms?.paused_error_next_cursor || null;
+  extraPagingState.failedCursor = comp?.attention_failed?.next_cursor || null;
+  extraPagingState.cursorsSeededFromSeq = seq;
+}
+
+// 翻页缓存不得跨过新快照、完整性变化、断线重连或登出边界，避免已处理项继续残留可点。
+function reconcilePagingCacheWithSnapshot(state, { pollConnected = true, hasSyncedOnce = true } = {}) {
+  const comp = state?.state_completeness && typeof state.state_completeness === "object" ? state.state_completeness : null;
+  const seq = state && state.seq !== undefined && state.seq !== null ? Number(state.seq) : -1;
+  const compKey = buildCompletenessKey(comp);
+  const reconnected = lastObservedPollConnected === false && pollConnected === true;
+
+  if (lastObservedSeq === null) {
+    seedPagingCursors(comp, seq);
+    lastObservedSeq = seq;
+    lastObservedCompletenessKey = compKey;
+    lastObservedPollConnected = pollConnected;
+    return;
+  }
+
+  if (!hasSyncedOnce || compKey === "missing" || reconnected || seq !== lastObservedSeq || compKey !== lastObservedCompletenessKey) {
+    extraPendingActions = [];
+    extraPendingConfirms = [];
+    extraFailedTasks = [];
+    extraPagingState.gen += 1;
+    extraPagingState.loading = false;
+    seedPagingCursors(comp, seq);
+  }
+  lastObservedSeq = seq;
+  lastObservedCompletenessKey = compKey;
+  lastObservedPollConnected = pollConnected;
+}
+
+function pruneSettledDrafts(state) {
+  const pa = state?.state_completeness?.pending_actions;
+  if (!pa) return;
+  const activeAuthIds = new Set();
+  const activeInputIds = new Set();
+  for (const t of [...(state.pending_actions || []), ...extraPendingActions]) {
+    if (t?.state === "auth-required") activeAuthIds.add(t.id);
+    else if (t?.state === "input-required") activeInputIds.add(t.id);
+  }
+  // 仅在对应状态已全部加载时清理离开待办的草稿，避免翻页缓存重置后误删未在首屏的草稿。
+  const authComplete = !pa.auth_truncated || activeAuthIds.size >= Number(pa.auth_total ?? Infinity);
+  const inputComplete = !pa.input_truncated || activeInputIds.size >= Number(pa.input_total ?? Infinity);
+  if (authComplete) {
+    for (const tid of [...homeAuthNoteDrafts.keys()]) {
+      if (!activeAuthIds.has(tid)) homeAuthNoteDrafts.delete(tid);
+    }
+  }
+  if (inputComplete) {
+    for (const tid of [...homeReplyDrafts.keys()]) {
+      if (!activeInputIds.has(tid)) homeReplyDrafts.delete(tid);
+    }
+  }
+}
+
+function mergeUnique(base, incoming, getKey = (x) => x?.id) {
+  const seen = new Set(base.map((item) => String(getKey(item) || "")));
+  const merged = [...base];
+  for (const item of incoming || []) {
+    const k = String(getKey(item) || "");
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    merged.push(item);
+  }
+  return merged;
+}
+
+async function loadMorePending(refreshFn) {
+  if (extraPagingState.loading || typeof api.statePending !== "function") return;
+  if (!store.pollConnected) {
+    showToast("连接已中断，恢复后再加载更多待办", true);
+    return;
+  }
+  const s = store.state;
+  const comp = s?.state_completeness;
+  if (!comp) return;
+  reconcilePagingCacheWithSnapshot(s, {
+    pollConnected: store.pollConnected,
+    hasSyncedOnce: store.hasSyncedOnce !== false,
+  });
+  const vm = buildHomeViewModel(s, {
+    pollConnected: store.pollConnected,
+    hasSyncedOnce: store.hasSyncedOnce !== false,
+    lastSyncedAt: store.lastSyncedAt || 0,
+    onboardingSkipped: readOnboardingSkipped(),
+    extraPendingActions,
+    extraPendingConfirms,
+    extraFailedTasks,
+  });
+
+  // 按优先级依次补拉：审批 → 回复 → 待确认 → 受阻流程 → 未解决异常。
+  const targets = [
+    {
+      need: vm.todoSummary.moreAuthCount > 0 && extraPagingState.authCursor,
+      kind: "actions",
+      state: "auth-required",
+      cursorKey: "authCursor",
+      apply: (items) => { extraPendingActions = mergeUnique(extraPendingActions, items); },
+    },
+    {
+      need: vm.todoSummary.moreInputCount > 0 && extraPagingState.inputCursor,
+      kind: "actions",
+      state: "input-required",
+      cursorKey: "inputCursor",
+      apply: (items) => { extraPendingActions = mergeUnique(extraPendingActions, items); },
+    },
+    {
+      need: vm.todoSummary.moreConfirmCount > 0 && extraPagingState.confirmCursor,
+      kind: "confirms",
+      state: "waiting_confirm",
+      cursorKey: "confirmCursor",
+      apply: (items) => { extraPendingConfirms = mergeUnique(extraPendingConfirms, items); },
+    },
+    {
+      need: vm.todoSummary.morePausedErrorCount > 0 && extraPagingState.pausedErrorCursor,
+      kind: "confirms",
+      state: "paused_error",
+      cursorKey: "pausedErrorCursor",
+      apply: (items) => { extraPendingConfirms = mergeUnique(extraPendingConfirms, items); },
+    },
+    {
+      need: vm.todoSummary.moreFailedCount > 0 && extraPagingState.failedCursor,
+      kind: "unresolved_failed",
+      state: "failed",
+      cursorKey: "failedCursor",
+      apply: (items) => { extraFailedTasks = mergeUnique(extraFailedTasks, items); },
+    },
+  ].filter((x) => x.need);
+
+  if (!targets.length) {
+    await refreshFn?.();
+    return;
+  }
+
+  extraPagingState.loading = true;
+  const reqGen = extraPagingState.gen;
+  setState({});
+  try {
+    const nextTarget = targets[0];
+    const res = await api.statePending({
+      kind: nextTarget.kind,
+      state: nextTarget.state,
+      limit: 50,
+      cursor: extraPagingState[nextTarget.cursorKey],
+    });
+    // 若在请求在途期间发生登出、断线重连或新快照到达，丢弃过期分页结果。
+    if (reqGen !== extraPagingState.gen || !store.pollConnected) return;
+    nextTarget.apply(res?.items || []);
+    extraPagingState[nextTarget.cursorKey] = res?.has_more ? res.next_cursor : null;
+    if (!res?.items?.length) {
+      showToast("没有更多待办记录，正在核对最新状态");
+      extraPagingState[nextTarget.cursorKey] = null;
+      await refreshFn?.();
+    }
+  } catch (err) {
+    if (reqGen === extraPagingState.gen && store.pollConnected) {
+      showToast(err?.message || "加载更多待办失败", true);
+    }
+  } finally {
+    if (reqGen === extraPagingState.gen) {
+      extraPagingState.loading = false;
+      setState({});
+    }
+  }
+}
+
+function captureDraftsAndFocus(container) {
+  container.querySelectorAll("[data-auth-note]").forEach((inp) => {
+    const tid = inp.getAttribute("data-auth-note");
+    if (tid) homeAuthNoteDrafts.set(tid, inp.value);
+  });
+  container.querySelectorAll("[data-reply-form]").forEach((form) => {
+    const tid = form.getAttribute("data-reply-form");
+    const field = form.querySelector?.('input[name="reply"], textarea[name="body"]');
+    if (tid && field) homeReplyDrafts.set(tid, field.value);
+  });
+  const promptEl = container.querySelector?.("#home-onboarding-prompt");
+  if (promptEl && typeof promptEl.value === "string") {
+    homeOnboardingDraft.prompt = promptEl.value;
+  }
+  const targetEl = container.querySelector?.("#home-onboarding-target");
+  if (targetEl && typeof targetEl.value === "string" && targetEl.value) {
+    homeOnboardingDraft.targetId = targetEl.value;
+  }
+
+  let focusSpec = null;
+  const ae = typeof document !== "undefined" ? document.activeElement : null;
+  if (ae && container.contains?.(ae)) {
+    const selStart = typeof ae.selectionStart === "number" ? ae.selectionStart : null;
+    const selEnd = typeof ae.selectionEnd === "number" ? ae.selectionEnd : null;
+    if (ae.getAttribute?.("data-auth-note")) {
+      focusSpec = { selector: `[data-auth-note="${CSS.escape(ae.getAttribute("data-auth-note"))}"]`, selStart, selEnd };
+    } else if (ae.closest?.("[data-reply-form]")) {
+      const tid = ae.closest("[data-reply-form]").getAttribute("data-reply-form");
+      if (tid) {
+        focusSpec = {
+          selector: `[data-reply-form="${CSS.escape(tid)}"] input[name="reply"], [data-reply-form="${CSS.escape(tid)}"] textarea[name="body"]`,
+          selStart,
+          selEnd,
+        };
+      }
+    } else if (ae.id === "home-onboarding-prompt") {
+      focusSpec = { selector: "#home-onboarding-prompt", selStart, selEnd };
+    } else if (ae.id === "home-onboarding-target") {
+      focusSpec = { selector: "#home-onboarding-target", selStart: null, selEnd: null };
+    }
+  }
+  return { focusSpec };
+}
+
+function restoreDraftsAndFocus(container, snap, { pollConnected = true } = {}) {
+  container.querySelectorAll("[data-auth-note]").forEach((inp) => {
+    const tid = inp.getAttribute("data-auth-note");
+    if (tid && homeAuthNoteDrafts.has(tid)) {
+      inp.value = homeAuthNoteDrafts.get(tid);
+    }
+  });
+  container.querySelectorAll("[data-reply-form]").forEach((form) => {
+    const tid = form.getAttribute("data-reply-form");
+    const field = form.querySelector?.('input[name="reply"], textarea[name="body"]');
+    if (tid && field && homeReplyDrafts.has(tid)) {
+      field.value = homeReplyDrafts.get(tid);
+    }
+  });
+  applyActionDisabledState(container, { pollConnected });
+
+  if (snap?.focusSpec?.selector) {
+    const el = container.querySelector?.(snap.focusSpec.selector);
+    if (el && typeof el.focus === "function") {
+      el.focus({ preventScroll: true });
+      if (snap.focusSpec.selStart !== null && typeof el.setSelectionRange === "function") {
+        try {
+          el.setSelectionRange(snap.focusSpec.selStart, snap.focusSpec.selEnd ?? snap.focusSpec.selStart);
+        } catch {}
+      }
+    }
+  }
+}
+
+// 断线或请求提交中时禁用审批/确认/回复提交按钮，避免把过期审批提交给服务端。
+function applyActionDisabledState(container, { pollConnected = true } = {}) {
+  const disconnected = !pollConnected;
+  container.querySelectorAll(
+    "[data-decide-approve], [data-decide-deny], [data-quick-reply-task], [data-reply-form] button[type=\"submit\"], [data-wf-confirm], [data-wf-send-back], [data-wf-retry], [data-wf-skip], [data-retry-task], [data-resolve-task]"
+  ).forEach((btn) => {
+    const tid =
+      btn.getAttribute("data-decide-approve") ||
+      btn.getAttribute("data-decide-deny") ||
+      btn.getAttribute("data-quick-reply-task") ||
+      btn.getAttribute("data-retry-task") ||
+      btn.getAttribute("data-resolve-task") ||
+      btn.closest?.("[data-reply-form]")?.getAttribute?.("data-reply-form") ||
+      "";
+    const busy = tid && (
+      homeInFlightKeys.has(`auth:${tid}`) ||
+      homeInFlightKeys.has(`reply:${tid}`) ||
+      homeInFlightKeys.has(`retry:${tid}`) ||
+      homeInFlightKeys.has(`resolve:${tid}`) ||
+      homeInFlightKeys.has(`cancel:${tid}`)
+    );
+    const shouldDisable = Boolean(disconnected || busy);
+    btn.disabled = shouldDisable;
+    if (disconnected && !btn.getAttribute("data-orig-title")) {
+      btn.setAttribute("data-orig-title", btn.getAttribute("title") || "");
+      btn.setAttribute("title", "连接已中断，恢复并核对最新状态后再操作");
+    } else if (!disconnected && btn.getAttribute("data-orig-title") !== null) {
+      const orig = btn.getAttribute("data-orig-title");
+      if (orig) btn.setAttribute("title", orig);
+      else btn.removeAttribute?.("title");
+      btn.removeAttribute?.("data-orig-title");
+    }
+  });
+  const loadMoreBtn = container.querySelector?.("#home-load-more-pending");
+  if (loadMoreBtn) loadMoreBtn.disabled = Boolean(disconnected || extraPagingState.loading);
+  const onboardingSendBtn = container.querySelector?.("#home-onboarding-send");
+  if (onboardingSendBtn) onboardingSendBtn.disabled = Boolean(disconnected || onboardingSending);
+}
+
+// 供 app.js 在用户正在输入时原地同步断线/重连状态条，而不破坏焦点与 IME 组字。
+export function updateHomeSyncBanner(container) {
+  if (!container || !store.state) return;
+  reconcilePagingCacheWithSnapshot(store.state, {
+    pollConnected: store.pollConnected,
+    hasSyncedOnce: store.hasSyncedOnce !== false,
+  });
+  const banner = container.querySelector?.("#home-sync-banner");
+  const vm = buildHomeViewModel(store.state, {
+    pollConnected: store.pollConnected,
+    hasSyncedOnce: store.hasSyncedOnce !== false,
+    lastSyncedAt: store.lastSyncedAt || 0,
+    onboardingSkipped: readOnboardingSkipped(),
+    extraPendingActions,
+    extraPendingConfirms,
+    extraFailedTasks,
+  });
+  if (banner) {
+    banner.className = `hm-sync-banner is-${vm.syncStatus.isDisconnected ? "offline" : "partial"}${vm.syncStatus.showSyncWarning ? "" : " hidden"}`;
+    const textEl = banner.querySelector?.("[data-sync-text]");
+    if (textEl) textEl.textContent = vm.syncStatus.syncText;
+  }
+  applyActionDisabledState(container, { pollConnected: store.pollConnected });
+}
+
+function renderSyncBanner(syncStatus) {
+  if (!syncStatus.showSyncWarning) {
+    return `<section class="hm-sync-banner hidden" id="home-sync-banner" role="status"><span data-sync-text></span></section>`;
+  }
   return `
-    <section class="home-onboarding" id="home-onboarding" data-onboarding="${hasConnectedPeer ? "ready" : "fresh"}">
-      <div class="home-onboarding-head">
-        <h2 class="home-onboarding-title">${uiIcon("sparkles", 16)} 5 分钟看到第一条回执</h2>
-        <p class="home-onboarding-lead">先接上一个总管或电脑，再用一句话派任务。回执、追问和一键审批都会出现在这个首页。</p>
-      </div>
-      <ol class="home-onboarding-steps">
-        <li class="home-onboarding-step ${step1Class}">
-          <button type="button" class="home-onboarding-action" id="home-onboarding-add" data-onboarding-step="1">
-            <span class="home-onboarding-index">${hasConnectedPeer ? "✓" : "1"}</span>
-            <span class="home-onboarding-copy">
-              <strong>接入第一个总管或电脑</strong>
-              <span>打开接入向导，按推荐方式连上 Muse、Claude Code 或一台执行电脑。</span>
-            </span>
-          </button>
-        </li>
-        <li class="home-onboarding-step ${step2Class}">
-          <button type="button" class="home-onboarding-action" id="home-onboarding-dispatch" data-onboarding-step="2">
-            <span class="home-onboarding-index">2</span>
-            <span class="home-onboarding-copy">
-              <strong>用自然语言发起第一条任务</strong>
-              <span>${hasConnectedPeer ? "现在就可以说一句要做的事，中台会帮你派给合适的助手。" : "接上之后，这里会亮起来，用一句话派出第一条任务。"}</span>
-            </span>
-          </button>
-        </li>
-        <li class="home-onboarding-step is-pending">
-          <div class="home-onboarding-action is-static" data-onboarding-step="3">
-            <span class="home-onboarding-index">3</span>
-            <span class="home-onboarding-copy">
-              <strong>在这里看回执、追问或一键审批</strong>
-              <span>任务开始后，进度、回复和需要你拍板的事项都会回到这个看板。</span>
-            </span>
-          </div>
-        </li>
-      </ol>
+    <section class="hm-sync-banner is-${syncStatus.isDisconnected ? "offline" : "partial"}" id="home-sync-banner" role="status">
+      <span class="hm-sync-icon">${uiIcon(syncStatus.isDisconnected ? "alert" : "clock", 14)}</span>
+      <span class="hm-sync-text" data-sync-text>${escapeHtml(syncStatus.syncText)}</span>
+      ${syncStatus.isDisconnected ? `<button type="button" class="btn btn-ghost btn-sm" id="home-retry-sync">重新核对</button>` : ""}
     </section>
   `;
 }
 
-function isActiveTaskState(state) {
-  return state === "working" || state === "submitted" || state === "input-required" || state === "auth-required";
+function renderHeadline(headline, syncStatus) {
+  return `
+    <header class="hm-headline is-${escapeHtml(headline.tone)}" id="home-headline">
+      <div class="hm-headline-row">
+        <span class="hm-status-glyph" aria-hidden="true">${
+          headline.tone === "attention"
+            ? uiIcon("alert", 16)
+            : headline.tone === "warn"
+              ? uiIcon("clock", 16)
+              : headline.tone === "running"
+                ? uiIcon("activity", 16)
+                : uiIcon("check", 16)
+        }</span>
+        <h1 class="hm-headline-title">${escapeHtml(headline.text)}</h1>
+      </div>
+      ${syncStatus.syncClock && !syncStatus.isDisconnected ? `<span class="hm-headline-meta">更新于 ${escapeHtml(syncStatus.syncClock)}</span>` : ""}
+    </header>
+  `;
 }
 
-function isFailedTaskState(state) {
-  return state === "failed" || state === "rejected";
+function renderOnboardingSection(onboarding, agentMap) {
+  if (!onboarding.show) return "";
+  const skipBtn = onboarding.canSkip
+    ? `<button type="button" class="btn btn-ghost btn-sm" id="home-onboarding-skip">跳过引导</button>`
+    : "";
+
+  if (onboarding.phase === "connect_first") {
+    return `
+      <section class="hm-onboarding" id="home-onboarding" data-onboarding="fresh" data-onboarding-phase="connect_first">
+        <div class="hm-onboarding-head">
+          <h2 class="hm-onboarding-title">下一步：接入第一个助手或电脑</h2>
+          <button type="button" class="btn btn-ghost btn-sm" id="home-onboarding-skip">跳过引导</button>
+        </div>
+        <p class="hm-onboarding-desc">连接一个云端助手或挂载本机电脑后，就可以发出一条无副作用的测试任务确认链路畅通。</p>
+        <div class="hm-onboarding-actions">
+          <button type="button" class="btn btn-primary" id="home-onboarding-add">${uiIcon("plus", 14)} 接入第一个助手或电脑</button>
+        </div>
+      </section>
+    `;
+  }
+
+  if (onboarding.phase === "finish_connect") {
+    const desc =
+      onboarding.reason === "all_paused"
+        ? "已添加的助手或电脑当前处于暂停状态。开启后即可接收任务。"
+        : onboarding.reason === "config_blocked"
+          ? "已添加的助手存在配置异常或限制，暂无法接单。先前往检查修复。"
+          : "已登记助手或电脑，但还没有连通。先完成连接后再发送测试任务。";
+    return `
+      <section class="hm-onboarding" id="home-onboarding" data-onboarding="connecting" data-onboarding-phase="finish_connect">
+        <div class="hm-onboarding-head">
+          <h2 class="hm-onboarding-title">下一步：${onboarding.reason === "all_paused" ? "开启已添加的助手" : onboarding.reason === "config_blocked" ? "修复助手连接配置" : "继续完成连接"}</h2>
+          ${skipBtn}
+        </div>
+        <p class="hm-onboarding-desc">${escapeHtml(desc)}</p>
+        <div class="hm-onboarding-actions">
+          <button type="button" class="btn btn-primary" id="home-onboarding-connect">查看连接状态 ${uiIcon("arrow-right", 13)}</button>
+          <button type="button" class="btn btn-secondary" id="home-onboarding-add">继续接入其他助手</button>
+        </div>
+      </section>
+    `;
+  }
+
+  if (onboarding.phase === "waiting_result") {
+    return `
+      <section class="hm-onboarding" id="home-onboarding" data-onboarding="waiting" data-onboarding-phase="waiting_result">
+        <div class="hm-onboarding-head">
+          <h2 class="hm-onboarding-title">正在等待第一条有效回执</h2>
+          ${skipBtn}
+        </div>
+        <p class="hm-onboarding-desc">任务已经发出，收到有效结果后引导会自动结束。</p>
+        <div class="hm-onboarding-actions">
+          ${onboarding.waitingContextId ? `<button type="button" class="btn btn-primary" data-view-thread="${escapeHtml(onboarding.waitingContextId)}">查看进展 ${uiIcon("arrow-right", 13)}</button>` : ""}
+        </div>
+      </section>
+    `;
+  }
+
+  // phase === "send_test"
+  if (onboarding.scriptOnly) {
+    return `
+      <section class="hm-onboarding" id="home-onboarding" data-onboarding="script-only" data-onboarding-phase="send_test">
+        <div class="hm-onboarding-head">
+          <h2 class="hm-onboarding-title">当前只有固定脚本可用</h2>
+          ${skipBtn}
+        </div>
+        <p class="hm-onboarding-desc">固定脚本只接受结构化参数，不能直接发送自由文本测试消息。你可以打开发起弹窗按参数试跑，或再接入一位 AI 助手。</p>
+        <div class="hm-onboarding-actions">
+          <button type="button" class="btn btn-primary" id="home-onboarding-dispatch">打开发起弹窗</button>
+          <button type="button" class="btn btn-secondary" id="home-onboarding-add">接入 AI 助手</button>
+        </div>
+      </section>
+    `;
+  }
+
+  const eligibleIds = new Set(onboarding.eligibleAiAgents.map((a) => a.id));
+  const selectedTarget =
+    homeOnboardingDraft.targetId && eligibleIds.has(homeOnboardingDraft.targetId)
+      ? homeOnboardingDraft.targetId
+      : onboarding.defaultTargetId;
+  const offlineLeaderNote =
+    onboarding.hasLeader && onboarding.onlineLeaderCount === 0
+      ? "当前总管不在线，你可以先直接发给下方其他可用助手。"
+      : "";
+  const emptyPrevNote = onboarding.hadEmptyLastAttempt
+    ? "上一条任务未返回有效结果，可以调整内容后再试一次，或跳过引导。"
+    : "";
+
+  return `
+    <section class="hm-onboarding" id="home-onboarding" data-onboarding="ready" data-onboarding-phase="send_test">
+      <div class="hm-onboarding-head">
+        <h2 class="hm-onboarding-title">下一步：发送一条测试任务验证连通</h2>
+        ${skipBtn}
+      </div>
+      <p class="hm-onboarding-desc">这是一条无外部副作用的简单文本请求，确认后才会发出。${emptyPrevNote ? ` ${escapeHtml(emptyPrevNote)}` : ""}${offlineLeaderNote ? ` ${escapeHtml(offlineLeaderNote)}` : ""}</p>
+      <form class="hm-onboarding-form" id="home-onboarding-form">
+        <div class="hm-onboarding-field">
+          <label for="home-onboarding-target">发送给</label>
+          <select id="home-onboarding-target" name="target" required>
+            <option value="">${onboarding.eligibleAiAgents.length > 1 && !selectedTarget ? "请选择一位助手..." : "请选择助手"}</option>
+            ${onboarding.eligibleAiAgents
+              .map((ag) => {
+                const fullAg = agentMap.get(ag.id) || ag;
+                const roleTag = fullAg.role === "leader" ? "（总管）" : "";
+                return `<option value="${escapeHtml(ag.id)}" ${ag.id === selectedTarget ? "selected" : ""}>${escapeHtml(agentDisplayName(fullAg, ag.id))}${roleTag}</option>`;
+              })
+              .join("")}
+          </select>
+        </div>
+        <div class="hm-onboarding-field">
+          <label for="home-onboarding-prompt">测试消息（可编辑）</label>
+          <textarea id="home-onboarding-prompt" name="prompt" rows="2">${escapeHtml(homeOnboardingDraft.prompt)}</textarea>
+        </div>
+        <div class="hm-onboarding-foot">
+          <span class="hm-onboarding-note">将直接发送给所选助手，不会开启自主分派，也不附加本地文件。</span>
+          <div class="hm-onboarding-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="home-onboarding-dispatch">完整发起选项</button>
+            <button type="submit" class="btn btn-primary btn-sm" id="home-onboarding-send" ${onboardingSending || !store.pollConnected ? "disabled" : ""}>${onboardingSending ? "发送中..." : "发送测试任务"}</button>
+          </div>
+        </div>
+      </form>
+    </section>
+  `;
 }
 
-function isUnresolvedFailedTask(t) {
-  return Boolean(t && isFailedTaskState(t.state) && !t.resolved_at);
+function renderTodoAuthItem(task, agentMap) {
+  const ag = agentMap.get(task.to_agent_id);
+  const agentLabel = ag ? agentDisplayName(ag, task.to_agent_id) : task.to_agent_id;
+  const msgs = Array.isArray(task.messages) ? task.messages : [];
+  const lastAuth = [...msgs].reverse().find((m) => m.kind === "auth_request");
+  const promptText = lastAuth?.body || task.title || "请求高危操作审批";
+  const reqId = getTaskActionRequestId(task);
+  const promptHtml = renderMarkdown(promptText) || escapeHtml(promptText);
+
+  return `
+    <div class="hm-todo-item is-auth" data-todo-task-id="${escapeHtml(task.id)}" data-auth-request-id="${escapeHtml(reqId)}">
+      <div class="hm-todo-item-head">
+        ${agentAvatar(ag || { id: task.to_agent_id }, { size: "sm", status: ag ? agentStatusOf(ag) : "" })}
+        <span class="pill ${stateTone(task.state)}">${escapeHtml(stateLabel(task.state))}</span>
+        <strong class="hm-todo-item-title truncate">${escapeHtml(task.title || "待审批请求")}</strong>
+        <span class="hm-todo-item-meta">${escapeHtml(agentLabel)} · ${escapeHtml(formatRelativeTime(task.updated_at))}</span>
+      </div>
+      <div class="hm-todo-body md-content">${promptHtml}</div>
+      ${renderAttachmentsBar(task.attachments || [])}
+      ${renderTaskAuthControls(task, { compact: true })}
+    </div>
+  `;
 }
 
-function isAbnormalSchedule(sch) {
-  return sch.health === "missed" || sch.health === "failing" || sch.health === "attention";
+function renderTodoInputItem(task, agentMap) {
+  const ag = agentMap.get(task.to_agent_id);
+  const agentLabel = ag ? agentDisplayName(ag, task.to_agent_id) : task.to_agent_id;
+  const msgs = Array.isArray(task.messages) ? task.messages : [];
+  const lastQ = [...msgs].reverse().find((m) => m.kind === "question");
+  const promptText = lastQ?.body || task.title || "等待你补充信息";
+  const reqId = getTaskActionRequestId(task);
+  const promptHtml = renderMarkdown(promptText) || escapeHtml(promptText);
+
+  return `
+    <div class="hm-todo-item is-input" data-todo-task-id="${escapeHtml(task.id)}" data-input-request-id="${escapeHtml(reqId)}">
+      <div class="hm-todo-item-head">
+        ${agentAvatar(ag || { id: task.to_agent_id }, { size: "sm", status: ag ? agentStatusOf(ag) : "" })}
+        <span class="pill ${stateTone(task.state)}">${escapeHtml(stateLabel(task.state))}</span>
+        <strong class="hm-todo-item-title truncate">${escapeHtml(task.title || "待回复提问")}</strong>
+        <span class="hm-todo-item-meta">${escapeHtml(agentLabel)} · ${escapeHtml(formatRelativeTime(task.updated_at))}</span>
+      </div>
+      <div class="hm-todo-body md-content">${promptHtml}</div>
+      ${renderAttachmentsBar(task.attachments || [])}
+      ${renderTaskReplyForm(task, {
+        filesMap: homeReplyPendingFiles,
+        showCancel: true,
+        placeholder: "输入补充说明并继续执行...",
+        submitHtml: `${uiIcon("send", 12)} 发送回复`,
+      })}
+    </div>
+  `;
 }
 
-function taskStatusDotClass(state) {
-  if (state === "completed") return "is-ok";
-  if (state === "failed" || state === "rejected") return "is-fail";
-  if (state === "working" || state === "submitted") return "is-run";
-  if (state === "input-required" || state === "auth-required") return "is-warn";
-  return "is-idle";
-}
-
-function scheduleStatusDotClass(sch) {
-  const h = sch.health || "idle";
-  if (h === "missed" || h === "failing") return "is-fail";
-  if (h === "attention") return "is-warn";
-  if (h === "running") return "is-run";
-  if (h === "healthy") return "is-ok";
-  return "is-idle";
-}
-
-function renderConfirmCard(run, agentMap, controllerMap = null) {
+function renderTodoWorkflowItem(run, agentMap, controllerMap) {
   const isErr = run.status === "paused_error";
   const stepIdx = Number(run.current_step_index ?? 0);
   const steps = Array.isArray(run.steps) ? run.steps : [];
+  const total = getReliableWorkflowStepTotal(run);
   const step = steps[stepIdx] || {};
   const stepState = run.step_states?.[stepIdx] || {};
+  const stepTitle = step.name || stepState.name || "当前步骤";
   const stepTasks = Array.isArray(run.step_tasks) ? run.step_tasks : [];
 
   const previewParts = [];
@@ -118,309 +687,286 @@ function renderConfirmCard(run, agentMap, controllerMap = null) {
     if (stTask.state === "completed") {
       const txt = stTask.receipt?.text || stTask.receipt?.summary || "";
       if (txt) previewParts.push(stepTasks.length > 1 ? `**${label}**：\n${txt}` : txt);
-    } else if (stTask.error_message) {
-      previewParts.push(`**${label}** 出错：${stTask.error_message}`);
+    } else if (stTask.error_message || stTask.state === "failed") {
+      previewParts.push(`**${label}** 失败：${resolveTaskFailureInfo(stTask)?.summary || redactSensitiveDisplayText(stTask.error_message)}`);
     }
     for (const att of stTask.receipt?.attachments || stTask.attachments || []) {
       allAtts.push(att);
     }
   }
-  const bodyText = previewParts.join("\n\n") || run.error_message || stepState.summary || `第 ${stepIdx + 1} 步已完成`;
+  const bodyText = previewParts.join("\n\n") || redactSensitiveDisplayText(run.error_message || "") || stepState.summary || `${stepTitle}${isErr ? "执行受阻" : "已完成，等你确认"}`;
   const bodyHtml = renderMarkdown(bodyText.slice(0, 2400)) || escapeHtml(bodyText);
 
   return `
-    <div class="action-card ${isErr ? "is-auth" : ""}">
-      <div class="action-card-head">
-        <span class="avatar avatar-lg avatar-glyph">${uiIcon(isErr ? "shield" : "sparkles", 18)}</span>
-        <div class="action-card-title">
-          <div class="row" style="gap:8px;min-width:0;flex-wrap:wrap">
-            <span class="pill ${workflowStatusTone(run.status)}">${workflowStatusLabel(run.status)}</span>
-            <strong class="truncate">${escapeHtml(run.title || run.playbook_name || "多步协作")}</strong>
-          </div>
-          <div class="muted truncate action-card-sub">
-            第 ${stepIdx + 1}/${steps.length} 步「${escapeHtml(step.name || stepState.name || "")}」${isErr ? "执行受阻" : "已完成，等你确认"} · ${formatRelativeTime(run.updated_at)}
-          </div>
-        </div>
-        <button type="button" class="btn btn-ghost btn-sm" data-view-thread="${escapeHtml(run.context_id)}">查看详情 ${uiIcon("arrow-right", 12)}</button>
+    <div class="hm-todo-item ${isErr ? "is-err" : "is-confirm"}" data-todo-run-id="${escapeHtml(run.id)}">
+      <div class="hm-todo-item-head">
+        <span class="pill ${workflowStatusTone(run.status)}">${escapeHtml(workflowStatusLabel(run.status))}</span>
+        <strong class="hm-todo-item-title truncate">${total && stepIdx < total ? `第 ${stepIdx + 1}/${total} 步` : ""}「${escapeHtml(stepTitle)}」</strong>
+        <span class="hm-todo-item-meta">${isErr ? "流程受阻" : "等你确认"} · ${escapeHtml(formatRelativeTime(run.updated_at))}</span>
       </div>
-
-      <div class="action-prompt md-content">${bodyHtml}</div>
+      <div class="hm-todo-body md-content">${bodyHtml}</div>
       ${renderAttachmentsBar(allAtts)}
       ${renderWorkflowActionControls(run, { prefix: "wf" })}
     </div>
   `;
 }
 
-function renderActionCard(task, agentMap) {
-  const isAuth = task.state === "auth-required";
+function renderTodoFailedItem(task, agentMap) {
   const ag = agentMap.get(task.to_agent_id);
   const agentLabel = ag ? agentDisplayName(ag, task.to_agent_id) : task.to_agent_id;
-  const msgs = task.messages || [];
-  const lastMsg = [...msgs].reverse().find((m) => m.kind === (isAuth ? "auth_request" : "question"));
-  const promptText = lastMsg?.body || task.title;
-  const promptHtml = renderMarkdown(promptText) || escapeHtml(promptText);
-
+  const failure = resolveTaskFailureInfo(task, { agent: ag });
+  const reason = failure?.summary || "未收到明确失败原因";
   return `
-    <div class="action-card ${isAuth ? "is-auth" : ""}">
-      <div class="action-card-head">
-        ${agentAvatar(ag || { id: task.to_agent_id }, { size: "lg", status: ag ? agentStatusOf(ag) : "" })}
-        <div class="action-card-title">
-          <div class="row" style="gap:8px;min-width:0">
-            <span class="pill ${stateTone(task.state)}">${stateLabel(task.state)}</span>
-            <strong class="truncate">${escapeHtml(task.title)}</strong>
+    <div class="hm-todo-item is-err" data-todo-task-id="${escapeHtml(task.id)}">
+      <div class="hm-todo-item-head">
+        <span class="pill pill-danger">${escapeHtml(stateLabel(task.state))}</span>
+        <strong class="hm-todo-item-title truncate">${escapeHtml(task.title || task.id)}</strong>
+        <span class="hm-todo-item-meta">${escapeHtml(agentLabel)} · ${escapeHtml(formatRelativeTime(task.updated_at))}</span>
+      </div>
+      <div class="hm-todo-reason">${escapeHtml(reason)}</div>
+      <div class="hm-todo-actions-row">
+        ${task.state === "rejected" || failure?.canDirectRetry === false
+          ? `<span class="muted">${escapeHtml(failure.suggestion)}</span>`
+          : `<button type="button" class="btn btn-secondary btn-sm" data-retry-task="${escapeHtml(task.id)}">${uiIcon("retry", 12)} 重试</button>`}
+        <button type="button" class="btn btn-ghost btn-sm" data-resolve-task="${escapeHtml(task.id)}">${uiIcon("check", 12)} 已知晓</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderTodoBlockingItem(task, agentMap) {
+  const ag = agentMap.get(task.to_agent_id);
+  const agentLabel = ag ? agentDisplayName(ag, task.to_agent_id) : task.to_agent_id;
+  return `
+    <div class="hm-todo-item is-blocking" data-todo-task-id="${escapeHtml(task.id)}">
+      <div class="hm-todo-item-head">
+        <span class="pill pill-warning">${task.state === "working" ? "执行受阻" : "排队受阻"}</span>
+        <strong class="hm-todo-item-title truncate">${escapeHtml(task.title || task.id)}</strong>
+        <span class="hm-todo-item-meta">${escapeHtml(agentLabel)}</span>
+      </div>
+      <div class="hm-todo-reason">${escapeHtml(task._blocking_reason || "当前目标暂时无法执行")}</div>
+      <div class="hm-todo-actions-row">
+        <button type="button" class="btn btn-secondary btn-sm" data-focus-agent="${escapeHtml(task.to_agent_id)}">检查助手</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderTodoGroup(group, agentMap, controllerMap) {
+  if (group.kind === "schedule") {
+    const sch = group.schedule;
+    const schKey = `${sch.agent_id}:::${sch.id}`;
+    const isMissed = sch.health === "missed";
+    const overMin = Math.max(1, Math.round(Number(sch.overdue_ms || 0) / 60_000));
+    const reason = isMissed
+      ? `本轮超时 ${overMin} 分钟未上报${sch.driver === "edge" ? "（助手自管）" : ""}，可能从未生成本轮任务`
+      : sch.health === "attention"
+        ? "有一项关联运行正在等待处理"
+        : redactSensitiveDisplayText(sch.last_run?.error_message || "最近一次运行失败").slice(0, 200);
+    return `
+      <article class="hm-todo-group is-schedule" data-todo-group="${escapeHtml(group.key)}" data-todo-kind="schedule">
+        <div class="hm-todo-group-head">
+          <div class="hm-todo-group-title-row">
+            <span class="pill ${isMissed || sch.health === "failing" ? "pill-danger" : "pill-warning"}">${escapeHtml(isMissed ? "漏报" : group.metaLabel)}</span>
+            <strong class="hm-todo-group-title truncate">${escapeHtml(group.title)}</strong>
+            ${sch.driver === "edge" ? `<span class="hm-tag">助手自管</span>` : ""}
           </div>
-          <div class="muted truncate action-card-sub">交给 ${escapeHtml(agentLabel)} · ${formatRelativeTime(task.updated_at)}</div>
+          <button type="button" class="btn btn-secondary btn-sm" data-open-schedule="${escapeHtml(schKey)}">查看自动化 ${uiIcon("arrow-right", 12)}</button>
         </div>
-        <button type="button" class="btn btn-ghost btn-sm" data-view-thread="${escapeHtml(task.context_id)}">查看详情 ${uiIcon("arrow-right", 12)}</button>
+        <div class="hm-todo-reason">${escapeHtml(reason)}</div>
+      </article>
+    `;
+  }
+
+  const headPillText = group.isMultiDecision ? `1 件事 · ${group.metaLabel}` : group.metaLabel;
+  const linkedSchLinks = (group.linkedSchedules || [])
+    .map(
+      (sch) =>
+        `<button type="button" class="hm-inline-link" data-open-schedule="${escapeHtml(`${sch.agent_id}:::${sch.id}`)}">关联自动化：${escapeHtml(sch.name)}</button>`
+    )
+    .join("");
+  const itemsHtml = [
+    ...group.authTasks.map((t) => renderTodoAuthItem(t, agentMap)),
+    ...group.inputTasks.map((t) => renderTodoInputItem(t, agentMap)),
+    ...group.confirmRuns.map((r) => renderTodoWorkflowItem(r, agentMap, controllerMap)),
+    ...group.pausedErrorRuns.map((r) => renderTodoWorkflowItem(r, agentMap, controllerMap)),
+    ...group.failedTasks.map((t) => renderTodoFailedItem(t, agentMap)),
+    ...group.blockingTasks.map((t) => renderTodoBlockingItem(t, agentMap)),
+  ].join("");
+
+  return `
+    <article class="hm-todo-group is-tier-${group.tier}" data-todo-group="${escapeHtml(group.key)}" data-todo-kind="context">
+      <div class="hm-todo-group-head">
+        <div class="hm-todo-group-title-row">
+          <span class="hm-group-badge is-tier-${group.tier}">${escapeHtml(headPillText)}</span>
+          <strong class="hm-todo-group-title truncate">${escapeHtml(group.title)}</strong>
+          ${group.activeSubtaskCount > 0 ? `<span class="hm-tag">另有 ${group.activeSubtaskCount} 项子任务执行中</span>` : ""}
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-view-thread="${escapeHtml(group.contextId)}">查看详情 ${uiIcon("arrow-right", 12)}</button>
       </div>
-      <div class="action-prompt md-content">${promptHtml}</div>
-      ${renderAttachmentsBar(task.attachments || [])}
-      ${
-        isAuth
-          ? renderTaskAuthControls(task, { compact: true })
-          : renderTaskReplyForm(task, {
-              filesMap: homeReplyPendingFiles,
-              showCancel: true,
-              placeholder: "输入补充说明并恢复执行...",
-              submitHtml: `${uiIcon("send", 12)} 发送回复`,
-            })
-      }
-    </div>
+      ${linkedSchLinks ? `<div class="hm-linked-schedules">${linkedSchLinks}</div>` : ""}
+      <div class="hm-todo-items">
+        ${itemsHtml}
+      </div>
+    </article>
   `;
 }
 
-function shortDuration(ms) {
-  const sec = Math.max(0, Math.round(Number(ms || 0) / 1000));
-  if (sec < 60) return `${sec}s`;
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m`;
-  const hr = Math.floor(min / 60);
-  return min % 60 ? `${hr}h ${min % 60}m` : `${hr}h`;
-}
-
-function taskRunMs(t) {
-  const start = Number(t.claimed_at || t.created_at || 0);
-  const end = Number(t.completed_at || t.updated_at || 0);
-  return start && end >= start ? end - start : null;
-}
-
-function taskTimeCell(t, now) {
-  if (t.state === "working") return { text: `已运行 ${shortDuration(now - Number(t.claimed_at || t.created_at))}`, title: "开始执行至今" };
-  if (t.state === "submitted") return { text: `排队 ${shortDuration(now - Number(t.created_at))}`, title: "进入队列至今" };
-  if (t.state === "completed") {
-    const ms = taskRunMs(t);
-    return { text: ms === null ? formatRelativeTime(t.updated_at) : `耗时 ${shortDuration(ms)}`, title: `完成于 ${formatRelativeTime(t.completed_at || t.updated_at)}` };
-  }
-  return { text: formatRelativeTime(t.updated_at), title: formatRelativeTime(t.updated_at) };
-}
-
-function renderTaskFeed(tasks, agentMap, emptyText, controllerMap = null) {
-  if (!tasks.length) {
-    return `<div class="panel-empty board-empty">${uiIcon("check", 16)}<span>${escapeHtml(emptyText)}</span></div>`;
-  }
-  const now = Date.now();
+function renderTodoSection(vm, agentMap, controllerMap) {
+  const { todoGroups, todoSummary } = vm;
+  if (!todoGroups.length && !todoSummary.hasMoreToLoad) return "";
+  const remainingCount =
+    todoSummary.moreAuthCount +
+    todoSummary.moreInputCount +
+    todoSummary.moreConfirmCount +
+    todoSummary.morePausedErrorCount +
+    todoSummary.moreFailedCount;
   return `
-    <div class="task-feed">
-      ${tasks
-        .map((t) => {
-          const ag = agentMap.get(t.to_agent_id);
-          const agentLabel = ag ? agentDisplayName(ag, t.to_agent_id) : t.to_agent_id;
-          const isErr = Boolean(t.error_message) || isFailedTaskState(t.state);
-          const excerpt = t.error_message ? String(t.error_message).replace(/\s+/g, " ").trim() : stripMarkdown(t.receipt?.summary || "");
-          const canCancel = t.state === "working" || t.state === "submitted";
-          const canHandleFail = isUnresolvedFailedTask(t);
-          const fromSuffix = t.from_node && t.from_node !== "owner" ? ` ← ${actorDisplayName(t.from_node, agentMap, controllerMap)}` : "";
-          const attCount = Number.isFinite(Number(t.attachment_count))
-            ? Number(t.attachment_count)
-            : (t.attachments?.length || 0) + (t.receipt?.attachments?.length || 0);
-          const time = taskTimeCell(t, now);
-          const prog = t.state === "working" && t.progress && typeof t.progress === "object" ? t.progress : null;
-          const progText = prog ? [prog.stage, prog.detail || prog.message].filter(Boolean).map(String).join(" · ") : "";
-          const rawPct = prog ? (prog.pct ?? prog.percent) : null;
-          const progPct = rawPct !== null && rawPct !== undefined && Number.isFinite(Number(rawPct))
-            ? Math.max(0, Math.min(100, Math.round(Number(rawPct))))
-            : null;
-          const schemaVal = t.receipt_schema_validation || t.progress?.receipt_schema_validation || null;
-          const schemaFailBadge = schemaVal?.status === "failed"
-            ? `<span class="pill pill-danger" title="${escapeHtml((schemaVal.errors || []).join("; "))}">✗ schema校验失败</span>`
-            : "";
-
-          return `
-            <div class="task-feed-row ${isFailedTaskState(t.state) ? "is-err" : ""}" data-view-thread="${escapeHtml(t.context_id)}">
-              ${agentAvatar(ag || { id: t.to_agent_id }, { size: "md" })}
-              <div class="task-feed-body">
-                <div class="task-feed-title">
-                  <strong class="truncate">${escapeHtml(t.title)}</strong>
-                  ${schemaFailBadge}
-                  ${attCount ? `<span class="attachment-tag" title="含 ${attCount} 个附件">📎 ${attCount}</span>` : ""}
-                </div>
-                <div class="task-feed-sub">
-                  <span class="task-feed-target">${escapeHtml(agentLabel)}${escapeHtml(fromSuffix)}</span>
-                  ${excerpt ? `<span class="task-excerpt ${isErr ? "is-err" : ""}">${escapeHtml(excerpt)}</span>` : ""}
-                </div>
-                ${
-                  progText
-                    ? `<div class="task-progress-row">
-                        <span class="task-progress-chip">${escapeHtml(progText)}${progPct !== null ? ` · ${progPct}%` : ""}</span>
-                        ${progPct !== null ? `<span class="task-progress-bar"><span style="width:${progPct}%"></span></span>` : ""}
-                      </div>`
-                    : ""
-                }
-              </div>
-              <span class="task-state is-${taskStatusDotClass(t.state).slice(3)}"><span class="status-dot ${taskStatusDotClass(t.state)}"></span>${escapeHtml(stateLabel(t.state))}</span>
-              <span class="task-time" title="${escapeHtml(time.title)}">${escapeHtml(time.text)}</span>
-              <span class="task-action">${
-                canCancel
-                  ? `<button type="button" class="btn btn-ghost btn-sm btn-icon" data-cancel-task="${escapeHtml(t.id)}" title="取消任务" aria-label="取消任务">${uiIcon("x", 13)}</button>`
-                  : canHandleFail
-                    ? `<button type="button" class="btn btn-ghost btn-sm btn-icon" data-retry-task="${escapeHtml(t.id)}" title="重新执行" aria-label="重新执行">${uiIcon("retry", 13)}</button><button type="button" class="btn btn-ghost btn-sm btn-icon" data-resolve-task="${escapeHtml(t.id)}" title="标为已知晓（忽略异常）" aria-label="标为已知晓">${uiIcon("check", 13)}</button>`
-                    : ""
-              }</span>
-            </div>
-          `;
-        })
-        .join("")}
-    </div>
-  `;
-}
-
-function renderPresenceLoad(onlineCount, activeCount) {
-  if (!activeCount) return "";
-  return `<span class="mono">${onlineCount}/${activeCount}</span>
-    <span class="muted" style="font-size:11px">在线</span>`;
-}
-
-function renderNodeCapacityPanel(devices, allAgents) {
-  const agents = sortAgentsForDisplay(allAgents);
-  const cloudAgents = agents.filter((a) => a.kind !== "device-worker");
-  const cloudActive = agentsInOnlineCount(cloudAgents);
-  const cloudOnline = cloudActive.filter((a) => a.online).length;
-  const sortedDevices = sortDevicesForDisplay(devices);
-
-  return `
-    <section class="panel">
-      <div class="panel-head">
-        <h3 class="panel-title">${uiIcon("cpu", 14)} 电脑与 Agent 状态</h3>
-        <button type="button" class="btn btn-ghost btn-sm" id="home-goto-agents">管理全部 →</button>
+    <section class="hm-section" id="home-actions-section">
+      <div class="hm-section-head">
+        <h2 class="hm-section-title">待你处理 <span class="hm-section-count">${escapeHtml(todoSummary.badgeText || String(todoGroups.length))}</span></h2>
+      </div>
+      <div class="hm-todo-list">
+        ${todoGroups.map((g) => renderTodoGroup(g, agentMap, controllerMap)).join("")}
       </div>
       ${
-        !sortedDevices.length && !cloudAgents.length
-          ? `<div class="panel-empty">暂未接入电脑或 Agent，可点击右上角「+ 接入 Agent / 电脑」。</div>`
-          : `<div>
-              ${sortedDevices
-                .map((d) => {
-                  const devWorkers = agents.filter((a) => a.kind === "device-worker" && a.device_id === d.id);
-                  const devActive = agentsInOnlineCount(devWorkers, { deviceEnabled: d.enabled !== false });
-                  const devOnline = devActive.filter((a) => a.online).length;
-                  const devPaused = onlineFractionLabel(devWorkers, { deviceEnabled: d.enabled !== false }) === "已暂停";
-                  const devSub = [
-                    devActive.length ? `${devActive.length} 个` : devPaused ? "已暂停" : "",
-                    formatRelativeTime(d.last_seen_at),
-                  ].filter(Boolean).join(" · ");
-                  return `
-                    <div class="host-row" data-focus-device="${escapeHtml(d.id)}">
-                      ${deviceAvatar(d, { size: "lg", status: deviceStatusOf(d) })}
-                      <div class="host-main">
-                        <div class="row" style="min-width:0;gap:6px">
-                          <strong class="truncate host-name">${escapeHtml(d.name || d.id)}</strong>
-                          ${d.is_local ? `<span class="tag-subtle">本机</span>` : ""}
-                        </div>
-                        <div class="host-sub">
-                          <span class="host-workers">${devActive
-                            .slice(0, 5)
-                            .map((w) => agentAvatar(w, { size: "xs", title: w.name }))
-                            .join("")}</span>
-                          <span>${devSub}</span>
-                        </div>
-                      </div>
-                      <div class="host-load">
-                        ${renderPresenceLoad(devOnline, devActive.length)}
-                      </div>
-                    </div>
-                  `;
-                })
-                .join("")}
-              ${
-                cloudAgents.length
-                  ? `<div class="host-row" id="home-goto-cloud">
-                      <span class="avatar avatar-lg avatar-glyph">${uiIcon("sparkles", 18)}</span>
-                      <div class="host-main">
-                        <strong class="truncate host-name">云端 / 独立 Agent</strong>
-                        <div class="host-sub">
-                          <span class="host-workers">${cloudActive
-                            .slice(0, 5)
-                            .map((a) => agentAvatar(a, { size: "xs", title: a.name }))
-                            .join("")}</span>
-                          <span>${cloudActive.length ? `${cloudActive.length} 个` : "已暂停"}</span>
-                        </div>
-                      </div>
-                      <div class="host-load">
-                        ${renderPresenceLoad(cloudOnline, cloudActive.length)}
-                      </div>
-                    </div>`
-                  : ""
-              }
-            </div>`
+        todoSummary.hasMoreToLoad
+          ? `<button type="button" class="hm-load-more" id="home-load-more-pending" ${extraPagingState.loading || !vm.syncStatus.pollConnected ? "disabled" : ""}>${
+              extraPagingState.loading ? "正在加载更多待办..." : `继续加载更多待办（还有 ${remainingCount} 项）`
+            }</button>`
+          : ""
       }
     </section>
   `;
 }
 
-function renderScheduleSummaryPanel(schedules, agentMap) {
-  const priority = (s) => (isAbnormalSchedule(s) ? 0 : s.health === "running" ? 1 : 2);
-  const topSchedules = [...schedules]
-    .sort((a, b) => {
-      const pDiff = priority(a) - priority(b);
-      if (pDiff !== 0) return pDiff;
-      return Number(b.last_tick_at || b.last_run_at || 0) - Number(a.last_tick_at || a.last_run_at || 0);
-    })
-    .slice(0, 4);
+function getLatestProgressSnippet(contextId, activeTasks = []) {
+  const matching = activeTasks.filter((t) => t.context_id === contextId && t.state === "working" && t.progress);
+  if (!matching.length) return "";
+  const p = matching[0].progress;
+  const parts = [p.stage, p.detail || p.message].filter(Boolean).map(String);
+  const rawPct = p.pct ?? p.percent;
+  if (rawPct !== null && rawPct !== undefined && Number.isFinite(Number(rawPct))) {
+    parts.push(`${Math.max(0, Math.min(100, Math.round(Number(rawPct))))}%`);
+  }
+  return parts.join(" · ");
+}
 
+function getSchemaFailWarning(contextId, activeTasks = []) {
+  const failed = activeTasks.find((t) => t.context_id === contextId && t.receipt_schema_validation?.status === "failed");
+  if (!failed) return "";
+  return (failed.receipt_schema_validation.errors || []).join("; ");
+}
+
+function formatRowSubline(item, primaryText) {
+  const actorNames = (item.visibleAgents || []).map((a) => a.name).filter(Boolean).join("、");
+  const extraSuffix = item.extraAgentCount > 0 ? ` 等 ${item.visibleAgents.length + item.extraAgentCount} 位` : "";
+  const execPart = actorNames ? `${actorNames}${extraSuffix}` : "";
+  const fromPart = item.from_node && item.from_node !== "owner" && item.fromName ? `来自 ${item.fromName}` : "";
+  return [primaryText, execPart, fromPart].filter(Boolean).join(" · ");
+}
+
+function renderProgressSection(inProgress, state, agentMap) {
+  if (!inProgress.visibleItems.length) return "";
+  const activeTasks = Array.isArray(state.active_tasks) ? state.active_tasks : (state.tasks || []);
   return `
-    <section class="panel">
-      <div class="panel-head">
-        <h3 class="panel-title">${uiIcon("clock", 14)} 定时任务</h3>
-        <button type="button" class="btn btn-ghost btn-sm" id="home-goto-schedules">查看全部 →</button>
+    <section class="hm-section" id="home-progress-section">
+      <div class="hm-section-head">
+        <h2 class="hm-section-title">正在进行</h2>
+        ${
+          inProgress.hasOverflow
+            ? `<button type="button" class="btn btn-ghost btn-sm" data-goto-threads="active">${
+                inProgress.totalIsExact
+                  ? `查看全部 ${inProgress.totalCount} 件事`
+                  : "查看更多进行中"
+              } ${uiIcon("arrow-right", 12)}</button>`
+            : ""
+        }
       </div>
-      ${
-        topSchedules.length
-          ? `<div>
-              ${topSchedules
-                .map((sch) => {
-                  const targetIds = Array.isArray(sch.resolved_targets) && sch.resolved_targets.length
-                    ? sch.resolved_targets
-                    : (sch.agent_id && sch.agent_id !== "__hub__" ? [sch.agent_id] : []);
-                  const primaryAg = targetIds.length ? agentMap.get(targetIds[0]) : null;
-                  const targetLabel = targetIds.length
-                    ? targetIds.map((id) => agentMap.get(id)?.name || id).join("、")
-                    : (sch.agent_name && sch.agent_name !== "__hub__" ? sch.agent_name : "中台定时编排");
-                  const avatarHtml = primaryAg || targetIds[0]
-                    ? agentAvatar(primaryAg || { id: targetIds[0] }, { size: "lg" })
-                    : `<span class="avatar avatar-lg avatar-glyph">${uiIcon("clock", 18)}</span>`;
-                  const jumpCtx = sch.driver === "hub" ? sch.last_context_id : sch.last_run?.context_id;
-                  const targetAttr = jumpCtx
-                    ? `data-view-thread="${escapeHtml(jumpCtx)}"`
-                    : `data-goto-schedules="1"`;
-                  const lastAt = sch.last_tick_at || sch.last_run_at;
-                  const timeText = lastAt ? formatRelativeTime(lastAt) : (sch.driver === "hub" ? "待触发" : "待首报");
-                  return `
-                    <div class="schedule-mini-row" ${targetAttr}>
-                      ${avatarHtml}
-                      <div class="host-main">
-                        <div class="truncate host-name">${escapeHtml(sch.name)}</div>
-                        <div class="host-sub truncate">${escapeHtml(targetLabel)}</div>
-                      </div>
-                      <div class="host-load">
-                        <span class="status-dot ${scheduleStatusDotClass(sch)}"></span>
-                        <span class="muted" style="font-size:11px">${escapeHtml(timeText)}</span>
-                      </div>
-                    </div>
-                  `;
-                })
-                .join("")}
-            </div>`
-          : `<div class="panel-empty">暂无已设置的定时任务</div>`
-      }
+      <div class="hm-list">
+        ${inProgress.visibleItems
+          .map((item) => {
+            const firstAgId = item.agents?.[0] || "";
+            const ag = firstAgId ? agentMap.get(firstAgId) : null;
+            const prog = getLatestProgressSnippet(item.context_id, activeTasks);
+            const schemaErr = getSchemaFailWarning(item.context_id, activeTasks);
+            const subline = formatRowSubline(item, prog || item.subtitle);
+            return `
+              <button type="button" class="hm-row" data-view-thread="${escapeHtml(item.context_id)}">
+                ${agentAvatar(ag || { id: firstAgId }, { size: "sm" })}
+                <span class="hm-row-main">
+                  <span class="hm-row-title-line">
+                    <span class="hm-row-title truncate">${escapeHtml(item.title)}</span>
+                    ${schemaErr ? `<span class="pill pill-danger" title="${escapeHtml(redactSensitiveDisplayText(schemaErr))}">结果格式不符合要求</span>` : ""}
+                  </span>
+                  <span class="hm-row-sub truncate">${escapeHtml(subline)}</span>
+                </span>
+                <span class="hm-row-meta">
+                  <span class="status-dot is-run"></span>
+                  <span>${escapeHtml(formatRelativeTime(item.updated_at))}</span>
+                </span>
+              </button>
+            `;
+          })
+          .join("")}
+      </div>
+    </section>
+  `;
+}
+
+function renderRecentDoneSection(recentDone, agentMap) {
+  if (!recentDone.visibleItems.length) return "";
+  return `
+    <section class="hm-section" id="home-done-section">
+      <div class="hm-section-head">
+        <h2 class="hm-section-title">最近完成</h2>
+        <button type="button" class="btn btn-ghost btn-sm" id="home-goto-threads" data-goto-threads="all">全部记录 ${uiIcon("arrow-right", 12)}</button>
+      </div>
+      <div class="hm-list">
+        ${recentDone.visibleItems
+          .map((item) => {
+            const firstAgId = item.agents?.[0] || "";
+            const ag = firstAgId ? agentMap.get(firstAgId) : null;
+            const subline = formatRowSubline(item, item.subtitle);
+            return `
+              <button type="button" class="hm-row" data-view-thread="${escapeHtml(item.context_id)}">
+                ${agentAvatar(ag || { id: firstAgId }, { size: "sm" })}
+                <span class="hm-row-main">
+                  ${
+                    item.hasEmptyReceipt
+                      ? `<span class="hm-row-title-line">
+                          <span class="hm-row-title truncate">${escapeHtml(item.title)}</span>
+                          <span class="pill pill-warning">空回执</span>
+                        </span>`
+                      : `<span class="hm-row-title truncate">${escapeHtml(item.title)}</span>`
+                  }
+                  <span class="hm-row-sub truncate">${escapeHtml(subline)}</span>
+                </span>
+                <span class="hm-row-meta">
+                  <span class="status-dot ${item.hasEmptyReceipt ? "is-warn" : "is-ok"}"></span>
+                  <span>${escapeHtml(formatRelativeTime(item.updated_at))}</span>
+                </span>
+              </button>
+            `;
+          })
+          .join("")}
+      </div>
+    </section>
+  `;
+}
+
+function renderAutomationLine(automationLine) {
+  if (automationLine.hidden) return "";
+  const openAttr = automationLine.targetScheduleKey
+    ? `data-open-schedule="${escapeHtml(automationLine.targetScheduleKey)}"`
+    : `data-goto-schedules="${escapeHtml(automationLine.actionFilter)}"`;
+  return `
+    <section class="hm-automation-line is-${escapeHtml(automationLine.tone)}" id="home-automation-line">
+      <span class="hm-auto-text">
+        ${uiIcon("clock", 14)}
+        <span>${escapeHtml(automationLine.text)}${automationLine.detailText ? ` · ${escapeHtml(automationLine.detailText)}` : ""}</span>
+      </span>
+      <button type="button" class="btn btn-ghost btn-sm" ${openAttr}>查看自动化 ${uiIcon("arrow-right", 12)}</button>
     </section>
   `;
 }
@@ -429,267 +975,172 @@ export function renderHomeView(container, refreshFn) {
   const s = store.state;
   if (!s) return;
 
-  const agents = s.agents || [];
-  const devices = s.devices || [];
-  const tasks = s.tasks || [];
-  const actions = s.pending_actions || [];
-  const confirms = s.pending_confirms || [];
-  const playbooks = s.playbooks || [];
-  const schedules = s.schedules || [];
-  const agentMap = new Map(agents.map((a) => [a.id, a]));
+  const snap = captureDraftsAndFocus(container);
+  reconcilePagingCacheWithSnapshot(s, {
+    pollConnected: store.pollConnected,
+    hasSyncedOnce: store.hasSyncedOnce !== false,
+  });
+  pruneSettledDrafts(s);
+
+  const agentMap = new Map((s.agents || []).map((a) => [a.id, a]));
   const controllerMap = buildControllerMap(s);
-
-  const cutoff24h = Date.now() - 86_400_000;
-  const totalPending = actions.length + confirms.length;
-  const authCount = actions.filter((t) => t.state === "auth-required").length;
-  const inputCount = actions.length - authCount;
-  const activeTasks = tasks.filter((t) => isActiveTaskState(t.state));
-  const failedTasks = tasks.filter(isUnresolvedFailedTask);
-
-  const stats = s.task_stats && typeof s.task_stats === "object" ? s.task_stats : null;
-  const activeCount = stats ? Number(stats.active_count || 0) : activeTasks.length;
-  const done24h = stats
-    ? Number(stats.completed_24h || 0)
-    : tasks.filter((t) => t.state === "completed" && Number(t.completed_at || t.updated_at || t.created_at || 0) >= cutoff24h).length;
-  const fail24h = stats
-    ? Number(stats.failed_unresolved_24h || 0)
-    : failedTasks.filter((t) => Number(t.updated_at || t.created_at || 0) >= cutoff24h).length;
-
-  const pausedDeviceIds = new Set(devices.filter((d) => d.enabled === false).map((d) => d.id));
-  const countableDevices = devices.filter((d) => d.enabled !== false);
-  const onlineDevices = countableDevices.filter((d) => d.online).length;
-  const offlineEnabledDevices = countableDevices.filter((d) => !d.online);
-  const countableAgents = agentsInOnlineCount(agents, { pausedDeviceIds });
-  const onlineAgents = countableAgents.filter((a) => a.online).length;
-  const deviceKpi =
-    devices.length > 0 && countableDevices.length === 0
-      ? "已暂停"
-      : `${onlineDevices}/${countableDevices.length} <span class="kpi-num-unit">台电脑在线</span>`;
-  const agentKpi = agents.length > 0 && countableAgents.length === 0 ? "已暂停" : `${onlineAgents}/${countableAgents.length}`;
-  const agentKpiMeta =
-    agentKpi === "已暂停"
-      ? "Agent 已暂停"
-      : agents.length === 0
-        ? "暂未接入 Agent"
-        : `Agent ${agentKpi} 在线`;
-
-  const abnormalSchedules = schedules.filter(isAbnormalSchedule);
-  const abnormalCount = abnormalSchedules.length;
-  const runningSchCount = schedules.filter((sch) => sch.health === "running").length;
-  const pausedSchCount = schedules.filter((sch) => sch.health === "paused").length;
-  const idleSchCount = schedules.filter((sch) => sch.health === "idle").length;
-  const scheduleQuietNotes = [
-    runningSchCount ? `${runningSchCount} 运行中` : "",
-    pausedSchCount ? `${pausedSchCount} 已暂停` : "",
-    idleSchCount ? `${idleSchCount} 待运行` : "",
-  ].filter(Boolean);
-  const scheduleKpiNum = abnormalCount
-    ? `${abnormalCount} <span class="kpi-num-unit">异常</span>`
-    : `${schedules.length} <span class="kpi-num-unit">项</span>`;
-  const scheduleKpiMeta = !schedules.length
-    ? "暂未设置"
-    : abnormalCount
-      ? `共 ${schedules.length} 项`
-      : scheduleQuietNotes.length
-        ? scheduleQuietNotes.join(" · ")
-        : "全部正常";
-
-  const runningTasks = tasks.filter((t) => t.state === "working" || t.state === "submitted");
-  const recentFailed = failedTasks.filter((t) => Number(t.updated_at || 0) >= cutoff24h);
-  const recentDone = tasks
-    .filter((t) => t.state === "completed" && Number(t.completed_at || t.updated_at || 0) >= cutoff24h)
-    .sort((a, b) => Number(b.completed_at || b.updated_at) - Number(a.completed_at || a.updated_at));
-
-  const BOARD_FILTERS = [
-    { id: "running", label: `进行中 ${runningTasks.length}`, items: runningTasks, empty: "当前没有正在进行或排队的任务" },
-    { id: "failed", label: `失败`, errCount: recentFailed.length, items: recentFailed, empty: "近 24 小时没有失败的任务" },
-    { id: "done", label: `最近完成 ${recentDone.length}`, items: recentDone, empty: "近 24 小时还没有完成的任务" },
-  ];
-  const boardFilter = BOARD_FILTERS.find((f) => f.id === store.homeTaskFilter) || (runningTasks.length ? BOARD_FILTERS[0] : recentFailed.length ? BOARD_FILTERS[1] : BOARD_FILTERS[2]);
-  const BOARD_LIMIT = 8;
-
-  const pendingMetaParts = [];
-  if (confirms.length) pendingMetaParts.push(`待确认 ${confirms.length}`);
-  if (authCount) pendingMetaParts.push(`批准 ${authCount}`);
-  if (inputCount) pendingMetaParts.push(`追问 ${inputCount}`);
-
-  // 尚未出现第一条任务时展示 3 步引导；本机 DeviceDaemon 自动登记电脑也不打断这条「先看回执」主线。
-  const hasConnectedPeer = devices.length > 0 || agents.length > 0;
-  const onboardingHtml = tasks.length === 0 ? renderFirstReceiptGuide({ hasConnectedPeer }) : "";
+  const vm = buildHomeViewModel(s, {
+    pollConnected: store.pollConnected,
+    hasSyncedOnce: store.hasSyncedOnce !== false,
+    lastSyncedAt: store.lastSyncedAt || 0,
+    onboardingSkipped: readOnboardingSkipped(),
+    extraPendingActions,
+    extraPendingConfirms,
+    extraFailedTasks,
+    agentMap,
+    controllerMap,
+  });
 
   container.innerHTML = `
-    ${onboardingHtml}
-    <section class="kpi-strip">
-      <div class="kpi-cell" id="kpi-actions">
-        <div class="kpi-cell-head">
-          <span class="kpi-label-text">${uiIcon("inbox", 13)} 待我处理</span>
-          <span class="status-dot ${totalPending ? "is-fail" : "is-ok"}"></span>
-        </div>
-        <div class="kpi-num ${totalPending ? "is-alert" : ""}">${totalPending}</div>
-        <div class="kpi-meta">${totalPending ? pendingMetaParts.join(" · ") : "目前都很顺畅"}</div>
-      </div>
-
-      <div class="kpi-cell" id="kpi-tasks">
-        <div class="kpi-cell-head">
-          <span class="kpi-label-text">${uiIcon("activity", 13)} 任务进度</span>
-          <span class="status-dot ${activeCount ? "is-run" : "is-idle"}"></span>
-        </div>
-        <div class="kpi-num">${activeCount} <span class="kpi-num-unit">进行中</span></div>
-        <div class="kpi-meta">24h 完成 ${done24h}${fail24h ? ` · 未处理失败 ${fail24h}` : ""}</div>
-      </div>
-
-      <div class="kpi-cell" id="kpi-nodes">
-        <div class="kpi-cell-head">
-          <span class="kpi-label-text">${uiIcon("cpu", 13)} 设备与 Agent</span>
-          <span class="status-dot ${onlineDevices || onlineAgents ? "is-ok" : "is-idle"}"></span>
-        </div>
-        <div class="kpi-num">${deviceKpi}</div>
-        <div class="kpi-meta">${agentKpiMeta}</div>
-      </div>
-
-      <div class="kpi-cell" id="kpi-schedules">
-        <div class="kpi-cell-head">
-          <span class="kpi-label-text">${uiIcon("clock", 13)} 定时任务</span>
-          <span class="status-dot ${abnormalCount ? "is-fail" : schedules.length ? "is-ok" : "is-idle"}"></span>
-        </div>
-        <div class="kpi-num ${abnormalCount ? "is-alert" : ""}">${scheduleKpiNum}</div>
-        <div class="kpi-meta">${scheduleKpiMeta}</div>
-      </div>
-    </section>
-
-    ${
-      offlineEnabledDevices.length || abnormalCount
-        ? `<section class="home-anomaly-strip" id="home-anomaly-strip">
-            <span class="home-anomaly-label">${uiIcon("alert", 13)} 需关注异常：</span>
-            <div class="home-anomaly-items">
-              ${offlineEnabledDevices
-                .slice(0, 4)
-                .map(
-                  (d) => `<button type="button" class="pill pill-danger home-anomaly-chip" data-focus-device="${escapeHtml(d.id)}" title="点击查看设备状态">电脑离线 · ${escapeHtml(d.name || d.id)} (${formatRelativeTime(d.last_seen_at)})</button>`
-                )
-                .join("")}
-              ${
-                offlineEnabledDevices.length > 4
-                  ? `<button type="button" class="pill pill-danger home-anomaly-chip" data-anomaly-goto-agents="1">还有 ${offlineEnabledDevices.length - 4} 台设备离线 →</button>`
-                  : ""
-              }
-              ${abnormalSchedules
-                .slice(0, 4)
-                .map(
-                  (sch) => `<button type="button" class="pill pill-warning home-anomaly-chip" data-anomaly-goto-schedules="1" title="点击查看异常定时任务">定时异常 · ${escapeHtml(sch.name)}</button>`
-                )
-                .join("")}
-              ${
-                abnormalSchedules.length > 4
-                  ? `<button type="button" class="pill pill-warning home-anomaly-chip" data-anomaly-goto-schedules="1">还有 ${abnormalSchedules.length - 4} 项定时异常 →</button>`
-                  : ""
-              }
-            </div>
-          </section>`
-        : ""
-    }
-
-    ${
-      totalPending
-        ? `<section id="home-actions-section" style="margin-bottom:18px">
-            <div class="section-header" style="margin-top:0">
-              <h2 class="section-title">待我处理 <span class="section-count">${totalPending}</span></h2>
-            </div>
-            <div class="action-list">
-              ${confirms.map((run) => renderConfirmCard(run, agentMap, controllerMap)).join("")}
-              ${actions.map((t) => renderActionCard(t, agentMap)).join("")}
-            </div>
-          </section>`
-        : ""
-    }
-
-    ${
-      playbooks.length
-        ? `<section class="playbook-quick-bar">
-            <span class="playbook-quick-label">${uiIcon("sparkles", 13)} 场景模板一键协作：</span>
-            ${playbooks
-              .slice(0, 6)
-              .map(
-                (p) => `<button type="button" class="playbook-quick-btn" data-quick-playbook="${escapeHtml(p.id)}" title="${escapeHtml(p.description || p.name)}">
-                  <span>${escapeHtml(p.icon || "✨")}</span>
-                  <span>${escapeHtml(p.name)}</span>
-                </button>`
-              )
-              .join("")}
-          </section>`
-        : ""
-    }
-
-    <div class="dashboard-grid">
-      <div class="dashboard-main">
-        <section class="panel">
-          <div class="panel-head">
-            <div class="row" style="gap:10px;flex-wrap:nowrap;min-width:0">
-              <h2 class="panel-title">${uiIcon("cpu", 14)} 任务动态</h2>
-              <div class="seg-control">
-                ${BOARD_FILTERS.map(
-                  (item) => `
-                  <button type="button" class="seg-btn ${boardFilter.id === item.id ? "active" : ""}" data-home-task-filter="${item.id}">
-                    ${escapeHtml(item.label)}${item.errCount ? `<span class="seg-err-count">${item.errCount}</span>` : ""}
-                  </button>
-                `
-                ).join("")}
-              </div>
-            </div>
-            <div class="row" style="gap:6px;flex-shrink:0">
-              ${
-                boardFilter.id === "failed" && recentFailed.length > 0
-                  ? `<button type="button" class="btn btn-ghost btn-sm" id="home-resolve-all-failed" data-resolve-since="${cutoff24h}" data-resolve-count="${recentFailed.length}" title="将近 24 小时内的未处理失败标为已知晓">${uiIcon("check", 12)} 全部已知晓</button>`
-                  : ""
-              }
-              <button type="button" class="btn btn-ghost btn-sm" id="home-goto-threads">全部记录 →</button>
-            </div>
-          </div>
-          ${renderTaskFeed(boardFilter.items.slice(0, BOARD_LIMIT), agentMap, boardFilter.empty, controllerMap)}
-          ${
-            boardFilter.items.length > BOARD_LIMIT
-              ? `<button type="button" class="board-more" id="home-board-more">还有 ${boardFilter.items.length - BOARD_LIMIT} 条，去任务记录查看 →</button>`
-              : ""
-          }
-        </section>
-      </div>
-
-      <aside class="dashboard-side">
-        ${renderNodeCapacityPanel(devices, agents)}
-        ${renderScheduleSummaryPanel(schedules, agentMap)}
-      </aside>
+    <div class="hm-page" id="home-page">
+      ${renderSyncBanner(vm.syncStatus)}
+      ${renderHeadline(vm.headline, vm.syncStatus)}
+      ${renderOnboardingSection(vm.onboarding, agentMap)}
+      ${renderTodoSection(vm, agentMap, controllerMap)}
+      ${renderProgressSection(vm.inProgress, s, agentMap)}
+      ${renderRecentDoneSection(vm.recentDone, agentMap)}
+      ${renderAutomationLine(vm.automationLine)}
     </div>
   `;
 
-  container.querySelector("#kpi-actions")?.addEventListener("click", () => {
-    const actionsEl = container.querySelector("#home-actions-section");
-    if (actionsEl) actionsEl.scrollIntoView({ behavior: "smooth", block: "start" });
-    else setState({ activeTab: "threads" });
+  restoreDraftsAndFocus(container, snap, { pollConnected: store.pollConnected });
+  bindHomeEvents(container, refreshFn, vm);
+}
+
+function navigateToThread(ctxId) {
+  if (!ctxId) return;
+  saveHomeScrollPosition();
+  setState({
+    activeTab: "threads",
+    threadFilter: "all",
+    threadSearch: "",
+    threadPage: 1,
+    selectedThreadId: ctxId,
+    selectedThreadDetail: null,
   });
-  container.querySelector("#kpi-tasks")?.addEventListener("click", () => setState({ activeTab: "threads" }));
-  container.querySelector("#kpi-nodes")?.addEventListener("click", () => setState({ activeTab: "agents" }));
-  container.querySelector("#kpi-schedules")?.addEventListener("click", () => {
-    setState(abnormalCount > 0 ? { activeTab: "schedules", scheduleFilter: "abnormal" } : { activeTab: "schedules" });
+}
+
+function navigateToThreadsFilter(filter = "all") {
+  saveHomeScrollPosition();
+  setState({
+    activeTab: "threads",
+    threadFilter: filter,
+    threadSearch: "",
+    threadPage: 1,
+    selectedThreadId: null,
+    selectedThreadDetail: null,
+  });
+}
+
+function navigateToScheduleDrawer(schKey) {
+  if (!schKey) return;
+  saveHomeScrollPosition();
+  const idx = schKey.indexOf(":::");
+  const sch = idx >= 0
+    ? (store.state?.schedules || []).find((x) => `${x.agent_id}:::${x.id}` === schKey)
+    : null;
+  setState({
+    activeTab: "schedules",
+    scheduleFilter: "all",
+    scheduleSearch: "",
+    selectedScheduleKey: schKey,
+    scheduleDrawerTab: sch?.driver === "hub" ? "run" : "edit",
+    selectedAgentId: null,
+    selectedDeviceId: null,
+    showSettingsDrawer: false,
+  });
+}
+
+function navigateToSchedulesFilter(filter = "all") {
+  saveHomeScrollPosition();
+  setState({
+    activeTab: "schedules",
+    scheduleFilter: filter,
+    scheduleSearch: "",
+    selectedScheduleKey: null,
+  });
+}
+
+function navigateToAgent(agentId = "") {
+  saveHomeScrollPosition();
+  const ag = agentId ? (store.state?.agents || []).find((a) => a.id === agentId) : null;
+  const nextCollapsed = ag?.device_id
+    ? (store.collapsedDeviceIds || []).filter((id) => id !== ag.device_id)
+    : (store.collapsedDeviceIds || []);
+  setState({
+    activeTab: "agents",
+    agentFilter: "all",
+    agentSearch: "",
+    collapsedDeviceIds: nextCollapsed,
+    focusDeviceId: ag?.device_id || "",
+    selectedAgentId: ag ? ag.id : null,
+  });
+}
+
+async function runHomeLockedTaskAction(container, lockKey, fn, reloadFn) {
+  if (homeInFlightKeys.has(lockKey)) return;
+  if (!store.pollConnected) {
+    showToast("连接已中断，恢复并核对最新状态后再操作", true);
+    return;
+  }
+  homeInFlightKeys.add(lockKey);
+  applyActionDisabledState(container, { pollConnected: store.pollConnected });
+  try {
+    await fn();
+  } catch (err) {
+    if (isStaleOrConflictError(err)) {
+      const idx = lockKey.indexOf(":");
+      const taskId = idx >= 0 ? lockKey.slice(idx + 1) : "";
+      if (taskId) {
+        extraPendingActions = extraPendingActions.filter((t) => t.id !== taskId);
+        extraFailedTasks = extraFailedTasks.filter((t) => t.id !== taskId);
+      }
+      showToast("这项待办已被处理或已过期，已为你刷新最新状态", true);
+      await reloadFn?.().catch(() => {});
+    } else {
+      showToast(err?.message || "操作失败", true);
+    }
+  } finally {
+    homeInFlightKeys.delete(lockKey);
+    applyActionDisabledState(container, { pollConnected: store.pollConnected });
+  }
+}
+
+function bindHomeEvents(container, refreshFn, vm) {
+  container.querySelector("#home-retry-sync")?.addEventListener("click", async () => {
+    try {
+      await refreshFn?.();
+      showToast("已重新核对最新状态");
+    } catch (err) {
+      showToast(err?.message || "暂时无法连接中台", true);
+    }
   });
 
-  container.querySelectorAll("[data-anomaly-goto-agents]").forEach((el) => {
-    el.addEventListener("click", () => setState({ activeTab: "agents" }));
-  });
-  container.querySelectorAll("[data-anomaly-goto-schedules]").forEach((el) => {
-    el.addEventListener("click", () => setState({ activeTab: "schedules", scheduleFilter: "abnormal" }));
+  container.querySelector("#home-load-more-pending")?.addEventListener("click", () => {
+    void loadMorePending(refreshFn);
   });
 
-  container.querySelector("#home-goto-threads")?.addEventListener("click", () => setState({ activeTab: "threads" }));
-  container.querySelector("#home-board-more")?.addEventListener("click", () => {
-    const threadFilter = boardFilter.id === "running" ? "active" : boardFilter.id === "failed" ? "failed" : "all";
-    setState({ activeTab: "threads", threadFilter, threadPage: 1 });
+  // 引导交互
+  container.querySelector("#home-onboarding-skip")?.addEventListener("click", () => {
+    writeOnboardingSkipped(true);
+    setState({});
   });
-  container.querySelector("#home-goto-agents")?.addEventListener("click", () => setState({ activeTab: "agents" }));
   container.querySelector("#home-onboarding-add")?.addEventListener("click", () => {
+    saveHomeScrollPosition();
     resetAddModalState("agent");
     setState({ showAddModal: "agent", showDispatchModal: false, showSettingsDrawer: false });
   });
+  container.querySelector("#home-onboarding-connect")?.addEventListener("click", () => {
+    saveHomeScrollPosition();
+    setState({ activeTab: "agents", agentFilter: "all", agentSearch: "" });
+  });
   container.querySelector("#home-onboarding-dispatch")?.addEventListener("click", () => {
+    saveHomeScrollPosition();
     resetDispatchModalState();
     setState({
       showDispatchModal: true,
@@ -698,90 +1149,236 @@ export function renderHomeView(container, refreshFn) {
       dispatchPlaybookId: "",
       dispatchPreselect: [],
       dispatchContextId: "",
+      dispatchGoalPrefill: "",
     });
   });
-  container.querySelector("#home-goto-cloud")?.addEventListener("click", () => {
-    setState({ activeTab: "agents", agentFilter: "cloud" });
+  container.querySelector("#home-onboarding-target")?.addEventListener("change", (e) => {
+    homeOnboardingDraft.targetId = String(e.target?.value || "");
   });
-  container.querySelector("#home-goto-schedules")?.addEventListener("click", () => setState({ activeTab: "schedules" }));
-
-  container.querySelectorAll("[data-quick-playbook]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const pid = btn.getAttribute("data-quick-playbook") || "";
-      setState({
-        showDispatchModal: true,
-        dispatchMode: "template",
-        dispatchPlaybookId: pid,
-        dispatchPreselect: [],
-        dispatchContextId: "",
+  container.querySelector("#home-onboarding-prompt")?.addEventListener("input", (e) => {
+    homeOnboardingDraft.prompt = String(e.target?.value || "");
+    homeOnboardingDraft.touched = true;
+  });
+  container.querySelector("#home-onboarding-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (onboardingSending) return;
+    if (!store.pollConnected) {
+      showToast("连接已中断，恢复后再发送测试任务", true);
+      return;
+    }
+    const targetEl = container.querySelector("#home-onboarding-target");
+    const promptEl = container.querySelector("#home-onboarding-prompt");
+    const targetId = String(targetEl?.value || homeOnboardingDraft.targetId || vm.onboarding.defaultTargetId || "").trim();
+    const prompt = String(promptEl?.value ?? homeOnboardingDraft.prompt ?? "").trim();
+    if (!targetId) {
+      showToast("请先选择一位要发送的助手", true);
+      targetEl?.focus?.();
+      return;
+    }
+    if (!prompt) {
+      showToast("请输入测试消息", true);
+      promptEl?.focus?.();
+      return;
+    }
+    onboardingSending = true;
+    const sendBtn = container.querySelector("#home-onboarding-send");
+    if (sendBtn) {
+      sendBtn.disabled = true;
+      sendBtn.textContent = "发送中...";
+    }
+    try {
+      await api.dispatchTask({
+        to: targetId,
+        title: "连接测试",
+        input_text: prompt,
       });
-    });
+      homeOnboardingDraft.prompt = DEFAULT_TEST_PROMPT;
+      homeOnboardingDraft.touched = false;
+      showToast("已发出测试任务，等待首条回执");
+      await refreshFn?.();
+    } catch (err) {
+      showToast(err?.message || "发送测试任务失败", true);
+    } finally {
+      onboardingSending = false;
+      if (sendBtn) {
+        sendBtn.disabled = !store.pollConnected;
+        sendBtn.textContent = "发送测试任务";
+      }
+    }
   });
 
-  container.querySelectorAll("[data-goto-schedules]").forEach((el) => {
-    el.addEventListener("click", () => setState({ activeTab: "schedules" }));
-  });
-
-  container.querySelectorAll("[data-focus-device]").forEach((el) => {
-    el.addEventListener("click", () => {
-      const devId = el.getAttribute("data-focus-device");
-      const nextCollapsed = (store.collapsedDeviceIds || []).filter((id) => id !== devId);
-      setState({
-        activeTab: "agents",
-        agentFilter: "all",
-        collapsedDeviceIds: nextCollapsed,
-        focusDeviceId: devId,
-      });
-    });
-  });
-
-  container.querySelectorAll("[data-home-task-filter]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      setState({ homeTaskFilter: btn.getAttribute("data-home-task-filter") });
-    });
-  });
-
-  bindHomeEvents(container, refreshFn);
-}
-
-function bindHomeEvents(container, refreshFn) {
+  // 导航跳转：清理冲突筛选与搜索词，保存首页滚动位置。
   container.querySelectorAll("[data-view-thread]").forEach((el) => {
     el.addEventListener("click", (e) => {
-      if (
-        e.target.closest("[data-cancel-task]") ||
-        e.target.closest("[data-retry-task]") ||
-        e.target.closest("[data-resolve-task]") ||
-        e.target.closest(".attachment-bar")
-      ) {
-        return;
+      if (e.target?.closest?.("button, a, input, select, textarea, .attachment-bar")) {
+        if (!el.matches?.("button[data-view-thread]")) return;
       }
-      setState({ activeTab: "threads", selectedThreadId: el.getAttribute("data-view-thread"), selectedThreadDetail: null });
+      navigateToThread(el.getAttribute("data-view-thread"));
+    });
+  });
+  container.querySelectorAll("[data-goto-threads]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      navigateToThreadsFilter(btn.getAttribute("data-goto-threads") || "all");
+    });
+  });
+  container.querySelectorAll("[data-open-schedule]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation?.();
+      navigateToScheduleDrawer(btn.getAttribute("data-open-schedule"));
+    });
+  });
+  container.querySelectorAll("[data-goto-schedules]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      navigateToSchedulesFilter(btn.getAttribute("data-goto-schedules") || "all");
+    });
+  });
+  container.querySelectorAll("[data-focus-agent]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      navigateToAgent(btn.getAttribute("data-focus-agent") || "");
     });
   });
 
-  bindWorkflowActionEvents(container, { prefix: "wf", reloadFn: refreshFn, cancelSource: "在首页概览" });
-  bindTaskActionEvents(container, {
-    reloadFn: refreshFn,
-    filesMap: homeReplyPendingFiles,
-    cancelMessage: "控制台概览取消任务",
-    confirmActionCardCancel: true,
-    denyDefaultNote: "拒绝执行",
-    replyToast: "回复已发送，任务继续执行",
-    resolveToast: "已标为已知晓",
+  // 草稿同步：避免实时更新时丢失文字与附件。
+  container.querySelectorAll("[data-auth-note]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const tid = inp.getAttribute("data-auth-note");
+      if (tid) homeAuthNoteDrafts.set(tid, inp.value);
+    });
+  });
+  container.querySelectorAll("[data-reply-form]").forEach((form) => {
+    const tid = form.getAttribute("data-reply-form");
+    const field = form.querySelector?.('input[name="reply"], textarea[name="body"]');
+    field?.addEventListener("input", () => {
+      if (tid) homeReplyDrafts.set(tid, field.value);
+    });
   });
 
-  container.querySelector("#home-resolve-all-failed")?.addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    const sinceMs = Number(btn?.getAttribute?.("data-resolve-since") || 0) || undefined;
-    const cnt = Number(btn?.getAttribute?.("data-resolve-count") || 0);
-    if (!confirm(`确认将近 24 小时内的 ${cnt || "全部"} 条未处理失败标为已知晓吗？`)) return;
-    try {
-      const res = await api.resolveAllFailed(sinceMs ? { sinceMs } : {});
-      showToast(res.resolved_count ? `已将 ${res.resolved_count} 条失败标为已知晓` : "当前没有未处理的失败任务");
-      await refreshFn();
-    } catch (err) {
-      showToast(err.message, true);
-    }
+  // 附件队列（直接复用既有组件）
+  bindTaskReplyFiles(container, homeReplyPendingFiles);
+
+  // 多步流程操作（已有 runLockedAction 防双击与草稿缓存）
+  bindWorkflowActionEvents(container, { prefix: "wf", reloadFn: refreshFn, cancelSource: "在首页" });
+
+  // 独立任务审批/回复/重试/消红/取消（增加 request_id 防过期审批 + 防双击锁 + 409 自动刷新）。
+  container.querySelectorAll("[data-decide-approve]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-decide-approve");
+      const itemEl = btn.closest?.("[data-auth-request-id]");
+      const requestId = itemEl?.getAttribute?.("data-auth-request-id") || "";
+      const scope = btn.closest?.(".stack-sm") || container;
+      const note = String(scope.querySelector?.(`[data-auth-note="${CSS.escape(id)}"]`)?.value ?? homeAuthNoteDrafts.get(id) ?? "");
+      void runHomeLockedTaskAction(container, `auth:${id}`, async () => {
+        await api.decideApproval(id, "approve", note, requestId);
+        homeAuthNoteDrafts.delete(id);
+        extraPendingActions = extraPendingActions.filter((t) => t.id !== id);
+        showToast("已签名批准执行");
+        await refreshFn?.();
+      }, refreshFn);
+    });
+  });
+
+  container.querySelectorAll("[data-decide-deny]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-decide-deny");
+      const itemEl = btn.closest?.("[data-auth-request-id]");
+      const requestId = itemEl?.getAttribute?.("data-auth-request-id") || "";
+      const scope = btn.closest?.(".stack-sm") || container;
+      const note = String(scope.querySelector?.(`[data-auth-note="${CSS.escape(id)}"]`)?.value ?? homeAuthNoteDrafts.get(id) ?? "") || "拒绝执行";
+      void runHomeLockedTaskAction(container, `auth:${id}`, async () => {
+        await api.decideApproval(id, "deny", note, requestId);
+        homeAuthNoteDrafts.delete(id);
+        extraPendingActions = extraPendingActions.filter((t) => t.id !== id);
+        showToast("已拒绝该任务");
+        await refreshFn?.();
+      }, refreshFn);
+    });
+  });
+
+  container.querySelectorAll("[data-quick-reply-task]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-quick-reply-task");
+      const val = btn.getAttribute("data-quick-reply-value") || "";
+      const itemEl = btn.closest?.("[data-input-request-id]");
+      const requestId = itemEl?.getAttribute?.("data-input-request-id") || "";
+      if (!id || !val) return;
+      void runHomeLockedTaskAction(container, `reply:${id}`, async () => {
+        await api.replyTask(id, val, [], requestId);
+        homeReplyDrafts.delete(id);
+        homeReplyPendingFiles.delete(id);
+        extraPendingActions = extraPendingActions.filter((t) => t.id !== id);
+        showToast("已提交快捷回复");
+        await refreshFn?.();
+      }, refreshFn);
+    });
+  });
+
+  container.querySelectorAll("[data-reply-form]").forEach((form) => {
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const id = form.getAttribute("data-reply-form");
+      const itemEl = form.closest?.("[data-input-request-id]");
+      const requestId = itemEl?.getAttribute?.("data-input-request-id") || "";
+      const field = form.querySelector?.('input[name="reply"], textarea[name="body"]');
+      const fd = typeof FormData === "function" ? new FormData(form) : null;
+      const text = String(field?.value ?? fd?.get("reply") ?? fd?.get("body") ?? homeReplyDrafts.get(id) ?? "").trim();
+      const files = homeReplyPendingFiles.get(id) || [];
+      if (!text && !files.length) {
+        showToast("请输入补充说明或附加文件", true);
+        return;
+      }
+      void runHomeLockedTaskAction(container, `reply:${id}`, async () => {
+        const uploaded = files.length ? await uploadFilesToAttachments(files, { taskId: id }) : [];
+        await api.replyTask(id, text, uploaded, requestId);
+        homeReplyDrafts.delete(id);
+        homeReplyPendingFiles.delete(id);
+        extraPendingActions = extraPendingActions.filter((t) => t.id !== id);
+        showToast("回复已发送，任务继续执行");
+        await refreshFn?.();
+      }, refreshFn);
+    });
+  });
+
+  container.querySelectorAll("[data-cancel-task]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation?.();
+      const id = btn.getAttribute("data-cancel-task");
+      if (!confirm("确认取消这个等待回复的任务吗？")) return;
+      void runHomeLockedTaskAction(container, `cancel:${id}`, async () => {
+        await api.cancelTask(id, "在首页取消任务");
+        homeReplyDrafts.delete(id);
+        homeReplyPendingFiles.delete(id);
+        extraPendingActions = extraPendingActions.filter((t) => t.id !== id);
+        showToast("任务已取消");
+        await refreshFn?.();
+      }, refreshFn);
+    });
+  });
+
+  container.querySelectorAll("[data-retry-task]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation?.();
+      const id = btn.getAttribute("data-retry-task");
+      void runHomeLockedTaskAction(container, `retry:${id}`, async () => {
+        const res = await api.retryTask(id);
+        extraFailedTasks = extraFailedTasks.filter((t) => t.id !== id);
+        const dropped = Number(res?.dropped_attachments || 0);
+        showToast(dropped > 0 ? `已重新发起任务（${dropped} 个临时附件已过期未携带）` : "已重新发起任务");
+        await refreshFn?.();
+      }, refreshFn);
+    });
+  });
+
+  container.querySelectorAll("[data-resolve-task]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation?.();
+      const id = btn.getAttribute("data-resolve-task");
+      void runHomeLockedTaskAction(container, `resolve:${id}`, async () => {
+        await api.resolveTask(id);
+        extraFailedTasks = extraFailedTasks.filter((t) => t.id !== id);
+        showToast("已标为已知晓");
+        await refreshFn?.();
+      }, refreshFn);
+    });
   });
 
   bindMarkdownCopy(container);

@@ -30,6 +30,12 @@ export const api = {
   login: (token) => apiFetch("/api/v1/auth/login", { method: "POST", body: { token } }),
   logout: () => apiFetch("/api/v1/auth/logout", { method: "POST", body: {} }),
   state: () => apiFetch("/api/v1/state"),
+  statePending: ({ kind, state = "", limit = 50, cursor = "" } = {}) => {
+    const qs = new URLSearchParams({ kind: String(kind || ""), limit: String(limit) });
+    if (state) qs.set("state", String(state));
+    if (cursor) qs.set("cursor", String(cursor));
+    return apiFetch(`/api/v1/state/pending?${qs.toString()}`);
+  },
   poll: (since, timeout = 30) => apiFetch(`/api/v1/poll?since=${since}&timeout=${timeout}`),
   connectEvents: ({ onReady, onDelta, onError } = {}) => {
     if (typeof EventSource !== "function") return null;
@@ -105,12 +111,13 @@ export const api = {
   testWake: (id) => apiFetch(`/api/v1/agents/${encodeURIComponent(id)}/wake-test`, { method: "POST", body: {} }),
 
   dispatchTask: (payload) => apiFetch("/api/v1/tasks", { method: "POST", body: payload }),
-  replyTask: (id, bodyText, attachments = []) =>
+  replyTask: (id, bodyText, attachments = [], requestId = "") =>
     apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}/reply`, {
       method: "POST",
       body: {
         body: bodyText,
         ...(Array.isArray(attachments) && attachments.length ? { attachments } : {}),
+        ...(requestId ? { request_id: String(requestId) } : {}),
       },
     }),
   cancelTask: (id, reason = "") => apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}/cancel`, { method: "POST", body: { reason } }),
@@ -134,8 +141,11 @@ export const api = {
     if (Number(limit) > 0) qs.set("limit", String(Number(limit)));
     return apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}/activities?${qs.toString()}`);
   },
-  decideApproval: (id, decision, note = "") =>
-    apiFetch(`/api/v1/approvals/${encodeURIComponent(id)}/decide`, { method: "POST", body: { decision, note } }),
+  decideApproval: (id, decision, note = "", requestId = "") =>
+    apiFetch(`/api/v1/approvals/${encodeURIComponent(id)}/decide`, {
+      method: "POST",
+      body: { decision, note, ...(requestId ? { request_id: String(requestId) } : {}) },
+    }),
 
   uploadFile: async (file, { taskId = null } = {}) => {
     const headers = {
