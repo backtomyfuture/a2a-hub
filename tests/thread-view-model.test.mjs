@@ -10,11 +10,21 @@ import { TaskService } from "../src/core/task-service.mjs";
 import { enrichStateSnapshot } from "../src/server/state-views.mjs";
 import { HubStore } from "../src/store/db.mjs";
 import { FileStore } from "../src/store/files.mjs";
+import { renderAgentCard } from "../src/web/components/agent-card.js";
+import { renderAgentDrawer } from "../src/web/components/agent-drawer.js";
+import { renderThreadListBody } from "../src/web/components/thread-list.js";
 import { renderThreadDetailView } from "../src/web/components/thread-process.js";
+import { renderWorkflowActionControls } from "../src/web/components/workflow-actions.js";
+import { setState } from "../src/web/state.js";
 import {
+  buildThreadListItem,
   buildThreadListModel,
   buildThreadViewModel,
+  explainFailureVM,
+  extractStructuredReceiptVM,
   isZeroActionProactiveTurn,
+  redactSensitiveDisplayText,
+  resolveTaskFailureInfo,
   splitAttachmentsByRole,
   stripProtocolNoise,
 } from "../src/web/thread-view-model.js";
@@ -1116,4 +1126,743 @@ test("PR #200 回归: receipt.meta.actual_model / progress.receipt_schema_valida
   assert.equal(nMeta?.schemaValidation?.valid, true);
   assert.ok(nHi?.progressText?.includes("正在构建镜像") && nHi?.progressText?.includes("100%"), `percent>100 应 clamp 为 100%: ${nHi?.progressText}`);
   assert.ok(nLo?.progressText?.includes("初始化环境") && nLo?.progressText?.includes("0%"), `percent<0 应 clamp 为 0%: ${nLo?.progressText}`);
+});
+
+test("PR6: 固定串行/并行分支/动态协作进度诚实呈现（不伪造分母或未来步骤）", () => {
+  const agentMap = new Map([
+    ["leader-1", { id: "leader-1", name: "总管", role: "leader", online: true }],
+    ["w-1", { id: "w-1", name: "甲", role: "worker", online: true }],
+    ["w-2", { id: "w-2", name: "乙", role: "worker", online: true }],
+    ["w-3", { id: "w-3", name: "丙", role: "worker", online: true }],
+  ]);
+
+  // 1) 固定串行流程：有可靠总步数时在列表、进度条与过程骨架均显示「第 2/4 步」
+  const listSerial = buildThreadListItem(
+    {
+      context_id: "ctx_wf_serial",
+      title: "固定发布流程",
+      states: { working: 1 },
+      workflow: {
+        id: "wf_s1",
+        status: "running",
+        is_dag: false,
+        current_step_index: 1,
+        total_steps: 4,
+        current_step_name: "审稿",
+      },
+      agents: ["w-1", "w-1"],
+    },
+    { agentMap }
+  );
+  assert.equal(listSerial.subtitle, "第 2/4 步 · 审稿");
+  assert.deepEqual(listSerial.agents, ["w-1"], "列表 agents 应去重");
+
+  const serialDetail = {
+    context_id: "ctx_wf_serial",
+    title: "固定发布流程",
+    workflow_run: {
+      id: "wf_s1",
+      playbook_name: "内容发布",
+      status: "running",
+      current_step_index: 1,
+      steps: [{ name: "采集" }, { name: "审稿" }, { name: "排版" }, { name: "归档" }],
+      step_states: [
+        { status: "completed", task_ids: ["t_s1"] },
+        { status: "running", task_ids: ["t_s2", "t_s2"] }, // 故意重复验证去重
+        { status: "pending", task_ids: [] },
+        { status: "pending", task_ids: [] },
+      ],
+    },
+    tasks: [
+      { id: "t_s1", to_agent_id: "w-1", state: "completed", created_at: 1000, completed_at: 2000, receipt: { summary: "已采集 10 条" } },
+      { id: "t_s2", to_agent_id: "w-2", state: "working", created_at: 2500, claimed_at: 3000 },
+    ],
+  };
+  const vmSerial = buildThreadViewModel(serialDetail, { agentMap, now: 8000 });
+  assert.equal(vmSerial.liveProgress?.progressMeta?.mode, "workflow_serial");
+  assert.equal(vmSerial.liveProgress?.progressMeta?.stepIndex, 2);
+  assert.equal(vmSerial.liveProgress?.progressMeta?.stepTotal, 4);
+  assert.equal(vmSerial.liveProgress?.progressMeta?.queueWaitMs, 500);
+  assert.equal(vmSerial.liveProgress?.progressMeta?.execDurationMs, 5000);
+  assert.equal(vmSerial.processModel.chains[0].stages[1].workerNodes.length, 1, "重复 task_ids 应去重");
+  const serialHtml = renderThreadDetailView(vmSerial, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(serialHtml.includes("第 2/4 步"));
+  assert.ok(serialHtml.includes("正在处理，暂未收到阶段进展"));
+  assert.ok(serialHtml.includes("排队等待 500ms") && serialHtml.includes("已执行 5s"));
+
+  // 2) 并行 DAG 分支：不伪造串行「第 X/Y 步」分母，展示真实正在执行项与已完成项
+  const parallelDetail = {
+    context_id: "ctx_wf_dag",
+    title: "并行调研流程",
+    workflow_run: {
+      id: "wf_dag1",
+      playbook_name: "并行分析",
+      status: "running",
+      current_step_index: 1,
+      steps: [
+        { name: "背景收集" },
+        { name: "竞品对比", depends_on: [0] },
+        { name: "风险评估", depends_on: [0] },
+      ],
+      step_states: [
+        { status: "completed", task_ids: ["td_1"] },
+        { status: "running", task_ids: ["td_2"] },
+        { status: "running", task_ids: ["td_3"] },
+      ],
+    },
+    tasks: [
+      { id: "td_1", to_agent_id: "w-1", state: "completed", created_at: 1000, completed_at: 2000, receipt: { summary: "背景完成" } },
+      { id: "td_2", to_agent_id: "w-2", title: "竞品对比", state: "working", created_at: 2100 },
+      { id: "td_3", to_agent_id: "w-3", title: "风险评估", state: "submitted", created_at: 2200 },
+    ],
+  };
+  const vmParallel = buildThreadViewModel(parallelDetail, { agentMap, now: 5200 });
+  assert.equal(vmParallel.liveProgress?.progressMeta?.mode, "workflow_parallel");
+  assert.equal(vmParallel.liveProgress?.progressMeta?.stepTotal, null);
+  const parallelHtml = renderThreadDetailView(vmParallel, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(!parallelHtml.includes("第 2/3 步"), "并行/DAG 流程不应伪造串行第 X/Y 步");
+  assert.ok(parallelHtml.includes("当前：") && parallelHtml.includes("已完成 1 项"));
+  assert.ok(parallelHtml.includes("排队等待开始"), "submitted 子节点应明确显示排队等待开始");
+
+  // 3) 动态总管协作：只显示已知负责人、当前工作、已完成项与耗时，绝不绘制 /max_rounds 或 /max_subtasks
+  const coordActive = {
+    context_id: "ctx_coord_dyn",
+    title: "动态排障",
+    coordinator: {
+      root_task_id: "cr_1",
+      agent_id: "leader-1",
+      status: "waiting_subtasks",
+      current_round: 2,
+      business_round: 2,
+      max_rounds: 8,
+      total_subtasks: 2,
+      max_subtasks: 12,
+    },
+    tasks: [
+      {
+        id: "cr_1",
+        to_agent_id: "leader-1",
+        state: "completed",
+        source: "coordinator",
+        created_at: 1000,
+        completed_at: 1500,
+        params: { coordinator: { enabled: true, root_task_id: "cr_1", round: 1 } },
+        receipt: { summary: "已拆解首批排查" },
+      },
+      {
+        id: "cs_done",
+        parent_task_id: "cr_1",
+        to_agent_id: "w-1",
+        title: "查日志",
+        state: "completed",
+        source: "coordinator_subtask",
+        created_at: 1600,
+        completed_at: 3600,
+        params: { _coord_subtask: { root_task_id: "cr_1", round: 1 } },
+        receipt: { summary: "日志异常定位完毕" },
+      },
+      {
+        id: "cs_run",
+        parent_task_id: "cr_1",
+        to_agent_id: "w-2",
+        title: "核对配置",
+        state: "working",
+        source: "coordinator_subtask",
+        created_at: 2000,
+        claimed_at: 2500,
+        params: { _coord_subtask: { root_task_id: "cr_1", round: 1 } },
+      },
+    ],
+  };
+  const vmDyn = buildThreadViewModel(coordActive, { agentMap, now: 7500 });
+  assert.equal(vmDyn.liveProgress?.progressMeta?.mode, "coordinator");
+  assert.equal(vmDyn.liveProgress?.progressMeta?.stepTotal, null);
+  assert.equal(vmDyn.liveProgress?.progressMeta?.leaderName, "总管");
+  assert.equal(vmDyn.liveProgress?.progressMeta?.completedItems.length, 1);
+  assert.equal(vmDyn.liveProgress?.progressMeta?.currentItems.length, 1);
+  const dynHtml = renderThreadDetailView(vmDyn, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(dynHtml.includes("总管 正在协调") && dynHtml.includes("已完成 1 项"));
+  assert.ok(!dynHtml.includes("/8") && !dynHtml.includes("/12"), "动态协作不得绘制 max_rounds/max_subtasks 分母");
+  assert.ok(dynHtml.includes("正在处理，暂未收到阶段进展"), "无阶段消息应诚实展示固定文案");
+});
+
+test("PR6: 节点去重（含循环 triggered_by_activity_id 防死循环）与无阶段/仅存活信号诚实提示", () => {
+  const agentMap = new Map([
+    ["leader-1", { id: "leader-1", name: "总管", role: "leader", online: true }],
+    ["w-1", { id: "w-1", name: "甲", role: "worker", online: true }],
+    ["w-2", { id: "w-2", name: "乙", role: "worker", online: true }],
+  ]);
+
+  // 循环活动引用 + 重复任务对象
+  const subA = {
+    id: "sub_a",
+    parent_task_id: "root_1",
+    to_agent_id: "w-1",
+    state: "completed",
+    source: "coordinator_subtask",
+    created_at: 2000,
+    completed_at: 3000,
+    params: { _coord_subtask: { root_task_id: "root_1", round: 1, triggered_by_activity_id: 2 } },
+    receipt: { summary: "A 完成" },
+  };
+  const subB = {
+    id: "sub_b",
+    parent_task_id: "root_1",
+    to_agent_id: "w-2",
+    state: "completed",
+    source: "coordinator_subtask",
+    created_at: 2100,
+    completed_at: 3100,
+    params: { _coord_subtask: { root_task_id: "root_1", round: 1, triggered_by_activity_id: 1 } },
+    receipt: { summary: "B 完成" },
+  };
+  const vmCycle = buildThreadViewModel(
+    {
+      context_id: "ctx_cycle",
+      title: "循环去重测试",
+      coordinator: { root_task_id: "root_1", agent_id: "leader-1", status: "completed", final_task_id: "root_1" },
+      tasks: [
+        {
+          id: "root_1",
+          to_agent_id: "leader-1",
+          state: "completed",
+          source: "coordinator",
+          created_at: 1000,
+          completed_at: 4000,
+          params: { coordinator: { enabled: true, root_task_id: "root_1", round: 1 } },
+          receipt: { text: "总管已完成" },
+        },
+        subA,
+        subA,
+        subB,
+      ],
+    },
+    {
+      agentMap,
+      activities: [
+        { id: 1, task_id: "sub_a", body: "a" },
+        { id: 2, task_id: "sub_b", body: "b" },
+      ],
+    }
+  );
+  assert.equal(vmCycle.rawTasks.length, 3, "rawTasks 应按 task.id 去重");
+  const allRenderedTaskIds = [];
+  const collect = (node) => {
+    if (!node) return;
+    allRenderedTaskIds.push(node.taskId);
+    for (const c of node.followUps || []) collect(c);
+  };
+  for (const st of vmCycle.processModel.chains[0].stages) {
+    collect(st.leaderNode);
+    for (const wn of st.workerNodes) collect(wn);
+  }
+  assert.equal(new Set(allRenderedTaskIds).size, allRenderedTaskIds.length, "过程树节点不得重复");
+  assert.ok(allRenderedTaskIds.includes("sub_a") && allRenderedTaskIds.includes("sub_b"), "环引用断环后节点不可丢失");
+
+  // 单任务无阶段进展但在线：不推测具体动作
+  const vmSilent = buildThreadViewModel(
+    {
+      context_id: "ctx_silent",
+      title: "静默执行中",
+      tasks: [{ id: "ts_1", to_agent_id: "w-1", state: "working", created_at: 1000 }],
+    },
+    { agentMap, now: 6000 }
+  );
+  assert.equal(vmSilent.liveProgress?.headline, "甲 正在处理，暂未收到阶段进展");
+  assert.equal(vmSilent.liveProgress?.detailLine, "仅收到在线存活信号，暂不推测具体动作");
+});
+
+test("PR6: 无正文但有附件/结构化结果不被抹掉，真正空回执不冒充成功交付", () => {
+  const agentMap = new Map([["w-1", { id: "w-1", name: "报告助手", role: "worker", online: true }]]);
+
+  // 1) 无正文但有 worker_artifact 附件 -> verified，结果区保留下载附件
+  const vmAttOnly = buildThreadViewModel(
+    {
+      context_id: "ctx_att_only",
+      title: "生成周报文件",
+      tasks: [
+        {
+          id: "ta_1",
+          to_agent_id: "w-1",
+          state: "completed",
+          created_at: 1000,
+          completed_at: 2000,
+          receipt: {
+            attachments: [{ file_id: "a1b2c3d4e5f60718", name: "weekly.pdf", attachment_role: "worker_artifact" }],
+          },
+        },
+      ],
+    },
+    { agentMap }
+  );
+  assert.equal(vmAttOnly.header.overallStatus, "completed");
+  assert.equal(vmAttOnly.actionItems.length, 0);
+  assert.equal(vmAttOnly.resultSection?.mode, "direct_reply");
+  const attHtml = renderThreadDetailView(vmAttOnly, { agentMap, expandedNodeIds: new Set(["ta_1"]), expandedChainIds: new Set() });
+  assert.ok(attHtml.includes("weekly.pdf"), "无正文但有附件时结果区与详情均应保留附件");
+  assert.ok(attHtml.includes("未附带正文，已返回交付附件或结构化结果。"));
+
+  // 2) 无正文但有业务 receipt.data（剔除纯 meta 键）-> verified，直接展示结构化结果
+  const structuredTask = {
+    id: "td_1",
+    to_agent_id: "w-1",
+    state: "completed",
+    created_at: 1000,
+    completed_at: 2000,
+    receipt: {
+      data: {
+        session_id: "sess_hidden",
+        actual_model: "gpt-test",
+        matched_count: 7,
+        items: ["alpha", "beta"],
+      },
+    },
+  };
+  const extracted = extractStructuredReceiptVM(structuredTask);
+  assert.deepEqual(extracted?.data, { matched_count: 7, items: ["alpha", "beta"] });
+  const vmDataOnly = buildThreadViewModel(
+    { context_id: "ctx_data_only", title: "结构化查询", tasks: [structuredTask] },
+    { agentMap }
+  );
+  assert.equal(vmDataOnly.header.overallStatus, "completed");
+  const dataHtml = renderThreadDetailView(vmDataOnly, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(dataHtml.includes("matched_count") && !dataHtml.includes("sess_hidden"), "结果区应展示业务结构化字段并剔除运行元数据");
+
+  // 3) 真正空回执 -> 绝不渲染绿色「已完成」或虚假交付结果
+  const vmEmpty = buildThreadViewModel(
+    {
+      context_id: "ctx_empty",
+      title: "空返回",
+      tasks: [{ id: "te_1", to_agent_id: "w-1", state: "completed", created_at: 1000, completed_at: 2000, receipt: {} }],
+    },
+    { agentMap }
+  );
+  assert.equal(vmEmpty.header.overallStatus, "needs_review");
+  assert.equal(vmEmpty.header.overallStatusLabel, "空回执 · 待核实");
+  assert.equal(vmEmpty.resultSection?.mode, "empty_receipt");
+  const emptyHtml = renderThreadDetailView(vmEmpty, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(emptyHtml.includes("未收到有效交付内容（空回执）"));
+  assert.ok(emptyHtml.includes("空回执 · 待核实"));
+});
+
+test("PR6: 已知错误码人话与建议、未知错误诚实提示（严守 #218 零猜测）与技术区全面脱敏", () => {
+  const agentMap = new Map([
+    ["leader-1", { id: "leader-1", name: "总管", role: "leader", online: true }],
+    ["w-1", { id: "w-1", name: "代码手", role: "worker", online: true }],
+  ]);
+  const SECRET_OWNER = "ah_owner_supersecret12345";
+  const SECRET_SK = "sk-proj-abcdefghijklmnopqrstuvwxyz";
+  const SECRET_GHP = "ghp_0123456789abcdefghij1234";
+  const SECRET_DB = "postgres://admin:TopSecretPW@db.example.invalid/app";
+
+  // 1) 已知旧错误码
+  assert.equal(explainFailureVM("task_lease_expired").code, "task_lease_expired");
+  assert.ok(explainFailureVM("task_lease_expired").summary.includes("执行超时"));
+  assert.equal(explainFailureVM("receipt_schema_violation: missing title").code, "receipt_schema_violation");
+  assert.equal(explainFailureVM("receipt_schema_violation_lease_expired: bad").code, "receipt_schema_violation_lease_expired");
+  assert.equal(explainFailureVM("coordinator_deadline_exceeded").code, "deadline_exceeded");
+  assert.equal(explainFailureVM("coordinator_max_rounds_reached").code, "max_rounds_reached");
+  assert.equal(explainFailureVM("coordinator_max_subtasks_reached").code, "max_subtasks_reached");
+  assert.equal(explainFailureVM("unanswered_question_timeout").code, "unanswered_question_timeout");
+  assert.equal(explainFailureVM("", { state: "rejected" }).code, "rejected");
+
+  // 2) #218 未就绪：未知报错含 429/quota/401/reset at 时绝不猜测类型或编造恢复时间
+  const unknownQuota = explainFailureVM(`429 quota exceeded usage limit reached reset at 18:00 token=${SECRET_SK}`);
+  assert.equal(unknownQuota.known, false);
+  assert.equal(unknownQuota.summary, "未收到明确失败原因");
+  assert.ok(!unknownQuota.summary.includes("额度") && !unknownQuota.summary.includes("限流") && !unknownQuota.summary.includes("18:00"));
+  assert.ok(!unknownQuota.rawEvidence.includes(SECRET_SK), "失败证据必须脱敏");
+  assert.ok(unknownQuota.rawEvidence.includes("[REDACTED]"));
+
+  const unknownEmpty = explainFailureVM("");
+  assert.equal(unknownEmpty.known, false);
+  assert.equal(unknownEmpty.summary, "未收到明确失败原因");
+  assert.equal(unknownEmpty.rawEvidence, "");
+
+  // 3) 脱敏函数保留 hub://files/<hex> 引用，清理多种常见凭据
+  const sampleText = `hub://files/0123456789abcdef ${SECRET_OWNER} ${SECRET_SK} ${SECRET_GHP} ${SECRET_DB} 密码："MyPass1234" Authorization: Bearer abcdef1234567890`;
+  const redacted = redactSensitiveDisplayText(sampleText);
+  assert.ok(redacted.includes("hub://files/0123456789abcdef"), "hub://files 引用必须保留");
+  assert.ok(!redacted.includes(SECRET_OWNER));
+  assert.ok(!redacted.includes(SECRET_SK));
+  assert.ok(!redacted.includes(SECRET_GHP));
+  assert.ok(!redacted.includes("TopSecretPW"));
+  assert.ok(!redacted.includes("MyPass1234"));
+  assert.ok(!redacted.includes("abcdef1234567890"));
+
+  // 4) 负责人接手失败 + Depth 3 脱敏技术区验证
+  const coordFailDetail = {
+    context_id: "ctx_coord_fail",
+    title: "负责人失败案例",
+    coordinator: {
+      root_task_id: "cf_1",
+      agent_id: "leader-1",
+      status: "failed",
+      error_message: `coordinator_deadline_exceeded api_key="${SECRET_SK}"`,
+    },
+    tasks: [
+      {
+        id: "cf_1",
+        to_agent_id: "leader-1",
+        state: "failed",
+        source: "coordinator",
+        created_at: 1000,
+        completed_at: 5000,
+        input_text: `连接 ${SECRET_DB} 执行`,
+        error_message: `boom token=${SECRET_OWNER}`,
+        workspace: `/tmp/work?token=${SECRET_OWNER}`,
+        params: { coordinator: { enabled: true, root_task_id: "cf_1", round: 1 } },
+        receipt: { text: `debug ${SECRET_GHP}`, data: { key: SECRET_SK } },
+        messages: [{ kind: "error", from_node: "leader-1", body: `failed with ${SECRET_OWNER}`, created_at: 4000 }],
+      },
+    ],
+  };
+  const vmFail = buildThreadViewModel(coordFailDetail, { agentMap });
+  const rawHtml = renderThreadDetailView(vmFail, { rawLogMode: true, agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(rawHtml.includes("已超过本次协作的总时限"));
+  assert.ok(rawHtml.includes("已自动对常见令牌、密钥、口令与带凭据链接做脱敏显示"));
+  for (const secret of [SECRET_OWNER, SECRET_SK, SECRET_GHP, "TopSecretPW"]) {
+    assert.ok(!rawHtml.includes(secret), `Depth 3 原始日志不得泄露敏感串: ${secret}`);
+  }
+});
+
+test("PR6: 列表与详情对 paused_error 判定一致，且缺少服务端今日计数时不误称「今日」", () => {
+  const th = {
+    context_id: "ctx_wf_paused",
+    title: "暂停流程",
+    states: { failed: 1 },
+    workflow: { id: "wf_p1", status: "paused_error" },
+    is_scheduled: false,
+    agents: ["w-1"],
+  };
+  const item = buildThreadListItem(th);
+  assert.equal(item.overallStatus, "pending", "paused_error 在列表侧应与详情一致归类为 pending");
+  assert.equal(item.statusDotTone, "amber");
+
+  const listModelNoToday = buildThreadListModel(
+    [{ context_id: "c_sch_old", title: "旧定时记录", is_scheduled: true, states: { completed: 1 }, agents: ["w-1"], updated_at: 1000 }],
+    { filter: "all", scheduledSummary: null }
+  );
+  assert.equal(listModelNoToday.scheduledBar.todayOkCount, null);
+  const bodyHtml = renderThreadListBody({ listModel: listModelNoToday });
+  assert.ok(bodyHtml.includes("自动定时记录（1 条常规记录）"));
+  assert.ok(!bodyHtml.includes("今日"), "未提供服务端今日精确计数时不得误称「今日」");
+});
+
+test("PR6B + 合并回归: 结构化失败分类、无/估算 reset_at 不承诺恢复、受限不直接重试、零重复块", () => {
+  const SECRET_KEY = "sk-proj-pr6bsecret1234567890abcd";
+  const agentMap = new Map([
+    ["w-1", { id: "w-1", name: "代码手", role: "worker", online: true }],
+  ]);
+
+  // 1) quota_exhausted 带显式 reset_at -> 展示预计恢复时间，不渲染立即重试按钮，单块无重复
+  const explicitResetIso = "2026-12-24T00:00:00.000Z";
+  const vmQuotaExplicit = buildThreadViewModel(
+    {
+      context_id: "ctx_pr6b_q1",
+      title: "额度明确恢复时间",
+      tasks: [
+        {
+          id: "tq_1",
+          to_agent_id: "w-1",
+          state: "failed",
+          created_at: 1000,
+          completed_at: 2000,
+          error_message: `You hit usage limit api_key=${SECRET_KEY}`,
+          failure: {
+            error_class: "quota_exhausted",
+            error_provider: "codex",
+            reset_at: explicitResetIso,
+            estimated: false,
+            error_text: `usage limit reached token=${SECRET_KEY}`,
+            label: "额度阻塞",
+            summary: "额度阻塞（codex），预计 2026-12-24 08:00 恢复",
+          },
+        },
+      ],
+    },
+    { agentMap }
+  );
+  assert.equal(vmQuotaExplicit.header.overallStatus, "capacity_blocked");
+  assert.equal(vmQuotaExplicit.header.overallStatusLabel, "额度阻塞");
+  const q1DetailHtml = renderThreadDetailView(vmQuotaExplicit, {
+    agentMap,
+    expandedNodeIds: new Set(["tq_1"]),
+    expandedChainIds: new Set(),
+  });
+  assert.ok(q1DetailHtml.includes("额度阻塞（codex），预计 2026-12-24 08:00 恢复"));
+  assert.equal(q1DetailHtml.includes('data-retry-task="tq_1"'), false, "额度耗尽不得显示立即重试");
+  assert.ok(q1DetailHtml.includes('data-resolve-task="tq_1"'));
+  assert.equal(q1DetailHtml.includes(SECRET_KEY), false, "报错证据必须脱敏");
+  // Node Detail 合并为单一失败块（无重复「失败说明」+「阻塞原因」）
+  const nodeDetailStart = q1DetailHtml.indexOf('data-node-detail="tq_1"');
+  const nodeDetailSlice = q1DetailHtml.slice(nodeDetailStart);
+  assert.equal((nodeDetailSlice.match(/class="tr-failure-box/g) || []).length, 1, "Node Detail 不得重复渲染两个失败块");
+
+  // Depth 3 原始日志区内部只有 1 个错误块且已脱敏（顶部待处理区保留唯一操作卡）
+  const q1RawHtml = renderThreadDetailView(vmQuotaExplicit, {
+    rawLogMode: true,
+    agentMap,
+    expandedNodeIds: new Set(),
+    expandedChainIds: new Set(),
+  });
+  const rawLogStart = q1RawHtml.indexOf("data-raw-log-view");
+  assert.ok(rawLogStart > 0);
+  const rawLogSlice = q1RawHtml.slice(rawLogStart);
+  assert.equal((rawLogSlice.match(/class="tr-failure-box|class="tr-raw-err"/g) || []).length, 1, "Depth 3 原始日志卡片内不得重复渲染两个错误块");
+  assert.equal(q1RawHtml.includes(SECRET_KEY), false);
+
+  // 2) quota_exhausted 无 reset_at 或 estimated=true（中台内部暂缓重试）-> 绝不承诺恢复时间
+  const noResetInfo = resolveTaskFailureInfo({
+    state: "failed",
+    failure: {
+      error_class: "quota_exhausted",
+      error_provider: "openai",
+      reset_at: null,
+      label: "额度阻塞",
+      summary: "额度阻塞（openai），预计 2026-12-23 20:00 恢复",
+    },
+  });
+  assert.equal(noResetInfo.canDirectRetry, false);
+  assert.equal(noResetInfo.summary.includes("预计"), false, "无 reset_at 不得承诺恢复时间");
+  assert.ok(noResetInfo.summary.includes("暂无法确认恢复时间"));
+
+  const estimatedInfo = resolveTaskFailureInfo({
+    state: "failed",
+    failure: {
+      error_class: "rate_limited",
+      error_provider: "anthropic",
+      reset_at: "2026-12-23T19:30:00.000Z",
+      estimated: true,
+      summary: "暂时限流（anthropic），预计 2026-12-23 19:30 恢复",
+    },
+  });
+  assert.equal(estimatedInfo.canDirectRetry, false);
+  assert.equal(estimatedInfo.reset_at, null, "estimated 内部退避不得作为服务方 reset_at");
+  assert.equal(estimatedInfo.summary.includes("预计"), false, "estimated 退避时间不得写成恢复承诺");
+  assert.equal(estimatedInfo.summary.includes("19:30"), false);
+
+  // 3) auth_expired -> 红牌「需重新登录」、不渲染立即重试按钮、引导重新登录
+  const vmAuth = buildThreadViewModel(
+    {
+      context_id: "ctx_pr6b_auth",
+      title: "登录过期",
+      tasks: [
+        {
+          id: "ta_auth",
+          to_agent_id: "w-1",
+          state: "failed",
+          created_at: 1000,
+          completed_at: 2000,
+          failure: {
+            error_class: "auth_expired",
+            error_provider: "anthropic",
+            label: "需重新登录",
+            summary: "登录已过期（anthropic），请在本机重新登录或授权",
+          },
+        },
+      ],
+    },
+    { agentMap }
+  );
+  const authHtml = renderThreadDetailView(vmAuth, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(authHtml.includes("需重新登录"));
+  assert.equal(authHtml.includes('data-retry-task="ta_auth"'), false, "登录过期不得提供立即重试");
+  assert.ok(authHtml.includes("直接重试无法恢复"));
+
+  // 4) 普通 unknown/task_error 仍保留重试按钮且不误猜额度
+  const vmUnknown = buildThreadViewModel(
+    {
+      context_id: "ctx_pr6b_unknown",
+      title: "普通未知失败",
+      tasks: [
+        {
+          id: "tu_1",
+          to_agent_id: "w-1",
+          state: "failed",
+          created_at: 1000,
+          completed_at: 2000,
+          error_message: `429 quota reset at 18:00 token=${SECRET_KEY}`,
+        },
+      ],
+    },
+    { agentMap }
+  );
+  const unkHtml = renderThreadDetailView(vmUnknown, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.ok(unkHtml.includes("未收到明确失败原因"));
+  assert.ok(unkHtml.includes('data-retry-task="tu_1"'), "未结构化分类的普通失败仍保留重试按钮");
+  assert.equal(unkHtml.includes(SECRET_KEY), false);
+
+  // 5) workflow-actions: 禁止原始错误直出、去重 showErrorSummary=false、受限隐藏立即重试
+  const wfLeakRaw = `raw boom api_key="${SECRET_KEY}"`;
+  const wfStandaloneHtml = renderWorkflowActionControls({
+    id: "wf_raw_1",
+    playbook_name: "发布流",
+    status: "paused_error",
+    current_step_index: 0,
+    error_message: wfLeakRaw,
+    steps: [{ name: "构建" }],
+    step_states: [{ index: 0, status: "paused_error" }],
+  });
+  assert.equal(wfStandaloneHtml.includes(SECRET_KEY), false, "workflow-actions 绝不可直出敏感原文");
+  assert.equal(wfStandaloneHtml.includes("raw boom"), wfStandaloneHtml.includes("技术细节（已脱敏）"), "原始错误只允许收进脱敏折叠区");
+  assert.ok(wfStandaloneHtml.includes("未收到明确失败原因"));
+
+  const wfNoDupHtml = renderWorkflowActionControls(
+    {
+      id: "wf_nodup",
+      status: "paused_error",
+      current_step_index: 0,
+      error_message: wfLeakRaw,
+      steps: [{ name: "构建" }],
+      step_states: [{ index: 0, status: "paused_error" }],
+    },
+    { showErrorSummary: false }
+  );
+  assert.equal(wfNoDupHtml.includes("tr-failure-box"), false, "thread-process 已有失败块时不重复渲染");
+
+  const wfRestrictedHtml = renderWorkflowActionControls({
+    id: "wf_quota_1",
+    status: "paused_error",
+    current_step_index: 0,
+    error_message: "quota exceeded",
+    steps: [{ name: "分析" }],
+    step_states: [{ index: 0, status: "paused_error", task_ids: ["tw_1"] }],
+    step_tasks: [
+      {
+        id: "tw_1",
+        state: "failed",
+        failure: { error_class: "quota_exhausted", error_provider: "codex", reset_at: null, label: "额度阻塞" },
+      },
+    ],
+  });
+  assert.equal(wfRestrictedHtml.includes('data-wf-retry="wf_quota_1"'), false, "受限工作流步骤不直接重试");
+  assert.ok(wfRestrictedHtml.includes('data-wf-skip="wf_quota_1"'));
+  assert.ok(wfRestrictedHtml.includes("暂无法确认恢复时间"));
+
+  // thread-process 渲染 workflow_error 不重复输出第二份失败说明或原始错误
+  const vmWfErr = buildThreadViewModel(
+    {
+      context_id: "ctx_wf_err_dedup",
+      title: "流程受阻去重",
+      workflow_run: {
+        id: "wf_err_1",
+        playbook_name: "巡检流",
+        status: "paused_error",
+        current_step_index: 0,
+        error_message: wfLeakRaw,
+        steps: [{ name: "采集" }],
+        step_states: [{ index: 0, status: "paused_error", task_ids: ["tw_err"] }],
+      },
+      tasks: [{ id: "tw_err", run_id: "wf_err_1", to_agent_id: "w-1", state: "failed", created_at: 1000, error_message: wfLeakRaw }],
+    },
+    { agentMap }
+  );
+  const wfErrHtml = renderThreadDetailView(vmWfErr, { agentMap, expandedNodeIds: new Set(), expandedChainIds: new Set() });
+  assert.equal((wfErrHtml.match(/class="tr-failure-box/g) || []).length, 1, "workflow_error 顶部卡片不得重复两个失败块");
+  assert.equal(wfErrHtml.includes(SECRET_KEY), false);
+
+  // 6) agent-card 精简布局 + provider_cooldowns（estimated 不承诺恢复时间、多渠道不标整体不可用）与 agent-drawer 脱敏
+  const multiModelAgent = {
+    id: "mac--t3",
+    name: "T3 助手",
+    role: "worker",
+    kind: "device-worker",
+    device_id: "mac",
+    enabled: true,
+    online: true,
+    default_model: "codex/gpt-5",
+    default_thinking: "high",
+    last_seen_at: Date.now() - 1000,
+    telemetry: { sample_count: 8, verified_rate: 0.9, exec_p50_ms: 3000, health_status: "healthy" },
+    provider_cooldowns: [
+      {
+        provider: "codex",
+        error_class: "quota_exhausted",
+        reset_at: "2026-12-23T19:30:00.000Z",
+        estimated: true,
+        reason: `codex 额度冷却至 12-23 19:30 token=${SECRET_KEY}`,
+      },
+      {
+        provider: "anthropic",
+        error_class: "auth_expired",
+        reset_at: null,
+        reason: `anthropic expired ${SECRET_KEY}`,
+      },
+    ],
+  };
+  const cardHtml = renderAgentCard(multiModelAgent, [], {
+    device: { id: "mac", name: "Mac", enabled: true, online: true, last_seen_at: Date.now() - 1000 },
+  });
+  assert.ok(cardHtml.includes('data-agent-cooldowns="2"'));
+  assert.ok(cardHtml.includes("codex 额度冷却中"));
+  assert.ok(cardHtml.includes("anthropic 登录已过期"));
+  assert.equal(cardHtml.includes("19:30"), false, "卡片上 estimated 冷却不得显示为恢复时间承诺");
+  assert.equal(cardHtml.includes(SECRET_KEY), false);
+  assert.equal(cardHtml.includes("chip-thinking"), false, "卡片仍保持 #222 精简，不恢复技术芯片");
+  assert.equal(cardHtml.includes("通过率 90%"), false);
+  assert.ok(cardHtml.includes("在线") && !cardHtml.includes('disabled'), "局部渠道受限不应把多模型助手标为整体不可用");
+
+  setState({
+    selectedAgentId: multiModelAgent.id,
+    state: {
+      agents: [multiModelAgent],
+      devices: [{ id: "mac", name: "Mac", enabled: true, online: true, last_seen_at: Date.now() - 1000 }],
+      tasks: [
+        {
+          id: "t_hist_q",
+          context_id: "ctx_h1",
+          to_agent_id: multiModelAgent.id,
+          title: "历史额度阻塞",
+          state: "failed",
+          updated_at: Date.now(),
+          failure: { error_class: "quota_exhausted", error_provider: "codex", reset_at: null, label: "额度阻塞" },
+        },
+      ],
+    },
+    templates: [],
+  });
+  const drawerEl = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [], addEventListener: () => {} };
+  renderAgentDrawer(drawerEl, async () => {});
+  assert.ok(drawerEl.innerHTML.includes("data-agent-cooldown-panel"));
+  assert.ok(drawerEl.innerHTML.includes("codex 额度冷却中"));
+  assert.equal(drawerEl.innerHTML.includes("19:30"), false, "抽屉上 estimated 冷却不得显示为恢复时间承诺");
+  assert.equal(drawerEl.innerHTML.includes(SECRET_KEY), false);
+  assert.ok(drawerEl.innerHTML.includes("额度阻塞"), "抽屉最近任务应如实显示受限类别");
+
+  // 7) 列表摘要无可靠分母时绝不伪造 DAG 步数；搜索命中同时兼容 #222 wfPending 与 #223 capacityBlocked/authBlocked
+  const bareListItem = buildThreadListItem({
+    context_id: "ctx_bare_wf",
+    title: "无结构信息流程",
+    states: { working: 1 },
+    workflow: { id: "wf_bare", status: "running", current_step_index: 1, total_steps: 4, current_step_name: "并行评审" },
+    agents: ["w-1"],
+  });
+  assert.equal(bareListItem.subtitle, "进行中 · 并行评审", "无 is_dag/steps 证据时不伪造第 2/4 步");
+  assert.equal(bareListItem.subtitle.includes("2/4"), false);
+
+  const dagExplicitItem = buildThreadListItem({
+    context_id: "ctx_dag_wf",
+    title: "明确 DAG 流程",
+    states: { working: 1 },
+    workflow: { id: "wf_dag", status: "running", is_dag: true, current_step_index: 1, total_steps: 4, current_step_name: "评审" },
+    agents: ["w-1"],
+  });
+  assert.equal(dagExplicitItem.subtitle, "进行中 · 评审");
+
+  const searchListHtml = renderThreadListBody({
+    listModel: buildThreadListModel([], { filter: "all" }),
+    searchQuery: "测试",
+    searchState: {
+      query: "测试",
+      loading: false,
+      results: [
+        { context_id: "s_cap", title: "测试额度", match_in: "title", capacity_blocked_count: 1, needs_attention_fail_count: 0, pending_action_count: 0, agents: ["w-1"] },
+        { context_id: "s_wf", title: "测试流程", match_in: "title", capacity_blocked_count: 1, needs_attention_fail_count: 0, pending_action_count: 0, workflow: { status: "waiting_confirm" }, agents: ["w-1"] },
+        { context_id: "s_auth", title: "测试登录", match_in: "title", capacity_blocked_count: 0, auth_blocked_count: 1, needs_attention_fail_count: 1, pending_action_count: 0, agents: ["w-1"] },
+      ],
+    },
+  });
+  assert.equal((searchListHtml.match(/额度阻塞/g) || []).length, 1, "waiting_confirm 优先于额度阻塞徽章，仅纯额度阻塞显示徽章");
+  assert.ok(searchListHtml.includes("需重新登录"), "搜索命中纯 auth_expired 应显示需重新登录徽章");
 });
