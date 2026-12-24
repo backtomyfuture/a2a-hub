@@ -1,20 +1,24 @@
 import { api } from "../api.js";
-import { buildEdgeQuickSnippets, formatEventTriggerSummary, isEventSchedule, slugifyScheduleId } from "../components/schedule-form.js";
+import {
+  buildEdgeQuickSnippets,
+  formatEventTriggerSummary,
+  isEventSchedule,
+  isScheduleNotifyDeliveryIssue,
+  resolveNotifyDeliveryStatus,
+  slugifyScheduleId,
+} from "../components/schedule-form.js";
 import { resetScheduleModalState } from "../components/schedule-modal.js";
-import { formatHumanSchedule } from "../cron-human.js";
+import { formatHumanSchedule, formatNextRunAtText } from "../cron-human.js";
 import { agentAvatar, deviceAvatar, deviceStatusOf, uiIcon } from "../icons.js";
 import { stripMarkdown } from "../markdown.js";
 import { setState, store } from "../state.js";
 import {
   agentDisplayName,
   escapeHtml,
-  formatDateTime,
-  formatDuration,
   formatInterval,
   formatRelativeTime,
   showToast,
   sortDevicesForDisplay,
-  stateLabel,
 } from "../utils.js";
 
 export { buildEdgeQuickSnippets, slugifyScheduleId };
@@ -22,10 +26,12 @@ export { buildEdgeQuickSnippets, slugifyScheduleId };
 const SCHEDULE_FILTERS = [
   { id: "all", label: "全部" },
   { id: "abnormal", label: "异常" },
-  { id: "hub", label: "中台编排" },
+  { id: "notify_failed", label: "通知未送达" },
+  { id: "hub", label: "按时间运行" },
   { id: "event", label: "事件触发" },
-  { id: "edge", label: "外部自管" },
+  { id: "edge", label: "助手自己管理" },
   { id: "paused", label: "已暂停" },
+  { id: "muted", label: "已静音" },
 ];
 
 export function isSchedulePanelOpen() {
@@ -36,91 +42,234 @@ function isAbnormal(sch) {
   return sch.health === "missed" || sch.health === "failing" || sch.health === "attention";
 }
 
-function scheduleDotClass(sch) {
+function formatOverdueText(overdueMs) {
+  const overMin = Math.max(1, Math.round((Number(overdueMs) || 0) / 60_000));
+  if (overMin < 60) return `${overMin} 分钟`;
+  if (overMin < 1440) return `${Math.round((overMin / 60) * 10) / 10} 小时`;
+  return `${Math.round((overMin / 1440) * 10) / 10} 天`;
+}
+
+function rowStatusInfo(sch) {
   const h = sch.health || "idle";
-  if (h === "paused") return "is-idle";
-  if (h === "running") return "is-run";
-  if (h === "attention") return "is-warn";
-  if (h === "missed" || h === "failing") return "is-fail";
-  if (h === "healthy") return "is-ok";
-  return "is-idle";
-}
-
-function runBarClass(state) {
-  if (state === "completed") return "is-ok";
-  if (state === "failed" || state === "rejected" || state === "canceled") return "is-fail";
-  if (state === "input-required" || state === "auth-required" || state === "dropped_overlap") return "is-warn";
-  if (state === "working" || state === "submitted") return "is-run";
-  if (
-    state === "noop" ||
-    state === "skipped_overlap" ||
-    state === "skipped_paused" ||
-    state === "debounced_canceled" ||
-    state === "deduped"
-  ) {
-    return "is-noop";
+  const isEdge = sch.driver !== "hub";
+  if (!sch.enabled || h === "paused") {
+    return { dot: "is-idle", pill: "pill", text: isEdge ? "已关闭逾期提醒" : "已暂停运行" };
   }
-  return "is-empty";
+  if (h === "running") return { dot: "is-run", pill: "pill pill-primary", text: "执行中" };
+  if (h === "attention") return { dot: "is-warn", pill: "pill pill-warning", text: "待你介入" };
+  if (h === "missed") return { dot: "is-fail", pill: "pill pill-danger", text: "超时未报" };
+  if (h === "failing") return { dot: "is-fail", pill: "pill pill-danger", text: "上次失败" };
+  if (isScheduleNotifyDeliveryIssue(sch)) return { dot: "is-warn", pill: "pill pill-warning", text: "已完成，通知未送达" };
+  if (h === "healthy") return { dot: "is-ok", pill: "pill pill-success", text: "正常" };
+  if (isEventSchedule(sch)) return { dot: "is-idle", pill: "pill", text: "等待触发" };
+  return { dot: "is-idle", pill: "pill", text: isEdge ? "待首报" : "待运行" };
 }
 
-function runStateLabel(state) {
-  if (state === "noop") return "本次无新事（已打卡）";
-  if (state === "skipped_overlap") return "上轮未完跳过";
-  if (state === "skipped_paused") return "目标暂停跳过";
-  if (state === "debounced_canceled") return "防抖窗口内已取消";
-  if (state === "deduped") return "去重跳过";
-  if (state === "dropped_overlap") return "重叠等待超时丢弃";
-  return stateLabel(state);
-}
-
-function renderSparkline(sch) {
-  const runs = Array.isArray(sch.recent_runs) ? sch.recent_runs : [];
-  const totalSlots = 10;
-  const emptyCount = Math.max(0, totalSlots - runs.length);
-  const bars = [];
-  for (let i = 0; i < emptyCount; i++) {
-    bars.push(`<span class="run-bar is-empty" title="暂无记录"></span>`);
-  }
-  for (const r of runs.slice(-totalSlots)) {
-    const cls = runBarClass(r.state);
-    const cleanSummary = r.summary ? stripMarkdown(r.summary).slice(0, 60) : "";
-    const tip = `${formatDateTime(r.created_at)} · ${runStateLabel(r.state)}${r.duration_ms != null ? ` (${formatDuration(r.duration_ms)})` : ""}${cleanSummary ? ` — ${cleanSummary}` : ""}`;
-    if (r.context_id) {
-      bars.push(
-        `<button type="button" class="run-bar ${cls}" data-jump-thread="${escapeHtml(r.context_id)}" title="${escapeHtml(tip)}"></button>`
-      );
-    } else {
-      bars.push(`<span class="run-bar ${cls}" title="${escapeHtml(tip)}"></span>`);
+function collectScheduleParticipantIds(sch) {
+  const ids = new Set();
+  if (Array.isArray(sch.resolved_targets)) {
+    for (const id of sch.resolved_targets) {
+      if (id) ids.add(String(id));
     }
   }
-  return `<div class="run-sparkline" title="最近 ${totalSlots} 次状态（绿=成功 / 红=失败 / 灰矮柱=空转打卡）">${bars.join("")}</div>`;
+  const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
+  if (Array.isArray(tpl.steps)) {
+    for (const st of tpl.steps) {
+      for (const id of Array.isArray(st?.agents) ? st.agents : []) {
+        if (id) ids.add(String(id));
+      }
+    }
+  }
+  if (tpl.summarize_by) ids.add(String(tpl.summarize_by));
+  if (sch.summarize_by) ids.add(String(sch.summarize_by));
+  if (Array.isArray(sch.last_run?.targets_summary)) {
+    for (const ts of sch.last_run.targets_summary) {
+      if (ts?.agent_id) ids.add(String(ts.agent_id));
+    }
+  }
+  if (sch.agent_id && sch.agent_id !== "__hub__") ids.add(String(sch.agent_id));
+  return [...ids];
 }
 
-function renderNextWindow(sch) {
+// 搜索覆盖名称、步骤、执行助手与关联电脑（含多步骤与收尾步涉及的全部电脑），绝不包含密钥字段。
+function matchesScheduleSearch(sch, rawQuery, agentMap, deviceMap) {
+  const query = String(rawQuery || "").trim().toLowerCase();
+  if (!query) return true;
+
+  const parts = [
+    sch.name,
+    sch.id,
+    sch.agent_name,
+    sch.agent_id !== "__hub__" ? sch.agent_id : "",
+    sch.agent_device_id,
+    sch.agent_device_name,
+    sch.summary,
+    sch.created_by_name,
+    sch.updated_by_name,
+    sch.last_run?.error_message,
+    sch.last_run?.summary,
+  ];
+
+  const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
+  if (Array.isArray(tpl.steps)) {
+    for (const st of tpl.steps) {
+      parts.push(st?.name, st?.instruction);
+    }
+  }
+  if (tpl.summarize_prompt) parts.push(tpl.summarize_prompt);
+
+  const devIds = new Set();
+  if (Array.isArray(sch.device_ids)) {
+    for (const did of sch.device_ids) {
+      if (did) devIds.add(String(did));
+    }
+  }
+  if (sch.agent_device_id) devIds.add(String(sch.agent_device_id));
+
+  for (const aid of collectScheduleParticipantIds(sch)) {
+    const ag = agentMap.get(aid);
+    parts.push(aid, ag?.name, ag ? agentDisplayName(ag, aid) : "");
+    if (ag?.device_id) devIds.add(String(ag.device_id));
+    if (ag?.device_name) parts.push(ag.device_name);
+  }
+
+  for (const did of devIds) {
+    const dev = deviceMap.get(did);
+    parts.push(did, dev?.name, dev?.hostname);
+  }
+
+  return parts.filter(Boolean).join(" ").toLowerCase().includes(query);
+}
+
+function matchesScheduleFilter(sch, filter) {
+  if (filter === "abnormal") return isAbnormal(sch);
+  if (filter === "notify_failed") return isScheduleNotifyDeliveryIssue(sch);
+  if (filter === "hub") return sch.driver === "hub" && !isEventSchedule(sch);
+  if (filter === "event") return isEventSchedule(sch);
+  if (filter === "edge") return sch.driver !== "hub";
+  if (filter === "paused") return sch.driver === "hub" && !sch.enabled;
+  if (filter === "muted") return sch.driver !== "hub" && !sch.enabled;
+  if (filter === "healthy") return sch.health === "healthy" || sch.health === "running";
+  return true;
+}
+
+function computeFilterCounts(searchedSchedules) {
+  const counts = {};
+  for (const item of SCHEDULE_FILTERS) {
+    counts[item.id] = searchedSchedules.filter((sch) => matchesScheduleFilter(sch, item.id)).length;
+  }
+  return counts;
+}
+
+function renderFilterChipsHtml(activeFilter, counts) {
+  return SCHEDULE_FILTERS.map((item) => {
+    const cnt = counts[item.id] ?? 0;
+    const isErrChip = item.id === "abnormal" && cnt > 0;
+    return `
+      <button
+        type="button"
+        class="filter-chip auto-filter-chip ${activeFilter === item.id ? "active" : ""}"
+        data-sch-filter="${item.id}"
+      >
+        ${escapeHtml(item.label)}<span class="auto-filter-count ${isErrChip && activeFilter !== item.id ? "seg-err-count" : ""}" data-sch-filter-count="${item.id}">${cnt}</span>
+      </button>
+    `;
+  }).join("");
+}
+
+function renderLastOutcomeText(sch) {
+  const isEdge = sch.driver !== "hub";
+  const lastRun = sch.last_run;
+  const lastAtText = sch.last_tick_at ? formatRelativeTime(sch.last_tick_at) : "";
+
+  if (sch.health === "missed") {
+    const reason = lastRun?.error_message
+      ? stripMarkdown(lastRun.error_message).slice(0, 80)
+      : isEdge
+        ? `超过预期时间未收到上报（已逾期 ${formatOverdueText(sch.overdue_ms)}）`
+        : `超过预期时间未运行（已逾期 ${formatOverdueText(sch.overdue_ms)}）`;
+    return `<span class="auto-fact-err">${escapeHtml(reason)}</span>`;
+  }
+  if (sch.health === "failing") {
+    const reason = lastRun?.error_message
+      ? stripMarkdown(lastRun.error_message).slice(0, 100)
+      : "未收到明确失败原因";
+    return `<span class="auto-fact-err">${escapeHtml(reason)}${lastAtText ? ` · ${escapeHtml(lastAtText)}` : ""}</span>`;
+  }
+  if (sch.health === "attention") {
+    const detail = lastRun?.workflow_status === "waiting_confirm"
+      ? "等待确认下一步"
+      : lastRun?.state === "auth-required"
+        ? "等待你审批"
+        : "等待你回复";
+    const summary = lastRun?.summary ? stripMarkdown(lastRun.summary).slice(0, 60) : "";
+    return `<span class="auto-fact-warn">${escapeHtml(detail)}${summary ? ` · ${escapeHtml(summary)}` : ""}</span>`;
+  }
+  if (isScheduleNotifyDeliveryIssue(sch)) {
+    const delivery = lastRun?.notify_audit?.delivery;
+    const badge = resolveNotifyDeliveryStatus(delivery);
+    const errPart = delivery?.error
+      ? stripMarkdown(String(delivery.error)).slice(0, 60)
+      : delivery?.reason
+        ? stripMarkdown(String(delivery.reason)).slice(0, 60)
+        : "";
+    return `<span class="auto-fact-warn">已完成，${escapeHtml(badge.label)}${errPart ? ` · ${escapeHtml(errPart)}` : ""}${lastAtText ? ` · ${escapeHtml(lastAtText)}` : ""}</span>`;
+  }
+  if (sch.health === "running") {
+    return `<span>正在执行${lastAtText ? `（开始于 ${escapeHtml(lastAtText)}）` : ""}</span>`;
+  }
+  if (lastRun?.state === "noop") {
+    return `<span class="muted">无新内容（已记录）${lastAtText ? ` · ${escapeHtml(lastAtText)}` : ""}</span>`;
+  }
+  if (lastRun?.state === "canceled") {
+    const reason = lastRun.error_message ? stripMarkdown(lastRun.error_message).slice(0, 60) : "已取消";
+    return `<span class="muted">${escapeHtml(reason)}${lastAtText ? ` · ${escapeHtml(lastAtText)}` : ""}</span>`;
+  }
+  if (lastRun?.state === "completed" || lastAtText) {
+    const sum = sch.summary || (lastRun?.summary ? stripMarkdown(lastRun.summary).slice(0, 72) : "");
+    return `<span class="muted">${lastAtText ? `${escapeHtml(lastAtText)}完成` : "已完成"}${sum ? ` · ${escapeHtml(sum)}` : ""}</span>`;
+  }
+  return `<span class="muted">${isEdge ? "等待首次上报" : "尚未运行"}</span>`;
+}
+
+function renderNextScheduleText(sch) {
+  const isEdge = sch.driver !== "hub";
+  const isEvent = isEventSchedule(sch);
+  const pending = Math.max(0, Number(sch.pending_hooks_count || 0));
+
   if (!sch.enabled) {
-    return `<span class="muted">${sch.driver === "edge" ? "已静默" : "已暂停"}</span>`;
+    if (isEvent) {
+      return `<span class="muted">已暂停接收触发${pending > 0 ? `（暂停前遗留 ${pending} 条待派）` : ""}</span>`;
+    }
+    if (isEdge) {
+      return `<span class="muted">已关闭逾期提醒（任务仍会自己执行，失败仍可能触发通知）</span>`;
+    }
+    return `<span class="muted">已暂停运行</span>`;
   }
-  if (isEventSchedule(sch)) {
-    const pending = Math.max(0, Number(sch.pending_hooks_count || 0));
+
+  if (isEvent) {
     return pending > 0
-      ? `<span class="sch-pending-badge">挂起 ${pending} 条</span>`
-      : `<span class="muted">等待事件推送</span>`;
+      ? `<span class="sch-pending-badge">排队 ${pending} 条</span>`
+      : `<span class="muted">等待触发</span>`;
   }
+
   if (sch.missed) {
-    const overMin = Math.max(1, Math.round((sch.overdue_ms || 0) / 60_000));
-    return `<span class="sch-overdue">已超时 ${overMin} 分钟</span>`;
+    return `<span class="sch-overdue">${isEdge ? "预期上报已逾期" : "已逾期"} ${escapeHtml(formatOverdueText(sch.overdue_ms))}</span>`;
   }
-  if (sch.next_expected_at) {
-    const diffMin = Math.round((Number(sch.next_expected_at) - Date.now()) / 60_000);
-    if (diffMin <= 0) return `<span class="muted">即将触发</span>`;
-    if (diffMin < 60) return `<span class="muted">${diffMin} 分钟后</span>`;
-    if (diffMin < 1440) return `<span class="muted">${Math.round((diffMin / 60) * 10) / 10} 小时后</span>`;
-    return `<span class="muted">${Math.round((diffMin / 1440) * 10) / 10} 天后</span>`;
+
+  const nextMs = Number(sch.next_expected_at || 0);
+  if (nextMs > 0) {
+    const humanAt = formatNextRunAtText(nextMs, sch.timezone || "Asia/Shanghai");
+    if (isEdge) {
+      return `<span class="muted">预期上报：${escapeHtml(humanAt || "按周期上报")}</span>`;
+    }
+    return `<span class="muted">下次运行：${escapeHtml(humanAt || "待排期")}</span>`;
   }
-  return `<span class="muted">${sch.driver === "hub" ? "待排期" : "待首报"}</span>`;
+
+  return `<span class="muted">${isEdge ? "等待首次上报" : "待排期"}</span>`;
 }
 
-function renderAvatarChain(sch, agentMap) {
+function renderParticipantsText(sch, agentMap) {
   if (sch.driver !== "hub") {
     const ag = agentMap.get(sch.agent_id);
     const label = ag ? agentDisplayName(ag, sch.agent_id) : (sch.agent_name || sch.agent_id);
@@ -131,272 +280,154 @@ function renderAvatarChain(sch, agentMap) {
       </span>
     `;
   }
-
-  const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
-  const steps = Array.isArray(tpl.steps) ? tpl.steps : [];
-  const sumBy = sch.summarize_by || tpl.summarize_by || "";
-
-  if (steps.length > 0) {
-    const stepLabels = steps.map((st) => {
-      const ids = (Array.isArray(st?.agents) ? st.agents : []).map(String).filter(Boolean);
-      if (!ids.length) return "未分配";
-      const names = ids.slice(0, 2).map((id) => agentMap.get(id)?.name || id);
-      return ids.length > 2 ? `${names.join("+")}等${ids.length}人` : names.join("+");
-    });
-    if (sumBy) {
-      stepLabels.push(`${agentMap.get(sumBy)?.name || sumBy}(收尾)`);
-    }
-
-    const stepAvatars = [];
-    if (steps.length === 1 && sumBy) {
-      const firstIds = (Array.isArray(steps[0]?.agents) ? steps[0].agents : []).map(String).filter(Boolean);
-      const sumAg = agentMap.get(sumBy);
-      const firstStack = firstIds
-        .slice(0, 3)
-        .map((id) => agentAvatar(agentMap.get(id) || { id }, { size: "xs", title: agentMap.get(id)?.name || id }))
-        .join("");
-      stepAvatars.push(`<span class="avatar-stack">${firstStack}</span><span class="sch-chain-arrow">→</span>${agentAvatar(sumAg || { id: sumBy }, { size: "xs", title: sumAg?.name || sumBy })}`);
-    } else {
-      const uniqueIds = [
-        ...new Set([
-          ...steps.flatMap((st) => (Array.isArray(st?.agents) ? st.agents : []).map(String).filter(Boolean)),
-          ...(sumBy ? [sumBy] : []),
-        ]),
-      ];
-      const avatarsHtml = uniqueIds
-        .slice(0, 4)
-        .map((id) => agentAvatar(agentMap.get(id) || { id }, { size: "xs", title: agentMap.get(id)?.name || id }))
-        .join("");
-      stepAvatars.push(`<span class="avatar-stack">${avatarsHtml}</span>`);
-    }
-
-    const chainText = steps.length > 1
-      ? `${steps.length} 步 · ${stepLabels.join(" → ")}`
-      : stepLabels.join(" → ");
-
-    return `
-      <span class="sch-avatar-chain">
-        ${stepAvatars.join("")}
-        <span class="truncate">${escapeHtml(chainText)}</span>
-      </span>
-    `;
-  }
-
-  if (sch.driver === "hub" && !Array.isArray(tpl.steps)) {
-    const legacyTo = tpl.to ? (Array.isArray(tpl.to) ? tpl.to : [tpl.to]).map(String).filter(Boolean) : [];
-    const label = legacyTo.length ? `${legacyTo.map((id) => agentMap.get(id)?.name || id).join("、")}（需重新保存）` : "旧版格式（需重新保存）";
-    return `<span class="sch-avatar-chain muted">${escapeHtml(label)}</span>`;
-  }
-
   const targets = Array.isArray(sch.resolved_targets) && sch.resolved_targets.length
     ? sch.resolved_targets
-    : (sch.agent_id && sch.agent_id !== "__hub__" ? [sch.agent_id] : []);
+    : collectScheduleParticipantIds(sch);
   if (!targets.length) {
-    return `<span class="sch-avatar-chain muted">未指定执行对象</span>`;
+    return `<span class="muted">未指定执行助手</span>`;
   }
+  const names = targets.slice(0, 3).map((id) => agentDisplayName(agentMap.get(id) || { id }, id));
+  const suffix = targets.length > 3 ? ` 等 ${targets.length} 位` : "";
   const avatars = targets
-    .slice(0, 4)
-    .map((id) => agentAvatar(agentMap.get(id) || { id }, { size: "xs", title: agentMap.get(id)?.name || id }))
+    .slice(0, 3)
+    .map((id) => agentAvatar(agentMap.get(id) || { id }, { size: "xs", title: agentDisplayName(agentMap.get(id) || { id }, id) }))
     .join("");
-  const names = targets.map((id) => agentMap.get(id)?.name || id).join("、");
   return `
     <span class="sch-avatar-chain">
       <span class="avatar-stack">${avatars}</span>
-      <span class="truncate">${escapeHtml(names)}${targets.length > 4 ? ` 等 ${targets.length} 位` : ""}</span>
+      <span class="truncate">${escapeHtml(names.join("、") + suffix)}</span>
     </span>
   `;
 }
 
-function renderStepChip(sch) {
-  if (sch.driver !== "hub") return "";
-  const tpl = sch.task_template && typeof sch.task_template === "object" ? sch.task_template : {};
-  const notifyBadge = tpl.notify_rule
-    ? `<span class="tag-subtle">条件提醒</span>`
-    : tpl.notify_mode === "always"
-      ? `<span class="tag-subtle">每次提醒</span>`
-      : "";
-  if (tpl.coordinator?.enabled) {
-    return `<span class="chip chip-hub">负责人协作</span>${notifyBadge}`;
-  }
-  const stepsCount = Number(
-    sch.steps_count ?? (Array.isArray(tpl.steps) && tpl.steps.length ? tpl.steps.length : 1)
-  );
-  const hasSum = Boolean(sch.summarize_by || tpl.summarize_by);
-  if (stepsCount > 1 && hasSum) {
-    return `<span class="chip chip-hub">${stepsCount} 步 + 收尾</span>${notifyBadge}`;
-  }
-  if (stepsCount > 1) {
-    return `<span class="chip chip-hub">${stepsCount} 步</span>${notifyBadge}`;
-  }
-  if (hasSum) {
-    return `<span class="chip chip-hub">1 步 + 收尾</span>${notifyBadge}`;
-  }
-  const firstAgents = Array.isArray(tpl.steps?.[0]?.agents)
-    ? tpl.steps[0].agents.length
-    : (Array.isArray(sch.resolved_targets) ? sch.resolved_targets.length : 0);
-  if (firstAgents > 1) return `<span class="chip chip-hub">并行 ×${firstAgents}</span>${notifyBadge}`;
-  return notifyBadge;
-}
-
-function renderScheduleRow(sch, agentMap, { showDriverTag = false } = {}) {
+function renderScheduleRow(sch, agentMap) {
   const key = `${sch.agent_id}:::${sch.id}`;
   const isEdge = sch.driver !== "hub";
   const isEvent = isEventSchedule(sch);
   const trig = sch.task_template?.trigger || {};
   const canTrigger = !isEdge || Boolean(sch.triggerable);
-  const lastRun = sch.last_run;
-  const isErr = sch.health === "failing" || sch.health === "missed" || sch.health === "attention";
+  const notifyIssue = isScheduleNotifyDeliveryIssue(sch);
+  const st = rowStatusInfo(sch);
   const rawPeriodTip = isEvent
     ? `Webhook 事件推送 · ${formatEventTriggerSummary(trig)}`
     : `${sch.cron_expr || formatInterval(sch.interval_min)} · ${sch.timezone || "Asia/Shanghai"}`;
   const humanLabel = formatHumanSchedule(sch);
-  const errSnippet = lastRun?.error_message || (sch.missed ? `已超过预期窗口未收到打卡` : "");
-  const normalSummary = sch.summary || stripMarkdown(lastRun?.summary || "");
-  const subText = errSnippet || normalSummary;
-  const lastAtText = sch.last_tick_at ? formatRelativeTime(sch.last_tick_at) : "尚未运行";
   const missingTargets = Array.isArray(sch.missing_targets) ? sch.missing_targets : [];
-  const wfStep = lastRun?.workflow_step;
-  const coordRun = lastRun?.source === "coordinator" ? lastRun?.coordinator : null;
-  const showStepProgress = Boolean(
-    wfStep &&
-      wfStep.total > 0 &&
-      (sch.health === "running" ||
-        sch.health === "attention" ||
-        sch.health === "failing" ||
-        (lastRun?.workflow_status && lastRun.workflow_status !== "completed") ||
-        wfStep.total > 1)
-  );
-  const stepProgressText = coordRun
-    ? `第 ${coordRun.current_round}/${coordRun.max_rounds} 轮 · ${coordRun.total_subtasks} 子任务`
-    : showStepProgress
-      ? `第 ${Number(wfStep.index) + 1}/${wfStep.total} 步${wfStep.name ? ` · ${wfStep.name}` : ""}`
-      : "";
+  const nextLabel = isEvent ? "触发状态" : isEdge ? "预计上报" : "下次安排";
 
   return `
-    <div class="sch-row ${isAbnormal(sch) ? "is-alert" : ""} ${!sch.enabled ? "is-paused" : ""}" data-sch-open="${escapeHtml(key)}" data-sch-driver="${escapeHtml(sch.driver || "edge")}">
-      <div class="sch-row-main">
-        <div class="sch-row-top">
-          <span class="status-dot ${scheduleDotClass(sch)}"></span>
-          <strong class="sch-row-title truncate">${escapeHtml(sch.name)}</strong>
-          <span class="chip sch-period-chip" title="${escapeHtml(rawPeriodTip)}">${escapeHtml(humanLabel)}</span>
-          ${renderStepChip(sch)}
+    <div
+      class="auto-row ${isAbnormal(sch) ? "is-alert" : notifyIssue ? "is-notify-warn" : ""} ${!sch.enabled ? "is-paused" : ""}"
+      data-sch-open="${escapeHtml(key)}"
+      data-sch-driver="${escapeHtml(sch.driver || "edge")}"
+    >
+      <div class="auto-row-main">
+        <div class="auto-row-top">
+          <span class="status-dot ${st.dot}"></span>
+          <button type="button" class="auto-row-title" aria-label="查看自动化详情 ${escapeHtml(sch.name)}">${escapeHtml(sch.name)}</button>
+          <span class="${st.pill}">${escapeHtml(st.text)}</span>
           ${
-            stepProgressText
-              ? `<span class="chip sch-step-progress ${sch.health === "running" ? "is-run" : sch.health === "attention" ? "is-warn" : sch.health === "failing" ? "is-fail" : ""}">${escapeHtml(stepProgressText)}</span>`
-              : ""
-          }
-          ${
-            showDriverTag
-              ? `<span class="chip ${isEdge ? "chip-edge" : "chip-hub"}">${isEdge ? "自管打卡" : "中台派发"}</span>`
-              : ""
+            isEvent
+              ? ""
+              : `<span class="chip sch-period-chip" title="${escapeHtml(rawPeriodTip)}">${escapeHtml(humanLabel)}</span>`
           }
           ${
             missingTargets.length
-              ? `<span class="pill pill-warning" title="以下参与对象已不存在：${escapeHtml(missingTargets.join("、"))}">部分对象已删除</span>`
+              ? `<span class="pill pill-warning" title="以下参与助手已不存在：${escapeHtml(missingTargets.join("、"))}">部分助手已删除</span>`
               : ""
           }
           ${
             sch.has_invalid_model
-              ? `<span class="pill pill-danger" title="部分步骤配置的模型不在对应 Agent 最新可用目录中，请点开编辑调整">模型配置失效</span>`
+              ? `<span class="pill pill-danger" title="部分步骤配置的模型不在最新可用目录中，请编辑调整">模型配置失效</span>`
+              : ""
+          }
+          ${
+            sch.legacy_top_level_ignored
+              ? `<span class="pill pill-danger" title="检测到旧版顶层模型配置，需重新保存后恢复运行">需重新保存</span>`
               : ""
           }
         </div>
-        <div class="sch-row-sub">
-          ${renderAvatarChain(sch, agentMap)}
-          ${
-            subText
-              ? `<span class="sch-sub-sep">·</span><span class="truncate ${errSnippet && isErr ? "sch-sub-err" : "muted"}">${escapeHtml(subText)}</span>`
-              : ""
-          }
+
+        <div class="auto-row-facts">
+          <div class="auto-fact-line">
+            <span class="auto-fact-label">上次结果</span>
+            ${renderLastOutcomeText(sch)}
+          </div>
+          <div class="auto-fact-line">
+            <span class="auto-fact-label" ${isEvent ? `title="${escapeHtml(rawPeriodTip)}"` : ""}>${nextLabel}</span>
+            <span class="auto-row-next">${renderNextScheduleText(sch)}</span>
+            <span class="sch-sub-sep">·</span>
+            ${renderParticipantsText(sch, agentMap)}
+          </div>
         </div>
       </div>
 
-      <div class="sch-row-right">
-        <div class="sch-row-timing">
-          <span>上次 ${escapeHtml(lastAtText)}</span>
-          <span>${isEvent ? "状态" : "下次"} ${renderNextWindow(sch)}</span>
-        </div>
-        ${renderSparkline(sch)}
-        <div class="sch-row-actions">
-          ${
-            sch.health === "failing" || sch.health === "missed"
-              ? `<button type="button" class="btn btn-secondary btn-sm" data-sch-ack="${escapeHtml(key)}" data-sch-health="${escapeHtml(sch.health)}">${sch.health === "missed" ? "忽略并顺延" : "忽略异常"}</button>`
-              : ""
-          }
-          ${
-            canTrigger
-              ? `<button type="button" class="btn btn-secondary btn-sm" data-sch-run="${escapeHtml(key)}" title="立即运行一次">${uiIcon("play", 11)} 运行</button>`
-              : ""
-          }
-          <label class="sch-switch" title="${sch.enabled ? (isEdge ? "静默告警" : "暂停定时") : (isEdge ? "恢复告警" : "启用定时")}">
-            <input type="checkbox" data-sch-toggle="${escapeHtml(key)}" ${sch.enabled ? "checked" : ""} />
-            <span class="sch-switch-track"></span>
-          </label>
-        </div>
+      <div class="auto-row-actions">
+        ${
+          notifyIssue
+            ? `<button type="button" class="btn btn-secondary btn-sm" data-sch-view-result="${escapeHtml(key)}" data-sch-result-ctx="${escapeHtml(sch.last_run?.context_id || "")}">查看结果</button>`
+            : ""
+        }
+        ${
+          sch.health === "failing" || sch.health === "missed"
+            ? `<button type="button" class="btn btn-secondary btn-sm" data-sch-ack="${escapeHtml(key)}" data-sch-health="${escapeHtml(sch.health)}">${sch.health === "missed" ? "忽略并顺延" : "忽略异常"}</button>`
+            : ""
+        }
+        <button type="button" class="btn btn-secondary btn-sm" data-sch-edit="${escapeHtml(key)}">编辑</button>
+        ${
+          canTrigger
+            ? `<button type="button" class="btn ${notifyIssue ? "btn-ghost btn-subtle-rerun" : "btn-secondary"} btn-sm" data-sch-run="${escapeHtml(key)}" title="${notifyIssue ? "仅在需要重新执行任务时使用；若只需补看结果请点「查看结果」" : "立即运行一次"}">${uiIcon("play", 11)} 运行</button>`
+            : ""
+        }
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          data-sch-toggle-btn="${escapeHtml(key)}"
+          data-next-enabled="${sch.enabled ? "0" : "1"}"
+          title="${escapeHtml(isEdge ? (sch.enabled ? "仅静默中台的逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知" : "恢复中台的逾期提醒；助手任务本身一直在执行，失败仍可能触发通知") : (sch.enabled ? "暂停此中台任务的后续运行" : "恢复此中台任务的后续运行"))}"
+        >${sch.enabled ? (isEdge ? "关闭异常提醒" : "暂停运行") : (isEdge ? "恢复异常提醒" : "恢复运行")}</button>
       </div>
     </div>
   `;
 }
 
-function matchesScheduleFilter(sch, filter, rawQuery, agentMap) {
-  if (filter === "abnormal" && !isAbnormal(sch)) return false;
-  if (filter === "healthy" && sch.health !== "healthy" && sch.health !== "running") return false;
-  if (filter === "hub" && sch.driver !== "hub") return false;
-  if (filter === "event" && !isEventSchedule(sch)) return false;
-  if (filter === "edge" && sch.driver === "hub") return false;
-  if (filter === "paused" && sch.health !== "paused") return false;
-  const query = String(rawQuery || "").trim().toLowerCase();
-  if (query) {
-    const targetNames = (sch.resolved_targets || [])
-      .map((id) => `${id} ${agentMap.get(id)?.name || ""}`)
-      .join(" ");
-    const stepNames = (Array.isArray(sch.task_template?.steps) ? sch.task_template.steps : [])
-      .map((st) => st?.name || "")
-      .join(" ");
-    const hay = `${sch.name} ${sch.id} ${sch.agent_name || ""} ${sch.agent_id} ${targetNames} ${stepNames} ${sch.summary || ""}`.toLowerCase();
-    if (!hay.includes(query)) return false;
-  }
-  return true;
-}
-
-function renderCollapsibleDeviceSection(id, title, deviceObj, items, agentMap, collapsedSet, { subtitle = "", showDriverTag = false } = {}) {
+function renderCollapsibleDeviceSection(id, title, deviceObj, items, agentMap, collapsedSet) {
   const isCollapsed = collapsedSet.has(id);
   const abnormalCnt = items.filter(isAbnormal).length;
   return `
-    <section class="device-node-card sch-device-group" data-sch-device-card="${escapeHtml(id)}">
+    <div class="device-node-card sch-device-group auto-device-card" data-sch-device-card="${escapeHtml(id)}">
       <div class="device-node-head">
         <div
-          class="device-node-toggle"
+          class="device-node-toggle auto-device-toggle"
           role="button"
           tabindex="0"
           aria-expanded="${isCollapsed ? "false" : "true"}"
           data-toggle-sch-collapse="${escapeHtml(id)}"
         >
           <span class="device-chevron ${isCollapsed ? "" : "is-open"}">${uiIcon("chevron-right", 14)}</span>
-          ${deviceObj ? deviceAvatar(deviceObj, { size: "md", status: deviceStatusOf(deviceObj) }) : `<span class="avatar avatar-md avatar-glyph">${uiIcon("sparkles", 15)}</span>`}
+          ${deviceObj ? deviceAvatar(deviceObj, { size: "sm", status: deviceStatusOf(deviceObj) }) : `<span class="avatar avatar-sm avatar-glyph">${uiIcon("sparkles", 13)}</span>`}
           <div style="min-width:0;flex:1">
-            <div class="row" style="flex-wrap:wrap;gap:8px">
-              <strong style="font-size:14px">${escapeHtml(title)}</strong>
+            <div class="row" style="flex-wrap:wrap;gap:6px">
+              <strong style="font-size:13px">${escapeHtml(title)}</strong>
               ${deviceObj?.is_local ? `<span class="pill pill-primary">这台电脑</span>` : ""}
-              ${subtitle ? `<span class="muted" style="font-size:12px">${escapeHtml(subtitle)}</span>` : ""}
             </div>
           </div>
         </div>
-        <div class="row" style="gap:8px">
-          ${abnormalCnt ? `<span class="pill pill-danger">${abnormalCnt} 项异常</span>` : `<span class="pill pill-success">正常</span>`}
+        <div class="row" style="gap:8px;flex-shrink:0">
+          ${abnormalCnt ? `<span class="pill pill-danger">${abnormalCnt} 项异常</span>` : ""}
           <span class="muted" style="font-size:12px">${items.length} 项</span>
         </div>
       </div>
       ${
         isCollapsed
           ? ""
-          : `<div class="schedule-group-body">${items.map((sch) => renderScheduleRow(sch, agentMap, { showDriverTag })).join("")}</div>`
+          : `<div class="schedule-group-body">${items.map((sch) => renderScheduleRow(sch, agentMap)).join("")}</div>`
       }
-    </section>
+    </div>
   `;
 }
 
-function renderSchedulesBySource(filtered, agents, devices, agentMap, collapsedSet) {
+function renderSchedulesByThreeGroups(filtered, devices, agentMap, collapsedSet) {
   const hubItems = filtered.filter((s) => s.driver === "hub" && !isEventSchedule(s));
   const eventItems = filtered.filter((s) => s.driver === "hub" && isEventSchedule(s));
   const edgeItems = filtered.filter((s) => s.driver !== "hub");
@@ -404,21 +435,23 @@ function renderSchedulesBySource(filtered, agents, devices, agentMap, collapsedS
 
   if (hubItems.length) {
     const hubAbnormal = hubItems.filter(isAbnormal).length;
+    const hubNotifyFail = hubItems.filter(isScheduleNotifyDeliveryIssue).length;
     sections.push(`
-      <section class="card schedule-group sch-hub-section" style="padding:0;overflow:hidden">
-        <header class="schedule-group-head row-between">
-          <div class="row" style="gap:8px">
+      <section class="card schedule-group sch-hub-section auto-group-card">
+        <header class="schedule-group-head auto-group-head row-between">
+          <div class="auto-group-title-wrap">
             <span class="avatar avatar-sm avatar-glyph">${uiIcon("clock", 13)}</span>
-            <strong style="font-size:14px">中台定时编排</strong>
-            <span class="muted" style="font-size:12px">由中台到点主动派发（支持 1~6 步协作流、条件提醒与可选收尾汇总）</span>
+            <strong style="font-size:14px">按时间运行</strong>
+            <span class="muted" style="font-size:12px">由中台到点主动发起</span>
           </div>
-          <div class="row" style="gap:8px">
-            ${hubAbnormal ? `<span class="pill pill-danger">${hubAbnormal} 项异常</span>` : `<span class="pill pill-success">正常</span>`}
+          <div class="auto-group-meta">
+            ${hubAbnormal ? `<span class="pill pill-danger">${hubAbnormal} 项异常</span>` : ""}
+            ${hubNotifyFail ? `<span class="pill pill-warning">${hubNotifyFail} 项通知未送达</span>` : ""}
             <span class="muted" style="font-size:12px">${hubItems.length} 项</span>
           </div>
         </header>
         <div class="schedule-group-body">
-          ${hubItems.map((sch) => renderScheduleRow(sch, agentMap, { showDriverTag: false })).join("")}
+          ${hubItems.map((sch) => renderScheduleRow(sch, agentMap)).join("")}
         </div>
       </section>
     `);
@@ -426,31 +459,36 @@ function renderSchedulesBySource(filtered, agents, devices, agentMap, collapsedS
 
   if (eventItems.length) {
     const eventAbnormal = eventItems.filter(isAbnormal).length;
-    const eventPending = eventItems.reduce((sum, x) => sum + Math.max(0, Number(x.pending_hooks_count || 0)), 0);
-    // 仅在多条事件任务时于头部汇总挂起数，避免单条时与行内徽章重复
+    const eventNotifyFail = eventItems.filter(isScheduleNotifyDeliveryIssue).length;
+    const eventPending = eventItems
+      .filter((x) => x.enabled)
+      .reduce((sum, x) => sum + Math.max(0, Number(x.pending_hooks_count || 0)), 0);
+    // 仅在多条事件任务时于头部汇总排队数，避免单条时与行内重复
     const showHeaderPending = eventItems.length > 1 && eventPending > 0;
     sections.push(`
-      <section class="card schedule-group sch-event-section" style="padding:0;overflow:hidden">
-        <header class="schedule-group-head sch-event-head row-between">
-          <div class="row" style="gap:8px;flex-wrap:wrap">
+      <section class="card schedule-group sch-event-section auto-group-card">
+        <header class="schedule-group-head sch-event-head auto-group-head row-between">
+          <div class="auto-group-title-wrap">
             <span class="avatar avatar-sm avatar-glyph">${uiIcon("zap", 13)}</span>
-            <strong style="font-size:13px">事件触发</strong>
-            <span class="muted" style="font-size:12px">由外部 Webhook 推送按需触发（防抖 / 去重 / 条件提醒）</span>
+            <strong style="font-size:14px">事件触发</strong>
+            <span class="muted" style="font-size:12px">收到外部 Webhook 推送后按需发起</span>
           </div>
-          <div class="row" style="gap:8px">
-            ${showHeaderPending ? `<span class="sch-pending-badge">挂起 ${eventPending} 条</span>` : ""}
-            ${eventAbnormal ? `<span class="pill pill-danger">${eventAbnormal} 项异常</span>` : `<span class="pill pill-success">正常</span>`}
+          <div class="auto-group-meta">
+            ${showHeaderPending ? `<span class="sch-pending-badge">排队 ${eventPending} 条</span>` : ""}
+            ${eventAbnormal ? `<span class="pill pill-danger">${eventAbnormal} 项异常</span>` : ""}
+            ${eventNotifyFail ? `<span class="pill pill-warning">${eventNotifyFail} 项通知未送达</span>` : ""}
             <span class="muted" style="font-size:12px">${eventItems.length} 项</span>
           </div>
         </header>
         <div class="schedule-group-body">
-          ${eventItems.map((sch) => renderScheduleRow(sch, agentMap, { showDriverTag: false })).join("")}
+          ${eventItems.map((sch) => renderScheduleRow(sch, agentMap)).join("")}
         </div>
       </section>
     `);
   }
 
   if (edgeItems.length) {
+    const edgeAbnormal = edgeItems.filter(isAbnormal).length;
     const deviceMap = new Map(devices.map((d) => [d.id, d]));
     const byDevice = new Map();
     const cloudEdge = [];
@@ -470,97 +508,64 @@ function renderSchedulesBySource(filtered, agents, devices, agentMap, collapsedS
     for (const d of sortDevicesForDisplay(devices)) {
       const list = byDevice.get(d.id);
       if (list?.length) {
-        deviceSections.push(renderCollapsibleDeviceSection(`edge-dev:${d.id}`, d.name || d.id, d, list, agentMap, collapsedSet, { showDriverTag: false }));
+        deviceSections.push(renderCollapsibleDeviceSection(`edge-dev:${d.id}`, d.name || d.id, d, list, agentMap, collapsedSet));
         byDevice.delete(d.id);
       }
     }
     for (const [devId, list] of byDevice.entries()) {
       const dev = deviceMap.get(devId) || { id: devId, name: list[0]?.agent_device_name || devId };
-      deviceSections.push(renderCollapsibleDeviceSection(`edge-dev:${devId}`, dev.name || devId, dev, list, agentMap, collapsedSet, { showDriverTag: false }));
+      deviceSections.push(renderCollapsibleDeviceSection(`edge-dev:${devId}`, dev.name || devId, dev, list, agentMap, collapsedSet));
     }
     if (cloudEdge.length) {
-      deviceSections.push(renderCollapsibleDeviceSection("edge-cloud", "云端 / 独立 Agent 自管打卡", null, cloudEdge, agentMap, collapsedSet, { showDriverTag: false }));
+      deviceSections.push(renderCollapsibleDeviceSection("edge-cloud", "云端 / 独立助手", null, cloudEdge, agentMap, collapsedSet));
     }
 
     sections.push(`
-      <div class="stack-sm">
-        <div class="sch-section-caption">各设备与助手自管定时</div>
-        <div class="stack-md">${deviceSections.join("")}</div>
-      </div>
+      <section class="card schedule-group sch-edge-section auto-group-card">
+        <header class="schedule-group-head auto-group-head row-between">
+          <div class="auto-group-title-wrap">
+            <span class="avatar avatar-sm avatar-glyph">${uiIcon("link", 13)}</span>
+            <strong style="font-size:14px">助手自己管理</strong>
+            <span class="muted" style="font-size:12px">助手按自身定时运行；关闭提醒仅静默逾期提醒，不会停止任务，失败仍可能触发通知</span>
+          </div>
+          <div class="auto-group-meta">
+            ${edgeAbnormal ? `<span class="pill pill-danger">${edgeAbnormal} 项异常</span>` : ""}
+            <span class="muted" style="font-size:12px">${edgeItems.length} 项</span>
+          </div>
+        </header>
+        <div class="schedule-group-body">
+          ${deviceSections.join("")}
+        </div>
+      </section>
     `);
   }
 
   return `<div class="stack-md">${sections.join("")}</div>`;
 }
 
-function renderSchedulesByDevice(filtered, agents, devices, agentMap, collapsedSet) {
-  const deviceMap = new Map(devices.map((d) => [d.id, d]));
-  const byDevice = new Map();
-  const cloudItems = [];
-  const crossItems = [];
-
-  for (const sch of filtered) {
-    const targets = Array.isArray(sch.resolved_targets) && sch.resolved_targets.length
-      ? sch.resolved_targets
-      : (sch.agent_id && sch.agent_id !== "__hub__" ? [sch.agent_id] : []);
-    const devSet = new Set();
-    let hasCloud = false;
-    for (const id of targets) {
-      const ag = agentMap.get(id);
-      const devId = ag?.device_id || (sch.driver !== "hub" ? sch.agent_device_id : null);
-      if (devId) devSet.add(devId);
-      else hasCloud = true;
-    }
-
-    if (devSet.size > 1 || (devSet.size === 1 && hasCloud)) {
-      crossItems.push(sch);
-    } else if (devSet.size === 1) {
-      const [onlyDev] = [...devSet];
-      if (!byDevice.has(onlyDev)) byDevice.set(onlyDev, []);
-      byDevice.get(onlyDev).push(sch);
-    } else {
-      cloudItems.push(sch);
-    }
-  }
-
-  const blocks = [];
-  for (const d of sortDevicesForDisplay(devices)) {
-    const list = byDevice.get(d.id);
-    if (list?.length) {
-      blocks.push(renderCollapsibleDeviceSection(`node-dev:${d.id}`, d.name || d.id, d, list, agentMap, collapsedSet, { showDriverTag: true }));
-      byDevice.delete(d.id);
-    }
-  }
-  for (const [devId, list] of byDevice.entries()) {
-    const dev = deviceMap.get(devId) || { id: devId, name: devId };
-    blocks.push(renderCollapsibleDeviceSection(`node-dev:${devId}`, dev.name || devId, dev, list, agentMap, collapsedSet, { showDriverTag: true }));
-  }
-  if (cloudItems.length) {
-    blocks.push(renderCollapsibleDeviceSection("node-cloud", "云端 / 独立 Agent", null, cloudItems, agentMap, collapsedSet, { showDriverTag: true }));
-  }
-  if (crossItems.length) {
-    blocks.push(renderCollapsibleDeviceSection("node-cross", "跨设备联合编排", null, crossItems, agentMap, collapsedSet, { subtitle: "涉及多台电脑或云端与本机协同", showDriverTag: true }));
-  }
-
-  return `<div class="stack-md">${blocks.join("")}</div>`;
-}
-
-function renderSchedulesListBody(schedules, agents, devices, agentMap, filter, rawQuery, groupMode, collapsedSet) {
-  const filtered = schedules.filter((sch) => matchesScheduleFilter(sch, filter, rawQuery, agentMap));
+function renderSchedulesListBody(schedules, devices, agentMap, deviceMap, filter, rawQuery, collapsedSet) {
+  const searched = schedules.filter((sch) => matchesScheduleSearch(sch, rawQuery, agentMap, deviceMap));
+  const filtered = searched.filter((sch) => matchesScheduleFilter(sch, filter));
   if (!filtered.length) {
+    const hasActiveConstraint = Boolean(String(rawQuery || "").trim() || (filter && filter !== "all"));
     return `<div class="empty-box">
-      <div style="font-weight:600;margin-bottom:6px">${schedules.length ? "当前筛选下暂无定时任务" : "还没有定时任务"}</div>
+      <div style="font-weight:600;margin-bottom:6px">${schedules.length ? "当前筛选下暂无自动化任务" : "还没有自动化任务"}</div>
       <div style="font-size:12px;margin-bottom:14px">
-        点击右上角「+ 新建定时任务」按天/周/月编排分步协作定时；自带定时的 Bot 也可通过「接入外部打卡」顺手汇报状态。
+        ${schedules.length
+          ? "可以调整搜索词或切换其他状态筛选查看。"
+          : "点击「新建自动化」按时间或事件发起任务。自行定时的助手也可通过「接入助手上报」记录结果并接收异常提醒。"}
       </div>
-      ${!schedules.length ? `<button type="button" class="btn btn-primary btn-sm" id="btn-empty-new-sch">+ 新建定时任务</button>` : ""}
+      ${
+        !schedules.length
+          ? `<button type="button" class="btn btn-primary btn-sm" id="btn-empty-new-sch">+ 新建自动化</button>`
+          : hasActiveConstraint
+            ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-sch-clear-filter">清除筛选与搜索</button>`
+            : ""
+      }
     </div>`;
   }
 
-  if (groupMode === "device") {
-    return renderSchedulesByDevice(filtered, agents, devices, agentMap, collapsedSet);
-  }
-  return renderSchedulesBySource(filtered, agents, devices, agentMap, collapsedSet);
+  return renderSchedulesByThreeGroups(filtered, devices, agentMap, collapsedSet);
 }
 
 function bindScheduleListEvents(listRoot, schedules, container, refreshFn, syncListRegion) {
@@ -571,20 +576,34 @@ function bindScheduleListEvents(listRoot, schedules, container, refreshFn, syncL
     setState({ showScheduleModal: "hub", scheduleModalPrefill: null });
   });
 
+  listRoot.querySelector("#btn-sch-clear-filter")?.addEventListener("click", () => {
+    const searchEl = container.querySelector("#sch-search-input");
+    if (searchEl) searchEl.value = "";
+    setState({ scheduleFilter: "all", scheduleSearch: "" });
+  });
+
+  const toggleCollapseById = (id) => {
+    const cur = new Set(Array.isArray(store.collapsedScheduleDeviceIds) ? store.collapsedScheduleDeviceIds : []);
+    if (cur.has(id)) cur.delete(id);
+    else cur.add(id);
+    store.collapsedScheduleDeviceIds = [...cur];
+    syncListRegion();
+  };
+
   listRoot.querySelectorAll("[data-toggle-sch-collapse]").forEach((el) => {
-    el.addEventListener("click", () => {
-      const id = el.getAttribute("data-toggle-sch-collapse");
-      const cur = new Set(Array.isArray(store.collapsedScheduleDeviceIds) ? store.collapsedScheduleDeviceIds : []);
-      if (cur.has(id)) cur.delete(id);
-      else cur.add(id);
-      store.collapsedScheduleDeviceIds = [...cur];
-      syncListRegion();
+    const id = el.getAttribute("data-toggle-sch-collapse");
+    el.addEventListener("click", () => toggleCollapseById(id));
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleCollapseById(id);
+      }
     });
   });
 
   listRoot.querySelectorAll("[data-sch-open]").forEach((row) => {
     row.addEventListener("click", (e) => {
-      if (e.target?.closest?.("button, a, input, label.sch-switch")) return;
+      if (e.target?.closest?.("button:not(.auto-row-title), a, input, label")) return;
       const key = row.getAttribute("data-sch-open");
       const driver = row.getAttribute("data-sch-driver") || "edge";
       setState({
@@ -596,10 +615,34 @@ function bindScheduleListEvents(listRoot, schedules, container, refreshFn, syncL
     });
   });
 
-  listRoot.querySelectorAll("[data-jump-thread]").forEach((btn) => {
+  listRoot.querySelectorAll("[data-sch-edit]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
-      setState({ activeTab: "threads", selectedThreadId: btn.getAttribute("data-jump-thread"), selectedThreadDetail: null });
+      const key = btn.getAttribute("data-sch-edit");
+      setState({
+        selectedScheduleKey: key,
+        scheduleDrawerTab: "edit",
+        selectedAgentId: null,
+        showSettingsDrawer: false,
+      });
+    });
+  });
+
+  listRoot.querySelectorAll("[data-sch-view-result]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const ctxId = btn.getAttribute("data-sch-result-ctx") || "";
+      const key = btn.getAttribute("data-sch-view-result");
+      if (ctxId) {
+        setState({ activeTab: "threads", selectedThreadId: ctxId, selectedThreadDetail: null });
+        return;
+      }
+      setState({
+        selectedScheduleKey: key,
+        scheduleDrawerTab: "run",
+        selectedAgentId: null,
+        showSettingsDrawer: false,
+      });
     });
   });
 
@@ -659,23 +702,30 @@ function bindScheduleListEvents(listRoot, schedules, container, refreshFn, syncL
     });
   });
 
-  listRoot.querySelectorAll("[data-sch-toggle]").forEach((chk) => {
-    chk.addEventListener("change", async (e) => {
+  listRoot.querySelectorAll("[data-sch-toggle-btn]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
       e.stopPropagation();
-      const key = chk.getAttribute("data-sch-toggle");
+      if (btn.disabled) return;
+      const key = btn.getAttribute("data-sch-toggle-btn");
       const [agentId, schId] = key.split(":::");
-      const nextEnabled = Boolean(chk.checked);
+      const nextEnabled = btn.getAttribute("data-next-enabled") === "1";
       const curSchedules = store.state?.schedules || schedules;
       const target = curSchedules.find((x) => x.agent_id === agentId && x.id === schId);
       if (!target) return;
       const isEdge = target.driver !== "hub";
+      btn.disabled = true;
       try {
         await api.upsertSchedule(schId, { enabled: nextEnabled }, isEdge ? agentId : null);
-        showToast(nextEnabled ? (isEdge ? "已恢复告警" : "已启用") : (isEdge ? "已静默告警" : "已暂停"));
+        showToast(
+          nextEnabled
+            ? (isEdge ? `已恢复「${target.name}」的逾期提醒` : `已恢复「${target.name}」的运行`)
+            : (isEdge ? `已关闭「${target.name}」的逾期提醒（助手任务仍会继续执行，失败仍可能触发通知）` : `已暂停「${target.name}」的运行`)
+        );
         await refreshFn();
       } catch (err) {
-        chk.checked = !nextEnabled;
         showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
       }
     });
   });
@@ -689,122 +739,77 @@ export function renderSchedulesView(container, refreshFn) {
   const agents = s.agents || [];
   const devices = s.devices || [];
   const agentMap = new Map(agents.map((a) => [a.id, a]));
-
-  const totalCount = schedules.length;
-  const hubCount = schedules.filter((x) => x.driver === "hub").length;
-  const edgeCount = totalCount - hubCount;
-  const healthyCount = schedules.filter((x) => x.health === "healthy" || x.health === "running").length;
-  const abnormalCount = schedules.filter((x) => isAbnormal(x)).length;
-  const pausedCount = schedules.filter((x) => x.health === "paused").length;
+  const deviceMap = new Map(devices.map((d) => [d.id, d]));
 
   const filter = store.scheduleFilter || "all";
-  const groupMode = store.scheduleGroupMode || "source";
+  const rawQuery = store.scheduleSearch || "";
   const collapsedSet = new Set(Array.isArray(store.collapsedScheduleDeviceIds) ? store.collapsedScheduleDeviceIds : []);
+  const searched = schedules.filter((sch) => matchesScheduleSearch(sch, rawQuery, agentMap, deviceMap));
+  const counts = computeFilterCounts(searched);
 
   container.innerHTML = `
-    <section class="kpi-strip">
-      <div class="kpi-cell ${filter === "all" ? "is-selected" : ""}" data-sch-kpi="all">
-        <div class="kpi-cell-head">
-          <span class="kpi-label-text">${uiIcon("clock", 13)} 全部定时</span>
-          <span class="status-dot ${totalCount ? "is-ok" : "is-idle"}"></span>
-        </div>
-        <div class="kpi-num">${totalCount} <span class="kpi-num-unit">项</span></div>
-        <div class="kpi-meta">${hubCount} 中台编排 · ${edgeCount} 外部自管</div>
+    <div class="auto-toolbar">
+      <div class="filter-bar auto-filter-bar" role="group" aria-label="自动化状态筛选">
+        ${renderFilterChipsHtml(filter, counts)}
       </div>
-
-      <div class="kpi-cell ${filter === "healthy" ? "is-selected" : ""}" data-sch-kpi="healthy">
-        <div class="kpi-cell-head">
-          <span class="kpi-label-text">${uiIcon("check", 13)} 运行正常</span>
-          <span class="status-dot ${healthyCount ? "is-ok" : "is-idle"}"></span>
-        </div>
-        <div class="kpi-num">${healthyCount}</div>
-        <div class="kpi-meta">含执行中任务</div>
-      </div>
-
-      <div class="kpi-cell ${filter === "abnormal" ? "is-selected" : ""}" data-sch-kpi="abnormal">
-        <div class="kpi-cell-head">
-          <span class="kpi-label-text">${uiIcon("alert", 13)} 需关注异常</span>
-          <span class="status-dot ${abnormalCount ? "is-fail" : "is-ok"}"></span>
-        </div>
-        <div class="kpi-num ${abnormalCount ? "is-alert" : ""}">${abnormalCount}</div>
-        <div class="kpi-meta">${abnormalCount ? "点击筛选异常项" : "当前一切顺畅"}</div>
-      </div>
-
-      <div class="kpi-cell ${filter === "paused" ? "is-selected" : ""}" data-sch-kpi="paused">
-        <div class="kpi-cell-head">
-          <span class="kpi-label-text">${uiIcon("pause", 13)} 已暂停 / 静默</span>
-          <span class="status-dot is-idle"></span>
-        </div>
-        <div class="kpi-num">${pausedCount}</div>
-        <div class="kpi-meta">点击查看已暂停项</div>
-      </div>
-    </section>
-
-    <div class="section-header" style="margin-top:0;gap:10px;flex-wrap:wrap">
-      <div class="row" style="gap:10px;flex-wrap:wrap">
-        <div class="filter-bar">
-          ${SCHEDULE_FILTERS.map(
-            (item) => `
-            <button type="button" class="filter-chip ${filter === item.id ? "active" : ""}" data-sch-filter="${item.id}">
-              ${item.label}${item.id === "abnormal" && abnormalCount ? ` <span class="seg-err-count">${abnormalCount}</span>` : ""}
-            </button>
-          `
-          ).join("")}
-        </div>
-        <div class="seg-control" title="分组视角">
-          <button type="button" class="seg-btn ${groupMode === "source" ? "active" : ""}" data-sch-group="source">按触发源</button>
-          <button type="button" class="seg-btn ${groupMode === "device" ? "active" : ""}" data-sch-group="device">按设备与节点</button>
-        </div>
-      </div>
-      <div class="row" style="flex-wrap:wrap;gap:8px">
-        <input type="search" id="sch-search-input" class="toolbar-search" value="${escapeHtml(store.scheduleSearch || "")}" placeholder="搜索定时、步骤或 Agent..." style="width:200px" />
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-open-edge-modal">${uiIcon("link", 12)} 接入外部打卡</button>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-open-hub-modal">${uiIcon("plus", 12)} 新建定时任务</button>
+      <div class="auto-toolbar-right">
+        <input
+          type="search"
+          id="sch-search-input"
+          class="toolbar-search auto-search-input"
+          value="${escapeHtml(rawQuery)}"
+          placeholder="搜索名称、步骤、助手或电脑..."
+          aria-label="搜索自动化任务"
+        />
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-open-edge-modal">${uiIcon("link", 12)} 接入助手上报</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-open-hub-modal">${uiIcon("plus", 12)} 新建自动化</button>
       </div>
     </div>
 
     <div id="schedules-list-region">
-      ${renderSchedulesListBody(schedules, agents, devices, agentMap, filter, store.scheduleSearch || "", groupMode, collapsedSet)}
+      ${renderSchedulesListBody(schedules, devices, agentMap, deviceMap, filter, rawQuery, collapsedSet)}
     </div>
   `;
 
   const syncListRegion = () => {
-    const listRegion = container.querySelector("#schedules-list-region");
-    if (!listRegion) return;
     const curState = store.state || s;
     const curSchedules = curState.schedules || [];
     const curAgents = curState.agents || [];
     const curDevices = curState.devices || [];
     const curAgentMap = new Map(curAgents.map((a) => [a.id, a]));
+    const curDeviceMap = new Map(curDevices.map((d) => [d.id, d]));
+    const curFilter = store.scheduleFilter || "all";
+    const curQuery = store.scheduleSearch || "";
     const curCollapsed = new Set(Array.isArray(store.collapsedScheduleDeviceIds) ? store.collapsedScheduleDeviceIds : []);
+
+    const curSearched = curSchedules.filter((sch) => matchesScheduleSearch(sch, curQuery, curAgentMap, curDeviceMap));
+    const nextCounts = computeFilterCounts(curSearched);
+    for (const item of SCHEDULE_FILTERS) {
+      const cntEl = container.querySelector(`[data-sch-filter-count="${item.id}"]`);
+      if (cntEl) {
+        const cnt = nextCounts[item.id] ?? 0;
+        cntEl.textContent = String(cnt);
+        cntEl.classList?.toggle?.("seg-err-count", item.id === "abnormal" && cnt > 0 && curFilter !== "abnormal");
+      }
+    }
+
+    const listRegion = container.querySelector("#schedules-list-region");
+    if (!listRegion) return;
     listRegion.innerHTML = renderSchedulesListBody(
       curSchedules,
-      curAgents,
       curDevices,
       curAgentMap,
-      store.scheduleFilter || "all",
-      store.scheduleSearch || "",
-      store.scheduleGroupMode || "source",
+      curDeviceMap,
+      curFilter,
+      curQuery,
       curCollapsed
     );
     bindScheduleListEvents(listRegion, curSchedules, container, refreshFn, syncListRegion);
   };
 
-  container.querySelectorAll("[data-sch-kpi]").forEach((cell) => {
-    cell.addEventListener("click", () => {
-      setState({ scheduleFilter: cell.getAttribute("data-sch-kpi") });
-    });
-  });
-
   container.querySelectorAll("[data-sch-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
       setState({ scheduleFilter: btn.getAttribute("data-sch-filter") });
-    });
-  });
-
-  container.querySelectorAll("[data-sch-group]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      setState({ scheduleGroupMode: btn.getAttribute("data-sch-group") });
     });
   });
 

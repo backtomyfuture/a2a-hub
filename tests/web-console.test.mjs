@@ -1082,7 +1082,7 @@ test("Web Console Markdown: 零依赖渲染、防 XSS、保留标识符下划线
           cron_expr: "0 9 * * *",
           enabled: true,
           health: "healthy",
-          last_run: { summary: "## 今日巡检\n- **全部正常**" },
+          last_run: { state: "completed", summary: "## 今日巡检\n- **全部正常**" },
           recent_runs: [{ state: "completed", created_at: now, summary: "**全部正常**" }],
         },
       ],
@@ -2066,7 +2066,7 @@ test("Web Console: 概览/设备/派单/接入/定时表单按渲染结果验证
   });
   const schModalEl = mockContainer();
   renderScheduleModal(schModalEl, async () => {});
-  const adv = sliceBetween(schModalEl.innerHTML, "高级选项", "</details>");
+  const adv = sliceBetween(schModalEl.innerHTML, 'data-sch-adv-section="runtime"', "</details>");
   assert.ok(adv, "新建中台定时弹窗应包含高级选项折叠块");
   assert.ok(/name="timezone"/.test(adv) && /name="timeout_sec"/.test(adv));
   assert.equal(/name="thinking_level"/.test(adv), false, "方案 B: 高级选项不再渲染全局 thinking_level");
@@ -3024,7 +3024,7 @@ test("Web Console Hub 定时统一分步工作流编辑器、抽屉本轮过程�
   assert.equal(modalEl.innerHTML.includes("选择协作模板"), false, "不再存在 Playbook 绑定选择器");
   assert.ok(modalEl.innerHTML.includes("data-sch-import-playbook"), "应提供「从协作模板导入步骤」下拉快捷预填");
   assert.ok(modalEl.innerHTML.includes("无需收尾"), "默认收尾应为「无需收尾」");
-  assert.ok(modalEl.innerHTML.includes("什么时候运行") && modalEl.innerHTML.includes("任务目标") && modalEl.innerHTML.includes("执行步骤") && modalEl.innerHTML.includes("收尾与通知"));
+  assert.match(modalEl.innerHTML, /什么时候[\s\S]*做什么[\s\S]*谁来做[\s\S]*何时提醒/);
 
   // 2) 表单草稿、上限 6 步与 payload 输出
   const draft = createHubFormDraft({ agents, playbooks });
@@ -3162,12 +3162,11 @@ test("Web Console Hub 定时统一分步工作流编辑器、抽屉本轮过程�
     assert.ok(runDrawerEl._runPanel.innerHTML.includes("完成分析"), "步骤内任务卡片应按 step_index 渲染回执摘要");
     assert.ok(runDrawerEl._runPanel.innerHTML.includes("退回修改"));
 
-    // 列表视图展示步骤徽章与收尾链
+    // 收尾及步骤详情放在抽屉，列表不重复展示
     const listEl = mockContainer();
     renderSchedulesView(listEl, async () => {});
-    assert.ok(listEl.innerHTML.includes("2 步 + 收尾"));
-    assert.ok(listEl.innerHTML.includes("第 1/2 步 · 并发分析"));
-    assert.ok(listEl.innerHTML.includes("Muse(收尾)"));
+    assert.match(listEl.innerHTML, /每日代码巡检/);
+    assert.doesNotMatch(listEl.innerHTML, /2 步 \+ 收尾|第 1\/2 步 · 并发分析|Muse\(收尾\)/);
 
     // 在编辑标签页调用 refreshScheduleDrawerStatus 不得替换 [data-sch-edit-form]
     setState({ scheduleDrawerTab: "edit" });
@@ -4350,55 +4349,34 @@ test("Web Console Event Hooks UI: formatHumanSchedule, 列表筛选与徽章, �
       task_template: { steps: [{ agents: ["muse"] }], input_text: "汇总" },
     };
 
-    // 2) schedules.js 列表渲染（事件胶囊、挂起徽章、条件提醒标签、trajectory 标签）与筛选
+    // 2) 自动化列表按触发源展示，仅保留当前排队状态，配置在详情查看
     setState({
       scheduleFilter: "all",
-      scheduleGroupMode: "source",
       scheduleSearch: "",
-      collapsedScheduleDeviceIds: [],
       showScheduleModal: null,
       selectedScheduleKey: null,
       state: { hub_url: "https://hub.example.test", hub_timezone: "Asia/Shanghai", agents, devices, schedules: [eventSch, cronSch], playbooks: [] },
     });
     const listEl = mockContainer();
     renderSchedulesView(listEl, async () => {});
-    assert.ok(listEl.innerHTML.includes('data-sch-filter="event"'), "应提供「事件触发」筛选芯片");
-    assert.ok(listEl.innerHTML.includes("事件触发 · 防抖 30s"));
-    assert.ok(listEl.innerHTML.includes("挂起 2 条") && listEl.innerHTML.includes("sch-pending-badge"));
-    assert.ok(listEl.innerHTML.includes("条件提醒"));
-    assert.ok(listEl.innerHTML.includes("防抖窗口内已取消") && listEl.innerHTML.includes("重叠等待超时丢弃"));
-    assert.equal(listEl.innerHTML.includes("每 1 小时"), false, "事件触发任务绝不能显示为「每 1 小时」");
-    const hubSectionStart = listEl.innerHTML.indexOf("sch-hub-section");
-    const eventSectionStart = listEl.innerHTML.indexOf("sch-event-section");
-    assert.ok(hubSectionStart >= 0 && eventSectionStart > hubSectionStart, "按触发源视图应将事件触发拆到中台定时之后的独立小面板");
-    const hubSectionHtml = listEl.innerHTML.slice(hubSectionStart, eventSectionStart);
-    const eventSectionHtml = listEl.innerHTML.slice(eventSectionStart);
-    assert.ok(hubSectionHtml.includes("daily-summary") && !hubSectionHtml.includes("checkin-evening"), "中台定时面板不应混入事件触发任务");
-    assert.equal(hubSectionHtml.includes("Webhook 事件推送"), false, "中台定时副文案不应再把事件触发混入其中");
-    assert.ok(eventSectionHtml.includes("checkin-evening") && !eventSectionHtml.includes("daily-summary"), "事件触发小面板应仅包含事件触发任务");
-    const singleEventHead = eventSectionHtml.match(/<header[^>]*sch-event-head[^>]*>[\s\S]*?<\/header>/)?.[0] || "";
-    assert.ok(singleEventHead, "事件触发小面板应渲染独立 header");
-    assert.equal(singleEventHead.includes("挂起"), false, "仅 1 条事件任务时头部不应重复展示挂起徽章");
+    assert.match(listEl.innerHTML, /事件触发/);
+    assert.match(listEl.innerHTML, /2 条排队|排队中? 2 条/);
+    assert.doesNotMatch(listEl.innerHTML, /每 1 小时|条件提醒|防抖 30s|data-sch-group=|kpi-strip/);
+    const cronIndex = listEl.innerHTML.indexOf("daily-summary");
+    const eventIndex = listEl.innerHTML.indexOf("checkin-evening");
+    assert.ok(cronIndex >= 0 && eventIndex > cronIndex, "定时运行和事件触发应按顺序分别展示");
 
-    const eventSch2 = { ...eventSch, id: "checkin-morning", name: "上班打卡检查", pending_hooks_count: 3 };
-    setState({ state: { hub_url: "https://hub.example.test", hub_timezone: "Asia/Shanghai", agents, devices, schedules: [eventSch, eventSch2, cronSch], playbooks: [] } });
-    const multiEventListEl = mockContainer();
-    renderSchedulesView(multiEventListEl, async () => {});
-    const multiEventSection = multiEventListEl.innerHTML.slice(multiEventListEl.innerHTML.indexOf("sch-event-section"));
-    const multiEventHead = multiEventSection.match(/<header[^>]*sch-event-head[^>]*>[\s\S]*?<\/header>/)?.[0] || "";
-    assert.ok(multiEventHead.includes("挂起 5 条"), "多条事件任务时 header 内应汇总挂起总数 (2 + 3 = 5)");
-    assert.ok(multiEventHead.includes("2 项"), "header 应展示事件任务总数");
-
+    const eventSch2 = { ...eventSch, id: "checkin-morning", name: "上班打卡检查", pending_hooks_count: 0 };
     setState({
-      scheduleFilter: "event",
-      state: { hub_url: "https://hub.example.test", hub_timezone: "Asia/Shanghai", agents, devices, schedules: [eventSch, cronSch], playbooks: [] },
+      scheduleSearch: "上班打卡检查",
+      state: { hub_url: "https://hub.example.test", hub_timezone: "Asia/Shanghai", agents, devices, schedules: [eventSch, eventSch2, cronSch], playbooks: [] },
     });
     const filteredListEl = mockContainer();
     renderSchedulesView(filteredListEl, async () => {});
-    assert.ok(filteredListEl.innerHTML.includes("sch-event-section"));
-    assert.equal(filteredListEl.innerHTML.includes("sch-hub-section"), false, "仅筛选事件触发时不应渲染中台定时面板");
-    assert.ok(filteredListEl.innerHTML.includes("checkin-evening"));
-    assert.equal(filteredListEl.innerHTML.includes("daily-summary"), false, "event 筛选应过滤掉普通 Cron 定时");
+    assert.match(filteredListEl.innerHTML, /checkin-morning/);
+    assert.match(filteredListEl.innerHTML, /等待(外部)?触发/);
+    assert.doesNotMatch(filteredListEl.innerHTML, /daily-summary|checkin-evening|2 条排队/);
+    setState({ scheduleSearch: "" });
 
     // 3) createHubFormDraft & buildHubSchedulePayload 往返与模式切换
     setState({ scheduleFilter: "all" });
@@ -4666,7 +4644,7 @@ test("Web Console Event Hooks UI: formatHumanSchedule, 列表筛选与徽章, �
     // 长轮询状态刷新只就地更新挂起数，不破坏当前 Hook 面板
     eventSch.pending_hooks_count = 5;
     refreshScheduleDrawerStatus(drawerRace, async () => {});
-    assert.equal(drawerRace.slots.pendingBadge.textContent, "5 条挂起");
+    assert.equal(drawerRace.slots.pendingBadge.textContent, "5 条排队");
     assert.equal(drawerRace.slots.pendingBadge.className, "sch-pending-badge");
   } finally {
     globalThis.document = origDoc;

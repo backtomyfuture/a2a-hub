@@ -1307,7 +1307,6 @@ test("Stage 3 Web: 定时步级模型/收尾模型表单、列表与抽屉可观
     selectedScheduleKey: "__hub__:::sch-obs",
     scheduleDrawerTab: "run",
     scheduleFilter: "all",
-    scheduleGroupMode: "source",
     state: {
       agents: [agClaude, agAgy, agSum],
       devices: [{ id: "mac", name: "Mac", is_local: true, enabled: true, online: true }],

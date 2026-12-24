@@ -1068,7 +1068,8 @@ test("MCP / CLI / Web 控制台全链路集成与过程树渲染断言", async (
 
     const schViewEl = mockDomElement();
     renderSchedulesView(schViewEl, () => {});
-    assert.ok(schViewEl.innerHTML.includes("负责人协作"));
+    assert.match(schViewEl.innerHTML, /mcp-coord-sched/);
+    assert.doesNotMatch(schViewEl.innerHTML, /负责人协作/);
 
     // 触发一次 mcp-coord-sched 让它有最近一轮 coordinator 记录，再断言 schedule-drawer 本轮过程
     await owner.post("/api/v1/schedules/mcp-coord-sched/trigger", {});

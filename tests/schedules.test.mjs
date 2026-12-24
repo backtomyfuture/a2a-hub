@@ -753,7 +753,6 @@ test("Web Console schedules view, drawer & modal: human picker, editing Edge omi
   const now = Date.now();
   setState({
     scheduleFilter: "all",
-    scheduleGroupMode: "source",
     scheduleSearch: "",
     selectedScheduleKey: null,
     scheduleDrawerTab: "edit",
@@ -822,33 +821,34 @@ test("Web Console schedules view, drawer & modal: human picker, editing Edge omi
     },
   });
 
-  // 2) 验证主列表按「触发源」与「设备与节点」分组视角渲染及 XSS 转义
+  // 2) 主列表仅按触发源展示，设备维度通过搜索覆盖，仍须转义。
   const listSourceEl = makeMockContainer();
   renderSchedulesView(listSourceEl, async () => {});
-  assert.ok(listSourceEl.innerHTML.includes("中台定时编排"));
-  assert.ok(listSourceEl.innerHTML.includes("各设备与助手自管定时"));
-  assert.ok(listSourceEl.innerHTML.includes("工作日 08:30"), "应以人话显示工作日 08:30");
-  assert.ok(listSourceEl.innerHTML.includes("1 步 + 收尾"), "应渲染步骤与收尾徽标");
-  assert.ok(listSourceEl.innerHTML.includes("(收尾)"), "应渲染流程链收尾标识");
+  assert.match(listSourceEl.innerHTML, /按时间运行|定时运行/);
+  assert.match(listSourceEl.innerHTML, /助手自己管理|助手自行管理/);
+  assert.match(listSourceEl.innerHTML, /跨设备联合巡检/);
+  assert.match(listSourceEl.innerHTML, /&lt;script&gt;alert\(1\)&lt;\/script&gt;双小时巡检/);
+  assert.doesNotMatch(listSourceEl.innerHTML, /kpi-strip|data-sch-group=|1 步 \+ 收尾|\(收尾\)/);
   assert.equal(listSourceEl.innerHTML.includes("<script>alert(1)</script>"), false, "任务名必须转义防 XSS");
   assert.equal(listSourceEl.innerHTML.includes("<svg onload=alert(2)>"), false, "摘要必须转义防 XSS");
   assert.equal(listSourceEl.innerHTML.includes("<img src=x"), false, "Agent 名必须转义防 XSS");
 
-  setState({ scheduleGroupMode: "device" });
-  const listDeviceEl = makeMockContainer();
-  renderSchedulesView(listDeviceEl, async () => {});
-  assert.ok(listDeviceEl.innerHTML.includes("跨设备联合编排"), "按设备视角时跨设备 Hub 定时应进入跨设备联合编排分组");
-  assert.ok(listDeviceEl.innerHTML.includes("自管打卡"));
-  assert.ok(listDeviceEl.innerHTML.includes("中台派发"));
-  setState({ scheduleGroupMode: "source" });
+  for (const query of ["MacBook Pro", "Win Desk"]) {
+    setState({ scheduleSearch: query });
+    const listDeviceEl = makeMockContainer();
+    renderSchedulesView(listDeviceEl, async () => {});
+    assert.match(listDeviceEl.innerHTML, /跨设备联合巡检/, "任一参与电脑都应搜到该任务");
+    assert.doesNotMatch(listDeviceEl.innerHTML, /双小时巡检/);
+  }
+  setState({ scheduleSearch: "" });
 
-  // 3) 打开新建 Hub 定时弹窗：验证 3 步向导、高级选项默认折叠、实时预览
+  // 3) 新建自动化时保留时区、超时及实时预览，高级项默认折叠。
   resetScheduleModalState("hub", null);
   setState({ showScheduleModal: "hub" });
   const modalEl = makeMockContainer();
   renderScheduleModal(modalEl, async () => {});
   assert.ok(modalEl.innerHTML.includes('id="sch-modal-hub-form"'));
-  assert.ok(modalEl.innerHTML.includes("高级选项（时区 / 超时）"));
+  assert.match(modalEl.innerHTML, /高级设置|高级选项/);
   assert.ok(modalEl.innerHTML.includes('name="timezone"') && modalEl.innerHTML.includes('name="timeout_sec"'));
   assert.equal(modalEl.innerHTML.includes('data-sch-adv="thinkingLevel"'), false, "方案 B: 高级选项不再提供全局 thinking_level");
   assert.equal(modalEl.innerHTML.includes('name="misfire_policy"'), false, "精简版中台定时表单不再暴露 misfire_policy");
