@@ -64,6 +64,7 @@ export function renderAgentOnboardingSection({
           ? `<div class="muted" style="font-size:12px">${mcpTip}</div>`
           : ""
       }
+      <div class="muted" style="font-size:12px">发送后等待对方首次连通；你也可以先跳过，随时在「助手与电脑」查看连接状态。</div>
     </div>
   `;
 }

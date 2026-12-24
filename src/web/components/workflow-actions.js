@@ -1,5 +1,10 @@
 import { api } from "../api.js";
 import { uiIcon } from "../icons.js";
+import {
+  explainFailureVM,
+  redactSensitiveDisplayText,
+  resolveTaskFailureInfo,
+} from "../thread-view-model.js";
 import { escapeHtml, showToast } from "../utils.js";
 
 // 按协作 run.id 缓存输入草稿，防止定时 /state 轮询重渲染时清空机主正在输入的内容
@@ -24,7 +29,34 @@ export function getWorkflowDraftSnapshot(runId) {
   };
 }
 
-export function renderWorkflowActionControls(run, { prefix = "wf" } = {}) {
+function resolveWorkflowActionErrorInfo(run) {
+  if (run?.failure && typeof run.failure === "object" && run.failure.error_class) {
+    return resolveTaskFailureInfo(
+      { state: "failed", failure: run.failure, error_message: run.error_message },
+      { agentName: run.playbook_name || "" }
+    );
+  }
+  const curIdx = Number(run?.current_step_index ?? 0);
+  const curTaskIds = Array.isArray(run?.step_states?.[curIdx]?.task_ids)
+    ? new Set(run.step_states[curIdx].task_ids)
+    : null;
+  const stepTasks = Array.isArray(run?.step_tasks) ? run.step_tasks : [];
+  const failedStepTasks = stepTasks.filter(
+    (t) =>
+      t &&
+      (t.state === "failed" || t.state === "rejected") &&
+      (!curTaskIds || curTaskIds.size === 0 || curTaskIds.has(t.id))
+  );
+  if (failedStepTasks.length > 0) {
+    const infos = failedStepTasks.map((t) => resolveTaskFailureInfo(t)).filter(Boolean);
+    if (infos.length === failedStepTasks.length && infos.every((info) => info.canDirectRetry === false)) {
+      return infos[0];
+    }
+  }
+  return explainFailureVM(run?.error_message, { agentName: run?.playbook_name || "" });
+}
+
+export function renderWorkflowActionControls(run, { prefix = "wf", showErrorSummary = true, hideRetry = false } = {}) {
   if (!run) return "";
   const id = String(run.id || "");
   const steps = Array.isArray(run.steps) ? run.steps : [];
@@ -33,19 +65,40 @@ export function renderWorkflowActionControls(run, { prefix = "wf" } = {}) {
 
   if (run.status === "paused_error") {
     const isGateBlocked = Boolean(run.step_states?.[curIdx]?.gate_blocked);
+    const failInfo = !isGateBlocked ? resolveWorkflowActionErrorInfo(run) : null;
+    const effectiveHideRetry = !isGateBlocked && Boolean(hideRetry || failInfo?.canDirectRetry === false);
+    const rawEvidence = failInfo ? (failInfo.rawEvidence || failInfo.error_text || "") : "";
+    const safeEvidence = rawEvidence ? redactSensitiveDisplayText(rawEvidence).trim() : "";
+    const showEvidenceFold = Boolean(safeEvidence && safeEvidence !== failInfo?.summary);
+    const errorBoxHtml = !showErrorSummary
+      ? ""
+      : isGateBlocked
+        ? `<div class="tr-failure-box is-warn" style="margin-bottom:6px">
+            <div class="tr-failure-summary">该检查关卡未收到明确放行判定</div>
+          </div>`
+        : `<div class="tr-failure-box${failInfo.isCapacityBlocked ? " is-warn" : ""}" style="margin-bottom:6px">
+            <div class="tr-failure-summary">${escapeHtml(failInfo.summary)}</div>
+            ${failInfo.suggestion ? `<div class="tr-failure-suggestion">${escapeHtml(failInfo.suggestion)}</div>` : ""}
+            ${showEvidenceFold ? `<details class="tr-subfold tr-evidence-fold"><summary>技术细节（已脱敏）</summary><pre class="code-box tr-raw-pre">${escapeHtml(safeEvidence)}</pre></details>` : ""}
+          </div>`;
+    const hintText = isGateBlocked
+      ? "提示：该步为检查关卡，未收到明确放行判定；核对回执后可点「手动放行继续」推进，或「重新执行本步」重跑。"
+      : effectiveHideRetry
+        ? "提示：当前步骤受额度、限流或登录状态限制，暂不直接重试。处理完限制后可重新执行，或选择跳过此步继续 / 终止协作。"
+        : "提示：「跳过此步继续」会带着已完成的结果推进到下一步，失败节点的内容不会自动重跑。";
     return `
       <div class="wf-action-group" data-wf-group="${escapeHtml(id)}">
+        ${errorBoxHtml}
         <div class="wf-action-bar">
-          <span class="muted" style="font-size:12px;color:var(--danger);flex:1">${escapeHtml(run.error_message || "当前步骤执行受阻")}</span>
-          <button type="button" class="btn btn-sm btn-primary" data-${prefix}-retry="${escapeHtml(id)}">${uiIcon("retry", 12)} ${isGateBlocked ? "重新执行本步" : "重试失败项"}</button>
+          ${
+            !effectiveHideRetry
+              ? `<button type="button" class="btn btn-sm btn-primary" data-${prefix}-retry="${escapeHtml(id)}">${uiIcon("retry", 12)} ${isGateBlocked ? "重新执行本步" : "重试失败项"}</button>`
+              : ""
+          }
           <button type="button" class="btn btn-sm btn-secondary" data-${prefix}-skip="${escapeHtml(id)}" title="${isGateBlocked ? "人工核对本步产出后手动放行并进入下一步" : "将带着已完成的部分继续推进，失败部分不会重跑"}">${isGateBlocked ? "手动放行继续" : "跳过此步继续"}</button>
           <button type="button" class="btn btn-sm btn-danger" data-${prefix}-cancel="${escapeHtml(id)}">终止协作</button>
         </div>
-        <div class="muted" style="font-size:11px;margin-top:4px">${
-          isGateBlocked
-            ? "提示：该步为检查关卡，未收到明确放行判定；核对回执后可点「手动放行继续」推进，或「重新执行本步」重跑。"
-            : "提示：「跳过此步继续」会带着已完成的结果推进到下一步，失败节点的内容不会自动重跑。"
-        }</div>
+        <div class="muted" style="font-size:11px;margin-top:4px">${hintText}</div>
       </div>
     `;
   }
@@ -118,7 +171,7 @@ async function runLockedAction(btn, busyLabel, fn) {
       b.disabled = prevDisabled[i];
     });
     btn.innerHTML = origHtml;
-    showToast(err.message, true);
+    showToast(redactSensitiveDisplayText(err?.message || "操作失败"), true);
   }
 }
 

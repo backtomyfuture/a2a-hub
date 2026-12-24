@@ -29,6 +29,7 @@ import {
 
 let loadingContextId = "";
 let loadingOlderContextId = "";
+let detailErrorState = { contextId: "", message: "" };
 let searchTimer = null;
 let searchReqSeq = 0;
 let isSearchComposing = false;
@@ -581,17 +582,27 @@ export function renderThreadsView(container, refreshFn) {
     threads[0].context_id;
   const activeContextId = store.selectedThreadId || fallbackFirst;
 
-  if (store.selectedThreadDetail?.context_id !== activeContextId && loadingContextId !== activeContextId) {
+  const hasDetailError = detailErrorState.contextId === activeContextId && Boolean(detailErrorState.message);
+  if (store.selectedThreadDetail?.context_id !== activeContextId && loadingContextId !== activeContextId && !hasDetailError) {
     loadingContextId = activeContextId;
     void api
       .getThread(activeContextId)
       .then((res) => {
         loadingContextId = "";
+        if (detailErrorState.contextId === activeContextId) {
+          detailErrorState = { contextId: "", message: "" };
+        }
         if (store.selectedThreadId && store.selectedThreadId !== activeContextId) return;
         setState({ selectedThreadId: activeContextId, selectedThreadDetail: res.thread });
       })
-      .catch(() => {
+      .catch((err) => {
         loadingContextId = "";
+        if (store.selectedThreadId && store.selectedThreadId !== activeContextId) return;
+        detailErrorState = {
+          contextId: activeContextId,
+          message: String(err?.message || "暂时无法读取该协作记录，请稍后重试。"),
+        };
+        setState({});
       });
   }
 
@@ -607,7 +618,16 @@ export function renderThreadsView(container, refreshFn) {
   const pageHostname = typeof globalThis.location?.hostname === "string" ? globalThis.location.hostname : "";
 
   let vm = null;
-  let detailHtml = `<div class="muted" style="padding:36px;text-align:center">正在加载协作详情…</div>`;
+  let detailHtml = hasDetailError
+    ? `<div class="tr-detail-error">
+        <strong>无法打开这条协作记录</strong>
+        <div class="muted">${escapeHtml(detailErrorState.message)}</div>
+        <div class="row" style="gap:8px;justify-content:center;flex-wrap:wrap">
+          <button type="button" class="btn btn-secondary btn-sm" data-retry-load-thread="${escapeHtml(activeContextId)}">重试加载</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-back-to-thread-list>返回全部记录</button>
+        </div>
+      </div>`
+    : `<div class="muted" style="padding:36px;text-align:center">正在加载协作详情…</div>`;
   if (detail) {
     const activities = collectCachedActivitiesForDetail(detail);
     vm = buildThreadViewModel(detail, { agentMap, controllerMap, activities });
@@ -670,6 +690,15 @@ export function renderThreadsView(container, refreshFn) {
 
   restoreInteractionSnapshot(container, snap);
   bindSidebarEvents(container, refreshFn);
+  container.querySelector("[data-retry-load-thread]")?.addEventListener("click", () => {
+    detailErrorState = { contextId: "", message: "" };
+    loadingContextId = "";
+    setState({});
+  });
+  container.querySelector("[data-back-to-thread-list]")?.addEventListener("click", () => {
+    detailErrorState = { contextId: "", message: "" };
+    setState({ selectedThreadId: null, selectedThreadDetail: null, threadFilter: "all", threadSearch: "" });
+  });
   if (detail && vm) {
     void ensureDetailActivities(detail, { force: false });
     bindDetailEvents(container, detail, vm, refreshFn);
@@ -738,6 +767,7 @@ function bindSidebarListBodyEvents(scopeEl) {
       openMenuContextId = "";
       openRelayContextId = "";
       openRelayTaskId = "";
+      detailErrorState = { contextId: "", message: "" };
       store.pendingScrollTaskId = matchedTaskId;
       if (store.selectedThreadId === cid && store.selectedThreadDetail?.context_id === cid) {
         setState({});

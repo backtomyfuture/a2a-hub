@@ -20,6 +20,295 @@ const RECEIPT_META_DATA_KEYS = new Set([
   "workspace",
 ]);
 
+// 前端脱敏规则（零依赖纯函数，线性时间安全正则，仅用于技术区/原始日志/失败证据的数据卫生兜底）。
+const REDACT_KV_KEY_INNER = String.raw`(?:[A-Za-z0-9]{1,24}[_-]){0,6}(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization)`;
+const REDACT_KV_KEY_SRC = String.raw`(?<![A-Za-z0-9_-])(["']?${REDACT_KV_KEY_INNER}["']?)`;
+const REDACT_KV_DQ_RE = new RegExp(`${REDACT_KV_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "gi");
+const REDACT_KV_SQ_RE = new RegExp(`${REDACT_KV_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "gi");
+const REDACT_KV_UNCLOSED_DQ_RE = new RegExp(`${REDACT_KV_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*\\\\?)$`, "gim");
+const REDACT_KV_UNCLOSED_SQ_RE = new RegExp(`${REDACT_KV_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gim");
+const REDACT_QUERY_KV_RE = new RegExp(`([?&])(${REDACT_KV_KEY_INNER})(\\s*=\\s*)([^\\s"',}&#]{8,})`, "gi");
+const REDACT_KV_BARE_RE = new RegExp(`(?<![A-Za-z0-9_?&-])(["']?${REDACT_KV_KEY_INNER}["']?)(\\s*[:=：]\\s*)(?!\\[REDACTED\\]@)([^\\s"',}]{8,})`, "gi");
+
+const REDACT_ZH_KEY_SRC = String.raw`(["']?(?:数据库|登录|管理|接口|访问|鉴权|服务|用户|账号|账户)?(?:密码|口令|令牌|密钥)["']?)`;
+const REDACT_ZH_DQ_RE = new RegExp(`${REDACT_ZH_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "g");
+const REDACT_ZH_SQ_RE = new RegExp(`${REDACT_ZH_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "g");
+const REDACT_ZH_CN_DQ_RE = new RegExp(`${REDACT_ZH_KEY_SRC}(\\s*[:=：]\\s*)“([\\x20-\\x7e]*)”`, "g");
+const REDACT_ZH_CN_CORNER_RE = new RegExp(`${REDACT_ZH_KEY_SRC}(\\s*[:=：]\\s*)「([\\x20-\\x7e]*)」`, "g");
+const REDACT_ZH_UNCLOSED_DQ_RE = new RegExp(`${REDACT_ZH_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*\\\\?)$`, "gm");
+const REDACT_ZH_UNCLOSED_SQ_RE = new RegExp(`${REDACT_ZH_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gm");
+const REDACT_ZH_UNCLOSED_CN_DQ_RE = new RegExp(`${REDACT_ZH_KEY_SRC}(\\s*[:=：]\\s*)“([\\x20-\\x7e]*)$`, "gm");
+const REDACT_ZH_UNCLOSED_CN_CORNER_RE = new RegExp(`${REDACT_ZH_KEY_SRC}(\\s*[:=：]\\s*)「([\\x20-\\x7e]*)$`, "gm");
+const REDACT_ZH_BARE_RE = new RegExp(`${REDACT_ZH_KEY_SRC}(\\s*[:=：]\\s*)(?!\\[REDACTED\\]@)([A-Za-z0-9._~+/=!@$%^*#:-]{8,})`, "g");
+const REDACT_ZH_QUOTED_SECRET_RE = /^[\x20-\x7e]{4,}$/;
+const REDACT_HTTP_URL_RE = /^https?:\/\//i;
+
+function isZhQuotedSecretVM(val) {
+  const trimmed = String(val || "").trim();
+  return (
+    trimmed.length >= 4 &&
+    REDACT_ZH_QUOTED_SECRET_RE.test(val) &&
+    /[A-Za-z0-9]/.test(trimmed) &&
+    !REDACT_HTTP_URL_RE.test(trimmed)
+  );
+}
+
+// 脱敏技术区、失败原始证据与原始执行日志中的常见凭据模式（保留 hub://files/<hex> 引用与常规文本）。
+export function redactSensitiveDisplayText(input) {
+  const raw = String(input ?? "");
+  if (!raw) return "";
+  return raw
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gi, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])ah_(?:owner|dev|ag|tok|oa|or|rpt|hook|hk|oc|login)_[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])[sr]k_(?:live|test)_[A-Za-z0-9]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/\b([a-z][a-z0-9+.-]{0,15}:\/\/[^:\s/@?#"'<>]*:)([^\s/?#"'<>]+)(@[^@\s/?#"'<>]+)/gi, "$1[REDACTED]$3")
+    .replace(/\b(Authorization\s*[:=：]\s*(?:Bearer|Basic|Token)\s+)([^\s"',}]{8,})/gi, "$1[REDACTED]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, "Bearer [REDACTED]")
+    .replace(REDACT_KV_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]"` : m))
+    .replace(REDACT_KV_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]'` : m))
+    .replace(REDACT_KV_UNCLOSED_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]` : m))
+    .replace(REDACT_KV_UNCLOSED_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]'` : m))
+    .replace(REDACT_QUERY_KV_RE, "$1$2$3[REDACTED]")
+    .replace(REDACT_KV_BARE_RE, "$1$2[REDACTED]")
+    .replace(REDACT_ZH_DQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}"[REDACTED]"` : m))
+    .replace(REDACT_ZH_SQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}'[REDACTED]'` : m))
+    .replace(REDACT_ZH_CN_DQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}“[REDACTED]”` : m))
+    .replace(REDACT_ZH_CN_CORNER_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}「[REDACTED]」` : m))
+    .replace(REDACT_ZH_UNCLOSED_DQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}"[REDACTED]` : m))
+    .replace(REDACT_ZH_UNCLOSED_SQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}'[REDACTED]'` : m))
+    .replace(REDACT_ZH_UNCLOSED_CN_DQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}“[REDACTED]` : m))
+    .replace(REDACT_ZH_UNCLOSED_CN_CORNER_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}「[REDACTED]` : m))
+    .replace(REDACT_ZH_BARE_RE, (m, key, sep, val) => (REDACT_HTTP_URL_RE.test(val) ? m : `${key}${sep}[REDACTED]`));
+}
+
+// 仅提取具有业务含义的回执结构化字段（剔除运行元数据键），保护无正文但有结构化结果的完成任务。
+export function extractStructuredReceiptVM(task) {
+  const r = task?.receipt || {};
+  const hasDeclaredSchema = Boolean(task?.params?.receipt_schema && typeof task.params.receipt_schema === "object");
+  let businessData = null;
+  if (Array.isArray(r.data) && r.data.length > 0) {
+    businessData = r.data;
+  } else if (r.data && typeof r.data === "object") {
+    const filtered = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(r.data)) {
+      if (RECEIPT_META_DATA_KEYS.has(k)) continue;
+      if (v === undefined || v === null) continue;
+      if (typeof v === "string" && !v.trim()) continue;
+      if (Array.isArray(v) && v.length === 0) continue;
+      if (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0) continue;
+      filtered[k] = v;
+      count += 1;
+    }
+    if (count > 0) businessData = filtered;
+  } else if (hasDeclaredSchema && r.data !== undefined) {
+    businessData = r.data;
+  }
+
+  const transfer =
+    r.transfer &&
+    typeof r.transfer === "object" &&
+    !Array.isArray(r.transfer) &&
+    (String(r.transfer.summary || "").trim() ||
+      (Array.isArray(r.transfer.artifacts) && r.transfer.artifacts.length > 0) ||
+      (Array.isArray(r.transfer.open_questions) && r.transfer.open_questions.length > 0) ||
+      (r.transfer.data && typeof r.transfer.data === "object" && Object.keys(r.transfer.data).length > 0))
+      ? r.transfer
+      : null;
+
+  if (businessData === null && !transfer) return null;
+  return {
+    ...(businessData !== null ? { data: businessData } : {}),
+    ...(transfer ? { transfer } : {}),
+  };
+}
+
+// 明确旧错误码 → 通俗说明与建议。严格不猜测 #218 额度/限流/登录失效/恢复时间。
+export function explainFailureVM(rawError, { state = "", agent = null, agentName = "", schemaValidation = null } = {}) {
+  const errStr = String(rawError || "").trim();
+  const redactedRaw = errStr ? redactSensitiveDisplayText(errStr) : "";
+  const schemaErrors = Array.isArray(schemaValidation?.errors)
+    ? schemaValidation.errors.map((e) => redactSensitiveDisplayText(String(e || ""))).filter(Boolean)
+    : [];
+  const prefixLabel = agentName ? `${agentName}：` : "";
+
+  if (state === "rejected") {
+    return {
+      code: "rejected",
+      known: true,
+      summary: `${prefixLabel}操作未获审批通过`,
+      suggestion: "如仍需执行，请核对操作影响后重新发起并完成审批。",
+      rawEvidence: redactedRaw,
+    };
+  }
+  if (/^receipt_schema_violation_lease_expired\b/i.test(errStr)) {
+    return {
+      code: "receipt_schema_violation_lease_expired",
+      known: true,
+      summary: `${prefixLabel}返回结果格式不符合要求，且已超过等待时间`,
+      suggestion: "系统未自动重试（避免重复执行副作用）。可展开技术细节核对格式问题后再决定是否重新发起。",
+      rawEvidence: redactedRaw || schemaErrors.join("\n"),
+    };
+  }
+  if (/^receipt_schema_violation\b/i.test(errStr) || (schemaValidation?.status === "failed" && !errStr)) {
+    return {
+      code: "receipt_schema_violation",
+      known: true,
+      summary: `${prefixLabel}返回结果格式不符合要求`,
+      suggestion: "可展开技术细节查看缺失或不符合要求的字段，调整要求后重试。",
+      rawEvidence: redactedRaw || schemaErrors.join("\n"),
+    };
+  }
+  if (/\btask_lease_expired\b/i.test(errStr)) {
+    return {
+      code: "task_lease_expired",
+      known: true,
+      summary: `${prefixLabel}执行超时，长时间未收到结果回报`,
+      suggestion: "可先在助手与电脑页确认对应助手是否在线，再决定是否重试。",
+      rawEvidence: redactedRaw,
+    };
+  }
+  if (/\b(?:coordinator_deadline_exceeded|deadline_exceeded)\b/i.test(errStr)) {
+    return {
+      code: "deadline_exceeded",
+      known: true,
+      summary: `${prefixLabel}已超过本次协作的总时限，已停止继续推进`,
+      suggestion: "可先查看已保留的阶段产出，如需继续请点击「继续推进」。",
+      rawEvidence: redactedRaw,
+    };
+  }
+  if (/\bunanswered_question_timeout\b/i.test(errStr)) {
+    return {
+      code: "unanswered_question_timeout",
+      known: true,
+      summary: `${prefixLabel}等待补充回复超时，协作已结束`,
+      suggestion: "如需继续处理，请点击「继续推进」并补充说明。",
+      rawEvidence: redactedRaw,
+    };
+  }
+  if (/\b(?:coordinator_max_rounds_reached|max_rounds_reached_all_subtasks_terminal|max_rounds_exhausted_undelivered|max_rounds_exceeded)\b/i.test(errStr)) {
+    return {
+      code: "max_rounds_reached",
+      known: true,
+      summary: `${prefixLabel}已达到本次协作的轮次上限`,
+      suggestion: "如目标尚未完成，可点击「继续推进」追加轮次。",
+      rawEvidence: redactedRaw,
+    };
+  }
+  if (/\bcoordinator_max_subtasks_reached\b/i.test(errStr)) {
+    return {
+      code: "max_subtasks_reached",
+      known: true,
+      summary: `${prefixLabel}已达到本次协作的子任务数量上限`,
+      suggestion: "可先查看已保留的阶段产出，如需继续可点击「继续推进」追加额度。",
+      rawEvidence: redactedRaw,
+    };
+  }
+  if (/\bno_completed_output_to_skip\b/i.test(errStr)) {
+    return {
+      code: "no_completed_output_to_skip",
+      known: true,
+      summary: `${prefixLabel}当前步骤尚无已完成产出，无法直接带结果跳过`,
+      suggestion: "建议先重试失败项，或核对风险后决定强制跳过或终止流程。",
+      rawEvidence: redactedRaw,
+    };
+  }
+  if (/\b(?:worker_offline|device_offline)\b/i.test(errStr)) {
+    return {
+      code: "offline",
+      known: true,
+      summary: `${prefixLabel}执行助手或关联电脑当前离线`,
+      suggestion: "请等待对应电脑或助手恢复上线后再重试。",
+      rawEvidence: redactedRaw,
+    };
+  }
+  if (/^快捷命令执行超时/.test(errStr)) {
+    return {
+      code: "script_timeout",
+      known: true,
+      summary: `${prefixLabel}快捷命令执行超时`,
+      suggestion: "可确认命令耗时是否超出限制，调整后重试。",
+      rawEvidence: redactedRaw,
+    };
+  }
+  if (/^本地未找到 Worker 配置/.test(errStr)) {
+    return {
+      code: "worker_config_missing",
+      known: true,
+      summary: `${prefixLabel}执行电脑上未找到对应的本地工具配置`,
+      suggestion: "请在对应电脑检查工具配置并同步后重试。",
+      rawEvidence: redactedRaw,
+    };
+  }
+  if (/^审批超时/.test(errStr)) {
+    return {
+      code: "approval_timeout",
+      known: true,
+      summary: `${prefixLabel}等待审批超时，操作未执行`,
+      suggestion: "如仍需执行，请重新发起并在有效期内完成审批。",
+      rawEvidence: redactedRaw,
+    };
+  }
+  if (/^审批无效或未批准/.test(errStr)) {
+    return {
+      code: "approval_invalid",
+      known: true,
+      summary: `${prefixLabel}未通过机主审批校验，任务未执行`,
+      suggestion: "请重新发起任务并由机主本人审批放行。",
+      rawEvidence: redactedRaw,
+    };
+  }
+  if (agent && agent.online === false) {
+    return {
+      code: "agent_offline",
+      known: true,
+      summary: `${agentName || "对应助手"} 当前离线`,
+      suggestion: "可等待对方恢复上线后再重试，或在助手与电脑页查看连接状态。",
+      rawEvidence: redactedRaw,
+    };
+  }
+  // 未知错误码与空错误均诚实返回「未收到明确失败原因」，绝不猜测额度/限流/登录失效或恢复时间。
+  return {
+    code: "unknown",
+    known: false,
+    summary: `${prefixLabel}未收到明确失败原因`,
+    suggestion: redactedRaw
+      ? "可展开下方脱敏技术证据查看原始返回信息，再决定是否重试。"
+      : "未附带错误详情，可展开技术细节检查记录后再决定是否重试。",
+    rawEvidence: redactedRaw || schemaErrors.join("\n"),
+  };
+}
+
+function isParallelOrDagWorkflow(wf) {
+  if (!wf || typeof wf !== "object") return false;
+  if (wf.is_dag === true || wf.mode === "parallel" || wf.mode === "dag") return true;
+  const steps = Array.isArray(wf.steps) ? wf.steps : [];
+  if (steps.some((st) => Array.isArray(st?.depends_on))) return true;
+  const stepStates = Array.isArray(wf.step_states) ? wf.step_states : [];
+  if (stepStates.filter((ss) => ss?.status === "running").length > 1) return true;
+  return false;
+}
+
+export function getReliableWorkflowStepTotal(wf) {
+  if (!wf || isParallelOrDagWorkflow(wf)) return null;
+  if (Array.isArray(wf.steps) && wf.steps.length > 0) return wf.steps.length;
+  // 列表摘要通常不带 steps/step_states：仅当明确声明非 DAG/串行时，total_steps 才是可靠分母；
+  // 缺少结构证据时绝不把 DAG 流程伪造成「第 X/Y 步」。
+  if (wf.is_dag === false || wf.mode === "serial") {
+    const total = Number(wf.total_steps);
+    if (Number.isInteger(total) && total > 0) return total;
+  }
+  return null;
+}
+
 function hasMeaningfulReceiptData(data, { hasDeclaredSchema = false } = {}) {
   if (hasDeclaredSchema && data !== undefined && (data === null || typeof data !== "object")) {
     return true;
@@ -188,45 +477,163 @@ function formatResetShortVM(iso) {
   return `${mm}-${dd} ${hh}:${min}`;
 }
 
-// 保持 thread-view-model.js 零外部依赖（不引入 api.js），供 Node 单测直接导入验证。
-function resolveTaskFailureInfo(task) {
+// 统一解析任务失败视图（优先 #223 结构化字段，缺失或 unknown 时回退 #222 explainFailureVM，绝不从原文猜测额度/恢复时间）。
+export function resolveTaskFailureInfo(task, { agent = null, agentName = "", schemaValidation = null, includeAgentPrefix = false } = {}) {
   if (!task || typeof task !== "object") return null;
   const f = task.failure && typeof task.failure === "object" ? task.failure : null;
   const meta = task.receipt?.meta && typeof task.receipt.meta === "object" ? task.receipt.meta : null;
   const rawClass = String(f?.error_class || meta?.error_class || "").trim().toLowerCase();
   if (!rawClass && !FAILED_STATES.has(task.state)) return null;
-  const errorClass = rawClass in FAILURE_LABELS_VM ? rawClass : "unknown";
+  const hasStructuredClass = rawClass in FAILURE_LABELS_VM && rawClass !== "unknown";
+  const redactedRaw = task.error_message ? redactSensitiveDisplayText(String(task.error_message).trim()) : "";
+  if (!hasStructuredClass) {
+    const legacy = explainFailureVM(task.error_message, {
+      state: task.state,
+      agent,
+      agentName: includeAgentPrefix ? agentName : "",
+      schemaValidation,
+    });
+    const rawMetaErr = String(f?.error_text ?? meta?.error_text ?? "").trim();
+    const redactedMetaErr = rawMetaErr ? redactSensitiveDisplayText(rawMetaErr) : "";
+    const errorProvider = String(f?.error_provider || meta?.error_provider || "").trim();
+    const label = task.state === "rejected" ? "审批被拒" : "执行失败";
+    return {
+      error_class: rawClass in FAILURE_LABELS_VM ? rawClass : "unknown",
+      error_provider: errorProvider,
+      reset_at: null,
+      estimated: false,
+      error_text: redactedMetaErr,
+      rawEvidence: redactedMetaErr || legacy.rawEvidence,
+      label,
+      summary: legacy.summary,
+      suggestion: legacy.suggestion,
+      code: legacy.code,
+      known: legacy.known,
+      leader_hint: f?.leader_hint ? redactSensitiveDisplayText(String(f.leader_hint).trim()) : "",
+      isCapacityBlocked: false,
+      isAuthExpired: false,
+      canDirectRetry: true,
+    };
+  }
+  const errorClass = rawClass;
   const errorProvider = String(f?.error_provider || meta?.error_provider || "").trim();
-  const resetAt = f?.reset_at || meta?.reset_at || null;
-  const errorText = String(f?.error_text ?? meta?.error_text ?? "").trim();
+  const isEstimated = Boolean(f?.estimated ?? meta?.estimated);
+  const rawResetAt = f?.reset_at || meta?.reset_at || null;
+  const resetAt = !isEstimated && errorClass !== "auth_expired" ? rawResetAt : null;
+  const rawErrText = String(f?.error_text ?? meta?.error_text ?? "").trim();
+  const errorText = rawErrText ? redactSensitiveDisplayText(rawErrText) : "";
   const label = String(f?.label || FAILURE_LABELS_VM[errorClass] || "执行失败");
   const isCapacityBlocked = errorClass === "quota_exhausted" || errorClass === "rate_limited";
   const isAuthExpired = errorClass === "auth_expired";
-  let summary = String(f?.summary || "").trim();
-  if (!summary) {
-    const provPart = errorProvider ? `（${errorProvider}）` : "";
-    const resetPart = resetAt ? formatResetShortVM(resetAt) : "";
-    if (errorClass === "quota_exhausted") {
-      summary = `额度阻塞${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，请等待额度重置或切换其他模型"}`;
-    } else if (errorClass === "rate_limited") {
-      summary = `暂时限流${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，请稍后再试"}`;
-    } else if (errorClass === "auth_expired") {
-      summary = `登录已过期${provPart}，请在本机重新登录或授权`;
+  const canDirectRetry = !isCapacityBlocked && !isAuthExpired;
+  const provPart = errorProvider ? `（${errorProvider}）` : "";
+  const resetPart = resetAt ? formatResetShortVM(resetAt) : "";
+  let summary = "";
+  let suggestion = "";
+  let code = errorClass;
+  let known = true;
+  let rawEvidence = errorText || redactedRaw;
+
+  if (errorClass === "quota_exhausted") {
+    const candidate = !isEstimated && f?.summary ? redactSensitiveDisplayText(String(f.summary).trim()) : "";
+    // 无明确 reset_at 时绝不透传可能夹带估算恢复时间的摘要文案。
+    const rawSummary = candidate && (Boolean(resetPart) || !candidate.includes("预计")) ? candidate : "";
+    summary = rawSummary || `额度阻塞${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，暂无法确认恢复时间"}`;
+    suggestion = resetPart
+      ? "当前渠道额度暂不可用，请等待预计恢复时间后再试，或改派其他可用模型/助手。"
+      : "当前渠道额度暂不可用，未提供明确恢复时间；请等待额度重置，或改派其他可用模型/助手。";
+  } else if (errorClass === "rate_limited") {
+    const candidate = !isEstimated && f?.summary ? redactSensitiveDisplayText(String(f.summary).trim()) : "";
+    const rawSummary = candidate && (Boolean(resetPart) || !candidate.includes("预计")) ? candidate : "";
+    summary = rawSummary || `暂时限流${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，暂无法确认恢复时间"}`;
+    suggestion = resetPart
+      ? "请求触发限流，请等待预计恢复时间后再试，或改派其他可用模型/助手。"
+      : "请求触发限流，未提供明确恢复时间；请稍后再试，或改派其他可用模型/助手。";
+  } else if (errorClass === "auth_expired") {
+    const rawSummary = f?.summary ? redactSensitiveDisplayText(String(f.summary).trim()) : "";
+    summary = rawSummary || `登录已过期${provPart}，请在本机重新登录或授权`;
+    suggestion = "该渠道登录或授权已失效，直接重试无法恢复；请先在本机重新登录或授权，或改派其他可用渠道/助手。";
+  } else if (errorClass === "provider_error") {
+    const rawSummary = f?.summary ? redactSensitiveDisplayText(String(f.summary).trim()) : "";
+    summary = rawSummary || `上游 AI 服务暂时不可用${provPart}`;
+    suggestion = "上游服务暂时异常，可稍后重试或改派其他助手。";
+  } else {
+    const legacy = explainFailureVM(task.error_message, {
+      state: task.state,
+      agent,
+      agentName: "",
+      schemaValidation,
+    });
+    if (legacy.known) {
+      code = legacy.code;
+      summary = legacy.summary;
+      suggestion = legacy.suggestion;
+      rawEvidence = errorText || legacy.rawEvidence;
+    } else if (f?.summary && String(f.summary).trim()) {
+      summary = redactSensitiveDisplayText(String(f.summary).trim());
+      suggestion = rawEvidence
+        ? "可展开下方脱敏技术证据查看原始返回信息，再决定是否重试。"
+        : "可检查任务详情后再决定是否重试。";
     } else {
-      summary = String(task.error_message || (task.state === "rejected" ? "审批被拒绝" : "执行失败")).trim();
+      known = false;
+      code = legacy.code;
+      summary = legacy.summary;
+      suggestion = legacy.suggestion;
+      rawEvidence = errorText || legacy.rawEvidence;
     }
   }
+
+  const finalSummary = includeAgentPrefix && agentName && summary && !summary.startsWith(`${agentName}：`)
+    ? `${agentName}：${summary}`
+    : summary;
   return {
     error_class: errorClass,
     error_provider: errorProvider,
     reset_at: resetAt,
+    estimated: isEstimated,
     error_text: errorText,
+    rawEvidence,
     label,
-    summary,
-    leader_hint: String(f?.leader_hint || "").trim(),
+    summary: finalSummary,
+    suggestion,
+    code,
+    known,
+    leader_hint: f?.leader_hint ? redactSensitiveDisplayText(String(f.leader_hint).trim()) : "",
     isCapacityBlocked,
     isAuthExpired,
+    canDirectRetry,
   };
+}
+
+function resolveWorkflowFailureInfoVM(workflowRun, tasks = [], { agentMap = null, controllerMap = null } = {}) {
+  if (workflowRun?.failure && typeof workflowRun.failure === "object" && workflowRun.failure.error_class) {
+    return resolveTaskFailureInfo(
+      { state: "failed", failure: workflowRun.failure, error_message: workflowRun.error_message },
+      { agentName: workflowRun.playbook_name || "" }
+    );
+  }
+  const curIdx = Number(workflowRun?.current_step_index ?? 0);
+  const curTaskIds = Array.isArray(workflowRun?.step_states?.[curIdx]?.task_ids)
+    ? new Set(workflowRun.step_states[curIdx].task_ids)
+    : null;
+  const candidateTasks = (Array.isArray(tasks) ? tasks : []).filter((t) => {
+    if (!t || !FAILED_STATES.has(t.state)) return false;
+    if (curTaskIds && curTaskIds.size > 0) return curTaskIds.has(t.id);
+    return Boolean(workflowRun?.id && t.run_id === workflowRun.id);
+  });
+  if (candidateTasks.length > 0) {
+    const infos = candidateTasks
+      .map((t) => {
+        const ag = agentMap instanceof Map ? agentMap.get(t.to_agent_id) : agentMap?.[t.to_agent_id];
+        const agName = getActorDisplayName(t.to_agent_id, agentMap, controllerMap);
+        return resolveTaskFailureInfo(t, { agent: ag, agentName: agName });
+      })
+      .filter(Boolean);
+    if (infos.length === candidateTasks.length && infos.every((info) => info.canDirectRetry === false)) {
+      return infos[0];
+    }
+  }
+  return explainFailureVM(workflowRun?.error_message, { agentName: workflowRun?.playbook_name || "" });
 }
 
 function getAttentionFailCount(th) {
@@ -242,7 +649,9 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
   const workingCount = Number(st.working || 0);
   const submittedCount = Number(st.submitted || 0);
   const activeTaskCount = workingCount + submittedCount;
-  const pendingCount = Number(th?.pending_action_count || 0) + (th?.workflow?.status === "waiting_confirm" ? 1 : 0);
+  const pendingCount =
+    Number(th?.pending_action_count || 0) +
+    (th?.workflow?.status === "waiting_confirm" || th?.workflow?.status === "paused_error" ? 1 : 0);
   const attentionFailCount = getAttentionFailCount(th);
   const capacityBlockedCount = Number(th?.capacity_blocked_count || 0);
   const authBlockedCount = Number(th?.auth_blocked_count || 0);
@@ -253,7 +662,6 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
   const isActive = activeTaskCount > 0 || isCoordActive || isWfActive;
   const isAbnormal =
     attentionFailCount > 0 ||
-    wfStatus === "paused_error" ||
     coordStatus === "failed";
   const isStopped =
     !isActive &&
@@ -272,6 +680,8 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
     statusDotTone = "amber";
     if (th?.workflow?.status === "waiting_confirm") {
       subtitle = "待你确认进入下一步";
+    } else if (th?.workflow?.status === "paused_error") {
+      subtitle = "流程受阻 · 待你处理";
     } else if ((st["auth-required"] || 0) > 0 && (st["input-required"] || 0) > 0) {
       subtitle = `待你审批与回复（${pendingCount} 项）`;
     } else if ((st["auth-required"] || 0) > 0) {
@@ -283,23 +693,34 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
     overallStatus = "active";
     statusDotTone = "blue";
     if (th?.workflow && isWfActive) {
-      const stepName = th.workflow.current_step_name || `第 ${Number(th.workflow.current_step_index || 0) + 1} 步`;
-      subtitle = `进行中 · ${stepName}`;
+      const totalSteps = getReliableWorkflowStepTotal(th.workflow);
+      const rawStepIdx = Number(th.workflow.current_step_index ?? 0);
+      const stepName = String(th.workflow.current_step_name || "").trim();
+      if (totalSteps !== null && Number.isFinite(rawStepIdx)) {
+        const stepNum = Math.min(Math.max(Math.trunc(rawStepIdx) + 1, 1), totalSteps);
+        subtitle = `第 ${stepNum}/${totalSteps} 步${stepName ? ` · ${stepName}` : ""}`;
+      } else {
+        subtitle = stepName ? `进行中 · ${stepName}` : "进行中";
+      }
     } else if (th?.coordinator && isCoordActive) {
-      subtitle = workingCount > 0
-        ? `协作中 · ${workingCount} 项执行中`
-        : (submittedCount > 0 ? `协作中 · ${submittedCount} 项排队中` : "协作进行中");
+      if (workingCount > 0 && submittedCount > 0) {
+        subtitle = `协作中 · ${workingCount} 项执行中，${submittedCount} 项排队`;
+      } else if (workingCount > 0) {
+        subtitle = `协作中 · ${workingCount} 项执行中`;
+      } else if (submittedCount > 0) {
+        subtitle = `协作中 · ${submittedCount} 项排队等待开始`;
+      } else {
+        subtitle = "协作中 · 暂未收到阶段进展";
+      }
     } else if (workingCount > 0) {
-      subtitle = workingCount > 1 ? `${workingCount} 项处理中` : "处理中";
+      subtitle = workingCount > 1 ? `${workingCount} 项正在处理` : "正在处理，暂未收到阶段进展";
     } else {
-      subtitle = "排队等待执行";
+      subtitle = "排队等待开始";
     }
   } else if (isAbnormal) {
     overallStatus = "abnormal";
     statusDotTone = "red";
-    if (wfStatus === "paused_error") {
-      subtitle = "协作暂停 · 需处理异常";
-    } else if (coordStatus === "failed") {
+    if (coordStatus === "failed") {
       subtitle = "协作未完成 · 需处理";
     } else if (authBlockedCount > 0 && authBlockedCount === attentionFailCount) {
       subtitle = `需重新登录${authBlockedCount > 1 ? `（${authBlockedCount} 项）` : ""}`;
@@ -328,7 +749,7 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
 
   const isScheduled = Boolean(th?.is_scheduled);
   const isRoutineScheduled = isScheduled && (overallStatus === "completed" || overallStatus === "stopped");
-  const agents = Array.isArray(th?.agents) ? th.agents : [];
+  const agents = [...new Set((Array.isArray(th?.agents) ? th.agents : []).filter(Boolean))];
 
   return {
     context_id: th.context_id,
@@ -377,7 +798,9 @@ export function buildThreadListModel(threads, { filter = "all", agentMap = null,
     visibleItems = allItems.filter((item) => item.overallStatus === "abnormal");
   }
 
-  const todayOkCount = Number(scheduledSummary?.today_ok_count ?? routineScheduled.length);
+  const hasExactTodayCount =
+    scheduledSummary?.today_ok_count !== undefined && scheduledSummary?.today_ok_count !== null;
+  const todayOkCount = hasExactTodayCount ? Number(scheduledSummary.today_ok_count) : null;
   const abnormalScheduledCount = Number(
     scheduledSummary?.abnormal_count ??
       allItems.filter((item) => item.isScheduled && (item.overallStatus === "abnormal" || item.overallStatus === "pending")).length
@@ -389,7 +812,7 @@ export function buildThreadListModel(threads, { filter = "all", agentMap = null,
     visibleItems,
     routineScheduled,
     scheduledBar: {
-      show: filter === "all" && (routineScheduled.length > 0 || todayOkCount > 0),
+      show: filter === "all" && (routineScheduled.length > 0 || (todayOkCount !== null && todayOkCount > 0)),
       todayOkCount,
       routineCount: routineScheduled.length,
       abnormalCount: abnormalScheduledCount,
@@ -418,37 +841,50 @@ function isRedundantWithTitle(title, reqText) {
   return r.length <= 100 && r.startsWith(t) && r.length - t.length <= 16;
 }
 
-function inferVerifiableFailureReason(tasks, { agentMap = null, controllerMap = null, coordinator = null, workflowRun = null } = {}) {
-  const failedTasks = tasks.filter((t) => FAILED_STATES.has(t.state));
-  const reasons = [];
-  const seen = new Set();
-  const add = (msg) => {
-    const s = String(msg || "").trim();
-    if (s && !seen.has(s)) {
-      seen.add(s);
-      reasons.push(s);
-    }
+function collectFailureItems(tasks, { agentMap = null, controllerMap = null, coordinator = null, workflowRun = null } = {}) {
+  const items = [];
+  const seenKey = new Set();
+  const push = (item) => {
+    const key = `${item.code}|${item.agentName}|${item.summary}|${item.rawEvidence}`;
+    if (seenKey.has(key)) return;
+    seenKey.add(key);
+    items.push(item);
   };
-  if (coordinator?.error_message) add(coordinator.error_message);
-  if (workflowRun?.error_message) add(workflowRun.error_message);
+  if (coordinator?.status === "failed" && coordinator?.error_message) {
+    const agentName = getActorDisplayName(coordinator.agent_id, agentMap, controllerMap);
+    const info = explainFailureVM(coordinator.error_message, { agentName });
+    push({ taskId: coordinator.final_task_id || coordinator.root_task_id || "", agentName, state: "failed", ...info });
+  }
+  if (workflowRun?.status === "paused_error" && workflowRun?.error_message) {
+    const info = resolveWorkflowFailureInfoVM(workflowRun, tasks, { agentMap, controllerMap });
+    push({ taskId: "", agentName: workflowRun.playbook_name || "协作流程", state: "failed", ...info });
+  }
+  const failedTasks = tasks.filter((t) => FAILED_STATES.has(t.state));
   for (const t of failedTasks) {
     const ag = agentMap instanceof Map ? agentMap.get(t.to_agent_id) : agentMap?.[t.to_agent_id];
     const agName = getActorDisplayName(t.to_agent_id, agentMap, controllerMap);
-    const err = String(t.error_message || "").trim();
-    if (/task_lease_expired/i.test(err)) {
-      add(`${agName} 执行超时（租约已过期）`);
-    } else if (t.state === "rejected") {
-      add(`${agName} 的操作未获审批通过${err ? `（${err}）` : ""}`);
-    } else if (ag && ag.online === false) {
-      add(`${agName} 当前处于离线状态${err ? `（${err}）` : ""}`);
-    } else if (err) {
-      add(`${agName}：${err}`);
-    }
+    const schemaValidation = t.receipt_schema_validation || t.progress?.receipt_schema_validation || null;
+    const info = resolveTaskFailureInfo(t, { agent: ag, agentName: agName, schemaValidation, includeAgentPrefix: true });
+    push({ taskId: t.id, agentName: agName, state: t.state, ...info });
   }
-  if (!reasons.length) {
-    return "暂时无法判断原因（未收到明确错误回执）";
+  if (!items.length) {
+    push({
+      taskId: "",
+      agentName: "",
+      state: "failed",
+      code: "unknown",
+      known: false,
+      summary: "未收到明确失败原因",
+      suggestion: "未附带错误详情，可展开技术细节检查记录后再决定是否重试。",
+      rawEvidence: "",
+    });
   }
-  return reasons.slice(0, 3).join("；");
+  return items;
+}
+
+function inferVerifiableFailureReason(tasks, opts = {}) {
+  const items = collectFailureItems(tasks, opts);
+  return items.slice(0, 3).map((it) => it.summary).join("；");
 }
 
 function collectUniqueDeliverables(tasks) {
@@ -460,11 +896,32 @@ function collectUniqueDeliverables(tasks) {
     }
     const { deliverables } = splitAttachmentsByRole(t?.receipt?.attachments, "deliverable");
     for (const att of deliverables) {
-      const k = String(att?.id || att?.uri || att?.url || att?.name || "");
+      const k = String(att?.id || att?.file_id || att?.uri || att?.url || att?.name || "");
       if (k && !byKey.has(k)) byKey.set(k, { kind: "attachment", ...att, task_id: t.id, agent_id: t.to_agent_id });
     }
   }
   return [...byKey.values()];
+}
+
+// 收集非 internal_handoff 的有效回执附件（含 worker_artifact），避免无正文单任务/终态任务丢失交付附件。
+function collectResultAttachments(tasks, existingDeliverables = []) {
+  const seen = new Set(
+    existingDeliverables
+      .filter((d) => d?.kind === "attachment")
+      .map((d) => String(d?.id || d?.file_id || d?.uri || d?.url || d?.name || ""))
+      .filter(Boolean)
+  );
+  const out = [];
+  for (const t of tasks) {
+    const split = splitAttachmentsByRole(t?.receipt?.attachments, "worker_artifact");
+    for (const att of [...split.deliverables, ...split.workerArtifacts, ...split.userInput]) {
+      const k = String(att?.id || att?.file_id || att?.uri || att?.url || att?.name || "");
+      if (k && seen.has(k)) continue;
+      if (k) seen.add(k);
+      out.push(att);
+    }
+  }
+  return out;
 }
 
 function buildNodeTimeline(task, taskActivities = []) {
@@ -502,7 +959,7 @@ function buildNodeTimeline(task, taskActivities = []) {
   return items;
 }
 
-function buildProcessNode(task, { agentMap = null, controllerMap = null, activitiesByTask = null, followUps = [], triggerActivity = null, roleLabel = "" } = {}) {
+function buildProcessNode(task, { agentMap = null, controllerMap = null, activitiesByTask = null, followUps = [], triggerActivity = null, roleLabel = "", now = Date.now() } = {}) {
   const taskActs = activitiesByTask instanceof Map
     ? (activitiesByTask.get(task.id) || [])
     : (activitiesByTask?.[task.id] || []);
@@ -512,27 +969,14 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
   const cleanInput = stripProtocolNoise(task.input_text, task);
   const receiptText = getTaskReceiptText(task);
   const receiptSummary = String(task.receipt?.summary || "").trim();
+  const structuredResult = extractStructuredReceiptVM(task);
   const progressText = formatTaskProgressText(task.progress);
-  const failureInfo = FAILED_STATES.has(task.state) ? resolveTaskFailureInfo(task) : null;
-  const shortResult =
-    task.state === "completed"
-      ? (receiptSummary || receiptText.split(/\r?\n/)[0] || (quality === "empty" ? "无实质回执" : "已完成")).slice(0, 120)
-      : FAILED_STATES.has(task.state)
-        ? String(failureInfo?.summary || task.error_message || (task.state === "rejected" ? "审批被拒绝" : "执行失败")).slice(0, 120)
-        : task.state === "canceled"
-          ? "已取消"
-          : task.state === "auth-required"
-            ? "等待机主审批"
-            : task.state === "input-required"
-              ? "等待补充回复"
-              : task.state === "working"
-                ? (progressText || (taskActs.length ? String(taskActs[taskActs.length - 1].body || "执行中").slice(0, 120) : "执行中"))
-                : "排队等待认领";
-
-  const durationMs =
-    task.created_at && (task.completed_at || isTerminal)
-      ? Math.max(0, Number(task.completed_at || task.updated_at || task.created_at) - Number(task.created_at))
-      : null;
+  const agObj = agentMap instanceof Map ? agentMap.get(task.to_agent_id) : agentMap?.[task.to_agent_id];
+  const agentName = getActorDisplayName(task.to_agent_id, agentMap, controllerMap);
+  const schemaValidation = task.receipt_schema_validation || task.progress?.receipt_schema_validation || null;
+  const failureInfo = FAILED_STATES.has(task.state)
+    ? resolveTaskFailureInfo(task, { agent: agObj, agentName: "", schemaValidation })
+    : null;
 
   const inputAttSplit = splitAttachmentsByRole(task.attachments, "user_input");
   const receiptAttSplit = splitAttachmentsByRole(task.receipt?.attachments, "worker_artifact");
@@ -541,10 +985,62 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     ...receiptAttSplit.deliverables,
     ...receiptAttSplit.workerArtifacts,
   ];
+  const receiptBusinessAttCount = receiptAttSplit.deliverables.length + receiptAttSplit.workerArtifacts.length;
   const internalHandoffs = [
     ...inputAttSplit.internalHandoffs,
     ...receiptAttSplit.internalHandoffs,
   ];
+
+  const completedFallbackResult = () => {
+    if (receiptSummary) return receiptSummary;
+    if (receiptText) return receiptText.split(/\r?\n/)[0];
+    if (receiptBusinessAttCount > 0) return `已返回 ${receiptBusinessAttCount} 个附件（无正文）`;
+    if (Array.isArray(task.deliverables) && task.deliverables.length > 0) return `已返回 ${task.deliverables.length} 项交付物（无正文）`;
+    if (structuredResult) return "已返回结构化结果（无正文）";
+    if (quality === "empty") return "未收到有效交付内容（空回执）";
+    return "已完成";
+  };
+
+  const shortResult =
+    task.state === "completed"
+      ? completedFallbackResult().slice(0, 120)
+      : FAILED_STATES.has(task.state)
+        ? String(failureInfo?.summary || "未收到明确失败原因").slice(0, 120)
+        : task.state === "canceled"
+          ? "已取消"
+          : task.state === "auth-required"
+            ? "等待机主审批"
+            : task.state === "input-required"
+              ? "等待补充回复"
+              : task.state === "working"
+                ? (progressText || (taskActs.length ? String(taskActs[taskActs.length - 1].body || "正在处理，暂未收到阶段进展").slice(0, 120) : "正在处理，暂未收到阶段进展"))
+                : "排队等待开始";
+
+  const createdAtMs = Number(task.created_at || 0);
+  const claimedAtMs = Number(task.claimed_at || 0);
+  const completedAtMs = Number(task.completed_at || task.updated_at || task.created_at || 0);
+  const durationMs =
+    createdAtMs && (task.completed_at || isTerminal)
+      ? Math.max(0, completedAtMs - createdAtMs)
+      : null;
+
+  // 排队等待与实际执行分开计算（仅在存在可靠 claimed_at 时拆分，不伪造）。
+  let timingPhase = isTerminal ? "terminal" : (task.state === "working" ? "working" : (task.state === "submitted" ? "queued" : "pending"));
+  let queueWaitMs = null;
+  let execDurationMs = null;
+  if (task.state === "submitted" && createdAtMs > 0) {
+    queueWaitMs = Math.max(0, now - createdAtMs);
+  } else if (task.state === "working") {
+    if (claimedAtMs > 0) {
+      if (createdAtMs > 0 && claimedAtMs >= createdAtMs) queueWaitMs = claimedAtMs - createdAtMs;
+      execDurationMs = Math.max(0, now - claimedAtMs);
+    } else if (createdAtMs > 0) {
+      execDurationMs = Math.max(0, now - createdAtMs);
+    }
+  } else if (isTerminal && claimedAtMs > 0) {
+    if (createdAtMs > 0 && claimedAtMs >= createdAtMs) queueWaitMs = claimedAtMs - createdAtMs;
+    if (completedAtMs >= claimedAtMs) execDurationMs = completedAtMs - claimedAtMs;
+  }
 
   const recentActivities = isActive ? taskActs.slice(-3) : [];
   const t3Pulse = task.progress?.t3_pulse && typeof task.progress.t3_pulse === "object" ? task.progress.t3_pulse : null;
@@ -567,7 +1063,7 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     task,
     taskId: task.id,
     agentId: task.to_agent_id,
-    agentName: getActorDisplayName(task.to_agent_id, agentMap, controllerMap),
+    agentName,
     roleLabel,
     state: task.state,
     isActive,
@@ -577,11 +1073,15 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     failureInfo,
     receiptQuality: quality,
     actualModel: String(receiptMeta?.actual_model || receiptData?.actual_model || "").trim(),
-    schemaValidation: task.receipt_schema_validation || task.progress?.receipt_schema_validation || null,
+    schemaValidation,
+    structuredResult,
     progressText,
     title: task.title || cleanInput.slice(0, 60) || task.id,
     shortResult,
     durationMs,
+    timingPhase,
+    queueWaitMs,
+    execDurationMs,
     recentActivities,
     allActivities: taskActs,
     timeline: buildNodeTimeline(task, taskActs),
@@ -597,10 +1097,11 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     runtimeInfo: {
       model: task.model || "",
       thinkingLevel: task.thinking_level || String(task.receipt?.data?.effective_thinking || "").trim(),
-      workspace: task.workspace || "",
+      workspace: task.workspace ? redactSensitiveDisplayText(task.workspace) : "",
       retryCount: Number(task.retry_count || 0),
       maxRetries: Number(task.max_retries || 0),
       createdAt: task.created_at,
+      claimedAt: task.claimed_at || null,
       completedAt: task.completed_at,
       claimedBy: task.claimed_by || "",
     },
@@ -619,7 +1120,14 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     }
     activitiesByTask = map;
   }
-  const tasks = Array.isArray(detail?.tasks) ? detail.tasks : [];
+  const rawTasks = Array.isArray(detail?.tasks) ? detail.tasks : [];
+  // 节点去重：保留同一 task.id 唯一实例（如重跑/分页合并产生重复条目时以最后一条为准）。
+  const tasksMap = new Map();
+  for (const t of rawTasks) {
+    if (!t || !t.id) continue;
+    tasksMap.set(t.id, t);
+  }
+  const tasks = [...tasksMap.values()];
   const coordinators = Array.isArray(detail?.coordinators) && detail.coordinators.length
     ? detail.coordinators
     : (detail?.coordinator ? [detail.coordinator] : []);
@@ -679,7 +1187,8 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     actionItems.push({ kind: "workflow_confirm", key: `wf_confirm:${workflowRun.id}`, runId: workflowRun.id, run: workflowRun, severity: "action" });
   } else if (workflowRun?.status === "paused_error") {
     // 流程暂停报错需机主决定重试/跳过/终止，归类为待你处理而非进行中
-    actionItems.push({ kind: "workflow_error", key: `wf_error:${workflowRun.id}`, runId: workflowRun.id, run: workflowRun, severity: "action" });
+    const wfFailureInfo = resolveWorkflowFailureInfoVM(workflowRun, tasks, { agentMap, controllerMap });
+    actionItems.push({ kind: "workflow_error", key: `wf_error:${workflowRun.id}`, runId: workflowRun.id, run: workflowRun, failureInfo: wfFailureInfo, severity: "action" });
   }
 
   for (const t of tasks) {
@@ -706,22 +1215,29 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       // 已由 workflow_error 卡片统一承接
       continue;
     }
-    const failureInfo = isUnresolvedFail ? resolveTaskFailureInfo(t) : null;
+    const agObj = agentMap instanceof Map ? agentMap.get(t.to_agent_id) : agentMap?.[t.to_agent_id];
+    const agName = getActorDisplayName(t.to_agent_id, agentMap, controllerMap);
+    const schemaValidation = t.receipt_schema_validation || t.progress?.receipt_schema_validation || null;
+    const failureInfo = isUnresolvedFail
+      ? resolveTaskFailureInfo(t, { agent: agObj, agentName: agName, schemaValidation })
+      : null;
     actionItems.push({
       kind: isUnresolvedFail ? "failed" : "empty_receipt",
       key: `${isUnresolvedFail ? "fail" : "empty"}:${t.id}`,
       taskId: t.id,
       task: t,
-      ...(failureInfo ? { failureInfo } : {}),
       severity: isUnresolvedFail ? (failureInfo?.isCapacityBlocked ? "warn" : "error") : "warn",
+      ...(failureInfo ? { failureInfo } : {}),
     });
   }
 
   if (latestCoordinator?.status === "failed" && !actionItems.some((a) => a.kind === "failed" && a.taskId === latestCoordinator.final_task_id)) {
+    const coordAgentName = getActorDisplayName(latestCoordinator.agent_id, agentMap, controllerMap);
     actionItems.push({
       kind: "coordinator_failed",
       key: `coord_failed:${latestCoordinator.root_task_id}`,
       coordinator: latestCoordinator,
+      failureInfo: explainFailureVM(latestCoordinator.error_message, { agentName: coordAgentName }),
       severity: "error",
     });
   }
@@ -756,13 +1272,19 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     overallStatusLabel = "未完成";
     overallStatusTone = "red";
   } else if (actionItems.some((a) => a.kind === "failed" && a.failureInfo?.isCapacityBlocked)) {
+    const capItems = actionItems.filter((a) => a.kind === "failed" && a.failureInfo?.isCapacityBlocked);
+    const allRateLimited = capItems.every((a) => a.failureInfo?.error_class === "rate_limited");
     overallStatus = "capacity_blocked";
-    overallStatusLabel = "额度阻塞";
+    overallStatusLabel = allRateLimited ? "暂时限流" : "额度阻塞";
     overallStatusTone = "amber";
   } else if (latestCoordinator?.status === "stopped" || workflowRun?.status === "canceled" || (tasks.length > 0 && tasks.every((t) => t.state === "canceled"))) {
     overallStatus = "stopped";
     overallStatusLabel = "已停止";
     overallStatusTone = "gray";
+  } else if (actionItems.some((a) => a.kind === "empty_receipt") && threadMode !== "fanout") {
+    overallStatus = "needs_review";
+    overallStatusLabel = "空回执 · 待核实";
+    overallStatusTone = "amber";
   } else if (partialLimitationNotice) {
     overallStatus = "partial";
     overallStatusLabel = "部分完成";
@@ -823,6 +1345,75 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     let signalType = "lease";
     let headline = "";
     let detailLine = "";
+    const isWfSerial = threadMode === "workflow" && getReliableWorkflowStepTotal(workflowRun) !== null;
+    const isWfParallel = threadMode === "workflow" && !isWfSerial;
+    const wfStepTotal = isWfSerial ? getReliableWorkflowStepTotal(workflowRun) : null;
+    const wfStepIndex = isWfSerial
+      ? Math.min(Math.max(Math.trunc(Number(workflowRun?.current_step_index ?? 0)) + 1, 1), wfStepTotal)
+      : null;
+    const wfStepName = threadMode === "workflow"
+      ? String(workflowRun?.steps?.[Math.max(0, Number(workflowRun?.current_step_index ?? 0))]?.name || "").trim()
+      : "";
+
+    const progressMode = isWfSerial
+      ? "workflow_serial"
+      : isWfParallel
+        ? "workflow_parallel"
+        : threadMode === "coordinator"
+          ? "coordinator"
+          : threadMode === "fanout"
+            ? "fanout"
+            : "direct";
+
+    // 排队等待与实际执行耗时分开计算（仅在存在可靠 claimed_at 时拆分）
+    let queueWaitMs = null;
+    let execDurationMs = null;
+    if (workingTasks.length > 0) {
+      const firstWorking = workingTasks[0];
+      const cAt = Number(firstWorking.created_at || 0);
+      const clAt = Number(firstWorking.claimed_at || 0);
+      if (clAt > 0) {
+        if (cAt > 0 && clAt >= cAt) queueWaitMs = clAt - cAt;
+        execDurationMs = Math.max(0, now - clAt);
+      } else if (cAt > 0) {
+        execDurationMs = Math.max(0, now - cAt);
+      }
+    } else if (activeTasks.length > 0) {
+      const oldestQueued = Math.min(...activeTasks.map((t) => Number(t.created_at || now)));
+      queueWaitMs = Math.max(0, now - oldestQueued);
+    }
+
+    // 实际进行中项与已完成项（动态/并行绝不绘制未知分母或未来步骤）
+    const currentItems = activeTasks.map((t) => ({
+      taskId: t.id,
+      agentName: getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
+      label: String(t.title || "").trim() || getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
+      state: t.state,
+    }));
+    const completedProgressTasks = threadMode === "coordinator"
+      ? tasks.filter((t) => isCoordinatorSubtaskVM(t) && t.state === "completed")
+      : threadMode === "workflow"
+        ? []
+        : tasks.filter((t) => t.state === "completed");
+    const completedItems =
+      threadMode === "workflow"
+        ? (Array.isArray(workflowRun?.steps) ? workflowRun.steps : [])
+            .map((step, idx) => ({
+              taskId: "",
+              agentName: "",
+              label: String(step?.name || `步骤 ${idx + 1}`).trim(),
+              status: workflowRun?.step_states?.[idx]?.status || "pending",
+            }))
+            .filter((it) => it.status === "completed")
+        : completedProgressTasks.map((t) => ({
+            taskId: t.id,
+            agentName: getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
+            label: String(t.title || "").trim() || getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
+          }));
+
+    const leaderName = activeCoordinator
+      ? getActorDisplayName(activeCoordinator.agent_id, agentMap, controllerMap)
+      : "";
 
     if (offlineTasks.length > 0 && offlineTasks.length === activeTasks.length) {
       signalType = "offline";
@@ -830,28 +1421,39 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       headline = `${names} 当前离线，等待恢复上线后继续`;
     } else if (latestAct) {
       signalType = "activity";
-      headline = `${latestAct.agent_name} ${latestAct.kind === "finding" ? "发现新线索" : "最新进展"}`;
+      headline = isWfSerial
+        ? `第 ${wfStepIndex}/${wfStepTotal} 步${wfStepName ? ` · ${wfStepName}` : ""} · ${latestAct.agent_name} ${latestAct.kind === "finding" ? "发现新线索" : "最新进展"}`
+        : `${latestAct.agent_name} ${latestAct.kind === "finding" ? "发现新线索" : "最新进展"}`;
       detailLine = String(latestAct.body || "").slice(0, 160);
     } else if (taskProgressLine) {
       signalType = "activity";
-      headline = `${getActorDisplayName(taskWithProgress.to_agent_id, agentMap, controllerMap)} 执行进展`;
+      headline = isWfSerial
+        ? `第 ${wfStepIndex}/${wfStepTotal} 步${wfStepName ? ` · ${wfStepName}` : ""}`
+        : `${getActorDisplayName(taskWithProgress.to_agent_id, agentMap, controllerMap)} 执行进展`;
       detailLine = taskProgressLine;
+    } else if (isWfSerial) {
+      signalType = workingTasks.length > 0 ? "lease" : "waiting";
+      headline = `第 ${wfStepIndex}/${wfStepTotal} 步${wfStepName ? ` · ${wfStepName}` : ""}`;
+      detailLine = workingTasks.length > 0 ? "正在处理，暂未收到阶段进展" : "排队等待开始";
     } else if (activeCoordinator?.status === "waiting_subtasks") {
-      signalType = "waiting";
+      signalType = workingTasks.length > 0 ? "lease" : "waiting";
       const workerNames = [...new Set(workingTasks.map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))];
+      const queuedNames = [...new Set(activeTasks.filter((t) => t.state === "submitted").map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))];
       headline = workerNames.length
-        ? `${getActorDisplayName(activeCoordinator.agent_id, agentMap, controllerMap)} 正在等待 ${workerNames.join("、")} 完成子任务`
-        : `${getActorDisplayName(activeCoordinator.agent_id, agentMap, controllerMap)} 正在等待成员回报`;
-      detailLine = "成员在线执行中，暂无新的阶段上报";
+        ? `${leaderName} 正在协调 · 等待 ${workerNames.join("、")} 回报`
+        : queuedNames.length
+          ? `${leaderName} 正在协调 · ${queuedNames.join("、")} 排队等待开始`
+          : `${leaderName} 正在协调 · 等待成员回报`;
+      detailLine = workingTasks.length > 0 ? "正在处理，暂未收到阶段进展" : "排队等待开始";
     } else if (workingTasks.length > 0) {
       signalType = "lease";
       const names = [...new Set(workingTasks.map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))].join("、");
-      headline = `${names} 正在执行中`;
-      detailLine = "任务在线续租中，尚未收到中间阶段进展";
+      headline = `${names} 正在处理，暂未收到阶段进展`;
+      detailLine = "仅收到在线存活信号，暂不推测具体动作";
     } else {
       signalType = "waiting";
       const names = [...new Set(activeTasks.map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))].join("、");
-      headline = names ? `已派发给 ${names}，等待认领执行` : "等待成员认领执行";
+      headline = names ? `已派发给 ${names}，排队等待开始` : "排队等待开始";
     }
 
     const pendingNotes = Array.isArray(activeCoordinator?.pending_owner_notes)
@@ -874,6 +1476,17 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       isFinalRound,
       pendingNotes,
       activeCoordinatorRootId: activeCoordinator?.root_task_id || "",
+      progressMeta: {
+        mode: progressMode,
+        stepIndex: wfStepIndex,
+        stepTotal: wfStepTotal,
+        stepName: wfStepName,
+        leaderName,
+        currentItems,
+        completedItems,
+        queueWaitMs,
+        execDurationMs,
+      },
     };
   }
 
@@ -893,78 +1506,159 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       resultSection = {
         mode: "fanout_opinions",
         canSummarize: opinionTasks.filter((t) => t.state === "completed").length >= 2,
-        opinions: opinionTasks.map((t) => ({
-          taskId: t.id,
-          agentId: t.to_agent_id,
-          agentName: getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
-          state: t.state,
-          receiptQuality: evaluateReceiptQualityVM(t),
-          text: String(getTaskReceiptText(t) || t.receipt?.summary || t.error_message || "").trim(),
-          deliverables: collectUniqueDeliverables([t]),
-        })),
+        opinions: opinionTasks.map((t) => {
+          const agObj = agentMap instanceof Map ? agentMap.get(t.to_agent_id) : agentMap?.[t.to_agent_id];
+          const agName = getActorDisplayName(t.to_agent_id, agentMap, controllerMap);
+          const delivs = collectUniqueDeliverables([t]);
+          const resultAttachments = collectResultAttachments([t], delivs);
+          const structuredResult = extractStructuredReceiptVM(t);
+          const isFailed = FAILED_STATES.has(t.state);
+          const failureInfo = isFailed
+            ? resolveTaskFailureInfo(t, {
+                agent: agObj,
+                agentName: "",
+                schemaValidation: t.receipt_schema_validation || t.progress?.receipt_schema_validation || null,
+              })
+            : null;
+          return {
+            taskId: t.id,
+            agentId: t.to_agent_id,
+            agentName: agName,
+            state: t.state,
+            receiptQuality: evaluateReceiptQualityVM(t),
+            text: isFailed ? "" : String(getTaskReceiptText(t) || t.receipt?.summary || "").trim(),
+            failureInfo,
+            deliverables: delivs,
+            resultAttachments,
+            structuredResult,
+          };
+        }),
       };
     } else if (overallStatus === "incomplete" || overallStatus === "stopped") {
       const completedTasks = tasks.filter((t) => t.state === "completed" && evaluateReceiptQualityVM(t) !== "empty");
       const partialDeliverables = collectUniqueDeliverables(completedTasks);
+      const partialAttachments = collectResultAttachments(completedTasks, partialDeliverables);
+      const failureItems = overallStatus === "stopped"
+        ? []
+        : collectFailureItems(tasks, { agentMap, controllerMap, coordinator: latestCoordinator, workflowRun });
       const cause = overallStatus === "stopped"
-        ? (latestCoordinator?.stop_reason || "协作已由机主手动停止")
+        ? redactSensitiveDisplayText(latestCoordinator?.stop_reason || "协作已由机主手动停止")
         : inferVerifiableFailureReason(tasks, { agentMap, controllerMap, coordinator: latestCoordinator, workflowRun });
       resultSection = {
         mode: "incomplete",
         stopped: overallStatus === "stopped",
         cause,
+        failureItems,
         partialCount: completedTasks.length,
         partialDeliverables,
+        partialAttachments,
         partialOutputs: completedTasks.slice(-3).map((t) => ({
           taskId: t.id,
           agentName: getActorDisplayName(t.to_agent_id, agentMap, controllerMap),
-          summary: String(t.receipt?.summary || getTaskReceiptText(t) || "").trim().slice(0, 200),
+          summary: String(
+            t.receipt?.summary ||
+            getTaskReceiptText(t) ||
+            (collectResultAttachments([t], collectUniqueDeliverables([t])).length ? "已返回附件（无正文）" : "") ||
+            (extractStructuredReceiptVM(t) ? "已返回结构化结果（无正文）" : "")
+          ).trim().slice(0, 200),
         })),
       };
     } else if (threadMode === "coordinator" && latestCoordinator?.status === "completed") {
       const finalTask = (latestCoordinator.final_task_id && taskById.get(latestCoordinator.final_task_id)) ||
         [...tasks].reverse().find((t) => isCoordinatorTaskVM(t) && t.state === "completed");
-      const fullText = String(getTaskReceiptText(finalTask) || finalTask?.receipt?.summary || "").trim();
-      const preview = buildTextPreview(fullText, 5, 360);
-      const deliverables = collectUniqueDeliverables(finalTask ? [finalTask] : []);
-      resultSection = {
-        mode: "orchestrated_final",
-        authorName: getActorDisplayName(finalTask?.to_agent_id || latestCoordinator.agent_id, agentMap, controllerMap),
-        taskId: finalTask?.id || "",
-        fullText,
-        previewText: preview.preview,
-        isLong: preview.isLong,
-        deliverables,
-        limitationNotice: partialLimitationNotice,
-      };
+      const quality = evaluateReceiptQualityVM(finalTask);
+      const authorName = getActorDisplayName(finalTask?.to_agent_id || latestCoordinator.agent_id, agentMap, controllerMap);
+      if (finalTask && quality === "empty") {
+        resultSection = {
+          mode: "empty_receipt",
+          authorName,
+          taskId: finalTask.id,
+          receiptQuality: "empty",
+          limitationNotice: partialLimitationNotice,
+        };
+      } else {
+        const fullText = String(getTaskReceiptText(finalTask) || finalTask?.receipt?.summary || "").trim();
+        const preview = buildTextPreview(fullText, 5, 360);
+        const deliverables = collectUniqueDeliverables(finalTask ? [finalTask] : []);
+        const resultAttachments = collectResultAttachments(finalTask ? [finalTask] : [], deliverables);
+        const structuredResult = finalTask ? extractStructuredReceiptVM(finalTask) : null;
+        resultSection = {
+          mode: "orchestrated_final",
+          authorName,
+          taskId: finalTask?.id || "",
+          receiptQuality: quality,
+          fullText,
+          previewText: preview.preview,
+          isLong: preview.isLong,
+          deliverables,
+          resultAttachments,
+          structuredResult,
+          limitationNotice: partialLimitationNotice,
+        };
+      }
     } else if (threadMode === "workflow" && workflowRun?.status === "completed") {
       const lastStep = workflowRun.step_states?.[workflowRun.step_states.length - 1];
-      const finalTasks = (lastStep?.task_ids || []).map((id) => taskById.get(id)).filter(Boolean);
+      const finalTasks = [...new Set(lastStep?.task_ids || [])].map((id) => taskById.get(id)).filter(Boolean);
       const primaryTask = finalTasks[0] || [...tasks].reverse().find((t) => t.state === "completed");
+      const targetTasks = finalTasks.length ? finalTasks : (primaryTask ? [primaryTask] : []);
       const fullText = String(workflowRun.final_summary || getTaskReceiptText(primaryTask) || primaryTask?.receipt?.summary || "").trim();
       const preview = buildTextPreview(fullText, 5, 360);
-      const deliverables = collectUniqueDeliverables(finalTasks.length ? finalTasks : (primaryTask ? [primaryTask] : []));
-      resultSection = {
-        mode: "orchestrated_final",
-        authorName: workflowRun.playbook_name || getActorDisplayName(primaryTask?.to_agent_id, agentMap, controllerMap),
-        taskId: primaryTask?.id || "",
-        fullText,
-        previewText: preview.preview,
-        isLong: preview.isLong,
-        deliverables,
-        limitationNotice: "",
-      };
+      const deliverables = collectUniqueDeliverables(targetTasks);
+      const resultAttachments = collectResultAttachments(targetTasks, deliverables);
+      const structuredResult = primaryTask ? extractStructuredReceiptVM(primaryTask) : null;
+      const authorName = workflowRun.playbook_name || getActorDisplayName(primaryTask?.to_agent_id, agentMap, controllerMap);
+      if (!fullText && !deliverables.length && !resultAttachments.length && !structuredResult) {
+        resultSection = {
+          mode: "empty_receipt",
+          authorName,
+          taskId: primaryTask?.id || "",
+          receiptQuality: "empty",
+          limitationNotice: "",
+        };
+      } else {
+        resultSection = {
+          mode: "orchestrated_final",
+          authorName,
+          taskId: primaryTask?.id || "",
+          receiptQuality: primaryTask ? evaluateReceiptQualityVM(primaryTask) : "verified",
+          fullText,
+          previewText: preview.preview,
+          isLong: preview.isLong,
+          deliverables,
+          resultAttachments,
+          structuredResult,
+          limitationNotice: "",
+        };
+      }
     } else {
       const latestCompleted = [...tasks].reverse().find((t) => t.state === "completed");
       if (latestCompleted) {
-        const fullText = String(getTaskReceiptText(latestCompleted) || latestCompleted.receipt?.summary || "").trim();
-        resultSection = {
-          mode: "direct_reply",
-          authorName: getActorDisplayName(latestCompleted.to_agent_id, agentMap, controllerMap),
-          taskId: latestCompleted.id,
-          fullText,
-          deliverables: collectUniqueDeliverables([latestCompleted]),
-        };
+        const quality = evaluateReceiptQualityVM(latestCompleted);
+        const authorName = getActorDisplayName(latestCompleted.to_agent_id, agentMap, controllerMap);
+        if (quality === "empty") {
+          resultSection = {
+            mode: "empty_receipt",
+            authorName,
+            taskId: latestCompleted.id,
+            receiptQuality: "empty",
+            limitationNotice: "",
+          };
+        } else {
+          const fullText = String(getTaskReceiptText(latestCompleted) || latestCompleted.receipt?.summary || "").trim();
+          const deliverables = collectUniqueDeliverables([latestCompleted]);
+          const resultAttachments = collectResultAttachments([latestCompleted], deliverables);
+          const structuredResult = extractStructuredReceiptVM(latestCompleted);
+          resultSection = {
+            mode: "direct_reply",
+            authorName,
+            taskId: latestCompleted.id,
+            receiptQuality: quality,
+            fullText,
+            deliverables,
+            resultAttachments,
+            structuredResult,
+          };
+        }
       }
     }
   }
@@ -991,27 +1685,46 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       const rootId = coord.root_task_id;
       const chainIsActive = ACTIVE_COORD_STATUSES.has(coord.status);
       const roundTasks = tasks
-        .filter((t) => isCoordinatorTaskVM(t) && t.params?.coordinator?.root_task_id === rootId)
+        .filter((t) => isCoordinatorTaskVM(t) && t.params?.coordinator?.root_task_id === rootId && !usedTaskIds.has(t.id))
         .sort((a, b) => Number(a.created_at || 0) - Number(b.created_at || 0));
+      const roundTaskIdSet = new Set(roundTasks.map((t) => t.id));
       const allSubtasks = tasks
-        .filter((t) => isCoordinatorSubtaskVM(t) && t.params?._coord_subtask?.root_task_id === rootId)
+        .filter((t) => isCoordinatorSubtaskVM(t) && t.params?._coord_subtask?.root_task_id === rootId && !usedTaskIds.has(t.id) && !roundTaskIdSet.has(t.id))
         .sort((a, b) => Number(a.created_at || 0) - Number(b.created_at || 0));
 
       for (const t of [...roundTasks, ...allSubtasks]) usedTaskIds.add(t.id);
 
-      // 建立 triggered_by_activity_id -> followUp 子任务的因果映射
+      // 建立 triggered_by_activity_id -> followUp 子任务的因果映射（防重复与环引用）
       const followUpsByParentTaskId = new Map();
       const nestedSubtaskIds = new Set();
+      const subIdSet = new Set(allSubtasks.map((s) => s.id));
       for (const sub of allSubtasks) {
         const trigId = Number(sub.params?._coord_subtask?.triggered_by_activity_id || sub.params?.triggered_by_activity_id || 0);
         if (trigId > 0) {
           const act = activityById.get(trigId);
           const sourceTaskId = act?.task_id || "";
-          if (sourceTaskId && sourceTaskId !== sub.id && allSubtasks.some((s) => s.id === sourceTaskId)) {
+          if (sourceTaskId && sourceTaskId !== sub.id && subIdSet.has(sourceTaskId) && !nestedSubtaskIds.has(sub.id)) {
             if (!followUpsByParentTaskId.has(sourceTaskId)) followUpsByParentTaskId.set(sourceTaskId, []);
             followUpsByParentTaskId.get(sourceTaskId).push({ task: sub, triggerActivity: act });
             nestedSubtaskIds.add(sub.id);
           }
+        }
+      }
+
+      // 检测并断开异常环引用：任何未被根轮次覆盖的孤立子任务回挂到顶层
+      const reachableIds = new Set();
+      const markReachable = (id) => {
+        if (reachableIds.has(id)) return;
+        reachableIds.add(id);
+        for (const ch of followUpsByParentTaskId.get(id) || []) markReachable(ch.task.id);
+      };
+      for (const sub of allSubtasks) {
+        if (!nestedSubtaskIds.has(sub.id)) markReachable(sub.id);
+      }
+      for (const sub of allSubtasks) {
+        if (!reachableIds.has(sub.id)) {
+          nestedSubtaskIds.delete(sub.id);
+          markReachable(sub.id);
         }
       }
 
@@ -1070,10 +1783,13 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           controllerMap,
           activitiesByTask,
           roleLabel: "负责人",
+          now,
         });
 
+        const visitedSubIds = new Set();
         const buildSubNodeWithFollowUps = (subTask, triggerAct = null) => {
-          const rawChildren = followUpsByParentTaskId.get(subTask.id) || [];
+          visitedSubIds.add(subTask.id);
+          const rawChildren = (followUpsByParentTaskId.get(subTask.id) || []).filter((ch) => !visitedSubIds.has(ch.task.id));
           const children = rawChildren.map((ch) => buildSubNodeWithFollowUps(ch.task, ch.triggerActivity));
           return buildProcessNode(subTask, {
             agentMap,
@@ -1082,6 +1798,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
             triggerActivity: triggerAct,
             followUps: children,
             roleLabel: triggerAct ? "线索追派" : "执行成员",
+            now,
           });
         };
 
@@ -1124,25 +1841,47 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
             kind: "direct",
             label: "后续任务",
             leaderNode: null,
-            workerNodes: extraTasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask })),
+            workerNodes: extraTasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, now })),
           },
         ],
       });
     }
   } else if (workflowRun && Array.isArray(workflowRun.steps) && workflowRun.steps.length > 0) {
+    const isWfSerial = getReliableWorkflowStepTotal(workflowRun) !== null;
+    const totalSteps = workflowRun.steps.length;
+    const seenWfTaskIds = new Set();
     const stages = workflowRun.steps.map((step, idx) => {
       const ss = workflowRun.step_states?.[idx] || {};
-      const stepTasks = (ss.task_ids || []).map((id) => taskById.get(id)).filter(Boolean);
+      const stepTasks = [];
+      for (const id of Array.isArray(ss.task_ids) ? ss.task_ids : []) {
+        if (!id || seenWfTaskIds.has(id)) continue;
+        const t = taskById.get(id);
+        if (!t) continue;
+        seenWfTaskIds.add(id);
+        stepTasks.push(t);
+      }
+      const baseName = step.name || `步骤 ${idx + 1}`;
+      const label = isWfSerial ? `第 ${idx + 1}/${totalSteps} 步 · ${baseName}` : baseName;
       return {
         id: `wf_step:${idx}`,
-        kind: "workflow_step",
-        label: step.name || `步骤 ${idx + 1}`,
+        kind: isWfSerial ? "workflow_step" : "workflow_parallel_step",
+        label,
         stepStatus: ss.status || "pending",
         skipReason: ss.skip_reason || "",
         leaderNode: null,
-        workerNodes: stepTasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask })),
+        workerNodes: stepTasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, now })),
       };
     });
+    const extraWfTasks = tasks.filter((t) => !seenWfTaskIds.has(t.id));
+    if (extraWfTasks.length > 0) {
+      stages.push({
+        id: "wf_extra_stage",
+        kind: "direct",
+        label: "补充任务",
+        leaderNode: null,
+        workerNodes: extraWfTasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, now })),
+      });
+    }
     chains.push({
       rootTaskId: `wf:${workflowRun.id}`,
       agentId: "",
@@ -1168,7 +1907,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           kind: "direct",
           label: threadMode === "fanout" ? "成员独立执行" : "执行步骤",
           leaderNode: null,
-          workerNodes: tasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask })),
+          workerNodes: tasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, now })),
         },
       ],
     });

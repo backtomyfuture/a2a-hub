@@ -787,10 +787,9 @@ test("7.7 Web live-sync 视图感知 SSE 过滤、指数退避重连及前端 24
     };
 
     const cardHtml = renderAgentCard(sampleAgent, []);
-    assert.ok(cardHtml.includes("通过率 92%"));
-    assert.ok(cardHtml.includes("p50 4.2s"));
-    assert.ok(cardHtml.includes("⚠ 性能降级"));
-    assert.ok(cardHtml.includes("队列 3"));
+    assert.doesNotMatch(cardHtml, /通过率|p50/);
+    assert.match(cardHtml, /性能降级/);
+    assert.match(cardHtml, /排队 3/);
 
     setState({
       state: {
@@ -877,20 +876,23 @@ test("7.7 Web live-sync 视图感知 SSE 过滤、指数退避重连及前端 24
     const drawerRoot = makeMockEl();
     renderAgentDrawer(drawerRoot, async () => {});
     assert.ok(drawerRoot.innerHTML.includes("实证遥测表现"));
+    assert.match(drawerRoot.innerHTML, /92%/);
+    assert.match(drawerRoot.innerHTML, /4\.2s/);
     assert.ok(drawerRoot.innerHTML.includes("⚠ 性能降级（连续失败 3 次）"));
     assert.ok(drawerRoot.innerHTML.includes("编程开发"));
     assert.ok(drawerRoot.innerHTML.includes("代码审查"));
 
     const homeRoot = makeMockEl();
     renderHomeView(homeRoot, async () => {});
-    assert.ok(homeRoot.innerHTML.includes("412"), "首页 KPI 应读取权威 task_stats.completed_24h");
-    assert.ok(homeRoot.innerHTML.includes("7 <span class=\"kpi-num-unit\">进行中"), "首页 KPI 应读取权威 task_stats.active_count");
+    assert.equal(homeRoot.innerHTML.includes("kpi-strip"), false, "首页应已取消旧四格 KPI 统计卡");
+    assert.equal(homeRoot.innerHTML.includes("dashboard-side"), false, "首页应已取消右栏侧边栏");
+    assert.ok(homeRoot.innerHTML.includes('data-view-thread="ctx_1"'), "首页应按协作 context_id 展示并支持跳转");
     assert.ok(homeRoot.innerHTML.includes("单测验证中 · 3/5 通过 · 60%"));
-    assert.ok(homeRoot.innerHTML.includes("✗ schema校验失败"));
+    assert.ok(homeRoot.innerHTML.includes("结果格式不符合要求"));
 
     const threadsRoot = makeMockEl();
     renderThreadsView(threadsRoot, async () => {});
-    assert.ok(threadsRoot.innerHTML.includes("✗ schema校验失败"));
+    assert.ok(threadsRoot.innerHTML.includes("结果格式不符合要求"));
     assert.ok(!threadsRoot.innerHTML.includes("✓ schema已校验"), "Depth 1 节点行不应展示正常态 schema 已校验芯片");
     assert.ok(threadsRoot.innerHTML.includes("单测验证中 · 3/5 通过 · 60%"));
     setState({ threadExpandedNodes: { ctx_1: ["tsk_done_ok"] } });

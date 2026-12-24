@@ -1,5 +1,6 @@
 // Agent 分组与步骤/接力多选胶囊公共组件（供派单弹窗、定时步骤表单与线程接力区复用）。
 
+import { resolveAgentAvailability } from "../agent-view-model.js";
 import { agentAvatar } from "../icons.js";
 import { agentDisplayName, escapeHtml, sortAgentsForDisplay, sortDevicesForDisplay } from "../utils.js";
 
@@ -71,15 +72,18 @@ export function pickSuggestedStepAgents(playbook) {
   return out;
 }
 
-// 渲染多选 Agent 胶囊（支持回填已暂停或已删除的既有选择）。
+// 渲染多选 Agent 胶囊（支持回填已暂停或已删除的既有选择，以及可选的状态提示）。
 export function renderAgentPills({
   agents = [],
+  devices = [],
+  tasks = [],
   selectedIds = [],
   inputName = "",
   dataAttr = "",
   dataValue = "",
   includeDisabledSelected = false,
   showPausedSuffix = false,
+  showStatus = false,
   emptyHtml = "",
 } = {}) {
   const selectedSet = new Set(Array.isArray(selectedIds) ? selectedIds : []);
@@ -103,13 +107,19 @@ export function renderAgentPills({
 
   return `<div class="step-agent-pills">
     ${visibleAgents
-      .map(
-        (ag) => `<label class="step-agent-pill">
+      .map((ag) => {
+        const avail = showStatus ? resolveAgentAvailability(ag, { devices, tasks }) : null;
+        const statusSuffix = showStatus && avail && avail.code !== "online"
+          ? `（${avail.label}）`
+          : showPausedSuffix && !ag.enabled
+            ? "（已暂停）"
+            : "";
+        return `<label class="step-agent-pill">
           <input ${inputAttrs} value="${escapeHtml(ag.id)}" ${selectedSet.has(ag.id) ? "checked" : ""} />
-          ${agentAvatar(ag, { size: "xs" })}
-          <span>${escapeHtml(agentDisplayName(ag, ag.id))}${showPausedSuffix && !ag.enabled ? "（已暂停）" : ""}</span>
-        </label>`
-      )
+          ${agentAvatar(ag, { size: "xs", status: avail ? avail.avatarStatus : "" })}
+          <span>${escapeHtml(agentDisplayName(ag, ag.id))}${escapeHtml(statusSuffix)}</span>
+        </label>`;
+      })
       .join("")}
     ${deletedSelected
       .map(

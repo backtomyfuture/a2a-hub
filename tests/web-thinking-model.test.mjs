@@ -76,11 +76,7 @@ test("Phase 3 Web: agent-card 与 views/agents.js 渲染与搜索", () => {
     skills: ["coding"],
   };
   const cardAuto = renderAgentCard(agentAuto);
-  assert.ok(
-    cardAuto.includes('<span class="chip chip-model is-detected" title="跟随终端自身默认模型">默认 · claude-sonnet-4-6</span>'),
-    "未指定 default_model 时卡片应展示跟随终端默认模型的柔和徽章"
-  );
-  assert.ok(cardAuto.includes('class="chip chip-thinking" title="默认思考等级">high</span>'));
+  assert.doesNotMatch(cardAuto, /chip-model|chip-thinking|claude-sonnet-4-6/);
 
   const agentExplicit = {
     ...agentAuto,
@@ -91,7 +87,7 @@ test("Phase 3 Web: agent-card 与 views/agents.js 渲染与搜索", () => {
     default_thinking: "",
   };
   const cardExplicit = renderAgentCard(agentExplicit);
-  assert.ok(cardExplicit.includes('<span class="chip chip-model">gpt-5.3-codex</span>'));
+  assert.doesNotMatch(cardExplicit, /chip-model|gpt-5.3-codex/);
   assert.equal(cardExplicit.includes("is-detected"), false);
   assert.equal(cardExplicit.includes("chip-thinking"), false);
 
@@ -103,8 +99,7 @@ test("Phase 3 Web: agent-card 与 views/agents.js 渲染与搜索", () => {
     default_model_invalid: true,
   };
   const cardInvalid = renderAgentCard(agentInvalid);
-  assert.ok(cardInvalid.includes('class="chip pill-danger"'), "default_model_invalid=true 应显示警告芯片");
-  assert.ok(cardInvalid.includes("⚠ retired-model-x（已下线）"));
+  assert.match(cardInvalid, /retired-model-x.*已下线/);
 
   setState({
     agentFilter: "all",
@@ -565,10 +560,8 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
     };
 
     renderDispatchModal(root, async () => {});
-    assert.ok(root.innerHTML.includes('<span class="chip chip-model">claude-sonnet-4-6</span>'), "候选卡应统一展示默认模型");
-    assert.equal(root.innerHTML.includes("自动 ·"), false);
-    assert.ok(root.innerHTML.includes('class="chip chip-thinking" title="默认思考等级">medium</span>'));
-    assert.ok(root.innerHTML.includes('data-search-text="claude code mac--claude claude mac claude-sonnet-4-6 medium"'));
+    assert.doesNotMatch(root.innerHTML, /class="chip chip-(model|thinking)"/);
+    assert.match(root.innerHTML, /data-search-text="claude code mac--claude claude mac [^"]*claude-sonnet-4-6 medium/);
     assert.ok(root.innerHTML.includes('id="dispatch-model-select" name="model"'));
     assert.equal(root.innerHTML.includes('id="dispatch-model-input"'), false, "有能力卡时只渲染 select，不渲染 input");
     assert.equal(root.innerHTML.includes("__custom__"), false, "有能力卡时不渲染自定义模型入口");
@@ -578,7 +571,7 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
       "模型选择应位于思考等级之前"
     );
     assert.ok(root.innerHTML.includes('<option value="opus" >opus</option>'));
-    assert.ok(root.innerHTML.includes("更多设置（任务标题 / 关联记录编号 / 优先级）"));
+    assert.match(root.innerHTML, /<details[^>]*id="dispatch-advanced-details"[^>]*>\s*<summary>高级选项（模型、思考等级、标题与优先级）/);
     assert.equal(root.innerHTML.includes("指定模型（可选）"), false, "更多设置不应再包含重复的旧 model 框");
 
     // 模拟从下拉框选择模型与思考等级草稿，然后勾选第 2 个 Agent（变为多选）
@@ -589,7 +582,7 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
 
     chkGemini.checked = true;
     await chkGemini.dispatch("change");
-    assert.ok(optsBox.innerHTML.includes("多选时各 Agent 使用各自默认模型与思考等级"), "多选 >= 2 时应一起收起模型与思考等级");
+    assert.ok(optsBox.innerHTML.includes("多选时各助手使用各自默认模型与思考等级"), "多选 >= 2 时应一起收起模型与思考等级");
     assert.equal(optsBox.innerHTML.includes('id="dispatch-model-input"'), false);
     assert.equal(optsBox.innerHTML.includes('id="dispatch-model-select"'), false);
     assert.equal(optsBox.innerHTML.includes('id="dispatch-thinking-select"'), false);

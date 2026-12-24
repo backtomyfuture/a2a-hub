@@ -4,13 +4,17 @@
 
 import { renderMarkdown } from "../markdown.js";
 import {
+  explainFailureVM,
+  redactSensitiveDisplayText,
+  resolveTaskFailureInfo,
+} from "../thread-view-model.js";
+import {
   actorDisplayName,
   agentDisplayName,
   escapeHtml,
   formatDateTime,
   formatDuration,
   formatRelativeTime,
-  getTaskFailureInfo,
   isLoopbackHostname,
   messageKindLabel,
   parseSafeHttpUrl,
@@ -21,6 +25,71 @@ import {
 } from "../utils.js";
 import { renderTaskAuthControls, renderTaskReplyForm } from "./task-actions.js";
 import { renderWorkflowActionControls } from "./workflow-actions.js";
+
+function formatNodeTimingLabel(node) {
+  if (!node) return "";
+  if (node.state === "submitted" && node.queueWaitMs !== null && node.queueWaitMs !== undefined) {
+    return `已排队 ${formatDuration(node.queueWaitMs)}`;
+  }
+  if (node.state === "working") {
+    if (node.queueWaitMs !== null && node.queueWaitMs !== undefined && node.execDurationMs !== null && node.execDurationMs !== undefined) {
+      return `排队 ${formatDuration(node.queueWaitMs)} · 执行 ${formatDuration(node.execDurationMs)}`;
+    }
+    if (node.execDurationMs !== null && node.execDurationMs !== undefined) {
+      return `已持续 ${formatDuration(node.execDurationMs)}`;
+    }
+  }
+  return node.durationMs !== null && node.durationMs !== undefined ? formatDuration(node.durationMs) : "";
+}
+
+function renderRedactedEvidenceFold(rawEvidence, { label = "技术细节（已脱敏）" } = {}) {
+  const safe = redactSensitiveDisplayText(rawEvidence || "").trim();
+  if (!safe) return "";
+  return `
+    <details class="tr-subfold tr-evidence-fold">
+      <summary>${escapeHtml(label)}</summary>
+      <pre class="code-box tr-raw-pre">${escapeHtml(safe)}</pre>
+    </details>
+  `;
+}
+
+function formatStructuredJsonPreview(value, { redact = false, maxChars = 4000 } = {}) {
+  if (value === undefined || value === null) return "";
+  let text = "";
+  try {
+    text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  } catch {
+    text = String(value);
+  }
+  if (redact) text = redactSensitiveDisplayText(text);
+  if (text.length > maxChars) {
+    return `${text.slice(0, maxChars)}\n…（内容较长已截断，完整内容请查看原始执行日志）`;
+  }
+  return text;
+}
+
+function renderStructuredResultBox(structuredResult, { open = false, label = "结构化结果", redact = false } = {}) {
+  if (!structuredResult || typeof structuredResult !== "object") return "";
+  const previewText = formatStructuredJsonPreview(
+    structuredResult.data !== undefined && !structuredResult.transfer ? structuredResult.data : structuredResult,
+    { redact }
+  );
+  if (!previewText) return "";
+  if (open) {
+    return `
+      <div class="tr-structured-box">
+        <div class="tr-detail-label">${escapeHtml(label)}</div>
+        <pre class="code-box tr-structured-pre">${escapeHtml(previewText)}</pre>
+      </div>
+    `;
+  }
+  return `
+    <details class="tr-subfold tr-structured-fold">
+      <summary>${escapeHtml(label)}</summary>
+      <pre class="code-box tr-structured-pre">${escapeHtml(previewText)}</pre>
+    </details>
+  `;
+}
 
 // 除 http(s) 外恢复 hub://files/<id> 交付物为可下载链接，其余协议仍降级为纯文本
 function resolveDeliverableHref(raw) {
@@ -183,14 +252,23 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
       if (item.kind === "workflow_confirm") {
         const run = item.run;
         const curIdx = Number(run.current_step_index || 0);
-        const curStep = run.steps?.[curIdx];
+        const steps = Array.isArray(run.steps) ? run.steps : [];
+        const curStep = steps[curIdx];
         const curState = run.step_states?.[curIdx];
+        const isParallelWf =
+          run.is_dag === true ||
+          run.mode === "parallel" ||
+          run.mode === "dag" ||
+          steps.some((st) => Array.isArray(st?.depends_on));
+        const stepTag = !isParallelWf && steps.length > 0
+          ? `第 ${Math.min(curIdx + 1, steps.length)}/${steps.length} 步${curStep?.name ? ` · ${curStep.name}` : ""}`
+          : (curStep?.name || "当前步骤");
         return `
           <div class="tr-action-card is-input" data-action-run-id="${escapeHtml(run.id)}">
             <div class="tr-action-head">
               <span class="pill pill-warning">待你确认</span>
               <strong>${escapeHtml(run.playbook_name || "协作流程")}</strong>
-              <span class="muted">第 ${curIdx + 1}/${(run.steps || []).length} 步 · ${escapeHtml(curStep?.name || "")}</span>
+              <span class="muted">${escapeHtml(stepTag)}</span>
             </div>
             ${curState?.summary ? `<div class="tr-action-body md-content">${renderMarkdown(String(curState.summary).slice(0, 1200))}</div>` : ""}
             ${renderWorkflowActionControls(run, { prefix: "wf" })}
@@ -202,13 +280,25 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
         const run = item.run;
         const curIdx = Number(run.current_step_index || 0);
         const isGateBlocked = Boolean(run.step_states?.[curIdx]?.gate_blocked);
+        const fInfo = item.failureInfo || explainFailureVM(run.error_message, { agentName: run.playbook_name || "" });
+        const wfEvidence = fInfo.rawEvidence || fInfo.error_text || "";
+        const showWfEvidence = wfEvidence && wfEvidence !== fInfo.summary;
         return `
-          <div class="tr-action-card is-error" data-action-run-id="${escapeHtml(run.id)}">
+          <div class="tr-action-card ${fInfo.isCapacityBlocked ? "is-warn" : "is-error"}" data-action-run-id="${escapeHtml(run.id)}">
             <div class="tr-action-head">
-              <span class="pill pill-danger">${isGateBlocked ? "检查关卡待放行" : "流程受阻"}</span>
+              <span class="pill ${fInfo.isCapacityBlocked ? "pill-warning" : "pill-danger"}">${isGateBlocked ? "检查关卡待放行" : fInfo.isCapacityBlocked ? escapeHtml(fInfo.label || "额度阻塞") : fInfo.isAuthExpired ? "需重新登录" : "流程受阻"}</span>
               <strong>${escapeHtml(run.playbook_name || "协作流程")}</strong>
             </div>
-            ${renderWorkflowActionControls(run, { prefix: "wf" })}
+            ${
+              !isGateBlocked
+                ? `<div class="tr-failure-box${fInfo.isCapacityBlocked ? " is-warn" : ""}">
+                    <div class="tr-failure-summary">${escapeHtml(fInfo.summary)}</div>
+                    ${fInfo.suggestion ? `<div class="tr-failure-suggestion">${escapeHtml(fInfo.suggestion)}</div>` : ""}
+                    ${showWfEvidence ? renderRedactedEvidenceFold(wfEvidence) : ""}
+                  </div>`
+                : ""
+            }
+            ${renderWorkflowActionControls(run, { prefix: "wf", showErrorSummary: false, hideRetry: !isGateBlocked && fInfo.canDirectRetry === false })}
           </div>
         `;
       }
@@ -217,9 +307,12 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
         const t = item.task;
         const agName = actorDisplayName(t.to_agent_id, agentMap, controllerMap);
         const isEmpty = item.kind === "empty_receipt";
-        const failInfo = !isEmpty ? (item.failureInfo || getTaskFailureInfo(t)) : null;
+        const failInfo = !isEmpty
+          ? (item.failureInfo || resolveTaskFailureInfo(t, { agentName: agName, schemaValidation: t.receipt_schema_validation || t.progress?.receipt_schema_validation || null }))
+          : null;
         const isCapBlocked = Boolean(failInfo?.isCapacityBlocked);
         const isAuthExpired = Boolean(failInfo?.isAuthExpired);
+        const isRestricted = Boolean(t.state === "rejected" || isCapBlocked || isAuthExpired || failInfo?.canDirectRetry === false);
         const useWarnTone = isEmpty || isCapBlocked;
         const pillLabel = isEmpty
           ? "空回执"
@@ -228,12 +321,8 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
             : isAuthExpired
               ? "需重新登录"
               : "执行异常";
-        const bodyText = isEmpty
-          ? "成员标记完成但未返回正文、交付物或附件。"
-          : (failInfo?.summary || t.error_message || "任务执行失败");
-        const rawErrDetail = !isEmpty && failInfo?.error_text && failInfo.error_text !== bodyText
-          ? `<details class="tr-subfold" style="margin-top:6px"><summary>查看脱敏报错原文</summary><pre class="code-box tr-raw-pre">${escapeHtml(failInfo.error_text)}</pre></details>`
-          : "";
+        const evidenceText = !isEmpty ? (failInfo?.rawEvidence || failInfo?.error_text || "") : "";
+        const showEvidence = evidenceText && evidenceText !== failInfo?.summary;
         return `
           <div class="tr-action-card ${useWarnTone ? "is-warn" : "is-error"}" data-action-task-id="${escapeHtml(t.id)}">
             <div class="tr-action-head">
@@ -241,12 +330,20 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
               <strong>${escapeHtml(agName)}</strong>
               <span class="muted truncate">${escapeHtml(t.title || "")}</span>
             </div>
-            <div class="tr-action-body">
-              ${escapeHtml(bodyText)}
-              ${rawErrDetail}
-            </div>
+            ${
+              isEmpty
+                ? `<div class="tr-failure-box is-warn">
+                    <div class="tr-failure-summary">成员标记完成，但未返回正文、附件或结构化结果。</div>
+                    <div class="tr-failure-suggestion">可先核对记录确认是否有遗漏输出，再决定是否重试。</div>
+                  </div>`
+                : `<div class="tr-failure-box${isCapBlocked ? " is-warn" : ""}">
+                    <div class="tr-failure-summary">${escapeHtml(failInfo.summary)}</div>
+                    ${failInfo.suggestion ? `<div class="tr-failure-suggestion">${escapeHtml(failInfo.suggestion)}</div>` : ""}
+                    ${showEvidence ? renderRedactedEvidenceFold(evidenceText) : ""}
+                  </div>`
+            }
             <div class="tr-action-controls">
-              <button type="button" class="btn btn-primary btn-sm" data-retry-task="${escapeHtml(t.id)}">重试</button>
+              ${!isRestricted ? `<button type="button" class="btn btn-primary btn-sm" data-retry-task="${escapeHtml(t.id)}">重试</button>` : ""}
               ${!isEmpty ? `<button type="button" class="btn btn-ghost btn-sm" data-resolve-task="${escapeHtml(t.id)}">标为已处理</button>` : ""}
             </div>
           </div>
@@ -255,13 +352,19 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
 
       if (item.kind === "coordinator_failed") {
         const c = item.coordinator;
+        const agName = actorDisplayName(c.agent_id, agentMap, controllerMap);
+        const fInfo = item.failureInfo || explainFailureVM(c.error_message, { agentName: agName });
         return `
           <div class="tr-action-card is-error">
             <div class="tr-action-head">
               <span class="pill pill-danger">协作未完成</span>
-              <strong>${escapeHtml(actorDisplayName(c.agent_id, agentMap, controllerMap))}</strong>
+              <strong>${escapeHtml(agName)}</strong>
             </div>
-            <div class="tr-action-body">${escapeHtml(c.error_message || "负责人协作异常中止")}</div>
+            <div class="tr-failure-box">
+              <div class="tr-failure-summary">${escapeHtml(fInfo.summary)}</div>
+              ${fInfo.suggestion ? `<div class="tr-failure-suggestion">${escapeHtml(fInfo.suggestion)}</div>` : ""}
+              ${renderRedactedEvidenceFold(fInfo.rawEvidence)}
+            </div>
             <div class="tr-action-controls">
               <button type="button" class="btn btn-primary btn-sm" data-coord-continue-toggle="${escapeHtml(c.root_task_id)}">继续推进</button>
             </div>
@@ -289,16 +392,68 @@ function renderLiveProgressBar(vm, { steerDraft = "" } = {}) {
   const lp = vm.liveProgress;
   if (!lp) return "";
   const toneCls = lp.signalType === "offline" ? "is-offline" : lp.signalType === "activity" ? "is-active" : "is-calm";
+  const meta = lp.progressMeta || null;
+  const timingParts = [];
+  if (meta) {
+    if (lp.workingCount > 0 && meta.queueWaitMs !== null && meta.queueWaitMs !== undefined && meta.execDurationMs !== null && meta.execDurationMs !== undefined) {
+      timingParts.push(`排队等待 ${formatDuration(meta.queueWaitMs)}`);
+      timingParts.push(`已执行 ${formatDuration(meta.execDurationMs)}`);
+    } else if (lp.workingCount > 0 && meta.execDurationMs !== null && meta.execDurationMs !== undefined) {
+      timingParts.push(`已持续 ${formatDuration(meta.execDurationMs)}`);
+    } else if (meta.queueWaitMs !== null && meta.queueWaitMs !== undefined) {
+      timingParts.push(`已排队等待 ${formatDuration(meta.queueWaitMs)}`);
+    }
+  }
+  // 仅在并行分支 / 动态协作下展示实际运行与已完成项目（未知分母与未来步骤不绘制）。
+  const showParallelBreakdown = meta && (meta.mode === "workflow_parallel" || meta.mode === "fanout" || meta.mode === "coordinator");
+  const currentNames = showParallelBreakdown
+    ? (meta.currentItems || []).map((it) => ({
+        agentName: it.agentName,
+        label: it.label,
+        stateLabel: it.state === "working" ? "执行中" : "排队中",
+      }))
+    : [];
+  const completedItems = showParallelBreakdown ? (meta.completedItems || []) : [];
+
   return `
     <section class="tr-section tr-live-bar ${toneCls}" data-live-progress>
       <div class="tr-live-row">
         <span class="tr-live-pulse"></span>
         <div class="tr-live-text">
           <div class="tr-live-headline">
+            ${
+              meta?.mode === "workflow_serial" && meta.stepTotal !== null
+                ? `<span class="tr-live-step-badge">第 ${meta.stepIndex}/${meta.stepTotal} 步</span>`
+                : ""
+            }
             <strong>${escapeHtml(lp.headline)}</strong>
             ${lp.latestActivityAt ? `<span class="muted" style="font-size:12px">${escapeHtml(formatRelativeTime(lp.latestActivityAt))}</span>` : ""}
           </div>
           ${lp.detailLine ? `<div class="tr-live-detail muted">${escapeHtml(lp.detailLine)}</div>` : ""}
+          ${timingParts.length ? `<div class="tr-live-timing muted">${escapeHtml(timingParts.join(" · "))}</div>` : ""}
+          ${
+            showParallelBreakdown && (currentNames.length > 0 || completedItems.length > 0)
+              ? `<div class="tr-live-items">
+                  ${
+                    currentNames.length
+                      ? `<span class="tr-live-item is-running">当前：${currentNames
+                          .slice(0, 4)
+                          .map((c) => escapeHtml(`${c.agentName}${c.label && c.label !== c.agentName ? `（${c.label}）` : ""} · ${c.stateLabel}`))
+                          .join("，")}${currentNames.length > 4 ? ` 等 ${currentNames.length} 项` : ""}</span>`
+                      : ""
+                  }
+                  ${
+                    completedItems.length
+                      ? `<span class="tr-live-item is-done">已完成 ${completedItems.length} 项${
+                          completedItems.length <= 4
+                            ? `：${completedItems.map((c) => escapeHtml(c.agentName || c.label)).join("、")}`
+                            : ""
+                        }</span>`
+                      : ""
+                  }
+                </div>`
+              : ""
+          }
         </div>
       </div>
       ${
@@ -383,8 +538,23 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
   const res = vm.resultSection;
   if (!res) return "";
 
+  if (res.mode === "empty_receipt") {
+    return `
+      <section class="tr-section tr-result-section is-empty" data-result-section>
+        <div class="tr-section-head">
+          <span class="tr-section-title">结果待核实 · ${escapeHtml(res.authorName)}</span>
+        </div>
+        <div class="tr-result-hint">未收到有效交付内容（空回执）：成员标记为已完成，但未返回正文、附件或结构化结果。</div>
+        ${res.limitationNotice ? `<div class="tr-limitation-notice">${escapeHtml(res.limitationNotice)}</div>` : ""}
+      </section>
+    `;
+  }
+
   if (res.mode === "orchestrated_final") {
     const shownText = !replyExpanded && res.isLong ? res.previewText : res.fullText;
+    const hasExtraAttachments = Array.isArray(res.resultAttachments) && res.resultAttachments.length > 0;
+    const hasDelivs = Array.isArray(res.deliverables) && res.deliverables.length > 0;
+    const hasStructured = Boolean(res.structuredResult);
     return `
       <section class="tr-section tr-result-section" data-result-section>
         <div class="tr-section-head">
@@ -395,8 +565,18 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
               : ""
           }
         </div>
-        ${shownText ? `<div class="tr-result-body md-content">${renderMarkdown(shownText)}</div>` : `<div class="muted">已完成（无文本答复）</div>`}
-        ${renderDeliverablesChips(res.deliverables)}
+        ${
+          shownText
+            ? `<div class="tr-result-body md-content">${renderMarkdown(shownText)}</div>`
+            : `<div class="tr-result-hint muted">${
+                hasDelivs || hasExtraAttachments || hasStructured
+                  ? "未附带正文，已返回交付附件或结构化结果。"
+                  : "未收到有效交付内容（空回执）。"
+              }</div>`
+        }
+        ${hasDelivs ? renderDeliverablesChips(res.deliverables) : ""}
+        ${hasExtraAttachments ? renderAttachmentsBar(res.resultAttachments) : ""}
+        ${hasStructured ? renderStructuredResultBox(res.structuredResult, { open: !shownText && !hasDelivs && !hasExtraAttachments }) : ""}
         ${res.limitationNotice ? `<div class="tr-limitation-notice">${escapeHtml(res.limitationNotice)}</div>` : ""}
       </section>
     `;
@@ -415,19 +595,42 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
         </div>
         <div class="tr-fanout-grid">
           ${res.opinions
-            .map(
-              (op) => `
+            .map((op) => {
+              const isFailed = op.state === "failed" || op.state === "rejected";
+              const hasDelivs = Array.isArray(op.deliverables) && op.deliverables.length > 0;
+              const hasAtts = Array.isArray(op.resultAttachments) && op.resultAttachments.length > 0;
+              const hasStructured = Boolean(op.structuredResult);
+              let bodyHtml = "";
+              if (isFailed) {
+                const fInfo = op.failureInfo || explainFailureVM("", { state: op.state });
+                bodyHtml = `
+                  <div class="tr-failure-box">
+                    <div class="tr-failure-summary">${escapeHtml(fInfo.summary)}</div>
+                    ${fInfo.suggestion ? `<div class="tr-failure-suggestion">${escapeHtml(fInfo.suggestion)}</div>` : ""}
+                    ${renderRedactedEvidenceFold(fInfo.rawEvidence)}
+                  </div>
+                `;
+              } else if (op.text) {
+                bodyHtml = `<div class="tr-opinion-body md-content">${renderMarkdown(op.text)}</div>`;
+              } else if (hasDelivs || hasAtts || hasStructured) {
+                bodyHtml = `<div class="tr-result-hint muted">未附带正文，已返回交付附件或结构化结果。</div>`;
+              } else {
+                bodyHtml = `<div class="tr-result-hint muted">未收到有效交付内容</div>`;
+              }
+              return `
                 <article class="tr-opinion-card">
                   <div class="tr-opinion-head">
                     <strong>${escapeHtml(op.agentName)}</strong>
                     <span class="pill ${stateTone(op.state)}">${escapeHtml(stateLabel(op.state))}</span>
                     ${op.state === "completed" && op.receiptQuality === "empty" ? `<span class="pill pill-warning">⚠ 空回执 · 未验证</span>` : ""}
                   </div>
-                  <div class="tr-opinion-body md-content">${renderMarkdown(op.text || "无正文")}</div>
-                  ${renderDeliverablesChips(op.deliverables)}
+                  ${bodyHtml}
+                  ${hasDelivs ? renderDeliverablesChips(op.deliverables) : ""}
+                  ${hasAtts ? renderAttachmentsBar(op.resultAttachments) : ""}
+                  ${hasStructured ? renderStructuredResultBox(op.structuredResult, { open: !op.text && !hasDelivs && !hasAtts }) : ""}
                 </article>
-              `
-            )
+              `;
+            })
             .join("")}
         </div>
       </section>
@@ -435,24 +638,55 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
   }
 
   if (res.mode === "direct_reply") {
+    const hasDelivs = Array.isArray(res.deliverables) && res.deliverables.length > 0;
+    const hasExtraAttachments = Array.isArray(res.resultAttachments) && res.resultAttachments.length > 0;
+    const hasStructured = Boolean(res.structuredResult);
     return `
       <section class="tr-section tr-result-section" data-result-section>
         <div class="tr-section-head">
           <span class="tr-section-title">答复 · ${escapeHtml(res.authorName)}</span>
         </div>
-        <div class="tr-result-body md-content">${renderMarkdown(res.fullText || "已完成")}</div>
-        ${renderDeliverablesChips(res.deliverables)}
+        ${
+          res.fullText
+            ? `<div class="tr-result-body md-content">${renderMarkdown(res.fullText)}</div>`
+            : `<div class="tr-result-hint muted">${
+                hasDelivs || hasExtraAttachments || hasStructured
+                  ? "未附带正文，已返回交付附件或结构化结果。"
+                  : "未收到有效交付内容（空回执）。"
+              }</div>`
+        }
+        ${hasDelivs ? renderDeliverablesChips(res.deliverables) : ""}
+        ${hasExtraAttachments ? renderAttachmentsBar(res.resultAttachments) : ""}
+        ${hasStructured ? renderStructuredResultBox(res.structuredResult, { open: !res.fullText && !hasDelivs && !hasExtraAttachments }) : ""}
       </section>
     `;
   }
 
   if (res.mode === "incomplete") {
+    const fItems = Array.isArray(res.failureItems) ? res.failureItems : [];
     return `
       <section class="tr-section tr-result-section is-incomplete" data-result-section>
         <div class="tr-section-head">
           <span class="tr-section-title">${res.stopped ? "协作已停止" : "未完成原因"}</span>
         </div>
-        <div class="tr-cause-line">${escapeHtml(res.cause)}</div>
+        ${
+          res.stopped || !fItems.length
+            ? `<div class="tr-cause-line">${escapeHtml(res.cause)}</div>`
+            : `<div class="tr-failure-list">
+                ${fItems
+                  .slice(0, 5)
+                  .map(
+                    (it) => `
+                      <div class="tr-failure-box">
+                        <div class="tr-failure-summary">${escapeHtml(it.summary)}</div>
+                        ${it.suggestion ? `<div class="tr-failure-suggestion">${escapeHtml(it.suggestion)}</div>` : ""}
+                        ${renderRedactedEvidenceFold(it.rawEvidence)}
+                      </div>
+                    `
+                  )
+                  .join("")}
+              </div>`
+        }
         ${
           res.partialOutputs.length
             ? `<div class="tr-partial-outputs">
@@ -466,6 +700,7 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
             : ""
         }
         ${renderDeliverablesChips(res.partialDeliverables)}
+        ${Array.isArray(res.partialAttachments) && res.partialAttachments.length ? renderAttachmentsBar(res.partialAttachments) : ""}
       </section>
     `;
   }
@@ -505,7 +740,7 @@ function renderEngineeringChips(node) {
   const schemaChipHtml = node.schemaValidation?.status === "passed"
     ? `<span class="chip chip-schema is-pass">✓ schema已校验</span>`
     : (node.schemaValidation?.status === "failed"
-        ? `<span class="chip chip-schema is-fail" title="${escapeHtml((node.schemaValidation.errors || []).join("; "))}">✗ schema校验失败</span>`
+        ? `<span class="chip chip-schema is-fail" title="${escapeHtml(redactSensitiveDisplayText((node.schemaValidation.errors || []).join("; ")))}">结果格式不符合要求</span>`
         : "");
   const retryChipHtml = node.runtimeInfo.retryCount > 0
     ? `<span class="chip chip-retry">重试×${node.runtimeInfo.retryCount}</span>`
@@ -521,6 +756,8 @@ function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderA
     node.runtimeInfo.thinkingLevel ? `思考档：${node.runtimeInfo.thinkingLevel}` : "",
     node.runtimeInfo.workspace ? `工作区：${node.runtimeInfo.workspace}` : "",
     node.runtimeInfo.retryCount > 0 ? `重试：${node.runtimeInfo.retryCount}/${node.runtimeInfo.maxRetries}` : "",
+    node.queueWaitMs !== null && node.queueWaitMs !== undefined && node.runtimeInfo.claimedAt ? `排队等待：${formatDuration(node.queueWaitMs)}` : "",
+    node.execDurationMs !== null && node.execDurationMs !== undefined && node.runtimeInfo.claimedAt ? `实际执行：${formatDuration(node.execDurationMs)}` : "",
     node.runtimeInfo.createdAt ? `开始：${formatDateTime(node.runtimeInfo.createdAt)}` : "",
     node.runtimeInfo.completedAt ? `结束：${formatDateTime(node.runtimeInfo.completedAt)}` : "",
   ].filter(Boolean);
@@ -540,11 +777,12 @@ function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderA
               }
               const rawActor = actorDisplayName(ev.actor, agentMap, controllerMap);
               const actor = String(rawActor || "").startsWith("ctl_") ? "外部控制台" : rawActor;
+              const safeBody = ev.kind === "error" ? redactSensitiveDisplayText(ev.body || "") : (ev.body || "");
               return `
                 <div class="tr-timeline-ev is-${escapeHtml(ev.kind)}">
                   <span class="tr-tl-badge">${escapeHtml(messageKindLabel(ev.kind))}</span>
                   <span class="tr-tl-actor">${escapeHtml(actor)}</span>
-                  <span class="tr-tl-body">${escapeHtml(ev.body || "")}</span>
+                  <span class="tr-tl-body">${escapeHtml(safeBody)}</span>
                   <span class="tr-tl-time muted">${escapeHtml(formatDateTime(ev.created_at))}</span>
                 </div>
               `;
@@ -555,9 +793,24 @@ function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderA
     : "";
 
   const receiptBody = node.receiptText || node.receiptSummary;
+  const hasNodeOutputs = Boolean(node.deliverables.length || node.businessAttachments.length || node.structuredResult);
 
+  const nodeEvidence = node.failureInfo ? (node.failureInfo.rawEvidence || node.failureInfo.error_text || "") : "";
+  const showNodeEvidence = nodeEvidence && nodeEvidence !== node.failureInfo?.summary;
   return `
     <div class="tr-node-detail" data-node-detail="${escapeHtml(node.taskId)}">
+      ${
+        node.failureInfo
+          ? `<div class="tr-detail-block">
+              <div class="tr-detail-label">${escapeHtml(node.failureInfo.isCapacityBlocked ? "阻塞原因" : node.failureInfo.isAuthExpired ? "需处理认证" : "失败说明")}</div>
+              <div class="tr-failure-box${node.failureInfo.isCapacityBlocked ? " is-warn" : ""}">
+                <div class="tr-failure-summary">${escapeHtml(node.failureInfo.summary)}</div>
+                ${node.failureInfo.suggestion ? `<div class="tr-failure-suggestion">${escapeHtml(node.failureInfo.suggestion)}</div>` : ""}
+                ${showNodeEvidence ? renderRedactedEvidenceFold(nodeEvidence) : ""}
+              </div>
+            </div>`
+          : ""
+      }
       ${
         node.cleanInput
           ? `<div class="tr-detail-block">
@@ -568,28 +821,20 @@ function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderA
       }
       ${timelineHtml}
       ${
-        node.failureInfo
-          ? `<div class="tr-detail-block">
-              <div class="tr-detail-label">${escapeHtml(node.failureInfo.isCapacityBlocked ? "阻塞原因" : node.failureInfo.isAuthExpired ? "需处理认证" : "失败原因")}</div>
-              <div class="tr-action-body" style="margin:0">${escapeHtml(node.failureInfo.summary)}</div>
-              ${
-                node.failureInfo.error_text && node.failureInfo.error_text !== node.failureInfo.summary
-                  ? `<details class="tr-subfold" style="margin-top:6px"><summary>查看脱敏报错原文</summary><pre class="code-box tr-raw-pre">${escapeHtml(node.failureInfo.error_text)}</pre></details>`
-                  : ""
-              }
-            </div>`
-          : ""
-      }
-      ${
         receiptBody
           ? `<div class="tr-detail-block">
               <div class="tr-detail-label">完整答复</div>
               <div class="tr-detail-md md-content">${renderMarkdown(receiptBody)}</div>
             </div>`
-          : ""
+          : (node.state === "completed" && hasNodeOutputs
+              ? `<div class="tr-detail-block"><div class="tr-result-hint muted">未附带正文，已返回交付附件或结构化结果。</div></div>`
+              : (node.state === "completed" && node.receiptQuality === "empty"
+                  ? `<div class="tr-detail-block"><div class="tr-result-hint muted">未收到有效交付内容（空回执）。</div></div>`
+                  : ""))
       }
       ${node.deliverables.length ? renderDeliverablesChips(node.deliverables) : ""}
       ${node.businessAttachments.length ? `<div class="tr-detail-block"><div class="tr-detail-label">业务附件</div>${renderAttachmentsBar(node.businessAttachments)}</div>` : ""}
+      ${node.structuredResult ? renderStructuredResultBox(node.structuredResult, { open: !receiptBody && !node.businessAttachments.length && !node.deliverables.length }) : ""}
       <div class="tr-detail-subfolds">
         ${
           runtimeParts.length || engChipsHtml || deleteTaskBtnHtml
@@ -661,7 +906,7 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
 
   // Depth 1 降噪：节点行仅保留异常警示（如 schema 校验失败），正常态工程芯片与删除按钮收纳在 Depth 2 / Depth 3
   const schemaFailChipHtml = node.schemaValidation?.status === "failed"
-    ? `<span class="chip chip-schema is-fail" title="${escapeHtml((node.schemaValidation.errors || []).join("; "))}">✗ schema校验失败</span>`
+    ? `<span class="chip chip-schema is-fail" title="${escapeHtml(redactSensitiveDisplayText((node.schemaValidation.errors || []).join("; ")))}">结果格式不符合要求</span>`
     : "";
   const pillTone = node.failureInfo?.isCapacityBlocked ? "pill-warning" : stateTone(node.state);
   const pillText = (node.state === "failed" || node.state === "rejected") && node.resolvedAt
@@ -673,6 +918,7 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
     ? `<button type="button" class="btn btn-ghost btn-sm" data-cancel-task="${escapeHtml(node.taskId)}" data-stop-prop>跳过此节点</button>`
     : "";
 
+  const nodeTimingLabel = formatNodeTimingLabel(node);
   return `
     <div
       class="tr-node${isExpanded ? " is-expanded" : ""}${isSearchHit ? " is-search-hit" : ""}${depth > 0 ? " is-nested" : ""}"
@@ -689,7 +935,7 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
         <span class="tr-node-summary truncate">${escapeHtml(node.shortResult)}</span>
         ${terminalT3Html}
         ${skipSubtaskBtnHtml}
-        ${node.durationMs !== null ? `<span class="tr-node-dur muted">${escapeHtml(formatDuration(node.durationMs))}</span>` : ""}
+        ${nodeTimingLabel ? `<span class="tr-node-dur muted">${escapeHtml(nodeTimingLabel)}</span>` : ""}
       </div>
       ${inlineActivitiesHtml}
       ${activeT3Html ? `<div class="tr-node-t3">${activeT3Html}</div>` : ""}
@@ -795,6 +1041,7 @@ function renderRawExecutionLog(vm, ctx) {
         <div>
           <strong>原始执行日志（排障视图）</strong>
           <span class="muted" style="font-size:12px;margin-left:8px">共 ${tasks.length} 条底层任务 · 含零动作唤醒、内部交接材料与完整消息流</span>
+          <div class="tr-raw-redact-note muted">已自动对常见令牌、密钥、口令与带凭据链接做脱敏显示。</div>
         </div>
         <div class="row" style="gap:8px">
           ${loadOlderBtn}
@@ -814,23 +1061,42 @@ function renderRawExecutionLog(vm, ctx) {
             const actualModel = String(t.receipt?.meta?.actual_model || t.receipt?.data?.actual_model || "").trim();
             const thinkingLevel = t.thinking_level || String(t.receipt?.data?.effective_thinking || "").trim();
             const schemaVal = t.receipt_schema_validation || t.progress?.receipt_schema_validation || null;
+            const safeSchemaErrors = Array.isArray(schemaVal?.errors)
+              ? schemaVal.errors.map((e) => redactSensitiveDisplayText(String(e || ""))).filter(Boolean)
+              : [];
             const modelChip = t.model
               ? `<span class="chip chip-model">${escapeHtml(t.model)}</span>`
               : (actualModel ? `<span class="chip chip-model chip-model-auto">${escapeHtml(actualModel)}</span>` : "");
             const thinkingChip = thinkingLevel ? `<span class="chip chip-thinking">${escapeHtml(thinkingLevel)}</span>` : "";
             const schemaChip = schemaVal?.status === "passed"
               ? `<span class="chip chip-schema is-pass">✓ schema已校验</span>`
-              : (schemaVal?.status === "failed" ? `<span class="chip chip-schema is-fail">✗ schema校验失败</span>` : "");
+              : (schemaVal?.status === "failed" ? `<span class="chip chip-schema is-fail" title="${escapeHtml(safeSchemaErrors.join("; "))}">结果格式不符合要求</span>` : "");
             const isTerminal = ["completed", "failed", "canceled", "rejected"].includes(t.state);
             const delBtn = isTerminal && !vm.header.isActive
               ? `<button type="button" class="btn btn-ghost btn-sm" data-delete-task="${escapeHtml(t.id)}" title="删除此条任务记录">删除</button>`
               : "";
+            const safeInput = redactSensitiveDisplayText(t.input_text || "");
+            const safeReceiptText = t.receipt ? redactSensitiveDisplayText(t.receipt.text || t.receipt.summary || "") : "";
+            const safeReceiptData = t.receipt?.data !== undefined && t.receipt?.data !== null
+              ? formatStructuredJsonPreview(t.receipt.data, { redact: true })
+              : "";
+            const safeErrorText = t.error_message ? redactSensitiveDisplayText(t.error_message) : "";
+            const rawFailInfo = (t.state === "failed" || t.state === "rejected")
+              ? resolveTaskFailureInfo(t, { schemaValidation: schemaVal })
+              : null;
+            const rawPillTone = rawFailInfo?.isCapacityBlocked ? "pill-warning" : stateTone(t.state);
+            const rawPillLabel = rawFailInfo?.isCapacityBlocked || rawFailInfo?.isAuthExpired
+              ? rawFailInfo.label
+              : stateLabel(t.state);
+            const rawEvidence = rawFailInfo?.rawEvidence || rawFailInfo?.error_text || safeErrorText;
+            const showRawEvidence = rawEvidence && (!rawFailInfo || rawEvidence !== rawFailInfo.summary);
+            const safeWorkspace = t.workspace ? redactSensitiveDisplayText(t.workspace) : "";
             return `
               <article class="tr-raw-card${isSearchHit ? " is-search-hit" : ""}" data-task-id="${escapeHtml(t.id)}">
                 <div class="tr-raw-card-head">
                   <span class="mono" style="font-size:12px">${escapeHtml(t.id)}</span>
                   <strong>${escapeHtml(agName)}</strong>
-                  <span class="pill ${stateTone(t.state)}">${escapeHtml(stateLabel(t.state))}</span>
+                  <span class="pill ${rawPillTone}">${escapeHtml(rawPillLabel)}</span>
                   <span class="tag-subtle">${escapeHtml(t.source || "direct")}</span>
                   ${modelChip}${thinkingChip}${schemaChip}
                   ${t.retry_count > 0 ? `<span class="chip chip-retry">重试×${t.retry_count}</span>` : ""}
@@ -843,37 +1109,53 @@ function renderRawExecutionLog(vm, ctx) {
                     : ""
                 }
                 ${t3Html}
+                ${safeWorkspace ? `<div class="muted" style="font-size:11.5px;word-break:break-all">工作区：${escapeHtml(safeWorkspace)}</div>` : ""}
                 <details class="tr-subfold">
-                  <summary>原始指令原文（${String(t.input_text || "").length} 字）</summary>
-                  <pre class="code-box tr-raw-pre">${escapeHtml(t.input_text || "")}</pre>
+                  <summary>原始指令原文（已脱敏 · ${safeInput.length} 字）</summary>
+                  <pre class="code-box tr-raw-pre">${escapeHtml(safeInput)}</pre>
                 </details>
                 ${
                   t.receipt
                     ? `<details class="tr-subfold">
-                        <summary>回执原文（${String(t.receipt.text || t.receipt.summary || "").length} 字）</summary>
-                        <pre class="code-box tr-raw-pre">${escapeHtml(t.receipt.text || t.receipt.summary || "")}</pre>
+                        <summary>回执原文（已脱敏 · ${safeReceiptText.length} 字）</summary>
+                        <pre class="code-box tr-raw-pre">${escapeHtml(safeReceiptText)}</pre>
                       </details>`
                     : ""
                 }
-                ${(() => {
-                  const rawFailInfo = getTaskFailureInfo(t);
-                  if (!t.error_message && !rawFailInfo) return "";
-                  const msg = rawFailInfo?.summary || t.error_message || "";
-                  const cls = rawFailInfo?.isCapacityBlocked ? "pill-warning" : "tr-raw-err";
-                  const detail = rawFailInfo?.error_text && rawFailInfo.error_text !== msg
-                    ? `<details class="tr-subfold" style="margin-top:4px"><summary>脱敏报错原文</summary><pre class="code-box tr-raw-pre">${escapeHtml(rawFailInfo.error_text)}</pre></details>`
-                    : "";
-                  return `<div class="${rawFailInfo?.isCapacityBlocked ? "tr-action-body" : cls}">${rawFailInfo?.isCapacityBlocked ? `<span class="pill pill-warning" style="margin-right:6px">${escapeHtml(rawFailInfo.label)}</span>` : "错误："}${escapeHtml(msg)}${detail}</div>`;
-                })()}
+                ${
+                  safeReceiptData
+                    ? `<details class="tr-subfold">
+                        <summary>结构化回执数据（已脱敏）</summary>
+                        <pre class="code-box tr-raw-pre">${escapeHtml(safeReceiptData)}</pre>
+                      </details>`
+                    : ""
+                }
+                ${
+                  rawFailInfo || safeErrorText
+                    ? `<div class="${rawFailInfo?.isCapacityBlocked ? "tr-failure-box is-warn" : "tr-raw-err"}">
+                        <div class="${rawFailInfo?.isCapacityBlocked ? "tr-failure-summary" : ""}">${rawFailInfo?.isCapacityBlocked || rawFailInfo?.isAuthExpired ? `<span class="pill ${rawFailInfo.isCapacityBlocked ? "pill-warning" : "pill-danger"}" style="margin-right:6px">${escapeHtml(rawFailInfo.label)}</span>` : ""}${escapeHtml(rawFailInfo ? rawFailInfo.summary : `错误：${safeErrorText}`)}</div>
+                        ${rawFailInfo?.suggestion ? `<div class="tr-failure-suggestion">${escapeHtml(rawFailInfo.suggestion)}</div>` : ""}
+                        ${showRawEvidence ? renderRedactedEvidenceFold(rawEvidence, { label: "查看脱敏报错原文" }) : ""}
+                      </div>`
+                    : ""
+                }
+                ${
+                  safeSchemaErrors.length
+                    ? `<details class="tr-subfold">
+                        <summary>格式校验问题（${safeSchemaErrors.length}）</summary>
+                        <pre class="code-box tr-raw-pre">${escapeHtml(safeSchemaErrors.join("\n"))}</pre>
+                      </details>`
+                    : ""
+                }
                 ${allAtts.length ? renderAttachmentsBar(allAtts) : ""}
                 ${
                   Array.isArray(t.messages) && t.messages.length
                     ? `<details class="tr-subfold">
-                        <summary>底层消息流（${t.messages.length}）</summary>
+                        <summary>底层消息流（已脱敏 · ${t.messages.length}）</summary>
                         <div class="tr-raw-msgs">
                           ${t.messages
                             .map(
-                              (m) => `<div class="tr-raw-msg"><span class="tag-subtle">${escapeHtml(m.kind)}</span> <span>${escapeHtml(m.from_node || "")}</span>: <span>${escapeHtml(String(m.body || "").slice(0, 400))}</span></div>`
+                              (m) => `<div class="tr-raw-msg"><span class="tag-subtle">${escapeHtml(m.kind)}</span> <span>${escapeHtml(m.from_node || "")}</span>: <span>${escapeHtml(redactSensitiveDisplayText(String(m.body || "")).slice(0, 400))}</span></div>`
                             )
                             .join("")}
                         </div>

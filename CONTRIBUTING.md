@@ -10,7 +10,7 @@
 - `src/store/`：`HubStore`（`node:sqlite` + WAL，14 张表）与文件中转。
 - `src/cli/`：安装初始化、自启、自更新、公网暴露与 `doctor`。
 - `src/client/`：`DeviceDaemon`、`AgentDaemon`、网关客户端与收件箱。
-- `src/web/`：零构建 Web 控制台（`首页概览`、`Agent 与电脑`、`任务记录`、`定时任务`）。
+- `src/web/`：零构建 Web 控制台（`首页`、`助手与电脑`、`任务记录`、`自动化`）。
 - `src/templates/`：15 套云端 / 桌面端单轨接入模板（`src/core/templates.mjs` 只是兼容重导出）。
 - `docs/`：架构、配置、A2A 规范、生态清单与社区部署参考。**`docs/standard.md` 是协议标准**；实现与标准冲突时先改标准、再改实现，并在 `CHANGELOG.md` 记一笔。
 - `tests/`：内置 `node:test` 测试（不要加 Jest / Mocha / Vitest，也不要加 `devDependencies`）。
