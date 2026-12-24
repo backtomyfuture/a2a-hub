@@ -423,24 +423,56 @@ export function splitAttachmentsByRole(attachments, fallbackRole = "user_input")
   return { userInput, deliverables, workerArtifacts, internalHandoffs };
 }
 
-// 统一解析成员/设备/控制器称呼：设备 Worker 保留「设备名 · 成员名」前缀，控制器解析为友好名，绝不向页面泄漏原始 ctl_* ID。
-function getActorDisplayName(actorId, agentMap, controllerMap = null) {
-  if (!actorId) return "未知成员";
-  if (actorId === "owner") return "我";
-  if (actorId === "console") return "控制台";
-  const ctl = controllerMap instanceof Map ? controllerMap.get(actorId) : controllerMap?.[actorId];
-  if (ctl) return ctl.name || "外部控制台";
-  if (String(actorId).startsWith("ctl_")) return "外部控制台";
-  const ag = agentMap instanceof Map ? agentMap.get(actorId) : agentMap?.[actorId];
+// 全站统一发起人/成员/设备/控制端展示映射（供 utils.js 与视图模型共用，避免两处文案分叉）。
+export const SPECIAL_ACTOR_LABELS = Object.freeze({
+  owner: "我",
+  console: "控制台",
+  hub: "中台",
+  "hub:cron": "定时触发",
+  "hub:event": "事件触发",
+  "hub-stale-reaper": "系统超时检测",
+  "hub-approval-timeout": "审批超时处理",
+});
+
+export function formatActorDisplayName(
+  actorId,
+  agentMap = null,
+  controllerMap = null,
+  { emptyLabel = "我", maskUnknownController = false } = {}
+) {
+  const raw = String(actorId ?? "").trim();
+  if (!raw) return emptyLabel;
+  if (Object.prototype.hasOwnProperty.call(SPECIAL_ACTOR_LABELS, raw)) {
+    return SPECIAL_ACTOR_LABELS[raw];
+  }
+  const ctl = controllerMap && typeof controllerMap.get === "function"
+    ? controllerMap.get(raw)
+    : controllerMap?.[raw];
+  if (ctl) {
+    const ctlName = String(ctl.name || "").trim();
+    if (ctlName) return ctlName;
+    return maskUnknownController ? "外部控制台" : raw;
+  }
+  if (maskUnknownController && raw.startsWith("ctl_")) return "外部控制台";
+  const ag = agentMap && typeof agentMap.get === "function"
+    ? agentMap.get(raw)
+    : agentMap?.[raw];
   if (ag) {
-    const name = ag.name || actorId;
-    const dev = ag.device_name || ag.device_id || "";
-    if ((ag.kind === "device-worker" || dev) && dev && !String(name).startsWith(`${dev} · `)) {
+    const name = String(ag.name || raw).trim();
+    const dev = String(ag.device_name || ag.device_id || "").trim();
+    if ((ag.kind === "device-worker" || dev) && dev && !name.startsWith(`${dev} · `)) {
       return `${dev} · ${name}`;
     }
     return name;
   }
-  return actorId;
+  return raw;
+}
+
+function getActorDisplayName(actorId, agentMap, controllerMap = null) {
+  return formatActorDisplayName(actorId, agentMap, controllerMap, {
+    emptyLabel: "未知成员",
+    maskUnknownController: true,
+  });
 }
 
 function formatTaskProgressText(progress) {
@@ -747,7 +779,15 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
     }
   }
 
-  const isScheduled = Boolean(th?.is_scheduled);
+  const isEvent = Boolean(th?.is_event);
+  const isCron = Boolean(th?.is_cron);
+  const isScheduled = Boolean(th?.is_scheduled || isCron || isEvent);
+  // 仅依据服务端可信调度元数据生成轻标识，绝不根据标题前缀猜测；
+  // 已有显式 is_cron / is_event 字段时按真实归属展示，不把未知继承 schedule_id 强行归为「定时」。
+  const hasExplicitKind = th?.is_cron !== undefined || th?.is_event !== undefined;
+  const originBadges = [];
+  if (isCron || (!hasExplicitKind && isScheduled && !isEvent)) originBadges.push("定时");
+  if (isEvent) originBadges.push("事件");
   const isRoutineScheduled = isScheduled && (overallStatus === "completed" || overallStatus === "stopped");
   const agents = [...new Set((Array.isArray(th?.agents) ? th.agents : []).filter(Boolean))];
 
@@ -765,6 +805,9 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
     statusDotTone,
     subtitle,
     isScheduled,
+    isCron,
+    isEvent,
+    originBadges,
     isRoutineScheduled,
     isActive,
     pendingCount,
@@ -775,21 +818,28 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
   };
 }
 
-// 构建左侧列表完整视图模型：4 个筛选 Tab（全部/进行中/待处理/异常）+ 定时记录折叠栏。
-export function buildThreadListModel(threads, { filter = "all", agentMap = null, controllerMap = null, scheduledSummary = null } = {}) {
+// 构建左侧列表视图模型：4 个筛选 Tab（全部/进行中/待处理/异常）。
+// 「全部」包含手动、定时、事件触发的正常完成、已停止和异常记录，不再折叠排除例行完成的自动化；
+// 首页仍可通过 item.isRoutineScheduled 过滤例行完成记录。
+export function buildThreadListModel(
+  threads,
+  {
+    filter = "all",
+    agentMap = null,
+    controllerMap = null,
+    attentionHasMore = false,
+  } = {}
+) {
   const allItems = (Array.isArray(threads) ? threads : []).map((th) => buildThreadListItem(th, { agentMap, controllerMap }));
 
-  const mainAll = allItems.filter((item) => !item.isRoutineScheduled);
-  const routineScheduled = allItems.filter((item) => item.isRoutineScheduled);
-
   const counts = {
-    all: mainAll.length,
+    all: allItems.length,
     active: allItems.filter((item) => item.overallStatus === "active").length,
     pending: allItems.filter((item) => item.overallStatus === "pending").length,
     abnormal: allItems.filter((item) => item.overallStatus === "abnormal").length,
   };
 
-  let visibleItems = mainAll;
+  let visibleItems = allItems;
   if (filter === "active") {
     visibleItems = allItems.filter((item) => item.overallStatus === "active");
   } else if (filter === "pending") {
@@ -798,25 +848,11 @@ export function buildThreadListModel(threads, { filter = "all", agentMap = null,
     visibleItems = allItems.filter((item) => item.overallStatus === "abnormal");
   }
 
-  const hasExactTodayCount =
-    scheduledSummary?.today_ok_count !== undefined && scheduledSummary?.today_ok_count !== null;
-  const todayOkCount = hasExactTodayCount ? Number(scheduledSummary.today_ok_count) : null;
-  const abnormalScheduledCount = Number(
-    scheduledSummary?.abnormal_count ??
-      allItems.filter((item) => item.isScheduled && (item.overallStatus === "abnormal" || item.overallStatus === "pending")).length
-  );
-
   return {
     filter,
     counts,
+    attentionHasMore: Boolean(attentionHasMore),
     visibleItems,
-    routineScheduled,
-    scheduledBar: {
-      show: filter === "all" && (routineScheduled.length > 0 || (todayOkCount !== null && todayOkCount > 0)),
-      todayOkCount,
-      routineCount: routineScheduled.length,
-      abnormalCount: abnormalScheduledCount,
-    },
   };
 }
 

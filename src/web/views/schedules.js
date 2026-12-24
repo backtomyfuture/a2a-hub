@@ -25,14 +25,16 @@ export { buildEdgeQuickSnippets, slugifyScheduleId };
 
 const SCHEDULE_FILTERS = [
   { id: "all", label: "全部" },
-  { id: "abnormal", label: "异常" },
-  { id: "notify_failed", label: "通知未送达" },
-  { id: "hub", label: "按时间运行" },
-  { id: "event", label: "事件触发" },
-  { id: "edge", label: "助手自己管理" },
-  { id: "paused", label: "已暂停" },
-  { id: "muted", label: "已静音" },
+  { id: "attention", label: "需关注" },
+  { id: "disabled", label: "已暂停或静音" },
 ];
+
+export function normalizeScheduleFilter(rawFilter) {
+  const f = String(rawFilter || "").trim().toLowerCase();
+  if (f === "attention" || f === "abnormal" || f === "notify_failed") return "attention";
+  if (f === "disabled" || f === "paused" || f === "muted") return "disabled";
+  return "all";
+}
 
 export function isSchedulePanelOpen() {
   return Boolean(store.selectedScheduleKey || store.showScheduleModal);
@@ -141,15 +143,14 @@ function matchesScheduleSearch(sch, rawQuery, agentMap, deviceMap) {
   return parts.filter(Boolean).join(" ").toLowerCase().includes(query);
 }
 
+function needsAttentionSchedule(sch) {
+  return isAbnormal(sch) || isScheduleNotifyDeliveryIssue(sch);
+}
+
 function matchesScheduleFilter(sch, filter) {
-  if (filter === "abnormal") return isAbnormal(sch);
-  if (filter === "notify_failed") return isScheduleNotifyDeliveryIssue(sch);
-  if (filter === "hub") return sch.driver === "hub" && !isEventSchedule(sch);
-  if (filter === "event") return isEventSchedule(sch);
-  if (filter === "edge") return sch.driver !== "hub";
-  if (filter === "paused") return sch.driver === "hub" && !sch.enabled;
-  if (filter === "muted") return sch.driver !== "hub" && !sch.enabled;
-  if (filter === "healthy") return sch.health === "healthy" || sch.health === "running";
+  const norm = normalizeScheduleFilter(filter);
+  if (norm === "attention") return needsAttentionSchedule(sch);
+  if (norm === "disabled") return !sch.enabled;
   return true;
 }
 
@@ -161,17 +162,31 @@ function computeFilterCounts(searchedSchedules) {
   return counts;
 }
 
+function renderGroupHealthPills(items) {
+  const failing = items.filter((s) => s.health === "failing").length;
+  const missed = items.filter((s) => s.health === "missed").length;
+  const attention = items.filter((s) => s.health === "attention").length;
+  const notifyFail = items.filter(isScheduleNotifyDeliveryIssue).length;
+  return [
+    failing ? `<span class="pill pill-danger">${failing} 项执行失败</span>` : "",
+    missed ? `<span class="pill pill-danger">${missed} 项超时未报</span>` : "",
+    attention ? `<span class="pill pill-warning">${attention} 项待介入</span>` : "",
+    notifyFail ? `<span class="pill pill-warning">${notifyFail} 项通知未送达</span>` : "",
+  ].join("");
+}
+
 function renderFilterChipsHtml(activeFilter, counts) {
+  const norm = normalizeScheduleFilter(activeFilter);
   return SCHEDULE_FILTERS.map((item) => {
     const cnt = counts[item.id] ?? 0;
-    const isErrChip = item.id === "abnormal" && cnt > 0;
+    const isErrChip = item.id === "attention" && cnt > 0;
     return `
       <button
         type="button"
-        class="filter-chip auto-filter-chip ${activeFilter === item.id ? "active" : ""}"
+        class="filter-chip auto-filter-chip ${norm === item.id ? "active" : ""}"
         data-sch-filter="${item.id}"
       >
-        ${escapeHtml(item.label)}<span class="auto-filter-count ${isErrChip && activeFilter !== item.id ? "seg-err-count" : ""}" data-sch-filter-count="${item.id}">${cnt}</span>
+        ${escapeHtml(item.label)}<span class="auto-filter-count ${isErrChip && norm !== item.id ? "seg-err-count" : ""}" data-sch-filter-count="${item.id}">${cnt}</span>
       </button>
     `;
   }).join("");
@@ -213,7 +228,7 @@ function renderLastOutcomeText(sch) {
       : delivery?.reason
         ? stripMarkdown(String(delivery.reason)).slice(0, 60)
         : "";
-    return `<span class="auto-fact-warn">已完成，${escapeHtml(badge.label)}${errPart ? ` · ${escapeHtml(errPart)}` : ""}${lastAtText ? ` · ${escapeHtml(lastAtText)}` : ""}</span>`;
+    return `<span class="auto-fact-warn">已完成，${escapeHtml(badge.label)}${errPart ? ` · ${escapeHtml(errPart)}` : ""}${lastAtText ? ` · ${escapeHtml(lastAtText)}` : ""}（请查看结果或检查通知渠道，无需重复执行）</span>`;
   }
   if (sch.health === "running") {
     return `<span>正在执行${lastAtText ? `（开始于 ${escapeHtml(lastAtText)}）` : ""}</span>`;
@@ -349,9 +364,9 @@ function renderScheduleRow(sch, agentMap) {
         </div>
 
         <div class="auto-row-facts">
-          <div class="auto-fact-line">
+          <div class="auto-fact-line is-result">
             <span class="auto-fact-label">上次结果</span>
-            ${renderLastOutcomeText(sch)}
+            <span class="auto-fact-body">${renderLastOutcomeText(sch)}</span>
           </div>
           <div class="auto-fact-line">
             <span class="auto-fact-label" ${isEvent ? `title="${escapeHtml(rawPeriodTip)}"` : ""}>${nextLabel}</span>
@@ -385,7 +400,7 @@ function renderScheduleRow(sch, agentMap) {
           data-sch-toggle-btn="${escapeHtml(key)}"
           data-next-enabled="${sch.enabled ? "0" : "1"}"
           title="${escapeHtml(isEdge ? (sch.enabled ? "仅静默中台的逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知" : "恢复中台的逾期提醒；助手任务本身一直在执行，失败仍可能触发通知") : (sch.enabled ? "暂停此中台任务的后续运行" : "恢复此中台任务的后续运行"))}"
-        >${sch.enabled ? (isEdge ? "关闭异常提醒" : "暂停运行") : (isEdge ? "恢复异常提醒" : "恢复运行")}</button>
+        >${sch.enabled ? (isEdge ? "关闭逾期提醒" : "暂停运行") : (isEdge ? "恢复逾期提醒" : "恢复运行")}</button>
       </div>
     </div>
   `;
@@ -393,7 +408,6 @@ function renderScheduleRow(sch, agentMap) {
 
 function renderCollapsibleDeviceSection(id, title, deviceObj, items, agentMap, collapsedSet) {
   const isCollapsed = collapsedSet.has(id);
-  const abnormalCnt = items.filter(isAbnormal).length;
   return `
     <div class="device-node-card sch-device-group auto-device-card" data-sch-device-card="${escapeHtml(id)}">
       <div class="device-node-head">
@@ -414,7 +428,7 @@ function renderCollapsibleDeviceSection(id, title, deviceObj, items, agentMap, c
           </div>
         </div>
         <div class="row" style="gap:8px;flex-shrink:0">
-          ${abnormalCnt ? `<span class="pill pill-danger">${abnormalCnt} 项异常</span>` : ""}
+          ${renderGroupHealthPills(items)}
           <span class="muted" style="font-size:12px">${items.length} 项</span>
         </div>
       </div>
@@ -434,8 +448,6 @@ function renderSchedulesByThreeGroups(filtered, devices, agentMap, collapsedSet)
   const sections = [];
 
   if (hubItems.length) {
-    const hubAbnormal = hubItems.filter(isAbnormal).length;
-    const hubNotifyFail = hubItems.filter(isScheduleNotifyDeliveryIssue).length;
     sections.push(`
       <section class="card schedule-group sch-hub-section auto-group-card">
         <header class="schedule-group-head auto-group-head row-between">
@@ -445,8 +457,7 @@ function renderSchedulesByThreeGroups(filtered, devices, agentMap, collapsedSet)
             <span class="muted" style="font-size:12px">由中台到点主动发起</span>
           </div>
           <div class="auto-group-meta">
-            ${hubAbnormal ? `<span class="pill pill-danger">${hubAbnormal} 项异常</span>` : ""}
-            ${hubNotifyFail ? `<span class="pill pill-warning">${hubNotifyFail} 项通知未送达</span>` : ""}
+            ${renderGroupHealthPills(hubItems)}
             <span class="muted" style="font-size:12px">${hubItems.length} 项</span>
           </div>
         </header>
@@ -458,8 +469,6 @@ function renderSchedulesByThreeGroups(filtered, devices, agentMap, collapsedSet)
   }
 
   if (eventItems.length) {
-    const eventAbnormal = eventItems.filter(isAbnormal).length;
-    const eventNotifyFail = eventItems.filter(isScheduleNotifyDeliveryIssue).length;
     const eventPending = eventItems
       .filter((x) => x.enabled)
       .reduce((sum, x) => sum + Math.max(0, Number(x.pending_hooks_count || 0)), 0);
@@ -475,8 +484,7 @@ function renderSchedulesByThreeGroups(filtered, devices, agentMap, collapsedSet)
           </div>
           <div class="auto-group-meta">
             ${showHeaderPending ? `<span class="sch-pending-badge">排队 ${eventPending} 条</span>` : ""}
-            ${eventAbnormal ? `<span class="pill pill-danger">${eventAbnormal} 项异常</span>` : ""}
-            ${eventNotifyFail ? `<span class="pill pill-warning">${eventNotifyFail} 项通知未送达</span>` : ""}
+            ${renderGroupHealthPills(eventItems)}
             <span class="muted" style="font-size:12px">${eventItems.length} 项</span>
           </div>
         </header>
@@ -488,7 +496,6 @@ function renderSchedulesByThreeGroups(filtered, devices, agentMap, collapsedSet)
   }
 
   if (edgeItems.length) {
-    const edgeAbnormal = edgeItems.filter(isAbnormal).length;
     const deviceMap = new Map(devices.map((d) => [d.id, d]));
     const byDevice = new Map();
     const cloudEdge = [];
@@ -529,7 +536,7 @@ function renderSchedulesByThreeGroups(filtered, devices, agentMap, collapsedSet)
             <span class="muted" style="font-size:12px">助手按自身定时运行；关闭提醒仅静默逾期提醒，不会停止任务，失败仍可能触发通知</span>
           </div>
           <div class="auto-group-meta">
-            ${edgeAbnormal ? `<span class="pill pill-danger">${edgeAbnormal} 项异常</span>` : ""}
+            ${renderGroupHealthPills(edgeItems)}
             <span class="muted" style="font-size:12px">${edgeItems.length} 项</span>
           </div>
         </header>
@@ -634,7 +641,13 @@ function bindScheduleListEvents(listRoot, schedules, container, refreshFn, syncL
       const ctxId = btn.getAttribute("data-sch-result-ctx") || "";
       const key = btn.getAttribute("data-sch-view-result");
       if (ctxId) {
-        setState({ activeTab: "threads", selectedThreadId: ctxId, selectedThreadDetail: null });
+        setState({
+          activeTab: "threads",
+          threadFilter: "all",
+          threadSearch: "",
+          selectedThreadId: ctxId,
+          selectedThreadDetail: null,
+        });
         return;
       }
       setState({
@@ -741,7 +754,7 @@ export function renderSchedulesView(container, refreshFn) {
   const agentMap = new Map(agents.map((a) => [a.id, a]));
   const deviceMap = new Map(devices.map((d) => [d.id, d]));
 
-  const filter = store.scheduleFilter || "all";
+  const filter = normalizeScheduleFilter(store.scheduleFilter);
   const rawQuery = store.scheduleSearch || "";
   const collapsedSet = new Set(Array.isArray(store.collapsedScheduleDeviceIds) ? store.collapsedScheduleDeviceIds : []);
   const searched = schedules.filter((sch) => matchesScheduleSearch(sch, rawQuery, agentMap, deviceMap));
@@ -778,7 +791,7 @@ export function renderSchedulesView(container, refreshFn) {
     const curDevices = curState.devices || [];
     const curAgentMap = new Map(curAgents.map((a) => [a.id, a]));
     const curDeviceMap = new Map(curDevices.map((d) => [d.id, d]));
-    const curFilter = store.scheduleFilter || "all";
+    const curFilter = normalizeScheduleFilter(store.scheduleFilter);
     const curQuery = store.scheduleSearch || "";
     const curCollapsed = new Set(Array.isArray(store.collapsedScheduleDeviceIds) ? store.collapsedScheduleDeviceIds : []);
 
@@ -789,7 +802,7 @@ export function renderSchedulesView(container, refreshFn) {
       if (cntEl) {
         const cnt = nextCounts[item.id] ?? 0;
         cntEl.textContent = String(cnt);
-        cntEl.classList?.toggle?.("seg-err-count", item.id === "abnormal" && cnt > 0 && curFilter !== "abnormal");
+        cntEl.classList?.toggle?.("seg-err-count", item.id === "attention" && cnt > 0 && curFilter !== "attention");
       }
     }
 
@@ -809,7 +822,7 @@ export function renderSchedulesView(container, refreshFn) {
 
   container.querySelectorAll("[data-sch-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      setState({ scheduleFilter: btn.getAttribute("data-sch-filter") });
+      setState({ scheduleFilter: normalizeScheduleFilter(btn.getAttribute("data-sch-filter")) });
     });
   });
 

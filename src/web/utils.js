@@ -1,5 +1,6 @@
 import { api } from "./api.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
+import { formatActorDisplayName } from "./thread-view-model.js";
 
 export { escapeHtml };
 
@@ -186,26 +187,10 @@ export function buildControllerMap(stateOrList) {
 }
 
 export function actorDisplayName(nodeId, agentMap = null, controllerMap = null) {
-  const raw = String(nodeId || "").trim();
-  if (!raw || raw === "owner") return "我";
-  if (raw === "hub") return "中台";
-  if (raw === "hub-stale-reaper") return "系统超时检测";
-  if (raw === "hub-approval-timeout") return "审批超时处理";
-  if (agentMap && typeof agentMap.get === "function") {
-    const ag = agentMap.get(raw);
-    if (ag) {
-      const label = agentDisplayName(ag, raw);
-      if (label) return label;
-    }
-  }
-  if (controllerMap && typeof controllerMap.get === "function") {
-    const ctl = controllerMap.get(raw);
-    if (ctl) {
-      const label = String(ctl.name || "").trim();
-      if (label) return label;
-    }
-  }
-  return raw;
+  return formatActorDisplayName(nodeId, agentMap, controllerMap, {
+    emptyLabel: "我",
+    maskUnknownController: false,
+  });
 }
 
 export function messageKindLabel(kind) {

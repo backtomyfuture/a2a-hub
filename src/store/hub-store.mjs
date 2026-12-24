@@ -2673,7 +2673,7 @@ export class HubStore {
     if (!ids.length) return [];
     const placeholders = ids.map(() => "?").join(",");
     const rows = this.stmt(`
-      SELECT id, context_id, schedule_id, playbook_id, playbook_name, status, current_step_index, steps_json, created_at, updated_at
+      SELECT id, context_id, schedule_id, from_node, playbook_id, playbook_name, status, current_step_index, steps_json, created_at, updated_at
       FROM workflow_runs
       WHERE context_id IN (${placeholders})
       ORDER BY CASE WHEN status IN ('running', 'waiting_confirm', 'paused_error') THEN 0 ELSE 1 END ASC,
@@ -2687,6 +2687,7 @@ export class HubStore {
         id: row.id,
         context_id: row.context_id,
         schedule_id: row.schedule_id ?? null,
+        from_node: row.from_node || "",
         playbook_id: row.playbook_id ?? null,
         playbook_name: row.playbook_name || "",
         status: row.status,

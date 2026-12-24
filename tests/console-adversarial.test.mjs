@@ -702,7 +702,7 @@ test("G2 自管项是提醒开关、中台项是暂停开关，文字可见且�
     const st = await state();
 
     const only = (id) => textOf(renderSchedules({ ...st, schedules: st.schedules.filter((s) => s.id === id) }));
-    assert.match(only("self"), /关闭异常提醒/);
+    assert.match(only("self"), /关闭逾期提醒/);
     assert.doesNotMatch(only("self"), /暂停运行/);
     assert.match(only("hubjob"), /暂停运行/);
     assert.doesNotMatch(only("evt"), /等待事件推送|等待触发/);

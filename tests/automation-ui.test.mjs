@@ -323,12 +323,16 @@ test("PR1 列表：去 KPI 与分组切换、三固定分组、空组隐藏、�
   const idxEdge = html.indexOf("助手自己管理");
   assert.ok(idxHub >= 0 && idxEvent > idxHub && idxEdge > idxEvent);
 
-  // 筛选芯片区分已暂停与已静音，并包含数量
+  // 顶部仅保留 3 个筛选芯片（全部 / 需关注 / 已暂停或静音），计数随搜索联动
   assert.match(html, /data-sch-filter="all"[^>]*>[\s\S]*?data-sch-filter-count="all">7</);
-  assert.match(html, /data-sch-filter="abnormal"[^>]*>[\s\S]*?data-sch-filter-count="abnormal">0</);
-  assert.match(html, /data-sch-filter="notify_failed"[^>]*>[\s\S]*?data-sch-filter-count="notify_failed">1</);
-  assert.match(html, /data-sch-filter="paused"[^>]*>[\s\S]*?data-sch-filter-count="paused">2</);
-  assert.match(html, /data-sch-filter="muted"[^>]*>[\s\S]*?data-sch-filter-count="muted">1</);
+  assert.match(html, /data-sch-filter="attention"[^>]*>[\s\S]*?data-sch-filter-count="attention">1</);
+  assert.match(html, /data-sch-filter="disabled"[^>]*>[\s\S]*?data-sch-filter-count="disabled">3</);
+  assert.equal(html.includes('data-sch-filter="notify_failed"'), false);
+  assert.equal(html.includes('data-sch-filter="paused"'), false);
+  assert.equal(html.includes('data-sch-filter="muted"'), false);
+  assert.equal(html.includes('data-sch-filter="hub"'), false);
+  assert.equal(html.includes('data-sch-filter="event"'), false);
+  assert.equal(html.includes('data-sch-filter="edge"'), false);
 
   // 默认行去掉步骤数/提醒规则/协作类型/sparkline 噪音
   assert.equal(html.includes("2 步 + 收尾"), false);
@@ -343,11 +347,11 @@ test("PR1 列表：去 KPI 与分组切换、三固定分组、空组隐藏、�
   const eventHead = html.match(/<header[^>]*sch-event-head[^>]*>[\s\S]*?<\/header>/)?.[0] || "";
   assert.equal(eventHead.includes("排队"), false, "暂停事件的遗留待派不得混入活跃头部排队数");
 
-  // 中台用暂停运行/恢复运行；自管保留「关闭异常提醒」按钮并如实说明仅静默逾期提醒、失败仍可能触发通知；预期上报不写成下次运行
+  // 中台用暂停运行/恢复运行；自管使用「关闭逾期提醒 / 恢复逾期提醒」并如实说明仅静默逾期提醒、失败仍可能触发通知；预期上报不写成下次运行
   assert.ok(html.includes("暂停运行"));
   assert.ok(html.includes("恢复运行"));
-  assert.ok(html.includes("关闭异常提醒"));
-  assert.ok(html.includes("恢复异常提醒"));
+  assert.ok(html.includes("关闭逾期提醒"));
+  assert.ok(html.includes("恢复逾期提醒"));
   assert.ok(html.includes("已关闭逾期提醒"));
   assert.ok(html.includes("任务仍会自己执行"));
   assert.ok(html.includes("失败仍可能触发通知"));
@@ -365,12 +369,26 @@ test("PR1 列表：去 KPI 与分组切换、三固定分组、空组隐藏、�
   assert.ok(notifyFailBlock.includes("btn-subtle-rerun"));
   assert.equal(notifyFailBlock.includes("is-fail"), false, "推送失败不得标成执行失败红点");
 
-  // 空组隐藏：仅筛选已静音时只显示「助手自己管理」
+  // 旧筛选 muted 映射到 disabled（包含已暂停与已静音三组）
   setState({ scheduleFilter: "muted" });
   renderSchedulesView(el, async () => {});
-  assert.equal(el.innerHTML.includes("sch-hub-section"), false);
-  assert.equal(el.innerHTML.includes("sch-event-section"), false);
+  assert.ok(el.innerHTML.includes("sch-hub-section"));
+  assert.ok(el.innerHTML.includes("sch-event-section"));
   assert.ok(el.innerHTML.includes("sch-edge-section"));
+  assert.equal(el.innerHTML.includes("跨电脑晨间巡检"), false);
+  assert.equal(el.innerHTML.includes("日报生成（推送故障）"), false);
+  assert.ok(el.innerHTML.includes("暂停中的中台任务"));
+  assert.ok(el.innerHTML.includes("已暂停事件触发"));
+  assert.ok(el.innerHTML.includes("助手自管静音任务"));
+
+  // 旧筛选 abnormal / notify_failed 映射到 attention，仅显示需关注项（同一配置只计一次）
+  setState({ scheduleFilter: "notify_failed" });
+  renderSchedulesView(el, async () => {});
+  assert.ok(el.innerHTML.includes("sch-hub-section"));
+  assert.equal(el.innerHTML.includes("sch-event-section"), false);
+  assert.equal(el.innerHTML.includes("sch-edge-section"), false);
+  assert.ok(el.innerHTML.includes("日报生成（推送故障）"));
+  assert.ok(el.innerHTML.includes("无需重复执行"));
 });
 
 test("PR1 搜索与计数一致：多步关联电脑命中、筛选计数随搜索联动、不搜索密钥", () => {
@@ -383,7 +401,7 @@ test("PR1 搜索与计数一致：多步关联电脑命中、筛选计数随搜�
   });
 
   const countEls = new Map();
-  for (const id of ["all", "abnormal", "notify_failed", "hub", "event", "edge", "paused", "muted"]) {
+  for (const id of ["all", "attention", "disabled"]) {
     countEls.set(id, makeFakeEl({ tagName: "SPAN" }));
   }
   const listRegion = makeFakeEl({ tagName: "DIV" });
@@ -407,9 +425,9 @@ test("PR1 搜索与计数一致：多步关联电脑命中、筛选计数随搜�
   assert.ok(listRegion.innerHTML.includes("跨电脑晨间巡检"));
   assert.equal(listRegion.innerHTML.includes("日报生成（推送故障）"), false);
   assert.equal(countEls.get("all").textContent, "1");
-  assert.equal(countEls.get("hub").textContent, "1");
-  assert.equal(countEls.get("event").textContent, "0");
-  assert.equal(countEls.get("edge").textContent, "0");
+  assert.equal(countEls.get("attention").textContent, "0");
+  assert.equal(countEls.get("disabled").textContent, "0");
+  assert.ok(listRegion.innerHTML.includes(">1 项</span>"), "重绘后的分组头应显示筛选后数量");
 
   // 不得凭 secret 或 params 字段命中
   searchInput.value = "acme/demo";
@@ -544,7 +562,7 @@ test("PR1 抽屉：不补造缺失归属、推送失败横幅不诱导重跑、�
     assert.ok(host.innerHTML.includes("关闭后仅静默逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知"));
     assert.equal(host.innerHTML.includes("超时与失败提醒"), false, "自管抽屉不得承诺关闭失败提醒");
     assert.ok(host.innerHTML.includes("已关闭逾期提醒"));
-    assert.ok(host.innerHTML.includes("恢复异常提醒"));
+    assert.ok(host.innerHTML.includes("恢复逾期提醒"));
   } finally {
     globalThis.document = origDoc;
     api.getWorkflow = origGetWf;

@@ -233,6 +233,34 @@ export function cronToHumanState(cronExpr = "", intervalMin = 60) {
   return { ...base, freq: "custom", rawCron: raw };
 }
 
+function formatExplicitMonthDayCron(rawExpr) {
+  const expanded = MACRO_MAP[String(rawExpr || "").trim().toLowerCase()] || String(rawExpr || "").trim();
+  const fields = expanded.split(/\s+/);
+  if (fields.length !== 5) return "";
+  const [minF, hrF, domF, monF, dowF] = fields;
+  // 仅翻译星期字段不设限、分钟/小时/日期均为单一整数且月份为明确清单的表达式，避免误读复杂组合或星期受限规则。
+  if (dowF !== "*" || !/^\d+$/.test(minF) || !/^\d+$/.test(hrF) || !/^\d+$/.test(domF)) {
+    return "";
+  }
+  const m = Number(minF);
+  const h = Number(hrF);
+  const d = Number(domF);
+  if (m < 0 || m > 59 || h < 0 || h > 23 || d < 1 || d > 31) return "";
+  const months = [];
+  for (const seg of monF.split(",")) {
+    const part = seg.trim().toLowerCase();
+    if (!part) return "";
+    let monNum = NaN;
+    if (/^\d+$/.test(part)) monNum = Number(part);
+    else if (MONTH_ALIASES[part] !== undefined) monNum = MONTH_ALIASES[part];
+    if (!Number.isInteger(monNum) || monNum < 1 || monNum > 12) return "";
+    if (!months.includes(monNum)) months.push(monNum);
+  }
+  if (!months.length) return "";
+  months.sort((a, b) => a - b);
+  return `${months.join("、")} 月的 ${d} 日 ${pad2(h)}:${pad2(m)}`;
+}
+
 export function formatHumanSchedule(sch) {
   if (!sch || typeof sch !== "object") return "未设排期";
   if (sch.trigger_type === "event" || sch.task_template?.trigger?.type === "event") {
@@ -254,7 +282,11 @@ export function formatHumanSchedule(sch) {
     if (st.intervalUnit === "h") return `每 ${st.intervalVal} 小时`;
     return `每 ${st.intervalVal} 分钟`;
   }
-  return st.rawCron || "自定义排期";
+  const explicitLabel = formatExplicitMonthDayCron(st.rawCron);
+  if (explicitLabel) return explicitLabel;
+  const tz = String(sch.timezone || "").trim();
+  if (st.rawCron) return tz ? `${st.rawCron} · ${tz}` : st.rawCron;
+  return "自定义排期";
 }
 
 function replaceAliases(token, aliasMap) {

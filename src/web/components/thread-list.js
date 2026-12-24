@@ -1,4 +1,4 @@
-// 左侧任务记录列表组件：4 个筛选 Tab、极简双行卡片、全库搜索高亮与定时记录折叠栏。
+// 左侧任务记录列表组件：4 个筛选 Tab、极简双行卡片、可信来源轻标识、全库搜索高亮与游标加载更多。
 
 import { agentDisplayName, escapeHtml, formatRelativeTime } from "../utils.js";
 
@@ -46,6 +46,16 @@ function renderAvatarStack(visibleAgents = [], extraCount = 0) {
   `;
 }
 
+function renderOriginChips(originBadges = []) {
+  if (!Array.isArray(originBadges) || !originBadges.length) return "";
+  return originBadges
+    .map(
+      (label) =>
+        `<span class="tl-origin-chip${label === "事件" ? " is-event" : ""}">${escapeHtml(label)}</span>`
+    )
+    .join("");
+}
+
 function renderListCard(item, { selectedId = "", searchQuery = "", snippet = "", matchedTaskId = "" } = {}) {
   const active = item.context_id === selectedId;
   const dotCls = `tl-dot is-${item.statusDotTone || "gray"}`;
@@ -57,7 +67,8 @@ function renderListCard(item, { selectedId = "", searchQuery = "", snippet = "",
       data-select-thread="${escapeHtml(item.context_id)}"${dataTaskAttr}
     >
       <div class="tl-card-row1">
-        <span class="tl-title truncate">${searchQuery ? highlightText(item.title, searchQuery) : escapeHtml(item.title)}</span>
+        <span class="tl-title truncate" title="${escapeHtml(item.title)}">${searchQuery ? highlightText(item.title, searchQuery) : escapeHtml(item.title)}</span>
+        ${renderOriginChips(item.originBadges)}
         <span class="tl-time">${escapeHtml(formatRelativeTime(item.updated_at))}</span>
       </div>
       <div class="tl-card-row2">
@@ -72,18 +83,48 @@ function renderListCard(item, { selectedId = "", searchQuery = "", snippet = "",
   `;
 }
 
+function renderLoadMoreFooter({ isAttentionView, hasMore, loadingMore, loadedCount, error }) {
+  const parts = [];
+  if (error) {
+    parts.push(`
+      <div class="tl-load-more-wrap">
+        <div class="tl-load-more-meta" style="color:var(--danger)">加载失败：${escapeHtml(error)}</div>
+        <button type="button" class="btn btn-secondary btn-sm" data-thread-list-retry>重试加载</button>
+      </div>
+    `);
+  } else if (hasMore) {
+    const meta = isAttentionView
+      ? `还有更多记录（已加载 ${loadedCount} 个关注候选）`
+      : `已显示 ${loadedCount} 条，还有更多记录`;
+    parts.push(`
+      <div class="tl-load-more-wrap">
+        <div class="tl-load-more-meta">${escapeHtml(meta)}</div>
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          data-thread-load-more="${isAttentionView ? "attention" : "all"}"
+          ${loadingMore ? "disabled" : ""}
+        >${loadingMore ? "正在加载…" : isAttentionView ? "继续加载更多" : "加载更多"}</button>
+      </div>
+    `);
+  }
+  return parts.join("");
+}
+
 // 仅渲染列表结果区内部 HTML，供搜索输入与后端结果返回时局部更新，绝不销毁重建搜索框 DOM（保护中文 IME 组词）。
 export function renderThreadListBody({
   listModel,
   selectedThreadId = "",
   searchQuery = "",
   searchState = null,
-  scheduledExpanded = false,
-  page = 1,
-  pageSize = 30,
+  listStatus = null,
+  hasMore = false,
+  loadingMore = false,
+  loadedCount = 0,
+  isAttentionView = false,
   agentMap = null,
 } = {}) {
-  const { visibleItems, routineScheduled, scheduledBar, filter } = listModel;
+  const { visibleItems = [], filter = "all" } = listModel || {};
   const trimmedQuery = String(searchQuery || "").trim();
   const isSearching = Boolean(trimmedQuery);
 
@@ -130,6 +171,7 @@ export function renderThreadListBody({
             context_id: hit.context_id,
             title: hit.title || hit.context_id,
             updated_at: hit.updated_at,
+            originBadges: [],
             capacityBlockedBadge: isOnlyCapBlocked,
             authBlockedBadge: isOnlyAuthBlocked,
             statusDotTone:
@@ -160,16 +202,9 @@ export function renderThreadListBody({
         })
         .join("");
     }
-    // 后端全库搜索尚未返回或同步渲染时，先按本地已加载线程即时过滤，避免闪出「未找到」。
+    // 后端全库搜索尚未返回时，先按本地已加载线程即时过滤，避免闪出「未找到」。
     const qLower = trimmedQuery.toLowerCase();
-    const seen = new Set();
-    const pool = [];
-    for (const item of [...visibleItems, ...routineScheduled]) {
-      if (!item || seen.has(item.context_id)) continue;
-      seen.add(item.context_id);
-      pool.push(item);
-    }
-    const localHits = pool.filter((item) => {
+    const localHits = visibleItems.filter((item) => {
       const hay = [
         item.title,
         item.context_id,
@@ -183,21 +218,49 @@ export function renderThreadListBody({
       return hay.includes(qLower);
     });
     if (!localHits.length) {
-      return `<div class="tl-empty muted">未找到包含「${escapeHtml(trimmedQuery)}」的协作记录</div>`;
+      return `<div class="tl-empty muted">正在等待检索结果…</div>`;
     }
     return localHits
       .map((item) => renderListCard(item, { selectedId: selectedThreadId, searchQuery: trimmedQuery }))
       .join("");
   }
 
-  let bodyHtml = "";
-  const total = visibleItems.length;
-  const totalPages = Math.max(1, Math.ceil(total / pageSize));
-  const safePage = Math.min(Math.max(1, Number(page || 1)), totalPages);
-  const start = (safePage - 1) * pageSize;
-  const paged = visibleItems.slice(start, start + pageSize);
+  const isLoaded = listStatus ? Boolean(listStatus.loaded) : true;
+  const isLoading = Boolean(listStatus?.loading);
+  const loadErr = String(listStatus?.error || "");
+  const effectiveLoadedCount = Number.isFinite(Number(loadedCount)) && loadedCount > 0 ? loadedCount : visibleItems.length;
 
-  if (!paged.length) {
+  if (!isLoaded) {
+    if (loadErr && !isLoading) {
+      return `
+        <div class="tl-empty">
+          <div style="color:var(--danger);margin-bottom:8px">加载失败：${escapeHtml(loadErr)}</div>
+          <button type="button" class="btn btn-secondary btn-sm" data-thread-list-retry>重试加载</button>
+        </div>
+      `;
+    }
+    return `<div class="tl-empty muted">正在加载任务记录…</div>`;
+  }
+
+  if (!visibleItems.length) {
+    if (loadErr && !isLoading) {
+      return `
+        <div class="tl-empty">
+          <div style="color:var(--danger);margin-bottom:8px">加载失败：${escapeHtml(loadErr)}</div>
+          <button type="button" class="btn btn-secondary btn-sm" data-thread-list-retry>重试加载</button>
+        </div>
+      `;
+    }
+    // 关注候选尚有未加载游标时，严禁展示虚假的「当前没有…」空状态。
+    if (hasMore) {
+      const hint = isAttentionView
+        ? `已加载 ${effectiveLoadedCount} 个关注候选，当前批次未匹配到该分类，还有更多记录未读取。`
+        : "还有更多记录未读取。";
+      return `
+        <div class="tl-empty muted">${escapeHtml(hint)}</div>
+        ${renderLoadMoreFooter({ isAttentionView, hasMore, loadingMore, loadedCount: effectiveLoadedCount, error: loadErr })}
+      `;
+    }
     const emptyLabel =
       filter === "active"
         ? "当前没有进行中的协作"
@@ -206,55 +269,15 @@ export function renderThreadListBody({
           : filter === "abnormal"
             ? "当前没有需要关注的异常"
             : "暂无任务记录";
-    bodyHtml = `<div class="tl-empty muted">${emptyLabel}</div>`;
-  } else {
-    bodyHtml = paged
-      .map((item) => renderListCard(item, { selectedId: selectedThreadId }))
-      .join("");
-    if (totalPages > 1) {
-      bodyHtml += `
-        <div class="tl-pager">
-          <button type="button" class="btn btn-ghost btn-sm" data-thread-page="${safePage - 1}" ${safePage <= 1 ? "disabled" : ""}>上一页</button>
-          <span class="muted" style="font-size:12px">${safePage} / ${totalPages}</span>
-          <button type="button" class="btn btn-ghost btn-sm" data-thread-page="${safePage + 1}" ${safePage >= totalPages ? "disabled" : ""}>下一页</button>
-        </div>
-      `;
-    }
+    return `<div class="tl-empty muted">${emptyLabel}</div>`;
   }
 
-  if (scheduledBar?.show) {
-    // 仅在服务端明确提供今日精确计数时展示「今日」，否则诚实显示已折叠的常规记录条数。
-    const summaryText =
-      scheduledBar.todayOkCount !== null && scheduledBar.todayOkCount !== undefined && scheduledBar.todayOkCount > 0
-        ? `自动定时记录（今日 ${scheduledBar.todayOkCount} 条正常记录）`
-        : `自动定时记录（${scheduledBar.routineCount} 条常规记录）`;
-    bodyHtml += `
-      <div class="tl-scheduled-fold">
-        <div class="tl-scheduled-bar">
-          <button type="button" class="tl-scheduled-toggle" data-toggle-scheduled-fold>
-            <span>${scheduledExpanded ? "▾" : "▸"}</span>
-            <span class="truncate">${escapeHtml(summaryText)}</span>
-          </button>
-          <button type="button" class="btn btn-ghost btn-sm tl-scheduled-jump" data-jump-schedules>自动化</button>
-        </div>
-        ${
-          scheduledExpanded
-            ? `<div class="tl-scheduled-list">
-                ${
-                  routineScheduled.length
-                    ? routineScheduled
-                        .slice(0, 30)
-                        .map((item) => renderListCard(item, { selectedId: selectedThreadId }))
-                        .join("")
-                    : `<div class="tl-empty muted" style="padding:10px 8px">暂无已折叠的常规记录</div>`
-                }
-              </div>`
-            : ""
-        }
-      </div>
-    `;
-  }
-  return bodyHtml;
+  return (
+    visibleItems
+      .map((item) => renderListCard(item, { selectedId: selectedThreadId }))
+      .join("") +
+    renderLoadMoreFooter({ isAttentionView, hasMore, loadingMore, loadedCount: effectiveLoadedCount, error: loadErr })
+  );
 }
 
 export function renderThreadListSidebar({
@@ -262,17 +285,26 @@ export function renderThreadListSidebar({
   selectedThreadId = "",
   searchQuery = "",
   searchState = null,
-  scheduledExpanded = false,
-  page = 1,
-  pageSize = 30,
+  listStatus = null,
+  hasMore = false,
+  loadingMore = false,
+  loadedCount = 0,
+  isAttentionView = false,
+  hasNewUpdates = false,
   agentMap = null,
+  tabCounts = null,
+  tabCountsLoaded = true,
+  tabCountsHasMore = undefined,
+  tabCountsError = "",
 } = {}) {
-  const { counts, filter } = listModel;
+  const { counts = { all: 0, active: 0, pending: 0, abnormal: 0 }, filter = "all", attentionHasMore = false } = listModel || {};
+  const effectiveCounts = tabCounts || counts;
+  const effectiveTabHasMore = tabCountsHasMore !== undefined ? Boolean(tabCountsHasMore) : Boolean(attentionHasMore);
   const tabs = [
     { key: "all", label: "全部", count: counts.all },
-    { key: "active", label: "进行中", count: counts.active },
-    { key: "pending", label: "待处理", count: counts.pending },
-    { key: "abnormal", label: "异常", count: counts.abnormal },
+    { key: "active", label: "进行中", count: Number(effectiveCounts.active || 0) },
+    { key: "pending", label: "待处理", count: Number(effectiveCounts.pending || 0) },
+    { key: "abnormal", label: "异常", count: Number(effectiveCounts.abnormal || 0) },
   ];
 
   const trimmedQuery = String(searchQuery || "").trim();
@@ -282,11 +314,31 @@ export function renderThreadListSidebar({
     selectedThreadId,
     searchQuery,
     searchState,
-    scheduledExpanded,
-    page,
-    pageSize,
+    listStatus,
+    hasMore,
+    loadingMore,
+    loadedCount,
+    isAttentionView,
     agentMap,
   });
+
+  const renderTabBadge = (t) => {
+    if (t.key === "all") return "";
+    // 关注候选尚未加载完成前不得虚报为零，统一用「…」提示未完。
+    if (!tabCountsLoaded) {
+      const tip = tabCountsError ? `角标加载失败：${tabCountsError}` : "正在统计待关注记录";
+      return `<span class="tl-tab-count is-${t.key}" title="${escapeHtml(tip)}">…</span>`;
+    }
+    // 候选尚未读完前不得报精确总数；仅显示带「+」的下界提示，计数为 0 时用「…」提示未完。
+    if (effectiveTabHasMore) {
+      const label = t.count > 0 ? `${t.count}+` : "…";
+      return `<span class="tl-tab-count is-${t.key}" title="还有更多记录未加载，当前仅统计已加载候选">${escapeHtml(label)}</span>`;
+    }
+    if (t.count > 0) {
+      return `<span class="tl-tab-count is-${t.key}">${t.count}</span>`;
+    }
+    return "";
+  };
 
   return `
     <div class="tl-sidebar">
@@ -313,11 +365,14 @@ export function renderThreadListSidebar({
                 aria-selected="${filter === t.key ? "true" : "false"}"
               >
                 <span>${t.label}</span>
-                ${t.count > 0 && t.key !== "all" ? `<span class="tl-tab-count is-${t.key}">${t.count}</span>` : ""}
+                ${renderTabBadge(t)}
               </button>
             `
           )
           .join("")}
+      </div>
+      <div class="tl-updates-banner${hasNewUpdates ? "" : " hidden"}" data-thread-updates-banner role="status">
+        <button type="button" class="tl-updates-btn" data-thread-back-to-latest>有更新，回到最新</button>
       </div>
       <div class="tl-list-scroll" data-thread-list-scroll>
         ${bodyHtml}

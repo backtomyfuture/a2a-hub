@@ -561,14 +561,81 @@ export async function handleTaskRoutes(ctx) {
   if (method === "GET" && pathname === "/api/v1/threads") {
     if (actor.kind === "device") return sendError(res, 403, "forbidden", "forbidden");
     const leaderReadsAll = actor.kind === "owner" || actor.kind === "controller" || (actor.kind === "agent" && actor.role === "leader");
+    const isSummary = url.searchParams.get("summary") === "1";
+    const rawView = String(url.searchParams.get("view") || "").trim().toLowerCase();
+    if (rawView && rawView !== "all" && rawView !== "attention") {
+      return sendError(res, 400, "view 只能是 all 或 attention", "invalid_view");
+    }
+    const agentId = url.searchParams.get("agent") || null;
+    const titleContains = url.searchParams.get("title_contains") || "";
+
+    if (rawView === "attention") {
+      if (!leaderReadsAll) {
+        return sendError(res, 403, "仅机主或具备全局读取权限的 Leader 可使用 view=attention", "forbidden");
+      }
+      if (!isSummary) {
+        return sendError(res, 400, "view=attention 仅支持 summary=1 摘要模式", "summary_required");
+      }
+      if (agentId) {
+        return sendError(res, 400, "view=attention 不支持按 agent 过滤（避免裁切同线程兄弟任务影响分类）", "agent_filter_not_supported");
+      }
+      const ATTENTION_CANDIDATES_MAX = 1000;
+      const rawLimit = url.searchParams.get("limit");
+      const maxTotal = rawLimit !== null && rawLimit !== "" && Number.isFinite(Number(rawLimit))
+        ? Math.min(Math.max(Math.trunc(Number(rawLimit)), 1), ATTENTION_CANDIDATES_MAX)
+        : ATTENTION_CANDIDATES_MAX;
+      const threads = [];
+      const seen = new Set();
+      let curCursor = url.searchParams.get("cursor") || null;
+      let nextCursor = null;
+      while (threads.length < maxTotal) {
+        const batchLimit = Math.min(300, maxTotal - threads.length);
+        const page = taskService.listThreadsPage({
+          limit: batchLimit,
+          visibleTo: null,
+          includeTasks: false,
+          cursor: curCursor,
+          titleContains,
+          scheduledFilter: "attention",
+        });
+        for (const th of page.threads) {
+          if (!th?.context_id || seen.has(th.context_id)) continue;
+          seen.add(th.context_id);
+          threads.push(th);
+        }
+        nextCursor = page.next_cursor || null;
+        if (!nextCursor || !page.threads.length) break;
+        curCursor = nextCursor;
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        threads,
+        next_cursor: nextCursor,
+        has_more: Boolean(nextCursor),
+      });
+    }
+
+    const defaultLimit = isSummary ? 30 : 60;
+    const rawLimit = url.searchParams.get("limit");
+    const limit = rawLimit !== null && rawLimit !== "" && Number.isFinite(Number(rawLimit))
+      ? Number(rawLimit)
+      : defaultLimit;
+    const isRestrictedWorker = !leaderReadsAll && isSelfIdentifiedSender(actor);
     const { threads, next_cursor } = taskService.listThreadsPage({
-      limit: Number(url.searchParams.get("limit") || 60),
-      agentId: url.searchParams.get("agent") || null,
-      visibleTo: leaderReadsAll ? null : isSelfIdentifiedSender(actor) ? actor.id : null,
+      limit,
+      agentId,
+      visibleTo: isRestrictedWorker ? actor.id : null,
+      hideForeignOrigin: isSummary && isRestrictedWorker,
+      includeTasks: isSummary ? false : true,
       cursor: url.searchParams.get("cursor") || null,
-      titleContains: url.searchParams.get("title_contains") || "",
+      titleContains,
     });
-    return sendJson(res, 200, { ok: true, threads, next_cursor });
+    return sendJson(res, 200, {
+      ok: true,
+      threads,
+      next_cursor,
+      ...(isSummary ? { has_more: Boolean(next_cursor) } : {}),
+    });
   }
 
   if (method === "GET" && pathname === "/api/v1/threads/search") {

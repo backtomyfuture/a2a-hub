@@ -3576,12 +3576,144 @@ export class TaskService {
     };
   }
 
+  // 按可信来源、同 run/同 (context_id, schedule_id) 兄弟证据与 schedules 定义解析每条任务的调度来源（"event" | "cron" | ""）。
+  // 绝不凭标题前缀或无 schedule_id 的 from_node 推断，也绝不把继承自事件触发的 coordinator 子任务或重试误判为 cron。
+  // 调用方保证受限 Worker（hideForeignOrigin=true）一律传 allVisibleInMemory=true，仅使用可见兄弟证据，无越权查询。
+  _resolveTaskOriginKinds(tasks, { contextIds = null, allVisibleInMemory = false } = {}) {
+    const out = new Map();
+    if (!Array.isArray(tasks) || tasks.length === 0) return out;
+
+    const scheduleIds = new Set();
+    const lookupCtxIds = new Set();
+    const runKindFlags = new Map(); // `${ctx}::${runId}` -> { event, cron }
+    const ctxSchKindFlags = new Map(); // `${ctx}::${schId}` -> { event, cron }
+    const recordFlag = (map, key, kind) => {
+      let entry = map.get(key);
+      if (!entry) {
+        entry = { event: false, cron: false };
+        map.set(key, entry);
+      }
+      if (kind === "event") entry.event = true;
+      else if (kind === "cron") entry.cron = true;
+    };
+    const recordEvidence = (r) => {
+      const kind = r.source === "hub_event" || r.from_node === "hub:event" ? "event" : "cron";
+      if (r.run_id) recordFlag(runKindFlags, `${r.context_id}::${r.run_id}`, kind);
+      if (r.schedule_id) recordFlag(ctxSchKindFlags, `${r.context_id}::${r.schedule_id}`, kind);
+    };
+
+    for (const t of tasks) {
+      if (!t || !t.id) continue;
+      if (t.source === "hub_event") {
+        out.set(t.id, "event");
+        if (t.schedule_id) recordEvidence(t);
+        continue;
+      }
+      if (t.source === "hub_cron" || t.source === "edge_cron") {
+        out.set(t.id, "cron");
+        if (t.schedule_id) recordEvidence(t);
+        continue;
+      }
+      if (!t.schedule_id) {
+        out.set(t.id, "");
+        continue;
+      }
+      if (t.from_node === "hub:event") {
+        out.set(t.id, "event");
+        recordEvidence(t);
+        continue;
+      }
+      if (t.from_node === "hub:cron") {
+        out.set(t.id, "cron");
+        recordEvidence(t);
+        continue;
+      }
+      scheduleIds.add(String(t.schedule_id));
+      if (t.context_id) lookupCtxIds.add(String(t.context_id));
+    }
+
+    if (scheduleIds.size === 0) return out;
+
+    const scheduleKindMap = new Map();
+    const sidArr = [...scheduleIds];
+    for (let i = 0; i < sidArr.length; i += 200) {
+      const slice = sidArr.slice(i, i + 200);
+      const ph = slice.map(() => "?").join(",");
+      const rows = this._stmtForIn(
+        `SELECT id, driver, task_template_json FROM schedules WHERE id IN (${ph})`,
+        slice.length
+      ).all(...slice);
+      for (const r of rows) {
+        if (r.driver === "hub") {
+          let isEvent = false;
+          try {
+            const tpl = JSON.parse(r.task_template_json || "{}");
+            isEvent = tpl?.trigger?.type === "event";
+          } catch {}
+          scheduleKindMap.set(String(r.id), isEvent ? "event" : "cron");
+        } else if (r.driver === "edge") {
+          scheduleKindMap.set(String(r.id), "cron");
+        }
+      }
+    }
+
+    // 所有可见任务已在内存中时直接复用上方收集的证据，不再重复查询 SQLite 兄弟行
+    const ctxArr = Array.isArray(contextIds) && contextIds.length
+      ? [...new Set(contextIds.map(String).filter((c) => lookupCtxIds.has(c)))]
+      : [...lookupCtxIds];
+    if (!allVisibleInMemory && ctxArr.length > 0) {
+      for (let ci = 0; ci < ctxArr.length; ci += 100) {
+        const ctxSlice = ctxArr.slice(ci, ci + 100);
+        const ctxPh = ctxSlice.map(() => "?").join(",");
+        for (let si = 0; si < sidArr.length; si += 100) {
+          const sidSlice = sidArr.slice(si, si + 100);
+          const sidPh = sidSlice.map(() => "?").join(",");
+          const rows = this._stmtForIn(
+            `SELECT id, context_id, schedule_id, run_id, source, from_node
+             FROM tasks
+             WHERE context_id IN (${ctxPh})
+               AND schedule_id IN (${sidPh})
+               AND (source IN ('hub_event', 'hub_cron', 'edge_cron') OR from_node IN ('hub:event', 'hub:cron'))`,
+            ctxSlice.length * 1000 + sidSlice.length
+          ).all(...ctxSlice, ...sidSlice);
+          for (const r of rows) {
+            recordEvidence(r);
+          }
+        }
+      }
+    }
+
+    const pickUnique = (entry) => {
+      if (!entry) return "";
+      if (entry.event && !entry.cron) return "event";
+      if (entry.cron && !entry.event) return "cron";
+      return "";
+    };
+
+    for (const t of tasks) {
+      if (!t || !t.id || out.has(t.id)) continue;
+      let resolved = "";
+      if (t.run_id) {
+        resolved = pickUnique(runKindFlags.get(`${t.context_id}::${t.run_id}`));
+      }
+      if (!resolved) {
+        resolved = pickUnique(ctxSchKindFlags.get(`${t.context_id}::${t.schedule_id}`));
+      }
+      if (!resolved) {
+        resolved = scheduleKindMap.get(String(t.schedule_id)) || "";
+      }
+      out.set(t.id, resolved);
+    }
+    return out;
+  }
+
   // ---- Thread 视角聚合 ----
 
   listThreadsPage({
     limit = 60,
     agentId = null,
     visibleTo = null,
+    hideForeignOrigin = false,
     includeTasks = true,
     state = null,
     cursor = null,
@@ -3593,8 +3725,9 @@ export class TaskService {
     const decodedCursor = cursor ? decodeThreadCursor(cursor) : null;
     const safeLimit = Math.min(Math.max(Number(limit || 60), 1), 300);
 
-    // 将游标、标题与定时分池预过滤下推到 SQL，避免大库深分页漏线程或高频定时任务把手动线程挤出窗口。
-    const SCHED_PRED = "((t_s.schedule_id IS NOT NULL AND t_s.schedule_id != '') OR t_s.source IN ('hub_cron', 'edge_cron'))";
+    // 将游标、标题与定时/关注分池过滤下推到 GROUP BY 之后的 HAVING，避免长链线程按任务行数重复执行关联子查询；
+    // 同时对 OR 条件加括号确保与游标条件的优先级准确无误。
+    const SCHED_PRED = "((t_s.schedule_id IS NOT NULL AND t_s.schedule_id != '') OR t_s.source IN ('hub_cron', 'edge_cron', 'hub_event'))";
     const ATTENTION_PRED =
       `EXISTS (SELECT 1 FROM tasks t_a WHERE t_a.context_id = tasks.context_id AND (` +
       `t_a.state IN ('submitted', 'working', 'input-required', 'auth-required') OR (` +
@@ -3609,6 +3742,8 @@ export class TaskService {
       `OR EXISTS (SELECT 1 FROM tasks t_c WHERE t_c.context_id = tasks.context_id AND t_c.source = 'coordinator' AND json_extract(t_c.params_json, '$.coordinator.round') = 1 AND json_extract(t_c.params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks', 'failed'))`;
     const ctxClauses = [];
     const ctxArgs = [];
+    const havingClauses = [];
+    const havingArgs = [];
     if (agentId) {
       ctxClauses.push("to_agent_id = ?");
       ctxArgs.push(String(agentId));
@@ -3621,27 +3756,32 @@ export class TaskService {
       ctxClauses.push("state = ?");
       ctxArgs.push(stateFilter);
     }
+    if (decodedCursor) {
+      havingClauses.push("(MAX(updated_at) < ? OR (MAX(updated_at) = ? AND context_id < ?))");
+      havingArgs.push(decodedCursor.u, decodedCursor.u, decodedCursor.c);
+    }
     if (scheduledFilter === "manual") {
-      ctxClauses.push(`NOT EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
+      havingClauses.push(`NOT EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
     } else if (scheduledFilter === "manual_attention") {
-      ctxClauses.push(`NOT EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED}) AND (${ATTENTION_PRED})`);
+      havingClauses.push(`NOT EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
+      havingClauses.push(`(${ATTENTION_PRED})`);
     } else if (scheduledFilter === "scheduled") {
-      ctxClauses.push(`EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
+      havingClauses.push(`EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
     } else if (scheduledFilter === "scheduled_attention") {
-      ctxClauses.push(`EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED}) AND (${ATTENTION_PRED})`);
+      havingClauses.push(`EXISTS (SELECT 1 FROM tasks t_s WHERE t_s.context_id = tasks.context_id AND ${SCHED_PRED})`);
+      havingClauses.push(`(${ATTENTION_PRED})`);
+    } else if (scheduledFilter === "attention") {
+      havingClauses.push(`(${ATTENTION_PRED})`);
     }
     if (titleNeedle) {
       const titlePat = `%${escapeSqlLike(titleNeedle)}%`;
-      ctxClauses.push(
+      havingClauses.push(
         "EXISTS (SELECT 1 FROM tasks t0 WHERE t0.context_id = tasks.context_id AND (t0.title LIKE ? ESCAPE '\\' OR t0.context_id LIKE ? ESCAPE '\\'))"
       );
-      ctxArgs.push(titlePat, titlePat);
+      havingArgs.push(titlePat, titlePat);
     }
     const ctxWhere = ctxClauses.length ? `WHERE ${ctxClauses.join(" AND ")}` : "";
-    const havingClause = decodedCursor
-      ? "HAVING (MAX(updated_at) < ? OR (MAX(updated_at) = ? AND context_id < ?))"
-      : "";
-    const havingArgs = decodedCursor ? [decodedCursor.u, decodedCursor.u, decodedCursor.c] : [];
+    const havingClause = havingClauses.length ? `HAVING ${havingClauses.join(" AND ")}` : "";
     const ctxLimit = titleNeedle ? Math.min(Math.max(safeLimit * 4, 200), 600) : safeLimit + 1;
     const ctxRows = this._stmt(`
       SELECT context_id, MAX(updated_at) AS max_u
@@ -3694,9 +3834,14 @@ export class TaskService {
     ).all(...taskArgs);
 
     const tasks = taskRows.map((r) => (includeFullTasks ? serializeTask(r) : serializeTaskSummary(r)));
+    const visibleTaskIds = new Set(tasks.map((t) => t.id));
+    const allVisibleInMemory = hideForeignOrigin || (!agentId && !visibleTo && !stateFilter);
+    const originKinds = this._resolveTaskOriginKinds(tasks, {
+      contextIds: candidateCtxIds,
+      allVisibleInMemory,
+    });
 
     const groups = new Map();
-    const visibleTaskIds = new Set();
     const attKeyOf = (att) => {
       if (!att) return "";
       if (typeof att === "string") return att.trim();
@@ -3704,7 +3849,6 @@ export class TaskService {
     };
 
     for (const t of tasks) {
-      visibleTaskIds.add(t.id);
       let g = groups.get(t.context_id);
       if (!g) {
         g = {
@@ -3722,6 +3866,9 @@ export class TaskService {
           auth_blocked_count: 0,
           resolved_failed_count: 0,
           is_scheduled: false,
+          has_cron: false,
+          has_event: false,
+          has_manual: false,
           _coordSubtaskUnresolvedFailed: 0,
           _coordSubtaskCapacityBlocked: 0,
           attachment_count: 0,
@@ -3732,8 +3879,18 @@ export class TaskService {
         groups.set(t.context_id, g);
       }
       g.task_count += 1;
-      if (t.schedule_id || t.source === "hub_cron" || t.source === "edge_cron") {
+      const originKind = originKinds.get(t.id) || "";
+      if (originKind === "event") {
+        g.has_event = true;
         g.is_scheduled = true;
+      } else if (originKind === "cron") {
+        g.has_cron = true;
+        g.is_scheduled = true;
+      } else if (t.schedule_id) {
+        // 继承了未知或已删除的 schedule_id 时保留调度归属标记，但不误判为定时或手动
+        g.is_scheduled = true;
+      } else {
+        g.has_manual = true;
       }
       // 线程标题取最早的任务，与 getThread 详情一致
       if (t.created_at <= g.created_at && t.title) {
@@ -3811,7 +3968,8 @@ export class TaskService {
 
     // visibleTo / state 先滤掉了部分任务。线程级 from_node 与 title 仍取该 context 最早一条，
     // 不能取过滤后子集的最早一条，否则接力进别人线程后 scope=mine 会把发起人算成自己。
-    if ((visibleTo || stateFilter) && groups.size > 0) {
+    // 对无全局读取权限的普通 Worker（hideForeignOrigin=true）不回填不可见首任务的标题与发起人，防越权泄露。
+    if ((visibleTo || stateFilter) && !hideForeignOrigin && groups.size > 0) {
       const ids = [...groups.keys()];
       const placeholders = ids.map(() => "?").join(",");
       const originRows = this._stmtForIn(`
@@ -3837,6 +3995,7 @@ export class TaskService {
     if (groups.size > 0 && typeof this.store.listWorkflowRunsForContexts === "function") {
       const wfRuns = this.store.listWorkflowRunsForContexts([...groups.keys()]);
       for (const r of wfRuns) {
+        if (hideForeignOrigin && visibleTo && r.from_node !== String(visibleTo)) continue;
         if (!wfByCtx.has(r.context_id)) {
           wfByCtx.set(r.context_id, {
             id: r.id,
@@ -3857,7 +4016,7 @@ export class TaskService {
       const ctxIds = [...groups.keys()];
       const placeholders = ctxIds.map(() => "?").join(",");
       const coordRows = this._stmtForIn(`
-        SELECT id, context_id, to_agent_id, params_json, created_at
+        SELECT id, context_id, from_node, to_agent_id, params_json, created_at
         FROM tasks
         WHERE context_id IN (${placeholders})
           AND source = 'coordinator'
@@ -3870,6 +4029,7 @@ export class TaskService {
           rowid DESC
       `, ctxIds.length).all(...ctxIds, COORDINATOR_ORIGIN);
       for (const r of coordRows) {
+        if (hideForeignOrigin && visibleTo && r.to_agent_id !== String(visibleTo) && r.from_node !== String(visibleTo)) continue;
         if (coordByCtx.has(r.context_id)) continue;
         try {
           const p = JSON.parse(r.params_json || "{}");
@@ -3896,10 +4056,16 @@ export class TaskService {
           0,
           (g._coordSubtaskUnresolvedFailed || 0) - absorbedCoordCap
         );
+        const is_cron = Boolean(g.has_cron);
+        const is_event = Boolean(g.has_event);
+        const has_manual = Boolean(g.has_manual);
         delete g._attKeys;
         delete g._fallbackAttCount;
         delete g._coordSubtaskUnresolvedFailed;
         delete g._coordSubtaskCapacityBlocked;
+        delete g.has_cron;
+        delete g.has_event;
+        delete g.has_manual;
         const workflow = wfByCtx.get(g.context_id) || null;
         const coordinator = coordByCtx.get(g.context_id) || null;
         // 负责人仍在协调或已成功收口时，已被其吸收的子任务失败与容量阻塞均不计入线程级待关注提示。
@@ -3919,6 +4085,9 @@ export class TaskService {
         );
         return {
           ...g,
+          is_cron,
+          is_event,
+          has_manual,
           capacity_blocked_count,
           needs_attention_fail_count,
           attachment_count,
@@ -4431,7 +4600,12 @@ export class TaskService {
     }
     const hasOrchestration = coordinators.length > 0 || Boolean(workflowRun);
 
+    const detailOriginKinds = this._resolveTaskOriginKinds(enriched, {
+      contextIds: [cid],
+      allVisibleInMemory: !isPaginatedSlice,
+    });
     const annotatedTasks = enriched.map((t) => {
+      const originKind = detailOriginKinds.get(t.id) || "";
       const isFinalTask = hasOrchestration ? finalDeliverableTaskIds.has(t.id) : true;
       const nextAttachments = annotateAttachmentsWithRole(t.attachments, { ownerByFileId, source: "input" });
       const nextReceipt = t.receipt && typeof t.receipt === "object"
@@ -4464,6 +4638,7 @@ export class TaskService {
         : t.messages;
       return {
         ...t,
+        ...(originKind ? { origin_kind: originKind } : {}),
         attachments: nextAttachments,
         receipt: nextReceipt,
         messages: nextMessages,

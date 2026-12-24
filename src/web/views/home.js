@@ -12,8 +12,10 @@ import { bindWorkflowActionEvents, renderWorkflowActionControls } from "../compo
 import {
   DEFAULT_TEST_PROMPT,
   buildHomeViewModel,
+  formatHomeProgressText,
   getTaskActionRequestId,
 } from "../home-view-model.js";
+import { normalizeScheduleFilter } from "./schedules.js";
 import { agentAvatar, agentStatusOf, uiIcon } from "../icons.js";
 import { renderMarkdown } from "../markdown.js";
 import { setState, store } from "../state.js";
@@ -843,13 +845,7 @@ function renderTodoSection(vm, agentMap, controllerMap) {
 function getLatestProgressSnippet(contextId, activeTasks = []) {
   const matching = activeTasks.filter((t) => t.context_id === contextId && t.state === "working" && t.progress);
   if (!matching.length) return "";
-  const p = matching[0].progress;
-  const parts = [p.stage, p.detail || p.message].filter(Boolean).map(String);
-  const rawPct = p.pct ?? p.percent;
-  if (rawPct !== null && rawPct !== undefined && Number.isFinite(Number(rawPct))) {
-    parts.push(`${Math.max(0, Math.min(100, Math.round(Number(rawPct))))}%`);
-  }
-  return parts.join(" · ");
+  return formatHomeProgressText(matching[0].progress);
 }
 
 function getSchemaFailWarning(contextId, activeTasks = []) {
@@ -1019,7 +1015,6 @@ function navigateToThread(ctxId) {
     activeTab: "threads",
     threadFilter: "all",
     threadSearch: "",
-    threadPage: 1,
     selectedThreadId: ctxId,
     selectedThreadDetail: null,
   });
@@ -1031,7 +1026,6 @@ function navigateToThreadsFilter(filter = "all") {
     activeTab: "threads",
     threadFilter: filter,
     threadSearch: "",
-    threadPage: 1,
     selectedThreadId: null,
     selectedThreadDetail: null,
   });
@@ -1060,7 +1054,7 @@ function navigateToSchedulesFilter(filter = "all") {
   saveHomeScrollPosition();
   setState({
     activeTab: "schedules",
-    scheduleFilter: filter,
+    scheduleFilter: normalizeScheduleFilter(filter),
     scheduleSearch: "",
     selectedScheduleKey: null,
   });
