@@ -390,6 +390,19 @@ export class GatewayClient {
     );
   }
 
+  submitTranscriptExcerpts(taskId, { grantToken, grant_token, items = [], partial = false, timeoutMs = 5000, signal = null } = {}) {
+    // 单次短超时 POST，不做瞬态重试，确保过程摘录补写绝不阻塞或影响正式回执与后续领单。
+    return this.post(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/transcript-excerpts`,
+      {
+        grant_token: grantToken ?? grant_token ?? "",
+        items: Array.isArray(items) ? items : [],
+        partial: Boolean(partial),
+      },
+      { timeoutMs, signal }
+    );
+  }
+
   listTaskActivities(taskId, { scope = "", afterId = 0, after_id = 0, limit = 0, signal = null } = {}) {
     const qs = new URLSearchParams();
     if (scope) qs.set("scope", String(scope));

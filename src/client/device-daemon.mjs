@@ -56,6 +56,7 @@ import {
   t3ServerRuntimePath,
 } from "../core/t3-mcp-auth.mjs";
 import { createT3McpTransport } from "../core/t3-mcp-transport.mjs";
+import { extractT3TranscriptExcerpts, T3_TRANSCRIPT_MAX_CHARS, T3_TRANSCRIPT_MAX_ITEMS } from "../core/t3-transcript.mjs";
 import {
   classifyFailure,
   isBareWrapperErrorText,
@@ -75,6 +76,7 @@ import {
   redactActivityEvidence,
   redactSensitiveText,
   renderWorkerCommand,
+  runIdsMatch,
   sanitizePulseSummary,
 } from "../core/receipt.mjs";
 import { pruneLocalArtifacts } from "../core/retention.mjs";
@@ -392,8 +394,12 @@ export async function defaultEnsureT3Project(
   return { ok: true, added: true };
 }
 
-// 只读查询 T3 线程最近消息与待审批计数（用于 waiting/exit 2 补齐或旁路微脉搏采样，失败静默返回 null）。
-export async function defaultInspectT3Thread(worker, threadId, { signal = null, messages = 3 } = {}) {
+// 只读查询 T3 线程最近消息与待审批计数（用于 waiting/exit 2 补齐、旁路微脉搏采样或终态摘录提取，失败静默返回 null）。
+export async function defaultInspectT3Thread(
+  worker,
+  threadId,
+  { signal = null, messages = 3, strictRunId = false, confirmedRunIds = null, includeRaw = false } = {}
+) {
   const tid = String(threadId || "").trim();
   // 严格校验 threadId：阻止以 "-" 开头伪装 CLI flag 以及 Windows cmd.exe 元字符注入。
   if (!tid || !T3_SAFE_THREAD_ID_RE.test(tid) || signal?.aborted) return null;
@@ -403,7 +409,15 @@ export async function defaultInspectT3Thread(worker, threadId, { signal = null, 
     signal,
   });
   if (res.missingBin || res.aborted || res.err) return null;
-  return parseT3ThreadShowOutput(res.stdout);
+  const info = parseT3ThreadShowOutput(res.stdout, { strictRunId, confirmedRunIds });
+  if (!info || !includeRaw) return info;
+  try {
+    const parsed = JSON.parse(String(res.stdout || "").trim());
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { ...info, _raw: parsed };
+    }
+  } catch {}
+  return info;
 }
 
 // T3 纯旁路微脉搏控制器：完全独立于心跳循环，串行非重入采样，失败静默降级保旧快照，绝不阻塞或打断主任务。
@@ -414,6 +428,8 @@ function createT3PulseController({
   worker,
   inspectFn,
   baseSignal = null,
+  requireConfirmedRun = false,
+  getConfirmedRunIds = null,
 }) {
   let currentThreadId = "";
   let snapshot = {
@@ -476,8 +492,16 @@ function createT3PulseController({
 
     let info = null;
     let failed = false;
+    const confirmedRunIds = typeof getConfirmedRunIds === "function"
+      ? (getConfirmedRunIds() || []).map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
     try {
-      info = await inspectFn(worker, tid, { signal: probeSignal, messages: 1 });
+      info = await inspectFn(worker, tid, {
+        signal: probeSignal,
+        messages: 1,
+        strictRunId: Boolean(requireConfirmedRun),
+        confirmedRunIds,
+      });
       if (!info || typeof info !== "object") failed = true;
     } catch {
       failed = true;
@@ -504,8 +528,18 @@ function createT3PulseController({
         }
         return null;
       };
-      // 无论 snippet 来自默认解析器还是自定义采样器，一律过统一脱敏与 240 字截断护栏
-      const rawSummarySource = info.snippet !== undefined ? info.snippet : (info.lastAssistantText || "");
+      // 续接线程或未确认运行身份时只展示中性状态，绝不借用上一轮回复；即使 mock inspectFn 返回摘要也强拦截。
+      const latestConfirmedRunIds = typeof getConfirmedRunIds === "function"
+        ? (getConfirmedRunIds() || []).map((x) => String(x || "").trim()).filter(Boolean)
+        : confirmedRunIds;
+      const runConfirmed = !requireConfirmedRun || latestConfirmedRunIds.length > 0;
+      const returnedRunId = String(info.lastAssistantRunId || "").trim();
+      const runMatches =
+        !requireConfirmedRun ||
+        (Boolean(returnedRunId) && latestConfirmedRunIds.some((rid) => runIdsMatch(returnedRunId, rid)));
+      const rawSummarySource = runConfirmed && runMatches
+        ? (info.snippet !== undefined ? info.snippet : (info.lastAssistantText || ""))
+        : "";
       const summary = sanitizePulseSummary(rawSummarySource, 240);
       snapshot = {
         thread_id: tid,
@@ -843,6 +877,8 @@ export class DeviceDaemon {
     this._seq = 0;
     this._pollAbort = new AbortController();
     this._taskAbort = new AbortController();
+    this._transcriptAbort = new AbortController();
+    this._transcriptUploads = new Set();
     this._maintenanceTimer = null;
     this._modelProbeTimer = null;
     this._configWatchTimer = null;
@@ -883,6 +919,106 @@ export class DeviceDaemon {
 
   getActiveTaskIds() {
     return [...this._activeTasks.keys()];
+  }
+
+  async flushTranscriptUploads() {
+    if (this._transcriptUploads.size === 0) return;
+    await Promise.allSettled([...this._transcriptUploads]);
+  }
+
+  // 终态回执确认后独立异步补写受限过程摘录：
+  // 默认关闭（worker.save_transcript_excerpts !== true）；MCP 复用已读结果（零额外读取），CLI 最多补 1 次 30 条只读查询（<=5s），
+  // 全程不延迟正式回执、续租或后续领单，任何异常仅记录不含凭据/正文的脱敏诊断。
+  _scheduleTranscriptUpload({
+    task,
+    worker,
+    grant,
+    sessionId = "",
+    mcpTranscriptRead = null,
+    allowedRunIds = [],
+    finalReplyTexts = [],
+    isCompleted = true,
+    resumeAfterQuestion = false,
+  } = {}) {
+    if (!task?.id || !worker || !isT3Worker(worker)) return;
+    if (worker.save_transcript_excerpts !== true) return;
+    if (!grant || typeof grant.token !== "string" || !grant.token.startsWith("ah_tr_")) return;
+    if (typeof this.client?.submitTranscriptExcerpts !== "function") return;
+    if (this._transcriptAbort?.signal?.aborted) return;
+
+    const cleanThreadId = String(mcpTranscriptRead?.threadId || sessionId || "").trim();
+    const effectiveRunIds = Array.isArray(mcpTranscriptRead?.allowedRunIds)
+      ? mcpTranscriptRead.allowedRunIds
+      : (Array.isArray(allowedRunIds) ? allowedRunIds : []);
+    if (!effectiveRunIds.length) return;
+    const effectiveCompleted = mcpTranscriptRead?.isCompleted !== undefined
+      ? Boolean(mcpTranscriptRead.isCompleted)
+      : Boolean(isCompleted);
+    // CLI messages[] 无完成状态字段与可靠回答前边界：失败/中断或回答追问同 run 时跳过补读与上传。
+    if (!mcpTranscriptRead && (!effectiveCompleted || resumeAfterQuestion)) return;
+    if (!mcpTranscriptRead && (!cleanThreadId || !T3_SAFE_THREAD_ID_RE.test(cleanThreadId) || typeof this.inspectT3ThreadFn !== "function")) {
+      return;
+    }
+
+    const job = (async () => {
+      try {
+        let readRes = mcpTranscriptRead?.readRes || null;
+        if (!readRes) {
+          const cliAbort = new AbortController();
+          const cliTimer = setTimeout(() => {
+            try { cliAbort.abort(new Error("transcript_cli_timeout")); } catch {}
+          }, Math.min(T3_SHOW_TIMEOUT_MS, 5000));
+          if (typeof cliTimer.unref === "function") cliTimer.unref();
+          const cliSignal = this._transcriptAbort?.signal
+            ? AbortSignal.any([this._transcriptAbort.signal, cliAbort.signal])
+            : cliAbort.signal;
+          try {
+            const inspected = await this.inspectT3ThreadFn(worker, cleanThreadId, {
+              signal: cliSignal,
+              messages: 30,
+              includeRaw: true,
+              strictRunId: true,
+              confirmedRunIds: effectiveRunIds,
+            });
+            readRes = inspected?._raw || (inspected?.items || inspected?.messages ? inspected : null);
+          } finally {
+            clearTimeout(cliTimer);
+          }
+        }
+        if (!readRes || this._transcriptAbort?.signal?.aborted) return;
+
+        const maxItems = Math.min(T3_TRANSCRIPT_MAX_ITEMS, Math.max(1, Number(grant.max_items) || T3_TRANSCRIPT_MAX_ITEMS));
+        const maxChars = Math.min(T3_TRANSCRIPT_MAX_CHARS, Math.max(16, Number(grant.max_chars) || T3_TRANSCRIPT_MAX_CHARS));
+        const extracted = extractT3TranscriptExcerpts(readRes, {
+          allowedRunIds: effectiveRunIds,
+          threadId: cleanThreadId,
+          finalReplyTexts: Array.isArray(mcpTranscriptRead?.finalReplyTexts)
+            ? mcpTranscriptRead.finalReplyTexts
+            : (Array.isArray(finalReplyTexts) ? finalReplyTexts : []),
+          isCompleted: effectiveCompleted,
+          ...(mcpTranscriptRead?.preAnswerBoundary ? { preAnswerBoundary: mcpTranscriptRead.preAnswerBoundary } : {}),
+          maxItems,
+          maxChars,
+        });
+        if (!extracted.items.length || this._transcriptAbort?.signal?.aborted) return;
+
+        await this.client.submitTranscriptExcerpts(task.id, {
+          grantToken: grant.token,
+          items: extracted.items,
+          partial: extracted.partial,
+          timeoutMs: 5000,
+          signal: this._transcriptAbort?.signal || null,
+        });
+      } catch (err) {
+        const code = String(err?.code || err?.name || "upload_failed").slice(0, 64);
+        this.logger.warn?.(`[device-daemon] 过程摘录补写已跳过 (${task.id}): ${code}`);
+      }
+    })();
+
+    this._transcriptUploads.add(job);
+    void job.finally(() => {
+      this._transcriptUploads.delete(job);
+    });
   }
 
   async _ensureReportServer() {
@@ -2371,6 +2507,11 @@ export class DeviceDaemon {
 
     const liveProgress = { stage: "running", detail: "", updated_at: Date.now() };
     let streamedSessionId = "";
+    const cliObservedRunIds = new Set();
+    const recordCliRunId = (rawRid) => {
+      const rid = String(rawRid || "").trim();
+      if (rid) cliObservedRunIds.add(rid);
+    };
     const streamedOutputRing = createBoundedTextRing(RECOVERY_RING_MAX_BYTES);
     const recentStages = [];
     let sawToolExecution = false;
@@ -2398,6 +2539,7 @@ export class DeviceDaemon {
       streamedOutputRing.push(line);
       const hint = extractStreamProgressHint(line);
       if (!hint) return;
+      if (hint.runId) recordCliRunId(hint.runId);
       if (hint.sessionId) {
         streamedSessionId = hint.sessionId;
         t3Pulse?.activateThread(hint.sessionId);
@@ -2761,7 +2903,11 @@ export class DeviceDaemon {
       const mcpInspectFn = async (_w, threadId, opts = {}) => {
         if (!t3Transport) return null;
         try {
-          return await t3Transport.readPulse(threadId, { signal: opts.signal });
+          return await t3Transport.readPulse(threadId, {
+            signal: opts.signal,
+            strictRunId: Boolean(opts.strictRunId),
+            confirmedRunIds: opts.confirmedRunIds,
+          });
         } catch {
           return null;
         }
@@ -2774,6 +2920,9 @@ export class DeviceDaemon {
           worker,
           inspectFn: t3McpReady ? mcpInspectFn : this.inspectT3ThreadFn,
           baseSignal: hb.signal,
+          // 续接与未确认运行身份前严格保持中性状态，避免显示上一轮助手摘要。
+          requireConfirmedRun: isT3,
+          getConfirmedRunIds: () => (t3Transport ? t3Transport.getObservedRunIds() : [...cliObservedRunIds]),
         });
         if (canResume && effectivePrevSessionId) {
           t3Pulse.activateThread(effectivePrevSessionId);
@@ -2884,7 +3033,9 @@ export class DeviceDaemon {
           if (pendingAckSteerIds.length > 0) void hb.flush?.();
           steerRestartCount += 1;
           ran = true;
-          const activeSess = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) }).sessionId || streamedSessionId || effectivePrevSessionId;
+          const prevRestartParsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
+          if (prevRestartParsed.runId) recordCliRunId(prevRestartParsed.runId);
+          const activeSess = prevRestartParsed.sessionId || streamedSessionId || effectivePrevSessionId;
           if (activeSess) effectivePrevSessionId = activeSess;
           const useResumeForSteer = Boolean(activeSess && effectiveResumeCmd);
           const steerBlock = [
@@ -2964,6 +3115,7 @@ export class DeviceDaemon {
             this.warmPool?.evictByContext?.(worker.key, task.context_id, "stale_session");
             effectivePrevSessionId = "";
             streamedSessionId = "";
+            cliObservedRunIds.clear();
             t3Pulse?.resetThread();
             if (effectiveWorkspaceDir && !t3ProjectEnsured && typeof this.ensureT3ProjectFn === "function") {
               if (!this._ensuredT3Projects.has(effectiveWorkspaceDir)) {
@@ -3074,6 +3226,7 @@ export class DeviceDaemon {
       };
 
       const parsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
+      if (parsed.runId) recordCliRunId(parsed.runId);
       const resolvedSessionId = parsed.sessionId || streamedSessionId || "";
       const activeSessionId = resolvedSessionId || effectivePrevSessionId || "";
       const isNeedsInput = computeIsNeedsInput(res, parsed);
@@ -3088,6 +3241,7 @@ export class DeviceDaemon {
         const ranLateSteer = await drainPendingRestartSteers();
         if (ranLateSteer) {
           finalParsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
+          if (finalParsed.runId) recordCliRunId(finalParsed.runId);
           const lateResolvedSessionId = finalParsed.sessionId || streamedSessionId || "";
           finalActiveSessionId = lateResolvedSessionId || effectivePrevSessionId || activeSessionId;
           finalIsNeedsInput = computeIsNeedsInput(res, finalParsed);
@@ -3102,10 +3256,15 @@ export class DeviceDaemon {
       }
       if (res.code === 0 && !finalParsed.isError && !finalIsNeedsInput) {
         let threadInfo = null;
+        const confirmedRunsForInspect = t3Transport ? t3Transport.getObservedRunIds() : [...cliObservedRunIds];
         const hasCompleteT3Meta = Boolean(finalParsed.threadLink && finalParsed.actualModel && finalParsed.status);
         if (isT3 && finalActiveSessionId && !hasCompleteT3Meta && typeof this.inspectT3ThreadFn === "function") {
           try {
-            threadInfo = await this.inspectT3ThreadFn(worker, finalActiveSessionId, { signal: hb.signal });
+            threadInfo = await this.inspectT3ThreadFn(worker, finalActiveSessionId, {
+              signal: hb.signal,
+              strictRunId: true,
+              confirmedRunIds: confirmedRunsForInspect,
+            });
           } catch {
             threadInfo = null;
           }
@@ -3274,7 +3433,7 @@ export class DeviceDaemon {
 
         submittingReceipt = true;
         targetReceiptState = "completed";
-        await this.client.complete(task.id, {
+        const completeRes = await this.client.complete(task.id, {
           summary: text.slice(0, 240),
           text,
           ...(deliverables.length ? { deliverables } : {}),
@@ -3285,11 +3444,29 @@ export class DeviceDaemon {
           signal: this._taskAbort?.signal || null,
           ...claimTokenOpt,
         });
+        if (isT3) {
+          this._scheduleTranscriptUpload({
+            task,
+            worker,
+            grant: completeRes?.transcript_grant || null,
+            sessionId: finalActiveSessionId,
+            mcpTranscriptRead: res?._transcriptRead || null,
+            allowedRunIds: res?._transcriptRead?.allowedRunIds || [...cliObservedRunIds],
+            finalReplyTexts: res?._transcriptRead?.finalReplyTexts || [text],
+            isCompleted: true,
+            resumeAfterQuestion,
+          });
+        }
       } else if (finalIsNeedsInput && typeof this.client?.ask === "function") {
         let threadInfo = null;
+        const confirmedRunsForAsk = t3Transport ? t3Transport.getObservedRunIds() : [...cliObservedRunIds];
         if (isT3 && finalActiveSessionId && !finalParsed.hasExtractedText && typeof this.inspectT3ThreadFn === "function") {
           try {
-            threadInfo = await this.inspectT3ThreadFn(worker, finalActiveSessionId, { signal: hb.signal });
+            threadInfo = await this.inspectT3ThreadFn(worker, finalActiveSessionId, {
+              signal: hb.signal,
+              strictRunId: true,
+              confirmedRunIds: confirmedRunsForAsk,
+            });
           } catch {
             threadInfo = null;
           }
@@ -3329,10 +3506,12 @@ export class DeviceDaemon {
           res = { ...res, stdout: ringText };
           saveTaskRunLogs(runDir, res);
           finalParsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
+          if (finalParsed.runId) recordCliRunId(finalParsed.runId);
           const recoveredSessionId = finalParsed.sessionId || streamedSessionId || "";
           if (recoveredSessionId) finalActiveSessionId = recoveredSessionId;
         }
         let threadInfo = null;
+        const confirmedRunsForFail = t3Transport ? t3Transport.getObservedRunIds() : [...cliObservedRunIds];
         // 即使已有元信息，只要 stdout 未提取出错误/回复原文，仍须回查 T3 线程拉取 lastErrorText / lastFallbackText。
         const hasCompleteT3FailMeta = Boolean(
           finalParsed.threadLink &&
@@ -3342,7 +3521,11 @@ export class DeviceDaemon {
         );
         if (isT3 && finalActiveSessionId && !hasCompleteT3FailMeta && typeof this.inspectT3ThreadFn === "function") {
           try {
-            threadInfo = await this.inspectT3ThreadFn(worker, finalActiveSessionId, { signal: hb.signal });
+            threadInfo = await this.inspectT3ThreadFn(worker, finalActiveSessionId, {
+              signal: hb.signal,
+              strictRunId: true,
+              confirmedRunIds: confirmedRunsForFail,
+            });
           } catch {
             threadInfo = null;
           }
@@ -3485,10 +3668,11 @@ export class DeviceDaemon {
           gitStatusResult.status === "truncated" ||
           gitStatusResult.status === "timeout" ||
           gitStatusResult.status === "error";
-        // T3 CLI 不经 stdout 流式输出助手正文，须结合本轮线程快照（已按最后一条 user 隔离）防止对已开跑的轮次按瞬态网络错误重跑。
+        // T3 CLI 不经 stdout 流式输出助手正文：仅采信已确认 runId 的本轮快照；未确证 runId 时保守视为可能已有副作用以禁自动重跑。
         const hasT3CurrentTurnOutput = isT3 && Boolean(String(threadInfo?.lastAssistantText || "").trim());
+        const unconfirmedT3FailRun = isT3 && Boolean(finalActiveSessionId) && confirmedRunsForFail.length === 0;
         const hasPotentialSideEffects =
-          hadToolExecution || hasWorkspaceMutationOrUnknown || partialOutputBytes > 0 || hasT3CurrentTurnOutput;
+          hadToolExecution || hasWorkspaceMutationOrUnknown || partialOutputBytes > 0 || hasT3CurrentTurnOutput || unconfirmedT3FailRun;
         const retryable =
           hasPotentialSideEffects || NON_RETRYABLE_FAILURE_CLASSES.has(classified.error_class)
             ? false
@@ -3503,7 +3687,7 @@ export class DeviceDaemon {
         const failT3Status = isT3 ? (threadInfo?.status || finalParsed.status || "") : "";
         submittingReceipt = true;
         targetReceiptState = "failed";
-        await this.client.fail(task.id, {
+        const failRes = await this.client.fail(task.id, {
           error: errMsg,
           retryable,
           error_class: classified.error_class,
@@ -3525,6 +3709,18 @@ export class DeviceDaemon {
           signal: this._taskAbort?.signal || null,
           ...claimTokenOpt,
         });
+        if (isT3 && failRes?.task?.state === "failed") {
+          this._scheduleTranscriptUpload({
+            task,
+            worker,
+            grant: failRes?.transcript_grant || null,
+            sessionId: finalActiveSessionId,
+            mcpTranscriptRead: res?._transcriptRead || null,
+            allowedRunIds: res?._transcriptRead?.allowedRunIds || [...cliObservedRunIds],
+            finalReplyTexts: res?._transcriptRead?.finalReplyTexts || [],
+            isCompleted: false,
+          });
+        }
       }
       rememberReceipt();
     } catch (err) {
@@ -3960,6 +4156,7 @@ export class DeviceDaemon {
     if (this._running) return;
     if (this._pollAbort.signal.aborted) this._pollAbort = new AbortController();
     if (this._taskAbort.signal.aborted) this._taskAbort = new AbortController();
+    if (this._transcriptAbort.signal.aborted) this._transcriptAbort = new AbortController();
     this._running = true;
 
     // 启动期等待 Hub 就绪并完成首次名片同步（带指数退避与抖动，不因暂时连不上而崩溃退出）
@@ -4185,6 +4382,10 @@ export class DeviceDaemon {
     this._pollAbort.abort();
     const pending = [...this._activeTasks.values()];
     if (pending.length === 0) {
+      this._transcriptAbort.abort();
+      if (this._transcriptUploads.size > 0) {
+        await Promise.race([this.flushTranscriptUploads(), sleepAbortable(300, null, { unref: true })]);
+      }
       await this.warmPool?.stopAll?.();
       await this._closeReportServer();
       return;
@@ -4209,6 +4410,10 @@ export class DeviceDaemon {
     if (timedOut && this._activeTasks.size > 0) {
       this._taskAbort.abort();
       await Promise.race([allDone, sleepAbortable(500, null, { unref: true })]);
+    }
+    this._transcriptAbort.abort();
+    if (this._transcriptUploads.size > 0) {
+      await Promise.race([this.flushTranscriptUploads(), sleepAbortable(300, null, { unref: true })]);
     }
     await this.warmPool?.stopAll?.();
     await this._closeReportServer();

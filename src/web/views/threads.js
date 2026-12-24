@@ -35,6 +35,8 @@ const DETAIL_BASE_LIMIT = 1000;
 const DETAIL_OLDER_STEP = 100;
 const LATEST_SCROLL_THRESHOLD_PX = 48;
 const MAX_SEARCH_AUTO_PAGES = 5;
+const NODE_ACTIVITY_PAGE_LIMIT = 100;
+const NODE_ACTIVITY_MAX_PAGES = 50;
 
 function createAllListState() {
   return {
@@ -109,6 +111,8 @@ const steerDrafts = new Map(); // rootTaskId -> steer input draft
 const continueDrafts = new Map(); // rootTaskId -> continue textarea draft
 const openCoordContinueRoots = new Set();
 const threadActivitiesCache = new Map(); // rootTaskId -> { items, loading, loadedAt, error }
+const nodeActivitiesCache = new Map(); // taskId -> { items, afterId, hasMore, loading, loadingMore, loaded, partial, error, stale, contextId, reqSeq }
+let nodeActReqSeq = 0;
 const searchPageExhausted = new Set(); // `${contextId}:${taskId}`
 const searchPageAttempts = new Map(); // `${contextId}:${taskId}` -> number
 
@@ -189,6 +193,11 @@ function evictDeletedContext(cid) {
     resetDetailLoadState({ bumpSeq: true });
   }
   // 若恰有删除前的列表请求在途，递增序号/窗口代数并标 stale，防止旧响应把已删线程复活
+  for (const [tid, entry] of nodeActivitiesCache) {
+    if (entry?.contextId === id) {
+      nodeActivitiesCache.delete(tid);
+    }
+  }
   if (allListState.loading || allListState.loadingMore) {
     allReqSeq += 1;
     allWindowGen += 1;
@@ -242,6 +251,8 @@ export function resetThreadsViewState() {
   continueDrafts.clear();
   openCoordContinueRoots.clear();
   threadActivitiesCache.clear();
+  nodeActReqSeq += 1;
+  nodeActivitiesCache.clear();
   searchPageExhausted.clear();
   searchPageAttempts.clear();
 }
@@ -706,6 +717,16 @@ export function notifyThreadsLiveUpdate({ contextIds = [], onlyProgress = false,
   }
 
   // 详情始终读取最新结果（按已浏览深度重取，404 会清缓存并呈现错误框）
+  if (reconnected) {
+    for (const entry of nodeActivitiesCache.values()) {
+      if (entry) entry.stale = true;
+    }
+    if (selectedCid) {
+      for (const tid of getExpandedSet(store.threadExpandedNodes, selectedCid)) {
+        void loadNodeActivities(tid, { contextId: selectedCid, force: true });
+      }
+    }
+  }
   if (selectedCid && (reconnected || ids.length === 0 || ids.includes(selectedCid))) {
     if (onlyProgress && !ids.includes(selectedCid) && !reconnected) {
       // 其他线程的 progress 事件不打扰当前详情
@@ -1107,6 +1128,242 @@ function collectDetailRootTaskIds(detail) {
   return ordered;
 }
 
+function mergeActivitiesByTaskForDetail(detail) {
+  const byTask = new Map();
+  const prefetched = collectCachedActivitiesForDetail(detail);
+  for (const act of prefetched) {
+    const tid = String(act?.task_id || "").trim();
+    if (!tid) continue;
+    if (!byTask.has(tid)) byTask.set(tid, []);
+    byTask.get(tid).push(act);
+  }
+  // 已按 scope=task 逐页读取的节点与较新的 chain 预取按 ID 合并去重，既保留 >100 条历史又不冻结实时进展/发现。
+  for (const t of detail?.tasks || []) {
+    const tid = String(t?.id || "").trim();
+    if (!tid) continue;
+    const nodeEntry = nodeActivitiesCache.get(tid);
+    if (nodeEntry && (nodeEntry.loaded || nodeEntry.items.length > 0)) {
+      byTask.set(tid, mergeUniqueActivities(nodeEntry.items, byTask.get(tid) || []));
+    }
+  }
+  return byTask;
+}
+
+function mergeUniqueActivities(base = [], incoming = []) {
+  const out = [];
+  const seen = new Set();
+  for (const act of [...base, ...incoming]) {
+    if (!act || typeof act !== "object") continue;
+    const k = act.id !== undefined && act.id !== null
+      ? `id:${act.id}`
+      : `${act.task_id}:${act.dedupe_key || ""}:${act.created_at}:${act.body}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(act);
+  }
+  return out;
+}
+
+function getTaskStateById(taskId) {
+  const tid = String(taskId || "").trim();
+  const detailTasks = store.selectedThreadDetail?.tasks || [];
+  const t = detailTasks.find((item) => item?.id === tid);
+  return t ? String(t.state || "") : "";
+}
+
+function isTaskNonTerminal(taskId) {
+  const st = getTaskStateById(taskId);
+  if (!st) return false;
+  return !["completed", "failed", "canceled", "rejected"].includes(st);
+}
+
+// 终态摘录晚到时仅精准失效目标任务缓存；若该节点当前处于选中且已展开态则刷新，绝不刷新 state 或推进水位。
+export function invalidateTaskActivitiesCache({ taskId = "", contextId = "" } = {}) {
+  const tid = String(taskId || "").trim();
+  const cid = String(contextId || "").trim();
+  if (!tid && !cid) return;
+  if (tid) {
+    const prev = nodeActivitiesCache.get(tid);
+    if (prev) {
+      // 必须同步清掉 loading/loadingMore，防止失效撞上在途请求后卡死在“刷新中…”。
+      nodeActivitiesCache.set(tid, {
+        ...prev,
+        loading: false,
+        loadingMore: false,
+        stale: true,
+        loaded: false,
+        reqSeq: ++nodeActReqSeq,
+      });
+    }
+    const detailTasks = store.selectedThreadDetail?.tasks || [];
+    const targetTask = detailTasks.find((t) => t?.id === tid);
+    const rootId = String(targetTask?.root_task_id || targetTask?.params?._coord_subtask?.root_task_id || tid).trim();
+    if (rootId && threadActivitiesCache.has(rootId)) {
+      threadActivitiesCache.delete(rootId);
+    }
+  }
+  if (
+    tid &&
+    cid &&
+    store.activeTab === "threads" &&
+    store.selectedThreadId === cid &&
+    getExpandedSet(store.threadExpandedNodes, cid).has(tid)
+  ) {
+    void loadNodeActivities(tid, { contextId: cid, force: true });
+  }
+}
+
+async function loadNodeActivities(taskId, { contextId = "", force = false, resume = false, liveCheck = false } = {}) {
+  const tid = String(taskId || "").trim();
+  if (!tid || typeof api.getTaskActivities !== "function") return;
+  const expectedCid = String(contextId || store.selectedThreadId || "").trim();
+  const prev = nodeActivitiesCache.get(tid) || null;
+  const curState = getTaskStateById(tid);
+  const stateChanged = Boolean(prev?.taskState && curState && prev.taskState !== curState);
+  if (!force && (prev?.loading || prev?.loadingMore) && (!prev.contextId || prev.contextId === expectedCid)) {
+    if (stateChanged) {
+      nodeActivitiesCache.set(tid, { ...prev, dirtyAfterLoad: true, taskState: curState });
+    }
+    return;
+  }
+
+  let effResume = Boolean(resume);
+  const isLive = isTaskNonTerminal(tid);
+  if (!force && !effResume && prev?.loaded && !prev.stale && !prev.hasMore && !prev.error) {
+    const ageMs = Date.now() - Number(prev.loadedAt || 0);
+    // 非终态节点按期或状态变化（含进入终态前最后一条写入）按 after_id 增量续读一次，不从 0 全量重取。
+    if ((stateChanged || (isLive && (liveCheck || ageMs >= 3000))) && Number(prev.afterId || 0) >= 0) {
+      effResume = true;
+    } else {
+      return;
+    }
+  }
+  if (effResume && (!prev || prev.stale)) effResume = false;
+
+  const seq = ++nodeActReqSeq;
+  const baseItems = effResume && prev ? [...prev.items] : [];
+  let cursor = effResume && prev ? Number(prev.afterId || 0) : 0;
+  let items = baseItems;
+  let hasMore = false;
+  let partial = false;
+  const releaseStaleLoading = () => {
+    const cur = nodeActivitiesCache.get(tid);
+    if (cur && cur.reqSeq === seq) {
+      nodeActivitiesCache.set(tid, {
+        ...cur,
+        loading: false,
+        loadingMore: false,
+        stale: true,
+        loaded: false,
+        dirtyAfterLoad: false,
+      });
+    }
+  };
+
+  nodeActivitiesCache.set(tid, {
+    items: effResume && prev ? prev.items : (prev?.items || []),
+    afterId: cursor,
+    hasMore: Boolean(prev?.hasMore),
+    loading: !effResume,
+    loadingMore: effResume,
+    loaded: Boolean(prev?.loaded && !force && effResume),
+    loadedAt: Number(prev?.loadedAt || 0),
+    taskState: curState || prev?.taskState || "",
+    dirtyAfterLoad: false,
+    partial: Boolean(prev?.partial),
+    error: "",
+    stale: false,
+    contextId: expectedCid,
+    reqSeq: seq,
+  });
+  if (store.activeTab === "threads" && store.selectedThreadId === expectedCid) {
+    setState({});
+  }
+
+  let errorMsg = "";
+  let pagesFetched = 0;
+  try {
+    while (pagesFetched < NODE_ACTIVITY_MAX_PAGES) {
+      const res = await api.getTaskActivities(tid, {
+        scope: "task",
+        afterId: cursor,
+        limit: NODE_ACTIVITY_PAGE_LIMIT,
+      });
+      if (nodeActivitiesCache.get(tid)?.reqSeq !== seq) return;
+      if (expectedCid && store.selectedThreadId !== expectedCid) {
+        // 切线程丢弃旧响应时必须复位 loading 并标 stale，确保切回后能恢复加载。
+        releaseStaleLoading();
+        return;
+      }
+      pagesFetched += 1;
+      const batch = Array.isArray(res?.activities) ? res.activities : [];
+      items = mergeUniqueActivities(items, batch);
+      const nextAfterId = Number(res?.next_after_id ?? cursor);
+      const advanced = Number.isFinite(nextAfterId) && nextAfterId > cursor;
+      if (batch.length < NODE_ACTIVITY_PAGE_LIMIT) {
+        hasMore = false;
+        cursor = advanced ? nextAfterId : cursor;
+        break;
+      }
+      if (!advanced) {
+        hasMore = false;
+        partial = true;
+        break;
+      }
+      cursor = nextAfterId;
+      if (pagesFetched >= NODE_ACTIVITY_MAX_PAGES) {
+        hasMore = true;
+        partial = true;
+        break;
+      }
+    }
+  } catch (err) {
+    if (nodeActivitiesCache.get(tid)?.reqSeq !== seq) return;
+    if (expectedCid && store.selectedThreadId !== expectedCid) {
+      releaseStaleLoading();
+      return;
+    }
+    errorMsg = String(err?.message || "加载失败");
+    // 仅在后续页失败（cursor > 0 且已有已读范围页）时标部分加载；首页即失败保持 error 态以展示明确重试按钮。
+    if (cursor > 0 && items.length > 0) {
+      partial = true;
+      hasMore = true;
+    }
+  }
+
+  const latest = nodeActivitiesCache.get(tid);
+  if (!latest || latest.reqSeq !== seq) return;
+  if (expectedCid && store.selectedThreadId !== expectedCid) {
+    releaseStaleLoading();
+    return;
+  }
+  const latestState = getTaskStateById(tid) || curState || latest.taskState || "";
+  const shouldTailSync = Boolean(latest.dirtyAfterLoad) && !errorMsg && !hasMore;
+  nodeActivitiesCache.set(tid, {
+    items,
+    afterId: cursor,
+    hasMore,
+    loading: false,
+    loadingMore: false,
+    loaded: !errorMsg && !hasMore,
+    loadedAt: Date.now(),
+    taskState: latestState,
+    dirtyAfterLoad: false,
+    partial,
+    error: errorMsg,
+    stale: false,
+    contextId: expectedCid,
+    reqSeq: seq,
+  });
+  if (shouldTailSync) {
+    void loadNodeActivities(tid, { contextId: expectedCid, resume: true });
+    return;
+  }
+  if (store.activeTab === "threads" && store.selectedThreadId === expectedCid) {
+    setState({});
+  }
+}
+
 function collectCachedActivitiesForDetail(detail) {
   const rootIds = collectDetailRootTaskIds(detail);
   const merged = [];
@@ -1165,6 +1422,12 @@ async function ensureDetailActivities(detail, { force = false } = {}) {
   );
 
   if (changed && store.selectedThreadId === detail.context_id) {
+    for (const tid of getExpandedSet(store.threadExpandedNodes, detail.context_id)) {
+      const nodeEntry = nodeActivitiesCache.get(tid);
+      if (isTaskNonTerminal(tid) && nodeEntry?.loaded && !nodeEntry.loading && !nodeEntry.loadingMore && !nodeEntry.hasMore) {
+        void loadNodeActivities(tid, { contextId: detail.context_id, resume: true });
+      }
+    }
     setState({});
   }
 }
@@ -1483,8 +1746,8 @@ export function renderThreadsView(container, refreshFn, { reentered = false } = 
   } else if (!detail) {
     detailHtml = `<div class="muted" style="padding:36px;text-align:center">正在加载协作详情…</div>`;
   } else {
-    const activities = collectCachedActivitiesForDetail(detail);
-    vm = buildThreadViewModel(detail, { agentMap, controllerMap, activities });
+    const activitiesByTask = mergeActivitiesByTaskForDetail(detail);
+    vm = buildThreadViewModel(detail, { agentMap, controllerMap, activitiesByTask });
 
     const activeCoordRootId = vm.header.activeCoordinator?.root_task_id || "";
     const latestCoordRootId = vm.header.latestCoordinator?.root_task_id || "";
@@ -1515,6 +1778,7 @@ export function renderThreadsView(container, refreshFn, { reentered = false } = 
       localDeviceId,
       renderTaskT3PulseFn: renderTaskT3Pulse,
       renderActivityItemFn: (act, agMap) => renderActivityItem(act, agMap, taskTitleMap),
+      getNodeActivityStateFn: (tid) => nodeActivitiesCache.get(tid) || null,
     });
   }
 
@@ -1564,6 +1828,22 @@ export function renderThreadsView(container, refreshFn, { reentered = false } = 
   });
   if (detail && vm) {
     void ensureDetailActivities(detail, { force: false });
+    for (const tid of expandedNodeIds) {
+      const nodeEntry = nodeActivitiesCache.get(tid);
+      const curState = getTaskStateById(tid);
+      const wrongCtx = Boolean(nodeEntry?.contextId && nodeEntry.contextId !== detail.context_id);
+      const stateChanged = Boolean(nodeEntry?.taskState && curState && nodeEntry.taskState !== curState);
+      if (!nodeEntry || wrongCtx || (nodeEntry.stale && !nodeEntry.loading && !nodeEntry.error)) {
+        void loadNodeActivities(tid, { contextId: detail.context_id, force: Boolean(nodeEntry?.stale || wrongCtx) });
+      } else if (stateChanged) {
+        if (nodeEntry.loading || nodeEntry.loadingMore) {
+          nodeEntry.dirtyAfterLoad = true;
+          nodeEntry.taskState = curState;
+        } else if (nodeEntry.loaded && !nodeEntry.hasMore) {
+          void loadNodeActivities(tid, { contextId: detail.context_id, resume: true });
+        }
+      }
+    }
     bindDetailEvents(container, detail, vm, refreshFn);
     handlePendingSearchScroll(container, detail, vm);
   }
@@ -2087,6 +2367,7 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
       try {
         await api.deleteTask(tid);
         replyDrafts.delete(tid);
+        nodeActivitiesCache.delete(tid);
         showToast("任务记录已删除");
         if (isLastTask) {
           evictDeletedContext(cid);
@@ -2155,6 +2436,9 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
       const tid = row.getAttribute("data-toggle-node");
       if (!tid) return;
       toggleInMapSet("threadExpandedNodes", cid, tid);
+      if (getExpandedSet(store.threadExpandedNodes, cid).has(tid)) {
+        void loadNodeActivities(tid, { contextId: cid, liveCheck: true });
+      }
       setState({});
     };
     row.addEventListener("click", toggle);
@@ -2163,6 +2447,37 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
         e.preventDefault();
         toggle();
       }
+    });
+  });
+
+  container.querySelectorAll("[data-open-process]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const tid = btn.getAttribute("data-open-process");
+      if (!tid) return;
+      toggleInMapSet("threadExpandedNodes", cid, tid);
+      if (getExpandedSet(store.threadExpandedNodes, cid).has(tid)) {
+        void loadNodeActivities(tid, { contextId: cid, liveCheck: true });
+      }
+      setState({});
+    });
+  });
+
+  container.querySelectorAll("[data-retry-node-activities]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const tid = btn.getAttribute("data-retry-node-activities");
+      if (!tid) return;
+      void loadNodeActivities(tid, { contextId: cid, force: true });
+    });
+  });
+
+  container.querySelectorAll("[data-more-node-activities]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const tid = btn.getAttribute("data-more-node-activities");
+      if (!tid) return;
+      void loadNodeActivities(tid, { contextId: cid, resume: true });
     });
   });
 
@@ -2231,18 +2546,39 @@ export function renderActivityEvidence(evidence) {
 
 export function renderActivityItem(item, agentMap, taskTitleMap = null) {
   const kind = String(item?.kind || "progress");
-  const isFinding = kind === "finding";
-  const isSystem = kind === "system" || item?.source_type === "system";
-  const kindLabel = isFinding ? "关键发现" : isSystem ? "系统事件" : "常规进度";
-  const kindTone = isFinding ? "pill-warning" : isSystem ? "pill-primary" : "";
-  const cls = isFinding ? "is-finding" : isSystem ? "is-system" : "is-progress";
+  const isTranscript = item?.source_type === "runtime_transcript";
+  const isFinding = !isTranscript && kind === "finding";
+  const isSystem = !isTranscript && (kind === "system" || item?.source_type === "system");
+  const kindLabel = isTranscript
+    ? "助手执行过程摘录"
+    : isFinding
+      ? "关键发现"
+      : isSystem
+        ? "系统事件"
+        : "常规进度";
+  const kindTone = isTranscript
+    ? "pill-transcript"
+    : isFinding
+      ? "pill-warning"
+      : isSystem
+        ? "pill-primary"
+        : "";
+  const cls = isTranscript
+    ? "is-transcript"
+    : isFinding
+      ? "is-finding"
+      : isSystem
+        ? "is-system"
+        : "is-progress";
   const actorId = String(item?.actor_id || item?.actor_agent_id || "").trim();
   const actorAgent = actorId && agentMap
     ? (typeof agentMap.get === "function" ? agentMap.get(actorId) : agentMap[actorId])
     : null;
-  const actor = isSystem && (!actorId || actorId === "system" || actorId === "hub")
-    ? "Hub 系统"
-    : (actorId ? agentDisplayName(actorAgent, actorId) : (isSystem ? "Hub 系统" : "未知成员"));
+  const actor = isTranscript
+    ? (actorId ? agentDisplayName(actorAgent, actorId) : "助手")
+    : isSystem && (!actorId || actorId === "system" || actorId === "hub")
+      ? "Hub 系统"
+      : (actorId ? agentDisplayName(actorAgent, actorId) : (isSystem ? "Hub 系统" : "未知成员"));
   const taskId = String(item?.task_id || "").trim();
   const rawTitle = taskId && taskTitleMap
     ? (typeof taskTitleMap.get === "function" ? taskTitleMap.get(taskId) : taskTitleMap[taskId])
@@ -2252,18 +2588,37 @@ export function renderActivityItem(item, agentMap, taskTitleMap = null) {
     ? `<span class="muted truncate" style="max-width:220px" title="${escapeHtml(taskId ? `${taskTitle} (${taskId})` : taskTitle)}">${escapeHtml(taskTitle)}</span>`
     : "";
   const createdAtMs = parseActivityTimeMs(item?.created_at);
-  const timeText = Number.isFinite(createdAtMs) ? formatRelativeTime(createdAtMs) : "";
+  const tMeta = isTranscript && item?.transcript_meta && typeof item.transcript_meta === "object"
+    ? item.transcript_meta
+    : null;
+  const seqPrefix = tMeta && typeof tMeta.seq === "number" ? `顺序 #${tMeta.seq + 1}` : "";
   const exactTime = Number.isFinite(createdAtMs) ? formatDateTime(createdAtMs) : "";
+  let timeText = Number.isFinite(createdAtMs) ? formatRelativeTime(createdAtMs) : "";
+  let timeTitle = exactTime;
+  if (isTranscript) {
+    if (tMeta?.time_source === "captured") {
+      timeText = exactTime
+        ? `${seqPrefix ? `${seqPrefix} · ` : ""}采集于 ${exactTime}`
+        : seqPrefix;
+      timeTitle = exactTime ? `采集时间（原消息无时间戳）：${exactTime}` : "原消息无时间戳";
+    } else if (seqPrefix && timeText) {
+      timeText = `${seqPrefix} · ${timeText}`;
+      timeTitle = exactTime ? `消息时间：${exactTime}` : "";
+    } else if (seqPrefix) {
+      timeText = seqPrefix;
+    }
+  }
   return `
     <div class="activity-item ${cls}"${taskId ? ` data-task-id="${escapeHtml(taskId)}" title="任务 ${escapeHtml(taskId)}"` : ""}>
       <div class="activity-item-head">
         <span class="pill ${kindTone}">${escapeHtml(kindLabel)}</span>
+        ${tMeta?.partial ? `<span class="pill">部分记录</span>` : ""}
         <strong class="activity-actor">${escapeHtml(actor)}</strong>
         ${taskTitleChip}
-        <span class="muted activity-time" title="${escapeHtml(exactTime)}">${escapeHtml(timeText)}</span>
+        <span class="muted activity-time" title="${escapeHtml(timeTitle)}">${escapeHtml(timeText)}</span>
       </div>
       <div class="activity-item-body">${escapeHtml(item?.body || "")}</div>
-      ${renderActivityEvidence(item?.evidence)}
+      ${isTranscript ? "" : renderActivityEvidence(item?.evidence)}
     </div>
   `;
 }

@@ -960,17 +960,40 @@ function collectResultAttachments(tasks, existingDeliverables = []) {
   return out;
 }
 
+export function parseMixedTimestampMs(raw) {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (!s) return null;
+    if (/^\d+$/.test(s)) {
+      const n = Number(s);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    }
+    const parsed = Date.parse(s);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
 function buildNodeTimeline(task, taskActivities = []) {
   const items = [];
+  let idx = 0;
   for (const act of Array.isArray(taskActivities) ? taskActivities : []) {
+    const timeMs = parseMixedTimestampMs(act?.created_at);
     items.push({
       source: "activity",
       kind: act.kind || "progress",
+      source_type: act.source_type || "",
       actor: act.actor_id || task.to_agent_id,
       body: act.body || "",
       evidence: Array.isArray(act.evidence) ? act.evidence : [],
-      created_at: Number(act.created_at || 0),
+      created_at: timeMs !== null ? timeMs : (act.created_at || ""),
+      timeMs,
+      seq: typeof act?.transcript_meta?.seq === "number" ? act.transcript_meta.seq : null,
       id: act.id,
+      origIndex: idx++,
       raw: act,
     });
   }
@@ -979,19 +1002,38 @@ function buildNodeTimeline(task, taskActivities = []) {
     if (!m || !["question", "answer", "auth_request", "auth_decision", "steer", "instruction", "error", "retry", "cancel"].includes(m.kind)) {
       continue;
     }
+    const timeMs = parseMixedTimestampMs(m.created_at);
     items.push({
       source: "message",
       kind: m.kind,
+      source_type: "",
       actor: m.from_node || "",
       body: m.body || "",
       data: m.data || {},
       attachments: Array.isArray(m.attachments) ? m.attachments : [],
-      created_at: Number(m.created_at || 0),
+      created_at: timeMs !== null ? timeMs : (m.created_at || ""),
+      timeMs,
+      seq: null,
       id: m.id,
+      origIndex: idx++,
       raw: m,
     });
   }
-  items.sort((a, b) => Number(a.created_at || 0) - Number(b.created_at || 0));
+  items.sort((a, b) => {
+    const aValid = a.timeMs !== null;
+    const bValid = b.timeMs !== null;
+    if (aValid && bValid && a.timeMs !== b.timeMs) return a.timeMs - b.timeMs;
+    if (aValid !== bValid) return aValid ? -1 : 1;
+    // 同时间稳定排序：若均为摘录按顺序 seq，否则按消息/活动来源、主键 id、原始索引。
+    if (a.source_type === "runtime_transcript" && b.source_type === "runtime_transcript") {
+      if (a.seq !== null && b.seq !== null && a.seq !== b.seq) return a.seq - b.seq;
+    }
+    if (a.source !== b.source) return a.source === "message" ? -1 : 1;
+    const aId = Number(a.id);
+    const bId = Number(b.id);
+    if (Number.isFinite(aId) && Number.isFinite(bId) && aId !== bId) return aId - bId;
+    return a.origIndex - b.origIndex;
+  });
   return items;
 }
 

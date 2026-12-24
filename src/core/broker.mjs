@@ -49,6 +49,7 @@ const DEVICE_SUPPRESS_EVENT_TYPES = new Set([
   "task.rejected",
   "task.resolved",
   "task.deleted",
+  "task.activities_updated",
   "thread.deleted",
   "device.synced",
   "device.deleted",

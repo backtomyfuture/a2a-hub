@@ -1121,11 +1121,11 @@ function deferred() {
 const w217 = (extra = {}) => ({ threadId: "thr_217", runId: "run_1", status: "completed", timedOut: false, ...extra });
 const m217 = (type, text, runId) => ({ type, text, ...(runId ? { runId } : {}) });
 
-async function runIssue217Case({ id, wait1 = w217(), settled, items = [], threadStatus = "completed", outputSchema }) {
+async function runIssue217Case({ id, wait1 = w217(), settled, items = [], threadStatus = "completed", latestRunId = "run_2", outputSchema }) {
   const { transport } = createIssue217Transport({
     t3_thread_wait: async (args) => (args.untilDelegatedWorkSettled ? settled : wait1),
     t3_thread_read: async () => ({
-      thread: { threadId: "thr_217", status: threadStatus, link: "http://127.0.0.1/thr_217", latestRunId: "run_2" },
+      thread: { threadId: "thr_217", status: threadStatus, link: "http://127.0.0.1/thr_217", latestRunId },
       items,
     }),
   });
@@ -1339,4 +1339,22 @@ test("Issue #217: 保留原 settle 等待序列（queued 不在 settle 中切走
     assert.equal(payload.runId, "run_s");
     assert.equal(payload.reply, "纠偏后PR");
   }
+});
+
+test("Issue #228: 混合格式不取无归属答复、错误和兜底，保留纯旧版回读", async () => {
+  const own = m217("assistant_message", "本轮答复", "run_1");
+  const unknown = m217("assistant_message", "归属不明");
+  const { payload } = await runIssue217Case({ id: "mixed", settled: w217(), items: [own, unknown] });
+  assert.equal(payload.reply, "本轮答复");
+  const failed = w217({ status: "failed" });
+  const { res } = await runIssue217Case({
+    id: "failed-mixed", wait1: failed, settled: failed,
+    items: [own, unknown, m217("error", "归属不明"), m217("warning", "归属不明")],
+  });
+  assert.equal(res.code, 1);
+  assert.doesNotMatch(res.stdout + res.stderr, /归属不明/);
+  const { payload: legacy } = await runIssue217Case({ id: "legacy", latestRunId: "run_1", settled: w217(), items: [unknown] });
+  assert.equal(legacy.reply, "归属不明");
+  const other = await runIssue217Case({ id: "old-other", settled: w217(), items: [m217("assistant_message", "其他轮", "run_2"), unknown] });
+  assert.equal(other.payload.reply, undefined);
 });

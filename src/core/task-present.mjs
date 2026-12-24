@@ -4,6 +4,7 @@ import { makeHttpError } from "./errors.mjs";
 import { presentTaskFailure } from "./failure-classify.mjs";
 import { redactActivityEvidence, redactSensitiveText } from "./receipt.mjs";
 import { normalizeReceiptTransfer } from "./receipt-schema.mjs";
+import { isRuntimeTranscriptActivity, parseTranscriptDedupeMeta } from "./t3-transcript.mjs";
 
 export { presentTaskFailure };
 
@@ -400,20 +401,25 @@ export function resolveEffectiveFlowAction(task) {
   return m ? m[1].toLowerCase() : "";
 }
 
-// 按 A2A TaskStatusUpdateEvent 语义投影任务动态，并显式区分系统事件与 Agent 自述。
+// 按 A2A TaskStatusUpdateEvent 语义投影任务动态，并显式区分系统事件、助手执行过程摘录与 Agent 自述。
 export function presentTaskActivity(activity) {
   if (!activity || typeof activity !== "object") return activity;
-  const sourceType = activity.kind === "system" ? "system" : "agent_self_report";
+  const isTranscript = isRuntimeTranscriptActivity(activity);
+  const transcriptMeta = isTranscript ? parseTranscriptDedupeMeta(activity.dedupe_key) : null;
+  const sourceType = isTranscript
+    ? "runtime_transcript"
+    : (activity.kind === "system" ? "system" : "agent_self_report");
   // 读回侧再做幂等脱敏且不改入参，覆盖升级前已落库的历史明文记录。
   const safeBody = typeof activity.body === "string" ? redactSensitiveText(activity.body) : activity.body;
-  const safeEvidence = Array.isArray(activity.evidence)
-    ? redactActivityEvidence(activity.evidence)
-    : activity.evidence;
+  const safeEvidence = isTranscript
+    ? []
+    : (Array.isArray(activity.evidence) ? redactActivityEvidence(activity.evidence) : activity.evidence);
   return {
     ...activity,
     body: safeBody,
     ...(Array.isArray(safeEvidence) ? { evidence: safeEvidence } : {}),
     source_type: sourceType,
+    ...(transcriptMeta ? { transcript_meta: transcriptMeta } : {}),
     a2a_event: {
       type: "TaskStatusUpdateEvent",
       taskId: activity.task_id,
@@ -433,6 +439,7 @@ export function presentTaskActivity(activity) {
         actor_id: activity.actor_id,
         kind: activity.kind,
         source_type: sourceType,
+        ...(transcriptMeta ? { transcript_meta: transcriptMeta } : {}),
         ...(Array.isArray(safeEvidence) && safeEvidence.length ? { evidence: safeEvidence } : {}),
         ...(activity.dedupe_key ? { dedupe_key: activity.dedupe_key } : {}),
       },
