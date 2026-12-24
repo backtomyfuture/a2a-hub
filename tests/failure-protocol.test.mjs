@@ -603,6 +603,11 @@ test("5. DeviceDaemon T3 基础路径补拉 + 全链路读面/MCP/线程计红/�
     ]);
 
     let inspectCalls = 0;
+    // 构造相对当前时间的未来整点（+2~3h，GMT+8 避免跨时区歧义），防止随日期推移过期导致 parseResetAt 丢弃
+    const futureResetUtcMs = Math.ceil((Date.now() + 2 * 60 * 60 * 1000) / (60 * 60 * 1000)) * (60 * 60 * 1000);
+    const futureResetIso = new Date(futureResetUtcMs).toISOString();
+    const futureResetGmt8 = new Date(futureResetUtcMs + 8 * 60 * 60 * 1000).toISOString();
+    const futureResetText = `${futureResetGmt8.slice(0, 10)} ${futureResetGmt8.slice(11, 16)} GMT+8`;
     const daemon = new DeviceDaemon({
       configDir: devDir,
       deviceId: "mbp-e2e",
@@ -627,7 +632,7 @@ test("5. DeviceDaemon T3 基础路径补拉 + 全链路读面/MCP/线程计红/�
           status: "failed",
           link: "https://t3.local/t/thr_cli_1",
           actualModel: "codex/gpt-5",
-          lastErrorText: "You've hit your usage limit. Try again at 2026-12-24 07:00 CST\nCookie: sid=secretval999; token=abc999",
+          lastErrorText: `You've hit your usage limit. Try again at ${futureResetText}\nCookie: sid=secretval999; token=abc999`,
           lastFallbackText: "",
           lastAssistantText: "",
         };
@@ -654,7 +659,7 @@ test("5. DeviceDaemon T3 基础路径补拉 + 全链路读面/MCP/线程计红/�
     assert.equal(detail.retry_count, 0);
     assert.equal(detail.receipt?.meta?.error_class, "quota_exhausted");
     assert.equal(detail.receipt?.meta?.error_provider, "codex");
-    assert.equal(detail.receipt?.meta?.reset_at, "2026-12-23T23:00:00.000Z");
+    assert.equal(detail.receipt?.meta?.reset_at, futureResetIso);
     assert.equal(detail.receipt?.meta?.thread_link, "https://t3.local/t/thr_cli_1");
     assert.equal(detail.receipt?.meta?.error_text.includes("secretval999"), false);
     assert.equal(detail.receipt?.data, undefined);
