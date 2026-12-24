@@ -309,19 +309,29 @@ test("thread-process: 唯一交互表单不变量（auth-required 与 input-requ
   assert.ok(htmlDepth3.includes("请在页面顶部「待你处理」卡片中完成操作"));
 });
 
-test("thread-list-model: 常规已完成定时记录默认折叠，异常/进行中定时记录与人工记录留在主列表", () => {
+test("thread-list-model: 「全部」混排手动与自动化（不再折叠），但保留 isRoutineScheduled 供首页过滤，且仅按可信元数据标「定时/事件」", () => {
   const now = Date.now();
   const threads = [
-    { context_id: "c_human_ok", title: "人工协作", updated_at: now, is_scheduled: false, states: { completed: 1 }, agents: ["w-1"] },
-    { context_id: "c_sched_ok", title: "定时巡检正常", updated_at: now - 1000, is_scheduled: true, states: { completed: 1 }, agents: ["w-1"] },
+    { context_id: "c_human_ok", title: "[定时] 假装定时的手动任务", updated_at: now, is_scheduled: false, is_cron: false, is_event: false, states: { completed: 1 }, agents: ["w-1"] },
+    { context_id: "c_sched_ok", title: "定时巡检正常", updated_at: now - 1000, is_scheduled: true, is_cron: true, states: { completed: 1 }, agents: ["w-1"] },
     {
       context_id: "c_sched_fail",
       title: "定时巡检异常",
       updated_at: now - 2000,
       is_scheduled: true,
+      is_cron: true,
       states: { failed: 1 },
       unresolved_failed_count: 1,
       needs_attention_fail_count: 1,
+      agents: ["w-1"],
+    },
+    {
+      context_id: "c_event_ok",
+      title: "事件检查正常",
+      updated_at: now - 1500,
+      is_scheduled: true,
+      is_event: true,
+      states: { completed: 1 },
       agents: ["w-1"],
     },
     {
@@ -329,25 +339,23 @@ test("thread-list-model: 常规已完成定时记录默认折叠，异常/进行
       title: "定时巡检进行中",
       updated_at: now - 500,
       is_scheduled: true,
+      is_cron: true,
       states: { working: 1 },
       agents: ["w-1"],
     },
   ];
 
-  const mAll = buildThreadListModel(threads, {
-    filter: "all",
-    scheduledSummary: { today_ok_count: 12, abnormal_count: 1 },
-  });
+  const mAll = buildThreadListModel(threads, { filter: "all" });
   assert.deepEqual(
     mAll.visibleItems.map((x) => x.context_id),
-    ["c_human_ok", "c_sched_fail", "c_sched_run"]
+    ["c_human_ok", "c_sched_ok", "c_sched_fail", "c_event_ok", "c_sched_run"]
   );
-  assert.deepEqual(
-    mAll.routineScheduled.map((x) => x.context_id),
-    ["c_sched_ok"]
-  );
-  assert.equal(mAll.scheduledBar.show, true);
-  assert.equal(mAll.scheduledBar.todayOkCount, 12);
+  assert.deepEqual(mAll.visibleItems[0].originBadges, [], "手动任务不得因标题前缀出现定时/事件标识");
+  assert.deepEqual(mAll.visibleItems[1].originBadges, ["定时"]);
+  assert.equal(mAll.visibleItems[1].isRoutineScheduled, true, "首页仍需 isRoutineScheduled 过滤例行完成记录");
+  assert.deepEqual(mAll.visibleItems[3].originBadges, ["事件"]);
+  assert.equal(mAll.visibleItems[3].isRoutineScheduled, true);
+  assert.equal(mAll.counts.all, 5);
   assert.equal(mAll.counts.active, 1);
   assert.equal(mAll.counts.abnormal, 1);
 });
@@ -1526,7 +1534,7 @@ test("PR6: 已知错误码人话与建议、未知错误诚实提示（严守 #2
   }
 });
 
-test("PR6: 列表与详情对 paused_error 判定一致，且缺少服务端今日计数时不误称「今日」", () => {
+test("PR6: 列表与详情对 paused_error 判定一致，且关注候选未读完时不显示虚假空状态", () => {
   const th = {
     context_id: "ctx_wf_paused",
     title: "暂停流程",
@@ -1539,14 +1547,19 @@ test("PR6: 列表与详情对 paused_error 判定一致，且缺少服务端今�
   assert.equal(item.overallStatus, "pending", "paused_error 在列表侧应与详情一致归类为 pending");
   assert.equal(item.statusDotTone, "amber");
 
-  const listModelNoToday = buildThreadListModel(
-    [{ context_id: "c_sch_old", title: "旧定时记录", is_scheduled: true, states: { completed: 1 }, agents: ["w-1"], updated_at: 1000 }],
-    { filter: "all", scheduledSummary: null }
+  const listModelMore = buildThreadListModel(
+    [{ context_id: "c_cap_1", title: "额度阻塞", states: { failed: 1 }, unresolved_failed_count: 1, capacity_blocked_count: 1, needs_attention_fail_count: 0, agents: ["w-1"], updated_at: 1000 }],
+    { filter: "pending", attentionHasMore: true }
   );
-  assert.equal(listModelNoToday.scheduledBar.todayOkCount, null);
-  const bodyHtml = renderThreadListBody({ listModel: listModelNoToday });
-  assert.ok(bodyHtml.includes("自动定时记录（1 条常规记录）"));
-  assert.ok(!bodyHtml.includes("今日"), "未提供服务端今日精确计数时不得误称「今日」");
+  const bodyHtml = renderThreadListBody({
+    listModel: listModelMore,
+    hasMore: true,
+    loadedCount: 1,
+    isAttentionView: true,
+  });
+  assert.ok(bodyHtml.includes("还有更多记录"), "未读完关注候选时必须提示还有更多记录");
+  assert.ok(!bodyHtml.includes("当前没有待你处理的事项"), "未读完关注候选时不得显示虚假空状态");
+  assert.ok(bodyHtml.includes("继续加载更多"));
 });
 
 test("PR6B + 合并回归: 结构化失败分类、无/估算 reset_at 不承诺恢复、受限不直接重试、零重复块", () => {

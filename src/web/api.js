@@ -186,6 +186,17 @@ export const api = {
     return await resp.text();
   },
 
+  listThreads: ({ summary = false, view = "", limit = 30, cursor = "", agent = "", titleContains = "" } = {}) => {
+    const qs = new URLSearchParams();
+    if (summary) qs.set("summary", "1");
+    if (view) qs.set("view", String(view));
+    if (limit !== undefined && limit !== null && limit !== "") qs.set("limit", String(limit));
+    if (cursor) qs.set("cursor", String(cursor));
+    if (agent) qs.set("agent", String(agent));
+    if (titleContains) qs.set("title_contains", String(titleContains));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch(`/api/v1/threads${suffix}`);
+  },
   getThread: (contextId, opts = {}) => {
     const qs = new URLSearchParams();
     if (opts?.limit !== undefined && opts.limit !== null && opts.limit !== "") {

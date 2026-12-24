@@ -879,7 +879,17 @@ test("Web Console 失败闭环 UI: 已消红失败退出红标，未处理失败
   assert.doesNotMatch(homeEl.innerHTML, /home-resolve-all-failed/, "首页只处理明确的单项，避免误清其它协作");
   assert.ok(homeEl.innerHTML.includes('data-cancel-task="tsk_ask"'), "首页待回复卡片应支持取消");
 
-  // 2) 线程页：已消红线程不再计入「有失败」红标，且详情里展示「失败 · 已处理」与删除线程按钮
+  // 2) 线程页：独立关注候选查询下，已消红线程不再出现在「异常」筛选且详情展示「失败 · 已处理」与删除线程按钮
+  const { resetThreadsViewState } = await import("../src/web/views/threads.js");
+  const { api } = await import("../src/web/api.js");
+  const origListThreads = api.listThreads;
+  resetThreadsViewState();
+  api.listThreads = async () => ({
+    ok: true,
+    threads: baseState.threads.filter((th) => Number(th.unresolved_failed_count || 0) > 0),
+    next_cursor: null,
+    has_more: false,
+  });
   const threadListEl = { innerHTML: "", querySelectorAll: () => [], scrollIntoView: () => {} };
   const threadPagerEl = { innerHTML: "", querySelectorAll: () => [] };
   const threadsEl = {
@@ -891,17 +901,24 @@ test("Web Console 失败闭环 UI: 已消红失败退出红标，未处理失败
     },
     querySelectorAll: () => [],
   };
-  renderThreadsView(threadsEl, async () => {});
-  const sidebarHtml = sliceBetween(threadsEl.innerHTML, "<aside", "</aside>");
-  assert.ok(sidebarHtml.includes("ctx_open"));
-  assert.ok(!sidebarHtml.includes("ctx_done"), "已消红线程不得出现在「有失败」筛选下");
-  assert.ok(threadsEl.innerHTML.includes("失败 · 已处理"));
-  assert.ok(threadsEl.innerHTML.includes('data-delete-thread="ctx_done"'));
-  assert.ok(!threadsEl.innerHTML.includes('data-delete-task="tsk_fail_done"'), "Depth 1 节点行不应展示终态单任务删除按钮");
-  setState({ threadExpandedNodes: { ctx_done: ["tsk_fail_done"] } });
-  renderThreadsView(threadsEl, async () => {});
-  assert.ok(threadsEl.innerHTML.includes('data-delete-task="tsk_fail_done"'), "Depth 2 展开节点后应展示终态单任务删除按钮");
-  setState({ threadExpandedNodes: {} });
+  try {
+    renderThreadsView(threadsEl, async () => {});
+    await new Promise((r) => setTimeout(r, 10));
+    renderThreadsView(threadsEl, async () => {});
+    const sidebarHtml = sliceBetween(threadsEl.innerHTML, "<aside", "</aside>");
+    assert.ok(sidebarHtml.includes("ctx_open"));
+    assert.ok(!sidebarHtml.includes("ctx_done"), "已消红线程不得出现在「异常」筛选下");
+    assert.ok(threadsEl.innerHTML.includes("失败 · 已处理"));
+    assert.ok(threadsEl.innerHTML.includes('data-delete-thread="ctx_done"'));
+    assert.ok(!threadsEl.innerHTML.includes('data-delete-task="tsk_fail_done"'), "Depth 1 节点行不应展示终态单任务删除按钮");
+    setState({ threadExpandedNodes: { ctx_done: ["tsk_fail_done"] } });
+    renderThreadsView(threadsEl, async () => {});
+    assert.ok(threadsEl.innerHTML.includes('data-delete-task="tsk_fail_done"'), "Depth 2 展开节点后应展示终态单任务删除按钮");
+    setState({ threadExpandedNodes: {} });
+  } finally {
+    api.listThreads = origListThreads;
+    resetThreadsViewState();
+  }
 
   // 3) 定时页：failing 显示「忽略异常」、missed 显示「忽略并顺延」、正常条目不显示
   const schEl = makeMockContainer();
@@ -1681,6 +1698,16 @@ test("任务记录: 本机工具带上电脑名，云端 Agent 只显示名字",
     },
   });
 
+  const { api } = await import("../src/web/api.js");
+  const { resetThreadsViewState } = await import("../src/web/views/threads.js");
+  const origListThreads = api.listThreads;
+  resetThreadsViewState();
+  api.listThreads = async () => ({
+    ok: true,
+    threads: store.state.threads,
+    next_cursor: null,
+    has_more: false,
+  });
   const threadListEl = { innerHTML: "", querySelectorAll: () => [] };
   const threadPagerEl = { innerHTML: "", querySelectorAll: () => [] };
   const threadsEl = {
@@ -1692,11 +1719,18 @@ test("任务记录: 本机工具带上电脑名，云端 Agent 只显示名字",
     },
     querySelectorAll: () => [],
   };
-  renderThreadsView(threadsEl, async () => {});
-  assert.ok(sliceBetween(threadsEl.innerHTML, "<aside", "</aside>").includes("MacBook Air · Grok CLI"));
-  assert.ok(threadsEl.innerHTML.includes("MacBook Air · Grok CLI"));
-  assert.ok(threadsEl.innerHTML.includes("Muse 总管"));
-  assert.ok(!threadsEl.innerHTML.includes("MacBook Air · Muse"));
+  try {
+    renderThreadsView(threadsEl, async () => {});
+    await new Promise((r) => setTimeout(r, 10));
+    renderThreadsView(threadsEl, async () => {});
+    assert.ok(sliceBetween(threadsEl.innerHTML, "<aside", "</aside>").includes("MacBook Air · Grok CLI"));
+    assert.ok(threadsEl.innerHTML.includes("MacBook Air · Grok CLI"));
+    assert.ok(threadsEl.innerHTML.includes("Muse 总管"));
+    assert.ok(!threadsEl.innerHTML.includes("MacBook Air · Muse"));
+  } finally {
+    api.listThreads = origListThreads;
+    resetThreadsViewState();
+  }
 
   const homeEl = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
   renderHomeView(homeEl, async () => {});
@@ -2242,6 +2276,15 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
   assert.ok(homeEl.innerHTML.includes("我的 Cursor"), "首页任务动态应显示控制端可读名称");
   assert.ok(!homeEl.innerHTML.includes("ctl_cursor_1"), "首页任务动态不应裸露 ctl_ ID");
 
+  const { resetThreadsViewState } = await import("../src/web/views/threads.js");
+  const origListThreads = api.listThreads;
+  resetThreadsViewState();
+  api.listThreads = async () => ({
+    ok: true,
+    threads: store.state.threads,
+    next_cursor: null,
+    has_more: false,
+  });
   const threadListEl = { innerHTML: "", querySelectorAll: () => [], scrollIntoView: () => {} };
   const threadPagerEl = { innerHTML: "", querySelectorAll: () => [] };
   const threadsEl = {
@@ -2253,12 +2296,19 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
     },
     querySelectorAll: () => [],
   };
-  renderThreadsView(threadsEl, async () => {});
-  assert.ok(threadsEl.innerHTML.includes("发起人：我的 Cursor"), "线程详情发起人应显示控制端可读名称");
-  assert.ok(!threadsEl.innerHTML.includes("ctl_cursor_1"), "线程详情不应裸露发起人 ctl_ ID");
-  const ctlSidebarHtml = sliceBetween(threadsEl.innerHTML, "<aside", "</aside>");
-  assert.ok(ctlSidebarHtml.includes("ctx_ctl_1"), "搜索 Cursor 应匹配到对应控制端发起的线程");
-  assert.ok(!ctlSidebarHtml.includes("ctx_ctl_2"), "搜索 Cursor 不应命中其他控制端线程");
+  try {
+    renderThreadsView(threadsEl, async () => {});
+    await new Promise((r) => setTimeout(r, 10));
+    renderThreadsView(threadsEl, async () => {});
+    assert.ok(threadsEl.innerHTML.includes("发起人：我的 Cursor"), "线程详情发起人应显示控制端可读名称");
+    assert.ok(!threadsEl.innerHTML.includes("ctl_cursor_1"), "线程详情不应裸露发起人 ctl_ ID");
+    const ctlSidebarHtml = sliceBetween(threadsEl.innerHTML, "<aside", "</aside>");
+    assert.ok(ctlSidebarHtml.includes("ctx_ctl_1"), "搜索 Cursor 应匹配到对应控制端发起的线程");
+    assert.ok(!ctlSidebarHtml.includes("ctx_ctl_2"), "搜索 Cursor 不应命中其他控制端线程");
+  } finally {
+    api.listThreads = origListThreads;
+    resetThreadsViewState();
+  }
 
   // 2) renderAgentDrawer：独立 Agent 展示 OAuth 授权连接并可一键断开，device-worker 不展示
   const origDoc = globalThis.document;

@@ -887,7 +887,8 @@ test("7.7 Web live-sync 视图感知 SSE 过滤、指数退避重连及前端 24
     assert.equal(homeRoot.innerHTML.includes("kpi-strip"), false, "首页应已取消旧四格 KPI 统计卡");
     assert.equal(homeRoot.innerHTML.includes("dashboard-side"), false, "首页应已取消右栏侧边栏");
     assert.ok(homeRoot.innerHTML.includes('data-view-thread="ctx_1"'), "首页应按协作 context_id 展示并支持跳转");
-    assert.ok(homeRoot.innerHTML.includes("单测验证中 · 3/5 通过 · 60%"));
+    assert.ok(homeRoot.innerHTML.includes("单测验证中（60%）"));
+    assert.ok(!homeRoot.innerHTML.includes("单测验证中 · 3/5 通过"), "首页不得拼接 stage · detail 原文");
     assert.ok(homeRoot.innerHTML.includes("结果格式不符合要求"));
 
     const threadsRoot = makeMockEl();

@@ -13,6 +13,45 @@ export const HOME_RECENT_DONE_LIMIT = 5;
 
 export const DEFAULT_TEST_PROMPT = "你好，这是一条连接测试。请用一句话回复你当前已连通。";
 
+const CJK_RE = /[\u3400-\u9fff]/;
+
+function parseValidProgressPct(progress) {
+  const raw = progress?.pct ?? progress?.percent;
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 && raw <= 100 ? Math.round(raw) : null;
+  }
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (!/^\d+(?:\.\d+)?$/.test(s)) return null;
+    const n = Number(s);
+    return Number.isFinite(n) && n >= 0 && n <= 100 ? Math.round(n) : null;
+  }
+  return null;
+}
+
+// 首页执行进展文案：只采用含中文的步骤摘要（天然排除裸英文状态与工具占位词），其次有效进度百分比（含 0%），
+// 再回退到友好状态；绝不把 stage 与 detail 原样拼接（详情页保留完整排查信息）。
+export function formatHomeProgressText(progress) {
+  if (!progress || typeof progress !== "object") return "";
+  const candidates = [progress.summary, progress.message, progress.stage, progress.detail];
+  let zhSummary = "";
+  for (const raw of candidates) {
+    const s = String(raw ?? "").trim();
+    if (s && CJK_RE.test(s)) {
+      zhSummary = s;
+      break;
+    }
+  }
+  const pct = parseValidProgressPct(progress);
+  if (zhSummary) {
+    return pct !== null ? `${zhSummary}（${pct}%）` : zhSummary;
+  }
+  if (pct !== null) {
+    return `进度 ${pct}%`;
+  }
+  return "";
+}
+
 function isActiveState(state) {
   return state === "working" || state === "submitted" || state === "input-required" || state === "auth-required";
 }
@@ -395,7 +434,7 @@ function buildAutomationLine(schedules, { now = Date.now(), hubTimezone = "" } =
       hasDeliveryIssue: deliveryIssues.length > 0,
       abnormalCount: abnormal.length,
       actionTab: "schedules",
-      actionFilter: "abnormal",
+      actionFilter: "attention",
       targetScheduleKey: single ? `${single.agent_id}:::${single.id}` : "",
     };
   }
@@ -411,7 +450,7 @@ function buildAutomationLine(schedules, { now = Date.now(), hubTimezone = "" } =
       hasDeliveryIssue: true,
       abnormalCount: 0,
       actionTab: "schedules",
-      actionFilter: "all",
+      actionFilter: "attention",
       targetScheduleKey: single ? `${single.agent_id}:::${single.id}` : "",
     };
   }

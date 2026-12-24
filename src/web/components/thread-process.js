@@ -859,6 +859,19 @@ function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderA
   `;
 }
 
+function getTrustedTaskOriginLabel(task) {
+  if (!task || typeof task !== "object") return "";
+  if (task.origin_kind === "event") return "事件";
+  if (task.origin_kind === "cron") return "定时";
+  if (task.source === "hub_event" || (Boolean(task.schedule_id) && task.from_node === "hub:event")) {
+    return "事件";
+  }
+  if (task.source === "hub_cron" || task.source === "edge_cron" || (Boolean(task.schedule_id) && task.from_node === "hub:cron")) {
+    return "定时";
+  }
+  return "";
+}
+
 function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
   const {
     expandedNodeIds,
@@ -870,6 +883,8 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
     pageHostname = "",
     localDeviceId = "",
     threadIsActive = false,
+    threadTitle = "",
+    threadMode = "",
   } = ctx;
   const isExpanded = expandedNodeIds.has(node.taskId);
   const isSearchHit = highlightTaskId && highlightTaskId === node.taskId;
@@ -919,6 +934,19 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
     : "";
 
   const nodeTimingLabel = formatNodeTimingLabel(node);
+  const omitNodeTitle =
+    threadMode === "direct" &&
+    String(node.title || "").trim() === String(threadTitle || "").trim();
+  const showNodeTitle = Boolean(
+    node.title &&
+      !omitNodeTitle &&
+      node.title !== node.shortResult &&
+      node.title !== node.taskId
+  );
+  const originLabel = getTrustedTaskOriginLabel(node.task);
+  const originChipHtml = originLabel
+    ? `<span class="tl-origin-chip${originLabel === "事件" ? " is-event" : ""}">${escapeHtml(originLabel)}</span>`
+    : "";
   return `
     <div
       class="tr-node${isExpanded ? " is-expanded" : ""}${isSearchHit ? " is-search-hit" : ""}${depth > 0 ? " is-nested" : ""}"
@@ -927,11 +955,12 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
       ${triggerHint}
       <div class="tr-node-row" data-toggle-node="${escapeHtml(node.taskId)}" role="button" tabindex="0" aria-expanded="${isExpanded ? "true" : "false"}">
         <span class="tr-node-caret">${isExpanded ? "▾" : "▸"}</span>
-        <span class="tr-node-agent">${escapeHtml(node.agentName)}</span>
+        <span class="tr-node-agent truncate" title="${escapeHtml(node.agentName)}">${escapeHtml(node.agentName)}</span>
         ${node.roleLabel ? `<span class="tr-node-role">${escapeHtml(node.roleLabel)}</span>` : ""}
-        <span class="pill ${pillTone}">${escapeHtml(pillText)}</span>
+        ${originChipHtml}
+        <span class="pill tr-node-status ${pillTone}">${escapeHtml(pillText)}</span>
         ${schemaFailChipHtml}
-        ${node.title && node.title !== node.shortResult && node.title !== node.taskId ? `<span class="tr-node-title truncate">${escapeHtml(node.title)}</span>` : ""}
+        ${showNodeTitle ? `<span class="tr-node-title truncate" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</span>` : ""}
         <span class="tr-node-summary truncate">${escapeHtml(node.shortResult)}</span>
         ${terminalT3Html}
         ${skipSubtaskBtnHtml}
@@ -949,7 +978,12 @@ function renderProcessSkeleton(vm, ctx) {
   const { chains, hiddenProactiveCount } = vm.processModel;
   const { expandedChainIds, pagination } = ctx;
   if (!chains.length) return "";
-  const nodeCtx = { ...ctx, threadIsActive: vm.header.isActive };
+  const nodeCtx = {
+    ...ctx,
+    threadIsActive: vm.header.isActive,
+    threadTitle: vm.header.title,
+    threadMode: vm.header.threadMode,
+  };
 
   const loadOlderBtn = pagination?.has_more
     ? `<button type="button" class="btn btn-ghost btn-sm" data-load-older-tasks>加载更早记录（已显示 ${pagination.returned_tasks}/${pagination.total_tasks}）</button>`

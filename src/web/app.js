@@ -23,7 +23,11 @@ import {
   updateHomeSyncBanner,
 } from "./views/home.js";
 import { isSchedulePanelOpen, renderSchedulesView } from "./views/schedules.js";
-import { renderThreadsView } from "./views/threads.js";
+import {
+  notifyThreadsLiveUpdate,
+  renderThreadsView,
+  resetThreadsViewState,
+} from "./views/threads.js";
 
 const mainEl = document.getElementById("main-view");
 const drawerRoot = document.getElementById("drawer-root");
@@ -74,34 +78,80 @@ let lastRenderedModalKey = "";
 let lastRenderedDrawerKey = "";
 const staleTabs = new Set();
 
-async function refreshState({ refreshThread = true } = {}) {
+let pendingContextIds = new Set();
+let pendingOnlyProgress = true;
+let pendingReconnected = false;
+
+async function refreshState({ refreshThread = true, contextIds = null, onlyProgress = false, reconnected = false } = {}) {
   const wasDisconnected = !store.pollConnected;
   // 在发起请求前清空已跳过标记，防止请求在途期间新跳过的视图事件在返回后被误清空
   staleTabs.clear();
-  const data = await api.state();
+  let data;
+  try {
+    data = await api.state();
+  } catch (err) {
+    // 仅在有效会话且非 401 时把待刷新上下文并回队列并直发一次独立线程通知，不启动自动重试定时器
+    if (err?.status !== 401 && store.state && !(store.session?.auth_required && !store.session?.authenticated)) {
+      if (refreshThread) pendingThreadRefresh = true;
+      if (reconnected) pendingReconnected = true;
+      if (!onlyProgress) pendingOnlyProgress = false;
+      if (Array.isArray(contextIds)) {
+        for (const cid of contextIds) {
+          if (cid) pendingContextIds.add(String(cid));
+        }
+      }
+      if (refreshThread || (Array.isArray(contextIds) && contextIds.length) || reconnected) {
+        notifyThreadsLiveUpdate({
+          contextIds: Array.isArray(contextIds) ? contextIds : [],
+          onlyProgress,
+          reconnected,
+        });
+      }
+    }
+    throw err;
+  }
   pollSeq = Math.max(pollSeq, Number(data.seq || 0));
   if (wasDisconnected) resetHomePagingCache();
-  const shouldFetchThread = Boolean(refreshThread && store.selectedThreadId && store.activeTab === "threads");
-  const nextThreadDetail = shouldFetchThread
-    ? await api.getThread(store.selectedThreadId).then((r) => r.thread).catch(() => null)
-    : store.selectedThreadDetail;
+  const effReconnected = Boolean(wasDisconnected || reconnected);
   setState({
     state: data,
-    selectedThreadDetail: nextThreadDetail,
     hasSyncedOnce: true,
     lastSyncedAt: Date.now(),
     pollConnected: true,
   });
+  if (refreshThread || contextIds || effReconnected) {
+    notifyThreadsLiveUpdate({
+      contextIds: Array.isArray(contextIds) ? contextIds : [],
+      onlyProgress,
+      reconnected: effReconnected,
+    });
+  }
 }
 
-function scheduleRefreshState({ refreshThread = false } = {}) {
+function scheduleRefreshState({ refreshThread = false, contextIds = [], onlyProgress = false, reconnected = false } = {}) {
   if (refreshThread) pendingThreadRefresh = true;
+  if (reconnected) pendingReconnected = true;
+  if (!onlyProgress) pendingOnlyProgress = false;
+  for (const cid of contextIds) {
+    if (cid) pendingContextIds.add(String(cid));
+  }
   if (refreshTimer) return;
   refreshTimer = setTimeout(() => {
     refreshTimer = null;
     const needThread = pendingThreadRefresh;
+    const ids = [...pendingContextIds];
+    const progOnly = pendingOnlyProgress;
+    const recon = pendingReconnected;
     pendingThreadRefresh = false;
-    void refreshState({ refreshThread: needThread }).catch(() => {});
+    pendingContextIds.clear();
+    pendingOnlyProgress = true;
+    pendingReconnected = false;
+    void refreshState({
+      refreshThread: needThread,
+      contextIds: ids,
+      onlyProgress: progOnly,
+      reconnected: recon,
+    }).catch(() => {});
   }, 120);
 }
 
@@ -119,6 +169,9 @@ function stopLiveSync() {
     refreshTimer = null;
   }
   pendingThreadRefresh = false;
+  pendingContextIds.clear();
+  pendingOnlyProgress = true;
+  pendingReconnected = false;
   if (eventStreamHandle) {
     eventStreamHandle.close();
     eventStreamHandle = null;
@@ -171,7 +224,7 @@ function renderAll() {
       renderHomeView(mainEl, refreshState);
       if (tabChanged) restoreHomeScrollPosition();
     } else if (store.activeTab === "agents") renderAgentsView(mainEl, refreshState);
-    else if (store.activeTab === "threads") renderThreadsView(mainEl, refreshState);
+    else if (store.activeTab === "threads") renderThreadsView(mainEl, refreshState, { reentered: tabChanged });
     else if (store.activeTab === "schedules") renderSchedulesView(mainEl, refreshState);
   } else if (editingInMain && store.activeTab === "home") {
     // 正在首页输入时原地更新断线/截断横幅和按钮禁用态，不重建输入框打断 IME。
@@ -293,7 +346,8 @@ async function startLongPollLoop(gen = liveSyncGen) {
       if (err?.status === 401) {
         stopLiveSync();
         clearHomeTransientState();
-        setState({ state: null, hasSyncedOnce: false, lastSyncedAt: 0 });
+        resetThreadsViewState();
+        setState({ state: null, hasSyncedOnce: false, lastSyncedAt: 0, selectedThreadId: null, selectedThreadDetail: null });
         loginOverlay.classList.remove("hidden");
         return;
       }
@@ -336,7 +390,7 @@ function openEventStream() {
       const nextSeq = Number(payload?.seq || 0);
       if (nextSeq > pollSeq) pollSeq = nextSeq;
       // 重连恢复后无论 seq 是否变化均自动核对，防止漏掉仅依赖时间/内存态的变化或过期审批
-      if (wasDisconnected) scheduleRefreshState({ refreshThread: true });
+      if (wasDisconnected) scheduleRefreshState({ refreshThread: true, reconnected: true });
     },
     onDelta: (payload) => {
       if (gen !== liveSyncGen) return;
@@ -358,7 +412,16 @@ function openEventStream() {
         for (const tab of plan.skippedForTabs) staleTabs.add(tab);
         return;
       }
-      scheduleRefreshState({ refreshThread: plan.shouldRefreshThread });
+      const eventContextIds = events.map((ev) => ev?.contextId || ev?.context_id).filter(Boolean);
+      const onlyProgress = events.length > 0 && events.every((ev) => {
+        const tp = String(ev?.type || "").trim();
+        return tp === "task.progress" || tp === "agent.heartbeat";
+      });
+      scheduleRefreshState({
+        refreshThread: plan.shouldRefreshThread,
+        contextIds: eventContextIds,
+        onlyProgress,
+      });
     },
     onError: () => {
       if (gen !== liveSyncGen) return;
@@ -372,7 +435,8 @@ function openEventStream() {
         if (sess?.auth_required && !sess?.authenticated) {
           stopLiveSync();
           clearHomeTransientState();
-          setState({ state: null, hasSyncedOnce: false, lastSyncedAt: 0 });
+          resetThreadsViewState();
+          setState({ state: null, hasSyncedOnce: false, lastSyncedAt: 0, selectedThreadId: null, selectedThreadDetail: null });
           loginOverlay.classList.remove("hidden");
           return;
         }
@@ -506,6 +570,8 @@ loginForm?.addEventListener("submit", async (e) => {
   try {
     await api.login(token);
     clearHomeTransientState();
+    resetThreadsViewState();
+    setState({ selectedThreadId: null, selectedThreadDetail: null });
     await bootApp();
     showToast("登录成功");
   } catch (err) {
@@ -518,7 +584,8 @@ logoutBtn?.addEventListener("click", async () => {
   await api.logout().catch(() => {});
   stopLiveSync();
   clearHomeTransientState();
-  setState({ state: null, hasSyncedOnce: false, lastSyncedAt: 0 });
+  resetThreadsViewState();
+  setState({ state: null, hasSyncedOnce: false, lastSyncedAt: 0, selectedThreadId: null, selectedThreadDetail: null });
   await bootApp();
 });
 

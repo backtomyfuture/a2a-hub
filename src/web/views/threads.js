@@ -1,4 +1,5 @@
-// 任务记录页主视图：串联左侧 4 Tab 列表、右侧三层阅读深度详情、长记录自动翻页定位与 SSE 状态保稳。
+// 任务记录页主视图：独立摘要历史查询（最近 30~300 整体重取 + 超 300 游标追加）、
+// 共享关注候选查询、请求序号防乱序、SSE 合并刷新与滚动/草稿/展开保稳。
 
 import { api } from "../api.js";
 import { resetScheduleModalState } from "../components/schedule-modal.js";
@@ -27,8 +28,73 @@ import {
   showToast,
 } from "../utils.js";
 
+const THREAD_WINDOW_STEP = 30;
+const THREAD_WINDOW_MAX = 300;
+const ATTENTION_BATCH_SIZE = 1000;
+const DETAIL_BASE_LIMIT = 1000;
+const DETAIL_OLDER_STEP = 100;
+const LATEST_SCROLL_THRESHOLD_PX = 48;
+const MAX_SEARCH_AUTO_PAGES = 5;
+
+function createAllListState() {
+  return {
+    windowSize: THREAD_WINDOW_STEP,
+    windowItems: [],
+    windowNextCursor: null,
+    olderItems: [],
+    olderNextCursor: null,
+    loaded: false,
+    loading: false,
+    loadingMore: false,
+    error: "",
+    hasNewUpdates: false,
+    stale: false,
+    dirtyDuringLoad: false,
+  };
+}
+
+function createAttentionListState() {
+  return {
+    items: [],
+    nextCursor: null,
+    hasMore: false,
+    extraPagesLoaded: 0,
+    loaded: false,
+    loading: false,
+    loadingMore: false,
+    error: "",
+    hasNewUpdates: false,
+    stale: false,
+    dirtyDuringLoad: false,
+  };
+}
+
+let allListState = createAllListState();
+let attentionListState = createAttentionListState();
+// 模块级单调递增序号：切换登录/重置视图时绝不归零，防止注销前在途旧响应与新会话请求重号。
+let allReqSeq = 0;
+let allWindowGen = 0;
+let attnReqSeq = 0;
+let sidebarScrollByView = { all: 0, active: 0, pending: 0, abnormal: 0 };
+let lastRenderedFilter = "all";
+let lastDetailContextId = "";
+let activeContainerRef = null;
+let liveRefreshTimer = null;
+let pendingLiveAllRefresh = false;
+let pendingLiveAttentionRefresh = false;
+
+let detailReqSeq = 0;
+let detailTargetCount = DETAIL_BASE_LIMIT;
+let detailPrevTargetCount = DETAIL_BASE_LIMIT;
+let detailLastTotalTasks = 0;
+let detailLoading = false;
+let detailPassLoopExited = false;
+let detailDirtyDuringLoad = false;
+let detailDirtyPreserveError = true;
+let detailDirtyLoadOlder = false;
+let detailInFlightPromise = null;
 let loadingContextId = "";
-let loadingOlderContextId = "";
+let wasInactiveOnThreads = false;
 let detailErrorState = { contextId: "", message: "" };
 let searchTimer = null;
 let searchReqSeq = 0;
@@ -45,8 +111,644 @@ const openCoordContinueRoots = new Set();
 const threadActivitiesCache = new Map(); // rootTaskId -> { items, loading, loadedAt, error }
 const searchPageExhausted = new Set(); // `${contextId}:${taskId}`
 const searchPageAttempts = new Map(); // `${contextId}:${taskId}` -> number
-const MAX_SEARCH_AUTO_PAGES = 5;
-const THREAD_LIST_PAGE_SIZE = 30;
+
+function normalizeThreadFilter(raw) {
+  const f = String(raw || "").trim().toLowerCase();
+  if (f === "failed" || f === "abnormal") return "abnormal";
+  if (f === "active") return "active";
+  if (f === "pending") return "pending";
+  return "all";
+}
+
+function mergeThreadsUnique(primary = [], secondary = []) {
+  const out = [];
+  const seen = new Set();
+  for (const th of [...primary, ...secondary]) {
+    if (!th || !th.context_id) continue;
+    const cid = String(th.context_id);
+    if (seen.has(cid)) continue;
+    seen.add(cid);
+    out.push(th);
+  }
+  return out;
+}
+
+function getAllDisplayedThreads() {
+  return mergeThreadsUnique(allListState.windowItems, allListState.olderItems);
+}
+
+function getAllHasMore() {
+  if (!allListState.loaded) return false;
+  if (allListState.olderItems.length > 0 || allListState.olderNextCursor !== null) {
+    return Boolean(allListState.olderNextCursor);
+  }
+  return Boolean(allListState.windowNextCursor);
+}
+
+function isInLatestZone(filter = normalizeThreadFilter(store.threadFilter)) {
+  const norm = normalizeThreadFilter(filter);
+  const canReadLiveScroll =
+    store.activeTab === "threads" &&
+    lastRenderedFilter === norm &&
+    Boolean(activeContainerRef?.querySelector?.("[data-thread-list-scroll]"));
+  const scrollEl = canReadLiveScroll ? activeContainerRef.querySelector("[data-thread-list-scroll]") : null;
+  const curScroll = typeof scrollEl?.scrollTop === "number"
+    ? scrollEl.scrollTop
+    : (sidebarScrollByView[norm] || 0);
+  if (curScroll > LATEST_SCROLL_THRESHOLD_PX) return false;
+  if (norm === "all") return allListState.olderItems.length === 0;
+  return attentionListState.extraPagesLoaded === 0;
+}
+
+function setUpdatesBannerVisible(visible) {
+  const banner = activeContainerRef?.querySelector?.("[data-thread-updates-banner]");
+  if (banner) banner.classList?.toggle?.("hidden", !visible);
+}
+
+function resetDetailLoadState({ bumpSeq = false } = {}) {
+  if (bumpSeq) detailReqSeq += 1;
+  detailTargetCount = DETAIL_BASE_LIMIT;
+  detailPrevTargetCount = DETAIL_BASE_LIMIT;
+  detailLastTotalTasks = 0;
+  detailLoading = false;
+  detailPassLoopExited = false;
+  detailDirtyDuringLoad = false;
+  detailDirtyPreserveError = true;
+  detailDirtyLoadOlder = false;
+  detailInFlightPromise = null;
+  loadingContextId = "";
+}
+
+function evictDeletedContext(cid) {
+  const id = String(cid || "").trim();
+  if (!id) return;
+  allListState.windowItems = allListState.windowItems.filter((t) => t?.context_id !== id);
+  allListState.olderItems = allListState.olderItems.filter((t) => t?.context_id !== id);
+  attentionListState.items = attentionListState.items.filter((t) => t?.context_id !== id);
+  if (store.selectedThreadId === id || loadingContextId === id) {
+    resetDetailLoadState({ bumpSeq: true });
+  }
+  // 若恰有删除前的列表请求在途，递增序号/窗口代数并标 stale，防止旧响应把已删线程复活
+  if (allListState.loading || allListState.loadingMore) {
+    allReqSeq += 1;
+    allWindowGen += 1;
+    allListState.loading = false;
+    allListState.loadingMore = false;
+    allListState.dirtyDuringLoad = false;
+    allListState.stale = true;
+  }
+  if (attentionListState.loading || attentionListState.loadingMore) {
+    attnReqSeq += 1;
+    attentionListState.loading = false;
+    attentionListState.loadingMore = false;
+    attentionListState.dirtyDuringLoad = false;
+    attentionListState.stale = true;
+  }
+}
+
+export function resetThreadsViewState() {
+  if (liveRefreshTimer) {
+    clearTimeout(liveRefreshTimer);
+    liveRefreshTimer = null;
+  }
+  pendingLiveAllRefresh = false;
+  pendingLiveAttentionRefresh = false;
+  if (searchTimer) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+  allReqSeq += 1;
+  allWindowGen += 1;
+  attnReqSeq += 1;
+  searchReqSeq += 1;
+  resetDetailLoadState({ bumpSeq: true });
+  allListState = createAllListState();
+  attentionListState = createAttentionListState();
+  sidebarScrollByView = { all: 0, active: 0, pending: 0, abnormal: 0 };
+  lastRenderedFilter = "all";
+  lastDetailContextId = "";
+  wasInactiveOnThreads = false;
+  activeContainerRef = null;
+  detailErrorState = { contextId: "", message: "" };
+  isSearchComposing = false;
+  backendSearchState = { query: "", loading: false, error: "", results: null };
+  openMenuContextId = "";
+  openRelayContextId = "";
+  openRelayTaskId = "";
+  replyPendingFiles.clear();
+  replyDrafts.clear();
+  steerDrafts.clear();
+  continueDrafts.clear();
+  openCoordContinueRoots.clear();
+  threadActivitiesCache.clear();
+  searchPageExhausted.clear();
+  searchPageAttempts.clear();
+}
+
+function scheduleCoalescedRefresh({ refreshAll = false, refreshAttention = false } = {}) {
+  if (refreshAll) pendingLiveAllRefresh = true;
+  if (refreshAttention) pendingLiveAttentionRefresh = true;
+  if (!liveRefreshTimer && (pendingLiveAllRefresh || pendingLiveAttentionRefresh)) {
+    liveRefreshTimer = setTimeout(flushCoalescedLiveRefresh, 150);
+  }
+}
+
+function rerenderIfOnThreads(expectedTab = "") {
+  if (store.activeTab !== "threads") return;
+  const isAttnTab = normalizeThreadFilter(store.threadFilter) !== "all";
+  // 关注池完成加载后，即使停留在「全部」Tab 也需就地刷新顶部角标，避免角标停在「…」或旧值。
+  if (expectedTab === "attention" && !isAttnTab) {
+    if (activeContainerRef && store.state) {
+      const { tabCounts, tabCountsLoaded, tabCountsHasMore, tabCountsError } = buildSidebarRenderContext(store.state);
+      syncTabCountsInPlace(activeContainerRef, { tabCounts, tabCountsLoaded, tabCountsHasMore, tabCountsError });
+    }
+    return;
+  }
+  if (expectedTab === "all" && isAttnTab) return;
+  if (!store.selectedThreadId || !activeContainerRef) {
+    setState({});
+    return;
+  }
+  refreshSidebarBodyOnly(activeContainerRef);
+}
+
+function loadAllWindow(targetSize = allListState.windowSize, { isLoadMore = false, resetOlder = true } = {}) {
+  if (typeof api.listThreads !== "function") return Promise.resolve();
+  const safeSize = Math.min(THREAD_WINDOW_MAX, Math.max(THREAD_WINDOW_STEP, Math.trunc(Number(targetSize) || THREAD_WINDOW_STEP)));
+  const seq = ++allReqSeq;
+  allWindowGen += 1;
+  allListState.loading = !isLoadMore;
+  allListState.loadingMore = Boolean(isLoadMore);
+  allListState.error = "";
+  allListState.dirtyDuringLoad = false;
+  return api
+    .listThreads({ summary: true, limit: safeSize })
+    .then((res) => {
+      if (seq !== allReqSeq) return;
+      const items = Array.isArray(res?.threads) ? res.threads : [];
+      allListState.windowSize = safeSize;
+      allListState.windowItems = items;
+      allListState.windowNextCursor = res?.next_cursor || null;
+      if (resetOlder) {
+        allListState.olderItems = [];
+        allListState.olderNextCursor = null;
+      }
+      allListState.loaded = true;
+      allListState.loading = false;
+      allListState.loadingMore = false;
+      allListState.error = "";
+      if (allListState.dirtyDuringLoad) {
+        allListState.dirtyDuringLoad = false;
+        allListState.stale = true;
+        if (store.activeTab === "threads" && isInLatestZone("all")) {
+          allListState.hasNewUpdates = false;
+          scheduleCoalescedRefresh({ refreshAll: true });
+        } else {
+          allListState.hasNewUpdates = true;
+          if (normalizeThreadFilter(store.threadFilter) === "all") setUpdatesBannerVisible(true);
+        }
+      } else {
+        allListState.stale = false;
+        allListState.hasNewUpdates = false;
+        if (normalizeThreadFilter(store.threadFilter) === "all") setUpdatesBannerVisible(false);
+      }
+      rerenderIfOnThreads("all");
+    })
+    .catch((err) => {
+      if (seq !== allReqSeq) return;
+      allListState.loading = false;
+      allListState.loadingMore = false;
+      allListState.dirtyDuringLoad = false;
+      allListState.error = String(err?.message || "加载任务记录失败");
+      rerenderIfOnThreads("all");
+    });
+}
+
+function loadAllOlderPage() {
+  if (typeof api.listThreads !== "function") return Promise.resolve();
+  // 整窗刷新在途时不并发追加旧游标页，防止新首页与旧后续页拼接或让 loading 卡死
+  if (allListState.loading || allListState.loadingMore) return Promise.resolve();
+  const cursor = allListState.olderItems.length > 0 || allListState.olderNextCursor !== null
+    ? allListState.olderNextCursor
+    : allListState.windowNextCursor;
+  if (!cursor) return Promise.resolve();
+  const seq = ++allReqSeq;
+  const winGen = allWindowGen;
+  allListState.loadingMore = true;
+  allListState.error = "";
+  rerenderIfOnThreads("all");
+  return api
+    .listThreads({ summary: true, limit: THREAD_WINDOW_STEP, cursor })
+    .then((res) => {
+      if (seq !== allReqSeq || winGen !== allWindowGen) return;
+      const incoming = Array.isArray(res?.threads) ? res.threads : [];
+      const existingIds = new Set(getAllDisplayedThreads().map((t) => t.context_id));
+      const appended = incoming.filter((t) => t?.context_id && !existingIds.has(t.context_id));
+      allListState.olderItems = [...allListState.olderItems, ...appended];
+      allListState.olderNextCursor = res?.next_cursor || null;
+      allListState.loadingMore = false;
+      allListState.error = "";
+      rerenderIfOnThreads("all");
+    })
+    .catch((err) => {
+      if (seq !== allReqSeq || winGen !== allWindowGen) return;
+      allListState.loadingMore = false;
+      allListState.error = String(err?.message || "加载更早记录失败");
+      rerenderIfOnThreads("all");
+    });
+}
+
+function loadAttentionBatch({ append = false } = {}) {
+  if (typeof api.listThreads !== "function") return Promise.resolve();
+  if (append && (!attentionListState.nextCursor || attentionListState.loading || attentionListState.loadingMore)) {
+    return Promise.resolve();
+  }
+  const seq = append ? attnReqSeq : ++attnReqSeq;
+  if (append) {
+    attentionListState.loadingMore = true;
+  } else {
+    attentionListState.loading = true;
+    attentionListState.loadingMore = false;
+    attentionListState.dirtyDuringLoad = false;
+  }
+  attentionListState.error = "";
+  const cursor = append ? attentionListState.nextCursor : "";
+  return api
+    .listThreads({ summary: true, view: "attention", limit: ATTENTION_BATCH_SIZE, cursor })
+    .then((res) => {
+      if (seq !== attnReqSeq) return;
+      const incoming = Array.isArray(res?.threads) ? res.threads : [];
+      if (append) {
+        attentionListState.items = mergeThreadsUnique(attentionListState.items, incoming);
+        attentionListState.extraPagesLoaded += 1;
+      } else {
+        attentionListState.items = incoming;
+        attentionListState.extraPagesLoaded = 0;
+      }
+      attentionListState.nextCursor = res?.next_cursor || null;
+      attentionListState.hasMore = Boolean(res?.has_more ?? res?.next_cursor);
+      attentionListState.loaded = true;
+      attentionListState.loading = false;
+      attentionListState.loadingMore = false;
+      attentionListState.error = "";
+      if (!append) {
+        if (attentionListState.dirtyDuringLoad) {
+          attentionListState.dirtyDuringLoad = false;
+          attentionListState.stale = true;
+          const filter = normalizeThreadFilter(store.threadFilter);
+          if (store.activeTab === "threads" && (filter === "all" || isInLatestZone(filter))) {
+            attentionListState.hasNewUpdates = false;
+            scheduleCoalescedRefresh({ refreshAttention: true });
+          } else {
+            attentionListState.hasNewUpdates = true;
+            if (filter !== "all") setUpdatesBannerVisible(true);
+          }
+        } else {
+          attentionListState.stale = false;
+          attentionListState.hasNewUpdates = false;
+          if (normalizeThreadFilter(store.threadFilter) !== "all") setUpdatesBannerVisible(false);
+        }
+      }
+      rerenderIfOnThreads("attention");
+    })
+    .catch((err) => {
+      if (seq !== attnReqSeq) return;
+      attentionListState.loading = false;
+      attentionListState.loadingMore = false;
+      attentionListState.dirtyDuringLoad = false;
+      attentionListState.error = String(err?.message || "加载关注列表失败");
+      rerenderIfOnThreads("attention");
+    });
+}
+
+// 按目标深度统一重取并原子发布详情：未翻页时仍只发 1 次请求，翻过页时先取最新头页再沿本轮游标补至目标深度。
+// 在途期间到来的事件与翻页仅合并记脏并在当前轮结束后补跑一次，彻底消除 M1-M4 竞态、漏项与高频刷新饥饿。
+async function runDetailDepthPass(cid, { preserveErrorOnFail = false, isLoadOlder = false, prevTarget = DETAIL_BASE_LIMIT } = {}) {
+  const seq = ++detailReqSeq;
+  loadingContextId = cid;
+  detailLoading = true;
+  detailPassLoopExited = false;
+  let failedOnCursorPage = false;
+  let passUsedLoadOlder = isLoadOlder;
+  let passPrevTarget = prevTarget;
+
+  try {
+    const headRes = await api.getThread(cid);
+    if (seq !== detailReqSeq || (store.selectedThreadId && store.selectedThreadId !== cid)) {
+      return { loadedMore: false, stale: true };
+    }
+    const headThread = headRes?.thread;
+    if (!headThread) {
+      const notFoundErr = new Error("该协作记录不存在或已被删除。");
+      notFoundErr.status = 404;
+      notFoundErr.code = "not_found";
+      throw notFoundErr;
+    }
+
+    const seenIds = new Set();
+    let ordered = [];
+    for (const t of headThread.tasks || []) {
+      if (t?.id && !seenIds.has(t.id)) {
+        seenIds.add(t.id);
+        ordered.push(t);
+      }
+    }
+    let oldestOrigin = null;
+    let curPg = headThread.pagination || null;
+    const newTotalTasks = Number(curPg?.total_tasks || 0);
+    // 用户已翻过页时，仅按总量正增量（上限 500/次）顺延目标深度以保住正在阅读的最早节点，不追已删或不存在的旧 ID。
+    // 增量严格取自 total_tasks 差值，与翻页点击叠加时不会双计；未翻页线程仍只发 1 次请求。
+    const headDelta =
+      detailTargetCount > DETAIL_BASE_LIMIT && detailLastTotalTasks > 0 && newTotalTasks > detailLastTotalTasks
+        ? Math.min(newTotalTasks - detailLastTotalTasks, 500)
+        : 0;
+    const prevCount = store.selectedThreadDetail?.context_id === cid
+      ? (store.selectedThreadDetail.tasks || []).length
+      : 0;
+
+    // 在循环内动态读取目标深度，头页在途期间用户点「加载更早」可直接沿本轮游标续拉，省去二次头页请求。
+    while (
+      ordered.length < Math.max(DETAIL_BASE_LIMIT, detailTargetCount + headDelta) &&
+      curPg?.has_more &&
+      curPg?.next_before_created_at !== undefined &&
+      curPg?.next_before_created_at !== null
+    ) {
+      if (detailDirtyLoadOlder) {
+        passUsedLoadOlder = true;
+        passPrevTarget = detailPrevTargetCount;
+        detailDirtyLoadOlder = false;
+      }
+      const remaining = Math.max(DETAIL_BASE_LIMIT, detailTargetCount + headDelta) - ordered.length;
+      const pageLimit = Math.min(DETAIL_BASE_LIMIT, Math.max(DETAIL_OLDER_STEP, remaining));
+      let pageRes;
+      try {
+        pageRes = await api.getThread(cid, {
+          limit: pageLimit,
+          before_created_at: curPg.next_before_created_at,
+          before_rowid: curPg.next_before_rowid,
+        });
+      } catch (err) {
+        if (err?.status === 404 || err?.code === "not_found") throw err;
+        failedOnCursorPage = true;
+        throw err;
+      }
+      if (seq !== detailReqSeq || (store.selectedThreadId && store.selectedThreadId !== cid)) {
+        return { loadedMore: false, stale: true };
+      }
+      const pageThread = pageRes?.thread;
+      if (!pageThread) break;
+      const chunk = [];
+      for (const t of pageThread.tasks || []) {
+        if (t?.id && !seenIds.has(t.id)) {
+          seenIds.add(t.id);
+          chunk.push(t);
+        }
+      }
+      if (!chunk.length) break;
+      ordered = [...chunk, ...ordered];
+      oldestOrigin = pageThread.origin || oldestOrigin;
+      curPg = pageThread.pagination || { ...curPg, has_more: false };
+    }
+    detailPassLoopExited = true;
+    if (headDelta > 0) detailTargetCount += headDelta;
+    if (newTotalTasks > 0) detailLastTotalTasks = newTotalTasks;
+
+    const mergedThread = {
+      ...headThread,
+      ...(oldestOrigin ? { origin: oldestOrigin } : {}),
+      tasks: ordered,
+      ...(curPg ? { pagination: { ...curPg, returned_tasks: ordered.length } } : {}),
+    };
+    if (detailErrorState.contextId === cid) {
+      detailErrorState = { contextId: "", message: "" };
+    }
+    // 仅清理当前线程内已离开 input-required 的草稿，严禁误删其他线程未发送的草稿
+    for (const t of ordered) {
+      if (t?.id && t.state !== "input-required") replyDrafts.delete(t.id);
+    }
+    setState({ selectedThreadId: cid, selectedThreadDetail: mergedThread });
+    return { loadedMore: ordered.length > prevCount, stale: false };
+  } catch (err) {
+    if (seq !== detailReqSeq || (store.selectedThreadId && store.selectedThreadId !== cid)) {
+      return { loadedMore: false, stale: true };
+    }
+    const isNotFound = err?.status === 404 || err?.code === "not_found";
+    if (isNotFound) {
+      detailDirtyDuringLoad = false;
+      detailDirtyLoadOlder = false;
+      evictDeletedContext(cid);
+      detailErrorState = {
+        contextId: cid,
+        message: String(err?.message || "该协作记录不存在或已被删除。"),
+      };
+      setState({ selectedThreadDetail: null });
+      return { loadedMore: false, stale: false };
+    }
+    if (failedOnCursorPage) {
+      if (passUsedLoadOlder) {
+        detailTargetCount = passPrevTarget;
+        showToast(err?.message || "加载更早记录失败", true);
+      }
+      detailDirtyDuringLoad = false;
+      detailDirtyLoadOlder = false;
+      return { loadedMore: false, stale: false };
+    }
+    if (preserveErrorOnFail) {
+      if (passUsedLoadOlder) {
+        detailTargetCount = passPrevTarget;
+        showToast(err?.message || "加载更早记录失败", true);
+      }
+      detailDirtyDuringLoad = false;
+      detailDirtyLoadOlder = false;
+      return { loadedMore: false, stale: false };
+    }
+    detailDirtyDuringLoad = false;
+    detailDirtyLoadOlder = false;
+    detailErrorState = {
+      contextId: cid,
+      message: String(err?.message || "暂时无法读取该协作记录，请稍后重试。"),
+    };
+    setState({});
+    return { loadedMore: false, stale: false };
+  } finally {
+    if (seq === detailReqSeq) {
+      detailLoading = false;
+      detailPassLoopExited = false;
+      loadingContextId = "";
+    }
+  }
+}
+
+function fetchThreadDetail(contextId, { preserveErrorOnFail = false, isLoadOlder = false } = {}) {
+  const cid = String(contextId || "").trim();
+  if (!cid || typeof api.getThread !== "function") return Promise.resolve({ loadedMore: false, stale: false });
+
+  if (isLoadOlder) {
+    const curLen = store.selectedThreadDetail?.context_id === cid
+      ? (store.selectedThreadDetail.tasks || []).length
+      : 0;
+    const prevTarget = detailTargetCount;
+    if (!detailDirtyLoadOlder) detailPrevTargetCount = prevTarget;
+    detailTargetCount = Math.max(detailTargetCount, curLen) + DETAIL_OLDER_STEP;
+  }
+
+  // 在途期间只记脏并复用同一 Promise 链，当前轮完成后补取一次（避免高频刷新饥饿）
+  if (detailLoading && loadingContextId === cid && detailInFlightPromise) {
+    if (isLoadOlder) {
+      detailDirtyLoadOlder = true;
+      if (detailPassLoopExited) detailDirtyDuringLoad = true;
+    } else {
+      detailDirtyDuringLoad = true;
+    }
+    detailDirtyPreserveError = detailDirtyPreserveError && preserveErrorOnFail;
+    return detailInFlightPromise;
+  }
+
+  const startPrevTarget = isLoadOlder ? detailPrevTargetCount : detailTargetCount;
+  detailDirtyDuringLoad = false;
+  detailDirtyPreserveError = true;
+  detailDirtyLoadOlder = false;
+
+  const p = (async () => {
+    let lastResult = await runDetailDepthPass(cid, {
+      preserveErrorOnFail,
+      isLoadOlder,
+      prevTarget: startPrevTarget,
+    });
+    while (
+      detailDirtyDuringLoad &&
+      !lastResult.stale &&
+      (!store.selectedThreadId || store.selectedThreadId === cid) &&
+      detailErrorState.contextId !== cid
+    ) {
+      const nextPreserveErr = detailDirtyPreserveError;
+      const nextIsLoadOlder = detailDirtyLoadOlder;
+      const nextPrevTarget = detailPrevTargetCount;
+      detailDirtyDuringLoad = false;
+      detailDirtyPreserveError = true;
+      detailDirtyLoadOlder = false;
+      lastResult = await runDetailDepthPass(cid, {
+        preserveErrorOnFail: nextPreserveErr,
+        isLoadOlder: nextIsLoadOlder,
+        prevTarget: nextPrevTarget,
+      });
+    }
+    return lastResult;
+  })();
+
+  const wrapped = p.finally(() => {
+    if (detailInFlightPromise === wrapped) detailInFlightPromise = null;
+  });
+  detailInFlightPromise = wrapped;
+  return wrapped;
+}
+
+function flushCoalescedLiveRefresh() {
+  liveRefreshTimer = null;
+  const doAll = pendingLiveAllRefresh;
+  const doAttn = pendingLiveAttentionRefresh;
+  pendingLiveAllRefresh = false;
+  pendingLiveAttentionRefresh = false;
+  if (store.activeTab !== "threads") return;
+  const filter = normalizeThreadFilter(store.threadFilter);
+  if (doAll && !allListState.loading) {
+    if (allListState.loaded && isInLatestZone("all")) {
+      void loadAllWindow(allListState.windowSize, { isLoadMore: false, resetOlder: true });
+    } else if (!allListState.loaded && !allListState.error) {
+      void loadAllWindow(allListState.windowSize, { isLoadMore: false, resetOlder: true });
+    }
+  }
+  if (doAttn && !attentionListState.loading) {
+    if (filter === "all" || (attentionListState.extraPagesLoaded === 0 && isInLatestZone(filter))) {
+      void loadAttentionBatch({ append: false });
+    }
+  }
+}
+
+// 供 app.js 在相关 SSE 事件或断线重连时调用：不在心跳时拉历史，不丢弃首次加载期间的新事件，停留在历史区时不强跳或重绘列表。
+export function notifyThreadsLiveUpdate({ contextIds = [], onlyProgress = false, reconnected = false } = {}) {
+  const filter = normalizeThreadFilter(store.threadFilter);
+  const selectedCid = String(store.selectedThreadId || "").trim();
+  const ids = Array.isArray(contextIds) ? contextIds.map(String).filter(Boolean) : [];
+
+  if (store.activeTab !== "threads") {
+    wasInactiveOnThreads = true;
+    if (!onlyProgress || reconnected) {
+      if (allListState.loading) allListState.dirtyDuringLoad = true;
+      else allListState.stale = true;
+      if (attentionListState.loading) attentionListState.dirtyDuringLoad = true;
+      else attentionListState.stale = true;
+    }
+    return;
+  }
+
+  // 详情始终读取最新结果（按已浏览深度重取，404 会清缓存并呈现错误框）
+  if (selectedCid && (reconnected || ids.length === 0 || ids.includes(selectedCid))) {
+    if (onlyProgress && !ids.includes(selectedCid) && !reconnected) {
+      // 其他线程的 progress 事件不打扰当前详情
+    } else {
+      void fetchThreadDetail(selectedCid, { preserveErrorOnFail: true });
+    }
+  }
+
+  if (onlyProgress && !reconnected) return;
+
+  let needAll = false;
+  let needAttn = false;
+
+  if (allListState.loading) {
+    allListState.dirtyDuringLoad = true;
+  } else if (filter === "all" && isInLatestZone("all")) {
+    if (allListState.loaded) needAll = true;
+  } else {
+    allListState.stale = true;
+    if (filter === "all") {
+      allListState.hasNewUpdates = true;
+      setUpdatesBannerVisible(true);
+    }
+  }
+
+  if (attentionListState.loading) {
+    attentionListState.dirtyDuringLoad = true;
+  } else if (
+    (attentionListState.loaded || Boolean(attentionListState.error)) &&
+    (filter === "all" || (!attentionListState.loaded ? isInLatestZone(filter) : (attentionListState.extraPagesLoaded === 0 && isInLatestZone(filter))))
+  ) {
+    // 停留在「全部」页时无条件重取首批关注候选（忽略此前在关注 Tab 的续读状态），并在首载失败后允许下一事件/重连恢复一次。
+    needAttn = true;
+  } else {
+    attentionListState.stale = true;
+    if (filter !== "all") {
+      attentionListState.hasNewUpdates = true;
+      setUpdatesBannerVisible(true);
+    }
+  }
+
+  if (needAll || needAttn) {
+    scheduleCoalescedRefresh({ refreshAll: needAll, refreshAttention: needAttn });
+  }
+}
+
+function handleBackToLatest(container) {
+  const filter = normalizeThreadFilter(store.threadFilter);
+  sidebarScrollByView[filter] = 0;
+  const scrollEl = container?.querySelector?.("[data-thread-list-scroll]");
+  if (scrollEl) scrollEl.scrollTop = 0;
+  allListState.windowSize = THREAD_WINDOW_STEP;
+  allListState.olderItems = [];
+  allListState.olderNextCursor = null;
+  allListState.hasNewUpdates = false;
+  attentionListState.extraPagesLoaded = 0;
+  attentionListState.hasNewUpdates = false;
+  setUpdatesBannerVisible(false);
+  if (filter === "all") {
+    void loadAttentionBatch({ append: false });
+    void loadAllWindow(THREAD_WINDOW_STEP, { isLoadMore: false, resetOlder: true });
+  } else {
+    allListState.stale = true;
+    void loadAttentionBatch({ append: false });
+  }
+}
 
 function resolveAgentFromMap(agentMap, id) {
   if (!id || !agentMap) return null;
@@ -54,8 +756,6 @@ function resolveAgentFromMap(agentMap, id) {
   if (typeof agentMap === "object" && Object.prototype.hasOwnProperty.call(agentMap, id)) return agentMap[id] || null;
   return null;
 }
-
-
 
 function parseStrictNonNegativeInt(raw) {
   if (typeof raw === "number") {
@@ -446,77 +1146,77 @@ async function ensureDetailActivities(detail, { force = false } = {}) {
   }
 }
 
-// 长记录翻页加载更早任务，合并后保持 origin 与最新状态不变
+// 长记录翻页加载更早任务：统一走按目标深度的详情刷新路径，消除乱序漏项与状态回退
 async function loadOlderTasks(contextId) {
   const cur = store.selectedThreadDetail;
   if (!cur || cur.context_id !== contextId) return false;
-  const pg = cur.pagination;
-  if (!pg?.has_more || loadingOlderContextId === contextId) return false;
-  loadingOlderContextId = contextId;
-  try {
-    const res = await api.getThread(contextId, {
-      limit: 100,
-      before_created_at: pg.next_before_created_at,
-      before_rowid: pg.next_before_rowid,
-    });
-    const olderThread = res?.thread;
-    if (!olderThread || store.selectedThreadId !== contextId) return false;
-    const latest = store.selectedThreadDetail;
-    const existingIds = new Set((latest?.tasks || []).map((t) => t.id));
-    const prepended = (olderThread.tasks || []).filter((t) => t && !existingIds.has(t.id));
-    const mergedTasks = [...prepended, ...(latest?.tasks || [])];
-    const nextPg = olderThread.pagination
-      ? {
-          ...olderThread.pagination,
-          returned_tasks: mergedTasks.length,
-        }
-      : { ...pg, has_more: false, returned_tasks: mergedTasks.length };
-    setState({
-      selectedThreadDetail: {
-        ...latest,
-        origin: olderThread.origin || latest.origin,
-        tasks: mergedTasks,
-        pagination: nextPg,
-      },
-    });
-    return prepended.length > 0;
-  } catch (err) {
-    showToast(err?.message || "加载更早记录失败", true);
-    return false;
-  } finally {
-    loadingOlderContextId = "";
-  }
+  if (!cur.pagination?.has_more) return false;
+  const res = await fetchThreadDetail(contextId, { preserveErrorOnFail: true, isLoadOlder: true });
+  return Boolean(res?.loadedMore);
 }
 
 // 捕获重渲染前的滚动条与焦点草稿，避免 SSE 推送打断阅读或清掉输入内容
+function captureSidebarFocusSpec(container) {
+  const ae = typeof document !== "undefined" ? document.activeElement : null;
+  if (!ae || !container.contains?.(ae)) return null;
+  const selStart = typeof ae.selectionStart === "number" ? ae.selectionStart : null;
+  const selEnd = typeof ae.selectionEnd === "number" ? ae.selectionEnd : null;
+  if (ae.matches?.("[data-thread-search]")) {
+    return { selector: "[data-thread-search]", selStart, selEnd };
+  }
+  if (ae.matches?.("[data-thread-load-more]")) {
+    const mode = ae.getAttribute?.("data-thread-load-more") || "";
+    return {
+      selector: mode ? `[data-thread-load-more="${CSS.escape(mode)}"]` : "[data-thread-load-more]",
+      fallbackSelector: "[data-thread-list-scroll]",
+      selStart: null,
+      selEnd: null,
+    };
+  }
+  if (ae.matches?.("[data-select-thread]")) {
+    const cid = ae.getAttribute?.("data-select-thread") || "";
+    return cid
+      ? { selector: `[data-select-thread="${CSS.escape(cid)}"]`, selStart: null, selEnd: null }
+      : null;
+  }
+  return null;
+}
+
 function captureInteractionSnapshot(container) {
-  const sidebarScroll = container.querySelector("[data-thread-list-scroll]")?.scrollTop ?? null;
+  const curFilter = normalizeThreadFilter(store.threadFilter);
+  const switchingFilter = lastRenderedFilter !== curFilter;
+  const sidebarEl = container.querySelector("[data-thread-list-scroll]");
+  if (!switchingFilter && sidebarEl && typeof sidebarEl.scrollTop === "number") {
+    sidebarScrollByView[curFilter] = sidebarEl.scrollTop;
+  }
+  const sidebarScroll = sidebarScrollByView[curFilter] || 0;
   const detailScroll = container.querySelector("[data-thread-detail-scroll]")?.scrollTop ?? null;
 
-  container.querySelectorAll("[data-reply-form]").forEach((form) => {
-    const tid = form.getAttribute("data-reply-form");
-    const field = form.querySelector('input[name="reply"], textarea[name="body"]');
-    if (tid && field) replyDrafts.set(tid, field.value);
-  });
-  container.querySelectorAll("[data-coord-steer-form]").forEach((form) => {
-    const rootId = form.getAttribute("data-coord-root") || form.getAttribute("data-coord-steer-form");
-    const inp = form.querySelector('input[name="note"]');
-    if (rootId && inp) steerDrafts.set(rootId, inp.value);
-  });
-  container.querySelectorAll("[data-coord-continue-form]").forEach((form) => {
-    const rootId = form.getAttribute("data-coord-continue-form");
-    const ta = form.querySelector('textarea[name="instruction"]');
-    if (rootId && ta) continueDrafts.set(rootId, ta.value);
-  });
+  // 仅当容器仍处于任务记录页（存在 .thread-layout）时才采集输入框草稿，防止从首页返回时读到首页同任务的空回复框覆盖未发草稿。
+  if (container.querySelector?.(".thread-layout")) {
+    container.querySelectorAll("[data-reply-form]").forEach((form) => {
+      const tid = form.getAttribute("data-reply-form");
+      const field = form.querySelector?.('input[name="reply"], textarea[name="body"]');
+      if (tid && field) replyDrafts.set(tid, field.value);
+    });
+    container.querySelectorAll("[data-coord-steer-form]").forEach((form) => {
+      const rootId = form.getAttribute("data-coord-root") || form.getAttribute("data-coord-steer-form");
+      const inp = form.querySelector?.('input[name="note"]');
+      if (rootId && inp) steerDrafts.set(rootId, inp.value);
+    });
+    container.querySelectorAll("[data-coord-continue-form]").forEach((form) => {
+      const rootId = form.getAttribute("data-coord-continue-form");
+      const ta = form.querySelector?.('textarea[name="instruction"]');
+      if (rootId && ta) continueDrafts.set(rootId, ta.value);
+    });
+  }
 
-  let focusSpec = null;
+  let focusSpec = captureSidebarFocusSpec(container);
   const ae = typeof document !== "undefined" ? document.activeElement : null;
-  if (ae && container.contains(ae)) {
+  if (!focusSpec && ae && container.contains?.(ae)) {
     const selStart = typeof ae.selectionStart === "number" ? ae.selectionStart : null;
     const selEnd = typeof ae.selectionEnd === "number" ? ae.selectionEnd : null;
-    if (ae.matches?.("[data-thread-search]")) {
-      focusSpec = { selector: "[data-thread-search]", selStart, selEnd };
-    } else if (ae.closest?.("[data-reply-form]")) {
+    if (ae.closest?.("[data-reply-form]")) {
       const tid = ae.closest("[data-reply-form]").getAttribute("data-reply-form");
       if (tid) focusSpec = { selector: `[data-reply-form="${CSS.escape(tid)}"] input[name="reply"], [data-reply-form="${CSS.escape(tid)}"] textarea[name="body"]`, selStart, selEnd };
     } else if (ae.closest?.("[data-coord-steer-form]")) {
@@ -530,86 +1230,207 @@ function captureInteractionSnapshot(container) {
   return { sidebarScroll, detailScroll, focusSpec };
 }
 
+function restoreFocusSpec(container, focusSpec) {
+  if (!focusSpec?.selector) return;
+  const el =
+    container.querySelector(focusSpec.selector) ||
+    (focusSpec.fallbackSelector ? container.querySelector(focusSpec.fallbackSelector) : null);
+  if (el && typeof el.focus === "function") {
+    el.focus({ preventScroll: true });
+    if (focusSpec.selStart !== null && typeof el.setSelectionRange === "function") {
+      try {
+        el.setSelectionRange(focusSpec.selStart, focusSpec.selEnd ?? focusSpec.selStart);
+      } catch {}
+    }
+  }
+}
+
 function restoreInteractionSnapshot(container, snap) {
   container.querySelectorAll("[data-reply-form]").forEach((form) => {
     const tid = form.getAttribute("data-reply-form");
-    const field = form.querySelector('input[name="reply"], textarea[name="body"]');
+    const field = form.querySelector?.('input[name="reply"], textarea[name="body"]');
     if (tid && field && replyDrafts.has(tid) && !field.value) {
       field.value = replyDrafts.get(tid);
     }
   });
   if (!snap) return;
   const sidebarEl = container.querySelector("[data-thread-list-scroll]");
-  if (sidebarEl && snap.sidebarScroll !== null) sidebarEl.scrollTop = snap.sidebarScroll;
+  if (sidebarEl && snap.sidebarScroll !== null && snap.sidebarScroll !== undefined) {
+    sidebarEl.scrollTop = snap.sidebarScroll;
+  }
   const detailEl = container.querySelector("[data-thread-detail-scroll]");
-  if (detailEl && snap.detailScroll !== null) detailEl.scrollTop = snap.detailScroll;
-  if (snap.focusSpec?.selector) {
-    const el = container.querySelector(snap.focusSpec.selector);
-    if (el && typeof el.focus === "function") {
-      el.focus({ preventScroll: true });
-      if (snap.focusSpec.selStart !== null && typeof el.setSelectionRange === "function") {
-        try {
-          el.setSelectionRange(snap.focusSpec.selStart, snap.focusSpec.selEnd ?? snap.focusSpec.selStart);
-        } catch {}
+  if (detailEl && snap.detailScroll !== null && snap.detailScroll !== undefined) {
+    detailEl.scrollTop = snap.detailScroll;
+  }
+  restoreFocusSpec(container, snap.focusSpec);
+}
+
+function buildSidebarRenderContext(s) {
+  const agentMap = new Map((s.agents || []).map((a) => [a.id, a]));
+  const controllerMap = buildControllerMap(s);
+  const normalizedFilter = normalizeThreadFilter(store.threadFilter);
+  const isAttentionView = normalizedFilter !== "all";
+  const allDisplayed = getAllDisplayedThreads();
+  const activeSource = isAttentionView ? attentionListState.items : allDisplayed;
+  const allHasMore = getAllHasMore();
+  const listModel = buildThreadListModel(activeSource, {
+    filter: normalizedFilter,
+    agentMap,
+    controllerMap,
+    attentionHasMore: attentionListState.hasMore,
+  });
+  // 标签角标始终从共享的关注候选池计算，绝不拿「全部」当前窗口的 30 条切片冒充全局角标。
+  const attentionModel = isAttentionView
+    ? listModel
+    : buildThreadListModel(attentionListState.items, {
+        filter: "all",
+        agentMap,
+        controllerMap,
+        attentionHasMore: attentionListState.hasMore,
+      });
+  const activeListState = isAttentionView ? attentionListState : allListState;
+  const hasMore = isAttentionView ? attentionListState.hasMore : allHasMore;
+  const hasNewUpdates = isAttentionView
+    ? attentionListState.hasNewUpdates
+    : allListState.hasNewUpdates;
+  return {
+    agentMap,
+    controllerMap,
+    normalizedFilter,
+    isAttentionView,
+    listModel,
+    activeListState,
+    hasMore,
+    loadedCount: activeSource.length,
+    hasNewUpdates,
+    tabCounts: attentionModel.counts,
+    tabCountsLoaded: attentionListState.loaded,
+    tabCountsHasMore: attentionListState.hasMore,
+    tabCountsError: attentionListState.error,
+  };
+}
+
+function ensureActiveListLoaded(normalizedFilter) {
+  // 过期自动补刷严格检查 !error 与 !pendingLive*Refresh，防止 502 紧循环及 150ms 合并定时器重复发单。
+  if (normalizedFilter === "all") {
+    if (!allListState.loaded && !allListState.loading && !allListState.error) {
+      void loadAllWindow(allListState.windowSize, { isLoadMore: false, resetOlder: true });
+    } else if (
+      allListState.stale &&
+      !allListState.loading &&
+      !allListState.loadingMore &&
+      !allListState.error &&
+      !pendingLiveAllRefresh
+    ) {
+      if (isInLatestZone("all")) {
+        void loadAllWindow(allListState.windowSize, { isLoadMore: false, resetOlder: true });
+      } else {
+        allListState.hasNewUpdates = true;
       }
+    }
+  }
+  // 无论当前在哪个 Tab，均维护共享关注候选池以保证顶部角标准确（未加载完显示「…」）。
+  if (!attentionListState.loaded && !attentionListState.loading && !attentionListState.error) {
+    void loadAttentionBatch({ append: false });
+  } else if (
+    attentionListState.stale &&
+    !attentionListState.loading &&
+    !attentionListState.loadingMore &&
+    !attentionListState.error &&
+    !pendingLiveAttentionRefresh
+  ) {
+    if (normalizedFilter === "all") {
+      // 在「全部」页忽略此前关注 Tab 的续读状态，直接重取首批候选，防止角标冻结
+      void loadAttentionBatch({ append: false });
+    } else if (isInLatestZone(normalizedFilter)) {
+      void loadAttentionBatch({ append: false });
+    } else {
+      attentionListState.hasNewUpdates = true;
     }
   }
 }
 
-export function renderThreadsView(container, refreshFn) {
+export function renderThreadsView(container, refreshFn, { reentered = false } = {}) {
   const s = store.state;
   if (!s) return;
-  const threads = Array.isArray(s.threads) ? s.threads : [];
-  if (!threads.length) {
-    container.innerHTML = `<div class="empty-box">暂无任务记录。点击右上角「+ 发起任务」开始让 Agent 为你工作。</div>`;
-    return;
+  activeContainerRef = container;
+  const needRevalidateDetail = Boolean(reentered || wasInactiveOnThreads);
+  wasInactiveOnThreads = false;
+
+  // 若选中线程在点击处理器之外发生变化（如深链跳转/重置），重置详情深度与在途状态
+  const nextSelectedId = String(store.selectedThreadId || "");
+  if (nextSelectedId !== lastDetailContextId) {
+    resetDetailLoadState({ bumpSeq: true });
+    lastDetailContextId = nextSelectedId;
+  }
+
+  // 从首页/自动化跳转直达时若清空了搜索词，同步清理残留的后端检索状态，防止被旧搜索结果遮蔽。
+  if (
+    !String(store.threadSearch || "").trim() &&
+    (backendSearchState.query || backendSearchState.results || backendSearchState.loading || backendSearchState.error)
+  ) {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    searchReqSeq += 1;
+    backendSearchState = { query: "", loading: false, error: "", results: null };
   }
 
   const snap = captureInteractionSnapshot(container);
-  const agentMap = new Map((s.agents || []).map((a) => [a.id, a]));
-  const controllerMap = buildControllerMap(s);
-  const normalizedFilter = store.threadFilter === "failed" ? "abnormal" : (store.threadFilter || "all");
-  const listModel = buildThreadListModel(threads, {
-    filter: normalizedFilter,
-    scheduledSummary: s.scheduled_summary || null,
+  const ctx = buildSidebarRenderContext(s);
+  const {
     agentMap,
     controllerMap,
-  });
+    normalizedFilter,
+    isAttentionView,
+    listModel,
+    activeListState,
+    hasMore,
+    loadedCount,
+    tabCounts,
+    tabCountsLoaded,
+    tabCountsHasMore,
+    tabCountsError,
+  } = ctx;
 
-  const fallbackFirst =
-    listModel.visibleItems[0]?.context_id ||
-    listModel.routineScheduled[0]?.context_id ||
-    threads[0].context_id;
+  // 绝不依赖 /api/v1/state 的快照长度决定任务记录是否为空或还有多少历史。
+  ensureActiveListLoaded(normalizedFilter);
+  // 关注池首次加载失败后，仅在用户重新进入任务记录页时重试一次（普通重渲染不重试，防风暴）
+  if (needRevalidateDetail && !attentionListState.loaded && attentionListState.error && !attentionListState.loading) {
+    void loadAttentionBatch({ append: false });
+  }
+  const hasNewUpdates = isAttentionView
+    ? attentionListState.hasNewUpdates
+    : allListState.hasNewUpdates;
+  lastRenderedFilter = normalizedFilter;
+
+  const fallbackFirst = listModel.visibleItems[0]?.context_id || "";
   const activeContextId = store.selectedThreadId || fallbackFirst;
 
-  const hasDetailError = detailErrorState.contextId === activeContextId && Boolean(detailErrorState.message);
-  if (store.selectedThreadDetail?.context_id !== activeContextId && loadingContextId !== activeContextId && !hasDetailError) {
-    loadingContextId = activeContextId;
-    void api
-      .getThread(activeContextId)
-      .then((res) => {
-        loadingContextId = "";
-        if (detailErrorState.contextId === activeContextId) {
-          detailErrorState = { contextId: "", message: "" };
-        }
-        if (store.selectedThreadId && store.selectedThreadId !== activeContextId) return;
-        setState({ selectedThreadId: activeContextId, selectedThreadDetail: res.thread });
-      })
-      .catch((err) => {
-        loadingContextId = "";
-        if (store.selectedThreadId && store.selectedThreadId !== activeContextId) return;
-        detailErrorState = {
-          contextId: activeContextId,
-          message: String(err?.message || "暂时无法读取该协作记录，请稍后重试。"),
-        };
-        setState({});
+  const hasDetailError = Boolean(activeContextId) && detailErrorState.contextId === activeContextId && Boolean(detailErrorState.message);
+  if (needRevalidateDetail && activeContextId && !hasDetailError) {
+    // 若旧详情请求仍在途，复用 dirty 标记让当前轮结束后自动补核对一次，防止返回后停在旧详情
+    if (detailLoading && loadingContextId === activeContextId) {
+      detailDirtyDuringLoad = true;
+    } else {
+      void fetchThreadDetail(activeContextId, {
+        preserveErrorOnFail: store.selectedThreadDetail?.context_id === activeContextId,
       });
+    }
+  } else if (
+    activeContextId &&
+    !hasDetailError &&
+    loadingContextId !== activeContextId &&
+    store.selectedThreadDetail?.context_id !== activeContextId
+  ) {
+    void fetchThreadDetail(activeContextId, { preserveErrorOnFail: false });
   }
 
-  const detail = store.selectedThreadDetail?.context_id === activeContextId ? store.selectedThreadDetail : null;
-  const rawLogMode = Boolean(store.threadRawLogMode?.[activeContextId]);
-  const reqExpanded = Boolean(store.threadExpandedRequirement?.[activeContextId]);
-  const replyExpanded = Boolean(store.threadExpandedReply?.[activeContextId]);
+  const detail = activeContextId && store.selectedThreadDetail?.context_id === activeContextId ? store.selectedThreadDetail : null;
+  const rawLogMode = Boolean(activeContextId && store.threadRawLogMode?.[activeContextId]);
+  const reqExpanded = Boolean(activeContextId && store.threadExpandedRequirement?.[activeContextId]);
+  const replyExpanded = Boolean(activeContextId && store.threadExpandedReply?.[activeContextId]);
   const expandedNodeIds = getExpandedSet(store.threadExpandedNodes, activeContextId);
   const expandedChainIds = getExpandedSet(store.threadExpandedChains, activeContextId);
   const localDeviceId = String(
@@ -618,20 +1439,29 @@ export function renderThreadsView(container, refreshFn) {
   const pageHostname = typeof globalThis.location?.hostname === "string" ? globalThis.location.hostname : "";
 
   let vm = null;
-  let detailHtml = hasDetailError
-    ? `<div class="tr-detail-error">
+  let detailHtml = "";
+  if (!activeContextId) {
+    if (!activeListState.loaded && activeListState.loading) {
+      detailHtml = `<div class="muted" style="padding:36px;text-align:center">正在加载协作记录…</div>`;
+    } else if (isAttentionView && hasMore) {
+      detailHtml = `<div class="muted" style="padding:36px;text-align:center">当前批次暂未匹配到该分类，可在左侧继续加载更多记录。</div>`;
+    } else {
+      detailHtml = `<div class="empty-box" style="margin:12px">暂无可展示的任务记录。点击右上角「+ 发起任务」开始让 Agent 为你工作。</div>`;
+    }
+  } else if (hasDetailError) {
+    detailHtml = `<div class="tr-detail-error">
         <strong>无法打开这条协作记录</strong>
         <div class="muted">${escapeHtml(detailErrorState.message)}</div>
         <div class="row" style="gap:8px;justify-content:center;flex-wrap:wrap">
           <button type="button" class="btn btn-secondary btn-sm" data-retry-load-thread="${escapeHtml(activeContextId)}">重试加载</button>
           <button type="button" class="btn btn-ghost btn-sm" data-back-to-thread-list>返回全部记录</button>
         </div>
-      </div>`
-    : `<div class="muted" style="padding:36px;text-align:center">正在加载协作详情…</div>`;
-  if (detail) {
+      </div>`;
+  } else if (!detail) {
+    detailHtml = `<div class="muted" style="padding:36px;text-align:center">正在加载协作详情…</div>`;
+  } else {
     const activities = collectCachedActivitiesForDetail(detail);
     vm = buildThreadViewModel(detail, { agentMap, controllerMap, activities });
-
 
     const activeCoordRootId = vm.header.activeCoordinator?.root_task_id || "";
     const latestCoordRootId = vm.header.latestCoordinator?.root_task_id || "";
@@ -670,11 +1500,21 @@ export function renderThreadsView(container, refreshFn) {
     selectedThreadId: activeContextId,
     searchQuery: store.threadSearch || "",
     searchState: backendSearchState,
-    scheduledExpanded: Boolean(store.threadScheduledExpanded),
-    page: store.threadPage || 1,
-    pageSize: THREAD_LIST_PAGE_SIZE,
+    listStatus: {
+      loaded: activeListState.loaded,
+      loading: activeListState.loading,
+      error: activeListState.error,
+    },
+    hasMore,
+    loadingMore: activeListState.loadingMore,
+    loadedCount,
+    isAttentionView,
+    hasNewUpdates,
     agentMap,
-    controllerMap,
+    tabCounts,
+    tabCountsLoaded,
+    tabCountsHasMore,
+    tabCountsError,
   });
 
   container.innerHTML = `
@@ -772,63 +1612,121 @@ function bindSidebarListBodyEvents(scopeEl) {
       if (store.selectedThreadId === cid && store.selectedThreadDetail?.context_id === cid) {
         setState({});
       } else {
+        // 切换选中时重置目标深度并递增序号，避免在途旧请求（如 A→B→A 或旧翻页）覆盖当前线程
+        resetDetailLoadState({ bumpSeq: true });
+        lastDetailContextId = cid;
         setState({ selectedThreadId: cid, selectedThreadDetail: null });
       }
     });
   });
 
-  scopeEl.querySelectorAll("[data-thread-page]").forEach((btn) => {
+  scopeEl.querySelectorAll("[data-thread-load-more]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const p = Number(btn.getAttribute("data-thread-page") || 1);
-      if (Number.isFinite(p) && p >= 1) setState({ threadPage: p });
+      const mode = btn.getAttribute("data-thread-load-more");
+      if (mode === "attention") {
+        void loadAttentionBatch({ append: true });
+        return;
+      }
+      if (allListState.windowSize < THREAD_WINDOW_MAX) {
+        const nextSize = Math.min(THREAD_WINDOW_MAX, allListState.windowSize + THREAD_WINDOW_STEP);
+        allListState.loadingMore = true;
+        rerenderIfOnThreads();
+        void loadAllWindow(nextSize, { isLoadMore: true, resetOlder: true });
+      } else {
+        void loadAllOlderPage();
+      }
     });
   });
 
-  scopeEl.querySelector("[data-toggle-scheduled-fold]")?.addEventListener("click", () => {
-    setState({ threadScheduledExpanded: !store.threadScheduledExpanded });
-  });
-
-  scopeEl.querySelector("[data-jump-schedules]")?.addEventListener("click", () => {
-    setState({ activeTab: "schedules" });
+  scopeEl.querySelector("[data-thread-list-retry]")?.addEventListener("click", () => {
+    const filter = normalizeThreadFilter(store.threadFilter);
+    if (filter === "all") {
+      if (allListState.loaded && allListState.windowSize >= THREAD_WINDOW_MAX && allListState.olderItems.length > 0) {
+        void loadAllOlderPage();
+      } else {
+        void loadAllWindow(allListState.windowSize, { isLoadMore: false, resetOlder: true });
+      }
+      if (!attentionListState.loading && (!attentionListState.loaded || attentionListState.error || attentionListState.stale)) {
+        void loadAttentionBatch({ append: false });
+      }
+    } else {
+      void loadAttentionBatch({ append: attentionListState.loaded && attentionListState.extraPagesLoaded > 0 });
+    }
   });
 }
 
-// 局部刷新左侧列表区，绝不销毁重建 <input data-thread-search>，避免打断中文 IME 组字。
+function syncTabCountsInPlace(container, { tabCounts = null, tabCountsLoaded = true, tabCountsHasMore = false, tabCountsError = "" } = {}) {
+  const counts = tabCounts || { active: 0, pending: 0, abnormal: 0 };
+  for (const key of ["active", "pending", "abnormal"]) {
+    const btn = container.querySelector(`[data-thread-filter="${key}"]`);
+    if (!btn) continue;
+    const label = key === "active" ? "进行中" : key === "pending" ? "待处理" : "异常";
+    const c = Number(counts[key] || 0);
+    let badgeHtml = "";
+    if (!tabCountsLoaded) {
+      const tip = tabCountsError ? `角标加载失败：${tabCountsError}` : "正在统计待关注记录";
+      badgeHtml = `<span class="tl-tab-count is-${key}" title="${escapeHtml(tip)}">…</span>`;
+    } else if (tabCountsHasMore) {
+      badgeHtml = `<span class="tl-tab-count is-${key}" title="还有更多记录未加载，当前仅统计已加载候选">${c > 0 ? `${c}+` : "…"}</span>`;
+    } else if (c > 0) {
+      badgeHtml = `<span class="tl-tab-count is-${key}">${c}</span>`;
+    }
+    btn.innerHTML = `<span>${label}</span>${badgeHtml}`;
+  }
+}
+
+// 局部刷新左侧列表区，绝不销毁重建 <input data-thread-search> 或滚动容器，保护中文 IME 组字、焦点与阅读位置。
 function refreshSidebarBodyOnly(container) {
   const scrollEl = container.querySelector("[data-thread-list-scroll]");
   const s = store.state;
   if (!scrollEl || !s) return;
-  const threads = Array.isArray(s.threads) ? s.threads : [];
-  const agentMap = new Map((s.agents || []).map((a) => [a.id, a]));
-  const controllerMap = buildControllerMap(s);
-  const normalizedFilter = store.threadFilter === "failed" ? "abnormal" : (store.threadFilter || "all");
-  const listModel = buildThreadListModel(threads, {
-    filter: normalizedFilter,
-    scheduledSummary: s.scheduled_summary || null,
+  const normFilter = normalizeThreadFilter(store.threadFilter);
+  const prevScroll = typeof scrollEl.scrollTop === "number" ? scrollEl.scrollTop : (sidebarScrollByView[normFilter] || 0);
+  const sidebarFocus = captureSidebarFocusSpec(container);
+  const {
     agentMap,
     controllerMap,
-  });
-  const fallbackFirst =
-    listModel.visibleItems[0]?.context_id ||
-    listModel.routineScheduled[0]?.context_id ||
-    threads[0]?.context_id ||
-    "";
+    isAttentionView,
+    listModel,
+    activeListState,
+    hasMore,
+    loadedCount,
+    hasNewUpdates,
+    tabCounts,
+    tabCountsLoaded,
+    tabCountsHasMore,
+    tabCountsError,
+  } = buildSidebarRenderContext(s);
+  const fallbackFirst = listModel.visibleItems[0]?.context_id || "";
   const activeContextId = store.selectedThreadId || fallbackFirst;
   const searchQuery = String(store.threadSearch || "");
+  syncTabCountsInPlace(container, { tabCounts, tabCountsLoaded, tabCountsHasMore, tabCountsError });
+  const banner = container.querySelector("[data-thread-updates-banner]");
+  if (banner) banner.classList?.toggle?.("hidden", !hasNewUpdates);
   scrollEl.innerHTML = renderThreadListBody({
     listModel,
     selectedThreadId: activeContextId,
     searchQuery,
     searchState: backendSearchState,
-    scheduledExpanded: Boolean(store.threadScheduledExpanded),
-    page: store.threadPage || 1,
-    pageSize: THREAD_LIST_PAGE_SIZE,
+    listStatus: {
+      loaded: activeListState.loaded,
+      loading: activeListState.loading,
+      error: activeListState.error,
+    },
+    hasMore,
+    loadingMore: activeListState.loadingMore,
+    loadedCount,
+    isAttentionView,
     agentMap,
     controllerMap,
   });
+  scrollEl.scrollTop = prevScroll;
   const clearBtn = container.querySelector("[data-clear-thread-search]");
   clearBtn?.classList?.toggle("hidden", !searchQuery.trim());
   bindSidebarListBodyEvents(scrollEl);
+  if (sidebarFocus && sidebarFocus.selector !== "[data-thread-search]") {
+    restoreFocusSpec(container, sidebarFocus);
+  }
 }
 
 function bindSidebarEvents(container) {
@@ -836,7 +1734,6 @@ function bindSidebarEvents(container) {
   const applySearchValue = (rawVal) => {
     const val = String(rawVal || "");
     store.threadSearch = val;
-    store.threadPage = 1;
     const trimmed = val.trim();
     if (searchTimer) {
       clearTimeout(searchTimer);
@@ -900,7 +1797,6 @@ function bindSidebarEvents(container) {
     isSearchComposing = false;
     backendSearchState = { query: "", loading: false, error: "", results: null };
     store.threadSearch = "";
-    store.threadPage = 1;
     if (searchInput) {
       searchInput.value = "";
       searchInput.focus?.();
@@ -910,33 +1806,34 @@ function bindSidebarEvents(container) {
 
   container.querySelectorAll("[data-thread-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      setState({ threadFilter: btn.getAttribute("data-thread-filter") || "all", threadPage: 1 });
+      const curFilter = normalizeThreadFilter(store.threadFilter);
+      const scrollElNow = container.querySelector("[data-thread-list-scroll]");
+      if (scrollElNow && typeof scrollElNow.scrollTop === "number") {
+        sidebarScrollByView[curFilter] = scrollElNow.scrollTop;
+      }
+      const nextFilter = normalizeThreadFilter(btn.getAttribute("data-thread-filter"));
+      setState({ threadFilter: nextFilter });
     });
   });
 
-  bindSidebarListBodyEvents(container.querySelector("[data-thread-list-scroll]") || container);
+  container.querySelector("[data-thread-back-to-latest]")?.addEventListener("click", () => {
+    handleBackToLatest(container);
+  });
+
+  const scrollEl = container.querySelector("[data-thread-list-scroll]");
+  scrollEl?.addEventListener?.("scroll", () => {
+    if (typeof scrollEl.scrollTop === "number") {
+      sidebarScrollByView[lastRenderedFilter] = scrollEl.scrollTop;
+    }
+  });
+
+  bindSidebarListBodyEvents(scrollEl || container);
 }
 
 function bindDetailEvents(container, detail, vm, refreshFn) {
   const cid = detail.context_id;
   const reloadThreadAndState = async () => {
-    try {
-      const r = await api.getThread(cid);
-      if (store.selectedThreadId === cid) {
-        // 清理已离开 input-required 状态的回复草稿
-        const inputTaskIds = new Set(
-          (r.thread?.tasks || []).filter((t) => t.state === "input-required").map((t) => t.id)
-        );
-        for (const k of [...replyDrafts.keys()]) {
-          if (!inputTaskIds.has(k)) replyDrafts.delete(k);
-        }
-        setState({ selectedThreadDetail: r.thread });
-      }
-    } catch (err) {
-      if (err?.status === 404 || /404|not\s*found|不存在/i.test(String(err?.message || ""))) {
-        setState({ selectedThreadId: null, selectedThreadDetail: null });
-      }
-    }
+    await fetchThreadDetail(cid, { preserveErrorOnFail: false });
     await refreshFn?.();
   };
 
@@ -1031,6 +1928,10 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
     if (!confirm("确认删除整条协作记录吗？将一并清理其下所有任务和附件关联，删除后不可恢复。")) return;
     try {
       await api.deleteThread(cid);
+      evictDeletedContext(cid);
+      for (const t of detail.tasks || []) {
+        if (t?.id) replyDrafts.delete(t.id);
+      }
       showToast("协作记录已删除");
       setState({ selectedThreadId: null, selectedThreadDetail: null });
       await refreshFn?.();
@@ -1074,6 +1975,14 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
   // 顶部「待你处理」复用共享交互组件（审批/追问/快捷选项/附件队列/重试消红 + 工作流确认/退回/跳过/终止）
   const actionZoneEl = container.querySelector("[data-action-zone]");
   if (actionZoneEl) {
+    // 实时保存回复草稿，避免跨线程切换或局部重渲染丢稿
+    actionZoneEl.querySelectorAll("[data-reply-form]").forEach((form) => {
+      const tid = form.getAttribute("data-reply-form");
+      const field = form.querySelector?.('input[name="reply"], textarea[name="body"]');
+      field?.addEventListener?.("input", () => {
+        if (tid) replyDrafts.set(tid, field.value);
+      });
+    });
     bindTaskActionEvents(actionZoneEl, {
       reloadFn: reloadThreadAndState,
       filesMap: replyPendingFiles,
@@ -1104,10 +2013,13 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
   });
 
   container.querySelectorAll("[data-coord-steer-form]").forEach((form) => {
+    const rootId = form.getAttribute("data-coord-root") || "";
+    const inp = form.querySelector('input[name="note"]');
+    inp?.addEventListener?.("input", () => {
+      if (rootId) steerDrafts.set(rootId, inp.value);
+    });
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const rootId = form.getAttribute("data-coord-root") || "";
-      const inp = form.querySelector('input[name="note"]');
       const note = String(inp?.value || "").trim();
       if (!note) {
         showToast("请输入要补充的要求", true);
@@ -1151,8 +2063,10 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
       const isLastTask = (detail.tasks || []).length <= 1 && !detail.pagination?.has_more;
       try {
         await api.deleteTask(tid);
+        replyDrafts.delete(tid);
         showToast("任务记录已删除");
         if (isLastTask) {
+          evictDeletedContext(cid);
           setState({ selectedThreadId: null, selectedThreadDetail: null });
           await refreshFn?.();
           return;
@@ -1181,10 +2095,13 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
   });
 
   container.querySelectorAll("[data-coord-continue-form]").forEach((form) => {
+    const rootId = form.getAttribute("data-coord-continue-form") || "";
+    const ta = form.querySelector('textarea[name="instruction"]');
+    ta?.addEventListener?.("input", () => {
+      if (rootId) continueDrafts.set(rootId, ta.value);
+    });
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const rootId = form.getAttribute("data-coord-continue-form") || "";
-      const ta = form.querySelector('textarea[name="instruction"]');
       const instruction = String(ta?.value || "").trim();
       try {
         await api.continueCoordinator(cid, {
@@ -1327,5 +2244,3 @@ export function renderActivityItem(item, agentMap, taskTitleMap = null) {
     </div>
   `;
 }
-
-

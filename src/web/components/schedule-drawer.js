@@ -968,7 +968,7 @@ export function refreshScheduleDrawerStatus(root, refreshFn = () => {}) {
   const toggleBtn = root.querySelector("#sch-drawer-toggle-enabled");
   if (toggleBtn) {
     const isEdge = sch.driver !== "hub";
-    toggleBtn.textContent = sch.enabled ? (isEdge ? "关闭异常提醒" : "暂停运行") : (isEdge ? "恢复异常提醒" : "恢复运行");
+    toggleBtn.textContent = sch.enabled ? (isEdge ? "关闭逾期提醒" : "暂停运行") : (isEdge ? "恢复逾期提醒" : "恢复运行");
     toggleBtn.setAttribute?.("data-next-enabled", sch.enabled ? "0" : "1");
     toggleBtn.title = isEdge
       ? (sch.enabled ? "仅静默中台的逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知" : "恢复中台的逾期提醒；助手任务本身一直在执行，失败仍可能触发通知")
@@ -1079,7 +1079,7 @@ export function renderScheduleDrawer(root, refreshFn) {
           </div>
           <div class="auto-drawer-head-actions">
             ${canTrigger ? `<button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-run">${uiIcon("play", 12)} 立即运行</button>` : ""}
-            <button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-toggle-enabled" data-next-enabled="${sch.enabled ? "0" : "1"}" title="${escapeHtml(!isHub ? (sch.enabled ? "仅静默中台的逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知" : "恢复中台的逾期提醒；助手任务本身一直在执行，失败仍可能触发通知") : (sch.enabled ? "暂停此中台任务的后续运行" : "恢复此中台任务的后续运行"))}">${sch.enabled ? (!isHub ? "关闭异常提醒" : "暂停运行") : (!isHub ? "恢复异常提醒" : "恢复运行")}</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="sch-drawer-toggle-enabled" data-next-enabled="${sch.enabled ? "0" : "1"}" title="${escapeHtml(!isHub ? (sch.enabled ? "仅静默中台的逾期提醒，助手自己的定时任务仍会继续执行；失败仍可能触发通知" : "恢复中台的逾期提醒；助手任务本身一直在执行，失败仍可能触发通知") : (sch.enabled ? "暂停此中台任务的后续运行" : "恢复此中台任务的后续运行"))}">${sch.enabled ? (!isHub ? "关闭逾期提醒" : "暂停运行") : (!isHub ? "恢复逾期提醒" : "恢复运行")}</button>
             <button type="button" class="btn btn-ghost btn-sm btn-icon btn-danger-ghost" id="sch-drawer-delete" title="移除定时" aria-label="移除定时">${uiIcon("trash", 14)}</button>
             <button type="button" class="btn btn-ghost btn-sm" id="sch-drawer-close">关闭</button>
           </div>
