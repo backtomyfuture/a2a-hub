@@ -236,6 +236,7 @@ test("D1 失败保留第一次快照的字段与 updated_at，恢复后才刷新
           itemCount: 9,
           runCount: 4,
           pendingRequestCount: 2,
+          lastAssistantRunId: "run_keep",
           snippet: "第四次恢复",
         };
       }
@@ -246,10 +247,12 @@ test("D1 失败保留第一次快照的字段与 updated_at，恢复后才刷新
         itemCount: 4,
         runCount: 2,
         pendingRequestCount: 1,
+        lastAssistantRunId: "run_keep",
         snippet: "第一次快照",
       };
     },
-    runner: async () => {
+    runner: async (_cmd, _stdin, _timeout, _cwd, _env, hooks = {}) => {
+      hooks.onStdoutLine?.(JSON.stringify({ type: "thread.started", threadId: "thr_keep", runId: "run_keep" }));
       const first = await waitFor(
         () => seen.find((p) => p && p.stale === false && p.item_count === 4 && p.summary === "第一次快照"),
         { timeoutMs: 2000, label: "first snapshot" }
@@ -270,7 +273,7 @@ test("D1 失败保留第一次快照的字段与 updated_at，恢复后才刷新
         () => seen.find((p) => p && p.stale === false && p.updated_at !== T1 && p.summary === "第四次恢复" && p.item_count === 9),
         { timeoutMs: 2000, label: "recovered snapshot" }
       );
-      return { code: 0, stdout: JSON.stringify({ threadId: "thr_keep", status: "completed", reply: "ok" }), stderr: "" };
+      return { code: 0, stdout: JSON.stringify({ threadId: "thr_keep", runId: "run_keep", status: "completed", reply: "ok" }), stderr: "" };
     },
   });
   try {

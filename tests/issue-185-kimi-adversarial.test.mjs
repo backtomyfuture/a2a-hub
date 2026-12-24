@@ -759,14 +759,16 @@ test("KIMI-T3-1 双 T3 任务微脉搏/AH_REPORT_TOKEN/pending_instructions 全�
         itemCount: threadId === "thr_alpha" ? 11 : 22,
         runCount: 1,
         pendingRequestCount: 0,
+        lastAssistantRunId: `run-${threadId}`,
         snippet: `pulse-${threadId}`,
       };
     },
-    runner: async (_cmd, _stdin, _timeout, _cwd, runEnv) => {
+    runner: async (_cmd, _stdin, _timeout, _cwd, runEnv, hooks = {}) => {
       runEnvs.set(runEnv.AH_CONTEXT_ID, runEnv);
-      await sleep(240);
       const threadId = runEnv.AH_CONTEXT_ID === "ctx_alpha" ? "thr_alpha" : "thr_beta";
-      return { code: 0, stdout: JSON.stringify({ threadId, status: "completed", reply: threadId }), stderr: "" };
+      hooks.onStdoutLine?.(JSON.stringify({ type: "thread.started", threadId, runId: `run-${threadId}` }));
+      await sleep(240);
+      return { code: 0, stdout: JSON.stringify({ threadId, runId: `run-${threadId}`, status: "completed", reply: threadId }), stderr: "" };
     },
   });
   try {
@@ -878,11 +880,13 @@ test("KIMI-T3-3 巨大/含密钥 snippet 必须统一脱敏截断后才进入心
       itemCount: 1,
       runCount: 1,
       pendingRequestCount: 0,
+      lastAssistantRunId: "run_huge",
       snippet: `${"x".repeat(220)} Bearer ${secret}${"y".repeat(100_000)}`,
     }),
-    runner: async () => {
+    runner: async (_cmd, _stdin, _timeout, _cwd, _runEnv, hooks = {}) => {
+      hooks.onStdoutLine?.(JSON.stringify({ type: "thread.started", threadId: "thr_huge", runId: "run_huge" }));
       await sleep(100);
-      return { code: 0, stdout: JSON.stringify({ threadId: "thr_huge", status: "completed", reply: "done" }), stderr: "" };
+      return { code: 0, stdout: JSON.stringify({ threadId: "thr_huge", runId: "run_huge", status: "completed", reply: "done" }), stderr: "" };
     },
   });
   try {

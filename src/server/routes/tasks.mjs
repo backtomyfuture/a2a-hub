@@ -4,6 +4,7 @@ import { isLeaderLikeActor } from "../../core/access.mjs";
 import { controlKeysIn } from "../../core/config.mjs";
 import { isCoordinatorRequested, RESERVED_INTERNAL_TASK_SOURCES } from "../../core/coordinator-service.mjs";
 import { buildDispatchWarnings } from "../../core/hub-health.mjs";
+import { T3_TRANSCRIPT_BATCH_MAX_BYTES } from "../../core/t3-transcript.mjs";
 import { presentThreadForReader } from "../../core/task-present.mjs";
 import {
   actorCanControlTaskAsSender,
@@ -329,6 +330,29 @@ export async function handleTaskRoutes(ctx) {
     }
   }
 
+  m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/transcript-excerpts$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (actor.kind === "anonymous") return sendError(res, 401, "未认证", "unauthorized");
+    if (actor.kind !== "device") return sendError(res, 403, "仅执行设备可提交过程摘录", "forbidden");
+    const taskId = m[1];
+    const body = await readJsonBody(req, T3_TRANSCRIPT_BATCH_MAX_BYTES);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return sendError(res, 400, "请求体必须为 JSON 对象", "invalid_json");
+    }
+    const forbidden = controlKeysIn(body);
+    if (forbidden.length) {
+      return sendError(res, 400, `请求参数严禁包含执行控制字段: ${forbidden.join(", ")}`, "exec_control_key_forbidden");
+    }
+    const result = taskService.submitTranscriptExcerpts(taskId, {
+      deviceId: actor.id,
+      grantToken: body.grant_token ?? body.grantToken ?? "",
+      items: body.items,
+      partial: Boolean(body.partial),
+      actor,
+    });
+    return sendJson(res, 200, { ok: true, ...result });
+  }
+
   m = /^\/api\/v1\/tasks\/([A-Za-z0-9._-]+)\/instructions$/.exec(pathname);
   if (method === "POST" && m) {
     const taskId = m[1];
@@ -394,6 +418,7 @@ export async function handleTaskRoutes(ctx) {
         return sendJson(res, 200, { ok: true, task: slimTask, pending_steers: task.pending_steers || [] });
       }
       if (action === "complete") {
+        let transcriptGrant = null;
         const task = taskService.complete(taskId, {
           actorId,
           claimToken,
@@ -409,11 +434,18 @@ export async function handleTaskRoutes(ctx) {
           flowAction: body.flow_action !== undefined ? body.flow_action : body.flowAction,
           actor,
           requireClaimTokenOnRetry: true,
+          onTranscriptGrant: actor.kind === "device" ? (g) => { transcriptGrant = g; } : null,
         });
         const pendingInboxCount = taskService.checkAgentInbox(actorId)?.pending_count ?? 0;
-        return sendJson(res, 200, { ok: true, task, pending_inbox_count: pendingInboxCount });
+        return sendJson(res, 200, {
+          ok: true,
+          task,
+          pending_inbox_count: pendingInboxCount,
+          ...(transcriptGrant ? { transcript_grant: transcriptGrant } : {}),
+        });
       }
       if (action === "fail") {
+        let transcriptGrant = null;
         const task = taskService.fail(taskId, {
           actorId,
           claimToken,
@@ -428,9 +460,15 @@ export async function handleTaskRoutes(ctx) {
           data: body.data || {},
           actor,
           requireClaimTokenOnRetry: true,
+          onTranscriptGrant: actor.kind === "device" ? (g) => { transcriptGrant = g; } : null,
         });
         const pendingInboxCount = taskService.checkAgentInbox(actorId)?.pending_count ?? 0;
-        return sendJson(res, 200, { ok: true, task, pending_inbox_count: pendingInboxCount });
+        return sendJson(res, 200, {
+          ok: true,
+          task,
+          pending_inbox_count: pendingInboxCount,
+          ...(transcriptGrant ? { transcript_grant: transcriptGrant } : {}),
+        });
       }
       if (action === "ask") {
         const task = taskService.ask(taskId, {

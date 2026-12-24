@@ -34,9 +34,20 @@ export function classifySseRefresh({
   let shouldRefreshState = false;
   let shouldRefreshThread = false;
   const skippedTabs = new Set();
+  const activityUpdates = [];
 
   for (const ev of list) {
     const type = String(ev.type || "").trim();
+    if (type === "task.activities_updated") {
+      // 终态摘录晚到仅精准失效对应节点缓存，不触发全局 state 或列表刷新，也不推进水位。
+      if (ev.taskId || ev.contextId) {
+        activityUpdates.push({
+          taskId: String(ev.taskId || ""),
+          contextId: String(ev.contextId || ""),
+        });
+      }
+      continue;
+    }
     const isBadgeEvent = GLOBAL_BADGE_EVENT_TYPES.has(type) || type.startsWith("workflow.");
     if (isBadgeEvent) {
       shouldRefreshState = true;
@@ -86,6 +97,7 @@ export function classifySseRefresh({
     shouldRefreshState,
     shouldRefreshThread,
     skippedForTabs: shouldRefreshState ? [] : [...skippedTabs],
+    ...(activityUpdates.length ? { activityUpdates } : {}),
   };
 }
 

@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildProcEnv, findWinSibling, getWinSpawnExts, isWinSpawnableExt, resolveNodeCmdShim, splitCommandLine } from "./proc.mjs";
+import { isT3Worker } from "./workspace.mjs";
 import {
   capabilityCardFromFiles,
   isNonEmptyCapabilityCard,
@@ -2229,6 +2230,12 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
     } else {
       delete baseMeta.t3_native_control;
       baseMeta.steer_mode = resolveWorkerSteerMode(worker);
+    }
+    // 摘录开关严格对齐执行侧与 local-node 的 isT3Worker 判定，不为仅 preset=t3 的非 T3 执行器上报失效开关。
+    if (isT3Worker(worker)) {
+      baseMeta.save_transcript_excerpts = worker.save_transcript_excerpts === true;
+    } else {
+      delete baseMeta.save_transcript_excerpts;
     }
   }
   if (commandError !== undefined) {

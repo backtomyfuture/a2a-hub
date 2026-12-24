@@ -202,17 +202,30 @@ export function mountLocalNodePanel(container, {
         </div>
         ${state.workers.length ? `
           <div class="ln-worker-list">
-            ${state.workers.map((w) => `
+            ${state.workers.map((w) => {
+              const showTranscriptToggle = typeof w.save_transcript_excerpts === "boolean";
+              const saveTranscriptOn = w.save_transcript_excerpts === true;
+              return `
               <div class="ln-worker-item">
                 <div>
                   <strong>${esc(w.key)}</strong>
                   <span class="ln-badge">${esc(w.kind)}</span>
                   ${w.preset ? `<span class="ln-badge">${esc(w.preset)}</span>` : ""}
                   <div class="ln-code">${esc(w.command)}</div>
+                  ${showTranscriptToggle ? `
+                    <label class="ln-checkbox" style="margin-top:6px;align-items:flex-start">
+                      <input type="checkbox" class="ln-toggle-transcript" data-key="${esc(w.key)}" ${saveTranscriptOn ? "checked" : ""} ${dis}>
+                      <span>
+                        <strong>保存执行过程摘要</strong>（默认关闭）<br>
+                        <span class="ln-muted">保存执行过程摘要，方便任务完成后回看。仅保存助手公开的阶段性回复。开启后会将已脱敏摘录上传至 Hub，已有相应任务读取权限的角色可能读到；关闭时不新增历史文字上传，不影响原有实时进度。</span>
+                      </span>
+                    </label>
+                  ` : ""}
                 </div>
                 <button type="button" class="btn danger ln-del-worker" data-key="${esc(w.key)}" ${dis}>删除</button>
               </div>
-            `).join("")}
+            `;
+            }).join("")}
           </div>
         ` : `<p class="ln-muted">当前本机尚未配置 Worker，可点击「一键扫描本机 CLI」或下方新增。</p>`}
       </div>
@@ -499,6 +512,35 @@ export function mountLocalNodePanel(container, {
         }
       });
     }
+
+    container.querySelectorAll(".ln-toggle-transcript").forEach((chk) => {
+      chk.addEventListener("change", async () => {
+        if (effectiveReadOnly) return;
+        const key = chk.dataset.key;
+        const target = state.workers.find((w) => w && w.key === key);
+        if (!target) return;
+        const nextVal = Boolean(chk.checked);
+        try {
+          await reqJson(`/workers/${encodeURIComponent(key)}/transcript-excerpts`, {
+            method: "PATCH",
+            body: {
+              save_transcript_excerpts: nextVal,
+            },
+          });
+          target.save_transcript_excerpts = nextVal;
+          setFlash(
+            "ok",
+            nextVal
+              ? `已为 Worker "${key}" 开启执行过程摘要上传（仅保存助手公开的阶段性回复，重启本机节点或等待配置同步后生效）`
+              : `已为 Worker "${key}" 关闭执行过程摘要上传，不再新增历史文字上传（不删除已有记录）`
+          );
+          if (typeof onChanged === "function") onChanged("workers");
+        } catch (err) {
+          chk.checked = !nextVal;
+          setFlash("err", err.message || "更新过程摘要设置失败");
+        }
+      });
+    });
 
     container.querySelectorAll(".ln-del-worker").forEach((btn) => {
       btn.addEventListener("click", async () => {

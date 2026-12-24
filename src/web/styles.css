@@ -2547,6 +2547,9 @@ button.home-onboarding-action:hover {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 .activity-item.is-finding {
   border-left: 3px solid var(--warning);
@@ -2555,6 +2558,37 @@ button.home-onboarding-action:hover {
 .activity-item.is-system {
   border-left: 3px solid var(--primary);
   background: color-mix(in srgb, var(--primary-soft) 25%, var(--surface));
+}
+.activity-item.is-transcript {
+  border-left: 3px solid var(--border-strong);
+  background: color-mix(in srgb, var(--surface-2) 60%, var(--surface));
+}
+.pill-transcript {
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border-strong);
+}
+.tr-view-proc-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  height: auto;
+}
+.tr-proc-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px dashed var(--border);
+}
+.tr-proc-state.is-error {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
 }
 .activity-item.is-progress {
   opacity: 0.88;
@@ -2565,14 +2599,22 @@ button.home-onboarding-action:hover {
   gap: 6px;
   flex-wrap: wrap;
   font-size: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
 .activity-actor {
   font-size: 12px;
   font-weight: 600;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .activity-time {
   margin-left: auto;
   font-size: 11px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .activity-item-body {
   font-size: 13px;

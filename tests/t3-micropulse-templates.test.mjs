@@ -163,6 +163,7 @@ test("M3 DeviceDaemon T3 旁路微脉搏: 续接采样、stdout 捕获、零写 
           itemCount: 10 + probeSeq,
           runCount: 2,
           pendingRequestCount: 1,
+          lastAssistantRunId: `run_${threadId}`,
           snippet: `第 ${probeSeq} 次旁路采样进展`,
         };
       },
@@ -192,12 +193,13 @@ test("M3 DeviceDaemon T3 旁路微脉搏: 续接采样、stdout 捕获、零写 
           };
         }
         if (runnerMode === "resume_degrade") {
+          hooks.onStdoutLine?.(JSON.stringify({ type: "thread.started", threadId: "thr_resumed_1", runId: "run_thr_resumed_1" }));
           await sleep(60);
           probeBehavior = "fail";
           await sleep(80);
           return {
             code: 0,
-            stdout: JSON.stringify({ threadId: "thr_resumed_1", status: "completed", reply: "续接完成" }),
+            stdout: JSON.stringify({ threadId: "thr_resumed_1", runId: "run_thr_resumed_1", status: "completed", reply: "续接完成" }),
             stderr: "",
           };
         }

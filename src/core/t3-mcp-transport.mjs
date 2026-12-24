@@ -3,6 +3,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { runIdsMatch, safeDecodeRunId } from "./receipt.mjs";
 import { normalizeThinkingLevel, parseT3ModelSelection } from "./thinking.mjs";
 import {
   getValidT3McpCredential,
@@ -367,29 +368,26 @@ export class T3McpClient {
   }
 }
 
-function safeDecodeRunId(raw) {
-  const s = String(raw || "").trim();
-  if (!s) return "";
-  try {
-    return decodeURIComponent(s);
-  } catch {
-    return s;
+// 本轮有明确标识时，无归属的晚到消息不得覆盖正式回执。旧版无标识答复仅用于回执，绝不用于摘录。
+function terminalMessages(readRes, runId) {
+  const items = Array.isArray(readRes?.items) ? readRes.items : [];
+  const messages = Array.isArray(readRes?.messages) ? readRes.messages : [];
+  const id = (entry) => String(entry?.runId || entry?.run_id || "").trim();
+  const matches = (entry) => runIdsMatch(id(entry), runId);
+  if (!items.some(id) && !messages.some(id)) return readRes;
+  if (items.some(matches) || messages.some(matches)) {
+    return { items: items.filter(matches), messages: messages.filter(matches) };
   }
+  // 旧版委派收尾可能只给首轮标 ID。若线程已切到其他轮次，不取无标识的兜底文本。
+  const latest = readRes?.thread?.activeRunId || readRes?.thread?.latestRunId;
+  if (!runIdsMatch(latest, runId)) return null;
+  return { items: items.filter(m => !id(m)), messages: messages.filter(m => !id(m)) };
 }
 
-// T3 MCP 部分接口可能返回 URL 编码的 runId（如 mcp%3Alaunch%3A...），比对时同时兼容原串与解码串。
-function runIdsMatch(a, b) {
-  const sa = String(a || "").trim();
-  const sb = String(b || "").trim();
-  if (!sa || !sb) return false;
-  return sa === sb || safeDecodeRunId(sa) === safeDecodeRunId(sb);
-}
-
-// 带 runId 的条目只取本轮；不带 runId 的老格式条目照常接受。
-function inRun(item, runId) {
-  if (!runId) return true;
+function inConfirmedRuns(item, confirmedRunIds) {
   const itemRun = String(item?.runId || item?.run_id || "").trim();
-  return !itemRun || runIdsMatch(itemRun, runId);
+  if (!itemRun) return false;
+  return confirmedRunIds.some((rid) => runIdsMatch(itemRun, rid));
 }
 
 function extractErrorText(val, depth = 0) {
@@ -412,34 +410,34 @@ function extractErrorText(val, depth = 0) {
   return "";
 }
 
-function lastAssistantText(readRes, runId = "") {
+function lastAssistantEntry(readRes, { strictRunId = false, confirmedRunIds = [] } = {}) {
+  const matches = (item) => !strictRunId || inConfirmedRuns(item, confirmedRunIds);
   const items = Array.isArray(readRes?.items) ? readRes.items : [];
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i];
-    if (!inRun(item, runId)) continue;
+    if (!matches(item)) continue;
     const type = String(item?.type || "").toLowerCase();
     if (type === "assistant_message" || type === "assistant" || String(item?.role || "").toLowerCase() === "assistant") {
       const text = extractErrorText(item?.text ?? item?.content);
-      if (text) return text;
+      if (text) return { text, runId: String(item?.runId ?? item?.run_id ?? "").trim() };
     }
   }
   const messages = Array.isArray(readRes?.messages) ? readRes.messages : [];
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
-    if (!inRun(m, runId)) continue;
+    if (!matches(m)) continue;
     if (String(m?.role || "").toLowerCase() === "assistant") {
       const text = extractErrorText(m?.text ?? m?.content);
-      if (text) return text;
+      if (text) return { text, runId: String(m?.runId ?? m?.run_id ?? "").trim() };
     }
   }
-  return "";
+  return { text: "", runId: "" };
 }
 
-function lastErrorText(readRes, runId = "") {
+function lastErrorText(readRes) {
   const items = Array.isArray(readRes?.items) ? readRes.items : [];
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i];
-    if (!inRun(item, runId)) continue;
     const type = String(item?.type || "").toLowerCase();
     const role = String(item?.role || "").toLowerCase();
     if (type === "error" || role === "error") {
@@ -450,7 +448,6 @@ function lastErrorText(readRes, runId = "") {
   const messages = Array.isArray(readRes?.messages) ? readRes.messages : [];
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
-    if (!inRun(m, runId)) continue;
     const type = String(m?.type || "").toLowerCase();
     const role = String(m?.role || "").toLowerCase();
     if (type === "error" || role === "error") {
@@ -462,7 +459,7 @@ function lastErrorText(readRes, runId = "") {
 }
 
 // 失败兜底按 error > system/warning > assistant_message/assistant 优先级提取人话文本。
-function lastFallbackText(readRes, runId = "") {
+function lastFallbackText(readRes) {
   const entries = [
     ...(Array.isArray(readRes?.items) ? readRes.items : []),
     ...(Array.isArray(readRes?.messages) ? readRes.messages : []),
@@ -473,7 +470,6 @@ function lastFallbackText(readRes, runId = "") {
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const item = entries[i];
     if (!item || typeof item !== "object") continue;
-    if (!inRun(item, runId)) continue;
     const type = String(item?.type || "").toLowerCase();
     const role = String(item?.role || "").toLowerCase();
     const text = extractErrorText(item?.text ?? item?.content ?? item?.message ?? item?.error);
@@ -495,6 +491,8 @@ export class T3McpTransport {
     this.fsImpl = opts.fsImpl || fs;
     this.activeThreadId = "";
     this.currentRunId = "";
+    this.observedRunIds = new Set();
+    this.finalReplyTexts = [];
     this._restartsInFlight = 0;
     this.launched = false;
     this.finished = false;
@@ -503,6 +501,24 @@ export class T3McpTransport {
     this.followUpRunIds = [];
     this.waitAbort = new AbortController();
     this.followWakes = true;
+  }
+
+  _recordRunId(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return;
+    this.observedRunIds.add(s);
+    const decoded = safeDecodeRunId(s);
+    if (decoded) this.observedRunIds.add(decoded);
+  }
+
+  _recordFinalText(raw) {
+    if (typeof raw !== "string") return;
+    const s = raw.trim();
+    if (s) this.finalReplyTexts.push(s);
+  }
+
+  getObservedRunIds() {
+    return [...this.observedRunIds];
   }
 
   // 计数而非布尔：并发两次 restart 时，先完成的一次不能把仍在途的另一次标记清掉。
@@ -572,27 +588,55 @@ export class T3McpTransport {
     throw makeError(`无法解析 T3 项目: ${targetDir}`, "t3_project_unresolved");
   }
 
-  async readPulse(threadId, { signal } = {}) {
+  async readPulse(threadId, { signal, strictRunId = false, confirmedRunIds = null } = {}) {
     const readRes = await this.client.callTool(
       "t3_thread_read",
       { threadId, limit: 1, runLimit: 1 },
       { signal }
     );
     const thread = readRes?.thread && typeof readRes.thread === "object" ? readRes.thread : {};
+    const effectiveRunIds = Array.isArray(confirmedRunIds)
+      ? confirmedRunIds.map((x) => String(x || "").trim()).filter(Boolean)
+      : this.getObservedRunIds();
+    const assistant = lastAssistantEntry(readRes, {
+      strictRunId: Boolean(strictRunId),
+      confirmedRunIds: effectiveRunIds,
+    });
     return {
       status: String(thread.status || "").trim(),
       link: String(thread.link || "").trim(),
       itemCount: thread.itemCount,
       runCount: thread.runCount,
       pendingRequestCount: thread.pendingRequestCount,
-      snippet: lastAssistantText(readRes),
-      lastAssistantText: lastAssistantText(readRes),
+      snippet: assistant.text,
+      lastAssistantText: assistant.text,
+      lastAssistantRunId: assistant.runId,
       thread,
       raw: readRes,
     };
   }
 
   async answerPendingQuestion(threadId, answerText, { signal } = {}) {
+    const beforePulse = await this.readPulse(threadId, { signal, strictRunId: true, confirmedRunIds: [] }).catch(() => null);
+    const beforeThread = beforePulse?.thread && typeof beforePulse.thread === "object" ? beforePulse.thread : null;
+    const prevLatest = String(beforeThread?.latestRunId || "").trim();
+    const prevActive = String(beforeThread?.activeRunId || "").trim();
+    const beforeItems = Array.isArray(beforePulse?.raw?.items) ? beforePulse.raw.items : [];
+    const beforeIds = new Set();
+    let beforeMaxPos = null;
+    for (const it of beforeItems) {
+      if (!it || typeof it !== "object") continue;
+      for (const k of ["itemId", "item_id", "messageId", "message_id", "id"]) {
+        const v = String(it[k] ?? "").trim();
+        if (v) beforeIds.add(v);
+      }
+      if (Number.isInteger(it.position) && it.position >= 0) {
+        if (beforeMaxPos === null || it.position > beforeMaxPos) beforeMaxPos = it.position;
+      }
+    }
+    const beforeItemCount = Number(beforeThread?.itemCount || 0);
+    const preAnswerBoundaryUnknown = !beforePulse || !beforeThread || (beforeItemCount > 0 && beforeMaxPos === null && beforeIds.size === 0);
+
     const listed = await this.client.callTool(
       "t3_pending_request",
       { action: "list", threadId },
@@ -620,8 +664,17 @@ export class T3McpTransport {
       },
       { signal }
     );
-    const pulse = await this.readPulse(threadId, { signal });
-    return pulse.thread?.activeRunId || pulse.thread?.latestRunId || "";
+    // respond 已成功投递：严格绑定回答前确证的待答运行，无需额外回读脉冲（事后脉冲既不能覆盖也不应触发重发或 CLI 降级）。
+    const preRunId = prevActive || prevLatest || "";
+    return {
+      responded: true,
+      runId: preRunId,
+      preAnswerBoundary: {
+        excludeItemIds: [...beforeIds],
+        minPositionAfter: beforeMaxPos,
+        preAnswerBoundaryUnknown: preAnswerBoundaryUnknown || !preRunId,
+      },
+    };
   }
 
   async waitForRun({
@@ -693,7 +746,13 @@ export class T3McpTransport {
           const statusLower = status.toLowerCase();
           const isCompleted = statusLower === "completed";
           const sameRun = !finalRunId || !waitedRunId || runIdsMatch(finalRunId, waitedRunId);
-          if (finalRunId) this.currentRunId = finalRunId;
+          if (finalRunId) {
+            this.currentRunId = finalRunId;
+            this._recordRunId(finalRunId);
+          }
+          if (completedRun?.output !== undefined) this._recordFinalText(completedRun.output);
+          if (resultRun?.output !== undefined) this._recordFinalText(resultRun.output);
+          if (settled?.output !== undefined) this._recordFinalText(settled.output);
           if (statusLower === "waiting" || statusLower === "needs_input") {
             return needsInput({
               ...(finalRunId ? { runId: finalRunId } : {}),
@@ -729,10 +788,10 @@ export class T3McpTransport {
         }
 
         const waitedRunId = this.currentRunId;
-        let waited = await waitCall({ threadId, runId: waitedRunId, timeoutMs: slice });
+        let waited = await waitCall({ threadId, ...(waitedRunId ? { runId: waitedRunId } : {}), timeoutMs: slice });
         if (waited?.timedOut) {
           if (!(await hasPendingRequest())) continue;
-          const confirm = await waitCall({ threadId, runId: this.currentRunId, timeoutMs: 1 });
+          const confirm = await waitCall({ threadId, ...(this.currentRunId ? { runId: this.currentRunId } : {}), timeoutMs: 1 });
           if (confirm?.timedOut) return needsInput();
           waited = confirm;
         }
@@ -748,9 +807,12 @@ export class T3McpTransport {
           return waited;
         }
         if (status === "completed") {
+          if (waited?.output !== undefined) this._recordFinalText(waited.output);
+          if (waited?.runId) this._recordRunId(waited.runId);
           if (this.followUpRunIds.length > 0) {
             // 排队的纠偏消息会在本轮后作为新 run 执行，继续等它，避免任务结束后留下无人认领的 turn。
             this.currentRunId = this.followUpRunIds.shift();
+            this._recordRunId(this.currentRunId);
             continue;
           }
           if (this.followWakes) {
@@ -794,6 +856,9 @@ export class T3McpTransport {
     this.followWakes = true;
     this.followUpRunIds = [];
     this.currentRunId = "";
+    this.observedRunIds = new Set();
+    this.finalReplyTexts = [];
+    this._preAnswerBoundary = null;
     const timeoutMs = Math.max(1, Number(timeoutSec) || 3600) * 1000;
     const clientRequestBase = `${task?.id || "task"}-${attemptNonce || Date.now()}`;
     let threadId = canResume ? String(sessionId || "").trim() : "";
@@ -803,12 +868,37 @@ export class T3McpTransport {
         this.activeThreadId = threadId;
         if (typeof onSessionId === "function") onSessionId(threadId);
         try {
+          let answered = null;
           if (resumeAfterQuestion) {
-            const answeredRun = await this.answerPendingQuestion(threadId, promptText, { signal });
-            if (answeredRun !== null) this.launched = true;
-            if (answeredRun) this.currentRunId = answeredRun;
+            answered = await this.answerPendingQuestion(threadId, promptText, { signal });
+            if (answered?.responded) {
+              this.launched = true;
+              this._preAnswerBoundary = answered.preAnswerBoundary || { preAnswerBoundaryUnknown: true };
+              if (answered.runId) {
+                this.currentRunId = answered.runId;
+                this._recordRunId(answered.runId);
+              }
+            }
           }
-          if (!this.currentRunId) {
+          // 只要 respond 已成功投递，绝不再走 t3_thread_send 重发。
+          if (answered?.responded && !this.currentRunId) {
+            // 缺 runId 时不得发送无 runId 的线程级 t3_thread_interrupt，避免误中断并发第三方运行；仅中止本地等待并明示 T3 侧可能仍在继续。
+            if (this.interruptReason) this.abortWait(this.interruptReason);
+            return {
+              code: 1,
+              stdout: JSON.stringify({
+                threadId,
+                status: "unconfirmed",
+                error: "回答已投递（T3 侧可能仍在继续），但未能确证原待答运行 ID，为避免误采第三方内容或误中断其他运行已停止等待且未重发",
+                threadLink: "",
+              }),
+              stderr: "unconfirmed_answered_run",
+              sessionId: threadId,
+              launched: true,
+              status: "unconfirmed",
+            };
+          }
+          if (!answered?.responded) {
             const sent = await this.client.callTool(
               "t3_thread_send",
               {
@@ -823,6 +913,7 @@ export class T3McpTransport {
             // 消息已投递：之后任何失败都不得回退 CLI 重发，否则同一任务会执行两次。
             this.launched = true;
             this.currentRunId = sent?.runId || "";
+            this._recordRunId(this.currentRunId);
           }
         } catch (err) {
           if (extractToolErrorCode(err) === "thread_not_found") {
@@ -853,6 +944,7 @@ export class T3McpTransport {
         );
         threadId = String(launched?.threadId || "").trim();
         this.currentRunId = String(launched?.runId || "").trim();
+        this._recordRunId(this.currentRunId);
         this.activeThreadId = threadId;
         this.launched = true;
         if (!threadId) {
@@ -897,23 +989,27 @@ export class T3McpTransport {
       }
 
       const finalRunId = String(waited?.resultRun?.runId || waited?.runId || this.currentRunId || "").trim();
+      if (finalRunId) this._recordRunId(finalRunId);
       const readRes = await this.client.callTool(
         "t3_thread_read",
         { threadId, view: "messages", limit: 100, maxCharsPerItem: 20000, runLimit: 1 },
         { signal: AbortSignal.timeout(15_000) }
       ).catch(() => null);
       const thread = readRes?.thread || {};
-      const reply = lastAssistantText(readRes, finalRunId);
+      const terminal = terminalMessages(readRes, finalRunId);
+      const reply = lastAssistantEntry(terminal).text;
+      if (reply) this._recordFinalText(reply);
+      if (waited?.output !== undefined) this._recordFinalText(waited.output);
       const status = waited?.needsInput ? "waiting" : String(waited?.status || thread.status || "").trim();
       const statusLower = status.toLowerCase();
       const isNonCompletedFailure =
         Boolean(statusLower) && statusLower !== "completed" && statusLower !== "waiting" && statusLower !== "needs_input";
       // 失败态按优先级提取人话原文：本轮 error -> waited error -> 本轮 error/system/warning/assistant 兜底（严格尊重 runId 隔离，绝不误借旧轮正文/错误）。
       const errText =
-        lastErrorText(readRes, finalRunId) ||
+        lastErrorText(terminal) ||
         extractErrorText(waited?.resultRun?.error) ||
         extractErrorText(waited?.error) ||
-        (isNonCompletedFailure ? lastFallbackText(readRes, finalRunId) : "");
+        (isNonCompletedFailure ? lastFallbackText(terminal) : "");
       const actualModel =
         thread.providerInstanceId && thread.model
           ? `${thread.providerInstanceId}/${thread.model}`
@@ -942,6 +1038,19 @@ export class T3McpTransport {
         threadLink: payload.threadLink,
         actualModel,
         status,
+        ...(readRes
+          ? {
+              // 内部非 stdout 旁路通道：零额外 MCP 读取，绝不污染模型输出或正式回执。
+              _transcriptRead: {
+                readRes,
+                threadId,
+                allowedRunIds: this.getObservedRunIds(),
+                finalReplyTexts: [...new Set(this.finalReplyTexts)],
+                isCompleted: !needsInput && !failed,
+                ...(this._preAnswerBoundary ? { preAnswerBoundary: this._preAnswerBoundary } : {}),
+              },
+            }
+          : {}),
       };
     } catch (err) {
       // 已在 T3 侧产生运行的任务异常退出时尽力中断，避免本地释放工作区后 T3 仍在改文件。
@@ -972,15 +1081,22 @@ export class T3McpTransport {
       const delivery = String(steered?.delivery || "");
       const runId = String(steered?.runId || "").trim();
       if (delivery === "steered") {
+        if (runId) this._recordRunId(runId);
         return { delivered: true, via: "native", delivery, read: steered.read };
       }
       // 服务端已接收消息（排队到下一轮或开新 run），再发 restart 会重复投递。
       if (delivery === "queued") {
-        if (runId && runId !== this.currentRunId && !this.followUpRunIds.includes(runId)) this.followUpRunIds.push(runId);
+        if (runId) {
+          this._recordRunId(runId);
+          if (runId !== this.currentRunId && !this.followUpRunIds.includes(runId)) this.followUpRunIds.push(runId);
+        }
         return { delivered: true, via: "queued", delivery, ...(runId ? { runId } : {}) };
       }
       if (delivery === "started" || delivery === "restarted") {
-        if (runId) this.currentRunId = runId;
+        if (runId) {
+          this.currentRunId = runId;
+          this._recordRunId(runId);
+        }
         return { delivered: true, via: delivery === "restarted" ? "restart" : "queued", delivery, ...(runId ? { runId } : {}) };
       }
       return { delivered: false, reason: delivery || "steer_unconfirmed" };
@@ -1002,6 +1118,7 @@ export class T3McpTransport {
       const nextRunId = String(restarted?.runId || "").trim();
       if (nextRunId && (delivery === "restarted" || delivery === "started" || !delivery)) {
         this.currentRunId = nextRunId;
+        this._recordRunId(nextRunId);
         return { delivered: true, via: "restart", runId: nextRunId, delivery };
       }
       return { delivered: false, reason: delivery || "restart_failed" };

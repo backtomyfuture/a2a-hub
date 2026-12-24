@@ -272,6 +272,7 @@ export function createInProcessDeviceClient({
 
     async complete(taskId, payload = {}) {
       const existing = assertTaskOperable(taskId);
+      let transcriptGrant = null;
       const task = wrapServiceCall(() =>
         taskService.complete(taskId, {
           actorId: existing.to_agent_id,
@@ -288,13 +289,15 @@ export function createInProcessDeviceClient({
           flowAction: payload.flow_action !== undefined ? payload.flow_action : payload.flowAction,
           actor: deviceActor,
           requireClaimTokenOnRetry: true,
+          onTranscriptGrant: (g) => { transcriptGrant = g; },
         })
       );
-      return { ok: true, task };
+      return { ok: true, task, ...(transcriptGrant ? { transcript_grant: transcriptGrant } : {}) };
     },
 
     async fail(taskId, { error = "execution_failed", retryable = false, data = {}, claimToken, claim_token } = {}) {
       const existing = assertTaskOperable(taskId);
+      let transcriptGrant = null;
       const task = wrapServiceCall(() =>
         taskService.fail(taskId, {
           actorId: existing.to_agent_id,
@@ -304,9 +307,23 @@ export function createInProcessDeviceClient({
           data,
           actor: deviceActor,
           requireClaimTokenOnRetry: true,
+          onTranscriptGrant: (g) => { transcriptGrant = g; },
         })
       );
-      return { ok: true, task };
+      return { ok: true, task, ...(transcriptGrant ? { transcript_grant: transcriptGrant } : {}) };
+    },
+
+    async submitTranscriptExcerpts(taskId, { grantToken, grant_token, items = [], partial = false } = {}) {
+      const res = wrapServiceCall(() =>
+        taskService.submitTranscriptExcerpts(taskId, {
+          deviceId,
+          grantToken: grantToken ?? grant_token ?? "",
+          items,
+          partial: Boolean(partial),
+          actor: deviceActor,
+        })
+      );
+      return { ok: true, ...res };
     },
 
     async ask(taskId, { prompt, choices = [], data = {}, claimToken, claim_token } = {}) {

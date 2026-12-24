@@ -24,6 +24,7 @@ import {
 } from "./views/home.js";
 import { isSchedulePanelOpen, renderSchedulesView } from "./views/schedules.js";
 import {
+  invalidateTaskActivitiesCache,
   notifyThreadsLiveUpdate,
   renderThreadsView,
   resetThreadsViewState,
@@ -408,6 +409,11 @@ function openEventStream() {
         selectedScheduleKey: store.selectedScheduleKey,
         showSettingsDrawer: store.showSettingsDrawer,
       });
+      if (Array.isArray(plan.activityUpdates) && plan.activityUpdates.length > 0) {
+        for (const upd of plan.activityUpdates) {
+          invalidateTaskActivitiesCache(upd);
+        }
+      }
       if (!plan.shouldRefreshState && !plan.shouldRefreshThread) {
         for (const tab of plan.skippedForTabs) staleTabs.add(tab);
         return;

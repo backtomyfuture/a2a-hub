@@ -379,6 +379,12 @@ function pickSessionId(obj) {
   );
 }
 
+function pickRunId(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  const raw = obj.runId || obj.run_id || obj.resultRun?.runId || "";
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
 function pickModel(obj) {
   if (!obj || typeof obj !== "object") return "";
   const t3Provider = String(obj.providerInstanceId || "").trim();
@@ -467,6 +473,7 @@ export function mergeUsageRecord(prevUsage, nextUsageObj, totalCostUsd, { sumCos
 
 function parseEventList(events, raw) {
   let sessionId = "";
+  let runId = "";
   let actualModel = "";
   let threadLink = "";
   let finalResultText = "";
@@ -497,6 +504,8 @@ function parseEventList(events, raw) {
     } else if (ev.type === "session" && ev.id) {
       sessionId = String(ev.id);
     }
+    const evRunId = pickRunId(ev);
+    if (evRunId) runId = evRunId;
     const evModel = pickModel(ev);
     if (evModel) {
       actualModel = evModel;
@@ -648,6 +657,7 @@ function parseEventList(events, raw) {
   return {
     text: extractedText || raw,
     sessionId,
+    ...(runId ? { runId } : {}),
     actualModel,
     threadLink,
     usage: lastUsage,
@@ -796,7 +806,7 @@ export function redactSensitiveText(input) {
     // 优先整块脱敏 PEM/PGP 私钥（含日志被截断导致的未闭合块），避免被后续规则漏掉正文
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gi, "[REDACTED]")
     // 厂商/中台前缀统一使用负向环视替代 \b，覆盖 export_ghp_... / key_sk-proj-... / token_ah_ag_... 等下划线紧邻前缀的场景
-    .replace(/(?<![A-Za-z0-9])ah_(?:owner|dev|ag|tok|oa|or|rpt|hook|hk|oc|login)_[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])ah_(?:owner|dev|ag|tok|oa|or|rpt|hook|hk|oc|login|tr)_[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/(?<![A-Za-z0-9])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/(?<![A-Za-z0-9])xai-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/(?<![A-Za-z0-9])[sr]k_(?:live|test)_[A-Za-z0-9]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
@@ -925,7 +935,7 @@ function parseOptionalNonNegativeInt(...candidates) {
   return null;
 }
 
-function safeDecodeRunId(raw) {
+export function safeDecodeRunId(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
   try {
@@ -935,7 +945,7 @@ function safeDecodeRunId(raw) {
   }
 }
 
-function runIdsMatch(a, b) {
+export function runIdsMatch(a, b) {
   const sa = String(a || "").trim();
   const sb = String(b || "").trim();
   if (!sa || !sb) return false;
@@ -968,7 +978,8 @@ function sliceT3CurrentTurn(entries, targetRunId = "") {
 }
 
 // 解析 `t3 thread show <threadId> --json --messages N` 输出，提取最近一条 assistant 文本、错误/兜底文本、直达链接、计数与待审批数。
-export function parseT3ThreadShowOutput(stdout) {
+// 当传入 confirmedRunIds（或 strictRunId=true）时，摘要严格仅采信已确认运行 ID 的消息，未确认时返回空摘要以维持中性状态。
+export function parseT3ThreadShowOutput(stdout, opts = {}) {
   const raw = String(stdout || "").trim();
   if (!raw) return null;
   const parsed = tryParseJson(raw);
@@ -976,13 +987,30 @@ export function parseT3ThreadShowOutput(stdout) {
   const thread = parsed.thread && typeof parsed.thread === "object" ? parsed.thread : {};
   const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
   const items = Array.isArray(parsed.items) ? parsed.items : [];
+  const strictRunId = Boolean(opts?.strictRunId);
+  const confirmedList = Array.isArray(opts?.confirmedRunIds)
+    ? opts.confirmedRunIds.map((x) => String(x || "").trim()).filter(Boolean)
+    : opts?.confirmedRunIds instanceof Set
+      ? [...opts.confirmedRunIds].map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
+  const matchesConfirmedRun = (entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const r = String(entry.runId || entry.run_id || "").trim();
+    if (!r) return false;
+    return confirmedList.some((allowed) => runIdsMatch(r, allowed));
+  };
   const targetRunId = String(thread.latestRunId || thread.activeRunId || "").trim();
-  const currentMessages = sliceT3CurrentTurn(messages, targetRunId);
-  const currentItems = sliceT3CurrentTurn(items, targetRunId);
+  const currentMessages = strictRunId
+    ? (confirmedList.length > 0 ? messages.filter(matchesConfirmedRun) : [])
+    : sliceT3CurrentTurn(messages, targetRunId);
+  const currentItems = strictRunId
+    ? (confirmedList.length > 0 ? items.filter(matchesConfirmedRun) : [])
+    : sliceT3CurrentTurn(items, targetRunId);
   const entries = [...currentItems, ...currentMessages];
   const entryText = (m) =>
     (extractErrorDetail(m?.text ?? m?.content ?? m?.message ?? m?.error) || extractContentText(m?.text ?? m?.content ?? "")).trim();
   let lastAssistantText = "";
+  let lastAssistantRunId = "";
   let lastErrorText = "";
   let lastSystemOrWarnText = "";
   let lastAnyNonUserText = "";
@@ -994,6 +1022,7 @@ export function parseT3ThreadShowOutput(stdout) {
     const txt = extractContentText(m.text ?? m.content ?? "").trim();
     if (txt) {
       lastAssistantText = txt;
+      lastAssistantRunId = String(m.runId || m.run_id || "").trim();
       break;
     }
   }
@@ -1010,13 +1039,16 @@ export function parseT3ThreadShowOutput(stdout) {
       lastSystemOrWarnText = txt;
     } else if (!lastAssistantText && (type === "assistant_message" || type === "assistant" || role === "assistant")) {
       lastAssistantText = txt;
+      lastAssistantRunId = String(m.runId || m.run_id || "").trim();
     }
     if (!lastAnyNonUserText && role !== "user" && type !== "user" && type !== "user_message") {
       lastAnyNonUserText = txt;
     }
   }
   if (!lastErrorText) {
-    lastErrorText = extractErrorDetail(thread.error) || extractErrorDetail(parsed.error) || "";
+    const threadErrorTrusted =
+      !strictRunId || (Boolean(targetRunId) && confirmedList.some((allowed) => runIdsMatch(targetRunId, allowed)));
+    lastErrorText = (threadErrorTrusted ? extractErrorDetail(thread.error) : "") || extractErrorDetail(parsed.error) || "";
   }
   const lastFallbackText = lastErrorText || lastSystemOrWarnText || lastAssistantText || lastAnyNonUserText || "";
   const providerInstanceId = String(thread.providerInstanceId || "").trim();
@@ -1032,6 +1064,7 @@ export function parseT3ThreadShowOutput(stdout) {
     actualModel,
     pendingRequestCount: parseOptionalNonNegativeInt(thread.pendingRequestCount) ?? 0,
     lastAssistantText,
+    lastAssistantRunId,
     lastErrorText,
     lastFallbackText,
     itemCount: parseOptionalNonNegativeInt(thread.itemCount, thread.messageCount, parsed.itemCount, parsed.messageCount),
@@ -1349,12 +1382,14 @@ function parseSingleJsonObject(parsedJson, raw, stderrThreadId, stderrWaiting) {
     ? textStr
     : (sawEmptyStringCandidate && !needsInput && !isCancelled ? "" : raw);
   const sessionId = pickSessionId(parsedJson) || (needsInput ? stderrThreadId : "");
+  const runId = pickRunId(parsedJson);
   const actualModel = pickModel(parsedJson);
   const threadLink = pickThreadLink(parsedJson);
   const usage = mergeUsageRecord(null, parsedJson.usage, parsedJson.total_cost_usd);
   return {
     text,
     sessionId,
+    ...(runId ? { runId } : {}),
     actualModel,
     threadLink,
     usage,

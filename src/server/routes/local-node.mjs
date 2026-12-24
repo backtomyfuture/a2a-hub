@@ -18,6 +18,7 @@ import {
 } from "../../core/config.mjs";
 import { readDaemonLockState } from "../../core/daemon-lock.mjs";
 import {
+  mutateWorkersJson,
   normalizeImessageWakeTargetsInput,
   patchNodeAppEnv,
   readNodeAppEnvState,
@@ -222,7 +223,8 @@ function listLocalWorkersPayload({ configDir, env, homeDir }) {
         model: String(w.default_model || w.model || ""),
         enabled: w.enabled !== false,
       };
-      if (isT3) {
+      if (kind !== "script" && isT3) {
+        item.save_transcript_excerpts = w.save_transcript_excerpts === true;
         item.t3_status = sanitizeT3Status(
           inspectT3McpStatus({ configDir, worker: w, command: w.command, homeDir, env })
         );
@@ -527,6 +529,63 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
     });
   }
 
+  // 8b. PATCH /workers/:key/transcript-excerpts（严格只修改单个布尔开关，不重建条目、不经由网络回传 command）
+  const transcriptToggleMatch = /^\/workers\/([^/]+)\/transcript-excerpts$/.exec(subPath);
+  if (transcriptToggleMatch && method === "PATCH") {
+    let workerKey = "";
+    try {
+      workerKey = decodeURIComponent(transcriptToggleMatch[1]).trim();
+    } catch {
+      return sendError(res, 400, "Worker key 编码非法", "invalid_worker_key");
+    }
+    if (!WORKER_KEY_RE.test(workerKey)) {
+      return sendError(res, 400, "Worker key 仅允许字母、数字与 . _ -（最多 64 字符）", "invalid_worker_key");
+    }
+    const body = await readJsonBody(req);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return sendError(res, 400, "请求体必须是 JSON 对象", "invalid_body");
+    }
+    const keys = Object.keys(body);
+    if (keys.length !== 1 || keys[0] !== "save_transcript_excerpts" || typeof body.save_transcript_excerpts !== "boolean") {
+      return sendError(
+        res,
+        400,
+        "请求体仅允许包含布尔字段 save_transcript_excerpts",
+        "invalid_save_transcript_excerpts"
+      );
+    }
+    const nextVal = body.save_transcript_excerpts;
+    let outcome = null;
+    mutateWorkersJson(configDir, (workers) => {
+      const idx = workers.findIndex((w) => w && w.key === workerKey);
+      if (idx < 0) {
+        outcome = { status: 404, error: "worker_not_found", message: `未找到 Worker: ${workerKey}` };
+        return workers;
+      }
+      const existing = workers[idx];
+      if (String(existing.kind || "agent").toLowerCase() === "script" || !isT3Worker(existing)) {
+        outcome = {
+          status: 400,
+          error: "transcript_excerpts_unsupported",
+          message: "仅 T3 Agent Worker 支持设置执行过程摘要开关",
+        };
+        return workers;
+      }
+      workers[idx] = { ...existing, save_transcript_excerpts: nextVal };
+      outcome = { status: 200 };
+      return workers;
+    });
+    if (outcome?.status !== 200) {
+      return sendError(res, outcome?.status || 400, outcome?.message || "更新失败", outcome?.error || "update_failed");
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      worker_key: workerKey,
+      save_transcript_excerpts: nextVal,
+      restart_required: true,
+    });
+  }
+
   // 9. PUT /workers/:key & DELETE /workers/:key
   const workerMatch = /^\/workers\/([^/]+)$/.exec(subPath);
   if (workerMatch) {
@@ -571,7 +630,7 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
         );
       }
 
-      // 编辑已有 agent Worker 时若请求未传 resume_command，保留既有值防止静默丢失。
+      // 编辑已有 agent Worker 时若请求未传 resume_command / save_transcript_excerpts，保留既有值防止静默丢失。
       const existingWorker = kind === "agent"
         ? loadWorkersJson(configDir).find((w) => w && w.key === workerKey) || null
         : null;
@@ -580,6 +639,13 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
         : existingWorker?.resume_command
           ? String(existingWorker.resume_command)
           : undefined;
+      if (body.save_transcript_excerpts !== undefined && typeof body.save_transcript_excerpts !== "boolean") {
+        return sendError(res, 400, "save_transcript_excerpts 必须是布尔值", "invalid_save_transcript_excerpts");
+      }
+      const nextSaveTranscript =
+        body.save_transcript_excerpts !== undefined
+          ? body.save_transcript_excerpts
+          : existingWorker?.save_transcript_excerpts === true;
 
       const flags = {
         key: workerKey,
@@ -610,6 +676,9 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
 
       const entry = prepared?.entry || prepared;
       const entryKind = prepared?.kind || kind;
+      if (entryKind === "agent" && isT3Worker(entry)) {
+        entry.save_transcript_excerpts = Boolean(nextSaveTranscript);
+      }
       let dryTestResult = null;
       const shouldDryTest = Boolean(body.dry_test || body.dryTest);
       if (shouldDryTest && entryKind === "script") {

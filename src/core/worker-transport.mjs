@@ -62,12 +62,19 @@ function extractContentHint(content) {
   return null;
 }
 
-// 增量解析单行 JSONL/NDJSON，提前提取 sessionId 与紧凑的实时活动状态（避免整包缓存才发现进度）。
+function pickStreamRunId(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  const raw = obj.runId || obj.run_id || obj.resultRun?.runId || "";
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+// 增量解析单行 JSONL/NDJSON，提前提取 sessionId / runId 与紧凑的实时活动状态（避免整包缓存才发现进度）。
 export function extractStreamProgressHint(line) {
   const obj = tryParseJsonObj(line);
   if (!obj) return null;
 
   const sessionId = pickStreamSessionId(obj);
+  const runId = pickStreamRunId(obj);
   let progress = null;
 
   if (obj.type === "progress") {
@@ -154,8 +161,8 @@ export function extractStreamProgressHint(line) {
     progress = { stage: "error", detail: String(errRaw || "error").trim().slice(0, 120) };
   }
 
-  if (!sessionId && !progress) return null;
-  return { sessionId, progress };
+  if (!sessionId && !runId && !progress) return null;
+  return { sessionId, ...(runId ? { runId } : {}), progress };
 }
 
 export function killEntryProcess(

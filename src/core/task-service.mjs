@@ -3,7 +3,7 @@
 // 机主审批放行与 Leader 增量水位消费；全部状态变更都在单事务中完成。
 
 import crypto from "node:crypto";
-import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanReadTask } from "./access.mjs";
+import { actorCanAccessFile, actorCanControlTaskAsSender, actorCanReadTask, deviceOwnsAgent, timingSafeEqualStr } from "./access.mjs";
 import { randomId, serializeMessage, serializeTask, serializeTaskSummary } from "../store/db.mjs";
 import { extractHubFileId } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
@@ -37,6 +37,16 @@ import {
   NON_RETRYABLE_FAILURE_CLASSES,
 } from "./failure-classify.mjs";
 import { isActivityBodyWithinLimit, redactActivityEvidence, redactSensitiveText } from "./receipt.mjs";
+import {
+  buildTranscriptDedupeKey,
+  isReservedTranscriptDedupeKey,
+  normalizeServerTranscriptItems,
+  T3_TRANSCRIPT_DEDUPE_PREFIX,
+  T3_TRANSCRIPT_GRANT_MAX_ENTRIES,
+  T3_TRANSCRIPT_GRANT_TTL_MS,
+  T3_TRANSCRIPT_MAX_CHARS,
+  T3_TRANSCRIPT_MAX_ITEMS,
+} from "./t3-transcript.mjs";
 import {
   normalizeReceiptSchema,
   normalizeReceiptTransfer,
@@ -183,17 +193,234 @@ function buildSearchSnippet(text, queryLower, maxLen = 120) {
 }
 
 export class TaskService {
-  constructor(store, { defaultLeaseSec = DEFAULT_TASK_LEASE_SEC, workflowHook = null, fileStore = null, broker = null, findingCoalesceMs } = {}) {
+  constructor(store, { defaultLeaseSec = DEFAULT_TASK_LEASE_SEC, workflowHook = null, fileStore = null, broker = null, findingCoalesceMs, logger = null } = {}) {
     this.store = store;
     this.defaultLeaseSec = defaultLeaseSec;
     this.workflowHook = workflowHook;
+    this._broker = broker || null;
+    this._logger = logger || null;
     this._beforeCommitTransitionHook = null;
     this._transitionListeners = new Set();
+    this._transcriptGrants = new Map();
     this.coordinatorService = new CoordinatorService(store, this, { fileStore, broker, findingCoalesceMs });
   }
 
   setCoordinatorDeps({ fileStore = null, broker = null, findingCoalesceMs } = {}) {
+    if (broker) this._broker = broker;
     this.coordinatorService.setDeps({ fileStore, broker, findingCoalesceMs });
+  }
+
+  _pruneTranscriptGrants(now = Date.now()) {
+    for (const [hash, entry] of this._transcriptGrants) {
+      if (!entry || now > entry.expiresAt) {
+        this._transcriptGrants.delete(hash);
+      }
+    }
+    while (this._transcriptGrants.size > T3_TRANSCRIPT_GRANT_MAX_ENTRIES) {
+      const oldestKey = this._transcriptGrants.keys().next().value;
+      if (!oldestKey) break;
+      this._transcriptGrants.delete(oldestKey);
+    }
+  }
+
+  _issueTranscriptGrant({ task, actor, attemptId, state, completedAt, retryCount, now = Date.now() }) {
+    if (!task || !actor || actor.kind !== "device" || !actor.id) return null;
+    if (state !== "completed" && state !== "failed") return null;
+    if (!deviceOwnsAgent(this.store, actor.id, task.to_agent_id)) return null;
+    // 默认关闭时跳过签发，避免对未开启过程摘录的节点产生无谓随机令牌、内存占用与攻击面。
+    const agent = this.store.getAgent(task.to_agent_id);
+    if (agent?.metadata?.save_transcript_excerpts !== true) return null;
+    this._pruneTranscriptGrants(now);
+    const token = `ah_tr_${crypto.randomBytes(24).toString("base64url")}`;
+    const tokenHash = crypto.createHash("sha256").update(token, "utf8").digest("hex");
+    const expiresAt = now + T3_TRANSCRIPT_GRANT_TTL_MS;
+    this._transcriptGrants.set(tokenHash, {
+      tokenHash,
+      deviceId: String(actor.id),
+      taskId: String(task.id),
+      agentId: String(task.to_agent_id),
+      attemptId: String(attemptId || `${task.id}:${retryCount}:${completedAt}`),
+      state,
+      completedAt: Number(completedAt || 0),
+      retryCount: Number(retryCount || 0),
+      expiresAt,
+      consumed: false,
+      contentHash: "",
+      response: null,
+    });
+    return {
+      token,
+      expires_at: expiresAt,
+      max_items: T3_TRANSCRIPT_MAX_ITEMS,
+      max_chars: T3_TRANSCRIPT_MAX_CHARS,
+    };
+  }
+
+  // 隔离终态提交后的授权签发与回调异常：数据库已落终态，绝不得因摘录授权失败把回执变成 500，日志严禁泄密。
+  _tryIssueTranscriptGrant({ issuedGrantMeta, actor, state, onTranscriptGrant }) {
+    if (!issuedGrantMeta || typeof onTranscriptGrant !== "function") return;
+    try {
+      const grant = this._issueTranscriptGrant({
+        task: issuedGrantMeta.task,
+        actor,
+        attemptId: issuedGrantMeta.attemptId,
+        state,
+        completedAt: issuedGrantMeta.completedAt,
+        retryCount: issuedGrantMeta.retryCount,
+        now: issuedGrantMeta.now,
+      });
+      if (grant) onTranscriptGrant(grant);
+    } catch (err) {
+      const code = String(err?.code || err?.name || "grant_issue_failed").slice(0, 64);
+      const warn = this._logger?.warn?.bind(this._logger) || console.warn;
+      try {
+        warn(`[task-service] 过程摘录授权签发已跳过 (${issuedGrantMeta.task?.id || ""}): ${code}`);
+      } catch {}
+    }
+  }
+
+  // 仅限原执行设备凭终态短期单次授权补写受限 T3 过程摘录：
+  // 零任务状态/租约/updated_at/changed_seq/水位/唤醒/回执/预算副作用。
+  submitTranscriptExcerpts(taskId, { deviceId = "", grantToken = "", items = [], partial = false, actor = null } = {}) {
+    const now = Date.now();
+    this._pruneTranscriptGrants(now);
+
+    const effDeviceId = actor ? (actor.kind === "device" ? String(actor.id || "") : "") : String(deviceId || "");
+    if (!effDeviceId) {
+      throw makeHttpError("仅执行设备可提交过程摘录", 403, "forbidden");
+    }
+    if (typeof grantToken !== "string" || !grantToken.startsWith("ah_tr_") || grantToken.length < 16) {
+      throw makeHttpError("缺少或非法的过程摘录补写授权", 403, "invalid_grant");
+    }
+    const tokenHash = crypto.createHash("sha256").update(grantToken, "utf8").digest("hex");
+    const grant = this._transcriptGrants.get(tokenHash);
+    if (!grant || !timingSafeEqualStr(grant.tokenHash, tokenHash)) {
+      throw makeHttpError("过程摘录补写授权无效或已过期", 403, "grant_expired");
+    }
+    if (now > grant.expiresAt) {
+      this._transcriptGrants.delete(tokenHash);
+      throw makeHttpError("过程摘录补写授权已过期", 403, "grant_expired");
+    }
+    if (grant.deviceId !== effDeviceId || grant.taskId !== String(taskId || "")) {
+      throw makeHttpError("过程摘录补写授权与设备或任务不匹配", 403, "grant_mismatch");
+    }
+
+    const normalized = normalizeServerTranscriptItems(items, {
+      maxItems: T3_TRANSCRIPT_MAX_ITEMS,
+      maxChars: T3_TRANSCRIPT_MAX_CHARS,
+      nowMs: now,
+    });
+    if (!normalized.ok) {
+      throw makeHttpError(normalized.error, 400, normalized.code || "invalid_excerpts");
+    }
+    const contentHash = computeIdempotencyHash({
+      partial: Boolean(partial),
+      items: normalized.items.map((it) => ({
+        text: it.text,
+        msg_key: it.msg_key,
+        seq: it.seq,
+        has_source_time: it.has_source_time,
+        source_time: it.source_time || "",
+      })),
+    });
+
+    const outcome = this.store.transaction(() => {
+      const task = this.store.getTask(grant.taskId);
+      if (!task) {
+        throw makeHttpError("任务不存在或已删除", 404, "task_not_found");
+      }
+      if (!deviceOwnsAgent(this.store, effDeviceId, task.to_agent_id)) {
+        throw makeHttpError("设备已不再归属该任务执行者", 403, "forbidden");
+      }
+      if (task.state !== grant.state) {
+        throw makeHttpError("任务状态已变更，无法补写过程摘录", 409, "stale_grant");
+      }
+      if (Number(task.completed_at || 0) !== grant.completedAt || Number(task.retry_count || 0) !== grant.retryCount) {
+        throw makeHttpError("任务执行轮次已变更，无法补写过程摘录", 409, "stale_grant");
+      }
+
+      if (grant.consumed) {
+        if (grant.contentHash === contentHash) {
+          return { ...grant.response, deduplicated: true, __notify: false };
+        }
+        throw makeHttpError("过程摘录补写授权已使用，禁止追加或修改内容", 409, "grant_already_used");
+      }
+
+      const existingCount = Number(
+        this._stmt(
+          "SELECT COUNT(*) AS cnt FROM task_activities WHERE task_id = ? AND kind = 'system' AND dedupe_key LIKE ?"
+        ).get(task.id, `${T3_TRANSCRIPT_DEDUPE_PREFIX}%`)?.cnt || 0
+      );
+      const remaining = Math.max(0, T3_TRANSCRIPT_MAX_ITEMS - existingCount);
+      const toInsert = remaining > 0 ? normalized.items.slice(0, remaining) : [];
+      const isPartialRecord = Boolean(partial || normalized.items.length > toInsert.length);
+      const rootTaskId = this.resolveRootTaskId(task);
+      const capturedIso = new Date(now).toISOString();
+
+      let savedCount = 0;
+      let dedupedCount = 0;
+      const savedIds = [];
+      for (const item of toInsert) {
+        const serverDedupeKey = buildTranscriptDedupeKey({
+          taskId: task.id,
+          attemptId: grant.attemptId,
+          seq: item.seq,
+          hasSourceTime: item.has_source_time,
+          msgKey: item.msg_key,
+          text: item.text,
+          partial: isPartialRecord,
+        });
+        const { activity, deduplicated } = this.store.appendTaskActivity({
+          task_id: task.id,
+          root_task_id: rootTaskId,
+          context_id: task.context_id,
+          actor_id: task.to_agent_id,
+          claim_token: grant.attemptId,
+          kind: "system",
+          body: item.text,
+          evidence: [],
+          dedupe_key: serverDedupeKey,
+          created_at: item.source_time || capturedIso,
+        });
+        if (deduplicated) {
+          dedupedCount += 1;
+        } else {
+          savedCount += 1;
+          savedIds.push(activity.id);
+        }
+      }
+
+      const response = {
+        task_id: task.id,
+        context_id: task.context_id,
+        saved_count: savedCount,
+        deduplicated_count: dedupedCount,
+        dropped_by_cap: Math.max(0, normalized.items.length - toInsert.length),
+        partial: isPartialRecord,
+        activity_ids: savedIds,
+        deduplicated: false,
+      };
+      grant.consumed = true;
+      grant.contentHash = contentHash;
+      grant.response = response;
+      return { ...response, __notify: savedCount > 0, __agentId: task.to_agent_id, __state: task.state };
+    });
+
+    const { __notify, __agentId, __state, ...publicResult } = outcome;
+    if (__notify && this._broker && typeof this._broker.publish === "function") {
+      // 仅发送无序号 SSE 失效信号（不增 changed_seq / nextSeq，不走 emitChange，不触达设备/Leader 水位）。
+      try {
+        this._broker.publish({
+          type: "task.activities_updated",
+          taskId: publicResult.task_id,
+          contextId: publicResult.context_id,
+          agentId: __agentId,
+          deviceId: effDeviceId,
+          state: __state,
+        });
+      } catch {}
+    }
+    return publicResult;
   }
 
   setWorkflowHook(hook) {
@@ -1315,6 +1542,9 @@ export class TaskService {
     if (cleanDedupe.length > 128) {
       throw makeHttpError("dedupe_key 长度不能超过 128 字符", 400, "invalid_dedupe_key");
     }
+    if (isReservedTranscriptDedupeKey(cleanDedupe)) {
+      throw makeHttpError("dedupe_key 使用了服务端保留前缀", 400, "reserved_dedupe_key");
+    }
     const rawAckIds = Array.isArray(ackInstructionIds) && ackInstructionIds.length
       ? ackInstructionIds
       : (Array.isArray(ack_instruction_ids) ? ack_instruction_ids : []);
@@ -1755,8 +1985,14 @@ export class TaskService {
         messageId: msg.id,
       });
 
+      // 仅认可当前有效认领轮次的真实 progress / finding 自报；旧轮次、自动摘录及其他系统事件不得消除提示。
+      const storedClaimToken = String(this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token || "");
       const hasPriorActivity = Boolean(
-        this._stmt("SELECT 1 FROM task_activities WHERE task_id = ? LIMIT 1").get(task.id)
+        storedClaimToken
+          ? this._stmt(
+              "SELECT 1 FROM task_activities WHERE task_id = ? AND kind IN ('progress', 'finding') AND claim_token = ? LIMIT 1"
+            ).get(task.id, storedClaimToken)
+          : false
       );
       const deliveryHint = hasPriorActivity
         ? undefined
@@ -1948,11 +2184,12 @@ export class TaskService {
     return Boolean(row);
   }
 
-  complete(taskId, { actorId, claimToken = null, summary = "", text = "", artifacts = [], deliverables = [], data = {}, meta = null, transfer = null, usage = null, attachments = [], flowAction, flow_action, actor = null, requireClaimTokenOnRetry = false } = {}) {
+  complete(taskId, { actorId, claimToken = null, summary = "", text = "", artifacts = [], deliverables = [], data = {}, meta = null, transfer = null, usage = null, attachments = [], flowAction, flow_action, actor = null, requireClaimTokenOnRetry = false, onTranscriptGrant = null } = {}) {
     const normalizedDeliverables = normalizeDeliverables(deliverables, { strict: true });
     const rawFlowAction = flowAction !== undefined ? flowAction : flow_action;
     const normFlowAction = normalizeFlowAction(rawFlowAction, { strict: true });
     const normTransfer = normalizeReceiptTransfer(transfer, { strict: true });
+    let issuedGrantMeta = null;
     const txResult = this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
@@ -1964,6 +2201,9 @@ export class TaskService {
         claimToken,
         requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor),
       });
+      const attemptClaimToken = String(
+        this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token || claimToken || ""
+      );
       const now = Date.now();
       const seq = this.store.nextSeq();
 
@@ -2166,6 +2406,15 @@ export class TaskService {
 
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
       this._emitTaskTransitionInTx("task.completed", detail, { now });
+      if (typeof onTranscriptGrant === "function" && actor?.kind === "device") {
+        issuedGrantMeta = {
+          task,
+          attemptId: attemptClaimToken || `${task.id}:${Number(task.retry_count || 0)}:${now}`,
+          completedAt: now,
+          retryCount: Number(task.retry_count || 0),
+          now,
+        };
+      }
       return detail;
     });
     if (txResult?.__schemaFailure) {
@@ -2176,6 +2425,9 @@ export class TaskService {
         "receipt_schema_violation",
         { details: { errors: errs } }
       );
+    }
+    if (issuedGrantMeta && txResult?.state === "completed") {
+      this._tryIssueTranscriptGrant({ issuedGrantMeta, actor, state: "completed", onTranscriptGrant });
     }
     return txResult;
   }
@@ -2385,9 +2637,11 @@ export class TaskService {
       data = {},
       actor = null,
       requireClaimTokenOnRetry = false,
+      onTranscriptGrant = null,
     } = {}
   ) {
-    return this.store.transaction(() => {
+    let issuedGrantMeta = null;
+    const txResult = this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (!canTransition(task.state, "failed")) {
@@ -2401,6 +2655,9 @@ export class TaskService {
           requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor),
         });
       }
+      const attemptClaimToken = String(
+        this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token || claimToken || ""
+      );
       const msgFromNode = isReaper ? "hub-stale-reaper" : String(actorId || task.to_agent_id);
       const now = Date.now();
       const seq = this.store.nextSeq();
@@ -2594,8 +2851,22 @@ export class TaskService {
       });
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
       this._emitTaskTransitionInTx("task.failed", detail, { now });
+      if (typeof onTranscriptGrant === "function" && !isReaper && actor?.kind === "device") {
+        issuedGrantMeta = {
+          task,
+          attemptId: attemptClaimToken || `${task.id}:${Number(task.retry_count || 0)}:${now}`,
+          completedAt: now,
+          retryCount: Number(task.retry_count || 0),
+          now,
+        };
+      }
       return detail;
     });
+    // 严格守卫：仅真正落入 failed 终态才签发短期单次摘录补写授权，submitted 重试绝不签发。
+    if (issuedGrantMeta && txResult?.state === "failed") {
+      this._tryIssueTranscriptGrant({ issuedGrantMeta, actor, state: "failed", onTranscriptGrant });
+    }
+    return txResult;
   }
 
   reply(taskId, { fromNode = "owner", body = "", data = {}, attachments = [], actor = null, requestId = "", idempotencyKey = "" } = {}) {

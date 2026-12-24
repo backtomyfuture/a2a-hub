@@ -749,7 +749,90 @@ function renderEngineeringChips(node) {
 }
 
 // Depth 2：节点内联详情（剥离协议后的任务指令、该节点时间线、完整回执、业务附件，次级折叠运行信息、工程芯片与内部交接）
-function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderActivityItemFn = null, threadIsActive = false } = {}) {
+function renderNodeTimelineSection(node, { agentMap = null, controllerMap = null, renderActivityItemFn = null, activityState = null } = {}) {
+  const st = activityState && typeof activityState === "object" ? activityState : null;
+  const count = node.timeline.length;
+  const isInitialLoading = Boolean(st?.loading && !st?.loaded && count === 0);
+  const isPartialLoad = Boolean(st?.partial || st?.hasMore);
+  const hasPartialRecord = node.timeline.some((ev) => ev?.raw?.transcript_meta?.partial === true);
+  const hasError = Boolean(st?.error);
+
+  let labelHtml = "";
+  let statusHintHtml = "";
+  if (isInitialLoading) {
+    labelHtml = `<div class="tr-detail-label">执行过程（加载中…）</div>`;
+    statusHintHtml = `<div class="tr-proc-state muted">正在按页加载执行过程记录…</div>`;
+  } else if (hasError && count === 0) {
+    labelHtml = `<div class="tr-detail-label">执行过程（加载失败）</div>`;
+    statusHintHtml = `
+      <div class="tr-proc-state is-error">
+        <span>过程记录加载失败：${escapeHtml(st.error)}</span>
+        <button type="button" class="btn btn-ghost btn-sm" data-retry-node-activities="${escapeHtml(node.taskId)}" data-stop-prop>重试</button>
+      </div>
+    `;
+  } else if (isPartialLoad) {
+    labelHtml = `<div class="tr-detail-label">执行过程（已加载 ${count} 条 · 部分加载${hasPartialRecord ? " · 含部分记录" : ""}）</div>`;
+    statusHintHtml = `
+      <div class="tr-proc-state${hasError ? " is-error" : " muted"}">
+        <span>${hasError ? `后续分页加载失败：${escapeHtml(st.error)}` : "尚未读完全部记录，当前数量不是总数"}</span>
+        <button type="button" class="btn btn-ghost btn-sm" data-more-node-activities="${escapeHtml(node.taskId)}" data-stop-prop>${st?.loadingMore ? "加载中…" : (hasError ? "重试续读" : "继续加载")}</button>
+      </div>
+    `;
+  } else if (st?.loaded && count === 0) {
+    labelHtml = `<div class="tr-detail-label">执行过程</div>`;
+    statusHintHtml = `<div class="tr-proc-state muted">未记录执行过程（没有摘录不表示任务未执行）</div>`;
+  } else if (count > 0) {
+    const countLabel = st?.loaded ? String(count) : `已预取 ${count} 条`;
+    const errSuffix = hasError ? " · 加载失败" : "";
+    const partialSuffix = hasPartialRecord ? " · 含部分记录" : "";
+    const loadingSuffix = st?.loading ? " · 刷新中…" : "";
+    labelHtml = `<div class="tr-detail-label">执行过程（${countLabel}${partialSuffix}${errSuffix}${loadingSuffix}）</div>`;
+    if (hasError) {
+      statusHintHtml = `
+        <div class="tr-proc-state is-error">
+          <span>完整过程加载失败：${escapeHtml(st.error)}</span>
+          <button type="button" class="btn btn-ghost btn-sm" data-retry-node-activities="${escapeHtml(node.taskId)}" data-stop-prop>重试</button>
+        </div>
+      `;
+    } else if (hasPartialRecord) {
+      statusHintHtml = `<div class="tr-proc-state muted">部分过程记录（源数据已截断、超 10 条上限或顺序不完整，已排除不完整片段）</div>`;
+    }
+  }
+
+  if (!labelHtml) return "";
+  const listHtml = count
+    ? `<div class="tr-timeline-list">
+        ${node.timeline
+          .map((ev) => {
+            if (ev.source === "activity" && typeof renderActivityItemFn === "function") {
+              return renderActivityItemFn(ev.raw, agentMap, controllerMap);
+            }
+            const rawActor = actorDisplayName(ev.actor, agentMap, controllerMap);
+            const actor = String(rawActor || "").startsWith("ctl_") ? "外部控制台" : rawActor;
+            const safeBody = ev.kind === "error" ? redactSensitiveDisplayText(ev.body || "") : (ev.body || "");
+            return `
+              <div class="tr-timeline-ev is-${escapeHtml(ev.kind)}">
+                <span class="tr-tl-badge">${escapeHtml(messageKindLabel(ev.kind))}</span>
+                <span class="tr-tl-actor">${escapeHtml(actor)}</span>
+                <span class="tr-tl-body">${escapeHtml(safeBody)}</span>
+                <span class="tr-tl-time muted">${escapeHtml(formatDateTime(ev.created_at))}</span>
+              </div>
+            `;
+          })
+          .join("")}
+      </div>`
+    : "";
+
+  return `
+    <div class="tr-node-timeline" data-node-timeline="${escapeHtml(node.taskId)}">
+      ${labelHtml}
+      ${listHtml}
+      ${statusHintHtml}
+    </div>
+  `;
+}
+
+function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderActivityItemFn = null, threadIsActive = false, activityState = null } = {}) {
   const runtimeParts = [
     node.runtimeInfo.model ? `模型：${node.runtimeInfo.model}` : "",
     !node.runtimeInfo.model && node.actualModel ? `实际模型：${node.actualModel}` : "",
@@ -766,31 +849,7 @@ function renderNodeDetail(node, { agentMap = null, controllerMap = null, renderA
     ? `<button type="button" class="btn btn-ghost btn-sm" data-delete-task="${escapeHtml(node.taskId)}" data-stop-prop title="删除此条任务记录">删除此任务</button>`
     : "";
 
-  const timelineHtml = node.timeline.length
-    ? `<div class="tr-node-timeline">
-        <div class="tr-detail-label">执行过程（${node.timeline.length}）</div>
-        <div class="tr-timeline-list">
-          ${node.timeline
-            .map((ev) => {
-              if (ev.source === "activity" && typeof renderActivityItemFn === "function") {
-                return renderActivityItemFn(ev.raw, agentMap, controllerMap);
-              }
-              const rawActor = actorDisplayName(ev.actor, agentMap, controllerMap);
-              const actor = String(rawActor || "").startsWith("ctl_") ? "外部控制台" : rawActor;
-              const safeBody = ev.kind === "error" ? redactSensitiveDisplayText(ev.body || "") : (ev.body || "");
-              return `
-                <div class="tr-timeline-ev is-${escapeHtml(ev.kind)}">
-                  <span class="tr-tl-badge">${escapeHtml(messageKindLabel(ev.kind))}</span>
-                  <span class="tr-tl-actor">${escapeHtml(actor)}</span>
-                  <span class="tr-tl-body">${escapeHtml(safeBody)}</span>
-                  <span class="tr-tl-time muted">${escapeHtml(formatDateTime(ev.created_at))}</span>
-                </div>
-              `;
-            })
-            .join("")}
-        </div>
-      </div>`
-    : "";
+  const timelineHtml = renderNodeTimelineSection(node, { agentMap, controllerMap, renderActivityItemFn, activityState });
 
   const receiptBody = node.receiptText || node.receiptSummary;
   const hasNodeOutputs = Boolean(node.deliverables.length || node.businessAttachments.length || node.structuredResult);
@@ -880,6 +939,7 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
     controllerMap = null,
     renderTaskT3PulseFn = null,
     renderActivityItemFn = null,
+    getNodeActivityStateFn = null,
     pageHostname = "",
     localDeviceId = "",
     threadIsActive = false,
@@ -887,6 +947,7 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
     threadMode = "",
   } = ctx;
   const isExpanded = expandedNodeIds.has(node.taskId);
+  const activityState = typeof getNodeActivityStateFn === "function" ? getNodeActivityStateFn(node.taskId) : null;
   const isSearchHit = highlightTaskId && highlightTaskId === node.taskId;
   const activeT3Html = node.isActive && typeof renderTaskT3PulseFn === "function"
     ? renderTaskT3PulseFn(node.task, agentMap, { pageHostname, localDeviceId })
@@ -963,12 +1024,13 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
         ${showNodeTitle ? `<span class="tr-node-title truncate" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</span>` : ""}
         <span class="tr-node-summary truncate">${escapeHtml(node.shortResult)}</span>
         ${terminalT3Html}
+        <button type="button" class="btn btn-ghost btn-sm tr-view-proc-btn" data-open-process="${escapeHtml(node.taskId)}" data-stop-prop>${isExpanded ? "收起过程" : "查看过程"}</button>
         ${skipSubtaskBtnHtml}
         ${nodeTimingLabel ? `<span class="tr-node-dur muted">${escapeHtml(nodeTimingLabel)}</span>` : ""}
       </div>
       ${inlineActivitiesHtml}
       ${activeT3Html ? `<div class="tr-node-t3">${activeT3Html}</div>` : ""}
-      ${isExpanded ? renderNodeDetail(node, { agentMap, controllerMap, renderActivityItemFn, threadIsActive }) : ""}
+      ${isExpanded ? renderNodeDetail(node, { agentMap, controllerMap, renderActivityItemFn, threadIsActive, activityState }) : ""}
       ${followUpsHtml}
     </div>
   `;
