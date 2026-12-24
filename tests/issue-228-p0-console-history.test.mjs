@@ -2045,3 +2045,219 @@ test("#228 P0 三轮复核回归: 窄屏设备卡头 flex、在途重入补刷�
     resetThreadsViewState();
   }
 });
+
+test("#228 P0 四轮回归: D1（loadingMore 在途事件保点击/历史提示）、D2（重置清搜索不伤深链）、D3（默认详情首载在途 SSE 与改选防覆盖）", async () => {
+  const origListThreads = api.listThreads;
+  const origGetThread = api.getThread;
+  const origCss = globalThis.CSS;
+  const origDoc = globalThis.document;
+  globalThis.CSS = globalThis.CSS || { escape: (s) => String(s) };
+  globalThis.document = globalThis.document || { getElementById: () => null };
+
+  const mkRow = (i, extra = {}) => ({
+    context_id: `ctx_d_${i}`,
+    title: `记录 ${i}`,
+    from_node: "owner",
+    agents: ["w1"],
+    states: { completed: 1 },
+    task_count: 1,
+    pending_action_count: 0,
+    unresolved_failed_count: 0,
+    updated_at: 1_760_000_000_000 - i * 1000,
+    ...extra,
+  });
+
+  try {
+    const container = createInteractiveThreadsContainer();
+    setState({
+      activeTab: "threads",
+      threadFilter: "all",
+      threadSearch: "",
+      selectedThreadId: null,
+      selectedThreadDetail: null,
+      state: { agents: [{ id: "w1", name: "助手1" }], devices: [], controllers: [], tasks: [], threads: [], schedules: [], pending_actions: [], pending_confirms: [], workflow_runs: [] },
+    });
+
+    // D1a: 30→60 整窗加载更多在途来事件，不回退到 limit=30，最终保持 60 条并补刷
+    resetThreadsViewState();
+    const rows80 = Array.from({ length: 80 }, (_, i) => mkRow(i));
+    const hold60 = makeDeferred();
+    const d1aCalls = [];
+    let held60 = false;
+    api.listThreads = async ({ view = "", limit = 30, cursor = "" } = {}) => {
+      if (view === "attention") return { ok: true, threads: [], next_cursor: null, has_more: false };
+      d1aCalls.push({ limit, cursor });
+      if (limit === 60 && !held60) {
+        held60 = true;
+        await hold60.promise;
+      }
+      return { ok: true, threads: rows80.slice(0, limit), next_cursor: limit < rows80.length ? String(limit) : null, has_more: limit < rows80.length };
+    };
+    api.getThread = async (cid) => ({ ok: true, thread: { context_id: cid, title: cid, from_node: "owner", agents: ["w1"], tasks: [] } });
+    renderThreadsView(container, async () => {});
+    await flushTicks(20);
+    renderThreadsView(container, async () => {});
+    assert.equal(container.selectBtns.length, 30);
+    container.loadMoreBtns.find((b) => b.getAttribute("data-thread-load-more") === "all")?.dispatch("click");
+    await flushTicks(10);
+    notifyThreadsLiveUpdate({ contextIds: ["ctx_new_other"] });
+    await flushTicks(200);
+    assert.deepEqual(d1aCalls, [{ limit: 30, cursor: "" }, { limit: 60, cursor: "" }], "加载更多在途不得发出 limit=30 覆盖点击");
+    hold60.resolve();
+    await flushTicks(220);
+    renderThreadsView(container, async () => {});
+    assert.equal(container.selectBtns.length, 60, "在途事件补刷后应保持 60 条");
+    assert.deepEqual(d1aCalls, [{ limit: 30, cursor: "" }, { limit: 60, cursor: "" }, { limit: 60, cursor: "" }]);
+
+    // D1b: >300 历史游标追加在途来事件，保留 330 条并亮更新提示，不触发整窗刷新
+    resetThreadsViewState();
+    const rows350 = Array.from({ length: 350 }, (_, i) => mkRow(i));
+    const holdOlder = makeDeferred();
+    let d1bHeadAfterClick = 0;
+    let olderClicked = false;
+    api.listThreads = async ({ view = "", limit = 30, cursor = "" } = {}) => {
+      if (view === "attention") return { ok: true, threads: [], next_cursor: null, has_more: false };
+      if (cursor) {
+        await holdOlder.promise;
+        const start = Number(cursor);
+        return { ok: true, threads: rows350.slice(start, start + limit), next_cursor: start + limit < rows350.length ? String(start + limit) : null, has_more: start + limit < rows350.length };
+      }
+      if (olderClicked) d1bHeadAfterClick += 1;
+      return { ok: true, threads: rows350.slice(0, limit), next_cursor: limit < rows350.length ? String(limit) : null, has_more: limit < rows350.length };
+    };
+    setState({ activeTab: "threads", threadFilter: "all", selectedThreadId: null, selectedThreadDetail: null });
+    renderThreadsView(container, async () => {});
+    await flushTicks(15);
+    renderThreadsView(container, async () => {});
+    for (let next = 60; next <= 300; next += 30) {
+      container.loadMoreBtns.find((b) => b.getAttribute("data-thread-load-more") === "all")?.dispatch("click");
+      await flushTicks(10);
+      renderThreadsView(container, async () => {});
+    }
+    olderClicked = true;
+    container.loadMoreBtns.find((b) => b.getAttribute("data-thread-load-more") === "all")?.dispatch("click");
+    await flushTicks(10);
+    notifyThreadsLiveUpdate({ contextIds: ["ctx_new_during_older"] });
+    await flushTicks(200);
+    assert.equal(d1bHeadAfterClick, 0, ">300 游标追加在途不得触发整窗刷新");
+    holdOlder.resolve();
+    await flushTicks(200);
+    renderThreadsView(container, async () => {});
+    assert.equal(container.selectBtns.length, 330, "游标追加完成后应保留 330 条");
+    assert.equal(d1bHeadAfterClick, 0, "历史阅读态收到在途事件不应强刷回 300");
+    assert.equal(container.bannerEl.classList.contains("hidden"), false, "历史阅读态应亮起有更新提示");
+
+    // D1c: >1000 关注续读在途来事件（在 abnormal Tab），保留 1100 条并亮更新提示，不被首批覆盖
+    resetThreadsViewState();
+    const failRows = Array.from({ length: 1100 }, (_, i) =>
+      mkRow(i, { context_id: `ctx_af_${i}`, states: { failed: 1 }, unresolved_failed_count: 1, needs_attention_fail_count: 1 })
+    );
+    const holdAttnMore = makeDeferred();
+    let attnFirstAfterMore = 0;
+    let attnMoreClicked = false;
+    api.listThreads = async ({ view = "", cursor = "" } = {}) => {
+      if (view !== "attention") return { ok: true, threads: [mkRow(0)], next_cursor: null, has_more: false };
+      if (cursor) {
+        await holdAttnMore.promise;
+        return { ok: true, threads: failRows.slice(1000), next_cursor: null, has_more: false };
+      }
+      if (attnMoreClicked) attnFirstAfterMore += 1;
+      return { ok: true, threads: failRows.slice(0, 1000), next_cursor: "p2", has_more: true };
+    };
+    setState({ activeTab: "threads", threadFilter: "abnormal", selectedThreadId: null, selectedThreadDetail: null });
+    renderThreadsView(container, async () => {});
+    await flushTicks(20);
+    renderThreadsView(container, async () => {});
+    attnMoreClicked = true;
+    container.loadMoreBtns.find((b) => b.getAttribute("data-thread-load-more") === "attention")?.dispatch("click");
+    await flushTicks(10);
+    notifyThreadsLiveUpdate({ contextIds: ["ctx_new_fail"] });
+    await flushTicks(200);
+    assert.equal(attnFirstAfterMore, 0, "关注续读在途不得被首批刷新覆盖");
+    holdAttnMore.resolve();
+    await flushTicks(200);
+    renderThreadsView(container, async () => {});
+    assert.equal(container.selectBtns.length, 1100, "关注续读完成后应保留 1100 条");
+    assert.equal(attnFirstAfterMore, 0, "关注历史续读态不应强刷回 1000");
+    assert.equal(container.bannerEl.classList.contains("hidden"), false, "关注续读态应亮起有更新提示");
+
+    // D2: resetThreadsViewState 清空 store.threadSearch，但保留 store.selectedThreadId（不伤初始 ?thread= 深链）
+    setState({ threadSearch: "不存在的词", selectedThreadId: "ctx_deep_link" });
+    resetThreadsViewState();
+    assert.equal(store.threadSearch, "", "退出/重登重置必须清空残留搜索词");
+    assert.equal(store.selectedThreadId, "ctx_deep_link", "重置不得误清外部深链选中的线程");
+
+    // D3a: 默认自动选中（selectedThreadId=null）首载详情在途来 SSE，必须补发第 2 次并更新为 input-required
+    setState({ activeTab: "threads", threadFilter: "all", threadSearch: "", selectedThreadId: null, selectedThreadDetail: null });
+    const d3Hold = makeDeferred();
+    let d3State = "working";
+    let d3Calls = 0;
+    api.listThreads = async ({ view = "" } = {}) => ({
+      ok: true,
+      threads: view === "attention" ? [] : [mkRow(0, { context_id: "ctx_auto" })],
+      next_cursor: null,
+      has_more: false,
+    });
+    api.getThread = async (cid) => {
+      d3Calls += 1;
+      const snap = d3State;
+      if (d3Calls === 1) await d3Hold.promise;
+      return {
+        ok: true,
+        thread: {
+          context_id: cid,
+          title: "默认线程",
+          from_node: "owner",
+          agents: ["w1"],
+          tasks: [{ id: "td3", context_id: cid, from_node: "owner", to_agent_id: "w1", title: "默认线程", state: snap, messages: [] }],
+        },
+      };
+    };
+    renderThreadsView(container, async () => {});
+    await flushTicks(20);
+    renderThreadsView(container, async () => {});
+    assert.equal(store.selectedThreadId, null, "首载返回前尚未写入 selectedThreadId");
+    assert.equal(d3Calls, 1);
+    d3State = "input-required";
+    notifyThreadsLiveUpdate({ contextIds: ["ctx_auto"] });
+    d3Hold.resolve();
+    await flushTicks(40);
+    assert.equal(d3Calls, 2, "默认选中详情在途期间来 SSE 必须自动补发核对");
+    assert.equal(store.selectedThreadDetail?.tasks?.[0]?.state, "input-required");
+
+    // D3b: 默认自动选中首载在途时用户改选线程 B，旧默认线程响应不得覆盖 B
+    resetThreadsViewState();
+    setState({ activeTab: "threads", threadFilter: "all", selectedThreadId: null, selectedThreadDetail: null });
+    const holdAutoA = makeDeferred();
+    api.listThreads = async ({ view = "" } = {}) => ({
+      ok: true,
+      threads: view === "attention" ? [] : [mkRow(0, { context_id: "ctx_auto_a" }), mkRow(1, { context_id: "ctx_pick_b" })],
+      next_cursor: null,
+      has_more: false,
+    });
+    api.getThread = async (cid) => {
+      if (cid === "ctx_auto_a") {
+        await holdAutoA.promise;
+        return { ok: true, thread: { context_id: "ctx_auto_a", title: "STALE_AUTO_A", tasks: [] } };
+      }
+      return { ok: true, thread: { context_id: "ctx_pick_b", title: "PICKED_B", tasks: [] } };
+    };
+    renderThreadsView(container, async () => {});
+    await flushTicks(20);
+    renderThreadsView(container, async () => {});
+    container.selectBtns.find((b) => b.getAttribute("data-select-thread") === "ctx_pick_b")?.dispatch("click");
+    renderThreadsView(container, async () => {});
+    await flushTicks(20);
+    assert.equal(store.selectedThreadDetail?.context_id, "ctx_pick_b");
+    holdAutoA.resolve();
+    await flushTicks(20);
+    assert.equal(store.selectedThreadId, "ctx_pick_b");
+    assert.equal(store.selectedThreadDetail?.title, "PICKED_B", "旧默认选中响应不得覆盖用户改选的线程 B");
+  } finally {
+    api.listThreads = origListThreads;
+    api.getThread = origGetThread;
+    globalThis.CSS = origCss;
+    globalThis.document = origDoc;
+    resetThreadsViewState();
+  }
+});

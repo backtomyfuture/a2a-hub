@@ -231,6 +231,7 @@ export function resetThreadsViewState() {
   activeContainerRef = null;
   detailErrorState = { contextId: "", message: "" };
   isSearchComposing = false;
+  store.threadSearch = "";
   backendSearchState = { query: "", loading: false, error: "", results: null };
   openMenuContextId = "";
   openRelayContextId = "";
@@ -272,6 +273,35 @@ function rerenderIfOnThreads(expectedTab = "") {
   refreshSidebarBodyOnly(activeContainerRef);
 }
 
+function settleDirtyAllList() {
+  if (!allListState.dirtyDuringLoad) return false;
+  allListState.dirtyDuringLoad = false;
+  allListState.stale = true;
+  if (store.activeTab === "threads" && isInLatestZone("all")) {
+    allListState.hasNewUpdates = false;
+    scheduleCoalescedRefresh({ refreshAll: true });
+  } else {
+    allListState.hasNewUpdates = true;
+    if (normalizeThreadFilter(store.threadFilter) === "all") setUpdatesBannerVisible(true);
+  }
+  return true;
+}
+
+function settleDirtyAttentionList() {
+  if (!attentionListState.dirtyDuringLoad) return false;
+  attentionListState.dirtyDuringLoad = false;
+  attentionListState.stale = true;
+  const filter = normalizeThreadFilter(store.threadFilter);
+  if (store.activeTab === "threads" && (filter === "all" || (attentionListState.extraPagesLoaded === 0 && isInLatestZone(filter)))) {
+    attentionListState.hasNewUpdates = false;
+    scheduleCoalescedRefresh({ refreshAttention: true });
+  } else {
+    attentionListState.hasNewUpdates = true;
+    if (filter !== "all") setUpdatesBannerVisible(true);
+  }
+  return true;
+}
+
 function loadAllWindow(targetSize = allListState.windowSize, { isLoadMore = false, resetOlder = true } = {}) {
   if (typeof api.listThreads !== "function") return Promise.resolve();
   const safeSize = Math.min(THREAD_WINDOW_MAX, Math.max(THREAD_WINDOW_STEP, Math.trunc(Number(targetSize) || THREAD_WINDOW_STEP)));
@@ -297,17 +327,7 @@ function loadAllWindow(targetSize = allListState.windowSize, { isLoadMore = fals
       allListState.loading = false;
       allListState.loadingMore = false;
       allListState.error = "";
-      if (allListState.dirtyDuringLoad) {
-        allListState.dirtyDuringLoad = false;
-        allListState.stale = true;
-        if (store.activeTab === "threads" && isInLatestZone("all")) {
-          allListState.hasNewUpdates = false;
-          scheduleCoalescedRefresh({ refreshAll: true });
-        } else {
-          allListState.hasNewUpdates = true;
-          if (normalizeThreadFilter(store.threadFilter) === "all") setUpdatesBannerVisible(true);
-        }
-      } else {
+      if (!settleDirtyAllList()) {
         allListState.stale = false;
         allListState.hasNewUpdates = false;
         if (normalizeThreadFilter(store.threadFilter) === "all") setUpdatesBannerVisible(false);
@@ -318,7 +338,11 @@ function loadAllWindow(targetSize = allListState.windowSize, { isLoadMore = fals
       if (seq !== allReqSeq) return;
       allListState.loading = false;
       allListState.loadingMore = false;
-      allListState.dirtyDuringLoad = false;
+      if (allListState.dirtyDuringLoad) {
+        allListState.dirtyDuringLoad = false;
+        allListState.stale = true;
+        allListState.hasNewUpdates = true;
+      }
       allListState.error = String(err?.message || "加载任务记录失败");
       rerenderIfOnThreads("all");
     });
@@ -348,11 +372,17 @@ function loadAllOlderPage() {
       allListState.olderNextCursor = res?.next_cursor || null;
       allListState.loadingMore = false;
       allListState.error = "";
+      settleDirtyAllList();
       rerenderIfOnThreads("all");
     })
     .catch((err) => {
       if (seq !== allReqSeq || winGen !== allWindowGen) return;
       allListState.loadingMore = false;
+      if (allListState.dirtyDuringLoad) {
+        allListState.dirtyDuringLoad = false;
+        allListState.stale = true;
+        allListState.hasNewUpdates = true;
+      }
       allListState.error = String(err?.message || "加载更早记录失败");
       rerenderIfOnThreads("all");
     });
@@ -391,23 +421,10 @@ function loadAttentionBatch({ append = false } = {}) {
       attentionListState.loading = false;
       attentionListState.loadingMore = false;
       attentionListState.error = "";
-      if (!append) {
-        if (attentionListState.dirtyDuringLoad) {
-          attentionListState.dirtyDuringLoad = false;
-          attentionListState.stale = true;
-          const filter = normalizeThreadFilter(store.threadFilter);
-          if (store.activeTab === "threads" && (filter === "all" || isInLatestZone(filter))) {
-            attentionListState.hasNewUpdates = false;
-            scheduleCoalescedRefresh({ refreshAttention: true });
-          } else {
-            attentionListState.hasNewUpdates = true;
-            if (filter !== "all") setUpdatesBannerVisible(true);
-          }
-        } else {
-          attentionListState.stale = false;
-          attentionListState.hasNewUpdates = false;
-          if (normalizeThreadFilter(store.threadFilter) !== "all") setUpdatesBannerVisible(false);
-        }
+      if (!settleDirtyAttentionList() && !append) {
+        attentionListState.stale = false;
+        attentionListState.hasNewUpdates = false;
+        if (normalizeThreadFilter(store.threadFilter) !== "all") setUpdatesBannerVisible(false);
       }
       rerenderIfOnThreads("attention");
     })
@@ -415,7 +432,11 @@ function loadAttentionBatch({ append = false } = {}) {
       if (seq !== attnReqSeq) return;
       attentionListState.loading = false;
       attentionListState.loadingMore = false;
-      attentionListState.dirtyDuringLoad = false;
+      if (attentionListState.dirtyDuringLoad) {
+        attentionListState.dirtyDuringLoad = false;
+        attentionListState.stale = true;
+        attentionListState.hasNewUpdates = true;
+      }
       attentionListState.error = String(err?.message || "加载关注列表失败");
       rerenderIfOnThreads("attention");
     });
@@ -526,6 +547,8 @@ async function runDetailDepthPass(cid, { preserveErrorOnFail = false, isLoadOlde
     for (const t of ordered) {
       if (t?.id && t.state !== "input-required") replyDrafts.delete(t.id);
     }
+    // 首次自动选中提交前同步 lastDetailContextId，防止 setState 触发 renderThreadsView 时误重置 detailDirtyDuringLoad。
+    lastDetailContextId = cid;
     setState({ selectedThreadId: cid, selectedThreadDetail: mergedThread });
     return { loadedMore: ordered.length > prevCount, stale: false };
   } catch (err) {
@@ -651,14 +674,14 @@ function flushCoalescedLiveRefresh() {
   pendingLiveAttentionRefresh = false;
   if (store.activeTab !== "threads") return;
   const filter = normalizeThreadFilter(store.threadFilter);
-  if (doAll && !allListState.loading) {
+  if (doAll && !allListState.loading && !allListState.loadingMore) {
     if (allListState.loaded && isInLatestZone("all")) {
       void loadAllWindow(allListState.windowSize, { isLoadMore: false, resetOlder: true });
     } else if (!allListState.loaded && !allListState.error) {
       void loadAllWindow(allListState.windowSize, { isLoadMore: false, resetOlder: true });
     }
   }
-  if (doAttn && !attentionListState.loading) {
+  if (doAttn && !attentionListState.loading && !attentionListState.loadingMore) {
     if (filter === "all" || (attentionListState.extraPagesLoaded === 0 && isInLatestZone(filter))) {
       void loadAttentionBatch({ append: false });
     }
@@ -668,15 +691,15 @@ function flushCoalescedLiveRefresh() {
 // 供 app.js 在相关 SSE 事件或断线重连时调用：不在心跳时拉历史，不丢弃首次加载期间的新事件，停留在历史区时不强跳或重绘列表。
 export function notifyThreadsLiveUpdate({ contextIds = [], onlyProgress = false, reconnected = false } = {}) {
   const filter = normalizeThreadFilter(store.threadFilter);
-  const selectedCid = String(store.selectedThreadId || "").trim();
+  const selectedCid = String(store.selectedThreadId || (detailLoading ? loadingContextId : "") || "").trim();
   const ids = Array.isArray(contextIds) ? contextIds.map(String).filter(Boolean) : [];
 
   if (store.activeTab !== "threads") {
     wasInactiveOnThreads = true;
     if (!onlyProgress || reconnected) {
-      if (allListState.loading) allListState.dirtyDuringLoad = true;
+      if (allListState.loading || allListState.loadingMore) allListState.dirtyDuringLoad = true;
       else allListState.stale = true;
-      if (attentionListState.loading) attentionListState.dirtyDuringLoad = true;
+      if (attentionListState.loading || attentionListState.loadingMore) attentionListState.dirtyDuringLoad = true;
       else attentionListState.stale = true;
     }
     return;
@@ -696,7 +719,7 @@ export function notifyThreadsLiveUpdate({ contextIds = [], onlyProgress = false,
   let needAll = false;
   let needAttn = false;
 
-  if (allListState.loading) {
+  if (allListState.loading || allListState.loadingMore) {
     allListState.dirtyDuringLoad = true;
   } else if (filter === "all" && isInLatestZone("all")) {
     if (allListState.loaded) needAll = true;
@@ -708,7 +731,7 @@ export function notifyThreadsLiveUpdate({ contextIds = [], onlyProgress = false,
     }
   }
 
-  if (attentionListState.loading) {
+  if (attentionListState.loading || attentionListState.loadingMore) {
     attentionListState.dirtyDuringLoad = true;
   } else if (
     (attentionListState.loaded || Boolean(attentionListState.error)) &&

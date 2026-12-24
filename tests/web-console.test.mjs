@@ -2279,6 +2279,7 @@ test("Web Console OAuth & Controller UI: 控制端可读名称、Agent OAuth 授
   const { resetThreadsViewState } = await import("../src/web/views/threads.js");
   const origListThreads = api.listThreads;
   resetThreadsViewState();
+  store.threadSearch = "Cursor";
   api.listThreads = async () => ({
     ok: true,
     threads: store.state.threads,
