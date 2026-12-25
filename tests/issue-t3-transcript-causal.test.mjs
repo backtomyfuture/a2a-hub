@@ -1086,6 +1086,7 @@ test("CAUSAL-R7 [P1-4] DeviceDaemon 终态前有界等待最后一批里程碑�
     token: hub.device.token,
     t3PulseIntervalMs: 0,
     logger: { info() {}, warn() {}, error() {} },
+    validateWorker: null,
     t3McpTransportFactory: () => ({
       launched: true,
       activeThreadId: "thr_flush",
