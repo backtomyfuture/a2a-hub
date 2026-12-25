@@ -412,15 +412,24 @@ export class GatewayClient {
     );
   }
 
-  submitTranscriptExcerpts(taskId, { grantToken, grant_token, items = [], partial = false, timeoutMs = 5000, signal = null } = {}) {
+  submitTranscriptExcerpts(
+    taskId,
+    { grantToken, grant_token, claimToken, claim_token, phase = "", items = [], partial = false, timeoutMs = 5000, signal = null } = {}
+  ) {
+    const effGrant = grantToken ?? grant_token ?? "";
+    const effClaim = claimToken ?? claim_token ?? "";
+    const effPhase = String(phase || "").trim();
+    const body = {
+      ...(effPhase ? { phase: effPhase } : {}),
+      ...(effGrant ? { grant_token: effGrant } : {}),
+      ...(effClaim ? { claim_token: effClaim } : {}),
+      items: Array.isArray(items) ? items : [],
+      partial: Boolean(partial),
+    };
     // 单次短超时 POST，不做瞬态重试，确保过程摘录补写绝不阻塞或影响正式回执与后续领单。
     return this.post(
       `/api/v1/tasks/${encodeURIComponent(taskId)}/transcript-excerpts`,
-      {
-        grant_token: grantToken ?? grant_token ?? "",
-        items: Array.isArray(items) ? items : [],
-        partial: Boolean(partial),
-      },
+      body,
       { timeoutMs, signal }
     );
   }

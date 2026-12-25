@@ -317,11 +317,16 @@ export function createInProcessDeviceClient({
       return { ok: true, task, ...(transcriptGrant ? { transcript_grant: transcriptGrant } : {}) };
     },
 
-    async submitTranscriptExcerpts(taskId, { grantToken, grant_token, items = [], partial = false } = {}) {
+    async submitTranscriptExcerpts(
+      taskId,
+      { grantToken, grant_token, claimToken, claim_token, phase = "", items = [], partial = false } = {}
+    ) {
       const res = wrapServiceCall(() =>
         taskService.submitTranscriptExcerpts(taskId, {
           deviceId,
           grantToken: grantToken ?? grant_token ?? "",
+          claimToken: claimToken ?? claim_token ?? "",
+          phase: String(phase || "").trim(),
           items,
           partial: Boolean(partial),
           actor: deviceActor,
