@@ -56,7 +56,14 @@ import {
   t3ServerRuntimePath,
 } from "../core/t3-mcp-auth.mjs";
 import { createT3McpTransport } from "../core/t3-mcp-transport.mjs";
-import { extractT3TranscriptExcerpts, T3_TRANSCRIPT_MAX_CHARS, T3_TRANSCRIPT_MAX_ITEMS } from "../core/t3-transcript.mjs";
+import {
+  extractT3TranscriptExcerpts,
+  T3_TRANSCRIPT_BATCH_MAX_BYTES,
+  T3_TRANSCRIPT_MAX_CHARS,
+  T3_TRANSCRIPT_MAX_ITEMS,
+  T3_TRANSCRIPT_WORKING_MAX_ITEMS,
+  trimTranscriptBatchToBytes,
+} from "../core/t3-transcript.mjs";
 import {
   classifyFailure,
   isBareWrapperErrorText,
@@ -924,13 +931,22 @@ export class DeviceDaemon {
     return [...this._activeTasks.keys()];
   }
 
+  _isTranscriptEnabledForWorker(workerKey, fallbackWorker = null) {
+    try {
+      this._loadWorkersIfChanged();
+    } catch {}
+    const current = this.workers.find((w) => w && w.key === workerKey);
+    if (current) return current.save_transcript_excerpts === true;
+    return fallbackWorker?.save_transcript_excerpts === true;
+  }
+
   async flushTranscriptUploads() {
     if (this._transcriptUploads.size === 0) return;
     await Promise.allSettled([...this._transcriptUploads]);
   }
 
   // 终态回执确认后独立异步补写受限过程摘录：
-  // 默认关闭（worker.save_transcript_excerpts !== true）；MCP 复用已读结果（零额外读取），CLI 最多补 1 次 30 条只读查询（<=5s），
+  // 默认关闭（worker.save_transcript_excerpts !== true）；MCP 复用已读/增量缓存结果，CLI 最多补 1 次 30 条只读查询（<=5s），
   // 全程不延迟正式回执、续租或后续领单，任何异常仅记录不含凭据/正文的脱敏诊断。
   _scheduleTranscriptUpload({
     task,
@@ -944,7 +960,7 @@ export class DeviceDaemon {
     resumeAfterQuestion = false,
   } = {}) {
     if (!task?.id || !worker || !isT3Worker(worker)) return;
-    if (worker.save_transcript_excerpts !== true) return;
+    if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
     if (!grant || typeof grant.token !== "string" || !grant.token.startsWith("ah_tr_")) return;
     if (typeof this.client?.submitTranscriptExcerpts !== "function") return;
     if (this._transcriptAbort?.signal?.aborted) return;
@@ -965,6 +981,7 @@ export class DeviceDaemon {
 
     const job = (async () => {
       try {
+        if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
         let readRes = mcpTranscriptRead?.readRes || null;
         if (!readRes) {
           const cliAbort = new AbortController();
@@ -989,26 +1006,49 @@ export class DeviceDaemon {
           }
         }
         if (!readRes || this._transcriptAbort?.signal?.aborted) return;
+        if (!this._isTranscriptEnabledForWorker(worker.key, worker)) return;
 
+        // 预算协商：兼容旧 Hub 返回的 10/240 grant，新 Hub 使用 30/500。
         const maxItems = Math.min(T3_TRANSCRIPT_MAX_ITEMS, Math.max(1, Number(grant.max_items) || T3_TRANSCRIPT_MAX_ITEMS));
         const maxChars = Math.min(T3_TRANSCRIPT_MAX_CHARS, Math.max(16, Number(grant.max_chars) || T3_TRANSCRIPT_MAX_CHARS));
         const extracted = extractT3TranscriptExcerpts(readRes, {
           allowedRunIds: effectiveRunIds,
           threadId: cleanThreadId,
+          finalRunId: String(mcpTranscriptRead?.finalRunId || "").trim(),
+          delegatedIntermediateRunIds: Array.isArray(mcpTranscriptRead?.delegatedIntermediateRunIds)
+            ? mcpTranscriptRead.delegatedIntermediateRunIds
+            : [],
           finalReplyTexts: Array.isArray(mcpTranscriptRead?.finalReplyTexts)
             ? mcpTranscriptRead.finalReplyTexts
             : (Array.isArray(finalReplyTexts) ? finalReplyTexts : []),
           isCompleted: effectiveCompleted,
+          initialPartial: Boolean(mcpTranscriptRead?.partial),
           ...(mcpTranscriptRead?.preAnswerBoundary ? { preAnswerBoundary: mcpTranscriptRead.preAnswerBoundary } : {}),
           maxItems,
           maxChars,
         });
-        if (!extracted.items.length || this._transcriptAbort?.signal?.aborted) return;
+        if (this._transcriptAbort?.signal?.aborted || !this._isTranscriptEnabledForWorker(worker.key, worker)) return;
+        const allowEmptyPartialNotice =
+          extracted.items.length === 0 &&
+          extracted.partial &&
+          !(extracted.skippedReasons?.pre_answer_boundary_unknown > 0) &&
+          (Boolean(mcpTranscriptRead?.partial) || Number(extracted.skippedReasons?.truncated || 0) > 0);
+        if (!extracted.items.length && !allowEmptyPartialNotice) return;
+
+        const trimmed = trimTranscriptBatchToBytes(
+          {
+            grant_token: grant.token,
+            items: extracted.items,
+            partial: extracted.partial,
+          },
+          T3_TRANSCRIPT_BATCH_MAX_BYTES
+        );
+        if (!trimmed.items.length && !allowEmptyPartialNotice) return;
 
         await this.client.submitTranscriptExcerpts(task.id, {
           grantToken: grant.token,
-          items: extracted.items,
-          partial: extracted.partial,
+          items: trimmed.items,
+          partial: trimmed.partial,
           timeoutMs: 5000,
           signal: this._transcriptAbort?.signal || null,
         });
@@ -2973,14 +3013,138 @@ export class DeviceDaemon {
         onSchemaSkip: logSchemaSkip,
       });
       let effectivePrevSessionId = canResume ? prevSess.session_id : "";
+      let milestoneSeq = 0;
+      let milestoneUploadChain = Promise.resolve();
+      let milestoneStopped = false;
+      const stopWorkingMilestones = () => {
+        milestoneStopped = true;
+        t3Transport?.stopTranscriptCollection?.();
+      };
+      const flushWorkingMilestones = async (maxWaitMs = 1500) => {
+        if (hb.signal.aborted || this._transcriptAbort?.signal?.aborted) {
+          stopWorkingMilestones();
+          return;
+        }
+        const pending = milestoneUploadChain;
+        let timer = null;
+        try {
+          await Promise.race([
+            pending.catch(() => {}),
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, Math.max(1, Math.trunc(Number(maxWaitMs) || 1500)));
+              if (typeof timer.unref === "function") timer.unref();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+          milestoneStopped = true;
+        }
+      };
+      const enqueueWorkingMilestones = (batch) => {
+        if (!isT3 || !claimToken || milestoneStopped || !Array.isArray(batch) || !batch.length) return;
+        if (typeof this.client?.submitTranscriptExcerpts !== "function") return;
+        if (hb.signal.aborted || this._transcriptAbort?.signal?.aborted) {
+          stopWorkingMilestones();
+          return;
+        }
+        if (!this._isTranscriptEnabledForWorker(worker.key, worker)) {
+          stopWorkingMilestones();
+          return;
+        }
+        const batchOverflow = batch.length > T3_TRANSCRIPT_WORKING_MAX_ITEMS;
+        const selected = batchOverflow ? batch.slice(-T3_TRANSCRIPT_WORKING_MAX_ITEMS) : batch;
+        const chunk = selected.map((m) => ({
+          ...m,
+          seq: milestoneSeq++,
+        }));
+        const uploadJob = milestoneUploadChain.then(async () => {
+          if (milestoneStopped || hb.signal.aborted || this._transcriptAbort?.signal?.aborted) return;
+          if (!this._isTranscriptEnabledForWorker(worker.key, worker)) {
+            stopWorkingMilestones();
+            return;
+          }
+          const trimmed = trimTranscriptBatchToBytes(
+            {
+              phase: "working",
+              claim_token: claimToken,
+              items: chunk,
+              partial: batchOverflow,
+            },
+            T3_TRANSCRIPT_BATCH_MAX_BYTES
+          );
+          if (!trimmed.items.length) return;
+          const sig = this._transcriptAbort?.signal
+            ? AbortSignal.any([hb.signal, this._transcriptAbort.signal])
+            : hb.signal;
+          try {
+            await this.client.submitTranscriptExcerpts(task.id, {
+              phase: "working",
+              claimToken,
+              items: trimmed.items,
+              partial: trimmed.partial,
+              timeoutMs: 5000,
+              signal: sig,
+            });
+          } catch (err) {
+            const code = String(err?.code || err?.name || "milestone_upload_failed").slice(0, 64);
+            // 若开关已关或任务已离开运行态/租约失效，立刻停采并丢弃缓存。
+            if (code === "transcript_excerpts_disabled" || code === "task_not_working" || code === "stale_claim") {
+              stopWorkingMilestones();
+              return;
+            }
+            this.logger.warn?.(`[device-daemon] 工作态里程碑上报已跳过 (${task.id}): ${code}`);
+          }
+        });
+        milestoneUploadChain = uploadJob;
+        this._transcriptUploads.add(uploadJob);
+        void uploadJob.finally(() => {
+          this._transcriptUploads.delete(uploadJob);
+        });
+      };
       const mcpInspectFn = async (_w, threadId, opts = {}) => {
         if (!t3Transport) return null;
         try {
-          return await t3Transport.readPulse(threadId, {
+          const transcriptOn = this._isTranscriptEnabledForWorker(worker.key, worker);
+          if (!transcriptOn && !milestoneStopped && worker.save_transcript_excerpts === true) {
+            stopWorkingMilestones();
+          }
+          if (transcriptOn && typeof t3Transport.syncActivity === "function") {
+            await t3Transport.syncActivity({
+              signal: opts.signal,
+              maxPages: 3,
+              recheckActive: true,
+              collectExcerpts: true,
+            }).catch(() => null);
+          }
+          let confirmed = typeof t3Transport.getConfirmedRunIds === "function"
+            ? t3Transport.getConfirmedRunIds()
+            : (opts.confirmedRunIds || []);
+          let pulse = await t3Transport.readPulse(threadId, {
             signal: opts.signal,
             strictRunId: Boolean(opts.strictRunId),
-            confirmedRunIds: opts.confirmedRunIds,
+            confirmedRunIds: confirmed,
           });
+          // 即使关闭了过程摘录开关，只要出现未确认的新运行（如委派唤醒轮），仍运行一次纯因果核验以修复 t3_pulse。
+          if (!transcriptOn && pulse?.thread && typeof t3Transport.syncActivity === "function") {
+            const candidateRun = String(pulse.thread.activeRunId || pulse.thread.latestRunId || "").trim();
+            if (candidateRun && !confirmed.includes(candidateRun)) {
+              const syncRes = await t3Transport.syncActivity({
+                signal: opts.signal,
+                maxPages: 3,
+                recheckActive: false,
+                collectExcerpts: false,
+              }).catch(() => null);
+              if (syncRes?.promotedRunIds?.length > 0) {
+                confirmed = t3Transport.getConfirmedRunIds();
+                pulse = await t3Transport.readPulse(threadId, {
+                  signal: opts.signal,
+                  strictRunId: Boolean(opts.strictRunId),
+                  confirmedRunIds: confirmed,
+                });
+              }
+            }
+          }
+          return pulse;
         } catch {
           return null;
         }
@@ -3005,6 +3169,7 @@ export class DeviceDaemon {
       attemptAbort = new AbortController();
       const runSignal = AbortSignal.any([hb.signal, attemptAbort.signal]);
       const onAbortInterrupt = () => {
+        stopWorkingMilestones();
         void activeExec.interrupt(hb.signal.reason?.message || "canceled");
       };
       if (!hb.signal.aborted) hb.signal.addEventListener("abort", onAbortInterrupt, { once: true });
@@ -3020,6 +3185,7 @@ export class DeviceDaemon {
           fsImpl: this.fsImpl,
         });
         usedT3Mcp = true;
+        const transcriptOn = this._isTranscriptEnabledForWorker(worker.key, worker);
         return await t3Transport.executeTask({
           task,
           promptText: prompt,
@@ -3033,6 +3199,9 @@ export class DeviceDaemon {
           sessionId: sessId,
           timeoutSec,
           signal: runSignal,
+          saveTranscriptExcerpts: transcriptOn,
+          isTranscriptEnabled: () => !milestoneStopped && this._isTranscriptEnabledForWorker(worker.key, worker),
+          onMilestones: enqueueWorkingMilestones,
           onSessionId: (tid) => {
             streamedSessionId = tid;
             t3Pulse?.activateThread(tid);
@@ -3507,6 +3676,8 @@ export class DeviceDaemon {
           text === initialTextForDeliverables ? text : `${initialTextForDeliverables}\n${text}`;
         const deliverables = filterSafeHubDeliverables(extractDeliverables(deliverableSourceText));
 
+        // 终态前有界等待最后一批工作态里程碑落定，避免紧接 complete() 触发 409 task_not_working 丢失。
+        if (isT3) await flushWorkingMilestones(1500);
         submittingReceipt = true;
         targetReceiptState = "completed";
         const completeRes = await this.client.complete(task.id, {
@@ -3556,6 +3727,7 @@ export class DeviceDaemon {
           rememberReceipt();
           return;
         }
+        if (isT3) await flushWorkingMilestones(1500);
         submittingReceipt = true;
         targetReceiptState = "input-required";
         await this.client.ask(task.id, {
@@ -3762,6 +3934,7 @@ export class DeviceDaemon {
               });
         const failT3Link = isT3 ? (finalParsed.threadLink || threadInfo?.link || "") : "";
         const failT3Status = isT3 ? (threadInfo?.status || finalParsed.status || "") : "";
+        if (isT3) await flushWorkingMilestones(1500);
         submittingReceipt = true;
         targetReceiptState = "failed";
         const failRes = await this.client.fail(task.id, {

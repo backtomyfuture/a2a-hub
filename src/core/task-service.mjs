@@ -48,13 +48,18 @@ import {
 } from "./receipt.mjs";
 import {
   buildTranscriptDedupeKey,
+  buildTranscriptPartialNoticeKey,
   isReservedTranscriptDedupeKey,
+  normalizeServerMilestoneItems,
   normalizeServerTranscriptItems,
+  parseTranscriptDedupeIdentity,
   T3_TRANSCRIPT_DEDUPE_PREFIX,
   T3_TRANSCRIPT_GRANT_MAX_ENTRIES,
   T3_TRANSCRIPT_GRANT_TTL_MS,
   T3_TRANSCRIPT_MAX_CHARS,
   T3_TRANSCRIPT_MAX_ITEMS,
+  T3_TRANSCRIPT_PARTIAL_NOTICE_TEXT,
+  T3_TRANSCRIPT_WORKING_MAX_ITEMS,
 } from "./t3-transcript.mjs";
 import {
   normalizeReceiptSchema,
@@ -265,6 +270,7 @@ export class TaskService {
       token,
       expires_at: expiresAt,
       max_items: T3_TRANSCRIPT_MAX_ITEMS,
+      max_working_items: T3_TRANSCRIPT_WORKING_MAX_ITEMS,
       max_chars: T3_TRANSCRIPT_MAX_CHARS,
     };
   }
@@ -292,9 +298,57 @@ export class TaskService {
     }
   }
 
-  // 仅限原执行设备凭终态短期单次授权补写受限 T3 过程摘录：
-  // 零任务状态/租约/updated_at/changed_seq/水位/唤醒/回执/预算副作用。
-  submitTranscriptExcerpts(taskId, { deviceId = "", grantToken = "", items = [], partial = false, actor = null } = {}) {
+  _readExistingTranscriptState(taskId) {
+    const rows = this._stmt(
+      "SELECT dedupe_key FROM task_activities WHERE task_id = ? AND kind = 'system' AND dedupe_key LIKE ?"
+    ).all(taskId, `${T3_TRANSCRIPT_DEDUPE_PREFIX}%`);
+    const existingStableKeys = new Set();
+    const existingRawKeys = new Set();
+    let existingMilestoneCount = 0;
+    let existingHasPartial = false;
+    for (const row of rows) {
+      const dk = String(row?.dedupe_key || "").trim();
+      if (!dk) continue;
+      existingRawKeys.add(dk);
+      const meta = parseTranscriptDedupeIdentity(dk);
+      if (meta) {
+        existingStableKeys.add(meta.stable_key);
+        if (meta.milestone) existingMilestoneCount += 1;
+        if (meta.partial) existingHasPartial = true;
+      }
+    }
+    return {
+      totalCount: rows.length,
+      milestoneCount: existingMilestoneCount,
+      hasPartial: existingHasPartial,
+      stableKeys: existingStableKeys,
+      rawKeys: existingRawKeys,
+    };
+  }
+
+  _publishTranscriptActivitiesUpdated({ taskId, contextId, agentId, deviceId, state }) {
+    if (!this._broker || typeof this._broker.publish !== "function") return;
+    // 仅发送无序号 SSE 失效信号（不增 changed_seq / nextSeq，不走 emitChange，不触达设备/Leader 水位）。
+    try {
+      this._broker.publish({
+        type: "task.activities_updated",
+        taskId,
+        contextId,
+        agentId,
+        deviceId,
+        state,
+      });
+    } catch {}
+  }
+
+  // 仅限原执行设备提交受限 T3 过程摘录：
+  // - 工作态（phase="working"）：凭当前有效 claim_token，仅允许结构化里程碑（todo_list / subagent），累计最多 10 条；
+  // - 终态（completed / failed）：凭短期单次 ah_tr_ 授权，累计总额度最多 30 条。
+  // 全程零任务状态/租约/updated_at/changed_seq/水位/唤醒/回执/预算副作用。
+  submitTranscriptExcerpts(
+    taskId,
+    { deviceId = "", grantToken = "", claimToken = "", phase = "", items = [], partial = false, actor = null } = {}
+  ) {
     const now = Date.now();
     this._pruneTranscriptGrants(now);
 
@@ -302,6 +356,143 @@ export class TaskService {
     if (!effDeviceId) {
       throw makeHttpError("仅执行设备可提交过程摘录", 403, "forbidden");
     }
+
+    if (
+      (phase !== undefined && phase !== null && typeof phase !== "string") ||
+      (claimToken !== undefined && claimToken !== null && typeof claimToken !== "string") ||
+      (grantToken !== undefined && grantToken !== null && typeof grantToken !== "string")
+    ) {
+      throw makeHttpError("phase、claim_token 与 grant_token 必须是字符串", 400, "invalid_request");
+    }
+    const effPhase = (phase || "").trim().toLowerCase();
+    if (effPhase && effPhase !== "working" && effPhase !== "terminal") {
+      throw makeHttpError("phase 仅允许为 working 或 terminal", 400, "invalid_phase");
+    }
+    const cleanGrantToken = (grantToken || "").trim();
+    const cleanClaimToken = (claimToken || "").trim();
+    const isWorkingPhase = effPhase === "working" || (effPhase === "" && !cleanGrantToken && Boolean(cleanClaimToken));
+    if (isWorkingPhase) {
+      if (!cleanClaimToken) {
+        throw makeHttpError("工作态提交里程碑必须携带当前有效的 claim_token", 403, "claim_token_required");
+      }
+      const normalized = normalizeServerMilestoneItems(items, {
+        maxItems: T3_TRANSCRIPT_WORKING_MAX_ITEMS,
+        maxChars: T3_TRANSCRIPT_MAX_CHARS,
+        nowMs: now,
+      });
+      if (!normalized.ok) {
+        throw makeHttpError(normalized.error, 400, normalized.code || "invalid_milestones");
+      }
+
+      const outcome = this.store.transaction(() => {
+        const task = this.store.getTask(String(taskId || ""));
+        if (!task) {
+          throw makeHttpError("任务不存在或已删除", 404, "task_not_found");
+        }
+        if (!deviceOwnsAgent(this.store, effDeviceId, task.to_agent_id)) {
+          throw makeHttpError("设备已不再归属该任务执行者", 403, "forbidden");
+        }
+        if (task.state !== "working") {
+          throw makeHttpError("任务不在运行中，禁止提交工作态里程碑", 409, "task_not_working");
+        }
+        const storedClaim = String(
+          this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token || ""
+        );
+        if (!storedClaim || !timingSafeEqualStr(storedClaim, cleanClaimToken)) {
+          throw makeHttpError("claim_token 已失效或不匹配", 409, "stale_claim");
+        }
+        const agent = this.store.getAgent(task.to_agent_id);
+        if (agent?.metadata?.save_transcript_excerpts !== true) {
+          throw makeHttpError("当前节点未开启过程摘录开关", 403, "transcript_excerpts_disabled");
+        }
+
+        const existing = this._readExistingTranscriptState(task.id);
+        const rootTaskId = this.resolveRootTaskId(task);
+        const capturedIso = new Date(now).toISOString();
+        const attemptId = storedClaim;
+
+        // 先去重再扣额度，避免重叠批次挤占新里程碑配额。
+        let dedupedCount = 0;
+        const freshCandidates = [];
+        for (const item of normalized.items) {
+          const candidateKey = buildTranscriptDedupeKey({
+            taskId: task.id,
+            attemptId,
+            seq: item.seq,
+            hasSourceTime: item.has_source_time,
+            msgKey: item.msg_key,
+            text: item.text,
+            milestone: true,
+            partial: false,
+          });
+          const candMeta = parseTranscriptDedupeIdentity(candidateKey);
+          if (existing.rawKeys.has(candidateKey) || (candMeta && existing.stableKeys.has(candMeta.stable_key))) {
+            dedupedCount += 1;
+            continue;
+          }
+          freshCandidates.push({ item, candidateKey, stableKey: candMeta?.stable_key || "" });
+        }
+
+        const workingRemaining = Math.max(0, T3_TRANSCRIPT_WORKING_MAX_ITEMS - existing.milestoneCount);
+        const totalRemaining = Math.max(0, T3_TRANSCRIPT_MAX_ITEMS - existing.totalCount);
+        const remaining = Math.min(workingRemaining, totalRemaining);
+        const toInsert = remaining > 0 ? freshCandidates.slice(0, remaining) : [];
+        const droppedByCap = Math.max(0, freshCandidates.length - toInsert.length);
+        const isPartialRecord = Boolean(partial || droppedByCap > 0);
+
+        let savedCount = 0;
+        const savedIds = [];
+        for (const entry of toInsert) {
+          const { item, candidateKey } = entry;
+          const { activity, deduplicated } = this.store.appendTaskActivity({
+            task_id: task.id,
+            root_task_id: rootTaskId,
+            context_id: task.context_id,
+            actor_id: task.to_agent_id,
+            claim_token: attemptId,
+            kind: "system",
+            body: item.text,
+            evidence: [],
+            dedupe_key: candidateKey,
+            created_at: item.source_time || capturedIso,
+          });
+          if (deduplicated) {
+            dedupedCount += 1;
+          } else {
+            savedCount += 1;
+            savedIds.push(activity.id);
+          }
+        }
+
+        return {
+          task_id: task.id,
+          context_id: task.context_id,
+          phase: "working",
+          saved_count: savedCount,
+          deduplicated_count: dedupedCount,
+          dropped_by_cap: droppedByCap,
+          partial: isPartialRecord,
+          activity_ids: savedIds,
+          deduplicated: savedCount === 0 && dedupedCount > 0,
+          __notify: savedCount > 0,
+          __agentId: task.to_agent_id,
+          __state: task.state,
+        };
+      });
+
+      const { __notify, __agentId, __state, ...publicResult } = outcome;
+      if (__notify) {
+        this._publishTranscriptActivitiesUpdated({
+          taskId: publicResult.task_id,
+          contextId: publicResult.context_id,
+          agentId: __agentId,
+          deviceId: effDeviceId,
+          state: __state,
+        });
+      }
+      return publicResult;
+    }
+
     if (typeof grantToken !== "string" || !grantToken.startsWith("ah_tr_") || grantToken.length < 16) {
       throw makeHttpError("缺少或非法的过程摘录补写授权", 403, "invalid_grant");
     }
@@ -359,19 +550,42 @@ export class TaskService {
         throw makeHttpError("过程摘录补写授权已使用，禁止追加或修改内容", 409, "grant_already_used");
       }
 
-      const existingCount = Number(
-        this._stmt(
-          "SELECT COUNT(*) AS cnt FROM task_activities WHERE task_id = ? AND kind = 'system' AND dedupe_key LIKE ?"
-        ).get(task.id, `${T3_TRANSCRIPT_DEDUPE_PREFIX}%`)?.cnt || 0
-      );
-      const remaining = Math.max(0, T3_TRANSCRIPT_MAX_ITEMS - existingCount);
-      const toInsert = remaining > 0 ? normalized.items.slice(0, remaining) : [];
-      const isPartialRecord = Boolean(partial || normalized.items.length > toInsert.length);
+      const agent = this.store.getAgent(task.to_agent_id);
+      if (agent?.metadata?.save_transcript_excerpts !== true) {
+        throw makeHttpError("当前节点未开启过程摘录开关", 403, "transcript_excerpts_disabled");
+      }
+
+      const existing = this._readExistingTranscriptState(task.id);
+      const remaining = Math.max(0, T3_TRANSCRIPT_MAX_ITEMS - existing.totalCount);
+
+      // 先按稳定去重键过滤已落库重复条目，再按剩余额度截断插入新条目，避免重叠批次挤占新条目配额。
+      let dedupedCount = 0;
+      const freshCandidates = [];
+      for (const item of normalized.items) {
+        const probeKey = buildTranscriptDedupeKey({
+          taskId: task.id,
+          attemptId: grant.attemptId,
+          seq: item.seq,
+          hasSourceTime: item.has_source_time,
+          msgKey: item.msg_key,
+          text: item.text,
+          partial: false,
+        });
+        const candMeta = parseTranscriptDedupeIdentity(probeKey);
+        if (existing.rawKeys.has(probeKey) || (candMeta && existing.stableKeys.has(candMeta.stable_key))) {
+          dedupedCount += 1;
+          continue;
+        }
+        freshCandidates.push(item);
+      }
+
+      const toInsert = remaining > 0 ? freshCandidates.slice(0, remaining) : [];
+      const droppedByCap = Math.max(0, freshCandidates.length - toInsert.length);
+      const isPartialRecord = Boolean(partial || droppedByCap > 0);
       const rootTaskId = this.resolveRootTaskId(task);
       const capturedIso = new Date(now).toISOString();
 
       let savedCount = 0;
-      let dedupedCount = 0;
       const savedIds = [];
       for (const item of toInsert) {
         const serverDedupeKey = buildTranscriptDedupeKey({
@@ -403,12 +617,36 @@ export class TaskService {
         }
       }
 
+      // 若出现 partial=true 且本批未新增任何行，在未达上限且尚无 partial 标记时写入单条轻量提示，确保控制台可感知。
+      if (isPartialRecord && savedCount === 0 && !existing.hasPartial && remaining > 0) {
+        const noticeKey = buildTranscriptPartialNoticeKey({ taskId: task.id, attemptId: grant.attemptId });
+        const noticeMeta = parseTranscriptDedupeIdentity(noticeKey);
+        if (!existing.rawKeys.has(noticeKey) && !(noticeMeta && existing.stableKeys.has(noticeMeta.stable_key))) {
+          const { activity, deduplicated } = this.store.appendTaskActivity({
+            task_id: task.id,
+            root_task_id: rootTaskId,
+            context_id: task.context_id,
+            actor_id: task.to_agent_id,
+            claim_token: grant.attemptId,
+            kind: "system",
+            body: T3_TRANSCRIPT_PARTIAL_NOTICE_TEXT,
+            evidence: [],
+            dedupe_key: noticeKey,
+            created_at: capturedIso,
+          });
+          if (!deduplicated) {
+            savedCount += 1;
+            savedIds.push(activity.id);
+          }
+        }
+      }
+
       const response = {
         task_id: task.id,
         context_id: task.context_id,
         saved_count: savedCount,
         deduplicated_count: dedupedCount,
-        dropped_by_cap: Math.max(0, normalized.items.length - toInsert.length),
+        dropped_by_cap: droppedByCap,
         partial: isPartialRecord,
         activity_ids: savedIds,
         deduplicated: false,
@@ -420,18 +658,14 @@ export class TaskService {
     });
 
     const { __notify, __agentId, __state, ...publicResult } = outcome;
-    if (__notify && this._broker && typeof this._broker.publish === "function") {
-      // 仅发送无序号 SSE 失效信号（不增 changed_seq / nextSeq，不走 emitChange，不触达设备/Leader 水位）。
-      try {
-        this._broker.publish({
-          type: "task.activities_updated",
-          taskId: publicResult.task_id,
-          contextId: publicResult.context_id,
-          agentId: __agentId,
-          deviceId: effDeviceId,
-          state: __state,
-        });
-      } catch {}
+    if (__notify) {
+      this._publishTranscriptActivitiesUpdated({
+        taskId: publicResult.task_id,
+        contextId: publicResult.context_id,
+        agentId: __agentId,
+        deviceId: effDeviceId,
+        state: __state,
+      });
     }
     return publicResult;
   }
