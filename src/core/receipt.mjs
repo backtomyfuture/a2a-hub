@@ -1588,3 +1588,100 @@ export function extractDeliverables(text) {
 
   return [...byUrl.values()];
 }
+
+// 运行中纠偏投递结果统一契约（设备端与 Hub 共享同一白名单与固定中文文案，不信任设备端自由文本）。
+export const STEER_RESULT_DEDUPE_PREFIX = "sys:steer_result:";
+export const STEER_TERMINAL_UNCONFIRMED_BODY = "任务已结束，纠偏未送达执行";
+
+export const STEER_RESULT_STATUSES = new Set([
+  "steered",
+  "queued",
+  "started",
+  "failed",
+  "unknown",
+  "too_late",
+]);
+
+export const STEER_RESULT_VIAS = new Set([
+  "native",
+  "queued",
+  "started",
+  "restart",
+  "cold_restart",
+]);
+
+export const STEER_RESULT_REASONS = new Set([
+  "too_late",
+  "task_finished",
+  "interrupted",
+  "no_active_thread",
+  "t3_mcp_unauthorized",
+  "t3_mcp_server_offline",
+  "t3_mcp_tool_forbidden",
+  "thread_not_found",
+  "thread_not_sendable",
+  "no_steerable_run",
+  "steer_unconfirmed",
+  "restart_failed",
+  "timeout",
+  "network_error",
+  "unknown",
+  "steer_failed",
+  "unsupported",
+  "limit_reached",
+]);
+
+const STEER_RESULT_STATUS_COPY = {
+  steered: "纠偏已送入当前运行（不代表助手已采纳）。",
+  queued: "纠偏已排队，等待下一轮执行（不代表助手已采纳）。",
+  started: "纠偏已唤醒主线程执行（不代表助手已采纳）。",
+  failed: "纠偏未能送达执行端。",
+  unknown: "纠偏投递结果未确认，请留意后续执行动态。",
+  too_late: "任务已进入收尾，纠偏未送达执行。",
+};
+
+export function isReservedSteerResultDedupeKey(dedupeKey) {
+  return String(dedupeKey ?? "").trim().toLowerCase().startsWith(STEER_RESULT_DEDUPE_PREFIX);
+}
+
+export function normalizeSteerResultReason(rawReason, fallback = "steer_failed") {
+  const s = String(rawReason ?? "").trim().toLowerCase();
+  if (s && STEER_RESULT_REASONS.has(s)) return s;
+  if (s === "abort_err" || s === "aborterror" || s === "timeouterror" || s === "etimedout") return "timeout";
+  if (s === "econnreset" || s === "epipe" || s === "econnaborted" || s.startsWith("und_err_")) return "network_error";
+  return STEER_RESULT_REASONS.has(fallback) ? fallback : "unknown";
+}
+
+export function normalizeSteerResultEntry(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const steerId = String(raw.steer_id ?? "").trim();
+  const status = String(raw.status ?? "").trim().toLowerCase();
+  if (!steerId || steerId.length > 128 || !STEER_RESULT_STATUSES.has(status)) return null;
+  const viaRaw = raw.via !== undefined && raw.via !== null ? String(raw.via).trim().toLowerCase() : "";
+  const via = viaRaw && STEER_RESULT_VIAS.has(viaRaw) ? viaRaw : "";
+  const reasonRaw = raw.reason !== undefined && raw.reason !== null ? String(raw.reason).trim().toLowerCase() : "";
+  const reason = reasonRaw && STEER_RESULT_REASONS.has(reasonRaw) ? reasonRaw : "";
+  return {
+    steer_id: steerId,
+    status,
+    ...(via ? { via } : {}),
+    ...(reason ? { reason } : {}),
+  };
+}
+
+export function formatSteerResultActivityBody(status, { via = "", reason = "" } = {}) {
+  const safeStatus = STEER_RESULT_STATUSES.has(status) ? status : "unknown";
+  const base = STEER_RESULT_STATUS_COPY[safeStatus] || STEER_RESULT_STATUS_COPY.unknown;
+  const details = [];
+  if (via && STEER_RESULT_VIAS.has(via)) details.push(`方式：${via}`);
+  if (
+    reason &&
+    STEER_RESULT_REASONS.has(reason) &&
+    safeStatus !== "steered" &&
+    safeStatus !== "queued" &&
+    safeStatus !== "started"
+  ) {
+    details.push(`原因：${reason}`);
+  }
+  return details.length ? `${base}（${details.join("，")}）` : base;
+}
