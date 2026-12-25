@@ -695,6 +695,7 @@ test("PR1-C: DeviceDaemon.drainNativeSteers 日志脱敏且终态前尽力 flush
       logger,
       t3McpTransportFactory: fakeTransport,
       inspectT3ThreadFn: async () => null,
+      validateWorker: null,
     });
     saveWorkersJson(devDir, [{
       key: "t3",
@@ -947,6 +948,7 @@ test("PR1-P1-1: 在途纠偏心跳延迟时终态等待其落定（不抢先误�
         },
       }),
       inspectT3ThreadFn: async () => null,
+      validateWorker: null,
     });
     // 给携带 steerResults 的心跳人为注入 180ms 延迟
     const origHb = daemon.client.heartbeat.bind(daemon.client);
