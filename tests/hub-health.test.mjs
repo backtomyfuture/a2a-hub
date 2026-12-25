@@ -483,6 +483,43 @@ test("Issue #234: 离线云端节点 15 分钟短路提醒、在线轮询节点 
     store.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(baseNow + 72 * 60_000, quickTask.id);
     taskService.claimTaskById(quickTask.id, { claimant: "doubao-off" });
     assert.equal(mon.tick(baseNow + 95 * 60_000).length, 0);
+
+    // 对抗回归 P2-05：节点在线↔离线抖动恢复心跳但未认领任务，绝不对同一任务重复提醒
+    store.createAgent({ id: "flaky-poll", name: "抖动节点", role: "worker", transport: "poll", poll_interval_min: 60 });
+    const t0 = baseNow + 100 * 60_000;
+    store.touchAgentSeen("flaky-poll", t0 - 74 * 60_000, 0);
+    const flakyTask = taskService.dispatchTasks({ fromNode: "leader", to: "flaky-poll", title: "抖动单", inputText: "ping" }).tasks[0];
+    store.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(t0, flakyTask.id);
+    // +16.01m：心跳超过 90m 转离线并超 15m -> 首次告警
+    const evsFlaky1 = mon.tick(t0 + 16 * 60_000 + 1000);
+    assert.equal(evsFlaky1.filter((e) => e.agentId === "flaky-poll").length, 1);
+    // +19m：节点短暂恢复心跳（变在线），任务仍停留在 submitted -> 绝不销账
+    store.touchAgentSeen("flaky-poll", t0 + 19 * 60_000, 0);
+    assert.equal(mon.tick(t0 + 19 * 60_000).filter((e) => e.agentId === "flaky-poll").length, 0);
+    // +70.01m：即使再达在线阈值 70m，同一笔未认领任务不得重复推送
+    const evsFlaky2 = mon.tick(t0 + 70 * 60_000 + 1000);
+    assert.equal(evsFlaky2.filter((e) => e.agentId === "flaky-poll").length, 0, "节点心跳抖动不得导致同一未认领任务重复告警");
+    // 真正认领后销账
+    taskService.claimTaskById(flakyTask.id, { claimant: "flaky-poll" });
+
+    // 对抗回归 P2-06：磁盘 app.env 设为 10 分钟、进程 env 显式为空串时，buildHubBrief 与 mergeAppEnv/Monitor 保持一致（回退 30 分钟默认）
+    fs.writeFileSync(path.join(dir, "app.env"), "AH_ORPHAN_TASK_MIN=10\n", "utf8");
+    store.createAgent({ id: "env-edge", name: "EnvEdge", role: "worker" });
+    const envT0 = baseNow + 200 * 60_000;
+    const envTask = taskService.dispatchTasks({ fromNode: "leader", to: "env-edge", title: "空Env单", inputText: "x" }).tasks[0];
+    store.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(envT0, envTask.id);
+    const briefEmptyProc = buildHubBrief({
+      store,
+      broker,
+      configDir: dir,
+      processEnv: { AH_ORPHAN_TASK_MIN: "" },
+      now: envT0 + 12 * 60_000,
+    });
+    assert.equal(
+      briefEmptyProc.attention_items.some((it) => it.kind === "task.orphan_submitted" && it.agent_id === "env-edge"),
+      false,
+      "进程显式空串 AH_ORPHAN_TASK_MIN 应与 mergeAppEnv 一致回退默认 30m（离线短路 15m），12m 不应误报",
+    );
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

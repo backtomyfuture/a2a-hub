@@ -806,9 +806,22 @@ test("Issue #233: ah_ls_ / ah_csrf_ 脱敏、Cookie 整行脱敏回归与全仓�
   assert.equal(lsOut.includes(csrfProbe), false, `ah_csrf_ 不得明文漏出: ${lsOut}`);
   assert.equal(redactSensitiveText(lsOut), lsOut, "ah_ls_/ah_csrf_ 脱敏必须幂等");
 
-  // 既有 Cookie 头整行脱敏保持生效
-  const cookieHeader = `Cookie: ah_local_session=${lsProbe}; theme=dark`;
-  assert.equal(redactSensitiveText(cookieHeader), "Cookie: [REDACTED]");
+  // 既有 Cookie 头整行脱敏保持生效，且前后端 Cookie / Set-Cookie / 数组多值脱敏完全一致（P1-01 对抗回归）
+  const cookieCases = [
+    `Cookie: ah_local_session=${lsProbe}; sid=opaque1234; theme=dark`,
+    "Cookie: sid=opaque1234; auth=opaque5678",
+    "Set-Cookie: session_id=opaque9999; Path=/; HttpOnly",
+    'Cookie: "sid=opaque1234"; theme=dark',
+    'set-cookie: ["sid=opaque1234; Path=/", "auth=opaque5678"]',
+  ];
+  for (const sample of cookieCases) {
+    const backend = redactSensitiveText(sample);
+    const frontend = redactSensitiveDisplayText(sample);
+    assert.equal(frontend, backend, `前后端 Cookie 脱敏必须一致: ${sample}`);
+    assert.equal(frontend.includes("opaque1234"), false, `前端不得漏出普通会话明文: ${frontend}`);
+    assert.equal(frontend.includes("opaque5678"), false, `前端不得漏出普通会话明文: ${frontend}`);
+    assert.equal(frontend.includes("opaque9999"), false, `前端不得漏出 Set-Cookie 明文: ${frontend}`);
+  }
 
   // 静态防漂移：扫描 src/ 下所有凭据前缀构造点，确保全部被 redactSensitiveText 命中
   const discoveredPrefixes = new Set();

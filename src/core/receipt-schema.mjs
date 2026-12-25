@@ -53,7 +53,19 @@ function isPlainObject(v) {
 }
 
 function isNonNegativeInt(v) {
-  return typeof v === "number" && Number.isInteger(v) && v >= 0;
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+
+// 安全截断 UTF-16 字符串：避免在代理对（如 emoji）中间拦腰截断产生孤立代理项，并去除截断后尾部空白以保证二次归一化严格幂等。
+function sliceSafeUtf16(str, maxLen) {
+  let end = Math.min(str.length, maxLen);
+  if (end > 0 && end < str.length) {
+    const code = str.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return str.slice(0, end).trimEnd();
 }
 
 function validateSchemaNode(node, depth = 0, path = "$") {
@@ -582,7 +594,7 @@ export function normalizeReceiptTransfer(raw, { strict = false } = {}) {
       }
       if (trimmedEntry.length > MAX_TRANSFER_ITEM_LEN) {
         fieldClipped += 1;
-        items.push(trimmedEntry.slice(0, MAX_TRANSFER_ITEM_LEN));
+        items.push(sliceSafeUtf16(trimmedEntry, MAX_TRANSFER_ITEM_LEN));
       } else {
         items.push(trimmedEntry);
       }

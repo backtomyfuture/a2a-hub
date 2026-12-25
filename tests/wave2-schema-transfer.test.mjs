@@ -692,6 +692,19 @@ test("Issue #235: transfer 截断标注（truncated 元信息、二次归一化�
   const norm2 = normalizeReceiptTransfer(norm1, { strict: false });
   assert.deepEqual(norm2, norm1);
 
+  // 对抗回归 P2-07 / P2-08 / P2-09：截断落在空白字符处严格幂等、UTF-16 代理对 emoji 不破损、拒绝非安全整数 1e25
+  const spaceBoundary = normalizeReceiptTransfer({ decisions: ["中".repeat(399) + " end"] });
+  assert.equal(spaceBoundary.decisions[0].length, 399);
+  assert.deepEqual(normalizeReceiptTransfer(spaceBoundary), spaceBoundary, "截断落在空白处二次归一化必须严格相等");
+  const emojiBoundary = normalizeReceiptTransfer({ decisions: ["中".repeat(399) + "😀"] });
+  assert.equal(emojiBoundary.decisions[0].isWellFormed(), true, "UTF-16 截断不得产生孤立代理项");
+  assert.equal(emojiBoundary.truncated.clipped_items, 1);
+  const unsafeInt = normalizeReceiptTransfer({
+    files: ["a.mjs"],
+    truncated: { dropped_items: 1e25, clipped_items: 0, fields: ["files"] },
+  });
+  assert.equal("truncated" in unsafeInt, false, "非安全整数 1e25 不得被接受为合法 truncated 计数");
+
   // 若二次归一化时又追加新的超长条目，正确累加计数与字段集合
   const norm3 = normalizeReceiptTransfer(
     { ...norm1, commands: ["c".repeat(420)] },
@@ -793,6 +806,37 @@ test("Issue #235: transfer 截断标注（truncated 元信息、二次归一化�
       2,
     );
     assert.ok(l1Text.includes("⚠️ 交接包已截断（省略 3 条，涉及：决策）"), l1Text);
+
+    // 对抗回归 P2-10：Coordinator 超长 transfer（31 条 × 401 字）触发紧凑预览与附件分流时，内联预览仍保留截断提示
+    const longInit = await owner.dispatchTask({
+      to: "leader-w2",
+      input_text: "验证超长 transfer 紧凑预览不丢截断提示",
+      coordinator: { enabled: true, max_rounds: 3, max_subtasks: 4, allowed_agents: ["worker-w2"] },
+    });
+    const lr1 = longInit.tasks[0];
+    const clr1 = await leader.claimTask(lr1.id);
+    const longSub = (await leader.dispatchTask({
+      to: "worker-w2",
+      title: "超长交接子任务",
+      input_text: "返回 31 条超长决策",
+      parent_task_id: lr1.id,
+    })).tasks[0];
+    await leader.complete(lr1.id, { summary: "LR1", text: "go", claim_token: clr1.task.claim_token });
+    const cLong = await w1.claimTask(longSub.id);
+    await w1.complete(longSub.id, {
+      summary: "长交接完成",
+      text: "完整正文",
+      transfer: {
+        decisions: Array.from({ length: 31 }, (_, i) => `条目${i + 1}-${"长".repeat(401)}`),
+      },
+      claim_token: cLong.task.claim_token,
+    });
+    const longTh = (await owner.get(`/api/v1/threads/${longInit.context_id}`)).thread;
+    const lr2 = longTh.tasks.find((t) => t.id === longTh.coordinator.rounds[1].task_id);
+    assert.ok(
+      lr2.input_text.includes("⚠️ 交接包已截断（省略 1 条、截短 30 条，涉及：决策）"),
+      `超长 transfer 紧凑内联预览必须保留截断提示，实得: ${lr2.input_text}`,
+    );
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -37,7 +37,11 @@ import {
 } from "./handoff.mjs";
 import { formatCooldownSummary, NON_RETRYABLE_FAILURE_CLASSES } from "./failure-classify.mjs";
 import { isExactHubFileUri, redactSensitiveText } from "./receipt.mjs";
-import { formatReceiptTransferLines, normalizeReceiptTransfer } from "./receipt-schema.mjs";
+import {
+  formatReceiptTransferLines,
+  formatTransferTruncatedNotice,
+  normalizeReceiptTransfer,
+} from "./receipt-schema.mjs";
 import {
   collectTaskDeliverables,
   evaluateReceiptQuality,
@@ -1897,13 +1901,14 @@ export class CoordinatorService {
             const safeTransferBlock = escapeSubtaskFenceTags(blockParts.join("\n"));
             untrustedLines.push(safeTransferBlock);
             handoffUntrustedLines.push(safeTransferBlock);
-            compactUntrustedLines.push(
-              escapeSubtaskFenceTags(
-                safeTransferBlock.length > COORDINATOR_COMPACT_ITEM_PREVIEW_LEN * 2
-                  ? `${safeTransferBlock.slice(0, COORDINATOR_COMPACT_ITEM_PREVIEW_LEN * 2)}…`
-                  : safeTransferBlock
-              )
-            );
+            const compactLimit = COORDINATOR_COMPACT_ITEM_PREVIEW_LEN * 2;
+            let compactBlock = safeTransferBlock;
+            if (safeTransferBlock.length > compactLimit) {
+              const truncNotice = formatTransferTruncatedNotice(transfer.truncated);
+              const suffix = truncNotice ? `…\n${truncNotice}` : "…";
+              compactBlock = `${safeTransferBlock.slice(0, compactLimit)}${suffix}`;
+            }
+            compactUntrustedLines.push(escapeSubtaskFenceTags(compactBlock));
             const fullTextLen = String(c.receipt?.text || "").trim().length;
             if (fullTextLen > 0) {
               postFenceLines.push(

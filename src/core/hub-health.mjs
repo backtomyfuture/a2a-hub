@@ -23,22 +23,28 @@ function parseMinSetting(raw, fallback) {
 
 function resolveOrphanMinSetting({ env = null, configDir = null, processEnv = null } = {}) {
   const effectiveProcessEnv = processEnv ?? (env ? null : process.env);
-  const procRaw =
-    effectiveProcessEnv && typeof effectiveProcessEnv === "object"
-      ? effectiveProcessEnv.AH_ORPHAN_TASK_MIN
-      : undefined;
-  if (procRaw !== undefined && String(procRaw).trim() !== "") {
-    return parseMinSetting(procRaw, DEFAULT_ORPHAN_MIN);
+  // 与 mergeAppEnv 对齐：进程 env 显式声明了该键（含空字符串）时直接按进程值生效，不再穿透回退 app.env。
+  if (
+    effectiveProcessEnv &&
+    typeof effectiveProcessEnv === "object" &&
+    Object.prototype.hasOwnProperty.call(effectiveProcessEnv, "AH_ORPHAN_TASK_MIN") &&
+    effectiveProcessEnv.AH_ORPHAN_TASK_MIN !== undefined
+  ) {
+    return parseMinSetting(effectiveProcessEnv.AH_ORPHAN_TASK_MIN, DEFAULT_ORPHAN_MIN);
   }
   if (configDir) {
     try {
-      const fileRaw = readEnvFileCached(path.join(configDir, "app.env"))?.AH_ORPHAN_TASK_MIN;
-      if (fileRaw !== undefined && String(fileRaw).trim() !== "") {
-        return parseMinSetting(fileRaw, DEFAULT_ORPHAN_MIN);
+      const fileEnv = readEnvFileCached(path.join(configDir, "app.env"));
+      if (
+        fileEnv &&
+        Object.prototype.hasOwnProperty.call(fileEnv, "AH_ORPHAN_TASK_MIN") &&
+        fileEnv.AH_ORPHAN_TASK_MIN !== undefined
+      ) {
+        return parseMinSetting(fileEnv.AH_ORPHAN_TASK_MIN, DEFAULT_ORPHAN_MIN);
       }
     } catch {}
   }
-  if (env && env.AH_ORPHAN_TASK_MIN !== undefined && String(env.AH_ORPHAN_TASK_MIN).trim() !== "") {
+  if (env && env.AH_ORPHAN_TASK_MIN !== undefined) {
     return parseMinSetting(env.AH_ORPHAN_TASK_MIN, DEFAULT_ORPHAN_MIN);
   }
   return DEFAULT_ORPHAN_MIN;
@@ -167,6 +173,7 @@ export function collectOrphanSubmittedItems({
       wait_min: waitMin,
       effective_min: effectiveMin,
       offline_short_circuit: isOfflineStandalone,
+      tasks: list.map((x) => ({ id: x.id, updated_at: Number(x.updated_at || 0) })),
       reason: sanitizeAlertDetail(`${countPrefix}${stageLabel} ${waitMin} 分钟，${tailHint}`, 180),
     });
   }
@@ -510,9 +517,26 @@ export class HubHealthMonitor {
     this.broker = broker;
     this.wakeChannels = wakeChannels;
     this.envResolver = envResolver;
-    this._alertedOrphanAgents = new Set();
+    this._alertedOrphanTasks = new Map(); // taskId -> { agentId, updatedAt }
     this._alertedOfflineDevices = new Set();
     this._alertedOfflineLeaders = new Set();
+  }
+
+  _reconcileAlertedOrphanTasks() {
+    if (this._alertedOrphanTasks.size === 0) return;
+    const _stmt =
+      typeof this.store.stmt === "function"
+        ? (sql) => this.store.stmt(sql)
+        : (sql) => this.store.db.prepare(sql);
+    const getStmt = _stmt("SELECT state, updated_at FROM tasks WHERE id = ?");
+    for (const [taskId, rec] of [...this._alertedOrphanTasks.entries()]) {
+      const row = getStmt.get(taskId);
+      // 仅当任务真正离开 submitted（认领/取消/完成）或进入新一轮排队（updated_at 变更）时才销账，
+      // 避免节点在线↔离线或门铃可达性抖动时对同一积压任务重复提醒。
+      if (!row || row.state !== "submitted" || Number(row.updated_at || 0) !== rec.updatedAt) {
+        this._alertedOrphanTasks.delete(taskId);
+      }
+    }
   }
 
   tick(now = Date.now()) {
@@ -524,7 +548,8 @@ export class HubHealthMonitor {
     const devices = this.store.listDevices();
     const devMap = new Map(devices.map((d) => [d.id, d]));
 
-    // 1. 孤儿 submitted 任务积压告警（与 buildHubBrief 共用同一聚合口径，每轮每节点只推一次，认领/取消后自动销账）
+    // 1. 孤儿 submitted 任务积压告警（与 buildHubBrief 共用同一聚合口径，每轮每节点只推一次，认领/取消后才销账）
+    this._reconcileAlertedOrphanTasks();
     const orphanItems = collectOrphanSubmittedItems({
       store: this.store,
       broker: this.broker,
@@ -534,13 +559,13 @@ export class HubHealthMonitor {
       orphanMin,
       now,
     });
-    const activeOrphanAgentIds = new Set(orphanItems.map((it) => it.agent_id));
-    for (const oldAgentId of [...this._alertedOrphanAgents]) {
-      if (!activeOrphanAgentIds.has(oldAgentId)) this._alertedOrphanAgents.delete(oldAgentId);
+    const alertedAgentIds = new Set();
+    for (const rec of this._alertedOrphanTasks.values()) {
+      alertedAgentIds.add(rec.agentId);
     }
 
     for (const item of orphanItems) {
-      if (this._alertedOrphanAgents.has(item.agent_id)) continue;
+      if (alertedAgentIds.has(item.agent_id)) continue;
       const ev = {
         type: "task.orphan_submitted",
         seq: this.store.nextSeq(),
@@ -553,7 +578,10 @@ export class HubHealthMonitor {
         reason: item.reason,
       };
       this.store.emitChange(ev);
-      this._alertedOrphanAgents.add(item.agent_id);
+      for (const t of item.tasks || []) {
+        this._alertedOrphanTasks.set(t.id, { agentId: item.agent_id, updatedAt: t.updated_at });
+      }
+      alertedAgentIds.add(item.agent_id);
       events.push(ev);
     }
 
