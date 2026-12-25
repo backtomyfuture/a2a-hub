@@ -216,8 +216,8 @@ export function mountLocalNodePanel(container, {
                     <label class="ln-checkbox" style="margin-top:6px;align-items:flex-start">
                       <input type="checkbox" class="ln-toggle-transcript" data-key="${esc(w.key)}" ${saveTranscriptOn ? "checked" : ""} ${dis}>
                       <span>
-                        <strong>保存执行过程摘要</strong>（默认关闭）<br>
-                        <span class="ln-muted">保存执行过程摘要，方便任务完成后回看。仅保存助手公开的阶段性回复。开启后会将已脱敏摘录上传至 Hub，已有相应任务读取权限的角色可能读到；关闭时不新增历史文字上传，不影响原有实时进度。</span>
+                        <strong>保存执行过程摘要</strong>（默认开启）<br>
+                        <span class="ln-muted">保存执行过程摘要（默认开启）：仅保存 T3 公开阶段进展与结构化里程碑（不含思考过程、工具原文或子任务正文），脱敏上传至 Hub 后对有该任务读权限的角色（含 Leader）可见；可随时关闭。</span>
                       </span>
                     </label>
                   ` : ""}

@@ -222,11 +222,11 @@ test("P2 a2a_inspect(task/context) 消息去重与紧凑投影：10KB 回执 < 2
     assert.equal(dispMsg.data.deduplicated, true);
     assert.equal(dispMsg.data.ref, "task.input_text");
 
-    // content[0].text 去掉 input3k 自身后与 receipt10k 相比，总 wire（含 input + receipt）也应远小于 2.2x + input
+    // content[0].text 去掉 input3k 自身后与 receipt10k 相比，总 wire（含 input + receipt + 空 recent_activities/activity_count 42B）也应远小于 2.25x + input
     const wireWithoutInput = Buffer.byteLength(inspTask.result.content[0].text) - input3k.length;
     assert.ok(
-      wireWithoutInput < receipt10k.length * 2.2,
-      `10KB 回执总膨胀应 < 2.2x (${receipt10k.length * 2.2})，实际 ${wireWithoutInput}`
+      wireWithoutInput < receipt10k.length * 2.25,
+      `10KB 回执总膨胀应 < 2.25x (${receipt10k.length * 2.25})，实际 ${wireWithoutInput}`
     );
 
     // 构造 20 任务同线程验证 view="context" 去重与 thread.tasks 紧凑投影

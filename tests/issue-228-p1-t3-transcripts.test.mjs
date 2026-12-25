@@ -744,14 +744,15 @@ test("P1-4 delivery_hint 仅被当前有效 claim_token 的真实 progress/findi
   }
 });
 
-test("P1-5 本机 Worker save_transcript_excerpts 默认关、非布尔拒绝、缺省保留与同步元信息隔离", async () => {
+test("P1-5 本机 Worker save_transcript_excerpts 默认开启、显式关闭、非布尔拒绝、缺省保留与同步元信息隔离", async () => {
   const cfgDir = makeTempDir("ah-p1-localnode-");
   try {
     saveWorkersJson(cfgDir, [
       { key: "t3", preset: "t3", platform: "t3", command: "t3", model: "openai/gpt-5", workspace_root: "/tmp/ws" },
       { key: "claude", preset: "claude", platform: "claude", command: "claude" },
     ]);
-    assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3" }).metadata.save_transcript_excerpts, false);
+    assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3" }).metadata.save_transcript_excerpts, true);
+    assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3", save_transcript_excerpts: false }).metadata.save_transcript_excerpts, false);
     assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3", save_transcript_excerpts: true }).metadata.save_transcript_excerpts, true);
     assert.equal("save_transcript_excerpts" in enrichWorkerSyncEntry({ key: "claude", preset: "claude" }).metadata, false);
 
@@ -785,7 +786,7 @@ test("P1-5 本机 Worker save_transcript_excerpts 默认关、非布尔拒绝、
       const list1 = await call("GET", "/local-api/v1/workers");
       const t3w1 = list1.json.workers.find((w) => w.key === "t3");
       const clw1 = list1.json.workers.find((w) => w.key === "claude");
-      assert.equal(t3w1.save_transcript_excerpts, false);
+      assert.equal(t3w1.save_transcript_excerpts, true);
       assert.equal("save_transcript_excerpts" in clw1, false);
 
       const badBool = await call("PUT", "/local-api/v1/workers/t3", { kind: "agent", preset: "t3", command: "t3", save_transcript_excerpts: "yes" });
@@ -1672,7 +1673,8 @@ test("P1-R2-4 (F4) 保守标签与特殊 token 过滤（含命名空间/转义/�
 
 test("P1-R2-5 (F6 + F7) CLI 同 run 回答追问放弃历史摘录；T3 摘录开关严格统一为非脚本 isT3Worker", async () => {
   // F7: custom-key preset=t3 与 script t3 不得暴露 save_transcript_excerpts 元数据或面板开关
-  assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3" }).metadata.save_transcript_excerpts, false);
+  assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3" }).metadata.save_transcript_excerpts, true);
+  assert.equal(enrichWorkerSyncEntry({ key: "t3", preset: "t3", save_transcript_excerpts: false }).metadata.save_transcript_excerpts, false);
   assert.equal("save_transcript_excerpts" in enrichWorkerSyncEntry({ key: "my-custom", preset: "t3" }).metadata, false);
   assert.equal("save_transcript_excerpts" in enrichWorkerSyncEntry({ key: "t3", kind: "script", command: "node a.mjs" }).metadata, false);
   const panelSrc = fs.readFileSync(path.join(process.cwd(), "src/web/components/local-node-panel.js"), "utf8");
@@ -1693,7 +1695,7 @@ test("P1-R2-5 (F6 + F7) CLI 同 run 回答追问放弃历史摘录；T3 摘录�
     try {
       const list = await (await fetch(`http://127.0.0.1:${srv.address().port}/local-api/v1/workers`, { headers: { host: `127.0.0.1:${srv.address().port}` } })).json();
       const byKey = new Map(list.workers.map((w) => [w.key, w]));
-      assert.equal(byKey.get("t3").save_transcript_excerpts, false);
+      assert.equal(byKey.get("t3").save_transcript_excerpts, true);
       assert.equal("save_transcript_excerpts" in byKey.get("custom-t3"), false);
       assert.equal("save_transcript_excerpts" in byKey.get("script-t3"), false);
     } finally {

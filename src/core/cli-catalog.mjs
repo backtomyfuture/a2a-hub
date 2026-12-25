@@ -2120,6 +2120,18 @@ function isT3WorkerLike(workerOrAgent) {
   return platform === "t3" || key === "t3";
 }
 
+// 设备侧 T3 执行过程留痕开关单一真源：
+// 仅对非脚本 T3 Worker 生效；未写字段默认开启（true），显式布尔值原样生效，非法非布尔值 fail-closed 返回 false。
+export function resolveT3TranscriptExcerptsEnabled(worker) {
+  if (!worker || typeof worker !== "object") return false;
+  const isScript = isScriptWorker(worker) || String(worker.type || "").trim().toLowerCase() === "script";
+  if (isScript || !isT3Worker(worker)) return false;
+  if (worker.save_transcript_excerpts === undefined) return true;
+  if (worker.save_transcript_excerpts === true) return true;
+  if (worker.save_transcript_excerpts === false) return false;
+  return false;
+}
+
 // 按能力分档解析 Worker 运行中 steer 能力：
 // - native：热流协议或已就绪的 T3 MCP 原生通道，可向运行中执行注入纠偏；
 // - restart：本地进程型 CLI 可中断当前执行并在同一会话上以纠偏内容续跑；
@@ -2211,6 +2223,7 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
   if (scriptMode) {
     baseMeta.worker_kind = "script";
     baseMeta.steer_mode = "none";
+    delete baseMeta.save_transcript_excerpts;
     const pubSchema = summarizeArgsSchemaForSync(worker.args_schema);
     if (pubSchema && Object.keys(pubSchema).length > 0) baseMeta.args_schema = pubSchema;
     else delete baseMeta.args_schema;
@@ -2231,9 +2244,10 @@ export function enrichWorkerSyncEntry(worker, opts = {}) {
       delete baseMeta.t3_native_control;
       baseMeta.steer_mode = resolveWorkerSteerMode(worker);
     }
-    // 摘录开关严格对齐执行侧与 local-node 的 isT3Worker 判定，不为仅 preset=t3 的非 T3 执行器上报失效开关。
-    if (isT3Worker(worker)) {
-      baseMeta.save_transcript_excerpts = worker.save_transcript_excerpts === true;
+    // 摘录开关严格对齐执行侧与 local-node 的 isT3Worker 判定，不为仅 preset=t3 或 script 类型的执行器上报失效开关。
+    const isScriptLike = String(worker.type || "").trim().toLowerCase() === "script";
+    if (isT3Worker(worker) && !isScriptLike) {
+      baseMeta.save_transcript_excerpts = resolveT3TranscriptExcerptsEnabled(worker);
     } else {
       delete baseMeta.save_transcript_excerpts;
     }

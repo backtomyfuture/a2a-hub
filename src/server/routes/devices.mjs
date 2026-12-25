@@ -691,6 +691,13 @@ export async function handleDeviceRoutes(ctx) {
         return sendError(res, 404, `Worker 不存在: ${wk}`, "worker_not_found");
       }
     }
+    if (validated.patch.worker_transcript_excerpts) {
+      const wk = validated.patch.worker_transcript_excerpts.worker_key;
+      const agent = store.getAgent(`${devId}--${wk}`);
+      if (!agent || agent.device_id !== devId) {
+        return sendError(res, 404, `Worker 不存在: ${wk}`, "worker_not_found");
+      }
+    }
     const caps = broker.getDeviceCapabilities?.(devId) || null;
     if (caps?.remote_settings_enabled !== true) {
       return sendError(
@@ -698,6 +705,14 @@ export async function handleDeviceRoutes(ctx) {
         403,
         "该电脑未开启远程设备设置开关：请在该电脑配置目录的 app.env 加入 AH_REMOTE_DEVICE_SETTINGS=1（无需重启，下轮巡检即生效）",
         "remote_settings_disabled"
+      );
+    }
+    if (validated.patch.worker_transcript_excerpts && caps?.supports_worker_transcript_toggle !== true) {
+      return sendError(
+        res,
+        409,
+        "该电脑客户端版本较旧，不支持远程修改执行过程留痕开关，请先在该电脑运行 ah update 升级",
+        "device_upgrade_required"
       );
     }
     if (!broker.isDeviceOnline(dev)) {
@@ -714,6 +729,9 @@ export async function handleDeviceRoutes(ctx) {
     }
     if (validated.patch.worker_enabled) {
       changedFields.push(`worker_enabled(${validated.patch.worker_enabled.worker_key}=${validated.patch.worker_enabled.enabled})`);
+    }
+    if (validated.patch.worker_transcript_excerpts) {
+      changedFields.push(`worker_transcript_excerpts(${validated.patch.worker_transcript_excerpts.worker_key}=${validated.patch.worker_transcript_excerpts.enabled})`);
     }
     console.log(`[a2a-hub] 机主下发远程设备设置 device=${devId} request=${requestId} changes=${changedFields.join("; ")}`);
     void ctx.notifier

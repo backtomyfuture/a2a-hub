@@ -1,7 +1,7 @@
 // 设备设置与健康自检抽屉：
-// - 管理对应设备的远程设置（iMessage 唤醒开关与联系人白名单、已有 Worker 启停）
+// - 管理对应设备的远程设置（iMessage 唤醒开关与联系人白名单、已有 Worker 启停、T3 Worker 执行过程留痕开关）
 // - 展示脱敏后的本机 Doctor 健康自检结果并触发重新自检
-// 安全边界：前端仅下发 imessage / worker_enabled 白名单字段，绝不暴露或编辑自定义 Worker 的 EXEC_CONTROL_KEYS。
+// 安全边界：前端仅下发 imessage / worker_enabled / worker_transcript_excerpts 白名单字段，绝不暴露或编辑自定义 Worker 的 EXEC_CONTROL_KEYS。
 import { resolveDeviceConnectionStatus } from "../agent-view-model.js";
 import { api } from "../api.js";
 import { deviceAvatar, uiIcon } from "../icons.js";
@@ -12,6 +12,8 @@ const SETTINGS_ERROR_TEXT = {
   remote_settings_disabled: "该电脑未开启远程设备设置（请在 app.env 设置 AH_REMOTE_DEVICE_SETTINGS=1）",
   invalid_payload: "设置参数格式不合法",
   worker_not_found: "找不到指定的本机 Worker",
+  not_t3_worker: "该工具不是 T3 Worker，不支持此设置",
+  device_upgrade_required: "该电脑客户端版本较旧，不支持远程修改执行过程留痕开关，请先在该电脑运行 ah update 升级",
   write_failed: "写入本机配置失败",
   apply_failed: "应用设备设置失败",
 };
@@ -54,6 +56,70 @@ function isMacDevice(dev) {
     return cap.imessage_config.supported;
   }
   return dev?.platform === "darwin" || /darwin|mac/i.test(String(dev?.os_info || ""));
+}
+
+function isT3DeviceWorker(w, cap) {
+  if (!w || typeof w !== "object") return false;
+  if (w.metadata?.worker_kind === "script") return false;
+  if (typeof w.metadata?.save_transcript_excerpts === "boolean") return true;
+  // 已升级新设备以服务端上报布尔字段为唯一权威，避免对非标准 key 自定义工具渲染幽灵禁用行。
+  if (cap?.supports_worker_transcript_toggle === true || w.metadata?.worker_kind) return false;
+  const key = String(w.worker_key || "").trim().toLowerCase();
+  const platform = String(w.platform || "").trim().toLowerCase();
+  const preset = String(w.preset || "").trim().toLowerCase();
+  return key === "t3" || platform === "t3" || preset === "t3";
+}
+
+function renderT3TranscriptControl(w, { dev, cap, remoteEnabled }) {
+  const rawVal = w.metadata?.save_transcript_excerpts;
+  const hasKnownBool = typeof rawVal === "boolean";
+  const valueLabel = rawVal === true ? "已开启" : rawVal === false ? "已关闭" : "";
+  const valueCls = rawVal === true ? "pill-success" : "";
+  const supportsToggle = cap?.supports_worker_transcript_toggle === true;
+
+  let stateLabel = "";
+  let stateCls = "";
+  let stateHint = "";
+  let canToggle = false;
+  if (!dev?.online) {
+    stateLabel = "设备离线";
+    stateHint = "设备离线，上线后可调整";
+  } else if (!supportsToggle) {
+    stateLabel = "需升级";
+    stateCls = "pill-warning";
+    stateHint = "请在该电脑运行 ah update 升级后远程管理";
+  } else if (!remoteEnabled) {
+    stateLabel = "仅本机管理";
+    stateHint = "可在该电脑运行 ah ui 管理，或在 app.env 开启 AH_REMOTE_DEVICE_SETTINGS=1";
+  } else {
+    canToggle = Boolean(w.worker_key);
+  }
+
+  const nextVal = rawVal === true ? "0" : "1";
+  const toggleBtnText = rawVal === true ? "关闭留痕" : "开启留痕";
+
+  return `
+    <div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border)" data-device-transcript-row="${escapeHtml(w.worker_key || "")}">
+      <div class="row-between" style="gap:8px;flex-wrap:wrap">
+        <div class="row" style="gap:6px;flex-wrap:wrap;min-width:0">
+          <span style="font-size:12px;font-weight:500">执行过程留痕</span>
+          ${hasKnownBool ? `<span class="pill ${valueCls}" data-transcript-value-pill>${escapeHtml(valueLabel)}</span>` : ""}
+          ${stateLabel ? `<span class="pill ${stateCls}" data-transcript-state-pill>${escapeHtml(stateLabel)}</span>` : ""}
+        </div>
+        <button
+          type="button"
+          class="btn btn-sm ${rawVal === true ? "btn-secondary" : "btn-primary"}"
+          data-device-transcript-toggle="${escapeHtml(w.worker_key || "")}"
+          data-next-transcript="${nextVal}"
+          ${canToggle && hasKnownBool ? "" : "disabled"}
+        >
+          ${toggleBtnText}
+        </button>
+      </div>
+      ${stateHint ? `<div class="muted" style="font-size:11px;margin-top:4px" data-transcript-state-hint>${escapeHtml(stateHint)}</div>` : ""}
+      <div class="muted" style="font-size:11px;margin-top:4px">仅保存 T3 公开阶段进展与结构化里程碑（不含思考过程/工具原文/子任务正文），已脱敏上传至 Hub</div>
+    </div>
+  `;
 }
 
 function renderDoctorBody(report, { loading = false, error = "" } = {}) {
@@ -233,20 +299,23 @@ export function renderDeviceDrawer(root, refreshFn) {
                   ${devWorkers
                     .map(
                       (w) => `
-                    <div class="row-between" style="padding:8px 10px;border:1px solid var(--border);border-radius:6px">
-                      <div style="min-width:0">
-                        <div class="truncate" style="font-weight:550;font-size:13px">${escapeHtml(w.name || w.worker_key || w.id)}</div>
-                        <div class="muted mono" style="font-size:11px">${escapeHtml(w.worker_key || w.id)} · ${w.enabled !== false ? "已启用" : "已停用"}</div>
+                    <div style="padding:8px 10px;border:1px solid var(--border);border-radius:6px">
+                      <div class="row-between" style="gap:8px">
+                        <div style="min-width:0">
+                          <div class="truncate" style="font-weight:550;font-size:13px">${escapeHtml(w.name || w.worker_key || w.id)}</div>
+                          <div class="muted mono" style="font-size:11px">${escapeHtml(w.worker_key || w.id)} · ${w.enabled !== false ? "已启用" : "已停用"}</div>
+                        </div>
+                        <button
+                          type="button"
+                          class="btn btn-sm ${w.enabled !== false ? "btn-secondary" : "btn-primary"}"
+                          data-device-worker-toggle="${escapeHtml(w.worker_key || "")}"
+                          data-next-enabled="${w.enabled !== false ? "0" : "1"}"
+                          ${canSubmitRemote && w.worker_key ? "" : "disabled"}
+                        >
+                          ${w.enabled !== false ? "停用" : "启用"}
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        class="btn btn-sm ${w.enabled !== false ? "btn-secondary" : "btn-primary"}"
-                        data-device-worker-toggle="${escapeHtml(w.worker_key || "")}"
-                        data-next-enabled="${w.enabled !== false ? "0" : "1"}"
-                        ${canSubmitRemote && w.worker_key ? "" : "disabled"}
-                      >
-                        ${w.enabled !== false ? "停用" : "启用"}
-                      </button>
+                      ${isT3DeviceWorker(w, cap) ? renderT3TranscriptControl(w, { dev, cap, remoteEnabled }) : ""}
                     </div>
                   `
                     )
@@ -351,6 +420,28 @@ export function renderDeviceDrawer(root, refreshFn) {
         showToast(err.message || "下发 Worker 开关失败", true);
       } finally {
         if (!confirmed) btn.disabled = !canSubmitRemote;
+      }
+    });
+  });
+
+  root.querySelectorAll("[data-device-transcript-toggle]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const workerKey = btn.getAttribute("data-device-transcript-toggle") || "";
+      const nextVal = btn.getAttribute("data-next-transcript") === "1";
+      if (!workerKey) return;
+      btn.disabled = true;
+      const statusEl = root.querySelector("#device-settings-apply-status");
+      let confirmed = false;
+      try {
+        const res = await api.updateDeviceSettings(dev.id, {
+          worker_transcript_excerpts: { worker_key: workerKey, enabled: nextVal },
+        });
+        if (statusEl) statusEl.textContent = `已下发 Worker「${workerKey}」过程留痕${nextVal ? "开启" : "关闭"}指令，等待设备确认…`;
+        confirmed = await waitForSettingsResult(res.request_id, statusEl);
+      } catch (err) {
+        showToast(err.message || "下发过程留痕开关失败", true);
+      } finally {
+        if (!confirmed) btn.disabled = !(canSubmitRemote && cap.supports_worker_transcript_toggle === true);
       }
     });
   });

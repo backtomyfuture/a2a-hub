@@ -16,9 +16,10 @@ export const MAX_DOCTOR_CHECKS = 50;
 export const MAX_DOCTOR_MESSAGE_LEN = 240;
 export const MAX_SETTINGS_TARGETS = 64;
 
-const ALLOWED_TOP_LEVEL_KEYS = new Set(["imessage", "worker_enabled"]);
+const ALLOWED_TOP_LEVEL_KEYS = new Set(["imessage", "worker_enabled", "worker_transcript_excerpts"]);
 const ALLOWED_IMESSAGE_KEYS = new Set(["enabled", "targets"]);
 const ALLOWED_WORKER_ENABLED_KEYS = new Set(["worker_key", "enabled"]);
+const ALLOWED_WORKER_TRANSCRIPT_KEYS = new Set(["worker_key", "enabled"]);
 const SAFE_WORKER_KEY_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const ALLOWED_REMOTE_SETTINGS_SOURCES = new Set([
   "AH_REMOTE_DEVICE_SETTINGS",
@@ -138,7 +139,10 @@ export function validateRemoteDeviceSettingsPatch(rawPatch) {
         error: `worker_enabled 仅允许 worker_key 与 enabled，禁止传入: ${unknownWe.join(", ")}`,
       };
     }
-    const workerKey = String(we.worker_key || "").trim();
+    if (typeof we.worker_key !== "string") {
+      return { ok: false, code: "invalid_worker_key", error: "worker_key 必须是字符串" };
+    }
+    const workerKey = we.worker_key.trim();
     if (!SAFE_WORKER_KEY_RE.test(workerKey)) {
       return { ok: false, code: "invalid_worker_key", error: "worker_key 格式不合法" };
     }
@@ -146,6 +150,41 @@ export function validateRemoteDeviceSettingsPatch(rawPatch) {
       return { ok: false, code: "invalid_worker_enabled", error: "worker_enabled.enabled 必须是布尔值" };
     }
     normalized.worker_enabled = { worker_key: workerKey, enabled: we.enabled };
+  }
+
+  if (Object.prototype.hasOwnProperty.call(rawPatch, "worker_transcript_excerpts")) {
+    const wt = rawPatch.worker_transcript_excerpts;
+    if (!isPlainObject(wt)) {
+      return { ok: false, code: "invalid_worker_transcript_excerpts", error: "worker_transcript_excerpts 必须是 JSON 对象" };
+    }
+    const badWtControl = controlKeysIn(wt);
+    if (badWtControl.length > 0) {
+      return {
+        ok: false,
+        code: "forbidden_control_key",
+        error: `禁止通过远程通道修改 Worker 执行控制字段: ${badWtControl.join(", ")}`,
+      };
+    }
+    const wtKeys = Object.keys(wt);
+    const unknownWt = wtKeys.filter((k) => !ALLOWED_WORKER_TRANSCRIPT_KEYS.has(k));
+    if (unknownWt.length > 0) {
+      return {
+        ok: false,
+        code: "unknown_settings_key",
+        error: `worker_transcript_excerpts 仅允许 worker_key 与 enabled，禁止传入: ${unknownWt.join(", ")}`,
+      };
+    }
+    if (typeof wt.worker_key !== "string") {
+      return { ok: false, code: "invalid_worker_key", error: "worker_key 必须是字符串" };
+    }
+    const workerKey = wt.worker_key.trim();
+    if (!SAFE_WORKER_KEY_RE.test(workerKey)) {
+      return { ok: false, code: "invalid_worker_key", error: "worker_key 格式不合法" };
+    }
+    if (typeof wt.enabled !== "boolean") {
+      return { ok: false, code: "invalid_worker_transcript_excerpts", error: "worker_transcript_excerpts.enabled 必须是布尔值" };
+    }
+    normalized.worker_transcript_excerpts = { worker_key: workerKey, enabled: wt.enabled };
   }
 
   return { ok: true, patch: normalized };
@@ -231,6 +270,9 @@ export function sanitizeDeviceCapabilities(raw, now = Date.now()) {
   }
   if (Object.prototype.hasOwnProperty.call(raw, "remote_settings_enabled")) {
     out.remote_settings_enabled = Boolean(raw.remote_settings_enabled);
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "supports_worker_transcript_toggle")) {
+    out.supports_worker_transcript_toggle = Boolean(raw.supports_worker_transcript_toggle);
   }
   if (Object.prototype.hasOwnProperty.call(raw, "remote_settings_source")) {
     const src = String(raw.remote_settings_source || "").trim();
