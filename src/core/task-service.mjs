@@ -9,7 +9,7 @@ import { extractHubFileId } from "../store/files.mjs";
 import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MAX_TASK_LEASE_SEC, MIN_TASK_LEASE_SEC, STALE_MIN, TASK_LEASE_GRACE_SEC } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
 import { trustedTaskTitle } from "./event-hooks.mjs";
-import { assertTargetDispatchable } from "./run-runtime.mjs";
+import { assertTargetDispatchable, cascadeCancelTasks } from "./run-runtime.mjs";
 import {
   formatScriptInputsPreview,
   isScriptWorker,
@@ -3162,6 +3162,8 @@ export class TaskService {
         seq,
         taskId: task.id,
         contextId: task.context_id,
+        runId: task.run_id ?? null,
+        ...(task.schedule_id ? { scheduleId: task.schedule_id } : {}),
         fromNode: task.from_node,
         agentId: task.to_agent_id,
         deviceId: ag?.device_id ?? null,
@@ -3172,6 +3174,130 @@ export class TaskService {
       const detail = this.getTaskDetail(task.id, { includeContextHistory: false });
       this._emitTaskTransitionInTx("task.canceled", detail, { now });
       return detail;
+    });
+  }
+
+  // 原子取消整条协作记录下全部未结束的协作链、多步流程与直派/扇出任务。
+  // 与 deleteThread 严格分离语义：cancelThread 负责终止未结束任务并保留记录进入终态，deleteThread 仅清理已结束历史。
+  cancelThread(contextId, { fromNode = "owner", reason = "", actor = null, workflowService = null } = {}) {
+    const cid = String(contextId || "").trim();
+    if (!cid) throw makeHttpError("缺少 context_id", 400, "missing_context_id");
+    const effectiveActor = actor || (String(fromNode) === "owner" ? { kind: "owner", id: "owner" } : { kind: "agent", id: String(fromNode) });
+    if (effectiveActor.kind !== "owner" && effectiveActor.kind !== "agent" && effectiveActor.kind !== "controller") {
+      throw makeHttpError("无权取消该协作记录", 403, "forbidden");
+    }
+    const cleanReason = String(reason || "").trim() || "canceled";
+    const opFrom = String(fromNode || (effectiveActor.kind === "owner" ? "owner" : effectiveActor.id));
+
+    return this.store.transaction(() => {
+      const taskCountRow = this._stmt("SELECT COUNT(*) AS cnt FROM tasks WHERE context_id = ?").get(cid);
+      const wfRuns = typeof this.store.listWorkflowRunsByContext === "function"
+        ? this.store.listWorkflowRunsByContext(cid)
+        : [];
+      if (Number(taskCountRow?.cnt || 0) === 0 && wfRuns.length === 0) {
+        throw makeHttpError("Thread 不存在", 404, "thread_not_found");
+      }
+
+      const activeCoordRows = this._stmt(`
+        SELECT id, from_node FROM tasks
+        WHERE context_id = ?
+          AND source = 'coordinator'
+          AND json_extract(params_json, '$.coordinator.enabled') = 1
+          AND json_extract(params_json, '$.coordinator._origin') = ?
+          AND json_extract(params_json, '$.coordinator.round') = 1
+          AND json_extract(params_json, '$.coordinator.status') IN ('running', 'waiting_subtasks')
+        ORDER BY created_at ASC, rowid ASC
+      `).all(cid, COORDINATOR_ORIGIN);
+
+      const activeWfRuns = wfRuns.filter((r) =>
+        ["running", "waiting_confirm", "paused_error"].includes(r.status)
+      );
+      const activeTasks = this._stmt(`
+        SELECT id, from_node, state, run_id, source, params_json FROM tasks
+        WHERE context_id = ?
+          AND state IN ('submitted', 'working', 'input-required', 'auth-required')
+        ORDER BY created_at ASC, rowid ASC
+      `).all(cid);
+
+      if (activeCoordRows.length === 0 && activeWfRuns.length === 0 && activeTasks.length === 0) {
+        throw makeHttpError("该协作记录已结束，无需取消", 409, "terminal_thread");
+      }
+
+      if (activeWfRuns.length > 0 && (!workflowService || typeof workflowService.cancelRun !== "function")) {
+        throw makeHttpError("WorkflowService 未就绪，无法终止关联协作流程", 500, "no_workflow_service");
+      }
+
+      // 严格权限判定：非机主须拥有该线程内全部待取消顶层对象（协作链/协作流/独立任务）的发起方控制权，绝不越权或半截取消。
+      if (effectiveActor.kind !== "owner") {
+        const activeCoordIds = new Set(activeCoordRows.map((r) => String(r.id)));
+        const activeWfIds = new Set(activeWfRuns.map((r) => String(r.id)));
+        const ownsAllCoords = activeCoordRows.every((r) => r.from_node === effectiveActor.id);
+        const ownsAllWfs = activeWfRuns.every((r) => r.from_node === effectiveActor.id);
+        const ownsAllStandaloneTasks = activeTasks.every((t) => {
+          if (t.run_id && activeWfIds.has(String(t.run_id))) return true;
+          if (activeCoordIds.size > 0 && (COORDINATOR_ROUND_SOURCES.has(t.source) || t.source === COORDINATOR_SUBTASK_SOURCE)) {
+            try {
+              const p = JSON.parse(t.params_json || "{}");
+              const rootId = String(p?.coordinator?.root_task_id || p?._coord_subtask?.root_task_id || t.id);
+              if (activeCoordIds.has(rootId)) return true;
+            } catch {}
+          }
+          return actorCanControlTaskAsSender(effectiveActor, t);
+        });
+        if (!ownsAllCoords || !ownsAllWfs || !ownsAllStandaloneTasks) {
+          throw makeHttpError("仅机主或该协作记录全部在途任务的发起方可取消", 403, "forbidden");
+        }
+      }
+
+      const canceledTaskIdSet = new Set();
+      const stoppedCoordinatorIds = [];
+      const canceledWorkflowIds = [];
+
+      // 先停协作链与多步流程，再回收剩余独立任务，避免单点取消先触发下一轮唤醒或将流程误标 paused_error。
+      for (const cr of activeCoordRows) {
+        const stopRes = this.coordinatorService.stopCoordinator(cid, {
+          rootTaskId: cr.id,
+          fromNode: opFrom,
+          reason: cleanReason,
+          actor: effectiveActor,
+        });
+        stoppedCoordinatorIds.push(cr.id);
+        for (const tid of stopRes?.canceled_task_ids || []) canceledTaskIdSet.add(tid);
+      }
+
+      for (const run of activeWfRuns) {
+        const wfRes = workflowService.cancelRun(run.id, {
+          fromNode: opFrom,
+          reason: cleanReason,
+        });
+        canceledWorkflowIds.push(run.id);
+        for (const tid of wfRes?.canceled_task_ids || []) canceledTaskIdSet.add(tid);
+      }
+
+      const remainingRows = this._stmt(`
+        SELECT id FROM tasks
+        WHERE context_id = ?
+          AND state IN ('submitted', 'working', 'input-required', 'auth-required')
+        ORDER BY created_at ASC, rowid ASC
+      `).all(cid);
+      if (remainingRows.length > 0) {
+        const { canceledIds } = cascadeCancelTasks(
+          this,
+          remainingRows.map((r) => r.id),
+          { fromNode: opFrom, reason: cleanReason }
+        );
+        for (const tid of canceledIds) canceledTaskIdSet.add(tid);
+      }
+
+      const canceledTaskIds = [...canceledTaskIdSet];
+      return {
+        ok: true,
+        context_id: cid,
+        canceled_task_ids: canceledTaskIds,
+        canceled_count: canceledTaskIds.length,
+        canceled_workflow_ids: canceledWorkflowIds,
+        stopped_coordinator_ids: stoppedCoordinatorIds,
+      };
     });
   }
 

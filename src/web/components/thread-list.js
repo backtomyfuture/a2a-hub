@@ -60,26 +60,45 @@ function renderListCard(item, { selectedId = "", searchQuery = "", snippet = "",
   const active = item.context_id === selectedId;
   const dotCls = `tl-dot is-${item.statusDotTone || "gray"}`;
   const dataTaskAttr = matchedTaskId ? ` data-select-task="${escapeHtml(matchedTaskId)}"` : "";
+  const showQuickCancel = !searchQuery && Boolean(item.isActive && item.canCancel);
+  const cancelBtnHtml = showQuickCancel
+    ? `<button
+        type="button"
+        class="tl-card-cancel-btn"
+        data-list-cancel-thread="${escapeHtml(item.context_id)}"
+        data-list-cancel-kind="${escapeHtml(item.cancelKind || "task")}"
+        data-list-cancel-phase="${escapeHtml(item.cancelPhase || "active")}"${
+          item.cancelWorkflowId ? ` data-list-cancel-wf="${escapeHtml(item.cancelWorkflowId)}"` : ""
+        }${
+          item.cancelCoordRootId ? ` data-list-cancel-coord-root="${escapeHtml(item.cancelCoordRootId)}"` : ""
+        }
+        title="${escapeHtml(item.cancelTitle || "取消任务")}"
+        aria-label="${escapeHtml(`${item.cancelLabel || "取消"}：${item.title || item.context_id}`)}"
+      >${escapeHtml(item.cancelLabel || "取消")}</button>`
+    : "";
   return `
-    <button
-      type="button"
-      class="tl-card${active ? " is-selected" : ""}"
-      data-select-thread="${escapeHtml(item.context_id)}"${dataTaskAttr}
-    >
-      <div class="tl-card-row1">
-        <span class="tl-title truncate" title="${escapeHtml(item.title)}">${searchQuery ? highlightText(item.title, searchQuery) : escapeHtml(item.title)}</span>
-        ${renderOriginChips(item.originBadges)}
-        <span class="tl-time">${escapeHtml(formatRelativeTime(item.updated_at))}</span>
-      </div>
-      <div class="tl-card-row2">
-        <span class="${dotCls}"></span>
-        <span class="tl-subtitle truncate">${escapeHtml(item.subtitle)}</span>
-        ${item.capacityBlockedBadge ? `<span class="pill pill-warning" style="font-size:10px;padding:1px 6px;flex-shrink:0">额度阻塞</span>` : ""}
-        ${item.authBlockedBadge ? `<span class="pill pill-danger" style="font-size:10px;padding:1px 6px;flex-shrink:0">需重新登录</span>` : ""}
-        ${renderAvatarStack(item.visibleAgents, item.extraAgentCount)}
-      </div>
-      ${snippet ? `<div class="tl-snippet truncate">${highlightText(snippet, searchQuery)}</div>` : ""}
-    </button>
+    <div class="tl-card${active ? " is-selected" : ""}">
+      <button
+        type="button"
+        class="tl-card-main"
+        data-select-thread="${escapeHtml(item.context_id)}"${dataTaskAttr}
+      >
+        <div class="tl-card-row1">
+          <span class="tl-title truncate" title="${escapeHtml(item.title)}">${searchQuery ? highlightText(item.title, searchQuery) : escapeHtml(item.title)}</span>
+          ${renderOriginChips(item.originBadges)}
+          <span class="tl-time">${escapeHtml(formatRelativeTime(item.updated_at))}</span>
+        </div>
+        <div class="tl-card-row2">
+          <span class="${dotCls}"></span>
+          <span class="tl-subtitle truncate">${escapeHtml(item.subtitle)}</span>
+          ${item.capacityBlockedBadge ? `<span class="pill pill-warning" style="font-size:10px;padding:1px 6px;flex-shrink:0">额度阻塞</span>` : ""}
+          ${item.authBlockedBadge ? `<span class="pill pill-danger" style="font-size:10px;padding:1px 6px;flex-shrink:0">需重新登录</span>` : ""}
+          ${renderAvatarStack(item.visibleAgents, item.extraAgentCount)}
+        </div>
+        ${snippet ? `<div class="tl-snippet truncate">${highlightText(snippet, searchQuery)}</div>` : ""}
+      </button>
+      ${cancelBtnHtml}
+    </div>
   `;
 }
 

@@ -697,6 +697,20 @@ export async function handleTaskRoutes(ctx) {
     return sendJson(res, 200, { ok: true, query: q, scope: effectiveScope, count: results.length, results });
   }
 
+  m = /^\/api\/v1\/threads\/([A-Za-z0-9._-]+)\/cancel$/.exec(pathname);
+  if (method === "POST" && m) {
+    if (actor.kind === "anonymous") return sendError(res, 401, "未认证", "unauthorized");
+    if (actor.kind === "device") return sendError(res, 403, "电脑宿主凭据不可取消协作记录", "forbidden");
+    const body = await readJsonBody(req);
+    const result = taskService.cancelThread(m[1], {
+      fromNode: actor.kind === "owner" ? "owner" : actor.id,
+      reason: body.reason || "",
+      actor,
+      workflowService,
+    });
+    return sendJson(res, 200, result);
+  }
+
   m = /^\/api\/v1\/threads\/([A-Za-z0-9._-]+)\/coordinator\/stop$/.exec(pathname);
   if (method === "POST" && m) {
     if (actor.kind === "anonymous") return sendError(res, 401, "未认证", "unauthorized");

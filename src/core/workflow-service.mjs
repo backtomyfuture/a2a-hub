@@ -3143,7 +3143,7 @@ export class WorkflowService {
           error: String(reason || "已终止"),
         };
       }
-      const { canceled } = this._cancelRunRecordInTx(run, {
+      const { canceled, canceledIds } = this._cancelRunRecordInTx(run, {
         fromNode,
         cancelReason: reason || "协作流程已终止",
         stepStates,
@@ -3153,7 +3153,7 @@ export class WorkflowService {
         collectAllSteps: isDag,
         filterStepActive: true,
       });
-      return { workflow_run: canceled };
+      return { workflow_run: canceled, canceled_task_ids: canceledIds };
     });
   }
 

@@ -136,21 +136,41 @@ function renderHeader(vm, { rawLogMode = false, menuOpen = false } = {}) {
   ].filter(Boolean);
 
   const primaryActions = [];
+  const hasActiveWf = Boolean(header.workflowRun && ["running", "waiting_confirm", "paused_error"].includes(header.workflowRun.status));
+  const cancelableTasks = Array.isArray(header.cancelableTasks) ? header.cancelableTasks : [];
   if (header.activeCoordinator) {
     const rootId = escapeHtml(header.activeCoordinator.root_task_id);
     primaryActions.push(
       `<button type="button" class="btn btn-danger btn-sm" data-coord-stop="${rootId}" data-coord-root="${rootId}">停止协作</button>`
     );
-  } else if (header.workflowRun && ["running", "waiting_confirm", "paused_error"].includes(header.workflowRun.status)) {
+  } else if (hasActiveWf) {
     primaryActions.push(
       `<button type="button" class="btn btn-danger btn-sm" data-wf-cancel="${escapeHtml(header.workflowRun.id)}">终止流程</button>`
     );
-  } else if (header.latestCoordinator) {
-    const rootId = escapeHtml(header.latestCoordinator.root_task_id);
-    primaryActions.push(
-      `<button type="button" class="btn btn-primary btn-sm" data-coord-continue-toggle="${rootId}" data-toggle-coord-continue="${rootId}">继续推进（+4 轮）</button>`
-    );
+  } else {
+    if (cancelableTasks.length === 1) {
+      const t = cancelableTasks[0];
+      primaryActions.push(
+        `<button type="button" class="btn btn-danger btn-sm" data-cancel-task="${escapeHtml(t.id)}" data-cancel-task-state="${escapeHtml(t.state || "")}">取消任务</button>`
+      );
+    } else if (cancelableTasks.length > 1) {
+      primaryActions.push(
+        `<button type="button" class="btn btn-danger btn-sm" data-cancel-thread="${escapeHtml(header.contextId)}" data-cancel-thread-count="${cancelableTasks.length}">取消全部任务（${cancelableTasks.length}）</button>`
+      );
+    }
+    if (header.latestCoordinator) {
+      const rootId = escapeHtml(header.latestCoordinator.root_task_id);
+      primaryActions.push(
+        `<button type="button" class="btn btn-primary btn-sm" data-coord-continue-toggle="${rootId}" data-toggle-coord-continue="${rootId}">继续推进（+4 轮）</button>`
+      );
+    }
   }
+
+  const deleteDisabledReason = header.activeCoordinator
+    ? "协作正在进行中，请先点击「停止协作」后再删除"
+    : hasActiveWf
+      ? "流程尚未结束，请先点击「终止流程」后再删除"
+      : "任务尚未结束，请先点击「取消任务」后再删除";
 
   return `
     <header class="tr-header">
@@ -172,7 +192,7 @@ function renderHeader(vm, { rawLogMode = false, menuOpen = false } = {}) {
             <button type="button" class="tr-menu-item" data-thread-relay-latest>接力给下一位</button>
             <button type="button" class="tr-menu-item" id="thread-make-schedule-btn" data-thread-make-schedule>设为定时任务</button>
             <button type="button" class="tr-menu-item" data-copy-context-id="${escapeHtml(header.contextId)}">复制记录编号</button>
-            <button type="button" class="tr-menu-item is-danger" data-delete-thread="${escapeHtml(header.contextId)}" ${header.canDelete ? "" : "disabled title=\"仍有进行中的协作或任务，请先停止后再删除\""}>删除记录</button>
+            <button type="button" class="tr-menu-item is-danger" data-delete-thread="${escapeHtml(header.contextId)}" ${header.canDelete ? "" : `disabled title="${escapeHtml(deleteDisabledReason)}"`}>删除记录</button>
           </div>
         </div>
       </div>
@@ -241,7 +261,7 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
             <div class="tr-action-body md-content">${renderMarkdown(promptText)}</div>
             ${renderTaskReplyForm(t, {
               filesMap: replyFilesMap,
-              showCancel: false,
+              showCancel: true,
               placeholder: "输入补充说明...",
               submitHtml: "发送回复",
             })}
@@ -667,7 +687,7 @@ function renderResultSection(vm, { replyExpanded = false } = {}) {
     return `
       <section class="tr-section tr-result-section is-incomplete" data-result-section>
         <div class="tr-section-head">
-          <span class="tr-section-title">${res.stopped ? "协作已停止" : "未完成原因"}</span>
+          <span class="tr-section-title">${escapeHtml(res.stopped ? (res.stoppedTitle || "协作已停止") : "未完成原因")}</span>
         </div>
         ${
           res.stopped || !fItems.length
@@ -991,8 +1011,10 @@ function renderProcessNodeRow(node, ctx, { depth = 0 } = {}) {
       ? node.failureInfo.label
       : stateLabel(node.state);
   const skipSubtaskBtnHtml = node.isActive && node.isCoordinatorSubtask
-    ? `<button type="button" class="btn btn-ghost btn-sm" data-cancel-task="${escapeHtml(node.taskId)}" data-stop-prop>跳过此节点</button>`
-    : "";
+    ? `<button type="button" class="btn btn-ghost btn-sm" data-cancel-task="${escapeHtml(node.taskId)}" data-cancel-task-state="${escapeHtml(node.state || "")}" data-cancel-task-kind="subtask" data-stop-prop>跳过此节点</button>`
+    : !node.isTerminal && !node.isCoordinatorSubtask
+      ? `<button type="button" class="btn btn-ghost btn-sm tr-node-cancel-btn" data-cancel-task="${escapeHtml(node.taskId)}" data-cancel-task-state="${escapeHtml(node.state || "")}"${node.task?.run_id ? ` data-cancel-task-wf="1"` : ""} data-stop-prop title="取消此任务">取消</button>`
+      : "";
 
   const nodeTimingLabel = formatNodeTimingLabel(node);
   const omitNodeTitle =

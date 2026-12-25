@@ -220,6 +220,8 @@ export const api = {
     return apiFetch(`/api/v1/threads/search?${qs.toString()}`);
   },
   deleteThread: (contextId) => apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}`, { method: "DELETE" }),
+  cancelThread: (contextId, reason = "") =>
+    apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}/cancel`, { method: "POST", body: { reason } }),
   stopCoordinator: (contextId, payload = {}) =>
     apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}/coordinator/stop`, { method: "POST", body: payload }),
   steerCoordinator: (contextId, payload = {}) =>
