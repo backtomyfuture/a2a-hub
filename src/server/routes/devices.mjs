@@ -707,6 +707,14 @@ export async function handleDeviceRoutes(ctx) {
         "remote_settings_disabled"
       );
     }
+    if (validated.patch.worker_transcript_excerpts && caps?.supports_worker_transcript_toggle !== true) {
+      return sendError(
+        res,
+        409,
+        "该电脑客户端版本较旧，不支持远程修改执行过程留痕开关，请先在该电脑运行 ah update 升级",
+        "device_upgrade_required"
+      );
+    }
     if (!broker.isDeviceOnline(dev)) {
       return sendError(res, 409, "设备当前离线，修改未提交，请设备上线后重试", "device_offline");
     }

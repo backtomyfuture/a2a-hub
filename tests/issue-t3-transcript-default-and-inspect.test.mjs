@@ -361,7 +361,24 @@ test("PR3-B2 远端设备开关端到端：默认关闭拒绝、开启后改写 
     assert.equal(applyNonT3.ok, false);
     assert.equal(applyNonT3.code, "not_t3_worker");
 
-    // 4) Hub 路由层对非法载荷返回 400（含 { toString: 1 } 与 EXEC_CONTROL_KEYS，绝不 500）
+    // 4) Hub 路由层对未声明 supports_worker_transcript_toggle 的老设备返回 409 device_upgrade_required，且绝不排队下发
+    const oldDevRec = await hub.owner.post("/api/v1/devices", { name: "old-mac", id: "old-mac" });
+    const oldDevClient = new GatewayClient(hub.baseUrl, { token: oldDevRec.token });
+    await oldDevClient.syncDevice(
+      "old-mac",
+      [{ key: "t3-pro", name: "Old T3 Pro", platform: "t3", metadata: {} }],
+      { platform: "darwin", capabilities: { remote_settings_enabled: true } }
+    );
+    await assert.rejects(
+      () =>
+        hub.owner.post("/api/v1/devices/old-mac/settings", {
+          worker_transcript_excerpts: { worker_key: "t3-pro", enabled: false },
+        }),
+      (err) => err.status === 409 && err.code === "device_upgrade_required"
+    );
+    assert.deepEqual(hub.rt.broker.consumeDeviceSettingsApply("old-mac"), []);
+
+    // 5) Hub 路由层对非法载荷返回 400（含 { toString: 1 } 与 EXEC_CONTROL_KEYS，绝不 500）
     for (const badBody of [
       { worker_transcript_excerpts: { worker_key: { toString: 1 }, enabled: true } },
       { worker_enabled: { worker_key: { toString: 1 }, enabled: true } },
@@ -387,7 +404,7 @@ test("PR3-B3 device-drawer 5 态渲染与 local-node-panel 默认开启文案校
     json: async () => ({ ok: true, report: null }),
   });
   try {
-    const renderWith = ({ online, remoteEnabled, supportsToggle, transcriptVal, workerKey = "t3", workerKind = undefined }) => {
+    const renderWith = ({ online, remoteEnabled, supportsToggle, transcriptVal, workerKey = "t3", workerKind = undefined, platform = undefined, preset = undefined }) => {
       clearDeviceDrawerCache();
       store.state = {
         devices: [
@@ -412,6 +429,8 @@ test("PR3-B3 device-drawer 5 态渲染与 local-node-panel 默认开启文案校
             worker_key: workerKey,
             name: workerKey,
             enabled: true,
+            ...(platform !== undefined ? { platform } : {}),
+            ...(preset !== undefined ? { preset } : {}),
             metadata: {
               ...(workerKind ? { worker_kind: workerKind } : {}),
               ...(transcriptVal !== undefined ? { save_transcript_excerpts: transcriptVal } : {}),
@@ -461,6 +480,16 @@ test("PR3-B3 device-drawer 5 态渲染与 local-node-panel 默认开启文案校
     assert.equal(hScript.includes("data-device-transcript-row"), false);
     const hClaude = renderWith({ online: true, remoteEnabled: true, supportsToggle: true, transcriptVal: undefined, workerKey: "claude" });
     assert.equal(hClaude.includes("data-device-transcript-row"), false);
+
+    // P1-1 回归：
+    // (a) 老设备（无 supports_worker_transcript_toggle）仅有 platform: "t3"（Hub 序列化无 preset）应展示「需升级」并禁用按钮
+    const hOldPlatform = renderWith({ online: true, remoteEnabled: true, supportsToggle: undefined, transcriptVal: undefined, workerKey: "t3-pro", platform: "t3" });
+    assert.ok(hOldPlatform.includes("data-device-transcript-row=\"t3-pro\""));
+    assert.ok(hOldPlatform.includes("需升级"));
+    assert.ok(/data-device-transcript-toggle="t3-pro"[^>]*disabled/.test(hOldPlatform));
+    // (b) 已升级新设备（supports_worker_transcript_toggle: true）上的非标准 key（未上报布尔字段）不得渲染幽灵留痕行
+    const hCustomNew = renderWith({ online: true, remoteEnabled: true, supportsToggle: true, transcriptVal: undefined, workerKey: "my-custom", platform: "t3", preset: "t3" });
+    assert.equal(hCustomNew.includes("data-device-transcript-row"), false);
 
     // local-node-panel 文案
     const panelSrc = fs.readFileSync(path.join(process.cwd(), "src/web/components/local-node-panel.js"), "utf8");

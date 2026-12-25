@@ -13,6 +13,7 @@ const SETTINGS_ERROR_TEXT = {
   invalid_payload: "设置参数格式不合法",
   worker_not_found: "找不到指定的本机 Worker",
   not_t3_worker: "该工具不是 T3 Worker，不支持此设置",
+  device_upgrade_required: "该电脑客户端版本较旧，不支持远程修改执行过程留痕开关，请先在该电脑运行 ah update 升级",
   write_failed: "写入本机配置失败",
   apply_failed: "应用设备设置失败",
 };
@@ -57,14 +58,16 @@ function isMacDevice(dev) {
   return dev?.platform === "darwin" || /darwin|mac/i.test(String(dev?.os_info || ""));
 }
 
-function isT3DeviceWorker(w) {
+function isT3DeviceWorker(w, cap) {
   if (!w || typeof w !== "object") return false;
   if (w.metadata?.worker_kind === "script") return false;
   if (typeof w.metadata?.save_transcript_excerpts === "boolean") return true;
-  if (w.metadata?.worker_kind) return false;
+  // 已升级新设备以服务端上报布尔字段为唯一权威，避免对非标准 key 自定义工具渲染幽灵禁用行。
+  if (cap?.supports_worker_transcript_toggle === true || w.metadata?.worker_kind) return false;
   const key = String(w.worker_key || "").trim().toLowerCase();
+  const platform = String(w.platform || "").trim().toLowerCase();
   const preset = String(w.preset || "").trim().toLowerCase();
-  return key === "t3" || preset === "t3";
+  return key === "t3" || platform === "t3" || preset === "t3";
 }
 
 function renderT3TranscriptControl(w, { dev, cap, remoteEnabled }) {
@@ -312,7 +315,7 @@ export function renderDeviceDrawer(root, refreshFn) {
                           ${w.enabled !== false ? "停用" : "启用"}
                         </button>
                       </div>
-                      ${isT3DeviceWorker(w) ? renderT3TranscriptControl(w, { dev, cap, remoteEnabled }) : ""}
+                      ${isT3DeviceWorker(w, cap) ? renderT3TranscriptControl(w, { dev, cap, remoteEnabled }) : ""}
                     </div>
                   `
                     )
