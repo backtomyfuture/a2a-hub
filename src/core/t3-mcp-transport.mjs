@@ -54,12 +54,12 @@ const AUTO_UNSUPPORTED_PARAM_CODES = new Set([
   "schema_validation_error",
   "-32602",
 ]);
-// 严格要求 "mode" 是被拒绝的主语（例如 Invalid mode "auto" / Unsupported mode: auto / mode must be one of ...），
-// 绝不误命中 "Invalid threadId in auto mode" 或 "unexpected provider failure in mode \"auto\""。
+const GENERIC_MCP_ERROR_CODES = new Set(["", "t3_mcp_tool_error", "t3_mcp_rpc_error"]);
+// 严格要求独立词边界的 "mode"（杜绝误匹配 model）且仅匹配否定语义（杜绝误匹配肯定句 is valid）。
 const AUTO_STRUCTURED_MODE_REJECT_RE =
-  /(?:(?:invalid|unsupported|unknown|unexpected)\s+(?:enum\s+)?(?:value\s+(?:for|of)\s+)?["'`]?mode["'`]?|["'`]?mode["'`]?\s*(?:[:=]\s*["'`]?auto["'`]?\s*)?(?:is\s+(?:not\s+)?(?:supported|valid|allowed)|must\s+be\s+one\s+of|not\s+one\s+of))/i;
+  /(?:(?:invalid|unsupported|unknown|unexpected)\s+(?:enum\s+)?(?:value\s+(?:for|of)\s+)?["'`]?(?<![A-Za-z0-9_])mode(?![A-Za-z0-9_])["'`]?|["'`]?(?<![A-Za-z0-9_])mode(?![A-Za-z0-9_])["'`]?\s*(?:[:=]\s*["'`]?auto["'`]?\s*)?(?:is\s+(?:not\s+(?:supported|valid|allowed)|unsupported|invalid|disallowed)|must\s+be\s+one\s+of|not\s+one\s+of))/i;
 const AUTO_TEXT_ONLY_MODE_REJECT_RE =
-  /\b(?:unsupported|invalid|unknown)\s+mode\s*[:=]?\s*["'`]?auto["'`]?\b|\bmode\s*[:=]\s*["'`]?auto["'`]?\s+is\s+(?:not\s+supported|unsupported|invalid)\b|\binvalid\s+enum\s+value\s+for\s+["'`]?mode["'`]?\b/i;
+  /(?<![A-Za-z0-9_])(?:unsupported|invalid|unknown)\s+mode(?![A-Za-z0-9_])\s*[:=]?\s*["'`]?auto["'`]?\b|(?<![A-Za-z0-9_])mode(?![A-Za-z0-9_])\s*[:=]\s*["'`]?auto["'`]?\s+is\s+(?:not\s+supported|unsupported|invalid|disallowed)\b|\binvalid\s+enum\s+value\s+for\s+["'`]?(?<![A-Za-z0-9_])mode(?![A-Za-z0-9_])["'`]?\b/i;
 const STEER_UNSUPPORTED_FALLBACK_CODES = new Set([
   "thread_not_sendable",
   "steer_not_supported",
@@ -95,6 +95,8 @@ function isNoSteerableRunError(err) {
   if (lowerCode === "no_steerable_run" || lowerCode === "threadmanagementnosteerablerunerror") return true;
   const name = String(err?.name || "").toLowerCase();
   if (name === "threadmanagementnosteerablerunerror") return true;
+  // 文案兜底仅在通用 MCP 容器码/无专用码时生效，防止 upstream_error/invalid_params 等具体码被文案误判。
+  if (!GENERIC_MCP_ERROR_CODES.has(lowerCode)) return false;
   const msg = String(err?.message || "");
   return /ThreadManagementNoSteerableRunError|has no running turn that can be (?:steered|restarted)/i.test(msg);
 }
@@ -111,7 +113,8 @@ function isAutoModeUnsupportedError(err) {
   if (AUTO_UNSUPPORTED_PARAM_CODES.has(code) || AUTO_UNSUPPORTED_PARAM_CODES.has(rpcCode)) {
     return AUTO_STRUCTURED_MODE_REJECT_RE.test(msg);
   }
-  // 无结构化参数错误码时，仅在文案明确拒绝 mode=auto 枚举时作为补充判据。
+  // 仅当无专用错误码（通用容器码）时才允许文案补充判据，upstream_error/mystery_tool_error 一律返回 false。
+  if (!GENERIC_MCP_ERROR_CODES.has(code)) return false;
   return AUTO_TEXT_ONLY_MODE_REJECT_RE.test(msg);
 }
 
@@ -1451,9 +1454,8 @@ export class T3McpTransport {
     }
   }
 
-  async _handleSteerPostCancel(threadId, delivery, runId) {
-    const isCanceled = Boolean(this.interruptReason || this.waitAbort.signal.aborted);
-    if (!isCanceled) return null;
+  // 仅在调用方已同步判定取消后才进入本异步补偿函数，确保未取消主路径零 await 让出微任务。
+  async _compensateAfterCancel(threadId, delivery, runId) {
     if (runId && (delivery === "started" || delivery === "restarted" || delivery === "queued" || !delivery)) {
       await this._compensateInterruptRun(threadId, runId, this.interruptReason || "canceled during steer");
     }
@@ -1509,8 +1511,9 @@ export class T3McpTransport {
       );
       const delivery = String(queued?.delivery || "").trim();
       const runId = String(queued?.runId || "").trim();
-      const canceledRes = await this._handleSteerPostCancel(threadId, delivery || "queued", runId);
-      if (canceledRes) return canceledRes;
+      if (this.interruptReason || this.waitAbort.signal.aborted) {
+        return await this._compensateAfterCancel(threadId, delivery || "queued", runId);
+      }
       if (delivery) return this._applySteerDelivery(delivery, runId, { read: queued?.read });
       if (runId) return this._applySteerDelivery("queued", runId);
       return { delivered: false, status: "unknown", reason: "steer_unconfirmed" };
@@ -1540,8 +1543,9 @@ export class T3McpTransport {
       );
       const delivery = String(steered?.delivery || "").trim();
       const runId = String(steered?.runId || "").trim();
-      const canceledRes = await this._handleSteerPostCancel(threadId, delivery, runId);
-      if (canceledRes) return canceledRes;
+      if (this.interruptReason || this.waitAbort.signal.aborted) {
+        return await this._compensateAfterCancel(threadId, delivery, runId);
+      }
       return this._applySteerDelivery(delivery, runId, { read: steered?.read });
     } catch (err) {
       if (this.interruptReason || this.waitAbort.signal.aborted) {
@@ -1577,8 +1581,9 @@ export class T3McpTransport {
       );
       const delivery = String(restarted?.delivery || "").trim();
       const nextRunId = String(restarted?.runId || "").trim();
-      const canceledRes = await this._handleSteerPostCancel(threadId, delivery || "restarted", nextRunId);
-      if (canceledRes) return canceledRes;
+      if (this.interruptReason || this.waitAbort.signal.aborted) {
+        return await this._compensateAfterCancel(threadId, delivery || "restarted", nextRunId);
+      }
       if (delivery === "restarted" || delivery === "started" || delivery === "queued" || delivery === "steered") {
         return this._applySteerDelivery(delivery, nextRunId, {
           forceVia: delivery === "restarted" ? "restart" : "",
@@ -1631,8 +1636,9 @@ export class T3McpTransport {
       );
       const delivery = String(sent?.delivery || "").trim();
       const runId = String(sent?.runId || "").trim();
-      const canceledRes = await this._handleSteerPostCancel(threadId, delivery, runId);
-      if (canceledRes) return canceledRes;
+      if (this.interruptReason || this.waitAbort.signal.aborted) {
+        return await this._compensateAfterCancel(threadId, delivery, runId);
+      }
       return this._applySteerDelivery(delivery, runId, { read: sent?.read });
     } catch (err) {
       if (this.interruptReason || this.waitAbort.signal.aborted) {

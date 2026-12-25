@@ -1190,3 +1190,95 @@ test("PR1-P2-1 & P2-3: queued 缺 runId 标记 tracked:false；hasPendingRequest
     }
   }
 });
+
+test("PR1-R2: P0-1 严格错误码边界（杜绝 model/is valid/非通用码文案误判）与 P1-4 零 await 同步取消核查", async () => {
+  // 1) auto 阶段严禁误判回退或误判 failed
+  const autoMustBeUnknown = [
+    Object.assign(new Error("provider failure: unsupported mode: auto"), { code: "upstream_error" }),
+    Object.assign(new Error("ThreadManagementNoSteerableRunError"), { code: "upstream_error" }),
+    Object.assign(new Error("Invalid threadId; mode: auto is valid"), { code: "invalid_params" }),
+    Object.assign(new Error("Invalid model in auto mode"), { code: "invalid_params" }),
+  ];
+  for (const err of autoMustBeUnknown) {
+    const { calls, transport } = mkTransport({
+      t3_thread_send: async () => { throw err; },
+    });
+    transport.activeThreadId = "thr_r2";
+    transport.currentRunId = "run_1";
+    const res = await transport.steer("msg", { steerId: "r2_auto" });
+    assert.equal(res.delivered, false, err.message);
+    assert.equal(res.status, "unknown", `应返 unknown 而非 ${res.status}: ${err.message}`);
+    assert.deepEqual(calls.map((c) => c.args.mode), ["auto"], `不应触发回退: ${err.message}`);
+  }
+
+  // 2) restart 阶段携带非通用码且文案含 ThreadManagementNoSteerableRunError 时不得进 queue，应返 unknown
+  for (const code of ["upstream_error", "invalid_params", "mystery_tool_error"]) {
+    const { calls, transport } = mkTransport({
+      t3_thread_send: async (args) => {
+        if (args.mode === "auto") throw Object.assign(new Error('Invalid mode "auto"'), { code: "invalid_mode" });
+        if (args.mode === "steer") throw Object.assign(new Error("busy"), { code: "thread_not_sendable" });
+        if (args.mode === "restart") {
+          throw Object.assign(new Error("ThreadManagementNoSteerableRunError wrapped"), { code });
+        }
+        throw new Error(`should not reach queue for code=${code}`);
+      },
+    });
+    transport.activeThreadId = "thr_r2r";
+    transport.currentRunId = "run_1";
+    const res = await transport.steer("msg", { steerId: `r2_rst_${code}` });
+    assert.equal(res.delivered, false, code);
+    assert.equal(res.status, "unknown", code);
+    assert.deepEqual(calls.map((c) => c.args.mode), ["auto", "steer", "restart"], code);
+  }
+
+  // 3) P1-4: 确定性复现 RPC resolve 与微任务 interrupt 交错：
+  //    旧代码因 await _handleSteerPostCancel 让出一次微任务，导致 interrupt 在 currentRunId=run_1 时执行，
+  //    随后 steer 恢复又把 currentRunId 写成 B 并返回 delivered:true，彻底漏发对 B 的补偿中止。
+  {
+    const rpcDeferred = deferred();
+    const { calls, transport } = mkTransport({
+      t3_thread_send: async () => rpcDeferred.promise,
+    });
+    transport.activeThreadId = "thr_r2c";
+    transport.currentRunId = "run_1";
+    const steerP = transport.steer("race with microtask cancel", { steerId: "r2_cancel" });
+    // 在同一个同步 tick 内先 resolve RPC，再立刻 queueMicrotask 触发 interrupt：
+    // 若 steer 在 RPC 恢复后有任何多余 await，interrupt 就会抢先插队并导致漏发补偿！
+    rpcDeferred.resolve({ threadId: "thr_r2c", runId: "run_micro_cancel_B", delivery: "started" });
+    queueMicrotask(() => {
+      void transport.interrupt("microtask cancel");
+    });
+    const sr = await steerP;
+    await new Promise((r) => setTimeout(r, 10));
+    if (sr.delivered) {
+      assert.equal(transport.currentRunId, "run_micro_cancel_B");
+    } else {
+      assert.equal(sr.status, "too_late");
+      assert.equal(sr.reason, "interrupted");
+      assert.equal(transport.currentRunId, "run_1");
+      assert.ok(
+        calls.some((c) => c.name === "t3_thread_interrupt" && c.args.runId === "run_micro_cancel_B"),
+        "必须对迟到的 run_micro_cancel_B 发起补偿中止"
+      );
+    }
+    // 反向顺序也必须确定性补偿中止：先 interrupt 再 resolve RPC，绝不允许 delivered:true
+    const rpcDeferred2 = deferred();
+    const { calls: calls2, transport: t2 } = mkTransport({
+      t3_thread_send: async () => rpcDeferred2.promise,
+    });
+    t2.activeThreadId = "thr_r2c2";
+    t2.currentRunId = "run_1";
+    const steerP2 = t2.steer("race 2", { steerId: "r2_cancel_2" });
+    void t2.interrupt("cancel before resolve");
+    rpcDeferred2.resolve({ threadId: "thr_r2c2", runId: "run_micro_cancel_B2", delivery: "started" });
+    const sr2 = await steerP2;
+    assert.equal(sr2.delivered, false);
+    assert.equal(sr2.status, "too_late");
+    assert.equal(sr2.reason, "interrupted");
+    assert.equal(t2.currentRunId, "run_1");
+    assert.ok(
+      calls2.some((c) => c.name === "t3_thread_interrupt" && c.args.runId === "run_micro_cancel_B2"),
+      "已取消后 resolve 的 B2 必须补偿中止"
+    );
+  }
+});
