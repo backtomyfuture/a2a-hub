@@ -481,6 +481,40 @@ test("Suite C-9: readNodeAppEnvState 检测进程环境变量覆写；describeNo
     // 修改旧别名 AH_REMOTE_WORKSPACE_EDIT 时，若进程级规范键 AH_REMOTE_DEVICE_SETTINGS 已设置，必须检出覆写
     const aliasPatch = patchNodeAppEnv(dir, { AH_REMOTE_WORKSPACE_EDIT: "1" }, { source: "local", processEnv: procEnv });
     assert.deepEqual(aliasPatch.overridden_by_env, ["AH_REMOTE_WORKSPACE_EDIT"]);
+
+    // Issue #233 (S13-1)：兜底敏感键按环境变量下划线词段匹配，非后缀形态同样屏蔽明文且不误伤非下划线词根
+    const probeEnv = {
+      AH_WEBHOOK_URL: "https://hooks.example.test/SUPER_SECRET_WH_URL",
+      AH_REFRESH_TOKEN_VALUE: "refresh_secret_val_999",
+      AH_COOKIE_JAR: "sid=cookie_jar_secret_888",
+      AH_API_KEY_STORE: "ak_store_secret_777",
+      AH_BARK_URL_BACKUP: "https://bark.example.test/SUPER_SECRET_BACKUP",
+      AH_TOKENIZER: "cl100k_base",
+    };
+    const probeDesc = describeNodeEnvKeys(dir, Object.keys(probeEnv), { processEnv: probeEnv });
+    for (const k of [
+      "AH_WEBHOOK_URL",
+      "AH_REFRESH_TOKEN_VALUE",
+      "AH_COOKIE_JAR",
+      "AH_API_KEY_STORE",
+      "AH_BARK_URL_BACKUP",
+    ]) {
+      assert.equal(probeDesc[k].sensitive, true, `${k} 应判为敏感键`);
+      assert.equal(probeDesc[k].configured, true);
+      assert.equal(probeDesc[k].value, null, `${k} 不得泄露明文`);
+    }
+    assert.equal(probeDesc.AH_TOKENIZER.sensitive, false, "非下划线词根 AH_TOKENIZER 不得被误判敏感");
+    assert.equal(probeDesc.AH_TOKENIZER.value, "cl100k_base");
+    const probeJson = JSON.stringify(probeDesc);
+    for (const secretVal of [
+      probeEnv.AH_WEBHOOK_URL,
+      probeEnv.AH_REFRESH_TOKEN_VALUE,
+      probeEnv.AH_COOKIE_JAR,
+      probeEnv.AH_API_KEY_STORE,
+      probeEnv.AH_BARK_URL_BACKUP,
+    ]) {
+      assert.equal(probeJson.includes(secretVal), false, `序列化输出不得含明文: ${secretVal}`);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
