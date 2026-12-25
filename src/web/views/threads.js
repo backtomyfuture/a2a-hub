@@ -81,6 +81,7 @@ let sidebarScrollByView = { all: 0, active: 0, pending: 0, abnormal: 0 };
 let lastRenderedFilter = "all";
 let lastDetailContextId = "";
 let activeContainerRef = null;
+let activeRefreshFn = null;
 let liveRefreshTimer = null;
 let pendingLiveAllRefresh = false;
 let pendingLiveAttentionRefresh = false;
@@ -238,6 +239,7 @@ export function resetThreadsViewState() {
   lastDetailContextId = "";
   wasInactiveOnThreads = false;
   activeContainerRef = null;
+  activeRefreshFn = null;
   detailErrorState = { contextId: "", message: "" };
   isSearchComposing = false;
   store.threadSearch = "";
@@ -1640,6 +1642,7 @@ export function renderThreadsView(container, refreshFn, { reentered = false } = 
   const s = store.state;
   if (!s) return;
   activeContainerRef = container;
+  activeRefreshFn = typeof refreshFn === "function" ? refreshFn : activeRefreshFn;
   const needRevalidateDetail = Boolean(reentered || wasInactiveOnThreads);
   wasInactiveOnThreads = false;
 
@@ -1900,6 +1903,58 @@ function handlePendingSearchScroll(container, detail, vm) {
   }
 }
 
+function refreshListsAfterMutation() {
+  const jobs = [];
+  if (typeof api.listThreads === "function") {
+    if (allListState.loading || allListState.loadingMore) {
+      allListState.dirtyDuringLoad = true;
+    } else if (allListState.loaded) {
+      jobs.push(loadAllWindow(allListState.windowSize, { isLoadMore: false, resetOlder: true }));
+    }
+    if (attentionListState.loading || attentionListState.loadingMore) {
+      attentionListState.dirtyDuringLoad = true;
+    } else if (attentionListState.loaded) {
+      jobs.push(loadAttentionBatch({ append: false }));
+    }
+  }
+  return Promise.all(jobs);
+}
+
+function buildTaskCancelConfirmMessage({ state = "", kind = "", isWorkflow = false } = {}) {
+  if (kind === "subtask") {
+    return state === "submitted"
+      ? "确认跳过此节点吗？将取消该成员排队中的任务。"
+      : "确认跳过此节点吗？将取消该成员当前执行中的任务。";
+  }
+  if (isWorkflow) {
+    return "确认取消该成员的当前任务吗？若同步骤有其他成员，待其余成员完成后流程会暂停供你选择重试、跳过或终止。";
+  }
+  if (state === "submitted") {
+    return "确认取消这个排队中的任务吗？取消后不会再派给对方执行。";
+  }
+  if (state === "input-required") {
+    return "确认取消这个等待回复的任务吗？";
+  }
+  if (state === "auth-required") {
+    return "确认取消这个等待审批的任务吗？取消后不会再执行。";
+  }
+  return "确认取消这个正在处理的任务吗？";
+}
+
+async function cancelThreadFallback(cid, reason) {
+  if (typeof api.cancelThread === "function") {
+    return await api.cancelThread(cid, reason);
+  }
+  const res = typeof api.getThread === "function" ? await api.getThread(cid) : null;
+  const active = (res?.thread?.tasks || []).filter(
+    (t) => t && !["completed", "failed", "canceled", "rejected"].includes(t.state)
+  );
+  for (const t of active) {
+    await api.cancelTask(t.id, reason);
+  }
+  return { ok: true, canceled_count: active.length };
+}
+
 function bindSidebarListBodyEvents(scopeEl) {
   if (!scopeEl) return;
   scopeEl.querySelectorAll("[data-select-thread]").forEach((el) => {
@@ -1919,6 +1974,54 @@ function bindSidebarListBodyEvents(scopeEl) {
         resetDetailLoadState({ bumpSeq: true });
         lastDetailContextId = cid;
         setState({ selectedThreadId: cid, selectedThreadDetail: null });
+      }
+    });
+  });
+
+  scopeEl.querySelectorAll("[data-list-cancel-thread]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (btn.disabled) return;
+      const cid = btn.getAttribute("data-list-cancel-thread");
+      if (!cid) return;
+      const kind = btn.getAttribute("data-list-cancel-kind") || "task";
+      const phase = btn.getAttribute("data-list-cancel-phase") || "active";
+      const wfId = btn.getAttribute("data-list-cancel-wf") || "";
+      const coordRootId = btn.getAttribute("data-list-cancel-coord-root") || "";
+      const confirmMsg =
+        kind === "coordinator"
+          ? "确认停止负责人协作并取消全部在途任务吗？"
+          : kind === "workflow"
+            ? "确认终止这项协作流程吗？"
+            : phase === "queued"
+              ? "确认取消这个排队中的任务吗？取消后不会再派给对方执行。"
+              : "确认取消这项进行中的任务吗？";
+      if (!confirm(confirmMsg)) return;
+      btn.disabled = true;
+      try {
+        if (kind === "coordinator") {
+          await api.stopCoordinator(cid, {
+            ...(coordRootId ? { root_task_id: coordRootId } : {}),
+            reason: "在任务列表手动停止",
+          });
+          showToast("已停止协作");
+        } else if (kind === "workflow" && wfId) {
+          await api.cancelWorkflow(wfId, "在任务列表终止流程");
+          showToast("已终止流程");
+        } else {
+          await cancelThreadFallback(cid, "在任务列表取消任务");
+          showToast("任务已取消");
+        }
+        const jobs = [refreshListsAfterMutation()];
+        if (store.selectedThreadId === cid) {
+          jobs.push(fetchThreadDetail(cid, { preserveErrorOnFail: true }));
+        }
+        await Promise.all(jobs);
+        await activeRefreshFn?.();
+      } catch (err) {
+        showToast(err?.message || "取消失败", true);
+      } finally {
+        if (btn.isConnected !== false) btn.disabled = false;
       }
     });
   });
@@ -2136,7 +2239,10 @@ function bindSidebarEvents(container) {
 function bindDetailEvents(container, detail, vm, refreshFn) {
   const cid = detail.context_id;
   const reloadThreadAndState = async () => {
-    await fetchThreadDetail(cid, { preserveErrorOnFail: false });
+    await Promise.all([
+      fetchThreadDetail(cid, { preserveErrorOnFail: false }),
+      refreshListsAfterMutation(),
+    ]);
     await refreshFn?.();
   };
 
@@ -2290,6 +2396,7 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
       reloadFn: reloadThreadAndState,
       filesMap: replyPendingFiles,
       cancelMessage: "在任务记录页取消任务",
+      confirmActionCardCancel: true,
       denyDefaultNote: "拒绝",
     });
   }
@@ -2339,20 +2446,56 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
     });
   });
 
-  // 过程节点行中的「跳过此节点」（排除已在 actionZoneEl 绑定的按钮，并增加二次确认防误触）
+  // 详情头部批量取消（并行扇出等多条未结束直派任务）
+  container.querySelectorAll("[data-cancel-thread]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (btn.disabled) return;
+      const targetCid = btn.getAttribute("data-cancel-thread") || cid;
+      const cnt = Number(btn.getAttribute("data-cancel-thread-count") || 0);
+      const confirmMsg =
+        cnt > 1
+          ? `确认取消这 ${cnt} 个未结束的任务吗？取消后将不再继续执行。`
+          : "确认取消这项记录中的所有未结束任务吗？取消后将不再继续执行。";
+      if (!confirm(confirmMsg)) return;
+      btn.disabled = true;
+      try {
+        await cancelThreadFallback(targetCid, "在任务记录页取消全部任务");
+        showToast("已取消全部未结束任务");
+        await reloadThreadAndState();
+      } catch (err) {
+        showToast(err?.message || "取消失败", true);
+      } finally {
+        if (btn.isConnected !== false) btn.disabled = false;
+      }
+    });
+  });
+
+  // 详情头部「取消任务」及过程节点行「取消 / 跳过此节点」（排除已在 actionZoneEl 绑定的按钮，并增加二次确认防误触）
   container.querySelectorAll("[data-cancel-task]").forEach((btn) => {
     if (actionZoneEl && actionZoneEl.contains(btn)) return;
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
+      if (btn.disabled) return;
       const tid = btn.getAttribute("data-cancel-task");
       if (!tid) return;
-      if (!confirm("确认跳过此节点吗？将取消该成员当前执行中的任务。")) return;
+      const state = btn.getAttribute("data-cancel-task-state") || "";
+      const kind = btn.getAttribute("data-cancel-task-kind") || "";
+      const isWf = btn.getAttribute("data-cancel-task-wf") === "1";
+      const confirmMsg = buildTaskCancelConfirmMessage({ state, kind, isWorkflow: isWf });
+      if (!confirm(confirmMsg)) return;
+      btn.disabled = true;
       try {
-        await api.cancelTask(tid, "在任务记录页跳过该节点");
-        showToast("已跳过此节点");
+        await api.cancelTask(
+          tid,
+          kind === "subtask" ? "在任务记录页跳过该节点" : "在任务记录页取消任务"
+        );
+        showToast(kind === "subtask" ? "已跳过此节点" : "任务已取消");
         await reloadThreadAndState();
       } catch (err) {
-        showToast(err?.message || "跳过节点失败", true);
+        showToast(err?.message || (kind === "subtask" ? "跳过节点失败" : "取消任务失败"), true);
+      } finally {
+        if (btn.isConnected !== false) btn.disabled = false;
       }
     });
   });

@@ -246,7 +246,7 @@ export function bindTaskActionEvents(
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const id = btn.getAttribute("data-cancel-task");
-      if (confirmActionCardCancel && btn.closest(".action-card") && !confirm("确认取消这个等待回复的任务吗？")) {
+      if (confirmActionCardCancel && btn.closest?.(".action-card, .tr-action-card") && !confirm("确认取消这个等待回复的任务吗？")) {
         return;
       }
       void runTaskActionLocked(btn, async () => {

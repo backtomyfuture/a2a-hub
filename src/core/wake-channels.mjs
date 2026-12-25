@@ -845,6 +845,14 @@ export class WakeChannelScheduler {
       return;
     }
 
+    if (event.type === "task.canceled" && event.agentId) {
+      const ag = this.store?.getAgent?.(event.agentId);
+      if (!ag || !this._hasPendingWork(ag).hasWork) {
+        this.cancelPostReceiptRecheck(event.agentId);
+      }
+      return;
+    }
+
     if (event.type === "task.created" && event.state === "submitted" && event.agentId) {
       void this.evaluateAndWake(event.agentId, {
         trigger: "worker_task",

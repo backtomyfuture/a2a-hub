@@ -401,7 +401,7 @@ function restoreDraftsAndFocus(container, snap, { pollConnected = true } = {}) {
 function applyActionDisabledState(container, { pollConnected = true } = {}) {
   const disconnected = !pollConnected;
   container.querySelectorAll(
-    "[data-decide-approve], [data-decide-deny], [data-quick-reply-task], [data-reply-form] button[type=\"submit\"], [data-wf-confirm], [data-wf-send-back], [data-wf-retry], [data-wf-skip], [data-retry-task], [data-resolve-task]"
+    "[data-decide-approve], [data-decide-deny], [data-quick-reply-task], [data-reply-form] button[type=\"submit\"], [data-wf-confirm], [data-wf-send-back], [data-wf-retry], [data-wf-skip], [data-retry-task], [data-resolve-task], [data-cancel-task], [data-home-cancel-thread]"
   ).forEach((btn) => {
     const tid =
       btn.getAttribute("data-decide-approve") ||
@@ -409,15 +409,18 @@ function applyActionDisabledState(container, { pollConnected = true } = {}) {
       btn.getAttribute("data-quick-reply-task") ||
       btn.getAttribute("data-retry-task") ||
       btn.getAttribute("data-resolve-task") ||
+      btn.getAttribute("data-cancel-task") ||
       btn.closest?.("[data-reply-form]")?.getAttribute?.("data-reply-form") ||
       "";
-    const busy = tid && (
-      homeInFlightKeys.has(`auth:${tid}`) ||
-      homeInFlightKeys.has(`reply:${tid}`) ||
-      homeInFlightKeys.has(`retry:${tid}`) ||
-      homeInFlightKeys.has(`resolve:${tid}`) ||
-      homeInFlightKeys.has(`cancel:${tid}`)
-    );
+    const homeCid = btn.getAttribute("data-home-cancel-thread") || "";
+    const busy =
+      (tid &&
+        (homeInFlightKeys.has(`auth:${tid}`) ||
+          homeInFlightKeys.has(`reply:${tid}`) ||
+          homeInFlightKeys.has(`retry:${tid}`) ||
+          homeInFlightKeys.has(`resolve:${tid}`) ||
+          homeInFlightKeys.has(`cancel:${tid}`))) ||
+      (homeCid && homeInFlightKeys.has(`cancel-thread:${homeCid}`));
     const shouldDisable = Boolean(disconnected || busy);
     btn.disabled = shouldDisable;
     if (disconnected && !btn.getAttribute("data-orig-title")) {
@@ -749,6 +752,7 @@ function renderTodoBlockingItem(task, agentMap) {
       <div class="hm-todo-reason">${escapeHtml(task._blocking_reason || "当前目标暂时无法执行")}</div>
       <div class="hm-todo-actions-row">
         <button type="button" class="btn btn-secondary btn-sm" data-focus-agent="${escapeHtml(task.to_agent_id)}">检查助手</button>
+        <button type="button" class="btn btn-danger btn-sm" data-cancel-task="${escapeHtml(task.id)}" data-cancel-task-state="${escapeHtml(task.state || "")}">取消任务</button>
       </div>
     </div>
   `;
@@ -887,21 +891,39 @@ function renderProgressSection(inProgress, state, agentMap) {
             const prog = getLatestProgressSnippet(item.context_id, activeTasks);
             const schemaErr = getSchemaFailWarning(item.context_id, activeTasks);
             const subline = formatRowSubline(item, prog || item.subtitle);
+            const cancelBtnHtml = item.canCancel
+              ? `<button
+                  type="button"
+                  class="hm-row-cancel-btn"
+                  data-home-cancel-thread="${escapeHtml(item.context_id)}"
+                  data-home-cancel-kind="${escapeHtml(item.cancelKind || "task")}"
+                  data-home-cancel-phase="${escapeHtml(item.cancelPhase || "active")}"${
+                    item.cancelWorkflowId ? ` data-home-cancel-wf="${escapeHtml(item.cancelWorkflowId)}"` : ""
+                  }${
+                    item.cancelCoordRootId ? ` data-home-cancel-coord-root="${escapeHtml(item.cancelCoordRootId)}"` : ""
+                  }
+                  title="${escapeHtml(item.cancelTitle || "取消任务")}"
+                  aria-label="${escapeHtml(`${item.cancelLabel || "取消"}：${item.title || item.context_id}`)}"
+                >${escapeHtml(item.cancelLabel || "取消")}</button>`
+              : "";
             return `
-              <button type="button" class="hm-row" data-view-thread="${escapeHtml(item.context_id)}">
-                ${agentAvatar(ag || { id: firstAgId }, { size: "sm" })}
-                <span class="hm-row-main">
-                  <span class="hm-row-title-line">
-                    <span class="hm-row-title truncate">${escapeHtml(item.title)}</span>
-                    ${schemaErr ? `<span class="pill pill-danger" title="${escapeHtml(redactSensitiveDisplayText(schemaErr))}">结果格式不符合要求</span>` : ""}
+              <div class="hm-row-item">
+                <button type="button" class="hm-row" data-view-thread="${escapeHtml(item.context_id)}">
+                  ${agentAvatar(ag || { id: firstAgId }, { size: "sm" })}
+                  <span class="hm-row-main">
+                    <span class="hm-row-title-line">
+                      <span class="hm-row-title truncate">${escapeHtml(item.title)}</span>
+                      ${schemaErr ? `<span class="pill pill-danger" title="${escapeHtml(redactSensitiveDisplayText(schemaErr))}">结果格式不符合要求</span>` : ""}
+                    </span>
+                    <span class="hm-row-sub truncate">${escapeHtml(subline)}</span>
                   </span>
-                  <span class="hm-row-sub truncate">${escapeHtml(subline)}</span>
-                </span>
-                <span class="hm-row-meta">
-                  <span class="status-dot is-run"></span>
-                  <span>${escapeHtml(formatRelativeTime(item.updated_at))}</span>
-                </span>
-              </button>
+                  <span class="hm-row-meta">
+                    <span class="status-dot is-run"></span>
+                    <span>${escapeHtml(formatRelativeTime(item.updated_at))}</span>
+                  </span>
+                </button>
+                ${cancelBtnHtml}
+              </div>
             `;
           })
           .join("")}
@@ -1332,11 +1354,64 @@ function bindHomeEvents(container, refreshFn, vm) {
     });
   });
 
+  container.querySelectorAll("[data-home-cancel-thread]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation?.();
+      const cid = btn.getAttribute("data-home-cancel-thread");
+      if (!cid) return;
+      const kind = btn.getAttribute("data-home-cancel-kind") || "task";
+      const phase = btn.getAttribute("data-home-cancel-phase") || "active";
+      const wfId = btn.getAttribute("data-home-cancel-wf") || "";
+      const coordRootId = btn.getAttribute("data-home-cancel-coord-root") || "";
+      const confirmMsg =
+        kind === "coordinator"
+          ? "确认停止负责人协作并取消全部在途任务吗？"
+          : kind === "workflow"
+            ? "确认终止这项协作流程吗？"
+            : phase === "queued"
+              ? "确认取消这个排队中的任务吗？取消后不会再派给对方执行。"
+              : "确认取消这项进行中的任务吗？";
+      if (!confirm(confirmMsg)) return;
+      void runHomeLockedTaskAction(container, `cancel-thread:${cid}`, async () => {
+        if (kind === "coordinator") {
+          await api.stopCoordinator(cid, {
+            ...(coordRootId ? { root_task_id: coordRootId } : {}),
+            reason: "在首页手动停止",
+          });
+          showToast("已停止协作");
+        } else if (kind === "workflow" && wfId) {
+          await api.cancelWorkflow(wfId, "在首页终止流程");
+          showToast("已终止流程");
+        } else if (typeof api.cancelThread === "function") {
+          await api.cancelThread(cid, "在首页取消任务");
+          showToast("任务已取消");
+        } else {
+          const res = typeof api.getThread === "function" ? await api.getThread(cid) : null;
+          const active = (res?.thread?.tasks || []).filter(
+            (t) => t && !["completed", "failed", "canceled", "rejected"].includes(t.state)
+          );
+          for (const t of active) {
+            await api.cancelTask(t.id, "在首页取消任务");
+          }
+          showToast("任务已取消");
+        }
+        await refreshFn?.();
+      }, refreshFn);
+    });
+  });
+
   container.querySelectorAll("[data-cancel-task]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation?.();
       const id = btn.getAttribute("data-cancel-task");
-      if (!confirm("确认取消这个等待回复的任务吗？")) return;
+      const state = btn.getAttribute("data-cancel-task-state") || "";
+      const confirmMsg =
+        state === "submitted"
+          ? "确认取消这个排队中的任务吗？取消后不会再派给对方执行。"
+          : state === "working"
+            ? "确认取消这个正在处理的任务吗？"
+            : "确认取消这个等待回复的任务吗？";
+      if (!confirm(confirmMsg)) return;
       void runHomeLockedTaskAction(container, `cancel:${id}`, async () => {
         await api.cancelTask(id, "在首页取消任务");
         homeReplyDrafts.delete(id);

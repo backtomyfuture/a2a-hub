@@ -766,7 +766,12 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
   } else if (isStopped) {
     overallStatus = "stopped";
     statusDotTone = "gray";
-    subtitle = "已停止";
+    subtitle =
+      coordStatus === "stopped"
+        ? "已停止"
+        : wfStatus === "canceled"
+          ? "已终止"
+          : "已取消";
   } else {
     overallStatus = "completed";
     statusDotTone = "green";
@@ -791,6 +796,36 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
   const isRoutineScheduled = isScheduled && (overallStatus === "completed" || overallStatus === "stopped");
   const agents = [...new Set((Array.isArray(th?.agents) ? th.agents : []).filter(Boolean))];
 
+  const hasNonTerminalWf = NON_TERMINAL_WF_STATUSES.has(wfStatus);
+  const cancelKind = isCoordActive
+    ? "coordinator"
+    : hasNonTerminalWf
+      ? "workflow"
+      : activeTaskCount > 0 || pendingCount > 0
+        ? "task"
+        : "";
+  const canCancel = Boolean(cancelKind);
+  const cancelLabel =
+    cancelKind === "coordinator"
+      ? "停止"
+      : cancelKind === "workflow"
+        ? "终止"
+        : cancelKind === "task"
+          ? "取消"
+          : "";
+  const cancelTitle =
+    cancelKind === "coordinator"
+      ? "停止协作并取消在途任务"
+      : cancelKind === "workflow"
+        ? "终止该协作流程"
+        : cancelKind === "task"
+          ? (workingCount === 0 && submittedCount > 0 ? "取消排队中的任务" : "取消任务")
+          : "";
+  const cancelPhase =
+    cancelKind === "task" && workingCount === 0 && submittedCount > 0 && pendingCount === 0
+      ? "queued"
+      : "active";
+
   return {
     context_id: th.context_id,
     title: th.title || th.context_id,
@@ -810,6 +845,13 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
     originBadges,
     isRoutineScheduled,
     isActive,
+    canCancel,
+    cancelKind,
+    cancelLabel,
+    cancelTitle,
+    cancelPhase,
+    cancelWorkflowId: cancelKind === "workflow" ? String(th?.workflow?.id || "") : "",
+    cancelCoordRootId: cancelKind === "coordinator" ? String(th?.coordinator?.root_task_id || "") : "",
     pendingCount,
     attentionFailCount,
     capacityBlockedCount,
@@ -1146,6 +1188,7 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     state: task.state,
     isActive,
     isTerminal,
+    canCancel: !isTerminal,
     isCoordinatorSubtask: isCoordinatorSubtaskVM(task),
     resolvedAt: task.resolved_at || null,
     failureInfo,
@@ -1214,6 +1257,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
   const workflowRun = detail?.workflow_run || null;
 
   const taskById = new Map(tasks.map((t) => [t.id, t]));
+  const cancelableTasks = tasks.filter((t) => !TERMINAL_STATES.has(t.state));
   const hasActiveTasks = tasks.some((t) => t.state === "working" || t.state === "submitted");
   const hasPendingTasks = tasks.some((t) => t.state === "auth-required" || t.state === "input-required");
   const hasActiveWorkflow = Boolean(workflowRun && RUNNING_WF_STATUSES.has(workflowRun.status));
@@ -1357,7 +1401,12 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     overallStatusTone = "amber";
   } else if (latestCoordinator?.status === "stopped" || workflowRun?.status === "canceled" || (tasks.length > 0 && tasks.every((t) => t.state === "canceled"))) {
     overallStatus = "stopped";
-    overallStatusLabel = "已停止";
+    overallStatusLabel =
+      latestCoordinator?.status === "stopped"
+        ? "已停止"
+        : workflowRun?.status === "canceled"
+          ? "已终止"
+          : "已取消";
     overallStatusTone = "gray";
   } else if (actionItems.some((a) => a.kind === "empty_receipt") && threadMode !== "fanout") {
     overallStatus = "needs_review";
@@ -1390,6 +1439,9 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     totalDurationMs,
     isActive,
     canDelete,
+    cancelableTasks,
+    canCancelTasks: cancelableTasks.length > 0,
+    singleCancelableTask: cancelableTasks.length === 1 ? cancelableTasks[0] : null,
     activeCoordinator,
     latestCoordinator,
     workflowRun,
@@ -1619,12 +1671,36 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       const failureItems = overallStatus === "stopped"
         ? []
         : collectFailureItems(tasks, { agentMap, controllerMap, coordinator: latestCoordinator, workflowRun });
+      const latestCanceledTask = [...tasks].reverse().find((t) => t.state === "canceled") || null;
+      const rawTaskCancelReason = String(latestCanceledTask?.error_message || "").trim();
+      const friendlyTaskCancelReason =
+        rawTaskCancelReason && rawTaskCancelReason.toLowerCase() !== "canceled"
+          ? redactSensitiveDisplayText(rawTaskCancelReason)
+          : "任务已手动取消，不会再派给成员执行。";
+      const stoppedKind =
+        latestCoordinator?.status === "stopped"
+          ? "coordinator"
+          : workflowRun?.status === "canceled"
+            ? "workflow"
+            : "task";
+      const stoppedTitle =
+        stoppedKind === "coordinator"
+          ? "协作已停止"
+          : stoppedKind === "workflow"
+            ? "流程已终止"
+            : "任务已取消";
       const cause = overallStatus === "stopped"
-        ? redactSensitiveDisplayText(latestCoordinator?.stop_reason || "协作已由机主手动停止")
+        ? (stoppedKind === "coordinator"
+            ? redactSensitiveDisplayText(latestCoordinator?.stop_reason || "协作已由机主手动停止")
+            : stoppedKind === "workflow"
+              ? redactSensitiveDisplayText(workflowRun?.error_message || "协作流程已终止")
+              : friendlyTaskCancelReason)
         : inferVerifiableFailureReason(tasks, { agentMap, controllerMap, coordinator: latestCoordinator, workflowRun });
       resultSection = {
         mode: "incomplete",
         stopped: overallStatus === "stopped",
+        stoppedKind,
+        stoppedTitle,
         cause,
         failureItems,
         partialCount: completedTasks.length,

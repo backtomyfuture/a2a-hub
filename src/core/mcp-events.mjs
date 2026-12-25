@@ -1390,6 +1390,11 @@ export class McpEventService {
         this._recheckTimers.delete(subId);
       }
       if (inboxEmpty) {
+        const ct = this._coalesceTimers.get(subId);
+        if (ct) {
+          clearTimeout(ct);
+          this._coalesceTimers.delete(subId);
+        }
         const rt = this._retryTimers.get(subId);
         if (rt) {
           clearTimeout(rt);
@@ -1931,6 +1936,12 @@ export class McpEventService {
           // 非 OAuth 路径认领时不跨 Grant 升级健康度，仅在收件箱已空时清理无意义的复查/重试定时器
           this._cancelRechecksForActor(event.agentId, { cancelRetriesIfEmpty: true });
         }
+        return;
+      }
+
+      if (type === "task.canceled") {
+        // 排队任务被取消后若收件箱已空，立即撤掉无意义的合并/复查/重试门铃定时器。
+        this._cancelRechecksForActor(event.agentId, { cancelRetriesIfEmpty: true });
         return;
       }
 
