@@ -23,6 +23,7 @@ import {
   readEnvFileCached,
   resolveClientToken,
   resolveSpecBinary,
+  resolveT3TranscriptExcerptsEnabled,
   resolveWorkerSchemaRepairConfig,
   resolveWorkerSteerMode,
   sanitizeCommandError,
@@ -936,8 +937,7 @@ export class DeviceDaemon {
       this._loadWorkersIfChanged();
     } catch {}
     const current = this.workers.find((w) => w && w.key === workerKey);
-    if (current) return current.save_transcript_excerpts === true;
-    return fallbackWorker?.save_transcript_excerpts === true;
+    return resolveT3TranscriptExcerptsEnabled(current || fallbackWorker);
   }
 
   async flushTranscriptUploads() {
@@ -946,7 +946,7 @@ export class DeviceDaemon {
   }
 
   // 终态回执确认后独立异步补写受限过程摘录：
-  // 默认关闭（worker.save_transcript_excerpts !== true）；MCP 复用已读/增量缓存结果，CLI 最多补 1 次 30 条只读查询（<=5s），
+  // T3 Worker 默认开启（可显式设 save_transcript_excerpts: false 关闭）；MCP 复用已读/增量缓存结果，CLI 最多补 1 次 30 条只读查询（<=5s），
   // 全程不延迟正式回执、续租或后续领单，任何异常仅记录不含凭据/正文的脱敏诊断。
   _scheduleTranscriptUpload({
     task,
@@ -1644,6 +1644,59 @@ export class DeviceDaemon {
                 appliedParts.push(`worker_enabled(${wk}=${enabled})`);
               }
             }
+            if (!result && validated.patch.worker_transcript_excerpts) {
+              const { worker_key: wk, enabled } = validated.patch.worker_transcript_excerpts;
+              let missing = false;
+              let notT3 = false;
+              let workerChanged = false;
+              mutateWorkersJson(
+                this.configDir,
+                (workers) => {
+                  const target = workers.find((w) => w && w.key === wk);
+                  if (!target) {
+                    missing = true;
+                    return { abort: true };
+                  }
+                  const isScript =
+                    String(target.kind || "agent").trim().toLowerCase() === "script" ||
+                    String(target.type || "").trim().toLowerCase() === "script";
+                  if (isScript || !isT3Worker(target)) {
+                    notT3 = true;
+                    return { abort: true };
+                  }
+                  const nextEnabled = Boolean(enabled);
+                  if (target.save_transcript_excerpts !== nextEnabled) {
+                    workerChanged = true;
+                  }
+                  target.save_transcript_excerpts = nextEnabled;
+                  return workers;
+                },
+                { fsImpl: this.fsImpl }
+              );
+              if (missing) {
+                result = {
+                  request_id: requestId,
+                  at: Date.now(),
+                  ok: false,
+                  code: "worker_not_found",
+                  message: `该电脑上找不到 Worker: ${wk}`,
+                  operator,
+                };
+              } else if (notT3) {
+                result = {
+                  request_id: requestId,
+                  at: Date.now(),
+                  ok: false,
+                  code: "not_t3_worker",
+                  message: "仅支持修改 T3 Worker 的执行过程留痕开关",
+                  operator,
+                };
+              } else {
+                this._workersMtime = null;
+                if (workerChanged) changedKeys.push(`worker_transcript_excerpts:${wk}`);
+                appliedParts.push(`worker_transcript_excerpts(${wk}=${enabled})`);
+              }
+            }
             if (!result) {
               result = {
                 request_id: requestId,
@@ -1809,6 +1862,7 @@ export class DeviceDaemon {
         imessage_wake_enabled: this._reportImessageWake(),
         remote_settings_enabled: Boolean(this.remoteWorkspaceEdit),
         remote_settings_source: this.remoteSettingsSource || "default",
+        supports_worker_transcript_toggle: true,
         imessage_config: {
           supported: this.platform === "darwin",
           enabled: Boolean(this.imessageWakeEnabled),
@@ -3105,7 +3159,7 @@ export class DeviceDaemon {
         if (!t3Transport) return null;
         try {
           const transcriptOn = this._isTranscriptEnabledForWorker(worker.key, worker);
-          if (!transcriptOn && !milestoneStopped && worker.save_transcript_excerpts === true) {
+          if (!transcriptOn && !milestoneStopped && resolveT3TranscriptExcerptsEnabled(worker)) {
             stopWorkingMilestones();
           }
           if (transcriptOn && typeof t3Transport.syncActivity === "function") {

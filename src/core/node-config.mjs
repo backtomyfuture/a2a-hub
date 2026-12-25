@@ -70,6 +70,7 @@ export const REMOTE_EDITABLE_ENV_KEYS = new Set([
 export const REMOTE_EDITABLE_WORKER_FIELDS = new Set([
   "enabled",
   "workspace_root",
+  "save_transcript_excerpts",
 ]);
 
 const ALIAS_TO_CANONICAL_KEY = new Map();

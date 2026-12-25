@@ -691,6 +691,13 @@ export async function handleDeviceRoutes(ctx) {
         return sendError(res, 404, `Worker 不存在: ${wk}`, "worker_not_found");
       }
     }
+    if (validated.patch.worker_transcript_excerpts) {
+      const wk = validated.patch.worker_transcript_excerpts.worker_key;
+      const agent = store.getAgent(`${devId}--${wk}`);
+      if (!agent || agent.device_id !== devId) {
+        return sendError(res, 404, `Worker 不存在: ${wk}`, "worker_not_found");
+      }
+    }
     const caps = broker.getDeviceCapabilities?.(devId) || null;
     if (caps?.remote_settings_enabled !== true) {
       return sendError(
@@ -714,6 +721,9 @@ export async function handleDeviceRoutes(ctx) {
     }
     if (validated.patch.worker_enabled) {
       changedFields.push(`worker_enabled(${validated.patch.worker_enabled.worker_key}=${validated.patch.worker_enabled.enabled})`);
+    }
+    if (validated.patch.worker_transcript_excerpts) {
+      changedFields.push(`worker_transcript_excerpts(${validated.patch.worker_transcript_excerpts.worker_key}=${validated.patch.worker_transcript_excerpts.enabled})`);
     }
     console.log(`[a2a-hub] 机主下发远程设备设置 device=${devId} request=${requestId} changes=${changedFields.join("; ")}`);
     void ctx.notifier
