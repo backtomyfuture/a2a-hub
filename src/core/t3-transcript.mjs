@@ -12,6 +12,7 @@ export const T3_TRANSCRIPT_MAX_ITEMS = 30;
 export const T3_TRANSCRIPT_WORKING_MAX_ITEMS = 10;
 export const T3_TRANSCRIPT_MAX_CHARS = 500;
 export const T3_TRANSCRIPT_BATCH_MAX_BYTES = 64 * 1024;
+export const T3_ACTIVITY_SCAN_MAX_CHARS_PER_ITEM = 800;
 export const T3_TRANSCRIPT_READ_MAX_CHARS_PER_ITEM = 4000;
 export const T3_TRANSCRIPT_BACKFILL_MAX_CHARS = 12_000;
 export const T3_TRANSCRIPT_PARTIAL_NOTICE_TEXT = "部分过程记录因截断或数量上限未完整保存";
@@ -785,7 +786,10 @@ export function normalizeServerMilestoneItems(
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       return { ok: false, code: "invalid_milestones", error: "里程碑条目必须是对象", items: [] };
     }
-    const type = String(raw.type || "").trim().toLowerCase();
+    if (typeof raw.type !== "string") {
+      return { ok: false, code: "invalid_milestones", error: "工作态仅允许提交 todo_list 或 subagent 结构化里程碑", items: [] };
+    }
+    const type = raw.type.trim().toLowerCase();
     let safeText = "";
     if (type === "todo_list") {
       const total = Number(raw.total);
@@ -803,7 +807,10 @@ export function normalizeServerMilestoneItems(
         maxChars,
       });
     } else if (type === "subagent") {
-      const status = String(raw.status || "").trim().toLowerCase();
+      if (typeof raw.status !== "string") {
+        return { ok: false, code: "invalid_milestones", error: "subagent status 无效", items: [] };
+      }
+      const status = raw.status.trim().toLowerCase();
       if (!SUBAGENT_STATUS_LABELS[status]) {
         return { ok: false, code: "invalid_milestones", error: "subagent status 无效", items: [] };
       }
@@ -856,17 +863,24 @@ function isInternalWakeNotification(entry, { knownSubagentTitles, prevRunHadDele
   const text = typeof entry?.text === "string" ? entry.text : "";
   const mDelegated = INTERNAL_WAKE_TEXT_RE.exec(text);
   if (mDelegated) {
+    // 严格要求标题命中已确认轮次派发过的 subagent，严禁误晋升历史遗留或第三方子任务完成通知。
     const wokeTitle = normalizeWakeTitle(mDelegated[1]);
-    // 若已观察到确认轮次派出的 subagent 标题，则优先精确核验；若因截断/精简未见标题，仍要求紧承已确认轮次无缺口。
-    if (knownSubagentTitles.size === 0 || !wokeTitle) return true;
-    return knownSubagentTitles.has(wokeTitle) || prevRunHadDelegation;
+    return knownSubagentTitles.size > 0 && Boolean(wokeTitle) && knownSubagentTitles.has(wokeTitle);
   }
   if (BACKGROUND_WAKE_TEXT_RE.test(text)) {
     return true;
   }
   const notifKind = String(entry?.notificationType ?? entry?.notification_type ?? entry?.source ?? "").trim().toLowerCase();
-  if (notifKind === "delegated_task" || notifKind === "background_activity" || notifKind === "subagent_finished") {
+  if (notifKind === "background_activity") {
     return true;
+  }
+  if (notifKind === "delegated_task" || notifKind === "subagent_finished") {
+    const rawExplicitTitle = entry?.title ?? entry?.taskTitle ?? entry?.task_title ?? "";
+    const explicitTitle = typeof rawExplicitTitle === "string" ? normalizeWakeTitle(rawExplicitTitle) : "";
+    if (explicitTitle) {
+      return knownSubagentTitles.size > 0 && knownSubagentTitles.has(explicitTitle);
+    }
+    return Boolean(prevRunHadDelegation);
   }
   return false;
 }
@@ -897,9 +911,12 @@ export function createT3CausalTracker({
   let cursor = Number.isInteger(startPosition) ? startPosition : -1;
   let halted = false;
   let haltReason = "";
-  let partial = false;
+  // 区分永久性不完整（分页缺口/缺 position/truncated/边界不明）与瞬态 hasMore（扫完下一页后清零）。
+  let permanentPartial = false;
+  let hasMoreRemaining = false;
   let lastRunKey = "";
   let lastRunRaw = "";
+  const isPartial = () => Boolean(permanentPartial || hasMoreRemaining);
 
   const addToPair = (rawSet, decodedSet, raw) => {
     const s = String(raw ?? "").trim();
@@ -928,9 +945,28 @@ export function createT3CausalTracker({
     const s = String(id ?? "").trim();
     if (s) ownRequestIds.add(s);
   };
+  const extractThreadSendRequestId = (rawId) => {
+    if (typeof rawId !== "string") return "";
+    const marker = ":thread-send:";
+    const idx = rawId.lastIndexOf(marker);
+    if (idx < 0) return "";
+    return rawId.slice(idx + marker.length).trim();
+  };
   const isOwnUserMessage = (entry, runKey) => {
-    const reqId = String(entry?.clientRequestId ?? entry?.client_request_id ?? "").trim();
+    const reqId = typeof entry?.clientRequestId === "string"
+      ? entry.clientRequestId.trim()
+      : (typeof entry?.client_request_id === "string" ? entry.client_request_id.trim() : "");
     if (reqId && ownRequestIds.has(reqId)) return true;
+    // 真实 T3 MCP 的 user_message 可能不带顶层 clientRequestId，而编在 messageId/itemId 尾部 ":thread-send:<id>"。
+    for (const field of ["messageId", "message_id", "itemId", "item_id"]) {
+      const suffix = extractThreadSendRequestId(entry?.[field]);
+      if (!suffix) continue;
+      if (ownRequestIds.has(suffix)) return true;
+      try {
+        const decoded = decodeURIComponent(suffix);
+        if (decoded && ownRequestIds.has(decoded)) return true;
+      } catch {}
+    }
     // 本任务直接拿到的种子 runId 对应的用户首条输入归属本任务（即便旧版 T3 回显省略了 clientRequestId）。
     if (runKey && seedDecoded.has(runKey)) return true;
     return false;
@@ -950,7 +986,7 @@ export function createT3CausalTracker({
     return addToPair(confirmedRaw, confirmedDecoded, s);
   };
   const setBoundaryUnknown = () => {
-    partial = true;
+    permanentPartial = true;
     halt("boundary_unknown");
   };
 
@@ -962,7 +998,8 @@ export function createT3CausalTracker({
     const promotedRunIds = [];
     const revokedRunIds = [];
     const newlySeenItems = [];
-    if (hasMore || truncated) partial = true;
+    hasMoreRemaining = Boolean(hasMore);
+    if (truncated) permanentPartial = true;
 
     const list = Array.isArray(items) ? items : [];
     const hasEarlier = earlierPosition !== undefined && earlierPosition !== null && earlierPosition !== "";
@@ -970,7 +1007,7 @@ export function createT3CausalTracker({
     if (hasEarlier && list.length > 0) {
       const firstIntPos = list.find((it) => Number.isInteger(it?.position) && it.position >= 0)?.position;
       if (firstIntPos !== undefined && firstIntPos > cursor + 1) {
-        partial = true;
+        permanentPartial = true;
         halt("pagination_gap");
       }
     }
@@ -987,7 +1024,7 @@ export function createT3CausalTracker({
       withPos.push(item);
     }
     if (sawMissingPos) {
-      partial = true;
+      permanentPartial = true;
       halt("missing_position");
     }
     withPos.sort((a, b) => a.position - b.position);
@@ -996,7 +1033,7 @@ export function createT3CausalTracker({
       if (item.position <= cursor) continue;
       if (item.position > cursor + 1) {
         // 分页缺口：跳过了一个或多个条目，无法验证中间是否发生第三方插话。
-        partial = true;
+        permanentPartial = true;
         halt("pagination_gap");
       }
       cursor = item.position;
@@ -1008,19 +1045,27 @@ export function createT3CausalTracker({
       const runKey = rawRunId ? safeDecodeRunId(rawRunId) : "";
       const isUserMsg = rawType === "user_message" || (!rawType && rawRole === "user");
 
-      if (isUserMsg && !isOwnUserMessage(item, runKey)) {
-        // 遇到非本任务 clientRequestId 发起的用户消息（如桌面端插话）：立即熔断并撤销非种子晋升轮。
-        if (runKey) runSawForeignUser.add(runKey);
-        halt("foreign_user_message");
-        if (runKey && !seedDecoded.has(runKey) && confirmedDecoded.has(runKey)) {
-          removeFromPair(confirmedRaw, confirmedDecoded, rawRunId);
-          removeFromPair(delegatedChainRaw, delegatedChainDecoded, rawRunId);
-          revokedDecoded.add(runKey);
-          revokedRunIds.push(rawRunId);
+      if (isUserMsg) {
+        if (!isOwnUserMessage(item, runKey)) {
+          // 遇到非本任务 clientRequestId 发起的用户消息（如桌面端插话）：立即熔断并撤销非种子晋升轮。
+          if (runKey) runSawForeignUser.add(runKey);
+          halt("foreign_user_message");
+          if (runKey && !seedDecoded.has(runKey) && confirmedDecoded.has(runKey)) {
+            removeFromPair(confirmedRaw, confirmedDecoded, rawRunId);
+            removeFromPair(delegatedChainRaw, delegatedChainDecoded, rawRunId);
+            revokedDecoded.add(runKey);
+            revokedRunIds.push(rawRunId);
+          }
+          lastRunKey = runKey;
+          lastRunRaw = rawRunId;
+          continue;
         }
-        lastRunKey = runKey;
-        lastRunRaw = rawRunId;
-        continue;
+        // 本任务自有 clientRequestId（含 :thread-send: 精确匹配）对应的 queued steer 轮次可直接确认为己方运行，避免误报 unproven_run_origin。
+        if (runKey && !halted && !revokedDecoded.has(runKey) && !runSawForeignUser.has(runKey)) {
+          if (addToPair(confirmedRaw, confirmedDecoded, rawRunId)) {
+            newlyConfirmedRunIds.push(rawRunId);
+          }
+        }
       }
 
       if (!runKey) {
@@ -1085,7 +1130,7 @@ export function createT3CausalTracker({
       newlySeenItems,
       halted,
       haltReason,
-      partial,
+      partial: isPartial(),
       cursor,
     };
   };
@@ -1110,7 +1155,7 @@ export function createT3CausalTracker({
     cursor,
     halted,
     haltReason,
-    partial,
+    partial: isPartial(),
     confirmedRunIds: getConfirmedRunIds(),
     delegatedChainRunIds: [...delegatedChainRaw],
     delegatedParentRunIds: [...delegatedParentRaw],

@@ -22,10 +22,12 @@ import {
   parseTranscriptDedupeIdentity,
   parseTranscriptDedupeMeta,
   sanitizeTranscriptText,
+  T3_ACTIVITY_SCAN_MAX_CHARS_PER_ITEM,
   T3_TRANSCRIPT_BATCH_MAX_BYTES,
   T3_TRANSCRIPT_MAX_CHARS,
   T3_TRANSCRIPT_MAX_ITEMS,
   T3_TRANSCRIPT_PARTIAL_NOTICE_TEXT,
+  T3_TRANSCRIPT_READ_MAX_CHARS_PER_ITEM,
   T3_TRANSCRIPT_WORKING_MAX_ITEMS,
   trimTranscriptBatchToBytes,
 } from "../src/core/t3-transcript.mjs";
@@ -763,4 +765,440 @@ test("CAUSAL-C3 新 Device + 旧 Hub（10/240 grant）预算协商兼容", async
     await daemon.stop().catch(() => {});
     fs.rmSync(devDir, { recursive: true, force: true });
   }
+});
+
+test("CAUSAL-R1 [P0-1] 30KB 预算下 152 步线程采用紧凑扫描 800 字扫完全部，且截断 todo_list 延后 4000 字拉全后再发", async () => {
+  const threadId = "thr_30kb_152";
+  const allItems = [];
+  for (let i = 0; i < 152; i += 1) {
+    if (i === 0) {
+      allItems.push(makeRealT3Item({ sourceThreadId: threadId, runId: "r_long", position: i, type: "user_message", clientRequestId: "ah-launch-152", text: "go" }));
+    } else if (i === 10) {
+      allItems.push({
+        type: "todo_list",
+        itemId: "todo_big",
+        runId: "r_long",
+        position: i,
+        text: "[completed] S1\n[completed] S2\n[running] S3\n[pending] S4\n[pending] S5",
+      });
+    } else if (i === 75 || i === 130) {
+      allItems.push(makeRealT3Item({ sourceThreadId: threadId, runId: "r_long", position: i, itemId: `stage_${i}`, text: `第 ${i} 步阶段汇报` }));
+    } else if (i === 151) {
+      allItems.push(makeRealT3Item({ sourceThreadId: threadId, runId: "r_long", position: i, itemId: "final_151", text: "最终答复 151" }));
+    } else {
+      allItems.push({
+        type: "command_execution",
+        itemId: `cmd_${i}`,
+        runId: "r_long",
+        position: i,
+        text: "X".repeat(3800),
+      });
+    }
+  }
+
+  const scanMaxCharsSeen = [];
+  const todoRecheckMaxCharsSeen = [];
+  const emitted = [];
+  const transport = new T3McpTransport({
+    client: {
+      async callTool(name, args) {
+        if (name === "t3_thread_read" && args.view === "activity" && args.itemId === "todo_big") {
+          todoRecheckMaxCharsSeen.push(args.maxCharsPerItem);
+          return { items: [allItems[10]] };
+        }
+        if (name === "t3_thread_read" && args.view === "activity") {
+          const cap = Number(args.maxCharsPerItem || 4000);
+          scanMaxCharsSeen.push(cap);
+          const after = Number.isInteger(args.afterPosition) ? args.afterPosition : -1;
+          const rest = allItems.filter((it) => it.position > after);
+          // 模拟真实 T3 30KB 预算按 maxCharsPerItem 装页
+          const page = [];
+          let bytes = 0;
+          for (const it of rest) {
+            const rawText = typeof it.text === "string" ? it.text : "";
+            const clipped = rawText.length > cap ? rawText.slice(0, cap) : rawText;
+            const entry = {
+              ...it,
+              text: clipped,
+              ...(rawText.length > cap ? { textTruncated: true, nextTextOffset: cap } : {}),
+            };
+            // 模拟截断 todo_list 在紧凑扫描页带 textTruncated: true
+            if (it.itemId === "todo_big" && cap < 4000) {
+              entry.text = "[completed] S1\n";
+              entry.textTruncated = true;
+            }
+            const sz = Buffer.byteLength(JSON.stringify(entry), "utf8");
+            if (page.length > 0 && bytes + sz > 30_000) break;
+            page.push(entry);
+            bytes += sz;
+            if (page.length >= (args.limit || 50)) break;
+          }
+          const lastPos = page.length ? page[page.length - 1].position : after;
+          return {
+            thread: { threadId, latestRunId: "r_long" },
+            items: page,
+            hasMore: lastPos < allItems.length - 1,
+            earlierPosition: null,
+          };
+        }
+        return {};
+      },
+    },
+  });
+  transport.activeThreadId = threadId;
+  transport._resetTranscriptState({
+    startPosition: -1,
+    saveTranscriptExcerpts: true,
+    onMilestones: (m) => emitted.push(...m),
+  });
+  transport._recordRunId("r_long");
+  transport._registerOwnRequestId("ah-launch-152");
+
+  const syncRes = await transport.syncActivity({ maxPages: 16, forTerminal: true, recheckActive: true });
+  assert.equal(scanMaxCharsSeen.every((c) => c === T3_ACTIVITY_SCAN_MAX_CHARS_PER_ITEM), true, "扫描页必须使用紧凑 800 字预算");
+  assert.equal(syncRes.state.cursor, 151, "152 步线程应在 16 页内完整扫到末尾");
+  assert.equal(syncRes.state.partial, false, "扫完所有分页后 hasMore 应清零，partial=false");
+  assert.ok(transport._cachedAssistantItems.has("stage_75"));
+  assert.ok(transport._cachedAssistantItems.has("stage_130"));
+  assert.deepEqual(todoRecheckMaxCharsSeen, [T3_TRANSCRIPT_READ_MAX_CHARS_PER_ITEM], "被截断 todo_list 必须以 4000 字拉全");
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].completed, 2);
+  assert.equal(emitted[0].total, 5, "不得发出截断 todo_list 的残缺分母 1/1");
+});
+
+test("CAUSAL-R2 [P0-2] 多页 hasMore: true -> false 清零 partial，永久性缺口仍保持 partial=true", () => {
+  const tracker = createT3CausalTracker({
+    threadId: "thr_mp",
+    seedRunIds: ["r1"],
+    startPosition: -1,
+    clientRequestIds: ["ah-launch-mp"],
+  });
+  const p1 = tracker.ingestPage({
+    items: [
+      makeRealT3Item({ sourceThreadId: "thr_mp", runId: "r1", position: 0, type: "user_message", clientRequestId: "ah-launch-mp", text: "go" }),
+    ],
+    hasMore: true,
+  });
+  assert.equal(p1.partial, true, "还有下一页时瞬态 partial=true");
+  const p2 = tracker.ingestPage({
+    items: [makeRealT3Item({ sourceThreadId: "thr_mp", runId: "r1", position: 1, itemId: "a1", text: "done" })],
+    hasMore: false,
+  });
+  assert.equal(p2.partial, false, "全部扫完后 partial 必须清零");
+  assert.equal(tracker.getState().partial, false);
+
+  // 一旦出现 truncated 或分页缺口，后续 hasMore: false 也不得清零
+  const tGap = createT3CausalTracker({ threadId: "thr_mg", seedRunIds: ["r1"], startPosition: -1 });
+  tGap.ingestPage({ items: [makeRealT3Item({ sourceThreadId: "thr_mg", runId: "r1", position: 0, text: "a" })], truncated: true, hasMore: true });
+  const g2 = tGap.ingestPage({ items: [makeRealT3Item({ sourceThreadId: "thr_mg", runId: "r1", position: 1, text: "b" })], hasMore: false });
+  assert.equal(g2.partial, true, "永久性 truncated 不得被下一页 hasMore: false 清零");
+});
+
+test("CAUSAL-R3 [P0-3] preAnswerBoundary（含 unknown 与 excludeItemIds）严禁旧轮 todo_list/subagent 泄漏进工作态里程碑", async () => {
+  for (const scenario of ["known", "unknown"]) {
+    const emitted = [];
+    const transport = new T3McpTransport({
+      client: {
+        async callTool(name, args) {
+          if (name === "t3_thread_read" && args.view === "activity") {
+            return {
+              thread: { threadId: "thr_pb" },
+              items: [
+                { type: "todo_list", itemId: "old_todo", runId: "run_q", position: 2, text: "[running] 旧轮待办" },
+                { type: "subagent", itemId: "old_sub", runId: "run_q", position: 3, title: "旧轮子任务", status: "running" },
+                { type: "todo_list", itemId: "new_todo", runId: "run_q", position: 6, text: "[running] 新轮待办" },
+              ],
+              hasMore: false,
+            };
+          }
+          return {};
+        },
+      },
+    });
+    transport.activeThreadId = "thr_pb";
+    transport._resetTranscriptState({
+      startPosition: scenario === "known" ? 1 : -1,
+      saveTranscriptExcerpts: true,
+      onMilestones: (m) => emitted.push(...m),
+    });
+    transport._preAnswerBoundary = scenario === "known"
+      ? { excludeItemIds: ["old_todo", "old_sub"], minPositionAfter: 5, preAnswerBoundaryUnknown: false }
+      : { excludeItemIds: [], minPositionAfter: null, preAnswerBoundaryUnknown: true };
+    transport._recordRunId("run_q");
+
+    await transport.syncActivity();
+    if (scenario === "known") {
+      assert.deepEqual(emitted.map((m) => m.msg_key.split(":")[1]), ["new_todo"], "必须过滤回答前 todo_list/subagent");
+    } else {
+      assert.equal(emitted.length, 0, "preAnswerBoundaryUnknown=true 时不得发任何工作态里程碑");
+    }
+  }
+});
+
+test("CAUSAL-R4 [P1-1] 非字符串恶意字段返回 HTTP 400（绝不 500），且 phase=terminal 严禁借 claim_token 绕进工作态", async () => {
+  const hub = await setupHub({ saveTranscript: true });
+  try {
+    const task = (await hub.owner.dispatchTask({ to: "mac-causal--t3", input_text: "malicious" })).tasks[0];
+    const claimed = await hub.deviceClient.claimTask(task.id);
+    const claimToken = claimed.task.claim_token;
+
+    const badPayloads = [
+      { phase: { toString: 1 }, claim_token: claimToken, items: [] },
+      { phase: "working", claim_token: { toString: 1 }, items: [] },
+      { phase: "working", claim_token: claimToken, items: [{ type: { toString: 1 } }] },
+      { phase: "working", claim_token: claimToken, items: [{ type: "subagent", status: { toString: 1 } }] },
+      { phase: "bogus", claim_token: claimToken, items: [] },
+    ];
+    for (const payload of badPayloads) {
+      const resp = await fetch(`${hub.baseUrl}/api/v1/tasks/${task.id}/transcript-excerpts`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${hub.device.token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(resp.status, 400, `恶意 payload 必须返 400，实际=${resp.status} payload=${JSON.stringify(payload)}`);
+    }
+
+    // phase="terminal" 即使带有效 claim_token 也必须走终态 ah_tr_ 授权校验
+    const termBypass = await fetch(`${hub.baseUrl}/api/v1/tasks/${task.id}/transcript-excerpts`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${hub.device.token}`,
+      },
+      body: JSON.stringify({
+        phase: "terminal",
+        claim_token: claimToken,
+        items: [{ type: "subagent", status: "started", title: "绕过测试", msg_key: "sub:bypass:s" }],
+      }),
+    });
+    assert.equal(termBypass.status, 403, "phase=terminal 严禁借 claim_token 绕进工作态");
+    const bypassJson = await termBypass.json();
+    assert.equal(bypassJson.error, "invalid_grant");
+  } finally {
+    await hub.close();
+  }
+});
+
+test("CAUSAL-R5 [P1-2] 续接线程即使关闭摘录开关，发单前仍建立 startPosition 边界以免 t3_pulse 纯因果核验被旧轮熔断", async () => {
+  const threadId = "thr_resume_off";
+  const allItems = [
+    // 旧轮第三方历史（position 0..1）
+    makeRealT3Item({ sourceThreadId: threadId, runId: "run_prev", position: 0, type: "user_message", creationSource: "web", text: "旧任务指令" }),
+    makeRealT3Item({ sourceThreadId: threadId, runId: "run_prev", position: 1, itemId: "p1", text: "旧任务回复" }),
+    // 本轮续接（position 2..5）
+    makeRealT3Item({ sourceThreadId: threadId, runId: "run_cur", position: 2, type: "user_message", creationSource: "mcp", text: "续接任务" }),
+    { type: "subagent", itemId: "sub_cur", runId: "run_cur", position: 3, title: "子检查", status: "running" },
+    { type: "notification", itemId: "n_cur", runId: "run_wake", position: 4, text: 'Delegated task "子检查" finished' },
+    makeRealT3Item({ sourceThreadId: threadId, runId: "run_wake", position: 5, itemId: "aw_cur", text: "续接委派实时进展" }),
+  ];
+
+  let sent = false;
+  let checkedPulse = null;
+  const transport = new T3McpTransport({
+    client: {
+      async callTool(name, args) {
+        if (name === "t3_thread_read" && args.view === "activity") {
+          if (!sent) {
+            return { thread: { threadId, itemCount: 2 }, items: allItems.slice(0, 2) };
+          }
+          const after = Number.isInteger(args.afterPosition) ? args.afterPosition : -1;
+          return { thread: { threadId, latestRunId: "run_wake" }, items: allItems.filter((it) => it.position > after), hasMore: false };
+        }
+        if (name === "t3_thread_send") {
+          sent = true;
+          return { runId: "run_cur", delivery: "started" };
+        }
+        if (name === "t3_thread_wait") {
+          if (!checkedPulse) {
+            await transport.syncActivity({ collectExcerpts: false, recheckActive: false });
+            checkedPulse = await transport.readPulse(threadId, { strictRunId: true, confirmedRunIds: transport.getConfirmedRunIds() });
+          }
+          return { status: "completed", resultRun: { runId: "run_wake", status: "completed", output: "done" } };
+        }
+        if (name === "t3_thread_read" && args.view === "messages") {
+          return { thread: { threadId, status: "completed" }, items: [allItems[5]] };
+        }
+        return { thread: { threadId, latestRunId: "run_wake" }, items: [allItems[5]] };
+      },
+    },
+  });
+  await transport.executeTask({
+    task: { id: "tsk_res_off" },
+    promptText: "续接",
+    workspaceDir: "/tmp",
+    canResume: true,
+    sessionId: threadId,
+    saveTranscriptExcerpts: false,
+  });
+  assert.equal(checkedPulse?.snippet, "续接委派实时进展", "关开关续接时 t3_pulse 必须成功晋升 run_wake 且不被旧轮 user_message 熔断");
+});
+
+test("CAUSAL-R6 [P1-3] :thread-send:<clientRequestId> 精确全等匹配（含 decodeURIComponent），禁止宽松子串匹配", () => {
+  const tracker = createT3CausalTracker({
+    threadId: "thr_tsend",
+    seedRunIds: ["run_1"],
+    startPosition: -1,
+    clientRequestIds: ["ah-steer-s1"],
+  });
+  const res = tracker.ingestPage({
+    items: [
+      // 无顶层 clientRequestId，仅在 messageId 尾部携带 :thread-send:ah-steer-s1
+      { type: "user_message", messageId: "msg:abc:thread-send:ah-steer-s1", runId: "run_q_untracked", position: 0, text: "纠偏" },
+      // 伪造前缀/后缀包含子串，必须被拒收并熔断
+      { type: "user_message", messageId: "msg:def:thread-send:ah-steer-s1-evil", runId: "run_evil", position: 1, text: "冒充" },
+    ],
+  });
+  assert.equal(res.halted, true);
+  assert.equal(res.haltReason, "foreign_user_message");
+
+  // 单独校验合法 encoded :thread-send: 不触发熔断
+  const trackerOk = createT3CausalTracker({
+    threadId: "thr_tsend_ok",
+    seedRunIds: ["run_1"],
+    startPosition: -1,
+    clientRequestIds: ["ah-steer-a:b"],
+  });
+  const okRes = trackerOk.ingestPage({
+    items: [
+      { type: "user_message", messageId: "msg:1:thread-send:ah-steer-a%3Ab", runId: "run_q2", position: 0, text: "纠偏" },
+    ],
+  });
+  assert.equal(okRes.halted, false, "精确匹配 decodeURIComponent 后的 :thread-send: 后缀不得误熔断");
+});
+
+test("CAUSAL-R7 [P1-4] DeviceDaemon 终态前有界等待最后一批里程碑落定，避免 complete() 抢先触发 409 task_not_working", async () => {
+  const hub = await setupHub({ saveTranscript: true });
+  const devDir = makeTempDir("ah-t3-flush-");
+  saveWorkersJson(devDir, [{ key: "t3", platform: "t3", command: "t3", save_transcript_excerpts: true }]);
+  let milestoneAttempts = 0;
+  let milestoneStatuses = [];
+  const origSubmit = GatewayClient.prototype.submitTranscriptExcerpts;
+  const origFetch = globalThis.fetch;
+  const daemon = new DeviceDaemon({
+    configDir: devDir,
+    deviceId: hub.device.id,
+    hubUrl: hub.baseUrl,
+    token: hub.device.token,
+    t3PulseIntervalMs: 0,
+    logger: { info() {}, warn() {}, error() {} },
+    t3McpTransportFactory: () => ({
+      launched: true,
+      activeThreadId: "thr_flush",
+      getObservedRunIds: () => ["r_fl"],
+      getConfirmedRunIds: () => ["r_fl"],
+      stopTranscriptCollection() {},
+      async executeTask({ onMilestones }) {
+        onMilestones?.([{ type: "todo_list", completed: 3, total: 3, active_title: "", msg_key: "todo:fl:done" }]);
+        return { code: 0, stdout: JSON.stringify({ threadId: "thr_flush", runId: "r_fl", status: "completed", reply: "all done" }), stderr: "", sessionId: "thr_flush", status: "completed" };
+      },
+      async interrupt() {},
+    }),
+  });
+  daemon._inspectT3Mcp = () => ({ ready: true, state: "ready", auth_state: "authorized" });
+  // 给工作态里程碑上报增加 60ms 延迟，验证 complete() 会等待其落定而不是抢跑 409
+  daemon.client.submitTranscriptExcerpts = async function (taskId, payload) {
+    if (payload?.phase === "working") {
+      milestoneAttempts += 1;
+      await new Promise((r) => setTimeout(r, 60));
+      try {
+        const res = await origSubmit.call(this, taskId, payload);
+        milestoneStatuses.push(200);
+        return res;
+      } catch (err) {
+        milestoneStatuses.push(err?.status || 500);
+        throw err;
+      }
+    }
+    return origSubmit.call(this, taskId, payload);
+  };
+  try {
+    await daemon.syncNow();
+    const task = (await hub.owner.dispatchTask({ to: "mac-causal--t3", input_text: "flush test" })).tasks[0];
+    await daemon.runOnce();
+    await Promise.all([...daemon._activeTasks.values()]);
+    await daemon.flushTranscriptUploads();
+    assert.equal(hub.rt.store.getTask(task.id).state, "completed");
+    assert.equal(milestoneAttempts, 1);
+    assert.deepEqual(milestoneStatuses, [200], "最终里程碑必须在 complete() 前落库返回 200");
+    assert.equal(hub.rt.store.listTaskActivities({ taskId: task.id })[0].body, "计划进度：已完成 3/3 项");
+  } finally {
+    globalThis.fetch = origFetch;
+    await daemon.stop().catch(() => {});
+    fs.rmSync(devDir, { recursive: true, force: true });
+    await hub.close();
+  }
+});
+
+test("CAUSAL-R8 [P1-5] 严格拦截未派发与标题不匹配的第三方子任务唤醒，保留 Background activity updated", () => {
+  // (a) 本轮未派发任何 subagent，历史遗留第三方子任务通知必须拒收
+  const t1 = createT3CausalTracker({ threadId: "thr_w1", seedRunIds: ["r1"], startPosition: -1 });
+  t1.ingestPage({
+    items: [
+      makeRealT3Item({ sourceThreadId: "thr_w1", runId: "r1", position: 0, itemId: "a1", text: "doing work" }),
+      { type: "notification", itemId: "n1", runId: "r_foreign", position: 1, text: 'Delegated task "私有任务" finished' },
+    ],
+  });
+  assert.deepEqual(t1.getConfirmedRunIds(), ["r1"], "无已知 subagent 时严禁晋升点名子任务唤醒");
+
+  // (b) 本轮派发了「任务A」，通知是「私有任务B」必须拒收
+  const t2 = createT3CausalTracker({ threadId: "thr_w2", seedRunIds: ["r1"], startPosition: -1 });
+  t2.ingestPage({
+    items: [
+      { type: "subagent", itemId: "sub_a", runId: "r1", position: 0, title: "任务A", status: "running" },
+      { type: "notification", itemId: "n2", runId: "r_foreign_b", position: 1, text: 'Delegated task "私有任务B" finished' },
+    ],
+  });
+  assert.deepEqual(t2.getConfirmedRunIds(), ["r1"], "标题不匹配的子任务唤醒严禁晋升");
+
+  // (c) 紧承已确认轮次无缺口无外部消息的 Background activity updated 允许晋升
+  const t3 = createT3CausalTracker({ threadId: "thr_w3", seedRunIds: ["r1"], startPosition: -1 });
+  t3.ingestPage({
+    items: [
+      { type: "command_execution", itemId: "c1", runId: "r1", position: 0, text: "npm test" },
+      { type: "notification", itemId: "n3", runId: "r_bg", position: 1, text: "Background activity updated" },
+    ],
+  });
+  assert.deepEqual(t3.getConfirmedRunIds(), ["r1", "r_bg"]);
+});
+
+test("CAUSAL-R9 [P1-6] _backfillTruncatedAssistant 优先遵循 T3 官方 nextTextOffset，防重叠或死循环", async () => {
+  const offsetsSeen = [];
+  const transport = new T3McpTransport({
+    client: {
+      async callTool(name, args) {
+        if (name === "t3_thread_read" && args.view === "activity" && args.itemId === "m_off") {
+          offsetsSeen.push(args.textOffset);
+          if (args.textOffset === 120) {
+            return { items: [{ itemId: "m_off", text: "SECOND", textTruncated: true, nextTextOffset: 250 }] };
+          }
+          return { items: [{ itemId: "m_off", text: "THIRD", textTruncated: false }] };
+        }
+        if (name === "t3_thread_read" && args.view === "activity" && args.itemId === "m_stall") {
+          return { items: [{ itemId: "m_stall", text: "LOOP", textTruncated: true, nextTextOffset: 50 }] };
+        }
+        if (name === "t3_thread_read" && args.view === "activity") {
+          return {
+            thread: { threadId: "thr_off" },
+            items: [
+              makeRealT3Item({ sourceThreadId: "thr_off", runId: "r_off", position: 0, itemId: "m_off", text: "FIRST:", textTruncated: true, nextTextOffset: 120 }),
+              makeRealT3Item({ sourceThreadId: "thr_off", runId: "r_off", position: 1, itemId: "m_stall", text: "STALL:", textTruncated: true, nextTextOffset: 50 }),
+            ],
+            hasMore: false,
+          };
+        }
+        return {};
+      },
+    },
+  });
+  transport.activeThreadId = "thr_off";
+  transport._resetTranscriptState({ startPosition: -1, saveTranscriptExcerpts: true });
+  transport._recordRunId("r_off");
+  await transport.syncActivity();
+  assert.deepEqual(offsetsSeen, [120, 250], "必须严格使用 T3 官方 nextTextOffset");
+  assert.equal(transport._cachedAssistantItems.get("m_off")?.text, "FIRST:SECONDTHIRD");
+  assert.equal(transport._cachedAssistantItems.has("m_stall"), false, "nextTextOffset 未推进必须中止并丢弃");
+  assert.equal(transport._activityPartial, true);
 });

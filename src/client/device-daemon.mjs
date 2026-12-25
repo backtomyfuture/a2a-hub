@@ -3020,6 +3020,26 @@ export class DeviceDaemon {
         milestoneStopped = true;
         t3Transport?.stopTranscriptCollection?.();
       };
+      const flushWorkingMilestones = async (maxWaitMs = 1500) => {
+        if (hb.signal.aborted || this._transcriptAbort?.signal?.aborted) {
+          stopWorkingMilestones();
+          return;
+        }
+        const pending = milestoneUploadChain;
+        let timer = null;
+        try {
+          await Promise.race([
+            pending.catch(() => {}),
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, Math.max(1, Math.trunc(Number(maxWaitMs) || 1500)));
+              if (typeof timer.unref === "function") timer.unref();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+          milestoneStopped = true;
+        }
+      };
       const enqueueWorkingMilestones = (batch) => {
         if (!isT3 || !claimToken || milestoneStopped || !Array.isArray(batch) || !batch.length) return;
         if (typeof this.client?.submitTranscriptExcerpts !== "function") return;
@@ -3031,7 +3051,9 @@ export class DeviceDaemon {
           stopWorkingMilestones();
           return;
         }
-        const chunk = batch.slice(0, T3_TRANSCRIPT_WORKING_MAX_ITEMS).map((m) => ({
+        const batchOverflow = batch.length > T3_TRANSCRIPT_WORKING_MAX_ITEMS;
+        const selected = batchOverflow ? batch.slice(-T3_TRANSCRIPT_WORKING_MAX_ITEMS) : batch;
+        const chunk = selected.map((m) => ({
           ...m,
           seq: milestoneSeq++,
         }));
@@ -3046,7 +3068,7 @@ export class DeviceDaemon {
               phase: "working",
               claim_token: claimToken,
               items: chunk,
-              partial: false,
+              partial: batchOverflow,
             },
             T3_TRANSCRIPT_BATCH_MAX_BYTES
           );
@@ -3654,6 +3676,8 @@ export class DeviceDaemon {
           text === initialTextForDeliverables ? text : `${initialTextForDeliverables}\n${text}`;
         const deliverables = filterSafeHubDeliverables(extractDeliverables(deliverableSourceText));
 
+        // 终态前有界等待最后一批工作态里程碑落定，避免紧接 complete() 触发 409 task_not_working 丢失。
+        if (isT3) await flushWorkingMilestones(1500);
         submittingReceipt = true;
         targetReceiptState = "completed";
         const completeRes = await this.client.complete(task.id, {
@@ -3703,6 +3727,7 @@ export class DeviceDaemon {
           rememberReceipt();
           return;
         }
+        if (isT3) await flushWorkingMilestones(1500);
         submittingReceipt = true;
         targetReceiptState = "input-required";
         await this.client.ask(task.id, {
@@ -3909,6 +3934,7 @@ export class DeviceDaemon {
               });
         const failT3Link = isT3 ? (finalParsed.threadLink || threadInfo?.link || "") : "";
         const failT3Status = isT3 ? (threadInfo?.status || finalParsed.status || "") : "";
+        if (isT3) await flushWorkingMilestones(1500);
         submittingReceipt = true;
         targetReceiptState = "failed";
         const failRes = await this.client.fail(task.id, {

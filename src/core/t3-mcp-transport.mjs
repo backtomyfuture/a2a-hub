@@ -10,6 +10,7 @@ import {
   isCandidateTranscriptAssistant,
   parseSubagentMilestone,
   parseTodoListSnapshot,
+  T3_ACTIVITY_SCAN_MAX_CHARS_PER_ITEM,
   T3_TRANSCRIPT_BACKFILL_MAX_CHARS,
   T3_TRANSCRIPT_READ_MAX_CHARS_PER_ITEM,
   T3_TRANSCRIPT_WORKING_MAX_ITEMS,
@@ -25,8 +26,8 @@ export const T3_MCP_WAIT_SLICE_MS = 15_000;
 const T3_MCP_WAIT_RPC_GRACE_MS = 5_000;
 const T3_MCP_RESTART_POLL_MS = 50;
 const T3_ACTIVITY_PAGE_LIMIT = 50;
-const T3_DEFAULT_MAX_PAGES_PULSE = 3;
-const T3_DEFAULT_MAX_PAGES_TERMINAL = 8;
+const T3_DEFAULT_MAX_PAGES_PULSE = 4;
+const T3_DEFAULT_MAX_PAGES_TERMINAL = 16;
 const T3_BACKFILL_MAX_READS = 2;
 const T3_RECHECK_ITEMS_PER_PULSE = 4;
 const T3_CACHED_ASSISTANT_MAX_ITEMS = 60;
@@ -1020,8 +1021,24 @@ export class T3McpTransport {
     }
     let assembled = typeof item.text === "string" ? item.text : "";
     let truncated = Boolean(item.textTruncated || item.text_truncated);
+    // 优先使用 T3 官方返回的 nextTextOffset，避免多字节/裁剪偏移不一致造成重叠或漏字。
+    let prevOffset = 0;
+    let nextOffset;
+    if (Number.isInteger(item.nextTextOffset)) {
+      if (item.nextTextOffset <= 0) {
+        this._activityPartial = true;
+        return null;
+      }
+      nextOffset = item.nextTextOffset;
+    } else {
+      nextOffset = assembled.length;
+    }
     for (let attempt = 0; attempt < T3_BACKFILL_MAX_READS && truncated; attempt += 1) {
       if (assembled.length >= T3_TRANSCRIPT_BACKFILL_MAX_CHARS || signal?.aborted || this._transcriptStopped) {
+        break;
+      }
+      if (!Number.isInteger(nextOffset) || nextOffset <= prevOffset) {
+        truncated = true;
         break;
       }
       const chunkRes = await this.client.callTool(
@@ -1030,11 +1047,12 @@ export class T3McpTransport {
           threadId,
           view: "activity",
           itemId,
-          textOffset: assembled.length,
+          textOffset: nextOffset,
           maxCharsPerItem: T3_TRANSCRIPT_READ_MAX_CHARS_PER_ITEM,
         },
         { signal }
       ).catch(() => null);
+      prevOffset = nextOffset;
       const chunkItem = Array.isArray(chunkRes?.items)
         ? chunkRes.items.find((it) => primaryItemId(it) === itemId) || chunkRes.items[0]
         : chunkRes?.item || null;
@@ -1049,6 +1067,17 @@ export class T3McpTransport {
         return null;
       }
       truncated = Boolean(chunkItem?.textTruncated || chunkItem?.text_truncated);
+      if (truncated) {
+        if (Number.isInteger(chunkItem?.nextTextOffset)) {
+          if (chunkItem.nextTextOffset <= prevOffset) {
+            truncated = true;
+            break;
+          }
+          nextOffset = chunkItem.nextTextOffset;
+        } else {
+          nextOffset = assembled.length;
+        }
+      }
     }
     if (truncated || !assembled.trim()) {
       this._activityPartial = true;
@@ -1062,8 +1091,26 @@ export class T3McpTransport {
     };
   }
 
+  _passesPreAnswerBoundary(item) {
+    const boundary = this._preAnswerBoundary;
+    if (!boundary) return true;
+    if (boundary.preAnswerBoundaryUnknown) return false;
+    const excludeIds = Array.isArray(boundary.excludeItemIds) ? boundary.excludeItemIds : [];
+    if (excludeIds.length > 0) {
+      const itemIds = extractItemIds(item);
+      if (itemIds.some((id) => excludeIds.includes(id))) return false;
+    }
+    if (Number.isInteger(boundary.minPositionAfter)) {
+      const pos = Number.isInteger(item?.position) && item.position >= 0 ? item.position : null;
+      if (pos === null || pos <= boundary.minPositionAfter) return false;
+    }
+    return true;
+  }
+
   _processStructuredMilestone(item, emittedMilestones, { nowMs = Date.now() } = {}) {
     if (!item || typeof item !== "object" || this._transcriptStopped) return;
+    // 回答追问前边界守卫：杜绝旧轮 todo_list / subagent 绕过边界泄漏进工作态里程碑。
+    if (!this._passesPreAnswerBoundary(item)) return;
     const rawType = String(item.type || "").trim().toLowerCase();
     const itemRunId = String(item.runId ?? item.run_id ?? "").trim();
     const tracker = this._causalTracker;
@@ -1075,6 +1122,27 @@ export class T3McpTransport {
       : "";
 
     if (rawType === "todo_list") {
+      const isTruncated = Boolean(item.textTruncated || item.text_truncated);
+      if (isTruncated) {
+        // 紧凑扫描截断的 todo_list 不得发出残缺分母，登记待复查以 4000 字拉全后再投影。
+        if (!itemId.startsWith("pos:")) {
+          const prev = this._trackedTodos.get(itemId);
+          this._trackedTodos.set(itemId, {
+            itemId,
+            lastSig: prev?.lastSig || "",
+            position: pos,
+            completed: prev?.completed || false,
+            needsFullRead: true,
+            lastCheckedAt: 0,
+          });
+          while (this._trackedTodos.size > T3_TRACKED_TODOS_MAX) {
+            const oldestKey = this._trackedTodos.keys().next().value;
+            if (oldestKey === undefined) break;
+            this._trackedTodos.delete(oldestKey);
+          }
+        }
+        return;
+      }
       const snap = parseTodoListSnapshot(typeof item.text === "string" ? item.text : "");
       if (!snap) return;
       const prev = this._trackedTodos.get(itemId);
@@ -1084,6 +1152,7 @@ export class T3McpTransport {
         lastSig: snap.signature,
         position: pos,
         completed: isComplete,
+        needsFullRead: false,
         lastCheckedAt: nowMs,
       });
       while (this._trackedTodos.size > T3_TRACKED_TODOS_MAX) {
@@ -1140,8 +1209,8 @@ export class T3McpTransport {
   async _recheckActiveTrackedItems(threadId, emittedMilestones, { signal, skipIds = null } = {}) {
     const candidates = [];
     for (const todo of this._trackedTodos.values()) {
-      if (!todo.completed && todo.itemId && !todo.itemId.startsWith("pos:") && !skipIds?.has(todo.itemId)) {
-        candidates.push({ kind: "todo", priority: 0, ...todo });
+      if ((todo.needsFullRead || !todo.completed) && todo.itemId && !todo.itemId.startsWith("pos:") && !skipIds?.has(todo.itemId)) {
+        candidates.push({ kind: "todo", priority: todo.needsFullRead ? -1 : 0, ...todo });
       }
     }
     for (const sub of this._trackedSubagents.values()) {
@@ -1228,7 +1297,8 @@ export class T3McpTransport {
             view: "activity",
             afterPosition: prevCursor,
             limit: T3_ACTIVITY_PAGE_LIMIT,
-            maxCharsPerItem: T3_TRANSCRIPT_READ_MAX_CHARS_PER_ITEM,
+            // 增量翻页采用紧凑扫描预算（800 字），防止大工具输出吃满 30KB 导致每页仅返回几条。
+            maxCharsPerItem: T3_ACTIVITY_SCAN_MAX_CHARS_PER_ITEM,
           },
           { signal }
         ).catch(() => null);
@@ -1256,14 +1326,21 @@ export class T3McpTransport {
         if (wantCollect && !this._transcriptStopped) {
           const confirmed = tracker.getConfirmedRunIds();
           const nowMs = Date.now();
+          const newlySeenSet = new Set(ingest.newlySeenItems);
+          // 仅处理本轮新见条目或已在活跃跟踪表中的原地更新项，严禁无条件遍历整页绕过边界。
           for (const item of items) {
             if (!item || typeof item !== "object") continue;
             const rawType = String(item.type || "").trim().toLowerCase();
-            if (rawType === "todo_list" || rawType === "subagent") {
-              const iid = primaryItemId(item);
-              if (iid) seenItemIdsInPass.add(iid);
-              this._processStructuredMilestone(item, emittedMilestones, { nowMs });
+            if (rawType !== "todo_list" && rawType !== "subagent") continue;
+            const iid = primaryItemId(item);
+            const isTracked = rawType === "todo_list"
+              ? Boolean(iid && this._trackedTodos.has(iid))
+              : Boolean(iid && this._trackedSubagents.has(iid));
+            if (!newlySeenSet.has(item) && !isTracked) continue;
+            if (iid && !(rawType === "todo_list" && (item.textTruncated || item.text_truncated))) {
+              seenItemIdsInPass.add(iid);
             }
+            this._processStructuredMilestone(item, emittedMilestones, { nowMs });
           }
           for (const item of ingest.newlySeenItems) {
             if (!isCandidateTranscriptAssistant(item, { allowedRunIds: confirmed, threadId })) continue;
@@ -1789,23 +1866,21 @@ export class T3McpTransport {
             };
           }
           if (!answered?.responded) {
-            if (this._saveTranscriptExcerpts && !this._transcriptStopped) {
-              // 续接线程发单前建立 view=activity 边界，防止旧轮消息误入因果链或过程摘录。
-              const preSendRead = await this.client.callTool(
-                "t3_thread_read",
-                { threadId, view: "activity", limit: T3_BOUNDARY_READ_LIMIT, maxCharsPerItem: 200, runLimit: 1 },
-                { signal }
-              ).catch(() => null);
-              const preBoundary = readActivityBoundary(preSendRead);
-              this._causalTracker = createT3CausalTracker({
-                threadId,
-                seedRunIds: [...this.observedRunIds],
-                startPosition: preBoundary.startPosition,
-                clientRequestIds: [...this._ownClientRequestIds],
-              });
-              if (preBoundary.unknown) {
-                this._causalTracker.setBoundaryUnknown();
-              }
+            // 续接线程发单前无论是否开启摘录均建立 view=activity startPosition 边界，避免关开关时 t3_pulse 纯因果核验被旧轮 user_message 熔断。
+            const preSendRead = await this.client.callTool(
+              "t3_thread_read",
+              { threadId, view: "activity", limit: T3_BOUNDARY_READ_LIMIT, maxCharsPerItem: 200, runLimit: 1 },
+              { signal }
+            ).catch(() => null);
+            const preBoundary = readActivityBoundary(preSendRead);
+            this._causalTracker = createT3CausalTracker({
+              threadId,
+              seedRunIds: [...this.observedRunIds],
+              startPosition: preBoundary.startPosition,
+              clientRequestIds: [...this._ownClientRequestIds],
+            });
+            if (preBoundary.unknown) {
+              this._causalTracker.setBoundaryUnknown();
             }
             const sendReqId = `ah-send-${clientRequestBase}`;
             this._registerOwnRequestId(sendReqId);

@@ -357,10 +357,21 @@ export class TaskService {
       throw makeHttpError("仅执行设备可提交过程摘录", 403, "forbidden");
     }
 
-    const effPhase = String(phase || "").trim().toLowerCase();
-    const isWorkingPhase = effPhase === "working" || (!grantToken && Boolean(claimToken));
+    if (
+      (phase !== undefined && phase !== null && typeof phase !== "string") ||
+      (claimToken !== undefined && claimToken !== null && typeof claimToken !== "string") ||
+      (grantToken !== undefined && grantToken !== null && typeof grantToken !== "string")
+    ) {
+      throw makeHttpError("phase、claim_token 与 grant_token 必须是字符串", 400, "invalid_request");
+    }
+    const effPhase = (phase || "").trim().toLowerCase();
+    if (effPhase && effPhase !== "working" && effPhase !== "terminal") {
+      throw makeHttpError("phase 仅允许为 working 或 terminal", 400, "invalid_phase");
+    }
+    const cleanGrantToken = (grantToken || "").trim();
+    const cleanClaimToken = (claimToken || "").trim();
+    const isWorkingPhase = effPhase === "working" || (effPhase === "" && !cleanGrantToken && Boolean(cleanClaimToken));
     if (isWorkingPhase) {
-      const cleanClaimToken = String(claimToken || "").trim();
       if (!cleanClaimToken) {
         throw makeHttpError("工作态提交里程碑必须携带当前有效的 claim_token", 403, "claim_token_required");
       }
