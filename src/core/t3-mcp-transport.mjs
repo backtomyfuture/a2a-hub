@@ -110,11 +110,14 @@ function isAutoModeUnsupportedError(err) {
   const rpcCode = String(err?.rpcError?.code ?? "").trim();
   const msg = String(err?.message || "");
   if (code === "invalid_mode" || code === "unsupported_mode") return true;
-  if (AUTO_UNSUPPORTED_PARAM_CODES.has(code) || AUTO_UNSUPPORTED_PARAM_CODES.has(rpcCode)) {
+  if (AUTO_UNSUPPORTED_PARAM_CODES.has(code)) {
     return AUTO_STRUCTURED_MODE_REJECT_RE.test(msg);
   }
-  // 仅当无专用错误码（通用容器码）时才允许文案补充判据，upstream_error/mystery_tool_error 一律返回 false。
+  // 只要存在非参数类的内层专用业务码，直接短路返回 false，绝不被外层 rpcCode(-32602) 或文案覆盖。
   if (!GENERIC_MCP_ERROR_CODES.has(code)) return false;
+  if (AUTO_UNSUPPORTED_PARAM_CODES.has(rpcCode)) {
+    return AUTO_STRUCTURED_MODE_REJECT_RE.test(msg);
+  }
   return AUTO_TEXT_ONLY_MODE_REJECT_RE.test(msg);
 }
 
@@ -122,6 +125,7 @@ function isExplicitSteerFallbackError(err) {
   if (isTransportOrUncertainError(err)) return false;
   const code = extractToolErrorCode(err).toLowerCase();
   if (STEER_UNSUPPORTED_FALLBACK_CODES.has(code)) return true;
+  if (!GENERIC_MCP_ERROR_CODES.has(code)) return false;
   const msg = String(err?.message || "");
   return /mid[- ]turn steer|steer(?:ing)? (?:is )?not supported/i.test(msg);
 }

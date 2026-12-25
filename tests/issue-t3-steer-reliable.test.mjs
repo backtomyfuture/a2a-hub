@@ -1282,3 +1282,104 @@ test("PR1-R2: P0-1 严格错误码边界（杜绝 model/is valid/非通用码文
     );
   }
 });
+
+test("PR1-R3: 内层专用业务码优先于外层 RPC -32602，且 isExplicitSteerFallbackError 不被非通用业务码文案误触", async () => {
+  const { T3McpClient } = await import("../src/core/t3-mcp-transport.mjs");
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-r3-home-"));
+  const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-r3-dev-"));
+  const sentModes = [];
+  let scenario = "nested_upstream";
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    if (rpc.method === "initialize") {
+      res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": "sess-r3" });
+      return res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18" } }));
+    }
+    if (rpc.method === "notifications/initialized") {
+      res.writeHead(202);
+      return res.end();
+    }
+    if (rpc.method === "tools/call" && rpc.params?.name === "t3_thread_send") {
+      const m = rpc.params?.arguments?.mode;
+      sentModes.push(m);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (scenario === "nested_upstream") {
+        return res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          error: { code: -32602, data: { code: "upstream_error" }, message: "provider failure: unsupported mode: auto" },
+        }));
+      }
+      if (m === "auto") {
+        return res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          error: { code: -32602, message: "Unsupported mode: auto" },
+        }));
+      }
+      return res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: rpc.id,
+        result: { structuredContent: { threadId: rpc.params.arguments.threadId, runId: "run_1", delivery: "steered" } },
+      }));
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const port = server.address().port;
+    const origin = `http://127.0.0.1:${port}`;
+    const t3Dir = path.join(homeDir, ".t3", "userdata");
+    fs.mkdirSync(t3Dir, { recursive: true });
+    fs.writeFileSync(path.join(t3Dir, "server-runtime.json"), JSON.stringify({ origin, port, pid: process.pid }));
+    writeT3McpCredential(devDir, {
+      base_dir: path.join(homeDir, ".t3"),
+      access_token: "tok_r3_12345678",
+      scope: "orchestration:operate",
+      client_id: "c1",
+      issued_at: Date.now(),
+      expires_at: Date.now() + 86400_000,
+    });
+    const client = new T3McpClient({ configDir: devDir, homeDir, env: {} });
+    const transport = new T3McpTransport({ client });
+    transport.activeThreadId = "thr_r3";
+    transport.currentRunId = "run_1";
+
+    // 1) 外层 -32602 + 内层 data.code="upstream_error" → 内层优先，返 unknown 且仅发 1 次
+    scenario = "nested_upstream";
+    sentModes.length = 0;
+    const r1 = await transport.steer("m1", { steerId: "r3_1" });
+    assert.equal(r1.delivered, false);
+    assert.equal(r1.status, "unknown");
+    assert.deepEqual(sentModes, ["auto"]);
+
+    // 2) 纯外层 -32602 无内层业务码 + "Unsupported mode: auto" → 仍正常回退到 steer
+    scenario = "pure_32602";
+    sentModes.length = 0;
+    const r2 = await transport.steer("m2", { steerId: "r3_2" });
+    assert.equal(r2.delivered, true);
+    assert.equal(r2.status, "steered");
+    assert.deepEqual(sentModes, ["auto", "steer"]);
+
+    // 3) isExplicitSteerFallbackError 防线：非通用业务码包裹 mid-turn steer 文案不得误触 restart
+    const { calls: fbCalls, transport: tFb } = mkTransport({
+      t3_thread_send: async (args) => {
+        if (args.mode === "auto") throw Object.assign(new Error('Invalid mode "auto"'), { code: "invalid_mode" });
+        throw Object.assign(new Error("mid-turn steer failed upstream"), { code: "upstream_error" });
+      },
+    });
+    tFb.activeThreadId = "thr_r3_fb";
+    tFb.currentRunId = "run_1";
+    const r3 = await tFb.steer("m3", { steerId: "r3_3" });
+    assert.equal(r3.delivered, false);
+    assert.equal(r3.status, "unknown");
+    assert.deepEqual(fbCalls.map((c) => c.args.mode), ["auto", "steer"]);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(devDir, { recursive: true, force: true });
+  }
+});
