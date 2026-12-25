@@ -309,7 +309,7 @@ test("Suite A-5: 模拟写入/重命名/校验异常时原文件不损坏且零 
 
 test("Suite B-6: REMOTE_EDITABLE_ENV_KEYS 与 REMOTE_EDITABLE_WORKER_FIELDS 硬边界且与 EXEC_CONTROL_KEYS / 敏感键零交集", () => {
   assert.deepEqual([...REMOTE_EDITABLE_ENV_KEYS], ["AH_IMESSAGE_WAKE", "AH_IMESSAGE_WAKE_TARGETS"]);
-  assert.deepEqual([...REMOTE_EDITABLE_WORKER_FIELDS], ["enabled", "workspace_root"]);
+  assert.deepEqual([...REMOTE_EDITABLE_WORKER_FIELDS], ["enabled", "workspace_root", "save_transcript_excerpts"]);
 
   const sensitiveKeys = Object.entries(NODE_ENV_FIELD_SPECS)
     .filter(([, spec]) => spec.sensitive)
