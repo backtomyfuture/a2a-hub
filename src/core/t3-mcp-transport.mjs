@@ -6,6 +6,15 @@ import path from "node:path";
 import { normalizeSteerResultReason, runIdsMatch, safeDecodeRunId } from "./receipt.mjs";
 import { normalizeThinkingLevel, parseT3ModelSelection } from "./thinking.mjs";
 import {
+  createT3CausalTracker,
+  isCandidateTranscriptAssistant,
+  parseSubagentMilestone,
+  parseTodoListSnapshot,
+  T3_TRANSCRIPT_BACKFILL_MAX_CHARS,
+  T3_TRANSCRIPT_READ_MAX_CHARS_PER_ITEM,
+  T3_TRANSCRIPT_WORKING_MAX_ITEMS,
+} from "./t3-transcript.mjs";
+import {
   getValidT3McpCredential,
   readLiveT3RuntimeState,
 } from "./t3-mcp-auth.mjs";
@@ -15,6 +24,15 @@ export const T3_MCP_WAIT_SLICE_MS = 15_000;
 // 单次 wait RPC 在切片之外允许的最大额外等待；T3 挂起不应答时靠它把控制权交回总超时。
 const T3_MCP_WAIT_RPC_GRACE_MS = 5_000;
 const T3_MCP_RESTART_POLL_MS = 50;
+const T3_ACTIVITY_PAGE_LIMIT = 50;
+const T3_DEFAULT_MAX_PAGES_PULSE = 3;
+const T3_DEFAULT_MAX_PAGES_TERMINAL = 8;
+const T3_BACKFILL_MAX_READS = 2;
+const T3_RECHECK_ITEMS_PER_PULSE = 4;
+const T3_CACHED_ASSISTANT_MAX_ITEMS = 60;
+const T3_TRACKED_TODOS_MAX = 20;
+const T3_TRACKED_SUBAGENTS_MAX = 50;
+const T3_BOUNDARY_READ_LIMIT = 10;
 // 这些错误明确表示 T3 未接收/未执行消息，且继续发 restart 也不会成功，steer 失败时不得回退。
 const STEER_NO_FALLBACK_CODES = new Set([
   "t3_mcp_unauthorized",
@@ -591,6 +609,43 @@ function lastFallbackText(readRes) {
   return errTxt || sysTxt || asstTxt || "";
 }
 
+function extractItemIds(item) {
+  if (!item || typeof item !== "object") return [];
+  const out = [];
+  for (const k of ["itemId", "item_id", "messageId", "message_id", "id"]) {
+    const v = String(item[k] ?? "").trim();
+    if (v && !out.includes(v)) out.push(v);
+  }
+  return out;
+}
+
+function primaryItemId(item) {
+  return extractItemIds(item)[0] || "";
+}
+
+function readActivityBoundary(readRes) {
+  const thread = readRes?.thread && typeof readRes.thread === "object" ? readRes.thread : null;
+  const items = Array.isArray(readRes?.items) ? readRes.items : [];
+  const excludeIds = new Set();
+  let maxPos = null;
+  for (const it of items) {
+    if (!it || typeof it !== "object") continue;
+    for (const eid of extractItemIds(it)) excludeIds.add(eid);
+    if (Number.isInteger(it.position) && it.position >= 0) {
+      if (maxPos === null || it.position > maxPos) maxPos = it.position;
+    }
+  }
+  const itemCount = Number(thread?.itemCount || 0);
+  const unknown = !readRes || !thread || ((itemCount > 0 || items.length > 0) && maxPos === null && excludeIds.size === 0) || (itemCount > 0 && maxPos === null);
+  return {
+    thread,
+    excludeItemIds: [...excludeIds],
+    minPositionAfter: maxPos,
+    startPosition: maxPos !== null ? maxPos : (itemCount === 0 && items.length === 0 ? -1 : -1),
+    unknown,
+  };
+}
+
 export class T3McpTransport {
   constructor(opts = {}) {
     this.client = opts.client || new T3McpClient(opts);
@@ -612,6 +667,57 @@ export class T3McpTransport {
     this.followUpRunIds = [];
     this.waitAbort = new AbortController();
     this.followWakes = true;
+    this._causalTracker = null;
+    this._saveTranscriptExcerpts = false;
+    this._isTranscriptEnabled = null;
+    this._onMilestones = null;
+    this._transcriptStopped = false;
+    this._cachedAssistantItems = new Map();
+    this._trackedTodos = new Map();
+    this._trackedSubagents = new Map();
+    this._activitySyncPromise = null;
+    this._activityPartial = false;
+    this._activitySyncedOnce = false;
+    this._ownClientRequestIds = new Set();
+  }
+
+  _resetTranscriptState({ startPosition = -1, saveTranscriptExcerpts = false, isTranscriptEnabled = null, onMilestones = null } = {}) {
+    this._saveTranscriptExcerpts = Boolean(saveTranscriptExcerpts);
+    this._isTranscriptEnabled = typeof isTranscriptEnabled === "function" ? isTranscriptEnabled : null;
+    this._onMilestones = typeof onMilestones === "function" ? onMilestones : null;
+    this._transcriptStopped = false;
+    this._cachedAssistantItems = new Map();
+    this._trackedTodos = new Map();
+    this._trackedSubagents = new Map();
+    this._activitySyncPromise = null;
+    this._activityPartial = false;
+    this._activitySyncedOnce = false;
+    this._ownClientRequestIds = new Set();
+    this._causalTracker = createT3CausalTracker({
+      threadId: this.activeThreadId,
+      seedRunIds: [...this.observedRunIds],
+      startPosition,
+      clientRequestIds: [...this._ownClientRequestIds],
+    });
+  }
+
+  _ensureCausalTracker(startPosition = -1) {
+    if (!this._causalTracker) {
+      this._causalTracker = createT3CausalTracker({
+        threadId: this.activeThreadId,
+        seedRunIds: [...this.observedRunIds],
+        startPosition,
+        clientRequestIds: [...this._ownClientRequestIds],
+      });
+    }
+    return this._causalTracker;
+  }
+
+  _registerOwnRequestId(reqId) {
+    const s = String(reqId || "").trim();
+    if (!s) return;
+    this._ownClientRequestIds.add(s);
+    this._causalTracker?.addOwnClientRequestId(s);
   }
 
   _recordRunId(raw) {
@@ -620,6 +726,34 @@ export class T3McpTransport {
     this.observedRunIds.add(s);
     const decoded = safeDecodeRunId(s);
     if (decoded) this.observedRunIds.add(decoded);
+    this._causalTracker?.addSeedRunId(s);
+  }
+
+  stopTranscriptCollection() {
+    this._transcriptStopped = true;
+    this._saveTranscriptExcerpts = false;
+    this._onMilestones = null;
+    this._cachedAssistantItems.clear();
+    this._trackedTodos.clear();
+    this._trackedSubagents.clear();
+  }
+
+  getConfirmedRunIds() {
+    const out = new Set();
+    for (const rid of this.observedRunIds) {
+      if (rid) out.add(rid);
+    }
+    if (this._causalTracker) {
+      for (const rid of this._causalTracker.getConfirmedRunIds()) {
+        if (rid) out.add(rid);
+      }
+    }
+    return [...out];
+  }
+
+  getDelegatedIntermediateRunIds(finalRunId = "") {
+    if (!this._causalTracker) return [];
+    return this._causalTracker.getDelegatedIntermediateRunIds(finalRunId);
   }
 
   _isSettledRun(raw) {
@@ -765,7 +899,7 @@ export class T3McpTransport {
   }
 
   getObservedRunIds() {
-    return [...this.observedRunIds];
+    return this.getConfirmedRunIds();
   }
 
   // 计数而非布尔：并发两次 restart 时，先完成的一次不能把仍在途的另一次标记清掉。
@@ -844,7 +978,7 @@ export class T3McpTransport {
     const thread = readRes?.thread && typeof readRes.thread === "object" ? readRes.thread : {};
     const effectiveRunIds = Array.isArray(confirmedRunIds)
       ? confirmedRunIds.map((x) => String(x || "").trim()).filter(Boolean)
-      : this.getObservedRunIds();
+      : this.getConfirmedRunIds();
     const assistant = lastAssistantEntry(readRes, {
       strictRunId: Boolean(strictRunId),
       confirmedRunIds: effectiveRunIds,
@@ -863,26 +997,382 @@ export class T3McpTransport {
     };
   }
 
-  async answerPendingQuestion(threadId, answerText, { signal } = {}) {
-    const beforePulse = await this.readPulse(threadId, { signal, strictRunId: true, confirmedRunIds: [] }).catch(() => null);
-    const beforeThread = beforePulse?.thread && typeof beforePulse.thread === "object" ? beforePulse.thread : null;
-    const prevLatest = String(beforeThread?.latestRunId || "").trim();
-    const prevActive = String(beforeThread?.activeRunId || "").trim();
-    const beforeItems = Array.isArray(beforePulse?.raw?.items) ? beforePulse.raw.items : [];
-    const beforeIds = new Set();
-    let beforeMaxPos = null;
-    for (const it of beforeItems) {
-      if (!it || typeof it !== "object") continue;
-      for (const k of ["itemId", "item_id", "messageId", "message_id", "id"]) {
-        const v = String(it[k] ?? "").trim();
-        if (v) beforeIds.add(v);
+  _cacheAssistantItem(item) {
+    const id = primaryItemId(item);
+    const key = id || `pos:${Number.isInteger(item.position) ? item.position : this._cachedAssistantItems.size}`;
+    const existing = this._cachedAssistantItems.get(key);
+    // 优先保留完整未截断版本，避免尾部轻量复查覆盖已补读完整文本。
+    if (existing && existing.textTruncated !== true && item.textTruncated === true) return;
+    this._cachedAssistantItems.set(key, { ...item });
+    while (this._cachedAssistantItems.size > T3_CACHED_ASSISTANT_MAX_ITEMS) {
+      const oldestKey = this._cachedAssistantItems.keys().next().value;
+      if (oldestKey === undefined) break;
+      this._cachedAssistantItems.delete(oldestKey);
+      this._activityPartial = true;
+    }
+  }
+
+  async _backfillTruncatedAssistant(threadId, item, { signal } = {}) {
+    const itemId = primaryItemId(item);
+    if (!itemId) {
+      this._activityPartial = true;
+      return null;
+    }
+    let assembled = typeof item.text === "string" ? item.text : "";
+    let truncated = Boolean(item.textTruncated || item.text_truncated);
+    for (let attempt = 0; attempt < T3_BACKFILL_MAX_READS && truncated; attempt += 1) {
+      if (assembled.length >= T3_TRANSCRIPT_BACKFILL_MAX_CHARS || signal?.aborted || this._transcriptStopped) {
+        break;
       }
-      if (Number.isInteger(it.position) && it.position >= 0) {
-        if (beforeMaxPos === null || it.position > beforeMaxPos) beforeMaxPos = it.position;
+      const chunkRes = await this.client.callTool(
+        "t3_thread_read",
+        {
+          threadId,
+          view: "activity",
+          itemId,
+          textOffset: assembled.length,
+          maxCharsPerItem: T3_TRANSCRIPT_READ_MAX_CHARS_PER_ITEM,
+        },
+        { signal }
+      ).catch(() => null);
+      const chunkItem = Array.isArray(chunkRes?.items)
+        ? chunkRes.items.find((it) => primaryItemId(it) === itemId) || chunkRes.items[0]
+        : chunkRes?.item || null;
+      const chunkText = typeof chunkItem?.text === "string" ? chunkItem.text : "";
+      if (!chunkText) {
+        truncated = true;
+        break;
+      }
+      assembled += chunkText;
+      if (assembled.length > T3_TRANSCRIPT_BACKFILL_MAX_CHARS) {
+        this._activityPartial = true;
+        return null;
+      }
+      truncated = Boolean(chunkItem?.textTruncated || chunkItem?.text_truncated);
+    }
+    if (truncated || !assembled.trim()) {
+      this._activityPartial = true;
+      return null;
+    }
+    return {
+      ...item,
+      text: assembled,
+      textTruncated: false,
+      text_truncated: false,
+    };
+  }
+
+  _processStructuredMilestone(item, emittedMilestones, { nowMs = Date.now() } = {}) {
+    if (!item || typeof item !== "object" || this._transcriptStopped) return;
+    const rawType = String(item.type || "").trim().toLowerCase();
+    const itemRunId = String(item.runId ?? item.run_id ?? "").trim();
+    const tracker = this._causalTracker;
+    if (!itemRunId || !tracker || !tracker.isConfirmed(itemRunId)) return;
+    const itemId = primaryItemId(item) || `pos:${Number.isInteger(item.position) ? item.position : "x"}`;
+    const pos = Number.isInteger(item.position) ? item.position : null;
+    const sourceTime = typeof (item.updatedAt ?? item.updated_at ?? item.createdAt ?? item.created_at) === "string"
+      ? String(item.updatedAt ?? item.updated_at ?? item.createdAt ?? item.created_at)
+      : "";
+
+    if (rawType === "todo_list") {
+      const snap = parseTodoListSnapshot(typeof item.text === "string" ? item.text : "");
+      if (!snap) return;
+      const prev = this._trackedTodos.get(itemId);
+      const isComplete = snap.completed >= snap.total;
+      this._trackedTodos.set(itemId, {
+        itemId,
+        lastSig: snap.signature,
+        position: pos,
+        completed: isComplete,
+        lastCheckedAt: nowMs,
+      });
+      while (this._trackedTodos.size > T3_TRACKED_TODOS_MAX) {
+        const oldestKey = this._trackedTodos.keys().next().value;
+        if (oldestKey === undefined) break;
+        this._trackedTodos.delete(oldestKey);
+      }
+      if (!prev || prev.lastSig !== snap.signature) {
+        emittedMilestones.push({
+          type: "todo_list",
+          completed: snap.completed,
+          total: snap.total,
+          active_title: snap.activeTitle,
+          msg_key: `todo:${String(itemId).slice(0, 32)}:${snap.signature}`,
+          ...(sourceTime ? { source_time: sourceTime } : {}),
+        });
+      }
+      return;
+    }
+
+    if (rawType === "subagent") {
+      // 严禁读取或保存 subagent.text / output / prompt / content 正文。
+      const sub = parseSubagentMilestone(item);
+      if (!sub) return;
+      const prev = this._trackedSubagents.get(itemId);
+      const shouldEmit = !prev
+        ? true
+        : (!prev.terminal && sub.terminal);
+      this._trackedSubagents.set(itemId, {
+        itemId,
+        lastStatus: sub.status,
+        title: sub.title,
+        position: pos,
+        terminal: sub.terminal,
+        lastCheckedAt: nowMs,
+      });
+      while (this._trackedSubagents.size > T3_TRACKED_SUBAGENTS_MAX) {
+        const oldestKey = this._trackedSubagents.keys().next().value;
+        if (oldestKey === undefined) break;
+        this._trackedSubagents.delete(oldestKey);
+      }
+      if (shouldEmit) {
+        emittedMilestones.push({
+          type: "subagent",
+          status: sub.status,
+          title: sub.title,
+          msg_key: `sub:${String(itemId).slice(0, 44)}:${sub.status}`,
+          ...(sourceTime ? { source_time: sourceTime } : {}),
+        });
       }
     }
-    const beforeItemCount = Number(beforeThread?.itemCount || 0);
-    const preAnswerBoundaryUnknown = !beforePulse || !beforeThread || (beforeItemCount > 0 && beforeMaxPos === null && beforeIds.size === 0);
+  }
+
+  async _recheckActiveTrackedItems(threadId, emittedMilestones, { signal, skipIds = null } = {}) {
+    const candidates = [];
+    for (const todo of this._trackedTodos.values()) {
+      if (!todo.completed && todo.itemId && !todo.itemId.startsWith("pos:") && !skipIds?.has(todo.itemId)) {
+        candidates.push({ kind: "todo", priority: 0, ...todo });
+      }
+    }
+    for (const sub of this._trackedSubagents.values()) {
+      if (!sub.terminal && sub.itemId && !sub.itemId.startsWith("pos:") && !skipIds?.has(sub.itemId)) {
+        candidates.push({ kind: "subagent", priority: 1, ...sub });
+      }
+    }
+    if (!candidates.length) return;
+    candidates.sort((a, b) => (a.priority - b.priority) || (a.lastCheckedAt - b.lastCheckedAt));
+    const batch = candidates.slice(0, T3_RECHECK_ITEMS_PER_PULSE);
+    const nowMs = Date.now();
+    for (const target of batch) {
+      if (signal?.aborted || this._transcriptStopped) break;
+      const res = await this.client.callTool(
+        "t3_thread_read",
+        {
+          threadId,
+          view: "activity",
+          itemId: target.itemId,
+          maxCharsPerItem: T3_TRANSCRIPT_READ_MAX_CHARS_PER_ITEM,
+        },
+        { signal }
+      ).catch(() => null);
+      const updated = Array.isArray(res?.items)
+        ? res.items.find((it) => primaryItemId(it) === target.itemId) || res.items[0]
+        : res?.item || null;
+      if (updated && typeof updated === "object") {
+        this._processStructuredMilestone(updated, emittedMilestones, { nowMs });
+      } else {
+        target.lastCheckedAt = nowMs;
+        if (target.kind === "todo" && this._trackedTodos.has(target.itemId)) {
+          this._trackedTodos.get(target.itemId).lastCheckedAt = nowMs;
+        } else if (target.kind === "subagent" && this._trackedSubagents.has(target.itemId)) {
+          this._trackedSubagents.get(target.itemId).lastCheckedAt = nowMs;
+        }
+      }
+    }
+  }
+
+  // 串行/合并增量读取 view=activity：推进正向因果链、有界补读截断候选助手消息、复查活跃 todo/subagent。
+  async syncActivity({
+    signal = null,
+    maxPages = T3_DEFAULT_MAX_PAGES_PULSE,
+    recheckActive = true,
+    forTerminal = false,
+    collectExcerpts = undefined,
+  } = {}) {
+    const threadId = this.activeThreadId;
+    if (!threadId) return { skipped: true, reason: "no_thread", promotedRunIds: [] };
+    const wantCollect = collectExcerpts !== undefined ? Boolean(collectExcerpts) : this._saveTranscriptExcerpts;
+    if (wantCollect && this._transcriptStopped) {
+      return { skipped: true, reason: "stopped", promotedRunIds: [] };
+    }
+    if (wantCollect && this._isTranscriptEnabled && !this._isTranscriptEnabled()) {
+      this.stopTranscriptCollection();
+      return { skipped: true, reason: "disabled", promotedRunIds: [] };
+    }
+    if (this._activitySyncPromise) {
+      await this._activitySyncPromise.catch(() => {});
+      if (!forTerminal) {
+        return { skipped: true, reason: "coalesced", promotedRunIds: [] };
+      }
+    }
+
+    const runner = (async () => {
+      const tracker = this._ensureCausalTracker(-1);
+      const emittedMilestones = [];
+      const promotedRunIds = [];
+      const seenItemIdsInPass = new Set();
+      const pageCap = Math.max(1, Math.min(20, Math.trunc(Number(maxPages) || T3_DEFAULT_MAX_PAGES_PULSE)));
+      let fetchedPages = 0;
+
+      for (let p = 0; p < pageCap; p += 1) {
+        if (signal?.aborted || (wantCollect && this._transcriptStopped)) break;
+        if (wantCollect && this._isTranscriptEnabled && !this._isTranscriptEnabled()) {
+          this.stopTranscriptCollection();
+          break;
+        }
+        const prevCursor = tracker.getState().cursor;
+        const page = await this.client.callTool(
+          "t3_thread_read",
+          {
+            threadId,
+            view: "activity",
+            afterPosition: prevCursor,
+            limit: T3_ACTIVITY_PAGE_LIMIT,
+            maxCharsPerItem: T3_TRANSCRIPT_READ_MAX_CHARS_PER_ITEM,
+          },
+          { signal }
+        ).catch(() => null);
+        if (!page || typeof page !== "object") break;
+        fetchedPages += 1;
+        this._activitySyncedOnce = true;
+
+        const items = Array.isArray(page.items) ? page.items : [];
+        const ingest = tracker.ingestPage({
+          items,
+          earlierPosition: page.earlierPosition ?? page.earlier_position ?? null,
+          hasMore: Boolean(page.hasMore || page.has_more),
+          truncated: Boolean(page.truncated),
+        });
+        if (ingest.promotedRunIds.length) promotedRunIds.push(...ingest.promotedRunIds);
+        if (ingest.revokedRunIds.length) {
+          for (const [k, cached] of this._cachedAssistantItems) {
+            const cRun = String(cached?.runId ?? cached?.run_id ?? "").trim();
+            if (cRun && ingest.revokedRunIds.some((rv) => runIdsMatch(rv, cRun))) {
+              this._cachedAssistantItems.delete(k);
+            }
+          }
+        }
+
+        if (wantCollect && !this._transcriptStopped) {
+          const confirmed = tracker.getConfirmedRunIds();
+          const nowMs = Date.now();
+          for (const item of items) {
+            if (!item || typeof item !== "object") continue;
+            const rawType = String(item.type || "").trim().toLowerCase();
+            if (rawType === "todo_list" || rawType === "subagent") {
+              const iid = primaryItemId(item);
+              if (iid) seenItemIdsInPass.add(iid);
+              this._processStructuredMilestone(item, emittedMilestones, { nowMs });
+            }
+          }
+          for (const item of ingest.newlySeenItems) {
+            if (!isCandidateTranscriptAssistant(item, { allowedRunIds: confirmed, threadId })) continue;
+            if (item.textTruncated === true || item.text_truncated === true) {
+              const full = await this._backfillTruncatedAssistant(threadId, item, { signal });
+              if (full) this._cacheAssistantItem(full);
+            } else {
+              this._cacheAssistantItem(item);
+            }
+          }
+        }
+
+        const nextCursor = tracker.getState().cursor;
+        const hasMore = Boolean(page.hasMore || page.has_more);
+        if (!items.length || (!hasMore && nextCursor <= prevCursor) || nextCursor <= prevCursor) {
+          break;
+        }
+        if (!hasMore && items.length < T3_ACTIVITY_PAGE_LIMIT) {
+          break;
+        }
+      }
+
+      if (wantCollect && recheckActive && !this._transcriptStopped && !signal?.aborted) {
+        if (this._isTranscriptEnabled && !this._isTranscriptEnabled()) {
+          this.stopTranscriptCollection();
+        } else {
+          await this._recheckActiveTrackedItems(threadId, emittedMilestones, { signal, skipIds: seenItemIdsInPass });
+        }
+      }
+
+      if (wantCollect && emittedMilestones.length > 0 && !this._transcriptStopped && typeof this._onMilestones === "function") {
+        if (this._isTranscriptEnabled && !this._isTranscriptEnabled()) {
+          this.stopTranscriptCollection();
+        } else {
+          try {
+            // 单批不超过工作态上限，超出部分留给下轮或按顺序裁剪由调用方管理。
+            this._onMilestones(emittedMilestones.slice(0, T3_TRANSCRIPT_WORKING_MAX_ITEMS * 2));
+          } catch {}
+        }
+      }
+
+      return {
+        skipped: false,
+        pages: fetchedPages,
+        promotedRunIds,
+        emittedMilestones: emittedMilestones.length,
+        state: tracker.getState(),
+      };
+    })();
+
+    this._activitySyncPromise = runner;
+    try {
+      return await runner;
+    } finally {
+      if (this._activitySyncPromise === runner) {
+        this._activitySyncPromise = null;
+      }
+    }
+  }
+
+  _mergeTerminalWithCachedItems(terminalReadRes) {
+    if (!this._cachedAssistantItems.size) return terminalReadRes;
+    const base = terminalReadRes && typeof terminalReadRes === "object" ? { ...terminalReadRes } : { items: [] };
+    const byKey = new Map();
+    const put = (item, fromCache) => {
+      if (!item || typeof item !== "object") return;
+      const id = primaryItemId(item);
+      const key = id
+        ? `id:${id}`
+        : (Number.isInteger(item.position) ? `pos:${item.position}` : `raw:${byKey.size}`);
+      const prev = byKey.get(key);
+      if (!prev) {
+        byKey.set(key, item);
+        return;
+      }
+      const prevTrunc = Boolean(prev.textTruncated || prev.text_truncated);
+      const curTrunc = Boolean(item.textTruncated || item.text_truncated);
+      if (prevTrunc && !curTrunc) {
+        byKey.set(key, item);
+      } else if (!fromCache && !curTrunc) {
+        byKey.set(key, item);
+      }
+    };
+    for (const item of this._cachedAssistantItems.values()) put(item, true);
+    for (const item of Array.isArray(base.items) ? base.items : []) put(item, false);
+    const mergedItems = [...byKey.values()];
+    const allHavePos = mergedItems.every((it) => Number.isInteger(it?.position));
+    if (allHavePos) mergedItems.sort((a, b) => a.position - b.position);
+    base.items = mergedItems;
+    // 仅当增量 activity 已连续无缺口无截断扫完本任务全部内容时，才清除终态 messages 30KB 预算导致的伪 earlierPosition。
+    const trackerState = this._causalTracker?.getState() || null;
+    if (this._activitySyncedOnce && !this._activityPartial && trackerState && !trackerState.partial && !trackerState.halted) {
+      delete base.earlierPosition;
+      delete base.earlier_position;
+    }
+    return base;
+  }
+
+  async answerPendingQuestion(threadId, answerText, { signal } = {}) {
+    // 回答前改用与采集一致的 view="activity" 建立 excludeItemIds + minPositionAfter 边界。
+    const beforeRead = await this.client.callTool(
+      "t3_thread_read",
+      { threadId, view: "activity", limit: T3_BOUNDARY_READ_LIMIT, maxCharsPerItem: 200, runLimit: 1 },
+      { signal }
+    ).catch(() => null);
+    const boundary = readActivityBoundary(beforeRead);
+    const beforeThread = boundary.thread;
+    const prevLatest = String(beforeThread?.latestRunId || "").trim();
+    const prevActive = String(beforeThread?.activeRunId || "").trim();
 
     const listed = await this.client.callTool(
       "t3_pending_request",
@@ -916,10 +1406,11 @@ export class T3McpTransport {
     return {
       responded: true,
       runId: preRunId,
+      startPosition: boundary.startPosition,
       preAnswerBoundary: {
-        excludeItemIds: [...beforeIds],
-        minPositionAfter: beforeMaxPos,
-        preAnswerBoundaryUnknown: preAnswerBoundaryUnknown || !preRunId,
+        excludeItemIds: boundary.excludeItemIds,
+        minPositionAfter: boundary.minPositionAfter,
+        preAnswerBoundaryUnknown: boundary.unknown || !preRunId,
       },
     };
   }
@@ -1073,9 +1564,10 @@ export class T3McpTransport {
             }
 
             if (finalRunId) this.currentRunId = finalRunId;
-            if (completedRun?.output !== undefined) this._recordFinalText(completedRun.output);
+            // 仅将本任务真正最终交付的 output 计入 finalReplyTexts，绝不把中间委派轮的 completedRun.output 混入终稿排除集。
             if (resultRun?.output !== undefined) this._recordFinalText(resultRun.output);
-            if (settled?.output !== undefined) this._recordFinalText(settled.output);
+            else if (settled?.output !== undefined) this._recordFinalText(settled.output);
+            else if (sameRun && completedRun?.output !== undefined) this._recordFinalText(completedRun.output);
             if (statusLower === "waiting" || statusLower === "needs_input") {
               return {
                 value: needsInput({
@@ -1162,7 +1654,6 @@ export class T3McpTransport {
               if (waited?.runId && !runIdsMatch(waited.runId, this.currentRunId)) this._markSettledRun(waited.runId);
               return { shouldContinue: true };
             }
-            if (waited?.output !== undefined) this._recordFinalText(waited.output);
             if (waitedRunId) this._markSettledRun(waitedRunId);
             if (waited?.runId) {
               this._recordRunId(waited.runId);
@@ -1176,6 +1667,7 @@ export class T3McpTransport {
               settling = true;
               return { shouldContinue: true };
             }
+            if (waited?.output !== undefined) this._recordFinalText(waited.output);
             return { value: waited };
           });
           if (gate.shouldContinue) continue;
@@ -1220,6 +1712,9 @@ export class T3McpTransport {
     onSessionId = null,
     onPulseSnapshot = null,
     attemptNonce = "",
+    saveTranscriptExcerpts = false,
+    isTranscriptEnabled = null,
+    onMilestones = null,
   } = {}) {
     this.waitAbort = new AbortController();
     this.launched = false;
@@ -1233,6 +1728,12 @@ export class T3McpTransport {
     this.settledRunIds = new Set();
     this.finalReplyTexts = [];
     this._preAnswerBoundary = null;
+    this._resetTranscriptState({
+      startPosition: -1,
+      saveTranscriptExcerpts: Boolean(saveTranscriptExcerpts),
+      isTranscriptEnabled,
+      onMilestones,
+    });
     const timeoutMs = Math.max(1, Number(timeoutSec) || 3600) * 1000;
     const clientRequestBase = `${task?.id || "task"}-${attemptNonce || Date.now()}`;
     let threadId = canResume ? String(sessionId || "").trim() : "";
@@ -1240,6 +1741,12 @@ export class T3McpTransport {
     try {
       if (canResume && threadId) {
         this.activeThreadId = threadId;
+        this._causalTracker = createT3CausalTracker({
+          threadId,
+          seedRunIds: [...this.observedRunIds],
+          startPosition: -1,
+          clientRequestIds: [...this._ownClientRequestIds],
+        });
         if (typeof onSessionId === "function") onSessionId(threadId);
         try {
           let answered = null;
@@ -1248,6 +1755,15 @@ export class T3McpTransport {
             if (answered?.responded) {
               this.launched = true;
               this._preAnswerBoundary = answered.preAnswerBoundary || { preAnswerBoundaryUnknown: true };
+              this._causalTracker = createT3CausalTracker({
+                threadId,
+                seedRunIds: [...this.observedRunIds],
+                startPosition: Number.isInteger(answered.startPosition) ? answered.startPosition : -1,
+                clientRequestIds: [...this._ownClientRequestIds],
+              });
+              if (this._preAnswerBoundary.preAnswerBoundaryUnknown) {
+                this._causalTracker.setBoundaryUnknown();
+              }
               if (answered.runId) {
                 this.currentRunId = answered.runId;
                 this._recordRunId(answered.runId);
@@ -1273,6 +1789,26 @@ export class T3McpTransport {
             };
           }
           if (!answered?.responded) {
+            if (this._saveTranscriptExcerpts && !this._transcriptStopped) {
+              // 续接线程发单前建立 view=activity 边界，防止旧轮消息误入因果链或过程摘录。
+              const preSendRead = await this.client.callTool(
+                "t3_thread_read",
+                { threadId, view: "activity", limit: T3_BOUNDARY_READ_LIMIT, maxCharsPerItem: 200, runLimit: 1 },
+                { signal }
+              ).catch(() => null);
+              const preBoundary = readActivityBoundary(preSendRead);
+              this._causalTracker = createT3CausalTracker({
+                threadId,
+                seedRunIds: [...this.observedRunIds],
+                startPosition: preBoundary.startPosition,
+                clientRequestIds: [...this._ownClientRequestIds],
+              });
+              if (preBoundary.unknown) {
+                this._causalTracker.setBoundaryUnknown();
+              }
+            }
+            const sendReqId = `ah-send-${clientRequestBase}`;
+            this._registerOwnRequestId(sendReqId);
             const sent = await this.client.callTool(
               "t3_thread_send",
               {
@@ -1280,7 +1816,7 @@ export class T3McpTransport {
                 message: promptText,
                 mode: "queue",
                 ...(outputSchema ? { outputSchema } : {}),
-                clientRequestId: `ah-send-${clientRequestBase}`,
+                clientRequestId: sendReqId,
               },
               { signal }
             );
@@ -1303,6 +1839,8 @@ export class T3McpTransport {
           modelCatalog,
         });
         const project = await this.resolveProject(workspaceDir, { signal });
+        const launchReqId = `ah-launch-${clientRequestBase}`;
+        this._registerOwnRequestId(launchReqId);
         const launched = await this.client.callTool(
           "t3_thread_launch",
           {
@@ -1312,14 +1850,20 @@ export class T3McpTransport {
             message: promptText,
             ...(modelSelection ? { modelSelection } : {}),
             ...(outputSchema ? { outputSchema } : {}),
-            clientRequestId: `ah-launch-${clientRequestBase}`,
+            clientRequestId: launchReqId,
           },
           { signal }
         );
         threadId = String(launched?.threadId || "").trim();
+        this.activeThreadId = threadId;
+        this._causalTracker = createT3CausalTracker({
+          threadId,
+          seedRunIds: [...this.observedRunIds],
+          startPosition: -1,
+          clientRequestIds: [...this._ownClientRequestIds],
+        });
         this.currentRunId = String(launched?.runId || "").trim();
         this._recordRunId(this.currentRunId);
-        this.activeThreadId = threadId;
         this.launched = true;
         if (!threadId) {
           throw makeError("t3_thread_launch 未返回 threadId", "t3_mcp_launch_failed");
@@ -1364,6 +1908,15 @@ export class T3McpTransport {
 
       const finalRunId = String(waited?.resultRun?.runId || waited?.runId || this.currentRunId || "").trim();
       if (finalRunId) this._recordRunId(finalRunId);
+      if (this._saveTranscriptExcerpts && !this._transcriptStopped && (!this._isTranscriptEnabled || this._isTranscriptEnabled())) {
+        await this.syncActivity({
+          signal: AbortSignal.timeout(10_000),
+          maxPages: T3_DEFAULT_MAX_PAGES_TERMINAL,
+          recheckActive: true,
+          forTerminal: true,
+          collectExcerpts: true,
+        }).catch(() => null);
+      }
       const readRes = await this.client.callTool(
         "t3_thread_read",
         { threadId, view: "messages", limit: 100, maxCharsPerItem: 20000, runLimit: 1 },
@@ -1402,6 +1955,12 @@ export class T3McpTransport {
       };
       const needsInput = Boolean(waited?.needsInput) || statusLower === "waiting" || statusLower === "needs_input";
       const failed = !needsInput && Boolean(statusLower) && statusLower !== "completed";
+      const transcriptReadRes = readRes && !this._transcriptStopped
+        ? this._mergeTerminalWithCachedItems(readRes)
+        : (this._cachedAssistantItems.size && !this._transcriptStopped ? this._mergeTerminalWithCachedItems(null) : null);
+      const trackerState = this._causalTracker?.getState() || null;
+      const delegatedIntermediateRunIds = this.getDelegatedIntermediateRunIds(finalRunId);
+      const transcriptPartial = Boolean(this._activityPartial || trackerState?.partial);
       return {
         code: needsInput ? 2 : failed ? 1 : 0,
         stdout: JSON.stringify(payload),
@@ -1412,15 +1971,18 @@ export class T3McpTransport {
         threadLink: payload.threadLink,
         actualModel,
         status,
-        ...(readRes
+        ...(transcriptReadRes
           ? {
-              // 内部非 stdout 旁路通道：零额外 MCP 读取，绝不污染模型输出或正式回执。
+              // 内部非 stdout 旁路通道：绝不污染模型输出或正式回执。
               _transcriptRead: {
-                readRes,
+                readRes: transcriptReadRes,
                 threadId,
-                allowedRunIds: this.getObservedRunIds(),
+                finalRunId,
+                allowedRunIds: this.getConfirmedRunIds(),
+                ...(delegatedIntermediateRunIds.length ? { delegatedIntermediateRunIds } : {}),
                 finalReplyTexts: [...new Set(this.finalReplyTexts)],
                 isCompleted: !needsInput && !failed,
+                ...(transcriptPartial ? { partial: true } : {}),
                 ...(this._preAnswerBoundary ? { preAnswerBoundary: this._preAnswerBoundary } : {}),
               },
             }
@@ -1503,13 +2065,15 @@ export class T3McpTransport {
       return { delivered: false, status: "too_late", reason: "interrupted" };
     }
     try {
+      const qReqId = `ah-steer-q-${sid}`;
+      this._registerOwnRequestId(qReqId);
       const queued = await this.client.callTool(
         "t3_thread_send",
         {
           threadId,
           message,
           mode: "queue",
-          clientRequestId: `ah-steer-q-${sid}`,
+          clientRequestId: qReqId,
         },
         { signal: this.waitAbort.signal, retry: false }
       );
@@ -1535,13 +2099,15 @@ export class T3McpTransport {
       return { delivered: false, status: "too_late", reason: "interrupted" };
     }
     try {
+      const fbReqId = `ah-steer-fb-${sid}`;
+      this._registerOwnRequestId(fbReqId);
       const steered = await this.client.callTool(
         "t3_thread_send",
         {
           threadId,
           message,
           mode: "steer",
-          clientRequestId: `ah-steer-fb-${sid}`,
+          clientRequestId: fbReqId,
         },
         { signal: this.waitAbort.signal, retry: false }
       );
@@ -1573,13 +2139,15 @@ export class T3McpTransport {
     }
     this._restartsInFlight += 1;
     try {
+      const rstReqId = `ah-steer-rst-${sid}`;
+      this._registerOwnRequestId(rstReqId);
       const restarted = await this.client.callTool(
         "t3_thread_send",
         {
           threadId,
           message,
           mode: "restart",
-          clientRequestId: `ah-steer-rst-${sid}`,
+          clientRequestId: rstReqId,
         },
         { signal: this.waitAbort.signal, retry: false }
       );
@@ -1628,13 +2196,15 @@ export class T3McpTransport {
     // 在首次 RPC 发出前就计入在途屏障，确保 waitForRun 不会抢先关闭入口并返回终态。
     this._steerInFlight += 1;
     try {
+      const autoReqId = `ah-steer-${sid}`;
+      this._registerOwnRequestId(autoReqId);
       const sent = await this.client.callTool(
         "t3_thread_send",
         {
           threadId,
           message,
           mode: "auto",
-          clientRequestId: `ah-steer-${sid}`,
+          clientRequestId: autoReqId,
         },
         { signal: this.waitAbort.signal, retry: false }
       );
