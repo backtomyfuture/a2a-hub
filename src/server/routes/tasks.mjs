@@ -405,6 +405,7 @@ export async function handleTaskRoutes(ctx) {
           progress: body.progress || {},
           leaseSec: body.lease_sec,
           ackSteerIds: body.ack_steer_ids ?? body.ackSteerIds ?? [],
+          steerResults: body.steer_results ?? body.steerResults ?? [],
           actor,
           requireClaimTokenOnRetry: true,
         });

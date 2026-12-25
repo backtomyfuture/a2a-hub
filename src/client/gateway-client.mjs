@@ -361,13 +361,18 @@ export class GatewayClient {
     });
   }
 
-  heartbeat(taskId, { progress = {}, leaseSec, claimToken, claim_token, ackSteerIds, ack_steer_ids, signal = null } = {}) {
+  heartbeat(
+    taskId,
+    { progress = {}, leaseSec, claimToken, claim_token, ackSteerIds, ack_steer_ids, steerResults, steer_results, signal = null } = {}
+  ) {
     const acks = Array.isArray(ackSteerIds) ? ackSteerIds : Array.isArray(ack_steer_ids) ? ack_steer_ids : [];
+    const results = Array.isArray(steerResults) ? steerResults : Array.isArray(steer_results) ? steer_results : [];
     return this.requestWithTransientRetry("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/heartbeat`, {
       body: withClaimToken({
         progress,
         ...(leaseSec !== undefined && leaseSec !== null && leaseSec !== "" ? { lease_sec: leaseSec } : {}),
         ...(acks.length ? { ack_steer_ids: acks } : {}),
+        ...(results.length ? { steer_results: results } : {}),
       }, claimToken, claim_token),
       retryDelaysMs: this.heartbeatRetryDelaysMs,
       signal,
