@@ -605,11 +605,11 @@ test("P1-3 短期单次授权（HTTP + 同进程）、近 2 MiB 回执、权限/
       (e) => e.status === 403 && e.code === "grant_expired"
     );
 
-    // 6) 单任务累计上限 10 条（预埋 9 条后只允许再入库 1 条）
+    // 6) 单任务累计上限（预埋 T3_TRANSCRIPT_MAX_ITEMS - 1 条后只允许再入库 1 条）
     const tCap = (await hub.owner.dispatchTask({ to: "mac-p1--t3", input_text: "cap test" })).tasks[0];
     const cCap = await hub.deviceClient.claimTask(tCap.id);
     const compCap = await hub.deviceClient.complete(tCap.id, { text: "ok", claimToken: cCap.task.claim_token });
-    for (let i = 0; i < 9; i += 1) {
+    for (let i = 0; i < T3_TRANSCRIPT_MAX_ITEMS - 1; i += 1) {
       hub.rt.store.appendTaskActivity({
         task_id: tCap.id,
         root_task_id: tCap.id,
@@ -617,7 +617,7 @@ test("P1-3 短期单次授权（HTTP + 同进程）、近 2 MiB 回执、权限/
         actor_id: "mac-p1--t3",
         kind: "system",
         body: `预埋 ${i}`,
-        dedupe_key: `${T3_TRANSCRIPT_DEDUPE_PREFIX}00000000:0${i}:c:${String(i).padStart(16, "0")}`,
+        dedupe_key: `${T3_TRANSCRIPT_DEDUPE_PREFIX}00000000:${String(i).padStart(2, "0")}:c:${String(i).padStart(16, "0")}`,
       });
     }
     const capRes = await hub.deviceClient.submitTranscriptExcerpts(tCap.id, {
@@ -682,8 +682,8 @@ test("P1-3 短期单次授权（HTTP + 同进程）、近 2 MiB 回执、权限/
       (e) => e.status === 400 && e.code === "reserved_dedupe_key"
     );
 
-    // 9) normalizeServerTranscriptItems 超 10 条拒绝
-    const tooMany = normalizeServerTranscriptItems(Array.from({ length: 11 }, (_, i) => ({ text: `t${i}` })));
+    // 9) normalizeServerTranscriptItems 超上限拒绝
+    const tooMany = normalizeServerTranscriptItems(Array.from({ length: T3_TRANSCRIPT_MAX_ITEMS + 1 }, (_, i) => ({ text: `t${i}` })));
     assert.equal(tooMany.ok, false);
     assert.equal(tooMany.code, "too_many_excerpts");
   } finally {
@@ -1461,7 +1461,7 @@ test("P1-R2-1 (F1) MCP 回答后紧接并发第三方 run 时严禁劫持 runId�
     const client = {
       async callTool(name, args) {
         if (name === "t3_thread_read") {
-          if (args.limit === 1) {
+          if (args.view === "activity" || args.limit === 1) {
             return {
               thread: answered
                 ? { threadId: "thr", ...afterThread, status: "running", itemCount: 9 }
