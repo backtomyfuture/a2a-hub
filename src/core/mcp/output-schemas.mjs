@@ -42,12 +42,6 @@ const threadListItem = objectOpen({
   task_count: { type: "number" },
 }, ["context_id", "from_node", "task_count"]);
 
-const compactInspectTask = objectOpen({
-  id: { type: "string" },
-  context_id: { type: "string" },
-  state: { type: "string" },
-}, ["id", "context_id", "state"]);
-
 const fileObject = objectOpen({
   id: { type: "string" },
   uri: { type: "string" },
@@ -184,8 +178,8 @@ export const MCP_OUTPUT_SCHEMAS = {
       checked_at: { type: "number" },
       agents: { type: "object" },
       devices: { type: "object" },
-      active_tasks: { type: "array", items: compactInspectTask },
-      pending_approvals: { type: "array", items: compactInspectTask },
+      active_tasks: { type: "array" },
+      pending_approvals: { type: "array" },
       unread: { type: "object" },
       from_node: { type: "string" },
       mine: { type: "boolean" },
@@ -199,6 +193,17 @@ export const MCP_OUTPUT_SCHEMAS = {
       task: taskObject,
       approvals: { type: "array" },
       subtasks: { type: "array", items: taskObject },
+      recent_activities: {
+        type: "array",
+        items: objectOpen({
+          id: { type: "number" },
+          kind: { type: "string" },
+          source_type: { type: "string" },
+          body: { type: "string" },
+          created_at: { type: "string" },
+        }, ["id", "kind", "source_type", "body", "created_at"]),
+      },
+      activity_count: { type: "number" },
       thread: threadObject,
       tasks: { type: "array", items: taskObject },
       timeline: { type: "array" },
@@ -208,7 +213,7 @@ export const MCP_OUTPUT_SCHEMAS = {
     }, ["ok", "view"]),
     oneOf: [
       objectOpen({ view: { const: "overview" } }, ["view", "summary", "healthy", "counts", "agents", "devices", "active_tasks", "pending_approvals", "unread"]),
-      objectOpen({ view: { const: "task" } }, ["view", "from_node", "mine", "state", "receipt_text", "attachments", "task"]),
+      objectOpen({ view: { const: "task" } }, ["view", "from_node", "mine", "state", "receipt_text", "attachments", "task", "recent_activities", "activity_count"]),
       objectOpen({ view: { const: "context" } }, ["view", "thread", "tasks", "timeline"]),
       objectOpen({ view: { const: "workflow" } }, ["view", "run", "workflow_run", "tasks"]),
       objectOpen({ view: { const: "schedule_hook" } }, ["view", "hook"]),

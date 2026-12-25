@@ -197,7 +197,7 @@ function isPureToolPayload(text) {
 }
 
 // 截断时避开 [REDACTED] 内部，防止把占位符切碎成残缺字符。
-function truncateWithoutSplittingRedacted(text, maxChars) {
+export function truncateWithoutSplittingRedacted(text, maxChars) {
   const limit = Number.isFinite(Number(maxChars)) ? Math.trunc(Number(maxChars)) : T3_TRANSCRIPT_MAX_CHARS;
   if (limit <= 0) return "";
   if (text.length <= limit) return text;

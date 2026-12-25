@@ -1766,6 +1766,23 @@ export class HubStore {
     return rows.map((r) => serializeTaskActivity(r));
   }
 
+  // 仅查单任务最新 N 条动态并恢复时间升序，同时返回精确总数，供 Leader a2a_inspect(view="task") 轻量读取。
+  listRecentTaskActivities(taskId, { limit = 8 } = {}) {
+    const tid = String(taskId || "").trim();
+    if (!tid) return { items: [], total: 0 };
+    const safeLimit = Math.min(Math.max(sqlInt(limit, 8), 1), 50);
+    const countRow = this.stmt(
+      "SELECT COUNT(*) AS cnt FROM task_activities WHERE task_id = ?"
+    ).get(tid);
+    const total = Number(countRow?.cnt || 0);
+    if (total === 0) return { items: [], total: 0 };
+    const rows = this.stmt(
+      "SELECT * FROM task_activities WHERE task_id = ? ORDER BY id DESC LIMIT ?"
+    ).all(tid, safeLimit);
+    rows.reverse();
+    return { items: rows.map((r) => serializeTaskActivity(r)), total };
+  }
+
   getTaskActivityById(id) {
     const numId = Math.trunc(Number(id));
     if (!Number.isFinite(numId) || numId <= 0) return null;

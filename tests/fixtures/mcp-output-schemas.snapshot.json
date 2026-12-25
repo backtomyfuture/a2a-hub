@@ -564,48 +564,10 @@
         "type": "object"
       },
       "active_tasks": {
-        "type": "array",
-        "items": {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "context_id": {
-              "type": "string"
-            },
-            "state": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "context_id",
-            "state"
-          ]
-        }
+        "type": "array"
       },
       "pending_approvals": {
-        "type": "array",
-        "items": {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "context_id": {
-              "type": "string"
-            },
-            "state": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "context_id",
-            "state"
-          ]
-        }
+        "type": "array"
       },
       "unread": {
         "type": "object"
@@ -730,6 +692,39 @@
             "state"
           ]
         }
+      },
+      "recent_activities": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "number"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "source_type": {
+              "type": "string"
+            },
+            "body": {
+              "type": "string"
+            },
+            "created_at": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "source_type",
+            "body",
+            "created_at"
+          ]
+        }
+      },
+      "activity_count": {
+        "type": "number"
       },
       "thread": {
         "type": "object",
@@ -883,7 +878,9 @@
           "state",
           "receipt_text",
           "attachments",
-          "task"
+          "task",
+          "recent_activities",
+          "activity_count"
         ]
       },
       {
