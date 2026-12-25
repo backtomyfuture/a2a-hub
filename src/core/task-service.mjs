@@ -36,7 +36,16 @@ import {
   classifyFailure,
   NON_RETRYABLE_FAILURE_CLASSES,
 } from "./failure-classify.mjs";
-import { isActivityBodyWithinLimit, redactActivityEvidence, redactSensitiveText } from "./receipt.mjs";
+import {
+  formatSteerResultActivityBody,
+  isActivityBodyWithinLimit,
+  isReservedSteerResultDedupeKey,
+  normalizeSteerResultEntry,
+  redactActivityEvidence,
+  redactSensitiveText,
+  STEER_RESULT_DEDUPE_PREFIX,
+  STEER_TERMINAL_UNCONFIRMED_BODY,
+} from "./receipt.mjs";
 import {
   buildTranscriptDedupeKey,
   isReservedTranscriptDedupeKey,
@@ -67,6 +76,10 @@ import {
 } from "./task-present.mjs";
 
 export { hydrateTaskMessages, normalizeFlowAction };
+
+export function isReservedSystemActivityDedupeKey(dedupeKey) {
+  return isReservedTranscriptDedupeKey(dedupeKey) || isReservedSteerResultDedupeKey(dedupeKey);
+}
 
 export const MAX_STEERS_PER_TASK = 5;
 export const MAX_INSTRUCTIONS_PER_TASK = 20;
@@ -1324,18 +1337,83 @@ export class TaskService {
     }
   }
 
-  heartbeat(taskId, { actorId, claimToken = null, progress = {}, leaseSec, ackSteerIds = [], actor = null, requireClaimTokenOnRetry = false } = {}) {
+  _publishActivitiesUpdated(task, { deviceId = null, state = null } = {}) {
+    if (!task || !this._broker || typeof this._broker.publish !== "function") return;
+    // 无序号 SSE 失效信号（不增 changed_seq / nextSeq，不触达设备/Leader 水位）。
+    try {
+      const ag = deviceId === null ? this.store.getAgent(task.to_agent_id) : null;
+      this._broker.publish({
+        type: "task.activities_updated",
+        taskId: task.id,
+        contextId: task.context_id,
+        agentId: task.to_agent_id,
+        deviceId: deviceId !== null ? deviceId : (ag?.device_id ?? null),
+        state: state || task.state,
+      });
+    } catch {}
+  }
+
+  // 在终态/挂起/重试清除 pending_steers 前，为从未收到回执的纠偏补记一条服务端系统活动，防止石沉大海。
+  _finalizeUnconfirmedPendingSteersInTx(task, progressObj, { body = STEER_TERMINAL_UNCONFIRMED_BODY, targetState = null } = {}) {
+    const rawPending = Array.isArray(progressObj?.pending_steers) ? progressObj.pending_steers : [];
+    if (rawPending.length === 0) return false;
+    const rootTaskId = this.resolveRootTaskId(task);
+    const seen = new Set();
+    let insertedAny = false;
+    for (const s of rawPending) {
+      const sid = String(s?.steer_id || "").trim();
+      if (!sid || seen.has(sid)) continue;
+      seen.add(sid);
+      const dedupeKey = `${STEER_RESULT_DEDUPE_PREFIX}${sid}`;
+      try {
+        const { deduplicated } = this.store.appendTaskActivity({
+          task_id: task.id,
+          root_task_id: rootTaskId,
+          context_id: task.context_id,
+          actor_id: "hub",
+          claim_token: "",
+          kind: "system",
+          body,
+          evidence: [],
+          dedupe_key: dedupeKey,
+        });
+        if (!deduplicated) insertedAny = true;
+      } catch (err) {
+        if (err?.code !== "dedupe_conflict") throw err;
+      }
+    }
+    if (insertedAny) {
+      this.store.afterCommit(() => {
+        this._publishActivitiesUpdated(task, { state: targetState || task.state });
+      });
+    }
+    return insertedAny;
+  }
+
+  heartbeat(
+    taskId,
+    { actorId, claimToken = null, progress = {}, leaseSec, ackSteerIds = [], steerResults = [], actor = null, requireClaimTokenOnRetry = false } = {}
+  ) {
     return this.store.transaction(() => {
       const task = this.store.getTask(taskId);
       if (!task) throw makeHttpError("任务不存在", 404, "task_not_found");
       if (task.state !== "working") {
         throw makeHttpError(`任务状态为 ${task.state}，仅 working 支持心跳续约`, 409, "invalid_state");
       }
+      const hasNonEmptySteerResults = Array.isArray(steerResults) && steerResults.length > 0;
       this._assertClaimOwnership(task, {
         actorId,
         claimToken,
-        requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor),
+        requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor || hasNonEmptySteerResults),
+        requireTokenOnReclaim: hasNonEmptySteerResults,
       });
+      if (hasNonEmptySteerResults) {
+        // 携带 steer_results 会消费 pending_steers 并写系统活动，首次认领也必须持有匹配的有效 claim_token。
+        const storedToken = this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token ?? null;
+        if (typeof claimToken !== "string" || !claimToken.trim() || !storedToken || claimToken !== String(storedToken)) {
+          throw makeHttpError("提交纠偏结果必须携带有效且匹配的 claim_token", 409, "stale_claim");
+        }
+      }
       const now = Date.now();
       const safeLease = this._resolveLeaseSec(leaseSec, task.timeout_sec);
       const leaseUntil = now + safeLease * 1000;
@@ -1343,8 +1421,42 @@ export class TaskService {
         progress && typeof progress === "object" ? progress : {};
       const ackSet = new Set((Array.isArray(ackSteerIds) ? ackSteerIds : []).map((x) => String(x || "").trim()).filter(Boolean));
       const existingSteers = Array.isArray(task.progress?.pending_steers) ? task.progress.pending_steers : [];
-      const remainingSteers = ackSet.size > 0
-        ? existingSteers.filter((s) => !ackSet.has(String(s?.steer_id || "")))
+      const pendingSteerIdSet = new Set(existingSteers.map((s) => String(s?.steer_id || "").trim()).filter(Boolean));
+      const handledSteerIds = new Set();
+      let insertedSteerActivity = false;
+      const rawSteerResults = Array.isArray(steerResults) ? steerResults.slice(0, 50) : [];
+      let rootTaskIdForSteer = "";
+      for (const rawItem of rawSteerResults) {
+        const norm = normalizeSteerResultEntry(rawItem);
+        // 非法枚举、陌生/已处理的 steer_id、批内重复一律静默丢弃，保证幂等且不报 500。
+        if (!norm || !pendingSteerIdSet.has(norm.steer_id) || handledSteerIds.has(norm.steer_id)) continue;
+        if (!rootTaskIdForSteer) rootTaskIdForSteer = this.resolveRootTaskId(task);
+        const dedupeKey = `${STEER_RESULT_DEDUPE_PREFIX}${norm.steer_id}`;
+        const bodyText = formatSteerResultActivityBody(norm.status, { via: norm.via, reason: norm.reason });
+        try {
+          const { deduplicated } = this.store.appendTaskActivity({
+            task_id: task.id,
+            root_task_id: rootTaskIdForSteer,
+            context_id: task.context_id,
+            actor_id: "hub",
+            claim_token: "",
+            kind: "system",
+            body: bodyText,
+            evidence: [],
+            dedupe_key: dedupeKey,
+          });
+          if (!deduplicated) insertedSteerActivity = true;
+        } catch (err) {
+          if (err?.code !== "dedupe_conflict") throw err;
+        }
+        handledSteerIds.add(norm.steer_id);
+      }
+
+      const remainingSteers = (ackSet.size > 0 || handledSteerIds.size > 0)
+        ? existingSteers.filter((s) => {
+            const id = String(s?.steer_id || "");
+            return !ackSet.has(id) && !handledSteerIds.has(id);
+          })
         : existingSteers;
       const existingInstructions = Array.isArray(task.progress?.pending_instructions) ? task.progress.pending_instructions : [];
       const mergedProgress = {
@@ -1362,6 +1474,11 @@ export class TaskService {
       `).run(leaseUntil, JSON.stringify(mergedProgress), now, task.id);
 
       this.store.touchAgentSeen(actorId || task.to_agent_id, now);
+      if (insertedSteerActivity) {
+        this.store.afterCommit(() => {
+          this._publishActivitiesUpdated(task, { state: task.state });
+        });
+      }
       return {
         ...task,
         lease_until: leaseUntil,
@@ -1542,7 +1659,7 @@ export class TaskService {
     if (cleanDedupe.length > 128) {
       throw makeHttpError("dedupe_key 长度不能超过 128 字符", 400, "invalid_dedupe_key");
     }
-    if (isReservedTranscriptDedupeKey(cleanDedupe)) {
+    if (isReservedSystemActivityDedupeKey(cleanDedupe)) {
       throw makeHttpError("dedupe_key 使用了服务端保留前缀", 400, "reserved_dedupe_key");
     }
     const rawAckIds = Array.isArray(ackInstructionIds) && ackInstructionIds.length
@@ -2048,6 +2165,10 @@ export class TaskService {
       const seq = this.store.nextSeq();
       const requestId = randomId("qreq");
       const askProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
+      this._finalizeUnconfirmedPendingSteersInTx(task, askProgress, {
+        body: "任务已进入等待回复，运行中纠偏结果未确认。",
+        targetState: "input-required",
+      });
       delete askProgress.pending_steers;
       delete askProgress.pending_instructions;
       this._stmt(`
@@ -2128,6 +2249,10 @@ export class TaskService {
       const seq = this.store.nextSeq();
       const requestId = randomId("req");
       const authProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
+      this._finalizeUnconfirmedPendingSteersInTx(task, authProgress, {
+        body: "任务已进入审批等待，运行中纠偏结果未确认。",
+        targetState: "auth-required",
+      });
       delete authProgress.pending_steers;
       delete authProgress.pending_instructions;
       this._stmt(`
@@ -2307,6 +2432,10 @@ export class TaskService {
       };
 
       const cleanedProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
+      this._finalizeUnconfirmedPendingSteersInTx(task, cleanedProgress, {
+        body: STEER_TERMINAL_UNCONFIRMED_BODY,
+        targetState: "completed",
+      });
       delete cleanedProgress.receipt_schema_validation;
       delete cleanedProgress.pending_steers;
       delete cleanedProgress.pending_instructions;
@@ -2714,6 +2843,10 @@ export class TaskService {
         Number(task.retry_count) < Number(task.max_retries);
 
       const cleanedFailProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
+      this._finalizeUnconfirmedPendingSteersInTx(task, cleanedFailProgress, {
+        body: canRetry ? "任务已重试重置，运行中纠偏结果未确认。" : STEER_TERMINAL_UNCONFIRMED_BODY,
+        targetState: canRetry ? "submitted" : "failed",
+      });
       delete cleanedFailProgress.pending_steers;
       delete cleanedFailProgress.pending_instructions;
 
@@ -3140,6 +3273,10 @@ export class TaskService {
       const ag = this.store.getAgent(task.to_agent_id);
 
       const cleanedCancelProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
+      this._finalizeUnconfirmedPendingSteersInTx(task, cleanedCancelProgress, {
+        body: STEER_TERMINAL_UNCONFIRMED_BODY,
+        targetState: "canceled",
+      });
       delete cleanedCancelProgress.pending_steers;
       delete cleanedCancelProgress.pending_instructions;
       this._stmt(`

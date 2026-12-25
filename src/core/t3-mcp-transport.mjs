@@ -3,7 +3,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { runIdsMatch, safeDecodeRunId } from "./receipt.mjs";
+import { normalizeSteerResultReason, runIdsMatch, safeDecodeRunId } from "./receipt.mjs";
 import { normalizeThinkingLevel, parseT3ModelSelection } from "./thinking.mjs";
 import {
   getValidT3McpCredential,
@@ -15,7 +15,7 @@ export const T3_MCP_WAIT_SLICE_MS = 15_000;
 // 单次 wait RPC 在切片之外允许的最大额外等待；T3 挂起不应答时靠它把控制权交回总超时。
 const T3_MCP_WAIT_RPC_GRACE_MS = 5_000;
 const T3_MCP_RESTART_POLL_MS = 50;
-// 这些错误说明继续发 restart 也不会成功或不安全，steer 失败时不得回退 restart。
+// 这些错误明确表示 T3 未接收/未执行消息，且继续发 restart 也不会成功，steer 失败时不得回退。
 const STEER_NO_FALLBACK_CODES = new Set([
   "t3_mcp_unauthorized",
   "t3_mcp_server_offline",
@@ -24,6 +24,111 @@ const STEER_NO_FALLBACK_CODES = new Set([
   "ABORT_ERR",
   "AbortError",
 ]);
+// 网络断开/超时/HTTP 5xx/空响应/会话失效类错误均无法确认 T3 是否已收下消息，严禁回退或重发。
+const STEER_UNKNOWN_DELIVERY_CODES = new Set([
+  "ABORT_ERR",
+  "AbortError",
+  "TimeoutError",
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "ECONNABORTED",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "t3_mcp_http_error",
+  "t3_mcp_empty",
+  "t3_mcp_session_invalid",
+]);
+const AUTO_UNSUPPORTED_PARAM_CODES = new Set([
+  "invalid_mode",
+  "unsupported_mode",
+  "invalid_argument",
+  "invalid_arguments",
+  "invalid_params",
+  "validation_error",
+  "schema_validation_error",
+  "-32602",
+]);
+const GENERIC_MCP_ERROR_CODES = new Set(["", "t3_mcp_tool_error", "t3_mcp_rpc_error"]);
+// 严格要求独立词边界的 "mode"（杜绝误匹配 model）且仅匹配否定语义（杜绝误匹配肯定句 is valid）。
+const AUTO_STRUCTURED_MODE_REJECT_RE =
+  /(?:(?:invalid|unsupported|unknown|unexpected)\s+(?:enum\s+)?(?:value\s+(?:for|of)\s+)?["'`]?(?<![A-Za-z0-9_])mode(?![A-Za-z0-9_])["'`]?|["'`]?(?<![A-Za-z0-9_])mode(?![A-Za-z0-9_])["'`]?\s*(?:[:=]\s*["'`]?auto["'`]?\s*)?(?:is\s+(?:not\s+(?:supported|valid|allowed)|unsupported|invalid|disallowed)|must\s+be\s+one\s+of|not\s+one\s+of))/i;
+const AUTO_TEXT_ONLY_MODE_REJECT_RE =
+  /(?<![A-Za-z0-9_])(?:unsupported|invalid|unknown)\s+mode(?![A-Za-z0-9_])\s*[:=]?\s*["'`]?auto["'`]?\b|(?<![A-Za-z0-9_])mode(?![A-Za-z0-9_])\s*[:=]\s*["'`]?auto["'`]?\s+is\s+(?:not\s+supported|unsupported|invalid|disallowed)\b|\binvalid\s+enum\s+value\s+for\s+["'`]?(?<![A-Za-z0-9_])mode(?![A-Za-z0-9_])["'`]?\b/i;
+const STEER_UNSUPPORTED_FALLBACK_CODES = new Set([
+  "thread_not_sendable",
+  "steer_not_supported",
+  "unsupported_steer",
+  "unsupported",
+]);
+
+function isTransportOrUncertainError(err) {
+  const code = extractToolErrorCode(err);
+  const name = String(err?.name || "");
+  if (STEER_UNKNOWN_DELIVERY_CODES.has(code) || STEER_UNKNOWN_DELIVERY_CODES.has(name)) return true;
+  if (Number(err?.status) >= 500 || Number(err?.statusCode) >= 500) return true;
+  const upperCode = code.toUpperCase();
+  if (
+    upperCode.startsWith("UND_ERR_") ||
+    upperCode === "ETIMEDOUT" ||
+    upperCode === "ECONNRESET" ||
+    upperCode === "ECONNREFUSED" ||
+    upperCode === "ENOTFOUND" ||
+    upperCode === "EAI_AGAIN"
+  ) {
+    return true;
+  }
+  const msg = String(err?.message || "");
+  return /\b(?:fetch failed|socket hang up|network\s+error|timed?\s*out|econnreset|econnrefused|etimedout|enotfound|epipe)\b/i.test(msg);
+}
+
+function isNoSteerableRunError(err) {
+  if (isTransportOrUncertainError(err)) return false;
+  const code = extractToolErrorCode(err);
+  if (STEER_NO_FALLBACK_CODES.has(code)) return false;
+  const lowerCode = code.toLowerCase();
+  if (lowerCode === "no_steerable_run" || lowerCode === "threadmanagementnosteerablerunerror") return true;
+  const name = String(err?.name || "").toLowerCase();
+  if (name === "threadmanagementnosteerablerunerror") return true;
+  // 文案兜底仅在通用 MCP 容器码/无专用码时生效，防止 upstream_error/invalid_params 等具体码被文案误判。
+  if (!GENERIC_MCP_ERROR_CODES.has(lowerCode)) return false;
+  const msg = String(err?.message || "");
+  return /ThreadManagementNoSteerableRunError|has no running turn that can be (?:steered|restarted)/i.test(msg);
+}
+
+function isAutoModeUnsupportedError(err) {
+  // 最优先排除任何传输/不确定错误与明确不可回退错误，绝不因文案包含 mode/"auto" 误触重发。
+  if (isTransportOrUncertainError(err)) return false;
+  const rawCode = extractToolErrorCode(err);
+  if (STEER_NO_FALLBACK_CODES.has(rawCode)) return false;
+  const code = rawCode.toLowerCase();
+  const rpcCode = String(err?.rpcError?.code ?? "").trim();
+  const msg = String(err?.message || "");
+  if (code === "invalid_mode" || code === "unsupported_mode") return true;
+  if (AUTO_UNSUPPORTED_PARAM_CODES.has(code)) {
+    return AUTO_STRUCTURED_MODE_REJECT_RE.test(msg);
+  }
+  // 只要存在非参数类的内层专用业务码，直接短路返回 false，绝不被外层 rpcCode(-32602) 或文案覆盖。
+  if (!GENERIC_MCP_ERROR_CODES.has(code)) return false;
+  if (AUTO_UNSUPPORTED_PARAM_CODES.has(rpcCode)) {
+    return AUTO_STRUCTURED_MODE_REJECT_RE.test(msg);
+  }
+  return AUTO_TEXT_ONLY_MODE_REJECT_RE.test(msg);
+}
+
+function isExplicitSteerFallbackError(err) {
+  if (isTransportOrUncertainError(err)) return false;
+  const code = extractToolErrorCode(err).toLowerCase();
+  if (STEER_UNSUPPORTED_FALLBACK_CODES.has(code)) return true;
+  if (!GENERIC_MCP_ERROR_CODES.has(code)) return false;
+  const msg = String(err?.message || "");
+  return /mid[- ]turn steer|steer(?:ing)? (?:is )?not supported/i.test(msg);
+}
 const BOOLEAN_OFF_LEVELS = new Set(["off", "none", "false", "disabled", "no", "0"]);
 const T3_MCP_TOOLS = new Set([
   "t3_project_list",
@@ -272,7 +377,8 @@ export class T3McpClient {
     if (sid) this.sessionId = sid;
     const ctype = headerGet(resp.headers, "content-type").toLowerCase();
     const text = await resp.text();
-    if (resp.status === 404 || /invalid.?session|session.?not.?found/i.test(text)) {
+    // 仅以 HTTP 404 判定 MCP session 失效，严禁对 200/5xx 响应体做模糊正则猜测触发自动重放。
+    if (resp.status === 404) {
       throw makeError("T3 MCP session 失效", "t3_mcp_session_invalid", { status: resp.status });
     }
     if (!resp.ok) {
@@ -492,8 +598,13 @@ export class T3McpTransport {
     this.activeThreadId = "";
     this.currentRunId = "";
     this.observedRunIds = new Set();
+    this.settledRunIds = new Set();
     this.finalReplyTexts = [];
     this._restartsInFlight = 0;
+    this._steerInFlight = 0;
+    this._steerInFlightWaiters = new Set();
+    this._steerClosed = false;
+    this._abortWaitSlice = null;
     this.launched = false;
     this.finished = false;
     this.interruptReason = "";
@@ -509,6 +620,142 @@ export class T3McpTransport {
     this.observedRunIds.add(s);
     const decoded = safeDecodeRunId(s);
     if (decoded) this.observedRunIds.add(decoded);
+  }
+
+  _isSettledRun(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return false;
+    for (const done of this.settledRunIds) {
+      if (runIdsMatch(s, done)) return true;
+    }
+    return false;
+  }
+
+  _markSettledRun(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return;
+    this.settledRunIds.add(s);
+    const decoded = safeDecodeRunId(s);
+    if (decoded) this.settledRunIds.add(decoded);
+    this.followUpRunIds = this.followUpRunIds.filter((id) => !runIdsMatch(id, s));
+  }
+
+  _enqueueFollowUpRun(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return false;
+    this._recordRunId(s);
+    if (this._isSettledRun(s)) return false;
+    if (this.currentRunId && runIdsMatch(s, this.currentRunId)) return false;
+    if (this.followUpRunIds.some((id) => runIdsMatch(id, s))) return false;
+    this.followUpRunIds.push(s);
+    return true;
+  }
+
+  // 普通完成分支与 settling 结算分支共用同一套后续运行消费逻辑，按 runId 去重并跳过已结算 run。
+  _consumeNextFollowUpRun() {
+    while (this.followUpRunIds.length > 0) {
+      const next = String(this.followUpRunIds.shift() || "").trim();
+      if (!next) continue;
+      if (this._isSettledRun(next)) continue;
+      if (this.currentRunId && runIdsMatch(next, this.currentRunId)) continue;
+      this.currentRunId = next;
+      this._recordRunId(next);
+      return next;
+    }
+    return "";
+  }
+
+  _notifySteerInFlightIdle() {
+    if (this._steerInFlight > 0 || this._steerInFlightWaiters.size === 0) return;
+    const waiters = [...this._steerInFlightWaiters];
+    this._steerInFlightWaiters.clear();
+    for (const fn of waiters) {
+      try { fn(); } catch {}
+    }
+  }
+
+  _waitSteersInFlight({ signal = null, timeoutMs = Number.POSITIVE_INFINITY } = {}) {
+    if (this._steerInFlight <= 0 || signal?.aborted || timeoutMs <= 0) {
+      return Promise.resolve(this._steerInFlight <= 0);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const done = (idle) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        this._steerInFlightWaiters.delete(onIdle);
+        signal?.removeEventListener?.("abort", onAbort);
+        resolve(idle);
+      };
+      const onIdle = () => done(true);
+      const onAbort = () => done(false);
+      this._steerInFlightWaiters.add(onIdle);
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+      if (Number.isFinite(timeoutMs)) {
+        timer = setTimeout(() => done(this._steerInFlight <= 0), Math.max(1, Math.floor(timeoutMs)));
+      }
+      if (this._steerInFlight <= 0) done(true);
+    });
+  }
+
+  _switchToRun(runId) {
+    const next = String(runId || "").trim();
+    if (!next) return false;
+    this._recordRunId(next);
+    // 已结算的旧 run 绝不能回写覆盖当前 run，防止乱序响应回退旧结果。
+    if (this._isSettledRun(next)) return false;
+    if (this.currentRunId && runIdsMatch(next, this.currentRunId)) return false;
+    this.currentRunId = next;
+    // 仅中断当前 15s wait 切片以降低延迟；严禁触发 waitAbort（整单取消）。
+    try { this._abortWaitSlice?.(); } catch {}
+    return true;
+  }
+
+  _applySteerDelivery(delivery, runId, { forceVia = "", read } = {}) {
+    if (delivery === "steered") {
+      if (runId) this._recordRunId(runId);
+      return {
+        delivered: true,
+        status: "steered",
+        via: forceVia || "native",
+        delivery,
+        ...(read !== undefined ? { read } : {}),
+        ...(runId ? { runId } : {}),
+      };
+    }
+    if (delivery === "queued") {
+      if (runId) this._enqueueFollowUpRun(runId);
+      return {
+        delivered: true,
+        status: "queued",
+        via: forceVia || "queued",
+        delivery,
+        ...(runId ? { runId } : { tracked: false }),
+      };
+    }
+    if (delivery === "started") {
+      if (runId) this._switchToRun(runId);
+      return {
+        delivered: true,
+        status: "started",
+        via: forceVia || "started",
+        delivery,
+        ...(runId ? { runId } : {}),
+      };
+    }
+    if (delivery === "restarted") {
+      if (runId) this._switchToRun(runId);
+      return {
+        delivered: true,
+        status: "started",
+        via: forceVia || "restart",
+        delivery,
+        ...(runId ? { runId } : {}),
+      };
+    }
+    return { delivered: false, status: "unknown", reason: "steer_unconfirmed" };
   }
 
   _recordFinalText(raw) {
@@ -687,6 +934,11 @@ export class T3McpTransport {
     const combined = () => (signal ? AbortSignal.any([this.waitAbort.signal, signal]) : this.waitAbort.signal);
     const remaining = () => (timeoutMs > 0 ? timeoutMs - (Date.now() - started) : Number.POSITIVE_INFINITY);
     const ABORTED = Symbol("aborted");
+    let activeSliceAbort = null;
+    const abortCurrentSlice = () => {
+      try { activeSliceAbort?.abort(new Error("steer_run_switched")); } catch {}
+    };
+    this._abortWaitSlice = abortCurrentSlice;
     const waitCall = async (args) => {
       const rem = remaining();
       const budget = Number.isFinite(rem)
@@ -694,18 +946,60 @@ export class T3McpTransport {
         : args.timeoutMs + T3_MCP_WAIT_RPC_GRACE_MS;
       const outer = combined();
       const deadline = AbortSignal.timeout(Math.max(1, Math.floor(budget)));
+      const sliceAbort = new AbortController();
+      activeSliceAbort = sliceAbort;
       try {
-        return await this.client.callTool("t3_thread_wait", args, { signal: AbortSignal.any([outer, deadline]) });
+        return await this.client.callTool("t3_thread_wait", args, {
+          signal: AbortSignal.any([outer, deadline, sliceAbort.signal]),
+        });
       } catch (err) {
         if (outer.aborted) throw ABORTED;
+        // 切片被纠偏切换主动打断：立刻回到外层循环跟踪新 run，绝不触发任务级取消。
+        if (sliceAbort.signal.aborted) return { timedOut: true, status: "running", sliceSwitched: true };
         // T3 不应答时把这一片当作超时，交回外层总超时与 pending 检查。
         if (deadline.aborted) return { timedOut: true, status: "running", rpcTimedOut: true };
         throw err;
+      } finally {
+        if (activeSliceAbort === sliceAbort) activeSliceAbort = null;
+      }
+    };
+    const closeAndReturn = (result) => {
+      this._steerClosed = true;
+      return result;
+    };
+    // 严格同步零 await 临界区：只要 _steerInFlight > 0 就等待后重算；直到为 0 且同步复核无切换/排队才置位 _steerClosed。
+    const tryCloseTerminal = async (syncDecide) => {
+      while (true) {
+        if (this._steerInFlight > 0) {
+          const rem = remaining();
+          if (combined().aborted) {
+            return { exit: closeAndReturn({ aborted: true, status: "interrupted" }) };
+          }
+          if (rem <= 0) {
+            return { exit: closeAndReturn({ timedOut: true, status: "timeout" }) };
+          }
+          await this._waitSteersInFlight({ signal: combined(), timeoutMs: rem });
+          continue;
+        }
+        if (combined().aborted) {
+          return { exit: closeAndReturn({ aborted: true, status: "interrupted" }) };
+        }
+        if (remaining() <= 0) {
+          return { exit: closeAndReturn({ timedOut: true, status: "timeout" }) };
+        }
+        const decision = syncDecide();
+        if (decision?.shouldContinue) {
+          return { shouldContinue: true };
+        }
+        this._steerClosed = true;
+        return { exit: decision.value };
       }
     };
     const hasPendingRequest = async () => {
+      const rem = remaining();
+      const pulseTimeoutMs = Number.isFinite(rem) ? Math.min(15_000, Math.max(1, rem)) : 15_000;
       const pulse = await this.readPulse(threadId, {
-        signal: AbortSignal.any([combined(), AbortSignal.timeout(15_000)]),
+        signal: AbortSignal.any([combined(), AbortSignal.timeout(pulseTimeoutMs)]),
       }).catch(() => null);
       if (pulse && typeof onPulseSnapshot === "function") onPulseSnapshot(pulse);
       return Number(pulse?.pendingRequestCount || pulse?.thread?.pendingRequestCount || 0) > 0;
@@ -716,8 +1010,8 @@ export class T3McpTransport {
     let completedRun = null;
     try {
       while (true) {
-        if (combined().aborted) return { aborted: true, status: "interrupted" };
-        if (remaining() <= 0) return { timedOut: true, status: "timeout" };
+        if (combined().aborted) return closeAndReturn({ aborted: true, status: "interrupted" });
+        if (remaining() <= 0) return closeAndReturn({ timedOut: true, status: "timeout" });
         const slice = Math.max(1, Math.min(T3_MCP_WAIT_SLICE_MS, remaining()));
 
         if (settling) {
@@ -728,71 +1022,118 @@ export class T3McpTransport {
             timeoutMs: slice,
             untilDelegatedWorkSettled: true,
           });
-          // 等待期间 currentRunId 被 restart 切走：忽略旧 run 的超时或结算结果，回到新 run 继续等。
-          if (this.currentRunId !== waitedRunId) {
+          // 等待期间 currentRunId 被 steer/restart 切走或切片主动中断：忽略旧 run 结果，立刻转跟新 run。
+          if (settled?.sliceSwitched || this.currentRunId !== waitedRunId) {
             settling = false;
             completedRun = null;
             continue;
           }
           if (settled?.timedOut) {
             // 子 Agent 唤醒期间也可能出现待回答请求，必须每片检查，否则会拖到总超时。
-            if (await hasPendingRequest()) return needsInput();
+            if (await hasPendingRequest()) {
+              const gate = await tryCloseTerminal(() => {
+                if (this.currentRunId !== waitedRunId) return { shouldContinue: true };
+                return { value: needsInput() };
+              });
+              if (gate.shouldContinue) {
+                settling = false;
+                completedRun = null;
+                continue;
+              }
+              return gate.exit;
+            }
             continue;
           }
-          const resultRun = settled?.resultRun && typeof settled.resultRun === "object" ? settled.resultRun : null;
-          const topRunId = String(settled?.runId || "").trim();
-          const finalRunId = String(resultRun?.runId || topRunId || waitedRunId || "").trim();
-          const status = String(resultRun?.status || settled?.status || "completed").trim();
-          const statusLower = status.toLowerCase();
-          const isCompleted = statusLower === "completed";
-          const sameRun = !finalRunId || !waitedRunId || runIdsMatch(finalRunId, waitedRunId);
-          if (finalRunId) {
-            this.currentRunId = finalRunId;
-            this._recordRunId(finalRunId);
-          }
-          if (completedRun?.output !== undefined) this._recordFinalText(completedRun.output);
-          if (resultRun?.output !== undefined) this._recordFinalText(resultRun.output);
-          if (settled?.output !== undefined) this._recordFinalText(settled.output);
-          if (statusLower === "waiting" || statusLower === "needs_input") {
-            return needsInput({
-              ...(finalRunId ? { runId: finalRunId } : {}),
-              ...(resultRun?.output !== undefined ? { output: resultRun.output } : {}),
-            });
-          }
-          // T3 0.1.17 的 settle 顶层 runId 仍是原轮，但 output 是整个任务的权威结果；仅失败时不带旧输出。
-          const output = isCompleted
-            ? resultRun?.output !== undefined
-              ? resultRun.output
-              : settled?.output !== undefined
-                ? settled.output
-                : sameRun
-                  ? completedRun?.output
-                  : undefined
-            : undefined;
-          const topMatchesResultRun = topRunId ? runIdsMatch(topRunId, finalRunId) : sameRun;
-          const error = resultRun?.error !== undefined
-            ? resultRun.error
-            : topMatchesResultRun
-              ? settled?.error
+
+          const gate = await tryCloseTerminal(() => {
+            const resultRun = settled?.resultRun && typeof settled.resultRun === "object" ? settled.resultRun : null;
+            const topRunId = String(settled?.runId || "").trim();
+            const finalRunId = String(resultRun?.runId || topRunId || waitedRunId || "").trim();
+            const status = String(resultRun?.status || settled?.status || "completed").trim();
+            const statusLower = status.toLowerCase();
+            const isCompleted = statusLower === "completed";
+            const sameRun = !finalRunId || !waitedRunId || runIdsMatch(finalRunId, waitedRunId);
+
+            // 同步临界区内复核：若在途纠偏刚切换 currentRunId，绝不采信旧 run 结算结果，也不把新 run 误标 settled。
+            if (this.currentRunId !== waitedRunId) {
+              if (waitedRunId && !runIdsMatch(waitedRunId, this.currentRunId)) this._markSettledRun(waitedRunId);
+              if (finalRunId && !runIdsMatch(finalRunId, this.currentRunId)) this._markSettledRun(finalRunId);
+              return { shouldContinue: true };
+            }
+
+            if (waitedRunId) this._markSettledRun(waitedRunId);
+            if (finalRunId) {
+              this._markSettledRun(finalRunId);
+              this._recordRunId(finalRunId);
+            }
+
+            // 与普通完成分支共用后续运行消费：若 steer 已排队未结算的新 run，必须继续等待。
+            if (isCompleted && this._consumeNextFollowUpRun()) {
+              return { shouldContinue: true };
+            }
+
+            if (finalRunId) this.currentRunId = finalRunId;
+            if (completedRun?.output !== undefined) this._recordFinalText(completedRun.output);
+            if (resultRun?.output !== undefined) this._recordFinalText(resultRun.output);
+            if (settled?.output !== undefined) this._recordFinalText(settled.output);
+            if (statusLower === "waiting" || statusLower === "needs_input") {
+              return {
+                value: needsInput({
+                  ...(finalRunId ? { runId: finalRunId } : {}),
+                  ...(resultRun?.output !== undefined ? { output: resultRun.output } : {}),
+                }),
+              };
+            }
+            // T3 0.1.17 的 settle 顶层 runId 仍是原轮，但 output 是整个任务的权威结果；仅失败时不带旧输出。
+            const output = isCompleted
+              ? resultRun?.output !== undefined
+                ? resultRun.output
+                : settled?.output !== undefined
+                  ? settled.output
+                  : sameRun
+                    ? completedRun?.output
+                    : undefined
               : undefined;
-          const ret = {
-            ...settled,
-            ...(finalRunId ? { runId: finalRunId } : {}),
-            status,
-          };
-          if (output !== undefined) ret.output = output;
-          else delete ret.output;
-          if (error !== undefined) ret.error = error;
-          else delete ret.error;
-          return ret;
+            const topMatchesResultRun = topRunId ? runIdsMatch(topRunId, finalRunId) : sameRun;
+            const error = resultRun?.error !== undefined
+              ? resultRun.error
+              : topMatchesResultRun
+                ? settled?.error
+                : undefined;
+            const ret = {
+              ...settled,
+              ...(finalRunId ? { runId: finalRunId } : {}),
+              status,
+            };
+            if (output !== undefined) ret.output = output;
+            else delete ret.output;
+            if (error !== undefined) ret.error = error;
+            else delete ret.error;
+            return { value: ret };
+          });
+          if (gate.shouldContinue) {
+            settling = false;
+            completedRun = null;
+            continue;
+          }
+          return gate.exit;
         }
 
         const waitedRunId = this.currentRunId;
         let waited = await waitCall({ threadId, ...(waitedRunId ? { runId: waitedRunId } : {}), timeoutMs: slice });
+        if (waited?.sliceSwitched || this.currentRunId !== waitedRunId) continue;
         if (waited?.timedOut) {
           if (!(await hasPendingRequest())) continue;
           const confirm = await waitCall({ threadId, ...(this.currentRunId ? { runId: this.currentRunId } : {}), timeoutMs: 1 });
-          if (confirm?.timedOut) return needsInput();
+          if (confirm?.sliceSwitched || this.currentRunId !== waitedRunId) continue;
+          if (confirm?.timedOut) {
+            const gate = await tryCloseTerminal(() => {
+              if (this.currentRunId !== waitedRunId) return { shouldContinue: true };
+              return { value: needsInput() };
+            });
+            if (gate.shouldContinue) continue;
+            return gate.exit;
+          }
           waited = confirm;
         }
         // steer 期间 currentRunId 已换到新 run：旧 run 的任何终态都不是本任务结果。
@@ -800,36 +1141,66 @@ export class T3McpTransport {
         const status = String(waited?.status || "").trim().toLowerCase();
         if (status === "interrupted" || status === "cancelled" || status === "canceled") {
           if (this.steerRestartInFlight) {
-            // 服务端 restart 正在切换 run，退避等待新 runId，避免对旧 run 0ms 空转。
             await sleepAbortable(T3_MCP_RESTART_POLL_MS, combined());
             continue;
           }
-          return waited;
+          const gate = await tryCloseTerminal(() => {
+            if (this.currentRunId !== waitedRunId || this.steerRestartInFlight) return { shouldContinue: true };
+            return { value: waited };
+          });
+          if (gate.shouldContinue) {
+            if (this.steerRestartInFlight) await sleepAbortable(T3_MCP_RESTART_POLL_MS, combined());
+            continue;
+          }
+          return gate.exit;
         }
         if (status === "completed") {
-          if (waited?.output !== undefined) this._recordFinalText(waited.output);
-          if (waited?.runId) this._recordRunId(waited.runId);
-          if (this.followUpRunIds.length > 0) {
-            // 排队的纠偏消息会在本轮后作为新 run 执行，继续等它，避免任务结束后留下无人认领的 turn。
-            this.currentRunId = this.followUpRunIds.shift();
-            this._recordRunId(this.currentRunId);
-            continue;
-          }
-          if (this.followWakes) {
-            completedRun = waited;
-            settling = true;
-            continue;
-          }
-          return waited;
+          const gate = await tryCloseTerminal(() => {
+            // 在途纠偏刚切换 currentRunId 时，跳过旧 run 结算与文本记录，直奔新 run。
+            if (this.currentRunId !== waitedRunId) {
+              if (waitedRunId && !runIdsMatch(waitedRunId, this.currentRunId)) this._markSettledRun(waitedRunId);
+              if (waited?.runId && !runIdsMatch(waited.runId, this.currentRunId)) this._markSettledRun(waited.runId);
+              return { shouldContinue: true };
+            }
+            if (waited?.output !== undefined) this._recordFinalText(waited.output);
+            if (waitedRunId) this._markSettledRun(waitedRunId);
+            if (waited?.runId) {
+              this._recordRunId(waited.runId);
+              this._markSettledRun(waited.runId);
+            }
+            if (this._consumeNextFollowUpRun()) {
+              return { shouldContinue: true };
+            }
+            if (this.followWakes) {
+              completedRun = waited;
+              settling = true;
+              return { shouldContinue: true };
+            }
+            return { value: waited };
+          });
+          if (gate.shouldContinue) continue;
+          return gate.exit;
         }
         if (status === "waiting" || status === "needs_input") {
-          return needsInput({ output: waited?.output });
+          const gate = await tryCloseTerminal(() => {
+            if (this.currentRunId !== waitedRunId) return { shouldContinue: true };
+            return { value: needsInput({ output: waited?.output }) };
+          });
+          if (gate.shouldContinue) continue;
+          return gate.exit;
         }
-        return waited;
+        const gate = await tryCloseTerminal(() => {
+          if (this.currentRunId !== waitedRunId) return { shouldContinue: true };
+          return { value: waited };
+        });
+        if (gate.shouldContinue) continue;
+        return gate.exit;
       }
     } catch (err) {
-      if (err === ABORTED || combined().aborted) return { aborted: true, status: "interrupted" };
+      if (err === ABORTED || combined().aborted) return closeAndReturn({ aborted: true, status: "interrupted" });
       throw err;
+    } finally {
+      if (this._abortWaitSlice === abortCurrentSlice) this._abortWaitSlice = null;
     }
   }
 
@@ -853,10 +1224,13 @@ export class T3McpTransport {
     this.waitAbort = new AbortController();
     this.launched = false;
     this.finished = false;
+    this._steerClosed = false;
+    this._steerInFlight = 0;
     this.followWakes = true;
     this.followUpRunIds = [];
     this.currentRunId = "";
     this.observedRunIds = new Set();
+    this.settledRunIds = new Set();
     this.finalReplyTexts = [];
     this._preAnswerBoundary = null;
     const timeoutMs = Math.max(1, Number(timeoutSec) || 3600) * 1000;
@@ -1059,73 +1433,233 @@ export class T3McpTransport {
       }
       throw err;
     } finally {
+      this._steerClosed = true;
       this.finished = true;
     }
   }
 
-  async steer(text, { steerId } = {}) {
-    // 任务结束后迟到的纠偏不得再发：对空闲 thread 发 steer/restart 都会拉起无人认领的新 turn。
-    if (this.finished) return { delivered: false, reason: "task_finished" };
-    if (this.interruptReason) return { delivered: false, reason: "interrupted" };
-    const threadId = this.activeThreadId;
-    if (!threadId) return { delivered: false, reason: "no_active_thread" };
-    const sid = String(steerId || Date.now());
-    const message = String(text || "");
+  // 取消竞态补偿中止：不复用已完成 _interrupts Promise，独立带 3s 短超时且禁重试，防止迟到新 run 无人认领。
+  async _compensateInterruptRun(threadId, runId, reason) {
+    if (!threadId || !runId) return;
     try {
-      const steered = await this.client.callTool("t3_thread_send", {
-        threadId,
-        message,
-        mode: "steer",
-        clientRequestId: `ah-steer-${sid}`,
-      });
-      const delivery = String(steered?.delivery || "");
-      const runId = String(steered?.runId || "").trim();
-      if (delivery === "steered") {
-        if (runId) this._recordRunId(runId);
-        return { delivered: true, via: "native", delivery, read: steered.read };
-      }
-      // 服务端已接收消息（排队到下一轮或开新 run），再发 restart 会重复投递。
-      if (delivery === "queued") {
-        if (runId) {
-          this._recordRunId(runId);
-          if (runId !== this.currentRunId && !this.followUpRunIds.includes(runId)) this.followUpRunIds.push(runId);
-        }
-        return { delivered: true, via: "queued", delivery, ...(runId ? { runId } : {}) };
-      }
-      if (delivery === "started" || delivery === "restarted") {
-        if (runId) {
-          this.currentRunId = runId;
-          this._recordRunId(runId);
-        }
-        return { delivered: true, via: delivery === "restarted" ? "restart" : "queued", delivery, ...(runId ? { runId } : {}) };
-      }
-      return { delivered: false, reason: delivery || "steer_unconfirmed" };
-    } catch (err) {
-      const code = extractToolErrorCode(err) || String(err?.name || "");
-      if (STEER_NO_FALLBACK_CODES.has(code)) return { delivered: false, reason: code };
-      // 其余拒绝（如 provider 不支持 mid-turn steer）回退同一 thread 的服务端 restart。
+      await this.client.callTool(
+        "t3_thread_interrupt",
+        {
+          threadId,
+          runId,
+          stop: true,
+          reason: String(reason || "canceled during steer").slice(0, 500),
+          clientRequestId: `ah-stop-comp-${runId}-${Date.now()}`,
+        },
+        { signal: AbortSignal.timeout(3000), retry: false }
+      );
+    } catch {
+      // 补偿中止失败不抛出，避免覆盖原取消状态。
     }
-    if (this.finished || this.interruptReason) return { delivered: false, reason: "task_finished" };
+  }
+
+  // 仅在调用方已同步判定取消后才进入本异步补偿函数，确保未取消主路径零 await 让出微任务。
+  async _compensateAfterCancel(threadId, delivery, runId) {
+    if (runId && (delivery === "started" || delivery === "restarted" || delivery === "queued" || !delivery)) {
+      await this._compensateInterruptRun(threadId, runId, this.interruptReason || "canceled during steer");
+    }
+    return { delivered: false, status: "too_late", reason: "interrupted" };
+  }
+
+  _classifySteerSendError(err, fallbackReason = "unknown") {
+    const code = extractToolErrorCode(err) || String(err?.name || "");
+    if (isTransportOrUncertainError(err)) {
+      return {
+        delivered: false,
+        status: "unknown",
+        reason: normalizeSteerResultReason(code, code.toLowerCase().includes("timeout") ? "timeout" : "unknown"),
+      };
+    }
+    if (STEER_NO_FALLBACK_CODES.has(code)) {
+      const isUnknown = STEER_UNKNOWN_DELIVERY_CODES.has(code);
+      return {
+        delivered: false,
+        status: isUnknown ? "unknown" : "failed",
+        reason: normalizeSteerResultReason(code, isUnknown ? "timeout" : "steer_failed"),
+      };
+    }
+    if (isNoSteerableRunError(err) || code === "thread_not_sendable") {
+      return {
+        delivered: false,
+        status: "failed",
+        reason: normalizeSteerResultReason(isNoSteerableRunError(err) ? "no_steerable_run" : code, "steer_failed"),
+      };
+    }
+    return {
+      delivered: false,
+      status: "unknown",
+      reason: normalizeSteerResultReason(code, fallbackReason),
+    };
+  }
+
+  async _sendSteerQueueFallback({ threadId, message, sid }) {
+    if (this._steerClosed || this.finished) return { delivered: false, status: "too_late", reason: "too_late" };
+    if (this.interruptReason || this.waitAbort.signal.aborted) {
+      return { delivered: false, status: "too_late", reason: "interrupted" };
+    }
+    try {
+      const queued = await this.client.callTool(
+        "t3_thread_send",
+        {
+          threadId,
+          message,
+          mode: "queue",
+          clientRequestId: `ah-steer-q-${sid}`,
+        },
+        { signal: this.waitAbort.signal, retry: false }
+      );
+      const delivery = String(queued?.delivery || "").trim();
+      const runId = String(queued?.runId || "").trim();
+      if (this.interruptReason || this.waitAbort.signal.aborted) {
+        return await this._compensateAfterCancel(threadId, delivery || "queued", runId);
+      }
+      if (delivery) return this._applySteerDelivery(delivery, runId, { read: queued?.read });
+      if (runId) return this._applySteerDelivery("queued", runId);
+      return { delivered: false, status: "unknown", reason: "steer_unconfirmed" };
+    } catch (err) {
+      if (this.interruptReason || this.waitAbort.signal.aborted) {
+        return { delivered: false, status: "too_late", reason: "interrupted" };
+      }
+      return this._classifySteerSendError(err, "unknown");
+    }
+  }
+
+  async _sendSteerLegacyFallback({ threadId, message, sid }) {
+    if (this._steerClosed || this.finished) return { delivered: false, status: "too_late", reason: "too_late" };
+    if (this.interruptReason || this.waitAbort.signal.aborted) {
+      return { delivered: false, status: "too_late", reason: "interrupted" };
+    }
+    try {
+      const steered = await this.client.callTool(
+        "t3_thread_send",
+        {
+          threadId,
+          message,
+          mode: "steer",
+          clientRequestId: `ah-steer-fb-${sid}`,
+        },
+        { signal: this.waitAbort.signal, retry: false }
+      );
+      const delivery = String(steered?.delivery || "").trim();
+      const runId = String(steered?.runId || "").trim();
+      if (this.interruptReason || this.waitAbort.signal.aborted) {
+        return await this._compensateAfterCancel(threadId, delivery, runId);
+      }
+      return this._applySteerDelivery(delivery, runId, { read: steered?.read });
+    } catch (err) {
+      if (this.interruptReason || this.waitAbort.signal.aborted) {
+        return { delivered: false, status: "too_late", reason: "interrupted" };
+      }
+      // 最优先短路传输/不确定错误，严禁误触 NoSteerableRun 或 restart 回退。
+      if (isTransportOrUncertainError(err)) {
+        return this._classifySteerSendError(err, "unknown");
+      }
+      if (isNoSteerableRunError(err)) {
+        return await this._sendSteerQueueFallback({ threadId, message, sid });
+      }
+      const code = extractToolErrorCode(err) || String(err?.name || "");
+      if (STEER_NO_FALLBACK_CODES.has(code) || !isExplicitSteerFallbackError(err)) {
+        return this._classifySteerSendError(err, "unknown");
+      }
+    }
+    if (this._steerClosed || this.finished) return { delivered: false, status: "too_late", reason: "too_late" };
+    if (this.interruptReason || this.waitAbort.signal.aborted) {
+      return { delivered: false, status: "too_late", reason: "interrupted" };
+    }
     this._restartsInFlight += 1;
     try {
-      const restarted = await this.client.callTool("t3_thread_send", {
-        threadId,
-        message,
-        mode: "restart",
-        clientRequestId: `ah-steer-rst-${sid}`,
-      });
-      const delivery = String(restarted?.delivery || "");
+      const restarted = await this.client.callTool(
+        "t3_thread_send",
+        {
+          threadId,
+          message,
+          mode: "restart",
+          clientRequestId: `ah-steer-rst-${sid}`,
+        },
+        { signal: this.waitAbort.signal, retry: false }
+      );
+      const delivery = String(restarted?.delivery || "").trim();
       const nextRunId = String(restarted?.runId || "").trim();
-      if (nextRunId && (delivery === "restarted" || delivery === "started" || !delivery)) {
-        this.currentRunId = nextRunId;
-        this._recordRunId(nextRunId);
-        return { delivered: true, via: "restart", runId: nextRunId, delivery };
+      if (this.interruptReason || this.waitAbort.signal.aborted) {
+        return await this._compensateAfterCancel(threadId, delivery || "restarted", nextRunId);
       }
-      return { delivered: false, reason: delivery || "restart_failed" };
+      if (delivery === "restarted" || delivery === "started" || delivery === "queued" || delivery === "steered") {
+        return this._applySteerDelivery(delivery, nextRunId, {
+          forceVia: delivery === "restarted" ? "restart" : "",
+          read: restarted?.read,
+        });
+      }
+      if (nextRunId && !delivery) {
+        return this._applySteerDelivery("restarted", nextRunId, { forceVia: "restart" });
+      }
+      return { delivered: false, status: "unknown", reason: "steer_unconfirmed" };
     } catch (err) {
-      return { delivered: false, reason: extractToolErrorCode(err) || "restart_failed" };
+      if (this.interruptReason || this.waitAbort.signal.aborted) {
+        return { delivered: false, status: "too_late", reason: "interrupted" };
+      }
+      if (isTransportOrUncertainError(err)) {
+        return this._classifySteerSendError(err, "unknown");
+      }
+      if (isNoSteerableRunError(err)) {
+        return await this._sendSteerQueueFallback({ threadId, message, sid });
+      }
+      // restart 遇未知工具错误一律返 unknown，仅明确永久拒绝返回 failed。
+      return this._classifySteerSendError(err, "unknown");
     } finally {
       this._restartsInFlight = Math.max(0, this._restartsInFlight - 1);
+    }
+  }
+
+  async steer(text, { steerId } = {}) {
+    // 终态入口关闭或任务已结束后不再发送，防止对空闲 thread 拉起无人认领的新 turn。
+    if (this._steerClosed || this.finished) return { delivered: false, status: "too_late", reason: "too_late" };
+    if (this.interruptReason || this.waitAbort.signal.aborted) {
+      return { delivered: false, status: "too_late", reason: "interrupted" };
+    }
+    const threadId = this.activeThreadId;
+    if (!threadId) return { delivered: false, status: "failed", reason: "no_active_thread" };
+    const sid = String(steerId || Date.now());
+    const message = String(text || "");
+    // 在首次 RPC 发出前就计入在途屏障，确保 waitForRun 不会抢先关闭入口并返回终态。
+    this._steerInFlight += 1;
+    try {
+      const sent = await this.client.callTool(
+        "t3_thread_send",
+        {
+          threadId,
+          message,
+          mode: "auto",
+          clientRequestId: `ah-steer-${sid}`,
+        },
+        { signal: this.waitAbort.signal, retry: false }
+      );
+      const delivery = String(sent?.delivery || "").trim();
+      const runId = String(sent?.runId || "").trim();
+      if (this.interruptReason || this.waitAbort.signal.aborted) {
+        return await this._compensateAfterCancel(threadId, delivery, runId);
+      }
+      return this._applySteerDelivery(delivery, runId, { read: sent?.read });
+    } catch (err) {
+      if (this.interruptReason || this.waitAbort.signal.aborted) {
+        return { delivered: false, status: "too_late", reason: "interrupted" };
+      }
+      // 最优先短路传输/不确定错误，绝对禁止回退或重发。
+      if (isTransportOrUncertainError(err)) {
+        return this._classifySteerSendError(err, "unknown");
+      }
+      // 仅当 T3 明确拒绝 auto 模式枚举/参数时才兼容回退老路径。
+      if (isAutoModeUnsupportedError(err)) {
+        return await this._sendSteerLegacyFallback({ threadId, message, sid });
+      }
+      return this._classifySteerSendError(err, "unknown");
+    } finally {
+      this._steerInFlight = Math.max(0, this._steerInFlight - 1);
+      this._notifySteerInFlightIdle();
     }
   }
 

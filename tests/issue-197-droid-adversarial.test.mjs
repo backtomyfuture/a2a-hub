@@ -487,10 +487,10 @@ test("[BUG P0] steer: mode=steer 返回 delivery=queued/started 时仍继续发 
   }
 });
 
-test("[BUG P0] steer: mode=steer 抛 t3_mcp_unauthorized(401) 被吞掉并继续 restart；daemon 永远收不到凭据失效信号", async () => {
+test("[BUG P0] steer: mode=auto/steer 抛 t3_mcp_unauthorized(401) 被吞掉并继续 restart；daemon 永远收不到凭据失效信号", async () => {
   const { client, t } = newTransport({
     t3_thread_send: async (a) => {
-      if (a.mode === "steer") throw mkErr("rejected", "t3_mcp_unauthorized", { status: 401 });
+      if (a.mode === "auto" || a.mode === "steer") throw mkErr("rejected", "t3_mcp_unauthorized", { status: 401 });
       return { threadId: a.threadId, runId: "r2", delivery: "restarted" };
     },
   });
@@ -499,6 +499,7 @@ test("[BUG P0] steer: mode=steer 抛 t3_mcp_unauthorized(401) 被吞掉并继续
   const res = await t.steer("fix it", { steerId: "s401" });
   assert.equal(sends(client, "restart").length, 0, "401 后不得再尝试 restart");
   assert.equal(res.delivered, false);
+  assert.equal(res.status, "failed");
   assert.equal(res.reason, "t3_mcp_unauthorized", "必须把 401 原因回传给调用方以便降级: " + JSON.stringify(res));
 });
 
@@ -542,6 +543,7 @@ test("[BUG P2] steerRestartInFlight 是布尔值：并发两个 restart 时，�
   const gates = { a: deferred(), b: deferred() };
   const { t } = newTransport({
     t3_thread_send: async (a) => {
+      if (a.mode === "auto") throw mkErr("unsupported mode: auto", "invalid_mode");
       if (a.mode === "steer") throw mkErr("busy", "thread_not_sendable");
       const g = a.message === "A" ? gates.a : gates.b;
       await g.promise;

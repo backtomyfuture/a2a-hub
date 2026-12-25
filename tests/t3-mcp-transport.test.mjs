@@ -75,6 +75,11 @@ function startMockT3(opts = {}) {
     runId: "run_1",
     currentRunId: "run_1",
     steerMode: opts.steerMode || "native",
+    autoDelivery: opts.autoDelivery || "steered",
+    autoUnsupported: Boolean(opts.autoUnsupported),
+    noSteerableRun: Boolean(opts.noSteerableRun),
+    sendDelayMs: opts.sendDelayMs ?? 0,
+    sendTimeout: Boolean(opts.sendTimeout),
     waitHoldMs: opts.waitHoldMs ?? 80,
     forceUnauthorized: Boolean(opts.forceUnauthorized),
     sse: Boolean(opts.sse),
@@ -197,7 +202,40 @@ function startMockT3(opts = {}) {
         }
         if (name === "t3_thread_send") {
           state.sends.push(args);
+          if (state.sendDelayMs) await sleep(state.sendDelayMs);
+          if (typeof opts.sendHandler === "function") {
+            const custom = await opts.sendHandler(args, state);
+            if (custom) return reply(custom);
+          }
+          if (args.mode === "auto") {
+            if (state.sendTimeout) {
+              throw new Error("request timed out");
+            }
+            if (state.autoUnsupported || state.steerMode === "reject") {
+              return reply({
+                isError: true,
+                content: [{ type: "text", text: JSON.stringify({ code: "invalid_mode", message: 'Invalid mode "auto"' }) }],
+              });
+            }
+            if (state.autoDelivery === "started") {
+              state.currentRunId = "run_2";
+              return reply({ structuredContent: { threadId: args.threadId, runId: "run_2", delivery: "started" } });
+            }
+            if (state.autoDelivery === "queued") {
+              return reply({ structuredContent: { threadId: args.threadId, runId: "run_q", delivery: "queued" } });
+            }
+            return reply({ structuredContent: { threadId: args.threadId, runId: state.currentRunId, delivery: "steered", read: true } });
+          }
           if (args.mode === "steer") {
+            if (state.noSteerableRun) {
+              return reply({
+                isError: true,
+                content: [{ type: "text", text: JSON.stringify({
+                  code: "ThreadManagementNoSteerableRunError",
+                  message: `Thread ${args.threadId} has no running turn that can be steered. Send with mode:"auto" or "queue" to start a new turn there.`,
+                }) }],
+              });
+            }
             if (state.steerMode === "reject") {
               return reply({
                 isError: true,
@@ -207,6 +245,15 @@ function startMockT3(opts = {}) {
             return reply({ structuredContent: { threadId: args.threadId, runId: state.currentRunId, delivery: "steered", read: true } });
           }
           if (args.mode === "restart") {
+            if (state.noSteerableRun) {
+              return reply({
+                isError: true,
+                content: [{ type: "text", text: JSON.stringify({
+                  code: "ThreadManagementNoSteerableRunError",
+                  message: `Thread ${args.threadId} has no running turn that can be restarted.`,
+                }) }],
+              });
+            }
             state.currentRunId = "run_2";
             return reply({ structuredContent: { threadId: args.threadId, runId: "run_2", delivery: "restarted" } });
           }
@@ -568,8 +615,8 @@ test("T3 MCP 执行：launch 即激活 pulse、outputSchema 不随 steer、nativ
 
     const steered = await env.owner.steerTask(task.id, { text: "stop reading and check version" });
     assert.equal(steered.steer_mode, "native");
-    await waitFor(() => mock.state.sends.some((s) => s.mode === "steer"), { label: "steer send" });
-    const steerCall = mock.state.sends.find((s) => s.mode === "steer");
+    await waitFor(() => mock.state.sends.some((s) => s.mode === "auto"), { label: "steer send" });
+    const steerCall = mock.state.sends.find((s) => s.mode === "auto");
     assert.equal("outputSchema" in steerCall, false);
     assert.equal("freshContext" in steerCall, false);
 
@@ -622,7 +669,7 @@ test("native 模式下 instruct 自动走 native_steer", async () => {
     await waitFor(() => mock.state.launches === 1, { label: "launch" });
     const ins = await env.owner.sendTaskInstruction(task.id, { text: "please note this" });
     assert.equal(ins.channel, "native_steer");
-    await waitFor(() => mock.state.sends.some((s) => s.mode === "steer"), { label: "instruct steer" });
+    await waitFor(() => mock.state.sends.some((s) => s.mode === "auto"), { label: "instruct steer" });
     await Promise.all([...env.daemon._activeTasks.values()]);
   } finally {
     await env.done();
@@ -1238,8 +1285,8 @@ test("Issue #217: settle 真实返回结构、权威 output 优先级、失败�
   }
 });
 
-test("Issue #217: 保留原 settle 等待序列（queued 不在 settle 中切走）且 restart 切轮后忽略过时结果继续等", async () => {
-  // 1) settle 超时期间收到 queued 纠偏：继续 settle(run_1) 直到委派完成，不提前切到 run_q
+test("Issue #217 / PR1: settling 与普通完成共享后续 run 消费（不漏等 queued），且 restart 切轮后忽略过时结果继续等", async () => {
+  // 1) settle 超时期间收到 queued 纠偏：先继续 settle(run_1) 直到委派完成，随后消费未结算的 run_q
   {
     const log = [];
     let settleCalls = 0;
@@ -1257,27 +1304,30 @@ test("Issue #217: 保留原 settle 等待序列（queued 不在 settle 中切走
           assert.equal(s.via, "queued");
           return w217({ timedOut: true });
         }
-        childDone = true;
-        return w217({ output: { prUrl: "https://github.com/o/r/pull/9" }, resultRun: { runId: "run_3", status: "completed" } });
+        if (args.runId === "run_1") {
+          childDone = true;
+          return w217({ output: { prUrl: "https://github.com/o/r/pull/9" }, resultRun: { runId: "run_3", status: "completed" } });
+        }
+        return w217({ output: { prUrl: "https://github.com/o/r/pull/10" }, resultRun: { runId: "run_q", status: "completed" } });
       },
       t3_thread_read: async () => ({
         thread: { threadId: "thr_217", status: "completed" },
         items: [
           m217("assistant_message", "已派子Agent", "run_1"),
-          m217("assistant_message", "收到补充", "run_q"),
           ...(childDone ? [m217("assistant_message", "PR #9", "run_3")] : []),
+          m217("assistant_message", "收到补充 PR #10", "run_q"),
         ],
       }),
     }));
     const payload = JSON.parse((await transport.executeTask({ task: { id: "tsk_217_q_timeout" }, promptText: "p", workspaceDir: "/tmp/ws-217", timeoutSec: 5 })).stdout);
     assert.equal(childDone, true);
-    assert.deepEqual(log, ["wait(run_1)", "settle(run_1)", "settle(run_1)"]);
-    assert.equal(payload.runId, "run_3");
-    assert.equal(payload.reply, "PR #9");
-    assert.deepEqual(payload.output, { prUrl: "https://github.com/o/r/pull/9" });
+    assert.deepEqual(log, ["wait(run_1)", "settle(run_1)", "settle(run_1)", "wait(run_q)", "settle(run_q)"]);
+    assert.equal(payload.runId, "run_q");
+    assert.equal(payload.reply, "收到补充 PR #10");
+    assert.deepEqual(payload.output, { prUrl: "https://github.com/o/r/pull/10" });
   }
 
-  // 2) settle 返回 completed 时已有 queued：保持原序列，不在 settling 分支新增 queued 推进
+  // 2) settle 返回 completed 时已有未结算 queued：继续等待并消费 run_q
   {
     const log = [];
     let transport;
@@ -1286,8 +1336,11 @@ test("Issue #217: 保留原 settle 等待序列（queued 不在 settle 中切走
       t3_thread_wait: async (args) => {
         log.push(`${args.untilDelegatedWorkSettled ? "settle" : "wait"}(${args.runId})`);
         if (!args.untilDelegatedWorkSettled) return w217({ runId: args.runId });
-        await transport.steer("补充", { steerId: "q2" });
-        return w217({ output: { pr: 9 }, resultRun: { runId: "run_2", status: "completed" } });
+        if (args.runId === "run_1") {
+          await transport.steer("补充", { steerId: "q2" });
+          return w217({ output: { pr: 9 }, resultRun: { runId: "run_2", status: "completed" } });
+        }
+        return w217({ output: { pr: 10 }, resultRun: { runId: "run_q", status: "completed" } });
       },
       t3_thread_read: async () => ({
         thread: { threadId: "thr_217", status: "completed" },
@@ -1295,10 +1348,10 @@ test("Issue #217: 保留原 settle 等待序列（queued 不在 settle 中切走
       }),
     }));
     const payload = JSON.parse((await transport.executeTask({ task: { id: "tsk_217_q_done" }, promptText: "p", workspaceDir: "/tmp/ws-217", timeoutSec: 5 })).stdout);
-    assert.deepEqual(log, ["wait(run_1)", "settle(run_1)"]);
-    assert.equal(payload.runId, "run_2");
-    assert.equal(payload.reply, "PR #9");
-    assert.deepEqual(payload.output, { pr: 9 });
+    assert.deepEqual(log, ["wait(run_1)", "settle(run_1)", "wait(run_q)", "settle(run_q)"]);
+    assert.equal(payload.runId, "run_q");
+    assert.equal(payload.reply, "收到补充");
+    assert.deepEqual(payload.output, { pr: 10 });
   }
 
   // 3) settling 期间发生 restart（分别覆盖 settle 返回完成与返回超时）：忽略旧 run_1 结果并继续等 run_s

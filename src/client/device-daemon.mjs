@@ -71,6 +71,8 @@ import {
   isActivityBodyWithinLimit,
   isTransientCliFailure,
   mergeUsageRecord,
+  normalizeSteerResultEntry,
+  normalizeSteerResultReason,
   parseCliOutput,
   parseT3ThreadShowOutput,
   redactActivityEvidence,
@@ -78,6 +80,7 @@ import {
   renderWorkerCommand,
   runIdsMatch,
   sanitizePulseSummary,
+  STEER_RESULT_STATUSES,
 } from "../core/receipt.mjs";
 import { pruneLocalArtifacts } from "../core/retention.mjs";
 import { SessionStore } from "../core/session-store.mjs";
@@ -2479,6 +2482,8 @@ export class DeviceDaemon {
     // 记录因超上限或无续跑能力而本机无法消费的 steer_id：不上报 ack（不谎称已执行），但随 poll seen_steer_ids 上报防止 0ms 空转
     const suppressedSteerIds = new Set();
     const pendingAckSteerIds = [];
+    const pendingSteerResults = [];
+    const inflightSteerHeartbeats = new Set();
     const pendingRestartSteers = [];
     const appliedSteerTexts = [];
     let steerRestartCount = 0;
@@ -2496,6 +2501,7 @@ export class DeviceDaemon {
         const warm = this.warmPool?.steerActiveTask?.(task.id, { steerId, text });
         return {
           delivered: Boolean(warm?.delivered),
+          status: warm?.delivered ? "steered" : (warm?.reason === "too_late" ? "too_late" : "failed"),
           ...(warm?.delivered ? { via: "native" } : {}),
           ...(warm?.reason ? { reason: warm.reason } : {}),
         };
@@ -2555,15 +2561,69 @@ export class DeviceDaemon {
           : (payload.progress && typeof payload.progress === "object" ? payload.progress : { stage: "running" });
         const mergedProgress = pulseSnap ? { ...baseProgress, t3_pulse: pulseSnap } : baseProgress;
         const acks = pendingAckSteerIds.splice(0, pendingAckSteerIds.length);
-        return Promise.resolve(this.client.heartbeat(id, {
+        const results = pendingSteerResults.splice(0, pendingSteerResults.length);
+        const reqPromise = Promise.resolve(this.client.heartbeat(id, {
           ...payload,
           progress: mergedProgress,
           ...(acks.length ? { ackSteerIds: acks } : {}),
+          ...(results.length ? { steerResults: results } : {}),
         })).catch((err) => {
           if (acks.length) pendingAckSteerIds.unshift(...acks);
+          if (results.length) pendingSteerResults.unshift(...results);
           throw err;
         });
+        // 追踪携带纠偏 ack/结果 的在途心跳，防止终态提交看到空数组后抢先落库「结果未确认」。
+        if (acks.length > 0 || results.length > 0) {
+          inflightSteerHeartbeats.add(reqPromise);
+          void reqPromise.finally(() => inflightSteerHeartbeats.delete(reqPromise)).catch(() => {});
+        }
+        return reqPromise;
       },
+    };
+    const recordSteerResult = (sid, rawStatus, { via = "", reason = "" } = {}) => {
+      const safeStatus = STEER_RESULT_STATUSES.has(rawStatus) ? rawStatus : "unknown";
+      const safeReason = reason ? normalizeSteerResultReason(reason, safeStatus === "unknown" ? "unknown" : "steer_failed") : "";
+      const entry = normalizeSteerResultEntry({
+        steer_id: sid,
+        status: safeStatus,
+        ...(via ? { via } : {}),
+        ...(safeReason ? { reason: safeReason } : {}),
+      });
+      if (!entry) return;
+      pendingSteerResults.push(entry);
+      // 日志仅记录结构化状态字段（不含纠偏正文），确保排障可见且不泄密。
+      const meta = `task=${task.id} steer=${entry.steer_id} status=${entry.status}${entry.via ? ` via=${entry.via}` : ""}${entry.reason ? ` reason=${entry.reason}` : ""}`;
+      if (entry.status === "failed" || entry.status === "unknown" || entry.status === "too_late") {
+        this.logger.warn?.(`[device-daemon] 纠偏结果 ${meta}`);
+      } else {
+        this.logger.info?.(`[device-daemon] 纠偏结果 ${meta}`);
+      }
+    };
+    const flushSteerTelemetry = async () => {
+      // 1) 独立短预算（2500ms）等待在途纠偏心跳落定；失败或超时均不阻塞终态回执。
+      if (inflightSteerHeartbeats.size > 0) {
+        const snapshot = [...inflightSteerHeartbeats];
+        let waitTimer = null;
+        await Promise.race([
+          Promise.allSettled(snapshot),
+          new Promise((resolve) => {
+            waitTimer = setTimeout(resolve, 2500);
+            if (typeof waitTimer.unref === "function") waitTimer.unref();
+          }),
+        ]).finally(() => {
+          if (waitTimer) clearTimeout(waitTimer);
+        });
+      }
+      // 2) 若在途心跳失败回滚了待上报项，或仍有未发送项，单次短超时补发（禁多轮 20s 退避重试）。
+      if ((pendingAckSteerIds.length > 0 || pendingSteerResults.length > 0) && !hb.isAborted()) {
+        await hbClient.heartbeat(task.id, {
+          claimToken,
+          leaseSec: taskLivenessLeaseSec(),
+          timeoutMs: 2500,
+          noRetry: true,
+          signal: AbortSignal.timeout(2500),
+        }).catch(() => {});
+      }
     };
     const drainNativeSteers = async () => {
       if (nativeSteerDraining) return;
@@ -2578,11 +2638,11 @@ export class DeviceDaemon {
           nativeSteerQueue.shift();
           const sid = item.steer_id;
           const stext = item.text;
-          let deliveredRes = { delivered: false, reason: "steer_failed" };
+          let deliveredRes = { delivered: false, status: "failed", reason: "steer_failed" };
           try {
             deliveredRes = await activeExec.steer(stext, { steerId: sid });
           } catch (err) {
-            deliveredRes = { delivered: false, reason: err?.code || err?.message || "steer_failed" };
+            deliveredRes = { delivered: false, status: "unknown", reason: normalizeSteerResultReason(err?.code, "unknown") };
           }
           inflightSteerIds.delete(sid);
           if (deliveredRes?.reason === "t3_mcp_unauthorized") {
@@ -2594,6 +2654,10 @@ export class DeviceDaemon {
             pendingAckSteerIds.push(sid);
             appliedSteerTexts.push(stext);
             steeredVia = deliveredRes.via || "native";
+            const okStatus = STEER_RESULT_STATUSES.has(deliveredRes.status)
+              ? deliveredRes.status
+              : (steeredVia === "queued" ? "queued" : (steeredVia === "started" || steeredVia === "restart" ? "started" : "steered"));
+            recordSteerResult(sid, okStatus, { via: steeredVia });
             if (!hb.isAborted()) void hb.flush?.();
             continue;
           }
@@ -2604,6 +2668,13 @@ export class DeviceDaemon {
             attemptAbort?.abort(new Error("steer_restart"));
           } else {
             suppressedSteerIds.add(sid);
+            const failStatus = STEER_RESULT_STATUSES.has(deliveredRes?.status)
+              ? deliveredRes.status
+              : (deliveredRes?.reason === "too_late" || deliveredRes?.reason === "task_finished" ? "too_late" : "failed");
+            recordSteerResult(sid, failStatus, {
+              reason: deliveredRes?.reason || (failStatus === "unknown" ? "unknown" : "steer_failed"),
+            });
+            if (!hb.isAborted()) void hb.flush?.();
           }
         }
       } finally {
@@ -2632,17 +2703,19 @@ export class DeviceDaemon {
             handledAny = true;
           } else {
             suppressedSteerIds.add(sid);
+            recordSteerResult(sid, "failed", { reason: "limit_reached" });
             handledAny = true;
           }
         } else {
           suppressedSteerIds.add(sid);
+          recordSteerResult(sid, "failed", { reason: "unsupported" });
           handledAny = true;
         }
       }
       if (workerSteerMode === "native" && nativeSteerQueue.length > 0) {
         void drainNativeSteers();
       }
-      if (flushAck && pendingAckSteerIds.length > 0 && !hb.isAborted()) {
+      if (flushAck && (pendingAckSteerIds.length > 0 || pendingSteerResults.length > 0) && !hb.isAborted()) {
         void hb.flush?.();
       }
       return handledAny;
@@ -3029,8 +3102,6 @@ export class DeviceDaemon {
             pendingAckSteerIds.push(s.steer_id);
             appliedSteerTexts.push(s.text);
           }
-          // 触发 restart 续跑后立刻非阻塞 ack，避免在 60s 心跳盲区内服务端残留未确认 pending_steers
-          if (pendingAckSteerIds.length > 0) void hb.flush?.();
           steerRestartCount += 1;
           ran = true;
           const prevRestartParsed = parseCliOutput(res.stdout, res.stderr, { outputMode: effectiveOutputModeFor(res) });
@@ -3038,6 +3109,12 @@ export class DeviceDaemon {
           const activeSess = prevRestartParsed.sessionId || streamedSessionId || effectivePrevSessionId;
           if (activeSess) effectivePrevSessionId = activeSess;
           const useResumeForSteer = Boolean(activeSess && effectiveResumeCmd);
+          const restartVia = useResumeForSteer ? "restart" : "cold_restart";
+          for (const s of batch) {
+            recordSteerResult(s.steer_id, "started", { via: restartVia });
+          }
+          // 触发 restart 续跑后立刻非阻塞上报 ack 与 steer_results，避免在 60s 心跳盲区内残留未确认 pending_steers
+          if (pendingAckSteerIds.length > 0 || pendingSteerResults.length > 0) void hb.flush?.();
           const steerBlock = [
             "### 运行中纠偏指令",
             ...appliedSteerTexts.map((t) => `- ${t}`),
@@ -3269,10 +3346,9 @@ export class DeviceDaemon {
             threadInfo = null;
           }
         }
-        // 收尾前若有已生效但尚未随心跳上报的 steer ack，先尽力 flush 一次
-        if (pendingAckSteerIds.length > 0 && !hb.isAborted()) {
-          await hbClient.heartbeat(task.id, { claimToken, leaseSec: taskLivenessLeaseSec() }).catch(() => {});
-        }
+        // 收尾前关闭纠偏排空门控，并尽力把已产生的 ack 与纠偏结果随心跳上报。
+        steerDrainOpen = false;
+        await flushSteerTelemetry();
 
         let text = finalParsed.text || "(执行完成，无输出文本)";
         const initialTextForDeliverables = text;
@@ -3471,9 +3547,8 @@ export class DeviceDaemon {
             threadInfo = null;
           }
         }
-        if (pendingAckSteerIds.length > 0 && !hb.isAborted()) {
-          await hbClient.heartbeat(task.id, { claimToken, leaseSec: taskLivenessLeaseSec() }).catch(() => {});
-        }
+        steerDrainOpen = false;
+        await flushSteerTelemetry();
         t3Pulse?.stop();
         unregisterControlHook();
         hb.settle();
@@ -3530,6 +3605,8 @@ export class DeviceDaemon {
             threadInfo = null;
           }
         }
+        steerDrainOpen = false;
+        await flushSteerTelemetry();
         t3Pulse?.stop();
         unregisterControlHook();
         hb.settle();
