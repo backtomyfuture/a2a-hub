@@ -4,17 +4,173 @@
 // 2. buildDispatchWarnings：派单成功时即时提醒离线目标或高排队深度，不破坏原子契约；
 // 3. HubHealthMonitor：定期检测孤儿 submitted 积压（按目标节点聚合、避让离线设备与长周期轮询节点）、设备离线、Leader 失联，每轮异常只告警一次，恢复后自动重置。
 
+import path from "node:path";
+import { readEnvFileCached } from "./config.mjs";
 import { resolveNotifyOnState, sanitizeAlertDetail } from "./notifier.mjs";
 import { isScriptWorker } from "./script-worker.mjs";
 
 const DEFAULT_ORPHAN_MIN = 30;
+const DEFAULT_OFFLINE_ORPHAN_MIN = 15;
 const DEFAULT_OFFLINE_GRACE_MIN = 15;
+const POLL_ORPHAN_GRACE_MIN = 10;
 
 function parseMinSetting(raw, fallback) {
   if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 0) return fallback;
   return Math.trunc(n);
+}
+
+function resolveOrphanMinSetting({ env = null, configDir = null, processEnv = null } = {}) {
+  const effectiveProcessEnv = processEnv ?? (env ? null : process.env);
+  const procRaw =
+    effectiveProcessEnv && typeof effectiveProcessEnv === "object"
+      ? effectiveProcessEnv.AH_ORPHAN_TASK_MIN
+      : undefined;
+  if (procRaw !== undefined && String(procRaw).trim() !== "") {
+    return parseMinSetting(procRaw, DEFAULT_ORPHAN_MIN);
+  }
+  if (configDir) {
+    try {
+      const fileRaw = readEnvFileCached(path.join(configDir, "app.env"))?.AH_ORPHAN_TASK_MIN;
+      if (fileRaw !== undefined && String(fileRaw).trim() !== "") {
+        return parseMinSetting(fileRaw, DEFAULT_ORPHAN_MIN);
+      }
+    } catch {}
+  }
+  if (env && env.AH_ORPHAN_TASK_MIN !== undefined && String(env.AH_ORPHAN_TASK_MIN).trim() !== "") {
+    return parseMinSetting(env.AH_ORPHAN_TASK_MIN, DEFAULT_ORPHAN_MIN);
+  }
+  return DEFAULT_ORPHAN_MIN;
+}
+
+// 统一只读聚合超时未认领的 submitted 任务（供 HubHealthMonitor.tick 与 buildHubBrief 共用）：
+// - 按进入当前 submitted 的 updated_at 计等待时长（避免失败重试/审批放行立刻误报）；
+// - 已上线过但掉线的设备由 device.offline 统一归口告警，从未上线设备走兜底提示；
+// - 非 device.offline 覆盖的独立/云端节点已离线且无健康门铃可达时，短路采用较短阈值（默认 15 分钟，不超过 AH_ORPHAN_TASK_MIN）；
+// - 在线/可达轮询节点按 max(orphanMin, poll_interval_min + 10) 判定（覆盖单轮漂移而非死等 1.5x）；
+// - 按目标 Agent 聚合为单条摘要，避免积压引发推送风暴。
+export function collectOrphanSubmittedItems({
+  store,
+  broker,
+  wakeChannels = null,
+  devices = null,
+  agents = null,
+  devMap = null,
+  orphanMin = DEFAULT_ORPHAN_MIN,
+  now = Date.now(),
+} = {}) {
+  if (!store || !broker || orphanMin <= 0) return [];
+  const deviceList = Array.isArray(devices) ? devices : store.listDevices();
+  const resolvedDevMap = devMap instanceof Map ? devMap : new Map(deviceList.map((d) => [d.id, d]));
+  const agentList = Array.isArray(agents) ? agents : store.listAgents();
+  const agentMap = new Map(agentList.map((a) => [a.id, a]));
+
+  const _stmt =
+    typeof store.stmt === "function"
+      ? (sql) => store.stmt(sql)
+      : (sql) => store.db.prepare(sql);
+  const rows = _stmt(`
+    SELECT t.id, t.context_id, t.from_node, t.to_agent_id, t.title, t.retry_count, t.updated_at,
+           a.name AS agent_name, a.device_id, a.transport AS agent_transport,
+           a.poll_interval_min AS agent_poll_min,
+           EXISTS (
+             SELECT 1 FROM tasks wt
+             WHERE wt.to_agent_id = a.id AND wt.state = 'working'
+           ) AS is_busy
+    FROM tasks t
+    JOIN agents a ON a.id = t.to_agent_id
+    LEFT JOIN devices d ON d.id = a.device_id
+    WHERE t.state = 'submitted'
+      AND a.enabled = 1
+      AND a.kind != 'controller'
+      AND (a.device_id IS NULL OR d.enabled = 1)
+    ORDER BY t.updated_at ASC
+  `).all();
+
+  const offlineShortCircuitMin = Math.min(orphanMin, DEFAULT_OFFLINE_ORPHAN_MIN);
+  const overdueByAgent = new Map();
+
+  for (const r of rows) {
+    let devNeverSeen = false;
+    let devName = "";
+    let isOfflineStandalone = false;
+    const ag = agentMap.get(r.to_agent_id) || null;
+
+    if (r.device_id) {
+      const dev = resolvedDevMap.get(r.device_id);
+      if (dev && !broker.isDeviceOnline(dev, now)) {
+        // 已上线过但掉线的设备由 device.offline 统一告警；从未连上的设备不会触发 device.offline，需在此兜底提示。
+        if (dev.last_seen_at) continue;
+        devNeverSeen = true;
+        devName = dev.name || dev.id;
+      }
+    } else if (ag) {
+      const online = broker.isAgentOnline(ag, resolvedDevMap, now);
+      const reachable =
+        typeof broker.isAgentReachable === "function"
+          ? broker.isAgentReachable(ag, resolvedDevMap, now, wakeChannels)
+          : online;
+      if (!online && !reachable) {
+        isOfflineStandalone = true;
+      }
+    }
+
+    const pollMin = r.agent_transport === "poll" ? (Number(r.agent_poll_min || 5) || 5) : 0;
+    const effectiveMin = isOfflineStandalone
+      ? offlineShortCircuitMin
+      : pollMin > 0
+        ? Math.max(orphanMin, pollMin + POLL_ORPHAN_GRACE_MIN)
+        : orphanMin;
+
+    if (now - Number(r.updated_at || 0) <= effectiveMin * 60_000) continue;
+
+    let entry = overdueByAgent.get(r.to_agent_id);
+    if (!entry) {
+      entry = {
+        agent: ag,
+        effectiveMin,
+        isOfflineStandalone,
+        list: [],
+      };
+      overdueByAgent.set(r.to_agent_id, entry);
+    }
+    entry.list.push({ ...r, _devNeverSeen: devNeverSeen, _devName: devName });
+  }
+
+  const items = [];
+  for (const [agentId, entry] of overdueByAgent.entries()) {
+    const { list, agent: ag, effectiveMin, isOfflineStandalone } = entry;
+    const oldest = list[0];
+    const waitMin = Math.max(1, Math.round((now - Number(oldest.updated_at || now)) / 60_000));
+    const hasRetry = list.some((x) => Number(x.retry_count || 0) > 0);
+    const isBusy = Boolean(oldest.is_busy);
+    const agLabel = oldest.agent_name || ag?.name || agentId;
+    const countPrefix = list.length > 1 ? `共 ${list.length} 个任务（最早「${oldest.title || oldest.id}」）` : "任务";
+    const stageLabel = hasRetry ? "失败重试后重新排队" : "已排队";
+    const tailHint = oldest._devNeverSeen
+      ? `所属电脑「${oldest._devName}」尚未上线连接，任务无法认领`
+      : isOfflineStandalone
+        ? `${agLabel} 当前已离线（上次活跃：${formatAgo(ag?.last_seen_at, now)}），排队中任务无法认领，可在控制台一键取消或改派`
+        : isBusy
+          ? `${agLabel} 当前在线但有其他任务正在执行，队列出现积压`
+          : `仍未被 ${agLabel} 认领，请检查目标节点是否在线`;
+
+    items.push({
+      agent_id: agentId,
+      agent_name: agLabel,
+      task_id: oldest.id,
+      context_id: oldest.context_id,
+      from_node: oldest.from_node,
+      count: list.length,
+      title: list.length > 1 ? `${oldest.title || oldest.id} 等 ${list.length} 个任务` : (oldest.title || oldest.id),
+      wait_min: waitMin,
+      effective_min: effectiveMin,
+      offline_short_circuit: isOfflineStandalone,
+      reason: sanitizeAlertDetail(`${countPrefix}${stageLabel} ${waitMin} 分钟，${tailHint}`, 180),
+    });
+  }
+  return items;
 }
 
 function formatAgo(ms, now = Date.now()) {
@@ -188,6 +344,19 @@ export function buildHubBrief({
       ).all()
     : [];
 
+  const orphanMin = resolveOrphanMinSetting({ env, configDir, processEnv });
+  const orphanSubmitted = collectOrphanSubmittedItems({
+    store,
+    broker,
+    wakeChannels,
+    devices,
+    agents,
+    devMap,
+    orphanMin,
+    now,
+  });
+  const orphanSubmittedCount = orphanSubmitted.reduce((sum, item) => sum + Number(item.count || 0), 0);
+
   const scheduleList = schedules ? schedules.listWithStatus(null, now, { devices, agents }) : [];
   const abnormalSchedules = scheduleList.filter(
     (s) => s.health === "missed" || s.health === "failing" || s.health === "attention"
@@ -214,6 +383,19 @@ export function buildHubBrief({
       agent_id: t.to_agent_id,
       title: t.title,
       link: linkFor(t.context_id, t.id),
+    });
+  }
+  for (const o of orphanSubmitted.slice(0, 5)) {
+    attentionItems.push({
+      kind: "task.orphan_submitted",
+      task_id: o.task_id,
+      context_id: o.context_id,
+      from_node: o.from_node,
+      agent_id: o.agent_id,
+      count: o.count,
+      title: o.title,
+      detail: o.reason,
+      link: linkFor(o.context_id, o.task_id),
     });
   }
   for (const s of abnormalSchedules.slice(0, 5)) {
@@ -264,6 +446,7 @@ export function buildHubBrief({
   const issueParts = [];
   if (pendingApprovalCount) issueParts.push(`待审批 ${pendingApprovalCount}`);
   if (pendingQuestionCount) issueParts.push(`待回复 ${pendingQuestionCount}`);
+  if (orphanSubmittedCount) issueParts.push(`排队超时未认领 ${orphanSubmittedCount}`);
   if (abnormalSchedules.length) issueParts.push(`异常定时 ${abnormalSchedules.length}`);
   if (brokenAgents.length) {
     issueParts.push(`配置异常助手 ${brokenAgents.length}（${brokenAgents.slice(0, 3).map((a) => a.name || a.id).join("、")}）`);
@@ -304,6 +487,7 @@ export function buildHubBrief({
       pending_questions: pendingQuestionCount,
       working: workingCount,
       submitted: submittedCount,
+      orphan_submitted: orphanSubmittedCount,
       completed_24h: completed24h,
       failed_24h: failed24h,
       devices_online: onlineDevices.length,
@@ -340,91 +524,37 @@ export class HubHealthMonitor {
     const devices = this.store.listDevices();
     const devMap = new Map(devices.map((d) => [d.id, d]));
 
-    // 1. 孤儿 submitted 任务积压告警：
-    //    - 按进入当前 submitted 的 updated_at 计等待时长（避免失败重试/审批放行立刻误报）；
-    //    - 跳过已暂停 Agent/设备，且长周期轮询节点按 1.5x poll_interval_min 自动放宽阈值；
-    //    - 目标所属设备已离线时不再逐条刷屏（由 device.offline 统一归口告警）；
-    //    - 按目标 Agent 聚合为单条摘要告警，避免积压 50 单触发 50 条推送风暴。
-    if (orphanMin > 0) {
-      const _stmt = typeof this.store.stmt === "function"
-        ? (sql) => this.store.stmt(sql)
-        : (sql) => this.store.db.prepare(sql);
-      const rows = _stmt(`
-        SELECT t.id, t.context_id, t.from_node, t.to_agent_id, t.title, t.retry_count, t.updated_at,
-               a.name AS agent_name, a.device_id, a.transport AS agent_transport,
-               a.poll_interval_min AS agent_poll_min,
-               EXISTS (
-                 SELECT 1 FROM tasks wt
-                 WHERE wt.to_agent_id = a.id AND wt.state = 'working'
-               ) AS is_busy
-        FROM tasks t
-        JOIN agents a ON a.id = t.to_agent_id
-        LEFT JOIN devices d ON d.id = a.device_id
-        WHERE t.state = 'submitted'
-          AND a.enabled = 1
-          AND a.kind != 'controller'
-          AND (a.device_id IS NULL OR d.enabled = 1)
-        ORDER BY t.updated_at ASC
-      `).all();
+    // 1. 孤儿 submitted 任务积压告警（与 buildHubBrief 共用同一聚合口径，每轮每节点只推一次，认领/取消后自动销账）
+    const orphanItems = collectOrphanSubmittedItems({
+      store: this.store,
+      broker: this.broker,
+      wakeChannels: this.wakeChannels,
+      devices,
+      devMap,
+      orphanMin,
+      now,
+    });
+    const activeOrphanAgentIds = new Set(orphanItems.map((it) => it.agent_id));
+    for (const oldAgentId of [...this._alertedOrphanAgents]) {
+      if (!activeOrphanAgentIds.has(oldAgentId)) this._alertedOrphanAgents.delete(oldAgentId);
+    }
 
-      const overdueByAgent = new Map();
-      for (const r of rows) {
-        let devNeverSeen = false;
-        let devName = "";
-        if (r.device_id) {
-          const dev = devMap.get(r.device_id);
-          if (dev && !this.broker.isDeviceOnline(dev, now)) {
-            // 已上线过但掉线的设备由 device.offline 统一告警；从未连上的设备不会触发 device.offline，需在此兜底提示。
-            if (dev.last_seen_at) continue;
-            devNeverSeen = true;
-            devName = dev.name || dev.id;
-          }
-        }
-        const pollMin = r.agent_transport === "poll" ? (Number(r.agent_poll_min || 5) || 5) : 0;
-        const effectiveMin = pollMin > 0 ? Math.max(orphanMin, Math.ceil(pollMin * 1.5)) : orphanMin;
-        if (now - Number(r.updated_at || 0) <= effectiveMin * 60_000) continue;
-
-        let list = overdueByAgent.get(r.to_agent_id);
-        if (!list) {
-          list = [];
-          overdueByAgent.set(r.to_agent_id, list);
-        }
-        list.push({ ...r, _devNeverSeen: devNeverSeen, _devName: devName });
-      }
-
-      for (const oldAgentId of [...this._alertedOrphanAgents]) {
-        if (!overdueByAgent.has(oldAgentId)) this._alertedOrphanAgents.delete(oldAgentId);
-      }
-
-      for (const [agentId, list] of overdueByAgent.entries()) {
-        if (this._alertedOrphanAgents.has(agentId)) continue;
-        const oldest = list[0];
-        const waitMin = Math.max(1, Math.round((now - Number(oldest.updated_at || now)) / 60_000));
-        const hasRetry = list.some((x) => Number(x.retry_count || 0) > 0);
-        const isBusy = Boolean(oldest.is_busy);
-        const agLabel = oldest.agent_name || agentId;
-        const countPrefix = list.length > 1 ? `共 ${list.length} 个任务（最早「${oldest.title || oldest.id}」）` : `任务`;
-        const stageLabel = hasRetry ? "失败重试后重新排队" : "已排队";
-        const tailHint = oldest._devNeverSeen
-          ? `所属电脑「${oldest._devName}」尚未上线连接，任务无法认领`
-          : isBusy
-            ? `${agLabel} 当前在线但有其他任务正在执行，队列出现积压`
-            : `仍未被 ${agLabel} 认领，请检查目标节点是否在线`;
-        const ev = {
-          type: "task.orphan_submitted",
-          seq: this.store.nextSeq(),
-          taskId: oldest.id,
-          contextId: oldest.context_id,
-          fromNode: oldest.from_node,
-          agentId,
-          count: list.length,
-          title: list.length > 1 ? `${oldest.title || oldest.id} 等 ${list.length} 个任务` : oldest.title,
-          reason: sanitizeAlertDetail(`${countPrefix}${stageLabel} ${waitMin} 分钟，${tailHint}`, 180),
-        };
-        this.store.emitChange(ev);
-        this._alertedOrphanAgents.add(agentId);
-        events.push(ev);
-      }
+    for (const item of orphanItems) {
+      if (this._alertedOrphanAgents.has(item.agent_id)) continue;
+      const ev = {
+        type: "task.orphan_submitted",
+        seq: this.store.nextSeq(),
+        taskId: item.task_id,
+        contextId: item.context_id,
+        fromNode: item.from_node,
+        agentId: item.agent_id,
+        count: item.count,
+        title: item.title,
+        reason: item.reason,
+      };
+      this.store.emitChange(ev);
+      this._alertedOrphanAgents.add(item.agent_id);
+      events.push(ev);
     }
 
     // 2. 已上线过的设备失联告警（在线后自动清除告警标记）
