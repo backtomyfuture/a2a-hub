@@ -1400,11 +1400,20 @@ export class TaskService {
       if (task.state !== "working") {
         throw makeHttpError(`任务状态为 ${task.state}，仅 working 支持心跳续约`, 409, "invalid_state");
       }
+      const hasNonEmptySteerResults = Array.isArray(steerResults) && steerResults.length > 0;
       this._assertClaimOwnership(task, {
         actorId,
         claimToken,
-        requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor),
+        requireTokenOnRetry: Boolean(requireClaimTokenOnRetry || actor || hasNonEmptySteerResults),
+        requireTokenOnReclaim: hasNonEmptySteerResults,
       });
+      if (hasNonEmptySteerResults) {
+        // 携带 steer_results 会消费 pending_steers 并写系统活动，首次认领也必须持有匹配的有效 claim_token。
+        const storedToken = this._stmt("SELECT claim_token FROM tasks WHERE id = ?").get(task.id)?.claim_token ?? null;
+        if (typeof claimToken !== "string" || !claimToken.trim() || !storedToken || claimToken !== String(storedToken)) {
+          throw makeHttpError("提交纠偏结果必须携带有效且匹配的 claim_token", 409, "stale_claim");
+        }
+      }
       const now = Date.now();
       const safeLease = this._resolveLeaseSec(leaseSec, task.timeout_sec);
       const leaseUntil = now + safeLease * 1000;
@@ -2157,7 +2166,7 @@ export class TaskService {
       const requestId = randomId("qreq");
       const askProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
       this._finalizeUnconfirmedPendingSteersInTx(task, askProgress, {
-        body: "任务已进入等待回复，纠偏未送达执行。",
+        body: "任务已进入等待回复，运行中纠偏结果未确认。",
         targetState: "input-required",
       });
       delete askProgress.pending_steers;
@@ -2241,7 +2250,7 @@ export class TaskService {
       const requestId = randomId("req");
       const authProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
       this._finalizeUnconfirmedPendingSteersInTx(task, authProgress, {
-        body: "任务已进入审批等待，纠偏未送达执行。",
+        body: "任务已进入审批等待，运行中纠偏结果未确认。",
         targetState: "auth-required",
       });
       delete authProgress.pending_steers;
@@ -2835,7 +2844,7 @@ export class TaskService {
 
       const cleanedFailProgress = task.progress && typeof task.progress === "object" ? { ...task.progress } : {};
       this._finalizeUnconfirmedPendingSteersInTx(task, cleanedFailProgress, {
-        body: canRetry ? "任务已重试重置，纠偏未送达执行。" : STEER_TERMINAL_UNCONFIRMED_BODY,
+        body: canRetry ? "任务已重试重置，运行中纠偏结果未确认。" : STEER_TERMINAL_UNCONFIRMED_BODY,
         targetState: canRetry ? "submitted" : "failed",
       });
       delete cleanedFailProgress.pending_steers;

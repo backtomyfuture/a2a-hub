@@ -1591,7 +1591,7 @@ export function extractDeliverables(text) {
 
 // 运行中纠偏投递结果统一契约（设备端与 Hub 共享同一白名单与固定中文文案，不信任设备端自由文本）。
 export const STEER_RESULT_DEDUPE_PREFIX = "sys:steer_result:";
-export const STEER_TERMINAL_UNCONFIRMED_BODY = "任务已结束，纠偏未送达执行";
+export const STEER_TERMINAL_UNCONFIRMED_BODY = "任务已结束，运行中纠偏结果未确认";
 
 export const STEER_RESULT_STATUSES = new Set([
   "steered",
@@ -1654,13 +1654,23 @@ export function normalizeSteerResultReason(rawReason, fallback = "steer_failed")
 
 export function normalizeSteerResultEntry(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const steerId = String(raw.steer_id ?? "").trim();
-  const status = String(raw.status ?? "").trim().toLowerCase();
+  // 严格要求字段为 string，拦截 { toString: 1 } 等非字符串对象避免抛 TypeError 引发 HTTP 500。
+  if (typeof raw.steer_id !== "string" || typeof raw.status !== "string") return null;
+  const steerId = raw.steer_id.trim();
+  const status = raw.status.trim().toLowerCase();
   if (!steerId || steerId.length > 128 || !STEER_RESULT_STATUSES.has(status)) return null;
-  const viaRaw = raw.via !== undefined && raw.via !== null ? String(raw.via).trim().toLowerCase() : "";
-  const via = viaRaw && STEER_RESULT_VIAS.has(viaRaw) ? viaRaw : "";
-  const reasonRaw = raw.reason !== undefined && raw.reason !== null ? String(raw.reason).trim().toLowerCase() : "";
-  const reason = reasonRaw && STEER_RESULT_REASONS.has(reasonRaw) ? reasonRaw : "";
+  let via = "";
+  if (raw.via !== undefined && raw.via !== null) {
+    if (typeof raw.via !== "string") return null;
+    const viaRaw = raw.via.trim().toLowerCase();
+    if (viaRaw && STEER_RESULT_VIAS.has(viaRaw)) via = viaRaw;
+  }
+  let reason = "";
+  if (raw.reason !== undefined && raw.reason !== null) {
+    if (typeof raw.reason !== "string") return null;
+    const reasonRaw = raw.reason.trim().toLowerCase();
+    if (reasonRaw && STEER_RESULT_REASONS.has(reasonRaw)) reason = reasonRaw;
+  }
   return {
     steer_id: steerId,
     status,

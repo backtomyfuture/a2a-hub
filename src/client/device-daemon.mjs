@@ -2483,6 +2483,7 @@ export class DeviceDaemon {
     const suppressedSteerIds = new Set();
     const pendingAckSteerIds = [];
     const pendingSteerResults = [];
+    const inflightSteerHeartbeats = new Set();
     const pendingRestartSteers = [];
     const appliedSteerTexts = [];
     let steerRestartCount = 0;
@@ -2561,7 +2562,7 @@ export class DeviceDaemon {
         const mergedProgress = pulseSnap ? { ...baseProgress, t3_pulse: pulseSnap } : baseProgress;
         const acks = pendingAckSteerIds.splice(0, pendingAckSteerIds.length);
         const results = pendingSteerResults.splice(0, pendingSteerResults.length);
-        return Promise.resolve(this.client.heartbeat(id, {
+        const reqPromise = Promise.resolve(this.client.heartbeat(id, {
           ...payload,
           progress: mergedProgress,
           ...(acks.length ? { ackSteerIds: acks } : {}),
@@ -2571,6 +2572,12 @@ export class DeviceDaemon {
           if (results.length) pendingSteerResults.unshift(...results);
           throw err;
         });
+        // 追踪携带纠偏 ack/结果 的在途心跳，防止终态提交看到空数组后抢先落库「结果未确认」。
+        if (acks.length > 0 || results.length > 0) {
+          inflightSteerHeartbeats.add(reqPromise);
+          void reqPromise.finally(() => inflightSteerHeartbeats.delete(reqPromise)).catch(() => {});
+        }
+        return reqPromise;
       },
     };
     const recordSteerResult = (sid, rawStatus, { via = "", reason = "" } = {}) => {
@@ -2593,8 +2600,29 @@ export class DeviceDaemon {
       }
     };
     const flushSteerTelemetry = async () => {
+      // 1) 独立短预算（2500ms）等待在途纠偏心跳落定；失败或超时均不阻塞终态回执。
+      if (inflightSteerHeartbeats.size > 0) {
+        const snapshot = [...inflightSteerHeartbeats];
+        let waitTimer = null;
+        await Promise.race([
+          Promise.allSettled(snapshot),
+          new Promise((resolve) => {
+            waitTimer = setTimeout(resolve, 2500);
+            if (typeof waitTimer.unref === "function") waitTimer.unref();
+          }),
+        ]).finally(() => {
+          if (waitTimer) clearTimeout(waitTimer);
+        });
+      }
+      // 2) 若在途心跳失败回滚了待上报项，或仍有未发送项，单次短超时补发（禁多轮 20s 退避重试）。
       if ((pendingAckSteerIds.length > 0 || pendingSteerResults.length > 0) && !hb.isAborted()) {
-        await hbClient.heartbeat(task.id, { claimToken, leaseSec: taskLivenessLeaseSec() }).catch(() => {});
+        await hbClient.heartbeat(task.id, {
+          claimToken,
+          leaseSec: taskLivenessLeaseSec(),
+          timeoutMs: 2500,
+          noRetry: true,
+          signal: AbortSignal.timeout(2500),
+        }).catch(() => {});
       }
     };
     const drainNativeSteers = async () => {

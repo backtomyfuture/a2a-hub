@@ -363,10 +363,26 @@ export class GatewayClient {
 
   heartbeat(
     taskId,
-    { progress = {}, leaseSec, claimToken, claim_token, ackSteerIds, ack_steer_ids, steerResults, steer_results, signal = null } = {}
+    {
+      progress = {},
+      leaseSec,
+      claimToken,
+      claim_token,
+      ackSteerIds,
+      ack_steer_ids,
+      steerResults,
+      steer_results,
+      timeoutMs,
+      noRetry = false,
+      retryDelaysMs,
+      signal = null,
+    } = {}
   ) {
     const acks = Array.isArray(ackSteerIds) ? ackSteerIds : Array.isArray(ack_steer_ids) ? ack_steer_ids : [];
     const results = Array.isArray(steerResults) ? steerResults : Array.isArray(steer_results) ? steer_results : [];
+    const effectiveDelays = noRetry
+      ? []
+      : (Array.isArray(retryDelaysMs) ? retryDelaysMs : this.heartbeatRetryDelaysMs);
     return this.requestWithTransientRetry("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/heartbeat`, {
       body: withClaimToken({
         progress,
@@ -374,7 +390,8 @@ export class GatewayClient {
         ...(acks.length ? { ack_steer_ids: acks } : {}),
         ...(results.length ? { steer_results: results } : {}),
       }, claimToken, claim_token),
-      retryDelaysMs: this.heartbeatRetryDelaysMs,
+      retryDelaysMs: effectiveDelays,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       signal,
     });
   }

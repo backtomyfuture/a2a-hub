@@ -732,3 +732,461 @@ test("PR1-C: DeviceDaemon.drainNativeSteers 日志脱敏且终态前尽力 flush
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
+
+// ===========================================================================
+// 对抗测试回归：P0-1 / P0-2 / P1-1 / P1-2 / P1-3 / P1-4 / P2-1 / P2-2 / P2-3
+// ===========================================================================
+
+test("PR1-P0-1: 传输/不确定错误即使文案含 mode/auto/NoSteerableRun 也严禁回退或重发", async () => {
+  const autoCases = [
+    Object.assign(new Error('timeout: unexpected response for mode "auto"'), { code: "ETIMEDOUT" }),
+    Object.assign(new Error('unexpected provider failure in mode "auto"'), { code: "upstream_error" }),
+    Object.assign(new Error("Invalid threadId in auto mode"), { code: "invalid_params" }),
+    Object.assign(new Error("T3 MCP HTTP 502"), { code: "t3_mcp_http_error", status: 502 }),
+    Object.assign(new Error("T3 MCP session invalid"), { code: "t3_mcp_session_invalid", status: 404 }),
+    Object.assign(new Error("T3 MCP empty"), { code: "t3_mcp_empty" }),
+  ];
+  for (const err of autoCases) {
+    const { calls, transport } = mkTransport({
+      t3_thread_send: async () => { throw err; },
+    });
+    transport.activeThreadId = "thr_p01";
+    transport.currentRunId = "run_1";
+    const res = await transport.steer("msg", { steerId: "p01_auto" });
+    assert.equal(res.delivered, false, err.message);
+    assert.equal(res.status, "unknown", err.message);
+    assert.equal(calls.filter((c) => c.name === "t3_thread_send").length, 1, `严禁重发: ${err.message}`);
+  }
+
+  // restart 抛 ECONNRESET 且文案含 ThreadManagementNoSteerableRunError 不得再进 queue
+  {
+    const { calls, transport } = mkTransport({
+      t3_thread_send: async (args) => {
+        if (args.mode === "auto") throw Object.assign(new Error('Invalid mode "auto"'), { code: "invalid_mode" });
+        if (args.mode === "steer") throw Object.assign(new Error("busy"), { code: "thread_not_sendable" });
+        if (args.mode === "restart") {
+          throw Object.assign(new Error("ThreadManagementNoSteerableRunError connection reset"), { code: "ECONNRESET" });
+        }
+        throw new Error("should never reach queue fallback");
+      },
+    });
+    transport.activeThreadId = "thr_p01r";
+    transport.currentRunId = "run_1";
+    const res = await transport.steer("msg", { steerId: "p01_rst" });
+    assert.equal(res.delivered, false);
+    assert.equal(res.status, "unknown");
+    assert.deepEqual(calls.map((c) => c.args.mode), ["auto", "steer", "restart"]);
+  }
+
+  // restart 遇 HTTP 502 / 未知工具错误返 unknown（而非 failed/restart_failed）
+  for (const err of [
+    Object.assign(new Error("T3 MCP HTTP 502"), { code: "t3_mcp_http_error", status: 502 }),
+    Object.assign(new Error("mystery upstream error"), { code: "mystery_tool_error" }),
+  ]) {
+    const { calls, transport } = mkTransport({
+      t3_thread_send: async (args) => {
+        if (args.mode === "auto") throw Object.assign(new Error("Unsupported mode: auto"), { code: "unsupported_mode" });
+        if (args.mode === "steer") throw Object.assign(new Error("busy"), { code: "thread_not_sendable" });
+        throw err;
+      },
+    });
+    transport.activeThreadId = "thr_p01u";
+    transport.currentRunId = "run_1";
+    const res = await transport.steer("msg", { steerId: "p01_u" });
+    assert.equal(res.delivered, false);
+    assert.equal(res.status, "unknown", err.message);
+    assert.deepEqual(calls.map((c) => c.args.mode), ["auto", "steer", "restart"]);
+  }
+});
+
+test("PR1-P0-2: 屏障返回与关闭入口之间无微任务竞态（新启动的 B 必须被跟踪）", async () => {
+  const gate1 = deferred();
+  const gate2 = deferred();
+  const waitLog = [];
+  const { transport: t2 } = mkTransport({
+    t3_thread_send: async (args) => {
+      if (args.clientRequestId === "ah-steer-s1") {
+        await gate1.promise;
+        return { threadId: args.threadId, runId: "run_1", delivery: "steered" };
+      }
+      await gate2.promise;
+      return { threadId: args.threadId, runId: "run_B", delivery: "started" };
+    },
+    t3_thread_wait: async (args) => {
+      waitLog.push(`${args.untilDelegatedWorkSettled ? "settle" : "wait"}(${args.runId})`);
+      if (args.runId === "run_1" && args.untilDelegatedWorkSettled) {
+        return { threadId: args.threadId, status: "completed", resultRun: { runId: "run_1", status: "completed", output: "A" } };
+      }
+      return {
+        threadId: args.threadId,
+        runId: args.runId,
+        status: "completed",
+        ...(args.untilDelegatedWorkSettled ? { resultRun: { runId: "run_B", status: "completed", output: "B" } } : {}),
+      };
+    },
+    t3_thread_read: async () => ({
+      thread: { threadId: "thr_1", status: "completed" },
+      items: [mkMsg("A", "run_1"), mkMsg("B", "run_B")],
+    }),
+  });
+  t2.activeThreadId = "thr_1";
+  t2.currentRunId = "run_1";
+  const s1P = t2.steer("first", { steerId: "s1" });
+  const waitP = t2.waitForRun({ threadId: "thr_1", timeoutMs: 5000 });
+  await sleep(10);
+  // 即使 s1 刚唤醒屏障、s2 在同一事件循环切入，零 await 同步临界区也必须复核并继续等 s2
+  const s2P = t2.steer("second", { steerId: "s2" });
+  gate1.resolve();
+  await s1P;
+  await sleep(30);
+  assert.equal(t2._steerClosed, false, "s2 仍在途，严禁提前关闭 _steerClosed");
+  gate2.resolve();
+  const [, finalWait] = await Promise.all([s2P, waitP]);
+  assert.equal(finalWait.runId, "run_B");
+  assert.equal(finalWait.output, "B");
+  assert.equal(t2._steerClosed, true);
+  // s2 已在 wait(run_1) 结算前切走 currentRunId，因此跳过无效的 settle(run_1) 直奔 run_B
+  assert.deepEqual(waitLog, ["wait(run_1)", "wait(run_B)", "settle(run_B)"]);
+
+  // 额外直接模拟：_waitSteersInFlight 的 promise resolve 回调刚结束、waitForRun 恢复前有微任务把 _steerInFlight 变为 1
+  const gateM1 = deferred();
+  const gateMicro = deferred();
+  const { transport: t3 } = mkTransport({
+    t3_thread_send: async (args) => {
+      if (args.clientRequestId === "ah-steer-m1") {
+        await gateM1.promise;
+        return { threadId: args.threadId, runId: "run_1", delivery: "steered" };
+      }
+      await gateMicro.promise;
+      return { threadId: args.threadId, runId: "run_micro_B", delivery: "started" };
+    },
+    t3_thread_wait: async (args) => {
+      if (args.runId === "run_1" && args.untilDelegatedWorkSettled) {
+        return { threadId: args.threadId, status: "completed", resultRun: { runId: "run_1", status: "completed", output: "A" } };
+      }
+      return {
+        threadId: args.threadId,
+        runId: args.runId,
+        status: "completed",
+        ...(args.untilDelegatedWorkSettled ? { resultRun: { runId: "run_micro_B", status: "completed", output: "micro-B" } } : {}),
+      };
+    },
+  });
+  t3.activeThreadId = "thr_m";
+  t3.currentRunId = "run_1";
+  const origWaitInFlight = t3._waitSteersInFlight.bind(t3);
+  let microInjected = false;
+  t3._waitSteersInFlight = async (opts) => {
+    const r = await origWaitInFlight(opts);
+    if (!microInjected) {
+      microInjected = true;
+      void t3.steer("micro-race", { steerId: "m2" });
+    }
+    return r;
+  };
+  const m1P = t3.steer("first", { steerId: "m1" });
+  const w3P = t3.waitForRun({ threadId: "thr_m", timeoutMs: 5000 });
+  await sleep(10);
+  gateM1.resolve();
+  await m1P;
+  await sleep(30);
+  assert.equal(microInjected, true, "应确实触发了 _waitSteersInFlight 返回后的微任务注入");
+  assert.equal(t3._steerClosed, false, "微任务插入后临界区循环必须再次 await 屏障而不能置 _steerClosed");
+  gateMicro.resolve();
+  const w3 = await w3P;
+  assert.equal(w3.runId, "run_micro_B");
+  assert.equal(w3.output, "micro-B");
+  assert.equal(t3._steerClosed, true);
+});
+
+test("PR1-P1-1: 在途纠偏心跳延迟时终态等待其落定（不抢先误报未确认），且文案不再武断声称未送达", async () => {
+  const env = await bootHub({ withDevice: false });
+  const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-p11-dev-"));
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-p11-home-"));
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "ah-p11-ws-"));
+  try {
+    const t3Dir = path.join(homeDir, ".t3", "userdata");
+    fs.mkdirSync(t3Dir, { recursive: true });
+    fs.writeFileSync(path.join(t3Dir, "server-runtime.json"), JSON.stringify({ origin: "http://127.0.0.1:41235", port: 41235, pid: process.pid }));
+    writeT3McpCredential(devDir, {
+      base_dir: path.join(homeDir, ".t3"),
+      access_token: "tok_p11_12345678",
+      scope: "orchestration:operate",
+      client_id: "c1",
+      issued_at: Date.now(),
+      expires_at: Date.now() + 86400_000,
+    });
+    const devReg = await env.owner.post("/api/v1/devices", { id: "dev-p11", name: "Dev P11", max_concurrent: 2 });
+    const waitGate = deferred();
+    const daemon = new DeviceDaemon({
+      configDir: devDir,
+      deviceId: "dev-p11",
+      hubUrl: env.rt.url,
+      token: devReg.token,
+      heartbeatIntervalMs: 10_000,
+      pollTimeoutSec: 1,
+      homeDir,
+      env: {},
+      logger: { info() {}, warn() {}, error() {}, log() {} },
+      t3McpTransportFactory: () => ({
+        activeThreadId: "",
+        launched: false,
+        getObservedRunIds: () => ["run_1"],
+        readPulse: async () => null,
+        interrupt: async () => {},
+        async executeTask({ onSessionId }) {
+          this.activeThreadId = "thr_p11";
+          this.launched = true;
+          onSessionId?.("thr_p11");
+          await waitGate.promise;
+          return { code: 0, stdout: JSON.stringify({ threadId: "thr_p11", runId: "run_1", status: "completed", reply: "done" }), stderr: "", sessionId: "thr_p11", launched: true };
+        },
+        async steer() {
+          setTimeout(() => waitGate.resolve(), 16);
+          return { delivered: true, status: "steered", via: "native" };
+        },
+      }),
+      inspectT3ThreadFn: async () => null,
+    });
+    // 给携带 steerResults 的心跳人为注入 180ms 延迟
+    const origHb = daemon.client.heartbeat.bind(daemon.client);
+    let delayedHbResolved = false;
+    daemon.client.heartbeat = async (id, payload = {}) => {
+      if (Array.isArray(payload.steerResults) && payload.steerResults.length > 0) {
+        await sleep(180);
+        const r = await origHb(id, payload);
+        delayedHbResolved = true;
+        return r;
+      }
+      return origHb(id, payload);
+    };
+    saveWorkersJson(devDir, [{
+      key: "t3", name: "T3", platform: "t3", command: "mock-t3 -", resume_command: "mock-t3 -", cwd: workspace, approval_policy: "never",
+    }]);
+    await daemon.syncNow();
+    const task = (await env.owner.dispatchTask({ to: "dev-p11--t3", input_text: "go" })).tasks[0];
+    await daemon.runOnce();
+    await waitFor(() => env.rt.store.getTask(task.id)?.state === "working", { label: "working" });
+    const steerId = (await env.owner.steerTask(task.id, { text: "go fast" })).steer.steer_id;
+    await daemon.runOnce();
+    await Promise.all([...daemon._activeTasks.values()]);
+
+    assert.equal(delayedHbResolved, true, "终态提交前必须等待在途纠偏心跳落定");
+    const acts = (await env.owner.listTaskActivities(task.id, { scope: "task" })).activities;
+    const srAct = acts.find((a) => a.dedupe_key === `${STEER_RESULT_DEDUPE_PREFIX}${steerId}`);
+    assert.ok(srAct);
+    assert.match(srAct.body, /已送入当前运行/, "应落库真实 steered 结果而非终态未确认兜底");
+    assert.equal(STEER_TERMINAL_UNCONFIRMED_BODY, "任务已结束，运行中纠偏结果未确认");
+    await daemon.stop().catch(() => {});
+  } finally {
+    await env.done();
+    fs.rmSync(devDir, { recursive: true, force: true });
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("PR1-P1-2 & P2-2: 首次认领携带非空 steer_results 缺 claim_token 必返 409；非字符串字段不 500", async () => {
+  const env = await bootHub({ withDevice: false });
+  const devReg = await env.owner.post("/api/v1/devices", { id: "dev-p12", name: "Dev P12", max_concurrent: 2 });
+  const devClient = new GatewayClient(env.rt.url, { token: devReg.token });
+  try {
+    await devClient.syncDevice(
+      "dev-p12",
+      [{ key: "w1", name: "W1", platform: "t3", metadata: { steer_mode: "native" }, command: "mock" }],
+      { name: "Dev P12" }
+    );
+    const task = (await env.owner.dispatchTask({ to: "dev-p12--w1", input_text: "go" })).tasks[0];
+    const claimed = await devClient.claimTask(task.id);
+    const s1 = (await env.owner.steerTask(task.id, { text: "s1" })).steer.steer_id;
+
+    // 首次认领省略 claim_token 且携带非空 steer_results → 必拒 409 stale_claim
+    await assert.rejects(
+      () => devClient.heartbeat(task.id, {
+        steerResults: [{ steer_id: s1, status: "steered", via: "native" }],
+      }),
+      (e) => e.status === 409 && e.code === "stale_claim"
+    );
+    assert.equal(env.rt.store.getTask(task.id).progress.pending_steers.length, 1);
+
+    // P2-2: 携带 { toString: 1 } 等非字符串字段不得抛 TypeError 500
+    const hbBad = await devClient.heartbeat(task.id, {
+      claimToken: claimed.task.claim_token,
+      steerResults: [
+        { steer_id: { toString: 1 }, status: "steered" },
+        { steer_id: s1, status: { toString: 1 } },
+        { steer_id: s1, status: "steered", via: { toString: 1 } },
+        { steer_id: s1, status: "failed", reason: { toString: 1 } },
+      ],
+    });
+    assert.equal(hbBad.ok, true);
+    assert.equal(hbBad.pending_steers.length, 1, "全部非法条目均被安全丢弃");
+  } finally {
+    await env.done();
+  }
+});
+
+test("PR1-P1-3: T3McpClient 遇 HTTP 502 / 200 含 invalid session 严禁会话重试，steer 发 send 显式 retry:false", async () => {
+  const { T3McpClient } = await import("../src/core/t3-mcp-transport.mjs");
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-p13-home-"));
+  const devDir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-p13-dev-"));
+  let sendPosts = 0;
+  let mode = "502";
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    if (rpc.method === "initialize") {
+      res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": "sess-1" });
+      return res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18" } }));
+    }
+    if (rpc.method === "notifications/initialized") {
+      res.writeHead(202);
+      return res.end();
+    }
+    if (rpc.method === "tools/call" && rpc.params?.name === "t3_thread_send") {
+      sendPosts += 1;
+      if (mode === "502") {
+        res.writeHead(502, { "Content-Type": "text/plain" });
+        return res.end("invalid session bad gateway");
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: rpc.id,
+        result: { isError: true, content: [{ type: "text", text: "invalid session inside 200 body" }] },
+      }));
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const port = server.address().port;
+    const origin = `http://127.0.0.1:${port}`;
+    const t3Dir = path.join(homeDir, ".t3", "userdata");
+    fs.mkdirSync(t3Dir, { recursive: true });
+    fs.writeFileSync(path.join(t3Dir, "server-runtime.json"), JSON.stringify({ origin, port, pid: process.pid }));
+    writeT3McpCredential(devDir, {
+      base_dir: path.join(homeDir, ".t3"),
+      access_token: "tok_p13_12345678",
+      scope: "orchestration:operate",
+      client_id: "c1",
+      issued_at: Date.now(),
+      expires_at: Date.now() + 86400_000,
+    });
+    const client = new T3McpClient({ configDir: devDir, homeDir, env: {} });
+    const transport = new T3McpTransport({ client });
+    transport.activeThreadId = "thr_p13";
+    transport.currentRunId = "run_1";
+
+    mode = "502";
+    const r502 = await transport.steer("m1", { steerId: "p13_1" });
+    assert.equal(r502.status, "unknown");
+    assert.equal(sendPosts, 1, "HTTP 502 含 invalid session 严禁自动重发");
+
+    mode = "200";
+    const r200 = await transport.steer("m2", { steerId: "p13_2" });
+    assert.equal(r200.status, "unknown");
+    assert.equal(sendPosts, 2, "HTTP 200 含 invalid session 严禁触发 session 重试");
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(devDir, { recursive: true, force: true });
+  }
+});
+
+test("PR1-P1-4: 取消期间迟到返回 started B 时不更新 currentRunId，并发起独立补偿中止", async () => {
+  const sendEntered = deferred();
+  const releaseSend = deferred();
+  const { calls, transport } = mkTransport({
+    t3_thread_send: async (args, opts) => {
+      assert.equal(opts.retry, false);
+      assert.ok(opts.signal, "t3_thread_send 应绑定取消信号");
+      sendEntered.resolve();
+      await releaseSend.promise;
+      return { threadId: args.threadId, runId: "run_late_B", delivery: "started" };
+    },
+    t3_thread_wait: async (args, opts) => {
+      await new Promise((_, reject) => {
+        opts.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+      });
+    },
+  });
+  transport.activeThreadId = "thr_p14";
+  transport.currentRunId = "run_1";
+  const waitP = transport.waitForRun({ threadId: "thr_p14", timeoutMs: 5000 });
+  const steerP = transport.steer("late start after cancel", { steerId: "p14_1" });
+  await sendEntered.promise;
+  await transport.interrupt("user canceled");
+  const waited = await waitP;
+  assert.equal(waited.aborted, true);
+  releaseSend.resolve();
+  const sr = await steerP;
+
+  assert.equal(sr.delivered, false);
+  assert.equal(sr.status, "too_late");
+  assert.equal(sr.reason, "interrupted");
+  assert.equal(transport.currentRunId, "run_1", "已取消时不得把 currentRunId 改为迟到的 run_late_B");
+  const comp = calls.find((c) => c.name === "t3_thread_interrupt" && c.args.runId === "run_late_B");
+  assert.ok(comp, "必须对迟到启动的 run_late_B 发起独立补偿 t3_thread_interrupt");
+  assert.equal(comp.args.stop, true);
+  assert.equal(comp.opts.retry, false);
+});
+
+test("PR1-P2-1 & P2-3: queued 缺 runId 标记 tracked:false；hasPendingRequest 旁路探测受剩余总超时约束；heartbeat 支持短超时禁重试", async () => {
+  // P2-1
+  {
+    const { transport } = mkTransport({
+      t3_thread_send: async (args) => ({ threadId: args.threadId, delivery: "queued" }),
+    });
+    transport.activeThreadId = "thr_p21";
+    transport.currentRunId = "run_1";
+    const res = await transport.steer("no rid", { steerId: "p21_1" });
+    assert.equal(res.delivered, true);
+    assert.equal(res.status, "queued");
+    assert.equal(res.tracked, false);
+  }
+
+  // P2-3a: hasPendingRequest 受 remaining 约束
+  {
+    const { transport } = mkTransport({
+      t3_thread_wait: async () => ({ timedOut: true, status: "running" }),
+      t3_thread_read: async (_args, opts) => {
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 10_000);
+          opts.signal?.addEventListener("abort", () => {
+            clearTimeout(t);
+            resolve();
+          }, { once: true });
+        });
+        return { thread: { threadId: "thr_p23", status: "running", pendingRequestCount: 0 } };
+      },
+    });
+    transport.activeThreadId = "thr_p23";
+    transport.currentRunId = "run_1";
+    const t0 = Date.now();
+    const res = await transport.waitForRun({ threadId: "thr_p23", timeoutMs: 180 });
+    const elapsed = Date.now() - t0;
+    assert.equal(res.timedOut, true);
+    assert.ok(elapsed < 1000, `readPulse 超时必须受 remaining 约束而非固定 15s，实际 ${elapsed}ms`);
+  }
+
+  // P2-3b: GatewayClient.heartbeat({ noRetry: true, timeoutMs: 120 }) 不走 20s 退避重试
+  {
+    let attempts = 0;
+    const srv = http.createServer((_req, res) => {
+      attempts += 1;
+      res.writeHead(502);
+      res.end("bad gateway");
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    try {
+      const gc = new GatewayClient(`http://127.0.0.1:${srv.address().port}`, { token: "dev" });
+      await assert.rejects(() => gc.heartbeat("t1", { noRetry: true, timeoutMs: 120 }));
+      assert.equal(attempts, 1);
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  }
+});
