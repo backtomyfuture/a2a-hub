@@ -17,6 +17,12 @@ const VALID_JSON_SCHEMA_TYPES = new Set([
 ]);
 
 const TRANSFER_FIELDS = ["decisions", "files", "commands", "conclusions"];
+const TRANSFER_FIELD_LABELS = {
+  decisions: "决策",
+  files: "改动文件",
+  commands: "执行命令",
+  conclusions: "结论",
+};
 const MAX_TRANSFER_ITEMS_PER_FIELD = 30;
 const MAX_TRANSFER_ITEM_LEN = 400;
 
@@ -506,8 +512,24 @@ export function extractStructuredReceiptFromText(text, schema = null) {
   return { found: true, data: fallback.data, transfer: fallback.transfer };
 }
 
+function parseIncomingTruncated(rawTruncated) {
+  if (!isPlainObject(rawTruncated)) return null;
+  const dropped = isNonNegativeInt(rawTruncated.dropped_items) ? rawTruncated.dropped_items : 0;
+  const clipped = isNonNegativeInt(rawTruncated.clipped_items) ? rawTruncated.clipped_items : 0;
+  if (dropped <= 0 && clipped <= 0) return null;
+  const fields = Array.isArray(rawTruncated.fields)
+    ? TRANSFER_FIELDS.filter((f) => rawTruncated.fields.includes(f))
+    : [];
+  return {
+    dropped_items: dropped,
+    clipped_items: clipped,
+    fields,
+  };
+}
+
 // 归一化回执中的增量交接对象 transfer: { decisions[], files[], commands[], conclusions[] }。
-// 全部字段均为空时返回 null（视为未提供，回退现状全量/截断交接）。
+// 全部业务字段均为空时返回 null（视为未提供，回退现状全量/截断交接）；
+// 仅在发生条数/长度截断（或透传上游已落库的合法 truncated 元信息）时附加顶层 truncated 对象，保证二次归一化幂等。
 export function normalizeReceiptTransfer(raw, { strict = false } = {}) {
   if (raw === undefined || raw === null || raw === "") return null;
   let obj = raw;
@@ -528,6 +550,10 @@ export function normalizeReceiptTransfer(raw, { strict = false } = {}) {
 
   const out = {};
   let totalItems = 0;
+  let droppedItems = 0;
+  let clippedItems = 0;
+  const truncatedFields = new Set();
+
   for (const field of TRANSFER_FIELDS) {
     const val = obj[field];
     if (val === undefined || val === null) continue;
@@ -538,8 +564,9 @@ export function normalizeReceiptTransfer(raw, { strict = false } = {}) {
       continue;
     }
     const items = [];
+    let fieldDropped = 0;
+    let fieldClipped = 0;
     for (const entry of val) {
-      if (items.length >= MAX_TRANSFER_ITEMS_PER_FIELD) break;
       if (entry === undefined || entry === null) continue;
       if (typeof entry !== "string" && typeof entry !== "number" && typeof entry !== "boolean") {
         if (strict) {
@@ -547,16 +574,55 @@ export function normalizeReceiptTransfer(raw, { strict = false } = {}) {
         }
         continue;
       }
-      const clean = String(entry).trim().slice(0, MAX_TRANSFER_ITEM_LEN);
-      if (!clean) continue;
-      items.push(clean);
+      const trimmedEntry = String(entry).trim();
+      if (!trimmedEntry) continue;
+      if (items.length >= MAX_TRANSFER_ITEMS_PER_FIELD) {
+        fieldDropped += 1;
+        continue;
+      }
+      if (trimmedEntry.length > MAX_TRANSFER_ITEM_LEN) {
+        fieldClipped += 1;
+        items.push(trimmedEntry.slice(0, MAX_TRANSFER_ITEM_LEN));
+      } else {
+        items.push(trimmedEntry);
+      }
+    }
+    if (fieldDropped > 0 || fieldClipped > 0) {
+      droppedItems += fieldDropped;
+      clippedItems += fieldClipped;
+      truncatedFields.add(field);
     }
     if (items.length) {
       out[field] = items;
       totalItems += items.length;
     }
   }
-  return totalItems > 0 ? out : null;
+
+  if (totalItems === 0) return null;
+
+  const prevTrunc = parseIncomingTruncated(obj.truncated);
+  const mergedDropped = (prevTrunc?.dropped_items || 0) + droppedItems;
+  const mergedClipped = (prevTrunc?.clipped_items || 0) + clippedItems;
+  if (mergedDropped > 0 || mergedClipped > 0) {
+    const fieldSet = new Set([...(prevTrunc?.fields || []), ...truncatedFields]);
+    out.truncated = {
+      dropped_items: mergedDropped,
+      clipped_items: mergedClipped,
+      fields: TRANSFER_FIELDS.filter((f) => fieldSet.has(f)),
+    };
+  }
+  return out;
+}
+
+export function formatTransferTruncatedNotice(truncated) {
+  const info = parseIncomingTruncated(truncated);
+  if (!info) return "";
+  const parts = [];
+  if (info.dropped_items > 0) parts.push(`省略 ${info.dropped_items} 条`);
+  if (info.clipped_items > 0) parts.push(`截短 ${info.clipped_items} 条`);
+  const fieldLabels = info.fields.map((f) => TRANSFER_FIELD_LABELS[f] || f);
+  const fieldPart = fieldLabels.length ? `，涉及：${fieldLabels.join("、")}` : "";
+  return `⚠️ 交接包已截断（${parts.join("、")}${fieldPart}），如需完整细节请查看该任务完整回执或附件。`;
 }
 
 function cleanTransferLine(value, maxLen = MAX_TRANSFER_ITEM_LEN) {
@@ -590,6 +656,10 @@ export function formatReceiptTransferLines(transfer, { agentId = "", taskId = ""
     for (const item of items) {
       lines.push(`  - ${cleanTransferLine(item)}`);
     }
+  }
+  const truncNotice = formatTransferTruncatedNotice(norm.truncated);
+  if (truncNotice) {
+    lines.push(truncNotice);
   }
   return lines;
 }

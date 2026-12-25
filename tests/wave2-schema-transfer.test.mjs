@@ -13,7 +13,12 @@ import { DeviceDaemon } from "../src/client/device-daemon.mjs";
 import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { buildTaskPrompt } from "../src/client/task-runner.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
-import { extractStructuredReceiptFromText } from "../src/core/receipt-schema.mjs";
+import {
+  extractStructuredReceiptFromText,
+  formatReceiptTransferLines,
+  normalizeReceiptTransfer,
+} from "../src/core/receipt-schema.mjs";
+import { evaluateReceiptQuality } from "../src/core/task-present.mjs";
 import { generateToken, hashToken } from "../src/store/db.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -653,5 +658,143 @@ test("Review 回归: receipt_schema 严格校验(关键字/深度/数组根)、M
     assert.match(tHttpStaleAfter.error_message || "", /receipt_schema_violation_lease_expired/);
   } finally {
     await rt.stop();
+  }
+});
+
+test("Issue #235: transfer 截断标注（truncated 元信息、二次归一化幂等、空包隔离与工作流/负责人渲染提示）", async () => {
+  // 1) 未超限输入：绝不附带 truncated 键，与现状 100% 一致
+  const clean = normalizeReceiptTransfer({
+    decisions: ["d1", "d2"],
+    files: ["a.mjs"],
+  });
+  assert.deepEqual(clean, { decisions: ["d1", "d2"], files: ["a.mjs"] });
+  assert.equal("truncated" in clean, false);
+  const cleanLines = formatReceiptTransferLines(clean, { agentId: "w1", taskId: "tsk_1" });
+  assert.equal(cleanLines.some((l) => l.includes("交接包已截断")), false);
+
+  // 2) 超 30 条与超 400 字：附加紧凑 truncated 元信息，忽略空白项不误计数
+  const decisions = Array.from({ length: 35 }, (_, i) => `decision-${i + 1}`);
+  decisions.push("   ", "");
+  const longConclusion = "结论正文".repeat(120); // 480 chars > 400
+  const norm1 = normalizeReceiptTransfer({
+    decisions,
+    conclusions: [longConclusion, "短结论"],
+  });
+  assert.equal(norm1.decisions.length, 30);
+  assert.equal(norm1.conclusions[0].length, 400);
+  assert.deepEqual(norm1.truncated, {
+    dropped_items: 5,
+    clipped_items: 1,
+    fields: ["decisions", "conclusions"],
+  });
+
+  // 3) 二次归一化幂等：落库后再经读/渲染路径 normalizeReceiptTransfer，truncated 原样透传不丢失、不翻倍
+  const norm2 = normalizeReceiptTransfer(norm1, { strict: false });
+  assert.deepEqual(norm2, norm1);
+
+  // 若二次归一化时又追加新的超长条目，正确累加计数与字段集合
+  const norm3 = normalizeReceiptTransfer(
+    { ...norm1, commands: ["c".repeat(420)] },
+    { strict: false },
+  );
+  assert.deepEqual(norm3.truncated, {
+    dropped_items: 5,
+    clipped_items: 2,
+    fields: ["decisions", "commands", "conclusions"],
+  });
+
+  // 4) 空交接包隔离：即使携带伪造 truncated 键，业务数组为空仍返回 null 且 evaluateReceiptQuality 判 empty
+  assert.equal(
+    normalizeReceiptTransfer({
+      decisions: [],
+      truncated: { dropped_items: 3, clipped_items: 1, fields: ["decisions"] },
+    }),
+    null,
+  );
+  assert.equal(
+    evaluateReceiptQuality({
+      state: "completed",
+      receipt: {
+        transfer: { truncated: { dropped_items: 3, clipped_items: 0, fields: ["decisions"] } },
+      },
+    }),
+    "empty",
+  );
+
+  // 5) 单点渲染提示：formatReceiptTransferLines 输出一行非技术人话提示
+  const lines = formatReceiptTransferLines(norm1, { agentId: "w1", taskId: "tsk_trunc" });
+  const noticeLine = lines.at(-1);
+  assert.ok(noticeLine.includes("⚠️ 交接包已截断"), noticeLine);
+  assert.ok(noticeLine.includes("省略 5 条"), noticeLine);
+  assert.ok(noticeLine.includes("截短 1 条"), noticeLine);
+  assert.ok(noticeLine.includes("决策、结论"), noticeLine);
+
+  // 6) 端到端集成：Coordinator 唤醒材料与 Workflow 交接体均可见截断提示（验证写入落库 -> 读回二次归一化不丢失）
+  const dir = makeTempDir("ah-i235-e2e-");
+  const rt = await setupEnv(dir);
+  try {
+    const owner = new GatewayClient(rt.url, { token: "wave2_owner_tok" });
+    const { leaderToken, w1Token } = createFixtureAgents(rt);
+    const leader = new GatewayClient(rt.url, { token: leaderToken });
+    const w1 = new GatewayClient(rt.url, { token: w1Token });
+
+    const init = await owner.dispatchTask({
+      to: "leader-w2",
+      input_text: "验证超限 transfer 截断提示透传到下游",
+      coordinator: { enabled: true, max_rounds: 3, max_subtasks: 4, allowed_agents: ["worker-w2"] },
+    });
+    const r1 = init.tasks[0];
+    const cr1 = await leader.claimTask(r1.id);
+    const sub = (await leader.dispatchTask({
+      to: "worker-w2",
+      title: "超限 transfer 子任务",
+      input_text: "返回 33 条决策",
+      parent_task_id: r1.id,
+    })).tasks[0];
+    await leader.complete(r1.id, { summary: "R1", text: "go", claim_token: cr1.task.claim_token });
+
+    const cSub = await w1.claimTask(sub.id);
+    const doneSub = await w1.complete(sub.id, {
+      summary: "已完成",
+      text: "完整正文",
+      transfer: {
+        decisions: Array.from({ length: 33 }, (_, i) => `D${i + 1}`),
+      },
+      claim_token: cSub.task.claim_token,
+    });
+    assert.deepEqual(doneSub.task.receipt.transfer.truncated, {
+      dropped_items: 3,
+      clipped_items: 0,
+      fields: ["decisions"],
+    });
+
+    const th = (await owner.get(`/api/v1/threads/${init.context_id}`)).thread;
+    const r2 = th.tasks.find((t) => t.id === th.coordinator.rounds[1].task_id);
+    assert.ok(r2.input_text.includes("⚠️ 交接包已截断（省略 3 条，涉及：决策）"), r2.input_text);
+
+    // Workflow 交接体直接验证（标准交接 + L1 祖先步骤摘要）
+    const wfBody = rt.workflowService._formatTaskHandoffBody(doneSub.task);
+    assert.ok(wfBody.includes("⚠️ 交接包已截断（省略 3 条，涉及：决策）"), wfBody);
+    const l1Text = rt.workflowService._buildL1AncestorSection(
+      {
+        id: "wfr_test",
+        context_id: init.context_id,
+        steps: [
+          { key: "s1", name: "前置调研", to: ["worker-w2"] },
+          { key: "s2", name: "实现", to: ["worker-w2"], depends_on: ["s1"] },
+          { key: "s3", name: "验收", to: ["worker-w2"], depends_on: ["s2"] },
+        ],
+        step_states: [
+          { status: "completed", task_ids: [doneSub.task.id] },
+          { status: "completed", task_ids: [] },
+          { status: "running", task_ids: [] },
+        ],
+      },
+      2,
+    );
+    assert.ok(l1Text.includes("⚠️ 交接包已截断（省略 3 条，涉及：决策）"), l1Text);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
