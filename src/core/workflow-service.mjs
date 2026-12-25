@@ -51,6 +51,7 @@ import {
 } from "./playbooks.mjs";
 import {
   formatReceiptTransferLines,
+  formatTransferTruncatedNotice,
   normalizeReceiptSchema,
   normalizeReceiptTransfer,
 } from "./receipt-schema.mjs";
@@ -520,6 +521,10 @@ export class WorkflowService {
             if (Array.isArray(items) && items.length) {
               taskLines.push(`    - ${label}：${items.map((x) => this._cleanSingleLine(x, 200)).join("；")}`);
             }
+          }
+          const truncNotice = formatTransferTruncatedNotice(transfer.truncated);
+          if (truncNotice) {
+            taskLines.push(`    - ${truncNotice}`);
           }
         } else {
           const snippet = this._cleanSingleLine(rawSummary || rawText, 400);

@@ -14,6 +14,7 @@ import { createInProcessDeviceClient, startHubRuntime } from "../src/core/hub-ru
 import { isExactHubFileUri, redactActivityEvidence, redactSensitiveText } from "../src/core/receipt.mjs";
 import { presentTaskActivity } from "../src/core/task-present.mjs";
 import { hashToken } from "../src/store/db.mjs";
+import { redactSensitiveDisplayText } from "../src/web/thread-view-model.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OWNER_TOKEN = "i192_owner_token";
@@ -795,4 +796,75 @@ test("Issue #192: 新正则全覆盖、中文防误杀、严格幂等与 50 KiB 
   }
   const elapsed = performance.now() - t0;
   assert.ok(elapsed < 100, `50 KiB 对抗噪声脱敏应 < 100ms，实得 ${elapsed.toFixed(1)}ms`);
+});
+
+test("Issue #233: ah_ls_ / ah_csrf_ 脱敏、Cookie 整行脱敏回归与全仓凭据前缀防漂移静态检查", () => {
+  const lsProbe = "ah_ls_1234567890abcdef123456";
+  const csrfProbe = "ah_csrf_abcdef1234567890abcd";
+  const lsOut = redactSensitiveText(`session=${lsProbe} token=${csrfProbe}`);
+  assert.equal(lsOut.includes(lsProbe), false, `ah_ls_ 不得明文漏出: ${lsOut}`);
+  assert.equal(lsOut.includes(csrfProbe), false, `ah_csrf_ 不得明文漏出: ${lsOut}`);
+  assert.equal(redactSensitiveText(lsOut), lsOut, "ah_ls_/ah_csrf_ 脱敏必须幂等");
+
+  // 既有 Cookie 头整行脱敏保持生效，且前后端 Cookie / Set-Cookie / 数组多值脱敏完全一致（P1-01 对抗回归）
+  const cookieCases = [
+    `Cookie: ah_local_session=${lsProbe}; sid=opaque1234; theme=dark`,
+    "Cookie: sid=opaque1234; auth=opaque5678",
+    "Set-Cookie: session_id=opaque9999; Path=/; HttpOnly",
+    'Cookie: "sid=opaque1234"; theme=dark',
+    'set-cookie: ["sid=opaque1234; Path=/", "auth=opaque5678"]',
+  ];
+  for (const sample of cookieCases) {
+    const backend = redactSensitiveText(sample);
+    const frontend = redactSensitiveDisplayText(sample);
+    assert.equal(frontend, backend, `前后端 Cookie 脱敏必须一致: ${sample}`);
+    assert.equal(frontend.includes("opaque1234"), false, `前端不得漏出普通会话明文: ${frontend}`);
+    assert.equal(frontend.includes("opaque5678"), false, `前端不得漏出普通会话明文: ${frontend}`);
+    assert.equal(frontend.includes("opaque9999"), false, `前端不得漏出 Set-Cookie 明文: ${frontend}`);
+  }
+
+  // 静态防漂移：扫描 src/ 下所有凭据前缀构造点，确保全部被 redactSensitiveText 命中
+  const discoveredPrefixes = new Set();
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.name.endsWith(".mjs")) continue;
+      const src = fs.readFileSync(full, "utf8");
+      for (const m of src.matchAll(/generateToken\(\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*)?["'](ah_[a-z0-9]+_)["']\s*\)/g)) {
+        discoveredPrefixes.add(m[1]);
+      }
+      for (const m of src.matchAll(/`(ah_[a-z0-9]+_)\$\{/g)) {
+        discoveredPrefixes.add(m[1]);
+      }
+      for (const m of src.matchAll(/\b[A-Z0-9_]*TOKEN_PREFIX\s*=\s*["'](ah_[a-z0-9]+_)["']/g)) {
+        discoveredPrefixes.add(m[1]);
+      }
+    }
+  };
+  walk(path.join(ROOT, "src"));
+  assert.ok(discoveredPrefixes.has("ah_tok_"), "静态扫描应检出 ah_tok_");
+  assert.ok(discoveredPrefixes.has("ah_ls_"), "静态扫描应检出 ah_ls_");
+  assert.ok(discoveredPrefixes.has("ah_csrf_"), "静态扫描应检出 ah_csrf_");
+  assert.ok(discoveredPrefixes.has("ah_tr_"), "静态扫描应检出 ah_tr_");
+  assert.ok(discoveredPrefixes.has("ah_hk_"), "静态扫描应检出 ah_hk_");
+
+  for (const prefix of [...discoveredPrefixes].sort()) {
+    const sample = `${prefix}1234567890abcdef`;
+    const redacted = redactSensitiveText(`leak=${sample}`);
+    assert.equal(
+      redacted.includes(sample),
+      false,
+      `新凭据前缀 ${prefix} 未覆盖在 redactSensitiveText 白名单中（实得: ${redacted}）`,
+    );
+    assert.equal(redactSensitiveText(sample), "[REDACTED]", `前缀 ${prefix} 应完整脱敏为 [REDACTED]`);
+    assert.equal(
+      redactSensitiveDisplayText(sample),
+      "[REDACTED]",
+      `前端展示脱敏 redactSensitiveDisplayText 应同步覆盖前缀 ${prefix}`,
+    );
+  }
 });

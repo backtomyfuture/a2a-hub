@@ -481,6 +481,53 @@ test("Suite C-9: readNodeAppEnvState 检测进程环境变量覆写；describeNo
     // 修改旧别名 AH_REMOTE_WORKSPACE_EDIT 时，若进程级规范键 AH_REMOTE_DEVICE_SETTINGS 已设置，必须检出覆写
     const aliasPatch = patchNodeAppEnv(dir, { AH_REMOTE_WORKSPACE_EDIT: "1" }, { source: "local", processEnv: procEnv });
     assert.deepEqual(aliasPatch.overridden_by_env, ["AH_REMOTE_WORKSPACE_EDIT"]);
+
+    // Issue #233 (S13-1 + 对抗回归)：兜底敏感键同时覆盖下划线词段、复数形式与兼容旧版紧贴后缀，且不误伤非下划线词根
+    const probeEnv = {
+      AH_WEBHOOK_URL: "https://hooks.example.test/SUPER_SECRET_WH_URL",
+      AH_REFRESH_TOKEN_VALUE: "refresh_secret_val_999",
+      AH_COOKIE_JAR: "sid=cookie_jar_secret_888",
+      AH_API_KEY_STORE: "ak_store_secret_777",
+      AH_BARK_URL_BACKUP: "https://bark.example.test/SUPER_SECRET_BACKUP",
+      AH_MYTOKEN: "legacy_suffix_tok_111",
+      AH_MYSECRET: "legacy_suffix_sec_222",
+      AH_DBPASSWORD: "legacy_suffix_pwd_333",
+      AH_TOKENS: "plural_toks_444",
+      AH_SECRETS: "plural_secs_555",
+      AH_COOKIES: "plural_cookies_666",
+      AH_WEBHOOKS: "plural_hooks_777",
+      AH_API_KEYS: "plural_keys_888",
+      AH_PASSWORDS: "plural_pwds_999",
+      AH_TOKENIZER: "cl100k_base",
+    };
+    const probeDesc = describeNodeEnvKeys(dir, Object.keys(probeEnv), { processEnv: probeEnv });
+    for (const k of [
+      "AH_WEBHOOK_URL",
+      "AH_REFRESH_TOKEN_VALUE",
+      "AH_COOKIE_JAR",
+      "AH_API_KEY_STORE",
+      "AH_BARK_URL_BACKUP",
+      "AH_MYTOKEN",
+      "AH_MYSECRET",
+      "AH_DBPASSWORD",
+      "AH_TOKENS",
+      "AH_SECRETS",
+      "AH_COOKIES",
+      "AH_WEBHOOKS",
+      "AH_API_KEYS",
+      "AH_PASSWORDS",
+    ]) {
+      assert.equal(probeDesc[k].sensitive, true, `${k} 应判为敏感键`);
+      assert.equal(probeDesc[k].configured, true);
+      assert.equal(probeDesc[k].value, null, `${k} 不得泄露明文`);
+    }
+    assert.equal(probeDesc.AH_TOKENIZER.sensitive, false, "非下划线词根 AH_TOKENIZER 不得被误判敏感");
+    assert.equal(probeDesc.AH_TOKENIZER.value, "cl100k_base");
+    const probeJson = JSON.stringify(probeDesc);
+    for (const [k, secretVal] of Object.entries(probeEnv)) {
+      if (k === "AH_TOKENIZER") continue;
+      assert.equal(probeJson.includes(secretVal), false, `序列化输出不得含明文: ${k}=${secretVal}`);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -196,6 +196,7 @@ test("HubHealthMonitor & buildHubBrief 边界回归: >300任务全量统计、ne
     store.createAgent({ id: "strict-w", name: "Strict", role: "worker", approval_policy: "always" });
     store.createAgent({ id: "normal-w", name: "Normal", role: "worker", transport: "longpoll" });
     store.createAgent({ id: "slow-poll-w", name: "Doubao", role: "worker", transport: "poll", poll_interval_min: 60 });
+    store.touchAgentSeen("slow-poll-w", baseNow, 0);
     store.createAgent({ id: "paused-w", name: "Paused", role: "worker", enabled: false });
 
     // 1) 创建 1 条很早的 auth-required，再用 305 条新 completed 任务把它挤出最新 300 条窗口
@@ -347,6 +348,178 @@ test("OAuth 控制端隔离: 不进入 listAgents / /api/v1/state.agents / hub-h
     const revoked = await owner.post(`/api/v1/admin/controllers/${encodeURIComponent(controller.id)}/revoke`, {});
     assert.equal(revoked.controller.revoked, true);
     assert.equal(rt.store.authenticateOAuthAccessToken(accessToken).ok, false);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #234: 离线云端节点 15 分钟短路提醒、在线轮询节点 pollMin+10 收紧、认领/取消销账与 buildHubBrief 统一口径", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-i234-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "i234_tok" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const baseNow = Date.now();
+    const { store, broker, taskService } = rt;
+
+    store.createAgent({ id: "leader", name: "Muse", role: "leader" });
+    store.touchAgentSeen("leader", baseNow, 0);
+    // 1) 曾经在线但已转 OFFLINE 的 60 分钟轮询云端节点（复刻 12-25 doubao 事故）
+    store.createAgent({ id: "doubao-off", name: "Doubao离线", role: "worker", transport: "poll", poll_interval_min: 60 });
+    store.touchAgentSeen("doubao-off", baseNow - 100 * 60_000, 0);
+    // 2) 仍显示在线的 60 分钟轮询云端节点
+    store.createAgent({ id: "doubao-on", name: "Doubao在线", role: "worker", transport: "poll", poll_interval_min: 60 });
+    store.touchAgentSeen("doubao-on", baseNow, 0);
+    // 3) 配有健康门铃可达的云端节点（离线但不应走离线短路）
+    store.createAgent({ id: "wake-cloud", name: "门铃云节点", role: "worker", transport: "poll", poll_interval_min: 60 });
+
+    const fakeWakeChannels = {
+      isAgentWakeReachable: (ag) => ag?.id === "wake-cloud",
+    };
+
+    const offTask1 = taskService.dispatchTasks({ fromNode: "leader", to: "doubao-off", title: "豆包任务1", inputText: "hi" }).tasks[0];
+    const offTask2 = taskService.dispatchTasks({ fromNode: "leader", to: "doubao-off", title: "豆包任务2", inputText: "hi2" }).tasks[0];
+    const onTask = taskService.dispatchTasks({ fromNode: "leader", to: "doubao-on", title: "在线轮询任务", inputText: "hi3" }).tasks[0];
+    const wakeTask = taskService.dispatchTasks({ fromNode: "leader", to: "wake-cloud", title: "门铃可达任务", inputText: "hi4" }).tasks[0];
+    for (const id of [offTask1.id, offTask2.id, onTask.id, wakeTask.id]) {
+      store.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(baseNow, id);
+    }
+
+    const alerts = [];
+    const notifier = new ExternalNotifier(
+      { AH_NOTIFY_WEBHOOK: "https://alert.example.com/hook" },
+      {
+        fetchFn: async (_url, opts) => {
+          alerts.push(JSON.parse(opts.body));
+          return { ok: true, status: 200 };
+        },
+        hubUrlResolver: () => "https://hub.example.com",
+      }
+    );
+
+    const mon = new HubHealthMonitor({
+      store,
+      broker,
+      wakeChannels: fakeWakeChannels,
+      envResolver: () => ({ AH_ORPHAN_TASK_MIN: "30", AH_OFFLINE_ALERT_MIN: "0" }),
+    });
+
+    // 14 分钟：均未超阈值（含离线短路 15 分钟）
+    assert.equal(mon.tick(baseNow + 14 * 60_000).length, 0);
+
+    // 16 分钟：离线云端节点短路触发恰好 1 条聚合告警；在线与门铃可达节点均不误报
+    const evs16 = mon.tick(baseNow + 16 * 60_000);
+    assert.equal(evs16.length, 1);
+    assert.equal(evs16[0].type, "task.orphan_submitted");
+    assert.equal(evs16[0].agentId, "doubao-off");
+    assert.equal(evs16[0].count, 2);
+    assert.ok(evs16[0].reason.includes("当前已离线"), evs16[0].reason);
+    assert.ok(evs16[0].reason.includes("一键取消或改派"), evs16[0].reason);
+
+    notifier.handleEvent(evs16[0]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(alerts.length, 1);
+    assert.ok(alerts[0].title.includes("任务排队超时未认领"));
+
+    // 重复 tick 不重复推
+    assert.equal(mon.tick(baseNow + 20 * 60_000).length, 0);
+
+    // buildHubBrief 与 HubHealthMonitor 保持完全一致口径
+    const brief16 = buildHubBrief({
+      store,
+      broker,
+      wakeChannels: fakeWakeChannels,
+      env: { AH_ORPHAN_TASK_MIN: "30" },
+      now: baseNow + 16 * 60_000,
+    });
+    assert.equal(brief16.healthy, false);
+    assert.equal(brief16.counts.orphan_submitted, 2);
+    assert.ok(brief16.summary.includes("排队超时未认领 2"));
+    const orphanAttn = brief16.attention_items.find((it) => it.kind === "task.orphan_submitted");
+    assert.ok(orphanAttn);
+    assert.equal(orphanAttn.agent_id, "doubao-off");
+    assert.equal(orphanAttn.count, 2);
+    assert.ok(orphanAttn.detail.includes("当前已离线"));
+
+    // 取消或认领后自动销账：取消 doubao-off 的两单
+    taskService.cancel(offTask1.id, { fromNode: "owner", reason: "取消" });
+    taskService.cancel(offTask2.id, { fromNode: "owner", reason: "取消" });
+    assert.equal(mon.tick(baseNow + 25 * 60_000).length, 0);
+    const briefAfterCancel = buildHubBrief({
+      store,
+      broker,
+      wakeChannels: fakeWakeChannels,
+      env: { AH_ORPHAN_TASK_MIN: "30" },
+      now: baseNow + 25 * 60_000,
+    });
+    assert.equal(briefAfterCancel.counts.orphan_submitted, 0);
+    assert.equal(briefAfterCancel.attention_items.some((it) => it.kind === "task.orphan_submitted"), false);
+
+    // 销账后若再派新单给 doubao-off 且超过 15 分钟，能够重新告警
+    const offTask3 = taskService.dispatchTasks({ fromNode: "leader", to: "doubao-off", title: "新单", inputText: "hi" }).tasks[0];
+    store.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(baseNow + 26 * 60_000, offTask3.id);
+    const evsReAlert = mon.tick(baseNow + 42 * 60_000);
+    assert.equal(evsReAlert.length, 1);
+    assert.equal(evsReAlert[0].agentId, "doubao-off");
+    assert.equal(evsReAlert[0].taskId, offTask3.id);
+    // 认领掉 offTask3
+    taskService.claimTaskById(offTask3.id, { claimant: "doubao-off" });
+
+    // 在线 60 分钟轮询节点（与门铃可达节点）：69 分钟不报，71 分钟触发（pollMin + 10 = 70，不再死等 90 分钟）
+    store.touchAgentSeen("doubao-on", baseNow + 60 * 60_000, 0);
+    assert.equal(mon.tick(baseNow + 69 * 60_000).length, 0);
+    const evs71 = mon.tick(baseNow + 71 * 60_000);
+    const alertedIds71 = evs71.map((e) => e.agentId).sort();
+    assert.deepEqual(alertedIds71, ["doubao-on", "wake-cloud"]);
+    assert.equal(evs71.find((e) => e.agentId === "doubao-on").reason.includes("当前已离线"), false);
+
+    // 阈值内被认领的任务不产生提醒
+    const quickTask = taskService.dispatchTasks({ fromNode: "leader", to: "doubao-off", title: "快速认领", inputText: "fast" }).tasks[0];
+    store.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(baseNow + 72 * 60_000, quickTask.id);
+    taskService.claimTaskById(quickTask.id, { claimant: "doubao-off" });
+    assert.equal(mon.tick(baseNow + 95 * 60_000).length, 0);
+
+    // 对抗回归 P2-05：节点在线↔离线抖动恢复心跳但未认领任务，绝不对同一任务重复提醒
+    store.createAgent({ id: "flaky-poll", name: "抖动节点", role: "worker", transport: "poll", poll_interval_min: 60 });
+    const t0 = baseNow + 100 * 60_000;
+    store.touchAgentSeen("flaky-poll", t0 - 74 * 60_000, 0);
+    const flakyTask = taskService.dispatchTasks({ fromNode: "leader", to: "flaky-poll", title: "抖动单", inputText: "ping" }).tasks[0];
+    store.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(t0, flakyTask.id);
+    // +16.01m：心跳超过 90m 转离线并超 15m -> 首次告警
+    const evsFlaky1 = mon.tick(t0 + 16 * 60_000 + 1000);
+    assert.equal(evsFlaky1.filter((e) => e.agentId === "flaky-poll").length, 1);
+    // +19m：节点短暂恢复心跳（变在线），任务仍停留在 submitted -> 绝不销账
+    store.touchAgentSeen("flaky-poll", t0 + 19 * 60_000, 0);
+    assert.equal(mon.tick(t0 + 19 * 60_000).filter((e) => e.agentId === "flaky-poll").length, 0);
+    // +70.01m：即使再达在线阈值 70m，同一笔未认领任务不得重复推送
+    const evsFlaky2 = mon.tick(t0 + 70 * 60_000 + 1000);
+    assert.equal(evsFlaky2.filter((e) => e.agentId === "flaky-poll").length, 0, "节点心跳抖动不得导致同一未认领任务重复告警");
+    // 真正认领后销账
+    taskService.claimTaskById(flakyTask.id, { claimant: "flaky-poll" });
+
+    // 对抗回归 P2-06：磁盘 app.env 设为 10 分钟、进程 env 显式为空串时，buildHubBrief 与 mergeAppEnv/Monitor 保持一致（回退 30 分钟默认）
+    fs.writeFileSync(path.join(dir, "app.env"), "AH_ORPHAN_TASK_MIN=10\n", "utf8");
+    store.createAgent({ id: "env-edge", name: "EnvEdge", role: "worker" });
+    const envT0 = baseNow + 200 * 60_000;
+    const envTask = taskService.dispatchTasks({ fromNode: "leader", to: "env-edge", title: "空Env单", inputText: "x" }).tasks[0];
+    store.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(envT0, envTask.id);
+    const briefEmptyProc = buildHubBrief({
+      store,
+      broker,
+      configDir: dir,
+      processEnv: { AH_ORPHAN_TASK_MIN: "" },
+      now: envT0 + 12 * 60_000,
+    });
+    assert.equal(
+      briefEmptyProc.attention_items.some((it) => it.kind === "task.orphan_submitted" && it.agent_id === "env-edge"),
+      false,
+      "进程显式空串 AH_ORPHAN_TASK_MIN 应与 mergeAppEnv 一致回退默认 30m（离线短路 15m），12m 不应误报",
+    );
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

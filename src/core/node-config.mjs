@@ -82,8 +82,14 @@ for (const [key, spec] of Object.entries(NODE_ENV_FIELD_SPECS)) {
   }
 }
 
-// 兜底敏感键识别：除显式登记的 sensitive 字段外，同时覆盖含密钥的推送 Webhook / Bark URL / API Key / Cookie 键。
-const SENSITIVE_KEY_FALLBACK_RE = /(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|WEBHOOK|BARK_URL|API_KEY|COOKIE)$/i;
+// 兜底敏感键识别：除显式登记的 sensitive 字段外，同时按环境变量下划线词段（含复数形态）与兼容旧版紧贴后缀覆盖含密钥键名，
+// 确保保护面严格单调扩大且不误伤 AH_TOKENIZER 等非下划线派生词。
+const SENSITIVE_KEY_WORDS =
+  "(?:TOKENS?|SECRETS?|PASSWORDS?|PASSWD|PRIVATE_KEYS?|WEBHOOKS?|BARK_URLS?|API_KEYS?|COOKIES?)";
+const SENSITIVE_KEY_FALLBACK_RE = new RegExp(
+  `(?:^|_)${SENSITIVE_KEY_WORDS}(?:$|_)|${SENSITIVE_KEY_WORDS}$`,
+  "i",
+);
 
 // 非 app.env 配置类的进程运行控制变量（如配置目录选择器与安装器开关），不应误报为“覆写 app.env”。
 const NON_APP_ENV_KEYS = new Set(["AH_HOME", "AH_INSTALL_SKIP_FETCH"]);

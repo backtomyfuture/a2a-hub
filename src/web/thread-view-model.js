@@ -21,14 +21,76 @@ const RECEIPT_META_DATA_KEYS = new Set([
 ]);
 
 // 前端脱敏规则（零依赖纯函数，线性时间安全正则，仅用于技术区/原始日志/失败证据的数据卫生兜底）。
-const REDACT_KV_KEY_INNER = String.raw`(?:[A-Za-z0-9]{1,24}[_-]){0,6}(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization)`;
+const REDACT_KV_KEY_INNER = String.raw`(?:[A-Za-z0-9]{1,24}[_-]){0,6}(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret(?:[_-](?:access[_-]?)?key|[_-]?token|[_-]?value)?|password|passwd|private[_-]?key|(?:access|auth|refresh|session|api|bearer|client)[_-]?token|token|authorization|(?:set[_-])?cookie)`;
 const REDACT_KV_KEY_SRC = String.raw`(?<![A-Za-z0-9_-])(["']?${REDACT_KV_KEY_INNER}["']?)`;
 const REDACT_KV_DQ_RE = new RegExp(`${REDACT_KV_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "gi");
 const REDACT_KV_SQ_RE = new RegExp(`${REDACT_KV_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*)'`, "gi");
 const REDACT_KV_UNCLOSED_DQ_RE = new RegExp(`${REDACT_KV_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*\\\\?)$`, "gim");
 const REDACT_KV_UNCLOSED_SQ_RE = new RegExp(`${REDACT_KV_KEY_SRC}(\\s*[:=：]\\s*)'([^'\\\\\\r\\n]*(?:\\\\.[^'\\\\\\r\\n]*)*\\\\?)$`, "gim");
 const REDACT_QUERY_KV_RE = new RegExp(`([?&])(${REDACT_KV_KEY_INNER})(\\s*=\\s*)([^\\s"',}&#]{8,})`, "gi");
+const REDACT_COOKIE_ARRAY_OPEN_RE =
+  /(?<![A-Za-z0-9_-])(["']?(?:set[_-])?cookie["']?)([ \t]*:[ \t]*)\[/gi;
+const MAX_REDACT_COOKIE_ARRAY_SCAN_LEN = 8192;
+const REDACT_COOKIE_QUOTED_MULTI_RE =
+  /(?<![A-Za-z0-9_"'`-])((?:set[_-])?cookie)([ \t]*:[ \t]*)(?=["'])([^\r\n]+)/gi;
+const REDACT_COOKIE_HEADER_RE =
+  /(?<![A-Za-z0-9_"'`-])((?:set[_-])?cookie)([ \t]*:[ \t]*)(?!["'{[\r\n]|\[REDACTED\])([^\r\n]+)/gi;
+const REDACT_COOKIE_EQ_MULTI_RE =
+  /(?<![A-Za-z0-9_-])((?:set[_-])?cookie)([ \t]*=[ \t]*)(?!\[REDACTED\])([^\r\n]+)/gi;
 const REDACT_KV_BARE_RE = new RegExp(`(?<![A-Za-z0-9_?&-])(["']?${REDACT_KV_KEY_INNER}["']?)(\\s*[:=：]\\s*)(?!\\[REDACTED\\]@)([^\\s"',}]{8,})`, "gi");
+
+function redactCookieArraysVM(text) {
+  if (!text || !text.includes("[")) return text;
+  REDACT_COOKIE_ARRAY_OPEN_RE.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let m;
+  while ((m = REDACT_COOKIE_ARRAY_OPEN_RE.exec(text)) !== null) {
+    const openBracketIdx = m.index + m[0].length - 1;
+    const scanStart = openBracketIdx + 1;
+    const scanLimit = Math.min(text.length, scanStart + MAX_REDACT_COOKIE_ARRAY_SCAN_LEN);
+    let quote = "";
+    let esc = false;
+    let depth = 1;
+    let closeIdx = -1;
+    for (let i = scanStart; i < scanLimit; i += 1) {
+      const ch = text[i];
+      if (quote) {
+        if (esc) {
+          esc = false;
+        } else if (ch === "\\") {
+          esc = true;
+        } else if (ch === quote) {
+          quote = "";
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "[") {
+        depth += 1;
+      } else if (ch === "]") {
+        depth -= 1;
+        if (depth === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    const endIdx = closeIdx >= 0 ? closeIdx + 1 : scanLimit;
+    const inner = text.slice(scanStart, closeIdx >= 0 ? closeIdx : scanLimit);
+    const trimmed = inner.trim();
+    out += text.slice(cursor, openBracketIdx);
+    if (!trimmed || trimmed === "REDACTED" || trimmed === '"[REDACTED]"' || trimmed === "'[REDACTED]'") {
+      out += text.slice(openBracketIdx, endIdx);
+    } else {
+      out += '["[REDACTED]"]';
+    }
+    cursor = endIdx;
+    REDACT_COOKIE_ARRAY_OPEN_RE.lastIndex = endIdx;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
 
 const REDACT_ZH_KEY_SRC = String.raw`(["']?(?:数据库|登录|管理|接口|访问|鉴权|服务|用户|账号|账户)?(?:密码|口令|令牌|密钥)["']?)`;
 const REDACT_ZH_DQ_RE = new RegExp(`${REDACT_ZH_KEY_SRC}(\\s*[:=：]\\s*)"([^"\\\\\\r\\n]*(?:\\\\.[^"\\\\\\r\\n]*)*)"`, "g");
@@ -57,10 +119,11 @@ function isZhQuotedSecretVM(val) {
 export function redactSensitiveDisplayText(input) {
   const raw = String(input ?? "");
   if (!raw) return "";
-  return raw
+  const step1 = raw
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gi, "[REDACTED]")
-    .replace(/(?<![A-Za-z0-9])ah_(?:owner|dev|ag|tok|oa|or|rpt|hook|hk|oc|login)_[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])ah_(?:owner|dev|ag|tok|oa|or|rpt|hook|hk|oc|login|tr|ls|csrf)_[A-Za-z0-9_-]{8,}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/(?<![A-Za-z0-9])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])xai-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/(?<![A-Za-z0-9])[sr]k_(?:live|test)_[A-Za-z0-9]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])/g, "[REDACTED]")
@@ -71,13 +134,37 @@ export function redactSensitiveDisplayText(input) {
     .replace(/(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, "[REDACTED]")
     .replace(/\b([a-z][a-z0-9+.-]{0,15}:\/\/[^:\s/@?#"'<>]*:)([^\s/?#"'<>]+)(@[^@\s/?#"'<>]+)/gi, "$1[REDACTED]$3")
     .replace(/\b(Authorization\s*[:=：]\s*(?:Bearer|Basic|Token)\s+)([^\s"',}]{8,})/gi, "$1[REDACTED]")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, "Bearer [REDACTED]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi, "Bearer [REDACTED]");
+  return redactCookieArraysVM(step1)
+    .replace(REDACT_COOKIE_QUOTED_MULTI_RE, (m, key, sep, val) =>
+      /^["'][^\r\n"']*["'][ \t]*;/.test(val) ? `${key}${sep}[REDACTED]` : m
+    )
+    .replace(REDACT_COOKIE_HEADER_RE, (m, key, sep, val) => {
+      const trimmed = val.trim();
+      if (
+        trimmed.includes("=") ||
+        (!/\s/.test(trimmed) && trimmed.length >= 12 && /[0-9_~+/=-]/.test(trimmed))
+      ) {
+        return `${key}${sep}[REDACTED]`;
+      }
+      return m;
+    })
+    .replace(REDACT_COOKIE_EQ_MULTI_RE, (m, key, sep, val) =>
+      val.includes(";") ? `${key}${sep}[REDACTED]` : m
+    )
     .replace(REDACT_KV_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]"` : m))
     .replace(REDACT_KV_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]'` : m))
     .replace(REDACT_KV_UNCLOSED_DQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}"[REDACTED]` : m))
     .replace(REDACT_KV_UNCLOSED_SQ_RE, (m, key, sep, val) => (val.length >= 4 ? `${key}${sep}'[REDACTED]'` : m))
     .replace(REDACT_QUERY_KV_RE, "$1$2$3[REDACTED]")
-    .replace(REDACT_KV_BARE_RE, "$1$2[REDACTED]")
+    .replace(REDACT_KV_BARE_RE, (m, key, sep, val) => {
+      const rawKey = key.replace(/^["']|["']$/g, "").toLowerCase();
+      const isCookieKey = rawKey === "cookie" || rawKey === "set-cookie" || rawKey === "set_cookie";
+      if (isCookieKey && !sep.includes("=") && /^[a-z]+$/.test(val)) {
+        return m;
+      }
+      return `${key}${sep}[REDACTED]`;
+    })
     .replace(REDACT_ZH_DQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}"[REDACTED]"` : m))
     .replace(REDACT_ZH_SQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}'[REDACTED]'` : m))
     .replace(REDACT_ZH_CN_DQ_RE, (m, key, sep, val) => (isZhQuotedSecretVM(val) ? `${key}${sep}“[REDACTED]”` : m))
