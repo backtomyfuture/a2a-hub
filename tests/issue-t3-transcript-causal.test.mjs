@@ -947,6 +947,8 @@ test("CAUSAL-R4 [P1-1] 非字符串恶意字段返回 HTTP 400（绝不 500）�
       { phase: "working", claim_token: { toString: 1 }, items: [] },
       { phase: "working", claim_token: claimToken, items: [{ type: { toString: 1 } }] },
       { phase: "working", claim_token: claimToken, items: [{ type: "subagent", status: { toString: 1 } }] },
+      { phase: "working", claim_token: claimToken, items: [{ type: "todo_list", total: { toString: 1 }, completed: 0 }] },
+      { phase: "working", claim_token: claimToken, items: [{ type: "todo_list", total: 3, completed: { toString: 1 } }] },
       { phase: "bogus", claim_token: claimToken, items: [] },
     ];
     for (const payload of badPayloads) {

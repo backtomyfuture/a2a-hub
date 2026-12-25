@@ -792,11 +792,20 @@ export function normalizeServerMilestoneItems(
     const type = raw.type.trim().toLowerCase();
     let safeText = "";
     if (type === "todo_list") {
-      const total = Number(raw.total);
-      const completed = Number(raw.completed);
-      if (!Number.isInteger(total) || total < 1 || total > 999 || !Number.isInteger(completed) || completed < 0 || completed > total) {
+      if (
+        typeof raw.total !== "number" ||
+        typeof raw.completed !== "number" ||
+        !Number.isInteger(raw.total) ||
+        raw.total < 1 ||
+        raw.total > 999 ||
+        !Number.isInteger(raw.completed) ||
+        raw.completed < 0 ||
+        raw.completed > raw.total
+      ) {
         return { ok: false, code: "invalid_milestones", error: "todo_list 计数无效", items: [] };
       }
+      const total = raw.total;
+      const completed = raw.completed;
       if (raw.active_title !== undefined && raw.active_title !== null && typeof raw.active_title !== "string") {
         return { ok: false, code: "invalid_milestones", error: "todo_list active_title 必须为字符串", items: [] };
       }
