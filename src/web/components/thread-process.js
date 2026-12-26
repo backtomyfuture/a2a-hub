@@ -6,6 +6,7 @@ import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { renderMarkdown } from "../markdown.js";
 import {
   explainFailureVM,
+  getWorkflowDisplayName,
   redactSensitiveDisplayText,
   resolveTaskFailureInfo,
 } from "../thread-view-model.js";
@@ -283,30 +284,21 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
 
       if (item.kind === "workflow_confirm") {
         const run = item.run;
-        const curIdx = Number(run.current_step_index || 0);
-        const steps = Array.isArray(run.steps) ? run.steps : [];
-        const curStep = steps[curIdx];
-        const curState = run.step_states?.[curIdx];
-        const isParallelWf =
-          run.is_dag === true ||
-          run.mode === "parallel" ||
-          run.mode === "dag" ||
-          steps.some((st) => Array.isArray(st?.depends_on));
-        const curStepName = curStep?.name ? localizeHubSystemText(curStep.name) : "";
-        const stepTag = !isParallelWf && steps.length > 0
-          ? (en
-              ? `Step ${Math.min(curIdx + 1, steps.length)}/${steps.length}${curStepName ? ` · ${curStepName}` : ""}`
-              : `第 ${Math.min(curIdx + 1, steps.length)}/${steps.length} 步${curStepName ? ` · ${curStepName}` : ""}`)
-          : (curStepName || tr("当前步骤", "Current step"));
+        const wfTitle = getWorkflowDisplayName(run);
         return `
           <div class="tr-action-card is-input" data-action-run-id="${escapeHtml(run.id)}">
             <div class="tr-action-head">
               <span class="pill pill-warning">${tr("待你确认", "Awaiting Confirmation")}</span>
-              <strong>${escapeHtml(run.playbook_name ? localizeHubSystemText(run.playbook_name) : tr("协作流程", "Workflow"))}</strong>
-              <span class="muted">${escapeHtml(stepTag)}</span>
+              <strong>${escapeHtml(wfTitle)}</strong>
             </div>
-            ${curState?.summary ? `<div class="tr-action-body md-content">${renderMarkdown(String(curState.summary).slice(0, 1200))}</div>` : ""}
-            ${renderWorkflowActionControls(run, { prefix: "wf" })}
+            ${renderWorkflowActionControls(run, {
+              prefix: "wf",
+              tasks: vm.tasks || [],
+              agentMap,
+              controllerMap,
+              showDeliveryPreview: true,
+              previewLimit: 1200,
+            })}
           </div>
         `;
       }
@@ -315,7 +307,8 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
         const run = item.run;
         const curIdx = Number(run.current_step_index || 0);
         const isGateBlocked = Boolean(run.step_states?.[curIdx]?.gate_blocked);
-        const fInfo = item.failureInfo || explainFailureVM(run.error_message, { agentName: run.playbook_name ? localizeHubSystemText(run.playbook_name) : "" });
+        const wfTitle = getWorkflowDisplayName(run);
+        const fInfo = item.failureInfo || explainFailureVM(run.error_message, { agentName: getWorkflowDisplayName(run, { fallback: "" }) });
         const wfEvidence = fInfo.rawEvidence || fInfo.error_text || "";
         const showWfEvidence = wfEvidence && wfEvidence !== fInfo.summary;
         return `
@@ -330,7 +323,7 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
                       ? tr("需重新登录", "Sign-in Required")
                       : tr("流程受阻", "Workflow Blocked")
               }</span>
-              <strong>${escapeHtml(run.playbook_name ? localizeHubSystemText(run.playbook_name) : tr("协作流程", "Workflow"))}</strong>
+              <strong>${escapeHtml(wfTitle)}</strong>
             </div>
             ${
               !isGateBlocked
@@ -341,7 +334,16 @@ function renderActionZone(vm, { agentMap = null, controllerMap = null, replyFile
                   </div>`
                 : ""
             }
-            ${renderWorkflowActionControls(run, { prefix: "wf", showErrorSummary: false, hideRetry: !isGateBlocked && fInfo.canDirectRetry === false })}
+            ${renderWorkflowActionControls(run, {
+              prefix: "wf",
+              showErrorSummary: false,
+              hideRetry: !isGateBlocked && fInfo.canDirectRetry === false,
+              tasks: vm.tasks || [],
+              agentMap,
+              controllerMap,
+              showDeliveryPreview: true,
+              previewLimit: 1200,
+            })}
           </div>
         `;
       }

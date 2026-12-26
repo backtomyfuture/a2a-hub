@@ -237,17 +237,55 @@ export const api = {
   continueCoordinator: (contextId, payload = {}) =>
     apiFetch(`/api/v1/threads/${encodeURIComponent(contextId)}/coordinator/continue`, { method: "POST", body: payload }),
 
-  createPlaybook: (payload) => apiFetch("/api/v1/playbooks", { method: "POST", body: payload }),
-  updatePlaybook: (id, payload) => apiFetch(`/api/v1/playbooks/${encodeURIComponent(id)}`, { method: "PUT", body: payload }),
-  deletePlaybook: (id) => apiFetch(`/api/v1/playbooks/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  resetPlaybook: (id) => apiFetch(`/api/v1/playbooks/${encodeURIComponent(id)}/reset`, { method: "POST", body: {} }),
-
   getWorkflow: (runId) => apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}`),
   startWorkflow: (payload) => apiFetch("/api/v1/workflows/runs", { method: "POST", body: payload }),
-  confirmWorkflow: (runId, note = "") =>
-    apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/confirm`, { method: "POST", body: { note } }),
-  sendBackWorkflow: (runId, payload) =>
-    apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/send-back`, { method: "POST", body: payload }),
+  confirmWorkflow: (runId, payload) => {
+    const isObj = payload && typeof payload === "object" && !Array.isArray(payload);
+    const stepIndex = isObj ? payload.step_index : undefined;
+    const reviewRef = isObj ? String(payload.review_ref || "").trim() : "";
+    if (!Number.isInteger(stepIndex) || stepIndex < 0 || !reviewRef) {
+      const err = new Error(
+        translateErrorMessage(
+          "缺少当前交付的版本标识，请先刷新页面或升级 Hub",
+          "missing_review_ref"
+        )
+      );
+      err.code = "missing_review_ref";
+      return Promise.reject(err);
+    }
+    const note = isObj && payload.note !== undefined && payload.note !== null ? String(payload.note) : "";
+    return apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/confirm`, {
+      method: "POST",
+      body: { step_index: stepIndex, review_ref: reviewRef, note },
+    });
+  },
+  reviseWorkflow: (runId, payload) => {
+    const isObj = payload && typeof payload === "object" && !Array.isArray(payload);
+    const stepIndex = isObj ? payload.step_index : undefined;
+    const reviewRef = isObj ? String(payload.review_ref || "").trim() : "";
+    if (!Number.isInteger(stepIndex) || stepIndex < 0 || !reviewRef) {
+      const err = new Error(
+        translateErrorMessage(
+          "缺少当前交付的版本标识，请先刷新页面或升级 Hub",
+          "missing_review_ref"
+        )
+      );
+      err.code = "missing_review_ref";
+      return Promise.reject(err);
+    }
+    const feedback = isObj ? String(payload.feedback ?? "").trim() : "";
+    if (!feedback) {
+      const err = new Error(
+        translateErrorMessage("请先填写需要修改的具体意见", "missing_feedback")
+      );
+      err.code = "missing_feedback";
+      return Promise.reject(err);
+    }
+    return apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/revise`, {
+      method: "POST",
+      body: { step_index: stepIndex, review_ref: reviewRef, feedback },
+    });
+  },
   retryWorkflow: (runId) =>
     apiFetch(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/retry`, { method: "POST", body: {} }),
   skipWorkflow: (runId, noteOrOpts = "") => {

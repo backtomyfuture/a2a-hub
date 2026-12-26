@@ -1,6 +1,6 @@
 // Agent 实证能力遥测（CapabilityTelemetry）：基于「任务类别 × Worker × 模型」三维滑动窗口统计
 // 实时计算接单延迟 (pickup p50)、执行耗时 (exec p50/p95)、成功率、有效回执率与连续失败退化状态，
-// 供 Playbook 推荐、Coordinator 路由、CLI 与 Web 控制台展示使用。
+// 供 Coordinator 路由、CLI 与 Web 控制台展示使用。
 
 import {
   COOLDOWN_FAILURE_CLASSES,

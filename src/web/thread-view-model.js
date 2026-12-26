@@ -430,14 +430,35 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
   };
 }
 
-function isParallelOrDagWorkflow(wf) {
+export function isParallelOrDagWorkflow(wf) {
   if (!wf || typeof wf !== "object") return false;
   if (wf.is_dag === true || wf.mode === "parallel" || wf.mode === "dag") return true;
   const steps = Array.isArray(wf.steps) ? wf.steps : [];
   if (steps.some((st) => Array.isArray(st?.depends_on))) return true;
   const stepStates = Array.isArray(wf.step_states) ? wf.step_states : [];
   if (stepStates.filter((ss) => ss?.status === "running").length > 1) return true;
+  if (stepStates.filter((ss) => ss?.status === "waiting_confirm").length > 1) return true;
   return false;
+}
+
+// 历史运行优先保留快照模板名，缺失时回退工作流标题或步骤名，再兜底通用名称。
+export function getWorkflowDisplayName(run, { fallback = "" } = {}) {
+  if (run && typeof run === "object") {
+    const pbName = String(run.playbook_name || "").trim();
+    if (pbName) return localizeHubSystemText(pbName);
+    const title = String(run.title || "").trim();
+    if (title) return localizeHubSystemText(title);
+    const curIdx = Number(run.current_step_index ?? 0);
+    const stepName = String(
+      run.steps?.[curIdx]?.name ||
+      run.step_states?.[curIdx]?.name ||
+      run.steps?.[0]?.name ||
+      run.step_states?.[0]?.name ||
+      ""
+    ).trim();
+    if (stepName) return localizeHubSystemText(stepName);
+  }
+  return fallback || tr("协作流程", "Workflow");
 }
 
 export function getReliableWorkflowStepTotal(wf) {
@@ -829,10 +850,11 @@ export function resolveTaskFailureInfo(task, { agent = null, agentName = "", sch
 }
 
 function resolveWorkflowFailureInfoVM(workflowRun, tasks = [], { agentMap = null, controllerMap = null } = {}) {
+  const wfName = workflowRun ? getWorkflowDisplayName(workflowRun, { fallback: "" }) : "";
   if (workflowRun?.failure && typeof workflowRun.failure === "object" && workflowRun.failure.error_class) {
     return resolveTaskFailureInfo(
       { state: "failed", failure: workflowRun.failure, error_message: workflowRun.error_message },
-      { agentName: workflowRun.playbook_name || "" }
+      { agentName: wfName }
     );
   }
   const curIdx = Number(workflowRun?.current_step_index ?? 0);
@@ -856,7 +878,7 @@ function resolveWorkflowFailureInfoVM(workflowRun, tasks = [], { agentMap = null
       return infos[0];
     }
   }
-  return explainFailureVM(workflowRun?.error_message, { agentName: workflowRun?.playbook_name || "" });
+  return explainFailureVM(workflowRun?.error_message, { agentName: wfName });
 }
 
 function getAttentionFailCount(th) {
@@ -1142,7 +1164,7 @@ function collectFailureItems(tasks, { agentMap = null, controllerMap = null, coo
   }
   if (workflowRun?.status === "paused_error" && workflowRun?.error_message) {
     const info = resolveWorkflowFailureInfoVM(workflowRun, tasks, { agentMap, controllerMap });
-    push({ taskId: "", agentName: (workflowRun.playbook_name ? localizeHubSystemText(workflowRun.playbook_name) : "") || tr("协作流程", "Workflow"), state: "failed", ...info });
+    push({ taskId: "", agentName: getWorkflowDisplayName(workflowRun), state: "failed", ...info });
   }
   const failedTasks = tasks.filter((t) => FAILED_STATES.has(t.state));
   for (const t of failedTasks) {
@@ -2001,7 +2023,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       const deliverables = collectUniqueDeliverables(targetTasks);
       const resultAttachments = collectResultAttachments(targetTasks, deliverables);
       const structuredResult = primaryTask ? extractStructuredReceiptVM(primaryTask) : null;
-      const authorName = (workflowRun.playbook_name ? localizeHubSystemText(workflowRun.playbook_name) : "") || getActorDisplayName(primaryTask?.to_agent_id, agentMap, controllerMap);
+      const authorName = getWorkflowDisplayName(workflowRun, { fallback: "" }) || getActorDisplayName(primaryTask?.to_agent_id, agentMap, controllerMap);
       if (!fullText && !deliverables.length && !resultAttachments.length && !structuredResult) {
         resultSection = {
           mode: "empty_receipt",
@@ -2284,7 +2306,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     chains.push({
       rootTaskId: `wf:${workflowRun.id}`,
       agentId: "",
-      agentName: (workflowRun.playbook_name ? localizeHubSystemText(workflowRun.playbook_name) : "") || tr("协作流程", "Workflow"),
+      agentName: getWorkflowDisplayName(workflowRun),
       status: workflowRun.status,
       isActive: hasActiveWorkflow,
       subtaskCount: tasks.length,

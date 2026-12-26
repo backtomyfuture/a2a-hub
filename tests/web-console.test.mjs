@@ -1201,7 +1201,16 @@ test("Web Console Workflows & Friendly Copy: 人工拍板卡、横纵步骤条�
             { key: "code", name: "编码实现", agents: ["a1"] },
           ],
           step_states: [
-            { index: 0, key: "plan", name: "方案 <img src=x onerror=alert(1)>", status: "waiting_confirm", summary: "## 草案\n- 支持主题切换" },
+            {
+              index: 0,
+              key: "plan",
+              name: "方案 <img src=x onerror=alert(1)>",
+              status: "waiting_confirm",
+              round: 1,
+              review_ref: "ref_plan_v1",
+              can_revise: true,
+              summary: "## 草案\n- 支持主题切换",
+            },
             { index: 1, key: "code", name: "编码实现", status: "pending" },
           ],
         },
@@ -1292,9 +1301,11 @@ test("Web Console Workflows & Friendly Copy: 人工拍板卡、横纵步骤条�
   const homeEl = makeMock();
   renderHomeView(homeEl, async () => {});
   assert.ok(homeEl.innerHTML.includes("wf_confirm_1"), "首页待我处理应展示 waiting_confirm 流程卡");
-  assert.ok(homeEl.innerHTML.includes("确认通过，进入下一步"));
-  assert.ok(homeEl.innerHTML.includes('data-wf-confirm-note="wf_confirm_1"'));
-  assert.ok(homeEl.innerHTML.includes('data-wf-back-note="wf_confirm_1"'), "确认备注与退回意见必须拆分独立输入框");
+  assert.ok(homeEl.innerHTML.includes("确认继续"));
+  assert.ok(homeEl.innerHTML.includes("提出修改意见"));
+  assert.ok(homeEl.innerHTML.includes('data-wf-confirm-note="wf_confirm_1::0::ref_plan_v1"'));
+  assert.ok(homeEl.innerHTML.includes('data-wf-revise-note="wf_confirm_1::0::ref_plan_v1"'), "确认备注与修改意见必须按交付标识拆分独立输入框");
+  assert.doesNotMatch(homeEl.innerHTML, /data-wf-back-step|data-wf-send-back|退回修改/);
   assert.doesNotMatch(homeEl.innerHTML, /playbook-quick-bar|data-quick-playbook/);
   assert.ok(!homeEl.innerHTML.includes("<script>alert(1)</script>"), "首页确认卡标题必须转义 XSS");
   assert.ok(!homeEl.innerHTML.includes("<img src=x onerror=alert(1)>"), "步骤名必须转义 XSS");
@@ -1353,7 +1364,7 @@ test("Web Console Workflows & Friendly Copy: 人工拍板卡、横纵步骤条�
           ],
           step_states: [
             { index: 0, key: "code", status: "completed" },
-            { index: 1, key: "verify", status: "waiting_confirm", summary: "验收完成" },
+            { index: 1, key: "verify", status: "waiting_confirm", round: 1, review_ref: "ref_verify_v1", can_revise: false, summary: "验收完成" },
           ],
         },
       ],
@@ -1375,32 +1386,31 @@ test("Web Console Workflows & Friendly Copy: 人工拍板卡、横纵步骤条�
   resetDispatchModalState();
 
   const { renderWorkflowActionControls, bindWorkflowActionEvents, getWorkflowDraftSnapshot, clearWorkflowActionDrafts } = await import("../src/web/components/workflow-actions.js");
+  const draftRun = {
+    id: "wf_draft_1",
+    status: "waiting_confirm",
+    current_step_index: 0,
+    steps: [{ key: "s1", name: "方案" }],
+    step_states: [{ index: 0, key: "s1", name: "方案", status: "waiting_confirm", round: 1, review_ref: "ref_v1", can_revise: true }],
+  };
   const draftContainer = {
-    innerHTML: renderWorkflowActionControls(
-      {
-        id: "wf_draft_1",
-        status: "waiting_confirm",
-        current_step_index: 0,
-        steps: [{ key: "s1", name: "方案" }],
-      },
-      { prefix: "wf" }
-    ),
+    innerHTML: renderWorkflowActionControls(draftRun, { prefix: "wf" }),
     querySelector: () => null,
     querySelectorAll(sel) {
       if (sel === "[data-wf-confirm-note]") {
         const node = {
           value: "轮询前的补充备注",
-          getAttribute: () => "wf_draft_1",
+          getAttribute: () => "wf_draft_1::0::ref_v1",
           addEventListener(type, fn) {
             if (type === "input") fn();
           },
         };
         return [node];
       }
-      if (sel === "[data-wf-back-note]") {
+      if (sel === "[data-wf-revise-note]") {
         const node = {
           value: "请细化风险分析",
-          getAttribute: () => "wf_draft_1",
+          getAttribute: () => "wf_draft_1::0::ref_v1",
           addEventListener(type, fn) {
             if (type === "input") fn();
           },
@@ -1411,10 +1421,16 @@ test("Web Console Workflows & Friendly Copy: 人工拍板卡、横纵步骤条�
     },
   };
   bindWorkflowActionEvents(draftContainer, { prefix: "wf", reloadFn: async () => {} });
-  const snap = getWorkflowDraftSnapshot("wf_draft_1");
+  const snap = getWorkflowDraftSnapshot("wf_draft_1", 0, "ref_v1");
   assert.equal(snap.confirmNote, "轮询前的补充备注");
-  assert.equal(snap.backNote, "请细化风险分析");
-  assert.ok(renderWorkflowActionControls({ id: "wf_draft_1", status: "waiting_confirm", current_step_index: 0, steps: [{ key: "s1", name: "方案" }] }).includes('value="轮询前的补充备注"'));
+  assert.equal(snap.reviseNote, "请细化风险分析");
+  assert.ok(renderWorkflowActionControls(draftRun).includes('value="轮询前的补充备注"'));
+  const nextVersionHtml = renderWorkflowActionControls({
+    ...draftRun,
+    step_states: [{ index: 0, key: "s1", name: "方案", status: "waiting_confirm", round: 2, review_ref: "ref_v2", can_revise: true }],
+  });
+  assert.equal(nextVersionHtml.includes("轮询前的补充备注"), false, "旧版确认备注不得串入新版交付");
+  assert.equal(nextVersionHtml.includes("请细化风险分析"), false, "旧版修改意见不得串入新版交付");
   clearWorkflowActionDrafts("wf_draft_1");
 });
 
@@ -1803,7 +1819,57 @@ test("Web Console: 首次接入只给下一步，完成有效交付后结束引�
     },
   });
   renderHomeView(el, async () => {});
-  assert.equal(el.innerHTML.includes("home-onboarding"), false, "已有任务后不得再展示新手引导");
+  assert.ok(el.innerHTML.includes('data-onboarding="suggestions"'), "首次测试刚成功后在原引导区展示建议");
+  assert.ok(el.innerHTML.includes("先调研再总结"), "只有 1 位可用助手时展示单助手示例");
+  assert.ok(el.innerHTML.includes("data-suggestion-copy=") && el.innerHTML.includes("data-suggestion-prefill="));
+
+  setState({
+    state: {
+      agents: [{ id: "muse", name: "Muse", role: "leader", enabled: true, online: true }],
+      devices: [{ id: "mbp", name: "Mac", enabled: true, online: true }],
+      tasks: [
+        {
+          id: "tsk_first",
+          receipt: { summary: "验证完成" },
+          title: "第一条任务",
+          state: "completed",
+          to_agent_id: "muse",
+          from_node: "owner",
+          created_at: Date.now(),
+          updated_at: Date.now(),
+          completed_at: Date.now(),
+        },
+        {
+          id: "tsk_second",
+          receipt: { summary: "完成" },
+          title: "第二条任务",
+          state: "completed",
+          to_agent_id: "muse",
+          from_node: "owner",
+          created_at: Date.now(),
+          updated_at: Date.now(),
+          completed_at: Date.now(),
+        },
+        {
+          id: "tsk_third",
+          receipt: { summary: "完成" },
+          title: "第三条任务",
+          state: "completed",
+          to_agent_id: "muse",
+          from_node: "owner",
+          created_at: Date.now(),
+          updated_at: Date.now(),
+          completed_at: Date.now(),
+        },
+      ],
+      threads: [],
+      schedules: [],
+      pending_actions: [],
+      pending_confirms: [],
+    },
+  });
+  renderHomeView(el, async () => {});
+  assert.equal(el.innerHTML.includes("home-onboarding"), false, "进入日常使用后不再展示新手引导或建议卡片");
   assert.doesNotMatch(el.innerHTML, /kpi-strip/);
 });
 
@@ -2954,7 +3020,7 @@ test("Web Console Hub 定时统一分步工作流编辑器、抽屉本轮过程�
   renderScheduleModal(modalEl, async () => {});
   assert.equal(modalEl.innerHTML.includes("data-sch-mode"), false, "不再存在三模式切换按钮");
   assert.equal(modalEl.innerHTML.includes("选择协作模板"), false, "不再存在 Playbook 绑定选择器");
-  assert.ok(modalEl.innerHTML.includes("data-sch-import-playbook"), "应提供「从协作模板导入步骤」下拉快捷预填");
+  assert.equal(modalEl.innerHTML.includes("data-sch-import-playbook"), false, "自动化表单已移除协作模板导入下拉");
   assert.ok(modalEl.innerHTML.includes("无需收尾"), "默认收尾应为「无需收尾」");
   assert.match(modalEl.innerHTML, /什么时候[\s\S]*做什么[\s\S]*谁来做[\s\S]*何时提醒/);
 
@@ -3048,6 +3114,10 @@ test("Web Console Hub 定时统一分步工作流编辑器、抽屉本轮过程�
         { key: "step_1", name: "并发分析", agents: ["mac--codex"], instruction: "分析代码", confirm_after: true },
         { key: "summarize", name: "收尾汇总", agents: ["muse"], instruction: "汇总", confirm_after: false },
       ],
+      step_states: [
+        { index: 0, key: "step_1", name: "并发分析", status: "waiting_confirm", round: 1, review_ref: "ref_sch_1", can_revise: true, task_ids: ["t_wf_1"] },
+        { index: 1, key: "summarize", name: "收尾汇总", status: "pending", task_ids: [] },
+      ],
     },
     tasks: [
       { id: "t_wf_1", step_index: 0, step_key: "step_1", to_agent_id: "mac--codex", state: "completed", receipt: { summary: "完成分析" }, completed_at: Date.now() },
@@ -3090,9 +3160,9 @@ test("Web Console Hub 定时统一分步工作流编辑器、抽屉本轮过程�
     };
     renderScheduleDrawer(runDrawerEl, async () => {});
     await new Promise((r) => setTimeout(r, 10));
-    assert.ok(runDrawerEl._runPanel.innerHTML.includes("并发分析") && runDrawerEl._runPanel.innerHTML.includes("确认通过，进入下一步"));
+    assert.ok(runDrawerEl._runPanel.innerHTML.includes("并发分析") && runDrawerEl._runPanel.innerHTML.includes("确认继续"));
     assert.ok(runDrawerEl._runPanel.innerHTML.includes("完成分析"), "步骤内任务卡片应按 step_index 渲染回执摘要");
-    assert.ok(runDrawerEl._runPanel.innerHTML.includes("退回修改"));
+    assert.ok(runDrawerEl._runPanel.innerHTML.includes("提出修改意见"));
 
     // 收尾及步骤详情放在抽屉，列表不重复展示
     const listEl = mockContainer();
@@ -4777,7 +4847,7 @@ test("Web Console Event Hook ID Collision: 新建同代号中台任务拦截覆�
 });
 
 test("Web Console Real HTTP Contract: 表单直出 Payload 对接真实 startHubRuntime 全往返零 400", async () => {
-  const { evaluateNotifyRule } = await import("../src/core/playbooks.mjs");
+  const { evaluateNotifyRule } = await import("../src/core/notification-rules.mjs");
   const { setState } = await import("../src/web/state.js");
   const { buildHubSchedulePayload, createHubFormDraft } = await import("../src/web/components/schedule-form.js");
 
@@ -5202,5 +5272,314 @@ test("Web Console Hook Rotate Race: 慢 GET v1 晚到不得覆盖已轮换 v2，
     api.rotateScheduleHookToken = origRotate;
     clearScheduleDrawerCache();
     setState({ selectedScheduleKey: null, scheduleDrawerTab: "run", state: null });
+  }
+});
+
+test("Issue #243 PR1/PR2 Web 契约：严控 /confirm 与 /revise 负载、并存分支隔离草稿、按钮锁、断线禁用、409 冲突留存、缺失 ref 拒绝与步骤排序", async () => {
+  const { api } = await import("../src/web/api.js");
+  const { setState, store } = await import("../src/web/state.js");
+  const {
+    clearWorkflowActionDrafts,
+    getWorkflowDraftSnapshot,
+    renderWorkflowActionControls,
+    bindWorkflowActionEvents,
+  } = await import("../src/web/components/workflow-actions.js");
+  const { renderDispatchModal, resetDispatchModalState } = await import("../src/web/components/dispatch-modal.js");
+  const { renderHomeView, clearHomeTransientState } = await import("../src/web/views/home.js");
+  const { getWorkflowDisplayName } = await import("../src/web/thread-view-model.js");
+
+  // 1) api.js 移除旧接口，严格校验 confirmWorkflow / reviseWorkflow 负载
+  assert.equal("createPlaybook" in api, false);
+  assert.equal("updatePlaybook" in api, false);
+  assert.equal("deletePlaybook" in api, false);
+  assert.equal("resetPlaybook" in api, false);
+  assert.equal("sendBackWorkflow" in api, false);
+
+  const realFetch = globalThis.fetch;
+  const realConfirm = globalThis.confirm;
+  const realDoc = globalThis.document;
+  const realFormData = globalThis.FormData;
+  const prevStore = {
+    state: store.state,
+    pollConnected: store.pollConnected,
+    showDispatchModal: store.showDispatchModal,
+    dispatchMode: store.dispatchMode,
+    dispatchPreselect: store.dispatchPreselect,
+    dispatchContextId: store.dispatchContextId,
+    dispatchGoalPrefill: store.dispatchGoalPrefill,
+  };
+  const fetchCalls = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    fetchCalls.push({ url: String(url), method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  globalThis.document = { getElementById: () => null, querySelector: () => null, activeElement: null };
+
+  try {
+    // 裸字符串、缺 step_index、缺 review_ref 必须在客户端拦截，绝不发旧请求
+    await assert.rejects(() => api.confirmWorkflow("wf_1", "旧备注"), { code: "missing_review_ref" });
+    await assert.rejects(() => api.confirmWorkflow("wf_1", { step_index: 0, note: "无 ref" }), { code: "missing_review_ref" });
+    await assert.rejects(() => api.confirmWorkflow("wf_1", { review_ref: "ref_a", note: "无 idx" }), { code: "missing_review_ref" });
+    await assert.rejects(() => api.reviseWorkflow("wf_1", { step_index: 0, feedback: "意见" }), { code: "missing_review_ref" });
+    await assert.rejects(() => api.reviseWorkflow("wf_1", { step_index: 0, review_ref: "ref_a", feedback: "   " }), { code: "missing_feedback" });
+    assert.equal(fetchCalls.length, 0, "非法确认/修改不得发出任何 HTTP 请求");
+
+    await api.confirmWorkflow("wf_1", { step_index: 0, review_ref: "ref_a", note: "OK" });
+    await api.reviseWorkflow("wf_1", { step_index: 1, review_ref: "ref_b", feedback: "缩短开头" });
+    assert.equal(fetchCalls[0].url, "/api/v1/workflows/runs/wf_1/confirm");
+    assert.deepEqual(fetchCalls[0].body, { step_index: 0, review_ref: "ref_a", note: "OK" });
+    assert.equal(fetchCalls[1].url, "/api/v1/workflows/runs/wf_1/revise");
+    assert.deepEqual(fetchCalls[1].body, { step_index: 1, review_ref: "ref_b", feedback: "缩短开头" });
+
+    // 2) 历史 playbook_name 保留显示，缺失时回退 title -> 步骤名 -> 通用名称
+    assert.equal(getWorkflowDisplayName({ playbook_name: "旧模板名", title: "流程标题" }), "旧模板名");
+    assert.equal(getWorkflowDisplayName({ title: "新协作标题", steps: [{ name: "起草" }] }), "新协作标题");
+    assert.equal(getWorkflowDisplayName({ current_step_index: 0, steps: [{ name: "起草" }] }), "起草");
+    assert.equal(getWorkflowDisplayName({}), "协作流程");
+
+    // 3) 缺失 review_ref 时 UI 提示升级/刷新并禁用确认与修改
+    setState({ pollConnected: true });
+    const missingRefHtml = renderWorkflowActionControls({
+      id: "wf_noref",
+      status: "waiting_confirm",
+      current_step_index: 0,
+      steps: [{ key: "draft", name: "起草", agents: ["writer"] }],
+      step_states: [{ index: 0, key: "draft", name: "起草", status: "waiting_confirm", round: 1, can_revise: true }],
+    });
+    assert.ok(missingRefHtml.includes("缺少当前交付的版本标识"));
+    assert.match(missingRefHtml, /data-wf-confirm="wf_noref"[^>]*disabled/);
+    assert.equal(missingRefHtml.includes('data-wf-revise="wf_noref"'), false);
+
+    // 4) 并行 A/B 同等确认 + B 不可修改（脚本/多执行者等），确认按钮文案为「确认此步」
+    const agentMap = new Map([
+      ["writer", { id: "writer", name: "助手甲", kind: "cloud" }],
+      ["script1", { id: "script1", name: "发布脚本", kind: "device-worker", worker_kind: "script" }],
+    ]);
+    const dagRun = {
+      id: "wf_dag_ab",
+      context_id: "ctx_dag_ab",
+      status: "waiting_confirm",
+      current_step_index: 0,
+      steps: [
+        { key: "a", name: "分支A起草", agents: ["writer"], depends_on: [] },
+        { key: "b", name: "分支B脚本", agents: ["script1"], depends_on: [] },
+        { key: "c", name: "汇总排版", agents: ["writer"], depends_on: [0, 1] },
+      ],
+      step_states: [
+        { index: 0, key: "a", name: "分支A起草", status: "waiting_confirm", round: 1, review_ref: "ref_A1", can_revise: true, summary: "A内容" },
+        { index: 1, key: "b", name: "分支B脚本", status: "waiting_confirm", round: 1, review_ref: "ref_B1", can_revise: false, summary: "B产出" },
+        { index: 2, key: "c", name: "汇总排版", status: "pending" },
+      ],
+    };
+    const dagHtml = renderWorkflowActionControls(dagRun, { agentMap, showDeliveryPreview: true });
+    assert.ok(dagHtml.includes("分支A起草") && dagHtml.includes("分支B脚本"));
+    assert.ok(dagHtml.includes('data-wf-review-ref="ref_A1"') && dagHtml.includes('data-wf-review-ref="ref_B1"'));
+    assert.doesNotMatch(dagHtml, />ref ref_/);
+    assert.ok(dagHtml.includes("确认此步"));
+    assert.ok(dagHtml.includes("将向原助手重新派单，请确认上次没有发送、发布或写入外部系统"));
+    assert.ok(dagHtml.includes("固定脚本步骤不支持一键修改"));
+    assert.ok(dagHtml.includes("终止协作将取消整个协作的全部在途任务"));
+    assert.equal(dagHtml.includes('data-wf-step-key="wf_dag_ab::0::ref_A1"'), true);
+    assert.equal(dagHtml.includes('data-wf-step-key="wf_dag_ab::1::ref_B1"'), true);
+
+    // 5) DAG 同时存在 paused_error 与 waiting_confirm 分支时，不得用整条状态覆盖分支待确认
+    const mixedDagHtml = renderWorkflowActionControls({
+      ...dagRun,
+      status: "paused_error",
+      error_message: "分支B执行失败",
+      step_states: [
+        { index: 0, key: "a", name: "分支A起草", status: "waiting_confirm", round: 1, review_ref: "ref_A1", can_revise: true, summary: "A内容" },
+        { index: 1, key: "b", name: "分支B脚本", status: "failed", task_ids: [] },
+      ],
+    }, { agentMap });
+    assert.ok(mixedDagHtml.includes('data-wf-retry="wf_dag_ab"'));
+    assert.ok(mixedDagHtml.includes('data-wf-step-key="wf_dag_ab::0::ref_A1"'));
+
+    // 6) 断线禁用写按钮且点击不发请求
+    setState({ pollConnected: false });
+    const offlineHtml = renderWorkflowActionControls(dagRun, { agentMap });
+    assert.match(offlineHtml, /data-wf-confirm="wf_dag_ab"[^>]*disabled/);
+    assert.match(offlineHtml, /data-wf-revise="wf_dag_ab"[^>]*disabled/);
+    assert.match(offlineHtml, /data-wf-cancel="wf_dag_ab"[^>]*disabled/);
+    setState({ pollConnected: true });
+
+    // 7) 按钮锁防双击 + 409 冲突保留待复制意见（不自动填入新版草稿）+ 触发 reloadFn
+    clearWorkflowActionDrafts("wf_dag_ab");
+    let releaseRevise;
+    let reviseAttempt = 0;
+    let reloadCount = 0;
+    globalThis.fetch = async (url, opts = {}) => {
+      fetchCalls.push({ url: String(url), body: opts.body ? JSON.parse(opts.body) : null });
+      reviseAttempt += 1;
+      await new Promise((r) => { releaseRevise = r; });
+      return { ok: false, status: 409, json: async () => ({ ok: false, error: "stale_review_ref", message: "交付版本已变化" }) };
+    };
+    const makeBtn = (attrs) => {
+      const listeners = new Map();
+      const b = {
+        disabled: false,
+        innerHTML: "提出修改意见",
+        textContent: "提出修改意见",
+        getAttribute: (k) => attrs[k] ?? null,
+        addEventListener: (ev, fn) => listeners.set(ev, fn),
+        click: () => listeners.get("click")?.(),
+        closest: (sel) => (sel === "[data-wf-step-group]" ? stepGroup : sel === "[data-wf-group]" ? runGroup : null),
+      };
+      return b;
+    };
+    const btnConfirmA = makeBtn({ "data-wf-confirm": "wf_dag_ab", "data-wf-step-index": "0", "data-wf-review-ref": "ref_A1", "data-wf-step-key": "wf_dag_ab::0::ref_A1", "data-wf-action-kind": "confirm_step" });
+    const btnReviseA = makeBtn({ "data-wf-revise": "wf_dag_ab", "data-wf-step-index": "0", "data-wf-review-ref": "ref_A1", "data-wf-step-key": "wf_dag_ab::0::ref_A1" });
+    const stepGroup = { querySelectorAll: () => [btnConfirmA, btnReviseA] };
+    const runGroup = { querySelectorAll: () => [btnConfirmA, btnReviseA] };
+    const reviseInputA = { value: "缩短开头，保留案例", getAttribute: () => "wf_dag_ab::0::ref_A1", addEventListener: () => {} };
+    const lockHost = {
+      querySelector(sel) {
+        if (sel.includes('data-wf-revise-note="wf_dag_ab::0::ref_A1"')) return reviseInputA;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === "[data-wf-revise]") return [btnReviseA];
+        if (sel === "[data-wf-confirm]") return [btnConfirmA];
+        return [];
+      },
+    };
+    bindWorkflowActionEvents(lockHost, { prefix: "wf", reloadFn: async () => { reloadCount += 1; } });
+    btnReviseA.click();
+    assert.equal(btnReviseA.disabled, true, "提交中应禁用本组修改按钮");
+    assert.equal(btnConfirmA.disabled, true, "提交中应同步禁用本组确认按钮");
+    // 连点第二次不得发请求
+    btnReviseA.click();
+    assert.equal(reviseAttempt, 1, "锁生效期间连点不得重复发起请求");
+    releaseRevise();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(reloadCount, 1, "409 冲突后应刷新最新状态且不自动重提交");
+    assert.equal(reviseAttempt, 1);
+
+    const afterV2Html = renderWorkflowActionControls({
+      ...dagRun,
+      step_states: [
+        { index: 0, key: "a", name: "分支A起草", status: "waiting_confirm", round: 2, review_ref: "ref_A2", can_revise: true, summary: "A第二版" },
+      ],
+    }, { agentMap });
+    assert.ok(afterV2Html.includes("wf-conflict-banner"), "409 后应展示冲突留存提示");
+    assert.ok(afterV2Html.includes("缩短开头，保留案例"), "409 后应保留待复制意见");
+    assert.equal(afterV2Html.includes('value="缩短开头，保留案例"'), false, "旧意见绝不得自动填入新版输入框");
+    assert.equal(getWorkflowDraftSnapshot("wf_dag_ab", 0, "ref_A2").reviseNote, "");
+    clearWorkflowActionDrafts("wf_dag_ab");
+
+    // 8) 终止确认提示明确取消整个协作全部在途任务
+    let confirmPromptSeen = "";
+    globalThis.confirm = (msg) => { confirmPromptSeen = msg; return false; };
+    const btnCancel = makeBtn({ "data-wf-cancel": "wf_dag_ab" });
+    bindWorkflowActionEvents({
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === "[data-wf-cancel]" ? [btnCancel] : []),
+    }, { prefix: "wf", reloadFn: async () => {} });
+    btnCancel.click();
+    assert.match(confirmPromptSeen, /整个协作的全部在途任务/);
+
+    // 9) dispatch-modal 多步模式步骤排序（上移/下移）且无模板/保存模板残留
+    resetDispatchModalState();
+    setState({
+      showDispatchModal: true,
+      dispatchMode: "custom",
+      state: {
+        agents: [
+          { id: "writer", name: "甲", kind: "cloud", enabled: true, online: true },
+          { id: "editor", name: "乙", kind: "cloud", enabled: true, online: true },
+        ],
+        devices: [],
+        tasks: [],
+      },
+    });
+    const makeSimpleBtn = (attrs) => {
+      const ls = new Map();
+      return {
+        getAttribute: (k) => attrs[k] ?? null,
+        addEventListener: (ev, fn) => ls.set(ev, fn),
+        click: () => ls.get("click")?.(),
+      };
+    };
+    let addBtn = null;
+    let moveUpBtn1 = null;
+    const dRoot = {
+      innerHTML: "",
+      querySelector(sel) {
+        if (sel === "#btn-add-custom-step") return addBtn;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === "[data-move-custom-step-up]") return moveUpBtn1 ? [moveUpBtn1] : [];
+        return [];
+      },
+    };
+    addBtn = makeSimpleBtn({});
+    renderDispatchModal(dRoot, async () => {});
+    addBtn.click();
+    assert.ok(dRoot.innerHTML.includes('value="第 1 步"') && dRoot.innerHTML.includes('value="第 2 步"'));
+    assert.ok(dRoot.innerHTML.includes('data-move-custom-step-up="1"') && dRoot.innerHTML.includes('data-move-custom-step-down="0"'));
+    assert.equal(dRoot.innerHTML.includes("data-select-playbook"), false);
+    assert.equal(dRoot.innerHTML.includes("save_as_playbook"), false);
+    moveUpBtn1 = makeSimpleBtn({ "data-move-custom-step-up": "1" });
+    renderDispatchModal(dRoot, async () => {});
+    moveUpBtn1.click();
+    assert.ok(dRoot.innerHTML.indexOf('value="第 2 步"') < dRoot.innerHTML.indexOf('value="第 1 步"'), "点击上移后步骤顺序应互换");
+
+    // 10) 首页首次测试完成后按可用助手数与总管在线态筛选三条自然语言建议，仅复制/预填不自动派单
+    clearHomeTransientState();
+    const basePostTest = {
+      devices: [],
+      tasks: [{ id: "t1", context_id: "c1", state: "completed", to_agent_id: "w1", receipt: { summary: "ok" }, created_at: Date.now(), updated_at: Date.now() }],
+      threads: [{ context_id: "c1", title: "测试", states: { completed: 1 }, updated_at: Date.now() }],
+      schedules: [],
+      pending_actions: [],
+      pending_confirms: [],
+      state_completeness: {
+        tasks_total: 1, threads_total: 1,
+        has_effective_completion: true, has_workflow_history: false, has_existing_usage: true,
+        pending_actions: { auth_total: 0, auth_returned: 0, input_total: 0, input_returned: 0, total: 0, returned: 0 },
+        pending_confirms: { waiting_confirm_total: 0, waiting_confirm_returned: 0, paused_error_total: 0, paused_error_returned: 0, total: 0, returned: 0 },
+        active_tasks: { total: 0, returned: 0, truncated: false },
+        attention_failed: { total: 0, returned: 0, truncated: false },
+      },
+    };
+    const hEl = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
+    setState({
+      pollConnected: true,
+      state: {
+        ...basePostTest,
+        agents: [
+          { id: "l1", name: "总管", role: "leader", kind: "cloud", enabled: true, online: true },
+          { id: "w1", name: "甲", role: "worker", kind: "cloud", enabled: true, online: true },
+        ],
+      },
+    });
+    renderHomeView(hEl, async () => {});
+    assert.ok(hEl.innerHTML.includes("分别调研后汇总"));
+    assert.ok(hEl.innerHTML.includes("写完后请另一位助手校对"));
+    assert.ok(hEl.innerHTML.includes("每天整理重要消息"));
+    assert.equal(fetchCalls.filter((c) => c.url === "/api/v1/tasks" || c.url === "/api/v1/schedules").length, 0, "展示建议绝不自动派单或建自动化");
+
+    // 无总管时提示直接派单而非自动分派
+    setState({
+      state: {
+        ...basePostTest,
+        agents: [
+          { id: "w1", name: "甲", role: "worker", kind: "cloud", enabled: true, online: true },
+          { id: "w2", name: "乙", role: "worker", kind: "cloud", enabled: true, online: true },
+        ],
+      },
+    });
+    renderHomeView(hEl, async () => {});
+    assert.ok(hEl.innerHTML.includes("当前没有在线总管"));
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.confirm = realConfirm;
+    globalThis.document = realDoc;
+    globalThis.FormData = realFormData;
+    clearWorkflowActionDrafts("wf_dag_ab");
+    clearHomeTransientState();
+    resetDispatchModalState();
+    setState(prevStore);
   }
 });

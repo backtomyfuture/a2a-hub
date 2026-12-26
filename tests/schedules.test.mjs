@@ -1934,7 +1934,6 @@ test("Phase 2: Leader Hub schedule governance, 30m guardrail, Edge immutability,
         hub_url: rt.url,
         agents: latestAgents,
         devices: [],
-        playbooks: rt.store.listPlaybooks(),
         schedules: latestSchedules,
       },
     });
@@ -2037,7 +2036,6 @@ test("P1/P2 回归钉子：恢复高频拦截、非改排期放行、权限白�
     const draftEdit = createHubFormDraft({
       existing: ownerFastRow,
       agents: rt.store.listAgents(),
-      playbooks: rt.store.listPlaybooks(),
     });
     draftEdit.name = "前端仅改名";
     const editPayload = buildHubSchedulePayload(draftEdit, { isCreate: false });
@@ -3028,7 +3026,7 @@ test("Issue #90: 门禁 gate、flow_action 早退、Fail-closed、CLI 哨兵与 
     assert.ok(wfSfDone.step_states[1].skip_reason.includes("发现阻断项，禁止部署"));
     assert.equal(rt.store.listTasks({ run_id: wfSfDone.id }).length, 2, "不应新建第 2 步任务");
 
-    // 10) P1-2 回归：normalizePlaybookSteps / startRun 对非布尔 gate（如字符串 "false"）严格 400 invalid_step
+    // 10) P1-2 回归：normalizeWorkflowSteps / startRun 对非布尔 gate（如字符串 "false"）严格 400 invalid_step
     assert.throws(
       () =>
         rt.workflowService.startRun({
@@ -3043,7 +3041,7 @@ test("Issue #90: 门禁 gate、flow_action 早退、Fail-closed、CLI 哨兵与 
       (e) => e.statusCode === 400 && e.code === "invalid_step"
     );
 
-    // 11) confirm_after + stop 优先早退 + 早退后 sendBackStep 重置后续 skipped 步骤 + Leader webhook 透传 early_stopped
+    // 11) confirm_after + stop 优先早退 + 早退后禁止重开 + Leader webhook 透传 early_stopped
     const webhookPayloads = [];
     const origSendToAgent = rt.webhooks?.sendToAgent?.bind(rt.webhooks);
     if (rt.webhooks) {
@@ -3073,13 +3071,13 @@ test("Issue #90: 门禁 gate、flow_action 早退、Fail-closed、CLI 哨兵与 
         "Leader Webhook 收到早退 workflow.completed 应携带 early_stopped: true"
       );
 
-      // 早退后 sendBackStep 回到第 0 步，后续步骤应重置为 pending 且清空 skip_reason
-      await owner.post(`/api/v1/workflows/runs/${wfConfirmStop.id}/send-back`, { target_step_index: 0, feedback: "请重新核对" });
-      const wfSentBack = rt.store.getWorkflowRun(wfConfirmStop.id);
-      assert.equal(wfSentBack.status, "running");
-      assert.equal(wfSentBack.step_states[1].status, "pending");
-      assert.equal(wfSentBack.step_states[1].skip_reason, "");
-      await owner.post(`/api/v1/workflows/runs/${wfConfirmStop.id}/cancel`, { reason: "清理" });
+      // 早退是终态，旧客户端不能重新打开流程。
+      await assert.rejects(owner.post(`/api/v1/workflows/runs/${wfConfirmStop.id}/send-back`, {
+        target_step_index: 0, feedback: "请重新核对",
+      }), (err) => err.status === 410);
+      const ended = rt.store.getWorkflowRun(wfConfirmStop.id);
+      assert.equal(ended.status, "completed");
+      assert.equal(ended.step_states[1].status, "skipped");
     } finally {
       if (rt.webhooks && origSendToAgent) rt.webhooks.sendToAgent = origSendToAgent;
     }

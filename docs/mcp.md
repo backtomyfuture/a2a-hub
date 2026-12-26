@@ -39,23 +39,22 @@ The MCP tool list is filtered strictly by authenticated role:
 
 | Role | Tools Visible | Composition |
 | --- | --- | --- |
-| **Resident Leader** (`role=leader`) | **20 tools** | `a2a_register` + 13 leader tools + 4 worker/inbox tools + 2 file tools |
-| **External Controller** (`controller`, OAuth 2.1) | **15 tools** | 13 leader tools + 2 file tools (no `a2a_register` or inbox/report tools) |
+| **Resident Leader** (`role=leader`) | **19 tools** | `a2a_register` + 12 leader tools + 4 worker/inbox tools + 2 file tools |
+| **External Controller** (`controller`, OAuth 2.1) | **14 tools** | 12 leader tools + 2 file tools (no `a2a_register` or inbox/report tools) |
 | **Worker** (`role=worker` & unknown fallback) | **7 tools** | `a2a_register` + 4 worker tools + 2 file tools |
 
 Every tool declares a strict `outputSchema` and semantic annotations. The server validates every `tools/call` response before sending it and never returns partial or malformed payloads on mismatch.
 
 ---
 
-## MCP Tools Reference (20 Tools)
+## MCP Tools Reference (19 Tools)
 
 | Tool | Allowed Roles | Purpose |
 | --- | --- | --- |
 | `a2a_register` | Standalone agents | Sign in and refresh the agent card (name, summary, default model) |
 | `a2a_list_agents` | Leader / Controller | List all agents, capabilities, online presence, and current load — call before dispatching |
 | `a2a_dispatch_task` | Leader / Controller | Dispatch to one or more agents (parallel fan-out, `inputs` for script workers, `summarize_by`, `relay_from_task_id` terminal relay, shared `context_id`, `claim_token` / `triggered_by_activity_id` / `notify_on_complete`, `coordinator.{max_proactive_wakes,wake_policy,wake_on_failure}`, and brief wait) |
-| `a2a_list_playbooks` | Leader / Controller | List built-in collaboration playbooks and suggested role assignments |
-| `a2a_start_workflow` | Leader / Controller | Start a multi-agent workflow from a playbook or custom steps |
+| `a2a_start_workflow` | Leader / Controller | Start a workflow with `goal_text` and explicit [steps](workflow-upgrade.md) |
 | `a2a_check_updates` | Leader / Controller | Incrementally fetch receipts for tasks you dispatched; auth runs before any watermark write |
 | `a2a_list_threads` | Leader / Controller | Read-only thread list or full-text search via `query` (`scope=all\|mine`) with `from_node` / `mine`; never advances watermarks |
 | `a2a_get_thread` | Leader / Controller | Read-only thread view with incremental cursor pagination; missing threads return `404`; never advances watermarks |

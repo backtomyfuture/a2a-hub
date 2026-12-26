@@ -40,7 +40,6 @@ import {
   serializeMessage,
   serializeOAuthClient,
   serializeOAuthGrant,
-  serializePlaybook,
   serializeSchedule,
   serializeTask,
   serializeTaskActivity,
@@ -1631,6 +1630,11 @@ export class HubStore {
     return rows.map((r) => serializeMessage(r));
   }
 
+  // 首页只需判断是否发生过审批，避免为每张待确认卡加载完整消息正文。
+  hasTaskApprovalHistory(taskId) {
+    return Boolean(this.stmt("SELECT 1 FROM messages WHERE task_id = ? AND kind IN ('auth_request', 'auth_decision') LIMIT 1").get(taskId));
+  }
+
   // 按给定 taskId 列表分块（每批 200）批量查询消息，避免超长线程全量扫 context_id。
   listMessagesByTaskIds(taskIds = [], { chunkSize = 200 } = {}) {
     const ids = [...new Set((Array.isArray(taskIds) ? taskIds : []).map((x) => String(x || "").trim()).filter(Boolean))];
@@ -2550,81 +2554,6 @@ export class HubStore {
       if (res.changes > 0) {
         const seq = this.nextSeq();
         this.emitChange({ type: "schedule.deleted", seq, agentId: String(agentId), scheduleId: String(id) });
-        return true;
-      }
-      return false;
-    });
-  }
-
-  // ---- Playbooks（场景协作模板） ----
-
-  listPlaybooks() {
-    const rows = this.stmt("SELECT * FROM playbooks ORDER BY builtin DESC, created_at ASC, id ASC").all();
-    return rows.map((r) => serializePlaybook(r));
-  }
-
-  getPlaybook(id) {
-    const row = this.stmt("SELECT * FROM playbooks WHERE id = ?").get(String(id));
-    return serializePlaybook(row);
-  }
-
-  upsertPlaybook(input, { silent = false } = {}) {
-    return this.transaction(() => {
-      const id = String(input.id).trim();
-      const now = sqlInt(input.now, Date.now());
-      const existing = this.stmt("SELECT * FROM playbooks WHERE id = ?").get(id);
-      const nextName = sqlStr(input.name !== undefined ? input.name : (existing?.name || id)) || id;
-      const nextIcon = sqlStr(input.icon !== undefined ? input.icon : (existing?.icon || "")) || "";
-      const nextCategory = sqlStr(input.category !== undefined ? input.category : (existing?.category || "general")) || "general";
-      const nextDescription = sqlStr(input.description !== undefined ? input.description : (existing?.description || "")) || "";
-      const nextBuiltin = existing ? sqlBool(existing.builtin) : sqlBool(input.builtin);
-      const nextSteps = Array.isArray(input.steps) ? input.steps : parseJson(existing?.steps_json, []);
-      const createdAt = existing?.created_at ?? now;
-
-      this.stmt(`
-        INSERT INTO playbooks (id, name, icon, category, description, builtin, steps_json, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          name = excluded.name,
-          icon = excluded.icon,
-          category = excluded.category,
-          description = excluded.description,
-          steps_json = excluded.steps_json,
-          updated_at = excluded.updated_at
-      `).run(
-        id,
-        nextName,
-        nextIcon,
-        nextCategory,
-        nextDescription,
-        nextBuiltin,
-        JSON.stringify(nextSteps),
-        createdAt,
-        now
-      );
-
-      if (!silent) {
-        const seq = this.nextSeq();
-        this.emitChange({ type: "playbook.updated", seq, playbookId: id });
-      }
-      return this.getPlaybook(id);
-    });
-  }
-
-  deletePlaybook(id) {
-    return this.transaction(() => {
-      const existing = this.stmt("SELECT builtin FROM playbooks WHERE id = ?").get(String(id));
-      if (!existing) return false;
-      if (existing.builtin) {
-        const err = new Error("内置场景模板不可删除，如需恢复默认请点击恢复默认");
-        err.statusCode = 400;
-        err.code = "builtin_protected";
-        throw err;
-      }
-      const res = this.stmt("DELETE FROM playbooks WHERE id = ?").run(String(id));
-      if (res.changes > 0) {
-        const seq = this.nextSeq();
-        this.emitChange({ type: "playbook.deleted", seq, playbookId: String(id) });
         return true;
       }
       return false;

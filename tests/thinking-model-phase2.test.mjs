@@ -11,7 +11,7 @@ import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { prepareTaskRunDir } from "../src/client/task-runner.mjs";
 import { loadWorkersJson, saveWorkersJson } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
-import { normalizePlaybookSteps } from "../src/core/playbooks.mjs";
+import { normalizeWorkflowSteps } from "../src/core/workflow-steps.mjs";
 import { ScheduleService } from "../src/core/schedules.mjs";
 import { TaskService } from "../src/core/task-service.mjs";
 import { WorkflowService } from "../src/core/workflow-service.mjs";
@@ -28,7 +28,7 @@ function callMcp(client, id, name, args = {}) {
   });
 }
 
-test("Phase 2 Core (TaskService / Playbooks / WorkflowService / ScheduleService): thinking_level 校验、继承与透传", () => {
+test("Phase 2 Core (TaskService / 步骤 / WorkflowService / ScheduleService): thinking_level 校验、继承与透传", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-p2-core-"));
   const store = new HubStore(path.join(dir, "hub.db"));
   const taskService = new TaskService(store);
@@ -107,12 +107,12 @@ test("Phase 2 Core (TaskService / Playbooks / WorkflowService / ScheduleService)
     const retryOverride = taskService.retryTask(retryInherit.task.id, { thinking_level: "low" });
     assert.equal(retryOverride.task.thinking_level, "low");
 
-    // 4) normalizePlaybookSteps 校验与保留 thinking_level / model
+    // 4) normalizeWorkflowSteps 校验与保留 thinking_level / model
     assert.throws(
-      () => normalizePlaybookSteps([{ name: "Step 1", agents: ["ag-think"], thinking_level: "bad level" }]),
+      () => normalizeWorkflowSteps([{ name: "Step 1", agents: ["ag-think"], thinking_level: "bad level" }]),
       (err) => err.statusCode === 400 && err.code === "invalid_thinking_level"
     );
-    const normSteps = normalizePlaybookSteps([
+    const normSteps = normalizeWorkflowSteps([
       { name: "Analyze", agents: ["ag-think"], model: "opus", thinking_level: "xhigh" },
       { name: "Review", agents: ["ag-plain"] },
     ]);

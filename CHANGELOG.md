@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **不兼容变更 #243** · 多步协作统一提交显式步骤。退役场景模板与任意打回，机主按交付版本确认或要求原助手修改当前步。旧数据保留，升级顺序与离线导出见[迁移指南](docs/workflow-upgrade.md)。
+
 - **T3 过程留痕默认开启、控制台远端开关与 Leader 任务过程只读可见（PR 3）**：
   - **设备侧默认开启 / Hub 侧显式 `=== true` 双层隔离**：在 `src/core/cli-catalog.mjs`（并由 `src/core/config.mjs` 重导出）收口单一真源函数 `resolveT3TranscriptExcerptsEnabled(worker)`，仅对非脚本 `isT3Worker(worker)` 生效（未写字段默认 `true`、显式布尔原样生效、非法非布尔值 fail-closed 返回 `false`；非 T3、自定义非标准 key 与 `kind="script"` 一律 `false` 且不上报/不写入 `metadata.save_transcript_excerpts`）。`local-node` 的 `PUT /workers/:key` 在未传字段时保留原有态（新增或原本未写不物化 `false`），`GET /workers` 返回归一化布尔值。Hub 侧 `TaskService` 3 处门控严格保持 `agent?.metadata?.save_transcript_excerpts === true`，确保老设备（不上报该字段）与非 T3 Worker 绝不会被自动签发 grant 或写入摘录。
   - **控制台远端设备开关（受 `AH_REMOTE_DEVICE_SETTINGS` 门控）与 5 态提示**：`REMOTE_EDITABLE_WORKER_FIELDS` 新增 `save_transcript_excerpts`，`device-settings.mjs` 新增白名单字段 `worker_transcript_excerpts` 与能力位 `supports_worker_transcript_toggle`（严格先校验 `typeof worker_key === "string"` 杜绝非字符串对象抛 TypeError，同时加固已有 `worker_enabled.worker_key`）；`DeviceDaemon` 在既有 `resolveRemoteDeviceSettings` 门控下就地改写 `workers.json` 并拒绝非 T3/脚本（`not_t3_worker`），成功后立即同步最新 `metadata` 到 Hub；`device-drawer.js` 展示 5 态（`已开启` / `已关闭` / `仅本机管理` / `设备离线` / `需升级`）及隐私提示，`local-node-panel.js` 同步更新为“默认开启”。

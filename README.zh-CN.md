@@ -40,6 +40,8 @@
 
 ---
 
+[旧协作模板与步骤确认升级指南](docs/workflow-upgrade.md)
+
 ## 为什么选择 a2a-hub？
 
 | 维度 | `a2a-hub` | 代码编排框架（LangGraph / CrewAI / AutoGen） |
@@ -153,7 +155,7 @@ claude mcp add --transport http a2a-hub "https://<HUB_HOST>/api/v1/mcp"
 ## 路线图
 
 - **Web 控制台多语言切换**（简体中文 / English 原生切换）
-- **更多开箱即用协作模板与 DAG 编排**（代码评审、深度调研、自动化发版流水线）
+- **DAG 编排**（代码评审、深度调研、自动化发版流水线）
 - **更丰富的审批与通知渠道**（在飞书卡片与一次性短链之外扩展 Slack / Discord / Telegram 交互审批）
 
 ## 参与贡献

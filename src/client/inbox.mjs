@@ -241,7 +241,7 @@ export async function runInboxCommand(args, { configDir, io = console, locale = 
   throw new Error(t(`未知 inbox 子命令: ${sub}`, `Unknown inbox subcommand: ${sub}`));
 }
 
-function parseJsonOrFileFlag(flags, flagName, en = false) {
+export function parseJsonOrFileFlag(flags, flagName, en = false) {
   const raw = flags[flagName];
   if (raw === undefined) return undefined;
   if (raw === true || !String(raw).trim()) {
@@ -252,9 +252,24 @@ function parseJsonOrFileFlag(flags, flagName, en = false) {
     );
   }
   const spec = String(raw).trim();
-  const text = spec.startsWith("@")
-    ? fs.readFileSync(path.resolve(spec.slice(1).trim()), "utf8")
-    : spec;
+  let text = spec;
+  if (spec.startsWith("@")) {
+    const rawFile = spec.slice(1).trim();
+    if (!rawFile) {
+      throw new Error(
+        en ? `--${flagName} requires a valid @filepath` : `--${flagName} 需要指定有效的 @文件路径`
+      );
+    }
+    const absPath = path.resolve(rawFile);
+    if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+      throw new Error(
+        en
+          ? `--${flagName} file does not exist or is unreadable: ${rawFile}`
+          : `--${flagName} 文件不存在或不可读取: ${rawFile}`
+      );
+    }
+    text = fs.readFileSync(absPath, "utf8");
+  }
   try {
     return JSON.parse(text);
   } catch (err) {

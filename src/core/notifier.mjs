@@ -15,7 +15,7 @@ import {
   VALID_NOTIFY_URGENCIES,
   sanitizeAlertDetail,
   sanitizeDeliverableUrl,
-} from "./playbooks.mjs";
+} from "./notification-rules.mjs";
 
 export { sanitizeAlertDetail };
 

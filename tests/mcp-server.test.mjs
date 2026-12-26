@@ -188,7 +188,6 @@ test("MCP Server (Streamable HTTP & OAuth 2.1 Identity Binding): 按 OAuth 角�
       "a2a_register",
       "a2a_list_agents",
       "a2a_dispatch_task",
-      "a2a_list_playbooks",
       "a2a_start_workflow",
       "a2a_check_updates",
       "a2a_list_threads",
@@ -1130,7 +1129,7 @@ test("多 Leader 只读线程与终态接力: mine/from_node、水位隔离、�
 
 test("MCP Server: 未知角色（executor / assistant / unknown）最小权限降级为 worker 7 工具，禁止越权调用 leader 工具", async () => {
   const { getMcpToolsForRole, MCP_TOOL_REGISTRY } = await import("../src/core/mcp/tools.mjs");
-  assert.equal(MCP_TOOL_REGISTRY.length, 20);
+  assert.equal(MCP_TOOL_REGISTRY.length, 19);
   for (const role of ["executor", "assistant", "unknown", ""]) {
     const tools = getMcpToolsForRole(role);
     assert.equal(tools.length, 7, `未知角色 ${role} 应安全降级为 worker 7 个工具`);
@@ -1140,8 +1139,8 @@ test("MCP Server: 未知角色（executor / assistant / unknown）最小权限�
     assert.equal(tools.some((t) => t.name === "a2a_dispatch_task"), false);
     assert.equal(tools.some((t) => t.name === "a2a_list_schedules"), false);
   }
-  assert.equal(getMcpToolsForRole("leader").length, 20);
-  assert.equal(getMcpToolsForRole("controller").length, 15);
+  assert.equal(getMcpToolsForRole("leader").length, 19);
+  assert.equal(getMcpToolsForRole("controller").length, 14);
   assert.equal(getMcpToolsForRole("worker").length, 7);
   assert.equal(getMcpToolsForRole().length, 7, "无参调用应默认最小权限 worker 7 工具");
   assert.equal(getMcpToolsForRole("all").length, 7, "role='all' 不再提权，仅返回 7 个 worker 工具");
@@ -1432,11 +1431,11 @@ test("MCP Server: 常驻 Leader 开放收件箱 3 工具自接单与防越权，
         params: { name, arguments: args },
       });
 
-    // 1) 常驻 Leader tools/list 可见全部 20 个工具（含收件箱与上报工具），且 a2a_poll_inbox 描述不再限定仅 Worker
+    // 1) 常驻 Leader tools/list 可见全部 19 个工具（含收件箱与上报工具），且 a2a_poll_inbox 描述不再限定仅 Worker
     const leaderList = await leaderClient.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
     const leaderTools = leaderList.result?.tools || [];
     const leaderNames = leaderTools.map((t) => t.name);
-    assert.equal(leaderNames.length, 20);
+    assert.equal(leaderNames.length, 19);
     assert.ok(leaderNames.includes("a2a_poll_inbox"));
     assert.ok(leaderNames.includes("a2a_claim_task"));
     assert.ok(leaderNames.includes("a2a_submit_receipt"));
@@ -1444,10 +1443,10 @@ test("MCP Server: 常驻 Leader 开放收件箱 3 工具自接单与防越权，
     const pollToolDesc = leaderTools.find((t) => t.name === "a2a_poll_inbox")?.description || "";
     assert.equal(pollToolDesc.includes("Worker Agent"), false, "a2a_poll_inbox 描述不应限定为仅 Worker");
 
-    // 2) 控制端仍只有 15 个工具，调用 a2a_register / 收件箱与上报工具均返回 403 forbidden
+    // 2) 控制端仍只有 14 个工具，调用 a2a_register / 收件箱与上报工具均返回 403 forbidden
     const ctlList = await ctlClient.post("/api/v1/mcp", { jsonrpc: "2.0", id: 2, method: "tools/list" });
     const ctlNames = (ctlList.result?.tools || []).map((t) => t.name);
-    assert.equal(ctlNames.length, 15);
+    assert.equal(ctlNames.length, 14);
     for (const forbiddenTool of ["a2a_register", "a2a_poll_inbox", "a2a_claim_task", "a2a_submit_receipt", "a2a_report"]) {
       assert.equal(ctlNames.includes(forbiddenTool), false);
       const denied = await callMcp(ctlClient, 3, forbiddenTool, { task_id: "tsk_fake", status: "completed", summary: "x" });
@@ -1533,6 +1532,94 @@ test("MCP Server: 常驻 Leader 开放收件箱 3 工具自接单与防越权，
     });
     assert.equal(okFlow.result.isError, false);
     assert.equal(okFlow.result.structuredContent.task.receipt.flow_action, "stop");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue #243 MCP: 下线 a2a_list_playbooks，a2a_start_workflow 强校验显式 steps 并拒绝旧字段", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-mcp-i243-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "mcp_i243_tok" },
+    withDeviceDaemon: false,
+  });
+  try {
+    const owner = new GatewayClient(rt.url, { token: "mcp_i243_tok" });
+    await owner.post("/api/v1/agents", { id: "leader-243", name: "Leader 243", role: "leader" });
+    await owner.post("/api/v1/agents", { id: "writer-243", name: "Writer 243", role: "worker" });
+    await owner.post("/api/v1/agents", { id: "editor-243", name: "Editor 243", role: "worker" });
+
+    const leaderMcp = new GatewayClient(rt.url, { token: issueOAuthAgent(rt.store, { actorId: "leader-243", clientName: "Leader243" }) });
+    const workerMcp = new GatewayClient(rt.url, { token: issueOAuthAgent(rt.store, { actorId: "writer-243", clientName: "Writer243" }) });
+    const callMcp = (client, id, name, args = {}) =>
+      client.post("/api/v1/mcp", { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+
+    // 1) a2a_list_playbooks 已从发现列表移除，旧调用走 -32602 并附迁移指引
+    const listRes = await leaderMcp.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    assert.equal(listRes.result.tools.some((t) => t.name === "a2a_list_playbooks"), false);
+    const oldPbCall = await callMcp(leaderMcp, 2, "a2a_list_playbooks", {});
+    assert.equal(oldPbCall.error?.code, -32602);
+    assert.match(oldPbCall.error?.message || "", /a2a_start_workflow/);
+    assert.match(oldPbCall.error?.message || "", /steps/);
+
+    // 2) worker 调用 a2a_start_workflow（含旧字段）仍返回 403 leader_required
+    const workerDenied = await callMcp(workerMcp, 3, "a2a_start_workflow", {
+      goal_text: "越权",
+      playbook_id: "research-synth",
+      steps: [{ key: "d", agents: ["writer-243"] }],
+    });
+    assert.equal(workerDenied.result?.isError, true);
+    assert.equal(workerDenied.result?.structuredContent?.error, "leader_required");
+
+    // 3) 拒绝缺失/空 steps 与全部 6 个旧字段（含 null/false/空值/混传），零副作用
+    const validSteps = [{ key: "draft", name: "起草", agents: ["writer-243"], instruction: "起草", confirm_after: true }];
+    const badPayloads = [
+      { goal_text: "缺步骤" },
+      { goal_text: "空步骤", steps: [] },
+      { goal_text: "混传模板", steps: validSteps, playbook_id: "research-synth" },
+      { goal_text: "空模板", steps: validSteps, playbook_id: null },
+      { goal_text: "旧覆盖", steps: validSteps, step_agents: {} },
+      { goal_text: "旧跳步", steps: validSteps, skip_steps: [] },
+      { goal_text: "旧指令覆盖", steps: validSteps, instruction_overrides: {} },
+      { goal_text: "旧确认覆盖", steps: validSteps, confirm_overrides: {} },
+      { goal_text: "旧跳过确认", steps: validSteps, skip_confirm: false },
+    ];
+    for (let i = 0; i < badPayloads.length; i++) {
+      const res = await callMcp(leaderMcp, 10 + i, "a2a_start_workflow", badPayloads[i]);
+      assert.equal(res.result?.isError, true, `payload #${i} 应失败`);
+    }
+    assert.equal(rt.store.listTasks({ limit: 50 }).length, 0, "拒绝路径不得创建任何任务");
+    assert.equal(rt.store.listWorkflowRuns({ limit: 50 }).length, 0, "拒绝路径不得创建任何协作流");
+
+    // 4) 合法显式步骤（含 branches 无顶层 agents、>6 步与 confirm_after）正常运行并返回新 confirm_hint
+    const sevenSteps = [
+      {
+        key: "s1",
+        name: "异构分支",
+        branches: [
+          { key: "b1", agent: "writer-243", instruction: "分支A" },
+          { key: "b2", agent: "editor-243", instruction: "分支B" },
+        ],
+      },
+      { key: "s2", name: "步2", agents: ["writer-243"], depends_on: ["s1"] },
+      { key: "s3", name: "步3", agents: ["writer-243"] },
+      { key: "s4", name: "步4", agents: ["writer-243"] },
+      { key: "s5", name: "步5", agents: ["writer-243"] },
+      { key: "s6", name: "步6", agents: ["writer-243"] },
+      { key: "s7", name: "终审", agents: ["editor-243"], confirm_after: true },
+    ];
+    const okRes = await callMcp(leaderMcp, 30, "a2a_start_workflow", {
+      goal_text: "七步分支验证",
+      steps: sevenSteps,
+    });
+    assert.equal(okRes.result?.isError, false, JSON.stringify(okRes.result?.structuredContent));
+    assert.equal(okRes.result.structuredContent.workflow_run.steps.length, 7);
+    assert.match(okRes.result.structuredContent.confirm_hint || "", /控制台/);
+    assert.doesNotMatch(okRes.result.structuredContent.confirm_hint || "", /退回修改/);
+    assert.match(okRes.result.structuredContent.confirm_hint || "", /通知仅提供入口/);
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

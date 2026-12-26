@@ -770,6 +770,7 @@ export async function handleTaskRoutes(ctx) {
   if (m) {
     if (method === "GET") {
       const thread = taskService.getThread(m[1], {
+        includeReviewMeta: actor.kind === "owner",
         limit: url.searchParams.get("limit"),
         beforeCreatedAt: url.searchParams.get("before_created_at") ?? url.searchParams.get("beforeCreatedAt"),
         beforeRowid: url.searchParams.get("before_rowid") ?? url.searchParams.get("beforeRowid"),

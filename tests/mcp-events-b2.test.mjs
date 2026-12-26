@@ -753,7 +753,7 @@ test("MCP initialize instructions 职责解耦与 onboarding-box 按需授权/�
       { actorKind: "agent", agentId: "l1", role: "leader", store }
     );
     const byName = new Map(listRes.result.tools.map((t) => [t.name, t.annotations]));
-    assert.equal(listRes.result.tools.length, 20);
+    assert.equal(listRes.result.tools.length, 19);
     assert.equal(byName.get("a2a_poll_inbox")?.destructiveHint, false);
     assert.equal(byName.get("a2a_submit_receipt")?.destructiveHint, false);
     assert.equal(byName.get("a2a_reply_task")?.destructiveHint, true);

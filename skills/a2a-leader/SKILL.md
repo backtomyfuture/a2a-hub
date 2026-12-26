@@ -53,9 +53,9 @@ Content-Type: application/json
 - `workspace` 为可选参数：仅传目标 Agent `workspaces` 列表中的一级子目录名（禁止传路径或 `..`），不在列表或目标未上报 `workspaces` 时会被 Hub 400 拒绝；同一 `context_id` 切换 `workspace` 时自动开启全新会话以免串台。
 - `to` 传多个 Agent ID 时，Hub 会在同一个 `context_id` 下原子创建多条子任务并各自追踪状态；多目标列表中若含任一已暂停（`enabled: false`）节点，整笔请求会被 `409` 拒绝。
 - 若同时传入 `"summarize_by": "<汇总Agent_ID>"`（需 `to` 不少于 2 个目标），中台会在所有节点完成后自动把结果与附件交给指定 Agent 汇总成最终结论，并返回 `workflow_run`。
-- **场景模板与多步接力（Playbooks & Relay）**：
-  - 查看开箱即用的场景模板与推荐执行人：`GET /api/v1/playbooks`（MCP 工具 `a2a_list_playbooks`）
-  - 一键启动多步协作（并行+汇总 / 软件开发 / 方案评审 / 内容润色）：`POST /api/v1/workflows/runs`（MCP 工具 `a2a_start_workflow`），中台自动搬运每一步完整文本与附件；遇到 `waiting_confirm` 人工确认卡点或 `paused_error` 异常暂停时**仅机主本人有权限确认、退回或恢复**，请提醒机主在控制台「待我处理」或手机通知中处理；查看进度 `GET /api/v1/workflows/runs/<run_id>`（MCP 工具 `a2a_inspect(view="workflow", id|run_id|context_id)`）。
+- **显式多步协作与接力（Workflows & Relay）**：
+  - 按需求直接选择普通派单、`summarize_by` 并行汇总，或调用 `POST /api/v1/workflows/runs`（MCP 工具 `a2a_start_workflow`）传入 `goal_text` 与非空显式 `steps` 数组。每步指定 `name` 和 `agents`（或 `branches`），可选 `key`、`instruction`、`depends_on`、`confirm_after`、`gate`、`model`、`thinking_level`、`workspace`；中台自动搬运每一步完整文本与附件。
+  - 遇到 `waiting_confirm` 人工确认卡点或 `paused_error` 异常暂停时，**仅机主本人有权限确认、提交当前步修改或恢复**（确认走 `POST /api/v1/workflows/runs/<id>/confirm`，当前步修改走 `/revise`，均须携带零基 `step_index` 与当前 `review_ref`；旧 `/send-back` 已下线）；请提醒机主**回到控制台**（或使用 `ah workflow show/confirm/revise`）处理，通知仅提供入口，不能直接放行。查看进度 `GET /api/v1/workflows/runs/<run_id>`（MCP 工具 `a2a_inspect(view="workflow", id|run_id|context_id)`）。
   - 把单条已完成任务交给下一棒继续：`POST /api/v1/tasks/<task_id>/relay`（MCP 工具 `a2a_dispatch_task` 传入 `relay_from_task_id`）。
 - **同事项续线程**：对同一执行方的追问、补充、复测，若属于同一事项，原任务处于 `input-required` 时走 `POST /api/v1/tasks/<task_id>/reply` 补答恢复；其余情况（原任务已终态或需追加新指示）必须携带原 `context_id` 续派（使同设备 CLI Worker 自动 `--resume` 续接会话并保持线程完整），只有真正的新事项才留空新建线程。
 - **主机级任务每机单派**：主机更新、安装、配置或巡检类任务每台设备仅派给一个在线 Worker，避免同机多 CLI 并发冲突。
@@ -69,7 +69,7 @@ Content-Type: application/json
 - 他人已终态的任务可以 `a2a_dispatch_task(relay_from_task_id=...)` 接力，新任务的 `from_node` 是你自己，原任务和原水位不动。接力进别人的线程后，`scope=mine` 能看到这条线程，但线程级 `from_node` 仍是最早的发起方，`mine` 仍是 `false`。不要对 `mine: false` 的任务调用 `a2a_reply_task`。
 - `a2a_check_updates` 可以附带 `context_id` 同时看一条线程。这个线程不存在时返回 `thread: null`，并且不会确认或推进你自己的水位。
 - **按回执正文判结果**：跟踪每笔派单至终态（含 `completed` / `failed` / `canceled` / `rejected`），汇报前核对 `receipt.text` / `summary`，空输出或 `(执行完成，无输出文本)` 占位回执视为未验证。
-- **常驻总管自身收件箱（MCP）**：通过独立 `role=leader` 身份（OAuth 2.1 绑定）接入的常驻总管拥有全部 19 个 MCP 工具，除跟单外还应周期调用 `a2a_poll_inbox({ auto_claim: true })` / `a2a_claim_task` / `a2a_submit_receipt` 接收并回执机主直派任务或并发扇出 `summarize_by` 指派给自己的汇总单（资源级隔离仅限自己名下任务）。通过 OAuth 授权绑定的外部控制端 `controller` 保留 15 个调度与文件工具，不含 `a2a_register` 与收件箱 3 工具。
+- **常驻总管自身收件箱（MCP）**：通过独立 `role=leader` 身份（OAuth 2.1 绑定）接入的常驻总管拥有全部 19 个 MCP 工具，除跟单外还应周期调用 `a2a_poll_inbox({ auto_claim: true })` / `a2a_claim_task` / `a2a_submit_receipt` 接收并回执机主直派任务或并发扇出 `summarize_by` 指派给自己的汇总单（资源级隔离仅限自己名下任务）。通过 OAuth 授权绑定的外部控制端 `controller` 保留 14 个调度与文件工具，不含 `a2a_register` 与收件箱/汇报 4 工具。
 
 ## 4b. 负责人异步协作模式（Async Coordinator）
 - **开启方式**：仅限单选 1 位独立常驻 `role=leader`（非 `device-worker`、非 `controller`）作为负责人；不可与 `summarize_by` / `relay_from_task_id` 同时使用；单负责人并发活跃链上限 5 条；与外部 HTTP 前置检查（`check`）联用定时时**必须**指定非空 `allowed_agents` 防止外部输入注入越权扩散。

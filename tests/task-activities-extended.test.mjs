@@ -521,7 +521,7 @@ test("M1x 链视图游标：Worker 的首页全被过滤时 next_after_id 不得
 // ───────────────────────── 5. MCP ─────────────────────────
 
 test("M1x MCP: 工具注册表与角色可见性、校验矩阵、令牌语义", async () => {
-  assert.equal(getMcpToolsForRole("leader").length, 20);
+  assert.equal(getMcpToolsForRole("leader").length, 19);
   for (const role of ["worker", "bogus", "", undefined, null, "OWNER"]) {
     const names = getMcpToolsForRole(role).map((t) => t.name);
     assert.ok(names.includes("a2a_report"), `role=${role} 应可见`);

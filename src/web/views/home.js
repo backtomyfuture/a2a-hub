@@ -8,7 +8,8 @@ import { resetAddModalState } from "../components/add-modal.js";
 import { resetDispatchModalState } from "../components/dispatch-modal.js";
 import { bindTaskReplyFiles } from "../components/file-upload-list.js";
 import { renderTaskAuthControls, renderTaskReplyForm } from "../components/task-actions.js";
-import { bindWorkflowActionEvents, renderWorkflowActionControls } from "../components/workflow-actions.js";
+import { resetScheduleModalState } from "../components/schedule-modal.js";
+import { bindWorkflowActionEvents, isWorkflowActionBusy, renderWorkflowActionControls } from "../components/workflow-actions.js";
 import {
   buildHomeViewModel,
   defaultTestPrompt,
@@ -26,6 +27,7 @@ import {
   bindAttachmentPreview,
   bindMarkdownCopy,
   buildControllerMap,
+  copyText,
   escapeHtml,
   formatRelativeTime,
   renderAttachmentsBar,
@@ -402,7 +404,7 @@ function restoreDraftsAndFocus(container, snap, { pollConnected = true } = {}) {
 function applyActionDisabledState(container, { pollConnected = true } = {}) {
   const disconnected = !pollConnected;
   container.querySelectorAll(
-    "[data-decide-approve], [data-decide-deny], [data-quick-reply-task], [data-reply-form] button[type=\"submit\"], [data-wf-confirm], [data-wf-send-back], [data-wf-retry], [data-wf-skip], [data-retry-task], [data-resolve-task], [data-cancel-task], [data-home-cancel-thread]"
+    "[data-decide-approve], [data-decide-deny], [data-quick-reply-task], [data-reply-form] button[type=\"submit\"], [data-wf-confirm], [data-wf-revise], [data-wf-retry], [data-wf-skip], [data-wf-cancel], [data-retry-task], [data-resolve-task], [data-cancel-task], [data-home-cancel-thread]"
   ).forEach((btn) => {
     const tid =
       btn.getAttribute("data-decide-approve") ||
@@ -413,6 +415,15 @@ function applyActionDisabledState(container, { pollConnected = true } = {}) {
       btn.getAttribute("data-cancel-task") ||
       btn.closest?.("[data-reply-form]")?.getAttribute?.("data-reply-form") ||
       "";
+    const wfRunId =
+      btn.getAttribute("data-wf-confirm") ||
+      btn.getAttribute("data-wf-revise") ||
+      btn.getAttribute("data-wf-retry") ||
+      btn.getAttribute("data-wf-skip") ||
+      btn.getAttribute("data-wf-cancel") ||
+      "";
+    const wfStepIdx = btn.getAttribute("data-wf-step-index");
+    const wfReviewRef = btn.getAttribute("data-wf-review-ref") || "";
     const homeCid = btn.getAttribute("data-home-cancel-thread") || "";
     const busy =
       (tid &&
@@ -421,8 +432,10 @@ function applyActionDisabledState(container, { pollConnected = true } = {}) {
           homeInFlightKeys.has(`retry:${tid}`) ||
           homeInFlightKeys.has(`resolve:${tid}`) ||
           homeInFlightKeys.has(`cancel:${tid}`))) ||
+      (wfRunId && isWorkflowActionBusy(wfRunId, wfStepIdx !== null && wfStepIdx !== "" ? Number(wfStepIdx) : null, wfReviewRef)) ||
       (homeCid && homeInFlightKeys.has(`cancel-thread:${homeCid}`));
-    const shouldDisable = Boolean(disconnected || busy);
+    const missingRef = Boolean((btn.hasAttribute?.("data-wf-confirm") || btn.hasAttribute?.("data-wf-revise")) && !String(btn.getAttribute("data-wf-review-ref") || "").trim());
+    const shouldDisable = Boolean(disconnected || busy || missingRef);
     btn.disabled = shouldDisable;
     if (disconnected && !btn.getAttribute("data-orig-title")) {
       btn.setAttribute("data-orig-title", btn.getAttribute("title") || "");
@@ -562,6 +575,58 @@ function renderOnboardingSection(onboarding, agentMap) {
     `;
   }
 
+  if (onboarding.phase === "suggestions") {
+    const suggestions = Array.isArray(onboarding.suggestions) ? onboarding.suggestions : [];
+    const subtitle =
+      onboarding.eligibleAiAgents.length === 1
+        ? tr(
+            "连接测试已通过。目前只有 1 位可用助手，可以先复制或预填下面这些单助手任务；确认前不会自动发送。",
+            "Connection verified. With 1 available agent, you can copy or prefill any example below — nothing is sent until you confirm."
+          )
+        : onboarding.onlineLeaderCount > 0
+          ? tr(
+              "连接测试已通过。你可以复制或预填下面三句常用说法；确认前不会派单，也不会创建自动化。",
+              "Connection verified. Copy or prefill any suggestion below — nothing is dispatched or scheduled until you confirm."
+            )
+          : tr(
+              "连接测试已通过。当前没有在线总管，可以先复制或预填下面的直接派单示例；确认前不会自动发送。",
+              "Connection verified. No leader agent is online right now, so these use direct dispatch — nothing is sent until you confirm."
+            );
+    return `
+      <section class="hm-onboarding" id="home-onboarding" data-onboarding="suggestions" data-onboarding-phase="suggestions">
+        <div class="hm-onboarding-head">
+          <h2 class="hm-onboarding-title">${tr("接下来可以试试这样派任务", "Try one of these next")}</h2>
+          <button type="button" class="btn btn-ghost btn-sm" id="home-onboarding-skip">${tr("知道了", "Dismiss")}</button>
+        </div>
+        <p class="hm-onboarding-desc">${escapeHtml(subtitle)}</p>
+        <div class="hm-suggestions-list">
+          ${suggestions
+            .map(
+              (s) => `
+                <div class="hm-suggestion-item" data-suggestion-id="${escapeHtml(s.id)}">
+                  <div class="hm-suggestion-main">
+                    <strong>${escapeHtml(s.label)}</strong>
+                    <div class="muted hm-suggestion-prompt">${escapeHtml(s.prompt)}</div>
+                  </div>
+                  <div class="hm-suggestion-actions">
+                    <button type="button" class="btn btn-ghost btn-sm" data-suggestion-copy="${escapeHtml(s.id)}">${tr("复制", "Copy")}</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-suggestion-prefill="${escapeHtml(s.id)}">${
+                      s.target === "schedule"
+                        ? tr("预填到自动化", "Prefill automation")
+                        : s.target === "dispatch_custom"
+                          ? tr("预填到多步协作", "Prefill workflow")
+                          : tr("预填到发任务", "Prefill task")
+                    }</button>
+                  </div>
+                </div>
+              `
+            )
+            .join("")}
+        </div>
+      </section>
+    `;
+  }
+
   // phase === "send_test"
   if (onboarding.scriptOnly) {
     return `
@@ -689,24 +754,32 @@ function renderTodoInputItem(task, agentMap) {
 function renderTodoWorkflowItem(run, agentMap, controllerMap) {
   const en = isEn();
   const isErr = run.status === "paused_error";
+  const stepStates = Array.isArray(run.step_states) ? run.step_states : [];
+  const waitingCount = stepStates.filter((ss) => ss?.status === "waiting_confirm").length;
+  const multiWaiting = !isErr && waitingCount > 1;
   const stepIdx = Number(run.current_step_index ?? 0);
   const steps = Array.isArray(run.steps) ? run.steps : [];
   const total = getReliableWorkflowStepTotal(run);
   const step = steps[stepIdx] || {};
-  const stepState = run.step_states?.[stepIdx] || {};
+  const stepState = stepStates[stepIdx] || {};
   const stepTitle = localizeHubSystemText(step.name || stepState.name || "") || tr("当前步骤", "Current step");
-  const stepTasks = Array.isArray(run.step_tasks) ? run.step_tasks : [];
+  const pool = Array.isArray(run.step_tasks) ? run.step_tasks : [];
+  const stepTasks = !multiWaiting && stepState.task_ids?.length
+    ? pool.filter((task) => stepState.task_ids.includes(task.id))
+    : pool;
 
-  const previewParts = [];
   const allAtts = [];
+  const previewParts = [];
   for (const stTask of stepTasks) {
     const label = actorDisplayName(stTask.to_agent_id, agentMap, controllerMap);
-    if (stTask.state === "completed") {
-      const txt = stTask.receipt?.text || stTask.receipt?.summary || "";
-      if (txt) previewParts.push(stepTasks.length > 1 ? (en ? `**${label}**:\n${txt}` : `**${label}**：\n${txt}`) : txt);
-    } else if (stTask.error_message || stTask.state === "failed") {
-      const errDetail = resolveTaskFailureInfo(stTask)?.summary || redactSensitiveDisplayText(stTask.error_message);
-      previewParts.push(en ? `**${label}** failed: ${errDetail}` : `**${label}** 失败：${errDetail}`);
+    if (!multiWaiting) {
+      if (stTask.state === "completed") {
+        const txt = stTask.receipt?.text || stTask.receipt?.summary || "";
+        if (txt) previewParts.push(stepTasks.length > 1 ? (en ? `**${label}**:\n${txt}` : `**${label}**：\n${txt}`) : txt);
+      } else if (stTask.error_message || stTask.state === "failed") {
+        const errDetail = resolveTaskFailureInfo(stTask)?.summary || redactSensitiveDisplayText(stTask.error_message);
+        previewParts.push(en ? `**${label}** failed: ${errDetail}` : `**${label}** 失败：${errDetail}`);
+      }
     }
     for (const att of stTask.receipt?.attachments || stTask.attachments || []) {
       allAtts.push(att);
@@ -717,15 +790,21 @@ function renderTodoWorkflowItem(run, agentMap, controllerMap) {
       ? `${stepTitle} is blocked`
       : `${stepTitle} completed — awaiting your confirmation`
     : `${stepTitle}${isErr ? "执行受阻" : "已完成，等你确认"}`;
-  const bodyText =
-    previewParts.join("\n\n") ||
-    redactSensitiveDisplayText(localizeHubSystemText(run.error_message || "")) ||
-    localizeHubSystemText(stepState.summary || "") ||
-    fallbackBody;
-  const bodyHtml = renderMarkdown(bodyText.slice(0, 2400)) || escapeHtml(bodyText);
-  const stepTitleHeading = en
-    ? `${total && stepIdx < total ? `Step ${stepIdx + 1}/${total}: ` : ""}${escapeHtml(stepTitle)}`
-    : `${total && stepIdx < total ? `第 ${stepIdx + 1}/${total} 步` : ""}「${escapeHtml(stepTitle)}」`;
+  const bodyText = multiWaiting
+    ? ""
+    : previewParts.join("\n\n") ||
+      redactSensitiveDisplayText(localizeHubSystemText(run.error_message || "")) ||
+      localizeHubSystemText(stepState.summary || "") ||
+      fallbackBody;
+  const bodyTruncated = !multiWaiting && (bodyText.length > 2400 || stepTasks.some((t) => t.receipt?.text_truncated));
+  const bodyHtml = bodyText ? (renderMarkdown(bodyText.slice(0, 2400)) || escapeHtml(bodyText.slice(0, 2400))) : "";
+  const stepTitleHeading = multiWaiting
+    ? en
+      ? `${waitingCount} steps awaiting confirmation`
+      : `${waitingCount} 个并行步骤待你确认`
+    : en
+      ? `${total && stepIdx < total ? `Step ${stepIdx + 1}/${total}: ` : ""}${escapeHtml(stepTitle)}`
+      : `${total && stepIdx < total ? `第 ${stepIdx + 1}/${total} 步` : ""}「${escapeHtml(stepTitle)}」`;
 
   return `
     <div class="hm-todo-item ${isErr ? "is-err" : "is-confirm"}" data-todo-run-id="${escapeHtml(run.id)}">
@@ -734,9 +813,25 @@ function renderTodoWorkflowItem(run, agentMap, controllerMap) {
         <strong class="hm-todo-item-title truncate">${stepTitleHeading}</strong>
         <span class="hm-todo-item-meta">${isErr ? tr("流程受阻", "Workflow blocked") : tr("等你确认", "Awaiting confirmation")} · ${escapeHtml(formatRelativeTime(run.updated_at))}</span>
       </div>
-      <div class="hm-todo-body md-content">${bodyHtml}</div>
+      ${bodyHtml ? `<div class="hm-todo-body md-content">${bodyHtml}</div>` : ""}
+      ${
+        bodyTruncated
+          ? `<div class="wf-review-truncated-row">
+              <span class="muted">${tr("交付预览已截断", "Delivery preview truncated")}</span>
+              ${run.context_id ? `<button type="button" class="hm-inline-link" data-view-thread="${escapeHtml(run.context_id)}">${tr("查看完整交付 →", "View full delivery →")}</button>` : ""}
+            </div>`
+          : ""
+      }
       ${renderAttachmentsBar(allAtts)}
-      ${renderWorkflowActionControls(run, { prefix: "wf" })}
+      ${renderWorkflowActionControls(run, {
+        prefix: "wf",
+        agentMap,
+        controllerMap,
+        showDeliveryPreview: multiWaiting,
+        previewLimit: 1200,
+        detailJumpAttr: run.context_id ? "data-view-thread" : "",
+        detailJumpVal: run.context_id || "",
+      })}
     </div>
   `;
 }
@@ -1210,10 +1305,38 @@ function bindHomeEvents(container, refreshFn, vm) {
       showDispatchModal: true,
       showAddModal: null,
       dispatchMode: "quick",
-      dispatchPlaybookId: "",
       dispatchPreselect: [],
       dispatchContextId: "",
       dispatchGoalPrefill: "",
+    });
+  });
+  const suggestionsById = new Map((vm.onboarding?.suggestions || []).map((s) => [s.id, s]));
+  container.querySelectorAll("[data-suggestion-copy]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const s = suggestionsById.get(btn.getAttribute("data-suggestion-copy"));
+      if (s?.prompt) void copyText(s.prompt, tr("已复制建议文本", "Suggestion copied"));
+    });
+  });
+  container.querySelectorAll("[data-suggestion-prefill]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const s = suggestionsById.get(btn.getAttribute("data-suggestion-prefill"));
+      if (!s) return;
+      saveHomeScrollPosition();
+      if (s.target === "schedule") {
+        const prefill = { input_text: s.prompt };
+        resetScheduleModalState("hub", prefill);
+        setState({ showScheduleModal: "hub", scheduleModalPrefill: prefill, showDispatchModal: false });
+        return;
+      }
+      resetDispatchModalState();
+      setState({
+        showDispatchModal: true,
+        showAddModal: null,
+        dispatchMode: s.target === "dispatch_custom" ? "custom" : "quick",
+        dispatchPreselect: Array.isArray(s.preselect) ? [...s.preselect] : [],
+        dispatchContextId: "",
+        dispatchGoalPrefill: s.prompt,
+      });
     });
   });
   container.querySelector("#home-onboarding-target")?.addEventListener("change", (e) => {

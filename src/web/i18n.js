@@ -308,6 +308,35 @@ const ERROR_CODE_EN = {
   schedule_not_found: "Schedule not found.",
   workflow_not_found: "Workflow not found.",
   playbook_not_found: "Playbook not found.",
+  playbook_removed: "Playbooks have been retired. Submit explicit steps directly when starting a multi-step workflow.",
+  playbooks_deprecated: "Playbooks have been retired. Submit explicit steps directly when starting a multi-step workflow.",
+  deprecated_playbook_endpoint: "Playbooks have been retired. Submit explicit steps directly when starting a multi-step workflow.",
+  workflow_send_back_removed: "Arbitrary step send-back has been retired. Use current-step revision (/revise) with step_index and review_ref.",
+  send_back_deprecated: "Arbitrary step send-back has been retired. Use current-step revision (/revise) with step_index and review_ref.",
+  legacy_workflow_field_removed: "Legacy workflow override parameters are no longer supported. Submit explicit steps directly.",
+  deprecated_workflow_param: "Legacy workflow override parameters are no longer supported. Submit explicit steps directly.",
+  invalid_review_field: "Override fields are not allowed when confirming or revising a step.",
+  conflicting_field: "Conflicting parameter aliases were provided.",
+  missing_review_ref: "Missing review reference for this delivery. Refresh the page or upgrade the Hub first.",
+  stale_review_ref: "This delivery has changed or was already processed. Refresh to review the latest version.",
+  review_ref_conflict: "This delivery has changed or was already processed. Refresh to review the latest version.",
+  review_ref_mismatch: "This delivery has changed or was already processed. Refresh to review the latest version.",
+  delivery_incomplete: "This delivery is incomplete or its task record is missing. Refresh or stop and retry.",
+  step_not_waiting_confirm: "This step is no longer awaiting confirmation.",
+  invalid_step_state: "This step is not awaiting confirmation.",
+  missing_feedback: "Please enter revision feedback before submitting.",
+  revision_not_allowed: "One-click revision is not available for this step.",
+  revision_limit_reached: "This step has reached the maximum of 5 rounds. You can confirm or stop the workflow.",
+  max_rounds_exceeded: "This step has reached the maximum of 5 rounds. You can confirm or stop the workflow.",
+  downstream_already_started: "A downstream step has already started; revising this step is not allowed.",
+  revise_not_supported_branches: "One-click revision is unavailable for steps with heterogeneous branches. Confirm or stop and re-dispatch.",
+  revise_not_supported_multi_agent: "One-click revision is unavailable for multi-agent steps. Confirm or stop and dispatch separately.",
+  revise_not_supported_script: "One-click revision is unavailable for script steps. Confirm or stop and re-run.",
+  revise_not_supported_approval: "One-click revision is unavailable because this step required high-risk approval. Confirm or stop and dispatch separately.",
+  revise_not_supported_state: "This step task did not complete normally; use Retry, Skip, or Stop instead.",
+  revise_agent_missing: "The original agent could not be found or is unavailable. Stop and re-dispatch.",
+  revise_agent_mismatch: "The original agent does not match the current delivery task; cannot safely revise.",
+  revise_agent_unavailable: "The original agent is currently paused, misconfigured, or offline on a disabled device.",
   hook_not_found: "Event trigger not found.",
   request_not_found: "Approval or question request not found.",
   worker_not_found: "Worker not found.",
@@ -929,123 +958,5 @@ function localizeZhDoctorMessage(trimmed, original) {
   if (m) return `Hub currently unreachable (${m[1]}): ${m[2]}`;
 
   return original;
-}
-
-// 内置 4 套协作场景模板的英文显示层：零库迁移，保留用户自定义文本。
-const BUILTIN_PLAYBOOK_EN = {
-  "research-synth": {
-    zhName: "深度调研与汇总",
-    name: "Deep Research & Synthesis",
-    zhDesc: "先让多位擅长检索或分析的 Agent 同时查资料，全部完成后自动交给总管 Agent 核对并汇成一份结论。",
-    description: "Have multiple research agents gather sources in parallel, then automatically hand off to a lead agent to cross-check and synthesize one report.",
-    steps: {
-      gather: {
-        zhName: "多方并行调研",
-        name: "Parallel Research",
-        zhInstr: "请围绕总目标独立开展调研与资料搜集，列出关键事实、数据依据、主要观点与结论摘要。",
-        instruction: "Independently research the goal, listing key facts, supporting evidence, main viewpoints, and a concise summary.",
-      },
-      synthesize: {
-        zhName: "综合汇总报告",
-        name: "Synthesis Report",
-        zhInstr: "请汇总上一步每位助手的调研结果，进行交叉核对、去重补漏与对比分析，输出一份结构清晰的最终报告。",
-        instruction: "Synthesize all findings from the previous step, cross-check facts, deduplicate gaps, and deliver one clearly structured final report.",
-      },
-    },
-  },
-  "feature-dev": {
-    zhName: "软件功能开发",
-    name: "Feature Development",
-    zhDesc: "先出方案等你拍板，再按需设计界面、动手写代码，最后由另一位 Agent 独立测试验收（不满意可打回修改）。",
-    description: "Draft a technical plan for your sign-off, optionally design UI, implement the code, and have a separate agent independently test and verify.",
-    steps: {
-      plan: {
-        zhName: "需求调研与技术方案",
-        name: "Requirements & Technical Plan",
-        zhInstr: "请先了解需求目标与相关代码结构，输出清晰的实施方案、改动范围与风险说明，等待确认后再开始编码。",
-        instruction: "Inspect requirements and codebase structure, then propose a clear implementation plan, scope, and risks before coding begins.",
-      },
-      ui: {
-        zhName: "界面与交互设计",
-        name: "UI & Interaction Design",
-        zhInstr: "请根据已确认的方案梳理页面布局、交互细节与界面文案（纯后台或脚本任务可跳过此步）。",
-        instruction: "Define layout, interaction details, and UI copy based on the approved plan (skip for pure backend/script tasks).",
-      },
-      code: {
-        zhName: "编码实现",
-        name: "Implementation",
-        zhInstr: "请严格按照前面确认的方案完成代码修改与自测，并清楚汇报改动的文件、运行验证情况与注意事项。",
-        instruction: "Implement the approved plan, run self-checks, and summarize modified files, verification results, and caveats.",
-      },
-      verify: {
-        zhName: "独立测试与验收",
-        name: "Independent Testing & Verification",
-        zhInstr: "请站在独立测试与审查的角度检查前面已完成的实现：核对需求是否全部覆盖、运行验证或排查潜在缺陷，并给出明确验收结论。",
-        instruction: "Independently review and test the implementation against requirements, check edge cases, and issue a clear sign-off verdict.",
-      },
-    },
-  },
-  "multi-review": {
-    zhName: "多视角方案评审",
-    name: "Multi-Perspective Review",
-    zhDesc: "让多位不同背景的 Agent 同时出主意或挑刺，最后由总管 Agent 对比优缺点并给出拍板建议。",
-    description: "Ask several agents with different strengths to evaluate the proposal in parallel, then let a lead agent compare trade-offs and recommend a decision.",
-    steps: {
-      perspectives: {
-        zhName: "多方独立评审",
-        name: "Independent Reviews",
-        zhInstr: "请从你最擅长的视角独立评估本次主题，提出亮点、潜在风险、遗漏点以及你的推荐思路。",
-        instruction: "Evaluate the proposal independently from your strongest perspective, highlighting strengths, risks, gaps, and your recommendation.",
-      },
-      compare: {
-        zhName: "优缺点对比与拍板建议",
-        name: "Trade-off Comparison & Decision",
-        zhInstr: "请综合上一步所有评审意见，对比各方思路的优缺点与分歧点，给出明确可执行的最终推荐方案。",
-        instruction: "Compare all reviews from the previous step, synthesize agreements and trade-offs, and recommend a concrete final plan.",
-      },
-    },
-  },
-  "content-pipeline": {
-    zhName: "内容创作与润色",
-    name: "Content Writing & Polish",
-    zhDesc: "先由一位 Agent 整理素材写出初稿，再交给另一位 Agent 做事实核查、结构梳理与文风润色。",
-    description: "Have one agent organize sources and write a first draft, then hand it to another agent for fact-checking, structure cleanup, and final polish.",
-    steps: {
-      draft: {
-        zhName: "素材整理与初稿撰写",
-        name: "Research & First Draft",
-        zhInstr: "请先梳理核心要点与结构提纲，并写出完整流畅的初稿内容。",
-        instruction: "Outline the key points and structure first, then write a complete, smooth first draft.",
-      },
-      polish: {
-        zhName: "事实核查与润色终稿",
-        name: "Fact-Check & Final Polish",
-        zhInstr: "请对上一步初稿做事实核对、逻辑与可读性优化及语言润色，直接输出可交付的最终版本。",
-        instruction: "Fact-check the draft, tighten structure and readability, polish wording, and output the ready-to-publish final version.",
-      },
-    },
-  },
-};
-
-export function localizePlaybook(pb) {
-  if (!pb || typeof pb !== "object" || !isEn()) return pb;
-  const spec = BUILTIN_PLAYBOOK_EN[pb.id];
-  if (!spec) return pb;
-  return {
-    ...pb,
-    name: !pb.name || pb.name === spec.zhName ? spec.name : pb.name,
-    description: !pb.description || pb.description === spec.zhDesc ? spec.description : pb.description,
-    steps: Array.isArray(pb.steps)
-      ? pb.steps.map((st) => {
-          const stSpec = spec.steps?.[st.key];
-          if (!stSpec) return st;
-          return {
-            ...st,
-            name: !st.name || st.name === stSpec.zhName ? stSpec.name : st.name,
-            instruction: !st.instruction || st.instruction === stSpec.zhInstr ? stSpec.instruction : st.instruction,
-          };
-        })
-      : pb.steps,
-  };
 }
 

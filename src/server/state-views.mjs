@@ -2,7 +2,7 @@
 
 import { DAEMON_VERSION, loadWorkersJsonCached, resolveWorkerCliSpec, resolveWorkerSteerMode } from "../core/config.mjs";
 import { DEFAULT_TIMEZONE } from "../core/cron.mjs";
-import { suggestAgentsForPlaybook } from "../core/playbooks.mjs";
+import { decorateWorkflowRunForOwnerReview } from "../core/workflow-review.mjs";
 import { readonlyFieldsFor } from "../core/device-sync-fields.mjs";
 import { getAgentQueueDepthMap } from "../core/hub-health.mjs";
 import { hydrateTaskMessages } from "../core/task-present.mjs";
@@ -240,11 +240,15 @@ function _queryPendingConfirmRuns(store, status, { limit = PENDING_CONFIRM_PER_S
 
 function _hydratePendingConfirmRuns(store, confirmRuns = []) {
   if (!confirmRuns.length) return [];
+  // 收集当前步及全部 waiting_confirm 并行分支的任务，确保 DAG 多待办可同时预览并派生 review_ref。
   const confirmTaskIds = [
     ...new Set(
       confirmRuns.flatMap((r) => {
-        const curState = r.step_states?.[r.current_step_index];
-        return Array.isArray(curState?.task_ids) ? curState.task_ids : [];
+        const curIdx = Number(r.current_step_index ?? 0);
+        const states = Array.isArray(r.step_states) ? r.step_states : [];
+        return states.flatMap((ss, idx) =>
+          (idx === curIdx || ss?.status === "waiting_confirm") && Array.isArray(ss?.task_ids) ? ss.task_ids : []
+        );
       })
     ),
   ];
@@ -269,9 +273,17 @@ function _hydratePendingConfirmRuns(store, confirmRuns = []) {
   }
 
   return confirmRuns.map((r) => {
-    const curIdx = Number(r.current_step_index ?? 0);
-    const curState = r.step_states?.[curIdx] || null;
-    const stepTasks = (curState?.task_ids || [])
+    const decorated = decorateWorkflowRunForOwnerReview(r, store);
+    const curIdx = Number(decorated.current_step_index ?? 0);
+    const states = Array.isArray(decorated.step_states) ? decorated.step_states : [];
+    const previewTaskIds = [
+      ...new Set(
+        states.flatMap((ss, idx) =>
+          (idx === curIdx || ss?.status === "waiting_confirm") && Array.isArray(ss?.task_ids) ? ss.task_ids : []
+        )
+      ),
+    ];
+    const stepTasks = previewTaskIds
       .map((id) => confirmTaskMap.get(id))
       .filter(Boolean)
       .map((t) => {
@@ -301,19 +313,19 @@ function _hydratePendingConfirmRuns(store, confirmRuns = []) {
         };
       });
     return {
-      id: r.id,
-      context_id: r.context_id,
-      playbook_id: r.playbook_id ?? null,
-      playbook_name: r.playbook_name || "",
-      title: r.title,
-      status: r.status,
+      id: decorated.id,
+      context_id: decorated.context_id,
+      playbook_id: decorated.playbook_id ?? null,
+      playbook_name: decorated.playbook_name || "",
+      title: decorated.title,
+      status: decorated.status,
       current_step_index: curIdx,
-      error_message: r.error_message || null,
-      updated_at: r.updated_at,
-      created_at: r.created_at,
-      is_dag: (r.steps || []).some((step) => Array.isArray(step?.depends_on)),
-      steps: (r.steps || []).map((s) => ({ key: s.key, name: s.name, mode: s.mode, agents: s.agents })),
-      step_states: (r.step_states || []).map((ss, idx) => ({
+      error_message: decorated.error_message || null,
+      updated_at: decorated.updated_at,
+      created_at: decorated.created_at,
+      is_dag: (decorated.steps || []).some((step) => Array.isArray(step?.depends_on)),
+      steps: (decorated.steps || []).map((s) => ({ key: s.key, name: s.name, mode: s.mode, agents: s.agents })),
+      step_states: states.map((ss, idx) => ({
         index: ss.index ?? idx,
         key: ss.key,
         name: ss.name,
@@ -322,7 +334,17 @@ function _hydratePendingConfirmRuns(store, confirmRuns = []) {
         gate_blocked: Boolean(ss.gate_blocked),
         task_ids: ss.task_ids || [],
         error: ss.error || "",
-        ...(idx === curIdx && ss.summary ? { summary: String(ss.summary).slice(0, 2400) } : {}),
+        ...((idx === curIdx || ss.status === "waiting_confirm") && ss.summary
+          ? { summary: String(ss.summary).slice(0, 2400) }
+          : {}),
+        ...(ss.status === "waiting_confirm"
+          ? {
+              ...(ss.review_ref ? { review_ref: ss.review_ref } : {}),
+              can_revise: Boolean(ss.can_revise),
+              ...(ss.revise_block_code ? { revise_block_code: ss.revise_block_code } : {}),
+              ...(ss.revise_block_reason ? { revise_block_reason: ss.revise_block_reason } : {}),
+            }
+          : {}),
       })),
       step_tasks: stepTasks,
     };
@@ -841,13 +863,6 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
   const scheduleList = schedules
     ? schedules.listWithStatus(null, now, { devices: devicesRaw, agents: agentsRaw })
     : [];
-  const playbooks =
-    typeof store.listPlaybooks === "function"
-      ? store.listPlaybooks().map((p) => ({
-          ...p,
-          suggested_agents: suggestAgentsForPlaybook(p, agents),
-        }))
-      : [];
   const rawWorkflowRuns = typeof store.listWorkflowRuns === "function" ? store.listWorkflowRuns({ limit: 60 }) : [];
   const workflowRuns = rawWorkflowRuns.map((r) => {
     const curIdx = Number(r.current_step_index ?? 0);
@@ -968,7 +983,6 @@ export function enrichStateSnapshot(deps, now = Date.now()) {
     active_tasks: activeTasks,
     attention_failed_tasks: attentionFailedPage.items,
     state_completeness: stateCompleteness,
-    playbooks,
     workflow_runs: workflowRuns,
     pending_confirms: pendingConfirms,
     scheduled_summary: scheduledSummary,
@@ -1113,7 +1127,7 @@ export function formatAgentsPublicList(deps, actor, optsOrNow = Date.now()) {
       queue_depth,
       active_task_id: activeTaskId,
       last_seen_at: a.last_seen_at,
-      // 公开保留低敏不可变注册时间戳以对齐 /state 与 HTTP/MCP 的 playbooks 预填排序；updated_at 及其他机主私有字段继续仅对 owner 返回。
+      // 公开保留低敏不可变注册时间戳；updated_at 及其他机主私有字段继续仅对 owner 返回。
       created_at: a.created_at,
     };
     if (actor.kind === "owner") {

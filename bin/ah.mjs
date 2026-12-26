@@ -163,8 +163,8 @@ const HELP_COMMANDS = {
       管理本机 workers.json 可执行 Worker 列表（支持 --kind script [--output-mode json|text] [--args-schema <json|@file>] [--approval never|always] [--test [--test-inputs <json|@file>]]）；auth t3 默认纯本机免浏览器一键配对 T3 MCP（失败自动回退浏览器），也支持查看/撤销`,
   task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
       创建/接力任务支持 [--inputs <json|@file>] [--parent <task_id>] [--coordinator] [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>]；steer <task_id> --text <纠偏指令> [--idempotency-key <key>]；reply 支持 [--request-id <qreq_id>] [--idempotency-key <key>]；stop <context_id> [--root <root_task_id>] [--reason <说明>] 停止负责人异步协作`,
-  workflow: `  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
-      查看协作模板、发起横纵多步协作、确认卡点或打回修改（别名 ah flow）`,
+  workflow: `  ah workflow <start | list | show | confirm | revise | retry | skip | cancel> [...]
+      显式传入 --steps 发起多步协作、查看进度、按 review_ref 确认或提交当前步修改（别名 ah flow；--step 为零基序号）`,
   schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [摘要] | fail <id> [原因] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
   report: `  ah report [--finding] [--dedupe <key>] [--ack <instruction_id>...] <text>
@@ -218,8 +218,8 @@ const HELP_COMMANDS_EN = {
       Manage local workers.json (supports --kind script with --args-schema, --approval never|always, --test; auth t3 pairs local T3 MCP)`,
   task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
       Dispatch, relay, steer, cancel, or inspect tasks (supports --model, --thinking, --workspace, --isolation, --coordinator, --inputs)`,
-  workflow: `  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
-      List playbooks, run multi-step workflows, confirm checkpoints, or send back for revision (alias: ah flow)`,
+  workflow: `  ah workflow <start | list | show | confirm | revise | retry | skip | cancel> [...]
+      Start multi-step workflows with explicit --steps, inspect runs, confirm or revise the current step with --review-ref (alias: ah flow; --step is 0-based)`,
   schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [summary] | fail <id> [reason] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
   file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
   report: `  ah report [--finding] [--dedupe <key>] [--ack <instruction_id>...] <text>
@@ -1239,54 +1239,159 @@ async function main() {
   }
 
   if (cmd === "workflow" || cmd === "flow") {
-    const [{ readLiveHubUrl, resolveClientToken }, { GatewayClient }, { uploadLocalAttachments }] = await Promise.all([
+    const [{ readLiveHubUrl, resolveClientToken }, { GatewayClient }, { parseJsonOrFileFlag, uploadLocalAttachments }] = await Promise.all([
       import("../src/core/config.mjs"),
       import("../src/client/gateway-client.mjs"),
       import("../src/client/inbox.mjs"),
     ]);
     const sub = flags._[1] || "list";
-    const client = new GatewayClient(flags.hub || readLiveHubUrl(configDir), {
-      token: resolveClientToken(configDir, { explicitToken: flags.token, prefer: "auto" }),
-    });
-    if (sub === "playbooks" || sub === "templates") {
-      const r = await client.listPlaybooks();
-      if (flags.json) {
-        console.log(JSON.stringify(r.playbooks || [], null, 2));
-        return 0;
-      }
-      for (const p of r.playbooks || []) {
-        const stepsDesc = (p.steps || [])
-          .map((s) => `${s.name}${s.optional ? t("(可选)", " (optional)") : ""}`)
-          .join(" → ");
-        console.log(`${p.id.padEnd(18)} ${p.icon || "•"} ${p.name} | ${stepsDesc}`);
-      }
-      return 0;
-    }
-    if (sub === "start") {
-      const playbookId = flags.playbook || flags._[2] || "";
-      const goalText = String(flags.goal || flags.text || flags.prompt || "");
-      if (!goalText) {
+    const en = isEnLocale(cliLocale);
+    const startExample = `ah workflow start --goal "<goal>" --steps '[{"key":"draft","name":"起草","agents":["writer"],"instruction":"只生成草稿","confirm_after":true}]'`;
+    const legacyStartFlags = [
+      "playbook",
+      "playbook_id",
+      "playbook-id",
+      "step-agents",
+      "step_agents",
+      "skip",
+      "skip-steps",
+      "skip_steps",
+      "instruction-overrides",
+      "instruction_overrides",
+      "confirm-overrides",
+      "confirm_overrides",
+      "skip-confirm",
+      "skip_confirm",
+    ];
+    const legacyCheckpointFlags = ["target_step_index", "target-step-index", "agents", "force"];
+    const parseStrictStepIndex = () => {
+      if (flags.step === undefined || flags.step === true || String(flags.step).trim() === "") {
         throw new Error(
           t(
-            "用法: ah workflow start --playbook <id> --goal <任务目标> [--step-agents '{\"gather\":[\"a\",\"b\"]}'] [--skip ui] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]",
-            "Usage: ah workflow start --playbook <id> --goal <goal> [--step-agents '{\"gather\":[\"a\",\"b\"]}'] [--skip ui] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]"
+            "缺少 --step <0-based序号>（CLI 与 HTTP 均使用零基序号）",
+            "Missing --step <0-based-index> (both CLI and HTTP use 0-based indices)"
           )
         );
       }
-      const dispatchOpts = await parseDispatchOptions(flags, { locale: cliLocale });
-      let stepAgents = {};
-      if (flags["step-agents"]) {
-        stepAgents = JSON.parse(String(flags["step-agents"]));
+      const n = Number(String(flags.step).trim());
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error(
+          t(
+            `--step 必须是非负整数（零基序号，收到 ${flags.step}）`,
+            `--step must be a non-negative 0-based integer (got ${flags.step})`
+          )
+        );
       }
-      const skipSteps = flags.skip ? String(flags.skip).split(",").map((s) => s.trim()).filter(Boolean) : [];
+      return n;
+    };
+    const parseStrictReviewRef = () => {
+      const raw = flags["review-ref"];
+      if (raw === undefined || raw === true || !String(raw).trim()) {
+        throw new Error(
+          t(
+            "缺少 --review-ref <交付标识>（请先运行 ah workflow show <run_id> 获取当前版本标识，已禁止无版本校验操作）",
+            "Missing --review-ref <ref> (run `ah workflow show <run_id>` first to get the current delivery ref; unversioned operations are disabled)"
+          )
+        );
+      }
+      return String(raw).trim();
+    };
+    const assertNoLegacyCheckpointFlags = (actionName) => {
+      const hits = legacyCheckpointFlags.filter((k) => Object.prototype.hasOwnProperty.call(flags, k));
+      if (hits.length > 0) {
+        throw new Error(
+          t(
+            `ah workflow ${actionName} 已不再支持旧覆盖参数: ${hits.map((k) => `--${k}`).join(", ")}；请改用 --step <0-based序号> --review-ref <ref>`,
+            `ah workflow ${actionName} no longer accepts legacy override flag(s): ${hits.map((k) => `--${k}`).join(", ")}; use --step <0-based-index> --review-ref <ref>`
+          )
+        );
+      }
+    };
+
+    if (sub === "playbooks" || sub === "templates") {
+      throw new Error(
+        t(
+          `子命令 "ah workflow ${sub}" 已下线（协作场景模板已移除）。请改用显式 --steps 发起多步协作，示例：\n  ${startExample}`,
+          `Subcommand "ah workflow ${sub}" has been retired (playbooks were removed). Start workflows with explicit --steps instead, e.g.:\n  ${startExample}`
+        )
+      );
+    }
+    if (sub === "send-back") {
+      throw new Error(
+        t(
+          '子命令 "ah workflow send-back" 已下线（不再支持任意步退回）。请先运行 ah workflow show <run_id> 查看当前交付版本，再用:\n  ah workflow revise <run_id> --step <0-based序号> --review-ref <ref> --feedback "<修改意见>"',
+          'Subcommand "ah workflow send-back" has been retired (arbitrary send-back was removed). Run `ah workflow show <run_id>` first, then use:\n  ah workflow revise <run_id> --step <0-based-index> --review-ref <ref> --feedback "<feedback>"'
+        )
+      );
+    }
+
+    const client = new GatewayClient(flags.hub || readLiveHubUrl(configDir), {
+      token: resolveClientToken(configDir, { explicitToken: flags.token, prefer: "auto" }),
+    });
+    if (sub === "start") {
+      // 先校验旧选项、位置参数、目标、steps 与通用派单参数，全部通过后再上传附件，确保拒绝路径零网络写入。
+      const legacyHits = legacyStartFlags.filter((k) => Object.prototype.hasOwnProperty.call(flags, k));
+      if (legacyHits.length > 0) {
+        throw new Error(
+          t(
+            `已废除的旧协作模板参数: ${legacyHits.map((k) => `--${k}`).join(", ")}。请改用显式 --steps 提交，示例：\n  ${startExample}`,
+            `Deprecated workflow playbook flag(s): ${legacyHits.map((k) => `--${k}`).join(", ")}. Pass explicit --steps instead, e.g.:\n  ${startExample}`
+          )
+        );
+      }
+      if (flags._[2] !== undefined) {
+        throw new Error(
+          t(
+            `不再支持旧位置参数 "${flags._[2]}"（协作场景模板已下线）。请改用显式 --steps 提交，示例：\n  ${startExample}`,
+            `Positional playbook ID "${flags._[2]}" is no longer supported (playbooks were removed). Pass explicit --steps instead, e.g.:\n  ${startExample}`
+          )
+        );
+      }
+      const rawGoal = flags.goal ?? flags.text ?? flags.prompt;
+      const goalText = rawGoal !== undefined && rawGoal !== true ? String(rawGoal).trim() : "";
+      if (!goalText) {
+        throw new Error(
+          t(
+            `用法: ah workflow start --goal <任务目标> --steps '<JSON数组>|@文件路径' [--title ...] [--context <ctx>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]\n示例: ${startExample}`,
+            `Usage: ah workflow start --goal <goal> --steps '<JSON array>|@filepath' [--title ...] [--context <ctx>] [--thinking <level>] [--workspace <name>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file>]\nExample: ${startExample}`
+          )
+        );
+      }
+      if (flags.steps === undefined) {
+        throw new Error(
+          t(
+            `缺少必填参数 --steps（需为非空 JSON 数组或 @文件路径），示例：\n  ${startExample}`,
+            `Missing required --steps (non-empty JSON array or @filepath), e.g.:\n  ${startExample}`
+          )
+        );
+      }
+      const steps = parseJsonOrFileFlag(flags, "steps", en);
+      if (!Array.isArray(steps) || steps.length === 0) {
+        throw new Error(
+          t(
+            "--steps 必须是非空 JSON 数组",
+            "--steps must be a non-empty JSON array"
+          )
+        );
+      }
+      for (let i = 0; i < steps.length; i++) {
+        const st = steps[i];
+        if (!st || typeof st !== "object" || Array.isArray(st)) {
+          throw new Error(
+            t(
+              `--steps[${i}] 必须是 JSON 对象`,
+              `--steps[${i}] must be a JSON object`
+            )
+          );
+        }
+      }
+      const dispatchOpts = await parseDispatchOptions(flags, { locale: cliLocale });
       const attachments = await uploadLocalAttachments(client, flags.attach, { locale: cliLocale });
       const r = await client.startWorkflow({
-        ...(playbookId ? { playbook_id: playbookId } : {}),
-        title: flags.title || "",
+        title: flags.title && flags.title !== true ? String(flags.title) : "",
         goal_text: goalText,
-        step_agents: stepAgents,
-        skip_steps: skipSteps,
-        context_id: flags.context || "",
+        steps,
+        context_id: flags.context && flags.context !== true ? String(flags.context) : "",
         ...dispatchOpts,
         ...(attachments.length ? { attachments } : {}),
       });
@@ -1309,41 +1414,137 @@ async function main() {
       const id = flags._[2];
       if (!id) throw new Error(t("用法: ah workflow show <run_id>", "Usage: ah workflow show <run_id>"));
       const r = await client.getWorkflow(id);
-      console.log(JSON.stringify(r, null, 2));
+      const run = r?.run || r?.workflow_run;
+      if (flags.json || !run) {
+        console.log(JSON.stringify(r, null, 2));
+        return 0;
+      }
+      console.log(`${run.id}  [${run.status}]  ${run.title || "-"}`);
+      console.log(`context_id: ${run.context_id || "-"}  from: ${run.from_node || "-"}`);
+      if (run.playbook_name || run.playbook_id) {
+        console.log(`${t("历史模板", "legacy playbook")}: ${run.playbook_name || run.playbook_id}`);
+      }
+      const stepCount = Math.max(Array.isArray(run.steps) ? run.steps.length : 0, Array.isArray(run.step_states) ? run.step_states.length : 0);
+      if (stepCount > 0) {
+        console.log(
+          t(
+            "说明：步骤展示序号从 1 开始；CLI (--step) 与 HTTP (step_index) 均使用零基序号。",
+            "Note: display step numbers start at 1; CLI (--step) and HTTP (step_index) use 0-based indices."
+          )
+        );
+      }
+      for (let i = 0; i < stepCount; i++) {
+        const stDef = run.steps?.[i] || {};
+        const st = run.step_states?.[i] || {};
+        const label = stDef.name || stDef.key || `step-${i}`;
+        const status = st.status || "pending";
+        const round = st.round ?? 1;
+        console.log(
+          `  ${i + 1}. [step=${i}] ${label}  status=${status}  round=${round}${stDef.confirm_after ? "  confirm_after=true" : ""}`
+        );
+        if (status === "waiting_confirm") {
+          const ref = typeof st.review_ref === "string" ? st.review_ref.trim() : "";
+          if (!ref) {
+            console.log(
+              `     ! ${t(
+                "未返回 review_ref：若 Hub 为旧版本请先升级 Hub；否则请刷新或检查该步任务完整性（已禁止无版本校验确认）。",
+                "No review_ref returned: upgrade Hub if it is outdated, or refresh/check task integrity for this step (unversioned confirm is blocked)."
+              )}`
+            );
+          } else {
+            console.log(`     review_ref: ${ref}`);
+            console.log(`     confirm: ah workflow confirm ${run.id} --step ${i} --review-ref ${ref}`);
+            if (st.can_revise === true) {
+              console.log(
+                `     revise:  ah workflow revise ${run.id} --step ${i} --review-ref ${ref} --feedback "${t("<修改意见>", "<feedback>")}"`
+              );
+            } else {
+              console.log(
+                `     revise:  ${t(
+                  "不可用（当前步不支持一键修改，可确认继续或终止协作）",
+                  "unavailable (this step cannot be revised in place; confirm or cancel instead)"
+                )}`
+              );
+            }
+          }
+        }
+      }
       return 0;
     }
     if (sub === "confirm") {
       const id = flags._[2];
+      assertNoLegacyCheckpointFlags("confirm");
       if (!id) {
-        throw new Error(t("用法: ah workflow confirm <run_id> [--note ...]", "Usage: ah workflow confirm <run_id> [--note ...]"));
+        throw new Error(
+          t(
+            "用法: ah workflow confirm <run_id> --step <0-based序号> --review-ref <ref> [--note ...]",
+            "Usage: ah workflow confirm <run_id> --step <0-based-index> --review-ref <ref> [--note ...]"
+          )
+        );
       }
-      const r = await client.confirmWorkflow(id, flags.note || "");
+      const stepIndex = parseStrictStepIndex();
+      const reviewRef = parseStrictReviewRef();
+      if (flags.note === true) {
+        throw new Error(t("--note 需要指定文本内容", "--note requires a text value"));
+      }
+      const note = flags.note !== undefined ? String(flags.note) : "";
+      const r = await client.confirmWorkflow(id, {
+        step_index: stepIndex,
+        review_ref: reviewRef,
+        note,
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(r, null, 2));
+        return 0;
+      }
+      const nextStatus = r?.workflow_run?.status || r?.run?.status || "-";
       console.log(
         t(
-          `✓ 已确认通过 ${id} -> 当前状态 ${r.workflow_run?.status}`,
-          `✓ Confirmed workflow ${id} -> status ${r.workflow_run?.status}`
+          `✓ 已确认通过 ${id} (step=${stepIndex}) -> 当前状态 ${nextStatus}`,
+          `✓ Confirmed workflow ${id} (step=${stepIndex}) -> status ${nextStatus}`
         )
       );
       return 0;
     }
-    if (sub === "send-back") {
+    if (sub === "revise") {
       const id = flags._[2];
+      assertNoLegacyCheckpointFlags("revise");
       if (!id) {
         throw new Error(
           t(
-            "用法: ah workflow send-back <run_id> --step <0-based序号> --feedback <修改意见>",
-            "Usage: ah workflow send-back <run_id> --step <0-based-index> --feedback <feedback>"
+            '用法: ah workflow revise <run_id> --step <0-based序号> --review-ref <ref> --feedback "<修改意见>"',
+            'Usage: ah workflow revise <run_id> --step <0-based-index> --review-ref <ref> --feedback "<feedback>"'
           )
         );
       }
-      const r = await client.sendBackWorkflow(id, {
-        target_step_index: Number(flags.step ?? 0),
-        feedback: flags.feedback || flags.text || flags.note || "",
+      const stepIndex = parseStrictStepIndex();
+      const reviewRef = parseStrictReviewRef();
+      const rawFeedback = flags.feedback;
+      const feedback = rawFeedback !== undefined && rawFeedback !== true ? String(rawFeedback).trim() : "";
+      if (!feedback) {
+        throw new Error(
+          t(
+            "缺少非空 --feedback <修改意见>",
+            "Missing non-empty --feedback <feedback>"
+          )
+        );
+      }
+      const r = await client.reviseWorkflow(id, {
+        step_index: stepIndex,
+        review_ref: reviewRef,
+        feedback,
       });
+      if (flags.json) {
+        console.log(JSON.stringify(r, null, 2));
+        return 0;
+      }
+      const nextRun = r?.workflow_run || r?.run;
+      const nextStatus = nextRun?.status || "-";
+      const nextRound = nextRun?.step_states?.[stepIndex]?.round ?? "-";
       console.log(
         t(
-          `✓ 已打回 ${id} 至第 ${Number(flags.step ?? 0) + 1} 步 -> 状态 ${r.workflow_run?.status}`,
-          `✓ Sent back workflow ${id} to step ${Number(flags.step ?? 0) + 1} -> status ${r.workflow_run?.status}`
+          `✓ 已提交当前步修改 ${id} (step=${stepIndex}, round=${nextRound}) -> 当前状态 ${nextStatus}`,
+          `✓ Submitted current-step revision for ${id} (step=${stepIndex}, round=${nextRound}) -> status ${nextStatus}`
         )
       );
       return 0;

@@ -10,6 +10,7 @@ import { controlKeysIn, clampTimeoutSec, DEFAULT_TASK_LEASE_SEC, MAX_RETRIES, MA
 import { makeHttpError } from "./errors.mjs";
 import { trustedTaskTitle } from "./event-hooks.mjs";
 import { assertTargetDispatchable, cascadeCancelTasks } from "./run-runtime.mjs";
+import { decorateWorkflowRunForOwnerReview } from "./workflow-review.mjs";
 import {
   formatScriptInputsPreview,
   isScriptWorker,
@@ -5289,9 +5290,13 @@ export class TaskService {
       ? Number(this._stmt("SELECT MAX(updated_at) AS max_u FROM tasks WHERE context_id = ?").get(cid)?.max_u || 0)
       : enriched.reduce((m, t) => Math.max(m, t.updated_at), 0);
 
-    const workflowRuns = typeof this.store.listWorkflowRunsByContext === "function"
+    const rawWorkflowRuns = typeof this.store.listWorkflowRunsByContext === "function"
       ? this.store.listWorkflowRunsByContext(cid)
       : [];
+    const includeReviewMeta = opts?.includeReviewMeta === true || opts?.actor?.kind === "owner";
+    const workflowRuns = includeReviewMeta
+      ? rawWorkflowRuns.map((run) => decorateWorkflowRunForOwnerReview(run, this.store))
+      : rawWorkflowRuns;
     // 直接从已查回的 workflowRuns 派生最新活跃/最近一条流程，省去冗余的第二次 getLatestWorkflowRunByContext 查询。
     const activeWfStatuses = new Set(["running", "waiting_confirm", "paused_error"]);
     const workflowRun = workflowRuns.length

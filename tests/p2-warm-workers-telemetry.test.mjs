@@ -9,7 +9,6 @@ import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { saveWorkersJson } from "../src/core/config.mjs";
 import { CoordinatorService } from "../src/core/coordinator-service.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
-import { BUILTIN_PLAYBOOKS, suggestAgentsForPlaybook } from "../src/core/playbooks.mjs";
 import { buildSpawnSpec, createLineStreamer, runDetachedCommand } from "../src/core/proc.mjs";
 import { CapabilityTelemetry } from "../src/core/telemetry.mjs";
 import { extractStreamProgressHint, killEntryProcess, WarmWorkerPool } from "../src/core/worker-transport.mjs";
@@ -477,7 +476,7 @@ test("DeviceDaemon: T3 项目登记缓存（3 次仅调 1 次、异常自愈）�
   }
 });
 
-test("CapabilityTelemetry & 路由整合: 预热、增量连败退化、Playbook 降权、公开视图与 Coordinator 指引", async () => {
+test("CapabilityTelemetry & 路由整合: 预热、增量连败退化、公开视图与 Coordinator 指引", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-telemetry-"));
   const rt = await startHubRuntime({
     configDir: dir,
@@ -560,15 +559,6 @@ test("CapabilityTelemetry & 路由整合: 预热、增量连败退化、Playbook
     assert.equal(pubDevClaude.supports_resume, true);
     assert.equal(pubDevGemini.supports_resume, false);
     assert.deepEqual(pubDevClaude.device_load, { active: 1, max_concurrent: 6 });
-
-    // 4. Playbook 推荐必须避开 degraded 与 command_error 节点
-    const pbFeature = BUILTIN_PLAYBOOKS.find((p) => p.id === "feature-dev");
-    const suggested = suggestAgentsForPlaybook(pbFeature, [
-      { id: "w-flaky", role: "worker", online: true, enabled: true, created_at: 100, telemetry: flakyTel },
-      { id: "w-blocked", role: "worker", online: true, enabled: true, created_at: 200, command_error: "bin missing" },
-      { id: "w-fast", role: "worker", online: true, enabled: true, created_at: 300, telemetry: fastTel },
-    ]);
-    assert.deepEqual(suggested.code, ["w-fast"], "Playbook 推荐应避开 degraded 与 command_error 节点");
 
     // 5. Coordinator Round 1 指引包含实证遥测与支持续聊标记
     const coordSvc = new CoordinatorService(rt.store, rt.taskService, { broker: rt.broker });

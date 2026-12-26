@@ -50,7 +50,7 @@ import {
   resolveEffectiveFlowAction,
 } from "./task-present.mjs";
 import { isThinkingEmbeddedInModel, normalizeThinkingLevel } from "./thinking.mjs";
-import { evaluateScheduleNotification } from "./playbooks.mjs";
+import { evaluateScheduleNotification } from "./notification-rules.mjs";
 import { classifyTaskCategory } from "./telemetry.mjs";
 import { DEFAULT_AGENT_TEMPLATES, resolveTemplateConnectMode } from "../templates/index.mjs";
 

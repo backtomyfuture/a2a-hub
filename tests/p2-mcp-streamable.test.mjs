@@ -91,7 +91,7 @@ async function readSseFrames(resp, timeoutMs = 6000) {
 test("P2 MCP 瘦身、紧凑 JSON、输入校验（先拦截不副作用）与 output-guard committed_hint", async () => {
   const leaderToolsPayload = JSON.stringify({ tools: getMcpToolsForRole("leader") });
   const wireBytes = Buffer.byteLength(leaderToolsPayload);
-  // 20 个工具（含 M1 新增 a2a_report）紧凑 wire 体积上限校验
+  // 19 个工具（已移除 a2a_list_playbooks）紧凑 wire 体积上限校验
   assert.ok(wireBytes <= 38_500, `tools/list Leader 体积应 <= 38500 bytes，实际 ${wireBytes}`);
 
   // output-guard 拦截不合规写结果时附带最小安全 committed_hint
@@ -347,7 +347,7 @@ test("P2 Streamable HTTP SSE (POST /api/v1/mcp): notifications/progress 流、>2
   }
 });
 
-test("P2 MCP Resources (resources/list & resources/read): hub://agents, hub://playbooks, hub://files/<id> 与 403 越权拦截", async () => {
+test("P2 MCP Resources (resources/list & resources/read): hub://agents, hub://files/<id>, 已下线 hub://playbooks 与 403 越权拦截", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-p2-mcp-res-"));
   const rt = await startHubRuntime({
     configDir: dir,
@@ -372,16 +372,16 @@ test("P2 MCP Resources (resources/list & resources/read): hub://agents, hub://pl
     const init = await leaderA.post("/api/v1/mcp", { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
     assert.deepEqual(init.result.capabilities.resources, { subscribe: false, listChanged: false });
 
-    // Leader 可列出 hub://agents 与 hub://playbooks；Worker 返回空
+    // Leader 仅可列出 hub://agents（hub://playbooks 已下线）；Worker 返回空
     const lResList = await leaderA.post("/api/v1/mcp", { jsonrpc: "2.0", id: 2, method: "resources/list" });
     assert.deepEqual(
       lResList.result.resources.map((r) => r.uri),
-      ["hub://agents", "hub://playbooks"]
+      ["hub://agents"]
     );
     const wResList = await workerA.post("/api/v1/mcp", { jsonrpc: "2.0", id: 3, method: "resources/list" });
     assert.deepEqual(wResList.result.resources, []);
 
-    // Leader 读取 hub://agents & hub://playbooks；Worker 被 403 拒绝
+    // Leader 读取 hub://agents 成功；hub://playbooks 返回 -32002 并附迁移提示；Worker 读 hub://agents 被 403 拒绝
     const agentsRes = await leaderA.post("/api/v1/mcp", {
       jsonrpc: "2.0",
       id: 4,
@@ -398,9 +398,20 @@ test("P2 MCP Resources (resources/list & resources/read): hub://agents, hub://pl
       method: "resources/read",
       params: { uri: "hub://playbooks" },
     });
-    const parsedPb = JSON.parse(pbRes.result.contents[0].text);
-    assert.equal(parsedPb.ok, true);
-    assert.ok(parsedPb.playbooks.some((p) => p.id === "research-synth"));
+    assert.equal(pbRes.error?.code, -32002);
+    assert.equal(pbRes.error?.data?.status, 404);
+    assert.equal(pbRes.error?.data?.error, "resource_not_found");
+    assert.match(pbRes.error?.message || "", /a2a_start_workflow/);
+    assert.match(pbRes.error?.message || "", /steps/);
+
+    const workerPbRes = await workerA.post("/api/v1/mcp", {
+      jsonrpc: "2.0",
+      id: 51,
+      method: "resources/read",
+      params: { uri: "hub://playbooks" },
+    });
+    assert.equal(workerPbRes.error?.code, -32002);
+    assert.equal(workerPbRes.error?.data?.status, 404);
 
     const workerDeniedAgents = await workerA.post("/api/v1/mcp", {
       jsonrpc: "2.0",

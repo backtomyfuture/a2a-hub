@@ -17,7 +17,7 @@ import {
   resolveUrgencyChannelOptions,
   sanitizeChannelError,
 } from "../src/core/notifier.mjs";
-import { evaluateScheduleNotification, normalizeNotifyRule, sanitizeAlertDetail, sanitizeDeliverableUrl } from "../src/core/playbooks.mjs";
+import { evaluateScheduleNotification, normalizeNotifyRule, sanitizeAlertDetail, sanitizeDeliverableUrl } from "../src/core/notification-rules.mjs";
 import { isScriptWorker } from "../src/core/script-worker.mjs";
 import { TaskService } from "../src/core/task-service.mjs";
 import { WorkflowService } from "../src/core/workflow-service.mjs";
@@ -130,7 +130,7 @@ test("P0/P1 E2E: workflows/runs 定时可见隔离、hub:event actor、receipt.n
   };
 
   try {
-    assert.equal(MCP_TOOL_REGISTRY.length, 20, "MCP 工具总数应为 20（含 M1 a2a_report）");
+    assert.equal(MCP_TOOL_REGISTRY.length, 19, "MCP 工具总数应为 19（含 M1 a2a_report）");
 
     const { token: leaderToken } = rt.store.createAgent({
       id: "leader-1",

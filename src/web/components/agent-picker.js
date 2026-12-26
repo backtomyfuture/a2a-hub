@@ -56,23 +56,6 @@ export function groupAgentsByDevice(rawAgents = [], devices = []) {
   return groups;
 }
 
-// 读取后端 /api/v1/state 或 /api/v1/playbooks 下发的 recommended agents，无推荐时仅回退模板默认配置。
-export function pickSuggestedStepAgents(playbook) {
-  const out = {};
-  const suggested = playbook?.suggested_agents && typeof playbook.suggested_agents === "object"
-    ? playbook.suggested_agents
-    : {};
-  for (const step of playbook?.steps || []) {
-    const ids = Array.isArray(suggested[step.key]) && suggested[step.key].length
-      ? suggested[step.key]
-      : Array.isArray(step.default_agents)
-        ? step.default_agents
-        : [];
-    out[step.key] = [...ids];
-  }
-  return out;
-}
-
 // 渲染多选 Agent 胶囊（支持回填已暂停或已删除的既有选择，以及可选的状态提示）。
 export function renderAgentPills({
   agents = [],

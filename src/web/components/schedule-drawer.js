@@ -499,7 +499,17 @@ function renderRunTabHtml(sch, wfDetail, agentMap) {
       ${headerHtml}
       ${timelineHtml}
       ${renderNotifyAuditCardHtml(sch, run)}
-      ${run && (run.status === "paused_error" || run.status === "waiting_confirm") ? renderWorkflowActionControls(run, { prefix: "sch-wf" }) : ""}
+      ${run && (run.status === "paused_error" || run.status === "waiting_confirm")
+        ? renderWorkflowActionControls(run, {
+            prefix: "sch-wf",
+            tasks,
+            agentMap,
+            showDeliveryPreview: true,
+            previewLimit: 800,
+            detailJumpAttr: run.context_id ? "data-sch-jump-thread" : "",
+            detailJumpVal: run.context_id || "",
+          })
+        : ""}
     </div>
   `;
 }
@@ -1070,7 +1080,6 @@ export function renderScheduleDrawer(root, refreshFn) {
 
   const agents = store.state?.agents || [];
   const devices = store.state?.devices || [];
-  const playbooks = store.state?.playbooks || [];
   const agentMap = new Map(agents.map((a) => [a.id, a]));
   const isHub = sch.driver === "hub";
   const isEvent = isEventSchedule(sch);
@@ -1204,13 +1213,13 @@ export function renderScheduleDrawer(root, refreshFn) {
                     </div>
                     <div class="field">
                       <span>3. ${tr("谁来做", "Who")}</span>
-                      <div data-sch-who-slot>${renderHubWhoSection(draft, agents, devices, playbooks)}</div>
+                      <div data-sch-who-slot>${renderHubWhoSection(draft, agents, devices)}</div>
                     </div>
                     <div class="field">
                       <span>4. ${tr("何时提醒", "Notifications")}</span>
                       <div data-sch-notify-quick-slot>${renderHubNotifyQuickSection(draft)}</div>
                     </div>
-                    ${renderHubAdvancedWorkspace(draft, { agents, devices, playbooks, isCreate: false })}
+                    ${renderHubAdvancedWorkspace(draft, { agents, devices, isCreate: false })}
                     <div class="error-banner auto-form-error-banner hidden" role="alert" data-sch-form-error></div>
                     <div class="row-between" style="padding-top:4px;flex-wrap:wrap;gap:8px">
                       <span class="muted" style="font-size:11px">${tr("仅改名或调整时间不会覆盖既有步骤与规则", "Renaming or changing the schedule preserves existing steps and rules")}</span>
@@ -1361,7 +1370,7 @@ export function renderScheduleDrawer(root, refreshFn) {
   }
 
   if (activeTab === "edit" && isHub && draft) {
-    bindHubFormEvents(root, draft, { agents, devices, playbooks, isCreate: false });
+    bindHubFormEvents(root, draft, { agents, devices, isCreate: false });
     root.querySelector("#sch-drawer-hub-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       clearHubFormError(root);
@@ -1392,7 +1401,6 @@ export function renderScheduleDrawer(root, refreshFn) {
         selectedScheduleKey: null,
         showDispatchModal: true,
         dispatchMode: "quick",
-        dispatchPlaybookId: "",
         dispatchContextId: "",
         dispatchPreselect: sch.agent_id ? [sch.agent_id] : [],
         dispatchGoalPrefill: isEn()

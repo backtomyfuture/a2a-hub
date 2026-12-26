@@ -868,7 +868,7 @@ test("MCP / CLI / Web 控制台全链路集成与过程树渲染断言", async (
     const oauthOtherLeaderToken = mintOAuthToken(rt.store, "leader-other");
 
     // 1. MCP 工具总数必须严格保持 19 个
-    assert.equal(MCP_TOOL_REGISTRY.length, 20);
+    assert.equal(MCP_TOOL_REGISTRY.length, 19);
 
     // 2. MCP a2a_dispatch_task 开启 coordinator & parent_task_id
     const mcpInit = await callMcp(rt.url, oauthOtherLeaderToken, {

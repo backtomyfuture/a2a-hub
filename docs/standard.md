@@ -67,8 +67,8 @@
   - `POST /api/v1/tasks`（支持单目标、`to: [...]` 并发扇出，或追加 `summarize_by` 启动并行+自动汇总协作，`owner`、`leader` 或 `controller`；后两者 `from_node` 锁定为自身 id）
   - `POST /api/v1/tasks/claim`（`controller` 不可认领工人任务）
   - `POST /api/v1/tasks/:id/relay`（将已完成任务结果与经校验的附件直接接力交给下一位或多位 Agent，`owner`、有权限的 `leader` 或 `controller`）
-  - `GET /api/v1/playbooks`、`POST|PUT|DELETE /api/v1/playbooks/*`（内置/自定义场景协作模板，`GET` 限 `owner`/`leader`，写删重置限 `owner`）
-  - `GET|POST /api/v1/workflows/runs`、`GET /api/v1/workflows/runs/:id`、`POST /api/v1/workflows/runs/:id/{confirm,send-back,retry,skip,cancel}`（多步协作流；其中 `confirm`/`send-back`/`retry`/`skip` **严格限 `owner`**，`cancel` 限 `owner` 或发起方 `leader` / `controller`；`leader` / `controller` 可只读自己发起的流程及中台定时触发的流程，不能越权写入，也不能把新流程挂到他人 `context_id`）
+  - [固定协作升级指南](workflow-upgrade.md) 说明显式步骤与机主确认的 `step_index`、`review_ref` 契约。
+  - `GET|POST /api/v1/workflows/runs`、`GET /api/v1/workflows/runs/:id`、`POST /api/v1/workflows/runs/:id/{confirm,revise,retry,skip,cancel}`（多步协作流；其中 `confirm`/`revise`/`retry`/`skip` **严格限 `owner`**，`cancel` 限 `owner` 或发起方 `leader` / `controller`；`leader` / `controller` 可只读自己发起的流程及中台定时触发的流程，不能越权写入，也不能把新流程挂到他人 `context_id`）
   - `POST /api/v1/tasks/claim`（Device 跨启用 Worker 批量认领下一条）
   - `POST /api/v1/tasks/resolve-all`（严格限 `owner`，支持可选 `context_id` / `since_ms` 精确范围，批量将未处理的失败/已拒绝任务标为已处理以消红）
   - `POST /api/v1/tasks/:id/{claim,heartbeat,complete,fail,ask,auth,reply,cancel}`（`heartbeat` 支持可选 `steer_results: [{ steer_id, status, via?, reason? }]` 同步上报纠偏投递结果：`status` 白名单 `steered | queued | started | failed | unknown | too_late`，`via`/`reason` 严格枚举白名单；服务端在同事务内校验有效 claim 与 `pending_steers` 归属，陌生/重复/非法枚举静默丢弃并幂等，以保留前缀 `sys:steer_result:<steer_id>` 追加固定中文文案的 `kind: "system"` 活动并移除对应 pending，提交后发无序号 SSE `task.activities_updated` 刷新且不污染 `delivery_hint`；终态/挂起/重试清除未确认 `pending_steers` 时补写 `任务已结束，运行中纠偏结果未确认` 等固定系统活动。HTTP 与同进程内嵌客户端同步支持（携带非空 `steer_results` 时强制校验匹配有效 `claim_token`，缺失或错配返回 `409 stale_claim`），新旧 Device/Hub 混跑向后兼容。）

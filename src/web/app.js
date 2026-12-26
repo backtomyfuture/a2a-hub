@@ -318,7 +318,7 @@ function renderAll() {
       : store.showScheduleModal
         ? `schedule-modal:${store.showScheduleModal}`
         : store.showDispatchModal
-          ? `dispatch:${store.dispatchMode}:${store.dispatchPlaybookId}:${store.dispatchContextId}:${(store.dispatchPreselect || []).join(",")}:${store.dispatchGoalPrefill || ""}`
+          ? `dispatch:${store.dispatchMode}:${store.dispatchContextId}:${(store.dispatchPreselect || []).join(",")}:${store.dispatchGoalPrefill || ""}`
           : "";
   if (!nextModalKey) {
     lastRenderedModalKey = "";
@@ -606,7 +606,6 @@ document.getElementById("btn-open-dispatch")?.addEventListener("click", () => {
     showDispatchModal: true,
     showAddModal: null,
     dispatchMode: "quick",
-    dispatchPlaybookId: "",
     dispatchPreselect: [],
     dispatchContextId: "",
     dispatchGoalPrefill: "",
@@ -652,7 +651,6 @@ window.addEventListener("keydown", (e) => {
         scheduleModalPrefill: null,
         showDispatchModal: false,
         dispatchMode: "quick",
-        dispatchPlaybookId: "",
         dispatchPreselect: [],
         dispatchContextId: "",
         dispatchGoalPrefill: "",

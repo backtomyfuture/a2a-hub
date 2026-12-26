@@ -2,7 +2,6 @@
 
 import { controlKeysIn } from "../config.mjs";
 import { isCoordinatorRequested } from "../coordinator-service.mjs";
-import { suggestAgentsForPlaybook } from "../playbooks.mjs";
 import { buildDispatchWarnings, buildHubBrief } from "../hub-health.mjs";
 import { DEPRECATED_HUB_TEMPLATE_KEYS, HUB_SCHEDULE_OWNER } from "../schedules.mjs";
 import { computeIdempotencyHash, readIdempotencyWithHash, saveIdempotencyWithHash, TERMINAL_STATES } from "../task-service.mjs";
@@ -24,7 +23,7 @@ import {
   presentTaskActivity,
   presentTaskFailure,
 } from "./present.mjs";
-import { clampWaitSec, makeToolError } from "./util.mjs";
+import { assertNoLegacyWorkflowArgs, clampWaitSec, makeToolError } from "./util.mjs";
 
 
 function touchActorSeen(store, ctx, id = ctx.agentId) {
@@ -470,7 +469,7 @@ function inspectWorkflowView(ctx, args) {
   const curStepState = run.step_states?.[curStepIdx];
   let nextActionHint = "";
   if (run.status === "waiting_confirm") {
-    nextActionHint = "当前停在人工确认卡点，请提醒机主在控制台或手机通知中确认通过或退回修改";
+    nextActionHint = "当前停在人工确认卡点，请提醒机主回到控制台确认通过、提交当前步修改或终止协作（通知仅提供入口，不能直接放行）";
   } else if (run.status === "paused_error") {
     nextActionHint = curStepState?.gate_blocked
       ? "当前检查关卡未收到明确 flow_action（continue/stop）放行判定，已暂停拦截后续步骤；请提醒机主在控制台重跑本步、跳过继续或终止流程"
@@ -812,35 +811,20 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
     }, store);
   }
 
-  if (toolName === "a2a_list_playbooks") {
-    touchActorSeen(store, ctx);
-    const allAgents = typeof formatAgentsPublicList === "function"
-      ? formatAgentsPublicList(ctx.rawActor)
-      : store.listAgents();
-    const playbooks = store.listPlaybooks().map((p) => ({
-      ...p,
-      suggested_agents: suggestAgentsForPlaybook(p, allAgents),
-    }));
-    return {
-      ok: true,
-      count: playbooks.length,
-      playbooks,
-    };
-  }
-
   if (toolName === "a2a_start_workflow") {
     if (!ctx.workflowService) throw makeToolError("WorkflowService 未就绪", "no_workflow_service", 500);
+    assertNoLegacyWorkflowArgs(args);
+    if (!Array.isArray(args.steps) || args.steps.length === 0) {
+      throw makeToolError("请通过 steps 提供至少 1 个显式步骤", "missing_steps", 400);
+    }
     const fromNode = ctx.agentId;
     touchActorSeen(store, ctx, fromNode);
 
     const resRun = ctx.workflowService.startRun({
       fromNode,
-      playbookId: args.playbook_id || null,
       title: args.title || "",
       goalText: args.goal_text || "",
-      steps: Array.isArray(args.steps) ? args.steps : null,
-      stepAgents: args.step_agents && typeof args.step_agents === "object" ? args.step_agents : {},
-      skipSteps: Array.isArray(args.skip_steps) ? args.skip_steps : [],
+      steps: args.steps,
       attachments: Array.isArray(args.attachments) ? args.attachments : [],
       actor: ctx.rawActor,
       contextId: args.context_id || "",
@@ -854,7 +838,7 @@ export async function executeMcpTool(toolName, rawArgs, ctx) {
       ok: true,
       ...resRun,
       ...(hasConfirmGate
-        ? { confirm_hint: "此流程包含人工确认卡点，到达卡点后将暂停等待机主在控制台或手机通知中确认通过或退回修改。" }
+        ? { confirm_hint: "此流程包含人工确认卡点，到达卡点后将暂停等待机主回到控制台确认通过、提交当前步修改或终止协作；通知仅提供入口，不能直接放行。" }
         : {}),
     };
   }
