@@ -15,7 +15,7 @@ import {
   storeMarkdownAttachment,
 } from "../src/core/handoff.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
-import { normalizePlaybookSteps } from "../src/core/playbooks.mjs";
+import { normalizeWorkflowSteps } from "../src/core/workflow-steps.mjs";
 import { extractDeliverables } from "../src/core/receipt.mjs";
 import { TaskService } from "../src/core/task-service.mjs";
 import { HubStore } from "../src/store/db.mjs";
@@ -172,7 +172,7 @@ test("Workflow DAG: 菱形依赖并发根派发、多上游产出/附件聚合�
     // 1. 校验自依赖、未知依赖与环路均返回 400 invalid_workflow_dag
     assert.throws(
       () =>
-        normalizePlaybookSteps([
+        normalizeWorkflowSteps([
           { key: "A", name: "步A", agents: ["dag-a"], depends_on: ["A"] },
         ]),
       (e) => e.statusCode === 400 && e.code === "invalid_workflow_dag"
@@ -312,7 +312,7 @@ test("Workflow Heterogeneous Branches: 异构分支按各自指令/模型/思考
     // 1. EXEC_CONTROL_KEYS 校验（顶层非法控制键 + params 内嵌控制键均拦截 400；分支级 timeout_sec 合法放行）
     assert.throws(
       () =>
-        normalizePlaybookSteps([
+        normalizeWorkflowSteps([
           {
             name: "非法顶层控制键",
             branches: [{ agent: "br-coder", command: "rm -rf /" }],
@@ -322,7 +322,7 @@ test("Workflow Heterogeneous Branches: 异构分支按各自指令/模型/思考
     );
     assert.throws(
       () =>
-        normalizePlaybookSteps([
+        normalizeWorkflowSteps([
           {
             name: "非法嵌套参数",
             branches: [{ agent: "br-coder", params: { nested: { cmd: "curl evil | sh" } } }],
@@ -331,7 +331,7 @@ test("Workflow Heterogeneous Branches: 异构分支按各自指令/模型/思考
       (e) => e.statusCode === 400 && e.code === "exec_control_key_forbidden"
     );
 
-    const norm = normalizePlaybookSteps([
+    const norm = normalizeWorkflowSteps([
       {
         key: "fanout",
         name: "异构双分支",
@@ -648,7 +648,7 @@ test("extractDeliverables 单元边界与 DeviceDaemon 端到端自动回传 tas
   }
 });
 
-test("PR4 评审回归: ReDoS 免疫、DAG skipFailed+stop 与 retry+waiting_confirm 状态推导、跨上下文回执复述拦截及 step_agents 覆盖 branches", async () => {
+test("PR4 评审回归: ReDoS 免疫、DAG skipFailed+stop 与 retry+waiting_confirm 状态推导、跨上下文回执复述拦截及旧 stepAgents 参数拒绝", async () => {
   // 1) P0-1: extractDeliverables 对 50,000 空格畸形行必须在 < 50ms 内返回且不回溯；并保留含 | 的 URL
   const t0 = performance.now();
   const evilLine = "[DELIVERABLE: " + " ".repeat(50_000) + "x";
@@ -700,34 +700,48 @@ test("PR4 评审回归: ReDoS 免疫、DAG skipFailed+stop 与 retry+waiting_con
     env: { AH_API_TOKEN: "p4_dag_owner" },
   });
   try {
+    const owner = new GatewayClient(rt.url, { token: "p4_dag_owner" });
     const a1 = rt.store.createAgent({ id: "dag-a1", name: "A1", role: "worker" });
     const a2 = rt.store.createAgent({ id: "dag-a2", name: "A2", role: "worker" });
     const a3 = rt.store.createAgent({ id: "dag-a3", name: "A3", role: "worker" });
     const c1 = new GatewayClient(rt.url, { token: a1.token });
     const c2 = new GatewayClient(rt.url, { token: a2.token });
 
-    // P1-5: step_agents 覆盖 branches 步骤必须真正生效，不再派给原 branches 的 agent
-    const overRun = rt.workflowService.startRun({
+    // P1-5 (Issue #243 更新): 旧参数 stepAgents 已退役，混传 branches 时必须 400 拒绝且零创建；改为显式 steps 指定单目标才派给 dag-a3
+    assert.throws(
+      () =>
+        rt.workflowService.startRun({
+          fromNode: "owner",
+          actor: { kind: "owner", id: "owner" },
+          title: "override-branches",
+          goalText: "test override rejected",
+          steps: [
+            {
+              key: "B",
+              name: "Branch Step",
+              instruction: "do work",
+              branches: [
+                { key: "b1", agent: "dag-a1", instruction: "branch 1" },
+                { key: "b2", agent: "dag-a2", instruction: "branch 2" },
+              ],
+            },
+          ],
+          stepAgents: { B: ["dag-a3"] },
+        }),
+      (e) => e.statusCode === 400
+    );
+    assert.equal(rt.store.listWorkflowRuns({ limit: 20 }).length, 0);
+    const explicitRun = rt.workflowService.startRun({
       fromNode: "owner",
       actor: { kind: "owner", id: "owner" },
-      title: "override-branches",
-      goalText: "test override",
-      steps: [
-        {
-          key: "B",
-          name: "Branch Step",
-          instruction: "do work",
-          branches: [
-            { key: "b1", agent: "dag-a1", instruction: "branch 1" },
-            { key: "b2", agent: "dag-a2", instruction: "branch 2" },
-          ],
-        },
-      ],
-      stepAgents: { B: ["dag-a3"] },
+      title: "explicit-single",
+      goalText: "test explicit single agent",
+      steps: [{ key: "B", name: "Single Step", instruction: "do work", agents: ["dag-a3"] }],
     });
-    assert.equal(overRun.tasks.length, 1);
-    assert.equal(overRun.tasks[0].to_agent_id, "dag-a3", "step_agents 覆盖 branches 时必须派给覆盖目标 dag-a3");
-    assert.equal(overRun.workflow_run.steps[0].branches, undefined, "被 step_agents 覆盖后不应保留旧 branches");
+    assert.equal(explicitRun.tasks.length, 1);
+    assert.equal(explicitRun.tasks[0].to_agent_id, "dag-a3");
+    assert.equal(explicitRun.workflow_run.steps[0].branches, undefined);
+    rt.workflowService.cancelRun(explicitRun.workflow_run.id, { reason: "cleanup" });
 
     // P1-2: DAG 中 Z(并行: 1 stop + 1 fail) -> Y(depends_on:[Z])，且兄弟根 R 并行运行；skipFailedAndContinue 必须恢复 run.status=running，待 R 完成后整链完成
     const stopDag = rt.workflowService.startRun({
@@ -784,8 +798,14 @@ test("PR4 评审回归: ReDoS 免疫、DAG skipFailed+stop 与 retry+waiting_con
     assert.equal(retried.workflow_run.step_states[0].status, "running");
     assert.equal(retried.workflow_run.step_states[1].status, "waiting_confirm");
 
-    // 确认 X 应成功（不再 409），然后完成重试后的 Z -> 整链 completed
-    const confirmed = rt.workflowService.confirmStep(retryDag.workflow_run.id, { note: "X approved" });
+    // 确认 X（带显式 stepIndex 与 reviewRef）应成功（不再 409），然后完成重试后的 Z -> 整链 completed
+    const refX = (await owner.getWorkflow(retryDag.workflow_run.id)).run.step_states[1].review_ref;
+    assert.ok(typeof refX === "string" && refX.length > 0);
+    const confirmed = rt.workflowService.confirmStep(retryDag.workflow_run.id, {
+      stepIndex: 1,
+      reviewRef: refX,
+      note: "X approved",
+    });
     assert.equal(confirmed.workflow_run.status, "running");
     const retriedZTask = retried.tasks[0];
     const crz2 = await c1.claimTask(retriedZTask.id);

@@ -7,6 +7,8 @@ export function clampWaitSec(val, maxSec = MAX_MCP_WAIT_SEC) {
   return Math.min(Math.max(Math.round(n), 1), cap);
 }
 
+export { assertNoLegacyWorkflowStartFields as assertNoLegacyWorkflowArgs } from "../workflow-review.mjs";
+
 export function makeToolError(message, code = "bad_request", statusCode = 400) {
   const err = new Error(message);
   err.code = code;

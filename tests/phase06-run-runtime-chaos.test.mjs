@@ -356,8 +356,8 @@ test("6.2 pending_advance 崩溃恢复与「绝不回滚已完成任务」不变
   }
 });
 
-test("6.3 DAG 四类并发/确认/打回缺陷修复与线性统一回归", async () => {
-  const { dir, rt } = await createBasicRuntime("ah-p6-dag-");
+test("6.3 DAG 四类并发/确认/当前步修改缺陷修复与线性统一回归", async () => {
+  const { dir, rt, owner } = await createBasicRuntime("ah-p6-dag-");
   try {
     const a1 = rt.store.createAgent({ id: "dag-1", name: "D1", role: "worker" });
     const a2 = rt.store.createAgent({ id: "dag-2", name: "D2", role: "worker" });
@@ -384,19 +384,41 @@ test("6.3 DAG 四类并发/确认/打回缺陷修复与线性统一回归", asyn
     await c1.complete(tA1.id, { summary: "A ok", text: "A ok", claim_token: ca1.task.claim_token });
     await c2.complete(tB1.id, { summary: "B ok", text: "B ok", claim_token: cb1.task.claim_token });
 
-    const beforeConfirmA = rt.store.getWorkflowRun(dualConfirmRun.workflow_run.id);
+    const beforeConfirmA = (await owner.getWorkflow(dualConfirmRun.workflow_run.id)).run;
     assert.equal(beforeConfirmA.status, "waiting_confirm");
     assert.equal(beforeConfirmA.step_states[0].status, "waiting_confirm");
     assert.equal(beforeConfirmA.step_states[1].status, "waiting_confirm");
+    const refA = beforeConfirmA.step_states[0].review_ref;
+    const refB = beforeConfirmA.step_states[1].review_ref;
+    assert.ok(typeof refA === "string" && refA.length > 0);
+    assert.ok(typeof refB === "string" && refB.length > 0);
 
-    const afterConfirmA = rt.workflowService.confirmStep(dualConfirmRun.workflow_run.id, { note: "approve A" });
+    // 缺少 stepIndex 或 reviewRef 必须 400
+    assert.throws(
+      () => rt.workflowService.confirmStep(dualConfirmRun.workflow_run.id, { note: "missing stepIndex", reviewRef: refA }),
+      (e) => e.statusCode === 400
+    );
+    assert.throws(
+      () => rt.workflowService.confirmStep(dualConfirmRun.workflow_run.id, { stepIndex: 0, note: "missing reviewRef" }),
+      (e) => e.statusCode === 400
+    );
+
+    const afterConfirmA = rt.workflowService.confirmStep(dualConfirmRun.workflow_run.id, { stepIndex: 0, reviewRef: refA, note: "approve A" });
     assert.equal(afterConfirmA.workflow_run.status, "waiting_confirm", "确认 A 后 B 仍在等待确认，run.status 绝不能被踩成 running");
     assert.equal(afterConfirmA.workflow_run.current_step_index, 1, "确认 A 后 current_step_index 必须指向 B");
     assert.equal(afterConfirmA.workflow_run.step_states[0].status, "completed");
     assert.equal(afterConfirmA.workflow_run.step_states[1].status, "waiting_confirm");
     assert.equal(afterConfirmA.workflow_run.step_states[2].status, "pending");
 
-    const afterConfirmB = rt.workflowService.confirmStep(dualConfirmRun.workflow_run.id, { note: "approve B" });
+    // 重复提交 A 的旧确认必须 409，绝不能误放行 B 或派发 C
+    assert.throws(
+      () => rt.workflowService.confirmStep(dualConfirmRun.workflow_run.id, { stepIndex: 0, reviewRef: refA, note: "duplicate A" }),
+      (e) => e.statusCode === 409
+    );
+    assert.equal(rt.store.getWorkflowRun(dualConfirmRun.workflow_run.id).step_states[1].status, "waiting_confirm");
+    assert.equal(rt.store.listTasks({ run_id: dualConfirmRun.workflow_run.id, step_index: 2 }).length, 0);
+
+    const afterConfirmB = rt.workflowService.confirmStep(dualConfirmRun.workflow_run.id, { stepIndex: 1, reviewRef: refB, note: "approve B" });
     assert.equal(afterConfirmB.workflow_run.status, "running");
     assert.equal(afterConfirmB.tasks.length, 1);
     assert.equal(afterConfirmB.tasks[0].step_index, 2);
@@ -422,21 +444,23 @@ test("6.3 DAG 四类并发/确认/打回缺陷修复与线性统一回归", asyn
     await c1.complete(mA.id, { summary: "mA ok", text: "mA ok", claim_token: mca.task.claim_token });
     await c2.fail(mB.id, { error: "B exploded", retryable: false, claim_token: mcb.task.claim_token });
 
-    const mixedState = rt.store.getWorkflowRun(mixedRun.workflow_run.id);
+    const mixedState = (await owner.getWorkflow(mixedRun.workflow_run.id)).run;
     assert.equal(mixedState.status, "paused_error");
+    const mixRefA = mixedState.step_states[0].review_ref;
+    assert.ok(typeof mixRefA === "string" && mixRefA.length > 0);
 
-    const afterMixedConfirm = rt.workflowService.confirmStep(mixedRun.workflow_run.id, { stepIndex: 0, note: "pass A" });
+    const afterMixedConfirm = rt.workflowService.confirmStep(mixedRun.workflow_run.id, { stepIndex: 0, reviewRef: mixRefA, note: "pass A" });
     assert.equal(afterMixedConfirm.workflow_run.status, "paused_error", "B 处于 paused_error 时确认 A 绝不能掩盖异常");
     assert.ok(afterMixedConfirm.workflow_run.error_message.includes("B exploded"));
     assert.equal(afterMixedConfirm.workflow_run.step_states[0].status, "completed");
     assert.equal(afterMixedConfirm.workflow_run.step_states[2].status, "running", "仅依赖 A 的下游 D 应正常就绪派单");
     rt.workflowService.cancelRun(mixedRun.workflow_run.id, { reason: "cleanup" });
 
-    // 3) DAG sendBackStep 重置下游时级联取消在途 running 僵尸任务（并拒绝迟到回执），同时保留未被打回早退分支的 skipped
+    // 3) DAG 禁止任意跨步打回（sendBackStep 已移除，修改已完成且下游在跑的 A 必须拒绝且不影响 D）；修改当前待确认步 B 严格隔离不干扰 A/D
     const sbDag = rt.workflowService.startRun({
       fromNode: "owner",
       actor: { kind: "owner", id: "owner" },
-      goalText: "DAG 打回取消下游在途任务",
+      goalText: "DAG 禁止跨步退回与分支隔离修改",
       steps: [
         { key: "A", name: "Step A", agents: ["dag-1"], depends_on: [] },
         { key: "B", name: "Step B", agents: ["dag-2"], confirm_after: true, depends_on: [] },
@@ -448,34 +472,48 @@ test("6.3 DAG 四类并发/确认/打回缺陷修复与线性统一回归", asyn
     const sB = sbDag.tasks.find((t) => t.step_index === 1);
     const saClaim = await c1.claimTask(sA.id);
     const sbClaim = await c2.claimTask(sB.id);
-    // A 完成 -> 派发 D；B 走 stop 早退跳过 E，且让 B 先处于 confirm_after 或再由另一并行场景触发：
-    // 这里让 A 完成自动派发 D（D 处于 working），随后 B 完成并 stop 早退（实际上 stop 不进 confirm_after，改由 B 先进入 waiting_confirm，A->D 在跑）
     await c1.complete(sA.id, { summary: "A1", text: "A1", claim_token: saClaim.task.claim_token });
     const dTaskRound1 = rt.store.listTasks({ run_id: sbDag.workflow_run.id, step_index: 2 })[0];
     assert.ok(dTaskRound1, "A 完成后应已派发下游 D");
     const dClaim = await c3.claimTask(dTaskRound1.id);
     assert.equal(rt.store.getTask(dTaskRound1.id).state, "working");
 
-    // B 完成进入 waiting_confirm，此时打回 A（stepIndex 0）
+    // B 完成进入 waiting_confirm
     await c2.complete(sB.id, { summary: "B wait", text: "B wait", claim_token: sbClaim.task.claim_token });
-    assert.equal(rt.store.getWorkflowRun(sbDag.workflow_run.id).status, "waiting_confirm");
+    const sbView = (await owner.getWorkflow(sbDag.workflow_run.id)).run;
+    assert.equal(sbView.status, "waiting_confirm");
+    const sbRefB = sbView.step_states[1].review_ref;
+    assert.ok(typeof sbRefB === "string" && sbRefB.length > 0);
+    assert.equal(rt.workflowService.sendBackStep, undefined, "服务层不得再保留任意步 sendBackStep");
 
-    const sbRes = rt.workflowService.sendBackStep(sbDag.workflow_run.id, {
-      targetStepIndex: 0,
-      feedback: "redo A and cancel running D",
+    // 尝试修改已完成且下游 D 在途的 A 必须拒绝，且 D 保持 working
+    assert.throws(
+      () => rt.workflowService.reviseStep(sbDag.workflow_run.id, { stepIndex: 0, reviewRef: sbRefB, feedback: "redo A" }),
+      (e) => e.statusCode === 409 || e.statusCode === 400
+    );
+    assert.equal(rt.store.getTask(dTaskRound1.id).state, "working", "拒绝修改 A 后在途 D 必须保持 working");
+
+    // 修改当前待确认分支 B，不得影响 A、D 或 E
+    const revB = rt.workflowService.reviseStep(sbDag.workflow_run.id, {
+      stepIndex: 1,
+      reviewRef: sbRefB,
+      feedback: "refine B only",
     });
-    assert.equal(sbRes.workflow_run.step_states[2].status, "pending", "D 应被重置为 pending");
-    assert.deepEqual(sbRes.workflow_run.step_states[2].task_ids, []);
-    assert.equal(rt.store.getTask(dTaskRound1.id).state, "canceled", "原在途 D 任务必须被级联取消");
+    assert.equal(revB.workflow_run.step_states[0].status, "completed");
+    assert.equal(revB.workflow_run.step_states[1].round, 2);
+    assert.equal(revB.workflow_run.step_states[2].status, "running");
+    assert.equal(revB.workflow_run.step_states[3].status, "pending");
+    assert.equal(rt.store.getTask(dTaskRound1.id).state, "working", "修改 B 不得取消并行分支 D");
 
-    // 迟到的旧 D 任务回执不得污染新轮次
+    // 取消整条流程后，迟到的 D 任务回执不得污染状态
+    rt.workflowService.cancelRun(sbDag.workflow_run.id, { reason: "cleanup" });
+    assert.equal(rt.store.getTask(dTaskRound1.id).state, "canceled", "取消流程后在途 D 任务必须被级联取消");
     await assert.rejects(
       () => c3.complete(dTaskRound1.id, { summary: "late D", text: "late D", claim_token: dClaim.task.claim_token }),
       (e) => e.status === 409
     );
-    rt.workflowService.cancelRun(sbDag.workflow_run.id, { reason: "cleanup" });
 
-    // 4) 线性流程统一走共享依赖图，steps JSON 不注入 depends_on，confirm/sendBack/gate/cancel 兼容
+    // 4) 线性流程统一走共享依赖图，steps JSON 不注入 depends_on，confirm/revise/gate/cancel 兼容
     const linRun = rt.workflowService.startRun({
       fromNode: "owner",
       actor: { kind: "owner", id: "owner" },
@@ -491,11 +529,18 @@ test("6.3 DAG 四类并发/确认/打回缺陷修复与线性统一回归", asyn
     const l1Task = linRun.tasks[0];
     const cl1 = await c1.claimTask(l1Task.id);
     await c1.complete(l1Task.id, { summary: "l1", text: "l1", claim_token: cl1.task.claim_token });
-    assert.equal(rt.store.getWorkflowRun(linRun.workflow_run.id).status, "waiting_confirm");
-    const sbLin = rt.workflowService.sendBackStep(linRun.workflow_run.id, { targetStepIndex: 0, feedback: "fix l1" });
-    const cl1b = await c1.claimTask(sbLin.tasks[0].id);
-    await c1.complete(sbLin.tasks[0].id, { summary: "l1 fixed", text: "l1 fixed", claim_token: cl1b.task.claim_token });
-    const confLin = rt.workflowService.confirmStep(linRun.workflow_run.id, { note: "go l2" });
+    const linView1 = (await owner.getWorkflow(linRun.workflow_run.id)).run;
+    assert.equal(linView1.status, "waiting_confirm");
+    const refL1 = linView1.step_states[0].review_ref;
+    const revLin = rt.workflowService.reviseStep(linRun.workflow_run.id, { stepIndex: 0, reviewRef: refL1, feedback: "fix l1" });
+    const cl1b = await c1.claimTask(revLin.tasks[0].id);
+    await c1.complete(revLin.tasks[0].id, { summary: "l1 fixed", text: "l1 fixed", claim_token: cl1b.task.claim_token });
+    assert.throws(
+      () => rt.workflowService.confirmStep(linRun.workflow_run.id, { stepIndex: 0, reviewRef: refL1, note: "stale ref" }),
+      (e) => e.statusCode === 409
+    );
+    const refL1b = (await owner.getWorkflow(linRun.workflow_run.id)).run.step_states[0].review_ref;
+    const confLin = rt.workflowService.confirmStep(linRun.workflow_run.id, { stepIndex: 0, reviewRef: refL1b, note: "go l2" });
     const cl2 = await c2.claimTask(confLin.tasks[0].id);
     await c2.complete(confLin.tasks[0].id, { summary: "stop", text: "done", flow_action: "stop", claim_token: cl2.task.claim_token });
     const finishedLin = rt.store.getWorkflowRun(linRun.workflow_run.id);
@@ -593,8 +638,8 @@ test("6.4 ScheduleService 统一 tick() / tickAsync() 对齐回归：冷却、�
   }
 });
 
-test("6.5 对抗审查回归（并行 DAG 多事件队列不丢事件、beforeCommit 异常绝不回滚完成任务、hub:cron 脱敏、4xx 即刻暂停与严格 stepIndex 校验）", async () => {
-  const { dir, rt } = await createBasicRuntime("ah-p6-reg-");
+test("6.5 对抗审查回归（并行 DAG 多事件队列不丢事件、beforeCommit 异常绝不回滚完成任务、hub:cron 脱敏、4xx 即刻暂停与严格 stepIndex/reviewRef 校验）", async () => {
+  const { dir, rt, owner } = await createBasicRuntime("ah-p6-reg-");
   try {
     rt.store.createAgent({ id: "reg-a", name: "RegA", role: "worker", platform: "generic" });
     rt.store.createAgent({ id: "reg-b", name: "RegB", role: "worker", platform: "generic" });
@@ -736,7 +781,7 @@ test("6.5 对抗审查回归（并行 DAG 多事件队列不丢事件、beforeCo
     assert.equal(rt.runRuntime.listPendingAdvances().some((e) => e.entity_id === pauseFast.workflow_run.id), false);
     rt.store.updateAgent("reg-b", { enabled: true });
 
-    // 5) P3-1: confirmStep 严格校验 stepIndex，拒绝 true / " " / []
+    // 5) P3-1: confirmStep 严格校验 stepIndex 与 reviewRef，拒绝 true / " " / [] 及缺失或过期 ref
     const cfRun = rt.workflowService.startRun({
       goalText: "strict stepIndex",
       steps: [
@@ -748,13 +793,26 @@ test("6.5 对抗审查回归（并行 DAG 多事件队列不丢事件、beforeCo
     const tCF = cfRun.tasks[0];
     const cCF = rt.taskService.claimTaskById(tCF.id, { claimant: "reg-a" });
     rt.taskService.complete(tCF.id, { actorId: "reg-a", claimToken: cCF.claim_token, summary: "ready", text: "ready" });
+    const cfRef = (await owner.getWorkflow(cfRun.workflow_run.id)).run.step_states[0].review_ref;
+    assert.ok(typeof cfRef === "string" && cfRef.length > 0);
     for (const badIdx of [true, false, " ", [], {}]) {
       assert.throws(
-        () => rt.workflowService.confirmStep(cfRun.workflow_run.id, { stepIndex: badIdx }),
+        () => rt.workflowService.confirmStep(cfRun.workflow_run.id, { stepIndex: badIdx, reviewRef: cfRef }),
         (err) => err?.statusCode === 400 && err?.code === "invalid_step_index",
         `非法 stepIndex (${JSON.stringify(badIdx)}) 必须返回 400 invalid_step_index`
       );
     }
+    for (const badRef of [undefined, "", "   ", 123, []]) {
+      assert.throws(
+        () => rt.workflowService.confirmStep(cfRun.workflow_run.id, { stepIndex: 0, reviewRef: badRef }),
+        (err) => err?.statusCode === 400,
+        `非法 reviewRef (${JSON.stringify(badRef)}) 必须返回 400`
+      );
+    }
+    assert.throws(
+      () => rt.workflowService.confirmStep(cfRun.workflow_run.id, { stepIndex: 0, reviewRef: "stale_wrong_ref" }),
+      (err) => err?.statusCode === 409
+    );
 
     // 6) P2-1: drainByKey 同步重入保护（外层未删事件不被内层重复重放，且新事件在外层有界循环内继续排空）
     const seenReentryEvents = [];

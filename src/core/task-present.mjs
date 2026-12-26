@@ -59,6 +59,17 @@ const RECEIPT_META_DATA_KEYS = new Set([
   "workspace",
 ]);
 
+// 声明了 schema 的回执将运行元数据另存于 meta，业务字段即使同名也应完整保留。
+export function reviewReceiptData(task) {
+  const data = task.receipt?.data;
+  if (task.params?.receipt_schema) return data;
+  if (data == null || (typeof data === "string" && !data.trim())) return undefined;
+  if (Array.isArray(data)) return data.length ? data : undefined;
+  if (typeof data !== "object") return data;
+  const entries = Object.entries(data).filter(([key]) => !RECEIPT_META_DATA_KEYS.has(key));
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
 function hasMeaningfulReceiptData(data, { hasDeclaredSchema = false } = {}) {
   if (hasDeclaredSchema && data !== undefined && (data === null || typeof data !== "object")) {
     return true;

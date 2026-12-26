@@ -1,6 +1,6 @@
 // Agent 实证能力遥测（CapabilityTelemetry）：基于「任务类别 × Worker × 模型」三维滑动窗口统计
 // 实时计算接单延迟 (pickup p50)、执行耗时 (exec p50/p95)、成功率、有效回执率与连续失败退化状态，
-// 供 Playbook 推荐、Coordinator 路由、CLI 与 Web 控制台展示使用。
+// 供 Coordinator 路由、CLI 与 Web 控制台展示使用。
 
 import {
   COOLDOWN_FAILURE_CLASSES,
@@ -47,7 +47,7 @@ export const STEP_KEY_CATEGORY_MAP = {
 };
 
 const UPSTREAM_SECTION_RE =
-  /\n(?:###\s*(?:上游|前序|历史|汇总|背景|前情|交付物|上下文)|【(?:上游步骤|上一步|检查\s*\/\s*验收环节反馈|退回修改意见|机主确认补充说明|已确认决策|确定性门控条件|前序|历史上下文)[^】]*】)/;
+  /\n(?:###\s*(?:上游|前序|历史|汇总|背景|前情|交付物|上下文)|【(?:上游步骤|上一步|检查\s*\/\s*验收环节反馈|退回修改意见|机主修改意见|本轮待修改原稿|机主确认补充说明|已确认决策|确定性门控条件|前序|历史上下文)[^】]*】)/;
 const EXPLICIT_BROWSER_ACTION_RE =
   /(?:网页自动化|网页操作|页面截图|网页截图|打开网页|填表|点击按钮|浏览器操作|爬虫|\b(?:ego-browser|tabbit|scrape|crawler|webpage)\b)/i;
 const BROWSER_TOOL_RE = /(?:浏览器|\b(?:browser|playwright|puppeteer|chromium|selenium)\b)/i;

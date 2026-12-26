@@ -955,36 +955,6 @@
       "agents"
     ]
   },
-  "a2a_list_playbooks": {
-    "type": "object",
-    "properties": {
-      "ok": {
-        "type": "boolean"
-      },
-      "count": {
-        "type": "number"
-      },
-      "playbooks": {
-        "type": "array",
-        "items": {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "id"
-          ]
-        }
-      }
-    },
-    "required": [
-      "ok",
-      "count",
-      "playbooks"
-    ]
-  },
   "a2a_list_schedules": {
     "type": "object",
     "properties": {

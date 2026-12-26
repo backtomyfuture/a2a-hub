@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { EXEC_CONTROL_KEYS, controlKeysIn } from "./config.mjs";
 import { makeHttpError } from "./errors.mjs";
-import { resolveGateFieldValue, validateSafeFieldPath } from "./playbooks.mjs";
+import { resolveGateFieldValue, validateSafeFieldPath } from "./gate-rules.mjs";
 import { parseDirectPosixCommand, splitCommandLine } from "./proc.mjs";
 
 export const VALID_SCRIPT_OUTPUT_MODES = new Set(["json", "text"]);

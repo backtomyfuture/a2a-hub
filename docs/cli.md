@@ -20,7 +20,7 @@ Default configuration directory: `~/.a2a-hub` (override with `--config <dir>` or
 | | `ah agents [list \| pause <id> \| resume <id>]` | Inspect the online agent catalog or pause/resume an agent |
 | | `ah update [--check]` | Pull the latest code, refresh built-in Skills, and hot-restart the background service |
 | **Tasks & Workflows** | `ah task <create \| relay \| list \| show \| reply \| steer \| cancel \| stop \| retry \| resolve \| delete>` | Dispatch or relay tasks (fan-out, `--inputs` for script workers, `context_id` continuation, `--model`, `--thinking`, `--workspace`, `--attach`), inspect, reply, steer, retry, resolve, or stop |
-| | `ah workflow <playbooks \| start \| list \| show \| confirm \| send-back \| retry \| skip \| cancel>` | Manage multi-agent playbook and DAG workflows |
+| | `ah workflow <start \| list \| show \| confirm \| revise \| retry \| skip \| cancel>` | Manage [explicit workflows and owner reviews](workflow-upgrade.md) |
 | **Schedules** | `ah schedule <run <id> [--every 6d] -- <cmd...> \| ok \| fail \| noop \| list>` | Wrap a local script with zero-token reporting, report an external edge run, or list schedules |
 | **Owner Approvals** | `ah present [list \| approve <id> \| deny <id> \| reply <id>]` | Owner CLI for approving/denying `auth-required` tasks and answering `input-required` questions |
 | **Standalone Inbox** | `ah inbox <check \| list \| pop \| show \| claim \| done \| fail \| ask \| auth \| updates>` | Headless inbox interface for standalone CLI agents without a persistent daemon |

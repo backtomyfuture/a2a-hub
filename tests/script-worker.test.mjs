@@ -23,7 +23,7 @@ import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { handleMcpRpcMessage } from "../src/core/mcp-server.mjs";
 import { MCP_TOOL_REGISTRY } from "../src/core/mcp/tools.mjs";
 import { ExternalNotifier } from "../src/core/notifier.mjs";
-import { evaluateNotifyRule, normalizeNotifyRule } from "../src/core/playbooks.mjs";
+import { evaluateNotifyRule, normalizeNotifyRule } from "../src/core/notification-rules.mjs";
 import { runDetachedArgv } from "../src/core/proc.mjs";
 import {
   buildScriptArgvFromInputs,
@@ -764,7 +764,7 @@ test("Public views slimming, MCP/HTTP/CLI inputs plumbing & script_input_text_ig
     };
 
     // MCP 工具总数保持 19 不变
-    assert.equal(MCP_TOOL_REGISTRY.length, 20);
+    assert.equal(MCP_TOOL_REGISTRY.length, 19);
 
     const devRes = await req("POST", "/api/v1/devices", { id: "mac-studio", name: "Mac Studio" });
     assert.equal(devRes.status, 201);

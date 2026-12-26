@@ -7,6 +7,7 @@ import { renderDispatchModal, resetDispatchModalState } from "./components/dispa
 import { clearScheduleDrawerCache, refreshScheduleDrawerStatus, renderScheduleDrawer } from "./components/schedule-drawer.js";
 import { renderScheduleModal, resetScheduleModalState } from "./components/schedule-modal.js";
 import { renderSettingsDrawer, resetSettingsCache } from "./components/settings-drawer.js";
+import { updateWorkflowActionDisabledState } from "./components/workflow-actions.js";
 import { mountLocalNodePanel } from "./components/local-node-panel.js";
 import { setState, store, subscribe } from "./state.js";
 import { computeHomeBadgeInfo } from "./home-view-model.js";
@@ -239,6 +240,9 @@ function renderAll() {
   } else if (editingInMain && store.activeTab === "home") {
     // 正在首页输入时原地更新断线/截断横幅和按钮禁用态，不重建输入框打断 IME。
     updateHomeSyncBanner(mainEl);
+  } else if (editingInMain && store.activeTab === "threads") {
+    // 正在任务记录页输入时原地同步协作按钮禁用态，不重建输入框也不打断 IME。
+    updateWorkflowActionDisabledState(mainEl, { prefix: "wf", pollConnected: store.pollConnected });
   }
 
   const nextDrawerKey = store.showLocalNodeDrawer
@@ -318,7 +322,7 @@ function renderAll() {
       : store.showScheduleModal
         ? `schedule-modal:${store.showScheduleModal}`
         : store.showDispatchModal
-          ? `dispatch:${store.dispatchMode}:${store.dispatchPlaybookId}:${store.dispatchContextId}:${(store.dispatchPreselect || []).join(",")}:${store.dispatchGoalPrefill || ""}`
+          ? `dispatch:${store.dispatchMode}:${store.dispatchContextId}:${(store.dispatchPreselect || []).join(",")}:${store.dispatchGoalPrefill || ""}`
           : "";
   if (!nextModalKey) {
     lastRenderedModalKey = "";
@@ -508,6 +512,11 @@ function startLiveSync() {
   }
 }
 
+// 浏览器切到离线时，已有 SSE 可能迟迟不报错，先暂停提交并等待重新同步。
+window.addEventListener("offline", () => {
+  if (store.state) setState({ pollConnected: false });
+});
+
 window.addEventListener("online", () => {
   if (!store.state || (store.session?.auth_required && !store.session?.authenticated)) return;
   if (sseReconnectTimer) {
@@ -606,7 +615,6 @@ document.getElementById("btn-open-dispatch")?.addEventListener("click", () => {
     showDispatchModal: true,
     showAddModal: null,
     dispatchMode: "quick",
-    dispatchPlaybookId: "",
     dispatchPreselect: [],
     dispatchContextId: "",
     dispatchGoalPrefill: "",
@@ -652,7 +660,6 @@ window.addEventListener("keydown", (e) => {
         scheduleModalPrefill: null,
         showDispatchModal: false,
         dispatchMode: "quick",
-        dispatchPlaybookId: "",
         dispatchPreselect: [],
         dispatchContextId: "",
         dispatchGoalPrefill: "",

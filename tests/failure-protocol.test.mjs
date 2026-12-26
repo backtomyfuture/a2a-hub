@@ -20,7 +20,7 @@ import {
 import { buildDispatchWarnings } from "../src/core/hub-health.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { ExternalNotifier } from "../src/core/notifier.mjs";
-import { sanitizeAlertDetail, scoreAgentForStep } from "../src/core/playbooks.mjs";
+import { sanitizeAlertDetail } from "../src/core/notification-rules.mjs";
 import {
   formatCliFailure,
   parseCliOutput,
@@ -494,14 +494,6 @@ test("4. (agent_id, provider) 冷却视图、多模型精准隔离、到期清�
     assert.equal(t3Public.provider_cooldowns[0].provider, "codex");
     assert.equal(t3Public.provider_cooldowns[0].error_class, "quota_exhausted");
     assert.equal(t3Public.provider_cooldowns[0].reset_at, resetAtIso);
-
-    // Playbook 评分：codex 步降权 -90；claude 步零降权
-    const codexScoreCool = scoreAgentForStep(t3Public, { key: "code", model: "codex/gpt-5" });
-    const codexScoreBase = scoreAgentForStep({ ...t3Public, provider_cooldowns: [] }, { key: "code", model: "codex/gpt-5" });
-    assert.equal(codexScoreCool - codexScoreBase, -90);
-    const claudeScoreCool = scoreAgentForStep(t3Public, { key: "code", model: "claude/claude-sonnet-4-6" });
-    const claudeScoreBase = scoreAgentForStep({ ...t3Public, provider_cooldowns: [] }, { key: "code", model: "claude/claude-sonnet-4-6" });
-    assert.equal(claudeScoreCool, claudeScoreBase);
 
     // buildDispatchWarnings：派给 codex 有提醒，派给 claude 无提醒
     const warnCodex = buildDispatchWarnings({

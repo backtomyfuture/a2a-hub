@@ -6,7 +6,7 @@ import { resolveApprovalSettings } from "../../core/approval-links.mjs";
 import { buildHubBrief } from "../../core/hub-health.mjs";
 import { isEnLocale, normalizeLocale, resolveHubLocale } from "../../core/i18n.mjs";
 import { resolveNotifyOnState, sanitizeAlertDetail } from "../../core/notifier.mjs";
-import { MAX_NOTIFY_TITLE_LEN, VALID_NOTIFY_URGENCIES, normalizeBarkOptions } from "../../core/playbooks.mjs";
+import { MAX_NOTIFY_TITLE_LEN, VALID_NOTIFY_URGENCIES, normalizeBarkOptions } from "../../core/notification-rules.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
 import { checkStrictLocalControlRequest } from "../loopback-login.mjs";
 import { queryStatePendingPage } from "../state-views.mjs";

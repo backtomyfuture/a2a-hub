@@ -9,14 +9,8 @@ import { GatewayClient } from "../src/client/gateway-client.mjs";
 import { controlKeysIn } from "../src/core/config.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { ExternalNotifier } from "../src/core/notifier.mjs";
-import {
-  BUILTIN_PLAYBOOKS,
-  ensureBuiltinPlaybooks,
-  normalizePlaybookSteps,
-  suggestAgentsForPlaybook,
-} from "../src/core/playbooks.mjs";
 import { WebhookDispatcher, signWebhookPayload } from "../src/core/webhooks.mjs";
-import { generateToken, hashToken, HubStore, serializePlaybook } from "../src/store/db.mjs";
+import { generateToken, hashToken, HubStore } from "../src/store/db.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -72,115 +66,13 @@ async function callMcp(baseUrl, token, body) {
   return { status: resp.status, json: parsed, raw: text };
 }
 
-test("Playbooks: 4套内置模板、个性化默认绑定保留、自定义增删改、重置与推荐算法", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-pb-"));
-  const rt = await startHubRuntime({
-    configDir: dir,
-    listen: "127.0.0.1:0",
-    env: { AH_API_TOKEN: "pb_owner_tok" },
-    withDeviceDaemon: false,
-  });
-
-  try {
-    const owner = new GatewayClient(rt.url, { token: "pb_owner_tok" });
-
-    // 创建不同角色的 Agent 以验证模板智能推荐
-    await owner.post("/api/v1/agents", {
-      id: "muse",
-      name: "Muse 总管",
-      role: "leader",
-      summary: "统筹规划与汇总",
-      skills: ["planning", "orchestration", "summary"],
-    });
-    await owner.post("/api/v1/agents", {
-      id: "dev-claude",
-      name: "Claude 编程",
-      role: "worker",
-      summary: "编码与工程实现",
-      skills: ["coding", "git"],
-    });
-    await owner.post("/api/v1/agents", {
-      id: "qa-codex",
-      name: "Codex 测试",
-      role: "worker",
-      summary: "独立测试与审查",
-      skills: ["testing", "review", "qa"],
-    });
-    // 让三个节点标记为在线
-    for (const id of ["muse", "dev-claude", "qa-codex"]) {
-      rt.store.touchAgentSeen(id, Date.now());
-    }
-
-    const listRes = await owner.listPlaybooks();
-    assert.equal(listRes.ok, true);
-    const ids = listRes.playbooks.map((p) => p.id);
-    for (const b of BUILTIN_PLAYBOOKS) {
-      assert.ok(ids.includes(b.id), `缺少内置模板 ${b.id}`);
-    }
-
-    const devPb = listRes.playbooks.find((p) => p.id === "feature-dev");
-    assert.ok(devPb.suggested_agents);
-    assert.equal(devPb.suggested_agents.code[0], "dev-claude");
-    assert.notEqual(
-      devPb.suggested_agents.verify[0],
-      devPb.suggested_agents.code[0],
-      "LoopForge 风格验收步应尽量避开编码同一 Agent"
-    );
-
-    const synthPb = listRes.playbooks.find((p) => p.id === "research-synth");
-    assert.equal(synthPb.suggested_agents.synthesize[0], "muse", "汇总步应优先推荐 Leader Agent");
-
-    // suggestAgentsForPlaybook 尊重用户已保存的 default_agents
-    const customBound = suggestAgentsForPlaybook(
-      {
-        ...synthPb,
-        steps: synthPb.steps.map((s) => (s.key === "gather" ? { ...s, default_agents: ["dev-claude", "qa-codex"] } : s)),
-      },
-      rt.store.listAgents()
-    );
-    assert.deepEqual(customBound.gather, ["dev-claude", "qa-codex"]);
-
-    // 修改内置模板 default_agents 后再调用 ensureBuiltinPlaybooks 不覆盖定制，reset 后才恢复默认
-    const updatedBuiltin = await owner.put("/api/v1/playbooks/research-synth", {
-      steps: synthPb.steps.map((s) => (s.key === "gather" ? { ...s, default_agents: ["qa-codex"] } : s)),
-    });
-    assert.equal(updatedBuiltin.ok, true);
-    ensureBuiltinPlaybooks(rt.store);
-    const afterEnsure = rt.store.getPlaybook("research-synth");
-    assert.deepEqual(afterEnsure.steps[0].default_agents, ["qa-codex"]);
-
-    const resetRes = await owner.post("/api/v1/playbooks/research-synth/reset", {});
-    assert.equal(resetRes.ok, true);
-    assert.deepEqual(resetRes.playbook.steps[0].default_agents, []);
-
-    // 内置模板禁止删除
-    await assert.rejects(() => owner.del("/api/v1/playbooks/research-synth"), /内置/);
-
-    // 自定义模板创建、更新与删除
-    const createdCustom = await owner.post("/api/v1/playbooks", {
-      name: "周报整理流水线",
-      description: "先搜集再成稿",
-      category: "writing",
-      steps: [
-        { name: "收集本周进度", agents: ["dev-claude"] },
-        { name: "润色成周报", agents: ["muse"] },
-      ],
-    });
-    assert.equal(createdCustom.ok, true);
-    const customId = createdCustom.playbook.id;
-    const editedCustom = await owner.put(`/api/v1/playbooks/${customId}`, {
-      name: "周报精修版",
-      steps: createdCustom.playbook.steps,
-    });
-    assert.equal(editedCustom.playbook.name, "周报精修版");
-
-    const delCustom = await owner.del(`/api/v1/playbooks/${customId}`);
-    assert.equal(delCustom.ok, true);
-  } finally {
-    await rt.stop();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
+async function getReviewRef(owner, runId, stepIndex) {
+  const res = await owner.getWorkflow(runId);
+  const st = res.run?.step_states?.[stepIndex];
+  assert.equal(typeof st?.review_ref, "string", `步骤 ${stepIndex} 应返回 review_ref`);
+  assert.ok(st.review_ref.length > 0, `步骤 ${stepIndex} 的 review_ref 不能为空`);
+  return { ref: st.review_ref, state: st, run: res.run };
+}
 
 test("横向并行+自动汇总 (summarize_by) 与 >6000 字自动 .md 附件跨节点下载", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-sum-"));
@@ -277,7 +169,7 @@ test("横向并行+自动汇总 (summarize_by) 与 >6000 字自动 .md 附件跨
   }
 });
 
-test("LoopForge 风格软件开发模板：跳过可选 ui 步、confirm 权限边界、verify 打回 code 与全历史保留", async () => {
+test("显式多步协作：confirm 权限边界、禁止跨步退回、当前步修改 (revise) 与全历史保留", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-fdev-"));
   const rt = await startHubRuntime({
     configDir: dir,
@@ -299,14 +191,12 @@ test("LoopForge 风格软件开发模板：跳过可选 ui 步、confirm 权限�
     const qaClient = new GatewayClient(rt.url, { token: cQa.token });
 
     const started = await leaderClient.startWorkflow({
-      playbook_id: "feature-dev",
       goal_text: "新增导出报告按钮",
-      skip_steps: ["ui"],
-      step_agents: {
-        plan: ["planner"],
-        code: ["coder"],
-        verify: ["qa"],
-      },
+      steps: [
+        { key: "plan", name: "方案", agents: ["planner"], instruction: "输出技术方案", confirm_after: true },
+        { key: "code", name: "编码", agents: ["coder"], instruction: "按确认方案实现" },
+        { key: "verify", name: "验收", agents: ["qa"], instruction: "独立测试与审查", confirm_after: true },
+      ],
     });
     assert.equal(started.ok, true);
     const runId = started.workflow_run.id;
@@ -323,18 +213,34 @@ test("LoopForge 风格软件开发模板：跳过可选 ui 步、confirm 权限�
     assert.equal(stateAtConfirm.pending_confirms.length, 1);
     assert.equal(stateAtConfirm.pending_confirms[0].id, runId);
 
-    // 权限校验：Leader 不得代机主拍板确认或打回
+    const { ref: planRef, state: planStepState } = await getReviewRef(owner, runId, 0);
+    assert.equal(planStepState.can_revise, true);
+
+    // Leader 读取单流程时不得泄露机主操作标识 review_ref / can_revise
+    const leaderView = await leaderClient.getWorkflow(runId);
+    assert.equal(leaderView.run.step_states[0].review_ref, undefined);
+    assert.equal(leaderView.run.step_states[0].can_revise, undefined);
+
+    // 权限校验：Leader 不得代机主拍板确认或修改当前步
     await assert.rejects(
-      () => leaderClient.confirmWorkflow(runId, { note: "越权批准" }),
+      () => leaderClient.confirmWorkflow(runId, { step_index: 0, review_ref: planRef, note: "越权批准" }),
       (err) => err.status === 403 || /仅机主|权限/.test(err.message)
     );
     await assert.rejects(
-      () => leaderClient.sendBackWorkflow(runId, { target_step_index: 0, feedback: "越权打回" }),
+      () => leaderClient.reviseWorkflow(runId, { step_index: 0, review_ref: planRef, feedback: "越权修改" }),
       (err) => err.status === 403 || /仅机主|权限/.test(err.message)
+    );
+    await assert.rejects(
+      () => leaderClient.post(`/api/v1/workflows/runs/${runId}/send-back`, { target_step_index: 0, feedback: "越权旧退回" }),
+      (err) => err.status === 403
     );
 
     // 2) 机主拍板 -> 推进到编码实现
-    const confirmedPlan = await owner.confirmWorkflow(runId, { note: "按钮放在右上角，兼容浅色主题" });
+    const confirmedPlan = await owner.confirmWorkflow(runId, {
+      step_index: 0,
+      review_ref: planRef,
+      note: "按钮放在右上角，兼容浅色主题",
+    });
     assert.equal(confirmedPlan.workflow_run.status, "running");
     assert.equal(confirmedPlan.workflow_run.current_step_index, 1);
 
@@ -344,49 +250,84 @@ test("LoopForge 风格软件开发模板：跳过可选 ui 步、confirm 权限�
     });
     assert.match(codeRound1.claimedTask.input_text, /按钮放在右上角/);
 
-    // 3) 独立验收测试发现缺陷 -> 进入 verify 后 confirm_after=true 停住由机主打回 code
+    // 3) 独立验收测试完成后进入 verify waiting_confirm
     const verifyRound1 = await claimAndComplete(qaClient, "qa", {
       summary: "发现移动端换行问题",
       text: "问题：屏幕小于 480px 时导出按钮遮挡标题。",
     });
     assert.match(verifyRound1.claimedTask.input_text, /已修改 header\.js/);
 
-    const atVerifyGate = await owner.getWorkflow(runId);
-    assert.equal(atVerifyGate.run.status, "waiting_confirm");
-    assert.equal(atVerifyGate.run.current_step_index, 2);
+    const { ref: verifyRef1, state: verifyState1, run: atVerifyGate } = await getReviewRef(owner, runId, 2);
+    assert.equal(atVerifyGate.status, "waiting_confirm");
+    assert.equal(atVerifyGate.current_step_index, 2);
+    assert.equal(verifyState1.can_revise, true);
 
-    // 4) 从 verify 打回 code（第 1 步，index=1）
-    const sentBack = await owner.sendBackWorkflow(runId, {
-      target_step_index: 1,
-      feedback: "请调整小屏样式，避免遮挡标题。",
-    });
-    assert.equal(sentBack.workflow_run.status, "running");
-    assert.equal(sentBack.workflow_run.current_step_index, 1);
-    assert.equal(sentBack.workflow_run.context_id, ctxId, "打回返工必须保留同一 context_id");
-    assert.equal(sentBack.workflow_run.step_states[1].round, 2);
-    assert.equal(sentBack.workflow_run.step_states[1].all_task_ids.length, 2);
-    assert.equal(sentBack.workflow_run.step_states[2].status, "pending");
+    // 旧跨步 /send-back 接口已下线返回 410，且不得改动状态或新增任务
+    const taskCountBeforeReject = rt.store.listTasks({ run_id: runId, limit: 50 }).length;
+    await assert.rejects(
+      () => owner.post(`/api/v1/workflows/runs/${runId}/send-back`, { target_step_index: 1, feedback: "试图跨步打回 code" }),
+      (err) => err.status === 410
+    );
+    await assert.rejects(
+      () => owner.post(`/api/v1/workflows/runs/${runId}/revise`, { step_index: 2, review_ref: verifyRef1, target_step_index: 1, feedback: "非法覆盖" }),
+      (err) => err.status === 400
+    );
+    await assert.rejects(
+      () => owner.post(`/api/v1/workflows/runs/${runId}/revise`, { step_index: 2, review_ref: verifyRef1, agents: ["coder"], feedback: "非法改派" }),
+      (err) => err.status === 400
+    );
+    await assert.rejects(
+      () => owner.post(`/api/v1/workflows/runs/${runId}/revise`, { step_index: 2, review_ref: verifyRef1, force: true, feedback: "非法 force" }),
+      (err) => err.status === 400
+    );
+    assert.equal(rt.store.listTasks({ run_id: runId, limit: 50 }).length, taskCountBeforeReject);
 
-    const codeRound2 = await claimAndComplete(codeClient, "coder", {
-      summary: "已修复响应式折行",
-      text: "已为导出按钮增加 flex-wrap 与最小间距，复测通过。",
+    // 4) 仅将当前待确认步 verify (index=2) 交还原助手 qa 修改；不得重置上游 code
+    const revised = await owner.reviseWorkflow(runId, {
+      step_index: 2,
+      review_ref: verifyRef1,
+      feedback: "请补充 375px 与 480px 两组截图说明后重新交付验收结论。",
     });
-    assert.match(codeRound2.claimedTask.input_text, /请调整小屏样式/);
-    assert.match(codeRound2.claimedTask.input_text, /导出按钮遮挡标题/);
+    assert.equal(revised.workflow_run.status, "running");
+    assert.equal(revised.workflow_run.current_step_index, 2);
+    assert.equal(revised.workflow_run.context_id, ctxId, "当前步修改必须保留同一 context_id");
+    assert.equal(revised.workflow_run.step_states[1].status, "completed", "上游 code 步骤不得被重置");
+    assert.equal(revised.workflow_run.step_states[1].round, 1);
+    assert.equal(revised.workflow_run.step_states[2].round, 2);
+    assert.equal(revised.workflow_run.step_states[2].all_task_ids.length, 2);
 
-    // 复验并拍板收尾
-    await claimAndComplete(qaClient, "qa", {
-      summary: "复测通过",
-      text: "桌面与移动端均表现正常，验收通过。",
+    const verifyRound2 = await claimAndComplete(qaClient, "qa", {
+      summary: "已补充小屏验收结论",
+      text: "375px 与 480px 均无遮挡，验收通过。",
     });
-    const finalRes = await owner.confirmWorkflow(runId, { note: "验收确认发布" });
+    assert.match(verifyRound2.claimedTask.input_text, /请补充 375px 与 480px/);
+    assert.match(verifyRound2.claimedTask.input_text, /导出按钮遮挡标题/);
+
+    // 第一版 review_ref 在第二版交付后必须失效 (409)
+    await assert.rejects(
+      () => owner.confirmWorkflow(runId, { step_index: 2, review_ref: verifyRef1, note: "误用旧版确认" }),
+      (err) => err.status === 409
+    );
+    await assert.rejects(
+      () => owner.reviseWorkflow(runId, { step_index: 2, review_ref: verifyRef1, feedback: "误用旧版修改" }),
+      (err) => err.status === 409
+    );
+
+    // 取新版 review_ref 确认收尾
+    const { ref: verifyRef2 } = await getReviewRef(owner, runId, 2);
+    assert.notEqual(verifyRef2, verifyRef1);
+    const finalRes = await owner.confirmWorkflow(runId, {
+      step_index: 2,
+      review_ref: verifyRef2,
+      note: "验收确认发布",
+    });
     assert.equal(finalRes.workflow_run.status, "completed");
     assert.match(finalRes.workflow_run.final_summary, /验收通过/);
 
-    // 校验 Thread 详情保留完整 workflow_run 与两轮任务历史
+    // 校验 Thread 详情保留完整 workflow_run 与两轮验收任务历史
     const threadDetail = await owner.get(`/api/v1/threads/${ctxId}`);
     assert.equal(threadDetail.thread.workflow_run.id, runId);
-    assert.equal(threadDetail.thread.workflow_run.step_states[1].all_task_ids.length, 2);
+    assert.equal(threadDetail.thread.workflow_run.step_states[2].all_task_ids.length, 2);
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -553,7 +494,33 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
     assert.equal(await dlW2.text(), "重要笔记正文");
     await claimAndComplete(w2Client, "worker-2", { summary: "简报完成", text: "一页简报最终稿" });
 
-    // 2) Leader 通过 MCP 工具查看模板、发起多步协作、查询进度、发起接力与并行+汇总
+    // 2) Leader 通过 MCP 发起显式多步协作、查询进度、发起接力与并行+汇总；确认旧模板工具与资源已下线
+    const mcpTools = await callMcp(rt.url, leadOa, {
+      jsonrpc: "2.0",
+      id: 101,
+      method: "tools/list",
+      params: {},
+    });
+    assert.equal(mcpTools.status, 200);
+    assert.equal(
+      mcpTools.json.result.tools.some((t) => t.name === "a2a_list_playbooks"),
+      false,
+      "MCP tools/list 不得再暴露 a2a_list_playbooks"
+    );
+
+    const mcpResources = await callMcp(rt.url, leadOa, {
+      jsonrpc: "2.0",
+      id: 102,
+      method: "resources/list",
+      params: {},
+    });
+    assert.equal(mcpResources.status, 200);
+    assert.equal(
+      (mcpResources.json.result?.resources || []).some((r) => r.uri === "hub://playbooks"),
+      false,
+      "MCP resources/list 不得再暴露 hub://playbooks"
+    );
+
     const mcpPb = await callMcp(rt.url, leadOa, {
       jsonrpc: "2.0",
       id: 1,
@@ -561,8 +528,27 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
       params: { name: "a2a_list_playbooks", arguments: {} },
     });
     assert.equal(mcpPb.status, 200);
-    const pbParsed = JSON.parse(mcpPb.json.result.content[0].text);
-    assert.ok(pbParsed.playbooks.some((p) => p.id === "research-synth"));
+    assert.ok(
+      mcpPb.json?.error && [-32601, -32602].includes(mcpPb.json.error.code),
+      "旧 a2a_list_playbooks 调用应返回协议错误且不返回模板列表"
+    );
+
+    const runsBeforeLegacyMcp = rt.store.listWorkflowRuns({ limit: 50 }).length;
+    const mcpLegacyStart = await callMcp(rt.url, leadOa, {
+      jsonrpc: "2.0",
+      id: 103,
+      method: "tools/call",
+      params: {
+        name: "a2a_start_workflow",
+        arguments: {
+          playbook_id: "content-pipeline",
+          goal_text: "旧参数应被拒绝",
+          step_agents: { draft: ["worker-1"], polish: ["worker-2"] },
+        },
+      },
+    });
+    assert.equal(mcpLegacyStart.json?.result?.isError, true);
+    assert.equal(rt.store.listWorkflowRuns({ limit: 50 }).length, runsBeforeLegacyMcp, "MCP 旧参数失败不得创建运行");
 
     const mcpStart = await callMcp(rt.url, leadOa, {
       jsonrpc: "2.0",
@@ -571,9 +557,11 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
       params: {
         name: "a2a_start_workflow",
         arguments: {
-          playbook_id: "content-pipeline",
           goal_text: "写一份版本更新说明",
-          step_agents: { draft: ["worker-1"], polish: ["worker-2"] },
+          steps: [
+            { key: "draft", name: "起草", agents: ["worker-1"], instruction: "起草版本说明" },
+            { key: "polish", name: "润色", agents: ["worker-2"], instruction: "润色并整理格式" },
+          ],
         },
       },
     });
@@ -715,28 +703,60 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
     assert.equal(mcpParallelSum.json?.result?.isError, false);
     assert.ok(JSON.parse(mcpParallelSum.json.result.content[0].text).workflow_run?.id);
 
-    // Worker 不得调用 Leader 专属流程工具
+    // Worker 不得调用 Leader 专属流程工具，且旧模板工具同样不可用
     const workerDenied = await callMcp(rt.url, w1Oa, {
       jsonrpc: "2.0",
       id: 5,
       method: "tools/call",
-      params: { name: "a2a_list_playbooks", arguments: {} },
+      params: {
+        name: "a2a_start_workflow",
+        arguments: {
+          goal_text: "越权发起流程",
+          steps: [{ key: "s1", name: "步1", agents: ["worker-1"] }],
+        },
+      },
     });
-    assert.equal(workerDenied.json?.result?.isError, true, "普通 Worker 不得调用 Leader 的 a2a_list_playbooks 工具");
+    assert.equal(workerDenied.json?.result?.isError, true, "普通 Worker 不得调用 Leader 的 a2a_start_workflow 工具");
     assert.equal(workerDenied.json?.result?.structuredContent?.error, "leader_required");
 
-    // 3) CLI `ah workflow playbooks` / `ah workflow start` / `ah task relay` 端到端
+    const workerPbDenied = await callMcp(rt.url, w1Oa, {
+      jsonrpc: "2.0",
+      id: 51,
+      method: "tools/call",
+      params: { name: "a2a_list_playbooks", arguments: {} },
+    });
+    assert.ok(
+      Boolean(workerPbDenied.json?.error) || workerPbDenied.json?.result?.isError === true,
+      "Worker 调用已下线的 a2a_list_playbooks 必须失败"
+    );
+
+    // 3) CLI `ah workflow start --steps`（内联与 @文件）及旧命令/参数拒绝、`ah task relay` 端到端
     fs.writeFileSync(path.join(dir, "app.env"), `AH_API_TOKEN=relay_owner_tok\nAH_PUBLIC_URL=${rt.url}\n`, "utf8");
     const cliEnv = { ...process.env, AH_HOME: dir, AH_HUB_URL: rt.url, AH_API_TOKEN: "relay_owner_tok" };
+    const runsBeforeCli = rt.store.listWorkflowRuns({ limit: 50 }).length;
+    const tasksBeforeCli = rt.store.listTasks({ limit: 200 }).length;
 
-    const { stdout: pbOut } = await execFileAsync(
-      process.execPath,
-      [path.resolve("bin/ah.mjs"), "workflow", "playbooks", "--config", dir, "--hub", rt.url, "--json"],
-      { env: cliEnv }
-    );
-    const cliPbs = JSON.parse(pbOut);
-    assert.ok(cliPbs.some((p) => p.id === "feature-dev"));
+    for (const badArgs of [
+      ["workflow", "playbooks", "--config", dir, "--hub", rt.url],
+      ["workflow", "templates", "--config", dir, "--hub", rt.url],
+      ["workflow", "start", "content-pipeline", "--config", dir, "--hub", rt.url, "--goal", "旧位置参数"],
+      ["workflow", "start", "--config", dir, "--hub", rt.url, "--playbook", "content-pipeline", "--goal", "旧参数"],
+      ["workflow", "start", "--config", dir, "--hub", rt.url, "--goal", "旧 step-agents", "--step-agents", JSON.stringify({ draft: ["worker-1"] })],
+      ["workflow", "start", "--config", dir, "--hub", rt.url, "--goal", "旧 skip", "--skip", "polish", "--steps", JSON.stringify([{ key: "draft", name: "起草", agents: ["worker-1"] }])],
+    ]) {
+      await assert.rejects(
+        () => execFileAsync(process.execPath, [path.resolve("bin/ah.mjs"), ...badArgs], { env: cliEnv }),
+        (err) => err.code !== 0,
+        `旧 CLI 调用应非零退出: ${badArgs.join(" ")}`
+      );
+    }
+    assert.equal(rt.store.listWorkflowRuns({ limit: 50 }).length, runsBeforeCli, "CLI 旧命令/参数失败不得创建运行");
+    assert.equal(rt.store.listTasks({ limit: 200 }).length, tasksBeforeCli, "CLI 旧命令/参数失败不得创建任务");
 
+    const explicitSteps = [
+      { key: "draft", name: "起草", agents: ["worker-1"] },
+      { key: "polish", name: "润色", agents: ["worker-2"] },
+    ];
     const { stdout: wfStartOut } = await execFileAsync(
       process.execPath,
       [
@@ -747,18 +767,40 @@ test("事后临时接力 (POST /api/v1/tasks/:id/relay)、Leader MCP 工具与 a
         dir,
         "--hub",
         rt.url,
-        "--playbook",
-        "content-pipeline",
         "--goal",
         "CLI 发起协作",
-        "--step-agents",
-        JSON.stringify({ draft: ["worker-1"], polish: ["worker-2"] }),
+        "--steps",
+        JSON.stringify(explicitSteps),
         "--json",
       ],
       { env: cliEnv }
     );
     const cliRun = JSON.parse(wfStartOut);
     assert.ok(cliRun.workflow_run.id);
+
+    const stepsFile = path.join(dir, "explicit-steps.json");
+    fs.writeFileSync(stepsFile, JSON.stringify(explicitSteps), "utf8");
+    const { stdout: wfStartFileOut } = await execFileAsync(
+      process.execPath,
+      [
+        path.resolve("bin/ah.mjs"),
+        "flow",
+        "start",
+        "--config",
+        dir,
+        "--hub",
+        rt.url,
+        "--goal",
+        "CLI 文件发起协作",
+        "--steps",
+        `@${stepsFile}`,
+        "--json",
+      ],
+      { env: cliEnv }
+    );
+    const cliFileRun = JSON.parse(wfStartFileOut);
+    assert.ok(cliFileRun.workflow_run.id);
+    assert.deepEqual(cliFileRun.workflow_run.steps.map((s) => s.key), ["draft", "polish"]);
 
     const { stdout: relayOut } = await execFileAsync(
       process.execPath,
@@ -947,10 +989,16 @@ test("安全边界回归：device/worker 权限封堵、回执异上下文附件
     const leadClient = new GatewayClient(rt.url, { token: cLead.token });
     const smugClient = new GatewayClient(rt.url, { token: cSmug.token });
 
-    // 1) device 与 worker 不可越权调用 Playbooks / Workflows HTTP 与 MCP 接口（device / 静态 token 访 /api/v1/mcp 均返回 401）
+    // 1) device 与 worker 不可越权调用 Playbooks / Workflows HTTP 与 MCP 接口（权限校验优先于 410；device / 静态 token 访 /api/v1/mcp 均返回 401）
     await assert.rejects(() => devClient.post("/api/v1/workflows/runs", { goal_text: "越权" }), (e) => e.status === 403);
     await assert.rejects(() => devClient.get("/api/v1/playbooks"), (e) => e.status === 403);
     await assert.rejects(() => smugClient.get("/api/v1/playbooks"), (e) => e.status === 403);
+    // 已授权角色访问已下线 /api/v1/playbooks 及子路径统一返回 410
+    await assert.rejects(() => owner.get("/api/v1/playbooks"), (e) => e.status === 410);
+    await assert.rejects(() => leadClient.get("/api/v1/playbooks"), (e) => e.status === 410);
+    await assert.rejects(() => owner.put("/api/v1/playbooks/research-synth", { steps: [] }), (e) => e.status === 410);
+    await assert.rejects(() => owner.del("/api/v1/playbooks/custom"), (e) => e.status === 410);
+    await assert.rejects(() => owner.post("/api/v1/playbooks/research-synth/reset", {}), (e) => e.status === 410);
 
     const leadWf = await leadClient.startWorkflow({
       goal_text: "合法协作",
@@ -1068,7 +1116,7 @@ test("安全边界回归：device/worker 权限封堵、回执异上下文附件
     );
     await assert.rejects(
       () => owner.post("/api/v1/playbooks", { name: "恶模板", steps: [{ name: "s", agents: ["smug-w"], params: nestedEvil }] }),
-      (e) => e.status === 400
+      (e) => e.status === 410
     );
 
     // 5) summarize_by 单目标明确报错（HTTP 与 MCP）+ require_approval 参数透传生效
@@ -1250,30 +1298,59 @@ test("原子性与一致性回归：SAVEPOINT 回滚无孤儿、钩子隔离与�
       (e) => e.status === 409
     );
 
-    const oldCodeClaim = await claimAndComplete(client1, "a1", { summary: "v1代码", text: "第一版实现" });
-    await claimAndComplete(client2, "a2", { summary: "有问题", text: "发现缺陷" });
-    await owner.sendBackWorkflow(wfSecond.workflow_run.id, { target_step_index: 0, feedback: "修复问题" });
-    await claimAndComplete(client1, "a1", { summary: "v2代码", text: "修复后版本" });
+    await claimAndComplete(client1, "a1", { summary: "v1代码", text: "第一版实现" });
+    const oldVerifyClaim = await claimAndComplete(client2, "a2", { summary: "有问题", text: "发现缺陷" });
+    // 不允许跨步退回或携带目标步骤覆盖参数；只能修改当前待确认步 v (index=1)
+    const { ref: secondRef1 } = await getReviewRef(owner, wfSecond.workflow_run.id, 1);
+    await assert.rejects(
+      () => owner.post(`/api/v1/workflows/runs/${wfSecond.workflow_run.id}/send-back`, { target_step_index: 0, feedback: "修复问题" }),
+      (e) => e.status === 410
+    );
+    await assert.rejects(
+      () => owner.post(`/api/v1/workflows/runs/${wfSecond.workflow_run.id}/revise`, { step_index: 0, review_ref: secondRef1, feedback: "非法改历史步" }),
+      (e) => e.status === 409 || e.status === 400
+    );
+    await owner.reviseWorkflow(wfSecond.workflow_run.id, {
+      step_index: 1,
+      review_ref: secondRef1,
+      feedback: "修复验收说明",
+    });
     await claimAndComplete(client2, "a2", { summary: "通过", text: "ok" });
-    await owner.confirmWorkflow(wfSecond.workflow_run.id, "通过");
+    const { ref: secondRef2 } = await getReviewRef(owner, wfSecond.workflow_run.id, 1);
+    await owner.confirmWorkflow(wfSecond.workflow_run.id, {
+      step_index: 1,
+      review_ref: secondRef2,
+      note: "通过",
+    });
 
-    // 退回淘汰的 oldCodeClaim 不得用单任务 retry 复活；已失败的 old 任务若不在当前 task_ids 同样被拒绝
-    // 这里直接将 wfSkipPartial 上一次已完成的 run 打回（先让 a2 失败以测试单任务 retry 保护）或测打回轮次上限：
-    await owner.sendBackWorkflow(wfSkipPartial.workflow_run.id, { target_step_index: 0, feedback: "激活旧流程 A" });
-    // 现在 A 是 active、wfSecond 是 completed -> 列表/详情/Latest 查询必须一致指向活跃的 A
-    const latestRun = rt.store.getLatestWorkflowRunByContext(ctxSame);
-    const threadObj = (await owner.get(`/api/v1/threads/${ctxSame}`)).thread;
-    const listObj = (await owner.get("/api/v1/threads")).threads.find((t) => t.context_id === ctxSame);
-    assert.equal(latestRun.id, wfSkipPartial.workflow_run.id);
-    assert.equal(threadObj.workflow_run.id, wfSkipPartial.workflow_run.id);
-    assert.equal(listObj.workflow.id, wfSkipPartial.workflow_run.id);
-    assert.ok(threadObj.workflow_runs.length >= 2);
-    // 非活跃步上的旧取消任务尝试 retryTask 应 409
+    // 已完成流程不得重开；修改淘汰的旧任务与旧失败任务均禁止单独 retry
+    await assert.rejects(
+      () => owner.reviseWorkflow(wfSkipPartial.workflow_run.id, { step_index: 0, review_ref: secondRef2, feedback: "试图重开已完成流程" }),
+      (e) => e.status === 409
+    );
+    await assert.rejects(
+      () => owner.post(`/api/v1/tasks/${oldVerifyClaim.claimedTask.id}/retry`, {}),
+      (e) => e.status === 409
+    );
     await assert.rejects(
       () => owner.post(`/api/v1/tasks/${sp2.task.id}/retry`, {}),
       (e) => e.status === 409
     );
-    await owner.cancelWorkflow(wfSkipPartial.workflow_run.id, "结束");
+
+    // 同上下文新起活跃流程 -> 列表/详情/Latest 查询必须一致优先指向活跃流程
+    const wfActiveInCtx = await owner.startWorkflow({
+      context_id: ctxSame,
+      goal_text: "同上下文第三轮活跃协作",
+      steps: [{ key: "s", name: "进行中", agents: ["a1"] }],
+    });
+    const latestRun = rt.store.getLatestWorkflowRunByContext(ctxSame);
+    const threadObj = (await owner.get(`/api/v1/threads/${ctxSame}`)).thread;
+    const listObj = (await owner.get("/api/v1/threads")).threads.find((t) => t.context_id === ctxSame);
+    assert.equal(latestRun.id, wfActiveInCtx.workflow_run.id);
+    assert.equal(threadObj.workflow_run.id, wfActiveInCtx.workflow_run.id);
+    assert.equal(listObj.workflow.id, wfActiveInCtx.workflow_run.id);
+    assert.ok(threadObj.workflow_runs.length >= 3);
+    await owner.cancelWorkflow(wfActiveInCtx.workflow_run.id, "结束");
 
     // 7) 交接 .md 活跃期豁免过期清理 + sha256 去重 + 丢失转 paused_error + /api/v1/state 裁剪体积
     const wfLong = await owner.startWorkflow({
@@ -1293,31 +1370,33 @@ test("原子性与一致性回归：SAVEPOINT 回滚无孤儿、钩子隔离与�
     const pkg2 = rt.workflowService._buildHandoffPackage({ handoffText: bigBody, filename: "step_1_handoff.md", sourceTaskId: cLong1.task.id, trustedIds: trustedA });
     assert.equal(pkg1.extraAttachment.id, pkg2.extraAttachment.id, "同内容交接 .md 应按 sha256 复用，不重复落盘");
 
-    // 验证 /state 轻量投影（大正文被截断/不内联）
+    // 验证 /state 轻量投影（不再下发 playbooks，且大正文被截断/不内联）
     const stateRes = await owner.get("/api/v1/state");
-    assert.ok(Array.isArray(stateRes.playbooks) && stateRes.playbooks[0].suggested_agents);
+    assert.equal(stateRes.playbooks, undefined, "/api/v1/state 不再下发 playbooks");
     const slimWf = stateRes.workflow_runs.find((r) => r.id === wfLong.workflow_run.id);
     assert.equal(slimWf.final_summary, undefined);
     assert.equal(slimWf.goal_text, undefined);
     const confirmItem = stateRes.pending_confirms.find((r) => r.id === wfLong.workflow_run.id);
     assert.equal(confirmItem.step_tasks[0].receipt.text_truncated, true);
     assert.ok(confirmItem.step_tasks[0].receipt.text.length <= 2400);
+    assert.equal(typeof confirmItem.step_states[0].review_ref, "string");
+    assert.ok(confirmItem.step_states[0].review_ref.length > 0);
 
     // 把交接文件 expires_at 调成过去，但流程仍未终局 -> sweepExpired 不得删除它！
     rt.store.db.prepare("UPDATE files SET expires_at = ? WHERE id = ?").run(Date.now() - 10_000, pkg1.extraAttachment.id);
     rt.fileStore.sweepExpired(Date.now());
     assert.ok(rt.store.getFileMeta(pkg1.extraAttachment.id), "未终局协作流程关联的交接文件应豁免过期清理");
 
-    // 确认进入第 2 步后拿到交接附件，且测试丢失 handoff 附件时直接报 paused_error
-    await owner.confirmWorkflow(wfLong.workflow_run.id, "继续");
+    // 确认进入第 2 步后拿到交接附件，且测试修改轮次上限保护 (MAX_STEP_ROUNDS=5，禁止 force 越限)
+    const { ref: longRef } = await getReviewRef(owner, wfLong.workflow_run.id, 0);
+    await owner.confirmWorkflow(wfLong.workflow_run.id, { step_index: 0, review_ref: longRef, note: "继续" });
     const cLong2 = await client2.claimNext("a2");
     const handoffAtt2 = cLong2.task.attachments.find((a) => a.name === "step_1_handoff.md");
     assert.ok(handoffAtt2, "第 2 步应拿到第 1 步交接附件");
     await client2.complete(cLong2.task.id, { node_id: "a2", summary: "ok", text: "ok" });
 
-    // 删除该 handoff 附件并退回第 2 步，验证会报缺失而暂停而非静默丢失；同时测试退回轮次上限保护 (MAX_STEP_ROUNDS=5)
     const wfRound = await owner.startWorkflow({
-      goal_text: "轮次上限与缺失交接检测",
+      goal_text: "轮次上限保护（禁止 force 越限）",
       steps: [
         { key: "s1", name: "步一", agents: ["a1"] },
         { key: "s2", name: "步二", agents: ["a2"], confirm_after: true },
@@ -1327,15 +1406,32 @@ test("原子性与一致性回归：SAVEPOINT 回滚无孤儿、钩子隔离与�
     await client1.complete(r1c1.task.id, { node_id: "a1", summary: "s1", text: bigBody });
     for (let round = 1; round <= 4; round++) {
       await claimAndComplete(client2, "a2", { summary: `r${round}`, text: `产出 ${round}` });
-      await owner.sendBackWorkflow(wfRound.workflow_run.id, { target_step_index: 1, feedback: `退回第 ${round} 次` });
+      const { ref: roundRef } = await getReviewRef(owner, wfRound.workflow_run.id, 1);
+      await owner.reviseWorkflow(wfRound.workflow_run.id, {
+        step_index: 1,
+        review_ref: roundRef,
+        feedback: `修改第 ${round} 次`,
+      });
     }
     await claimAndComplete(client2, "a2", { summary: "r5", text: "产出 5" });
+    const { ref: round5Ref } = await getReviewRef(owner, wfRound.workflow_run.id, 1);
     await assert.rejects(
-      () => owner.sendBackWorkflow(wfRound.workflow_run.id, { target_step_index: 1, feedback: "超过上限" }),
+      () => owner.reviseWorkflow(wfRound.workflow_run.id, { step_index: 1, review_ref: round5Ref, feedback: "超过上限" }),
       (e) => e.status === 409
     );
-    const forcedBack = await owner.sendBackWorkflow(wfRound.workflow_run.id, { target_step_index: 1, feedback: "强制放行", force: true });
-    assert.equal(forcedBack.workflow_run.step_states[1].round, 6);
+    await assert.rejects(
+      () => owner.post(`/api/v1/workflows/runs/${wfRound.workflow_run.id}/revise`, { step_index: 1, review_ref: round5Ref, feedback: "强制放行", force: true }),
+      (e) => e.status === 400
+    );
+    const round5Run = (await owner.getWorkflow(wfRound.workflow_run.id)).run;
+    assert.equal(round5Run.step_states[1].round, 5, "禁止 force 越过 5 轮上限");
+    // 达到上限后仍可确认收尾
+    const confirmRound5 = await owner.confirmWorkflow(wfRound.workflow_run.id, {
+      step_index: 1,
+      review_ref: round5Ref,
+      note: "接受第 5 轮",
+    });
+    assert.equal(confirmRound5.workflow_run.status, "completed");
 
     // 8) 缺失交接文件直接暂停报错，绝不静默降级
     const upMissingHandoff = await owner.post("/api/v1/files", { name: "step_1_handoff.md", content: "临时交接文件" });
@@ -1348,8 +1444,13 @@ test("原子性与一致性回归：SAVEPOINT 回滚无孤儿、钩子隔离与�
       attachments: [{ uri: upMissingHandoff.file.uri, name: "step_1_handoff.md" }],
     });
     await claimAndComplete(client1, "a1", { summary: "ok", text: "完成步1" });
+    const { ref: missRef } = await getReviewRef(owner, wfMiss.workflow_run.id, 0);
     rt.fileStore.delete(upMissingHandoff.file.id);
-    const confMiss = await owner.confirmWorkflow(wfMiss.workflow_run.id, "继续");
+    const confMiss = await owner.confirmWorkflow(wfMiss.workflow_run.id, {
+      step_index: 0,
+      review_ref: missRef,
+      note: "继续",
+    });
     assert.equal(confMiss.workflow_run.status, "paused_error", "交接文件物理丢失时必须停为 paused_error 并提示");
     assert.match(confMiss.workflow_run.error_message, /丢失|过期/);
 
@@ -1445,7 +1546,12 @@ test("原子性与一致性回归：SAVEPOINT 回滚无孤儿、钩子隔离与�
       floodedState.pending_confirms.some((r) => r.id === wfOldConfirm.workflow_run.id),
       "/api/v1/state pending_confirms 独立查询后不得被 60+ 条历史完成 run 挤出"
     );
-    await owner.confirmWorkflow(wfOldConfirm.workflow_run.id, "通过");
+    const { ref: oldConfirmRef } = await getReviewRef(owner, wfOldConfirm.workflow_run.id, 0);
+    await owner.confirmWorkflow(wfOldConfirm.workflow_run.id, {
+      step_index: 0,
+      review_ref: oldConfirmRef,
+      note: "通过",
+    });
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1495,244 +1601,7 @@ test("Workflow Wave 0 回归: 空回执 paused_error 通过 retryStep 恢复并�
   }
 });
 
-test("Issue #117 回归: 四模板逐步预填推演、确定性排序、验收错开边界、干扰标签与遗留 skill_hints 免疫", () => {
-  // 1) BUILTIN_PLAYBOOKS 全部 10 步均不含 skill_hints，保留核心字段
-  const totalSteps = BUILTIN_PLAYBOOKS.reduce((acc, p) => acc + p.steps.length, 0);
-  assert.equal(totalSteps, 10);
-  for (const pb of BUILTIN_PLAYBOOKS) {
-    for (const s of pb.steps) {
-      assert.equal(Object.prototype.hasOwnProperty.call(s, "skill_hints"), false, `${pb.id}.${s.key} 不应含 skill_hints`);
-      assert.ok(typeof s.instruction === "string" && s.instruction.length > 0);
-      assert.equal(typeof s.prefer_leader, "boolean");
-      assert.equal(typeof s.confirm_after, "boolean");
-      assert.equal(typeof s.optional, "boolean");
-    }
-  }
-  assert.equal(BUILTIN_PLAYBOOKS.find((p) => p.id === "feature-dev").steps.find((s) => s.key === "plan").confirm_after, true);
-  assert.equal(BUILTIN_PLAYBOOKS.find((p) => p.id === "feature-dev").steps.find((s) => s.key === "ui").optional, true);
-  assert.equal(BUILTIN_PLAYBOOKS.find((p) => p.id === "feature-dev").steps.find((s) => s.key === "verify").confirm_after, true);
-
-  // 2) normalizePlaybookSteps 静默丢弃入参 skill_hints
-  const normalized = normalizePlaybookSteps([
-    { name: "调研", key: "gather", mode: "parallel", skill_hints: ["search", "coding"] },
-  ]);
-  assert.equal(Object.prototype.hasOwnProperty.call(normalized[0], "skill_hints"), false);
-
-  // 3) serializePlaybook 剥离老库遗留 skill_hints 并保留 default_agents
-  const serializedLegacy = serializePlaybook({
-    id: "legacy-pb",
-    name: "Legacy",
-    builtin: 0,
-    steps_json: JSON.stringify([
-      { key: "code", name: "编码", mode: "single", default_agents: ["w-alpha"], skill_hints: ["coding", "git"] },
-    ]),
-    created_at: 1000,
-    updated_at: 1000,
-  });
-  assert.equal(Object.prototype.hasOwnProperty.call(serializedLegacy.steps[0], "skill_hints"), false);
-  assert.deepEqual(serializedLegacy.steps[0].default_agents, ["w-alpha"]);
-
-  // 4) 拓扑 A（标准池 + 强干扰标签）与遗留 skill_hints 免疫
-  const topoA = [
-    { id: "muse", name: "Muse", role: "leader", online: true, enabled: true, created_at: 100, skills: ["coding", "git", "qa"] },
-    { id: "w-alpha", name: "Alpha", role: "worker", online: true, enabled: true, created_at: 200, skills: ["general", "planning", "summary", "writing"] },
-    { id: "w-beta", name: "Beta", role: "worker", online: true, enabled: true, created_at: 300, skills: ["coding", "testing", "review"] },
-    { id: "w-off", name: "Offline", role: "worker", online: false, enabled: true, created_at: 50, skills: ["search", "coding", "writing"] },
-    { id: "w-paused", name: "Paused", role: "worker", online: true, enabled: false, created_at: 10, skills: ["coding", "general"] },
-  ];
-  const topoAClean = topoA.map((a) => ({ ...a, skills: [] }));
-
-  const pbById = Object.fromEntries(BUILTIN_PLAYBOOKS.map((p) => [p.id, p]));
-  assert.deepEqual(suggestAgentsForPlaybook(pbById["research-synth"], topoA), {
-    gather: ["w-alpha", "w-beta"],
-    synthesize: ["muse"],
-  });
-  assert.deepEqual(suggestAgentsForPlaybook(pbById["feature-dev"], topoA), {
-    plan: ["w-alpha"],
-    ui: ["w-alpha"],
-    code: ["w-alpha"],
-    verify: ["w-beta"],
-  });
-  assert.deepEqual(suggestAgentsForPlaybook(pbById["multi-review"], topoA), {
-    perspectives: ["w-alpha", "w-beta"],
-    compare: ["muse"],
-  });
-  assert.deepEqual(suggestAgentsForPlaybook(pbById["content-pipeline"], topoA), {
-    draft: ["w-alpha"],
-    polish: ["w-alpha"],
-  });
-
-  // 构造带遗留 skill_hints 的旧模板对象 + 满干扰标签，验证输出逐键与干净版本完全一致
-  for (const pb of BUILTIN_PLAYBOOKS) {
-    const legacyPb = {
-      ...pb,
-      steps: pb.steps.map((s) => ({
-        ...s,
-        skill_hints: ["coding", "general", "planning", "orchestration", "summary", "testing", "review", "qa"],
-      })),
-    };
-    assert.deepEqual(
-      suggestAgentsForPlaybook(legacyPb, topoA),
-      suggestAgentsForPlaybook(pb, topoAClean),
-      `${pb.id} 不得受干扰标签或遗留 skill_hints 影响`
-    );
-  }
-
-  // 5) 拓扑 B（小池：1 在线总管 + 1 在线执行者）
-  const topoB = [
-    { id: "muse", role: "leader", online: true, enabled: true, created_at: 100 },
-    { id: "w-alpha", role: "worker", online: true, enabled: true, created_at: 200 },
-  ];
-  assert.deepEqual(suggestAgentsForPlaybook(pbById["research-synth"], topoB), {
-    gather: ["w-alpha", "muse"],
-    synthesize: ["muse"],
-  });
-  assert.deepEqual(suggestAgentsForPlaybook(pbById["feature-dev"], topoB), {
-    plan: ["w-alpha"],
-    ui: ["w-alpha"],
-    code: ["w-alpha"],
-    verify: ["muse"],
-  });
-
-  // 6) 拓扑 C（极端单在线池）
-  const topoC1 = [{ id: "w-alpha", role: "worker", online: true, enabled: true, created_at: 200 }];
-  assert.deepEqual(suggestAgentsForPlaybook(pbById["feature-dev"], topoC1), {
-    plan: ["w-alpha"],
-    ui: ["w-alpha"],
-    code: ["w-alpha"],
-    verify: ["w-alpha"],
-  });
-  const topoC2 = [
-    { id: "muse", role: "leader", online: true, enabled: true, created_at: 100 },
-    { id: "w-off", role: "worker", online: false, enabled: true, created_at: 50 },
-  ];
-  assert.deepEqual(suggestAgentsForPlaybook(pbById["feature-dev"], topoC2), {
-    plan: ["muse"],
-    ui: ["muse"],
-    code: ["muse"],
-    verify: ["muse"],
-  });
-  assert.deepEqual(suggestAgentsForPlaybook(pbById["research-synth"], topoC2), {
-    gather: ["muse", "w-off"],
-    synthesize: ["muse"],
-  });
-
-  // 7) 拓扑 D（已保存 default_agents 保护 + code 使用 default_agents 时 verify 仍避开该编码者）
-  const featureWithSavedCode = {
-    ...pbById["feature-dev"],
-    steps: pbById["feature-dev"].steps.map((s) =>
-      s.key === "code" ? { ...s, default_agents: ["w-beta"] } : s
-    ),
-  };
-  assert.deepEqual(suggestAgentsForPlaybook(featureWithSavedCode, topoA), {
-    plan: ["w-alpha"],
-    ui: ["w-alpha"],
-    code: ["w-beta"],
-    verify: ["w-alpha"],
-  });
-
-  // 8) 确定性 tie-breaker：同分同毫秒 created_at 下乱序输入结果恒等（created_at ASC -> id ASCII ASC）
-  const sameTsAgents = [
-    { id: "dev--z", role: "worker", online: true, enabled: true, created_at: 1000 },
-    { id: "dev--a", role: "worker", online: true, enabled: true, created_at: 1000 },
-    { id: "dev--m", role: "worker", online: true, enabled: true, created_at: 1000 },
-  ];
-  const reversedSameTs = [...sameTsAgents].reverse();
-  assert.deepEqual(
-    suggestAgentsForPlaybook(pbById["feature-dev"], sameTsAgents),
-    suggestAgentsForPlaybook(pbById["feature-dev"], reversedSameTs)
-  );
-  assert.deepEqual(suggestAgentsForPlaybook(pbById["feature-dev"], reversedSameTs), {
-    plan: ["dev--a"],
-    ui: ["dev--a"],
-    code: ["dev--a"],
-    verify: ["dev--m"],
-  });
-});
-
-test("Issue #125 单元回归: b-early/a-late 探针、null/空串防护与混合缺失严格全序", () => {
-  const pbById = Object.fromEntries(BUILTIN_PLAYBOOKS.map((p) => [p.id, p]));
-  const featureDev = pbById["feature-dev"];
-  const researchSynth = pbById["research-synth"];
-
-  // A1: 同分早建探针正反序（b-early=100 vs a-late=500，a-late 字典序靠前但创建时间更晚）
-  const probeForward = [
-    { id: "b-early", role: "worker", online: true, enabled: true, created_at: 100 },
-    { id: "a-late", role: "worker", online: true, enabled: true, created_at: 500 },
-  ];
-  const probeReversed = [...probeForward].reverse();
-  for (const agents of [probeForward, probeReversed]) {
-    assert.deepEqual(suggestAgentsForPlaybook(featureDev, agents), {
-      plan: ["b-early"],
-      ui: ["b-early"],
-      code: ["b-early"],
-      verify: ["a-late"],
-    });
-    assert.deepEqual(suggestAgentsForPlaybook(researchSynth, agents).gather, ["b-early", "a-late"]);
-  }
-
-  // A2: 双方缺失确定性降级（undefined/null/""/NaN 及省略字段场景正反序均降级 id ASCII 升序）
-  const missingVariants = [
-    { label: "omitted", apply: (base) => base },
-    { label: "undefined", apply: (base) => ({ ...base, created_at: undefined }) },
-    { label: "null", apply: (base) => ({ ...base, created_at: null }) },
-    { label: "empty_string", apply: (base) => ({ ...base, created_at: "" }) },
-    { label: "blank_string", apply: (base) => ({ ...base, created_at: "   " }) },
-    { label: "NaN", apply: (base) => ({ ...base, created_at: Number.NaN }) },
-  ];
-  for (const v of missingVariants) {
-    const pairForward = [
-      v.apply({ id: "b-early", role: "worker", online: true, enabled: true }),
-      v.apply({ id: "a-late", role: "worker", online: true, enabled: true }),
-    ];
-    for (const agents of [pairForward, [...pairForward].reverse()]) {
-      const suggested = suggestAgentsForPlaybook(featureDev, agents);
-      assert.deepEqual(suggested.code, ["a-late"], `${v.label} 双方缺失时 code 应降级 id ASCII 升序`);
-      assert.deepEqual(suggested.verify, ["b-early"], `${v.label} 双方缺失时 verify 应避开 code`);
-    }
-  }
-
-  // A3: null/""/false 不得被 Number() 误判为 0（即使其 id 字典序小于 b-early，也必须排在有效 created_at=100 之后）
-  const bEarly = { id: "b-early", role: "worker", online: true, enabled: true, created_at: 100 };
-  const invalidZeroTrapCases = [
-    { id: "a-null", role: "worker", online: true, enabled: true, created_at: null },
-    { id: "a-empty", role: "worker", online: true, enabled: true, created_at: "" },
-    { id: "a-bool", role: "worker", online: true, enabled: true, created_at: false },
-  ];
-  for (const invalidAgent of invalidZeroTrapCases) {
-    for (const agents of [[invalidAgent, bEarly], [bEarly, invalidAgent]]) {
-      const suggested = suggestAgentsForPlaybook(featureDev, agents);
-      assert.deepEqual(suggested.plan, ["b-early"], `${invalidAgent.id} 不得被误判为 0 抢占 plan`);
-      assert.deepEqual(suggested.ui, ["b-early"], `${invalidAgent.id} 不得被误判为 0 抢占 ui`);
-      assert.deepEqual(suggested.code, ["b-early"], `${invalidAgent.id} 不得被误判为 0 抢占 code`);
-    }
-  }
-
-  // A4: 混合三节点全排列传递性（3! = 6 种排列结果恒等）
-  const mixedThree = [
-    { id: "a-late", role: "worker", online: true, enabled: true, created_at: 500 },
-    { id: "b-missing", role: "worker", online: true, enabled: true },
-    { id: "c-early", role: "worker", online: true, enabled: true, created_at: 100 },
-  ];
-  const permutations = [];
-  for (let i = 0; i < 3; i++) {
-    for (let j = 0; j < 3; j++) {
-      if (j === i) continue;
-      const k = 3 - i - j;
-      permutations.push([mixedThree[i], mixedThree[j], mixedThree[k]]);
-    }
-  }
-  assert.equal(permutations.length, 6);
-  for (const perm of permutations) {
-    const fdev = suggestAgentsForPlaybook(featureDev, perm);
-    const rsynth = suggestAgentsForPlaybook(researchSynth, perm);
-    assert.deepEqual(fdev.code, ["c-early"]);
-    assert.deepEqual(fdev.verify, ["a-late"]);
-    assert.deepEqual(rsynth.gather, ["c-early", "a-late"]);
-  }
-});
-
-test("Issue #125 端到端跨入口回归: 非 owner 公开对象保留 created_at，/state、HTTP 与 MCP 推荐严格一致", async () => {
+test("Issue #125 端到端跨入口回归: 非 owner 公开对象保留 created_at 且私有字段脱敏", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-125-e2e-"));
   const rt = await startHubRuntime({
     configDir: dir,
@@ -1851,75 +1720,24 @@ test("Issue #125 端到端跨入口回归: 非 owner 公开对象保留 created_
       }
     }
 
-    // B2: 5 入口 suggested_agents 逐模板逐键完全一致
-    const ownerPlaybooksRes = await owner.get("/api/v1/playbooks");
-    assert.equal(ownerPlaybooksRes.ok, true);
-
-    const leaderHttpPlaybooksRes = await leaderHttp.get("/api/v1/playbooks");
-    assert.equal(leaderHttpPlaybooksRes.ok, true);
-
+    // B2: Playbooks 已退役，/state 不再包含 playbooks，HTTP 与 MCP 均不再提供模板读取
+    assert.equal(stateRes.playbooks, undefined);
+    await assert.rejects(() => owner.get("/api/v1/playbooks"), (e) => e.status === 410);
+    await assert.rejects(() => leaderHttp.get("/api/v1/playbooks"), (e) => e.status === 410);
     const mcpLeaderPlaybooks = await callMcp(rt.url, museOa, {
       jsonrpc: "2.0",
       id: 1253,
       method: "tools/call",
       params: { name: "a2a_list_playbooks", arguments: {} },
     });
-    assert.equal(mcpLeaderPlaybooks.status, 200);
-    assert.equal(mcpLeaderPlaybooks.json?.result?.isError, false);
-    const mcpLeaderPlaybooksPayload = JSON.parse(mcpLeaderPlaybooks.json.result.content[0].text);
-
+    assert.ok(mcpLeaderPlaybooks.json?.error && [-32601, -32602].includes(mcpLeaderPlaybooks.json.error.code));
     const mcpCtlPlaybooks = await callMcp(rt.url, ctlOa, {
       jsonrpc: "2.0",
       id: 1254,
       method: "tools/call",
       params: { name: "a2a_list_playbooks", arguments: {} },
     });
-    assert.equal(mcpCtlPlaybooks.status, 200);
-    assert.equal(mcpCtlPlaybooks.json?.result?.isError, false);
-    const mcpCtlPlaybooksPayload = JSON.parse(mcpCtlPlaybooks.json.result.content[0].text);
-
-    const mapSuggestions = (pbs) => Object.fromEntries(pbs.map((p) => [p.id, p.suggested_agents]));
-    const expectedFromState = mapSuggestions(stateRes.playbooks);
-
-    assert.deepEqual(Object.keys(expectedFromState).sort(), [
-      "content-pipeline",
-      "feature-dev",
-      "multi-review",
-      "research-synth",
-    ]);
-    assert.deepEqual(expectedFromState["feature-dev"], {
-      plan: ["b-early"],
-      ui: ["b-early"],
-      code: ["b-early"],
-      verify: ["a-late"],
-    });
-    assert.deepEqual(expectedFromState["research-synth"], {
-      gather: ["b-early", "a-late"],
-      synthesize: ["muse"],
-    });
-    assert.deepEqual(expectedFromState["multi-review"], {
-      perspectives: ["b-early", "a-late"],
-      compare: ["muse"],
-    });
-    assert.deepEqual(expectedFromState["content-pipeline"], {
-      draft: ["b-early"],
-      polish: ["b-early"],
-    });
-
-    assert.deepEqual(mapSuggestions(ownerPlaybooksRes.playbooks), expectedFromState);
-    assert.deepEqual(mapSuggestions(leaderHttpPlaybooksRes.playbooks), expectedFromState);
-    assert.deepEqual(mapSuggestions(mcpLeaderPlaybooksPayload.playbooks), expectedFromState);
-    assert.deepEqual(mapSuggestions(mcpCtlPlaybooksPayload.playbooks), expectedFromState);
-
-    // B3: 非 owner GET /api/v1/agents 返回数组及其 reverse() 直接传入 suggestAgentsForPlaybook，与 /state 完全一致
-    const publicForward = leaderAgentsRes.agents;
-    const publicReversed = [...publicForward].reverse();
-    for (const pb of stateRes.playbooks) {
-      assert.deepEqual(suggestAgentsForPlaybook(pb, publicForward), expectedFromState[pb.id]);
-      assert.deepEqual(suggestAgentsForPlaybook(pb, publicReversed), expectedFromState[pb.id]);
-    }
-    assert.deepEqual(suggestAgentsForPlaybook(stateRes.playbooks.find((p) => p.id === "feature-dev"), publicForward).code, ["b-early"]);
-    assert.deepEqual(suggestAgentsForPlaybook(stateRes.playbooks.find((p) => p.id === "feature-dev"), publicReversed).code, ["b-early"]);
+    assert.ok(mcpCtlPlaybooks.json?.error && [-32601, -32602].includes(mcpCtlPlaybooks.json.error.code));
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1990,6 +1808,408 @@ test("Issue #148 回归: 工作流线性/菱形 DAG 与事后接力向下游转�
     await finish("d1", { deliverables: [prB] });
     const relayed = await owner.relayTask(standalone.tasks[0].id, { to: ["d4"], instruction: "评审这个 PR" });
     assert.match(relayed.tasks[0].input_text, /【上一棒产出内容】\n交付物：pr\(https:\/\/github\.com\/acme\/app\/pull\/22\)/);
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #243 PR1 契约: 全部旧模板参数零副作用 400 拒绝与历史快照可读", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-243-pr1-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "pr1_owner_tok" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "pr1_owner_tok" });
+    await owner.post("/api/v1/agents", { id: "p1-a", name: "助手甲", platform: "generic-http", summary: "起草" });
+
+    // 1) 六个旧字段（单传、混传有效 steps、空串/null/false/空数组/空对象）一律 400 且零创建
+    const validSteps = [{ key: "draft", name: "起草", agents: ["p1-a"] }];
+    const legacyPayloads = [
+      { playbook_id: "feature-dev" },
+      { playbook_id: "" },
+      { playbook_id: null },
+      { step_agents: { draft: ["p1-a"] } },
+      { step_agents: {} },
+      { skip_steps: ["ui"] },
+      { skip_steps: [] },
+      { instruction_overrides: { draft: "override" } },
+      { instruction_overrides: {} },
+      { confirm_overrides: { draft: false } },
+      { confirm_overrides: {} },
+      { skip_confirm: true },
+      { skip_confirm: false },
+    ];
+    for (const extra of legacyPayloads) {
+      await assert.rejects(
+        () => owner.post("/api/v1/workflows/runs", { goal_text: "旧参数拒绝", steps: validSteps, ...extra }),
+        (e) => e.status === 400,
+        `应拒绝旧字段: ${JSON.stringify(extra)}`
+      );
+    }
+    assert.equal(rt.store.listWorkflowRuns({ limit: 50 }).length, 0);
+    assert.equal(rt.store.listTasks({ limit: 50 }).length, 0);
+
+    // 2) 历史运行仍保留并可读出 playbook_id / playbook_name，新显式运行不写模板绑定
+    const histRun = rt.store.createWorkflowRun({
+      id: "wf_legacy_hist",
+      context_id: "ctx_legacy_hist",
+      playbook_id: "content-pipeline",
+      playbook_name: "内容生产流水线",
+      title: "历史协作快照",
+      goal_text: "历史目标",
+      status: "completed",
+      steps: [{ key: "draft", name: "起草", agents: ["p1-a"] }],
+      step_states: [{ index: 0, key: "draft", name: "起草", status: "completed", round: 1, task_ids: [], all_task_ids: [] }],
+      final_summary: "历史成稿",
+    });
+    const histGet = await owner.getWorkflow(histRun.id);
+    assert.equal(histGet.run.playbook_id, "content-pipeline");
+    assert.equal(histGet.run.playbook_name, "内容生产流水线");
+
+    const freshStart = await owner.startWorkflow({
+      goal_text: "新显式多步协作",
+      steps: validSteps,
+    });
+    assert.equal(freshStart.workflow_run.playbook_id ?? null, null);
+    assert.equal(freshStart.workflow_run.playbook_name || "", "");
+  } finally {
+    await rt.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #243 PR2 契约: 交付绑定 review_ref、并发竞争、任务替换失效、不可修改门控、跳过保确认与长稿修改", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ah-test-243-pr2-"));
+  const rt = await startHubRuntime({
+    configDir: dir,
+    listen: "127.0.0.1:0",
+    env: { AH_API_TOKEN: "pr2_owner_tok" },
+    withDeviceDaemon: false,
+  });
+
+  try {
+    const owner = new GatewayClient(rt.url, { token: "pr2_owner_tok" });
+    const cA = await owner.post("/api/v1/agents", { id: "writer-a", name: "助手甲", platform: "generic-http", summary: "起草" });
+    const cB = await owner.post("/api/v1/agents", { id: "editor-b", name: "助手乙", platform: "generic-http", summary: "排版" });
+    const devScript = await owner.post("/api/v1/devices", { id: "script-box", name: "脚本宿主机" });
+    rt.store.createAgent({
+      id: "script-c",
+      name: "脚本丙",
+      kind: "device-worker",
+      device_id: "script-box",
+      role: "worker",
+      transport: "device-ws",
+      metadata: { worker_kind: "script", output_mode: "json" },
+    });
+    const clientA = new GatewayClient(rt.url, { token: cA.token });
+    const clientB = new GatewayClient(rt.url, { token: cB.token });
+    const clientScript = new GatewayClient(rt.url, { token: devScript.token });
+
+    // 1) 主验收故事 + 参数严格校验 + 并发竞争
+    const story = await owner.startWorkflow({
+      goal_text: "整理这份材料，待我确认草稿后再排版",
+      steps: [
+        { key: "draft", name: "起草", agents: ["writer-a"], instruction: "只生成草稿", confirm_after: true },
+        { key: "format", name: "排版", agents: ["editor-b"], instruction: "整理为 Markdown" },
+      ],
+    });
+    const storyId = story.workflow_run.id;
+    const longDraft = `草稿开头过长\n${"案例详情段落内容。".repeat(700)}\n草稿结尾保留案例`;
+    assert.ok(longDraft.length > 6000);
+    await claimAndComplete(clientA, "writer-a", { summary: "草稿 v1", text: longDraft });
+
+    const { ref: v1Ref, state: v1State } = await getReviewRef(owner, storyId, 0);
+    assert.equal(v1State.can_revise, true);
+
+    // 缺参数 / 非法 step_index / 空意见 / 旧覆盖参数一律 400 且无副作用、不落孤儿文件
+    const fileCountBefore = rt.store.db.prepare("SELECT COUNT(*) AS c FROM files").get().c;
+    for (const badBody of [
+      { review_ref: v1Ref, note: "缺 step_index" },
+      { step_index: 0, note: "缺 review_ref" },
+      { step_index: true, review_ref: v1Ref },
+      { step_index: " ", review_ref: v1Ref },
+      { step_index: [], review_ref: v1Ref },
+      { step_index: -1, review_ref: v1Ref },
+      { step_index: 9, review_ref: v1Ref },
+      { step_index: 0, review_ref: "" },
+      { step_index: 0, review_ref: v1Ref, force: true },
+      { step_index: 0, review_ref: v1Ref, target_step_index: 0 },
+      { step_index: 0, review_ref: v1Ref, agents: ["editor-b"] },
+    ]) {
+      await assert.rejects(
+        () => owner.post(`/api/v1/workflows/runs/${storyId}/confirm`, badBody),
+        (e) => e.status === 400,
+        `非法 confirm 请求应返回 400: ${JSON.stringify(badBody)}`
+      );
+    }
+    for (const badRevise of [
+      { step_index: 0, review_ref: v1Ref, feedback: "" },
+      { step_index: 0, review_ref: v1Ref, feedback: "   " },
+      { step_index: 0, feedback: "缺 ref" },
+      { review_ref: v1Ref, feedback: "缺 index" },
+      { step_index: 0, review_ref: v1Ref, feedback: "非法 force", force: true },
+      { step_index: 0, review_ref: v1Ref, feedback: "非法 target", target_step_index: 0 },
+      { step_index: 0, review_ref: v1Ref, feedback: "非法改派", agents: ["editor-b"] },
+    ]) {
+      await assert.rejects(
+        () => owner.post(`/api/v1/workflows/runs/${storyId}/revise`, badRevise),
+        (e) => e.status === 400,
+        `非法 revise 请求应返回 400: ${JSON.stringify(badRevise)}`
+      );
+    }
+    await assert.rejects(
+      () => owner.reviseWorkflow(storyId, { step_index: 0, review_ref: "wrong_stale_ref", feedback: "错误 ref" }),
+      (e) => e.status === 409
+    );
+    assert.equal(rt.store.db.prepare("SELECT COUNT(*) AS c FROM files").get().c, fileCountBefore, "409 冲突不得遗留孤儿交接文件");
+    assert.equal(rt.store.listTasks({ run_id: storyId, step_index: 1 }).length, 0);
+
+    // 原助手停用时 revise 必须拒绝且保留原交付可继续确认
+    await owner.patch("/api/v1/agents/writer-a", { enabled: false });
+    await assert.rejects(
+      () => owner.reviseWorkflow(storyId, { step_index: 0, review_ref: v1Ref, feedback: "助手停用期间修改" }),
+      (e) => e.status === 409
+    );
+    assert.equal((await owner.getWorkflow(storyId)).run.status, "waiting_confirm");
+    assert.equal((await owner.getWorkflow(storyId)).run.step_states[0].round, 1);
+    await owner.patch("/api/v1/agents/writer-a", { enabled: true });
+
+    // 超长原稿 revise：乙仍未接单，甲收到意见 + .md 交接附件（含原稿末尾）
+    await owner.reviseWorkflow(storyId, {
+      step_index: 0,
+      review_ref: v1Ref,
+      feedback: "缩短开头，保留案例",
+    });
+    assert.equal(rt.store.listTasks({ run_id: storyId, step_index: 1 }).length, 0, "修改期间下游乙不得接单");
+    const v2Claim = await clientA.claimNext("writer-a");
+    assert.match(v2Claim.task.input_text, /缩短开头，保留案例/);
+    const v2Handoff = (v2Claim.task.attachments || []).find((a) => /\.md$/i.test(a.name || ""));
+    assert.ok(v2Handoff, "超长原稿修改应附带 .md 交接附件");
+    const v2HandoffRes = await fetch(`${rt.url}/api/v1/files/${v2Handoff.id}`, {
+      headers: { Authorization: `Bearer ${cA.token}` },
+    });
+    assert.equal(v2HandoffRes.status, 200);
+    assert.ok((await v2HandoffRes.text()).includes("草稿结尾保留案例"));
+
+    await clientA.complete(v2Claim.task.id, { node_id: "writer-a", summary: "草稿 v2", text: "精简开头并保留完整案例。" });
+    await assert.rejects(
+      () => owner.confirmWorkflow(storyId, { step_index: 0, review_ref: v1Ref, note: "旧版确认应失效" }),
+      (e) => e.status === 409
+    );
+
+    const { ref: v2Ref } = await getReviewRef(owner, storyId, 0);
+    assert.notEqual(v2Ref, v1Ref);
+    // 并发重复确认同一版：恰好一个成功、一个 409，乙只收到一次排版任务
+    const raceConfirm = await Promise.allSettled([
+      owner.confirmWorkflow(storyId, { step_index: 0, review_ref: v2Ref, note: "确认 v2-A" }),
+      owner.confirmWorkflow(storyId, { step_index: 0, review_ref: v2Ref, note: "确认 v2-B" }),
+    ]);
+    assert.equal(raceConfirm.filter((r) => r.status === "fulfilled").length, 1);
+    assert.equal(raceConfirm.filter((r) => r.status === "rejected" && r.reason?.status === 409).length, 1);
+    const fmtTasks = rt.store.listTasks({ run_id: storyId, step_index: 1 });
+    assert.equal(fmtTasks.length, 1, "并发重复确认下游乙只能收到一次任务");
+    const fmtClaim = await clientB.claimNext("editor-b");
+    assert.match(fmtClaim.task.input_text, /精简开头并保留完整案例/);
+    await clientB.complete(fmtClaim.task.id, { node_id: "editor-b", summary: "排版完成", text: "# 最终排版稿" });
+    assert.equal((await owner.getWorkflow(storyId)).run.status, "completed");
+    assert.equal((await owner.get(`/api/v1/threads/${story.context_id}`)).thread.workflow_run.step_states[0].all_task_ids.length, 2);
+
+    // 2) 确认与修改竞争同一交付：恰好一个成功、一个 409
+    const raceWf = await owner.startWorkflow({
+      goal_text: "确认与修改竞争",
+      steps: [
+        { key: "s1", name: "起草", agents: ["writer-a"], confirm_after: true },
+        { key: "s2", name: "收尾", agents: ["editor-b"] },
+      ],
+    });
+    await claimAndComplete(clientA, "writer-a", { summary: "r1", text: "初稿" });
+    const { ref: raceRef } = await getReviewRef(owner, raceWf.workflow_run.id, 0);
+    const raceMixed = await Promise.allSettled([
+      owner.confirmWorkflow(raceWf.workflow_run.id, { step_index: 0, review_ref: raceRef, note: "批准" }),
+      owner.reviseWorkflow(raceWf.workflow_run.id, { step_index: 0, review_ref: raceRef, feedback: "重做" }),
+    ]);
+    assert.equal(raceMixed.filter((r) => r.status === "fulfilled").length, 1);
+    assert.equal(raceMixed.filter((r) => r.status === "rejected" && r.reason?.status === 409).length, 1);
+    await owner.cancelWorkflow(raceWf.workflow_run.id, "清理");
+
+    // 3) 轮次不变仅替换 task_id 时旧 review_ref 必须失效
+    const replaceWf = await owner.startWorkflow({
+      goal_text: "同轮替换 task_id 使 ref 失效",
+      steps: [{ key: "s1", name: "起草", agents: ["writer-a"], confirm_after: true }],
+    });
+    const origT = (await claimAndComplete(clientA, "writer-a", { summary: "初版", text: "版本 A" })).claimedTask;
+    const { ref: beforeReplaceRef, run: beforeReplaceRun } = await getReviewRef(owner, replaceWf.workflow_run.id, 0);
+    const clonedTask = rt.taskService.dispatchTasks({
+      fromNode: "owner",
+      to: ["writer-a"],
+      title: origT.title,
+      inputText: origT.input_text,
+      contextId: replaceWf.context_id,
+      runId: replaceWf.workflow_run.id,
+      stepIndex: 0,
+      source: "workflow",
+    }).tasks[0];
+    const clonedClaim = await clientA.claimTask(clonedTask.id);
+    await clientA.complete(clonedTask.id, {
+      node_id: "writer-a",
+      summary: "替换版",
+      text: "版本 B",
+      claim_token: clonedClaim.task.claim_token,
+    });
+    const nextStates = beforeReplaceRun.step_states.map((s, idx) =>
+      idx === 0 ? { ...s, task_ids: [clonedTask.id], all_task_ids: [...(s.all_task_ids || []), clonedTask.id] } : s
+    );
+    rt.store.updateWorkflowRun(replaceWf.workflow_run.id, { step_states: nextStates });
+    await assert.rejects(
+      () => owner.confirmWorkflow(replaceWf.workflow_run.id, { step_index: 0, review_ref: beforeReplaceRef, note: "旧 ref 应冲突" }),
+      (e) => e.status === 409
+    );
+    const { ref: afterReplaceRef } = await getReviewRef(owner, replaceWf.workflow_run.id, 0);
+    assert.notEqual(afterReplaceRef, beforeReplaceRef);
+    const confirmedReplace = await owner.confirmWorkflow(replaceWf.workflow_run.id, {
+      step_index: 0,
+      review_ref: afterReplaceRef,
+      note: "新 ref 确认",
+    });
+    assert.equal(confirmedReplace.workflow_run.status, "completed");
+
+    // 4) 不可修改步骤门控（多执行者、异构 branches、script、曾高危审批）can_revise=false 且 revise 拒绝，但 confirm 仍可用
+    const multiWf = await owner.startWorkflow({
+      goal_text: "多执行者不可一键修改",
+      steps: [{ key: "m", name: "并行", agents: ["writer-a", "editor-b"], confirm_after: true }],
+    });
+    await claimAndComplete(clientA, "writer-a", { summary: "a", text: "a" });
+    await claimAndComplete(clientB, "editor-b", { summary: "b", text: "b" });
+    const { ref: multiRef, state: multiSt } = await getReviewRef(owner, multiWf.workflow_run.id, 0);
+    assert.equal(multiSt.can_revise, false);
+    await assert.rejects(
+      () => owner.reviseWorkflow(multiWf.workflow_run.id, { step_index: 0, review_ref: multiRef, feedback: "拒绝并行修改" }),
+      (e) => e.status === 400 || e.status === 409
+    );
+    assert.equal((await owner.confirmWorkflow(multiWf.workflow_run.id, { step_index: 0, review_ref: multiRef, note: "确认并行" })).workflow_run.status, "completed");
+
+    const branchWf = await owner.startWorkflow({
+      goal_text: "异构分支不可一键修改",
+      steps: [
+        {
+          key: "br",
+          name: "异构",
+          confirm_after: true,
+          branches: [
+            { key: "b1", name: "甲", agent: "writer-a", instruction: "做甲" },
+            { key: "b2", name: "乙", agent: "editor-b", instruction: "做乙" },
+          ],
+        },
+      ],
+    });
+    await claimAndComplete(clientA, "writer-a", { summary: "b1", text: "b1" });
+    await claimAndComplete(clientB, "editor-b", { summary: "b2", text: "b2" });
+    const { ref: brRef, state: brSt } = await getReviewRef(owner, branchWf.workflow_run.id, 0);
+    assert.equal(brSt.can_revise, false);
+    await assert.rejects(
+      () => owner.reviseWorkflow(branchWf.workflow_run.id, { step_index: 0, review_ref: brRef, feedback: "拒绝异构修改" }),
+      (e) => e.status === 400 || e.status === 409
+    );
+    assert.equal((await owner.confirmWorkflow(branchWf.workflow_run.id, { step_index: 0, review_ref: brRef, note: "确认异构" })).workflow_run.status, "completed");
+
+    const scriptWf = await owner.startWorkflow({
+      goal_text: "脚本步骤不可一键修改",
+      steps: [{ key: "sc", name: "脚本", agents: ["script-c"], confirm_after: true }],
+    });
+    const scClaim = await clientScript.claimTask(scriptWf.tasks[0].id);
+    await clientScript.complete(scriptWf.tasks[0].id, {
+      node_id: "script-c",
+      summary: "sc ok",
+      text: "script output",
+      claim_token: scClaim.task.claim_token,
+    });
+    const { ref: scRef, state: scSt } = await getReviewRef(owner, scriptWf.workflow_run.id, 0);
+    assert.equal(scSt.can_revise, false);
+    await assert.rejects(
+      () => owner.reviseWorkflow(scriptWf.workflow_run.id, { step_index: 0, review_ref: scRef, feedback: "拒绝脚本修改" }),
+      (e) => e.status === 400 || e.status === 409
+    );
+    assert.equal((await owner.confirmWorkflow(scriptWf.workflow_run.id, { step_index: 0, review_ref: scRef, note: "确认脚本" })).workflow_run.status, "completed");
+
+    const authWf = await owner.startWorkflow({
+      goal_text: "曾高危审批步骤不可一键修改",
+      steps: [{ key: "au", name: "高危", agents: ["writer-a"], confirm_after: true, params: { require_approval: true } }],
+    });
+    await owner.decideApproval(authWf.tasks[0].id, { decision: "approve", note: "首次批准" });
+    await claimAndComplete(clientA, "writer-a", { summary: "au ok", text: "执行完成" });
+    const { ref: auRef, state: auSt } = await getReviewRef(owner, authWf.workflow_run.id, 0);
+    assert.equal(auSt.can_revise, false);
+    await assert.rejects(
+      () => owner.reviseWorkflow(authWf.workflow_run.id, { step_index: 0, review_ref: auRef, feedback: "拒绝高危重跑" }),
+      (e) => e.status === 400 || e.status === 409
+    );
+    assert.equal((await owner.confirmWorkflow(authWf.workflow_run.id, { step_index: 0, review_ref: auRef, note: "确认高危交付" })).workflow_run.status, "completed");
+
+    // 5) skipFailedAndContinue 遇到 confirm_after=true 不得跳过人工确认直接派下游
+    const skipPartialConfirm = await owner.startWorkflow({
+      goal_text: "部分失败跳过仍须等待确认",
+      steps: [
+        { key: "p", name: "并行采集", agents: ["writer-a", "editor-b"], confirm_after: true },
+        { key: "d", name: "下游整理", agents: ["writer-a"] },
+      ],
+    });
+    const spA = await clientA.claimNext("writer-a");
+    const spB = await clientB.claimNext("editor-b");
+    await clientA.complete(spA.task.id, { node_id: "writer-a", summary: "a ok", text: "甲的有效内容" });
+    await clientB.post(`/api/v1/tasks/${spB.task.id}/fail`, { node_id: "editor-b", error: "乙超时", retryable: false });
+    const skippedPartial = await owner.skipWorkflow(skipPartialConfirm.workflow_run.id, { note: "仅保留甲" });
+    assert.equal(skippedPartial.workflow_run.status, "waiting_confirm", "部分跳过遇 confirm_after 必须停在 waiting_confirm");
+    assert.equal(skippedPartial.workflow_run.step_states[0].status, "waiting_confirm");
+    assert.equal(skippedPartial.workflow_run.step_states[0].skipped_failed.length, 1);
+    assert.equal(rt.store.listTasks({ run_id: skipPartialConfirm.workflow_run.id, step_index: 1 }).length, 0, "未确认前不得直接派下游");
+    const { ref: spRef } = await getReviewRef(owner, skipPartialConfirm.workflow_run.id, 0);
+    await owner.confirmWorkflow(skipPartialConfirm.workflow_run.id, { step_index: 0, review_ref: spRef, note: "确认继续" });
+    assert.equal(rt.store.listTasks({ run_id: skipPartialConfirm.workflow_run.id, step_index: 1 }).length, 1);
+    await owner.cancelWorkflow(skipPartialConfirm.workflow_run.id, "清理");
+
+    const gateConfirm = await owner.startWorkflow({
+      goal_text: "门控拦截放行仍须等待确认",
+      steps: [
+        {
+          key: "g",
+          name: "门控检查",
+          agents: ["writer-a"],
+          confirm_after: true,
+          gate_rule: { source: "data", field: "score", op: "gte", value: 80, on_false: "pause" },
+        },
+        { key: "next", name: "后续", agents: ["editor-b"] },
+      ],
+    });
+    const gcClaim = await clientA.claimNext("writer-a");
+    await clientA.complete(gcClaim.task.id, { node_id: "writer-a", summary: "分数较低", text: "得分 50", data: { score: 50 } });
+    assert.equal((await owner.getWorkflow(gateConfirm.workflow_run.id)).run.status, "paused_error");
+    const skippedGate = await owner.skipWorkflow(gateConfirm.workflow_run.id, { note: "人工放行" });
+    assert.equal(skippedGate.workflow_run.status, "waiting_confirm", "门控暂停放行遇 confirm_after 必须先进入 waiting_confirm");
+    assert.equal(rt.store.listTasks({ run_id: gateConfirm.workflow_run.id, step_index: 1 }).length, 0);
+    await owner.cancelWorkflow(gateConfirm.workflow_run.id, "清理");
+
+    const emptyForceConfirm = await owner.startWorkflow({
+      goal_text: "空产出 force 不得自动批准 confirm_after",
+      steps: [
+        { key: "e", name: "起草", agents: ["writer-a"], confirm_after: true },
+        { key: "next", name: "后续", agents: ["editor-b"] },
+      ],
+    });
+    const efClaim = await clientA.claimNext("writer-a");
+    await clientA.post(`/api/v1/tasks/${efClaim.task.id}/fail`, { node_id: "writer-a", error: "失败", retryable: false });
+    try {
+      const skippedEmpty = await owner.skipWorkflow(emptyForceConfirm.workflow_run.id, { note: "强制跳过", force: true });
+      assert.equal(skippedEmpty.workflow_run.status, "waiting_confirm", "即使传 force 也不得跳过 confirm_after 直接派下游");
+    } catch (err) {
+      assert.ok(err.status === 400 || err.status === 409);
+    }
+    assert.equal(rt.store.listTasks({ run_id: emptyForceConfirm.workflow_run.id, step_index: 1 }).length, 0);
+    await owner.cancelWorkflow(emptyForceConfirm.workflow_run.id, "清理");
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });

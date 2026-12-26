@@ -416,12 +416,10 @@ test("5. max_retries: 0 与 timeout_sec 全链路透传（CLI / MCP / HTTP / Wor
         rt.url,
         "--token",
         "owner_tok",
-        "--playbook",
-        "research-synth",
         "--goal",
         "cli workflow",
-        "--step-agents",
-        '{"gather":["w1"],"synthesize":["lead"]}',
+        "--steps",
+        JSON.stringify([{ name: "gather", agents: ["w1"] }, { name: "synthesize", agents: ["lead"] }]),
         "--timeout",
         "1100",
         "--max-retries",
@@ -499,9 +497,8 @@ test("5. max_retries: 0 与 timeout_sec 全链路透传（CLI / MCP / HTTP / Wor
     }
 
     const mcpWf = await callMcpTool(leaderMcp, 4, "a2a_start_workflow", {
-      playbook_id: "research-synth",
       goal_text: "mcp workflow",
-      step_agents: { gather: ["w1"], synthesize: ["lead"] },
+      steps: [{ name: "gather", agents: ["w1"] }, { name: "synthesize", agents: ["lead"] }],
       timeout_sec: 1400,
       max_retries: 0,
     });

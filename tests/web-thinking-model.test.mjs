@@ -641,44 +641,23 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
     assert.equal("thinking_level" in calls[0].body, false, "多选提交不广播单个 thinking_level");
     assert.equal("model" in calls[0].body, false, "多选提交绝不能把单个 model 广播给多个 Agent");
 
-    // 2) 模板模式移除顶部硬编码五档 thinking_level
+    // 2) 旧 template 模式值自动回退到直接发任务，不再存在场景模板选择与保存入口
     resetDispatchModalState();
     setState({
       showDispatchModal: true,
       dispatchMode: "template",
-      dispatchPlaybookId: "pb1",
-      state: {
-        agents,
-        devices,
-        tasks: [],
-        playbooks: [
-          {
-            id: "pb1",
-            name: "测试模板",
-            steps: [{ key: "s1", name: "步骤1", mode: "single", default_agents: ["mac--claude"] }],
-          },
-        ],
-      },
+      state: { agents, devices, tasks: [] },
     });
     renderDispatchModal(root, async () => {});
-    assert.equal(root.innerHTML.includes('name="thinking_level"'), false, "M1: 模板模式不再渲染顶部五档思考枚举");
-    globalThis.FormData = class {
-      constructor() {
-        this.map = new Map([["goal_text", "模板目标"]]);
-      }
-      getAll() { return []; }
-      get(k) { return this.map.get(k) ?? null; }
-    };
-    await formEl.dispatch("submit");
-    assert.equal(calls[1].url, "/api/v1/workflows/runs");
-    assert.equal("thinking_level" in calls[1].body, false);
+    assert.equal(root.innerHTML.includes("data-select-playbook"), false, "不再渲染协作场景模板选择");
+    assert.equal(root.innerHTML.includes("save_as_playbook"), false, "不再渲染保存为模板");
 
-    // 3) 自定义模式移除顶部硬编码五档 thinking_level（仅保留步级思考选择）
+    // 3) 自定义多步模式移除顶部硬编码五档 thinking_level（仅保留步级思考选择），提交仅包含显式步骤且无旧字段
     resetDispatchModalState();
     setState({
       showDispatchModal: true,
       dispatchMode: "custom",
-      state: { agents, devices, tasks: [], playbooks: [] },
+      state: { agents, devices, tasks: [] },
     });
     const customNameEl = makeMockElement({ value: "第 1 步", attrs: { "data-custom-step-name": "0" } });
     const customInstrEl = makeMockElement({ value: "", attrs: { "data-custom-step-instr": "0" } });
@@ -699,6 +678,7 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
     };
     renderDispatchModal(root, async () => {});
     assert.equal(root.innerHTML.includes('name="thinking_level"'), false, "M1: 自定义模式不再渲染顶部五档思考枚举");
+    assert.equal(root.innerHTML.includes("chk-save-as-playbook"), false, "不再渲染存为常用模板");
     globalThis.FormData = class {
       constructor() {
         this.map = new Map([["goal_text", "自定义目标"]]);
@@ -707,8 +687,11 @@ test("Phase 3 Web: dispatch-modal 单选模型/思考等级联动、多选防广
       get(k) { return this.map.get(k) ?? null; }
     };
     await formEl.dispatch("submit");
-    assert.equal(calls[2].url, "/api/v1/workflows/runs");
-    assert.equal("thinking_level" in calls[2].body, false);
+    assert.equal(calls[1].url, "/api/v1/workflows/runs");
+    assert.equal("thinking_level" in calls[1].body, false);
+    assert.equal("playbook_id" in calls[1].body, false);
+    assert.equal("step_agents" in calls[1].body, false);
+    assert.equal("skip_steps" in calls[1].body, false);
   } finally {
     globalThis.fetch = prevFetch;
     globalThis.document = prevDocument;

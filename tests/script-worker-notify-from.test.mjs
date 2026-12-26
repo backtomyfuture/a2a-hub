@@ -15,9 +15,9 @@ import { ExternalNotifier } from "../src/core/notifier.mjs";
 import {
   evaluateNotifyRule,
   extractNotifyBarkGroup,
-  normalizeGateRule,
   normalizeNotifyRule,
-} from "../src/core/playbooks.mjs";
+} from "../src/core/notification-rules.mjs";
+import { normalizeGateRule } from "../src/core/gate-rules.mjs";
 import {
   parseScriptInputFromRef,
   validateScriptInputs,
@@ -390,7 +390,7 @@ test("P0-3: Web schedule-form preserves steps[].inputs & $from, renders script c
   };
   const aiAg = { id: "muse", name: "Muse", kind: "agent", role: "leader", enabled: true, online: true };
 
-  setState({ state: { hub_timezone: "Asia/Shanghai", agents: [scriptAg, aiAg], devices: [], schedules: [], playbooks: [] } });
+  setState({ state: { hub_timezone: "Asia/Shanghai", agents: [scriptAg, aiAg], devices: [], schedules: [] } });
 
   try {
     // 1) 编辑既有模板：steps[].inputs（含静态与 $from）与单条 notify_rule 无损往返
@@ -557,8 +557,8 @@ console.log(JSON.stringify({
   };
 
   try {
-    // MCP 工具总数保持 20（含 M1 新增 a2a_report）
-    assert.equal(MCP_TOOL_REGISTRY.length, 20);
+    // MCP 工具总数保持 19（含 M1 新增 a2a_report）
+    assert.equal(MCP_TOOL_REGISTRY.length, 19);
 
     const devRes = await apiCall("POST", "/api/v1/devices", { id: "mba", name: "MacBook Air" });
     assert.equal(devRes.status, 201);
@@ -1331,7 +1331,7 @@ test("Regression P2-3 & P2-5: schedule-form preserves explicit empty-string inpu
     },
   };
   const ai1 = { id: "muse", name: "Muse", kind: "agent", role: "leader", enabled: true, online: true };
-  setState({ state: { hub_timezone: "Asia/Shanghai", agents: [s1, ai1], devices: [], schedules: [], playbooks: [] } });
+  setState({ state: { hub_timezone: "Asia/Shanghai", agents: [s1, ai1], devices: [], schedules: [] } });
 
   try {
     // P2-3: existing.inputs 显式为 "" 时往返编辑（含 DOM 同步）保留 ""，而未配置的 note 不被塞入 ""
@@ -1409,7 +1409,7 @@ test("Regression P2-3 & P2-5: schedule-form preserves explicit empty-string inpu
         return [];
       },
     };
-    bindHubFormEvents(mockRoot, draft, { agents: [s1, ai1], devices: [], playbooks: [] });
+    bindHubFormEvents(mockRoot, draft, { agents: [s1, ai1], devices: [] });
 
     // 先触发一次 DOM 同步（如用户未改 date 直接改 shift），验证显式 "" 保留且 note 未被写入
     await domShiftSelect.dispatch("change");

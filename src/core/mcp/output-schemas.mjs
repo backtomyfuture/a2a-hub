@@ -1,4 +1,4 @@
-// 与 executeMcpTool 实际返回对齐的 MCP outputSchema（20 个工具）。
+// 与 executeMcpTool 实际返回对齐的 MCP outputSchema（19 个工具）。
 // 只描述契约，不改变字段名或业务语义；保留顶层必填字段与核心类型约束，精简嵌套树体积以降低 tools/list Token 开销。
 
 // JSON Schema 默认允许附加字段，省略冗余的 additionalProperties: true 以节省 tools/list wire 体积。
@@ -100,12 +100,6 @@ export const MCP_OUTPUT_SCHEMAS = {
     dropped_attachments: { type: "number" },
     dropped_attachment_names: { type: "array", items: { type: "string" } },
   }, ["ok", "context_id", "tasks"]),
-
-  a2a_list_playbooks: objectOpen({
-    ok: { type: "boolean" },
-    count: { type: "number" },
-    playbooks: { type: "array", items: objectOpen({ id: { type: "string" } }, ["id"]) },
-  }, ["ok", "count", "playbooks"]),
 
   a2a_start_workflow: objectOpen({
     ok: { type: "boolean" },

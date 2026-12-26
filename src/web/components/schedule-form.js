@@ -5,7 +5,7 @@ import {
   humanToCron,
   previewNextRunText,
 } from "../cron-human.js";
-import { isEn, localizeHubSystemText, localizePlaybook, tr } from "../i18n.js";
+import { isEn, localizeHubSystemText, tr } from "../i18n.js";
 import { uiIcon } from "../icons.js";
 import { store } from "../state.js";
 import {
@@ -22,7 +22,7 @@ import {
   showToast,
   sortAgentsForDisplay,
 } from "../utils.js";
-import { pickSuggestedStepAgents, renderAgentPills } from "./agent-picker.js";
+import { renderAgentPills } from "./agent-picker.js";
 
 export const MAX_HUB_SCHEDULE_STEPS = 6;
 
@@ -1194,7 +1194,7 @@ export function renderHubCoordinatorSection(draft, agents = []) {
   `;
 }
 
-export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
+export function renderHubStepsEditor(draft, agents, _devices) {
   void _devices;
   const steps = Array.isArray(draft.steps) && draft.steps.length ? draft.steps : [makeEmptyStep()];
   const atLimit = steps.length >= MAX_HUB_SCHEDULE_STEPS;
@@ -1215,19 +1215,6 @@ export function renderHubStepsEditor(draft, agents, _devices, playbooks = []) {
               ? `1–${MAX_HUB_SCHEDULE_STEPS} sequential steps; select multiple agents in one step to run in parallel`
               : `1~${MAX_HUB_SCHEDULE_STEPS} 步顺序执行；同一步选多位即自动并行`
         }</span>
-        ${
-          !coordOn && Array.isArray(playbooks) && playbooks.length
-            ? `<select data-sch-import-playbook class="sch-import-select" title="${tr("从协作模板预填步骤", "Prefill steps from a playbook")}">
-                <option value="">${tr("从协作模板导入步骤...", "Import steps from playbook...")}</option>
-                ${playbooks
-                  .map((pb) => {
-                    const lpb = localizePlaybook(pb);
-                    return `<option value="${escapeHtml(lpb.id)}">${escapeHtml(lpb.icon || "✨")} ${escapeHtml(lpb.name)} (${en ? `${(lpb.steps || []).length} steps` : `${(lpb.steps || []).length} 步`})</option>`;
-                  })
-                  .join("")}
-              </select>`
-            : ""
-        }
       </div>
 
       <div class="stack-sm">
@@ -1592,9 +1579,8 @@ export function summarizeHubAdvancedConfig(draft, agents = []) {
 }
 
 // 问题 3「谁来做」：单步时直接渲染助手选择与快捷命令参数（必填项就地展示）；多步时仅展示摘要，避免重复 DOM 控件。
-export function renderHubWhoSection(draft, agents = [], _devices = [], playbooks = []) {
+export function renderHubWhoSection(draft, agents = [], _devices = []) {
   void _devices;
-  void playbooks;
   const steps = Array.isArray(draft?.steps) && draft.steps.length ? draft.steps : [makeEmptyStep()];
   const sortedAgents = sortAgentsForDisplay(agents);
   const agentMap = new Map(sortedAgents.map((a) => [a.id, a]));
@@ -1644,10 +1630,10 @@ export function renderHubWhoSection(draft, agents = [], _devices = [], playbooks
 }
 
 // 高级区「步骤与模型」：单步时只渲染第 1 步扩展项（零重复控件）；多步时渲染完整步骤编辑器。
-export function renderHubStepExtrasOrFullEditor(draft, agents = [], devices = [], playbooks = []) {
+export function renderHubStepExtrasOrFullEditor(draft, agents = [], devices = []) {
   const steps = Array.isArray(draft?.steps) && draft.steps.length ? draft.steps : [makeEmptyStep()];
   if (steps.length > 1) {
-    return renderHubStepsEditor(draft, agents, devices, playbooks);
+    return renderHubStepsEditor(draft, agents, devices);
   }
   const st = steps[0];
   const sortedAgents = sortAgentsForDisplay(agents);
@@ -1670,19 +1656,6 @@ export function renderHubStepExtrasOrFullEditor(draft, agents = [], devices = []
             ? tr("负责人异步协作模式（由第 1 步总管自行拆分）", "Leader autonomous mode (Step 1 leader delegates tasks)")
             : tr("当前为单步任务；如需多步协作、指定模型或校验回执格式可在此配置", "Single-step task; configure multi-step workflows, custom models, or receipt schemas here")
         }</span>
-        ${
-          !coordOn && Array.isArray(playbooks) && playbooks.length
-            ? `<select data-sch-import-playbook class="sch-import-select" title="${tr("从协作模板预填步骤", "Prefill steps from a playbook")}">
-                <option value="">${tr("从协作模板导入步骤...", "Import steps from playbook...")}</option>
-                ${playbooks
-                  .map((pb) => {
-                    const lpb = localizePlaybook(pb);
-                    return `<option value="${escapeHtml(lpb.id)}">${escapeHtml(lpb.icon || "✨")} ${escapeHtml(lpb.name)} (${en ? `${(lpb.steps || []).length} steps` : `${(lpb.steps || []).length} 步`})</option>`;
-                  })
-                  .join("")}
-              </select>`
-            : ""
-        }
       </div>
 
       <label class="field">
@@ -1910,7 +1883,7 @@ export function renderHubNotifyRuleDetails(draft) {
   `;
 }
 
-export function renderHubAdvancedWorkspace(draft, { agents = [], devices = [], playbooks = [], isCreate = false } = {}) {
+export function renderHubAdvancedWorkspace(draft, { agents = [], devices = [], isCreate = false } = {}) {
   const { summaryText } = summarizeHubAdvancedConfig(draft, agents);
   const secs = draft?.advSections || {};
   const isEvent = draft?.triggerMode === "event";
@@ -1933,7 +1906,7 @@ export function renderHubAdvancedWorkspace(draft, { agents = [], devices = [], p
             <span class="muted" style="font-size:11px;font-weight:400">${stepsCount > 1 ? (en ? `${stepsCount} steps` : `${stepsCount} 个步骤`) : tr("单步扩展 / 升级多步", "Single-step options / Multi-step")}</span>
           </summary>
           <div class="auto-adv-sub-body" data-sch-steps-slot>
-            ${renderHubStepExtrasOrFullEditor(draft, agents, devices, playbooks)}
+            ${renderHubStepExtrasOrFullEditor(draft, agents, devices)}
           </div>
         </details>
 
@@ -2193,7 +2166,7 @@ export function renderHubAdvancedDetails(draft, { isCreate = false } = {}) {
   `;
 }
 
-export function bindHubFormEvents(root, draft, { agents = [], devices = [], playbooks = [], isCreate = false } = {}) {
+export function bindHubFormEvents(root, draft, { agents = [], devices = [], isCreate = false } = {}) {
   if (!root || typeof root.querySelector !== "function") return;
 
   const updatePreviewOnly = () => {
@@ -2723,7 +2696,7 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
   const rerenderWhoSection = () => {
     const whoSlot = root.querySelector("[data-sch-who-slot]");
     if (!whoSlot) return;
-    whoSlot.innerHTML = renderHubWhoSection(draft, effectiveAgents, devices, playbooks);
+    whoSlot.innerHTML = renderHubWhoSection(draft, effectiveAgents, devices);
     bindWhoSlotEvents();
   };
 
@@ -2740,8 +2713,8 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
     const slot = root.querySelector("[data-sch-steps-slot]");
     if (slot) {
       slot.innerHTML = hasSplitWho
-        ? renderHubStepExtrasOrFullEditor(draft, effectiveAgents, devices, playbooks)
-        : renderHubStepsEditor(draft, effectiveAgents, devices, playbooks);
+        ? renderHubStepExtrasOrFullEditor(draft, effectiveAgents, devices)
+        : renderHubStepsEditor(draft, effectiveAgents, devices);
       bindStepsEvents({ bindWhoInSteps: !hasSplitWho || draft.steps.length > 1 });
     }
     rerenderCoordinatorSection();
@@ -2753,31 +2726,6 @@ export function bindHubFormEvents(root, draft, { agents = [], devices = [], play
   const bindStepsEvents = ({ bindWhoInSteps = true } = {}) => {
     const hasSplitWho = Boolean(root.querySelector("[data-sch-who-slot]"));
     const stepScope = root.querySelector("[data-sch-steps-slot]") || root;
-
-    root.querySelector("[data-sch-import-playbook]")?.addEventListener("change", (e) => {
-      const pbId = String(e.target?.value || "").trim();
-      const rawPb = pbId ? playbooks.find((p) => p.id === pbId) : null;
-      const pb = rawPb ? localizePlaybook(rawPb) : null;
-      if (!pb || !Array.isArray(pb.steps) || !pb.steps.length) return;
-      const suggested = pickSuggestedStepAgents(pb);
-      draft.steps = pb.steps.slice(0, MAX_HUB_SCHEDULE_STEPS).map((st) =>
-        normalizeDraftStep({
-          name: st.name || "",
-          agents: Array.isArray(suggested[st.key]) && suggested[st.key].length ? suggested[st.key] : (st.default_agents || []),
-          instruction: st.instruction || "",
-          gate: Boolean(st.gate),
-          model: st.model || "",
-          thinking_level: st.thinking_level || "",
-        })
-      );
-      if (draft.steps.length > 1) {
-        draft.advOpen = true;
-        if (draft.advSections) draft.advSections.steps = true;
-        openDetailsEl(root.querySelector("[data-sch-adv-root]"));
-        openDetailsEl(root.querySelector('[data-sch-adv-section="steps"]'));
-      }
-      rerenderStepsEditor();
-    });
 
     root.querySelector("[data-sch-add-step]")?.addEventListener("click", () => {
       syncStepsFromDom();

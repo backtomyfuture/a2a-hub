@@ -769,15 +769,14 @@ test("模块 4 (#73 阶段 B): OAuth 控制端 clientInfo.name 采集、设置�
   }
 });
 
-test("模块 6 (#67): 全部 20 个 MCP 工具 annotations 与 outputSchema 逐项语义对齐", () => {
-  assert.equal(MCP_TOOL_REGISTRY.length, 20);
-  assert.equal(Object.keys(MCP_OUTPUT_SCHEMAS).length, 20);
+test("模块 6 (#67): 全部 19 个 MCP 工具 annotations 与 outputSchema 逐项语义对齐", () => {
+  assert.equal(MCP_TOOL_REGISTRY.length, 19);
+  assert.equal(Object.keys(MCP_OUTPUT_SCHEMAS).length, 19);
 
   const byName = new Map(MCP_TOOL_REGISTRY.map((e) => [e.tool.name, e.tool]));
 
   const readOnlyTools = [
     "a2a_list_agents",
-    "a2a_list_playbooks",
     "a2a_list_threads",
     "a2a_get_thread",
     "a2a_inspect",

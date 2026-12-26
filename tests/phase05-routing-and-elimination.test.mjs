@@ -12,11 +12,9 @@ import { saveConfigJson } from "../src/core/config.mjs";
 import { CoordinatorService } from "../src/core/coordinator-service.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import {
-  BUILTIN_PLAYBOOKS,
   evaluateGateRule,
   normalizeGateRule,
-  suggestAgentsForPlaybook,
-} from "../src/core/playbooks.mjs";
+} from "../src/core/gate-rules.mjs";
 import {
   CapabilityTelemetry,
   classifyTaskCategory,
@@ -381,13 +379,6 @@ test("5.2 CapabilityTelemetry 三维分桶、actual_model 回补与选路接线"
     assert.match(guide, /实测\[coding\]: 成功率100%\/p50=.*\/p95=.* \(n=3\)/);
     assert.match(guide, /队列:\s*1/);
 
-    // 验证 suggestAgentsForPlaybook 避开类别退化的 w-split（尽管全局上 w-split 刚跑了 4 次成功看似 healthy！）
-    const featureDev = BUILTIN_PLAYBOOKS.find((p) => p.id === "feature-dev");
-    const suggested = suggestAgentsForPlaybook(featureDev, [
-      { ...pubSplit, online: true, enabled: true, created_at: 100 },
-      { ...pubList.find((a) => a.id === "w-coder"), online: true, enabled: true, created_at: 200, queue_depth: 0 },
-    ]);
-    assert.deepEqual(suggested.code, ["w-coder"], "Playbook coding 步应避开 coding 类别退化的 w-split");
   } finally {
     await rt.stop();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -815,7 +806,7 @@ test("5.4 对抗审查回归（远端代理必重拉起、data 回执与精准 g
   );
 
   // 5) P2-5 & P3-1 & P3-2: 菱形 DAG 打回 B 时不复活被 A 门控跳过的 C；retryStep 与 skipFailedAndContinue 清理过时 gate_rule_result；effective_steps 暴露 gate_rule
-  const { dir, rt } = await makeTempHub("ah-p5-dag-reg-");
+  const { dir, rt, owner } = await makeTempHub("ah-p5-dag-reg-");
   try {
     rt.store.createAgent({ id: "scout-a", name: "A", role: "worker", platform: "generic" });
     rt.store.createAgent({ id: "worker-b", name: "B", role: "worker", platform: "generic" });
@@ -843,7 +834,7 @@ test("5.4 对抗审查回归（远端代理必重拉起、data 回执与精准 g
     const sch = listed.find((s) => s.name === "eff-gate");
     assert.deepEqual(sch?.effective_steps?.[0]?.gate_rule?.op, "gt", "effective_steps 应透出 gate_rule");
 
-    // 5b) 菱形 DAG: A gate 跳过 C，B waiting_confirm 后被 sendBackStep(B) 打回 -> C 保持 skipped 且永不派发
+    // 5b) 菱形 DAG: A gate 跳过 C，B waiting_confirm 后被 reviseStep(B) 打回 -> C 保持 skipped 且永不派发
     const dStart = rt.workflowService.startRun({
       goalText: "diamond sendback gate guard",
       steps: [
@@ -864,12 +855,14 @@ test("5.4 对抗审查回归（远端代理必重拉起、data 回执与精准 g
     assert.equal(beforeSendBack.status, "waiting_confirm");
     assert.equal(beforeSendBack.step_states[2].status, "skipped");
 
-    const sb = rt.workflowService.sendBackStep(dStart.workflow_run.id, { targetStepIndex: 1, feedback: "redo B" });
+    const url = `/api/v1/workflows/runs/${dStart.workflow_run.id}`;
+    const review = async () => ({ step_index: 1, review_ref: (await owner.get(url)).run.step_states[1].review_ref });
+    const sb = await owner.post(url + "/revise", { ...await review(), feedback: "redo B" });
     assert.equal(sb.workflow_run.step_states[2].status, "skipped", "打回 B 不得复活已被 A 门控跳过的 C");
     const tB2 = sb.tasks[0];
     const cB2 = rt.taskService.claimTaskById(tB2.id, { claimant: "worker-b" });
     rt.taskService.complete(tB2.id, { actorId: "worker-b", claimToken: cB2.claim_token, summary: "b2", text: "b2" });
-    const confirmed = rt.workflowService.confirmStep(dStart.workflow_run.id, { note: "ok" });
+    const confirmed = await owner.post(url + "/confirm", { ...await review(), note: "ok" });
     assert.equal(confirmed.workflow_run.status, "completed");
     assert.equal(confirmed.workflow_run.step_states[2].status, "skipped");
     assert.equal(confirmed.workflow_run.step_states[2].task_ids.length, 0, "C 绝不能被错误派发");

@@ -53,7 +53,7 @@ HTTP 网关在 `src/server/http-server.mjs` 负责鉴权注入、Accept 矩阵�
 | `devices` | 电脑节点：平台、出站传输方式、并发上限、设备 Token 哈希 |
 | `agents` | 总管 / 执行员 / OAuth 控制端（`kind='controller'`）：角色、平台模板、Webhook、Agent Token 哈希、所属电脑 |
 | `tasks` | A2A 任务：`context_id`、`from_node`、目标 Agent、八态、回执、租约、序号 |
-| `playbooks` | 协作场景模板（内置 + 自定义步骤） |
+| `playbooks` | 历史协作模板，仅供[离线导出](workflow-upgrade.md) |
 | `workflow_runs` | 一次多步协作流的进度、步骤状态与结论 |
 | `messages` | 只追加的任务/线程消息；审批决定强制锁定 `from_node = "owner"` |
 | `schedules` | 双模式定时（`hub` 中台派发 / `edge` 外部打卡） |

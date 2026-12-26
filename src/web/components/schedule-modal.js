@@ -39,9 +39,8 @@ let edgeDraft = {
 
 export function resetScheduleModalState(mode = "hub", prefill = null) {
   const agents = store.state?.agents || [];
-  const playbooks = store.state?.playbooks || [];
   if (mode === "hub") {
-    modalDraft = createHubFormDraft({ existing: null, prefill, agents, playbooks });
+    modalDraft = createHubFormDraft({ existing: null, prefill, agents });
   } else {
     const externalFirst = [...agents].sort((a, b) => (a.kind === "device-worker" ? 1 : 0) - (b.kind === "device-worker" ? 1 : 0));
     edgeDraft = {
@@ -64,7 +63,6 @@ export function renderScheduleModal(root, refreshFn) {
 
   const agents = store.state?.agents || [];
   const devices = store.state?.devices || [];
-  const playbooks = store.state?.playbooks || [];
   const closeModal = () => {
     modalDraft = null;
     setState({ showScheduleModal: null, scheduleModalPrefill: null });
@@ -76,7 +74,6 @@ export function renderScheduleModal(root, refreshFn) {
         existing: null,
         prefill: store.scheduleModalPrefill || null,
         agents,
-        playbooks,
       });
     }
     const draft = modalDraft;
@@ -116,7 +113,7 @@ export function renderScheduleModal(root, refreshFn) {
 
             <div class="sch-wizard-step">
               <div class="sch-wizard-title"><span class="sch-step-num">3</span> ${tr("谁来做", "Who")}</div>
-              <div data-sch-who-slot>${renderHubWhoSection(draft, agents, devices, playbooks)}</div>
+              <div data-sch-who-slot>${renderHubWhoSection(draft, agents, devices)}</div>
             </div>
 
             <div class="sch-wizard-step" style="border-bottom:none;padding-bottom:2px">
@@ -124,7 +121,7 @@ export function renderScheduleModal(root, refreshFn) {
               <div data-sch-notify-quick-slot>${renderHubNotifyQuickSection(draft)}</div>
             </div>
 
-            ${renderHubAdvancedWorkspace(draft, { agents, devices, playbooks, isCreate: true })}
+            ${renderHubAdvancedWorkspace(draft, { agents, devices, isCreate: true })}
 
             <div class="error-banner auto-form-error-banner hidden" role="alert" data-sch-form-error></div>
 
@@ -146,7 +143,7 @@ export function renderScheduleModal(root, refreshFn) {
     bindBackdropClose(root.querySelector("[data-modal-backdrop]"), closeModal);
     root.querySelector("#sch-modal-close")?.addEventListener("click", closeModal);
     root.querySelector("#sch-modal-cancel")?.addEventListener("click", closeModal);
-    bindHubFormEvents(root, draft, { agents, devices, playbooks, isCreate: true });
+    bindHubFormEvents(root, draft, { agents, devices, isCreate: true });
 
     root.querySelector("#sch-modal-hub-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();

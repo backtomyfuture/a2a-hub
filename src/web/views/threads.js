@@ -6,7 +6,7 @@ import { resetScheduleModalState } from "../components/schedule-modal.js";
 import { bindTaskActionEvents } from "../components/task-actions.js";
 import { renderThreadListBody, renderThreadListSidebar } from "../components/thread-list.js";
 import { renderThreadDetailView } from "../components/thread-process.js";
-import { bindWorkflowActionEvents } from "../components/workflow-actions.js";
+import { bindWorkflowActionEvents, updateWorkflowActionDisabledState } from "../components/workflow-actions.js";
 import { isEn, tr } from "../i18n.js";
 import { setState, store } from "../state.js";
 import {
@@ -1037,8 +1037,7 @@ export function stripCoordinatorProtocolNoise(rawText, task = null) {
 }
 
 // 保持既有公共导出契约：从协作记录提取定时任务预填参数
-export function extractSchedulePrefillFromThread(detail, _playbooks = []) {
-  void _playbooks;
+export function extractSchedulePrefillFromThread(detail) {
   if (!detail) return null;
   const coord = detail.coordinator || (Array.isArray(detail.coordinators) ? detail.coordinators[detail.coordinators.length - 1] : null);
   const wf = detail.workflow_run || (Array.isArray(detail.workflow_runs) ? detail.workflow_runs[0] : null) || null;
@@ -1848,6 +1847,7 @@ export function renderThreadsView(container, refreshFn, { reentered = false } = 
   `;
 
   restoreInteractionSnapshot(container, snap);
+  updateWorkflowActionDisabledState(container, { prefix: "wf", pollConnected: store.pollConnected });
   bindSidebarEvents(container, refreshFn);
   container.querySelector("[data-retry-load-thread]")?.addEventListener("click", () => {
     detailErrorState = { contextId: "", message: "" };
@@ -2355,7 +2355,7 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
 
   container.querySelector("[data-thread-make-schedule]")?.addEventListener("click", () => {
     openMenuContextId = "";
-    const prefill = extractSchedulePrefillFromThread(detail, store.state?.playbooks || []);
+    const prefill = extractSchedulePrefillFromThread(detail);
     if (!prefill) return;
     resetScheduleModalState("hub", prefill);
     setState({ showScheduleModal: "hub", scheduleModalPrefill: prefill });

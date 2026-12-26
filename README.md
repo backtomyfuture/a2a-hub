@@ -40,6 +40,8 @@
 
 ---
 
+[Upgrading saved workflows](docs/workflow-upgrade.md)
+
 ## Why a2a-hub?
 
 | Dimension | `a2a-hub` | Code-First Frameworks (LangGraph / CrewAI / AutoGen) |
@@ -152,7 +154,7 @@ Single SQLite WAL database (14 tables + FTS5), `BEGIN IMMEDIATE` state transitio
 ## Roadmap
 
 - **Multi-language Web Console UI** (English / Simplified Chinese switcher)
-- **Expanded Playbook & DAG Templates** for autonomous code review, research, and release pipelines
+- **DAG workflows** for autonomous code review and research
 - **Pluggable Approval & Alert Channels** (Slack, Discord, Telegram interactive approvals alongside Feishu & one-time links)
 
 ## Contributing

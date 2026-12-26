@@ -582,7 +582,7 @@ test("Phase 2.4: summarize_by 停止串染 thinking_level & relayFromTask 透传
   }
 });
 
-test("Phase 2.5: Workflow L1/L2/L3 决策保真（线性 3 步 + sendBack + 3 层 DAG 跨层祖先与 confirm_note 保真）", async () => {
+test("Phase 2.5: Workflow L1/L2/L3 决策保真（线性 3 步 + revise + 3 层 DAG 跨层祖先与 confirm_note 保真）", async () => {
   const dir = makeTempDir("ah-p2-l1l2l3-");
   const rt = await startHubRuntime({
     configDir: dir,
@@ -623,7 +623,10 @@ test("Phase 2.5: Workflow L1/L2/L3 决策保真（线性 3 步 + sendBack + 3 �
     });
 
     const confirmNoteText = "严禁引入外部依赖，采用方案B";
-    await owner.confirmWorkflow(runId, { note: confirmNoteText });
+    const review = async (id, index) => ({
+      step_index: index, review_ref: (await owner.getWorkflow(id)).run.step_states[index].review_ref,
+    });
+    await owner.confirmWorkflow(runId, { ...await review(runId, 0), note: confirmNoteText });
 
     // 第 2 步 code 拿到 plan 产出、step_1_handoff.md 与 confirm_note
     const clCode1 = await cCode.claimNext("wf-code");
@@ -675,22 +678,22 @@ test("Phase 2.5: Workflow L1/L2/L3 决策保真（线性 3 步 + sendBack + 3 �
       "L2 消费 transfer 后绝不应把 code 冗长原始正文展开到 verify"
     );
 
-    // 验证打回 code 重做时，step_states[0].confirm_note 依然在 L1 保真不丢失
+    // 验证打回 verify 重做时，step_states[0].confirm_note 依然在 L1 保真不丢失
     await cVerify.complete(clVerify1.task.id, {
       summary: "发现边界条件待补测",
       text: "请补充空值回归测试",
       claim_token: clVerify1.task.claim_token,
     });
-    await owner.sendBackWorkflow(runId, { target_step_index: 1, feedback: "请补充空值用例" });
+    await owner.reviseWorkflow(runId, { ...await review(runId, 2), feedback: "请补充空值用例" });
     const wfAfterSendBack = (await owner.getWorkflow(runId)).run;
     assert.equal(
-      wfAfterSendBack.step_states[1].feedback,
+      wfAfterSendBack.step_states[2].feedback,
       "请补充空值用例",
-      "P1-2: sendBack 后 step_states[idx].feedback 必须持久保留，不得被覆盖清空"
+      "P1-2: revise 后 step_states[idx].feedback 必须持久保留，不得被覆盖清空"
     );
-    const clCode2 = await cCode.claimNext("wf-code");
-    assert.ok(clCode2.task.input_text.includes("请补充空值用例"));
-    assert.ok(clCode2.task.input_text.includes(confirmNoteText), "退回 code 重做时仍必须保留第 1 步的 confirm_note");
+    const clVerify2 = await cVerify.claimNext("wf-verify");
+    assert.ok(clVerify2.task.input_text.includes("请补充空值用例"));
+    assert.ok(clVerify2.task.input_text.includes(confirmNoteText), "退回 verify 重做时仍必须保留第 1 步的 confirm_note");
 
     // P1-3 回归：跨上下文 .md 回执附件不得泄露文件名或 URI 进下游 L1 prompt
     const foreignTask = (await owner.dispatchTask({ to: "wf-plan", input_text: "foreign task" })).tasks[0];
@@ -763,7 +766,7 @@ test("Phase 2.5: Workflow L1/L2/L3 决策保真（线性 3 步 + sendBack + 3 �
       claim_token: clDagA.task.claim_token,
     });
     const dagConfirmNote = "DAG 机主批注：禁止修改公共导出签名";
-    await owner.confirmWorkflow(dagRunId, { note: dagConfirmNote });
+    await owner.confirmWorkflow(dagRunId, { ...await review(dagRunId, 0), note: dagConfirmNote });
 
     const clDagB = await cCode.claimNext("wf-code");
     await cCode.complete(clDagB.task.id, {

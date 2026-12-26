@@ -608,11 +608,7 @@ export class GatewayClient {
     });
   }
 
-  // ---- Playbooks & Workflows ----
-
-  listPlaybooks() {
-    return this.get("/api/v1/playbooks");
-  }
+  // ---- Workflows ----
 
   listWorkflows(params = {}) {
     const qs = new URLSearchParams();
@@ -631,16 +627,22 @@ export class GatewayClient {
     return this.post("/api/v1/workflows/runs", payload);
   }
 
-  confirmWorkflow(runId, noteOrOpts = "") {
-    const note =
-      typeof noteOrOpts === "object" && noteOrOpts !== null
-        ? String(noteOrOpts.note ?? "")
-        : String(noteOrOpts ?? "");
-    return this.post(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/confirm`, { note });
+  confirmWorkflow(runId, payload = {}) {
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+      throw new Error("confirmWorkflow 参数必须为对象 { step_index, review_ref, note? }");
+    }
+    const body = { ...payload };
+    if (body.note === undefined) body.note = "";
+    return this.post(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/confirm`, body);
   }
 
-  sendBackWorkflow(runId, payload = {}) {
-    return this.post(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/send-back`, payload);
+  reviseWorkflow(runId, payload = {}) {
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+      throw new Error("reviseWorkflow 参数必须为对象 { step_index, review_ref, feedback }");
+    }
+    const body = { ...payload };
+    if (body.feedback === undefined) body.feedback = "";
+    return this.post(`/api/v1/workflows/runs/${encodeURIComponent(runId)}/revise`, body);
   }
 
   retryWorkflow(runId) {

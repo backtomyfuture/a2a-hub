@@ -256,26 +256,10 @@ const LEADER_TOOLS = [
     },
   },
   {
-    name: "a2a_list_playbooks",
-    description: "查协作模板与推荐Agent",
-    annotations: {
-      title: "查看协作场景模板",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-  },
-  {
     name: "a2a_start_workflow",
-    description: "按playbook_id或steps发起多步协作",
+    description: "按显式steps发起多步协作",
     annotations: {
-      title: "发起场景协作流程",
+      title: "发起多步协作流程",
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
@@ -284,12 +268,14 @@ const LEADER_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        playbook_id: { type: "string", description: "模板ID" },
         title: { type: "string", description: "标题" },
         goal_text: { type: "string", description: "目标" },
-        step_agents: { type: "object", description: "步覆盖Agent" },
-        skip_steps: { type: "array", items: { type: "string" }, description: "跳过步key" },
-        steps: { type: "array", description: "步骤列表", items: { type: "object" } },
+        steps: {
+          type: "array",
+          minItems: 1,
+          description: "显式步骤(至少1步,必填name及agents或branches;可配key/instruction/depends_on/confirm_after/gate/model/thinking_level/workspace/inputs)",
+          items: { type: "object" },
+        },
         context_id: { type: "string", description: "线程ID" },
         thinking_level: THINKING_LEVEL_PROP,
         workspace: WORKSPACE_PROP,
@@ -297,7 +283,7 @@ const LEADER_TOOLS = [
         max_retries: MAX_RETRIES_PROP,
         attachments: ATTACHMENT_SCHEMA_PROP,
       },
-      required: ["goal_text"],
+      required: ["goal_text", "steps"],
       additionalProperties: false,
     },
   },
@@ -787,7 +773,7 @@ export function getMcpToolsForRole(role = "worker") {
       .map((entry) => entry.tool);
   }
   if (raw === "leader") {
-    // 常驻总管需要同时接收机主直派与 summarize_by 汇总单，开放全部 20 个工具。
+    // 常驻总管需要同时接收机主直派与 summarize_by 汇总单，开放全部 19 个工具。
     return MCP_TOOL_REGISTRY.map((entry) => entry.tool);
   }
   // 默认及未知/非法角色一律按最小权限 "worker" 兜底，严禁提权。

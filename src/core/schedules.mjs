@@ -14,13 +14,14 @@ import {
   normalizeCoordinatorConfig,
 } from "./coordinator-service.mjs";
 import { makeHttpError } from "./errors.mjs";
+import { normalizeGateRule } from "./gate-rules.mjs";
+import { LEGACY_WORKFLOW_START_FIELDS } from "./workflow-review.mjs";
+import { normalizeWorkflowSteps } from "./workflow-steps.mjs";
 import {
-  normalizeGateRule,
   normalizeNotifyRule,
-  normalizePlaybookSteps,
   pickLegacyNotifyRule,
   VALID_NOTIFY_MODES,
-} from "./playbooks.mjs";
+} from "./notification-rules.mjs";
 import { normalizeReceiptSchema } from "./receipt-schema.mjs";
 import {
   hasAnyScriptInputFromBinding,
@@ -134,12 +135,7 @@ const HUB_STEP_ALLOWED_KEYS = new Set([
 ]);
 export const DEPRECATED_HUB_TEMPLATE_KEYS = new Set([
   "mode",
-  "playbook_id",
-  "step_agents",
-  "skip_steps",
-  "instruction_overrides",
-  "confirm_overrides",
-  "skip_confirm",
+  ...LEGACY_WORKFLOW_START_FIELDS,
 ]);
 const TOP_TEMPLATE_KEYS = new Set([
   "check",
@@ -1445,7 +1441,7 @@ export class ScheduleService {
       }];
     }
 
-    const canonicalSteps = normalizePlaybookSteps(preSteps).map((ns) => ({
+    const canonicalSteps = normalizeWorkflowSteps(preSteps).map((ns) => ({
       name: ns.name,
       agents: [...ns.default_agents],
       instruction: ns.instruction,
@@ -3172,7 +3168,6 @@ export class ScheduleService {
             steps,
             contextId: finalContextId,
             scheduleId: sch.id,
-            skipConfirm: false,
             priority: tpl.priority ?? 5,
             timeoutSec: tpl.timeout_sec,
             maxRetries: tpl.max_retries,

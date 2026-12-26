@@ -241,6 +241,111 @@ function hasScheduleRunHistory(schedules) {
   });
 }
 
+function buildOnboardingSuggestions({ eligibleAiAgents = [], onlineLeaderCount = 0 } = {}) {
+  if (!eligibleAiAgents.length) return [];
+  if (eligibleAiAgents.length === 1) {
+    const solo = eligibleAiAgents[0];
+    return [
+      {
+        id: "single-research",
+        label: tr("先调研再总结", "Research then summarize"),
+        prompt: tr(
+          "请帮我调研 [主题]，列出关键事实与来源，最后给出简洁总结。",
+          "Research [topic], list key facts and sources, and finish with a concise summary."
+        ),
+        target: "dispatch",
+        preselect: [solo.id],
+      },
+      {
+        id: "single-review",
+        label: tr("写完后再自查一遍", "Draft and self-review"),
+        prompt: tr(
+          "请先起草 [内容]，完成后对照目标检查遗漏并给出修订版。",
+          "Draft [content], check it against the goal for gaps, and provide a revised version."
+        ),
+        target: "dispatch",
+        preselect: [solo.id],
+      },
+      {
+        id: "daily-digest",
+        label: tr("每天整理重要消息", "Daily digest of key updates"),
+        prompt: tr(
+          "每天早上 9 点帮我整理过去 24 小时的重要消息与待办事项。",
+          "Every morning at 9:00, summarize important updates and action items from the past 24 hours."
+        ),
+        target: "schedule",
+        preselect: [solo.id],
+      },
+    ];
+  }
+  if (onlineLeaderCount > 0) {
+    return [
+      {
+        id: "multi-research",
+        label: tr("分别调研后汇总", "Research in parallel, then synthesize"),
+        prompt: tr(
+          "请分别让两位助手调研 [主题]，再汇总成一份对比结论。",
+          "Have two agents independently research [topic], then synthesize a side-by-side conclusion."
+        ),
+        target: "dispatch",
+        preselect: [],
+      },
+      {
+        id: "multi-review",
+        label: tr("写完后请另一位助手校对", "Draft, then have another agent review"),
+        prompt: tr(
+          "先请一位助手写好 [内容] 初稿，等我确认后再交给另一位助手校对润色。",
+          "Ask one agent to draft [content], pause for my confirmation, then pass it to another agent to review and polish."
+        ),
+        target: "dispatch_custom",
+        preselect: [],
+      },
+      {
+        id: "daily-digest",
+        label: tr("每天整理重要消息", "Daily digest of key updates"),
+        prompt: tr(
+          "每天早上 9 点帮我整理昨天的关键消息与待办，只在我需要关注时提醒。",
+          "Every morning at 9:00, organize yesterday's key updates and to-dos, and alert me only when attention is needed."
+        ),
+        target: "schedule",
+        preselect: [],
+      },
+    ];
+  }
+  return [
+    {
+      id: "direct-research",
+      label: tr("分别调研后汇总", "Research in parallel, then synthesize"),
+      prompt: tr(
+        "把 [主题] 同时发给两位助手分别调研，再选一位助手帮你汇总。",
+        "Send [topic] to two agents in parallel, then choose one synthesizer to combine their findings."
+      ),
+      target: "dispatch",
+      preselect: [],
+    },
+    {
+      id: "direct-review",
+      label: tr("写完后请另一位助手校对", "Draft, then have another agent review"),
+      prompt: tr(
+        "先让助手甲起草 [内容]，勾选完成后等我确认，再交给助手乙校对。",
+        "Have Agent A draft [content] with confirmation enabled, then pass it to Agent B to review."
+      ),
+      target: "dispatch_custom",
+      preselect: [],
+    },
+    {
+      id: "daily-digest",
+      label: tr("每天整理重要消息", "Daily digest of key updates"),
+      prompt: tr(
+        "每天早上 9 点帮我整理关键消息与待办，只在出错或需要时提醒。",
+        "Every morning at 9:00, organize key updates and to-dos, notifying me only on errors or required actions."
+      ),
+      target: "schedule",
+      preselect: [],
+    },
+  ];
+}
+
 function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, schedules, completeness, onboardingSkipped }) {
   if (onboardingSkipped) {
     return {
@@ -258,11 +363,24 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
       waitingContextId: "",
       hadEmptyLastAttempt: false,
       canSkip: false,
+      suggestions: [],
     };
   }
 
   // 已有正常使用历史的用户不重走引导；旧服务无完整性字段时保守识别已有记录。
   const hasScheduleUsage = hasScheduleRunHistory(schedules);
+  const hasWorkflowHistory = completeness
+    ? Boolean(completeness.has_workflow_history)
+    : Array.isArray(state?.workflow_runs) && state.workflow_runs.length > 0;
+  const hasEffectiveCompletion = completeness
+    ? Boolean(completeness.has_effective_completion)
+    : tasks.some(isLegacyCompletedHistoryTask) || threads.some((th) => Number(th?.states?.completed || 0) > 0);
+  const totalTasksKnown = completeness && completeness.tasks_total !== undefined && completeness.tasks_total !== null
+    ? Number(completeness.tasks_total)
+    : tasks.length;
+  const totalThreadsKnown = completeness && completeness.threads_total !== undefined && completeness.threads_total !== null
+    ? Number(completeness.threads_total)
+    : threads.length;
   const hasExistingUsage = completeness
     ? Boolean(
         completeness.has_existing_usage ||
@@ -271,31 +389,11 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
         hasScheduleUsage
       )
     : Boolean(
-        (Array.isArray(state?.workflow_runs) && state.workflow_runs.length > 0) ||
-        tasks.some(isLegacyCompletedHistoryTask) ||
-        threads.some((th) => Number(th?.states?.completed || 0) > 0) ||
+        hasWorkflowHistory ||
+        hasEffectiveCompletion ||
         tasks.length >= 2 ||
         hasScheduleUsage
       );
-
-  if (hasExistingUsage) {
-    return {
-      show: false,
-      phase: "done",
-      reason: "existing_usage",
-      hasConnectedPeer: true,
-      eligibleAiAgents: [],
-      eligibleScriptAgents: [],
-      hasLeader: false,
-      onlineLeaderCount: 0,
-      defaultTargetId: "",
-      scriptOnly: false,
-      waitingTaskId: "",
-      waitingContextId: "",
-      hadEmptyLastAttempt: false,
-      canSkip: false,
-    };
-  }
 
   const peers = agents.filter((a) => a && a.kind !== "controller");
   const hasAnyPeer = peers.length > 0 || devices.length > 0;
@@ -315,6 +413,58 @@ function buildOnboardingModel({ state, agents, devices, devMap, tasks, threads, 
         : "";
 
   const activeFirstTask = tasks.find((t) => isActiveState(t.state)) || null;
+  if (hasExistingUsage) {
+    // 测试刚成功后，在原引导区提供自然语言建议（只复制或预填，不自动派单或创建自动化）；
+    // 复用既有 ah_onboarding_skipped，不新增持久化设置或常驻首页卡片。
+    const showPostTestSuggestions =
+      !activeFirstTask &&
+      hasEffectiveCompletion &&
+      !hasWorkflowHistory &&
+      !hasScheduleUsage &&
+      eligibleAiAgents.length >= 1 &&
+      totalTasksKnown >= 1 &&
+      totalTasksKnown <= 2 &&
+      totalThreadsKnown <= 1;
+    if (showPostTestSuggestions) {
+      return {
+        show: true,
+        phase: "suggestions",
+        reason: "post_first_test",
+        hasConnectedPeer: true,
+        eligibleAiAgents,
+        eligibleScriptAgents,
+        hasLeader: allLeaders.length > 0,
+        onlineLeaderCount: onlineLeaders.length,
+        defaultTargetId,
+        scriptOnly: false,
+        waitingTaskId: "",
+        waitingContextId: "",
+        hadEmptyLastAttempt: false,
+        canSkip: true,
+        suggestions: buildOnboardingSuggestions({
+          eligibleAiAgents,
+          onlineLeaderCount: onlineLeaders.length,
+        }),
+      };
+    }
+    return {
+      show: false,
+      phase: "done",
+      reason: "existing_usage",
+      hasConnectedPeer: true,
+      eligibleAiAgents: [],
+      eligibleScriptAgents: [],
+      hasLeader: false,
+      onlineLeaderCount: 0,
+      defaultTargetId: "",
+      scriptOnly: false,
+      waitingTaskId: "",
+      waitingContextId: "",
+      hadEmptyLastAttempt: false,
+      canSkip: false,
+      suggestions: [],
+    };
+  }
   const hadEmptyLastAttempt =
     !activeFirstTask &&
     tasks.some((t) => t.state === "completed" && !isLegacyCompletedHistoryTask(t));
@@ -692,7 +842,13 @@ export function buildHomeViewModel(
 
   const pausedErrorRunIds = new Set();
   for (const r of rawConfirms) {
-    const g = ensureContextGroup(r.context_id, r.title || r.playbook_name, r.updated_at, r.created_at);
+    const fallbackTitle =
+      r.title ||
+      r.playbook_name ||
+      r.steps?.[Number(r.current_step_index ?? 0)]?.name ||
+      r.steps?.[0]?.name ||
+      "";
+    const g = ensureContextGroup(r.context_id, fallbackTitle, r.updated_at, r.created_at);
     if (r.status === "paused_error") {
       if (!g.pausedErrorRuns.some((x) => x.id === r.id)) g.pausedErrorRuns.push(r);
       pausedErrorRunIds.add(r.id);

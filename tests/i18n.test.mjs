@@ -24,7 +24,6 @@ import {
 } from "../src/core/i18n.mjs";
 import { startHubRuntime } from "../src/core/hub-runtime.mjs";
 import { ExternalNotifier, resolveUrgencyChannelOptions } from "../src/core/notifier.mjs";
-import { BUILTIN_PLAYBOOKS } from "../src/core/playbooks.mjs";
 import {
   DEFAULT_AGENT_TEMPLATES,
   buildAgentMcpOnboarding,
@@ -38,7 +37,6 @@ import {
   getLocale,
   initLocale,
   isEn,
-  localizePlaybook,
   onLocaleChange,
   setLocale,
   toggleLocale,
@@ -243,7 +241,7 @@ test("core/i18n: locale normalization, Accept-Language parsing, priority chain, 
   assertNoHan(localizeHttpError({ message: "未映射中文错误" }, "en"), "localizeHttpError fallback");
 });
 
-test("web/i18n: locale switching, error translation, playbook localization, and static shell sync", () => {
+test("web/i18n: locale switching, error translation, deprecated error codes, and static shell sync", () => {
   assert.equal(WEB_DEFAULT_LOCALE, "zh-CN");
   setLocale("zh-CN", { persist: false, notify: false });
   assert.equal(getLocale(), "zh-CN");
@@ -261,20 +259,11 @@ test("web/i18n: locale switching, error translation, playbook localization, and 
     assert.equal(translateErrorMessage("机主密钥不正确", "invalid_credentials"), "Incorrect owner access token.");
     assert.equal(translateErrorMessage("HTTP 502", ""), "HTTP 502");
     assertNoHan(translateErrorMessage("未知中文错误", "custom_err"), "translateErrorMessage fallback");
-
-    for (const pb of BUILTIN_PLAYBOOKS) {
-      const loc = localizePlaybook(pb);
-      assertNoHan(loc.name, `playbook ${pb.id} name`);
-      assertNoHan(loc.description, `playbook ${pb.id} description`);
-      for (const st of loc.steps) {
-        assertNoHan(st.name, `playbook ${pb.id}.${st.key} name`);
-        assertNoHan(st.instruction, `playbook ${pb.id}.${st.key} instruction`);
-      }
-    }
-
-    // 自定义标题的 playbook 不被强行覆盖
-    const customPb = { ...BUILTIN_PLAYBOOKS[0], name: "My Custom Research Flow" };
-    assert.equal(localizePlaybook(customPb).name, "My Custom Research Flow");
+    assertNoHan(translateErrorMessage("旧模板接口已下线", "playbooks_deprecated"), "playbooks_deprecated");
+    assertNoHan(translateErrorMessage("旧退回接口已下线", "send_back_deprecated"), "send_back_deprecated");
+    assertNoHan(translateErrorMessage("缺少版本标识", "missing_review_ref"), "missing_review_ref");
+    assertNoHan(translateErrorMessage("交付已变化", "stale_review_ref"), "stale_review_ref");
+    assertNoHan(translateErrorMessage("不支持一键修改", "revision_not_allowed"), "revision_not_allowed");
 
     // 静态壳层同步测试
     const elements = new Map();
@@ -981,6 +970,22 @@ test("Web views & components: zero Chinese character leaks in English mode", () 
           error_message: "第 1 步（执行任务） · 目标 Agent 已暂停: Codex",
           updated_at: now - 1500,
         },
+        {
+          id: "wf_confirm_en",
+          context_id: "ctx_wf_confirm_en",
+          title: "Draft & Format",
+          status: "waiting_confirm",
+          current_step_index: 0,
+          steps: [
+            { key: "draft", name: "Draft", agents: ["mac-mini--codex"] },
+            { key: "format", name: "Format", agents: ["mac-mini--codex"] },
+          ],
+          step_states: [
+            { index: 0, key: "draft", name: "Draft", status: "waiting_confirm", round: 1, review_ref: "ref_en_1", can_revise: true, summary: "Draft v1" },
+            { index: 1, key: "format", name: "Format", status: "pending" },
+          ],
+          updated_at: now - 1200,
+        },
       ],
       attention_failed_tasks: [],
       threads: [
@@ -1034,13 +1039,12 @@ test("Web views & components: zero Chinese character leaks in English mode", () 
           ],
         },
       ],
-      playbooks: BUILTIN_PLAYBOOKS,
       state_completeness: {
         pending_actions: { auth_total: 1, auth_returned: 1, input_total: 0, input_returned: 0, total: 1, returned: 1 },
-        pending_confirms: { waiting_confirm_total: 0, waiting_confirm_returned: 0, paused_error_total: 1, paused_error_returned: 1, total: 1, returned: 1 },
+        pending_confirms: { waiting_confirm_total: 1, waiting_confirm_returned: 1, paused_error_total: 1, paused_error_returned: 1, total: 2, returned: 2 },
         active_tasks: { total: 1, returned: 1, truncated: false },
         attention_failed: { total: 0, returned: 0, truncated: false },
-        pending_context_total: 2,
+        pending_context_total: 3,
         has_existing_usage: true,
       },
     };
@@ -1079,8 +1083,7 @@ test("Web views & components: zero Chinese character leaks in English mode", () 
       showAddWorkerDeviceId: "mac-mini",
       selectedDeviceId: "mac-mini",
       showDispatchModal: true,
-      dispatchMode: "template",
-      dispatchPlaybookId: "research-synth",
+      dispatchMode: "custom",
       showScheduleModal: "hub",
     });
 

@@ -2,7 +2,6 @@
 
 import { actorCanAccessFile } from "../access.mjs";
 import { controlKeysIn, DAEMON_VERSION } from "../config.mjs";
-import { suggestAgentsForPlaybook } from "../playbooks.mjs";
 import { extractHubFileId } from "../../store/files.mjs";
 import {
   actorCanSubscribeInboxEvent,
@@ -15,7 +14,7 @@ import { MCP_PROTOCOL_VERSION, assertMcpToolAccess, findMcpToolEntry, getMcpTool
 import { executeMcpTool } from "./handlers.mjs";
 import { validateJsonSchema } from "./json-schema.mjs";
 import { presentMcpToolResult } from "./output-guard.mjs";
-import { makeToolError } from "./util.mjs";
+import { assertNoLegacyWorkflowArgs, makeToolError } from "./util.mjs";
 
 // 兼容历史/测试别名字段，不放入 tools/list schema，但允许入参透传到 handler 校验或忽略。
 const COMPAT_ALIASES = {
@@ -81,6 +80,11 @@ function validateToolArguments(toolName, entry, rawArgs) {
   const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
   const schema = entry?.tool?.inputSchema;
   if (!schema || typeof schema !== "object") return args;
+
+  if (toolName === "a2a_start_workflow") {
+    // 优先拦截已下线的场景模板与覆盖参数（含空值/false/混传），给出明确迁移指引。
+    assertNoLegacyWorkflowArgs(args);
+  }
 
   const props = schema.properties || {};
   const validKeys = Object.keys(props);
@@ -172,12 +176,6 @@ function handleResourcesList(msg, ctx) {
           description: "当前 a2a-hub 全网 Agent 能力、在线状态与可用工作区",
           mimeType: "application/json",
         },
-        {
-          uri: "hub://playbooks",
-          name: "协作场景模板",
-          description: "内置多步协作 Playbooks 与推荐 Agent",
-          mimeType: "application/json",
-        },
       ]
     : [];
   return {
@@ -232,31 +230,13 @@ function handleResourcesRead(msg, ctx) {
   }
 
   if (uri === "hub://playbooks") {
-    if (!isLeaderOrCtl) {
-      return {
-        jsonrpc: "2.0",
-        id: msg.id ?? null,
-        error: { code: -32003, message: "仅总管 Agent (Leader) 或控制端可读取 hub://playbooks", data: { status: 403, error: "leader_required" } },
-      };
-    }
-    const allAgents = typeof ctx.formatAgentsPublicList === "function"
-      ? ctx.formatAgentsPublicList(ctx.rawActor)
-      : ctx.store.listAgents();
-    const playbooks = ctx.store.listPlaybooks().map((p) => ({
-      ...p,
-      suggested_agents: suggestAgentsForPlaybook(p, allAgents),
-    }));
     return {
       jsonrpc: "2.0",
       id: msg.id ?? null,
-      result: {
-        contents: [
-          {
-            uri: "hub://playbooks",
-            mimeType: "application/json",
-            text: JSON.stringify({ ok: true, count: playbooks.length, playbooks }),
-          },
-        ],
+      error: {
+        code: -32002,
+        message: "资源 hub://playbooks 已下线：协作场景模板已移除，请直接调用 a2a_start_workflow 传入显式 steps（或使用 a2a_dispatch_task / summarize_by）",
+        data: { status: 404, error: "resource_not_found" },
       },
     };
   }
@@ -435,7 +415,11 @@ async function handleSingleRpc(msg, ctx) {
       }
       const entry = findMcpToolEntry(toolName);
       if (!entry && !hasCustomExec) {
-        const notFoundErr = new Error(`未知 MCP 工具: ${toolName}`);
+        const notFoundErr = new Error(
+          toolName === "a2a_list_playbooks"
+            ? "未知 MCP 工具: a2a_list_playbooks（协作场景模板已下线，请直接调用 a2a_start_workflow 传入显式 steps，或使用 a2a_dispatch_task / summarize_by）"
+            : `未知 MCP 工具: ${toolName}`
+        );
         notFoundErr.rpcCode = -32602;
         throw notFoundErr;
       }

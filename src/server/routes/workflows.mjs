@@ -1,9 +1,12 @@
-// 协作场景模板与 workflow runs。
+// 协作流程（workflow runs）路由及已退役模板/打回入口的 410 迁移提示。
 
-import { sanitizeSlug } from "../../core/config.mjs";
-import { normalizePlaybookSteps, resetBuiltinPlaybook, suggestAgentsForPlaybook } from "../../core/playbooks.mjs";
+import {
+  assertNoForbiddenReviewFields,
+  assertNoLegacyWorkflowStartFields,
+  decorateWorkflowRunForOwnerReview,
+  resolveAliasedField,
+} from "../../core/workflow-review.mjs";
 import { actorCanReadTask, isSelfIdentifiedSender, resolveSenderFromNode } from "../auth.mjs";
-import { randomId } from "../../store/db.mjs";
 import {
   readJsonBody,
   requireLeaderAccess,
@@ -12,81 +15,26 @@ import {
   sendJson,
 } from "./helpers.mjs";
 
+const PLAYBOOK_REMOVED_MESSAGE =
+  "协作场景模板（playbooks）已下线，请改用 POST /api/v1/workflows/runs 并显式提交非空 steps 数组；历史流程快照仍可正常读取。";
+const SEND_BACK_REMOVED_MESSAGE =
+  "任意步骤退回接口（/send-back）已下线，请改用 POST /api/v1/workflows/runs/:id/revise 并携带 step_index、review_ref 与 feedback 仅修改当前待确认步骤。";
+
 export async function handleWorkflowRoutes(ctx) {
-  const { req, res, url, method, pathname, actor, store, workflowService, formatAgentsPublicList } = ctx;
+  const { req, res, url, method, pathname, actor, store, workflowService } = ctx;
   let m;
-  if (method === "GET" && pathname === "/api/v1/playbooks") {
-    if (!requireLeaderAccess(res, actor, {
-      deviceMessage: "电脑宿主凭据不可读取协作模板",
-      leaderMessage: "仅总管 Agent (Leader) 或机主可查看场景协作模板",
-    })) return true;
-    const allAgents = formatAgentsPublicList(actor);
-    const list = store.listPlaybooks().map((p) => ({
-      ...p,
-      suggested_agents: suggestAgentsForPlaybook(p, allAgents),
-    }));
-    return sendJson(res, 200, { ok: true, playbooks: list });
-  }
 
-  if (method === "POST" && pathname === "/api/v1/playbooks") {
-    if (!requireOwner(res, actor)) return true;
-    const body = await readJsonBody(req);
-    const name = String(body.name || "").trim();
-    if (!name) return sendError(res, 400, "请填写模板名称 name", "missing_name");
-    const steps = normalizePlaybookSteps(body.steps);
-    let id = sanitizeSlug(body.id || name, "playbook");
-    if (body.id && store.getPlaybook(id)) {
-      return sendError(res, 409, `模板 ID 已存在: ${id}`, "already_exists");
-    }
-    if (!body.id && store.getPlaybook(id)) {
-      id = `${id}-${randomId().slice(0, 6)}`;
-    }
-    const playbook = store.upsertPlaybook({
-      id,
-      name,
-      icon: String(body.icon || "✨").trim().slice(0, 16),
-      category: String(body.category || "custom").trim().slice(0, 40),
-      description: String(body.description || "").trim(),
-      builtin: false,
-      steps,
-    });
-    return sendJson(res, 201, { ok: true, playbook });
-  }
-
-  m = /^\/api\/v1\/playbooks\/([A-Za-z0-9._-]+)\/reset$/.exec(pathname);
-  if (method === "POST" && m) {
-    if (!requireOwner(res, actor)) return true;
-    const playbook = resetBuiltinPlaybook(store, m[1]);
-    if (!playbook) return sendError(res, 404, "仅内置场景模板支持恢复默认", "not_found");
-    return sendJson(res, 200, { ok: true, playbook });
-  }
-
-  m = /^\/api\/v1\/playbooks\/([A-Za-z0-9._-]+)$/.exec(pathname);
-  if (m) {
-    const playbookId = m[1];
-    if (method === "PUT") {
+  // 过渡期保留原权限校验，但不读写 playbooks 表，统一返回 410 迁移提示。
+  if (pathname === "/api/v1/playbooks" || pathname.startsWith("/api/v1/playbooks/")) {
+    if (method === "GET" || method === "HEAD") {
+      if (!requireLeaderAccess(res, actor, {
+        deviceMessage: "电脑宿主凭据不可读取协作模板",
+        leaderMessage: "仅总管 Agent (Leader) 或机主可查看场景协作模板",
+      })) return true;
+    } else {
       if (!requireOwner(res, actor)) return true;
-      const existing = store.getPlaybook(playbookId);
-      if (!existing) return sendError(res, 404, "模板不存在", "not_found");
-      const body = await readJsonBody(req);
-      const steps = body.steps !== undefined ? normalizePlaybookSteps(body.steps) : existing.steps;
-      const playbook = store.upsertPlaybook({
-        id: existing.id,
-        name: body.name !== undefined ? String(body.name).trim() || existing.name : existing.name,
-        icon: body.icon !== undefined ? String(body.icon).trim().slice(0, 16) : existing.icon,
-        category: body.category !== undefined ? String(body.category).trim().slice(0, 40) : existing.category,
-        description: body.description !== undefined ? String(body.description).trim() : existing.description,
-        builtin: existing.builtin,
-        steps,
-      });
-      return sendJson(res, 200, { ok: true, playbook });
     }
-    if (method === "DELETE") {
-      if (!requireOwner(res, actor)) return true;
-      const ok = store.deletePlaybook(playbookId);
-      if (!ok) return sendError(res, 404, "模板不存在", "not_found");
-      return sendJson(res, 200, { ok: true });
-    }
+    return sendError(res, 410, PLAYBOOK_REMOVED_MESSAGE, "playbook_removed");
   }
 
   if (pathname === "/api/v1/workflows/runs") {
@@ -110,16 +58,14 @@ export async function handleWorkflowRoutes(ctx) {
       }
       if (!workflowService) return sendError(res, 500, "WorkflowService 未就绪", "no_workflow_service");
       const body = await readJsonBody(req);
+      assertNoLegacyWorkflowStartFields(body);
       const requestedFrom = String(body.from_node || body.from || "").trim();
       const fromNode = resolveSenderFromNode(actor, requestedFrom);
       const resRun = workflowService.startRun({
         fromNode,
-        playbookId: body.playbook_id || null,
         title: body.title || "",
         goalText: body.goal_text ?? body.goal ?? body.input_text ?? body.prompt ?? "",
         steps: Array.isArray(body.steps) ? body.steps : null,
-        stepAgents: body.step_agents && typeof body.step_agents === "object" ? body.step_agents : {},
-        skipSteps: Array.isArray(body.skip_steps) ? body.skip_steps : [],
         attachments: Array.isArray(body.attachments) ? body.attachments : [],
         actor,
         contextId: body.context_id || "",
@@ -147,15 +93,20 @@ export async function handleWorkflowRoutes(ctx) {
     const tasks = store
       .listTasks({ run_id: run.id, order: "asc", limit: 200 })
       .filter((t) => actorCanReadTask(actor, t, store));
-    return sendJson(res, 200, { ok: true, run, tasks });
+    const viewRun = actor.kind === "owner" ? decorateWorkflowRunForOwnerReview(run, store) : run;
+    return sendJson(res, 200, { ok: true, run: viewRun, tasks });
   }
 
-  m = /^\/api\/v1\/workflows\/runs\/([A-Za-z0-9._-]+)\/(confirm|send-back|retry|skip|cancel)$/.exec(pathname);
+  m = /^\/api\/v1\/workflows\/runs\/([A-Za-z0-9._-]+)\/(confirm|revise|send-back|retry|skip|cancel)$/.exec(pathname);
   if (method === "POST" && m) {
-    if (!workflowService) return sendError(res, 500, "WorkflowService 未就绪", "no_workflow_service");
     const [, runId, action] = m;
-    const body = await readJsonBody(req);
+    if (action === "send-back") {
+      if (!requireOwner(res, actor)) return true;
+      return sendError(res, 410, SEND_BACK_REMOVED_MESSAGE, "workflow_send_back_removed");
+    }
+    if (!workflowService) return sendError(res, 500, "WorkflowService 未就绪", "no_workflow_service");
     if (action === "cancel") {
+      const body = await readJsonBody(req);
       const existing = store.getWorkflowRun(runId);
       if (!existing) return sendError(res, 404, "协作流程不存在", "not_found");
       if (actor.kind !== "owner" && (!isSelfIdentifiedSender(actor) || existing.from_node !== actor.id)) {
@@ -165,34 +116,55 @@ export async function handleWorkflowRoutes(ctx) {
       return sendJson(res, 200, { ok: true, ...resCancel });
     }
     if (!requireOwner(res, actor)) return true;
+    const body = await readJsonBody(req);
     if (action === "confirm") {
+      assertNoForbiddenReviewFields(body, "confirm");
+      const stepIndex = resolveAliasedField(body, "step_index", "stepIndex");
+      const reviewRef = resolveAliasedField(body, "review_ref", "reviewRef");
       const resConfirm = workflowService.confirmStep(runId, {
+        stepIndex,
+        reviewRef,
         note: body.note || "",
-        ...(body.step_index !== undefined || body.stepIndex !== undefined
-          ? { stepIndex: body.step_index ?? body.stepIndex }
-          : {}),
       });
-      return sendJson(res, 200, { ok: true, ...resConfirm });
+      return sendJson(res, 200, {
+        ok: true,
+        ...resConfirm,
+        workflow_run: decorateWorkflowRunForOwnerReview(resConfirm.workflow_run, store),
+      });
     }
-    if (action === "send-back") {
-      const resBack = workflowService.sendBackStep(runId, {
-        targetStepIndex: body.target_step_index ?? body.step_index ?? 0,
-        feedback: body.feedback ?? body.note ?? "",
-        agentsOverride: Array.isArray(body.agents) ? body.agents : null,
-        force: Boolean(body.force),
+    if (action === "revise") {
+      assertNoForbiddenReviewFields(body, "revise");
+      const stepIndex = resolveAliasedField(body, "step_index", "stepIndex");
+      const reviewRef = resolveAliasedField(body, "review_ref", "reviewRef");
+      const resRevise = workflowService.reviseStep(runId, {
+        stepIndex,
+        reviewRef,
+        feedback: body.feedback,
       });
-      return sendJson(res, 200, { ok: true, ...resBack });
+      return sendJson(res, 200, {
+        ok: true,
+        ...resRevise,
+        workflow_run: decorateWorkflowRunForOwnerReview(resRevise.workflow_run, store),
+      });
     }
     if (action === "retry") {
       const resRetry = workflowService.retryStep(runId);
-      return sendJson(res, 200, { ok: true, ...resRetry });
+      return sendJson(res, 200, {
+        ok: true,
+        ...resRetry,
+        workflow_run: decorateWorkflowRunForOwnerReview(resRetry.workflow_run, store),
+      });
     }
     if (action === "skip") {
       const resSkip = workflowService.skipFailedAndContinue(runId, {
         note: body.note || "",
         force: Boolean(body.force),
       });
-      return sendJson(res, 200, { ok: true, ...resSkip });
+      return sendJson(res, 200, {
+        ok: true,
+        ...resSkip,
+        workflow_run: decorateWorkflowRunForOwnerReview(resSkip.workflow_run, store),
+      });
     }
   }
   return false;

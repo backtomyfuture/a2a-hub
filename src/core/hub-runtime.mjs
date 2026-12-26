@@ -28,7 +28,6 @@ import {
 import { FeishuApprovalChannel } from "./feishu-approval.mjs";
 import { HubHealthMonitor } from "./hub-health.mjs";
 import { ExternalNotifier } from "./notifier.mjs";
-import { ensureBuiltinPlaybooks } from "./playbooks.mjs";
 import { pruneLocalArtifacts } from "./retention.mjs";
 import { RunRuntime } from "./run-runtime.mjs";
 import { ScheduleService } from "./schedules.mjs";
@@ -558,7 +557,6 @@ export async function startHubRuntime({
     controllerPresence,
     serverSecret,
   });
-  ensureBuiltinPlaybooks(store);
 
   let localUrl = addr.url;
   const resolvePublicUrl = () => {
