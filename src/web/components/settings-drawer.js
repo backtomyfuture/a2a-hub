@@ -1,4 +1,5 @@
 import { api } from "../api.js";
+import { isEn, setLocale, tr } from "../i18n.js";
 import { setState, store } from "../state.js";
 import { bindBackdropClose, copyText, escapeHtml, formatRelativeTime, showToast } from "../utils.js";
 
@@ -79,9 +80,10 @@ function buildAuthorizedClients(creds = [], sessions = []) {
 }
 
 function renderClientRow(item) {
+  const en = isEn();
   const { cred, session: sess, isEphemeral } = item;
   const badges = [
-    sess ? `<span class="pill pill-success">使用中</span>` : "",
+    sess ? `<span class="pill pill-success">${tr("使用中", "Active")}</span>` : "",
   ]
     .filter(Boolean)
     .join("");
@@ -89,9 +91,9 @@ function renderClientRow(item) {
   let metaText = "";
   if (sess) {
     const via = sess.client_label || "HTTP";
-    metaText = `${via} · ${formatRelativeTime(sess.last_active_at)}活跃`;
+    metaText = en ? `${via} · active ${formatRelativeTime(sess.last_active_at)}` : `${via} · ${formatRelativeTime(sess.last_active_at)}活跃`;
   } else {
-    metaText = `授权于 ${formatRelativeTime(cred?.created_at)}`;
+    metaText = en ? `Authorized ${formatRelativeTime(cred?.created_at)}` : `授权于 ${formatRelativeTime(cred?.created_at)}`;
   }
 
   // MCP HTTP 按需请求无后台心跳，列表中的有效授权统一亮绿灯表示随时可用，实时调用由「使用中」徽标区分。
@@ -107,41 +109,44 @@ function renderClientRow(item) {
       ${
         isEphemeral
           ? ""
-          : `<button type="button" class="btn btn-ghost btn-sm" data-revoke-controller="${escapeHtml(item.id)}" data-revoke-name="${escapeHtml(item.name)}" style="flex-shrink:0">撤销</button>`
+          : `<button type="button" class="btn btn-ghost btn-sm" data-revoke-controller="${escapeHtml(item.id)}" data-revoke-name="${escapeHtml(item.name)}" style="flex-shrink:0">${tr("撤销", "Revoke")}</button>`
       }
     </li>`;
 }
 
 function renderMcpOutletSection(state) {
+  const en = isEn();
   const mcpUrl = defaultMcpUrl(state);
   const items = buildAuthorizedClients(
     loadedControllers?.credentials || [],
     loadedControllers?.sessions || []
   );
   const activeCount = items.filter((item) => Boolean(item.session)).length;
-  const leadText =
-    "把下方地址粘贴到 Claude、Cursor、Antigravity 等客户端的 MCP 设置中，点击连接并在浏览器确认授权即可指挥中台。";
+  const leadText = tr(
+    "把下方地址粘贴到 Claude、Cursor、Antigravity 等客户端的 MCP 设置中，点击连接并在浏览器确认授权即可指挥中台。",
+    "Paste the URL below into MCP settings in Claude, Cursor, Antigravity, or other clients, then approve in your browser to connect."
+  );
 
   return `
         <section class="card" style="background:var(--bg);margin-bottom:16px">
           <div class="row-between" style="margin-bottom:6px">
-            <h3 class="section-title" style="font-size:14px;margin:0">MCP 接入</h3>
-            <span class="pill pill-primary">OAuth 授权</span>
+            <h3 class="section-title" style="font-size:14px;margin:0">${tr("MCP 接入", "MCP Access")}</h3>
+            <span class="pill pill-primary">${tr("OAuth 授权", "OAuth 2.1")}</span>
           </div>
           <p class="muted" style="margin:0 0 10px;font-size:12px">${escapeHtml(leadText)}</p>
           <div class="mcp-url-bar">
-            <span class="mcp-url-text" title="${escapeHtml(mcpUrl)}">${escapeHtml(mcpUrl || "（打开设置后自动显示）")}</span>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-copy-mcp-url">复制地址</button>
+            <span class="mcp-url-text" title="${escapeHtml(mcpUrl)}">${escapeHtml(mcpUrl || tr("（打开设置后自动显示）", "(Shown once settings load)"))}</span>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-copy-mcp-url">${tr("复制地址", "Copy URL")}</button>
           </div>
           <div class="mcp-divider"></div>
           <div class="mcp-list-head">
-            <span>已授权的客户端</span>
-            ${activeCount > 0 ? `<span class="pill pill-success">${activeCount} 活跃</span>` : ""}
+            <span>${tr("已授权的客户端", "Authorized Clients")}</span>
+            ${activeCount > 0 ? `<span class="pill pill-success">${en ? `${activeCount} active` : `${activeCount} 活跃`}</span>` : ""}
           </div>
           ${
             items.length
               ? `<ul class="mcp-ctl-list">${items.map(renderClientRow).join("")}</ul>`
-              : `<div class="mcp-empty-box">还没有已授权的客户端。复制上方地址到 Claude、Cursor 等客户端完成授权后会出现在这里。</div>`
+              : `<div class="mcp-empty-box">${tr("还没有已授权的客户端。复制上方地址到 Claude、Cursor 等客户端完成授权后会出现在这里。", "No authorized clients yet. Copy the URL above into Claude, Cursor, or another MCP client to authorize.")}</div>`
           }
         </section>
   `;
@@ -153,6 +158,7 @@ export function renderSettingsDrawer(root, refreshFn = null) {
   }
   const s = store.state;
   if (!s) return;
+  const en = isEn();
 
   if (!loadedSettings && !loadingSettings) {
     loadingSettings = true;
@@ -172,7 +178,7 @@ export function renderSettingsDrawer(root, refreshFn = null) {
 
   const n = loadedSettings?.notifier || {};
   const channels = [
-    { label: "飞书群机器人", on: Boolean(n.feishu_webhook || s.notifier?.feishu) },
+    { label: tr("飞书群机器人", "Feishu Bot"), on: Boolean(n.feishu_webhook || s.notifier?.feishu) },
     { label: "Bark", on: Boolean(n.bark_url || s.notifier?.bark) },
     { label: "Telegram", on: Boolean(n.telegram_bot_token_set || s.notifier?.telegram) },
     { label: "Webhook", on: Boolean(n.notify_webhook || s.notifier?.webhook) },
@@ -180,14 +186,24 @@ export function renderSettingsDrawer(root, refreshFn = null) {
 
   const ap = loadedSettings?.approval || {};
   const fa = loadedSettings?.feishu_app || {};
-  const FEISHU_STATE_TEXT = {
-    connected: "已连接",
-    connecting: "连接中",
-    reconnecting: "重连中",
-    disabled: "未配置",
-    idle: "未运行",
-    error: "异常",
-  };
+  const savedLocale = String(loadedSettings?.locale || "").trim();
+  const FEISHU_STATE_TEXT = en
+    ? {
+        connected: "Connected",
+        connecting: "Connecting",
+        reconnecting: "Reconnecting",
+        disabled: "Not configured",
+        idle: "Idle",
+        error: "Error",
+      }
+    : {
+        connected: "已连接",
+        connecting: "连接中",
+        reconnecting: "重连中",
+        disabled: "未配置",
+        idle: "未运行",
+        error: "异常",
+      };
   const feishuState = fa.status?.configured ? fa.status?.state || "idle" : "disabled";
   const feishuStateText = FEISHU_STATE_TEXT[feishuState] || feishuState;
   const feishuOn = feishuState === "connected";
@@ -197,15 +213,20 @@ export function renderSettingsDrawer(root, refreshFn = null) {
       <aside class="drawer-panel">
         <div class="row-between" style="margin-bottom:14px">
           <div>
-            <h2 style="margin:0;font-size:18px">通知与安全设置</h2>
-            <div class="muted" style="font-size:12px">配置告警推送与审批偏好，保存在本机安全配置文件中</div>
+            <h2 style="margin:0;font-size:18px">${tr("通知与安全设置", "Settings")}</h2>
+            <div class="muted" style="font-size:12px">${tr("配置语言、告警推送与审批偏好，保存在本机安全配置文件中", "Configure language, alert channels, and approval preferences in your local secure config")}</div>
           </div>
-          <button class="btn btn-ghost btn-sm" id="settings-drawer-close" type="button">关闭</button>
+          <button class="btn btn-ghost btn-sm" id="settings-drawer-close" type="button">${tr("关闭", "Close")}</button>
         </div>
 
         <div class="chip-row" style="margin-bottom:16px">
           ${channels
-            .map((c) => `<span class="pill ${c.on ? "pill-success" : ""}">${c.label}${c.on ? " · 已配置" : " · 未配"}</span>`)
+            .map(
+              (c) =>
+                `<span class="pill ${c.on ? "pill-success" : ""}">${escapeHtml(c.label)}${
+                  c.on ? tr(" · 已配置", " · Active") : tr(" · 未配", " · Off")
+                }</span>`
+            )
             .join("")}
         </div>
 
@@ -215,52 +236,77 @@ export function renderSettingsDrawer(root, refreshFn = null) {
         <section class="card" style="background:var(--bg);margin-bottom:16px">
           <div class="row-between" style="gap:10px">
             <div>
-              <h3 class="section-title" style="font-size:14px;margin:0 0 4px">本机节点管理（ah ui）</h3>
-              <p class="muted" style="margin:0;font-size:12px">配置本机连接、离线 Doctor/日志、本机 Workers 与 T3/iMessage 授权（仅本机回环可写）。</p>
+              <h3 class="section-title" style="font-size:14px;margin:0 0 4px">${tr("本机节点管理（ah ui）", "Local Node Management (ah ui)")}</h3>
+              <p class="muted" style="margin:0;font-size:12px">${tr("配置本机连接、离线 Doctor/日志、本机 Workers 与 T3/iMessage 授权（仅本机回环可写）。", "Manage local connection, offline doctor/logs, local workers, and T3/iMessage authorization (loopback only).")}</p>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-open-local-node" style="flex-shrink:0">打开本机面板</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-open-local-node" style="flex-shrink:0">${tr("打开本机面板", "Open Panel")}</button>
           </div>
         </section>
 
         <form id="settings-form">
         <section class="card" style="background:var(--bg);margin-bottom:16px">
-          <h3 class="section-title" style="font-size:14px;margin-bottom:6px">手机 / 飞书实时提醒</h3>
-          <p class="muted" style="margin:0 0 12px;font-size:12px">当有协作步骤等你确认、Agent 提问或出错时，实时把直达链接推送到手机或飞书。</p>
+          <h3 class="section-title" style="font-size:14px;margin-bottom:6px">${tr("系统语言（界面与通知）", "System Language (UI & Alerts)")}</h3>
+          <p class="muted" style="margin:0 0 10px;font-size:12px">${tr("设置中台默认语言与推送告警语言；控制台顶部按钮也可随时临时切换界面语言。", "Sets the default Hub language and alert notification language. You can also toggle the console language anytime from the top bar.")}</p>
+          <label class="field">
+            <span>${tr("默认语言（AH_LOCALE）", "Default language (AH_LOCALE)")}</span>
+            <select name="locale" id="settings-locale-select">
+              <option value="auto" ${!savedLocale ? "selected" : ""}>${tr("跟随浏览器自动识别（默认）", "Auto-detect from browser (Default)")}</option>
+              <option value="zh-CN" ${savedLocale === "zh-CN" ? "selected" : ""}>简体中文 (zh-CN)</option>
+              <option value="en" ${savedLocale === "en" ? "selected" : ""}>English (en)</option>
+            </select>
+          </label>
+        </section>
+
+        <section class="card" style="background:var(--bg);margin-bottom:16px">
+          <h3 class="section-title" style="font-size:14px;margin-bottom:6px">${tr("手机 / 飞书实时提醒", "Mobile & Chat Alerts")}</h3>
+          <p class="muted" style="margin:0 0 12px;font-size:12px">${tr("当有协作步骤等你确认、Agent 提问或出错时，实时把直达链接推送到手机或飞书。", "Get instant deep-link notifications when a step needs confirmation, an agent asks a question, or a task fails.")}</p>
 
           <div class="stack-md">
             <label class="field">
-              <span>外部访问网址（通知里的直达链接用）</span>
+              <span>${tr("外部访问网址（通知里的直达链接用）", "Public URL (used for deep links in alerts)")}</span>
               <input type="url" name="public_url" value="${escapeHtml(loadedSettings?.hub_url || s.hub_url || "")}" placeholder="https://hub.example.com" />
             </label>
             <label class="field">
-              <span>触发条件</span>
+              <span>${tr("触发条件", "Notify when")}</span>
               <select name="notify_on">
-                <option value="action" ${n.notify_on !== "all" && !n.notify_muted ? "selected" : ""}>仅在需要介入或失败时提醒（推荐）</option>
-                <option value="all" ${n.notify_on === "all" ? "selected" : ""}>任务完成时也发送提醒</option>
-                <option value="off" ${n.notify_muted ? "selected" : ""}>全局静音（off，暂不自动推送）</option>
+                <option value="action" ${n.notify_on !== "all" && !n.notify_muted ? "selected" : ""}>${tr("仅在需要介入或失败时提醒（推荐）", "Only when action is needed or a task fails (Recommended)")}</option>
+                <option value="all" ${n.notify_on === "all" ? "selected" : ""}>${tr("任务完成时也发送提醒", "Also notify when tasks complete")}</option>
+                <option value="off" ${n.notify_muted ? "selected" : ""}>${tr("全局静音（off，暂不自动推送）", "Mute all automatic alerts (off)")}</option>
               </select>
               ${
                 n.notify_on_invalid
-                  ? `<div class="schedule-snippet is-err" style="font-size:11px;margin-top:4px;white-space:normal">⚠ 检测到无法识别的 AH_NOTIFY_ON=${escapeHtml(n.notify_on_raw || "")}（已自动回落为 action，请核对配置或重新保存）。</div>`
+                  ? `<div class="schedule-snippet is-err" style="font-size:11px;margin-top:4px;white-space:normal">${
+                      en
+                        ? `⚠ Unrecognized AH_NOTIFY_ON=${escapeHtml(n.notify_on_raw || "")} (fell back to "action"; please review and save again).`
+                        : `⚠ 检测到无法识别的 AH_NOTIFY_ON=${escapeHtml(n.notify_on_raw || "")}（已自动回落为 action，请核对配置或重新保存）。`
+                    }</div>`
                   : n.notify_muted
-                    ? `<div class="schedule-snippet is-err" style="font-size:11px;margin-top:4px;white-space:normal">⚠ 当前全局通知已静音（AH_NOTIFY_ON=${escapeHtml(n.notify_on || "off")}${n.notify_on_source === "process_env" ? "，由进程环境变量覆盖" : ""}），所有自动推送均已关闭。</div>`
+                    ? `<div class="schedule-snippet is-err" style="font-size:11px;margin-top:4px;white-space:normal">${
+                        en
+                          ? `⚠ Global alerts are muted (AH_NOTIFY_ON=${escapeHtml(n.notify_on || "off")}${n.notify_on_source === "process_env" ? ", overridden by process env" : ""}).`
+                          : `⚠ 当前全局通知已静音（AH_NOTIFY_ON=${escapeHtml(n.notify_on || "off")}${n.notify_on_source === "process_env" ? "，由进程环境变量覆盖" : ""}），所有自动推送均已关闭。`
+                      }</div>`
                     : n.notify_on_source === "process_env"
-                      ? `<div class="muted" style="font-size:11px;margin-top:4px">注：当前由进程环境变量 AH_NOTIFY_ON=${escapeHtml(n.notify_on || "action")} 覆盖生效。</div>`
+                      ? `<div class="muted" style="font-size:11px;margin-top:4px">${
+                          en
+                            ? `Note: currently overridden by process env AH_NOTIFY_ON=${escapeHtml(n.notify_on || "action")}.`
+                            : `注：当前由进程环境变量 AH_NOTIFY_ON=${escapeHtml(n.notify_on || "action")} 覆盖生效。`
+                        }</div>`
                       : ""
               }
             </label>
             <label class="field">
-              <span>飞书群机器人 Webhook</span>
+              <span>${tr("飞书群机器人 Webhook", "Feishu Bot Webhook")}</span>
               <input type="url" name="feishu_webhook" value="${escapeHtml(n.feishu_webhook || "")}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
             </label>
             <label class="field">
-              <span>Bark 推送地址</span>
+              <span>${tr("Bark 推送地址", "Bark Push URL")}</span>
               <input type="url" name="bark_url" value="${escapeHtml(n.bark_url || "")}" placeholder="https://api.day.app/<key>/" />
             </label>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
               <label class="field">
                 <span>Telegram Bot Token</span>
-                <input type="password" name="telegram_bot_token" placeholder="${n.telegram_bot_token_set ? "已配置（留空不改）" : "123456:ABC..."}" />
+                <input type="password" name="telegram_bot_token" placeholder="${n.telegram_bot_token_set ? tr("已配置（留空不改）", "Configured (leave blank to keep)") : "123456:ABC..."}" />
               </label>
               <label class="field">
                 <span>Telegram Chat ID</span>
@@ -268,41 +314,45 @@ export function renderSettingsDrawer(root, refreshFn = null) {
               </label>
             </div>
             <label class="field">
-              <span>通用 JSON Webhook</span>
+              <span>${tr("通用 JSON Webhook", "Generic JSON Webhook")}</span>
               <input type="url" name="notify_webhook" value="${escapeHtml(n.notify_webhook || "")}" placeholder="https://..." />
             </label>
             <div class="row-between">
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-test-notifier">发送测试告警</button>
-              <button type="submit" class="btn btn-primary btn-sm">保存设置</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-test-notifier">${tr("发送测试告警", "Send Test Alert")}</button>
+              <button type="submit" class="btn btn-primary btn-sm">${tr("保存设置", "Save Settings")}</button>
             </div>
           </div>
         </section>
 
         <section class="card" style="background:var(--bg);margin-bottom:16px">
-          <h3 class="section-title" style="font-size:14px;margin-bottom:6px">快捷确认方式</h3>
-          <p class="muted" style="margin:0 0 12px;font-size:12px">除了在本控制台点确认外，还可以直接在推送链接或飞书卡片里确认放行。</p>
+          <h3 class="section-title" style="font-size:14px;margin-bottom:6px">${tr("快捷确认方式", "Quick Approvals")}</h3>
+          <p class="muted" style="margin:0 0 12px;font-size:12px">${tr("除了在本控制台点确认外，还可以直接在推送链接或飞书卡片里确认放行。", "In addition to this console, you can approve requests via one-time push links or Feishu interactive cards.")}</p>
           <div class="chip-row" style="margin-bottom:12px">
-            <span class="pill ${ap.links_enabled ? "pill-success" : ""}">一次性确认链接 · ${ap.links_enabled ? "已开启" : "未开启"}</span>
-            <span class="pill ${feishuOn ? "pill-success" : ""}">飞书应用 · ${escapeHtml(feishuStateText)}</span>
+            <span class="pill ${ap.links_enabled ? "pill-success" : ""}">${tr("一次性确认链接", "One-time approval links")} · ${ap.links_enabled ? tr("已开启", "Enabled") : tr("未开启", "Disabled")}</span>
+            <span class="pill ${feishuOn ? "pill-success" : ""}">${tr("飞书应用", "Feishu App")} · ${escapeHtml(feishuStateText)}</span>
           </div>
           <div class="stack-md">
             <label class="field" style="flex-direction:row;align-items:center;gap:8px">
               <input type="checkbox" name="approval_links" ${ap.links_enabled ? "checked" : ""} />
-              <span>在通知里附带一次性确认链接（打开后需再点一次确认）</span>
+              <span>${tr("在通知里附带一次性确认链接（打开后需再点一次确认）", "Include one-time approval links in notifications (requires a second click to confirm)")}</span>
             </label>
-            <p class="muted" style="margin:0;font-size:12px">拿到链接的人都能确认。飞书群这类多人可见的地方请谨慎开启。</p>
+            <p class="muted" style="margin:0;font-size:12px">${tr("拿到链接的人都能确认。飞书群这类多人可见的地方请谨慎开启。", "Anyone with the link can approve. Enable cautiously for shared group chats.")}</p>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
               <label class="field">
-                <span>链接有效期（分钟）</span>
+                <span>${tr("链接有效期（分钟）", "Link TTL (minutes)")}</span>
                 <input type="number" min="1" max="1440" name="approval_link_ttl_min" value="${escapeHtml(String(ap.link_ttl_min ?? 30))}" />
               </label>
               <label class="field">
-                <span>超时未确认自动取消（分钟，0 关闭）</span>
+                <span>${tr("超时未确认自动取消（分钟，0 关闭）", "Auto-reject timeout (min, 0 to disable)")}</span>
                 <input type="number" min="0" max="43200" name="approval_timeout_min" value="${escapeHtml(String(ap.timeout_min ?? 1440))}" />
               </label>
             </div>
             <details class="adv-details" ${fa.status?.last_error || fa.status?.last_send?.error ? "open" : ""}>
-              <summary>高级企业集成：飞书自建应用审批（${escapeHtml(feishuStateText)}，无需公网回调）</summary>
+              <summary>${
+                en
+                  ? `Advanced: Feishu Self-Built App Approval (${escapeHtml(feishuStateText)}, no public callback needed)`
+                  : `高级企业集成：飞书自建应用审批（${escapeHtml(feishuStateText)}，无需公网回调）`
+              }</summary>
               <div class="stack-md" style="margin-top:10px">
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
                   <label class="field">
@@ -311,24 +361,24 @@ export function renderSettingsDrawer(root, refreshFn = null) {
                   </label>
                   <label class="field">
                     <span>App Secret</span>
-                    <input type="password" name="feishu_app_secret" placeholder="${fa.app_secret_set ? "已配置（留空不改）" : ""}" />
+                    <input type="password" name="feishu_app_secret" placeholder="${fa.app_secret_set ? tr("已配置（留空不改）", "Configured (leave blank to keep)") : ""}" />
                   </label>
                 </div>
                 <label class="field">
-                  <span>允许谁确认（邮箱 / 手机号 / 应用 open_id，逗号分隔；只有他们点击有效，并会收到私聊卡片）</span>
+                  <span>${tr("允许谁确认（邮箱 / 手机号 / 应用 open_id，逗号分隔；只有他们点击有效，并会收到私聊卡片）", "Allowed approvers (email / phone / open_id, comma-separated; receives private approval cards)")}</span>
                   <input type="text" name="feishu_approvers" value="${escapeHtml(fa.approvers || "")}" placeholder="you@company.com, 13800000000" />
                 </label>
                 <label class="field">
-                  <span>同时发一份到群（chat_id，可选）</span>
+                  <span>${tr("同时发一份到群（chat_id，可选）", "Also copy to group chat (chat_id, optional)")}</span>
                   <input type="text" name="feishu_chat_id" value="${escapeHtml(fa.chat_id || "")}" placeholder="oc_xxx" />
                 </label>
-                ${fa.status?.last_send?.error ? `<div class="muted" style="font-size:12px;color:var(--danger)">最近一次发卡片失败：${escapeHtml(fa.status.last_send.error)}</div>` : ""}
-                ${fa.status?.last_error ? `<div class="muted" style="font-size:12px;color:var(--danger)">最近错误：${escapeHtml(fa.status.last_error)}</div>` : ""}
+                ${fa.status?.last_send?.error ? `<div class="muted" style="font-size:12px;color:var(--danger)">${tr("最近一次发卡片失败：", "Last card send error: ")}${escapeHtml(fa.status.last_send.error)}</div>` : ""}
+                ${fa.status?.last_error ? `<div class="muted" style="font-size:12px;color:var(--danger)">${tr("最近错误：", "Latest error: ")}${escapeHtml(fa.status.last_error)}</div>` : ""}
               </div>
             </details>
             <div class="row-between">
               <span></span>
-              <button type="submit" class="btn btn-primary btn-sm">保存确认设置</button>
+              <button type="submit" class="btn btn-primary btn-sm">${tr("保存确认设置", "Save Approval Settings")}</button>
             </div>
           </div>
         </section>
@@ -350,9 +400,20 @@ export function renderSettingsDrawer(root, refreshFn = null) {
   root.querySelector("#btn-test-notifier")?.addEventListener("click", async () => {
     try {
       const r = await api.testNotifier();
-      if (r.result?.total === 0) showToast("尚未配置任何通知渠道", true);
-      else if (r.warning) showToast(`测试已发出 (${r.result?.sent || 0}/${r.result?.total || 0})，但当前全局静音`);
-      else showToast(`测试消息已发送（成功 ${r.result?.sent || 0}/${r.result?.total || 0}）`);
+      if (r.result?.total === 0) showToast(tr("尚未配置任何通知渠道", "No notification channels configured yet"), true);
+      else if (r.warning) {
+        showToast(
+          isEn()
+            ? `Test sent (${r.result?.sent || 0}/${r.result?.total || 0}), but global alerts are muted`
+            : `测试已发出 (${r.result?.sent || 0}/${r.result?.total || 0})，但当前全局静音`
+        );
+      } else {
+        showToast(
+          isEn()
+            ? `Test alert sent (${r.result?.sent || 0}/${r.result?.total || 0} succeeded)`
+            : `测试消息已发送（成功 ${r.result?.sent || 0}/${r.result?.total || 0}）`
+        );
+      }
     } catch (err) {
       showToast(err.message, true);
     }
@@ -362,8 +423,10 @@ export function renderSettingsDrawer(root, refreshFn = null) {
   root.querySelector("#settings-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const chosenLocale = String(fd.get("locale") || "auto").trim();
     try {
       await api.saveSettings({
+        locale: chosenLocale,
         public_url: String(fd.get("public_url") || "").trim(),
         notify_on: String(fd.get("notify_on") || "action"),
         feishu_webhook: String(fd.get("feishu_webhook") || "").trim(),
@@ -380,9 +443,12 @@ export function renderSettingsDrawer(root, refreshFn = null) {
         feishu_chat_id: String(fd.get("feishu_chat_id") || "").trim(),
       });
       loadedSettings = await api.getSettings();
+      if (chosenLocale === "en" || chosenLocale === "zh-CN") {
+        setLocale(chosenLocale, { persist: true, notify: true });
+      }
       if (typeof refreshFn === "function") await refreshFn();
-      showToast("设置已保存到 app.env");
-      renderSettingsDrawer(root, refreshFn);
+      showToast(tr("设置已保存到 app.env", "Settings saved to app.env"));
+      if (store.showSettingsDrawer) renderSettingsDrawer(root, refreshFn);
     } catch (err) {
       showToast(err.message, true);
     }
@@ -394,21 +460,21 @@ export function renderSettingsDrawer(root, refreshFn = null) {
   };
 
   root.querySelector("#btn-copy-mcp-url")?.addEventListener("click", () => {
-    copyText(defaultMcpUrl(s), "已复制 MCP 地址");
+    copyText(defaultMcpUrl(s), tr("已复制 MCP 地址", "MCP URL copied"));
   });
   root.querySelectorAll("[data-revoke-controller]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.getAttribute("data-revoke-controller");
       const name = btn.getAttribute("data-revoke-name") || id;
-      if (
-        typeof globalThis.confirm === "function" &&
-        !globalThis.confirm(`确定撤销「${name}」的 MCP 授权吗？撤销后该客户端将无法继续连接中台。`)
-      ) {
+      const confirmMsg = isEn()
+        ? `Revoke MCP authorization for "${name}"? This client will no longer be able to connect.`
+        : `确定撤销「${name}」的 MCP 授权吗？撤销后该客户端将无法继续连接中台。`;
+      if (typeof globalThis.confirm === "function" && !globalThis.confirm(confirmMsg)) {
         return;
       }
       try {
         await api.revokeController(id);
-        showToast("已撤销该客户端授权");
+        showToast(tr("已撤销该客户端授权", "Client authorization revoked"));
         if (typeof refreshFn === "function") await refreshFn();
         await refreshControllers();
       } catch (err) {

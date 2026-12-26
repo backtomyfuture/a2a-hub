@@ -5,6 +5,8 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { isEnLocale } from "../core/i18n.mjs";
+import { buildAgentHttpPromptEn, buildAgentMcpPromptEn, localizeTemplateMeta } from "./en.mjs";
 import * as amazonQuick from "./platforms/amazon-quick.mjs";
 import * as autoclaw from "./platforms/autoclaw.mjs";
 import * as chatgptDot from "./platforms/chatgpt-dot.mjs";
@@ -94,11 +96,16 @@ export function resolveTemplateConnectMode(template) {
   return raw === "mcp" ? "mcp" : "http";
 }
 
-export function loadAgentTemplates(configDir) {
+export function localizeTemplate(template, locale = "zh-CN") {
+  return isEnLocale(locale) ? localizeTemplateMeta(template, "en") : template;
+}
+
+export function loadAgentTemplates(configDir, { locale = "zh-CN" } = {}) {
   const filePath = configDir ? path.join(configDir, "agent_templates.json") : "";
+  const applyLocale = (list) => (isEnLocale(locale) ? list.map((t) => localizeTemplateMeta(t, "en")) : list);
   // 不主动落盘复制整份内置模板：只有用户主动放置自定义覆盖文件时才读取合并，保证升级内置模板全员生效。
   if (!filePath || !fs.existsSync(filePath)) {
-    return DEFAULT_AGENT_TEMPLATES;
+    return applyLocale(DEFAULT_AGENT_TEMPLATES);
   }
   try {
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
@@ -141,32 +148,32 @@ export function loadAgentTemplates(configDir) {
         });
       const seen = new Set(hydrated.map((t) => t?.id).filter(Boolean));
       const extras = DEFAULT_AGENT_TEMPLATES.filter((t) => !seen.has(t.id));
-      return extras.length ? [...hydrated, ...extras] : hydrated;
+      return applyLocale(extras.length ? [...hydrated, ...extras] : hydrated);
     }
   } catch {}
-  return DEFAULT_AGENT_TEMPLATES;
+  return applyLocale(DEFAULT_AGENT_TEMPLATES);
 }
 
-export function findTemplate(configDir, platformId) {
-  const list = loadAgentTemplates(configDir);
+export function findTemplate(configDir, platformId, { locale = "zh-CN" } = {}) {
+  const list = loadAgentTemplates(configDir, { locale });
   const raw = String(platformId || "").trim();
   if (!raw || raw === "generic") {
-    return list.find((t) => t.id === "generic") || DEFAULT_AGENT_TEMPLATES[0];
+    return list.find((t) => t.id === "generic") || localizeTemplate(DEFAULT_AGENT_TEMPLATES[0], locale);
   }
   const exact = list.find((t) => t.id === raw);
   if (exact) return exact;
   // 历史与未知老平台 ID 安全回落到 generic-http，避免存量 HTTP Agent 被静默翻成 MCP。
   return (
     list.find((t) => t.id === "generic-http") ||
-    DEFAULT_AGENT_TEMPLATES.find((t) => t.id === "generic-http") ||
+    localizeTemplate(DEFAULT_AGENT_TEMPLATES.find((t) => t.id === "generic-http"), locale) ||
     list.find((t) => t.id === "generic") ||
-    DEFAULT_AGENT_TEMPLATES[0]
+    localizeTemplate(DEFAULT_AGENT_TEMPLATES[0], locale)
   );
 }
 
-export function buildAgentMcpPrompt({ hubUrl = "", agent, template }) {
+export function buildAgentMcpPrompt({ hubUrl = "", agent, template, locale = "zh-CN" }) {
   const baseUrl = hubUrl ? String(hubUrl).replace(/\/+$/, "") : "";
-  const tpl = template || findTemplate("", agent?.platform);
+  const tpl = template || findTemplate("", agent?.platform, { locale });
   if (String(tpl?.prompt || "").trim()) {
     const pollMin = Number(agent?.poll_interval_min || tpl?.poll_interval_min || 5) || 5;
     return fillPromptPlaceholders(tpl.prompt, {
@@ -177,6 +184,9 @@ export function buildAgentMcpPrompt({ hubUrl = "", agent, template }) {
       interval: pollMin,
     });
   }
+  if (isEnLocale(locale)) {
+    return buildAgentMcpPromptEn({ hubUrl: baseUrl, agent, template: tpl });
+  }
   const platformId = tpl?.id || agent?.platform || "generic";
   const customMcpBuilder = PLATFORM_MCP_BUILDERS.get(platformId);
   if (customMcpBuilder) {
@@ -186,16 +196,16 @@ export function buildAgentMcpPrompt({ hubUrl = "", agent, template }) {
   return buildMcpPromptBase({ hubUrl: baseUrl, agent, template: tpl, defaultTemplate: DEFAULT_AGENT_TEMPLATES[0] });
 }
 
-export function buildAgentMcpOnboarding({ hubUrl, agent, token, template }) {
+export function buildAgentMcpOnboarding({ hubUrl, agent, token, template, locale = "zh-CN" }) {
   const baseUrl = String(hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
-  const tpl = template || findTemplate("", agent.platform);
-  const mcpPrompt = buildAgentMcpPrompt({ hubUrl: baseUrl, agent, template: tpl });
+  const tpl = template || findTemplate("", agent.platform, { locale });
+  const mcpPrompt = buildAgentMcpPrompt({ hubUrl: baseUrl, agent, template: tpl, locale });
   return buildMcpOnboardingBase({ hubUrl: baseUrl, agent, token, template: tpl, mcpPrompt });
 }
 
-export function buildAgentOnboardingPrompt({ hubUrl, agent, token, template, mode = "" }) {
+export function buildAgentOnboardingPrompt({ hubUrl, agent, token, template, mode = "", locale = "zh-CN" }) {
   const baseUrl = String(hubUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
-  const tpl = template || findTemplate("", agent.platform);
+  const tpl = template || findTemplate("", agent.platform, { locale });
   const effectiveMode = String(mode || resolveTemplateConnectMode(tpl)).trim().toLowerCase();
   const pollMin = Number(agent.poll_interval_min || tpl.poll_interval_min || 5) || 5;
   const promptCtx = {
@@ -212,11 +222,15 @@ export function buildAgentOnboardingPrompt({ hubUrl, agent, token, template, mod
   }
 
   if (effectiveMode === "mcp") {
-    return buildAgentMcpPrompt({ hubUrl: baseUrl, agent, template: tpl });
+    return buildAgentMcpPrompt({ hubUrl: baseUrl, agent, template: tpl, locale });
   }
 
   const transport = agent.transport || tpl.transport || "poll";
-  const platformId = tpl?.id || agent.platform || "generic";
+  if (isEnLocale(locale)) {
+    return buildAgentHttpPromptEn({ baseUrl, agent, token, template: tpl, pollMin, transport });
+  }
+
+  const platformId = tpl?.id || agent?.platform || "generic";
 
   const intro = tpl?.intro
     ? fillPromptPlaceholders(tpl.intro, promptCtx)

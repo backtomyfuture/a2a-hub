@@ -1,6 +1,8 @@
 // 共享本机节点管理面板（零构建原生 ESM，Issue #205 PR 2）。
 // 同时供 Hub 控制台 /#local-node 抽屉与独立 ah ui 使用，严格克制在本机独占 4 项。
 
+import { getLocale, isEn, localizeHubSystemText, tr, translateErrorMessage } from "../i18n.js";
+
 function esc(str) {
   return String(str ?? "").replace(/[&<>"']/g, (ch) => ({
     "&": "&amp;",
@@ -47,7 +49,10 @@ export function mountLocalNodePanel(container, {
   };
 
   async function reqJson(subPath, { method = "GET", body = null } = {}) {
-    const headers = { Accept: "application/json" };
+    const headers = {
+      Accept: "application/json",
+      "X-AH-Locale": getLocale(),
+    };
     if (body !== null) headers["Content-Type"] = "application/json";
     if (method !== "GET" && method !== "HEAD") {
       const tok = csrfToken || String(getCsrfToken() || "");
@@ -67,8 +72,12 @@ export function mountLocalNodePanel(container, {
       json = { ok: false, error: text || `HTTP ${resp.status}` };
     }
     if (!resp.ok) {
-      const err = new Error(json.message || json.error || `HTTP ${resp.status}`);
+      const rawMsg = json.message || json.error || `HTTP ${resp.status}`;
+      const code = json.error || "";
+      const err = new Error(isEn() ? translateErrorMessage(rawMsg, code) : rawMsg);
+      err.rawMessage = rawMsg;
       err.status = resp.status;
+      err.code = code;
       err.payload = json;
       throw err;
     }
@@ -104,7 +113,7 @@ export function mountLocalNodePanel(container, {
       if (err.status === 403 && err.payload?.error) {
         effectiveReadOnly = true;
       }
-      state.flash = { kind: "err", text: err.message || "加载本机节点状态失败" };
+      state.flash = { kind: "err", text: err.message || tr("加载本机节点状态失败", "Failed to load local node status") };
     } finally {
       state.busy = false;
       if (!destroyed) render();
@@ -116,42 +125,43 @@ export function mountLocalNodePanel(container, {
     const lock = c.daemon_lock || {};
     const svc = c.service || {};
     const dis = effectiveReadOnly ? "disabled" : "";
+    const en = isEn();
     const lockText = lock.status === "running"
-      ? `运行中 (PID ${esc(lock.pid)})`
+      ? (en ? `Running (PID ${esc(lock.pid)})` : `运行中 (PID ${esc(lock.pid)})`)
       : lock.status === "stale"
-        ? "已停止（残留锁）"
-        : "未运行";
+        ? tr("已停止（残留锁）", "Stopped (stale lock)")
+        : tr("未运行", "Not running");
     const svcDetail = svc.label || svc.unit || "";
     const svcText = svc.installed
-      ? (svc.kind ? `${esc(svc.kind)}${svcDetail ? ` (${esc(svcDetail)})` : ""}` : esc(svcDetail || "已安装"))
-      : "未安装";
+      ? (svc.kind ? `${esc(svc.kind)}${svcDetail ? ` (${esc(svcDetail)})` : ""}` : esc(svcDetail || tr("已安装", "Installed")))
+      : tr("未安装", "Not installed");
     return `
       <div class="ln-card">
-        <h4>节点连接与重连</h4>
+        <h4>${tr("节点连接与重连", "Node Connection & Reconnect")}</h4>
         <div class="ln-meta-grid">
-          <div><span class="ln-label">节点模式</span><strong>${esc(c.mode || mode)}</strong></div>
-          <div><span class="ln-label">凭据状态</span><strong>${c.has_token ? "已配置（0600 app.env）" : "未配置"}</strong></div>
-          <div><span class="ln-label">Daemon 锁</span><strong>${lockText}</strong></div>
-          <div><span class="ln-label">自启动服务</span><strong>${svcText}</strong></div>
+          <div><span class="ln-label">${tr("节点模式", "Node Mode")}</span><strong>${esc(c.mode || mode)}</strong></div>
+          <div><span class="ln-label">${tr("凭据状态", "Credentials")}</span><strong>${c.has_token ? tr("已配置（0600 app.env）", "Configured (0600 app.env)") : tr("未配置", "Not configured")}</strong></div>
+          <div><span class="ln-label">${tr("Daemon 锁", "Daemon Lock")}</span><strong>${lockText}</strong></div>
+          <div><span class="ln-label">${tr("自启动服务", "Auto-start Service")}</span><strong>${svcText}</strong></div>
         </div>
         <form id="ln-conn-form" class="ln-form">
-          <label>Hub 地址（支持粘贴 <code>http://&lt;token&gt;@host:port</code>）
+          <label>${tr("Hub 地址（支持粘贴 <code>http://&lt;token&gt;@host:port</code>）", "Hub URL (supports pasting <code>http://&lt;token&gt;@host:port</code>)")}
             <input name="hub_url" type="text" value="${esc(c.hub_url || "")}" placeholder="http://127.0.0.1:8787" ${dis}>
           </label>
-          <label>设备 / 机主 Token（留空保持不变，绝不回显）
+          <label>${tr("设备 / 机主 Token（留空保持不变，绝不回显）", "Device / Owner Token (leave blank to keep unchanged; never echoed)")}
             <input name="token" type="password" value="" autocomplete="off" placeholder="••••••••" ${dis}>
           </label>
           <div class="ln-row">
             <label>Device ID
               <input name="device_id" type="text" value="${esc(c.device_id || "")}" ${dis}>
             </label>
-            <label>最大并发 (1~32)
+            <label>${tr("最大并发 (1~32)", "Max Concurrency (1–32)")}
               <input name="max_concurrent" type="number" min="1" max="32" value="${esc(c.max_concurrent || 4)}" ${dis}>
             </label>
           </div>
           <div class="ln-actions">
-            <button type="submit" class="btn primary" ${dis}>保存连接配置</button>
-            <button type="button" id="ln-conn-test" class="btn" ${dis}>测试连通性</button>
+            <button type="submit" class="btn primary" ${dis}>${tr("保存连接配置", "Save Connection")}</button>
+            <button type="button" id="ln-conn-test" class="btn" ${dis}>${tr("测试连通性", "Test Connection")}</button>
           </div>
         </form>
       </div>
@@ -164,8 +174,8 @@ export function mountLocalNodePanel(container, {
     return `
       <div class="ln-card">
         <div class="ln-head-row">
-          <h4>离线 Doctor 体检</h4>
-          <button type="button" id="ln-run-doctor" class="btn primary" ${dis}>运行本机 Doctor</button>
+          <h4>${tr("离线 Doctor 体检", "Offline Doctor Diagnostics")}</h4>
+          <button type="button" id="ln-run-doctor" class="btn primary" ${dis}>${tr("运行本机 Doctor", "Run Local Doctor")}</button>
         </div>
         ${checks.length ? `
           <ul class="ln-check-list">
@@ -175,19 +185,19 @@ export function mountLocalNodePanel(container, {
               return `
               <li class="ln-check ln-check-${esc(level.toLowerCase())}">
                 <strong>[${esc(level)}] ${esc(category)}</strong>
-                <span>${esc(ck.message || ck.detail || "")}</span>
+                <span>${esc(localizeHubSystemText(ck.message || ck.detail || ""))}</span>
               </li>
             `;
             }).join("")}
           </ul>
-        ` : `<p class="ln-muted">点击上方按钮在离线或断网状态下执行本机环境体检。</p>`}
+        ` : `<p class="ln-muted">${tr("点击上方按钮在离线或断网状态下执行本机环境体检。", "Click the button above to run local diagnostics even when offline.")}</p>`}
       </div>
       <div class="ln-card">
         <div class="ln-head-row">
-          <h4>本机脱敏日志（daemon.log）</h4>
-          <button type="button" id="ln-load-logs" class="btn" ${dis}>刷新最近 200 行</button>
+          <h4>${tr("本机脱敏日志（daemon.log）", "Redacted Local Logs (daemon.log)")}</h4>
+          <button type="button" id="ln-load-logs" class="btn" ${dis}>${tr("刷新最近 200 行", "Load Last 200 Lines")}</button>
         </div>
-        <pre class="ln-log-box">${esc(state.logs ? (state.logs.exists ? (state.logs.text || "(日志为空)") : "未找到 daemon.log") : "点击「刷新最近 200 行」加载脱敏日志。")}</pre>
+        <pre class="ln-log-box">${esc(state.logs ? (state.logs.exists ? (state.logs.text || tr("(日志为空)", "(Log is empty)")) : tr("未找到 daemon.log", "daemon.log not found")) : tr("点击「刷新最近 200 行」加载脱敏日志。", 'Click "Load Last 200 Lines" to view redacted logs.'))}</pre>
       </div>
     `;
   }
@@ -197,8 +207,8 @@ export function mountLocalNodePanel(container, {
     return `
       <div class="ln-card">
         <div class="ln-head-row">
-          <h4>本机 Workers（workers.json）</h4>
-          <button type="button" id="ln-scan-workers" class="btn" ${dis}>一键扫描本机 CLI</button>
+          <h4>${tr("本机 Workers（workers.json）", "Local Workers (workers.json)")}</h4>
+          <button type="button" id="ln-scan-workers" class="btn" ${dis}>${tr("一键扫描本机 CLI", "Scan Local CLIs")}</button>
         </div>
         ${state.workers.length ? `
           <div class="ln-worker-list">
@@ -216,58 +226,61 @@ export function mountLocalNodePanel(container, {
                     <label class="ln-checkbox" style="margin-top:6px;align-items:flex-start">
                       <input type="checkbox" class="ln-toggle-transcript" data-key="${esc(w.key)}" ${saveTranscriptOn ? "checked" : ""} ${dis}>
                       <span>
-                        <strong>保存执行过程摘要</strong>（默认关闭）<br>
-                        <span class="ln-muted">保存执行过程摘要，方便任务完成后回看。仅保存助手公开的阶段性回复。开启后会将已脱敏摘录上传至 Hub，已有相应任务读取权限的角色可能读到；关闭时不新增历史文字上传，不影响原有实时进度。</span>
+                        <strong>${tr("保存执行过程摘要", "Save execution summary excerpts")}</strong>${tr("（默认关闭）", " (off by default)")}<br>
+                        <span class="ln-muted">${tr(
+                          "保存执行过程摘要，方便任务完成后回看。仅保存助手公开的阶段性回复。开启后会将已脱敏摘录上传至 Hub，已有相应任务读取权限的角色可能读到；关闭时不新增历史文字上传，不影响原有实时进度。",
+                          "Save redacted execution excerpts for post-task review. Only public assistant milestone replies are saved and uploaded to the Hub (readable by roles with task read access). Turning this off stops uploading new excerpts without affecting live progress."
+                        )}</span>
                       </span>
                     </label>
                   ` : ""}
                 </div>
-                <button type="button" class="btn danger ln-del-worker" data-key="${esc(w.key)}" ${dis}>删除</button>
+                <button type="button" class="btn danger ln-del-worker" data-key="${esc(w.key)}" ${dis}>${tr("删除", "Delete")}</button>
               </div>
             `;
             }).join("")}
           </div>
-        ` : `<p class="ln-muted">当前本机尚未配置 Worker，可点击「一键扫描本机 CLI」或下方新增。</p>`}
+        ` : `<p class="ln-muted">${tr("当前本机尚未配置 Worker，可点击「一键扫描本机 CLI」或下方新增。", 'No local workers configured yet. Click "Scan Local CLIs" or add one below.')}</p>`}
       </div>
       <div class="ln-card">
-        <h4>新增 / 更新本机 Worker</h4>
+        <h4>${tr("新增 / 更新本机 Worker", "Add / Update Local Worker")}</h4>
         <form id="ln-worker-form" class="ln-form">
           <div class="ln-row">
             <label>Key
-              <input name="key" type="text" required placeholder="例如 claude 或 my-script" ${dis}>
+              <input name="key" type="text" required placeholder="${tr("例如 claude 或 my-script", "e.g. claude or my-script")}" ${dis}>
             </label>
-            <label>类型
+            <label>${tr("类型", "Kind")}
               <select name="kind" ${dis}>
                 <option value="agent">agent</option>
                 <option value="script">script</option>
               </select>
             </label>
           </div>
-          <label>启动命令（禁止 Shell 管道与重定向）
-            <input name="command" type="text" required placeholder="例如 claude 或 node scripts/job.mjs" ${dis}>
+          <label>${tr("启动命令（禁止 Shell 管道与重定向）", "Command (no shell pipes or redirects)")}
+            <input name="command" type="text" required placeholder="${tr("例如 claude 或 node scripts/job.mjs", "e.g. claude or node scripts/job.mjs")}" ${dis}>
           </label>
           <div class="ln-row">
-            <label>Preset（可选）
+            <label>${tr("Preset（可选）", "Preset (optional)")}
               <input name="preset" type="text" placeholder="claude / codex / t3 / ..." ${dis}>
             </label>
-            <label>审批策略
+            <label>${tr("审批策略", "Approval Policy")}
               <select name="approval_policy" ${dis}>
-                <option value="">默认</option>
-                <option value="never">never（直接执行）</option>
-                <option value="risk">risk（仅 agent）</option>
-                <option value="always">always（每次确认）</option>
+                <option value="">${tr("默认", "Default")}</option>
+                <option value="never">${tr("never（直接执行）", "never (run directly)")}</option>
+                <option value="risk">${tr("risk（仅 agent）", "risk (agent only)")}</option>
+                <option value="always">${tr("always（每次确认）", "always (confirm every run)")}</option>
               </select>
             </label>
           </div>
-          <label>描述（可选）
-            <input name="description" type="text" placeholder="简述该 Worker 用途" ${dis}>
+          <label>${tr("描述（可选）", "Description (optional)")}
+            <input name="description" type="text" placeholder="${tr("简述该 Worker 用途", "Briefly describe what this worker does")}" ${dis}>
           </label>
           <label class="ln-checkbox">
             <input name="dry_test" type="checkbox" ${dis}>
-            保存前试跑校验（script 类型适用，失败不落盘）
+            ${tr("保存前试跑校验（script 类型适用，失败不落盘）", "Dry-run check before saving (for script workers; unsaved on failure)")}
           </label>
           <div class="ln-actions">
-            <button type="submit" class="btn primary" ${dis}>保存 Worker</button>
+            <button type="submit" class="btn primary" ${dis}>${tr("保存 Worker", "Save Worker")}</button>
           </div>
         </form>
       </div>
@@ -276,49 +289,52 @@ export function mountLocalNodePanel(container, {
 
   function renderAuthTab() {
     const dis = effectiveReadOnly ? "disabled" : "";
+    const en = isEn();
     const isDarwin = (state.session?.platform || state.connection?.platform) === "darwin";
     const im = state.connection?.imessage || { supported: isDarwin, enabled: false, targets: [] };
     return `
       <div class="ln-card">
-        <h4>T3 Code 本机原生 MCP 配对</h4>
+        <h4>${tr("T3 Code 本机原生 MCP 配对", "T3 Code Local Native MCP Pairing")}</h4>
         ${state.t3Items.map((it) => `
           <div class="ln-worker-item">
             <div>
               <strong>${esc(it.name || it.worker_key)}</strong>
-              <span class="ln-badge">${it.ready ? "已授权" : esc(it.reason || "未授权")}</span>
-              <div class="ln-muted">目录：<code>${esc(it.base_dir)}</code> · 服务：${it.server_online ? "在线" : "离线"}</div>
+              <span class="ln-badge">${it.ready ? tr("已授权", "Authorized") : esc(it.reason || tr("未授权", "Not authorized"))}</span>
+              <div class="ln-muted">${en
+                ? `Directory: <code>${esc(it.base_dir)}</code> · Server: ${it.server_online ? "Online" : "Offline"}`
+                : `目录：<code>${esc(it.base_dir)}</code> · 服务：${it.server_online ? "在线" : "离线"}`}</div>
             </div>
             <div class="ln-actions">
-              <button type="button" class="btn primary ln-t3-pair" data-key="${esc(it.worker_key)}" data-base="${esc(it.base_dir)}" data-mode="headless" ${dis}>无头配对</button>
-              <button type="button" class="btn ln-t3-revoke" data-key="${esc(it.worker_key)}" data-base="${esc(it.base_dir)}" ${dis}>撤销</button>
+              <button type="button" class="btn primary ln-t3-pair" data-key="${esc(it.worker_key)}" data-base="${esc(it.base_dir)}" data-mode="headless" ${dis}>${tr("无头配对", "Headless Pair")}</button>
+              <button type="button" class="btn ln-t3-revoke" data-key="${esc(it.worker_key)}" data-base="${esc(it.base_dir)}" ${dis}>${tr("撤销", "Revoke")}</button>
             </div>
           </div>
         `).join("")}
         ${state.t3Fallback ? `
           <div class="ln-callout warn">
-            <div><strong>无头配对未完成：</strong>${esc(state.t3Fallback.reason)}</div>
-            <div>手动命令：<code>${esc(state.t3Fallback.manual_pairing_cmd)}</code></div>
-            ${state.t3Fallback.manual_t3_cli_cmd ? `<div>配对码命令：<code>${esc(state.t3Fallback.manual_t3_cli_cmd)}</code></div>` : ""}
+            <div><strong>${tr("无头配对未完成：", "Headless pairing incomplete: ")}</strong>${esc(state.t3Fallback.reason)}</div>
+            <div>${tr("手动命令：", "Manual command: ")}<code>${esc(state.t3Fallback.manual_pairing_cmd)}</code></div>
+            ${state.t3Fallback.manual_t3_cli_cmd ? `<div>${tr("配对码命令：", "Pairing code command: ")}<code>${esc(state.t3Fallback.manual_t3_cli_cmd)}</code></div>` : ""}
             ${state.t3Fallback.fallback_available ? `
-              <button type="button" id="ln-t3-browser-fallback" class="btn" data-key="${esc(state.t3Fallback.worker_key || "")}" data-base="${esc(state.t3Fallback.base_dir)}" ${dis}>使用本机浏览器授权回退</button>
+              <button type="button" id="ln-t3-browser-fallback" class="btn" data-key="${esc(state.t3Fallback.worker_key || "")}" data-base="${esc(state.t3Fallback.base_dir)}" ${dis}>${tr("使用本机浏览器授权回退", "Fall Back to Local Browser Auth")}</button>
             ` : ""}
           </div>
         ` : ""}
       </div>
       ${isDarwin ? `
         <div class="ln-card">
-          <h4>macOS iMessage 本机提醒引导</h4>
+          <h4>${tr("macOS iMessage 本机提醒引导", "macOS iMessage Local Wake Guide")}</h4>
           <form id="ln-imessage-form" class="ln-form">
             <label class="ln-checkbox">
               <input name="enabled" type="checkbox" ${im.enabled ? "checked" : ""} ${dis}>
-              开启本机 iMessage 唤醒提醒（AH_IMESSAGE_WAKE=1）
+              ${tr("开启本机 iMessage 唤醒提醒（AH_IMESSAGE_WAKE=1）", "Enable local iMessage wake notifications (AH_IMESSAGE_WAKE=1)")}
             </label>
-            <label>允许接收的联系人白名单（手机号或 Apple ID，逗号分隔）
+            <label>${tr("允许接收的联系人白名单（手机号或 Apple ID，逗号分隔）", "Allowed recipient whitelist (phone numbers or Apple IDs, comma-separated)")}
               <input name="targets" type="text" value="${esc((im.targets || []).join(", "))}" placeholder="+8613800138000, you@icloud.com" ${dis}>
             </label>
             <div class="ln-actions">
-              <button type="submit" class="btn primary" ${dis}>保存 iMessage 设置</button>
-              <button type="button" id="ln-imessage-test" class="btn" ${dis}>测试发送门铃</button>
+              <button type="submit" class="btn primary" ${dis}>${tr("保存 iMessage 设置", "Save iMessage Settings")}</button>
+              <button type="button" id="ln-imessage-test" class="btn" ${dis}>${tr("测试发送门铃", "Send Test Ping")}</button>
             </div>
           </form>
         </div>
@@ -364,15 +380,18 @@ export function mountLocalNodePanel(container, {
         </style>
         ${effectiveReadOnly ? `
           <div class="ln-callout warn">
-            <strong>只读提示：</strong>当前不是通过本机回环地址访问，已禁用本机高权写操作。请在该主机终端执行 <code>ah ui</code> 打开本机管理面。
+            ${tr(
+              "<strong>只读提示：</strong>当前不是通过本机回环地址访问，已禁用本机高权写操作。请在该主机终端执行 <code>ah ui</code> 打开本机管理面。",
+              "<strong>Read-only notice:</strong> You are not accessing via local loopback, so privileged local write actions are disabled. Run <code>ah ui</code> in the host terminal to open local management."
+            )}
           </div>
         ` : ""}
         ${state.flash ? `<div class="ln-callout ${esc(state.flash.kind)}">${esc(state.flash.text)}</div>` : ""}
         <div class="ln-tabs">
-          <button type="button" class="ln-tab ${tab === "connection" ? "active" : ""}" data-tab="connection">① 连接与重连</button>
-          <button type="button" class="ln-tab ${tab === "doctor" ? "active" : ""}" data-tab="doctor">② 离线体检与日志</button>
-          <button type="button" class="ln-tab ${tab === "workers" ? "active" : ""}" data-tab="workers">③ 本机 Workers</button>
-          <button type="button" class="ln-tab ${tab === "auth" ? "active" : ""}" data-tab="auth">④ T3 / Mac 授权</button>
+          <button type="button" class="ln-tab ${tab === "connection" ? "active" : ""}" data-tab="connection">${tr("① 连接与重连", "① Connection")}</button>
+          <button type="button" class="ln-tab ${tab === "doctor" ? "active" : ""}" data-tab="doctor">${tr("② 离线体检与日志", "② Doctor & Logs")}</button>
+          <button type="button" class="ln-tab ${tab === "workers" ? "active" : ""}" data-tab="workers">${tr("③ 本机 Workers", "③ Local Workers")}</button>
+          <button type="button" class="ln-tab ${tab === "auth" ? "active" : ""}" data-tab="auth">${tr("④ T3 / Mac 授权", "④ T3 / Mac Auth")}</button>
         </div>
         <div class="ln-body">
           ${tab === "connection" ? renderConnectionTab() : ""}
@@ -410,10 +429,10 @@ export function mountLocalNodePanel(container, {
             },
           });
           state.connection = res.connection || state.connection;
-          setFlash("ok", "连接配置已保存，请重启本机节点服务使变更生效。");
+          setFlash("ok", tr("连接配置已保存，请重启本机节点服务使变更生效。", "Connection settings saved. Restart the local node service for changes to take effect."));
           if (typeof onChanged === "function") onChanged("connection");
         } catch (err) {
-          setFlash("err", err.message || "保存失败");
+          setFlash("err", err.message || tr("保存失败", "Failed to save"));
         }
       });
     }
@@ -432,12 +451,14 @@ export function mountLocalNodePanel(container, {
             },
           });
           if (res.ok) {
-            setFlash("ok", `Hub 连通正常（${res.latency_ms}ms，HTTP ${res.status}）`);
+            setFlash("ok", isEn()
+              ? `Hub reachable (${res.latency_ms}ms, HTTP ${res.status})`
+              : `Hub 连通正常（${res.latency_ms}ms，HTTP ${res.status}）`);
           } else {
-            setFlash("err", res.error || "Hub 连通性测试失败");
+            setFlash("err", res.error ? (isEn() ? translateErrorMessage(res.error) : res.error) : tr("Hub 连通性测试失败", "Hub connectivity test failed"));
           }
         } catch (err) {
-          setFlash("err", err.message || "测试失败");
+          setFlash("err", err.message || tr("测试失败", "Test failed"));
         }
       });
     }
@@ -449,9 +470,9 @@ export function mountLocalNodePanel(container, {
         try {
           const res = await reqJson("/doctor");
           state.doctor = res.report || null;
-          setFlash("ok", "离线体检完成");
+          setFlash("ok", tr("离线体检完成", "Offline diagnostics complete"));
         } catch (err) {
-          setFlash("err", err.message || "Doctor 执行失败");
+          setFlash("err", err.message || tr("Doctor 执行失败", "Doctor check failed"));
         }
       });
     }
@@ -464,7 +485,7 @@ export function mountLocalNodePanel(container, {
           state.logs = await reqJson("/logs?tail=200");
           render();
         } catch (err) {
-          setFlash("err", err.message || "读取日志失败");
+          setFlash("err", err.message || tr("读取日志失败", "Failed to load logs"));
         }
       });
     }
@@ -476,10 +497,12 @@ export function mountLocalNodePanel(container, {
         try {
           const res = await reqJson("/workers/scan", { method: "POST", body: {} });
           state.workers = res.workers || [];
-          setFlash("ok", `扫描完成：新增 ${(res.added || []).length} 个，更新 ${(res.updated || []).length} 个，修复 ${(res.repaired || []).length} 个`);
+          setFlash("ok", isEn()
+            ? `Scan complete: ${(res.added || []).length} added, ${(res.updated || []).length} updated, ${(res.repaired || []).length} repaired`
+            : `扫描完成：新增 ${(res.added || []).length} 个，更新 ${(res.updated || []).length} 个，修复 ${(res.repaired || []).length} 个`);
           if (typeof onChanged === "function") onChanged("workers");
         } catch (err) {
-          setFlash("err", err.message || "扫描失败");
+          setFlash("err", err.message || tr("扫描失败", "Scan failed"));
         }
       });
     }
@@ -505,10 +528,10 @@ export function mountLocalNodePanel(container, {
           });
           const wRes = await reqJson("/workers");
           state.workers = wRes.workers || [];
-          setFlash("ok", `Worker "${key}" 已保存`);
+          setFlash("ok", isEn() ? `Worker "${key}" saved` : `Worker "${key}" 已保存`);
           if (typeof onChanged === "function") onChanged("workers");
         } catch (err) {
-          setFlash("err", err.message || "保存 Worker 失败");
+          setFlash("err", err.message || tr("保存 Worker 失败", "Failed to save worker"));
         }
       });
     }
@@ -531,13 +554,17 @@ export function mountLocalNodePanel(container, {
           setFlash(
             "ok",
             nextVal
-              ? `已为 Worker "${key}" 开启执行过程摘要上传（仅保存助手公开的阶段性回复，重启本机节点或等待配置同步后生效）`
-              : `已为 Worker "${key}" 关闭执行过程摘要上传，不再新增历史文字上传（不删除已有记录）`
+              ? (isEn()
+                  ? `Enabled execution summary excerpts for worker "${key}" (public assistant milestones only; takes effect after restart or config sync)`
+                  : `已为 Worker "${key}" 开启执行过程摘要上传（仅保存助手公开的阶段性回复，重启本机节点或等待配置同步后生效）`)
+              : (isEn()
+                  ? `Disabled execution summary excerpts for worker "${key}" (existing records are kept)`
+                  : `已为 Worker "${key}" 关闭执行过程摘要上传，不再新增历史文字上传（不删除已有记录）`)
           );
           if (typeof onChanged === "function") onChanged("workers");
         } catch (err) {
           chk.checked = !nextVal;
-          setFlash("err", err.message || "更新过程摘要设置失败");
+          setFlash("err", err.message || tr("更新过程摘要设置失败", "Failed to update summary excerpt setting"));
         }
       });
     });
@@ -554,12 +581,14 @@ export function mountLocalNodePanel(container, {
           setFlash(
             "ok",
             refs.length
-              ? `已移除 Worker "${key}"（未删除脚本文件：${refs.join(", ")}）`
-              : `已移除 Worker "${key}"`
+              ? (isEn()
+                  ? `Removed worker "${key}" (script files kept: ${refs.join(", ")})`
+                  : `已移除 Worker "${key}"（未删除脚本文件：${refs.join(", ")}）`)
+              : (isEn() ? `Removed worker "${key}"` : `已移除 Worker "${key}"`)
           );
           if (typeof onChanged === "function") onChanged("workers");
         } catch (err) {
-          setFlash("err", err.message || "删除 Worker 失败");
+          setFlash("err", err.message || tr("删除 Worker 失败", "Failed to delete worker"));
         }
       });
     });
@@ -579,12 +608,12 @@ export function mountLocalNodePanel(container, {
           });
           const t3Res = await reqJson("/t3-auth");
           state.t3Items = t3Res.items || [];
-          setFlash("ok", "T3 本机配对成功");
+          setFlash("ok", tr("T3 本机配对成功", "T3 local pairing succeeded"));
         } catch (err) {
           if (err.payload?.fallback_available || err.payload?.manual_pairing_cmd) {
             state.t3Fallback = err.payload;
           }
-          setFlash("err", err.message || "T3 配对失败");
+          setFlash("err", err.message || tr("T3 配对失败", "T3 pairing failed"));
         }
       });
     });
@@ -605,9 +634,9 @@ export function mountLocalNodePanel(container, {
           state.t3Fallback = null;
           const t3Res = await reqJson("/t3-auth");
           state.t3Items = t3Res.items || [];
-          setFlash("ok", "T3 浏览器授权完成");
+          setFlash("ok", tr("T3 浏览器授权完成", "T3 browser authorization complete"));
         } catch (err) {
-          setFlash("err", err.message || "T3 浏览器授权失败");
+          setFlash("err", err.message || tr("T3 浏览器授权失败", "T3 browser authorization failed"));
         }
       });
     }
@@ -622,9 +651,9 @@ export function mountLocalNodePanel(container, {
           });
           const t3Res = await reqJson("/t3-auth");
           state.t3Items = t3Res.items || [];
-          setFlash("ok", "已撤销本机 T3 授权凭据");
+          setFlash("ok", tr("已撤销本机 T3 授权凭据", "Local T3 authorization revoked"));
         } catch (err) {
-          setFlash("err", err.message || "撤销失败");
+          setFlash("err", err.message || tr("撤销失败", "Failed to revoke"));
         }
       });
     });
@@ -644,9 +673,9 @@ export function mountLocalNodePanel(container, {
             },
           });
           if (state.connection) state.connection.imessage = res.imessage;
-          setFlash("ok", "iMessage 本机提醒配置已保存");
+          setFlash("ok", tr("iMessage 本机提醒配置已保存", "iMessage local wake settings saved"));
         } catch (err) {
-          setFlash("err", err.message || "保存 iMessage 配置失败");
+          setFlash("err", err.message || tr("保存 iMessage 配置失败", "Failed to save iMessage settings"));
         }
       });
     }
@@ -663,12 +692,12 @@ export function mountLocalNodePanel(container, {
             body: { target: firstTarget },
           });
           if (res.ok) {
-            setFlash("ok", `测试门铃已发送至 ${res.target}`);
+            setFlash("ok", isEn() ? `Test ping sent to ${res.target}` : `测试门铃已发送至 ${res.target}`);
           } else {
-            setFlash("err", res.error || "iMessage 测试发送失败");
+            setFlash("err", res.error ? (isEn() ? translateErrorMessage(res.error) : res.error) : tr("iMessage 测试发送失败", "Failed to send iMessage test"));
           }
         } catch (err) {
-          setFlash("err", err.message || "测试发送失败");
+          setFlash("err", err.message || tr("测试发送失败", "Failed to send test"));
         }
       });
     }

@@ -1,5 +1,7 @@
 // 零依赖人话时间与 5 段 Cron 双向转换及浏览器端触发预览工具（Browser ESM / Node 通用）。
 
+import { isEn, tr } from "./i18n.js";
+
 const DEFAULT_TZ = "Asia/Shanghai";
 
 const MACRO_MAP = {
@@ -34,6 +36,18 @@ const DOW_CN = {
   5: "五",
   6: "六",
 };
+
+const DOW_EN = {
+  0: "Sun",
+  1: "Mon",
+  2: "Tue",
+  3: "Wed",
+  4: "Thu",
+  5: "Fri",
+  6: "Sat",
+};
+
+const MONTH_EN_SHORT = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 const MON_FIRST_ORDER = [1, 2, 3, 4, 5, 6, 0];
 
@@ -258,26 +272,41 @@ function formatExplicitMonthDayCron(rawExpr) {
   }
   if (!months.length) return "";
   months.sort((a, b) => a - b);
+  if (isEn()) {
+    const monStr = months.map((m) => MONTH_EN_SHORT[m] || String(m)).join(", ");
+    return `${monStr} ${d} at ${pad2(h)}:${pad2(m)}`;
+  }
   return `${months.join("、")} 月的 ${d} 日 ${pad2(h)}:${pad2(m)}`;
 }
 
 export function formatHumanSchedule(sch) {
-  if (!sch || typeof sch !== "object") return "未设排期";
+  const en = isEn();
+  if (!sch || typeof sch !== "object") return en ? "No schedule" : "未设排期";
   if (sch.trigger_type === "event" || sch.task_template?.trigger?.type === "event") {
     const deb = Number(sch.task_template?.trigger?.debounce_sec || 0);
+    if (en) return deb > 0 ? `Event trigger · ${deb}s debounce` : "Event trigger · Instant";
     return deb > 0 ? `事件触发 · 防抖 ${deb}s` : "事件触发 · 即时";
   }
   const st = cronToHumanState(sch.cron_expr || "", sch.interval_min || 60);
   const hhmm = `${pad2(st.hour)}:${pad2(st.minute)}`;
 
-  if (st.freq === "daily") return `每天 ${hhmm}`;
-  if (st.freq === "weekdays") return `工作日 ${hhmm}`;
+  if (st.freq === "daily") return en ? `Daily ${hhmm}` : `每天 ${hhmm}`;
+  if (st.freq === "weekdays") return en ? `Weekdays ${hhmm}` : `工作日 ${hhmm}`;
   if (st.freq === "weekly") {
+    if (en) {
+      const labels = (st.weekdays || []).map((d) => DOW_EN[d] || String(d)).join(", ");
+      return `${labels || "Mon"} ${hhmm}`;
+    }
     const labels = (st.weekdays || []).map((d) => DOW_CN[d] || String(d)).join("、");
     return `每周${labels || "一"} ${hhmm}`;
   }
-  if (st.freq === "monthly") return `每月 ${st.monthDay} 日 ${hhmm}`;
+  if (st.freq === "monthly") return en ? `Monthly on day ${st.monthDay} at ${hhmm}` : `每月 ${st.monthDay} 日 ${hhmm}`;
   if (st.freq === "interval") {
+    if (en) {
+      if (st.intervalUnit === "d") return st.intervalVal === 1 ? "Daily" : `Every ${st.intervalVal} days`;
+      if (st.intervalUnit === "h") return st.intervalVal === 1 ? "Every hour" : `Every ${st.intervalVal}h`;
+      return `Every ${st.intervalVal} min`;
+    }
     if (st.intervalUnit === "d") return st.intervalVal === 1 ? "每天" : `每 ${st.intervalVal} 天`;
     if (st.intervalUnit === "h") return `每 ${st.intervalVal} 小时`;
     return `每 ${st.intervalVal} 分钟`;
@@ -286,7 +315,7 @@ export function formatHumanSchedule(sch) {
   if (explicitLabel) return explicitLabel;
   const tz = String(sch.timezone || "").trim();
   if (st.rawCron) return tz ? `${st.rawCron} · ${tz}` : st.rawCron;
-  return "自定义排期";
+  return en ? "Custom schedule" : "自定义排期";
 }
 
 function replaceAliases(token, aliasMap) {
@@ -444,6 +473,7 @@ export function computePreviewNextRunMs(scheduleConfig = {}, timeZone = DEFAULT_
 export function formatNextRunAtText(nextMs, timeZone = DEFAULT_TZ, now = Date.now()) {
   const num = Number(nextMs);
   if (!Number.isFinite(num) || num <= 0) return "";
+  const en = isEn();
   const tz = String(timeZone || DEFAULT_TZ).trim() || DEFAULT_TZ;
   const today = getPartsInTz(now, tz);
   const tomorrow = getPartsInTz(Number(now) + 86_400_000, tz);
@@ -451,19 +481,21 @@ export function formatNextRunAtText(nextMs, timeZone = DEFAULT_TZ, now = Date.no
   const hhmm = `${pad2(target.hour)}:${pad2(target.minute)}`;
 
   if (target.year === today.year && target.month === today.month && target.day === today.day) {
-    return `今天 ${hhmm}`;
+    return en ? `Today ${hhmm}` : `今天 ${hhmm}`;
   }
   if (target.year === tomorrow.year && target.month === tomorrow.month && target.day === tomorrow.day) {
-    return `明天 ${hhmm}`;
+    return en ? `Tomorrow ${hhmm}` : `明天 ${hhmm}`;
   }
   if (target.year === today.year) {
-    return `${target.month}月${target.day}日 ${hhmm}`;
+    return en ? `${MONTH_EN_SHORT[target.month] || target.month} ${target.day} ${hhmm}` : `${target.month}月${target.day}日 ${hhmm}`;
   }
-  return `${target.year}年${target.month}月${target.day}日 ${hhmm}`;
+  return en
+    ? `${target.year}-${pad2(target.month)}-${pad2(target.day)} ${hhmm}`
+    : `${target.year}年${target.month}月${target.day}日 ${hhmm}`;
 }
 
 export function previewNextRunText(scheduleConfig = {}, timeZone = DEFAULT_TZ, now = Date.now()) {
   const nextMs = computePreviewNextRunMs(scheduleConfig, timeZone, now);
-  if (!nextMs) return "Cron 表达式格式有误";
-  return `下次触发：${formatNextRunAtText(nextMs, timeZone, now)}`;
+  if (!nextMs) return tr("Cron 表达式格式有误", "Invalid Cron expression");
+  return `${tr("下次触发：", "Next run: ")}${formatNextRunAtText(nextMs, timeZone, now)}`;
 }

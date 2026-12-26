@@ -1,5 +1,6 @@
 // 待上传附件队列渲染与交互绑定（供派单弹窗、首页待回复卡片与线程详情页复用）。
 
+import { tr } from "../i18n.js";
 import { escapeHtml, formatBytes } from "../utils.js";
 
 // 按文件名 + 大小 + 修改时间去重追加待传文件。
@@ -22,7 +23,7 @@ export function renderPendingFileChips(files = [], { attrName = "data-remove-pen
         <span>📎</span>
         <span class="attachment-name truncate">${escapeHtml(f.name)}</span>
         <span class="attachment-size">${escapeHtml(formatBytes(f.size))}</span>
-        <button type="button" class="btn btn-ghost btn-sm attachment-action-btn" ${attrName}="${escapeHtml(`${idPrefix}${idx}`)}" title="移除">×</button>
+        <button type="button" class="btn btn-ghost btn-sm attachment-action-btn" ${attrName}="${escapeHtml(`${idPrefix}${idx}`)}" title="${escapeHtml(tr("移除", "Remove"))}">×</button>
       </span>
     `
     )

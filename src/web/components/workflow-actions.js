@@ -1,4 +1,5 @@
 import { api } from "../api.js";
+import { isEn, tr } from "../i18n.js";
 import { uiIcon } from "../icons.js";
 import {
   explainFailureVM,
@@ -74,29 +75,38 @@ export function renderWorkflowActionControls(run, { prefix = "wf", showErrorSumm
       ? ""
       : isGateBlocked
         ? `<div class="tr-failure-box is-warn" style="margin-bottom:6px">
-            <div class="tr-failure-summary">该检查关卡未收到明确放行判定</div>
+            <div class="tr-failure-summary">${tr("该检查关卡未收到明确放行判定", "This check gate did not receive a clear pass decision")}</div>
           </div>`
         : `<div class="tr-failure-box${failInfo.isCapacityBlocked ? " is-warn" : ""}" style="margin-bottom:6px">
             <div class="tr-failure-summary">${escapeHtml(failInfo.summary)}</div>
             ${failInfo.suggestion ? `<div class="tr-failure-suggestion">${escapeHtml(failInfo.suggestion)}</div>` : ""}
-            ${showEvidenceFold ? `<details class="tr-subfold tr-evidence-fold"><summary>技术细节（已脱敏）</summary><pre class="code-box tr-raw-pre">${escapeHtml(safeEvidence)}</pre></details>` : ""}
+            ${showEvidenceFold ? `<details class="tr-subfold tr-evidence-fold"><summary>${tr("技术细节（已脱敏）", "Technical details (redacted)")}</summary><pre class="code-box tr-raw-pre">${escapeHtml(safeEvidence)}</pre></details>` : ""}
           </div>`;
     const hintText = isGateBlocked
-      ? "提示：该步为检查关卡，未收到明确放行判定；核对回执后可点「手动放行继续」推进，或「重新执行本步」重跑。"
+      ? tr(
+          "提示：该步为检查关卡，未收到明确放行判定；核对回执后可点「手动放行继续」推进，或「重新执行本步」重跑。",
+          'Note: This check gate did not receive a clear pass decision. Review the output, then click "Approve & Continue" or "Re-run Step".'
+        )
       : effectiveHideRetry
-        ? "提示：当前步骤受额度、限流或登录状态限制，暂不直接重试。处理完限制后可重新执行，或选择跳过此步继续 / 终止协作。"
-        : "提示：「跳过此步继续」会带着已完成的结果推进到下一步，失败节点的内容不会自动重跑。";
+        ? tr(
+            "提示：当前步骤受额度、限流或登录状态限制，暂不直接重试。处理完限制后可重新执行，或选择跳过此步继续 / 终止协作。",
+            'Note: This step is blocked by quota, rate limit, or auth status. Resolve the limit first, or choose "Skip & Continue" / "Stop Workflow".'
+          )
+        : tr(
+            "提示：「跳过此步继续」会带着已完成的结果推进到下一步，失败节点的内容不会自动重跑。",
+            'Note: "Skip & Continue" advances with completed outputs only; failed items will not be re-run automatically.'
+          );
     return `
       <div class="wf-action-group" data-wf-group="${escapeHtml(id)}">
         ${errorBoxHtml}
         <div class="wf-action-bar">
           ${
             !effectiveHideRetry
-              ? `<button type="button" class="btn btn-sm btn-primary" data-${prefix}-retry="${escapeHtml(id)}">${uiIcon("retry", 12)} ${isGateBlocked ? "重新执行本步" : "重试失败项"}</button>`
+              ? `<button type="button" class="btn btn-sm btn-primary" data-${prefix}-retry="${escapeHtml(id)}">${uiIcon("retry", 12)} ${isGateBlocked ? tr("重新执行本步", "Re-run Step") : tr("重试失败项", "Retry Failed")}</button>`
               : ""
           }
-          <button type="button" class="btn btn-sm btn-secondary" data-${prefix}-skip="${escapeHtml(id)}" title="${isGateBlocked ? "人工核对本步产出后手动放行并进入下一步" : "将带着已完成的部分继续推进，失败部分不会重跑"}">${isGateBlocked ? "手动放行继续" : "跳过此步继续"}</button>
-          <button type="button" class="btn btn-sm btn-danger" data-${prefix}-cancel="${escapeHtml(id)}">终止协作</button>
+          <button type="button" class="btn btn-sm btn-secondary" data-${prefix}-skip="${escapeHtml(id)}" title="${escapeHtml(isGateBlocked ? tr("人工核对本步产出后手动放行并进入下一步", "Manually approve this step's output and move to the next step") : tr("将带着已完成的部分继续推进，失败部分不会重跑", "Continue with completed outputs; failed parts will not be re-run"))}">${isGateBlocked ? tr("手动放行继续", "Approve & Continue") : tr("跳过此步继续", "Skip & Continue")}</button>
+          <button type="button" class="btn btn-sm btn-danger" data-${prefix}-cancel="${escapeHtml(id)}">${tr("终止协作", "Stop Workflow")}</button>
         </div>
         <div class="muted" style="font-size:11px;margin-top:4px">${hintText}</div>
       </div>
@@ -116,30 +126,30 @@ export function renderWorkflowActionControls(run, { prefix = "wf", showErrorSumm
         <div class="wf-action-bar">
           <input
             type="text"
-            placeholder="${isLastStep ? "填写完成备注（可选）..." : "给下一步补充要求（可选）..."}"
+            placeholder="${escapeHtml(isLastStep ? tr("填写完成备注（可选）...", "Completion note (optional)...") : tr("给下一步补充要求（可选）...", "Extra instructions for next step (optional)..."))}"
             value="${escapeHtml(confirmDraft)}"
             data-${prefix}-confirm-note="${escapeHtml(id)}"
           />
           <button type="button" class="btn btn-sm btn-primary" data-${prefix}-confirm="${escapeHtml(id)}" data-wf-last-step="${isLastStep ? "1" : "0"}">
-            ${uiIcon("check", 12)} ${isLastStep ? "确认完成" : "确认通过，进入下一步"}
+            ${uiIcon("check", 12)} ${isLastStep ? tr("确认完成", "Confirm Complete") : tr("确认通过，进入下一步", "Approve & Continue")}
           </button>
         </div>
         <div class="wf-action-bar">
-          <select data-${prefix}-back-step="${escapeHtml(id)}" title="选择需要退回重做的步骤">
+          <select data-${prefix}-back-step="${escapeHtml(id)}" title="${escapeHtml(tr("选择需要退回重做的步骤", "Choose which step to send back for revision"))}">
             ${backChoices
               .map(
                 (s, idx) =>
-                  `<option value="${idx}" ${idx === selectedBackIdx ? "selected" : ""}>退回重做：第 ${idx + 1} 步 ${escapeHtml(s.name)}</option>`
+                  `<option value="${idx}" ${idx === selectedBackIdx ? "selected" : ""}>${isEn() ? `Send back to: Step ${idx + 1} ${escapeHtml(s.name)}` : `退回重做：第 ${idx + 1} 步 ${escapeHtml(s.name)}`}</option>`
               )
               .join("")}
           </select>
           <input
             type="text"
-            placeholder="请写明需要修改的具体问题（退回时必填）..."
+            placeholder="${escapeHtml(tr("请写明需要修改的具体问题（退回时必填）...", "Describe what needs to be revised (required)..."))}"
             value="${escapeHtml(backDraft)}"
             data-${prefix}-back-note="${escapeHtml(id)}"
           />
-          <button type="button" class="btn btn-sm btn-secondary" data-${prefix}-send-back="${escapeHtml(id)}">退回修改</button>
+          <button type="button" class="btn btn-sm btn-secondary" data-${prefix}-send-back="${escapeHtml(id)}">${tr("退回修改", "Send Back")}</button>
         </div>
       </div>
     `;
@@ -171,11 +181,11 @@ async function runLockedAction(btn, busyLabel, fn) {
       b.disabled = prevDisabled[i];
     });
     btn.innerHTML = origHtml;
-    showToast(redactSensitiveDisplayText(err?.message || "操作失败"), true);
+    showToast(redactSensitiveDisplayText(err?.message || tr("操作失败", "Action failed")), true);
   }
 }
 
-export function bindWorkflowActionEvents(container, { prefix = "wf", reloadFn, cancelSource = "控制台" } = {}) {
+export function bindWorkflowActionEvents(container, { prefix = "wf", reloadFn, cancelSource = tr("控制台", "Console") } = {}) {
   if (!container || typeof container.querySelectorAll !== "function") return;
 
   container.querySelectorAll(`[data-${prefix}-confirm-note]`).forEach((input) => {
@@ -202,10 +212,10 @@ export function bindWorkflowActionEvents(container, { prefix = "wf", reloadFn, c
       const isLast = btn.getAttribute("data-wf-last-step") === "1";
       const noteEl = container.querySelector(`[data-${prefix}-confirm-note="${CSS.escape(id)}"]`);
       const note = String(noteEl?.value ?? wfConfirmDrafts.get(id) ?? "").trim();
-      void runLockedAction(btn, "处理中...", async () => {
+      void runLockedAction(btn, tr("处理中...", "Processing..."), async () => {
         await api.confirmWorkflow(id, note);
         clearWorkflowActionDrafts(id);
-        showToast(isLast ? "多步协作已确认完成" : "已确认通过，正在推进下一步");
+        showToast(isLast ? tr("多步协作已确认完成", "Workflow confirmed complete") : tr("已确认通过，正在推进下一步", "Approved—advancing to the next step"));
         await reloadFn();
       });
     });
@@ -217,16 +227,16 @@ export function bindWorkflowActionEvents(container, { prefix = "wf", reloadFn, c
       const noteEl = container.querySelector(`[data-${prefix}-back-note="${CSS.escape(id)}"]`);
       const feedback = String(noteEl?.value ?? wfBackNoteDrafts.get(id) ?? "").trim();
       if (!feedback) {
-        showToast("请先填写需要修改的具体意见", true);
+        showToast(tr("请先填写需要修改的具体意见", "Please enter revision feedback first"), true);
         noteEl?.focus?.();
         return;
       }
       const stepSel = container.querySelector(`[data-${prefix}-back-step="${CSS.escape(id)}"]`);
       const targetStepIndex = Number(stepSel?.value ?? wfBackStepDrafts.get(id) ?? 0);
-      void runLockedAction(btn, "退回中...", async () => {
+      void runLockedAction(btn, tr("退回中...", "Sending back..."), async () => {
         await api.sendBackWorkflow(id, { target_step_index: targetStepIndex, feedback });
         clearWorkflowActionDrafts(id);
-        showToast("已退回修改，正在重新执行");
+        showToast(tr("已退回修改，正在重新执行", "Sent back for revision—re-running"));
         await reloadFn();
       });
     });
@@ -235,10 +245,10 @@ export function bindWorkflowActionEvents(container, { prefix = "wf", reloadFn, c
   container.querySelectorAll(`[data-${prefix}-retry]`).forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.getAttribute(`data-${prefix}-retry`);
-      void runLockedAction(btn, "重试中...", async () => {
+      void runLockedAction(btn, tr("重试中...", "Retrying..."), async () => {
         await api.retryWorkflow(id);
         clearWorkflowActionDrafts(id);
-        showToast("已重新派发失败步骤");
+        showToast(tr("已重新派发失败步骤", "Failed step re-dispatched"));
         await reloadFn();
       });
     });
@@ -247,14 +257,17 @@ export function bindWorkflowActionEvents(container, { prefix = "wf", reloadFn, c
   container.querySelectorAll(`[data-${prefix}-skip]`).forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.getAttribute(`data-${prefix}-skip`);
-      void runLockedAction(btn, "推进中...", async () => {
+      void runLockedAction(btn, tr("推进中...", "Advancing..."), async () => {
         try {
           await api.skipWorkflow(id);
         } catch (err) {
           if (err?.code === "no_completed_output_to_skip") {
             if (
               !confirm(
-                "当前步骤尚无已完成的产出，强行跳过将不带本步结果继续推进下一步（建议优先「重试失败项」或「终止协作」）。确定仍要强行跳过吗？"
+                tr(
+                  "当前步骤尚无已完成的产出，强行跳过将不带本步结果继续推进下一步（建议优先「重试失败项」或「终止协作」）。确定仍要强行跳过吗？",
+                  'This step has no completed output yet. Force-skipping will advance without its result (consider "Retry Failed" or "Stop Workflow" instead). Force skip anyway?'
+                )
               )
             ) {
               return { cancelled: true };
@@ -265,7 +278,7 @@ export function bindWorkflowActionEvents(container, { prefix = "wf", reloadFn, c
           }
         }
         clearWorkflowActionDrafts(id);
-        showToast("已跳过当前失败并推进下一步");
+        showToast(tr("已跳过当前失败并推进下一步", "Skipped failed step and advanced"));
         await reloadFn();
         return { cancelled: false };
       });
@@ -275,11 +288,11 @@ export function bindWorkflowActionEvents(container, { prefix = "wf", reloadFn, c
   container.querySelectorAll(`[data-${prefix}-cancel]`).forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.getAttribute(`data-${prefix}-cancel`);
-      if (!confirm("确认终止这项多步协作吗？")) return;
-      void runLockedAction(btn, "终止中...", async () => {
-        await api.cancelWorkflow(id, `${cancelSource}终止协作`);
+      if (!confirm(tr("确认终止这项多步协作吗？", "Stop this multi-step workflow?"))) return;
+      void runLockedAction(btn, tr("终止中...", "Stopping..."), async () => {
+        await api.cancelWorkflow(id, isEn() ? `Workflow stopped (${cancelSource})` : `${cancelSource}终止协作`);
         clearWorkflowActionDrafts(id);
-        showToast("已终止协作");
+        showToast(tr("已终止协作", "Workflow stopped"));
         await reloadFn();
       });
     });

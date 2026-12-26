@@ -5,6 +5,7 @@
 
 import { spawn } from "node:child_process";
 import { loadConfigJson, loadOwnerToken, readLiveHubUrl } from "../core/config.mjs";
+import { isEnLocale, resolveCliLocale } from "../core/i18n.mjs";
 import { isLoopbackHubUrl } from "./flags.mjs";
 import { startLocalControlServer } from "../client/local-control-server.mjs";
 
@@ -49,9 +50,12 @@ export async function runLocalUi({
   startServerFn = startLocalControlServer,
   waitForSignal = true,
 } = {}) {
+  const en = isEnLocale(resolveCliLocale({ flags, env, configDir }));
   if (flags.host !== undefined) {
     const err = new Error(
-      "ah ui 不接受 --host 参数，仅允许绑定本机回环地址 127.0.0.1（non_loopback_bind_forbidden）"
+      en
+        ? "ah ui does not accept --host; only local loopback 127.0.0.1 is allowed (non_loopback_bind_forbidden)"
+        : "ah ui 不接受 --host 参数，仅允许绑定本机回环地址 127.0.0.1（non_loopback_bind_forbidden）"
     );
     err.code = "non_loopback_bind_forbidden";
     throw err;
@@ -61,7 +65,7 @@ export async function runLocalUi({
   if (flags.port !== undefined) {
     const n = Number(flags.port);
     if (!Number.isInteger(n) || n < 0 || n > 65535) {
-      const err = new Error(`无效 --port 参数: ${flags.port}`);
+      const err = new Error(en ? `Invalid --port value: ${flags.port}` : `无效 --port 参数: ${flags.port}`);
       err.code = "invalid_port";
       throw err;
     }
@@ -97,11 +101,23 @@ export async function runLocalUi({
             if (codeData?.code) {
               const targetUrl = `${localHubUrl}/?login=${encodeURIComponent(codeData.code)}&next=local-node`;
               const minutes = Math.max(1, Math.round(Number(codeData.ttl_ms || 300_000) / 60_000));
-              log("✓ 检测到本机 Hub 运行中，已复用 Hub 控制台打开「本机节点管理」（同机合流，不额外占用端口）");
-              log(`  一次性直达链接（${minutes} 分钟内有效，用完即废，勿分享）: ${targetUrl}`);
+              log(
+                en
+                  ? '✓ Local Hub is running; opening "Local Node Management" inside the Hub console (same host, no extra port)'
+                  : "✓ 检测到本机 Hub 运行中，已复用 Hub 控制台打开「本机节点管理」（同机合流，不额外占用端口）"
+              );
+              log(
+                en
+                  ? `  One-time direct link (valid ${minutes}m, single use, do not share): ${targetUrl}`
+                  : `  一次性直达链接（${minutes} 分钟内有效，用完即废，勿分享）: ${targetUrl}`
+              );
               if (headless) {
                 const hubPort = new URL(localHubUrl).port || "8787";
-                log(`  远程 SSH 隧道提示: ssh -L ${hubPort}:127.0.0.1:${hubPort} <user>@<host>`);
+                log(
+                  en
+                    ? `  Remote SSH tunnel tip: ssh -L ${hubPort}:127.0.0.1:${hubPort} <user>@<host>`
+                    : `  远程 SSH 隧道提示: ssh -L ${hubPort}:127.0.0.1:${hubPort} <user>@<host>`
+                );
               } else if (!noOpen) {
                 opener(targetUrl);
               }
@@ -127,14 +143,26 @@ export async function runLocalUi({
     processEnv: env,
   });
 
-  log(`✓ 本机节点管理服务已启动（仅限回环 127.0.0.1:${rt.port}）`);
-  log(`  一次性登录链接（5 分钟内有效，用完即废，勿分享）: ${rt.loginUrl}`);
+  log(
+    en
+      ? `✓ Local node management UI started (loopback only: 127.0.0.1:${rt.port})`
+      : `✓ 本机节点管理服务已启动（仅限回环 127.0.0.1:${rt.port}）`
+  );
+  log(
+    en
+      ? `  One-time sign-in link (valid 5m, single use, do not share): ${rt.loginUrl}`
+      : `  一次性登录链接（5 分钟内有效，用完即废，勿分享）: ${rt.loginUrl}`
+  );
   if (headless) {
-    log(`  远程 SSH 隧道提示: ssh -L ${rt.port}:127.0.0.1:${rt.port} <user>@<host>`);
+    log(
+      en
+        ? `  Remote SSH tunnel tip: ssh -L ${rt.port}:127.0.0.1:${rt.port} <user>@<host>`
+        : `  远程 SSH 隧道提示: ssh -L ${rt.port}:127.0.0.1:${rt.port} <user>@<host>`
+    );
   } else if (!noOpen) {
     opener(rt.loginUrl);
   }
-  log("  按 Ctrl+C 停止本机节点管理服务。");
+  log(en ? "  Press Ctrl+C to stop the local management UI." : "  按 Ctrl+C 停止本机节点管理服务。");
 
   if (waitForSignal) {
     await new Promise((resolve) => {

@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import { loadAppEnv, writeLockedAppEnvVars } from "../../core/config.mjs";
 import { resolveApprovalSettings } from "../../core/approval-links.mjs";
 import { buildHubBrief } from "../../core/hub-health.mjs";
+import { isEnLocale, normalizeLocale, resolveHubLocale } from "../../core/i18n.mjs";
 import { resolveNotifyOnState, sanitizeAlertDetail } from "../../core/notifier.mjs";
 import { MAX_NOTIFY_TITLE_LEN, VALID_NOTIFY_URGENCIES, normalizeBarkOptions } from "../../core/playbooks.mjs";
 import { validateWebhookUrl } from "../../core/webhooks.mjs";
@@ -222,6 +223,7 @@ export async function handleAuthAdminRoutes(ctx) {
       ok: true,
       hub_url: getHubUrl(),
       auth_required: Boolean(curOwnerToken),
+      locale: normalizeLocale(appEnv.AH_LOCALE),
       notifier: {
         feishu_webhook: appEnv.AH_FEISHU_WEBHOOK || "",
         bark_url: appEnv.AH_BARK_URL || "",
@@ -281,6 +283,23 @@ export async function handleAuthAdminRoutes(ctx) {
       }
     }
     if (body.public_url !== undefined) updates.AH_PUBLIC_URL = String(body.public_url || "").trim().replace(/\/+$/, "");
+    if (body.locale !== undefined) {
+      const rawLoc = String(body.locale ?? "").trim();
+      if (!rawLoc || rawLoc.toLowerCase() === "auto") {
+        updates.AH_LOCALE = "";
+      } else {
+        const normLoc = normalizeLocale(rawLoc);
+        if (!normLoc) {
+          return sendError(
+            res,
+            400,
+            `无效的 locale "${rawLoc.slice(0, 32)}"（仅支持 auto / zh-CN / en）`,
+            "invalid_locale"
+          );
+        }
+        updates.AH_LOCALE = normLoc;
+      }
+    }
     if (body.approval_links !== undefined) updates.AH_APPROVAL_LINKS = body.approval_links ? "1" : "0";
     if (body.approval_link_ttl_min !== undefined) {
       updates.AH_APPROVAL_LINK_TTL_MIN = String(resolveApprovalSettings({ AH_APPROVAL_LINK_TTL_MIN: body.approval_link_ttl_min }).linkTtlMin);
@@ -328,12 +347,15 @@ export async function handleAuthAdminRoutes(ctx) {
     }
     const rawUrgency = typeof body.urgency === "string" ? body.urgency.trim().toLowerCase() : "";
     const urgency = VALID_NOTIFY_URGENCIES.has(rawUrgency) && rawUrgency !== "none" ? rawUrgency : null;
+    const hubEn = isEnLocale(resolveHubLocale({ env: ctx.env, configDir, processEnv: ctx.processEnv }));
     const title = typeof body.title === "string" && body.title.trim()
       ? sanitizeAlertDetail(body.title, MAX_NOTIFY_TITLE_LEN)
-      : "a2a-hub · 通知测试";
+      : (hubEn ? "a2a-hub · Test Alert" : "a2a-hub · 通知测试");
     const msgBody = typeof body.body === "string" && body.body.trim()
       ? sanitizeAlertDetail(body.body, 240)
-      : "如果你收到这条消息，说明机主推送通道配置成功。";
+      : (hubEn
+          ? "If you received this message, your owner notification channel is configured correctly."
+          : "如果你收到这条消息，说明机主推送通道配置成功。");
     const bark = body.bark !== undefined && body.bark !== null ? normalizeBarkOptions(body.bark) : null;
     const r = await notifier.sendAlert({
       title,

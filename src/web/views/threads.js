@@ -7,6 +7,7 @@ import { bindTaskActionEvents } from "../components/task-actions.js";
 import { renderThreadListBody, renderThreadListSidebar } from "../components/thread-list.js";
 import { renderThreadDetailView } from "../components/thread-process.js";
 import { bindWorkflowActionEvents } from "../components/workflow-actions.js";
+import { isEn, tr } from "../i18n.js";
 import { setState, store } from "../state.js";
 import {
   buildThreadListModel,
@@ -356,7 +357,7 @@ function loadAllWindow(targetSize = allListState.windowSize, { isLoadMore = fals
         allListState.stale = true;
         allListState.hasNewUpdates = true;
       }
-      allListState.error = String(err?.message || "加载任务记录失败");
+      allListState.error = String(err?.message || tr("加载任务记录失败", "Failed to load task records"));
       rerenderIfOnThreads("all");
     });
 }
@@ -396,7 +397,7 @@ function loadAllOlderPage() {
         allListState.stale = true;
         allListState.hasNewUpdates = true;
       }
-      allListState.error = String(err?.message || "加载更早记录失败");
+      allListState.error = String(err?.message || tr("加载更早记录失败", "Failed to load earlier records"));
       rerenderIfOnThreads("all");
     });
 }
@@ -450,7 +451,7 @@ function loadAttentionBatch({ append = false } = {}) {
         attentionListState.stale = true;
         attentionListState.hasNewUpdates = true;
       }
-      attentionListState.error = String(err?.message || "加载关注列表失败");
+      attentionListState.error = String(err?.message || tr("加载关注列表失败", "Failed to load attention list"));
       rerenderIfOnThreads("attention");
     });
 }
@@ -473,7 +474,7 @@ async function runDetailDepthPass(cid, { preserveErrorOnFail = false, isLoadOlde
     }
     const headThread = headRes?.thread;
     if (!headThread) {
-      const notFoundErr = new Error("该协作记录不存在或已被删除。");
+      const notFoundErr = new Error(tr("该协作记录不存在或已被删除。", "This record does not exist or has been deleted."));
       notFoundErr.status = 404;
       notFoundErr.code = "not_found";
       throw notFoundErr;
@@ -575,7 +576,7 @@ async function runDetailDepthPass(cid, { preserveErrorOnFail = false, isLoadOlde
       evictDeletedContext(cid);
       detailErrorState = {
         contextId: cid,
-        message: String(err?.message || "该协作记录不存在或已被删除。"),
+        message: String(err?.message || tr("该协作记录不存在或已被删除。", "This record does not exist or has been deleted.")),
       };
       setState({ selectedThreadDetail: null });
       return { loadedMore: false, stale: false };
@@ -583,7 +584,7 @@ async function runDetailDepthPass(cid, { preserveErrorOnFail = false, isLoadOlde
     if (failedOnCursorPage) {
       if (passUsedLoadOlder) {
         detailTargetCount = passPrevTarget;
-        showToast(err?.message || "加载更早记录失败", true);
+        showToast(err?.message || tr("加载更早记录失败", "Failed to load earlier records"), true);
       }
       detailDirtyDuringLoad = false;
       detailDirtyLoadOlder = false;
@@ -592,7 +593,7 @@ async function runDetailDepthPass(cid, { preserveErrorOnFail = false, isLoadOlde
     if (preserveErrorOnFail) {
       if (passUsedLoadOlder) {
         detailTargetCount = passPrevTarget;
-        showToast(err?.message || "加载更早记录失败", true);
+        showToast(err?.message || tr("加载更早记录失败", "Failed to load earlier records"), true);
       }
       detailDirtyDuringLoad = false;
       detailDirtyLoadOlder = false;
@@ -602,7 +603,7 @@ async function runDetailDepthPass(cid, { preserveErrorOnFail = false, isLoadOlde
     detailDirtyLoadOlder = false;
     detailErrorState = {
       contextId: cid,
-      message: String(err?.message || "暂时无法读取该协作记录，请稍后重试。"),
+      message: String(err?.message || tr("暂时无法读取该协作记录，请稍后重试。", "Unable to load this record right now. Please try again later.")),
     };
     setState({});
     return { loadedMore: false, stale: false };
@@ -833,7 +834,7 @@ function parseValidTimestampMs(raw) {
   return null;
 }
 
-const T3_THREAD_STATUS_LABELS = {
+const T3_THREAD_STATUS_LABELS_ZH = {
   running: "执行中",
   in_progress: "执行中",
   working: "执行中",
@@ -855,10 +856,33 @@ const T3_THREAD_STATUS_LABELS = {
   stopped: "已停止",
 };
 
+const T3_THREAD_STATUS_LABELS_EN = {
+  running: "Running",
+  in_progress: "Running",
+  working: "Running",
+  active: "Running",
+  idle: "Idle",
+  ready: "Idle",
+  waiting: "Waiting for input",
+  waiting_input: "Waiting for input",
+  "input-required": "Waiting for input",
+  needs_input: "Waiting for input",
+  paused: "Paused",
+  completed: "Completed",
+  done: "Completed",
+  finished: "Completed",
+  failed: "Failed",
+  error: "Failed",
+  canceled: "Canceled",
+  cancelled: "Canceled",
+  stopped: "Stopped",
+};
+
 function formatT3ThreadStatus(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
-  return T3_THREAD_STATUS_LABELS[s.toLowerCase()] || s;
+  const map = isEn() ? T3_THREAD_STATUS_LABELS_EN : T3_THREAD_STATUS_LABELS_ZH;
+  return map[s.toLowerCase()] || s;
 }
 
 // 渲染 T3 Code 旁路微脉搏与跨设备线程可达性（严格覆盖非 T3、远程直达、本地可访、未获线程号、降级保旧快照 5 种状态）。
@@ -949,29 +973,30 @@ export function renderTaskT3Pulse(task, agentMap = null, { pageHostname = undefi
   const updatedAt = parseValidTimestampMs(pulse?.updated_at);
   const isStale = Boolean(pulse?.stale === true && !isTerminal);
 
+  const en = isEn();
   const metaParts = ['<span class="t3-pulse-badge">T3</span>'];
   if (isWaitingThreadId) {
-    metaParts.push('<span class="t3-pulse-waiting">T3 执行中 · 尚未获取线程号（新线程将在完成后补展链接）</span>');
+    metaParts.push(`<span class="t3-pulse-waiting">${tr("T3 执行中 · 尚未获取线程号（新线程将在完成后补展链接）", "T3 running · Thread ID not yet available (link will appear once ready)")}</span>`);
   } else {
     if (threadStatus) {
-      metaParts.push(`<span class="t3-pulse-status">状态：${escapeHtml(formatT3ThreadStatus(threadStatus))}</span>`);
+      metaParts.push(`<span class="t3-pulse-status">${en ? `Status: ${escapeHtml(formatT3ThreadStatus(threadStatus))}` : `状态：${escapeHtml(formatT3ThreadStatus(threadStatus))}`}</span>`);
     }
     if (itemCount !== null) {
-      metaParts.push(`<span class="t3-pulse-metric">消息 ${itemCount}</span>`);
+      metaParts.push(`<span class="t3-pulse-metric">${en ? `Messages ${itemCount}` : `消息 ${itemCount}`}</span>`);
     }
     if (runCount !== null) {
-      metaParts.push(`<span class="t3-pulse-metric">轮次 ${runCount}</span>`);
+      metaParts.push(`<span class="t3-pulse-metric">${en ? `Runs ${runCount}` : `轮次 ${runCount}`}</span>`);
     }
     if (pendingReqCount > 0) {
-      metaParts.push(`<span class="t3-pulse-pending">T3 有待处理请求（${pendingReqCount} 项）</span>`);
+      metaParts.push(`<span class="t3-pulse-pending">${en ? `T3 has pending request(s) (${pendingReqCount})` : `T3 有待处理请求（${pendingReqCount} 项）`}</span>`);
     }
     if (updatedAt) {
       metaParts.push(
-        `<span class="t3-pulse-time" title="${escapeHtml(formatDateTime(updatedAt))}">更新于 ${escapeHtml(formatRelativeTime(updatedAt))}</span>`
+        `<span class="t3-pulse-time" title="${escapeHtml(formatDateTime(updatedAt))}">${en ? `Updated ${escapeHtml(formatRelativeTime(updatedAt))}` : `更新于 ${escapeHtml(formatRelativeTime(updatedAt))}`}</span>`
       );
     }
     if (isStale) {
-      metaParts.push('<span class="t3-pulse-stale">进度暂未刷新，显示上次记录</span>');
+      metaParts.push(`<span class="t3-pulse-stale">${tr("进度暂未刷新，显示上次记录", "Progress not refreshed yet; showing last snapshot")}</span>`);
     }
   }
 
@@ -980,7 +1005,7 @@ export function renderTaskT3Pulse(task, agentMap = null, { pageHostname = undefi
     if (openableHref) {
       reachHtml = `
         <div class="t3-pulse-reach">
-          <a class="btn btn-sm btn-secondary t3-pulse-link" href="${escapeHtml(openableHref)}" target="_blank" rel="noopener noreferrer">查看 T3 现场</a>
+          <a class="btn btn-sm btn-secondary t3-pulse-link" href="${escapeHtml(openableHref)}" target="_blank" rel="noopener noreferrer">${tr("查看 T3 现场", "Open in T3")}</a>
           ${threadId ? `<code class="mono t3-pulse-tid">${escapeHtml(threadId)}</code>` : ""}
         </div>`;
     } else if (threadId || rawThreadLink) {
@@ -988,7 +1013,11 @@ export function renderTaskT3Pulse(task, agentMap = null, { pageHostname = undefi
       const cmdTid = threadId || "<thread_id>";
       reachHtml = `
         <div class="t3-pulse-reach">
-          <span class="t3-pulse-local">仅执行设备本地可访 · 线程 <code class="mono">${escapeHtml(displayTid)}</code> · 请在执行设备打开 T3 Code 桌面端或运行 <code class="mono">t3 thread show ${escapeHtml(cmdTid)}</code></span>
+          <span class="t3-pulse-local">${
+            en
+              ? `Local to host device · Thread <code class="mono">${escapeHtml(displayTid)}</code> · Open T3 Code on that device or run <code class="mono">t3 thread show ${escapeHtml(cmdTid)}</code>`
+              : `仅执行设备本地可访 · 线程 <code class="mono">${escapeHtml(displayTid)}</code> · 请在执行设备打开 T3 Code 桌面端或运行 <code class="mono">t3 thread show ${escapeHtml(cmdTid)}</code>`
+          }</span>
         </div>`;
     }
   }
@@ -1034,7 +1063,7 @@ export function extractSchedulePrefillFromThread(detail, _playbooks = []) {
     const leaderId = coord.agent_id || rootTask?.to_agent_id || "";
     return {
       name: baseName,
-      steps: [{ name: "负责人异步协作", agents: leaderId ? [leaderId] : [], instruction: "" }],
+      steps: [{ name: tr("负责人异步协作", "Leader Collaboration"), agents: leaderId ? [leaderId] : [], instruction: "" }],
       coordinator: {
         enabled: true,
         max_rounds: Number(coord.max_rounds || 8),
@@ -1325,7 +1354,7 @@ async function loadNodeActivities(taskId, { contextId = "", force = false, resum
       releaseStaleLoading();
       return;
     }
-    errorMsg = String(err?.message || "加载失败");
+    errorMsg = String(err?.message || tr("加载失败", "Failed to load"));
     // 仅在后续页失败（cursor > 0 且已有已读范围页）时标部分加载；首页即失败保持 error 态以展示明确重试按钮。
     if (cursor > 0 && items.length > 0) {
       partial = true;
@@ -1416,7 +1445,7 @@ async function ensureDetailActivities(detail, { force = false } = {}) {
           items: prev?.items || [],
           loading: false,
           loadedAt: Date.now(),
-          error: err?.message || "加载失败",
+          error: err?.message || tr("加载失败", "Failed to load"),
         });
         changed = true;
       }
@@ -1731,23 +1760,23 @@ export function renderThreadsView(container, refreshFn, { reentered = false } = 
   let detailHtml = "";
   if (!activeContextId) {
     if (!activeListState.loaded && activeListState.loading) {
-      detailHtml = `<div class="muted" style="padding:36px;text-align:center">正在加载协作记录…</div>`;
+      detailHtml = `<div class="muted" style="padding:36px;text-align:center">${tr("正在加载协作记录…", "Loading task records…")}</div>`;
     } else if (isAttentionView && hasMore) {
-      detailHtml = `<div class="muted" style="padding:36px;text-align:center">当前批次暂未匹配到该分类，可在左侧继续加载更多记录。</div>`;
+      detailHtml = `<div class="muted" style="padding:36px;text-align:center">${tr("当前批次暂未匹配到该分类，可在左侧继续加载更多记录。", "No match in the loaded batch yet. Load more records on the left.")}</div>`;
     } else {
-      detailHtml = `<div class="empty-box" style="margin:12px">暂无可展示的任务记录。点击右上角「+ 发起任务」开始让 Agent 为你工作。</div>`;
+      detailHtml = `<div class="empty-box" style="margin:12px">${tr("暂无可展示的任务记录。点击右上角「+ 发起任务」开始让 Agent 为你工作。", 'No task records to display yet. Click "+ New Task" at top right to get started.')}</div>`;
     }
   } else if (hasDetailError) {
     detailHtml = `<div class="tr-detail-error">
-        <strong>无法打开这条协作记录</strong>
+        <strong>${tr("无法打开这条协作记录", "Unable to open this record")}</strong>
         <div class="muted">${escapeHtml(detailErrorState.message)}</div>
         <div class="row" style="gap:8px;justify-content:center;flex-wrap:wrap">
-          <button type="button" class="btn btn-secondary btn-sm" data-retry-load-thread="${escapeHtml(activeContextId)}">重试加载</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-back-to-thread-list>返回全部记录</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-retry-load-thread="${escapeHtml(activeContextId)}">${tr("重试加载", "Retry")}</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-back-to-thread-list>${tr("返回全部记录", "Back to all records")}</button>
         </div>
       </div>`;
   } else if (!detail) {
-    detailHtml = `<div class="muted" style="padding:36px;text-align:center">正在加载协作详情…</div>`;
+    detailHtml = `<div class="muted" style="padding:36px;text-align:center">${tr("正在加载协作详情…", "Loading details…")}</div>`;
   } else {
     const activitiesByTask = mergeActivitiesByTaskForDetail(detail);
     vm = buildThreadViewModel(detail, { agentMap, controllerMap, activitiesByTask });
@@ -1923,22 +1952,25 @@ function refreshListsAfterMutation() {
 function buildTaskCancelConfirmMessage({ state = "", kind = "", isWorkflow = false } = {}) {
   if (kind === "subtask") {
     return state === "submitted"
-      ? "确认跳过此节点吗？将取消该成员排队中的任务。"
-      : "确认跳过此节点吗？将取消该成员当前执行中的任务。";
+      ? tr("确认跳过此节点吗？将取消该成员排队中的任务。", "Skip this node? This will cancel the agent's queued task.")
+      : tr("确认跳过此节点吗？将取消该成员当前执行中的任务。", "Skip this node? This will cancel the agent's running task.");
   }
   if (isWorkflow) {
-    return "确认取消该成员的当前任务吗？若同步骤有其他成员，待其余成员完成后流程会暂停供你选择重试、跳过或终止。";
+    return tr(
+      "确认取消该成员的当前任务吗？若同步骤有其他成员，待其余成员完成后流程会暂停供你选择重试、跳过或终止。",
+      "Cancel this agent's current task? If other agents are in the same step, the workflow will pause after they finish so you can retry, skip, or cancel."
+    );
   }
   if (state === "submitted") {
-    return "确认取消这个排队中的任务吗？取消后不会再派给对方执行。";
+    return tr("确认取消这个排队中的任务吗？取消后不会再派给对方执行。", "Cancel this queued task? It will not be dispatched for execution.");
   }
   if (state === "input-required") {
-    return "确认取消这个等待回复的任务吗？";
+    return tr("确认取消这个等待回复的任务吗？", "Cancel this task awaiting your reply?");
   }
   if (state === "auth-required") {
-    return "确认取消这个等待审批的任务吗？取消后不会再执行。";
+    return tr("确认取消这个等待审批的任务吗？取消后不会再执行。", "Cancel this task awaiting approval? It will not be executed.");
   }
-  return "确认取消这个正在处理的任务吗？";
+  return tr("确认取消这个正在处理的任务吗？", "Cancel this running task?");
 }
 
 async function cancelThreadFallback(cid, reason) {
@@ -1990,27 +2022,27 @@ function bindSidebarListBodyEvents(scopeEl) {
       const coordRootId = btn.getAttribute("data-list-cancel-coord-root") || "";
       const confirmMsg =
         kind === "coordinator"
-          ? "确认停止负责人协作并取消全部在途任务吗？"
+          ? tr("确认停止负责人协作并取消全部在途任务吗？", "Stop leader collaboration and cancel all in-flight tasks?")
           : kind === "workflow"
-            ? "确认终止这项协作流程吗？"
+            ? tr("确认终止这项协作流程吗？", "Cancel this workflow?")
             : phase === "queued"
-              ? "确认取消这个排队中的任务吗？取消后不会再派给对方执行。"
-              : "确认取消这项进行中的任务吗？";
+              ? tr("确认取消这个排队中的任务吗？取消后不会再派给对方执行。", "Cancel this queued task? It will not be dispatched for execution.")
+              : tr("确认取消这项进行中的任务吗？", "Cancel this active task?");
       if (!confirm(confirmMsg)) return;
       btn.disabled = true;
       try {
         if (kind === "coordinator") {
           await api.stopCoordinator(cid, {
             ...(coordRootId ? { root_task_id: coordRootId } : {}),
-            reason: "在任务列表手动停止",
+            reason: tr("在任务列表手动停止", "Stopped manually from task list"),
           });
-          showToast("已停止协作");
+          showToast(tr("已停止协作", "Collaboration stopped"));
         } else if (kind === "workflow" && wfId) {
-          await api.cancelWorkflow(wfId, "在任务列表终止流程");
-          showToast("已终止流程");
+          await api.cancelWorkflow(wfId, tr("在任务列表终止流程", "Workflow canceled from task list"));
+          showToast(tr("已终止流程", "Workflow canceled"));
         } else {
-          await cancelThreadFallback(cid, "在任务列表取消任务");
-          showToast("任务已取消");
+          await cancelThreadFallback(cid, tr("在任务列表取消任务", "Task canceled from task list"));
+          showToast(tr("任务已取消", "Task canceled"));
         }
         const jobs = [refreshListsAfterMutation()];
         if (store.selectedThreadId === cid) {
@@ -2019,7 +2051,7 @@ function bindSidebarListBodyEvents(scopeEl) {
         await Promise.all(jobs);
         await activeRefreshFn?.();
       } catch (err) {
-        showToast(err?.message || "取消失败", true);
+        showToast(err?.message || tr("取消失败", "Failed to cancel"), true);
       } finally {
         if (btn.isConnected !== false) btn.disabled = false;
       }
@@ -2062,18 +2094,21 @@ function bindSidebarListBodyEvents(scopeEl) {
 }
 
 function syncTabCountsInPlace(container, { tabCounts = null, tabCountsLoaded = true, tabCountsHasMore = false, tabCountsError = "" } = {}) {
+  const en = isEn();
   const counts = tabCounts || { active: 0, pending: 0, abnormal: 0 };
   for (const key of ["active", "pending", "abnormal"]) {
     const btn = container.querySelector(`[data-thread-filter="${key}"]`);
     if (!btn) continue;
-    const label = key === "active" ? "进行中" : key === "pending" ? "待处理" : "异常";
+    const label = key === "active" ? tr("进行中", "Active") : key === "pending" ? tr("待处理", "Pending") : tr("异常", "Issues");
     const c = Number(counts[key] || 0);
     let badgeHtml = "";
     if (!tabCountsLoaded) {
-      const tip = tabCountsError ? `角标加载失败：${tabCountsError}` : "正在统计待关注记录";
+      const tip = tabCountsError
+        ? (en ? `Failed to load counts: ${tabCountsError}` : `角标加载失败：${tabCountsError}`)
+        : tr("正在统计待关注记录", "Counting records needing attention");
       badgeHtml = `<span class="tl-tab-count is-${key}" title="${escapeHtml(tip)}">…</span>`;
     } else if (tabCountsHasMore) {
-      badgeHtml = `<span class="tl-tab-count is-${key}" title="还有更多记录未加载，当前仅统计已加载候选">${c > 0 ? `${c}+` : "…"}</span>`;
+      badgeHtml = `<span class="tl-tab-count is-${key}" title="${escapeHtml(tr("还有更多记录未加载，当前仅统计已加载候选", "More records not yet loaded; count reflects loaded candidates only"))}">${c > 0 ? `${c}+` : "…"}</span>`;
     } else if (c > 0) {
       badgeHtml = `<span class="tl-tab-count is-${key}">${c}</span>`;
     }
@@ -2174,7 +2209,7 @@ function bindSidebarEvents(container) {
           backendSearchState = {
             query: trimmed,
             loading: false,
-            error: err?.message || "请求失败",
+            error: err?.message || tr("请求失败", "Request failed"),
             results: [],
           };
           refreshSidebarBodyOnly(container);
@@ -2282,7 +2317,7 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
       [...tasks].reverse().find((t) => t.state === "completed") ||
       [...tasks].reverse().find((t) => t.state === "failed" || t.state === "canceled" || t.state === "rejected");
     if (!latestTerminal) {
-      showToast("当前记录暂无可接力的终态任务", true);
+      showToast(tr("当前记录暂无可接力的终态任务", "No terminal task available to relay"), true);
       return;
     }
     openRelayContextId = cid;
@@ -2304,17 +2339,17 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
     const instruction = String(form.querySelector('textarea[name="instruction"]')?.value || "").trim();
     if (!sourceTaskId) return;
     if (!to.length) {
-      showToast("请至少选择一位接力成员", true);
+      showToast(tr("请至少选择一位接力成员", "Please select at least one agent to relay to"), true);
       return;
     }
     try {
       await api.relayTask(sourceTaskId, { to, instruction });
       openRelayContextId = "";
       openRelayTaskId = "";
-      showToast("已接力给下一位成员");
+      showToast(tr("已接力给下一位成员", "Relayed to next agent"));
       await reloadThreadAndState();
     } catch (err) {
-      showToast(err?.message || "接力失败", true);
+      showToast(err?.message || tr("接力失败", "Relay failed"), true);
     }
   });
 
@@ -2328,24 +2363,24 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
 
   container.querySelector("[data-copy-context-id]")?.addEventListener("click", () => {
     openMenuContextId = "";
-    void copyText(cid, "已复制记录编号");
+    void copyText(cid, tr("已复制记录编号", "Record ID copied"));
     setState({});
   });
 
   container.querySelector("[data-delete-thread]")?.addEventListener("click", async () => {
     openMenuContextId = "";
-    if (!confirm("确认删除整条协作记录吗？将一并清理其下所有任务和附件关联，删除后不可恢复。")) return;
+    if (!confirm(tr("确认删除整条协作记录吗？将一并清理其下所有任务和附件关联，删除后不可恢复。", "Delete this entire record? All tasks and attachment links under it will be permanently removed."))) return;
     try {
       await api.deleteThread(cid);
       evictDeletedContext(cid);
       for (const t of detail.tasks || []) {
         if (t?.id) replyDrafts.delete(t.id);
       }
-      showToast("协作记录已删除");
+      showToast(tr("协作记录已删除", "Record deleted"));
       setState({ selectedThreadId: null, selectedThreadDetail: null });
       await refreshFn?.();
     } catch (err) {
-      showToast(err?.message || "删除失败", true);
+      showToast(err?.message || tr("删除失败", "Failed to delete"), true);
     }
   });
 
@@ -2369,7 +2404,9 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
       .filter((op) => op.text)
       .map((op) => `### ${op.agentName}\n${op.text}`);
     const prefill = parts.length
-      ? `请综合以下各位成员的独立意见，对比异同并给出最终建议：\n\n${parts.join("\n\n")}`
+      ? (isEn()
+          ? `Please synthesize the independent perspectives below, compare agreements and differences, and give a final recommendation:\n\n${parts.join("\n\n")}`
+          : `请综合以下各位成员的独立意见，对比异同并给出最终建议：\n\n${parts.join("\n\n")}`)
       : "";
     const leader = (store.state?.agents || []).find((a) => a.enabled && a.role === "leader");
     setState({
@@ -2395,29 +2432,29 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
     bindTaskActionEvents(actionZoneEl, {
       reloadFn: reloadThreadAndState,
       filesMap: replyPendingFiles,
-      cancelMessage: "在任务记录页取消任务",
+      cancelMessage: tr("在任务记录页取消任务", "Task canceled from Tasks view"),
       confirmActionCardCancel: true,
-      denyDefaultNote: "拒绝",
+      denyDefaultNote: tr("拒绝", "Denied"),
     });
   }
   const detailShellEl = container.querySelector("[data-thread-detail]") || container;
   bindWorkflowActionEvents(detailShellEl, {
     prefix: "wf",
     reloadFn: reloadThreadAndState,
-    cancelSource: "任务记录页",
+    cancelSource: tr("任务记录页", "Tasks view"),
   });
 
   // Coordinator 停止 / 补充要求 / 继续推进
   container.querySelectorAll("[data-coord-stop]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const rootId = btn.getAttribute("data-coord-stop") || "";
-      if (!confirm("确认停止负责人协作并取消全部在途任务吗？")) return;
+      if (!confirm(tr("确认停止负责人协作并取消全部在途任务吗？", "Stop leader collaboration and cancel all in-flight tasks?"))) return;
       try {
-        await api.stopCoordinator(cid, { ...(rootId ? { root_task_id: rootId } : {}), reason: "在任务记录页手动停止" });
-        showToast("已停止协作");
+        await api.stopCoordinator(cid, { ...(rootId ? { root_task_id: rootId } : {}), reason: tr("在任务记录页手动停止", "Stopped manually from Tasks view") });
+        showToast(tr("已停止协作", "Collaboration stopped"));
         await reloadThreadAndState();
       } catch (err) {
-        showToast(err?.message || "停止失败", true);
+        showToast(err?.message || tr("停止失败", "Failed to stop"), true);
       }
     });
   });
@@ -2432,16 +2469,16 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
       e.preventDefault();
       const note = String(inp?.value || "").trim();
       if (!note) {
-        showToast("请输入要补充的要求", true);
+        showToast(tr("请输入要补充的要求", "Please enter guidance to send"), true);
         return;
       }
       try {
         await api.steerCoordinator(cid, { ...(rootId ? { root_task_id: rootId } : {}), note });
         if (rootId) steerDrafts.delete(rootId);
-        showToast("已记录，将在下一轮唤醒时交给负责人");
+        showToast(tr("已记录，将在下一轮唤醒时交给负责人", "Saved — will be delivered to the leader on the next round"));
         await reloadThreadAndState();
       } catch (err) {
-        showToast(err?.message || "提交失败", true);
+        showToast(err?.message || tr("提交失败", "Failed to submit"), true);
       }
     });
   });
@@ -2455,16 +2492,18 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
       const cnt = Number(btn.getAttribute("data-cancel-thread-count") || 0);
       const confirmMsg =
         cnt > 1
-          ? `确认取消这 ${cnt} 个未结束的任务吗？取消后将不再继续执行。`
-          : "确认取消这项记录中的所有未结束任务吗？取消后将不再继续执行。";
+          ? (isEn()
+              ? `Cancel these ${cnt} active tasks? They will not continue executing.`
+              : `确认取消这 ${cnt} 个未结束的任务吗？取消后将不再继续执行。`)
+          : tr("确认取消这项记录中的所有未结束任务吗？取消后将不再继续执行。", "Cancel all active tasks in this record? They will not continue executing.");
       if (!confirm(confirmMsg)) return;
       btn.disabled = true;
       try {
-        await cancelThreadFallback(targetCid, "在任务记录页取消全部任务");
-        showToast("已取消全部未结束任务");
+        await cancelThreadFallback(targetCid, tr("在任务记录页取消全部任务", "All active tasks canceled from Tasks view"));
+        showToast(tr("已取消全部未结束任务", "All active tasks canceled"));
         await reloadThreadAndState();
       } catch (err) {
-        showToast(err?.message || "取消失败", true);
+        showToast(err?.message || tr("取消失败", "Failed to cancel"), true);
       } finally {
         if (btn.isConnected !== false) btn.disabled = false;
       }
@@ -2488,12 +2527,12 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
       try {
         await api.cancelTask(
           tid,
-          kind === "subtask" ? "在任务记录页跳过该节点" : "在任务记录页取消任务"
+          kind === "subtask" ? tr("在任务记录页跳过该节点", "Node skipped from Tasks view") : tr("在任务记录页取消任务", "Task canceled from Tasks view")
         );
-        showToast(kind === "subtask" ? "已跳过此节点" : "任务已取消");
+        showToast(kind === "subtask" ? tr("已跳过此节点", "Node skipped") : tr("任务已取消", "Task canceled"));
         await reloadThreadAndState();
       } catch (err) {
-        showToast(err?.message || (kind === "subtask" ? "跳过节点失败" : "取消任务失败"), true);
+        showToast(err?.message || (kind === "subtask" ? tr("跳过节点失败", "Failed to skip node") : tr("取消任务失败", "Failed to cancel task")), true);
       } finally {
         if (btn.isConnected !== false) btn.disabled = false;
       }
@@ -2505,13 +2544,13 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
       e.stopPropagation();
       const tid = btn.getAttribute("data-delete-task");
       if (!tid) return;
-      if (!confirm("确认删除这条任务记录吗？")) return;
+      if (!confirm(tr("确认删除这条任务记录吗？", "Delete this task record?"))) return;
       const isLastTask = (detail.tasks || []).length <= 1 && !detail.pagination?.has_more;
       try {
         await api.deleteTask(tid);
         replyDrafts.delete(tid);
         nodeActivitiesCache.delete(tid);
-        showToast("任务记录已删除");
+        showToast(tr("任务记录已删除", "Task deleted"));
         if (isLastTask) {
           evictDeletedContext(cid);
           setState({ selectedThreadId: null, selectedThreadDetail: null });
@@ -2520,7 +2559,7 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
         }
         await reloadThreadAndState();
       } catch (err) {
-        showToast(err?.message || "删除任务失败", true);
+        showToast(err?.message || tr("删除任务失败", "Failed to delete task"), true);
       }
     });
   });
@@ -2561,10 +2600,10 @@ function bindDetailEvents(container, detail, vm, refreshFn) {
           openCoordContinueRoots.delete(rootId);
           continueDrafts.delete(rootId);
         }
-        showToast("已继续推进协作（+4 轮）");
+        showToast(tr("已继续推进协作（+4 轮）", "Collaboration continued (+4 rounds)"));
         await reloadThreadAndState();
       } catch (err) {
-        showToast(err?.message || "继续推进失败", true);
+        showToast(err?.message || tr("继续推进失败", "Failed to continue collaboration"), true);
       }
     });
   });
@@ -2673,13 +2712,20 @@ export function renderActivityEvidence(evidence) {
         || (/^hub:\/\/files\/([A-Za-z0-9._-]+)$/.exec(String(ev.uri || ev.ref || "").trim())?.[1] ?? "");
       if (type === "file" && fileId) {
         const href = `/api/v1/files/${encodeURIComponent(String(fileId))}`;
-        return `<a class="activity-evidence-chip" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">文件 · ${escapeHtml(label)}</a>`;
+        return `<a class="activity-evidence-chip" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${tr("文件", "File")} · ${escapeHtml(label)}</a>`;
       }
       const linkHref = String(ev.url || ev.ref || "").trim();
       if ((type === "link" || type === "url") && isSafeHttpUrl(linkHref)) {
-        return `<a class="activity-evidence-chip" href="${escapeHtml(linkHref)}" target="_blank" rel="noopener noreferrer">链接 · ${escapeHtml(label)}</a>`;
+        return `<a class="activity-evidence-chip" href="${escapeHtml(linkHref)}" target="_blank" rel="noopener noreferrer">${tr("链接", "Link")} · ${escapeHtml(label)}</a>`;
       }
-      const prefix = type === "commit" ? "提交" : type === "symbol" ? "符号" : type === "path" ? "路径" : "证据";
+      const prefix =
+        type === "commit"
+          ? tr("提交", "Commit")
+          : type === "symbol"
+            ? tr("符号", "Symbol")
+            : type === "path"
+              ? tr("路径", "Path")
+              : tr("证据", "Evidence");
       return `<span class="activity-evidence-chip mono">${escapeHtml(prefix)} · ${escapeHtml(label)}</span>`;
     })
     .filter(Boolean);
@@ -2688,17 +2734,18 @@ export function renderActivityEvidence(evidence) {
 }
 
 export function renderActivityItem(item, agentMap, taskTitleMap = null) {
+  const en = isEn();
   const kind = String(item?.kind || "progress");
   const isTranscript = item?.source_type === "runtime_transcript";
   const isFinding = !isTranscript && kind === "finding";
   const isSystem = !isTranscript && (kind === "system" || item?.source_type === "system");
   const kindLabel = isTranscript
-    ? "助手执行过程摘录"
+    ? tr("助手执行过程摘录", "Execution Excerpt")
     : isFinding
-      ? "关键发现"
+      ? tr("关键发现", "Key Finding")
       : isSystem
-        ? "系统事件"
-        : "常规进度";
+        ? tr("系统事件", "System Event")
+        : tr("常规进度", "Progress");
   const kindTone = isTranscript
     ? "pill-transcript"
     : isFinding
@@ -2718,10 +2765,10 @@ export function renderActivityItem(item, agentMap, taskTitleMap = null) {
     ? (typeof agentMap.get === "function" ? agentMap.get(actorId) : agentMap[actorId])
     : null;
   const actor = isTranscript
-    ? (actorId ? agentDisplayName(actorAgent, actorId) : "助手")
+    ? (actorId ? agentDisplayName(actorAgent, actorId) : tr("助手", "Agent"))
     : isSystem && (!actorId || actorId === "system" || actorId === "hub")
-      ? "Hub 系统"
-      : (actorId ? agentDisplayName(actorAgent, actorId) : (isSystem ? "Hub 系统" : "未知成员"));
+      ? tr("Hub 系统", "Hub System")
+      : (actorId ? agentDisplayName(actorAgent, actorId) : (isSystem ? tr("Hub 系统", "Hub System") : tr("未知成员", "Unknown Agent")));
   const taskId = String(item?.task_id || "").trim();
   const rawTitle = taskId && taskTitleMap
     ? (typeof taskTitleMap.get === "function" ? taskTitleMap.get(taskId) : taskTitleMap[taskId])
@@ -2734,28 +2781,32 @@ export function renderActivityItem(item, agentMap, taskTitleMap = null) {
   const tMeta = isTranscript && item?.transcript_meta && typeof item.transcript_meta === "object"
     ? item.transcript_meta
     : null;
-  const seqPrefix = tMeta && typeof tMeta.seq === "number" ? `顺序 #${tMeta.seq + 1}` : "";
+  const seqPrefix = tMeta && typeof tMeta.seq === "number" ? (en ? `#${tMeta.seq + 1}` : `顺序 #${tMeta.seq + 1}`) : "";
   const exactTime = Number.isFinite(createdAtMs) ? formatDateTime(createdAtMs) : "";
   let timeText = Number.isFinite(createdAtMs) ? formatRelativeTime(createdAtMs) : "";
   let timeTitle = exactTime;
   if (isTranscript) {
     if (tMeta?.time_source === "captured") {
       timeText = exactTime
-        ? `${seqPrefix ? `${seqPrefix} · ` : ""}采集于 ${exactTime}`
+        ? (en
+            ? `${seqPrefix ? `${seqPrefix} · ` : ""}Captured at ${exactTime}`
+            : `${seqPrefix ? `${seqPrefix} · ` : ""}采集于 ${exactTime}`)
         : seqPrefix;
-      timeTitle = exactTime ? `采集时间（原消息无时间戳）：${exactTime}` : "原消息无时间戳";
+      timeTitle = exactTime
+        ? (en ? `Captured time (source message had no timestamp): ${exactTime}` : `采集时间（原消息无时间戳）：${exactTime}`)
+        : tr("原消息无时间戳", "Source message had no timestamp");
     } else if (seqPrefix && timeText) {
       timeText = `${seqPrefix} · ${timeText}`;
-      timeTitle = exactTime ? `消息时间：${exactTime}` : "";
+      timeTitle = exactTime ? (en ? `Message time: ${exactTime}` : `消息时间：${exactTime}`) : "";
     } else if (seqPrefix) {
       timeText = seqPrefix;
     }
   }
   return `
-    <div class="activity-item ${cls}"${taskId ? ` data-task-id="${escapeHtml(taskId)}" title="任务 ${escapeHtml(taskId)}"` : ""}>
+    <div class="activity-item ${cls}"${taskId ? ` data-task-id="${escapeHtml(taskId)}" title="${en ? `Task ${escapeHtml(taskId)}` : `任务 ${escapeHtml(taskId)}`}"` : ""}>
       <div class="activity-item-head">
         <span class="pill ${kindTone}">${escapeHtml(kindLabel)}</span>
-        ${tMeta?.partial ? `<span class="pill">部分记录</span>` : ""}
+        ${tMeta?.partial ? `<span class="pill">${tr("部分记录", "Partial")}</span>` : ""}
         <strong class="activity-actor">${escapeHtml(actor)}</strong>
         ${taskTitleChip}
         <span class="muted activity-time" title="${escapeHtml(timeTitle)}">${escapeHtml(timeText)}</span>

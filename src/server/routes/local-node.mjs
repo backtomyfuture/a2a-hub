@@ -17,6 +17,7 @@ import {
   writeLockedAppEnvVars,
 } from "../../core/config.mjs";
 import { readDaemonLockState } from "../../core/daemon-lock.mjs";
+import { isEnLocale, resolveRequestLocale } from "../../core/i18n.mjs";
 import {
   mutateWorkersJson,
   normalizeImessageWakeTargetsInput,
@@ -469,9 +470,16 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
         status: authStatus ?? healthResp.status,
         latency_ms: latencyMs,
         hub_url: targetUrl,
-        ...(authOk === false ? { error: `Hub 可达但凭据校验失败（HTTP ${authStatus}）` } : {}),
+        ...(authOk === false
+          ? {
+              error: isEnLocale(resolveRequestLocale(req, { url, configDir, processEnv }))
+                ? `Hub is reachable but token verification failed (HTTP ${authStatus})`
+                : `Hub 可达但凭据校验失败（HTTP ${authStatus}）`,
+            }
+          : {}),
       });
     } catch (err) {
+      const enReq = isEnLocale(resolveRequestLocale(req, { url, configDir, processEnv }));
       return sendJson(res, 200, {
         ok: false,
         reachable: false,
@@ -479,17 +487,19 @@ export async function handleLocalNodeRoutes(ctx, opts = {}) {
         status: 0,
         latency_ms: Date.now() - started,
         hub_url: targetUrl,
-        error: redactLocalNodeText(err?.message || "无法连接到目标 Hub"),
+        error: redactLocalNodeText(err?.message || (enReq ? "Could not connect to target Hub" : "无法连接到目标 Hub")),
       });
     }
   }
 
   // 5. GET /doctor
   if (method === "GET" && subPath === "/doctor") {
+    const reqLocale = resolveRequestLocale(req, { url, configDir, processEnv });
     const report = await collectDoctorReportFn({
       configDir,
       env: processEnv,
       platform,
+      locale: reqLocale,
     });
     return sendJson(res, 200, {
       ok: true,

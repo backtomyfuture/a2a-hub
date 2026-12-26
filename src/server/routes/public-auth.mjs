@@ -1,6 +1,7 @@
 // 免鉴权探针、会话查询与登录/登出。
 
 import { DAEMON_VERSION } from "../../core/config.mjs";
+import { resolveConfiguredHubLocale } from "../../core/i18n.mjs";
 import {
   buildSetSessionCookieHeader,
   createSessionCookieValue,
@@ -12,7 +13,7 @@ import { readJsonBody, sendError, sendJson } from "./helpers.mjs";
 export async function handlePublicAuthRoutes(ctx) {
   const {
     req, res, method, pathname,
-    store, broker, serverSecret, curOwnerToken,
+    store, broker, serverSecret, curOwnerToken, configDir, env, processEnv,
   } = ctx;
   if (method === "GET" && pathname === "/api/v1/health") {
     return sendJson(res, 200, {
@@ -43,6 +44,7 @@ export async function handlePublicAuthRoutes(ctx) {
       authenticated: actor.authenticated && actor.kind === "owner",
       auth_required: true,
       actor_kind: actor.kind,
+      locale: resolveConfiguredHubLocale({ env, configDir, processEnv }),
     });
   }
 

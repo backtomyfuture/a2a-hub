@@ -632,7 +632,15 @@ export function startHubHttpServer({
       // 一次性审批链接：令牌本身就是凭据，不走机主鉴权
       const approveMatch = /^\/approve\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/.exec(pathname);
       if (approveMatch) {
-        await handleApprovalLinkRequest(req, res, approveMatch[1], { approvalLinks, taskService, store });
+        await handleApprovalLinkRequest(req, res, approveMatch[1], {
+          approvalLinks,
+          taskService,
+          store,
+          url,
+          configDir,
+          env,
+          processEnv,
+        });
         return;
       }
 
@@ -651,6 +659,9 @@ export function startHubHttpServer({
           getOwnerToken: () => curOwnerToken,
           curOwnerToken,
           serverSecret,
+          configDir,
+          env,
+          processEnv,
         })) {
           return;
         }

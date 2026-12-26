@@ -13,7 +13,7 @@
   - **T3 Worker 可信文件夹白名单（`~/.t3/trusted-folders.json`）**：对于 T3 Worker（`platform === "t3"` 或 `key === "t3"`），若本机存在 `~/.t3/trusted-folders.json`（设置了环境变量 `T3CODE_HOME` 时为 `$T3CODE_HOME/trusted-folders.json`），a2a-hub 将**优先以该清单为准并忽略 `workspace_root`（含 `""`）**；仅当文件不存在时才回退上述 `workspace_root` 模式。非 T3 CLI Worker 始终只读 `workspace_root`，不受影响。
     - 格式要求（需保存为**无 BOM UTF-8**）：`{"version":1,"folders":[{"name":"my-repo","path":"~/code/my-repo"}]}`（允许跨父目录、自定义别名及忽略 UI 扩展字段；`folders: []` 表示显式关闭工作区暴露）。
     - 校验与安全边界：`name` 必填且复用工作区名称合法性校验，大小写不敏感重名时同名项全部跳过；`path` 只允许当前平台绝对路径或 `~/` 展开（禁止相对路径、`..` 与环境变量）；目标目录末端不得为符号链接，且每次执行无缓存重做 `lstat`+`realpath` 校验；文件损坏、不可读（如 `EACCES`/坏软链）、`version` 非法或非空清单全部条目被过滤为空时，均 **fail-closed 暴露空清单 `[]`（绝不回退 `workspace_root`）**，并在 `daemon` 日志与 `ah doctor` 输出 `[WARN]` 强告警。
-- `app.env`（`0600`，原子写保留原注释、空行与未修改键顺序）：机主 Token `AH_API_TOKEN`、公网基址 `AH_PUBLIC_URL`、默认定时时区 `AH_TIMEZONE`（默认固定为 `Asia/Shanghai`，不受宿主机或容器 `UTC` 时区影响）、远程设备设置开关 `AH_REMOTE_DEVICE_SETTINGS`（向下兼容旧键 `AH_REMOTE_WORKSPACE_EDIT`，新键优先；**热加载无需重启**）、Mac 本机信息提醒开关 `AH_IMESSAGE_WAKE=1`（默认关闭，**热加载无需重启**，仅在授权通过 Messages.app 发送云端助手任务提醒的 macOS 设备上显式开启）、Mac 本机信息提醒接收人白名单 `AH_IMESSAGE_WAKE_TARGETS`（开启开关后必填，**热加载无需重启**，多个 E.164 手机号或 Apple ID 邮箱用逗号/分号/空白分隔；白名单为空时本机不会代发，邮箱匹配大小写不敏感），以及外部告警推送环境变量：
+- `app.env`（`0600`，原子写保留原注释、空行与未修改键顺序）：机主 Token `AH_API_TOKEN`、公网基址 `AH_PUBLIC_URL`、默认系统与通知语言 `AH_LOCALE`（留空跟随浏览器自动识别，可设为 `zh-CN` 或 `en`，**热加载无需重启**，同时驱动外部推送通知与默认控制台/落地页/CLI 语言；Web 控制台顶栏、OAuth 授权页与一次性审批页亦可随时一键切换中英文）、默认定时时区 `AH_TIMEZONE`（默认固定为 `Asia/Shanghai`，不受宿主机或容器 `UTC` 时区影响）、远程设备设置开关 `AH_REMOTE_DEVICE_SETTINGS`（向下兼容旧键 `AH_REMOTE_WORKSPACE_EDIT`，新键优先；**热加载无需重启**）、Mac 本机信息提醒开关 `AH_IMESSAGE_WAKE=1`（默认关闭，**热加载无需重启**，仅在授权通过 Messages.app 发送云端助手任务提醒的 macOS 设备上显式开启）、Mac 本机信息提醒接收人白名单 `AH_IMESSAGE_WAKE_TARGETS`（开启开关后必填，**热加载无需重启**，多个 E.164 手机号或 Apple ID 邮箱用逗号/分号/空白分隔；白名单为空时本机不会代发，邮箱匹配大小写不敏感），以及外部告警推送环境变量：
   - `AH_FEISHU_WEBHOOK`
   - `AH_BARK_URL`
   - `AH_TELEGRAM_BOT_TOKEN` + `AH_TELEGRAM_CHAT_ID`
@@ -55,6 +55,7 @@ node bin/ah.mjs up --config /data --skip-skill
 - `PORT` / `AH_LISTEN=0.0.0.0:8787`
 - `AH_API_TOKEN=<强随机口令>`
 - `AH_PUBLIC_URL=https://你的公网域名`（若平台提供了 `RAILWAY_PUBLIC_DOMAIN` 等变量也会自动推断）
+- `AH_LOCALE=en`（可选：设为 `en` 或 `zh-CN` 指定中台默认界面、通知与 CLI 语言；留空时 Web 控制台与 OAuth/审批页自动跟随浏览器语言）
 - `AH_TIMEZONE=Asia/Shanghai`：中台定时任务默认时区（默认已固定 `Asia/Shanghai` 防容器 `UTC` 偏移，可按需设为任意 IANA 时区）
 - `AH_NO_DEVICE=1`：镜像默认值，只运行中台，不在容器里挂载空的本机执行池。
 

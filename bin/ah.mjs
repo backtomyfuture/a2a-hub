@@ -13,6 +13,7 @@ import {
   parseSimpleFlags,
   shouldReexecWithProxy,
 } from "../src/cli/flags.mjs";
+import { isEnLocale, resolveCliLocale } from "../src/core/i18n.mjs";
 
 const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 let _cachedVersion = "";
@@ -177,7 +178,79 @@ const HELP_COMMANDS_ALL = {
       运行配置向导`,
 };
 
-function helpText({ all = false } = {}) {
+const HELP_COMMANDS_EN = {
+  up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--service] [--skip-skill] [--lang en|zh] [--config <dir>]
+      Initialize and start a self-hosted Hub locally (Web Console + SQLite + optional local CLI worker pool)`,
+  join: `  ah join <http://[token@]host:port> [--device <name>] [--service] [--config <dir>]
+      Attach this computer as a device node to an existing Hub (auto-discovers Claude/Codex/OpenCode CLIs)
+  ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
+      Connect this environment as a standalone agent (supports credential file + ah service --ensure)`,
+  setup: `  ah setup [--mode hub|device|agent] [--lang en|zh] [--config <dir>]
+      Run the interactive setup wizard`,
+  daemon: `  ah daemon [--config <dir>]
+      Start the daemon defined by config.json (Hub / Device / Agent)`,
+  expose: `  ah expose [tailscale | cf <url> | status | off] [--auto-token] [--config <dir>]
+      Expose the Hub over public HTTPS (Tailscale Funnel / Cloudflare probe)`,
+  service: `  ah service [--remove | --ensure | --system | --user] [--config <dir>]
+      Install, verify, or uninstall the auto-start background service`,
+  doctor: `  ah doctor [--config <dir>]
+      Read-only diagnostics for config, permissions, local CLIs, and Hub connectivity`,
+  ui: `  ah ui [--port <port>] [--no-open] [--config <dir>]
+      Open local node management UI (reuses Hub /#local-node when running locally; otherwise starts a 127.0.0.1 loopback server)`,
+  agents: `  ah agents [list [--json] [--enabled] [--online] [--category <coding|research|review|browser|quick|general>] | pause <id> | resume <id>]
+      List or pause/resume agents (--category selects preferred telemetry category in text view)`,
+  workers: `  ah workers <list | scan [--probe-models] | add | remove | auth t3 [--worker <key>] [--access <full-access|auto|approval-required>] [--browser | --no-browser] [--status | --revoke]> [...]
+      Manage local workers.json (supports --kind script with --args-schema, --approval never|always, --test; auth t3 pairs local T3 MCP)`,
+  task: `  ah task <create | relay | list | show | reply | steer | cancel | stop | retry | resolve | delete> [...]
+      Dispatch, relay, steer, cancel, or inspect tasks (supports --model, --thinking, --workspace, --isolation, --coordinator, --inputs)`,
+  workflow: `  ah workflow <playbooks | start | list | show | confirm | send-back | retry | skip | cancel> [...]
+      List playbooks, run multi-step workflows, confirm checkpoints, or send back for revision (alias: ah flow)`,
+  schedule: `  ah schedule <run <id> [--every 6d] -- <cmd...> | ok <id> [summary] | fail <id> [reason] | noop <id> | list | hook <create|token|rotate|fire|cancel> <id>>`,
+  file: `  ah file <upload <filepath> | download <file_id|uri> [--out <filepath>]>`,
+  report: `  ah report [--finding] [--dedupe <key>] [--ack <instruction_id>...] <text>
+      Report mid-run progress or key findings via the local proxy inside a managed task`,
+  present: `  ah present [list | approve <id> | deny <id> | reply <id> <text>]`,
+  inbox: `  ah inbox <check | list | pop | show | claim | heartbeat | complete | done | fail | ask | auth | updates> [...]`,
+  update: `  ah update [--check] [--skip-skill]`,
+};
+
+const HELP_GROUPS_EN = [
+  { title: "Operations", keys: ["up", "join", "update", "doctor", "service", "ui", "setup", "daemon", "expose"] },
+  { title: "Tasks & Orchestration", keys: ["task", "workflow", "report", "present", "inbox", "agents", "workers"] },
+  { title: "Schedules & Files", keys: ["schedule", "file"] },
+];
+
+const HELP_COMMANDS_ALL_EN = {
+  up: `  ah up [--listen 0.0.0.0:8787] [--no-device] [--max-concurrent <1-32>] [--service] [--skip-skill] [--lang en|zh] [--config <dir>]
+      Initialize and start a self-hosted Hub locally (Web Console + SQLite + optional local CLI worker pool)`,
+  join: `  ah join <http://[token@]host:port> [--device <name>] [--max-concurrent <1-32>] [--service] [--config <dir>]
+      Attach this computer as a device node to an existing Hub (auto-discovers Claude/Codex/OpenCode CLIs)
+  ah join <http://host:port> --agent [--agent-role worker|leader] --node <id> --token-file <path> [--no-daemon] [--config <dir>]
+      Connect this environment as a standalone agent (supports credential file + ah service --ensure)`,
+  setup: `  ah setup [--mode hub|device|agent] [--max-concurrent <1-32>] [--lang en|zh] [--config <dir>]
+      Run the interactive setup wizard`,
+};
+
+function helpText({ all = false, locale = "zh-CN" } = {}) {
+  const en = isEnLocale(locale);
+  if (en) {
+    const header = `a2a-hub v${readPackageVersion()} — Personal Multi-Agent Orchestration Hub CLI
+
+Usage:`;
+    if (!all) {
+      return `${header}
+${DAILY_HELP_KEYS.map((key) => HELP_COMMANDS_EN[key]).join("\n")}
+
+Run \`ah --help --all\` to view all 18 commands (local UI, tasks, workflows, schedules, files).
+`;
+    }
+    const groups = HELP_GROUPS_EN.map(
+      (group) => `\n${group.title}:\n${group.keys.map((key) => HELP_COMMANDS_ALL_EN[key] || HELP_COMMANDS_EN[key]).join("\n")}`
+    ).join("\n");
+    return `${header}
+${groups}
+`;
+  }
   const header = `a2a-hub v${readPackageVersion()} — 个人多 Agent 编排中台 CLI
 
 用法:`;
@@ -236,16 +309,25 @@ async function runDaemon({ configDir, flags = {} }) {
   const releaseLock = acquireDaemonLock(configDir);
   const logger = createDaemonLogger();
 
+  const daemonEn = isEnLocale(resolveCliLocale({ flags, env: process.env, configDir }));
   let cleanupFn = null;
   let shuttingDown = false;
   const onSignal = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
     const sigName = String(signal || "SIGNAL");
-    logger.info(`收到退出信号 ${sigName}，正在停止守护进程 (mode=${mode})...`);
+    logger.info(
+      daemonEn
+        ? `Received signal ${sigName}, stopping daemon (mode=${mode})...`
+        : `收到退出信号 ${sigName}，正在停止守护进程 (mode=${mode})...`
+    );
     // 强兜底超时（小于 Windows 5s 关机强杀阈值），防止在途请求拖慢关机或遗留 daemon.lock。
     const forceExitTimer = setTimeout(() => {
-      logger.warn(`守护进程停止超时，强制退出 (mode=${mode}, signal=${sigName})`);
+      logger.warn(
+        daemonEn
+          ? `Daemon shutdown timed out, forcing exit (mode=${mode}, signal=${sigName})`
+          : `守护进程停止超时，强制退出 (mode=${mode}, signal=${sigName})`
+      );
       releaseLock();
       process.exit(0);
     }, 4000);
@@ -254,11 +336,19 @@ async function runDaemon({ configDir, flags = {} }) {
       if (cleanupFn) await cleanupFn();
     } catch (err) {
       /* 退出清理异常不影响立即收口 */
-      logger.warn(`守护进程停止清理异常: ${err?.message || err}`);
+      logger.warn(
+        daemonEn
+          ? `Daemon shutdown cleanup error: ${err?.message || err}`
+          : `守护进程停止清理异常: ${err?.message || err}`
+      );
     } finally {
       clearTimeout(forceExitTimer);
       releaseLock();
-      logger.info(`守护进程已退出 (mode=${mode}, signal=${sigName})`);
+      logger.info(
+        daemonEn
+          ? `Daemon exited (mode=${mode}, signal=${sigName})`
+          : `守护进程已退出 (mode=${mode}, signal=${sigName})`
+      );
       process.exit(0);
     }
   };
@@ -279,19 +369,29 @@ async function runDaemon({ configDir, flags = {} }) {
         withDeviceDaemon: !noDevice,
         logger,
       });
+      const en = isEnLocale(resolveCliLocale({ flags, env: process.env, configDir }));
       cleanupFn = rt.stop;
-      logger.info(`✓ a2a-hub v${DAEMON_VERSION} 已启动`);
-      console.log(`  本地地址: ${rt.url}`);
+      logger.info(en ? `✓ a2a-hub v${DAEMON_VERSION} started` : `✓ a2a-hub v${DAEMON_VERSION} 已启动`);
+      console.log(en ? `  Local URL: ${rt.url}` : `  本地地址: ${rt.url}`);
       const tok = loadOwnerToken(configDir);
-      console.log(`  Web 控制台: ${String(rt.publicUrl || rt.url).replace(/\/+$/, "")}/`);
+      console.log(
+        en
+          ? `  Web Console: ${String(rt.publicUrl || rt.url).replace(/\/+$/, "")}/`
+          : `  Web 控制台: ${String(rt.publicUrl || rt.url).replace(/\/+$/, "")}/`
+      );
       if (tok && typeof rt.issueLoopbackLoginCode === "function") {
         const issued = rt.issueLoopbackLoginCode();
         const loginUrl = `${String(rt.url).replace(/\/+$/, "")}/?login=${encodeURIComponent(issued.code)}`;
         const minutes = Math.max(1, Math.round(issued.ttlMs / 60_000));
-        console.log(`  本机一次性登录（${minutes} 分钟内有效，用完即废，勿分享）: ${loginUrl}`);
+        console.log(
+          en
+            ? `  One-time local sign-in link (valid ${minutes}m, single use, do not share): ${loginUrl}`
+            : `  本机一次性登录（${minutes} 分钟内有效，用完即废，勿分享）: ${loginUrl}`
+        );
       }
       await new Promise(() => {}); // 阻塞保活直到收到退出信号
     } else if (mode === "device") {
+      const en = isEnLocale(resolveCliLocale({ flags, env: process.env, configDir }));
       const { DeviceDaemon } = await import("../src/client/device-daemon.mjs");
       const daemon = new DeviceDaemon({
         configDir,
@@ -302,10 +402,19 @@ async function runDaemon({ configDir, flags = {} }) {
         logger,
       });
       cleanupFn = () => daemon.stop();
-      logger.info(`正在启动设备节点 ${daemon.deviceId} (v${DAEMON_VERSION}) -> ${daemon.hubUrl}`);
+      logger.info(
+        en
+          ? `Starting device node ${daemon.deviceId} (v${DAEMON_VERSION}) -> ${daemon.hubUrl}`
+          : `正在启动设备节点 ${daemon.deviceId} (v${DAEMON_VERSION}) -> ${daemon.hubUrl}`
+      );
       await daemon.start();
-      logger.info(`设备节点 ${daemon.deviceId} 守护循环已退出`);
+      logger.info(
+        en
+          ? `Device node ${daemon.deviceId} daemon loop exited`
+          : `设备节点 ${daemon.deviceId} 守护循环已退出`
+      );
     } else if (mode === "agent") {
+      const en = isEnLocale(resolveCliLocale({ flags, env: process.env, configDir }));
       const { AgentDaemon } = await import("../src/client/agent-daemon.mjs");
       const daemon = new AgentDaemon({
         configDir,
@@ -317,11 +426,20 @@ async function runDaemon({ configDir, flags = {} }) {
         logger,
       });
       cleanupFn = () => daemon.stop();
-      logger.info(`正在启动 Agent 节点 ${daemon.agentId} (v${DAEMON_VERSION}) -> ${daemon.hubUrl}`);
+      logger.info(
+        en
+          ? `Starting agent node ${daemon.agentId} (v${DAEMON_VERSION}) -> ${daemon.hubUrl}`
+          : `正在启动 Agent 节点 ${daemon.agentId} (v${DAEMON_VERSION}) -> ${daemon.hubUrl}`
+      );
       await daemon.start();
-      logger.info(`Agent 节点 ${daemon.agentId} 守护循环已退出`);
+      logger.info(
+        en
+          ? `Agent node ${daemon.agentId} daemon loop exited`
+          : `Agent 节点 ${daemon.agentId} 守护循环已退出`
+      );
     } else {
-      throw new Error(`未知运行模式 mode=${mode}`);
+      const en = isEnLocale(resolveCliLocale({ flags, env: process.env, configDir }));
+      throw new Error(en ? `Unknown runtime mode: ${mode}` : `未知运行模式 mode=${mode}`);
     }
   } catch (err) {
     logger.error(`守护进程异常退出 (mode=${mode}): ${err?.message || err}`);
@@ -338,20 +456,21 @@ async function main() {
   const cmd = String(flags._[0] || "").trim();
   const restArgs = argv.slice(argv.indexOf(cmd) + 1);
 
-  if (flags.version || cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log(readPackageVersion());
-    return 0;
-  }
-  if (!cmd || flags.help || flags.h || cmd === "help") {
-    console.log(helpText({ all: Boolean(flags.all) }));
-    return 0;
-  }
-
   const configDir = flags.config
     ? path.resolve(String(flags.config))
     : (process.env.AH_HOME && process.env.AH_HOME.trim()
         ? path.resolve(process.env.AH_HOME.trim())
         : path.join(os.homedir(), ".a2a-hub"));
+  const cliLocale = resolveCliLocale({ flags, env: process.env, configDir });
+
+  if (flags.version || cmd === "--version" || cmd === "-v" || cmd === "version") {
+    console.log(readPackageVersion());
+    return 0;
+  }
+  if (!cmd || flags.help || flags.h || cmd === "help") {
+    console.log(helpText({ all: Boolean(flags.all), locale: cliLocale }));
+    return 0;
+  }
 
   if (!OFFLINE_COMMANDS.has(cmd)) {
     await maybeReexecWithProxy({ cmd, flags, configDir });
@@ -363,7 +482,7 @@ async function main() {
       import("../src/core/config.mjs"),
       import("../src/cli/setup.mjs"),
     ]);
-    const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"]);
+    const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"], { locale: cliLocale });
     const explicitNoDevice = flags["no-device"] !== undefined
       ? resolveNoDeviceSetting({ flags })
       : (flags.device || flags.node)
@@ -378,6 +497,7 @@ async function main() {
       skipSkill: Boolean(flags["skip-skill"]),
       noDevice: explicitNoDevice,
       maxConcurrent,
+      locale: flags.lang ? String(flags.lang) : "",
     });
     if (flags.service) {
       const { service } = await import("../src/cli/service.mjs");
@@ -392,13 +512,25 @@ async function main() {
   }
 
   if (cmd === "join") {
+    const en = isEnLocale(cliLocale);
     const { parseMaxConcurrent, runAgentSetup, runDeviceJoin } = await import("../src/cli/setup.mjs");
     const agentArgUrl = typeof flags.agent === "string" && /^https?:\/\//i.test(flags.agent) ? flags.agent : "";
     const joinUrl = flags._[1] || flags.hub || agentArgUrl;
-    if (!joinUrl) throw new Error("用法: ah join http://[token@]<hub-host>:8787 [--device <name>] [--service]");
+    if (!joinUrl) {
+      throw new Error(
+        en
+          ? "Usage: ah join http://[token@]<hub-host>:8787 [--device <name>] [--service]"
+          : "用法: ah join http://[token@]<hub-host>:8787 [--device <name>] [--service]"
+      );
+    }
+    const explicitLocale = flags.lang ? String(flags.lang) : "";
     if (Boolean(flags.agent) || flags.kind === "agent") {
       if (flags["max-concurrent"] !== undefined) {
-        throw new Error("--max-concurrent 仅适用于电脑设备模式，独立 Agent 模式不支持");
+        throw new Error(
+          en
+            ? "--max-concurrent is only supported for device mode, not standalone agent mode"
+            : "--max-concurrent 仅适用于电脑设备模式，独立 Agent 模式不支持"
+        );
       }
       const explicitAgentId =
         typeof flags.agent === "string" && !/^https?:\/\//i.test(flags.agent) ? flags.agent : "";
@@ -411,9 +543,10 @@ async function main() {
         agentRole: flags["agent-role"] || "worker",
         command: flags.command || "",
         skipSkill: Boolean(flags["skip-skill"]),
+        locale: explicitLocale,
       });
     } else {
-      const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"]);
+      const maxConcurrent = parseMaxConcurrent(flags["max-concurrent"], { locale: cliLocale });
       await runDeviceJoin({
         configDir,
         joinUrl,
@@ -422,6 +555,7 @@ async function main() {
         force: Boolean(flags.force),
         skipSkill: Boolean(flags["skip-skill"]),
         maxConcurrent,
+        locale: explicitLocale,
       });
     }
     if (flags.service) {
@@ -476,7 +610,7 @@ async function main() {
 
   if (cmd === "doctor") {
     const { runDoctor } = await import("../src/cli/doctor.mjs");
-    return await runDoctor({ configDir });
+    return await runDoctor({ configDir, locale: cliLocale });
   }
 
   if (cmd === "ui") {
@@ -582,7 +716,11 @@ async function main() {
     if (sub === "list") {
       const workers = loadWorkersJson(configDir);
       if (!workers.length) {
-        console.log("workers.json 暂无已配置的本机 Worker。");
+        console.log(
+          isEnLocale(cliLocale)
+            ? "No local workers configured in workers.json yet."
+            : "workers.json 暂无已配置的本机 Worker。"
+        );
         return 0;
       }
       for (const w of workers) {
@@ -712,7 +850,11 @@ async function main() {
       const inputText = String(rawTextFlag !== undefined && rawTextFlag !== true ? rawTextFlag : posText || "");
       const hasInputsFlag = flags.inputs !== undefined;
       if (!targets.length || (!inputText && !hasInputsFlag)) {
-        throw new Error("用法: ah task create --to <agent1,agent2> [--text <任务描述> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]");
+        throw new Error(
+          isEnLocale(cliLocale)
+            ? "Usage: ah task create --to <agent1,agent2> [--text <prompt> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]"
+            : "用法: ah task create --to <agent1,agent2> [--text <任务描述> | --inputs <json|@file>] [--title ...] [--context <ctx>] [--parent <task_id>] [--coordinator [--max-rounds <2-20>] [--max-subtasks <1-50>] [--allowed-agents <a,b>]] [--model <m>] [--thinking <level>] [--workspace <name>] [--isolation shared|worktree] [--base-ref <ref>] [--receipt-schema <json|@file>] [--idempotency-key <key>] [--timeout <sec>] [--max-retries <0-5>] [--attach <file|hub://files/id>]"
+        );
       }
       let scriptInputs;
       if (hasInputsFlag) {
@@ -1171,13 +1313,15 @@ async function main() {
     const hubAddr = flags.hub || readLiveHubUrl(configDir) || "http://127.0.0.1:8787";
     const mcpUrl = `${String(hubAddr).replace(/\/+$/, "")}/api/v1/mcp`;
     console.error(
-      `ah mcp stdio 桥接已下线；请直接将 ${mcpUrl} 填入 MCP 客户端并通过 OAuth 2.1 登录授权。`
+      isEnLocale(cliLocale)
+        ? `ah mcp stdio bridge has been retired; add ${mcpUrl} directly in your MCP client and sign in with OAuth 2.1.`
+        : `ah mcp stdio 桥接已下线；请直接将 ${mcpUrl} 填入 MCP 客户端并通过 OAuth 2.1 登录授权。`
     );
     return 1;
   }
 
-  console.error(`未知命令: ${cmd}\n`);
-  console.log(helpText());
+  console.error(isEnLocale(cliLocale) ? `Unknown command: ${cmd}\n` : `未知命令: ${cmd}\n`);
+  console.log(helpText({ locale: cliLocale }));
   return 2;
 }
 

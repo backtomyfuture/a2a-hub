@@ -2,6 +2,8 @@
 // 负责把底层线程/任务/活动原始数据投影为三层阅读深度：
 // Depth 1（协作概览）、Depth 2（节点内联详情）、Depth 3（原始执行日志）。
 
+import { isEn, localizeHubSystemText, tr } from "./i18n.js";
+
 const TERMINAL_STATES = new Set(["completed", "failed", "canceled", "rejected"]);
 const FAILED_STATES = new Set(["failed", "rejected"]);
 const ACTIVE_COORD_STATUSES = new Set(["running", "waiting_subtasks"]);
@@ -220,19 +222,25 @@ export function extractStructuredReceiptVM(task) {
 
 // 明确旧错误码 → 通俗说明与建议。严格不猜测 #218 额度/限流/登录失效/恢复时间。
 export function explainFailureVM(rawError, { state = "", agent = null, agentName = "", schemaValidation = null } = {}) {
+  const en = isEn();
   const errStr = String(rawError || "").trim();
-  const redactedRaw = errStr ? redactSensitiveDisplayText(errStr) : "";
+  const displayErrStr = errStr ? localizeHubSystemText(errStr) : "";
+  const redactedRaw = displayErrStr ? redactSensitiveDisplayText(displayErrStr) : "";
   const schemaErrors = Array.isArray(schemaValidation?.errors)
     ? schemaValidation.errors.map((e) => redactSensitiveDisplayText(String(e || ""))).filter(Boolean)
     : [];
-  const prefixLabel = agentName ? `${agentName}：` : "";
+  const localizedAgentName = agentName ? localizeHubSystemText(agentName) : "";
+  const prefixLabel = localizedAgentName ? (en ? `${localizedAgentName}: ` : `${localizedAgentName}：`) : "";
 
   if (state === "rejected") {
     return {
       code: "rejected",
       known: true,
-      summary: `${prefixLabel}操作未获审批通过`,
-      suggestion: "如仍需执行，请核对操作影响后重新发起并完成审批。",
+      summary: `${prefixLabel}${tr("操作未获审批通过", "Action was not approved")}`,
+      suggestion: tr(
+        "如仍需执行，请核对操作影响后重新发起并完成审批。",
+        "If you still want to run this, review its impact, re-dispatch, and approve."
+      ),
       rawEvidence: redactedRaw,
     };
   }
@@ -240,8 +248,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "receipt_schema_violation_lease_expired",
       known: true,
-      summary: `${prefixLabel}返回结果格式不符合要求，且已超过等待时间`,
-      suggestion: "系统未自动重试（避免重复执行副作用）。可展开技术细节核对格式问题后再决定是否重新发起。",
+      summary: `${prefixLabel}${tr("返回结果格式不符合要求，且已超过等待时间", "Receipt format failed validation and lease expired")}`,
+      suggestion: tr(
+        "系统未自动重试（避免重复执行副作用）。可展开技术细节核对格式问题后再决定是否重新发起。",
+        "Auto-retry was skipped to avoid duplicate side effects. Inspect technical details before re-running."
+      ),
       rawEvidence: redactedRaw || schemaErrors.join("\n"),
     };
   }
@@ -249,8 +260,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "receipt_schema_violation",
       known: true,
-      summary: `${prefixLabel}返回结果格式不符合要求`,
-      suggestion: "可展开技术细节查看缺失或不符合要求的字段，调整要求后重试。",
+      summary: `${prefixLabel}${tr("返回结果格式不符合要求", "Receipt did not match required format")}`,
+      suggestion: tr(
+        "可展开技术细节查看缺失或不符合要求的字段，调整要求后重试。",
+        "Inspect technical details for missing or invalid fields, adjust instructions, and retry."
+      ),
       rawEvidence: redactedRaw || schemaErrors.join("\n"),
     };
   }
@@ -258,8 +272,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "task_lease_expired",
       known: true,
-      summary: `${prefixLabel}执行超时，长时间未收到结果回报`,
-      suggestion: "可先在助手与电脑页确认对应助手是否在线，再决定是否重试。",
+      summary: `${prefixLabel}${tr("执行超时，长时间未收到结果回报", "Timed out waiting for a result")}`,
+      suggestion: tr(
+        "可先在助手与电脑页确认对应助手是否在线，再决定是否重试。",
+        "Check whether the agent is online under Agents & Devices before retrying."
+      ),
       rawEvidence: redactedRaw,
     };
   }
@@ -267,8 +284,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "deadline_exceeded",
       known: true,
-      summary: `${prefixLabel}已超过本次协作的总时限，已停止继续推进`,
-      suggestion: "可先查看已保留的阶段产出，如需继续请点击「继续推进」。",
+      summary: `${prefixLabel}${tr("已超过本次协作的总时限，已停止继续推进", "Collaboration reached its total time limit and stopped")}`,
+      suggestion: tr(
+        "可先查看已保留的阶段产出，如需继续请点击「继续推进」。",
+        'Review preserved intermediate outputs, or click "Continue" to keep going.'
+      ),
       rawEvidence: redactedRaw,
     };
   }
@@ -276,8 +296,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "unanswered_question_timeout",
       known: true,
-      summary: `${prefixLabel}等待补充回复超时，协作已结束`,
-      suggestion: "如需继续处理，请点击「继续推进」并补充说明。",
+      summary: `${prefixLabel}${tr("等待补充回复超时，协作已结束", "Timed out waiting for your reply")}`,
+      suggestion: tr(
+        "如需继续处理，请点击「继续推进」并补充说明。",
+        'Click "Continue" and provide additional context to resume.'
+      ),
       rawEvidence: redactedRaw,
     };
   }
@@ -285,8 +308,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "max_rounds_reached",
       known: true,
-      summary: `${prefixLabel}已达到本次协作的轮次上限`,
-      suggestion: "如目标尚未完成，可点击「继续推进」追加轮次。",
+      summary: `${prefixLabel}${tr("已达到本次协作的轮次上限", "Reached the maximum number of collaboration rounds")}`,
+      suggestion: tr(
+        "如目标尚未完成，可点击「继续推进」追加轮次。",
+        'If the goal is not yet finished, click "Continue" to grant additional rounds.'
+      ),
       rawEvidence: redactedRaw,
     };
   }
@@ -294,8 +320,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "max_subtasks_reached",
       known: true,
-      summary: `${prefixLabel}已达到本次协作的子任务数量上限`,
-      suggestion: "可先查看已保留的阶段产出，如需继续可点击「继续推进」追加额度。",
+      summary: `${prefixLabel}${tr("已达到本次协作的子任务数量上限", "Reached the maximum subtask limit")}`,
+      suggestion: tr(
+        "可先查看已保留的阶段产出，如需继续可点击「继续推进」追加额度。",
+        'Review preserved outputs or click "Continue" to raise the subtask budget.'
+      ),
       rawEvidence: redactedRaw,
     };
   }
@@ -303,8 +332,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "no_completed_output_to_skip",
       known: true,
-      summary: `${prefixLabel}当前步骤尚无已完成产出，无法直接带结果跳过`,
-      suggestion: "建议先重试失败项，或核对风险后决定强制跳过或终止流程。",
+      summary: `${prefixLabel}${tr("当前步骤尚无已完成产出，无法直接带结果跳过", "This step has no completed output to carry forward when skipping")}`,
+      suggestion: tr(
+        "建议先重试失败项，或核对风险后决定强制跳过或终止流程。",
+        "Retry the failed step first, or force-skip / stop the workflow after reviewing the impact."
+      ),
       rawEvidence: redactedRaw,
     };
   }
@@ -312,8 +344,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "offline",
       known: true,
-      summary: `${prefixLabel}执行助手或关联电脑当前离线`,
-      suggestion: "请等待对应电脑或助手恢复上线后再重试。",
+      summary: `${prefixLabel}${tr("执行助手或关联电脑当前离线", "Target agent or host device is offline")}`,
+      suggestion: tr(
+        "请等待对应电脑或助手恢复上线后再重试。",
+        "Wait for the agent or computer to reconnect, then retry."
+      ),
       rawEvidence: redactedRaw,
     };
   }
@@ -321,8 +356,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "script_timeout",
       known: true,
-      summary: `${prefixLabel}快捷命令执行超时`,
-      suggestion: "可确认命令耗时是否超出限制，调整后重试。",
+      summary: `${prefixLabel}${tr("快捷命令执行超时", "Shortcut execution timed out")}`,
+      suggestion: tr(
+        "可确认命令耗时是否超出限制，调整后重试。",
+        "Check whether the command exceeded its timeout limit, adjust, and retry."
+      ),
       rawEvidence: redactedRaw,
     };
   }
@@ -330,8 +368,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "worker_config_missing",
       known: true,
-      summary: `${prefixLabel}执行电脑上未找到对应的本地工具配置`,
-      suggestion: "请在对应电脑检查工具配置并同步后重试。",
+      summary: `${prefixLabel}${tr("执行电脑上未找到对应的本地工具配置", "Local worker configuration was not found on the device")}`,
+      suggestion: tr(
+        "请在对应电脑检查工具配置并同步后重试。",
+        "Check and re-sync the tool configuration on the target computer, then retry."
+      ),
       rawEvidence: redactedRaw,
     };
   }
@@ -339,8 +380,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "approval_timeout",
       known: true,
-      summary: `${prefixLabel}等待审批超时，操作未执行`,
-      suggestion: "如仍需执行，请重新发起并在有效期内完成审批。",
+      summary: `${prefixLabel}${tr("等待审批超时，操作未执行", "Approval timed out; action was not executed")}`,
+      suggestion: tr(
+        "如仍需执行，请重新发起并在有效期内完成审批。",
+        "Re-dispatch and approve within the expiration window if still needed."
+      ),
       rawEvidence: redactedRaw,
     };
   }
@@ -348,8 +392,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "approval_invalid",
       known: true,
-      summary: `${prefixLabel}未通过机主审批校验，任务未执行`,
-      suggestion: "请重新发起任务并由机主本人审批放行。",
+      summary: `${prefixLabel}${tr("未通过机主审批校验，任务未执行", "Owner approval check failed; task was not executed")}`,
+      suggestion: tr(
+        "请重新发起任务并由机主本人审批放行。",
+        "Re-dispatch the task and approve it directly as the owner."
+      ),
       rawEvidence: redactedRaw,
     };
   }
@@ -357,8 +404,11 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
     return {
       code: "agent_offline",
       known: true,
-      summary: `${agentName || "对应助手"} 当前离线`,
-      suggestion: "可等待对方恢复上线后再重试，或在助手与电脑页查看连接状态。",
+      summary: en ? `${agentName || "Target agent"} is currently offline` : `${agentName || "对应助手"} 当前离线`,
+      suggestion: tr(
+        "可等待对方恢复上线后再重试，或在助手与电脑页查看连接状态。",
+        "Wait for it to reconnect, or check connection status under Agents & Devices."
+      ),
       rawEvidence: redactedRaw,
     };
   }
@@ -366,10 +416,16 @@ export function explainFailureVM(rawError, { state = "", agent = null, agentName
   return {
     code: "unknown",
     known: false,
-    summary: `${prefixLabel}未收到明确失败原因`,
+    summary: `${prefixLabel}${tr("未收到明确失败原因", "No specific failure reason returned")}`,
     suggestion: redactedRaw
-      ? "可展开下方脱敏技术证据查看原始返回信息，再决定是否重试。"
-      : "未附带错误详情，可展开技术细节检查记录后再决定是否重试。",
+      ? tr(
+          "可展开下方脱敏技术证据查看原始返回信息，再决定是否重试。",
+          "Expand the redacted technical evidence below before deciding whether to retry."
+        )
+      : tr(
+          "未附带错误详情，可展开技术细节检查记录后再决定是否重试。",
+          "No error details were attached. Expand technical details before retrying."
+        ),
     rawEvidence: redactedRaw || schemaErrors.join("\n"),
   };
 }
@@ -521,16 +577,28 @@ export const SPECIAL_ACTOR_LABELS = Object.freeze({
   "hub-approval-timeout": "审批超时处理",
 });
 
+const SPECIAL_ACTOR_LABELS_EN = Object.freeze({
+  owner: "Me",
+  console: "Console",
+  hub: "Hub",
+  "hub:cron": "Scheduled",
+  "hub:event": "Event Trigger",
+  "hub-stale-reaper": "Timeout Monitor",
+  "hub-approval-timeout": "Approval Timeout",
+});
+
 export function formatActorDisplayName(
   actorId,
   agentMap = null,
   controllerMap = null,
-  { emptyLabel = "我", maskUnknownController = false } = {}
+  { emptyLabel = null, maskUnknownController = false } = {}
 ) {
+  const en = isEn();
+  const fallbackEmpty = emptyLabel ?? (en ? "Me" : "我");
   const raw = String(actorId ?? "").trim();
-  if (!raw) return emptyLabel;
+  if (!raw) return fallbackEmpty;
   if (Object.prototype.hasOwnProperty.call(SPECIAL_ACTOR_LABELS, raw)) {
-    return SPECIAL_ACTOR_LABELS[raw];
+    return en ? SPECIAL_ACTOR_LABELS_EN[raw] : SPECIAL_ACTOR_LABELS[raw];
   }
   const ctl = controllerMap && typeof controllerMap.get === "function"
     ? controllerMap.get(raw)
@@ -538,9 +606,9 @@ export function formatActorDisplayName(
   if (ctl) {
     const ctlName = String(ctl.name || "").trim();
     if (ctlName) return ctlName;
-    return maskUnknownController ? "外部控制台" : raw;
+    return maskUnknownController ? tr("外部控制台", "External Controller") : raw;
   }
-  if (maskUnknownController && raw.startsWith("ctl_")) return "外部控制台";
+  if (maskUnknownController && raw.startsWith("ctl_")) return tr("外部控制台", "External Controller");
   const ag = agentMap && typeof agentMap.get === "function"
     ? agentMap.get(raw)
     : agentMap?.[raw];
@@ -557,7 +625,7 @@ export function formatActorDisplayName(
 
 function getActorDisplayName(actorId, agentMap, controllerMap = null) {
   return formatActorDisplayName(actorId, agentMap, controllerMap, {
-    emptyLabel: "未知成员",
+    emptyLabel: tr("未知成员", "Unknown"),
     maskUnknownController: true,
   });
 }
@@ -585,6 +653,15 @@ const FAILURE_LABELS_VM = {
   unknown: "执行失败",
 };
 
+const FAILURE_LABELS_VM_EN = {
+  quota_exhausted: "Quota Blocked",
+  rate_limited: "Rate-Limited",
+  auth_expired: "Re-auth Required",
+  provider_error: "Provider Unavailable",
+  task_error: "Execution Failed",
+  unknown: "Execution Failed",
+};
+
 function formatResetShortVM(iso) {
   if (!iso) return "";
   const d = new Date(iso);
@@ -599,6 +676,7 @@ function formatResetShortVM(iso) {
 // 统一解析任务失败视图（优先 #223 结构化字段，缺失或 unknown 时回退 #222 explainFailureVM，绝不从原文猜测额度/恢复时间）。
 export function resolveTaskFailureInfo(task, { agent = null, agentName = "", schemaValidation = null, includeAgentPrefix = false } = {}) {
   if (!task || typeof task !== "object") return null;
+  const en = isEn();
   const f = task.failure && typeof task.failure === "object" ? task.failure : null;
   const meta = task.receipt?.meta && typeof task.receipt.meta === "object" ? task.receipt.meta : null;
   const rawClass = String(f?.error_class || meta?.error_class || "").trim().toLowerCase();
@@ -615,7 +693,7 @@ export function resolveTaskFailureInfo(task, { agent = null, agentName = "", sch
     const rawMetaErr = String(f?.error_text ?? meta?.error_text ?? "").trim();
     const redactedMetaErr = rawMetaErr ? redactSensitiveDisplayText(rawMetaErr) : "";
     const errorProvider = String(f?.error_provider || meta?.error_provider || "").trim();
-    const label = task.state === "rejected" ? "审批被拒" : "执行失败";
+    const label = task.state === "rejected" ? tr("审批被拒", "Approval Denied") : tr("执行失败", "Execution Failed");
     return {
       error_class: rawClass in FAILURE_LABELS_VM ? rawClass : "unknown",
       error_provider: errorProvider,
@@ -641,11 +719,13 @@ export function resolveTaskFailureInfo(task, { agent = null, agentName = "", sch
   const resetAt = !isEstimated && errorClass !== "auth_expired" ? rawResetAt : null;
   const rawErrText = String(f?.error_text ?? meta?.error_text ?? "").trim();
   const errorText = rawErrText ? redactSensitiveDisplayText(rawErrText) : "";
-  const label = String(f?.label || FAILURE_LABELS_VM[errorClass] || "执行失败");
+  const label = en
+    ? FAILURE_LABELS_VM_EN[errorClass] || "Execution Failed"
+    : String(f?.label || FAILURE_LABELS_VM[errorClass] || "执行失败");
   const isCapacityBlocked = errorClass === "quota_exhausted" || errorClass === "rate_limited";
   const isAuthExpired = errorClass === "auth_expired";
   const canDirectRetry = !isCapacityBlocked && !isAuthExpired;
-  const provPart = errorProvider ? `（${errorProvider}）` : "";
+  const provPart = errorProvider ? (en ? ` (${errorProvider})` : `（${errorProvider}）`) : "";
   const resetPart = resetAt ? formatResetShortVM(resetAt) : "";
   let summary = "";
   let suggestion = "";
@@ -654,28 +734,51 @@ export function resolveTaskFailureInfo(task, { agent = null, agentName = "", sch
   let rawEvidence = errorText || redactedRaw;
 
   if (errorClass === "quota_exhausted") {
-    const candidate = !isEstimated && f?.summary ? redactSensitiveDisplayText(String(f.summary).trim()) : "";
+    const candidate = !en && !isEstimated && f?.summary ? redactSensitiveDisplayText(String(f.summary).trim()) : "";
     // 无明确 reset_at 时绝不透传可能夹带估算恢复时间的摘要文案。
     const rawSummary = candidate && (Boolean(resetPart) || !candidate.includes("预计")) ? candidate : "";
-    summary = rawSummary || `额度阻塞${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，暂无法确认恢复时间"}`;
+    summary = rawSummary || (en
+      ? `Quota blocked${provPart}${resetPart ? `, expected recovery ${resetPart}` : ", recovery time unknown"}`
+      : `额度阻塞${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，暂无法确认恢复时间"}`);
     suggestion = resetPart
-      ? "当前渠道额度暂不可用，请等待预计恢复时间后再试，或改派其他可用模型/助手。"
-      : "当前渠道额度暂不可用，未提供明确恢复时间；请等待额度重置，或改派其他可用模型/助手。";
+      ? tr(
+          "当前渠道额度暂不可用，请等待预计恢复时间后再试，或改派其他可用模型/助手。",
+          "Provider quota is exhausted. Wait until the expected recovery time or switch to another model/agent."
+        )
+      : tr(
+          "当前渠道额度暂不可用，未提供明确恢复时间；请等待额度重置，或改派其他可用模型/助手。",
+          "Provider quota is exhausted with no recovery time given. Wait for reset or switch to another model/agent."
+        );
   } else if (errorClass === "rate_limited") {
-    const candidate = !isEstimated && f?.summary ? redactSensitiveDisplayText(String(f.summary).trim()) : "";
+    const candidate = !en && !isEstimated && f?.summary ? redactSensitiveDisplayText(String(f.summary).trim()) : "";
     const rawSummary = candidate && (Boolean(resetPart) || !candidate.includes("预计")) ? candidate : "";
-    summary = rawSummary || `暂时限流${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，暂无法确认恢复时间"}`;
+    summary = rawSummary || (en
+      ? `Rate-limited${provPart}${resetPart ? `, expected recovery ${resetPart}` : ", recovery time unknown"}`
+      : `暂时限流${provPart}${resetPart ? `，预计 ${resetPart} 恢复` : "，暂无法确认恢复时间"}`);
     suggestion = resetPart
-      ? "请求触发限流，请等待预计恢复时间后再试，或改派其他可用模型/助手。"
-      : "请求触发限流，未提供明确恢复时间；请稍后再试，或改派其他可用模型/助手。";
+      ? tr(
+          "请求触发限流，请等待预计恢复时间后再试，或改派其他可用模型/助手。",
+          "Requests are rate-limited. Wait until the expected recovery time or switch to another model/agent."
+        )
+      : tr(
+          "请求触发限流，未提供明确恢复时间；请稍后再试，或改派其他可用模型/助手。",
+          "Requests are rate-limited with no recovery time given. Try again later or switch model/agent."
+        );
   } else if (errorClass === "auth_expired") {
-    const rawSummary = f?.summary ? redactSensitiveDisplayText(String(f.summary).trim()) : "";
-    summary = rawSummary || `登录已过期${provPart}，请在本机重新登录或授权`;
-    suggestion = "该渠道登录或授权已失效，直接重试无法恢复；请先在本机重新登录或授权，或改派其他可用渠道/助手。";
+    const rawSummary = !en && f?.summary ? redactSensitiveDisplayText(String(f.summary).trim()) : "";
+    summary = rawSummary || (en
+      ? `Authentication expired${provPart}; re-login required on host`
+      : `登录已过期${provPart}，请在本机重新登录或授权`);
+    suggestion = tr(
+      "该渠道登录或授权已失效，直接重试无法恢复；请先在本机重新登录或授权，或改派其他可用渠道/助手。",
+      "Credentials expired and direct retries will fail. Re-authenticate on the host machine or switch to another agent."
+    );
   } else if (errorClass === "provider_error") {
-    const rawSummary = f?.summary ? redactSensitiveDisplayText(String(f.summary).trim()) : "";
-    summary = rawSummary || `上游 AI 服务暂时不可用${provPart}`;
-    suggestion = "上游服务暂时异常，可稍后重试或改派其他助手。";
+    const rawSummary = !en && f?.summary ? redactSensitiveDisplayText(String(f.summary).trim()) : "";
+    summary = rawSummary || (en
+      ? `Upstream AI service temporarily unavailable${provPart}`
+      : `上游 AI 服务暂时不可用${provPart}`);
+    suggestion = tr("上游服务暂时异常，可稍后重试或改派其他助手。", "Upstream service is experiencing issues. Retry later or switch agents.");
   } else {
     const legacy = explainFailureVM(task.error_message, {
       state: task.state,
@@ -688,7 +791,7 @@ export function resolveTaskFailureInfo(task, { agent = null, agentName = "", sch
       summary = legacy.summary;
       suggestion = legacy.suggestion;
       rawEvidence = errorText || legacy.rawEvidence;
-    } else if (f?.summary && String(f.summary).trim()) {
+    } else if (!en && f?.summary && String(f.summary).trim()) {
       summary = redactSensitiveDisplayText(String(f.summary).trim());
       suggestion = rawEvidence
         ? "可展开下方脱敏技术证据查看原始返回信息，再决定是否重试。"
@@ -702,8 +805,9 @@ export function resolveTaskFailureInfo(task, { agent = null, agentName = "", sch
     }
   }
 
-  const finalSummary = includeAgentPrefix && agentName && summary && !summary.startsWith(`${agentName}：`)
-    ? `${agentName}：${summary}`
+  const sep = en ? ": " : "：";
+  const finalSummary = includeAgentPrefix && agentName && summary && !summary.startsWith(`${agentName}${sep}`)
+    ? `${agentName}${sep}${summary}`
     : summary;
   return {
     error_class: errorClass,
@@ -790,23 +894,26 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
       wfStatus === "canceled" ||
       (Number(st.canceled || 0) > 0 && Number(st.completed || 0) === 0));
 
+  const en = isEn();
   let overallStatus = "completed";
   let statusDotTone = "green";
-  let subtitle = "已完成";
+  let subtitle = tr("已完成", "Completed");
 
   if (pendingCount > 0) {
     overallStatus = "pending";
     statusDotTone = "amber";
     if (th?.workflow?.status === "waiting_confirm") {
-      subtitle = "待你确认进入下一步";
+      subtitle = tr("待你确认进入下一步", "Awaiting confirmation for next step");
     } else if (th?.workflow?.status === "paused_error") {
-      subtitle = "流程受阻 · 待你处理";
+      subtitle = tr("流程受阻 · 待你处理", "Workflow blocked · Action needed");
     } else if ((st["auth-required"] || 0) > 0 && (st["input-required"] || 0) > 0) {
-      subtitle = `待你审批与回复（${pendingCount} 项）`;
+      subtitle = en ? `Approval & reply needed (${pendingCount})` : `待你审批与回复（${pendingCount} 项）`;
     } else if ((st["auth-required"] || 0) > 0) {
-      subtitle = `待你审批${(st["auth-required"] || 0) > 1 ? `（${st["auth-required"]} 项）` : ""}`;
+      const cnt = st["auth-required"] || 0;
+      subtitle = en ? `Approval needed${cnt > 1 ? ` (${cnt})` : ""}` : `待你审批${cnt > 1 ? `（${cnt} 项）` : ""}`;
     } else {
-      subtitle = `待你回复${(st["input-required"] || 0) > 1 ? `（${st["input-required"]} 项）` : ""}`;
+      const cnt = st["input-required"] || 0;
+      subtitle = en ? `Reply needed${cnt > 1 ? ` (${cnt})` : ""}` : `待你回复${cnt > 1 ? `（${cnt} 项）` : ""}`;
     }
   } else if (isActive) {
     overallStatus = "active";
@@ -814,60 +921,73 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
     if (th?.workflow && isWfActive) {
       const totalSteps = getReliableWorkflowStepTotal(th.workflow);
       const rawStepIdx = Number(th.workflow.current_step_index ?? 0);
-      const stepName = String(th.workflow.current_step_name || "").trim();
+      const stepName = localizeHubSystemText(String(th.workflow.current_step_name || "").trim());
       if (totalSteps !== null && Number.isFinite(rawStepIdx)) {
         const stepNum = Math.min(Math.max(Math.trunc(rawStepIdx) + 1, 1), totalSteps);
-        subtitle = `第 ${stepNum}/${totalSteps} 步${stepName ? ` · ${stepName}` : ""}`;
+        subtitle = en
+          ? `Step ${stepNum}/${totalSteps}${stepName ? ` · ${stepName}` : ""}`
+          : `第 ${stepNum}/${totalSteps} 步${stepName ? ` · ${stepName}` : ""}`;
       } else {
-        subtitle = stepName ? `进行中 · ${stepName}` : "进行中";
+        subtitle = stepName ? `${tr("进行中", "In progress")} · ${stepName}` : tr("进行中", "In progress");
       }
     } else if (th?.coordinator && isCoordActive) {
       if (workingCount > 0 && submittedCount > 0) {
-        subtitle = `协作中 · ${workingCount} 项执行中，${submittedCount} 项排队`;
+        subtitle = en
+          ? `Coordinating · ${workingCount} running, ${submittedCount} queued`
+          : `协作中 · ${workingCount} 项执行中，${submittedCount} 项排队`;
       } else if (workingCount > 0) {
-        subtitle = `协作中 · ${workingCount} 项执行中`;
+        subtitle = en ? `Coordinating · ${workingCount} running` : `协作中 · ${workingCount} 项执行中`;
       } else if (submittedCount > 0) {
-        subtitle = `协作中 · ${submittedCount} 项排队等待开始`;
+        subtitle = en ? `Coordinating · ${submittedCount} queued` : `协作中 · ${submittedCount} 项排队等待开始`;
       } else {
-        subtitle = "协作中 · 暂未收到阶段进展";
+        subtitle = tr("协作中 · 暂未收到阶段进展", "Coordinating · No stage updates yet");
       }
     } else if (workingCount > 0) {
-      subtitle = workingCount > 1 ? `${workingCount} 项正在处理` : "正在处理，暂未收到阶段进展";
+      subtitle = workingCount > 1
+        ? en ? `${workingCount} tasks running` : `${workingCount} 项正在处理`
+        : tr("正在处理，暂未收到阶段进展", "Running · No stage updates yet");
     } else {
-      subtitle = "排队等待开始";
+      subtitle = tr("排队等待开始", "Queued to start");
     }
   } else if (isAbnormal) {
     overallStatus = "abnormal";
     statusDotTone = "red";
     if (coordStatus === "failed") {
-      subtitle = "协作未完成 · 需处理";
+      subtitle = tr("协作未完成 · 需处理", "Incomplete · Needs review");
     } else if (authBlockedCount > 0 && authBlockedCount === attentionFailCount) {
-      subtitle = `需重新登录${authBlockedCount > 1 ? `（${authBlockedCount} 项）` : ""}`;
+      subtitle = en
+        ? `Re-auth required${authBlockedCount > 1 ? ` (${authBlockedCount})` : ""}`
+        : `需重新登录${authBlockedCount > 1 ? `（${authBlockedCount} 项）` : ""}`;
     } else {
-      subtitle = `执行异常${attentionFailCount > 1 ? `（${attentionFailCount} 项）` : ""}`;
+      subtitle = en
+        ? `Failed${attentionFailCount > 1 ? ` (${attentionFailCount})` : ""}`
+        : `执行异常${attentionFailCount > 1 ? `（${attentionFailCount} 项）` : ""}`;
     }
   } else if (capacityBlockedCount > 0 && coordStatus !== "completed" && wfStatus !== "completed") {
     overallStatus = "capacity_blocked";
     statusDotTone = "amber";
-    subtitle = `额度阻塞${capacityBlockedCount > 1 ? `（${capacityBlockedCount} 项）` : ""}`;
+    subtitle = en
+      ? `Quota blocked${capacityBlockedCount > 1 ? ` (${capacityBlockedCount})` : ""}`
+      : `额度阻塞${capacityBlockedCount > 1 ? `（${capacityBlockedCount} 项）` : ""}`;
   } else if (isStopped) {
     overallStatus = "stopped";
     statusDotTone = "gray";
     subtitle =
       coordStatus === "stopped"
-        ? "已停止"
+        ? tr("已停止", "Stopped")
         : wfStatus === "canceled"
-          ? "已终止"
-          : "已取消";
+          ? tr("已终止", "Stopped")
+          : tr("已取消", "Canceled");
   } else {
     overallStatus = "completed";
     statusDotTone = "green";
     if (th?.coordinator?.status === "completed") {
-      subtitle = `协作完成 · ${th.coordinator.total_subtasks || th.task_count || 1} 项记录`;
+      const cnt = th.coordinator.total_subtasks || th.task_count || 1;
+      subtitle = en ? `Completed · ${cnt} ${cnt === 1 ? "task" : "tasks"}` : `协作完成 · ${cnt} 项记录`;
     } else if (th?.workflow?.status === "completed") {
-      subtitle = "流程已完成";
+      subtitle = tr("流程已完成", "Workflow completed");
     } else {
-      subtitle = "已完成";
+      subtitle = tr("已完成", "Completed");
     }
   }
 
@@ -878,8 +998,8 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
   // 已有显式 is_cron / is_event 字段时按真实归属展示，不把未知继承 schedule_id 强行归为「定时」。
   const hasExplicitKind = th?.is_cron !== undefined || th?.is_event !== undefined;
   const originBadges = [];
-  if (isCron || (!hasExplicitKind && isScheduled && !isEvent)) originBadges.push("定时");
-  if (isEvent) originBadges.push("事件");
+  if (isCron || (!hasExplicitKind && isScheduled && !isEvent)) originBadges.push(tr("定时", "Scheduled"));
+  if (isEvent) originBadges.push(tr("事件", "Event"));
   const isRoutineScheduled = isScheduled && (overallStatus === "completed" || overallStatus === "stopped");
   const agents = [...new Set((Array.isArray(th?.agents) ? th.agents : []).filter(Boolean))];
 
@@ -894,19 +1014,19 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
   const canCancel = Boolean(cancelKind);
   const cancelLabel =
     cancelKind === "coordinator"
-      ? "停止"
+      ? tr("停止", "Stop")
       : cancelKind === "workflow"
-        ? "终止"
+        ? tr("终止", "Stop")
         : cancelKind === "task"
-          ? "取消"
+          ? tr("取消", "Cancel")
           : "";
   const cancelTitle =
     cancelKind === "coordinator"
-      ? "停止协作并取消在途任务"
+      ? tr("停止协作并取消在途任务", "Stop collaboration and cancel active tasks")
       : cancelKind === "workflow"
-        ? "终止该协作流程"
+        ? tr("终止该协作流程", "Stop this workflow")
         : cancelKind === "task"
-          ? (workingCount === 0 && submittedCount > 0 ? "取消排队中的任务" : "取消任务")
+          ? (workingCount === 0 && submittedCount > 0 ? tr("取消排队中的任务", "Cancel queued task") : tr("取消任务", "Cancel task"))
           : "";
   const cancelPhase =
     cancelKind === "task" && workingCount === 0 && submittedCount > 0 && pendingCount === 0
@@ -915,7 +1035,7 @@ export function buildThreadListItem(th, { agentMap = null, controllerMap = null 
 
   return {
     context_id: th.context_id,
-    title: th.title || th.context_id,
+    title: localizeHubSystemText(th.title || th.context_id),
     updated_at: Number(th.updated_at || 0),
     created_at: Number(th.created_at || 0),
     from_node: th.from_node || "",
@@ -1022,7 +1142,7 @@ function collectFailureItems(tasks, { agentMap = null, controllerMap = null, coo
   }
   if (workflowRun?.status === "paused_error" && workflowRun?.error_message) {
     const info = resolveWorkflowFailureInfoVM(workflowRun, tasks, { agentMap, controllerMap });
-    push({ taskId: "", agentName: workflowRun.playbook_name || "协作流程", state: "failed", ...info });
+    push({ taskId: "", agentName: (workflowRun.playbook_name ? localizeHubSystemText(workflowRun.playbook_name) : "") || tr("协作流程", "Workflow"), state: "failed", ...info });
   }
   const failedTasks = tasks.filter((t) => FAILED_STATES.has(t.state));
   for (const t of failedTasks) {
@@ -1039,8 +1159,11 @@ function collectFailureItems(tasks, { agentMap = null, controllerMap = null, coo
       state: "failed",
       code: "unknown",
       known: false,
-      summary: "未收到明确失败原因",
-      suggestion: "未附带错误详情，可展开技术细节检查记录后再决定是否重试。",
+      summary: tr("未收到明确失败原因", "No specific failure reason returned"),
+      suggestion: tr(
+        "未附带错误详情，可展开技术细节检查记录后再决定是否重试。",
+        "No error details were attached. Expand technical details before retrying."
+      ),
       rawEvidence: "",
     });
   }
@@ -1049,7 +1172,7 @@ function collectFailureItems(tasks, { agentMap = null, controllerMap = null, coo
 
 function inferVerifiableFailureReason(tasks, opts = {}) {
   const items = collectFailureItems(tasks, opts);
-  return items.slice(0, 3).map((it) => it.summary).join("；");
+  return items.slice(0, 3).map((it) => it.summary).join(isEn() ? "; " : "；");
 }
 
 function collectUniqueDeliverables(tasks) {
@@ -1199,29 +1322,37 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
   ];
 
   const completedFallbackResult = () => {
+    const en = isEn();
     if (receiptSummary) return receiptSummary;
     if (receiptText) return receiptText.split(/\r?\n/)[0];
-    if (receiptBusinessAttCount > 0) return `已返回 ${receiptBusinessAttCount} 个附件（无正文）`;
-    if (Array.isArray(task.deliverables) && task.deliverables.length > 0) return `已返回 ${task.deliverables.length} 项交付物（无正文）`;
-    if (structuredResult) return "已返回结构化结果（无正文）";
-    if (quality === "empty") return "未收到有效交付内容（空回执）";
-    return "已完成";
+    if (receiptBusinessAttCount > 0) {
+      return en ? `Returned ${receiptBusinessAttCount} attachment(s) (no text)` : `已返回 ${receiptBusinessAttCount} 个附件（无正文）`;
+    }
+    if (Array.isArray(task.deliverables) && task.deliverables.length > 0) {
+      return en ? `Returned ${task.deliverables.length} deliverable(s) (no text)` : `已返回 ${task.deliverables.length} 项交付物（无正文）`;
+    }
+    if (structuredResult) return tr("已返回结构化结果（无正文）", "Returned structured data (no text)");
+    if (quality === "empty") return tr("未收到有效交付内容（空回执）", "No substantive output returned (empty receipt)");
+    return tr("已完成", "Completed");
   };
 
   const shortResult =
     task.state === "completed"
       ? completedFallbackResult().slice(0, 120)
       : FAILED_STATES.has(task.state)
-        ? String(failureInfo?.summary || "未收到明确失败原因").slice(0, 120)
+        ? String(failureInfo?.summary || tr("未收到明确失败原因", "No specific failure reason returned")).slice(0, 120)
         : task.state === "canceled"
-          ? "已取消"
+          ? tr("已取消", "Canceled")
           : task.state === "auth-required"
-            ? "等待机主审批"
+            ? tr("等待机主审批", "Awaiting owner approval")
             : task.state === "input-required"
-              ? "等待补充回复"
+              ? tr("等待补充回复", "Awaiting reply")
               : task.state === "working"
-                ? (progressText || (taskActs.length ? String(taskActs[taskActs.length - 1].body || "正在处理，暂未收到阶段进展").slice(0, 120) : "正在处理，暂未收到阶段进展"))
-                : "排队等待开始";
+                ? (progressText ||
+                    (taskActs.length
+                      ? String(taskActs[taskActs.length - 1].body || tr("正在处理，暂未收到阶段进展", "Running · No stage updates yet")).slice(0, 120)
+                      : tr("正在处理，暂未收到阶段进展", "Running · No stage updates yet")))
+                : tr("排队等待开始", "Queued to start");
 
   const createdAtMs = Number(task.created_at || 0);
   const claimedAtMs = Number(task.claimed_at || 0);
@@ -1284,7 +1415,7 @@ function buildProcessNode(task, { agentMap = null, controllerMap = null, activit
     schemaValidation,
     structuredResult,
     progressText,
-    title: task.title || cleanInput.slice(0, 60) || task.id,
+    title: localizeHubSystemText(task.title || cleanInput.slice(0, 60) || task.id),
     shortResult,
     durationMs,
     timingPhase,
@@ -1452,6 +1583,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
   }
 
   // 若协作链已完成，但仍有未成功的子任务（失败/取消），给出温和中性局限提示而非红色报警
+  const en = isEn();
   let partialLimitationNotice = "";
   if (latestCoordinator?.status === "completed") {
     const chainSubtasks = tasks.filter(
@@ -1459,49 +1591,51 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     );
     const failedSubtasks = chainSubtasks.filter((t) => FAILED_STATES.has(t.state) || t.state === "canceled");
     if (failedSubtasks.length > 0) {
-      const names = [...new Set(failedSubtasks.map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))].join("、");
-      partialLimitationNotice = `注：协作过程中有 ${failedSubtasks.length} 项子任务未成功完成（${names}），负责人已基于其余已完成结果完成汇总。`;
+      const names = [...new Set(failedSubtasks.map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))].join(en ? ", " : "、");
+      partialLimitationNotice = en
+        ? `Note: ${failedSubtasks.length} subtask(s) did not succeed (${names}); the leader summarized based on the completed results.`
+        : `注：协作过程中有 ${failedSubtasks.length} 项子任务未成功完成（${names}），负责人已基于其余已完成结果完成汇总。`;
     }
   }
 
   // 3. 整体唯一状态
   let overallStatus = "completed";
-  let overallStatusLabel = "已完成";
+  let overallStatusLabel = tr("已完成", "Completed");
   let overallStatusTone = "green";
   if (actionItems.some((a) => a.severity === "action")) {
     overallStatus = "pending";
-    overallStatusLabel = "待你处理";
+    overallStatusLabel = tr("待你处理", "Action Needed");
     overallStatusTone = "amber";
   } else if (isActive) {
     overallStatus = "active";
-    overallStatusLabel = "进行中";
+    overallStatusLabel = tr("进行中", "In Progress");
     overallStatusTone = "blue";
   } else if (actionItems.some((a) => a.severity === "error")) {
     overallStatus = "incomplete";
-    overallStatusLabel = "未完成";
+    overallStatusLabel = tr("未完成", "Incomplete");
     overallStatusTone = "red";
   } else if (actionItems.some((a) => a.kind === "failed" && a.failureInfo?.isCapacityBlocked)) {
     const capItems = actionItems.filter((a) => a.kind === "failed" && a.failureInfo?.isCapacityBlocked);
     const allRateLimited = capItems.every((a) => a.failureInfo?.error_class === "rate_limited");
     overallStatus = "capacity_blocked";
-    overallStatusLabel = allRateLimited ? "暂时限流" : "额度阻塞";
+    overallStatusLabel = allRateLimited ? tr("暂时限流", "Rate-Limited") : tr("额度阻塞", "Quota Blocked");
     overallStatusTone = "amber";
   } else if (latestCoordinator?.status === "stopped" || workflowRun?.status === "canceled" || (tasks.length > 0 && tasks.every((t) => t.state === "canceled"))) {
     overallStatus = "stopped";
     overallStatusLabel =
       latestCoordinator?.status === "stopped"
-        ? "已停止"
+        ? tr("已停止", "Stopped")
         : workflowRun?.status === "canceled"
-          ? "已终止"
-          : "已取消";
+          ? tr("已终止", "Stopped")
+          : tr("已取消", "Canceled");
     overallStatusTone = "gray";
   } else if (actionItems.some((a) => a.kind === "empty_receipt") && threadMode !== "fanout") {
     overallStatus = "needs_review";
-    overallStatusLabel = "空回执 · 待核实";
+    overallStatusLabel = tr("空回执 · 待核实", "Empty Receipt · Review");
     overallStatusTone = "amber";
   } else if (partialLimitationNotice) {
     overallStatus = "partial";
-    overallStatusLabel = "部分完成";
+    overallStatusLabel = tr("部分完成", "Partially Completed");
     overallStatusTone = "teal";
   }
 
@@ -1516,7 +1650,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
 
   const header = {
     contextId: detail?.context_id || "",
-    title: detail?.title || detail?.context_id || "",
+    title: localizeHubSystemText(detail?.title || detail?.context_id || ""),
     overallStatus,
     overallStatusLabel,
     overallStatusTone,
@@ -1569,7 +1703,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       ? Math.min(Math.max(Math.trunc(Number(workflowRun?.current_step_index ?? 0)) + 1, 1), wfStepTotal)
       : null;
     const wfStepName = threadMode === "workflow"
-      ? String(workflowRun?.steps?.[Math.max(0, Number(workflowRun?.current_step_index ?? 0))]?.name || "").trim()
+      ? localizeHubSystemText(String(workflowRun?.steps?.[Math.max(0, Number(workflowRun?.current_step_index ?? 0))]?.name || "").trim())
       : "";
 
     const progressMode = isWfSerial
@@ -1618,7 +1752,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
             .map((step, idx) => ({
               taskId: "",
               agentName: "",
-              label: String(step?.name || `步骤 ${idx + 1}`).trim(),
+              label: String(step?.name || (en ? `Step ${idx + 1}` : `步骤 ${idx + 1}`)).trim(),
               status: workflowRun?.step_states?.[idx]?.status || "pending",
             }))
             .filter((it) => it.status === "completed")
@@ -1631,46 +1765,66 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     const leaderName = activeCoordinator
       ? getActorDisplayName(activeCoordinator.agent_id, agentMap, controllerMap)
       : "";
+    const joinSep = en ? ", " : "、";
 
     if (offlineTasks.length > 0 && offlineTasks.length === activeTasks.length) {
       signalType = "offline";
-      const names = [...new Set(offlineTasks.map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))].join("、");
-      headline = `${names} 当前离线，等待恢复上线后继续`;
+      const names = [...new Set(offlineTasks.map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))].join(joinSep);
+      headline = en ? `${names} currently offline; waiting to reconnect` : `${names} 当前离线，等待恢复上线后继续`;
     } else if (latestAct) {
       signalType = "activity";
+      const actTag = latestAct.kind === "finding" ? tr("发现新线索", "reported a finding") : tr("最新进展", "progress update");
       headline = isWfSerial
-        ? `第 ${wfStepIndex}/${wfStepTotal} 步${wfStepName ? ` · ${wfStepName}` : ""} · ${latestAct.agent_name} ${latestAct.kind === "finding" ? "发现新线索" : "最新进展"}`
-        : `${latestAct.agent_name} ${latestAct.kind === "finding" ? "发现新线索" : "最新进展"}`;
+        ? en
+          ? `Step ${wfStepIndex}/${wfStepTotal}${wfStepName ? ` · ${wfStepName}` : ""} · ${latestAct.agent_name} ${actTag}`
+          : `第 ${wfStepIndex}/${wfStepTotal} 步${wfStepName ? ` · ${wfStepName}` : ""} · ${latestAct.agent_name} ${actTag}`
+        : `${latestAct.agent_name} ${actTag}`;
       detailLine = String(latestAct.body || "").slice(0, 160);
     } else if (taskProgressLine) {
       signalType = "activity";
       headline = isWfSerial
-        ? `第 ${wfStepIndex}/${wfStepTotal} 步${wfStepName ? ` · ${wfStepName}` : ""}`
-        : `${getActorDisplayName(taskWithProgress.to_agent_id, agentMap, controllerMap)} 执行进展`;
+        ? en
+          ? `Step ${wfStepIndex}/${wfStepTotal}${wfStepName ? ` · ${wfStepName}` : ""}`
+          : `第 ${wfStepIndex}/${wfStepTotal} 步${wfStepName ? ` · ${wfStepName}` : ""}`
+        : `${getActorDisplayName(taskWithProgress.to_agent_id, agentMap, controllerMap)} ${tr("执行进展", "progress")}`;
       detailLine = taskProgressLine;
     } else if (isWfSerial) {
       signalType = workingTasks.length > 0 ? "lease" : "waiting";
-      headline = `第 ${wfStepIndex}/${wfStepTotal} 步${wfStepName ? ` · ${wfStepName}` : ""}`;
-      detailLine = workingTasks.length > 0 ? "正在处理，暂未收到阶段进展" : "排队等待开始";
+      headline = en
+        ? `Step ${wfStepIndex}/${wfStepTotal}${wfStepName ? ` · ${wfStepName}` : ""}`
+        : `第 ${wfStepIndex}/${wfStepTotal} 步${wfStepName ? ` · ${wfStepName}` : ""}`;
+      detailLine = workingTasks.length > 0
+        ? tr("正在处理，暂未收到阶段进展", "Running · No stage updates yet")
+        : tr("排队等待开始", "Queued to start");
     } else if (activeCoordinator?.status === "waiting_subtasks") {
       signalType = workingTasks.length > 0 ? "lease" : "waiting";
       const workerNames = [...new Set(workingTasks.map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))];
       const queuedNames = [...new Set(activeTasks.filter((t) => t.state === "submitted").map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))];
       headline = workerNames.length
-        ? `${leaderName} 正在协调 · 等待 ${workerNames.join("、")} 回报`
+        ? en
+          ? `${leaderName} coordinating · waiting on ${workerNames.join(joinSep)}`
+          : `${leaderName} 正在协调 · 等待 ${workerNames.join(joinSep)} 回报`
         : queuedNames.length
-          ? `${leaderName} 正在协调 · ${queuedNames.join("、")} 排队等待开始`
-          : `${leaderName} 正在协调 · 等待成员回报`;
-      detailLine = workingTasks.length > 0 ? "正在处理，暂未收到阶段进展" : "排队等待开始";
+          ? en
+            ? `${leaderName} coordinating · ${queuedNames.join(joinSep)} queued`
+            : `${leaderName} 正在协调 · ${queuedNames.join(joinSep)} 排队等待开始`
+          : en
+            ? `${leaderName} coordinating · waiting on workers`
+            : `${leaderName} 正在协调 · 等待成员回报`;
+      detailLine = workingTasks.length > 0
+        ? tr("正在处理，暂未收到阶段进展", "Running · No stage updates yet")
+        : tr("排队等待开始", "Queued to start");
     } else if (workingTasks.length > 0) {
       signalType = "lease";
-      const names = [...new Set(workingTasks.map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))].join("、");
-      headline = `${names} 正在处理，暂未收到阶段进展`;
-      detailLine = "仅收到在线存活信号，暂不推测具体动作";
+      const names = [...new Set(workingTasks.map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))].join(joinSep);
+      headline = en ? `${names} running · no stage updates yet` : `${names} 正在处理，暂未收到阶段进展`;
+      detailLine = tr("仅收到在线存活信号，暂不推测具体动作", "Only live heartbeat received; exact step not reported yet");
     } else {
       signalType = "waiting";
-      const names = [...new Set(activeTasks.map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))].join("、");
-      headline = names ? `已派发给 ${names}，排队等待开始` : "排队等待开始";
+      const names = [...new Set(activeTasks.map((t) => getActorDisplayName(t.to_agent_id, agentMap, controllerMap)))].join(joinSep);
+      headline = names
+        ? en ? `Dispatched to ${names}, queued to start` : `已派发给 ${names}，排队等待开始`
+        : tr("排队等待开始", "Queued to start");
     }
 
     const pendingNotes = Array.isArray(activeCoordinator?.pending_owner_notes)
@@ -1763,7 +1917,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       const friendlyTaskCancelReason =
         rawTaskCancelReason && rawTaskCancelReason.toLowerCase() !== "canceled"
           ? redactSensitiveDisplayText(rawTaskCancelReason)
-          : "任务已手动取消，不会再派给成员执行。";
+          : tr("任务已手动取消，不会再派给成员执行。", "Task was canceled manually and will not be dispatched.");
       const stoppedKind =
         latestCoordinator?.status === "stopped"
           ? "coordinator"
@@ -1772,15 +1926,15 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
             : "task";
       const stoppedTitle =
         stoppedKind === "coordinator"
-          ? "协作已停止"
+          ? tr("协作已停止", "Collaboration Stopped")
           : stoppedKind === "workflow"
-            ? "流程已终止"
-            : "任务已取消";
+            ? tr("流程已终止", "Workflow Stopped")
+            : tr("任务已取消", "Task Canceled");
       const cause = overallStatus === "stopped"
         ? (stoppedKind === "coordinator"
-            ? redactSensitiveDisplayText(latestCoordinator?.stop_reason || "协作已由机主手动停止")
+            ? redactSensitiveDisplayText(latestCoordinator?.stop_reason || tr("协作已由机主手动停止", "Stopped manually by owner"))
             : stoppedKind === "workflow"
-              ? redactSensitiveDisplayText(workflowRun?.error_message || "协作流程已终止")
+              ? redactSensitiveDisplayText(workflowRun?.error_message || tr("协作流程已终止", "Workflow was stopped"))
               : friendlyTaskCancelReason)
         : inferVerifiableFailureReason(tasks, { agentMap, controllerMap, coordinator: latestCoordinator, workflowRun });
       resultSection = {
@@ -1799,8 +1953,8 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           summary: String(
             t.receipt?.summary ||
             getTaskReceiptText(t) ||
-            (collectResultAttachments([t], collectUniqueDeliverables([t])).length ? "已返回附件（无正文）" : "") ||
-            (extractStructuredReceiptVM(t) ? "已返回结构化结果（无正文）" : "")
+            (collectResultAttachments([t], collectUniqueDeliverables([t])).length ? tr("已返回附件（无正文）", "Returned attachment(s) (no text)") : "") ||
+            (extractStructuredReceiptVM(t) ? tr("已返回结构化结果（无正文）", "Returned structured data (no text)") : "")
           ).trim().slice(0, 200),
         })),
       };
@@ -1847,7 +2001,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       const deliverables = collectUniqueDeliverables(targetTasks);
       const resultAttachments = collectResultAttachments(targetTasks, deliverables);
       const structuredResult = primaryTask ? extractStructuredReceiptVM(primaryTask) : null;
-      const authorName = workflowRun.playbook_name || getActorDisplayName(primaryTask?.to_agent_id, agentMap, controllerMap);
+      const authorName = (workflowRun.playbook_name ? localizeHubSystemText(workflowRun.playbook_name) : "") || getActorDisplayName(primaryTask?.to_agent_id, agentMap, controllerMap);
       if (!fullText && !deliverables.length && !resultAttachments.length && !structuredResult) {
         resultSection = {
           mode: "empty_receipt",
@@ -2016,14 +2170,14 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           : (isFinalRound ? "summary" : "coord_step");
         const stageLabel =
           stageKind === "dispatch"
-            ? (stageOrder === 1 ? "分配任务" : `补充跟进`)
-            : (stageKind === "summary" ? "汇总与结论" : "协调评估");
+            ? (stageOrder === 1 ? tr("分配任务", "Dispatch") : tr("补充跟进", "Follow-up"))
+            : (stageKind === "summary" ? tr("汇总与结论", "Summary & Conclusion") : tr("协调评估", "Coordination Review"));
 
         const leaderNode = buildProcessNode(rt, {
           agentMap,
           controllerMap,
           activitiesByTask,
-          roleLabel: "负责人",
+          roleLabel: tr("负责人", "Leader"),
           now,
         });
 
@@ -2038,7 +2192,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
             activitiesByTask,
             triggerActivity: triggerAct,
             followUps: children,
-            roleLabel: triggerAct ? "线索追派" : "执行成员",
+            roleLabel: triggerAct ? tr("线索追派", "Finding Follow-up") : tr("执行成员", "Worker"),
             now,
           });
         };
@@ -2071,7 +2225,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       chains.push({
         rootTaskId: `extra:${extraTasks[0].id}`,
         agentId: "",
-        agentName: "独立补充记录",
+        agentName: tr("独立补充记录", "Additional Tasks"),
         status: extraTasks.some((t) => !TERMINAL_STATES.has(t.state)) ? "running" : "completed",
         isActive: extraTasks.some((t) => !TERMINAL_STATES.has(t.state)),
         subtaskCount: extraTasks.length,
@@ -2080,7 +2234,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
           {
             id: `extra_stage:${extraTasks[0].id}`,
             kind: "direct",
-            label: "后续任务",
+            label: tr("后续任务", "Follow-up Tasks"),
             leaderNode: null,
             workerNodes: extraTasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, now })),
           },
@@ -2101,8 +2255,12 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
         seenWfTaskIds.add(id);
         stepTasks.push(t);
       }
-      const baseName = step.name || `步骤 ${idx + 1}`;
-      const label = isWfSerial ? `第 ${idx + 1}/${totalSteps} 步 · ${baseName}` : baseName;
+      const baseName = localizeHubSystemText(step.name || "") || (en ? `Step ${idx + 1}` : `步骤 ${idx + 1}`);
+      const label = isWfSerial
+        ? en
+          ? `Step ${idx + 1}/${totalSteps} · ${baseName}`
+          : `第 ${idx + 1}/${totalSteps} 步 · ${baseName}`
+        : baseName;
       return {
         id: `wf_step:${idx}`,
         kind: isWfSerial ? "workflow_step" : "workflow_parallel_step",
@@ -2118,7 +2276,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
       stages.push({
         id: "wf_extra_stage",
         kind: "direct",
-        label: "补充任务",
+        label: tr("补充任务", "Additional Tasks"),
         leaderNode: null,
         workerNodes: extraWfTasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, now })),
       });
@@ -2126,7 +2284,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     chains.push({
       rootTaskId: `wf:${workflowRun.id}`,
       agentId: "",
-      agentName: workflowRun.playbook_name || "协作流程",
+      agentName: (workflowRun.playbook_name ? localizeHubSystemText(workflowRun.playbook_name) : "") || tr("协作流程", "Workflow"),
       status: workflowRun.status,
       isActive: hasActiveWorkflow,
       subtaskCount: tasks.length,
@@ -2137,7 +2295,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
     chains.push({
       rootTaskId: `direct:${detail?.context_id || "root"}`,
       agentId: "",
-      agentName: threadMode === "fanout" ? "并行成员执行" : "执行记录",
+      agentName: threadMode === "fanout" ? tr("并行成员执行", "Parallel Execution") : tr("执行记录", "Execution Log"),
       status: isActive ? "running" : "completed",
       isActive,
       subtaskCount: tasks.length,
@@ -2146,7 +2304,7 @@ export function buildThreadViewModel(detail, { agentMap = null, controllerMap = 
         {
           id: "direct_stage",
           kind: "direct",
-          label: threadMode === "fanout" ? "成员独立执行" : "执行步骤",
+          label: threadMode === "fanout" ? tr("成员独立执行", "Parallel Runs") : tr("执行步骤", "Execution Steps"),
           leaderNode: null,
           workerNodes: tasks.map((t) => buildProcessNode(t, { agentMap, controllerMap, activitiesByTask, now })),
         },

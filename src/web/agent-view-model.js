@@ -1,5 +1,6 @@
 // 助手与电脑统一状态/筛选/派发提示视图模型（零依赖纯函数，供卡片、列表、抽屉与派单选择器共用）。
 
+import { isEn, tr } from "./i18n.js";
 import {
   agentConfiguredModel,
   formatRelativeTime,
@@ -92,11 +93,12 @@ function resolveEffectivePollMinutes(agentOrDevice) {
 
 // 解析所属电脑的连接状态：先判断暂停，再区分待首次连接（不标红）、已连接与暂时离线。
 export function resolveDeviceConnectionStatus(device, allDevWorkers = [], { now = Date.now() } = {}) {
+  const en = isEn();
   const workers = Array.isArray(allDevWorkers) ? allDevWorkers : [];
   if (!device) {
     return {
       code: "unknown",
-      label: "状态未知",
+      label: en ? "Unknown" : "状态未知",
       tone: "muted",
       avatarStatus: "offline",
       needsOnboarding: false,
@@ -109,14 +111,14 @@ export function resolveDeviceConnectionStatus(device, allDevWorkers = [], { now 
   if (device.enabled === false) {
     return {
       code: "paused",
-      label: "已暂停",
+      label: en ? "Paused" : "已暂停",
       tone: "paused",
       avatarStatus: "paused",
       needsOnboarding: false,
       zeroWorkers: false,
       paused: true,
       pollOverdue: false,
-      detail: "已暂停接活，需要时可恢复电脑",
+      detail: en ? "Paused from receiving tasks. Resume this device anytime." : "已暂停接活，需要时可恢复电脑",
     };
   }
   const isOnline = Boolean(device.online || device.connected);
@@ -124,45 +126,54 @@ export function resolveDeviceConnectionStatus(device, allDevWorkers = [], { now 
   if (!isOnline && !lastSeen) {
     return {
       code: "never_connected",
-      label: "待首次连接",
+      label: en ? "Awaiting first connection" : "待首次连接",
       tone: "muted",
       avatarStatus: "offline",
       needsOnboarding: true,
       zeroWorkers: workers.length === 0,
       paused: false,
       pollOverdue: false,
-      detail: "尚未连通中台，在目标电脑运行连接命令后自动上线",
+      detail: en
+        ? "Not connected yet. Run the join command on the target computer to bring it online."
+        : "尚未连通中台，在目标电脑运行连接命令后自动上线",
     };
   }
   if (isOnline) {
     return {
       code: "online",
-      label: "已连接",
+      label: en ? "Connected" : "已连接",
       tone: "ok",
       avatarStatus: "online",
       needsOnboarding: false,
       zeroWorkers: workers.length === 0,
       paused: false,
       pollOverdue: false,
-      detail: workers.length === 0 ? "已连接，尚未添加工具" : "",
+      detail: workers.length === 0 ? (en ? "Connected, no tools added yet" : "已连接，尚未添加工具") : "",
     };
   }
   const pollMin = resolveEffectivePollMinutes(device);
   const pollOverdue = lastSeen > 0 && now - lastSeen > pollMin * 60_000 * 1.5;
   return {
     code: "offline",
-    label: "暂时离线",
+    label: en ? "Offline" : "暂时离线",
     tone: "offline",
     avatarStatus: "offline",
     needsOnboarding: false,
     zeroWorkers: workers.length === 0,
     paused: false,
     pollOverdue,
-    detail: lastSeen ? `最近活跃 ${formatRelativeTime(lastSeen)}，恢复在线后继续接单` : "等待电脑重新连接",
+    detail: lastSeen
+      ? en
+        ? `Last seen ${formatRelativeTime(lastSeen)}; will resume automatically once online`
+        : `最近活跃 ${formatRelativeTime(lastSeen)}，恢复在线后继续接单`
+      : en
+        ? "Waiting for device to reconnect"
+        : "等待电脑重新连接",
   };
 }
 
 function collectAgentRestrictions(agent, { isScript, commandError, blocking, onlineOrUsable, pollNoteNeeded }) {
+  const en = isEn();
   const notes = [];
   if (commandError) {
     notes.push({ severity: "danger", kind: "command_error", text: commandError });
@@ -175,37 +186,43 @@ function collectAgentRestrictions(agent, { isScript, commandError, blocking, onl
     notes.push({
       severity: "warning",
       kind: "model_invalid",
-      text: model ? `默认模型 ${model} 已下线，请重选` : "默认模型已下线，请重选",
+      text: model
+        ? en
+          ? `Default model ${model} is unavailable; please select another`
+          : `默认模型 ${model} 已下线，请重选`
+        : en
+          ? "Default model is unavailable; please select another"
+          : "默认模型已下线，请重选",
     });
   }
   const wakeHealth = agent?.wake_health && typeof agent.wake_health === "object" ? agent.wake_health : null;
   if (wakeHealth?.status === "degraded") {
-    const suffix = pollNoteNeeded ? "，仍可按周期轮询" : "";
-    const detail = wakeHealth.last_error ? `：${wakeHealth.last_error}` : "";
+    const suffix = pollNoteNeeded ? (en ? ", polling fallback still active" : "，仍可按周期轮询") : "";
+    const detail = wakeHealth.last_error ? (en ? `: ${wakeHealth.last_error}` : `：${wakeHealth.last_error}`) : "";
     notes.push({
       severity: "warning",
       kind: "wake_degraded",
-      text: `提醒异常${suffix}`,
-      title: `提醒异常${detail}${suffix}`,
+      text: `${en ? "Wake alert degraded" : "提醒异常"}${suffix}`,
+      title: `${en ? "Wake alert degraded" : "提醒异常"}${detail}${suffix}`,
     });
   }
   const mcpEv = agent?.mcp_events_health && typeof agent.mcp_events_health === "object" ? agent.mcp_events_health : null;
   if (mcpEv?.status === "degraded") {
-    const suffix = pollNoteNeeded ? "，仍可按周期轮询" : "";
-    const detail = mcpEv.last_error ? `：${mcpEv.last_error}` : "";
+    const suffix = pollNoteNeeded ? (en ? ", polling fallback still active" : "，仍可按周期轮询") : "";
+    const detail = mcpEv.last_error ? (en ? `: ${mcpEv.last_error}` : `：${mcpEv.last_error}`) : "";
     notes.push({
       severity: "warning",
       kind: "mcp_events_degraded",
-      text: `实时提醒异常${suffix}`,
-      title: `实时提醒异常${detail}${suffix}`,
+      text: `${en ? "Live events degraded" : "实时提醒异常"}${suffix}`,
+      title: `${en ? "Live events degraded" : "实时提醒异常"}${detail}${suffix}`,
     });
   } else if (mcpEv?.status === "expired") {
-    const suffix = onlineOrUsable ? "，当前仍可轮询" : "";
+    const suffix = onlineOrUsable ? (en ? ", polling still available" : "，当前仍可轮询") : "";
     notes.push({
       severity: "warning",
       kind: "mcp_events_expired",
-      text: `实时提醒已过期${suffix}`,
-      title: mcpEv.last_error || "实时提醒订阅已过期，请在客户端重新订阅",
+      text: `${en ? "Live events expired" : "实时提醒已过期"}${suffix}`,
+      title: mcpEv.last_error || (en ? "Live events subscription expired; re-subscribe in the client" : "实时提醒订阅已过期，请在客户端重新订阅"),
     });
   }
   const tel = agent?.telemetry;
@@ -214,8 +231,14 @@ function collectAgentRestrictions(agent, { isScript, commandError, blocking, onl
     notes.push({
       severity: "danger",
       kind: "telemetry_degraded",
-      text: fails > 0 ? `性能降级（连续失败 ${fails} 次）` : "性能降级",
-      title: `近期连续失败 ${fails} 次`,
+      text: fails > 0
+        ? en
+          ? `Degraded (${fails} consecutive failures)`
+          : `性能降级（连续失败 ${fails} 次）`
+        : en
+          ? "Degraded"
+          : "性能降级",
+      title: en ? `${fails} consecutive recent failures` : `近期连续失败 ${fails} 次`,
     });
   }
   for (const w of getAgentWarningConstraints(agent)) {
@@ -228,6 +251,7 @@ function collectAgentRestrictions(agent, { isScript, commandError, blocking, onl
 // 严格区分：暂停 / 配置阻塞 / 待首次连接 / 在线 / 可唤醒 / 周期检查待命 / 轮询逾期 / 离线可排队；
 // 同时区分 canDispatch（是否允许派给它）与 canStartNow（现在能否立刻开始）。
 export function resolveAgentAvailability(agent, { device = null, devices = [], tasks = [], now = Date.now() } = {}) {
+  const en = isEn();
   const isScript = isScriptAgent(agent);
   const dev =
     device ||
@@ -268,7 +292,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
     });
     return {
       code: "paused",
-      label: devicePaused ? "电脑已暂停" : "已暂停",
+      label: devicePaused ? tr("电脑已暂停", "Device paused") : tr("已暂停", "Paused"),
       tone: "paused",
       avatarStatus: "paused",
       canDispatch: false,
@@ -297,7 +321,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
     });
     return {
       code: "blocked",
-      label: commandError ? "配置阻塞" : "受限不可派单",
+      label: commandError ? tr("配置阻塞", "Config blocked") : tr("受限不可派单", "Blocked"),
       tone: "danger",
       avatarStatus: "offline",
       canDispatch: false,
@@ -328,7 +352,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
       });
       return {
         code: "awaiting_connect",
-        label: "待首次连接",
+        label: tr("待首次连接", "Awaiting connection"),
         tone: "muted",
         avatarStatus: "offline",
         canDispatch: true,
@@ -339,7 +363,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
         hasLive: live.hasLive,
         live,
         queueDepth,
-        waitReason: "电脑首次连通后自动开始",
+        waitReason: tr("电脑首次连通后自动开始", "Starts once the device connects"),
         restrictions,
         primaryRestriction: restrictions[0] || null,
         statusIcon: "clock",
@@ -358,7 +382,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
       });
       return {
         code: "online",
-        label: "在线",
+        label: tr("在线", "Online"),
         tone: "ok",
         avatarStatus: "online",
         canDispatch: true,
@@ -388,10 +412,10 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
     return {
       code: isNeverConnected ? "awaiting_connect" : "offline",
       label: isNeverConnected
-        ? "待首次连接"
+        ? tr("待首次连接", "Awaiting connection")
         : dev && devStatus?.code === "offline"
-          ? "电脑离线 · 可排队"
-          : "暂时离线 · 可排队",
+          ? tr("电脑离线 · 可排队", "Device offline · Queueable")
+          : tr("暂时离线 · 可排队", "Offline · Queueable"),
       tone: isNeverConnected ? "muted" : "offline",
       avatarStatus: "offline",
       canDispatch: true,
@@ -403,10 +427,10 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
       live,
       queueDepth,
       waitReason: isNeverConnected
-        ? "首次连通后自动开始"
+        ? tr("首次连通后自动开始", "Starts once connected")
         : dev && devStatus?.code === "offline"
-          ? "电脑上线后自动开始"
-          : "恢复在线后自动开始",
+          ? tr("电脑上线后自动开始", "Starts when the device is back online")
+          : tr("恢复在线后自动开始", "Starts when back online"),
       restrictions,
       primaryRestriction: restrictions[0] || null,
       statusIcon: "clock",
@@ -429,7 +453,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
     });
     return {
       code: "online",
-      label: "在线",
+      label: tr("在线", "Online"),
       tone: "ok",
       avatarStatus: "online",
       canDispatch: true,
@@ -450,12 +474,12 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
   // 唤醒渠道健康可达（MCP Events / iMessage / 服务端可达判定 / 已配置门铃的在线 Webhook）
   if (hasMcpEventsHealthy || hasWakeHealthy || (isOnline && hasWebhookReady) || wakeChannelReachable) {
     const wakeViaLabel = hasMcpEventsHealthy
-      ? "实时事件唤醒"
+      ? tr("实时事件唤醒", "Live event wake")
       : hasWakeHealthy
-        ? "Mac 信息提醒唤醒"
+        ? tr("Mac 信息提醒唤醒", "Mac iMessage wake")
         : hasWebhookReady || transport === "webhook"
-          ? "门铃唤醒"
-          : "可随时唤醒";
+          ? tr("门铃唤醒", "Webhook wake")
+          : tr("可随时唤醒", "Wakeable on demand");
     const restrictions = collectAgentRestrictions(agent, {
       isScript,
       commandError,
@@ -465,7 +489,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
     });
     return {
       code: "wakeable",
-      label: "可唤醒",
+      label: tr("可唤醒", "Wakeable"),
       tone: "ok",
       avatarStatus: "online",
       canDispatch: true,
@@ -496,7 +520,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
       });
       return {
         code: "polling",
-        label: "待命 · 周期检查",
+        label: tr("待命 · 周期检查", "Standby · Polling"),
         tone: "ok",
         avatarStatus: "online",
         canDispatch: true,
@@ -507,7 +531,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
         hasLive: live.hasLive,
         live,
         queueDepth,
-        waitReason: `每 ${pollMin} 分钟检查领取`,
+        waitReason: en ? `Checks every ${pollMin} min` : `每 ${pollMin} 分钟检查领取`,
         restrictions,
         primaryRestriction: restrictions[0] || null,
         statusIcon: "clock",
@@ -526,7 +550,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
     });
     return {
       code: "online",
-      label: "在线",
+      label: tr("在线", "Online"),
       tone: "ok",
       avatarStatus: "online",
       canDispatch: true,
@@ -555,7 +579,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
     });
     return {
       code: "awaiting_connect",
-      label: "待首次连接",
+      label: tr("待首次连接", "Awaiting connection"),
       tone: "muted",
       avatarStatus: "offline",
       canDispatch: true,
@@ -566,7 +590,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
       hasLive: live.hasLive,
       live,
       queueDepth,
-      waitReason: "首次连通后自动开始",
+      waitReason: tr("首次连通后自动开始", "Starts once connected"),
       restrictions,
       primaryRestriction: restrictions[0] || null,
       statusIcon: "clock",
@@ -584,7 +608,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
     });
     return {
       code: "poll_overdue",
-      label: "轮询逾期",
+      label: tr("轮询逾期", "Poll overdue"),
       tone: "warning",
       avatarStatus: "offline",
       canDispatch: true,
@@ -595,7 +619,9 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
       hasLive: live.hasLive,
       live,
       queueDepth,
-      waitReason: `预期每 ${pollMin} 分钟检查，上次 ${formatRelativeTime(lastSeenAt)}`,
+      waitReason: en
+        ? `Expected every ${pollMin}m, last seen ${formatRelativeTime(lastSeenAt)}`
+        : `预期每 ${pollMin} 分钟检查，上次 ${formatRelativeTime(lastSeenAt)}`,
       restrictions,
       primaryRestriction: restrictions[0] || null,
       statusIcon: "alert",
@@ -612,7 +638,7 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
   });
   return {
     code: "offline",
-    label: "暂时失联 · 可排队",
+    label: tr("暂时失联 · 可排队", "Offline · Queueable"),
     tone: "offline",
     avatarStatus: "offline",
     canDispatch: true,
@@ -623,7 +649,9 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
     hasLive: live.hasLive,
     live,
     queueDepth,
-    waitReason: `恢复联系后开始（上次 ${formatRelativeTime(lastSeenAt)}）`,
+    waitReason: en
+      ? `Starts once back online (last seen ${formatRelativeTime(lastSeenAt)})`
+      : `恢复联系后开始（上次 ${formatRelativeTime(lastSeenAt)}）`,
     restrictions,
     primaryRestriction: restrictions[0] || null,
     statusIcon: "clock",
@@ -632,21 +660,25 @@ export function resolveAgentAvailability(agent, { device = null, devices = [], t
 
 export function formatLiveTaskText(live) {
   if (!live?.hasLive) return "";
-  const extra = live.totalCount > 1 ? `（+${live.totalCount - 1}）` : "";
-  if (live.state === "working") return `执行中：${live.title}${extra}`;
+  const en = isEn();
+  const extra = live.totalCount > 1 ? (en ? ` (+${live.totalCount - 1})` : `（+${live.totalCount - 1}）`) : "";
+  if (live.state === "working") return `${en ? "Running: " : "执行中："}${live.title}${extra}`;
   if (live.state === "auth-required" || live.state === "input-required") {
-    return `${stateLabel(live.state)}：${live.title}${extra}`;
+    return `${stateLabel(live.state)}${en ? ": " : "："}${live.title}${extra}`;
   }
-  return `排队中：${live.title}${extra}`;
+  return `${en ? "Queued: " : "排队中："}${live.title}${extra}`;
 }
 
 // 只在用户从具体助手发起时预选接收方。助手自报的元数据不代表机主偏好。
 export function dispatchLeaderHint(agents, options) {
+  const en = isEn();
   const leaders = agents.filter((a) => a.enabled && a.role === "leader" && a.kind !== "controller");
   if (!leaders.length) return "";
-  if (leaders.length > 1) return "有多位总管，请选择这次交给谁。";
+  if (leaders.length > 1) return en ? "Multiple leaders available. Choose who should handle this task." : "有多位总管，请选择这次交给谁。";
   const [leader] = leaders;
   const status = resolveAgentAvailability(leader, options);
   if (status.isAvailable) return "";
-  return `总管「${leader.name || leader.id}」当前${status.label}，也可选择其他可用助手。`;
+  return en
+    ? `Leader "${leader.name || leader.id}" is currently ${status.label}; you can also pick another available agent.`
+    : `总管「${leader.name || leader.id}」当前${status.label}，也可选择其他可用助手。`;
 }

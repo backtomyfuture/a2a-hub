@@ -52,6 +52,12 @@ export const NODE_ENV_FIELD_SPECS = Object.freeze({
     sensitive: false,
     aliases: Object.freeze([]),
   }),
+  AH_LOCALE: Object.freeze({
+    reload: "hot",
+    remoteEditable: false,
+    sensitive: false,
+    aliases: Object.freeze([]),
+  }),
   AH_NO_DEVICE: Object.freeze({
     reload: "restart",
     remoteEditable: false,

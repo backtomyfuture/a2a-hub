@@ -1,8 +1,13 @@
+import { getLocale, translateErrorMessage } from "./i18n.js";
+
 async function apiFetch(path, { method = "GET", body = null } = {}) {
   const opts = {
     method,
     credentials: "same-origin",
-    headers: { Accept: "application/json" },
+    headers: {
+      Accept: "application/json",
+      "X-AH-Locale": getLocale(),
+    },
   };
   if (body !== null && body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
@@ -11,9 +16,12 @@ async function apiFetch(path, { method = "GET", body = null } = {}) {
   const resp = await fetch(path, opts);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || data?.ok === false) {
-    const err = new Error(data?.message || `HTTP ${resp.status}`);
+    const rawMsg = data?.message || `HTTP ${resp.status}`;
+    const code = data?.error || "";
+    const err = new Error(translateErrorMessage(rawMsg, code));
+    err.rawMessage = rawMsg;
     err.status = resp.status;
-    err.code = data?.error || "";
+    err.code = code;
     throw err;
   }
   return data;
